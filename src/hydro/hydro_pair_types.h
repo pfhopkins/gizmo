@@ -257,6 +257,7 @@ struct transport_substep_cell_geom {
 #endif /* !KERNEL_CRK_FACES && !EOS_ELASTIC && !HYDRO_REGULAR_GRID */
 
 #if defined(RADTRANSFER) && defined(RT_INFRARED) && \
+    defined(RT_EVOLVE_FLUX) && defined(RT_COMPGRAD_EDDINGTON_TENSOR) && \
     !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && \
     !defined(RT_OPACITY_FROM_EXPLICIT_GRAINS) && !defined(GALSF_ISMDUSTCHEM_MODEL) && \
     !defined(GALSF_FB_FIRE_RT_LONGRANGE) && !defined(NUCLEAR_NETWORK_NEUTRINOS) && \

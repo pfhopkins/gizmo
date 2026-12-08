@@ -272,6 +272,13 @@ static void kick_top_shadow_prepare(void)
     g_kick_top_shadow_base = base;
 }
 
+}  /* temporarily close anonymous namespace for external treebuild hook */
+void force_kick_top_shadow_on_treebuild(void)
+{
+    kick_top_shadow_prepare();
+}
+namespace {
+
 static inline void kick_top_shadow_fetch(int idx, int base, unsigned int vgen,
                                          int *top_father, unsigned char *top_depends,
                                          unsigned int *top_valid)

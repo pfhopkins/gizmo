@@ -860,6 +860,7 @@ let_build_attempt:
             if(pseudo_ok && gpu_topnode_moment_resum() != 0) {endrun(90000074); pseudo_ok = 0;}
         }
         g_force_treebuild_generation++;   /* topology + Father[] + node structure changed: before the map build, which reads the top-leaf map cached per generation */
+        force_kick_top_shadow_on_treebuild();   /* pre-size host top-tree kick shadow outside tiny-N kick paths */
         source_reach_map_build(!not_whole_tree_any && pseudo_ok);   /* closes the prior tree's gate account and arms the deferred post-density build */
         if(building_gravity_tree && !not_whole_tree_any && foreign_needed > remembered_foreign_slots)
         {

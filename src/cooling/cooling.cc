@@ -3564,53 +3564,64 @@ void transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, 
     const int n_rows = g_kick_hbm_rows;
     if(g_kick_hbm_dirty && n_rows > 0 && P_host != nullptr && CellP_host != nullptr
        && g_kick_dev_dyn != nullptr && g_kick_host_dyn != nullptr && g_kick_host_static != nullptr) {
+        int warn_h[2] = {0, 0};
         if(g_kick_host_dyn_pinned) {
             Kokkos::View<struct transport_substep_kick_dyn *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v(g_kick_host_dyn, (size_t)n_rows);
             Kokkos::View<const struct transport_substep_kick_dyn *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v(g_kick_dev_dyn, (size_t)n_rows);
             Kokkos::DefaultExecutionSpace exec;
             Kokkos::deep_copy(exec, h_v, d_v);
+            if(g_kick_dev_warn_flags) {
+                Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hw_v(warn_h, 2);
+                Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dw_v(g_kick_dev_warn_flags, 2);
+                Kokkos::deep_copy(exec, hw_v, dw_v);
+            }
             exec.fence("transport_substep_kick_hbm_flush");
         } else {
             gizmo_gpu_copy_to_host(g_kick_host_dyn, g_kick_dev_dyn,
                                    (size_t)n_rows * sizeof(struct transport_substep_kick_dyn));
+            if(g_kick_dev_warn_flags) {
+                gizmo_gpu_copy_to_host(warn_h, g_kick_dev_warn_flags, 2 * sizeof(int));
+            }
         }
         g_kick_host_dyn_h2d_inflight = 0;
         hydro_substep_dev_cache_note_stream_fenced();
         gizmo_gpu_check_last_error("transport_substep_kick_hbm_flush", n_rows, -1);
-        if(g_kick_dev_warn_flags) {
-            int warn_h[2] = {0, 0};
-            gizmo_gpu_copy_to_host(warn_h, g_kick_dev_warn_flags, 2 * sizeof(int));
-            if(warn_h[0] > 0) {
-                PRINT_WARNING("transport_substep_kick_hbm: Task=%d encountered %d non-finite post-kick Rad_E_gamma values (floored to 0).\n", ThisTask, warn_h[0]);
-            }
+        if(warn_h[0] > 0) {
+            char msg[256];
+            snprintf(msg, sizeof(msg),
+                     "transport_substep_kick_hbm: Task=%d encountered %d non-finite post-kick Rad_E_gamma cell-substep events; stopping before publishing corrupt state",
+                     ThisTask, warn_h[0]);
+            PRINT_WARNING("%s\n", msg);
+            gizmo_request_controlled_stop(7718, msg, __FILE__, __LINE__, __FUNCTION__);
+        } else {
             if(warn_h[1] > 0) {
-                PRINT_WARNING("transport_substep_kick_hbm: Task=%d encountered %d cells with extreme radiation momentum back-reaction (mom_fac <= 0 or > 2).\n", ThisTask, warn_h[1]);
+                PRINT_WARNING("transport_substep_kick_hbm: Task=%d encountered %d extreme radiation momentum back-reaction cell-substep events (mom_fac <= 0 or > 2).\n", ThisTask, warn_h[1]);
             }
-        }
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
 #endif
-        for(int aa = 0; aa < n_rows; aa++) {
-            const int i = g_kick_host_static[aa].cell_idx;
-            if(i < 0) {continue;}
-            const struct transport_substep_kick_dyn &kd = g_kick_host_dyn[aa];
-            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-                CellP_host[i].Rad_E_gamma[kf]      = kd.Rad_E_gamma[kf];
-                CellP_host[i].Rad_E_gamma_Pred[kf] = kd.Rad_E_gamma[kf];
-                CellP_host[i].Rad_Flux[kf]         = kd.Rad_Flux[kf];
-                CellP_host[i].Rad_Flux_Pred[kf]    = kd.Rad_Flux[kf];
-                CellP_host[i].ET[kf]               = kd.ET[kf];
-                CellP_host[i].Dt_Rad_E_gamma[kf]   = kd.Last_Dt_Rad_E_gamma[kf];
-            }
-            CellP_host[i].Rad_Kappa[RT_FREQ_BIN_INFRARED] = kd.Rad_Kappa_IR;
-            CellP_host[i].Radiation_Temperature           = kd.Radiation_Temperature;
-            CellP_host[i].Dust_Temperature                = kd.Dust_Temperature;
-            CellP_host[i].Dt_Rad_E_gamma_T_weighted_IR    = kd.Last_Dt_Rad_E_gamma_T_weighted_IR;
-            P_host[i].Vel = kd.Vel;
-            P_host[i].dp  = kd.dp;
+            for(int aa = 0; aa < n_rows; aa++) {
+                const int i = g_kick_host_static[aa].cell_idx;
+                if(i < 0) {continue;}
+                const struct transport_substep_kick_dyn &kd = g_kick_host_dyn[aa];
+                for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                    CellP_host[i].Rad_E_gamma[kf]      = kd.Rad_E_gamma[kf];
+                    CellP_host[i].Rad_E_gamma_Pred[kf] = kd.Rad_E_gamma[kf];
+                    CellP_host[i].Rad_Flux[kf]         = kd.Rad_Flux[kf];
+                    CellP_host[i].Rad_Flux_Pred[kf]    = kd.Rad_Flux[kf];
+                    CellP_host[i].ET[kf]               = kd.ET[kf];
+                    CellP_host[i].Dt_Rad_E_gamma[kf]   = kd.Last_Dt_Rad_E_gamma[kf];
+                }
+                CellP_host[i].Rad_Kappa[RT_FREQ_BIN_INFRARED] = kd.Rad_Kappa_IR;
+                CellP_host[i].Radiation_Temperature           = kd.Radiation_Temperature;
+                CellP_host[i].Dust_Temperature                = kd.Dust_Temperature;
+                CellP_host[i].Dt_Rad_E_gamma_T_weighted_IR    = kd.Last_Dt_Rad_E_gamma_T_weighted_IR;
+                P_host[i].Vel = kd.Vel;
+                P_host[i].dp  = kd.dp;
 #ifdef COOLING
-            CellP_host[i].InternalEnergy_FromIR_Pending   = kd.InternalEnergy_FromIR_Pending;
+                CellP_host[i].InternalEnergy_FromIR_Pending   = kd.InternalEnergy_FromIR_Pending;
 #endif
+            }
         }
     }
     transport_substep_kick_hbm_device_release();
@@ -4073,9 +4084,9 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                 if(e0_postabs + de_postabs < f_min * e0_postabs) {slabfac *= fabs((1. - f_min) * e0_postabs) / (fabs(de_postabs) + MIN_REAL_NUMBER);}
 
                 double ef = e0 * e_abs_0 + total_de_dt * dt_entr * slabfac;
-                if(!isfinite(ef)) {
+                if(!isfinite(ef) || !isfinite(total_de_dt)) {
                     if(kwarn) {Kokkos::atomic_inc(&kwarn[0]);}
-                    ef = 0.;
+                    return; /* abort this cell before absorption, IR re-emission, or momentum updates; flush triggers controlled stop */
                 }
                 if(ef < 0.) {ef = 0.;}
                 double de_abs = e0 + total_de_dt * dt_entr - ef;

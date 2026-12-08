@@ -1185,8 +1185,8 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                             if(h_row_wakeup[aa]) {wakeup_rows.push_back(aa);}
                         }
                     } catch(const std::bad_alloc &) {
-                        /* Fall back to evaluating wakeups over all rows without host list staging,
-                         * preserving the collective ghost-writeback sequence on this rank. */
+                        /* Stream device wakeup markers in fixed stack chunks below without heap
+                         * staging, preserving exact row eligibility and collective ghost writeback. */
                         wakeup_rows.clear();
                         wakeup_all_rows_fallback = true;
                     }
@@ -1237,11 +1237,9 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 }
             }
         }
-        /* Free sub-step-0-only geometry buffer immediately; g_substep_dev_cells persists for s > 0. */
-        hydro_substep_first_geom_release();
-
         /* Sparse wakeup-only Riemann pass for rows that actually touched an inactive neighbor j.
-         * Preserves bit-for-bit identical P[j].wakeup and NeedToWakeupParticles_local. */
+         * Preserves bit-for-bit identical P[j].wakeup and NeedToWakeupParticles_local.
+         * Keep g_substep_first_row_wakeup alive until after any chunked fallback below. */
         if(wakeup_all_rows_fallback || !wakeup_rows.empty()) {
             const int n_wake = wakeup_all_rows_fallback ? num_active : (int)wakeup_rows.size();
             auto eval_wakeup_row = KOKKOS_LAMBDA(int aa,
@@ -1250,6 +1248,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                                                  int *kTimeBinActive, int *kNeedWakeup, unsigned char *kWakeupDirty,
                                                  const struct transport_level_rows &klevels) {
                 const int ii = active[aa];
+                if(!(kp[ii].Mass > 0) || !(kc[ii].Density > 0)) {return;}
                 struct hydro_data_in local;
                 memset(&local, 0, sizeof(local));
                 local.Pos = kp[ii].Pos;
@@ -1333,17 +1332,36 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 }
             };
 
-            if(n_wake < 1024 || wakeup_all_rows_fallback) {
+            if(wakeup_all_rows_fallback) {
                 int need_wakeup_host = 0;
-                const int *wk_ptr = wakeup_all_rows_fallback ? nullptr : wakeup_rows.data();
+                const struct transport_level_rows klevels = levels;
+                constexpr int WK_CHUNK = 4096;
+                unsigned char wk_chunk[WK_CHUNK];
+                for(int base = 0; base < num_active; base += WK_CHUNK) {
+                    const int cnt = ((num_active - base) < WK_CHUNK) ? (num_active - base) : WK_CHUNK;
+                    gizmo_gpu_copy_to_host(wk_chunk, g_substep_first_row_wakeup + base, (size_t)cnt * sizeof(unsigned char));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 16) reduction(|:need_wakeup_host) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, cnt))
+#endif
+                    for(int k = 0; k < cnt; k++) {
+                        if(!wk_chunk[k]) {continue;}
+                        int local_nw = 0;
+                        eval_wakeup_row(base + k, csr_offsets_host, csr_neighbors_host, active_indices_host,
+                                        P_host, CellP_host, TimeBinActive, &local_nw, WakeupDirty, klevels);
+                        if(local_nw) {need_wakeup_host |= 1;}
+                    }
+                }
+                if(need_wakeup_host) {NeedToWakeupParticles_local = 1;}
+            } else if(n_wake < 1024) {
+                int need_wakeup_host = 0;
+                const int *wk_ptr = wakeup_rows.data();
                 const struct transport_level_rows klevels = levels;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 16) reduction(|:need_wakeup_host) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_wake))
 #endif
                 for(int w = 0; w < n_wake; w++) {
                     int local_nw = 0;
-                    const int aa_w = wk_ptr ? wk_ptr[w] : w;
-                    eval_wakeup_row(aa_w, csr_offsets_host, csr_neighbors_host, active_indices_host,
+                    eval_wakeup_row(wk_ptr[w], csr_offsets_host, csr_neighbors_host, active_indices_host,
                                     P_host, CellP_host, TimeBinActive, &local_nw, WakeupDirty, klevels);
                     if(local_nw) {need_wakeup_host |= 1;}
                 }
@@ -1395,6 +1413,8 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 gpu_particles_arena_invalidate();
             }
         }
+        /* Free sub-step-0-only geometry and wakeup marker buffers; g_substep_dev_cells persists for s > 0. */
+        hydro_substep_first_geom_release();
         return;
     }
 #endif /* TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM */

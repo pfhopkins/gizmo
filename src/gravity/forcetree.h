@@ -97,6 +97,7 @@ void force_dynamic_update_node(int no, int mode, MyFloat *minbound, MyFloat *max
 void force_update_hmax(void);
 void force_update_hmax_of_node(int no, int mode);
 void force_finish_kick_nodes(void);
+void force_kick_top_shadow_on_treebuild(void);
 
 struct TopNodeKick
 {

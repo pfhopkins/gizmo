@@ -746,6 +746,7 @@ void calculate_non_standard_physics(void)
     /* --- recompute transport fluxes every sub-step and apply kick --- */
     transport_subcycle_exchange_fluxes(transport_sub);
     transport_subcycle_kick(transport_sub);
+    gizmo_exit_bad_stop_if_requested("run:transport_subcycle_after_kick");
 #endif
 
 #if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
