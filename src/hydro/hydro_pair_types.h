@@ -255,6 +255,16 @@ struct transport_substep_cell_geom {
     signed char TimeBin;
 };
 #endif /* !KERNEL_CRK_FACES && !EOS_ELASTIC && !HYDRO_REGULAR_GRID */
+
+#if defined(RADTRANSFER) && defined(RT_INFRARED) && \
+    !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && \
+    !defined(RT_OPACITY_FROM_EXPLICIT_GRAINS) && !defined(GALSF_ISMDUSTCHEM_MODEL) && \
+    !defined(GALSF_FB_FIRE_RT_LONGRANGE) && !defined(NUCLEAR_NETWORK_NEUTRINOS) && \
+    !defined(RT_FREEFREE) && !defined(CHIMES) && \
+    !defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION) && \
+    !defined(HYDRO_MULTIFLUID_DM) && !defined(COOLING_OPERATOR_SPLIT)
+#define TRANSPORT_SUBSTEP_KICK_COMPACT_HBM
+#endif
 #endif /* TRANSPORT_SUBSTEP_COMPACT_HBM */
 #endif /* HYDRO_PAIR_SUBSTEP_CACHED_GEOM */
 

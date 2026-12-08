@@ -34,6 +34,11 @@ extern int  hydro_substep_dev_cache_can_prepack_kick(int);
 extern void hydro_substep_dev_cache_prepack_row(int, int, const struct particle_data *, const struct gas_cell_data *);
 extern void hydro_substep_dev_cache_mark_cpu_kicked(int, int);
 extern void hydro_substep_dev_cache_release(void);
+extern int  hydro_substep_dev_cache_is_cells_active(void);
+extern int  transport_substep_kick_hbm_is_active(void);
+extern int  transport_substep_kick_hbm_prepare(struct particle_data *, struct gas_cell_data *, const int *, int);
+extern int  transport_substep_kick_hbm_run(struct particle_data *, struct gas_cell_data *, int, double, struct transport_level_rows, int, int);
+extern void transport_substep_kick_hbm_flush_and_release(struct particle_data *, struct gas_cell_data *);
 
 #ifdef TRANSPORT_SUBCYCLE
 
@@ -419,6 +424,7 @@ static int64_t g_substep_grad_weight_pairs = 0;
 
 static void transport_substep_cache_release(void)
 {
+    transport_substep_kick_hbm_flush_and_release(P, CellP);
     hydro_substep_dev_cache_release();
     if(g_substep_grad_weights) {gizmo_gpu_free_device(g_substep_grad_weights); g_substep_grad_weights = NULL;}
     g_substep_grad_weight_pairs = 0;
@@ -587,6 +593,8 @@ static void transport_substep_cache_acquire(void)
    order (the list is rebuilt from gizmo_sym_active_indices), so per-cell levels stay valid. */
 static void transport_substep_rebuild_topology(void)
 {
+    /* Flush any GPU-resident HBM kick state into P/CellP BEFORE re-importing ghosts. */
+    transport_substep_kick_hbm_flush_and_release(P, CellP);
     const double gsl_safety = gizmo_ghost_safety_factor();
     gizmo_gradients_refresh_symlist(gsl_safety, gsl_safety, false, 0, NULL);
     transport_substep_cache_release();   /* the rebuilt list indexes different pairs */
@@ -972,7 +980,10 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
 #endif
 #endif
     if(transport_sub > 0 && later_ok) {substep_mode = HYDRO_PAIR_SUBSTEP_LATER;}
-    else if(transport_sub > 0) {hydro_substep_dev_cache_release();}
+    else if(transport_sub > 0) {
+        transport_substep_kick_hbm_flush_and_release(P, CellP);
+        hydro_substep_dev_cache_release();
+    }
 #ifdef HYDRO_PAIR_SUBSTEP_CACHED_GEOM
     int direct_substep_out = (substep_mode == HYDRO_PAIR_SUBSTEP_LATER && g_substep_geom_active && csr_pairs_now <= g_substep_geom_pairs) ? 1 : 0;
 #else
@@ -982,6 +993,11 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
        && hydro_substep_dev_cache_can_run_first_compact(n_rows_now, csr_pairs_now)) {
         if(hydro_substep_dev_cache_pack_first(P, CellP, N_gas, ghost_get_num_local(), ghost_get_num_ghosts())) {
             direct_substep_out = 1;
+            /* Prepare pure-HBM GPU kick state (O(n_rows_now)) when multi-substep loop runs in HBM;
+             * sets defer_out_dl=1 so Dt_Rad_* stays in HBM across all sub-steps. */
+            if(All.Transport_Subcycle_N >= 2 && g_substep_geom_active) {
+                transport_substep_kick_hbm_prepare(P, CellP, gizmo_sym_active_indices, n_rows_now);
+            }
         }
     }
     if(!direct_substep_out) {
@@ -1031,6 +1047,9 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
                                                ghost_get_num_local(), ghost_get_num_ghosts(),
                                                gizmo_sym_active_indices, n_grad_dirty, n_rows_now,
                                                gh_filt_ok, gh_strides, gh_stride_len, gh_s_a, gh_s_b);
+            if(transport_substep_kick_hbm_is_active() && !hydro_substep_dev_cache_is_cells_active()) {
+                transport_substep_kick_hbm_flush_and_release(P, CellP);
+            }
         }
         if(n_rows_now > 0) {   /* nothing to evaluate on a rank with no updating cell (no collectives inside) */
             hydro_evaluate_gpu(P, CellP, NumPart,
@@ -1113,7 +1132,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     }
 #endif
 
-    if(transport_subcycle_last_round(transport_sub)) {
+    if(transport_subcycle_last_round(transport_sub) && !transport_substep_kick_hbm_is_active()) {
         transport_substep_cache_release();
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
         transport_level_clear_strides();
@@ -1131,12 +1150,22 @@ void transport_subcycle_kick(int transport_sub)
 {
     cpu_charge(CPU_MISC, measure_time());
     double sub_frac = All.Transport_Subcycle_dt_fraction;
+    const int is_last = transport_subcycle_last_round(transport_sub);
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
     /* the cells updating at this sub-step (the first rows of the list), each over the sub-steps its update covers */
     const int n_act = transport_level_rows_at(transport_sub);
     const struct transport_level_rows levels_now = transport_level_rows_for(transport_sub);
+    if(transport_substep_kick_hbm_is_active()
+       && transport_substep_kick_hbm_run(P, CellP, n_act, sub_frac, levels_now, 1, is_last)) {
+        if(is_last) {
+            transport_substep_cache_release();
+            transport_level_clear_strides();
+        }
+        cpu_charge(CPU_TRANSPORT_KICK, measure_time());
+        return;
+    }
 #if !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS)
-    const int prepack_kick = (!transport_subcycle_last_round(transport_sub) && hydro_substep_dev_cache_can_prepack_kick(n_act)) ? 1 : 0;
+    const int prepack_kick = (!is_last && hydro_substep_dev_cache_can_prepack_kick(n_act)) ? 1 : 0;
 #else
     const int prepack_kick = 0;
 #endif
@@ -1158,8 +1187,17 @@ void transport_subcycle_kick(int transport_sub)
 #else
     (void)transport_sub;
     const int n_act = (int)ActiveParticleList.size();
+    {
+        const struct transport_level_rows no_levels = {0, 1, {0}};
+        if(transport_substep_kick_hbm_is_active()
+           && transport_substep_kick_hbm_run(P, CellP, gizmo_sym_num_active, sub_frac, no_levels, 0, is_last)) {
+            if(is_last) {transport_substep_cache_release();}
+            cpu_charge(CPU_TRANSPORT_KICK, measure_time());
+            return;
+        }
+    }
 #if !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS)
-    const int prepack_kick = (!transport_subcycle_last_round(transport_sub) && hydro_substep_dev_cache_can_prepack_kick(n_act)) ? 1 : 0;
+    const int prepack_kick = (!is_last && hydro_substep_dev_cache_can_prepack_kick(n_act)) ? 1 : 0;
 #else
     const int prepack_kick = 0;
 #endif

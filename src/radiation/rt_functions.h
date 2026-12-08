@@ -495,6 +495,122 @@ double dust_dEdt_with_context(int i, double T, double Tdust, double dust_absorpt
     return result_dedt;
 }
 
+#if defined(RT_INFRARED) && !defined(RT_OPACITY_FROM_EXPLICIT_GRAINS) && !defined(GALSF_ISMDUSTCHEM_MODEL)
+/* Pure dust-to-metals ratio vs solar for RT_INFRARED (zero P/CellP reads; identical to
+ * return_dust_to_metals_ratio_vs_solar() lines 313-317). */
+static KOKKOS_INLINE_FUNCTION
+double rt_ir_fdust_vs_solar_pure(double T_dust)
+{
+    const double Tdust_Tsub = T_dust / 1500.;
+    const double fdust = sigmoid_sqrt(9. * (1. - Tdust_Tsub)) * exp(-DMIN(40., Tdust_Tsub * Tdust_Tsub / 9.));
+    return DMAX(fdust, 1.e-25);
+}
+
+static KOKKOS_INLINE_FUNCTION
+double dust_dEdt_from_context_pure(double T, double Tdust, double dust_absorption_rate,
+                                   double fdustmet_init, const struct dust_dEdt_context &ctx)
+{
+    const double fdust_ratio = rt_ir_fdust_vs_solar_pure(Tdust);
+    double LambdaDust_fac = 0;
+#ifdef COOLING
+    if(T > 0) {
+        double fdust = fdust_ratio;
+        if(T > 3.e5) {fdust *= ctx.gdh_sputter;}
+        LambdaDust_fac = (ctx.gdh_base_T_Z * fdust) * ctx.nHcgs * ctx.nHcgs / (UNIT_PRESSURE_IN_CGS / UNIT_TIME_IN_CGS);
+    }
+#endif
+    const double kappa_emission = rt_kappa_dust_abs_with_fdust(Tdust, Tdust, ctx.Zfac, fdust_ratio);
+    const double Tdust2 = Tdust * Tdust;
+    const double dust_emission = ctx.fac_emission * kappa_emission * (Tdust2 * Tdust2);
+    double fac_abs = 1.;
+    if(fdustmet_init > 0.) {fac_abs = fdust_ratio / fdustmet_init;}
+    return LambdaDust_fac * (T - Tdust) + fac_abs * dust_absorption_rate - dust_emission;
+}
+
+#ifdef COOLING
+/* Pure equilibrium dust-temperature solver consuming a precomputed dust_dEdt_context
+ * (zero P/CellP reads). Shared single source of truth for rt_eqm_dust_temp() and
+ * the compact HBM transport sub-step kick kernel. */
+static KOKKOS_INLINE_FUNCTION
+double rt_eqm_dust_temp_from_context_pure(int i_id, double T, double dust_absorption_rate,
+                                          double Tdust_prev, const struct dust_dEdt_context &dedt_ctx)
+{
+    const double Tmax = MAX_DUST_TEMP;
+    const double Tdust_guess = DMIN(DMAX(Tdust_prev, 1.), Tmax);
+    if(T == 0) {return Tdust_guess;}
+
+    double T_old, T_lower = 0, T_upper = MAX_REAL_NUMBER, T_secant, Tdust = Tdust_guess;
+    double dEdt, dEdt_upper, dEdt_lower, fac, dEdt_guess, scalefac;
+    int n_iter = 0;
+    const double fdustmet_init = rt_ir_fdust_vs_solar_pure(Tdust);
+    dEdt_guess = dEdt = dust_dEdt_from_context_pure(T, Tdust_guess, dust_absorption_rate, fdustmet_init, dedt_ctx);
+
+    if(dEdt == 0) {return Tdust_guess;}
+    if(dEdt < 0)
+    {
+        scalefac = 0.9;
+        const double Tdust_floor = 2.73 / All.cf_atime;
+        T_upper = DMIN(Tmax, Tdust); dEdt_upper = dEdt_guess;
+        while(dEdt < 0 && Tdust > Tdust_floor && n_iter < MAXITER) {
+            Tdust *= scalefac; Tdust = DMAX(Tdust, Tdust_floor);
+            dEdt = dust_dEdt_from_context_pure(T, Tdust, dust_absorption_rate, fdustmet_init, dedt_ctx);
+            if(dEdt == 0) {return Tdust;}
+            scalefac *= 0.9;
+            n_iter++;
+        }
+        if(dEdt < 0) {
+            if(n_iter >= MAXITER) {PRINT_WARNING("Dust temperature bracketing (cooling side) failed to converge: ID=%lld iter=%d T=%g Tdust=%g Tfloor=%g dEdt=%g.\n", (long long)i_id, n_iter, T, Tdust, Tdust_floor, dEdt);}
+            return DMAX(Tdust, Tdust_floor);
+        }
+        T_lower = Tdust; dEdt_lower = dEdt;
+    } else {
+        T_lower = Tdust; dEdt_lower = dEdt_guess;
+        scalefac = 1.1;
+        while(dEdt > 0 && Tdust < Tmax && n_iter < MAXITER) {
+            Tdust *= scalefac; Tdust = DMIN(Tdust, Tmax);
+            dEdt = dust_dEdt_from_context_pure(T, Tdust, dust_absorption_rate, fdustmet_init, dedt_ctx);
+            if(dEdt == 0) {return Tdust;}
+            scalefac *= 1.1;
+            n_iter++;
+        }
+        if(n_iter >= MAXITER && dEdt > 0) {PRINT_WARNING("Dust temperature bracketing (heating side) failed to converge: ID=%lld iter=%d T=%g Tdust=%g dEdt=%g.\n", (long long)i_id, n_iter, T, Tdust, dEdt); return DMIN(Tdust, Tmax);}
+        T_upper = Tdust; dEdt_upper = dEdt;
+    }
+    if(T_upper == Tmax && dEdt_upper > 0) {return Tmax;}
+    if(T_lower >= Tmax) {return Tmax;}
+
+    T_old = Tdust; double dEdt_old = dEdt; Tdust = Tdust_guess; dEdt = dEdt_guess;
+    double dT_dustgas = T - Tdust;
+    do
+    {
+        dT_dustgas = T - Tdust;
+        T_secant = Tdust - dEdt * (Tdust - T_old) / (dEdt - dEdt_old);
+        T_secant = DMAX(DMIN(T_secant, T_upper), T_lower);
+        dEdt_old = dEdt;
+        dEdt = dust_dEdt_from_context_pure(T, T_secant, dust_absorption_rate, fdustmet_init, dedt_ctx);
+        fac = fabs(T_secant - Tdust) / (MIN_REAL_NUMBER + fabs(Tdust - T_old));
+        if(fac < 0.5) {
+            T_old = Tdust;
+            Tdust = T_secant;
+        } else {
+            T_old = Tdust;
+            Tdust = sqrt(T_lower * T_upper);
+            dEdt = dust_dEdt_from_context_pure(T, Tdust, dust_absorption_rate, fdustmet_init, dedt_ctx);
+            fac = 0.5;
+        }
+        if(dEdt > 0) {T_lower = Tdust;} else {T_upper = Tdust;}
+        n_iter++;
+        if(n_iter > MAXITER - 10) {
+            PRINT_WARNING("Warning: Dust temperature iteration converging slowly: ID=%lld iter=%d T=%g Tdust=%g Tdust_guess=%g T_upper=%g T_lower=%g dEdt=%g fac=%g.\n", (long long)i_id, n_iter, T, Tdust, Tdust_guess, T_upper, T_lower, dEdt, fac);
+            if(n_iter > MAXITER) {break;}
+        }
+    } while(fabs(dT_dustgas - (T - Tdust)) > 1.e-3 * fabs(T - Tdust));
+    (void)dEdt_lower;
+    return Tdust;
+}
+#endif /* COOLING */
+#endif /* RT_INFRARED && !RT_OPACITY_FROM_EXPLICIT_GRAINS && !GALSF_ISMDUSTCHEM_MODEL */
+
 KOKKOS_INLINE_FUNCTION
 double dust_dEdt(int i, double T, double Tdust, double dust_absorption_rate, double fdustmet_init, struct particle_data *pp, struct gas_cell_data *cell)
 {
@@ -512,6 +628,12 @@ double dust_dEdt(int i, double T, double Tdust, double dust_absorption_rate, dou
 KOKKOS_INLINE_FUNCTION
 double rt_eqm_dust_temp(int i, double T, double dust_absorption_rate, struct particle_data *pp, struct gas_cell_data *cell)
 {
+#if defined(RT_INFRARED) && !defined(RT_OPACITY_FROM_EXPLICIT_GRAINS) && !defined(GALSF_ISMDUSTCHEM_MODEL)
+    if(i >= 0 && pp[i].Type == 0) {
+        const struct dust_dEdt_context dedt_ctx = dust_dEdt_make_context(i, T, pp, cell);
+        return rt_eqm_dust_temp_from_context_pure(i, T, dust_absorption_rate, cell[i].Dust_Temperature, dedt_ctx);
+    }
+#endif
     double T_old, T_lower=0, T_upper=MAX_REAL_NUMBER, T_secant, Tdust_guess, Tdust, dEdt, dEdt_upper, dEdt_lower, fac, dEdt_guess, scalefac;
     double Tmax=1e10; // upper-bound dust temperature above which we definitely don't believe our detailed (tiny) dust abundance
     Tmax = MAX_DUST_TEMP; // this is now a global variable

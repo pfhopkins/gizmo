@@ -14,10 +14,20 @@
 #define GIZMO_GPU_NUMERIC_MACROS_H
 
 #ifdef GIZMO_GPU_COMPILER
+static inline __device__ __host__ int gizmo_gpu_isfinite(double x) {
+    /* Range check avoids `(x - x == 0.0)`, which clang/hipcc under default FP
+     * contraction fuses with an upstream `a * b` into `fma(a, b, -x) != 0`
+     * (the rounding residual), falsely returning 0 for almost every finite
+     * floating-point product on GPU. Also evaluates `x` only once. */
+    return (x >= -1.7976931348623157e+308) && (x <= 1.7976931348623157e+308);
+}
+static inline __device__ __host__ int gizmo_gpu_isnan(double x) {
+    return (x != x);
+}
 #undef isfinite
 #undef isnan
-#define isfinite(x) (((double)(x) == (double)(x)) && ((double)(x) - (double)(x) == 0.0))
-#define isnan(x) ((double)(x) != (double)(x))
+#define isfinite(x) gizmo_gpu_isfinite((double)(x))
+#define isnan(x)    gizmo_gpu_isnan((double)(x))
 #endif
 
 #endif /* GIZMO_GPU_NUMERIC_MACROS_H */

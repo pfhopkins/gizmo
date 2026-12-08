@@ -162,6 +162,8 @@ static int g_substep_dev_out_rows = 0;
 static int g_substep_host_out_cap = 0;
 static int g_substep_host_out_pinned = 0;
 static int g_substep_host_dyn_pinned = 0;
+static int g_substep_host_dyn_inflight = 0;
+static int g_substep_defer_out_dl    = 0;
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
 static struct transport_substep_cell_geom *g_substep_dev_geom_cells = nullptr;
 static struct transport_substep_cell_geom *g_substep_host_geom = nullptr;
@@ -288,8 +290,13 @@ static void hydro_substep_cells_release(void)
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
     hydro_substep_first_geom_release();
 #endif
+    if(g_substep_host_dyn_inflight) {
+        Kokkos::DefaultExecutionSpace().fence("hydro_substep_cells_release_dyn");
+        g_substep_host_dyn_inflight = 0;
+    }
     if(g_substep_dev_out)   {gizmo_gpu_free_device(g_substep_dev_out);   g_substep_dev_out = nullptr;}
     g_substep_dev_out_rows = 0;
+    g_substep_defer_out_dl = 0;
     if(g_substep_dev_dyn)   {gizmo_gpu_free_device(g_substep_dev_dyn);   g_substep_dev_dyn = nullptr;}
     g_substep_dev_dyn_cap = 0;
     if(g_substep_dev_cells) {gizmo_gpu_free_device(g_substep_dev_cells); g_substep_dev_cells = nullptr;}
@@ -405,6 +412,53 @@ void hydro_substep_host_cache_release(void)
     hydro_substep_dev_cache_release();
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
     hydro_substep_host_buffers_free();
+#endif
+}
+
+void hydro_substep_dev_cache_set_defer_out_dl(int defer)
+{
+#ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
+    g_substep_defer_out_dl = (defer != 0) ? 1 : 0;
+#else
+    (void)defer;
+#endif
+}
+
+void hydro_substep_dev_cache_note_stream_fenced(void)
+{
+#ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
+    g_substep_host_dyn_inflight = 0;
+#endif
+}
+
+int hydro_substep_dev_cache_is_cells_active(void)
+{
+#ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
+    return g_substep_dev_cells_active ? 1 : 0;
+#else
+    return 0;
+#endif
+}
+
+void hydro_substep_dev_cache_get_kick_views(int *n_csr_rows_out, int **dev_active_out,
+                                            void **dev_out_out, int *dev_out_rows_out,
+                                            void **dev_cells_out, int *dev_cells_slots_out,
+                                            int *dev_cells_active_out)
+{
+    if(n_csr_rows_out)      {*n_csr_rows_out      = g_substep_dev_csr_active ? g_substep_dev_csr_rows : 0;}
+    if(dev_active_out)      {*dev_active_out      = g_substep_dev_csr_active ? g_substep_dev_active : nullptr;}
+#ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
+    if(dev_out_out)         {*dev_out_out         = g_substep_dev_cells_active ? (void *)g_substep_dev_out : nullptr;}
+    if(dev_out_rows_out)    {*dev_out_rows_out    = g_substep_dev_cells_active ? g_substep_dev_out_rows : 0;}
+    if(dev_cells_out)       {*dev_cells_out       = g_substep_dev_cells_active ? (void *)g_substep_dev_cells : nullptr;}
+    if(dev_cells_slots_out) {*dev_cells_slots_out = g_substep_dev_cells_active ? g_substep_dev_cells_slots : 0;}
+    if(dev_cells_active_out){*dev_cells_active_out= g_substep_dev_cells_active ? 1 : 0;}
+#else
+    if(dev_out_out)         {*dev_out_out         = nullptr;}
+    if(dev_out_rows_out)    {*dev_out_rows_out    = 0;}
+    if(dev_cells_out)       {*dev_cells_out       = nullptr;}
+    if(dev_cells_slots_out) {*dev_cells_slots_out = 0;}
+    if(dev_cells_active_out){*dev_cells_active_out= 0;}
 #endif
 }
 
@@ -738,6 +792,12 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
         hydro_substep_cells_release();
         return;
     }
+    /* Guard pinned host staging buffer against overwrite if the previous sub-step ran
+     * asynchronously without a trailing stream fence (e.g. deferred HBM kick with n_exp_now==0). */
+    if(g_substep_host_dyn_inflight) {
+        Kokkos::DefaultExecutionSpace().fence("hydro_substep_sync_dyn_reuse");
+        g_substep_host_dyn_inflight = 0;
+    }
     if(n_act_up > n_act_pre && active_indices != nullptr) {
         const int n_pack_rem = n_act_up - n_act_pre;
 #ifdef _OPENMP
@@ -792,8 +852,10 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
         Kokkos::View<struct transport_substep_cell_dyn *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v(g_substep_dev_dyn, (size_t)n_delta);
         Kokkos::View<const struct transport_substep_cell_dyn *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v(g_substep_host_dyn, (size_t)n_delta);
         Kokkos::deep_copy(Kokkos::DefaultExecutionSpace(), d_v, h_v);
+        g_substep_host_dyn_inflight = 1;
     } else {
         gizmo_gpu_copy_to_device_staged(g_substep_dev_dyn, g_substep_host_dyn, (size_t)n_delta * sizeof(struct transport_substep_cell_dyn));
+        g_substep_host_dyn_inflight = 0;
     }
     /* Fast in-HBM scatter into g_substep_dev_cells (~0.1-0.2 ms at HBM bandwidth). */
     {
@@ -1081,15 +1143,20 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 }
             });
 
-            if(g_substep_host_out_pinned) {
-                Kokkos::View<struct transport_substep_out *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v(g_substep_host_out, (size_t)num_active);
-                Kokkos::View<const struct transport_substep_out *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v(g_substep_dev_out, (size_t)num_active);
-                Kokkos::DefaultExecutionSpace exec;
-                Kokkos::deep_copy(exec, h_v, d_v);
-                exec.fence("hydro_substep_first_out_dl");
+            if(g_substep_defer_out_dl && use_direct_cellp) {
+                /* Outputs remain in g_substep_dev_out in device HBM for the HBM kick kernel
+                 * immediately following on the same in-order stream (skipping D2H + CPU scatter). */
             } else {
-                gizmo_gpu_copy_to_host(g_substep_host_out, g_substep_dev_out,
-                                       (size_t)num_active * sizeof(struct transport_substep_out));
+                if(g_substep_host_out_pinned) {
+                    Kokkos::View<struct transport_substep_out *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v(g_substep_host_out, (size_t)num_active);
+                    Kokkos::View<const struct transport_substep_out *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v(g_substep_dev_out, (size_t)num_active);
+                    Kokkos::DefaultExecutionSpace exec;
+                    Kokkos::deep_copy(exec, h_v, d_v);
+                    exec.fence("hydro_substep_first_out_dl");
+                } else {
+                    gizmo_gpu_copy_to_host(g_substep_host_out, g_substep_dev_out,
+                                           (size_t)num_active * sizeof(struct transport_substep_out));
+                }
             }
             if(check_wakeup) {
                 gizmo_gpu_copy_to_host(&any_wakeup_host, d_any_wakeup, sizeof(int));
@@ -1105,7 +1172,9 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 gizmo_gpu_free_device(d_row_wakeup);
                 gizmo_gpu_free_device(d_tb_active);
             }
-            if(use_direct_cellp) {
+            if(g_substep_defer_out_dl && use_direct_cellp) {
+                /* Deferred to HBM kick kernel */
+            } else if(use_direct_cellp) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, num_active))
 #endif
@@ -1326,7 +1395,8 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
             const struct transport_level_rows klevels = levels;
             const double k_inv_a3inv = 1.0 / All.cf_a3inv;
             const double k_inv_atime = 1.0 / All.cf_atime;
-            gizmo_gpu_kernel_launch("hydro_substep_cached_compact_kernel", num_active, KOKKOS_LAMBDA(int aa) {
+            const bool defer_dl = (g_substep_defer_out_dl != 0 && use_direct_cellp);
+            auto cached_body = KOKKOS_LAMBDA(int aa) {
                 const int ii = active[aa];
                 const struct transport_substep_cell_compact &ci = cells[ii];
                 struct transport_substep_local local;
@@ -1375,7 +1445,15 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                     }
                 }
                 kout_c[aa] = tout;
-            });
+            };
+            if(defer_dl) {
+                /* Enqueue asynchronously on default in-order stream; the HBM kick kernel
+                 * runs next on the same stream and owns the fence + device error check. */
+                Kokkos::parallel_for("hydro_substep_cached_compact_kernel", num_active, cached_body);
+                return;
+            }
+            gizmo_gpu_kernel_launch("hydro_substep_cached_compact_kernel", num_active, cached_body);
+            g_substep_host_dyn_inflight = 0;
             if(g_substep_host_out_pinned) {
                 Kokkos::View<struct transport_substep_out *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v(g_substep_host_out, (size_t)num_active);
                 Kokkos::View<const struct transport_substep_out *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v(g_substep_dev_out, (size_t)num_active);

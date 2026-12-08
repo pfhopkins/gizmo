@@ -2321,6 +2321,15 @@ int ghost_require_no_live_pool_for_layout_change(const char *who)
     return 1;
 }
 int ghost_get_num_ghosts(void) { return NumGhostParticles; }
+const int *ghost_get_send_home_idx(int *count_out)
+{
+    if(NumPart_before_ghost < 0 || ghost_send_home_count <= 0 || ghost_send_home_idx == NULL) {
+        if(count_out) {*count_out = 0;}
+        return NULL;
+    }
+    if(count_out) {*count_out = ghost_send_home_count;}
+    return ghost_send_home_idx;
+}
 int ghost_get_epoch_high_water(void)
 {
     return (GhostPreviousEpochHighWater > GhostEpochHighWater) ? GhostPreviousEpochHighWater
