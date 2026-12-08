@@ -1,6 +1,6 @@
 # Stella cloud production flags (scripts/stella/Config_stella_cloud.sh), which do not set STARS_APPROACH_TIMESTEP: the run adds it; abundances from the start values
 STELLA_DEFAULTS
-GALSF_SFR_CRITERION=(64)
+GALSF_RESOLVEDISM_SF_CRITERION
 SGCHEM
 CHEMISTRYNETWORK=5
 METALS

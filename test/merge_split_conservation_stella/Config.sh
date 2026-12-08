@@ -1,6 +1,6 @@
 # Stella with the five-element live dust, chemistry network 17, no photoionization, and the supernova ejecta cell
 STELLA_DEFAULTS
-GALSF_SFR_CRITERION=(64)
+GALSF_RESOLVEDISM_SF_CRITERION
 SGCHEM
 CHEMISTRYNETWORK=17
 METALS

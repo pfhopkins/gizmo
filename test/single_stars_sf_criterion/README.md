@@ -1,6 +1,6 @@
 # single_stars_sf_criterion
 
-The star-formation criterion of IMF-sampled single stars (`GALSF_SFR_CRITERION=(64)` with the gas
+The star-formation criterion of IMF-sampled single stars (`GALSF_RESOLVEDISM_SF_CRITERION` with the gas
 collection `GALSF_RESOLVEDISM_SAMPLE_IMF`, which implies the star record), as the reference implementation: the density threshold; no star formation
 in a cell marked ionised; Jeans mass pi^(5/2)/6 c_s^3 / (G^(3/2) rho^(1/2)) below `FacSfThreshMJ` x `DesNumNgb` x m, with
 the physical density and the physical sound speed from the gas pressure; rate m / t_sf. After a birth the parent cell

@@ -1,6 +1,6 @@
 # Stella with chemistry network 17, no photoionization, the supernova ejecta cell and the origin labels through the stars (no live dust: with it the metal exchange is not the exact pairwise one the labels need)
 STELLA_DEFAULTS
-GALSF_SFR_CRITERION=(64)
+GALSF_RESOLVEDISM_SF_CRITERION
 SGCHEM
 CHEMISTRYNETWORK=17
 METALS

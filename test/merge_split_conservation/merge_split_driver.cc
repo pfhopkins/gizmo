@@ -278,7 +278,7 @@ static void test_merge_rates()
     check_rel("merge_rates:energy_rate_conserved_per_unit_mass", e_rate1, e_rate, fabs(e_rate));
 }
 
-#if (GALSF_RESOLVEDISM_SF_CRITERION & 64)
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION
 static void test_merge_sf_cooldown()
 {
     /* a cell under the star-formation cool-down and spawn block merged with a free one, either way round: the merged cool-down is the
@@ -364,7 +364,7 @@ int main(int argc, char **argv)
     test_merge();
     test_merge_energy();
     test_merge_rates();
-#if (GALSF_RESOLVEDISM_SF_CRITERION & 64)
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION
     test_merge_sf_cooldown();
 #endif
     test_nongas_never_touches_CellP();

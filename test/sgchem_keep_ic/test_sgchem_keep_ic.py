@@ -68,7 +68,7 @@ def test_default_resets_abundances(runs):
     assert np.all(x == [0.0, 1.0e-4, 0.0]), "without the flag the start is the default, whatever the IC holds"
 
 
-POPIII = (FLAG, "GALSF", "GALSF_RESOLVEDISM", "GALSF_RESOLVEDISM_SAMPLE_IMF", "GALSF_SFR_CRITERION=(64)", "GALSF_RESOLVEDISM_POPIII_STARS")
+POPIII = (FLAG, "GALSF", "GALSF_RESOLVEDISM", "GALSF_RESOLVEDISM_SAMPLE_IMF", "GALSF_RESOLVEDISM_SF_CRITERION", "GALSF_RESOLVEDISM_POPIII_STARS")
 
 
 @pytest.fixture(scope="module")

@@ -1,6 +1,6 @@
 # Stella cloud production flags (scripts/stella/Config_stella_cloud.sh) with the energy and mass step traces
 STELLA_DEFAULTS
-GALSF_SFR_CRITERION=(64)
+GALSF_RESOLVEDISM_SF_CRITERION
 SGCHEM
 CHEMISTRYNETWORK=5
 METALS

@@ -1,7 +1,7 @@
 # sgchem_cr_zero_before_first_star: the Stella production flags (as test/stella_fb_wakeup, network 5) with the zoom's cosmic-ray
 # flags: the rate scaled with the stars' field (CR_SCALE_WITH_G0) and exactly 0 until star formation has set in.
 STELLA_DEFAULTS
-GALSF_SFR_CRITERION=(64)
+GALSF_RESOLVEDISM_SF_CRITERION
 GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS
 SGCHEM
 CHEMISTRYNETWORK=5

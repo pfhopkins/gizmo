@@ -1,6 +1,6 @@
 # Stella default configuration (scripts/stella/Config_stella_wlm.sh), the production merge/split path
 STELLA_DEFAULTS
-GALSF_SFR_CRITERION=(64)
+GALSF_RESOLVEDISM_SF_CRITERION
 SGCHEM
 CHEMISTRYNETWORK=5
 METALS

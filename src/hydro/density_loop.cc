@@ -399,7 +399,7 @@ void density_finalize_post_runner(const std::vector<int>& active_list_concat,
         if (P[i].Type == 0) {
             /* Type==0 scatters: CellP[i].* fields. */
             CellP[i].Density = (MyFloat)accum.Rho;
-#if (GALSF_RESOLVEDISM_SF_CRITERION & 64)
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION
             CellP[i].SingleStarSpawnBlock = 0; /* density is fresh after a birth: the cell may form stars again */
 #endif
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION==5)||(HYDRO_FIX_MESH_MOTION==6))

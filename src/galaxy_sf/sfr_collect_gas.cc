@@ -84,7 +84,7 @@ static SscDonorSums *ssc_donor_sums(int n_gas)
     return ssc_donor;
 }
 
-#if defined(OUTPUT_ENERGY_STEP_TRACE) || (defined(TEST_SINGLE_STARS_PRINT_INVARIANT_CHECKS) && (GALSF_RESOLVEDISM_SF_CRITERION & 64))
+#if defined(OUTPUT_ENERGY_STEP_TRACE) || (defined(TEST_SINGLE_STARS_PRINT_INVARIANT_CHECKS) && defined(GALSF_RESOLVEDISM_SF_CRITERION))
 /* this rank's cells that granted mass, each once */
 static std::vector<int> ssc_record_donors(const std::vector<SscGrantRecord> &records)
 {
@@ -300,7 +300,7 @@ double single_stars_collect_gas(long long tot_spawned, long long tot_awaiting_ga
     }
 #endif
 
-#if defined(TEST_SINGLE_STARS_PRINT_INVARIANT_CHECKS) && (GALSF_RESOLVEDISM_SF_CRITERION & 64)
+#if defined(TEST_SINGLE_STARS_PRINT_INVARIANT_CHECKS) && defined(GALSF_RESOLVEDISM_SF_CRITERION)
     std::vector<int> net_donors; /* donors that lose mass in this collection */
     for(int j : ssc_record_donors(records)) {if(ssc_donor[j].grant > 0 && P[j].Type == 0) {net_donors.push_back(j);}}
 #endif
@@ -333,7 +333,7 @@ double single_stars_collect_gas(long long tot_spawned, long long tot_awaiting_ga
     }
     Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(counters);
 
-#if (GALSF_RESOLVEDISM_SF_CRITERION & 64)
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION
     /* donors cool down like the parent: no star until their density is recomputed, then none for the same fraction of
        their own free-fall time (kept if already longer).  Every cell a star drew gas from, including the donors of a
        failed draw whose gas went back (as on stella_dev, a06484e1f).  The records are kept on the donors' ranks, so
@@ -355,7 +355,7 @@ double single_stars_collect_gas(long long tot_spawned, long long tot_awaiting_ga
     std::vector<int> moved;
     for(ssc_star& t : S) {
         int ok = !t.active;
-#if (GALSF_RESOLVEDISM_SF_CRITERION & 64) /* the parent forms no star until its density is recomputed, then for a fraction of its free-fall time, whether or not the draw got its gas */
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION /* the parent forms no star until its density is recomputed, then for a fraction of its free-fall time, whether or not the draw got its gas */
         CellP[t.parent].SingleStarSpawnBlock = 1;
         if(All.SFCooldownFreeFallFraction > 0) {CellP[t.parent].SingleStarSFCooldown = All.SFCooldownFreeFallFraction * sqrt(3. * M_PI / (32. * All.G * t.rho_form * All.cf_a3inv));}
 #endif
@@ -391,7 +391,7 @@ double single_stars_collect_gas(long long tot_spawned, long long tot_awaiting_ga
                          t.M_drawn, (double)t.N_got * mu * UNIT_MASS_IN_SOLAR, t.R, (double)t.passes, (double)ok, (double)t.n_split, (double)t.n_remote, t.rho_form};
         rows.insert(rows.end(), row, row + SSC_LOG_COLS);
     }
-#if defined(TEST_SINGLE_STARS_PRINT_INVARIANT_CHECKS) && (GALSF_RESOLVEDISM_SF_CRITERION & 64)
+#if defined(TEST_SINGLE_STARS_PRINT_INVARIANT_CHECKS) && defined(GALSF_RESOLVEDISM_SF_CRITERION)
     for(int j : net_donors) { /* every donor is blocked and cools down as the parent does */
         double t_cool = (CellP[j].Density > 0) ? All.SFCooldownFreeFallFraction * sqrt(3. * M_PI / (32. * All.G * CellP[j].Density * All.cf_a3inv)) : 0;
         SINGLE_STAR_CHECK("donor_cooldown", CellP[j].SingleStarSpawnBlock == 1 && CellP[j].SingleStarSFCooldown >= (1 - 1.0e-12) * t_cool,

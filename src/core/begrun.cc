@@ -2729,7 +2729,7 @@ void read_parameter_file(char *fname)
       addr[nt] = &All.DustGrowthCoulombFactor;
       id[nt++] = REAL;
 #endif
-#if (GALSF_RESOLVEDISM_SF_CRITERION & 64)
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION
       strcpy(tag[nt], "FacSfThreshMJ");
       addr[nt] = &All.FacSfThreshMJ;
       id[nt++] = REAL;

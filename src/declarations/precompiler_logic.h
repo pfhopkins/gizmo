@@ -12,8 +12,8 @@
 
 /* the usual Stella set; each flag still works alone (scripts/stella holds the production configs). the flags the chemistry sources read stay in Config.sh, they see no other header */
 #ifdef STELLA_DEFAULTS
-#if !defined(SGCHEM) || !defined(METALS) || !defined(GALSF_SFR_CRITERION) || !defined(GALSF_RESOLVEDISM_TREECOL_PIXELS) || (!defined(GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES) && !defined(GALSF_RESOLVEDISM_RT_TABLE_BANDS) && !defined(ISRF_AND_CR_RATE_SCALE_WITH_RECENT_SFR)) /* the chemistry's FUV field: the stars' light in the tree, moment transport, or the uniform field of a patch scaled with its recent star formation */
-#error "STELLA_DEFAULTS: set SGCHEM, CHEMISTRYNETWORK, METALS, GALSF_SFR_CRITERION=(64), GALSF_RESOLVEDISM_TREECOL_PIXELS=12 and the FUV field (GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES, GALSF_RESOLVEDISM_RT_TABLE_BANDS or ISRF_AND_CR_RATE_SCALE_WITH_RECENT_SFR) in Config.sh"
+#if !defined(SGCHEM) || !defined(METALS) || !defined(GALSF_RESOLVEDISM_SF_CRITERION) || !defined(GALSF_RESOLVEDISM_TREECOL_PIXELS) || (!defined(GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES) && !defined(GALSF_RESOLVEDISM_RT_TABLE_BANDS) && !defined(ISRF_AND_CR_RATE_SCALE_WITH_RECENT_SFR)) /* the chemistry's FUV field: the stars' light in the tree, moment transport, or the uniform field of a patch scaled with its recent star formation */
+#error "STELLA_DEFAULTS: set SGCHEM, CHEMISTRYNETWORK, METALS, GALSF_RESOLVEDISM_SF_CRITERION, GALSF_RESOLVEDISM_TREECOL_PIXELS=12 and the FUV field (GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES, GALSF_RESOLVEDISM_RT_TABLE_BANDS or ISRF_AND_CR_RATE_SCALE_WITH_RECENT_SFR) in Config.sh"
 #endif
 #ifndef COOLING
 #define COOLING
@@ -538,16 +538,15 @@
 #endif
 
 
-#if defined(GALSF_RESOLVEDISM_SF_CRITERION) && !defined(SINGLE_STAR_SINK_FORMATION) /* before the alias below: on a later inclusion of this file both are defined */
-#error "GALSF_RESOLVEDISM_SF_CRITERION is derived from GALSF_SFR_CRITERION, not a Config.sh switch: set GALSF_SFR_CRITERION=(64)"
-#endif
 #ifdef GALSF_SFR_CRITERION // flag for pure cross-compatibility [identical functionality, just ease-of-use for galaxy simulators here]
 #define SINGLE_STAR_SINK_FORMATION GALSF_SFR_CRITERION
 #endif
-#if defined(GALSF_SFR_CRITERION) && defined(GALSF_RESOLVEDISM_SAMPLE_IMF) /* single stars that collect their gas: GALSF_SFR_CRITERION selects the single-star criterion (galaxy_sf/sfr_eff.cc), not the sink-formation one */
-#define GALSF_RESOLVEDISM_SF_CRITERION (GALSF_SFR_CRITERION)
-#if ((GALSF_RESOLVEDISM_SF_CRITERION) != 64)
-#error "single stars (GALSF_RESOLVEDISM_SAMPLE_IMF): GALSF_SFR_CRITERION=(64) (Jeans mass) is the only star-formation criterion"
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION /* the single-star star-formation criterion (galaxy_sf/sfr_eff.cc): its own switch, so no sink-formation macro is defined in a single-star build */
+#ifndef GALSF_RESOLVEDISM_SAMPLE_IMF
+#error "GALSF_RESOLVEDISM_SF_CRITERION requires the gas collection (GALSF_RESOLVEDISM_SAMPLE_IMF)"
+#endif
+#if defined(GALSF_SFR_CRITERION) || defined(SINGLE_STAR_SINK_FORMATION)
+#error "GALSF_RESOLVEDISM_SF_CRITERION is the single-star criterion: do not also set GALSF_SFR_CRITERION (the galaxy/sink criteria)"
 #endif
 #endif
 
@@ -1204,11 +1203,11 @@
 #define  GALSF_GENERATIONS     1    /*!< Number of star particles that may be created per gas particle */
 #endif
 
-#if defined(GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF) && !(GALSF_RESOLVEDISM_SF_CRITERION & 64)
-#error "GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF requires the single-star criterion (GALSF_RESOLVEDISM_SAMPLE_IMF, GALSF_SFR_CRITERION=(64))"
+#if defined(GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF) && !defined(GALSF_RESOLVEDISM_SF_CRITERION)
+#error "GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF requires the single-star criterion (GALSF_RESOLVEDISM_SF_CRITERION)"
 #endif
-#if defined(GALSF_RESOLVEDISM_SF_CONVERGING_FLOW_ONLY) && !(GALSF_RESOLVEDISM_SF_CRITERION & 64)
-#error "GALSF_RESOLVEDISM_SF_CONVERGING_FLOW_ONLY requires the single-star criterion (GALSF_RESOLVEDISM_SAMPLE_IMF, GALSF_SFR_CRITERION=(64))"
+#if defined(GALSF_RESOLVEDISM_SF_CONVERGING_FLOW_ONLY) && !defined(GALSF_RESOLVEDISM_SF_CRITERION)
+#error "GALSF_RESOLVEDISM_SF_CONVERGING_FLOW_ONLY requires the single-star criterion (GALSF_RESOLVEDISM_SF_CRITERION)"
 #endif
 #if defined(HOT_GAS_TIMESTEP_SYNC) && defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
 #error "HOT_GAS_TIMESTEP_SYNC asks inactive cells for their step, which refreezes their dilation factor"
@@ -1262,8 +1261,8 @@
 #if defined(COSMIC_RAY_FLUID) && defined(GALSF_RESOLVEDISM) && !defined(CRFLUID_STREAMING_LOSS_CAPPED_AT_CR_SPEED)
 #define CRFLUID_STREAMING_LOSS_CAPPED_AT_CR_SPEED /* single stars: the Alfven speed in the streaming loss is at most the CR speed */
 #endif
-#if defined(GALSF_RESOLVEDISM) && (defined(GALSF_FB_FIRE_STELLAREVOLUTION) || defined(SINGLE_STAR_SINK_DYNAMICS) || (defined(SINGLE_STAR_SINK_FORMATION) && !defined(GALSF_RESOLVEDISM_SF_CRITERION))) /* no hybrid yet: a star without a single-star record is no feedback source in a single-star build, and the SF entry is shared */
-#error "single stars (GALSF_RESOLVEDISM) are not combined with FIRE stellar evolution or STARFORGE sinks (GALSF_FB_FIRE_STELLAREVOLUTION, FIRE_PHYSICS_DEFAULTS, SINGLE_STAR_SINK_DYNAMICS, SINGLE_STAR_SINK_FORMATION); GALSF_SFR_CRITERION=(64) only with the gas collection (GALSF_RESOLVEDISM_SAMPLE_IMF)"
+#if defined(GALSF_RESOLVEDISM) && (defined(GALSF_FB_FIRE_STELLAREVOLUTION) || defined(SINGLE_STAR_SINK_DYNAMICS) || defined(SINGLE_STAR_SINK_FORMATION)) /* no hybrid yet: a star without a single-star record is no feedback source in a single-star build, and the SF entry is shared */
+#error "single stars (GALSF_RESOLVEDISM) are not combined with FIRE stellar evolution or STARFORGE sinks (GALSF_FB_FIRE_STELLAREVOLUTION, FIRE_PHYSICS_DEFAULTS, SINGLE_STAR_SINK_DYNAMICS, SINGLE_STAR_SINK_FORMATION, i.e. GALSF_SFR_CRITERION); the single-star criterion is GALSF_RESOLVEDISM_SF_CRITERION"
 #endif
 #if defined(COSMIC_RAY_FLUID) && defined(GALSF_FB_MECHANICAL) && (defined(GALSF_FB_FIRE_STELLAREVOLUTION) || (defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES)))
 #define MECHFB_CR_INJECTION /* the mechanical feedback loop injects CRs (supernovae and fast winds) */
@@ -2546,8 +2545,8 @@
 #if defined(OUTPUT_MASS_METAL_ENERGY_LEDGER) && defined(GALSF) && !defined(METALS)
 #error "OUTPUT_MASS_METAL_ENERGY_LEDGER: the star-formation and feedback rows need METALS"
 #endif
-#if defined(GALSF_RESOLVEDISM_POPIII_STARS) && (!(GALSF_RESOLVEDISM_SF_CRITERION & 64) || !defined(GALSF_RESOLVEDISM_SAMPLE_IMF) || !defined(SGCHEM) || !defined(METALS))
-#error "GALSF_RESOLVEDISM_POPIII_STARS needs the single-star criterion (GALSF_SFR_CRITERION=(64)), the gas collection, SGCHEM (H2 fraction) and METALS"
+#if defined(GALSF_RESOLVEDISM_POPIII_STARS) && (!defined(GALSF_RESOLVEDISM_SF_CRITERION) || !defined(GALSF_RESOLVEDISM_SAMPLE_IMF) || !defined(SGCHEM) || !defined(METALS))
+#error "GALSF_RESOLVEDISM_POPIII_STARS needs the single-star criterion (GALSF_RESOLVEDISM_SF_CRITERION), the gas collection, SGCHEM (H2 fraction) and METALS"
 #endif
 #if defined(SGCHEM_UVB_TREECOL_SHIELDING) && (!defined(SGCHEM) || !defined(GALSF_RESOLVEDISM_TREECOL_PIXELS))
 #error "SGCHEM_UVB_TREECOL_SHIELDING needs SGCHEM and the TreeCol pixel columns (GALSF_RESOLVEDISM_TREECOL_PIXELS)"

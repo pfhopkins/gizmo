@@ -536,7 +536,7 @@ struct global_data_all_processes
   double DustGrowthTimescaleGyr;     /*!< dust growth time at n=1, T=100 K, solar metallicity [Gyr] */
   double DustGrowthCoulombFactor;    /*!< Coulomb enhancement of growth (1 = none) */
 #endif
-#if (GALSF_RESOLVEDISM_SF_CRITERION & 64)
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION
   double FacSfThreshMJ;              /*!< SF only where the Jeans mass is below FacSfThreshMJ x DesNumNgb x cell mass */
   double SFCooldownFreeFallFraction; /*!< after a birth the parent cell forms no star for this fraction of its free-fall time */
 #endif

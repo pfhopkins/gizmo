@@ -1514,7 +1514,7 @@ int merge_particles_ij(int i, int j, double target_share)
         CellP[j].MolecularMassFraction = f_neutral * CellP[j].MolecularMassFraction_perNeutralH;
     }
 #endif
-#if (GALSF_RESOLVEDISM_SF_CRITERION & 64)
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION
     CellP[j].SingleStarSFCooldown = wt_j*CellP[j].SingleStarSFCooldown + wt_i*CellP[i].SingleStarSFCooldown; /* the star-formation cool-down follows the gas mass */
     CellP[j].SingleStarSpawnBlock = (CellP[i].SingleStarSpawnBlock || CellP[j].SingleStarSpawnBlock) ? 1 : 0; /* the merged density is stale if either part's is */
 #endif

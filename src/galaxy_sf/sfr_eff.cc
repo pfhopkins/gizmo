@@ -231,7 +231,7 @@ double get_starformation_rate(int i, int mode)
     tsfr = sqrt(All.PhysDensThresh / (CellP[i].Density * All.cf_a3inv)) * All.MaxSfrTimescale; /* set default SFR timescale to scale appropriately with the gas dynamical time */
     rateOfSF = P[i].Mass / tsfr; /* 'normal' sfr from density law above */
     if(tsfr<=0 || rateOfSF<=0 || flag==0) {return 0;} /* nonsense here, return 0 */
-#if (GALSF_RESOLVEDISM_SF_CRITERION & 64) /* single stars (the reference implementation's criterion): no SF in ionised cells, Jeans mass below FacSfThreshMJ x N_ngb x m */
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION /* single stars (the reference implementation's criterion): no SF in ionised cells, Jeans mass below FacSfThreshMJ x N_ngb x m */
     {
 #ifdef GALSF_FB_FIRE_RT_HIIHEATING
         if(CellP[i].DelayTimeHII > 0) {return 0;}
@@ -835,7 +835,7 @@ void star_formation_parent_routine(void)
 #ifdef GALSF_FB_TURNOFF_COOLING
         if(CellP[idx].DelayTimeCoolingSNe > 0) {res.flag = 1; CellP[idx].DelayTimeCoolingSNe -= res.dtime;}
 #endif
-#if (GALSF_RESOLVEDISM_SF_CRITERION & 64)
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION
         if(CellP[idx].SingleStarSpawnBlock) {res.flag = 1;} /* a star formed here: wait for the density to be recomputed */
         if(CellP[idx].SingleStarSFCooldown > 0) {res.flag = 1; CellP[idx].SingleStarSFCooldown -= res.dtime; if(CellP[idx].SingleStarSFCooldown < 0) {CellP[idx].SingleStarSFCooldown = 0;}} /* free-fall cool-down after a birth */
 #endif
