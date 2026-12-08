@@ -912,14 +912,19 @@ void cbe_heatflux_lambda_and_skew(const double S[3][3],const double qtilde[3],
 {
     for(int k=0;k<3;k++)lambda_out[k]=0.0;
     double trS=0.0;for(int k=0;k<NUMDIMS;k++)trS+=S[k][k];
-    const double fl=DMAX(MIN_REAL_NUMBER,DMAX(trS,0.0)*1.0e-12);
-    double A[3][3]={{0,0,0},{0,0,0},{0,0,0}};
-    for(int i=0;i<NUMDIMS;i++)for(int j=0;j<NUMDIMS;j++)A[i][j]=2.0*S[i][j]+((i==j)?trS:0.0);
-    bool ok=cbe_heatflux_solve_sym(A,qtilde,lambda_out,0.0);
-    if(!ok)ok=cbe_heatflux_solve_sym(A,qtilde,lambda_out,fl);
+    const double s_scale=trS/(double)NUMDIMS;
+    if(!(s_scale>MIN_REAL_NUMBER)){*shat_worst=0.0;return;}
+    const double inv_s=1.0/s_scale, fl=1.0e-12;
+    double Sn[3][3]={{0,0,0},{0,0,0},{0,0,0}}, An[3][3]={{0,0,0},{0,0,0},{0,0,0}}, qn[3]={0,0,0};
+    for(int i=0;i<NUMDIMS;i++) {
+        qn[i]=qtilde[i]*inv_s;
+        for(int j=0;j<NUMDIMS;j++) { Sn[i][j]=S[i][j]*inv_s; An[i][j]=2.0*Sn[i][j]+((i==j)?(double)NUMDIMS:0.0); }
+    }
+    bool ok=cbe_heatflux_solve_sym(An,qn,lambda_out,0.0);
+    if(!ok)ok=cbe_heatflux_solve_sym(An,qn,lambda_out,fl);
     double Sinv_l[3]={0,0,0};
-    if(ok){ok=cbe_heatflux_solve_sym(S,lambda_out,Sinv_l,0.0);if(!ok)ok=cbe_heatflux_solve_sym(S,lambda_out,Sinv_l,fl);}
-    double z=0.0;for(int k=0;k<NUMDIMS;k++)z+=lambda_out[k]*Sinv_l[k];
+    if(ok){ok=cbe_heatflux_solve_sym(Sn,lambda_out,Sinv_l,0.0);if(!ok)ok=cbe_heatflux_solve_sym(Sn,lambda_out,Sinv_l,fl);}
+    double z=0.0;for(int k=0;k<NUMDIMS;k++)z+=lambda_out[k]*Sinv_l[k]*inv_s;
     *shat_worst=(ok&&z>0.0&&isfinite(z))?3.0*sqrt(z):0.0;
 }
 #endif
@@ -1140,11 +1145,18 @@ void cbe_flux_collisional_hllc(double rho_L, double vn_L, const double v_L[3], d
     const double P_star = (P_L * eta_R - P_R * eta_L + eta_L * eta_R * (vn_R - vn_L)) * (-inv_deta);
     if(!(P_star > 0.0)) return;
 #if defined(CBE_INTEGRATOR_HEATFLUX)
-    const bool star_left=(S_star>=0.0);const double *v_side_star=star_left?v_L:v_R;
-    const double rho_side_star=star_left?rho_L:rho_R,S_side_star=star_left?S_L:S_R,vn_side_star=star_left?vn_L:vn_R;
-    const double denom_star=S_side_star-S_star;
-    double rho_star=0.0,u_star[3]={v_side_star[0],v_side_star[1],v_side_star[2]};
-    if(fabs(denom_star)>MIN_REAL_NUMBER){rho_star=rho_side_star*(S_side_star-vn_side_star)/denom_star;for(int k=0;k<NUMDIMS;k++)u_star[k]+=(S_star-vn_side_star)*n_hat[k];}
+    double rho_star=0.0,u_star[3]={0,0,0};
+    if(fabs(S_star)<=1.0e-12*DMAX(c_star,MIN_REAL_NUMBER)) {
+        const double rsum=rho_L+rho_R;
+        if(rsum>MIN_REAL_NUMBER) rho_star=2.0*rho_L*rho_R/rsum;
+        for(int k=0;k<NUMDIMS;k++) u_star[k]=0.5*(v_L[k]+v_R[k])+(S_star-0.5*(vn_L+vn_R))*n_hat[k];
+    } else {
+        const bool star_left=(S_star>0.0);const double *v_side_star=star_left?v_L:v_R;
+        const double rho_side_star=star_left?rho_L:rho_R,S_side_star=star_left?S_L:S_R,vn_side_star=star_left?vn_L:vn_R;
+        const double denom_star=S_side_star-S_star;
+        for(int k=0;k<3;k++) u_star[k]=v_side_star[k];
+        if(fabs(denom_star)>MIN_REAL_NUMBER){rho_star=rho_side_star*(S_side_star-vn_side_star)/denom_star;for(int k=0;k<NUMDIMS;k++)u_star[k]+=(S_star-vn_side_star)*n_hat[k];}
+    }
 #endif
     if(motion_policy == CBE_FACE_VEL_PRESCRIBED) {
         const bool sample_left = (S_star >= 0.0);

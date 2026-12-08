@@ -456,7 +456,7 @@ void cbe_evaluate_face_core(
     double Gc[CBE_INTEGRATOR_NMOMENTS]; for(int k=0;k<CBE_INTEGRATOR_NMOMENTS;k++) Gc[k]=0.0;
     double rho_i_cell = 0.0, rho_j_cell = 0.0;
 #if defined(CBE_INTEGRATOR_HEATFLUX)
-    double H_NS[3][3]={{0,0,0},{0,0,0},{0,0,0}};
+    double H_NS[3][3]={{0,0,0},{0,0,0},{0,0,0}}, Q_NS[3]={0,0,0};
 #endif
     if(face.collision_sigma_over_mass > 0) {
         double pi[3]={0,0,0}, pj[3]={0,0,0}, Ti[3][3]={{0,0,0},{0,0,0},{0,0,0}}, Tj[3][3]={{0,0,0},{0,0,0},{0,0,0}};
@@ -513,6 +513,13 @@ void cbe_evaluate_face_core(
                     for(int a=0;a<NUMDIMS;a++)for(int b=a;b<NUMDIMS;b++) {
                         const double delta=(a==b)?1.0:0.0;
                         H_NS[a][b]=2.0*jn*(delta+2.0*A_hat[a]*A_hat[b])/((double)NUMDIMS+2.0);
+                        if(a!=b) H_NS[b][a]=H_NS[a][b];
+                    }
+                    double trH=0.0; for(int a=0;a<NUMDIMS;a++) trH+=H_NS[a][a];
+                    for(int a=0;a<NUMDIMS;a++) {
+                        const double vf_a=0.5*(vi[a]+vj[a]);
+                        double Hb=0.0; for(int b=0;b<NUMDIMS;b++) Hb+=H_NS[a][b]*(0.5*(vi[b]+vj[b]));
+                        Q_NS[a]=2.0*Hb+vf_a*trH;
                     }
                 }
             }
@@ -607,6 +614,8 @@ void cbe_evaluate_face_core(
 #if defined(CBE_INTEGRATOR_HEATFLUX)
             for(int a=0;a<NUMDIMS;a++)for(int b=a;b<NUMDIMS;b++)
                 out.moments_dt[m][cbe_T_idx(a,b)]-=frac*H_NS[a][b];
+            for(int a=0;a<NUMDIMS;a++)
+                out.moments_dt[m][cbe_q_idx(a)]-=frac*Q_NS[a];
 #endif
             if(out.out_mass_dt && Gc[0] > 0.0)
                 out.out_mass_dt[m] += frac * Gc[0];
