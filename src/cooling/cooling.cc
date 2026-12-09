@@ -1246,7 +1246,9 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
 #ifdef RT_INFRARED
     const double Tdust_entry = cell[target].Dust_Temperature; /* the dust solve starts from the stored dust temperature and writes its answer back: each trial energy starts it from the start-of-step value, not from the previous trial's */
 #endif
+    double last_u_eval = -1.0;
     auto cooling_residual_u_du = [&](double u_trial, double du) { /* control the *relative* error on the *change* in u */
+        last_u_eval = u_trial;
 #ifdef RT_INFRARED
         cell[target].Dust_Temperature = Tdust_entry;
 #endif
@@ -1264,40 +1266,110 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
     };
     double du_net = cooling_residual_u_du(u, u - u_old), du_net_upper = du_net, du_net_lower = du_net;
 
-    /* bracketing */
+    /* Net cooling (du_net > 0) is bracketed and solved directly in x = ln(u/u_old) so the
+       cached endpoint residuals satisfy f_a == x_residual(x_a) and f_b == x_residual(x_b)
+       exactly without redundant endpoint re-evaluations; net heating (du_net < 0) is
+       bracketed and solved in x = u - u_old. */
+    const int solve_in_log = (du_net > 0);
+    auto x_residual = [&](double x) {
+        return solve_in_log ? cooling_residual_u_du(u_old * exp(x), u_old * expm1(x))
+                            : cooling_residual_u_du(u_old + x, x);
+    };
+
+    /* Downhill-first bracketing carrying the tight near end of the bracket, with an
+       opposite-side fallback if a non-monotonic residual fails to bracket in the primary
+       direction. */
     double u_step_fac = 1.1;
+    double x_a = 0.0, x_b = 0.0;
     int bracket_iter = 0, skip_rootfind = 0;
-    while(du_net_upper * du_net_lower > 0 && bracket_iter<MAXITER){
-        if((u_lower <= u_min) && (du_net_lower > 0) && (du_net_upper > 0)){skip_rootfind = 1; break;} // will never find the root because bouncing off the lower limit
-        u_upper *= u_step_fac; 
-        du_net_upper = cooling_residual_u_du(u_upper, u_upper - u_old);
-	if(du_net*du_net_upper < 0){u_lower = u; du_net_lower = du_net; break;} // let u_upper and u_old be the brackets
-	u_lower = DMAX(u_lower/u_step_fac,u_min); // bound u_lower because we don't trust cooling function below this
-        du_net_lower = cooling_residual_u_du(u_lower, u_lower - u_old);
-	if(du_net*du_net_lower < 0){u_upper = u; du_net_upper = du_net; break;} // let u_lower an u_old be the brackets
-        u_step_fac *= 1.1;
-        bracket_iter++;
+    if(du_net > 0) {
+        if(u_lower <= u_min) {
+            skip_rootfind = 1;
+        } else {
+            const double x_min = (u_min > 0.0) ? log(u_min / u_old) : -700.0;
+            int at_floor = 0;
+            while(du_net_upper * du_net_lower > 0 && bracket_iter < MAXITER) {
+                if((at_floor || u_lower <= u_min) && (du_net_lower > 0) && (du_net_upper > 0)) {skip_rootfind = 1; break;}
+                const double x_prev = x_b, u_prev = u_lower, f_prev = du_net_lower;
+                x_b = DMAX(x_b - log(u_step_fac), x_min);
+                at_floor = (x_b <= x_min);
+                u_lower = (at_floor && u_min > 0.0) ? u_min : (u_old * exp(x_b));
+                du_net_lower = x_residual(x_b);
+                if(du_net * du_net_lower <= 0 || !isfinite(du_net_lower)) {
+                    x_a = x_prev; u_upper = u_prev; du_net_upper = f_prev;
+                    break;
+                }
+                x_a = x_b; u_upper = u_lower; du_net_upper = du_net_lower;
+                u_step_fac *= 1.1;
+                bracket_iter++;
+            }
+            if(!skip_rootfind && (du_net_upper * du_net_lower > 0) && isfinite(du_net_lower)) {
+                /* Defensive uphill fallback for non-monotonic residuals. */
+                x_a = 0.0; x_b = 0.0; u_upper = u_lower = u_old;
+                du_net_upper = du_net_lower = du_net; u_step_fac = 1.1; bracket_iter = 0;
+                while(du_net_upper * du_net_lower > 0 && bracket_iter < MAXITER) {
+                    const double x_prev = x_a, u_prev = u_upper, f_prev = du_net_upper;
+                    x_a += log(u_step_fac);
+                    u_upper = u_old * exp(x_a);
+                    du_net_upper = x_residual(x_a);
+                    if(du_net * du_net_upper <= 0 || !isfinite(du_net_upper)) {
+                        x_b = x_prev; u_lower = u_prev; du_net_lower = f_prev;
+                        break;
+                    }
+                    x_b = x_a; u_lower = u_upper; du_net_lower = du_net_upper;
+                    u_step_fac *= 1.1;
+                    bracket_iter++;
+                }
+            }
+        }
+    } else if(du_net < 0) {
+        while(du_net_upper * du_net_lower > 0 && bracket_iter < MAXITER) {
+            const double x_prev = x_a, u_prev = u_upper, f_prev = du_net_upper;
+            u_upper *= u_step_fac;
+            x_a = u_upper - u_old;
+            du_net_upper = x_residual(x_a);
+            if(du_net * du_net_upper <= 0 || !isfinite(du_net_upper)) {
+                x_b = x_prev; u_lower = u_prev; du_net_lower = f_prev;
+                break;
+            }
+            x_b = x_a; u_lower = u_upper; du_net_lower = du_net_upper;
+            u_step_fac *= 1.1;
+            bracket_iter++;
+        }
+        if((du_net_upper * du_net_lower > 0) && isfinite(du_net_upper)) {
+            /* Defensive downhill fallback for non-monotonic residuals. */
+            x_a = 0.0; x_b = 0.0; u_upper = u_lower = u_old;
+            du_net_upper = du_net_lower = du_net; u_step_fac = 1.1; bracket_iter = 0;
+            while(du_net_upper * du_net_lower > 0 && bracket_iter < MAXITER) {
+                if(u_lower <= u_min) {break;}
+                const double x_prev = x_b, u_prev = u_lower, f_prev = du_net_lower;
+                u_lower = DMAX(u_lower / u_step_fac, u_min);
+                x_b = u_lower - u_old;
+                du_net_lower = x_residual(x_b);
+                if(du_net * du_net_lower <= 0 || !isfinite(du_net_lower)) {
+                    x_a = x_prev; u_upper = u_prev; du_net_upper = f_prev;
+                    break;
+                }
+                x_a = x_b; u_upper = u_lower; du_net_upper = du_net_lower;
+                u_step_fac *= 1.1;
+                bracket_iter++;
+            }
+        }
     }
     if(fabs(du_net_upper) < MIN_REAL_NUMBER || !isfinite(du_net_upper)) {u=u_upper;}
     else if(fabs(du_net_lower) < MIN_REAL_NUMBER || !isfinite(du_net_lower)) {u=u_lower;}
     else {
         if(!skip_rootfind){ // assuming we're not bouncing off the min temp
             if((du_net_upper * du_net_lower >= 0) || isnan(du_net_lower) || isnan(du_net_upper)) {PRINT_WARNING("Could not bracket cooling solution. ID=%lld u_min=%g u=%g u_lower=%g u_upper=%g f_lower=%g f_upper=%g\n", (long long)(long long)target /* particle index */, u_min, u, u_lower,u_upper, du_net_lower, du_net_upper); endrun(10);}
-            
+
             /* core iteration to convergence. Net cooling is solved in x = ln(u/u_old), passing u_trial = u_old*exp(x)
                explicitly (so huge cooling factors never underflow u_old + du to 0) and du = u_old*expm1(x) for accuracy
-               near x = 0. Scaling rel_tol by 1/max(1, |x_b|) keeps the accepted log-width <= 1e-2 even for large cooling
-               factors while remaining relative to |du| near x = 0. Net heating is solved for the change in u. */
-            const int solve_in_log = (du_net > 0);
-            auto x_residual = [&](double x) {
-                return solve_in_log ? cooling_residual_u_du(u_old * exp(x), u_old * expm1(x))
-                                    : cooling_residual_u_du(u_old + x, x);
-            };
-            const double x_a = solve_in_log ? log(u_upper / u_old) : (u_upper - u_old);
-            const double x_b = solve_in_log ? log(u_lower / u_old) : (u_lower - u_old);
-            const double f_a = solve_in_log ? x_residual(x_a) : du_net_upper;
-            const double f_b = solve_in_log ? x_residual(x_b) : du_net_lower;
-            const double rel_tol_use = solve_in_log ? (1e-2 / DMAX(1.0, fabs(x_b))) : 1e-2;
+               near x = 0. Scaling rel_tol by 1/max(1, max(|x_a|, |x_b|)) keeps the accepted log-width <= 1e-2 even for large
+               cooling factors (and covers the uphill fallback) while remaining relative to |du| near x = 0. Net heating is
+               solved for the change in u. */
+            const double f_a = du_net_upper;
+            const double f_b = du_net_lower;
+            const double rel_tol_use = solve_in_log ? (1e-2 / DMAX(1.0, DMAX(fabs(x_a), fabs(x_b)))) : 1e-2;
             BrentRootfindResult rfr = brent_rootfind(x_residual, x_a, x_b,
                                                     f_a, f_b,
                                                     rel_tol_use, solve_in_log ? 1e-15 : (1e-15 * u_old), MAXITER);
@@ -1310,6 +1382,15 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
             u = DMAX(u_min,u);
         } else {u = u_min;}
     }
+
+#if defined(RADTRANSFER) || defined(RT_INFRARED) || defined(OUTPUT_DUST_TEMPERATURE) || defined(OUTPUT_COOLRATE_DETAIL) || defined(OUTPUT_MOLECULAR_FRACTION)
+    /* Ensure RT/dust/diagnostic cooling side effects (Dust_Temperature, Radiation_Temperature_CoolingWeighted,
+       Lambda_RadiativeCooling_toRHDBins[], and optional cooling-rate/molecular diagnostics) correspond to
+       the exact returned energy u when Brent returns a non-latest endpoint or u was clamped to u_min. */
+    if(isfinite(u) && u != last_u_eval) {
+        cooling_residual_u_du(u, u - u_old);
+    }
+#endif
 
     double specific_energy_codeunits_toreturn = u / UNIT_SPECEGY_IN_CGS;    /* in internal units */
     /* solve the chemical state once at the converged energy, outside the iteration: this is the key

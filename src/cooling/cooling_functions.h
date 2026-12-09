@@ -139,6 +139,17 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
     Thi = Tlow + tables->cooling->deltaT;
     fhi = t - j;
     flow = 1 - fhi;
+    const double temp_lin = pow(10.0, logT);
+    const double yHe = yhelium(target, pp);
+    /* Hoist loop-invariant cooling table interpolations (only collisional ionization ge* rates
+     * carry EPSILON_SMALL floors; recombination aHp/aHep/aHepp/ad rates remain unfloored). */
+    aHp   = flow * tables->cooling->AlphaHp[j]   + fhi * tables->cooling->AlphaHp[jp];
+    aHep  = flow * tables->cooling->AlphaHep[j]  + fhi * tables->cooling->AlphaHep[jp];
+    aHepp = flow * tables->cooling->AlphaHepp[j] + fhi * tables->cooling->AlphaHepp[jp];
+    ad    = flow * tables->cooling->Alphad[j]    + fhi * tables->cooling->Alphad[jp];
+    geH0  = DMAX(flow * tables->cooling->GammaeH0[j]  + fhi * tables->cooling->GammaeH0[jp],  EPSILON_SMALL);
+    geHe0 = DMAX(flow * tables->cooling->GammaeHe0[j] + fhi * tables->cooling->GammaeHe0[jp], EPSILON_SMALL);
+    geHep = DMAX(flow * tables->cooling->GammaeHep[j] + fhi * tables->cooling->GammaeHep[jp], EPSILON_SMALL);
     if(*ne_guess == 0)
     {
         *ne_guess = 1.0;
@@ -148,6 +159,11 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
     double local_gammamultiplier = return_local_gammamultiplier_impl(target, cell, tables);
     double nHcgs = HYDROGEN_MASSFRAC * rho / PROTONMASS_CGS;
     if(shieldfac < 0) {shieldfac = return_uvb_shieldfac(target, local_gammamultiplier*tables->cooling->gJH0/1.0e-12, nHcgs, logT, cell);}
+#if !defined(RT_DISABLE_UV_BACKGROUND)
+    const double uvb_H0_num  = (tables->cooling->J_UV == 0) ? 0.0 : (return_uvb_HI_rate_unshielded(local_gammamultiplier, tables) * shieldfac);
+    const double uvb_He0_num = (tables->cooling->J_UV == 0) ? 0.0 : (tables->cooling->gJHe0 * local_gammamultiplier * shieldfac);
+    const double uvb_Hep_num = (tables->cooling->J_UV == 0) ? 0.0 : (tables->cooling->gJHep * local_gammamultiplier * shieldfac);
+#endif
     n_elec = *ne_guess; if(!isfinite(n_elec)) {n_elec=1;}
     neold = n_elec; niter = 0;
     double dt = 0, fac_noneq_cgs = 0, necgs = n_elec * nHcgs, ne_lower=0, ne_upper=2.;
@@ -159,13 +175,27 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
     fac_noneq_cgs = (dt * UNIT_TIME_IN_CGS) * (necgs + 1.e-30*nHcgs);
 
 #if defined(RT_CHEM_PHOTOION)
-    double c_light_ne=0;
+    double c_light_ne = 0;
+    double rt_H0_sum = 0, rt_He0_sum = 0, rt_Hep_sum = 0;
     if(target >= 0)
     {
         nH0 = cell[target].HI;
 #ifdef RT_CHEM_PHOTOION_HE
         nHe0 = cell[target].HeI; nHep = cell[target].HeII;
 #endif
+        /* Pre-sum loop-invariant sigma * n_gamma across ionizing bands (retaining all three
+         * rt_ion_G_* > 0 gates; algebraically equivalent to summing sigma * (c_light_ne * n_gamma)
+         * per iteration up to FP roundoff, avoiding repeated blackbody_lum_frac() calls). */
+        for(int k = 0; k < N_RT_FREQ_BINS; k++)
+        {
+            if(RT_BAND_IS_IONIZING(k))
+            {
+                const double n_gamma_tot = rt_ionizing_band_photon_number_density(target, k, cell);
+                if(All.rt_ion_G_HI[k] > 0)   {rt_H0_sum  += All.rt_ion_sigma_HI[k]   * n_gamma_tot;}
+                if(All.rt_ion_G_HeI[k] > 0)  {rt_He0_sum += All.rt_ion_sigma_HeI[k]  * n_gamma_tot;}
+                if(All.rt_ion_G_HeII[k] > 0) {rt_Hep_sum += All.rt_ion_sigma_HeII[k] * n_gamma_tot;}
+            }
+        }
     }
 #endif
 
@@ -173,77 +203,34 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
     {
         niter++;
 
-        aHp = flow * tables->cooling->AlphaHp[j] + fhi * tables->cooling->AlphaHp[jp];
-        aHep = flow * tables->cooling->AlphaHep[j] + fhi * tables->cooling->AlphaHep[jp];
-        aHepp = flow * tables->cooling->AlphaHepp[j] + fhi * tables->cooling->AlphaHepp[jp];
-        ad = flow * tables->cooling->Alphad[j] + fhi * tables->cooling->Alphad[jp];
-        geH0 = flow * tables->cooling->GammaeH0[j] + fhi * tables->cooling->GammaeH0[jp];
-        geH0 = DMAX(geH0, EPSILON_SMALL);
-        geHe0 = flow * tables->cooling->GammaeHe0[j] + fhi * tables->cooling->GammaeHe0[jp];
-        geHe0 = DMAX(geHe0, EPSILON_SMALL);
-        geHep = flow * tables->cooling->GammaeHep[j] + fhi * tables->cooling->GammaeHep[jp];
-        geHep = DMAX(geHep, EPSILON_SMALL);
         fac_noneq_cgs = (dt * UNIT_TIME_IN_CGS) * (necgs + 1.e-30*nHcgs);
+#if defined(RT_DISABLE_UV_BACKGROUND)
+        gJH0ne = gJHe0ne = gJHepne = 0;
+#else
         if(necgs <= 1.e-25 || tables->cooling->J_UV == 0)
         {
             gJH0ne = gJHe0ne = gJHepne = 0;
         }
         else
         {
-            gJH0ne = return_uvb_HI_rate_unshielded(local_gammamultiplier, tables) / necgs * shieldfac;
+            gJH0ne = uvb_H0_num / necgs;
             gJH0ne = DMAX(gJH0ne, EPSILON_SMALL); if(!isfinite(gJH0ne)) {gJH0ne=0;}
-            gJHe0ne = tables->cooling->gJHe0 * local_gammamultiplier / necgs * shieldfac;
+            gJHe0ne = uvb_He0_num / necgs;
             gJHe0ne = DMAX(gJHe0ne, EPSILON_SMALL); if(!isfinite(gJHe0ne)) {gJHe0ne=0;}
-            gJHepne = tables->cooling->gJHep * local_gammamultiplier / necgs * shieldfac;
+            gJHepne = uvb_Hep_num / necgs;
             gJHepne = DMAX(gJHepne, EPSILON_SMALL); if(!isfinite(gJHepne)) {gJHepne=0;}
         }
-#if defined(RT_DISABLE_UV_BACKGROUND)
-        gJH0ne = gJHe0ne = gJHepne = 0;
 #endif
 #if defined(RT_CHEM_PHOTOION)
         if(target >= 0)
         {
-            int k;
             c_light_ne = C_LIGHT_CGS / ((MIN_REAL_NUMBER + necgs) * UNIT_LENGTH_IN_CGS);
-            double gJH0ne_0=tables->cooling->gJH0 * local_gammamultiplier / (MIN_REAL_NUMBER + necgs), gJHe0ne_0=tables->cooling->gJHe0 * local_gammamultiplier / (MIN_REAL_NUMBER + necgs), gJHepne_0=tables->cooling->gJHep * local_gammamultiplier / (MIN_REAL_NUMBER + necgs);
             gJH0ne = DMAX(gJH0ne, EPSILON_SMALL); if(!isfinite(gJH0ne)) {gJH0ne=0;}
             gJHe0ne = DMAX(gJHe0ne, EPSILON_SMALL); if(!isfinite(gJHe0ne)) {gJHe0ne=0;}
             gJHepne = DMAX(gJHepne, EPSILON_SMALL); if(!isfinite(gJHepne)) {gJHepne=0;}
-#if defined(RT_DISABLE_UV_BACKGROUND)
-            gJH0ne_0=gJHe0ne_0=gJHepne_0=MAX_REAL_NUMBER;
-#endif
-            for(k = 0; k < N_RT_FREQ_BINS; k++)
-            {
-                if(RT_BAND_IS_IONIZING(k))
-                {
-                    double n_gamma_tot = rt_ionizing_band_photon_number_density(target, k, cell);
-                    double c_ne_time_n_photons_vol = c_light_ne * n_gamma_tot;
-                    double cross_section_ion, dummy, thold=1.0e20;
-#ifdef GALSF
-                    if(All.ComovingIntegrationOn) {thold=1.0e10;}
-#endif
-                    if(All.rt_ion_G_HI[k] > 0)
-                    {
-                        cross_section_ion = nH0 * All.rt_ion_sigma_HI[k];
-                        dummy = All.rt_ion_sigma_HI[k] * c_ne_time_n_photons_vol;
-                        gJH0ne += dummy;
-                    }
-#if 1
-                    if(All.rt_ion_G_HeI[k] > 0)
-                    {
-                        cross_section_ion = nHe0 * All.rt_ion_sigma_HeI[k];
-                        dummy = All.rt_ion_sigma_HeI[k] * c_ne_time_n_photons_vol;
-                        gJHe0ne += dummy;
-                    }
-                    if(All.rt_ion_G_HeII[k] > 0)
-                    {
-                        cross_section_ion = nHep * All.rt_ion_sigma_HeII[k];
-                        dummy = All.rt_ion_sigma_HeII[k] * c_ne_time_n_photons_vol;
-                        gJHepne += dummy;
-                    }
-#endif
-                }
-            }
+            gJH0ne  += c_light_ne * rt_H0_sum;
+            gJHe0ne += c_light_ne * rt_He0_sum;
+            gJHepne += c_light_ne * rt_Hep_sum;
         }
 #endif
 
@@ -258,18 +245,17 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
         {
             nHep = 0.0;
             nHepp = 0.0;
-            nHe0 = yhelium(target, pp);
+            nHe0 = yHe;
         }
         else
         {
-            nHep = yhelium(target, pp) / (1.0 + (aHep + ad) / (geHe0 + gJHe0ne) + (geHep + gJHepne) / aHepp);
+            nHep = yHe / (1.0 + (aHep + ad) / (geHe0 + gJHe0ne) + (geHep + gJHepne) / aHepp);
             nHe0 = nHep * (aHep + ad) / (geHe0 + gJHe0ne);
             nHepp = nHep * (geHep + gJHepne) / aHepp;
         }
 #if defined(RT_CHEM_PHOTOION) && defined(RT_CHEM_PHOTOION_HE)
         if(target >= 0)
         {
-            double yHe = yhelium(target, pp);
             nHep = cell[target].HeII + yHe * fac_noneq_cgs * (geHe0 + gJHe0ne) - cell[target].HeIII * (fac_noneq_cgs*(geHe0 + gJHe0ne - aHepp) / (1.0 + fac_noneq_cgs*aHepp));
             nHep /= 1.0 + fac_noneq_cgs*(geHe0 + gJHe0ne + aHep + ad + geHep + gJHepne) + (fac_noneq_cgs*(geHe0 + gJHe0ne - aHepp) / (1.0 + fac_noneq_cgs*aHepp)) * fac_noneq_cgs*(geHep + gJHepne);
             if(nHep < 0) {nHep=0;}
@@ -280,13 +266,13 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
             nHe0 = yHe - (nHep + nHepp);
         }
 #endif
-        if(!isfinite(n_elec)) {printf("target=%d niter=%d logT=%g n_elec/old=%g/%g nHp/nHep/nHepp=%g/%g/%g nHcgs=%g yHe=%g dt=%g shieldfac/local_gammamult=%g/%g aHp/aHep/aHepp=%g/%g/%g geH0/geHe0/geHep=%g/%g/%g gJH0ne/gJHe0ne/gJHepne=%g/%g/%g \n",target,niter,logT,n_elec,neold,nHp,nHep,nHepp,nHcgs,yhelium(target, pp),dt,shieldfac,local_gammamultiplier,aHp,aHep,aHepp,geH0,geHe0,geHep,gJH0ne,gJHe0ne,gJHepne);}
+        if(!isfinite(n_elec)) {printf("target=%d niter=%d logT=%g n_elec/old=%g/%g nHp/nHep/nHepp=%g/%g/%g nHcgs=%g yHe=%g dt=%g shieldfac/local_gammamult=%g/%g aHp/aHep/aHepp=%g/%g/%g geH0/geHe0/geHep=%g/%g/%g gJH0ne/gJHe0ne/gJHepne=%g/%g/%g \n",target,niter,logT,n_elec,neold,nHp,nHep,nHepp,nHcgs,yHe,dt,shieldfac,local_gammamultiplier,aHp,aHep,aHepp,geH0,geHe0,geHep,gJH0ne,gJHe0ne,gJHepne);}
 
         double error_old = fabs(n_elec - neold);
         neold = n_elec;
         n_elec = nHp + nHep + 2 * nHepp;
 #ifdef COOL_LOW_TEMPERATURES
-        double temp = pow(10.,logT);
+        double temp = temp_lin;
         n_elec += return_electron_fraction_from_heavy_ions(target, temp, rho, n_elec, pp, cell);
 #ifdef SIMPLE_STEADYSTATE_CHEMISTRY
         if(target >= 0) {
@@ -317,7 +303,7 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
         double dneTHhold = DMAX(n_elec*0.01 , nenew_tolmin);
         if(fabs(n_elec - neold) < dneTHhold) break;
 
-        if(niter > (MAXITER - 10)) {printf("n_elec= %g/%g/%g yh=%g nHcgs=%g niter=%d\n", n_elec,neold,nenew, yhelium(target, pp), nHcgs, niter);}
+        if(niter > (MAXITER - 10)) {printf("n_elec= %g/%g/%g yh=%g nHcgs=%g niter=%d\n", n_elec,neold,nenew, yHe, nHcgs, niter);}
     }
     while(niter < MAXITER);
 
@@ -327,11 +313,11 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
     bHep = flow * tables->cooling->BetaHep[j] + fhi * tables->cooling->BetaHep[jp];
     bff = flow * tables->cooling->Betaff[j] + fhi * tables->cooling->Betaff[jp];
     *nH0_guess=nH0; *nHe0_guess=nHe0; *nHp_guess=nHp; *nHep_guess=nHep; *nHepp_guess=nHepp; *ne_guess=n_elec;
-    *mu_guess=Get_Gas_Mean_Molecular_Weight_mu(pow(10.,logT), rho, nH0_guess, ne_guess, sqrt(shieldfac)*(tables->cooling->gJH0/2.29e-10), target, pp, cell);
+    *mu_guess=Get_Gas_Mean_Molecular_Weight_mu(temp_lin, rho, nH0_guess, ne_guess, sqrt(shieldfac)*(tables->cooling->gJH0/2.29e-10), target, pp, cell);
     if(target >= 0)
     {
 #if defined(OUTPUT_MOLECULAR_FRACTION)
-        cell[target].MolecularMassFraction = Get_Gas_Molecular_Mass_Fraction(target, pow(10.,logT), nH0, n_elec, sqrt(shieldfac)*(tables->cooling->gJH0/2.29e-10), pp, cell);
+        cell[target].MolecularMassFraction = Get_Gas_Molecular_Mass_Fraction(target, temp_lin, nH0, n_elec, sqrt(shieldfac)*(tables->cooling->gJH0/2.29e-10), pp, cell);
 #endif
     }
 
@@ -346,7 +332,7 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
         double LambdaIonHep = 8.72e-11 * geHep * n_elec * nHep;
         double LambdaIon = LambdaIonH0 + LambdaIonHe0 + LambdaIonHep;
 
-        double T_lin = pow(10.0, logT);
+        double T_lin = temp_lin;
         double LambdaRecHp = 1.036e-16 * T_lin * n_elec * (aHp * nHp);
         double LambdaRecHep = 1.036e-16 * T_lin * n_elec * (aHep * nHep);
         double LambdaRecHepp = 1.036e-16 * T_lin * n_elec * (aHepp * nHepp);

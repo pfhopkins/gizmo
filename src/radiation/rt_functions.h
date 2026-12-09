@@ -755,60 +755,91 @@ int rt_get_donation_target_bin(int bin)
  * ======================================================================== */
 
 #ifdef RT_INFRARED
-KOKKOS_INLINE_FUNCTION
-double dust_dE_cooling(int i, double Tgas, double Tdust, double* Tdust_fixedpoint_1, double* Tdust_fixedpoint_2, struct particle_data *pp, struct gas_cell_data *cell){
+/* Precomputed Tdust-invariant inputs for dust_dE_cooling() across the 10-30
+ * evaluations inside a single rt_ir_lambdadust() root-find. Internal helpers
+ * are static so rt_utilities.cc's non-inline re-include stays ODR-safe. */
+struct DustCoolingPrecomp {
+    double lambda_to_dErad;
+    double dust_absorption_nonIR;
+    double de_IR_gas;
+    double fac_emission;
+    double ir_abs_prefac;
+    double T_IR_0;
+    double e_IR_0;
+};
+
+static KOKKOS_INLINE_FUNCTION
+DustCoolingPrecomp dust_dE_cooling_precompute(int i, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    DustCoolingPrecomp pre;
     double dt = get_particle_timestep_in_physical(i, pp);
 #ifdef TRANSPORT_SUBCYCLE_COOLING
     dt *= All.Transport_Subcycle_dt_fraction; /* cooling is called N times per hydro step, each with dt/N — projections here must match */
 #endif
-    double nHcgs = HYDROGEN_MASSFRAC * UNIT_DENSITY_IN_CGS * cell[i].Density * All.cf_a3inv / PROTONMASS_CGS;
-    double lambda_to_dErad = (C_LIGHT_CODE_REDUCED/C_LIGHT_CODE) * nHcgs * nHcgs * (dt*UNIT_TIME_IN_CGS) / (cell[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_CGS) / (UNIT_SPECEGY_IN_CGS) * cell[i].Mass; /* need to account for RSOL factors in emission/absorption rates */
-    
+    const double rho_phys = cell[i].Density * All.cf_a3inv;
+    const double nHcgs = HYDROGEN_MASSFRAC * UNIT_DENSITY_IN_CGS * rho_phys / PROTONMASS_CGS;
+    const double rsol_ratio = C_LIGHT_CODE_REDUCED / C_LIGHT_CODE;
+    pre.lambda_to_dErad = rsol_ratio * nHcgs * nHcgs * (dt * UNIT_TIME_IN_CGS) / (rho_phys * UNIT_DENSITY_IN_CGS) / (UNIT_SPECEGY_IN_CGS) * cell[i].Mass; /* need to account for RSOL factors in emission/absorption rates */
+
     double dust_absorption_nonIR = 0;
-    for(int k=0; k < N_RT_FREQ_BINS; k++){
+    for(int k = 0; k < N_RT_FREQ_BINS; k++) {
 #ifdef RT_CHEM_PHOTOION
         if(RT_BAND_IS_IONIZING(k)) {continue;} /* gas-phase absorption */
 #endif
-        if(k==RT_FREQ_BIN_INFRARED) {continue;} /* this is only counting up non-IR contributions, e.g. nebular NUV */
-        double e_final = cell[i].Rad_E_gamma[k] + cell[i].Lambda_RadiativeCooling_toRHDBins[k] * lambda_to_dErad;
-        e_final = DMAX(0,e_final); // check against overshoot into negative values
+        if(k == RT_FREQ_BIN_INFRARED) {continue;} /* this is only counting up non-IR contributions, e.g. nebular NUV */
+        double e_final = cell[i].Rad_E_gamma[k] + cell[i].Lambda_RadiativeCooling_toRHDBins[k] * pre.lambda_to_dErad;
+        e_final = DMAX(0, e_final); // check against overshoot into negative values
         double absrate_k = rt_absorption_rate(i, k, pp, cell) * dt; // this needs to be positive to sensible behavior here
         if(absrate_k > 0) {dust_absorption_nonIR += e_final * fabs(expm1(-absrate_k));}
     }
+    pre.dust_absorption_nonIR = dust_absorption_nonIR;
+    pre.de_IR_gas = cell[i].Lambda_RadiativeCooling_toRHDBins[RT_FREQ_BIN_INFRARED] * pre.lambda_to_dErad; // net emission by gas
+    pre.fac_emission = 4. * 5.67e-5 / (UNIT_PRESSURE_IN_CGS * UNIT_VEL_IN_CGS) * cell[i].Mass * rsol_ratio * dt;
+    pre.ir_abs_prefac = C_LIGHT_CODE_REDUCED * rho_phys * dt;
+    pre.T_IR_0 = cell[i].Radiation_Temperature;
+    pre.e_IR_0 = cell[i].Rad_E_gamma[RT_FREQ_BIN_INFRARED];
+    return pre;
+}
+
+static KOKKOS_INLINE_FUNCTION
+double dust_dE_cooling_with_precomp(int i, double Tgas, double Tdust, double* Tdust_fixedpoint_1, double* Tdust_fixedpoint_2, struct particle_data *pp, struct gas_cell_data *cell, const DustCoolingPrecomp &pre)
+{
     double alpha_gd = 0;
 #ifdef COOLING
-    alpha_gd = gas_dust_heating_coeff(i,Tgas,Tdust, pp, cell);
+    alpha_gd = gas_dust_heating_coeff(i, Tgas, Tdust, pp, cell);
 #endif
-    double LambdaDust = alpha_gd * (Tgas-Tdust);
-    double de_IR_dust = LambdaDust * lambda_to_dErad; // equates to *net* emission of radiation by dust (emission - absorption)
-    double LambdaIR_gas = cell[i].Lambda_RadiativeCooling_toRHDBins[RT_FREQ_BIN_INFRARED];
-    double de_IR_gas = LambdaIR_gas * lambda_to_dErad; // net emission by gas
-    
-    double kappa_dust_emission = rt_kappa_adaptive_IR_band(i, Tdust, Tdust, 1,1, pp, cell);
-    double fac_emission = 4.*5.67e-5/(UNIT_PRESSURE_IN_CGS*UNIT_VEL_IN_CGS)*cell[i].Mass*(C_LIGHT_CODE_REDUCED/C_LIGHT_CODE)*dt;
-    double dust_emission = fac_emission*kappa_dust_emission*pow(Tdust,4); // *total* dust emission
-    
-    double T_IR_0 = cell[i].Radiation_Temperature;
-    double Tmax = DMAX(DMAX(Tgas, Tdust),T_IR_0), Tmin = DMIN(DMIN(Tgas,Tdust), T_IR_0);
-    double e_IR_0 = cell[i].Rad_E_gamma[RT_FREQ_BIN_INFRARED];
-    double e_IR_final = DMAX(e_IR_0 + de_IR_dust + de_IR_gas, 0);
+    double LambdaDust = alpha_gd * (Tgas - Tdust);
+    double de_IR_dust = LambdaDust * pre.lambda_to_dErad; // equates to *net* emission of radiation by dust (emission - absorption)
+
+    double kappa_dust_emission = rt_kappa_adaptive_IR_band(i, Tdust, Tdust, 1, 1, pp, cell);
+    const double Tdust2 = Tdust * Tdust;
+    const double Tdust4 = Tdust2 * Tdust2;
+    double dust_emission = pre.fac_emission * kappa_dust_emission * Tdust4; // *total* dust emission
+
+    double Tmax = DMAX(DMAX(Tgas, Tdust), pre.T_IR_0), Tmin = DMIN(DMIN(Tgas, Tdust), pre.T_IR_0);
+    double e_IR_final = DMAX(pre.e_IR_0 + de_IR_dust + pre.de_IR_gas, 0);
     /* the photon-gas interchange operations change photon number differently (N_emitted - N_absorbed); the radiation temperature interpolates between regimes to prevent unphysical behavior in the strong-coupling limit */
-    double T_IR_final = e_IR_final / (DMAX(e_IR_0/T_IR_0,0) + DMAX(de_IR_gas / Tgas,0) + DMAX(de_IR_dust / Tdust,0) + MIN_REAL_NUMBER); // the gas-phase IR component is emitted at Tgas
+    double T_IR_final = e_IR_final / (DMAX(pre.e_IR_0 / pre.T_IR_0, 0) + DMAX(pre.de_IR_gas / Tgas, 0) + DMAX(de_IR_dust / Tdust, 0) + MIN_REAL_NUMBER); // the gas-phase IR component is emitted at Tgas
     T_IR_final = DMAX(Tmin, DMIN(T_IR_final, Tmax)); // limiters for edge-cases above //
 #ifdef COOLING
     cell[i].Radiation_Temperature_CoolingWeighted = T_IR_final; // set whether or not dust is present: radiation-gas interactions (Compton, Kramers) also set the radiation temperature
 #endif
-    double dE_dust = 0; // now count up the energy changes in the dust for us to solve for 0
-    double dust_absorption = dust_absorption_nonIR;
-    dust_absorption += e_IR_final * C_LIGHT_CODE_REDUCED * rt_kappa_adaptive_IR_band(i, Tdust, T_IR_final,-1,1, pp, cell) * cell[i].Density*All.cf_a3inv * dt;
-    double result = LambdaDust * lambda_to_dErad + dust_absorption - dust_emission;
+    double dust_absorption = pre.dust_absorption_nonIR;
+    dust_absorption += e_IR_final * rt_kappa_adaptive_IR_band(i, Tdust, T_IR_final, -1, 1, pp, cell) * pre.ir_abs_prefac;
+    double result = LambdaDust * pre.lambda_to_dErad + dust_absorption - dust_emission;
 
-    double Tdust_fixed1_tmp = Tgas + (dust_absorption - dust_emission)/(alpha_gd*lambda_to_dErad + MIN_REAL_NUMBER); // the MIN_REAL_NUMBER in the denominator guards against a zero denominator
-    double Tdust_fixed2_tmp = sqrt(sqrt(DMAX(0,LambdaDust * lambda_to_dErad + dust_absorption)/(fac_emission * kappa_dust_emission + MIN_REAL_NUMBER)));
-    
+    double Tdust_fixed1_tmp = Tgas + (dust_absorption - dust_emission) / (alpha_gd * pre.lambda_to_dErad + MIN_REAL_NUMBER); // the MIN_REAL_NUMBER in the denominator guards against a zero denominator
+    double Tdust_fixed2_tmp = sqrt(sqrt(DMAX(0, LambdaDust * pre.lambda_to_dErad + dust_absorption) / (pre.fac_emission * kappa_dust_emission + MIN_REAL_NUMBER)));
+
     *Tdust_fixedpoint_1 = DMAX(Tdust_fixed1_tmp, 0); // check against overshoot into negative values
     *Tdust_fixedpoint_2 = DMAX(Tdust_fixed2_tmp, 0); // check against overshoot into negative values
     return result;
+}
+
+KOKKOS_INLINE_FUNCTION
+double dust_dE_cooling(int i, double Tgas, double Tdust, double* Tdust_fixedpoint_1, double* Tdust_fixedpoint_2, struct particle_data *pp, struct gas_cell_data *cell){
+    const DustCoolingPrecomp pre = dust_dE_cooling_precompute(i, pp, cell);
+    return dust_dE_cooling_with_precomp(i, Tgas, Tdust, Tdust_fixedpoint_1, Tdust_fixedpoint_2, pp, cell, pre);
 }
 
 /* rt_ir_lambdadust — dust cooling rate solver for RT_INFRARED
@@ -817,8 +848,9 @@ KOKKOS_INLINE_FUNCTION
 double rt_ir_lambdadust(int i, double T, struct particle_data *pp, struct gas_cell_data *cell){
     double Tdust, T_lower, T_upper, dE, dE1, dE2, dE_lower, dE_upper, dE_guess, dTdust_tol=1e-6;
     double Tdust_fixedpoint_1, Tdust_fixedpoint_2, dummy;
+    const DustCoolingPrecomp pre = dust_dE_cooling_precompute(i, pp, cell);
     auto dust_dE_rootfn = [&](double dTdust) {
-        return dust_dE_cooling(i, T, T+dTdust, &Tdust_fixedpoint_1, &Tdust_fixedpoint_2, pp, cell);
+        return dust_dE_cooling_with_precomp(i, T, T+dTdust, &Tdust_fixedpoint_1, &Tdust_fixedpoint_2, pp, cell, pre);
     };
     if((All.Time==0 )|| (!isfinite(cell[i].Dust_Temperature))) {Tdust=T;} else {Tdust = DMIN(MAX_DUST_TEMP, cell[i].Dust_Temperature);}
 
@@ -827,8 +859,8 @@ double rt_ir_lambdadust(int i, double T, struct particle_data *pp, struct gas_ce
     if(Tdust_fixedpoint_1 > MAX_DUST_TEMP) {Tdust_fixedpoint_1 = MAX_DUST_TEMP;} // cap the guess
     if(Tdust_fixedpoint_2 > MAX_DUST_TEMP) {Tdust_fixedpoint_2 = MAX_DUST_TEMP;} // cap the guess
     /* a guess capped at the ceiling is not a usable start: with no dust there its residual is near zero, and starting from it would sublimate a cell that has its own dusty equilibrium */
-    if(Tdust_fixedpoint_1 > 0 && Tdust_fixedpoint_1 < MAX_DUST_TEMP) {dE1 =  dust_dE_cooling(i, T, Tdust_fixedpoint_1, &dummy, &dummy, pp, cell);} else {dE1 = MAX_REAL_NUMBER;}
-    if(Tdust_fixedpoint_2 > 0 && Tdust_fixedpoint_2 < MAX_DUST_TEMP) {dE2 =  dust_dE_cooling(i, T, Tdust_fixedpoint_2, &dummy, &dummy, pp, cell);} else {dE2 = MAX_REAL_NUMBER;}
+    if(Tdust_fixedpoint_1 > 0 && Tdust_fixedpoint_1 < MAX_DUST_TEMP) {dE1 = dust_dE_cooling_with_precomp(i, T, Tdust_fixedpoint_1, &dummy, &dummy, pp, cell, pre);} else {dE1 = MAX_REAL_NUMBER;}
+    if(Tdust_fixedpoint_2 > 0 && Tdust_fixedpoint_2 < MAX_DUST_TEMP) {dE2 = dust_dE_cooling_with_precomp(i, T, Tdust_fixedpoint_2, &dummy, &dummy, pp, cell, pre);} else {dE2 = MAX_REAL_NUMBER;}
 
     double fixedpoint_error = DMIN(fabs(Tdust-Tdust_fixedpoint_2), fabs(Tdust-Tdust_fixedpoint_1))/Tdust; 
     if(fabs(dE1) < fabs(dE)){Tdust = Tdust_fixedpoint_1; dE=dE_guess=dE1;}
