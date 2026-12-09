@@ -36,6 +36,55 @@
 
 #ifdef RT_SOURCE_INJECTION
 
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+static int *s_rt_touched_local_gas=nullptr;
+static int *s_rt_n_touched_local_gas=nullptr;
+static unsigned int *s_rt_touched_epoch=nullptr;
+static int s_rt_touched_capacity=0;
+static unsigned int s_rt_epoch=0;
+
+void rt_source_injection_release_touched_tracker(void)
+{
+    if(s_rt_touched_local_gas) Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_rt_touched_local_gas);
+    if(s_rt_n_touched_local_gas) Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_rt_n_touched_local_gas);
+    if(s_rt_touched_epoch) Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_rt_touched_epoch);
+    s_rt_touched_local_gas=nullptr; s_rt_n_touched_local_gas=nullptr; s_rt_touched_epoch=nullptr;
+    s_rt_touched_capacity=0; s_rt_epoch=0;
+}
+
+static int rt_source_injection_begin_touched_tracker(void)
+{
+    if(N_gas>s_rt_touched_capacity || !s_rt_touched_local_gas || !s_rt_n_touched_local_gas || !s_rt_touched_epoch) {
+        rt_source_injection_release_touched_tracker();
+        const int capacity=IMAX(N_gas,1);
+        s_rt_touched_local_gas=(int *)gizmo_gpu_alloc_shared((size_t)capacity*sizeof(int),"rt_source_touched");
+        s_rt_n_touched_local_gas=(int *)gizmo_gpu_alloc_shared(sizeof(int),"rt_source_n_touched");
+        s_rt_touched_epoch=(unsigned int *)gizmo_gpu_alloc_shared((size_t)capacity*sizeof(unsigned int),"rt_source_epoch");
+        if(!s_rt_touched_local_gas || !s_rt_n_touched_local_gas || !s_rt_touched_epoch) {
+            rt_source_injection_release_touched_tracker();
+            gizmo_request_controlled_stop(7730,"radiation source injection: could not allocate the touched-cell tracker",__FILE__,__LINE__,__FUNCTION__);
+            return 0;
+        }
+        std::memset(s_rt_touched_epoch,0,(size_t)capacity*sizeof(unsigned int));
+        s_rt_touched_capacity=capacity;
+    }
+    if(++s_rt_epoch==0) {
+        std::memset(s_rt_touched_epoch,0,(size_t)s_rt_touched_capacity*sizeof(unsigned int));
+        s_rt_epoch=1;
+    }
+    *s_rt_n_touched_local_gas=0;
+    return 1;
+}
+
+static void rt_source_injection_record_touched_host(int j)
+{
+    if(j<0 || j>=N_gas || !s_rt_touched_epoch || s_rt_touched_epoch[j]==s_rt_epoch) return;
+    s_rt_touched_epoch[j]=s_rt_epoch;
+    const int slot=(*s_rt_n_touched_local_gas)++;
+    if(slot<s_rt_touched_capacity) s_rt_touched_local_gas[slot]=j;
+}
+#endif
+
 /* ============================================================================
  * ACTIVE PREDICATE — defensive only.
  *
@@ -103,6 +152,14 @@ RtSrcInjectionSpec::populate_call_scalars(const neighbor_loop_args& /*args*/)
 void RtSrcInjectionSpec::populate_device_context(const neighbor_loop_args& args,
                                                   DeviceContext& ctx)
 {
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    ctx.touched_local_gas=s_rt_touched_local_gas;
+    ctx.n_touched_local_gas=s_rt_n_touched_local_gas;
+    ctx.touched_epoch=s_rt_touched_epoch;
+    ctx.touched_capacity=s_rt_touched_capacity;
+    ctx.num_local_gas=N_gas;
+    ctx.epoch=s_rt_epoch;
+#endif
 
     Aux *aux = nlr_aux<RtSrcInjectionSpec>(args);
     const int N = args.num_active;
@@ -182,11 +239,13 @@ void rt_source_injection_fill_local(int i,
     int active_check = rt_get_source_luminosity(i, 0, lum, P_host, CellP_host);
 
     double dt = 1.;
-#if defined(RT_INJECT_PHOTONS_DISCRETELY)
+#if defined(RT_INJECT_PHOTONS_DISCRETELY) || (defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(CBE_INTEGRATOR_ON_GAS_MESH))
     dt = get_particle_feedback_timestep_in_physical(i, P_host);
 #ifdef SINK_INTERACT_ON_GAS_TIMESTEP
     if (P_host[i].Type == 5) { dt = P_host[i].dt_since_last_gas_search; }
 #endif
+#endif
+#if defined(RT_INJECT_PHOTONS_DISCRETELY)
 #if defined(RT_EVOLVE_FLUX)
     for (int k = 0; k < 3; k++) {
         if (P_host[i].Type == 0) { loc->Vel[k] = CellP_host[i].VelPred[k]; }
@@ -230,13 +289,101 @@ void rt_source_injection_fill_local(int i,
  * mutation; no MPI semantics involved.
  * ========================================================================== */
 
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+namespace rt_source_touched_writeback_detail {
+struct Ctx { double *energy_snapshot; };
+struct Wire { int home_index; };
+static Ctx s_ctx{nullptr};
+
+static double ghost_energy(int j)
+{
+    double e=0;
+    for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) e+=CellP[j].CBE_Rad_moments[kf][kb][0];
+    return e;
+}
+
+static void snapshot_fn(void *vctx,int num_ghosts,int num_local)
+{
+    Ctx *ctx=static_cast<Ctx *>(vctx);
+    if(num_ghosts<=0) return;
+    ctx->energy_snapshot=(double *)malloc((size_t)num_ghosts*sizeof(double));
+    if(!ctx->energy_snapshot) { endrun(7732); return; }
+    for(int g=0;g<num_ghosts;g++) ctx->energy_snapshot[g]=ghost_energy(num_local+g);
+}
+
+static int delta_for_ghost_fn(void *vctx,int g,int num_local)
+{
+    Ctx *ctx=static_cast<Ctx *>(vctx);
+    return ctx->energy_snapshot && ghost_energy(num_local+g)!=ctx->energy_snapshot[g];
+}
+
+static void pack_fn(void *,int g,int,void *out)
+{
+    static_cast<Wire *>(out)->home_index=ghost_get_home_index()[g];
+}
+
+static void apply_fn(void *,const void *in)
+{
+    rt_source_injection_record_touched_host(static_cast<const Wire *>(in)->home_index);
+}
+
+static void cleanup_fn(void *vctx)
+{
+    Ctx *ctx=static_cast<Ctx *>(vctx);
+    if(ctx->energy_snapshot) free(ctx->energy_snapshot);
+    ctx->energy_snapshot=nullptr;
+}
+
+static const ghost_writeback_callback callback={sizeof(Wire),snapshot_fn,delta_for_ghost_fn,pack_fn,apply_fn,cleanup_fn,&s_ctx};
+}
+#endif
+
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(CBE_INTEGRATOR_ON_GAS_MESH)
+namespace rt_source_packet_writeback_detail {
+struct State {MyFloat m[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9],mp[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
+#ifdef RT_INFRARED
+    MyFloat s[CBE_INTEGRATOR_NBASIS],sp[CBE_INTEGRATOR_NBASIS];
+#endif
+};
+struct Wire {int home;State d;};struct Ctx {State *snap;};static Ctx ctx{nullptr};
+static void load(int j,State &x){memcpy(x.m,P[j].CBE_Rad_moments,sizeof(x.m));memcpy(x.mp,P[j].CBE_Rad_moments_pred,sizeof(x.mp));
+#ifdef RT_INFRARED
+memcpy(x.s,P[j].CBE_Rad_IR_S,sizeof(x.s));memcpy(x.sp,P[j].CBE_Rad_IR_S_pred,sizeof(x.sp));
+#endif
+}
+static void snapshot(void *v,int ng,int nl){Ctx*c=(Ctx*)v;if(ng<=0)return;c->snap=(State*)malloc((size_t)ng*sizeof(State));if(!c->snap){endrun(7733);return;}for(int g=0;g<ng;g++)load(nl+g,c->snap[g]);}
+static int changed(void *v,int g,int nl){Ctx*c=(Ctx*)v;if(!c->snap)return 0;State x;load(nl+g,x);return memcmp(&x,&c->snap[g],sizeof(x))!=0;}
+static void pack(void *v,int g,int nl,void*out){Wire&w=*(Wire*)out;w.home=ghost_get_home_index()[g];State x;load(nl+g,x);const State&b=((Ctx*)v)->snap[g];MyFloat *d=(MyFloat*)&w.d,*p=(MyFloat*)&x,*q=(MyFloat*)&b;for(size_t k=0;k<sizeof(State)/sizeof(MyFloat);k++)d[k]=p[k]-q[k];}
+static void apply(void*,const void*in){const Wire&w=*(const Wire*)in;for(int f=0;f<N_RT_FREQ_BINS;f++)for(int m=0;m<CBE_INTEGRATOR_NBASIS;m++)for(int k=0;k<9;k++){P[w.home].CBE_Rad_moments[f][m][k]+=w.d.m[f][m][k];P[w.home].CBE_Rad_moments_pred[f][m][k]+=w.d.mp[f][m][k];}
+#ifdef RT_INFRARED
+for(int m=0;m<CBE_INTEGRATOR_NBASIS;m++){P[w.home].CBE_Rad_IR_S[m]+=w.d.s[m];P[w.home].CBE_Rad_IR_S_pred[m]+=w.d.sp[m];}
+#endif
+}
+static void cleanup(void*v){Ctx*c=(Ctx*)v;free(c->snap);c->snap=nullptr;}
+static const ghost_writeback_callback callback={sizeof(Wire),snapshot,changed,pack,apply,cleanup,&ctx};
+}
+#endif
+
 GHOST_WRITEBACK_BUNDLE_BEGIN(rtsrcinjection)
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    &rt_source_packet_writeback_detail::callback,
+#endif
+#if !(defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(CBE_INTEGRATOR_ON_GAS_MESH))
 #if !defined(RT_INJECT_PHOTONS_DISCRETELY)
     GHOST_WRITEBACK_GAS_ADD_ARRAY(Rad_Je, N_RT_FREQ_BINS)
 #else
     GHOST_WRITEBACK_GAS_ADD_ARRAY(Rad_E_gamma, N_RT_FREQ_BINS)
 #ifdef RT_EVOLVE_ENERGY
     GHOST_WRITEBACK_GAS_ADD_ARRAY(Rad_E_gamma_Pred, N_RT_FREQ_BINS)
+#endif
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    GHOST_WRITEBACK_GAS_ADD_3D(CBE_Rad_moments, N_RT_FREQ_BINS, CBE_INTEGRATOR_NBASIS, 9)
+    GHOST_WRITEBACK_GAS_ADD_3D(CBE_Rad_moments_pred, N_RT_FREQ_BINS, CBE_INTEGRATOR_NBASIS, 9)
+#ifdef RT_INFRARED
+    GHOST_WRITEBACK_GAS_ADD_ARRAY(CBE_Rad_IR_S, CBE_INTEGRATOR_NBASIS)
+    GHOST_WRITEBACK_GAS_ADD_ARRAY(CBE_Rad_IR_S_pred, CBE_INTEGRATOR_NBASIS)
+#endif
+    &rt_source_touched_writeback_detail::callback,
 #endif
 #ifdef RT_EVOLVE_INTENSITIES
     GHOST_WRITEBACK_GAS_ADD_2D(Rad_Intensity,      N_RT_FREQ_BINS, N_RT_INTENSITY_BINS)
@@ -252,6 +399,7 @@ GHOST_WRITEBACK_BUNDLE_BEGIN(rtsrcinjection)
     GHOST_WRITEBACK_PARTICLE_ADD_VEC3(dp)
     GHOST_WRITEBACK_GAS_ADD_VEC3(VelPred)
 #endif
+#endif /* gas-target source injection */
 GHOST_WRITEBACK_BUNDLE_END(rtsrcinjection)
 
 /* ghost_write_detector_begin/end: runner default (loop_name = "rtsrcinjection"). */
@@ -265,6 +413,9 @@ void RtSrcInjectionSpec::ghost_writeback_begin(const neighbor_loop_args& /*args*
 void RtSrcInjectionSpec::ghost_writeback_end(const neighbor_loop_args& /*args*/,
                                                const NeighborLoopPlan& /*plan*/)
 {
+#ifdef CBE_INTEGRATOR_RADIATION
+    Kokkos::fence();
+#endif
     ghost_writeback_end_bundle(rtsrcinjection_ghost_writeback_bundle_ptr());
 }
 
@@ -288,8 +439,13 @@ void RtSrcInjectionSpec::ghost_writeback_end(const neighbor_loop_args& /*args*/,
  * ========================================================================== */
 void rt_source_injection_run_loop(const int *active_src,
                                    const struct RtSrcLocalIn *host_locals,
-                                   int num_active)
+                                   int num_active,
+                                   int any_active_sink)
 {
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    rt_source_injection_begin_touched_tracker();
+    gizmo_exit_bad_stop_if_requested("rt_source_injection:touched_tracker");
+#endif
     RtSrcInjectionSpec::Aux aux{};
     aux.host_locals     = host_locals;
     aux.host_active_src = active_src;
@@ -304,7 +460,21 @@ void rt_source_injection_run_loop(const int *active_src,
     args.num_active  = num_active;
     args.aux         = &aux;
 
+#ifdef RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION
+    if (!any_active_sink) {
+        run_neighbor_loop<RtSrcInjectionOnewaySpec>(args);
+    } else run_neighbor_loop<RtSrcInjectionSpec>(args);
+#else
+    (void)any_active_sink;
     run_neighbor_loop<RtSrcInjectionSpec>(args);
+#endif
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    Kokkos::fence();
+    const int n=*s_rt_n_touched_local_gas;
+    if(n<0 || n>s_rt_touched_capacity) endrun(7733);
+    gizmo_exit_bad_stop_if_requested("rt_source_injection:touched_publish");
+    for(int q=0;q<n;q++) { const int i=s_rt_touched_local_gas[q]; if(i>=0 && i<N_gas && P[i].Mass>0) cbe_rad_publish_bridge(i,P,CellP); }
+#endif
 }
 
 #endif /* RT_SOURCE_INJECTION */

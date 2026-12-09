@@ -321,6 +321,10 @@ int resize_particle_storage(int new_maxpart)
         }
     }
 
+  /* Release any logically retired tree buffers before resizing particle storage so shrink
+   * and growth migrations never compete with parked SharedSpace allocations. */
+  force_tree_release_retained();
+
   /* Drop the derived views of the storage BEFORE anything moves: the arena aliases P/CellP, and
    * the wakeup index is a position-dependent superset of P[]. The next arena acquire re-binds and
    * the next wakeup pass rebuilds from the authoritative P[].wakeup. */
@@ -328,11 +332,12 @@ int resize_particle_storage(int new_maxpart)
   WakeupDirtyValid = 0;
 
   /* Advertise the smaller of the two for the duration of the migration, so the capacity the rest
-   * of the code reads is backed by every array at every instant. The sync that follows does two
-   * jobs: it carries that capacity to the device copies of All, and its leading fence drains any
-   * kernel still reading the old buffers before the first one is released -- growing is legal
-   * with a tree standing and ghosts imported, so in-flight work is not hypothetical there. */
+   * of the code reads is backed by every array at every instant. Drain all in-flight device
+   * kernels unconditionally before releasing or migrating old buffers (growing is legal with a
+   * tree standing and ghosts imported, and All may be unchanged before growth), then refresh
+   * device All mirrors. */
   if(!growing) {All.MaxPart = new_maxpart; All.MaxPartGas = new_maxpartgas;}
+  gizmo_gpu_fence_device();
   gizmo_gpu_sync_all();
 
   const size_t copy_particles = (size_t) NumPart;

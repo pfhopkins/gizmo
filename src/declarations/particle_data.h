@@ -108,6 +108,9 @@ extern ALIGN(32) struct particle_data
 #endif
     
     MyFloat KernelRadius;           /*!< search radius around particle for neighbors/interactions */
+#ifdef SUBFIND_HBT
+    MyDouble HBTSnapSoftening;       /*!< snapshot run (RestartFlag 3): the run's gravitational kernel radius, for SUBFIND_HBT */
+#endif
     MyFloat ForceSoftening;         /*!< host-cached value of ForceSoftening_KernelRadius(p): single source of
                                          truth for both CPU and GPU walks. Recomputed for active particles each
                                          gravity_tree() call by compute_all_force_softening() in forcetree.cc;
@@ -163,6 +166,9 @@ extern ALIGN(32) struct particle_data
     MyFloat Grain_AccelTimeMin;
 #if defined(GRAIN_BACKREACTION)
     Vec3<MyFloat> Grain_DeltaMomentum;
+#if defined(CBE_INTEGRATOR_DUST)
+    MyFloat Grain_DeltaInternalEnergyDrag;
+#endif
 #endif
 #if defined(DO_FLUID_DRAG_CALCULATION_WITHBFIELDS)
     Vec3<MyFloat> Gas_B;
@@ -204,6 +210,9 @@ extern ALIGN(32) struct particle_data
     int IndexMapToTempStruc;   /*!< allows for mapping to SinkTempInfo struc */
 #ifdef SINK_WIND_SPAWN
     MyFloat unspawned_wind_mass;    /*!< tabulates the wind mass which has not yet been spawned */
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+    MyFloat unspawned_snia_mass;    /*!< FIRE Type-4 Ia ejecta waiting for a complete spawn batch */
+#endif
 #ifdef SINGLE_STAR_FB_JETS
     MyFloat unspawned_jet_mass;    /*!< separate reservoir for jet (accretion) mass not yet spawned; jets and main-sequence winds bank into their own reservoirs, and only whichever currently holds the discrete-spawn channel (wind_mode) drains, see sink.cc */
 #endif
@@ -409,7 +418,7 @@ extern ALIGN(32) struct particle_data
 #if defined(AGS_FACE_CALCULATION_IS_ACTIVE)
     Mat3<MyDouble> NV_T;                                           /*!< holds the tensor used for gradient estimation */
 #endif
-#ifdef CBE_INTEGRATOR
+#ifdef CBE_INTEGRATOR_OWN_MESH
     double CBE_basis_moments[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];         /* moments per basis function */
     double CBE_basis_moments_dt[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];      /* time-derivative of moments per basis function */
     double CBE_basis_out_rate_dt[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];     /* outgoing-only piece of the flux-rate per basis per slot
@@ -453,10 +462,29 @@ extern ALIGN(32) struct particle_data
     double Gradients_CBE_basis_moments_prev[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS][3];
 #endif
 #endif
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+    MyFloat CBE_Rad_moments[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
+    MyFloat CBE_Rad_moments_pred[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
+    MyFloat CBE_Rad_moments_dt[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
+#ifdef RT_INFRARED
+    MyFloat CBE_Rad_IR_S[CBE_INTEGRATOR_NBASIS];
+    MyFloat CBE_Rad_IR_S_pred[CBE_INTEGRATOR_NBASIS];
+    MyFloat CBE_Rad_IR_S_dt[CBE_INTEGRATOR_NBASIS];
+#endif
+#endif
 
     /* member functions */
     GIZMO_GPU_FUNCTION inline integertime integertime_step() const { /*!< integer timestep for this particle */
         return dt_step;
+    }
+
+    GIZMO_GPU_FUNCTION inline double GravitatingMass() const {
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+        const volatile int is_rad_packet = CBE_INTEGRATOR_RAD_DOES_TYPE(Type);
+        return is_rad_packet ? 0.0 : (double)Mass;
+#else
+        return (double)Mass;
+#endif
     }
 
     GIZMO_GPU_FUNCTION inline double Get_Particle_Size() const { /*!< effective particle/cell size from kernel radius and neighbor number */

@@ -188,7 +188,7 @@ static void pm_periodic_cic_bin_all(d_fftw_real *field, int num_field_points)
 #endif
   for(int i = 0; i < NumPart; i++)
     {
-      if(P[i].Mass <= 0) {continue;}
+      if(P[i].GravitatingMass() <= 0) {continue;}
       MyDouble pp[3];
       for(int k = 0; k < 3; k++) {pp[k] = P[i].Pos[k]; pp[k] = WRAP_POSITION_UNIFORM_BOX(pp[k]);}
       int slab_x = (int) (to_slab_fac * pp[0]), slab_y = (int) (to_slab_fac * pp[1]), slab_z = (int) (to_slab_fac * pp[2]);
@@ -196,10 +196,10 @@ static void pm_periodic_cic_bin_all(d_fftw_real *field, int num_field_points)
       if(slab_y >= PMGRID) slab_y -= PMGRID;
       if(slab_z >= PMGRID) slab_z -= PMGRID;
       const double dx = to_slab_fac * pp[0] - slab_x, dy = to_slab_fac * pp[1] - slab_y, dz = to_slab_fac * pp[2] - slab_z;
-      const double term[8] = {P[i].Mass * (1.0 - dx) * (1.0 - dy) * (1.0 - dz), P[i].Mass * (1.0 - dx) * (1.0 - dy) * dz,
-                              P[i].Mass * (1.0 - dx) * dy * (1.0 - dz),         P[i].Mass * (1.0 - dx) * dy * dz,
-                              P[i].Mass * (dx) * (1.0 - dy) * (1.0 - dz),       P[i].Mass * (dx) * (1.0 - dy) * dz,
-                              P[i].Mass * (dx) * dy * (1.0 - dz),               P[i].Mass * (dx) * dy * dz};
+      const double term[8] = {P[i].GravitatingMass() * (1.0 - dx) * (1.0 - dy) * (1.0 - dz), P[i].GravitatingMass() * (1.0 - dx) * (1.0 - dy) * dz,
+                              P[i].GravitatingMass() * (1.0 - dx) * dy * (1.0 - dz),         P[i].GravitatingMass() * (1.0 - dx) * dy * dz,
+                              P[i].GravitatingMass() * (dx) * (1.0 - dy) * (1.0 - dz),       P[i].GravitatingMass() * (dx) * (1.0 - dy) * dz,
+                              P[i].GravitatingMass() * (dx) * dy * (1.0 - dz),               P[i].GravitatingMass() * (dx) * dy * dz};
       const int j = 8 * i;
       if(threaded)
         {
@@ -256,6 +256,187 @@ static double pm_periodic_cic_readout(int i, const fftw_real *field)
          + field[part[j + 7].localindex] * (dx) * dy * dz;
 }
 
+
+/*! Precompute 1D CIC deconvolution (1 / sinc^4) and 1D Gaussian exp(-k^2 * asmth2) tables
+ *  for periodic PM Green's-function multiplication. Eliminates inner-loop exp()/sin() calls. */
+static void pm_periodic_build_1d_greens(double asmth2, double *fx4_tab, double *expx_tab,
+                                        double *fz4_tab, double *expz_tab)
+{
+  for(int x = 0; x < PMGRID; x++)
+    {
+      const double kx = (x > PMGRID / 2) ? (double) (x - PMGRID) : (double) x;
+      double fx = 1.0;
+      if(kx != 0.0)
+        {
+          const double arg = (M_PI * kx) / PMGRID;
+          fx = sin(arg) / arg;
+        }
+      const double inv_fx = 1.0 / fx;
+      const double inv_fx2 = inv_fx * inv_fx;
+      fx4_tab[x] = inv_fx2 * inv_fx2;
+      expx_tab[x] = exp(-kx * kx * asmth2);
+    }
+  for(int z = 0; z < PMGRID / 2 + 1; z++)
+    {
+      const double kz = (double) z;
+      double fz = 1.0;
+      if(kz != 0.0)
+        {
+          const double arg = (M_PI * kz) / PMGRID;
+          fz = sin(arg) / arg;
+        }
+      const double inv_fz = 1.0 / fz;
+      const double inv_fz2 = inv_fz * inv_fz;
+      fz4_tab[z] = inv_fz2 * inv_fz2;
+      expz_tab[z] = exp(-kz * kz * asmth2);
+    }
+}
+
+/*! Copy n mesh elements between slab arrays on all threads when large. */
+static void pm_periodic_copy_grid(fftw_real *dst, const fftw_real *src, ptrdiff_t n)
+{
+  const int threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) n);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(threaded)
+#endif
+  for(ptrdiff_t k = 0; k < n; k++) {dst[k] = src[k];}
+}
+
+/*! Gather one peer's requested mesh cells from the local slab grid into `dst`. */
+static void pm_periodic_gather_from_slab(fftw_real *dst, const fftw_real *grid,
+                                         const large_array_offset *globalindex, int n)
+{
+  const large_array_offset base = first_slab_of_task[ThisTask] * PMGRID * ((large_array_offset) PMGRID2);
+  const int threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) n);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(threaded)
+#endif
+  for(int k = 0; k < n; k++) {dst[k] = grid[globalindex[k] - base];}
+}
+
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+/*! Evaluate Fourier tidal tensor components [comp_begin..comp_end] from a pre-filtered
+ *  k-space potential spectrum `smth_spec` (which already holds smth * FFT(rho)), reusing
+ *  the active cell list and localfield exchange metadata. */
+static void pm_periodic_eval_tidal_from_smth_spectrum(int comp_begin, int comp_end,
+                                                      const fftw_complex *smth_spec,
+                                                      double fac_tidal,
+                                                      large_array_offset *localfield_globalindex,
+                                                      int *localfield_count,
+                                                      int *localfield_offset,
+                                                      int *localfield_recv,
+                                                      fftw_real *localfield_data)
+{
+  MPI_Status status;
+  const double kprefac = (2.0 * M_PI) * (2.0 * M_PI) / (All.BoxSize * All.BoxSize);
+  const long long slab_pts = (long long) nslab_y * (long long) PMGRID * (long long) (PMGRID / 2 + 1);
+  const int kspace_threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, slab_pts);
+  const int tidal_threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) NumPart);
+
+  for(int cur_comp = comp_begin; cur_comp <= comp_end; cur_comp++)
+    {
+#ifdef _OPENMP
+#pragma omp parallel for collapse(2) schedule(static) if(kspace_threaded)
+#endif
+      for(int y = (int) slabstart_y; y < (int) (slabstart_y + nslab_y); y++)
+        for(int x = 0; x < PMGRID; x++)
+          {
+            const double kx = (x > PMGRID / 2) ? (double) (x - PMGRID) : (double) x;
+            const double ky = (y > PMGRID / 2) ? (double) (y - PMGRID) : (double) y;
+            const long long row_base = (long long) PMGRID * (PMGRID / 2 + 1) * (y - slabstart_y)
+                                     + (long long) (PMGRID / 2 + 1) * x;
+            for(int z = 0; z < PMGRID / 2 + 1; z++)
+              {
+                const double kz = (double) z;
+                double kk = 0.0;
+                switch(cur_comp)
+                  {
+                  case 0: kk = kx * kx; break;
+                  case 1: kk = kx * ky; break;
+                  case 2: kk = kx * kz; break;
+                  case 3: kk = ky * ky; break;
+                  case 4: kk = ky * kz; break;
+                  case 5: kk = kz * kz; break;
+                  default: kk = 0.0; break;
+                  }
+                const double scale = kprefac * kk;
+                const long long ip = row_base + z;
+                cmplx_re(fft_of_rhogrid[ip]) = cmplx_re(smth_spec[ip]) * scale;
+                cmplx_im(fft_of_rhogrid[ip]) = cmplx_im(smth_spec[ip]) * scale;
+              }
+          }
+
+      if(slabstart_y == 0)
+        cmplx_re(fft_of_rhogrid[0]) = cmplx_im(fft_of_rhogrid[0]) = 0.0;
+
+      /* Do the inverse FFT to get the tidal tensor component */
+      fftw_execute(fft_inverse_plan);
+
+      /* send the tidal tensor component to the right processors */
+      for(int level = 0; level < (1 << PTask); level++)
+        {
+          int recvTask = ThisTask ^ level;
+          if(recvTask < NTask)
+            {
+              fftw_real *import_data;
+              large_array_offset *import_globalindex;
+              if(level > 0)
+                {
+                  import_data = (fftw_real *) mymalloc("import_data", localfield_recv[recvTask] * sizeof(fftw_real));
+                  import_globalindex = (large_array_offset *) mymalloc("import_globalindex",
+                                       localfield_recv[recvTask] * sizeof(large_array_offset));
+                  if(localfield_count[recvTask] > 0 || localfield_recv[recvTask] > 0)
+                    {
+                      MPI_Sendrecv(localfield_globalindex + localfield_offset[recvTask],
+                                   localfield_count[recvTask] * sizeof(large_array_offset),
+                                   MPI_BYTE, recvTask, TAG_PERIODIC_C, import_globalindex,
+                                   localfield_recv[recvTask] * sizeof(large_array_offset),
+                                   MPI_BYTE, recvTask, TAG_PERIODIC_C, MPI_COMM_WORLD, &status);
+                    }
+                }
+              else
+                {
+                  import_data = localfield_data + localfield_offset[ThisTask];
+                  import_globalindex = localfield_globalindex + localfield_offset[ThisTask];
+                }
+
+              pm_periodic_gather_from_slab(import_data, rhogrid, import_globalindex, localfield_recv[recvTask]);
+
+              if(level > 0)
+                {
+                  MPI_Sendrecv(import_data,
+                               localfield_recv[recvTask] * sizeof(fftw_real), MPI_BYTE,
+                               recvTask, TAG_PERIODIC_A,
+                               localfield_data + localfield_offset[recvTask],
+                               localfield_count[recvTask] * sizeof(fftw_real), MPI_BYTE,
+                               recvTask, TAG_PERIODIC_A, MPI_COMM_WORLD, &status);
+                  myfree(import_globalindex);
+                  myfree(import_data);
+                }
+            }
+        }
+
+      /* particle i's eight cells are entries 8i..8i+7 (cell list above), so every particle reads out independently */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(tidal_threaded)
+#endif
+      for(int i = 0; i < NumPart; i++)
+        {
+          const double tidal = fac_tidal * pm_periodic_cic_readout(i, localfield_data);
+          switch(cur_comp)
+            {
+            case 0: P[i].tidal_tensorpsPM[0][0] += tidal; break;
+            case 1: P[i].tidal_tensorpsPM[0][1] += tidal; break;
+            case 2: P[i].tidal_tensorpsPM[0][2] += tidal; break;
+            case 3: P[i].tidal_tensorpsPM[1][1] += tidal; break;
+            case 4: P[i].tidal_tensorpsPM[1][2] += tidal; break;
+            case 5: P[i].tidal_tensorpsPM[2][2] += tidal; break;
+            default: break;
+            }
+        }
+    }
+}
+#endif /* COMPUTE_TIDAL_TENSOR_IN_GRAVTREE */
 
 /*! Memory this module will want from the arena, worked out before the arena exists so that it can
  *  be sized to hold it. The real allocations are still checked when they happen, against the true
@@ -490,14 +671,12 @@ void pm_init_periodic_free(void)
  *
  *  For mode=0, normal force calculation, mode=1, only PS calculation.
  */
-void pmforce_periodic(int mode, int *typelist)
+static void pmforce_periodic_impl(int mode, int *typelist, int with_tidal)
 {
-  double k2, kx, ky, kz, smth;
   double dx, dy, dz;
-  double fx, fy, fz, ff;
   double asmth2, fac, acc_dim;
   int i, j, level, sendTask, recvTask;
-  int x, y, z, yl, zl, yr, zr, yll, zll, yrr, zrr, ip, dim;
+  int x, y, z, yl, zl, yr, zr, yll, zll, yrr, zrr, dim;
   int slab_x, slab_y, slab_z;
   int slab_xx, slab_yy, slab_zz;
   int num_on_grid, num_field_points, pindex, xx, yy, zz;
@@ -507,6 +686,9 @@ void pmforce_periodic(int mode, int *typelist)
   large_array_offset offset, *localfield_globalindex, *import_globalindex;
   d_fftw_real *localfield_d_data, *import_d_data;
   fftw_real *localfield_data, *import_data;
+#if !defined(COMPUTE_TIDAL_TENSOR_IN_GRAVTREE) || defined(DM_SCALARFIELD_SCREENING)
+  (void)with_tidal;
+#endif
 
 #ifdef DM_SCALARFIELD_SCREENING
   int phase;
@@ -519,8 +701,8 @@ void pmforce_periodic(int mode, int *typelist)
   asmth2 = (2 * M_PI) * All.Asmth[0] / All.BoxSize;
   asmth2 *= asmth2;
 
-  fac = All.G / (M_PI * All.BoxSize);	/* to get potential */
-  fac *= 1 / (2 * All.BoxSize / PMGRID);	/* for finite differencing */
+  const double fac_pot = All.G / (M_PI * All.BoxSize);	/* to get potential */
+  fac = fac_pot * (1 / (2 * All.BoxSize / PMGRID));	/* for finite differencing */
 
   pm_init_periodic_allocate();
 
@@ -645,7 +827,7 @@ void pmforce_periodic(int mode, int *typelist)
       for(i = 0; i < num_on_grid; i += 8)
 	{
 	  pindex = (part[i].partindex >> 3);
-        if(P[pindex].Mass<=0) continue;
+        if(P[pindex].GravitatingMass()<=0) continue;
 
         /* possible bugfix: Y.Feng:  (was if(mode)) */
 	  if(mode > -1)
@@ -673,14 +855,14 @@ void pmforce_periodic(int mode, int *typelist)
 	  dy = to_slab_fac * pos[1] - slab_y;
 	  dz = to_slab_fac * pos[2] - slab_z;
 
-	  localfield_d_data[part[i + 0].localindex] += P[pindex].Mass * (1.0 - dx) * (1.0 - dy) * (1.0 - dz);
-	  localfield_d_data[part[i + 1].localindex] += P[pindex].Mass * (1.0 - dx) * (1.0 - dy) * dz;
-	  localfield_d_data[part[i + 2].localindex] += P[pindex].Mass * (1.0 - dx) * dy * (1.0 - dz);
-	  localfield_d_data[part[i + 3].localindex] += P[pindex].Mass * (1.0 - dx) * dy * dz;
-	  localfield_d_data[part[i + 4].localindex] += P[pindex].Mass * (dx) * (1.0 - dy) * (1.0 - dz);
-	  localfield_d_data[part[i + 5].localindex] += P[pindex].Mass * (dx) * (1.0 - dy) * dz;
-	  localfield_d_data[part[i + 6].localindex] += P[pindex].Mass * (dx) * dy * (1.0 - dz);
-	  localfield_d_data[part[i + 7].localindex] += P[pindex].Mass * (dx) * dy * dz;
+	  localfield_d_data[part[i + 0].localindex] += P[pindex].GravitatingMass() * (1.0 - dx) * (1.0 - dy) * (1.0 - dz);
+	  localfield_d_data[part[i + 1].localindex] += P[pindex].GravitatingMass() * (1.0 - dx) * (1.0 - dy) * dz;
+	  localfield_d_data[part[i + 2].localindex] += P[pindex].GravitatingMass() * (1.0 - dx) * dy * (1.0 - dz);
+	  localfield_d_data[part[i + 3].localindex] += P[pindex].GravitatingMass() * (1.0 - dx) * dy * dz;
+	  localfield_d_data[part[i + 4].localindex] += P[pindex].GravitatingMass() * (dx) * (1.0 - dy) * (1.0 - dz);
+	  localfield_d_data[part[i + 5].localindex] += P[pindex].GravitatingMass() * (dx) * (1.0 - dy) * dz;
+	  localfield_d_data[part[i + 6].localindex] += P[pindex].GravitatingMass() * (dx) * dy * (1.0 - dz);
+	  localfield_d_data[part[i + 7].localindex] += P[pindex].GravitatingMass() * (dx) * dy * dz;
 	}
       } /* serial binning */
 
@@ -751,71 +933,55 @@ void pmforce_periodic(int mode, int *typelist)
 
       if(mode == 0)		/* only carry out this part for the ordinary force calculation */
 	{
-	  /* multiply with Green's function for the potential */
+	  /* multiply with Green's function for the potential (1D precomputed sinc^4 + Gaussian tables) */
+	  std::vector<double> fx4_tab(PMGRID), expx_tab(PMGRID), fz4_tab(PMGRID / 2 + 1), expz_tab(PMGRID / 2 + 1);
+	  pm_periodic_build_1d_greens(asmth2, fx4_tab.data(), expx_tab.data(), fz4_tab.data(), expz_tab.data());
+	  const long long slab_pts = (long long) nslab_y * (long long) PMGRID * (long long) (PMGRID / 2 + 1);
+	  const int kspace_threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, slab_pts);
 
 #ifdef _OPENMP
-#pragma omp parallel for collapse(2) schedule(static) \
-  private(x,z,kx,ky,kz,k2,smth,fx,fy,fz,ff,ip)
+#pragma omp parallel for collapse(2) schedule(static) if(kspace_threaded)
 #endif
-	  for(y = slabstart_y; y < slabstart_y + nslab_y; y++)
-	    for(x = 0; x < PMGRID; x++)
-	      for(z = 0; z < PMGRID / 2 + 1; z++)
-		{
-		  if(x > PMGRID / 2)
-		    kx = x - PMGRID;
-		  else
-		    kx = x;
-		  if(y > PMGRID / 2)
-		    ky = y - PMGRID;
-		  else
-		    ky = y;
-		  if(z > PMGRID / 2)
-		    kz = z - PMGRID;
-		  else
-		    kz = z;
-
-		  k2 = kx * kx + ky * ky + kz * kz;
-
-		  if(k2 > 0)
-		    {
+	  for(int yy_i = (int) slabstart_y; yy_i < (int) (slabstart_y + nslab_y); yy_i++)
+	    for(int xx_i = 0; xx_i < PMGRID; xx_i++)
+	      {
+		const double kx = (xx_i > PMGRID / 2) ? (double) (xx_i - PMGRID) : (double) xx_i;
+		const double ky = (yy_i > PMGRID / 2) ? (double) (yy_i - PMGRID) : (double) yy_i;
+		const double kxy2 = kx * kx + ky * ky;
+		const double fxy4 = fx4_tab[xx_i] * fx4_tab[yy_i];
+		const double expxy = expx_tab[xx_i] * expx_tab[yy_i];
+		const long long row_base = (long long) PMGRID * (PMGRID / 2 + 1) * (yy_i - slabstart_y)
+		                         + (long long) (PMGRID / 2 + 1) * xx_i;
+		for(int zz_i = 0; zz_i < PMGRID / 2 + 1; zz_i++)
+		  {
+		    const double kz = (double) zz_i;
+		    const double k2 = kxy2 + kz * kz;
+		    if(k2 > 0.0)
+		      {
+			const double exp_k2 = expxy * expz_tab[zz_i];
+			double smth;
 #ifdef DM_SCALARFIELD_SCREENING
-		      if(phase == 1)
-			smth = -All.ScalarBeta * exp(-k2 * asmth2) / (k2 + kscreening2);
-		      else
+			if(phase == 1)
+			  smth = -All.ScalarBeta * exp_k2 / (k2 + kscreening2);
+			else
 #endif
-			smth = -exp(-k2 * asmth2) / k2;
+			  smth = -exp_k2 / k2;
+			smth *= fxy4 * fz4_tab[zz_i];
 
-		      /* do deconvolution */
-
-		      fx = fy = fz = 1;
-		      if(kx != 0)
-			{
-			  fx = (M_PI * kx) / PMGRID;
-			  fx = sin(fx) / fx;
-			}
-		      if(ky != 0)
-			{
-			  fy = (M_PI * ky) / PMGRID;
-			  fy = sin(fy) / fy;
-			}
-		      if(kz != 0)
-			{
-			  fz = (M_PI * kz) / PMGRID;
-			  fz = sin(fz) / fz;
-			}
-		      ff = 1 / (fx * fy * fz);
-		      smth *= ff * ff * ff * ff;
-
-		      /* end deconvolution */
-
-		      ip = PMGRID * (PMGRID / 2 + 1) * (y - slabstart_y) + (PMGRID / 2 + 1) * x + z;
-		      cmplx_re(fft_of_rhogrid[ip]) *= smth;
-		      cmplx_im(fft_of_rhogrid[ip]) *= smth;
-		    }
-		}
+			const long long ip = row_base + zz_i;
+			cmplx_re(fft_of_rhogrid[ip]) *= smth;
+			cmplx_im(fft_of_rhogrid[ip]) *= smth;
+		      }
+		  }
+	      }
 
 	  if(slabstart_y == 0)
 	    cmplx_re(fft_of_rhogrid[0]) = cmplx_im(fft_of_rhogrid[0]) = 0.0;
+
+#if defined(COMPUTE_TIDAL_TENSOR_IN_GRAVTREE) && !defined(DM_SCALARFIELD_SCREENING)
+	  if(with_tidal)
+	    pm_periodic_copy_grid(tidal_workspace, rhogrid, maxfftsize);
+#endif
 
 	  /* Do the inverse FFT to get the potential */
 	  fftw_execute(fft_inverse_plan);
@@ -1031,14 +1197,7 @@ void pmforce_periodic(int mode, int *typelist)
 			  import_globalindex = localfield_globalindex + localfield_offset[ThisTask];
 			}
 
-		      for(i = 0; i < localfield_recv[recvTask]; i++)
-			{
-			  /* determine offset in local FFT slab */
-			  offset =
-			    import_globalindex[i] -
-			    first_slab_of_task[ThisTask] * PMGRID * ((large_array_offset) PMGRID2);
-			  import_data[i] = forcegrid[offset];
-			}
+		      pm_periodic_gather_from_slab(import_data, forcegrid, import_globalindex, localfield_recv[recvTask]);
 
 		      if(level > 0)
 			{
@@ -1108,6 +1267,17 @@ void pmforce_periodic(int mode, int *typelist)
 
 	    }			/* end of if(mode==0) block */
 
+#if defined(COMPUTE_TIDAL_TENSOR_IN_GRAVTREE) && !defined(DM_SCALARFIELD_SCREENING)
+	  if(with_tidal)
+	    {
+	      PRINT_STATUS("Starting periodic PM-Tidaltensor (fused with force) calculation.");
+	      pm_periodic_eval_tidal_from_smth_spectrum(0, 5, (const fftw_complex *) tidal_workspace, fac_pot,
+	                                                localfield_globalindex, localfield_count,
+	                                                localfield_offset, localfield_recv, localfield_data);
+	      PRINT_STATUS(" ..done PM-Tidaltensor (fused).");
+	    }
+#endif
+
 	}
 
       /* free locallist */
@@ -1123,6 +1293,23 @@ void pmforce_periodic(int mode, int *typelist)
 
   pm_init_periodic_free();
 }
+
+void pmforce_periodic(int mode, int *typelist)
+{
+  pmforce_periodic_impl(mode, typelist, 0);
+}
+
+#if defined(COMPUTE_TIDAL_TENSOR_IN_GRAVTREE)
+void pmforce_periodic_with_tidal(void)
+{
+#ifndef DM_SCALARFIELD_SCREENING
+  pmforce_periodic_impl(0, NULL, 1);
+#else
+  pmforce_periodic(0, NULL);
+  pmtidaltensor_periodic_fourier(-1);
+#endif
+}
+#endif
 
 
 /*! Calculates the long-range potential using the PM method.  The potential is
@@ -1234,7 +1421,7 @@ void pmpotential_periodic(void)
   for(i = 0; i < num_on_grid; i += 8)
     {
       pindex = (part[i].partindex >> 3);
-        if(P[pindex].Mass<=0) continue;
+        if(P[pindex].GravitatingMass()<=0) continue;
 
         /* possible bugfix: Y.Feng:  (otherwise just pp[xx]=Pos[xx]) */
         /* make sure that particles are properly box-wrapped */
@@ -1250,14 +1437,14 @@ void pmpotential_periodic(void)
         dy = to_slab_fac * pp[1] - slab_y;
         dz = to_slab_fac * pp[2] - slab_z;
 
-      localfield_d_data[part[i + 0].localindex] += P[pindex].Mass * (1.0 - dx) * (1.0 - dy) * (1.0 - dz);
-      localfield_d_data[part[i + 1].localindex] += P[pindex].Mass * (1.0 - dx) * (1.0 - dy) * dz;
-      localfield_d_data[part[i + 2].localindex] += P[pindex].Mass * (1.0 - dx) * dy * (1.0 - dz);
-      localfield_d_data[part[i + 3].localindex] += P[pindex].Mass * (1.0 - dx) * dy * dz;
-      localfield_d_data[part[i + 4].localindex] += P[pindex].Mass * (dx) * (1.0 - dy) * (1.0 - dz);
-      localfield_d_data[part[i + 5].localindex] += P[pindex].Mass * (dx) * (1.0 - dy) * dz;
-      localfield_d_data[part[i + 6].localindex] += P[pindex].Mass * (dx) * dy * (1.0 - dz);
-      localfield_d_data[part[i + 7].localindex] += P[pindex].Mass * (dx) * dy * dz;
+      localfield_d_data[part[i + 0].localindex] += P[pindex].GravitatingMass() * (1.0 - dx) * (1.0 - dy) * (1.0 - dz);
+      localfield_d_data[part[i + 1].localindex] += P[pindex].GravitatingMass() * (1.0 - dx) * (1.0 - dy) * dz;
+      localfield_d_data[part[i + 2].localindex] += P[pindex].GravitatingMass() * (1.0 - dx) * dy * (1.0 - dz);
+      localfield_d_data[part[i + 3].localindex] += P[pindex].GravitatingMass() * (1.0 - dx) * dy * dz;
+      localfield_d_data[part[i + 4].localindex] += P[pindex].GravitatingMass() * (dx) * (1.0 - dy) * (1.0 - dz);
+      localfield_d_data[part[i + 5].localindex] += P[pindex].GravitatingMass() * (dx) * (1.0 - dy) * dz;
+      localfield_d_data[part[i + 6].localindex] += P[pindex].GravitatingMass() * (dx) * dy * (1.0 - dz);
+      localfield_d_data[part[i + 7].localindex] += P[pindex].GravitatingMass() * (dx) * dy * dz;
     }
 
   /* clear local FFT-mesh density field */
@@ -1588,22 +1775,25 @@ void mysort_pmperiodic(void *b, size_t n, size_t s, int (*cmp) (const void *, co
 
 void pm_periodic_transposeA(fftw_real * field, fftw_real * scratch)
 {
-  int x, y, z, task;
-
-  for(task = 0; task < NTask; task++)
-    for(x = 0; x < nslab_x; x++)
-      for(y = first_slab_of_task[task]; y < first_slab_of_task[task] + slabs_per_task[task]; y++)
-	for(z = 0; z < PMGRID; z++)
+  const long long work = (long long) nslab_x * (long long) PMGRID * (long long) PMGRID;
+  const int threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, work);
+#ifdef _OPENMP
+#pragma omp parallel for collapse(2) schedule(static) if(threaded)
+#endif
+  for(int task = 0; task < NTask; task++)
+    for(int x = 0; x < (int) nslab_x; x++)
+      for(int y = (int) first_slab_of_task[task]; y < (int) (first_slab_of_task[task] + slabs_per_task[task]); y++)
+	for(int z = 0; z < PMGRID; z++)
 	  {
-	    scratch[PMGRID * (first_slab_of_task[task] * nslab_x +
-			      x * slabs_per_task[task] + (y - first_slab_of_task[task])) + z] =
-	      field[PMGRID2 * (PMGRID * x + y) + z];
+	    scratch[(size_t) PMGRID * ((size_t) first_slab_of_task[task] * nslab_x +
+			      (size_t) x * slabs_per_task[task] + (y - first_slab_of_task[task])) + z] =
+	      field[(size_t) PMGRID2 * ((size_t) PMGRID * x + y) + z];
 	  }
 
   int ngrp;
   for(ngrp = 0; ngrp < (1 << PTask); ngrp++)
     {
-      task = ThisTask ^ ngrp;
+      int task = ThisTask ^ ngrp;
 
       if(task < NTask)
 	{
@@ -1628,7 +1818,7 @@ void pm_periodic_transposeA(fftw_real * field, fftw_real * scratch)
 
 void pm_periodic_transposeB(fftw_real * field, fftw_real * scratch)
 {
-  int x, y, z, task;
+  int task;
   int ngrp;
   for(ngrp = 0; ngrp < (1 << PTask); ngrp++)
     {
@@ -1652,14 +1842,19 @@ void pm_periodic_transposeB(fftw_real * field, fftw_real * scratch)
 	}
     }
 
-  for(task = 0; task < NTask; task++)
-    for(x = 0; x < nslab_x; x++)
-      for(y = first_slab_of_task[task]; y < first_slab_of_task[task] + slabs_per_task[task]; y++)
-	for(z = 0; z < PMGRID; z++)
+  const long long work = (long long) nslab_x * (long long) PMGRID * (long long) PMGRID;
+  const int threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, work);
+#ifdef _OPENMP
+#pragma omp parallel for collapse(2) schedule(static) if(threaded)
+#endif
+  for(int task = 0; task < NTask; task++)
+    for(int x = 0; x < (int) nslab_x; x++)
+      for(int y = (int) first_slab_of_task[task]; y < (int) (first_slab_of_task[task] + slabs_per_task[task]); y++)
+	for(int z = 0; z < PMGRID; z++)
 	  {
-	    field[PMGRID2 * (PMGRID * x + y) + z] =
-	      scratch[PMGRID * (first_slab_of_task[task] * nslab_x +
-				x * slabs_per_task[task] + (y - first_slab_of_task[task])) + z];
+	    field[(size_t) PMGRID2 * ((size_t) PMGRID * x + y) + z] =
+	      scratch[(size_t) PMGRID * ((size_t) first_slab_of_task[task] * nslab_x +
+				(size_t) x * slabs_per_task[task] + (y - first_slab_of_task[task])) + z];
 	  }
 
 }
@@ -1892,7 +2087,7 @@ void pmtidaltensor_periodic_diff(void)
       for(i = 0; i < num_on_grid; i += 8) 
 	{
 	  pindex = (part[i].partindex >> 3); 
-	  if(P[pindex].Mass<=0) continue; 
+	  if(P[pindex].GravitatingMass()<=0) continue;
 	  
 	  /* possible bugfix: Y.Feng:  (otherwise just pp[xx]=Pos[xx]) */ 
 	  /* make sure that particles are properly box-wrapped */ 
@@ -1908,14 +2103,14 @@ void pmtidaltensor_periodic_diff(void)
 	  dy = to_slab_fac * pp[1] - slab_y; 
 	  dz = to_slab_fac * pp[2] - slab_z;
 
-	  localfield_d_data[part[i + 0].localindex] += P[pindex].Mass * (1.0 - dx) * (1.0 - dy) * (1.0 - dz);
-	  localfield_d_data[part[i + 1].localindex] += P[pindex].Mass * (1.0 - dx) * (1.0 - dy) * dz;
-	  localfield_d_data[part[i + 2].localindex] += P[pindex].Mass * (1.0 - dx) * dy * (1.0 - dz);
-	  localfield_d_data[part[i + 3].localindex] += P[pindex].Mass * (1.0 - dx) * dy * dz;
-	  localfield_d_data[part[i + 4].localindex] += P[pindex].Mass * (dx) * (1.0 - dy) * (1.0 - dz);
-	  localfield_d_data[part[i + 5].localindex] += P[pindex].Mass * (dx) * (1.0 - dy) * dz;
-	  localfield_d_data[part[i + 6].localindex] += P[pindex].Mass * (dx) * dy * (1.0 - dz);
-	  localfield_d_data[part[i + 7].localindex] += P[pindex].Mass * (dx) * dy * dz;
+	  localfield_d_data[part[i + 0].localindex] += P[pindex].GravitatingMass() * (1.0 - dx) * (1.0 - dy) * (1.0 - dz);
+	  localfield_d_data[part[i + 1].localindex] += P[pindex].GravitatingMass() * (1.0 - dx) * (1.0 - dy) * dz;
+	  localfield_d_data[part[i + 2].localindex] += P[pindex].GravitatingMass() * (1.0 - dx) * dy * (1.0 - dz);
+	  localfield_d_data[part[i + 3].localindex] += P[pindex].GravitatingMass() * (1.0 - dx) * dy * dz;
+	  localfield_d_data[part[i + 4].localindex] += P[pindex].GravitatingMass() * (dx) * (1.0 - dy) * (1.0 - dz);
+	  localfield_d_data[part[i + 5].localindex] += P[pindex].GravitatingMass() * (dx) * (1.0 - dy) * dz;
+	  localfield_d_data[part[i + 6].localindex] += P[pindex].GravitatingMass() * (dx) * dy * (1.0 - dz);
+	  localfield_d_data[part[i + 7].localindex] += P[pindex].GravitatingMass() * (dx) * dy * dz;
 	} 
       
       /* clear local FFT-mesh density field */
@@ -2359,17 +2554,17 @@ void pmtidaltensor_periodic_diff(void)
  */
 void pmtidaltensor_periodic_fourier(int component)
 {
-  double k2, kx, ky, kz, smth;
-  double fx, fy, fz, ff;
+  if(component < -1 || component > 5) { endrun(68689); return; }
+  const int comp_begin = (component < 0) ? 0 : component;
+  const int comp_end   = (component < 0) ? 5 : component;
   double asmth2, fac;
   int i, level, sendTask, recvTask;
-  int x, y, z, ip;
   int num_on_grid, num_field_points;
   MPI_Status status;
   int *localfield_count, *localfield_first, *localfield_offset, *localfield_recv;
-  large_array_offset offset, *localfield_globalindex, *import_globalindex;
+  large_array_offset *localfield_globalindex, *import_globalindex;
   d_fftw_real *localfield_d_data, *import_d_data;
-  fftw_real *localfield_data, *import_data;
+  fftw_real *localfield_data;
  
   PRINT_STATUS("Starting periodic PM-Tidaltensor (component=%d) calculation.  (presently allocated=%g MB)",component, AllocatedBytes / (1024.0 * 1024.0));
   asmth2 = (2 * M_PI) * All.Asmth[0] / All.BoxSize;
@@ -2473,202 +2668,52 @@ void pmtidaltensor_periodic_fourier(int component)
 	}
     }
 
-  /* Do the FFT of the density field */
+  /* Do the FFT of the density field ONCE, apply isotropic smth once into tidal_workspace */
   fftw_execute(fft_forward_plan);
-    
-  /* multiply with Green's function for the potential */
-  for(y = slabstart_y; y < slabstart_y + nslab_y; y++)
-    for(x = 0; x < PMGRID; x++)
-      for(z = 0; z < PMGRID / 2 + 1; z++)
-	{
-	  if(x > PMGRID / 2)
-	    kx = x - PMGRID;
-	  else
-	    kx = x;
-	  if(y > PMGRID / 2)
-	    ky = y - PMGRID;
-	  else
-	    ky = y;
-	  if(z > PMGRID / 2)
-	    kz = z - PMGRID;
-	  else
-	    kz = z;
 
-	  k2 = kx * kx + ky * ky + kz * kz;
+  {
+    std::vector<double> fx4_tab(PMGRID), expx_tab(PMGRID), fz4_tab(PMGRID / 2 + 1), expz_tab(PMGRID / 2 + 1);
+    pm_periodic_build_1d_greens(asmth2, fx4_tab.data(), expx_tab.data(), fz4_tab.data(), expz_tab.data());
+    const long long slab_pts = (long long) nslab_y * (long long) PMGRID * (long long) (PMGRID / 2 + 1);
+    const int kspace_threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, slab_pts);
+    fftw_complex *smth_spec = (fftw_complex *) tidal_workspace;
 
-	  if(k2 > 0)
-	    {
-	      smth = -exp(-k2 * asmth2) / k2;
-
-	      /* do deconvolution */
-
-	      fx = fy = fz = 1;
-	      if(kx != 0)
-		{
-		  fx = (M_PI * kx) / PMGRID;
-		  fx = sin(fx) / fx;
-		}
-	      if(ky != 0)
-		{
-		  fy = (M_PI * ky) / PMGRID;
-		  fy = sin(fy) / fy;
-		}
-	      if(kz != 0)
-		{
-		  fz = (M_PI * kz) / PMGRID;
-		  fz = sin(fz) / fz;
-		}
-	      ff = 1 / (fx * fy * fz);
-	      smth *= ff * ff * ff * ff;
-
-
-	      /* end deconvolution */
-
-	      ip = PMGRID * (PMGRID / 2 + 1) * (y - slabstart_y) + (PMGRID / 2 + 1) * x + z;
-
-	      /* modify greens function to get second derivatives of potential ("pulling" down k's) */
-	      if(component == 0)
-		{
-		  cmplx_re(fft_of_rhogrid[ip]) *= smth * kx * kx;
-		  cmplx_im(fft_of_rhogrid[ip]) *= smth * kx * kx;
-		}
-	      if(component == 1)
-		{
-		  cmplx_re(fft_of_rhogrid[ip]) *= smth * kx * ky;
-		  cmplx_im(fft_of_rhogrid[ip]) *= smth * kx * ky;
-		}
-	      if(component == 2)
-		{
-		  cmplx_re(fft_of_rhogrid[ip]) *= smth * kx * kz;
-		  cmplx_im(fft_of_rhogrid[ip]) *= smth * kx * kz;
-		}
-	      if(component == 3)
-		{
-		  cmplx_re(fft_of_rhogrid[ip]) *= smth * ky * ky;
-		  cmplx_im(fft_of_rhogrid[ip]) *= smth * ky * ky;
-		}
-	      if(component == 4)
-		{
-		  cmplx_re(fft_of_rhogrid[ip]) *= smth * ky * kz;
-		  cmplx_im(fft_of_rhogrid[ip]) *= smth * ky * kz;
-		}
-	      if(component == 5)
-		{
-		  cmplx_re(fft_of_rhogrid[ip]) *= smth * kz * kz;
-		  cmplx_im(fft_of_rhogrid[ip]) *= smth * kz * kz;
-		}
-
-	      /* prefactor = (2*M_PI) / All.BoxSize */
-	      /* note: tidal tensor = - d^2 Phi/ dx_i dx_j  -- make sure the sign is correct here -- */
-	      cmplx_re(fft_of_rhogrid[ip]) *= (2 * M_PI) * (2 * M_PI) / (All.BoxSize * All.BoxSize);
-	      cmplx_im(fft_of_rhogrid[ip]) *= (2 * M_PI) * (2 * M_PI) / (All.BoxSize * All.BoxSize);
-
-	    }
-	}
-
-  if(slabstart_y == 0)
-    cmplx_re(fft_of_rhogrid[0]) = cmplx_im(fft_of_rhogrid[0]) = 0.0;
-
-  /* Do the inverse FFT to get the tidal tensor component */
-  fftw_execute(fft_inverse_plan);
-  /* Now rhogrid holds the tidal tensor componet */
-
-  /* now read out the tidal tensor component */
-
-  /* send the tidal tensor component to the right processors */
-
-  for(level = 0; level < (1 << PTask); level++)	/* note: for level=0, target is the same task */
-    {
-      sendTask = ThisTask;
-      recvTask = ThisTask ^ level;
-
-      if(recvTask < NTask)
-	{
-	  if(level > 0)
-	    {
-	      import_data =
-		(fftw_real *) mymalloc("import_data",
-				       localfield_recv[recvTask] * sizeof(fftw_real));
-	      import_globalindex =
-		(large_array_offset *) mymalloc("import_globalindex",
-						localfield_recv[recvTask] * sizeof(large_array_offset));
-
-	      if(localfield_count[recvTask] > 0
-		 || localfield_recv[recvTask] > 0)
-		{
-		  MPI_Sendrecv(localfield_globalindex + localfield_offset[recvTask],
-			       localfield_count[recvTask] * sizeof(large_array_offset),
-			       MPI_BYTE, recvTask, TAG_PERIODIC_C, import_globalindex,
-			       localfield_recv[recvTask] * sizeof(large_array_offset),
-			       MPI_BYTE, recvTask, TAG_PERIODIC_C, MPI_COMM_WORLD, &status);
-		}
-	    }
-	  else
-	    {
-	      import_data = localfield_data + localfield_offset[ThisTask];
-	      import_globalindex = localfield_globalindex + localfield_offset[ThisTask];
-	    }
-
-	  for(i = 0; i < localfield_recv[recvTask]; i++)
-	    {
-	      /* determine offset in local FFT slab */
-	      offset =
-		import_globalindex[i] -
-		first_slab_of_task[ThisTask] * PMGRID * ((large_array_offset) PMGRID2);
-	      import_data[i] = rhogrid[offset];
-	    }
-
-	  if(level > 0)
-	    {
-	      MPI_Sendrecv(import_data,
-			   localfield_recv[recvTask] * sizeof(fftw_real), MPI_BYTE,
-			   recvTask, TAG_PERIODIC_A,
-			   localfield_data + localfield_offset[recvTask],
-			   localfield_count[recvTask] * sizeof(fftw_real), MPI_BYTE,
-			   recvTask, TAG_PERIODIC_A, MPI_COMM_WORLD, &status);
-
-	      myfree(import_globalindex);
-	      myfree(import_data);
-	    }
-	}
-    }
-
-  /* read out the tidal field values, which all have been assembled in localfield_data */
-
-  /* particle i's eight cells are entries 8i..8i+7 (cell list above), so every particle reads out independently */
-  const int tidal_threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) NumPart);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(tidal_threaded)
+#pragma omp parallel for collapse(2) schedule(static) if(kspace_threaded)
 #endif
-  for(int i = 0; i < NumPart; i++)
-    {
-	const double tidal = fac * pm_periodic_cic_readout(i, localfield_data);
+    for(int yy_i = (int) slabstart_y; yy_i < (int) (slabstart_y + nslab_y); yy_i++)
+      for(int xx_i = 0; xx_i < PMGRID; xx_i++)
+        {
+          const double kx = (xx_i > PMGRID / 2) ? (double) (xx_i - PMGRID) : (double) xx_i;
+          const double ky = (yy_i > PMGRID / 2) ? (double) (yy_i - PMGRID) : (double) yy_i;
+          const double kxy2 = kx * kx + ky * ky;
+          const double fxy4 = fx4_tab[xx_i] * fx4_tab[yy_i];
+          const double expxy = expx_tab[xx_i] * expx_tab[yy_i];
+          const long long row_base = (long long) PMGRID * (PMGRID / 2 + 1) * (yy_i - slabstart_y)
+                                   + (long long) (PMGRID / 2 + 1) * xx_i;
+          for(int zz_i = 0; zz_i < PMGRID / 2 + 1; zz_i++)
+            {
+              const double kz = (double) zz_i;
+              const double k2 = kxy2 + kz * kz;
+              const long long ip = row_base + zz_i;
+              if(k2 > 0.0)
+                {
+                  const double smth = -(expxy * expz_tab[zz_i]) / k2 * (fxy4 * fz4_tab[zz_i]);
+                  cmplx_re(smth_spec[ip]) = cmplx_re(fft_of_rhogrid[ip]) * smth;
+                  cmplx_im(smth_spec[ip]) = cmplx_im(fft_of_rhogrid[ip]) * smth;
+                }
+              else
+                {
+                  cmplx_re(smth_spec[ip]) = 0.0;
+                  cmplx_im(smth_spec[ip]) = 0.0;
+                }
+            }
+        }
+  }
 
-	if(component == 0) 
-	{ 
-	    P[i].tidal_tensorpsPM[0][0] += tidal;
-	} 
-	if(component == 1)
-	{
-	    P[i].tidal_tensorpsPM[0][1] += tidal;
-	}
-	if(component == 2)
-	{
-	    P[i].tidal_tensorpsPM[0][2] += tidal;
-	}
-	if(component == 3)
-	{
-	    P[i].tidal_tensorpsPM[1][1] += tidal;
-	}
-	if(component == 4)
-	{
-	    P[i].tidal_tensorpsPM[1][2] += tidal;
-	} 
-	if(component == 5) 
-	{ 
-	    P[i].tidal_tensorpsPM[2][2] += tidal;
-	} 
-    }
+  pm_periodic_eval_tidal_from_smth_spectrum(comp_begin, comp_end, (const fftw_complex *) tidal_workspace, fac,
+                                            localfield_globalindex, localfield_count,
+                                            localfield_offset, localfield_recv, localfield_data);
 
   /* free locallist */
   myfree(localfield_recv);
@@ -2718,8 +2763,8 @@ void powerspec(int flag, int *typeflag)
   tstart = my_second();
 
   for(i = 0, mass = 0; i < NumPart; i++)
-    if(typeflag[P[i].Type] && (P[i].Mass>0))
-      mass += P[i].Mass;
+    if(typeflag[P[i].Type] && (P[i].GravitatingMass()>0))
+      mass += P[i].GravitatingMass();
 
   MPI_Allreduce(&mass, &power_spec_totmass, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
 
@@ -3078,7 +3123,7 @@ void foldonitself(int *typelist)
       for(i = istart, nbuf = 0; i < NumPart; i++)
 	{
 	  if(typelist[P[i].Type] == 0) continue;
-        if(P[i].Mass <= 0) continue;
+        if(P[i].GravitatingMass() <= 0) continue;
 
 	  if(nbuf + 1 >= buf_capacity)
 	    break;
@@ -3097,7 +3142,7 @@ void foldonitself(int *typelist)
 	      P[i].Pos[j];
 
 	  pos_sendbuf[4 * (nsend_offset[slab_to_task[slab_x]] + nsend_local[slab_to_task[slab_x]]) + 3] =
-	    P[i].Mass;
+	    P[i].GravitatingMass();
 
 	  nsend_local[slab_to_task[slab_x]]++;
 	  nbuf++;
@@ -3109,7 +3154,7 @@ void foldonitself(int *typelist)
 			    j] = P[i].Pos[j];
 
 	      pos_sendbuf[4 * (nsend_offset[slab_to_task[slab_xx]] + nsend_local[slab_to_task[slab_xx]]) +
-			  3] = P[i].Mass;
+			  3] = P[i].GravitatingMass();
 
 
 	      nsend_local[slab_to_task[slab_xx]]++;

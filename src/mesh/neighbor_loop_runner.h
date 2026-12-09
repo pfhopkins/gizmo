@@ -364,6 +364,11 @@ struct NeighborLoopDeviceContextBase {
      * path is executing it. */
     int populate_failed = 0;
 
+    /* Set to 1 by the runner on host-walker (Mode B) calls that never launch a
+     * device kernel; Specs may stage their per-call context buffers in plain
+     * host memory instead of SharedSpace when this is set. */
+    int host_only = 0;
+
     /* Path-correct accessor for particle Type. Reads through the ctx's own
      * P pointer (Mode A: arena-resident P_gpu; Mode B: request-driven local
      * slab — both assigned to ctx.P by the path-specific init paths).
@@ -1367,6 +1372,9 @@ struct neighbor_loop_args {
     const int *active_call_slot;
     void  *aux;                  /* spec-defined POD for per-active side arrays;
                                   * recover the typed pointer with nlr_aux<Spec>(args). */
+    const struct ghost_compact_record *extra_ghost_record = nullptr;
+                                 /* Optional sidecar values refreshed into a live
+                                  * iterative Mode-A ghost pool before device staging. */
     double ghost_safety_factor;  /* caller fills via gizmo_ghost_safety_factor()
                                   * unconditionally; runner uses ONLY on paths
                                   * that call gizmo_request_filtered_ghost_import. */
@@ -1783,12 +1791,15 @@ struct NlrIterDriver {
      * current active_set position. Compaction (Converged-slot removal) NEVER
      * rewrites old row identity; rebuild creates a new lookup and discards
      * the old one. */
-    bool                              arena_acquired      = false;
-    bool                              ghost_import_done   = false;     /* Mode A only; cleaned in destructor */
+    bool                              arena_acquired       = false;
+    bool                              ghost_import_done    = false;     /* Mode A only; cleaned in destructor */
+    bool                              radii_active_on_host = false;     /* true on Mode B / Mode D where device never reads radii_uvm / active_set_uvm */
     std::vector<gpu_neighbor_list_t>  mode_a_cached_gnl;             /* [num_subgroups] */
     std::vector<int    *>             mode_a_csr_offset_lookup;      /* [num_subgroups][num_active_local]; UVM */
     std::vector<double *>             mode_a_csr_buffered_h;         /* [num_subgroups][num_active_local]; UVM */
     std::vector<bool>                 mode_a_csr_valid;              /* [num_subgroups] */
+    typename Spec::ActiveData        *mode_a_d_actives;              /* single staging buffer reused across serial Mode A subgroups/iters */
+    int                               mode_a_d_actives_cap;
 
 
 
@@ -1802,7 +1813,8 @@ struct NlrIterDriver {
      *   - DOES NOT touch ctx (path-dependent init via initialize_device_context_*).
      * Definition in mesh/neighbor_loop_runner.cc. */
     explicit NlrIterDriver(neighbor_loop_args_iterative& a,
-                           const typename Spec::CallScalars& s);
+                           const typename Spec::CallScalars& s,
+                           bool device_radii_active = true);
 
     /* Destructor frees all UVM allocations + cleans DeviceContext IF
      * ctx_initialized. */

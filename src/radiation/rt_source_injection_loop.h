@@ -16,11 +16,11 @@
  *       nlr_build_active_list is NOT used (it would re-include sources for
  *       which the pre-fill has already mutated host state).
  *
- *   (2) Search mode = MODE_B_SEARCH_SYMMETRIC matches the legacy GPU
- *       evaluator's NGB_SEARCH_SYMMETRIC (rt_source_injection_gpu.cc:178).
- *       This is correctness-required under RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION
- *       (the kernel needs h_j-sided neighbors when All.TimeStep>0); benign
- *       overhead in the other config (the body rejects r2 >= h_i^2 either way).
+ *   (2) Search mode = MODE_B_SEARCH_ONEWAY whenever extended sink reach is
+ *       inactive (!RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION, or steps with zero
+ *       active sinks via RtSrcInjectionOnewaySpec); MODE_B_SEARCH_SYMMETRIC
+ *       only when RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION is enabled and an
+ *       active sink is present (needing j-side r < h_j reach when All.TimeStep>0).
  *
  * SSOT for rt_source_injection physics types and per-pair kernel — supersedes
  * the pre-port `rt_source_injection_functions.h` and the legacy
@@ -112,6 +112,14 @@ struct RtSrcInjActiveState {
  * Trivially copyable; runner captures by value into device lambdas. */
 struct RtSrcInjDeviceContext : NeighborLoopDeviceContextBase {
     const RtSrcLocalIn *per_active_local;   /* UVM, [num_active]; nullptr when num_active==0 */
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    int          *touched_local_gas;
+    int          *n_touched_local_gas;
+    unsigned int *touched_epoch;
+    int           touched_capacity;
+    int           num_local_gas;
+    unsigned int  epoch;
+#endif
 };
 
 /* ============================================================================
@@ -130,13 +138,14 @@ struct RtSrcInjDeviceContext : NeighborLoopDeviceContextBase {
  * rt_source_injection_apply_grain_rdi_boundary_fixup() there.
  * ========================================================================== */
 KOKKOS_INLINE_FUNCTION
-static void rt_source_injection_pair_body(
+static int rt_source_injection_pair_body(
     const RtSrcLocalIn& local,
     struct particle_data& Pj,
     struct gas_cell_data& Cj,
     double r2,
     const Vec3<double>& dp)
 {
+    int touched=0;
     double r = sqrt(r2);
     double hinv, hinv3, hinv4;
     kernel_hinv(local.KernelRadius, &hinv, &hinv3, &hinv4);
@@ -175,6 +184,7 @@ static void rt_source_injection_pair_body(
 
     for (int k = 0; k < N_RT_FREQ_BINS; k++) {
         double dE = wk * local.Luminosity[k];
+        if(dE!=0) touched=1;
         Vec3<double> dfluxes = {};
         /* returned accreted radiation (in the last band) had no direction when the sink captured it: it is given back as energy
            only (spread over the neighbours with the same weights), with isotropic intensities, no first-absorption kick and no
@@ -242,6 +252,28 @@ static void rt_source_injection_pair_body(
 #ifdef RT_EVOLVE_ENERGY
         Kokkos::atomic_add(&Cj.Rad_E_gamma_Pred[k], dE);
 #endif
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+        {
+            double nhat[3]={-dp[0]/r,-dp[1]/r,-dp[2]/r}; volatile int axis=0;
+            if(fabs(nhat[1])>fabs(nhat[axis])) axis=1; if(fabs(nhat[2])>fabs(nhat[axis])) axis=2;
+            const int kb=(2*axis+(nhat[axis]<0))%CBE_INTEGRATOR_NBASIS;
+            const double eb=f_beamed*dE,ei=(1-f_beamed)*dE;
+            const double add[9]={dE,eb*nhat[0],eb*nhat[1],eb*nhat[2],eb*nhat[0]*nhat[0]+ei/3,eb*nhat[1]*nhat[1]+ei/3,eb*nhat[0]*nhat[1],eb*nhat[0]*nhat[2],eb*nhat[1]*nhat[2]};
+            for(int km=0;km<9;km++) { Kokkos::atomic_add(&Cj.CBE_Rad_moments[k][kb][km],(MyFloat)add[km]); Kokkos::atomic_add(&Cj.CBE_Rad_moments_pred[k][kb][km],(MyFloat)add[km]); }
+#ifdef RT_REPROCESS_INJECTED_PHOTONS
+            if(donation_bin>-1 && dE_donation>0) {
+                const double iso[9]={dE_donation,0,0,0,dE_donation/3,dE_donation/3,0,0,0};
+                for(int km=0;km<9;km++) { Kokkos::atomic_add(&Cj.CBE_Rad_moments[donation_bin][kb][km],(MyFloat)iso[km]); Kokkos::atomic_add(&Cj.CBE_Rad_moments_pred[donation_bin][kb][km],(MyFloat)iso[km]); }
+#ifdef RT_INFRARED
+                if(donation_bin==RT_FREQ_BIN_INFRARED) { const double Td=DMAX((double)Cj.Dust_Temperature,MIN_REAL_NUMBER); Kokkos::atomic_add(&Cj.CBE_Rad_IR_S[kb],(MyFloat)(dE_donation/Td)); Kokkos::atomic_add(&Cj.CBE_Rad_IR_S_pred[kb],(MyFloat)(dE_donation/Td)); }
+#endif
+            }
+#endif
+#ifdef RT_INFRARED
+            if(k==RT_FREQ_BIN_INFRARED) { const double Temit=DMAX((double)Cj.Radiation_Temperature,MIN_REAL_NUMBER); Kokkos::atomic_add(&Cj.CBE_Rad_IR_S[kb],(MyFloat)(dE/Temit)); Kokkos::atomic_add(&Cj.CBE_Rad_IR_S_pred[kb],(MyFloat)(dE/Temit)); }
+#endif
+        }
+#endif
 #ifdef RT_REPROCESS_INJECTED_PHOTONS
         if (donation_bin > -1) {
             Kokkos::atomic_add(&Cj.Rad_E_gamma[donation_bin], dE_donation);
@@ -282,7 +314,30 @@ static void rt_source_injection_pair_body(
 #endif /* RT_EVOLVE_FLUX */
 #endif /* RT_INJECT_PHOTONS_DISCRETELY */
     } /* for k < N_RT_FREQ_BINS */
+    return touched;
 }
+
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(CBE_INTEGRATOR_ON_GAS_MESH)
+KOKKOS_INLINE_FUNCTION
+static int rt_source_injection_packet_pair_body(const RtSrcLocalIn& local,
+    struct particle_data& Pj,double r2,const Vec3<double>& dp)
+{
+    const double r=sqrt(r2),hinv=1.0/local.KernelRadius;
+    const double w=DMAX(0.0,(1.0-r2*hinv*hinv)/local.KernelSum_Around_RT_Source);
+    double nhat[3]={-dp[0]/r,-dp[1]/r,-dp[2]/r};volatile int axis=0;
+    if(fabs(nhat[1])>fabs(nhat[axis]))axis=1;if(fabs(nhat[2])>fabs(nhat[axis]))axis=2;
+    const int kb=(2*axis+(nhat[axis]<0))%CBE_INTEGRATOR_NBASIS;int touched=0;
+    for(int kf=0;kf<N_RT_FREQ_BINS;kf++) {
+        const double dE=w*local.Luminosity[kf];if(dE==0)continue;touched=1;
+        const double add[9]={dE,dE*nhat[0],dE*nhat[1],dE*nhat[2],dE*nhat[0]*nhat[0],dE*nhat[1]*nhat[1],dE*nhat[0]*nhat[1],dE*nhat[0]*nhat[2],dE*nhat[1]*nhat[2]};
+        for(int km=0;km<9;km++){Kokkos::atomic_add(&Pj.CBE_Rad_moments[kf][kb][km],(MyFloat)add[km]);Kokkos::atomic_add(&Pj.CBE_Rad_moments_pred[kf][kb][km],(MyFloat)add[km]);}
+#ifdef RT_INFRARED
+        if(kf==RT_FREQ_BIN_INFRARED){const double Te=DMAX(All.InitGasTemp,100.0);Kokkos::atomic_add(&Pj.CBE_Rad_IR_S[kb],(MyFloat)(dE/Te));Kokkos::atomic_add(&Pj.CBE_Rad_IR_S_pred[kb],(MyFloat)(dE/Te));}
+#endif
+    }
+    return touched;
+}
+#endif
 
 /* ============================================================================
  * RtSrcInjectionSpec — non-iterative scatter Spec (thermal_fb pattern).
@@ -291,16 +346,31 @@ struct RtSrcInjectionSpec {
     static constexpr const char *loop_name = "rtsrcinjection";
     static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::EpsilonAtomic; /* EpsilonAtomic: radiation scatter atomic_add to Cj.Rad fields, Pj.Vel, Pj.dp; source-snapshot deltas never read back -> ulp */
 
-    /* Search policy. SYMMETRIC matches legacy rt_source_injection_gpu.cc:178
-     * (NGB_SEARCH_SYMMETRIC unconditional). Correctness-required under
-     * RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION; benign otherwise. */
+    /* Search policy. Only sinks under RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION can
+     * accept pairs with r2 >= h_i^2 (extended j-side reach r < h_j). Otherwise
+     * pair_kernel unconditionally rejects r2 >= h_i^2, so MODE_B_SEARCH_ONEWAY
+     * is exact and enables both Mode B (small-N) and Mode D (large-N) without
+     * symmetric ghost import. */
+#ifdef RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION
     static constexpr int                     search_mode        = MODE_B_SEARCH_SYMMETRIC;
-    static constexpr unsigned int            neighbor_type_mask = (1u << 0);   /* gas only */
-    static constexpr mode_b_radius_policy_t  radius_policy      = MODE_B_RADIUS_DEFAULT;
+#else
+    static constexpr int                     search_mode        = MODE_B_SEARCH_ONEWAY;
+#endif
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    static constexpr unsigned int neighbor_type_mask=CBE_INTEGRATOR_RADIATION_PARTICLETYPES;
+    static constexpr mode_b_radius_policy_t radius_policy=MODE_B_RADIUS_NONGAS_AGS;
+#else
+    static constexpr unsigned int neighbor_type_mask=(1u<<0);
+    static constexpr mode_b_radius_policy_t radius_policy=MODE_B_RADIUS_DEFAULT;
+#endif
 
     /* Write policy. */
     static constexpr WritePattern   write_pattern   = WritePattern::ActiveReduceOnly;
-    static constexpr SidxCacheKind  sidx_cache_kind = SidxCacheKind::GasOnly;
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    static constexpr SidxCacheKind sidx_cache_kind=SidxCacheKind::None;
+#else
+    static constexpr SidxCacheKind sidx_cache_kind=SidxCacheKind::GasOnly;
+#endif
     static constexpr bool           uses_ghost_writeback      = true;
 #if !defined(RT_DISABLE_RAD_PRESSURE) && defined(RT_INJECT_PHOTONS_DISCRETELY_ADD_MOMENTUM_FOR_LOCAL_EXTINCTION)
     static constexpr bool writes_neighbour_motion = true;   /* the injected radiation momentum kicks the neighbour */
@@ -326,6 +396,15 @@ struct RtSrcInjectionSpec {
     struct NeighborData {
         struct particle_data *neighbor_particle;
         struct gas_cell_data *neighbor_cell;
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+        int           neighbor_index;
+        int          *touched_local_gas;
+        int          *n_touched_local_gas;
+        unsigned int *touched_epoch;
+        int           touched_capacity;
+        int           num_local_gas;
+        unsigned int  epoch;
+#endif
     };
 
     /* Aux — toplevel-owned active source pack. host_locals[active_slot] is
@@ -348,9 +427,9 @@ struct RtSrcInjectionSpec {
     static bool        is_active(int particle_index);
 
     /* Per-active search radius = the source's un-scaled KernelRadius (reads from
-     * aux->host_locals[active_slot]). The SYMMETRIC search discovers the j-side
-     * (r < h_j) reach independently, so the source radius is NOT inflated to
-     * find large-h_j gas. */
+     * aux->host_locals[active_slot]). When SYMMETRIC is active (sink with
+     * RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION), the runner discovers the j-side
+     * (r < h_j) reach independently, so the source radius is not inflated. */
     static double      search_radius(const neighbor_loop_args& args,
                                       int active_slot, int i);
 
@@ -402,8 +481,8 @@ struct RtSrcInjectionSpec {
             a.pos[0] = (double)a.local.Pos[0];
             a.pos[1] = (double)a.local.Pos[1];
             a.pos[2] = (double)a.local.Pos[2];
-            /* h_search comes from the runner (the un-scaled source radius; the
-             * SYMMETRIC search adds the j-side reach). */
+            /* h_search comes from the runner (the un-scaled source radius; when
+             * SYMMETRIC search is used, the runner adds the j-side reach). */
             a.h_search = h_search;
         } else {
             a.pos[0] = (double)dctx.P[i].Pos[0];
@@ -423,6 +502,15 @@ struct RtSrcInjectionSpec {
         n.neighbor_particle = &dctx.P[j];
         n.neighbor_cell     = (dctx.CellP != nullptr && dctx.P[j].Type == 0)
                               ? &dctx.CellP[j] : nullptr;
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+        n.neighbor_index      = j;
+        n.touched_local_gas   = dctx.touched_local_gas;
+        n.n_touched_local_gas = dctx.n_touched_local_gas;
+        n.touched_epoch       = dctx.touched_epoch;
+        n.touched_capacity    = dctx.touched_capacity;
+        n.num_local_gas       = dctx.num_local_gas;
+        n.epoch               = dctx.epoch;
+#endif
         return n;
     }
 
@@ -439,8 +527,11 @@ struct RtSrcInjectionSpec {
         if (active.local.KernelSum_Around_RT_Source <= 0) return;
 
         if (neighbor.neighbor_particle == nullptr) return;
-        if (neighbor.neighbor_cell     == nullptr) return;   /* gas-only safety */
         struct particle_data &Pj = *neighbor.neighbor_particle;
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(CBE_INTEGRATOR_ON_GAS_MESH)
+        const volatile int packet_neighbor=CBE_INTEGRATOR_RAD_DOES_TYPE(Pj.Type);if(!packet_neighbor||Pj.Mass<=0)return;
+#else
+        if (neighbor.neighbor_cell == nullptr) return;
         struct gas_cell_data &Cj = *neighbor.neighbor_cell;
 
         /* Defensive Type / Mass re-checks (mask should have ensured Type==0). */
@@ -449,6 +540,7 @@ struct RtSrcInjectionSpec {
         if (Pj.FluidType == FLUID_DM) return; /* skip dark-fluid neighbors */
 #endif
         if (Pj.Mass <= 0)  return;
+#endif
 
         Vec3<double> dp;
         dp[0] = (double)active.local.Pos[0] - (double)Pj.Pos[0];
@@ -460,8 +552,8 @@ struct RtSrcInjectionSpec {
 
         /* Rejection mirrors legacy lambda at rt_source_injection_gpu.cc:205-208.
          * KernelRadius (loc.KernelRadius) is the source's un-scaled radius, the
-         * same radius the search uses; the extended-reach branch below accepts
-         * the j-side (r < h_j) pairs the SYMMETRIC search discovers.
+         * same radius the search uses; under RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION,
+         * the extended-reach branch below accepts j-side (r < h_j) pairs for sinks.
          * The r2>=h2 exclusion must be unconditional: All.TimeStep reads 0 at
          * the first step after any sync-point, and gating the exclusion on it
          * let far-outside-kernel pairs through with a negative kernel weight. */
@@ -478,9 +570,33 @@ struct RtSrcInjectionSpec {
         if (Pj.StellarAge == All.Time) return;
 #endif
 
-        rt_source_injection_pair_body(active.local, Pj, Cj, r2, dp);
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(CBE_INTEGRATOR_ON_GAS_MESH)
+        const int touched=rt_source_injection_packet_pair_body(active.local,Pj,r2,dp);
+#else
+        const int touched=rt_source_injection_pair_body(active.local, Pj, Cj, r2, dp);
+#endif
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+        if(touched && neighbor.neighbor_index>=0 && neighbor.neighbor_index<neighbor.num_local_gas &&
+           neighbor.touched_local_gas && neighbor.n_touched_local_gas && neighbor.touched_epoch) {
+            const unsigned int old=Kokkos::atomic_exchange(&neighbor.touched_epoch[neighbor.neighbor_index],neighbor.epoch);
+            if(old!=neighbor.epoch) {
+                const int slot=Kokkos::atomic_fetch_add(neighbor.n_touched_local_gas,1);
+                if(slot<neighbor.touched_capacity) neighbor.touched_local_gas[slot]=neighbor.neighbor_index;
+            }
+        }
+#else
+        (void)touched;
+#endif
     }
 };
+
+#ifdef RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION
+/* Identical Spec using MODE_B_SEARCH_ONEWAY for steps with zero active sinks,
+ * where pair_kernel rejects every pair with r2 >= h_i^2. */
+struct RtSrcInjectionOnewaySpec : public RtSrcInjectionSpec {
+    static constexpr int search_mode = MODE_B_SEARCH_ONEWAY;
+};
+#endif
 
 #endif /* RT_SOURCE_INJECTION */
 

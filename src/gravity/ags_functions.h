@@ -81,10 +81,13 @@ int ags_density_solves_for_P(int i, const struct particle_data *P_arr)
 #ifdef DM_SIDM
     if((1 << P_arr[i].Type) & (DM_SIDM)) {default_to_return = 1;}
 #endif
-#if defined(CBE_INTEGRATOR)
+#if defined(CBE_INTEGRATOR_OWN_MESH)
     if(CBE_INTEGRATOR_DOES_TYPE(P_arr[i].Type)) {default_to_return = 1;}
 #elif defined(DM_FUZZY)
     if(P_arr[i].Type == 1) {default_to_return = 1;}
+#endif
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+    if(CBE_INTEGRATOR_RAD_DOES_TYPE(P_arr[i].Type)) {default_to_return = 1;}
 #endif
     if(P_arr[i].TimeBin < 0) {default_to_return = 0;} /* check our 'marker' for particles which have finished iterating to an KernelRadius solution (if they have, dont do them again) */
     return default_to_return;
@@ -96,7 +99,11 @@ KOKKOS_INLINE_FUNCTION
 int ags_density_isactive_P(int i, struct particle_data *P_arr)
 {
 #ifdef ADAPTIVE_GRAVSOFT_FORALL
-    if(!((1 << P_arr[i].Type) & (ADAPTIVE_GRAVSOFT_FORALL))) /* particle is NOT one of the designated 'adaptive' types */
+    if(!((1 << P_arr[i].Type) & (ADAPTIVE_GRAVSOFT_FORALL))
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+       && !CBE_INTEGRATOR_RAD_DOES_TYPE(P_arr[i].Type)
+#endif
+      ) /* particle is NOT one of the designated 'adaptive' types */
     {
         P_arr[i].AGS_KernelRadius = All.ForceSoftening[P_arr[i].Type];
         P_arr[i].AGS_zeta = 0;

@@ -13,6 +13,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdlib>
+#include <new>
 #include <vector>
 #include <algorithm>
 #include <iterator>
@@ -133,8 +134,8 @@ void gpu_leaf_mirror_note_slots_moved(void) {g_leaf_slots_moved++;}
 
 void gpu_leaf_mirror_release(void)
 {
-    if(g_leaf_pos)  {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(g_leaf_pos);  g_leaf_pos = nullptr;}
-    if(g_leaf_type) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(g_leaf_type); g_leaf_type = nullptr;}
+    if(g_leaf_pos)  {gizmo_gpu_free_device(g_leaf_pos);  g_leaf_pos = nullptr;}
+    if(g_leaf_type) {gizmo_gpu_free_device(g_leaf_type); g_leaf_type = nullptr;}
     gpu_dirty_tracker_unregister(g_leaf_dirty); g_leaf_dirty = -1;
     g_leaf_capacity = 0;
     g_leaf_slots_moved_filled = 0;
@@ -164,8 +165,8 @@ GxLeafMirrorView gx_leaf_mirror_current(int n_reachable)
         const gpu_dirty_handle_t dirty = (pos && type) ?
             gpu_dirty_tracker_register(0, capacity, 0, GPU_DIRTY_FIELD_POSITION | GPU_DIRTY_FIELD_TYPE, LEAF_MIRROR_WHOLE_FILL_THRESHOLD) : -1;
         if(dirty < 0) {
-            if(pos)  {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(pos);}
-            if(type) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(type);}
+            if(pos)  {gizmo_gpu_free_device(pos);}
+            if(type) {gizmo_gpu_free_device(type);}
             g_leaf_unavailable = 1;
             return none;
         }
@@ -209,9 +210,18 @@ GxLeafMirrorView gx_leaf_mirror_current(int n_reachable)
  * and which import produced it (ghost_pool_is_live, ghost_provenance_epoch). */
 static uint64_t g_sidx_owned_epoch = 0;
 
+/* Deferred motion-bound raise records for g_step_sidx: computed on the host when velocities
+ * change (preserving the peak motion range and immediate non-finite check), then uploaded and
+ * applied in one batch only if g_step_sidx is actually queried by a GPU neighbour-list build. */
+struct SidxRaiseRecord;
+static std::vector<SidxRaiseRecord> *g_step_sidx_pending_motion = nullptr;
+static constexpr size_t SIDX_PENDING_MOTION_CAP = 262144;
+static void sidx_clear_pending_motion(void);
+
 void gpu_sidx_notify_owned_changed(void)
 {
     g_sidx_owned_epoch++;
+    sidx_clear_pending_motion();
 }
 
 /* Particles that stopped being gas in place, counted; see gpu_sidx_notify_member_lost. */
@@ -309,15 +319,16 @@ static void sidx_segment_free(gpu_index_segment_t *seg)
        seg->d_shear_folds || seg->looseness) {
         Kokkos::fence();
     }
-    if(seg->d_compact_xyzh) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(seg->d_compact_xyzh);}
-    if(seg->d_pool) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(seg->d_pool);}
-    if(seg->d_bvh) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(seg->d_bvh);}
-    if(seg->d_tiles) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(seg->d_tiles);}
-    if(seg->d_slot_of) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(seg->d_slot_of);}
-    if(seg->d_level_nodes) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(seg->d_level_nodes);}
-    if(seg->d_shear_folds) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(seg->d_shear_folds);}
+    if(seg->d_compact_xyzh) {gizmo_gpu_free_device_unfenced(seg->d_compact_xyzh);}
+    if(seg->d_pool) {gizmo_gpu_free_device_unfenced(seg->d_pool);}
+    if(seg->d_bvh) {gizmo_gpu_free_device_unfenced(seg->d_bvh);}
+    if(seg->d_tiles) {gizmo_gpu_free_device_unfenced(seg->d_tiles);}
+    if(seg->d_slot_of) {gizmo_gpu_free_device_unfenced(seg->d_slot_of);}
+    if(seg->d_level_nodes) {gizmo_gpu_free_device_unfenced(seg->d_level_nodes);}
+    if(seg->d_shear_folds) {gizmo_gpu_free_device_unfenced(seg->d_shear_folds);}
     if(seg->h_level_offsets) {Kokkos::kokkos_free<Kokkos::HostSpace>(seg->h_level_offsets);}
     if(seg->looseness) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(seg->looseness);}
+    if(seg == &g_step_sidx.owned) {sidx_clear_pending_motion();}
     if(seg->dirty_handle >= 0) {gpu_dirty_tracker_unregister(seg->dirty_handle);}
     *seg = gpu_index_segment_t{};
 }
@@ -402,14 +413,16 @@ void sidx_widen_plain(Box *b, const Src &m)
 }
 
 /* Re-establish, level by level from the leaves, that every node covers its children.  Each node of a
- * level has one writer, and its children were finished at the level before, so the union is plain. */
-static void sidx_widen_all_levels(gpu_index_segment_t *seg)
+ * level has one writer, and its children were finished at the level before, so the union is plain.
+ * Returns 0 on success, 1 if any level reported a GPU error (segment is marked rebuild_needed). */
+static int sidx_widen_all_levels(gpu_index_segment_t *seg)
 {
     const sfc_tile_t *tiles = seg->d_tiles;
     tile_bvh_node_t *bvh = seg->d_bvh;
     const int *level_nodes = seg->d_level_nodes;
+    /* Each level reads the one below it.  The levels are launched in order on one execution space instance, which runs
+     * them in order, so the host waits once, after the last. */
     for(int L = 0; L < seg->nlevels; L++) {
-        /* each level reads the one below it, so it waits for it */
         Kokkos::parallel_for("sidx_widen_level",
                              Kokkos::RangePolicy<>(seg->h_level_offsets[L], seg->h_level_offsets[L + 1]),
                              KOKKOS_LAMBDA(int q) {
@@ -417,9 +430,13 @@ static void sidx_widen_all_levels(gpu_index_segment_t *seg)
             if(node->left < 0) {sidx_widen_plain(node, tiles[-(node->left + 1)]);}
             else {sidx_widen_plain(node, bvh[node->left]); sidx_widen_plain(node, bvh[node->right]);}
         });
-        Kokkos::fence();
     }
-    gizmo_gpu_check_last_error("sidx_widen_level", seg->nlevels);
+    Kokkos::fence("sidx_widen_all_levels");
+    if(gizmo_gpu_check_last_error("sidx_widen_level", seg->nlevels)) {
+        seg->rebuild_needed = 1;
+        return 1;
+    }
+    return 0;
 }
 
 /* ======================================================================================================
@@ -787,7 +804,7 @@ struct SidxScratch {
         if(!kStageOnHost && n > m) {Kokkos::fence();}   /* no kernel may still read what is given back (sidx_segment_free) */
         while(n > m) {
             void *p = held[--n];
-            if(kStageOnHost) {myfree(p);} else {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(p);}
+            if(kStageOnHost) {myfree(p);} else {gizmo_gpu_free_device(p);}
         }
     }
     ~SidxScratch() {release_to(0);}
@@ -854,9 +871,9 @@ struct SidxGhostRecords {
         base = 0; count = 0;   /* nothing to read, whether or not anything was allocated */
         if(!d_row && !d_type && !d_state) {return;}
         Kokkos::fence();   /* no kernel may still read them */
-        if(d_row) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_row); d_row = NULL;}
-        if(d_type) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_type); d_type = NULL;}
-        if(d_state) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_state); d_state = NULL;}
+        if(d_row) {gizmo_gpu_free_device(d_row); d_row = NULL;}
+        if(d_type) {gizmo_gpu_free_device(d_type); d_type = NULL;}
+        if(d_state) {gizmo_gpu_free_device(d_state); d_state = NULL;}
     }
 };
 
@@ -1251,60 +1268,63 @@ static int sidx_build_segment(const Source &src, mode_b_radius_policy_t policy, 
         /* 5. the BVH: its shape set out on the host, its bounds level by level from the leaves.  The shape's
          * block is taken last and given back at the end of this block, so the arena stays a stack. */
         SidxBvhShape shape;
+        Exec ex;
         {
             Kokkos::View<int*, Mem, UV> leaf_of_tile((int *)scratch.take(plan.leaf_of_tile, "ngl_sidx_build_leaf_of_tile"), (size_t)ntiles);
             SidxScratch<true> host_side;
             sidx_bvh_shape(shape, plan, host_side.take(plan.bvh_shape, "ngl_sidx_build_bvh_shape"));
-            Kokkos::deep_copy(bvh, Kokkos::View<const tile_bvh_node_t*, Kokkos::HostSpace, UV>(shape.nodes, (size_t)shape.nnodes));
-            Kokkos::deep_copy(level_nodes, Kokkos::View<const int*, Kokkos::HostSpace, UV>(shape.level_nodes, (size_t)shape.nnodes));
-            Kokkos::deep_copy(leaf_of_tile, Kokkos::View<const int*, Kokkos::HostSpace, UV>(shape.leaf_of_tile, (size_t)ntiles));
-            Kokkos::parallel_for("sidx_build_tile_leaf", Kokkos::RangePolicy<Exec>(0, ntiles), KOKKOS_LAMBDA(int t) {
+            Kokkos::deep_copy(ex, bvh, Kokkos::View<const tile_bvh_node_t*, Kokkos::HostSpace, UV>(shape.nodes, (size_t)shape.nnodes));
+            Kokkos::deep_copy(ex, level_nodes, Kokkos::View<const int*, Kokkos::HostSpace, UV>(shape.level_nodes, (size_t)shape.nnodes));
+            Kokkos::deep_copy(ex, leaf_of_tile, Kokkos::View<const int*, Kokkos::HostSpace, UV>(shape.leaf_of_tile, (size_t)ntiles));
+            Kokkos::parallel_for("sidx_build_tile_leaf", Kokkos::RangePolicy<Exec>(ex, 0, ntiles), KOKKOS_LAMBDA(int t) {
                 tiles(t).bvh_leaf = leaf_of_tile(t);
             });
-            Exec().fence();
+            /* Fence before host_side (backing shape.nodes/level_nodes/leaf_of_tile) goes out of scope. */
+            ex.fence();
         }
-        /* One writer per node, and its children were finished at the level before: plain unions. */
+        /* One writer per node, and its children were finished at the level before: plain unions.
+         * Levels execute in-order on the same execution space, so one fence after the loop suffices. */
         for(int L = 0; L < shape.nlevels; L++) {
             Kokkos::parallel_for("sidx_build_bvh_level",
-                                 Kokkos::RangePolicy<Exec>(shape.level_offsets[L], shape.level_offsets[L + 1]),
+                                 Kokkos::RangePolicy<Exec>(ex, shape.level_offsets[L], shape.level_offsets[L + 1]),
                                  KOKKOS_LAMBDA(int q) {
                 tile_bvh_node_t *node = &bvh(level_nodes(q));
                 if(node->left < 0) {sidx_union_plain(node, tiles(-(node->left + 1)));}
                 else {sidx_union_plain(node, bvh(node->left)); sidx_union_plain(node, bvh(node->right));}
             });
-            Exec().fence();
         }
+        ex.fence();
         gizmo_gpu_check_last_error("sidx_build_bvh_level", shape.nlevels);
         double looseness = 0;
         if(maintained) {
-            Kokkos::parallel_reduce("sidx_build_looseness", Kokkos::RangePolicy<Exec>(0, ntiles),
+            Kokkos::parallel_reduce("sidx_build_looseness", Kokkos::RangePolicy<Exec>(ex, 0, ntiles),
                                     KOKKOS_LAMBDA(int t, double &w) {const double x = sidx_tile_looseness(tiles(t)); if(x > w) {w = x;}},
                                     Kokkos::Max<double>(looseness));
-            Exec().fence();
         }
         /* The build's transients go now; on the host route, before the index is allocated on the device and
          * the stage copied to it once (the stage goes when this returns). */
         scratch.release_to(transients);
         if(kStageOnHost) {
             if(sidx_alloc_kept(seg, maintained, plan, report)) {return SIDX_ALLOCATION_REFUSED;}
-            Kokkos::deep_copy(Kokkos::View<sfc_tile_t*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(seg->d_tiles, (size_t)ntiles), tiles);
-            Kokkos::deep_copy(Kokkos::View<tile_bvh_node_t*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(seg->d_bvh, (size_t)shape.nnodes), bvh);
-            Kokkos::deep_copy(Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(seg->d_pool, (size_t)nslots), pool);
-            Kokkos::deep_copy(Kokkos::View<double*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(seg->d_compact_xyzh, (size_t)nslots * SIDX_ROW_WIDTH), rows);
+            const Kokkos::DefaultExecutionSpace dev_ex;
+            Kokkos::deep_copy(dev_ex, Kokkos::View<sfc_tile_t*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(seg->d_tiles, (size_t)ntiles), tiles);
+            Kokkos::deep_copy(dev_ex, Kokkos::View<tile_bvh_node_t*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(seg->d_bvh, (size_t)shape.nnodes), bvh);
+            Kokkos::deep_copy(dev_ex, Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(seg->d_pool, (size_t)nslots), pool);
+            Kokkos::deep_copy(dev_ex, Kokkos::View<double*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(seg->d_compact_xyzh, (size_t)nslots * SIDX_ROW_WIDTH), rows);
             if(maintained) {
-                Kokkos::deep_copy(Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(seg->d_slot_of, n_slot_of), slot_of);
-                Kokkos::deep_copy(Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(seg->d_level_nodes, (size_t)shape.nnodes), level_nodes);
+                Kokkos::deep_copy(dev_ex, Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(seg->d_slot_of, n_slot_of), slot_of);
+                Kokkos::deep_copy(dev_ex, Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(seg->d_level_nodes, (size_t)shape.nnodes), level_nodes);
             }
             if(seg->d_shear_folds) {
-                Kokkos::deep_copy(Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(seg->d_shear_folds, n_folds), shear_folds);
+                Kokkos::deep_copy(dev_ex, Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(seg->d_shear_folds, n_folds), shear_folds);
             }
+            dev_ex.fence();
         }
         if(maintained) {
             memcpy(seg->h_level_offsets, shape.level_offsets, (size_t)(shape.nlevels + 1) * sizeof(int));
             *seg->looseness = looseness;
             seg->nlevels = shape.nlevels;
         }
-        Kokkos::fence();
         seg->ntiles = ntiles;
         seg->bvh_nnodes = shape.nnodes;
         seg->bvh_root = shape.nnodes - 1;
@@ -1579,6 +1599,72 @@ struct SidxRaiseRecord {
     double u_min[3], u_max[3], rho;
 };
 
+/* Persistent grow-only staging buffers for sidx_raise_members (capped at SIDX_RAISE_CHUNK).
+ * Eliminates ~10,000+ per-call hipMalloc/hipFree pairs and pageable bounce copies across
+ * tiny-N kicks, mechanical feedback, radiation-pressure winds, and density radius updates.
+ * Released before Kokkos::finalize() via sidx_raise_workspace_release(). */
+struct SidxRaiseWorkspace {
+    SidxRaiseRecord *d_rec = nullptr;
+    SidxRaiseRecord *h_rec = nullptr;
+    int              h_pinned = 0;
+    int              cap = 0;
+};
+static SidxRaiseWorkspace g_sidx_raise_ws;
+
+static void sidx_raise_ws_free(void)
+{
+    if(g_sidx_raise_ws.d_rec) {gizmo_gpu_free_device(g_sidx_raise_ws.d_rec); g_sidx_raise_ws.d_rec = nullptr;}
+    if(g_sidx_raise_ws.h_rec) {
+        if(g_sidx_raise_ws.h_pinned) {gizmo_gpu_free_pinned_host(g_sidx_raise_ws.h_rec);}
+        else                         {delete[] g_sidx_raise_ws.h_rec;}
+        g_sidx_raise_ws.h_rec = nullptr;
+    }
+    g_sidx_raise_ws.h_pinned = 0;
+    g_sidx_raise_ws.cap = 0;
+}
+
+void sidx_raise_workspace_release(void)
+{
+    if(g_sidx_raise_ws.d_rec) {Kokkos::fence();}
+    sidx_raise_ws_free();
+    delete g_step_sidx_pending_motion;
+    g_step_sidx_pending_motion = nullptr;
+}
+
+static int sidx_raise_ws_ensure(int want)
+{
+    if(want <= 0) {return 1;}
+    if(want > SIDX_RAISE_CHUNK) {want = SIDX_RAISE_CHUNK;}
+    if(g_sidx_raise_ws.cap >= want && g_sidx_raise_ws.d_rec && g_sidx_raise_ws.h_rec) {return 1;}
+    int new_cap = (g_sidx_raise_ws.cap > 0) ? g_sidx_raise_ws.cap : 4096;
+    while(new_cap < want && new_cap < SIDX_RAISE_CHUNK) {new_cap *= 2;}
+    if(new_cap > SIDX_RAISE_CHUNK) {new_cap = SIDX_RAISE_CHUNK;}
+    sidx_raise_ws_free();
+    for(int attempt = 0; attempt < 2; attempt++) {
+        const int try_cap = (attempt == 0) ? new_cap : want;
+        if(attempt == 1 && try_cap >= new_cap) {break;}
+        SidxRaiseRecord *d_rec = (SidxRaiseRecord *) ngl_alloc_device((size_t) try_cap * sizeof(SidxRaiseRecord), "sidx_raise_records");
+        if(!d_rec) {continue;}
+        int pinned = 1;
+        SidxRaiseRecord *h_rec = (SidxRaiseRecord *) gizmo_gpu_alloc_pinned_host((size_t) try_cap * sizeof(SidxRaiseRecord), "sidx_raise_records_h");
+        if(!h_rec) {
+            pinned = 0;
+            try {h_rec = new SidxRaiseRecord[(size_t) try_cap];}
+            catch(const std::bad_alloc &) {h_rec = nullptr;}
+        }
+        if(!h_rec) {
+            gizmo_gpu_free_device(d_rec);
+            continue;
+        }
+        g_sidx_raise_ws.d_rec    = d_rec;
+        g_sidx_raise_ws.h_rec    = h_rec;
+        g_sidx_raise_ws.h_pinned = pinned;
+        g_sidx_raise_ws.cap      = try_cap;
+        return 1;
+    }
+    return 0;
+}
+
 /* Raise the kept owned segment of idx over particles list[0..n) (host indices; the first n particles of its
  * source range when list is null).  Only an owned segment is raised: an imported particle's motion and
  * radius do not change while it is imported.
@@ -1591,7 +1677,7 @@ struct SidxRaiseRecord {
  * Returns 0; 1 when a member's motion is not finite, so nothing can bound it (the run is stopped); 2 when
  * the raise could not be staged.  Either way the segment no longer bounds its members and is marked to be
  * rebuilt by the next list build, which releases it. */
-static int sidx_raise_members(gpu_spatial_index_t *idx, const int *list, int n, int what)
+static int sidx_raise_members(gpu_spatial_index_t *idx, const int *list, int n, int what, int defer_bvh_sweep = 0)
 {
     gpu_index_segment_t *seg = &idx->owned;
     if(n <= 0 || !seg->valid) {return 0;}
@@ -1601,14 +1687,14 @@ static int sidx_raise_members(gpu_spatial_index_t *idx, const int *list, int n, 
     const mode_b_radius_policy_t policy = idx->cache_radius_policy;
     const int refit = (what & SIDX_REFIT_REACH) != 0;
     const double touched_tiles = (n < seg->ntiles) ? (double) n : (double) seg->ntiles;
-    const int walk_paths = !refit && (touched_tiles * seg->nlevels <= SIDX_PATH_WALK_FACTOR * (double)(seg->ntiles + seg->bvh_nnodes));
-    /* The records are staged in chunks through one host and one device buffer, so a raise or refit over
-     * every member costs a bounded amount of memory beside the segment, whatever the member count. */
+    const int walk_paths = !refit && !defer_bvh_sweep && (touched_tiles * seg->nlevels <= SIDX_PATH_WALK_FACTOR * (double)(seg->ntiles + seg->bvh_nnodes));
+    /* The records are staged in chunks through one persistent host and one device buffer, so a raise or refit
+     * over every member costs a bounded amount of memory beside the segment without per-call hipMalloc/hipFree. */
     const int chunk = (n < SIDX_RAISE_CHUNK) ? n : SIDX_RAISE_CHUNK;
-    std::vector<SidxRaiseRecord> rec;
-    try {rec.resize((size_t)chunk);} catch(const std::bad_alloc &) {seg->rebuild_needed = 1; return 2;}
-    SidxRaiseRecord *d_rec = (SidxRaiseRecord *) ngl_alloc_device((size_t) chunk * sizeof(SidxRaiseRecord), "sidx_raise_records");
-    if(!d_rec) {seg->rebuild_needed = 1; return 2;}
+    if(!sidx_raise_ws_ensure(chunk)) {seg->rebuild_needed = 1; return 2;}
+    SidxRaiseRecord *rec = g_sidx_raise_ws.h_rec;
+    SidxRaiseRecord *d_rec = g_sidx_raise_ws.d_rec;
+    const int rec_pinned = g_sidx_raise_ws.h_pinned;
     sfc_tile_t *tiles = seg->d_tiles;
     tile_bvh_node_t *bvh = seg->d_bvh;
     const int *slot_of = seg->d_slot_of;
@@ -1653,18 +1739,23 @@ static int sidx_raise_members(gpu_spatial_index_t *idx, const int *list, int n, 
             r.j = j;
         }
         if(fault) {
-            Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_rec);
             seg->rebuild_needed = 1;
             gizmo_request_controlled_stop(7740, "a particle kept in the neighbour index has a velocity that is not finite, "
                                           "so no search can bound where it is", __FILE__, __LINE__, __FUNCTION__);
             return 1;
         }
+        const Kokkos::DefaultExecutionSpace raise_ex;
         {
-            Kokkos::View<const SidxRaiseRecord*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hv(rec.data(), (size_t) nk);
             Kokkos::View<SidxRaiseRecord*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dv(d_rec, (size_t) nk);
-            Kokkos::deep_copy(dv, hv);
+            if(rec_pinned) {
+                Kokkos::View<const SidxRaiseRecord*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hv(rec, (size_t) nk);
+                Kokkos::deep_copy(raise_ex, dv, hv);
+            } else {
+                Kokkos::View<const SidxRaiseRecord*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hv(rec, (size_t) nk);
+                Kokkos::deep_copy(raise_ex, dv, hv);
+            }
         }
-        Kokkos::parallel_for("sidx_raise_members", nk, KOKKOS_LAMBDA(int k) {
+        Kokkos::parallel_for("sidx_raise_members", Kokkos::RangePolicy<>(raise_ex, 0, nk), KOKKOS_LAMBDA(int k) {
             const SidxRaiseRecord &r = d_rec[k];
             if(r.j < 0) {return;}
             const int slot = slot_of[r.j - source_base];
@@ -1691,11 +1782,13 @@ static int sidx_raise_members(gpu_spatial_index_t *idx, const int *list, int n, 
             if(!walk_paths) {return;}
             for(int node = tile->bvh_leaf; node >= 0 && sidx_widen(&bvh[node], m); node = bvh[node].parent) {}
         });
-        Kokkos::fence();
-        gizmo_gpu_check_last_error("sidx_raise_members", nk);
+        raise_ex.fence();
+        if(gizmo_gpu_check_last_error("sidx_raise_members", nk)) {
+            seg->rebuild_needed = 1;
+            return 1;
+        }
     }
-    Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_rec);
-    if(!walk_paths) {sidx_widen_all_levels(seg);}
+    if(!walk_paths && !defer_bvh_sweep) {if(sidx_widen_all_levels(seg)) {return 1;}}
     if(refit) {
         /* a band that fell makes a tile's size floor smaller, so its looseness is taken again */
         double w = 0;
@@ -1707,15 +1800,197 @@ static int sidx_raise_members(gpu_spatial_index_t *idx, const int *list, int n, 
     return 0;
 }
 
+static void sidx_clear_pending_motion(void)
+{
+    if(g_step_sidx_pending_motion) {g_step_sidx_pending_motion->clear();}
+}
+
+/* Upload and apply already-computed SidxRaiseRecord[0..n) onto seg in bounded chunks.
+ * When defer_bvh_sweep != 0, tile bounds are updated without ancestor path walks or a full
+ * BVH sweep so a multi-chunk caller can issue one sidx_widen_all_levels(seg) at the end.
+ * Returns 0 on success, 2 if device staging or kernel execution failed. */
+static int sidx_apply_records(gpu_index_segment_t *seg, const SidxRaiseRecord *records, int n, int defer_bvh_sweep = 0)
+{
+    if(n <= 0 || !seg->valid) {return 0;}
+    const int source_base = seg->source_base;
+    const double touched_tiles = (n < seg->ntiles) ? (double) n : (double) seg->ntiles;
+    const int walk_paths = !defer_bvh_sweep
+                        && (touched_tiles * seg->nlevels <= SIDX_PATH_WALK_FACTOR * (double)(seg->ntiles + seg->bvh_nnodes));
+    const int chunk = (n < SIDX_RAISE_CHUNK) ? n : SIDX_RAISE_CHUNK;
+    SidxRaiseRecord *d_rec = (SidxRaiseRecord *) ngl_alloc_device((size_t) chunk * sizeof(SidxRaiseRecord), "sidx_raise_records");
+    if(!d_rec) {seg->rebuild_needed = 1; return 2;}
+    sfc_tile_t *tiles = seg->d_tiles;
+    tile_bvh_node_t *bvh = seg->d_bvh;
+    const int *slot_of = seg->d_slot_of;
+    double *rows = seg->d_compact_xyzh;
+    double *looseness = seg->looseness;
+    const int *shear_folds = seg->d_shear_folds;
+    int *pool = seg->d_pool;
+    for(int k0 = 0; k0 < n; k0 += chunk) {
+        const int nk = (n - k0 < chunk) ? n - k0 : chunk;
+        {
+            Kokkos::View<const SidxRaiseRecord*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hv(records + k0, (size_t) nk);
+            Kokkos::View<SidxRaiseRecord*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dv(d_rec, (size_t) nk);
+            Kokkos::deep_copy(dv, hv);
+        }
+        Kokkos::parallel_for("sidx_raise_members", nk, KOKKOS_LAMBDA(int k) {
+            const SidxRaiseRecord &r = d_rec[k];
+            if(r.j < 0) {return;}
+            const int slot = slot_of[r.j - source_base];
+            if(slot < 0) {return;}
+            if(r.type == SIDX_RAISE_LEFT_POOL) {Kokkos::atomic_store(&pool[slot], -1); return;}
+            struct SidxRaise m;
+            for(int d = 0; d < 3; d++) {m.u_min[d] = r.u_min[d]; m.u_max[d] = r.u_max[d];}
+            if(shear_folds && m.u_min[0] <= m.u_max[0]) {sidx_image_velocity_union(m.u_min, m.u_max, shear_folds[2 * (size_t)slot], shear_folds[2 * (size_t)slot + 1]);}
+            m.rho = r.rho; m.hmax = 0;
+            for(int t = 0; t < TILE_NUM_PTYPES; t++) {m.hmax_by_type[t] = 0;}
+            if(r.type >= 0) {
+                rows[(size_t)slot * SIDX_ROW_WIDTH + 3] = r.r;
+                rows[(size_t)slot * SIDX_ROW_WIDTH + 4] = r.r_drifted;
+                m.hmax = r.r_drifted; m.hmax_by_type[r.type] = r.r_drifted;
+            }
+            sfc_tile_t *tile = &tiles[slot / TILE_TARGET_SIZE];
+            if(!sidx_widen(tile, m)) {return;}
+            Kokkos::atomic_max(looseness, sidx_tile_looseness(*tile));
+            if(!walk_paths) {return;}
+            for(int node = tile->bvh_leaf; node >= 0 && sidx_widen(&bvh[node], m); node = bvh[node].parent) {}
+        });
+        Kokkos::fence();
+        if(gizmo_gpu_check_last_error("sidx_raise_members", nk) != 0) {
+            gizmo_gpu_free_device(d_rec);
+            seg->rebuild_needed = 1;
+            return 2;
+        }
+    }
+    gizmo_gpu_free_device(d_rec);
+    if(!walk_paths && !defer_bvh_sweep && sidx_widen_all_levels(seg) != 0) {
+        seg->rebuild_needed = 1;
+        return 2;
+    }
+    return 0;
+}
+
+static int sidx_flush_pending_motion(gpu_spatial_index_t *idx, int defer_bvh_sweep = 0)
+{
+    if(idx != &g_step_sidx || !g_step_sidx_pending_motion || g_step_sidx_pending_motion->empty()) {return 0;}
+    gpu_index_segment_t *seg = &idx->owned;
+    if(!seg->valid || seg->rebuild_needed) {g_step_sidx_pending_motion->clear(); return 0;}
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    const int rc = sidx_apply_records(seg, g_step_sidx_pending_motion->data(), (int) g_step_sidx_pending_motion->size(), defer_bvh_sweep);
+    g_step_sidx_pending_motion->clear();
+    return rc;
+}
+
 /* The kept gas index follows the velocities of its members: particles idx_host[0..n) (host indices)
  * just had their velocity changed.  Called after the kick of the active set, and by every other writer
- * of a particle's velocity through gizmo_motion_bound_raise.  Costs the list and the paths above it. */
+ * of a particle's velocity through gizmo_motion_bound_raise.  Motion bounds are captured immediately on
+ * the host (preserving peak velocities and non-finite checks) and uploaded in one batch only if the gas
+ * index is later queried by a GPU neighbour-list build. */
 void gpu_step_sidx_raise_motion(const int *idx_host, int n)
 {
     gpu_spatial_index_t *idx = &g_step_sidx;
-    if(!idx->owned.valid || n <= 0 || !idx_host) {return;}
+    gpu_index_segment_t *seg = &idx->owned;
+    if(!seg->valid || seg->rebuild_needed || seg->owned_epoch_when_built != g_sidx_owned_epoch || n <= 0 || !idx_host) {return;}
+    const int source_base = seg->source_base, source_end = seg->source_base + seg->source_count;
+    const int type_bitmask = idx->cache_tbm;
+    if(!g_step_sidx_pending_motion) {
+        g_step_sidx_pending_motion = new (std::nothrow) std::vector<SidxRaiseRecord>();
+        if(!g_step_sidx_pending_motion) {seg->rebuild_needed = 1; return;}
+    }
+    std::vector<SidxRaiseRecord> tmp;
+    const int chunk_max = (n < (int) SIDX_PENDING_MOTION_CAP) ? n : (int) SIDX_PENDING_MOTION_CAP;
+    try {tmp.resize((size_t) chunk_max);} catch(const std::bad_alloc &) {seg->rebuild_needed = 1; sidx_clear_pending_motion(); return;}
+    /* Decide once across the complete raise whether chunked flushes should defer ancestor
+     * propagation to a single post-loop sidx_widen_all_levels(seg) sweep. */
+    const size_t total_expected = g_step_sidx_pending_motion->size() + (size_t) n;
+    const double total_touched = (total_expected < (size_t) seg->ntiles) ? (double) total_expected : (double) seg->ntiles;
+    const int multi_chunk_defer = (total_expected >= SIDX_PENDING_MOTION_CAP)
+                               && (total_touched * (double) seg->nlevels > SIDX_PATH_WALK_FACTOR * (double)(seg->ntiles + seg->bvh_nnodes));
+    int did_deferred_flush = 0;
+    for(int base = 0; base < n; base += chunk_max) {
+        const int nc = (n - base < chunk_max) ? (n - base) : chunk_max;
+        int fault = 0;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) reduction(|:fault) if(nc >= 1024)
+#endif
+        for(int k = 0; k < nc; k++) {
+            SidxRaiseRecord &r = tmp[(size_t) k];
+            const int j = idx_host[base + k];
+            r.j = -1; r.type = -1; r.r = 0; r.r_drifted = 0; r.rho = 0;
+            for(int d = 0; d < 3; d++) {r.u_min[d] = MAX_REAL_NUMBER; r.u_max[d] = -MAX_REAL_NUMBER;}
+            if(j < source_base || j >= source_end) {continue;}
+            const int type = (int) P[j].Type;
+            if(type < 0 || type >= TILE_NUM_PTYPES || !((1 << type) & type_bitmask)) {r.j = j; r.type = SIDX_RAISE_LEFT_POOL; continue;}
+            if(!sfc_pool_member(&P[j], type_bitmask)) {continue;}
+            if(sfc_member_motion_range(j, P, CellP, r.u_min, r.u_max, &r.rho)) {fault |= 1; continue;}
+            r.j = j;
+        }
+        if(fault) {
+            seg->rebuild_needed = 1;
+            sidx_clear_pending_motion();
+            gizmo_request_controlled_stop(7740, "a particle kept in the neighbour index has a velocity that is not finite, "
+                                          "so no search can bound where it is", __FILE__, __LINE__, __FUNCTION__);
+            return;
+        }
+        try {
+            for(int k = 0; k < nc; k++) {
+                if(tmp[(size_t) k].j >= 0) {
+                    if(g_step_sidx_pending_motion->size() >= SIDX_PENDING_MOTION_CAP) {
+                        if(sidx_flush_pending_motion(idx, multi_chunk_defer) != 0) {return;}
+                        if(multi_chunk_defer) {did_deferred_flush = 1;}
+                    }
+                    g_step_sidx_pending_motion->push_back(tmp[(size_t) k]);
+                }
+            }
+        } catch(const std::bad_alloc &) {
+            seg->rebuild_needed = 1;
+            sidx_clear_pending_motion();
+            return;
+        }
+        if(g_step_sidx_pending_motion->size() >= SIDX_PENDING_MOTION_CAP) {
+            if(sidx_flush_pending_motion(idx, multi_chunk_defer) != 0) {return;}
+            if(multi_chunk_defer) {did_deferred_flush = 1;}
+        }
+    }
+    if(did_deferred_flush) {
+        if(!g_step_sidx_pending_motion->empty()) {
+            if(sidx_flush_pending_motion(idx, /*defer_bvh_sweep=*/1) != 0) {return;}
+        }
+        if(sidx_widen_all_levels(seg) != 0) {
+            seg->rebuild_needed = 1;
+        }
+    }
+}
+
+/* Per-call state for streamed chunked motion updates (e.g. mechfb fallback): stays on
+ * direct ancestor walks while cumulative kicked count fits the path-walk cost model, and
+ * switches to deferred single-sweep BVH propagation once the cumulative count exceeds it. */
+static long long s_motion_chunk_total = 0;
+static int       s_motion_chunk_needs_sweep = 0;
+
+void gpu_step_sidx_raise_motion_chunk(const int *idx_host, int n)
+{
+    gpu_spatial_index_t *idx = &g_step_sidx;
+    if(!idx->owned.valid || idx->owned.rebuild_needed || n <= 0 || !idx_host) {return;}
     GIZMO_GPU_ENSURE_ALL_FRESH();
-    sidx_raise_members(idx, idx_host, n, SIDX_RAISE_MOTION);
+    const gpu_index_segment_t *seg = &idx->owned;
+    s_motion_chunk_total += (long long) n;
+    const double touched_tiles = (s_motion_chunk_total < (long long) seg->ntiles)
+                                     ? (double) s_motion_chunk_total : (double) seg->ntiles;
+    const int use_walk = !s_motion_chunk_needs_sweep
+                      && (touched_tiles * (double) seg->nlevels <= SIDX_PATH_WALK_FACTOR * (double)(seg->ntiles + seg->bvh_nnodes));
+    if(!use_walk) {s_motion_chunk_needs_sweep = 1;}
+    sidx_raise_members(idx, idx_host, n, SIDX_RAISE_MOTION, /*defer_bvh_sweep=*/use_walk ? 0 : 1);
+}
+
+void gpu_step_sidx_finish_motion_raise(void)
+{
+    gpu_spatial_index_t *idx = &g_step_sidx;
+    const int do_sweep = s_motion_chunk_needs_sweep;
+    s_motion_chunk_total = 0;
+    s_motion_chunk_needs_sweep = 0;
+    if(!do_sweep || !idx->owned.valid || idx->owned.rebuild_needed) {return;}
+    (void) sidx_widen_all_levels(&idx->owned);
 }
 
 /* Hand back a list with no pairs, after a stop has already been requested.  It
@@ -1764,8 +2039,8 @@ static void ngl_build_leave_empty(gpu_neighbor_list_t *gnl, int num_active,
                                   int *d_scratch, int *d_counts,
                                   const char *what, size_t bytes)
 {
-    if(d_counts)     {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_counts);}
-    if(d_scratch)    {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_scratch);}
+    if(d_counts)     {gizmo_gpu_free_device(d_counts);}
+    if(d_scratch)    {gizmo_gpu_free_device(d_scratch);}
     if(d_source_pos) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_source_pos);}
     if(d_radii)      {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_radii);}
     ngl_leave_csr_empty(gnl, num_active);
@@ -1947,6 +2222,12 @@ static int ngl_walk_lanes_per_query(int num_active)
     return w;
 }
 
+/* Internal list-builder implementation; max_pairs/fit_sources bound is used by batched group search. */
+static void ngl_build_impl(struct particle_data *P_shared, int num_total, int *active_indices_host, int num_active,
+                           int search_mode, int type_bitmask, gpu_neighbor_list_t *gnl, gpu_spatial_index_t *cached_idx,
+                           double search_radius_factor, const double *search_radii_host, const double *source_positions_host,
+                           const char *caller_label, double j_kernel_radius_scale, mode_b_radius_policy_t radius_policy,
+                           int64_t max_pairs, int *fit_sources);
 void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
                         int *active_indices_host, int num_active,
                         int search_mode, int type_bitmask,
@@ -1959,7 +2240,27 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
                         double j_kernel_radius_scale,
                         mode_b_radius_policy_t radius_policy)
 {
+    ngl_build_impl(P_shared, num_total, active_indices_host, num_active, search_mode, type_bitmask, gnl, cached_idx,
+                   search_radius_factor, search_radii_host, source_positions_host, caller_label, j_kernel_radius_scale,
+                   radius_policy, -1, NULL);
+}
+
+static void ngl_build_impl(struct particle_data *P_shared, int num_total,
+                           int *active_indices_host, int num_active,
+                           int search_mode, int type_bitmask,
+                           gpu_neighbor_list_t *gnl,
+                           gpu_spatial_index_t *cached_idx,
+                           double search_radius_factor,
+                           const double *search_radii_host,
+                           const double *source_positions_host,
+                           const char *caller_label,
+                           double j_kernel_radius_scale,
+                           mode_b_radius_policy_t radius_policy,
+                           int64_t max_pairs,
+                           int *fit_sources)
+{
     GIZMO_GPU_ENSURE_ALL_FRESH();
+    if(fit_sources) {*fit_sources = num_active;}
 
     gnl->num_active = num_active;
     /* Everything this function hands back starts null, so a failure part-way through
@@ -2110,9 +2411,17 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
      * fresh segment, which it reads exactly.  A small search reads the kept one in its
      * drifted frame and the trim makes its list exact, for far less than a build. */
     if(own->valid && own->ti_ref < t_now) {
-        const double D_kept = get_drift_factor_impl(own->ti_ref, t_now, 1.0, &host_tables);
         const int fresh_repays = owned_current && (double)num_active >= SIDX_FRESH_SEARCH_FRACTION * (double)owned_end;
-        if(fresh_repays || !(*own->looseness * D_kept <= SIDX_MAX_BOX_GROWTH)) {
+        if(fresh_repays) {
+            sidx_segment_free(own);
+        }
+    }
+    if(own->valid && sidx_flush_pending_motion(idx) != 0) {
+        sidx_segment_free(own);
+    }
+    if(own->valid && own->ti_ref < t_now) {
+        const double D_kept = get_drift_factor_impl(own->ti_ref, t_now, 1.0, &host_tables);
+        if(!(*own->looseness * D_kept <= SIDX_MAX_BOX_GROWTH)) {
             sidx_segment_free(own);
         }
     }
@@ -2127,7 +2436,8 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
         const int handle = own->dirty_handle;
         if(2 * (long)gpu_dirty_tracker_popcount(handle) >= (long)own->source_count && own->source_count > 0) {
             /* most members changed: one refit, whose bands may also fall, rather than a raise per member */
-            if(sidx_raise_members(idx, NULL, own->source_count, SIDX_RAISE_REACH | SIDX_REFIT_REACH) == 0) {
+            const int rc = sidx_raise_members(idx, NULL, own->source_count, SIDX_RAISE_REACH | SIDX_REFIT_REACH);
+            if(rc == 0) {
                 gpu_dirty_tracker_clear(handle);
                 /* a fallen band shrinks a tile's size floor, so the box growth is judged again */
                 if(own->ti_ref < t_now && !(*own->looseness * get_drift_factor_impl(own->ti_ref, t_now, 1.0, &host_tables) <= SIDX_MAX_BOX_GROWTH)) {
@@ -2135,6 +2445,7 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
                 }
             } else {
                 sidx_segment_free(own);
+                if(rc == 1) {ngl_leave_csr_empty(gnl, num_active); return;}
             }
         } else if(gpu_dirty_tracker_popcount(handle) > 0) {
             /* Drain bitset -> host list -> raise. */
@@ -2143,8 +2454,10 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
             gpu_dirty_tracker_consume(handle,
                 [](int j, void *ud){ ((std::vector<int> *)ud)->push_back(j); },
                 &dirty_host);
-            if(sidx_raise_members(idx, dirty_host.data(), (int)dirty_host.size(), SIDX_RAISE_REACH)) {
+            const int rc = sidx_raise_members(idx, dirty_host.data(), (int)dirty_host.size(), SIDX_RAISE_REACH);
+            if(rc) {
                 sidx_segment_free(own);
+                if(rc == 1) {ngl_leave_csr_empty(gnl, num_active); return;}
             }
         }
     }
@@ -2286,15 +2599,135 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
     gnl->offsets = (int64_t *) ngl_alloc_shared(offsets_bytes, "ngl_pairs_offsets");
     if(!gnl->offsets) {ngl_build_leave_empty(gnl, num_active, d_radii, d_source_pos, NULL, NULL, "the CSR row offsets", offsets_bytes); return;}
 
-    /* Per-particle scratchpad for fused single-pass build. Each active particle
-     * gets a fixed stride (NGL_SCRATCH_STRIDE) of int slots in d_scratch; the BVH
-     * walk emits j-indices directly there, with the count tracked in d_counts.
-     * After scan + compact we transcribe into the dense CSR neighbors[] array.
-     * Memory: stride * num_active * 4 bytes (e.g. 256 * 2M * 4 = 2GB). */
+    /* Per-particle scratchpad for fused single-pass build.
+     * On CPU (HostSpace), avoid allocating/freeing num_active * 512 * 4 bytes (0.5-2 GB)
+     * per call and 2 KB strided writes: use persistent per-thread dense std::vector<int>
+     * buffers with an L1-hot stack staging buffer, then scatter into exact-size gnl->neighbors.
+     * Produces the exact same CSR offsets and neighbor order as the GPU path. */
     constexpr int NGL_SCRATCH_STRIDE = 512;
+    size_t na_safe = (size_t)((num_active > 0) ? num_active : 1);
+    if(gizmo_gpu_default_space_is_host()) {
+        int n_threads = 1;
+#ifdef _OPENMP
+        n_threads = omp_get_max_threads();
+        if(n_threads < 1) {n_threads = 1;}
+#endif
+        static std::vector<std::vector<int>> tls_ngb;
+        static std::vector<int> host_counts, host_src_tid;
+        static std::vector<int64_t> host_src_off;
+        if((int)tls_ngb.size() < n_threads) {tls_ngb.resize((size_t)n_threads);}
+        if(host_counts.size() < na_safe) {
+            host_counts.resize(na_safe);
+            host_src_tid.resize(na_safe);
+            host_src_off.resize(na_safe);
+        }
+        const int smode = search_mode;
+        const double sr_fac = search_radius_factor;
+        const double j_rad_scale = j_kernel_radius_scale;
+        const double *radii = d_radii;
+        const double *src_pos = d_source_pos;
+        const struct SidxSegmentView own_walk = own_view, ghost_walk = ghost_view;
+        const int ngb_threaded = gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, num_active);
+        const int base_chunk = gizmo_omp_particle_chunk(num_active);
+        const int ngb_chunk = (base_chunk < 1) ? 1 : ((base_chunk > 64) ? 64 : base_chunk);
+        (void)ngb_threaded;
+        (void)ngb_chunk;
+#ifdef _OPENMP
+        #pragma omp parallel if(ngb_threaded)
+#endif
+        {
+            int tid = 0;
+#ifdef _OPENMP
+            tid = omp_get_thread_num();
+#endif
+            std::vector<int> &buf = tls_ngb[(size_t)tid];
+            buf.clear();
+            int local_buf[NGL_SCRATCH_STRIDE];
+#ifdef _OPENMP
+            #pragma omp for schedule(dynamic, ngb_chunk)
+#endif
+            for(int aa = 0; aa < num_active; aa++) {
+                const double h_i = radii[aa] * sr_fac;
+                const double pos_i[3] = {src_pos[aa*3+0], src_pos[aa*3+1], src_pos[aa*3+2]};
+                const int cnt = sidx_search_segments(own_walk, ghost_walk, pos_i, h_i, j_rad_scale, smode,
+                                                     local_buf, NGL_SCRATCH_STRIDE);
+                host_counts[(size_t)aa] = cnt;
+                host_src_tid[(size_t)aa] = tid;
+                const size_t base = buf.size();
+                host_src_off[(size_t)aa] = (int64_t)base;
+                if(cnt > 0) {
+                    if(cnt <= NGL_SCRATCH_STRIDE) {
+                        buf.insert(buf.end(), local_buf, local_buf + cnt);
+                    } else {
+                        buf.resize(base + (size_t)cnt);
+                        sidx_search_segments(own_walk, ghost_walk, pos_i, h_i, j_rad_scale, smode,
+                                             buf.data() + base, cnt);
+                    }
+                }
+            }
+        }
+        int64_t total = 0;
+        for(int aa = 0; aa < num_active; aa++) {
+            gnl->offsets[aa] = total;
+            total += (int64_t)host_counts[(size_t)aa];
+        }
+        if(total < 0 || (uint64_t)total > (uint64_t)(SIZE_MAX / sizeof(int))) {
+            fprintf(stderr,
+                "[NGL FATAL rank=%d] CSR total_pairs implausible: caller=%s num_active=%d "
+                "total_pairs=%lld  search_radius_factor=%g j_kernel_radius_scale=%g\n",
+                ThisTask, caller_label ? caller_label : "?", num_active, (long long)total,
+                search_radius_factor, j_kernel_radius_scale);
+            fflush(stderr);
+            endrun(915100);
+        }
+        gnl->offsets[num_active] = total;
+        gnl->total_pairs = total;
+
+        /* Mirror the device path's bounded-list contract (max_pairs >= 0, fit_sources set) for batched group search. */
+        if(max_pairs >= 0 && fit_sources && total > max_pairs && num_active > 1) {
+            int k = 1;
+            while(k < num_active && gnl->offsets[k + 1] <= max_pairs) {k++;}
+            *fit_sources = k;
+            constexpr size_t NGL_TLS_MAX_RETAINED_INTS = (size_t)4 * 1024 * 1024;
+            for(auto &b : tls_ngb) {
+                if(b.capacity() > NGL_TLS_MAX_RETAINED_INTS) {std::vector<int>().swap(b);}
+            }
+            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_source_pos);
+            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_radii);
+            ngl_leave_csr_empty(gnl, num_active);
+            cpu_charge_child(CPU_NGB_BUILD, cpu_minus_children(timediff(t_entry, my_second()), cpu_rows_child0));
+            return;
+        }
+
+        size_t neighbors_bytes = (size_t)((total > 0) ? total : 1) * sizeof(int);
+        gnl->neighbors = (int *) ngl_alloc_device(neighbors_bytes, "ngl_pairs_neighbors");
+        if(!gnl->neighbors) {
+            for(auto &b : tls_ngb) {std::vector<int>().swap(b);}
+            std::vector<int>().swap(host_counts);
+            std::vector<int>().swap(host_src_tid);
+            std::vector<int64_t>().swap(host_src_off);
+            ngl_build_leave_empty(gnl, num_active, d_radii, d_source_pos, NULL, NULL, "the CSR neighbour list", neighbors_bytes);
+            return;
+        }
+        int *neighbors = gnl->neighbors;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(num_active > 1024)
+#endif
+        for(int aa = 0; aa < num_active; aa++) {
+            const int cnt = host_counts[(size_t)aa];
+            if(cnt > 0) {
+                const int *src = tls_ngb[(size_t)host_src_tid[(size_t)aa]].data() + host_src_off[(size_t)aa];
+                memcpy(neighbors + gnl->offsets[aa], src, (size_t)cnt * sizeof(int));
+            }
+        }
+        /* Bound persistent per-thread scratch capacity so a one-off spike never stays resident. */
+        constexpr size_t NGL_TLS_MAX_RETAINED_INTS = (size_t)4 * 1024 * 1024;
+        for(auto &b : tls_ngb) {
+            if(b.capacity() > NGL_TLS_MAX_RETAINED_INTS) {std::vector<int>().swap(b);}
+        }
+    } else {
     /* size_t cast required: int * int overflows for num_active > ~4.19M (e.g. fire_m11i
      * gas-per-rank), wrapping to negative int → ~UINT64_MAX after promotion to size_t. */
-    size_t na_safe = (size_t)((num_active > 0) ? num_active : 1);
     size_t scratch_bytes = na_safe * (size_t)NGL_SCRATCH_STRIDE * sizeof(int);
     int *d_scratch = (int *) ngl_alloc_device(scratch_bytes, "ngl_pairs_scratch");
     if(!d_scratch) {ngl_build_leave_empty(gnl, num_active, d_radii, d_source_pos, NULL, NULL, "the neighbour-walk scratchpad", scratch_bytes); return;}
@@ -2356,20 +2789,10 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
 
     }
 
-    /* Count overflow particles (count > stride: they need a re-walk in compact phase) */
-    int overflow_count = 0;
-    {
-        int *counts = d_counts;
-        Kokkos::parallel_reduce("ngb_overflow_check", num_active,
-            KOKKOS_LAMBDA(int aa, int &local) {
-                if(counts[aa] > NGL_SCRATCH_STRIDE) local++;
-            }, overflow_count);
-        Kokkos::fence();
-    }
-
     /* GPU exclusive prefix scan: counts → offsets, returning total.
        Counts are correct even for overflow particles (search_neighbors_sfc_gpu
-       returns the true count regardless of bounded write). */
+       returns the true count regardless of bounded write). parallel_scan into
+       host scalar total_ll already synchronizes the execution space. */
     int64_t total_ll = 0;
     {
         int *counts = d_counts;
@@ -2380,7 +2803,6 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
                 if(final) offsets[aa] = update;
                 update += v;
             }, total_ll);
-        Kokkos::fence();
     }
     /* Sanity guard: the CSR index (gnl->total_pairs / gnl->offsets) is 64-bit,
      * so INT_MAX is no longer a ceiling. Still abort cleanly on a nonsensical
@@ -2399,6 +2821,22 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
     int64_t total = total_ll;
     gnl->offsets[num_active] = total;
     gnl->total_pairs = total;
+
+    /* A caller that bounds its list (max_pairs >= 0, fit_sources set): above the bound nothing more is allocated; the list is
+     * handed back empty and valid, with the longest prefix of the active particles whose pairs fit (at least one) in
+     * *fit_sources, for the caller to search again.  No stop is requested: the caller decides. */
+    if(max_pairs >= 0 && fit_sources && total > max_pairs && num_active > 1) {
+        int k = 1;
+        while(k < num_active && gnl->offsets[k + 1] <= max_pairs) {k++;}
+        *fit_sources = k;
+        gizmo_gpu_free_device(d_counts);
+        gizmo_gpu_free_device(d_scratch);
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_source_pos);
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_radii);
+        ngl_leave_csr_empty(gnl, num_active);
+        cpu_charge_child(CPU_NGB_BUILD, cpu_minus_children(timediff(t_entry, my_second()), cpu_rows_child0));
+        return;
+    }
 
     /* Allocate CSR neighbors array (length is 64-bit; element type stays int) */
     size_t neighbors_bytes = (size_t)((total > 0) ? total : 1) * sizeof(int);
@@ -2435,8 +2873,9 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
     }
 
     /* Free temporaries.  The staged query radii and positions are kept for the trim below. */
-    Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_scratch);
-    Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_counts);
+    gizmo_gpu_free_device(d_scratch);
+    gizmo_gpu_free_device(d_counts);
+    }
 
 
     /* Two things may remain to be done to the walk's list, both on one host copy of it.
@@ -2452,12 +2891,28 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
      * Then, unless the walk read the index exactly, its list is a superset -- every
      * member the pair test can accept once drifted -- and each row is trimmed to the
      * members that test accepts at their current positions and reaches. */
+    struct NglQueryStagingGuard {
+        double *radii;
+        double *src_pos;
+        void release() {
+            if(src_pos) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(src_pos); src_pos = NULL;}
+            if(radii)   {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(radii);   radii   = NULL;}
+        }
+        ~NglQueryStagingGuard() {release();}
+    } query_staging_guard{d_radii, d_source_pos};
     const integertime time1 = t_now;
     const int need_drift = !pool_current;
     const int need_trim = !own_frame.exact;
     if(gnl->total_pairs > 0 && gnl->neighbors && (need_drift || need_trim)) {
-        std::vector<int> ngb_host((size_t)gnl->total_pairs);
-        gpu_ngb_copy_neighbors_to_host(gnl, ngb_host.data());
+        std::vector<int> ngb_host;
+        const int *ngb_read = NULL;
+        if(gizmo_gpu_default_space_is_host() && !need_trim) {
+            ngb_read = gnl->neighbors;
+        } else {
+            ngb_host.resize((size_t)gnl->total_pairs);
+            gpu_ngb_copy_neighbors_to_host(gnl, ngb_host.data());
+            ngb_read = ngb_host.data();
+        }
         if(need_drift) {
             /* Ghosts imported for this step were advanced to the current time by
              * their owners before being packed, so the whole imported segment is
@@ -2486,7 +2941,7 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
             if(++pool_seen_gen == 0u) {std::fill(pool_seen.begin(), pool_seen.end(), 0u); pool_seen_gen = 1u;}
             pool_behind.clear();
             for(int64_t idx_n = 0; idx_n < gnl->total_pairs; idx_n++) {
-                int j = ngb_host[idx_n];
+                int j = ngb_read[idx_n];
                 if(j < 0 || j >= num_total) continue;
                 if(ghosts_current && j >= ghost_base) continue;
                 if(pool_seen[(size_t)j] == pool_seen_gen) continue;
@@ -2514,8 +2969,7 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
                                    walk_ghosts ? ghost_base : num_total);
         }
     }
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_radii);
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_source_pos);
+    query_staging_guard.release();
 
     /* Release this call's own index now, so its fence and frees are charged to this
      * build (the release at scope exit then finds nothing to do). */
@@ -2529,7 +2983,7 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
 
 void gpu_ngb_list_free(gpu_neighbor_list_t *gnl)
 {
-    if(gnl->neighbors) Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(gnl->neighbors);
+    if(gnl->neighbors) gizmo_gpu_free_device(gnl->neighbors);
     if(gnl->offsets)   Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(gnl->offsets);
     if(gnl->d_active)  Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(gnl->d_active);
     gnl->neighbors = NULL;
@@ -2656,12 +3110,26 @@ void gpu_build_cross_type_neighbor_list(struct particle_data *P_host, int num_to
                                         int j_type_bitmask, int search_mode,
                                         neighbor_list_t *out)
 {
+    gpu_build_cross_type_neighbor_list(P_host, num_total, i_active_indices, num_active, i_search_radii_host,
+                                       j_type_bitmask, search_mode, out, NULL, -1, NULL);
+}
+
+void gpu_build_cross_type_neighbor_list(struct particle_data *P_host, int num_total,
+                                        int *i_active_indices, int num_active,
+                                        const double *i_search_radii_host,
+                                        int j_type_bitmask, int search_mode,
+                                        neighbor_list_t *out,
+                                        gpu_spatial_index_t *cached_idx,
+                                        int64_t max_pairs,
+                                        int *fit_sources)
+{
     /* The caller's own array (group finding), searched where its particles stand; the particle arena describes
      * the particle storage and is left pointing there. */
     gpu_neighbor_list_t gpu_nl;
-    gpu_ngb_list_build(P_host, num_total, i_active_indices, num_active,
-                       search_mode, j_type_bitmask, &gpu_nl, NULL,
-                       1.0 /* search_radius_factor */, i_search_radii_host, NULL, "xtype");
+    ngl_build_impl(P_host, num_total, i_active_indices, num_active,
+                   search_mode, j_type_bitmask, &gpu_nl, cached_idx,
+                   1.0 /* search_radius_factor */, i_search_radii_host, NULL, "xtype",
+                   1.0, MODE_B_RADIUS_DEFAULT, max_pairs, fit_sources);
 
     /* Copy CSR into mymalloc neighbor_list_t */
     out->num_active = num_active;
@@ -2954,7 +3422,7 @@ static void touched_mass_verdict_clear(void)
 
 static void touched_mass_verdict_free(void)
 {
-    if(g_touched_set.mass_verdict) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(g_touched_set.mass_verdict);}
+    if(g_touched_set.mass_verdict) {gizmo_gpu_free_device(g_touched_set.mass_verdict);}
     g_touched_set.mass_verdict = nullptr;
 }
 
@@ -3780,13 +4248,13 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
         printf("gx_device_receiver_walk: task %d could not reserve device buffers for %d local leaves; answering on the host\n",
                ThisTask, num_local);
         fflush(stdout);
-        if(leaf_d)    {Kokkos::kokkos_free<DevSp>(leaf_d);}
-        if(env_d)     {Kokkos::kokkos_free<DevSp>(env_d);}
-        if(scratch_d) {Kokkos::kokkos_free<DevSp>(scratch_d);}
-        if(counts_d)  {Kokkos::kokkos_free<DevSp>(counts_d);}
-        if(offsets_d) {Kokkos::kokkos_free<DevSp>(offsets_d);}
-        if(pairs_d)   {Kokkos::kokkos_free<DevSp>(pairs_d);}
-        if(anomaly_d) {Kokkos::kokkos_free<DevSp>(anomaly_d);}
+        if(leaf_d)    {gizmo_gpu_free_device(leaf_d);}
+        if(env_d)     {gizmo_gpu_free_device(env_d);}
+        if(scratch_d) {gizmo_gpu_free_device(scratch_d);}
+        if(counts_d)  {gizmo_gpu_free_device(counts_d);}
+        if(offsets_d) {gizmo_gpu_free_device(offsets_d);}
+        if(pairs_d)   {gizmo_gpu_free_device(pairs_d);}
+        if(anomaly_d) {gizmo_gpu_free_device(anomaly_d);}
         return GX_RECEIVER_DECLINED;
     }
 
@@ -4006,13 +4474,13 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
         Kokkos::deep_copy(ah, ad);
     }
 
-    Kokkos::kokkos_free<DevSp>(leaf_d);
-    Kokkos::kokkos_free<DevSp>(env_d);
-    Kokkos::kokkos_free<DevSp>(scratch_d);
-    Kokkos::kokkos_free<DevSp>(counts_d);
-    Kokkos::kokkos_free<DevSp>(offsets_d);
-    Kokkos::kokkos_free<DevSp>(pairs_d);
-    Kokkos::kokkos_free<DevSp>(anomaly_d);
+    gizmo_gpu_free_device(leaf_d);
+    gizmo_gpu_free_device(env_d);
+    gizmo_gpu_free_device(scratch_d);
+    gizmo_gpu_free_device(counts_d);
+    gizmo_gpu_free_device(offsets_d);
+    gizmo_gpu_free_device(pairs_d);
+    gizmo_gpu_free_device(anomaly_d);
 
     /* The host walk stops the run on this state, so reaching it here means the
      * same thing.  Falling back would only hide a malformed tree: the host walk

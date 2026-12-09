@@ -28,6 +28,9 @@
 #if defined(DO_FLUID_ALTSPECIES_DRAG_CALCULATION)
 
 extern void grain_drag_evaluate(struct particle_data *, struct gas_cell_data *, int *, int);
+#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+extern void cbe_dust_gas_drag(void);
+#endif
 
 /* function to apply the drag on the grains from surrounding gas properties */
 void apply_grain_dragforce(void)
@@ -70,6 +73,9 @@ void apply_grain_dragforce(void)
         P[ii].Grain_AccelTimeMin = MAX_REAL_NUMBER;
     }
     grain_backrx_calc(); /* assign the back-reaction force among neighbors [runner port] */
+#endif
+#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    cbe_dust_gas_drag();
 #endif
     PRINT_STATUS(" ..particulate/grain/PIC force evaluation done.");
     cpu_charge(CPU_DRAGFORCE, measure_time());

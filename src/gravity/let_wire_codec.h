@@ -141,7 +141,7 @@ KOKKOS_INLINE_FUNCTION void let_wire_fields(C &c, R &w, int kind)
 #endif
     c.field(w.extnode.vs);
     c.field(w.extnode.vmax);
-    if(full) {c.field(w.leaf_tag);}
+    if(full) {c.field(w.leaf_tag); c.field(w.remote_id);}
     c.field(w.leaf_type);
     c.field(w.leaf_ags_zeta);
     c.field(w.leaf_force_softening);
@@ -150,6 +150,17 @@ KOKKOS_INLINE_FUNCTION void let_wire_fields(C &c, R &w, int kind)
 #endif
 }
 
+struct let_wire_link_offset_finder {
+    const void *sib_ptr, *next_ptr;
+    size_t n, sib_off, next_off;
+    template <class T> KOKKOS_INLINE_FUNCTION void field(const T &x)
+    {
+        if((const void *) &x == sib_ptr)  {sib_off  = n;}
+        if((const void *) &x == next_ptr) {next_off = n;}
+        n += sizeof(T);
+    }
+};
+
 KOKKOS_INLINE_FUNCTION size_t let_wire_record_bytes(int kind)
 {
     struct LETNodeWire dummy;
@@ -157,6 +168,18 @@ KOKKOS_INLINE_FUNCTION size_t let_wire_record_bytes(int kind)
     let_wire_sizer s = {0};
     let_wire_fields(s, dummy, kind);
     return s.n;
+}
+
+/* Exact byte offsets of node.u.d.sibling and node.u.d.nextnode inside a compact LEAF wire record,
+ * derived from let_wire_fields() so all #ifdef payload layouts stay single-source-of-truth. */
+KOKKOS_INLINE_FUNCTION void let_wire_leaf_link_offsets(size_t *sib_off, size_t *next_off)
+{
+    struct LETNodeWire dummy;
+    memset(&dummy, 0, sizeof(dummy));
+    let_wire_link_offset_finder f = {&dummy.node.u.d.sibling, &dummy.node.u.d.nextnode, 0, (size_t) -1, (size_t) -1};
+    let_wire_fields(f, dummy, LET_WIRE_KIND_LEAF);
+    *sib_off  = f.sib_off;
+    *next_off = f.next_off;
 }
 
 /* Decode one record into the form it is installed in: the whole record zeroed, padding included,
@@ -171,10 +194,11 @@ KOKKOS_INLINE_FUNCTION int let_wire_decode(int kind, let_wire_reader &rd, struct
     /* Not sent, because no reader of an imported node uses them: father (an imported node has no
      * father here); the momentum gathered since a kick and the kick time (read only behind the
      * kicked bit, which no shipped record carries); the kernel-length and divergence bounds (drifted,
-     * read by nothing); Flag; the sender's own node index.  Installed as fixed values. */
+     * read by nothing); Flag.  FULL records carry the sender's remote_id so targeted shortfall
+     * patching can request missing children in place; compact LEAF records leave remote_id = -1
+     * and restore derived leaf fields here. */
     w->node.u.d.father = -1;
-    w->remote_id = -1;
-    if(kind == LET_WIRE_KIND_LEAF) {let_leaf_assign set; let_leaf_derived_fields(set, *w, ti_build);}
+    if(kind == LET_WIRE_KIND_LEAF) {w->remote_id = -1; let_leaf_assign set; let_leaf_derived_fields(set, *w, ti_build);}
     return 1;
 }
 

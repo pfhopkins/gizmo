@@ -407,8 +407,12 @@ KOKKOS_INLINE_FUNCTION
 int eligible_for_hermite(int i, struct particle_data *pp)
 {
     if(!(HERMITE_INTEGRATION & (1 << pp[i].Type))) {return 0;} // hermite flag said to not include these types
-#if defined(CBE_INTEGRATOR)
-    if(CBE_INTEGRATOR_DOES_TYPE(pp[i].Type)) {return 0;} // CBE moment particles: not compatible with Hermite
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+    const volatile int is_rad_packet = CBE_INTEGRATOR_RAD_DOES_TYPE(pp[i].Type);
+    if(is_rad_packet) {return 0;}
+#endif
+#if defined(CBE_INTEGRATOR_OWN_MESH)
+    if(CBE_INTEGRATOR_MASSIVE_DOES_TYPE(pp[i].Type)) {return 0;} // CBE moment particles: not compatible with Hermite
 #elif defined(DM_FUZZY)
     if(pp[i].Type==1) {return 0;} // fuzzy-DM: not compatible with Hermite
 #endif
@@ -861,7 +865,14 @@ struct particle_motion_in_arrays {
     KOKKOS_INLINE_FUNCTION void velocity_reflected(int j) const {if(pp[i].Type==0) {cell[i].VelPred[j]=pp[i].Vel[j]; cell[i].HydroAccel[j]=0;}}
     KOKKOS_INLINE_FUNCTION void add_reflected_momentum(int j, double mass_for_dp, double vel_before) const {pp[i].dp[j]+=(pp[i].Vel[j]-vel_before)*mass_for_dp;}
     KOKKOS_INLINE_FUNCTION void zero_momentum() const {pp[i].dp[0]=pp[i].dp[1]=pp[i].dp[2]=0;}
-    KOKKOS_INLINE_FUNCTION void outflow_removed_mass() const {if(pp[i].Type==0) {cell[i].Mass=0;}}
+    KOKKOS_INLINE_FUNCTION void outflow_removed_mass() const {
+        if(pp[i].Type==0) {
+            cell[i].Mass=0;
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
+            cell[i].CRShock = {};
+#endif
+        }
+    }
     /* A gas cell's radiation and cosmic-ray fluxes, and its evolved non-ideal MHD field, are mirrored with it: their normal components change sign. */
     KOKKOS_INLINE_FUNCTION void reflect_normal_fluxes(int j) const
     {
@@ -1161,4 +1172,25 @@ void predict_particle_motion(struct particle_motion_prediction &m, integertime t
     (void)cell;
 #endif
     apply_special_boundary_conditions_body(m, m.mass(), 0, ti_to);
+}
+
+/* The read-only search uses this for both sides of a pair and discards particles
+   removed by the predicted motion. An invalid state differs from a removed one. */
+inline bool predict_neighbor_position(int i, struct particle_data *particles, struct gas_cell_data *cells,
+                                      integertime time, const DriftKickTableView &tables,
+                                      Vec3<double> &position, bool &alive)
+{
+    const integertime clock = particles[i].Ti_current;
+    if(clock < 0 || clock > time) {return false;}
+    if(clock == time) {
+        position = particles[i].Pos;
+        alive = particles[i].Mass > 0.;
+    } else {
+        particle_motion_prediction motion(particles, cells, i);
+        predict_particle_motion(motion, time, &tables);
+        position = motion.pos();
+        alive = motion.mass() > 0.;
+    }
+    for(int k = 0; k < 3; ++k) {if(!(position[k] - position[k] == 0.)) {return false;}}
+    return true;
 }

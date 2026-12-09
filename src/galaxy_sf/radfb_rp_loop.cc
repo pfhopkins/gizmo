@@ -28,6 +28,7 @@
  */
 
 #include <mpi.h>
+#include <new>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -130,6 +131,22 @@ RadFBRPSpec::populate_call_scalars(const neighbor_loop_args& /*args*/)
  * args.aux->host_locals. cleanup frees it.
  * ========================================================================== */
 
+/* Persistent grow-only SharedSpace staging buffer up to an explicit retention cap (4 MiB):
+ * avoids per-step hipMallocManaged/hipFree churn on tiny/medium steps without parking
+ * large-step peaks permanently. Calls above the cap allocate/free per call. */
+static const size_t    RADFB_RP_LOCAL_RETAIN_MAX_BYTES = 4ULL * 1024ULL * 1024ULL;
+static RadFBRPLocalIn *s_radfb_local_in = nullptr;
+static int             s_radfb_local_in_cap = 0;
+
+void radfb_rp_release_persistent_buffers(void)
+{
+    if (s_radfb_local_in) {
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_radfb_local_in);
+        s_radfb_local_in = nullptr;
+    }
+    s_radfb_local_in_cap = 0;
+}
+
 void RadFBRPSpec::populate_device_context(const neighbor_loop_args& args,
                                            DeviceContext& ctx)
 {
@@ -141,8 +158,35 @@ void RadFBRPSpec::populate_device_context(const neighbor_loop_args& args,
         ctx.per_active_local = nullptr;
         return;
     }
-    RadFBRPLocalIn *uvm = (RadFBRPLocalIn *)
-        gizmo_gpu_alloc_shared((size_t) N * sizeof(RadFBRPLocalIn), NULL);
+    const size_t need_bytes = (size_t) N * sizeof(RadFBRPLocalIn);
+    RadFBRPLocalIn *uvm = nullptr;
+    if (ctx.host_only) {
+        uvm = new (std::nothrow) RadFBRPLocalIn[N];
+    } else if (need_bytes <= RADFB_RP_LOCAL_RETAIN_MAX_BYTES) {
+        if (N > s_radfb_local_in_cap || !s_radfb_local_in) {
+            if (s_radfb_local_in) {
+                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_radfb_local_in);
+                s_radfb_local_in = nullptr;
+                s_radfb_local_in_cap = 0;
+            }
+            const int max_retain = (int)(RADFB_RP_LOCAL_RETAIN_MAX_BYTES / sizeof(RadFBRPLocalIn));
+            int new_cap = (N < 256) ? 256 : N;
+            if (new_cap > max_retain) {new_cap = N;}
+            uvm = (RadFBRPLocalIn *) gizmo_gpu_alloc_shared((size_t) new_cap * sizeof(RadFBRPLocalIn), NULL);
+            if(!uvm && new_cap > N) {
+                new_cap = N;
+                uvm = (RadFBRPLocalIn *) gizmo_gpu_alloc_shared(need_bytes, NULL);
+            }
+            if(uvm) {
+                s_radfb_local_in = uvm;
+                s_radfb_local_in_cap = new_cap;
+            }
+        } else {
+            uvm = s_radfb_local_in;
+        }
+    } else {
+        uvm = (RadFBRPLocalIn *) gizmo_gpu_alloc_shared(need_bytes, NULL);
+    }
     if(!uvm) {
         ctx.per_active_local = nullptr;
         ctx.populate_failed = 1;
@@ -150,11 +194,11 @@ void RadFBRPSpec::populate_device_context(const neighbor_loop_args& args,
         snprintf(msg, sizeof(msg),
                  "radiation-pressure feedback: could not stage %d active sources (%.1f MB); "
                  "no momentum is deposited",
-                 N, (double)((size_t) N * sizeof(RadFBRPLocalIn)) / (1024.0 * 1024.0));
+                 N, (double) need_bytes / (1024.0 * 1024.0));
         gizmo_request_controlled_stop(7728, msg, __FILE__, __LINE__, __FUNCTION__);
         return;
     }
-    std::memcpy(uvm, aux->host_locals, N * sizeof(RadFBRPLocalIn));
+    std::memcpy(uvm, aux->host_locals, need_bytes);
     /* wt_sum field starts at 0 (carried through from radfb_rp_local_fill).
      * iter-0 kernels accumulate into accum.wt_sum; iter-0 after_iter stages
      * it into the source's own entry here before iter 1 dispatches. */
@@ -165,9 +209,12 @@ void RadFBRPSpec::cleanup_device_context(const neighbor_loop_args& /*args*/,
                                           DeviceContext& ctx)
 {
     if (ctx.per_active_local) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.per_active_local);
-        ctx.per_active_local = nullptr;
+        if (ctx.host_only) { delete[] ctx.per_active_local; }
+        else if (ctx.per_active_local != s_radfb_local_in) {
+            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.per_active_local);
+        }
     }
+    ctx.per_active_local = nullptr;
 }
 
 /* ============================================================================

@@ -10,6 +10,9 @@
 #include "../declarations/gpu_rng.h"
 #include "../mesh/kernel.h"
 #include "../eos/composition_registry.h"
+#ifdef CBE_INTEGRATOR_RADIATION
+#include "../radiation/rt_functions.h"
+#endif
 
 
 /*! \file init.c
@@ -186,6 +189,9 @@ void init(void)
     if(All.ComovingIntegrationOn) {check_omega();}
 #endif
     All.TimeLastStatistics = All.TimeBegin - All.TimeBetStatistics;
+#ifdef SUBFIND_HBT
+    All.TimeNextOnTheFlySubfind = All.ComovingIntegrationOn ? All.TimeBegin * All.TimeBetOnTheFlySubfind : All.TimeBegin + All.TimeBetOnTheFlySubfind;
+#endif
 #if (defined(SINK_PARTICLES) || defined(GALSF_SUBGRID_WINDS)) && defined(FOF)
     All.TimeNextOnTheFlyFoF = All.TimeBegin;
 #endif
@@ -336,6 +342,10 @@ void init(void)
 #endif
 #endif
 #if defined(SINK_PARTICLES) && defined(SINK_WIND_SPAWN) /* the guard the reservoirs are declared under */
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+            /* Type-4 pending masses are carried by binary restarts only. */
+            if(P[i].Type == 4) {P[i].unspawned_snia_mass = P[i].unspawned_wind_mass = 0;}
+#endif
             /* spawn reservoirs of a sink read from an IC rather than formed in-run would otherwise hold whatever
                was in the slot: both are skipped by read_ic on a fresh start and read back on a snapshot restart */
             if(RestartFlag == 0)
@@ -391,8 +401,36 @@ void init(void)
         P[i].IMF_WeightedMeanStellarFormationTime = P[i].StellarAge; /* not kept in snapshots, but sets the age used for all stellar feedback: start from the formation time of the particle */
 #endif
         
+#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+        if(P[i].Type == 0)
+        {
+            if(!(isfinite(P[i].Grain_Size) && P[i].Grain_Size > 0))
+                P[i].Grain_Size = All.Grain_Size_Min;
+#ifdef GRAIN_EVOLUTION
+            double grain_composition_sum = 0;
+            int grain_composition_valid = 1;
+            for(int s = 0; s < GRAIN_NUM_SPECIES; s++) {
+                if(!isfinite(P[i].Composition[s]) || P[i].Composition[s] < 0)
+                    grain_composition_valid = 0;
+                grain_composition_sum += P[i].Composition[s];
+            }
+            if(!grain_composition_valid || !(grain_composition_sum > 0)) {
+                for(int s = 0; s < GRAIN_NUM_SPECIES; s++) P[i].Composition[s] = 0;
+                P[i].Composition[0] = 1; /* refractory silicate default */
+            } else {
+                for(int s = 0; s < GRAIN_NUM_SPECIES; s++)
+                    P[i].Composition[s] /= grain_composition_sum;
+            }
+#endif
+        }
+#endif
+
 #ifdef GRAIN_FLUID
-        if((RestartFlag == 0) && ((1 << P[i].Type) & (GRAIN_PTYPES)))
+        if((RestartFlag == 0) && ((1 << P[i].Type) & (GRAIN_PTYPES))
+#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+           && P[i].Type != 0
+#endif
+          )
         {
             int grain_subtype = 1; P[i].Grain_Size = 0; /* default assumption about particulate sub-type for operations below */
 #if defined(PIC_MHD)
@@ -627,7 +665,9 @@ void init(void)
 #ifdef PMGRID
     All.PM_Ti_endstep = All.PM_Ti_begstep = 0;
 #endif
-
+#ifdef SUBFIND_HBT
+    hbt_snapshot_softening(0);
+#endif
     for(i = 0; i < N_gas; i++)	/* initialize gas/fluid cell properties */
     {
         CellP[i].InternalEnergyPred = CellP[i].InternalEnergy;
@@ -823,8 +863,15 @@ void init(void)
 #endif
 #ifdef COSMIC_RAY_FLUID
         if(RestartFlag == 0) {for(j=0;j<N_CR_PARTICLE_BINS;j++) {CellP[i].CosmicRayEnergy[j] = 0;}}
-#if defined(CRFLUID_INJECTION_AT_SHOCKS)
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)
         if(RestartFlag != 1) {CellP[i].DtCREgyNewInjectionFromShocks = 0;}
+#elif defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
+        /* Binary restarts preserve the cell struct. Snapshot/IC restarts have
+           no event-history block, so deliberately begin with no guard. */
+        if(RestartFlag != 1) {CellP[i].CRShock = {};}
+#if defined(COOLING) && !defined(COOLING_OPERATOR_SPLIT)
+        CellP[i].CRShockCoolingPayment = 0.;
+#endif
 #endif
 #if defined(SINK_CR_INJECTION_AT_TERMINATION)
         if(RestartFlag != 1) {CellP[i].Sink_CR_Energy_Available_For_Injection = 0;}
@@ -1067,6 +1114,69 @@ void init(void)
 #endif
 #ifdef CBE_INTEGRATOR
     do_cbe_initialization();
+#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    for(int i=0;i<N_gas;i++) {
+        double cbe_dust_mass = 0;
+        for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++)
+            cbe_dust_mass += DMAX(CellP[i].CBE_basis_moments[kb][0],0.0);
+        const double grain_size = (P[i].Grain_Size > 0) ? P[i].Grain_Size : All.Grain_Size_Min;
+        CellP[i].CBE_GrainNumber = cbe_dust_mass/(grain_size*grain_size*grain_size);
+        CellP[i].CBE_GrainNumber_dt = 0;
+#ifdef GRAIN_EVOLUTION
+        for(int s=0;s<GRAIN_NUM_SPECIES;s++) {
+            CellP[i].CBE_DustSpeciesMass[s] = cbe_dust_mass*P[i].Composition[s];
+            CellP[i].CBE_DustSpeciesMass_dt[s] = 0;
+        }
+#endif
+    }
+#endif
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    for(int i=0;i<N_gas;i++) {
+        for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {
+            double row[9]; for(int km=0;km<9;km++) row[km]=CellP[i].CBE_Rad_moments[kf][kb][km]; cbe_rad_repair_row(row);
+            for(int km=0;km<9;km++) { CellP[i].CBE_Rad_moments[kf][kb][km]=CellP[i].CBE_Rad_moments_pred[kf][kb][km]=row[km]; CellP[i].CBE_Rad_moments_dt[kf][kb][km]=0; }
+        }
+#ifdef RT_INFRARED
+        for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) { CellP[i].CBE_Rad_IR_S_pred[kb]=CellP[i].CBE_Rad_IR_S[kb]; CellP[i].CBE_Rad_IR_S_dt[kb]=0; }
+#endif
+        cbe_rad_publish_bridge(i,P,CellP);
+    }
+#endif
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+    for(int i=0;i<NumPart;i++) {
+        if(!CBE_INTEGRATOR_RAD_DOES_TYPE(P[i].Type)) continue;
+        double E_tot=0, M_tot[3]={0,0,0};
+        for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {
+            double row[9];
+            for(int km=0;km<9;km++) row[km]=P[i].CBE_Rad_moments[kf][kb][km];
+            cbe_rad_repair_row(row);
+            for(int km=0;km<9;km++) {
+                P[i].CBE_Rad_moments[kf][kb][km]=row[km];
+                P[i].CBE_Rad_moments_pred[kf][kb][km]=row[km];
+                P[i].CBE_Rad_moments_dt[kf][kb][km]=0;
+            }
+            E_tot += row[0];
+            for(int kd=0;kd<3;kd++) M_tot[kd] += row[1+kd];
+#ifdef RT_INFRARED
+            if(kf==RT_FREQ_BIN_INFRARED) {
+                P[i].CBE_Rad_IR_S_pred[kb]=P[i].CBE_Rad_IR_S[kb];
+                P[i].CBE_Rad_IR_S_dt[kb]=0;
+            }
+#endif
+        }
+#ifdef FREEZE_HYDRO
+        for(int kd=0;kd<3;kd++) {
+            P[i].Vel[kd]=0;
+        }
+#else
+        const double M2=M_tot[0]*M_tot[0]+M_tot[1]*M_tot[1]+M_tot[2]*M_tot[2];
+        if(E_tot>0 && M2>=(1.0-2.0e-12)*E_tot*E_tot)
+            for(int kd=0;kd<3;kd++) P[i].Vel[kd]=C_LIGHT_CODE_REDUCED*All.cf_atime*M_tot[kd]/E_tot;
+        else
+            for(int kd=0;kd<3;kd++) P[i].Vel[kd]=0;
+#endif
+    }
+#endif
 #endif
 
 #ifdef DM_DISPERSION_LOOP_ACTIVE
@@ -1083,6 +1193,9 @@ void init(void)
 
 
     /* HELLO! This here is where you should insert custom code for hard-wiring the ICs of various test problems */
+#ifdef SUBFIND_HBT
+    hbt_snapshot_softening(1);
+#endif
 
 
 

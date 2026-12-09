@@ -14,6 +14,9 @@
 #include "../core/proto.h"
 #include "../mesh/kernel.h"
 #include "../sidm/dm_cooling_tables.h"   /* InitCool_dm() declaration only; the full dm_fluid_functions.h chain belongs in GPU_OBJS TUs where Kokkos_Core.hpp is in-scope, not in host TUs like this one */
+#ifdef CBE_INTEGRATOR_RADIATION
+#include "../radiation/rt_functions.h"
+#endif
 
 
 /*! \file begrun.c
@@ -421,6 +424,10 @@ void begrun(void)
 #ifdef CBE_INTEGRATOR
       All.CBEMassEffFloor = all.CBEMassEffFloor;
 #endif
+#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_COLLISIONS)
+      All.CBEGrainCrossSectionRenorm = all.CBEGrainCrossSectionRenorm;
+      All.CBEGrainRestitution = all.CBEGrainRestitution;
+#endif
 #ifdef CHIMES
       All.ChimesThermEvolOn = all.ChimesThermEvolOn;
 #endif
@@ -460,6 +467,9 @@ void begrun(void)
 #endif
 
         All.OutputListOn = all.OutputListOn;
+#ifdef SUBFIND_HBT
+        hbt_restart_parameters(all.TimeBetOnTheFlySubfind);
+#endif
         All.CourantFac = all.CourantFac;
         
         All.OutputListLength = all.OutputListLength;
@@ -643,6 +653,9 @@ void begrun(void)
   char contfname[DEFAULT_PATH_BUFFERSIZE_TOUSE];
   snprintf(contfname, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%scont", All.OutputDir);
   unlink(contfname);
+#ifdef SUBFIND_HBT
+  hbt_index_start();
+#endif
   open_outputfiles();
 
 #ifdef PMGRID
@@ -691,6 +704,29 @@ void begrun(void)
 #endif
 #ifdef RADTRANSFER
     rt_set_simple_inits(RestartFlag);
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    for(int i=0;i<N_gas;i++) {
+        for(int kf=0;kf<N_RT_FREQ_BINS;kf++) {
+            double cbe_energy=0;
+            for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) cbe_energy+=CellP[i].CBE_Rad_moments[kf][kb][0];
+            if(cbe_energy==0 && CellP[i].Rad_E_gamma[kf]>0) {
+                const double E=CellP[i].Rad_E_gamma[kf];
+                for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) for(int km=0;km<9;km++) CellP[i].CBE_Rad_moments[kf][kb][km]=CellP[i].CBE_Rad_moments_pred[kf][kb][km]=0;
+                CellP[i].CBE_Rad_moments[kf][0][0]=CellP[i].CBE_Rad_moments_pred[kf][0][0]=E;
+                CellP[i].CBE_Rad_moments[kf][0][4]=CellP[i].CBE_Rad_moments_pred[kf][0][4]=E/3;
+                CellP[i].CBE_Rad_moments[kf][0][5]=CellP[i].CBE_Rad_moments_pred[kf][0][5]=E/3;
+#ifdef RT_INFRARED
+                if(kf==RT_FREQ_BIN_INFRARED) {
+                    const double T=DMAX((double)CellP[i].Radiation_Temperature,MIN_REAL_NUMBER);
+                    for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) CellP[i].CBE_Rad_IR_S[kb]=CellP[i].CBE_Rad_IR_S_pred[kb]=0;
+                    CellP[i].CBE_Rad_IR_S[0]=CellP[i].CBE_Rad_IR_S_pred[0]=E/T;
+                }
+#endif
+            }
+        }
+        cbe_rad_publish_bridge(i,P,CellP);
+    }
+#endif
 #endif
 #if defined(COOLING) && defined(EXTERNAL_CHEMISTRY_REPORTS_SPECIES)
     if(RestartFlag != 1) /* the external chemistry's species are in place now (from the IC file or snapshot, or CHIMES's equilibrium start): fill the cache the rest of the code reads from the cell. a restart restores it with the cells. this runs after rt_set_simple_inits, which resets the radiation chemistry's ionization states */
@@ -1368,7 +1404,7 @@ static constexpr GpuOffloadRule gpu_offload_rules[GPU_OFFLOAD_NUM_SITES] =   /* 
 static_assert(gpu_offload_rules[GPU_OFFLOAD_NUM_SITES - 1].what != nullptr, "a count of GizmoOffloadSite has no row");
 static_assert(gpu_offload_rules[GPU_OFFLOAD_SIDX_OWNED_PRESORTED].times == 64 && gpu_offload_rules[GPU_OFFLOAD_SIDX_OWNED_SORTED].times == 32 &&
               gpu_offload_rules[GPU_OFFLOAD_SIDX_IMPORTED].times == 2, "the spatial-index rows are out of the order of GizmoOffloadSite");
-enum {GPU_OFFLOAD_FROM_DEFAULT = 0, GPU_OFFLOAD_FROM_OWN_CONTROL = 1, GPU_OFFLOAD_FROM_ANCHOR = 2};
+enum {GPU_OFFLOAD_FROM_DEFAULT = 0, GPU_OFFLOAD_FROM_OWN_CONTROL = 1, GPU_OFFLOAD_FROM_ANCHOR = 2, GPU_OFFLOAD_FROM_HOST_PLACEMENT_DEFAULT = 3};
 
 static int gpu_offload_resolve(int site, int *origin)
 {
@@ -1378,6 +1414,10 @@ static int gpu_offload_resolve(int site, int *origin)
         if(own >= 0) {if(origin) {*origin = GPU_OFFLOAD_FROM_OWN_CONTROL;} return own;}
     }
     const int anchor_set = All.*(rule.anchor);
+    if(site == GPU_OFFLOAD_DRIFT && anchor_set < 0 && P != NULL && !gizmo_particle_storage_device_reads_in_place()) {
+        if(origin) {*origin = GPU_OFFLOAD_FROM_HOST_PLACEMENT_DEFAULT;}
+        return INT_MAX;
+    }
     const long long anchor = (anchor_set >= 0) ? anchor_set : GPU_OFFLOAD_DEFAULT_ANCHOR;
     if(origin) {*origin = (anchor_set >= 0) ? GPU_OFFLOAD_FROM_ANCHOR : GPU_OFFLOAD_FROM_DEFAULT;}
     const long long count = anchor * rule.times / rule.per;
@@ -1450,17 +1490,20 @@ void gizmo_gpu_offload_report(void)
         const GpuOffloadRule &rule = gpu_offload_rules[site];
         char source[160];
         if(origin == GPU_OFFLOAD_FROM_OWN_CONTROL) {snprintf(source, sizeof(source), "set by %s", rule.own_name);}
+        else if(origin == GPU_OFFLOAD_FROM_HOST_PLACEMENT_DEFAULT) {snprintf(source, sizeof(source), "host OpenMP default on non-in-place particle storage; set %s or %s to override", rule.own_name, rule.anchor_name);}
         else
         {
             char ratio[24] = "";   /* how the anchor is scaled to this count */
             if(rule.per != 1) {snprintf(ratio, sizeof(ratio), " / %d", rule.per);}
             else if(rule.times != 1) {snprintf(ratio, sizeof(ratio), " x %d", rule.times);}
-            snprintf(source, sizeof(source), "from %s%s%s", (origin == GPU_OFFLOAD_FROM_DEFAULT) ? "default " : "", rule.anchor_name, ratio);
+            snprintf(source, sizeof(source), "from %s%s%s%s", (origin == GPU_OFFLOAD_FROM_DEFAULT) ? "default " : "", rule.anchor_name, ratio,
+                     (site == GPU_OFFLOAD_DRIFT && origin == GPU_OFFLOAD_FROM_DEFAULT) ? "; provisional before particle allocation (resolves to host OpenMP on non-in-place storage)" : "");
         }
         printf("   %-46s %10d   (%s)\n", rule.what, count, source);
     }
-    printf("   %-46s %10d   (TreeUpdateHostBelowActive, independent of the anchors; below it the dynamic tree update runs on the host)\n",
-           "gravity tree update", All.TreeUpdateHostBelowActive);
+    printf("   %-46s %10d   (TreeUpdateHostBelowActive, independent of the anchors; below it the dynamic tree update runs on the host%s)\n",
+           "gravity tree update", All.TreeUpdateHostBelowActive,
+           (All.TreeUpdateHostBelowActive == INT_MAX) ? " -- host OpenMP default on host-resident tree arrays" : "");
     const int nthreads = gizmo_host_thread_count();
     printf("Host loops run on all %d OpenMP threads at or above these counts per MPI task%s:\n", nthreads, (nthreads > 1) ? "" : " (one thread: never)");
     for(int site = 0; site < HOST_THREAD_NUM_SITES; site++)
@@ -2020,7 +2063,7 @@ void read_parameter_file(char *fname)
 
 
 #ifdef DM_SIDM
-#ifdef GRAIN_COLLISIONS
+#if defined(GRAIN_COLLISIONS) && (DM_SIDM & 8)
         strcpy(tag[nt], "Grain_InteractionRenormalization");
         addr[nt] = &All.DM_InteractionCrossSection;
         id[nt++] = REAL;
@@ -2107,6 +2150,17 @@ void read_parameter_file(char *fname)
         addr[nt] = &All.CBECollisionCrossSection;
         id[nt++] = REAL;
 #endif
+#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_COLLISIONS)
+        strcpy(tag[nt], "CBEGrainCrossSectionRenorm");
+        strcpy(alternate_tag[nt], "CBE_Grain_Cross_Section_Renormalization");
+        addr[nt] = &All.CBEGrainCrossSectionRenorm;
+        id[nt++] = REAL;
+
+        strcpy(tag[nt], "CBEGrainRestitution");
+        strcpy(alternate_tag[nt], "CBE_Grain_Restitution");
+        addr[nt] = &All.CBEGrainRestitution;
+        id[nt++] = REAL;
+#endif
 
 
         strcpy(tag[nt], "DesNumNgb");
@@ -2165,9 +2219,12 @@ void read_parameter_file(char *fname)
         strcpy(tag[nt], "TreeUpdateFullSweep_ActiveFraction");
         addr[nt] = &All.TreeUpdateFullSweep_ActiveFraction;
         id[nt++] = REAL;
+#ifdef SUBFIND_HBT
+        strcpy(tag[nt], "TimeBetOnTheFlySubfind"); addr[nt] = &All.TimeBetOnTheFlySubfind; id[nt++] = REAL;
+#endif
 
 
-#ifdef SUBFIND
+#if defined(SUBFIND) || defined(SUBFIND_HBT)
       strcpy(tag[nt], "DesLinkNgb");
       strcpy(alternate_tag[nt], "Subfind_FOFLink_NeighborNumber");
       addr[nt] = &All.DesLinkNgb;
@@ -3254,6 +3311,9 @@ void read_parameter_file(char *fname)
                 if(strcmp("SnapFormat",tag[i])==0) {*((int *)addr[i])=3; printf("Tag %s (%s) not set in parameter file: defaulting to standard hdf5 snapshot format (=%d) \n",tag[i],alternate_tag[i],All.SnapFormat); continue;}
                 if(strcmp("RestartFile",tag[i])==0) {strcpy((char *)addr[i],"restart"); printf("Tag %s (%s) not set in parameter file: defaulting to value = 'restart' \n",tag[i],alternate_tag[i]); continue;}
                 if(strcmp("SnapshotFileBase",tag[i])==0) {strcpy((char *)addr[i],"snapshot"); printf("Tag %s (%s) not set in parameter file: defaulting to value = 'snapshot' \n",tag[i],alternate_tag[i]); continue;}
+#ifdef SUBFIND_HBT
+                if(strcmp("TimeBetOnTheFlySubfind",tag[i])==0) {*((double *)addr[i]) = 0; printf("Tag %s (%s) not set in parameter file: defaulting to 0 (subhalo catalogues at snapshots only) \n", tag[i], alternate_tag[i]); continue;}
+#endif
                 if(All.ComovingIntegrationOn==0)
                 {
                     if(strcmp("TimeBegin",tag[i])==0) {*((double *)addr[i])=0; printf("Tag %s (%s) not set in parameter file: since this is a non-cosmological simulation, defaulting to assume time starts at t = %g \n",tag[i],alternate_tag[i],All.TimeBegin); continue;}
@@ -3295,7 +3355,18 @@ void read_parameter_file(char *fname)
                    strcmp("HostThreadMinCount",tag[i])==0)
                     {*((int *)addr[i])=-1; continue;} /* unset -> the count the anchor gives it; the startup report lists every resolved count */
                 if(strcmp("TreeUpdateFullSweep_ActiveFraction",tag[i])==0) {*((double *)addr[i])=2; printf("Tag %s (%s) not set in parameter file: defaulting to %g -- the device tree update drifts every node of the tree unless the rank-local fraction of elements it updates is below this, in which case it brings current only the nodes the update touches. \n",tag[i],alternate_tag[i],All.TreeUpdateFullSweep_ActiveFraction); continue;}
-                if(strcmp("TreeUpdateHostBelowActive",tag[i])==0) {*((int *)addr[i])=1000; printf("Tag %s (%s) not set in parameter file: defaulting to run the dynamic tree update on the host below %d RANK-LOCAL elements due a force update per step (0 would disable this and use the device path whenever it is allowed). \n",tag[i],alternate_tag[i],All.TreeUpdateHostBelowActive); continue;}
+                if(strcmp("TreeUpdateHostBelowActive",tag[i])==0) {
+#if (!defined(GPU_TREE_NODE_ARRAYS_PLACEMENT) || (GPU_TREE_NODE_ARRAYS_PLACEMENT != 2)) && !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
+                    if(gpu_force_update_backend_is_device()) {
+                        *((int *)addr[i])=INT_MAX;
+                        printf("Tag %s (%s) not set in parameter file: defaulting to host OpenMP (%d) on GPU builds with host-resident tree node arrays (set 0 for always-device or a positive rank-local element threshold to override). \n",tag[i],alternate_tag[i],All.TreeUpdateHostBelowActive);
+                        continue;
+                    }
+#endif
+                    *((int *)addr[i])=1000;
+                    printf("Tag %s (%s) not set in parameter file: defaulting to run the dynamic tree update on the host below %d RANK-LOCAL elements due a force update per step (0 would disable this and use the device path whenever it is allowed). \n",tag[i],alternate_tag[i],All.TreeUpdateHostBelowActive);
+                    continue;
+                }
 #ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
                 if(strcmp("AGS_DesNumNgb",tag[i])==0) {*((double *)addr[i])=(0.5*(KERNEL_NMIN+KERNEL_NMAX)); printf("Tag %s (%s) not set in parameter file: you did not set a target effective neighbor number for the adaptive-gravity (non-fluid) interaction kernel. Trying to set a reasonable guess (=%g) based on the kernel specified, but PLEASE CHECK that this is intended and experiment with different values or set your own for safety. \n",tag[i],alternate_tag[i],All.AGS_DesNumNgb); continue;}
 #endif
@@ -3323,6 +3394,10 @@ void read_parameter_file(char *fname)
 #endif
 #ifdef CBE_INTEGRATOR_COLLISIONS
                 if(strcmp("CBECollisionCrossSection",tag[i])==0) {*((double *)addr[i])=0; printf("Tag %s (%s) not set in parameter file: defaulting to 0 = collisions disabled (=%g) \n",tag[i],alternate_tag[i],All.CBECollisionCrossSection); continue;}
+#endif
+#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_COLLISIONS)
+                if(strcmp("CBEGrainCrossSectionRenorm",tag[i])==0) {*((double *)addr[i])=1.0; printf("Tag %s (%s) not set in parameter file: defaulting to geometric grain cross-section normalization (=%g) \n",tag[i],alternate_tag[i],All.CBEGrainCrossSectionRenorm); continue;}
+                if(strcmp("CBEGrainRestitution",tag[i])==0) {*((double *)addr[i])=1.0; printf("Tag %s (%s) not set in parameter file: defaulting to elastic grain collisions (=%g) \n",tag[i],alternate_tag[i],All.CBEGrainRestitution); continue;}
 #endif
                 if(strcmp("TimeLimitCPU",tag[i])==0) {*((double *)addr[i])=8.6e4; printf("Tag %s (%s) not set in parameter file: defaulting to 24-hours before auto-shutdown (=%g) \n",tag[i],alternate_tag[i],All.TimeLimitCPU); continue;}
                 if(strcmp("PartAllocFactor",tag[i])==0) {*((double *)addr[i])=2.0; printf("Tag %s (%s) not set in parameter file: defaulting to %g (the largest local particle imbalance the decomposition may produce; room for imported ghosts is measured and added separately) \n",tag[i],alternate_tag[i],All.PartAllocFactor); continue;}
@@ -3708,6 +3783,19 @@ void read_parameter_file(char *fname)
 #endif
 
     /* now we're going to do a bunch of checks */
+#ifdef CBE_INTEGRATOR_DUST
+    if(!(All.Grain_Size_Min > 0) || !(All.Grain_Internal_Density > 0))
+    {
+        if(ThisTask==0) {printf("CBE dust requires Grain_Size_Min>0 and Grain_Internal_Density>0\n");} endrun(1);
+    }
+#if defined(CBE_INTEGRATOR_COLLISIONS)
+    if(!(All.CBEGrainCrossSectionRenorm >= 0) ||
+       !(All.CBEGrainRestitution >= 0 && All.CBEGrainRestitution <= 1))
+    {
+        if(ThisTask==0) {printf("CBE dust collisions require CBEGrainCrossSectionRenorm>=0 and 0<=CBEGrainRestitution<=1\n");} endrun(1);
+    }
+#endif
+#endif
     /* The working memory pool is checked against what this machine can give a task in
        gizmo_size_memory_arena(), which runs after this and sees the size whether it came from here
        or was worked out from the run itself. Checking it here as well would miss the second case
@@ -3716,6 +3804,9 @@ void read_parameter_file(char *fname)
     {
         if(ThisTask==0) {printf("ErrTolIntAccuracy must be >0 and <0.05 to ensure stability \n");} endrun(1);
     }
+#ifdef SUBFIND_HBT
+    hbt_check_parameters();
+#endif
     if((All.ErrTolTheta<=0.1)||(All.ErrTolTheta>=0.9))
     {
         if(ThisTask==0) {printf("ErrTolTheta must be >0.1 and <0.9 to ensure stability \n");} endrun(1);
@@ -3724,6 +3815,12 @@ void read_parameter_file(char *fname)
     {
         if(ThisTask==0) {printf("CourantFac must be >0 and <0.5 to ensure stability \n");} endrun(1);
     }
+#ifdef CR_DYNAMICAL_INJECTION_IN_SNE
+    if(!(All.CosmicRay_SNeFraction >= 0. && All.CosmicRay_SNeFraction < 1.))
+    {
+        if(ThisTask == 0) {printf("CosmicRay_SNeFraction must be in [0, 1) to retain kinetic ejecta energy\n");} endrun(1);
+    }
+#endif
     if(All.NeighborLoopModeBThresholdSum < -1)
     {
         if(ThisTask==0) {printf("NeighborLoopModeBThresholdSum must be >= -1 (-1 = unset/use per-loop defaults, 0 = disable Mode B on adaptive paths, positive = threshold)\n");} endrun(1);
@@ -3970,6 +4067,18 @@ void readjust_timebase(double TimeMax_old, double TimeMax_new)
   if(All.ComovingIntegrationOn) {ti_end = (long long) (log(TimeMax_new / All.TimeBegin) / All.Timebase_interval);}
     else {ti_end = (long long) ((TimeMax_new - All.TimeBegin) / All.Timebase_interval);}
 
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
+  if(ti_end > TIMEBASE) {
+      /* Remove expired histories before live deadlines round upward and the clock rounds down. */
+      for(int i = 0; i < NumPart; i++) {
+          if(P[i].Type != 0) {continue;}
+          auto &crossing = CellP[i].CRShock;
+          if(crossing.expiry <= All.Ti_Current) {crossing.clear_balance();}
+          if(crossing.accepted_expiry <= All.Ti_Current) {crossing.accepted_expiry = 0;}
+      }
+  }
+#endif
+
   while(ti_end > TIMEBASE)
   {
       All.Timebase_interval *= 2.0;
@@ -3991,6 +4100,13 @@ void readjust_timebase(double TimeMax_old, double TimeMax_new)
         P[i].Ti_begstep /= 2;
         P[i].Ti_current /= 2;
         P[i].dt_step /= 2;
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
+        if(P[i].Type == 0) {
+            auto &crossing = CellP[i].CRShock;
+            crossing.expiry = crossing.expiry / 2 + (crossing.expiry & 1);
+            crossing.accepted_expiry = crossing.accepted_expiry / 2 + (crossing.accepted_expiry & 1);
+        }
+#endif
         if(P[i].wakeup > 0 && wakeup_timebin_from_flag(P[i].wakeup) > 0) {P[i].wakeup = wakeup_flag_from_timebin(wakeup_timebin_from_flag(P[i].wakeup) - 1);} /* a pending request names its waker's bin, which moves down with the others */
         if(P[i].TimeBin > 0)
 	    {

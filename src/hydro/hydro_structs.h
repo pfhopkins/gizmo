@@ -233,6 +233,32 @@ struct hydro_data_in
 #endif
 
     int TimeBin;
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+    MyDouble CBE_basis_moments_pred[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
+#ifdef CBE_INTEGRATOR_DUST
+    MyDouble CBE_GrainSize;
+#ifdef GRAIN_EVOLUTION
+    MyDouble CBE_DustComposition[GRAIN_NUM_SPECIES];
+#endif
+#endif
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+    MyDouble Gradients_CBE_basis_moments[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS][3];
+    MyDouble Gradients_CBE_prev_rho[CBE_INTEGRATOR_NBASIS][3];
+#endif
+#endif
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    MyFloat CBE_Rad_moments_pred[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+    float CBE_Rad_gradients[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9][3];
+#endif
+    MyFloat CBE_Rad_dt_face;
+#ifdef RT_INFRARED
+    MyFloat CBE_Rad_IR_S_pred[CBE_INTEGRATOR_NBASIS];
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+    float CBE_Rad_IR_S_gradients[CBE_INTEGRATOR_NBASIS][3];
+#endif
+#endif
+#endif
 };
 
 
@@ -245,6 +271,23 @@ struct hydro_data_out
     MyDouble DtInternalEnergy_FromConduction; /*!< 2-T plasma bit 2: per-pair conduction contribution to DtInternalEnergy, accumulated separately so the cooling step can route it to u_e instead of u_total. Captured as the pre/post difference of Fluxes.p around conduction_compute_pair. */
 #endif
     MyFloat MaxSignalVel;
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+    MyDouble CBE_basis_moments_dt[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
+    MyDouble CBE_basis_out_mass_dt[CBE_INTEGRATOR_NBASIS];
+    MyDouble CBE_MaxSignalVel;
+#ifdef CBE_INTEGRATOR_DUST
+    MyDouble CBE_GrainNumber_dt;
+#ifdef GRAIN_EVOLUTION
+    MyDouble CBE_DustSpeciesMass_dt[GRAIN_NUM_SPECIES];
+#endif
+#endif
+#endif
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    MyFloat CBE_Rad_moments_dt[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
+#ifdef RT_INFRARED
+    MyFloat CBE_Rad_IR_S_dt[CBE_INTEGRATOR_NBASIS];
+#endif
+#endif
 #ifdef OUTPUT_SHOCK_MACH_NUMBER
     MyFloat MaxShockMachNumber;
 #endif
@@ -304,7 +347,7 @@ struct hydro_data_out
 #ifdef COSMIC_RAY_FLUID
     MyDouble Face_DivVel_ForAdOps;
     MyDouble DtCosmicRayEnergy[N_CR_PARTICLE_BINS];
-#if defined(CRFLUID_INJECTION_AT_SHOCKS)
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)
     MyDouble DtCREgyNewInjectionFromShocks;
 #endif
 #if defined(CRFLUID_EVOLVE_SPECTRUM)

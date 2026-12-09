@@ -295,6 +295,16 @@ void gpu_build_cross_type_neighbor_list(struct particle_data *P_host, int num_to
                                         const double *i_search_radii_host,
                                         int j_type_bitmask, int search_mode,
                                         neighbor_list_t *out);
+/* Bounded form for batched group search: cached_idx reuses a caller-owned spatial index across batches;
+   if max_pairs >= 0 and fit_sources is set, returns an empty list with *fit_sources = longest prefix that fits (>= 1). */
+void gpu_build_cross_type_neighbor_list(struct particle_data *P_host, int num_total,
+                                        int *i_active_indices, int num_active,
+                                        const double *i_search_radii_host,
+                                        int j_type_bitmask, int search_mode,
+                                        neighbor_list_t *out,
+                                        gpu_spatial_index_t *cached_idx,
+                                        int64_t max_pairs,
+                                        int *fit_sources);
 
 /* Which local supply-pool slots this rank sends to which peer (owned by
    ghost_exchange.cc).  A receiver walk hands it the pool slots it accepts:
@@ -496,6 +506,14 @@ void gx_top_leaf_map_release(void);        /* the tree is freed, or shutdown */
  * phase.  Called by whoever changed a particle's velocity outside the kick,
  * with the list of particles it wrote; the cost is the list, never the rank. */
 void gizmo_motion_bound_raise(const int *idx, int n);
+/* Chunked motion-bound update for callers streaming bounded kicked-index chunks
+ * without holding a full index list: while cumulative kicked cells stay within the
+ * path-walk cost model each chunk updates ancestors directly; once past that threshold
+ * chunks update tiles only and finish runs a single deferred BVH propagation sweep.
+ * Every chunk sequence MUST call finish() at the end to run any deferred sweep and
+ * reset per-sequence state. */
+void gpu_step_sidx_raise_motion_chunk(const int *idx_host, int n);
+void gpu_step_sidx_finish_motion_raise(void);
 
 /* The motion-target set (GxMotionTargetSet).  The runner opens a generation
  * per call for a loop that writes neighbour velocities, the kernels mark into
@@ -512,6 +530,7 @@ void gx_motion_target_consume(void);
 void gx_motion_target_set_armed(int armed);
 int  gx_motion_target_armed(void);
 void gx_motion_target_release(void);
+void sidx_raise_workspace_release(void);
 
 #if defined(KOKKOS_VERSION)   /* device atomics: only a unit that carries Kokkos can compile this */
 /* Mark owned particle j as a motion target for this call.  Exactly one marker

@@ -22,7 +22,7 @@
  *   3. accumulate: a grav_<payload>_accumulate helper here, called by BOTH walks at the same
  *      structural point (inside/outside the PM short-range gate exactly as the physics needs).
  *   4. store: walk-side (CPU walk writes P[] directly; GPU walk writes P_dev/CellP_dev + host scatter).
- *   5. wire/SoA: extend the LET wire + tree SoA + gpu_mirror_publish_imported_node + drift kernel.
+ *   5. wire/SoA: extend the LET wire + tree SoA + gpu_mirror_publish_imported_batch + drift kernel.
  *   6. moment construction: gpu_moment_refresh + force_treeupdate_pseudos (+ LET synth leaf).
  */
 
@@ -73,6 +73,10 @@ KOKKOS_INLINE_FUNCTION int gravtree_ags_kernel_shared_bitflag(int particle_type_
 
 #ifdef DM_SIDM
     if((1 << particle_type_primary) & (DM_SIDM)) {return DM_SIDM;} /* SIDM particles see other SIDM particles, regardless of type/mass */
+#endif
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+    const volatile int is_rad_packet = CBE_INTEGRATOR_RAD_DOES_TYPE(particle_type_primary);
+    if(is_rad_packet) {return CBE_INTEGRATOR_RADIATION_PARTICLETYPES;}
 #endif
 
 #ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE

@@ -984,6 +984,22 @@ const ghost_writeback_callback GasAdd2DOp<ElemT, N1, N2, ArrayMemPtr>::callback 
     & GasAdd2DOp<ElemT, N1, N2, ArrayMemPtr>::s_ctx,
 };
 
+template <typename ElemT, int N1, int N2, int N3, ElemT (gas_cell_data::*ArrayMemPtr)[N1][N2][N3]>
+struct GasAdd3DOp {
+    static_assert(std::is_arithmetic<ElemT>::value,"GHOST_WRITEBACK_GAS_ADD_3D requires arithmetic elements");
+    struct Snap { ElemT v[N1][N2][N3]; };
+    struct Ctx { Snap *snap; int num_ghosts; }; static Ctx s_ctx;
+    struct Delta { int home_index; ElemT delta[N1][N2][N3]; };
+    static void snapshot_fn(void *vctx,int ng,int nl) { Ctx *c=static_cast<Ctx*>(vctx); c->num_ghosts=ng; if(ng<=0){c->snap=nullptr;return;} c->snap=(Snap*)malloc(ng*sizeof(Snap)); for(int g=0;g<ng;g++) for(int a=0;a<N1;a++) for(int b=0;b<N2;b++) for(int d=0;d<N3;d++) c->snap[g].v[a][b][d]=(CellP[nl+g].*ArrayMemPtr)[a][b][d]; }
+    static int delta_for_ghost_fn(void *vctx,int g,int nl) { Ctx *c=static_cast<Ctx*>(vctx); if(!c->snap)return 0; for(int a=0;a<N1;a++) for(int b=0;b<N2;b++) for(int d=0;d<N3;d++) if((CellP[nl+g].*ArrayMemPtr)[a][b][d]!=c->snap[g].v[a][b][d]) return 1; return 0; }
+    static void pack_fn(void *vctx,int g,int nl,void *out) { Ctx *c=static_cast<Ctx*>(vctx); Delta *x=static_cast<Delta*>(out); x->home_index=ghost_get_home_index()[g]; for(int a=0;a<N1;a++) for(int b=0;b<N2;b++) for(int d=0;d<N3;d++) x->delta[a][b][d]=(CellP[nl+g].*ArrayMemPtr)[a][b][d]-c->snap[g].v[a][b][d]; }
+    static void apply_fn(void *,const void *in) { const Delta *x=static_cast<const Delta*>(in); for(int a=0;a<N1;a++) for(int b=0;b<N2;b++) for(int d=0;d<N3;d++) (CellP[x->home_index].*ArrayMemPtr)[a][b][d]+=x->delta[a][b][d]; }
+    static void cleanup_fn(void *vctx) { Ctx *c=static_cast<Ctx*>(vctx); if(c->snap){free(c->snap);c->snap=nullptr;} c->num_ghosts=0; }
+    static const ghost_writeback_callback callback;
+};
+template <typename E,int A,int B,int C,E (gas_cell_data::*M)[A][B][C]> typename GasAdd3DOp<E,A,B,C,M>::Ctx GasAdd3DOp<E,A,B,C,M>::s_ctx{nullptr,0};
+template <typename E,int A,int B,int C,E (gas_cell_data::*M)[A][B][C]> const ghost_writeback_callback GasAdd3DOp<E,A,B,C,M>::callback={sizeof(typename GasAdd3DOp<E,A,B,C,M>::Delta),&GasAdd3DOp<E,A,B,C,M>::snapshot_fn,&GasAdd3DOp<E,A,B,C,M>::delta_for_ghost_fn,&GasAdd3DOp<E,A,B,C,M>::pack_fn,&GasAdd3DOp<E,A,B,C,M>::apply_fn,&GasAdd3DOp<E,A,B,C,M>::cleanup_fn,&GasAdd3DOp<E,A,B,C,M>::s_ctx};
+
 /* GasAddVec3ArrayOp<ElemT, N, ArrayMemPtr> — snapshot-diff additive reverse-
  * comm for a fixed-size array of Vec3<ElemT> on gas_cell_data. Used by
  * rt_source_injection under RT_EVOLVE_FLUX for
@@ -1169,6 +1185,12 @@ template <typename T> struct vec3_elem<Vec3<T>> { using type = T; };
     & ::gw_detail::GasAdd2DOp<                                                \
         std::remove_all_extents_t<decltype(gas_cell_data::field)>,            \
         (N1), (N2), &gas_cell_data::field                                     \
+      >::callback,
+
+#define GHOST_WRITEBACK_GAS_ADD_3D(field, N1, N2, N3)                         \
+    & ::gw_detail::GasAdd3DOp<                                                \
+        std::remove_all_extents_t<decltype(gas_cell_data::field)>,            \
+        (N1), (N2), (N3), &gas_cell_data::field                               \
       >::callback,
 
 /* Fixed-size array-of-Vec3 variant on gas_cell_data. `field` is declared as

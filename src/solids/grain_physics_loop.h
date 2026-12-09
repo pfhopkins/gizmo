@@ -82,7 +82,7 @@ struct GrainBackrxNeighborData {
 
 struct GrainBackrxSpec {
     static constexpr const char *loop_name = "grain_backrx";
-    static constexpr bool keeps_neighbour_mass_positive = true;   /* its neighbour writes are the drag back-reaction on velocity/momentum only */
+    static constexpr bool keeps_neighbour_mass_positive = false;  /* condensation can subtract gas mass */
     static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::EpsilonAtomic; /* EpsilonAtomic: drag back-reaction atomic_add(Pj.Vel/dp)+atomic_min(AccelTimeMin), stable Pj snapshot, no read-back -> ulp */
 
     static constexpr int                    search_mode        = MODE_B_SEARCH_ONEWAY;
@@ -146,6 +146,9 @@ struct GrainBackrxSpec {
         a.local.Grain_DeltaMomentum = Pi.Grain_DeltaMomentum;
         a.local.Gas_Density         = Pi.Gas_Density;
         a.local.Grain_AccelTimeMin  = Pi.Grain_AccelTimeMin;
+#if defined(CBE_INTEGRATOR_DUST)
+        a.local.Grain_DeltaInternalEnergyDrag = Pi.Grain_DeltaInternalEnergyDrag;
+#endif
 #if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (32|64))
         for(int kv = 0; kv < GRAIN_NUM_VOLATILE_SPECIES; kv++) {
             a.local.Grain_DeltaVolatileMass[kv] = Pi.Grain_DeltaVolatileMass[kv];

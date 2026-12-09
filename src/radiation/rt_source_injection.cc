@@ -155,6 +155,9 @@ void rt_source_injection(void)
 {
     PRINT_STATUS(" ..injecting radiation onto grid for RHD steps");
     rt_source_injection_initial_operations_preloop(); /* operations before the main loop */
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    cbe_rad_source_packet_normalize();
+#endif
 
     /* Build LOCAL active source list + per-source LocalIn pack on host.
      * rt_source_injection_fill_local clears P[i].Sink_accreted_photon_energy
@@ -164,10 +167,12 @@ void rt_source_injection(void)
      * NumPart) avoids double-deposit from ghost-imported sources. */
     std::vector<int>          active_src;
     std::vector<RtSrcLocalIn> host_locals;
+    int any_local_sink = 0;
     for (int i : ActiveParticleList) {
         if (!rt_sourceinjection_active_check(i)) continue;
         RtSrcLocalIn loc;
         rt_source_injection_fill_local(i, P, CellP, &loc);
+        if (P[i].Type == 5) { any_local_sink = 1; }
         active_src.push_back(i);
         host_locals.push_back(loc);
     }
@@ -175,11 +180,15 @@ void rt_source_injection(void)
 
     /* Collective-symmetry: every rank must enter the runner so MPI collectives
      * inside (ghost_exchange, Allreduce, ghost_writeback Alltoallv) stay in
-     * lockstep on multi-rank runs. Short-circuit only when globally zero. */
-    int any_local = (num_active > 0) ? 1 : 0, any_active = 0;
-    MPI_Allreduce(&any_local, &any_active, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-    if (any_active) {
-        rt_source_injection_run_loop(active_src.data(), host_locals.data(), num_active);
+     * lockstep on multi-rank runs. Short-circuit only when globally zero.
+     * Pack any_active_sink into the same Allreduce (zero extra collectives) so
+     * RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION builds can also use ONEWAY on steps
+     * without active sinks. */
+    int local_flags[2] = { (num_active > 0) ? 1 : 0, any_local_sink };
+    int global_flags[2] = { 0, 0 };
+    MPI_Allreduce(local_flags, global_flags, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if (global_flags[0]) {
+        rt_source_injection_run_loop(active_src.data(), host_locals.data(), num_active, global_flags[1]);
     }
 
 #if defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION) && defined(RT_EVOLVE_FLUX)

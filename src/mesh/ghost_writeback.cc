@@ -8,6 +8,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <new>
+#include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "ghost_writeback.h"
@@ -56,9 +61,9 @@
  * so no reverse-comm is needed. The runner's nlr_path_uses_imported_ghosts
  * predicate gates the begin_bundle/end_bundle calls to Mode A only.
  *
- * Legacy invalidation timing preserved exactly:
+ * Legacy invalidation timing preserved (with zero-record short-circuit):
  *   begin: arena_invalidate only when num_ghosts > 0
- *   end:   arena_invalidate only when NTask > 1
+ *   end:   arena_invalidate when NTask > 1 and at least one rank sends a record
  *   end:   register_writeback always (when bundle non-empty)
  * ========================================================================== */
 
@@ -101,18 +106,111 @@ void ghost_writeback_end_bundle(const struct ghost_writeback_bundle *bundle)
     (void)home_index;  /* used by callbacks; some need it indirectly */
 
     /* ---- Per-callback per-rank count matrix.
-     * send_count[c * NTask + t] = number of cb-c records to send to rank t. */
+     * send_count[c * NTask + t] = number of cb-c records to send to rank t.
+     * Checked collectively in the single send-layout vote below so no extra
+     * global synchronization is added on the successful writeback path. */
     int *send_count = (int *) calloc((size_t)N * NTask, sizeof(int));
 
-    /* ---- SINGLE COUNT PASS over ghosts (not per-callback). For each ghost
-     * and each callback, ask whether it contributes; accumulate into the
-     * count matrix. Hot path: N predicate calls per ghost. */
-    for (int g = 0; g < num_ghosts; g++) {
-        int t = home_rank[g];
-        for (int c = 0; c < N; c++) {
-            const ghost_writeback_callback *cb = bundle->callbacks[c];
-            if (cb->delta_for_ghost(cb->ctx, g, num_local)) {
-                send_count[c * NTask + t]++;
+    /* ---- SINGLE COUNT + RECORD PASS over ghosts.
+     * Recording compact (g, c) hits avoids calling delta_for_ghost a second time
+     * and avoids scanning untouched ghosts during pack. When num_ghosts is large,
+     * partition [0, num_ghosts) into explicit contiguous per-thread ranges so
+     * concatenating thread-local hit lists preserves exact ascending (g, c) order
+     * (bit-for-bit identical MPI wire layout). Any allocation failure inside an
+     * OpenMP thread is caught in-region and falls back cleanly to the serial pass. */
+    struct WritebackHit { int g; int c; };
+    std::vector<std::vector<WritebackHit>> thread_hits;
+    bool have_compact_hits = false;
+
+#ifdef _OPENMP
+    const int use_omp = (send_count != NULL && num_ghosts > 0
+                         && gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) num_ghosts));
+#else
+    const int use_omp = 0;
+#endif
+    if (use_omp) {
+#ifdef _OPENMP
+        const int nthr = omp_get_max_threads();
+        int actual_nthr = 0;
+        int oom = 0;
+        std::vector<std::vector<int>> t_counts;
+        try {
+            thread_hits.resize((size_t) nthr);
+            t_counts.resize((size_t) nthr);
+            for (int th = 0; th < nthr; th++) {t_counts[(size_t) th].assign((size_t) N * (size_t) NTask, 0);}
+        } catch (const std::bad_alloc &) {
+            oom = 1;
+        }
+        if (!oom) {
+#pragma omp parallel num_threads(nthr)
+            {
+                const int tid = omp_get_thread_num();
+                const int nact = omp_get_num_threads();
+                if (tid == 0) {actual_nthr = nact;}
+                if (tid < nthr) {
+                    const int g_lo = (int)(((long long) tid * (long long) num_ghosts) / (long long) nact);
+                    const int g_hi = (int)(((long long) (tid + 1) * (long long) num_ghosts) / (long long) nact);
+                    auto &my_hits = thread_hits[(size_t) tid];
+                    int *my_cnt = t_counts[(size_t) tid].data();
+                    for (int g = g_lo; g < g_hi; g++) {
+                        if (__atomic_load_n(&oom, __ATOMIC_RELAXED)) {break;}
+                        const int t = home_rank[g];
+                        for (int c = 0; c < N; c++) {
+                            const ghost_writeback_callback *cb = bundle->callbacks[c];
+                            if (cb->delta_for_ghost(cb->ctx, g, num_local)) {
+                                my_cnt[c * NTask + t]++;
+                                try {
+                                    my_hits.push_back(WritebackHit{g, c});
+                                } catch (const std::bad_alloc &) {
+                                    __atomic_store_n(&oom, 1, __ATOMIC_RELAXED);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    __atomic_store_n(&oom, 1, __ATOMIC_RELAXED);
+                }
+            }
+            if (!oom && actual_nthr > 0 && actual_nthr <= nthr) {
+                thread_hits.resize((size_t) actual_nthr);
+                for (int th = 0; th < actual_nthr; th++) {
+                    const int *tc = t_counts[(size_t) th].data();
+                    for (int k = 0; k < N * NTask; k++) {send_count[k] += tc[k];}
+                }
+                have_compact_hits = true;
+            } else {
+                thread_hits.clear();
+            }
+        }
+#endif
+    }
+    if (send_count && !have_compact_hits && num_ghosts > 0) {
+        try {
+            thread_hits.resize(1);
+            auto &hits = thread_hits[0];
+            for (int g = 0; g < num_ghosts; g++) {
+                const int t = home_rank[g];
+                for (int c = 0; c < N; c++) {
+                    const ghost_writeback_callback *cb = bundle->callbacks[c];
+                    if (cb->delta_for_ghost(cb->ctx, g, num_local)) {
+                        send_count[c * NTask + t]++;
+                        hits.push_back(WritebackHit{g, c});
+                    }
+                }
+            }
+            have_compact_hits = true;
+        } catch (const std::bad_alloc &) {
+            thread_hits.clear();
+            memset(send_count, 0, (size_t) N * (size_t) NTask * sizeof(int));
+            for (int g = 0; g < num_ghosts; g++) {
+                const int t = home_rank[g];
+                for (int c = 0; c < N; c++) {
+                    const ghost_writeback_callback *cb = bundle->callbacks[c];
+                    if (cb->delta_for_ghost(cb->ctx, g, num_local)) {
+                        send_count[c * NTask + t]++;
+                    }
+                }
             }
         }
     }
@@ -122,67 +220,120 @@ void ghost_writeback_end_bundle(const struct ghost_writeback_bundle *bundle)
      * print after the apply pass. Global SUM == global received (matter
      * conservation in the alltoallv), so one MPI_Reduce gives both numbers. */
     long long local_records_sent = 0;
-    for (int c = 0; c < N; c++) {
-        for (int t = 0; t < NTask; t++) {
-            local_records_sent += send_count[c * NTask + t];
-        }
-    }
-
-    /* ---- Per-rank send byte counts and displacements. */
-    int *send_bytes     = (int *) calloc(NTask, sizeof(int));
-    for (int c = 0; c < N; c++) {
-        const size_t ds = bundle->callbacks[c]->delta_size;
-        for (int t = 0; t < NTask; t++) {
-            send_bytes[t] += send_count[c * NTask + t] * (int)ds;
-        }
-    }
-    int *send_byte_disp = (int *) malloc(NTask * sizeof(int));
-    send_byte_disp[0] = 0;
-    for (int t = 1; t < NTask; t++) send_byte_disp[t] = send_byte_disp[t-1] + send_bytes[t-1];
-    int total_send_bytes = send_byte_disp[NTask-1] + send_bytes[NTask-1];
-
-    /* ---- Per-rank per-callback OFFSET within the rank's segment.
-     * cb_off[c * NTask + t] = start of cb-c records inside rank-t's segment
-     * (relative to send_byte_disp[t]). */
-    int *cb_off = (int *) calloc((size_t)N * NTask, sizeof(int));
-    for (int t = 0; t < NTask; t++) {
-        int running = 0;
+    if (send_count) {
         for (int c = 0; c < N; c++) {
-            cb_off[c * NTask + t] = running;
-            running += send_count[c * NTask + t] * (int)bundle->callbacks[c]->delta_size;
-        }
-    }
-
-    /* ---- Single send buffer, packed in canonical (rank, callback) order. */
-    char *send_buf = (char *) malloc((size_t)(total_send_bytes > 0 ? total_send_bytes : 1));
-
-    /* ---- SINGLE PACK PASS over ghosts. Per-(c, t) progress counters track
-     * how many cb-c records have already been packed for rank t inside its
-     * segment. */
-    int *pack_progress = (int *) calloc((size_t)N * NTask, sizeof(int));
-    for (int g = 0; g < num_ghosts; g++) {
-        int t = home_rank[g];
-        for (int c = 0; c < N; c++) {
-            const ghost_writeback_callback *cb = bundle->callbacks[c];
-            if (cb->delta_for_ghost(cb->ctx, g, num_local)) {
-                const size_t ds = cb->delta_size;
-                int p = pack_progress[c * NTask + t]++;
-                size_t offset = (size_t)send_byte_disp[t]
-                              + (size_t)cb_off[c * NTask + t]
-                              + (size_t)p * ds;
-                cb->pack_delta(cb->ctx, g, num_local, send_buf + offset);
+            for (int t = 0; t < NTask; t++) {
+                local_records_sent += send_count[c * NTask + t];
             }
         }
     }
+
+    /* ---- Per-rank send byte counts, displacements, and count-exchange buffers
+     * (all checked collectively in one MPI_Allreduce so the happy path pays zero
+     * extra global synchronizations). */
+    int *send_bytes     = send_count ? (int *) calloc(NTask, sizeof(int)) : NULL;
+    int *send_byte_disp = send_count ? (int *) malloc(NTask * sizeof(int)) : NULL;
+    size_t *cb_off      = send_count ? (size_t *) calloc((size_t)N * NTask, sizeof(size_t)) : NULL;
+    int *alltoall_send  = send_count ? (int *) malloc((size_t)NTask * N * sizeof(int)) : NULL;
+    int *alltoall_recv  = send_count ? (int *) malloc((size_t)NTask * N * sizeof(int)) : NULL;
+    int *recv_count     = send_count ? (int *) calloc((size_t)N * NTask, sizeof(int)) : NULL;
+    int send_layout_ok  = (send_count && send_bytes && send_byte_disp && cb_off
+                           && alltoall_send && alltoall_recv && recv_count) ? 1 : 0;
+    size_t total_send_bytes = 0;
+    if (send_layout_ok) {
+        for (int t = 0; t < NTask; t++) {
+            size_t running = 0;
+            for (int c = 0; c < N; c++) {
+                const size_t ds = bundle->callbacks[c]->delta_size;
+                const size_t cnt = (size_t)send_count[c * NTask + t];
+                if (ds > 0 && cnt > ((size_t)INT_MAX - running) / ds) {send_layout_ok = 0; break;}
+                cb_off[c * NTask + t] = running;
+                running += cnt * ds;
+            }
+            if (!send_layout_ok || running > (size_t)INT_MAX - total_send_bytes) {send_layout_ok = 0; break;}
+            send_bytes[t] = (int)running;
+            send_byte_disp[t] = (int)total_send_bytes;
+            total_send_bytes += running;
+        }
+    }
+    char *send_buf = send_layout_ok ? (char *) malloc(total_send_bytes > 0 ? total_send_bytes : 1) : NULL;
+    int *pack_progress = send_layout_ok ? (int *) calloc((size_t)N * NTask, sizeof(int)) : NULL;
+    if (!send_buf || !pack_progress) {send_layout_ok = 0;}
+    {
+        int wb_flags_local[2]  = {send_layout_ok ? 0 : 1, (local_records_sent > 0) ? 1 : 0};
+        int wb_flags_global[2] = {0, 0};
+        MPI_Allreduce(wb_flags_local, wb_flags_global, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if (wb_flags_global[0]) {
+            if (!send_layout_ok) {
+                fprintf(stderr, "ghost_writeback_end_bundle: rank %d send/count layout overflow or OOM (total_send_bytes=%zu)\n",
+                        ThisTask, total_send_bytes);
+                fflush(stderr);
+            }
+            free(pack_progress); free(send_buf); free(recv_count); free(alltoall_recv); free(alltoall_send);
+            free(cb_off); free(send_byte_disp); free(send_bytes); free(send_count);
+            thread_hits.clear(); thread_hits.shrink_to_fit();
+            endrun(7741);
+            gizmo_exit_bad_stop_if_requested("ghost_writeback:send_layout");
+            return;
+        }
+        if (!wb_flags_global[1]) {
+            /* Zero ghost modifications on every rank: skip Alltoall, 2nd Allreduce,
+             * Alltoallv, apply pass, arena_invalidate, and status MPI_Reduce. */
+            free(pack_progress); free(send_buf); free(recv_count); free(alltoall_recv); free(alltoall_send);
+            free(cb_off); free(send_byte_disp); free(send_bytes); free(send_count);
+            thread_hits.clear(); thread_hits.shrink_to_fit();
+            for (int c = 0; c < N; c++) {
+                const ghost_writeback_callback *cb = bundle->callbacks[c];
+                cb->cleanup(cb->ctx);
+            }
+            return;
+        }
+    }
+
+    /* ---- SINGLE PACK PASS over recorded hits (or full scan fallback on OOM).
+     * Per-(c, t) progress counters track how many cb-c records have already been
+     * packed for rank t inside its segment. */
+    if (have_compact_hits) {
+        for (size_t th = 0; th < thread_hits.size(); th++) {
+            const auto &hits = thread_hits[th];
+            for (size_t hi = 0; hi < hits.size(); hi++) {
+                const int g = hits[hi].g;
+                const int c = hits[hi].c;
+                const int t = home_rank[g];
+                const ghost_writeback_callback *cb = bundle->callbacks[c];
+                const size_t ds = cb->delta_size;
+                const int p = pack_progress[c * NTask + t]++;
+                const size_t offset = (size_t)send_byte_disp[t]
+                                    + cb_off[c * NTask + t]
+                                    + (size_t)p * ds;
+                cb->pack_delta(cb->ctx, g, num_local, send_buf + offset);
+            }
+        }
+    } else {
+        for (int g = 0; g < num_ghosts; g++) {
+            int t = home_rank[g];
+            for (int c = 0; c < N; c++) {
+                const ghost_writeback_callback *cb = bundle->callbacks[c];
+                if (cb->delta_for_ghost(cb->ctx, g, num_local)) {
+                    const size_t ds = cb->delta_size;
+                    int p = pack_progress[c * NTask + t]++;
+                    size_t offset = (size_t)send_byte_disp[t]
+                                  + cb_off[c * NTask + t]
+                                  + (size_t)p * ds;
+                    cb->pack_delta(cb->ctx, g, num_local, send_buf + offset);
+                }
+            }
+        }
+    }
+    /* Release per-thread hit lists before allocating receive buffers. */
+    thread_hits.clear();
+    thread_hits.shrink_to_fit();
     free(pack_progress);
     free(cb_off);
 
-    /* ---- ONE MPI_Alltoall on the count matrix. Each rank sends N integers
-     * (one per callback) to every other rank, packaged as "what I'm going
-     * to send to you, broken down by callback." Receiver gets the per-cb
-     * counts of records arriving FROM each rank. */
-    int *alltoall_send = (int *) malloc((size_t)NTask * N * sizeof(int));
-    int *alltoall_recv = (int *) malloc((size_t)NTask * N * sizeof(int));
+    /* ---- ONE MPI_Alltoall on the count matrix (buffers already allocated and
+     * collectively verified above). Each rank sends N integers (one per callback)
+     * to every other rank; receiver gets the per-cb counts arriving FROM each rank. */
     for (int t = 0; t < NTask; t++) {
         for (int c = 0; c < N; c++) {
             alltoall_send[t * N + c] = send_count[c * NTask + t];
@@ -190,7 +341,6 @@ void ghost_writeback_end_bundle(const struct ghost_writeback_bundle *bundle)
     }
     MPI_Alltoall(alltoall_send, N, MPI_INT, alltoall_recv, N, MPI_INT, MPI_COMM_WORLD);
     /* Untranspose to recv_count[c * NTask + t] = # cb-c records arriving from rank t. */
-    int *recv_count = (int *) calloc((size_t)N * NTask, sizeof(int));
     for (int t = 0; t < NTask; t++) {
         for (int c = 0; c < N; c++) {
             recv_count[c * NTask + t] = alltoall_recv[t * N + c];
@@ -198,25 +348,49 @@ void ghost_writeback_end_bundle(const struct ghost_writeback_bundle *bundle)
     }
     free(alltoall_send); free(alltoall_recv);
 
-    /* ---- Per-rank recv byte counts and displacements. */
+    /* ---- Per-rank recv byte counts and displacements (checked in size_t against INT_MAX). */
     int *recv_bytes     = (int *) calloc(NTask, sizeof(int));
-    for (int c = 0; c < N; c++) {
-        const size_t ds = bundle->callbacks[c]->delta_size;
+    int *recv_byte_disp = (int *) malloc(NTask * sizeof(int));
+    int recv_layout_ok = (recv_count && recv_bytes && recv_byte_disp) ? 1 : 0;
+    size_t total_recv_bytes = 0;
+    if (recv_layout_ok) {
         for (int t = 0; t < NTask; t++) {
-            recv_bytes[t] += recv_count[c * NTask + t] * (int)ds;
+            size_t running = 0;
+            for (int c = 0; c < N; c++) {
+                const size_t ds = bundle->callbacks[c]->delta_size;
+                const size_t cnt = (size_t)recv_count[c * NTask + t];
+                if (ds > 0 && cnt > ((size_t)INT_MAX - running) / ds) {recv_layout_ok = 0; break;}
+                running += cnt * ds;
+            }
+            if (!recv_layout_ok || running > (size_t)INT_MAX - total_recv_bytes) {recv_layout_ok = 0; break;}
+            recv_bytes[t] = (int)running;
+            recv_byte_disp[t] = (int)total_recv_bytes;
+            total_recv_bytes += running;
         }
     }
-    int *recv_byte_disp = (int *) malloc(NTask * sizeof(int));
-    recv_byte_disp[0] = 0;
-    for (int t = 1; t < NTask; t++) recv_byte_disp[t] = recv_byte_disp[t-1] + recv_bytes[t-1];
-    int total_recv_bytes = recv_byte_disp[NTask-1] + recv_bytes[NTask-1];
+    char *recv_buf = recv_layout_ok ? (char *) malloc(total_recv_bytes > 0 ? total_recv_bytes : 1) : NULL;
+    if (!recv_buf) {recv_layout_ok = 0;}
+    {
+        int recv_ok_all = 0;
+        MPI_Allreduce(&recv_layout_ok, &recv_ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        if (!recv_ok_all) {
+            if (!recv_layout_ok) {
+                fprintf(stderr, "ghost_writeback_end_bundle: rank %d recv byte layout overflow or OOM (total_recv_bytes=%zu)\n",
+                        ThisTask, total_recv_bytes);
+                fflush(stderr);
+            }
+            free(recv_buf); free(recv_byte_disp); free(recv_bytes); free(recv_count);
+            free(send_buf); free(send_bytes); free(send_byte_disp); free(send_count);
+            endrun(7741);
+            gizmo_exit_bad_stop_if_requested("ghost_writeback:recv_layout");
+            return;
+        }
+    }
 
-    char *recv_buf = (char *) malloc((size_t)(total_recv_bytes > 0 ? total_recv_bytes : 1));
-
-    /* ---- ONE gizmo_mpi_alltoallv_typed on the byte stream (size = 1). */
-    gizmo_mpi_alltoallv_typed(send_buf, send_bytes, send_byte_disp,
-                              recv_buf, recv_bytes, recv_byte_disp,
-                              1, MPI_COMM_WORLD);
+    /* ---- ONE sparse P2P Alltoallv on the byte stream (size = 1). */
+    gizmo_mpi_alltoallv_p2p(send_buf, send_bytes, send_byte_disp,
+                            recv_buf, recv_bytes, recv_byte_disp,
+                            1, MPI_COMM_WORLD);
     free(send_buf); free(send_bytes); free(send_byte_disp); free(send_count);
 
     /* ---- SINGLE APPLY PASS over received bytes. For each rank-t segment

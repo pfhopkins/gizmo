@@ -16,11 +16,21 @@
 #ifndef HYDRO_PAIR_TYPES_H
 #define HYDRO_PAIR_TYPES_H
 
+#include <type_traits>
+
+/* Canonical default for RT_ENHANCED_NUMERICAL_DIFFUSION (previously defaulted
+ * in rt_diffusion_explicit_functions.h) so transport sub-step predicates
+ * cannot disagree across translation units. */
+#ifndef RT_ENHANCED_NUMERICAL_DIFFUSION
+#define RT_ENHANCED_NUMERICAL_DIFFUSION
+#endif
+
 /* What one call of the hydro pair function (hydro_accumulate_neighbor) computes:
    the full hydro pass, or the first / a later transport sub-step (TRANSPORT_SUBCYCLE). */
-#define HYDRO_PAIR_HYDRO_PASS     0
-#define HYDRO_PAIR_SUBSTEP_FIRST  1
-#define HYDRO_PAIR_SUBSTEP_LATER  2
+#define HYDRO_PAIR_HYDRO_PASS         0
+#define HYDRO_PAIR_SUBSTEP_FIRST      1
+#define HYDRO_PAIR_SUBSTEP_LATER      2
+#define HYDRO_PAIR_SUBSTEP_WAKEUP_ONLY 3
 /* Later sub-steps may skip the reconstruction and Riemann solve only where nothing they
    feed into the transport fluxes changes between sub-steps: not with MFV (each sub-step's
    mass flux carries cosmic rays across the face), not with cooling inside the sub-steps
@@ -30,6 +40,99 @@
 #if defined(HYDRO_MESHLESS_FINITE_MASS) && !defined(GENERAL_RELATIVITY) && !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
 #define HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN
 #endif
+
+/* Later transport sub-steps can replay cached pair geometry (written on sub-step 0)
+ * when every enabled transport consumer reads only those cached pair scalars plus
+ * current per-cell transport fields (no kernel.dp, rinv, bhat, or alfven2). */
+#if defined(TRANSPORT_SUBCYCLE) && defined(HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN) && \
+    !defined(CBE_INTEGRATOR_RADIATION) && \
+    !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && \
+    !(defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)) && \
+    !defined(RT_EVOLVE_INTENSITIES) && \
+    (!defined(RT_SOLVER_EXPLICIT) || (defined(RT_EVOLVE_ENERGY) && defined(RT_EVOLVE_FLUX) && !defined(RT_M1_SECONDORDER) && defined(RT_ENHANCED_NUMERICAL_DIFFUSION)))
+#define HYDRO_PAIR_SUBSTEP_CACHED_GEOM
+#endif
+
+/* Compact 64-byte POD caching frozen pair geometry from transport sub-step 0
+ * for the prefix of CSR pairs that execute on later sub-steps (s > 0). */
+struct transport_substep_pair_geom {
+    double Face_Area_Vec[3];
+    double Face_Area_Norm;   /* 0.0 sentinel: pair skipped or zero face */
+    double half_dfvel;       /* 0.5 * fabs(face_vel_i - face_vel_j) */
+    double vsig;             /* kernel.vsig from sub-step 0 Riemann solve */
+    double r;                /* kernel.r */
+    double Particle_Size_j;  /* cell size of neighbor j */
+};
+static_assert(sizeof(struct transport_substep_pair_geom) == 64,
+              "transport_substep_pair_geom must be 64 bytes");
+static_assert(std::is_trivially_copyable<struct transport_substep_pair_geom>::value,
+              "transport_substep_pair_geom must be trivially copyable");
+static_assert(std::is_standard_layout<struct transport_substep_pair_geom>::value,
+              "transport_substep_pair_geom must be standard layout");
+
+/* The radiation gradients a slope limiter acts on (FLD/OTVET energy, second-order M1);
+ * the cosmic-ray pressure gradient and first-order M1 energy gradient are not limited.
+ * Canonical definition here so gradient_functions.h, gradients_loop.{h,cc}, density_gpu.cc,
+ * and transport_subcycle.cc all agree. */
+#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0) && (!defined(RT_EVOLVE_FLUX) || defined(RT_M1_SECONDORDER))
+#define GRADIENT_TRANSPORT_FIELDS_SLOPE_LIMITED
+#endif
+
+/* Direct fused Kokkos kernel + cached 24-byte pair weight vector for the
+ * transported-fields-only gradient refresh when neither slope-limiter extrema
+ * nor in-loop Eddington-tensor differencing is active (covers MFM/MFV CR and
+ * first-order M1 RT builds). */
+#if defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && \
+    !defined(GRADIENT_TRANSPORT_FIELDS_SLOPE_LIMITED) && \
+    !defined(RT_COMPGRAD_ET_IN_NGB_LOOP)
+#define TRANSPORT_GRADIENTS_DIRECT_FASTPATH
+#endif
+
+/* Frozen 24-byte pair gradient weight vector (-wk_for_grad * dp) cached on
+ * sub-step 0 for the prefix of CSR pairs active on later sub-steps (s > 0).
+ * Zero vector {0,0,0} is the sentinel for skipped / out-of-kernel (r >= h_i) pairs. */
+struct transport_grad_pair_weight {
+    double w[3];
+};
+static_assert(sizeof(struct transport_grad_pair_weight) == 24,
+              "transport_grad_pair_weight must be 24 bytes");
+static_assert(std::is_trivially_copyable<struct transport_grad_pair_weight>::value,
+              "transport_grad_pair_weight must be trivially copyable");
+static_assert(std::is_standard_layout<struct transport_grad_pair_weight>::value,
+              "transport_grad_pair_weight must be standard layout");
+
+/* Per-active row invariants precomputed once per active particle rather than
+ * recomputed for every neighbor j in hydro_accumulate_neighbor. */
+struct hydro_row_precomp {
+    double V_i;
+    double Particle_Size_i;
+    double hinv_i;
+    double hinv3_i;
+    double hinv4_i;
+#if defined(RT_SOLVER_EXPLICIT) && (N_RT_FREQ_BINS > 0) && (!defined(RT_EVOLVE_FLUX) || defined(RT_EVOLVE_INTENSITIES) || !defined(RT_ENHANCED_NUMERICAL_DIFFUSION))
+    double tau_c_i[N_RT_FREQ_BINS];
+#endif
+#if defined(COSMIC_RAY_FLUID) && defined(CRFLUID_EVOLVE_SPECTRUM)
+    double cr_inv_gamma_m1[N_CR_PARTICLE_BINS];
+#endif
+};
+
+/* Stack-only pair reciprocals precomputed once per neighbor pair on the cached
+ * transport sub-step path so CR and RT pair kernels share them without
+ * repeating FP64 divisions. */
+struct transport_pair_reciprocals {
+    double V_i_phys;
+    double V_j_phys;
+    double inv_V_i_phys;
+    double inv_V_j_phys;
+    double inv_dt;
+    double L_min;
+    double inv_L_min;
+    double inv_atime;
+#ifdef COSMIC_RAY_FLUID
+    double cr_inv_vol_j_phys;
+#endif
+};
 
 /* With per-cell transport sub-step levels the rows of the sub-steps' shared list are sorted by how often each cell
    updates: the rows from row_end[c-1] (0 for c = 0) up to row_end[c] update once every 2^c sub-steps, each update
@@ -68,5 +171,103 @@ double hll_correction_fn(double ui, double uj, double wt, double kappa,
     k_hll = (0.2 + k_hll) / (0.2 + k_hll + k_hll * k_hll);
     return -1.0 * k_hll * Face_Area_Norm * v_hll * (ui - uj);
 }
+
+#ifdef HYDRO_PAIR_SUBSTEP_CACHED_GEOM
+struct transport_substep_out {
+#if defined(RT_SOLVER_EXPLICIT)
+#if defined(RT_EVOLVE_ENERGY)
+    MyFloat Dt_Rad_E_gamma[N_RT_FREQ_BINS];
+#endif
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+    Vec3<MyFloat> Dt_Rad_Flux[N_RT_FREQ_BINS];
+#endif
+#if defined(RT_INFRARED)
+    MyFloat Dt_Rad_E_gamma_T_weighted_IR;
+#endif
+#endif
+#ifdef COSMIC_RAY_FLUID
+    MyDouble DtCosmicRayEnergy[N_CR_PARTICLE_BINS];
+#if defined(CRFLUID_EVOLVE_SPECTRUM)
+    MyDouble DtCosmicRay_Number_in_Bin[N_CR_PARTICLE_BINS];
+#endif
+#endif
+#if !defined(RT_SOLVER_EXPLICIT) && !defined(COSMIC_RAY_FLUID)
+    int _unused_pad;
+#endif
+};
+
+#if defined(TRANSPORT_SUBCYCLE) && defined(RT_SOLVER_EXPLICIT) && !defined(COSMIC_RAY_FLUID) && !defined(CBE_INTEGRATOR_RADIATION)
+#define TRANSPORT_SUBSTEP_COMPACT_HBM
+/* Compact device-resident cell snapshot (~312 B/cell vs ~3,336 B/cell for P+CellP)
+ * holding every per-cell field read by hydro_substep_cached_kernel on later sub-steps.
+ * Reuses rt_diffusion_explicit_compute_pair_impl verbatim via template parameters,
+ * eliminating per-substep XNACK host<->GPU paging of full CellP on discrete GPUs. */
+struct transport_substep_cell_compact {
+    MyDouble Mass;
+    MyDouble Density;
+    double dt_phys;
+    Vec3<MyDouble> VelPred;
+#ifdef SHEARING_BOX
+    Vec3<MyDouble> Pos;
+#endif
+#ifdef SINK_WIND_SPAWN
+    MyIDType ID;
+    MyDouble ConditionNumber; /* already sign-flipped when FlagForConstrainedGradients == 0 */
+#endif
+    MyDouble Rad_E_gamma_Pred[N_RT_FREQ_BINS];
+    Vec3<MyDouble> Rad_Flux_Pred[N_RT_FREQ_BINS];
+    MyDouble Rad_Kappa[N_RT_FREQ_BINS];
+#ifdef RT_FLUXLIMITER
+    MyFloat Rad_Flux_Limiter[N_RT_FREQ_BINS];
+#endif
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+    SymmetricTensor2<MyDouble> ET[N_RT_FREQ_BINS];
+#endif
+#ifdef RT_INFRARED
+    MyDouble Radiation_Temperature;
+#endif
+    KOKKOS_INLINE_FUNCTION double flux_limiter(int k_freq) const {
+#ifdef RT_FLUXLIMITER
+        return Rad_Flux_Limiter[k_freq];
+#else
+        (void)k_freq;
+        return 1.0;
+#endif
+    }
+};
+
+#if !defined(KERNEL_CRK_FACES) && !defined(EOS_ELASTIC) && !defined(HYDRO_REGULAR_GRID)
+#define TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
+/* Substep-0-only geometry companion (~96 B/cell) held in device HBM only for the
+ * duration of sub-step 0 and freed immediately afterward. Supplies the exact inputs
+ * needed by compute_finitevol_faces() and inactive-neighbor wakeup detection without
+ * reading full 3.4 KB CellP over XNACK or bloating transport_substep_cell_compact. */
+struct transport_substep_cell_geom {
+    Vec3<MyDouble> Pos;
+    MyDouble KernelRadius;
+    SymmetricTensor2<MyDouble> NV_T;
+    MyDouble ConditionNumber;
+#ifdef GALSF_SUBGRID_WINDS
+    MyFloat DelayTime;
+#endif
+#ifdef HYDRO_MULTIFLUID
+    unsigned char FluidType;
+#endif
+    signed char TimeBin;
+};
+#endif /* !KERNEL_CRK_FACES && !EOS_ELASTIC && !HYDRO_REGULAR_GRID */
+
+#if defined(RADTRANSFER) && defined(RT_INFRARED) && \
+    defined(RT_EVOLVE_FLUX) && defined(RT_COMPGRAD_EDDINGTON_TENSOR) && \
+    !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && \
+    !defined(RT_OPACITY_FROM_EXPLICIT_GRAINS) && !defined(GALSF_ISMDUSTCHEM_MODEL) && \
+    !defined(GALSF_FB_FIRE_RT_LONGRANGE) && !defined(NUCLEAR_NETWORK_NEUTRINOS) && \
+    !defined(RT_FREEFREE) && !defined(CHIMES) && \
+    !defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION) && \
+    !defined(HYDRO_MULTIFLUID_DM) && !defined(COOLING_OPERATOR_SPLIT)
+#define TRANSPORT_SUBSTEP_KICK_COMPACT_HBM
+#endif
+#endif /* TRANSPORT_SUBSTEP_COMPACT_HBM */
+#endif /* HYDRO_PAIR_SUBSTEP_CACHED_GEOM */
 
 #endif /* HYDRO_PAIR_TYPES_H */

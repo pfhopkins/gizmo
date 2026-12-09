@@ -45,9 +45,12 @@ def read_snapshot(path, dim):
         m   = p["Masses"][:]
         ids = p["ParticleIDs"][:]
         vm  = p["VlasovMoments"][:] if "VlasovMoments" in p else None
+        hags = p["AGS-KernelRadius"][:] if "AGS-KernelRadius" in p else None
         t   = float(f["Header"].attrs.get("Time", -1.0))
     order = np.argsort(ids)
     x, vel, m, ids = x[order], vel[order], m[order], ids[order]
+    if hags is not None:
+        hags = hags[order]
     bases = None
     if vm is not None:
         vm = vm[order]
@@ -65,7 +68,8 @@ def read_snapshot(path, dim):
                 bv[:, :, k] = v_rel + vel[:, k][:, None]
         bases = {"m": bm, "v": bv, "nbasis": nbasis, "vm": vm, "nm": nm,
                  "secondmoment": secondmoment}
-    return {"x": x, "vel": vel, "mass": m, "ids": ids, "t": t, "bases": bases}
+    return {"x": x, "vel": vel, "mass": m, "ids": ids, "t": t, "bases": bases,
+            "hags": hags}
 
 
 def tr_T_abs(snap):
@@ -127,6 +131,14 @@ DIM = 1
 NBASIS = 4   # = Config CBE_INTEGRATOR (number of velocity bases per particle)
 V_BANDS = [(+2.0, "+2", "C4"), (+1.0, "+1", "C0"), (0.0, "0", "C7"),
            (-1.0, "-1", "C2"), (-2.0, "-2", "C3")]
+BAND_CENTERS = np.array([vb[0] for vb in V_BANDS])  # nearest-stream assignment centres
+# Per-particle density from the AGS kernel radius, matching GIZMO's own
+# convention (declarations/constants.h, hydro/density_loop.cc):
+#   rho_i = m_i * Nngb / (VOLUME_NORM_COEFF * h_i^NUMDIMS)
+# so the effective cell volume dx_eff = VOLUME_NORM_COEFF*h^NUMDIMS/Nngb tracks
+# the kernel as bases move (NOT a fixed grid spacing).  1D: VOLUME_NORM_COEFF=2.
+AGS_NNGB    = 4.0    # = AGS_DesNumNgb in the params
+VOL_NORM_1D = 2.0    # = VOLUME_NORM_COEFF_FOR_NDIMS for NUMDIMS=1
 TOL = 0.3
 # Under adaptive timesteps momentum and the 2nd moment are integration-advanced:
 # they conserve only to integration order (mass is FP via the explicit per-pair
@@ -146,9 +158,17 @@ def make_ic_for_test():
 
 
 def _make_diagnostic_plot(outputdir, plotdir):
-    """5-band per-stream density profile, IC vs final, symlog y, with
-    analytic-translated IC (rho_b(x - v_b t)) overlaid per band as the
-    collisionless-advection reference.  Self-contained.
+    """Per-stream density profile, IC vs final, symlog y, with the analytic
+    collisionless-advection reference overlaid.  Self-contained.
+
+    One curve per stream velocity (+2,+1,0,-1,-2): each basis is summed into the
+    stream it is MOVING with (nearest velocity centre -- the basis index is not
+    a fixed stream; the matching permutes it).  Density = summed basis mass
+    times the kernel norm Nngb/(VOLUME_NORM_COEFF*h^NUMDIMS) (h = AGS kernel
+    radius; tracks the kernel as bases move).  A stream is genuinely absent (0)
+    only where no basis is moving at that velocity (e.g. +2 outside the slot);
+    those zeros are physical, not dropped mass.  The dashed curve advects each
+    IC stream rigidly by v*t (periodic).
     """
     import matplotlib
     matplotlib.use("Agg")
@@ -163,47 +183,101 @@ def _make_diagnostic_plot(outputdir, plotdir):
     with h5py.File(snaps[0], "r") as f:
         box = float(f["Header"].attrs["BoxSize"])
 
-    def cbe_band_density(snap, v_target):
+    # Per-STREAM density: each basis contributes to the stream it is moving with
+    # (nearest stream-velocity centre -- the basis INDEX is not a fixed stream,
+    # the matching permutes it).  Density = summed basis mass * kernel norm
+    # Nngb/(VOLUME_NORM_COEFF*h^NUMDIMS).  No velocity window/cut (nearest keeps
+    # every basis), no spatial binning, no masking.
+    def stream_density(snap, v_target):
         x = snap["x"][:, 0]
-        order = np.argsort(x)
-        xs = x[order]; N = len(xs)
-        xs_p = np.concatenate([xs - box, xs, xs + box])
-        dxs = 0.5 * (xs_p[N + 1: 2 * N + 1] - xs_p[N - 1: 2 * N - 1])
+        h = snap["hags"]
+        vol = (VOL_NORM_1D * h / AGS_NNGB) if h is not None else (box / len(x)) * np.ones(len(x))
         vx = snap["bases"]["v"][:, :, 0]
-        m_in = (snap["bases"]["m"] * (np.abs(vx - v_target) < TOL)).sum(axis=1)
-        return xs, (m_in[order] / np.maximum(dxs, 1e-30))
+        mb = snap["bases"]["m"]
+        nearest = np.argmin(np.abs(vx[:, :, None] - BAND_CENTERS[None, None, :]), axis=2)
+        ti = int(np.argmin(np.abs(BAND_CENTERS - v_target)))
+        return x, (mb * (nearest == ti)).sum(axis=1) / vol
 
     t_final = sf["t"]
     fig, axs = plt.subplots(1, 2, figsize=(13, 5))
     for ax, snap, label, show_analytic in [
             (axs[0], s0, f"IC (t={s0['t']:.3f})", False),
             (axs[1], sf, f"final (t={t_final:.3f})", True)]:
-        # plot CBE per band
         for v_t, lab, color in V_BANDS:
-            xs, rho = cbe_band_density(snap, v_t)
-            ax.plot(xs, rho, "o-", color=color, ms=2.5, lw=0.9, label=f"v={lab}")
-        # overlay analytic reference (IC translated by v_b*t, periodic wrap)
+            x, rho = stream_density(snap, v_t)
+            o = np.argsort(x)
+            ax.plot(x[o], rho[o], "o-", color=color, ms=2.5, lw=0.9, label=f"v={lab}")
         if show_analytic:
-            xs0, _ = cbe_band_density(s0, V_BANDS[0][0])  # x-axis only
+            # collisionless advection: each stream translates rigidly by v*t
+            x0all, _ = stream_density(s0, V_BANDS[0][0])
             for v_t, lab, color in V_BANDS:
-                _, rho0 = cbe_band_density(s0, v_t)
-                # Forward advection rho(x,t)=rho(x-v*t,0): the IC value at xs0
-                # appears at xs0 + v_t*t (periodic wrap on box).
-                x_shift = (xs0 + v_t * t_final) % box
-                order_ref = np.argsort(x_shift)
-                ax.plot(x_shift[order_ref], rho0[order_ref], "--",
-                        color=color, lw=0.8, alpha=0.6)
+                _, rho0 = stream_density(s0, v_t)
+                xa = (x0all + v_t * t_final) % box
+                o = np.argsort(xa)
+                ax.plot(xa[o], rho0[o], "--", color=color, lw=0.8, alpha=0.6)
         ax.set_xlabel("x"); ax.set_ylabel(r"$\rho_\alpha$")
         ax.set_title(label)
         ax.set_yscale("symlog", linthresh=1e-3)
         ax.legend(fontsize=8, loc="lower left", ncol=5)
         ax.grid(True, alpha=0.3, which="both")
     tag = os.path.basename(outputdir.rstrip("/"))
-    fig.suptitle(f"{TEST_NAME} ({tag}): per-stream density (5 bands), "
-                 f"symlog; right panel dashed = analytic (IC translated by v_b·t)")
+    fig.suptitle(f"{TEST_NAME} ({tag}): per-stream density "
+                 f"(bases summed by nearest velocity; kernel density); symlog; "
+                 f"right panel dashed = analytic (IC advected by v_b·t)")
     fig.tight_layout()
     os.makedirs(plotdir, exist_ok=True)
     out = os.path.join(plotdir, f"{tag}__vs_analytic_symlog.pdf")
+    fig.savefig(out, bbox_inches="tight")
+    plt.close(fig)
+    print(f"  Wrote {out}")
+    return out
+
+
+def _make_phasespace_plot(outputdir, plotdir):
+    """ADDITIONAL diagnostic (NOT a replacement for the per-stream density plot):
+    phase-space (x, v) scatter of EVERY basis of EVERY particle, marker area
+    proportional to basis mass, coloured by nearest stream.  Shows the raw
+    per-basis velocities directly, so a basis velocity drifting between stream
+    centres is visible AS a drift instead of being hidden.
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    snaps = sorted(glob.glob(f"{outputdir}/snapshot_*.hdf5"))
+    if len(snaps) < 2:
+        return None
+    s0 = read_snapshot(snaps[0], DIM)
+    sf = read_snapshot(snaps[-1], DIM)
+
+    fig, axs = plt.subplots(1, 2, figsize=(13, 5))
+    for ax, snap, label in [(axs[0], s0, f"IC (t={s0['t']:.3f})"),
+                            (axs[1], sf, f"final (t={sf['t']:.3f})")]:
+        x = snap["x"][:, 0]
+        vx = snap["bases"]["v"][:, :, 0]
+        mb = snap["bases"]["m"]
+        N, NB = mb.shape
+        xx = np.repeat(x, NB)
+        vv = vx.reshape(-1)
+        mm = mb.reshape(-1)
+        keep = mm > 0                              # populated bases (empty slots have no v)
+        nearest = np.argmin(np.abs(vv[:, None] - BAND_CENTERS[None, :]), axis=1)
+        area = 4.0 + 60.0 * (mm / (mm.max() + 1e-30))
+        for k, (vc, lab, col) in enumerate(V_BANDS):
+            sel = keep & (nearest == k)
+            if sel.any():
+                ax.scatter(xx[sel], vv[sel], s=area[sel], c=col, alpha=0.7,
+                           edgecolors="none", label=f"~{lab}")
+            ax.axhline(vc, ls=":", color=col, lw=0.6, alpha=0.4)
+        ax.set_xlabel("x"); ax.set_ylabel(r"basis velocity $v$")
+        ax.set_title(label); ax.grid(True, alpha=0.3)
+        ax.legend(fontsize=8, loc="upper right", ncol=5, title="nearest stream")
+    tag = os.path.basename(outputdir.rstrip("/"))
+    fig.suptitle(f"{TEST_NAME} ({tag}): phase-space (x, v) of ALL bases "
+                 f"(marker area ~ basis mass; colour = nearest stream)")
+    fig.tight_layout()
+    os.makedirs(plotdir, exist_ok=True)
+    out = os.path.join(plotdir, f"{tag}__phasespace.pdf")
     fig.savefig(out, bbox_inches="tight")
     plt.close(fig)
     print(f"  Wrote {out}")
@@ -243,3 +317,4 @@ def test_cbe_free_slot_1d(num_mpi_ranks, num_omp_threads):
         print(f"  band v={lab:>3s}: M0={total_band_mass(snap0, v):.4e}  "
               f"Mf={total_band_mass(snapf, v):.4e}")
     _make_diagnostic_plot(outputdir, plotdir=outputdir)
+    _make_phasespace_plot(outputdir, plotdir=outputdir)

@@ -11,6 +11,7 @@
 #include "../core/proto.h"
 #include "gpu_gravtree.h"
 #include "gpu_gravity_tree.h"   /* gpu_gravity_tree_mark_born_current */
+#include "let_data.h"           /* let_patch_shortfalls */
 #include "../mesh/gpu_neighbor_list.h"   /* the touched set's lifecycle counters, reported below */
 #include "../system/gpu_particles_arena.h"
 #include "../core/timestep_functions.h"   /* Hermite pass state, refreshed below */
@@ -417,6 +418,8 @@ void gravity_tree(void)
      * falling behind the particles, and rebuilding again would not address it. */
     const int gravity_let_repair_max = 1;
     int gravity_let_repair_attempts = 0;
+    const int gravity_let_patch_max = 6;
+    int gravity_let_patch_attempts = 0;
     /* Each committed walk adds to its target's GravWork and may lower its MinGravWorkBin
      * (gravity_record_walk_work). Keep the values this call started from, so an import repair that
      * redoes the walks puts both back instead of also counting the abandoned pass. Sized by the active
@@ -437,7 +440,7 @@ gravity_walk_attempt:
     for(Ewald_iter = 0; Ewald_iter <= ewald_max; Ewald_iter++)
     {
         NextParticle = 0;	/* begin with this index */
-        memset(ProcessedFlag, 0, All.MaxPart * sizeof(unsigned char));
+        for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {ProcessedFlag[ActiveParticleList[ii]] = 0;}
         BufferCollisionFlag = 0; /* set to zero before operations begin */
 
         /* Speculative GPU pre-pass: walks the local tree on GPU for each
@@ -553,6 +556,30 @@ gravity_walk_attempt:
              * repair would cost a full tree and exchange and then stop here anyway.  Say so at the
              * first pass instead of at the second. */
             int all_unrepairable = (total[2] >= total[0]);
+            /* Fast path: patch only the missing foreign subtrees in place from their owning ranks
+             * before falling back to a global full-drift + full-tree rebuild. Skip patching whenever
+             * any rank encountered an unshippable subtree (total[2] > 0), which patching cannot fix. */
+            if(total[2] == 0 && gravity_let_repair_attempts == 0 && gravity_let_patch_attempts < gravity_let_patch_max)
+            {
+                const double t_patch_start = my_second();
+                const double child0_patch = CPU_ChildCharged;
+                long long patched_nodes = 0, patched_roots = 0;
+                if(let_patch_shortfalls(&patched_nodes, &patched_roots))
+                {
+                    gravity_let_patch_attempts++;
+                    if(ThisTask == 0)
+                    {
+                        printf("LET targeted patch (%d/%d): patched %lld truncated node(s) (%lld encounter(s)) across %lld of %d ranks in place (+%lld imported nodes).\n",
+                               gravity_let_patch_attempts, gravity_let_patch_max, patched_roots, total[0], total[1], NTask, patched_nodes);
+                        fflush(stdout);
+                    }
+                    gravity_clear_incomplete_import();
+                    Costtotal = 0; Ewaldcount = 0; N_nodesinlist = 0;
+                    for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {P[ActiveParticleList[ii]].GravWork = grav_work_at_call_start[ii]; P[ActiveParticleList[ii]].MinGravWorkBin = grav_work_bin_at_call_start[ii];}
+                    cpu_charge_child(CPU_TREEBUILD, cpu_minus_children(timediff(t_patch_start, my_second()), child0_patch));
+                    goto gravity_walk_attempt;
+                }
+            }
             int repairing = (gravity_let_repair_attempts < gravity_let_repair_max) && !all_unrepairable;
             /* One line for the whole repair, not one per rank: the decision is collective and every
              * rank that saw a shortfall would otherwise say the same thing about it.  Pick the
@@ -911,7 +938,7 @@ gravity_walk_attempt:
        fewest targets -- exactly the ones that take a different schedule from rank 0.  Without this
        an arm cannot tell whether the cooperative path ran at all, and a null result would be
        unreadable rather than negative. */
-    constexpr int mode_slots     = 4;   /* flat, packet, cooperative, flat walk that could not run as teams */
+    constexpr int mode_slots     = 5;   /* flat, packet, cooperative, flat walk that could not run as teams, flat->coop stragglers */
     constexpr int report_slots   = GRAV_PACKET_FAIL_REASON_SLOTS + recorder_slots + mode_slots;
     /* the integer report: packet counts, then the export and node-list counts (summed) and the tree's node count (maximum) */
     constexpr int slot_exported = report_slots, slot_nodesinlist = report_slots + 1, slot_numnodes = report_slots + 2;
@@ -930,6 +957,7 @@ gravity_walk_attempt:
         else if(ps_local.mode == GRAV_PACKET_MODE_PACKET)      {packet_fail[mode_base + 1] = 1;}
         else if(ps_local.mode == GRAV_PACKET_MODE_COOPERATIVE) {packet_fail[mode_base + 2] = 1;}
         if(ps_local.mode == GRAV_PACKET_MODE_FLAT && ps_local.team == 0 && ps_local.team_max >= 0) {packet_fail[mode_base + 3] = 1;}
+        packet_fail[mode_base + 4] = (long long) ps_local.stragglers;
     }
     packet_fail[slot_exported] = 0;   /* no export round-trip remains to count */
     packet_fail[slot_nodesinlist] = N_nodesinlist;
@@ -964,11 +992,12 @@ gravity_walk_attempt:
             const char *ps_mode = (ps.mode == GRAV_PACKET_MODE_COOPERATIVE) ? "cooperative"
                                 : (ps.mode == GRAV_PACKET_MODE_PACKET)      ? "packet"
                                 : (ps.mode == GRAV_PACKET_MODE_FLAT)        ? "flat" : "none";
-            fprintf(FdTimings, "packet-modes: ranks flat=%lld packet=%lld cooperative=%lld flat-not-teams=%lld\n",
+            fprintf(FdTimings, "packet-modes: ranks flat=%lld packet=%lld cooperative=%lld flat-not-teams=%lld stragglers=%lld\n",
                     packet_fail_sum[GRAV_PACKET_FAIL_REASON_SLOTS + recorder_slots + 0],
                     packet_fail_sum[GRAV_PACKET_FAIL_REASON_SLOTS + recorder_slots + 1],
                     packet_fail_sum[GRAV_PACKET_FAIL_REASON_SLOTS + recorder_slots + 2],
-                    packet_fail_sum[GRAV_PACKET_FAIL_REASON_SLOTS + recorder_slots + 3]);
+                    packet_fail_sum[GRAV_PACKET_FAIL_REASON_SLOTS + recorder_slots + 3],
+                    packet_fail_sum[GRAV_PACKET_FAIL_REASON_SLOTS + recorder_slots + 4]);
             fprintf(FdTimings, "packet: mode=%s Q=%d T=%d Tmax=%d Qdev=%d walkers=%d F=%d C=%d k=%d row=%d/%d scratch=%lld\n",
                     ps_mode, TREE_QUERY_PACKET_SIZE, ps.team, ps.team_max, ps.q_dev, ps.n_walkers, ps.frontier, ps.chunk,
                     ps.steps_per_round, ps.row_requested, ps.row_effective, ps.scratch_bytes);

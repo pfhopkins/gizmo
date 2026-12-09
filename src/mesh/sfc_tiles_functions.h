@@ -81,24 +81,22 @@ int tile_member_accepted(const double *rows, const double pos_i[3], double h_i, 
     const double *row = &rows[(size_t)slot * SIDX_ROW_WIDTH];
     int accept;
     if(frame.exact) {
-        double dx_raw = pos_i[0] - row[0];
-        double dy_raw = pos_i[1] - row[1];
-        double dz_raw = pos_i[2] - row[2];
-        double adx = NGB_PERIODIC_BOX_LONG_X(dx_raw, dy_raw, dz_raw, 1);
-        double ady = NGB_PERIODIC_BOX_LONG_Y(dx_raw, dy_raw, dz_raw, 1);
-        double adz = NGB_PERIODIC_BOX_LONG_Z(dx_raw, dy_raw, dz_raw, 1);
+        const double h_max = (search_mode == NGB_SEARCH_ONEWAY)
+                           ? h_i
+                           : ((h_i > row[3] * j_radius_scale) ? h_i : (row[3] * j_radius_scale));
+        const double pair_search_r2 = (search_mode == NGB_SEARCH_ONEWAY) ? h2_i : (h_max * h_max);
 
-        double pair_search_r2;
-        if(search_mode == NGB_SEARCH_ONEWAY) {
-            pair_search_r2 = h2_i;
-        } else {
-            double h_j = row[3] * j_radius_scale;
-            double h_max = (h_i > h_j) ? h_i : h_j;
-            pair_search_r2 = h_max * h_max;
-        }
+        const double dx_raw = pos_i[0] - row[0];
+        const double dy_raw = pos_i[1] - row[1];
+        const double dz_raw = pos_i[2] - row[2];
+        const double adx = NGB_PERIODIC_BOX_LONG_X(dx_raw, dy_raw, dz_raw, 1);
+        if(adx >= h_max) return -1;
+        const double ady = NGB_PERIODIC_BOX_LONG_Y(dx_raw, dy_raw, dz_raw, 1);
+        if(ady >= h_max) return -1;
+        const double adz = NGB_PERIODIC_BOX_LONG_Z(dx_raw, dy_raw, dz_raw, 1);
+        if(adz >= h_max) return -1;
 
-        if(adx > h_i && (search_mode == NGB_SEARCH_ONEWAY || adx * adx > pair_search_r2)) return -1;
-        double r2 = adx * adx + ady * ady + adz * adz;
+        const double r2 = adx * adx + ady * ady + adz * adz;
         accept = (r2 < pair_search_r2);
     } else {
         double reach = h_i;

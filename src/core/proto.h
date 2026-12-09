@@ -665,6 +665,7 @@ enum {
   GIZMO_KOKBUCKET_NGL,                  /* label prefix ngl_ (remaining neighbour-list memory: build/refresh scratch) */
   GIZMO_KOKBUCKET_MG_GRAPH,             /* label prefix mg_graph_  (MG div(B) face graph, its per-row values and build scratch) */
   GIZMO_KOKBUCKET_MG_INSERT,            /* label prefix mg_insert_ (MG solver insertion arrays, freed once HYPRE has assembled) */
+  GIZMO_KOKBUCKET_DEVICE_CACHE,         /* label gpu_device_cache (reusable device blocks of a call's lifetime, in use or kept) */
   GIZMO_KOKBUCKET_UNCLASSIFIED,
   GIZMO_KOKBUCKET_COUNT
 };
@@ -694,8 +695,13 @@ extern "C" void *gizmo_gpu_alloc_host(size_t nbytes, const char *label);     /* 
 extern "C" void *gizmo_gpu_alloc_pinned_host(size_t nbytes, const char *label);   /* page-locked host memory: device copies and MPI run at full speed from it */
 extern "C" void  gizmo_gpu_free_pinned_host(void *ptr);                            /* releases gizmo_gpu_alloc_pinned_host memory */
 extern "C" void  gizmo_gpu_free_device(void *ptr);                                              /* releases gizmo_gpu_alloc_device memory */
+extern "C" void  gizmo_gpu_free_device_unfenced(void *ptr);                                     /* same when caller just executed Kokkos::fence() */
+extern "C" void  gizmo_gpu_fence_device(void);                                                  /* unconditional device-wide Kokkos::fence() for host TUs */
 extern "C" void  gizmo_gpu_copy_to_device(void *dst_device, const void *src_host, size_t nbytes); /* blocking bulk copies between */
 extern "C" void  gizmo_gpu_copy_to_device_staged(void *dst_device, const void *src_host, size_t nbytes); /* the same, for a large pageable source: through a small persistent page-locked buffer */
+extern "C" void  gizmo_gpu_device_cache_drain(void);     /* returns the device blocks kept for reuse */
+extern "C" void  gizmo_gpu_device_cache_release(void);   /* the same at teardown, and later releases pass through */
+extern "C" size_t gizmo_gpu_device_cache_bytes(void);    /* bytes kept for reuse (free on demand) */
 extern "C" void  gizmo_gpu_copy_staging_release(void);   /* releases that buffer (teardown) */
 extern "C" void  gizmo_gpu_copy_to_host(void *dst_host, const void *src_device, size_t nbytes);   /* host and device-only memory (waits for all device work first) */
 /* 1 when the particle storage is CUDA managed memory, which MPI must not receive into directly: such receives go
@@ -761,11 +767,17 @@ void drift_particle(int i, integertime time1);
    entries leftward and preserves their order. */
 int drift_particles_batch(const int *idx, int n_idx, integertime time1,
                           int *out_drifted = NULL, int *out_n_drifted = NULL);
+void gpu_drift_workspace_release(void);
+void gpu_force_update_release(void);
+void domain_sumcost_release(void);
+void hydro_substep_host_cache_release(void);
+void nlr_mode_a_staging_release(void);
+void hydro_force_device_ctx_pool_release(void);
 void put_symbol(double t0, double t1, char c);
 void write_cpu_log(void);
 int get_timestep_bin(integertime ti_step);
 void find_particles_and_save_them(int num);
-void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurrent, int mode);
+void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurrent, int mode, bool regular_closing_kick = false);
 void x86_fix(void) ;
 
 void *mymalloc_fullinfo(const char *varname, size_t n, const char *func, const char *file, int linenr);
@@ -800,7 +812,7 @@ double Get_CosmicRayGradientLength(int i, int k_CRegy, struct particle_data *pp,
 GIZMO_GPU_FUNCTION double CosmicRay_Update_DriftKick(int i, double dt_entr, int mode, struct particle_data *pp, struct gas_cell_data *cell);
 GIZMO_GPU_FUNCTION double CR_energy_spectrum_injection_fraction(int k_CRegy, int source_type, double shock_vel, int return_index_in_bin, int target, struct particle_data *pp, struct gas_cell_data *cell);
 GIZMO_GPU_FUNCTION double return_cosmic_ray_anisotropic_closure_function_threechi(int target, int k_CRegy, struct gas_cell_data *cell);
-GIZMO_GPU_FUNCTION void inject_cosmic_rays(double CR_energy_to_inject, double injection_velocity, int source_type, int target, double *dir, struct particle_data *pp, struct gas_cell_data *cell, int mode);
+GIZMO_GPU_FUNCTION void inject_cosmic_rays(double CR_energy_to_inject, double injection_velocity, int source_type, int target, double *dir, struct particle_data *pp, struct gas_cell_data *cell, int mode, bool inject_net_flux=true);
 GIZMO_GPU_FUNCTION double evaluate_cr_transport_reductionfactor(int target, int k_CRegy, int mode, struct gas_cell_data *cell);
 double Get_AlfvenMachNumber_Local(int i, double vA_idealMHD_codeunits, int use_shear_corrected_vturb_flag, struct gas_cell_data *cell);
 double diffusion_coefficient_constant(int target, int k_CRegy, struct gas_cell_data *cell);
@@ -886,7 +898,9 @@ void sink_accretion(void);
 #ifdef SINK_WIND_SPAWN
 void get_random_orthonormal_basis(int i, uint64_t site_salt, uint64_t event, Vec3<double>& nx, Vec3<double>& ny, Vec3<double>& nz);
 void get_wind_spawn_direction(int i, int num_spawned_this_call, int mode, Vec3<double>& ny, Vec3<double>& nz, Vec3<double>& veldir, Vec3<double>& dpdir);
-double get_spawned_cell_launch_speed(int i, struct particle_data *pp);
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+bool fire_sn_spawn_ready(int i);
+#endif
 #ifdef MAGNETIC
 void get_wind_spawn_magnetic_field(int j, int mode, Vec3<double>& ny, Vec3<double>& nz, Vec3<double>& dpdir, double d_r);
 #endif
@@ -990,6 +1004,7 @@ void ghost_exchange_cleanup(void);
  * do not infer liveness from ghost_get_num_ghosts()==0, which also holds for a live
  * zero-ghost pool. */
 int ghost_pool_is_live(void);
+const int *ghost_get_send_home_idx(int *count_out);
 /* Local particles may be added, removed or reordered only while no ghost pool is live: imported ghosts
  * occupy the slots just past the local particles.  Every function that changes the local layout calls
  * this first and returns at once when it returns 1, having requested a controlled stop that names `who`.
@@ -1034,6 +1049,13 @@ struct ghost_compact_record {
     void (*unpack)(int index, const char *src);
 };
 int ghost_refresh_values_compact(const struct ghost_compact_record *rec);
+typedef int (*ghost_slot_predicate_fn)(int slot, const void *ctx);
+/* Filtered compact refresh: exchanges only slots where pred(slot, ctx) != 0.
+   Caller MUST guarantee pred evaluates identically on sender's home slot and
+   receiver's ghost slot (e.g., from previously synchronized per-slot metadata)
+   so both sides compute matching per-peer counts with zero extra collectives. */
+int ghost_refresh_values_compact_filtered(const struct ghost_compact_record *rec,
+                                          ghost_slot_predicate_fn pred, const void *ctx);
 /* Set the live ghost pool aside (NumPart back to local, provenance held privately), restore it
  * (same slot layout, new provenance epoch, values to be refreshed by the caller), or drop it.
  * Restore is local and returns 0 when the layout it needs is not there; callers decide
@@ -1132,6 +1154,7 @@ void mechanical_fb_calculate_eventrates_Rprocess(int i, double dt);
 void mechanical_fb_calculate_eventrates_Agetracers(int i, double dt);
 void particle2in_addFB_SNe(struct addFB_evaluate_data_in_ *in, int i);
 int SNe_are_type_Ia(double t_gyr);
+double SNe_core_collapse_max_age_Gyr();
 double SNe_energy_per_event(int i, int SNeIaFlag);
 void particle2in_addFB_winds(struct addFB_evaluate_data_in_ *in, int i);
 void particle2in_addFB_Rprocess(struct addFB_evaluate_data_in_ *in, int i);
@@ -1377,6 +1400,8 @@ void gravity_tree(void);
 void refresh_old_acceleration_for_tree_opening(void);
 void gravity_note_incomplete_import(int node, unsigned long long id, int ptype, double len, double mass);
 void gravity_note_incomplete_import_count(long long n);
+void gravity_note_incomplete_import_nodes(const int *nodes, int n, int overflow);
+int gravity_get_incomplete_import_nodes(int *out, int cap, int *overflow_out);
 long long gravity_incomplete_import_count(void);
 void gravity_note_unshippable_import(long long n);
 long long gravity_unshippable_import_count(void);
@@ -1573,6 +1598,7 @@ GIZMO_GPU_FUNCTION int rt_get_lum_band_agn(int i, int mode, double *lum, struct 
 GIZMO_GPU_FUNCTION int rt_get_lum_band_singlestar(int i, int mode, double *lum, struct particle_data *pp, struct gas_cell_data *cell);
 void rt_define_effective_frequencies_in_bands(void);
 GIZMO_GPU_FUNCTION double rt_kappa(int j, int k_freq, struct particle_data *pp, struct gas_cell_data *cell);
+GIZMO_GPU_FUNCTION void rt_update_kappas_for_cell(int i, int update_gas_and_ir_bands, struct particle_data *pp, struct gas_cell_data *cell);
 GIZMO_GPU_FUNCTION int check_if_absorbed_photons_can_be_reemitted_into_same_band(int kfreq);
 GIZMO_GPU_FUNCTION double rt_absorb_frac_albedo(int j, int k_freq, struct particle_data *pp, struct gas_cell_data *cell);
 GIZMO_GPU_FUNCTION double rt_absorption_rate(int i, int k_freq, struct particle_data *pp, struct gas_cell_data *cell);
@@ -1584,6 +1610,15 @@ GIZMO_GPU_FUNCTION inline double rt_diffusion_coefficient(int i, int k_freq, str
 GIZMO_GPU_FUNCTION void rt_eddington_update_calculation(int j, struct particle_data *pp, struct gas_cell_data *cell);
 #ifdef RADTRANSFER
 GIZMO_GPU_FUNCTION void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *pp, struct gas_cell_data *cell);
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+void cbe_rad_packet_ambient_gather(void);
+void cbe_rad_packet_material_update_and_return(void);
+void cbe_rad_packet_scratch_free(void);
+void cbe_rad_source_packet_normalize(void);
+#endif
+#ifdef RT_INFRARED
+GIZMO_GPU_FUNCTION double rt_update_driftkick_and_ir_kappa(int i, double dt_entr, struct particle_data *pp, struct gas_cell_data *cell);
+#endif
 #endif
 #endif
 #ifdef RT_SOURCE_INJECTION
@@ -1636,6 +1671,8 @@ void pmtidaltensor_periodic_diff(void);
 int pmtidaltensor_nonperiodic_diff(int grnr);
 void pmtidaltensor_periodic_fourier(int component);
 int pmtidaltensor_nonperiodic_fourier(int component, int grnr);
+void pmforce_periodic_with_tidal(void);
+int pmforce_nonperiodic_with_tidal(int grnr);
 #endif
 #endif
 
@@ -1698,6 +1735,9 @@ void special_rt_feedback_injection(void);
 
 #ifdef CBE_INTEGRATOR
 void do_cbe_initialization(void);
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+void cbe_on_gas_cell_destroy(int i);
+#endif
 void do_cbe_predict_drift(int i, double dt_drift, double dt_gravkick, double dt_gravkick_pm);
 void cbe_particle_moment_accel(int i, double a_out[3]); /* strongest-basis dv/dt for the accel timestep */
 void cbe_collision_parent_routine(void); /* operator-split intra-cell CBE collision operators (no-op unless CBE_INTEGRATOR_COLLISIONS + cross-section>0) */
@@ -1722,6 +1762,9 @@ void cbe_step_diagnostics_observe_recon(long long rho_clamp_count,
                                          long long S_clamp_count);
 void cbe_step_diagnostics_observe_repair(double dP, double dT);
 void cbe_step_diagnostics_observe_pairing_free_slot(long long count);
+#if defined(CBE_INTEGRATOR_HEATFLUX)
+void cbe_step_diagnostics_observe_qclamp(long long n, long long frozen, double mass, double max_shat, double dQ);
+#endif
 #if defined(CBE_INTEGRATOR_WITHGRADIENTS)
 void cbe_step_diagnostics_observe_grad_nonfinite(long long count);
 #endif
@@ -1770,3 +1813,16 @@ void gizmo_kokkos_finalize(void);
 void gizmo_kokkos_fence(void);   /* best-effort device drain for normal (non-fatal) sync points */
 int  gizmo_gpu_device_memory(size_t *free_bytes, size_t *total_bytes);   /* advisory free/total device memory; 0 = unknown */
 void gizmo_gpu_sync_all(void);
+#ifdef SUBFIND_HBT /* structure/hbt/hbt_subfind.cc: where SUBFIND_HBT enters begrun, init, run, read_ic and fof */
+void hbt_check_parameters(void);
+void hbt_restart_parameters(double time_between_catalogues);
+void hbt_index_drop_later_than(double now);
+void hbt_index_start(void);
+void hbt_snapshot_softening(int stage);
+void hbt_run_cadence(void);
+void hbt_fof_check_keys(void);
+void hbt_fof_members_begin(void);
+void hbt_fof_member(int p, long long grnr);
+void hbt_fof_subfind(int num, void *groups, int ngroups);
+int hbt_next_catalogue_only_number(double scheduled);
+#endif

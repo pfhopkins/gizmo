@@ -65,7 +65,7 @@
 
 #include "../declarations/allvars.h"
 
-#if defined(CBE_INTEGRATOR_WITHGRADIENTS)
+#if defined(CBE_INTEGRATOR_WITHGRADIENTS) && (defined(CBE_INTEGRATOR_OWN_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH))
 
 #include "../mesh/neighbor_loop_runner.h"
 #include "../mesh/mode_b_local_walker.h"
@@ -80,6 +80,12 @@ int AGSForce_isactive(int i);   /* forward decl; defined in gravity/ags_force_lo
 /* Toplevel — defined in sidm/cbe_integrator_gradients.cc; also declared
  * (guarded) in core/proto.h. */
 void CBEGrad_gradient_calc(void);
+
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+#include "../radiation/cbe_rad_packet_loop.h"
+#endif
+
+#ifdef CBE_INTEGRATOR_OWN_MESH
 
 /* ============================================================================
  * Spec types.
@@ -333,71 +339,6 @@ static void cbe_grad_lsq_pair_kernel_body(const CBEGradActiveState& active,
  * Caller takes min across (j, m); the limiter body is COMPONENT-SEPARATED:
  * one phi per slot per basis, NOT a single row-scalar.
  * ---------------------------------------------------------------------------- */
-KOKKOS_INLINE_FUNCTION
-static double cbe_bj_phi_pair_scaled(double dQ, double predicted, double scale,
-                                     double oppsign_tol = 0.0)
-{
-    if(!isfinite(dQ) || !isfinite(predicted) || !isfinite(scale)) return 0.0;
-    const double tol = fabs(scale) * 1e-14 + MIN_REAL_NUMBER;
-    /* Quiet-slot: predicted is below scale-relative roundoff → no constraint. */
-    if(fabs(predicted) <= tol) return 1.0;
-    /* Real-signal predicted but neighbor doesn't differ at this scale → overshoot → 0. */
-    if(fabs(dQ) <= tol) return 0.0;
-    const double ratio = dQ / predicted;
-    if(!isfinite(ratio)) return 0.0;
-    if(ratio < 0.0) {
-        /* Finite opposite-sign tolerance — a sign flip whose reconstructed jump
-         * |predicted| is small vs the local scale is safe to ignore (velocity:
-         * modest overshoot is physical). oppsign_tol=0 → hard clamp; ρ/S callers
-         * pass 0 so are unchanged, the v caller passes CBE_VOPPSIGN. */
-        if(oppsign_tol > 0.0 && fabs(predicted) < oppsign_tol * fabs(scale)) return 1.0;
-        return 0.0;
-    }
-    if(ratio > 1.0) return 1.0;
-    return ratio;
-}
-
-
-/* ----------------------------------------------------------------------------
- * S-block PSD trial-φ predicate and bisection (3D stress block). The
- * primitive-gradient limiter applies a single φ_S to the entire stress
- * block to preserve PSD as a tensor (mixing per-slot φ on off-diagonals
- * would move S_face off the PSD cone). 1D NMOMENTS=3 (scalar S_xx) gets
- * a closed-form positivity bound in the pair body without these helpers.
- * ---------------------------------------------------------------------------- */
-KOKKOS_INLINE_FUNCTION
-static bool cbe_S_psd_at_phi(const double S_i[3][3],
-                              const double S_delta[3][3],
-                              double phi)
-{
-    double S_face[3][3];
-    for(int a = 0; a < 3; a++)
-        for(int b = 0; b < 3; b++)
-            S_face[a][b] = S_i[a][b] + phi * S_delta[a][b];
-    return cbe_symNxN_active_principal_minors_nonneg(S_face, /*eps_tol=*/ 0.0);
-}
-
-KOKKOS_INLINE_FUNCTION
-static double cbe_S_psd_phi_bisect(const double S_i[3][3],
-                                    const double S_delta[3][3],
-                                    double phi_upper)
-{
-    if(!(phi_upper > 0)) return 0;
-    if(!cbe_S_psd_at_phi(S_i, S_delta, 0.0)) return 0;
-    if(cbe_S_psd_at_phi(S_i, S_delta, phi_upper)) return phi_upper;
-    double lo = 0;
-    double hi = phi_upper;
-    for(int it = 0; it < 60; it++) {
-        const double scale = DMAX(fabs(lo), fabs(hi));
-        if((hi - lo) <= 1e-14 + 1e-14 * scale) break;
-        const double mid = 0.5 * (lo + hi);
-        if(cbe_S_psd_at_phi(S_i, S_delta, mid)) lo = mid;
-        else                                    hi = mid;
-    }
-    return lo;
-}
-
-
 /* Pass-1 pair body — pairwise BJ-style conservative limiter. Reads
  * active.local.Gradients_CBE_basis_moments (by-value snapshot from
  * load_active — Mode-B-safe, NOT a peer-rank dereference). */
@@ -589,8 +530,8 @@ static void cbe_grad_bj_pair_kernel_body(const CBEGradActiveState& active,
 #if defined(CBE_INTEGRATOR_SECONDMOMENT)
         /* ----- S block (stress slots): per-slot BJ + tensor PSD ----- */
         {
-            const int s_start = 1 + NUMDIMS;
-            const int s_end   = CBE_INTEGRATOR_NMOMENTS;
+            const int s_start = CBE_STRESS_BEGIN;
+            const int s_end   = CBE_STRESS_END;   /* == q_start; excludes heat-flux slots (never NMOMENTS) */
 
             /* Per-slot BJ over stress block — find tightest (block-min) BJ φ. */
             double phi_S_BJ_block = 1.0;
@@ -610,7 +551,7 @@ static void cbe_grad_bj_pair_kernel_body(const CBEGradActiveState& active,
              * (3D) requires bisection (off-diagonal coupling makes PSD a
              * non-linear condition in φ). */
             double phi_S;
-            if(CBE_INTEGRATOR_NMOMENTS == 3) {
+            if(NUMDIMS == 1) {
                 /* 1D: scalar S_xx ≥ 0. Linear in φ → closed form. */
                 const double S_xx_i  = prim_i[m][s_start];
                 const double S_delta = g_row[s_start];
@@ -653,6 +594,33 @@ static void cbe_grad_bj_pair_kernel_body(const CBEGradActiveState& active,
             }
         }
 #endif  /* CBE_INTEGRATOR_SECONDMOMENT */
+
+#if defined(CBE_INTEGRATOR_HEATFLUX)
+        /* ----- q block (heat-flux slots): per-slot BJ, oppsign eps=0 ----- */
+        {
+            /* Dimensionless-skew scale floor sigma^3 = (trS/D)^{3/2} (the q~
+             * primitive scales as velocity^3) so near-symmetric rows (q~ ~ 0)
+             * are not limited by LSQ roundoff. q~ carries no positivity/PSD
+             * role, so each slot gets an independent BJ with hard opposite-sign
+             * clamp (eps=0; unlike v it does NOT get the CBE_VOPPSIGN tolerance).
+             * trS read from the primitive stress slots (central S). */
+            const double trS_i = cbe_basis_T_trace_active(prim_i[m], 1.0);
+            const double trS_j = cbe_basis_T_trace_active(prim_j[n], 1.0);
+            const double sD    = DMAX(DMAX(trS_i, trS_j), 0.0) / (double)NUMDIMS;
+            const double sig3  = sD * sqrt(sD);
+            double phi_q=1.0;
+            for(int kk = 0; kk < NUMDIMS; kk++) {
+                const int qs = cbe_q_idx(kk);
+                const double scale_q =
+                    DMAX(DMAX(fabs(prim_i[m][qs]), fabs(prim_j[n][qs])), sig3);
+                const double dprim = prim_j[n][qs] - prim_i[m][qs];
+                double phi_k = cbe_bj_phi_pair_scaled(dprim, g_row[qs], scale_q, 0.0);
+                if(phi_k < phi_q)phi_q=phi_k;
+            }
+            if(phi_q<0)phi_q=0;if(phi_q>1)phi_q=1;
+            for(int kk=0;kk<NUMDIMS;kk++){const int qs=cbe_q_idx(kk);if(phi_q<accum.phi[m][qs])accum.phi[m][qs]=phi_q;}
+        }
+#endif  /* CBE_INTEGRATOR_HEATFLUX */
     }
     (void)j;
 }
@@ -847,8 +815,64 @@ struct CBEGradSpec {
     }
 };
 
-/* Toplevel runner instantiation. Non-iterative form — paralleling DMGrad. */
-extern template void run_neighbor_loop<CBEGradSpec>(const neighbor_loop_args&);
+#endif /* CBE_INTEGRATOR_OWN_MESH */
 
-#endif /* CBE_INTEGRATOR_WITHGRADIENTS */
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+/* Packet gradients use an ephemeral sidecar, never P[]. */
+struct CBERadGradSpec {
+    static constexpr const char *loop_name="cbe_rad_gradients";
+    static constexpr bool writeback_writes_only_own_particle=true;
+    static constexpr ModeBEvalOMP modeb_eval_omp=ModeBEvalOMP::BitwiseReadonly;
+    static constexpr int search_mode=MODE_B_SEARCH_SYMMETRIC;
+    static constexpr unsigned int neighbor_type_mask=CBE_INTEGRATOR_RADIATION_PARTICLETYPES;
+    static constexpr mode_b_radius_policy_t radius_policy=MODE_B_RADIUS_NONGAS_AGS;
+    static constexpr WritePattern write_pattern=WritePattern::ActiveReduceOnly;
+    static constexpr SidxCacheKind sidx_cache_kind=SidxCacheKind::None;
+    static constexpr bool uses_ghost_writeback=false,uses_ghost_write_detector=false;
+    struct CallScalars {NlrCommonScalars common;int pass;};
+    struct ActiveData {Vec3<double> pos;double h_search,h,V;int index;double row[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];float grad[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9][3];
+#ifdef RT_INFRARED
+        double s[CBE_INTEGRATOR_NBASIS];float grad_s[CBE_INTEGRATOR_NBASIS][3];
+#endif
+    };
+    struct AccumData {double M[3][3],B[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9][3],phi[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS];
+#ifdef RT_INFRARED
+        double Bs[CBE_INTEGRATOR_NBASIS][3];
+#endif
+    };
+    struct NeighborData {particle_data *P;int j;};
+    struct DeviceContext:NeighborLoopDeviceContextBase {CbeRadPacketScratch *scratch;};
+    struct Aux {int pass;CbeRadPacketScratch *scratch;};
+    using ScatterData=NoScatter;using IdentityFields=NoIdentity;using IterControl=NotIterative;
+    static bool is_active(int i);static double search_radius(const neighbor_loop_args&,int,int i);static CallScalars populate_call_scalars(const neighbor_loop_args&);
+    static void populate_device_context(const neighbor_loop_args&,DeviceContext&);static void apply_active_writeback(const neighbor_loop_args&,int,int,const AccumData&);
+    KOKKOS_INLINE_FUNCTION static void zero_accum(AccumData&o){for(size_t b=0;b<sizeof(o);b++)((char*)&o)[b]=0;for(int f=0;f<N_RT_FREQ_BINS;f++)for(int m=0;m<CBE_INTEGRATOR_NBASIS;m++)o.phi[f][m]=1;}
+    KOKKOS_INLINE_FUNCTION static ActiveData load_active(const DeviceContext&c,int,int i,double hs,const CallScalars&){ActiveData a{};a.pos=c.P[i].Pos;a.h_search=hs;a.h=c.P[i].AGS_KernelRadius;a.V=get_particle_volume_ags_P(i,c.P);a.index=i;for(int f=0;f<N_RT_FREQ_BINS;f++)for(int m=0;m<CBE_INTEGRATOR_NBASIS;m++)for(int k=0;k<9;k++){a.row[f][m][k]=c.P[i].CBE_Rad_moments_pred[f][m][k];for(int d=0;d<3;d++)a.grad[f][m][k][d]=c.scratch[i].grad[f][m][k][d];}
+#ifdef RT_INFRARED
+        for(int m=0;m<CBE_INTEGRATOR_NBASIS;m++){a.s[m]=c.P[i].CBE_Rad_IR_S_pred[m];for(int d=0;d<3;d++)a.grad_s[m][d]=c.scratch[i].grad_s[m][d];}
+#endif
+        return a;}
+    KOKKOS_INLINE_FUNCTION static NeighborData load_neighbor(const DeviceContext&c,int j,const IdentitySidecar&,const ActiveData&){return {c.P,j};}
+    KOKKOS_INLINE_FUNCTION static void pair_kernel(const ActiveData&a,const NeighborData&n,AccumData&o,NoScatter&,const CallScalars&cs){const int j=n.j;const volatile int is_rad=CBE_INTEGRATOR_RAD_DOES_TYPE(n.P[j].Type);if(!is_rad||!(n.P[j].Mass>0))return;Vec3<double> dp=a.pos-n.P[j].Pos;nearest_xyz(dp);const double r2=dp.norm_sq(),hj=n.P[j].AGS_KernelRadius;if(!(r2>0)||(r2>=a.h*a.h&&r2>=hj*hj))return;const double Vj=get_particle_volume_ags_P(j,n.P);if(cs.pass==0){if(r2>=a.h*a.h)return;double hi,h3,h4,W,dW;kernel_hinv(a.h,&hi,&h3,&h4);kernel_main(sqrt(r2)*hi,h3,h4,&W,&dW,0);const double w=W*Vj;for(int x=0;x<3;x++)for(int y=0;y<3;y++)o.M[x][y]+=w*dp[x]*dp[y];for(int f=0;f<N_RT_FREQ_BINS;f++)for(int m=0;m<CBE_INTEGRATOR_NBASIS;m++)for(int k=0;k<9;k++){const double dq=n.P[j].CBE_Rad_moments_pred[f][m][k]/Vj-a.row[f][m][k]/a.V;for(int d=0;d<3;d++)o.B[f][m][k][d]+=w*dq*(-dp[d]);}
+#ifdef RT_INFRARED
+            for(int m=0;m<CBE_INTEGRATOR_NBASIS;m++){const double ds=n.P[j].CBE_Rad_IR_S_pred[m]/Vj-a.s[m]/a.V;for(int d=0;d<3;d++)o.Bs[m][d]+=w*ds*(-dp[d]);}
+#endif
+        }else{for(int f=0;f<N_RT_FREQ_BINS;f++)for(int m=0;m<CBE_INTEGRATOR_NBASIS;m++){double phi=o.phi[f][m],trial[9];const double e_scale=DMAX(DMAX(fabs(a.row[f][m][0]/a.V),fabs(n.P[j].CBE_Rad_moments_pred[f][m][0]/Vj)),MIN_REAL_NUMBER);for(int k=0;k<9;k++){const double qi=a.row[f][m][k]/a.V,qj=n.P[j].CBE_Rad_moments_pred[f][m][k]/Vj,pred=-0.5*(a.grad[f][m][k][0]*dp[0]+a.grad[f][m][k][1]*dp[1]+a.grad[f][m][k][2]*dp[2]);phi=DMIN(phi,cbe_bj_phi_pair_scaled(qj-qi,pred,e_scale,0));}phi=DMAX(0.0,DMIN(1.0,phi));for(int it=0;it<24;it++){for(int k=0;k<9;k++)trial[k]=a.row[f][m][k]-0.5*a.V*phi*(a.grad[f][m][k][0]*dp[0]+a.grad[f][m][k][1]*dp[1]+a.grad[f][m][k][2]*dp[2]);if(cbe_rad_row_realizable(trial))break;phi*=0.5;}o.phi[f][m]=phi;}}}
+    KOKKOS_INLINE_FUNCTION static void merge_accum(AccumData&d,const AccumData&s){for(int x=0;x<3;x++)for(int y=0;y<3;y++)d.M[x][y]+=s.M[x][y];for(int f=0;f<N_RT_FREQ_BINS;f++)for(int m=0;m<CBE_INTEGRATOR_NBASIS;m++){d.phi[f][m]=DMIN(d.phi[f][m],s.phi[f][m]);for(int k=0;k<9;k++)for(int x=0;x<3;x++)d.B[f][m][k][x]+=s.B[f][m][k][x];}
+#ifdef RT_INFRARED
+        for(int m=0;m<CBE_INTEGRATOR_NBASIS;m++)for(int x=0;x<3;x++)d.Bs[m][x]+=s.Bs[m][x];
+#endif
+    }
+};
+#endif /* CBE_INTEGRATOR_RAD_OWN_MESH */
+
+/* Toplevel runner instantiation. Non-iterative form — paralleling DMGrad. */
+#ifdef CBE_INTEGRATOR_OWN_MESH
+extern template void run_neighbor_loop<CBEGradSpec>(const neighbor_loop_args&);
+#endif
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+extern template void run_neighbor_loop<CBERadGradSpec>(const neighbor_loop_args&);
+#endif
+
+#endif /* WITHGRADIENTS && either CBE carrier */
 #endif /* CBE_INTEGRATOR_GRADIENTS_H */
