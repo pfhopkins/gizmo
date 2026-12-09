@@ -699,7 +699,7 @@ void cbe_shape_onesided_central_moments(double rho, double u_out, double c_x, do
         double acc = 0.0, xp = 1.0;
         for(int j = k; j >= 0; j--) {
             acc += Cbin[k][j] * xp * (0.5 * Ix[j] + 0.5 * a * Ix[j + 1]);
-            xp *= x_shift;
+            xp *= -x_shift;
         }
         J_out[k] = rho * cp[k] * acc;
     }

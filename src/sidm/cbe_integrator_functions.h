@@ -1932,11 +1932,15 @@ double cbe_face_normal_skew_from_Qrow(const double row[CBE_INTEGRATOR_NMOMENTS],
     double prim[CBE_INTEGRATOR_NMOMENTS],S[3][3],q[3]={0,0,0},lambda[3];
     cbe_moments_to_primitives_row(row,prim);cbe_basis_T_load_active(prim,S);
     for(int k=0;k<NUMDIMS;k++)q[k]=cbe_basis_q_r(prim,k);
-    double worst=0.0;cbe_heatflux_lambda_and_skew(S,q,lambda,&worst);(void)worst;
+    double worst=0.0;cbe_heatflux_lambda_and_skew(S,q,lambda,&worst);
+    const double smax = CBE_SHAT_MAX * (1.0 - 1.0e-9);
+    if(worst > smax && worst > MIN_REAL_NUMBER) {
+        const double sc = smax / worst;
+        for(int k=0;k<NUMDIMS;k++) lambda[k] *= sc;
+    }
     double ln=0.0;for(int k=0;k<NUMDIMS;k++)ln+=lambda[k]*n_hat[k];
     const double sigma_x = c_x / 1.7320508075688772;
     const double shat = 3.0*n_sign*ln/sigma_x;
-    const double smax = CBE_SHAT_MAX * (1.0 - 1.0e-9);
     return (shat < -smax) ? -smax : ((shat > smax) ? smax : shat);
 }
 
@@ -2210,7 +2214,7 @@ double cbe_flux_tophat_vacuum(const double moments[CBE_INTEGRATOR_NMOMENTS],
         double trC=0.0,u2=0.0,ue=0.0,e2=0.0;
         for(int k=0;k<NUMDIMS;k++){trC+=C[k][k];u2+=v[k]*v[k];ue+=v[k]*e[k];e2+=e[k]*e[k];}
         double G[3][3]={{0,0,0},{0,0,0},{0,0,0}}, trG=0.0, q_rem[3]={0,0,0};
-        if(NUMDIMS>1 && sigma_n2>MIN_REAL_NUMBER && rho>meff_floor) {
+        if(NUMDIMS>1 && sigma_n2>MIN_REAL_NUMBER && rho>=meff_floor) {
             double S_loc[3][3]={{0,0,0},{0,0,0},{0,0,0}}, trS_loc=0.0;
             for(int a=0;a<NUMDIMS;a++)for(int b=0;b<NUMDIMS;b++){S_loc[a][b]=R[a][b]-v[a]*v[b]; if(a==b) trS_loc+=S_loc[a][b];}
             double prim_loc[CBE_INTEGRATOR_NMOMENTS], qtilde_loc[3]={0,0,0}, lam[3]={0,0,0}, sw=0.0;
@@ -3286,7 +3290,7 @@ KOKKOS_INLINE_FUNCTION
 static void do_cbe_drift_kick_kernel(struct particle_data& pi, double dt,
                                      double *dT_out,
                                      double meff_floor_frac, CbeQClampStats *qc_out,
-                                     double cf_a2inv=1.0)
+                                     double cf_a2inv)
 {
     /* Finite absolute-update round-trip.
      * (meff_floor_frac + qc_out feed the HEATFLUX q-realizability clamp; both
@@ -3426,7 +3430,7 @@ static void do_cbe_drift_kick_kernel(struct particle_data& pi, double dt,
 KOKKOS_INLINE_FUNCTION
 static void do_cbe_predict_drift_kernel(struct particle_data& pi, double dt_drift,
                                         double dt_gravkick, double dt_gravkick_pm,
-                                        double meff_floor_frac, double cf_a2inv=1.0)
+                                        double meff_floor_frac)
 {
     if(!(pi.Mass > 0)) return;
 
@@ -3459,10 +3463,10 @@ static void do_cbe_predict_drift_kernel(struct particle_data& pi, double dt_drif
     /* Keep the predicted state on the closure manifold too (the flux reads it);
      * telemetry discarded here, matching the predicted-repair convention. */
     CbeQClampStats qc_pred = {0, 0, 0.0, 0.0, 0.0};
-    const double dt_over_h=(pi.AGS_KernelRadius>MIN_REAL_NUMBER)?(cf_a2inv*dt_drift/pi.AGS_KernelRadius):0.0;
+    const double dt_over_h=(pi.AGS_KernelRadius>MIN_REAL_NUMBER)?(dt_drift/pi.AGS_KernelRadius):0.0;
     cbe_clamp_cell_heatflux_realizable(pi.CBE_basis_moments_pred,meff_floor_frac,&qc_pred,dt_over_h);
 #else
-    (void)meff_floor_frac; (void)cf_a2inv;
+    (void)meff_floor_frac;
 #endif
 }
 

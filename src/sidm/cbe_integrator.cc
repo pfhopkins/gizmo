@@ -393,7 +393,7 @@ void do_cbe_initialization(void)
  * future corrected revival. */
 void do_cbe_predict_drift(int i, double dt_drift, double dt_gravkick, double dt_gravkick_pm)
 {
-    do_cbe_predict_drift_kernel(P[i], dt_drift, dt_gravkick, dt_gravkick_pm, All.CBEMassEffFloor, All.cf_a2inv);
+    do_cbe_predict_drift_kernel(P[i], dt_drift, dt_gravkick, dt_gravkick_pm, All.CBEMassEffFloor);
 }
 
 
