@@ -695,6 +695,7 @@ extern "C" void *gizmo_gpu_alloc_host(size_t nbytes, const char *label);     /* 
 extern "C" void *gizmo_gpu_alloc_pinned_host(size_t nbytes, const char *label);   /* page-locked host memory: device copies and MPI run at full speed from it */
 extern "C" void  gizmo_gpu_free_pinned_host(void *ptr);                            /* releases gizmo_gpu_alloc_pinned_host memory */
 extern "C" void  gizmo_gpu_free_device(void *ptr);                                              /* releases gizmo_gpu_alloc_device memory */
+extern "C" void  gizmo_gpu_free_device_unfenced(void *ptr);                                     /* same when caller just executed Kokkos::fence() */
 extern "C" void  gizmo_gpu_copy_to_device(void *dst_device, const void *src_host, size_t nbytes); /* blocking bulk copies between */
 extern "C" void  gizmo_gpu_copy_to_device_staged(void *dst_device, const void *src_host, size_t nbytes); /* the same, for a large pageable source: through a small persistent page-locked buffer */
 extern "C" void  gizmo_gpu_device_cache_drain(void);     /* returns the device blocks kept for reuse */

@@ -69,6 +69,171 @@ integertime force_host_lazy_drift_ti(void)
  *  keeping large->tiny step transitions parallel on the device instead of falling back to
  *  single-threaded host kicks over XNACK. Pure-host builds keep keying on
  *  NumForceUpdateAtSyncPoint. */
+/* Host-side lock-free floating-point atomic add and max helpers (supporting both float and double)
+ * used by force_update_tree_local_host_omp() on host-resident AoS trees. */
+template <typename T>
+static inline void host_atomic_add_fp(T *addr, T val)
+{
+    if(val == (T) 0) {return;}
+    if constexpr (sizeof(T) == sizeof(uint64_t))
+    {
+        uint64_t old_bits = __atomic_load_n(reinterpret_cast<uint64_t *>(addr), __ATOMIC_RELAXED);
+        for(;;)
+        {
+            T old_val; memcpy(&old_val, &old_bits, sizeof(T));
+            T new_val = old_val + val;
+            uint64_t new_bits; memcpy(&new_bits, &new_val, sizeof(T));
+            if(__atomic_compare_exchange_n(reinterpret_cast<uint64_t *>(addr), &old_bits, new_bits,
+                                           true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {return;}
+        }
+    }
+    else
+    {
+        uint32_t old_bits = __atomic_load_n(reinterpret_cast<uint32_t *>(addr), __ATOMIC_RELAXED);
+        for(;;)
+        {
+            T old_val; memcpy(&old_val, &old_bits, sizeof(T));
+            T new_val = old_val + val;
+            uint32_t new_bits; memcpy(&new_bits, &new_val, sizeof(T));
+            if(__atomic_compare_exchange_n(reinterpret_cast<uint32_t *>(addr), &old_bits, new_bits,
+                                           true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {return;}
+        }
+    }
+}
+
+template <typename T>
+static inline void host_atomic_max_fp(T *addr, T val)
+{
+    if constexpr (sizeof(T) == sizeof(uint64_t))
+    {
+        uint64_t val_bits; memcpy(&val_bits, &val, sizeof(T));
+        uint64_t old_bits = __atomic_load_n(reinterpret_cast<uint64_t *>(addr), __ATOMIC_RELAXED);
+        T old_val; memcpy(&old_val, &old_bits, sizeof(T));
+        while(val > old_val)
+        {
+            if(__atomic_compare_exchange_n(reinterpret_cast<uint64_t *>(addr), &old_bits, val_bits,
+                                           true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {return;}
+            memcpy(&old_val, &old_bits, sizeof(T));
+        }
+    }
+    else
+    {
+        uint32_t val_bits; memcpy(&val_bits, &val, sizeof(T));
+        uint32_t old_bits = __atomic_load_n(reinterpret_cast<uint32_t *>(addr), __ATOMIC_RELAXED);
+        T old_val; memcpy(&old_val, &old_bits, sizeof(T));
+        while(val > old_val)
+        {
+            if(__atomic_compare_exchange_n(reinterpret_cast<uint32_t *>(addr), &old_bits, val_bits,
+                                           true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {return;}
+            memcpy(&old_val, &old_bits, sizeof(T));
+        }
+    }
+}
+
+static inline void force_soa_mark_kick_atomic(int no, MyFloat vmax_aos)
+{
+    struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
+    if(!soa) {return;}
+    const int k = gpu_gravity_tree_mirror_slot(no);
+    if(k < 0) {return;}
+    if(soa->vmax) {host_atomic_max_fp(&soa->vmax[k], (MyGravFloat) vmax_aos);}
+    if(soa->bitflags)
+    {
+        const unsigned int bit = (1u << BITFLAG_NODEHASBEENKICKED);
+        if((__atomic_load_n(&soa->bitflags[k], __ATOMIC_RELAXED) & bit) == 0u)
+        {
+            __atomic_fetch_or(&soa->bitflags[k], bit, __ATOMIC_RELAXED);
+        }
+    }
+}
+
+static void force_update_tree_local_host_omp(int domain_list_cap)
+{
+    const int n_act = (int) ActiveParticleList.size();
+    const integertime ti_now = All.Ti_Current;
+    const int gflag = GlobFlag;
+#ifdef _OPENMP
+    const int chunk = gizmo_omp_particle_chunk((long long) n_act);
+    const int threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_act);
+#endif
+    /* Phase 1: bring every ancestor up through (and including) the first BITFLAG_TOPLEVEL node
+     * current at ti_now using striped per-node locks, matching force_kick_node() before any kick
+     * is added. Do not break early on an already-current child, because a lazily drifted child
+     * does not guarantee every ancestor up to BITFLAG_TOPLEVEL is already at ti_now. */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, chunk) if(threaded)
+#endif
+    for(int idx = 0; idx < n_act; idx++)
+    {
+        const int i = ActiveParticleList[idx];
+        int pno = Father[i];
+        while(pno >= 0)
+        {
+            if(tree_node_ti_current_acquire(pno) != ti_now)
+            {
+                tree_node_bring_current_locked(pno, ti_now);
+            }
+            if(Nodes[pno].u.d.bitflags & (1 << BITFLAG_TOPLEVEL)) {break;}
+            pno = Nodes[pno].u.d.father;
+        }
+    }
+    /* Phase 2: accumulate particle momentum kicks upward in parallel with lock-free atomics,
+     * mirroring gpu_force_update.cc and force_kick_node() field for field. */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, chunk) if(threaded)
+#endif
+    for(int idx = 0; idx < n_act; idx++)
+    {
+        const int i = ActiveParticleList[idx];
+        Vec3<MyDouble> dp = P[i].dp;
+        P[i].dp = {};
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+        double lum[N_RT_FREQ_BINS];
+        Vec3<MyDouble> rt_source_lum_dp = rt_get_source_luminosity(i, -1, lum, P, CellP) ? dp : Vec3<MyDouble>{};
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+        Vec3<MyDouble> dp_dm = (P[i].Type != 0) ? dp : Vec3<MyDouble>{};
+#endif
+#ifdef SINK_NODE_MOTION_TRACKED
+        Vec3<MyDouble> sink_dp = (P[i].Type == SPECIAL_POINT_TYPE_FOR_NODE_DISTANCES) ? dp : Vec3<MyDouble>{};
+#endif
+        const MyFloat vmax = (MyFloat) particle_motion_speed_bound(i, P, CellP);
+        int no = Father[i];
+        while(no >= 0)
+        {
+            for(int k = 0; k < 3; k++) {host_atomic_add_fp(&Extnodes[no].dp[k], dp[k]);}
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+            for(int k = 0; k < 3; k++) {host_atomic_add_fp(&Extnodes[no].rt_source_lum_dp[k], rt_source_lum_dp[k]);}
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+            for(int k = 0; k < 3; k++) {host_atomic_add_fp(&Extnodes[no].dp_dm[k], dp_dm[k]);}
+#endif
+#ifdef SINK_NODE_MOTION_TRACKED
+            for(int k = 0; k < 3; k++) {host_atomic_add_fp(&Extnodes[no].sink_dp[k], sink_dp[k]);}
+#endif
+            host_atomic_max_fp(&Extnodes[no].vmax, vmax);
+            force_soa_mark_kick_atomic(no, vmax);
+            if((__atomic_load_n(&Nodes[no].u.d.bitflags, __ATOMIC_RELAXED) & (1 << BITFLAG_NODEHASBEENKICKED)) == 0)
+            {
+                __atomic_fetch_or(&Nodes[no].u.d.bitflags, (1 << BITFLAG_NODEHASBEENKICKED), __ATOMIC_RELAXED);
+            }
+            __atomic_store_n(&Extnodes[no].Ti_lastkicked, ti_now, __ATOMIC_RELAXED);
+
+            if(Nodes[no].u.d.bitflags & (1 << BITFLAG_TOPLEVEL))
+            {
+                if(__atomic_exchange_n(&Extnodes[no].Flag, gflag, __ATOMIC_ACQ_REL) != gflag)
+                {
+                    const int slot = __atomic_fetch_add(&DomainNumChanged, 1, __ATOMIC_RELAXED);
+                    if(slot < domain_list_cap) {DomainList[slot] = no;}
+                }
+                break;
+            }
+            no = Nodes[no].u.d.father;
+        }
+    }
+    if(DomainNumChanged > domain_list_cap) {DomainNumChanged = domain_list_cap;}
+}
+
 void force_update_tree(void)
 {
     /* Two tests.  The count: small updates stay on the host to avoid device launch overhead,
@@ -77,19 +242,22 @@ void force_update_tree(void)
      * stays on the host whatever the count says: the device path's full-tree sweep skips nodes
      * already at its target time, so it cannot bring their mirror up to date and refuses to run
      * (gpu_force_drift_nodes). A tree built after that drift is exempt: the build rewrote every
-     * node and every mirror. */
+     * node and every mirror.
+     * On host-resident AoS trees (GPU_TREE_NODE_ARRAYS_PLACEMENT != 2, e.g. Frontier MI250X over
+     * 36 GB/s IF), always keep kicks on host OpenMP (matching gpu_force_drift_nodes_ex) to avoid
+     * GPU<->CPU XNACK migration storms of hundreds of MB of top-tree Nodes[]/Extnodes[] pages. */
     const int host_drifted_nodes_now = !gpu_gravity_tree_nodes_current_at(All.Ti_Current)
                                        && (force_host_lazy_drift_ti() == All.Ti_Current);
-    /* Key GPU vs host kick routing on the larger of the kicks being propagated (the step just
-     * closed, ActiveParticleList.size()) and the coming step's count (NumForceUpdateAtSyncPoint)
-     * whenever the active Kokkos backend is a device: otherwise every large->tiny step transition
-     * falls back to serial single-threaded host kicks over 100k-1M particles touching managed tree
-     * nodes over XNACK. Pure-host builds keep keying on NumForceUpdateAtSyncPoint. */
     const long long n_kicks = (long long) ActiveParticleList.size();
     const long long n_update = (gpu_force_update_backend_is_device() && n_kicks > (long long) NumForceUpdateAtSyncPoint)
                                ? n_kicks : (long long) NumForceUpdateAtSyncPoint;
     const int few_updates = All.TreeUpdateHostBelowActive > 0 && n_update < All.TreeUpdateHostBelowActive;
+#if !defined(GPU_TREE_NODE_ARRAYS_PLACEMENT) || (GPU_TREE_NODE_ARRAYS_PLACEMENT != 2)
+    const int to_host = 1;
+    (void) host_drifted_nodes_now; (void) few_updates;
+#else
     const int to_host = host_drifted_nodes_now || few_updates;
+#endif
 
     if(!to_host) {gpu_force_update_tree();}
     else
@@ -97,11 +265,19 @@ void force_update_tree(void)
         PRINT_STATUS("Kick-subroutine will prepare for dynamic update of tree");
         GlobFlag++;
         DomainNumChanged = 0;
-        DomainList = (int *) mymalloc("DomainList", NTopleaves * sizeof(int));
-        for(int i : ActiveParticleList)
+        const int domain_list_cap = (NTopnodes > NTopleaves) ? NTopnodes : NTopleaves;
+        DomainList = (int *) mymalloc("DomainList", (size_t)(domain_list_cap > 0 ? domain_list_cap : 1) * sizeof(int));
+        if(n_kicks >= 256)
         {
-            force_kick_node(i, P[i].dp);
-            P[i].dp = {};
+            force_update_tree_local_host_omp(domain_list_cap);
+        }
+        else
+        {
+            for(int i : ActiveParticleList)
+            {
+                force_kick_node(i, P[i].dp);
+                P[i].dp = {};
+            }
         }
         force_finish_kick_nodes();
         myfree(DomainList);
@@ -288,7 +464,28 @@ static int kick_top_shadow_prepare(void)
 }  /* temporarily close anonymous namespace for external treebuild hook */
 void force_kick_top_shadow_on_treebuild(void)
 {
-    (void) kick_top_shadow_prepare();
+    if(!kick_top_shadow_prepare()) {return;}
+    /* Populate the top-tree topology shadow in parallel while Nodes[] are hot in host DRAM at
+     * treebuild time so the first force_finish_kick_nodes() does not pay cold per-node fetches. */
+    const int ntop = g_kick_top_shadow_n;
+    const int base = g_kick_top_shadow_base;
+    const unsigned int vgen = g_kick_top_valid_gen;
+    if(ntop > 0 && Nodes)
+    {
+        int *top_father = g_kick_top_father.data();
+        unsigned char *top_depends = g_kick_top_depends.data();
+        unsigned int *top_valid = g_kick_top_valid.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) ntop))
+#endif
+        for(int idx = 0; idx < ntop; idx++)
+        {
+            const struct NODE &nd = Nodes[base + idx];
+            top_father[idx]  = nd.u.d.father;
+            top_depends[idx] = (nd.u.d.bitflags & (1u << BITFLAG_DEPENDS_ON_LOCAL_ELEMENT)) ? (unsigned char)1 : (unsigned char)0;
+            top_valid[idx]   = vgen;
+        }
+    }
 }
 namespace {
 

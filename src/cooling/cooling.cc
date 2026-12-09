@@ -3384,18 +3384,28 @@ extern "C" void gizmo_register_all_device_mirror(struct global_data_all_processe
 #endif
 
 /* Central host->device sync. Fences before and after the per-TU mirror
-   copies: leading fence drains any in-flight kernels reading mirrors,
-   trailing fence publishes new values to subsequent launches. On
-   host-only Kokkos backends there is no mirror; the function reduces
-   to the fences. */
+   copies only when host All bytes or the registered mirror count changed
+   since the previous sync, avoiding redundant double-fences and ~1 MB UVM
+   re-copies across repeated calls within a single step. On host-only Kokkos
+   backends there are no device mirrors, so this is a no-op. */
 void gizmo_gpu_sync_all(void) {
-    Kokkos::fence();
 #if defined(GIZMO_GPU_COMPILER)
     const struct global_data_all_processes *host_all = gizmo_host_all_ptr();
     auto &reg = gizmo_all_device_mirror_registry();
-    for(auto *m : reg) { if(m) *m = *host_all; }  /* skip any residual NULL (HIP pre-init capture) */
-#endif
+    static struct global_data_all_processes s_last_synced_all;
+    static size_t s_last_reg_size = 0;
+    static int s_has_synced = 0;
+    if(s_has_synced && reg.size() == s_last_reg_size
+       && memcmp(&s_last_synced_all, host_all, sizeof(*host_all)) == 0) {
+        return;
+    }
     Kokkos::fence();
+    for(auto *m : reg) { if(m) *m = *host_all; }  /* skip any residual NULL (HIP pre-init capture) */
+    memcpy(&s_last_synced_all, host_all, sizeof(*host_all));
+    s_last_reg_size = reg.size();
+    s_has_synced = 1;
+    Kokkos::fence();
+#endif
 }
 
 #ifndef COOLING

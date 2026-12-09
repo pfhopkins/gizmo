@@ -130,6 +130,13 @@ void gpu_force_update_release(void)
 extern "C" int gpu_force_finish_kick_apply(const int *uniq_host, const struct TopNodeKick *acc_host,
                                            int nuniq, integertime ti_now)
 {
+#if !defined(GPU_TREE_NODE_ARRAYS_PLACEMENT) || (GPU_TREE_NODE_ARRAYS_PLACEMENT != 2)
+    /* On host-resident AoS trees (e.g. Frontier MI250X), keep the top-tree apply on host OpenMP
+     * (forcetree_update.cc) to avoid GPU<->CPU XNACK migration, per-call shared allocations,
+     * and chunked staging fences. */
+    (void) uniq_host; (void) acc_host; (void) nuniq; (void) ti_now;
+    return 0;
+#else
     if(gizmo_gpu_default_space_is_host() || nuniq < 2048 || !uniq_host || !acc_host
        || !Nodes || !Extnodes || !gpu_gravity_tree_valid()) {
         return 0;
@@ -244,6 +251,7 @@ extern "C" int gpu_force_finish_kick_apply(const int *uniq_host, const struct To
     gizmo_gpu_check_last_error("gpu_force_finish_kick_apply", nuniq);
     if(transient) {gizmo_gpu_free_device(dev_buf);}
     return 1;
+#endif
 }
 
 /* Raise *addr to val if val is larger; 1 if it did.  The host's atomic_max_double, on the device. */

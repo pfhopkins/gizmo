@@ -1128,7 +1128,7 @@ extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
 #endif
 }
 
-extern "C" void gizmo_gpu_free_device(void *ptr)
+static void gizmo_gpu_free_device_impl(void *ptr, int do_fence)
 {
     if(!ptr) {return;}
 #ifdef DEVICE_CACHE_ENABLED
@@ -1146,7 +1146,7 @@ extern "C" void gizmo_gpu_free_device(void *ptr)
         }
     }
     if(maybe_cache) {
-        Kokkos::fence("gizmo_gpu_free_device: keep the block for reuse");   /* no queue may still use it */
+        if(do_fence) {Kokkos::fence("gizmo_gpu_free_device: keep the block for reuse");}   /* no queue may still use it */
         std::lock_guard<std::mutex> guard(g_device_cache_mutex);
         auto it = g_device_cache_issued.find(ptr);
         if(it != g_device_cache_issued.end()) {
@@ -1164,9 +1164,14 @@ extern "C" void gizmo_gpu_free_device(void *ptr)
             g_device_cache_issued.erase(it);
         }
     }
+#else
+    (void) do_fence;
 #endif
     Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(ptr);
 }
+
+extern "C" void gizmo_gpu_free_device(void *ptr) {gizmo_gpu_free_device_impl(ptr, 1);}
+extern "C" void gizmo_gpu_free_device_unfenced(void *ptr) {gizmo_gpu_free_device_impl(ptr, 0);}
 
 extern "C" void gizmo_gpu_copy_to_device(void *dst_device, const void *src_host, size_t nbytes)
 {

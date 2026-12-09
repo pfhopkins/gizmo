@@ -8,6 +8,7 @@
 #include <sys/resource.h>
 #include <unistd.h>
 #include <signal.h>
+#include <unordered_set>
 #include "../system/eigen_symmetric.h"
 
 #include "../declarations/allvars.h"
@@ -498,7 +499,20 @@ void merge_and_split_particles(void)
            The later proposal, in list order, waits for the next pass, where its partner and result may differ. This only sees the
            merges of this rank; two ranks can still, rarely, produce the same point across a domain boundary. A merge that would
            land exactly on a cell that is already there (e.g. two cells two lattice spacings apart) waits too. */
-        std::set<std::array<double,3>> merged_positions_this_pass;
+        struct MergePosHash {
+            size_t operator()(const std::array<double,3> &a) const noexcept {
+                size_t h = 0;
+                for (int k = 0; k < 3; k++) {
+                    double v = (a[k] == 0.0) ? 0.0 : a[k]; /* canonicalize -0.0 and +0.0 */
+                    uint64_t bits = 0; memcpy(&bits, &v, sizeof(bits));
+                    bits ^= bits >> 33; bits *= 0xff51afd7ed558ccdULL; bits ^= bits >> 33;
+                    h ^= (size_t)bits + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                }
+                return h;
+            }
+        };
+        std::unordered_set<std::array<double,3>, MergePosHash> merged_positions_this_pass;
+        if (num_src > 16) {merged_positions_this_pass.reserve((size_t)num_src / 4 + 16);}
         for (int aa = 0; aa < num_src; aa++) {
             i = ms_src_idx[aa];
             /* A particle already claimed as somebody's merge target must not also
