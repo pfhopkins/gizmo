@@ -149,7 +149,7 @@ static struct MechFBGasDelta *LocalGasMechFBInfoTemp;
 
 
 /* Apply pending mechanical feedback deposits for one local gas cell j and drain-zero its slot. */
-static void apply_one_mechfb_gas_cell(int j, std::vector<int> &kicked)
+static void apply_one_mechfb_gas_cell(int j, std::vector<int> &kicked, int &local_wakeup)
 {
     int k;
     if(LocalGasMechFBInfoTemp[j].N_injected <= 0) {return;} /* all mechanisms deposit non-zero mass, so skip if this is not >0*/
@@ -194,7 +194,7 @@ static void apply_one_mechfb_gas_cell(int j, std::vector<int> &kicked)
                     if(wakeup_val > 0 && wakeup_val > P[j].wakeup) {
                         P[j].wakeup = wakeup_val;
                         wakeup_sidecar_mark(j);
-                        NeedToWakeupParticles_local = 1;
+                        local_wakeup = 1;
                     }
                 }
             }
@@ -284,22 +284,80 @@ void verify_and_assign_local_mechfb_integrals(void)
     /* The cells this pass kicks: their motion bounds are raised once at the
      * end, so the neighbour indexes stay valid for the velocities they now have. */
     std::vector<int> kicked;
+    int any_wakeup = 0;
     struct MechFBTouchedList tl = mechfb_get_persistent_home_touched();
     if(tl.indices && tl.cap > 0 && tl.count && tl.count[1] == 0)
     {
         int n_touched = tl.count[0];
         if(n_touched > tl.cap) {n_touched = tl.cap;}
-        std::sort(tl.indices, tl.indices + n_touched);
-        for(int ti = 0; ti < n_touched; ti++)
+#if defined(_OPENMP) && !defined(GALSF_ISMDUSTCHEM_MODEL)
+        if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_touched))
         {
-            const int j = tl.indices[ti];
-            if(j >= 0 && j < N_gas) {apply_one_mechfb_gas_cell(j, kicked);}
+            const int nthr = omp_get_max_threads();
+            const int chunk = gizmo_omp_particle_chunk((long long) n_touched);
+            std::vector<std::vector<int>> t_kicked((size_t) nthr);
+#pragma omp parallel num_threads(nthr) reduction(|:any_wakeup)
+            {
+                const int tid = omp_get_thread_num();
+                auto &my_kicked = t_kicked[(size_t) tid];
+                int my_wakeup = 0;
+#pragma omp for schedule(dynamic, chunk)
+                for(int ti = 0; ti < n_touched; ti++)
+                {
+                    const int j = tl.indices[ti];
+                    if(j >= 0 && j < N_gas) {apply_one_mechfb_gas_cell(j, my_kicked, my_wakeup);}
+                }
+                any_wakeup |= my_wakeup;
+            }
+            size_t tot = 0;
+            for(int t = 0; t < nthr; t++) {tot += t_kicked[(size_t) t].size();}
+            kicked.reserve(tot);
+            for(int t = 0; t < nthr; t++) {
+                kicked.insert(kicked.end(), t_kicked[(size_t) t].begin(), t_kicked[(size_t) t].end());
+            }
+        }
+        else
+#endif
+        {
+            std::sort(tl.indices, tl.indices + n_touched);
+            for(int ti = 0; ti < n_touched; ti++)
+            {
+                const int j = tl.indices[ti];
+                if(j >= 0 && j < N_gas) {apply_one_mechfb_gas_cell(j, kicked, any_wakeup);}
+            }
         }
     }
     else
     {
-        for(int j = 0; j < N_gas; j++) {apply_one_mechfb_gas_cell(j, kicked);}
+#if defined(_OPENMP) && !defined(GALSF_ISMDUSTCHEM_MODEL)
+        if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) N_gas))
+        {
+            const int nthr = omp_get_max_threads();
+            const int chunk = gizmo_omp_particle_chunk((long long) N_gas);
+            std::vector<std::vector<int>> t_kicked((size_t) nthr);
+#pragma omp parallel num_threads(nthr) reduction(|:any_wakeup)
+            {
+                const int tid = omp_get_thread_num();
+                auto &my_kicked = t_kicked[(size_t) tid];
+                int my_wakeup = 0;
+#pragma omp for schedule(dynamic, chunk)
+                for(int j = 0; j < N_gas; j++) {apply_one_mechfb_gas_cell(j, my_kicked, my_wakeup);}
+                any_wakeup |= my_wakeup;
+            }
+            size_t tot = 0;
+            for(int t = 0; t < nthr; t++) {tot += t_kicked[(size_t) t].size();}
+            kicked.reserve(tot);
+            for(int t = 0; t < nthr; t++) {
+                kicked.insert(kicked.end(), t_kicked[(size_t) t].begin(), t_kicked[(size_t) t].end());
+            }
+        }
+        else
+#endif
+        {
+            for(int j = 0; j < N_gas; j++) {apply_one_mechfb_gas_cell(j, kicked, any_wakeup);}
+        }
     }
+    if(any_wakeup) {NeedToWakeupParticles_local = 1;}
     mechfb_reset_home_touched();
     if(!kicked.empty()) {gizmo_motion_bound_raise(kicked.data(), (int)kicked.size());}
     return;

@@ -218,6 +218,13 @@ bool MechFBSpec::is_active(int particle_index) {
     return addFB_evaluate_active_check(particle_index, -2) != 0;
 }
 
+bool MechFBSpec::is_active_for_iter(const neighbor_loop_args_iterative& args,
+                                    int particle_index, int iter_index) {
+    const auto *aux = static_cast<const Aux*>(args.aux);
+    if (!aux || iter_index < 0 || iter_index >= aux->num_modes) { return true; }
+    return addFB_evaluate_active_check(particle_index, aux->modes[iter_index]) != 0;
+}
+
 /* search_radius — per-active radius. Mirrors the retired legacy evaluator's
  * `nl_radii[aa] = (double)P[ii].KernelRadius`. The runner uses the radius
  * to drive Mode A CSR construction + Mode B walk extents; mechfb is not
@@ -788,7 +795,10 @@ void MechFBSpec::reset_per_iter_device_context(
 #pragma omp parallel for schedule(dynamic, fill_chunk) if(fill_thr)
 #endif
         for (int k = 0; k < N; ++k) {
-            mech_fb_local_fill(args_iter.active_list[k], ctx.loop_iteration, &dst[k]);
+            const int i = args_iter.active_list[k];
+            if (addFB_evaluate_active_check(i, ctx.loop_iteration)) {
+                mech_fb_local_fill(i, ctx.loop_iteration, &dst[k]);
+            }
         }
     }
 
@@ -811,7 +821,7 @@ void MechFBSpec::reset_per_iter_device_context(
             if (s_mechfb_d_gas_iter) {gizmo_gpu_place_shared_host(s_mechfb_d_gas_iter, d_gas_bytes, "mechfb_d_gas_iter");}
 #endif
 
-            const int want_cap = (num_ghosts_now < 262144) ? num_ghosts_now : 262144;
+            const int want_cap = num_ghosts_now;
             if (want_cap > s_mechfb_ghost_touched.cap) {
                 if (s_mechfb_ghost_touched.indices) {
                     Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_ghost_touched.indices);
@@ -906,7 +916,7 @@ struct MechFBGasDelta *mechfb_get_persistent_gas_delta(int n_gas) {
         Kokkos::fence();
         s_mechfb_home_cap = n;
     }
-    const int want_tcap = (n < 262144) ? n : 262144;
+    const int want_tcap = n;
     if (want_tcap > s_mechfb_home_touched.cap) {
         if (s_mechfb_home_touched.indices) {
             Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_home_touched.indices);

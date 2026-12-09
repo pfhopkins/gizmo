@@ -93,6 +93,14 @@ void  gizmo_gpu_prefetch_shared_to_device(int n, void *const *ptrs, const size_t
  *  and is fetched a page at a time for the whole of every device read of it. */
 void  gizmo_gpu_place_shared(void *p, size_t nbytes, int placement, const char *what);
 
+/* GPU-packed host-DRAM mirror for Mode-B walks when GPU_TREE_NODE_ARRAYS_PLACEMENT == 2:
+ * streams compact 128 B ModeBHostNode + (Nextnode, Father) directly from HBM into grow-only
+ * host-preferred SharedSpace buffers. Returns 0 on success, -1 on non-GPU / OOM fallback. */
+struct ModeBHostNode;
+int   gpu_mode_b_host_tree_pack(struct ModeBHostNode **nodes_out, int **nextnode_out, int **father_out,
+                                int num_nodes, int tree_slots, int ntopleaves, int n_part_copy);
+void  gpu_mode_b_host_tree_free(void);
+
 #ifdef __cplusplus
 }
 #endif

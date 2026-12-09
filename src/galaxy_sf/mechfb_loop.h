@@ -228,6 +228,7 @@ struct MechFBSpec {
      * Host hooks. Bodies in mechfb_loop.cc.
      * ==================================================================== */
     static bool        is_active(int particle_index);
+    static bool        is_active_for_iter(const neighbor_loop_args_iterative& args, int i, int iter_index);
     static double      search_radius(const neighbor_loop_args& args, int active_slot, int i);
     static CallScalars populate_call_scalars(const neighbor_loop_args& args);
 
@@ -345,9 +346,10 @@ struct MechFBSpec {
 
         /* Per-source per-mode precomputed state (Sedov budget, kernel norms, etc.).
          * Computed ONCE per active per iter here; pair_kernel reads via
-         * active.source_mode. Takes scalars for All.cf_atime / All.cf_a3inv /
-         * All.CosmicRay_SNeFraction / UNIT_*_IN_* reads. */
-        mechanical_fb_per_source_setup(a.local, a.loop_iteration, scalars, a.source_mode);
+         * active.source_mode. Skip when star is inactive for this mode. */
+        if (a.is_active_this_mode) {
+            mechanical_fb_per_source_setup(a.local, a.loop_iteration, scalars, a.source_mode);
+        }
 
         /* Snapshot DeviceContext fields the pair kernel needs but cannot read
          * directly (pair_kernel has no ctx parameter).

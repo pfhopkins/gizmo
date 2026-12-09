@@ -64,6 +64,7 @@ using GxTreeResetRange = Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>;
 using GxTreeResetRange = Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>;
 #endif
 #include "gpu_topology_finalize.h"
+#include "../mesh/mode_b_local_walker.h"
 #include "forcetree.h"
 
 
@@ -544,6 +545,115 @@ extern "C" void gpu_tree_copy_to_host_bytes(void *dst_host, const void *src_shar
     Kokkos::View<char *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dst_v((char *) dst_host, bytes);
     Kokkos::View<const char *, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> src_v((const char *) src_shared, bytes);
     Kokkos::deep_copy(dst_v, src_v);
+}
+
+/* Grow-only host-preferred SharedSpace backing for ModeBHostTreeView.
+ * Freed via gpu_mode_b_host_tree_free() from mode_b_host_tree_free() and gizmo_kokkos_finalize(). */
+static ModeBHostNode *s_mbht_nodes    = NULL;
+static int           *s_mbht_nextnode = NULL;
+static int           *s_mbht_father   = NULL;
+static size_t         s_mbht_nodes_cap = 0;
+static size_t         s_mbht_next_cap  = 0;
+static size_t         s_mbht_fath_cap  = 0;
+
+extern "C" void gpu_mode_b_host_tree_free(void)
+{
+    if(s_mbht_nodes)    {gpu_tree_free_bytes(s_mbht_nodes);    s_mbht_nodes    = NULL; s_mbht_nodes_cap = 0;}
+    if(s_mbht_nextnode) {gpu_tree_free_bytes(s_mbht_nextnode); s_mbht_nextnode = NULL; s_mbht_next_cap  = 0;}
+    if(s_mbht_father)   {gpu_tree_free_bytes(s_mbht_father);   s_mbht_father   = NULL; s_mbht_fath_cap  = 0;}
+}
+
+extern "C" int gpu_mode_b_host_tree_pack(struct ModeBHostNode **nodes_out, int **nextnode_out, int **father_out,
+                                         int num_nodes, int tree_slots, int ntopleaves, int n_part_copy)
+{
+    if(!nodes_out || !nextnode_out || !father_out) {return -1;}
+    if(!gpu_tree_node_arrays_on_device()) {return -1;}
+    if(!Nodes_base || !Extnodes_base || !Nextnode || !Father || num_nodes <= 0 || tree_slots <= 0 || ntopleaves < 0) {return -1;}
+
+    const size_t need_nodes = (size_t) num_nodes;
+    const size_t need_next  = (size_t) tree_slots + (size_t) ntopleaves;
+    const size_t need_fath  = (size_t) tree_slots;
+
+    if(need_nodes > s_mbht_nodes_cap || !s_mbht_nodes) {
+        if(s_mbht_nodes) {gpu_tree_free_bytes(s_mbht_nodes); s_mbht_nodes = NULL; s_mbht_nodes_cap = 0;}
+        const size_t nb = need_nodes * sizeof(ModeBHostNode);
+        s_mbht_nodes = (ModeBHostNode *) gizmo_gpu_alloc_shared(nb, "mode_b_host_nodes");
+        if(!s_mbht_nodes) {gpu_mode_b_host_tree_free(); return -1;}
+        shared_tracked_record(s_mbht_nodes, nb);
+        gizmo_gpu_place_shared(s_mbht_nodes, nb, 1 /* host-preferred */, "mode_b_host_nodes");
+        s_mbht_nodes_cap = need_nodes;
+    }
+    if(need_next > s_mbht_next_cap || !s_mbht_nextnode) {
+        if(s_mbht_nextnode) {gpu_tree_free_bytes(s_mbht_nextnode); s_mbht_nextnode = NULL; s_mbht_next_cap = 0;}
+        const size_t nb = need_next * sizeof(int);
+        s_mbht_nextnode = (int *) gizmo_gpu_alloc_shared(nb, "mode_b_host_nextnode");
+        if(!s_mbht_nextnode) {gpu_mode_b_host_tree_free(); return -1;}
+        shared_tracked_record(s_mbht_nextnode, nb);
+        gizmo_gpu_place_shared(s_mbht_nextnode, nb, 1 /* host-preferred */, "mode_b_host_nextnode");
+        s_mbht_next_cap = need_next;
+    }
+    if(need_fath > s_mbht_fath_cap || !s_mbht_father) {
+        if(s_mbht_father) {gpu_tree_free_bytes(s_mbht_father); s_mbht_father = NULL; s_mbht_fath_cap = 0;}
+        const size_t nb = need_fath * sizeof(int);
+        s_mbht_father = (int *) gizmo_gpu_alloc_shared(nb, "mode_b_host_father");
+        if(!s_mbht_father) {gpu_mode_b_host_tree_free(); return -1;}
+        shared_tracked_record(s_mbht_father, nb);
+        gizmo_gpu_place_shared(s_mbht_father, nb, 1 /* host-preferred */, "mode_b_host_father");
+        s_mbht_fath_cap = need_fath;
+    }
+
+    ModeBHostNode *dst_nodes = s_mbht_nodes;
+    int *dst_next = s_mbht_nextnode;
+    int *dst_fath = s_mbht_father;
+    const struct NODE *src_nodes = Nodes_base;
+    const struct extNODE *src_ext = Extnodes_base;
+    const int *src_next = Nextnode;
+    const int *src_fath = Father;
+    const int n_copy = (n_part_copy < 0) ? 0 : ((n_part_copy > tree_slots) ? tree_slots : n_part_copy);
+
+    Kokkos::DefaultExecutionSpace exec_space;
+    Kokkos::parallel_for("gpu_mode_b_pack_nodes",
+                         Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec_space, 0, num_nodes),
+                         KOKKOS_LAMBDA(const int k) {
+        ModeBHostNode dst;
+        const struct NODE &nd = src_nodes[k];
+        const struct extNODE &ex = src_ext[k];
+        dst.center[0]  = (double) nd.center[0];
+        dst.center[1]  = (double) nd.center[1];
+        dst.center[2]  = (double) nd.center[2];
+        dst.len        = (double) nd.len;
+        dst.vmax       = (double) ex.vmax;
+        dst.ti_current = (long long) nd.Ti_current;
+        dst.nextnode   = nd.u.d.nextnode;
+        dst.sibling    = nd.u.d.sibling;
+        dst.bitflags   = nd.u.d.bitflags;
+        dst.father     = nd.u.d.father;
+        dst.divVmax    = (double) ex.divVmax;
+        for(int t = 0; t < 6; t++) {dst.hmax_per_type[t] = (double) ex.hmax_per_type[t];}
+        dst.hmax       = (double) ex.hmax;
+        dst_nodes[k]   = dst;
+    });
+
+    Kokkos::parallel_for("gpu_mode_b_pack_links",
+                         Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::IndexType<size_t>>(exec_space, 0, need_next),
+                         KOKKOS_LAMBDA(const size_t i) {
+        if(i < (size_t) n_copy) {
+            dst_next[i] = src_next[i];
+            dst_fath[i] = src_fath[i];
+        } else if(i < (size_t) tree_slots) {
+            dst_next[i] = -1;
+            dst_fath[i] = -1;
+        } else {
+            dst_next[i] = src_next[i];
+        }
+    });
+    exec_space.fence();
+    gizmo_gpu_check_last_error("gpu_mode_b_host_tree_pack", num_nodes);
+
+    *nodes_out    = s_mbht_nodes;
+    *nextnode_out = s_mbht_nextnode;
+    *father_out   = s_mbht_father;
+    return 0;
 }
 
 

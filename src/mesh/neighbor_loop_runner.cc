@@ -493,7 +493,15 @@ static gpu_spatial_index_t* nlr_resolve_sidx_cache(SidxCacheKind k,
  * neighbour-loop work (gizmo_host_threads_take, never a caller name); below it the
  * serial code runs verbatim (tiny-N steps pay nothing). Chunk sizes are separate
  * constants because received-query work variance differs from self-active variance. */
-static constexpr int MODEB_OMP_CHUNK_ACTIVE   = 16;   /* schedule(dynamic) chunk for self-active loops */
+static constexpr int MODEB_OMP_CHUNK_ACTIVE   = 16;   /* upper cap for schedule(dynamic) chunk on self-active loops */
+static inline int nlr_modeb_omp_chunk(int n, int max_chunk)
+{
+    const int nthr = gizmo_host_thread_count();
+    if(n <= 0 || nthr <= 1 || max_chunk <= 1) {return 1;}
+    const int c = n / (4 * nthr);
+    if(c < 1) {return 1;}
+    return (c > max_chunk) ? max_chunk : c;
+}
 static constexpr int MODEB_OMP_CHUNK_RECV     = 16;   /* schedule(dynamic) chunk for received-query loop */
 
 
@@ -619,13 +627,16 @@ static void collect_candidates_pre_drift(const neighbor_loop_args& args,
     const double jscale = nlr_spec_symmetric_j_radius_scale<Spec>();
     /* Thread the tree walk above the work threshold; below it stays serial. */
     const bool use_omp = (backend == DispatchPath::ModeB_HostWalker) &&
-                         gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, N);
+                         (N >= 2) &&
+                         gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK,
+                                                 (long long)N * nlr_spec_modeb_omp_work_per_active_v<Spec>);
     if(use_omp) {
+        const int omp_chunk = nlr_modeb_omp_chunk(N, MODEB_OMP_CHUNK_ACTIVE);
         /* Each thread mutates only its own per_active_cands[aa] (outer vector
          * pre-sized; no shared push) and its own drift counter (diagnostic
          * only — allocated iff a counter sink was requested). */
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, MODEB_OMP_CHUNK_ACTIVE)
+#pragma omp parallel for schedule(dynamic, omp_chunk)
 #endif
         for(int aa = 0; aa < N; aa++) {
             const int i = args.active_list[aa];
@@ -699,10 +710,13 @@ static void collect_candidates_for_remote_queries(
     /* Thread the received-query tree walk above the work threshold; brute
      * below-threshold stays serial (byte-identical). */
     const bool use_omp = (backend == DispatchPath::ModeB_HostWalker) &&
-                         gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, K);
+                         (K >= 2) &&
+                         gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK,
+                                                 (long long)K * nlr_spec_modeb_omp_work_per_active_v<Spec>);
     if(use_omp) {
+        const int omp_chunk = nlr_modeb_omp_chunk(K, MODEB_OMP_CHUNK_RECV);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, MODEB_OMP_CHUNK_RECV)
+#pragma omp parallel for schedule(dynamic, omp_chunk)
 #endif
         for(int k = 0; k < K; k++) {
             const auto& active = peer_actives[k];
@@ -788,14 +802,14 @@ static void drift_and_filter_candidates(std::vector<std::vector<int>>& per_activ
  * Same KOKKOS_INLINE_FUNCTION Spec::load_neighbor + Spec::pair_kernel either
  * way.
  */
-template <typename Spec, typename DeviceCtx>
-static void evaluate_pairs_post_drift(const DeviceCtx& ctx,
-                                       const typename Spec::ActiveData *actives,
-                                       int N,
-                                       const std::vector<std::vector<int>>& per_active_cands,
-                                       typename Spec::AccumData *accums,
-                                       const typename Spec::CallScalars& cs,
-                                       EvalOMPPolicy eval_policy)
+template <typename Spec, typename DeviceCtx, typename GetCandSpan>
+static void evaluate_pairs_post_drift_with_getter(const DeviceCtx& ctx,
+                                                  const typename Spec::ActiveData *actives,
+                                                  int N,
+                                                  GetCandSpan&& get_cands,
+                                                  typename Spec::AccumData *accums,
+                                                  const typename Spec::CallScalars& cs,
+                                                  EvalOMPPolicy eval_policy)
 {
     using NeighborData = typename Spec::NeighborData;
     using ScatterData  = typename Spec::ScatterData;
@@ -807,7 +821,9 @@ static void evaluate_pairs_post_drift(const DeviceCtx& ctx,
     auto eval_one = [&](int aa) {
         Spec::zero_accum(accums[aa]);
         ScatterData s{};                              /* NoScatter for ActiveReduceOnly */
-        const auto& cands = per_active_cands[aa];
+        const auto span = get_cands(aa);
+        const int *cands_ptr = span.first;
+        const int  cands_len = span.second;
         if constexpr (nlr_spec_has_bind_active_to_eval_context_v<Spec>) {
             /* Spec needs per-eval-pass rebinding of rank-local + eval-pass-local
              * fields embedded in ActiveData (P_base / CellP_base / per-rank
@@ -817,8 +833,8 @@ static void evaluate_pairs_post_drift(const DeviceCtx& ctx,
              * mesh/neighbor_loop_runner.h for the contract. */
             typename Spec::ActiveData a = actives[aa];
             Spec::bind_active_to_eval_context(ctx, a);
-            for(size_t kk = 0; kk < cands.size(); kk++) {
-                int j = cands[kk];
+            for(int kk = 0; kk < cands_len; kk++) {
+                int j = cands_ptr[kk];
                 if constexpr (nlr_spec_writes_neighbour_motion_v<Spec>) {gx_motion_target_mark(motion_targets, j);}
                 IdentitySidecar id{};                 /* NoIdentity */
                 NeighborData nb = Spec::load_neighbor(ctx, j, id, a);
@@ -827,8 +843,8 @@ static void evaluate_pairs_post_drift(const DeviceCtx& ctx,
         } else {
             /* No bind hook: walk by const-ref, no copy. */
             const auto& a = actives[aa];
-            for(size_t kk = 0; kk < cands.size(); kk++) {
-                int j = cands[kk];
+            for(int kk = 0; kk < cands_len; kk++) {
+                int j = cands_ptr[kk];
                 if constexpr (nlr_spec_writes_neighbour_motion_v<Spec>) {gx_motion_target_mark(motion_targets, j);}
                 IdentitySidecar id{};                 /* NoIdentity */
                 NeighborData nb = Spec::load_neighbor(ctx, j, id, a);
@@ -855,19 +871,51 @@ static void evaluate_pairs_post_drift(const DeviceCtx& ctx,
                       "BitwiseReadonly eval tier requires uses_ghost_writeback==false "
                       "(no j-side ghost scatter)");
     }
+    long long eval_work = (long long)N * nlr_spec_modeb_omp_work_per_active_v<Spec>;
+    if(N >= 2 && eval_policy == EvalOMPPolicy::AllowProduction &&
+       nlr_spec_modeb_eval_omp<Spec>() != ModeBEvalOMP::SerialOnly &&
+       !gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, eval_work))
+    {
+        /* Account for actual candidate count (already materialized) so small-N
+         * wide-radius loops still thread when total pair work is large. */
+        long long total_pairs = 0;
+        for(int aa = 0; aa < N; aa++) {total_pairs += (long long)get_cands(aa).second;}
+        const long long pair_equiv = total_pairs / 32;
+        if(pair_equiv > eval_work) {eval_work = pair_equiv;}
+    }
     const bool eval_use_omp  =
+        (N >= 2) &&
         (eval_policy == EvalOMPPolicy::AllowProduction) &&
         (nlr_spec_modeb_eval_omp<Spec>() != ModeBEvalOMP::SerialOnly) &&
-        gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, (long long)N);
+        gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, eval_work);
 
     if(eval_use_omp) {
+        const int omp_chunk = nlr_modeb_omp_chunk(N, MODEB_OMP_CHUNK_ACTIVE);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, MODEB_OMP_CHUNK_ACTIVE)
+#pragma omp parallel for schedule(dynamic, omp_chunk)
 #endif
         for(int aa = 0; aa < N; aa++) eval_one(aa);
     } else {
         for(int aa = 0; aa < N; aa++) eval_one(aa);
     }
+}
+
+template <typename Spec, typename DeviceCtx>
+static void evaluate_pairs_post_drift(const DeviceCtx& ctx,
+                                       const typename Spec::ActiveData *actives,
+                                       int N,
+                                       const std::vector<std::vector<int>>& per_active_cands,
+                                       typename Spec::AccumData *accums,
+                                       const typename Spec::CallScalars& cs,
+                                       EvalOMPPolicy eval_policy)
+{
+    evaluate_pairs_post_drift_with_getter<Spec>(
+        ctx, actives, N,
+        [&](int aa) -> std::pair<const int *, int> {
+            const auto& v = per_active_cands[aa];
+            return {v.data(), (int)v.size()};
+        },
+        accums, cs, eval_policy);
 }
 
 /* ============================================================================
@@ -1170,6 +1218,51 @@ static bool mode_d_exchange(ModeDCallLease &lease, const neighbor_loop_args& arg
                             unsigned int type_mask, typename Spec::AccumData *accums_out,
                             const ModeDDeviceQueries *device_queries = nullptr);
 
+struct NlrFusedExportRec { int peer; int node_off; int n_nodes; };
+
+/* Per-subgroup call-local cache for fixed-radius iterative Mode-B Specs
+ * (!mode_a_rebuild_csr_every_iter && IterScratch == NoIterScratch, e.g.
+ * RadFBRPSpec 2-pass and MechFBSpec 3-6-pass). Avoids re-walking the local
+ * tree, re-drifting candidates, and re-running export discovery on iter >= 1.
+ * Strict total byte cap (kMaxBytes) covers metadata + flat candidate buffer +
+ * export records + exported start-nodes; slots exceeding the cap stay uncached
+ * and walk normally. Hit paths read directly from flat arrays (zero copies). */
+struct NlrModeBFixedIterCache {
+    static constexpr size_t kMaxBytes = 64u << 20;
+    bool initialized = false;
+    int  num_slots   = 0;
+    std::vector<uint8_t>           slot_cached;
+    std::vector<double>            cached_radius;
+    std::vector<size_t>            cand_off;
+    std::vector<int>               cand_cnt;
+    std::vector<int>               rec_off;
+    std::vector<int>               rec_cnt;
+    std::vector<int>               cand_data;
+    std::vector<NlrFusedExportRec> csr_recs;
+    std::vector<int>               csr_nodes;
+    size_t                         used_bytes = 0;
+
+    void init_once(int n_slots) {
+        if(initialized || n_slots <= 0) {return;}
+        initialized = true;
+        const size_t meta_bytes = (size_t)n_slots *
+            (sizeof(uint8_t) + sizeof(double) + sizeof(size_t) + 3u * sizeof(int));
+        if(meta_bytes >= kMaxBytes) {return;}
+        num_slots = n_slots;
+        slot_cached.assign((size_t)n_slots, 0);
+        cached_radius.assign((size_t)n_slots, 0.0);
+        cand_off.assign((size_t)n_slots, 0);
+        cand_cnt.assign((size_t)n_slots, 0);
+        rec_off.assign((size_t)n_slots, 0);
+        rec_cnt.assign((size_t)n_slots, 0);
+        used_bytes = meta_bytes;
+    }
+
+    bool is_hit(int slot, double radius) const {
+        return (slot >= 0 && slot < num_slots && slot_cached[(size_t)slot] && cached_radius[(size_t)slot] == radius);
+    }
+};
+
 template <typename Spec>
 static void mode_b_remote_evaluate_into_buffer(
     const neighbor_loop_args& args,
@@ -1177,7 +1270,9 @@ static void mode_b_remote_evaluate_into_buffer(
     const typename Spec::CallScalars& cs,
     const typename Spec::DeviceContext& ctx,         /* caller-owned */
     unsigned int neighbor_type_mask,                  /* explicit caller param */
-    typename Spec::AccumData *accums_out)             /* size = args.num_active; caller-owned */
+    typename Spec::AccumData *accums_out,             /* size = args.num_active; caller-owned */
+    NlrModeBFixedIterCache *iter_cache = nullptr,     /* optional fixed-radius cross-iter cache */
+    const int *subgroup_slots = nullptr)              /* [N] maps aa -> subgroup slot in iter_cache */
 {
     using ActiveData    = typename Spec::ActiveData;
     using AccumData     = typename Spec::AccumData;
@@ -1255,60 +1350,65 @@ static void mode_b_remote_evaluate_into_buffer(
      * walk) by the peer round loop below. Active-ordered (csr_rec_off), peer-ascending
      * within an active, node order = walk append order. Sized O(total targeted
      * exports), NOT O(NTask*N). */
-    struct FusedExportRec { int peer; int node_off; int n_nodes; };
-    std::vector<int> csr_rec_off;                    /* size N+1: active aa -> [off[aa],off[aa+1]) recs */
-    std::vector<FusedExportRec> csr_recs;
+    std::vector<int> csr_rec_off;                    /* size n_miss+1: miss mi -> [off[mi],off[mi+1]) recs */
+    std::vector<NlrFusedExportRec> csr_recs;
     std::vector<int> csr_nodes;
 
     const int modeb_nthreads = gizmo_host_thread_count();
 
-    /* Stage 3: collect SELF candidates PRE-DRIFT. For targeted specs this is the
-     * FUSED legacy-mode==0 walk — candidates + export CSR in ONE traversal, keyed
-     * on the frozen actives[] snapshot (== the query the receiver walks) so the
-     * candidate / export / receiver walks share one query SSOT. Broadcast specs
-     * keep the plain candidate walk (they have no export walk to fuse). */
+    /* Partition actives into cache hits vs cache misses when a fixed-radius
+     * cross-iter cache is supplied. Non-iterative and radius-iterative calls
+     * pass iter_cache == nullptr (all actives take the walk path). */
+    const bool use_cache = (iter_cache != nullptr && subgroup_slots != nullptr && iter_cache->num_slots > 0);
+    std::vector<int> aa_miss_idx;        /* [N]: -1 if served from iter_cache, else index in [0..n_miss) */
+    std::vector<int> miss_to_aa;         /* [n_miss]: maps mi -> aa */
+    int n_miss = N;
+    if(use_cache && N > 0) {
+        aa_miss_idx.assign(N, -1);
+        miss_to_aa.reserve(N);
+        for(int aa = 0; aa < N; aa++) {
+            const int slot = subgroup_slots[aa];
+            const double h_q = (nt > 1) ? (double)actives[aa].h_search : radii[aa];
+            if(!iter_cache->is_hit(slot, h_q)) {
+                aa_miss_idx[aa] = (int)miss_to_aa.size();
+                miss_to_aa.push_back(aa);
+            }
+        }
+        n_miss = (int)miss_to_aa.size();
+    }
+
+    /* Stage 3: collect SELF candidates PRE-DRIFT for cache misses (all N when uncached). */
     std::vector<std::vector<int>> cand_self_tree;
-    if(N > 0) {
-                if(nt > 1) {
-            /* One walk per active collects its candidates and its export CSR together. */
-            cand_self_tree.assign(N, std::vector<int>{});
-            csr_rec_off.assign(N + 1, 0);
-            /* Thread the fused self walk above the work threshold. Each thread
-             * walks its actives into its OWN export sink + its OWN CSR segment
-             * (no shared push, no lock); a serial prefix-sum then assembles the
-             * active-ordered CSR BYTE-IDENTICALLY to the serial build
-             * (per-active walk order fixed; peers ascending within an active;
-             * node order = walk append order).
-             *
-             * The threshold is the only thing that decides this. Whether the
-             * walk also collects candidates does not: it changes what the walk
-             * records, not how its actives divide between threads, and the
-             * per-active work is the traversal either way. This test once also
-             * required candidates, back when a walk without them was a
-             * validation pass whose speed was irrelevant; a walk without them
-             * is now the production path that exports to peers, and it has the
-             * most actives of any of them. */
-            const bool use_omp_self = gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, N);
+    if(n_miss > 0) {
+        if(nt > 1) {
+            /* One walk per missed active collects its candidates and its export CSR together. */
+            cand_self_tree.assign(n_miss, std::vector<int>{});
+            csr_rec_off.assign(n_miss + 1, 0);
+            const bool use_omp_self = (n_miss >= 2) &&
+                                      gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK,
+                                                              (long long)n_miss * nlr_spec_modeb_omp_work_per_active_v<Spec>);
             if(use_omp_self) {
+                const int omp_chunk = nlr_modeb_omp_chunk(n_miss, MODEB_OMP_CHUNK_ACTIVE);
                 struct AaMeta { int tid; int rec_off; int n_recs; int node_off; int n_nodes; };
-                std::vector<AaMeta> meta(N);
+                std::vector<AaMeta> meta(n_miss);
                 std::vector<ModeBExportSink> tsink(modeb_nthreads);
                 for(auto& s : tsink) s.ensure_size(nt);
-                std::vector<std::vector<FusedExportRec>> trecs(modeb_nthreads);
+                std::vector<std::vector<NlrFusedExportRec>> trecs(modeb_nthreads);
                 std::vector<std::vector<int>> tnodes(modeb_nthreads);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, MODEB_OMP_CHUNK_ACTIVE)
+#pragma omp parallel for schedule(dynamic, omp_chunk)
 #endif
-                for(int aa = 0; aa < N; aa++) {
+                for(int mi = 0; mi < n_miss; mi++) {
+                    const int aa = use_cache ? miss_to_aa[mi] : mi;
 #ifdef _OPENMP
                     const int tid = omp_get_thread_num();
 #else
                     const int tid = 0;
 #endif
                     ModeBExportSink& sink = tsink[tid];
-                    std::vector<FusedExportRec>& lrecs = trecs[tid];
+                    std::vector<NlrFusedExportRec>& lrecs = trecs[tid];
                     std::vector<int>& lnodes = tnodes[tid];
-                    AaMeta& m = meta[aa];
+                    AaMeta& m = meta[mi];
                     m.tid = tid; m.rec_off = (int)lrecs.size(); m.node_off = (int)lnodes.size();
                     m.n_recs = 0; m.n_nodes = 0;
                     const double h_q = (double)actives[aa].h_search;
@@ -1317,7 +1417,7 @@ static void mode_b_remote_evaluate_into_buffer(
                                          (double)actives[aa].pos[1],
                                          (double)actives[aa].pos[2]};
                     sink.clear_all();
-                    std::vector<int>* cand_ptr = &cand_self_tree[aa];
+                    std::vector<int>* cand_ptr = &cand_self_tree[mi];
                     if(cand_ptr->capacity() == 0) cand_ptr->reserve(64);
                     mode_b_walk_and_export(pos_arr, h_q, neighbor_type_mask,
                                             Spec::search_mode, Spec::radius_policy,
@@ -1326,7 +1426,7 @@ static void mode_b_remote_evaluate_into_buffer(
                         if(p == rank) continue;
                         const std::vector<int>& nodes = sink.nodes_per_peer[p];
                         const int nn = (int)nodes.size();
-                        FusedExportRec rec;
+                        NlrFusedExportRec rec;
                         rec.peer = p; rec.node_off = (int)lnodes.size(); rec.n_nodes = nn;
                         lrecs.push_back(rec);
                         lnodes.insert(lnodes.end(), nodes.begin(), nodes.end());
@@ -1336,17 +1436,17 @@ static void mode_b_remote_evaluate_into_buffer(
                 }
                 /* Deterministic active-ordered merge. */
                 size_t total_recs = 0, total_nodes = 0;
-                for(int aa = 0; aa < N; aa++) { total_recs += meta[aa].n_recs; total_nodes += meta[aa].n_nodes; }
+                for(int mi = 0; mi < n_miss; mi++) { total_recs += meta[mi].n_recs; total_nodes += meta[mi].n_nodes; }
                 csr_recs.resize(total_recs);
                 csr_nodes.resize(total_nodes);
                 int rec_cursor = 0, node_cursor = 0;
-                for(int aa = 0; aa < N; aa++) {
-                    csr_rec_off[aa] = rec_cursor;
-                    const AaMeta& m = meta[aa];
-                    const std::vector<FusedExportRec>& lrecs = trecs[m.tid];
+                for(int mi = 0; mi < n_miss; mi++) {
+                    csr_rec_off[mi] = rec_cursor;
+                    const AaMeta& m = meta[mi];
+                    const std::vector<NlrFusedExportRec>& lrecs = trecs[m.tid];
                     const std::vector<int>& lnodes = tnodes[m.tid];
                     for(int rr = 0; rr < m.n_recs; rr++) {
-                        FusedExportRec rec = lrecs[m.rec_off + rr];
+                        NlrFusedExportRec rec = lrecs[m.rec_off + rr];
                         const int local_node_off = rec.node_off;   /* thread-segment-relative */
                         rec.node_off = node_cursor;
                         for(int q = 0; q < rec.n_nodes; q++)
@@ -1354,17 +1454,18 @@ static void mode_b_remote_evaluate_into_buffer(
                         csr_recs[rec_cursor++] = rec;
                     }
                 }
-                csr_rec_off[N] = rec_cursor;
+                csr_rec_off[n_miss] = rec_cursor;
             } else {
-                for(int aa = 0; aa < N; aa++) {
-                    csr_rec_off[aa] = (int)csr_recs.size();
+                for(int mi = 0; mi < n_miss; mi++) {
+                    const int aa = use_cache ? miss_to_aa[mi] : mi;
+                    csr_rec_off[mi] = (int)csr_recs.size();
                     const double h_q = (double)actives[aa].h_search;
                     if(h_q <= 0) continue;
                     double pos_arr[3] = {(double)actives[aa].pos[0],
                                          (double)actives[aa].pos[1],
                                          (double)actives[aa].pos[2]};
                     export_sink.clear_all();
-                    std::vector<int>* cand_ptr = &cand_self_tree[aa];
+                    std::vector<int>* cand_ptr = &cand_self_tree[mi];
                     if(cand_ptr->capacity() == 0) cand_ptr->reserve(64);
                     mode_b_walk_and_export(pos_arr, h_q, neighbor_type_mask,
                                             Spec::search_mode, Spec::radius_policy,
@@ -1374,31 +1475,46 @@ static void mode_b_remote_evaluate_into_buffer(
                         if(p == rank) continue;
                         const std::vector<int>& nodes = export_sink.nodes_per_peer[p];
                         const int nn = (int)nodes.size();
-                        FusedExportRec rec;
+                        NlrFusedExportRec rec;
                         rec.peer = p; rec.node_off = (int)csr_nodes.size(); rec.n_nodes = nn;
                         csr_recs.push_back(rec);
                         csr_nodes.insert(csr_nodes.end(), nodes.begin(), nodes.end());
                     }
                 }
-                csr_rec_off[N] = (int)csr_recs.size();
+                csr_rec_off[n_miss] = (int)csr_recs.size();
             }
         } else {
             /* single rank: no peers to export to → plain candidate walk. */
-            collect_candidates_pre_drift<Spec>(args, radii,
-                                                neighbor_type_mask,
-                                                DispatchPath::ModeB_HostWalker,
-                                                cand_self_tree);
+            if(use_cache && n_miss < N) {
+                std::vector<int> miss_act_idx(n_miss);
+                std::vector<double> miss_rad(n_miss);
+                for(int mi = 0; mi < n_miss; mi++) {
+                    const int aa = miss_to_aa[mi];
+                    miss_act_idx[mi] = args.active_list[aa];
+                    miss_rad[mi]     = radii[aa];
+                }
+                neighbor_loop_args miss_args = args;
+                miss_args.active_list = miss_act_idx.data();
+                miss_args.num_active  = n_miss;
+                collect_candidates_pre_drift<Spec>(miss_args, miss_rad.data(),
+                                                   neighbor_type_mask,
+                                                   DispatchPath::ModeB_HostWalker,
+                                                   cand_self_tree);
+            } else {
+                collect_candidates_pre_drift<Spec>(args, radii,
+                                                   neighbor_type_mask,
+                                                   DispatchPath::ModeB_HostWalker,
+                                                   cand_self_tree);
+            }
         }
     }
 
     /* Self drift (split from the former self+peer union drift; peer candidates
-     * drift per-round below). drift_particle is idempotent to All.Ti_Current
-     * (constant across the helper), so a j that is both a self- and peer-
-     * candidate drifts once — identical to the old combined union drift. */
-    {
-        /* The same query the walk above used: the frozen actives[] on the multi-rank fused walk, the
-         * particle and its radius on the single-rank walk. */
-        if (N > 0) drift_and_filter_candidates<Spec>(cand_self_tree, neighbor_type_mask, [&](int aa, double *pos, double &h_q) {
+     * drift per-round below). Only runs on cache misses (cached slots already
+     * hold post-drift filtered local neighbors at All.Ti_Current). */
+    if(n_miss > 0) {
+        drift_and_filter_candidates<Spec>(cand_self_tree, neighbor_type_mask, [&](int mi, double *pos, double &h_q) {
+            const int aa = use_cache ? miss_to_aa[mi] : mi;
             if(nt > 1) {
                 pos[0] = (double)actives[aa].pos[0]; pos[1] = (double)actives[aa].pos[1]; pos[2] = (double)actives[aa].pos[2];
                 h_q = (double)actives[aa].h_search;
@@ -1410,10 +1526,87 @@ static void mode_b_remote_evaluate_into_buffer(
         });
     }
 
-    /* Stage 8: answer THIS rank's own queries -> accums_out, from the list collected above. */
+    /* Populate fixed-radius cross-iter cache strictly within kMaxBytes.
+     * Pre-count exact batch additions and reserve exact totals (no geometric
+     * overshoot) so owned capacities never exceed kMaxBytes. */
+    if(use_cache && n_miss > 0) {
+        size_t add_cands = 0, add_recs = 0, add_nodes = 0;
+        size_t budget_rem = (iter_cache->used_bytes < NlrModeBFixedIterCache::kMaxBytes)
+            ? (NlrModeBFixedIterCache::kMaxBytes - iter_cache->used_bytes) : 0;
+        int n_store = 0;
+        std::vector<uint8_t> store_flag(n_miss, 0);
+        for(int mi = 0; mi < n_miss; mi++) {
+            const int aa = miss_to_aa[mi];
+            const int slot = subgroup_slots[aa];
+            if(slot < 0 || slot >= iter_cache->num_slots || iter_cache->slot_cached[(size_t)slot]) continue;
+            const size_t nc = cand_self_tree[mi].size();
+            const size_t nr = (nt > 1) ? (size_t)(csr_rec_off[mi + 1] - csr_rec_off[mi]) : 0;
+            size_t nn = 0;
+            if(nt > 1) {
+                for(int r = csr_rec_off[mi]; r < csr_rec_off[mi + 1]; r++) {nn += (size_t)csr_recs[r].n_nodes;}
+            }
+            const size_t need = nc * sizeof(int) + nr * sizeof(NlrFusedExportRec) + nn * sizeof(int);
+            if(need <= budget_rem) {
+                budget_rem -= need;
+                add_cands += nc; add_recs += nr; add_nodes += nn;
+                store_flag[mi] = 1;
+                n_store++;
+            }
+        }
+        if(n_store > 0) {
+            iter_cache->cand_data.reserve(iter_cache->cand_data.size() + add_cands);
+            iter_cache->csr_recs.reserve(iter_cache->csr_recs.size() + add_recs);
+            iter_cache->csr_nodes.reserve(iter_cache->csr_nodes.size() + add_nodes);
+            for(int mi = 0; mi < n_miss; mi++) {
+                if(!store_flag[mi]) continue;
+                const int aa = miss_to_aa[mi];
+                const int slot = subgroup_slots[aa];
+                const double h_q = (nt > 1) ? (double)actives[aa].h_search : radii[aa];
+                const auto& cv = cand_self_tree[mi];
+                iter_cache->cand_off[(size_t)slot] = iter_cache->cand_data.size();
+                iter_cache->cand_cnt[(size_t)slot] = (int)cv.size();
+                iter_cache->cand_data.insert(iter_cache->cand_data.end(), cv.begin(), cv.end());
+                if(nt > 1) {
+                    const int r0 = csr_rec_off[mi], r1 = csr_rec_off[mi + 1];
+                    iter_cache->rec_off[(size_t)slot] = (int)iter_cache->csr_recs.size();
+                    iter_cache->rec_cnt[(size_t)slot] = r1 - r0;
+                    for(int r = r0; r < r1; r++) {
+                        NlrFusedExportRec rec = csr_recs[r];
+                        const int src_off = rec.node_off;
+                        rec.node_off = (int)iter_cache->csr_nodes.size();
+                        iter_cache->csr_recs.push_back(rec);
+                        iter_cache->csr_nodes.insert(iter_cache->csr_nodes.end(),
+                                                     csr_nodes.begin() + src_off,
+                                                     csr_nodes.begin() + src_off + rec.n_nodes);
+                    }
+                } else {
+                    iter_cache->rec_off[(size_t)slot] = 0;
+                    iter_cache->rec_cnt[(size_t)slot] = 0;
+                }
+                iter_cache->cached_radius[(size_t)slot] = h_q;
+                iter_cache->slot_cached[(size_t)slot]   = 1;
+                aa_miss_idx[aa] = -1; /* now served directly from iter_cache */
+            }
+            iter_cache->used_bytes += add_cands * sizeof(int) + add_recs * sizeof(NlrFusedExportRec) + add_nodes * sizeof(int);
+        }
+    }
+
+    /* Stage 8: answer THIS rank's own queries -> accums_out, reading directly from
+     * iter_cache on hits (zero vector copy) or cand_self_tree on uncached misses. */
     if(N > 0) {
-        evaluate_pairs_post_drift<Spec>(ctx, actives, N,
-                                          cand_self_tree, accums_out, cs, EvalOMPPolicy::AllowProduction);
+        evaluate_pairs_post_drift_with_getter<Spec>(
+            ctx, actives, N,
+            [&](int aa) -> std::pair<const int *, int> {
+                if(use_cache && aa_miss_idx[aa] < 0) {
+                    const int slot = subgroup_slots[aa];
+                    const int cnt = iter_cache->cand_cnt[(size_t)slot];
+                    return {cnt > 0 ? &iter_cache->cand_data[iter_cache->cand_off[(size_t)slot]] : nullptr, cnt};
+                }
+                const int mi = use_cache ? aa_miss_idx[aa] : aa;
+                const auto& v = cand_self_tree[mi];
+                return {v.data(), (int)v.size()};
+            },
+            accums_out, cs, EvalOMPPolicy::AllowProduction);
     }
 
     /* ---- PEER round loop (streaming). Build a CommChunkSize-bounded batch of
@@ -1458,13 +1651,29 @@ static void mode_b_remote_evaluate_into_buffer(
          * active whose OWN set exceeds `bunch` ships in a solo oversized round
          * (graceful; loud diag) instead of aborting. */
         if(N > 0 && nt > 1) {
-                        int aa = cursor;
+            int aa = cursor;
             for(; aa < N; aa++) {
-                const int r0 = csr_rec_off[aa], r1 = csr_rec_off[aa + 1];
+                const bool from_cache = (use_cache && aa_miss_idx[aa] < 0);
+                const NlrFusedExportRec *recs_base = nullptr;
+                const int *nodes_base = nullptr;
+                int r0 = 0, r1 = 0;
+                if(from_cache) {
+                    const int slot = subgroup_slots[aa];
+                    recs_base  = iter_cache->csr_recs.data();
+                    nodes_base = iter_cache->csr_nodes.data();
+                    r0 = iter_cache->rec_off[(size_t)slot];
+                    r1 = r0 + iter_cache->rec_cnt[(size_t)slot];
+                } else {
+                    const int mi = use_cache ? aa_miss_idx[aa] : aa;
+                    recs_base  = csr_recs.data();
+                    nodes_base = csr_nodes.data();
+                    r0 = csr_rec_off[mi];
+                    r1 = csr_rec_off[mi + 1];
+                }
                 /* envelopes this active would add across all peers */
                 long long add = 0;
                 for(int r = r0; r < r1; r++)
-                    add += (csr_recs[r].n_nodes + NODELISTLENGTH - 1) / NODELISTLENGTH;
+                    add += (recs_base[r].n_nodes + NODELISTLENGTH - 1) / NODELISTLENGTH;
                 if(round_env_count > 0 && round_env_count + add > bunch) break; /* defer to next round */
                 if(round_env_count == 0 && add > bunch) {
                     nlr_warn_once_rank0("modeb_oversize_active",
@@ -1477,9 +1686,9 @@ static void mode_b_remote_evaluate_into_buffer(
                  * records (peer-ascending, so each peer's envelopes keep the order a scan
                  * over every rank gave). */
                 for(int rr = r0; rr < r1; rr++) {
-                    const FusedExportRec& rec = csr_recs[rr];
+                    const NlrFusedExportRec& rec = recs_base[rr];
                     const int p = rec.peer;
-                    const int* nd = &csr_nodes[rec.node_off];
+                    const int* nd = &nodes_base[rec.node_off];
                     const int nn = rec.n_nodes;
                     diag_export_qr++; diag_node_appends += nn;
                     /* Chunk into NODELISTLENGTH-sized records (legacy opens a
@@ -3852,7 +4061,9 @@ NlrIterDriver<Spec>::NlrIterDriver(neighbor_loop_args_iterative& a,
       mode_a_csr_valid        (a.num_subgroups, false),
       mode_a_d_actives        (a.num_subgroups, nullptr),
       mode_a_d_accums         (a.num_subgroups, nullptr),
-      mode_a_stage_cap        (a.num_subgroups, 0)
+      mode_a_stage_cap        (a.num_subgroups, 0),
+      mode_a_iter_slots       (a.num_subgroups, nullptr),
+      mode_a_iter_slots_cap   (a.num_subgroups, 0)
 {
     using IterScratch = typename Spec::IterScratch;
     using AccumData   = typename Spec::AccumData;
@@ -4001,6 +4212,11 @@ NlrIterDriver<Spec>::~NlrIterDriver()
                 mode_a_d_actives[sg] = nullptr;
             }
             mode_a_stage_cap[sg] = 0;
+            if (mode_a_iter_slots[sg]) {
+                nlr_shared_cached_free_bytes(mode_a_iter_slots[sg]);
+                mode_a_iter_slots[sg] = nullptr;
+            }
+            mode_a_iter_slots_cap[sg] = 0;
         }
     }
 
@@ -4437,7 +4653,8 @@ void NlrIterDriver<Spec>::rebuild_mode_a_arena_and_ctx_for_current_active_union(
  * called here — that's final-only after the outer iter loop.
  */
 template <typename Spec>
-static void nlr_iter_dispatch_subgroup_mode_b_remote(NlrIterDriver<Spec>& drv, int sg)
+static void nlr_iter_dispatch_subgroup_mode_b_remote(NlrIterDriver<Spec>& drv, int sg,
+                                                     NlrModeBFixedIterCache *iter_cache = nullptr)
 {
     using AccumData = typename Spec::AccumData;
 
@@ -4446,22 +4663,34 @@ static void nlr_iter_dispatch_subgroup_mode_b_remote(NlrIterDriver<Spec>& drv, i
     /* Note: even if n_compacted == 0 on this rank, the helper MUST be
      * entered because Mode B remote uses collectives (alltoallv exchange
      * of queries / replies). Empty rank participates with N=0. */
+    if(iter_cache != nullptr) {iter_cache->init_once(sgr.num_active_local);}
 
     /* Compact active particle indices + radii for the still-active slots. */
-    std::vector<int>    active_particle_indices(n_compacted);
-    std::vector<int>    call_slots(n_compacted);
-    std::vector<double> radii_compacted(n_compacted);
+    std::vector<int>    active_particle_indices;
+    std::vector<int>    call_slots;
+    std::vector<int>    subgroup_slots;
+    std::vector<double> radii_compacted;
+    active_particle_indices.reserve(n_compacted);
+    call_slots.reserve(n_compacted);
+    subgroup_slots.reserve(n_compacted);
+    radii_compacted.reserve(n_compacted);
     for (int k = 0; k < n_compacted; k++) {
         int slot = drv.active_set_uvm[sg][k];
-        active_particle_indices[k] = sgr.active_indices[slot];
-        call_slots[k]              = drv.call_slot_base[sg] + slot;
-        radii_compacted[k]         = drv.radii_uvm[sg][slot];
+        int i    = sgr.active_indices[slot];
+        if constexpr (nlr_spec_has_is_active_for_iter_v<Spec>) {
+            if (!Spec::is_active_for_iter(drv.args, i, drv.iter_index)) continue;
+        }
+        active_particle_indices.push_back(i);
+        call_slots.push_back(drv.call_slot_base[sg] + slot);
+        subgroup_slots.push_back(slot);
+        radii_compacted.push_back(drv.radii_uvm[sg][slot]);
     }
+    const int n_dispatch = (int)active_particle_indices.size();
 
     neighbor_loop_args sub = drv.args;
-    sub.active_list      = (n_compacted > 0) ? active_particle_indices.data() : nullptr;
-    sub.active_call_slot = (n_compacted > 0) ? call_slots.data() : nullptr;
-    sub.num_active       = n_compacted;
+    sub.active_list      = (n_dispatch > 0) ? active_particle_indices.data() : nullptr;
+    sub.active_call_slot = (n_dispatch > 0) ? call_slots.data() : nullptr;
+    sub.num_active       = n_dispatch;
 
     /* Driver-owned compacted AccumData buffer. Helper writes into this;
      * we scatter back into driver.accum_uvm[sg][slot] for active slots
@@ -4469,25 +4698,27 @@ static void nlr_iter_dispatch_subgroup_mode_b_remote(NlrIterDriver<Spec>& drv, i
      * defensive against future evaluate_pairs
      * variants + makes the per-iter AccumData zero contract explicit at
      * the caller level. */
-    std::vector<AccumData> accums_compacted(n_compacted);
-    for (int k = 0; k < n_compacted; k++) {
+    std::vector<AccumData> accums_compacted(n_dispatch);
+    for (int k = 0; k < n_dispatch; k++) {
         Spec::zero_accum(accums_compacted[k]);
     }
 
     mode_b_remote_evaluate_into_buffer<Spec>(
         sub,
-        radii_compacted.data(),
+        (n_dispatch > 0) ? radii_compacted.data() : nullptr,
         drv.cs,                          /* driver-owned CallScalars */
         drv.ctx,                         /* driver-owned DeviceContext */
         (unsigned int)sgr.j_type_bitmask, /* per-subgroup mask */
-        (n_compacted > 0) ? accums_compacted.data() : nullptr);
+        (n_dispatch > 0) ? accums_compacted.data() : nullptr,
+        iter_cache,
+        (n_dispatch > 0) ? subgroup_slots.data() : nullptr);
 
     /* Scatter compacted accums back into driver-owned per-slot accum_uvm.
      * Slots NOT in active_set_uvm keep their last-evaluated value (the
      * v4.4 invariant: converged slots' final accum persists for
      * apply_active_writeback). */
-    for (int k = 0; k < n_compacted; k++) {
-        int slot = drv.active_set_uvm[sg][k];
+    for (int k = 0; k < n_dispatch; k++) {
+        int slot = subgroup_slots[k];
         drv.accum_uvm[sg][slot] = accums_compacted[k];
     }
 }
@@ -6460,18 +6691,49 @@ static void nlr_iter_dispatch_subgroup_mode_a(NlrIterDriver<Spec>& drv, int sg)
         /* Call-lifetime staging reused across iterations (active set only shrinks):
          * avoids per-iteration alloc/free and free-fence overhead in multi-mode
          * loops like MechFBSpec and RadFBRPSpec. Released once in ~NlrIterDriver. */
-        if (drv.mode_a_stage_cap[sg] < n_compacted) {
+        int *dispatch_slots = drv.active_set_uvm[sg];
+        int  n_dispatch     = n_compacted;
+        if constexpr (nlr_spec_has_is_active_for_iter_v<Spec>) {
+            if (drv.mode_a_iter_slots_cap[sg] < n_compacted) {
+                if (drv.mode_a_iter_slots[sg]) {
+                    nlr_shared_cached_free_bytes(drv.mode_a_iter_slots[sg]);
+                    drv.mode_a_iter_slots[sg] = nullptr;
+                    drv.mode_a_iter_slots_cap[sg] = 0;
+                }
+                int *buf = (int *) nlr_shared_cached_alloc_bytes(
+                    (size_t)n_compacted * sizeof(int), "modea_iter_slots");
+                if (buf != nullptr) {
+                    drv.mode_a_iter_slots[sg] = buf;
+                    drv.mode_a_iter_slots_cap[sg] = n_compacted;
+                }
+            }
+            if (drv.mode_a_iter_slots[sg] != nullptr) {
+                int *out_slots = drv.mode_a_iter_slots[sg];
+                int cnt = 0;
+                for (int k = 0; k < n_compacted; k++) {
+                    const int slot = drv.active_set_uvm[sg][k];
+                    const int i    = sgr.active_indices[slot];
+                    if (Spec::is_active_for_iter(drv.args, i, drv.iter_index)) {
+                        out_slots[cnt++] = slot;
+                    }
+                }
+                dispatch_slots = out_slots;
+                n_dispatch     = cnt;
+            }
+        }
+        if (n_dispatch > 0) {
+        if (drv.mode_a_stage_cap[sg] < n_dispatch) {
             if (drv.mode_a_d_accums[sg])  { nlr_shared_cached_free_bytes(drv.mode_a_d_accums[sg]);  drv.mode_a_d_accums[sg]  = nullptr; }
             if (drv.mode_a_d_actives[sg]) { nlr_active_stage_free(drv.mode_a_d_actives[sg]);        drv.mode_a_d_actives[sg] = nullptr; }
             drv.mode_a_stage_cap[sg] = 0;
             ActiveData *new_act = (ActiveData *) nlr_active_stage_alloc_bytes(
-                (size_t)n_compacted * sizeof(ActiveData), "modea_active_data");
+                (size_t)n_dispatch * sizeof(ActiveData), "modea_active_data");
             AccumData *new_acc = (AccumData *) nlr_shared_cached_alloc_bytes(
-                (size_t)n_compacted * sizeof(AccumData), "modea_accum_data");
+                (size_t)n_dispatch * sizeof(AccumData), "modea_accum_data");
             if (new_act != NULL && new_acc != NULL) {
                 drv.mode_a_d_actives[sg] = new_act;
                 drv.mode_a_d_accums[sg]  = new_acc;
-                drv.mode_a_stage_cap[sg] = n_compacted;
+                drv.mode_a_stage_cap[sg] = n_dispatch;
             } else {
                 nlr_shared_cached_free_bytes(new_acc);
                 nlr_active_stage_free(new_act);
@@ -6489,7 +6751,7 @@ static void nlr_iter_dispatch_subgroup_mode_a(NlrIterDriver<Spec>& drv, int sg)
         } else {
             auto cs_ref = drv.cs;
             const typename Spec::DeviceContext dctx_local = drv.ctx;
-            int    *active_set_arr = drv.active_set_uvm[sg];
+            int    *active_set_arr = dispatch_slots;
             int    *csr_lookup     = drv.mode_a_csr_offset_lookup[sg];
             double *radii_arr      = drv.radii_uvm[sg];
             int     *d_active_arr  = drv.mode_a_cached_gnl[sg].d_active;
@@ -6499,7 +6761,7 @@ static void nlr_iter_dispatch_subgroup_mode_a(NlrIterDriver<Spec>& drv, int sg)
             const int call_slot_base = drv.call_slot_base[sg];
             /* No fence between stage and pair kernel: both launch on the default
              * execution space; the pair kernel fences at completion. */
-            Kokkos::parallel_for("nlr_iter_stage_active", n_compacted, KOKKOS_LAMBDA(int k) {
+            Kokkos::parallel_for("nlr_iter_stage_active", n_dispatch, KOKKOS_LAMBDA(int k) {
                 int slot = active_set_arr[k];
                 int row  = csr_lookup[slot];
                 int i    = d_active_arr[row];
@@ -6537,20 +6799,25 @@ static void nlr_iter_dispatch_subgroup_mode_a(NlrIterDriver<Spec>& drv, int sg)
                               active_set_arr, csr_lookup, 0, cs_ref, motion_targets};
                 const int team_width = nlr_mode_a_team_width<Spec>(fn);
                 if (team_width > 1) {
-                    nlr_mode_a_team_launch(Spec::loop_name, n_compacted, team_width, fn);
+                    nlr_mode_a_team_launch(Spec::loop_name, n_dispatch, team_width, fn);
                 } else {
-                    gizmo_gpu_kernel_launch(Spec::loop_name, n_compacted, flat_kernel);
+                    gizmo_gpu_kernel_launch(Spec::loop_name, n_dispatch, flat_kernel);
                 }
             } else {
-                gizmo_gpu_kernel_launch(Spec::loop_name, n_compacted, flat_kernel);
+                gizmo_gpu_kernel_launch(Spec::loop_name, n_dispatch, flat_kernel);
             }
             cpu_charge_child(CPU_PAIR_KERNEL, timediff(t_pair_kernel_start, my_second()));
 
             /* ===== (6) Scatter compacted accums into driver accum_uvm ===== */
-            for (int k = 0; k < n_compacted; k++) {
-                int slot = drv.active_set_uvm[sg][k];
-                drv.accum_uvm[sg][slot] = d_accums[k];
+            AccumData *dst_accum = drv.accum_uvm[sg];
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n_dispatch))
+#endif
+            for (int k = 0; k < n_dispatch; k++) {
+                int slot = dispatch_slots[k];
+                dst_accum[slot] = d_accums[k];
             }
+        }
         }
     }
 
@@ -6560,7 +6827,8 @@ static void nlr_iter_dispatch_subgroup_mode_a(NlrIterDriver<Spec>& drv, int sg)
 }
 
 template <typename Spec>
-static void nlr_iter_dispatch_subgroup_mode_b_local(NlrIterDriver<Spec>& drv, int sg)
+static void nlr_iter_dispatch_subgroup_mode_b_local(NlrIterDriver<Spec>& drv, int sg,
+                                                    NlrModeBFixedIterCache *iter_cache = nullptr)
 {
     using ActiveData  = typename Spec::ActiveData;
     using AccumData   = typename Spec::AccumData;
@@ -6568,62 +6836,146 @@ static void nlr_iter_dispatch_subgroup_mode_b_local(NlrIterDriver<Spec>& drv, in
     const NlrSubgroup& sgr = drv.args.subgroups[sg];
     const int n_compacted  = drv.active_set_size[sg];
     if (n_compacted <= 0) return;     /* All actives in this subgroup converged. */
+    if (iter_cache != nullptr) {iter_cache->init_once(sgr.num_active_local);}
 
     /* Build a base sub-args restricted to the still-active slots in this subgroup.
      * This is per-iter — the active_list/num_active reflect the COMPACTED set
      * after Converged compaction from prior iters. */
-    std::vector<int> active_particle_indices(n_compacted);
-    std::vector<int> call_slots(n_compacted);
+    std::vector<int> active_particle_indices;
+    std::vector<int> call_slots;
+    std::vector<int> subgroup_slots;
+    std::vector<double> radii_compacted;
+    active_particle_indices.reserve(n_compacted);
+    call_slots.reserve(n_compacted);
+    subgroup_slots.reserve(n_compacted);
+    radii_compacted.reserve(n_compacted);
     for (int k = 0; k < n_compacted; k++) {
         int slot = drv.active_set_uvm[sg][k];
-        active_particle_indices[k] = sgr.active_indices[slot];
-        call_slots[k]              = drv.call_slot_base[sg] + slot;
+        int i    = sgr.active_indices[slot];
+        if constexpr (nlr_spec_has_is_active_for_iter_v<Spec>) {
+            if (!Spec::is_active_for_iter(drv.args, i, drv.iter_index)) continue;
+        }
+        active_particle_indices.push_back(i);
+        call_slots.push_back(drv.call_slot_base[sg] + slot);
+        subgroup_slots.push_back(slot);
+        radii_compacted.push_back(drv.radii_uvm[sg][slot]);
     }
+    const int n_dispatch = (int)active_particle_indices.size();
+    if (n_dispatch <= 0) return;
+
     neighbor_loop_args sub = drv.args;
     sub.active_list      = active_particle_indices.data();
     sub.active_call_slot = call_slots.data();
-    sub.num_active       = n_compacted;
-
-    /* Per-active radii in compacted order (helpers expect contiguous radii array). */
-    std::vector<double> radii_compacted(n_compacted);
-    for (int k = 0; k < n_compacted; k++) {
-        radii_compacted[k] = drv.radii_uvm[sg][drv.active_set_uvm[sg][k]];
-    }
-
-    /* DeviceContext: driver-owned. Populated once at iter-0 by
-     * NlrIterDriver::initialize_device_context_mode_b(). Per-iter reset hook
-     * (if Spec declares it) fires at outer iter level, before this dispatch. */
+    sub.num_active       = n_dispatch;
 
     /* Stage actives + zero accums host-side (compacted). */
-    std::vector<ActiveData> actives_compacted(n_compacted);
+    std::vector<ActiveData> actives_compacted(n_dispatch);
     build_self_actives_host_pre_drift<Spec>(sub, drv.ctx, radii_compacted.data(),
                                               drv.cs, actives_compacted.data());
 
-    std::vector<AccumData> accums_compacted(n_compacted);
-    for (int k = 0; k < n_compacted; k++) {
+    std::vector<AccumData> accums_compacted(n_dispatch);
+    for (int k = 0; k < n_dispatch; k++) {
         Spec::zero_accum(accums_compacted[k]);     /* per-iter zero */
     }
 
-    /* Collect → drift → evaluate (same helper chain as run_mode_b_local).
-     * Per-subgroup mask threaded via sgr.j_type_bitmask
-     * for multi-subgroup walker support. */
+    const bool use_cache = (iter_cache != nullptr && iter_cache->num_slots > 0);
+    std::vector<int> aa_miss_idx;
+    std::vector<int> miss_to_aa;
+    int n_miss = n_dispatch;
+    if (use_cache) {
+        aa_miss_idx.assign(n_dispatch, -1);
+        miss_to_aa.reserve(n_dispatch);
+        for (int k = 0; k < n_dispatch; k++) {
+            if (!iter_cache->is_hit(subgroup_slots[k], radii_compacted[k])) {
+                aa_miss_idx[k] = (int)miss_to_aa.size();
+                miss_to_aa.push_back(k);
+            }
+        }
+        n_miss = (int)miss_to_aa.size();
+    }
+
     std::vector<std::vector<int>> cand_modeB;
-    collect_candidates_pre_drift<Spec>(sub, radii_compacted.data(),
-                                         (unsigned int)sgr.j_type_bitmask,
-                                         DispatchPath::ModeB_HostWalker, cand_modeB);
-    drift_and_filter_candidates<Spec>(cand_modeB, (unsigned int)sgr.j_type_bitmask, [&](int aa, double *pos, double &h_q) {
-        const int i = sub.active_list[aa];
-        pos[0] = (double)sub.P[i].Pos[0]; pos[1] = (double)sub.P[i].Pos[1]; pos[2] = (double)sub.P[i].Pos[2];
-        h_q = radii_compacted[aa];
-    });
-    evaluate_pairs_post_drift<Spec>(drv.ctx, actives_compacted.data(), n_compacted,
-                                      cand_modeB, accums_compacted.data(), drv.cs, EvalOMPPolicy::AllowProduction);
+    if (n_miss > 0) {
+        if (use_cache && n_miss < n_dispatch) {
+            std::vector<int> miss_idx(n_miss);
+            std::vector<double> miss_rad(n_miss);
+            for (int mi = 0; mi < n_miss; mi++) {
+                const int k = miss_to_aa[mi];
+                miss_idx[mi] = active_particle_indices[k];
+                miss_rad[mi] = radii_compacted[k];
+            }
+            neighbor_loop_args miss_sub = sub;
+            miss_sub.active_list = miss_idx.data();
+            miss_sub.num_active  = n_miss;
+            collect_candidates_pre_drift<Spec>(miss_sub, miss_rad.data(),
+                                               (unsigned int)sgr.j_type_bitmask,
+                                               DispatchPath::ModeB_HostWalker, cand_modeB);
+        } else {
+            collect_candidates_pre_drift<Spec>(sub, radii_compacted.data(),
+                                               (unsigned int)sgr.j_type_bitmask,
+                                               DispatchPath::ModeB_HostWalker, cand_modeB);
+        }
+        drift_and_filter_candidates<Spec>(cand_modeB, (unsigned int)sgr.j_type_bitmask, [&](int mi, double *pos, double &h_q) {
+            const int k = use_cache ? miss_to_aa[mi] : mi;
+            const int i = active_particle_indices[k];
+            pos[0] = (double)sub.P[i].Pos[0]; pos[1] = (double)sub.P[i].Pos[1]; pos[2] = (double)sub.P[i].Pos[2];
+            h_q = radii_compacted[k];
+        });
+        if (use_cache) {
+            size_t add_cands = 0;
+            size_t budget_rem = (iter_cache->used_bytes < NlrModeBFixedIterCache::kMaxBytes)
+                ? (NlrModeBFixedIterCache::kMaxBytes - iter_cache->used_bytes) : 0;
+            int n_store = 0;
+            std::vector<uint8_t> store_flag(n_miss, 0);
+            for (int mi = 0; mi < n_miss; mi++) {
+                const int slot = subgroup_slots[miss_to_aa[mi]];
+                if (slot < 0 || slot >= iter_cache->num_slots || iter_cache->slot_cached[(size_t)slot]) continue;
+                const size_t need = cand_modeB[mi].size() * sizeof(int);
+                if (need <= budget_rem) {
+                    budget_rem -= need;
+                    add_cands += cand_modeB[mi].size();
+                    store_flag[mi] = 1;
+                    n_store++;
+                }
+            }
+            if (n_store > 0) {
+                iter_cache->cand_data.reserve(iter_cache->cand_data.size() + add_cands);
+                for (int mi = 0; mi < n_miss; mi++) {
+                    if (!store_flag[mi]) continue;
+                    const int k = miss_to_aa[mi];
+                    const int slot = subgroup_slots[k];
+                    const auto& cv = cand_modeB[mi];
+                    iter_cache->cand_off[(size_t)slot] = iter_cache->cand_data.size();
+                    iter_cache->cand_cnt[(size_t)slot] = (int)cv.size();
+                    iter_cache->cand_data.insert(iter_cache->cand_data.end(), cv.begin(), cv.end());
+                    iter_cache->cached_radius[(size_t)slot] = radii_compacted[k];
+                    iter_cache->slot_cached[(size_t)slot]   = 1;
+                    aa_miss_idx[k] = -1;
+                }
+                iter_cache->used_bytes += add_cands * sizeof(int);
+            }
+        }
+    }
+
+    evaluate_pairs_post_drift_with_getter<Spec>(
+        drv.ctx, actives_compacted.data(), n_dispatch,
+        [&](int k) -> std::pair<const int *, int> {
+            if (use_cache && aa_miss_idx[k] < 0) {
+                const int slot = subgroup_slots[k];
+                const int cnt = iter_cache->cand_cnt[(size_t)slot];
+                return {cnt > 0 ? &iter_cache->cand_data[iter_cache->cand_off[(size_t)slot]] : nullptr, cnt};
+            }
+            const int mi = use_cache ? aa_miss_idx[k] : k;
+            const auto& v = cand_modeB[mi];
+            return {v.data(), (int)v.size()};
+        },
+        accums_compacted.data(), drv.cs, EvalOMPPolicy::AllowProduction);
 
     /* Scatter compacted accums back into driver-owned per-slot accum_uvm.
      * Slots NOT in active_set_uvm keep their stale values (will not be
      * read this iter — after_iter only fires on still-active slots). */
-    for (int k = 0; k < n_compacted; k++) {
-        int slot = drv.active_set_uvm[sg][k];
+    for (int k = 0; k < n_dispatch; k++) {
+        int slot = subgroup_slots[k];
         drv.accum_uvm[sg][slot] = accums_compacted[k];
     }
 }
@@ -7358,6 +7710,14 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
         }
     }
 
+    constexpr bool kModeBFixedIterCache =
+        !nlr_spec_mode_a_rebuild_csr_every_iter_v<Spec> &&
+        std::is_same_v<typename Spec::IterScratch, NoIterScratch>;
+    std::vector<NlrModeBFixedIterCache> mode_b_iter_caches;
+    if constexpr (kModeBFixedIterCache) {
+        mode_b_iter_caches.resize(args.num_subgroups);
+    }
+
     for (drv.iter_index = 0; drv.iter_index < Spec::max_iters; drv.iter_index++) {
         if(!nlr_args_view_is_live(args)) {
             if(ThisTask == 0) {
@@ -7512,13 +7872,15 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
              * Helpers are collective on remote — must be
              * entered on every rank regardless of local n_compacted. */
             switch (path) {
-                case DispatchPath::ModeB_HostWalker:
+                case DispatchPath::ModeB_HostWalker: {
+                    NlrModeBFixedIterCache *icache = kModeBFixedIterCache ? &mode_b_iter_caches[sg] : nullptr;
                     if (NTask == 1) {
-                        nlr_iter_dispatch_subgroup_mode_b_local<Spec>(drv, sg);
+                        nlr_iter_dispatch_subgroup_mode_b_local<Spec>(drv, sg, icache);
                     } else {
-                        nlr_iter_dispatch_subgroup_mode_b_remote<Spec>(drv, sg);
+                        nlr_iter_dispatch_subgroup_mode_b_remote<Spec>(drv, sg, icache);
                     }
                     break;
+                }
                 case DispatchPath::ModeA_GPU_NGL:
                     nlr_iter_dispatch_subgroup_mode_a<Spec>(drv, sg);
                     break;

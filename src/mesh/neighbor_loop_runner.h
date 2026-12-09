@@ -871,6 +871,45 @@ template <typename Spec>
 constexpr bool nlr_spec_mode_a_rebuild_csr_every_iter_v =
     nlr_spec_mode_a_rebuild_csr_every_iter<Spec>::value;
 
+/* Optional work-weight trait for Mode-B OpenMP host threading (default 1).
+ * Wide-radius Specs whose per-active neighbor walk visits O(10^3-10^4) cells
+ * (e.g. RadFBRPSpec) set a weight > 1 so small active counts (N >= 2) still
+ * parallelize across host OpenMP threads instead of running on 1 core. */
+template <typename Spec, typename = void>
+struct nlr_spec_modeb_omp_work_per_active_trait : std::integral_constant<int, 1> {};
+
+template <typename Spec>
+struct nlr_spec_modeb_omp_work_per_active_trait<
+    Spec, std::void_t<decltype(Spec::modeb_omp_work_per_active)>>
+    : std::integral_constant<int, (Spec::modeb_omp_work_per_active > 1 ? Spec::modeb_omp_work_per_active : 1)> {};
+
+template <typename Spec>
+constexpr int nlr_spec_modeb_omp_work_per_active_v =
+    nlr_spec_modeb_omp_work_per_active_trait<Spec>::value;
+
+/* Optional per-iteration active-filter hook for iterative multi-mode Specs
+ * (e.g. MechFBSpec, where a superset of stars shares one CSR/cache across
+ * 3-6 modes, but modes 0/2 only activate ~1% of stars).
+ * Signature: static bool is_active_for_iter(const neighbor_loop_args_iterative&, int i, int iter_index);
+ * Slots returning false are skipped for that iteration's walk/kernel/scatter
+ * while staying in the superset for later modes. */
+struct neighbor_loop_args_iterative;
+template <typename Spec, typename = void>
+struct nlr_spec_has_is_active_for_iter : std::false_type {};
+
+template <typename Spec>
+struct nlr_spec_has_is_active_for_iter<
+    Spec,
+    std::void_t<decltype(Spec::is_active_for_iter(
+        std::declval<const neighbor_loop_args_iterative&>(),
+        int{},
+        int{}))>>
+    : std::true_type {};
+
+template <typename Spec>
+constexpr bool nlr_spec_has_is_active_for_iter_v =
+    nlr_spec_has_is_active_for_iter<Spec>::value;
+
 /* ============================================================================
  * Iteration driver contract
  *
@@ -1798,6 +1837,8 @@ struct NlrIterDriver {
     std::vector<typename Spec::ActiveData *> mode_a_d_actives;       /* [num_subgroups]; call-lifetime device staging reused across iters */
     std::vector<typename Spec::AccumData  *> mode_a_d_accums;        /* [num_subgroups]; call-lifetime shared staging reused across iters */
     std::vector<int>                         mode_a_stage_cap;       /* [num_subgroups]; capacity of mode_a_d_actives/accums */
+    std::vector<int *>                       mode_a_iter_slots;      /* [num_subgroups]; filtered per-iter active slots (is_active_for_iter) */
+    std::vector<int>                         mode_a_iter_slots_cap;  /* [num_subgroups]; capacity of mode_a_iter_slots */
 
 
 
