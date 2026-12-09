@@ -1341,17 +1341,15 @@ static void mode_b_remote_evaluate_into_buffer(
                         m.n_nodes += nn;
                     }
                 }
-                /* Deterministic active-ordered merge (prefix offsets + OpenMP scatter). */
-                std::vector<int> node_off_aa((size_t) N + 1, 0);
+                /* Deterministic active-ordered merge (prefix offsets in meta[aa].node_off + OpenMP scatter). */
                 size_t total_recs = 0, total_nodes = 0;
                 for(int aa = 0; aa < N; aa++) {
                     csr_rec_off[aa] = (int) total_recs;
-                    node_off_aa[(size_t) aa] = (int) total_nodes;
+                    meta[aa].node_off = (int) total_nodes;
                     total_recs += (size_t) meta[aa].n_recs;
                     total_nodes += (size_t) meta[aa].n_nodes;
                 }
                 csr_rec_off[N] = (int) total_recs;
-                node_off_aa[(size_t) N] = (int) total_nodes;
                 csr_recs.resize(total_recs);
                 csr_nodes.resize(total_nodes);
 #ifdef _OPENMP
@@ -1363,7 +1361,7 @@ static void mode_b_remote_evaluate_into_buffer(
                     const std::vector<FusedExportRec>& lrecs = trecs[m.tid];
                     const std::vector<int>& lnodes = tnodes[m.tid];
                     int rcur = csr_rec_off[aa];
-                    int ncur = node_off_aa[(size_t) aa];
+                    int ncur = m.node_off;
                     for(int rr = 0; rr < m.n_recs; rr++) {
                         FusedExportRec rec = lrecs[m.rec_off + rr];
                         const int local_node_off = rec.node_off;   /* thread-segment-relative */

@@ -248,9 +248,10 @@ void force_update_tree(void)
      * already at its target time, so it cannot bring their mirror up to date and refuses to run
      * (gpu_force_drift_nodes). A tree built after that drift is exempt: the build rewrote every
      * node and every mirror.
-     * On host-resident AoS trees (GPU_TREE_NODE_ARRAYS_PLACEMENT != 2, e.g. Frontier MI250X),
-     * TreeUpdateHostBelowActive defaults to INT_MAX in begrun.cc so default runs use host OpenMP
-     * while honoring any explicit user TreeUpdateHostBelowActive value (0 or positive). */
+     * On GPU builds with host-resident AoS trees (GPU_TREE_NODE_ARRAYS_PLACEMENT != 2) and
+     * GPU_TREE_PASSES_ON_DEVICE off (e.g. Frontier MI250X), TreeUpdateHostBelowActive defaults
+     * to INT_MAX in begrun.cc so default runs use host OpenMP while honoring any explicit user
+     * TreeUpdateHostBelowActive value (0 or positive). */
     const int host_drifted_nodes_now = !gpu_gravity_tree_nodes_current_at(All.Ti_Current)
                                        && (force_host_lazy_drift_ti() == All.Ti_Current);
     const long long n_kicks = (long long) ActiveParticleList.size();
