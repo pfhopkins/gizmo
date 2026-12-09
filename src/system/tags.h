@@ -127,4 +127,6 @@
 #define TAG_MODE_D_REPLY_SEGMENT     (TAG_MODE_B_BASE + 6)
 #define TAG_ALLGATHERV_P2P           320      /*!< mpi_allgatherv_chunked.h: point-to-point recursive-doubling/ring Allgatherv (distinct from SUBFIND 201..233 and Mode B/D 300..306) */
 #define TAG_ALLTOALLV_P2P            321      /*!< mpi_alltoallv_typed.h: sparse non-blocking point-to-point Alltoallv over nonzero peers */
+#define TAG_LET_KINDS                322      /*!< let_pack.cc: direct P2P LET record kind bytes into flat_recv */
+#define TAG_LET_PAY                  323      /*!< let_pack.cc: direct P2P LET padded record payload bytes into flat_recv */
 

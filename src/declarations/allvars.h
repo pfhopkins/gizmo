@@ -637,6 +637,7 @@ enum iofields
   IO_SFR,
   IO_AGE,
   IO_GRAINSIZE,
+  IO_GRAIN_COMPOSITION,
   IO_DUST_TO_GAS, 
   IO_GRAINTYPE,
   IO_HSMS,
@@ -721,6 +722,8 @@ enum iofields
   IO_EOS_RECENT_YIELD_MEMORY,
   IO_EOS_STRENGTH_FRACTION,
   IO_CBE_MOMENTS,
+  IO_CBE_GAS_MOMENTS,
+  IO_CBE_RAD_MOMENTS,
   IO_EOSCOMP,
   IO_EOSPHASE,
   IO_PARTVEL,
@@ -784,6 +787,7 @@ enum iofields
   IO_SINGLE_STAR_BIRTH_DENSITY,   /* single stars: gas density of the parent cell at birth */
 #endif
 #endif
+  IO_SPAWNED_EJECTA_ORIGIN,
   IO_LASTENTRY			/* This should be kept - it signals the end of the list */
 };
 

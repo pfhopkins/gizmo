@@ -358,9 +358,13 @@ double cosmic_ray_courant_dt(double L_particle, double cr_speed) {return 0.4 * (
 /* Courant step of the reduced-speed-of-light radiation (M1, ray-grid) in cell p of (comoving) size L_particle */
 double radiation_courant_dt(int p, double L_particle)
 {
-    double dt_courant = All.CourantFac * (L_particle*All.cf_atime) / C_LIGHT_CODE_REDUCED; /* courant-type criterion, using the reduced speed of light */
+    double v_face_mag = 0;
+#if defined(CBE_INTEGRATOR_RADIATION) && !defined(FREEZE_HYDRO)
+    v_face_mag = P[p].Vel.norm()/All.cf_atime;
+#endif
+    double dt_courant = All.CourantFac * (L_particle*All.cf_atime) / (C_LIGHT_CODE_REDUCED + v_face_mag);
 #if defined(SINGLE_STAR_STARFORGE_DEFAULTS)
-    dt_courant = 0.4 * (L_particle*All.cf_atime) / C_LIGHT_CODE_REDUCED; /* hacked here for starforge, where mike's experimentation suggests we can get away with a slightly larger courant factor. remains experimental. courant-type criterion, using the reduced speed of light - here we hardcode the most aggressive possible Courant factor as an optimization */
+    dt_courant = 0.4 * (L_particle*All.cf_atime) / (C_LIGHT_CODE_REDUCED + v_face_mag);
 #ifdef SINK_WIND_SPAWN
     if((CellP[p].MaxSignalVel > 0.5*C_LIGHT_CODE_REDUCED) || (P[p].ID == All.SpawnedWindCellID && P[p].Type == 0)) {dt_courant *= 0.5;} // be more careful if this is a jet cell or there are transluminal velocities
 #endif
@@ -607,8 +611,8 @@ integertime get_timestep(int p,		/*!< particle index */
 #endif
         }
 
-#if defined(CBE_INTEGRATOR)
-        if(CBE_INTEGRATOR_DOES_TYPE(P[p].Type))
+#if defined(CBE_INTEGRATOR_OWN_MESH)
+        if(CBE_INTEGRATOR_MASSIVE_DOES_TYPE(P[p].Type))
         {   /* CBE moment-flux acceleration enters the accel timestep like HydroAccel does for gas;
              * reduces to the hydro acceleration when all bases are identical isotropic Gaussians */
             double a_cbe[3]; cbe_particle_moment_accel(p, a_cbe);
@@ -634,8 +638,8 @@ integertime get_timestep(int p,		/*!< particle index */
         return flag;
     }
     {double h_for_accel_dt = KERNEL_CORE_SIZE * ForceSoftening_KernelRadius(p);
-#if defined(CBE_INTEGRATOR)
-    if(CBE_INTEGRATOR_DOES_TYPE(P[p].Type)) {h_for_accel_dt = KERNEL_CORE_SIZE * Get_Particle_Size_AGS(p);} /* AGS particle size, not force-softening, like gas */
+#if defined(CBE_INTEGRATOR_OWN_MESH)
+    if(CBE_INTEGRATOR_MASSIVE_DOES_TYPE(P[p].Type)) {h_for_accel_dt = KERNEL_CORE_SIZE * Get_Particle_Size_AGS(p);} /* AGS particle size, not force-softening, like gas */
 #endif
     if(h_for_accel_dt <= 0) {h_for_accel_dt = P[p].Get_Particle_Size() * All.cf_atime;} /* a particle without a force softening (e.g. grains without gravity, or an element whose type changed this step before its softening was refreshed) uses the inter-particle spacing as the characteristic length scale */
     dt = sqrt(2 * All.ErrTolIntAccuracy * All.cf_atime * h_for_accel_dt / ac);}
@@ -762,7 +766,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
        AGS_vsig existence), NOT on ADAPTIVE_GRAVSOFT_FORALL alone -- that flag is
        only one of several triggers (SIDM / fuzzy / CBE also need this limiter). */
     int need_agscfl = 0;
-#if defined(CBE_INTEGRATOR)
+#if defined(CBE_INTEGRATOR_OWN_MESH)
     int need_cbe_agscfl = 0;
 #endif
 #ifdef ADAPTIVE_GRAVSOFT_FORALL
@@ -771,8 +775,8 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 #ifdef DM_SIDM
     if((1 << P[p].Type) & (DM_SIDM)) {need_agscfl = 1;}
 #endif
-#if defined(CBE_INTEGRATOR)
-    if(CBE_INTEGRATOR_DOES_TYPE(P[p].Type))
+#if defined(CBE_INTEGRATOR_OWN_MESH)
+    if(CBE_INTEGRATOR_MASSIVE_DOES_TYPE(P[p].Type))
     {
         need_agscfl = 1;
         need_cbe_agscfl = 1; /* CBE-moment-flux particle: gets the stricter factor below */
@@ -786,7 +790,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
         double dt_divv = 0.1 / (MIN_REAL_NUMBER + All.cf_a2inv*fabs(P[p].Particle_DivVel)); // with new integration accuracy in gravtree, we may not need to be super-conservative here. old code used pre-factor 0.25 here, see if we can get away with the larger value which is standard for gas below
         if(dt_divv < dt) {dt = dt_divv;}
         double dt_cour = 2. * All.CourantFac * (Get_Particle_Size_AGS(p)*All.cf_atime) / (MIN_REAL_NUMBER + 0.5*P[p].AGS_vsig); // can be generous here, really the signal velocity isn't that important in the collisionless case, but it is important with some of the physics above //
-#if defined(CBE_INTEGRATOR)
+#if defined(CBE_INTEGRATOR_OWN_MESH)
 #if defined(CBE_INTEGRATOR_RP_GAUSSIAN)
         if(need_cbe_agscfl) {dt_cour *= 0.25;} // stricter criterion for CBE moment fluxes (CBE particles only, not other AGS-CFL types) //
 #else
@@ -841,7 +845,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
         csnd = sqrt(csnd);
         double L_particle = P[p].Get_Particle_Size();
         dt_courant = 0.5 * All.CourantFac * (L_particle*All.cf_atime) / csnd;
-#if defined(GRAIN_BACKREACTION)
+#if defined(GRAIN_BACKREACTION) || defined(CBE_INTEGRATOR_DUST)
         if(6.*P[p].Grain_AccelTimeMin < dt_courant) {dt_courant = 6.*P[p].Grain_AccelTimeMin;}
 #endif
 #if defined(GRAIN_LORENTZFORCE) && defined(GRAIN_RDI_TESTPROBLEM)
@@ -875,6 +879,30 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
             csnd = 0.5 * CellP[p].MaxSignalVel ;
             double L_particle = P[p].Get_Particle_Size();
             dt_courant = gas_courant_dt(p, L_particle);
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+            double m_cbe = 0;
+            for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++)
+                m_cbe += DMAX(CellP[p].CBE_basis_moments[kb][0], 0.0);
+            if(m_cbe > 0) {
+#ifdef CBE_INTEGRATOR_RP_GAUSSIAN
+                const double cbe_courant_fac = 0.25;
+#else
+                const double cbe_courant_fac = 0.125;
+#endif
+                if(CellP[p].CBE_MaxSignalVel > 0) {
+                    const double dt_cbe = 2.0 * All.CourantFac * cbe_courant_fac
+                                        * (L_particle * All.cf_atime) / CellP[p].CBE_MaxSignalVel;
+                    dt_courant = DMIN(dt_courant, dt_cbe);
+                }
+                for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++) {
+                    const double m_eff = DMAX(CellP[p].CBE_basis_moments[kb][0],
+                                              All.CBEMassEffFloor * m_cbe);
+                    const double rate = CellP[p].CBE_basis_out_mass_dt[kb];
+                    if(rate > MIN_REAL_NUMBER)
+                        dt_courant = DMIN(dt_courant, 0.1 * m_eff / rate);
+                }
+            }
+#endif
             if(dt_courant < dt) dt = dt_courant;
 #ifdef GENERAL_RELATIVITY
             {
@@ -1078,12 +1106,26 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 #endif
 
 
-#if defined(RADTRANSFER)
+#if defined(RADTRANSFER) && (!defined(CBE_INTEGRATOR_RADIATION) || defined(CBE_INTEGRATOR_ON_GAS_MESH))
             {
+#if defined(CBE_INTEGRATOR_RADIATION)
+                double dt_rad=radiation_courant_dt(p,L_particle);
+                dt_courant=dt_rad;
+#if defined(RT_CHEM_PHOTOION) && defined(RT_TIMESTEP_LIMIT_RECOMBINATION)
+                double ne_cgs=CellP[p].Density*All.cf_a3inv*UNIT_DENSITY_IN_NHCGS;
+                double dt_recombination=All.CourantFac*(3.3e12/ne_cgs)/UNIT_TIME_IN_CGS;
+                double dE_dt=0; for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) dE_dt+=CellP[p].CBE_Rad_moments_dt[RT_FREQ_BIN_H0][kb][0];
+                double dt_change=1.e10*dt;
+                if(CellP[p].Rad_E_gamma[RT_FREQ_BIN_H0]>0&&fabs(dE_dt)>0) dt_change=CellP[p].Rad_E_gamma[RT_FREQ_BIN_H0]/fabs(dE_dt);
+                dt_recombination=DMIN(DMAX(dt_recombination,dt_change),DMAX(dt_courant,dt_rad));
+                if(dt_recombination<dt_rad) dt_rad=dt_recombination;
+#endif
+#else
 #ifdef SUPER_TIMESTEP_DIFFUSION
                 double dt_rad = radiation_transport_dt(p, dt, L_particle, csnd, dt_prefac_diffusion, &dt_courant, &dt_superstep_explicit);
 #else
                 double dt_rad = radiation_transport_dt(p, dt, L_particle, csnd, dt_prefac_diffusion, &dt_courant, NULL);
+#endif
 #endif
                 if(dt_rad < dt) {
 #ifdef TRANSPORT_SUBCYCLE
@@ -1126,7 +1168,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
             }
 #endif
 
-#if defined(GRAIN_BACKREACTION)
+#if defined(GRAIN_BACKREACTION) || (defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_ON_GAS_MESH))
             if(6.*P[p].Grain_AccelTimeMin < dt) {dt = 6.*P[p].Grain_AccelTimeMin;}
 #endif
 
@@ -1396,7 +1438,12 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
     if((P[p].Type==5) || (P[p].Type==0 && P[p].ID==All.SpawnedWindCellID && CellP[p].IniDen<0)) {if(dt>All.Sink_spawn_injectionradius/All.Sink_outflow_velocity && All.Sink_spawn_injectionradius>0 && All.Sink_outflow_velocity>0) {dt=All.Sink_spawn_injectionradius/All.Sink_outflow_velocity;}}
 #endif
 #endif // SINK_PARTICLES
-    
+
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+    if(CBE_INTEGRATOR_RAD_DOES_TYPE(P[p].Type))
+        dt = All.CourantFac * KERNEL_CORE_SIZE * Get_Particle_Size_AGS(p) * All.cf_atime
+             / (2.0 * C_LIGHT_CODE_REDUCED);
+#endif
 
 
 

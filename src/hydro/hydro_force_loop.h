@@ -31,6 +31,9 @@
 #include "../mesh/mode_b_local_walker.h"      /* MODE_B_SEARCH_*, MODE_B_RADIUS_* */
 #include "../core/timestep_functions.h"       /* get_particle_timestep_in_physical */
 #include "hydro_structs.h"                    /* hydro_data_in / hydro_data_out */
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+#include "../sidm/cbe_integrator_flux_functions.h"
+#endif
 
 /* reimann.h provides Input_vec_Riemann / Riemann_outputs / Riemann_solver
  * used inside hydro_core_meshless_functions.h (transitively included by
@@ -263,6 +266,24 @@ struct HydroForceSpec
             local.RestMassDensity = active.enabled ? gr_get_primitive_density(kc[i].Density, kc[i].VelPred, gri, gri->limiter) : 0;
         }
 #endif
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+        local.CBE_Rad_dt_face=get_particle_timestep_in_physical(i,kp);
+        for(int kf=0;kf<N_RT_FREQ_BINS;kf++) {
+            local.Rad_Kappa[kf]=kc[i].Rad_Kappa[kf];
+            for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) for(int km=0;km<9;km++)
+                local.CBE_Rad_moments_pred[kf][kb][km]=kc[i].CBE_Rad_moments_pred[kf][kb][km];
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+            for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) for(int km=0;km<9;km++) for(int kd=0;kd<3;kd++)
+                local.CBE_Rad_gradients[kf][kb][km][kd]=kc[i].CBE_Rad_gradients[kf][kb][km][kd];
+#endif
+        }
+#ifdef RT_INFRARED
+        for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) local.CBE_Rad_IR_S_pred[kb]=kc[i].CBE_Rad_IR_S_pred[kb];
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+        for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) for(int kd=0;kd<3;kd++) local.CBE_Rad_IR_S_gradients[kb][kd]=kc[i].CBE_Rad_IR_S_gradients[kb][kd];
+#endif
+#endif
+#endif
         local.Pressure          = kc[i].Pressure;
         local.ConditionNumber   = kc[i].ConditionNumber;
 #ifdef MHD_CONSTRAINED_GRADIENT
@@ -284,6 +305,27 @@ struct HydroForceSpec
 #endif
         local.NV_T                = kc[i].NV_T;
         local.TimeBin             = kp[i].TimeBin;
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+#ifdef CBE_INTEGRATOR_DUST
+        local.CBE_GrainSize = (kp[i].Grain_Size > 0) ? kp[i].Grain_Size : All.Grain_Size_Min;
+#ifdef GRAIN_EVOLUTION
+        for(int gs=0;gs<GRAIN_NUM_SPECIES;gs++) local.CBE_DustComposition[gs]=kp[i].Composition[gs];
+#endif
+#endif
+        for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++) {
+            for(int km = 0; km < CBE_INTEGRATOR_NMOMENTS; km++) {
+                local.CBE_basis_moments_pred[kb][km] = kc[i].CBE_basis_moments_pred[kb][km];
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+                for(int kd = 0; kd < 3; kd++)
+                    local.Gradients_CBE_basis_moments[kb][km][kd] = kc[i].Gradients_CBE_basis_moments[kb][km][kd];
+#endif
+            }
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+            for(int kd = 0; kd < 3; kd++)
+                local.Gradients_CBE_prev_rho[kb][kd] = kc[i].Gradients_CBE_prev_rho[kb][kd];
+#endif
+        }
+#endif
 #ifdef MAGNETIC
         local.BPred       = active.enabled ? kc[i].Bfield() : Vec3<double>{};  /* Bfield() divides by Mass */
         local.Gradients.B = kc[i].Gradients.B;
@@ -536,6 +578,27 @@ struct HydroForceSpec
         MERGE_ADD(DtInternalEnergy_FromConduction);
 #endif
         MERGE_MAX(MaxSignalVel);
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+        for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++) {
+            for(int km = 0; km < CBE_INTEGRATOR_NMOMENTS; km++)
+                dst.CBE_basis_moments_dt[kb][km] += src.CBE_basis_moments_dt[kb][km];
+            dst.CBE_basis_out_mass_dt[kb] += src.CBE_basis_out_mass_dt[kb];
+        }
+        MERGE_MAX(CBE_MaxSignalVel);
+#ifdef CBE_INTEGRATOR_DUST
+        MERGE_ADD(CBE_GrainNumber_dt);
+#ifdef GRAIN_EVOLUTION
+        for(int gs=0;gs<GRAIN_NUM_SPECIES;gs++) dst.CBE_DustSpeciesMass_dt[gs] += src.CBE_DustSpeciesMass_dt[gs];
+#endif
+#endif
+#endif
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+        for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) for(int km=0;km<9;km++)
+            dst.CBE_Rad_moments_dt[kf][kb][km] += src.CBE_Rad_moments_dt[kf][kb][km];
+#ifdef RT_INFRARED
+        for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) dst.CBE_Rad_IR_S_dt[kb] += src.CBE_Rad_IR_S_dt[kb];
+#endif
+#endif
 #ifdef OUTPUT_SHOCK_MACH_NUMBER
         MERGE_MAX(MaxShockMachNumber);
 #endif

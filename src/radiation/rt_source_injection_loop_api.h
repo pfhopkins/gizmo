@@ -39,6 +39,10 @@ void rt_source_injection_run_loop(const int *active_src,
                                    int num_active,
                                    int any_active_sink);
 
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+void rt_source_injection_release_touched_tracker(void);
+#endif
+
 #endif /* RT_SOURCE_INJECTION */
 
 #endif /* RT_SOURCE_INJECTION_LOOP_API_H */

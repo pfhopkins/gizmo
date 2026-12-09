@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <cmath>
 #include <Kokkos_Core.hpp>
 
@@ -101,8 +102,13 @@ void HydroForceSpec::populate_device_context(const neighbor_loop_args& args,
     ctx.ismdc_uvm = nullptr;
 #endif
     ctx.wakeup_dirty_base = WakeupDirty;   /* global UVM sidecar base; kernel marks WakeupDirty[j] on wakeup */
-    ctx.TimeBinActive_uvm = (int *) gizmo_gpu_alloc_shared(TIMEBINS * sizeof(int), NULL);
-    ctx.need_wakeup_uvm = (int *) gizmo_gpu_alloc_shared(sizeof(int), NULL);
+    if(ctx.host_only) {
+        ctx.TimeBinActive_uvm = new (std::nothrow) int[TIMEBINS];
+        ctx.need_wakeup_uvm = new (std::nothrow) int[1];
+    } else {
+        ctx.TimeBinActive_uvm = (int *) gizmo_gpu_alloc_shared(TIMEBINS * sizeof(int), NULL);
+        ctx.need_wakeup_uvm = (int *) gizmo_gpu_alloc_shared(sizeof(int), NULL);
+    }
     if(!ctx.TimeBinActive_uvm || !ctx.need_wakeup_uvm) {
         ctx.populate_failed = 1;
         gizmo_request_controlled_stop(7722,
@@ -131,9 +137,13 @@ void HydroForceSpec::populate_device_context(const neighbor_loop_args& args,
             }
         }
         const size_t ismdc_bytes = (size_t)args.num_active * n_ismdc * sizeof(double);
-        ctx.ismdc_uvm = (double *) gizmo_gpu_alloc_shared(ismdc_bytes, NULL);
-        if(ctx.ismdc_uvm) { memcpy(ctx.ismdc_uvm, ismdc_host, ismdc_bytes); }
-        delete[] ismdc_host;
+        if(ctx.host_only) {
+            ctx.ismdc_uvm = ismdc_host;
+        } else {
+            ctx.ismdc_uvm = (double *) gizmo_gpu_alloc_shared(ismdc_bytes, NULL);
+            if(ctx.ismdc_uvm) { memcpy(ctx.ismdc_uvm, ismdc_host, ismdc_bytes); }
+            delete[] ismdc_host;
+        }
         if(!ctx.ismdc_uvm) {
             ctx.populate_failed = 1;
             char msg[256];
@@ -154,17 +164,20 @@ void HydroForceSpec::cleanup_device_context(const neighbor_loop_args& /*args*/,
 #if defined(GALSF_ISMDUSTCHEM_MODEL) && (defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME)))
     /* Allocated by populate_device_context on this same ctx; freed here. */
     if(ctx.ismdc_uvm) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.ismdc_uvm);
+        if(ctx.host_only) { delete[] ctx.ismdc_uvm; }
+        else              { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.ismdc_uvm); }
         ctx.ismdc_uvm = nullptr;
     }
 #endif
     if(ctx.need_wakeup_uvm) {
         if(*ctx.need_wakeup_uvm) { NeedToWakeupParticles_local = 1; }
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.need_wakeup_uvm);
+        if(ctx.host_only) { delete[] ctx.need_wakeup_uvm; }
+        else              { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.need_wakeup_uvm); }
         ctx.need_wakeup_uvm = nullptr;
     }
     if(ctx.TimeBinActive_uvm) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.TimeBinActive_uvm);
+        if(ctx.host_only) { delete[] ctx.TimeBinActive_uvm; }
+        else              { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.TimeBinActive_uvm); }
         ctx.TimeBinActive_uvm = nullptr;
     }
 }
@@ -301,6 +314,28 @@ void HydroForceSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
 
     CellP[i].HydroAccel       += out->Acc;
     CellP[i].DtInternalEnergy += out->DtInternalEnergy;
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+    for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++) {
+        for(int km = 0; km < CBE_INTEGRATOR_NMOMENTS; km++)
+            CellP[i].CBE_basis_moments_dt[kb][km] += out->CBE_basis_moments_dt[kb][km];
+        CellP[i].CBE_basis_out_mass_dt[kb] += out->CBE_basis_out_mass_dt[kb];
+    }
+    CellP[i].CBE_MaxSignalVel = DMAX(CellP[i].CBE_MaxSignalVel, out->CBE_MaxSignalVel);
+#ifdef CBE_INTEGRATOR_DUST
+    CellP[i].CBE_GrainNumber_dt += out->CBE_GrainNumber_dt;
+#ifdef GRAIN_EVOLUTION
+    for(int gs=0;gs<GRAIN_NUM_SPECIES;gs++)
+        CellP[i].CBE_DustSpeciesMass_dt[gs] += out->CBE_DustSpeciesMass_dt[gs];
+#endif
+#endif
+#endif
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) for(int km=0;km<9;km++)
+        CellP[i].CBE_Rad_moments_dt[kf][kb][km] += out->CBE_Rad_moments_dt[kf][kb][km];
+#ifdef RT_INFRARED
+    for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) CellP[i].CBE_Rad_IR_S_dt[kb] += out->CBE_Rad_IR_S_dt[kb];
+#endif
+#endif
 #ifdef GENERAL_RELATIVITY
     CellP[i].DtVolume += out->DtVolume;
 #endif
@@ -438,6 +473,13 @@ struct pre_hydro_force_ghost_payload {
     decltype(CellP[0].Gradients) Gradients;
     MyFloat MaxSignalVel;
     int     wakeup;
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+    MyDouble CBE_MaxSignalVel;
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+    MyDouble Gradients_CBE_basis_moments[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS][3];
+    MyDouble Gradients_CBE_prev_rho[CBE_INTEGRATOR_NBASIS][3];
+#endif
+#endif
 #ifdef MHD_CONSTRAINED_GRADIENT
     int     FlagForConstrainedGradients;
     Vec3<MyDouble> Face_Area;
@@ -462,6 +504,18 @@ struct pre_hydro_force_ghost_payload {
 #endif
 #ifdef RADTRANSFER
     MyFloat Rad_Kappa[N_RT_FREQ_BINS];
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    MyFloat CBE_Rad_moments_pred[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+    float CBE_Rad_gradients[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9][3];
+#endif
+#ifdef RT_INFRARED
+    MyFloat CBE_Rad_IR_S_pred[CBE_INTEGRATOR_NBASIS];
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+    float CBE_Rad_IR_S_gradients[CBE_INTEGRATOR_NBASIS][3];
+#endif
+#endif
+#endif
 #if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
     MyFloat Rad_Flux_Limiter[N_RT_FREQ_BINS];
 #endif
@@ -500,6 +554,15 @@ static void pre_hydro_force_ghost_pack(int index, char *dst)
         p.Gradients    = CellP[index].Gradients;
         p.MaxSignalVel = CellP[index].MaxSignalVel;
         p.wakeup       = P[index].wakeup;
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+        p.CBE_MaxSignalVel = CellP[index].CBE_MaxSignalVel;
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+        memcpy(p.Gradients_CBE_basis_moments, CellP[index].Gradients_CBE_basis_moments,
+               sizeof(p.Gradients_CBE_basis_moments));
+        memcpy(p.Gradients_CBE_prev_rho, CellP[index].Gradients_CBE_prev_rho,
+               sizeof(p.Gradients_CBE_prev_rho));
+#endif
+#endif
 #ifdef MHD_CONSTRAINED_GRADIENT
         p.FlagForConstrainedGradients = CellP[index].FlagForConstrainedGradients;
         p.Face_Area = CellP[index].Face_Area;
@@ -524,6 +587,18 @@ static void pre_hydro_force_ghost_pack(int index, char *dst)
 #endif
 #ifdef RADTRANSFER
         for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) { p.Rad_Kappa[kf] = CellP[index].Rad_Kappa[kf]; }
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+        memcpy(p.CBE_Rad_moments_pred,CellP[index].CBE_Rad_moments_pred,sizeof(p.CBE_Rad_moments_pred));
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+        memcpy(p.CBE_Rad_gradients,CellP[index].CBE_Rad_gradients,sizeof(p.CBE_Rad_gradients));
+#endif
+#ifdef RT_INFRARED
+        memcpy(p.CBE_Rad_IR_S_pred,CellP[index].CBE_Rad_IR_S_pred,sizeof(p.CBE_Rad_IR_S_pred));
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+        memcpy(p.CBE_Rad_IR_S_gradients,CellP[index].CBE_Rad_IR_S_gradients,sizeof(p.CBE_Rad_IR_S_gradients));
+#endif
+#endif
+#endif
 #if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
         for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) { p.Rad_Flux_Limiter[kf] = CellP[index].Rad_Flux_Limiter[kf]; }
 #endif
@@ -563,6 +638,15 @@ static void pre_hydro_force_ghost_unpack(int index, const char *src)
     CellP[index].Gradients    = p.Gradients;
     CellP[index].MaxSignalVel = p.MaxSignalVel;
     P[index].wakeup           = p.wakeup;
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+    CellP[index].CBE_MaxSignalVel = p.CBE_MaxSignalVel;
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+    memcpy(CellP[index].Gradients_CBE_basis_moments, p.Gradients_CBE_basis_moments,
+           sizeof(p.Gradients_CBE_basis_moments));
+    memcpy(CellP[index].Gradients_CBE_prev_rho, p.Gradients_CBE_prev_rho,
+           sizeof(p.Gradients_CBE_prev_rho));
+#endif
+#endif
 #ifdef MHD_CONSTRAINED_GRADIENT
     CellP[index].FlagForConstrainedGradients = p.FlagForConstrainedGradients;
     CellP[index].Face_Area = p.Face_Area;
@@ -587,6 +671,18 @@ static void pre_hydro_force_ghost_unpack(int index, const char *src)
 #endif
 #ifdef RADTRANSFER
     for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) { CellP[index].Rad_Kappa[kf] = p.Rad_Kappa[kf]; }
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    memcpy(CellP[index].CBE_Rad_moments_pred,p.CBE_Rad_moments_pred,sizeof(p.CBE_Rad_moments_pred));
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+    memcpy(CellP[index].CBE_Rad_gradients,p.CBE_Rad_gradients,sizeof(p.CBE_Rad_gradients));
+#endif
+#ifdef RT_INFRARED
+    memcpy(CellP[index].CBE_Rad_IR_S_pred,p.CBE_Rad_IR_S_pred,sizeof(p.CBE_Rad_IR_S_pred));
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+    memcpy(CellP[index].CBE_Rad_IR_S_gradients,p.CBE_Rad_IR_S_gradients,sizeof(p.CBE_Rad_IR_S_gradients));
+#endif
+#endif
+#endif
 #if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
     for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) { CellP[index].Rad_Flux_Limiter[kf] = p.Rad_Flux_Limiter[kf]; }
 #endif

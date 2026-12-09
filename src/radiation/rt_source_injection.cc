@@ -155,6 +155,9 @@ void rt_source_injection(void)
 {
     PRINT_STATUS(" ..injecting radiation onto grid for RHD steps");
     rt_source_injection_initial_operations_preloop(); /* operations before the main loop */
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    cbe_rad_source_packet_normalize();
+#endif
 
     /* Build LOCAL active source list + per-source LocalIn pack on host.
      * rt_source_injection_fill_local clears P[i].Sink_accreted_photon_energy

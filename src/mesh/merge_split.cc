@@ -26,8 +26,15 @@
 #include "../mesh/gpu_neighbor_list.h" /* gizmo_mark_kernel_radius_dirty_* */
 #include "../mesh/ghost_exchange_functions.h" /* gx_pair_accept_wrap_and_test: the canonical pair accept */
 #include "../system/gpu_particles_arena.h"
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+#include "../sidm/cbe_integrator_functions.h"
+#endif
+#ifdef CBE_INTEGRATOR_RADIATION
+#include "../radiation/rt_functions.h"
+#endif
 
 #include <vector>
+#include <algorithm>
 #include <set>
 #include <array>
 #include "../mesh/gpu_neighbor_list.h"
@@ -60,7 +67,35 @@ static Vec3<double> merged_position(int i, int j);
 #ifndef MERGE_SPLIT_MAX_KINETIC_DISSIPATION_FRACTION
 #define MERGE_SPLIT_MAX_KINETIC_DISSIPATION_FRACTION (0.5)
 #endif
+#if defined(GALSF_FB_MECHANICAL_SNE_SPAWN)
+[[maybe_unused]] static bool is_type4_spawned_ejecta(int i)
+{
+    return P[i].Type == 0 && P[i].ID == All.SpawnedWindCellID && CellP[i].SpawnedEjectaOrigin == 1;
+}
+#endif
+#if defined(SINK_SPAWN_MERGE_WHEN_AMBIENT) || (defined(GALSF_FB_MECHANICAL_SNE_SPAWN) && !defined(SINK_SPAWN_MERGE_ANY_NEIGHBOR) && !defined(SINK_SPAWN_NO_MERGE))
+#define BUILD_SPAWN_AMBIENT_RETIREMENT
+static bool apply_spawn_ambient_retirement(int i)
+{
+#ifdef SINK_SPAWN_MERGE_WHEN_AMBIENT
+    return P[i].Type == 0 && P[i].ID == All.SpawnedWindCellID;
+#else
+    return is_type4_spawned_ejecta(i);
+#endif
+}
+#endif
+#if defined(MERGE_SPLIT_LIMIT_KINETIC_DISSIPATION) || (defined(GALSF_FB_MECHANICAL_SNE_SPAWN) && !defined(MERGE_SPLIT_ALLOW_KINETIC_DISSIPATION) && !defined(SINK_SPAWN_NO_MERGE))
+#define BUILD_SPAWN_KINETIC_RETIREMENT
+static bool apply_spawn_kinetic_retirement(int i)
+{
 #ifdef MERGE_SPLIT_LIMIT_KINETIC_DISSIPATION
+    return P[i].Type == 0 && P[i].ID == All.SpawnedWindCellID;
+#else
+    return is_type4_spawned_ejecta(i);
+#endif
+}
+#endif
+#ifdef BUILD_SPAWN_KINETIC_RETIREMENT
 /*! Fraction of the energy involved in a candidate merger which is kinetic, KE_com/(KE_com+E_light).
     A merge conserves momentum but not energy: it thermalizes KE_com = (1/2)*mu*|dv|^2, which cooling
     then radiates away, so where that dominates the merge acts as an unresolved shock. Normalized to
@@ -517,18 +552,29 @@ void merge_and_split_particles(void)
                                                         (double)P[i].Pos[2] - P[j_c].Pos[2], h_src, 0.0, NGB_SEARCH_ONEWAY);};
 #ifdef SINK_WIND_SPAWN
                 const int is_spawned_i = (P[i].ID==All.SpawnedWindCellID && P[i].Type==0);
-#ifdef SINK_SPAWN_MERGE_WHEN_AMBIENT
+#ifdef BUILD_SPAWN_AMBIENT_RETIREMENT
                 /* Judge retirement against the bulk flow the cell is joining rather than against
                    whichever single neighbour happens to be picked as the merge target. Spawned cells are
                    excluded from the average: a jet cell among jet cells is still resolving the outflow. */
                 Vec3<double> v_ambient = {0,0,0}; double m_ambient=0, cs_ambient=0, lnu_ambient=0;
-                if (is_spawned_i) {
+                const bool apply_ambient_i = apply_spawn_ambient_retirement(i);
+                if (apply_ambient_i) {
                     for (int64_t na = nl_start; na < nl_end; na++) {
                         int j_amb = gnl_neighbors[na];
                         if ((j_amb < 0) || (j_amb == i) || (j_amb >= local_count)) {continue;}
                         if (!in_source_kernel(j_amb)) {continue;}
                         if ((P[j_amb].Type != 0) || (P[j_amb].Mass <= 0)) {continue;}
                         if (P[j_amb].ID == All.SpawnedWindCellID) {continue;} /* ambient means non-spawned gas */
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+                        if (is_type4_spawned_ejecta(i)) {
+#ifdef HYDRO_MULTIFLUID
+                            if (!same_lagrangian_fluid_id(P[i].FluidType, P[j_amb].FluidType)) {continue;}
+#endif
+#if defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS)
+                            if (CellP[i].CompositionType != CellP[j_amb].CompositionType) {continue;}
+#endif
+                        }
+#endif
                         double w = P[j_amb].Mass;
                         for (int kv = 0; kv < 3; kv++) {v_ambient[kv] += w * P[j_amb].Vel[kv];}
                         cs_ambient += w * CellP[j_amb].effective_soundspeed();
@@ -550,7 +596,7 @@ void merge_and_split_particles(void)
                     if (P[i].Type==4 && P[j].Type==4) {m_eff=evaluate_starstar_merger_for_starcluster_particle_pair(i,j); if(m_eff<=0) {do_allow_merger=0;} else {do_allow_merger=1;}}
 #endif
 #ifdef SINK_WIND_SPAWN
-                    if (P[i].ID==All.SpawnedWindCellID && P[i].Type==0) {
+                    if (is_spawned_i) {
                         if (P[i].Mass>=MASS_THRESHOLD_FOR_WINDPROMO(i)) {
                             if ((P[j].ID != All.SpawnedWindCellID) || (P[j].Mass >= MASS_THRESHOLD_FOR_WINDPROMO(j))) {do_allow_merger *= 1;} else {do_allow_merger = 0;}
                         } else if (do_allow_merger) {
@@ -582,7 +628,7 @@ void merge_and_split_particles(void)
                        merged and unmerged outflows can be compared directly. */
                     if (is_spawned_i || (P[j].ID==All.SpawnedWindCellID && P[j].Type==0)) {do_allow_merger = 0;}
 #endif
-#ifdef SINK_SPAWN_MERGE_WHEN_AMBIENT
+#ifdef BUILD_SPAWN_AMBIENT_RETIREMENT
                     /* Retire a spawned cell only once it has actually joined the ambient medium, rather
                        than as soon as its velocity relative to one neighbour drops below that neighbour's
                        sound speed. The target must be normal gas, and the cell must be subsonic with
@@ -592,7 +638,7 @@ void merge_and_split_particles(void)
                        remaining a distinct phase. The thermal test compares specific internal energy and
                        not an entropic function, which is only a state function for a single-gamma ideal
                        gas; here gamma varies with composition and temperature. */
-                    if (is_spawned_i && do_allow_merger) {
+                    if (apply_ambient_i && do_allow_merger) {
                         if (P[j].ID == All.SpawnedWindCellID) {do_allow_merger = 0;}
                         else if (!(m_ambient > 0)) {do_allow_merger = 0;} /* still buried inside the outflow */
                         else {
@@ -601,16 +647,24 @@ void merge_and_split_particles(void)
                             else if (fabs(log(DMAX(CellP[i].InternalEnergyPred, MIN_REAL_NUMBER)) - lnu_ambient) > SINK_SPAWN_MERGE_MAX_THERMAL_CONTRAST) {do_allow_merger = 0;}
                         }
                     }
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+                    /* Retire Type-4 ejecta as a source so its own ambient test cannot be bypassed. */
+                    if (is_type4_spawned_ejecta(j) && apply_spawn_ambient_retirement(j)) {do_allow_merger = 0;}
 #endif
-#ifdef MERGE_SPLIT_LIMIT_KINETIC_DISSIPATION
+#endif
+#ifdef BUILD_SPAWN_KINETIC_RETIREMENT
                     /* Do not retire a spawned cell into a target if that would convert the majority of the
                        energy involved from kinetic into heat, which cooling then radiates: such a merge is
                        an artificial unresolved shock, and vetoing it lets the solver follow the shock.
                        Deliberately confined to spawned cells. De-refinement elsewhere is a resolution
                        policy, and applying a kinematic veto to it would suppress de-refinement wherever
                        these feedback modules happen to be compiled in. */
-                    if (do_allow_merger && is_spawned_i && (P[j].Type == 0) && (P[j].Mass > 0)) {
-                        if (merge_kinetic_dissipation_fraction(i,j) > MERGE_SPLIT_MAX_KINETIC_DISSIPATION_FRACTION) {do_allow_merger = 0;}
+                    if (do_allow_merger && P[j].Type == 0 && P[j].Mass > 0) {
+                        bool check_kinetic = apply_spawn_kinetic_retirement(i);
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+                        check_kinetic = check_kinetic || (is_type4_spawned_ejecta(j) && apply_spawn_kinetic_retirement(j));
+#endif
+                        if (check_kinetic && merge_kinetic_dissipation_fraction(i,j) > MERGE_SPLIT_MAX_KINETIC_DISSIPATION_FRACTION) {do_allow_merger = 0;}
                     }
 #endif
 #endif
@@ -863,6 +917,48 @@ int split_particle_i(int i, int n_particles_split, double r_near)
     {
         /* set the pointers equal to one another -- all quantities get copied, we only have to modify what needs changing */
         CellP[j] = CellP[i];
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+#ifdef CBE_INTEGRATOR_DUST
+        CellP[j].CBE_GrainNumber = mass_of_new_particle*CellP[i].CBE_GrainNumber;
+        CellP[i].CBE_GrainNumber -= CellP[j].CBE_GrainNumber;
+        CellP[j].CBE_GrainNumber_dt = mass_of_new_particle*CellP[i].CBE_GrainNumber_dt;
+        CellP[i].CBE_GrainNumber_dt -= CellP[j].CBE_GrainNumber_dt;
+#if defined(CBE_INTEGRATOR_DUST) && defined(GRAIN_EVOLUTION)
+        for(int s=0;s<GRAIN_NUM_SPECIES;s++) {
+            CellP[j].CBE_DustSpeciesMass[s]=mass_of_new_particle*CellP[i].CBE_DustSpeciesMass[s];
+            CellP[i].CBE_DustSpeciesMass[s]-=CellP[j].CBE_DustSpeciesMass[s];
+            CellP[j].CBE_DustSpeciesMass_dt[s]=mass_of_new_particle*CellP[i].CBE_DustSpeciesMass_dt[s];
+            CellP[i].CBE_DustSpeciesMass_dt[s]-=CellP[j].CBE_DustSpeciesMass_dt[s];
+        }
+#endif
+#endif
+        for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++) {
+            CellP[j].CBE_basis_out_mass_dt[kb] = mass_of_new_particle * CellP[i].CBE_basis_out_mass_dt[kb];
+            CellP[i].CBE_basis_out_mass_dt[kb] -= CellP[j].CBE_basis_out_mass_dt[kb];
+            for(int km = 0; km < CBE_INTEGRATOR_NMOMENTS; km++) {
+                CellP[j].CBE_basis_moments[kb][km] = mass_of_new_particle * CellP[i].CBE_basis_moments[kb][km];
+                CellP[i].CBE_basis_moments[kb][km] -= CellP[j].CBE_basis_moments[kb][km];
+                CellP[j].CBE_basis_moments_pred[kb][km] = CellP[j].CBE_basis_moments[kb][km];
+                CellP[i].CBE_basis_moments_pred[kb][km] = CellP[i].CBE_basis_moments[kb][km];
+                CellP[j].CBE_basis_moments_dt[kb][km] = mass_of_new_particle * CellP[i].CBE_basis_moments_dt[kb][km];
+                CellP[i].CBE_basis_moments_dt[kb][km] -= CellP[j].CBE_basis_moments_dt[kb][km];
+            }
+        }
+#endif
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+        for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {
+            for(int km=0;km<9;km++) {
+                CellP[j].CBE_Rad_moments[kf][kb][km]=mass_of_new_particle*CellP[i].CBE_Rad_moments[kf][kb][km];
+                CellP[i].CBE_Rad_moments[kf][kb][km]-=CellP[j].CBE_Rad_moments[kf][kb][km];
+                CellP[j].CBE_Rad_moments_pred[kf][kb][km]=CellP[j].CBE_Rad_moments[kf][kb][km]; CellP[i].CBE_Rad_moments_pred[kf][kb][km]=CellP[i].CBE_Rad_moments[kf][kb][km];
+                CellP[j].CBE_Rad_moments_dt[kf][kb][km]=mass_of_new_particle*CellP[i].CBE_Rad_moments_dt[kf][kb][km]; CellP[i].CBE_Rad_moments_dt[kf][kb][km]-=CellP[j].CBE_Rad_moments_dt[kf][kb][km];
+            }
+        }
+#ifdef RT_INFRARED
+        for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) { CellP[j].CBE_Rad_IR_S[kb]=mass_of_new_particle*CellP[i].CBE_Rad_IR_S[kb]; CellP[i].CBE_Rad_IR_S[kb]-=CellP[j].CBE_Rad_IR_S[kb]; CellP[j].CBE_Rad_IR_S_pred[kb]=CellP[j].CBE_Rad_IR_S[kb]; CellP[i].CBE_Rad_IR_S_pred[kb]=CellP[i].CBE_Rad_IR_S[kb]; CellP[j].CBE_Rad_IR_S_dt[kb]=mass_of_new_particle*CellP[i].CBE_Rad_IR_S_dt[kb]; CellP[i].CBE_Rad_IR_S_dt[kb]-=CellP[j].CBE_Rad_IR_S_dt[kb]; }
+#endif
+        cbe_rad_publish_bridge(i,P,CellP); cbe_rad_publish_bridge(j,P,CellP);
+#endif
         //memcpy(CellP[j],CellP[i],sizeof(struct gas_cell_data)); // safer copy to make sure we don't just end up with a pointer re-direct
         /* boost the condition number to be conservative, so we don't trigger madness in the kernel */
         CellP[i].ConditionNumber *= 10.0;
@@ -888,10 +984,12 @@ int split_particle_i(int i, int n_particles_split, double r_near)
         for(k=0;k<N_RT_FREQ_BINS;k++)
         {
             int k_dir; k_dir=0;
+#if !(defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH))
             CellP[j].Rad_E_gamma[k] = mass_of_new_particle * CellP[i].Rad_E_gamma[k]; CellP[i].Rad_E_gamma[k] -= CellP[j].Rad_E_gamma[k];
 #if defined(RT_EVOLVE_ENERGY)
             CellP[j].Rad_E_gamma_Pred[k] = mass_of_new_particle * CellP[i].Rad_E_gamma_Pred[k]; CellP[i].Rad_E_gamma_Pred[k] -= CellP[j].Rad_E_gamma_Pred[k];
             CellP[j].Dt_Rad_E_gamma[k] = mass_of_new_particle * CellP[i].Dt_Rad_E_gamma[k]; CellP[i].Dt_Rad_E_gamma[k] -= CellP[j].Dt_Rad_E_gamma[k];
+#endif
 #endif
 #if defined(RT_EVOLVE_FLUX)
             for(k_dir=0;k_dir<3;k_dir++)
@@ -1107,7 +1205,15 @@ int merge_particles_ij(int i, int j, double target_share)
     int swap_ids = 0; if(P[i].Mass > P[j].Mass) {swap_ids = 1;} /* retain the IDs of the more massive progenitor */
 #ifdef SINK_WIND_SPAWN
     if(P[i].ID == All.SpawnedWindCellID) {swap_ids = 0;} /* don't copy an agn wind id */
-    if(P[j].ID == All.SpawnedWindCellID) {P[j].ID = All.SpawnedWindCellID + 1;} /* offset this to avoid checks through code */
+    if(P[j].ID == All.SpawnedWindCellID) {
+        P[j].ID = All.SpawnedWindCellID + 1; /* offset this to avoid checks through code */
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+        if(P[j].Type == 0) {CellP[j].SpawnedEjectaOrigin = 0;}
+#endif
+    }
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+    if(P[i].Type == 0 && P[i].ID == All.SpawnedWindCellID) {CellP[i].SpawnedEjectaOrigin = 0;}
+#endif
 #endif
     if(swap_ids) {P[j].ID=P[i].ID; P[j].ID_child_number=P[i].ID_child_number; P[j].ID_generation=P[i].ID_generation;} /* swap the ids so save the desired set */
     domain_merge_work_history(i, j);
@@ -1148,6 +1254,11 @@ int merge_particles_ij(int i, int j, double target_share)
 #ifdef GALSF
         if(P[i].Type==4 && P[j].Type==4) // couple extra potentially-important fields to carry for star particles
         {
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+            P[j].unspawned_snia_mass += P[i].unspawned_snia_mass;
+            P[j].unspawned_wind_mass += P[i].unspawned_wind_mass;
+            P[i].unspawned_snia_mass = P[i].unspawned_wind_mass = 0;
+#endif
 #ifdef GALSF_SFR_IMF_SAMPLING
 #ifdef GALSF_SFR_IMF_SAMPLING_DISTRIBUTE_SF
             P[j].TimeDistribOfStarFormation = wt_j*P[j].TimeDistribOfStarFormation + wt_i*P[i].TimeDistribOfStarFormation; // average formation time //
@@ -1480,10 +1591,12 @@ int merge_particles_ij(int i, int j, double target_share)
     for(k=0;k<N_RT_FREQ_BINS;k++)
     {
         CellP[j].ET[k] = wt_j * CellP[j].ET[k] + wt_i * CellP[i].ET[k];
+#if !(defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH))
         CellP[j].Rad_E_gamma[k] = CellP[j].Rad_E_gamma[k] + CellP[i].Rad_E_gamma[k]; /* this is a photon number, so its conserved (we simply add) */
 #if defined(RT_EVOLVE_ENERGY)
         CellP[j].Rad_E_gamma_Pred[k] = CellP[j].Rad_E_gamma_Pred[k] + CellP[i].Rad_E_gamma_Pred[k];
         CellP[j].Dt_Rad_E_gamma[k] = CellP[j].Dt_Rad_E_gamma[k] + CellP[i].Dt_Rad_E_gamma[k];
+#endif
 #endif
 #if defined(RT_EVOLVE_FLUX)
         for(k_dir=0;k_dir<3;k_dir++)
@@ -1580,6 +1693,64 @@ int merge_particles_ij(int i, int j, double target_share)
 #endif
     
     /* finally zero out the particle mass so it will be deleted */
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+    {
+#ifdef CBE_INTEGRATOR_DUST
+        CellP[j].CBE_GrainNumber += CellP[i].CBE_GrainNumber;
+        CellP[j].CBE_GrainNumber_dt += CellP[i].CBE_GrainNumber_dt;
+#if defined(CBE_INTEGRATOR_DUST) && defined(GRAIN_EVOLUTION)
+        for(int s=0;s<GRAIN_NUM_SPECIES;s++) {
+            CellP[j].CBE_DustSpeciesMass[s] += CellP[i].CBE_DustSpeciesMass[s];
+            CellP[j].CBE_DustSpeciesMass_dt[s] += CellP[i].CBE_DustSpeciesMass_dt[s];
+        }
+#endif
+#endif
+        double Q_i[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
+        double Q_j[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
+        cbe_build_flux_frame_Q_from_canonical_moments(CellP[i].CBE_basis_moments,
+                                                       volume_before_merger_i,
+                                                       All.cf_a3inv, All.cf_atime, Q_i);
+        cbe_build_flux_frame_Q_from_canonical_moments(CellP[j].CBE_basis_moments,
+                                                       volume_before_merger_j,
+                                                       All.cf_a3inv, All.cf_atime, Q_j);
+        int match_i_to_j[CBE_INTEGRATOR_NBASIS];
+        const double vface[3] = {0,0,0};
+        cbe_build_pair_matching(Q_i, Q_j, match_i_to_j, (int *)0,
+                                (int *)0, (const double *)0, (const double *)0, vface);
+        for(int b = 0; b < CBE_INTEGRATOR_NBASIS; b++) {
+            const int match = match_i_to_j[b];
+            for(int m = 0; m < CBE_INTEGRATOR_NMOMENTS; m++) {
+                CellP[j].CBE_basis_moments[match][m] += CellP[i].CBE_basis_moments[b][m];
+                CellP[j].CBE_basis_moments_dt[match][m] += CellP[i].CBE_basis_moments_dt[b][m];
+            }
+            CellP[j].CBE_basis_out_mass_dt[match] += CellP[i].CBE_basis_out_mass_dt[b];
+        }
+        cbe_repair_absolute_basis_states(CellP[j].CBE_basis_moments,
+                                         All.CBEMassEffFloor);
+        cbe_sync_gas_pred_to_conserved(CellP[j]);
+#ifdef CBE_INTEGRATOR_DUST
+        double merged_dust_mass=0;
+        for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) merged_dust_mass+=DMAX(CellP[j].CBE_basis_moments[kb][0],0.0);
+        if(merged_dust_mass>0 && CellP[j].CBE_GrainNumber>0)
+            P[j].Grain_Size=(MyFloat)DMAX(All.Grain_Size_Min,pow(merged_dust_mass/CellP[j].CBE_GrainNumber,1.0/3.0));
+#ifdef GRAIN_EVOLUTION
+        if(merged_dust_mass>0) for(int s=0;s<GRAIN_NUM_SPECIES;s++)
+            P[j].Composition[s]=(MyFloat)(DMAX(0.0,CellP[j].CBE_DustSpeciesMass[s])/merged_dust_mass);
+#endif
+#endif
+        cbe_on_gas_cell_destroy(i);
+    }
+#endif
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {
+        double row[9]; for(int km=0;km<9;km++) { CellP[j].CBE_Rad_moments[kf][kb][km]+=CellP[i].CBE_Rad_moments[kf][kb][km]; row[km]=CellP[j].CBE_Rad_moments[kf][kb][km]; CellP[j].CBE_Rad_moments_dt[kf][kb][km]+=CellP[i].CBE_Rad_moments_dt[kf][kb][km]; }
+        cbe_rad_repair_row(row); for(int km=0;km<9;km++) CellP[j].CBE_Rad_moments[kf][kb][km]=CellP[j].CBE_Rad_moments_pred[kf][kb][km]=row[km];
+    }
+#ifdef RT_INFRARED
+    for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) { CellP[j].CBE_Rad_IR_S[kb]+=CellP[i].CBE_Rad_IR_S[kb]; CellP[j].CBE_Rad_IR_S_pred[kb]=CellP[j].CBE_Rad_IR_S[kb]; CellP[j].CBE_Rad_IR_S_dt[kb]+=CellP[i].CBE_Rad_IR_S_dt[kb]; }
+#endif
+    cbe_rad_publish_bridge(j,P,CellP);
+#endif
     P[i].Mass = 0; CellP[i].Mass = P[i].Mass;
     P[j].Mass = mtot; CellP[j].Mass = P[j].Mass;
     /* momentum shift for passing to tree (so we know how to move it) */
@@ -1611,54 +1782,262 @@ int merge_particles_ij(int i, int j, double target_share)
 static inline void rearrange_set_node_nextnode(int no, int v){ Nodes[no].u.d.nextnode = v; gpu_set_soa_nextnode(no, v); }
 static inline void rearrange_set_node_sibling (int no, int v){ Nodes[no].u.d.sibling  = v; gpu_set_soa_sibling (no, v); }
 
-void swap_treewalk_pointers(int i, int j){
-    source_reach_map_swap_slots(i, j);
-    let_note_particle_slots_rearranged();
-    // walk the tree and any time we see a nextnode or sibling set to i, swap it to j and vice versa
-    int no, next, pre_sibling_i=-1, pre_sibling_j=-1, previous_node_i, previous_node_j;
-    no = All.TreeNodeIndexBase;
+namespace {
 
-    while(no >= 0){ // walk the whole tree, starting from the root node (=All.TreeNodeIndexBase)
-        if(no >= All.TreeParticleSlots && no < All.TreeNodeIndexBase) {
-            /* No valid object lives between the particle slots and the node index base: malformed tree. */
-            endrun(90001024); break;}
-        if(no < All.TreeParticleSlots) { // we got a particle
-            next=Nextnode[no];
-            if(no != i && no != j){ // don't mess with Nextnodes if looking at i or j - handle that separately
-                if(next == i) {Nextnode[no] = j; previous_node_i = no;}
-                else if(next == j) { Nextnode[no] = i; previous_node_j = no;}
-            }
-            no = next;
-        } else if(no < All.TreeNodeIndexBase + MaxNodes + MaxForeignNodes)  { // we have a local or foreign tree node (LET)
-            next = Nodes[no].u.d.nextnode;
-            if(next == i) { previous_node_i = no; rearrange_set_node_nextnode(no, j);}
-            else if(next == j) { previous_node_j = no; rearrange_set_node_nextnode(no, i);}
-            if(Nodes[no].u.d.sibling == i) {rearrange_set_node_sibling(no, j); pre_sibling_i = no;}
-            else if(Nodes[no].u.d.sibling == j) { rearrange_set_node_sibling(no, i); pre_sibling_j = no;}
-            no = next;
-        } else { // pseudoparticle (index shifted up by MaxForeignNodes)
-            int pseudo_idx = All.TreeParticleSlots + (no - All.TreeNodeIndexBase - MaxNodes - MaxForeignNodes);
-            next = Nextnode[pseudo_idx];
-            if(next==i) {Nextnode[pseudo_idx] = j;}
-            else if(next == j) {Nextnode[pseudo_idx] = i;}
-            no = next;
+/* Batched standing-tree walk-pointer repair for MAINTAIN_TREE_IN_REARRANGE.
+ *
+ * The legacy swap_treewalk_pointers / remove_particle_from_treewalk chased the
+ * full linked list from the root once per particle move/deletion (O(N_tree)
+ * pointer-chasing serial work per op, costing 2-7 s per sink spawn on firebig).
+ *
+ * This batch composes any sequence of swap(a, b) and remove(r) operations into
+ * a sparse target-value map F(old) -> new plus exact per-slot Nextnode values
+ * next_cur[x] for every touched particle slot x in S, keeping Father[] and
+ * source_reach_map updated immediately.  On flush(), one OpenMP linear pass
+ * over Nextnode[0..part_scan_end), pseudo-particle Nextnode[TreeParticleSlots..
+ * TreeParticleSlots+NTopleaves), local Nodes_base[0..Numnodestree), and foreign
+ * Nodes_base[MaxNodes..MaxNodes+Numforeignnodes) applies F(v) with a fast
+ * [min_k, max_k] reject (touching only the few matching entries), then writes
+ * back Nextnode[x] = next_cur[x] for x in S. */
+struct TreeRearrangeBatch {
+    struct SlotEntry {
+        int slot;
+        int map_val;   /* F(slot): current target for any original pointer equal to `slot` */
+        int next_cur;  /* exact current Nextnode[slot] reflecting all ops recorded so far */
+    };
+    struct MapPair {
+        int key;
+        int val;
+    };
+
+    static constexpr size_t AUTO_FLUSH_SLOTS = 512;
+    int part_scan_end;
+    std::vector<SlotEntry> slots;
+
+    explicit TreeRearrangeBatch(int numpart_bound)
+    {
+        int cap = All.TreeParticleSlots;
+        if(numpart_bound < 0) {numpart_bound = 0;}
+        part_scan_end = (numpart_bound < cap) ? numpart_bound : cap;
+    }
+
+    int find_slot(int s) const
+    {
+        const int n = (int) slots.size();
+        for(int k = 0; k < n; k++) {if(slots[k].slot == s) {return k;}}
+        return -1;
+    }
+
+    int eval_map(int v) const
+    {
+        const int idx = find_slot(v);
+        return (idx >= 0) ? slots[idx].map_val : v;
+    }
+
+    int ensure_slot(int s)
+    {
+        int idx = find_slot(s);
+        if(idx >= 0) {return idx;}
+        SlotEntry e;
+        e.slot = s;
+        e.map_val = s;
+        e.next_cur = (Nextnode && s >= 0 && s < All.TreeParticleSlots) ? eval_map(Nextnode[s]) : -1;
+        slots.push_back(e);
+        if(s + 1 > part_scan_end && s + 1 <= All.TreeParticleSlots) {part_scan_end = s + 1;}
+        return (int) slots.size() - 1;
+    }
+
+    void swap(int a, int b)
+    {
+        if(a == b) {return;}
+        if(slots.size() >= AUTO_FLUSH_SLOTS) {flush();}
+        source_reach_map_swap_slots(a, b);
+        let_note_particle_slots_rearranged();
+        const int ia = ensure_slot(a);
+        const int ib = ensure_slot(b);
+        const int tmp_next = slots[ia].next_cur;
+        slots[ia].next_cur = slots[ib].next_cur;
+        slots[ib].next_cur = tmp_next;
+        if(Father) {
+            const int tmp_f = Father[a];
+            Father[a] = Father[b];
+            Father[b] = tmp_f;
+        }
+        const int n = (int) slots.size();
+        for(int k = 0; k < n; k++) {
+            if(slots[k].map_val == a) {slots[k].map_val = b;}
+            else if(slots[k].map_val == b) {slots[k].map_val = a;}
+            if(slots[k].next_cur == a) {slots[k].next_cur = b;}
+            else if(slots[k].next_cur == b) {slots[k].next_cur = a;}
         }
     }
 
-    if(Nextnode[i] == j){ // handle case if i->j
-        Nextnode[i] = Nextnode[j];
-        Nextnode[j] = i;
-    } else if (Nextnode[j] == i) { // if j->i
-        Nextnode[j] = Nextnode[i];
-        Nextnode[i] = j;
-    } else { // neither i->j nor j->i
-        no = Nextnode[i];
-        Nextnode[i] = Nextnode[j];
-        Nextnode[j] = no;
+    void remove(int r)
+    {
+        if(slots.size() >= AUTO_FLUSH_SLOTS) {flush();}
+        source_reach_map_clear_slot(r);
+        let_note_particle_slots_rearranged();
+        const int ir = ensure_slot(r);
+        const int repl = slots[ir].next_cur;
+        const int n = (int) slots.size();
+        for(int k = 0; k < n; k++) {
+            if(slots[k].map_val == r) {slots[k].map_val = repl;}
+            if(k != ir && slots[k].next_cur == r) {slots[k].next_cur = repl;}
+        }
     }
-    no = Father[i];
-    Father[i] = Father[j];
-    Father[j] = no;
+
+    static inline int lookup_active(int v, const MapPair *pairs, int npairs, int min_k, int max_k)
+    {
+        if(v < min_k || v > max_k) {return v;}
+        if(npairs <= 8) {
+            for(int k = 0; k < npairs; k++) {if(pairs[k].key == v) {return pairs[k].val;}}
+            return v;
+        }
+        int lo = 0, hi = npairs - 1;
+        while(lo <= hi) {
+            const int mid = (lo + hi) >> 1;
+            const int mk = pairs[mid].key;
+            if(mk == v) {return pairs[mid].val;}
+            if(mk < v) {lo = mid + 1;} else {hi = mid - 1;}
+        }
+        return v;
+    }
+
+    void flush()
+    {
+        if(slots.empty()) {return;}
+        if(!Nextnode || !Nodes_base) {slots.clear(); return;}
+
+        std::vector<MapPair> active;
+        active.reserve(slots.size());
+        for(size_t k = 0; k < slots.size(); k++) {
+            if(slots[k].map_val != slots[k].slot) {
+                active.push_back(MapPair{slots[k].slot, slots[k].map_val});
+            }
+        }
+
+        if(!active.empty()) {
+            std::sort(active.begin(), active.end(),
+                      [](const MapPair &x, const MapPair &y) {return x.key < y.key;});
+            const MapPair *pairs = active.data();
+            const int npairs = (int) active.size();
+            const int min_k = pairs[0].key;
+            const int max_k = pairs[npairs - 1].key;
+
+            const int p_end = part_scan_end;
+            const int pseudo_base = All.TreeParticleSlots;
+            const int n_pseudo = (NTopleaves > 0) ? NTopleaves : 0;
+            const int n_local = (Numnodestree > 0) ? Numnodestree : 0;
+            const int n_foreign = (Numforeignnodes > 0) ? Numforeignnodes : 0;
+            const int tree_base = All.TreeNodeIndexBase;
+            const int max_nodes = MaxNodes;
+            int *const next_arr = Nextnode;
+            struct NODE *const nodes_arr = Nodes_base;
+
+            if(npairs == 1) {
+                const int k0 = pairs[0].key, v0 = pairs[0].val;
+#ifdef _OPENMP
+                const int use_omp_p = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) p_end);
+                #pragma omp parallel for schedule(static) if(use_omp_p)
+#endif
+                for(int i = 0; i < p_end; i++) {
+                    if(next_arr[i] == k0) {next_arr[i] = v0;}
+                }
+                for(int i = 0; i < n_pseudo; i++) {
+                    if(DomainTask[i] == ThisTask) {continue;}
+                    if(next_arr[pseudo_base + i] == k0) {next_arr[pseudo_base + i] = v0;}
+                }
+#ifdef _OPENMP
+                const int use_omp_n = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long)(n_local + n_foreign));
+                #pragma omp parallel for schedule(static) if(use_omp_n)
+#endif
+                for(int kk = 0; kk < n_local + n_foreign; kk++) {
+                    const int idx = (kk < n_local) ? kk : (max_nodes + (kk - n_local));
+                    if(nodes_arr[idx].u.d.nextnode == k0) {rearrange_set_node_nextnode(tree_base + idx, v0);}
+                    if(nodes_arr[idx].u.d.sibling  == k0) {rearrange_set_node_sibling (tree_base + idx, v0);}
+                }
+            } else if(npairs == 2) {
+                const int k0 = pairs[0].key, v0 = pairs[0].val;
+                const int k1 = pairs[1].key, v1 = pairs[1].val;
+#ifdef _OPENMP
+                const int use_omp_p = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) p_end);
+                #pragma omp parallel for schedule(static) if(use_omp_p)
+#endif
+                for(int i = 0; i < p_end; i++) {
+                    const int v = next_arr[i];
+                    if(v == k0) {next_arr[i] = v0;}
+                    else if(v == k1) {next_arr[i] = v1;}
+                }
+                for(int i = 0; i < n_pseudo; i++) {
+                    if(DomainTask[i] == ThisTask) {continue;}
+                    const int v = next_arr[pseudo_base + i];
+                    if(v == k0) {next_arr[pseudo_base + i] = v0;}
+                    else if(v == k1) {next_arr[pseudo_base + i] = v1;}
+                }
+#ifdef _OPENMP
+                const int use_omp_n = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long)(n_local + n_foreign));
+                #pragma omp parallel for schedule(static) if(use_omp_n)
+#endif
+                for(int kk = 0; kk < n_local + n_foreign; kk++) {
+                    const int idx = (kk < n_local) ? kk : (max_nodes + (kk - n_local));
+                    const int vn = nodes_arr[idx].u.d.nextnode;
+                    if(vn == k0) {rearrange_set_node_nextnode(tree_base + idx, v0);}
+                    else if(vn == k1) {rearrange_set_node_nextnode(tree_base + idx, v1);}
+                    const int vs = nodes_arr[idx].u.d.sibling;
+                    if(vs == k0) {rearrange_set_node_sibling(tree_base + idx, v0);}
+                    else if(vs == k1) {rearrange_set_node_sibling(tree_base + idx, v1);}
+                }
+            } else {
+#ifdef _OPENMP
+                const int use_omp_p = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) p_end);
+                #pragma omp parallel for schedule(static) if(use_omp_p)
+#endif
+                for(int i = 0; i < p_end; i++) {
+                    const int v = next_arr[i];
+                    const int nv = lookup_active(v, pairs, npairs, min_k, max_k);
+                    if(nv != v) {next_arr[i] = nv;}
+                }
+                for(int i = 0; i < n_pseudo; i++) {
+                    if(DomainTask[i] == ThisTask) {continue;}
+                    const int v = next_arr[pseudo_base + i];
+                    const int nv = lookup_active(v, pairs, npairs, min_k, max_k);
+                    if(nv != v) {next_arr[pseudo_base + i] = nv;}
+                }
+#ifdef _OPENMP
+                const int use_omp_n = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long)(n_local + n_foreign));
+                #pragma omp parallel for schedule(static) if(use_omp_n)
+#endif
+                for(int kk = 0; kk < n_local + n_foreign; kk++) {
+                    const int idx = (kk < n_local) ? kk : (max_nodes + (kk - n_local));
+                    const int vn = nodes_arr[idx].u.d.nextnode;
+                    const int nvn = lookup_active(vn, pairs, npairs, min_k, max_k);
+                    if(nvn != vn) {rearrange_set_node_nextnode(tree_base + idx, nvn);}
+                    const int vs = nodes_arr[idx].u.d.sibling;
+                    const int nvs = lookup_active(vs, pairs, npairs, min_k, max_k);
+                    if(nvs != vs) {rearrange_set_node_sibling(tree_base + idx, nvs);}
+                }
+            }
+        }
+
+        /* Publish exact Nextnode[slot] for every touched particle slot (superseding any scan rewrite). */
+        for(size_t k = 0; k < slots.size(); k++) {
+            const int s = slots[k].slot;
+            if(s >= 0 && s < All.TreeParticleSlots) {Nextnode[s] = slots[k].next_cur;}
+        }
+        slots.clear();
+    }
+};
+
+} /* anonymous namespace */
+
+void swap_treewalk_pointers(int i, int j){
+    if(i == j) {return;}
+    int bound = NumPart;
+    if(i + 1 > bound) {bound = i + 1;}
+    if(j + 1 > bound) {bound = j + 1;}
+    TreeRearrangeBatch batch(bound);
+    batch.swap(i, j);
+    batch.flush();
 }
 
 
@@ -1666,30 +2045,11 @@ void swap_treewalk_pointers(int i, int j){
   This routine deletes a particle from the linked list for the treewalk, preserving the lists's integrity. This must be run if you are deleting particles but don't want to do a while treebuild after. - MYG
 */
 void remove_particle_from_treewalk(int i){
-    source_reach_map_clear_slot(i);
-    let_note_particle_slots_rearranged();
-    int no, next;
-    long iter = 0, iter_max = (long)All.TreeParticleSlots + MaxNodes + MaxForeignNodes + 1; // defensive bound: a valid chain visits each slot at most once
-    no = All.TreeNodeIndexBase;
-    while(no >= 0){ // walk the tree to find anything that might point to i and redirect it to i's nextnode
-        if(no >= All.TreeParticleSlots && no < All.TreeNodeIndexBase) {endrun(90001024); break;} /* gap: malformed tree */
-        if(no < All.TreeParticleSlots){
-            next = Nextnode[no];
-            if(Nextnode[no] == i) {Nextnode[no] = Nextnode[i];}
-        } else if (no < All.TreeNodeIndexBase + MaxNodes + MaxForeignNodes){ // local or foreign tree node (LET; must match swap_treewalk_pointers)
-            next = Nodes[no].u.d.nextnode;
-            if(next == i) {rearrange_set_node_nextnode(no, Nextnode[i]);}
-            if(Nodes[no].u.d.sibling == i) {rearrange_set_node_sibling(no, Nextnode[i]);}
-        } else { // pseudoparticle (index shifted up by MaxForeignNodes)
-            next = Nextnode[All.TreeParticleSlots + (no - All.TreeNodeIndexBase - MaxNodes - MaxForeignNodes)];
-            if(next == i) {Nextnode[All.TreeParticleSlots + (no - All.TreeNodeIndexBase - MaxNodes - MaxForeignNodes)] = Nextnode[i];}
-        }
-        no = next;
-        if(++iter > iter_max){ // corrupt/cyclic chain: stop gracefully instead of hanging forever
-            printf("WARNING: remove_particle_from_treewalk(i=%d) aborted after %ld iters (no=%d) -- possible tree-chain cycle\n", i, iter, no);
-            break;
-        }
-    }
+    int bound = NumPart;
+    if(i + 1 > bound) {bound = i + 1;}
+    TreeRearrangeBatch batch(bound);
+    batch.remove(i);
+    batch.flush();
 }
 
 /*! This is an important routine used throughout -- any time particle masses are variable OR particles can
@@ -1768,6 +2128,8 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
     if(NumPart <= N_gas) {do_loop_check=0;}
     if(N_gas <= 0) {do_loop_check=0;}
 
+    TreeRearrangeBatch tree_batch(NumPart);
+
     /* if more gas than stars, need to be sure the block ordering is correct (gas first, then stars) */
     if(do_loop_check)
     {
@@ -1788,7 +2150,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
                 gascellsave = CellP[i];
                 CellP[i] = CellP[j];
                 CellP[j] = gascellsave;  /* have the gas particle take its gas/fluid cell pointer with it */
-                if(repair_walk_links) {swap_treewalk_pointers(i,j);}
+                if(repair_walk_links) {tree_batch.swap(i, j);}
                 else {force_tree_swap_attachment_slots(i,j);}   /* the parent follows the particle */
 #ifdef CHIMES /* swap chimes-specific 'gasvars' structure which is separate from the default code gas cell structure */
                 gasVarsSave = ChimesGasVars[i]; ChimesGasVars[i] = ChimesGasVars[j]; ChimesGasVars[j] = gasVarsSave;
@@ -1806,9 +2168,25 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
     count_gaselim = 0;
     count_sink_elim = 0;
     /* loop over entire block looking for things with zero mass, which need to be eliminated.
-       compact against local counters, then publish NumPart/N_gas once after the loop. */
+       Fast parallel pre-scan skips the serial scan completely when no particle needs elimination
+       (common case on lightweight domain decompositions: 80 ms -> ~2 ms). */
     int numpart_local = NumPart, ngas_local = N_gas;
-    for(i = 0; i < numpart_local; i++)
+    int first_bad = numpart_local;
+#ifdef _OPENMP
+    if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) numpart_local))
+    {
+#pragma omp parallel for schedule(static) reduction(min:first_bad)
+        for(int k = 0; k < numpart_local; k++)
+        {
+            if(P[k].Mass <= 0 || !isfinite(P[k].Mass)) {if(k < first_bad) {first_bad = k;}}
+        }
+    }
+    else
+#endif
+    {
+        first_bad = 0;
+    }
+    for(i = first_bad; i < numpart_local; i++)
         if(P[i].Mass <= 0 || !isfinite(P[i].Mass))
         {
 #ifdef GALSF_RESOLVEDISM_RECORDS
@@ -1824,7 +2202,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
 
                 P[i] = P[ngas_local - 1];
                 CellP[i] = CellP[ngas_local - 1];
-                if(repair_walk_links) {swap_treewalk_pointers(i, ngas_local-1);}
+                if(repair_walk_links) {tree_batch.swap(i, ngas_local - 1);}
                 else {force_tree_swap_attachment_slots(i, ngas_local-1);}
                 /* swap with properties of last gas particle (i-- below will force a check of this so its ok) */
 #ifdef CHIMES
@@ -1834,7 +2212,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
 #endif
 
                 P[ngas_local - 1] = P[numpart_local - 1]; /* redirect the final gas pointer to go to the final particle (BH) */
-                if(repair_walk_links) {swap_treewalk_pointers(ngas_local - 1, numpart_local-1); remove_particle_from_treewalk(numpart_local - 1);}
+                if(repair_walk_links) {tree_batch.swap(ngas_local - 1, numpart_local - 1); tree_batch.remove(numpart_local - 1);}
                 else {force_tree_swap_attachment_slots(ngas_local - 1, numpart_local-1);}
                 ngas_local--; /* shorten the total N_gas count */
                 count_gaselim++; /* record that a BH was eliminated */
@@ -1845,7 +2223,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
                 P[i] = P[numpart_local - 1]; /* re-directs pointer for this particle to pointer at final particle -- so we
                                         swap the two; note that ordering -does not- matter among the non-fluid/gas cells
                                         so its fine if this mixes up the list ordering of different particle types */
-                if(repair_walk_links) {swap_treewalk_pointers(i, numpart_local - 1); remove_particle_from_treewalk(numpart_local - 1);}
+                if(repair_walk_links) {tree_batch.swap(i, numpart_local - 1); tree_batch.remove(numpart_local - 1);}
                 else {force_tree_swap_attachment_slots(i, numpart_local - 1);}
             }
 
@@ -1853,6 +2231,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
             i--;
             count_elim++;
         }
+    if(repair_walk_links) {tree_batch.flush();}
     NumPart = numpart_local; N_gas = ngas_local; /* publish compacted counts once */
 
     {

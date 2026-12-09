@@ -14,6 +14,9 @@
 #include "../core/proto.h"
 #include "../mesh/kernel.h"
 #include "../sidm/dm_cooling_tables.h"   /* InitCool_dm() declaration only; the full dm_fluid_functions.h chain belongs in GPU_OBJS TUs where Kokkos_Core.hpp is in-scope, not in host TUs like this one */
+#ifdef CBE_INTEGRATOR_RADIATION
+#include "../radiation/rt_functions.h"
+#endif
 
 
 /*! \file begrun.c
@@ -432,6 +435,10 @@ void begrun(void)
 #ifdef CBE_INTEGRATOR
       All.CBEMassEffFloor = all.CBEMassEffFloor;
 #endif
+#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_COLLISIONS)
+      All.CBEGrainCrossSectionRenorm = all.CBEGrainCrossSectionRenorm;
+      All.CBEGrainRestitution = all.CBEGrainRestitution;
+#endif
 #ifdef CHIMES
       All.ChimesThermEvolOn = all.ChimesThermEvolOn;
 #endif
@@ -708,6 +715,29 @@ void begrun(void)
 #endif
 #ifdef RADTRANSFER
     rt_set_simple_inits(RestartFlag);
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    for(int i=0;i<N_gas;i++) {
+        for(int kf=0;kf<N_RT_FREQ_BINS;kf++) {
+            double cbe_energy=0;
+            for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) cbe_energy+=CellP[i].CBE_Rad_moments[kf][kb][0];
+            if(cbe_energy==0 && CellP[i].Rad_E_gamma[kf]>0) {
+                const double E=CellP[i].Rad_E_gamma[kf];
+                for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) for(int km=0;km<9;km++) CellP[i].CBE_Rad_moments[kf][kb][km]=CellP[i].CBE_Rad_moments_pred[kf][kb][km]=0;
+                CellP[i].CBE_Rad_moments[kf][0][0]=CellP[i].CBE_Rad_moments_pred[kf][0][0]=E;
+                CellP[i].CBE_Rad_moments[kf][0][4]=CellP[i].CBE_Rad_moments_pred[kf][0][4]=E/3;
+                CellP[i].CBE_Rad_moments[kf][0][5]=CellP[i].CBE_Rad_moments_pred[kf][0][5]=E/3;
+#ifdef RT_INFRARED
+                if(kf==RT_FREQ_BIN_INFRARED) {
+                    const double T=DMAX((double)CellP[i].Radiation_Temperature,MIN_REAL_NUMBER);
+                    for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) CellP[i].CBE_Rad_IR_S[kb]=CellP[i].CBE_Rad_IR_S_pred[kb]=0;
+                    CellP[i].CBE_Rad_IR_S[0]=CellP[i].CBE_Rad_IR_S_pred[0]=E/T;
+                }
+#endif
+            }
+        }
+        cbe_rad_publish_bridge(i,P,CellP);
+    }
+#endif
 #endif
 #if defined(COOLING) && defined(EXTERNAL_CHEMISTRY_REPORTS_SPECIES)
     if(RestartFlag != 1) /* the external chemistry's species are in place now (from the IC file or snapshot, or CHIMES's equilibrium start): fill the cache the rest of the code reads from the cell. a restart restores it with the cells. this runs after rt_set_simple_inits, which resets the radiation chemistry's ionization states */
@@ -2037,7 +2067,7 @@ void read_parameter_file(char *fname)
 
 
 #ifdef DM_SIDM
-#ifdef GRAIN_COLLISIONS
+#if defined(GRAIN_COLLISIONS) && (DM_SIDM & 8)
         strcpy(tag[nt], "Grain_InteractionRenormalization");
         addr[nt] = &All.DM_InteractionCrossSection;
         id[nt++] = REAL;
@@ -2122,6 +2152,17 @@ void read_parameter_file(char *fname)
         strcpy(tag[nt], "CBECollisionCrossSection");
         strcpy(alternate_tag[nt], "CBE_Collision_CrossSection_Per_Mass");
         addr[nt] = &All.CBECollisionCrossSection;
+        id[nt++] = REAL;
+#endif
+#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_COLLISIONS)
+        strcpy(tag[nt], "CBEGrainCrossSectionRenorm");
+        strcpy(alternate_tag[nt], "CBE_Grain_Cross_Section_Renormalization");
+        addr[nt] = &All.CBEGrainCrossSectionRenorm;
+        id[nt++] = REAL;
+
+        strcpy(tag[nt], "CBEGrainRestitution");
+        strcpy(alternate_tag[nt], "CBE_Grain_Restitution");
+        addr[nt] = &All.CBEGrainRestitution;
         id[nt++] = REAL;
 #endif
 
@@ -3354,6 +3395,10 @@ void read_parameter_file(char *fname)
 #ifdef CBE_INTEGRATOR_COLLISIONS
                 if(strcmp("CBECollisionCrossSection",tag[i])==0) {*((double *)addr[i])=0; printf("Tag %s (%s) not set in parameter file: defaulting to 0 = collisions disabled (=%g) \n",tag[i],alternate_tag[i],All.CBECollisionCrossSection); continue;}
 #endif
+#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_COLLISIONS)
+                if(strcmp("CBEGrainCrossSectionRenorm",tag[i])==0) {*((double *)addr[i])=1.0; printf("Tag %s (%s) not set in parameter file: defaulting to geometric grain cross-section normalization (=%g) \n",tag[i],alternate_tag[i],All.CBEGrainCrossSectionRenorm); continue;}
+                if(strcmp("CBEGrainRestitution",tag[i])==0) {*((double *)addr[i])=1.0; printf("Tag %s (%s) not set in parameter file: defaulting to elastic grain collisions (=%g) \n",tag[i],alternate_tag[i],All.CBEGrainRestitution); continue;}
+#endif
                 if(strcmp("TimeLimitCPU",tag[i])==0) {*((double *)addr[i])=8.6e4; printf("Tag %s (%s) not set in parameter file: defaulting to 24-hours before auto-shutdown (=%g) \n",tag[i],alternate_tag[i],All.TimeLimitCPU); continue;}
                 if(strcmp("PartAllocFactor",tag[i])==0) {*((double *)addr[i])=2.0; printf("Tag %s (%s) not set in parameter file: defaulting to %g (the largest local particle imbalance the decomposition may produce; room for imported ghosts is measured and added separately) \n",tag[i],alternate_tag[i],All.PartAllocFactor); continue;}
 #if !(defined(BOX_PERIODIC) || defined(BOX_SHEARING) || defined(BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE) || defined(BOX_LONG_X) || defined(BOX_LONG_Y) || defined(BOX_LONG_Z))
@@ -3739,6 +3784,19 @@ void read_parameter_file(char *fname)
 #endif
 
     /* now we're going to do a bunch of checks */
+#ifdef CBE_INTEGRATOR_DUST
+    if(!(All.Grain_Size_Min > 0) || !(All.Grain_Internal_Density > 0))
+    {
+        if(ThisTask==0) {printf("CBE dust requires Grain_Size_Min>0 and Grain_Internal_Density>0\n");} endrun(1);
+    }
+#if defined(CBE_INTEGRATOR_COLLISIONS)
+    if(!(All.CBEGrainCrossSectionRenorm >= 0) ||
+       !(All.CBEGrainRestitution >= 0 && All.CBEGrainRestitution <= 1))
+    {
+        if(ThisTask==0) {printf("CBE dust collisions require CBEGrainCrossSectionRenorm>=0 and 0<=CBEGrainRestitution<=1\n");} endrun(1);
+    }
+#endif
+#endif
     /* The working memory pool is checked against what this machine can give a task in
        gizmo_size_memory_arena(), which runs after this and sees the size whether it came from here
        or was worked out from the run itself. Checking it here as well would miss the second case
@@ -3758,6 +3816,12 @@ void read_parameter_file(char *fname)
     {
         if(ThisTask==0) {printf("CourantFac must be >0 and <0.5 to ensure stability \n");} endrun(1);
     }
+#ifdef CR_DYNAMICAL_INJECTION_IN_SNE
+    if(!(All.CosmicRay_SNeFraction >= 0. && All.CosmicRay_SNeFraction < 1.))
+    {
+        if(ThisTask == 0) {printf("CosmicRay_SNeFraction must be in [0, 1) to retain kinetic ejecta energy\n");} endrun(1);
+    }
+#endif
     if(All.NeighborLoopModeBThresholdSum < -1)
     {
         if(ThisTask==0) {printf("NeighborLoopModeBThresholdSum must be >= -1 (-1 = unset/use per-loop defaults, 0 = disable Mode B on adaptive paths, positive = threshold)\n");} endrun(1);

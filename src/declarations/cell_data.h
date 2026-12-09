@@ -42,8 +42,52 @@ extern struct gas_cell_data
     Vec3<MyDouble> VelPred;         /*!< predicted gas cell velocity at the current time */
     Vec3<MyDouble> HydroAccel;      /*!< acceleration due to hydrodynamical force (for drifting) */
 
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+    MyDouble CBE_basis_moments[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
+    MyDouble CBE_basis_moments_pred[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
+    MyDouble CBE_basis_moments_dt[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
+    MyDouble CBE_basis_out_mass_dt[CBE_INTEGRATOR_NBASIS];
+    MyDouble CBE_MaxSignalVel;
+#ifdef CBE_INTEGRATOR_DUST
+    MyDouble CBE_GrainNumber;       /*!< conserved grain-number proxy sum_b(M_d,b)/a^3 */
+    MyDouble CBE_GrainNumber_dt;    /*!< gas-face transport rate of CBE_GrainNumber */
+#ifdef GRAIN_EVOLUTION
+    MyDouble CBE_DustSpeciesMass[GRAIN_NUM_SPECIES];    /*!< extensive dust species masses */
+    MyDouble CBE_DustSpeciesMass_dt[GRAIN_NUM_SPECIES]; /*!< gas-face transport rates */
+#endif
+#endif
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+    MyDouble Gradients_CBE_basis_moments[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS][3];
+    MyDouble Gradients_CBE_prev_rho[CBE_INTEGRATOR_NBASIS][3];
+#endif
+
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    MyFloat CBE_Rad_moments[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
+    MyFloat CBE_Rad_moments_pred[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
+    MyFloat CBE_Rad_moments_dt[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+    float CBE_Rad_gradients[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9][3];
+#endif
+#ifdef RT_INFRARED
+    MyFloat CBE_Rad_IR_S[CBE_INTEGRATOR_NBASIS];
+    MyFloat CBE_Rad_IR_S_pred[CBE_INTEGRATOR_NBASIS];
+    MyFloat CBE_Rad_IR_S_dt[CBE_INTEGRATOR_NBASIS];
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+    float CBE_Rad_IR_S_gradients[CBE_INTEGRATOR_NBASIS][3];
+#endif
+#endif
+#endif
+#endif
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+    MyDouble CBE_Rad_ReturnEnergy;
+    Vec3<MyDouble> CBE_Rad_ReturnMomentum;
+#endif
+
     float HydroWorkEstimate;        /*!< hydro work since the last domain decomposition: the per-step neighbour-count weight summed over active steps (an estimate, not a measurement); predictive like P[].GravWork */
     signed char MinHydroWorkBin;    /*!< smallest timebin it was active on, -1 if none */
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+    unsigned char SpawnedEjectaOrigin; /*!< zero if unknown or ordinary, one for Type-4 ejecta, two for other spawned gas */
+#endif
 
 #ifdef HYDRO_EXPLICITLY_INTEGRATE_VOLUME
     MyDouble Density_ExplicitInt;   /*!< explicitly integrated volume/density variable to be used if integrating the SPH-like form of the continuity directly */
@@ -407,7 +451,7 @@ extern struct gas_cell_data
     MyFloat Rad_Intensity_Pred[N_RT_FREQ_BINS][N_RT_INTENSITY_BINS]; /*!< predicted [drifted] values of intensities */
     MyFloat Dt_Rad_Intensity[N_RT_FREQ_BINS][N_RT_INTENSITY_BINS]; /*!< time derivative of intensities */
 #endif
-#ifdef RT_EVOLVE_FLUX
+#if defined(RT_EVOLVE_FLUX) || defined(CBE_INTEGRATOR_RADIATION)
     Vec3<MyFloat> Rad_Flux[N_RT_FREQ_BINS];    /*!< photon energy flux density (energy/time/area), for methods which track this explicitly (e.g. M1) */
     Vec3<MyFloat> Rad_Flux_Pred[N_RT_FREQ_BINS];/*!< predicted photon energy flux density for drift operations (needed for adaptive timestepping) */
 #if !defined(RT_COMPGRAD_EDDINGTON_TENSOR) /* otherwise the flux update takes the pressure-tensor divergence from the gradients and never reads this */

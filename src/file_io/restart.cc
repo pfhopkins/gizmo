@@ -32,7 +32,12 @@ static void byten(void *x, size_t n, int modus);
    rank count, the CHIMES species count, the turbulent-driving mode count) is in the table. A reordering or a same-size type change cannot be seen from here: bump RESTARTFILE_LAYOUT_VERSION for those,
    and whenever an item is added to or removed from restart() without a size below changing. Add every new raw structure to this table. */
 #define RESTARTFILE_MAGIC 0x52535446u
+/* Keep the layout versions distinct and advance each one whose raw layout changes. */
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+#define RESTARTFILE_LAYOUT_VERSION 6u
+#else
 #define RESTARTFILE_LAYOUT_VERSION 4u
+#endif
 enum {RESTART_ITEM_ALL, RESTART_ITEM_P, RESTART_ITEM_CELL, RESTART_ITEM_NODE, RESTART_ITEM_EXTNODE, RESTART_ITEM_TOPNODE, RESTART_ITEM_TIMEBINS, RESTART_ITEM_CHIMES_GAS, RESTART_ITEM_CHIMES_FLOAT, RESTART_ITEM_CHIMES_SPECIES, RESTART_ITEM_TURB_MODES, RESTART_ITEM_SINGLE_STAR, RESTART_N_ITEMS};
 static const char *restart_item_names[RESTART_N_ITEMS] = {"All", "P", "CellP", "tree node", "tree node extension", "top node", "timebin count", "Chimes gas state", "Chimes abundance", "Chimes species", "turbulent driving modes", "single-star record"};
 struct restart_layout_header {unsigned int magic, layout_version; unsigned long long n_tasks, item_size[RESTART_N_ITEMS];};

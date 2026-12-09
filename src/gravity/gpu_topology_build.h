@@ -81,6 +81,13 @@ const int *gpu_topology_build_particle_topleaf(void);
  * new internal nodes (= Numnodestree at call time). */
 int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_out);
 
+/* Node-index boundaries [bounds[L], bounds[L+1]) for each BFS level L in [0, nlevels)
+ * emitted by the most recent successful gpu_topology_emit_bfs(). Every node in level L
+ * has its father strictly below bounds[L], so nodes within one level can reduce into
+ * their fathers concurrently in reverse level order. Returns nlevels (0 if unavailable). */
+int gpu_topology_bfs_level_bounds(const int **bounds_out);
+void gpu_topology_invalidate_bfs_levels(void);
+
 /* Helper: copy GPU-built topology (suns_backup, center, len)
  * back into the AoS Nodes_base[] array for the SoA index range
  * [first_soa_idx, last_soa_idx).  Required while force_update_node_recursive

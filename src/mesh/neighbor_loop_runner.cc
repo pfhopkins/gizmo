@@ -28,6 +28,7 @@
 #include <cstring>
 #include <cstdint>
 #include <climits>                                   /* INT_MAX */
+#include <new>
 #include <type_traits>
 #include <utility>                                   /* std::declval for SFINAE hook detection */
 #include <Kokkos_Core.hpp>
@@ -74,8 +75,11 @@
 #include "../gravity/ags_force_loop.h"
 #endif
 
-#if defined(CBE_INTEGRATOR_WITHGRADIENTS)
+#if (defined(CBE_INTEGRATOR_OWN_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH)) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
 #include "../sidm/cbe_integrator_gradients.h"
+#endif
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+#include "../radiation/cbe_rad_packet_loop.h"
 #endif
 
 #include "../hydro/density_loop.h"
@@ -202,6 +206,7 @@ neighbor_loop_args nlr_default_args(void)
     args.num_active          = 0;             /* caller fills */
     args.active_call_slot    = nullptr;       /* the caller's list is the call's list */
     args.aux                 = nullptr;       /* caller fills */
+    args.extra_ghost_record  = nullptr;
     args.ghost_safety_factor = gizmo_ghost_safety_factor();
     args.neighbor_type_mask_override = 0;      /* 0 => use Spec::neighbor_type_mask */
     args.external_csr        = nullptr;        /* nullptr => runner builds its own CSR */
@@ -930,6 +935,7 @@ static void run_mode_b_local(const neighbor_loop_args& args, const double *radii
     ctx.P         = args.P;
     ctx.CellP     = args.CellP;
     ctx.num_total = args.num_total;
+    ctx.host_only = 1;
     static_assert(std::is_base_of<NeighborLoopDeviceContextBase, DeviceCtx>::value,
                   "Spec::DeviceContext must publicly derive from NeighborLoopDeviceContextBase");
     static_assert(std::is_trivially_copyable<DeviceCtx>::value,
@@ -1723,6 +1729,7 @@ static void run_mode_b_remote_impl(const neighbor_loop_args& args, const double 
     ctx.P         = args.P;
     ctx.CellP     = args.CellP;
     ctx.num_total = args.num_total;
+    ctx.host_only = 1;
     static_assert(std::is_base_of<NeighborLoopDeviceContextBase, DeviceCtx>::value,
                   "Spec::DeviceContext must publicly derive from NeighborLoopDeviceContextBase");
     static_assert(std::is_trivially_copyable<DeviceCtx>::value,
@@ -1805,6 +1812,7 @@ static void run_mode_d(const neighbor_loop_args& args, const double *radii, Mode
     ctx.P         = gpu_particles_arena_P();
     ctx.CellP     = (args.CellP != nullptr) ? gpu_particles_arena_CellP() : nullptr;
     ctx.num_total = args.num_total;
+    ctx.host_only = 0;
     if constexpr (nlr_spec_has_extended_device_context_v<Spec>) {
         Spec::populate_device_context(args, ctx);
     }
@@ -2053,7 +2061,7 @@ static void *nlr_active_stage_alloc_bytes(size_t bytes, const char *label)
 static void nlr_active_stage_free(void *p)
 {
     if(p == NULL) { return; }
-    Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(p);
+    gizmo_gpu_free_device(p);
 }
 
 /* ============================================================================
@@ -2424,6 +2432,7 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
     ctx.P         = P_gpu;
     ctx.CellP     = CellP_gpu;
     ctx.num_total = args.num_total;
+    ctx.host_only = 0;
     static_assert(std::is_base_of<NeighborLoopDeviceContextBase, DeviceCtx>::value,
                   "Spec::DeviceContext must publicly derive from NeighborLoopDeviceContextBase");
     static_assert(std::is_trivially_copyable<DeviceCtx>::value,
@@ -3699,7 +3708,8 @@ void run_neighbor_loop(const neighbor_loop_args& args_in)
  * ========================================================================== */
 template <typename Spec>
 NlrIterDriver<Spec>::NlrIterDriver(neighbor_loop_args_iterative& a,
-                                   const typename Spec::CallScalars& s)
+                                   const typename Spec::CallScalars& s,
+                                   bool device_radii_active)
     : args(a), cs(s), iter_index(0),
       local_active_total(0), global_active_total(-1),
       local_active_per_sg (a.num_subgroups, 0),
@@ -3710,6 +3720,7 @@ NlrIterDriver<Spec>::NlrIterDriver(neighbor_loop_args_iterative& a,
       active_set_uvm  (a.num_subgroups, nullptr),
       active_set_size (a.num_subgroups, 0),
       call_slot_base  (a.num_subgroups, 0),
+      radii_active_on_host(!device_radii_active),
       /* Mode A iterative cached-CSR state: zero-init per subgroup;
        * UVM allocations land lazily on first Mode A iter dispatch. */
       mode_a_cached_gnl       (a.num_subgroups, gpu_neighbor_list_t{}),
@@ -3762,19 +3773,36 @@ NlrIterDriver<Spec>::NlrIterDriver(neighbor_loop_args_iterative& a,
 
         const size_t sg_bytes = (size_t) n * (sizeof(IterScratch) + sizeof(AccumData)
                                               + sizeof(double) + sizeof(int));
-        scratch_uvm[sg]    = (IterScratch *) nlr_shared_alloc_bytes((size_t) n * sizeof(IterScratch), "modea_iter_scratch");
-        accum_uvm  [sg]    = (AccumData   *) nlr_shared_alloc_bytes((size_t) n * sizeof(AccumData), "modea_accum_data");
-        radii_uvm  [sg]    = (double      *) nlr_shared_alloc_bytes((size_t) n * sizeof(double), "modea_radii");
-        active_set_uvm[sg] = (int         *) nlr_shared_alloc_bytes((size_t) n * sizeof(int), "modea_active_set");
+        /* scratch_uvm is only ever touched on the host across all dispatch paths;
+         * accum_uvm, radii_uvm, and active_set_uvm are touched on the device only
+         * by Mode A's cached-CSR kernels (Mode B stays on the host and Mode D uses
+         * its own device workspace). Keeping host-only arrays in plain host memory
+         * avoids per-call SharedSpace allocation/free fences and UVM page faults. */
+        scratch_uvm[sg]    = new (std::nothrow) IterScratch[n];
+        if (radii_active_on_host) {
+            accum_uvm  [sg]    = new (std::nothrow) AccumData[n];
+            radii_uvm  [sg]    = new (std::nothrow) double[n];
+            active_set_uvm[sg] = new (std::nothrow) int[n];
+        } else {
+            accum_uvm  [sg]    = (AccumData *) nlr_shared_alloc_bytes((size_t) n * sizeof(AccumData), "modea_accum_data");
+            radii_uvm  [sg]    = (double    *) nlr_shared_alloc_bytes((size_t) n * sizeof(double), "modea_radii");
+            active_set_uvm[sg] = (int       *) nlr_shared_alloc_bytes((size_t) n * sizeof(int), "modea_active_set");
+        }
         /* Without its four arrays this subgroup cannot be walked, so it is left in
          * the same state as one with no actives at all: sized zero, pointers null,
          * which every dispatch and the destructor already handle. The other
          * subgroups keep their state and the run stops at the next phase boundary. */
         if (!scratch_uvm[sg] || !accum_uvm[sg] || !radii_uvm[sg] || !active_set_uvm[sg]) {
-            if (scratch_uvm[sg])    { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(scratch_uvm[sg]);    scratch_uvm[sg] = nullptr; }
-            if (accum_uvm[sg])      { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(accum_uvm[sg]);      accum_uvm[sg] = nullptr; }
-            if (radii_uvm[sg])      { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(radii_uvm[sg]);      radii_uvm[sg] = nullptr; }
-            if (active_set_uvm[sg]) { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(active_set_uvm[sg]); active_set_uvm[sg] = nullptr; }
+            if (scratch_uvm[sg])    { delete[] scratch_uvm[sg]; scratch_uvm[sg] = nullptr; }
+            if (radii_active_on_host) {
+                if (accum_uvm[sg])      { delete[] accum_uvm[sg];      accum_uvm[sg]      = nullptr; }
+                if (radii_uvm[sg])      { delete[] radii_uvm[sg];      radii_uvm[sg]      = nullptr; }
+                if (active_set_uvm[sg]) { delete[] active_set_uvm[sg]; active_set_uvm[sg] = nullptr; }
+            } else {
+                if (accum_uvm[sg])      { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(accum_uvm[sg]);      accum_uvm[sg]      = nullptr; }
+                if (radii_uvm[sg])      { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(radii_uvm[sg]);      radii_uvm[sg]      = nullptr; }
+                if (active_set_uvm[sg]) { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(active_set_uvm[sg]); active_set_uvm[sg] = nullptr; }
+            }
             active_set_size[sg] = 0;
             nlr_stop_no_staging_memory(Spec::loop_name, "the per-subgroup iteration state", sg_bytes);
             continue;
@@ -3867,10 +3895,16 @@ NlrIterDriver<Spec>::~NlrIterDriver()
     }
 
     for (int sg = 0; sg < args.num_subgroups; sg++) {
-        if (scratch_uvm[sg])    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(scratch_uvm[sg]);
-        if (accum_uvm[sg])      Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(accum_uvm[sg]);
-        if (radii_uvm[sg])      Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(radii_uvm[sg]);
-        if (active_set_uvm[sg]) Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(active_set_uvm[sg]);
+        if (scratch_uvm[sg])    { delete[] scratch_uvm[sg]; }
+        if (radii_active_on_host) {
+            if (accum_uvm[sg])      { delete[] accum_uvm[sg]; }
+            if (radii_uvm[sg])      { delete[] radii_uvm[sg]; }
+            if (active_set_uvm[sg]) { delete[] active_set_uvm[sg]; }
+        } else {
+            if (accum_uvm[sg])      Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(accum_uvm[sg]);
+            if (radii_uvm[sg])      Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(radii_uvm[sg]);
+            if (active_set_uvm[sg]) Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(active_set_uvm[sg]);
+        }
     }
 }
 
@@ -3915,6 +3949,7 @@ void NlrIterDriver<Spec>::initialize_device_context_mode_b()
     ctx.P         = args.P;
     ctx.CellP     = args.CellP;
     ctx.num_total = args.num_total;
+    ctx.host_only = 1;
 
     if constexpr (nlr_spec_has_extended_device_context_v<Spec>) {
         Spec::populate_device_context(args, ctx);
@@ -3982,6 +4017,7 @@ void NlrIterDriver<Spec>::initialize_device_context_mode_a_after_arena()
     ctx.P         = gpu_particles_arena_P();
     ctx.CellP     = (args.CellP != nullptr) ? gpu_particles_arena_CellP() : nullptr;
     ctx.num_total = args.num_total;
+    ctx.host_only = 0;
 
     if constexpr (nlr_spec_has_extended_device_context_v<Spec>) {
         Spec::populate_device_context(args, ctx);
@@ -4070,6 +4106,20 @@ void NlrIterDriver<Spec>::acquire_arena_and_init_ctx_mode_a()
         args.num_total = NumPart;
         args.P         = P;
         args.CellP     = (gizmo_host_all_ptr()->TotN_gas > 0) ? CellP : nullptr;
+    }
+
+    if (NTask > 1 && args.extra_ghost_record != nullptr) {
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+        if (args.extra_ghost_record == cbe_rad_scratch_record_ptr()) {
+            const int need = DMAX(All.MaxPart, NumPart + ghost_get_num_ghosts());
+            cbe_rad_packet_scratch_ensure(need > 0 ? need : 1);
+            gizmo_exit_bad_stop_if_requested("nlr:iter_acquire_scratch");
+        }
+#endif
+        if (ghost_refresh_values_compact(args.extra_ghost_record) != GHOST_REFRESH_OK) {
+            endrun(81216);
+            gizmo_exit_bad_stop_if_requested("nlr:iter_acquire_refresh");
+        }
     }
 
     /* === (2) Arena acquire ONCE per call, with refreshed args === */
@@ -4232,6 +4282,20 @@ void NlrIterDriver<Spec>::rebuild_mode_a_arena_and_ctx_for_current_active_union(
     args.num_total = NumPart;
     args.P         = P;
     args.CellP     = (gizmo_host_all_ptr()->TotN_gas > 0) ? CellP : nullptr;
+
+    if (NTask > 1 && args.extra_ghost_record != nullptr) {
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+        if (args.extra_ghost_record == cbe_rad_scratch_record_ptr()) {
+            const int need = DMAX(All.MaxPart, NumPart + ghost_get_num_ghosts());
+            cbe_rad_packet_scratch_ensure(need > 0 ? need : 1);
+            gizmo_exit_bad_stop_if_requested("nlr:iter_rebuild_scratch");
+        }
+#endif
+        if (ghost_refresh_values_compact(args.extra_ghost_record) != GHOST_REFRESH_OK) {
+            endrun(81217);
+            gizmo_exit_bad_stop_if_requested("nlr:iter_rebuild_refresh");
+        }
+    }
 
     /* === (6) Fresh arena view of new pool === */
     GIZMO_GPU_ENSURE_ALL_FRESH();
@@ -4599,12 +4663,19 @@ enum {
     MODE_D_PACKET_FAIL_REASONS
 };
 
+/* Maximum lanes per query where Mode D packets beat independent full-warp flat walks:
+ * on wide GPUs (e.g. GB200 with ~303k lanes), q=8 packets with n_walkers=1 leave 31/32
+ * warp lanes idle and force an extra clear kernel + host read, so batches with >= ~4.7k
+ * queries run much faster in async full-warp flat mode (matching gpu_grav_dense_walks_flat). */
+static constexpr int MODE_D_PACKET_MAX_LANES_PER_QUERY = 64;
+
 /* Whether a batch of M queries on this rank walks as packets, for a pass that needs fewer than `ratio`
  * lanes of the device per query to gain from sharing a traversal. */
 static inline bool nlr_mode_d_packets_for(int M, int ratio, bool device_only = false)
 {
+    const int eff_ratio = (ratio < MODE_D_PACKET_MAX_LANES_PER_QUERY) ? MODE_D_PACKET_MAX_LANES_PER_QUERY : ratio;
     return TREE_QUERY_PACKET_SIZE > 1 && (device_only || nlr_walk_runs_on_device(M)) &&
-           !device_packet_lanes_saturated(M, ratio, gizmo_gpu_lane_count());
+           !device_packet_lanes_saturated(M, eff_ratio, gizmo_gpu_lane_count());
 }
 
 /* A loop whose evaluation may run in packets: its pair kernel writes nothing but the query's own
@@ -6720,16 +6791,43 @@ static void nlr_mode_d_iteration_begin(NlrIterDriver<Spec>& drv)
         mode_d_copy_async_to_device(copy_space, L.iter_slot_radius + base, drv.radii_uvm[sg], (size_t) m * sizeof(double));
         any_copied = 1;
     }
-    if(any_copied) {copy_space.fence("mode_d_iter_begin_inputs");}
-    /* the scratch starts zeroed and every slot listed in its own position, as the driver's own copies do: set where
-       they live */
-    char *scratch = (char *) L.iter_slot_scratch; int *live = L.iter_live[0];
+    /* Zero per-slot scratch on device and seed L.iter_live[0] in ascending particle-index
+     * (= Peano-Hilbert spatial) order per subgroup so adjacent GPU lanes share tree paths
+     * and L1/L2 cache lines across all Mode D iterations (which compact in order). Each
+     * slot still writes to its original call-slot index in L.iter_slot_accum/radius/scratch. */
+    char *scratch = (char *) L.iter_slot_scratch;
     const size_t scratch_bytes = (size_t) n * sizeof(typename Spec::IterScratch);
-    Kokkos::parallel_for("nlr_mode_d_iteration_begin", Kokkos::RangePolicy<>(0, (scratch_bytes > (size_t) n) ? (long long) scratch_bytes : (long long) n),
-                         KOKKOS_LAMBDA(long long b) {
-        if((size_t) b < scratch_bytes) {scratch[b] = 0;}
-        if(b < n) {live[b] = (int) b;}
-    });
+    Kokkos::parallel_for("nlr_mode_d_iteration_begin", Kokkos::RangePolicy<>(0, (long long) scratch_bytes),
+                         KOKKOS_LAMBDA(long long b) {scratch[b] = 0;});
+    int live_seeded_on_host = 0;
+    try {
+        std::vector<int> live_host((size_t) n);
+        for(int k = 0; k < n; k++) {live_host[(size_t) k] = k;}
+        for(int sg = 0; sg < drv.args.num_subgroups; sg++) {
+            const int m = drv.active_set_size[sg], base = drv.call_slot_base[sg];
+            const int *act_idx = drv.args.subgroups[sg].active_indices;
+            if(m > 1 && act_idx) {
+                bool sorted = true;
+                for(int k = 1; k < m; k++) {if(act_idx[k] < act_idx[k - 1]) {sorted = false; break;}}
+                if(!sorted) {
+                    std::sort(live_host.begin() + base, live_host.begin() + base + m,
+                              [act_idx, base](int a, int b) {return act_idx[a - base] < act_idx[b - base];});
+                }
+            }
+        }
+        mode_d_copy_async_to_device(copy_space, L.iter_live[0], live_host.data(), (size_t) n * sizeof(int));
+        copy_space.fence("mode_d_iter_begin_inputs");
+        live_seeded_on_host = 1;
+    } catch(const std::bad_alloc &) {
+        live_seeded_on_host = 0;
+    }
+    if(!live_seeded_on_host) {
+        /* Slot order affects cache/tree locality only; every slot writes to its own call-slot index. */
+        int *live0 = L.iter_live[0];
+        Kokkos::parallel_for("nlr_mode_d_live_identity", Kokkos::RangePolicy<>(0, n),
+                             KOKKOS_LAMBDA(int k) {live0[k] = k;});
+        if(any_copied) {copy_space.fence("mode_d_iter_begin_inputs");}
+    }
 }
 
 /* The end of a call's device iteration: at its last iteration, or where its remainder goes on to Mode B.  Every slot's
@@ -6762,6 +6860,7 @@ static void nlr_mode_d_iteration_end(NlrIterDriver<Spec>& drv, std::vector<unsig
         int *list = drv.active_set_uvm[sg];
         mode_d_copy_to_host(list, L.iter_live[L.iter_which] + base, (size_t) m * sizeof(int));
         for(int k = 0; k < m; k++) {slot_state[(size_t) list[k]] = 1; list[k] -= base;}   /* call slot -> the subgroup's slot */
+        if(m > 1) {std::sort(list, list + m);}   /* restore original active-slot order for any Mode-B continuation */
     }
     /* a segment: its slots' results, then radii, then scratch, each part on a 64-byte boundary */
     auto up64 = [](size_t b) {return (b + 63) & ~(size_t) 63;};
@@ -7144,7 +7243,7 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
     /* Declared before the driver so it closes after the driver has finished
      * (destructors run in reverse): the raise sees the final velocities. */
     NlrMotionTargetScope<Spec> motion_target_scope;
-    NlrIterDriver<Spec> drv(args, cs);
+    NlrIterDriver<Spec> drv(args, cs, path == DispatchPath::ModeA_GPU_NGL);
 
     /* ===== Path-specific DeviceContext init =====
      * Mode B: bind ctx.P=args.P/CellP directly (no arena).
@@ -7764,8 +7863,23 @@ template void run_neighbor_loop_iterative<DMDispersionSpec>(const neighbor_loop_
  * toplevel via Aux::loop_iteration. Persistent storage on
  * P[i].Gradients_CBE_basis_moments; standard P[] ghost transport carries
  * gradients across ranks (no scratch, no custom Alltoallv). */
-#if defined(CBE_INTEGRATOR_WITHGRADIENTS)
+#if (defined(CBE_INTEGRATOR_OWN_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH)) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
+#ifdef CBE_INTEGRATOR_OWN_MESH
 template void run_neighbor_loop<CBEGradSpec>(const neighbor_loop_args&);
+#endif
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+template void run_neighbor_loop<CBERadGradSpec>(const neighbor_loop_args&);
+#endif
+#endif
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+template void run_neighbor_loop<CbeRadAmbientGatherSpec>(const neighbor_loop_args&);
+template void run_neighbor_loop<CbeRadGasReturnSpec>(const neighbor_loop_args&);
+#ifdef RT_SOURCE_INJECTION
+template void run_neighbor_loop<CbeRadSourceNormSpec>(const neighbor_loop_args&);
+#endif
+#endif
+#if defined(CBE_INTEGRATOR_ON_GAS_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
+template void run_neighbor_loop<CbeGasGradLimitSpec>(const neighbor_loop_args&);
 #endif
 
 /* RtSrcInjectionSpec — radiation source

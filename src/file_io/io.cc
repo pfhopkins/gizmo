@@ -44,6 +44,7 @@ static int block_written_in_snapshot(enum iofields blocknr)
 #ifdef MHD_NON_IDEAL_EVOLVED_FLUX
     if(blocknr == IO_NONIDEAL_FLUX && All.SnapFormat != 3) {return 0;} /* written to HDF5 snapshots only: legacy binary formats never carry it */
 #endif
+    if(blocknr == IO_SPAWNED_EJECTA_ORIGIN && All.SnapFormat != 3) {return 0;}
     return blockpresent(blocknr);
 }
 
@@ -284,6 +285,7 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 {
     int n, k, pindex;
     MyOutputFloat *fp;
+    double *dp;
     MyOutputPosFloat *fp_pos;
     MyIDType *ip;
     int *ip_int;
@@ -299,6 +301,7 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 #endif
 
     fp = (MyOutputFloat *) CommBuffer;
+    dp = (double *) CommBuffer;
     fp_single = (float *) CommBuffer;
     fp_pos = (MyOutputPosFloat *) CommBuffer;
     ip = (MyIDType *) CommBuffer;
@@ -638,11 +641,22 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
             break;
 
         case IO_GRAINSIZE:		/* grain size */
-#ifdef GRAIN_FLUID
+#if defined(GRAIN_FLUID)
             for(n = 0; n < pc; pindex++)
                 if(P[pindex].Type == type)
                 {
                     *fp++ = (MyOutputFloat) P[pindex].Grain_Size;
+                    n++;
+                }
+#endif
+            break;
+
+        case IO_GRAIN_COMPOSITION:
+#ifdef GRAIN_EVOLUTION
+            for(n = 0; n < pc; pindex++)
+                if(P[pindex].Type == type)
+                {
+                    for(k = 0; k < GRAIN_NUM_SPECIES; k++) *fp++ = (MyOutputFloat) P[pindex].Composition[k];
                     n++;
                 }
 #endif
@@ -667,6 +681,17 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
                     *ip_int++ = (int) P[pindex].MHD_PIC_SubType;
                     n++;
                 }
+#endif
+            break;
+
+        case IO_SPAWNED_EJECTA_ORIGIN:
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+            for(n = 0; n < pc; pindex++) {
+                if(P[pindex].Type == type) {
+                    *ip_int++ = (P[pindex].ID == All.SpawnedWindCellID) ? (int) CellP[pindex].SpawnedEjectaOrigin : 0;
+                    n++;
+                }
+            }
 #endif
             break;
 
@@ -1699,7 +1724,7 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
             break;
 
         case IO_CBE_MOMENTS:
-#if defined(CBE_INTEGRATOR)
+#if defined(CBE_INTEGRATOR_OWN_MESH)
             for(n = 0; n < pc; pindex++)
             {
                 if(P[pindex].Type == type)
@@ -1715,6 +1740,45 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
                     fp += (CBE_INTEGRATOR_NMOMENTS*CBE_INTEGRATOR_NBASIS);
                     n++;
                 }
+            }
+#endif
+            break;
+
+        case IO_CBE_GAS_MOMENTS:
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+            for(n = 0; n < pc; pindex++)
+                if(P[pindex].Type == type)
+                {
+                    for(k = 0; k < CBE_INTEGRATOR_NBASIS; k++)
+                        for(int kf = 0; kf < CBE_INTEGRATOR_NMOMENTS; kf++)
+                            *dp++ = (double) CellP[pindex].CBE_basis_moments[k][kf];
+                    n++;
+                }
+#endif
+            break;
+
+        case IO_CBE_RAD_MOMENTS:
+#if defined(CBE_INTEGRATOR_RADIATION)
+            for(n=0;n<pc;pindex++) if(P[pindex].Type==type) {
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+                if(CBE_INTEGRATOR_RAD_DOES_TYPE(type)) {
+                    for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) for(int km=0;km<9;km++) *dp++=(double)P[pindex].CBE_Rad_moments[kf][kb][km];
+#ifdef RT_INFRARED
+                    for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) *dp++=(double)P[pindex].CBE_Rad_IR_S[kb];
+#endif
+                } else
+#endif
+#if defined(CBE_INTEGRATOR_ON_GAS_MESH)
+                if(type==0) {
+                for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) for(int km=0;km<9;km++) *dp++=(double)CellP[pindex].CBE_Rad_moments[kf][kb][km];
+#ifdef RT_INFRARED
+                for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) *dp++=(double)CellP[pindex].CBE_Rad_IR_S[kb];
+#endif
+                }
+#else
+                {}
+#endif
+                n++;
             }
 #endif
             break;
@@ -2188,6 +2252,8 @@ static size_t binary_input_float_bytes(enum iofields blocknr) /* element width o
 {
     if(blocknr == IO_POS) {return sizeof(MyInputPosFloat);}
     if(blocknr == IO_DAMAGE_POROSITY_FLAWSPERMASS) {return sizeof(double);} /* a fixed per-element value: always double, so it round-trips exactly */
+    if(blocknr == IO_CBE_GAS_MOMENTS) {return sizeof(double);}
+    if(blocknr == IO_CBE_RAD_MOMENTS) {return sizeof(double);}
     return sizeof(MyInputFloat);
 }
 size_t get_input_float_bytes(enum iofields blocknr)
@@ -2263,6 +2329,7 @@ int get_bytes_per_blockelement(enum iofields blocknr, int mode)
         case IO_EOSCOMP:
         case IO_EOSPHASE:
         case IO_STAGE_PROTOSTAR:
+        case IO_SPAWNED_EJECTA_ORIGIN:
         case IO_FLUIDTYPE:
             bytes_per_blockelement = sizeof(int);
             break;
@@ -2310,6 +2377,7 @@ int get_bytes_per_blockelement(enum iofields blocknr, int mode)
         case IO_DTOSTAR:
         case IO_STAR_EFFECTIVE_SIZE:
         case IO_GRAINSIZE:
+        case IO_GRAIN_COMPOSITION:
         case IO_DUST_TO_GAS:
         case IO_DELAYTIME:
         case IO_HSMS:
@@ -2554,12 +2622,23 @@ int get_bytes_per_blockelement(enum iofields blocknr, int mode)
             break;
 
         case IO_CBE_MOMENTS:
-#ifdef CBE_INTEGRATOR
+#ifdef CBE_INTEGRATOR_OWN_MESH
             if(mode)
                 bytes_per_blockelement = (CBE_INTEGRATOR_NBASIS*CBE_INTEGRATOR_NMOMENTS) * sizeof(MyInputFloat);
             else
                 bytes_per_blockelement = (CBE_INTEGRATOR_NBASIS*CBE_INTEGRATOR_NMOMENTS) * sizeof(MyOutputFloat);
             break;
+#endif
+
+        case IO_CBE_GAS_MOMENTS:
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+            bytes_per_blockelement = (CBE_INTEGRATOR_NBASIS*CBE_INTEGRATOR_NMOMENTS) * sizeof(double);
+            break;
+#endif
+
+        case IO_CBE_RAD_MOMENTS:
+#if defined(CBE_INTEGRATOR_RADIATION)
+            bytes_per_blockelement=CBE_INTEGRATOR_RADIATION_IO_VALUES*sizeof(double); break;
 #endif
 
         case IO_GRADVEL:
@@ -2627,6 +2706,7 @@ int get_datatype_in_block(enum iofields blocknr)
         case IO_EOSCOMP:
         case IO_EOSPHASE:
         case IO_STAGE_PROTOSTAR:
+        case IO_SPAWNED_EJECTA_ORIGIN:
         case IO_FLUIDTYPE:
             typekey = 0;		/* native int */
             break;
@@ -2641,6 +2721,12 @@ int get_datatype_in_block(enum iofields blocknr)
 
         case IO_DAMAGE_POROSITY_FLAWSPERMASS:
             typekey = 3;		/* double, whatever the output precision */
+            break;
+        case IO_CBE_GAS_MOMENTS:
+            typekey = 3;
+            break;
+        case IO_CBE_RAD_MOMENTS:
+            typekey = 3;
             break;
             
         default:
@@ -2666,6 +2752,11 @@ int get_values_per_blockelement(enum iofields blocknr)
             values = 12;
             break;
 #endif
+        case IO_GRAIN_COMPOSITION:
+#ifdef GRAIN_EVOLUTION
+            values = GRAIN_NUM_SPECIES;
+#endif
+            break;
         case IO_POS:
         case IO_VEL:
         case IO_PARTVEL:
@@ -2716,6 +2807,7 @@ int get_values_per_blockelement(enum iofields blocknr)
         case IO_GRAINSIZE:
         case IO_DUST_TO_GAS:
         case IO_GRAINTYPE:
+        case IO_SPAWNED_EJECTA_ORIGIN:
         case IO_FLUIDTYPE:
         case IO_DELAYTIME:
         case IO_HSMS:
@@ -2822,8 +2914,19 @@ int get_values_per_blockelement(enum iofields blocknr)
             break;
 
         case IO_CBE_MOMENTS:
-#ifdef CBE_INTEGRATOR
+#ifdef CBE_INTEGRATOR_OWN_MESH
             values = (CBE_INTEGRATOR_NBASIS*CBE_INTEGRATOR_NMOMENTS);
+#endif
+            break;
+
+        case IO_CBE_GAS_MOMENTS:
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+            values = (CBE_INTEGRATOR_NBASIS*CBE_INTEGRATOR_NMOMENTS);
+#endif
+            break;
+        case IO_CBE_RAD_MOMENTS:
+#if defined(CBE_INTEGRATOR_RADIATION)
+            values=CBE_INTEGRATOR_RADIATION_IO_VALUES;
 #endif
             break;
 
@@ -2993,6 +3096,25 @@ long long get_particles_in_block(enum iofields blocknr, int *typelist, const lon
             return nall;
             break;
 
+        case IO_CBE_GAS_MOMENTS:
+            for(i = 0; i < 6; i++) typelist[i] = 0;
+            typelist[0] = (ngas > 0);
+            return ngas;
+        case IO_CBE_RAD_MOMENTS:
+            nngb=0;
+            for(i=0;i<6;i++) {
+                int selected=0;
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+                if(i==0) selected=1;
+#endif
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+                if(CBE_INTEGRATOR_RAD_DOES_TYPE(i)) selected=1;
+#endif
+                typelist[i]=selected && (npart_in_file[i]>0);
+                if(typelist[i]) nngb+=npart_in_file[i];
+            }
+            return nngb;
+
         case IO_MASS:
             for(i = 0; i < 6; i++)
             {
@@ -3030,6 +3152,7 @@ long long get_particles_in_block(enum iofields blocknr, int *typelist, const lon
         case IO_DUST_TEMP:
         case IO_RAD_FLUX:
         case IO_EDDINGTON_TENSOR:
+        case IO_SPAWNED_EJECTA_ORIGIN:
         case IO_U:
         case IO_RHO:
         case IO_NE:
@@ -3148,6 +3271,17 @@ long long get_particles_in_block(enum iofields blocknr, int *typelist, const lon
             break;
 
         case IO_GRAINSIZE:
+        case IO_GRAIN_COMPOSITION:
+            nngb=0;
+#ifdef GRAIN_FLUID
+            for(i=0;i<6;i++) {if((1 << i) & (GRAIN_PTYPES)) {nngb+=npart_in_file[i];} else {typelist[i]=0;}}
+#endif
+#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+            if(!typelist[0]) {typelist[0]=1; nngb+=npart_in_file[0];}
+#endif
+            return nngb;
+            break;
+
         case IO_GRAINTYPE:
             nngb=0;
 #ifdef GRAIN_FLUID
@@ -3306,6 +3440,12 @@ int blockpresent(enum iofields blocknr)
 #endif
             break;
 
+        case IO_GRAIN_COMPOSITION:
+#if defined(GRAIN_EVOLUTION) && defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+            return 1;
+#endif
+            break;
+
         case IO_DUST_TO_GAS:
 #ifdef OUTPUT_DUST_TO_GAS_RATIO
             return 1;
@@ -3314,6 +3454,12 @@ int blockpresent(enum iofields blocknr)
 
         case IO_GRAINTYPE:
 #ifdef PIC_MHD
+            return 1;
+#endif
+            break;
+
+        case IO_SPAWNED_EJECTA_ORIGIN:
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
             return 1;
 #endif
             break;
@@ -3853,7 +3999,18 @@ int blockpresent(enum iofields blocknr)
 #endif
 
         case IO_CBE_MOMENTS:
-#ifdef CBE_INTEGRATOR
+#ifdef CBE_INTEGRATOR_OWN_MESH
+            return 1;
+#endif
+            break;
+
+        case IO_CBE_GAS_MOMENTS:
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+            return 1;
+#endif
+            break;
+        case IO_CBE_RAD_MOMENTS:
+#if defined(CBE_INTEGRATOR_RADIATION)
             return 1;
 #endif
             break;
@@ -4047,11 +4204,17 @@ void get_Tab_IO_Label(enum iofields blocknr, char *label)
         case IO_GRAINSIZE:
             strncpy(label, "GRSZ", 4);
             break;
+        case IO_GRAIN_COMPOSITION:
+            strncpy(label, "GRCM", 4);
+            break;
         case IO_DUST_TO_GAS:
             strncpy(label, "GRDG", 4);
             break;
         case IO_GRAINTYPE:
             strncpy(label, "GRTP", 4);
+            break;
+        case IO_SPAWNED_EJECTA_ORIGIN:
+            strncpy(label, "SEOR", 4);
             break;
         case IO_FLUIDTYPE:
             strncpy(label, "FLTP", 4);
@@ -4319,6 +4482,12 @@ void get_Tab_IO_Label(enum iofields blocknr, char *label)
         case IO_CBE_MOMENTS:
             strncpy(label, "VMOM", 4);
             break;
+        case IO_CBE_GAS_MOMENTS:
+            strncpy(label, "CBGM", 4);
+            break;
+        case IO_CBE_RAD_MOMENTS:
+            strncpy(label, "CBRM", 4);
+            break;
         case IO_EOSCOMP:
             strncpy(label, "COMP", 4);
             break;
@@ -4550,11 +4719,17 @@ void get_dataset_name(enum iofields blocknr, char *buf)
         case IO_GRAINSIZE:
             strcpy(buf, "GrainSize");
             break;
+        case IO_GRAIN_COMPOSITION:
+            strcpy(buf, "GrainComposition");
+            break;
         case IO_DUST_TO_GAS:
             strcpy(buf, "DustToGasRatio_Local");
             break;
         case IO_GRAINTYPE:
             strcpy(buf, "PICParticleType");
+            break;
+        case IO_SPAWNED_EJECTA_ORIGIN:
+            strcpy(buf, "SpawnedEjectaOrigin");
             break;
         case IO_FLUIDTYPE:
             strcpy(buf, "FluidType");
@@ -4818,6 +4993,12 @@ void get_dataset_name(enum iofields blocknr, char *buf)
             break;
         case IO_CBE_MOMENTS:
             strcpy(buf, "VlasovMoments");
+            break;
+        case IO_CBE_GAS_MOMENTS:
+            strcpy(buf, "CBEMoments");
+            break;
+        case IO_CBE_RAD_MOMENTS:
+            strcpy(buf, "CBERadMoments");
             break;
         case IO_EOSCOMP:
             strcpy(buf, "CompositionType");

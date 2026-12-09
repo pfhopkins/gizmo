@@ -15,6 +15,12 @@
 #ifdef CBE_INTEGRATOR
 #include "../sidm/sidm_gpu_decls.h"
 #endif
+#if defined(CBE_INTEGRATOR_ON_GAS_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+#include "../sidm/cbe_integrator_functions.h"
+#endif
+#ifdef CBE_INTEGRATOR_RADIATION
+#include "../radiation/rt_functions.h"
+#endif
 #ifdef MHD_NON_IDEAL_EVOLVED_FLUX
 #include "../hydro/nonideal_mhd_functions.h"
 #endif
@@ -75,7 +81,7 @@ void do_first_halfstep_kick(void)
             }
         }
     } // for(i = 0; i < NumPart; i++) //
-#if defined(CBE_INTEGRATOR)
+#if defined(CBE_INTEGRATOR_OWN_MESH)
     {
         int n = (int)ActiveParticleList.size();
         int    *cbe_active = (int *)   mymalloc("cbe_kick_idx", (n>0?n:1)*sizeof(int));
@@ -83,7 +89,7 @@ void do_first_halfstep_kick(void)
         int k = 0;
         for(int _a = 0; _a < n; _a++) {
             int ii = ActiveParticleList[_a];
-            if(P[ii].Mass > 0 && CBE_INTEGRATOR_DOES_TYPE(P[ii].Type)) {
+            if(P[ii].Mass > 0 && CBE_INTEGRATOR_MASSIVE_DOES_TYPE(P[ii].Type)) {
                 cbe_active[k] = ii;
                 cbe_dt[k] = (double)(P[ii].integertime_step()/2) * unit_integertime_in_physical(ii, P);
                 k++;
@@ -100,7 +106,7 @@ void do_second_halfstep_kick(void)
 {
     int i; integertime ti_step, tstart=0, tend=0;
 
-#if defined(CBE_INTEGRATOR)
+#if defined(CBE_INTEGRATOR_OWN_MESH)
     /* Palindromic operator split: kick1 is gravity->CBE; kick2 is CBE->gravity,
      * so the full step is G C | C G — symmetric in the gravity/CBE coupling
      * (2nd-order split instead of 1st). Run the CBE kick BEFORE BOTH gravity
@@ -114,7 +120,7 @@ void do_second_halfstep_kick(void)
         int k = 0;
         for(int _a = 0; _a < n; _a++) {
             int ii = ActiveParticleList[_a];
-            if(P[ii].Mass > 0 && CBE_INTEGRATOR_DOES_TYPE(P[ii].Type)) {
+            if(P[ii].Mass > 0 && CBE_INTEGRATOR_MASSIVE_DOES_TYPE(P[ii].Type)) {
                 cbe_active[k] = ii;
                 cbe_dt[k] = (double)(P[ii].integertime_step()/2) * unit_integertime_in_physical(ii, P);
                 k++;
@@ -160,7 +166,7 @@ void do_second_halfstep_kick(void)
             }
         }
     } // for(i = 0; i < NumPart; i++) //
-#if defined(CBE_INTEGRATOR)
+#if defined(CBE_INTEGRATOR_OWN_MESH)
     /* Resync predicted CBE state to conserved AFTER the gravity half-kick. The
      * CBE kick (above, before gravity) reset pred=conserved in the pre-gravity
      * frame; gravity has since advanced pi.Vel, so without this the predicted
@@ -168,10 +174,9 @@ void do_second_halfstep_kick(void)
      * at the end of the step. */
     for(int _apl = 0; _apl < (int)ActiveParticleList.size(); _apl++) {
         int i = ActiveParticleList[_apl];
-        if(P[i].Mass > 0 && CBE_INTEGRATOR_DOES_TYPE(P[i].Type)) cbe_sync_pred_to_conserved(i);
+        if(P[i].Mass > 0 && CBE_INTEGRATOR_MASSIVE_DOES_TYPE(P[i].Type)) cbe_sync_pred_to_conserved(i);
     }
 #endif
-
 #ifdef TURB_DRIVING
     do_turb_driving_step_second_half();
 #endif
@@ -272,7 +277,16 @@ void apply_long_range_kick(integertime tstart, integertime tend)
     {
         if(P[i].Mass > 0)
         {
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+            if(CBE_INTEGRATOR_RAD_DOES_TYPE(P[i].Type)) continue;
+#endif
             Vec3<double> dvel = P[i].GravPM * dt_gravkick; /* do the kick, only collisionless particles */
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+            if(P[i].Type == 0) {
+                const double dw_pm[3] = {dvel[0], dvel[1], dvel[2]};
+                cbe_boost_gas_cell_moments(CellP[i], dw_pm);
+            }
+#endif
             P[i].Vel += dvel;
             P[i].dp += dvel * P[i].Mass;
         }
@@ -283,6 +297,53 @@ void apply_long_range_kick(integertime tstart, integertime tend)
 
 void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurrent, int mode)
 {
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+    const volatile int is_rad_packet = CBE_INTEGRATOR_RAD_DOES_TYPE(P[i].Type);
+    if(is_rad_packet) {
+        if(TimeBinActive[P[i].TimeBin]) {
+            const double dt_phys = (tend-tstart) * unit_integertime_in_physical(i, P);
+            double redshift = 1.0;
+            if(All.ComovingIntegrationOn) {
+                const double a_old = All.TimeBegin * exp(tstart*All.Timebase_interval);
+                const double a_new = All.TimeBegin * exp(tend*All.Timebase_interval);
+                if(a_old > 0 && a_new > 0) redshift = a_old/a_new;
+            }
+            double E_tot=0, M_tot[3]={0,0,0};
+            for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {
+                double row[9];
+                for(int km=0;km<9;km++) row[km] = P[i].CBE_Rad_moments[kf][kb][km]
+                    + dt_phys*P[i].CBE_Rad_moments_dt[kf][kb][km];
+                cbe_rad_repair_row(row);
+                for(int km=0;km<9;km++) {
+                    row[km] *= redshift;
+                    P[i].CBE_Rad_moments[kf][kb][km] = row[km];
+                    P[i].CBE_Rad_moments_pred[kf][kb][km] = row[km];
+                }
+                E_tot += row[0];
+                for(int kd=0;kd<3;kd++) M_tot[kd] += row[1+kd];
+#ifdef RT_INFRARED
+                if(kf == RT_FREQ_BIN_INFRARED) {
+                    P[i].CBE_Rad_IR_S[kb] += dt_phys*P[i].CBE_Rad_IR_S_dt[kb];
+                    P[i].CBE_Rad_IR_S_pred[kb] = P[i].CBE_Rad_IR_S[kb];
+                }
+#endif
+            }
+#ifdef FREEZE_HYDRO
+            for(int kd=0;kd<3;kd++) {
+                P[i].Vel[kd] = 0;
+            }
+#else
+            const double M2=M_tot[0]*M_tot[0]+M_tot[1]*M_tot[1]+M_tot[2]*M_tot[2];
+            if(E_tot>0 && M2>=(1.0-2.0e-12)*E_tot*E_tot)
+                for(int kd=0;kd<3;kd++) P[i].Vel[kd]=C_LIGHT_CODE_REDUCED*All.cf_atime*M_tot[kd]/E_tot;
+            else
+                for(int kd=0;kd<3;kd++) P[i].Vel[kd]=0;
+#endif
+        }
+        (void)tcurrent; (void)mode;
+        return;
+    }
+#endif
     Vec3<double> dp; double dt_entr, dt_gravkick, dt_hydrokick;
     double mass_old, mass_pred, mass_new;
     mass_old = mass_pred = mass_new = P[i].Mass;    
@@ -331,6 +392,43 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
         
         if(P[i].Type==0)
         {
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+            const double cbe_dt_over_h = (P[i].KernelRadius > 0) ? (All.cf_a2inv * dt_hydrokick / P[i].KernelRadius) : 0.0;
+            if(mode == 1)
+                do_cbe_drift_kick_gas_kernel(CellP[i], dt_hydrokick,
+#ifdef CBE_INTEGRATOR_DUST
+                                              All.CBEMassEffFloor, &P[i].Grain_Size,
+                                              All.Grain_Size_Min,
+#ifdef GRAIN_EVOLUTION
+                                              P[i].Composition,
+#else
+                                              (MyFloat *)0,
+#endif
+                                              cbe_dt_over_h);
+#else
+                                              All.CBEMassEffFloor, (MyFloat *)0, 0.0, (MyFloat *)0, cbe_dt_over_h);
+#endif
+            const double dw[3] = {P[i].GravAccel[0] * dt_gravkick,
+                                  P[i].GravAccel[1] * dt_gravkick,
+                                  P[i].GravAccel[2] * dt_gravkick};
+            cbe_boost_gas_cell_moments(CellP[i], dw);
+            if(mode == 0)
+                do_cbe_drift_kick_gas_kernel(CellP[i], dt_hydrokick,
+#ifdef CBE_INTEGRATOR_DUST
+                                              All.CBEMassEffFloor, &P[i].Grain_Size,
+                                              All.Grain_Size_Min,
+#ifdef GRAIN_EVOLUTION
+                                              P[i].Composition,
+#else
+                                              (MyFloat *)0,
+#endif
+                                              cbe_dt_over_h);
+#else
+                                              All.CBEMassEffFloor, (MyFloat *)0, 0.0, (MyFloat *)0, cbe_dt_over_h);
+#endif
+            else
+                cbe_sync_gas_pred_to_conserved(CellP[i]);
+#endif
             Vec3<double> grav_acc; double dEnt_Gravity = 0;
             grav_acc = P[i].GravAccel * All.cf_a2inv;
 #ifdef PMGRID
@@ -461,7 +559,12 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
                 demin=DMAX(0.025*CellP[i].InternalEnergy, u_floor); emin=0.025*(erad_tot/rsol_fac + CellP[i].InternalEnergy*P[i].Mass); enew=DMAX(erad_tot/rsol_fac + dEnt*P[i].Mass, emin);
                 if(enew > erad_tot/rsol_fac + dEnt*P[i].Mass) {dEnt=(enew - erad_tot/rsol_fac) / P[i].Mass;} /* only where the floor binds: recomputing from enew otherwise leaves ~1e-16 of erad_tot/rsol_fac as an error in u */
                 if(dEnt < demin) {dErad=rsol_fac*(dEnt-demin)*P[i].Mass; dEnt=demin; /* dErad is a total energy, like erad_tot */ EOS_LIMIT_RECORD_KICK_RADIATION_FLOOR(CellP[i].CompositionType);}
-                if(dErad<-0.975*erad_tot) {dErad=-0.975*erad_tot;} CellP[i].InternalEnergy = dEnt; for(kfreq=0;kfreq<N_RT_FREQ_BINS;kfreq++) {CellP[i].Rad_E_gamma[kfreq] *= 1 + dErad/erad_tot;}
+                if(dErad<-0.975*erad_tot) {dErad=-0.975*erad_tot;} CellP[i].InternalEnergy = dEnt;
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+                for(kfreq=0;kfreq<N_RT_FREQ_BINS;kfreq++) {const double dE_k=CellP[i].Rad_E_gamma[kfreq]*dErad/erad_tot; cbe_rad_absorb_external_delta(i,kfreq,dE_k,CellP[i].temperature(),P,CellP);}
+#else
+                for(kfreq=0;kfreq<N_RT_FREQ_BINS;kfreq++) {CellP[i].Rad_E_gamma[kfreq] *= 1 + dErad/erad_tot;}
+#endif
                 for(kfreq=0;kfreq<N_RT_FREQ_BINS;kfreq++) { /* the flux and intensities carry the same radiation: scale them with it (with intensities the band energy is rebuilt from them) */
 #if defined(RT_EVOLVE_FLUX)
                     CellP[i].Rad_Flux[kfreq] *= 1 + dErad/erad_tot;
@@ -601,6 +704,13 @@ void set_predicted_quantities_for_extra_physics(int i)
 #endif
         }
         rt_eddington_update_calculation(i, P, CellP);
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+        for(int kfr=0;kfr<N_RT_FREQ_BINS;kfr++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) for(int km=0;km<9;km++) CellP[i].CBE_Rad_moments_pred[kfr][kb][km]=CellP[i].CBE_Rad_moments[kfr][kb][km];
+#ifdef RT_INFRARED
+        for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) CellP[i].CBE_Rad_IR_S_pred[kb]=CellP[i].CBE_Rad_IR_S[kb];
+#endif
+        cbe_rad_publish_bridge(i,P,CellP);
+#endif
 #endif
 #ifdef RT_EVOLVE_INTENSITIES
         for(kf=0;kf<N_RT_FREQ_BINS;kf++) {for(k=0;k<N_RT_INTENSITY_BINS;k++) {CellP[i].Rad_Intensity_Pred[kf][k] = CellP[i].Rad_Intensity[kf][k];}}
@@ -692,6 +802,13 @@ void do_kick_for_extra_physics(int i, integertime tstart, integertime tend, doub
 #endif
 
 #ifdef RADTRANSFER
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    if(All.ComovingIntegrationOn) {
+        const double a_beg=All.TimeBegin*exp(tstart*All.Timebase_interval);
+        const double a_end=All.TimeBegin*exp(tend*All.Timebase_interval);
+        cbe_rad_apply_redshift(i,a_beg,a_end,0,P,CellP);
+    }
+#endif
 #ifndef TRANSPORT_SUBCYCLE  /* when subcycling, RT kicks are handled in the subcycle loop */
     rt_update_driftkick(i,dt_entr,0,P,CellP);
 #endif

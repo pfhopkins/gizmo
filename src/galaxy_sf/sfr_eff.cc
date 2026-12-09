@@ -550,6 +550,9 @@ void star_formation_parent_routine(void)
 #endif
 #ifdef SINK_WIND_SPAWN
                         P[i_star].unspawned_wind_mass = 0;
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+                        P[i_star].unspawned_snia_mass = 0;
+#endif
 #ifdef SINGLE_STAR_FB_JETS
                         P[i_star].unspawned_jet_mass = 0; /* slots are reused, so zeroing at allocation is not enough */
 #endif
@@ -650,7 +653,12 @@ void star_formation_parent_routine(void)
 #ifdef HYDRO_MULTIFLUID_DM
                         if(P[i_star].FluidType == FLUID_DM) { if(P[i_star].Type != 3) {P[i_star].Type = 3;} } else /* dark fluid -> inert collisionless Type=3 */
 #endif
-                        { if(P[i_star].Type != 5) {P[i_star].Type = 4;} } // if we didn't set to type 5 above, default to type 4
+                        {
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+                            if(i_star == i) cbe_on_gas_cell_destroy(i);
+#endif
+                            if(P[i_star].Type != 5) {P[i_star].Type = 4;}
+                        } // if we didn't set to type 5 above, default to type 4
                         /* a new star (type 4; a sink formed above has already asked for a refresh) enters the type-conditioned node
                            moments, its luminosity among them, only at the next build or refresh, deliberately: its luminosity keys off its
                            age, zero at formation (see the moment-refresh note in gravtree.cc) */
