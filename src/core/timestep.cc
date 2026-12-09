@@ -1978,6 +1978,9 @@ double return_timestep_dilation_factor(int i, struct particle_data *pp)
     if(i < 0) {return 1;}
 #ifdef STELLAR_DILATION_LOCAL_FRAME
     if(pp[i].Type != 4) {return 1;}
+#ifdef HERMITE_INTEGRATION
+    if(eligible_for_hermite(i, pp)) {return 1;} /* Hermite-integrated stars remain on the undilated physical clock */
+#endif
     double candidate = pp[i].StellarDilationCandidate;
     if(!(candidate > 0. && candidate < 1.)) {candidate = 1.;}
     double f_old = pp[i].TimestepDilationFactor;

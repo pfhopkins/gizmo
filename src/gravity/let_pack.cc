@@ -1391,13 +1391,24 @@ static void let_build_bucket_aggregate(struct LETPackContext *pk, int n, int hea
 
     moment_node_ref<MyFloat> ref;
     let_wire_moment_ref(w, &ref);
-    for(int m = 0; m < n; m++) {moment_accum_add_particle<moment_plain_ops, MyFloat>(ref, pk->member_src[m]);}
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    bool all_type4 = (n > 0);
+#endif
+    for(int m = 0; m < n; m++) {
+        moment_accum_add_particle<moment_plain_ops, MyFloat>(ref, pk->member_src[m]);
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+        if(P[pk->member_idx[m]].Type != 4) {all_type4 = false;}
+#endif
+    }
     Vec3<MyFloat> c = {(MyFloat) cen[0], (MyFloat) cen[1], (MyFloat) cen[2]};
     moment_finalize<MyFloat>(ref, c);
 
     w->node.center       = c;
     w->node.len          = (MyFloat) len;
     w->node.u.d.bitflags = (1u << BITFLAG_MULTIPLEPARTICLES);
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    if(all_type4) {w->node.u.d.bitflags |= (1u << BITFLAG_PURE_TYPE4_NODE);}
+#endif
     w->node.u.d.sibling  = LET_WIRE_EXIT;
     w->node.u.d.nextnode = LET_WIRE_EXIT;
     w->node.u.d.father   = -1;

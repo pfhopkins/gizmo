@@ -1502,6 +1502,12 @@ int force_exchange_pseudodata_complete(void)
                 Nodes[no].u.d.bitflags = (Nodes[no].u.d.bitflags
                                             & (~((1 << BITFLAG_MULTIPLEPARTICLES) | BITFLAG_TYPEPRESENT_MASK)))
                                          | (dm.bitflags & ((1 << BITFLAG_MULTIPLEPARTICLES)));
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+                Nodes[no].u.d.bitflags &= ~(1u << BITFLAG_PURE_TYPE4_NODE);
+                if(NODE_TYPE_PRESENCE(dm.bitflags) == (1u << 4)) {
+                    Nodes[no].u.d.bitflags |= (1u << BITFLAG_PURE_TYPE4_NODE);
+                }
+#endif
                 Nodes[no].maxsoft = dm.maxsoft;
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
                 Nodes[no].cr_injection = dm.cr_injection;
