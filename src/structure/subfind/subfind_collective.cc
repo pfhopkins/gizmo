@@ -586,7 +586,7 @@ void subfind_process_group_collectively(int num)
     for(TaskID = 0, subnr = 0; TaskID < NTask; TaskID++)
     {
         ncand = count_cand;
-        MPI_Bcast(&ncand, sizeof(int), MPI_INT, TaskID, MPI_COMM_WORLD);
+        MPI_Bcast(&ncand, 1, MPI_INT, TaskID, MPI_COMM_WORLD);
         for(k = 0; k < ncand; k++)
         {
             if(ThisTask == TaskID)
