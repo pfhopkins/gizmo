@@ -150,6 +150,17 @@ KOKKOS_INLINE_FUNCTION void let_wire_fields(C &c, R &w, int kind)
 #endif
 }
 
+struct let_wire_link_offset_finder {
+    const void *sib_ptr, *next_ptr;
+    size_t n, sib_off, next_off;
+    template <class T> KOKKOS_INLINE_FUNCTION void field(const T &x)
+    {
+        if((const void *) &x == sib_ptr)  {sib_off  = n;}
+        if((const void *) &x == next_ptr) {next_off = n;}
+        n += sizeof(T);
+    }
+};
+
 KOKKOS_INLINE_FUNCTION size_t let_wire_record_bytes(int kind)
 {
     struct LETNodeWire dummy;
@@ -157,6 +168,18 @@ KOKKOS_INLINE_FUNCTION size_t let_wire_record_bytes(int kind)
     let_wire_sizer s = {0};
     let_wire_fields(s, dummy, kind);
     return s.n;
+}
+
+/* Exact byte offsets of node.u.d.sibling and node.u.d.nextnode inside a compact LEAF wire record,
+ * derived from let_wire_fields() so all #ifdef payload layouts stay single-source-of-truth. */
+KOKKOS_INLINE_FUNCTION void let_wire_leaf_link_offsets(size_t *sib_off, size_t *next_off)
+{
+    struct LETNodeWire dummy;
+    memset(&dummy, 0, sizeof(dummy));
+    let_wire_link_offset_finder f = {&dummy.node.u.d.sibling, &dummy.node.u.d.nextnode, 0, (size_t) -1, (size_t) -1};
+    let_wire_fields(f, dummy, LET_WIRE_KIND_LEAF);
+    *sib_off  = f.sib_off;
+    *next_off = f.next_off;
 }
 
 /* Decode one record into the form it is installed in: the whole record zeroed, padding included,
