@@ -1159,6 +1159,13 @@ void cbe_flux_collisional_hllc(double rho_L, double vn_L, const double v_L[3], d
     }
 #endif
     if(motion_policy == CBE_FACE_VEL_PRESCRIBED) {
+#if defined(CBE_INTEGRATOR_HEATFLUX)
+        if(fabs(S_star)<=1.0e-12*DMAX(c_star,MIN_REAL_NUMBER)) {
+            if(rho_star>MIN_REAL_NUMBER&&isfinite(rho_star))
+                cbe_flux_collisional_ale_state(rho_star, S_star, u_star, P_star, n_hat, Gc);
+            return;
+        }
+#endif
         const bool sample_left = (S_star >= 0.0);
         const double *v_side = sample_left ? v_L : v_R;
         const double rho_side = sample_left ? rho_L : rho_R;
@@ -2106,10 +2113,10 @@ double cbe_flux_tophat_vacuum(const double moments[CBE_INTEGRATOR_NMOMENTS],
     double support_hw = CBE_SIGNAL_SIGMA_PREFAC * (c_x * (1.0/1.7320508075688772));
 #if defined(CBE_INTEGRATOR_HEATFLUX) && defined(CBE_INTEGRATOR_RP_GAUSSIAN)
     if(c_x > MIN_REAL_NUMBER) {
-        const double sigma_x=c_x*(1.0/1.7320508075688772),r=shp;
+        const double sigma_x=c_x*(1.0/1.7320508075688772),r=(shp>0.0)?shp:1.0;
         const double c=0.79788456080286535588,d=r-1.0;
         const double s1=1.0/sqrt((1.0-c*c)*d*d+r),s2=r*s1;
-        support_hw=sigma_x*(3.0*DMAX(s1,s2)+fabs(c*(s2-s1)));
+        support_hw=sigma_x*(CBE_SIGNAL_SIGMA_PREFAC*DMAX(s1,s2)+fabs(c*(s2-s1)));
     }
 #endif
 #if defined(CBE_INTEGRATOR_HEATFLUX) && !defined(CBE_INTEGRATOR_RP_GAUSSIAN)
@@ -2187,10 +2194,30 @@ double cbe_flux_tophat_vacuum(const double moments[CBE_INTEGRATOR_NMOMENTS],
         if(!(sigma_n2>MIN_REAL_NUMBER)){M1=M2=M3=0.0;for(int k=0;k<3;k++)e[k]=0.0;}
         double trC=0.0,u2=0.0,ue=0.0,e2=0.0;
         for(int k=0;k<NUMDIMS;k++){trC+=C[k][k];u2+=v[k]*v[k];ue+=v[k]*e[k];e2+=e[k]*e[k];}
-        for(int k=0;k<NUMDIMS;k++){double Cu=0.0,Ce=0.0;for(int l=0;l<NUMDIMS;l++){Cu+=C[k][l]*v[l];Ce+=C[k][l]*e[l];}
+        double G[3][3]={{0,0,0},{0,0,0},{0,0,0}}, trG=0.0;
+        if(NUMDIMS>1 && sigma_n2>MIN_REAL_NUMBER) {
+            double S_loc[3][3]={{0,0,0},{0,0,0},{0,0,0}};
+            for(int a=0;a<NUMDIMS;a++)for(int b=0;b<NUMDIMS;b++) S_loc[a][b]=R[a][b]-v[a]*v[b];
+            double prim_loc[CBE_INTEGRATOR_NMOMENTS], qtilde_loc[3]={0,0,0}, lam[3]={0,0,0}, sw=0.0;
+            cbe_moments_to_primitives_row(moments, prim_loc);
+            for(int k=0;k<NUMDIMS;k++) qtilde_loc[k]=cbe_basis_q_r(prim_loc,k);
+            cbe_heatflux_lambda_and_skew(S_loc, qtilde_loc, lam, &sw);
+            double lam_n=0.0; for(int k=0;k<NUMDIMS;k++) lam_n+=lam[k]*n_hat[k];
+            const double inv_sn2=1.0/sigma_n2;
+            for(int a=0;a<NUMDIMS;a++)for(int b=a;b<NUMDIMS;b++) {
+                const double gab=lam_n*S_loc[a][b]+lam[a]*S_n[b]+lam[b]*S_n[a]-3.0*lam_n*sigma_n2*e[a]*e[b];
+                G[a][b]=gab; G[b][a]=gab;
+                cbe_basis_T_w(fluxes,a,b,cbe_basis_T_r(fluxes,a,b)+A_norm*(M1*inv_sn2)*gab);
+            }
+            for(int a=0;a<NUMDIMS;a++) trG+=G[a][a];
+        }
+        const double inv_sn2_q=(sigma_n2>MIN_REAL_NUMBER)?(1.0/sigma_n2):0.0;
+        for(int k=0;k<NUMDIMS;k++){double Cu=0.0,Ce=0.0,Gu=0.0,Ge=0.0;
+            for(int l=0;l<NUMDIMS;l++){Cu+=C[k][l]*v[l];Ce+=C[k][l]*e[l];Gu+=G[k][l]*v[l];Ge+=G[k][l]*e[l];}
             const double fq=M0*(v[k]*(u2+trC)+2.0*Cu)
                 +M1*(e[k]*(u2+trC)+2.0*v[k]*ue+2.0*Ce)
-                +M2*(2.0*e[k]*ue+v[k]*e2)+M3*e[k]*e2;
+                +M2*(2.0*e[k]*ue+v[k]*e2)+M3*e[k]*e2
+                +(M1*inv_sn2_q)*(2.0*Gu+v[k]*trG)+(M2*inv_sn2_q)*(2.0*Ge+e[k]*trG);
             cbe_basis_q_w(fluxes,k,A_norm*fq);}
     }
 #endif
@@ -2744,7 +2771,7 @@ void cbe_clamp_cell_heatflux_realizable(
 KOKKOS_INLINE_FUNCTION
 void cbe_repair_absolute_basis_states(
     double (&moments)[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS],
-    double meff_floor_frac)
+    double meff_floor_frac, double dt_over_h=0.0)
 {
     double m_cbe = 0, p_cbe[3] = {0, 0, 0};
     for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++) {
@@ -2768,9 +2795,9 @@ void cbe_repair_absolute_basis_states(
     cbe_repair_basis_states_core(moments, (double *)0);
 #ifdef CBE_INTEGRATOR_HEATFLUX
     cbe_clamp_cell_heatflux_realizable(moments, meff_floor_frac,
-                                        (CbeQClampStats *)0);
+                                        (CbeQClampStats *)0, dt_over_h);
 #else
-    (void)meff_floor_frac;
+    (void)meff_floor_frac; (void)dt_over_h;
 #endif
 
     for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++) {
@@ -2841,7 +2868,8 @@ void cbe_zero_gas_cell_state(struct gas_cell_data &cell)
 KOKKOS_INLINE_FUNCTION
 void do_cbe_drift_kick_gas_kernel(struct gas_cell_data &cell, double dt,
                                   double meff_floor_frac, MyFloat *grain_size=0,
-                                  double grain_size_min=0, MyFloat *grain_composition=0)
+                                  double grain_size_min=0, MyFloat *grain_composition=0,
+                                  double dt_over_h=0.0)
 {
     double m_cbe = 0;
     for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++) {
@@ -2861,7 +2889,7 @@ void do_cbe_drift_kick_gas_kernel(struct gas_cell_data &cell, double dt,
         cbe_zero_gas_cell_moments(cell);
         return;
     }
-    cbe_repair_absolute_basis_states(cell.CBE_basis_moments, meff_floor_frac);
+    cbe_repair_absolute_basis_states(cell.CBE_basis_moments, meff_floor_frac, dt_over_h);
 #ifdef CBE_INTEGRATOR_DUST
     if(grain_size) {
         cell.CBE_GrainNumber += dt*cell.CBE_GrainNumber_dt;
