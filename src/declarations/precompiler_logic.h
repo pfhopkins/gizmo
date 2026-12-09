@@ -305,14 +305,37 @@
 #elif defined(CBE_INTEGRATOR_OWN_MESH) && !defined(ADAPTIVE_GRAVSOFT_FORALL) && !defined(SELFGRAVITY_OFF)
 #define ADAPTIVE_GRAVSOFT_FORALL ((CBE_INTEGRATOR_PARTICLETYPES) & ~1)
 #endif
-/* define the moment number. for now implemented is a 10-moment scheme, will expand to 13-moment */
+/* define the moment number. base is the 10-moment scheme [norm, D-mom, symm
+ * D(D+1)/2 stress]; CBE_INTEGRATOR_HEATFLUX appends a D-component contracted
+ * third-moment (heat-flux) vector -> 13-moment in 3D. */
+/* heat flux is the third moment about the evolved second moment, and the
+ * regularized 13-moment closure is built around a near-Maxwellian basis, so
+ * HEATFLUX implies both SECONDMOMENT and RP_GAUSSIAN (split-normal closure). */
+#if defined(CBE_INTEGRATOR_HEATFLUX) && !defined(CBE_INTEGRATOR_SECONDMOMENT)
+#define CBE_INTEGRATOR_SECONDMOMENT
+#endif
+#if defined(CBE_INTEGRATOR_HEATFLUX) && !defined(CBE_INTEGRATOR_RP_GAUSSIAN)
+#define CBE_INTEGRATOR_RP_GAUSSIAN
+#endif
 #ifdef CBE_INTEGRATOR_SECONDMOMENT
 #if (BOX_SPATIAL_DIMENSION==1) || defined(ONEDIM)
+#ifdef CBE_INTEGRATOR_HEATFLUX
+#define CBE_INTEGRATOR_NMOMENTS 4  /* [norm, 1-mom, 1-second, 1-heatflux] */
+#else
 #define CBE_INTEGRATOR_NMOMENTS 3  /* [0-norm,1-mom,1-second] */
+#endif
 #elif (BOX_SPATIAL_DIMENSION==2) || defined(TWODIMS)
+#ifdef CBE_INTEGRATOR_HEATFLUX
+#define CBE_INTEGRATOR_NMOMENTS 8  /* [norm, 2-mom, 3-symm-tensor, 2-heatflux] */
+#else
 #define CBE_INTEGRATOR_NMOMENTS 6  /* [0-norm,2-mom,3-symm-tensor] */
+#endif
+#else
+#ifdef CBE_INTEGRATOR_HEATFLUX
+#define CBE_INTEGRATOR_NMOMENTS 13  /* [norm, 3-mom, 6-symm-tensor, 3-heatflux] */
 #else
 #define CBE_INTEGRATOR_NMOMENTS 10  /* 10 non-trivial moments [0th/norm, 3-mom, 6-symm-tensor] */
+#endif
 #endif
 #else
 #define CBE_INTEGRATOR_NMOMENTS (NUMDIMS + 1)

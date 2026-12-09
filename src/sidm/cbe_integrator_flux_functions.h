@@ -226,8 +226,28 @@ void cbe_evaluate_face_core(
     double v_alpha_n_i[CBE_INTEGRATOR_NBASIS], v_alpha_n_j[CBE_INTEGRATOR_NBASIS];
     double K_i[CBE_INTEGRATOR_NBASIS],         K_j[CBE_INTEGRATOR_NBASIS];
     double c_x_i[CBE_INTEGRATOR_NBASIS],       c_x_j[CBE_INTEGRATOR_NBASIS];
-    cbe_face_K_and_vn_from_Q(Qface_i, A_hat, K_i, v_alpha_n_i, c_x_i);
-    cbe_face_K_and_vn_from_Q(Qface_j, A_hat, K_j, v_alpha_n_j, c_x_j);
+    /* shp = arm-native face-shape skew param (0 unless HEATFLUX), oriented per
+     * side: the i-side outward normal is +A_hat, the j-side is -A_hat, and the
+     * shape skew is odd under normal reflection (n_sign = +1 / -1 below). meff
+     * floor fraction = CBEMassEffFloor (freezes skew for near-empty bases). */
+    double shp_i[CBE_INTEGRATOR_NBASIS],       shp_j[CBE_INTEGRATOR_NBASIS];
+#if defined(CBE_INTEGRATOR_HEATFLUX)
+    const double cbe_meff_frac = All.CBEMassEffFloor;
+#else
+    const double cbe_meff_frac = 0.0;
+#endif
+    cbe_face_K_and_vn_from_Q(Qface_i, A_hat, K_i, v_alpha_n_i, c_x_i, shp_i, +1.0, cbe_meff_frac);
+    cbe_face_K_and_vn_from_Q(Qface_j, A_hat, K_j, v_alpha_n_j, c_x_j, shp_j, -1.0, cbe_meff_frac);
+    double meff_floor_i = 0.0, meff_floor_j = 0.0;
+    if(cbe_meff_frac > 0.0) {
+        double msum_i = 0.0, msum_j = 0.0;
+        for(int m = 0; m < CBE_INTEGRATOR_NBASIS; m++) {
+            if(K_i[m] > 0.0) msum_i += K_i[m];
+            if(K_j[m] > 0.0) msum_j += K_j[m];
+        }
+        meff_floor_i = cbe_meff_frac * msum_i;
+        meff_floor_j = cbe_meff_frac * msum_j;
+    }
 
     int any_active = 0;
     for(int m = 0; m < CBE_INTEGRATOR_NBASIS; m++)
@@ -334,7 +354,7 @@ void cbe_evaluate_face_core(
      * vbulk_dot_Ahat (bulk-weighted normal velocity over the active set,
      * i.e. the paper's analytic strict-an form). */
     v_F_normal = cbe_face_solve_v_F_normal(
-        v_alpha_n_i, v_alpha_n_j, K_i, K_j, c_x_i, c_x_j,
+        v_alpha_n_i, v_alpha_n_j, K_i, K_j, c_x_i, c_x_j, shp_i, shp_j,
         v_F_lo, v_F_hi, vbulk_dot_Ahat, &bracket_ok);
     }
 
@@ -445,6 +465,9 @@ void cbe_evaluate_face_core(
     double w_c = 1.0;
     double Gc[CBE_INTEGRATOR_NMOMENTS]; for(int k=0;k<CBE_INTEGRATOR_NMOMENTS;k++) Gc[k]=0.0;
     double rho_i_cell = 0.0, rho_j_cell = 0.0;
+#if defined(CBE_INTEGRATOR_HEATFLUX)
+    double H_NS[3][3]={{0,0,0},{0,0,0},{0,0,0}}, Q_NS[3]={0,0,0};
+#endif
     if(face.collision_sigma_over_mass > 0) {
         double pi[3]={0,0,0}, pj[3]={0,0,0}, Ti[3][3]={{0,0,0},{0,0,0},{0,0,0}}, Tj[3][3]={{0,0,0},{0,0,0},{0,0,0}};
         for(int m=0;m<CBE_INTEGRATOR_NBASIS;m++) {
@@ -477,6 +500,40 @@ void cbe_evaluate_face_core(
             const double dx_phys = sqrt(dx2)*All.cf_atime;
             const double rho_avg = 0.5*(rho_i_cell+rho_j_cell);
             w_c = exp(-dx_phys * rho_avg * face.collision_sigma_over_mass);
+#if defined(CBE_INTEGRATOR_HEATFLUX)
+            if(dx_phys>MIN_REAL_NUMBER&&rho_avg>MIN_REAL_NUMBER) {
+                double rci=0,rcj=0,pci[3]={0,0,0},pcj[3]={0,0,0},tci=0,tcj=0;
+                for(int m=0;m<CBE_INTEGRATOR_NBASIS;m++) {
+                    if(Q_i[m][0]>0) { rci+=Q_i[m][0]; for(int k=0;k<NUMDIMS;k++){pci[k]+=cbe_basis_p_r(Q_i[m],k); tci+=cbe_basis_T_r(Q_i[m],k,k);} }
+                    if(Q_j[m][0]>0) { rcj+=Q_j[m][0]; for(int k=0;k<NUMDIMS;k++){pcj[k]+=cbe_basis_p_r(Q_j[m],k); tcj+=cbe_basis_T_r(Q_j[m],k,k);} }
+                }
+                double theta_ci=tr_i/(double)NUMDIMS, theta_cj=tr_j/(double)NUMDIMS;
+                if(rci>MIN_REAL_NUMBER) { double v2=0; for(int k=0;k<NUMDIMS;k++){double vk=pci[k]/rci; v2+=vk*vk;} theta_ci=DMAX(0.0,(tci/rci-v2)/(double)NUMDIMS); }
+                if(rcj>MIN_REAL_NUMBER) { double v2=0; for(int k=0;k<NUMDIMS;k++){double vk=pcj[k]/rcj; v2+=vk*vk;} theta_cj=DMAX(0.0,(tcj/rcj-v2)/(double)NUMDIMS); }
+                const double theta_face=DMAX(0.0,0.5*(theta_ci+theta_cj));
+                const double sigma_face=sqrt(theta_face);
+                const double nu_coll=rho_avg*face.collision_sigma_over_mass*4.0*sigma_face/1.7724538509055159;
+                if(nu_coll>MIN_REAL_NUMBER) {
+                    const double P_face=0.5*(P_i+P_j),tau_coll=1.0/nu_coll;
+                    const double kappa=0.5*((double)NUMDIMS+2.0)*P_face*tau_coll;
+                    const double dx_dot_n=-(face.dp[0]*A_hat[0]+face.dp[1]*A_hat[1]+face.dp[2]*A_hat[2])*All.cf_atime;
+                    double jn=-kappa*(theta_cj-theta_ci)*dx_dot_n/(dx_phys*dx_phys);
+                    const double jmax=0.5*rho_avg*sigma_face*sigma_face*sigma_face;
+                    jn=DMAX(-jmax,DMIN(jmax,jn));
+                    for(int a=0;a<NUMDIMS;a++)for(int b=a;b<NUMDIMS;b++) {
+                        const double delta=(a==b)?1.0:0.0;
+                        H_NS[a][b]=2.0*jn*(delta+2.0*A_hat[a]*A_hat[b])/((double)NUMDIMS+2.0);
+                        if(a!=b) H_NS[b][a]=H_NS[a][b];
+                    }
+                    double trH=0.0; for(int a=0;a<NUMDIMS;a++) trH+=H_NS[a][a];
+                    for(int a=0;a<NUMDIMS;a++) {
+                        const double vf_a=0.5*(vi[a]+vj[a]);
+                        double Hb=0.0; for(int b=0;b<NUMDIMS;b++) Hb+=H_NS[a][b]*(0.5*(vi[b]+vj[b]));
+                        Q_NS[a]=2.0*Hb+vf_a*trH;
+                    }
+                }
+            }
+#endif
         }
     }
 #endif
@@ -499,7 +556,7 @@ void cbe_evaluate_face_core(
         const int i_m = matching_basis_i_for_basis_in_j[m];
         if(K_i[m] > 0) {
             double flux[CBE_INTEGRATOR_NMOMENTS] = {0};
-            double flux_vsig_i = cbe_flux_tophat_vacuum(Qface_i[m], vface, Area_i_out, flux);
+            double flux_vsig_i = cbe_flux_tophat_vacuum(Qface_i[m], vface, Area_i_out, shp_i[m], flux, meff_floor_i);
             for(int k=0; k<CBE_INTEGRATOR_NMOMENTS; k++) {
 #ifdef CBE_INTEGRATOR_COLLISIONS
                 out.moments_dt[m][k] -= w_c * flux[k];
@@ -539,7 +596,7 @@ void cbe_evaluate_face_core(
         }
         if(K_j[m] > 0) {
             double flux[CBE_INTEGRATOR_NMOMENTS] = {0};
-            double flux_vsig_j = cbe_flux_tophat_vacuum(Qface_j[m], vface, Area_j_out, flux);
+            double flux_vsig_j = cbe_flux_tophat_vacuum(Qface_j[m], vface, Area_j_out, shp_j[m], flux, meff_floor_j);
             for(int k=0; k<CBE_INTEGRATOR_NMOMENTS; k++) {
 #ifdef CBE_INTEGRATOR_COLLISIONS
                 out.moments_dt[i_m][k] += w_c * flux[k];
@@ -564,6 +621,12 @@ void cbe_evaluate_face_core(
             const double frac = Qface_i[m][0] * inv_rho_i * (1.0 - w_c) * Face_Area_Norm;
             for(int k=0; k<CBE_INTEGRATOR_NMOMENTS; k++)
                 out.moments_dt[m][k] -= frac * Gc[k];
+#if defined(CBE_INTEGRATOR_HEATFLUX)
+            for(int a=0;a<NUMDIMS;a++)for(int b=a;b<NUMDIMS;b++)
+                out.moments_dt[m][cbe_T_idx(a,b)]-=frac*H_NS[a][b];
+            for(int a=0;a<NUMDIMS;a++)
+                out.moments_dt[m][cbe_q_idx(a)]-=frac*Q_NS[a];
+#endif
             if(out.out_mass_dt && Gc[0] > 0.0)
                 out.out_mass_dt[m] += frac * Gc[0];
             if(Gc[0] > 0.0) outward_mass_flux += frac * Gc[0];
@@ -583,7 +646,7 @@ void cbe_evaluate_face_core(
      * converted to dM/dt units by multiplying by Face_Area_Norm. */
     if(face.motion_policy == CBE_FACE_VEL_ROOT_SOLVE_ZERO_MASS) {
         double R_final = cbe_face_mass_residual_per_unit_area(
-            v_F_normal, v_alpha_n_i, v_alpha_n_j, K_i, K_j, c_x_i, c_x_j);
+            v_F_normal, v_alpha_n_i, v_alpha_n_j, K_i, K_j, c_x_i, c_x_j, shp_i, shp_j);
         double abs_R_full = fabs(R_final) * Face_Area_Norm;
         if(out.face_residual_max && abs_R_full > *out.face_residual_max)
             *out.face_residual_max = abs_R_full;

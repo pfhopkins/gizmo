@@ -393,7 +393,7 @@ void do_cbe_initialization(void)
  * future corrected revival. */
 void do_cbe_predict_drift(int i, double dt_drift, double dt_gravkick, double dt_gravkick_pm)
 {
-    do_cbe_predict_drift_kernel(P[i], dt_drift, dt_gravkick, dt_gravkick_pm);
+    do_cbe_predict_drift_kernel(P[i], dt_drift, dt_gravkick, dt_gravkick_pm, All.CBEMassEffFloor);
 }
 
 
@@ -509,6 +509,15 @@ struct cbe_step_accumulators {
      * builds emit the original 8-col Phase-1 format. */
     long long grad_nonfinite_count;
 #endif
+#if defined(CBE_INTEGRATOR_HEATFLUX)
+    /* Heat-flux realizability-clamp counters (emitted as a rank-0 summary line,
+     * not new fixed columns, so the cbe_diagnostics.txt column format is stable). */
+    long long qclamp_count;               /* # skew-bound rescales (the load-bearing metric) */
+    long long qclamp_frozen;              /* # low-mass-wing freezes (routine; kept separate) */
+    double    qclamp_mass;                /* mass-weighted skew-clamp activity (sum m_b clamped) */
+    double    qclamp_max_shat;            /* max |shat| seen before clamp */
+    double    qclamp_dQ_abs;              /* integrated |dQ| from the skew clamp */
+#endif
 };
 static struct cbe_step_accumulators CbeStepAccum;
 
@@ -526,7 +535,28 @@ void cbe_step_diagnostics_reset(void)
 #if defined(CBE_INTEGRATOR_WITHGRADIENTS)
     CbeStepAccum.grad_nonfinite_count        = 0;
 #endif
+#if defined(CBE_INTEGRATOR_HEATFLUX)
+    CbeStepAccum.qclamp_count    = 0;
+    CbeStepAccum.qclamp_frozen   = 0;
+    CbeStepAccum.qclamp_mass     = 0;
+    CbeStepAccum.qclamp_max_shat = 0;
+    CbeStepAccum.qclamp_dQ_abs   = 0;
+#endif
 }
+
+
+#if defined(CBE_INTEGRATOR_HEATFLUX)
+/* Heat-flux q-clamp observer: per drift-kick dispatch, the reduced per-cell
+ * clamp stats. Step-local per-rank aggregation; MPI reduction + emit below. */
+void cbe_step_diagnostics_observe_qclamp(long long n, long long frozen, double mass, double max_shat, double dQ)
+{
+    CbeStepAccum.qclamp_count    += n;
+    CbeStepAccum.qclamp_frozen   += frozen;
+    CbeStepAccum.qclamp_mass     += mass;
+    CbeStepAccum.qclamp_dQ_abs   += dQ;
+    if(max_shat > CbeStepAccum.qclamp_max_shat) CbeStepAccum.qclamp_max_shat = max_shat;
+}
+#endif
 
 
 /* Face-residual observer: called once per active particle from
@@ -632,6 +662,26 @@ void cbe_step_diagnostics_emit(void)
 #endif
         fflush(FdCbeDiagnostics);
     }
+#if defined(CBE_INTEGRATOR_HEATFLUX)
+    /* Heat-flux clamp telemetry: a rank-0 summary line (NOT new fixed columns,
+     * so cbe_diagnostics.txt parsers are unaffected). Mass-weighted clamp
+     * activity is the pass/fail metric -- a rare, small-mass, small-dQ clamp is
+     * hygiene; a large mass-weighted fraction means the method has become a
+     * hidden closure and must be surfaced, not silently "stabilized". */
+    long long qn_l = CbeStepAccum.qclamp_count, qn, qf_l = CbeStepAccum.qclamp_frozen, qf;
+    double qm_l = CbeStepAccum.qclamp_mass, qs_l = CbeStepAccum.qclamp_max_shat, qd_l = CbeStepAccum.qclamp_dQ_abs;
+    double qm, qs, qd;
+    MPI_Reduce(&qn_l, &qn, 1, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+    MPI_Reduce(&qf_l, &qf, 1, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+    MPI_Reduce(&qm_l, &qm, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    MPI_Reduce(&qs_l, &qs, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+    MPI_Reduce(&qd_l, &qd, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    if(ThisTask == 0 && (qn > 0 || qf > 0) && FdCbeDiagnostics != NULL) {
+        fprintf(FdCbeDiagnostics, "# CBE-QCLAMP t=%.16g n_skewclamp=%lld n_wingfreeze=%lld mass=%.6e max_shat=%.6e dQ=%.6e\n",
+                All.Time, qn, qf, qm, qs, qd);
+        fflush(FdCbeDiagnostics);
+    }
+#endif
 }
 #endif
 

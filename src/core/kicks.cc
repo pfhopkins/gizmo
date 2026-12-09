@@ -393,17 +393,20 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
         if(P[i].Type==0)
         {
 #ifdef CBE_INTEGRATOR_ON_GAS_MESH
+            const double cbe_dt_over_h = (P[i].KernelRadius > 0) ? (All.cf_a2inv * dt_hydrokick / P[i].KernelRadius) : 0.0;
             if(mode == 1)
                 do_cbe_drift_kick_gas_kernel(CellP[i], dt_hydrokick,
 #ifdef CBE_INTEGRATOR_DUST
                                               All.CBEMassEffFloor, &P[i].Grain_Size,
-                                              All.Grain_Size_Min
+                                              All.Grain_Size_Min,
 #ifdef GRAIN_EVOLUTION
-                                              , P[i].Composition
-#endif
-                                              );
+                                              P[i].Composition,
 #else
-                                              All.CBEMassEffFloor);
+                                              (MyFloat *)0,
+#endif
+                                              cbe_dt_over_h);
+#else
+                                              All.CBEMassEffFloor, (MyFloat *)0, 0.0, (MyFloat *)0, cbe_dt_over_h);
 #endif
             const double dw[3] = {P[i].GravAccel[0] * dt_gravkick,
                                   P[i].GravAccel[1] * dt_gravkick,
@@ -413,13 +416,15 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
                 do_cbe_drift_kick_gas_kernel(CellP[i], dt_hydrokick,
 #ifdef CBE_INTEGRATOR_DUST
                                               All.CBEMassEffFloor, &P[i].Grain_Size,
-                                              All.Grain_Size_Min
+                                              All.Grain_Size_Min,
 #ifdef GRAIN_EVOLUTION
-                                              , P[i].Composition
-#endif
-                                              );
+                                              P[i].Composition,
 #else
-                                              All.CBEMassEffFloor);
+                                              (MyFloat *)0,
+#endif
+                                              cbe_dt_over_h);
+#else
+                                              All.CBEMassEffFloor, (MyFloat *)0, 0.0, (MyFloat *)0, cbe_dt_over_h);
 #endif
             else
                 cbe_sync_gas_pred_to_conserved(CellP[i]);

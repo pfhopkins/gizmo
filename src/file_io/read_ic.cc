@@ -1021,7 +1021,16 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
              * index = NMOMENTS*basis + moment. Each per-basis row is
              * [m, p_x, p_y, p_z, T_xx, T_yy, T_zz, T_xy, T_xz, T_yz]
              * truncated to NMOMENTS = NUMDIMS+1 (no SECONDMOMENT) or
-             * +NUMDIMS*(NUMDIMS+1)/2 (with SECONDMOMENT).
+             * +NUMDIMS*(NUMDIMS+1)/2 (with SECONDMOMENT), plus NUMDIMS
+             * heat-flux slots [Q_x, Q_y, Q_z] appended when CBE_INTEGRATOR_HEATFLUX.
+             * A present-but-narrower VlasovMoments dataset (e.g. a pre-heat-flux
+             * snapshot read by a HEATFLUX build) does not match the fixed NMOMENTS
+             * width used below; the read zeroes CommBuffer and do_cbe_initialization()
+             * then ABORTS loudly at its malformed-moments guard (sum_basis_m0==0)
+             * rather than silently synthesizing -- restart across a width change
+             * requires regenerating the IC at the new width. An ABSENT dataset is
+             * different: the per-type loaded flag stays 0 and the cold default is
+             * synthesized (q=0), as described below.
              *
              * RELATIVE-FRAME STORAGE CONVENTION (binding):
              *   basis_p_stored[α]  = m_α * (v_phys[α] − P.Vel)
