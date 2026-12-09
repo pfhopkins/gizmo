@@ -130,12 +130,9 @@ void gpu_force_update_release(void)
 extern "C" int gpu_force_finish_kick_apply(const int *uniq_host, const struct TopNodeKick *acc_host,
                                            int nuniq, integertime ti_now)
 {
-#if !defined(GPU_TREE_NODE_ARRAYS_PLACEMENT) || (GPU_TREE_NODE_ARRAYS_PLACEMENT != 2)
-    /* On host-resident AoS trees (e.g. Frontier MI250X), keep the top-tree apply on host OpenMP
-     * by default to avoid GPU<->CPU XNACK migration, per-call shared allocations, and chunked
-     * staging fences, while preserving explicit TreeUpdateHostBelowActive == 0 device routing. */
-    if(All.TreeUpdateHostBelowActive != 0) {return 0;}
-#endif
+    /* Respect TreeUpdateHostBelowActive (which defaults to INT_MAX on host-resident AoS trees
+     * and 1000 on device-preferred trees, while honoring any explicit user value including 0). */
+    if(All.TreeUpdateHostBelowActive > 0 && nuniq < All.TreeUpdateHostBelowActive) {return 0;}
     if(gizmo_gpu_default_space_is_host() || nuniq < 2048 || !uniq_host || !acc_host
        || !Nodes || !Extnodes || !gpu_gravity_tree_valid()) {
         return 0;

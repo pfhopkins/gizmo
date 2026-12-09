@@ -166,14 +166,11 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
     }
     if(n_need <= 0) {return drift_batch_status_();}
 
-    /* Tiny-N, everything below the offload threshold, and host-resident particle storage where the
-       device cannot read P[]/CellP[] in place (e.g. discrete GPUs over slow XNACK/PCIe/IF, where
-       drifting bandwidth-bound 2.5 KB/cell structs on device causes heavy page-migration thrashing
-       with surrounding host domain/merge-split phases) run directly on host OpenMP by default.
-       Coherent APUs (Grace-Blackwell, MI300A), device-preferred storage, and explicit user
-       overrides (GPUDriftOffloadMinCount == 0) keep the GPU route below. */
-    if(!gizmo_gpu_offload_takes(GPU_OFFLOAD_DRIFT, n_need)
-       || (All.GPUDriftOffloadMinCount != 0 && !gizmo_particle_storage_device_reads_in_place())) {
+    /* Tiny-N and everything below the resolved drift offload threshold run directly on host OpenMP.
+       (On non-in-place particle storage where neither GPUDriftOffloadMinCount nor
+       GPUElementOffloadMinCount is set, gpu_offload_resolve defaults GPU_OFFLOAD_DRIFT to INT_MAX
+       so host-placed storage stays on OpenMP while honoring any explicit user threshold or 0.) */
+    if(!gizmo_gpu_offload_takes(GPU_OFFLOAD_DRIFT, n_need)) {
         drift_particles_host_(needs_drift.data(), n_need, time1);
         return drift_batch_status_();
     }

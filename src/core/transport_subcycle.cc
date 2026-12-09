@@ -695,7 +695,8 @@ static struct transport_level_rows transport_level_rows_for(int transport_sub)
 /* Sort the rows of the shared list by k_i (counting sort over the power-of-two classes; stable), moving the active list, the
    row offsets and the neighbours together, through plain-heap copies (the list may sit on the memory manager's stack, which must
    not see an out-of-order allocation). Only the host list is reordered: the sub-steps never read its device copy. */
-static void transport_level_sort_rows(int n_classes)
+static void transport_level_sort_rows(int n_classes, int *old_neighbors_buf, int *old_row_at_buf,
+                                      int *old_active_buf, int64_t *old_offsets_buf)
 {
     const int n_rows = gizmo_sym_num_active;
     int n_class[TRANSPORT_LEVEL_MAX_CLASSES] = {0};
@@ -704,24 +705,15 @@ static void transport_level_sort_rows(int n_classes)
     for(int c = 0; c < n_classes; c++) {first_of_class[c] = sum; sum += n_class[c]; g_level_rows.row_end[c] = sum; if(n_class[c] > 0) {n_occupied++;}}
     g_level_rows.n_classes = n_classes;
     if(n_occupied <= 1) {return;}   /* one class: already in order */
-    std::vector<int> old_row_at(n_rows);
     for(int aa = 0; aa < n_rows; aa++) {
         const int r = first_of_class[transport_level_floor_log2(g_level_slot_stride[gizmo_sym_active_indices[aa]])]++;
-        old_row_at[r] = aa;
+        old_row_at_buf[r] = aa;
     }
     int64_t *offsets = gizmo_sym_neighbor_list.offsets;
     int *neighbors = gizmo_sym_neighbor_list.neighbors;
     const int64_t total_pairs = offsets[n_rows];
-    std::vector<int> old_active(gizmo_sym_active_indices, gizmo_sym_active_indices + n_rows);
-    std::vector<int64_t> old_offsets(offsets, offsets + n_rows + 1);
-    int *old_neighbors_raw = (total_pairs > 0) ? (int *)malloc((size_t)total_pairs * sizeof(int)) : NULL;
-    if(total_pairs > 0 && !old_neighbors_raw) {
-        gizmo_request_controlled_stop(7717,
-            "transport_level_sort_rows: out of host memory copying neighbor list",
-            __FILE__, __LINE__, __FUNCTION__);
-        g_level_rows.n_classes = 0;
-        return;
-    }
+    memcpy(old_active_buf, gizmo_sym_active_indices, (size_t)n_rows * sizeof(int));
+    memcpy(old_offsets_buf, offsets, (size_t)(n_rows + 1) * sizeof(int64_t));
     if(total_pairs > 0) {
         const int64_t chunk = 65536;
         const int64_t n_chunks = (total_pairs + chunk - 1) / chunk;
@@ -731,27 +723,23 @@ static void transport_level_sort_rows(int n_classes)
         for(int64_t b = 0; b < n_chunks; b++) {
             const int64_t beg = b * chunk;
             const int64_t cnt = ((total_pairs - beg) < chunk) ? (total_pairs - beg) : chunk;
-            memcpy(old_neighbors_raw + beg, neighbors + beg, (size_t)cnt * sizeof(int));
+            memcpy(old_neighbors_buf + beg, neighbors + beg, (size_t)cnt * sizeof(int));
         }
     }
     offsets[0] = 0;
     for(int r = 0; r < n_rows; r++) {
-        const int aa = old_row_at[r];
-        offsets[r + 1] = offsets[r] + (old_offsets[aa + 1] - old_offsets[aa]);
+        const int aa = old_row_at_buf[r];
+        offsets[r + 1] = offsets[r] + (old_offsets_buf[aa + 1] - old_offsets_buf[aa]);
     }
-    const int *old_act_p = old_active.data();
-    const int64_t *old_off_p = old_offsets.data();
-    const int *old_row_p = old_row_at.data();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
 #endif
     for(int r = 0; r < n_rows; r++) {
-        const int aa = old_row_p[r];
-        const int64_t len = old_off_p[aa + 1] - old_off_p[aa];
-        gizmo_sym_active_indices[r] = old_act_p[aa];
-        if(len > 0) {memcpy(neighbors + offsets[r], old_neighbors_raw + old_off_p[aa], (size_t)len * sizeof(int));}
+        const int aa = old_row_at_buf[r];
+        const int64_t len = old_offsets_buf[aa + 1] - old_offsets_buf[aa];
+        gizmo_sym_active_indices[r] = old_active_buf[aa];
+        if(len > 0) {memcpy(neighbors + offsets[r], old_neighbors_buf + old_offsets_buf[aa], (size_t)len * sizeof(int));}
     }
-    if(old_neighbors_raw) {free(old_neighbors_raw);}
 }
 
 /* ghost records: a cell's transport step, and its stride */
@@ -876,10 +864,12 @@ static void transport_level_assign(void)
 
     /* 2:1 smoothing: a row's stride at most twice the smallest stride among its active neighbours, to convergence.
        Because the 2:1 contraction is monotone decreasing on powers of two, converging locally via race-free Jacobi
-       sweeps before each MPI ghost round reaches the exact same unique greatest fixed point in fewer MPI rounds. */
+       sweeps before each MPI ghost round reaches the exact same unique greatest fixed point in fewer MPI rounds.
+       Non-throwing malloc falls back seamlessly to in-place Gauss-Seidel on this rank if memory is tight, keeping
+       every rank in lockstep on the collective below. */
     static struct ghost_compact_record stride_record = {sizeof(int), transport_level_stride_pack, transport_level_stride_unpack};
     int strides_ok = transport_level_ghost_send(&stride_record), converged = 0;
-    std::vector<int> next_stride(n_rows > 0 ? n_rows : 1);
+    int *next_stride = (n_rows > 0) ? (int *)malloc((size_t)n_rows * sizeof(int)) : NULL;
     for(int pass = 0; pass < 32 && strides_ok; pass++) {
         int changed = 0;
         const int stride_len = (int)g_level_slot_stride.size();
@@ -888,29 +878,47 @@ static void transport_level_assign(void)
         const int *act_p = gizmo_sym_active_indices;
         const int64_t *off_p = gizmo_sym_neighbor_list.offsets;
         const int *ngb_p = gizmo_sym_neighbor_list.neighbors;
-        for(int local_iter = 0; local_iter < 32; local_iter++) {
-            int local_changed = 0;
+        if(next_stride != NULL) {
+            for(int local_iter = 0; local_iter < 32; local_iter++) {
+                int local_changed = 0;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) reduction(|:local_changed) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
 #endif
-            for(int aa = 0; aa < n_rows; aa++) {
-                const int i = act_p[aa];
-                const int cur = stride_ro[i];
-                int stride = cur;
-                for(int64_t q = off_p[aa]; q < off_p[aa + 1]; q++) {
-                    const int j = ngb_p[q];
-                    const int k_j = (j >= 0 && j < stride_len) ? stride_ro[j] : 0;
-                    if(k_j > 0 && stride > 2 * k_j) {stride = 2 * k_j;}
+                for(int aa = 0; aa < n_rows; aa++) {
+                    const int i = act_p[aa];
+                    const int cur = stride_ro[i];
+                    int stride = cur;
+                    for(int64_t q = off_p[aa]; q < off_p[aa + 1]; q++) {
+                        const int j = ngb_p[q];
+                        const int k_j = (j >= 0 && j < stride_len) ? stride_ro[j] : 0;
+                        if(k_j > 0 && stride > 2 * k_j) {stride = 2 * k_j;}
+                    }
+                    next_stride[aa] = stride;
+                    if(stride != cur) {local_changed |= 1;}
                 }
-                next_stride[aa] = stride;
-                if(stride != cur) {local_changed |= 1;}
-            }
-            if(!local_changed) {break;}
-            changed = 1;
+                if(!local_changed) {break;}
+                changed = 1;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
 #endif
-            for(int aa = 0; aa < n_rows; aa++) {stride_rw[act_p[aa]] = next_stride[aa];}
+                for(int aa = 0; aa < n_rows; aa++) {stride_rw[act_p[aa]] = next_stride[aa];}
+            }
+        } else {
+            for(int local_iter = 0; local_iter < 32; local_iter++) {
+                int local_changed = 0;
+                for(int aa = 0; aa < n_rows; aa++) {
+                    const int i = act_p[aa];
+                    int stride = stride_rw[i];
+                    for(int64_t q = off_p[aa]; q < off_p[aa + 1]; q++) {
+                        const int j = ngb_p[q];
+                        const int k_j = (j >= 0 && j < stride_len) ? stride_rw[j] : 0;
+                        if(k_j > 0 && stride > 2 * k_j) {stride = 2 * k_j;}
+                    }
+                    if(stride != stride_rw[i]) {stride_rw[i] = stride; local_changed = 1;}
+                }
+                if(!local_changed) {break;}
+                changed = 1;
+            }
         }
         int any_changed = 0;
         MPI_Allreduce(&changed, &any_changed, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
@@ -918,33 +926,56 @@ static void transport_level_assign(void)
         strides_ok = transport_level_ghost_send(&stride_record);
         transport_level_fit_slots(&ghost_begin, &ghost_end);
     }
-    if(!strides_ok || !converged) {   /* pool re-imported mid-assignment, or no convergence (same answer on every rank): every cell updates on every sub-step */
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, gizmo_sym_num_active))
-#endif
-        for(int aa = 0; aa < gizmo_sym_num_active; aa++) {g_level_slot_stride[gizmo_sym_active_indices[aa]] = 1;}
-        n_classes = 1;
-        if(ThisTask == 0) {printf("Transport sub-step levels: %s; every cell takes every sub-step this step\n", strides_ok ? "smoothing did not converge" : "ghost pool re-imported");}
+    free(next_stride);
+    /* Pre-allocate row-sort scratch non-throwingly BEFORE the k_min collective so an OOM on any
+       rank agrees collectively to fall back cleanly to single-class (stride=1, round_step=1). */
+    const int n_rows_now = gizmo_sym_num_active;
+    const int64_t pairs_now = (n_rows_now > 0) ? gizmo_sym_neighbor_list.offsets[n_rows_now] : 0;
+    int *sort_old_ngb = NULL, *sort_old_row = NULL, *sort_old_act = NULL;
+    int64_t *sort_old_off = NULL;
+    int sort_alloc_ok = 1;
+    if(strides_ok && converged && n_classes > 1 && n_rows_now > 0) {
+        sort_old_row = (int *)malloc((size_t)n_rows_now * sizeof(int));
+        sort_old_act = (int *)malloc((size_t)n_rows_now * sizeof(int));
+        sort_old_off = (int64_t *)malloc((size_t)(n_rows_now + 1) * sizeof(int64_t));
+        if(pairs_now > 0) {sort_old_ngb = (int *)malloc((size_t)pairs_now * sizeof(int));}
+        if(!sort_old_row || !sort_old_act || !sort_old_off || (pairs_now > 0 && !sort_old_ngb)) {
+            sort_alloc_ok = 0;
+        }
     }
-
-    int k_min_local = sentinel, k_min = sentinel;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(min:k_min_local) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, gizmo_sym_num_active))
-#endif
-    for(int aa = 0; aa < gizmo_sym_num_active; aa++) {
-        const int ks = g_level_slot_stride[gizmo_sym_active_indices[aa]];
-        if(ks < k_min_local) {k_min_local = ks;}
-    }
-    MPI_Allreduce(&k_min_local, &k_min, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-    g_level_round_step = k_min;
-    transport_level_sort_rows(n_classes);
-
+    int k_min_local = sentinel;
     if(strides_ok && converged) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(min:k_min_local) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows_now))
+#endif
+        for(int aa = 0; aa < n_rows_now; aa++) {
+            const int ks = g_level_slot_stride[gizmo_sym_active_indices[aa]];
+            if(ks < k_min_local) {k_min_local = ks;}
+        }
+    }
+    int min_in[2] = {k_min_local, sort_alloc_ok}, min_out[2] = {sentinel, 1};
+    MPI_Allreduce(min_in, min_out, 2, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    const int all_sort_ok = min_out[1];
+    if(!strides_ok || !converged || !all_sort_ok) {   /* pool re-imported, no convergence, or sort OOM (agreed globally): every cell updates on every sub-step */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows_now))
+#endif
+        for(int aa = 0; aa < n_rows_now; aa++) {g_level_slot_stride[gizmo_sym_active_indices[aa]] = 1;}
+        n_classes = 1;
+        g_level_round_step = 1;
+        if(ThisTask == 0) {
+            printf("Transport sub-step levels: %s; every cell takes every sub-step this step\n",
+                   !strides_ok ? "ghost pool re-imported" : (!converged ? "smoothing did not converge" : "row-sort scratch OOM"));
+        }
+        transport_level_sort_rows(1, NULL, NULL, NULL, NULL);
+        transport_level_clear_strides();
+    } else {
+        g_level_round_step = min_out[0];
+        transport_level_sort_rows(n_classes, sort_old_ngb, sort_old_row, sort_old_act, sort_old_off);
         g_level_ghost_strides_valid = 1;
         g_level_ghost_epoch = ghost_provenance_epoch();
-    } else {
-        transport_level_clear_strides();
     }
+    free(sort_old_ngb); free(sort_old_off); free(sort_old_act); free(sort_old_row);
 }
 #endif /* TRANSPORT_SUBCYCLE_CELL_LEVELS */
 #ifndef TRANSPORT_SUBCYCLE_CELL_LEVELS
