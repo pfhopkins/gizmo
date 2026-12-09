@@ -922,8 +922,10 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
         Kokkos::deep_copy(bad, none);
         if(track_rid)
         {
+            /* Seed from host so multi-round LET exchanges preserve earlier rounds' remote_ids. */
             Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> rdev(f_rid_dev, (size_t) foreign_remote_id_cap);
-            Kokkos::deep_copy(rdev, INT_MIN);
+            Kokkos::View<const int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> rhost(foreign_remote_id_host, (size_t) foreign_remote_id_cap);
+            Kokkos::deep_copy(rdev, rhost);
         }
     }
     struct NODE    *No = Nodes;

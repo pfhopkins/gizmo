@@ -1428,7 +1428,7 @@ static void domain_keep_owners_baseline_bounds(int n_quantities, int base_quanti
          * 1% fair-share floor so multi-quantity over-fitting does not reject 90%+ resident maps
          * and trigger a 99% full-box particle shuffle. Memory caps remain strict hard bounds. */
         const double fair_q = (NTask > 0) ? (tot_q / (double) NTask) : tot_q;
-        double b_tol = DMAX(bq, fair_q * 1.01);
+        double b_tol = DMAX(bq, fair_q * 1.02);
         if(q == 1 && (double) DomainMaxPartLocal > bq && b_tol > (double) DomainMaxPartLocal) {b_tol = (double) DomainMaxPartLocal;}
         if(q == 3 && (double) DomainMaxGasLocal  > bq && b_tol > (double) DomainMaxGasLocal)  {b_tol = (double) DomainMaxGasLocal;}
         bound[(size_t) q] = b_tol;
