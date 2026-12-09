@@ -5,6 +5,7 @@
 #include <math.h>
 #include <unistd.h>
 #include <ctype.h>
+#include <atomic>
 #include <vector>
 
 #include "../declarations/allvars.h"
@@ -45,7 +46,7 @@ extern "C" int  gizmo_cpu_log_consume_force_print(void);
  * The diagnostic is COPIED into owned static storage (callers may pass stack
  * buffers), so there is no lifetime requirement on the caller's reason string.
  * -------------------------------------------------------------------------- */
-static int  ControlledStop_LocalCode  = 0;
+static std::atomic<int> ControlledStop_LocalCode{0};
 static int  ControlledStop_GlobalCode = 0;
 /* Owned static storage for the first-set local diagnostic. We COPY here rather
  * than store the caller's pointer: callers may pass stack buffers, so a stored
@@ -64,11 +65,11 @@ void gizmo_request_controlled_stop(int code, const char *reason,
 #pragma omp critical(gizmo_controlled_stop_request)
 #endif
     if(ControlledStop_LocalCode == 0) {
-        ControlledStop_LocalCode = code;
         snprintf(ControlledStop_LocalDiag, MAX_PATH_BUFFERSIZE_TOUSE,
                  "%s (%s()/%s/line %d)",
                  reason ? reason : "(no reason given)",
                  func ? func : "(?)", file ? file : "(?)", line);
+        ControlledStop_LocalCode = code;
         /* Printed here by the requesting rank: the drain reports only rank 0's own reason. */
         printf("Controlled stop requested on task %d (code=%d): %s\n", ThisTask, code, ControlledStop_LocalDiag);
         fflush(stdout);

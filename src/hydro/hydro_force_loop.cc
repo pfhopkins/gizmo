@@ -44,6 +44,7 @@
 #include "../mesh/ghost_writeback.h"
 #include "../mesh/ghost_writeback_ops.h"      /* GHOST_WRITEBACK_BUNDLE_* macros */
 #include "hydro_corridor.h"
+#include "cr_shock_finder.h"
 #include "hydro_force_loop.h"
 
 
@@ -410,7 +411,7 @@ void HydroForceSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
 #endif
 #ifdef COSMIC_RAY_FLUID
     CellP[i].Face_DivVel_ForAdOps += out->Face_DivVel_ForAdOps;
-#if defined(CRFLUID_INJECTION_AT_SHOCKS)
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)
     CellP[i].DtCREgyNewInjectionFromShocks += out->DtCREgyNewInjectionFromShocks;
 #endif
     for(k = 0; k < N_CR_PARTICLE_BINS; k++) {
@@ -771,6 +772,10 @@ void hydro_force(void)
         }
         run_neighbor_loop<HydroForceSpec>(args);
     }
+
+    /* Model 2 requests authoritative shock endpoints to estimate crossing
+     * balances. The closing kick and cooling pay them from applied heat. */
+    cr_shock_surface_reconstruction();
 
     double t_postloop_start = my_second();
     hydro_final_operations_and_cleanup();

@@ -4050,6 +4050,18 @@ void readjust_timebase(double TimeMax_old, double TimeMax_new)
   if(All.ComovingIntegrationOn) {ti_end = (long long) (log(TimeMax_new / All.TimeBegin) / All.Timebase_interval);}
     else {ti_end = (long long) ((TimeMax_new - All.TimeBegin) / All.Timebase_interval);}
 
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
+  if(ti_end > TIMEBASE) {
+      /* Remove expired histories before live deadlines round upward and the clock rounds down. */
+      for(int i = 0; i < NumPart; i++) {
+          if(P[i].Type != 0) {continue;}
+          auto &crossing = CellP[i].CRShock;
+          if(crossing.expiry <= All.Ti_Current) {crossing.clear_balance();}
+          if(crossing.accepted_expiry <= All.Ti_Current) {crossing.accepted_expiry = 0;}
+      }
+  }
+#endif
+
   while(ti_end > TIMEBASE)
   {
       All.Timebase_interval *= 2.0;
@@ -4071,6 +4083,13 @@ void readjust_timebase(double TimeMax_old, double TimeMax_new)
         P[i].Ti_begstep /= 2;
         P[i].Ti_current /= 2;
         P[i].dt_step /= 2;
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
+        if(P[i].Type == 0) {
+            auto &crossing = CellP[i].CRShock;
+            crossing.expiry = crossing.expiry / 2 + (crossing.expiry & 1);
+            crossing.accepted_expiry = crossing.accepted_expiry / 2 + (crossing.accepted_expiry & 1);
+        }
+#endif
         if(P[i].wakeup > 0 && wakeup_timebin_from_flag(P[i].wakeup) > 0) {P[i].wakeup = wakeup_flag_from_timebin(wakeup_timebin_from_flag(P[i].wakeup) - 1);} /* a pending request names its waker's bin, which moves down with the others */
         if(P[i].TimeBin > 0)
 	    {
