@@ -15,7 +15,7 @@ import h5py
 import numpy as np
 import pytest
 
-from gizmo.test import build_gizmo_for_test, default_mpi_ranks, mpi_launch_command
+from gizmo.test import build_gizmo_for_test, mpi_launch_command
 
 from make_stella_star_record_ics import BOX, N_FIELD, N_RIDE, make_ics
 
@@ -115,7 +115,7 @@ def _check_snapshot(snap, ic):
     return d
 
 
-@pytest.mark.parametrize("nranks", (1, default_mpi_ranks(4)))
+@pytest.mark.parametrize("nranks", (1, 4))
 def test_records_fresh_start(built, nranks):
     p = _params(TEST_DIR, f"r{nranks}.params", OutputDir=f"output_r{nranks}")
     _, log = _run(TEST_DIR, nranks, p, 0, f"r{nranks}")
@@ -149,7 +149,7 @@ def test_records_fresh_start(built, nranks):
 
 
 def test_records_restart(built):
-    n = default_mpi_ranks(4)
+    n = 4
     p1 = _params(TEST_DIR, "rs1.params", OutputDir="output_rs", TimeMax=T_MID)
     _run(TEST_DIR, n, p1, 0, "rs1")
     p2 = _params(TEST_DIR, "rs2.params", OutputDir="output_rs")
