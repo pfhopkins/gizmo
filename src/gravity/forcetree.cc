@@ -1406,13 +1406,17 @@ static void force_exchange_pseudodata_post(int blocking)
     if(total_leaves == 0) {return;}
 
     const uint64_t total_bytes = (uint64_t) total_leaves * (uint64_t) sizeof(struct DomainNODE);
-    if(blocking || (any_zero && total_bytes > GIZMO_ALLGATHERV_P2P_SPARSE_BYTES))
+    const int is_pow2 = (NTask > 1 && (NTask & (NTask - 1)) == 0);
+    if(blocking
+       || (any_zero && total_bytes > GIZMO_ALLGATHERV_P2P_SPARSE_BYTES)
+       || (is_pow2 && total_bytes > GIZMO_ALLGATHERV_P2P_DENSE_BYTES)
+       || (total_bytes > (uint64_t) INT_MAX))
     {
         gizmo_mpi_allgatherv_typed(MPI_IN_PLACE, 0, &DomainMoment[0],
                                    pseudo_recvcounts_pending, pseudo_elem_offset_pending,
                                    sizeof(struct DomainNODE), MPI_COMM_WORLD);
     }
-    else if(total_bytes <= (uint64_t) INT_MAX)
+    else
     {
         for(int ta = 0; ta < NTask; ta++)
         {
@@ -1422,19 +1426,6 @@ static void force_exchange_pseudodata_post(int blocking)
         MPI_Iallgatherv(MPI_IN_PLACE, 0, MPI_DATATYPE_NULL,
                         &DomainMoment[0], pseudo_recvcounts_pending, pseudo_recvoffset_pending,
                         MPI_BYTE, MPI_COMM_WORLD, &pseudo_request_pending);
-    }
-    else
-    {
-        int rc_t = MPI_SUCCESS;
-        if(sizeof(struct DomainNODE) > (size_t) INT_MAX)
-            gizmo_fatal_fast_exit(90009105, "force_exchange_pseudodata_post: DomainNODE exceeds INT_MAX");
-        if((rc_t = MPI_Type_contiguous((int) sizeof(struct DomainNODE), MPI_BYTE, &pseudo_elem_type_pending)) != MPI_SUCCESS)
-            gizmo_fatal_fast_exit(rc_t, "force_exchange_pseudodata_post: MPI_Type_contiguous failed");
-        if((rc_t = MPI_Type_commit(&pseudo_elem_type_pending)) != MPI_SUCCESS)
-            gizmo_fatal_fast_exit(rc_t, "force_exchange_pseudodata_post: MPI_Type_commit failed");
-        MPI_Iallgatherv(MPI_IN_PLACE, 0, MPI_DATATYPE_NULL,
-                        &DomainMoment[0], pseudo_recvcounts_pending, pseudo_elem_offset_pending,
-                        pseudo_elem_type_pending, MPI_COMM_WORLD, &pseudo_request_pending);
     }
 }
 

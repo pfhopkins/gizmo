@@ -1506,7 +1506,6 @@ static void gx_walk_export_discover(
      * Row pointers into those thread buffers are formed after the OpenMP barrier, once
      * buffer growth has finished, in ascending peer order; the shared accept then drifts and
      * accepts candidates (threaded) and emits serially. */
-    const double recv_probe_t0 = gx_probe_clock();
     if(receiver_ok && !receiver_done_on_device) {
         struct gx_cand_span { int tid; size_t off; int len; };
         std::vector<std::vector<int>> tcands;
@@ -1526,7 +1525,7 @@ static void gx_walk_export_discover(
             if(__atomic_load_n(&walk_oom, __ATOMIC_RELAXED)) {continue;}
             if(probe_budget > 0) {
                 if(__atomic_load_n(&probe_stopped, __ATOMIC_RELAXED)) {continue;}
-                if((k & 63) == 0 && gx_probe_clock() - recv_probe_t0 > probe_budget) {__atomic_store_n(&probe_stopped, 1, __ATOMIC_RELAXED); continue;}
+                if((k & 63) == 0 && gx_probe_clock() - probe_t0 > probe_budget) {__atomic_store_n(&probe_stopped, 1, __ATOMIC_RELAXED); continue;}
             }
 #ifdef _OPENMP
             const int tid = omp_get_thread_num();

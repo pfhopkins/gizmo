@@ -80,6 +80,9 @@ void  gpu_tree_free_bytes(void *p);        /* matching free */
  *  covered the node arrays and the mirror and did not cover Father[].  Blocks whose
  *  length was never recorded are left alone. */
 void  gizmo_gpu_prepare_shared_for_free(void *ptr);
+/* Batched version: enqueue async host prefetches for N blocks, then wait once before freeing all N. */
+int   gizmo_gpu_prepare_shared_for_free_async(void *ptr);
+void  gizmo_gpu_prepare_shared_for_free_sync(void);
 /*! Move `n` ranges of recorded shared blocks to the device and wait, before a kernel that touches
  *  all of them; a no-op except on HIP.  See the definition for the measurement behind it. */
 void  gizmo_gpu_prefetch_shared_to_device(int n, void *const *ptrs, const size_t *bytes, const char *what);

@@ -7177,8 +7177,7 @@ static void nlr_mode_d_iteration_begin(NlrIterDriver<Spec>& drv)
      * slot still writes to its original call-slot index in L.iter_slot_accum/radius/scratch. */
     using IterScratch = typename Spec::IterScratch;
     IterScratch *scratch = (IterScratch *) L.iter_slot_scratch;
-    Kokkos::parallel_for("nlr_mode_d_iteration_begin", Kokkos::RangePolicy<>(0, n),
-                         KOKKOS_LAMBDA(int k) {scratch[k] = IterScratch{};});
+    int *live0 = L.iter_live[0];
     bool all_sorted = true;
     for(int sg = 0; sg < drv.args.num_subgroups && all_sorted; sg++) {
         const int m = drv.active_set_size[sg];
@@ -7187,8 +7186,14 @@ static void nlr_mode_d_iteration_begin(NlrIterDriver<Spec>& drv)
             for(int k = 1; k < m; k++) {if(act_idx[k] < act_idx[k - 1]) {all_sorted = false; break;}}
         }
     }
-    int live_seeded_on_host = 0;
-    if(!all_sorted) {
+    if(all_sorted) {
+        Kokkos::parallel_for("nlr_mode_d_iteration_begin", Kokkos::RangePolicy<>(0, n),
+                             KOKKOS_LAMBDA(int k) {scratch[k] = IterScratch{}; live0[k] = k;});
+        if(any_copied) {copy_space.fence("mode_d_iter_begin_inputs");}
+    } else {
+        Kokkos::parallel_for("nlr_mode_d_iteration_begin", Kokkos::RangePolicy<>(0, n),
+                             KOKKOS_LAMBDA(int k) {scratch[k] = IterScratch{};});
+        int live_seeded_on_host = 0;
         try {
             std::vector<int> live_host((size_t) n);
             for(int k = 0; k < n; k++) {live_host[(size_t) k] = k;}
@@ -7210,13 +7215,11 @@ static void nlr_mode_d_iteration_begin(NlrIterDriver<Spec>& drv)
         } catch(const std::bad_alloc &) {
             live_seeded_on_host = 0;
         }
-    }
-    if(!live_seeded_on_host) {
-        /* Already sorted (common path) or host OOM fallback: seed identity directly on device. */
-        int *live0 = L.iter_live[0];
-        Kokkos::parallel_for("nlr_mode_d_live_identity", Kokkos::RangePolicy<>(0, n),
-                             KOKKOS_LAMBDA(int k) {live0[k] = k;});
-        if(any_copied) {copy_space.fence("mode_d_iter_begin_inputs");}
+        if(!live_seeded_on_host) {
+            Kokkos::parallel_for("nlr_mode_d_live_identity", Kokkos::RangePolicy<>(0, n),
+                                 KOKKOS_LAMBDA(int k) {live0[k] = k;});
+            if(any_copied) {copy_space.fence("mode_d_iter_begin_inputs");}
+        }
     }
 }
 

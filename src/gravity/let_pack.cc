@@ -123,9 +123,9 @@ static int g_let_kicked_records_first = -1;
 /* Single-particle leaves this rank sent compact, and in full, this exchange (reported with the exchange). */
 static long long g_let_leaves_compact = 0, g_let_leaves_full = 0;
 
-static struct LETCoverLeaf *g_my_clusters = NULL;
+static struct LETClusterWire *g_my_clusters = NULL;
 static int g_my_clusters_n = 0, g_my_clusters_cap = 0;
-static struct LETCoverLeaf *g_cluster_all = NULL;
+static struct LETClusterWire *g_cluster_all = NULL;
 static int g_cluster_all_cap = 0;
 static int *g_cluster_off = NULL;
 static int g_cluster_off_cap = 0;
@@ -259,6 +259,35 @@ static inline void let_cluster_close(struct LETCoverLeaf *c)
     if(c->s.min_OldAcc == DBL_MAX) c->s.min_OldAcc = 0.0;   /* conservative-zero (maximally-open relaccel) */
     if(c->s.min_soft   == DBL_MAX) c->s.min_soft   = 0.0;
 }
+static inline struct LETClusterWire let_cluster_pack_wire(const struct LETCoverLeaf *c)
+{
+    struct LETClusterWire w;
+    const double d = c->s.max_displacement;
+    for(int dim = 0; dim < 3; dim++) {
+        w.bmin[dim] = c->bmin[dim] - d;
+        w.bmax[dim] = c->bmax[dim] + d;
+    }
+    w.min_OldAcc = c->s.min_OldAcc;
+    w.min_soft   = c->s.min_soft;
+    double ms = 0.0;
+    for(int t = 0; t < 6; t++) {if(c->s.max_soft_by_type[t] > ms) ms = c->s.max_soft_by_type[t];}
+    if(!(ms > 0.0)) ms = 0.0;
+    uint64_t bits = 0;
+    memcpy(&bits, &ms, sizeof(bits));
+    bits &= ~(1ULL << 63);
+    if(c->s.has_sink) {bits |= (1ULL << 63);}
+    w.max_soft_and_sink = bits;
+    return w;
+}
+static inline void let_cluster_unpack_wire(const struct LETClusterWire *w, double *max_soft_out, int *has_sink_out)
+{
+    uint64_t bits = w->max_soft_and_sink;
+    *has_sink_out = (int)((bits >> 63) & 1ULL);
+    bits &= ~(1ULL << 63);
+    double ms = 0.0;
+    memcpy(&ms, &bits, sizeof(ms));
+    *max_soft_out = ms;
+}
 
 /* The receiver cover of the local targets, built on all host threads: the same clusters, in the same order and
  * with the same values, as collecting every target as a member and sorting the members by (top-leaf, softening
@@ -390,7 +419,7 @@ static void let_payload_targets(struct LETPerRankPayload *out, const int *tl_loo
     for(int o = 0; o < nown; o++) {const int c = own_ncl[o]; own_ncl[o] = (int) ncl_total; ncl_total += c;}
     if(ncl_total > g_my_clusters_cap)
     {
-        struct LETCoverLeaf *nb = (struct LETCoverLeaf *) realloc(g_my_clusters, (size_t) ncl_total * sizeof(struct LETCoverLeaf));
+        struct LETClusterWire *nb = (struct LETClusterWire *) realloc(g_my_clusters, (size_t) ncl_total * sizeof(struct LETClusterWire));
         if(!nb) { printf("let_payload_targets: cluster cover realloc failed (n=%lld, rank=%d). Stopping.\n", ncl_total, ThisTask); fflush(stdout); endrun(90000100); }
         g_my_clusters = nb; g_my_clusters_cap = (int) ncl_total;
     }
@@ -413,7 +442,7 @@ static void let_payload_targets(struct LETPerRankPayload *out, const int *tl_loo
                 q++;
             }
             let_cluster_close(&c);
-            g_my_clusters[k++] = c;
+            g_my_clusters[k++] = let_cluster_pack_wire(&c);
             p = q;
         }
     }
@@ -790,9 +819,22 @@ static void let_build_cover_tree(struct LETPackContext *pk, int R)
         pk->cover_leaves = nl; pk->cover_leaf_cap = cap_need;
     }
     int nleaf = 0;
-    /* R's clusters: bbox + scalars are self-contained in the exchanged record. */
-    for(int k = (g_cluster_off ? g_cluster_off[R] : 0); k < (g_cluster_off ? g_cluster_off[R + 1] : 0); k++)
-        pk->cover_leaves[nleaf++] = g_cluster_all[k];
+    /* R's clusters: bbox (already widened by max_displacement at producer) + packed scalars. */
+    for(int k = (g_cluster_off ? g_cluster_off[R] : 0); k < (g_cluster_off ? g_cluster_off[R + 1] : 0); k++) {
+        const struct LETClusterWire *w = &g_cluster_all[k];
+        struct LETCoverLeaf *L = &pk->cover_leaves[nleaf++];
+        for(int d = 0; d < 3; d++) { L->bmin[d] = w->bmin[d]; L->bmax[d] = w->bmax[d]; }
+        double ms = 0.0; int hs = 0;
+        let_cluster_unpack_wire(w, &ms, &hs);
+        L->s.min_OldAcc = w->min_OldAcc;
+        L->s.max_soft_by_type[0] = ms;
+        for(int t = 1; t < 6; t++) { L->s.max_soft_by_type[t] = 0.0; }
+        L->s.min_soft = w->min_soft;
+        L->s.max_displacement = 0.0;   /* already widened in LETClusterWire */
+        L->s.has_sink = hs;
+        L->s.populated = 1;
+    }
+    const int n_cluster_leaves = nleaf;
     /* R's drift-orphans: geometry = the reached foreign topleaf's box (replicated top-tree geometry, valid on
      * every rank), scalars = the merged orphan record. Conservative completeness extension -- never drops coverage. */
     for(int k = (g_orphan_off ? g_orphan_off[R] : 0); k < (g_orphan_off ? g_orphan_off[R + 1] : 0); k++) {
@@ -804,10 +846,8 @@ static void let_build_cover_tree(struct LETPackContext *pk, int R)
         for(int d = 0; d < 3; d++) { L->bmin[d] = (double) Nodes[no].center[d] - h; L->bmax[d] = (double) Nodes[no].center[d] + h; }
         L->s = g_orphan_all[k].s;
     }
-    /* Widen every leaf by how far its targets may move before the tree is rebuilt, so the cover holds them where the
-       walk will find them and not only where they were when the import was pruned.  The one place the cover is
-       widened, for clusters and orphans alike. */
-    for(int k = 0; k < nleaf; k++) {
+    /* Widen drift-orphan leaves by their max_displacement (cluster leaves were already widened at producer). */
+    for(int k = n_cluster_leaves; k < nleaf; k++) {
         const double d = pk->cover_leaves[k].s.max_displacement;
         for(int dim = 0; dim < 3; dim++) {pk->cover_leaves[k].bmin[dim] -= d; pk->cover_leaves[k].bmax[dim] += d;}
     }
@@ -859,7 +899,19 @@ static int let_compute_rank_root_agg(int R, struct LETCoverNode *out)
     const int c0 = g_cluster_off ? g_cluster_off[R] : 0;
     const int c1 = g_cluster_off ? g_cluster_off[R + 1] : 0;
     for(int k = c0; k < c1; k++) {
-        merge_leaf(g_cluster_all[k].bmin, g_cluster_all[k].bmax, g_cluster_all[k].s);
+        const struct LETClusterWire *w = &g_cluster_all[k];
+        for(int dim = 0; dim < 3; dim++) {
+            if(w->bmin[dim] < out->bmin[dim]) {out->bmin[dim] = w->bmin[dim];}
+            if(w->bmax[dim] > out->bmax[dim]) {out->bmax[dim] = w->bmax[dim];}
+        }
+        double ms = 0.0; int hs = 0;
+        let_cluster_unpack_wire(w, &ms, &hs);
+        if(ms > out->max_soft) {out->max_soft = ms;}
+        const double ao = w->min_OldAcc * All.ErrTolForceAcc;
+        if(ao < out->aold_min) {out->aold_min = ao;}
+        if(w->min_soft < out->min_soft) {out->min_soft = w->min_soft;}
+        out->has_sink |= hs;
+        nleaf++;
     }
     const int o0 = g_orphan_off ? g_orphan_off[R] : 0;
     const int o1 = g_orphan_off ? g_orphan_off[R + 1] : 0;
@@ -4061,8 +4113,8 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
             if(!clus_fail_local) {
                 total_clusters = g_cluster_off[NTask];
                 if(total_clusters > 0 && g_cluster_all_cap < total_clusters) {
-                    struct LETCoverLeaf *na = (struct LETCoverLeaf *) realloc(g_cluster_all,
-                        (size_t) total_clusters * sizeof(struct LETCoverLeaf));
+                    struct LETClusterWire *na = (struct LETClusterWire *) realloc(g_cluster_all,
+                        (size_t) total_clusters * sizeof(struct LETClusterWire));
                     if(!na) { printf("let cluster exchange: g_cluster_all realloc failed (total=%d, rank=%d). Stopping.\n",
                                      total_clusters, ThisTask); fflush(stdout); clus_fail_local = 1; }
                     else { g_cluster_all = na; g_cluster_all_cap = total_clusters; }
@@ -4079,10 +4131,10 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
             /* Seed MY slice, then in-place chunked Allgatherv (mirrors the orphan-record exchange). */
             if(g_my_clusters_n > 0)
                 memcpy(g_cluster_all + g_cluster_off[ThisTask], g_my_clusters,
-                       (size_t) g_my_clusters_n * sizeof(struct LETCoverLeaf));
+                       (size_t) g_my_clusters_n * sizeof(struct LETClusterWire));
             gizmo_mpi_allgatherv_typed(MPI_IN_PLACE, 0,
                                        g_cluster_all, rc, g_cluster_off,
-                                       sizeof(struct LETCoverLeaf), MPI_COMM_WORLD);
+                                       sizeof(struct LETClusterWire), MPI_COMM_WORLD);
             myfree(rc);
         }
     }

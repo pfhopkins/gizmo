@@ -25,6 +25,7 @@
 #include <Kokkos_Core.hpp>
 
 #include "../declarations/gpu_all_mirror.h"
+#include "../declarations/gpu_dispatch_templates.h"
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "gpu_peano_walk.h"
@@ -33,102 +34,130 @@
 
 namespace {
 
-static struct topnode_data *g_topnodes_dev      = NULL;  /* SharedSpace mirror */
-static int                 *g_domain_idx_dev    = NULL;  /* SharedSpace mirror */
-static int                 *g_domain_task_dev   = NULL;  /* SharedSpace mirror */
+static struct topnode_data *g_topnodes_dev      = NULL;  /* Device HBM (discrete GPU) or SharedSpace mirror */
+static int                 *g_domain_idx_dev    = NULL;  /* Device HBM (discrete GPU) or SharedSpace mirror */
+static int                 *g_domain_task_dev   = NULL;  /* Device HBM (discrete GPU) or SharedSpace mirror */
 static int                  g_topnodes_cap      = 0;     /* allocated entries */
 static int                  g_domain_idx_cap    = 0;
 static int                  g_domain_task_cap   = 0;
+static int                  g_topnodes_hbm      = 0;
+static int                  g_domain_idx_hbm    = 0;
+static int                  g_domain_task_hbm   = 0;
+
+static void peano_free_buf(void *ptr, int is_hbm)
+{
+    if(!ptr) {return;}
+    if(is_hbm) {gizmo_gpu_free_device_unfenced(ptr);}
+    else       {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ptr);}
+}
+
+static void *peano_alloc_buf(size_t bytes, const char *label, int want_hbm, int *is_hbm_out)
+{
+    if(want_hbm) {
+        void *p = gizmo_gpu_alloc_device(bytes, label);
+        if(p) {*is_hbm_out = 1; return p;}
+    }
+    *is_hbm_out = 0;
+    return gizmo_gpu_alloc_shared(bytes, label);
+}
+
+static int peano_upload_buf(void *dst, const void *src, size_t bytes, int is_hbm)
+{
+    if(bytes == 0 || !src || !dst) {return 0;}
+    if(is_hbm) {
+        return gizmo_gpu_copy_to_device_staged(dst, src, bytes) ? 0 : 1;
+    }
+    memcpy(dst, src, bytes);
+    return 0;
+}
 
 }  /* anonymous namespace */
 
 extern "C" int gpu_peano_walk_acquire(void)
 {
     GIZMO_GPU_ENSURE_ALL_FRESH();
+    const int want_hbm = (!gizmo_gpu_default_space_is_host() && !gizmo_particle_storage_device_reads_in_place()) ? 1 : 0;
 
-    /* Grow the TopNodes mirror if needed. */
-    if(g_topnodes_cap < NTopnodes) {
-        if(g_topnodes_dev) {
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_topnodes_dev);
-            g_topnodes_dev = NULL;
-        }
+    /* Grow any undersized mirrors after at most one device fence. */
+    const int grow_tn = (g_topnodes_cap < NTopnodes);
+    const int grow_di = (g_domain_idx_cap < NTopleaves);
+    const int grow_dt = (g_domain_task_cap < NTopleaves);
+    if((grow_tn && g_topnodes_dev && g_topnodes_hbm)
+       || (grow_di && g_domain_idx_dev && g_domain_idx_hbm)
+       || (grow_dt && g_domain_task_dev && g_domain_task_hbm)) {
+        Kokkos::fence("gpu_peano_walk_grow");
+    }
+
+    if(grow_tn) {
+        peano_free_buf(g_topnodes_dev, g_topnodes_hbm);
+        g_topnodes_dev = NULL; g_topnodes_hbm = 0; g_topnodes_cap = 0;
         long bytes = (long)NTopnodes * (long)sizeof(struct topnode_data);
-        g_topnodes_dev = (struct topnode_data *) gizmo_gpu_alloc_shared(bytes, "treescratch_build_topnodes");
+        g_topnodes_dev = (struct topnode_data *) peano_alloc_buf((size_t)bytes, "treescratch_build_topnodes", want_hbm, &g_topnodes_hbm);
         if(!g_topnodes_dev) {
             printf("gpu_peano_walk: TopNodes mirror alloc failed (NTopnodes=%d, %ld B)\n",
                    NTopnodes, bytes);
-            g_topnodes_cap = 0;
             return 1;
         }
         g_topnodes_cap = NTopnodes;
     }
 
-    /* Grow the DomainNodeIndex mirror if needed. */
-    if(g_domain_idx_cap < NTopleaves) {
-        if(g_domain_idx_dev) {
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_domain_idx_dev);
-            g_domain_idx_dev = NULL;
-        }
+    if(grow_di) {
+        peano_free_buf(g_domain_idx_dev, g_domain_idx_hbm);
+        g_domain_idx_dev = NULL; g_domain_idx_hbm = 0; g_domain_idx_cap = 0;
         long bytes = (long)NTopleaves * (long)sizeof(int);
-        g_domain_idx_dev = (int *) gizmo_gpu_alloc_shared(bytes, "treescratch_build_domainidx");
+        g_domain_idx_dev = (int *) peano_alloc_buf((size_t)bytes, "treescratch_build_domainidx", want_hbm, &g_domain_idx_hbm);
         if(!g_domain_idx_dev) {
             printf("gpu_peano_walk: DomainNodeIndex mirror alloc failed (NTopleaves=%d, %ld B)\n",
                    NTopleaves, bytes);
-            g_domain_idx_cap = 0;
             return 1;
         }
         g_domain_idx_cap = NTopleaves;
     }
 
-    /* Grow the DomainTask mirror if needed.  Same shape and lifetime as the DomainNodeIndex mirror
-     * beside it: a device kernel that has mapped a particle to a topleaf also needs to know whether
-     * this rank owns that topleaf. */
-    if(g_domain_task_cap < NTopleaves) {
-        if(g_domain_task_dev) {
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_domain_task_dev);
-            g_domain_task_dev = NULL;
-        }
+    if(grow_dt) {
+        peano_free_buf(g_domain_task_dev, g_domain_task_hbm);
+        g_domain_task_dev = NULL; g_domain_task_hbm = 0; g_domain_task_cap = 0;
         long bytes = (long)NTopleaves * (long)sizeof(int);
-        g_domain_task_dev = (int *) gizmo_gpu_alloc_shared(bytes, "treescratch_build_domaintask");
+        g_domain_task_dev = (int *) peano_alloc_buf((size_t)bytes, "treescratch_build_domaintask", want_hbm, &g_domain_task_hbm);
         if(!g_domain_task_dev) {
             printf("gpu_peano_walk: DomainTask mirror alloc failed (NTopleaves=%d, %ld B)\n",
                    NTopleaves, bytes);
-            g_domain_task_cap = 0;
             return 1;
         }
         g_domain_task_cap = NTopleaves;
     }
 
-    /* Copy host -> SharedSpace.  SharedSpace (UVM) makes the data visible
-     * on device automatically. */
+    /* Copy host -> Device HBM (staged DMA on discrete GPUs) or SharedSpace. */
     if(NTopnodes > 0 && TopNodes) {
-        memcpy(g_topnodes_dev, TopNodes, (size_t)NTopnodes * sizeof(struct topnode_data));
+        if(peano_upload_buf(g_topnodes_dev, TopNodes, (size_t)NTopnodes * sizeof(struct topnode_data), g_topnodes_hbm) != 0) {return 1;}
     }
     if(NTopleaves > 0 && DomainNodeIndex) {
-        memcpy(g_domain_idx_dev, DomainNodeIndex, (size_t)NTopleaves * sizeof(int));
+        if(peano_upload_buf(g_domain_idx_dev, DomainNodeIndex, (size_t)NTopleaves * sizeof(int), g_domain_idx_hbm) != 0) {return 1;}
     }
     if(NTopleaves > 0 && DomainTask) {
-        memcpy(g_domain_task_dev, DomainTask, (size_t)NTopleaves * sizeof(int));
+        if(peano_upload_buf(g_domain_task_dev, DomainTask, (size_t)NTopleaves * sizeof(int), g_domain_task_hbm) != 0) {return 1;}
     }
     return 0;
 }
 
 extern "C" void gpu_peano_walk_release(void)
 {
+    if((g_topnodes_dev && g_topnodes_hbm)
+       || (g_domain_idx_dev && g_domain_idx_hbm)
+       || (g_domain_task_dev && g_domain_task_hbm)) {
+        Kokkos::fence("gpu_peano_walk_release");
+    }
     if(g_topnodes_dev) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_topnodes_dev);
-        g_topnodes_dev = NULL;
-        g_topnodes_cap = 0;
+        peano_free_buf(g_topnodes_dev, g_topnodes_hbm);
+        g_topnodes_dev = NULL; g_topnodes_hbm = 0; g_topnodes_cap = 0;
     }
     if(g_domain_idx_dev) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_domain_idx_dev);
-        g_domain_idx_dev = NULL;
-        g_domain_idx_cap = 0;
+        peano_free_buf(g_domain_idx_dev, g_domain_idx_hbm);
+        g_domain_idx_dev = NULL; g_domain_idx_hbm = 0; g_domain_idx_cap = 0;
     }
     if(g_domain_task_dev) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_domain_task_dev);
-        g_domain_task_dev = NULL;
-        g_domain_task_cap = 0;
+        peano_free_buf(g_domain_task_dev, g_domain_task_hbm);
+        g_domain_task_dev = NULL; g_domain_task_hbm = 0; g_domain_task_cap = 0;
     }
 }
 

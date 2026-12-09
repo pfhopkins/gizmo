@@ -394,11 +394,11 @@ static hipError_t shared_prefetch(void *ptr, size_t bytes, int destination)
  *  whose length was never recorded.  Whether there is anything to do is a property of
  *  the backend: where shared space is ordinary host memory there is no migration and
  *  the release was never expensive. */
-extern "C" void gizmo_gpu_prepare_shared_for_free(void *ptr)
+extern "C" int gizmo_gpu_prepare_shared_for_free_async(void *ptr)
 {
-    if(!ptr) {return;}
+    if(!ptr) {return 0;}
     size_t bytes = shared_tracked_take(ptr);
-    if(bytes == 0) {return;}
+    if(bytes == 0) {return 0;}
 #if defined(KOKKOS_ENABLE_HIP)
     if(shared_prefetch(ptr, bytes, hipCpuDeviceId) != hipSuccess)
     {
@@ -418,11 +418,25 @@ extern "C" void gizmo_gpu_prepare_shared_for_free(void *ptr)
         }
 #endif
     }
-    /* Waits for the migration, and -- after a refused one too, whose error was cleared -- for any
-       device work still using the block, reporting an earlier asynchronous device error through the
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+extern "C" void gizmo_gpu_prepare_shared_for_free_sync(void)
+{
+#if defined(KOKKOS_ENABLE_HIP)
+    /* Waits for the queued migrations, and -- after a refused one too, whose error was cleared -- for any
+       device work still using the blocks, reporting an earlier asynchronous device error through the
        check every kernel launch uses rather than dropping it. */
     if(hipDeviceSynchronize() != hipSuccess) {gizmo_gpu_check_last_error("earlier asynchronous device work (reported while releasing a tree block)", 0);}
 #endif
+}
+
+extern "C" void gizmo_gpu_prepare_shared_for_free(void *ptr)
+{
+    if(gizmo_gpu_prepare_shared_for_free_async(ptr)) {gizmo_gpu_prepare_shared_for_free_sync();}
 }
 
 /*! Move `n` ranges of shared-space blocks to the device in one bulk migration each, and wait for

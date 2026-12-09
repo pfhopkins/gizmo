@@ -5565,22 +5565,22 @@ void domain_sumCost(void)
   #define DOMAIN_SUMCOST_SUBCYCLE_PART(n, no, wk, wsub, add_to_wk)
 #endif
 #if defined(DOMAIN_TIMEBINS) && (DOMAIN_TIMEBINS == 1)
-  #define DOMAIN_SUMCOST_PARTICLE_BODY(n, no, wk, wkg, cnt, cntg) \
+  #define DOMAIN_SUMCOST_PARTICLE_BODY(n, no, stride, wk, wkg, cnt, cntg) \
     { const double grav_work_ = domain_gravity_work(n), stellar_work_ = domain_stellar_work(n); \
       const int grav_bin_ = domain_work_bin(P[n].MinGravWorkBin, P[n].TimeBin); \
       const int lg_ = domain_timebin_last_k_lookup(last_k_for_bin, grav_bin_, ntb); \
-      if(lg_ >= 0 && grav_work_ > 0.0) {my_binGravCost[(size_t) lg_ * (size_t) NTopleaves + (size_t) no] += (float) grav_work_;} \
+      if(lg_ >= 0 && grav_work_ > 0.0) {my_binGravCost[(size_t) lg_ * (size_t) (stride) + (size_t) (no)] += (float) grav_work_;} \
       if(stellar_work_ > 0.0) { \
           const int ls_ = domain_timebin_last_k_lookup(last_k_for_bin, domain_stellar_work_bin(n), ntb); \
-          if(ls_ >= 0) {my_binGravCost[(size_t) ls_ * (size_t) NTopleaves + (size_t) no] += (float) stellar_work_;} } \
+          if(ls_ >= 0) {my_binGravCost[(size_t) ls_ * (size_t) (stride) + (size_t) (no)] += (float) stellar_work_;} } \
       if(P[n].Type == 0) { \
           const int lh_ = domain_timebin_last_k_lookup(last_k_for_bin, domain_work_bin(CellP[n].MinHydroWorkBin, P[n].TimeBin), ntb); \
-          if(lh_ >= 0) {my_binHydroCost[(size_t) lh_ * (size_t) NTopleaves + (size_t) no] += (float) domain_hydro_bin_work(n);} \
+          if(lh_ >= 0) {my_binHydroCost[(size_t) lh_ * (size_t) (stride) + (size_t) (no)] += (float) domain_hydro_bin_work(n);} \
           wkg[no] += particle_hydro_cost[n]; cntg[no] += 1; } \
       DOMAIN_SUMCOST_SUBCYCLE_PART(n, no, wk, my_workSubcycle, 0) \
       cnt[no] += 1; }
 #else
-  #define DOMAIN_SUMCOST_PARTICLE_BODY(n, no, wk, wkg, cnt, cntg) \
+  #define DOMAIN_SUMCOST_PARTICLE_BODY(n, no, stride, wk, wkg, cnt, cntg) \
     { wk[no] += particle_total_cost[n]; \
       DOMAIN_SUMCOST_SUBCYCLE_PART(n, no, wk, my_workSubcycle, 0) \
       cnt[no] += 1; \
@@ -5590,149 +5590,217 @@ void domain_sumCost(void)
   int parallel_ran = 0;
 #ifdef _OPENMP
   const int nth = omp_get_max_threads();
-  if(nth > 1 && NTopleaves > 0 && gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, NumPart))
+  if(nth > 1 && NTopleaves > 0 && pleaf_out != NULL && gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, NumPart))
   {
+    /* Compact touched-leaf per-thread histograms: each rank's particles only touch ~NTopleaves/NTask
+     * leaves (e.g. ~600 out of 587,000 at 1,024 ranks). Histogramming into dense [0..k_touched)
+     * shrinks per-thread buffers from ~674 MB (transient malloc/memset/free thrash) to <1 MB
+     * (L2-resident, always retained), then scatters into the exact dense MPI_Allreduce arrays in
+     * deterministic ascending thread order. */
+    std::vector<unsigned char> leaf_touched;
+    std::vector<int> leaf_to_dense;
+    std::vector<int> dense_to_leaf;
+    bool compact_ok = true;
+    try {
+      leaf_touched.assign((size_t) NTopleaves, 0);
+      leaf_to_dense.resize((size_t) NTopleaves);
+    } catch(const std::bad_alloc &) {
+      compact_ok = false;
+    }
+    if(compact_ok)
+    {
+      #pragma omp parallel for schedule(static) num_threads(nth)
+      for(int p = 0; p < NumPart; p++)
+      {
+#ifdef SUBFIND
+        if(GrNr >= 0 && P[p].GrNr != GrNr) {pleaf_out[p] = -1; continue;}
+#endif
+        const int leaf = domain_toptree_leaf(Key[p], topNodes);
+        pleaf_out[p] = leaf;
+        if(leaf >= 0 && leaf < NTopleaves) {leaf_touched[(size_t) leaf] = 1;}
+      }
+      int k_touched = 0;
+      for(int l = 0; l < NTopleaves; l++) {if(leaf_touched[(size_t) l]) {k_touched++;}}
+      try {
+        dense_to_leaf.resize((size_t) k_touched);
+      } catch(const std::bad_alloc &) {
+        compact_ok = false;
+      }
+      if(compact_ok)
+      {
+        int d_idx = 0;
+        for(int l = 0; l < NTopleaves; l++)
+        {
+          if(leaf_touched[(size_t) l])
+          {
+            leaf_to_dense[(size_t) l] = d_idx;
+            dense_to_leaf[(size_t) d_idx] = l;
+            d_idx++;
+          }
+          else
+          {
+            leaf_to_dense[(size_t) l] = -1;
+          }
+        }
+        const size_t k_stride = (size_t) (k_touched > 0 ? k_touched : 1);
 #if (DOMAIN_TIMEBINS == 1)
-    const size_t bin_elems = (size_t) ntb * (size_t) NTopleaves;
-    size_t flt_per_thr = 2 * (size_t) NTopleaves + 2 * bin_elems;
+        const size_t bin_elems_k = (size_t) ntb * k_stride;
+        size_t flt_per_thr = 2 * k_stride + 2 * bin_elems_k;
 #else
-    size_t flt_per_thr = 2 * (size_t) NTopleaves;
+        size_t flt_per_thr = 2 * k_stride;
 #endif
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-    const size_t sub_off = flt_per_thr;
-    flt_per_thr += (size_t) NTopleaves;
+        const size_t sub_off = flt_per_thr;
+        flt_per_thr += k_stride;
 #endif
-    const size_t int_per_thr = 2 * (size_t) NTopleaves;
-    const size_t want_flt = (size_t) nth * flt_per_thr;
-    const size_t want_int = (size_t) nth * int_per_thr;
-    const size_t want_bytes = want_flt * sizeof(float) + want_int * sizeof(int);
+        const size_t int_per_thr = 2 * k_stride;
+        const size_t want_flt = (size_t) nth * flt_per_thr;
+        const size_t want_int = (size_t) nth * int_per_thr;
+        const size_t want_bytes = want_flt * sizeof(float) + want_int * sizeof(int);
 
-    float *flt_buf = NULL;
-    int   *int_buf = NULL;
-    int    transient = 0;
-    if(want_flt <= g_sumcost_flt_cap && want_int <= g_sumcost_int_cap && g_sumcost_flt && g_sumcost_int)
-    {
-      flt_buf = g_sumcost_flt;
-      int_buf = g_sumcost_int;
-    }
-    else
-    {
-      /* Release any undersized cached per-thread buffers (without touching g_bin_cost_buf/pleaf_out). */
-      free(g_sumcost_flt); g_sumcost_flt = NULL; g_sumcost_flt_cap = 0;
-      free(g_sumcost_int); g_sumcost_int = NULL; g_sumcost_int_cap = 0;
-      if(want_bytes <= GIZMO_SUMCOST_RETAIN_CAP_BYTES)
-      {
-        flt_buf = (float *) malloc(want_flt * sizeof(float));
-        int_buf = (int *)   malloc(want_int * sizeof(int));
-        if(flt_buf && int_buf)
+        float *flt_buf = NULL;
+        int   *int_buf = NULL;
+        int    transient = 0;
+        if(want_flt <= g_sumcost_flt_cap && want_int <= g_sumcost_int_cap && g_sumcost_flt && g_sumcost_int)
         {
-          g_sumcost_flt = flt_buf; g_sumcost_flt_cap = want_flt;
-          g_sumcost_int = int_buf; g_sumcost_int_cap = want_int;
+          flt_buf = g_sumcost_flt;
+          int_buf = g_sumcost_int;
         }
         else
         {
-          free(flt_buf); free(int_buf);
-          flt_buf = NULL; int_buf = NULL;
+          free(g_sumcost_flt); g_sumcost_flt = NULL; g_sumcost_flt_cap = 0;
+          free(g_sumcost_int); g_sumcost_int = NULL; g_sumcost_int_cap = 0;
+          if(want_bytes <= GIZMO_SUMCOST_RETAIN_CAP_BYTES)
+          {
+            flt_buf = (float *) malloc(want_flt * sizeof(float));
+            int_buf = (int *)   malloc(want_int * sizeof(int));
+            if(flt_buf && int_buf)
+            {
+              g_sumcost_flt = flt_buf; g_sumcost_flt_cap = want_flt;
+              g_sumcost_int = int_buf; g_sumcost_int_cap = want_int;
+            }
+            else
+            {
+              free(flt_buf); free(int_buf);
+              flt_buf = NULL; int_buf = NULL;
+            }
+          }
+          else
+          {
+            flt_buf = (float *) malloc(want_flt * sizeof(float));
+            int_buf = (int *)   malloc(want_int * sizeof(int));
+            if(flt_buf && int_buf) {transient = 1;}
+            else {free(flt_buf); free(int_buf); flt_buf = NULL; int_buf = NULL;}
+          }
         }
-      }
-      else
-      {
-        flt_buf = (float *) malloc(want_flt * sizeof(float));
-        int_buf = (int *)   malloc(want_int * sizeof(int));
-        if(flt_buf && int_buf) {transient = 1;}
-        else {free(flt_buf); free(int_buf); flt_buf = NULL; int_buf = NULL;}
-      }
-    }
 
-    if(flt_buf && int_buf)
-    {
-      #pragma omp parallel num_threads(nth)
-      {
-        const int n_actual = omp_get_num_threads();
-        const int tid = omp_get_thread_num();
-        float *my_flt = flt_buf + (size_t) tid * flt_per_thr;
-        int   *my_int = int_buf + (size_t) tid * int_per_thr;
-        memset(my_flt, 0, flt_per_thr * sizeof(float));
-        memset(my_int, 0, int_per_thr * sizeof(int));
-
-        float *my_domainWork    = my_flt;
-        float *my_domainWorkGas = my_flt + NTopleaves;
-        int   *my_domainCount    = my_int;
-        int   *my_domainCountGas = my_int + NTopleaves;
+        if(flt_buf && int_buf)
+        {
+          #pragma omp parallel num_threads(nth)
+          {
+            const int n_actual = omp_get_num_threads();
+            const int tid = omp_get_thread_num();
+            /* Parallel zero of dense rank output arrays + tiny L2-resident thread histograms. */
+            #pragma omp for schedule(static) nowait
+            for(int k_ = 0; k_ < NTopleaves; k_++)
+            {
+              local_domainWork[k_]     = 0.0f;
+              local_domainWorkGas[k_]  = 0.0f;
+              local_domainCount[k_]    = 0;
+              local_domainCountGas[k_] = 0;
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+              domainWorkSubcycle[k_]   = 0.0f;
+#endif
+            }
 #if (DOMAIN_TIMEBINS == 1)
-        float *my_binGravCost  = my_flt + 2 * (size_t) NTopleaves;
-        float *my_binHydroCost = my_binGravCost + bin_elems;
+            const size_t full_bin_elems = (size_t) ntb * (size_t) NTopleaves;
+            #pragma omp for schedule(static) nowait
+            for(size_t k_ = 0; k_ < full_bin_elems; k_++)
+            {
+              domainBinGravCost[k_]  = 0.0f;
+              domainBinHydroCost[k_] = 0.0f;
+            }
+#endif
+            float *my_flt = flt_buf + (size_t) tid * flt_per_thr;
+            int   *my_int = int_buf + (size_t) tid * int_per_thr;
+            memset(my_flt, 0, flt_per_thr * sizeof(float));
+            memset(my_int, 0, int_per_thr * sizeof(int));
+
+            float *my_domainWork    = my_flt;
+            float *my_domainWorkGas = my_flt + k_stride;
+            int   *my_domainCount    = my_int;
+            int   *my_domainCountGas = my_int + k_stride;
+#if (DOMAIN_TIMEBINS == 1)
+            float *my_binGravCost  = my_flt + 2 * k_stride;
+            float *my_binHydroCost = my_binGravCost + bin_elems_k;
 #endif
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-        float *my_workSubcycle = my_flt + sub_off;
+            float *my_workSubcycle = my_flt + sub_off;
 #endif
 
-        #pragma omp for schedule(static)
-        for(int p = 0; p < NumPart; p++)
-        {
-#ifdef SUBFIND
-          if(GrNr >= 0 && P[p].GrNr != GrNr) {if(pleaf_out) {pleaf_out[p] = -1;} continue;}
-#endif
-          int leaf = domain_toptree_leaf(Key[p], topNodes);
-          if(pleaf_out) {pleaf_out[p] = leaf;}
-          DOMAIN_SUMCOST_PARTICLE_BODY(p, leaf, my_domainWork, my_domainWorkGas, my_domainCount, my_domainCountGas)
-        }
+            #pragma omp for schedule(static)
+            for(int p = 0; p < NumPart; p++)
+            {
+              const int leaf = pleaf_out[p];
+              if(leaf < 0 || leaf >= NTopleaves) {continue;}
+              const int d = leaf_to_dense[(size_t) leaf];
+              DOMAIN_SUMCOST_PARTICLE_BODY(p, d, k_stride, my_domainWork, my_domainWorkGas, my_domainCount, my_domainCountGas)
+            }
 
-        /* Parallel striped reduction in exact ascending thread order (0..n_actual-1) so float
-           sums remain bit-for-bit deterministic for a given thread count without serializing
-           threads behind per-thread barriers. */
-        #pragma omp for schedule(static)
-        for(int k_ = 0; k_ < NTopleaves; k_++)
-        {
-          float sw = 0, swg = 0;
-          int   sc = 0, scg = 0;
-          for(int t_ = 0; t_ < n_actual; t_++)
-          {
-            const float *tf = flt_buf + (size_t) t_ * flt_per_thr;
-            const int   *ti = int_buf + (size_t) t_ * int_per_thr;
-            sw  += tf[k_];
-            swg += tf[NTopleaves + k_];
-            sc  += ti[k_];
-            scg += ti[NTopleaves + k_];
-          }
-          local_domainWork[k_]    = sw;
-          local_domainWorkGas[k_] = swg;
-          local_domainCount[k_]    = sc;
-          local_domainCountGas[k_] = scg;
-        }
-#if (DOMAIN_TIMEBINS == 1)
-        const size_t b_off_g = 2 * (size_t) NTopleaves;
-        const size_t b_off_h = b_off_g + bin_elems;
-        #pragma omp for schedule(static)
-        for(size_t k_ = 0; k_ < bin_elems; k_++)
-        {
-          float sg = 0, sh = 0;
-          for(int t_ = 0; t_ < n_actual; t_++)
-          {
-            const float *tf = flt_buf + (size_t) t_ * flt_per_thr;
-            sg += tf[b_off_g + k_];
-            sh += tf[b_off_h + k_];
-          }
-          domainBinGravCost[k_]  = sg;
-          domainBinHydroCost[k_] = sh;
-        }
-#endif
+            /* Implicit barrier above guarantees BOTH dense zeroing and per-thread histograms finished.
+             * Reduce ONLY the k_touched entries in exact ascending thread order (0..n_actual-1). */
+            #pragma omp for schedule(static)
+            for(int d = 0; d < k_touched; d++)
+            {
+              const int leaf = dense_to_leaf[(size_t) d];
+              float sw = 0.0f, swg = 0.0f;
+              int   sc = 0, scg = 0;
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-        #pragma omp for schedule(static)
-        for(int k_ = 0; k_ < NTopleaves; k_++)
-        {
-          float ssub = 0;
-          for(int t_ = 0; t_ < n_actual; t_++)
-          {
-            const float *tf = flt_buf + (size_t) t_ * flt_per_thr;
-            ssub += tf[sub_off + (size_t) k_];
-          }
-          domainWorkSubcycle[k_] = ssub;
-        }
+              float ssub = 0.0f;
 #endif
+              for(int t_ = 0; t_ < n_actual; t_++)
+              {
+                const float *tf = flt_buf + (size_t) t_ * flt_per_thr;
+                const int   *ti = int_buf + (size_t) t_ * int_per_thr;
+                sw  += tf[d];
+                swg += tf[k_stride + (size_t) d];
+                sc  += ti[d];
+                scg += ti[k_stride + (size_t) d];
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+                ssub += tf[sub_off + (size_t) d];
+#endif
+              }
+              local_domainWork[leaf]     = sw;
+              local_domainWorkGas[leaf]  = swg;
+              local_domainCount[leaf]    = sc;
+              local_domainCountGas[leaf] = scg;
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+              domainWorkSubcycle[leaf]   = ssub;
+#endif
+#if (DOMAIN_TIMEBINS == 1)
+              const size_t b_off_g = 2 * k_stride;
+              const size_t b_off_h = b_off_g + bin_elems_k;
+              for(int b_ = 0; b_ < ntb; b_++)
+              {
+                const size_t kd = (size_t) b_ * k_stride + (size_t) d;
+                float sg = 0.0f, sh = 0.0f;
+                for(int t_ = 0; t_ < n_actual; t_++)
+                {
+                  const float *tf = flt_buf + (size_t) t_ * flt_per_thr;
+                  sg += tf[b_off_g + kd];
+                  sh += tf[b_off_h + kd];
+                }
+                const size_t kl = (size_t) b_ * (size_t) NTopleaves + (size_t) leaf;
+                domainBinGravCost[kl]  = sg;
+                domainBinHydroCost[kl] = sh;
+              }
+#endif
+            }
+          }
+          if(transient) {free(flt_buf); free(int_buf);}
+          parallel_ran = 1;
+        }
       }
-      if(transient) {free(flt_buf); free(int_buf);}
-      parallel_ran = 1;
     }
   }
 #endif
@@ -5765,7 +5833,7 @@ void domain_sumCost(void)
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
       float *my_workSubcycle = domainWorkSubcycle;
 #endif
-      DOMAIN_SUMCOST_PARTICLE_BODY(n, leaf, local_domainWork, local_domainWorkGas, local_domainCount, local_domainCountGas)
+      DOMAIN_SUMCOST_PARTICLE_BODY(n, leaf, NTopleaves, local_domainWork, local_domainWorkGas, local_domainCount, local_domainCountGas)
     }
   }
   if(pleaf_out) {g_domain_particle_leaf_n = NumPart; g_domain_particle_leaf_valid = 1;}
