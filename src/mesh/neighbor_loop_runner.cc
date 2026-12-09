@@ -6141,29 +6141,126 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
             const long long local_chunk = gizmo_gpu_lane_count() > S ? gizmo_gpu_lane_count() : (long long) S;
             const bool locals_in_chunks = overlap && !locals_done && (long long) N > local_chunk;
             int running_batch = -1, running_locals = 0, locals_issued = locals_done ? N : 0;
+            /* Non-blocking per-slot event tracking on copy_space: eliminates the blocking
+             * copy_space.fence() on every poll iteration (which previously fired ~275-680 fences
+             * per Mode D step on 1,024 ranks) while preserving exact per-peer FIFO segment order
+             * and cross-stream (copy_space <-> eval_queue) visibility. */
+            static_assert(Stream::SLOTS == GX_MODE_D_SLOTS_PER_ROLE,
+                          "ModeDSegmentStream::SLOTS must match GX_MODE_D_SLOTS_PER_ROLE");
+            auto record_copy_ev = [&](GizmoGpuEvent &ev) {
+                if(ev.record(copy_space) != 0) {
+                    gizmo_fatal_hard_exit_reviewed(90009003, "REVIEWED_HARD_MID_PROTOCOL: a Mode D copy completion event could not be recorded",
+                                                   __FILE__, __LINE__, __FUNCTION__);
+                }
+            };
+            auto query_ev = [&](const GizmoGpuEvent &ev) -> int {
+                const int st = ev.query();
+                if(st == GIZMO_GPU_EVENT_ERROR) {
+                    gizmo_fatal_hard_exit_reviewed(90009003, "REVIEWED_HARD_MID_PROTOCOL: the device failed during a Mode D copy or evaluation",
+                                                   __FILE__, __LINE__, __FUNCTION__);
+                }
+                return st;
+            };
+            int qout_pending[Stream::SLOTS] = {}, qout_dest[Stream::SLOTS] = {}, qout_seg_idx[Stream::SLOTS] = {}, qout_recs[Stream::SLOTS] = {};
+            int qout_fifo[Stream::SLOTS] = {}, qout_head = 0, qout_count = 0;
+            int qin_pending[Stream::SLOTS] = {}, qin_inflight = 0;
+            int batch_fill_pending[2] = {0, 0};
+            int *walk_word_host = gx_mode_d_walk_word_host();
+            int rout_pending[Stream::SLOTS] = {}, rout_needs_ev[Stream::SLOTS] = {}, rout_batch[Stream::SLOTS] = {};
+            int rout_src[Stream::SLOTS] = {}, rout_idx[Stream::SLOTS] = {}, rout_recs[Stream::SLOTS] = {}, rout_status[Stream::SLOTS] = {};
+            int rout_fifo[Stream::SLOTS] = {}, rout_head = 0, rout_count = 0;
+            int rout_batch_inflight[2] = {0, 0};
+            int rin_pending[Stream::SLOTS] = {}, rin_inflight = 0;
+
+            auto drain_copy_completions = [&]() {
+                /* (a) completed QUERIES_OUT D2H copies -> post MPI_Isend in strict FIFO order */
+                while(qout_count > 0) {
+                    const int s = qout_fifo[qout_head];
+                    if(query_ev(gx_mode_d_copy_event(GX_MODE_D_QUERIES_OUT, s)) != GIZMO_GPU_EVENT_COMPLETE) {break;}
+                    qout_head = (qout_head + 1) % Stream::SLOTS;
+                    qout_count--;
+                    qout_pending[s] = 0;
+                    X.send_query_segment(s, qout_dest[s], qout_seg_idx[s], qout_recs[s]);
+                }
+                /* (b) completed QUERIES_IN H2D copies -> release staging slots & clear batch fill flags */
+                if(qin_inflight > 0) {
+                    for(int s = 0; s < Stream::SLOTS; s++) {
+                        if(qin_pending[s] && query_ev(gx_mode_d_copy_event(GX_MODE_D_QUERIES_IN, s)) == GIZMO_GPU_EVENT_COMPLETE) {
+                            qin_pending[s] = 0; qin_inflight--;
+                            X.release(Stream::QUERIES_IN, s);
+                        }
+                    }
+                }
+                for(int b = 0; b < 2; b++) {
+                    if(batch_fill_pending[b] && query_ev(gx_mode_d_batch_fill_event(b)) == GIZMO_GPU_EVENT_COMPLETE) {
+                        batch_fill_pending[b] = 0;
+                    }
+                }
+                /* (d) completed REPLIES_OUT D2H copies -> post MPI_Isend in strict FIFO order & recycle finished batches */
+                while(rout_count > 0) {
+                    const int s = rout_fifo[rout_head];
+                    if(rout_needs_ev[s] && query_ev(gx_mode_d_copy_event(GX_MODE_D_REPLIES_OUT, s)) != GIZMO_GPU_EVENT_COMPLETE) {break;}
+                    rout_head = (rout_head + 1) % Stream::SLOTS;
+                    rout_count--;
+                    rout_pending[s] = 0;
+                    const int b = rout_batch[s];
+                    X.send_reply_segment(s, rout_src[s], rout_idx[s], rout_recs[s], rout_status[s]);
+                    rout_batch_inflight[b]--;
+                }
+                while(n_answered > 0) {
+                    const int b = answered_order[0];
+                    if(batch[b].segments_sent < (int) L.batch_segments[b].size() || rout_batch_inflight[b] > 0) {break;}
+                    batch[b] = Batch{}; L.batch_segments[b].clear();
+                    answered_order[0] = answered_order[1]; answered_order[1] = -1;
+                    n_answered--;
+                    if(filling < 0) {filling = b; batch[b].state = 1;}
+                }
+                if(n_answered == 2) {
+                    const int b = answered_order[1];
+                    if(batch[b].segments_sent >= (int) L.batch_segments[b].size() && rout_batch_inflight[b] == 0) {
+                        batch[b] = Batch{}; L.batch_segments[b].clear();
+                        answered_order[1] = -1;
+                        n_answered--;
+                        if(filling < 0) {filling = b; batch[b].state = 1;}
+                    }
+                }
+                /* (e) completed REPLIES_IN H2D copies -> release staging slots */
+                if(rin_inflight > 0) {
+                    for(int s = 0; s < Stream::SLOTS; s++) {
+                        if(rin_pending[s] && query_ev(gx_mode_d_copy_event(GX_MODE_D_REPLIES_IN, s)) == GIZMO_GPU_EVENT_COMPLETE) {
+                            rin_pending[s] = 0; rin_inflight--;
+                            X.release(Stream::REPLIES_IN, s);
+                        }
+                    }
+                }
+            };
+
             while(1) {
                 X.progress();
-                /* Enqueue all async copies for this poll iteration on copy_space, then fence ONCE
-                 * before posting sends, releasing staging slots, completing evaluations, and launching
-                 * the next evaluation (replaces up to 5 separate copy_space fences per iteration). */
+                drain_copy_completions();
                 /* (a) queries out, as staging slots free */
-                int qout_free_k[Stream::SLOTS], qout_dest[Stream::SLOTS], qout_seg_idx[Stream::SLOTS], qout_recs[Stream::SLOTS], n_qout = 0;
                 {
+                    int qout_free_k[Stream::SLOTS];
                     const int n_free = X.free_slots(Stream::QUERIES_OUT, qout_free_k);
-                    while(n_qout < n_free && next_out()) {
-                        qout_recs[n_qout] = X.records_in_segment(X.sent_count(out_peer), out_index);
+                    for(int fi = 0; fi < n_free; fi++) {
+                        const int s = qout_free_k[fi];
+                        if(qout_pending[s]) {continue;}
+                        if(!next_out()) {break;}
+                        const int recs = X.records_in_segment(X.sent_count(out_peer), out_index);
                         const size_t first_env = (size_t) peer_off[(size_t) out_peer] + (size_t) out_index * (size_t) S;
-                        mode_d_copy_async_to_host(copy_space, X.payload(Stream::QUERIES_OUT, qout_free_k[n_qout]),
-                                                  (char *) A.envelopes + first_env * q, (size_t) qout_recs[n_qout] * q);
-                        qout_dest[n_qout] = out_peer; qout_seg_idx[n_qout] = out_index;
-                        out_index++; n_qout++;
+                        mode_d_copy_async_to_host(copy_space, X.payload(Stream::QUERIES_OUT, s),
+                                                  (char *) A.envelopes + first_env * q, (size_t) recs * q);
+                        record_copy_ev(gx_mode_d_copy_event(GX_MODE_D_QUERIES_OUT, s));
+                        qout_pending[s] = 1; qout_dest[s] = out_peer; qout_seg_idx[s] = out_index; qout_recs[s] = recs;
+                        qout_fifo[(qout_head + qout_count) % Stream::SLOTS] = s; qout_count++;
+                        out_index++;
                     }
                 }
                 /* (b) received queries into the batch being filled, as many as fit and are ready */
-                int qin_slot[Stream::SLOTS], n_qin = 0;
                 if(filling >= 0) {
                     std::vector<ModeDCallLease::BatchSegment> &segs = L.batch_segments[filling];
-                    while(1) {
+                    int enq_qin = 0;
+                    while(enq_qin < Stream::SLOTS) {
                         Stream::Segment seg;
                         if(have_held) {seg = held;} else if(!X.next_query_segment(seg)) {break;}
                         /* full: no room for its records, or no room in its (reserved) segment list */
@@ -6173,118 +6270,96 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                         if(seg.status == 0) {
                             mode_d_copy_async_to_device(copy_space, (char *) L.group_queries[filling] + (size_t) batch[filling].records * q,
                                                         X.payload(Stream::QUERIES_IN, seg.slot), (size_t) seg.records * q);
+                            record_copy_ev(gx_mode_d_copy_event(GX_MODE_D_QUERIES_IN, seg.slot));
                             segs.push_back({seg.source, seg.index, seg.records, batch[filling].records, 0});
                             batch[filling].records += seg.records;
-                            qin_slot[n_qin++] = seg.slot;
+                            qin_pending[seg.slot] = 1; qin_inflight++;
+                            enq_qin++;
                         } else {
                             /* answered without being evaluated, so it holds no room in the batch */
                             segs.push_back({seg.source, seg.index, seg.records, -1, 1});
                             X.release(Stream::QUERIES_IN, seg.slot);
                         }
-                        if(n_qin == Stream::SLOTS) {break;}
+                    }
+                    if(enq_qin > 0) {
+                        record_copy_ev(gx_mode_d_batch_fill_event(filling));
+                        batch_fill_pending[filling] = 1;
                     }
                 }
-                /* (c') check if the running evaluation finished; enqueue 4-byte walk_word copy if so */
-                int eval_completed = 0, walk_word = 0;
+                /* (c') check if the running evaluation (+ trailing 4-byte walk_word D2H on eval_queue) finished */
                 if(running_batch >= 0 || running_locals) {
                     const int ev = (running_batch >= 0) ? 1 + running_batch : 0;
-                    const int status = overlap ? gx_mode_d_eval_event(ev).query() : GIZMO_GPU_EVENT_COMPLETE;
-                    if(status == GIZMO_GPU_EVENT_ERROR) {
-                        gizmo_fatal_hard_exit_reviewed(90009003, "REVIEWED_HARD_MID_PROTOCOL: the device failed during a Mode D evaluation",
-                                                       __FILE__, __LINE__, __FUNCTION__);
-                    }
+                    const int status = overlap ? query_ev(gx_mode_d_eval_event(ev)) : GIZMO_GPU_EVENT_COMPLETE;
                     if(status == GIZMO_GPU_EVENT_COMPLETE) {
-                        mode_d_copy_async_to_host(copy_space, &walk_word, flags + MODE_D_FLAG_WALK, sizeof(int));
-                        eval_completed = 1;
+                        if(!overlap) {mode_d_copy_to_host(walk_word_host, flags + MODE_D_FLAG_WALK, sizeof(int));}
+                        const int walk_word = *walk_word_host;
+                        int device_code = 0, device_line = 0;
+                        const int device_stop = gizmo_gpu_consume_device_error(&device_code, &device_line);
+                        if(device_stop) {
+                            char reason[160];
+                            snprintf(reason, sizeof(reason), "a device kernel of a Mode D evaluation stopped (code %d, line %d)", device_code, device_line);
+                            gizmo_request_controlled_stop(device_code, reason, __FILE__, __LINE__, __FUNCTION__);
+                        }
+                        const int unclean = (walk_word || device_stop);
+                        if(unclean && !stop_code) {stop_code = 90001044; walk_anomaly = walk_word;}
+                        if(running_locals && locals_issued >= N) {locals_done = 1;}
+                        running_locals = 0;
+                        if(running_batch >= 0) {
+                            const int b = running_batch;
+                            if(unclean) {for(ModeDCallLease::BatchSegment &g : L.batch_segments[b]) {g.status = 1;}}
+                            batch[b].state = 2; answered_order[n_answered++] = b;
+                            running_batch = -1;
+                        }
                     }
                 }
-                /* (d) replies out, batch by batch in the order they were answered (batches recycled after fence) */
-                int rout_free_k[Stream::SLOTS], rout_src[Stream::SLOTS], rout_idx[Stream::SLOTS], rout_recs[Stream::SLOTS], rout_status[Stream::SLOTS];
-                int rout_batch_sent[2] = {0, 0}, n_rout = 0, rout_copied = 0;
+                /* (d) replies out, batch by batch in the order they were answered */
                 if(n_answered > 0) {
+                    int rout_free_k[Stream::SLOTS];
                     const int n_free = X.free_slots(Stream::REPLIES_OUT, rout_free_k);
-                    for(int ai = 0; ai < n_answered && n_rout < n_free; ai++) {
+                    int fi = 0;
+                    for(int ai = 0; ai < n_answered; ai++) {
                         const int b = answered_order[ai];
                         const std::vector<ModeDCallLease::BatchSegment> &segs = L.batch_segments[b];
-                        const int first = batch[b].segments_sent;
-                        int sent_this = 0;
-                        while(n_rout < n_free && first + sent_this < (int) segs.size()) {
-                            const ModeDCallLease::BatchSegment &g = segs[(size_t) (first + sent_this)];
-                            char *dst = X.payload(Stream::REPLIES_OUT, rout_free_k[n_rout]);
+                        while(batch[b].segments_sent < (int) segs.size()) {
+                            while(fi < n_free && rout_pending[rout_free_k[fi]]) {fi++;}
+                            if(fi >= n_free) {break;}
+                            const int s = rout_free_k[fi++];
+                            const ModeDCallLease::BatchSegment &g = segs[(size_t) batch[b].segments_sent];
+                            char *dst = X.payload(Stream::REPLIES_OUT, s);
                             if(g.status == 0) {
                                 mode_d_copy_async_to_host(copy_space, dst, (char *) L.group_replies[b] + (size_t) g.offset * r, (size_t) g.records * r);
-                                rout_copied = 1;
+                                record_copy_ev(gx_mode_d_copy_event(GX_MODE_D_REPLIES_OUT, s));
+                                rout_needs_ev[s] = 1;
                             } else {
                                 /* the rank that asked skips every reply of an erroneous segment; these only have to be well formed */
                                 Reply *rep = (Reply *) dst;
                                 for(int k = 0; k < g.records; k++) {rep[k].origin_slot = 0; rep[k].origin_rank = g.source; Spec::zero_accum(rep[k].accum);}
+                                rout_needs_ev[s] = 0;
                             }
-                            rout_src[n_rout] = g.source; rout_idx[n_rout] = g.index;
-                            rout_recs[n_rout] = g.records; rout_status[n_rout] = g.status;
-                            sent_this++; n_rout++;
+                            rout_pending[s] = 1; rout_batch[s] = b;
+                            rout_src[s] = g.source; rout_idx[s] = g.index;
+                            rout_recs[s] = g.records; rout_status[s] = g.status;
+                            rout_fifo[(rout_head + rout_count) % Stream::SLOTS] = s; rout_count++;
+                            batch[b].segments_sent++;
+                            rout_batch_inflight[b]++;
                         }
-                        rout_batch_sent[ai] = sent_this;
-                        if(first + sent_this < (int) segs.size()) {break;}
+                        if(batch[b].segments_sent < (int) segs.size()) {break;}
                     }
                 }
                 /* (e) replies in, each to its envelope's place */
-                int rin_slot[Stream::SLOTS], n_rin = 0;
                 {
                     Stream::Segment seg;
-                    while(n_rin < Stream::SLOTS && X.next_reply_segment(seg)) {
+                    int enq_rin = 0;
+                    while(enq_rin < Stream::SLOTS && X.next_reply_segment(seg)) {
                         if(seg.status != 0) {X.release(Stream::REPLIES_IN, seg.slot); continue;}   /* skipped: the stop is already raised */
                         const size_t first_env = (size_t) peer_off[(size_t) seg.source] + (size_t) seg.index * (size_t) S;
                         mode_d_copy_async_to_device(copy_space, (char *) A.replies + first_env * r, X.payload(Stream::REPLIES_IN, seg.slot), (size_t) seg.records * r);
-                        rin_slot[n_rin++] = seg.slot;
+                        record_copy_ev(gx_mode_d_copy_event(GX_MODE_D_REPLIES_IN, seg.slot));
+                        rin_pending[seg.slot] = 1; rin_inflight++;
+                        enq_rin++;
                     }
                 }
-                /* Single fence for all copies enqueued in (a), (b), (c'), (d), (e) */
-                if(n_qout || n_qin || eval_completed || rout_copied || n_rin) {
-                    copy_space.fence("mode_d_stream_copies");
-                }
-                /* Complete post-fence actions in dependency-safe order:
-                 * (d) retires answered batches before (c') appends any newly finished batch,
-                 * and (b) is already fenced before (c) launches on L.group_queries[filling]. */
-                for(int k = 0; k < n_qout; k++) {X.send_query_segment(qout_free_k[k], qout_dest[k], qout_seg_idx[k], qout_recs[k]);}
-                for(int c = 0; c < n_qin; c++) {X.release(Stream::QUERIES_IN, qin_slot[c]);}
-                if(n_rout > 0) {
-                    for(int k = 0; k < n_rout; k++) {
-                        X.send_reply_segment(rout_free_k[k], rout_src[k], rout_idx[k], rout_recs[k], rout_status[k]);
-                    }
-                    int recycled = 0;
-                    for(int ai = 0; ai < 2; ai++) {
-                        if(rout_batch_sent[ai] == 0) {break;}
-                        const int slot_pos = ai - recycled;
-                        const int b = answered_order[slot_pos];
-                        batch[b].segments_sent += rout_batch_sent[ai];
-                        if(batch[b].segments_sent < (int) L.batch_segments[b].size()) {break;}
-                        batch[b] = Batch{}; L.batch_segments[b].clear();
-                        if(slot_pos == 0) {answered_order[0] = answered_order[1]; answered_order[1] = -1;}
-                        else {answered_order[1] = -1;}
-                        n_answered--; recycled++;
-                        if(filling < 0) {filling = b; batch[b].state = 1;}
-                    }
-                }
-                if(eval_completed) {
-                    int device_code = 0, device_line = 0;
-                    const int device_stop = gizmo_gpu_consume_device_error(&device_code, &device_line);
-                    if(device_stop) {
-                        char reason[160];
-                        snprintf(reason, sizeof(reason), "a device kernel of a Mode D evaluation stopped (code %d, line %d)", device_code, device_line);
-                        gizmo_request_controlled_stop(device_code, reason, __FILE__, __LINE__, __FUNCTION__);
-                    }
-                    const int unclean = (walk_word || device_stop);
-                    if(unclean && !stop_code) {stop_code = 90001044; walk_anomaly = walk_word;}
-                    if(running_locals && locals_issued >= N) {locals_done = 1;}
-                    running_locals = 0;
-                    if(running_batch >= 0) {
-                        const int b = running_batch;
-                        if(unclean) {for(ModeDCallLease::BatchSegment &g : L.batch_segments[b]) {g.status = 1;}}
-                        batch[b].state = 2; answered_order[n_answered++] = b;
-                        running_batch = -1;
-                    }
-                }
-                for(int c = 0; c < n_rin; c++) {X.release(Stream::REPLIES_IN, rin_slot[c]);}
+                drain_copy_completions();
                 /* (c) an evaluation, when none is running: a batch of received queries when it is full or nothing more is
                  * coming this round (this rank's own queries in it, unless they go in chunks), else the next chunk of this
                  * rank's own queries */
@@ -6292,7 +6367,8 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                 const bool batch_full = (filling >= 0) &&
                     (have_held || batch[filling].records >= L.batch_capacity[filling] ||
                      L.batch_segments[filling].size() >= L.batch_segments[filling].capacity());
-                const bool batch_ready = (filling >= 0) && (batch_full || in_taken == in_segments);
+                const bool batch_ready = (filling >= 0) && (batch_full || in_taken == in_segments) &&
+                    (batch[filling].records == 0 || !batch_fill_pending[filling]);
                 /* Once this rank has raised a stop nothing more is evaluated: a ready batch is answered as erroneous (the
                  * asking rank skips it), this rank's remaining queries are given up, and the round's stop agreement ends
                  * the call. */
@@ -6317,23 +6393,31 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                         filling = (batch[other].state == 0) ? other : -1;
                         if(filling >= 0) {batch[filling] = Batch{}; batch[filling].state = 1; L.batch_segments[filling].clear();}
                     }
-                    if(overlap && gx_mode_d_eval_event(running_batch >= 0 ? 1 + running_batch : 0).record(*eval_queue) != 0) {
-                        gizmo_fatal_hard_exit_reviewed(90009003, "REVIEWED_HARD_MID_PROTOCOL: a Mode D evaluation's completion could not be recorded",
-                                                       __FILE__, __LINE__, __FUNCTION__);
+                    if(overlap) {
+                        mode_d_copy_async_to_host(*eval_queue, walk_word_host, flags + MODE_D_FLAG_WALK, sizeof(int));
+                        if(gx_mode_d_eval_event(running_batch >= 0 ? 1 + running_batch : 0).record(*eval_queue) != 0) {
+                            gizmo_fatal_hard_exit_reviewed(90009003, "REVIEWED_HARD_MID_PROTOCOL: a Mode D evaluation's completion could not be recorded",
+                                                           __FILE__, __LINE__, __FUNCTION__);
+                        }
                     }
                 } else if(idle && locals_in_chunks && locals_issued < N) {
                     const int c0 = locals_issued, m = ((long long) (N - c0) < local_chunk) ? N - c0 : (int) local_chunk;
                     NlrModeDBatch<Spec>::evaluate(ctx, cs, tree, type_mask, snapshot + c0, m, accums + c0, nullptr, 0, nullptr,
                                                   flags + MODE_D_FLAG_WALK, eval_queue);
                     running_locals = 1; locals_issued = c0 + m;
+                    mode_d_copy_async_to_host(*eval_queue, walk_word_host, flags + MODE_D_FLAG_WALK, sizeof(int));
                     if(gx_mode_d_eval_event(0).record(*eval_queue) != 0) {
                         gizmo_fatal_hard_exit_reviewed(90009003, "REVIEWED_HARD_MID_PROTOCOL: a Mode D evaluation's completion could not be recorded",
                                                        __FILE__, __LINE__, __FUNCTION__);
                     }
                 }
                 if(locals_done && running_batch < 0 && !running_locals && !have_held && n_answered == 0 &&
+                   qout_count == 0 && rout_count == 0 && qin_inflight == 0 && rin_inflight == 0 &&
+                   !batch_fill_pending[0] && !batch_fill_pending[1] &&
                    (filling < 0 || L.batch_segments[filling].empty()) && X.round_complete()) {break;}
             }
+            /* Drain copy_space once per round so all A.replies H2D copies are visible to default-stream merge below. */
+            copy_space.fence("mode_d_round_copies");
             /* every evaluation has completed (each was seen to); the device-side endrun record, if any, is read here */
             if(overlap) {eval_queue->fence("mode_d_round_evaluations"); gizmo_gpu_check_last_error("mode_d_round_evaluations", N, -1);}
             if(X.errors_seen() && !stop_code) {stop_code = 90001043;}
