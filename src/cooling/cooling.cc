@@ -925,20 +925,24 @@ void cooling_parent_routine(void)
 #if defined(_OPENMP) && !defined(GALSF_FB_TURNOFF_COOLING)
     if(n_act_all >= 8192) {
         const int nthr = omp_get_max_threads();
-        int actual_nthr = 1;
-        std::vector<std::vector<int>> per_thr((size_t) nthr);
-#pragma omp parallel num_threads(nthr)
-        {
-            const int tid = omp_get_thread_num();
-            const int team_n = omp_get_num_threads();
-#pragma omp single
-            actual_nthr = team_n;
-            const size_t b0 = (n_act_all * (size_t) tid) / (size_t) team_n;
-            const size_t b1 = (n_act_all * (size_t) (tid + 1)) / (size_t) team_n;
-            std::vector<int> &loc = per_thr[(size_t) tid];
-            loc.reserve(b1 - b0);
+        std::vector<size_t> thr_cnt;
+        try {
+            cool_indices.resize(n_act_all);
+            thr_cnt.assign((size_t) nthr, 0);
+        } catch(const std::bad_alloc &) {
+            gizmo_request_controlled_stop(7717, "cooling_parent_routine: failed to allocate cool_indices",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return;
+        }
+        int *ci_ptr = cool_indices.data();
+        const int *act_ptr = ActiveParticleList.data();
+#pragma omp parallel for schedule(static, 1) num_threads(nthr)
+        for(int t = 0; t < nthr; t++) {
+            const size_t b0 = (n_act_all * (size_t) t) / (size_t) nthr;
+            const size_t b1 = (n_act_all * (size_t) (t + 1)) / (size_t) nthr;
+            size_t w = 0;
             for(size_t k = b0; k < b1; k++) {
-                const int i = ActiveParticleList[k];
+                const int i = act_ptr[k];
                 if(P[i].Type != 0 || P[i].Mass <= 0) {continue;}
 #ifdef EOS_TYPES_DEFAULTGAS_AND_SOLIDS
                 if(eos_branch_of(CellP[i].CompositionType) != EOS_BRANCH_NONE) {continue;}
@@ -946,19 +950,30 @@ void cooling_parent_routine(void)
 #ifdef GALSF_EFFECTIVE_EQS
                 if((CellP[i].Density*All.cf_a3inv > All.PhysDensThresh) && ((All.ComovingIntegrationOn==0) || (CellP[i].Density>=All.OverDensThresh))) {continue;}
 #endif
-                loc.push_back(i);
+                ci_ptr[b0 + w++] = i;
             }
+            thr_cnt[(size_t) t] = w;
         }
         size_t tot = 0;
-        for(int tid = 0; tid < actual_nthr; tid++) {tot += per_thr[(size_t) tid].size();}
-        cool_indices.reserve(tot);
-        for(int tid = 0; tid < actual_nthr; tid++) {
-            cool_indices.insert(cool_indices.end(), per_thr[(size_t) tid].begin(), per_thr[(size_t) tid].end());
+        for(int t = 0; t < nthr; t++) {
+            const size_t b0 = (n_act_all * (size_t) t) / (size_t) nthr;
+            const size_t w = thr_cnt[(size_t) t];
+            if(w > 0 && tot != b0) {
+                memmove(ci_ptr + tot, ci_ptr + b0, w * sizeof(int));
+            }
+            tot += w;
         }
+        cool_indices.resize(tot);
     } else
 #endif
     {
-        cool_indices.reserve(n_act_all);
+        try {
+            cool_indices.reserve(n_act_all);
+        } catch(const std::bad_alloc &) {
+            gizmo_request_controlled_stop(7717, "cooling_parent_routine: failed to reserve cool_indices",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return;
+        }
         for (int i : ActiveParticleList)
         {
             if(P[i].Type != 0 || P[i].Mass <= 0) {continue;}

@@ -4216,17 +4216,12 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
 #ifdef _OPENMP
     if(NTopleaves >= 8192) {
         const int nthr = omp_get_max_threads();
-        int actual_nthr = 1;
-        std::vector<std::vector<int>> per_thr((size_t) nthr);
-#pragma omp parallel num_threads(nthr)
-        {
-            const int tid = omp_get_thread_num();
-            const int team_n = omp_get_num_threads();
-#pragma omp single
-            actual_nthr = team_n;
-            const int i0 = (int)(((long long) NTopleaves * tid) / team_n);
-            const int i1 = (int)(((long long) NTopleaves * (tid + 1)) / team_n);
-            std::vector<int> &loc = per_thr[(size_t) tid];
+        std::vector<size_t> thr_cnt((size_t) nthr, 0), thr_off((size_t) nthr, 0);
+#pragma omp parallel for schedule(static, 1) num_threads(nthr)
+        for(int t = 0; t < nthr; t++) {
+            const int i0 = (int)(((long long) NTopleaves * t) / nthr);
+            const int i1 = (int)(((long long) NTopleaves * (t + 1)) / nthr);
+            size_t cnt = 0;
             for(int i = i0; i < i1; i++) {
                 if(DomainTask[i] != ThisTask) continue;
                 const int topleaf_no = DomainNodeIndex[i];
@@ -4234,14 +4229,32 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
                 const int subtree_root = Nodes[topleaf_no].u.d.nextnode;
                 if(subtree_root < 0) continue;
                 if(subtree_root == Nodes[topleaf_no].u.d.sibling) continue;
-                loc.push_back(i);
+                cnt++;
             }
+            thr_cnt[(size_t) t] = cnt;
         }
         size_t tot_own = 0;
-        for(int tid = 0; tid < actual_nthr; tid++) {tot_own += per_thr[(size_t) tid].size();}
-        own_topleaves.reserve(tot_own);
-        for(int tid = 0; tid < actual_nthr; tid++) {
-            own_topleaves.insert(own_topleaves.end(), per_thr[(size_t) tid].begin(), per_thr[(size_t) tid].end());
+        for(int t = 0; t < nthr; t++) {
+            thr_off[(size_t) t] = tot_own;
+            tot_own += thr_cnt[(size_t) t];
+        }
+        own_topleaves.resize(tot_own);
+        int *own_ptr = own_topleaves.data();
+#pragma omp parallel for schedule(static, 1) num_threads(nthr)
+        for(int t = 0; t < nthr; t++) {
+            if(thr_cnt[(size_t) t] == 0) continue;
+            const int i0 = (int)(((long long) NTopleaves * t) / nthr);
+            const int i1 = (int)(((long long) NTopleaves * (t + 1)) / nthr);
+            size_t w = thr_off[(size_t) t];
+            for(int i = i0; i < i1; i++) {
+                if(DomainTask[i] != ThisTask) continue;
+                const int topleaf_no = DomainNodeIndex[i];
+                if(topleaf_no < All.TreeNodeIndexBase || topleaf_no >= All.TreeNodeIndexBase + MaxNodes) continue;
+                const int subtree_root = Nodes[topleaf_no].u.d.nextnode;
+                if(subtree_root < 0) continue;
+                if(subtree_root == Nodes[topleaf_no].u.d.sibling) continue;
+                own_ptr[w++] = i;
+            }
         }
     } else
 #endif
