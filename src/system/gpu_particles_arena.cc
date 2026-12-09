@@ -1260,12 +1260,22 @@ extern "C" void gizmo_gpu_copy_to_device_staged(void *dst_device, const void *sr
     Kokkos::DefaultExecutionSpace exec;
     int slot = 0;
     int in_flight[2] = {0, 0};
+    int ev_ok[2] = {0, 0};
     for(size_t off = 0; off < nbytes; off += g_copy_staging_slot_bytes)
     {
         if(in_flight[slot]) {
-            if(g_copy_staging_ev_ready) {g_copy_staging_ev[slot].synchronize();}
-            else                        {exec.fence("gizmo_gpu_copy_to_device_staged");}
+            if(ev_ok[slot]) {
+                if(g_copy_staging_ev[slot].synchronize() != 0) {
+                    exec.fence("gizmo_gpu_copy_to_device_staged_err");
+                    gizmo_request_controlled_stop(90009001, "gizmo_gpu_copy_to_device_staged: event synchronize failed",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                    return;
+                }
+            } else {
+                exec.fence("gizmo_gpu_copy_to_device_staged");
+            }
             in_flight[slot] = 0;
+            ev_ok[slot] = 0;
         }
         const size_t n = (nbytes - off < g_copy_staging_slot_bytes) ? nbytes - off : g_copy_staging_slot_bytes;
         const long npieces = (long) ((n + COPY_STAGING_PIECE_BYTES - 1) / COPY_STAGING_PIECE_BYTES);
@@ -1282,8 +1292,9 @@ extern "C" void gizmo_gpu_copy_to_device_staged(void *dst_device, const void *sr
         Kokkos::deep_copy(exec,
                           Kokkos::View<char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((char *) dst_device + off, n),
                           Kokkos::View<const char*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(dst_s, n));
-        if(g_copy_staging_ev_ready) {g_copy_staging_ev[slot].record(exec);}
-        in_flight[slot] = 1;
+        ev_ok[slot] = (g_copy_staging_ev_ready && g_copy_staging_ev[slot].record(exec) == 0) ? 1 : 0;
+        if(!ev_ok[slot]) {exec.fence("gizmo_gpu_copy_to_device_staged");}
+        in_flight[slot] = ev_ok[slot];
         slot ^= 1;
     }
     exec.fence("gizmo_gpu_copy_to_device_staged");

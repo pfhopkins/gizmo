@@ -654,6 +654,7 @@ static void transport_level_clear_strides(void)
         g_level_strides_dirty = 0;
     }
     g_level_ghost_strides_valid = 0;
+    ghost_refresh_stride_plan_clear();
 }
 
 struct transport_level_ghost_filter_ctx {

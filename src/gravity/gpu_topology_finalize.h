@@ -61,6 +61,7 @@ int gpu_node_reset_ephemeral(int n);
  * has no Kokkos include). */
 int  *gpu_father_alloc(int tree_particle_slots);   /* returns NULL on failure */
 void  gpu_father_free(int *p);
+int   gpu_father_is_shared_ptr(const int *p);      /* 1 iff p is currently owned by gpu_father_alloc (excludes host mymalloc Father in Subfind) */
 
 /* Extend the same UVM-allocator pattern to Nodes_base, Extnodes_base
  * and Nextnode: all four tree-storage arrays live in SharedSpace,

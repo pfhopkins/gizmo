@@ -4216,12 +4216,16 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
 #ifdef _OPENMP
     if(NTopleaves >= 8192) {
         const int nthr = omp_get_max_threads();
+        int actual_nthr = 1;
         std::vector<std::vector<int>> per_thr((size_t) nthr);
 #pragma omp parallel num_threads(nthr)
         {
             const int tid = omp_get_thread_num();
-            const int i0 = (int)(((long long) NTopleaves * tid) / nthr);
-            const int i1 = (int)(((long long) NTopleaves * (tid + 1)) / nthr);
+            const int team_n = omp_get_num_threads();
+#pragma omp single
+            actual_nthr = team_n;
+            const int i0 = (int)(((long long) NTopleaves * tid) / team_n);
+            const int i1 = (int)(((long long) NTopleaves * (tid + 1)) / team_n);
             std::vector<int> &loc = per_thr[(size_t) tid];
             for(int i = i0; i < i1; i++) {
                 if(DomainTask[i] != ThisTask) continue;
@@ -4234,9 +4238,9 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
             }
         }
         size_t tot_own = 0;
-        for(int tid = 0; tid < nthr; tid++) {tot_own += per_thr[(size_t) tid].size();}
+        for(int tid = 0; tid < actual_nthr; tid++) {tot_own += per_thr[(size_t) tid].size();}
         own_topleaves.reserve(tot_own);
-        for(int tid = 0; tid < nthr; tid++) {
+        for(int tid = 0; tid < actual_nthr; tid++) {
             own_topleaves.insert(own_topleaves.end(), per_thr[(size_t) tid].begin(), per_thr[(size_t) tid].end());
         }
     } else

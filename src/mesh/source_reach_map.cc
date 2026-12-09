@@ -450,11 +450,14 @@ void build_now(int usable)
                 const int nthr_b = omp_get_max_threads();
                 if(n_recv >= 16384 && nthr_b > 1 && (size_t) nthr_b * (size_t) n_own <= (1ULL << 20)) {
                     std::vector<long long> thr_cnt((size_t) nthr_b * (size_t) n_own, 0);
+                    std::vector<long long> thr_cur((size_t) nthr_b * (size_t) n_own, 0);
+                    int resize_oom = 0;
 #pragma omp parallel num_threads(nthr_b)
                     {
                         const int tid = omp_get_thread_num();
-                        const size_t i0 = (n_recv * (size_t) tid) / (size_t) nthr_b;
-                        const size_t i1 = (n_recv * (size_t) (tid + 1)) / (size_t) nthr_b;
+                        const int team_n = omp_get_num_threads();
+                        const size_t i0 = (n_recv * (size_t) tid) / (size_t) team_n;
+                        const size_t i1 = (n_recv * (size_t) (tid + 1)) / (size_t) team_n;
                         long long *lc = &thr_cnt[(size_t) tid * (size_t) n_own];
                         for(size_t i = i0; i < i1; i++) {
                             const int ul = g_recv[i].u_leaf;
@@ -463,31 +466,32 @@ void build_now(int usable)
                                 if(s >= 0) {lc[s]++;}
                             }
                         }
-                    }
-                    std::vector<long long> thr_cur((size_t) nthr_b * (size_t) n_own, 0);
-                    for(int s = 0; s < n_own; s++) {
-                        g_own[s].recv_first = acc;
-                        for(int tid = 0; tid < nthr_b; tid++) {
-                            thr_cur[(size_t) tid * (size_t) n_own + (size_t) s] = acc;
-                            acc += thr_cnt[(size_t) tid * (size_t) n_own + (size_t) s];
+#pragma omp barrier
+#pragma omp single
+                        {
+                            for(int s = 0; s < n_own; s++) {
+                                g_own[s].recv_first = acc;
+                                for(int t = 0; t < team_n; t++) {
+                                    thr_cur[(size_t) t * (size_t) n_own + (size_t) s] = acc;
+                                    acc += thr_cnt[(size_t) t * (size_t) n_own + (size_t) s];
+                                }
+                                g_own[s].recv_end = acc;
+                            }
+                            try { sorted_recv.resize((size_t) acc); }
+                            catch(const std::bad_alloc &) { resize_oom = 1; }
                         }
-                        g_own[s].recv_end = acc;
-                    }
-                    sorted_recv.resize((size_t) acc);
-#pragma omp parallel num_threads(nthr_b)
-                    {
-                        const int tid = omp_get_thread_num();
-                        const size_t i0 = (n_recv * (size_t) tid) / (size_t) nthr_b;
-                        const size_t i1 = (n_recv * (size_t) (tid + 1)) / (size_t) nthr_b;
-                        long long *lc = &thr_cur[(size_t) tid * (size_t) n_own];
-                        for(size_t i = i0; i < i1; i++) {
-                            const int ul = g_recv[i].u_leaf;
-                            if(ul >= 0 && ul < NTopleaves) {
-                                const int s = leaf_slot[ul];
-                                if(s >= 0) {sorted_recv[(size_t) (lc[s]++)] = g_recv[i];}
+                        if(!resize_oom) {
+                            long long *lcur = &thr_cur[(size_t) tid * (size_t) n_own];
+                            for(size_t i = i0; i < i1; i++) {
+                                const int ul = g_recv[i].u_leaf;
+                                if(ul >= 0 && ul < NTopleaves) {
+                                    const int s = leaf_slot[ul];
+                                    if(s >= 0) {sorted_recv[(size_t) (lcur[s]++)] = g_recv[i];}
+                                }
                             }
                         }
                     }
+                    if(resize_oom) {throw std::bad_alloc();}
                 } else
 #endif
                 {

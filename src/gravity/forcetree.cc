@@ -994,11 +994,12 @@ int force_treebuild_single(int npart, struct unbind_data *mp)
      *   4. gpu_topology_emit_bfs: BFS from each topleaf root, emits
      *      inside-topleaf internal-node topology into SoA suns_backup,
      *      center, len, father.
-     *   5. Writeback inside-topleaf range AoS u.suns/center/len.  This
-     *      writeback exists (with force_update_node_recursive retired) so
-     *      that any non-GPU CPU consumer of AoS u.suns sees complete topology
-     *      between force_treebuild_single and the final
-     *      gpu_topology_writeback_d_to_aos in force_treebuild.
+     *   5. Writeback inside-topleaf range [topnode_end..numnodes) AoS
+     *      center and len (topnodes [0..topnode_end) already hold exact
+     *      geometry in AoS, and no consumer reads AoS u.suns before
+     *      gpu_topology_writeback_d_to_aos overwrites u.d).  Needed because
+     *      gpu_moment_refresh's mr_writeback_node_ mirrors Nodes_base[k].len
+     *      back into SoA.
      *
      * On overflow (rc=1), return -1 so force_treebuild's outer loop grows
      * TreeAllocFactor and retries -- same contract as the CPU path. */

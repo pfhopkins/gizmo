@@ -66,6 +66,7 @@
 #include "../declarations/gpu_error_check.h"
 #include "../system/gpu_particles_arena.h"
 #include "gpu_gravity_tree.h"
+#include "gpu_topology_finalize.h"
 #include "forcetree.h"
 #include "../core/timestep_functions.h"   /* dilation, for the motion bound */
 #include "gravtree_moment_kernel.h"
@@ -851,12 +852,12 @@ extern "C" int gpu_moment_refresh(int active_root_node)
 
     if(precompute_ensure_(N) != 0) {return 1;}   /* soft bad-stop: ensure freed the pool on failure; caller (forcetree) drains at next poll */
     precompute_fill_(N);
-    /* Father[] is already allocated in GIZMO_KOKKOS_SHARED_SPACE (gpu_father_alloc) and
-     * freshly populated on device by topo_father_main / leaf_chain_fathers.  Read it
-     * directly whenever N <= All.TreeParticleSlots, avoiding a serial GPU->Host->GPU
-     * UVM bounce of O(NumPart) ints; fall back to father_mirror_ensure_ only if N exceeds
-     * TreeParticleSlots (mid-step capacity growth) or Father is null. */
-    int *fmirror = (Father && N <= All.TreeParticleSlots) ? Father : father_mirror_ensure_(N);
+    /* Father[] is allocated in GIZMO_KOKKOS_SHARED_SPACE by gpu_father_alloc() and freshly
+     * populated on device by topo_father_main / leaf_chain_fathers.  Read it directly only when
+     * gpu_father_is_shared_ptr(Father) confirms it is that SharedSpace block (excluding host
+     * mymalloc Father arrays such as Subfind's) and N <= All.TreeParticleSlots; otherwise fall
+     * back to father_mirror_ensure_. */
+    int *fmirror = (gpu_father_is_shared_ptr(Father) && N <= All.TreeParticleSlots) ? Father : father_mirror_ensure_(N);
     if(!fmirror) {return 1;}   /* soft bad-stop: persistent pools kept; caller drains at next poll */
 
     /* ---------------- 2. device-local or direct-SoA scratch ------------ */

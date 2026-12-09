@@ -666,13 +666,17 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
             GizmoGpuEvent ev[2];
             const int have_ev = (ev[0].create() == 0 && ev[1].create() == 0) ? 1 : 0;
             if(!have_ev) {ev[0].destroy(); ev[1].destroy();}
-            int slot = 0, in_flight[2] = {0, 0};
+            int slot = 0, in_flight[2] = {0, 0}, ev_ok[2] = {0, 0}, sync_err = 0;
             auto stream_range = [&](int src_base, int dst_base, int total_n) {
-                for(int off = 0; off < total_n; off += chunk_max) {
+                for(int off = 0; off < total_n && !sync_err; off += chunk_max) {
                     const int cnt = (total_n - off < chunk_max) ? (total_n - off) : chunk_max;
                     if(in_flight[slot]) {
-                        if(have_ev) {ev[slot].synchronize();} else {exec.fence("tsub_pack_first_chunk");}
-                        in_flight[slot] = 0;
+                        if(ev_ok[slot]) {
+                            if(ev[slot].synchronize() != 0) {sync_err = 1; break;}
+                        } else {
+                            exec.fence("tsub_pack_first_chunk");
+                        }
+                        in_flight[slot] = 0; ev_ok[slot] = 0;
                     }
                     char *base_p = (char *) pin_slots[slot];
                     struct transport_substep_cell_compact *h_full = (struct transport_substep_cell_compact *) base_p;
@@ -697,18 +701,28 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
                     Kokkos::deep_copy(exec,
                         Kokkos::View<struct transport_substep_cell_geom*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_substep_dev_geom_cells + dst_base + off, (size_t)cnt),
                         Kokkos::View<const struct transport_substep_cell_geom*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_geom, (size_t)cnt));
-                    if(have_ev) {ev[slot].record(exec);}
-                    in_flight[slot] = 1;
+                    ev_ok[slot] = (have_ev && ev[slot].record(exec) == 0) ? 1 : 0;
+                    if(!ev_ok[slot]) {exec.fence("tsub_pack_first_rec_fb");}
+                    in_flight[slot] = ev_ok[slot];
                     slot ^= 1;
                 }
             };
             if(n_gas > 0)      {stream_range(0, 0, n_gas);}
-            if(num_ghosts > 0) {stream_range(num_local, num_local, num_ghosts);}
+            if(num_ghosts > 0 && !sync_err) {stream_range(num_local, num_local, num_ghosts);}
             if(have_ev) {
-                for(int s = 0; s < 2; s++) {if(in_flight[s]) {ev[s].synchronize();}}
+                for(int s = 0; s < 2; s++) {
+                    if(in_flight[s] && ev_ok[s] && ev[s].synchronize() != 0) {sync_err = 1;}
+                }
                 ev[0].destroy(); ev[1].destroy();
             } else if(in_flight[0] || in_flight[1]) {
                 exec.fence("tsub_pack_first_done");
+            }
+            if(sync_err) {
+                exec.fence("tsub_pack_first_err");
+                gizmo_request_controlled_stop(90009001, "hydro_substep_dev_cache_pack_first: event synchronize failed",
+                                              __FILE__, __LINE__, __FUNCTION__);
+                hydro_substep_first_geom_release();
+                return 0;
             }
         } else {
             if(!g_substep_host_full || g_substep_host_full_cap < need_cap) {
@@ -817,13 +831,17 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
                 GizmoGpuEvent ev[2];
                 const int have_ev = (ev[0].create() == 0 && ev[1].create() == 0) ? 1 : 0;
                 if(!have_ev) {ev[0].destroy(); ev[1].destroy();}
-                int slot = 0, in_flight[2] = {0, 0};
+                int slot = 0, in_flight[2] = {0, 0}, ev_ok[2] = {0, 0}, sync_err = 0;
                 auto stream_full = [&](int src_base, int dst_base, int total_n) {
-                    for(int off = 0; off < total_n; off += chunk_max) {
+                    for(int off = 0; off < total_n && !sync_err; off += chunk_max) {
                         const int cnt = (total_n - off < chunk_max) ? (total_n - off) : chunk_max;
                         if(in_flight[slot]) {
-                            if(have_ev) {ev[slot].synchronize();} else {exec.fence("tsub_sync_full_chunk");}
-                            in_flight[slot] = 0;
+                            if(ev_ok[slot]) {
+                                if(ev[slot].synchronize() != 0) {sync_err = 1; break;}
+                            } else {
+                                exec.fence("tsub_sync_full_chunk");
+                            }
+                            in_flight[slot] = 0; ev_ok[slot] = 0;
                         }
                         struct transport_substep_cell_compact *h_full = (struct transport_substep_cell_compact *) pin_slots[slot];
 #ifdef _OPENMP
@@ -835,18 +853,28 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
                         Kokkos::deep_copy(exec,
                             Kokkos::View<struct transport_substep_cell_compact*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_substep_dev_cells + dst_base + off, (size_t)cnt),
                             Kokkos::View<const struct transport_substep_cell_compact*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_full, (size_t)cnt));
-                        if(have_ev) {ev[slot].record(exec);}
-                        in_flight[slot] = 1;
+                        ev_ok[slot] = (have_ev && ev[slot].record(exec) == 0) ? 1 : 0;
+                        if(!ev_ok[slot]) {exec.fence("tsub_sync_full_rec_fb");}
+                        in_flight[slot] = ev_ok[slot];
                         slot ^= 1;
                     }
                 };
                 if(n_gas > 0)      {stream_full(0, 0, n_gas);}
-                if(num_ghosts > 0) {stream_full(num_local, num_local, num_ghosts);}
+                if(num_ghosts > 0 && !sync_err) {stream_full(num_local, num_local, num_ghosts);}
                 if(have_ev) {
-                    for(int s = 0; s < 2; s++) {if(in_flight[s]) {ev[s].synchronize();}}
+                    for(int s = 0; s < 2; s++) {
+                        if(in_flight[s] && ev_ok[s] && ev[s].synchronize() != 0) {sync_err = 1;}
+                    }
                     ev[0].destroy(); ev[1].destroy();
                 } else if(in_flight[0] || in_flight[1]) {
                     exec.fence("tsub_sync_full_done");
+                }
+                if(sync_err) {
+                    exec.fence("tsub_sync_full_err");
+                    gizmo_request_controlled_stop(90009001, "hydro_substep_dev_cache_sync_cells: event synchronize failed",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                    hydro_substep_cells_release();
+                    return;
                 }
             } else {
                 if(!g_substep_host_full || g_substep_host_full_cap < need_cap) {
