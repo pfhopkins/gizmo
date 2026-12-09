@@ -943,6 +943,9 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
 #if defined(SINGLE_STAR_SINK_DYNAMICS)
         if(P[i].Type == 5 && mass_of_new_particle >= 0.5*P[i].Sink_Formation_Mass) {P[j].ID = All.SpawnedWindCellID + 1;} // nominal-resolution single-star ejecta need no special treatment
 #endif
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+        CellP[j].SpawnedEjectaOrigin = (P[j].ID == All.SpawnedWindCellID) ? (P[i].Type == 4 ? 1 : 2) : 0;
+#endif
         P[j].ID_child_number = P[i].ID_child_number + P[i].ID_generation; P[i].ID_generation++; P[j].ID_generation = P[i].ID; // this allows us to track spawned particles by giving them unique sub-IDs. Remember we MUST NEVER alter an existing particle ID OR ID_child_number!
         P[j].Mass = mass_of_new_particle; /* assign masses to both particles (so they sum correctly) */ if(P[j].Type==0) {CellP[j].Mass = P[j].Mass;}
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME

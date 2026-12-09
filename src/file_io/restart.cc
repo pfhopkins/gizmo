@@ -32,7 +32,7 @@ static void byten(void *x, size_t n, int modus);
    and whenever an item is added to or removed from restart() without a size below changing. Add every new raw structure to this table. */
 #define RESTARTFILE_MAGIC 0x52535446u
 #ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
-#define RESTARTFILE_LAYOUT_VERSION 4u
+#define RESTARTFILE_LAYOUT_VERSION 5u
 #else
 #define RESTARTFILE_LAYOUT_VERSION 3u
 #endif
