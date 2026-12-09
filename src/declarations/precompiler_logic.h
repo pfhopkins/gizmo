@@ -308,10 +308,14 @@
 /* define the moment number. base is the 10-moment scheme [norm, D-mom, symm
  * D(D+1)/2 stress]; CBE_INTEGRATOR_HEATFLUX appends a D-component contracted
  * third-moment (heat-flux) vector -> 13-moment in 3D. */
-/* heat flux is the third moment about the evolved second moment, so HEATFLUX
- * implies SECONDMOMENT; auto-enable it before any SECONDMOMENT-dependent logic. */
+/* heat flux is the third moment about the evolved second moment, and the
+ * regularized 13-moment closure is built around a near-Maxwellian basis, so
+ * HEATFLUX implies both SECONDMOMENT and RP_GAUSSIAN (split-normal closure). */
 #if defined(CBE_INTEGRATOR_HEATFLUX) && !defined(CBE_INTEGRATOR_SECONDMOMENT)
 #define CBE_INTEGRATOR_SECONDMOMENT
+#endif
+#if defined(CBE_INTEGRATOR_HEATFLUX) && !defined(CBE_INTEGRATOR_RP_GAUSSIAN)
+#define CBE_INTEGRATOR_RP_GAUSSIAN
 #endif
 #ifdef CBE_INTEGRATOR_SECONDMOMENT
 #if (BOX_SPATIAL_DIMENSION==1) || defined(ONEDIM)
