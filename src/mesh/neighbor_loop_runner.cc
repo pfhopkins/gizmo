@@ -771,16 +771,16 @@ static void drift_and_filter_candidates(std::vector<std::vector<int>>& per_activ
     const double jscale = nlr_spec_symmetric_j_radius_scale<Spec>();
     const size_t n_queries = per_active_cands.size();
     std::vector<double> queries(4 * n_queries);   /* pos[3], h_q per query */
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_queries))
+#endif
     for(size_t aa = 0; aa < n_queries; aa++) {
         if(per_active_cands[aa].empty()) continue;
         query_at((int)aa, &queries[4 * aa], queries[4 * aa + 3]);
     }
-    for(size_t aa = 0; aa < n_queries; aa++) {
-        std::vector<int>& v = per_active_cands[aa];
-        if(v.empty()) continue;
-        mode_b_drift_and_filter_candidates(&queries[4 * aa], queries[4 * aa + 3], neighbor_type_mask,
-                                           Spec::search_mode, Spec::radius_policy, jscale, v);
-    }
+    mode_b_drift_and_filter_candidates_batch(queries.data(), n_queries, neighbor_type_mask,
+                                             Spec::search_mode, Spec::radius_policy, jscale,
+                                             per_active_cands);
 }
 
 /* Evaluates pair_kernel POST-DRIFT for a precomputed ActiveData[] paired with
@@ -904,6 +904,9 @@ static void build_self_actives_host_pre_drift(
     typename Spec::ActiveData *actives_out)
 {
     const int N = args.num_active;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) N))
+#endif
     for(int aa = 0; aa < N; aa++) {
         const int slot = args.active_call_slot ? args.active_call_slot[aa] : aa;
         actives_out[aa] = Spec::load_active(ctx, slot, args.active_list[aa],
@@ -1338,27 +1341,36 @@ static void mode_b_remote_evaluate_into_buffer(
                         m.n_nodes += nn;
                     }
                 }
-                /* Deterministic active-ordered merge. */
+                /* Deterministic active-ordered merge (prefix offsets in meta[aa].node_off + OpenMP scatter). */
                 size_t total_recs = 0, total_nodes = 0;
-                for(int aa = 0; aa < N; aa++) { total_recs += meta[aa].n_recs; total_nodes += meta[aa].n_nodes; }
+                for(int aa = 0; aa < N; aa++) {
+                    csr_rec_off[aa] = (int) total_recs;
+                    meta[aa].node_off = (int) total_nodes;
+                    total_recs += (size_t) meta[aa].n_recs;
+                    total_nodes += (size_t) meta[aa].n_nodes;
+                }
+                csr_rec_off[N] = (int) total_recs;
                 csr_recs.resize(total_recs);
                 csr_nodes.resize(total_nodes);
-                int rec_cursor = 0, node_cursor = 0;
+#ifdef _OPENMP
+                #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) N))
+#endif
                 for(int aa = 0; aa < N; aa++) {
-                    csr_rec_off[aa] = rec_cursor;
                     const AaMeta& m = meta[aa];
+                    if(m.n_recs == 0) {continue;}
                     const std::vector<FusedExportRec>& lrecs = trecs[m.tid];
                     const std::vector<int>& lnodes = tnodes[m.tid];
+                    int rcur = csr_rec_off[aa];
+                    int ncur = m.node_off;
                     for(int rr = 0; rr < m.n_recs; rr++) {
                         FusedExportRec rec = lrecs[m.rec_off + rr];
                         const int local_node_off = rec.node_off;   /* thread-segment-relative */
-                        rec.node_off = node_cursor;
+                        rec.node_off = ncur;
                         for(int q = 0; q < rec.n_nodes; q++)
-                            csr_nodes[node_cursor++] = lnodes[local_node_off + q];
-                        csr_recs[rec_cursor++] = rec;
+                            csr_nodes[ncur++] = lnodes[local_node_off + q];
+                        csr_recs[rcur++] = rec;
                     }
                 }
-                csr_rec_off[N] = rec_cursor;
             } else {
                 for(int aa = 0; aa < N; aa++) {
                     csr_rec_off[aa] = (int)csr_recs.size();
@@ -1928,11 +1940,25 @@ nlr_external_csr_mismatch(const nlr_external_csr *ec, const int *rows, int n,
     if(ec->total_pairs > 0 && !ec->neighbors)         {*code = 7305; return "null neighbors with total_pairs>0";}
     if(n > 0 && ec->offsets[0] != 0)                  {*code = 7306; return "offsets[0]!=0";}
     if(n > 0 && ec->offsets[n] != ec->total_pairs)    {*code = 7307; return "offsets[N]!=total_pairs";}
+    int mismatch_any = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(|:mismatch_any) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n))
+#endif
     for(int aa = 0; aa < n; aa++) {
-        if(ec->active_indices[aa] != rows[aa])        {*code = 7308; return "row order != active_list";}
-        if(ec->offsets[aa+1] < ec->offsets[aa])       {*code = 7309; return "non-monotonic offsets";}
-        if(wider_ok ? !(radii[aa] <= ec->query_radii[aa])
-                    : !(radii[aa] == ec->query_radii[aa])) {*code = 7300; return "a row was searched with another radius";}
+        if(ec->active_indices[aa] != rows[aa] ||
+           ec->offsets[aa+1] < ec->offsets[aa] ||
+           (wider_ok ? !(radii[aa] <= ec->query_radii[aa])
+                     : !(radii[aa] == ec->query_radii[aa]))) {
+            mismatch_any |= 1;
+        }
+    }
+    if(mismatch_any) {
+        for(int aa = 0; aa < n; aa++) {
+            if(ec->active_indices[aa] != rows[aa])        {*code = 7308; return "row order != active_list";}
+            if(ec->offsets[aa+1] < ec->offsets[aa])       {*code = 7309; return "non-monotonic offsets";}
+            if(wider_ok ? !(radii[aa] <= ec->query_radii[aa])
+                        : !(radii[aa] == ec->query_radii[aa])) {*code = 7300; return "a row was searched with another radius";}
+        }
     }
     if(NTask > 1 && ec->pool_epoch != ghost_provenance_epoch()) {*code = 7313; return "built against another ghost import";}
     return nullptr;
@@ -1972,11 +1998,14 @@ nlr_stage_external_csr_into_gnl(const nlr_external_csr *ext,
     memcpy(gnl->d_active, ext->active_indices,   act_bytes);
 
     if(pairs > 0) {
+        /* Ordered on Kokkos::DefaultExecutionSpace (all Mode-A kernels consume gnl on the default stream). */
         Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
             h_n(ext->neighbors, (size_t)pairs);
         Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
             d_n(gnl->neighbors, (size_t)pairs);
-        Kokkos::deep_copy(d_n, h_n);
+        Kokkos::DefaultExecutionSpace exec;
+        Kokkos::deep_copy(exec, d_n, h_n);
+        exec.fence("modea_ext_csr_h2d");
     }
     return true;
 }
@@ -2062,6 +2091,123 @@ static void nlr_active_stage_free(void *p)
 {
     if(p == NULL) { return; }
     gizmo_gpu_free_device(p);
+}
+
+static void nlr_active_stage_free_unfenced(void *p)
+{
+    if(p == NULL) { return; }
+    gizmo_gpu_free_device_unfenced(p);
+}
+
+/* Retained Mode-A host/shared staging pools to avoid per-call hipMallocManaged/hipFree
+ * and discrete-GPU XNACK accumulator page-migration storms (released by
+ * nlr_mode_a_staging_release() before Kokkos::finalize()). */
+static constexpr size_t NLR_MODE_A_PINNED_ACCUM_CAP_BYTES = NLR_MODE_A_STAGING_BYTES_CAP;
+static constexpr size_t NLR_MODE_A_RADII_POOL_CAP_BYTES   = (size_t)16 * 1024 * 1024;
+static void   *g_nlr_modea_accum_host   = nullptr;
+static size_t  g_nlr_modea_accum_bytes  = 0;
+static bool    g_nlr_modea_accum_in_use = false;
+static double *g_nlr_modea_radii_uvm    = nullptr;
+static size_t  g_nlr_modea_radii_bytes  = 0;
+static bool    g_nlr_modea_radii_in_use = false;
+
+static void *nlr_modea_acquire_pinned_accum(size_t bytes)
+{
+    if(bytes == 0 || bytes > NLR_MODE_A_PINNED_ACCUM_CAP_BYTES || g_nlr_modea_accum_in_use) {
+        return nullptr;
+    }
+    if(g_nlr_modea_accum_host && g_nlr_modea_accum_bytes >= bytes) {
+        g_nlr_modea_accum_in_use = true;
+        return g_nlr_modea_accum_host;
+    }
+    size_t alloc_bytes = (g_nlr_modea_accum_bytes > 0) ? g_nlr_modea_accum_bytes : ((size_t)1 << 20);
+    while(alloc_bytes < bytes && alloc_bytes < NLR_MODE_A_PINNED_ACCUM_CAP_BYTES) {
+        alloc_bytes = (alloc_bytes <= NLR_MODE_A_PINNED_ACCUM_CAP_BYTES / 2)
+                      ? (alloc_bytes * 2) : NLR_MODE_A_PINNED_ACCUM_CAP_BYTES;
+    }
+    if(alloc_bytes < bytes) { alloc_bytes = bytes; }
+    if(alloc_bytes > NLR_MODE_A_PINNED_ACCUM_CAP_BYTES) { alloc_bytes = NLR_MODE_A_PINNED_ACCUM_CAP_BYTES; }
+    if(g_nlr_modea_accum_host) {
+        gizmo_gpu_free_pinned_host(g_nlr_modea_accum_host);
+        gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, -(long long)g_nlr_modea_accum_bytes);
+        g_nlr_modea_accum_host  = nullptr;
+        g_nlr_modea_accum_bytes = 0;
+    }
+    void *p = gizmo_gpu_alloc_pinned_host(alloc_bytes, "modea_accum_pinned_host");
+    if(!p && alloc_bytes > bytes) {
+        alloc_bytes = bytes;
+        p = gizmo_gpu_alloc_pinned_host(alloc_bytes, "modea_accum_pinned_host");
+    }
+    if(!p) { return nullptr; }
+    g_nlr_modea_accum_host   = p;
+    g_nlr_modea_accum_bytes  = alloc_bytes;
+    gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, (long long)g_nlr_modea_accum_bytes);
+    g_nlr_modea_accum_in_use = true;
+    return g_nlr_modea_accum_host;
+}
+
+static void nlr_modea_release_pinned_accum(void *p)
+{
+    if(p != nullptr && p == g_nlr_modea_accum_host) {
+        g_nlr_modea_accum_in_use = false;
+    }
+}
+
+static double *nlr_modea_acquire_radii_uvm(size_t bytes, bool *pooled_out)
+{
+    *pooled_out = false;
+    if(bytes > 0 && bytes <= NLR_MODE_A_RADII_POOL_CAP_BYTES && !g_nlr_modea_radii_in_use) {
+        if(g_nlr_modea_radii_uvm && g_nlr_modea_radii_bytes >= bytes) {
+            g_nlr_modea_radii_in_use = true;
+            *pooled_out = true;
+            return g_nlr_modea_radii_uvm;
+        }
+        if(g_nlr_modea_radii_uvm) {
+            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_nlr_modea_radii_uvm);
+            g_nlr_modea_radii_uvm   = nullptr;
+            g_nlr_modea_radii_bytes = 0;
+        }
+        size_t alloc_bytes = bytes;
+        if(alloc_bytes < ((size_t)64 << 10)) { alloc_bytes = (size_t)64 << 10; }
+        if(alloc_bytes > NLR_MODE_A_RADII_POOL_CAP_BYTES) { alloc_bytes = NLR_MODE_A_RADII_POOL_CAP_BYTES; }
+        double *p = (double *) nlr_shared_alloc_bytes(alloc_bytes, "modea_radii_pool");
+        if(p) {
+            g_nlr_modea_radii_uvm    = p;
+            g_nlr_modea_radii_bytes  = alloc_bytes;
+            g_nlr_modea_radii_in_use = true;
+            *pooled_out = true;
+            return g_nlr_modea_radii_uvm;
+        }
+    }
+    return (double *) nlr_shared_alloc_bytes(bytes, "modea_radii");
+}
+
+static void nlr_modea_release_radii_uvm(double *p, bool pooled)
+{
+    if(!p) { return; }
+    if(pooled) {
+        if(p == g_nlr_modea_radii_uvm) { g_nlr_modea_radii_in_use = false; }
+    } else {
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(p);
+    }
+}
+
+void nlr_mode_a_staging_release(void)
+{
+    if(g_nlr_modea_accum_host) {
+        Kokkos::fence("nlr_mode_a_staging_release");
+        gizmo_gpu_free_pinned_host(g_nlr_modea_accum_host);
+        gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, -(long long)g_nlr_modea_accum_bytes);
+        g_nlr_modea_accum_host   = nullptr;
+        g_nlr_modea_accum_bytes  = 0;
+        g_nlr_modea_accum_in_use = false;
+    }
+    if(g_nlr_modea_radii_uvm) {
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_nlr_modea_radii_uvm);
+        g_nlr_modea_radii_uvm    = nullptr;
+        g_nlr_modea_radii_bytes  = 0;
+        g_nlr_modea_radii_in_use = false;
+    }
 }
 
 /* ============================================================================
@@ -2296,15 +2442,14 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
      * (call-lifetime only); we copy into shared/UVM so gpu_ngb_list_build
      * and the device pair kernel can read the per-active values. */
     const size_t radii_uvm_bytes = (size_t) N * sizeof(double);
-    double *radii_uvm = (double *) nlr_shared_alloc_bytes(radii_uvm_bytes, "modea_radii");
+    bool radii_uvm_pooled = false;
+    double *radii_uvm = nlr_modea_acquire_radii_uvm(radii_uvm_bytes, &radii_uvm_pooled);
     if(radii_uvm == NULL) {
         /* Nothing has been acquired yet, so there is nothing to release. */
         nlr_stop_no_staging_memory(Spec::loop_name, "the per-active search radii", radii_uvm_bytes);
         return;
     }
-    for(int aa = 0; aa < N; aa++) {
-        radii_uvm[aa] = radii[aa];
-    }
+    memcpy(radii_uvm, radii, radii_uvm_bytes);
 
     /* (2) Host, pre-arena: capture per-call scalar globals into a POD. */
     CallScalars cs = Spec::populate_call_scalars(args);
@@ -2344,7 +2489,7 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
             fflush(stderr);
             endrun(csr_code);
             gpu_particles_arena_release();
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(radii_uvm);
+            nlr_modea_release_radii_uvm(radii_uvm, radii_uvm_pooled);
             return;
         }
         const gpu_neighbor_list_t *dev = ec->device;
@@ -2354,7 +2499,7 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
             gnl_borrowed = true;
         } else if(!nlr_stage_external_csr_into_gnl(ec, &gnl, Spec::loop_name)) {
             gpu_ngb_list_free(&gnl);
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(radii_uvm);
+            nlr_modea_release_radii_uvm(radii_uvm, radii_uvm_pooled);
             gpu_particles_arena_release();
             return;
         }
@@ -2373,7 +2518,7 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
      * without the row index the kernel reads first, and has already asked for the stop. Release
      * this call's own buffers and return; no MPI has been issued here. */
     if(gnl.d_active == nullptr) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(radii_uvm);
+        nlr_modea_release_radii_uvm(radii_uvm, radii_uvm_pooled);
         if(!gnl_borrowed) {gpu_ngb_list_free(&gnl);}
         gpu_particles_arena_release();
         return;
@@ -2400,21 +2545,48 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
     }
 
     /* Allocate chunk-sized ActiveData[] and AccumData[] arrays, both through
-     * non-throwing allocators. They live in DIFFERENT spaces: the staged
-     * actives are device-only (see nlr_active_stage_alloc_bytes), the
-     * accumulators must stay host-readable for the writeback below. These are
-     * the largest per-active transients (the demonstrated FIF OOM site); an
-     * allocation failure here means the corresponding pool is genuinely full
-     * (K is byte-capped), so controlled-stop with the buffer named in the
-     * ledger rather than a hard terminate. run_mode_a issues no MPI, so the
-     * request drains collectively at the caller's next phase poll (same as the
-     * external-CSR contract-violation path above). */
+     * non-throwing allocators. On discrete GPUs where SharedSpace migrates via
+     * XNACK page faults (e.g. Frontier MI250X), keep d_accums in Device HBM and
+     * DMA it into a retained pinned host staging buffer after the pair kernel,
+     * avoiding per-call SharedSpace alloc/free and tens of thousands of 4 KB
+     * device->host page migrations during OpenMP writeback. Coherent APU/unified
+     * hosts (Horizon GB200) and CPU backends keep zero-copy SharedSpace directly. */
+    const size_t accum_bytes = (size_t)K * sizeof(AccumData);
     ActiveData *d_actives = (ActiveData *) nlr_active_stage_alloc_bytes((size_t)K * sizeof(ActiveData), "modea_active_data");
-    AccumData  *d_accums  = (AccumData  *) nlr_shared_alloc_bytes((size_t)K * sizeof(AccumData),  "modea_accum_data");
+    AccumData  *d_accums  = NULL;
+    AccumData  *h_accums  = NULL;
+    bool accum_in_device_hbm = false;
+    if(d_actives != NULL
+       && !gizmo_gpu_default_space_is_host()
+       && !gizmo_particle_storage_device_reads_in_place()
+       && accum_bytes <= NLR_MODE_A_PINNED_ACCUM_CAP_BYTES) {
+        void *h_pin = nlr_modea_acquire_pinned_accum(accum_bytes);
+        if(h_pin != nullptr) {
+            AccumData *d_dev = (AccumData *) gizmo_gpu_alloc_device(accum_bytes, "modea_accum_data");
+            if(d_dev != nullptr) {
+                d_accums = d_dev;
+                h_accums = (AccumData *) h_pin;
+                accum_in_device_hbm = true;
+            } else {
+                nlr_modea_release_pinned_accum(h_pin);
+            }
+        }
+    }
+    if(d_actives != NULL && !accum_in_device_hbm) {
+        d_accums = (AccumData *) nlr_shared_alloc_bytes(accum_bytes, "modea_accum_data");
+        h_accums = d_accums;
+    }
     if(d_actives == NULL || d_accums == NULL) {
-        if(d_accums)  { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_accums); }
-        nlr_active_stage_free(d_actives);
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(radii_uvm);
+        if(d_accums) {
+            if(accum_in_device_hbm) {
+                gizmo_gpu_free_device_unfenced(d_accums);
+                nlr_modea_release_pinned_accum(h_accums);
+            } else {
+                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_accums);
+            }
+        }
+        nlr_active_stage_free_unfenced(d_actives);
+        nlr_modea_release_radii_uvm(radii_uvm, radii_uvm_pooled);
         if(!gnl_borrowed) {gpu_ngb_list_free(&gnl);}
         gpu_particles_arena_release();
         gizmo_request_controlled_stop(7710,
@@ -2446,9 +2618,14 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
      * obtained and return — this function issues no MPI, so the request drains
      * at the caller's next phase poll. The guard releases the hook's buffers. */
     if(ctx.populate_failed) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_accums);
-        nlr_active_stage_free(d_actives);   /* device space, not shared -- see nlr_active_stage_alloc_bytes */
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(radii_uvm);
+        if(accum_in_device_hbm) {
+            gizmo_gpu_free_device_unfenced(d_accums);
+            nlr_modea_release_pinned_accum(h_accums);
+        } else {
+            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_accums);
+        }
+        nlr_active_stage_free_unfenced(d_actives);
+        nlr_modea_release_radii_uvm(radii_uvm, radii_uvm_pooled);
         if(!gnl_borrowed) {gpu_ngb_list_free(&gnl);}
         gpu_particles_arena_release();
         return;
@@ -2478,8 +2655,10 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
     for(int c0 = 0; c0 < N; c0 += K) {
         const int n = (N - c0 < K) ? (N - c0) : K;
 
-        /* stage ActiveData for [c0, c0+n) into chunk-local [0,n). */
-        gizmo_gpu_kernel_launch("nlr_stage_active", n, KOKKOS_LAMBDA(int kk) {
+        /* Stage ActiveData for [c0, c0+n) into chunk-local [0,n) asynchronously on
+         * the default in-order stream; the pair kernel runs immediately after on the
+         * same stream and owns the fence + device error check. */
+        Kokkos::parallel_for("nlr_stage_active", n, KOKKOS_LAMBDA(int kk) {
             const int aa = c0 + kk;
             d_actives[kk] = Spec::load_active(ctx, aa, d_active_idx[aa],
                                               radii_uvm[aa], cs);
@@ -2531,21 +2710,33 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
             }
             cpu_charge_child(CPU_PAIR_KERNEL, timediff(t_pair_kernel_start, my_second()));
         }
-        /* Launches fenced internally by gizmo_gpu_kernel_launch. UVM coherent ->
-         * host reads d_accums[0,n) directly. */
+        /* Launches fenced internally by gizmo_gpu_kernel_launch / nlr_mode_a_team_launch.
+         * On discrete GPUs, DMA d_accums -> pinned host staging once per chunk before
+         * OpenMP writeback; on coherent UVM / host-only, h_accums aliases d_accums. */
+        if(accum_in_device_hbm) {
+            const size_t copy_bytes = (size_t)n * sizeof(AccumData);
+            Kokkos::View<char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v((char *)h_accums, copy_bytes);
+            Kokkos::View<const char *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v((const char *)d_accums, copy_bytes);
+            Kokkos::DefaultExecutionSpace exec;
+            Kokkos::deep_copy(exec, h_v, d_v);
+            exec.fence("modea_accum_dl");
+        }
 
         /* (4) host writeback for [c0, c0+n) before the next chunk reuses arrays. */
-        nlr_apply_active_writebacks<Spec>(args, c0, n, d_accums);
+        nlr_apply_active_writebacks<Spec>(args, c0, n, h_accums);
     }
 
 
-    /* Cleanup. The list holds no index memory, so the cached index stays for
-     * the next loop; on the external-CSR path the free releases only what we
-     * staged (gnl offsets/neighbors/d_active), the caller owning its host CSR
-     * and any device list it lent. */
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_accums);
-    nlr_active_stage_free(d_actives);
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(radii_uvm);
+    /* Cleanup. Both pair kernel and optional accum DMA have already fenced on the
+     * default execution space, so d_accums / d_actives release unfenced. */
+    if(accum_in_device_hbm) {
+        gizmo_gpu_free_device_unfenced(d_accums);
+        nlr_modea_release_pinned_accum(h_accums);
+    } else {
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_accums);
+    }
+    nlr_active_stage_free_unfenced(d_actives);
+    nlr_modea_release_radii_uvm(radii_uvm, radii_uvm_pooled);
     if(!gnl_borrowed) {gpu_ngb_list_free(&gnl);}
     gpu_particles_arena_mark_clean_after_scatter(Spec::loop_name);
 }
@@ -3544,6 +3735,9 @@ void run_neighbor_loop(const neighbor_loop_args& args_in)
      * prep (Mode A) AND the chosen walker. Pointer is call-lifetime only;
      * see contract in mesh/neighbor_loop_runner.h. */
     std::vector<double> radii(args.num_active);
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) args.num_active))
+#endif
     for(int aa = 0; aa < args.num_active; ++aa) {
         radii[aa] = Spec::search_radius(args, aa, args.active_list[aa]);
     }
@@ -7502,6 +7696,70 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
         for (int sg = 0; sg < args.num_subgroups; sg++) {
             int n_compacted   = drv.active_set_size[sg];
             int write_idx     = 0;
+            bool ran_parallel = false;
+            if constexpr (nlr_mode_d_iterates_on_device_v<Spec>) {
+                if (gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_compacted)) {
+                    std::vector<unsigned char> keep_flag;
+                    std::vector<int> bad_status;
+                    bool alloc_ok = true;
+                    try {
+                        keep_flag.assign((size_t) n_compacted, 0u);
+                        bad_status.assign((size_t) n_compacted, 0);
+                    } catch (const std::bad_alloc &) {
+                        alloc_ok = false;
+                    }
+                    if (alloc_ok) {
+#ifdef _OPENMP
+                    #pragma omp parallel for schedule(dynamic, 64)
+#endif
+                    for (int k = 0; k < n_compacted; k++) {
+                        const int slot = drv.active_set_uvm[sg][k];
+                        const int i    = args.subgroups[sg].active_indices[slot];
+                        AfterIterContext<Spec> ctx{
+                            args, sg, slot, drv.call_slot_base[sg] + slot, i, drv.iter_index,
+                            drv.radii_uvm[sg][slot],
+                            drv.cs,
+                            drv.scratch_uvm[sg][slot],
+                            drv.ctx
+                        };
+                        IterResult r = Spec::after_iter(ctx, drv.accum_uvm[sg][slot]);
+                        if (r.status == IterStatus::Converged) {
+                            keep_flag[(size_t) k] = 0u;
+                        } else if (r.status == IterStatus::NeedsMore) {
+                            keep_flag[(size_t) k] = 1u;
+                        } else if (r.status == IterStatus::AdjustRadius) {
+                            drv.radii_uvm[sg][slot] = r.new_h_search;
+                            keep_flag[(size_t) k] = 1u;
+                        } else {
+                            keep_flag[(size_t) k] = 2u;
+                            bad_status[(size_t) k] = (int) r.status;
+                        }
+                    }
+                    for (int k = 0; k < n_compacted; k++) {
+                        const unsigned char f = keep_flag[(size_t) k];
+                        if (f == 1u) {
+                            drv.active_set_uvm[sg][write_idx++] = drv.active_set_uvm[sg][k];
+                        } else if (f == 2u) {
+                            const int slot = drv.active_set_uvm[sg][k];
+                            const int i    = args.subgroups[sg].active_indices[slot];
+                            if (ThisTask == 0) {
+                                fprintf(stderr,
+                                    "[run_neighbor_loop_iterative<%s>] FATAL: Spec::after_iter "
+                                    "returned unknown IterStatus=%d at iter=%d sg=%d slot=%d "
+                                    "(particle index i=%d). Valid values: 0=Converged, "
+                                    "1=NeedsMore, 2=AdjustRadius.\n",
+                                    Spec::loop_name, bad_status[(size_t) k],
+                                    drv.iter_index, sg, slot, i);
+                                fflush(stderr);
+                            }
+                            endrun(81206);
+                        }
+                    }
+                    ran_parallel = true;
+                    }
+                }
+            }
+            if (!ran_parallel) {
             for (int k = 0; k < n_compacted; k++) {
                 int  slot = drv.active_set_uvm[sg][k];
                 int  i    = args.subgroups[sg].active_indices[slot];
@@ -7544,6 +7802,7 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
                         endrun(81206);
                         break;
                 }
+            }
             }
             drv.active_set_size[sg]     = write_idx;
             drv.local_active_per_sg[sg] = write_idx;
@@ -7677,8 +7936,8 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
         neighbor_loop_args sub = drv.args;
         sub.active_list = sgr.active_indices;
         sub.num_active  = n_total;
-        for (int slot = 0; slot < n_total; slot++) {
-            if (!device_written.empty() && device_written[(size_t) (drv.call_slot_base[sg] + slot)] == 2) continue;   /* written at the device iteration's end */
+        auto writeback_one = [&](int slot) {
+            if (!device_written.empty() && device_written[(size_t) (drv.call_slot_base[sg] + slot)] == 2) return;   /* written at the device iteration's end */
             int i = sgr.active_indices[slot];
             /* If Spec opts into the iterative-variant hook, route the
              * converged radius + IterScratch through it. Specs that don't
@@ -7692,6 +7951,16 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
             } else {
                 Spec::apply_active_writeback(sub, slot, i, drv.accum_uvm[sg][slot]);
             }
+        };
+        if constexpr (nlr_spec_writeback_writes_only_own_particle_v<Spec>) {
+            const bool wb_par = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_total);
+            (void) wb_par;
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static) if(wb_par)
+#endif
+            for (int slot = 0; slot < n_total; slot++) {writeback_one(slot);}
+        } else {
+            for (int slot = 0; slot < n_total; slot++) {writeback_one(slot);}
         }
     }
 

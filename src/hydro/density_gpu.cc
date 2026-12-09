@@ -250,20 +250,27 @@ static inline void pack_substep_cell_geom(struct transport_substep_cell_geom &ds
 
 static void hydro_substep_first_geom_release(bool keep_row_wakeup = false)
 {
+    const bool free_any = (g_substep_first_any_wakeup != nullptr)
+                       || (!keep_row_wakeup && g_substep_first_row_wakeup != nullptr)
+                       || (g_substep_first_tb_active != nullptr)
+                       || (g_substep_dev_geom_cells != nullptr);
+    if(free_any) {
+        Kokkos::fence("hydro_substep_first_geom_release");
+    }
     if(g_substep_first_any_wakeup) {
-        gizmo_gpu_free_device(g_substep_first_any_wakeup);
+        gizmo_gpu_free_device_unfenced(g_substep_first_any_wakeup);
         g_substep_first_any_wakeup = nullptr;
     }
     if(!keep_row_wakeup && g_substep_first_row_wakeup) {
-        gizmo_gpu_free_device(g_substep_first_row_wakeup);
+        gizmo_gpu_free_device_unfenced(g_substep_first_row_wakeup);
         g_substep_first_row_wakeup = nullptr;
     }
     if(g_substep_first_tb_active) {
-        gizmo_gpu_free_device(g_substep_first_tb_active);
+        gizmo_gpu_free_device_unfenced(g_substep_first_tb_active);
         g_substep_first_tb_active = nullptr;
     }
     if(g_substep_dev_geom_cells) {
-        gizmo_gpu_free_device(g_substep_dev_geom_cells);
+        gizmo_gpu_free_device_unfenced(g_substep_dev_geom_cells);
         g_substep_dev_geom_cells = nullptr;
     }
     g_substep_first_geom_active = 0;
@@ -305,16 +312,16 @@ static void hydro_substep_cells_release(void)
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
     hydro_substep_first_geom_release();
 #endif
-    if(g_substep_host_dyn_inflight) {
-        Kokkos::DefaultExecutionSpace().fence("hydro_substep_cells_release_dyn");
+    if(g_substep_host_dyn_inflight || g_substep_dev_out || g_substep_dev_dyn || g_substep_dev_cells) {
+        Kokkos::fence("hydro_substep_cells_release");
         g_substep_host_dyn_inflight = 0;
     }
-    if(g_substep_dev_out)   {gizmo_gpu_free_device(g_substep_dev_out);   g_substep_dev_out = nullptr;}
+    if(g_substep_dev_out)   {gizmo_gpu_free_device_unfenced(g_substep_dev_out);   g_substep_dev_out = nullptr;}
     g_substep_dev_out_rows = 0;
     g_substep_defer_out_dl = 0;
-    if(g_substep_dev_dyn)   {gizmo_gpu_free_device(g_substep_dev_dyn);   g_substep_dev_dyn = nullptr;}
+    if(g_substep_dev_dyn)   {gizmo_gpu_free_device_unfenced(g_substep_dev_dyn);   g_substep_dev_dyn = nullptr;}
     g_substep_dev_dyn_cap = 0;
-    if(g_substep_dev_cells) {gizmo_gpu_free_device(g_substep_dev_cells); g_substep_dev_cells = nullptr;}
+    if(g_substep_dev_cells) {gizmo_gpu_free_device_unfenced(g_substep_dev_cells); g_substep_dev_cells = nullptr;}
     g_substep_dev_cells_slots = 0;
     g_substep_dev_cells_packed = 0;
     g_substep_dev_cells_active = 0;
@@ -414,9 +421,12 @@ void hydro_substep_dev_cache_release(void)
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
     hydro_substep_cells_release();
 #endif
-    if(g_substep_dev_active)    {gizmo_gpu_free_device(g_substep_dev_active);    g_substep_dev_active = nullptr;}
-    if(g_substep_dev_neighbors) {gizmo_gpu_free_device(g_substep_dev_neighbors); g_substep_dev_neighbors = nullptr;}
-    if(g_substep_dev_offsets)   {gizmo_gpu_free_device(g_substep_dev_offsets);   g_substep_dev_offsets = nullptr;}
+    if(g_substep_dev_active || g_substep_dev_neighbors || g_substep_dev_offsets) {
+        Kokkos::fence("hydro_substep_dev_cache_release");
+    }
+    if(g_substep_dev_active)    {gizmo_gpu_free_device_unfenced(g_substep_dev_active);    g_substep_dev_active = nullptr;}
+    if(g_substep_dev_neighbors) {gizmo_gpu_free_device_unfenced(g_substep_dev_neighbors); g_substep_dev_neighbors = nullptr;}
+    if(g_substep_dev_offsets)   {gizmo_gpu_free_device_unfenced(g_substep_dev_offsets);   g_substep_dev_offsets = nullptr;}
     g_substep_dev_csr_rows = 0;
     g_substep_dev_csr_pairs = 0;
     g_substep_dev_csr_active = 0;

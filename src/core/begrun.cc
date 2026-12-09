@@ -1404,7 +1404,7 @@ static constexpr GpuOffloadRule gpu_offload_rules[GPU_OFFLOAD_NUM_SITES] =   /* 
 static_assert(gpu_offload_rules[GPU_OFFLOAD_NUM_SITES - 1].what != nullptr, "a count of GizmoOffloadSite has no row");
 static_assert(gpu_offload_rules[GPU_OFFLOAD_SIDX_OWNED_PRESORTED].times == 64 && gpu_offload_rules[GPU_OFFLOAD_SIDX_OWNED_SORTED].times == 32 &&
               gpu_offload_rules[GPU_OFFLOAD_SIDX_IMPORTED].times == 2, "the spatial-index rows are out of the order of GizmoOffloadSite");
-enum {GPU_OFFLOAD_FROM_DEFAULT = 0, GPU_OFFLOAD_FROM_OWN_CONTROL = 1, GPU_OFFLOAD_FROM_ANCHOR = 2};
+enum {GPU_OFFLOAD_FROM_DEFAULT = 0, GPU_OFFLOAD_FROM_OWN_CONTROL = 1, GPU_OFFLOAD_FROM_ANCHOR = 2, GPU_OFFLOAD_FROM_HOST_PLACEMENT_DEFAULT = 3};
 
 static int gpu_offload_resolve(int site, int *origin)
 {
@@ -1414,6 +1414,10 @@ static int gpu_offload_resolve(int site, int *origin)
         if(own >= 0) {if(origin) {*origin = GPU_OFFLOAD_FROM_OWN_CONTROL;} return own;}
     }
     const int anchor_set = All.*(rule.anchor);
+    if(site == GPU_OFFLOAD_DRIFT && anchor_set < 0 && P != NULL && !gizmo_particle_storage_device_reads_in_place()) {
+        if(origin) {*origin = GPU_OFFLOAD_FROM_HOST_PLACEMENT_DEFAULT;}
+        return INT_MAX;
+    }
     const long long anchor = (anchor_set >= 0) ? anchor_set : GPU_OFFLOAD_DEFAULT_ANCHOR;
     if(origin) {*origin = (anchor_set >= 0) ? GPU_OFFLOAD_FROM_ANCHOR : GPU_OFFLOAD_FROM_DEFAULT;}
     const long long count = anchor * rule.times / rule.per;
@@ -1486,17 +1490,20 @@ void gizmo_gpu_offload_report(void)
         const GpuOffloadRule &rule = gpu_offload_rules[site];
         char source[160];
         if(origin == GPU_OFFLOAD_FROM_OWN_CONTROL) {snprintf(source, sizeof(source), "set by %s", rule.own_name);}
+        else if(origin == GPU_OFFLOAD_FROM_HOST_PLACEMENT_DEFAULT) {snprintf(source, sizeof(source), "host OpenMP default on non-in-place particle storage; set %s or %s to override", rule.own_name, rule.anchor_name);}
         else
         {
             char ratio[24] = "";   /* how the anchor is scaled to this count */
             if(rule.per != 1) {snprintf(ratio, sizeof(ratio), " / %d", rule.per);}
             else if(rule.times != 1) {snprintf(ratio, sizeof(ratio), " x %d", rule.times);}
-            snprintf(source, sizeof(source), "from %s%s%s", (origin == GPU_OFFLOAD_FROM_DEFAULT) ? "default " : "", rule.anchor_name, ratio);
+            snprintf(source, sizeof(source), "from %s%s%s%s", (origin == GPU_OFFLOAD_FROM_DEFAULT) ? "default " : "", rule.anchor_name, ratio,
+                     (site == GPU_OFFLOAD_DRIFT && origin == GPU_OFFLOAD_FROM_DEFAULT) ? "; provisional before particle allocation (resolves to host OpenMP on non-in-place storage)" : "");
         }
         printf("   %-46s %10d   (%s)\n", rule.what, count, source);
     }
-    printf("   %-46s %10d   (TreeUpdateHostBelowActive, independent of the anchors; below it the dynamic tree update runs on the host)\n",
-           "gravity tree update", All.TreeUpdateHostBelowActive);
+    printf("   %-46s %10d   (TreeUpdateHostBelowActive, independent of the anchors; below it the dynamic tree update runs on the host%s)\n",
+           "gravity tree update", All.TreeUpdateHostBelowActive,
+           (All.TreeUpdateHostBelowActive == INT_MAX) ? " -- host OpenMP default on host-resident tree arrays" : "");
     const int nthreads = gizmo_host_thread_count();
     printf("Host loops run on all %d OpenMP threads at or above these counts per MPI task%s:\n", nthreads, (nthreads > 1) ? "" : " (one thread: never)");
     for(int site = 0; site < HOST_THREAD_NUM_SITES; site++)
@@ -3348,7 +3355,18 @@ void read_parameter_file(char *fname)
                    strcmp("HostThreadMinCount",tag[i])==0)
                     {*((int *)addr[i])=-1; continue;} /* unset -> the count the anchor gives it; the startup report lists every resolved count */
                 if(strcmp("TreeUpdateFullSweep_ActiveFraction",tag[i])==0) {*((double *)addr[i])=2; printf("Tag %s (%s) not set in parameter file: defaulting to %g -- the device tree update drifts every node of the tree unless the rank-local fraction of elements it updates is below this, in which case it brings current only the nodes the update touches. \n",tag[i],alternate_tag[i],All.TreeUpdateFullSweep_ActiveFraction); continue;}
-                if(strcmp("TreeUpdateHostBelowActive",tag[i])==0) {*((int *)addr[i])=1000; printf("Tag %s (%s) not set in parameter file: defaulting to run the dynamic tree update on the host below %d RANK-LOCAL elements due a force update per step (0 would disable this and use the device path whenever it is allowed). \n",tag[i],alternate_tag[i],All.TreeUpdateHostBelowActive); continue;}
+                if(strcmp("TreeUpdateHostBelowActive",tag[i])==0) {
+#if (!defined(GPU_TREE_NODE_ARRAYS_PLACEMENT) || (GPU_TREE_NODE_ARRAYS_PLACEMENT != 2)) && !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
+                    if(gpu_force_update_backend_is_device()) {
+                        *((int *)addr[i])=INT_MAX;
+                        printf("Tag %s (%s) not set in parameter file: defaulting to host OpenMP (%d) on GPU builds with host-resident tree node arrays (set 0 for always-device or a positive rank-local element threshold to override). \n",tag[i],alternate_tag[i],All.TreeUpdateHostBelowActive);
+                        continue;
+                    }
+#endif
+                    *((int *)addr[i])=1000;
+                    printf("Tag %s (%s) not set in parameter file: defaulting to run the dynamic tree update on the host below %d RANK-LOCAL elements due a force update per step (0 would disable this and use the device path whenever it is allowed). \n",tag[i],alternate_tag[i],All.TreeUpdateHostBelowActive);
+                    continue;
+                }
 #ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
                 if(strcmp("AGS_DesNumNgb",tag[i])==0) {*((double *)addr[i])=(0.5*(KERNEL_NMIN+KERNEL_NMAX)); printf("Tag %s (%s) not set in parameter file: you did not set a target effective neighbor number for the adaptive-gravity (non-fluid) interaction kernel. Trying to set a reasonable guess (=%g) based on the kernel specified, but PLEASE CHECK that this is intended and experiment with different values or set your own for safety. \n",tag[i],alternate_tag[i],All.AGS_DesNumNgb); continue;}
 #endif

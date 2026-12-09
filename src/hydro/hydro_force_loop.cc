@@ -82,15 +82,27 @@ GHOST_WRITEBACK_BUNDLE_END(hydro_force)
 /* ============================================================================
  * DeviceContext lifecycle.
  *
- * populate_device_context: allocate UVM TimeBinActive_uvm[TIMEBINS] + the
- *   single-int need_wakeup_uvm; copy host TimeBinActive[] into the UVM
- *   array; init need_wakeup to 0.
+ * populate_device_context: acquire pooled UVM TimeBinActive_uvm[TIMEBINS] +
+ *   single-int need_wakeup_uvm (safe because HydroForceSpec calls never nest
+ *   concurrently on a rank); copy host TimeBinActive[] and init need_wakeup=0.
  *
  * cleanup_device_context: OR the device-set wakeup flag into the global
  *   NeedToWakeupParticles_local (the AGS pattern — call-level event
  *   propagation lives here, not in apply_active_writeback or the
- *   toplevel caller). Free both UVM allocations.
+ *   toplevel caller). Keep pooled UVM slots for reuse (released before
+ *   Kokkos::finalize() via hydro_force_device_ctx_pool_release()).
  * ========================================================================== */
+
+/* Persistent tiny SharedSpace pool for TimeBinActive_uvm[TIMEBINS] + need_wakeup_uvm[1]
+ * (released before Kokkos::finalize() via hydro_force_device_ctx_pool_release()). */
+static int *g_hf_tb_uvm = nullptr;
+static int *g_hf_nw_uvm = nullptr;
+
+void hydro_force_device_ctx_pool_release(void)
+{
+    if(g_hf_nw_uvm) { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_hf_nw_uvm); g_hf_nw_uvm = nullptr; }
+    if(g_hf_tb_uvm) { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_hf_tb_uvm); g_hf_tb_uvm = nullptr; }
+}
 
 void HydroForceSpec::populate_device_context(const neighbor_loop_args& args,
                                               DeviceContext& ctx)
@@ -106,8 +118,10 @@ void HydroForceSpec::populate_device_context(const neighbor_loop_args& args,
         ctx.TimeBinActive_uvm = new (std::nothrow) int[TIMEBINS];
         ctx.need_wakeup_uvm = new (std::nothrow) int[1];
     } else {
-        ctx.TimeBinActive_uvm = (int *) gizmo_gpu_alloc_shared(TIMEBINS * sizeof(int), NULL);
-        ctx.need_wakeup_uvm = (int *) gizmo_gpu_alloc_shared(sizeof(int), NULL);
+        if(!g_hf_tb_uvm) { g_hf_tb_uvm = (int *) gizmo_gpu_alloc_shared(TIMEBINS * sizeof(int), "hf_timebin_uvm"); }
+        if(!g_hf_nw_uvm) { g_hf_nw_uvm = (int *) gizmo_gpu_alloc_shared(sizeof(int), "hf_wakeup_uvm"); }
+        ctx.TimeBinActive_uvm = g_hf_tb_uvm;
+        ctx.need_wakeup_uvm   = g_hf_nw_uvm;
     }
     if(!ctx.TimeBinActive_uvm || !ctx.need_wakeup_uvm) {
         ctx.populate_failed = 1;
@@ -172,12 +186,12 @@ void HydroForceSpec::cleanup_device_context(const neighbor_loop_args& /*args*/,
     if(ctx.need_wakeup_uvm) {
         if(*ctx.need_wakeup_uvm) { NeedToWakeupParticles_local = 1; }
         if(ctx.host_only) { delete[] ctx.need_wakeup_uvm; }
-        else              { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.need_wakeup_uvm); }
+        else if(ctx.need_wakeup_uvm != g_hf_nw_uvm) { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.need_wakeup_uvm); }
         ctx.need_wakeup_uvm = nullptr;
     }
     if(ctx.TimeBinActive_uvm) {
         if(ctx.host_only) { delete[] ctx.TimeBinActive_uvm; }
-        else              { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.TimeBinActive_uvm); }
+        else if(ctx.TimeBinActive_uvm != g_hf_tb_uvm) { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.TimeBinActive_uvm); }
         ctx.TimeBinActive_uvm = nullptr;
     }
 }
@@ -205,6 +219,9 @@ void HydroForceSpec::ghost_writeback_begin(const neighbor_loop_args& /*args*/,
     int num_ghosts = ghost_get_num_ghosts();
     int num_local  = ghost_get_num_local();
     if(num_ghosts > 0) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, num_ghosts))
+#endif
         for(int g = 0; g < num_ghosts; g++) {
             int j = num_local + g;
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
@@ -212,8 +229,9 @@ void HydroForceSpec::ghost_writeback_begin(const neighbor_loop_args& /*args*/,
 #endif
             P[j].wakeup = 0;
         }
-        gpu_particles_arena_invalidate();
     }
+    /* ghost_writeback_begin_bundle snapshots the pre-zeroed ghosts and calls
+     * gpu_particles_arena_invalidate() once when num_ghosts > 0. */
     ghost_writeback_begin_bundle(hydro_force_ghost_writeback_bundle_ptr());
 }
 
