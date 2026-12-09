@@ -606,6 +606,9 @@ static inline double domain_subcycle_work(int i)
 static void domain_init_subcycle_work_total(void)
 {
     double local_sub = 0.0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(+:local_sub) if(NumPart >= 4096)
+#endif
     for(int i = 0; i < NumPart; i++)
     {
 #ifdef SUBFIND
@@ -4366,15 +4369,36 @@ void domain_assign_load_or_work_balanced(int mode, int multipledomains)
      is cached, with the three tasks holding the largest of them.  A swap that leaves the task holding the objective
      untouched cannot lower it, so it is rejected without being scored.  A swap may not take a task over its memory cap,
      nor further over it.  The search stops once no task carries any avoidable imbalance. */
-  if(mode == 1 && multipledomains * NTask > 1)
+  if(mode == 1 && multipledomains * NTask > 1 && NTask > 1)
   {
       int nswaps_accepted = 0;
       long long iterations_done = 0;
       const int n_segments = multipledomains * NTask;
-      const long long max_iterations = 200LL * n_segments; /* scale attempts with problem size */
+      /* Target swaps directly at top[0] (the task holding the objective): uniform sampling of
+         (s1, s2) over n_segments rejects (1 - 2/NTask) (~99.8% at NTask=1024) of attempts before
+         scoring, yielding ~400*multipledomains actual top[0] proposals out of 200*n_segments.
+         Direct top[0] sampling evaluates up to 800*multipledomains (2x more active proposals!)
+         in O(multipledomains) time with identical determinism across all ranks. */
+      const long long max_iterations = (800LL * multipledomains > 8192LL) ? (800LL * multipledomains) : 8192LL;
+      const long long max_stale      = (400LL * multipledomains > 4096LL) ? (400LL * multipledomains) : 4096LL;
       /* deterministic 64-bit generator, drawn from its high bits so every segment index is reachable however many there are */
       unsigned long long seed = 42ULL + (unsigned long long) NTask;
-      auto random_segment = [&]() -> int {seed = seed * 6364136223846793005ULL + 1442695040888963407ULL; return (int) ((seed >> 33) % (unsigned long long) n_segments);};
+      auto next_rand_u64 = [&]() -> unsigned long long {seed = seed * 6364136223846793005ULL + 1442695040888963407ULL; return (seed >> 33);};
+      auto random_segment = [&]() -> int {return (int) (next_rand_u64() % (unsigned long long) n_segments);};
+
+      /* Maintain per-task segment lists (compact O(n_segments) ints) for O(1) top[0] selection & swap update. */
+      std::vector<int> task_nseg(NTask, 0), task_off(NTask + 1, 0), task_segs(n_segments, 0), seg_pos(n_segments, 0);
+      for(int s = 0; s < n_segments; s++) {task_nseg[domainAssign[s].task]++;}
+      for(int t = 0; t < NTask; t++) {task_off[t + 1] = task_off[t] + task_nseg[t];}
+      {
+          std::vector<int> cur(task_off.begin(), task_off.begin() + NTask);
+          for(int s = 0; s < n_segments; s++) {
+              int t = domainAssign[s].task;
+              int p = cur[t]++ - task_off[t];
+              task_segs[task_off[t] + p] = s;
+              seg_pos[s] = p;
+          }
+      }
 
       /* the balanced quantities: work, particles, active-gas work, gas cells, per balanced timebin gravity and hydro, and s>0 subcycle work */
 #if (DOMAIN_TIMEBINS == 1)
@@ -4448,17 +4472,20 @@ void domain_assign_load_or_work_balanced(int mode, int multipledomains)
       rank_top();
       double current_imbalance = task_share[top[0]];
       const double stop_at = 1.0e-12;   /* no avoidable imbalance left, to round-off */
+      long long stale_iters = 0;
 
-      for(long long iter = 0; iter < max_iterations && current_imbalance > stop_at; iter++)
+      for(long long iter = 0; iter < max_iterations && current_imbalance > stop_at && stale_iters < max_stale; iter++)
       {
           iterations_done = iter + 1;
-          /* pick two random segments assigned to different tasks */
-          int s1 = random_segment();
+          stale_iters++;
+          /* pick s1 directly from top[0]'s segments, and s2 uniformly from all other segments */
+          int t1 = top[0];
+          int n1 = (t1 >= 0) ? task_nseg[t1] : 0;
+          if(n1 <= 0) {break;}
+          int s1 = task_segs[task_off[t1] + (int) (next_rand_u64() % (unsigned long long) n1)];
           int s2 = random_segment();
-          if(s1 == s2) continue;
-          int t1 = domainAssign[s1].task, t2 = domainAssign[s2].task;
+          int t2 = domainAssign[s2].task;
           if(t1 == t2) continue;
-          if(t1 != top[0] && t2 != top[0]) continue;   /* the task holding the objective keeps it */
 
           double load1 = tasklist[t1].load + (domainAssign[s2].load - domainAssign[s1].load), gas1 = tasklist[t1].load_gas + (domainAssign[s2].load_gas - domainAssign[s1].load_gas);
           double load2 = tasklist[t2].load + (domainAssign[s1].load - domainAssign[s2].load), gas2 = tasklist[t2].load_gas + (domainAssign[s1].load_gas - domainAssign[s2].load_gas);
@@ -4491,6 +4518,9 @@ void domain_assign_load_or_work_balanced(int mode, int multipledomains)
               tasklist[t1].work_subcycle += domainAssign[s2].work_subcycle - domainAssign[s1].work_subcycle;
               tasklist[t2].work_subcycle += domainAssign[s1].work_subcycle - domainAssign[s2].work_subcycle;
 #endif
+              int p1 = seg_pos[s1], p2 = seg_pos[s2];
+              task_segs[task_off[t1] + p1] = s2; seg_pos[s2] = p1;
+              task_segs[task_off[t2] + p2] = s1; seg_pos[s1] = p2;
               domainAssign[s1].task = t2;
               domainAssign[s2].task = t1;
               score_rank.erase(std::make_pair(task_share[t1], t1)); score_rank.erase(std::make_pair(task_share[t2], t2));
@@ -4500,6 +4530,7 @@ void domain_assign_load_or_work_balanced(int mode, int multipledomains)
               rank_top();
               current_imbalance = task_share[top[0]];
               nswaps_accepted++;
+              stale_iters = 0;
           }
       }
       /* the objective is a transformed quantity, so report the largest raw share beside it, with that quantity's floor */
