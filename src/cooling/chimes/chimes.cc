@@ -23,6 +23,7 @@
 #endif 
 #endif
 
+#include <cmath>
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
@@ -176,9 +177,9 @@ void chimes_err_handler_fn(int error_code, const char *module, const char *funct
  * @param myGasVars The #gasVariables struct. 
  * @param myGlobalVars The #globalVariables struct. 
  */ 
-void chimes_network(struct gasVariables *myGasVars, struct globalVariables *myGlobalVars)
+bool chimes_network(struct gasVariables *myGasVars, struct globalVariables *myGlobalVars)
 {
-  sunrealtype reltol, abstol_scalar, t;
+  sunrealtype reltol, abstol_scalar, t = 0;
   N_Vector abstol_vector, y;
   void *cvode_mem;
 
@@ -264,18 +265,18 @@ void chimes_network(struct gasVariables *myGasVars, struct globalVariables *myGl
 
   if (myGasVars->ForceEqOn == 1)
     {
+      bool complete = true;
       if (myGasVars->ThermEvolOn == 0)
-	set_equilibrium_abundances_from_tables(data);
-      else	  
-	do_equilibrium_cooling(data); 
+        set_equilibrium_abundances_from_tables(data);
+      else
+        complete = do_equilibrium_cooling(data);
 
-      free_current_rates_memory(&chimes_current_rates, myGlobalVars); 
-
-      return;
+      free_current_rates_memory(&chimes_current_rates, myGlobalVars);
+      return complete;
     }
 
 
-  /***************************** 
+  /*****************************
    * Try the explicit solution * 
    *****************************/ 
 
@@ -303,11 +304,13 @@ void chimes_network(struct gasVariables *myGasVars, struct globalVariables *myGl
   ChimesFloat new_abundances[CHIMES_TOTSIZE]; 
   ChimesFloat old_energy, cool_rate, relative_change, this_absolute_tolerance; 
   ChimesFloat new_energy = 0.0f; 
-  ChimesFloat max_relative_change = 0.0f; 
+  ChimesFloat max_relative_change = 0.0f;
+  bool finite_explicit_step = true;
   
   for (i = 0; i < data.network_size; i++) 
     {
-      new_abundances[indices[i]] = myGasVars->abundances[indices[i]] + ((data.species[indices[i]].creation_rate - data.species[indices[i]].destruction_rate) * myGasVars->hydro_timestep); 
+      new_abundances[indices[i]] = myGasVars->abundances[indices[i]] + ((data.species[indices[i]].creation_rate - data.species[indices[i]].destruction_rate) * myGasVars->hydro_timestep);
+      finite_explicit_step = finite_explicit_step && std::isfinite(new_abundances[indices[i]]);
 
       if (myGlobalVars->scale_metal_tolerances == 1) 
 	this_absolute_tolerance = myGlobalVars->absoluteTolerance * data.species[indices[i]].element_abundance; 
@@ -331,7 +334,8 @@ void chimes_network(struct gasVariables *myGasVars, struct globalVariables *myGl
 
       old_energy = myGasVars->temperature * 1.5f * calculate_total_number_density(myGasVars->abundances, myGasVars->nH_tot, myGlobalVars) * BOLTZMANNCGS;
 
-      new_energy = old_energy - (cool_rate * myGasVars->hydro_timestep); 
+      new_energy = old_energy - (cool_rate * myGasVars->hydro_timestep);
+      finite_explicit_step = finite_explicit_step && std::isfinite(new_energy);
 
       relative_change = fabs(new_energy - old_energy) / chimes_max(old_energy, CHIMES_FLT_MIN); 
       if (relative_change > max_relative_change) 
@@ -351,7 +355,7 @@ void chimes_network(struct gasVariables *myGasVars, struct globalVariables *myGl
       
       free_current_rates_memory(&chimes_current_rates, myGlobalVars); 
 
-      return; 
+      return finite_explicit_step && std::isfinite(myGasVars->temperature);
     }
   else 
     {
@@ -372,6 +376,8 @@ void chimes_network(struct gasVariables *myGasVars, struct globalVariables *myGl
 	{
 	  printf("CHIMES ERROR: could not create a SUNDIALS context.\n");
 	  chimes_exit();
+	  free_current_rates_memory(&chimes_current_rates, myGlobalVars);
+	  return false;
 	}
 
       /* Create a serial vector of length network_size
@@ -474,7 +480,9 @@ void chimes_network(struct gasVariables *myGasVars, struct globalVariables *myGl
       CVodeSetMaxConvFails(cvode_mem, 5000);
 
       /* Call CVode() to integrate the chemistry. */ 
-      CVode(cvode_mem, (sunrealtype) myGasVars->hydro_timestep, y, &t, CV_NORMAL);
+      const sunrealtype target_time = (sunrealtype) myGasVars->hydro_timestep;
+      const int status = CVode(cvode_mem, target_time, y, &t, CV_NORMAL);
+      bool finite_solution = myGasVars->ThermEvolOn == 0 || std::isfinite(NV_Ith_S(y, data.network_size));
 
       /* Write the output abundances to the gas cell 
        * Note that species not included in the reduced
@@ -485,6 +493,7 @@ void chimes_network(struct gasVariables *myGasVars, struct globalVariables *myGl
 	  if (species[j].include_species == 1)
 	    {
 	      myGasVars->abundances[j] = (ChimesFloat) NV_Ith_S(y, i);
+	      finite_solution = finite_solution && std::isfinite(myGasVars->abundances[j]);
 	      i++;
 	    }
 	}
@@ -504,7 +513,7 @@ void chimes_network(struct gasVariables *myGasVars, struct globalVariables *myGl
 
       free_current_rates_memory(&chimes_current_rates, myGlobalVars); 
 
-      return;
+      return status == CV_SUCCESS && t == target_time && finite_solution && std::isfinite(myGasVars->temperature);
   }
 }  
 

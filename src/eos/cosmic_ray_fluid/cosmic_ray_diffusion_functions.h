@@ -293,11 +293,11 @@ void cosmic_ray_diffusion_compute_pair_impl(
     if constexpr (!CachedMode) {
         out.Face_DivVel_ForAdOps += -(All.cf_a3inv / V_i) * Face_Area_Norm * (Riemann_S_M + face_area_dot_vel) / All.cf_a2inv;
 
-#if defined(CRFLUID_INJECTION_AT_SHOCKS)
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && ((CRFLUID_INJECTION_AT_SHOCKS) == 1)
         {
             double min_shockvel_for_accel = 100., min_machnum_for_accel = 5.;
             double min_machnum_for_pressurecrit = 1.3;
-            double saturation_fraction_for_craccel = (double)(CRFLUID_INJECTION_AT_SHOCKS);
+            constexpr double saturation_fraction_for_craccel = 0.1;
             double vdotf2_phys = face_vel_diff;
             double vdotr2_phys = kernel_vdotr2 / (kernel_r * All.cf_atime);
             if(All.ComovingIntegrationOn) { vdotr2_phys -= All.cf_hubble_a2 * kernel_r / All.cf_atime; }

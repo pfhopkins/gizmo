@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <algorithm>
+#include <cmath>
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -85,6 +87,16 @@ KOKKOS_FUNCTION double gas_dust_heating_coeff(int i, double T, double Tdust, str
 #include "../core/predict_functions.h"
 /* CR utility functions (cosmic_ray_utilities.cc is not GPU_OBJS) */
 #include "../eos/cosmic_ray_fluid/cosmic_ray_functions.h"
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && defined(COOLING) && !defined(COOLING_OPERATOR_SPLIT)
+#include "../hydro/cr_shock_finder.h"
+
+static KOKKOS_INLINE_FUNCTION void cr_shock_finish_cooling(int i, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    const double payment = cell[i].CRShockCoolingPayment;
+    if(payment > 0.) {cr_shock_deposit_paid_energy(i, payment, pp, cell);}
+    cell[i].CRShockCoolingPayment = 0.;
+}
+#endif
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
 /* Lambda_Dust_HighTemperature_Gas_ISM is called from CoolingRate, which is
  * device-callable, so its definition lives in this header. */
@@ -256,8 +268,18 @@ struct Chimes_depletion_data_structure *ChimesDepletionData;
 #else
 #define COOLING_SOLVE_FUNCTION KOKKOS_FUNCTION
 #endif
+struct CoolingShockDebit {
+    double energy = 0.;
+    double heating_rate_before_debit = 0.;
+};
+#if defined(CHIMES) && !defined(COOLING_OPERATOR_SPLIT) && defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
+static double chimes_heating_rate_conversion(double density_cgs)
+{
+    return density_cgs * (HYDROGEN_MASSFRAC / PROTONMASS_CGS);
+}
+#endif
 COOLING_SOLVE_FUNCTION void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cell_data *cell);
-COOLING_SOLVE_FUNCTION double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
+COOLING_SOLVE_FUNCTION double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit);
 KOKKOS_FUNCTION double DoInstabilityCooling(double m_old, double u, double rho, double dt, double fac, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 KOKKOS_FUNCTION double CoolingRateFromU(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 KOKKOS_FUNCTION double CoolingRate(double logT, double rho, double n_elec_guess, double *n_elec_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
@@ -586,6 +608,9 @@ void cooling_parent_routine(void)
             Kokkos::parallel_for("post_cooling_tail", Kokkos::RangePolicy<>(ex, 0, count), KOKKOS_LAMBDA(int jslot) {
                 if(gizmo_gpu_device_has_error()) { return; }
                 const int j = kmap ? kmap[jslot] : jslot;
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
+                cr_shock_finish_cooling(j, kp, kc);
+#endif
                 set_eos_pressure_impl(j, kp, kc, &eos_tab);
                 if(gizmo_gpu_device_has_error()) { return; }
 #ifdef ELASTIC_STATE_DEPENDENT_STRENGTH
@@ -752,6 +777,9 @@ void cooling_parent_routine(void)
     for(int j = 0; j < N_active; j++)
     {
         int i = cool_indices[j];
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
+        cr_shock_finish_cooling(i, P, CellP);
+#endif
         refresh_eos_and_project(i, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED);
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
         double dtime = get_particle_timestep_in_physical(i, P);
@@ -776,6 +804,9 @@ void cooling_parent_routine(void)
 COOLING_SOLVE_FUNCTION
 void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cell_data *cell)
 {
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
+    cell[i].CRShockCoolingPayment = 0.;
+#endif
 #ifdef HYDRO_MULTIFLUID_DM
     /* Dark-fluid early return: adiabatic by default. Under HYDRO_MULTIFLUID_DM_COOLING
      * the dispatch runs the consolidated ADM cooling chain in
@@ -797,6 +828,7 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
 
     if((dtime>0)&&(cell[i].Mass>0)&&(pp[i].Type==0))  // upon start-up, need to protect against dt==0 //
     {
+        CoolingShockDebit shock_debit;
         double uold = DMAX(All.MinEgySpec, cell[i].InternalEnergy); int k; k=0; ne_in=0; ne_out=0;
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING)
 #if (GALSF_FB_FIRE_STELLAREVOLUTION <= 2)
@@ -825,6 +857,12 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
 #endif
 
 #ifndef COOLING_OPERATOR_SPLIT
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
+        const double original_thermal_rate = cell[i].DtInternalEnergy;
+#ifdef RT_INFRARED
+        const double original_ir_heat = cell[i].InternalEnergy_FromIR_Pending;
+#endif
+#endif
         double DtInternalEnergyEffCGS = cell[i].DtInternalEnergy;
         /* do some prep operations on the hydro-step determined heating/cooling rates before passing to the cooling subroutine */
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
@@ -847,19 +885,71 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
             }
         }
         DtInternalEnergyEffCGS = DMIN(DtInternalEnergyEffCGS ,  1.e4*cell[i].InternalEnergy/dtime ); // equivalent to saying we cant massively enhance internal energy in a single timestep from the hydro work terms: should be big, since just numerical [shocks are real!]
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
+        if(cell[i].CoolingIsOperatorSplitThisTimestep == 0 && DtInternalEnergyEffCGS > 0. &&
+           cell[i].CRShock.available(All.Ti_Current) > 0. && cr_shock_thermal_donor(pp[i], cell[i])
+#ifdef CHIMES
+           && All.ChimesThermEvolOn
+#endif
+#if defined(GALSF_FB_FIRE_RT_HIIHEATING) && (GALSF_FB_FIRE_STELLAREVOLUTION <= 2)
+           && !(cell[i].DelayTimeHII > 0.)
+#endif
+           ) {
+            const double mass = cell[i].Mass;
+            double payable_rate = DMIN(DtInternalEnergyEffCGS, cell[i].DtInternalEnergy);
+#if defined(TWO_TEMPERATURE_PLASMA) && (TWO_TEMPERATURE_PLASMA & 4) && defined(CONDUCTION)
+            payable_rate -= DMAX(0., cell[i].DtInternalEnergy_FromConduction);
+#endif
+            /* Remove the work from the source seen by the implicit solver. */
+            if(payable_rate > 0.) {
+                const double budget = 0.5 * payable_rate * dtime * mass;
+                const double payment = DMIN(cell[i].CRShock.remaining, budget);
+                const double reduced_rate = DtInternalEnergyEffCGS - (payment / mass) / dtime;
+                if(reduced_rate < DtInternalEnergyEffCGS) {
+                    shock_debit.heating_rate_before_debit = DtInternalEnergyEffCGS;
+                    DtInternalEnergyEffCGS = reduced_rate;
+                    shock_debit.energy = payment;
+                }
+            }
+        }
+#endif
 #ifdef RT_INFRARED
-        if(cell[i].CoolingIsOperatorSplitThisTimestep==0) {double du_IR = cell[i].InternalEnergy_FromIR_Pending; cell[i].InternalEnergy_FromIR_Pending = 0; DtInternalEnergyEffCGS += du_IR / dtime;} /* IR absorbed since the last cooling call, as a heating rate over this call: a real energy input, not a numerical hydro term, so it is added after the hydro-work limits */
+        if(cell[i].CoolingIsOperatorSplitThisTimestep==0) {
+            const double ir_heating_rate = cell[i].InternalEnergy_FromIR_Pending / dtime;
+            cell[i].InternalEnergy_FromIR_Pending = 0;
+            DtInternalEnergyEffCGS += ir_heating_rate;
+            shock_debit.heating_rate_before_debit += ir_heating_rate;
+        } /* IR absorbed since the last cooling call, as a heating rate over this call: a real energy input, not a numerical hydro term, so it is added after the hydro-work limits */
 #endif
         /* and convert to cgs before use in the cooling sub-routine */
-        DtInternalEnergyEffCGS *= (UNIT_SPECEGY_IN_CGS/UNIT_TIME_IN_CGS) * (PROTONMASS_CGS/HYDROGEN_MASSFRAC);
+        const double heating_rate_conversion = (UNIT_SPECEGY_IN_CGS/UNIT_TIME_IN_CGS) * (PROTONMASS_CGS/HYDROGEN_MASSFRAC);
+        DtInternalEnergyEffCGS *= heating_rate_conversion;
+        shock_debit.heating_rate_before_debit *= heating_rate_conversion;
         if(cell[i].CoolingIsOperatorSplitThisTimestep==0) {cell[i].DtInternalEnergy = DtInternalEnergyEffCGS;} // if unsplit, send this converted variable to cooling below
 #endif
 
 #if !defined(CHIMES)
         ne_in = cell[i].Ne; ne_out = ne_in; /* this variable is not defined if chimes is on */
 #endif
-        unew = DoCooling(uold, cell[i].Density * All.cf_a3inv, dtime, ne_in, &ne_out, i, pp, cell);
-        if(gizmo_gpu_device_has_error()) {return;}
+        unew = DoCooling(uold, cell[i].Density * All.cf_a3inv, dtime, ne_in, &ne_out, i, pp, cell, shock_debit);
+        bool cooling_failed = gizmo_gpu_device_has_error();
+#if defined(CHIMES) && (defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2))
+        /* CHIMES is host-only and an error stops the entire local cooling loop. */
+        cooling_failed = cooling_failed || gizmo_controlled_stop_local_reason();
+#elif defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
+        KOKKOS_IF_ON_HOST((
+            if(shock_debit.energy > 0. && gizmo_controlled_stop_local_reason()) {cooling_failed = true;}
+        ))
+#endif
+        if(cooling_failed) {
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
+            cell[i].DtInternalEnergy = original_thermal_rate;
+#ifdef RT_INFRARED
+            cell[i].InternalEnergy_FromIR_Pending = original_ir_heat;
+#endif
+#endif
+            return;
+        }
 #if !defined(CHIMES)
         cell[i].Ne = ne_out; /* update the free electron variable */
 #endif
@@ -981,7 +1071,12 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
             /* hydro_du in code units: matches the value the rootfind absorbed. */
             const double nHcgs_local  = nH_phys;
             const double ratefact     = (nHcgs_local * nHcgs_local) / rho_phys;
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
+            const bool unsplit = cell[i].CoolingIsOperatorSplitThisTimestep == 0;
+            const double hydro_du_cgs = unsplit ? ratefact * cell[i].DtInternalEnergy * dt_phys / nHcgs_local : 0.;
+#else
             const double hydro_du_cgs = ratefact * cell[i].DtInternalEnergy * dt_phys / nHcgs_local;
+#endif
             const double hydro_du_code = hydro_du_cgs / UNIT_SPECEGY_IN_CGS;
             const double du_total_code = cell[i].InternalEnergy - u_old_code;
             const double du_rad_code   = du_total_code - hydro_du_code;
@@ -992,8 +1087,12 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
                + conduction (if bit 2 active); f_e=1 -> electrons absorb full du. */
             const double f_e_shock     = All.TwoTemp_ShockElectronFraction;
 #if (TWO_TEMPERATURE_PLASMA & 4) && defined(CONDUCTION)
-            const double cond_du_cgs   = ratefact * cell[i].DtInternalEnergy_FromConduction * dt_phys / nHcgs_local;
-            const double cond_du_code  = cond_du_cgs / UNIT_SPECEGY_IN_CGS;
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
+            const double cond_du_code = unsplit ? cell[i].DtInternalEnergy_FromConduction * dtime : 0.;
+#else
+            const double cond_du_cgs = ratefact * cell[i].DtInternalEnergy_FromConduction * dt_phys / nHcgs_local;
+            const double cond_du_code = cond_du_cgs / UNIT_SPECEGY_IN_CGS;
+#endif
             const double noncond_du_code = hydro_du_code - cond_du_code;
             double u_e_intermediate    = u_e_old_code + du_rad_code + f_e_shock * noncond_du_code + cond_du_code;
 #else
@@ -1032,6 +1131,9 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
 #endif // GALSF_FB_FIRE_RT_HIIHEATING
 #endif // !defined(GALSF_ISMDUSTCHEM_MODEL)
 
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
+        cell[i].CRShockCoolingPayment = shock_debit.energy;
+#endif
     } // closes if((dt>0)&&(cell[i].Mass>0)&&(pp[i].Type==0)) check
 }
 
@@ -1050,7 +1152,7 @@ static KOKKOS_FUNCTION double CoolingRateFromU_cached(double u, double rho, doub
  * Arguments are passed in code units, density is proper density.
  */
 COOLING_SOLVE_FUNCTION
-double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell)
+double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit)
 {
     double u, du; u=0; du=0;
     if(rho <= 0 || dt == 0) {return DMAX(u,All.MinEgySpec);}
@@ -1085,15 +1187,81 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
 #endif
 
 #ifdef CHIMES
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
+    if(gizmo_controlled_stop_local_reason()) {return u_old;}
+#endif
     chimes_update_gas_vars(target, pp, cell);
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
+    ChimesGasVars[target].hydro_timestep = (ChimesFloat) (dt * UNIT_TIME_IN_CGS);
+#endif
 
     /* Call CHIMES to evolve the chemistry and temperature over
      * the hydro timestep. */
-    chimes_network(&(ChimesGasVars[target]), &ChimesGlobalVars);
+    auto &gas = ChimesGasVars[target];
+    auto solved_specific_energy = [&]() {
+        const double mu = calculate_mean_molecular_weight(&gas, &ChimesGlobalVars);
+        const double u_cgs = (double) gas.temperature * BOLTZMANN_CGS / ((cell[target].gamma_eos_value() - 1.) * PROTONMASS_CGS * mu);
+        return u_cgs / UNIT_SPECEGY_IN_CGS;
+    };
+#if !defined(COOLING_OPERATOR_SPLIT) && defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
+    if(shock_debit.energy > 0.) {
+        const double density_cgs = rho * UNIT_DENSITY_IN_CGS;
+        const double rate_conversion = chimes_heating_rate_conversion(density_cgs);
+        const ChimesFloat uncharged_heating_rate = (ChimesFloat) (rate_conversion * shock_debit.heating_rate_before_debit);
+        const double energy_per_rate = (double) gas.hydro_timestep * cell[target].Mass / (density_cgs * UNIT_SPECEGY_IN_CGS);
+        ChimesFloat reduced_rate = (ChimesFloat) ((double) uncharged_heating_rate - shock_debit.energy / energy_per_rate);
+        double applied_debit = ((double) uncharged_heating_rate - reduced_rate) * energy_per_rate;
+        for(int rounding_step = 0; rounding_step < 3 && applied_debit > shock_debit.energy; rounding_step++) {
+            reduced_rate = std::nextafter(reduced_rate, uncharged_heating_rate);
+            applied_debit = ((double) uncharged_heating_rate - reduced_rate) * energy_per_rate;
+        }
+
+        bool complete = false;
+        if(gas.hydro_timestep > 0. && applied_debit > 0. && applied_debit <= shock_debit.energy) {
+            const ChimesFloat initial_temperature = gas.temperature;
+            ChimesFloat initial_abundances[CHIMES_TOTSIZE];
+            const int count = ChimesGlobalVars.totalNumberOfSpecies;
+            std::copy_n(gas.abundances, count, initial_abundances);
+            const int ordinary_floor_mode = gas.temp_floor_mode;
+            gas.constant_heating_rate = reduced_rate;
+            gas.temp_floor_mode = 0; /* continue the paid solve through contact with the temperature floor */
+            complete = chimes_network(&gas, &ChimesGlobalVars);
+            gas.temp_floor_mode = ordinary_floor_mode;
+            const bool stopped = gizmo_controlled_stop_local_reason();
+            complete = complete && !stopped && std::all_of(gas.abundances, gas.abundances + count,
+                [](ChimesFloat abundance) {return std::isfinite(abundance);});
+            if(complete) {
+                const double paid_u = solved_specific_energy();
+                complete = std::isfinite(paid_u) && gas.temperature > gas.TempFloor && paid_u > All.MinEgySpec;
+            }
+            if(complete) {
+                shock_debit.energy = applied_debit;
+                cell[target].DtInternalEnergy = shock_debit.heating_rate_before_debit -
+                    ((double) uncharged_heating_rate - reduced_rate) / rate_conversion;
+            } else {
+                gas.temperature = initial_temperature;
+                std::copy_n(initial_abundances, count, gas.abundances);
+                if(stopped) {return u_old;}
+            }
+        }
+        if(!complete) {
+            shock_debit.energy = 0.;
+            gas.constant_heating_rate = uncharged_heating_rate;
+            cell[target].DtInternalEnergy = shock_debit.heating_rate_before_debit;
+            chimes_network(&gas, &ChimesGlobalVars);
+        }
+    } else
+#endif
+    {
+        chimes_network(&gas, &ChimesGlobalVars);
+    }
+
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
+    if(gizmo_controlled_stop_local_reason()) {return u_old;}
+#endif
 
     // Compute updated internal energy
-    u = (double) ChimesGasVars[target].temperature * BOLTZMANN_CGS / ((cell[target].gamma_eos_value()-1) * PROTONMASS_CGS * calculate_mean_molecular_weight(&(ChimesGasVars[target]), &ChimesGlobalVars));
-    u /= UNIT_SPECEGY_IN_CGS;  // code units
+    u = solved_specific_energy();
 
 #ifdef CHIMES_TURB_DIFF_IONS 
     chimes_update_turbulent_abundances(target, 1, pp, cell); 
@@ -1112,6 +1280,12 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
     dt *= UNIT_TIME_IN_CGS;
     double nHcgs = HYDROGEN_MASSFRAC * rho / PROTONMASS_CGS;	/* hydrogen number dens in cgs units */
     ratefact = nHcgs * nHcgs / rho;
+#ifdef RT_INFRARED
+    const double Tdust_entry = cell[target].Dust_Temperature; /* the dust solve starts from the stored dust temperature and writes its answer back: each trial energy starts it from the start-of-step value, not from the previous trial's */
+#endif
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
+    do {
+#endif
     u = u_upper = u_lower =  u_old; /* initialize values */
 #ifdef TWO_TEMPERATURE_PLASMA
     /* 2-T plasma: the radiative cooling rate is physically a function of
@@ -1127,7 +1301,12 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
        since dT_e/du > 0 (same monotonicity as the single-T case). */
     const double u_e_old_cgs_2T = cell[target].u_e_cell * UNIT_SPECEGY_IN_CGS;
     const double n_e_phys_2T    = cell[target].n_e_cell;
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
+    const bool unsplit_2T      = cell[target].CoolingIsOperatorSplitThisTimestep == 0;
+    const double hydro_du_2T    = unsplit_2T ? ratefact * cell[target].DtInternalEnergy * dt / nHcgs : 0.;
+#else
     const double hydro_du_2T    = ratefact * cell[target].DtInternalEnergy * dt / nHcgs;
+#endif
     /* Fraction of hydro dissipation deposited into electrons. f_e=0 (default,
        collisionless-shock limit, ions absorb all dissipation) recovers pure
        (du - hydro_du) for u_e_trial; f_e=1 makes electrons absorb the same du as
@@ -1139,15 +1318,16 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
        is captured separately in the hydro pair loop and stored in
        cell.DtInternalEnergy_FromConduction. */
 #if (TWO_TEMPERATURE_PLASMA & 4) && defined(CONDUCTION)
-    const double cond_du_2T       = ratefact * cell[target].DtInternalEnergy_FromConduction * dt / nHcgs;
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
+    const double cond_du_2T       = unsplit_2T ? cell[target].DtInternalEnergy_FromConduction * (UNIT_SPECEGY_IN_CGS / UNIT_TIME_IN_CGS) * dt : 0.;
+#else
+    const double cond_du_2T = ratefact * cell[target].DtInternalEnergy_FromConduction * dt / nHcgs;
+#endif
     const double noncond_du_2T    = hydro_du_2T - cond_du_2T;
     const double hydro_du_to_e_2T = f_e_2T * noncond_du_2T + cond_du_2T;
 #else
     const double hydro_du_to_e_2T = f_e_2T * hydro_du_2T;
 #endif
-#endif
-#ifdef RT_INFRARED
-    const double Tdust_entry = cell[target].Dust_Temperature; /* the dust solve starts from the stored dust temperature and writes its answer back: each trial energy starts it from the start-of-step value, not from the previous trial's */
 #endif
     CoolingCRHeatCache cr_heat_cache = {0, 0.0, 0.0};
 #if (defined(COSMIC_RAY_FLUID) || defined(COSMIC_RAY_SUBGRID_LEBRON)) && (N_CR_PARTICLE_BINS > 2) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
@@ -1260,6 +1440,18 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
             u = DMAX(u_min,u);
         } else {u = u_min;}
     }
+
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
+    if(shock_debit.energy > 0. && u <= u_min) {
+        // Retry without payment before committing the floor-limited thermal state.
+        cell[target].DtInternalEnergy = shock_debit.heating_rate_before_debit;
+        shock_debit.energy = 0.;
+        *ne_eval = ne_guess;
+        continue;
+    }
+    break;
+    } while(true);
+#endif
 
     double specific_energy_codeunits_toreturn = u / UNIT_SPECEGY_IN_CGS;    /* in internal units */
     /* solve the chemical state once at the converged energy, outside the iteration: this is the key
@@ -3037,7 +3229,14 @@ void chimes_update_gas_vars(int target, struct particle_data *pp, struct gas_cel
   ChimesGasVars[target].divVel = (ChimesFloat) fabs(ChimesGasVars[target].divVel);
 
 #ifndef COOLING_OPERATOR_SPLIT
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
+  ChimesGasVars[target].constant_heating_rate = 0.0;
+  if(cell[target].CoolingIsOperatorSplitThisTimestep==0) {
+      ChimesGasVars[target].constant_heating_rate = (ChimesFloat) (chimes_heating_rate_conversion(rho_cgs) * cell[target].DtInternalEnergy);
+  }
+#else
   if(cell[target].CoolingIsOperatorSplitThisTimestep==0) {ChimesGasVars[target].constant_heating_rate = ChimesGasVars[target].nH_tot * ((ChimesFloat) cell[target].DtInternalEnergy);}
+#endif
 #else
   ChimesGasVars[target].constant_heating_rate = 0.0;
 #endif

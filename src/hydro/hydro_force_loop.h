@@ -654,7 +654,7 @@ struct HydroForceSpec
 #endif
 #ifdef COSMIC_RAY_FLUID
         MERGE_ADD(Face_DivVel_ForAdOps);
-#if defined(CRFLUID_INJECTION_AT_SHOCKS)
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)
         MERGE_ADD(DtCREgyNewInjectionFromShocks);
 #endif
         for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {

@@ -863,8 +863,15 @@ void init(void)
 #endif
 #ifdef COSMIC_RAY_FLUID
         if(RestartFlag == 0) {for(j=0;j<N_CR_PARTICLE_BINS;j++) {CellP[i].CosmicRayEnergy[j] = 0;}}
-#if defined(CRFLUID_INJECTION_AT_SHOCKS)
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)
         if(RestartFlag != 1) {CellP[i].DtCREgyNewInjectionFromShocks = 0;}
+#elif defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
+        /* Binary restarts preserve the cell struct. Snapshot/IC restarts have
+           no event-history block, so deliberately begin with no guard. */
+        if(RestartFlag != 1) {CellP[i].CRShock = {};}
+#if defined(COOLING) && !defined(COOLING_OPERATOR_SPLIT)
+        CellP[i].CRShockCoolingPayment = 0.;
+#endif
 #endif
 #if defined(SINK_CR_INJECTION_AT_TERMINATION)
         if(RestartFlag != 1) {CellP[i].Sink_CR_Energy_Available_For_Injection = 0;}

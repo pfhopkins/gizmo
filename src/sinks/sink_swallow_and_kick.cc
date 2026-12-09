@@ -1040,8 +1040,13 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
         get_wind_spawn_magnetic_field(j, mode, jy, jz, dpdir, d_r);
 #endif
 #ifdef COSMIC_RAY_FLUID
-#if defined(CRFLUID_INJECTION_AT_SHOCKS)
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)
         CellP[j].DtCREgyNewInjectionFromShocks=0;
+#elif defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
+        CellP[j].CRShock = {};
+#if defined(COOLING) && !defined(COOLING_OPERATOR_SPLIT)
+        CellP[j].CRShockCoolingPayment = 0.;
+#endif
 #endif
         int k_CRegy; for(k_CRegy=0;k_CRegy<N_CR_PARTICLE_BINS;k_CRegy++) /* initialize CR energy and other related terms to nil */
         {

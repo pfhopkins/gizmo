@@ -1039,8 +1039,12 @@ int split_particle_i(int i, int n_particles_split, double r_near)
         CellP[j].Injected_Sink_Energy = mass_of_new_particle * CellP[i].Injected_Sink_Energy; CellP[i].Injected_Sink_Energy -= CellP[j].Injected_Sink_Energy; /* pending energy (not specific): partition with the mass */
 #endif
 #ifdef COSMIC_RAY_FLUID
-#if defined(CRFLUID_INJECTION_AT_SHOCKS)
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)
         CellP[j].DtCREgyNewInjectionFromShocks = mass_of_new_particle * CellP[i].DtCREgyNewInjectionFromShocks; CellP[i].DtCREgyNewInjectionFromShocks -= CellP[j].DtCREgyNewInjectionFromShocks;
+#elif defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
+        CellP[j].CRShock = CellP[i].CRShock;
+        CellP[j].CRShock.remaining = mass_of_new_particle * CellP[i].CRShock.remaining;
+        CellP[i].CRShock.remaining -= CellP[j].CRShock.remaining;
 #endif
 #if defined(SINK_CR_INJECTION_AT_TERMINATION)
         CellP[j].Sink_CR_Energy_Available_For_Injection = mass_of_new_particle * CellP[i].Sink_CR_Energy_Available_For_Injection; CellP[i].Sink_CR_Energy_Available_For_Injection -= CellP[j].Sink_CR_Energy_Available_For_Injection;
@@ -1665,8 +1669,28 @@ int merge_particles_ij(int i, int j, double target_share)
     CellP[j].Injected_Sink_Energy += CellP[i].Injected_Sink_Energy; /* pending energy (not specific): the survivor keeps both */
 #endif
 #ifdef COSMIC_RAY_FLUID
-#if defined(CRFLUID_INJECTION_AT_SHOCKS)
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)
     CellP[j].DtCREgyNewInjectionFromShocks += CellP[i].DtCREgyNewInjectionFromShocks;
+#elif defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
+    {
+        auto &src = CellP[i].CRShock;
+        auto &dst = CellP[j].CRShock;
+        const double e_src = src.available(All.Ti_Current), e_dst = dst.available(All.Ti_Current);
+        dst.accepted_expiry = DMAX(src.accepted_expiry, dst.accepted_expiry);
+        if(e_src > 0. && e_dst > 0.) {
+            const double total = e_src + e_dst;
+            dst.speed = (e_src / total) * src.speed + (e_dst / total) * dst.speed;
+            dst.expiry = DMIN(src.expiry, dst.expiry);
+            dst.remaining = total;
+        } else if(e_src > 0.) {
+            dst.remaining = e_src;
+            dst.speed = src.speed;
+            dst.expiry = src.expiry;
+        } else if(!(e_dst > 0.)) {
+            dst.clear_balance();
+        }
+        src = {};
+    }
 #endif
 #if defined(SINK_CR_INJECTION_AT_TERMINATION)
     CellP[j].Sink_CR_Energy_Available_For_Injection += CellP[i].Sink_CR_Energy_Available_For_Injection;
