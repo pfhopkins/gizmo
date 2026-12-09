@@ -785,6 +785,20 @@ struct nlr_spec_writeback_writes_only_own_particle<Spec, std::void_t<decltype(Sp
 template <typename Spec>
 constexpr bool nlr_spec_writeback_writes_only_own_particle_v = nlr_spec_writeback_writes_only_own_particle<Spec>::value;
 
+/* Optional Spec::after_iter_host_parallel_safe: Spec::after_iter_device writes nothing but this active's
+ * own per-active scratch / radius / call_slot entry / particle i's own fields, never calls endrun() directly
+ * (reports stop conditions via c.stop_code), and performs no cross-active reads/writes.  When true (and
+ * Spec::after_iter_device is defined), the host-side iterative runner evaluates after_iter_device across
+ * OpenMP threads above the particle-loop threshold and compacts active_set deterministically in slot order.
+ * Absent means false: after_iter runs serially on the host. */
+template <typename Spec, typename = void>
+struct nlr_spec_after_iter_host_parallel_safe : std::false_type {};
+template <typename Spec>
+struct nlr_spec_after_iter_host_parallel_safe<Spec, std::void_t<decltype(Spec::after_iter_host_parallel_safe)>>
+    : std::integral_constant<bool, Spec::after_iter_host_parallel_safe> {};
+template <typename Spec>
+constexpr bool nlr_spec_after_iter_host_parallel_safe_v = nlr_spec_after_iter_host_parallel_safe<Spec>::value;
+
 /* RAII cleanup guard for the runner's DeviceContext. Construct one right
  * after Spec::populate_device_context returns; destruction at function exit
  * (any path) conditionally invokes Spec::cleanup_device_context if the Spec

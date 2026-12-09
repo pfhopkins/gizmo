@@ -352,9 +352,13 @@ KOKKOS_FUNCTION MyFloat get_FUV_G0(int target, MyFloat shieldfac, int mode, stru
 KOKKOS_FUNCTION double evaluate_Compton_heating_cooling_rate(int target, double T, double nHcgs, double n_elec, double shielding_factor_for_exgalbg, struct gas_cell_data *cell);
 KOKKOS_FUNCTION double get_background_radiation_temperature_for_emission_corrections(int target, struct gas_cell_data *cell);
 KOKKOS_FUNCTION void update_explicit_molecular_fraction(int i, double dtime_cgs, struct particle_data *pp, struct gas_cell_data *cell);
-KOKKOS_FUNCTION double molecfrac_rootfind_function(double fH2, double x00, double x01, double x_b_0, double x_c, double y_a, double G_LW_dt_unshielded);
+#ifdef COOL_MOLECFRAC_NONEQM
+static KOKKOS_INLINE_FUNCTION double molecfrac_rootfind_function(double fH2, double x00, double x01, double x_b_0, double x_c, double y_a, double G_LW_dt_unshielded);
+#endif
 KOKKOS_FUNCTION double GetCoolingRateWSpecies(double nHcgs, double logT, double *Z, int target);
-KOKKOS_FUNCTION double GetLambdaSpecies(long kspecies, long NCOOLTAB_LOCAL, long ki, long kip, long kj, double dki, double dkj, double tmin, double tdiff);
+#if !defined(CHIMES) && defined(COOL_METAL_LINES_BY_SPECIES)
+static KOKKOS_INLINE_FUNCTION double GetLambdaSpecies(long k_index, long index_x0y0, long index_x0y1, long index_x1y0, long index_x1y1, double dx, double dy, double dz, double mdz);
+#endif
 double chimes_convert_u_to_temp(double u, double rho, int target, struct particle_data *pp, struct gas_cell_data *cell);
 
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
@@ -2432,7 +2436,7 @@ double GetCoolingRateWSpecies(double nHcgs, double logT, double *Z, int target)
 }
 
 
-KOKKOS_FUNCTION
+static KOKKOS_INLINE_FUNCTION
 double GetLambdaSpecies(long k_index, long index_x0y0, long index_x0y1, long index_x1y0, long index_x1y1, double dx, double dy, double dz, double mdz)
 {
     long x0y0 = index_x0y0 + k_index;
@@ -2511,6 +2515,9 @@ void update_explicit_molecular_fraction(int i, double dtime_cgs, struct particle
 {
     if(dtime_cgs <= 0) {return;}
 #ifdef COOL_MOLECFRAC_NONEQM
+#if defined(GALSF_FB_FIRE_RT_HIIHEATING)
+    if(cell[i].DelayTimeHII > 0) {cell[i].MolecularMassFraction_perNeutralH=cell[i].MolecularMassFraction=0; return;} // force gas flagged as in HII regions to have zero molecular fraction
+#endif
     // first define a number of environmental variables that are fixed over this update step
     double fH2_initial = cell[i].MolecularMassFraction_perNeutralH; // initial molecular fraction per H atom, entering this subroutine, needed for update below
     double xn_e=1, nh0=0, nHe0=1, nHepp=0, nhp=0, nHep=0, temperature, mu_meanwt=1, rho=cell[i].Density*All.cf_a3inv, u0=cell[i].InternalEnergy;
@@ -2526,9 +2533,6 @@ void update_explicit_molecular_fraction(int i, double dtime_cgs, struct particle
 #if !defined(RADTRANSFER) || defined(RT_USE_GRAVTREE)
     urad_G0 = get_FUV_G0(i, 0, 0, pp, cell); /* no transported FUV band: the background as photoelectric heating takes it (Draine field, dust-attenuated along the column); H2 self-shielding is applied below */
 #endif
-#endif
-#if defined(GALSF_FB_FIRE_RT_HIIHEATING)
-    if(cell[i].DelayTimeHII > 0) {cell[i].MolecularMassFraction_perNeutralH=cell[i].MolecularMassFraction=0; return;} // force gas flagged as in HII regions to have zero molecular fraction
 #endif
     if(temperature > 3.e5) {cell[i].MolecularMassFraction_perNeutralH=cell[i].MolecularMassFraction=0; return;} else {T=temperature;} // approximations below not designed for high temperatures, should simply give null
     xH0 = DMIN(DMAX(nh0, 0.),1.); // get neutral fraction [given by call to this program]
@@ -2706,7 +2710,8 @@ void update_explicit_molecular_fraction(int i, double dtime_cgs, struct particle
 #endif
 }
 
-KOKKOS_FUNCTION double molecfrac_rootfind_function(double fH2, double x00, double x01, double x_b_0, double x_c, double y_a, double G_LW_dt_unshielded){
+#ifdef COOL_MOLECFRAC_NONEQM
+static KOKKOS_INLINE_FUNCTION double molecfrac_rootfind_function(double fH2, double x00, double x01, double x_b_0, double x_c, double y_a, double G_LW_dt_unshielded){
     const double x_exp_fac=0.00085, w0 = 0.035, EXPmax=90.;
     double x_ss_1=1.+fH2*x01,
 	x_ss_sqrt=sqrt(1.+fH2*x00),
@@ -2715,6 +2720,7 @@ KOKKOS_FUNCTION double molecfrac_rootfind_function(double fH2, double x00, doubl
 	y_b=x_b/(x_c + MIN_REAL_NUMBER); // calculate all the terms we need to solve for the zeros of this function
     return 1 + y_a*fH2*fH2 - y_b*fH2; // value of the function we are trying to zero, with the updated value of fH2
 }
+#endif
 
 
 

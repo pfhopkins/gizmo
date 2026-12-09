@@ -3,7 +3,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <new>
 #include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include "../declarations/allvars.h"
 #include "../declarations/lifecycle_counters.h"
 #include "../core/proto.h"
@@ -48,39 +52,170 @@ void reconstruct_timebins(void)
 #endif
     }
     
-    for(i = 0; i < NumPart; i++)
+    /* Build per-timebin doubly linked lists + counts + aggregate sums.
+     * Above the particle-loop threshold, partition [0, NumPart) into contiguous
+     * per-thread slices, build exact local sub-lists in parallel, and splice them
+     * in ascending thread order so First/Last/Prev/NextInTimeBin and counts are
+     * bit-identical to the serial pass (floating-point aggregate sums are
+     * deterministic for a fixed thread count and may differ from serial
+     * evaluation by ordinary floating-point roundoff). */
+    bool ran_parallel = false;
+#ifdef _OPENMP
+    if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) NumPart))
     {
-        bin = P[i].TimeBin;
-        
-        if(TimeBinCount[bin] > 0)
+        const int max_nt = omp_get_max_threads();
+        if(max_nt > 1)
         {
-            PrevInTimeBin[i] = LastInTimeBin[bin];
-            NextInTimeBin[i] = -1;
-            NextInTimeBin[LastInTimeBin[bin]] = i;
-            LastInTimeBin[bin] = i;
-        }
-        else
-        {
-            FirstInTimeBin[bin] = LastInTimeBin[bin] = i;
-            PrevInTimeBin[i] = NextInTimeBin[i] = -1;
-        }
-        TimeBinCount[bin]++;
-        if(P[i].Type == 0)
-            TimeBinCountGas[bin]++;
-        
+            const size_t nslots = (size_t) max_nt * (size_t) TIMEBINS;
+            try
+            {
+                std::vector<int> t_first(nslots, -1);
+                std::vector<int> t_last(nslots, -1);
+                std::vector<int> t_cnt(nslots, 0);
+                std::vector<int> t_cnt_gas(nslots, 0);
 #ifdef GALSF
-        if(P[i].Type == 0)
-            TimeBinSfr[bin] += CellP[i].Sfr;
+                std::vector<double> t_sfr(nslots, 0.0);
 #endif
 #ifdef SINK_PARTICLES
-        if(P[i].Type == 5)
-        {
-            TimeBin_Sink_mass[bin] += P[i].Sink_Mass;
-            TimeBin_Sink_dynamicalmass[bin] += P[i].Mass;
-            TimeBin_Sink_Mdot[bin] += P[i].Sink_Mdot;
-            TimeBin_Sink_Medd[bin] += P[i].Sink_Mdot / P[i].Sink_Mass;
-        }
+                std::vector<double> t_smass(nslots, 0.0);
+                std::vector<double> t_sdyn(nslots, 0.0);
+                std::vector<double> t_smdot(nslots, 0.0);
+                std::vector<double> t_smedd(nslots, 0.0);
 #endif
+                int actual_nt = 1;
+#pragma omp parallel num_threads(max_nt)
+                {
+                    const int tid = omp_get_thread_num();
+                    const int nt  = omp_get_num_threads();
+                    if(tid == 0) {actual_nt = nt;}
+                    const int lo = (int) (((long long) NumPart * tid) / nt);
+                    const int hi = (int) (((long long) NumPart * (tid + 1)) / nt);
+                    const size_t base = (size_t) tid * (size_t) TIMEBINS;
+                    int *my_first   = t_first.data() + base;
+                    int *my_last    = t_last.data() + base;
+                    int *my_cnt     = t_cnt.data() + base;
+                    int *my_cnt_gas = t_cnt_gas.data() + base;
+#ifdef GALSF
+                    double *my_sfr  = t_sfr.data() + base;
+#endif
+#ifdef SINK_PARTICLES
+                    double *my_smass = t_smass.data() + base;
+                    double *my_sdyn  = t_sdyn.data() + base;
+                    double *my_smdot = t_smdot.data() + base;
+                    double *my_smedd = t_smedd.data() + base;
+#endif
+                    for(int idx = lo; idx < hi; idx++)
+                    {
+                        const int b = P[idx].TimeBin;
+                        if(my_cnt[b] > 0)
+                        {
+                            PrevInTimeBin[idx] = my_last[b];
+                            NextInTimeBin[idx] = -1;
+                            NextInTimeBin[my_last[b]] = idx;
+                            my_last[b] = idx;
+                        }
+                        else
+                        {
+                            my_first[b] = my_last[b] = idx;
+                            PrevInTimeBin[idx] = NextInTimeBin[idx] = -1;
+                        }
+                        my_cnt[b]++;
+                        if(P[idx].Type == 0)
+                        {
+                            my_cnt_gas[b]++;
+#ifdef GALSF
+                            my_sfr[b] += CellP[idx].Sfr;
+#endif
+                        }
+#ifdef SINK_PARTICLES
+                        if(P[idx].Type == 5)
+                        {
+                            my_smass[b] += P[idx].Sink_Mass;
+                            my_sdyn[b]  += P[idx].Mass;
+                            my_smdot[b] += P[idx].Sink_Mdot;
+                            if(P[idx].Sink_Mass > 0) {my_smedd[b] += P[idx].Sink_Mdot / P[idx].Sink_Mass;}
+                        }
+#endif
+                    }
+                }
+                for(bin = 0; bin < TIMEBINS; bin++)
+                {
+                    for(int t = 0; t < actual_nt; t++)
+                    {
+                        const size_t off = (size_t) t * (size_t) TIMEBINS + (size_t) bin;
+                        const int tc = t_cnt[off];
+                        if(tc == 0) {continue;}
+                        const int tf = t_first[off];
+                        const int tl = t_last[off];
+                        if(TimeBinCount[bin] > 0)
+                        {
+                            PrevInTimeBin[tf] = LastInTimeBin[bin];
+                            NextInTimeBin[LastInTimeBin[bin]] = tf;
+                            LastInTimeBin[bin] = tl;
+                        }
+                        else
+                        {
+                            FirstInTimeBin[bin] = tf;
+                            LastInTimeBin[bin] = tl;
+                        }
+                        TimeBinCount[bin] += tc;
+                        TimeBinCountGas[bin] += t_cnt_gas[off];
+#ifdef GALSF
+                        TimeBinSfr[bin] += t_sfr[off];
+#endif
+#ifdef SINK_PARTICLES
+                        TimeBin_Sink_mass[bin] += t_smass[off];
+                        TimeBin_Sink_dynamicalmass[bin] += t_sdyn[off];
+                        TimeBin_Sink_Mdot[bin] += t_smdot[off];
+                        TimeBin_Sink_Medd[bin] += t_smedd[off];
+#endif
+                    }
+                }
+                ran_parallel = true;
+            }
+            catch(const std::bad_alloc&)
+            {
+                /* Fall back to the serial loop below. */
+            }
+        }
+    }
+#endif
+    if(!ran_parallel)
+    {
+        for(i = 0; i < NumPart; i++)
+        {
+            bin = P[i].TimeBin;
+
+            if(TimeBinCount[bin] > 0)
+            {
+                PrevInTimeBin[i] = LastInTimeBin[bin];
+                NextInTimeBin[i] = -1;
+                NextInTimeBin[LastInTimeBin[bin]] = i;
+                LastInTimeBin[bin] = i;
+            }
+            else
+            {
+                FirstInTimeBin[bin] = LastInTimeBin[bin] = i;
+                PrevInTimeBin[i] = NextInTimeBin[i] = -1;
+            }
+            TimeBinCount[bin]++;
+            if(P[i].Type == 0)
+                TimeBinCountGas[bin]++;
+
+#ifdef GALSF
+            if(P[i].Type == 0)
+                TimeBinSfr[bin] += CellP[i].Sfr;
+#endif
+#ifdef SINK_PARTICLES
+            if(P[i].Type == 5)
+            {
+                TimeBin_Sink_mass[bin] += P[i].Sink_Mass;
+                TimeBin_Sink_dynamicalmass[bin] += P[i].Mass;
+                TimeBin_Sink_Mdot[bin] += P[i].Sink_Mdot;
+                if(P[i].Sink_Mass > 0) {TimeBin_Sink_Medd[bin] += P[i].Sink_Mdot / P[i].Sink_Mass;}
+            }
+#endif
+        }
     }
     
     make_list_of_active_particles();

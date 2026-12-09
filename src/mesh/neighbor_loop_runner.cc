@@ -8297,47 +8297,119 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
         for (int sg = 0; sg < args.num_subgroups; sg++) {
             int n_compacted   = drv.active_set_size[sg];
             int write_idx     = 0;
-            for (int k = 0; k < n_compacted; k++) {
-                int  slot = drv.active_set_uvm[sg][k];
-                int  i    = args.subgroups[sg].active_indices[slot];
-                AfterIterContext<Spec> ctx{
-                    args, sg, slot, drv.call_slot_base[sg] + slot, i, drv.iter_index,
-                    /* h_search_current */ drv.radii_uvm[sg][slot],
-                    /* scalars (ref to driver-owned) */ drv.cs,
-                    /* scratch (mutable ref) */          drv.scratch_uvm[sg][slot],
-                    /* device context (driver-owned) */  drv.ctx
-                };
-                IterResult r = Spec::after_iter(ctx, drv.accum_uvm[sg][slot]);
-                switch (r.status) {
-                    case IterStatus::Converged:
-                        /* Drop slot from compacted active_set; its accum_uvm
-                         * stays so apply_active_writeback can read it post-loop. */
-                        break;
-                    case IterStatus::NeedsMore:
-                        drv.active_set_uvm[sg][write_idx++] = slot;
-                        break;
-                    case IterStatus::AdjustRadius:
-                        drv.radii_uvm[sg][slot] = r.new_h_search;
-                        drv.active_set_uvm[sg][write_idx++] = slot;
-                        break;
-                    default:
-                        /* Unknown enum = Spec bug. Soft bad-stop + drop the
-                         * slot as converged (do not re-queue): the run still
-                         * stops at the next poll, but stays lockstep with
-                         * peers through this iteration's collectives. The
-                         * stderr above surfaces the bug — not masked. */
-                        if (ThisTask == 0) {
-                            fprintf(stderr,
-                                "[run_neighbor_loop_iterative<%s>] FATAL: Spec::after_iter "
-                                "returned unknown IterStatus=%d at iter=%d sg=%d slot=%d "
-                                "(particle index i=%d). Valid values: 0=Converged, "
-                                "1=NeedsMore, 2=AdjustRadius.\n",
-                                Spec::loop_name, (int)r.status,
-                                drv.iter_index, sg, slot, i);
-                            fflush(stderr);
+            bool ran_parallel_after = false;
+            if constexpr (nlr_spec_after_iter_host_parallel_safe_v<Spec> && nlr_spec_has_after_iter_device<Spec>::value) {
+                if (gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_compacted)) {
+                    std::vector<unsigned char> keep;
+                    bool alloc_ok = false;
+                    try {
+                        keep.assign((size_t) n_compacted, 0);
+                        alloc_ok = true;
+                    } catch (const std::bad_alloc&) {
+                        keep.clear();
+                    }
+                    if (alloc_ok) {
+                        int par_stop_code = 0;
+                        int first_bad_k   = n_compacted;
+                        const int this_task = ThisTask;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(max:par_stop_code) reduction(min:first_bad_k)
+#endif
+                        for (int k = 0; k < n_compacted; k++) {
+                            const int slot = drv.active_set_uvm[sg][k];
+                            const int i    = args.subgroups[sg].active_indices[slot];
+                            int local_code = 0;
+                            const NlrDeviceIterContext<Spec> c{
+                                drv.args.P, drv.args.CellP, sg, drv.call_slot_base[sg] + slot, i, drv.iter_index,
+                                drv.radii_uvm[sg][slot], drv.cs, drv.scratch_uvm[sg][slot], drv.ctx,
+                                this_task, local_code
+                            };
+                            const IterResult r = Spec::after_iter_device(c, drv.accum_uvm[sg][slot]);
+                            if (local_code > par_stop_code) par_stop_code = local_code;
+                            switch (r.status) {
+                                case IterStatus::Converged:
+                                    break;
+                                case IterStatus::NeedsMore:
+                                    keep[(size_t) k] = 1;
+                                    break;
+                                case IterStatus::AdjustRadius:
+                                    drv.radii_uvm[sg][slot] = r.new_h_search;
+                                    keep[(size_t) k] = 1;
+                                    break;
+                                default:
+                                    if (k < first_bad_k) first_bad_k = k;
+                                    break;
+                            }
                         }
-                        endrun(81206);
-                        break;
+                        if (first_bad_k < n_compacted) {
+                            const int slot = drv.active_set_uvm[sg][first_bad_k];
+                            const int i    = args.subgroups[sg].active_indices[slot];
+                            if (ThisTask == 0) {
+                                fprintf(stderr,
+                                    "[run_neighbor_loop_iterative<%s>] FATAL: Spec::after_iter_device "
+                                    "returned unknown IterStatus at iter=%d sg=%d slot=%d "
+                                    "(particle index i=%d). Valid values: 0=Converged, "
+                                    "1=NeedsMore, 2=AdjustRadius.\n",
+                                    Spec::loop_name, drv.iter_index, sg, slot, i);
+                                fflush(stderr);
+                            }
+                            endrun(81206);
+                        }
+                        if (par_stop_code > 0) {
+                            endrun(par_stop_code);
+                        }
+                        for (int k = 0; k < n_compacted; k++) {
+                            if (keep[(size_t) k]) {
+                                drv.active_set_uvm[sg][write_idx++] = drv.active_set_uvm[sg][k];
+                            }
+                        }
+                        ran_parallel_after = true;
+                    }
+                }
+            }
+            if (!ran_parallel_after) {
+                for (int k = 0; k < n_compacted; k++) {
+                    int  slot = drv.active_set_uvm[sg][k];
+                    int  i    = args.subgroups[sg].active_indices[slot];
+                    AfterIterContext<Spec> ctx{
+                        args, sg, slot, drv.call_slot_base[sg] + slot, i, drv.iter_index,
+                        /* h_search_current */ drv.radii_uvm[sg][slot],
+                        /* scalars (ref to driver-owned) */ drv.cs,
+                        /* scratch (mutable ref) */          drv.scratch_uvm[sg][slot],
+                        /* device context (driver-owned) */  drv.ctx
+                    };
+                    IterResult r = Spec::after_iter(ctx, drv.accum_uvm[sg][slot]);
+                    switch (r.status) {
+                        case IterStatus::Converged:
+                            /* Drop slot from compacted active_set; its accum_uvm
+                             * stays so apply_active_writeback can read it post-loop. */
+                            break;
+                        case IterStatus::NeedsMore:
+                            drv.active_set_uvm[sg][write_idx++] = slot;
+                            break;
+                        case IterStatus::AdjustRadius:
+                            drv.radii_uvm[sg][slot] = r.new_h_search;
+                            drv.active_set_uvm[sg][write_idx++] = slot;
+                            break;
+                        default:
+                            /* Unknown enum = Spec bug. Soft bad-stop + drop the
+                             * slot as converged (do not re-queue): the run still
+                             * stops at the next poll, but stays lockstep with
+                             * peers through this iteration's collectives. The
+                             * stderr above surfaces the bug — not masked. */
+                            if (ThisTask == 0) {
+                                fprintf(stderr,
+                                    "[run_neighbor_loop_iterative<%s>] FATAL: Spec::after_iter "
+                                    "returned unknown IterStatus=%d at iter=%d sg=%d slot=%d "
+                                    "(particle index i=%d). Valid values: 0=Converged, "
+                                    "1=NeedsMore, 2=AdjustRadius.\n",
+                                    Spec::loop_name, (int)r.status,
+                                    drv.iter_index, sg, slot, i);
+                                fflush(stderr);
+                            }
+                            endrun(81206);
+                            break;
+                    }
                 }
             }
             drv.active_set_size[sg]     = write_idx;
@@ -8472,20 +8544,43 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
         neighbor_loop_args sub = drv.args;
         sub.active_list = sgr.active_indices;
         sub.num_active  = n_total;
-        for (int slot = 0; slot < n_total; slot++) {
-            if (!device_written.empty() && device_written[(size_t) (drv.call_slot_base[sg] + slot)] == 2) continue;   /* written at the device iteration's end */
-            int i = sgr.active_indices[slot];
-            /* If Spec opts into the iterative-variant hook, route the
-             * converged radius + IterScratch through it. Specs that don't
-             * declare the iterative hook fall through to the original. */
-            if constexpr (nlr_spec_has_apply_active_writeback_iterative_v<Spec>) {
-                Spec::apply_active_writeback_iterative(
-                    sub, slot, i,
-                    drv.accum_uvm[sg][slot],
-                    drv.radii_uvm[sg][slot],
-                    drv.scratch_uvm[sg][slot]);
-            } else {
-                Spec::apply_active_writeback(sub, slot, i, drv.accum_uvm[sg][slot]);
+        if constexpr (nlr_spec_writeback_writes_only_own_particle_v<Spec>) {
+#ifdef _OPENMP
+            const bool par_wb = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_total);
+#pragma omp parallel for schedule(static) if(par_wb)
+#endif
+            for (int slot = 0; slot < n_total; slot++) {
+                if (!device_written.empty() && device_written[(size_t) (drv.call_slot_base[sg] + slot)] == 2) continue;   /* written at the device iteration's end */
+                int i = sgr.active_indices[slot];
+                /* If Spec opts into the iterative-variant hook, route the
+                 * converged radius + IterScratch through it. Specs that don't
+                 * declare the iterative hook fall through to the original. */
+                if constexpr (nlr_spec_has_apply_active_writeback_iterative_v<Spec>) {
+                    Spec::apply_active_writeback_iterative(
+                        sub, slot, i,
+                        drv.accum_uvm[sg][slot],
+                        drv.radii_uvm[sg][slot],
+                        drv.scratch_uvm[sg][slot]);
+                } else {
+                    Spec::apply_active_writeback(sub, slot, i, drv.accum_uvm[sg][slot]);
+                }
+            }
+        } else {
+            for (int slot = 0; slot < n_total; slot++) {
+                if (!device_written.empty() && device_written[(size_t) (drv.call_slot_base[sg] + slot)] == 2) continue;   /* written at the device iteration's end */
+                int i = sgr.active_indices[slot];
+                /* If Spec opts into the iterative-variant hook, route the
+                 * converged radius + IterScratch through it. Specs that don't
+                 * declare the iterative hook fall through to the original. */
+                if constexpr (nlr_spec_has_apply_active_writeback_iterative_v<Spec>) {
+                    Spec::apply_active_writeback_iterative(
+                        sub, slot, i,
+                        drv.accum_uvm[sg][slot],
+                        drv.radii_uvm[sg][slot],
+                        drv.scratch_uvm[sg][slot]);
+                } else {
+                    Spec::apply_active_writeback(sub, slot, i, drv.accum_uvm[sg][slot]);
+                }
             }
         }
     }

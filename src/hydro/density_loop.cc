@@ -160,7 +160,7 @@ std::vector<int> density_build_active_list(void)
     const long n_act = (long) ActiveParticleList.size();
     std::vector<int> active_list_concat;
     if(!gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_act)) {
-        active_list_concat.reserve(NumPart);
+        active_list_concat.reserve((size_t) n_act);
         for (int i : ActiveParticleList) {
             if (density_isactive(i)) active_list_concat.push_back(i);
         }
@@ -308,8 +308,9 @@ void density_finalize_post_runner(const std::vector<int>& active_list_concat,
 
     /* Per-active-particle finalize, on all threads (dynamic schedule; chunk from gizmo_omp_particle_chunk). */
 #ifdef _OPENMP
+    const bool par_finalize = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) N);
     const int finalize_chunk = gizmo_omp_particle_chunk((long long) N);
-    #pragma omp parallel for schedule(dynamic, finalize_chunk)
+    #pragma omp parallel for schedule(dynamic, finalize_chunk) if(par_finalize)
 #endif
     for (int slot = 0; slot < N; ++slot) {
         const int i = active_list_concat[slot];

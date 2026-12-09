@@ -4,6 +4,7 @@
 #include <string.h>
 #include <math.h>
 #include <algorithm>
+#include <new>
 #include <vector>
 #include <set>
 
@@ -258,6 +259,18 @@ static double domain_assigned_objective = -1;      /*!< largest share of a balan
 static double domain_leaf_share_after_full = -1;   /*!< largest share of a balanced quantity in one refinable top leaf, after the last full decomposition */
 static double domain_largest_refinable_leaf_share(void);
 static void domain_light_free_work_arrays(void);
+
+/* Per-particle top-tree leaf cache populated once during domain_sumCost() and
+ * reused by the mover-flagging loop and first-round domain_countToGo() to avoid
+ * walking the top-tree three times per particle on every decomposition.
+ * Invalidated on domain_exchange() entry and released at decomposition exit. */
+static std::vector<int> g_domain_part_leaf;
+static int g_domain_part_leaf_valid = 0;
+static inline void domain_part_leaf_release(void)
+{
+    g_domain_part_leaf_valid = 0;
+    std::vector<int>().swap(g_domain_part_leaf);
+}
 static int domain_light_keep_owners(int multipledomains, const int *prev_start, const int *prev_end, const int *prev_owner);
 /* Share of a rank's particle (and gas-cell) capacity a domain assignment may fill, leaving room for what arrives before the next one. */
 static const double DOMAIN_MEMORY_SAFETY_FRACTION = 0.9;
@@ -765,6 +778,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
       report_memory_usage(&HighMark_domain, "DOMAIN");
 
       ret = domain_decompose();
+      domain_part_leaf_release();
         
       /* copy what we need for the topnodes */
       for(i = 0; i < NTopnodes; i++)
@@ -1123,12 +1137,16 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     }
 
     /* flag particles that need to move */
+    {
+        const int *cached_leaf = (g_domain_part_leaf_valid && (int) g_domain_part_leaf.size() == NumPart) ? g_domain_part_leaf.data() : nullptr;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, NumPart))
 #endif
-    for(int k = 0; k < NumPart; k++)
-    {
-        if(DomainTask[domain_toptree_leaf(Key[k], topNodes)] != ThisTask) {P[k].Type |= 32;}
+        for(int k = 0; k < NumPart; k++)
+        {
+            const int leaf = (cached_leaf && cached_leaf[k] >= 0) ? cached_leaf[k] : domain_toptree_leaf(Key[k], topNodes);
+            if(DomainTask[leaf] != ThisTask) {P[k].Type |= 32;}
+        }
     }
 
     /* exchange particles */
@@ -1364,6 +1382,7 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
 /* Free what a lightweight repartition allocated for its split and assignment, in LIFO order. */
 static void domain_light_free_work_arrays(void)
 {
+    domain_part_leaf_release();
     myfree(list_workgas); myfree(list_work); myfree(list_loadgas); myfree(list_load);
     myfree(list_MaxPartGas); myfree(list_MaxPart);
     myfree(list_N_gas); myfree(list_NumPart);
@@ -1810,7 +1829,7 @@ void domain_update_adaptive_weights(void)
  */
 int domain_decompose(void)
 {
-    int i, no, status;
+    int i, status;
     long long sumtogo, sumload, sumloadgas;
     int maxload, maxloadgas, multipledomains = All.DomainSegmentsPerRank;
     double sumwork, maxwork, sumworkgas, maxworkgas;
@@ -1947,16 +1966,20 @@ int domain_decompose(void)
     MPI_Bcast(&All.DomainFacWorkGas, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
 
     /* flag the particles that need to be exported */
-
-    for(i = 0; i < NumPart; i++)
     {
-#ifdef SUBFIND
-      if(GrNr >= 0 && P[i].GrNr != GrNr) {continue;}
+        const int *cached_leaf = (g_domain_part_leaf_valid && (int) g_domain_part_leaf.size() == NumPart) ? g_domain_part_leaf.data() : nullptr;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, NumPart))
 #endif
-
-      no = domain_toptree_leaf(Key[i], topNodes);
-      int task = DomainTask[no];
-      if(task != ThisTask) {P[i].Type |= 32;}
+        for(int k = 0; k < NumPart; k++)
+        {
+#ifdef SUBFIND
+          if(GrNr >= 0 && P[k].GrNr != GrNr) {continue;}
+#endif
+          const int leaf = (cached_leaf && cached_leaf[k] >= 0) ? cached_leaf[k] : domain_toptree_leaf(Key[k], topNodes);
+          const int task = DomainTask[leaf];
+          if(task != ThisTask) {P[k].Type |= 32;}
+        }
     }
 
     int iter = 0, ret;
@@ -2089,6 +2112,7 @@ static int g_domain_export_valid = 0;
 
 void domain_exchange(void)
 {
+  g_domain_part_leaf_valid = 0; /* exchange rearranges P[]/Key[]/NumPart; multi-round countToGo must re-walk topNodes */
   if(ghost_require_no_live_pool_for_layout_change("domain_exchange")) {return;}
   long count_togo = 0, count_togo_gas = 0, count_get = 0, count_get_gas = 0;
   long *count, *count_gas, *offset, *offset_gas;
@@ -3188,6 +3212,7 @@ int domain_countToGo(size_t nlimit)
      * domain_exchange() consumes this exact list in O(N_movers). */
     g_domain_export_list.clear();
     {
+        const int *cached_leaf = (g_domain_part_leaf_valid && (int) g_domain_part_leaf.size() == NumPart) ? g_domain_part_leaf.data() : nullptr;
         int nthreads = 1;
 #ifdef _OPENMP
         if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) NumPart)) {nthreads = omp_get_max_threads();}
@@ -3211,7 +3236,7 @@ int domain_countToGo(size_t nlimit)
 #endif
                 if(P[k].Type & 32)
                 {
-                    const int leaf = domain_toptree_leaf(Key[k], topNodes);
+                    const int leaf = (cached_leaf && cached_leaf[k] >= 0) ? cached_leaf[k] : domain_toptree_leaf(Key[k], topNodes);
                     const int dest = DomainTask[leaf];
                     if(dest != ThisTask) {out.push_back({k, dest});}
                 }
@@ -4020,6 +4045,19 @@ void domain_sumCost(void)
       if(P[n].Type == 0) {wkg[no] += particle_hydro_cost[n]; cntg[no] += 1;} }
 #endif
 
+  g_domain_part_leaf_valid = 0;
+  bool fill_leaf_cache = false;
+  try
+  {
+      g_domain_part_leaf.assign((size_t) NumPart, -1);
+      fill_leaf_cache = true;
+  }
+  catch(const std::bad_alloc&)
+  {
+      std::vector<int>().swap(g_domain_part_leaf);
+  }
+  int *leaf_cache_ptr = fill_leaf_cache ? g_domain_part_leaf.data() : nullptr;
+
 #ifdef _OPENMP
   {
     const int max_nt = omp_get_max_threads();
@@ -4056,6 +4094,7 @@ void domain_sumCost(void)
           if(GrNr >= 0 && P[pn].GrNr != GrNr) {continue;}
 #endif
           int leaf = domain_toptree_leaf(Key[pn], topNodes); /* loop-local, so each thread has its own */
+          if(leaf_cache_ptr) {leaf_cache_ptr[pn] = leaf;}
           DOMAIN_SUMCOST_PARTICLE_BODY(pn, leaf, my_domainWork, my_domainWorkGas, my_domainCount, my_domainCountGas)
         }
 
@@ -4100,12 +4139,13 @@ void domain_sumCost(void)
     }
   }
 #else
-  for(n = 0; n < NumPart; n++)
+  for(int n = 0; n < NumPart; n++)
     {
 #ifdef SUBFIND
       if(GrNr >= 0 && P[n].GrNr != GrNr) {continue;}
 #endif
       int leaf = domain_toptree_leaf(Key[n], topNodes);
+      if(leaf_cache_ptr) {leaf_cache_ptr[n] = leaf;}
 #if (DOMAIN_TIMEBINS == 1)
       /* In the serial path, my_binGravCost/my_binHydroCost are just the global arrays */
       float *my_binGravCost = domainBinGravCost;
@@ -4114,6 +4154,7 @@ void domain_sumCost(void)
       DOMAIN_SUMCOST_PARTICLE_BODY(n, leaf, local_domainWork, local_domainWorkGas, local_domainCount, local_domainCountGas)
     }
 #endif
+  if(fill_leaf_cache) {g_domain_part_leaf_valid = 1;}
 #undef DOMAIN_SUMCOST_PARTICLE_BODY
 
 #if defined(DOMAIN_TIMEBINS) && (DOMAIN_TIMEBINS == 1)
