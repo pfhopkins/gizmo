@@ -98,6 +98,7 @@ GHOST_WRITEBACK_BUNDLE_END(hydro_force)
  * (released before Kokkos::finalize() via hydro_force_device_ctx_pool_release()). */
 static int *g_hf_tb_uvm = nullptr;
 static int *g_hf_nw_uvm = nullptr;
+static int  g_hf_last_call_had_wakeup = 1;   /* conservative default; cleared by cleanup_device_context when *need_wakeup_uvm==0 */
 
 void hydro_force_device_ctx_pool_release(void)
 {
@@ -185,7 +186,12 @@ void HydroForceSpec::cleanup_device_context(const neighbor_loop_args& /*args*/,
     }
 #endif
     if(ctx.need_wakeup_uvm) {
-        if(*ctx.need_wakeup_uvm) { NeedToWakeupParticles_local = 1; }
+        if(*ctx.need_wakeup_uvm) {
+            NeedToWakeupParticles_local = 1;
+            g_hf_last_call_had_wakeup = 1;
+        } else if(!ctx.populate_failed) {
+            g_hf_last_call_had_wakeup = 0;
+        }
         if(ctx.host_only) { delete[] ctx.need_wakeup_uvm; }
         else if(ctx.need_wakeup_uvm != g_hf_nw_uvm) { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.need_wakeup_uvm); }
         ctx.need_wakeup_uvm = nullptr;
@@ -214,9 +220,12 @@ void HydroForceSpec::cleanup_device_context(const neighbor_loop_args& /*args*/,
 
 /* ghost_write_detector_begin/end: runner default (loop_name = "hydro_force"). */
 
-void HydroForceSpec::ghost_writeback_begin(const neighbor_loop_args& /*args*/,
+void HydroForceSpec::ghost_writeback_begin(const neighbor_loop_args& args,
                                             const NeighborLoopPlan& /*plan*/)
 {
+    /* Conservative default for this call: zero-active ranks cannot wake any ghost,
+     * while active ranks stay at 1 until cleanup_device_context confirms *need_wakeup_uvm==0. */
+    g_hf_last_call_had_wakeup = (args.num_active > 0) ? 1 : 0;
     int num_ghosts = ghost_get_num_ghosts();
     int num_local  = ghost_get_num_local();
     if(num_ghosts > 0) {
@@ -239,7 +248,13 @@ void HydroForceSpec::ghost_writeback_begin(const neighbor_loop_args& /*args*/,
 void HydroForceSpec::ghost_writeback_end(const neighbor_loop_args& /*args*/,
                                           const NeighborLoopPlan& /*plan*/)
 {
-    ghost_writeback_end_bundle(hydro_force_ghost_writeback_bundle_ptr());
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+    /* MFV bundle also carries CellP[j].dMass, which can be non-zero without any wakeup. */
+    const int skip_local_scan = 0;
+#else
+    const int skip_local_scan = (g_hf_last_call_had_wakeup == 0) ? 1 : 0;
+#endif
+    ghost_writeback_end_bundle_ex(hydro_force_ghost_writeback_bundle_ptr(), skip_local_scan);
 }
 
 /* ============================================================================

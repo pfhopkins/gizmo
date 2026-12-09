@@ -1291,6 +1291,20 @@ static void gx_walk_export_discover(
     if(!ok_all) { if(res) res->status = GX_WALK_EXPORT_UNAVAILABLE; return; }
     if(search_mode != NGB_SEARCH_ONEWAY) {source_reach_map_build_if_due();}   /* collective; rank-uniform condition */
     const double gate_t0 = MPI_Wtime();   /* this discovery's own time, from the common start the vote above gives */
+    /* Cold-call probe: with no map yet and one buildable now, bound BOTH the sender walk
+     * (before payload alloc/Alltoallv) and the receiver walk by the map's estimated cost.
+     * Any rank exceeding probe_budget stops its walk and votes through the collective gate
+     * below so every rank builds the map and retries once with allow_cold_probe=0. */
+    const double probe_budget = (allow_cold_probe && search_mode != NGB_SEARCH_ONEWAY) ? source_reach_map_cold_budget() : -1.0;
+    auto gx_probe_clock = []() -> double {
+#ifdef _OPENMP
+        return omp_get_wtime();   /* thread-safe: read inside OpenMP walks below */
+#else
+        return MPI_Wtime();
+#endif
+    };
+    const double probe_t0 = gx_probe_clock();
+    int probe_stopped = 0;
 
     /* (b) SENDER: build per-peer envelope lists (export is a byproduct of the walk).
      * THREADED, following the same shape the runner uses: the topleaf map is built once
@@ -1315,6 +1329,13 @@ static void gx_walk_export_discover(
 #pragma omp parallel for schedule(dynamic, 16)
 #endif
         for(int qi = 0; qi < n_local_queries; qi++) {
+            if(probe_budget > 0) {
+                if(__atomic_load_n(&probe_stopped, __ATOMIC_RELAXED)) {continue;}
+                if((qi & 63) == 0 && gx_probe_clock() - probe_t0 > probe_budget) {
+                    __atomic_store_n(&probe_stopped, 1, __ATOMIC_RELAXED);
+                    continue;
+                }
+            }
 #ifdef _OPENMP
             const int tid = omp_get_thread_num();
 #else
@@ -1384,9 +1405,26 @@ static void gx_walk_export_discover(
     }
     if(tot_s > INT_MAX || tot_r > INT_MAX) env_range_ok = 0;
     {
-        int range_ok_all = 0;
-        MPI_Allreduce(&env_range_ok, &range_ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-        if(!range_ok_all) {
+        int range_probe_loc[2] = {env_range_ok, probe_stopped ? 0 : 1};
+        int range_probe_all[2] = {0, 0};
+        MPI_Allreduce(range_probe_loc, range_probe_all, 2, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        if(range_probe_all[1] == 0) {
+            /* At least one rank hit the cold-probe budget during the sender walk:
+             * abort collectively BEFORE payload allocation and MPI_Alltoallv, publish
+             * the stopped-probe vote through the existing source-reach gate, build the
+             * map now, and retry once with allow_cold_probe=0. */
+            tsend.clear(); tsend.shrink_to_fit();
+            free(sc); free(sd); free(rc); free(rd);
+            long long gate_vote[1 + SOURCE_REACH_GATE_NVOTE], gate_all[1 + SOURCE_REACH_GATE_NVOTE];
+            gate_vote[0] = 0;
+            source_reach_map_gate_fill(gate_vote + 1, MPI_Wtime() - gate_t0, probe_stopped, (long long) n_local_queries);
+            MPI_Allreduce(gate_vote, gate_all, 1 + SOURCE_REACH_GATE_NVOTE, MPI_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
+            source_reach_map_gate_apply(gate_all + 1, search_mode != NGB_SEARCH_ONEWAY);
+            source_reach_map_build_if_due();
+            gx_walk_export_discover(spec, local_queries, n_local_queries, num_pool, supply_mask, search_mode, send_set, res, /*allow_cold_probe=*/0);
+            return;
+        }
+        if(!range_probe_all[0]) {
             if(ThisTask == 0) {
                 printf("ERROR: walk-export envelope counts exceed int MPI transport range (caller=%s)\n",
                        spec->caller_name ? spec->caller_name : "?");
@@ -1465,19 +1503,10 @@ static void gx_walk_export_discover(
     }
     /* Host backend.  THREADED: the WALK (dominant cost) runs per received envelope, appending
      * into each thread's flat candidate buffer and recording a (tid, off, len) span per envelope.
-     * Row pointers into those thread buffers are formed serially after the OpenMP barrier, once
+     * Row pointers into those thread buffers are formed after the OpenMP barrier, once
      * buffer growth has finished, in ascending peer order; the shared accept then drifts and
      * accepts candidates (threaded) and emits serially. */
-    /* cold-call probe: with no map yet and one buildable now, a walk that has run longer than the map would cost stops; the
-       discovery is then redone with the map (below), so nothing from the stopped walk is used */
-    const double probe_budget = (allow_cold_probe && search_mode != NGB_SEARCH_ONEWAY) ? source_reach_map_cold_budget() : -1.0;
-#ifdef _OPENMP
-#define GX_PROBE_CLOCK() omp_get_wtime()   /* thread-safe: read in the threaded walk below */
-#else
-#define GX_PROBE_CLOCK() MPI_Wtime()
-#endif
-    const double probe_t0 = GX_PROBE_CLOCK();
-    int probe_stopped = 0;
+    const double recv_probe_t0 = gx_probe_clock();
     if(receiver_ok && !receiver_done_on_device) {
         struct gx_cand_span { int tid; size_t off; int len; };
         std::vector<std::vector<int>> tcands;
@@ -1497,7 +1526,7 @@ static void gx_walk_export_discover(
             if(__atomic_load_n(&walk_oom, __ATOMIC_RELAXED)) {continue;}
             if(probe_budget > 0) {
                 if(__atomic_load_n(&probe_stopped, __ATOMIC_RELAXED)) {continue;}
-                if((k & 63) == 0 && GX_PROBE_CLOCK() - probe_t0 > probe_budget) {__atomic_store_n(&probe_stopped, 1, __ATOMIC_RELAXED); continue;}
+                if((k & 63) == 0 && gx_probe_clock() - recv_probe_t0 > probe_budget) {__atomic_store_n(&probe_stopped, 1, __ATOMIC_RELAXED); continue;}
             }
 #ifdef _OPENMP
             const int tid = omp_get_thread_num();
@@ -1529,14 +1558,46 @@ static void gx_walk_export_discover(
         if(probe_stopped || walk_oom) {receiver_ok = 0;}   /* abandoned below; the vote tells every rank to redo/abort */
         std::vector<struct gx_candidate_row> rows;
         if(receiver_ok) try {
-            for(int t = 0; t < NTask; t++) {
-                if(t == ThisTask) continue;
-                for(int r = 0; r < rc[t]; r++) {
-                    const long k = (long)rd[t] + r;
-                    const struct gx_cand_span &sp = cand_spans[(size_t)k];
-                    if(sp.len <= 0) continue;
-                    struct gx_candidate_row row = {&recv[k], t, tcands[(size_t)sp.tid].data() + sp.off, sp.len};
-                    rows.push_back(row);
+            std::vector<size_t> peer_row_off((size_t)NTask + 1, 0);
+            if(tot_r >= 4096) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 4)
+#endif
+                for(int t = 0; t < NTask; t++) {
+                    if(t == ThisTask || rc[t] <= 0) continue;
+                    size_t cnt = 0;
+                    const long base = (long)rd[t];
+                    for(int r = 0; r < rc[t]; r++) {
+                        if(cand_spans[(size_t)(base + r)].len > 0) cnt++;
+                    }
+                    peer_row_off[(size_t)t + 1] = cnt;
+                }
+                for(int t = 0; t < NTask; t++) {peer_row_off[(size_t)t + 1] += peer_row_off[(size_t)t];}
+                rows.resize(peer_row_off[(size_t)NTask]);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 4)
+#endif
+                for(int t = 0; t < NTask; t++) {
+                    if(t == ThisTask || rc[t] <= 0) continue;
+                    size_t out = peer_row_off[(size_t)t];
+                    const long base = (long)rd[t];
+                    for(int r = 0; r < rc[t]; r++) {
+                        const long k = base + r;
+                        const struct gx_cand_span &sp = cand_spans[(size_t)k];
+                        if(sp.len <= 0) continue;
+                        rows[out++] = {&recv[k], t, tcands[(size_t)sp.tid].data() + sp.off, sp.len};
+                    }
+                }
+            } else {
+                for(int t = 0; t < NTask; t++) {
+                    if(t == ThisTask) continue;
+                    for(int r = 0; r < rc[t]; r++) {
+                        const long k = (long)rd[t] + r;
+                        const struct gx_cand_span &sp = cand_spans[(size_t)k];
+                        if(sp.len <= 0) continue;
+                        struct gx_candidate_row row = {&recv[k], t, tcands[(size_t)sp.tid].data() + sp.off, sp.len};
+                        rows.push_back(row);
+                    }
                 }
             }
         } catch(const std::bad_alloc &) {receiver_ok = 0;}
@@ -1545,7 +1606,6 @@ static void gx_walk_export_discover(
                                        spec->radius_policy, spec->j_radius_scale, spec->safety_factor) != 0) {receiver_ok = 0;}
         }
     }
-#undef GX_PROBE_CLOCK
     free(recv); free(rc); free(rd);
     if(receiver_ok) {
         gx_send_set_finish_peer(send_set);

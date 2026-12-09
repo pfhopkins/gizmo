@@ -134,8 +134,11 @@ void gpu_leaf_mirror_note_slots_moved(void) {g_leaf_slots_moved++;}
 
 void gpu_leaf_mirror_release(void)
 {
-    if(g_leaf_pos)  {gizmo_gpu_free_device(g_leaf_pos);  g_leaf_pos = nullptr;}
-    if(g_leaf_type) {gizmo_gpu_free_device(g_leaf_type); g_leaf_type = nullptr;}
+    if(g_leaf_pos || g_leaf_type) {
+        Kokkos::fence("gpu_leaf_mirror_release");
+        if(g_leaf_pos)  {gizmo_gpu_free_device_unfenced(g_leaf_pos);  g_leaf_pos = nullptr;}
+        if(g_leaf_type) {gizmo_gpu_free_device_unfenced(g_leaf_type); g_leaf_type = nullptr;}
+    }
     gpu_dirty_tracker_unregister(g_leaf_dirty); g_leaf_dirty = -1;
     g_leaf_capacity = 0;
     g_leaf_slots_moved_filled = 0;
@@ -3698,7 +3701,7 @@ static int  gx_top_leaf_map_given_up = 0;   /* refused or discarded for the curr
 
 void gx_top_leaf_map_release(void)
 {
-    if(gx_top_leaf_map) {Kokkos::fence("gx_top_leaf_map_release"); gizmo_gpu_free_device(gx_top_leaf_map);}
+    if(gx_top_leaf_map) {Kokkos::fence("gx_top_leaf_map_release"); gizmo_gpu_free_device_unfenced(gx_top_leaf_map);}
     gx_top_leaf_map = NULL; gx_top_leaf_map_cap = 0; gx_top_leaf_map_span = 0; gx_top_leaf_map_built = 0;
 }
 
