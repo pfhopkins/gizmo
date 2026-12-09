@@ -978,6 +978,19 @@ static void transport_level_assign(void)
         transport_level_sort_rows(n_classes, sort_old_ngb, sort_old_row, sort_old_act, sort_old_off);
         g_level_ghost_strides_valid = 1;
         g_level_ghost_epoch = ghost_provenance_epoch();
+#if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
+        if(NTask > 1) {
+            size_t max_rb = transport_substep_ghost_record_bytes();
+#ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+            const size_t grad_rb = transport_gradient_ghost_record_bytes();
+            if(grad_rb > max_rb) {max_rb = grad_rb;}
+#endif
+            if(max_rb > 0) {
+                ghost_refresh_stride_plan_build(g_level_slot_stride.data(), (int)g_level_slot_stride.size(),
+                                                n_classes, max_rb);
+            }
+        }
+#endif
     }
     free(sort_old_ngb); free(sort_old_off); free(sort_old_act); free(sort_old_row);
 }
@@ -1048,8 +1061,15 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
         if(transport_record.bytes > 0) {
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
             if(g_level_ghost_strides_valid && ghost_provenance_epoch() == g_level_ghost_epoch) {
-                const struct transport_level_ghost_filter_ctx fctx = {transport_sub - g_level_round_step, -1};
-                refreshed = ghost_refresh_values_compact_filtered(&transport_record, transport_level_ghost_filter, &fctx);
+                const int s_prev = transport_sub - g_level_round_step;
+                const int c_max = (s_prev <= 0) ? (g_level_rows.n_classes - 1)
+                                                : transport_level_floor_log2(s_prev & (-s_prev));
+                if(ghost_refresh_stride_plan_run(&transport_record, c_max)) {
+                    refreshed = GHOST_REFRESH_OK;
+                } else {
+                    const struct transport_level_ghost_filter_ctx fctx = {s_prev, -1};
+                    refreshed = ghost_refresh_values_compact_filtered(&transport_record, transport_level_ghost_filter, &fctx);
+                }
             } else {
                 refreshed = ghost_refresh_values_compact(&transport_record);
             }
@@ -1083,11 +1103,19 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
             int grad_refreshed = GHOST_REFRESH_OK;
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
             if(g_level_ghost_strides_valid && ghost_provenance_epoch() == g_level_ghost_epoch) {
-                const struct transport_level_ghost_filter_ctx fctx = {
-                    transport_sub,
-                    (transport_sub > 0) ? (transport_sub - g_level_round_step) : -1
-                };
-                grad_refreshed = ghost_refresh_values_compact_filtered(&gradient_record, transport_level_ghost_filter, &fctx);
+                const int s_prev = (transport_sub > 0) ? (transport_sub - g_level_round_step) : -1;
+                const int c_a = (transport_sub <= 0) ? (g_level_rows.n_classes - 1)
+                                                     : transport_level_floor_log2(transport_sub & (-transport_sub));
+                const int c_b = (s_prev < 0) ? -1
+                              : ((s_prev == 0) ? (g_level_rows.n_classes - 1)
+                                               : transport_level_floor_log2(s_prev & (-s_prev)));
+                const int c_max = (c_a > c_b) ? c_a : c_b;
+                if(ghost_refresh_stride_plan_run(&gradient_record, c_max)) {
+                    grad_refreshed = GHOST_REFRESH_OK;
+                } else {
+                    const struct transport_level_ghost_filter_ctx fctx = {transport_sub, s_prev};
+                    grad_refreshed = ghost_refresh_values_compact_filtered(&gradient_record, transport_level_ghost_filter, &fctx);
+                }
             } else {
                 grad_refreshed = ghost_refresh_values_compact(&gradient_record);
             }

@@ -699,6 +699,7 @@ extern "C" void  gizmo_gpu_free_device_unfenced(void *ptr);                     
 extern "C" void  gizmo_gpu_fence_device(void);                                                  /* unconditional device-wide Kokkos::fence() for host TUs */
 extern "C" void  gizmo_gpu_copy_to_device(void *dst_device, const void *src_host, size_t nbytes); /* blocking bulk copies between */
 extern "C" void  gizmo_gpu_copy_to_device_staged(void *dst_device, const void *src_host, size_t nbytes); /* the same, for a large pageable source: through a small persistent page-locked buffer */
+extern "C" int   gizmo_gpu_copy_staging_get_slots(void **slot0_out, void **slot1_out, size_t *slot_bytes_out); /* returns 1 + two 32 MiB pinned staging slots if available (0 on host/OOM) */
 extern "C" void  gizmo_gpu_device_cache_drain(void);     /* returns the device blocks kept for reuse */
 extern "C" void  gizmo_gpu_device_cache_release(void);   /* the same at teardown, and later releases pass through */
 extern "C" size_t gizmo_gpu_device_cache_bytes(void);    /* bytes kept for reuse (free on demand) */
@@ -1056,6 +1057,12 @@ typedef int (*ghost_slot_predicate_fn)(int slot, const void *ctx);
    so both sides compute matching per-peer counts with zero extra collectives. */
 int ghost_refresh_values_compact_filtered(const struct ghost_compact_record *rec,
                                           ghost_slot_predicate_fn pred, const void *ctx);
+/* Pre-bucketed power-of-two stride refresh plan: built once per subcycle step with a single
+   collective validation, then executed per sub-step as pure nearest-neighbor P2P with zero
+   per-substep MPI_Allreduce or NTask scans. */
+int  ghost_refresh_stride_plan_build(const int *slot_stride, int slot_stride_len, int n_classes, size_t max_rec_bytes);
+int  ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int max_class);
+void ghost_refresh_stride_plan_clear(void);
 /* Set the live ghost pool aside (NumPart back to local, provenance held privately), restore it
  * (same slot layout, new provenance epoch, values to be refreshed by the caller), or drop it.
  * Restore is local and returns 0 when the layout it needs is not there; callers decide

@@ -745,8 +745,6 @@ void calculate_non_standard_physics(void)
     /* --- recompute transport fluxes every sub-step and apply kick --- */
     transport_subcycle_exchange_fluxes(transport_sub);
     transport_subcycle_kick(transport_sub);
-    gizmo_exit_bad_stop_if_requested("run:transport_subcycle_after_kick");
-    cpu_charge(CPU_TRANSPORT_SYNC, measure_time());   /* the stop poll is collective: what it holds is the wait for the slowest rank's sub-step */
 #endif
 
 #if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
@@ -775,6 +773,10 @@ void calculate_non_standard_physics(void)
 
 #ifdef TRANSPORT_SUBCYCLE
     } /* end transport subcycle loop */
+#if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
+    gizmo_exit_bad_stop_if_requested("run:transport_subcycle_after_kick");
+    cpu_charge(CPU_TRANSPORT_SYNC, measure_time());
+#endif
     /* Free the subcycle topology built by transport_subcycle_prepare_topology()
        above (active list + shared CSR + gas ghost pool). */
     gizmo_sym_neighbor_list_free();

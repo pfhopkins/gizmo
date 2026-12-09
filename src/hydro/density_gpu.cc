@@ -653,52 +653,111 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
     const int need_cap = (n_gas > num_ghosts) ? n_gas : num_ghosts;
     int any_inactive = 0;
     if(need_cap > 0) {
-        if(!g_substep_host_full || g_substep_host_full_cap < need_cap) {
-            free(g_substep_host_full);
-            g_substep_host_full = (struct transport_substep_cell_compact *) malloc((size_t)need_cap * sizeof(struct transport_substep_cell_compact));
-            g_substep_host_full_cap = g_substep_host_full ? need_cap : 0;
-        }
-        if(!g_substep_host_geom || g_substep_host_geom_cap < need_cap) {
-            free(g_substep_host_geom);
-            g_substep_host_geom = (struct transport_substep_cell_geom *) malloc((size_t)need_cap * sizeof(struct transport_substep_cell_geom));
-            g_substep_host_geom_cap = g_substep_host_geom ? need_cap : 0;
-        }
-        if(!g_substep_host_full || !g_substep_host_geom) {
-            hydro_substep_first_geom_release();
-            return 0;
-        }
-        if(n_gas > 0) {
+        void *pin_slots[2] = {NULL, NULL};
+        size_t pin_slot_bytes = 0;
+        const size_t full_sz = sizeof(struct transport_substep_cell_compact);
+        const size_t geom_sz = sizeof(struct transport_substep_cell_geom);
+        const size_t pair_sz = full_sz + geom_sz;
+        const int can_stream = gizmo_gpu_copy_staging_get_slots(&pin_slots[0], &pin_slots[1], &pin_slot_bytes)
+                            && pin_slot_bytes >= pair_sz + 128;
+        if(can_stream) {
+            const int chunk_max = (int)((pin_slot_bytes - 128) / pair_sz);
+            Kokkos::DefaultExecutionSpace exec;
+            GizmoGpuEvent ev[2];
+            const int have_ev = (ev[0].create() == 0 && ev[1].create() == 0) ? 1 : 0;
+            if(!have_ev) {ev[0].destroy(); ev[1].destroy();}
+            int slot = 0, in_flight[2] = {0, 0};
+            auto stream_range = [&](int src_base, int dst_base, int total_n) {
+                for(int off = 0; off < total_n; off += chunk_max) {
+                    const int cnt = (total_n - off < chunk_max) ? (total_n - off) : chunk_max;
+                    if(in_flight[slot]) {
+                        if(have_ev) {ev[slot].synchronize();} else {exec.fence("tsub_pack_first_chunk");}
+                        in_flight[slot] = 0;
+                    }
+                    char *base_p = (char *) pin_slots[slot];
+                    struct transport_substep_cell_compact *h_full = (struct transport_substep_cell_compact *) base_p;
+                    const size_t geom_off = ((size_t)cnt * full_sz + 63u) & ~(size_t)63u;
+                    struct transport_substep_cell_geom *h_geom = (struct transport_substep_cell_geom *)(base_p + geom_off);
+                    int chunk_inact = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(|:chunk_inact) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, cnt))
+#endif
+                    for(int q = 0; q < cnt; q++) {
+                        const int idx = src_base + off + q;
+                        pack_substep_cell_full(h_full[q], idx, P_host, CellP_host);
+                        pack_substep_cell_geom(h_geom[q], idx, P_host, CellP_host);
+                        if(P_host[idx].Type == 0 && P_host[idx].Mass > 0 && !TimeBinActive[P_host[idx].TimeBin]) {
+                            chunk_inact |= 1;
+                        }
+                    }
+                    any_inactive |= chunk_inact;
+                    Kokkos::deep_copy(exec,
+                        Kokkos::View<struct transport_substep_cell_compact*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_substep_dev_cells + dst_base + off, (size_t)cnt),
+                        Kokkos::View<const struct transport_substep_cell_compact*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_full, (size_t)cnt));
+                    Kokkos::deep_copy(exec,
+                        Kokkos::View<struct transport_substep_cell_geom*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_substep_dev_geom_cells + dst_base + off, (size_t)cnt),
+                        Kokkos::View<const struct transport_substep_cell_geom*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_geom, (size_t)cnt));
+                    if(have_ev) {ev[slot].record(exec);}
+                    in_flight[slot] = 1;
+                    slot ^= 1;
+                }
+            };
+            if(n_gas > 0)      {stream_range(0, 0, n_gas);}
+            if(num_ghosts > 0) {stream_range(num_local, num_local, num_ghosts);}
+            if(have_ev) {
+                for(int s = 0; s < 2; s++) {if(in_flight[s]) {ev[s].synchronize();}}
+                ev[0].destroy(); ev[1].destroy();
+            } else if(in_flight[0] || in_flight[1]) {
+                exec.fence("tsub_pack_first_done");
+            }
+        } else {
+            if(!g_substep_host_full || g_substep_host_full_cap < need_cap) {
+                free(g_substep_host_full);
+                g_substep_host_full = (struct transport_substep_cell_compact *) malloc((size_t)need_cap * full_sz);
+                g_substep_host_full_cap = g_substep_host_full ? need_cap : 0;
+            }
+            if(!g_substep_host_geom || g_substep_host_geom_cap < need_cap) {
+                free(g_substep_host_geom);
+                g_substep_host_geom = (struct transport_substep_cell_geom *) malloc((size_t)need_cap * geom_sz);
+                g_substep_host_geom_cap = g_substep_host_geom ? need_cap : 0;
+            }
+            if(!g_substep_host_full || !g_substep_host_geom) {
+                hydro_substep_first_geom_release();
+                return 0;
+            }
+            if(n_gas > 0) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) reduction(|:any_inactive) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_gas))
 #endif
-            for(int i = 0; i < n_gas; i++) {
-                pack_substep_cell_full(g_substep_host_full[i], i, P_host, CellP_host);
-                pack_substep_cell_geom(g_substep_host_geom[i], i, P_host, CellP_host);
-                if(P_host[i].Type == 0 && P_host[i].Mass > 0 && !TimeBinActive[P_host[i].TimeBin]) {
-                    any_inactive |= 1;
+                for(int i = 0; i < n_gas; i++) {
+                    pack_substep_cell_full(g_substep_host_full[i], i, P_host, CellP_host);
+                    pack_substep_cell_geom(g_substep_host_geom[i], i, P_host, CellP_host);
+                    if(P_host[i].Type == 0 && P_host[i].Mass > 0 && !TimeBinActive[P_host[i].TimeBin]) {
+                        any_inactive |= 1;
+                    }
                 }
+                gizmo_gpu_copy_to_device_staged(g_substep_dev_cells, g_substep_host_full,
+                                                (size_t)n_gas * full_sz);
+                gizmo_gpu_copy_to_device_staged(g_substep_dev_geom_cells, g_substep_host_geom,
+                                                (size_t)n_gas * geom_sz);
             }
-            gizmo_gpu_copy_to_device_staged(g_substep_dev_cells, g_substep_host_full,
-                                            (size_t)n_gas * sizeof(struct transport_substep_cell_compact));
-            gizmo_gpu_copy_to_device_staged(g_substep_dev_geom_cells, g_substep_host_geom,
-                                            (size_t)n_gas * sizeof(struct transport_substep_cell_geom));
-        }
-        if(num_ghosts > 0) {
+            if(num_ghosts > 0) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) reduction(|:any_inactive) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, num_ghosts))
 #endif
-            for(int g = 0; g < num_ghosts; g++) {
-                const int idx = num_local + g;
-                pack_substep_cell_full(g_substep_host_full[g], idx, P_host, CellP_host);
-                pack_substep_cell_geom(g_substep_host_geom[g], idx, P_host, CellP_host);
-                if(P_host[idx].Type == 0 && P_host[idx].Mass > 0 && !TimeBinActive[P_host[idx].TimeBin]) {
-                    any_inactive |= 1;
+                for(int g = 0; g < num_ghosts; g++) {
+                    const int idx = num_local + g;
+                    pack_substep_cell_full(g_substep_host_full[g], idx, P_host, CellP_host);
+                    pack_substep_cell_geom(g_substep_host_geom[g], idx, P_host, CellP_host);
+                    if(P_host[idx].Type == 0 && P_host[idx].Mass > 0 && !TimeBinActive[P_host[idx].TimeBin]) {
+                        any_inactive |= 1;
+                    }
                 }
+                gizmo_gpu_copy_to_device_staged(g_substep_dev_cells + num_local, g_substep_host_full,
+                                                (size_t)num_ghosts * full_sz);
+                gizmo_gpu_copy_to_device_staged(g_substep_dev_geom_cells + num_local, g_substep_host_geom,
+                                                (size_t)num_ghosts * geom_sz);
             }
-            gizmo_gpu_copy_to_device_staged(g_substep_dev_cells + num_local, g_substep_host_full,
-                                            (size_t)num_ghosts * sizeof(struct transport_substep_cell_compact));
-            gizmo_gpu_copy_to_device_staged(g_substep_dev_geom_cells + num_local, g_substep_host_geom,
-                                            (size_t)num_ghosts * sizeof(struct transport_substep_cell_geom));
         }
     }
     /* Pre-stage wakeup marker buffers BEFORE committing to compact sub-step 0 dispatch, so any
@@ -747,31 +806,75 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
          * and eliminating per-step 400 MB malloc/memset/munmap page-fault storms. */
         const int need_cap = (n_gas > num_ghosts) ? n_gas : num_ghosts;
         if(need_cap > 0) {
-            if(!g_substep_host_full || g_substep_host_full_cap < need_cap) {
-                free(g_substep_host_full);
-                g_substep_host_full = (struct transport_substep_cell_compact *) malloc((size_t)need_cap * sizeof(struct transport_substep_cell_compact));
-                g_substep_host_full_cap = g_substep_host_full ? need_cap : 0;
-            }
-            if(!g_substep_host_full) {hydro_substep_cells_release(); return;}
-            if(n_gas > 0) {
+            void *pin_slots[2] = {NULL, NULL};
+            size_t pin_slot_bytes = 0;
+            const size_t full_sz = sizeof(struct transport_substep_cell_compact);
+            const int can_stream = gizmo_gpu_copy_staging_get_slots(&pin_slots[0], &pin_slots[1], &pin_slot_bytes)
+                                && pin_slot_bytes >= full_sz + 64;
+            if(can_stream) {
+                const int chunk_max = (int)(pin_slot_bytes / full_sz);
+                Kokkos::DefaultExecutionSpace exec;
+                GizmoGpuEvent ev[2];
+                const int have_ev = (ev[0].create() == 0 && ev[1].create() == 0) ? 1 : 0;
+                if(!have_ev) {ev[0].destroy(); ev[1].destroy();}
+                int slot = 0, in_flight[2] = {0, 0};
+                auto stream_full = [&](int src_base, int dst_base, int total_n) {
+                    for(int off = 0; off < total_n; off += chunk_max) {
+                        const int cnt = (total_n - off < chunk_max) ? (total_n - off) : chunk_max;
+                        if(in_flight[slot]) {
+                            if(have_ev) {ev[slot].synchronize();} else {exec.fence("tsub_sync_full_chunk");}
+                            in_flight[slot] = 0;
+                        }
+                        struct transport_substep_cell_compact *h_full = (struct transport_substep_cell_compact *) pin_slots[slot];
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, cnt))
+#endif
+                        for(int q = 0; q < cnt; q++) {
+                            pack_substep_cell_full(h_full[q], src_base + off + q, P_host, CellP_host);
+                        }
+                        Kokkos::deep_copy(exec,
+                            Kokkos::View<struct transport_substep_cell_compact*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_substep_dev_cells + dst_base + off, (size_t)cnt),
+                            Kokkos::View<const struct transport_substep_cell_compact*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_full, (size_t)cnt));
+                        if(have_ev) {ev[slot].record(exec);}
+                        in_flight[slot] = 1;
+                        slot ^= 1;
+                    }
+                };
+                if(n_gas > 0)      {stream_full(0, 0, n_gas);}
+                if(num_ghosts > 0) {stream_full(num_local, num_local, num_ghosts);}
+                if(have_ev) {
+                    for(int s = 0; s < 2; s++) {if(in_flight[s]) {ev[s].synchronize();}}
+                    ev[0].destroy(); ev[1].destroy();
+                } else if(in_flight[0] || in_flight[1]) {
+                    exec.fence("tsub_sync_full_done");
+                }
+            } else {
+                if(!g_substep_host_full || g_substep_host_full_cap < need_cap) {
+                    free(g_substep_host_full);
+                    g_substep_host_full = (struct transport_substep_cell_compact *) malloc((size_t)need_cap * full_sz);
+                    g_substep_host_full_cap = g_substep_host_full ? need_cap : 0;
+                }
+                if(!g_substep_host_full) {hydro_substep_cells_release(); return;}
+                if(n_gas > 0) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_gas))
 #endif
-                for(int i = 0; i < n_gas; i++) {
-                    pack_substep_cell_full(g_substep_host_full[i], i, P_host, CellP_host);
+                    for(int i = 0; i < n_gas; i++) {
+                        pack_substep_cell_full(g_substep_host_full[i], i, P_host, CellP_host);
+                    }
+                    gizmo_gpu_copy_to_device_staged(g_substep_dev_cells, g_substep_host_full,
+                                                    (size_t)n_gas * full_sz);
                 }
-                gizmo_gpu_copy_to_device_staged(g_substep_dev_cells, g_substep_host_full,
-                                                (size_t)n_gas * sizeof(struct transport_substep_cell_compact));
-            }
-            if(num_ghosts > 0) {
+                if(num_ghosts > 0) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, num_ghosts))
 #endif
-                for(int g = 0; g < num_ghosts; g++) {
-                    pack_substep_cell_full(g_substep_host_full[g], num_local + g, P_host, CellP_host);
+                    for(int g = 0; g < num_ghosts; g++) {
+                        pack_substep_cell_full(g_substep_host_full[g], num_local + g, P_host, CellP_host);
+                    }
+                    gizmo_gpu_copy_to_device_staged(g_substep_dev_cells + num_local, g_substep_host_full,
+                                                    (size_t)num_ghosts * full_sz);
                 }
-                gizmo_gpu_copy_to_device_staged(g_substep_dev_cells + num_local, g_substep_host_full,
-                                                (size_t)num_ghosts * sizeof(struct transport_substep_cell_compact));
             }
         }
         g_substep_dev_cells_packed = 1;
