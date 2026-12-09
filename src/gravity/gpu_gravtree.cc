@@ -2088,6 +2088,23 @@ static_assert(sizeof(gpu_grav_member_sums_t) == sizeof(gpu_grav_member_sums_with
 #define GRAV_PACKET_Q_DEV_MAX 256               /* members per packet on the device; a larger configured packet size is walked as several packets */
 #define GRAV_PACKET_LOCAL_STACK 16              /* continuations a walker keeps itself; the oldest moves to the frontier when full */
 
+/* Compact packet mask word sized to this build's effective maximum packet width
+ * min(TREE_QUERY_PACKET_SIZE, GRAV_PACKET_Q_DEV_MAX): 1 byte for Q<=8 (saving ~13.9 KB
+ * of team shared memory per cooperative team vs 64-bit words), 2 bytes for Q<=16, 4 bytes
+ * for Q<=32, and 64-bit multi-word masks above 32. */
+static constexpr int GRAV_PACKET_EFFECTIVE_Q_MAX =
+    (TREE_QUERY_PACKET_SIZE < GRAV_PACKET_Q_DEV_MAX) ? TREE_QUERY_PACKET_SIZE : GRAV_PACKET_Q_DEV_MAX;
+using GravPacketMaskWord =
+    std::conditional_t<(GRAV_PACKET_EFFECTIVE_Q_MAX <= 8), unsigned char,
+    std::conditional_t<(GRAV_PACKET_EFFECTIVE_Q_MAX <= 16), unsigned short,
+    std::conditional_t<(GRAV_PACKET_EFFECTIVE_Q_MAX <= 32), unsigned int,
+                       unsigned long long>>>;
+static_assert(GRAV_PACKET_EFFECTIVE_Q_MAX > 0, "effective gravity packet width must be positive");
+static_assert(GRAV_PACKET_EFFECTIVE_Q_MAX <= 64
+                  ? (GRAV_PACKET_EFFECTIVE_Q_MAX <= (int) (sizeof(GravPacketMaskWord) * 8u))
+                  : (sizeof(GravPacketMaskWord) == sizeof(unsigned long long)),
+              "GravPacketMaskWord must cover GRAV_PACKET_EFFECTIVE_Q_MAX in 1 word up to 64, or use 64-bit words above 64");
+
 struct gpu_grav_packet_scratch_plan_t {
     size_t open_inputs, member_inputs, lane_sums, frontier, frontier_masks, records, record_masks, local, local_masks, walker_masks, counters, bytes;
 };
@@ -2117,12 +2134,12 @@ gpu_grav_packet_scratch_plan(int q_dev, int mask_words, int team_size, int front
     p.member_inputs  = layout.take(shares_member_state ? (size_t) q_dev * sizeof(gpu_grav_member_inputs_t) : 0, alignof(gpu_grav_member_inputs_t));
     p.lane_sums      = sums_in_scratch ? layout.take((size_t) team_size * sizeof(gpu_grav_member_sums_t), alignof(gpu_grav_member_sums_t)) : 0;
     p.frontier       = layout.take((size_t) frontier_cap * sizeof(device_packet_item_t), alignof(device_packet_item_t));
-    p.frontier_masks = layout.take((size_t) frontier_cap * mask_words * sizeof(device_packet_mask_word_t), alignof(device_packet_mask_word_t));
+    p.frontier_masks = layout.take((size_t) frontier_cap * mask_words * sizeof(GravPacketMaskWord), alignof(GravPacketMaskWord));
     p.records        = layout.take((size_t) chunk_cap * sizeof(int), alignof(int));   /* device engine consumes only the 4-byte node/leaf index; saves 8 B/record vs host grav_walk_record_t */
-    p.record_masks   = layout.take((size_t) chunk_cap * mask_words * sizeof(device_packet_mask_word_t), alignof(device_packet_mask_word_t));
+    p.record_masks   = layout.take((size_t) chunk_cap * mask_words * sizeof(GravPacketMaskWord), alignof(GravPacketMaskWord));
     p.local          = layout.take((size_t) team_size * local_stack * sizeof(device_packet_item_t), alignof(device_packet_item_t));
-    p.local_masks    = layout.take((size_t) team_size * local_stack * mask_words * sizeof(device_packet_mask_word_t), alignof(device_packet_mask_word_t));
-    p.walker_masks   = layout.take((size_t) team_size * 3 * mask_words * sizeof(device_packet_mask_word_t), alignof(device_packet_mask_word_t));   /* a walker's item mask + its two scratch masks */
+    p.local_masks    = layout.take((size_t) team_size * local_stack * mask_words * sizeof(GravPacketMaskWord), alignof(GravPacketMaskWord));
+    p.walker_masks   = layout.take((size_t) team_size * 3 * mask_words * sizeof(GravPacketMaskWord), alignof(GravPacketMaskWord));   /* a walker's item mask + its two scratch masks */
     p.counters       = layout.take(DEVICE_PACKET_COUNTER_SLOTS * sizeof(int), alignof(long long));
     const size_t fold_bytes = (!sums_in_scratch && shares_member_state)
                                   ? ((size_t) (team_size / 2) * sizeof(gpu_grav_member_sums_t))
@@ -2203,8 +2220,8 @@ struct GravPacketMaskedPolicy {
     template <class Engine>
     KOKKOS_INLINE_FUNCTION gpu_grav_packet_step_t
     visit_leaf(const Engine &e, int no, const gpu_grav_open_inputs_t *open,
-               const device_packet_mask_word_t *mask, device_packet_mask_word_t *accept_mask,
-               int *ctr, int *records, device_packet_mask_word_t *rmasks) const
+               const GravPacketMaskWord *mask, GravPacketMaskWord *accept_mask,
+               int *ctr, int *records, GravPacketMaskWord *rmasks) const
     {
         const int W = e.trav.mask_words;
         device_packet_mask_clear(accept_mask, W);
@@ -2225,9 +2242,9 @@ struct GravPacketMaskedPolicy {
     template <class Engine>
     KOKKOS_INLINE_FUNCTION gpu_grav_packet_step_t
     visit_node(const Engine &e, int no, const gpu_grav_node_prelude_t &nd, const gpu_grav_open_inputs_t *open,
-               const device_packet_mask_word_t *mask, device_packet_mask_word_t *accept_mask,
-               device_packet_mask_word_t *open_mask, int *ctr, int *records,
-               device_packet_mask_word_t *rmasks, int &n_note, int &n_unship) const
+               const GravPacketMaskWord *mask, GravPacketMaskWord *accept_mask,
+               GravPacketMaskWord *open_mask, int *ctr, int *records,
+               GravPacketMaskWord *rmasks, int &n_note, int &n_unship) const
     {
         const int W = e.trav.mask_words;
         device_packet_mask_clear(accept_mask, W); device_packet_mask_clear(open_mask, W);
@@ -2300,7 +2317,7 @@ struct GpuGravPacketWalk {
      * team with a narrow packet is a team where most threads only traverse, which is the shape a
      * step with few targets and a deep tree wants.  steps_per_round is a column of the launch table,
      * not a knob. */
-    DevicePacketTraversal<Policy::local_stack> trav;
+    DevicePacketTraversal<Policy::local_stack, GravPacketMaskWord> trav;
     struct gpu_grav_packet_scratch_plan_t plan;
     Vec3<double> *d_acc; int *d_ninter; double *d_pot; int *d_failed;
     int *d_fail_by_reason;   /* [GRAV_PACKET_FAIL_REASONS] packets given up, by reason */
@@ -2340,7 +2357,7 @@ struct GpuGravPacketWalk {
      * team barrier); if another lane fails in pass 1, the whole packet is still discarded safely
      * after the post-flush barrier.  Single-walker packets keep single-pass append order, and
      * eval_nodes_inline teams already have pure-leaf chunks. */
-    KOKKOS_INLINE_FUNCTION void flush_lane_records(const int *records, const device_packet_mask_word_t *rmasks,
+    KOKKOS_INLINE_FUNCTION void flush_lane_records(const int *records, const GravPacketMaskWord *rmasks,
                                                    int n_rec, int sub_lane, int lanes, int member, int W,
                                                    const gpu_grav_member_inputs_t &in, grav_pair_core_acc_t &core,
                                                    grav_pair_optional_acc_t &pair, gpu_grav_member_optional_sums_t &optional_sums,
@@ -2385,13 +2402,13 @@ struct GpuGravPacketWalk {
      *
      * Running out of work is not the end of the traversal -- another walker may be about to
      * publish -- so the walker simply comes back idle and the round boundary decides. */
-    KOKKOS_INLINE_FUNCTION void walk(int &no, int &exit, device_packet_mask_word_t *mask, int &item_live,
-                                     device_packet_mask_word_t *accept_mask, device_packet_mask_word_t *open_mask,
+    KOKKOS_INLINE_FUNCTION void walk(int &no, int &exit, GravPacketMaskWord *mask, int &item_live,
+                                     GravPacketMaskWord *accept_mask, GravPacketMaskWord *open_mask,
                                      int &local_head, int &local_count,
-                                     device_packet_item_t *local, device_packet_mask_word_t *lmasks,
+                                     device_packet_item_t *local, GravPacketMaskWord *lmasks,
                                      const gpu_grav_open_inputs_t *open,
-                                     device_packet_item_t *frontier, device_packet_mask_word_t *fmasks,
-                                     int *records, device_packet_mask_word_t *rmasks, int *ctr,
+                                     device_packet_item_t *frontier, GravPacketMaskWord *fmasks,
+                                     int *records, GravPacketMaskWord *rmasks, int *ctr,
                                      const gpu_grav_member_inputs_t *inline_in,
                                      gpu_grav_member_sums_t *inline_sums) const
     {
@@ -2484,12 +2501,12 @@ struct GpuGravPacketWalk {
         char *scratch = (char *) team.team_scratch(0).get_shmem(plan.bytes);
         gpu_grav_open_inputs_t    *open     = (gpu_grav_open_inputs_t *)    (scratch + plan.open_inputs);
         device_packet_item_t      *frontier = (device_packet_item_t *)      (scratch + plan.frontier);
-        device_packet_mask_word_t *fmasks   = (device_packet_mask_word_t *) (scratch + plan.frontier_masks);
+        GravPacketMaskWord        *fmasks   = (GravPacketMaskWord *)        (scratch + plan.frontier_masks);
         int                       *records  = (int *)                       (scratch + plan.records);
-        device_packet_mask_word_t *rmasks   = (device_packet_mask_word_t *) (scratch + plan.record_masks);
+        GravPacketMaskWord        *rmasks   = (GravPacketMaskWord *)        (scratch + plan.record_masks);
         device_packet_item_t      *local    = (device_packet_item_t *)      (scratch + plan.local) + (size_t) t * Policy::local_stack;
-        device_packet_mask_word_t *lmasks   = (device_packet_mask_word_t *) (scratch + plan.local_masks) + (size_t) t * Policy::local_stack * W;
-        device_packet_mask_word_t *wmasks   = (device_packet_mask_word_t *) (scratch + plan.walker_masks) + (size_t) t * 3 * W;
+        GravPacketMaskWord        *lmasks   = (GravPacketMaskWord *)        (scratch + plan.local_masks) + (size_t) t * Policy::local_stack * W;
+        GravPacketMaskWord        *wmasks   = (GravPacketMaskWord *)        (scratch + plan.walker_masks) + (size_t) t * 3 * W;
         int                       *ctr      = (int *)                       (scratch + plan.counters);
 
         /* the member this thread owns, if any; every thread publishes an entry so the
@@ -2541,7 +2558,7 @@ struct GpuGravPacketWalk {
          * rank has few targets and a deep tree. */
         const int is_walker = (t < trav.n_walkers);
         int no = ctx.treeBase, exit = -1;
-        device_packet_mask_word_t *mask = wmasks, *accept_mask = wmasks + W, *open_mask = wmasks + 2 * W; device_packet_mask_clear(mask, W);
+        GravPacketMaskWord *mask = wmasks, *accept_mask = wmasks + W, *open_mask = wmasks + 2 * W; device_packet_mask_clear(mask, W);
         for(int m = 0; m < q_dev; m++) {if(open[m].alive) {device_packet_mask_set(mask, m);}}
         int item_live = (t == 0) ? device_packet_mask_any(mask, W) : 0;   /* a packet of massless targets walks nothing */
         int local_head = 0, local_count = 0;
@@ -2623,14 +2640,23 @@ struct GpuGravPacketWalk {
         if constexpr (Policy::team_evaluates) {
             if(lanes > 1) {
                 if constexpr (Policy::sums_in_scratch) {
-                    /* straight from the slots, with no barrier first: the loop above left through a
+                    /* Straight from the slots, with no barrier first: the loop above left through a
                        barrier every thread reached after the last pass, and every slot write -- the
                        initialisation, the pair and optional sums added during a pass, and each pass's
-                       core store -- came before one of its barriers */
+                       core store -- came before one of its barriers. Fold in-place in O(log2(lanes))
+                       steps across the already-allocated lane_sums[0..team_size-1] scratch slots. */
                     gpu_grav_member_sums_t *lane_sums = (gpu_grav_member_sums_t *) (scratch + plan.lane_sums);
-                    if(serves && sub_lane == 0) {
-                        const int ptype = ((const gpu_grav_member_inputs_t *) (scratch + plan.member_inputs))[member].open.ptype;
-                        for(int j = 1; j < lanes; j++) {gpu_grav_member_sums_combine(lane_sums[t], lane_sums[t + j], ptype);}
+                    const int ptype = serves
+                                          ? ((const gpu_grav_member_inputs_t *) (scratch + plan.member_inputs))[member].open.ptype
+                                          : 0;
+                    for(int rem = lanes; rem > 1; ) {
+                        const int hi_start = (rem + 1) / 2;
+                        const int n_hi = rem - hi_start;
+                        if(serves && sub_lane < n_hi) {
+                            gpu_grav_member_sums_combine(lane_sums[t], lane_sums[t + hi_start], ptype);
+                        }
+                        team.team_barrier();
+                        rem = hi_start;
                     }
                 } else {
                     /* All walk scratch (including ctr, read above) is dead once every thread passes
@@ -2828,15 +2854,28 @@ static int gpu_grav_dense_walks_flat(int n_cand)
  * of flat->cooperative straggler treeimbal on firebig) directly in cooperative mode with zero
  * wasted flat steps, while leaving large-N 3^14+ / Step-0 steps (>114k/rank) on the Peano-ordered
  * flat walk. */
-/* Full cooperative team per target (q_dev=1, inline multipole evaluation) up to
- * GRAV_COOP_SINGLE_MAX_WAVES waves (<= ~4.7k targets/rank on GB200), then full cooperative
- * team per packet (q_dev=8, two-pass node/leaf flush) up to GRAV_COOP_MAX_WAVES waves
- * (<= ~113.7k targets/rank on GB200).  Above 1 wave, q_dev=1 serializes 2-4 waves of 8x
- * more independent tree traversals (measured 1.9-2.4x slower / +42 s treeimbal on firebig
- * collapsed-core ranks at 15k-40k targets/rank), whereas q_dev=8 shares one traversal
- * across 8 Peano-adjacent targets. */
-static constexpr int GRAV_COOP_SINGLE_MAX_WAVES = 1;
-static constexpr int GRAV_COOP_MAX_WAVES        = 3;
+/* Full cooperative team per target (q_dev=1, inline multipole evaluation) vs full cooperative
+ * team per packet (q_dev = gpu_grav_coop_packet_width(64), default 8, two-pass node/leaf flush)
+ * below GRAV_COOP_MAX_WAVES waves:
+ * - Below 1/GRAV_COOP_SINGLE_HEAVY_WAVE_DIV of one hardware wave (<= ~592 targets/rank on GB200,
+ *   <= ~550 on MI250X): always q_dev=1 (multi-target packets would leave >50% of SMs idle).
+ * - Above GRAV_COOP_SINGLE_MAX_WAVES waves (> ~4,736 targets/rank on GB200): when q_dev > 1,
+ *   always packed (>= 4 teams/SM at q_dev=8 with 8-way traversal sharing, up to
+ *   GRAV_COOP_MAX_WAVES waves); when q_dev == 1 (TREE_QUERY_PACKET_SIZE==1), no multi-target
+ *   packing exists and targets past one wave fall through to the masked team policy with q_dev=1.
+ * - In the transition band (1/8 wave < n_cand <= 1 wave), when q_dev > 1: promote to packed
+ *   mode ONLY when mean estimated interactions/target >= GRAV_COOP_PACK_MIN_MEAN_IA (8192,
+ *   calibrated at default q_dev=8 on firebig collapsed cores at ~15k-32k ia/part where HBM
+ *   node/leaf bandwidth dominates and Peano-adjacent targets are spatially clustered: measured
+ *   4-8x faster than q_dev=1). When mean_est_ia < 8192 (or unknown, e.g. Step 0 or
+ *   GravityHostWalkMaxWork=0), or when q_dev == 1 (TREE_QUERY_PACKET_SIZE==1, no multi-target
+ *   sharing possible), stay in q_dev=1: spatially dispersed sparse timebins (e.g. fire2ics at
+ *   ~1k-3k ia/part) suffer severe union over-opening and team under-saturation in q_dev=8
+ *   (measured 3.7-5.0x faster in q_dev=1). */
+static constexpr int       GRAV_COOP_SINGLE_MAX_WAVES      = 1;
+static constexpr int       GRAV_COOP_SINGLE_HEAVY_WAVE_DIV = 8;
+static constexpr long long GRAV_COOP_PACK_MIN_MEAN_IA      = 8192LL;
+static constexpr int       GRAV_COOP_MAX_WAVES             = 3;
 static int gpu_grav_coop_packet_width(int team_width)
 {
     int q = TREE_QUERY_PACKET_SIZE;
@@ -2844,16 +2883,23 @@ static int gpu_grav_coop_packet_width(int team_width)
     if(team_width > 0 && q > team_width) {q = team_width;}
     return (q > 0) ? q : 1;
 }
-static int gpu_grav_coop_wants_single(int n_cand)
+static int gpu_grav_coop_wants_single(int n_cand, long long mean_est_ia = 0LL)
 {
     if(n_cand <= 0) {return 0;}
-    const long long budget_lanes = (long long) GRAV_COOP_SINGLE_MAX_WAVES * (long long) gizmo_gpu_lane_count();
+    const long long lane_count = (long long) gizmo_gpu_lane_count();
+    const bool can_pack = (gpu_grav_coop_packet_width(g_grav_coop_rows[0].team) > 1);
+    long long budget_lanes = (can_pack && mean_est_ia >= GRAV_COOP_PACK_MIN_MEAN_IA)
+                                 ? (lane_count / (long long) GRAV_COOP_SINGLE_HEAVY_WAVE_DIV)
+                                 : ((long long) GRAV_COOP_SINGLE_MAX_WAVES * lane_count);
+    if(budget_lanes < (long long) GRAV_COOP_MAX_LANES_PER_TARGET) {
+        budget_lanes = (long long) GRAV_COOP_MAX_LANES_PER_TARGET;
+    }
     return ((long long) n_cand * (long long) GRAV_COOP_MAX_LANES_PER_TARGET <= budget_lanes) ? 1 : 0;
 }
-static int gpu_grav_coop_first_row(int n_cand)
+static int gpu_grav_coop_first_row(int n_cand, long long mean_est_ia = 0LL)
 {
     if(n_cand <= 0) {return -1;}
-    if(gpu_grav_coop_wants_single(n_cand)) {return 0;}
+    if(gpu_grav_coop_wants_single(n_cand, mean_est_ia)) {return 0;}
     const int q_dev = gpu_grav_coop_packet_width(g_grav_coop_rows[0].team);
     const int n_packets = (q_dev > 1) ? ((n_cand + q_dev - 1) / q_dev) : n_cand;
     const long long budget_lanes = (long long) GRAV_COOP_MAX_WAVES * (long long) gizmo_gpu_lane_count();
@@ -2888,7 +2934,7 @@ static int gpu_grav_packet_launch_row(GpuGravPacketWalk<Policy> &f, const struct
         f.trav.steps_per_round = r.steps_per_round;
         f.trav.frontier_cap = (f.trav.n_walkers > 1)
                                   ? ((r.frontier_mul * team > 16) ? r.frontier_mul * team : 16) : 0;
-        f.trav.mask_words   = device_packet_mask_words(f.q_dev);
+        f.trav.mask_words   = device_packet_mask_words<GravPacketMaskWord>(f.q_dev);
         /* Start at the row's target chunk size (e.g. 512) and step down to the baseline 256 if a
          * heavy multi-physics payload (e.g. RT_USE_GRAVTREE + TIDAL_TIMESTEP_CRITERION) pushes
          * team scratch past the backend's launchable shared-memory limit; never drop the whole
@@ -2973,14 +3019,14 @@ static int gpu_gravtree_walk_packets_as(const gpu_grav_walk_ctx_t &ctx, const in
  * is compiled for the evaluation it does (GravPacketMaskedTeamPolicy says why). */
 static int gpu_gravtree_walk_packets(const gpu_grav_walk_ctx_t &ctx, const int *d_idx, int n_cand,
                                      Vec3<double> *d_acc, int *d_ninter, double *d_pot, int *d_failed,
-                                     int *d_fail_by_reason)
+                                     int *d_fail_by_reason, long long mean_est_ia = 0LL)
 {
-    if(gpu_grav_coop_first_row(n_cand) >= 0) {
-        /* When n_cand fits within GRAV_COOP_SINGLE_MAX_WAVES waves of 64-thread cooperative teams
-         * (<= ~4.7k targets/rank on GB200), launch GravPacketSingleTeamPolicy (q_dev=1): 8x more
-         * lanes per target (64 vs 8), zero cross-target union-bloat, and inline multipole-node
-         * evaluation during walk(). */
-        if(gpu_grav_coop_wants_single(n_cand))
+    if(gpu_grav_coop_first_row(n_cand, mean_est_ia) >= 0) {
+        /* When gpu_grav_coop_wants_single(n_cand, mean_est_ia) selects the single-target regime
+         * (<= 1/8 wave always, or <= 1 wave when q_dev == 1 or mean_est_ia < GRAV_COOP_PACK_MIN_MEAN_IA),
+         * launch GravPacketSingleTeamPolicy (q_dev=1): 64 lanes per target, zero cross-target
+         * union-bloat, and inline multipole-node evaluation during walk(). */
+        if(gpu_grav_coop_wants_single(n_cand, mean_est_ia))
         {
             return gpu_gravtree_walk_packets_as<GravPacketSingleTeamPolicy>(ctx, d_idx, n_cand, d_acc, d_ninter, d_pot, d_failed,
                                                                             d_fail_by_reason, "gravtree_walk_packets_single_team");
@@ -3870,8 +3916,10 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
      *
      * ⛔ Neither branch is a routing decision. The host/device question was settled before this
      * point and is not reopened here: both of these run on the device. */
+    const long long mean_est_ia = (check_work_override && num_active > 0)
+                                      ? (sum_est_ia / (long long) num_active) : 0LL;
     int walked_as_packets = (gpu_gravtree_walk_packets(ctx, d_idx, num_active, d_acc, d_ninter, d_pot, d_failed,
-                                                       d_fail_by_reason) == 0);
+                                                       d_fail_by_reason, mean_est_ia) == 0);
     if(walked_as_packets) {
         /* The launcher has waited on the kernel, so the tally is complete and in shared space. */
         for(int r = 0; r < GRAV_PACKET_FAIL_REASONS; r++) {g_packet_fail[r] = (long long) d_fail_by_reason[r];}
@@ -3924,11 +3972,13 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
                 int          *s_fbr    = (int *)          (strag_slab + sp.fail_by_reason);
                 int          *s_pos    = (int *)          (strag_slab + pos_off);
                 int k = 0;
+                long long strag_sum_ia = 0;
                 for(int a = 0; a < num_active && k < n_strag; a++) {
                     if(d_failed[a] == 2) {
                         s_pos[k] = a;
                         s_idx[k] = d_idx[a];
                         s_failed[k] = 0;
+                        if(check_work_override) {strag_sum_ia += (long long) gravity_last_ninter_get(d_idx[a]);}
                         k++;
                     }
                 }
@@ -3936,7 +3986,8 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
                 memset(s_fbr, 0, GRAV_PACKET_FAIL_REASONS * sizeof(int));
                 int coop_rc = 1;
                 if(n_compact > 0) {
-                    const bool single_per_team = (gpu_grav_coop_wants_single(n_compact) != 0);
+                    const long long strag_mean_ia = check_work_override ? (strag_sum_ia / (long long) n_compact) : 0LL;
+                    const bool single_per_team = (gpu_grav_coop_wants_single(n_compact, strag_mean_ia) != 0);
                     if(single_per_team) {
                         GpuGravPacketWalk<GravPacketSingleTeamPolicy> f;
                         f.ctx = ctx; f.d_idx = s_idx; f.n_cand = n_compact;

@@ -135,6 +135,7 @@ struct SinkEnv2Spec {
      * ==================================================================== */
 
     static constexpr const char *loop_name = "sink_env2";
+    static constexpr int          modeb_omp_work_per_active = 16; /* sink neighborhoods are large; count each active as 16 units of neighbour work */
     static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::BitwiseReadonly; /* i-side AccumData only (const j-pointer, MgasBulge/MstarBulge sums); no j-write -> threaded eval bit-identical */
     /* Legacy detector label preserved; differs from loop_name. Predates the
      * runner-template loop_name convention. Without this, the runner default

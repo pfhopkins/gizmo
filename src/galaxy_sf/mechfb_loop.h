@@ -143,6 +143,7 @@ struct MechFBDeviceContext : NeighborLoopDeviceContextBase {
 struct MechFBSpec {
     /* Identity */
     static constexpr const char *loop_name = "mechfb";
+    static constexpr int          modeb_omp_work_per_active = 16; /* multi-pass feedback search walks ~10^2-10^3 neighbors/star; count each active as 16 units of neighbour work */
     /* Eval-thread tier: every j-side write is a Kokkos::atomic_* into the
      * MechFBGasDelta buffer (gd) — atomic_add for the reductions (m/TE/KE/Z/p/
      * CR/N/dust injected), atomic_max for max_source_wakeup (order-invariant).

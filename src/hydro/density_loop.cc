@@ -805,7 +805,13 @@ void density(void)
      *       so the legacy `Left[i] = Right[i] = 0` is already covered. */
     gpu_particles_arena_invalidate();
     {
-        for (int i : active_list_concat) {
+        const size_t n_act_dens = active_list_concat.size();
+        const int *act_dens_ptr = active_list_concat.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_act_dens))
+#endif
+        for (size_t idx = 0; idx < n_act_dens; ++idx) {
+            const int i = act_dens_ptr[idx];
 #ifdef SINK_PARTICLES
             P[i].SwallowID = 0;
 #ifdef SINGLE_STAR_SINK_DYNAMICS

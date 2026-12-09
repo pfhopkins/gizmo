@@ -639,6 +639,7 @@ struct SinkSwkSpec {
      * ==================================================================== */
 
     static constexpr const char *loop_name = "sink_swk";
+    static constexpr int          modeb_omp_work_per_active = 16; /* sink neighborhoods are large; count each active as 16 units of neighbour work */
     static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::EpsilonAtomic; /* a cell is drained only by the one sink whose ID it carries in SwallowID, so the read-then-add on its mass has a single writer; the kicks to unswallowed neighbours are order-independent atomics */
 
     static constexpr int                     search_mode        = MODE_B_SEARCH_SYMMETRIC;
