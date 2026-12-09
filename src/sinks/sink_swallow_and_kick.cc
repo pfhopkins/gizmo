@@ -470,7 +470,9 @@ void get_wind_spawn_direction(int i, int num_spawned_this_call, int mode, Vec3<d
 static double get_spawned_cell_launch_speed(int i, struct particle_data *pp, double ssp_ejecta_age,
                                             double &sne_cr_source_speed)
 {
+#ifndef GALSF_FB_MECHANICAL_SNE_SPAWN
     (void)ssp_ejecta_age;
+#endif
     sne_cr_source_speed = 0.;
     double v_magnitude = All.Sink_outflow_velocity; // velocity of the jet: default mode is to set this manually to a specific value in physical units
 

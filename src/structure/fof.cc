@@ -1667,6 +1667,9 @@ void fof_make_sink_particles(void)
 #endif
 #ifdef SINK_WIND_SPAWN
         P[import_indices[n]].unspawned_wind_mass = 0;
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+        P[import_indices[n]].unspawned_snia_mass = 0;
+#endif
 #ifdef SINGLE_STAR_FB_JETS
         P[import_indices[n]].unspawned_jet_mass = 0; /* slots are reused, so zeroing at allocation is not enough */
 #endif
