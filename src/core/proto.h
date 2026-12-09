@@ -894,7 +894,9 @@ void sink_accretion(void);
 #ifdef SINK_WIND_SPAWN
 void get_random_orthonormal_basis(int i, uint64_t site_salt, uint64_t event, Vec3<double>& nx, Vec3<double>& ny, Vec3<double>& nz);
 void get_wind_spawn_direction(int i, int num_spawned_this_call, int mode, Vec3<double>& ny, Vec3<double>& nz, Vec3<double>& veldir, Vec3<double>& dpdir);
-double get_spawned_cell_launch_speed(int i, struct particle_data *pp);
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+bool fire_sn_spawn_ready(int i);
+#endif
 #ifdef MAGNETIC
 void get_wind_spawn_magnetic_field(int j, int mode, Vec3<double>& ny, Vec3<double>& nz, Vec3<double>& dpdir, double d_r);
 #endif
@@ -1148,6 +1150,7 @@ void mechanical_fb_calculate_eventrates_Rprocess(int i, double dt);
 void mechanical_fb_calculate_eventrates_Agetracers(int i, double dt);
 void particle2in_addFB_SNe(struct addFB_evaluate_data_in_ *in, int i);
 int SNe_are_type_Ia(double t_gyr);
+double SNe_core_collapse_max_age_Gyr();
 double SNe_energy_per_event(int i, int SNeIaFlag);
 void particle2in_addFB_winds(struct addFB_evaluate_data_in_ *in, int i);
 void particle2in_addFB_Rprocess(struct addFB_evaluate_data_in_ *in, int i);

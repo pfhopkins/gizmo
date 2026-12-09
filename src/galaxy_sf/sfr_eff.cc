@@ -550,6 +550,9 @@ void star_formation_parent_routine(void)
 #endif
 #ifdef SINK_WIND_SPAWN
                         P[i_star].unspawned_wind_mass = 0;
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+                        P[i_star].unspawned_snia_mass = 0;
+#endif
 #ifdef SINGLE_STAR_FB_JETS
                         P[i_star].unspawned_jet_mass = 0; /* slots are reused, so zeroing at allocation is not enough */
 #endif

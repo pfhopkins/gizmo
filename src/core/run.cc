@@ -678,6 +678,11 @@ void calculate_non_standard_physics(void)
     {
         sink_accretion();
 #ifdef SINK_WIND_SPAWN
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+        for(int i : ActiveParticleList) {
+            if(fire_sn_spawn_ready(i)) {Max_Unspawned_MassUnits_fromSink = DMAX(Max_Unspawned_MassUnits_fromSink, 2.); break;}
+        }
+#endif
         double Max_Unspawned_MassUnits_fromSink_global;
         MPI_Allreduce(&Max_Unspawned_MassUnits_fromSink, &Max_Unspawned_MassUnits_fromSink_global, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
         if(Max_Unspawned_MassUnits_fromSink_global > 1)
@@ -686,12 +691,6 @@ void calculate_non_standard_physics(void)
             rearrange_particle_sequence();
             Max_Unspawned_MassUnits_fromSink=Max_Unspawned_MassUnits_fromSink_global=0.;
         }
-#if defined(GALSF_FB_MECHANICAL_SNE_SPAWN)
-        {int i; for(i=0;i<NumPart;i++) {if(P[i].Type != 4) {continue;}
-            double n_unspawned = P[i].unspawned_wind_mass / ((SINK_WIND_SPAWN)*target_mass_for_wind_spawning(i)); // number of spawned gas cells that can be made from the mass in the reservoir
-            if(n_unspawned> Max_Unspawned_MassUnits_fromSink) {Max_Unspawned_MassUnits_fromSink = n_unspawned;} // track the maximum integer number of elements this sink could spawn
-        }}
-#endif
 #endif
         gizmo_exit_bad_stop_if_requested("run:after_sinks"); cpu_charge(CPU_SINKS, measure_time());
     }

@@ -3798,6 +3798,12 @@ void read_parameter_file(char *fname)
     {
         if(ThisTask==0) {printf("CourantFac must be >0 and <0.5 to ensure stability \n");} endrun(1);
     }
+#ifdef CR_DYNAMICAL_INJECTION_IN_SNE
+    if(!(All.CosmicRay_SNeFraction >= 0. && All.CosmicRay_SNeFraction < 1.))
+    {
+        if(ThisTask == 0) {printf("CosmicRay_SNeFraction must be in [0, 1) to retain kinetic ejecta energy\n");} endrun(1);
+    }
+#endif
     if(All.NeighborLoopModeBThresholdSum < -1)
     {
         if(ThisTask==0) {printf("NeighborLoopModeBThresholdSum must be >= -1 (-1 = unset/use per-loop defaults, 0 = disable Mode B on adaptive paths, positive = threshold)\n");} endrun(1);

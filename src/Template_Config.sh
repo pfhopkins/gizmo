@@ -753,6 +753,6 @@
 #-------------------------------- misc dev flags needing to be incorporated here (in testing)
 #CRFLUID_INJECTION_AT_SHOCKS=(0.1)          #- inject CRs (using standard spectra) at resolved shocks throughout simulation. value=maximum fraction of shock energy flux to convert to accelerated CRs. currently using hard threshold of >Mach 5, >100 km/s shock velocity, along with spurious shock detection. coded by PFH, in testing
 #DILATION_FOR_STELLAR_KINEMATICS_ONLY       #- special version of time dilation designed for stellar kinematics in e.g. dense star clusters or galaxy centers
-#GALSF_FB_MECHANICAL_SNE_SPAWN              # (experimental) supernovae from ordinary star particles (type 4) deliver half their ejecta mass as spawned gas cells of 0.5 Msun, the rest coupled as mechanical feedback. Cosmic rays from SNe (if evolved) are carried by both in the same proportion. Requires GALSF_FB_MECHANICAL, GALSF_FB_FIRE_STELLAREVOLUTION (which sets the SNe properties), and SINK_WIND_SPAWN (whose value sets how many cells are spawned at once).
+#GALSF_FB_MECHANICAL_SNE_SPAWN              # (experimental) FIRE Type-4 supernovae spawn half their ejecta in equal-mass antipodal pairs and couple the other half mechanically. Typical cells target 0.5 Msun; an isolated Ia launches two 0.35 Msun cells. Use FIRE stellar evolution, mechanical feedback and sink wind spawning (e.g., FIRE_PHYSICS_DEFAULTS=3 with FIRE_BHS).
 ####################################################################################################-
 
