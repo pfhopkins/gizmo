@@ -134,15 +134,18 @@ def test_records_fresh_start(built, nranks):
         assert np.linalg.norm(v0[j]) * T_END >= 2 * BOX
         dx = (d["x"][idx[int(i0[j])]] - (x0[j] + v0[j] * T_END) + 0.5 * BOX) % BOX - 0.5 * BOX
         assert np.max(np.abs(dx)) < 0.1, f"field star {i0[j]} is {dx} off its path"
-    # on-the-fly FOF/SUBFIND took stars into groups
-    cats = sorted(glob.glob(str(TEST_DIR / f"output_r{nranks}" / "groups_*" / "*.hdf5")))
-    assert cats, "no FOF/SUBFIND catalogue written"
-    n4 = 0
-    for c in cats:
-        with h5py.File(c, "r") as F:
-            if "Group/GroupLenType" in F:
-                n4 += int(F["Group/GroupLenType"][:, 4].sum())
-    assert n4 > 0, f"no group holds a star in {cats}"
+    # on-the-fly FOF/SUBFIND took the stars riding the clumps into groups, in every catalogue (member IDs; the SUBFIND
+    # catalogue writes no GroupLenType)
+    ride = set(int(i) for i in i0[:2 * N_RIDE])
+    dirs = sorted(glob.glob(str(TEST_DIR / f"output_r{nranks}" / "groups_*")))
+    assert dirs, "no FOF/SUBFIND catalogue written"
+    for g in dirs:
+        members = set()
+        for c in sorted(glob.glob(g + "/sub_*.hdf5")):
+            with h5py.File(c, "r") as F:
+                for k in F["IDs"].keys():
+                    members.update(F["IDs"][k][:].astype(np.int64).tolist())
+        assert ride <= members, f"{g}: {len(ride - members)} of {len(ride)} stars riding the clumps are in no group"
 
 
 def test_records_restart(built):
