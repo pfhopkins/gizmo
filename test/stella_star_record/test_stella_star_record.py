@@ -4,7 +4,7 @@ Stars read from the initial conditions (INPUT_READ_STELLA_STARS) keep their draw
 exactly: at 1 and 4 ranks, while 20 of them cross the periodic box about three times (they change domains) and 20 ride two
 dark-matter clumps that on-the-fly FOF/SUBFIND takes into groups (the redistribution moves them between ranks), and across a
 restart (RestartFlag 1). ICs missing a dataset, or with a birth metallicity of zero, stop the run. The IC values are float32-exact,
-so every comparison is exact."""
+so every comparison is exact. The Type-4 particle that is not a single star takes init.cc's random formation time, as without the flag."""
 import glob
 import os
 import shutil
@@ -23,6 +23,42 @@ TEST_NAME = "stella_star_record"
 TEST_DIR = Path("test") / TEST_NAME
 PARAMS = f"{TEST_NAME}.params"
 T_END, T_MID = 0.01, 0.005
+UNIT_TIME_IN_GYR = (3.085678e21 / 1.0) / 1.0e5 / (1.e9 * 3.155e7)  # constants.h, HubbleParam 1
+INIT_STELLAR_AGE_GYR = 10.0  # InitStellarAge default (not in the parameter file)
+POS_OTHER = (0.5, 0.5, 0.5)  # make_stella_star_record_ics.py
+
+
+def stochastic_age(star_id, pos):
+    """init.cc's formation time of a Type 4 particle that is not a single star (GALSF + METALS define
+    INIT_STELLAR_METALS_AGES_DEFINED): -2 InitStellarAge / UNIT_TIME_IN_GYR x particle_random_number(i,
+    gizmo_loop_rng_salt("initial_stellar_age"), 0, 0); key = identity (ID, child 0, generation 0), type 4, float32 position"""
+    M = (1 << 64) - 1
+
+    def splitmix(x):
+        z = (x + 0x9e3779b97f4a7c15) % (M + 1)
+        z = ((z ^ (z >> 30)) * 0xbf58476d1ce4e5b9) % (M + 1)
+        z = ((z ^ (z >> 27)) * 0x94d049bb133111eb) % (M + 1)
+        return z ^ (z >> 31)
+
+    def combine(a, v):
+        return splitmix((a ^ v) % (M + 1))
+
+    def bits(x):
+        return int(np.array([x], dtype=np.float64).view(np.uint64)[0])
+
+    salt = 0xcbf29ce484222325
+    for ch in b"initial_stellar_age":
+        salt = ((salt ^ ch) * 0x100000001b3) % (M + 1)
+    cx, cy, cz = (bits(float(np.float32(x))) for x in pos)
+    h = (cx * 0x9E3779B97F4A7C15) % (M + 1)
+    h ^= (cy + 0xBF58476D1CE4E5B9 + ((h << 6) % (M + 1)) + (h >> 2)) % (M + 1)
+    h ^= (cz + 0x94D049BB133111EB + ((h << 6) % (M + 1)) + (h >> 2)) % (M + 1)
+    h ^= h >> 31
+    key = combine(combine(combine(combine(combine(0, 0), 0), star_id), 4), h)
+    counter = combine(combine(salt, 0), 0)
+    k = ((key << 32) | (key >> 32)) % (M + 1)
+    r = (splitmix(splitmix(k ^ counter)) >> 11) * (1.0 / 9007199254740992.0)
+    return -2.0 * INIT_STELLAR_AGE_GYR / UNIT_TIME_IN_GYR * r
 
 
 def _params(test_dir, name, **over):
@@ -74,7 +110,8 @@ def _check_snapshot(snap, ic):
         bad = np.nonzero(got != want)[0]
         assert not len(bad), f"{snap}: {name} differs for {len(bad)} stars, first ID {ic['ids'][bad[0]]}: {got[bad[0]]!r} vs {want[bad[0]]!r}"
     o = idx[ic["id_other"]]
-    assert d["M"][o] == 0 and d["Z"][o] == 0 and d["tf"][o] == 0, f"{snap}: the Type-4 particle without a drawn mass kept {d['M'][o]}, {d['Z'][o]}, {d['tf'][o]}"
+    tf_draw = stochastic_age(ic["id_other"], POS_OTHER)  # not a single star: init.cc's age draw, as without the flag
+    assert d["M"][o] == 0 and d["Z"][o] == 0 and d["tf"][o] == tf_draw, f"{snap}: the Type-4 particle without a drawn mass has {d['M'][o]}, {d['Z'][o]}, {d['tf'][o]!r} (draw {tf_draw!r})"
     return d
 
 
