@@ -82,14 +82,15 @@ GHOST_WRITEBACK_BUNDLE_END(hydro_force)
 /* ============================================================================
  * DeviceContext lifecycle.
  *
- * populate_device_context: allocate UVM TimeBinActive_uvm[TIMEBINS] + the
- *   single-int need_wakeup_uvm; copy host TimeBinActive[] into the UVM
- *   array; init need_wakeup to 0.
+ * populate_device_context: acquire pooled UVM TimeBinActive_uvm[TIMEBINS] +
+ *   single-int need_wakeup_uvm (safe because HydroForceSpec calls never nest
+ *   concurrently on a rank); copy host TimeBinActive[] and init need_wakeup=0.
  *
  * cleanup_device_context: OR the device-set wakeup flag into the global
  *   NeedToWakeupParticles_local (the AGS pattern — call-level event
  *   propagation lives here, not in apply_active_writeback or the
- *   toplevel caller). Free both UVM allocations.
+ *   toplevel caller). Keep pooled UVM slots for reuse (released before
+ *   Kokkos::finalize() via hydro_force_device_ctx_pool_release()).
  * ========================================================================== */
 
 /* Persistent tiny SharedSpace pool for TimeBinActive_uvm[TIMEBINS] + need_wakeup_uvm[1]

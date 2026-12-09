@@ -102,7 +102,7 @@ static inline void host_atomic_add_fp(T *addr, T val)
 }
 
 template <typename T>
-static inline void host_atomic_max_fp(T *addr, T val)
+static inline T host_atomic_max_fp(T *addr, T val)
 {
     if constexpr (sizeof(T) == sizeof(uint64_t))
     {
@@ -112,9 +112,10 @@ static inline void host_atomic_max_fp(T *addr, T val)
         while(val > old_val)
         {
             if(__atomic_compare_exchange_n(reinterpret_cast<uint64_t *>(addr), &old_bits, val_bits,
-                                           true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {return;}
+                                           true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {return val;}
             memcpy(&old_val, &old_bits, sizeof(T));
         }
+        return old_val;
     }
     else
     {
@@ -124,9 +125,10 @@ static inline void host_atomic_max_fp(T *addr, T val)
         while(val > old_val)
         {
             if(__atomic_compare_exchange_n(reinterpret_cast<uint32_t *>(addr), &old_bits, val_bits,
-                                           true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {return;}
+                                           true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {return val;}
             memcpy(&old_val, &old_bits, sizeof(T));
         }
+        return old_val;
     }
 }
 
@@ -211,15 +213,16 @@ static void force_update_tree_local_host_omp(int domain_list_cap)
 #ifdef SINK_NODE_MOTION_TRACKED
             for(int k = 0; k < 3; k++) {host_atomic_add_fp(&Extnodes[no].sink_dp[k], sink_dp[k]);}
 #endif
-            host_atomic_max_fp(&Extnodes[no].vmax, vmax);
-            force_soa_mark_kick_atomic(no, vmax);
-            if((__atomic_load_n(&Nodes[no].u.d.bitflags, __ATOMIC_RELAXED) & (1 << BITFLAG_NODEHASBEENKICKED)) == 0)
+            const MyFloat node_vmax = host_atomic_max_fp(&Extnodes[no].vmax, vmax);
+            force_soa_mark_kick_atomic(no, node_vmax);
+            unsigned int bf = __atomic_load_n(&Nodes[no].u.d.bitflags, __ATOMIC_RELAXED);
+            if((bf & (1u << BITFLAG_NODEHASBEENKICKED)) == 0u)
             {
-                __atomic_fetch_or(&Nodes[no].u.d.bitflags, (1 << BITFLAG_NODEHASBEENKICKED), __ATOMIC_RELAXED);
+                bf = __atomic_fetch_or(&Nodes[no].u.d.bitflags, (1u << BITFLAG_NODEHASBEENKICKED), __ATOMIC_RELAXED);
             }
             __atomic_store_n(&Extnodes[no].Ti_lastkicked, ti_now, __ATOMIC_RELAXED);
 
-            if(Nodes[no].u.d.bitflags & (1 << BITFLAG_TOPLEVEL))
+            if(bf & (1u << BITFLAG_TOPLEVEL))
             {
                 if(__atomic_exchange_n(&Extnodes[no].Flag, gflag, __ATOMIC_ACQ_REL) != gflag)
                 {
@@ -234,6 +237,8 @@ static void force_update_tree_local_host_omp(int domain_list_cap)
     if(DomainNumChanged > domain_list_cap) {DomainNumChanged = domain_list_cap;}
 }
 
+static constexpr long long FORCE_UPDATE_HOST_OMP_MIN_KICKS = 256;
+
 void force_update_tree(void)
 {
     /* Two tests.  The count: small updates stay on the host to avoid device launch overhead,
@@ -244,8 +249,9 @@ void force_update_tree(void)
      * (gpu_force_drift_nodes). A tree built after that drift is exempt: the build rewrote every
      * node and every mirror.
      * On host-resident AoS trees (GPU_TREE_NODE_ARRAYS_PLACEMENT != 2, e.g. Frontier MI250X over
-     * 36 GB/s IF), always keep kicks on host OpenMP (matching gpu_force_drift_nodes_ex) to avoid
-     * GPU<->CPU XNACK migration storms of hundreds of MB of top-tree Nodes[]/Extnodes[] pages. */
+     * 36 GB/s IF), default runs keep kicks on host OpenMP (matching gpu_force_drift_nodes_ex) to
+     * avoid GPU<->CPU XNACK migration storms of top-tree Nodes[]/Extnodes[] pages, while honoring
+     * explicit TreeUpdateHostBelowActive == 0 to force the device route when requested. */
     const int host_drifted_nodes_now = !gpu_gravity_tree_nodes_current_at(All.Ti_Current)
                                        && (force_host_lazy_drift_ti() == All.Ti_Current);
     const long long n_kicks = (long long) ActiveParticleList.size();
@@ -253,8 +259,7 @@ void force_update_tree(void)
                                ? n_kicks : (long long) NumForceUpdateAtSyncPoint;
     const int few_updates = All.TreeUpdateHostBelowActive > 0 && n_update < All.TreeUpdateHostBelowActive;
 #if !defined(GPU_TREE_NODE_ARRAYS_PLACEMENT) || (GPU_TREE_NODE_ARRAYS_PLACEMENT != 2)
-    const int to_host = 1;
-    (void) host_drifted_nodes_now; (void) few_updates;
+    const int to_host = host_drifted_nodes_now || few_updates || (All.TreeUpdateHostBelowActive != 0);
 #else
     const int to_host = host_drifted_nodes_now || few_updates;
 #endif
@@ -267,7 +272,7 @@ void force_update_tree(void)
         DomainNumChanged = 0;
         const int domain_list_cap = (NTopnodes > NTopleaves) ? NTopnodes : NTopleaves;
         DomainList = (int *) mymalloc("DomainList", (size_t)(domain_list_cap > 0 ? domain_list_cap : 1) * sizeof(int));
-        if(n_kicks >= 256)
+        if(n_kicks >= FORCE_UPDATE_HOST_OMP_MIN_KICKS)
         {
             force_update_tree_local_host_omp(domain_list_cap);
         }
@@ -412,10 +417,10 @@ void force_kick_node(int i, Vec3<MyDouble>& dp)
 /* TopNodeKick is declared in forcetree.h so gpu_force_finish_kick_apply() shares the layout. */
 namespace {
 /* Host-DRAM shadow of top-tree topology (father, BITFLAG_DEPENDS_ON_LOCAL_ELEMENT) plus
- * local monotonic validity/dedup stamps. Populated lazily per touched node within each
- * treebuild generation so tiny-N first kicks stay O(N_touched) (no O(NTopnodes) scan),
- * while repeated kicks on the same tree serve topology directly from CPU cache without
- * re-reading GPU-resident Nodes[] pages over XNACK. */
+ * local monotonic validity/dedup stamps. Populated eagerly in parallel on treebuild while
+ * Nodes[] are hot in host DRAM (with lazy per-node fallback if a call arrives without the
+ * treebuild hook), so force_finish_kick_nodes() serves topology directly from CPU cache
+ * without re-reading Nodes[] pages over XNACK. */
 static std::vector<int> g_kick_top_father;
 static std::vector<unsigned char> g_kick_top_depends;
 static std::vector<unsigned int> g_kick_top_valid;

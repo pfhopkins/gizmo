@@ -1172,7 +1172,11 @@ static void gizmo_gpu_free_device_impl(void *ptr, int do_fence)
 
 extern "C" void gizmo_gpu_free_device(void *ptr) {gizmo_gpu_free_device_impl(ptr, 1);}
 extern "C" void gizmo_gpu_free_device_unfenced(void *ptr) {gizmo_gpu_free_device_impl(ptr, 0);}
+extern "C" void gizmo_gpu_fence_device(void) {Kokkos::fence("gizmo_gpu_fence_device");}
 
+/* Host->device copy ordered on Kokkos::DefaultExecutionSpace (not across unrelated
+   non-default streams). Callers using separate execution-space instances must fence
+   those instances explicitly before reusing dst_device. */
 extern "C" void gizmo_gpu_copy_to_device(void *dst_device, const void *src_host, size_t nbytes)
 {
     if(nbytes == 0) {return;}

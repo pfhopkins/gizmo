@@ -2000,6 +2000,7 @@ nlr_stage_external_csr_into_gnl(const nlr_external_csr *ext,
     memcpy(gnl->d_active, ext->active_indices,   act_bytes);
 
     if(pairs > 0) {
+        /* Ordered on Kokkos::DefaultExecutionSpace (all Mode-A kernels consume gnl on the default stream). */
         Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
             h_n(ext->neighbors, (size_t)pairs);
         Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
@@ -2121,17 +2122,24 @@ static void *nlr_modea_acquire_pinned_accum(size_t bytes)
         g_nlr_modea_accum_in_use = true;
         return g_nlr_modea_accum_host;
     }
-    /* Grow in bounded steps up to the cap; allocate replacement before releasing old? No, free old first to stay within cap. */
+    size_t alloc_bytes = (g_nlr_modea_accum_bytes > 0) ? g_nlr_modea_accum_bytes : ((size_t)1 << 20);
+    while(alloc_bytes < bytes && alloc_bytes < NLR_MODE_A_PINNED_ACCUM_CAP_BYTES) {
+        alloc_bytes = (alloc_bytes <= NLR_MODE_A_PINNED_ACCUM_CAP_BYTES / 2)
+                      ? (alloc_bytes * 2) : NLR_MODE_A_PINNED_ACCUM_CAP_BYTES;
+    }
+    if(alloc_bytes < bytes) { alloc_bytes = bytes; }
+    if(alloc_bytes > NLR_MODE_A_PINNED_ACCUM_CAP_BYTES) { alloc_bytes = NLR_MODE_A_PINNED_ACCUM_CAP_BYTES; }
     if(g_nlr_modea_accum_host) {
         gizmo_gpu_free_pinned_host(g_nlr_modea_accum_host);
         gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, -(long long)g_nlr_modea_accum_bytes);
         g_nlr_modea_accum_host  = nullptr;
         g_nlr_modea_accum_bytes = 0;
     }
-    size_t alloc_bytes = bytes;
-    if(alloc_bytes < ((size_t)1 << 20)) { alloc_bytes = (size_t)1 << 20; }
-    if(alloc_bytes > NLR_MODE_A_PINNED_ACCUM_CAP_BYTES) { alloc_bytes = NLR_MODE_A_PINNED_ACCUM_CAP_BYTES; }
     void *p = gizmo_gpu_alloc_pinned_host(alloc_bytes, "modea_accum_pinned_host");
+    if(!p && alloc_bytes > bytes) {
+        alloc_bytes = bytes;
+        p = gizmo_gpu_alloc_pinned_host(alloc_bytes, "modea_accum_pinned_host");
+    }
     if(!p) { return nullptr; }
     g_nlr_modea_accum_host   = p;
     g_nlr_modea_accum_bytes  = alloc_bytes;
@@ -7693,11 +7701,18 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
             bool ran_parallel = false;
             if constexpr (nlr_mode_d_iterates_on_device_v<Spec>) {
                 if (gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_compacted)) {
-                    std::vector<unsigned char> keep_flag((size_t) n_compacted, 0u);
-                    std::vector<int> bad_status((size_t) n_compacted, 0);
-                    int any_bad = 0;
+                    std::vector<unsigned char> keep_flag;
+                    std::vector<int> bad_status;
+                    bool alloc_ok = true;
+                    try {
+                        keep_flag.assign((size_t) n_compacted, 0u);
+                        bad_status.assign((size_t) n_compacted, 0);
+                    } catch (const std::bad_alloc &) {
+                        alloc_ok = false;
+                    }
+                    if (alloc_ok) {
 #ifdef _OPENMP
-                    #pragma omp parallel for schedule(dynamic, 64) reduction(|:any_bad)
+                    #pragma omp parallel for schedule(dynamic, 64)
 #endif
                     for (int k = 0; k < n_compacted; k++) {
                         const int slot = drv.active_set_uvm[sg][k];
@@ -7720,7 +7735,6 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
                         } else {
                             keep_flag[(size_t) k] = 2u;
                             bad_status[(size_t) k] = (int) r.status;
-                            any_bad = 1;
                         }
                     }
                     for (int k = 0; k < n_compacted; k++) {
@@ -7743,8 +7757,8 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
                             endrun(81206);
                         }
                     }
-                    (void) any_bad;
                     ran_parallel = true;
+                    }
                 }
             }
             if (!ran_parallel) {

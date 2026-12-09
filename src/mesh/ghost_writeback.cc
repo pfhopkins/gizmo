@@ -61,9 +61,9 @@
  * so no reverse-comm is needed. The runner's nlr_path_uses_imported_ghosts
  * predicate gates the begin_bundle/end_bundle calls to Mode A only.
  *
- * Legacy invalidation timing preserved exactly:
+ * Legacy invalidation timing preserved (with zero-record short-circuit):
  *   begin: arena_invalidate only when num_ghosts > 0
- *   end:   arena_invalidate only when NTask > 1
+ *   end:   arena_invalidate when NTask > 1 and at least one rank sends a record
  *   end:   register_writeback always (when bundle non-empty)
  * ========================================================================== */
 

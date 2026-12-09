@@ -447,25 +447,15 @@ static void transport_substep_cache_release(void)
 {
     transport_substep_kick_hbm_flush_and_release(P, CellP);
     hydro_substep_dev_cache_release();
-    int fenced = 0;
-    if(g_substep_grad_weights) {
-        if(!fenced) {gizmo_gpu_free_device(g_substep_grad_weights); fenced = 1;}
-        else        {gizmo_gpu_free_device_unfenced(g_substep_grad_weights);}
-        g_substep_grad_weights = NULL;
+    if(g_substep_grad_weights || g_substep_geom || g_substep_vsig) {
+        gizmo_gpu_fence_device();
     }
+    if(g_substep_grad_weights) {gizmo_gpu_free_device_unfenced(g_substep_grad_weights); g_substep_grad_weights = NULL;}
     g_substep_grad_weight_pairs = 0;
-    if(g_substep_geom) {
-        if(!fenced) {gizmo_gpu_free_device(g_substep_geom); fenced = 1;}
-        else        {gizmo_gpu_free_device_unfenced(g_substep_geom);}
-        g_substep_geom = NULL;
-    }
+    if(g_substep_geom) {gizmo_gpu_free_device_unfenced(g_substep_geom); g_substep_geom = NULL;}
     g_substep_geom_pairs = 0;
     g_substep_geom_active = 0;
-    if(g_substep_vsig) {
-        if(!fenced) {gizmo_gpu_free_device(g_substep_vsig); fenced = 1;}
-        else        {gizmo_gpu_free_device_unfenced(g_substep_vsig);}
-        g_substep_vsig = NULL;
-    }
+    if(g_substep_vsig) {gizmo_gpu_free_device_unfenced(g_substep_vsig); g_substep_vsig = NULL;}
 }
 
 static int transport_substep_later_row_limit(long long *total_rows_out);
@@ -725,12 +715,14 @@ static void transport_level_sort_rows(int n_classes)
     std::vector<int> old_active(gizmo_sym_active_indices, gizmo_sym_active_indices + n_rows);
     std::vector<int64_t> old_offsets(offsets, offsets + n_rows + 1);
     int *old_neighbors_raw = (total_pairs > 0) ? (int *)malloc((size_t)total_pairs * sizeof(int)) : NULL;
-    std::vector<int> old_neighbors_vec;
-    int *old_neighbors_ptr = old_neighbors_raw;
-    if(total_pairs > 0 && !old_neighbors_ptr) {
-        old_neighbors_vec.assign(neighbors, neighbors + total_pairs);
-        old_neighbors_ptr = old_neighbors_vec.data();
-    } else if(total_pairs > 0) {
+    if(total_pairs > 0 && !old_neighbors_raw) {
+        gizmo_request_controlled_stop(7717,
+            "transport_level_sort_rows: out of host memory copying neighbor list",
+            __FILE__, __LINE__, __FUNCTION__);
+        g_level_rows.n_classes = 0;
+        return;
+    }
+    if(total_pairs > 0) {
         const int64_t chunk = 65536;
         const int64_t n_chunks = (total_pairs + chunk - 1) / chunk;
 #ifdef _OPENMP
@@ -739,7 +731,7 @@ static void transport_level_sort_rows(int n_classes)
         for(int64_t b = 0; b < n_chunks; b++) {
             const int64_t beg = b * chunk;
             const int64_t cnt = ((total_pairs - beg) < chunk) ? (total_pairs - beg) : chunk;
-            memcpy(old_neighbors_ptr + beg, neighbors + beg, (size_t)cnt * sizeof(int));
+            memcpy(old_neighbors_raw + beg, neighbors + beg, (size_t)cnt * sizeof(int));
         }
     }
     offsets[0] = 0;
@@ -757,7 +749,7 @@ static void transport_level_sort_rows(int n_classes)
         const int aa = old_row_p[r];
         const int64_t len = old_off_p[aa + 1] - old_off_p[aa];
         gizmo_sym_active_indices[r] = old_act_p[aa];
-        if(len > 0) {memcpy(neighbors + offsets[r], old_neighbors_ptr + old_off_p[aa], (size_t)len * sizeof(int));}
+        if(len > 0) {memcpy(neighbors + offsets[r], old_neighbors_raw + old_off_p[aa], (size_t)len * sizeof(int));}
     }
     if(old_neighbors_raw) {free(old_neighbors_raw);}
 }
