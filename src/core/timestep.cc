@@ -1330,6 +1330,10 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 #endif
         if(dt_stellar_evol < 1.e-6) {dt_stellar_evol = 1.e-6;}
         dt_stellar_evol /= (UNIT_TIME_IN_GYR); // convert to code units //
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+        /* Stellar evolution and feedback run on the undilated physical clock. */
+        dt_stellar_evol *= timestep_dilation_factor(p, P);
+#endif
         if(dt_stellar_evol>0) {if(dt_stellar_evol<dt) {dt = dt_stellar_evol;}}
     }
 #endif
@@ -1454,9 +1458,29 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 
     if(dt >= dt_displacement) {dt = dt_displacement;}
 
+    double dt_min_policy = All.MinSizeTimestep;
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    const double stellar_dilation = timestep_dilation_factor(p, P);
+    if(P[p].Type == 4 && stellar_dilation < 1.) {
+        /* get_timestep returns the local (dilated) interval. Bound the raw
+           interval used by the external-force add-back before converting. */
+        double external_accel = (P[p].GravAccel - P[p].acc_of_nearest_special).norm();
+#ifdef PMGRID
+        external_accel += P[p].GravPM.norm(); /* conservative bound; the PM kick itself has its own clock */
+#endif
+        const double h = KERNEL_CORE_SIZE * ForceSoftening_KernelRadius(p);
+        if(external_accel > 0. && h > 0.) {
+            const double dt_external = sqrt(2. * All.ErrTolIntAccuracy * All.cf_atime * h / (external_accel * All.cf_a2inv));
+            dt = DMIN(dt, dt_external * All.cf_hubble_a * stellar_dilation);
+        }
+        dt = DMIN(dt, stellar_dilation * DMIN(All.MaxSizeTimestep, dt_displacement));
+        dt_min_policy *= stellar_dilation;
+    }
+#endif
+
     /* "Below two ticks of the integer timeline", compared in floating point: a step far longer than the run
        (MaxSizeTimestep >> TimeMax - TimeBegin) would overflow the integer conversion; the cap below handles it. */
-    if((dt < All.MinSizeTimestep) || !(dt / All.Timebase_interval >= 2.0))
+    if((dt < dt_min_policy) || !(dt / All.Timebase_interval >= 2.0))
     {
         PRINT_WARNING("Timestep wants to be below the limit `MinSizeTimestep'");
         double agrav_pm=0, agrav = P[p].GravAccel.norm() * All.cf_a2inv;
@@ -1502,7 +1526,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
                 __FILE__, __LINE__, __FUNCTION__);
         }
 #endif
-        dt = All.MinSizeTimestep;
+        dt = dt_min_policy;
     }
 
     if(dt > 0.5 * TIMEBASE * All.Timebase_interval) {dt = 0.5 * TIMEBASE * All.Timebase_interval;} /* prevent integer timeline overflow */
@@ -1952,6 +1976,17 @@ double return_timestep_dilation_factor(int i, struct particle_data *pp)
 
     if(All.Time <= All.TimeBegin) {return 1;}
     if(i < 0) {return 1;}
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    if(pp[i].Type != 4) {return 1;}
+    double candidate = pp[i].StellarDilationCandidate;
+    if(!(candidate > 0. && candidate < 1.)) {candidate = 1.;}
+    double f_old = pp[i].TimestepDilationFactor;
+    if(!(f_old > 0. && f_old <= 1.)) {f_old = 1.;}
+    /* Ramp the dilation factor by at most a factor of two per step to match
+       the power-of-two timebin hierarchy and avoid abrupt kick transitions. */
+    candidate = DMAX(0.5 * f_old, DMIN(2.0 * f_old, candidate));
+    return DMAX(0.25, DMIN(1.0, candidate));
+#endif
 #ifdef DILATION_FOR_STELLAR_KINEMATICS_ONLY
 #ifdef SPECIAL_POINT_WEIGHTED_MOTION
     if(pp[i].Type != 4 && pp[i].Type != SPECIAL_POINT_TYPE_FOR_NODE_DISTANCES) {return 1;} /* only do cosmological 'stars' type -and- the special smoothing-source-types */

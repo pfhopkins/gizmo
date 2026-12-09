@@ -2959,7 +2959,7 @@ These are miscellaneous flags for de-bugging and special purpose behaviors. If y
 #SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM   # custom nuclear zoom-in/re-simulation module centered on special particles. Cite Hopkins et al., arXiv:2611.38339; contact the developers before adapting it to a new application.
 #SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_TAG_ANCHOR # derive refinement anchor 0 from IC particles with RefinementFlag=1: value 1 follows their mass-weighted COM, value 2 follows the densest tagged gas cell. Requires SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM. Cite Hopkins et al., arXiv:2611.38339.
 #USE_TIMESTEP_DILATION_FOR_ZOOMS    # timestep-dilation framework whose spatial profile must be supplied by the application; the nuclear-zoom module provides one. Cite Hopkins & Most, arXiv:2510.09756, and Hopkins et al., arXiv:2611.38339.
-#DILATION_FOR_STELLAR_KINEMATICS_ONLY       #- special version of time dilation designed for stellar kinematics in e.g. dense star clusters or galaxy centers
+#DILATION_FOR_STELLAR_KINEMATICS_ONLY       #- stellar-only timestep dilation for dense bound star clusters or galactic nuclei. Without SPECIAL_POINT_MOTION or SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM, estimates each Type-4 star's local bound stellar frame during the gravity tree walk, dilating internal relative kinematics while keeping bulk orbital motion and stellar feedback/evolution on the physical clock. Cite Hopkins & Most, arXiv:2510.09756.
 ####################################################################################################
 ```
 

@@ -1737,6 +1737,12 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
     w->leaf_id = 0;
 #endif
     w->node = Nodes[no];     /* full struct copy including all #ifdef payloads */
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    if(!(w->node.u.d.bitflags & (1u << BITFLAG_INTERNAL_TOPLEVEL)) &&
+       NODE_TYPE_PRESENCE(w->node.u.d.bitflags) == (1u << 4)) {
+        w->node.u.d.bitflags |= (1u << BITFLAG_PURE_TYPE4_NODE);
+    }
+#endif
     /* The per-node type-presence bits mean "present and owned by the rank that holds this node",
      * so they must not travel: on the receiver this node describes somebody else's particles, and
      * the receiver's walks only ever look for its own.  Cleared here rather than on arrival so a
@@ -4685,6 +4691,12 @@ static int let_patch_emit_internal_child(int c, const struct DriftKickTableView 
     w.remote_id = c;
     w.leaf_tag = LET_LEAF_TAG_TRUNCATED_AGGREGATE;
     w.node = Nodes[c];
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    if(!(w.node.u.d.bitflags & (1u << BITFLAG_INTERNAL_TOPLEVEL)) &&
+       NODE_TYPE_PRESENCE(w.node.u.d.bitflags) == (1u << 4)) {
+        w.node.u.d.bitflags |= (1u << BITFLAG_PURE_TYPE4_NODE);
+    }
+#endif
     w.node.u.d.bitflags &= ~BITFLAG_TYPEPRESENT_MASK;
     w.extnode = Extnodes[c];
     if(w.node.u.d.bitflags & (1u << BITFLAG_NODEHASBEENKICKED))

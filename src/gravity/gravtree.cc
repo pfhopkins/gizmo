@@ -760,6 +760,9 @@ gravity_walk_attempt:
 #endif
         /* before anything: multiply by G for correct units [be sure operations above/below are aware of this!] */
         P[i].GravAccel *= All.G;
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+        if(P[i].Type == 4) {P[i].acc_of_nearest_special *= All.G;}
+#endif
 #if (SINGLE_STAR_TIMESTEPPING > 0)
         P[i].COM_GravAccel *= All.G;
 #endif
@@ -909,6 +912,31 @@ gravity_walk_attempt:
 #endif
 
     add_analytic_gravitational_forces(); /* add analytic terms, which -CAN- be enabled even if self-gravity is not */
+
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    /* Compute the final stellar dilation candidate after G scaling and analytic/PM
+       external accelerations are in place so external forces are counted consistently. */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for(int ii = 0; ii < (int)ActiveParticleList.size(); ii++) {
+        const int i = ActiveParticleList[ii];
+        if(P[i].Type != 4 || !gravity_treewalk_candidate_prewalk(i, ii)) {continue;}
+        const double b = (double)P[i].StellarDilationBoundWeight;
+        const double a_char = (double)P[i].StellarDilationCharAccel;
+        if(b > 0. && a_char > 0.) {
+            Vec3<double> a_ext_vec = P[i].GravAccel - P[i].acc_of_nearest_special;
+#ifdef PMGRID
+            a_ext_vec += P[i].GravPM;
+#endif
+            const double a_ext = a_ext_vec.norm();
+            const double f_raw = DMAX(0.25, sqrt(a_ext / (a_ext + a_char)));
+            P[i].StellarDilationCandidate = (MyFloat)(1.0 - b * (1.0 - f_raw));
+        } else {
+            P[i].StellarDilationCandidate = 1;
+        }
+    }
+#endif
 
 
     /* Now the force computation is finished: gather timing and diagnostic information */
@@ -1202,6 +1230,11 @@ void subtract_companion_gravity(int i)
 
 #ifdef ADAPTIVE_TREEFORCE_UPDATE
 int needs_new_treeforce(int n){
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    /* A total jerk cannot be assigned to the local stellar force or to the
+       external frame. Refresh both forces while either clock uses the split. */
+    if(P[n].Type == 4 && (timestep_dilation_factor(n, P) < 1. || P[n].StellarDilationCandidate < 1.)) {return 1;}
+#endif
 #ifdef SINGLE_STAR_SINK_DYNAMICS
     if(P[n].Type == 5) {return 1;} // single-star sinks take a full tree force every step: their dynamics are followed more carefully
 #endif

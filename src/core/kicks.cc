@@ -273,9 +273,17 @@ void apply_long_range_kick(integertime tstart, integertime tend)
 {
     int i;
     double dt_gravkick = get_gravkick_factor(tstart, tend, -1, 0);
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    std::vector<int> pm_dilated_stars;
+#endif
 #ifdef _OPENMP
     const int pm_kick_chunk = gizmo_omp_particle_chunk((long long) NumPart);
-#pragma omp parallel for schedule(dynamic, pm_kick_chunk)
+#pragma omp parallel
+    {
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+        std::vector<int> local_dilated;
+#endif
+#pragma omp for schedule(dynamic, pm_kick_chunk) nowait
 #endif
     for(i = 0; i < NumPart; i++)
     {
@@ -292,9 +300,35 @@ void apply_long_range_kick(integertime tstart, integertime tend)
             }
 #endif
             P[i].Vel += dvel;
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+            if(P[i].Type == 4) {
+                P[i].vel_of_nearest_special += dvel;
+                if(timestep_dilation_factor(i, P) < 1.) {
+#ifdef _OPENMP
+                    local_dilated.push_back(i);
+#else
+                    pm_dilated_stars.push_back(i);
+#endif
+                }
+            }
+#endif
             P[i].dp += dvel * P[i].Mass;
         }
     }
+#ifdef _OPENMP
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+        if(!local_dilated.empty()) {
+#pragma omp critical(pm_dilated_stars_merge)
+            pm_dilated_stars.insert(pm_dilated_stars.end(), local_dilated.begin(), local_dilated.end());
+        }
+#endif
+    }
+#endif
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    if(!pm_dilated_stars.empty()) {
+        gravity_note_motion_bound(pm_dilated_stars.data(), (int)pm_dilated_stars.size());
+    }
+#endif
 }
 #endif
 
@@ -651,10 +685,20 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
         double dilation = timestep_dilation_factor(i, P); /* f = 1/a <= 1 */
         if(dilation < 1.) {
             /* the kick above spanned only the fraction f of the raw interval, since dt_gravkick
-               already carries the f. add back the mean kick of the surroundings over the remaining
+               already carries the f. add back the frame or external-force kick over the remaining
                (1-f) of the raw interval, so that only the relative dynamics are dilated */
             double cfac = dt_gravkick * (1./dilation - 1.);
-            P[i].Vel += P[i].acc_of_nearest_special * cfac;
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+            const Vec3<double> frame_accel = P[i].GravAccel - P[i].acc_of_nearest_special;
+#else
+            const Vec3<double> frame_accel = P[i].acc_of_nearest_special;
+#endif
+            const Vec3<double> frame_dv = frame_accel * cfac;
+            P[i].Vel += frame_dv;
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+            dp += mass_new * frame_dv;
+            P[i].vel_of_nearest_special += frame_accel * (dt_gravkick / dilation);
+#endif
         }
 #endif
 

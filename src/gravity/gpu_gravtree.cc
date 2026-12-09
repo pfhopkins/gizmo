@@ -822,6 +822,9 @@ gpu_grav_member_inputs_init(const gpu_grav_walk_ctx_t &ctx, int target, gpu_grav
 
     /* the target's inputs to the shared pair evaluation, fixed for this walk */
     grav_pair_tgt_t tgt{}; tgt.ptype = ptype; tgt.pmass = pmass; tgt.h = soft; tgt.zeta = zeta; tgt.ags_bitflag = ags_bitflag_primary; tgt.pm = pm;
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    tgt.stellar_r_loc = (ptype == 4) ? (double)P_dev[target].StellarDilationRadius : 0.0;
+#endif
 #ifdef SINK_DYNFRICTION_FROMTREE
     tgt.sink_mass = (ptype == 5) ? P_dev[target].Sink_Mass : 0.0;
 #endif
@@ -1271,6 +1274,10 @@ gpu_grav_evaluate_leaf(const gpu_grav_walk_ctx_t &ctx, int no, const gpu_grav_me
      * ptype_sec/zeta_sec stay gated -- only the adaptive symmetrize-by-averaging path uses them. */
     src.h_p = gpu_force_softening_kernel_radius(P_dev, no);
     src.ptype_sec = P_dev[no].Type;
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    src.is_stellar_source = (in.open.ptype == 4 && src.ptype_sec == 4) ? 1 : 0;
+    if(src.is_stellar_source) {src.stellar_velocity = src_vel;}
+#endif
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS)
     if(src.ptype_sec == 0) {src.zeta_sec = gpu_get_ags_zeta(P_dev, no);}
 #elif defined(ADAPTIVE_GRAVSOFT_FORALL)
@@ -1402,6 +1409,19 @@ gpu_grav_evaluate_node(const gpu_grav_walk_ctx_t &ctx, const gpu_grav_node_prelu
     if(nd.fl_tag == 1) {
         grav_apply_foreign_leaf_identity(nd.fl_tag, nd.fl_type, nd.fl_zeta, nd.fl_soft, &src.ptype_sec, &src.zeta_sec, &src.h_p);
     }
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    {
+        const unsigned int bf = tree_soa->bitflags[idx];
+        const bool local_pure_star = !(bf & (1u << BITFLAG_INTERNAL_TOPLEVEL)) &&
+            (NODE_TYPE_PRESENCE(bf) == (1u << 4));
+        const bool pure_star_node = (src.ptype_sec < 0) &&
+            (local_pure_star || (bf & (1u << BITFLAG_PURE_TYPE4_NODE)));
+        src.is_stellar_source = (in.open.ptype == 4 && (src.ptype_sec == 4 || pure_star_node)) ? 1 : 0;
+        if(src.is_stellar_source) {
+            src.stellar_velocity = {(double)nd.motion.vs_[0], (double)nd.motion.vs_[1], (double)nd.motion.vs_[2]};
+        }
+    }
+#endif
 #ifdef DM_SCALARFIELD_SCREENING
     /* per-interaction DM state for this accepted node (mirrors forcetree.cc): d_dm uses the
      * DM CoM s_dm, NOT the total CoM (s_node). */
@@ -1442,6 +1462,9 @@ gpu_grav_evaluate_node(const gpu_grav_walk_ctx_t &ctx, const gpu_grav_node_prelu
             src.r2 = src.dr.norm_sq();
 #if defined(SINK_DYNFRICTION_FROMTREE) || defined(COMPUTE_JERK_IN_GRAVTREE)
             src.dv = ctx.hermite.ghost[k_gh].vel - in.vel;
+#endif
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+            if(in.open.ptype == 4 && src.ptype_sec == 4) {src.stellar_velocity = ctx.hermite.ghost[k_gh].vel;}
 #endif
         }
     }
@@ -1556,6 +1579,9 @@ static KOKKOS_INLINE_FUNCTION void
 gpu_grav_member_finish(const gpu_grav_walk_ctx_t &ctx, const gpu_grav_member_inputs_t &in, const grav_pair_core_acc_t &core, const grav_pair_optional_acc_t &pair, const gpu_grav_member_optional_sums_t &optional, Vec3<double> &acc_out, int &ninter_out, double &pot_out)
 {
     struct particle_data *P_dev = ctx.P_dev; const int target = in.target;
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    grav_publish_stellar_frame(target, P_dev, in.tgt.h, core, pair);
+#endif
 #ifdef RT_USE_GRAVTREE
     struct gas_cell_data *CellP_dev = ctx.CellP_dev;
     volatile int valid_gas_particle_for_rt = in.valid_gas_particle_for_rt;   /* nvc++ miscompiles raw boolean gates in device code */
@@ -3403,6 +3429,16 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
 #ifdef SPECIAL_POINT_WEIGHTED_MOTION
             P[i].weight_sum_for_special_point_smoothing = P_dev[i].weight_sum_for_special_point_smoothing;
 #endif
+#endif
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+            if(P[i].Type == 4) {
+                P[i].vel_of_nearest_special = P_dev[i].vel_of_nearest_special;
+                P[i].acc_of_nearest_special = P_dev[i].acc_of_nearest_special;
+                P[i].StellarDilationCandidate = P_dev[i].StellarDilationCandidate;
+                P[i].StellarDilationRadius = P_dev[i].StellarDilationRadius;
+                P[i].StellarDilationCharAccel = P_dev[i].StellarDilationCharAccel;
+                P[i].StellarDilationBoundWeight = P_dev[i].StellarDilationBoundWeight;
+            }
 #endif
 
             /* Sink-distance / single-star timestepping scatter-back */
