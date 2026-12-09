@@ -614,10 +614,15 @@ struct CoolingCompactPool {
 };
 static CoolingCompactPool g_cool_compact;
 
-static void cooling_compact_pool_release(void)
+static void cooling_compact_pool_release(int already_fenced = 0)
 {
-    if(g_cool_compact.dev_in || g_cool_compact.dev_out || g_cool_compact.dev_P || g_cool_compact.dev_Cell) {
-        Kokkos::fence("cooling_compact_pool_release");
+    if(!already_fenced && (g_cool_compact.dev_in || g_cool_compact.dev_out || g_cool_compact.dev_P || g_cool_compact.dev_Cell)) {
+        try { Kokkos::fence("cool_cmp_rel"); }
+        catch(const std::exception &e) {
+            char fmsg[256];
+            snprintf(fmsg, sizeof(fmsg), "cooling_compact_pool_release: fence failed: %s", e.what());
+            gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+        }
     }
     if(g_cool_compact.dev_Cell) {gizmo_gpu_free_device_unfenced(g_cool_compact.dev_Cell); g_cool_compact.dev_Cell = nullptr;}
     if(g_cool_compact.dev_P)    {gizmo_gpu_free_device_unfenced(g_cool_compact.dev_P);    g_cool_compact.dev_P    = nullptr;}
@@ -666,11 +671,30 @@ static int cooling_compact_pool_acquire(int want_cap, int want_pipe)
         struct particle_data *kp0 = g_cool_compact.dev_P;
         struct gas_cell_data *kc0 = g_cool_compact.dev_Cell;
         Kokkos::DefaultExecutionSpace zexec;
-        Kokkos::parallel_for("cool_compact_zero_init", Kokkos::RangePolicy<>(zexec, 0, want_cap), KOKKOS_LAMBDA(int j) {
-            kp0[j] = particle_data{};
-            kc0[j] = gas_cell_data{};
-        });
-        zexec.fence("cool_compact_zero_init");
+        int init_err = 0;
+        try {
+            Kokkos::parallel_for("cool_compact_zero_init", Kokkos::RangePolicy<>(zexec, 0, want_cap), KOKKOS_LAMBDA(int j) {
+                kp0[j] = particle_data{};
+                kc0[j] = gas_cell_data{};
+            });
+        } catch(const std::exception &) {
+            init_err = 1;
+        }
+        try { zexec.fence("cool_cmp_zinit"); }
+        catch(const std::exception &e) {
+            char fmsg[256];
+            snprintf(fmsg, sizeof(fmsg), "cooling_compact_pool_acquire: zero-init fence failed: %s", e.what());
+            gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+        }
+        const int gpu_err = gizmo_gpu_check_last_error("cool_compact_zero_init", want_cap, 0);
+        if(init_err || gpu_err) {
+            if(!gpu_err) {
+                gizmo_request_controlled_stop(90009001, "cooling_compact_pool_acquire: scratch zero-init launch failed",
+                                              __FILE__, __LINE__, __FUNCTION__);
+            }
+            cooling_compact_pool_release(1);
+            return -1;
+        }
     }
     /* Prefer pinned host staging for async DMA; fall back to pageable malloc if pinned alloc is refused. */
     int pin_ok = 1;
@@ -1067,11 +1091,21 @@ void cooling_parent_routine(void)
             if(tc <= 0 || tc == prev_c) {continue;}
             prev_c = tc;
             const int want_p = (N_active > tb) ? 1 : 0;
-            if(cooling_compact_pool_acquire(tc, want_p)) {
+            const int acq_p = cooling_compact_pool_acquire(tc, want_p);
+            if(acq_p > 0) {
                 c_batch = tb; c_cap = tc; c_pipe = want_p; break;
             }
-            if(want_p && cooling_compact_pool_acquire(tc, 0)) {
-                c_batch = tb; c_cap = tc; c_pipe = 0; break;
+            if(acq_p < 0) {
+                ran_compact = 1; c_cap = 0; break;
+            }
+            if(want_p) {
+                const int acq_s = cooling_compact_pool_acquire(tc, 0);
+                if(acq_s > 0) {
+                    c_batch = tb; c_cap = tc; c_pipe = 0; break;
+                }
+                if(acq_s < 0) {
+                    ran_compact = 1; c_cap = 0; break;
+                }
             }
         }
         if(c_cap > 0) {
