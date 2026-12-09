@@ -614,6 +614,7 @@ struct LETPackContext {
     int                *scratch_cached_p;
     int                 scratch_cached_p_cap;
     int                 stream_compact_cache;
+    int                 compact_cache_oom;
     /* Reusable per-worker sender->wire map for let_relabel_subtree; grown on demand and released after packs. */
     struct let_kw      *relabel_map;
     int                 relabel_map_cap;
@@ -679,6 +680,7 @@ static int let_pack_contexts_prepare(int want)
         g_pack_ctx[t].last_open_leaf = -1;
         g_pack_ctx[t].malformed_singleton = 0; g_pack_ctx[t].malformed_singleton_first = -1;
         g_pack_ctx[t].realloc_fail_msgs = 0;   g_pack_ctx[t].pack_oom = 0;
+        g_pack_ctx[t].compact_cache_oom = 0;
         g_pack_ctx[t].wire_live_bytes = 0;     g_pack_ctx[t].wire_peak_bytes = 0;
         g_pack_ctx[t].wire_failed_bytes = 0;
         g_pack_ctx[t].kicked_records = 0;      g_pack_ctx[t].kicked_records_first = -1;
@@ -1513,10 +1515,10 @@ static void grow_wire_buf(struct LETPackContext *pk, struct LETNodeWire **buf, i
         int *nc = (int *) realloc(pk->scratch_cached_p, (size_t) new_cap * sizeof(int));
         if(!nc)
         {
-            if(let_realloc_fail_should_print(pk))
-                printf("LET pack: cached-leaf tag realloc failed (cap=%d)\n", new_cap);
-            pk->wire_failed_bytes += (long long)(new_cap - pk->scratch_cached_p_cap) * (long long) sizeof(int);
-            pk->pack_oom = 1;
+            /* Optional compact-cache tag array failed to grow while full-record scratch succeeded:
+             * do not raise pack_oom; let let_pack_topleaves disable compact-cache tagging and
+             * repack the current subtree cleanly through the ordinary full-record path. */
+            pk->compact_cache_oom = 1;
             return;
         }
         let_wire_note_delta(pk, (long long)(new_cap - pk->scratch_cached_p_cap) * (long long) sizeof(int));
@@ -1559,7 +1561,7 @@ static int let_emit_leaf_group(struct LETPackContext *pk, int no, int child, int
                 if(!cand_essential)
                 {
                     grow_wire_buf(pk, buf, *count + 1, capacity);
-                    if(pk->pack_oom) return -1;
+                    if(pk->pack_oom || pk->compact_cache_oom) return -1;
                     *first_wire = *last_wire = (*count)++;
                     (*buf)[*first_wire] = e->cand;
                     if(pk->stream_compact_cache) {pk->scratch_cached_p[*first_wire] = -1;}
@@ -1567,7 +1569,7 @@ static int let_emit_leaf_group(struct LETPackContext *pk, int no, int child, int
                 else
                 {
                     grow_wire_buf(pk, buf, *count + e->n, capacity);
-                    if(pk->pack_oom) return -1;
+                    if(pk->pack_oom || pk->compact_cache_oom) return -1;
                     *first_wire = *count;
                     for(int m = 0; m < e->n; m++)
                     {
@@ -1663,7 +1665,7 @@ static int let_emit_leaf_group(struct LETPackContext *pk, int no, int child, int
     {
         /* No target on the receiving rank opens this leaf: it ships whole, as one multipole. */
         grow_wire_buf(pk, buf, *count + 1, capacity);
-        if(pk->pack_oom) return -1;
+        if(pk->pack_oom || pk->compact_cache_oom) return -1;
         *first_wire = *last_wire = (*count)++;
         (*buf)[*first_wire] = cand;
         if(pk->stream_compact_cache) {pk->scratch_cached_p[*first_wire] = -1;}
@@ -1673,7 +1675,7 @@ static int let_emit_leaf_group(struct LETPackContext *pk, int no, int child, int
         /* Some target opens it: the members ship individually, exactly as they always have,
          * emitted from the copies already gathered. */
         grow_wire_buf(pk, buf, *count + n, capacity);
-        if(pk->pack_oom) return -1;
+        if(pk->pack_oom || pk->compact_cache_oom) return -1;
         *first_wire = *count;
         for(int m = 0; m < n; m++)
         {
@@ -1725,7 +1727,7 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
      * underneath to open and are always emitted as real leaves, so evaluate essentiality only
      * for multi-particle internal nodes below. */
     grow_wire_buf(pk, buf, *count + 1, capacity);
-    if(pk->pack_oom) return;   /* realloc failed: bail before the OOB write */
+    if(pk->pack_oom || pk->compact_cache_oom) return;   /* realloc failed: bail before the OOB write */
     int my_idx = (*count)++;
     if(pk->stream_compact_cache) {pk->scratch_cached_p[my_idx] = -1;}
     struct LETNodeWire *w = &(*buf)[my_idx];
@@ -1870,7 +1872,7 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
             {
                 /* Particle leaf -- synthesize */
                 grow_wire_buf(pk, buf, *count + 1, capacity);
-                if(pk->pack_oom) return;   /* realloc failed: bail before the OOB write */
+                if(pk->pack_oom || pk->compact_cache_oom) return;   /* realloc failed: bail before the OOB write */
                 child_wire_idx = (*count)++;
                 let_emit_leaf_to_slot(pk, child, LET_WIRE_EXIT, &(*buf)[child_wire_idx], child_wire_idx);
                 next_child = Nextnode[child];  /* particle's next walk target */
@@ -1892,7 +1894,7 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
             int child_sib = Nodes[child].u.d.sibling;
             child_wire_idx = *count;
             pack_recurse(pk, child, child_sib, subtree_root_topleaf_no, buf, count, capacity);
-            if(pk->pack_oom) return;   /* recursion hit a realloc OOM: bail */
+            if(pk->pack_oom || pk->compact_cache_oom) return;   /* recursion hit a realloc OOM: bail */
             /* If pack_recurse added zero entries (skipped), child_wire_idx == old count;
              * we need to detect that and not link. */
             if(*count == child_wire_idx) child_wire_idx = -1;  /* nothing added */
@@ -2376,6 +2378,7 @@ static int let_pack_topleaves(struct LETPackContext *pk, const int *own_topleave
     int count = 0;
     int hdr_count = 0;
     pk->stream_compact_cache = (enc != NULL && out_buf == &pk->scratch && g_let_leaf_cache.wire_bytes != NULL) ? 1 : 0;
+    pk->compact_cache_oom = 0;
     /* Pack each of OUR topleaves' subtrees independently, entering pack_recurse from the
      * topleaf with sib_terminator = topleaf.sibling (topleaves already in R's domain are R's
      * own data and are skipped -- shipping them would be a self-reference).  R sees each
@@ -2426,7 +2429,11 @@ static int let_pack_topleaves(struct LETPackContext *pk, const int *own_topleave
                 int grp_first = -1, grp_last = -1;
                 const int grp = let_emit_leaf_group(pk, topleaf_no, child, sib_term, out_buf, &count,
                                                     out_capacity, &grp_first, &grp_last, &next_child);
-                if(grp < 0) {goto pack_oom_bail;}
+                if(grp < 0)
+                {
+                    if(pk->compact_cache_oom && !pk->pack_oom) {break;}
+                    goto pack_oom_bail;
+                }
                 if(grp > 0) {child_wire_idx = grp_first; batch_last_wire_idx = grp_last;}
                 else
 #endif
@@ -2434,6 +2441,7 @@ static int let_pack_topleaves(struct LETPackContext *pk, const int *own_topleave
                     /* Particle directly under topleaf -- synthesize leaf */
                     grow_wire_buf(pk, out_buf, count + 1, out_capacity);
                     if(pk->pack_oom) goto pack_oom_bail;   /* realloc failed: ship nothing for R */
+                    if(pk->compact_cache_oom) {break;}
                     child_wire_idx = count;
                     let_emit_leaf_to_slot(pk, child, LET_WIRE_EXIT, &(*out_buf)[count], count);
                     count++;
@@ -2457,6 +2465,7 @@ static int let_pack_topleaves(struct LETPackContext *pk, const int *own_topleave
                 child_wire_idx = count;
                 pack_recurse(pk, child, child_sib, topleaf_no, out_buf, &count, out_capacity);
                 if(pk->pack_oom) goto pack_oom_bail;   /* recursion hit a realloc OOM: ship nothing for R */
+                if(pk->compact_cache_oom) {break;}
                 if(count == child_wire_idx) child_wire_idx = -1;  /* pack_recurse added nothing */
                 next_child = child_sib;
             }
@@ -2476,6 +2485,21 @@ static int let_pack_topleaves(struct LETPackContext *pk, const int *own_topleave
 #endif
             }
             child = next_child;
+        }
+        if(pk->compact_cache_oom)
+        {
+            /* Optional cached-leaf tag array could not grow: release it, disable compact-cache
+             * tagging for the rest of this destination, and repack this topleaf via the normal path. */
+            if(pk->scratch_cached_p)
+            {
+                let_wire_note_delta(pk, -((long long) pk->scratch_cached_p_cap * (long long) sizeof(int)));
+                free(pk->scratch_cached_p); pk->scratch_cached_p = NULL; pk->scratch_cached_p_cap = 0;
+            }
+            pk->stream_compact_cache = 0;
+            pk->compact_cache_oom = 0;
+            count = wire_offset_before;
+            k--;
+            continue;
         }
         /* Last top-level child exits this topleaf directly (sib_term == topleaf_term).  Only on a
          * premature negative break with sib_term >= 0 do we fall back to the encoded sentinel. */
@@ -2520,6 +2544,7 @@ pack_oom_bail:
      * subtree). let_run_exchange returns nonzero and the run drains after the
      * pseudodata exchange completes. */
     pk->stream_compact_cache = 0;
+    pk->compact_cache_oom = 0;
     *out_hdr_count = 0;
     return 0;
 }
