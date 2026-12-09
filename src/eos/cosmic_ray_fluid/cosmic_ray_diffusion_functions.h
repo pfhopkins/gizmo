@@ -248,6 +248,10 @@ void cosmic_ray_diffusion_compute_pair_impl(
                     double sVj = scalar_j * V_j_phys * inv_gamma_cr_m1;
                     double thold_hll = DMAX(DMIN(fabs(sVi), fabs(sVj)), DMIN(fabs(sVi - sVj), DMAX(fabs(sVi), fabs(sVj))));
                     if(sign_c0 < 0) { thold_hll *= 0.001; }
+                    // The symmetric HLL cap can exceed the donor's pressure-derived bin energy.
+                    // Limit the M1 term alone so that an empty donor sends no energy.
+                    const double donor_energy = (cmag > 0.) ? sVj : sVi;
+                    thold_hll = DMIN(thold_hll, DMAX(donor_energy, 0.));
                     if(fabs(cmag) > thold_hll) { cmag = (cmag > 0) ? thold_hll : -thold_hll; }
                     cmag *= inv_dt;
                     cr_flux_k += cmag;
