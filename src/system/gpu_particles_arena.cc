@@ -1269,7 +1269,16 @@ extern "C" void gizmo_gpu_copy_to_device_staged(void *dst_device, const void *sr
                     exec.fence("gizmo_gpu_copy_to_device_staged_err");
                     gizmo_request_controlled_stop(90009001, "gizmo_gpu_copy_to_device_staged: event synchronize failed",
                                                   __FILE__, __LINE__, __FUNCTION__);
-                    return;
+                    /* Disable event pipelining and fall back to synchronous fences for the
+                     * remaining chunks so callers never dereference a partially-uploaded
+                     * device buffer before the next controlled-stop poll. */
+                    if(g_copy_staging_ev_ready) {
+                        g_copy_staging_ev[0].destroy();
+                        g_copy_staging_ev[1].destroy();
+                        g_copy_staging_ev_ready = 0;
+                    }
+                    in_flight[0] = in_flight[1] = 0;
+                    ev_ok[0] = ev_ok[1] = 0;
                 }
             } else {
                 exec.fence("gizmo_gpu_copy_to_device_staged");

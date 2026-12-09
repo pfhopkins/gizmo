@@ -2412,12 +2412,12 @@ void ghost_refresh_stride_plan_clear(void)
     g_stride_plan.epoch = 0;
     g_stride_plan.max_rec_bytes = 0;
     g_stride_plan.seq = 0;
-    g_stride_plan.peers.clear();
-    g_stride_plan.send_slots.clear();
-    g_stride_plan.recv_slots.clear();
-    g_stride_plan.send_buf.clear();
-    g_stride_plan.recv_buf.clear();
-    g_stride_plan.reqs.clear();
+    std::vector<GhostStridePeer>().swap(g_stride_plan.peers);
+    std::vector<int>().swap(g_stride_plan.send_slots);
+    std::vector<int>().swap(g_stride_plan.recv_slots);
+    std::vector<char>().swap(g_stride_plan.send_buf);
+    std::vector<char>().swap(g_stride_plan.recv_buf);
+    std::vector<MPI_Request>().swap(g_stride_plan.reqs);
 }
 
 int ghost_refresh_stride_plan_build(const int *slot_stride, int slot_stride_len,

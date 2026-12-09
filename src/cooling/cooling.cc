@@ -540,6 +540,7 @@ struct CoolingCompactIn {
 #ifdef RT_INFRARED
     MyFloat c_t_rad;
     MyFloat c_t_dust;
+    MyFloat c_t_rad_cw;
 #endif
 };
 
@@ -596,6 +597,7 @@ struct CoolingCompactOut {
 #ifdef RT_INFRARED
     MyFloat c_t_rad;
     MyFloat c_t_dust;
+    MyFloat c_t_rad_cw;
 #endif
 };
 
@@ -794,8 +796,9 @@ static void cooling_compact_pack_host(CoolingCompactIn *dst, const int *idx, int
         r.c_u_ir_pending = ci.InternalEnergy_FromIR_Pending;
 #endif
 #ifdef RT_INFRARED
-        r.c_t_rad  = ci.Radiation_Temperature;
-        r.c_t_dust = ci.Dust_Temperature;
+        r.c_t_rad    = ci.Radiation_Temperature;
+        r.c_t_dust   = ci.Dust_Temperature;
+        r.c_t_rad_cw = ci.Radiation_Temperature_CoolingWeighted;
 #endif
     }
 }
@@ -869,8 +872,9 @@ static void cooling_compact_unpack_host(const CoolingCompactOut *src, const int 
         ci.InternalEnergy_FromIR_Pending = r.c_u_ir_pending;
 #endif
 #ifdef RT_INFRARED
-        ci.Radiation_Temperature = r.c_t_rad;
-        ci.Dust_Temperature      = r.c_t_dust;
+        ci.Radiation_Temperature                 = r.c_t_rad;
+        ci.Dust_Temperature                      = r.c_t_dust;
+        ci.Radiation_Temperature_CoolingWeighted = r.c_t_rad_cw;
 #endif
     }
 }
@@ -1212,9 +1216,9 @@ void cooling_parent_routine(void)
                         kc[j].InternalEnergy_FromIR_Pending = r.c_u_ir_pending;
 #endif
 #ifdef RT_INFRARED
-                        kc[j].Radiation_Temperature = r.c_t_rad;
-                        kc[j].Dust_Temperature      = r.c_t_dust;
-                        kc[j].Radiation_Temperature_CoolingWeighted = r.c_t_rad;
+                        kc[j].Radiation_Temperature                 = r.c_t_rad;
+                        kc[j].Dust_Temperature                      = r.c_t_dust;
+                        kc[j].Radiation_Temperature_CoolingWeighted = r.c_t_rad_cw;
 #endif
                     });
                 } catch(const std::exception &e) {
@@ -1296,8 +1300,9 @@ void cooling_parent_routine(void)
                         r.c_u_ir_pending = kc[j].InternalEnergy_FromIR_Pending;
 #endif
 #ifdef RT_INFRARED
-                        r.c_t_rad  = kc[j].Radiation_Temperature;
-                        r.c_t_dust = kc[j].Dust_Temperature;
+                        r.c_t_rad    = kc[j].Radiation_Temperature;
+                        r.c_t_dust   = kc[j].Dust_Temperature;
+                        r.c_t_rad_cw = kc[j].Radiation_Temperature_CoolingWeighted;
 #endif
                     });
                 } catch(const std::exception &e) {
@@ -4563,15 +4568,17 @@ void transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, 
                         exec.fence("tsub_kick_flush_chunk");
                     }
                     ev_ok[slot] = 0;
-                    if(gizmo_gpu_check_last_error("tsub_kick_flush_chunk", cur_cnt, cur_off)) {d2h_err = 1; break;}
                     unpack_kick_dyn_range((const struct transport_substep_kick_dyn *) pin_slots[slot], cur_off, cur_cnt);
                     slot = next_slot;
                     cur_off = next_off;
                     cur_cnt = next_cnt;
                 }
+                if(!d2h_err && gizmo_gpu_check_last_error("tsub_kick_flush_done", n_rows, -1)) {
+                    d2h_err = 1;
+                }
                 if(d2h_err) {
                     exec.fence("tsub_kick_flush_err");
-                    gizmo_request_controlled_stop(7718, "transport_substep_kick_hbm_flush: streamed D2H failed; withholding state scatter",
+                    gizmo_request_controlled_stop(7718, "transport_substep_kick_hbm_flush: streamed D2H failed; stopping after incomplete state scatter",
                                                   __FILE__, __LINE__, __FUNCTION__);
                 }
                 if(have_ev) {ev[0].destroy(); ev[1].destroy();}
@@ -4897,6 +4904,8 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
         }
         if(sync_err) {
             exec.fence("tsub_kick_prep_err");
+            gizmo_request_controlled_stop(90009001, "transport_substep_kick_hbm_prepare: event synchronize failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
             transport_substep_kick_hbm_device_release(1);
             return 0;
         }

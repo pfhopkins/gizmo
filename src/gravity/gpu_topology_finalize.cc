@@ -95,12 +95,11 @@ extern "C" int gpu_topology_finalize_father(int n)
      * its prior (effectively undefined) value — using -1 is strictly safer
      * than uninitialized memory.
      *
-     * ALSO clear soa->bitflags[k] = 0 for k in [0, n).  Reason: the prior
-     * gpu_topology_writeback_to_aos in force_treebuild_single wrote u.suns
-     * into Nodes_base[].u, clobbering u.d.bitflags via the union with
-     * arbitrary garbage.  FUNR (now retired) used to reset bitflags via
-     *   Nodes[no].u.d.bitflags = multiple_flag    (forcetree.cc:964)
-     * so moment_refresh's acquire-then-mask saw clean state.  Without that
+     * ALSO clear soa->bitflags[k] = 0 for k in [0, n).  Reason: Nodes_base[]
+     * is freshly allocated (or reused) and its u.suns / u.d union is not
+     * initialized by FUNR (now retired; previously Nodes[no].u.d.bitflags =
+     * multiple_flag at forcetree.cc), so clearing bitflags here ensures
+     * moment_refresh's acquire-then-mask sees clean state.  Without that
      * reset, garbage TOPLEVEL/INTERNAL_TOPLEVEL bits bleed into
      * inside-topleaf nodes via moment_refresh's mask ((u.d.bitflags &
      * (TOPLEVEL|DEPENDS|INTERNAL_TOPLEVEL))) and break force_treeupdate_pseudos.
