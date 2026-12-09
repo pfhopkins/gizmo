@@ -675,7 +675,8 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
                         if(ev_ok[slot]) {
                             if(ev[slot].synchronize() != 0) {sync_err = 1; break;}
                         } else {
-                            exec.fence("tsub_pack_first_chunk");
+                            try { exec.fence("tsub_pack_first_chunk"); }
+                            catch(const std::exception &) { sync_err = 1; break; }
                         }
                         in_flight[slot] = 0; ev_ok[slot] = 0;
                     }
@@ -696,14 +697,22 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
                         }
                     }
                     any_inactive |= chunk_inact;
-                    Kokkos::deep_copy(exec,
-                        Kokkos::View<struct transport_substep_cell_compact*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_substep_dev_cells + dst_base + off, (size_t)cnt),
-                        Kokkos::View<const struct transport_substep_cell_compact*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_full, (size_t)cnt));
-                    Kokkos::deep_copy(exec,
-                        Kokkos::View<struct transport_substep_cell_geom*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_substep_dev_geom_cells + dst_base + off, (size_t)cnt),
-                        Kokkos::View<const struct transport_substep_cell_geom*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_geom, (size_t)cnt));
+                    try {
+                        Kokkos::deep_copy(exec,
+                            Kokkos::View<struct transport_substep_cell_compact*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_substep_dev_cells + dst_base + off, (size_t)cnt),
+                            Kokkos::View<const struct transport_substep_cell_compact*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_full, (size_t)cnt));
+                        Kokkos::deep_copy(exec,
+                            Kokkos::View<struct transport_substep_cell_geom*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_substep_dev_geom_cells + dst_base + off, (size_t)cnt),
+                            Kokkos::View<const struct transport_substep_cell_geom*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_geom, (size_t)cnt));
+                    } catch(const std::exception &) {
+                        sync_err = 1;
+                        break;
+                    }
                     ev_ok[slot] = (have_ev && ev[slot].record(exec) == 0) ? 1 : 0;
-                    if(!ev_ok[slot]) {exec.fence("tsub_pack_first_rec_fb");}
+                    if(!ev_ok[slot]) {
+                        try { exec.fence("tsub_pack_first_rec_fb"); }
+                        catch(const std::exception &) { sync_err = 1; break; }
+                    }
                     in_flight[slot] = ev_ok[slot];
                     slot ^= 1;
                 }
@@ -712,17 +721,24 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
             if(num_ghosts > 0 && !sync_err) {stream_range(num_local, num_local, num_ghosts);}
             if(have_ev) {
                 for(int s = 0; s < 2; s++) {
-                    if(in_flight[s] && ev_ok[s] && ev[s].synchronize() != 0) {sync_err = 1;}
+                    if(!sync_err && in_flight[s] && ev_ok[s] && ev[s].synchronize() != 0) {sync_err = 1;}
                 }
                 ev[0].destroy(); ev[1].destroy();
-            } else if(in_flight[0] || in_flight[1]) {
-                exec.fence("tsub_pack_first_done");
+            } else if(!sync_err && (in_flight[0] || in_flight[1])) {
+                try { exec.fence("tsub_pack_first_done"); }
+                catch(const std::exception &) { sync_err = 1; }
             }
             if(sync_err) {
-                exec.fence("tsub_pack_first_err");
-                gizmo_request_controlled_stop(90009001, "hydro_substep_dev_cache_pack_first: event synchronize failed",
+                try { exec.fence("tsub_pack_first_err"); }
+                catch(const std::exception &e) {
+                    char fmsg[256];
+                    snprintf(fmsg, sizeof(fmsg), "hydro_substep_dev_cache_pack_first: streamed H2D recovery fence failed: %s", e.what());
+                    gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+                }
+                gizmo_request_controlled_stop(90009001, "hydro_substep_dev_cache_pack_first: streamed H2D transfer failed",
                                               __FILE__, __LINE__, __FUNCTION__);
                 hydro_substep_first_geom_release();
+                hydro_substep_cells_release();
                 return 0;
             }
         } else {
@@ -848,7 +864,8 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
                             if(ev_ok[slot]) {
                                 if(ev[slot].synchronize() != 0) {sync_err = 1; break;}
                             } else {
-                                exec.fence("tsub_sync_full_chunk");
+                                try { exec.fence("tsub_sync_full_chunk"); }
+                                catch(const std::exception &) { sync_err = 1; break; }
                             }
                             in_flight[slot] = 0; ev_ok[slot] = 0;
                         }
@@ -859,11 +876,19 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
                         for(int q = 0; q < cnt; q++) {
                             pack_substep_cell_full(h_full[q], src_base + off + q, P_host, CellP_host);
                         }
-                        Kokkos::deep_copy(exec,
-                            Kokkos::View<struct transport_substep_cell_compact*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_substep_dev_cells + dst_base + off, (size_t)cnt),
-                            Kokkos::View<const struct transport_substep_cell_compact*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_full, (size_t)cnt));
+                        try {
+                            Kokkos::deep_copy(exec,
+                                Kokkos::View<struct transport_substep_cell_compact*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_substep_dev_cells + dst_base + off, (size_t)cnt),
+                                Kokkos::View<const struct transport_substep_cell_compact*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_full, (size_t)cnt));
+                        } catch(const std::exception &) {
+                            sync_err = 1;
+                            break;
+                        }
                         ev_ok[slot] = (have_ev && ev[slot].record(exec) == 0) ? 1 : 0;
-                        if(!ev_ok[slot]) {exec.fence("tsub_sync_full_rec_fb");}
+                        if(!ev_ok[slot]) {
+                            try { exec.fence("tsub_sync_full_rec_fb"); }
+                            catch(const std::exception &) { sync_err = 1; break; }
+                        }
                         in_flight[slot] = ev_ok[slot];
                         slot ^= 1;
                     }
@@ -872,15 +897,21 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
                 if(num_ghosts > 0 && !sync_err) {stream_full(num_local, num_local, num_ghosts);}
                 if(have_ev) {
                     for(int s = 0; s < 2; s++) {
-                        if(in_flight[s] && ev_ok[s] && ev[s].synchronize() != 0) {sync_err = 1;}
+                        if(!sync_err && in_flight[s] && ev_ok[s] && ev[s].synchronize() != 0) {sync_err = 1;}
                     }
                     ev[0].destroy(); ev[1].destroy();
-                } else if(in_flight[0] || in_flight[1]) {
-                    exec.fence("tsub_sync_full_done");
+                } else if(!sync_err && (in_flight[0] || in_flight[1])) {
+                    try { exec.fence("tsub_sync_full_done"); }
+                    catch(const std::exception &) { sync_err = 1; }
                 }
                 if(sync_err) {
-                    exec.fence("tsub_sync_full_err");
-                    gizmo_request_controlled_stop(90009001, "hydro_substep_dev_cache_sync_cells: event synchronize failed",
+                    try { exec.fence("tsub_sync_full_err"); }
+                    catch(const std::exception &e) {
+                        char fmsg[256];
+                        snprintf(fmsg, sizeof(fmsg), "hydro_substep_dev_cache_sync_cells: streamed H2D recovery fence failed: %s", e.what());
+                        gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+                    }
+                    gizmo_request_controlled_stop(90009001, "hydro_substep_dev_cache_sync_cells: streamed H2D transfer failed",
                                                   __FILE__, __LINE__, __FUNCTION__);
                     hydro_substep_cells_release();
                     return;

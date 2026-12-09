@@ -4517,18 +4517,31 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
         int warn_h[2] = {0, 0};
         if(can_stream_flush) {
             Kokkos::DefaultExecutionSpace exec;
-            if(g_kick_dev_warn_flags) {
-                Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hw_v(warn_h, 2);
-                Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dw_v(g_kick_dev_warn_flags, 2);
-                Kokkos::deep_copy(exec, hw_v, dw_v);
+            int pre_copy_err = 0;
+            try {
+                if(g_kick_dev_warn_flags) {
+                    Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hw_v(warn_h, 2);
+                    Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dw_v(g_kick_dev_warn_flags, 2);
+                    Kokkos::deep_copy(exec, hw_v, dw_v);
+                }
+            } catch(const std::exception &) {
+                pre_copy_err = 1;
             }
-            exec.fence("transport_substep_kick_hbm_flush");
+            try { exec.fence("transport_substep_kick_hbm_flush"); }
+            catch(const std::exception &e) {
+                char fmsg[256];
+                snprintf(fmsg, sizeof(fmsg), "transport_substep_kick_hbm_flush: pre-flush fence failed: %s", e.what());
+                gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+            }
             did_fence = 1;
             g_kick_host_dyn_h2d_inflight = 0;
             hydro_substep_dev_cache_note_stream_fenced();
             const int pre_err = gizmo_gpu_check_last_error("transport_substep_kick_hbm_flush", n_rows, -1);
-            if(pre_err) {
-                /* gizmo_gpu_check_last_error already raised a controlled stop; withhold host scatter */
+            if(pre_copy_err || pre_err) {
+                if(!pre_err) {
+                    gizmo_request_controlled_stop(7718, "transport_substep_kick_hbm_flush: warn-flag D2H failed; withholding state scatter",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                }
                 flush_ok = 0;
             } else if(warn_h[0] > 0) {
                 char msg[256];
@@ -4574,7 +4587,8 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
                     if(ev_ok[slot]) {
                         if(ev[slot].synchronize() != 0) {d2h_err = 1; break;}
                     } else {
-                        exec.fence("tsub_kick_flush_chunk");
+                        try { exec.fence("tsub_kick_flush_chunk"); }
+                        catch(const std::exception &) { d2h_err = 1; break; }
                     }
                     ev_ok[slot] = 0;
                     if(gizmo_gpu_check_last_error("tsub_kick_flush_chunk", cur_cnt, cur_off)) {d2h_err = 1; break;}
@@ -4585,7 +4599,12 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
                 }
                 if(d2h_err) {
                     flush_ok = 0;
-                    exec.fence("tsub_kick_flush_err");
+                    try { exec.fence("tsub_kick_flush_err"); }
+                    catch(const std::exception &e) {
+                        char fmsg[256];
+                        snprintf(fmsg, sizeof(fmsg), "transport_substep_kick_hbm_flush: streamed D2H recovery fence failed: %s", e.what());
+                        gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+                    }
                     gizmo_request_controlled_stop(7718, "transport_substep_kick_hbm_flush: streamed D2H failed; stopping after incomplete state scatter",
                                                   __FILE__, __LINE__, __FUNCTION__);
                 }
@@ -4887,7 +4906,8 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                 if(ev_ok[slot]) {
                     if(ev[slot].synchronize() != 0) {sync_err = 1; break;}
                 } else {
-                    exec.fence("tsub_kick_prep_chunk");
+                    try { exec.fence("tsub_kick_prep_chunk"); }
+                    catch(const std::exception &) { sync_err = 1; break; }
                 }
                 in_flight[slot] = 0; ev_ok[slot] = 0;
             }
@@ -4896,28 +4916,42 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
             const size_t dyn_off = ((size_t)cnt * st_sz + 63u) & ~(size_t)63u;
             struct transport_substep_kick_dyn *h_dyn = (struct transport_substep_kick_dyn *)(base_p + dyn_off);
             pack_kick_range(h_st, h_dyn, off, cnt);
-            Kokkos::deep_copy(exec,
-                Kokkos::View<struct transport_substep_kick_static*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_kick_dev_static + off, (size_t)cnt),
-                Kokkos::View<const struct transport_substep_kick_static*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_st, (size_t)cnt));
-            Kokkos::deep_copy(exec,
-                Kokkos::View<struct transport_substep_kick_dyn*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_kick_dev_dyn + off, (size_t)cnt),
-                Kokkos::View<const struct transport_substep_kick_dyn*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_dyn, (size_t)cnt));
+            try {
+                Kokkos::deep_copy(exec,
+                    Kokkos::View<struct transport_substep_kick_static*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_kick_dev_static + off, (size_t)cnt),
+                    Kokkos::View<const struct transport_substep_kick_static*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_st, (size_t)cnt));
+                Kokkos::deep_copy(exec,
+                    Kokkos::View<struct transport_substep_kick_dyn*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_kick_dev_dyn + off, (size_t)cnt),
+                    Kokkos::View<const struct transport_substep_kick_dyn*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_dyn, (size_t)cnt));
+            } catch(const std::exception &) {
+                sync_err = 1;
+                break;
+            }
             ev_ok[slot] = (have_ev && ev[slot].record(exec) == 0) ? 1 : 0;
-            if(!ev_ok[slot]) {exec.fence("tsub_kick_prep_rec_fb");}
+            if(!ev_ok[slot]) {
+                try { exec.fence("tsub_kick_prep_rec_fb"); }
+                catch(const std::exception &) { sync_err = 1; break; }
+            }
             in_flight[slot] = ev_ok[slot];
             slot ^= 1;
         }
         if(have_ev) {
             for(int s = 0; s < 2; s++) {
-                if(in_flight[s] && ev_ok[s] && ev[s].synchronize() != 0) {sync_err = 1;}
+                if(!sync_err && in_flight[s] && ev_ok[s] && ev[s].synchronize() != 0) {sync_err = 1;}
             }
             ev[0].destroy(); ev[1].destroy();
-        } else if(in_flight[0] || in_flight[1]) {
-            exec.fence("tsub_kick_prep_done");
+        } else if(!sync_err && (in_flight[0] || in_flight[1])) {
+            try { exec.fence("tsub_kick_prep_done"); }
+            catch(const std::exception &) { sync_err = 1; }
         }
         if(sync_err) {
-            exec.fence("tsub_kick_prep_err");
-            gizmo_request_controlled_stop(90009001, "transport_substep_kick_hbm_prepare: event synchronize failed",
+            try { exec.fence("tsub_kick_prep_err"); }
+            catch(const std::exception &e) {
+                char fmsg[256];
+                snprintf(fmsg, sizeof(fmsg), "transport_substep_kick_hbm_prepare: streamed H2D recovery fence failed: %s", e.what());
+                gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+            }
+            gizmo_request_controlled_stop(90009001, "transport_substep_kick_hbm_prepare: streamed H2D transfer failed",
                                           __FILE__, __LINE__, __FUNCTION__);
             transport_substep_kick_hbm_device_release(1);
             return 0;

@@ -1253,19 +1253,20 @@ extern "C" int gizmo_gpu_copy_staging_get_slots(void **slot0_out, void **slot1_o
 extern "C" int gizmo_gpu_copy_to_device_staged(void *dst_device, const void *src_host, size_t nbytes)
 {
     if(nbytes == 0) {return 1;}
-    Kokkos::DefaultExecutionSpace exec;
-    auto fail_staged = [&](const char *msg) -> int {
+    auto fail_staged = [&](const char *msg, Kokkos::DefaultExecutionSpace *ex_opt) -> int {
         /* Always drain the submitting execution space before returning so callers can
          * safely release/reuse buffers on the way to the collective stop poll. If the
          * recovery fence itself fails, device completion is unknown and later cleanup
          * fences would throw and strand MPI peers -> fail-fast per gizmo_fatal.h. */
-        try { exec.fence("gizmo_gpu_copy_to_device_staged_err"); }
-        catch(const std::exception &e) {
+        try {
+            if(ex_opt) { ex_opt->fence("gizmo_gpu_copy_to_device_staged_err"); }
+            else       { Kokkos::DefaultExecutionSpace().fence("gizmo_gpu_copy_to_device_staged_err"); }
+        } catch(const std::exception &e) {
             char fmsg[256];
             snprintf(fmsg, sizeof(fmsg), "%s (recovery fence failed: %s)", msg, e.what());
             gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
         }
-        if(g_copy_staging_ev_ready) {
+        if(ex_opt && g_copy_staging_ev_ready) {
             g_copy_staging_ev[0].destroy();
             g_copy_staging_ev[1].destroy();
             g_copy_staging_ev_ready = 0;
@@ -1277,10 +1278,11 @@ extern "C" int gizmo_gpu_copy_to_device_staged(void *dst_device, const void *src
         try {
             gizmo_gpu_copy_to_device(dst_device, src_host, nbytes);
         } catch(const std::exception &) {
-            return fail_staged("gizmo_gpu_copy_to_device_staged: direct H2D copy failed");
+            return fail_staged("gizmo_gpu_copy_to_device_staged: direct H2D copy failed", NULL);
         }
         return 1;
     }
+    Kokkos::DefaultExecutionSpace exec;
     int slot = 0;
     int in_flight[2] = {0, 0};
     int ev_ok[2] = {0, 0};
@@ -1289,12 +1291,12 @@ extern "C" int gizmo_gpu_copy_to_device_staged(void *dst_device, const void *src
         if(in_flight[slot]) {
             if(ev_ok[slot]) {
                 if(g_copy_staging_ev[slot].synchronize() != 0) {
-                    return fail_staged("gizmo_gpu_copy_to_device_staged: event synchronize failed");
+                    return fail_staged("gizmo_gpu_copy_to_device_staged: event synchronize failed", &exec);
                 }
             } else {
                 try { exec.fence("gizmo_gpu_copy_to_device_staged"); }
                 catch(const std::exception &) {
-                    return fail_staged("gizmo_gpu_copy_to_device_staged: fence failed");
+                    return fail_staged("gizmo_gpu_copy_to_device_staged: fence failed", &exec);
                 }
             }
             in_flight[slot] = 0;
@@ -1317,13 +1319,13 @@ extern "C" int gizmo_gpu_copy_to_device_staged(void *dst_device, const void *src
                               Kokkos::View<char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((char *) dst_device + off, n),
                               Kokkos::View<const char*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(dst_s, n));
         } catch(const std::exception &) {
-            return fail_staged("gizmo_gpu_copy_to_device_staged: staged H2D copy failed");
+            return fail_staged("gizmo_gpu_copy_to_device_staged: staged H2D copy failed", &exec);
         }
         ev_ok[slot] = (g_copy_staging_ev_ready && g_copy_staging_ev[slot].record(exec) == 0) ? 1 : 0;
         if(!ev_ok[slot]) {
             try { exec.fence("gizmo_gpu_copy_to_device_staged"); }
             catch(const std::exception &) {
-                return fail_staged("gizmo_gpu_copy_to_device_staged: fallback fence failed");
+                return fail_staged("gizmo_gpu_copy_to_device_staged: fallback fence failed", &exec);
             }
         }
         in_flight[slot] = ev_ok[slot];
@@ -1331,7 +1333,7 @@ extern "C" int gizmo_gpu_copy_to_device_staged(void *dst_device, const void *src
     }
     try { exec.fence("gizmo_gpu_copy_to_device_staged"); }
     catch(const std::exception &) {
-        return fail_staged("gizmo_gpu_copy_to_device_staged: final fence failed");
+        return fail_staged("gizmo_gpu_copy_to_device_staged: final fence failed", &exec);
     }
     return 1;
 }
