@@ -21,6 +21,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
@@ -497,4 +500,100 @@ void mode_b_drift_and_filter_candidates(const double pos[3],
         if(particle_passes(j, pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale)) {cands[n_kept++] = j;}
     }
     cands.resize(n_kept);
+}
+
+void mode_b_drift_and_filter_candidates_batch(const double *queries_4xN,
+                                              size_t n_queries,
+                                              unsigned int type_mask,
+                                              int search_mode,
+                                              mode_b_radius_policy_t radius_policy,
+                                              double j_reach_scale,
+                                              std::vector<std::vector<int>>& per_active_cands)
+{
+    if(n_queries == 0) {return;}
+    if(n_queries < 64) {
+        for(size_t aa = 0; aa < n_queries; aa++) {
+            std::vector<int>& v = per_active_cands[aa];
+            if(v.empty()) {continue;}
+            mode_b_drift_and_filter_candidates(&queries_4xN[4 * aa], queries_4xN[4 * aa + 3], type_mask,
+                                               search_mode, radius_policy, j_reach_scale, v);
+        }
+        return;
+    }
+
+    const int num_local = ghost_get_num_local();
+    const integertime time1 = All.Ti_Current;
+
+    /* Phase 1: collect unique undrifted local candidates across all queries (O(total_candidates),
+     * zero O(NumPart) memory). */
+    std::vector<int> uniq_drift;
+#ifdef _OPENMP
+    const int collect_omp = gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, (long long) n_queries);
+    if(collect_omp) {
+        const int max_t = omp_get_max_threads();
+        std::vector<std::vector<int>> thr_drift((size_t) max_t);
+        #pragma omp parallel num_threads(max_t)
+        {
+            const int tid = omp_get_thread_num();
+            std::vector<int>& loc = thr_drift[(size_t) tid];
+            #pragma omp for schedule(dynamic, 32)
+            for(size_t aa = 0; aa < n_queries; aa++) {
+                const std::vector<int>& v = per_active_cands[aa];
+                for(size_t k = 0; k < v.size(); k++) {
+                    const int j = v[k];
+                    if(j >= 0 && j < num_local && P[j].Ti_current != time1) {loc.push_back(j);}
+                }
+            }
+        }
+        size_t tot = 0;
+        for(int t = 0; t < max_t; t++) {tot += thr_drift[(size_t) t].size();}
+        uniq_drift.reserve(tot);
+        for(int t = 0; t < max_t; t++) {
+            uniq_drift.insert(uniq_drift.end(), thr_drift[(size_t) t].begin(), thr_drift[(size_t) t].end());
+        }
+    } else
+#endif
+    {
+        for(size_t aa = 0; aa < n_queries; aa++) {
+            const std::vector<int>& v = per_active_cands[aa];
+            for(size_t k = 0; k < v.size(); k++) {
+                const int j = v[k];
+                if(j >= 0 && j < num_local && P[j].Ti_current != time1) {uniq_drift.push_back(j);}
+            }
+        }
+    }
+
+    /* Phase 2: deduplicate and drift unique local candidates in parallel OpenMP, then mark
+     * kernel-radius dirty once. Preserves the Mode B corridor invariant (no global drift, no
+     * arena acquire, no Kokkos fence). */
+    if(!uniq_drift.empty()) {
+        std::sort(uniq_drift.begin(), uniq_drift.end());
+        uniq_drift.erase(std::unique(uniq_drift.begin(), uniq_drift.end()), uniq_drift.end());
+        const size_t n_drift = uniq_drift.size();
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(dynamic, 128) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_drift))
+#endif
+        for(size_t k = 0; k < n_drift; k++) {
+            drift_particle(uniq_drift[k], time1);
+        }
+        gizmo_mark_kernel_radius_dirty_indices(uniq_drift.data(), (int) n_drift);
+    }
+
+    /* Phase 3: filter every query's candidate vector in parallel in exact walk order (P[] is now
+     * strictly read-only at time1). */
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic, 32) if(gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, (long long) n_queries))
+#endif
+    for(size_t aa = 0; aa < n_queries; aa++) {
+        std::vector<int>& v = per_active_cands[aa];
+        if(v.empty()) {continue;}
+        const double *pos = &queries_4xN[4 * aa];
+        const double h_q  = queries_4xN[4 * aa + 3];
+        size_t n_kept = 0;
+        for(size_t k = 0; k < v.size(); k++) {
+            const int j = v[k];
+            if(particle_passes(j, pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale)) {v[n_kept++] = j;}
+        }
+        v.resize(n_kept);
+    }
 }

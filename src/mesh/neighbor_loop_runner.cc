@@ -771,16 +771,16 @@ static void drift_and_filter_candidates(std::vector<std::vector<int>>& per_activ
     const double jscale = nlr_spec_symmetric_j_radius_scale<Spec>();
     const size_t n_queries = per_active_cands.size();
     std::vector<double> queries(4 * n_queries);   /* pos[3], h_q per query */
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_queries))
+#endif
     for(size_t aa = 0; aa < n_queries; aa++) {
         if(per_active_cands[aa].empty()) continue;
         query_at((int)aa, &queries[4 * aa], queries[4 * aa + 3]);
     }
-    for(size_t aa = 0; aa < n_queries; aa++) {
-        std::vector<int>& v = per_active_cands[aa];
-        if(v.empty()) continue;
-        mode_b_drift_and_filter_candidates(&queries[4 * aa], queries[4 * aa + 3], neighbor_type_mask,
-                                           Spec::search_mode, Spec::radius_policy, jscale, v);
-    }
+    mode_b_drift_and_filter_candidates_batch(queries.data(), n_queries, neighbor_type_mask,
+                                             Spec::search_mode, Spec::radius_policy, jscale,
+                                             per_active_cands);
 }
 
 /* Evaluates pair_kernel POST-DRIFT for a precomputed ActiveData[] paired with
@@ -904,6 +904,9 @@ static void build_self_actives_host_pre_drift(
     typename Spec::ActiveData *actives_out)
 {
     const int N = args.num_active;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) N))
+#endif
     for(int aa = 0; aa < N; aa++) {
         const int slot = args.active_call_slot ? args.active_call_slot[aa] : aa;
         actives_out[aa] = Spec::load_active(ctx, slot, args.active_list[aa],
@@ -1338,27 +1341,38 @@ static void mode_b_remote_evaluate_into_buffer(
                         m.n_nodes += nn;
                     }
                 }
-                /* Deterministic active-ordered merge. */
+                /* Deterministic active-ordered merge (prefix offsets + OpenMP scatter). */
+                std::vector<int> node_off_aa((size_t) N + 1, 0);
                 size_t total_recs = 0, total_nodes = 0;
-                for(int aa = 0; aa < N; aa++) { total_recs += meta[aa].n_recs; total_nodes += meta[aa].n_nodes; }
+                for(int aa = 0; aa < N; aa++) {
+                    csr_rec_off[aa] = (int) total_recs;
+                    node_off_aa[(size_t) aa] = (int) total_nodes;
+                    total_recs += (size_t) meta[aa].n_recs;
+                    total_nodes += (size_t) meta[aa].n_nodes;
+                }
+                csr_rec_off[N] = (int) total_recs;
+                node_off_aa[(size_t) N] = (int) total_nodes;
                 csr_recs.resize(total_recs);
                 csr_nodes.resize(total_nodes);
-                int rec_cursor = 0, node_cursor = 0;
+#ifdef _OPENMP
+                #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) N))
+#endif
                 for(int aa = 0; aa < N; aa++) {
-                    csr_rec_off[aa] = rec_cursor;
                     const AaMeta& m = meta[aa];
+                    if(m.n_recs == 0) {continue;}
                     const std::vector<FusedExportRec>& lrecs = trecs[m.tid];
                     const std::vector<int>& lnodes = tnodes[m.tid];
+                    int rcur = csr_rec_off[aa];
+                    int ncur = node_off_aa[(size_t) aa];
                     for(int rr = 0; rr < m.n_recs; rr++) {
                         FusedExportRec rec = lrecs[m.rec_off + rr];
                         const int local_node_off = rec.node_off;   /* thread-segment-relative */
-                        rec.node_off = node_cursor;
+                        rec.node_off = ncur;
                         for(int q = 0; q < rec.n_nodes; q++)
-                            csr_nodes[node_cursor++] = lnodes[local_node_off + q];
-                        csr_recs[rec_cursor++] = rec;
+                            csr_nodes[ncur++] = lnodes[local_node_off + q];
+                        csr_recs[rcur++] = rec;
                     }
                 }
-                csr_rec_off[N] = rec_cursor;
             } else {
                 for(int aa = 0; aa < N; aa++) {
                     csr_rec_off[aa] = (int)csr_recs.size();
@@ -2302,9 +2316,7 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
         nlr_stop_no_staging_memory(Spec::loop_name, "the per-active search radii", radii_uvm_bytes);
         return;
     }
-    for(int aa = 0; aa < N; aa++) {
-        radii_uvm[aa] = radii[aa];
-    }
+    memcpy(radii_uvm, radii, radii_uvm_bytes);
 
     /* (2) Host, pre-arena: capture per-call scalar globals into a POD. */
     CallScalars cs = Spec::populate_call_scalars(args);
@@ -3544,6 +3556,9 @@ void run_neighbor_loop(const neighbor_loop_args& args_in)
      * prep (Mode A) AND the chosen walker. Pointer is call-lifetime only;
      * see contract in mesh/neighbor_loop_runner.h. */
     std::vector<double> radii(args.num_active);
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) args.num_active))
+#endif
     for(int aa = 0; aa < args.num_active; ++aa) {
         radii[aa] = Spec::search_radius(args, aa, args.active_list[aa]);
     }
@@ -7502,6 +7517,64 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
         for (int sg = 0; sg < args.num_subgroups; sg++) {
             int n_compacted   = drv.active_set_size[sg];
             int write_idx     = 0;
+            bool ran_parallel = false;
+            if constexpr (nlr_mode_d_iterates_on_device_v<Spec>) {
+                if (gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_compacted)) {
+                    std::vector<unsigned char> keep_flag((size_t) n_compacted, 0u);
+                    std::vector<int> bad_status((size_t) n_compacted, 0);
+                    int any_bad = 0;
+#ifdef _OPENMP
+                    #pragma omp parallel for schedule(dynamic, 64) reduction(|:any_bad)
+#endif
+                    for (int k = 0; k < n_compacted; k++) {
+                        const int slot = drv.active_set_uvm[sg][k];
+                        const int i    = args.subgroups[sg].active_indices[slot];
+                        AfterIterContext<Spec> ctx{
+                            args, sg, slot, drv.call_slot_base[sg] + slot, i, drv.iter_index,
+                            drv.radii_uvm[sg][slot],
+                            drv.cs,
+                            drv.scratch_uvm[sg][slot],
+                            drv.ctx
+                        };
+                        IterResult r = Spec::after_iter(ctx, drv.accum_uvm[sg][slot]);
+                        if (r.status == IterStatus::Converged) {
+                            keep_flag[(size_t) k] = 0u;
+                        } else if (r.status == IterStatus::NeedsMore) {
+                            keep_flag[(size_t) k] = 1u;
+                        } else if (r.status == IterStatus::AdjustRadius) {
+                            drv.radii_uvm[sg][slot] = r.new_h_search;
+                            keep_flag[(size_t) k] = 1u;
+                        } else {
+                            keep_flag[(size_t) k] = 2u;
+                            bad_status[(size_t) k] = (int) r.status;
+                            any_bad = 1;
+                        }
+                    }
+                    for (int k = 0; k < n_compacted; k++) {
+                        const unsigned char f = keep_flag[(size_t) k];
+                        if (f == 1u) {
+                            drv.active_set_uvm[sg][write_idx++] = drv.active_set_uvm[sg][k];
+                        } else if (f == 2u) {
+                            const int slot = drv.active_set_uvm[sg][k];
+                            const int i    = args.subgroups[sg].active_indices[slot];
+                            if (ThisTask == 0) {
+                                fprintf(stderr,
+                                    "[run_neighbor_loop_iterative<%s>] FATAL: Spec::after_iter "
+                                    "returned unknown IterStatus=%d at iter=%d sg=%d slot=%d "
+                                    "(particle index i=%d). Valid values: 0=Converged, "
+                                    "1=NeedsMore, 2=AdjustRadius.\n",
+                                    Spec::loop_name, bad_status[(size_t) k],
+                                    drv.iter_index, sg, slot, i);
+                                fflush(stderr);
+                            }
+                            endrun(81206);
+                        }
+                    }
+                    (void) any_bad;
+                    ran_parallel = true;
+                }
+            }
+            if (!ran_parallel) {
             for (int k = 0; k < n_compacted; k++) {
                 int  slot = drv.active_set_uvm[sg][k];
                 int  i    = args.subgroups[sg].active_indices[slot];
@@ -7544,6 +7617,7 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
                         endrun(81206);
                         break;
                 }
+            }
             }
             drv.active_set_size[sg]     = write_idx;
             drv.local_active_per_sg[sg] = write_idx;
@@ -7677,8 +7751,8 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
         neighbor_loop_args sub = drv.args;
         sub.active_list = sgr.active_indices;
         sub.num_active  = n_total;
-        for (int slot = 0; slot < n_total; slot++) {
-            if (!device_written.empty() && device_written[(size_t) (drv.call_slot_base[sg] + slot)] == 2) continue;   /* written at the device iteration's end */
+        auto writeback_one = [&](int slot) {
+            if (!device_written.empty() && device_written[(size_t) (drv.call_slot_base[sg] + slot)] == 2) return;   /* written at the device iteration's end */
             int i = sgr.active_indices[slot];
             /* If Spec opts into the iterative-variant hook, route the
              * converged radius + IterScratch through it. Specs that don't
@@ -7692,6 +7766,16 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
             } else {
                 Spec::apply_active_writeback(sub, slot, i, drv.accum_uvm[sg][slot]);
             }
+        };
+        if constexpr (nlr_spec_writeback_writes_only_own_particle_v<Spec>) {
+            const bool wb_par = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_total);
+            (void) wb_par;
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static) if(wb_par)
+#endif
+            for (int slot = 0; slot < n_total; slot++) {writeback_one(slot);}
+        } else {
+            for (int slot = 0; slot < n_total; slot++) {writeback_one(slot);}
         }
     }
 
