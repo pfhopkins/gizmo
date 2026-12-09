@@ -709,6 +709,21 @@ void cooling_parent_routine(void)
         N_active = 0;
     }
 
+    /* Single explicit execution space across in-place batches when compact_dtime is not
+     * reused per batch (no GALSF_ISMDUSTCHEM_MODEL): every batch reads a disjoint slice
+     * cool_map + batch_start and cooling_loop -> post_cooling_tail remain strictly in-order
+     * on cool_space with a single fence after the loop, eliminating inter-batch tail stalls.
+     * Staged and dust-chemistry paths keep the per-batch fence because their batch buffers
+     * are overwritten each iteration. */
+    Kokkos::DefaultExecutionSpace cool_space;
+    const bool single_fence_inplace =
+        (in_place != 0)
+#if defined(GALSF_ISMDUSTCHEM_MODEL)
+        && false
+#endif
+        ;
+    bool launched_any_batch = false;
+
     for(int batch_start = 0; batch_start < N_active; batch_start += cool_batch)
     {
         int batch_n = N_active - batch_start;
@@ -739,10 +754,10 @@ void cooling_parent_routine(void)
         }
 #endif
 
-        /* Dispatch cooling_loop and post_cooling_tail back-to-back on the same explicit
-         * execution-space instance so in-order execution is guaranteed across every Kokkos
-         * backend with a single batch fence, while keeping device stack reservations separate. */
-        Kokkos::DefaultExecutionSpace cool_space;
+        /* Dispatch cooling_loop and post_cooling_tail back-to-back on cool_space so in-order
+         * execution is guaranteed across every Kokkos backend. Keep the unbounded policy:
+         * capping registers via LaunchBounds causes per-thread stack spills in the deep
+         * cooling/chemistry call chain and regresses runtime. */
         gizmo_gpu_kernel_launch_async(cool_space, "cooling_loop", count, KOKKOS_LAMBDA(int j) {
             do_the_cooling_for_particle(kmap ? kmap[j] : j, kp, kc);
         }, __FILE__, __LINE__);
@@ -805,8 +820,11 @@ void cooling_parent_routine(void)
                 }
 #endif /* GALSF_ISMDUSTCHEM_MODEL */
             }, __FILE__, __LINE__);
-            cool_space.fence();
-            gizmo_gpu_check_last_error("post_cooling_tail", count, batch_start);
+            launched_any_batch = true;
+            if(!single_fence_inplace) {
+                cool_space.fence();
+                gizmo_gpu_check_last_error("post_cooling_tail", count, batch_start);
+            }
         }
 
         /* Scatter batch back. The equation of state has already run, in the
@@ -816,6 +834,10 @@ void cooling_parent_routine(void)
          * solve hands to that tail run there too. The CPU OMP fallback further
          * below still does its own dust tail host-side. */
         if(!in_place) {particle_staging_scatter(&batch, P, CellP);}
+    }
+    if(single_fence_inplace && launched_any_batch) {
+        cool_space.fence();
+        gizmo_gpu_check_last_error("post_cooling_tail", N_active, 0);
     }
     gpu_particles_arena_invalidate(); /* host P/CellP scattered or written in place; arena stale */
 

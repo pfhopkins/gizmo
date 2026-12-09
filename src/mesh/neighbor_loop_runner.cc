@@ -2441,8 +2441,21 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
      * external-CSR contract-violation path above). */
     ActiveData *d_actives_buf[2] = {NULL, NULL};
     AccumData  *d_accums_buf[2]  = {NULL, NULL};
+    const size_t accum_bytes = (size_t)K * sizeof(AccumData);
+    /* Large (>32 MB, above SHARED_CACHE_MAX_BLOCK) unchunked accumulators for
+     * non-chunked Specs (e.g., multi-pass MHD_CONSTRAINED_GRADIENT or large
+     * HydroForceSpec) see heavy device writes and stay device-preferred; small/medium
+     * calls (<=32 MB) and chunked single-pass Specs use the host-preferred SharedCache. */
+    const bool large_unchunked_dev_accum = (K == N) && !chunk_ok && (accum_bytes > (32u << 20));
     d_actives_buf[0] = (ActiveData *) nlr_active_stage_alloc_bytes((size_t)K * sizeof(ActiveData), "modea_active_data");
-    d_accums_buf[0]  = (AccumData  *) nlr_shared_cached_alloc_bytes((size_t)K * sizeof(AccumData),  "modea_accum_data");
+    if(large_unchunked_dev_accum) {
+        d_accums_buf[0] = (AccumData *) gizmo_gpu_alloc_shared(accum_bytes, "modea_accum_data");
+        if(d_accums_buf[0] != NULL) {
+            gizmo_gpu_place_shared_device(d_accums_buf[0], accum_bytes, "modea_accum_data");
+        }
+    } else {
+        d_accums_buf[0] = (AccumData *) nlr_shared_cached_alloc_bytes(accum_bytes, "modea_accum_data");
+    }
     if(d_actives_buf[0] == NULL || d_accums_buf[0] == NULL) {
         nlr_shared_cached_free_bytes(d_accums_buf[0]);
         nlr_active_stage_free(d_actives_buf[0]);
