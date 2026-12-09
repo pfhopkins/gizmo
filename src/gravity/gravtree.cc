@@ -434,6 +434,13 @@ void gravity_tree(void)
     std::vector<MyFloat> feedback_time_at_call_start(ActiveParticleList.size());
     for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {feedback_time_at_call_start[ii] = P[ActiveParticleList[ii]].Min_Sink_FeedbackTime;}
 #endif
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    /* The walk updates StellarDilationRadius and resets StellarDilationCandidate (read by needs_new_treeforce);
+     * restore both on LET patch/repair retries so a redone pass starts from the same window and candidacy. */
+    std::vector<MyFloat> stellar_r_at_call_start(ActiveParticleList.size());
+    std::vector<MyFloat> stellar_cand_at_call_start(ActiveParticleList.size());
+    for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {stellar_r_at_call_start[ii] = P[ActiveParticleList[ii]].StellarDilationRadius; stellar_cand_at_call_start[ii] = P[ActiveParticleList[ii]].StellarDilationCandidate;}
+#endif
 gravity_walk_attempt:
 
     /* begin main communication and tree-walk loop. note the ewald-iter terms here allow for multiple iterations for periodic-tree corrections if needed */
@@ -576,6 +583,9 @@ gravity_walk_attempt:
                     gravity_clear_incomplete_import();
                     Costtotal = 0; Ewaldcount = 0; N_nodesinlist = 0;
                     for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {P[ActiveParticleList[ii]].GravWork = grav_work_at_call_start[ii]; P[ActiveParticleList[ii]].MinGravWorkBin = grav_work_bin_at_call_start[ii];}
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+                    for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {P[ActiveParticleList[ii]].StellarDilationRadius = stellar_r_at_call_start[ii]; P[ActiveParticleList[ii]].StellarDilationCandidate = stellar_cand_at_call_start[ii];}
+#endif
                     cpu_charge_child(CPU_TREEBUILD, cpu_minus_children(timediff(t_patch_start, my_second()), child0_patch));
                     goto gravity_walk_attempt;
                 }
@@ -667,6 +677,9 @@ gravity_walk_attempt:
 #if defined(ADAPTIVE_TREEFORCE_UPDATE) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
                     for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {P[ActiveParticleList[ii]].Min_Sink_FeedbackTime = feedback_time_at_call_start[ii];}
 #endif
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+                    for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {P[ActiveParticleList[ii]].StellarDilationRadius = stellar_r_at_call_start[ii]; P[ActiveParticleList[ii]].StellarDilationCandidate = stellar_cand_at_call_start[ii];}
+#endif
                     domain_Decomposition(0, 0, 0, 1);
                     gravity_clear_pending_motion_bounds();   /* noted against the top tree just replaced */
                     repair_status = force_treebuild_gravity();
@@ -676,6 +689,10 @@ gravity_walk_attempt:
 #if defined(ADAPTIVE_TREEFORCE_UPDATE) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
                     feedback_time_at_call_start.resize(ActiveParticleList.size());
                     for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {feedback_time_at_call_start[ii] = P[ActiveParticleList[ii]].Min_Sink_FeedbackTime;}
+#endif
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+                    stellar_r_at_call_start.resize(ActiveParticleList.size()); stellar_cand_at_call_start.resize(ActiveParticleList.size());
+                    for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {stellar_r_at_call_start[ii] = P[ActiveParticleList[ii]].StellarDilationRadius; stellar_cand_at_call_start[ii] = P[ActiveParticleList[ii]].StellarDilationCandidate;}
 #endif
 #ifdef ADAPTIVE_TREEFORCE_UPDATE
                     gravity_freeze_treeforce_candidates();   /* same inputs as at the start of the call, now at the reordered positions */
@@ -696,6 +713,9 @@ gravity_walk_attempt:
                  * only the active set is restored: a step with few actives must not pay for NumPart. */
                 Costtotal = 0; Ewaldcount = 0; N_nodesinlist = 0;
                 for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {P[ActiveParticleList[ii]].GravWork = grav_work_at_call_start[ii]; P[ActiveParticleList[ii]].MinGravWorkBin = grav_work_bin_at_call_start[ii];}
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+                for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {P[ActiveParticleList[ii]].StellarDilationRadius = stellar_r_at_call_start[ii]; P[ActiveParticleList[ii]].StellarDilationCandidate = stellar_cand_at_call_start[ii];}
+#endif
 
                 /* The repair goes through the same build and the same walks as any other, so its
                  * cost belongs in the same rows; charge the build here so the walk row it sits
@@ -1233,7 +1253,11 @@ int needs_new_treeforce(int n){
 #ifdef STELLAR_DILATION_LOCAL_FRAME
     /* A total jerk cannot be assigned to the local stellar force or to the
        external frame. Refresh both forces while either clock uses the split. */
-    if(P[n].Type == 4 && (timestep_dilation_factor(n, P) < 1. || P[n].StellarDilationCandidate < 1.)) {return 1;}
+    if(P[n].Type == 4
+#ifdef HERMITE_INTEGRATION
+       && !eligible_for_hermite(n, P)
+#endif
+       && (timestep_dilation_factor(n, P) < 1. || P[n].StellarDilationCandidate < 1.)) {return 1;}
 #endif
 #ifdef SINGLE_STAR_SINK_DYNAMICS
     if(P[n].Type == 5) {return 1;} // single-star sinks take a full tree force every step: their dynamics are followed more carefully

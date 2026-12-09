@@ -102,13 +102,11 @@ double nuclear_zoom_dilation_amplitude(double r)
 /* live dilation factor at the center of mass of tree node 'no', for drifting the node itself. Nodes
    carry no particle type, so the stars-only restriction is particle-only and does not apply here.
 
-   Nodes also carry no sink distance: Min_Distance_to_Sink is a per-particle result of the gravity
-   walk, and there is no node-level equivalent to feed the weighted-motion smoothing. So under
-   SPECIAL_POINT_WEIGHTED_MOTION (without the nuclear-zoom term, which does work for nodes) a node
-   drifts undilated while the particles it summarises drift at the smoothing weight, leaving its
-   center of mass inconsistent with them. Giving nodes that term means carrying a sink distance
-   through the tree moments. The weighted-motion module is still in development; this needs
-   resolving before it is relied on. */
+   Nodes also carry no sink distance or per-star local frame: Min_Distance_to_Sink and
+   STELLAR_DILATION_LOCAL_FRAME are per-particle results of the gravity walk, so under
+   SPECIAL_POINT_WEIGHTED_MOTION or STELLAR_DILATION_LOCAL_FRAME (without the nuclear-zoom term,
+   which does work for nodes) tree nodes drift undilated while dilated Type-4 stars drift at their
+   local-frame velocity. */
 KOKKOS_INLINE_FUNCTION
 double node_timestep_dilation_factor_at(const Vec3<double> &pos_node)
 {

@@ -823,7 +823,7 @@ gpu_grav_member_inputs_init(const gpu_grav_walk_ctx_t &ctx, int target, gpu_grav
     /* the target's inputs to the shared pair evaluation, fixed for this walk */
     grav_pair_tgt_t tgt{}; tgt.ptype = ptype; tgt.pmass = pmass; tgt.h = soft; tgt.zeta = zeta; tgt.ags_bitflag = ags_bitflag_primary; tgt.pm = pm;
 #ifdef STELLAR_DILATION_LOCAL_FRAME
-    tgt.stellar_r_loc = (ptype == 4) ? (double)P_dev[target].StellarDilationRadius : 0.0;
+    tgt.stellar_r_loc = (ptype == 4) ? grav_stellar_effective_radius((double)P_dev[target].StellarDilationRadius, soft) : 0.0;
 #endif
 #ifdef SINK_DYNFRICTION_FROMTREE
     tgt.sink_mass = (ptype == 5) ? P_dev[target].Sink_Mass : 0.0;

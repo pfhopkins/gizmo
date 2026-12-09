@@ -683,23 +683,28 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
 
 #ifdef DILATION_FOR_STELLAR_KINEMATICS_ONLY
         double dilation = timestep_dilation_factor(i, P); /* f = 1/a <= 1 */
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+        if(P[i].Type == 4) {
+            const Vec3<double> frame_accel = P[i].GravAccel - P[i].acc_of_nearest_special;
+            if(dilation < 1.) {
+                double cfac = dt_gravkick * (1./dilation - 1.);
+                const Vec3<double> frame_dv = frame_accel * cfac;
+                P[i].Vel += frame_dv;
+                dp += mass_new * frame_dv;
+            }
+            /* Advance the local frame velocity on every half-kick so it stays in sync
+               across the transition when dilation first engages. */
+            P[i].vel_of_nearest_special += frame_accel * (dt_gravkick / dilation);
+        }
+#else
         if(dilation < 1.) {
             /* the kick above spanned only the fraction f of the raw interval, since dt_gravkick
-               already carries the f. add back the frame or external-force kick over the remaining
+               already carries the f. add back the mean kick of the surroundings over the remaining
                (1-f) of the raw interval, so that only the relative dynamics are dilated */
             double cfac = dt_gravkick * (1./dilation - 1.);
-#ifdef STELLAR_DILATION_LOCAL_FRAME
-            const Vec3<double> frame_accel = P[i].GravAccel - P[i].acc_of_nearest_special;
-#else
-            const Vec3<double> frame_accel = P[i].acc_of_nearest_special;
-#endif
-            const Vec3<double> frame_dv = frame_accel * cfac;
-            P[i].Vel += frame_dv;
-#ifdef STELLAR_DILATION_LOCAL_FRAME
-            dp += mass_new * frame_dv;
-            P[i].vel_of_nearest_special += frame_accel * (dt_gravkick / dilation);
-#endif
+            P[i].Vel += P[i].acc_of_nearest_special * cfac;
         }
+#endif
 #endif
 
  

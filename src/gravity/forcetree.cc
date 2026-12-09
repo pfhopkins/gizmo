@@ -2467,7 +2467,7 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
         /* the target's inputs to the shared pair evaluation, fixed for this walk */
         grav_pair_tgt_t tgt{}; tgt.ptype = mem.open.ptype; tgt.pmass = mem.pmass; tgt.h = mem.open.soft; tgt.zeta = mem.zeta; tgt.ags_bitflag = AGS_kernel_shared_BITFLAG; tgt.pm = pm;
 #ifdef STELLAR_DILATION_LOCAL_FRAME
-        tgt.stellar_r_loc = (mem.open.ptype == 4) ? (double)P[tm].StellarDilationRadius : 0.0;
+        tgt.stellar_r_loc = (mem.open.ptype == 4) ? grav_stellar_effective_radius((double)P[tm].StellarDilationRadius, mem.open.soft) : 0.0;
 #endif
 #ifdef SINK_DYNFRICTION_FROMTREE
         tgt.sink_mass = sink_mass;

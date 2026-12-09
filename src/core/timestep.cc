@@ -2031,7 +2031,12 @@ double return_node_timestep_dilation_factor(int no)
 double get_particle_feedback_timestep_in_physical(int i, struct particle_data *pp)
 {
 #ifdef DILATION_FOR_STELLAR_KINEMATICS_ONLY
-    return pp[i].integertime_step() * (All.Timebase_interval / All.cf_hubble_a); /* no dilation */
+    double dt_fb = pp[i].integertime_step() * (All.Timebase_interval / All.cf_hubble_a); /* no dilation */
+#ifdef GALSF_LIMIT_FBTIMESTEPS_FROM_BELOW
+    return DMAX(dt_fb, All.Dt_Min_Between_FBCalc_Gyr / UNIT_TIME_IN_GYR);
+#else
+    return dt_fb;
+#endif
 #elif defined(GALSF_LIMIT_FBTIMESTEPS_FROM_BELOW)
     return DMAX(get_particle_timestep_in_physical(i, pp), All.Dt_Min_Between_FBCalc_Gyr / UNIT_TIME_IN_GYR);
 #else

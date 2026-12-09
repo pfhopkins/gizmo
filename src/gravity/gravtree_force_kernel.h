@@ -793,6 +793,18 @@ KOKKOS_INLINE_FUNCTION double grav_stellar_smooth_ramp(double x, double lo, doub
     return 1.0 - s * s * (3.0 - 2.0 * s);
 }
 
+/* Effective local aperture for a Type-4 star, shared by target setup and publish so
+   newly formed stars (stored radius 0) use the same initial 4*h aperture everywhere. */
+KOKKOS_INLINE_FUNCTION double grav_stellar_effective_radius(double r_stored, double h)
+{
+    const double r_min = STELLAR_DILATION_R_MIN_H * h;
+    const double r_max = STELLAR_DILATION_R_MAX_H * h;
+    double r_loc = r_stored;
+    if(!(r_loc >= r_min)) {r_loc = DMAX(4.0 * h, r_min);}
+    if(r_loc > r_max && r_max > 0.) {r_loc = r_max;}
+    return r_loc;
+}
+
 /* Publish the local Type-4 stellar frame, characteristic acceleration, boundness weight,
    and updated local aperture from the completed gravity walk. Final dilation factor
    computation happens in gravtree.cc after All.G scaling and analytic/PM terms.
@@ -805,9 +817,7 @@ KOKKOS_INLINE_FUNCTION void grav_publish_stellar_frame(int i, struct particle_da
     if(pp[i].Type != 4) {return;}
     const double r_min = STELLAR_DILATION_R_MIN_H * h;
     const double r_max = STELLAR_DILATION_R_MAX_H * h;
-    double r_loc = (double)pp[i].StellarDilationRadius;
-    if(!(r_loc >= r_min)) {r_loc = DMAX(4.0 * h, r_min);}
-    if(r_loc > r_max && r_max > 0.) {r_loc = r_max;}
+    const double r_loc = grav_stellar_effective_radius((double)pp[i].StellarDilationRadius, h);
 
     pp[i].vel_of_nearest_special = pp[i].Vel;
     pp[i].acc_of_nearest_special = {};
