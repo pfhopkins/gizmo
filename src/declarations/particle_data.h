@@ -210,6 +210,9 @@ extern ALIGN(32) struct particle_data
     int IndexMapToTempStruc;   /*!< allows for mapping to SinkTempInfo struc */
 #ifdef SINK_WIND_SPAWN
     MyFloat unspawned_wind_mass;    /*!< tabulates the wind mass which has not yet been spawned */
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+    MyFloat unspawned_snia_mass;    /*!< FIRE Type-4 Ia ejecta waiting for a complete spawn batch */
+#endif
 #ifdef SINGLE_STAR_FB_JETS
     MyFloat unspawned_jet_mass;    /*!< separate reservoir for jet (accretion) mass not yet spawned; jets and main-sequence winds bank into their own reservoirs, and only whichever currently holds the discrete-spawn channel (wind_mode) drains, see sink.cc */
 #endif

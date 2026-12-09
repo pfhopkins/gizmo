@@ -1189,6 +1189,11 @@ int merge_particles_ij(int i, int j, double target_share)
 #ifdef GALSF
         if(P[i].Type==4 && P[j].Type==4) // couple extra potentially-important fields to carry for star particles
         {
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+            P[j].unspawned_snia_mass += P[i].unspawned_snia_mass;
+            P[j].unspawned_wind_mass += P[i].unspawned_wind_mass;
+            P[i].unspawned_snia_mass = P[i].unspawned_wind_mass = 0;
+#endif
 #ifdef GALSF_SFR_IMF_SAMPLING
 #ifdef GALSF_SFR_IMF_SAMPLING_DISTRIBUTE_SF
             P[j].TimeDistribOfStarFormation = wt_j*P[j].TimeDistribOfStarFormation + wt_i*P[i].TimeDistribOfStarFormation; // average formation time //

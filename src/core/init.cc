@@ -342,6 +342,10 @@ void init(void)
 #endif
 #endif
 #if defined(SINK_PARTICLES) && defined(SINK_WIND_SPAWN) /* the guard the reservoirs are declared under */
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+            /* Type-4 pending masses are carried by binary restarts only. */
+            if(P[i].Type == 4) {P[i].unspawned_snia_mass = P[i].unspawned_wind_mass = 0;}
+#endif
             /* spawn reservoirs of a sink read from an IC rather than formed in-run would otherwise hold whatever
                was in the slot: both are skipped by read_ic on a fresh start and read back on a snapshot restart */
             if(RestartFlag == 0)

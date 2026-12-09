@@ -4,6 +4,7 @@
 /* Stdlib + Kokkos must precede any project header (allvars.h macros may
  * conflict with stdlib names). */
 #include <mpi.h>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -25,6 +26,9 @@
 #include "sink_functions.h"
 #include "sink_swk_loop.h"
 #include "../declarations/gpu_rng.h"
+#if defined(COSMIC_RAY_FLUID) && defined(CR_DYNAMICAL_INJECTION_IN_SNE) && defined(GALSF_FB_MECHANICAL_SNE_SPAWN)
+#include "../eos/cosmic_ray_fluid/cosmic_ray_functions.h"
+#endif
 /*
 * This file is largely written by Phil Hopkins (phopkins@caltech.edu) for GIZMO.
 * see notes in sink.c for details on code history.
@@ -254,20 +258,35 @@ void sink_swallow_and_kick_loop(void)
 
 
 #ifdef SINK_WIND_SPAWN
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+/* Avoid turning a floating-point residual into two vanishing-mass cells. */
+static constexpr double fire_sn_spawn_mass_roundoff = 1.e-12;
+
+static bool fire_snia_balance_can_spawn(int i, double cell_mass)
+{
+    return DMIN(P[i].Mass, P[i].unspawned_snia_mass) > fire_sn_spawn_mass_roundoff * cell_mass;
+}
+
+bool fire_sn_spawn_ready(int i)
+{
+    if(P[i].Type != 4 || !(P[i].Mass > 0)) {return false;}
+    const double cell_mass = target_mass_for_wind_spawning(i);
+    if(fire_snia_balance_can_spawn(i, cell_mass)) {return true;}
+    const double batch_mass = DMAX(2, (SINK_WIND_SPAWN)) * cell_mass;
+    const double pending_cc = DMIN(P[i].Mass, P[i].unspawned_wind_mass);
+    return pending_cc >= batch_mass ||
+           (pending_cc > fire_sn_spawn_mass_roundoff * cell_mass && SNe_are_type_Ia(evaluate_stellar_age_Gyr(i)));
+}
+#endif
+
 void spawn_sink_wind_feedback(void)
 {
     if(ghost_require_no_live_pool_for_layout_change("spawn_sink_wind_feedback")) {return;}
-    int i, n_particles_split = 0, MPI_n_particles_split, dummy_gas_tag=0;
-    for(i = 0; i < NumPart; i++)
-        if(P[i].Type==0)
-        {
-            dummy_gas_tag=i;
-            break;
-        }
-
-    /* don't loop or go forward if there are no gas particles in the domain, or the code will crash */
-    for (int i : ActiveParticleList)
+    int n_particles_split = 0, MPI_n_particles_split;
+    const size_t original_active_count = ActiveParticleList.size();
+    for (size_t active_index = 0; active_index < original_active_count; ++active_index)
     {
+        const int i = ActiveParticleList[active_index];
         long nmax = (int)(0.99*All.MaxPart); if(All.MaxPart-20 < nmax) nmax=All.MaxPart-20; int ptype_can_spawn = 0; if(P[i].Type == 5) {ptype_can_spawn = 1;}
 #ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
         if(P[i].Type == 4) {ptype_can_spawn = 1;}
@@ -279,6 +298,9 @@ void spawn_sink_wind_feedback(void)
         {
             int sink_eligible_to_spawn = 0; // flag to check eligibility for spawning
             if(*active_unspawned_mass_ptr(i) >= (SINK_WIND_SPAWN)*target_mass_for_wind_spawning(i)) {sink_eligible_to_spawn=1;} // have 'enough' mass to spawn, in whichever reservoir currently holds the discrete-spawn channel
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+            if(P[i].Type == 4) {sink_eligible_to_spawn = fire_sn_spawn_ready(i);}
+#endif
 #if defined(SINK_RIAF_SUBEDDINGTON_MODEL) && !defined(SINGLE_STAR_SINK_DYNAMICS)
             if(P[i].Type==5) {if(P[i].Sink_Mdot_ROI <= P[i].Sink_Mdot) {sink_eligible_to_spawn=0;}} // no outflow now to define the launch speed, so the mass banked for spawning waits until there is
 #endif
@@ -290,7 +312,7 @@ void spawn_sink_wind_feedback(void)
 #endif
             if(sink_eligible_to_spawn)
             {
-                dummy_gas_tag = -1;
+                int dummy_gas_tag = -1;
                 double r2 = MAX_REAL_NUMBER;
                 const double px = P[i].Pos[0], py = P[i].Pos[1], pz = P[i].Pos[2];
                 const int ng = N_gas;
@@ -445,8 +467,11 @@ void get_wind_spawn_direction(int i, int num_spawned_this_call, int mode, Vec3<d
 
 
 /* return desired cell launch speed for spawned cells, in physical (not comoving) units */
-double get_spawned_cell_launch_speed(int i, struct particle_data *pp)
+static double get_spawned_cell_launch_speed(int i, struct particle_data *pp, double ssp_ejecta_age,
+                                            double &sne_cr_source_speed)
 {
+    (void)ssp_ejecta_age;
+    sne_cr_source_speed = 0.;
     double v_magnitude = All.Sink_outflow_velocity; // velocity of the jet: default mode is to set this manually to a specific value in physical units
 
 #if (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES == 3)
@@ -458,14 +483,17 @@ double get_spawned_cell_launch_speed(int i, struct particle_data *pp)
     
 #if defined(GALSF_FB_MECHANICAL_SNE_SPAWN) && defined(GALSF_FB_FIRE_STELLAREVOLUTION)
     if(pp[i].Type == 4) {
-        double t_gyr = evaluate_stellar_age_Gyr(i); int SNeIaFlag = SNe_are_type_Ia(t_gyr);
+        const double t_gyr = ssp_ejecta_age; const int SNeIaFlag = SNe_are_type_Ia(t_gyr);
         double Msne=10.5; if(SNeIaFlag) {Msne=1.4;} // average ejecta mass for single event in solar, where not set by the yields below
 #ifdef METALS
         double yields[NUM_METAL_SPECIES]={0}; get_SNe_yields(yields,i,t_gyr,SNeIaFlag,&Msne); // same ejecta mass per event as for the directly-coupled ejecta
 #endif
         double v_ej = sqrt(2.0*SNe_energy_per_event(i,SNeIaFlag)/(Msne/UNIT_MASS_IN_SOLAR)); // v_ej in code units
 #if defined(CR_DYNAMICAL_INJECTION_IN_SNE)
-        if(v_ej > 1000./UNIT_VEL_IN_KMS) {v_ej *= sqrt(1. - All.CosmicRay_SNeFraction);} // energy going into CRs, as for the directly-coupled ejecta
+        if(v_ej > 1000./UNIT_VEL_IN_KMS && All.CosmicRay_SNeFraction > 0.) {
+            sne_cr_source_speed = v_ej;
+            v_ej *= sqrt(1. - All.CosmicRay_SNeFraction); // energy going into CRs, as for the directly-coupled ejecta
+        }
 #endif
         return v_ej;
     }
@@ -566,8 +594,33 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
     if(ghost_require_no_live_pool_for_layout_change("sink_spawn_particle_wind_shell")) {return 0;}
     double *unspawned_mass_ptr = active_unspawned_mass_ptr(i); // whichever reservoir currently holds the discrete-spawn channel for this particle
     double total_mass_in_winds = *unspawned_mass_ptr;
+    bool spawning_snia = false;
+    bool distribute_ssp_balance = false;
+    double ssp_ejecta_age = 0;
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+    if(P[i].Type == 4) {
+        if(!fire_sn_spawn_ready(i)) {return 0;}
+        spawning_snia = fire_snia_balance_can_spawn(i, target_mass_for_wind_spawning(i));
+        if(spawning_snia) {unspawned_mass_ptr = &P[i].unspawned_snia_mass;}
+        total_mass_in_winds = DMIN(*unspawned_mass_ptr, P[i].Mass);
+        ssp_ejecta_age = evaluate_stellar_age_Gyr(i);
+        const double cc_max_age = SNe_core_collapse_max_age_Gyr();
+        const double batch_mass = DMAX(2, (SINK_WIND_SPAWN)) * target_mass_for_wind_spawning(i);
+        /* Once the core-collapse epoch ends, its remaining mass cannot rely
+           on a later Ia to complete a pair. Keep its core-collapse yields. */
+        distribute_ssp_balance = spawning_snia || (ssp_ejecta_age > cc_max_age && total_mass_in_winds < batch_mass);
+        if(spawning_snia) {ssp_ejecta_age = DMAX(ssp_ejecta_age, std::nextafter(cc_max_age, 1.));}
+        else {ssp_ejecta_age = DMIN(ssp_ejecta_age, std::nextafter(cc_max_age, 0.));}
+    }
+#endif
 
     int n_particles_split   = (int) floor( total_mass_in_winds / target_mass_for_wind_spawning(i) ); /* if we set SINK_WIND_SPAWN we presumably wanted to do this in an exactly-conservative manner, which means we want to have an even number here. */
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+    if(P[i].Type == 4) {
+        if(distribute_ssp_balance) {n_particles_split = 2 * (int)ceil(total_mass_in_winds / (2. * target_mass_for_wind_spawning(i)));}
+        else {n_particles_split -= n_particles_split % 2;}
+    }
+#endif
     int k=0, j;   /* j is a particle index bounded by NumPart, so int, matching gizmo_mark_kernel_radius_dirty_indices(const int*) */
 
 #if defined(SINGLE_STAR_FB_SNE) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
@@ -607,12 +660,19 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
 #if defined(SINGLE_STAR_FB_SNE) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
     if(P[i].Type==5) {if(P[i].ProtoStellarStage == 6) {n0max = DMAX(n0max, SINGLE_STAR_FB_SNE_N_EJECTA);}} // so that we can spawn the number of wind particles we want, by setting SINK_WIND_SPAWN high it ispossible to spawn multitudes of SINGLE_STAR_FB_SNE_N_EJECTA, but in practice we usually spawn just one
 #endif
+    const int n_particles_requested = n_particles_split;
     if(n_particles_split > n0max) {n_particles_split = n0max;}
 
 
     /* here is where the details of the split are coded, the rest is bookkeeping */
     //double mass_of_new_particle = total_mass_in_winds / n_particles_split; /* don't do this, as can produce particles with extremely large masses; instead wait to spawn */
     double mass_of_new_particle = target_mass_for_wind_spawning(i); double mass_of_new_particle_default,mass_of_new_particle_prev; mass_of_new_particle_default=mass_of_new_particle; mass_of_new_particle_prev=mass_of_new_particle;
+    const bool drain_ssp_batch = distribute_ssp_balance && n_particles_split == n_particles_requested;
+    const bool drain_ssp_balance = drain_ssp_batch && total_mass_in_winds == *unspawned_mass_ptr;
+    const bool drain_ssp_source = drain_ssp_batch && total_mass_in_winds == P[i].Mass;
+    /* Size each pair using the full batch so a capped call leaves whole
+       pairs in the balance for the next launch. */
+    if(distribute_ssp_balance) {mass_of_new_particle = total_mass_in_winds / n_particles_requested;}
 #if defined(SINGLE_STAR_FB_SNE) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
     if(P[i].Type==5) {if(P[i].ProtoStellarStage == 6) {mass_of_new_particle = total_mass_in_winds/(double) n_particles_split;}} // ejecta will have the gas mass resolution except the last batch which will lower masses
 #endif
@@ -686,10 +746,7 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
 #endif
 #endif // single-star evolution clause
     if(P[i].Type==3) {mode = 1;} // special particle spawn is collimated
-    if(P[i].Type==4) {mode = 0;} // star particle spawn is isotropic
-#ifdef SINGLE_STAR_FB_SNE_N_EJECTA_QUADRANT
-    if(P[i].Type==4) {mode = 3;} // star particle spawn is isotropic but regularized
-#endif
+    if(P[i].Type==4) {mode = 0;} // FIRE batches use whole antipodal pairs, including in hybrid builds
 
     // based on the mode we're in, let's pick a fixed orthonormal basis that all spawned elements are aware of
     Vec3<double> jz={0,0,1},jy={0,1,0},jx={1,0,0};  /* set up a coordinate system [xyz if we don't have any other information */
@@ -735,7 +792,9 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
     /* create the  new particles to be added to the end of the particle list :
         i is the sink particle tag, j is the new "spawed" particle's location, dummy_cell_i_to_clone is a dummy gas cell's tag to be used to init the wind particle */
     int mode_default = mode, mode_prev = mode;
-    double v_magnitude_physical_default = get_spawned_cell_launch_speed(i, P), v_magnitude_physical=v_magnitude_physical_default, v_magnitude_physical_prev=v_magnitude_physical; /* call subroutine for this velocity */
+    double sne_cr_source_speed;
+    const double v_magnitude_physical_default = get_spawned_cell_launch_speed(i, P, ssp_ejecta_age, sne_cr_source_speed);
+    double v_magnitude_physical = v_magnitude_physical_default, v_magnitude_physical_prev = v_magnitude_physical;
     
     for(j = NumPart + num_already_spawned; j < NumPart + num_already_spawned + n_particles_split; j++)
     {   /* first, clone the 'dummy' particle so various fields are set appropriately */
@@ -882,7 +941,7 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
         /* set the particle ID */ // unsigned int bits; int SPLIT_GENERATIONS = 4; for(bits = 0; SPLIT_GENERATIONS > (1 << bits); bits++); /* the particle needs an ID: we give it a bit-flip from the original particle to signify the split */
         P[j].ID = All.SpawnedWindCellID; /* update:  We are using a fixed wind ID, to allow for trivial wind particle identification */
 #if defined(SINGLE_STAR_SINK_DYNAMICS)
-        if(mass_of_new_particle >= 0.5*P[i].Sink_Formation_Mass) {P[j].ID = All.SpawnedWindCellID + 1;} // this just has the nominal mass resolution, so no special treatment - this avoids the P[i].ID == All.SpawnedWindCellID checks throughout the code
+        if(P[i].Type == 5 && mass_of_new_particle >= 0.5*P[i].Sink_Formation_Mass) {P[j].ID = All.SpawnedWindCellID + 1;} // nominal-resolution single-star ejecta need no special treatment
 #endif
         P[j].ID_child_number = P[i].ID_child_number + P[i].ID_generation; P[i].ID_generation++; P[j].ID_generation = P[i].ID; // this allows us to track spawned particles by giving them unique sub-IDs. Remember we MUST NEVER alter an existing particle ID OR ID_child_number!
         P[j].Mass = mass_of_new_particle; /* assign masses to both particles (so they sum correctly) */ if(P[j].Type==0) {CellP[j].Mass = P[j].Mass;}
@@ -894,7 +953,14 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
         *unspawned_mass_ptr -= P[j].Mass; /* remove the mass successfully spawned, to update the remaining unspawned mass in whichever reservoir is active */
 
 #if defined(METALS) && (defined(SINGLE_STAR_FB_JETS) || defined(SINGLE_STAR_FB_WINDS) || defined(SINGLE_STAR_FB_SNE) || defined(GALSF_FB_MECHANICAL_SNE_SPAWN) || (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES >= 4))
-        double yields[NUM_METAL_SPECIES]={0}; get_jet_yields(yields,i); // default to jet-type
+        double yields[NUM_METAL_SPECIES]={0};
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+        if(P[i].Type == 4) {
+            double ejecta_mass = spawning_snia ? 1.4 : 10.5;
+            get_SNe_yields(yields, i, ssp_ejecta_age, spawning_snia, &ejecta_mass);
+        } else
+#endif
+        {get_jet_yields(yields,i);}
 #if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION) && defined(SINGLE_STAR_FB_WINDS)
         if(P[i].Type==5) {if((P[i].ProtoStellarStage == 5) && (P[i].wind_mode==1)) {get_wind_yields(yields,i);}} // get abundances in wind
 #endif
@@ -920,10 +986,13 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
         /* condition number, smoothing length, and density */
         CellP[j].ConditionNumber *= 100.0; /* boost the condition number to be conservative, so we don't trigger madness in the kernel */
         CellP[j].recent_refinement_flag = 1; /* tag the newly-created cell as recently-refined for all purposes */
+#if defined(GALSF_FB_MECHANICAL_SNE_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+        if(P[i].Type == 4) {CellP[j].MaxSignalVel = 2. * DMAX(v_magnitude_physical, CellP[j].MaxSignalVel);}
+#endif
 #if defined(SINGLE_STAR_SINK_DYNAMICS)
         CellP[j].MaxSignalVel = 2.*DMAX(v_magnitude_physical, CellP[j].MaxSignalVel); // need this to satisfy the Courant condition in the first timestep after spawn; note here MaxSignalVel is now defined in physical code units
 #if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
-	    P[j].ProtoStellarStage = P[i].ProtoStellarStage; // inherit this from the spawning sink particle so we can use it in subroutines
+        if(P[i].Type == 5) {P[j].ProtoStellarStage = P[i].ProtoStellarStage;}
         // need to initialize the gas density and search radius so that we get sensible CFL timesteps (which happens before density() is called and we recalculate these self-consistently)
         if(n_particles_split > All.DesNumNgb) { // we are spawning a whole "shell" together, so initialize search radii/densities assuming kernels are confined to the region of spawned material.
             CellP[j].Density = mass_of_new_particle / (4 * M_PI * d_r*d_r*d_r);
@@ -1038,15 +1107,16 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
 #endif
 #endif
 #if defined(COSMIC_RAY_FLUID) && defined(CR_DYNAMICAL_INJECTION_IN_SNE) && defined(GALSF_FB_MECHANICAL_SNE_SPAWN) /* CRs from SNe carried by the spawned ejecta: same fraction of the initial ejecta energy as for the directly-coupled ejecta */
-        if(P[i].Type==4) {
-            double v_ej_initial = v_magnitude_physical / sqrt(1. - All.CosmicRay_SNeFraction); // the launch speed already accounts for the energy going into CRs
-            if(v_ej_initial > 1000./UNIT_VEL_IN_KMS) {inject_cosmic_rays(All.CosmicRay_SNeFraction * 0.5*v_ej_initial*v_ej_initial * P[j].Mass, v_ej_initial, 0, j, veldir.data, P, CellP, -1);}
+        if(sne_cr_source_speed > 0.) {
+            const double energy = 0.5 * All.CosmicRay_SNeFraction * P[j].Mass * sne_cr_source_speed * sne_cr_source_speed;
+            inject_cosmic_rays(energy, sne_cr_source_speed, 0, j, veldir.data, P, CellP, -1);
         }
 #endif
         /* Note: New tree construction can be avoided because of  `force_add_element_to_tree()' */
         force_add_element_to_tree(i0, j);// (buggy) /* we solve this by only calling the merge/split algorithm when we're doing the new domain decomposition */
     }
-    if(*unspawned_mass_ptr < 0) {*unspawned_mass_ptr=0;}
+    if(drain_ssp_source) {P[i].Mass = 0;}
+    if(drain_ssp_source || drain_ssp_balance || *unspawned_mass_ptr < 0) {*unspawned_mass_ptr=0;}
     return n_particles_split;
 }
 #endif
