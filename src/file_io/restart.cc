@@ -31,6 +31,7 @@ static void byten(void *x, size_t n, int modus);
    rank count, the CHIMES species count, the turbulent-driving mode count) is in the table. A reordering or a same-size type change cannot be seen from here: bump RESTARTFILE_LAYOUT_VERSION for those,
    and whenever an item is added to or removed from restart() without a size below changing. Add every new raw structure to this table. */
 #define RESTARTFILE_MAGIC 0x52535446u
+/* Keep the layout versions distinct and advance each one whose raw layout changes. */
 #ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
 #define RESTARTFILE_LAYOUT_VERSION 5u
 #else

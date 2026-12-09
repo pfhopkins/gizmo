@@ -2119,11 +2119,11 @@
 #define KERNEL_SURFACE_VOLCORR_MATERIAL_AWARE /* cells carry a CompositionType: the surface correction stands down at material interfaces (mesh/kernel.h) */
 #endif
 
-/* what the tabulated equations of state imply: the global parameter, cell and EOS structures depend on these, so every file must see them */
 #if defined(GALSF_FB_MECHANICAL_SNE_SPAWN) && !(defined(GALSF) && defined(GALSF_FB_MECHANICAL) && defined(GALSF_FB_FIRE_STELLAREVOLUTION) && defined(SINK_PARTICLES) && defined(SINK_WIND_SPAWN))
 #error "GALSF_FB_MECHANICAL_SNE_SPAWN requires FIRE stellar evolution, mechanical feedback and sink wind spawning (e.g., FIRE_PHYSICS_DEFAULTS=3 with FIRE_BHS)."
 #endif
 
+/* what the tabulated equations of state imply: the global parameter, cell and EOS structures depend on these, so every file must see them */
 #ifdef EOS_HELMHOLTZ
 #define EOS_TABULATED
 #define EOS_USES_CGS
