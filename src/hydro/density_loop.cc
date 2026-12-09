@@ -9,6 +9,7 @@
  */
 
 #include <mpi.h>            /* MPI_Datatype used in declarations/typedefs.h via gpu_all_mirror.h's transitive include */
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
@@ -282,7 +283,16 @@ IterResult DensitySpec::after_iter(const AfterIterContext<DensitySpec>& ctx,
     int stop_code = 0;
     const IterResult r = after_iter_body(ctx.args.P, ctx.args.CellP, ctx.i, ctx.iter_index, ctx.h_search_current,
                                          ctx.scalars, ctx.scratch, accum, ThisTask, stop_code);
-    if(stop_code) {endrun(stop_code);}
+    if(stop_code) {
+        if(stop_code == 90001056) {
+            static std::atomic<int> after_iter_nvt_printed{0};
+            if(after_iter_nvt_printed.exchange(1, std::memory_order_relaxed) == 0) {
+                printf("DensitySpec::after_iter: NV_T conditioning failed (task=%d i=%d)\n", ThisTask, ctx.i);
+                fflush(stdout);
+            }
+        }
+        endrun(stop_code);
+    }
     return r;
 }
 
@@ -517,8 +527,12 @@ void density_finalize_post_runner(const std::vector<int>& active_list_concat,
             if (!conditioned) {
                 for (int k1 = 0; k1 < 3; ++k1) { for (int k2 = 0; k2 < 3; ++k2) { Tinv[k1][k2] = 0.0; } }
                 ConditionNumber = ConditionNumber_threshold;
-                printf("density_finalize_post_runner: NV_T conditioning failed (trace=%g task=%d i=%d)\n",
-                       trace_initial, ThisTask, i); fflush(stdout);
+                static std::atomic<int> finalize_nvt_printed{0};
+                if(finalize_nvt_printed.exchange(1, std::memory_order_relaxed) == 0) {
+                    printf("density_finalize_post_runner: NV_T conditioning failed (trace=%g task=%d i=%d)\n",
+                           trace_initial, ThisTask, i);
+                    fflush(stdout);
+                }
                 gizmo_request_controlled_stop(90001057, "density NV_T conditioning failed", __FILE__, __LINE__, __FUNCTION__);
             }
             /* Write back inverted matrix (legacy line 292): upper triangle only. */

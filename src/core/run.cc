@@ -93,15 +93,6 @@ const char *gizmo_controlled_stop_local_reason(void) { return (ControlledStop_Lo
  * gizmo_kokkos_finalize() + MPI_Finalize() shutdown. */
 int gizmo_poll_controlled_stop(void) { gizmo_collect_controlled_stop(); return gizmo_controlled_stop_code(); }
 
-/* Graceful drain at an existing collective phase
- * boundary (no MPI_Abort). Call ONLY on the unconditional all-rank path -- in place of, or
- * immediately after, an existing MPI_Barrier / collective -- so every rank
- * reaches it in the same collective order. gizmo_collect_controlled_stop() is
- * itself an Allreduce(MAX); it synchronizes all ranks exactly like a barrier, so
- * used as a drop-in barrier replacement it adds the bad-stop poll WITHOUT adding
- * a collective. If ANY rank requested a bad stop earlier in the phase, every
- * rank prints a receipt and unwinds via the clean shutdown (kokkos finalize +
- * MPI_Finalize + nonzero exit) -- never MPI_Abort. No-op return otherwise. */
 /* Collective clean exit: release any kept GPU/AMG resources and finalize Kokkos
  * BEFORE MPI_Finalize(), matching main()'s shutdown order. */
 [[noreturn]] void gizmo_clean_exit(int status)
@@ -115,6 +106,15 @@ int gizmo_poll_controlled_stop(void) { gizmo_collect_controlled_stop(); return g
     exit(status);
 }
 
+/* Graceful drain at an existing collective phase
+ * boundary (no MPI_Abort). Call ONLY on the unconditional all-rank path -- in place of, or
+ * immediately after, an existing MPI_Barrier / collective -- so every rank
+ * reaches it in the same collective order. gizmo_collect_controlled_stop() is
+ * itself an Allreduce(MAX); it synchronizes all ranks exactly like a barrier, so
+ * used as a drop-in barrier replacement it adds the bad-stop poll WITHOUT adding
+ * a collective. If ANY rank requested a bad stop earlier in the phase, every
+ * rank prints a receipt and unwinds via the clean shutdown (kokkos finalize +
+ * MPI_Finalize + nonzero exit) -- never MPI_Abort. No-op return otherwise. */
 void gizmo_exit_bad_stop_if_requested(const char *poll_site)
 {
     gizmo_collect_controlled_stop();

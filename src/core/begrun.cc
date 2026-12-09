@@ -3616,7 +3616,7 @@ void read_parameter_file(char *fname)
 
     if(errorFlag)
     {
-        gizmo_clean_exit(0);
+        gizmo_clean_exit(1);
     }
 
 
