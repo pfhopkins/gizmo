@@ -776,6 +776,7 @@ double convert_u_to_temp(double u, double rho, int target, double *ne, double *n
         u_from_temp = convert_temp_to_u(temp, rho, target, &cv, ne, nH0, nHp, nHe0, nHep, nHepp, mu, pp, cell);
 	du_old = du;
 	du = u_from_temp - u;
+	if(fabs(du) <= tolerance * u) {break;} // converged: return this temperature, not a further step from it
 	if(du > 0 && temp <= temp_min){return temp_min;}
 	if(du < 0 && temp >= temp_max){return temp_max;}
 	if(du > 0){temp_max = DMIN(temp, temp_max);} else {temp_min = DMAX(temp, temp_min);}
