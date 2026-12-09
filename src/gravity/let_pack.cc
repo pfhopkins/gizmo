@@ -2310,6 +2310,7 @@ static long long let_stream_encoder_finish(struct LETPackContext *pk, const stru
             /* Do not raise pack_oom for <=63 bytes of P2P zero-padding: preserve the already-encoded
              * unpadded payload and report its unpadded length so let_exchange_nodes_impl's collective
              * P2P eligibility check cleanly selects the flat_send fallback, which adds the zero pad. */
+            if(let_realloc_fail_should_print(pk)) {printf("LET pack: wire payload pad realloc failed (%g MB); falling back to flat_send\n", (double) pay_padded / (1024.0 * 1024.0));}
             pay_stored = enc->payload_bytes;
         }
         else

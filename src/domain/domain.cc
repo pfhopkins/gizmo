@@ -1532,8 +1532,10 @@ static void domain_keep_owners_fill_seg_table(int n_segments, const int *seg_sta
 
 /* Build a deterministic balanced initial segment->rank assignment (every rank gets exactly `multipledomains`
  * segments) seeded from preferred resident owners `(pref_owner[s], pref_bytes[s])`. Segments that fit their
- * preferred owner's slot count and memory cap stay home; overflow segments are placed greedily by load/work
- * under a strict probe budget. Returns 1 if a complete seed was formed, 0 if the probe cap was exceeded. */
+ * preferred owner's slot count and memory cap stay home; overflow segments are placed greedily by probing a
+ * deterministic window of up to 64 open ranks (falling back to the lowest-score open rank if none fits the cap,
+ * leaving feasibility repair to the swap solver and memory-cap check). Returns 1 if a complete seed was formed,
+ * 0 if no open rank remained. */
 static int domain_seed_owners_from_prefs(int multipledomains, const std::vector<double> &seg, int n_quantities,
                                          const std::vector<int> &pref_owner, const std::vector<double> &pref_bytes,
                                          std::vector<int> &out_owner)
@@ -1728,8 +1730,21 @@ static int domain_targeted_keep_owners_solve(int multipledomains,
     long long pair_evals = 0;
     int swaps = 0;
 
-    std::vector<int> cand_s1, cand_t2, cand_s2;
-    cand_s1.reserve(16); cand_t2.reserve(64); cand_s2.reserve(8);
+    std::vector<int> cand_s1, cand_s2;
+    cand_s1.reserve(16); cand_s2.reserve(8);
+    /* Lazy per-quantity rank ordering (ascending by held[t][q], ties by lower rank) so selecting
+     * the lowest K2=16 or K2_wide=64 eligible partners costs O(K) per swap instead of O(NTask)
+     * and never consumes the pair_evals budget at high NTask. */
+    std::vector<std::set<std::pair<double, int>>> by_qty((size_t) n_quantities);
+    auto ensure_by_qty = [&](int q) -> const std::set<std::pair<double, int>> & {
+        auto &s = by_qty[(size_t) q];
+        if(s.empty())
+        {
+            for(int t = 0; t < NTask; t++)
+                {s.emplace(held[(size_t) t * (size_t) n_quantities + (size_t) q], t);}
+        }
+        return s;
+    };
 
     auto eval_pair = [&](int t1, int s1, int t2, int s2, double thresh,
                          double &r1_out, int &q1_out, double &r2_out, int &q2_out) -> int {
@@ -1826,27 +1841,17 @@ static int domain_targeted_keep_owners_solve(int multipledomains,
         }
         if(cand_s1.empty()) {break;}
 
-        /* 2. Select up to K2=16 partner ranks t2 != t1 with lowest held[t2][qw] (< h1_qw).
-         * Account the O(NTask) scan against the pair_evals budget so high-NTask runs remain strictly bounded. */
-        pair_evals += (long long) NTask;
-        if(pair_evals >= max_pair_evals) {break;}
+        /* 2. Select up to K2=16 partner ranks t2 != t1 with lowest held[t2][qw] (< h1_qw) in O(K2). */
+        const auto &qty_ranks = ensure_by_qty(qw);
         const int K2 = 16;
-        SegKey low_t[16];
+        int low_t[16];
         int n_lt = 0;
-        for(int t = 0; t < NTask; t++)
+        for(const auto &kv : qty_ranks)
         {
-            if(t == t1) {continue;}
-            const double hv = held[(size_t) t * (size_t) n_quantities + (size_t) qw];
-            if(hv >= h1_qw) {continue;}
-            if(n_lt < K2 || hv < low_t[n_lt - 1].val || (hv == low_t[n_lt - 1].val && t < low_t[n_lt - 1].seg))
-            {
-                int pos = (n_lt < K2) ? n_lt++ : (K2 - 1);
-                while(pos > 0 && (hv < low_t[pos - 1].val || (hv == low_t[pos - 1].val && t < low_t[pos - 1].seg)))
-                {
-                    low_t[pos] = low_t[pos - 1]; pos--;
-                }
-                low_t[pos] = {hv, t};
-            }
+            if(kv.first >= h1_qw) {break;}
+            if(kv.second == t1) {continue;}
+            low_t[n_lt++] = kv.second;
+            if(n_lt >= K2) {break;}
         }
         if(n_lt == 0) {break;}
 
@@ -1856,7 +1861,7 @@ static int domain_targeted_keep_owners_solve(int multipledomains,
         /* 3. Evaluate targeted (cand_s1 x low_t x cand_s2) window. */
         for(int ti = 0; ti < n_lt && pair_evals < max_pair_evals; ti++)
         {
-            const int t2 = low_t[ti].seg;
+            const int t2 = low_t[ti];
             const int *t2_segs = &segments_of[(size_t) t2 * (size_t) multipledomains];
             SegKey low_q2[4], low_b2[4];
             int n_lq2 = 0, n_lb2 = 0;
@@ -1919,30 +1924,21 @@ static int domain_targeted_keep_owners_solve(int multipledomains,
         }
 
         /* 4. Wider bounded fallback if the compact (16x16x8) window found no improving swap. */
-        if(best_s1 < 0 && pair_evals + (long long) NTask < max_pair_evals)
+        if(best_s1 < 0 && pair_evals < max_pair_evals)
         {
-            pair_evals += (long long) NTask;
             const int K2_wide = 64;
-            SegKey wide_t[64];
+            int wide_t[64];
             int n_wt = 0;
-            for(int t = 0; t < NTask; t++)
+            for(const auto &kv : qty_ranks)
             {
-                if(t == t1) {continue;}
-                const double hv = held[(size_t) t * (size_t) n_quantities + (size_t) qw];
-                if(hv >= h1_qw) {continue;}
-                if(n_wt < K2_wide || hv < wide_t[n_wt - 1].val || (hv == wide_t[n_wt - 1].val && t < wide_t[n_wt - 1].seg))
-                {
-                    int pos = (n_wt < K2_wide) ? n_wt++ : (K2_wide - 1);
-                    while(pos > 0 && (hv < wide_t[pos - 1].val || (hv == wide_t[pos - 1].val && t < wide_t[pos - 1].seg)))
-                    {
-                        wide_t[pos] = wide_t[pos - 1]; pos--;
-                    }
-                    wide_t[pos] = {hv, t};
-                }
+                if(kv.first >= h1_qw) {break;}
+                if(kv.second == t1) {continue;}
+                wide_t[n_wt++] = kv.second;
+                if(n_wt >= K2_wide) {break;}
             }
             for(int ti = 0; ti < n_wt && best_s1 < 0 && pair_evals < max_pair_evals; ti++)
             {
-                const int t2 = wide_t[ti].seg;
+                const int t2 = wide_t[ti];
                 const int *t2_segs = &segments_of[(size_t) t2 * (size_t) multipledomains];
                 SegKey low_q2[4];
                 int n_lq2 = 0;
@@ -1993,7 +1989,20 @@ static int domain_targeted_keep_owners_solve(int multipledomains,
         for(int q = 0; q < n_quantities; q++)
         {
             const double d = s2_vec[q] - s1_vec[q];
+            if(d == 0.0) {continue;}
+            auto &sq = by_qty[(size_t) q];
+            const int tracked = !sq.empty();
+            if(tracked)
+            {
+                sq.erase(std::make_pair(h1[q], t1));
+                sq.erase(std::make_pair(h2[q], best_t2));
+            }
             h1[q] += d; h2[q] -= d;
+            if(tracked)
+            {
+                sq.emplace(h1[q], t1);
+                sq.emplace(h2[q], best_t2);
+            }
         }
         const int k1 = slot[(size_t) best_s1], k2 = slot[(size_t) best_s2];
         segments_of[(size_t) t1 * (size_t) multipledomains + (size_t) k1] = best_s2;
@@ -2345,6 +2354,7 @@ static int domain_full_keep_owners(int multipledomains, const int *fresh_start, 
                 total_pref += glob_ml[(size_t) s].val;
             }
         }
+        std::vector<DomainSegMaxLoc>().swap(glob_ml);
         if(total_pref > 0.0)
         {
             domain_keep_owners_baseline_bounds(n_quantities, base_quantities, has_subcycle, bound, roundoff);
@@ -2361,12 +2371,20 @@ static int domain_full_keep_owners(int multipledomains, const int *fresh_start, 
                     for(int leaf = fresh_start[s]; leaf <= fresh_end[s]; leaf++) {cand_map[(size_t) leaf] = t;}
                 }
             }
+            std::vector<double>().swap(seg_fresh);
         }
     }
     catch(const std::bad_alloc &)
     {
         solve_ok = 0;
     }
+    std::vector<DomainSegMaxLoc>().swap(glob_ml);
+    std::vector<double>().swap(seg_fresh);
+    std::vector<double>().swap(bound);
+    std::vector<double>().swap(roundoff);
+    std::vector<double>().swap(pref_bytes);
+    std::vector<int>().swap(pref_owner);
+    std::vector<int>().swap(init_owner);
 
     int solve_all = 0;
     MPI_Allreduce(&solve_ok, &solve_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
