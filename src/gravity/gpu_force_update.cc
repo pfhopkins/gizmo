@@ -175,8 +175,11 @@ extern "C" int gpu_force_finish_kick_apply(const int *uniq_host, const struct To
 
     int *d_uniq = (int *) dev_buf;
     struct TopNodeKick *d_acc = (struct TopNodeKick *) (dev_buf + acc_off);
-    gizmo_gpu_copy_to_device_staged(d_uniq, uniq_host, uniq_bytes);
-    gizmo_gpu_copy_to_device_staged(d_acc,  acc_host,  acc_bytes);
+    if(!gizmo_gpu_copy_to_device_staged(d_uniq, uniq_host, uniq_bytes)
+       || !gizmo_gpu_copy_to_device_staged(d_acc, acc_host, acc_bytes)) {
+        if(transient) {gizmo_gpu_free_device(dev_buf);}
+        return 0;
+    }
 
     if(!gpu_gravity_tree_nodes_current_at(ti_now)) {
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS

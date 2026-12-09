@@ -4463,11 +4463,12 @@ static void transport_substep_kick_hbm_device_release(int already_fenced = 0)
 
 int transport_substep_kick_hbm_is_active(void) {return g_kick_hbm_active;}
 
-void transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, struct gas_cell_data *CellP_host)
+int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, struct gas_cell_data *CellP_host)
 {
-    if(!g_kick_hbm_active) {return;}
+    if(!g_kick_hbm_active) {return 1;}
     const int n_rows = g_kick_hbm_rows;
     int did_fence = 0;
+    int flush_ok = 1;
     const int have_cell_idx = ((int)g_kick_cell_idx.size() >= n_rows);
     if(g_kick_hbm_dirty && n_rows > 0 && P_host != nullptr && CellP_host != nullptr
        && g_kick_dev_dyn != nullptr && (have_cell_idx || g_kick_host_static != nullptr)) {
@@ -4522,6 +4523,7 @@ void transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, 
             const int pre_err = gizmo_gpu_check_last_error("transport_substep_kick_hbm_flush", n_rows, -1);
             if(pre_err) {
                 /* gizmo_gpu_check_last_error already raised a controlled stop; withhold host scatter */
+                flush_ok = 0;
             } else if(warn_h[0] > 0) {
                 char msg[256];
                 snprintf(msg, sizeof(msg),
@@ -4529,6 +4531,7 @@ void transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, 
                          ThisTask, warn_h[0]);
                 PRINT_WARNING("%s\n", msg);
                 gizmo_request_controlled_stop(7718, msg, __FILE__, __LINE__, __FUNCTION__);
+                flush_ok = 0;
             } else {
                 if(warn_h[1] > 0) {
                     PRINT_WARNING("transport_substep_kick_hbm: Task=%d encountered %d extreme radiation momentum back-reaction cell-substep events (mom_fac <= 0 or > 2).\n", ThisTask, warn_h[1]);
@@ -4568,15 +4571,14 @@ void transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, 
                         exec.fence("tsub_kick_flush_chunk");
                     }
                     ev_ok[slot] = 0;
+                    if(gizmo_gpu_check_last_error("tsub_kick_flush_chunk", cur_cnt, cur_off)) {d2h_err = 1; break;}
                     unpack_kick_dyn_range((const struct transport_substep_kick_dyn *) pin_slots[slot], cur_off, cur_cnt);
                     slot = next_slot;
                     cur_off = next_off;
                     cur_cnt = next_cnt;
                 }
-                if(!d2h_err && gizmo_gpu_check_last_error("tsub_kick_flush_done", n_rows, -1)) {
-                    d2h_err = 1;
-                }
                 if(d2h_err) {
+                    flush_ok = 0;
                     exec.fence("tsub_kick_flush_err");
                     gizmo_request_controlled_stop(7718, "transport_substep_kick_hbm_flush: streamed D2H failed; stopping after incomplete state scatter",
                                                   __FILE__, __LINE__, __FUNCTION__);
@@ -4596,6 +4598,7 @@ void transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, 
                 dst_pinned = 0;
             }
             if(dst_dyn == nullptr) {
+                flush_ok = 0;
                 gizmo_request_controlled_stop(7718, "transport_substep_kick_hbm_flush: host fallback alloc failed; cannot write back device state",
                                               __FILE__, __LINE__, __FUNCTION__);
             } else {
@@ -4620,8 +4623,11 @@ void transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, 
                 g_kick_host_dyn_h2d_inflight = 0;
                 hydro_substep_dev_cache_note_stream_fenced();
                 const int ferr = gizmo_gpu_check_last_error("transport_substep_kick_hbm_flush", n_rows, -1);
-                if(!ferr) {
+                if(ferr) {
+                    flush_ok = 0;
+                } else {
                     if(warn_h[0] > 0) {
+                        flush_ok = 0;
                         char msg[256];
                         snprintf(msg, sizeof(msg),
                                  "transport_substep_kick_hbm: Task=%d encountered %d non-finite post-kick Rad_E_gamma cell-substep events; stopping before publishing corrupt state",
@@ -4640,6 +4646,7 @@ void transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, 
         }
     }
     transport_substep_kick_hbm_device_release(did_fence);
+    return flush_ok;
 }
 
 int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_cell_data *CellP_host,
@@ -4936,14 +4943,20 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
             return 0;
         }
         pack_kick_range(g_kick_host_static, g_kick_host_dyn, 0, n_rows_all);
-        gizmo_gpu_copy_to_device_staged(g_kick_dev_static, g_kick_host_static, st_bytes);
+        if(!gizmo_gpu_copy_to_device_staged(g_kick_dev_static, g_kick_host_static, st_bytes)) {
+            transport_substep_kick_hbm_device_release(1);
+            return 0;
+        }
         if(g_kick_host_dyn_pinned) {
             Kokkos::View<struct transport_substep_kick_dyn *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v(g_kick_dev_dyn, (size_t)n_rows_all);
             Kokkos::View<const struct transport_substep_kick_dyn *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v(g_kick_host_dyn, (size_t)n_rows_all);
             Kokkos::deep_copy(exec, d_v, h_v);
             g_kick_host_dyn_h2d_inflight = 1;
         } else {
-            gizmo_gpu_copy_to_device_staged(g_kick_dev_dyn, g_kick_host_dyn, dyn_bytes);
+            if(!gizmo_gpu_copy_to_device_staged(g_kick_dev_dyn, g_kick_host_dyn, dyn_bytes)) {
+                transport_substep_kick_hbm_device_release(1);
+                return 0;
+            }
             g_kick_host_dyn_h2d_inflight = 0;
         }
     }
@@ -5474,7 +5487,7 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
 #else
 void transport_substep_kick_hbm_release_all(void) {}
 int  transport_substep_kick_hbm_is_active(void) {return 0;}
-void transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, struct gas_cell_data *CellP_host) {(void)P_host; (void)CellP_host;}
+int  transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, struct gas_cell_data *CellP_host) {(void)P_host; (void)CellP_host; return 1;}
 int  transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_cell_data *CellP_host, const int *active_indices, int n_rows_all) {(void)P_host; (void)CellP_host; (void)active_indices; (void)n_rows_all; return 0;}
 int  transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell_data *CellP_host, int n_act, double sub_frac, struct transport_level_rows levels_now, int use_levels, int is_last_round) {(void)P_host; (void)CellP_host; (void)n_act; (void)sub_frac; (void)levels_now; (void)use_levels; (void)is_last_round; return 0;}
 #endif /* TRANSPORT_SUBSTEP_KICK_COMPACT_HBM */

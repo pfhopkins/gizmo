@@ -41,7 +41,7 @@ extern int  hydro_substep_dev_cache_is_cells_active(void);
 extern int  transport_substep_kick_hbm_is_active(void);
 extern int  transport_substep_kick_hbm_prepare(struct particle_data *, struct gas_cell_data *, const int *, int);
 extern int  transport_substep_kick_hbm_run(struct particle_data *, struct gas_cell_data *, int, double, struct transport_level_rows, int, int);
-extern void transport_substep_kick_hbm_flush_and_release(struct particle_data *, struct gas_cell_data *);
+extern int  transport_substep_kick_hbm_flush_and_release(struct particle_data *, struct gas_cell_data *);
 
 #ifdef TRANSPORT_SUBCYCLE
 
@@ -442,10 +442,11 @@ static int64_t g_substep_geom_pairs = 0;
 static int g_substep_geom_active = 0;
 static struct transport_grad_pair_weight *g_substep_grad_weights = NULL;
 static int64_t g_substep_grad_weight_pairs = 0;
+static int g_transport_substep_flush_failed = 0;
 
 static void transport_substep_cache_release(void)
 {
-    transport_substep_kick_hbm_flush_and_release(P, CellP);
+    if(!transport_substep_kick_hbm_flush_and_release(P, CellP)) {g_transport_substep_flush_failed = 1;}
     hydro_substep_dev_cache_release();
     if(g_substep_grad_weights || g_substep_geom || g_substep_vsig) {
         gizmo_gpu_fence_device();
@@ -617,8 +618,10 @@ static void transport_substep_cache_acquire(void)
    order (the list is rebuilt from gizmo_sym_active_indices), so per-cell levels stay valid. */
 static void transport_substep_rebuild_topology(void)
 {
-    /* Flush any GPU-resident HBM kick state into P/CellP BEFORE re-importing ghosts. */
-    transport_substep_kick_hbm_flush_and_release(P, CellP);
+    /* Flush any GPU-resident HBM kick state into P/CellP BEFORE re-importing ghosts,
+     * and poll collectively so a flush failure stops cleanly before exporting partial state. */
+    if(!transport_substep_kick_hbm_flush_and_release(P, CellP)) {g_transport_substep_flush_failed = 1;}
+    gizmo_exit_bad_stop_if_requested("transport_substep:after_kick_flush");
     const double gsl_safety = gizmo_ghost_safety_factor();
     gizmo_gradients_refresh_symlist(gsl_safety, gsl_safety, false, 0, NULL);
     transport_substep_cache_release();   /* the rebuilt list indexes different pairs */
@@ -1051,6 +1054,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
 #ifdef HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN
     later_ok = 1;
 #endif
+    if(transport_sub == 0) {g_transport_substep_flush_failed = 0;}
 #if defined(HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN) || defined(TRANSPORT_GRADIENTS_DIRECT_FASTPATH)
     if(transport_sub == 0) {transport_substep_cache_acquire();}
 #endif
@@ -1146,7 +1150,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
 #endif
     if(transport_sub > 0 && later_ok) {substep_mode = HYDRO_PAIR_SUBSTEP_LATER;}
     else if(transport_sub > 0) {
-        transport_substep_kick_hbm_flush_and_release(P, CellP);
+        if(!transport_substep_kick_hbm_flush_and_release(P, CellP)) {g_transport_substep_flush_failed = 1;}
         hydro_substep_dev_cache_release();
     }
 #ifdef HYDRO_PAIR_SUBSTEP_CACHED_GEOM
@@ -1214,10 +1218,10 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
                                                gizmo_sym_active_indices, n_grad_dirty, n_rows_now,
                                                gh_filt_ok, gh_strides, gh_stride_len, gh_s_a, gh_s_b);
             if(transport_substep_kick_hbm_is_active() && !hydro_substep_dev_cache_is_cells_active()) {
-                transport_substep_kick_hbm_flush_and_release(P, CellP);
+                if(!transport_substep_kick_hbm_flush_and_release(P, CellP)) {g_transport_substep_flush_failed = 1;}
             }
         }
-        if(n_rows_now > 0) {   /* nothing to evaluate on a rank with no updating cell (no collectives inside) */
+        if(!g_transport_substep_flush_failed && n_rows_now > 0) {   /* nothing to evaluate on a rank with no updating cell (no collectives inside) */
             hydro_evaluate_gpu(P, CellP, NumPart,
                                gizmo_sym_active_indices, n_rows_now,
                                gizmo_sym_neighbor_list.offsets,
@@ -1232,6 +1236,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
 
         if(!direct_substep_out) {
             /* Scatter only the transport (RT and cosmic-ray) rate outputs; discard the hydro forces */
+            if(!g_transport_substep_flush_failed) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows_now))
 #endif
@@ -1273,6 +1278,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
                 }
 #endif
             }
+            }
 
             myfree(hydro_out);
         }
@@ -1283,7 +1289,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
        the work terms must be re-added so each sub-step's kick includes them.
        (Already fused into the direct writeback when direct_later_out=1.) */
 #if defined(RT_RAD_PRESSURE_FORCES) && defined(RT_EVOLVE_ENERGY)
-    if(!direct_substep_out) {
+    if(!direct_substep_out && !g_transport_substep_flush_failed) {
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows_now))
@@ -1324,6 +1330,16 @@ void transport_subcycle_kick(int transport_sub)
     cpu_charge(CPU_MISC, measure_time());
     double sub_frac = All.Transport_Subcycle_dt_fraction;
     const int is_last = transport_subcycle_last_round(transport_sub);
+    if(g_transport_substep_flush_failed) {
+        if(is_last) {
+            transport_substep_cache_release();
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+            transport_level_clear_strides();
+#endif
+        }
+        cpu_charge(CPU_TRANSPORT_KICK, measure_time());
+        return;
+    }
     const int was_hbm_active = transport_substep_kick_hbm_is_active();
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
     /* the cells updating at this sub-step (the first rows of the list), each over the sub-steps its update covers */

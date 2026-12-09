@@ -1250,12 +1250,18 @@ extern "C" int gizmo_gpu_copy_staging_get_slots(void **slot0_out, void **slot1_o
     return 1;
 }
 
-extern "C" void gizmo_gpu_copy_to_device_staged(void *dst_device, const void *src_host, size_t nbytes)
+extern "C" int gizmo_gpu_copy_to_device_staged(void *dst_device, const void *src_host, size_t nbytes)
 {
-    if(nbytes == 0) {return;}
+    if(nbytes == 0) {return 1;}
     if(nbytes < COPY_STAGING_MIN_BYTES || !gizmo_gpu_copy_staging_ensure()) {
-        gizmo_gpu_copy_to_device(dst_device, src_host, nbytes);
-        return;
+        try {
+            gizmo_gpu_copy_to_device(dst_device, src_host, nbytes);
+        } catch(const std::exception &) {
+            gizmo_request_controlled_stop(90009001, "gizmo_gpu_copy_to_device_staged: direct H2D copy failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return 0;
+        }
+        return 1;
     }
     Kokkos::DefaultExecutionSpace exec;
     int slot = 0;
@@ -1266,22 +1272,22 @@ extern "C" void gizmo_gpu_copy_to_device_staged(void *dst_device, const void *sr
         if(in_flight[slot]) {
             if(ev_ok[slot]) {
                 if(g_copy_staging_ev[slot].synchronize() != 0) {
-                    exec.fence("gizmo_gpu_copy_to_device_staged_err");
-                    gizmo_request_controlled_stop(90009001, "gizmo_gpu_copy_to_device_staged: event synchronize failed",
-                                                  __FILE__, __LINE__, __FUNCTION__);
-                    /* Disable event pipelining and fall back to synchronous fences for the
-                     * remaining chunks so callers never dereference a partially-uploaded
-                     * device buffer before the next controlled-stop poll. */
                     if(g_copy_staging_ev_ready) {
                         g_copy_staging_ev[0].destroy();
                         g_copy_staging_ev[1].destroy();
                         g_copy_staging_ev_ready = 0;
                     }
-                    in_flight[0] = in_flight[1] = 0;
-                    ev_ok[0] = ev_ok[1] = 0;
+                    gizmo_request_controlled_stop(90009001, "gizmo_gpu_copy_to_device_staged: event synchronize failed",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                    return 0;
                 }
             } else {
-                exec.fence("gizmo_gpu_copy_to_device_staged");
+                try { exec.fence("gizmo_gpu_copy_to_device_staged"); }
+                catch(const std::exception &) {
+                    gizmo_request_controlled_stop(90009001, "gizmo_gpu_copy_to_device_staged: fence failed",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                    return 0;
+                }
             }
             in_flight[slot] = 0;
             ev_ok[slot] = 0;
@@ -1298,15 +1304,34 @@ extern "C" void gizmo_gpu_copy_to_device_staged(void *dst_device, const void *sr
             const size_t m = (n - a < COPY_STAGING_PIECE_BYTES) ? n - a : COPY_STAGING_PIECE_BYTES;
             memcpy(dst_s + a, (const char *) src_host + off + a, m);
         }
-        Kokkos::deep_copy(exec,
-                          Kokkos::View<char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((char *) dst_device + off, n),
-                          Kokkos::View<const char*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(dst_s, n));
+        try {
+            Kokkos::deep_copy(exec,
+                              Kokkos::View<char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((char *) dst_device + off, n),
+                              Kokkos::View<const char*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(dst_s, n));
+        } catch(const std::exception &) {
+            gizmo_request_controlled_stop(90009001, "gizmo_gpu_copy_to_device_staged: staged H2D copy failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return 0;
+        }
         ev_ok[slot] = (g_copy_staging_ev_ready && g_copy_staging_ev[slot].record(exec) == 0) ? 1 : 0;
-        if(!ev_ok[slot]) {exec.fence("gizmo_gpu_copy_to_device_staged");}
+        if(!ev_ok[slot]) {
+            try { exec.fence("gizmo_gpu_copy_to_device_staged"); }
+            catch(const std::exception &) {
+                gizmo_request_controlled_stop(90009001, "gizmo_gpu_copy_to_device_staged: fallback fence failed",
+                                              __FILE__, __LINE__, __FUNCTION__);
+                return 0;
+            }
+        }
         in_flight[slot] = ev_ok[slot];
         slot ^= 1;
     }
-    exec.fence("gizmo_gpu_copy_to_device_staged");
+    try { exec.fence("gizmo_gpu_copy_to_device_staged"); }
+    catch(const std::exception &) {
+        gizmo_request_controlled_stop(90009001, "gizmo_gpu_copy_to_device_staged: final fence failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return 0;
+    }
+    return 1;
 }
 
 extern "C" void gizmo_gpu_copy_staging_release(void)
