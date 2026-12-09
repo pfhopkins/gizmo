@@ -4213,6 +4213,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     /* This rank's top leaves with a subtree to pack, in ascending order.  Which ones qualify does not
      * depend on the destination, so they are found once here rather than by every destination's pack. */
     std::vector<int> own_topleaves;
+    try {
 #ifdef _OPENMP
     if(NTopleaves >= 8192) {
         const int nthr = omp_get_max_threads();
@@ -4269,6 +4270,10 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
             if(subtree_root == Nodes[topleaf_no].u.d.sibling) continue;      /* topleaf has no descendants */
             own_topleaves.push_back(i);
         }
+    }
+    } catch(const std::bad_alloc &) {
+        own_topleaves.clear();
+        g_let_pack_oom = 1;
     }
     /* Workers for the pack: one destination per worker, or with fewer destinations than workers (two ranks included) each
      * destination split into runs over all of them. */
@@ -4360,9 +4365,9 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
 #endif
     }
 
-    if(n_workers <= 0)
+    if(g_let_pack_oom || n_workers <= 0)
     {
-        /* No scratch to pack into.  The send counts are already zero, so this rank ships nothing
+        /* Leaf-list OOM or no scratch to pack into.  The send counts are already zero, so this rank ships nothing
          * and reports the failure the same way a refused wire buffer does. */
         g_let_pack_oom = 1;
     }
