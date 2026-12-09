@@ -95,10 +95,8 @@ void find_timesteps(void)
     for (int i : ActiveParticleList)
     {
 #if defined(FORCE_EQUAL_TIMESTEPS)
-        /* get the timestep for this particle, and apply any dilation factor -- we're trying to find the minimum active BIN, not the minimum active timestep in float.
-           get_timestep sets the particle's dilation factor, so it must be called in its own statement before the factor is read. */
-        integertime ti_step_undilated = get_timestep(i, &aphys, 0);
-        ti_step = (integertime)(((double)ti_step_undilated) / timestep_dilation_factor(i, P));
+        /* get_timestep freezes any dilation factor and returns the raw timeline step (already converted by 1/f). */
+        ti_step = get_timestep(i, &aphys, 0);
 #elif defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
         if(is_particle_a_special_zoom_target(i)==0) {ti_step = P[i].dt_step;} else {ti_step = TIMEBASE;} // set the source particle to have a timestep no more than 4 bins larger than the previous smallest active particle/cell bin timestep
 #endif
@@ -158,8 +156,7 @@ void find_timesteps(void)
         {
             const int i = act[k];
             double aphys_k;
-            const integertime t = get_timestep(i, &aphys_k, 0);
-            ti_desired[k] = (integertime)(((double)t) / timestep_dilation_factor(i, P)); /* get_timestep froze the factor for this particle */
+            ti_desired[k] = get_timestep(i, &aphys_k, 0);
             ti_desired_set[k] = 1;
         }
     }
@@ -174,11 +171,7 @@ void find_timesteps(void)
         ti_step = ti_min_glob;  /* note that the dilation factor is already applied to ti_min_glob above - re-applying here would double-count it */
 #else
         if(steps_threaded && ti_desired_set[k_act]) {ti_step = ti_desired[k_act];}
-        else
-        {
-            ti_step = get_timestep(i, &aphys, 0);
-            ti_step = (integertime)(((double)ti_step) / timestep_dilation_factor(i, P)); /* get_timestep above froze the factor for this particle */
-        }
+        else {ti_step = get_timestep(i, &aphys, 0);}
 #endif
         
 #if !defined(FORCE_EQUAL_TIMESTEPS) && defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
@@ -1478,9 +1471,10 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
     }
 #endif
 
-    /* "Below two ticks of the integer timeline", compared in floating point: a step far longer than the run
-       (MaxSizeTimestep >> TimeMax - TimeBegin) would overflow the integer conversion; the cap below handles it. */
-    if((dt < dt_min_policy) || !(dt / All.Timebase_interval >= 2.0))
+    const double dilation_fac = timestep_dilation_factor(p, P);
+    /* Physical MinSizeTimestep policy (on the local interval) and "below two ticks of the integer timeline"
+       (on the raw timeline interval dt / dilation_fac), compared in floating point before integer conversion. */
+    if((dt < dt_min_policy) || !((dt / dilation_fac) / All.Timebase_interval >= 2.0))
     {
         PRINT_WARNING("Timestep wants to be below the limit `MinSizeTimestep'");
         double agrav_pm=0, agrav = P[p].GravAccel.norm() * All.cf_a2inv;
@@ -1529,8 +1523,9 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
         dt = dt_min_policy;
     }
 
-    if(dt > 0.5 * TIMEBASE * All.Timebase_interval) {dt = 0.5 * TIMEBASE * All.Timebase_interval;} /* prevent integer timeline overflow */
-    ti_step = (integertime) (dt / All.Timebase_interval);
+    double dt_timeline = dt / dilation_fac;
+    if(dt_timeline > 0.5 * TIMEBASE * All.Timebase_interval) {dt_timeline = 0.5 * TIMEBASE * All.Timebase_interval;} /* prevent integer timeline overflow */
+    ti_step = (integertime) (dt_timeline / All.Timebase_interval);
     /* Floor the step on the integer timeline. This is not the MinSizeTimestep policy: a run that
        has asked for a controlled stop still has to reach the next phase boundary to take it, and a
        zero-length step here would instead abort hard from inside a per-particle loop. */

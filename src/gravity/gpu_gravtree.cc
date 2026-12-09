@@ -1276,7 +1276,12 @@ gpu_grav_evaluate_leaf(const gpu_grav_walk_ctx_t &ctx, int no, const gpu_grav_me
     src.ptype_sec = P_dev[no].Type;
 #ifdef STELLAR_DILATION_LOCAL_FRAME
     src.is_stellar_source = (in.open.ptype == 4 && src.ptype_sec == 4) ? 1 : 0;
-    if(src.is_stellar_source) {src.stellar_velocity = src_vel;}
+    if(src.is_stellar_source) {
+        src.stellar_velocity = src_vel;
+#ifdef BOX_SHEARING
+        NGB_SHEARBOX_BOUNDARY_VELCORR_(in.open.pos, src_pos, src.stellar_velocity, -1);
+#endif
+    }
 #endif
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS)
     if(src.ptype_sec == 0) {src.zeta_sec = gpu_get_ags_zeta(P_dev, no);}
@@ -1419,6 +1424,9 @@ gpu_grav_evaluate_node(const gpu_grav_walk_ctx_t &ctx, const gpu_grav_node_prelu
         src.is_stellar_source = (in.open.ptype == 4 && (src.ptype_sec == 4 || pure_star_node)) ? 1 : 0;
         if(src.is_stellar_source) {
             src.stellar_velocity = {(double)nd.motion.vs_[0], (double)nd.motion.vs_[1], (double)nd.motion.vs_[2]};
+#ifdef BOX_SHEARING
+            NGB_SHEARBOX_BOUNDARY_VELCORR_(in.open.pos, s_node, src.stellar_velocity, -1);
+#endif
         }
     }
 #endif
@@ -1464,7 +1472,12 @@ gpu_grav_evaluate_node(const gpu_grav_walk_ctx_t &ctx, const gpu_grav_node_prelu
             src.dv = ctx.hermite.ghost[k_gh].vel - in.vel;
 #endif
 #ifdef STELLAR_DILATION_LOCAL_FRAME
-            if(in.open.ptype == 4 && src.ptype_sec == 4) {src.stellar_velocity = ctx.hermite.ghost[k_gh].vel;}
+            if(in.open.ptype == 4 && src.ptype_sec == 4) {
+                src.stellar_velocity = ctx.hermite.ghost[k_gh].vel;
+#ifdef BOX_SHEARING
+                NGB_SHEARBOX_BOUNDARY_VELCORR_(in.open.pos, ctx.hermite.ghost[k_gh].pos, src.stellar_velocity, -1);
+#endif
+            }
 #endif
         }
     }

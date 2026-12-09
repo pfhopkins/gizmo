@@ -673,7 +673,7 @@ struct grav_pair_optional_acc_t {
  * memory, which spills once the walk's registers are full; with less it keeps the member's inputs and
  * sums in registers, which measured faster there.  (The jerk implies the tidal tensor; both are named
  * because the pair is what was measured.) */
-#if defined(COMPUTE_TIDAL_TENSOR_IN_GRAVTREE) && defined(COMPUTE_JERK_IN_GRAVTREE)
+#if (defined(COMPUTE_TIDAL_TENSOR_IN_GRAVTREE) && defined(COMPUTE_JERK_IN_GRAVTREE)) || defined(STELLAR_DILATION_LOCAL_FRAME)
 static constexpr bool grav_pair_carries_tidal_tensor_and_jerk = true;
 #else
 static constexpr bool grav_pair_carries_tidal_tensor_and_jerk = false;
@@ -805,13 +805,59 @@ KOKKOS_INLINE_FUNCTION double grav_stellar_effective_radius(double r_stored, dou
     return r_loc;
 }
 
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+#define GIZMO_STELLAR_NOINLINE __attribute__((noinline))
+#else
+#define GIZMO_STELLAR_NOINLINE
+#endif
+
+/* Outlined on device to avoid inflating walk-kernel register count (CUDA) and to avoid
+   ROCm/LLVM SIFixSGPRCopies backend issues on masked packet walks (HIP). */
+static KOKKOS_FUNCTION GIZMO_STELLAR_NOINLINE void grav_accum_stellar_pair(
+    double r, double r2, double stellar_r_loc, double src_mass, double fac_pot_raw,
+    int ptype_sec, const Vec3<double> &src_vel, const Vec3<double> &da_pair,
+    grav_pair_optional_acc_t &optional)
+{
+    if(r < stellar_r_loc) {
+        const double w = grav_stellar_smooth_ramp(r / stellar_r_loc, 0.5, 1.0);
+        const double wm = w * src_mass;
+        const double pot_mag = (fac_pot_raw < 0.) ? (-fac_pot_raw) : 0.;
+        optional.stellar_mass += wm;
+        optional.stellar_mr2 += wm * r2;
+        optional.stellar_pot += w * pot_mag;
+        optional.stellar_count += w;
+        optional.stellar_momentum += wm * src_vel;
+        optional.stellar_acc += w * da_pair;
+        optional.stellar_acc_unweighted += da_pair;
+        if(ptype_sec == 4) {
+            optional.leaf_mass += wm;
+            optional.leaf_mass_v2 += wm * src_vel.norm_sq();
+            optional.leaf_count += w;
+            optional.leaf_momentum += wm * src_vel;
+        }
+    } else if(r < 2.0 * stellar_r_loc) {
+        const double pot_mag = (fac_pot_raw < 0.) ? (-fac_pot_raw) : 0.;
+        optional.shell_mass += src_mass;
+        optional.shell_pot += pot_mag;
+        optional.shell_count += 1.0;
+        optional.shell_momentum += src_mass * src_vel;
+        optional.shell_acc += da_pair;
+        if(ptype_sec == 4) {
+            optional.shell_leaf_mass += src_mass;
+            optional.shell_leaf_mass_v2 += src_mass * src_vel.norm_sq();
+            optional.shell_leaf_count += 1.0;
+            optional.shell_leaf_momentum += src_mass * src_vel;
+        }
+    }
+}
+
 /* Publish the local Type-4 stellar frame, characteristic acceleration, boundness weight,
    and updated local aperture from the completed gravity walk. Final dilation factor
    computation happens in gravtree.cc after All.G scaling and analytic/PM terms.
    Velocity dispersion is estimated from self plus Type-4 leaves (ptype_sec == 4) about
    v_frame and applied to the full stellar mass, preventing accepted internal nodes
    (whose mean velocity omits internal dispersion) from making supervirial systems look bound. */
-KOKKOS_INLINE_FUNCTION void grav_publish_stellar_frame(int i, struct particle_data *pp, double h,
+static KOKKOS_FUNCTION GIZMO_STELLAR_NOINLINE void grav_publish_stellar_frame(int i, struct particle_data *pp, double h,
     const grav_pair_core_acc_t &core, const grav_pair_optional_acc_t &local)
 {
     if(pp[i].Type != 4) {return;}
@@ -854,7 +900,8 @@ KOKKOS_INLINE_FUNCTION void grav_publish_stellar_frame(int i, struct particle_da
     const double n_ngb_eff = DMAX(1.0, local.stellar_count);
     const double u_mass_eff = m_self + 0.5 * local.stellar_mass * (1.0 - 1.0 / n_ngb_eff);
     const double u_loc = All.G * All.cf_atime * u_mass_eff * local.stellar_pot;
-    const bool leaf_sample_ok = (local.leaf_mass >= 0.5 * local.stellar_mass) || (local.leaf_count >= STELLAR_DILATION_MIN_LEAF_N);
+    const bool leaf_sample_ok = (local.leaf_mass >= 0.25 * local.stellar_mass) ||
+                                (local.leaf_count >= STELLAR_DILATION_MIN_LEAF_N && local.leaf_mass >= 0.05 * local.stellar_mass);
     double bound_weight = 0.0;
     if(local.stellar_mass > 0. && u_loc > 0. && leaf_sample_ok) {
         const double alpha = k_loc / u_loc;
@@ -892,8 +939,9 @@ KOKKOS_INLINE_FUNCTION void grav_publish_stellar_frame(int i, struct particle_da
         const double sig_comb2 = DMAX(0.0, v_comb_leaf2 - 2.0 * dot(v_comb_leaf_bar, v_comb) + v_comb.norm_sq());
         const double n_comb = DMAX(1.0, local.stellar_count + local.shell_count);
         const double u_comb = All.G * All.cf_atime * (m_self + 0.5 * (local.stellar_mass + local.shell_mass) * (1.0 - 1.0 / n_comb)) * (local.stellar_pot + local.shell_pot);
-        const bool comb_leaf_ok = (local.leaf_mass + local.shell_leaf_mass >= 0.5 * (local.stellar_mass + local.shell_mass)) ||
-                                  (local.leaf_count + local.shell_leaf_count >= STELLAR_DILATION_MIN_LEAF_N);
+        const bool comb_leaf_ok = (local.leaf_mass + local.shell_leaf_mass >= 0.25 * (local.stellar_mass + local.shell_mass)) ||
+                                  (local.leaf_count + local.shell_leaf_count >= STELLAR_DILATION_MIN_LEAF_N &&
+                                   local.leaf_mass + local.shell_leaf_mass >= 0.05 * (local.stellar_mass + local.shell_mass));
         const double alpha_comb = (u_comb > 0. && comb_leaf_ok) ? (0.5 * m_comb * sig_comb2 / u_comb) : 2.0;
         const double a_comb_char = All.G * m_comb / (r_loc * r_loc);
         if(alpha_comb < STELLAR_DILATION_ALPHA_GROW && a_comb_char > a_ext_walk &&
@@ -989,39 +1037,9 @@ grav_pair_evaluate_core(const grav_pair_tgt_t &tgt, grav_pair_src_t &src, grav_p
 #ifdef STELLAR_DILATION_LOCAL_FRAME
         if(check_stellar_pair) {
             const double stellar_r_loc = DMAX(tgt.stellar_r_loc, 2.0 * DMAX(tgt.h, src.h_p));
-            volatile int stellar_in_inner = (r < stellar_r_loc) ? 1 : 0;
-            volatile int stellar_in_shell = (r >= stellar_r_loc && r < 2.0 * stellar_r_loc) ? 1 : 0;
-            if(stellar_in_inner) {
-                const double w = grav_stellar_smooth_ramp(r / stellar_r_loc, 0.5, 1.0);
-                const double wm = w * src.mass;
-                const double pot_mag = (fac_pot_raw < 0.) ? (-fac_pot_raw) : 0.;
-                optional.stellar_mass += wm;
-                optional.stellar_mr2 += wm * src.r2;
-                optional.stellar_pot += w * pot_mag;
-                optional.stellar_count += w;
-                optional.stellar_momentum += wm * src.stellar_velocity;
-                const Vec3<double> da_pair = core.acc - acc_before;
-                optional.stellar_acc += w * da_pair;
-                optional.stellar_acc_unweighted += da_pair;
-                if(src.ptype_sec == 4) {
-                    optional.leaf_mass += wm;
-                    optional.leaf_mass_v2 += wm * src.stellar_velocity.norm_sq();
-                    optional.leaf_count += w;
-                    optional.leaf_momentum += wm * src.stellar_velocity;
-                }
-            } else if(stellar_in_shell) {
-                const double pot_mag = (fac_pot_raw < 0.) ? (-fac_pot_raw) : 0.;
-                optional.shell_mass += src.mass;
-                optional.shell_pot += pot_mag;
-                optional.shell_count += 1.0;
-                optional.shell_momentum += src.mass * src.stellar_velocity;
-                optional.shell_acc += core.acc - acc_before;
-                if(src.ptype_sec == 4) {
-                    optional.shell_leaf_mass += src.mass;
-                    optional.shell_leaf_mass_v2 += src.mass * src.stellar_velocity.norm_sq();
-                    optional.shell_leaf_count += 1.0;
-                    optional.shell_leaf_momentum += src.mass * src.stellar_velocity;
-                }
+            if(r < 2.0 * stellar_r_loc) {
+                grav_accum_stellar_pair(r, src.r2, stellar_r_loc, src.mass, fac_pot_raw,
+                                        src.ptype_sec, src.stellar_velocity, core.acc - acc_before, optional);
             }
         }
 #endif

@@ -2641,7 +2641,12 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                     dr = src_pos - pos;
 #ifdef STELLAR_DILATION_LOCAL_FRAME
                     src.is_stellar_source = (ptype == 4 && P[no].Type == 4) ? 1 : 0;
-                    if(src.is_stellar_source) {src.stellar_velocity = src_vel;}
+                    if(src.is_stellar_source) {
+                        src.stellar_velocity = src_vel;
+#ifdef BOX_SHEARING
+                        NGB_SHEARBOX_BOUNDARY_VELCORR_(pos, src_pos, src.stellar_velocity, -1);
+#endif
+                    }
 #endif
                     GRAVITY_NEAREST_XYZ(dr[0],dr[1],dr[2],-1);
                     r2 = dr.norm_sq();
@@ -2797,7 +2802,12 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                         const bool pure_star_node = (ptype_sec < 0) &&
                             (local_pure_star || (bf & (1u << BITFLAG_PURE_TYPE4_NODE)));
                         src.is_stellar_source = (ptype == 4 && (ptype_sec == 4 || pure_star_node)) ? 1 : 0;
-                        if(src.is_stellar_source) {src.stellar_velocity = Extnodes[no].vs;}
+                        if(src.is_stellar_source) {
+                            src.stellar_velocity = Extnodes[no].vs;
+#ifdef BOX_SHEARING
+                            NGB_SHEARBOX_BOUNDARY_VELCORR_(pos, nop->u.d.s, src.stellar_velocity, -1);
+#endif
+                        }
                     }
 #endif
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
@@ -2827,7 +2837,12 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                             dv = HermiteGhostTab[k_gh].vel - vel;
 #endif
 #ifdef STELLAR_DILATION_LOCAL_FRAME
-                            if(ptype == 4 && ptype_sec == 4) {src.stellar_velocity = HermiteGhostTab[k_gh].vel;}
+                            if(ptype == 4 && ptype_sec == 4) {
+                                src.stellar_velocity = HermiteGhostTab[k_gh].vel;
+#ifdef BOX_SHEARING
+                                NGB_SHEARBOX_BOUNDARY_VELCORR_(pos, HermiteGhostTab[k_gh].pos, src.stellar_velocity, -1);
+#endif
+                            }
 #endif
                         }
                     }
