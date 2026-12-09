@@ -238,6 +238,16 @@ void cbe_evaluate_face_core(
 #endif
     cbe_face_K_and_vn_from_Q(Qface_i, A_hat, K_i, v_alpha_n_i, c_x_i, shp_i, +1.0, cbe_meff_frac);
     cbe_face_K_and_vn_from_Q(Qface_j, A_hat, K_j, v_alpha_n_j, c_x_j, shp_j, -1.0, cbe_meff_frac);
+    double meff_floor_i = 0.0, meff_floor_j = 0.0;
+    if(cbe_meff_frac > 0.0) {
+        double msum_i = 0.0, msum_j = 0.0;
+        for(int m = 0; m < CBE_INTEGRATOR_NBASIS; m++) {
+            if(K_i[m] > 0.0) msum_i += K_i[m];
+            if(K_j[m] > 0.0) msum_j += K_j[m];
+        }
+        meff_floor_i = cbe_meff_frac * msum_i;
+        meff_floor_j = cbe_meff_frac * msum_j;
+    }
 
     int any_active = 0;
     for(int m = 0; m < CBE_INTEGRATOR_NBASIS; m++)
@@ -546,7 +556,7 @@ void cbe_evaluate_face_core(
         const int i_m = matching_basis_i_for_basis_in_j[m];
         if(K_i[m] > 0) {
             double flux[CBE_INTEGRATOR_NMOMENTS] = {0};
-            double flux_vsig_i = cbe_flux_tophat_vacuum(Qface_i[m], vface, Area_i_out, shp_i[m], flux);
+            double flux_vsig_i = cbe_flux_tophat_vacuum(Qface_i[m], vface, Area_i_out, shp_i[m], flux, meff_floor_i);
             for(int k=0; k<CBE_INTEGRATOR_NMOMENTS; k++) {
 #ifdef CBE_INTEGRATOR_COLLISIONS
                 out.moments_dt[m][k] -= w_c * flux[k];
@@ -586,7 +596,7 @@ void cbe_evaluate_face_core(
         }
         if(K_j[m] > 0) {
             double flux[CBE_INTEGRATOR_NMOMENTS] = {0};
-            double flux_vsig_j = cbe_flux_tophat_vacuum(Qface_j[m], vface, Area_j_out, shp_j[m], flux);
+            double flux_vsig_j = cbe_flux_tophat_vacuum(Qface_j[m], vface, Area_j_out, shp_j[m], flux, meff_floor_j);
             for(int k=0; k<CBE_INTEGRATOR_NMOMENTS; k++) {
 #ifdef CBE_INTEGRATOR_COLLISIONS
                 out.moments_dt[i_m][k] += w_c * flux[k];

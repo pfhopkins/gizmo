@@ -94,6 +94,7 @@ void cbe_drift_kick_evaluate_gpu(struct particle_data *P_host,
         CbeQClampStats *qc_scratch = nullptr;
 #endif
         const double cbe_meff_frac = All.CBEMassEffFloor;
+        const double cbe_cf_a2inv = All.cf_a2inv;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic)
 #endif
@@ -102,7 +103,8 @@ void cbe_drift_kick_evaluate_gpu(struct particle_data *P_host,
             CbeQClampStats qc_local = {0, 0, 0.0, 0.0, 0.0};
             do_cbe_drift_kick_kernel(P_host[active_indices[a]], dt_host[a],
                                      dT_scratch ? &dT_local : (double*)nullptr,
-                                     cbe_meff_frac, qc_scratch ? &qc_local : (CbeQClampStats*)nullptr);
+                                     cbe_meff_frac, qc_scratch ? &qc_local : (CbeQClampStats*)nullptr,
+                                     cbe_cf_a2inv);
             if(dT_scratch) dT_scratch[a] = dT_local;
             if(qc_scratch) qc_scratch[a] = qc_local;
         }
@@ -175,12 +177,14 @@ void cbe_drift_kick_evaluate_gpu(struct particle_data *P_host,
         double *kdT = dT_scratch;
         CbeQClampStats *kqc = qc_scratch;
         const double kmeff = All.CBEMassEffFloor;
+        const double ka2inv = All.cf_a2inv;
         gizmo_gpu_kernel_launch("cbe_drift_kick", num_active, KOKKOS_LAMBDA(int a) {
             double dT_local = 0.0;
             CbeQClampStats qc_local = {0, 0, 0.0, 0.0, 0.0};
             do_cbe_drift_kick_kernel(kp[kidx ? kidx[a] : a], kdt[a],
                                      kdT ? &dT_local : (double*)nullptr,
-                                     kmeff, kqc ? &qc_local : (CbeQClampStats*)nullptr);
+                                     kmeff, kqc ? &qc_local : (CbeQClampStats*)nullptr,
+                                     ka2inv);
             if(kdT) kdT[a] = dT_local;
             if(kqc) kqc[a] = qc_local;
         });

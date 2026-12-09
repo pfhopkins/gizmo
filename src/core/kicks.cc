@@ -393,7 +393,7 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
         if(P[i].Type==0)
         {
 #ifdef CBE_INTEGRATOR_ON_GAS_MESH
-            const double cbe_dt_over_h = (P[i].KernelRadius > 0) ? (dt_hydrokick / P[i].KernelRadius) : 0.0;
+            const double cbe_dt_over_h = (P[i].KernelRadius > 0) ? (All.cf_a2inv * dt_hydrokick / P[i].KernelRadius) : 0.0;
             if(mode == 1)
                 do_cbe_drift_kick_gas_kernel(CellP[i], dt_hydrokick,
 #ifdef CBE_INTEGRATOR_DUST

@@ -628,6 +628,84 @@ double cbe_splitnorm_r_from_shat(double shat)
 }
 #endif
 
+/* One-sided CENTRAL moments J_k = int_{w'>0} (w' - u_out)^k g(w') dw', k=0..4,
+ * computed directly about the basis mean u_out (no raw-moment subtraction of
+ * O(u_out^k) terms, so high-Mach cold outflow retains full double precision).
+ * Then M_k = int_{w'>0} w' (w'-u_out)^k g(w') dw' = u_out*J_k + J_{k+1}. */
+KOKKOS_INLINE_FUNCTION
+void cbe_shape_onesided_central_moments(double rho, double u_out, double c_x, double shp,
+                                        double J_out[5])
+{
+    if(!(c_x > MIN_REAL_NUMBER)) {
+        J_out[0] = (u_out > 0.0) ? rho : 0.0;
+        for(int k = 1; k < 5; k++) J_out[k] = 0.0;
+        return;
+    }
+    const double sigma_x = c_x / 1.7320508075688772;
+    static constexpr double Cbin[5][5] = {{1,0,0,0,0},{1,1,0,0,0},{1,2,1,0,0},
+                                          {1,3,3,1,0},{1,4,6,4,1}};
+    double sp[5]; sp[0] = 1.0;
+    for(int j = 1; j < 5; j++) sp[j] = sp[j - 1] * sigma_x;
+#if defined(CBE_INTEGRATOR_RP_GAUSSIAN)
+    const double r = (shp > 0.0) ? shp : 1.0;
+    if(r == 1.0) {
+        double t = -u_out / sigma_x; t = (t > 40.0) ? 40.0 : ((t < -40.0) ? -40.0 : t);
+        double Q[5], tp = t; const double ph = exp(-0.5 * t * t) / 2.5066282746310002;
+        Q[0] = 0.5 * erfc(t / 1.4142135623730951); Q[1] = ph;
+        for(int n = 2; n < 5; n++) { Q[n] = tp * ph + (n - 1) * Q[n - 2]; tp *= t; }
+        for(int k = 0; k < 5; k++) J_out[k] = rho * sp[k] * Q[k];
+        return;
+    }
+    const double c = 0.79788456080286535588, d = r - 1.0;
+    const double s1 = 1.0 / sqrt((1.0 - c * c) * d * d + r), s2 = r * s1;
+    const double z_mode = -c * (s2 - s1);
+    const double z_cut = -u_out / sigma_x;
+    double ans[5] = {0, 0, 0, 0, 0};
+    for(int side = 0; side < 2; side++) {
+        const double ss = (side == 0) ? s1 : s2;
+        if(side == 0 && !(z_mode > z_cut)) continue;
+        double edge = (side == 0) ? (z_mode - z_cut) / ss : (((z_cut - z_mode) / ss > 0.0) ? (z_cut - z_mode) / ss : 0.0);
+        edge = (edge < 40.0) ? edge : 40.0;
+        double Qe[5], Q0[5] = {0.5, 0.39894228040143267794, 0.5, 0.79788456080286535588, 1.5};
+        const double ph = exp(-0.5 * edge * edge) / 2.5066282746310002;
+        Qe[0] = 0.5 * erfc(edge / 1.4142135623730951); Qe[1] = ph;
+        double ep = edge; for(int n = 2; n < 5; n++) { Qe[n] = ep * ph + (n - 1) * Qe[n - 2]; ep *= edge; }
+        double ssp[5]; ssp[0] = 1.0; for(int j = 1; j < 5; j++) ssp[j] = ssp[j - 1] * ss;
+        for(int k = 0; k < 5; k++) {
+            double z = 0.0, mp = 1.0;
+            for(int j = k; j >= 0; j--) {
+                const double I = (side == 0) ? (Q0[j] - Qe[j]) : Qe[j];
+                z += Cbin[k][j] * mp * ssp[j] * ((side == 0 && (j & 1)) ? -I : I);
+                mp *= z_mode;
+            }
+            ans[k] += 2.0 * ss / (s1 + s2) * z;
+        }
+    }
+    for(int k = 0; k < 5; k++) J_out[k] = rho * sp[k] * ans[k];
+#else
+    const double a = shp;
+    const double var_x = 1.0 / 3.0 - a * a / 9.0;
+    const double var_pos = (var_x > MIN_REAL_NUMBER) ? var_x : MIN_REAL_NUMBER;
+    const double c = sigma_x / sqrt(var_pos);
+    const double x_shift = a / 3.0;
+    double lo = -u_out / c + x_shift;
+    lo = (lo < -1.0) ? -1.0 : ((lo > 1.0) ? 1.0 : lo);
+    double lop[7]; lop[0] = 1.0;
+    for(int p = 1; p < 7; p++) lop[p] = lop[p - 1] * lo;
+    double Ix[6];
+    for(int mm = 0; mm < 6; mm++) Ix[mm] = (1.0 - lop[mm + 1]) / (mm + 1);
+    double cp[5]; cp[0] = 1.0; for(int j = 1; j < 5; j++) cp[j] = cp[j - 1] * c;
+    for(int k = 0; k < 5; k++) {
+        double acc = 0.0, xp = 1.0;
+        for(int j = k; j >= 0; j--) {
+            acc += Cbin[k][j] * xp * (0.5 * Ix[j] + 0.5 * a * Ix[j + 1]);
+            xp *= x_shift;
+        }
+        J_out[k] = rho * cp[k] * acc;
+    }
+#endif
+}
+
 /* One-sided face-frame moments m_k = int_{w'>0} w'^k g(w') dw', k=0..4, of the
  * skew face shape g centered at u_out with normal-stress speed c_x (= sqrt(3)
  * sigma_x). shp is the ARM-NATIVE skew dof:

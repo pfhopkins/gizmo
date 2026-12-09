@@ -49,7 +49,7 @@ def _stress_slot(a, b, dim):
 
 
 def _basis_moment_row(mass, vel_rel_xyz, dim, sigma=0.0, heatflux=False):
-    secondmoment = (sigma > 0.0)
+    secondmoment = (sigma > 0.0) or heatflux
     row = np.zeros(_n_moments_for_dim(dim, secondmoment=secondmoment, heatflux=heatflux))
     row[0] = mass
     for k in range(dim):
@@ -60,7 +60,11 @@ def _basis_moment_row(mass, vel_rel_xyz, dim, sigma=0.0, heatflux=False):
             row[_stress_slot(a, a, dim)] = mass * (vel_rel_xyz[a]**2 + s2)
             for b in range(a + 1, dim):
                 row[_stress_slot(a, b, dim)] = mass * vel_rel_xyz[a] * vel_rel_xyz[b]
-    # heatflux q slots (last `dim` entries) stay 0 -> symmetric-shape seed.
+    if heatflux:
+        v2 = sum(vel_rel_xyz[k]**2 for k in range(dim))
+        q_off = 1 + dim + _n_stress_for_dim(dim)
+        for k in range(dim):
+            row[q_off + k] = mass * vel_rel_xyz[k] * (v2 + (dim + 2) * sigma * sigma)
     return row
 
 
