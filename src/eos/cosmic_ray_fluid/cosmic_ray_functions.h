@@ -16,8 +16,6 @@
 
 #ifdef COSMIC_RAY_FLUID
 
-#include <cfloat>
-
 #if defined(CRFLUID_EVOLVE_SPECTRUM)
 KOKKOS_INLINE_FUNCTION double CR_return_effective_number_in_bin_in_codeunits(int target, int k_bin, struct gas_cell_data *cell);
 KOKKOS_INLINE_FUNCTION double CR_return_spectral_slope_target(int target, int k_bin, struct gas_cell_data *cell);
@@ -1052,8 +1050,8 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
             if(predicted_energy == initial_energy &&
                ((initial_energy == 0. && cooled_energy > 0. && isfinite(cooled_energy)) ||
                 (cooled_energy == 0. && initial_energy > 0. && isfinite(initial_energy)))) {
+                // Normalize signed zero and discard flux from the empty bin.
                 predicted_energy = cooled_energy == 0. ? 0. : cooled_energy;
-                // Neither side of a zero transition can carry flux from the empty bin.
                 cell[target].CosmicRayFlux[k] = {};
                 cell[target].CosmicRayFluxPred[k] = {};
                 continue;
