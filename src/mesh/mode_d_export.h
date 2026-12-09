@@ -204,6 +204,9 @@ const Kokkos::DefaultExecutionSpace &gx_mode_d_copy_space(void);
 struct GizmoGpuEvent;
 const Kokkos::DefaultExecutionSpace &gx_mode_d_eval_space(void);
 GizmoGpuEvent &gx_mode_d_eval_event(int k);
+GizmoGpuEvent &gx_mode_d_copy_event(int role, int slot);
+GizmoGpuEvent &gx_mode_d_batch_fill_event(int batch);
+int           *gx_mode_d_walk_word_host(void);
 
 inline void mode_d_copy_to_host(void *host_dst, const void *device_src, size_t bytes)
 {

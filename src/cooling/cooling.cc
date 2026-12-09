@@ -381,15 +381,498 @@ static inline void finish_cooling_host_deferred_dust_updates(int i, double dtime
    array is indexed by slot); otherwise each batch is gathered into compact copies indexed 0..batch-1 and scattered back. Below that
    count the host cools the cells in place. */
 #if !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
+#if defined(GALSF_ISMDUSTCHEM_MODEL)
 static double *g_cool_dtime_buf = NULL;
 static int     g_cool_dtime_cap = 0;
+#endif
 static int    *g_cool_map_buf   = NULL;
 static int     g_cool_map_cap   = 0;
 
+/* Compact cooling staging eligibility: covers standard FIRE/MHD/RT/cooling configs
+ * (including EOS_SUBSTELLAR_ISM, COOL_LOW_TEMPERATURES, COOL_METAL_LINES_BY_SPECIES,
+ * COOL_MOLECFRAC_NONEQM, SIMPLE_STEADYSTATE_CHEMISTRY, RT_INFRARED, RT_CHEM_PHOTOION,
+ * RADTRANSFER/RT_COMOVING, GALSF). Exotic modules fall back cleanly to ParticleStagingBatch. */
+#if defined(COOLING) \
+    && !defined(COOL_GRACKLE) \
+    && !defined(CHIMES) \
+    && !defined(GALSF_ISMDUSTCHEM_MODEL) \
+    && !defined(ELASTIC_STATE_DEPENDENT_STRENGTH) \
+    && !defined(EOS_ELASTIC) \
+    && !defined(EOS_TILLOTSON) \
+    && !defined(EOS_ANEOS) \
+    && !defined(EOS_HELMHOLTZ) \
+    && !defined(EOS_TABULATED) \
+    && !defined(EOS_DAMAGE_POROSITY) \
+    && !defined(EOS_ELASTIC_MELT) \
+    && !defined(EOS_TRUELOVE_PRESSURE) \
+    && !defined(TRUELOVE_CRITERION_PRESSURE) \
+    && !defined(EOS_ENFORCE_ADIABAT) \
+    && !defined(EOS_MHD_CORE_BAROTROPIC) \
+    && !defined(EOS_GMC_BAROTROPIC) \
+    && !defined(HYDRO_GENERATE_TARGET_MESH) \
+    && !defined(GENERAL_RELATIVITY) \
+    && !defined(HYDRO_PRESSURE_SPH) \
+    && !defined(HYDRO_MESHLESS_FINITE_VOLUME) \
+    && !defined(HYDRO_MULTIFLUID_DM) \
+    && !defined(COSMIC_RAY_FLUID) \
+    && !defined(COSMIC_RAY_SUBGRID_LEBRON) \
+    && !defined(GRAIN_FLUID) \
+    && !defined(RT_OPACITY_FROM_EXPLICIT_GRAINS) \
+    && !defined(CBE_INTEGRATOR_RADIATION) \
+    && !defined(CBE_INTEGRATOR_ON_GAS_MESH) \
+    && !defined(TWO_TEMPERATURE_PLASMA) \
+    && !defined(MHD_BATTERY_MECHANISMS) \
+    && !defined(GIZMO_TRACK_ELECTRON_STATE) \
+    && !defined(SINK_THERMALFEEDBACK) \
+    && !defined(RT_EVOLVE_INTENSITIES) \
+    && !defined(RT_RADPRESSURE_IN_HYDRO) \
+    && !defined(RT_USE_TREECOL_FOR_NH) \
+    && !defined(RT_CHEM_PHOTOION_HE) \
+    && !defined(NUCLEAR_NETWORK_NEUTRINOS) \
+    && !defined(GALSF_EFFECTIVE_EQS) \
+    && !defined(OUTPUT_COOLRATE_DETAIL) \
+    && !defined(OUTPUT_DUST_TEMPERATURE)
+#define COOLING_COMPACT_STAGING_SUPPORTED 1
+#else
+#define COOLING_COMPACT_STAGING_SUPPORTED 0
+#endif
+
+#if COOLING_COMPACT_STAGING_SUPPORTED
+#ifdef METALS
+#ifdef COOL_METAL_LINES_BY_SPECIES
+static constexpr int COOL_COMPACT_NMETALS = (NUM_METAL_SPECIES < (1 + NUM_LIVE_SPECIES_FOR_COOLTABLES))
+    ? NUM_METAL_SPECIES : (1 + NUM_LIVE_SPECIES_FOR_COOLTABLES);
+#else
+static constexpr int COOL_COMPACT_NMETALS = (NUM_METAL_SPECIES < 2) ? NUM_METAL_SPECIES : 2;
+#endif
+#endif
+
+struct CoolingCompactIn {
+    integertime p_dt_step;
+#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
+    MyDouble p_dilation;
+#endif
+#ifndef COOLING_OPERATOR_SPLIT
+    MyFloat p_divvel;
+#endif
+    MyFloat p_kernel_radius;
+    MyFloat p_numngb;
+    Vec3<MyFloat> p_gradrho;
+#ifdef METALS
+    MyFloat p_metals[COOL_COMPACT_NMETALS];
+#endif
+#if !defined(COOL_MOLECFRAC_NONEQM) && (defined(RT_PHOTOELECTRIC) || defined(RT_LYMAN_WERNER))
+    MyDouble p_mass;
+#endif
+#if defined(RADTRANSFER) && !defined(RT_COMOVING)
+    Vec3<MyDouble> p_vel;
+    Vec3<MyDouble> p_dp;
+    Vec3<MyDouble> c_velpred;
+#endif
+    MyDouble c_mass;
+    MyDouble c_density;
+    MyDouble c_u;
+    MyDouble c_upred;
+    MyDouble c_pressure;
+#ifndef COOLING_OPERATOR_SPLIT
+    MyDouble c_dtu;
+    int      c_opsplit;
+#endif
+    MyFloat c_ne;
+    MyFloat c_hi;
+    MyFloat c_temp;
+    MyFloat c_gamma;
+    MyFloat c_mu;
+#ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
+    MyFloat c_u_anchor;
+#endif
+#if defined(COOL_LOW_TEMPERATURES) || !defined(RT_INFRARED)
+    Vec3<MyDouble> c_grad_rho;
+#endif
+#if defined(COOL_LOW_TEMPERATURES) || defined(COOL_MOLECFRAC_NONEQM)
+    Mat3<MyDouble> c_grad_vel;
+#endif
+#ifdef MAGNETIC
+    Vec3<MyDouble> c_bpred;
+#endif
+#if defined(OUTPUT_MOLECULAR_FRACTION) || defined(COOL_MOLECFRAC_NONEQM)
+    MyFloat c_fmol;
+#endif
+#ifdef COOL_MOLECFRAC_NONEQM
+    MyFloat c_fmol_neut;
+#endif
+#ifdef GALSF_FB_FIRE_RT_HIIHEATING
+    MyFloat c_delay_hii;
+#endif
+#ifdef GALSF_FB_FIRE_RT_LONGRANGE
+    MyFloat c_rad_flux_uv;
+    MyFloat c_rad_flux_euv;
+#endif
+#ifdef SINK_COMPTON_HEATING
+    MyFloat c_rad_flux_agn;
+#endif
+#if defined(RADTRANSFER) || defined(RT_USE_GRAVTREE_SAVE_RAD_ENERGY)
+    MyFloat c_rad_e[N_RT_FREQ_BINS];
+#endif
+#if defined(RADTRANSFER) && defined(RT_EVOLVE_ENERGY)
+    MyFloat c_rad_e_pred[N_RT_FREQ_BINS];
+#endif
+#if defined(RADTRANSFER) && defined(RT_EVOLVE_FLUX) && !defined(RT_COMOVING)
+    Vec3<MyFloat> c_rad_flux[N_RT_FREQ_BINS];
+    Vec3<MyFloat> c_rad_flux_pred[N_RT_FREQ_BINS];
+#endif
+#ifdef RT_CHEM_PHOTOION
+    MyFloat c_hii;
+#endif
+#if defined(RT_INFRARED) && !defined(COOLING_OPERATOR_SPLIT)
+    MyDouble c_u_ir_pending;
+#endif
+#ifdef RT_INFRARED
+    MyFloat c_t_rad;
+    MyFloat c_t_dust;
+#endif
+};
+
+struct CoolingCompactOut {
+#if defined(RADTRANSFER) && !defined(RT_COMOVING)
+    Vec3<MyDouble> p_vel;
+    Vec3<MyDouble> p_dp;
+    Vec3<MyDouble> c_velpred;
+#endif
+    MyDouble c_u;
+    MyDouble c_upred;
+    MyDouble c_pressure;
+#ifndef COOLING_OPERATOR_SPLIT
+    MyDouble c_dtu;
+#endif
+    MyFloat c_ne;
+    MyFloat c_hi;
+    MyFloat c_temp;
+    MyFloat c_gamma;
+    MyFloat c_mu;
+#ifdef EOS_GENERAL
+    MyFloat c_csnd;
+#endif
+#ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
+    MyFloat c_u_anchor;
+#endif
+#if defined(OUTPUT_MOLECULAR_FRACTION) || defined(COOL_MOLECFRAC_NONEQM)
+    MyFloat c_fmol;
+#endif
+#ifdef COOL_MOLECFRAC_NONEQM
+    MyFloat c_fmol_neut;
+#endif
+#ifdef GALSF_FB_FIRE_RT_HIIHEATING
+    MyFloat c_delay_hii;
+#endif
+#ifdef RADTRANSFER
+    MyFloat c_rad_e[N_RT_FREQ_BINS];
+#ifdef RT_EVOLVE_ENERGY
+    MyFloat c_rad_e_pred[N_RT_FREQ_BINS];
+#endif
+#if defined(RT_EVOLVE_FLUX) && defined(RT_COMOVING)
+    MyFloat c_rad_flux_scale[N_RT_FREQ_BINS];
+#elif defined(RT_EVOLVE_FLUX)
+    Vec3<MyFloat> c_rad_flux[N_RT_FREQ_BINS];
+    Vec3<MyFloat> c_rad_flux_pred[N_RT_FREQ_BINS];
+#endif
+#endif
+#ifdef RT_CHEM_PHOTOION
+    MyFloat c_hii;
+#endif
+#if defined(RT_INFRARED) && !defined(COOLING_OPERATOR_SPLIT)
+    MyDouble c_u_ir_pending;
+#endif
+#ifdef RT_INFRARED
+    MyFloat c_t_rad;
+    MyFloat c_t_dust;
+#endif
+};
+
+struct CoolingCompactPool {
+    int cap = 0;
+    int pipe_slots = 0;
+    int host_pinned = 0;
+    CoolingCompactIn  *host_in[2]  = {nullptr, nullptr};
+    CoolingCompactOut *host_out[2] = {nullptr, nullptr};
+    CoolingCompactIn  *dev_in      = nullptr;
+    CoolingCompactOut *dev_out     = nullptr;
+    struct particle_data *dev_P    = nullptr;
+    struct gas_cell_data *dev_Cell = nullptr;
+};
+static CoolingCompactPool g_cool_compact;
+
+static void cooling_compact_pool_release(void)
+{
+    if(g_cool_compact.dev_in || g_cool_compact.dev_out || g_cool_compact.dev_P || g_cool_compact.dev_Cell) {
+        Kokkos::fence("cooling_compact_pool_release");
+    }
+    if(g_cool_compact.dev_Cell) {gizmo_gpu_free_device_unfenced(g_cool_compact.dev_Cell); g_cool_compact.dev_Cell = nullptr;}
+    if(g_cool_compact.dev_P)    {gizmo_gpu_free_device_unfenced(g_cool_compact.dev_P);    g_cool_compact.dev_P    = nullptr;}
+    if(g_cool_compact.dev_out)  {gizmo_gpu_free_device_unfenced(g_cool_compact.dev_out);  g_cool_compact.dev_out  = nullptr;}
+    if(g_cool_compact.dev_in)   {gizmo_gpu_free_device_unfenced(g_cool_compact.dev_in);   g_cool_compact.dev_in   = nullptr;}
+    for(int s = 0; s < 2; s++) {
+        if(g_cool_compact.host_out[s]) {
+            if(g_cool_compact.host_pinned) {gizmo_gpu_free_pinned_host(g_cool_compact.host_out[s]);} else {free(g_cool_compact.host_out[s]);}
+            g_cool_compact.host_out[s] = nullptr;
+        }
+        if(g_cool_compact.host_in[s]) {
+            if(g_cool_compact.host_pinned) {gizmo_gpu_free_pinned_host(g_cool_compact.host_in[s]);} else {free(g_cool_compact.host_in[s]);}
+            g_cool_compact.host_in[s] = nullptr;
+        }
+    }
+    g_cool_compact.cap = 0;
+    g_cool_compact.pipe_slots = 0;
+    g_cool_compact.host_pinned = 0;
+}
+
+static int cooling_compact_pool_acquire(int want_cap, int want_pipe)
+{
+    const int need_slots = want_pipe ? 2 : 1;
+    if(g_cool_compact.cap >= want_cap && g_cool_compact.pipe_slots >= need_slots
+       && g_cool_compact.dev_in && g_cool_compact.dev_out && g_cool_compact.dev_P && g_cool_compact.dev_Cell
+       && g_cool_compact.host_in[0] && g_cool_compact.host_out[0]
+       && (!want_pipe || (g_cool_compact.host_in[1] && g_cool_compact.host_out[1]))) {
+        return 1;
+    }
+    cooling_compact_pool_release();
+    const size_t n = (size_t) want_cap;
+    const size_t dev_bytes = n * (sizeof(CoolingCompactIn) + sizeof(CoolingCompactOut)
+                                  + sizeof(struct particle_data) + sizeof(struct gas_cell_data));
+    if(!gizmo_device_has_room(dev_bytes, 0.75)) {return 0;}
+    g_cool_compact.dev_in   = (CoolingCompactIn *)      gizmo_gpu_alloc_device(n * sizeof(CoolingCompactIn), "cool_compact_dev_in");
+    g_cool_compact.dev_out  = (CoolingCompactOut *)     gizmo_gpu_alloc_device(n * sizeof(CoolingCompactOut), "cool_compact_dev_out");
+    g_cool_compact.dev_P    = (struct particle_data *)  gizmo_gpu_alloc_device(n * sizeof(struct particle_data), "cool_compact_dev_P");
+    g_cool_compact.dev_Cell = (struct gas_cell_data *)  gizmo_gpu_alloc_device(n * sizeof(struct gas_cell_data), "cool_compact_dev_Cell");
+    if(!g_cool_compact.dev_in || !g_cool_compact.dev_out || !g_cool_compact.dev_P || !g_cool_compact.dev_Cell) {
+        cooling_compact_pool_release();
+        return 0;
+    }
+    /* Zero scratch dev_P / dev_Cell ONCE at allocation time (not byte-by-byte on every batch):
+     * non-live fields are never written by do_the_cooling_for_particle and stay 0 across calls. */
+    {
+        struct particle_data *kp0 = g_cool_compact.dev_P;
+        struct gas_cell_data *kc0 = g_cool_compact.dev_Cell;
+        Kokkos::DefaultExecutionSpace zexec;
+        Kokkos::parallel_for("cool_compact_zero_init", Kokkos::RangePolicy<>(zexec, 0, want_cap), KOKKOS_LAMBDA(int j) {
+            kp0[j] = particle_data{};
+            kc0[j] = gas_cell_data{};
+        });
+        zexec.fence("cool_compact_zero_init");
+    }
+    /* Prefer pinned host staging for async DMA; fall back to pageable malloc if pinned alloc is refused. */
+    int pin_ok = 1;
+    for(int s = 0; s < need_slots; s++) {
+        g_cool_compact.host_in[s]  = (CoolingCompactIn *)  gizmo_gpu_alloc_pinned_host(n * sizeof(CoolingCompactIn), "cool_compact_host_in");
+        g_cool_compact.host_out[s] = (CoolingCompactOut *) gizmo_gpu_alloc_pinned_host(n * sizeof(CoolingCompactOut), "cool_compact_host_out");
+        if(!g_cool_compact.host_in[s] || !g_cool_compact.host_out[s]) {pin_ok = 0; break;}
+    }
+    if(pin_ok) {
+        g_cool_compact.host_pinned = 1;
+    } else {
+        for(int s = 0; s < need_slots; s++) {
+            if(g_cool_compact.host_in[s])  {gizmo_gpu_free_pinned_host(g_cool_compact.host_in[s]);  g_cool_compact.host_in[s]  = nullptr;}
+            if(g_cool_compact.host_out[s]) {gizmo_gpu_free_pinned_host(g_cool_compact.host_out[s]); g_cool_compact.host_out[s] = nullptr;}
+        }
+        g_cool_compact.host_pinned = 0;
+        for(int s = 0; s < need_slots; s++) {
+            g_cool_compact.host_in[s]  = (CoolingCompactIn *)  malloc(n * sizeof(CoolingCompactIn));
+            g_cool_compact.host_out[s] = (CoolingCompactOut *) malloc(n * sizeof(CoolingCompactOut));
+            if(!g_cool_compact.host_in[s] || !g_cool_compact.host_out[s]) {
+                cooling_compact_pool_release();
+                return 0;
+            }
+        }
+    }
+    g_cool_compact.cap = want_cap;
+    g_cool_compact.pipe_slots = need_slots;
+    return 1;
+}
+
+static void cooling_compact_pack_host(CoolingCompactIn *dst, const int *idx, int count,
+                                      const struct particle_data *pp, const struct gas_cell_data *cell)
+{
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(count >= 1024)
+#endif
+    for(int j = 0; j < count; j++) {
+        const int i = idx[j];
+        const struct particle_data &pi = pp[i];
+        const struct gas_cell_data &ci = cell[i];
+        CoolingCompactIn &r = dst[j];
+        r.p_dt_step = pi.dt_step;
+#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
+        r.p_dilation = pi.TimestepDilationFactor;
+#endif
+#ifndef COOLING_OPERATOR_SPLIT
+        r.p_divvel = pi.Particle_DivVel;
+#endif
+        r.p_kernel_radius = pi.KernelRadius;
+        r.p_numngb        = pi.NumNgb;
+        r.p_gradrho       = pi.GradRho;
+#ifdef METALS
+        for(int m = 0; m < COOL_COMPACT_NMETALS; m++) {r.p_metals[m] = pi.Metallicity[m];}
+#endif
+#if !defined(COOL_MOLECFRAC_NONEQM) && (defined(RT_PHOTOELECTRIC) || defined(RT_LYMAN_WERNER))
+        r.p_mass = pi.Mass;
+#endif
+#if defined(RADTRANSFER) && !defined(RT_COMOVING)
+        r.p_vel     = pi.Vel;
+        r.p_dp      = pi.dp;
+        r.c_velpred = ci.VelPred;
+#endif
+        r.c_mass     = ci.Mass;
+        r.c_density  = ci.Density;
+        r.c_u        = ci.InternalEnergy;
+        r.c_upred    = ci.InternalEnergyPred;
+        r.c_pressure = ci.Pressure;
+#ifndef COOLING_OPERATOR_SPLIT
+        r.c_dtu     = ci.DtInternalEnergy;
+        r.c_opsplit = ci.CoolingIsOperatorSplitThisTimestep;
+#endif
+        r.c_ne    = ci.Ne;
+        r.c_hi    = ci.HI;
+        r.c_temp  = ci.Temperature;
+        r.c_gamma = ci.Gamma;
+        r.c_mu    = ci.MeanMolecularWeight;
+#ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
+        r.c_u_anchor = ci.u_anchor;
+#endif
+#if defined(COOL_LOW_TEMPERATURES) || !defined(RT_INFRARED)
+        r.c_grad_rho = ci.Gradients.Density;
+#endif
+#if defined(COOL_LOW_TEMPERATURES) || defined(COOL_MOLECFRAC_NONEQM)
+        r.c_grad_vel = ci.Gradients.Velocity;
+#endif
+#ifdef MAGNETIC
+        r.c_bpred = ci.BPred;
+#endif
+#if defined(OUTPUT_MOLECULAR_FRACTION) || defined(COOL_MOLECFRAC_NONEQM)
+        r.c_fmol = ci.MolecularMassFraction;
+#endif
+#ifdef COOL_MOLECFRAC_NONEQM
+        r.c_fmol_neut = ci.MolecularMassFraction_perNeutralH;
+#endif
+#ifdef GALSF_FB_FIRE_RT_HIIHEATING
+        r.c_delay_hii = ci.DelayTimeHII;
+#endif
+#ifdef GALSF_FB_FIRE_RT_LONGRANGE
+        r.c_rad_flux_uv  = ci.Rad_Flux_UV;
+        r.c_rad_flux_euv = ci.Rad_Flux_EUV;
+#endif
+#ifdef SINK_COMPTON_HEATING
+        r.c_rad_flux_agn = ci.Rad_Flux_AGN;
+#endif
+#if defined(RADTRANSFER) || defined(RT_USE_GRAVTREE_SAVE_RAD_ENERGY)
+        for(int k = 0; k < N_RT_FREQ_BINS; k++) {r.c_rad_e[k] = ci.Rad_E_gamma[k];}
+#endif
+#if defined(RADTRANSFER) && defined(RT_EVOLVE_ENERGY)
+        for(int k = 0; k < N_RT_FREQ_BINS; k++) {r.c_rad_e_pred[k] = ci.Rad_E_gamma_Pred[k];}
+#endif
+#if defined(RADTRANSFER) && defined(RT_EVOLVE_FLUX) && !defined(RT_COMOVING)
+        for(int k = 0; k < N_RT_FREQ_BINS; k++) {
+            r.c_rad_flux[k]      = ci.Rad_Flux[k];
+            r.c_rad_flux_pred[k] = ci.Rad_Flux_Pred[k];
+        }
+#endif
+#ifdef RT_CHEM_PHOTOION
+        r.c_hii = ci.HII;
+#endif
+#if defined(RT_INFRARED) && !defined(COOLING_OPERATOR_SPLIT)
+        r.c_u_ir_pending = ci.InternalEnergy_FromIR_Pending;
+#endif
+#ifdef RT_INFRARED
+        r.c_t_rad  = ci.Radiation_Temperature;
+        r.c_t_dust = ci.Dust_Temperature;
+#endif
+    }
+}
+
+static void cooling_compact_unpack_host(const CoolingCompactOut *src, const int *idx, int count,
+                                        struct particle_data *pp, struct gas_cell_data *cell)
+{
+    (void) pp;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(count >= 1024)
+#endif
+    for(int j = 0; j < count; j++) {
+        const int i = idx[j];
+        const CoolingCompactOut &r = src[j];
+        struct gas_cell_data &ci = cell[i];
+#if defined(RADTRANSFER) && !defined(RT_COMOVING)
+        pp[i].Vel  = r.p_vel;
+        pp[i].dp   = r.p_dp;
+        ci.VelPred = r.c_velpred;
+#endif
+        ci.InternalEnergy     = r.c_u;
+        ci.InternalEnergyPred = r.c_upred;
+        ci.Pressure           = r.c_pressure;
+#ifndef COOLING_OPERATOR_SPLIT
+        ci.DtInternalEnergy = r.c_dtu;
+#endif
+        ci.Ne                  = r.c_ne;
+        ci.HI                  = r.c_hi;
+        ci.Temperature         = r.c_temp;
+        ci.Gamma               = r.c_gamma;
+        ci.MeanMolecularWeight = r.c_mu;
+#ifdef EOS_GENERAL
+        ci.SoundSpeed = r.c_csnd;
+#endif
+#ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
+        ci.u_anchor = r.c_u_anchor;
+#endif
+#if defined(OUTPUT_MOLECULAR_FRACTION) || defined(COOL_MOLECFRAC_NONEQM)
+        ci.MolecularMassFraction = r.c_fmol;
+#endif
+#ifdef COOL_MOLECFRAC_NONEQM
+        ci.MolecularMassFraction_perNeutralH = r.c_fmol_neut;
+#endif
+#ifdef GALSF_FB_FIRE_RT_HIIHEATING
+        ci.DelayTimeHII = r.c_delay_hii;
+#endif
+#ifdef RADTRANSFER
+        for(int k = 0; k < N_RT_FREQ_BINS; k++) {ci.Rad_E_gamma[k] = r.c_rad_e[k];}
+#ifdef RT_EVOLVE_ENERGY
+        for(int k = 0; k < N_RT_FREQ_BINS; k++) {ci.Rad_E_gamma_Pred[k] = r.c_rad_e_pred[k];}
+#endif
+#if defined(RT_EVOLVE_FLUX) && defined(RT_COMOVING)
+        for(int k = 0; k < N_RT_FREQ_BINS; k++) {
+            const MyFloat sf = r.c_rad_flux_scale[k];
+            if(sf != (MyFloat) 1.0) {
+                ci.Rad_Flux[k]      *= sf;
+                ci.Rad_Flux_Pred[k] *= sf;
+            }
+        }
+#elif defined(RT_EVOLVE_FLUX)
+        for(int k = 0; k < N_RT_FREQ_BINS; k++) {
+            ci.Rad_Flux[k]      = r.c_rad_flux[k];
+            ci.Rad_Flux_Pred[k] = r.c_rad_flux_pred[k];
+        }
+#endif
+#endif
+#ifdef RT_CHEM_PHOTOION
+        ci.HII = r.c_hii;
+#endif
+#if defined(RT_INFRARED) && !defined(COOLING_OPERATOR_SPLIT)
+        ci.InternalEnergy_FromIR_Pending = r.c_u_ir_pending;
+#endif
+#ifdef RT_INFRARED
+        ci.Radiation_Temperature = r.c_t_rad;
+        ci.Dust_Temperature      = r.c_t_dust;
+#endif
+    }
+}
+#endif /* COOLING_COMPACT_STAGING_SUPPORTED */
+
 static void cooling_gpu_buffers_release(void)
 {
+#if COOLING_COMPACT_STAGING_SUPPORTED
+    cooling_compact_pool_release();
+#endif
     if(g_cool_map_buf)   {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_cool_map_buf);   g_cool_map_buf   = NULL; g_cool_map_cap   = 0;}
+#if defined(GALSF_ISMDUSTCHEM_MODEL)
     if(g_cool_dtime_buf) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_cool_dtime_buf); g_cool_dtime_buf = NULL; g_cool_dtime_cap = 0;}
+#endif
 }
 #endif
 
@@ -398,38 +881,69 @@ void cooling_parent_routine(void)
     PRINT_STATUS("Cooling and Chemistry update");
     /* Step 1: Determine indices of active gas particles eligible for cooling. */
     std::vector<int> cool_indices;
-    cool_indices.reserve(ActiveParticleList.size());
-    for (int i : ActiveParticleList)
-    {
-        if(P[i].Type != 0 || P[i].Mass <= 0) {continue;}
+    const size_t n_act_all = ActiveParticleList.size();
+#if defined(_OPENMP) && !defined(GALSF_FB_TURNOFF_COOLING)
+    if(n_act_all >= 8192) {
+        const int nthr = omp_get_max_threads();
+        std::vector<std::vector<int>> per_thr((size_t) nthr);
+#pragma omp parallel num_threads(nthr)
+        {
+            const int tid = omp_get_thread_num();
+            const size_t b0 = (n_act_all * (size_t) tid) / (size_t) nthr;
+            const size_t b1 = (n_act_all * (size_t) (tid + 1)) / (size_t) nthr;
+            std::vector<int> &loc = per_thr[(size_t) tid];
+            loc.reserve(b1 - b0);
+            for(size_t k = b0; k < b1; k++) {
+                const int i = ActiveParticleList[k];
+                if(P[i].Type != 0 || P[i].Mass <= 0) {continue;}
 #ifdef EOS_TYPES_DEFAULTGAS_AND_SOLIDS
-        if(eos_branch_of(CellP[i].CompositionType) != EOS_BRANCH_NONE) {continue;} /* a solid material of a gas+solid build is not gas: no gas cooling or chemistry (its hydro work is applied in the kick) */
+                if(eos_branch_of(CellP[i].CompositionType) != EOS_BRANCH_NONE) {continue;}
 #endif
 #ifdef GALSF_EFFECTIVE_EQS
-        if((CellP[i].Density*All.cf_a3inv > All.PhysDensThresh) && ((All.ComovingIntegrationOn==0) || (CellP[i].Density>=All.OverDensThresh))) {continue;} /* no cooling for effective-eos star-forming particles */
+                if((CellP[i].Density*All.cf_a3inv > All.PhysDensThresh) && ((All.ComovingIntegrationOn==0) || (CellP[i].Density>=All.OverDensThresh))) {continue;}
+#endif
+                loc.push_back(i);
+            }
+        }
+        size_t tot = 0;
+        for(int tid = 0; tid < nthr; tid++) {tot += per_thr[(size_t) tid].size();}
+        cool_indices.reserve(tot);
+        for(int tid = 0; tid < nthr; tid++) {
+            cool_indices.insert(cool_indices.end(), per_thr[(size_t) tid].begin(), per_thr[(size_t) tid].end());
+        }
+    } else
+#endif
+    {
+        cool_indices.reserve(n_act_all);
+        for (int i : ActiveParticleList)
+        {
+            if(P[i].Type != 0 || P[i].Mass <= 0) {continue;}
+#ifdef EOS_TYPES_DEFAULTGAS_AND_SOLIDS
+            if(eos_branch_of(CellP[i].CompositionType) != EOS_BRANCH_NONE) {continue;} /* a solid material of a gas+solid build is not gas: no gas cooling or chemistry (its hydro work is applied in the kick) */
+#endif
+#ifdef GALSF_EFFECTIVE_EQS
+            if((CellP[i].Density*All.cf_a3inv > All.PhysDensThresh) && ((All.ComovingIntegrationOn==0) || (CellP[i].Density>=All.OverDensThresh))) {continue;} /* no cooling for effective-eos star-forming particles */
 #endif
 #ifdef GALSF_FB_TURNOFF_COOLING
-        if(CellP[i].DelayTimeCoolingSNe > 0) { /* no cooling for particles marked in delayed cooling */
+            if(CellP[i].DelayTimeCoolingSNe > 0) { /* no cooling for particles marked in delayed cooling */
 #if defined(RT_INFRARED) && !defined(COOLING_OPERATOR_SPLIT)
-            CellP[i].InternalEnergy += CellP[i].InternalEnergy_FromIR_Pending; CellP[i].InternalEnergyPred += CellP[i].InternalEnergy_FromIR_Pending; CellP[i].InternalEnergy_FromIR_Pending = 0; set_eos_pressure(i, P, CellP); /* with cooling off there is nothing to balance the absorbed IR against: heat the gas directly */
+                CellP[i].InternalEnergy += CellP[i].InternalEnergy_FromIR_Pending; CellP[i].InternalEnergyPred += CellP[i].InternalEnergy_FromIR_Pending; CellP[i].InternalEnergy_FromIR_Pending = 0; set_eos_pressure(i, P, CellP); /* with cooling off there is nothing to balance the absorbed IR against: heat the gas directly */
 #endif
-            continue;}
+                continue;}
 #endif
-        cool_indices.push_back(i);
+            cool_indices.push_back(i);
+        }
     }
     int N_active = (int) cool_indices.size();
     if(N_active == 0) {return;}
 
     /* Steps 2-4: gather / dispatch / scatter, in batches.
-     * Staged (the device cannot read the particle storage in place): each batch is copied whole into host and device
-     * buffers, so the batch bounds that memory -- GPU_COOL_BATCH_SIZE cells, on every machine.
-     * In place: nothing is copied; the batch bounds only the length of one launch and the per-slot timestep array (8 bytes
-     * a cell). A launch lasts as long as its slowest cell (cells take different numbers of solver iterations), so a large
-     * device runs few long launches faster than many short ones: GPU_COOLING_IN_PLACE_BATCH_CELLS, 32768 unless the
-     * machine's Makefile block raises it.
-     * Neither bound controls the device stack reservation, which follows the per-thread limit set at start-up (on GB200,
-     * measured: reserved once per context when the limit is set, before any launch, whatever the launch size).
-     */
+     * Staged (the device cannot read the particle storage in place): when COOLING_COMPACT_STAGING_SUPPORTED,
+     * pack only the live cooling/EOS fields into CoolingCompactIn/Out (~7-8x smaller than whole-struct
+     * P+CellP), unpack into device scratch P/CellP on HBM, run unmodified do_the_cooling_for_particle +
+     * post_cooling_tail, and scatter only modified fields back (0 writes to P[] under RT_COMOVING or !RADTRANSFER).
+     * Otherwise fall back to whole-struct ParticleStagingBatch.
+     * In place: nothing is copied; the batch bounds only the length of one launch. */
 #if !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
   if(gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, N_active)) {
     GIZMO_GPU_ENSURE_ALL_FRESH(); /* device cooling reads All mirrors; tiny-N CPU path reads host All directly */
@@ -437,108 +951,8 @@ void cooling_parent_routine(void)
     const int in_place = gizmo_particle_storage_device_reads_in_place();
     int cool_batch = in_place ? GPU_COOLING_IN_PLACE_BATCH_CELLS : GPU_COOL_STAGED_BATCH_LADDER[0];
     int batch_cap = (N_active < cool_batch) ? N_active : cool_batch;
-    /* Where the device reads the particle storage in place (coherent host-device memory, or storage placed on the device),
-       the kernels work on P and CellP directly through the list of active cells: no gather, no copies, no scatter -- the
-       whole structs (3080 bytes a cell) never move, only what the cooling solve touches is read. Otherwise whole-struct
-       staging, shared with the other batched device loops: pooled pinned host buffers filled in parallel, direct DMA each
-       way, and device memory the kernel actually reads. Keeping 131072 cells per staged launch amortizes stiff-cell solver
-       tails across fewer GPU launches while the optional pinned host partner overlaps host gather/scatter with device work;
-       if staging or its timestep buffer does not fit, step down cleanly through 65536 -> 32768 cells. */
-    struct ParticleStagingBatch batch[2] = {{}, {}};
-    int buffers_ready = 0;
-    int pipe_host = 0;
-    int *cool_map = NULL;   /* in place: the active cells, readable by the device */
-    auto ensure_cool_dtime = [&](int want) -> int {
-        if(want <= g_cool_dtime_cap && g_cool_dtime_buf) {return 1;}
-        double *nb = (double *) gizmo_gpu_alloc_shared((size_t) want * sizeof(double), NULL);
-        if(nb) {
-            if(g_cool_dtime_buf) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_cool_dtime_buf);}
-            g_cool_dtime_buf = nb; g_cool_dtime_cap = want;
-            return 1;
-        }
-        return (g_cool_dtime_cap >= want && g_cool_dtime_buf) ? 1 : 0;
-    };
-    if(!in_place) {
-        int prev_cap = -1;
-        for(int tier = 0; tier < (int)(sizeof(GPU_COOL_STAGED_BATCH_LADDER) / sizeof(GPU_COOL_STAGED_BATCH_LADDER[0])); tier++) {
-            const int try_batch = GPU_COOL_STAGED_BATCH_LADDER[tier];
-            const int try_cap   = (N_active < try_batch) ? N_active : try_batch;
-            if(try_cap == prev_cap) {continue;}
-            prev_cap = try_cap;
-            cool_batch = try_batch;
-            batch_cap  = try_cap;
-            if(!particle_staging_acquire(&batch[0], batch_cap)) {continue;}
-            if(!ensure_cool_dtime(batch_cap)) {
-                particle_staging_release(&batch[0]);
-                particle_staging_pool_trim_if_idle();
-                continue;
-            }
-            buffers_ready = 1;
-            if(N_active > cool_batch) {
-                if(particle_staging_acquire_host_partner(&batch[0], batch_cap, &batch[1])) {
-                    if(ensure_cool_dtime(2 * batch_cap)) {pipe_host = 1;}
-                    else {particle_staging_release_host_partner(&batch[1]);}
-                }
-            }
-            break;
-        }
-    } else {
-        buffers_ready = 1;
-        if(N_active > g_cool_map_cap) {
-            int *nb = (int *) gizmo_gpu_alloc_shared((size_t) N_active * sizeof(int), NULL);
-            if(nb) {
-                if(g_cool_map_buf) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_cool_map_buf);}
-                g_cool_map_buf = nb; g_cool_map_cap = N_active;
-            }
-        }
-        cool_map = (g_cool_map_cap >= N_active) ? g_cool_map_buf : NULL;
-        if(cool_map) {memcpy(cool_map, cool_indices.data(), (size_t) N_active * sizeof(int));} else {buffers_ready = 0;}
-        if(buffers_ready && !ensure_cool_dtime(batch_cap)) {buffers_ready = 0;}
-    }
-    double *compact_dtime = (buffers_ready && g_cool_dtime_cap >= batch_cap) ? g_cool_dtime_buf : NULL;
-    if(!buffers_ready || !compact_dtime) {
-        /* No batch buffers means this rank cools nothing this step. The count is
-         * zeroed rather than returning, so the loop below runs zero batches and
-         * any collective past it is still reached by every rank. */
-        char msg[256];
-        const size_t wanted = in_place ? ((size_t) N_active * sizeof(int) + (size_t) batch_cap * sizeof(double))
-                                       : ((size_t) batch_cap * (2 * (sizeof(struct particle_data) + sizeof(struct gas_cell_data)) + sizeof(int) + sizeof(double)));   /* host + device copies, index, timestep */
-        snprintf(msg, sizeof(msg),
-                 "cooling: could not allocate the buffers for a batch of %d cells (%.1f MB); "
-                 "no cooling is applied on this rank",
-                 batch_cap, (double) wanted / (1024.0 * 1024.0));
-        gizmo_request_controlled_stop(7717, msg, __FILE__, __LINE__, __FUNCTION__);
-        N_active = 0;
-    }
-
-    auto fill_dtime_slot = [&](double *dst_dt, const int *idx_arr, int cnt) {
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static)
-#endif
-        for(int j = 0; j < cnt; j++)
-        {
-            double dt = get_particle_timestep_in_physical(idx_arr[j], P);
-#ifdef TRANSPORT_SUBCYCLE_COOLING
-            dt *= All.Transport_Subcycle_dt_fraction; /* cooling fires N times in the subcycle loop, each with dt/N */
-#endif
-            dst_dt[j] = dt;
-        }
-    };
-
     const Kokkos::DefaultExecutionSpace exec;
     const struct EosTableView eos_tables = eos_tables_view();
-    /* Pre-construct the std::string label required by Kokkos::ExecutionSpace::fence(const std::string&)
-     * before queueing GPU work so allocation cannot throw while kernels/copies are in flight. */
-    std::string cool_fence_label;
-    if(N_active > 0) {
-        try { cool_fence_label = pipe_host ? "cool_pipe" : "cool_batch"; }
-        catch(const std::exception &e) {
-            char msg[256];
-            snprintf(msg, sizeof(msg), "cooling: fence label alloc failed: %s", e.what());
-            gizmo_request_controlled_stop(7717, msg, __FILE__, __LINE__, __FUNCTION__);
-            N_active = 0;
-        }
-    }
     auto peek_gpu_launch_error = [](const char *tag, char *err_buf, size_t err_cap,
                                     const char **failed_tag_out) -> int {
 #if defined(__CUDACC__)
@@ -562,13 +976,11 @@ void cooling_parent_routine(void)
 #endif
         return 1;
     };
-    /* Returns 1 when both kernels submitted cleanly, 0 on launch exception or runtime
-     * launch error (preserving any exception detail in err_buf while alive so cooling
-     * routes recoverable launch refusals through the collective controlled-stop path). */
     auto launch_cooling_pair_async = [&peek_gpu_launch_error](const Kokkos::DefaultExecutionSpace &ex, int count,
                                         struct particle_data *kp, struct gas_cell_data *kc,
                                         const int *kmap, double *kdt, struct EosTableView eos_tab,
                                         char *err_buf, size_t err_cap, const char **failed_tag_out) -> int {
+        (void) kdt;
         try {
             Kokkos::parallel_for("cooling_loop", Kokkos::RangePolicy<>(ex, 0, count), KOKKOS_LAMBDA(int j) {
                 if(gizmo_gpu_device_has_error()) { return; }
@@ -621,6 +1033,436 @@ void cooling_parent_routine(void)
         return 1;
     };
 
+#if COOLING_COMPACT_STAGING_SUPPORTED
+    /* Fast path for staged GPU builds (!in_place): compact CoolingCompactIn/Out staging (~7-8x
+     * less host gather/scatter and PCIe DMA than whole-struct ParticleStagingBatch, 0 writes to P[]
+     * under RT_COMOVING or !RADTRANSFER), with automatic fallback to ParticleStagingBatch on OOM. */
+    int ran_compact = 0;
+    if(!in_place) {
+        static const int compact_ladder[3] = {131072, 65536, 32768};
+        int c_batch = 0, c_cap = 0, c_pipe = 0, prev_c = -1;
+        for(int tier = 0; tier < 3; tier++) {
+            const int tb = compact_ladder[tier];
+            const int tc = (N_active < tb) ? N_active : tb;
+            if(tc <= 0 || tc == prev_c) {continue;}
+            prev_c = tc;
+            const int want_p = (N_active > tb) ? 1 : 0;
+            if(cooling_compact_pool_acquire(tc, want_p)) {
+                c_batch = tb; c_cap = tc; c_pipe = want_p; break;
+            }
+            if(want_p && cooling_compact_pool_acquire(tc, 0)) {
+                c_batch = tb; c_cap = tc; c_pipe = 0; break;
+            }
+        }
+        if(c_cap > 0) {
+            ran_compact = 1;
+            std::string cf_label;
+            try { cf_label = c_pipe ? "cool_cmp_pipe" : "cool_cmp_batch"; }
+            catch(const std::exception &e) {
+                char msg[256];
+                snprintf(msg, sizeof(msg), "cooling: fence label alloc failed: %s", e.what());
+                gizmo_request_controlled_stop(7717, msg, __FILE__, __LINE__, __FUNCTION__);
+                N_active = 0;
+            }
+            auto finish_compact_batch = [&](const char *tag, int count, int batch_start, int submit_ok, const char *err_buf) -> int {
+                try { exec.fence(cf_label); }
+                catch(const std::exception &e) {
+                    char fence_msg[256];
+                    snprintf(fence_msg, sizeof(fence_msg), "cooling: fence '%s' failed: %s", tag, e.what());
+                    gizmo_fatal_hard_exit_reviewed(90009003, fence_msg, __FILE__, __LINE__, __FUNCTION__);
+                }
+                const int gpu_err = gizmo_gpu_check_last_error(tag, count, batch_start);
+                if(!submit_ok || gpu_err) {
+                    if(!gpu_err) {
+                        gizmo_request_controlled_stop(90009001, (err_buf && err_buf[0]) ? err_buf : "cooling: compact transfer or launch failed",
+                                                      __FILE__, __LINE__, __FUNCTION__);
+                    }
+                    return 0;
+                }
+                return 1;
+            };
+            using UmDevIn   = Kokkos::View<CoolingCompactIn*,  GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+            using UmDevOut  = Kokkos::View<CoolingCompactOut*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+            using UmPinIn   = Kokkos::View<CoolingCompactIn*,  GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+            using UmPinOut  = Kokkos::View<CoolingCompactOut*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+            using UmHostIn  = Kokkos::View<CoolingCompactIn*,  Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+            using UmHostOut = Kokkos::View<CoolingCompactOut*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+
+            auto submit_compact_batch = [&](int slot, int count, char *err_buf, size_t err_cap, const char **failed_tag_out) -> int {
+                CoolingCompactIn  *d_in  = g_cool_compact.dev_in;
+                CoolingCompactOut *d_out = g_cool_compact.dev_out;
+                struct particle_data *kp = g_cool_compact.dev_P;
+                struct gas_cell_data *kc = g_cool_compact.dev_Cell;
+                try {
+                    if(g_cool_compact.host_pinned) {
+                        Kokkos::deep_copy(exec, UmDevIn(d_in, (size_t) count), UmPinIn(g_cool_compact.host_in[slot], (size_t) count));
+                    } else {
+                        Kokkos::deep_copy(exec, UmDevIn(d_in, (size_t) count), UmHostIn(g_cool_compact.host_in[slot], (size_t) count));
+                    }
+                } catch(const std::exception &e) {
+                    if(failed_tag_out) {*failed_tag_out = "cool_compact_h2d";}
+                    snprintf(err_buf, err_cap, "cooling: compact H2D failed: %s", e.what());
+                    return 0;
+                }
+                try {
+                    Kokkos::parallel_for("cool_compact_unpack", Kokkos::RangePolicy<>(exec, 0, count), KOKKOS_LAMBDA(int j) {
+                        const CoolingCompactIn &r = d_in[j];
+                        kp[j].Type = 0;
+                        kp[j].dt_step = r.p_dt_step;
+#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
+                        kp[j].TimestepDilationFactor = r.p_dilation;
+#endif
+#ifndef COOLING_OPERATOR_SPLIT
+                        kp[j].Particle_DivVel = r.p_divvel;
+#endif
+                        kp[j].KernelRadius = r.p_kernel_radius;
+                        kp[j].NumNgb       = r.p_numngb;
+                        kp[j].GradRho      = r.p_gradrho;
+#ifdef METALS
+                        for(int m = 0; m < COOL_COMPACT_NMETALS; m++) {kp[j].Metallicity[m] = r.p_metals[m];}
+#endif
+#if !defined(COOL_MOLECFRAC_NONEQM) && (defined(RT_PHOTOELECTRIC) || defined(RT_LYMAN_WERNER))
+                        kp[j].Mass = r.p_mass;
+#endif
+#if defined(RADTRANSFER) && !defined(RT_COMOVING)
+                        kp[j].Vel     = r.p_vel;
+                        kp[j].dp      = r.p_dp;
+                        kc[j].VelPred = r.c_velpred;
+#endif
+                        kc[j].Mass               = r.c_mass;
+                        kc[j].Density            = r.c_density;
+                        kc[j].InternalEnergy     = r.c_u;
+                        kc[j].InternalEnergyPred = r.c_upred;
+                        kc[j].Pressure           = r.c_pressure;
+#ifndef COOLING_OPERATOR_SPLIT
+                        kc[j].DtInternalEnergy                  = r.c_dtu;
+                        kc[j].CoolingIsOperatorSplitThisTimestep = r.c_opsplit;
+#endif
+                        kc[j].Ne                  = r.c_ne;
+                        kc[j].HI                  = r.c_hi;
+                        kc[j].Temperature         = r.c_temp;
+                        kc[j].Gamma               = r.c_gamma;
+                        kc[j].MeanMolecularWeight = r.c_mu;
+#ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
+                        kc[j].u_anchor = r.c_u_anchor;
+#endif
+#if defined(COOL_LOW_TEMPERATURES) || !defined(RT_INFRARED)
+                        kc[j].Gradients.Density = r.c_grad_rho;
+#endif
+#if defined(COOL_LOW_TEMPERATURES) || defined(COOL_MOLECFRAC_NONEQM)
+                        kc[j].Gradients.Velocity = r.c_grad_vel;
+#endif
+#ifdef MAGNETIC
+                        kc[j].BPred = r.c_bpred;
+#endif
+#if defined(OUTPUT_MOLECULAR_FRACTION) || defined(COOL_MOLECFRAC_NONEQM)
+                        kc[j].MolecularMassFraction = r.c_fmol;
+#endif
+#ifdef COOL_MOLECFRAC_NONEQM
+                        kc[j].MolecularMassFraction_perNeutralH = r.c_fmol_neut;
+#endif
+#ifdef GALSF_FB_FIRE_RT_HIIHEATING
+                        kc[j].DelayTimeHII = r.c_delay_hii;
+#endif
+#ifdef GALSF_FB_FIRE_RT_LONGRANGE
+                        kc[j].Rad_Flux_UV  = r.c_rad_flux_uv;
+                        kc[j].Rad_Flux_EUV = r.c_rad_flux_euv;
+#endif
+#ifdef SINK_COMPTON_HEATING
+                        kc[j].Rad_Flux_AGN = r.c_rad_flux_agn;
+#endif
+#if defined(RADTRANSFER) || defined(RT_USE_GRAVTREE_SAVE_RAD_ENERGY)
+                        for(int k = 0; k < N_RT_FREQ_BINS; k++) {kc[j].Rad_E_gamma[k] = r.c_rad_e[k];}
+#endif
+#if defined(RADTRANSFER) && defined(RT_EVOLVE_ENERGY)
+                        for(int k = 0; k < N_RT_FREQ_BINS; k++) {kc[j].Rad_E_gamma_Pred[k] = r.c_rad_e_pred[k];}
+#endif
+#if defined(RADTRANSFER) && defined(RT_EVOLVE_FLUX) && defined(RT_COMOVING)
+                        /* Seed component 0 with 1.0 so unmodified do_the_cooling_for_particle's
+                         * Rad_Flux[k] *= corrfac records the exact IEEE-754 scale factor for host unpack. */
+                        for(int k = 0; k < N_RT_FREQ_BINS; k++) {kc[j].Rad_Flux[k][0] = (MyFloat) 1.0;}
+#elif defined(RADTRANSFER) && defined(RT_EVOLVE_FLUX)
+                        for(int k = 0; k < N_RT_FREQ_BINS; k++) {
+                            kc[j].Rad_Flux[k]      = r.c_rad_flux[k];
+                            kc[j].Rad_Flux_Pred[k] = r.c_rad_flux_pred[k];
+                        }
+#endif
+#ifdef RT_CHEM_PHOTOION
+                        kc[j].HII = r.c_hii;
+#endif
+#if defined(RT_INFRARED) && !defined(COOLING_OPERATOR_SPLIT)
+                        kc[j].InternalEnergy_FromIR_Pending = r.c_u_ir_pending;
+#endif
+#ifdef RT_INFRARED
+                        kc[j].Radiation_Temperature = r.c_t_rad;
+                        kc[j].Dust_Temperature      = r.c_t_dust;
+                        kc[j].Radiation_Temperature_CoolingWeighted = r.c_t_rad;
+#endif
+                    });
+                } catch(const std::exception &e) {
+                    if(failed_tag_out) {*failed_tag_out = "cool_compact_unpack";}
+                    snprintf(err_buf, err_cap, "cooling: cool_compact_unpack failed: %s", e.what());
+                    return 0;
+                }
+                if(!peek_gpu_launch_error("cool_compact_unpack", err_buf, err_cap, failed_tag_out)) {return 0;}
+                try {
+                    Kokkos::parallel_for("cooling_loop", Kokkos::RangePolicy<>(exec, 0, count), KOKKOS_LAMBDA(int j) {
+                        if(gizmo_gpu_device_has_error()) { return; }
+                        do_the_cooling_for_particle(j, kp, kc);
+                    });
+                } catch(const std::exception &e) {
+                    if(failed_tag_out) {*failed_tag_out = "cooling_loop";}
+                    snprintf(err_buf, err_cap, "cooling: kernel 'cooling_loop' launch failed: %s", e.what());
+                    return 0;
+                }
+                if(!peek_gpu_launch_error("cooling_loop", err_buf, err_cap, failed_tag_out)) {return 0;}
+                /* Fuse post_cooling_tail (set_eos_pressure_impl; ISMDUSTCHEM & ELASTIC are disabled
+                 * by COOLING_COMPACT_STAGING_SUPPORTED) directly with compact output packing so
+                 * each cell's kc[j] stays register/L1-hot with one fewer kernel launch. */
+                try {
+                    const struct EosTableView eos_tab = eos_tables;
+                    Kokkos::parallel_for("cool_post_and_pack", Kokkos::RangePolicy<>(exec, 0, count), KOKKOS_LAMBDA(int j) {
+                        if(gizmo_gpu_device_has_error()) { return; }
+                        set_eos_pressure_impl(j, kp, kc, &eos_tab);
+                        if(gizmo_gpu_device_has_error()) { return; }
+                        CoolingCompactOut &r = d_out[j];
+#if defined(RADTRANSFER) && !defined(RT_COMOVING)
+                        r.p_vel     = kp[j].Vel;
+                        r.p_dp      = kp[j].dp;
+                        r.c_velpred = kc[j].VelPred;
+#endif
+                        r.c_u        = kc[j].InternalEnergy;
+                        r.c_upred    = kc[j].InternalEnergyPred;
+                        r.c_pressure = kc[j].Pressure;
+#ifndef COOLING_OPERATOR_SPLIT
+                        r.c_dtu = kc[j].DtInternalEnergy;
+#endif
+                        r.c_ne    = kc[j].Ne;
+                        r.c_hi    = kc[j].HI;
+                        r.c_temp  = kc[j].Temperature;
+                        r.c_gamma = kc[j].Gamma;
+                        r.c_mu    = kc[j].MeanMolecularWeight;
+#ifdef EOS_GENERAL
+                        r.c_csnd = kc[j].SoundSpeed;
+#endif
+#ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
+                        r.c_u_anchor = kc[j].u_anchor;
+#endif
+#if defined(OUTPUT_MOLECULAR_FRACTION) || defined(COOL_MOLECFRAC_NONEQM)
+                        r.c_fmol = kc[j].MolecularMassFraction;
+#endif
+#ifdef COOL_MOLECFRAC_NONEQM
+                        r.c_fmol_neut = kc[j].MolecularMassFraction_perNeutralH;
+#endif
+#ifdef GALSF_FB_FIRE_RT_HIIHEATING
+                        r.c_delay_hii = kc[j].DelayTimeHII;
+#endif
+#ifdef RADTRANSFER
+                        for(int k = 0; k < N_RT_FREQ_BINS; k++) {r.c_rad_e[k] = kc[j].Rad_E_gamma[k];}
+#ifdef RT_EVOLVE_ENERGY
+                        for(int k = 0; k < N_RT_FREQ_BINS; k++) {r.c_rad_e_pred[k] = kc[j].Rad_E_gamma_Pred[k];}
+#endif
+#if defined(RT_EVOLVE_FLUX) && defined(RT_COMOVING)
+                        for(int k = 0; k < N_RT_FREQ_BINS; k++) {r.c_rad_flux_scale[k] = kc[j].Rad_Flux[k][0];}
+#elif defined(RT_EVOLVE_FLUX)
+                        for(int k = 0; k < N_RT_FREQ_BINS; k++) {
+                            r.c_rad_flux[k]      = kc[j].Rad_Flux[k];
+                            r.c_rad_flux_pred[k] = kc[j].Rad_Flux_Pred[k];
+                        }
+#endif
+#endif
+#ifdef RT_CHEM_PHOTOION
+                        r.c_hii = kc[j].HII;
+#endif
+#if defined(RT_INFRARED) && !defined(COOLING_OPERATOR_SPLIT)
+                        r.c_u_ir_pending = kc[j].InternalEnergy_FromIR_Pending;
+#endif
+#ifdef RT_INFRARED
+                        r.c_t_rad  = kc[j].Radiation_Temperature;
+                        r.c_t_dust = kc[j].Dust_Temperature;
+#endif
+                    });
+                } catch(const std::exception &e) {
+                    if(failed_tag_out) {*failed_tag_out = "cool_compact_pack";}
+                    snprintf(err_buf, err_cap, "cooling: cool_compact_pack failed: %s", e.what());
+                    return 0;
+                }
+                if(!peek_gpu_launch_error("cool_compact_pack", err_buf, err_cap, failed_tag_out)) {return 0;}
+                try {
+                    if(g_cool_compact.host_pinned) {
+                        Kokkos::deep_copy(exec, UmPinOut(g_cool_compact.host_out[slot], (size_t) count), UmDevOut(d_out, (size_t) count));
+                    } else {
+                        Kokkos::deep_copy(exec, UmHostOut(g_cool_compact.host_out[slot], (size_t) count), UmDevOut(d_out, (size_t) count));
+                    }
+                } catch(const std::exception &e) {
+                    if(failed_tag_out) {*failed_tag_out = "cool_compact_d2h";}
+                    snprintf(err_buf, err_cap, "cooling: compact D2H failed: %s", e.what());
+                    return 0;
+                }
+                return 1;
+            };
+
+            if(N_active > 0 && c_pipe) {
+                const int n_batches = (N_active + c_batch - 1) / c_batch;
+                int slot_start[2] = {0, 0}, slot_count[2] = {0, 0};
+                slot_start[0] = 0;
+                slot_count[0] = (N_active < c_batch) ? N_active : c_batch;
+                cooling_compact_pack_host(g_cool_compact.host_in[0], cool_indices.data(), slot_count[0], P, CellP);
+                int last_done_slot = -1;
+                for(int b = 0; b < n_batches; b++) {
+                    const int cur = b & 1, nxt = cur ^ 1;
+                    char err_buf[256] = "";
+                    const char *failed_tag = NULL;
+                    const int submit_ok = submit_compact_batch(cur, slot_count[cur], err_buf, sizeof(err_buf), &failed_tag);
+                    if(last_done_slot >= 0) {
+                        cooling_compact_unpack_host(g_cool_compact.host_out[last_done_slot],
+                                                    cool_indices.data() + slot_start[last_done_slot],
+                                                    slot_count[last_done_slot], P, CellP);
+                        last_done_slot = -1;
+                    }
+                    if(submit_ok && b + 1 < n_batches) {
+                        const int nb_start = (b + 1) * c_batch;
+                        int nb_n = N_active - nb_start;
+                        if(nb_n > c_batch) {nb_n = c_batch;}
+                        slot_start[nxt] = nb_start;
+                        slot_count[nxt] = nb_n;
+                        cooling_compact_pack_host(g_cool_compact.host_in[nxt], cool_indices.data() + nb_start, nb_n, P, CellP);
+                    }
+                    if(!finish_compact_batch(failed_tag ? failed_tag : "cooling_compact_pipe", slot_count[cur], slot_start[cur], submit_ok, err_buf)) {break;}
+                    last_done_slot = cur;
+                }
+                if(last_done_slot >= 0) {
+                    cooling_compact_unpack_host(g_cool_compact.host_out[last_done_slot],
+                                                cool_indices.data() + slot_start[last_done_slot],
+                                                slot_count[last_done_slot], P, CellP);
+                }
+            } else if(N_active > 0) {
+                for(int batch_start = 0; batch_start < N_active; batch_start += c_batch) {
+                    int batch_n = N_active - batch_start;
+                    if(batch_n > c_batch) {batch_n = c_batch;}
+                    cooling_compact_pack_host(g_cool_compact.host_in[0], cool_indices.data() + batch_start, batch_n, P, CellP);
+                    char err_buf[256] = "";
+                    const char *failed_tag = NULL;
+                    const int submit_ok = submit_compact_batch(0, batch_n, err_buf, sizeof(err_buf), &failed_tag);
+                    if(!finish_compact_batch(failed_tag ? failed_tag : "cooling_compact", batch_n, batch_start, submit_ok, err_buf)) {break;}
+                    cooling_compact_unpack_host(g_cool_compact.host_out[0], cool_indices.data() + batch_start, batch_n, P, CellP);
+                }
+            }
+            gpu_particles_arena_invalidate();
+        }
+    }
+    if(!ran_compact)
+#endif
+    {
+    /* Whole-struct staging fallback (or in-place GPU execution on coherent/device-resident particle storage). */
+    struct ParticleStagingBatch batch[2] = {{}, {}};
+    int buffers_ready = 0;
+    int pipe_host = 0;
+    int *cool_map = NULL;   /* in place: the active cells, readable by the device */
+#if defined(GALSF_ISMDUSTCHEM_MODEL)
+    auto ensure_cool_dtime = [&](int want) -> int {
+        if(want <= g_cool_dtime_cap && g_cool_dtime_buf) {return 1;}
+        double *nb = (double *) gizmo_gpu_alloc_shared((size_t) want * sizeof(double), NULL);
+        if(nb) {
+            if(g_cool_dtime_buf) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_cool_dtime_buf);}
+            g_cool_dtime_buf = nb; g_cool_dtime_cap = want;
+            return 1;
+        }
+        return (g_cool_dtime_cap >= want && g_cool_dtime_buf) ? 1 : 0;
+    };
+#else
+    auto ensure_cool_dtime = [&](int) -> int {return 1;};
+#endif
+    if(!in_place) {
+        int prev_cap = -1;
+        for(int tier = 0; tier < (int)(sizeof(GPU_COOL_STAGED_BATCH_LADDER) / sizeof(GPU_COOL_STAGED_BATCH_LADDER[0])); tier++) {
+            const int try_batch = GPU_COOL_STAGED_BATCH_LADDER[tier];
+            const int try_cap   = (N_active < try_batch) ? N_active : try_batch;
+            if(try_cap == prev_cap) {continue;}
+            prev_cap = try_cap;
+            cool_batch = try_batch;
+            batch_cap  = try_cap;
+            if(!particle_staging_acquire(&batch[0], batch_cap)) {continue;}
+            if(!ensure_cool_dtime(batch_cap)) {
+                particle_staging_release(&batch[0]);
+                particle_staging_pool_trim_if_idle();
+                continue;
+            }
+            buffers_ready = 1;
+            if(N_active > cool_batch) {
+                if(particle_staging_acquire_host_partner(&batch[0], batch_cap, &batch[1])) {
+                    if(ensure_cool_dtime(2 * batch_cap)) {pipe_host = 1;}
+                    else {particle_staging_release_host_partner(&batch[1]);}
+                }
+            }
+            break;
+        }
+    } else {
+        buffers_ready = 1;
+        if(N_active > g_cool_map_cap) {
+            int *nb = (int *) gizmo_gpu_alloc_shared((size_t) N_active * sizeof(int), NULL);
+            if(nb) {
+                if(g_cool_map_buf) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_cool_map_buf);}
+                g_cool_map_buf = nb; g_cool_map_cap = N_active;
+            }
+        }
+        cool_map = (g_cool_map_cap >= N_active) ? g_cool_map_buf : NULL;
+        if(cool_map) {memcpy(cool_map, cool_indices.data(), (size_t) N_active * sizeof(int));} else {buffers_ready = 0;}
+        if(buffers_ready && !ensure_cool_dtime(batch_cap)) {buffers_ready = 0;}
+    }
+#if defined(GALSF_ISMDUSTCHEM_MODEL)
+    double *compact_dtime = (buffers_ready && g_cool_dtime_cap >= batch_cap) ? g_cool_dtime_buf : NULL;
+    const int dtime_ready = (compact_dtime != NULL);
+#else
+    double *compact_dtime = NULL;
+    const int dtime_ready = 1;
+#endif
+    if(!buffers_ready || !dtime_ready) {
+        /* No batch buffers means this rank cools nothing this step. The count is
+         * zeroed rather than returning, so the loop below runs zero batches and
+         * any collective past it is still reached by every rank. */
+        char msg[256];
+        const size_t wanted = in_place ? ((size_t) N_active * sizeof(int) + (size_t) batch_cap * sizeof(double))
+                                       : ((size_t) batch_cap * (2 * (sizeof(struct particle_data) + sizeof(struct gas_cell_data)) + sizeof(int) + sizeof(double)));   /* host + device copies, index, timestep */
+        snprintf(msg, sizeof(msg),
+                 "cooling: could not allocate the buffers for a batch of %d cells (%.1f MB); "
+                 "no cooling is applied on this rank",
+                 batch_cap, (double) wanted / (1024.0 * 1024.0));
+        gizmo_request_controlled_stop(7717, msg, __FILE__, __LINE__, __FUNCTION__);
+        N_active = 0;
+    }
+
+    auto fill_dtime_slot = [&](double *dst_dt, const int *idx_arr, int cnt) {
+#if defined(GALSF_ISMDUSTCHEM_MODEL)
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+        for(int j = 0; j < cnt; j++)
+        {
+            double dt = get_particle_timestep_in_physical(idx_arr[j], P);
+#ifdef TRANSPORT_SUBCYCLE_COOLING
+            dt *= All.Transport_Subcycle_dt_fraction; /* cooling fires N times in the subcycle loop, each with dt/N */
+#endif
+            dst_dt[j] = dt;
+        }
+#else
+        (void) dst_dt; (void) idx_arr; (void) cnt;
+#endif
+    };
+
+    /* Pre-construct the std::string label required by Kokkos::ExecutionSpace::fence(const std::string&)
+     * before queueing GPU work so allocation cannot throw while kernels/copies are in flight. */
+    std::string cool_fence_label;
+    if(N_active > 0) {
+        try { cool_fence_label = pipe_host ? "cool_pipe" : "cool_batch"; }
+        catch(const std::exception &e) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "cooling: fence label alloc failed: %s", e.what());
+            gizmo_request_controlled_stop(7717, msg, __FILE__, __LINE__, __FUNCTION__);
+            N_active = 0;
+        }
+    }
+
     auto finish_batch_and_check = [&](const char *tag, int count, int batch_start, int submit_ok, const char *err_buf) -> int {
         /* Drain the execution space using the pre-constructed label before reading back,
          * reusing, or releasing any buffers. If the fence itself fails, device completion
@@ -656,7 +1498,7 @@ void cooling_parent_routine(void)
         {
             const int cur = b & 1, nxt = cur ^ 1;
             const int batch_start = b * cool_batch;
-            double *cur_dt = compact_dtime + (size_t) cur * (size_t) batch_cap;
+            double *cur_dt = compact_dtime ? (compact_dtime + (size_t) cur * (size_t) batch_cap) : NULL;
             char err_buf[256] = "";
             const char *failed_tag = NULL;
             int submit_ok = particle_staging_h2d_async(&batch[cur]);
@@ -681,7 +1523,7 @@ void cooling_parent_routine(void)
                 if(nb_n > cool_batch) {nb_n = cool_batch;}
                 next_packed = particle_staging_pack_host(&batch[nxt], cool_indices.data() + nb_start, nb_n, P, CellP);
                 if(next_packed) {
-                    fill_dtime_slot(compact_dtime + (size_t) nxt * (size_t) batch_cap, batch[nxt].index, batch[nxt].count);
+                    fill_dtime_slot(compact_dtime ? (compact_dtime + (size_t) nxt * (size_t) batch_cap) : NULL, batch[nxt].index, batch[nxt].count);
                 }
             }
             if(!finish_batch_and_check(failed_tag ? failed_tag : "cooling_batch_pipe", batch[cur].count, batch_start, submit_ok, err_buf)) {break;}
@@ -728,6 +1570,7 @@ void cooling_parent_routine(void)
 
     if(pipe_host) {particle_staging_release_host_partner(&batch[1]);}
     if(!in_place) {particle_staging_release(&batch[0]);}
+    } /* end !ran_compact */
 
   } else
 #endif
