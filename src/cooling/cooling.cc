@@ -4473,10 +4473,11 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
     if(g_kick_hbm_dirty && n_rows > 0) {
         if(P_host == nullptr || CellP_host == nullptr
            || g_kick_dev_dyn == nullptr || (!have_cell_idx && g_kick_host_static == nullptr)) {
-            flush_ok = 0;
             gizmo_request_controlled_stop(7718, "transport_substep_kick_hbm_flush: missing host/device pointer with dirty state",
                                           __FILE__, __LINE__, __FUNCTION__);
-        } else {
+            transport_substep_kick_hbm_device_release(did_fence);
+            return 0;
+        }
         auto unpack_kick_dyn_range = [&](const struct transport_substep_kick_dyn *src_dyn, int row_off, int cnt) {
             const int *cidx = have_cell_idx ? (g_kick_cell_idx.data() + row_off) : nullptr;
 #ifdef _OPENMP
@@ -4648,7 +4649,6 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
                 }
                 if(tmp_dyn) {free(tmp_dyn);}
             }
-        }
         }
     }
     transport_substep_kick_hbm_device_release(did_fence);

@@ -1129,11 +1129,9 @@ extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
 #endif
 }
 
-static int g_device_stream_unrecoverable = 0;
-
 static void gizmo_gpu_free_device_impl(void *ptr, int do_fence)
 {
-    if(!ptr || g_device_stream_unrecoverable) {return;}
+    if(!ptr) {return;}
 #ifdef DEVICE_CACHE_ENABLED
     int maybe_cache = 0;
     {
@@ -1255,40 +1253,34 @@ extern "C" int gizmo_gpu_copy_staging_get_slots(void **slot0_out, void **slot1_o
 extern "C" int gizmo_gpu_copy_to_device_staged(void *dst_device, const void *src_host, size_t nbytes)
 {
     if(nbytes == 0) {return 1;}
-    if(g_device_stream_unrecoverable) {return 0;}
-    if(nbytes < COPY_STAGING_MIN_BYTES || !gizmo_gpu_copy_staging_ensure()) {
-        try {
-            gizmo_gpu_copy_to_device(dst_device, src_host, nbytes);
-        } catch(const std::exception &) {
-            gizmo_request_controlled_stop(90009001, "gizmo_gpu_copy_to_device_staged: direct H2D copy failed",
-                                          __FILE__, __LINE__, __FUNCTION__);
-            return 0;
-        }
-        return 1;
-    }
     Kokkos::DefaultExecutionSpace exec;
     auto fail_staged = [&](const char *msg) -> int {
-        int drained = 1;
+        /* Always drain the submitting execution space before returning so callers can
+         * safely release/reuse buffers on the way to the collective stop poll. If the
+         * recovery fence itself fails, device completion is unknown and later cleanup
+         * fences would throw and strand MPI peers -> fail-fast per gizmo_fatal.h. */
         try { exec.fence("gizmo_gpu_copy_to_device_staged_err"); }
-        catch(const std::exception &) { drained = 0; }
+        catch(const std::exception &e) {
+            char fmsg[256];
+            snprintf(fmsg, sizeof(fmsg), "%s (recovery fence failed: %s)", msg, e.what());
+            gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+        }
         if(g_copy_staging_ev_ready) {
             g_copy_staging_ev[0].destroy();
             g_copy_staging_ev[1].destroy();
             g_copy_staging_ev_ready = 0;
         }
-        if(!drained) {
-            /* Stream could not be drained cleanly: detach staging slots permanently
-             * and quarantine device frees/reuse until process exit so no live DMA
-             * can alias a reused or freed pinned/device buffer before stop drain. */
-            g_copy_staging[0] = NULL;
-            g_copy_staging[1] = NULL;
-            g_copy_staging_slot_bytes = 0;
-            g_copy_staging_refused = 1;
-            g_device_stream_unrecoverable = 1;
-        }
         gizmo_request_controlled_stop(90009001, msg, __FILE__, __LINE__, __FUNCTION__);
         return 0;
     };
+    if(nbytes < COPY_STAGING_MIN_BYTES || !gizmo_gpu_copy_staging_ensure()) {
+        try {
+            gizmo_gpu_copy_to_device(dst_device, src_host, nbytes);
+        } catch(const std::exception &) {
+            return fail_staged("gizmo_gpu_copy_to_device_staged: direct H2D copy failed");
+        }
+        return 1;
+    }
     int slot = 0;
     int in_flight[2] = {0, 0};
     int ev_ok[2] = {0, 0};
