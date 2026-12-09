@@ -2301,21 +2301,25 @@ static long long let_stream_encoder_finish(struct LETPackContext *pk, const stru
     }
     const size_t pad_bytes = units * LET_WIRE_UNIT_BYTES - bytes;
     const size_t pay_padded = enc->payload_bytes + pad_bytes;
+    size_t pay_stored = pay_padded;
     if(pk->wire_payload_cap < pay_padded)
     {
         unsigned char *np = (unsigned char *) realloc(pk->wire_payload, pay_padded);
         if(!np)
         {
-            if(let_realloc_fail_should_print(pk)) {printf("LET pack: wire payload pad realloc failed (%g MB)\n", (double) pay_padded / (1024.0 * 1024.0));}
-            pk->wire_failed_bytes += (long long)(pay_padded - pk->wire_payload_cap);
-            pk->pack_oom = 1;
-            return -1;
+            /* Do not raise pack_oom for <=63 bytes of P2P zero-padding: preserve the already-encoded
+             * unpadded payload and report its unpadded length so let_exchange_nodes_impl's collective
+             * P2P eligibility check cleanly selects the flat_send fallback, which adds the zero pad. */
+            pay_stored = enc->payload_bytes;
         }
-        let_wire_note_delta(pk, (long long)(pay_padded - pk->wire_payload_cap));
-        pk->wire_payload = np; pk->wire_payload_cap = pay_padded;
+        else
+        {
+            let_wire_note_delta(pk, (long long)(pay_padded - pk->wire_payload_cap));
+            pk->wire_payload = np; pk->wire_payload_cap = pay_padded;
+        }
     }
-    if(pad_bytes > 0) {memset(pk->wire_payload + enc->payload_bytes, 0, pad_bytes);}
-    /* Keep kinds and zero-padded payload separate so direct P2P exchange sends them straight into
+    if(pay_stored == pay_padded && pad_bytes > 0) {memset(pk->wire_payload + enc->payload_bytes, 0, pad_bytes);}
+    /* Keep kinds and (normally zero-padded) payload separate so direct P2P exchange sends them straight into
      * flat_recv without allocating or copying a flat_send buffer. Trim slack beyond max(64 KiB, need/8). */
     unsigned char *kbuf = pk->wire_kinds;
     const size_t k_slack = (n / 8 > 65536) ? (n / 8) : 65536;
@@ -2329,7 +2333,7 @@ static long long let_stream_encoder_finish(struct LETPackContext *pk, const stru
         }
     }
     unsigned char *pbuf = pk->wire_payload;
-    const size_t pay_keep = (pay_padded > 0) ? pay_padded : 1;
+    const size_t pay_keep = (pay_stored > 0) ? pay_stored : 1;
     const size_t p_slack = (pay_keep / 8 > 65536) ? (pay_keep / 8) : 65536;
     if(pbuf && pk->wire_payload_cap > pay_keep + p_slack)
     {
@@ -2346,7 +2350,7 @@ static long long let_stream_encoder_finish(struct LETPackContext *pk, const stru
     pk->wire_payload_cap = 0;
     *out_kinds = kbuf;
     *out_payload = pbuf;
-    *out_payload_bytes = pay_padded;
+    *out_payload_bytes = pay_stored;
     return (long long) units;
 }
 
@@ -3161,23 +3165,28 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
             try {p2p_reqs.reserve((size_t) req_count);}
             catch(const std::bad_alloc &) {p2p_ok_local = 0;}
         }
-        int p2p_ok_all = 0;
-        MPI_Allreduce(&p2p_ok_local, &p2p_ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-        if(!p2p_ok_all) {p2p_reqs.clear();}
+        /* Fuse P2P admission and arena-fit checks into a single MPI_MAX collective per round:
+         * direct P2P omits flat_send (3 blocks), while the fallback takes all 4 blocks. */
+        const long long base_round_bytes = (long long) gizmo_mymalloc_rounded_size((size_t) r_off  * unit_sz + 1)
+                                         + (long long) gizmo_mymalloc_rounded_size((size_t) hs_off * hdr_sz + 1)
+                                         + (long long) gizmo_mymalloc_rounded_size((size_t) hr_off * hdr_sz + 1);
+        const long long fb_round_bytes   = base_round_bytes
+                                         + (long long) gizmo_mymalloc_rounded_size((size_t) s_off * unit_sz + 1);
+        const int short_p2p_local = gizmo_alloc_fits_this_rank((size_t) base_round_bytes, 3) ? 0 : 1;
+        const int short_fb_local  = gizmo_alloc_fits_this_rank((size_t) fb_round_bytes,   4) ? 0 : 1;
+        int rd_chk_local[3] = { p2p_ok_local ? 0 : 1, short_p2p_local, short_fb_local };
+        int rd_chk_all[3]   = { 0, 0, 0 };
+        MPI_Allreduce(rd_chk_local, rd_chk_all, 3, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        const int p2p_ok_all = (rd_chk_all[0] == 0) ? 1 : 0;
+        if(!p2p_ok_all) {std::vector<MPI_Request>().swap(p2p_reqs);}
 
-        /* Ask the same question the allocator will ask, in the same units: direct P2P omits flat_send
-         * (3 blocks), while the fallback takes all 4 blocks. */
         const int n_arena_blocks = p2p_ok_all ? 3 : 4;
-        long long round_bytes = (p2p_ok_all ? 0LL : (long long) gizmo_mymalloc_rounded_size((size_t) s_off * unit_sz + 1))
-                              + (long long) gizmo_mymalloc_rounded_size((size_t) r_off  * unit_sz + 1)
-                              + (long long) gizmo_mymalloc_rounded_size((size_t) hs_off * hdr_sz + 1)
-                              + (long long) gizmo_mymalloc_rounded_size((size_t) hr_off * hdr_sz + 1);
-        long long arena_room  = (long long) FreeBytes;
+        const long long round_bytes = p2p_ok_all ? base_round_bytes : fb_round_bytes;
+        const long long arena_room  = (long long) FreeBytes;
         rounds_done++;
         if(round_bytes > largest_round_bytes) largest_round_bytes = round_bytes;
-        int short_local = gizmo_alloc_fits_this_rank((size_t) round_bytes, n_arena_blocks) ? 0 : 1;
-        int short_any   = 0;
-        MPI_Allreduce(&short_local, &short_any, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        const int short_local = p2p_ok_all ? short_p2p_local : short_fb_local;
+        const int short_any   = p2p_ok_all ? rd_chk_all[1] : rd_chk_all[2];
         if(short_any)
         {
             if(short_local)

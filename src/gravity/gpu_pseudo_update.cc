@@ -11,7 +11,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <new>
 #include <string>
+#include <vector>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -906,10 +908,38 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
     struct let_install_block *blk_dev = (struct let_install_block *) gizmo_gpu_alloc_device((size_t) nblocks * sizeof(struct let_install_block), "let_install_blocks");
     long long *bad_dev = (long long *) gizmo_gpu_alloc_device(sizeof(long long), "let_install_bad");
     const int track_rid = (foreign_remote_id_host != NULL && foreign_remote_id_cap > 0);
-    int *f_rid_dev = track_rid ? (int *) gizmo_gpu_alloc_device((size_t) foreign_remote_id_cap * sizeof(int), "let_install_rid") : NULL;
-    if(!buf_dev || !blk_dev || !bad_dev || (track_rid && !f_rid_dev))
+    /* Stage only this round's installed nodes' remote_ids (O(round_nodes) D2H, zero H2D upload of
+     * foreign_remote_id_host) and scatter into foreign_remote_id_host after a clean fence so earlier
+     * rounds' entries stay untouched on the host. */
+    std::vector<size_t> rid_off_host;
+    std::vector<int> rid_stage_host;
+    size_t rid_total_nodes = 0;
+    if(track_rid)
     {
-        gizmo_gpu_free_device(buf_dev); gizmo_gpu_free_device(blk_dev); gizmo_gpu_free_device(bad_dev); gizmo_gpu_free_device(f_rid_dev);
+        try
+        {
+            rid_off_host.resize((size_t) nblocks);
+            for(int b = 0; b < nblocks; b++)
+            {
+                rid_off_host[(size_t) b] = rid_total_nodes;
+                const int cnt = blocks_host[b].j1 - blocks_host[b].j0;
+                if(cnt > 0) {rid_total_nodes += (size_t) cnt;}
+            }
+            if(rid_total_nodes > 0) {rid_stage_host.resize(rid_total_nodes);}
+        }
+        catch(const std::bad_alloc &)
+        {
+            gizmo_gpu_free_device(buf_dev); gizmo_gpu_free_device(blk_dev); gizmo_gpu_free_device(bad_dev);
+            return -2;
+        }
+    }
+    const int stage_rid = (track_rid && rid_total_nodes > 0) ? 1 : 0;
+    int    *f_rid_dev   = stage_rid ? (int *)    gizmo_gpu_alloc_device(rid_total_nodes * sizeof(int), "let_install_rid") : NULL;
+    size_t *rid_off_dev = stage_rid ? (size_t *) gizmo_gpu_alloc_device((size_t) nblocks * sizeof(size_t), "let_install_rid_off") : NULL;
+    if(!buf_dev || !blk_dev || !bad_dev || (stage_rid && (!f_rid_dev || !rid_off_dev)))
+    {
+        gizmo_gpu_free_device(buf_dev); gizmo_gpu_free_device(blk_dev); gizmo_gpu_free_device(bad_dev);
+        gizmo_gpu_free_device(f_rid_dev); gizmo_gpu_free_device(rid_off_dev);
         return -2;
     }
     {
@@ -920,12 +950,11 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
         const long long none = (long long) nblocks;
         Kokkos::View<long long, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> bad(bad_dev);
         Kokkos::deep_copy(bad, none);
-        if(track_rid)
+        if(stage_rid)
         {
-            /* Seed from host so multi-round LET exchanges preserve earlier rounds' remote_ids. */
-            Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> rdev(f_rid_dev, (size_t) foreign_remote_id_cap);
-            Kokkos::View<const int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> rhost(foreign_remote_id_host, (size_t) foreign_remote_id_cap);
-            Kokkos::deep_copy(rdev, rhost);
+            Kokkos::View<size_t *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> odev(rid_off_dev, (size_t) nblocks);
+            Kokkos::View<const size_t *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> ohost(rid_off_host.data(), (size_t) nblocks);
+            Kokkos::deep_copy(odev, ohost);
         }
     }
     struct NODE    *No = Nodes;
@@ -941,7 +970,7 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
     (void) foreign_id_cap;
 #endif
     int *f_rid = f_rid_dev;
-    const int f_rid_cap = track_rid ? foreign_remote_id_cap : 0;
+    const size_t *rid_off_d = rid_off_dev;
     const struct global_data_all_processes *host_all = gizmo_host_all_ptr();
     const int tree_base = host_all->TreeNodeIndexBase, max_nodes = MaxNodes, n_foreign = AllocatedForeignNodes;
     struct gpu_gravity_tree_soa_t mirror = *soa;   /* the mirror's arrays, captured by value */
@@ -950,6 +979,7 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
     long long *bad = bad_dev;
     Kokkos::parallel_for("let_install_blocks", Kokkos::TeamPolicy<>(nblocks, Kokkos::AUTO), KOKKOS_LAMBDA(const Kokkos::TeamPolicy<>::member_type &team) {
         const struct let_install_block b = blk[team.league_rank()];
+        const size_t r_base = rid_off_d ? rid_off_d[team.league_rank()] : (size_t) 0;
         const unsigned char *kinds = buf + b.kinds_off;
         const unsigned char *payload = buf + b.payload_off, *end = buf + b.end_off;
         int failed = 0;
@@ -976,8 +1006,8 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
                         if(f_id && foreign_slot < f_id_cap) {f_id[foreign_slot] = rec.leaf_id;}
 #endif
-                        if(f_rid && foreign_slot < f_rid_cap) {f_rid[foreign_slot] = rec.remote_id;}
                     }
+                    if(f_rid) {f_rid[r_base + (size_t) q] = rec.remote_id;}
                     struct gpu_gravity_tree_soa_t m = mirror;
                     mirror_put_imported_node(&m, abs_idx, &rec, tree_base, max_nodes);
                 }
@@ -993,13 +1023,28 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
         Kokkos::View<long long, Kokkos::HostSpace> h("let_install_bad_h");
         Kokkos::View<long long, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d(bad_dev);
         Kokkos::deep_copy(h, d); bad_host = h();
-        if(track_rid && bad_host >= (long long) nblocks)
+        if(stage_rid && bad_host >= (long long) nblocks)
         {
-            Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> rhost(foreign_remote_id_host, (size_t) foreign_remote_id_cap);
-            Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> rdev(f_rid_dev, (size_t) foreign_remote_id_cap);
+            Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> rhost(rid_stage_host.data(), rid_total_nodes);
+            Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> rdev(f_rid_dev, rid_total_nodes);
             Kokkos::deep_copy(rhost, rdev);
+            for(int b = 0; b < nblocks; b++)
+            {
+                const int cnt = blocks_host[b].j1 - blocks_host[b].j0;
+                const size_t r_base = rid_off_host[(size_t) b];
+                const int slot_start = blocks_host[b].slot_base + blocks_host[b].j0 - (tree_base + max_nodes);
+                for(int q = 0; q < cnt; q++)
+                {
+                    const int foreign_slot = slot_start + q;
+                    if(f_tag && foreign_slot >= 0 && foreign_slot < n_foreign && foreign_slot < foreign_remote_id_cap)
+                    {
+                        foreign_remote_id_host[foreign_slot] = rid_stage_host[r_base + (size_t) q];
+                    }
+                }
+            }
         }
     }
+    gizmo_gpu_free_device(rid_off_dev);
     gizmo_gpu_free_device(f_rid_dev);
     gizmo_gpu_free_device(buf_dev);
     gizmo_gpu_free_device(blk_dev);
