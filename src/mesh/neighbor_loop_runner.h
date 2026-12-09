@@ -887,6 +887,36 @@ template <typename Spec>
 constexpr int nlr_spec_modeb_omp_work_per_active_v =
     nlr_spec_modeb_omp_work_per_active_trait<Spec>::value;
 
+/* Explicit opt-in traits for the cross-call Mode-B symmetric neighborhood cache
+ * (NlrModeBSymStepCache, neighbor_loop_runner.cc). Only audited read-only symmetric
+ * Specs (e.g. GradientsSpec, GradientsIterSpec) may opt in as producers; subsequent
+ * same-step symmetric Specs (GradientsIterSpec, HydroForceSpec) opt in as consumers.
+ * Consumer-only Specs read cached lists in read-only mode and invalidate the cache on
+ * scope exit via RAII so no post-mutation call can ever read stale neighbor lists. */
+template <typename Spec, typename = void>
+struct nlr_spec_modeb_sym_step_cache_producer : std::false_type {};
+
+template <typename Spec>
+struct nlr_spec_modeb_sym_step_cache_producer<
+    Spec, std::void_t<decltype(Spec::mode_b_sym_step_cache_producer)>>
+    : std::integral_constant<bool, Spec::mode_b_sym_step_cache_producer> {};
+
+template <typename Spec>
+constexpr bool nlr_spec_modeb_sym_step_cache_producer_v =
+    nlr_spec_modeb_sym_step_cache_producer<Spec>::value;
+
+template <typename Spec, typename = void>
+struct nlr_spec_modeb_sym_step_cache_consumer : std::false_type {};
+
+template <typename Spec>
+struct nlr_spec_modeb_sym_step_cache_consumer<
+    Spec, std::void_t<decltype(Spec::mode_b_sym_step_cache_consumer)>>
+    : std::integral_constant<bool, Spec::mode_b_sym_step_cache_consumer> {};
+
+template <typename Spec>
+constexpr bool nlr_spec_modeb_sym_step_cache_consumer_v =
+    nlr_spec_modeb_sym_step_cache_consumer<Spec>::value;
+
 /* Optional per-iteration active-filter hook for iterative multi-mode Specs
  * (e.g. MechFBSpec, where a superset of stars shares one CSR/cache across
  * 3-6 modes, but modes 0/2 only activate ~1% of stars).

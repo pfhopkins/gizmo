@@ -364,11 +364,13 @@ inline void host_tree_fill_node_from_canonical(ModeBHostNode &dst, int no)
 
 void mode_b_host_tree_invalidate(void)
 {
+    nlr_mode_b_sym_step_cache_invalidate();
     g_host_tree.valid = 0;
 }
 
 void mode_b_host_tree_free(void)
 {
+    nlr_mode_b_sym_step_cache_invalidate();
     g_host_tree.valid = 0;
     g_host_tree.generation = -1;
     g_host_tree.m_nodes = nullptr;
@@ -383,6 +385,7 @@ void mode_b_host_tree_free(void)
 
 void mode_b_host_tree_build(void)
 {
+    nlr_mode_b_sym_step_cache_invalidate();
     if(!gpu_tree_node_arrays_on_device()) {return;}
     if(!force_tree_is_allocated() || !Nodes_base || !Extnodes_base || !Nextnode || !Father ||
        Numnodestree <= 0 || All.TreeNodeIndexBase <= 0 || All.TreeParticleSlots <= 0 || NTopleaves < 0)
@@ -520,6 +523,7 @@ int mode_b_host_tree_mutable_view_if_ready(ModeBHostTreeMutableView *out)
 
 void mode_b_host_tree_swap_father(int a, int b)
 {
+    nlr_mode_b_sym_step_cache_invalidate();
     if(!g_host_tree.valid || !g_host_tree.m_father || a == b) {return;}
     if(a < 0 || a >= g_host_tree.view.tree_slots || b < 0 || b >= g_host_tree.view.tree_slots) {
         mode_b_host_tree_invalidate();
@@ -532,6 +536,7 @@ void mode_b_host_tree_swap_father(int a, int b)
 
 void mode_b_host_tree_sync_node(int no)
 {
+    nlr_mode_b_sym_step_cache_invalidate();
     if(!g_host_tree.valid || !g_host_tree.m_nodes || !Nodes || !Extnodes) {return;}
     const int off = no - g_host_tree.view.tree_base;
     if(off < 0 || off >= g_host_tree.view.num_nodes) {return;}
@@ -540,6 +545,7 @@ void mode_b_host_tree_sync_node(int no)
 
 void mode_b_host_tree_sync_nodes(const int *nodes, int n)
 {
+    nlr_mode_b_sym_step_cache_invalidate();
     if(!g_host_tree.valid || !g_host_tree.m_nodes || !nodes || n <= 0 || !Nodes || !Extnodes) {return;}
     const int base = g_host_tree.view.tree_base;
     const int num  = g_host_tree.view.num_nodes;
@@ -554,6 +560,7 @@ void mode_b_host_tree_sync_nodes(const int *nodes, int n)
 
 void mode_b_host_tree_raise_vmax(int no, double vmax)
 {
+    nlr_mode_b_sym_step_cache_invalidate();
     if(!g_host_tree.valid || !g_host_tree.m_nodes) {return;}
     const int off = no - g_host_tree.view.tree_base;
     if(off < 0 || off >= g_host_tree.view.num_nodes) {return;}
@@ -562,6 +569,7 @@ void mode_b_host_tree_raise_vmax(int no, double vmax)
 
 void mode_b_host_tree_raise_len(int no, double len)
 {
+    nlr_mode_b_sym_step_cache_invalidate();
     if(!g_host_tree.valid || !g_host_tree.m_nodes) {return;}
     const int off = no - g_host_tree.view.tree_base;
     if(off < 0 || off >= g_host_tree.view.num_nodes) {return;}
@@ -570,6 +578,7 @@ void mode_b_host_tree_raise_len(int no, double len)
 
 void mode_b_host_tree_raise_divvmax(int no, double divvmax)
 {
+    nlr_mode_b_sym_step_cache_invalidate();
     if(!g_host_tree.valid || !g_host_tree.m_nodes) {return;}
     const int off = no - g_host_tree.view.tree_base;
     if(off < 0 || off >= g_host_tree.view.num_nodes) {return;}
@@ -579,6 +588,7 @@ void mode_b_host_tree_raise_divvmax(int no, double divvmax)
 void mode_b_host_tree_on_insert(int iparent, int ichild, int next_after_parent,
                                 int father, int ptype, double htmp, double new_hmax)
 {
+    nlr_mode_b_sym_step_cache_invalidate();
     if(!g_host_tree.valid || !g_host_tree.m_nodes || !g_host_tree.m_nextnode || !g_host_tree.m_father) {return;}
     if(iparent < 0 || iparent >= g_host_tree.view.tree_slots ||
        ichild < 0 || ichild >= g_host_tree.view.tree_slots)

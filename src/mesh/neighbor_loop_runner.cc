@@ -1230,9 +1230,13 @@ struct NlrFusedExportRec { int peer; int node_off; int n_nodes; };
 struct NlrModeBFixedIterCache {
     static constexpr size_t kMaxBytes = 64u << 20;
     bool initialized = false;
+    bool check_pos   = false;
     int  num_slots   = 0;
     std::vector<uint8_t>           slot_cached;
     std::vector<double>            cached_radius;
+    std::vector<double>            cached_pos_x;
+    std::vector<double>            cached_pos_y;
+    std::vector<double>            cached_pos_z;
     std::vector<size_t>            cand_off;
     std::vector<int>               cand_cnt;
     std::vector<int>               rec_off;
@@ -1240,13 +1244,48 @@ struct NlrModeBFixedIterCache {
     std::vector<int>               cand_data;
     std::vector<NlrFusedExportRec> csr_recs;
     std::vector<int>               csr_nodes;
+    size_t                         fixed_cap_bytes = 0;
     size_t                         used_bytes = 0;
+
+    static size_t per_slot_bytes(bool with_pos) {
+        return sizeof(uint8_t) + (with_pos ? 4u : 1u) * sizeof(double) + sizeof(size_t) + 3u * sizeof(int);
+    }
+
+    size_t data_capacity_bytes() const {
+        return cand_data.capacity() * sizeof(int) +
+               csr_recs.capacity() * sizeof(NlrFusedExportRec) +
+               csr_nodes.capacity() * sizeof(int);
+    }
+
+    size_t total_capacity_bytes() const {
+        return fixed_cap_bytes + data_capacity_bytes();
+    }
+
+    void release() {
+        initialized = false;
+        check_pos   = false;
+        num_slots   = 0;
+        fixed_cap_bytes = 0;
+        used_bytes  = 0;
+        std::vector<uint8_t>().swap(slot_cached);
+        std::vector<double>().swap(cached_radius);
+        std::vector<double>().swap(cached_pos_x);
+        std::vector<double>().swap(cached_pos_y);
+        std::vector<double>().swap(cached_pos_z);
+        std::vector<size_t>().swap(cand_off);
+        std::vector<int>().swap(cand_cnt);
+        std::vector<int>().swap(rec_off);
+        std::vector<int>().swap(rec_cnt);
+        std::vector<int>().swap(cand_data);
+        std::vector<NlrFusedExportRec>().swap(csr_recs);
+        std::vector<int>().swap(csr_nodes);
+    }
 
     void init_once(int n_slots) {
         if(initialized || n_slots <= 0) {return;}
         initialized = true;
-        const size_t meta_bytes = (size_t)n_slots *
-            (sizeof(uint8_t) + sizeof(double) + sizeof(size_t) + 3u * sizeof(int));
+        check_pos   = false;
+        const size_t meta_bytes = (size_t)n_slots * per_slot_bytes(false);
         if(meta_bytes >= kMaxBytes) {return;}
         num_slots = n_slots;
         slot_cached.assign((size_t)n_slots, 0);
@@ -1255,13 +1294,223 @@ struct NlrModeBFixedIterCache {
         cand_cnt.assign((size_t)n_slots, 0);
         rec_off.assign((size_t)n_slots, 0);
         rec_cnt.assign((size_t)n_slots, 0);
-        used_bytes = meta_bytes;
+        const size_t meta_cap =
+            slot_cached.capacity() * sizeof(uint8_t) +
+            cached_radius.capacity() * sizeof(double) +
+            cand_off.capacity() * sizeof(size_t) +
+            (cand_cnt.capacity() + rec_off.capacity() + rec_cnt.capacity()) * sizeof(int);
+        if(meta_cap >= kMaxBytes) {
+            release();
+            initialized = true;
+            return;
+        }
+        fixed_cap_bytes = meta_cap;
+        used_bytes      = meta_cap;
     }
 
-    bool is_hit(int slot, double radius) const {
-        return (slot >= 0 && slot < num_slots && slot_cached[(size_t)slot] && cached_radius[(size_t)slot] == radius);
+    void reset_for_step(int n_slots, bool with_pos, size_t outer_overhead_bytes) {
+        if(n_slots <= 0 || outer_overhead_bytes >= kMaxBytes) {
+            release();
+            initialized     = true;
+            fixed_cap_bytes = outer_overhead_bytes;
+            used_bytes      = outer_overhead_bytes;
+            return;
+        }
+        const size_t psb = per_slot_bytes(with_pos);
+        const size_t meta_req = (size_t)n_slots * psb;
+        if(meta_req >= (kMaxBytes - outer_overhead_bytes)) {
+            release();
+            initialized     = true;
+            fixed_cap_bytes = outer_overhead_bytes;
+            used_bytes      = outer_overhead_bytes;
+            return;
+        }
+        initialized = true;
+        check_pos   = with_pos;
+        num_slots   = 0;
+        fixed_cap_bytes = outer_overhead_bytes;
+        cand_data.clear();
+        csr_recs.clear();
+        csr_nodes.clear();
+        const size_t n_u = (size_t)n_slots;
+        if(slot_cached.capacity() < n_u || (slot_cached.capacity() > n_u * 2u && slot_cached.capacity() * psb > (2u << 20))) {
+            std::vector<uint8_t>().swap(slot_cached);
+            std::vector<double>().swap(cached_radius);
+            std::vector<double>().swap(cached_pos_x);
+            std::vector<double>().swap(cached_pos_y);
+            std::vector<double>().swap(cached_pos_z);
+            std::vector<size_t>().swap(cand_off);
+            std::vector<int>().swap(cand_cnt);
+            std::vector<int>().swap(rec_off);
+            std::vector<int>().swap(rec_cnt);
+            slot_cached.reserve(n_u);
+            cached_radius.reserve(n_u);
+            if(with_pos) {
+                cached_pos_x.reserve(n_u);
+                cached_pos_y.reserve(n_u);
+                cached_pos_z.reserve(n_u);
+            }
+            cand_off.reserve(n_u);
+            cand_cnt.reserve(n_u);
+            rec_off.reserve(n_u);
+            rec_cnt.reserve(n_u);
+        }
+        slot_cached.assign(n_u, 0);
+        cached_radius.assign(n_u, 0.0);
+        if(with_pos) {
+            cached_pos_x.assign(n_u, 0.0);
+            cached_pos_y.assign(n_u, 0.0);
+            cached_pos_z.assign(n_u, 0.0);
+        } else {
+            std::vector<double>().swap(cached_pos_x);
+            std::vector<double>().swap(cached_pos_y);
+            std::vector<double>().swap(cached_pos_z);
+        }
+        cand_off.assign(n_u, 0);
+        cand_cnt.assign(n_u, 0);
+        rec_off.assign(n_u, 0);
+        rec_cnt.assign(n_u, 0);
+
+        const size_t meta_cap =
+            slot_cached.capacity() * sizeof(uint8_t) +
+            (cached_radius.capacity() + cached_pos_x.capacity() + cached_pos_y.capacity() + cached_pos_z.capacity()) * sizeof(double) +
+            cand_off.capacity() * sizeof(size_t) +
+            (cand_cnt.capacity() + rec_off.capacity() + rec_cnt.capacity()) * sizeof(int);
+        if(meta_cap >= (kMaxBytes - outer_overhead_bytes)) {
+            release();
+            initialized     = true;
+            fixed_cap_bytes = outer_overhead_bytes;
+            used_bytes      = outer_overhead_bytes;
+            return;
+        }
+        fixed_cap_bytes = outer_overhead_bytes + meta_cap;
+        const size_t data_cap = data_capacity_bytes();
+        if(fixed_cap_bytes + data_cap > kMaxBytes) {
+            std::vector<int>().swap(cand_data);
+            std::vector<NlrFusedExportRec>().swap(csr_recs);
+            std::vector<int>().swap(csr_nodes);
+        }
+        num_slots  = n_slots;
+        used_bytes = fixed_cap_bytes;
+    }
+
+    bool is_hit(int slot, double radius, const double *pos = nullptr) const {
+        if(slot < 0 || slot >= num_slots || !slot_cached[(size_t)slot] || cached_radius[(size_t)slot] != radius) {
+            return false;
+        }
+        if(check_pos) {
+            if(!pos) {return false;}
+            if(cached_pos_x[(size_t)slot] != pos[0] ||
+               cached_pos_y[(size_t)slot] != pos[1] ||
+               cached_pos_z[(size_t)slot] != pos[2]) {
+                return false;
+            }
+        }
+        return true;
     }
 };
+
+/* Cross-call Mode-B symmetric neighborhood cache shared across same-step
+ * GradientsSpec -> (GradientsIterSpec) -> HydroForceSpec calls on multi-rank runs.
+ * Keyed on exact step/tree/active-set metadata and invalidated in O(1) on every
+ * tree, particle-slot, position, type, density, or drift mutation (and via RAII on
+ * consumer-only exit). Total capacity (outer + inner) is capped at kMaxBytes (64 MB). */
+struct NlrModeBSymStepCache {
+    bool                   valid              = false;
+    uint64_t               epoch              = 0;
+    integertime            ti_current         = -1;
+    int                    num_local          = -1;
+    int                    ntask              = -1;
+    unsigned int           neighbor_type_mask = 0;
+    mode_b_radius_policy_t radius_policy      = MODE_B_RADIUS_DEFAULT;
+    double                 jscale             = 0.0;
+    std::vector<int>       active_indices;
+    std::vector<int>       subgroup_slots;
+    NlrModeBFixedIterCache cache;
+
+    void invalidate() {
+        valid = false;
+        epoch++;
+    }
+
+    void release() {
+        valid = false;
+        epoch++;
+        std::vector<int>().swap(active_indices);
+        std::vector<int>().swap(subgroup_slots);
+        cache.release();
+    }
+
+    bool matches(integertime ti, int nloc, int nt, unsigned int tbm,
+                 mode_b_radius_policy_t rpol, double js,
+                 const int *alist, int n) const
+    {
+        if(!valid || ti_current != ti || num_local != nloc || ntask != nt ||
+           neighbor_type_mask != tbm || radius_policy != rpol || jscale != js ||
+           (int)active_indices.size() != n || cache.num_slots != n) {
+            return false;
+        }
+        if(n > 0 && std::memcmp(active_indices.data(), alist, (size_t)n * sizeof(int)) != 0) {
+            return false;
+        }
+        return true;
+    }
+
+    bool reset_for_producer(integertime ti, int nloc, int nt, unsigned int tbm,
+                            mode_b_radius_policy_t rpol, double js,
+                            const int *alist, int n)
+    {
+        valid = false;
+        if(n <= 0 || !alist) {
+            cache.release();
+            return false;
+        }
+        const size_t n_u = (size_t)n;
+        const size_t outer_req = n_u * 2u * sizeof(int);
+        if(outer_req >= NlrModeBFixedIterCache::kMaxBytes) {
+            release();
+            return false;
+        }
+        if(active_indices.capacity() < n_u || (active_indices.capacity() > n_u * 2u && active_indices.capacity() * sizeof(int) > (2u << 20))) {
+            std::vector<int>().swap(active_indices);
+            std::vector<int>().swap(subgroup_slots);
+            active_indices.reserve(n_u);
+            subgroup_slots.reserve(n_u);
+        }
+        active_indices.assign(alist, alist + n);
+        subgroup_slots.resize(n_u);
+        for(int aa = 0; aa < n; aa++) {subgroup_slots[(size_t)aa] = aa;}
+        const size_t outer_cap = (active_indices.capacity() + subgroup_slots.capacity()) * sizeof(int);
+        if(outer_cap >= NlrModeBFixedIterCache::kMaxBytes) {
+            release();
+            return false;
+        }
+        cache.reset_for_step(n, /*with_pos=*/true, outer_cap);
+        if(cache.num_slots != n) {
+            release();
+            return false;
+        }
+        ti_current         = ti;
+        num_local          = nloc;
+        ntask              = nt;
+        neighbor_type_mask = tbm;
+        radius_policy      = rpol;
+        jscale             = js;
+        return true;
+    }
+};
+
+static NlrModeBSymStepCache g_nlr_mode_b_sym_step_cache;
+
+void nlr_mode_b_sym_step_cache_invalidate(void)
+{
+    g_nlr_mode_b_sym_step_cache.invalidate();
+}
+
+void nlr_mode_b_sym_step_cache_release(void)
+{
+    g_nlr_mode_b_sym_step_cache.release();
+}
 
 template <typename Spec>
 static void mode_b_remote_evaluate_into_buffer(
@@ -1271,8 +1520,9 @@ static void mode_b_remote_evaluate_into_buffer(
     const typename Spec::DeviceContext& ctx,         /* caller-owned */
     unsigned int neighbor_type_mask,                  /* explicit caller param */
     typename Spec::AccumData *accums_out,             /* size = args.num_active; caller-owned */
-    NlrModeBFixedIterCache *iter_cache = nullptr,     /* optional fixed-radius cross-iter cache */
-    const int *subgroup_slots = nullptr)              /* [N] maps aa -> subgroup slot in iter_cache */
+    NlrModeBFixedIterCache *iter_cache = nullptr,     /* optional fixed-radius cross-iter/step cache */
+    const int *subgroup_slots = nullptr,              /* [N] maps aa -> subgroup slot in iter_cache */
+    bool populate_cache = true)                       /* false for read-only consumer hits */
 {
     using ActiveData    = typename Spec::ActiveData;
     using AccumData     = typename Spec::AccumData;
@@ -1369,7 +1619,20 @@ static void mode_b_remote_evaluate_into_buffer(
         for(int aa = 0; aa < N; aa++) {
             const int slot = subgroup_slots[aa];
             const double h_q = (nt > 1) ? (double)actives[aa].h_search : radii[aa];
-            if(!iter_cache->is_hit(slot, h_q)) {
+            double pos_q[3];
+            if(iter_cache->check_pos) {
+                if(nt > 1) {
+                    pos_q[0] = (double)actives[aa].pos[0];
+                    pos_q[1] = (double)actives[aa].pos[1];
+                    pos_q[2] = (double)actives[aa].pos[2];
+                } else {
+                    const int i = args.active_list[aa];
+                    pos_q[0] = (double)args.P[i].Pos[0];
+                    pos_q[1] = (double)args.P[i].Pos[1];
+                    pos_q[2] = (double)args.P[i].Pos[2];
+                }
+            }
+            if(!iter_cache->is_hit(slot, h_q, iter_cache->check_pos ? pos_q : nullptr)) {
                 aa_miss_idx[aa] = (int)miss_to_aa.size();
                 miss_to_aa.push_back(aa);
             }
@@ -1526,10 +1789,10 @@ static void mode_b_remote_evaluate_into_buffer(
         });
     }
 
-    /* Populate fixed-radius cross-iter cache strictly within kMaxBytes.
+    /* Populate fixed-radius cross-iter/step cache strictly within kMaxBytes.
      * Pre-count exact batch additions and reserve exact totals (no geometric
      * overshoot) so owned capacities never exceed kMaxBytes. */
-    if(use_cache && n_miss > 0) {
+    if(use_cache && populate_cache && n_miss > 0) {
         size_t add_cands = 0, add_recs = 0, add_nodes = 0;
         size_t budget_rem = (iter_cache->used_bytes < NlrModeBFixedIterCache::kMaxBytes)
             ? (NlrModeBFixedIterCache::kMaxBytes - iter_cache->used_bytes) : 0;
@@ -1554,9 +1817,41 @@ static void mode_b_remote_evaluate_into_buffer(
             }
         }
         if(n_store > 0) {
-            iter_cache->cand_data.reserve(iter_cache->cand_data.size() + add_cands);
-            iter_cache->csr_recs.reserve(iter_cache->csr_recs.size() + add_recs);
-            iter_cache->csr_nodes.reserve(iter_cache->csr_nodes.size() + add_nodes);
+            const size_t req_cands = iter_cache->cand_data.size() + add_cands;
+            const size_t req_recs  = iter_cache->csr_recs.size() + add_recs;
+            const size_t req_nodes = iter_cache->csr_nodes.size() + add_nodes;
+            const bool was_empty = iter_cache->cand_data.empty() && iter_cache->csr_recs.empty() && iter_cache->csr_nodes.empty();
+            if(was_empty) {
+                const size_t peak_data =
+                    ((iter_cache->cand_data.capacity() > req_cands) ? iter_cache->cand_data.capacity() : req_cands) * sizeof(int) +
+                    ((iter_cache->csr_recs.capacity()  > req_recs)  ? iter_cache->csr_recs.capacity()  : req_recs)  * sizeof(NlrFusedExportRec) +
+                    ((iter_cache->csr_nodes.capacity() > req_nodes) ? iter_cache->csr_nodes.capacity() : req_nodes) * sizeof(int);
+                if(iter_cache->fixed_cap_bytes + peak_data > NlrModeBFixedIterCache::kMaxBytes) {
+                    std::vector<int>().swap(iter_cache->cand_data);
+                    std::vector<NlrFusedExportRec>().swap(iter_cache->csr_recs);
+                    std::vector<int>().swap(iter_cache->csr_nodes);
+                }
+            }
+            iter_cache->cand_data.reserve(req_cands);
+            iter_cache->csr_recs.reserve(req_recs);
+            iter_cache->csr_nodes.reserve(req_nodes);
+            if(iter_cache->total_capacity_bytes() > NlrModeBFixedIterCache::kMaxBytes) {
+                /* Over-allocating STL reserve() exceeded kMaxBytes: restore capacities to <= old size
+                 * and skip storing these new entries so subsequent inserts cannot allocate past the cap. */
+                if(was_empty) {
+                    std::vector<int>().swap(iter_cache->cand_data);
+                    std::vector<NlrFusedExportRec>().swap(iter_cache->csr_recs);
+                    std::vector<int>().swap(iter_cache->csr_nodes);
+                } else {
+                    std::vector<int>(iter_cache->cand_data).swap(iter_cache->cand_data);
+                    std::vector<NlrFusedExportRec>(iter_cache->csr_recs).swap(iter_cache->csr_recs);
+                    std::vector<int>(iter_cache->csr_nodes).swap(iter_cache->csr_nodes);
+                }
+                iter_cache->used_bytes = iter_cache->total_capacity_bytes();
+                n_store = 0;
+            }
+        }
+        if(n_store > 0) {
             for(int mi = 0; mi < n_miss; mi++) {
                 if(!store_flag[mi]) continue;
                 const int aa = miss_to_aa[mi];
@@ -1584,10 +1879,27 @@ static void mode_b_remote_evaluate_into_buffer(
                     iter_cache->rec_cnt[(size_t)slot] = 0;
                 }
                 iter_cache->cached_radius[(size_t)slot] = h_q;
+                if(iter_cache->check_pos) {
+                    if(nt > 1) {
+                        iter_cache->cached_pos_x[(size_t)slot] = (double)actives[aa].pos[0];
+                        iter_cache->cached_pos_y[(size_t)slot] = (double)actives[aa].pos[1];
+                        iter_cache->cached_pos_z[(size_t)slot] = (double)actives[aa].pos[2];
+                    } else {
+                        const int i = args.active_list[aa];
+                        iter_cache->cached_pos_x[(size_t)slot] = (double)args.P[i].Pos[0];
+                        iter_cache->cached_pos_y[(size_t)slot] = (double)args.P[i].Pos[1];
+                        iter_cache->cached_pos_z[(size_t)slot] = (double)args.P[i].Pos[2];
+                    }
+                }
                 iter_cache->slot_cached[(size_t)slot]   = 1;
                 aa_miss_idx[aa] = -1; /* now served directly from iter_cache */
             }
-            iter_cache->used_bytes += add_cands * sizeof(int) + add_recs * sizeof(NlrFusedExportRec) + add_nodes * sizeof(int);
+            const size_t logical_bytes = iter_cache->fixed_cap_bytes +
+                iter_cache->cand_data.size() * sizeof(int) +
+                iter_cache->csr_recs.size() * sizeof(NlrFusedExportRec) +
+                iter_cache->csr_nodes.size() * sizeof(int);
+            const size_t cap_bytes = iter_cache->total_capacity_bytes();
+            iter_cache->used_bytes = (cap_bytes > logical_bytes) ? cap_bytes : logical_bytes;
         }
     }
 
@@ -1958,14 +2270,87 @@ static void run_mode_b_remote_impl(const neighbor_loop_args& args, const double 
         Spec::zero_accum(accums_self[aa]);
     }
 
+    /* Cross-call Mode-B symmetric neighborhood cache (opt-in per Spec). */
+    constexpr bool kSymCacheProducer = nlr_spec_modeb_sym_step_cache_producer_v<Spec>;
+    constexpr bool kSymCacheConsumer = nlr_spec_modeb_sym_step_cache_consumer_v<Spec>;
+    static_assert(!kSymCacheProducer ||
+                  (Spec::search_mode == MODE_B_SEARCH_SYMMETRIC &&
+                   Spec::write_pattern == WritePattern::ActiveReduceOnly &&
+                   nlr_spec_modeb_eval_omp<Spec>() == ModeBEvalOMP::BitwiseReadonly &&
+                   !Spec::uses_ghost_writeback),
+                  "mode_b_sym_step_cache_producer requires a symmetric BitwiseReadonly ActiveReduceOnly Spec without ghost writeback");
+    static_assert(!kSymCacheConsumer || (Spec::search_mode == MODE_B_SEARCH_SYMMETRIC),
+                  "mode_b_sym_step_cache_consumer requires MODE_B_SEARCH_SYMMETRIC");
+
+    struct ModeBSymCacheInvalidateGuard {
+        bool armed = false;
+        ~ModeBSymCacheInvalidateGuard() {
+            if(armed) {nlr_mode_b_sym_step_cache_invalidate();}
+        }
+    };
+    ModeBSymCacheInvalidateGuard sym_cache_guard;
+    if constexpr (kSymCacheConsumer && !kSymCacheProducer) {
+        sym_cache_guard.armed = true;
+    }
+
+    const unsigned int eff_tbm = nlr_effective_neighbor_type_mask(args, Spec::neighbor_type_mask);
+    NlrModeBFixedIterCache *sym_cache_ptr = nullptr;
+    const int *sym_slots_ptr = nullptr;
+    bool sym_populate = true;
+    bool sym_producer_armed = false;
+    uint64_t sym_start_epoch = 0;
+
+    if constexpr (kSymCacheProducer || kSymCacheConsumer) {
+        if(args.active_call_slot == nullptr && NTask > 1) {
+            const integertime cur_ti = All.Ti_Current;
+            const int cur_nloc = ghost_get_num_local();
+            const double cur_jscale = nlr_spec_symmetric_j_radius_scale<Spec>();
+            if(N > 0 && args.active_list != nullptr) {
+                const bool matched = g_nlr_mode_b_sym_step_cache.matches(
+                    cur_ti, cur_nloc, NTask, eff_tbm, Spec::radius_policy, cur_jscale,
+                    args.active_list, N);
+                if constexpr (kSymCacheProducer) {
+                    sym_start_epoch = g_nlr_mode_b_sym_step_cache.epoch;
+                    if(matched) {
+                        g_nlr_mode_b_sym_step_cache.valid = false;
+                        sym_cache_ptr = &g_nlr_mode_b_sym_step_cache.cache;
+                        sym_slots_ptr = g_nlr_mode_b_sym_step_cache.subgroup_slots.data();
+                        sym_populate = true;
+                        sym_producer_armed = true;
+                    } else if(g_nlr_mode_b_sym_step_cache.reset_for_producer(
+                                  cur_ti, cur_nloc, NTask, eff_tbm, Spec::radius_policy, cur_jscale,
+                                  args.active_list, N)) {
+                        sym_cache_ptr = &g_nlr_mode_b_sym_step_cache.cache;
+                        sym_slots_ptr = g_nlr_mode_b_sym_step_cache.subgroup_slots.data();
+                        sym_populate = true;
+                        sym_producer_armed = true;
+                    }
+                } else {
+                    if(matched) {
+                        sym_cache_ptr = &g_nlr_mode_b_sym_step_cache.cache;
+                        sym_slots_ptr = g_nlr_mode_b_sym_step_cache.subgroup_slots.data();
+                        sym_populate = false;
+                    }
+                }
+            } else if constexpr (kSymCacheProducer) {
+                g_nlr_mode_b_sym_step_cache.invalidate();
+            }
+        }
+    }
+
     /* Helper runs Stages 1-12; writeback is the wrapper's responsibility
      * (preserves the earlier timing). */
     mode_b_remote_evaluate_into_buffer<Spec>(args, radii, cs, ctx,
-                                                       nlr_effective_neighbor_type_mask(args, Spec::neighbor_type_mask),
-                                                       (N > 0) ? accums_self.data() : nullptr);
+                                             eff_tbm,
+                                             (N > 0) ? accums_self.data() : nullptr,
+                                             sym_cache_ptr, sym_slots_ptr, sym_populate);
 
     /* Stage 12 final: writeback per active. */
     nlr_apply_active_writebacks<Spec>(args, 0, N, accums_self.data());
+
+    if(sym_producer_armed && g_nlr_mode_b_sym_step_cache.epoch == sym_start_epoch) {
+        g_nlr_mode_b_sym_step_cache.valid = true;
+    }
 
 }
 

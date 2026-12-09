@@ -2054,8 +2054,10 @@ static_assert(sizeof(gpu_grav_member_sums_t) == sizeof(gpu_grav_member_sums_with
  * The packet engine: one team of threads walks the tree once for a packet of
  * up to q_dev adjacent targets and evaluates every member's forces.
  *
- * Member m is thread m (m < q_eff). It publishes its opening inputs to team
- * scratch, where the walker reads them. Its full inputs and its sums are held in
+ * Member m owns input publication and final commit on thread m (m < q_eff); under
+ * team_evaluates, evaluation lanes are striped by member (member = t % q_eff,
+ * sub_lane = t / q_eff) so consecutive lanes evaluate the same record across members.
+ * It publishes its opening inputs to team scratch, where the walker reads them. Its full inputs and its sums are held in
  * registers exactly as the single-target walk does, or, under a policy with
  * sums_in_scratch, in team scratch: the inputs published once and read in place by
  * every lane evaluating the member, the sums in each lane's own slot, with the core
@@ -2313,10 +2315,12 @@ struct GpuGravPacketWalk {
      * n_walkers = 1 is the single-walker traversal: the frontier publishes on the push and pops
      * from its top, which is depth-first order and bitwise against the single-target walk.
      * n_walkers = T is the cooperative traversal -- every thread walks, and an opened subtree is
-     * offered to the others through the frontier.  Members are still threads 0..q_eff-1, so a wide
-     * team with a narrow packet is a team where most threads only traverse, which is the shape a
-     * step with few targets and a deep tree wants.  steps_per_round is a column of the launch table,
-     * not a knob. */
+     * offered to the others through the frontier.  Input publication and final commit stay on
+     * threads 0..q_eff-1, while team-evaluation policies stripe evaluation lanes across all
+     * `lanes * q_eff` threads (one group of `q_eff` consecutive lanes per record).  With a single
+     * evaluator per member, a wide team with a narrow packet lets extra threads only traverse,
+     * which is the shape a step with few targets and a deep tree wants.  steps_per_round is a
+     * column of the launch table, not a knob. */
     DevicePacketTraversal<Policy::local_stack, GravPacketMaskWord> trav;
     struct gpu_grav_packet_scratch_plan_t plan;
     Vec3<double> *d_acc; int *d_ninter; double *d_pot; int *d_failed;
@@ -2515,14 +2519,15 @@ struct GpuGravPacketWalk {
         [[maybe_unused]] gpu_grav_member_sums_t sums;     /* used only when the sums are held in registers */
         const int have_member = (t < q_eff);
         /* The lanes that EVALUATE a member are not the lanes that traverse.  In the flavour whose team
-         * evaluates, every thread walks and, once the chunk is full, every thread also evaluates, the
-         * team being divided into one group of `lanes` threads per member, so a single target's
-         * records are spread over the team instead of queuing on one thread while the rest wait at
-         * the barrier.  Otherwise lanes == 1: one thread per member. */
+         * evaluates, every thread walks and, once the chunk is full, every thread also evaluates,
+         * striping `q_eff` consecutive lanes across the same record (`member = t % q_eff`,
+         * `sub_lane = t / q_eff`) so lanes evaluating the same record share cache lines and control
+         * flow (with warp-level broadcast when `q_eff <= warp_size`), while `sub_lane == 0` stays on
+         * threads `0..q_eff-1` for commit.  Otherwise lanes == 1: one thread per member. */
         const int lanes    = (Policy::team_evaluates && q_eff > 0) ? (team.team_size() / q_eff) : 1;
         const int serves   = (q_eff > 0 && t < lanes * q_eff) ? 1 : 0;
-        const int member   = serves ? (t / lanes) : 0;   /* which member this thread evaluates for */
-        const int sub_lane = serves ? (t % lanes) : 0;
+        const int member   = serves ? (t % q_eff) : 0;   /* which member this thread evaluates for */
+        const int sub_lane = serves ? (t / q_eff) : 0;   /* record-group index within each member */
         if(have_member) {
             if constexpr (shares_member_state) {   /* published, for every lane working on this member */
                 gpu_grav_member_inputs_t *member_inputs = (gpu_grav_member_inputs_t *) (scratch + plan.member_inputs);
@@ -2653,7 +2658,7 @@ struct GpuGravPacketWalk {
                         const int hi_start = (rem + 1) / 2;
                         const int n_hi = rem - hi_start;
                         if(serves && sub_lane < n_hi) {
-                            gpu_grav_member_sums_combine(lane_sums[t], lane_sums[t + hi_start], ptype);
+                            gpu_grav_member_sums_combine(lane_sums[t], lane_sums[t + hi_start * q_eff], ptype);
                         }
                         team.team_barrier();
                         rem = hi_start;

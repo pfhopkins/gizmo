@@ -763,6 +763,7 @@ void density_finalize_post_runner(const std::vector<int>& active_list_concat,
  * ==================================================================== */
 void density(void)
 {
+    nlr_mode_b_sym_step_cache_invalidate();
     const struct global_data_all_processes *host_all = nlr_host_all_ptr();
     if (host_all->TotN_gas <= 0) return;
 

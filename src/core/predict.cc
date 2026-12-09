@@ -148,6 +148,7 @@ extern "C" integertime gizmo_full_drift_ti(void) { return g_last_full_drift_Ti; 
 void gizmo_full_drift_to(integertime time1)
 {
     if(time1 <= g_last_full_drift_Ti) return; /* already drifted — no h change */
+    nlr_mode_b_sym_step_cache_invalidate();
     /* The stamp is a CLAIM that every local particle stands at time1, and readers act
        on it by skipping work: the neighbour pool sweep treats the pool as uniform, and
        a tree built at this time may be stamped current. So it is published only when
@@ -175,6 +176,7 @@ void move_particles(integertime time1)
      * NOT enter this function regardless of whether it would do work. See
      * declarations/lifecycle_counters.h. */
     g_global_drift_counter++;
+    nlr_mode_b_sym_step_cache_invalidate();
 
     if(time1 <= g_last_full_drift_Ti) {
         return;

@@ -203,6 +203,8 @@ void gpu_leaf_mirror_release(void);            /* the tree is freed: the mirror 
 void nlr_mode_d_packet_workspace_release(void); /* the tree is freed (or the run ends): the packet walk's workspace, whose top-level order it
                                                    held, goes too, with the device storage Mode D calls gave back */
 void nlr_mode_d_packet_tree_rebuilt(void);       /* a tree is being built: the packet walk's top-level order is no longer known */
+void nlr_mode_b_sym_step_cache_invalidate(void); /* O(1) epoch bump invalidating the cross-call Mode-B symmetric neighbor cache */
+void nlr_mode_b_sym_step_cache_release(void);    /* shutdown cleanup: release host buffers owned by the Mode-B symmetric neighbor cache */
 
 /* Build GPU-accelerated CSR neighbor list.
    If cached_idx is non-NULL and valid, reuses its tiles+BVH.

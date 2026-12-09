@@ -99,16 +99,21 @@ void gizmo_mark_kernel_radius_dirty_range(int start, int end)
 void gizmo_mark_kernel_radius_only_dirty_indices(const int *indices, int n)
 {
     if(!indices || n <= 0) return;
+    nlr_mode_b_sym_step_cache_invalidate();
     gpu_dirty_tracker_mark_indices(indices, n, GPU_DIRTY_FIELD_RADIUS);
 }
 void gizmo_mark_position_dirty_indices(const int *indices, int n)
 {
     if(!indices || n <= 0) return;
+    nlr_mode_b_sym_step_cache_invalidate();
     gpu_dirty_tracker_mark_indices(indices, n, GPU_DIRTY_FIELD_POSITION);
 }
 void gizmo_mark_type_dirty(int particle)
 {
-    if(particle >= 0) {gpu_dirty_tracker_mark_indices(&particle, 1, GPU_DIRTY_FIELD_TYPE);}
+    if(particle >= 0) {
+        nlr_mode_b_sym_step_cache_invalidate();
+        gpu_dirty_tracker_mark_indices(&particle, 1, GPU_DIRTY_FIELD_TYPE);
+    }
 }
 
 /* ---- The device leaf mirror (neighbor_list.h).  Position and type of every tree particle slot, indexed by
@@ -130,7 +135,11 @@ static unsigned long long  g_leaf_slots_moved_filled = 0;   /* its value at the 
  * crossover between the two refresh forms has not been priced on its own. */
 #define LEAF_MIRROR_WHOLE_FILL_THRESHOLD (1 << 18)
 
-void gpu_leaf_mirror_note_slots_moved(void) {g_leaf_slots_moved++;}
+void gpu_leaf_mirror_note_slots_moved(void)
+{
+    nlr_mode_b_sym_step_cache_invalidate();
+    g_leaf_slots_moved++;
+}
 
 void gpu_leaf_mirror_release(void)
 {
