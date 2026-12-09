@@ -593,6 +593,12 @@
 
 
 /* set default modules for different cosmic ray transport settings/packages */
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && !defined(COSMIC_RAY_FLUID)
+#error "CRFLUID_INJECTION_AT_SHOCKS requires COSMIC_RAY_FLUID."
+#endif
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && ((CRFLUID_INJECTION_AT_SHOCKS) != 1) && ((CRFLUID_INJECTION_AT_SHOCKS) != 2)
+#error "CRFLUID_INJECTION_AT_SHOCKS is a model selector: use 1 for the legacy pairwise model or 2 for the Böss et al. (arXiv:2610.38700) reconstructed-surface model."
+#endif
 #ifdef COSMIC_RAY_FLUID
 #if !defined(CRFLUID_SPEEDOFLIGHT_REDUCTION)
 #define CRFLUID_SPEEDOFLIGHT_REDUCTION (1.0)

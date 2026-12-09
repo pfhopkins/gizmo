@@ -195,4 +195,17 @@ void mode_b_drift_and_filter_candidates(const double pos[3],
                                         double j_reach_scale,
                                         std::vector<int>& cands);
 
+/* Batched parallel variant of mode_b_drift_and_filter_candidates() across a query batch:
+ * processes queries in bounded chunks, deduplicating undrifted local candidates per chunk
+ * (drifting them in OpenMP and marking kernel-radius dirty once per chunk), then filters
+ * every query's candidate vector in parallel in exact walk order. Below tiny-N cutoff or on
+ * allocation failure before drift, falls back to the non-allocating serial per-query helper. */
+void mode_b_drift_and_filter_candidates_batch(const double *queries_4xN,
+                                              size_t n_queries,
+                                              unsigned int type_mask,
+                                              int search_mode,
+                                              mode_b_radius_policy_t radius_policy,
+                                              double j_reach_scale,
+                                              std::vector<std::vector<int>>& per_active_cands);
+
 #endif /* MODE_B_LOCAL_WALKER_H */

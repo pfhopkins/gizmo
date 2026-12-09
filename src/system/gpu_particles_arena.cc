@@ -1133,7 +1133,7 @@ extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
 #endif
 }
 
-extern "C" void gizmo_gpu_free_device(void *ptr)
+static void gizmo_gpu_free_device_impl(void *ptr, int do_fence)
 {
     if(!ptr) {return;}
 #ifdef DEVICE_CACHE_ENABLED
@@ -1151,7 +1151,7 @@ extern "C" void gizmo_gpu_free_device(void *ptr)
         }
     }
     if(maybe_cache) {
-        Kokkos::fence("gizmo_gpu_free_device: keep the block for reuse");   /* no queue may still use it */
+        if(do_fence) {Kokkos::fence("gizmo_gpu_free_device: keep the block for reuse");}   /* no queue may still use it */
         std::lock_guard<std::mutex> guard(g_device_cache_mutex);
         auto it = g_device_cache_issued.find(ptr);
         if(it != g_device_cache_issued.end()) {
@@ -1169,15 +1169,27 @@ extern "C" void gizmo_gpu_free_device(void *ptr)
             g_device_cache_issued.erase(it);
         }
     }
+#else
+    (void) do_fence;
 #endif
     Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(ptr);
 }
 
+extern "C" void gizmo_gpu_free_device(void *ptr) {gizmo_gpu_free_device_impl(ptr, 1);}
+extern "C" void gizmo_gpu_free_device_unfenced(void *ptr) {gizmo_gpu_free_device_impl(ptr, 0);}
+extern "C" void gizmo_gpu_fence_device(void) {Kokkos::fence("gizmo_gpu_fence_device");}
+
+/* Host->device copy ordered on Kokkos::DefaultExecutionSpace (not across unrelated
+   non-default streams). Callers using separate execution-space instances must fence
+   those instances explicitly before reusing dst_device. */
 extern "C" void gizmo_gpu_copy_to_device(void *dst_device, const void *src_host, size_t nbytes)
 {
     if(nbytes == 0) {return;}
-    Kokkos::deep_copy(Kokkos::View<char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((char *) dst_device, nbytes),
+    Kokkos::DefaultExecutionSpace exec;
+    Kokkos::deep_copy(exec,
+                      Kokkos::View<char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((char *) dst_device, nbytes),
                       Kokkos::View<const char*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((const char *) src_host, nbytes));
+    exec.fence("gizmo_gpu_copy_to_device");
 }
 
 /* A large copy from PAGEABLE host memory to the device, through one small page-locked staging buffer in chunks.
@@ -1188,7 +1200,7 @@ extern "C" void gizmo_gpu_copy_to_device(void *dst_device, const void *src_host,
    allocation 5-13x on a node short of host memory, so only the staging buffer is pinned: 64 MB per rank, allocated on
    first use, kept (counted in the ledger's pinned-host family) and released by gizmo_gpu_copy_staging_release at teardown;
    if it cannot be had it is not asked for again.
-   Each chunk's copy completes before the next chunk is written into the buffer (deep_copy is blocking), so the buffer is
+   Each chunk's copy completes before the next chunk is written into the buffer (fenced on exec), so the buffer is
    never refilled under a copy still reading it. Without the staging buffer (it could not be had) the plain copy runs. */
 static void  *g_copy_staging = NULL;
 static size_t g_copy_staging_bytes = 0;
@@ -1206,6 +1218,7 @@ extern "C" void gizmo_gpu_copy_to_device_staged(void *dst_device, const void *sr
         else {g_copy_staging_refused = 1;}
     }
     if(!g_copy_staging || nbytes <= COPY_STAGING_CHUNK_BYTES) {gizmo_gpu_copy_to_device(dst_device, src_host, nbytes); return;}
+    Kokkos::DefaultExecutionSpace exec;
     for(size_t off = 0; off < nbytes; off += g_copy_staging_bytes)
     {
         const size_t n = (nbytes - off < g_copy_staging_bytes) ? nbytes - off : g_copy_staging_bytes;
@@ -1220,8 +1233,10 @@ extern "C" void gizmo_gpu_copy_to_device_staged(void *dst_device, const void *sr
             const size_t a = (size_t) q * COPY_STAGING_PIECE_BYTES, m = (n - a < COPY_STAGING_PIECE_BYTES) ? n - a : COPY_STAGING_PIECE_BYTES;
             memcpy((char *) g_copy_staging + a, (const char *) src_host + off + a, m);
         }
-        Kokkos::deep_copy(Kokkos::View<char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((char *) dst_device + off, n),
+        Kokkos::deep_copy(exec,
+                          Kokkos::View<char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((char *) dst_device + off, n),
                           Kokkos::View<const char*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((const char *) g_copy_staging, n));
+        exec.fence("gizmo_gpu_copy_to_device_staged");
     }
 }
 

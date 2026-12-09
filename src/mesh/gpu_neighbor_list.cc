@@ -319,13 +319,13 @@ static void sidx_segment_free(gpu_index_segment_t *seg)
        seg->d_shear_folds || seg->looseness) {
         Kokkos::fence();
     }
-    if(seg->d_compact_xyzh) {gizmo_gpu_free_device(seg->d_compact_xyzh);}
-    if(seg->d_pool) {gizmo_gpu_free_device(seg->d_pool);}
-    if(seg->d_bvh) {gizmo_gpu_free_device(seg->d_bvh);}
-    if(seg->d_tiles) {gizmo_gpu_free_device(seg->d_tiles);}
-    if(seg->d_slot_of) {gizmo_gpu_free_device(seg->d_slot_of);}
-    if(seg->d_level_nodes) {gizmo_gpu_free_device(seg->d_level_nodes);}
-    if(seg->d_shear_folds) {gizmo_gpu_free_device(seg->d_shear_folds);}
+    if(seg->d_compact_xyzh) {gizmo_gpu_free_device_unfenced(seg->d_compact_xyzh);}
+    if(seg->d_pool) {gizmo_gpu_free_device_unfenced(seg->d_pool);}
+    if(seg->d_bvh) {gizmo_gpu_free_device_unfenced(seg->d_bvh);}
+    if(seg->d_tiles) {gizmo_gpu_free_device_unfenced(seg->d_tiles);}
+    if(seg->d_slot_of) {gizmo_gpu_free_device_unfenced(seg->d_slot_of);}
+    if(seg->d_level_nodes) {gizmo_gpu_free_device_unfenced(seg->d_level_nodes);}
+    if(seg->d_shear_folds) {gizmo_gpu_free_device_unfenced(seg->d_shear_folds);}
     if(seg->h_level_offsets) {Kokkos::kokkos_free<Kokkos::HostSpace>(seg->h_level_offsets);}
     if(seg->looseness) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(seg->looseness);}
     if(seg == &g_step_sidx.owned) {sidx_clear_pending_motion();}

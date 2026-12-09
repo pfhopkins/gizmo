@@ -81,10 +81,23 @@ static const int GPU_DRIFT_BATCH_SIZE = 32768;
    is the whole of the argument. */
 static void drift_particles_host_(const int *idx, int n_idx, integertime time1)
 {
+    struct DriftKickTableView tables = drift_kick_table_view(DriftTable, GravKickTable,
+            DriftTable_logTimeBegin, DriftTable_logTimeMax, All.Timebase_interval, All.ComovingIntegrationOn);
+    struct EosTableView eos_tables = eos_tables_view();
+    const double dc0 = DomainCorner[0], dc1 = DomainCorner[1], dc2 = DomainCorner[2], dlen = DomainLen;
+    int any_outside = 0;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 256) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_idx))
+#pragma omp parallel for schedule(dynamic, 256) reduction(|:any_outside) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_idx))
 #endif
-    for(int k = 0; k < n_idx; k++) {drift_particle(idx[k], time1);}
+    for(int k = 0; k < n_idx; k++) {
+        const int i = idx[k];
+        drift_particle_impl(i, time1, P, CellP, &tables, &eos_tables);
+        if(position_outside_domain_extent(P[i].Pos[0], P[i].Pos[1], P[i].Pos[2], dc0, dc1, dc2, dlen)) {
+            any_outside = 1;
+        }
+    }
+    if(any_outside) {DomainExtentOutgrownLocal = 1;}
+    gpu_particles_arena_invalidate();
 }
 
 /* The status every exit below reports. A controlled stop is first-set-wins and is
@@ -153,7 +166,10 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
     }
     if(n_need <= 0) {return drift_batch_status_();}
 
-    /* Tiny-N and everything below the offload threshold stays exactly as it was. */
+    /* Tiny-N and everything below the resolved drift offload threshold run directly on host OpenMP.
+       (On non-in-place particle storage where neither GPUDriftOffloadMinCount nor
+       GPUElementOffloadMinCount is set, gpu_offload_resolve defaults GPU_OFFLOAD_DRIFT to INT_MAX
+       so host-placed storage stays on OpenMP while honoring any explicit user threshold or 0.) */
     if(!gizmo_gpu_offload_takes(GPU_OFFLOAD_DRIFT, n_need)) {
         drift_particles_host_(needs_drift.data(), n_need, time1);
         return drift_batch_status_();

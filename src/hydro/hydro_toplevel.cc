@@ -238,6 +238,9 @@ void hydro_final_operations_and_cleanup(void)
             CellP[i].DtB *= magnorm_closure;
 #endif
             CellP[i].DtInternalEnergy /= P[i].Mass;
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && defined(TWO_TEMPERATURE_PLASMA) && (TWO_TEMPERATURE_PLASMA & 4) && defined(CONDUCTION)
+            CellP[i].DtInternalEnergy_FromConduction /= P[i].Mass;
+#endif
             /* ok, now: HydroAccel = dv/dt, DtInternalEnergy = du/dt (energy per unit mass) */
 #endif // GENERAL_RELATIVITY
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
@@ -245,7 +248,12 @@ void hydro_final_operations_and_cleanup(void)
 #endif
 
             /* zero out hydrodynamic PdV work terms if the particle is at the maximum smoothing, these will be incorrect */
-            if(P[i].KernelRadius >= 0.99*All.MaxKernelRadius) {CellP[i].DtInternalEnergy = 0;}
+            if(P[i].KernelRadius >= 0.99*All.MaxKernelRadius) {
+                CellP[i].DtInternalEnergy = 0;
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && defined(TWO_TEMPERATURE_PLASMA) && (TWO_TEMPERATURE_PLASMA & 4) && defined(CONDUCTION)
+                CellP[i].DtInternalEnergy_FromConduction = 0;
+#endif
+            }
 
             // need to explicitly include adiabatic correction from the hubble-flow (for drifting) here //
             if(All.ComovingIntegrationOn) {CellP[i].DtInternalEnergy -= 3*(CellP[i].Gamma-1) * CellP[i].InternalEnergyPred * All.cf_hubble_a;}
@@ -393,7 +401,7 @@ void hydro_final_operations_and_cleanup(void)
                 CellP[i].HydroAccel += fcorr; // add correction term back into hydro acceleration terms -- need to check that don't end up with nasty terms for badly-initialized/limited scattering rates above
             }}
 #endif
-#if defined(CRFLUID_INJECTION_AT_SHOCKS)
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)
             if((CellP[i].DtCREgyNewInjectionFromShocks <= 0) || (CellP[i].DtInternalEnergy <= 0) || (P[i].Mass <= 0)) {CellP[i].DtCREgyNewInjectionFromShocks = 0;} // should never be negative, thats an error from above, or a spurious shock detection if dtinternalenergy summed is negative - don't inject here (additional useful check over kernel)
             if(CellP[i].DtCREgyNewInjectionFromShocks > 0) { // do some checks and adjust the internal energy evolution to ensure total energy conservation now
                 double dtThermal = CellP[i].DtInternalEnergy * P[i].Mass; // correct back to total energy units
@@ -410,6 +418,9 @@ void hydro_final_operations_and_cleanup(void)
             {
                 CellP[i].HydroAccel = {};
                 CellP[i].DtInternalEnergy = 0; //CellP[i].dInternalEnergy = 0;
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && defined(TWO_TEMPERATURE_PLASMA) && (TWO_TEMPERATURE_PLASMA & 4) && defined(CONDUCTION)
+                CellP[i].DtInternalEnergy_FromConduction = 0;
+#endif
                 double windspeed = sqrt(2 * All.WindEnergyFraction * All.FactorSN * All.EgySpecSN / (1 - All.FactorSN) / All.WindEfficiency) * All.Time;
                 windspeed *= fac_mu;
                 double rkern_c = pow(All.WindFreeTravelDensFac * All.PhysDensThresh / (CellP[i].Density * All.cf_a3inv), (1. / 3.));
@@ -428,6 +439,9 @@ void hydro_final_operations_and_cleanup(void)
                 CellP[i].GravWorkTerm = {};
 #endif
                 CellP[i].DtInternalEnergy = 0;//CellP[i].dInternalEnergy = 0;//manifest-indiv-timestep-debug//
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && defined(TWO_TEMPERATURE_PLASMA) && (TWO_TEMPERATURE_PLASMA & 4) && defined(CONDUCTION)
+                CellP[i].DtInternalEnergy_FromConduction = 0;
+#endif
                 CellP[i].HydroAccel = {};
 #ifdef GENERAL_RELATIVITY
                 CellP[i].DtEnergy = 0; CellP[i].DtMomentum = {}; CellP[i].DtVolume = 0;
@@ -564,7 +578,7 @@ void hydro_force_initial_operations_preloop(void)
 #endif // magnetic //
 #ifdef COSMIC_RAY_FLUID
             CellP[i].Face_DivVel_ForAdOps = 0;
-#if defined(CRFLUID_INJECTION_AT_SHOCKS)
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)
             CellP[i].DtCREgyNewInjectionFromShocks = 0;
 #endif
             for(k=0;k<N_CR_PARTICLE_BINS;k++)

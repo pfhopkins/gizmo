@@ -33,6 +33,7 @@
 #include <mpi.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <limits.h>
 #include <string.h>
 #include <math.h>
 
@@ -130,6 +131,9 @@ void gpu_force_update_release(void)
 extern "C" int gpu_force_finish_kick_apply(const int *uniq_host, const struct TopNodeKick *acc_host,
                                            int nuniq, integertime ti_now)
 {
+    /* Respect the host-only default (INT_MAX on GPU builds with host-resident AoS trees);
+     * finite user thresholds still compare unique top-level node count against 2048 below. */
+    if(All.TreeUpdateHostBelowActive == INT_MAX) {return 0;}
     if(gizmo_gpu_default_space_is_host() || nuniq < 2048 || !uniq_host || !acc_host
        || !Nodes || !Extnodes || !gpu_gravity_tree_valid()) {
         return 0;

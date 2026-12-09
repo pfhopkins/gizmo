@@ -450,11 +450,11 @@ void hydro_accumulate_neighbor(
        bhat/bhat_mag are declared unconditionally so per-pair physics functions
        can take them as plain arguments without #ifdef MAGNETIC in the signature.
        On transport sub-steps, v_hll is unused and bhat is only read when
-       CRFLUID_EVOLVE_SCATTERINGWAVES or CRFLUID_INJECTION_AT_SHOCKS is active. */
+       CRFLUID_EVOLVE_SCATTERINGWAVES or shock injection model 1 is active. */
     Vec3<double> bhat = {};
     double bhat_mag = 0;
 #ifdef MAGNETIC
-#if defined(CRFLUID_EVOLVE_SCATTERINGWAVES) || defined(CRFLUID_INJECTION_AT_SHOCKS)
+#if defined(CRFLUID_EVOLVE_SCATTERINGWAVES) || (defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1))
     {
         bhat = 0.5 * (local.BPred + BPred_j) * All.cf_a2inv;
         bhat_mag = bhat.norm_sq();

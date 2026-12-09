@@ -1152,7 +1152,7 @@ KOKKOS_INLINE_FUNCTION double CR_calculate_adiabatic_gasCR_exchange_term(int i, 
 
 /* utility routine which handles the numerically-necessary parts of the CR 'injection' for you; here 'injection_velocity' should be in physical (not comoving) units */
 /* mode: -1 = instantaneous injection (evolved and predicted copies together); 0 = kick (evolved copies and CR number); 1 = drift (predicted copies only) */
-KOKKOS_INLINE_FUNCTION void inject_cosmic_rays(double CR_energy_to_inject, double injection_velocity, int source_type, int target, double *dir, struct particle_data *pp, struct gas_cell_data *cell, int mode)
+KOKKOS_INLINE_FUNCTION void inject_cosmic_rays(double CR_energy_to_inject, double injection_velocity, int source_type, int target, double *dir, struct particle_data *pp, struct gas_cell_data *cell, int mode, bool inject_net_flux)
 {
     if(CR_energy_to_inject <= 0) {return;}
     double f_injected[N_CR_PARTICLE_BINS]; f_injected[0]=1; int k_CRegy;
@@ -1182,6 +1182,7 @@ KOKKOS_INLINE_FUNCTION void inject_cosmic_rays(double CR_energy_to_inject, doubl
         if(mode != 1) {cr_atomic_add(&cell[target].CosmicRayEnergy[k_CRegy], dEcr);} // update injected CR energy. needs to be done thread-safely, but since the above routines dont depend on this, it should be safe to do here.
         if(mode != 0) {cr_atomic_add(&cell[target].CosmicRayEnergyPred[k_CRegy], dEcr);} // update injected CR energy. needs to be done thread-safely, but since the above routines dont depend on this, it should be safe to do here.
         double dir_mag=0, flux_mag=dEcr * CRFLUID_REDUCED_C_CODE(k_CRegy); Vec3<double> dir_to_use={}; int k;
+        if(!inject_net_flux) {continue;} /* shock acceleration injects an isotropic population in the local shock frame */
 #ifdef MAGNETIC
         Vec3<double> Bdir=cell[target].BPred;
         double B_dot_dir=0; for(k=0;k<3;k++) {B_dot_dir+=dir[k]*Bdir[k];} // the 'default' direction is projected onto B
@@ -1206,14 +1207,26 @@ KOKKOS_INLINE_FUNCTION void inject_cosmic_rays(double CR_energy_to_inject, doubl
    thermal energy, so each kick adds rate*dt to the evolved CRs and each drift to the predicted ones, like the other rates (the hydro solve resets it). */
 KOKKOS_INLINE_FUNCTION void cosmic_ray_inject_from_resolved_shocks(int i, double dt_entr, int mode, struct particle_data *pp, struct gas_cell_data *cell)
 {
-#if defined(CRFLUID_INJECTION_AT_SHOCKS)
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)
     if(cell[i].DtCREgyNewInjectionFromShocks > 0)
     {
         Vec3<double> dir = -cell[i].Gradients.Pressure; /* initial flux direction down pressure gradient */
-        inject_cosmic_rays(cell[i].DtCREgyNewInjectionFromShocks * dt_entr, 1000./UNIT_VEL_IN_KMS, 2, i, &dir[0], pp, cell, mode);
+        inject_cosmic_rays(cell[i].DtCREgyNewInjectionFromShocks * dt_entr, 1000./UNIT_VEL_IN_KMS, 2, i, &dir[0], pp, cell, mode, true);
     }
 #endif
 }
+
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
+/* The calling thermal operator has already paid this physical energy.
+   Use the existing per-bin injection RSOL factors for the stored increments. */
+KOKKOS_INLINE_FUNCTION void cr_shock_deposit_paid_energy(int i, double energy, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    auto &crossing = cell[i].CRShock;
+    inject_cosmic_rays(energy, crossing.speed, 2, i, nullptr, pp, cell, -1, false);
+    crossing.remaining = DMAX(0., crossing.remaining - energy);
+    crossing.accepted_expiry = DMAX(crossing.accepted_expiry, crossing.expiry);
+}
+#endif
 
 /* routine to do the drift/kick operations for CRs: mode=0 is kick, mode=1 is drift */
 #if !defined(CRFLUID_EVOLVE_SCATTERINGWAVES)
@@ -1386,7 +1399,7 @@ KOKKOS_INLINE_FUNCTION double CosmicRay_Update_DriftKick(int i, double dt_entr, 
 #endif
         if((pp[i].ID != All.SpawnedWindCellID) || (vmag < ((double)(SINK_CR_INJECTION_AT_TERMINATION))*v_outflow_fast_forinjection)) {
             Vec3<double> dir = -cell[i].Gradients.Pressure; /* initial flux direction down pressure gradient */
-            inject_cosmic_rays(cell[i].Sink_CR_Energy_Available_For_Injection, v_outflow_fast_forinjection, 5, i, &dir[0], pp, cell, -1); /* inject the energy */
+            inject_cosmic_rays(cell[i].Sink_CR_Energy_Available_For_Injection, v_outflow_fast_forinjection, 5, i, &dir[0], pp, cell, -1, true); /* inject the energy */
             cell[i].Sink_CR_Energy_Available_For_Injection = 0;  // reset its value to nil, now that it has been injected
         }
     }

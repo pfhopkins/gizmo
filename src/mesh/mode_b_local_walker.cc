@@ -21,6 +21,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
@@ -481,20 +484,167 @@ void mode_b_drift_and_filter_candidates(const double pos[3],
     if(cands.empty()) return;
     const int num_local = ghost_get_num_local();
     const integertime time1 = All.Ti_Current;
-    std::vector<int> drifted;
+    /* Fixed stack buffer avoids heap allocation after mutating P[j], so this helper is
+     * guaranteed noexcept on the OOM fallback path from mode_b_drift_and_filter_candidates_batch. */
+    int drifted_buf[256];
+    int n_drifted = 0;
     for(size_t k = 0; k < cands.size(); k++) {
         const int j = cands[k];
         /* drift_particle returns at once for a particle already current, so a j that several
          * queries reached is drifted once. */
-        if(j >= 0 && j < num_local && P[j].Ti_current != time1) {drift_particle(j, time1); drifted.push_back(j);}
+        if(j >= 0 && j < num_local && P[j].Ti_current != time1) {
+            drift_particle(j, time1);
+            drifted_buf[n_drifted++] = j;
+            if(n_drifted == 256) {
+                gizmo_mark_kernel_radius_dirty_indices(drifted_buf, n_drifted);
+                n_drifted = 0;
+            }
+        }
     }
     /* drift_particle moves the KernelRadius of the particles it advanced, so the spatial index
      * must refresh those rows; a particle already current kept its own. */
-    gizmo_mark_kernel_radius_dirty_indices(drifted.data(), (int)drifted.size());
+    if(n_drifted > 0) {gizmo_mark_kernel_radius_dirty_indices(drifted_buf, n_drifted);}
     size_t n_kept = 0;
     for(size_t k = 0; k < cands.size(); k++) {
         const int j = cands[k];
         if(particle_passes(j, pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale)) {cands[n_kept++] = j;}
     }
     cands.resize(n_kept);
+}
+
+void mode_b_drift_and_filter_candidates_batch(const double *queries_4xN,
+                                              size_t n_queries,
+                                              unsigned int type_mask,
+                                              int search_mode,
+                                              mode_b_radius_policy_t radius_policy,
+                                              double j_reach_scale,
+                                              std::vector<std::vector<int>>& per_active_cands)
+{
+    if(n_queries == 0) {return;}
+    if(n_queries < 64) {
+        for(size_t aa = 0; aa < n_queries; aa++) {
+            std::vector<int>& v = per_active_cands[aa];
+            if(v.empty()) {continue;}
+            mode_b_drift_and_filter_candidates(&queries_4xN[4 * aa], queries_4xN[4 * aa + 3], type_mask,
+                                               search_mode, radius_policy, j_reach_scale, v);
+        }
+        return;
+    }
+
+    const int num_local = ghost_get_num_local();
+    const integertime time1 = All.Ti_Current;
+    /* Process in bounded query chunks so transient per-thread undrifted-candidate buffers stay
+     * bounded even on dense overlapping queries; catch std::bad_alloc inside the OpenMP region
+     * and fall back cleanly to the serial per-query helper before any drift in the failed chunk. */
+    static constexpr size_t MODE_B_BATCH_CHUNK_QUERIES = 2048;
+
+    for(size_t chunk_beg = 0; chunk_beg < n_queries; chunk_beg += MODE_B_BATCH_CHUNK_QUERIES) {
+        const size_t chunk_end = (chunk_beg + MODE_B_BATCH_CHUNK_QUERIES < n_queries)
+                                 ? (chunk_beg + MODE_B_BATCH_CHUNK_QUERIES) : n_queries;
+        const size_t chunk_n = chunk_end - chunk_beg;
+        bool chunk_oom = false;
+        std::vector<int> uniq_drift;
+        try {
+#ifdef _OPENMP
+            const int collect_omp = gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, (long long) chunk_n);
+            if(collect_omp) {
+                const int max_t = omp_get_max_threads();
+                std::vector<std::vector<int>> thr_drift((size_t) max_t);
+                int oom_flag = 0;
+                #pragma omp parallel num_threads(max_t)
+                {
+                    const int tid = omp_get_thread_num();
+                    std::vector<int>& loc = thr_drift[(size_t) tid];
+                    #pragma omp for schedule(dynamic, 32)
+                    for(size_t aa = chunk_beg; aa < chunk_end; aa++) {
+                        if(__atomic_load_n(&oom_flag, __ATOMIC_RELAXED)) {continue;}
+                        const std::vector<int>& v = per_active_cands[aa];
+                        try {
+                            for(size_t k = 0; k < v.size(); k++) {
+                                const int j = v[k];
+                                if(j >= 0 && j < num_local && P[j].Ti_current != time1) {loc.push_back(j);}
+                            }
+                        } catch(const std::bad_alloc &) {
+                            __atomic_store_n(&oom_flag, 1, __ATOMIC_RELAXED);
+                        }
+                    }
+                }
+                if(oom_flag) {
+                    chunk_oom = true;
+                } else {
+                    size_t tot = 0;
+                    for(int t = 0; t < max_t; t++) {
+                        std::vector<int>& loc = thr_drift[(size_t) t];
+                        if(loc.size() > 1) {
+                            std::sort(loc.begin(), loc.end());
+                            loc.erase(std::unique(loc.begin(), loc.end()), loc.end());
+                        }
+                        tot += loc.size();
+                    }
+                    uniq_drift.reserve(tot);
+                    for(int t = 0; t < max_t; t++) {
+                        uniq_drift.insert(uniq_drift.end(), thr_drift[(size_t) t].begin(), thr_drift[(size_t) t].end());
+                        std::vector<int>().swap(thr_drift[(size_t) t]);
+                    }
+                }
+            } else
+#endif
+            {
+                for(size_t aa = chunk_beg; aa < chunk_end; aa++) {
+                    const std::vector<int>& v = per_active_cands[aa];
+                    for(size_t k = 0; k < v.size(); k++) {
+                        const int j = v[k];
+                        if(j >= 0 && j < num_local && P[j].Ti_current != time1) {uniq_drift.push_back(j);}
+                    }
+                }
+            }
+        } catch(const std::bad_alloc &) {
+            chunk_oom = true;
+        }
+
+        if(chunk_oom) {
+            std::vector<int>().swap(uniq_drift);
+            for(size_t aa = chunk_beg; aa < chunk_end; aa++) {
+                std::vector<int>& v = per_active_cands[aa];
+                if(v.empty()) {continue;}
+                mode_b_drift_and_filter_candidates(&queries_4xN[4 * aa], queries_4xN[4 * aa + 3], type_mask,
+                                                   search_mode, radius_policy, j_reach_scale, v);
+            }
+            continue;
+        }
+
+        /* Phase 2: deduplicate and drift unique local candidates in parallel OpenMP, then mark
+         * kernel-radius dirty once. Preserves the Mode B corridor invariant (no global drift, no
+         * arena acquire, no Kokkos fence). */
+        if(!uniq_drift.empty()) {
+            std::sort(uniq_drift.begin(), uniq_drift.end());
+            uniq_drift.erase(std::unique(uniq_drift.begin(), uniq_drift.end()), uniq_drift.end());
+            const size_t n_drift = uniq_drift.size();
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(dynamic, 128) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_drift))
+#endif
+            for(size_t k = 0; k < n_drift; k++) {
+                drift_particle(uniq_drift[k], time1);
+            }
+            gizmo_mark_kernel_radius_dirty_indices(uniq_drift.data(), (int) n_drift);
+        }
+
+        /* Phase 3: filter every query's candidate vector in parallel in exact walk order (P[] is now
+         * strictly read-only at time1). */
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(dynamic, 32) if(gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, (long long) chunk_n))
+#endif
+        for(size_t aa = chunk_beg; aa < chunk_end; aa++) {
+            std::vector<int>& v = per_active_cands[aa];
+            if(v.empty()) {continue;}
+            const double *pos = &queries_4xN[4 * aa];
+            const double h_q  = queries_4xN[4 * aa + 3];
+            size_t n_kept = 0;
+            for(size_t k = 0; k < v.size(); k++) {
+                const int j = v[k];
+                if(particle_passes(j, pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale)) {v[n_kept++] = j;}
+            }
+            v.resize(n_kept);
+        }
+    }
 }
