@@ -1356,33 +1356,50 @@ void force_update_hmax(void)
                                  rec_all, counts, offset_list,
                                  sizeof(struct DomainHmaxPacked), MPI_COMM_WORLD);
 
-      for(i = 0; i < totDomainNumChanged; i++)
+      /* Two-phase OpenMP remote top-tree climb (mirrors force_update_hmax_local_host):
+       * Phase 1 brings every ancestor along changed topleaf chains to All.Ti_Current
+       * via tree_node_bring_current_locked; Phase 2 propagates hmax/divVmax/per-type
+       * bands upward via atomic_max_double + gpu_node_dirty_claim. */
+#ifdef _OPENMP
+      const int rem_thr = (totDomainNumChanged >= 256) ? 1 : 0;
+#pragma omp parallel for schedule(dynamic, 64) if(rem_thr)
+#endif
+      for(int idx = 0; idx < totDomainNumChanged; idx++)
         {
-          no = rec_all[i].node;
-          if(rec_all[i].reach_map_stale) {source_reach_map_mark_stale(topleaf_map.topleaf_of(no, All.TreeNodeIndexBase));}
-          if(Nodes[no].u.d.bitflags & (1 << BITFLAG_DEPENDS_ON_LOCAL_ELEMENT)) {no = Nodes[no].u.d.father;} /* to avoid that the hmax is updated twice */
-
-          while(no >= 0)
+          int pno = rec_all[idx].node;
+          if(rec_all[idx].reach_map_stale) {source_reach_map_mark_stale(topleaf_map.topleaf_of(pno, All.TreeNodeIndexBase));}
+          if(Nodes[pno].u.d.bitflags & (1 << BITFLAG_DEPENDS_ON_LOCAL_ELEMENT)) {pno = Nodes[pno].u.d.father;}
+          while(pno >= 0)
             {
-              force_drift_node(no, All.Ti_Current);
+              if(tree_node_ti_current_acquire(pno) == All.Ti_Current) {break;}
+              tree_node_bring_current_locked(pno, All.Ti_Current);
+              pno = Nodes[pno].u.d.father;
+            }
+        }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 64) if(rem_thr)
+#endif
+      for(int idx = 0; idx < totDomainNumChanged; idx++)
+        {
+          int pno = rec_all[idx].node;
+          if(Nodes[pno].u.d.bitflags & (1 << BITFLAG_DEPENDS_ON_LOCAL_ELEMENT)) {pno = Nodes[pno].u.d.father;} /* to avoid that the hmax is updated twice */
 
+          while(pno >= 0)
+            {
               /* Grow scalar hmax/divVmax + every per-type band; keep walking ancestors
                * while ANY of the 8 fields grew (a remote update that only grows one
                * per-type band must still propagate up the tree, just like scalar hmax). */
               int any_grew = 0;
-              if(rec_all[i].hmax > Extnodes[no].hmax)
-                {Extnodes[no].hmax = rec_all[i].hmax; any_grew = 1;}
-              if(rec_all[i].divVmax > Extnodes[no].divVmax)
-                {Extnodes[no].divVmax = rec_all[i].divVmax; any_grew = 1;}
+              if(atomic_max_double(&Extnodes[pno].hmax, rec_all[idx].hmax))       {any_grew = 1;}
+              if(atomic_max_double(&Extnodes[pno].divVmax, rec_all[idx].divVmax)) {any_grew = 1;}
               for(int t = 0; t < 6; t++)
                 {
-                  MyFloat v = rec_all[i].hmax_per_type[t];
-                  if(v > Extnodes[no].hmax_per_type[t]) {Extnodes[no].hmax_per_type[t] = v; any_grew = 1;}
+                  if(atomic_max_double(&Extnodes[pno].hmax_per_type[t], rec_all[idx].hmax_per_type[t])) {any_grew = 1;}
                 }
               if(!any_grew) {break;}
-              gpu_node_dirty_claim(no);   /* its mirror is repaired like a drifted node's, also when it was already current */
+              gpu_node_dirty_claim(pno);   /* its mirror is repaired like a drifted node's, also when it was already current */
 
-              no = Nodes[no].u.d.father;
+              pno = Nodes[pno].u.d.father;
             }
         }
 

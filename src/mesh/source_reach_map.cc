@@ -327,6 +327,9 @@ void build_now(int usable)
         __atomic_store_n(&g_stale_count, 0, __ATOMIC_RELAXED);
         g_covered.assign(All.TreeParticleSlots > 0 ? All.TreeParticleSlots : 0, -1.0f);
         g_own.clear();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(NTopleaves >= 4096)
+#endif
         for(int t = 0; t < NTopleaves; t++) {
             const int no = DomainNodeIndex[t];
             /* top-leaf moment exchange syncs vmax/divVmax at build/refresh, force_update_hmax
@@ -342,7 +345,10 @@ void build_now(int usable)
             const double max_widen  = SOURCE_REACH_MAX_WIDEN_LEAF_MULT * (double) Nodes[no].len;
             g_widen_allowed[t]  = float_at_or_below(DMIN(raw_widen, max_widen));
             g_growth_allowed[t] = float_at_or_below(DMIN(raw_growth, SOURCE_REACH_MAX_GROWTH_ALLOWANCE));
+        }
+        for(int t = 0; t < NTopleaves; t++) {
             if(DomainTask[t] == ThisTask) {
+                const int no = DomainNodeIndex[t];
                 OwnLeaf own; own.leaf = t; own.half_len = float_at_or_below(0.5 * (double) Nodes[no].len);
                 own.recv_first = own.recv_end = 0;
                 g_own.push_back(own);
@@ -438,27 +444,74 @@ void build_now(int usable)
                 std::vector<int> leaf_slot((size_t) NTopleaves, -1);
                 for(int s = 0; s < n_own; s++) {leaf_slot[g_own[s].leaf] = s;}
                 std::vector<long long> bcnt((size_t) n_own, 0);
-                for(size_t i = 0; i < n_recv; i++) {
-                    const int ul = g_recv[i].u_leaf;
-                    if(ul >= 0 && ul < NTopleaves) {
-                        const int s = leaf_slot[ul];
-                        if(s >= 0) {bcnt[s]++;}
-                    }
-                }
-                std::vector<long long> bcur((size_t) n_own, 0);
                 long long acc = 0;
-                for(int s = 0; s < n_own; s++) {
-                    g_own[s].recv_first = acc;
-                    bcur[s] = acc;
-                    acc += bcnt[s];
-                    g_own[s].recv_end = acc;
-                }
-                std::vector<SourceReachEntry> sorted_recv((size_t) acc);
-                for(size_t i = 0; i < n_recv; i++) {
-                    const int ul = g_recv[i].u_leaf;
-                    if(ul >= 0 && ul < NTopleaves) {
-                        const int s = leaf_slot[ul];
-                        if(s >= 0) {sorted_recv[(size_t) (bcur[s]++)] = g_recv[i];}
+                std::vector<SourceReachEntry> sorted_recv;
+#ifdef _OPENMP
+                const int nthr_b = omp_get_max_threads();
+                if(n_recv >= 16384 && nthr_b > 1 && (size_t) nthr_b * (size_t) n_own <= (1ULL << 20)) {
+                    std::vector<long long> thr_cnt((size_t) nthr_b * (size_t) n_own, 0);
+#pragma omp parallel num_threads(nthr_b)
+                    {
+                        const int tid = omp_get_thread_num();
+                        const size_t i0 = (n_recv * (size_t) tid) / (size_t) nthr_b;
+                        const size_t i1 = (n_recv * (size_t) (tid + 1)) / (size_t) nthr_b;
+                        long long *lc = &thr_cnt[(size_t) tid * (size_t) n_own];
+                        for(size_t i = i0; i < i1; i++) {
+                            const int ul = g_recv[i].u_leaf;
+                            if(ul >= 0 && ul < NTopleaves) {
+                                const int s = leaf_slot[ul];
+                                if(s >= 0) {lc[s]++;}
+                            }
+                        }
+                    }
+                    std::vector<long long> thr_cur((size_t) nthr_b * (size_t) n_own, 0);
+                    for(int s = 0; s < n_own; s++) {
+                        g_own[s].recv_first = acc;
+                        for(int tid = 0; tid < nthr_b; tid++) {
+                            thr_cur[(size_t) tid * (size_t) n_own + (size_t) s] = acc;
+                            acc += thr_cnt[(size_t) tid * (size_t) n_own + (size_t) s];
+                        }
+                        g_own[s].recv_end = acc;
+                    }
+                    sorted_recv.resize((size_t) acc);
+#pragma omp parallel num_threads(nthr_b)
+                    {
+                        const int tid = omp_get_thread_num();
+                        const size_t i0 = (n_recv * (size_t) tid) / (size_t) nthr_b;
+                        const size_t i1 = (n_recv * (size_t) (tid + 1)) / (size_t) nthr_b;
+                        long long *lc = &thr_cur[(size_t) tid * (size_t) n_own];
+                        for(size_t i = i0; i < i1; i++) {
+                            const int ul = g_recv[i].u_leaf;
+                            if(ul >= 0 && ul < NTopleaves) {
+                                const int s = leaf_slot[ul];
+                                if(s >= 0) {sorted_recv[(size_t) (lc[s]++)] = g_recv[i];}
+                            }
+                        }
+                    }
+                } else
+#endif
+                {
+                    for(size_t i = 0; i < n_recv; i++) {
+                        const int ul = g_recv[i].u_leaf;
+                        if(ul >= 0 && ul < NTopleaves) {
+                            const int s = leaf_slot[ul];
+                            if(s >= 0) {bcnt[s]++;}
+                        }
+                    }
+                    std::vector<long long> bcur((size_t) n_own, 0);
+                    for(int s = 0; s < n_own; s++) {
+                        g_own[s].recv_first = acc;
+                        bcur[s] = acc;
+                        acc += bcnt[s];
+                        g_own[s].recv_end = acc;
+                    }
+                    sorted_recv.resize((size_t) acc);
+                    for(size_t i = 0; i < n_recv; i++) {
+                        const int ul = g_recv[i].u_leaf;
+                        if(ul >= 0 && ul < NTopleaves) {
+                            const int s = leaf_slot[ul];
+                            if(s >= 0) {sorted_recv[(size_t) (bcur[s]++)] = g_recv[i];}
+                        }
                     }
                 }
                 g_recv.swap(sorted_recv);

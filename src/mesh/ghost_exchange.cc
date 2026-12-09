@@ -917,73 +917,79 @@ static void gx_pack_and_forward_particle_exchange(const int *send_home_idx,
     size_t staging_bytes = 0;
     int short_local = 0, short_any = 0;
     if(!(agreed_one_round && rec != NULL)) {
-    /* How many slots per peer a round may carry. Sized from the room this rank has
-       now, shared out over the peers a round touches, and reduced to what the
-       tightest rank can manage so every rank cuts its runs at the same place. At
-       least one slot per peer: a round that cannot be afforded is reported below
-       rather than skipped, or the transport would never finish.
+    /* Fast-path exact 1-round check using each rank's actual sparse neighbor counts
+       (send_count/recv_count), rather than assuming every rank talks to all NTask peers
+       simultaneously.  Only when at least one rank cannot fit 1 round with headroom do
+       we fall back to the multi-round per-peer slice calculation (sized by actual active
+       peer count, not NTask).  This drops sparse exchanges on large NTask from O(NTask)
+       rounds to 1 round and saves an extra MPI_Allreduce on the common 1-round path. */
+    long long longest_run = 0, carried_send = 0, carried_recv = 0;
+    int active_send_peers = 0, active_recv_peers = 0;
+    for(int t = 0; t < NTask; t++) {
+        if(send_count[t] > longest_run) {longest_run = send_count[t];}
+        if(recv_count[t] > longest_run) {longest_run = recv_count[t];}
+        if(send_count[t] > 0) {carried_send += send_count[t]; active_send_peers++;}
+        if(recv_count[t] > 0) {carried_recv += recv_count[t]; active_recv_peers++;}
+    }
+    auto compute_staging_bytes = [&](long long s_slots_raw, long long r_slots_raw) -> size_t {
+        const size_t s_slots = (size_t) (s_slots_raw > 0 ? s_slots_raw : 1);
+        size_t bytes = rec ? gizmo_mymalloc_rounded_size(s_slots * rec->bytes)
+                           : gizmo_mymalloc_rounded_size(s_slots * sizeof(struct particle_data))
+                             + gizmo_mymalloc_rounded_size(s_slots * sizeof(struct gas_cell_data));
+        /* the per-peer count and offset arrays (four, five when staged) are taken before the round's buffers */
+        bytes += (size_t) (4 + (recv_staged ? 1 : 0)) * gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(int));
+        if(recv_staged) {
+            const size_t r_slots = (size_t) (r_slots_raw > 0 ? r_slots_raw : 1);
+            if(rec) {bytes += gizmo_mymalloc_rounded_size(r_slots * rec->bytes);}
+            else {bytes += gizmo_mymalloc_rounded_size(r_slots * sizeof(struct particle_data));}
+            if(recv_cellp) {bytes += gizmo_mymalloc_rounded_size(r_slots * sizeof(struct gas_cell_data));}
+        }
+        return bytes;
+    };
 
-       Half the free room, not all of it (a quarter when the round is also received
-       into staging): the staging buffers are taken while
-       the callers still hold their own working arrays, and a round sized to the
-       last free byte would be refused by the check below and turn a run that fits
-       into a stop. */
-    slots_per_peer = 1;
-    {
-        const size_t per_peer = slot_bytes * (size_t) ((NTask > 0) ? NTask : 1);
+    const size_t one_round_bytes = compute_staging_bytes(carried_send, carried_recv);
+    /* Require 50% headroom against FreeBytes so callers still holding working arrays never
+       exhaust the pool on a 1-round attempt; tight ranks fall back cleanly to multi-round. */
+    const long long one_round_tight = (gizmo_alloc_fits_this_rank(one_round_bytes, staging_blocks)
+                                       && (long long) one_round_bytes <= (long long) FreeBytes / 2) ? 0 : 1;
+    long long probe_mine[4] = {longest_run, carried_send * (long long) slot_bytes, one_round_tight, -((long long) FreeBytes)};
+    long long probe_most[4] = {0, 0, 0, 0};
+    MPI_Allreduce(probe_mine, probe_most, 4, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+    if(probe_most[0] == 0) {return;}   /* nothing to send or receive on any rank */
+    heaviest_rank_bytes = probe_most[1];
+    tightest_free       = -probe_most[3];
+
+    if(probe_most[2] == 0) {
+        /* Every rank fits the entire exchange in a single round with headroom. */
+        slots_per_peer = INT_MAX;
+        rounds         = 1;
+        staging_bytes  = one_round_bytes;
+        short_local    = 0;
+        short_any      = 0;
+    } else {
+        /* Multi-round fallback: budget slots_per_peer against actual active peers (not NTask),
+           then verify the resulting first round fits on every rank. */
+        const int active_peers = (active_send_peers > active_recv_peers) ? active_send_peers : active_recv_peers;
+        const size_t per_peer = slot_bytes * (size_t) ((active_peers > 0) ? active_peers : 1);
         long long affordable = (per_peer > 0) ? (long long) (((size_t) FreeBytes / (recv_staged ? 4 : 2)) / per_peer) : 1;
         if(affordable < 1) {affordable = 1;}
         if(affordable > INT_MAX) {affordable = INT_MAX;}
-        /* The room left on the tightest rank rides along with the agreement, so
-           reporting it costs no collective of its own. */
-        long long want[2] = {affordable, (long long) FreeBytes}, least[2] = {1, 0};
-        MPI_Allreduce(want, least, 2, MPI_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
-        slots_per_peer = (least[0] > 0) ? (int) least[0] : 1;
-        tightest_free  = least[1];
-    }
+        long long least_affordable = 1;
+        MPI_Allreduce(&affordable, &least_affordable, 1, MPI_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
+        slots_per_peer = (least_affordable > 0) ? (int) least_affordable : 1;
 
-    /* How many rounds cover the longest run anywhere. A rank with nothing to send
-       still has to enter every round its peers send in, so the longest run in either
-       direction on any rank sets the count for all of them.
-
-       The first round is the largest -- every peer contributes a full slice, and a
-       later round's slice can only be shorter -- and each round gives its buffers
-       back before the next takes any, so asking once whether the first round fits
-       answers the question for all of them. */
-    {
-        long long longest_run = 0, carried = 0, first_round = 0, first_recv_round = 0;
+        long long first_round = 0, first_recv_round = 0;
         for(int t = 0; t < NTask; t++) {
-            if(send_count[t] > longest_run) {longest_run = send_count[t];}
-            if(recv_count[t] > longest_run) {longest_run = recv_count[t];}
-            carried += send_count[t];
             first_round += (send_count[t] < slots_per_peer) ? send_count[t] : slots_per_peer;
             first_recv_round += (recv_count[t] < slots_per_peer) ? recv_count[t] : slots_per_peer;
         }
-        const size_t first_slots = (size_t) (first_round > 0 ? first_round : 1);
-        staging_bytes = rec ? gizmo_mymalloc_rounded_size(first_slots * rec->bytes)
-                            : gizmo_mymalloc_rounded_size(first_slots * sizeof(struct particle_data))
-                              + gizmo_mymalloc_rounded_size(first_slots * sizeof(struct gas_cell_data));
-        /* the per-peer count and offset arrays (four, five when staged) are taken before the round's buffers */
-        staging_bytes += (size_t) (4 + (recv_staged ? 1 : 0)) * gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(int));
-        if(recv_staged) {
-            const size_t first_recv_slots = (size_t) (first_recv_round > 0 ? first_recv_round : 1);
-            if(rec) {staging_bytes += gizmo_mymalloc_rounded_size(first_recv_slots * rec->bytes);}
-            else {staging_bytes += gizmo_mymalloc_rounded_size(first_recv_slots * sizeof(struct particle_data));}
-            if(recv_cellp) {staging_bytes += gizmo_mymalloc_rounded_size(first_recv_slots * sizeof(struct gas_cell_data));}
-        }
+        staging_bytes = compute_staging_bytes(first_round, first_recv_round);
         short_local = gizmo_alloc_fits_this_rank(staging_bytes, staging_blocks) ? 0 : 1;
-        /* What this rank puts on the wire, and whether it can afford a round, travel
-           with the same agreement: the figure worth reporting belongs to whichever
-           rank carries most, and that is not reliably rank 0. One rank short stops
-           them all, together, before a byte is taken. */
-        long long mine[3] = {longest_run, carried * (long long) slot_bytes, short_local};
-        long long most[3] = {0, 0, 0};
-        MPI_Allreduce(mine, most, 3, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
-        if(most[0] == 0 && !short_any) {return;}   /* nothing to send or receive on any rank */
-        rounds = (int) ((most[0] + slots_per_peer - 1) / slots_per_peer);
+        int short_max = 0;
+        MPI_Allreduce(&short_local, &short_max, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        short_any = (short_max != 0);
+        rounds = (int) ((probe_most[0] + slots_per_peer - 1) / slots_per_peer);
         if(rounds < 1) {rounds = 1;}
-        heaviest_rank_bytes = most[1];
-        short_any = (most[2] != 0);
     }
 
     if(short_any)

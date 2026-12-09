@@ -1053,15 +1053,13 @@ int force_treebuild_single(int npart, struct unbind_data *mp)
         int topnode_end = numnodes;
         numnodes = new_numnodes;
 
-        /* Writeback GPU-built suns / center / len to AoS for the FULL range
-         * (0..numnodes), not just the new BFS nodes (topnode_end..numnodes).
-         * The topleaf nodes (0..topnode_end) have their soa->suns_backup entries
-         * updated by BFS to hold the local-particle subtree root indices.
-         * Without flushing these back to AoS, force_update_node_recursive reads
-         * the stale (uninitialized) topleaf suns, never reaches local particles,
-         * and Father[i] is never set -- causing an infinite loop in
-         * setup_smoothinglengths which walks Nodes[Father[i]].u.d.father. */
-        if(gpu_topology_writeback_to_aos(0, numnodes) != 0)
+        /* Writeback GPU-built center/len for the newly emitted BFS nodes
+         * [topnode_end..numnodes) to AoS Nodes_base (topnodes [0..topnode_end)
+         * already carry exact center/len from force_create_empty_nodes, and
+         * u.suns is unused now that force_update_node_recursive is retired).
+         * Must run before gpu_moment_refresh, whose mr_writeback_node_ reads
+         * Nodes_base[k].len. */
+        if(gpu_topology_writeback_to_aos(topnode_end, numnodes) != 0)
         {
             printf("force_treebuild_single: rank %d could not write the built topology back to the node array.\n"
                    "That is not a shortage of tree nodes, so the build is not retried larger.\n", ThisTask);
