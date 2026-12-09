@@ -4627,29 +4627,43 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
                 gizmo_request_controlled_stop(7718, "transport_substep_kick_hbm_flush: host fallback alloc failed; cannot write back device state",
                                               __FILE__, __LINE__, __FUNCTION__);
             } else {
-                if(dst_pinned) {
-                    Kokkos::View<struct transport_substep_kick_dyn *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v(dst_dyn, (size_t)n_rows);
-                    Kokkos::View<const struct transport_substep_kick_dyn *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v(g_kick_dev_dyn, (size_t)n_rows);
-                    Kokkos::DefaultExecutionSpace exec;
-                    Kokkos::deep_copy(exec, h_v, d_v);
-                    if(g_kick_dev_warn_flags) {
-                        Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hw_v(warn_h, 2);
-                        Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dw_v(g_kick_dev_warn_flags, 2);
-                        Kokkos::deep_copy(exec, hw_v, dw_v);
+                int fb_d2h_err = 0;
+                Kokkos::DefaultExecutionSpace exec;
+                try {
+                    if(dst_pinned) {
+                        Kokkos::View<struct transport_substep_kick_dyn *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v(dst_dyn, (size_t)n_rows);
+                        Kokkos::View<const struct transport_substep_kick_dyn *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v(g_kick_dev_dyn, (size_t)n_rows);
+                        Kokkos::deep_copy(exec, h_v, d_v);
+                        if(g_kick_dev_warn_flags) {
+                            Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hw_v(warn_h, 2);
+                            Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dw_v(g_kick_dev_warn_flags, 2);
+                            Kokkos::deep_copy(exec, hw_v, dw_v);
+                        }
+                    } else {
+                        gizmo_gpu_copy_to_host(dst_dyn, g_kick_dev_dyn, (size_t)n_rows * dyn_sz);
+                        if(g_kick_dev_warn_flags) {
+                            gizmo_gpu_copy_to_host(warn_h, g_kick_dev_warn_flags, 2 * sizeof(int));
+                        }
                     }
-                    exec.fence("transport_substep_kick_hbm_flush");
-                } else {
-                    gizmo_gpu_copy_to_host(dst_dyn, g_kick_dev_dyn, (size_t)n_rows * dyn_sz);
-                    if(g_kick_dev_warn_flags) {
-                        gizmo_gpu_copy_to_host(warn_h, g_kick_dev_warn_flags, 2 * sizeof(int));
-                    }
+                } catch(const std::exception &) {
+                    fb_d2h_err = 1;
+                }
+                try { exec.fence("transport_substep_kick_hbm_flush"); }
+                catch(const std::exception &e) {
+                    char fmsg[256];
+                    snprintf(fmsg, sizeof(fmsg), "transport_substep_kick_hbm_flush: fallback D2H fence failed: %s", e.what());
+                    gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
                 }
                 did_fence = 1;
                 g_kick_host_dyn_h2d_inflight = 0;
                 hydro_substep_dev_cache_note_stream_fenced();
                 const int ferr = gizmo_gpu_check_last_error("transport_substep_kick_hbm_flush", n_rows, -1);
-                if(ferr) {
+                if(fb_d2h_err || ferr) {
                     flush_ok = 0;
+                    if(!ferr) {
+                        gizmo_request_controlled_stop(7718, "transport_substep_kick_hbm_flush: fallback D2H failed; withholding state scatter",
+                                                      __FILE__, __LINE__, __FUNCTION__);
+                    }
                 } else {
                     if(warn_h[0] > 0) {
                         flush_ok = 0;
@@ -4878,7 +4892,20 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
     };
 
     Kokkos::DefaultExecutionSpace exec;
-    Kokkos::deep_copy(exec, Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_kick_dev_warn_flags, 2), 0);
+    try {
+        Kokkos::deep_copy(exec, Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_kick_dev_warn_flags, 2), 0);
+    } catch(const std::exception &) {
+        try { exec.fence("tsub_kick_prep_warn_err"); }
+        catch(const std::exception &e) {
+            char fmsg[256];
+            snprintf(fmsg, sizeof(fmsg), "transport_substep_kick_hbm_prepare: warn-init recovery fence failed: %s", e.what());
+            gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+        }
+        gizmo_request_controlled_stop(90009001, "transport_substep_kick_hbm_prepare: warn-flag initialization failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        transport_substep_kick_hbm_device_release(1);
+        return 0;
+    }
 
     void *pin_slots[2] = {NULL, NULL};
     size_t pin_slot_bytes = 0;
@@ -4990,7 +5017,20 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
         if(g_kick_host_dyn_pinned) {
             Kokkos::View<struct transport_substep_kick_dyn *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v(g_kick_dev_dyn, (size_t)n_rows_all);
             Kokkos::View<const struct transport_substep_kick_dyn *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v(g_kick_host_dyn, (size_t)n_rows_all);
-            Kokkos::deep_copy(exec, d_v, h_v);
+            try {
+                Kokkos::deep_copy(exec, d_v, h_v);
+            } catch(const std::exception &) {
+                try { exec.fence("tsub_kick_prep_pin_err"); }
+                catch(const std::exception &e) {
+                    char fmsg[256];
+                    snprintf(fmsg, sizeof(fmsg), "transport_substep_kick_hbm_prepare: pinned H2D recovery fence failed: %s", e.what());
+                    gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+                }
+                gizmo_request_controlled_stop(90009001, "transport_substep_kick_hbm_prepare: pinned H2D upload failed",
+                                              __FILE__, __LINE__, __FUNCTION__);
+                transport_substep_kick_hbm_device_release(1);
+                return 0;
+            }
             g_kick_host_dyn_h2d_inflight = 1;
         } else {
             if(!gizmo_gpu_copy_to_device_staged(g_kick_dev_dyn, g_kick_host_dyn, dyn_bytes)) {
