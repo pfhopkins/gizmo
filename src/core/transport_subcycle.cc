@@ -927,30 +927,34 @@ static void transport_level_assign(void)
         transport_level_fit_slots(&ghost_begin, &ghost_end);
     }
     free(next_stride);
-    /* Pre-allocate row-sort scratch non-throwingly BEFORE the k_min collective so an OOM on any
-       rank agrees collectively to fall back cleanly to single-class (stride=1, round_step=1). */
+    /* Pre-allocate row-sort scratch non-throwingly BEFORE the k_min collective ONLY on ranks whose
+       local rows actually span >1 stride class, so single-class ranks allocate nothing and any OOM
+       on a multi-class rank agrees collectively to fall back cleanly to stride=1, round_step=1. */
     const int n_rows_now = gizmo_sym_num_active;
     const int64_t pairs_now = (n_rows_now > 0) ? gizmo_sym_neighbor_list.offsets[n_rows_now] : 0;
     int *sort_old_ngb = NULL, *sort_old_row = NULL, *sort_old_act = NULL;
     int64_t *sort_old_off = NULL;
     int sort_alloc_ok = 1;
-    if(strides_ok && converged && n_classes > 1 && n_rows_now > 0) {
-        sort_old_row = (int *)malloc((size_t)n_rows_now * sizeof(int));
-        sort_old_act = (int *)malloc((size_t)n_rows_now * sizeof(int));
-        sort_old_off = (int64_t *)malloc((size_t)(n_rows_now + 1) * sizeof(int64_t));
-        if(pairs_now > 0) {sort_old_ngb = (int *)malloc((size_t)pairs_now * sizeof(int));}
-        if(!sort_old_row || !sort_old_act || !sort_old_off || (pairs_now > 0 && !sort_old_ngb)) {
-            sort_alloc_ok = 0;
-        }
-    }
     int k_min_local = sentinel;
+    unsigned int class_mask = 0u;
     if(strides_ok && converged) {
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(min:k_min_local) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows_now))
+#pragma omp parallel for schedule(static) reduction(min:k_min_local) reduction(|:class_mask) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows_now))
 #endif
         for(int aa = 0; aa < n_rows_now; aa++) {
             const int ks = g_level_slot_stride[gizmo_sym_active_indices[aa]];
             if(ks < k_min_local) {k_min_local = ks;}
+            class_mask |= (1u << transport_level_floor_log2(ks));
+        }
+        const int local_multi_class = ((class_mask & (class_mask - 1u)) != 0u) ? 1 : 0;
+        if(local_multi_class && n_classes > 1 && n_rows_now > 0) {
+            sort_old_row = (int *)malloc((size_t)n_rows_now * sizeof(int));
+            sort_old_act = (int *)malloc((size_t)n_rows_now * sizeof(int));
+            sort_old_off = (int64_t *)malloc((size_t)(n_rows_now + 1) * sizeof(int64_t));
+            if(pairs_now > 0) {sort_old_ngb = (int *)malloc((size_t)pairs_now * sizeof(int));}
+            if(!sort_old_row || !sort_old_act || !sort_old_off || (pairs_now > 0 && !sort_old_ngb)) {
+                sort_alloc_ok = 0;
+            }
         }
     }
     int min_in[2] = {k_min_local, sort_alloc_ok}, min_out[2] = {sentinel, 1};

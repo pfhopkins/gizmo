@@ -1497,7 +1497,7 @@ void gizmo_gpu_offload_report(void)
             if(rule.per != 1) {snprintf(ratio, sizeof(ratio), " / %d", rule.per);}
             else if(rule.times != 1) {snprintf(ratio, sizeof(ratio), " x %d", rule.times);}
             snprintf(source, sizeof(source), "from %s%s%s%s", (origin == GPU_OFFLOAD_FROM_DEFAULT) ? "default " : "", rule.anchor_name, ratio,
-                     (site == GPU_OFFLOAD_DRIFT && origin == GPU_OFFLOAD_FROM_DEFAULT) ? "; host OpenMP on non-in-place particle storage" : "");
+                     (site == GPU_OFFLOAD_DRIFT && origin == GPU_OFFLOAD_FROM_DEFAULT) ? "; provisional before particle allocation (resolves to host OpenMP on non-in-place storage)" : "");
         }
         printf("   %-46s %10d   (%s)\n", rule.what, count, source);
     }
@@ -3356,13 +3356,15 @@ void read_parameter_file(char *fname)
                     {*((int *)addr[i])=-1; continue;} /* unset -> the count the anchor gives it; the startup report lists every resolved count */
                 if(strcmp("TreeUpdateFullSweep_ActiveFraction",tag[i])==0) {*((double *)addr[i])=2; printf("Tag %s (%s) not set in parameter file: defaulting to %g -- the device tree update drifts every node of the tree unless the rank-local fraction of elements it updates is below this, in which case it brings current only the nodes the update touches. \n",tag[i],alternate_tag[i],All.TreeUpdateFullSweep_ActiveFraction); continue;}
                 if(strcmp("TreeUpdateHostBelowActive",tag[i])==0) {
-#if !defined(GPU_TREE_NODE_ARRAYS_PLACEMENT) || (GPU_TREE_NODE_ARRAYS_PLACEMENT != 2)
-                    *((int *)addr[i])=INT_MAX;
-                    printf("Tag %s (%s) not set in parameter file: defaulting to host OpenMP (%d) on host-resident tree node arrays (set 0 for always-device or a positive rank-local count to override). \n",tag[i],alternate_tag[i],All.TreeUpdateHostBelowActive);
-#else
+#if (!defined(GPU_TREE_NODE_ARRAYS_PLACEMENT) || (GPU_TREE_NODE_ARRAYS_PLACEMENT != 2)) && !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
+                    if(gpu_force_update_backend_is_device()) {
+                        *((int *)addr[i])=INT_MAX;
+                        printf("Tag %s (%s) not set in parameter file: defaulting to host OpenMP (%d) on GPU builds with host-resident tree node arrays (set 0 for always-device or a positive rank-local element threshold to override). \n",tag[i],alternate_tag[i],All.TreeUpdateHostBelowActive);
+                        continue;
+                    }
+#endif
                     *((int *)addr[i])=1000;
                     printf("Tag %s (%s) not set in parameter file: defaulting to run the dynamic tree update on the host below %d RANK-LOCAL elements due a force update per step (0 would disable this and use the device path whenever it is allowed). \n",tag[i],alternate_tag[i],All.TreeUpdateHostBelowActive);
-#endif
                     continue;
                 }
 #ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
