@@ -252,6 +252,9 @@ void read_ic(char *fname)
         }
         gizmo_exit_bad_stop_if_requested("read_ic:alloc");   /* drains particle-storage + CommBuffer OOM, before any P/CellP/CommBuffer use */
 
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+        for(int i = 0; i < All.MaxPartGas; i++) {CellP[i].SpawnedEjectaOrigin = 0;}
+#endif
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_TAG_ANCHOR
         {int i_rf; for(i_rf = 0; i_rf < All.MaxPart; i_rf++) {P[i_rf].Refinement_Flag = 0;}} /* zero the refinement tag across the whole allocated range before reads, so a particle whose IC lacks the RefinementFlag dataset defaults to untagged rather than garbage; the block read below overwrites with the true tag where present */
 #endif
@@ -603,6 +606,15 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
         case IO_GRAINTYPE:
 #if defined(PIC_MHD)
             for(n = 0; n < pc; n++) {P[offset + n].MHD_PIC_SubType = *ip_int++;}
+#endif
+            break;
+
+        case IO_SPAWNED_EJECTA_ORIGIN:
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+            for(n = 0; n < pc; n++) {
+                const int origin = *ip_int++;
+                CellP[offset + n].SpawnedEjectaOrigin = (origin == 1 || origin == 2) ? origin : 0;
+            }
 #endif
             break;
 
@@ -1650,6 +1662,7 @@ int read_file(char *fname, int readTask, int lastTask)
                                 continue;	/* ignore all other blocks in initial conditions */
 
 
+            if(blocknr == IO_SPAWNED_EJECTA_ORIGIN && All.ICFormat != 3) {continue;}
             if(RestartFlag == 0 && (blocknr == IO_GENERATION_ID || blocknr == IO_CHILD_ID)) {continue;}
 #if defined(NO_CHILD_IDS_IN_ICS) || defined(ASSIGN_NEW_IDS)
             if(blocknr == IO_GENERATION_ID || blocknr == IO_CHILD_ID) {continue;}

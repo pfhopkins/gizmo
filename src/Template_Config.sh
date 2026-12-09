@@ -663,13 +663,13 @@
 #PREVENT_PARTICLE_MERGE_SPLIT      # don't allow gas particle splitting/merging operations
 #PREVENT_PARTICLE_MERGE            # don't allow gas merging but still allow splitting: diffusion-free, finest-resolution reference for spawned outflows (cf. SINK_SPAWN_NO_MERGE, which protects only spawned cells)
 #SINK_SPAWN_NO_MERGE            # never merge spawned jet/wind cells, in either direction (compare merged vs unmerged outflows). Diagnostic: removes retirement, so cell counts grow without bound
-# ----- retirement of spawned jet/wind cells: the two criteria below are on by default with SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION; each has an opt-out
+# ----- spawned-cell retirement checks default on with the STARFORGE protostellar model and for Type-4 ejecta. Each has an opt-out.
 #SINK_SPAWN_MERGE_WHEN_AMBIENT  # retire a spawned jet/wind cell only once it is subsonic and thermally equilibrated with the non-spawned gas around it, not merely subsonic wrt its merge target. auto-set with the STARFORGE protostellar model
 #SINK_SPAWN_MERGE_MAX_THERMAL_CONTRAST=(1.0)  # max |ln(u_cell/u_ambient)| for a spawned cell to count as having joined the ambient medium
-#SINK_SPAWN_MERGE_ANY_NEIGHBOR  # opt out of SINK_SPAWN_MERGE_WHEN_AMBIENT, restoring the retire-when-subsonic-wrt-target behaviour
+#SINK_SPAWN_MERGE_ANY_NEIGHBOR  # disable the default ambient retirement check where STARFORGE or FIRE Type-4 ejecta enable it
 #MERGE_SPLIT_LIMIT_KINETIC_DISSIPATION  # never retire a spawned cell into a target if that would thermalize the majority of the energy involved, which is an unresolved shock. auto-set with the STARFORGE protostellar model
 #MERGE_SPLIT_MAX_KINETIC_DISSIPATION_FRACTION=(0.5)  # max KE_com/(KE_com+E_light) allowed by the above; lower is stricter (~0.34 is Mach 1 on the lighter cell)
-#MERGE_SPLIT_ALLOW_KINETIC_DISSIPATION  # opt out of MERGE_SPLIT_LIMIT_KINETIC_DISSIPATION
+#MERGE_SPLIT_ALLOW_KINETIC_DISSIPATION  # disable the default kinetic retirement check where STARFORGE or FIRE Type-4 ejecta enable it
 #PARTICLE_EXCISION                 # enable dynamical excision (remove particles within some radius)
 #MERGE_SPLIT_HARDCODE_MAX_MASS=(1.0e-6)   # manually set maximum mass for particle merge-split operations (in code units): useful for snapshot restarts and other special circumstances
 #MERGE_SPLIT_HARDCODE_MIN_MASS=(1.0e-7)   # manually set minimum mass for particle merge-split operations (in code units): useful for snapshot restarts and other special circumstances
@@ -753,6 +753,6 @@
 #-------------------------------- misc dev flags needing to be incorporated here (in testing)
 #CRFLUID_INJECTION_AT_SHOCKS=(0.1)          #- inject CRs (using standard spectra) at resolved shocks throughout simulation. value=maximum fraction of shock energy flux to convert to accelerated CRs. currently using hard threshold of >Mach 5, >100 km/s shock velocity, along with spurious shock detection. coded by PFH, in testing
 #DILATION_FOR_STELLAR_KINEMATICS_ONLY       #- special version of time dilation designed for stellar kinematics in e.g. dense star clusters or galaxy centers
-#GALSF_FB_MECHANICAL_SNE_SPAWN              # (experimental) FIRE Type-4 supernovae spawn half their ejecta in equal-mass antipodal pairs and couple the other half mechanically. Typical cells target 0.5 Msun; an isolated Ia launches two 0.35 Msun cells. Use FIRE stellar evolution, mechanical feedback and sink wind spawning (e.g., FIRE_PHYSICS_DEFAULTS=3 with FIRE_BHS).
+#GALSF_FB_MECHANICAL_SNE_SPAWN              # (experimental) FIRE Type-4 supernovae spawn half their ejecta in equal-mass antipodal pairs and couple the other half mechanically. Typical cells target 0.5 Msun. An isolated Ia launches two 0.35 Msun cells. Ambient and kinetic retirement checks default on for Type-4 ejecta. Use FIRE stellar evolution, mechanical feedback and sink wind spawning (e.g., FIRE_PHYSICS_DEFAULTS=3 with FIRE_BHS).
 ####################################################################################################-
 
