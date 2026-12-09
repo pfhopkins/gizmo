@@ -4470,8 +4470,13 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
     int did_fence = 0;
     int flush_ok = 1;
     const int have_cell_idx = ((int)g_kick_cell_idx.size() >= n_rows);
-    if(g_kick_hbm_dirty && n_rows > 0 && P_host != nullptr && CellP_host != nullptr
-       && g_kick_dev_dyn != nullptr && (have_cell_idx || g_kick_host_static != nullptr)) {
+    if(g_kick_hbm_dirty && n_rows > 0) {
+        if(P_host == nullptr || CellP_host == nullptr
+           || g_kick_dev_dyn == nullptr || (!have_cell_idx && g_kick_host_static == nullptr)) {
+            flush_ok = 0;
+            gizmo_request_controlled_stop(7718, "transport_substep_kick_hbm_flush: missing host/device pointer with dirty state",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        } else {
         auto unpack_kick_dyn_range = [&](const struct transport_substep_kick_dyn *src_dyn, int row_off, int cnt) {
             const int *cidx = have_cell_idx ? (g_kick_cell_idx.data() + row_off) : nullptr;
 #ifdef _OPENMP
@@ -4643,6 +4648,7 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
                 }
                 if(tmp_dyn) {free(tmp_dyn);}
             }
+        }
         }
     }
     transport_substep_kick_hbm_device_release(did_fence);
@@ -4944,7 +4950,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
         }
         pack_kick_range(g_kick_host_static, g_kick_host_dyn, 0, n_rows_all);
         if(!gizmo_gpu_copy_to_device_staged(g_kick_dev_static, g_kick_host_static, st_bytes)) {
-            transport_substep_kick_hbm_device_release(1);
+            transport_substep_kick_hbm_device_release(0);
             return 0;
         }
         if(g_kick_host_dyn_pinned) {
@@ -4954,7 +4960,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
             g_kick_host_dyn_h2d_inflight = 1;
         } else {
             if(!gizmo_gpu_copy_to_device_staged(g_kick_dev_dyn, g_kick_host_dyn, dyn_bytes)) {
-                transport_substep_kick_hbm_device_release(1);
+                transport_substep_kick_hbm_device_release(0);
                 return 0;
             }
             g_kick_host_dyn_h2d_inflight = 0;

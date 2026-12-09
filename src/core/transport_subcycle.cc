@@ -1231,6 +1231,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
                                g_substep_geom_active ? g_substep_geom : NULL,
                                g_substep_geom_active ? g_substep_geom_pairs : 0,
                                levels_now, direct_substep_out);
+            if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
         }
         if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {ghost_writeback_end_bundle(transport_substep_ghost_writeback_bundle_ptr());}
 

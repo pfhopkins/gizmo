@@ -1136,6 +1136,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
             int *d_any_wakeup = g_substep_first_any_wakeup;
             if(check_wakeup) {
                 if(!gizmo_gpu_copy_to_device_staged(d_tb_active, TimeBinActive, (size_t)TIMEBINS * sizeof(int))) {
+                    gpu_particles_arena_invalidate();
                     return;
                 }
                 Kokkos::DefaultExecutionSpace exec;
