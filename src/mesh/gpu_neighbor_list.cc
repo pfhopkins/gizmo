@@ -3612,14 +3612,16 @@ static Kokkos::DefaultExecutionSpace *gx_mode_d_copy_instance = NULL;
 /* The exchange's evaluation queue, made with the copy queue, and the completion event of each evaluation buffer. */
 static Kokkos::DefaultExecutionSpace *gx_mode_d_eval_instance = NULL;
 static GizmoGpuEvent gx_mode_d_eval_events[MODE_D_EVAL_EVENTS];
+static GizmoGpuEvent gx_mode_d_copy_events[MODE_D_COPY_EVENTS];
+static constexpr size_t GX_MODE_D_STAGING_ALLOC_BYTES = GX_MODE_D_STAGING_BYTES + 64;
 
 int gx_mode_d_staging_acquire(void)
 {
     if(gx_mode_d_staging_base) {return 0;}
     if(gx_mode_d_staging_refused) {return 1;}
-    gx_mode_d_staging_base = (char *) gizmo_gpu_alloc_pinned_host(GX_MODE_D_STAGING_BYTES, "ngl_moded_staging");
+    gx_mode_d_staging_base = (char *) gizmo_gpu_alloc_pinned_host(GX_MODE_D_STAGING_ALLOC_BYTES, "ngl_moded_staging");
     if(!gx_mode_d_staging_base) {return 1;}
-    gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, (long long) GX_MODE_D_STAGING_BYTES);
+    gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, (long long) GX_MODE_D_STAGING_ALLOC_BYTES);
     try {
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
         const auto instances = Kokkos::Experimental::partition_space(Kokkos::DefaultExecutionSpace(), 1, 1);
@@ -3634,23 +3636,31 @@ int gx_mode_d_staging_acquire(void)
         timing_breakdown_register_instance(*gx_mode_d_copy_instance);
         timing_breakdown_register_instance(*gx_mode_d_eval_instance);
     }
-    int events_made = 0;
+    int events_made = 0, copy_events_made = 0;
     if(gx_mode_d_copy_instance && gx_mode_d_eval_instance) {
         for(; events_made < MODE_D_EVAL_EVENTS; events_made++) {if(gx_mode_d_eval_events[events_made].create() != 0) {break;}}
+        if(events_made == MODE_D_EVAL_EVENTS) {
+            for(; copy_events_made < MODE_D_COPY_EVENTS; copy_events_made++) {if(gx_mode_d_copy_events[copy_events_made].create() != 0) {break;}}
+        }
     }
-    if(events_made < MODE_D_EVAL_EVENTS) {
+    if(events_made < MODE_D_EVAL_EVENTS || copy_events_made < MODE_D_COPY_EVENTS) {
+        for(int k = 0; k < copy_events_made; k++) {gx_mode_d_copy_events[k].destroy();}
         for(int k = 0; k < events_made; k++) {gx_mode_d_eval_events[k].destroy();}
         delete gx_mode_d_copy_instance; gx_mode_d_copy_instance = NULL;
         delete gx_mode_d_eval_instance; gx_mode_d_eval_instance = NULL;
         gizmo_gpu_free_pinned_host(gx_mode_d_staging_base); gx_mode_d_staging_base = NULL;
-        gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, -(long long) GX_MODE_D_STAGING_BYTES); return 1;
+        gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, -(long long) GX_MODE_D_STAGING_ALLOC_BYTES); return 1;
     }
+    *(int *)(gx_mode_d_staging_base + GX_MODE_D_STAGING_BYTES) = 0;
     return 0;
 }
 
 const Kokkos::DefaultExecutionSpace &gx_mode_d_copy_space(void) {return *gx_mode_d_copy_instance;}
 const Kokkos::DefaultExecutionSpace &gx_mode_d_eval_space(void) {return *gx_mode_d_eval_instance;}
 GizmoGpuEvent &gx_mode_d_eval_event(int k) {return gx_mode_d_eval_events[k];}
+GizmoGpuEvent &gx_mode_d_copy_event(int role, int slot) {return gx_mode_d_copy_events[role * GX_MODE_D_SLOTS_PER_ROLE + slot];}
+GizmoGpuEvent &gx_mode_d_batch_fill_event(int batch) {return gx_mode_d_copy_events[GX_MODE_D_STAGING_ROLES * GX_MODE_D_SLOTS_PER_ROLE + batch];}
+int *gx_mode_d_walk_word_host(void) {return gx_mode_d_staging_base ? (int *)(gx_mode_d_staging_base + GX_MODE_D_STAGING_BYTES) : NULL;}
 
 void gx_mode_d_staging_mark_unavailable(void)
 {
@@ -3670,12 +3680,13 @@ void gx_mode_d_staging_release(void)
 {
     if(!gx_mode_d_staging_base) {return;}
     Kokkos::fence("gx_mode_d_staging_release");   /* copies from or into it may still be enqueued */
+    for(int k = 0; k < MODE_D_COPY_EVENTS; k++) {gx_mode_d_copy_events[k].destroy();}
     for(int k = 0; k < MODE_D_EVAL_EVENTS; k++) {gx_mode_d_eval_events[k].destroy();}
     delete gx_mode_d_copy_instance; gx_mode_d_copy_instance = NULL;
     delete gx_mode_d_eval_instance; gx_mode_d_eval_instance = NULL;
     gizmo_gpu_free_pinned_host(gx_mode_d_staging_base);
     gx_mode_d_staging_base = NULL;
-    gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, -(long long) GX_MODE_D_STAGING_BYTES);
+    gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, -(long long) GX_MODE_D_STAGING_ALLOC_BYTES);
 }
 
 /* The top-leaf map (see gpu_neighbor_list.h): one device array per tree, built on first use after a build. */

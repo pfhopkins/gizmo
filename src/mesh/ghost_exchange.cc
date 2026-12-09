@@ -917,73 +917,79 @@ static void gx_pack_and_forward_particle_exchange(const int *send_home_idx,
     size_t staging_bytes = 0;
     int short_local = 0, short_any = 0;
     if(!(agreed_one_round && rec != NULL)) {
-    /* How many slots per peer a round may carry. Sized from the room this rank has
-       now, shared out over the peers a round touches, and reduced to what the
-       tightest rank can manage so every rank cuts its runs at the same place. At
-       least one slot per peer: a round that cannot be afforded is reported below
-       rather than skipped, or the transport would never finish.
+    /* Fast-path exact 1-round check using each rank's actual sparse neighbor counts
+       (send_count/recv_count), rather than assuming every rank talks to all NTask peers
+       simultaneously.  Only when at least one rank cannot fit 1 round with headroom do
+       we fall back to the multi-round per-peer slice calculation (sized by actual active
+       peer count, not NTask).  This drops sparse exchanges on large NTask from O(NTask)
+       rounds to 1 round and saves an extra MPI_Allreduce on the common 1-round path. */
+    long long longest_run = 0, carried_send = 0, carried_recv = 0;
+    int active_send_peers = 0, active_recv_peers = 0;
+    for(int t = 0; t < NTask; t++) {
+        if(send_count[t] > longest_run) {longest_run = send_count[t];}
+        if(recv_count[t] > longest_run) {longest_run = recv_count[t];}
+        if(send_count[t] > 0) {carried_send += send_count[t]; active_send_peers++;}
+        if(recv_count[t] > 0) {carried_recv += recv_count[t]; active_recv_peers++;}
+    }
+    auto compute_staging_bytes = [&](long long s_slots_raw, long long r_slots_raw) -> size_t {
+        const size_t s_slots = (size_t) (s_slots_raw > 0 ? s_slots_raw : 1);
+        size_t bytes = rec ? gizmo_mymalloc_rounded_size(s_slots * rec->bytes)
+                           : gizmo_mymalloc_rounded_size(s_slots * sizeof(struct particle_data))
+                             + gizmo_mymalloc_rounded_size(s_slots * sizeof(struct gas_cell_data));
+        /* the per-peer count and offset arrays (four, five when staged) are taken before the round's buffers */
+        bytes += (size_t) (4 + (recv_staged ? 1 : 0)) * gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(int));
+        if(recv_staged) {
+            const size_t r_slots = (size_t) (r_slots_raw > 0 ? r_slots_raw : 1);
+            if(rec) {bytes += gizmo_mymalloc_rounded_size(r_slots * rec->bytes);}
+            else {bytes += gizmo_mymalloc_rounded_size(r_slots * sizeof(struct particle_data));}
+            if(recv_cellp) {bytes += gizmo_mymalloc_rounded_size(r_slots * sizeof(struct gas_cell_data));}
+        }
+        return bytes;
+    };
 
-       Half the free room, not all of it (a quarter when the round is also received
-       into staging): the staging buffers are taken while
-       the callers still hold their own working arrays, and a round sized to the
-       last free byte would be refused by the check below and turn a run that fits
-       into a stop. */
-    slots_per_peer = 1;
-    {
-        const size_t per_peer = slot_bytes * (size_t) ((NTask > 0) ? NTask : 1);
+    const size_t one_round_bytes = compute_staging_bytes(carried_send, carried_recv);
+    /* Require 50% headroom against FreeBytes so callers still holding working arrays never
+       exhaust the pool on a 1-round attempt; tight ranks fall back cleanly to multi-round. */
+    const long long one_round_tight = (gizmo_alloc_fits_this_rank(one_round_bytes, staging_blocks)
+                                       && (long long) one_round_bytes <= (long long) FreeBytes / 2) ? 0 : 1;
+    long long probe_mine[4] = {longest_run, carried_send * (long long) slot_bytes, one_round_tight, -((long long) FreeBytes)};
+    long long probe_most[4] = {0, 0, 0, 0};
+    MPI_Allreduce(probe_mine, probe_most, 4, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+    if(probe_most[0] == 0) {return;}   /* nothing to send or receive on any rank */
+    heaviest_rank_bytes = probe_most[1];
+    tightest_free       = -probe_most[3];
+
+    if(probe_most[2] == 0) {
+        /* Every rank fits the entire exchange in a single round with headroom. */
+        slots_per_peer = INT_MAX;
+        rounds         = 1;
+        staging_bytes  = one_round_bytes;
+        short_local    = 0;
+        short_any      = 0;
+    } else {
+        /* Multi-round fallback: budget slots_per_peer against actual active peers (not NTask),
+           then verify the resulting first round fits on every rank. */
+        const int active_peers = (active_send_peers > active_recv_peers) ? active_send_peers : active_recv_peers;
+        const size_t per_peer = slot_bytes * (size_t) ((active_peers > 0) ? active_peers : 1);
         long long affordable = (per_peer > 0) ? (long long) (((size_t) FreeBytes / (recv_staged ? 4 : 2)) / per_peer) : 1;
         if(affordable < 1) {affordable = 1;}
         if(affordable > INT_MAX) {affordable = INT_MAX;}
-        /* The room left on the tightest rank rides along with the agreement, so
-           reporting it costs no collective of its own. */
-        long long want[2] = {affordable, (long long) FreeBytes}, least[2] = {1, 0};
-        MPI_Allreduce(want, least, 2, MPI_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
-        slots_per_peer = (least[0] > 0) ? (int) least[0] : 1;
-        tightest_free  = least[1];
-    }
+        long long least_affordable = 1;
+        MPI_Allreduce(&affordable, &least_affordable, 1, MPI_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
+        slots_per_peer = (least_affordable > 0) ? (int) least_affordable : 1;
 
-    /* How many rounds cover the longest run anywhere. A rank with nothing to send
-       still has to enter every round its peers send in, so the longest run in either
-       direction on any rank sets the count for all of them.
-
-       The first round is the largest -- every peer contributes a full slice, and a
-       later round's slice can only be shorter -- and each round gives its buffers
-       back before the next takes any, so asking once whether the first round fits
-       answers the question for all of them. */
-    {
-        long long longest_run = 0, carried = 0, first_round = 0, first_recv_round = 0;
+        long long first_round = 0, first_recv_round = 0;
         for(int t = 0; t < NTask; t++) {
-            if(send_count[t] > longest_run) {longest_run = send_count[t];}
-            if(recv_count[t] > longest_run) {longest_run = recv_count[t];}
-            carried += send_count[t];
             first_round += (send_count[t] < slots_per_peer) ? send_count[t] : slots_per_peer;
             first_recv_round += (recv_count[t] < slots_per_peer) ? recv_count[t] : slots_per_peer;
         }
-        const size_t first_slots = (size_t) (first_round > 0 ? first_round : 1);
-        staging_bytes = rec ? gizmo_mymalloc_rounded_size(first_slots * rec->bytes)
-                            : gizmo_mymalloc_rounded_size(first_slots * sizeof(struct particle_data))
-                              + gizmo_mymalloc_rounded_size(first_slots * sizeof(struct gas_cell_data));
-        /* the per-peer count and offset arrays (four, five when staged) are taken before the round's buffers */
-        staging_bytes += (size_t) (4 + (recv_staged ? 1 : 0)) * gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(int));
-        if(recv_staged) {
-            const size_t first_recv_slots = (size_t) (first_recv_round > 0 ? first_recv_round : 1);
-            if(rec) {staging_bytes += gizmo_mymalloc_rounded_size(first_recv_slots * rec->bytes);}
-            else {staging_bytes += gizmo_mymalloc_rounded_size(first_recv_slots * sizeof(struct particle_data));}
-            if(recv_cellp) {staging_bytes += gizmo_mymalloc_rounded_size(first_recv_slots * sizeof(struct gas_cell_data));}
-        }
+        staging_bytes = compute_staging_bytes(first_round, first_recv_round);
         short_local = gizmo_alloc_fits_this_rank(staging_bytes, staging_blocks) ? 0 : 1;
-        /* What this rank puts on the wire, and whether it can afford a round, travel
-           with the same agreement: the figure worth reporting belongs to whichever
-           rank carries most, and that is not reliably rank 0. One rank short stops
-           them all, together, before a byte is taken. */
-        long long mine[3] = {longest_run, carried * (long long) slot_bytes, short_local};
-        long long most[3] = {0, 0, 0};
-        MPI_Allreduce(mine, most, 3, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
-        if(most[0] == 0 && !short_any) {return;}   /* nothing to send or receive on any rank */
-        rounds = (int) ((most[0] + slots_per_peer - 1) / slots_per_peer);
+        int short_max = 0;
+        MPI_Allreduce(&short_local, &short_max, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        short_any = (short_max != 0);
+        rounds = (int) ((probe_most[0] + slots_per_peer - 1) / slots_per_peer);
         if(rounds < 1) {rounds = 1;}
-        heaviest_rank_bytes = most[1];
-        short_any = (most[2] != 0);
     }
 
     if(short_any)
@@ -2049,6 +2055,7 @@ void ghost_exchange_cleanup(void)
     /* Ghost slots are about to leave scope (NumPart shrinks back to local): the
      * neighbour indexes built over them go first (gpu_sidx_ghost_pool_cleanup). */
     gpu_sidx_ghost_pool_cleanup();
+    ghost_refresh_stride_plan_clear();
     if(NumGhostParticles > GhostEpochHighWater) {GhostEpochHighWater = NumGhostParticles;}
     NumPart = NumPart_before_ghost;
     N_gas = N_gas_before_ghost;
@@ -2082,6 +2089,7 @@ int ghost_pool_park(void)
 {
     if(NumPart_before_ghost < 0 || g_parked_pool.parked) {return 0;}
     gpu_sidx_ghost_pool_cleanup();
+    ghost_refresh_stride_plan_clear();
     if(NumGhostParticles > GhostEpochHighWater) {GhostEpochHighWater = NumGhostParticles;}
     g_parked_pool.parked = 1;
     g_parked_pool.num_local = NumPart_before_ghost;    g_parked_pool.num_gas_live = N_gas;
@@ -2355,6 +2363,261 @@ int ghost_refresh_values_compact_filtered(const struct ghost_compact_record *rec
                                           ghost_slot_predicate_fn pred, const void *ctx)
 {
     return ghost_refresh_values_with(rec, pred, ctx);
+}
+
+/* =========================================================================
+ * Pre-bucketed power-of-two stride refresh plan (for TRANSPORT_SUBCYCLE):
+ * Built once per subcycle step with a single collective validation, sorting
+ * each active peer's send/recv slots into contiguous stride-class buckets
+ * c = 0..n_classes-1 (preserving exact relative k-order within each class).
+ * Subsequent substeps run pure nearest-neighbor P2P with zero per-substep
+ * MPI_Allreduce, zero NTask scans, zero mymalloc/myfree, and zero slot
+ * re-filtering.
+ * ========================================================================= */
+namespace {
+struct GhostStridePeer {
+    int peer;
+    int send_base;
+    int recv_base;
+    int send_end[16];   /* cumulative slot count in classes [0..c] */
+    int recv_end[16];
+};
+struct GhostStridePlan {
+    int valid = 0;
+    int n_classes = 0;
+    unsigned long long epoch = 0;
+    size_t max_rec_bytes = 0;
+    unsigned int seq = 0;
+    std::vector<GhostStridePeer> peers;
+    std::vector<int> send_slots;
+    std::vector<int> recv_slots;
+    std::vector<char> send_buf;
+    std::vector<char> recv_buf;
+    std::vector<MPI_Request> reqs;
+};
+static GhostStridePlan g_stride_plan;
+
+static inline int gx_floor_log2_pos(int k)
+{
+    int l = 0;
+    while(k > 1) {k >>= 1; l++;}
+    return l;
+}
+} /* anonymous namespace */
+
+void ghost_refresh_stride_plan_clear(void)
+{
+    g_stride_plan.valid = 0;
+    g_stride_plan.n_classes = 0;
+    g_stride_plan.epoch = 0;
+    g_stride_plan.max_rec_bytes = 0;
+    g_stride_plan.seq = 0;
+    std::vector<GhostStridePeer>().swap(g_stride_plan.peers);
+    std::vector<int>().swap(g_stride_plan.send_slots);
+    std::vector<int>().swap(g_stride_plan.recv_slots);
+    std::vector<char>().swap(g_stride_plan.send_buf);
+    std::vector<char>().swap(g_stride_plan.recv_buf);
+    std::vector<MPI_Request>().swap(g_stride_plan.reqs);
+}
+
+int ghost_refresh_stride_plan_build(const int *slot_stride, int slot_stride_len,
+                                    int n_classes, size_t max_rec_bytes)
+{
+    ghost_refresh_stride_plan_clear();
+    if(NTask <= 1) {return 0;}
+    int local_ok = 1;
+    if(n_classes <= 0 || n_classes > 16 || max_rec_bytes == 0 || !slot_stride || slot_stride_len <= 0) {
+        local_ok = 0;
+    } else if(NumPart_before_ghost < 0 || !ghost_send_home_idx || !ghost_wb_send_count || !ghost_wb_send_disp
+              || !ghost_wb_recv_count || !ghost_wb_recv_disp || g_ghost_pool_current_ti != All.Ti_Current) {
+        local_ok = 0;
+    } else {
+        long long send_tot = 0, recv_tot = 0;
+        for(int t = 0; t < NTask; t++) {send_tot += ghost_wb_send_count[t]; recv_tot += ghost_wb_recv_count[t];}
+        if(NumPart != NumPart_before_ghost + NumGhostParticles
+           || recv_tot != (long long)NumGhostParticles
+           || send_tot != (long long)ghost_send_home_count) {
+            local_ok = 0;
+        }
+    }
+
+    std::vector<GhostStridePeer> peers;
+    std::vector<int> send_slots, recv_slots;
+    if(local_ok) {
+        try {
+            if(ghost_send_home_count > 0) {send_slots.reserve((size_t)ghost_send_home_count);}
+            if(NumGhostParticles > 0)     {recv_slots.reserve((size_t)NumGhostParticles);}
+            int tot_s = 0, tot_r = 0;
+            for(int t = 0; t < NTask; t++) {
+                const int sc = ghost_wb_send_count[t], rc_t = ghost_wb_recv_count[t];
+                if(sc == 0 && rc_t == 0) {continue;}
+                const int sd = ghost_wb_send_disp[t], rd = ghost_wb_recv_disp[t];
+                int s_cnt[16] = {0}, r_cnt[16] = {0};
+                int s_tot_p = 0, r_tot_p = 0;
+                for(int k = 0; k < sc; k++) {
+                    const int j = ghost_send_home_idx[sd + k];
+                    const int st = (j >= 0 && j < slot_stride_len) ? slot_stride[j] : 0;
+                    if(st > 0) {
+                        int c = gx_floor_log2_pos(st);
+                        if(c >= n_classes) {c = n_classes - 1;}
+                        s_cnt[c]++; s_tot_p++;
+                    }
+                }
+                for(int k = 0; k < rc_t; k++) {
+                    const int g = NumPart_before_ghost + rd + k;
+                    const int st = (g >= 0 && g < slot_stride_len) ? slot_stride[g] : 0;
+                    if(st > 0) {
+                        int c = gx_floor_log2_pos(st);
+                        if(c >= n_classes) {c = n_classes - 1;}
+                        r_cnt[c]++; r_tot_p++;
+                    }
+                }
+                if(s_tot_p == 0 && r_tot_p == 0) {continue;}
+                if((size_t)s_tot_p > (size_t)INT_MAX / max_rec_bytes
+                   || (size_t)r_tot_p > (size_t)INT_MAX / max_rec_bytes) {
+                    local_ok = 0; break;
+                }
+                GhostStridePeer P_ent;
+                P_ent.peer = t;
+                P_ent.send_base = tot_s;
+                P_ent.recv_base = tot_r;
+                int s_off[16], r_off[16], s_run = 0, r_run = 0;
+                for(int c = 0; c < n_classes; c++) {
+                    s_off[c] = tot_s + s_run; s_run += s_cnt[c]; P_ent.send_end[c] = s_run;
+                    r_off[c] = tot_r + r_run; r_run += r_cnt[c]; P_ent.recv_end[c] = r_run;
+                }
+                for(int c = n_classes; c < 16; c++) {P_ent.send_end[c] = s_run; P_ent.recv_end[c] = r_run;}
+                tot_s += s_tot_p;
+                tot_r += r_tot_p;
+                send_slots.resize((size_t)tot_s);
+                recv_slots.resize((size_t)tot_r);
+                for(int k = 0; k < sc; k++) {
+                    const int j = ghost_send_home_idx[sd + k];
+                    const int st = (j >= 0 && j < slot_stride_len) ? slot_stride[j] : 0;
+                    if(st > 0) {
+                        int c = gx_floor_log2_pos(st);
+                        if(c >= n_classes) {c = n_classes - 1;}
+                        send_slots[(size_t)s_off[c]++] = j;
+                    }
+                }
+                for(int k = 0; k < rc_t; k++) {
+                    const int g = NumPart_before_ghost + rd + k;
+                    const int st = (g >= 0 && g < slot_stride_len) ? slot_stride[g] : 0;
+                    if(st > 0) {
+                        int c = gx_floor_log2_pos(st);
+                        if(c >= n_classes) {c = n_classes - 1;}
+                        recv_slots[(size_t)r_off[c]++] = g;
+                    }
+                }
+                peers.push_back(P_ent);
+            }
+            if(local_ok) {
+                const size_t sb = (size_t)tot_s * max_rec_bytes;
+                const size_t rb = (size_t)tot_r * max_rec_bytes;
+                const size_t cap_lim = (FreeBytes > 0) ? (size_t)(FreeBytes / 2) : (size_t)(256ULL << 20);
+                if(sb + rb > cap_lim) {
+                    local_ok = 0;
+                } else {
+                    g_stride_plan.send_buf.resize(sb > 0 ? sb : 1);
+                    g_stride_plan.recv_buf.resize(rb > 0 ? rb : 1);
+                    g_stride_plan.reqs.resize(2 * peers.size() + 1);
+                }
+            }
+        } catch(const std::bad_alloc &) {
+            local_ok = 0;
+        }
+    }
+
+    int all_ok = 0;
+    MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    if(!all_ok) {
+        ghost_refresh_stride_plan_clear();
+        return 0;
+    }
+    g_stride_plan.peers.swap(peers);
+    g_stride_plan.send_slots.swap(send_slots);
+    g_stride_plan.recv_slots.swap(recv_slots);
+    g_stride_plan.valid = 1;
+    g_stride_plan.n_classes = n_classes;
+    g_stride_plan.epoch = g_ghost_provenance_epoch;
+    g_stride_plan.max_rec_bytes = max_rec_bytes;
+    g_stride_plan.seq = 0;
+    return 1;
+}
+
+int ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int max_class)
+{
+    if(!g_stride_plan.valid || !rec || rec->bytes == 0
+       || rec->bytes > g_stride_plan.max_rec_bytes
+       || g_stride_plan.epoch != g_ghost_provenance_epoch
+       || g_ghost_pool_current_ti != All.Ti_Current) {
+        return 0;
+    }
+    const int n_peers = (int)g_stride_plan.peers.size();
+    const int c_idx = (max_class < 0) ? 0 : ((max_class >= g_stride_plan.n_classes) ? (g_stride_plan.n_classes - 1) : max_class);
+    const int tag = 27400 + (int)(g_stride_plan.seq++ & 63u);
+    if(n_peers == 0) {
+        ghost_refresh_make_device_visible(NumPart_before_ghost, NumGhostParticles);
+        return 1;
+    }
+    const size_t rb = rec->bytes;
+    char *sbuf = g_stride_plan.send_buf.data();
+    char *rbuf = g_stride_plan.recv_buf.data();
+    const int *sslots = g_stride_plan.send_slots.data();
+    const int *rslots = g_stride_plan.recv_slots.data();
+    MPI_Request *reqs = g_stride_plan.reqs.data();
+    int n_req = 0;
+
+    /* 1. Post all non-empty receives first */
+    size_t r_off_b = 0;
+    for(int p = 0; p < n_peers; p++) {
+        const GhostStridePeer &pe = g_stride_plan.peers[(size_t)p];
+        const int nr = pe.recv_end[c_idx];
+        if(nr > 0) {
+            const int nbytes = (int)((size_t)nr * rb);
+            MPI_Irecv(rbuf + r_off_b, nbytes, MPI_BYTE, pe.peer, tag, MPI_COMM_WORLD, &reqs[n_req++]);
+            r_off_b += (size_t)nbytes;
+        }
+    }
+    /* 2. Pack sends (OMP when total active send slots warrant it) and post MPI_Isend */
+    int tot_send = 0;
+    for(int p = 0; p < n_peers; p++) {tot_send += g_stride_plan.peers[(size_t)p].send_end[c_idx];}
+    if(tot_send > 0) {
+        size_t s_off_b = 0;
+        for(int p = 0; p < n_peers; p++) {
+            const GhostStridePeer &pe = g_stride_plan.peers[(size_t)p];
+            const int ns = pe.send_end[c_idx];
+            if(ns <= 0) {continue;}
+            char *dst_p = sbuf + s_off_b;
+            const int *src_idx = sslots + pe.send_base;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(ns >= 256)
+#endif
+            for(int k = 0; k < ns; k++) {rec->pack(src_idx[k], dst_p + (size_t)k * rb);}
+            const int nbytes = (int)((size_t)ns * rb);
+            MPI_Isend(dst_p, nbytes, MPI_BYTE, pe.peer, tag, MPI_COMM_WORLD, &reqs[n_req++]);
+            s_off_b += (size_t)nbytes;
+        }
+    }
+    /* 3. Complete pure P2P exchange and unpack */
+    if(n_req > 0) {MPI_Waitall(n_req, reqs, MPI_STATUSES_IGNORE);}
+    if(r_off_b > 0) {
+        size_t cur_off_b = 0;
+        for(int p = 0; p < n_peers; p++) {
+            const GhostStridePeer &pe = g_stride_plan.peers[(size_t)p];
+            const int nr = pe.recv_end[c_idx];
+            if(nr <= 0) {continue;}
+            const char *src_p = rbuf + cur_off_b;
+            const int *dst_idx = rslots + pe.recv_base;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(nr >= 256)
+#endif
+            for(int k = 0; k < nr; k++) {rec->unpack(dst_idx[k], src_p + (size_t)k * rb);}
+            cur_off_b += (size_t)nr * rb;
+        }
+    }
+    ghost_refresh_make_device_visible(NumPart_before_ghost, NumGhostParticles);
+    return 1;
 }
 
 /* Import-epoch accessor (see g_ghost_provenance_epoch): read by the hydro
