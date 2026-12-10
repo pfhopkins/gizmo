@@ -844,37 +844,42 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
                         n_touched_gh += (int)tls_ghosts[(size_t)t].size();
                     }
                 } else if(!any_oom && ht_overflow) {
-                    /* Exact O(n_raw log n_raw) sort+unique fallback on hash probe exhaustion so
-                     * sparse CSRs never fall through to a full-pool dense upload. */
+                    /* Already-claimed slots are all distinct, so their sum lower-bounds n_touched;
+                     * only run the bounded sort+unique fallback when the CSR can still be sparse. */
+                    int64_t n_claimed = 0;
+                    for(int t = 0; t < nthreads; t++) {n_claimed += (int64_t)tls_slots[(size_t)t].size();}
+                    static constexpr uint64_t MAX_SORT_RAW = 16ULL * 1024ULL * 1024ULL;
                     std::vector<std::vector<int>>().swap(tls_slots);
                     std::vector<std::vector<int>>().swap(tls_ghosts);
                     std::vector<int>().swap(touch_ht);
-                    try {
-                        std::vector<int> all_raw;
-                        all_raw.reserve((size_t)n_raw);
-                        auto push_valid = [&](int s) {
-                            if(s >= 0 && s < n_slots && (s < n_gas || (s >= num_local && s < ghost_hi))) {
-                                all_raw.push_back(s);
+                    if(n_claimed < (int64_t)(n_gas_tot / 2) && n_raw <= MAX_SORT_RAW) {
+                        try {
+                            std::vector<int> all_raw;
+                            all_raw.reserve((size_t)n_raw);
+                            auto push_valid = [&](int s) {
+                                if(s >= 0 && s < n_slots && (s < n_gas || (s >= num_local && s < ghost_hi))) {
+                                    all_raw.push_back(s);
+                                }
+                            };
+                            for(int aa = 0; aa < n_rows_all; aa++) {
+                                push_valid(active_host[aa]);
+                                const int64_t q0 = offsets_host[aa], q1 = offsets_host[aa + 1];
+                                for(int64_t q = q0; q < q1; q++) {push_valid(neighbors_host[q]);}
                             }
-                        };
-                        for(int aa = 0; aa < n_rows_all; aa++) {
-                            push_valid(active_host[aa]);
-                            const int64_t q0 = offsets_host[aa], q1 = offsets_host[aa + 1];
-                            for(int64_t q = q0; q < q1; q++) {push_valid(neighbors_host[q]);}
-                        }
-                        std::sort(all_raw.begin(), all_raw.end());
-                        all_raw.erase(std::unique(all_raw.begin(), all_raw.end()), all_raw.end());
-                        n_touched = (int)all_raw.size();
-                        if(n_touched > 0 && n_touched < n_gas_tot / 2) {
-                            g_substep_touched_slots.swap(all_raw);
-                            g_substep_touched_ghosts.clear();
-                            for(int s : g_substep_touched_slots) {
-                                if(s >= num_local && s < ghost_hi) {g_substep_touched_ghosts.push_back(s);}
+                            std::sort(all_raw.begin(), all_raw.end());
+                            all_raw.erase(std::unique(all_raw.begin(), all_raw.end()), all_raw.end());
+                            n_touched = (int)all_raw.size();
+                            if(n_touched > 0 && n_touched < n_gas_tot / 2) {
+                                g_substep_touched_slots.swap(all_raw);
+                                g_substep_touched_ghosts.clear();
+                                for(int s : g_substep_touched_slots) {
+                                    if(s >= num_local && s < ghost_hi) {g_substep_touched_ghosts.push_back(s);}
+                                }
+                                n_touched_gh = (int)g_substep_touched_ghosts.size();
+                                used_sort_dedup = 1;
                             }
-                            n_touched_gh = (int)g_substep_touched_ghosts.size();
-                            used_sort_dedup = 1;
-                        }
-                    } catch(const std::bad_alloc &) {any_oom = 1;}
+                        } catch(const std::bad_alloc &) {any_oom = 1;}
+                    }
                 }
                 void *pin_slots[2] = {NULL, NULL};
                 size_t pin_slot_bytes = 0;

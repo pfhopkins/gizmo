@@ -114,6 +114,8 @@ static long pm_nonperiodic_count_field_points(long num_on_grid)
  *  (localfield_first, set only where the count is nonzero). Returns the number of field points. The same result as one
  *  serial scan: the index of entry i is the number of new cells in (0, i], a prefix sum over contiguous thread blocks;
  *  field points are in cell order and slabs belong to ranks in order, so each rank's field points are one run. */
+static constexpr int PM_NONPERIODIC_MAX_BLOCKS = 256;
+
 static long pm_nonperiodic_link_field_points(long num_on_grid, large_array_offset *localfield_globalindex,
                                          int *localfield_first, int *localfield_count)
 {
@@ -124,7 +126,9 @@ static long pm_nonperiodic_link_field_points(long num_on_grid, large_array_offse
 #ifdef _OPENMP
   if(threaded) {nthreads = omp_get_max_threads();}
 #endif
-  std::vector<long long> block_new(nthreads + 1, 0);
+  if(nthreads < 1) {nthreads = 1;}
+  if(nthreads > PM_NONPERIODIC_MAX_BLOCKS) {nthreads = PM_NONPERIODIC_MAX_BLOCKS;}
+  long long block_new[PM_NONPERIODIC_MAX_BLOCKS + 1] = {0};
   int nthreads_used = 1;
 #ifdef _OPENMP
 #pragma omp parallel num_threads(nthreads) if(threaded)
@@ -306,8 +310,9 @@ static void pm_nonperiodic_build_and_link_cells(int grnr, int skip_type0, double
   if(threaded) {nblk = omp_get_max_threads();}
 #endif
   if(nblk < 1) {nblk = 1;}
+  if(nblk > PM_NONPERIODIC_MAX_BLOCKS) {nblk = PM_NONPERIODIC_MAX_BLOCKS;}
 
-  std::vector<long> blk_off((size_t)nblk + 1, 0);
+  long blk_off[PM_NONPERIODIC_MAX_BLOCKS + 1] = {0};
   int ix_min = INT_MAX, iy_min = INT_MAX, iz_min = INT_MAX;
   int ix_max = -1, iy_max = -1, iz_max = -1;
 
@@ -385,7 +390,7 @@ static void pm_nonperiodic_build_and_link_cells(int grnr, int skip_type0, double
   long num_field_points = 0;
   const int64_t yz_stride = use_bbox ? (dy_box * dz_box) : 0;
   int box_threaded = 0, bblk = 1;
-  std::vector<long> box_off;
+  long box_off[PM_NONPERIODIC_MAX_BLOCKS + 1] = {0};
 
   if(use_bbox)
     {
@@ -447,7 +452,8 @@ static void pm_nonperiodic_build_and_link_cells(int grnr, int skip_type0, double
       if(box_threaded) {bblk = omp_get_max_threads();}
 #endif
       if(bblk < 1) {bblk = 1;}
-      box_off.assign((size_t)bblk + 1, 0);
+      if(bblk > PM_NONPERIODIC_MAX_BLOCKS) {bblk = PM_NONPERIODIC_MAX_BLOCKS;}
+      for(int q = 0; q <= bblk; q++) {box_off[q] = 0;}
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static, 1) num_threads(bblk) if(box_threaded && bblk > 1)
 #endif
@@ -652,6 +658,7 @@ static void pm_nonperiodic_p2p_plan_init(struct pm_nonperiodic_p2p_plan *pl,
   pl->import_buf = NULL;
   pl->reqs = NULL;
   pl->reqs_cap = 0;
+  if(NTask <= 1) {return;}
 
   uint64_t tot_send = 0, tot_recv = 0;
   int ok = 1;
