@@ -30,6 +30,42 @@
 
 static double dt_displacement = 0;
 
+/* Defined in core/predict.cc: rank-local, collective-free timebin list/counter rebuild (SSOT). */
+void rebuild_timebin_lists_local(void);
+
+/* Shared step-to-bin + synchronization + timeline-end clamp logic (SSOT for both the
+ * parallel fused pass and the serial fallback in find_timesteps). */
+static inline void resolve_step_and_bin(int ii, integertime raw_step,
+                                        integertime *ti_out, int *bin_out,
+                                        int *hit_step_one, int *hit_timeline_end)
+{
+    integertime tmin = TIMEBASE;
+    while(tmin > raw_step) {tmin >>= 1;}
+    integertime ts = tmin;
+    int bin;
+    if(ts == 1) {
+        *hit_step_one |= 1;
+        bin = 0;
+    } else {
+        bin = get_timestep_bin(ts);
+    }
+    const int binold = P[ii].TimeBin;
+    if(bin > binold) {
+        while(TimeBinActive[bin] == 0 && bin > binold) {bin--;}
+        ts = GET_INTEGERTIME_FROM_TIMEBIN(bin);
+    }
+    if(All.Ti_Current >= TIMEBASE) {ts = 0; bin = 0;}
+    if((TIMEBASE - All.Ti_Current) < ts) {
+        *hit_timeline_end |= 1;
+        ts = TIMEBASE - All.Ti_Current;
+        tmin = TIMEBASE;
+        while(tmin > ts) {tmin >>= 1;}
+        ts = tmin;
+    }
+    *ti_out = ts;
+    *bin_out = bin;
+}
+
 
 /*! This function advances the system in momentum space, i.e. it does apply the 'kick' operation after the
  *  forces have been computed. Additionally, it assigns new timesteps to particles. At start-up, a
@@ -175,31 +211,11 @@ void find_timesteps(void)
             }
 #endif
 #endif
-            integertime tmin_k = TIMEBASE;
-            while(tmin_k > ts_k) {tmin_k >>= 1;}
-            ts_k = tmin_k;
-            int bin_k;
-            if(ts_k == 1) {
-                any_ti_step_one |= 1;
-                bin_k = 0;
-            } else {
-                bin_k = get_timestep_bin(ts_k);
-            }
-            const int binold_k = P[ii].TimeBin;
-            if(bin_k > binold_k) {
-                while(TimeBinActive[bin_k] == 0 && bin_k > binold_k) {bin_k--;}
-                ts_k = GET_INTEGERTIME_FROM_TIMEBIN(bin_k);
-            }
-            if(All.Ti_Current >= TIMEBASE) {ts_k = 0; bin_k = 0;}
-            if((TIMEBASE - All.Ti_Current) < ts_k) {
-                any_past_timeline_end |= 1;
-                ts_k = TIMEBASE - All.Ti_Current;
-                tmin_k = TIMEBASE;
-                while(tmin_k > ts_k) {tmin_k >>= 1;}
-                ts_k = tmin_k;
-            }
-            ti_final_arr[(size_t)k] = ts_k;
-            bin_final_arr[(size_t)k] = bin_k;
+            integertime ts_final = 0;
+            int bin_final = 0;
+            resolve_step_and_bin(ii, ts_k, &ts_final, &bin_final, &any_ti_step_one, &any_past_timeline_end);
+            ti_final_arr[(size_t)k] = ts_final;
+            bin_final_arr[(size_t)k] = bin_final;
         }
         if(any_ti_step_one) {
             (void)get_timestep_bin(1);
@@ -262,115 +278,9 @@ void find_timesteps(void)
             }
         }
 #endif
-        /* Rank-local parallel rebuild of timebin chains & bin counters ONLY (no MPI,
-         * ActiveParticleList / NumForceUpdate / GlobNumForceUpdate remain untouched). */
-        for(int b = 0; b < TIMEBINS; b++) {
-            TimeBinCount[b] = 0;
-            TimeBinCountGas[b] = 0;
-            FirstInTimeBin[b] = -1;
-            LastInTimeBin[b] = -1;
-#ifdef GALSF
-            TimeBinSfr[b] = 0;
-#endif
-#ifdef SINK_PARTICLES
-            TimeBin_Sink_mass[b] = 0;
-            TimeBin_Sink_dynamicalmass[b] = 0;
-            TimeBin_Sink_Mdot[b] = 0;
-            TimeBin_Sink_Medd[b] = 0;
-#endif
-        }
-        int nthr_tb = 1;
-#ifdef _OPENMP
-        nthr_tb = omp_get_max_threads();
-        if(nthr_tb < 1) {nthr_tb = 1;}
-#endif
-        struct LocalBinState {
-            int first[TIMEBINS], last[TIMEBINS], count[TIMEBINS], count_gas[TIMEBINS];
-#ifdef GALSF
-            double sfr[TIMEBINS];
-#endif
-#ifdef SINK_PARTICLES
-            double sink_mass[TIMEBINS], sink_dmass[TIMEBINS], sink_mdot[TIMEBINS], sink_medd[TIMEBINS];
-#endif
-        };
-        std::vector<LocalBinState> tb_tls((size_t)nthr_tb);
-        int actual_nthr_tb = 1;
-#ifdef _OPENMP
-#pragma omp parallel num_threads(nthr_tb)
-#endif
-        {
-#ifdef _OPENMP
-            const int tid = omp_get_thread_num();
-            const int nt  = omp_get_num_threads();
-#else
-            const int tid = 0, nt = 1;
-#endif
-            if(tid == 0) {actual_nthr_tb = nt;}
-            LocalBinState &st = tb_tls[(size_t)tid];
-            for(int b = 0; b < TIMEBINS; b++) {
-                st.first[b] = -1; st.last[b] = -1; st.count[b] = 0; st.count_gas[b] = 0;
-#ifdef GALSF
-                st.sfr[b] = 0;
-#endif
-#ifdef SINK_PARTICLES
-                st.sink_mass[b] = 0; st.sink_dmass[b] = 0; st.sink_mdot[b] = 0; st.sink_medd[b] = 0;
-#endif
-            }
-            const int p0 = (int)(((long long)NumPart * tid) / nt);
-            const int p1 = (int)(((long long)NumPart * (tid + 1)) / nt);
-            for(int p = p0; p < p1; p++) {
-                const int b = P[p].TimeBin;
-                if(st.count[b] > 0) {
-                    PrevInTimeBin[p] = st.last[b];
-                    NextInTimeBin[st.last[b]] = p;
-                    NextInTimeBin[p] = -1;
-                    st.last[b] = p;
-                } else {
-                    st.first[b] = st.last[b] = p;
-                    PrevInTimeBin[p] = NextInTimeBin[p] = -1;
-                }
-                st.count[b]++;
-                if(P[p].Type == 0) {
-                    st.count_gas[b]++;
-#ifdef GALSF
-                    st.sfr[b] += CellP[p].Sfr;
-#endif
-                }
-#ifdef SINK_PARTICLES
-                if(P[p].Type == 5) {
-                    st.sink_mass[b]  += P[p].Sink_Mass;
-                    st.sink_dmass[b] += P[p].Mass;
-                    st.sink_mdot[b]  += P[p].Sink_Mdot;
-                    if(P[p].Sink_Mass > 0) {st.sink_medd[b] += P[p].Sink_Mdot / P[p].Sink_Mass;}
-                }
-#endif
-            }
-        }
-        for(int th = 0; th < actual_nthr_tb; th++) {
-            const LocalBinState &st = tb_tls[(size_t)th];
-            for(int b = 0; b < TIMEBINS; b++) {
-                if(st.count[b] <= 0) {continue;}
-                if(TimeBinCount[b] > 0) {
-                    NextInTimeBin[LastInTimeBin[b]] = st.first[b];
-                    PrevInTimeBin[st.first[b]] = LastInTimeBin[b];
-                    LastInTimeBin[b] = st.last[b];
-                } else {
-                    FirstInTimeBin[b] = st.first[b];
-                    LastInTimeBin[b] = st.last[b];
-                }
-                TimeBinCount[b] += st.count[b];
-                TimeBinCountGas[b] += st.count_gas[b];
-#ifdef GALSF
-                TimeBinSfr[b] += st.sfr[b];
-#endif
-#ifdef SINK_PARTICLES
-                TimeBin_Sink_mass[b] += st.sink_mass[b];
-                TimeBin_Sink_dynamicalmass[b] += st.sink_dmass[b];
-                TimeBin_Sink_Mdot[b] += st.sink_mdot[b];
-                TimeBin_Sink_Medd[b] += st.sink_medd[b];
-#endif
-            }
-        }
+        /* Rank-local parallel rebuild of timebin chains & bin counters ONLY (SSOT in predict.cc;
+         * zero MPI collectives, ActiveParticleList / NumForceUpdate remain untouched). */
+        rebuild_timebin_lists_local();
     }
     else
     /* Now assign new timesteps  */
@@ -395,27 +305,13 @@ void find_timesteps(void)
                 if(ti_step > ti_max_glob) {ti_step = ti_max_glob;}
             }
 #endif
-            /* make it a power 2 subdivision */
-            ti_min = TIMEBASE;
-            while(ti_min > ti_step) {ti_min >>= 1;}
-            ti_step = ti_min;
-            bin = get_timestep_bin(ti_step);
+            int hit_one = 0, hit_end = 0;
+            resolve_step_and_bin(i, ti_step, &ti_step, &bin, &hit_one, &hit_end);
             binold = P[i].TimeBin;
-            if(bin > binold)		/* timestep wants to increase */
-            {
-                while(TimeBinActive[bin] == 0 && bin > binold) {bin--;}	/* make sure the new step is synchronized */
-                ti_step = GET_INTEGERTIME_FROM_TIMEBIN(bin);
-            }
-            if(All.Ti_Current >= TIMEBASE) {ti_step = 0; bin = 0;} /* we here finish the last timestep. */
-
-            if((TIMEBASE - All.Ti_Current) < ti_step)	/* check that we don't run beyond the end */
-            {
-                printf("we are beyond the end of the timeline (task=%d) -- clamping ti_step and requesting controlled stop\n", ThisTask); fflush(stdout);	/* should not happen */
-                endrun(90001005);	/* graceful bad-stop; the clamp below keeps ti_step finite; drains at the find_timesteps poll (no per-particle collective) */
-                ti_step = TIMEBASE - All.Ti_Current;
-                ti_min = TIMEBASE;
-                while(ti_min > ti_step) {ti_min >>= 1;}
-                ti_step = ti_min;
+            if(hit_one) {(void)get_timestep_bin(1);}
+            if(hit_end) {
+                printf("we are beyond the end of the timeline (task=%d) -- clamping ti_step and requesting controlled stop\n", ThisTask); fflush(stdout);
+                endrun(90001005);
             }
         }
 

@@ -5457,7 +5457,7 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
 
         Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 2>> kick_policy(0, n_act);
         Kokkos::parallel_for("transport_substep_kick_compact_kernel", kick_policy, KOKKOS_LAMBDA(int aa) {
-            if(kwarn && kwarn[0] > 0) {return;}
+            if(kwarn && Kokkos::atomic_load(&kwarn[0]) > 0) {return;}
             const struct transport_substep_kick_static &ks = kstat[aa];
             const int i = ks.cell_idx;
             const int exp_q = (kexp_buf != nullptr && ks.exp_slot >= 0 && ks.exp_slot < k_exp_limit) ? ks.exp_slot : -1;

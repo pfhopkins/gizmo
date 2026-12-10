@@ -152,6 +152,7 @@ static int transport_subcycle_reuse_kept_topology(void)
     if(ok) {   /* surviving active gas rows must be an exact subsequence of gizmo_sym_active_indices, with only Mass<=0 rows dropped */
         const long n_act_list = (long)ActiveParticleList.size();
         const int *act_data = ActiveParticleList.data();
+        int fast_matched = 0;
         if(n_act_list == (long)gizmo_sym_num_active && gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_act_list)) {
             /* Fast parallel check when every active particle is still present 1-to-1 in gizmo_sym_active_indices. */
             int all_match = 1;
@@ -162,28 +163,9 @@ static int transport_subcycle_reuse_kept_topology(void)
                 const int ii = act_data[k];
                 if(ii != gizmo_sym_active_indices[k] || P[ii].Type != 0 || P[ii].Mass <= 0) {all_match = 0;}
             }
-            if(!all_match) {
-                int k = 0;
-                for(long idx = 0; idx < n_act_list; idx++) {
-                    const int ii = act_data[idx];
-                    if(P[ii].Type != 0 || P[ii].Mass <= 0) {continue;}
-                    while(k < gizmo_sym_num_active && gizmo_sym_active_indices[k] != ii) {
-                        const int skipped = gizmo_sym_active_indices[k];
-                        if(skipped < 0 || skipped >= NumPart || P[skipped].Type != 0 || P[skipped].Mass > 0) {ok = 0; break;}
-                        local_pruned = 1;
-                        k++;
-                    }
-                    if(!ok || k >= gizmo_sym_num_active) {ok = 0; break;}
-                    k++;
-                }
-                while(ok && k < gizmo_sym_num_active) {
-                    const int skipped = gizmo_sym_active_indices[k];
-                    if(skipped < 0 || skipped >= NumPart || P[skipped].Type != 0 || P[skipped].Mass > 0) {ok = 0; break;}
-                    local_pruned = 1;
-                    k++;
-                }
-            }
-        } else {
+            fast_matched = all_match;
+        }
+        if(!fast_matched) {
             int k = 0;
             for(long idx = 0; idx < n_act_list; idx++) {
                 const int ii = act_data[idx];

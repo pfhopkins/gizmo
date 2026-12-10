@@ -573,12 +573,15 @@ void hydro_substep_dev_cache_mark_cpu_kicked(int n_rows_kicked, int n_rows_prepa
 void hydro_substep_dev_cache_release(void)
 {
     bool did_fence = false;
+    /* Fence only when live/in-flight device work or buffers being freed exist; idle retained
+     * pool storage (g_substep_dev_cells / g_substep_dev_geom_cells with active==0) must not
+     * trigger a global Kokkos fence on subsequent host-only tiny steps. */
     const bool any_dev = (g_substep_dev_active != nullptr || g_substep_dev_neighbors != nullptr || g_substep_dev_offsets != nullptr)
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
-        || (g_substep_host_dyn_inflight != 0 || g_substep_dev_out != nullptr || g_substep_dev_dyn != nullptr || g_substep_dev_cells != nullptr)
+        || (g_substep_dev_cells_active != 0 || g_substep_host_dyn_inflight != 0 || g_substep_dev_out != nullptr || g_substep_dev_dyn != nullptr)
 #endif
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
-        || (g_substep_first_any_wakeup != nullptr || g_substep_first_row_wakeup != nullptr || g_substep_first_tb_active != nullptr || g_substep_dev_geom_cells != nullptr)
+        || (g_substep_first_any_wakeup != nullptr || g_substep_first_row_wakeup != nullptr || g_substep_first_tb_active != nullptr)
 #endif
         ;
     if(any_dev) {
@@ -687,7 +690,7 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
         const size_t all_off_b = (size_t)(n_rows_all + 1) * sizeof(int64_t);
         const size_t all_ngb_b = (size_t)((n_pairs_all > 0) ? n_pairs_all : 1) * sizeof(int);
         const size_t all_act_b = (size_t)n_rows_all * sizeof(int);
-        const bool worth_full_csr = (n_rows_later > 0) || (n_rows_all >= 2048);
+        const bool worth_full_csr = (n_rows_later > 0) || (n_rows_all >= 2048) || (n_pairs_all >= 262144);
         if(worth_full_csr && gizmo_device_has_room(prior_cache_bytes + all_off_b + all_ngb_b + all_act_b, 0.5)) {
             csr_rows  = n_rows_all;
             csr_pairs = n_pairs_all;

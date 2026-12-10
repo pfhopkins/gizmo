@@ -325,6 +325,7 @@ static int hier_shm_ensure_cap(uint64_t need_bytes)
     hier_shm_win_release();
 
     uint64_t req = (need_bytes + 65535ULL) & ~65535ULL;
+    if(g_hier_shm_cap > 0 && req < g_hier_shm_cap * 2ULL) {req = g_hier_shm_cap * 2ULL;}
     if(req > GIZMO_HIER_SHM_MAX_BYTES) {req = GIZMO_HIER_SHM_MAX_BYTES;}
 
     void *local_ptr = NULL;
@@ -335,11 +336,25 @@ static int hier_shm_ensure_cap(uint64_t need_bytes)
     void *base_ptr = NULL;
     if(win_ok)
     {
-        MPI_Aint qsz = 0;
-        int qdisp = 0;
-        rc = MPI_Win_shared_query(new_win, 0, &qsz, &qdisp, &base_ptr);
-        if(rc != MPI_SUCCESS || qsz < (MPI_Aint) req || qdisp != 1 || base_ptr == NULL)
-            win_ok = 0;
+        /* Windows do not inherit the communicator's error handler; install MPI_ERRORS_RETURN
+         * on the window itself so query/lock errors fall back cleanly instead of aborting. */
+        if(MPI_Win_set_errhandler(new_win, MPI_ERRORS_RETURN) != MPI_SUCCESS) {win_ok = 0;}
+        int model_flag = 0;
+        void *model_ptr = NULL;
+        if(win_ok)
+        {
+            rc = MPI_Win_get_attr(new_win, MPI_WIN_MODEL, &model_ptr, &model_flag);
+            if(rc != MPI_SUCCESS || !model_flag || !model_ptr || (*(int *) model_ptr != MPI_WIN_UNIFIED))
+                win_ok = 0;
+        }
+        if(win_ok)
+        {
+            MPI_Aint qsz = 0;
+            int qdisp = 0;
+            rc = MPI_Win_shared_query(new_win, 0, &qsz, &qdisp, &base_ptr);
+            if(rc != MPI_SUCCESS || qsz < (MPI_Aint) req || qdisp != 1 || base_ptr == NULL)
+                win_ok = 0;
+        }
     }
 
     int all_win_ok = 0;
@@ -397,6 +412,7 @@ int gizmo_mpi_allgatherv_hier_shm(void *recvbuf,
         memcpy(shm + (size_t) my_off, (const char *) recvbuf + (size_t) my_off, (size_t) my_len);
     MPI_Win_sync(g_hier_shm_win);
     MPI_Barrier(GizmoNodeComm);
+    MPI_Win_sync(g_hier_shm_win);
 
     /* Stage 2: log2(n_nodes) inter-node recursive doubling, striped across all ppn
      * local ranks so all NICs on each node transfer disjoint slices in parallel. */
@@ -427,6 +443,7 @@ int gizmo_mpi_allgatherv_hier_shm(void *recvbuf,
 
         MPI_Win_sync(g_hier_shm_win);
         MPI_Barrier(GizmoNodeComm);
+        MPI_Win_sync(g_hier_shm_win);
     }
 
     /* Stage 3: parallel local copy out from shared memory to each rank's recvbuf. */

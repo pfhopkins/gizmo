@@ -524,8 +524,9 @@ double rt_eqm_dust_temp_solve_impl(int i_id, double T, double Tdust_guess, doubl
 
     /* Unified 1% lockstep probe across cooling and heating lanes: avoids 64-lane
      * wavefront if/else divergence and wide 10%-jump bracketing on consecutive
-     * substeps where Tdust typically changes by < 1%. Falls back identically to
-     * 0.9 / 1.1 geometric bracketing whenever the root lies beyond +/- 1%. */
+     * substeps where Tdust typically changes by < 1%. When the root lies beyond
+     * +/- 1%, geometric 0.9 / 1.1 bracketing continues from T_probe (starting
+     * 1% closer to the root, so results stay within the solver tolerance). */
     const double T_probe = (dEdt_guess < 0)
         ? DMAX(Tdust_floor, 0.99 * Tdust_guess)
         : DMIN(Tmax, 1.01 * Tdust_guess);
@@ -575,31 +576,38 @@ double rt_eqm_dust_temp_solve_impl(int i_id, double T, double Tdust_guess, doubl
        temperature; the secant method below is more robust for this case). */
     T_old = Tdust; double dEdt_old = dEdt; Tdust = Tdust_guess; dEdt = dEdt_guess;
     double dT_dustgas = T - Tdust;
+    int did_bisect = 0;
     do
     {
         dT_dustgas = T - Tdust;
+        const double dEdt_bracket_min = DMIN(fabs(dEdt_lower), fabs(dEdt_upper));
         T_secant = Tdust - dEdt * (Tdust - T_old) / (dEdt - dEdt_old);
         T_secant = DMAX(DMIN(T_secant, T_upper), T_lower);
         dEdt_old = dEdt;
         dEdt = eval_dEdt(T_secant);
         fac = fabs(T_secant - Tdust) / (MIN_REAL_NUMBER + fabs(Tdust - T_old));
-        if(fac < 0.5) {
+        /* Accept secant whenever the step shrinks (fac < 0.5) OR the residual dropped
+         * sharply (e.g. near the far endpoint of a tight 1% probe bracket). */
+        if(fac < 0.5 || fabs(dEdt) <= 0.25 * dEdt_bracket_min) {
             T_old = Tdust;
             Tdust = T_secant;
+            did_bisect = 0;
         } else {
             T_old = Tdust;
             Tdust = sqrt(T_lower * T_upper);
             dEdt = eval_dEdt(Tdust);
             fac = 0.5;
+            did_bisect = 1;
         }
-        if(dEdt > 0) {T_lower = Tdust;} else {T_upper = Tdust;}
+        if(dEdt > 0) {T_lower = Tdust; dEdt_lower = dEdt;} else {T_upper = Tdust; dEdt_upper = dEdt;}
         n_iter++;
         if(n_iter > MAXITER - 10) {
             PRINT_WARNING("Warning: Dust temperature iteration converging slowly: ID=%lld iter=%d T=%g Tdust=%g Tdust_guess=%g T_upper=%g T_lower=%g dEdt=%g fac=%g.\n", (long long)i_id, n_iter, T, Tdust, Tdust_guess, T_upper, T_lower, dEdt, fac);
             if(n_iter > MAXITER) {break;}
         }
-    } while(fabs(dT_dustgas - (T - Tdust)) > 1.e-3 * fabs(T - Tdust));
-    (void)dEdt_lower;
+    } while(dEdt != 0.0
+            && (fabs(dT_dustgas - (T - Tdust)) > 1.e-3 * fabs(T - Tdust)
+                || (did_bisect && fabs(T_upper - T_lower) > 1.e-4 * Tdust)));
     return Tdust;
 }
 #endif /* COOLING */

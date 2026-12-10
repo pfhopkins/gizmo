@@ -458,6 +458,9 @@ void run(void)
         }
         else if(TreeReconstructFlag)
         {
+#ifdef TRANSPORT_SUBCYCLE
+            hydro_substep_dev_pool_trim();   /* return retained transport HBM pool before tree rebuild */
+#endif
             /* Rebuild the tree, keeping the decomposition in place.  The build itself is left to
              * gravity_tree() below, which is where every build happens and which readies the
              * softenings the build reads.  The full drift is not required for the tree: it lets the

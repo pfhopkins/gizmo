@@ -237,8 +237,9 @@ static inline int let_target_classify(int i, const int *tl_lookup, int pre_tl, d
     if(Father[i] < 0) {return LET_TARGET_NONE;}
 
     /* Map particle -> the topleaf whose box contains it. When a full-tree GPU build populated
-     * particle_topleaf directly, use that O(1) result; otherwise climb the Father chain to the
-     * unique containing topleaf via tl_lookup. */
+     * particle_topleaf directly, still verify that the finalized Father[] chain actually reaches
+     * DomainNodeIndex[pre_tl] (preserving exact LET_TARGET_UNBUCKETABLE corruption detection
+     * while eliminating the 8 MB tl_lookup allocation/fill and L3 lookup misses). */
     int tl = -1;
     if(tl_lookup)
     {
@@ -250,9 +251,18 @@ static inline int let_target_classify(int i, const int *tl_lookup, int pre_tl, d
             no = Nodes[no].u.d.father;
         }
     }
-    else
+    else if(pre_tl >= 0 && pre_tl < NTopleaves)
     {
-        if(pre_tl >= 0 && pre_tl < NTopleaves) {tl = pre_tl;}
+        const int target_node = DomainNodeIndex[pre_tl];
+        if(target_node >= All.TreeNodeIndexBase && target_node < All.TreeNodeIndexBase + MaxNodes)
+        {
+            int no = Father[i], guard = 0;
+            while(no >= All.TreeNodeIndexBase && no < All.TreeNodeIndexBase + MaxNodes && guard++ < 1024)
+            {
+                if(no == target_node) { tl = pre_tl; break; }
+                no = Nodes[no].u.d.father;
+            }
+        }
     }
     /* No topleaf on the Father chain at all -> genuine tree-topology corruption (NOT mere drift): the target has no
      * geometry in ANY cover; the caller counts it for the collective controlled stop in let_run_exchange. */
@@ -4524,11 +4534,14 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     {
         try {
             const size_t need_ints = (size_t) Numnodestree * 8;
-            if(g_let_suns_host.size() < need_ints) {g_let_suns_host.resize(need_ints);}
+            g_let_suns_host.clear();
+            g_let_suns_host.resize(need_ints);
             if(gpu_gravity_tree_copy_suns_to_host(g_let_suns_host.data(), Numnodestree))
                 {g_let_suns_host_nodes = Numnodestree;}
+            else
+                {std::vector<int>().swap(g_let_suns_host);}
         } catch(const std::bad_alloc &) {
-            g_let_suns_host.clear();
+            std::vector<int>().swap(g_let_suns_host);
             g_let_suns_host_nodes = 0;
         }
     }
@@ -4764,6 +4777,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
 
     /* Release temporary pack-lifetime caches in strict LIFO order before let_exchange_nodes(). */
 #if TREE_LEAF_BUCKET_SIZE > 1
+    std::vector<int>().swap(g_let_suns_host);
     g_let_suns_host_nodes = 0;
     if(bucket_cache_alloc)
     {

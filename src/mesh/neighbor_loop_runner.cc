@@ -2366,7 +2366,10 @@ struct NlrModeATeamPairKernel {
  * none, the Mode-A pair kernels 17-20 % faster on two FIRE problems).  The team width chosen below came out the
  * same with and without the bound in every loop checked on MI250X (the backend reported 1024 lanes unbounded and
  * 64 bounded, both at or above every target, for accumulators from 1 to 760 bytes), so there the compiled code
- * changed and the order of no sum did.  The price is occupancy: a kernel that did not spill can use more
+ * changed and the order of no sum did.  Note that for SYMMETRIC loops whose backend lane bound
+ * is 64 (HIP), `nlr_mode_a_team_width` below may select a narrower team width (16 or 32) from the
+ * current dispatch's mean row degree to pack 2-4 rows per wavefront, which changes reduction order
+ * within floating-point associativity.  The price is occupancy: a kernel that did not spill can use more
  * registers than it needs (the sink swallow kernel goes from 111 to 152 vector registers, occupancy 4 -> 1 on
  * MI250X; measured on a STARFORGE run with 761 sinks, its device time was unchanged).  CUDA keeps the unbounded
  * launch: on GB200 the bound removed no spill and gave no measured gain. */
@@ -2500,8 +2503,13 @@ static int nlr_mode_a_team_width(const Functor& f, int num_active = 0, int64_t t
             if(sizeof(typename Spec::AccumData) > NLR_TEAM_FAT_ACCUM_BYTES) {
                 target = NLR_TEAM_WIDTH_FAT_ACCUM;
             }
-#if defined(KOKKOS_ENABLE_HIP)
-            else if(Spec::search_mode != MODE_B_SEARCH_ONEWAY && num_active > 0 && total_pairs >= 0) {
+            /* When the backend wavefront/launch bound exceeds 32 lanes (64-lane wavefronts),
+             * pick a narrower power-of-2 width for low/moderate-degree SYMMETRIC loops so
+             * 2-4 rows pack per wavefront instead of leaving >50% of lanes idle:
+             *   - avg_deg <= 18 and small accum (<= 64 B, e.g. gradients): width 16 (4 rows/wf)
+             *   - avg_deg <= 36 (e.g. 3D MFM hydro degree ~28-32):        width 32 (2 rows/wf)
+             *   - avg_deg >  36 (high-degree SPH / Wendland):             full width 64. */
+            else if(Spec::search_mode != MODE_B_SEARCH_ONEWAY && target > 32 && num_active > 0 && total_pairs >= 0) {
                 const int64_t avg_deg = total_pairs / num_active;
                 if(avg_deg <= 18 && sizeof(typename Spec::AccumData) <= 64) {
                     target = 16;
@@ -2509,9 +2517,6 @@ static int nlr_mode_a_team_width(const Functor& f, int num_active = 0, int64_t t
                     target = 32;
                 }
             }
-#else
-            (void)num_active; (void)total_pairs;
-#endif
         }
         if(hw_max < target) { target = hw_max; }
         int w = 1;

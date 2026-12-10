@@ -16,6 +16,7 @@
  * eagerly-parsed templates referencing it. Matches density_gpu.cc include order. */
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
+#include "../core/gizmo_fatal.h"
 #include "../declarations/gpu_error_check.h"
 #include "gpu_gravity_tree.h"
 #include "gpu_topology_finalize.h"   /* gizmo_gpu_prepare_shared_for_free */
@@ -443,8 +444,12 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
     const struct gpu_gravity_tree_soa_t new_soa = soa_;
 
     /* Async device-to-device copy over HBM/SharedSpace so grow_foreign runs at GPU
-     * memory bandwidth instead of serial CPU XGMI memcpy, with one fence before freeing old_soa. */
+     * memory bandwidth instead of serial CPU XGMI memcpy, with one fence before freeing old_soa.
+     * Any copy/fence exception rolls back cleanly to old_soa so callers reach the collective
+     * grow-status reduction; a failed recovery fence exits fail-fast per gizmo_fatal.h. */
     Kokkos::DefaultExecutionSpace grow_exec;
+    int copy_ok = 1;
+    try {
     auto copy_soa_bytes = [&](void *dst_p, const void *src_p, size_t nbytes) {
         if(!dst_p || !src_p || nbytes == 0) {return;}
         Kokkos::View<char *, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dv((char *) dst_p, nbytes);
@@ -521,6 +526,30 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
 
     /* Fence async D2D copies before releasing old_soa buffers. */
     grow_exec.fence("gpu_gravity_tree_grow_foreign");
+    } catch(const std::exception &e) {
+        if(!quiet) {printf("gpu_gravity_tree_grow_foreign: D2D copy/fence failed: %s\n", e.what());}
+        copy_ok = 0;
+    } catch(...) {
+        if(!quiet) {printf("gpu_gravity_tree_grow_foreign: D2D copy/fence failed (unknown exception)\n");}
+        copy_ok = 0;
+    }
+    if(!copy_ok)
+    {
+        try {
+            grow_exec.fence("gpu_gravity_tree_grow_foreign_rollback");
+        } catch(const std::exception &e) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "gpu_gravity_tree_grow_foreign rollback fence failed: %s", e.what());
+            gizmo_fatal_hard_exit_reviewed(90009004, msg, __FILE__, __LINE__, __FUNCTION__);
+        } catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009004, "gpu_gravity_tree_grow_foreign rollback fence failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        soa_ = new_soa;
+        free_arrays_();
+        soa_ = old_soa;
+        return 0;
+    }
 
     soa_ = old_soa;    /* release the superseded set through the one function that knows it */
     free_arrays_();

@@ -29,11 +29,13 @@
  * different mesh-motion options added.
  */
 
-void reconstruct_timebins(void)
+/* Rank-local, collective-free rebuild of per-timebin linked lists and bin counters
+ * (does NOT touch ActiveParticleList, NumForceUpdate, or perform any MPI calls).
+ * Shared by reconstruct_timebins() and find_timesteps() bulk-active rebuild (SSOT). */
+void rebuild_timebin_lists_local(void)
 {
     int bin;
-    long long glob_sum;
-    
+
     for(bin = 0; bin < TIMEBINS; bin++)
     {
         TimeBinCount[bin] = 0;
@@ -130,7 +132,7 @@ void reconstruct_timebins(void)
                     st.sink_mass[b] += P[i].Sink_Mass;
                     st.sink_dynmass[b] += P[i].Mass;
                     st.sink_mdot[b] += P[i].Sink_Mdot;
-                    st.sink_medd[b] += P[i].Sink_Mdot / P[i].Sink_Mass;
+                    if(P[i].Sink_Mass > 0) {st.sink_medd[b] += P[i].Sink_Mdot / P[i].Sink_Mass;}
                 }
 #endif
             }
@@ -202,12 +204,19 @@ void reconstruct_timebins(void)
                 TimeBin_Sink_mass[bin] += P[i].Sink_Mass;
                 TimeBin_Sink_dynamicalmass[bin] += P[i].Mass;
                 TimeBin_Sink_Mdot[bin] += P[i].Sink_Mdot;
-                TimeBin_Sink_Medd[bin] += P[i].Sink_Mdot / P[i].Sink_Mass;
+                if(P[i].Sink_Mass > 0) {TimeBin_Sink_Medd[bin] += P[i].Sink_Mdot / P[i].Sink_Mass;}
             }
 #endif
         }
     }
-    
+}
+
+void reconstruct_timebins(void)
+{
+    long long glob_sum;
+
+    rebuild_timebin_lists_local();
+
     make_list_of_active_particles();
     
     NumForceUpdate = 0;

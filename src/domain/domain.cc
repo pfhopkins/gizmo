@@ -738,14 +738,14 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
      * t1, so without this the interval preceding t0 is charged to nobody. */
     cpu_charge(CPU_DOMAIN, measure_time());
     const double child0_drift = CPU_ChildCharged;
+    /* Release kept neighbour indexes before merge_and_split_particles (whose msplit query builds
+     * its own temporary index with cached_idx=NULL) and before decomposition allocations. */
+    gpu_step_sidx_invalidate_full();
     double t_drift_start = my_second(), t_mergesplit=0, t_rearrange=0, t_drift_loop=0, t_treefree=0, t_boxwrap=0, t_barrier=0;
     if((All.Ti_Current > All.TimeBegin)&&(do_particle_mergesplit_key==1))
     {
-        merge_and_split_particles(); /* reuse kept gas g_step_sidx before tearing it down below */
+        merge_and_split_particles();
     }
-    /* Release kept neighbour indexes after merge_and_split_particles (so its msplit query reuses
-     * the kept gas index) and before rearrange_particle_sequence / decomposition allocations. */
-    gpu_step_sidx_invalidate_full();
     t_mergesplit = timediff(t_drift_start, my_second());
     double t_tmp = my_second();
     rearrange_particle_sequence(1); /* must be called after merge_and_split_particles, and should always be called before new domains are built; the tree is freed below */
@@ -1062,12 +1062,12 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
      * t1, so without this the interval preceding t0 is charged to nobody. */
     cpu_charge(CPU_DOMAIN, measure_time());
     const double child0_light = CPU_ChildCharged;
+    gpu_step_sidx_invalidate_full();   /* released before msplit / rearrange / repartition allocations */
     double t_light_start = my_second(), t_light_mergesplit=0, t_light_rearrange=0, t_light_drift=0, t_light_boxwrap=0, t_light_barrier=0;
     if((All.Ti_Current > All.TimeBegin) && (do_particle_mergesplit_key == 1))
     {
-        merge_and_split_particles(); /* reuse kept gas g_step_sidx before tearing it down below */
+        merge_and_split_particles();
     }
-    gpu_step_sidx_invalidate_full();   /* released after msplit and before rearrange/repartition allocations */
     t_light_mergesplit = timediff(t_light_start, my_second());
     double t_tmp_light = my_second();
     rearrange_particle_sequence(1); /* must be called after merge_and_split_particles, and should always be called before new domains are built; the tree is freed below */

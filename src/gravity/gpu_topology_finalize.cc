@@ -49,9 +49,12 @@
  * tuning on NVIDIA, this is a fair thing to measure and change; it is not a setting anyone has
  * proven right there.
  *
- * The fences are required, not decorative: the device work ahead of these passes has to land before
- * the host touches the same managed pages, and the host's writes have to be visible to the device
- * passes that follow.
+ * When GxTreeResetRange runs on the host (GPU_TREE_PASSES_ON_DEVICE=0), the fences are
+ * required: device work ahead of these passes has to land before the host touches the same
+ * managed pages, and the host's writes have to be visible to the device passes that follow.
+ * When GPU_TREE_PASSES_ON_DEVICE=1, these passes run back-to-back on the default in-order
+ * device stream and omit redundant mid-stream fences; downstream host consumers (such as
+ * father_mirror_ensure_ and topo_writeback_d_to_aos) fence before reading on host.
  *
  * GPU_TREE_PASSES_ON_DEVICE=1 (a machine choice, set in a SYSTYPE block) runs both on the default
  * execution space instead: where the node pages live on the device (GPU_TREE_NODE_ARRAYS_PLACEMENT=2), a
