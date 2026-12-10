@@ -50,7 +50,7 @@ static void npart_in_file_from_binary_header(void) {for(int t = 0; t < 6; t++) {
 /* the single stars (Type 4 with a record) as read: from initial conditions (RestartFlag 0, INPUT_READ_STELLA_STARS) or a snapshot
    (RestartFlag 2). An absent birth metallicity, and in initial conditions an absent formation time, arrives as NaN, told apart from a
    value of zero; the fill is per file, so in a multi-file set a star in a file without the dataset is caught. Type 4 without a positive SingleStarDrawnMass is no single star. */
-static long long stella_no_drawn_mass, stella_bad_drawn_mass; /* Type 4 particles read from a file without drawn masses (initial conditions); with one that is not finite */
+static long long stella_no_drawn_mass, stella_bad_drawn_mass; /* Type 4 particles read from a file without drawn masses (initial conditions); with one that is not finite or negative */
 static void stella_stars_check(void)
 {
     enum {NO_DRAWN, BAD_AGE, LATE_AGE, BAD_Z, LOW_Z, STARS, LOW_A, BAD_MASS, BAD_DRAWN, NCOUNT};
@@ -74,7 +74,7 @@ static void stella_stars_check(void)
         if(n[BAD_Z]) {printf("Single stars: %lld have no SingleStarBirthMetallicity dataset or a value that is not finite\n", n[BAD_Z]);}
         if(n[LOW_Z]) {printf("Single stars: %lld have a SingleStarBirthMetallicity %s\n", n[LOW_Z], RestartFlag == 0 ? "of zero or below" : "below zero");}
         if(n[BAD_MASS]) {printf("Single stars: %lld have a mass of zero or below, or not finite\n", n[BAD_MASS]);}
-        if(n[BAD_DRAWN]) {printf("Single stars: %lld Type 4 particles have a SingleStarDrawnMass that is not finite\n", n[BAD_DRAWN]);}
+        if(n[BAD_DRAWN]) {printf("Single stars: %lld Type 4 particles have a SingleStarDrawnMass that is not finite or negative\n", n[BAD_DRAWN]);}
         fflush(stdout);
     }
     if(n[BAD_AGE]) {endrun(91603);}
@@ -649,7 +649,7 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
             for(n = 0; n < pc; n++) {
                 double v = *fp++;
                 if(blocknr == IO_SINGLE_STAR_DRAWN_MASS) {
-                    if(P[offset + n].Type == 4 && !isfinite(v)) {stella_bad_drawn_mass++;}
+                    if(P[offset + n].Type == 4 && !(isfinite(v) && v >= 0)) {stella_bad_drawn_mass++;}
                     if(v > 0 && P[offset + n].StarIdx <= 0) {struct single_star_record r; memset(&r, 0, sizeof(r)); P[offset + n].StarIdx = single_star_record_new(&r);}
                     if(P[offset + n].StarIdx > 0) {SingleStars.M_drawn[single_star_slot(P[offset + n].StarIdx)] = v;}
                 } else if(P[offset + n].StarIdx > 0) {SingleStars.Z_birth[single_star_slot(P[offset + n].StarIdx)] = v;}
