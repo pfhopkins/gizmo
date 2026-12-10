@@ -5,13 +5,13 @@
  * runner (cellcorrections + gradients + hydro_force all on the runner). Pair body
  * `hydro_accumulate_neighbor` is reused verbatim from
  * hydro/hydro_functions.h — physics unchanged. The j-side write block
- * (P[j].wakeup atomic-max, MFV CellP[j].dMass atomic-add, NeedToWakeup_flag
- * store) all happen at the end of that helper.
+ * (P[j].wakeup atomic-max, MFV CellP[j].dMass and METALS_EXACT_PAIRWISE_EXCHANGE
+ * CellP[j].Dyield atomic-add, NeedToWakeup_flag store) all happen in that helper.
  *
  * Ghost writeback (Mode A imported-ghost path): runner's snapshot-diff
- * bundle handles wakeup + MFV dMass reverse-comm via PARTICLE_MAX(wakeup)
- * + GAS_ADD(dMass) declared in hydro_force_loop.cc. Pre-zero of ghost-region
- * P[j].wakeup + CellP[j].dMass happens in `ghost_writeback_begin` (ghost
+ * bundle handles wakeup + MFV dMass (+ Dyield) reverse-comm via PARTICLE_MAX(wakeup)
+ * + GAS_ADD(dMass) (+ GAS_ADD_ARRAY(Dyield)) declared in hydro_force_loop.cc. Pre-zero of ghost-region
+ * P[j].wakeup + CellP[j].dMass (+ Dyield) happens in `ghost_writeback_begin` (ghost
  * region only — home-rank zeroing stays in hydro_force_initial_operations_
  * preloop). Mode B path uses request-driven peer-to-peer routing; j-writes
  * land on the j-owning rank directly inside its local pair_kernel — no
@@ -141,9 +141,9 @@ struct HydroForceSpec
     /* Eval-thread tier: j-side writes are CellP[j].dMass (Kokkos::atomic_add,
      * MFV), CellP[j].Dyield (atomic_add, METALS_EXACT_PAIRWISE_EXCHANGE), P[j].wakeup (Kokkos::atomic_max, order-invariant), NeedToWakeup
      * (Kokkos::atomic_store 1, idempotent) — all via HYDRO_ATOMIC_* in
-     * hydro_functions.h. Only dMass is
+     * hydro_functions.h. Only dMass and Dyield are
      * order-sensitive (FP reduction across concurrent actives -> ulp class);
-     * neither dMass nor wakeup is read back in the kernel, so the i-side
+     * none of them is read back in the kernel, so the i-side
      * AccumData is order-independent. Threaded eval re-orders the SAME atomics
      * Mode A already applies -> EpsilonAtomic (not bitwise). */
     static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::EpsilonAtomic;

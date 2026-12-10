@@ -5,7 +5,7 @@
  * the flag is off the function compiles to a no-op.
  *
  * Writes out.Dyield[k] (i-side, per-thread accumulator, no atomic needed).
- * j-side writes have been removed — they were gated on the legacy
+ * By default j-side writes have been removed — they were gated on the legacy
  * j_is_active_for_fluxes flag which is always 0 in modern GIZMO.
  * Each side applies the exchange for its own step: the limiters bound the amount
  * over the pair step dt_pair = max(dt_i, dt_j), and cell i receives the fraction
@@ -46,7 +46,6 @@ void turb_diff_metals_compute_pair(
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
     const double dt_j = get_particle_timestep_in_physical(0, const_cast<struct particle_data *>(&Pj));
     if(!PAIR_EXCHANGE_I_OWNS(dt_i, dt_j) && !PAIR_EXCHANGE_SPLIT(dt_i, dt_j)) { return; } /* j owns the pair and does it at its own step */
-    if(Pj.KernelRadius <= 0) { return; } /* the gradient pass does not count such a neighbour */
     const double owner_share = PAIR_EXCHANGE_I_OWNS(dt_i, dt_j) ? 1.0 : 0.5;
     dt_pair = dt_i; /* the owner's step */
 #endif
@@ -181,7 +180,7 @@ void turb_diff_metals_compute_pair(
     }
     for(int k = 0; k < NUM_METAL_SPECIES; k++) {
         const double a = exchange[k] * scale;
-        if(a != 0) {out.Dyield[k] += a; Kokkos::atomic_add(const_cast<MyFloat *>(&CPj.Dyield[k]), (MyFloat)(-a));}
+        if(a != 0) {out.Dyield[k] += a; HYDRO_ATOMIC_ADD(const_cast<MyFloat *>(&CPj.Dyield[k]), (MyFloat)(-a));}
     }
 #endif
 #endif /* TURB_DIFF_METALS */

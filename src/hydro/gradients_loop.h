@@ -185,7 +185,7 @@ struct GradientsDeviceContext : NeighborLoopDeviceContextBase
 struct GradientsSpec
 {
     static constexpr const char *loop_name = "gradients";
-    static constexpr bool writeback_writes_only_own_particle = true;   /* writes its own P[i]/CellP[i] fields, passer[i] and its own accumulator only */
+    static constexpr bool writeback_writes_only_own_particle = true;   /* the writeback writes its own P[i]/CellP[i] fields, passer[i] and its own accumulator only (and, with the metal pair count, appends i to the touched list, atomically) */
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
     static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::EpsilonAtomic; /* one j-side write: CellP[j].MetalExchangeNumPairs (integer atomic_fetch_add; the first one also appends j to the touched list, whose order has no effect) */
 #else
@@ -199,7 +199,7 @@ struct GradientsSpec
     static constexpr mode_b_radius_policy_t  radius_policy      = MODE_B_RADIUS_DEFAULT;
 
     /* Pure i-side accumulate (writes via apply_active_writeback into host
-     * CellP[i].Gradients / GasGradDataPasser[i]). No ghost-writeback. */
+     * CellP[i].Gradients / GasGradDataPasser[i]). Ghost-writeback: see below. */
     static constexpr WritePattern   write_pattern              = WritePattern::ActiveReduceOnly;
     static constexpr SidxCacheKind  sidx_cache_kind            = SidxCacheKind::GasOnly;
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE

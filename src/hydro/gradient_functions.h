@@ -514,6 +514,9 @@ void gradient_accumulate_neighbor(struct GasGraddata_in_ *local, struct GasGradd
                                   struct particle_data *P, struct gas_cell_data *CellP)
 {
     double r2, h_j;
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    if(P[j].KernelRadius <= 0) {out->MetalExchangeNumPairs += 1;} /* no gradient pair, but the hydro pass moves mass and metals with such a neighbour */
+#endif
     if(!gradient_pair_separation(local->Pos, kernel, j, P, CellP, &r2, &h_j)) return;
 
 #ifdef TURB_DIFF_DYNAMIC
