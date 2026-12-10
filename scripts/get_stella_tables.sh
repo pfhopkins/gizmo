@@ -57,7 +57,7 @@ complete() { local f; for f in "${FILES[@]}"; do [ -s "$1/$f" ] || return 1; don
 if command -v timeout >/dev/null 2>&1; then TMO=(timeout 60); elif command -v gtimeout >/dev/null 2>&1; then TMO=(gtimeout 60); else TMO=(); fi
 
 mkdir -p "$(dirname "$PREFIX")"; PREFIX="$(cd "$(dirname "$PREFIX")" && pwd)/$(basename "$PREFIX")"
-NEW="$PREFIX.new.$$"; HOST="$(hostname)"; ME="$HOST $$"; LOCKS=(); STALE=()
+NEW="$PREFIX.new.$$"; HOST="$(hostname)"; ME="$HOST $$"; LOCKS=(); STALE=(); MOVED=0
 # Locks are directories (mkdir is atomic on every file system, flock is not across nodes); LOCK/owner holds "host pid",
 # written atomically (rename). A lock is taken over only if its owner is on this host and no longer runs, or if it has
 # no owner file and is over 10 min old (mtimes come from other nodes' clocks); the takeover renames the lock away (one renamer wins) and checks it moved the lock it
@@ -86,7 +86,12 @@ lock_take() {   # lock_take DIR: wait up to 600 s
     die "$L is held by ${O:-an installer that wrote no owner}; it was not taken over (another host, or still running)"
 }
 cleanup() {   # only locks still ours
-    local L; rm -rf "$NEW"
+    local L
+    if [ "$MOVED" = 1 ] && [ ! -e "$PREFIX" ] && [ -e "$PREFIX.prev" ]; then   # the old install was moved aside and the new one did not take its place
+        if mv "$PREFIX.prev" "$PREFIX"; then echo "get_stella_tables: the previous install is back in $PREFIX" >&2
+        else echo "get_stella_tables: the previous install is in $PREFIX.prev" >&2; fi
+    fi
+    rm -rf "$NEW"
     for L in ${LOCKS[@]+"${LOCKS[@]}"}; do [ "$(cat "$L/owner" 2>/dev/null || true)" = "$ME" ] && rm -rf "$L"; done
     for L in ${STALE[@]+"${STALE[@]}"}; do [ -e "$L" ] && echo "get_stella_tables: left $L (a lock that changed hands; remove it once its owner $(cat "$L/owner" 2>/dev/null || echo '?') has finished)" >&2; done
     return 0
@@ -165,8 +170,8 @@ if [ "$INSTALL" = 1 ]; then
     { echo "stella-tables: $COMMIT"; echo "requested: $REF"; echo "repository: $REPO"; echo "source: $ORIGIN"; echo "date: $(date +%Y-%m-%dT%H:%M:%S)"; printf '%s' "$H"; } > "$NEW/stella_tables.stamp"
     complete "$NEW" || die "incomplete install in $NEW; nothing installed"
     # the new tree is complete before it takes PREFIX's name, so an interrupted install never leaves a partial PREFIX
-    if [ -e "$PREFIX" ]; then rm -rf "$PREFIX.prev"; mv "$PREFIX" "$PREFIX.prev"; fi
-    mv "$NEW" "$PREFIX"
+    if [ -e "$PREFIX" ]; then rm -rf "$PREFIX.prev"; MOVED=1; mv "$PREFIX" "$PREFIX.prev"; fi
+    mv "$NEW" "$PREFIX" || die "cannot move $NEW to $PREFIX; nothing installed"
     echo "get_stella_tables: $PREFIX: stella-tables ${COMMIT:0:7} installed${HAVE:+ (was ${HAVE:0:7}, kept as $(basename "$PREFIX").prev)}"
 fi
 echo "parameter file: StellarTablesFile $PREFIX/stellar_tables_unified.hdf5"
