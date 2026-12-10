@@ -724,11 +724,11 @@ int domain_segments_per_rank_for_particles(long long total_particles, int *lower
 void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_mergesplit_key, int allow_peano_order_cadence)
 {
     (void) ghost_require_no_live_pool_for_layout_change("domain_Decomposition");
+#ifdef TRANSPORT_SUBCYCLE
+    hydro_substep_dev_pool_trim();   /* return retained transport HBM pool before precondition poll / decomposition allocations */
+#endif
     gizmo_exit_bad_stop_if_requested("domain:precondition");
     source_reach_map_invalidate();   /* the top-leaf layout is about to change */
-#ifdef TRANSPORT_SUBCYCLE
-    hydro_substep_dev_pool_trim();   /* return retained transport HBM pool before decomposition/tree allocations */
-#endif
     gizmo_mpi_allgatherv_hier_release_retained(); /* release retained hierarchical SHM window before decomposition allocations */
     int i, ret, retsum; size_t bytes, all_bytes; double t0, t1;
     
@@ -1049,11 +1049,11 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
 void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_key)
 {
     (void) ghost_require_no_live_pool_for_layout_change("domain_Decomposition_light");
+#ifdef TRANSPORT_SUBCYCLE
+    hydro_substep_dev_pool_trim();   /* return retained transport HBM pool before precondition poll / decomposition allocations */
+#endif
     gizmo_exit_bad_stop_if_requested("domain:precondition");
     source_reach_map_invalidate();   /* the top-leaf layout is about to change */
-#ifdef TRANSPORT_SUBCYCLE
-    hydro_substep_dev_pool_trim();   /* return retained transport HBM pool before decomposition/tree allocations */
-#endif
     gizmo_mpi_allgatherv_hier_release_retained(); /* release retained hierarchical SHM window before decomposition allocations */
     int i; size_t bytes; double t0, t1;
 

@@ -293,18 +293,26 @@ static constexpr double SIDX_MAX_BOX_GROWTH = 1.0;
 static constexpr double SIDX_FRESH_SEARCH_FRACTION = 0.01;
 
 KOKKOS_INLINE_FUNCTION
-double sidx_tile_looseness(const sfc_tile_t &tile)
+static double sidx_tile_looseness_eval(const double lo[3], const double hi[3],
+                                       const double u_min[3], const double u_max[3],
+                                       double rho, double hmax)
 {
     double w = 0;
     for(int k = 0; k < 3; k++) {
-        const double growth = (tile.u_max[k] - tile.u_min[k]) + 2.0 * tile.rho;
+        const double growth = (u_max[k] - u_min[k]) + 2.0 * rho;
         if(!(growth > 0)) {continue;}
-        double size = tile.hi[k] - tile.lo[k];
-        if(tile.hmax > size) {size = tile.hmax;}
+        double size = hi[k] - lo[k];
+        if(hmax > size) {size = hmax;}
         const double r = (size > 0) ? growth / size : MAX_REAL_NUMBER;
         if(r > w) {w = r;}
     }
     return w;
+}
+
+KOKKOS_INLINE_FUNCTION
+double sidx_tile_looseness(const sfc_tile_t &tile)
+{
+    return sidx_tile_looseness_eval(tile.lo, tile.hi, tile.u_min, tile.u_max, tile.rho, tile.hmax);
 }
 
 /* Concurrent-writer variant: reads mutable motion/reach bounds atomically while other threads
@@ -312,20 +320,14 @@ double sidx_tile_looseness(const sfc_tile_t &tile)
 KOKKOS_INLINE_FUNCTION
 double sidx_tile_looseness_atomic(sfc_tile_t *tile)
 {
-    double w = 0;
-    const double rho  = Kokkos::atomic_load(&tile->rho);
-    const double hmax = Kokkos::atomic_load(&tile->hmax);
+    double u_min[3], u_max[3];
     for(int k = 0; k < 3; k++) {
-        const double u_min = Kokkos::atomic_load(&tile->u_min[k]);
-        const double u_max = Kokkos::atomic_load(&tile->u_max[k]);
-        const double growth = (u_max - u_min) + 2.0 * rho;
-        if(!(growth > 0)) {continue;}
-        double size = tile->hi[k] - tile->lo[k];
-        if(hmax > size) {size = hmax;}
-        const double r = (size > 0) ? growth / size : MAX_REAL_NUMBER;
-        if(r > w) {w = r;}
+        u_min[k] = Kokkos::atomic_load(&tile->u_min[k]);
+        u_max[k] = Kokkos::atomic_load(&tile->u_max[k]);
     }
-    return w;
+    return sidx_tile_looseness_eval(tile->lo, tile->hi, u_min, u_max,
+                                    Kokkos::atomic_load(&tile->rho),
+                                    Kokkos::atomic_load(&tile->hmax));
 }
 
 /* Release one segment.  Its own dirty-tracker registration goes with it, so releasing one segment never

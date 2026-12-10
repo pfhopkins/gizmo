@@ -573,9 +573,47 @@ static unsigned char *g_pending_topnode_placed = NULL; /* [NTopnodes]: 1 if a pa
 static int   g_pending_topnode_n     = 0;
 static int   g_pending_topnode_cap   = 0;
 static int   g_pending_stamp         = 1;
+static constexpr int MB_INLINE_NTASK_MAX = 8192;
+static int   g_mb_counts_inline[MB_INLINE_NTASK_MAX];
+static int   g_mb_offsets_inline[MB_INLINE_NTASK_MAX];
+static int  *g_mb_counts_heap  = NULL;
+static int  *g_mb_offsets_heap = NULL;
+static int   g_mb_heap_cap     = 0;
+
+static int pending_mb_buffers_ensure(int **counts_out, int **offsets_out)
+{
+    if(NTask <= MB_INLINE_NTASK_MAX) {
+        *counts_out = g_mb_counts_inline;
+        *offsets_out = g_mb_offsets_inline;
+        return 1;
+    }
+    if(g_mb_heap_cap >= NTask && g_mb_counts_heap && g_mb_offsets_heap) {
+        *counts_out = g_mb_counts_heap;
+        *offsets_out = g_mb_offsets_heap;
+        return 1;
+    }
+    int *nc = (int *) calloc((size_t)NTask, sizeof(int));
+    int *no = (int *) calloc((size_t)NTask, sizeof(int));
+    if(!nc || !no) {
+        free(nc); free(no);
+        return 0;
+    }
+    free(g_mb_counts_heap); free(g_mb_offsets_heap);
+    g_mb_counts_heap = nc;
+    g_mb_offsets_heap = no;
+    g_mb_heap_cap = NTask;
+    *counts_out = g_mb_counts_heap;
+    *offsets_out = g_mb_offsets_heap;
+    return 1;
+}
 
 static void pending_topnodes_ensure(void)
 {
+    int *mb_c_dummy = NULL, *mb_o_dummy = NULL;
+    if(!pending_mb_buffers_ensure(&mb_c_dummy, &mb_o_dummy)) {
+        gizmo_request_controlled_stop(7717, "pending_topnodes_ensure: host count-buffer allocation failed", __FILE__, __LINE__, __FUNCTION__);
+        return;
+    }
     if(g_pending_topnode_cap == NTopnodes &&
        g_pending_topnode_list && g_pending_topnode_stamp &&
        g_pending_topnode_cover && g_pending_topnode_placed) {return;}
@@ -805,7 +843,10 @@ void gravity_flush_pending_motion_bounds(void)
 {
     /* Every rank enters, with or without pending nodes of its own. */
     if(!gizmo_controlled_stop_local_reason()) {pending_topnodes_ensure();}
-    int *counts = (int *) mymalloc("mb_counts", sizeof(int) * NTask);
+    int *counts = NULL, *offsets = NULL;
+    if(!pending_mb_buffers_ensure(&counts, &offsets)) {
+        gizmo_fatal_fast_exit(7717, "gravity_flush_pending_motion_bounds: host count-buffer allocation failed");
+    }
     int n_local = g_pending_topnode_n;
     const int local_stop = (gizmo_controlled_stop_local_reason() != NULL) ? 1 : 0;
     /* Piggyback the local controlled-stop bit into the existing all-rank count exchange
@@ -813,25 +854,43 @@ void gravity_flush_pending_motion_bounds(void)
      * before find_next_sync_point_and_drift() with zero extra collectives on healthy steps. */
     int msg = local_stop ? -(n_local + 1) : n_local;
     MPI_Allgather(&msg, 1, MPI_INT, counts, 1, MPI_INT, MPI_COMM_WORLD);
-    int total = 0, any_stop = 0;
+    long long total_ll = 0;
+    int any_stop = 0;
     for(int ta = 0; ta < NTask; ta++) {
         if(counts[ta] < 0) {any_stop = 1; counts[ta] = -counts[ta] - 1;}
-        total += counts[ta];
+        total_ll += (long long) counts[ta];
     }
     if(any_stop) {
-        myfree(counts);
         gravity_clear_pending_motion_bounds();
         gizmo_exit_bad_stop_if_requested("kicks:after_motion_bounds");
         return;
     }
-    if(total > 0)
+    if(total_ll > 0)
     {
         struct NodeBound {int node; int placed; MyFloat vmax; MyFloat cover; /* gravity_note_set_positions */
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
             MyFloat divVmax;   /* gravity_note_radius_growth_rates */
 #endif
         };
-        int *offsets = (int *) mymalloc("mb_offsets", sizeof(int) * NTask);
+        const int total_ok = (total_ll <= (long long)INT_MAX
+                              && (size_t)total_ll <= (SIZE_MAX / sizeof(struct NodeBound)));
+        const int total = total_ok ? (int)total_ll : 0;
+        const size_t loc_bytes = gizmo_mymalloc_rounded_size((size_t)(n_local > 0 ? n_local : 1) * sizeof(struct NodeBound));
+        const size_t all_bytes = total_ok ? gizmo_mymalloc_rounded_size((size_t)total * sizeof(struct NodeBound)) : 0;
+        int mb_short_local = (!total_ok || loc_bytes > SIZE_MAX - all_bytes
+                              || !gizmo_alloc_fits_this_rank(loc_bytes + all_bytes, 2)) ? 1 : 0;
+        int mb_short_any = 0;
+        MPI_Allreduce(&mb_short_local, &mb_short_any, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if(mb_short_any) {
+            if(mb_short_local) {
+                gizmo_request_controlled_stop(7717,
+                    "gravity_flush_pending_motion_bounds: insufficient Base arena for motion-bounds exchange",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+            gravity_clear_pending_motion_bounds();
+            gizmo_exit_bad_stop_if_requested("kicks:after_motion_bounds");
+            return;
+        }
         struct NodeBound *loc = (struct NodeBound *) mymalloc("mb_loc", (size_t)(n_local > 0 ? n_local : 1) * sizeof(struct NodeBound));
         struct NodeBound *all = (struct NodeBound *) mymalloc("mb_all", (size_t)total * sizeof(struct NodeBound));
         for(int k = 0; k < n_local; k++)
@@ -871,9 +930,8 @@ void gravity_flush_pending_motion_bounds(void)
                 no = Nodes[no].u.d.father;
             }
         }
-        myfree(all); myfree(loc); myfree(offsets);
+        myfree(all); myfree(loc);
     }
-    myfree(counts);
     gravity_clear_pending_motion_bounds();
 }
 

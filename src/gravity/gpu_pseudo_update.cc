@@ -115,15 +115,30 @@ extern "C" int gpu_force_flag_localnodes(void)
         launch_ok = 0;
     }
     /* Always drain before inspecting the error sentinel or reading bitflags_soa on the host;
-     * a failed fence leaves completion unknown and exits fail-fast per gizmo_fatal.h. */
+     * on a recoverable first-fence exception, attempt a pre-allocated recovery fence and return 1
+     * so forcetree.cc drains at the collective stop poll; hard-exit only if recovery itself fails. */
+    static const std::string g_lbl_flag_localnodes_recover("gpu_force_flag_localnodes_recover");
+    int fence_ok = 1;
     try {
         ex.fence(fence_label);
     } catch(const std::exception &e) {
-        char msg[256];
-        snprintf(msg, sizeof(msg), "gpu_force_flag_localnodes fence failed: %s", e.what());
-        gizmo_fatal_hard_exit_reviewed(90009005, msg, __FILE__, __LINE__, __FUNCTION__);
+        printf("gpu_force_flag_localnodes: fence failed: %s\n", e.what());
+        fence_ok = 0;
     } catch(...) {
-        gizmo_fatal_hard_exit_reviewed(90009005, "gpu_force_flag_localnodes fence failed", __FILE__, __LINE__, __FUNCTION__);
+        printf("gpu_force_flag_localnodes: fence failed\n");
+        fence_ok = 0;
+    }
+    if(!fence_ok) {
+        try {
+            ex.fence(g_lbl_flag_localnodes_recover);
+        } catch(const std::exception &re) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "gpu_force_flag_localnodes recovery fence failed: %s", re.what());
+            gizmo_fatal_hard_exit_reviewed(90009005, msg, __FILE__, __LINE__, __FUNCTION__);
+        } catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009005, "gpu_force_flag_localnodes recovery fence failed", __FILE__, __LINE__, __FUNCTION__);
+        }
+        return 1;
     }
     if(!launch_ok) {
         (void) gizmo_gpu_check_last_error("gpu_force_flag_localnodes", n_leaves);

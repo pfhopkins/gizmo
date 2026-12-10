@@ -3075,7 +3075,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 if(!d_wk_rows || !d_tb_s || !d_nw_s) {
                     if(d_nw_s)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_nw_s);}
                     if(d_tb_s)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_tb_s);}
-                    if(d_wk_rows) {gizmo_gpu_free_device(d_wk_rows);}
+                    if(d_wk_rows) {gizmo_gpu_free_device_unfenced(d_wk_rows);}
                     gpu_particles_arena_invalidate();
                     gizmo_request_controlled_stop(7717,
                         "hydro_evaluate_gpu: could not stage sparse sub-step 0 wakeup pass",
@@ -3085,8 +3085,11 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 if(!gizmo_gpu_copy_to_device_staged(d_wk_rows, wakeup_rows.data(), (size_t)n_wake * sizeof(int))) {
                     Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_nw_s);
                     Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_tb_s);
-                    gizmo_gpu_free_device(d_wk_rows);
+                    gizmo_gpu_free_device_unfenced(d_wk_rows);
                     gpu_particles_arena_invalidate();
+                    gizmo_request_controlled_stop(7717,
+                        "hydro_evaluate_gpu: staged upload for sparse sub-step 0 wakeup pass failed",
+                        __FILE__, __LINE__, __FUNCTION__);
                     return;
                 }
                 memcpy(d_tb_s, TimeBinActive, (size_t)TIMEBINS * sizeof(int));
@@ -3097,10 +3100,39 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 const int     *wk_rows   = d_wk_rows;
                 unsigned char *kWakeupDirty = WakeupDirty;
                 const struct transport_level_rows klevels = levels;
-                gizmo_gpu_kernel_launch("hydro_substep_wakeup_only_kernel", n_wake, KOKKOS_LAMBDA(int w) {
-                    eval_wakeup_row(wk_rows[w], offsets, neighbors, active,
-                                    P_gpu, CellP_gpu, d_tb_s, d_nw_s, kWakeupDirty, klevels);
-                });
+                static const std::string g_lbl_tsub_wk_kernel("hydro_substep_wakeup_only_kernel");
+                static const std::string g_lbl_tsub_wk_fence("hydro_substep_wakeup_only_fence");
+                int wk_launch_ok = 1;
+                try {
+                    GIZMO_GPU_ENSURE_ALL_FRESH();
+                    Kokkos::parallel_for(g_lbl_tsub_wk_kernel, n_wake, KOKKOS_LAMBDA(int w) {
+                        eval_wakeup_row(wk_rows[w], offsets, neighbors, active,
+                                        P_gpu, CellP_gpu, d_tb_s, d_nw_s, kWakeupDirty, klevels);
+                    });
+                    Kokkos::fence(g_lbl_tsub_wk_fence);
+                } catch(...) {
+                    wk_launch_ok = 0;
+                    try {
+                        Kokkos::fence(g_substep_release_recover_lbl);
+                    } catch(...) {
+                        gizmo_fatal_hard_exit_reviewed(90009003,
+                            "hydro_evaluate_gpu: wakeup pass recovery fence failed",
+                            __FILE__, __LINE__, __FUNCTION__);
+                    }
+                }
+                const int wk_dev_err = gizmo_gpu_check_last_error("hydro_substep_wakeup_only_kernel", n_wake);
+                if(!wk_launch_ok || wk_dev_err != 0) {
+                    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_nw_s);
+                    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_tb_s);
+                    gizmo_gpu_free_device_unfenced(d_wk_rows);
+                    gpu_particles_arena_invalidate();
+                    if(!wk_launch_ok) {
+                        gizmo_request_controlled_stop(7717,
+                            "hydro_evaluate_gpu: sparse sub-step 0 wakeup kernel launch/fence failed",
+                            __FILE__, __LINE__, __FUNCTION__);
+                    }
+                    return;
+                }
                 if(*d_nw_s) {NeedToWakeupParticles_local = 1;}
                 g_hydro_eval_last_call_had_wakeup = (*d_nw_s != 0) ? 1 : 0;
                 if(P_gpu != P_host) {
@@ -3114,7 +3146,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 }
                 Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_nw_s);
                 Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_tb_s);
-                gizmo_gpu_free_device(d_wk_rows);
+                gizmo_gpu_free_device_unfenced(d_wk_rows);
                 gpu_particles_arena_invalidate();
             }
         } else {
