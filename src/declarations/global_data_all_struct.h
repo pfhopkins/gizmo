@@ -249,6 +249,11 @@ struct global_data_all_processes
 				   of all particles, and limits the timestep such that the rms displacement is a fraction of the mean particle separation (determined from the particle mass and the cosmological parameters). This parameter specifies this fraction. */
   int WorkingMemoryPoolSize;		/*!< Per-MPI-task size in MB of the working memory pool, the scoped last-in-first-out arena mymalloc hands blocks out of.  NOT a total memory budget: the particle arrays, the tree, device scratch and the transport buffers are allocated outside it and accounted separately.  Worked out by the code from the tenants that actually draw on it, unless the parameter file asks for a size, in which case that size is used untouched. */
   int NeighborLoopModeBThresholdSum;	/*!< optional Mode-A/B dispatch threshold on the summed active-neighbor count; -1 = unset (each loop's built-in default) */
+#ifdef ML_LOCAL_ISLANDS
+  double ML_IslandDtCutFrac;		/*!< optional candidate timestep cut: >0 scales dt_med (can be >1.0 for whole-system), <0 scales |val|*MaxSizeTimestep, 0 selects all eligible collisionless particles; default 0.65 */
+  double ML_IslandMaxResid;		/*!< optional max mass-weighted relative L1 force residual for Tier-2 smooth-potential admission; default 0.25 */
+  double ML_IslandWindowTdyn;		/*!< optional target island window duration in units of t_dyn (still capped by MaxSizeTimestep, PM step, tides, and KDK stability); default 1.5 */
+#endif
   int NeighborLoopModeBThresholdMax;	/*!< optional Mode-A/B dispatch threshold on the max-rank active-neighbor count; -1 = unset (each loop's built-in default) */
   int NeighborLoopModeDThresholdSum;	/*!< optional lower bound on the summed active count for Mode D on the calls Mode B does not take; -1 = unset (= 0) */
   int NeighborLoopModeDThresholdMax;	/*!< optional lower bound on the max-rank active count for Mode D on the calls Mode B does not take; -1 = unset (= the built-in 100000) */

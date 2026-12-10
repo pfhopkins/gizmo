@@ -24,7 +24,7 @@ namespace {
 
 constexpr int    ML_ISL_MIN_MEMBERS = 32;
 constexpr int    ML_ISL_DIRECT_MAX  = 256;    /* Tier 1 exact direct-sum ceiling (N>256 uses O(N) Tier 2 only) */
-constexpr int    ML_ISL_MAX_MEMBERS = 65536;  /* Tier 2 O(N) distributed smooth-potential ceiling */
+constexpr int    ML_ISL_MAX_MEMBERS = 262144; /* Tier 2 O(N) distributed smooth-potential ceiling (256k) */
 constexpr double ML_ISL_GAMMA_TIER2 = 0.12;   /* max tidal ratio for small-cluster Tier 2 jump */
 constexpr double ML_ISL_GAMMA_MAX   = 0.35;   /* max tidal ratio for any island */
 constexpr double ML_ISL_VIR_TOL     = 0.35;   /* |2T/|W| - 1| tolerance for Tier 2 */
@@ -472,8 +472,9 @@ static bool solve_11x11(double A[11][11], double rhs[11], double theta[11])
 /* Distributed O(N_loc) fit of 5-knot non-negative radial + tapered quadrupole local potential
  * directly to GIZMO's GravAccel across all MPI ranks (zero gather/scatter; 1 MPI_Allreduce of 77 doubles). */
 static double fit_island_smooth_potential(LocalIslandDesc &d, const std::vector<int> &loc_idx,
-                                          double &out_W_vir, double &out_T_kin)
+                                          double &out_W_vir, double &out_T_kin, bool &out_fit_ok)
 {
+    out_fit_ok = false;
     static constexpr double kKnotMult[5] = {0.15, 0.40, 1.00, 2.50, 6.00};
     for(int b = 0; b < 5; b++) {d.phi_s[b] = std::max(1.0e-6, kKnotMult[b] * d.r50);}
     d.phi_s[5] = 1.0; d.phi_c[5] = 0.0;
@@ -630,7 +631,13 @@ static double fit_island_smooth_potential(LocalIslandDesc &d, const std::vector<
         loc_res[1] += m * ym;
     }
     MPI_Allreduce(loc_res, glob_res, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    d.force_resid = (glob_res[1] > 1.0e-30) ? (glob_res[0] / glob_res[1]) : 9.99;
+    if(glob_res[1] > 1.0e-30 && std::isfinite(glob_res[0])) {
+        d.force_resid = glob_res[0] / glob_res[1];
+        out_fit_ok = std::isfinite(d.force_resid);
+    } else {
+        d.force_resid = 9.99;
+        out_fit_ok = false;
+    }
     return d.force_resid;
 }
 
@@ -952,32 +959,49 @@ static void discover_bound_islands(bool force_pass2 = false)
     }
     const double dt_med = pow(2.0, ((double)(med_bin - 128) + 0.5) * 0.25);
 
-    /* Two-pass bounded multi-scale discovery:
-     *   Pass 1 (compact/deep-rung): dt <= 0.35 * dt_med, capped <= 16384.
-     *   Pass 2 (large-core/1-rung): dt <= 0.65 * dt_med, capped <= 32768.
-     * If Pass 1 finds fewer than 50% of the Pass-2 fast population (e.g. a 2-bin galaxy merger
-     * where dt_52 / dt_53 = 0.5 splits across 0.35), fall through to Pass 2 so the whole rung is captured. */
-    auto select_dt_cut = [&](double frac_med, long long max_cands, long long &out_cnt) -> double {
-        long long c = 0;
-        double cut = 0.0;
-        for(int b = 0; b < N_DT_BINS; b++) {
-            const double dt_hi = pow(2.0, ((double)(b - 128) + 1.0) * 0.25);
-            if(dt_hi > frac_med * dt_med) {break;}
-            if(c + glob_hist[b] > max_cands && c >= ML_ISL_MIN_MEMBERS) {break;}
-            c += glob_hist[b];
-            cut = dt_hi;
+    /* Candidate timestep cutoff controlled by All.ML_IslandDtCutFrac (default 0.65):
+     *   0 < frac <= 1.0 : default two-pass compact/core discovery relative to dt_med
+     *   frac > 1.0      : broad/whole-system discovery up to frac * dt_med (cap ML_ISL_MAX_MEMBERS)
+     *   frac < 0.0      : discovery relative to MaxSizeTimestep: dt_grav <= |frac| * dt_max_phys
+     *   frac == 0.0     : whole-system mode (all eligible collisionless particles up to ML_ISL_MAX_MEMBERS) */
+    const double user_frac = All.ML_IslandDtCutFrac;
+    double pass_cuts[2] = {0.0, 0.0};
+    if(user_frac > 0.0 && user_frac <= 1.0) {
+        auto select_dt_cut = [&](double frac_med, long long max_cands, long long &out_cnt) -> double {
+            long long c = 0;
+            double cut = 0.0;
+            for(int b = 0; b < N_DT_BINS; b++) {
+                const double dt_hi = pow(2.0, ((double)(b - 128) + 1.0) * 0.25);
+                if(dt_hi > frac_med * dt_med) {break;}
+                if(c + glob_hist[b] > max_cands && c >= ML_ISL_MIN_MEMBERS) {break;}
+                c += glob_hist[b];
+                cut = dt_hi;
+            }
+            out_cnt = c;
+            return (c >= ML_ISL_MIN_MEMBERS) ? cut : 0.0;
+        };
+        long long cnt1 = 0, cnt2 = 0;
+        const double frac1 = std::min(0.35, 0.54 * user_frac);
+        const double cut1 = select_dt_cut(frac1, 16384LL, cnt1);
+        const double cut2 = select_dt_cut(user_frac, 32768LL, cnt2);
+        const bool use_pass1 = (!force_pass2) && (cut1 > 0.0) && (cnt2 == 0 || cnt2 > 3 * cnt1 || 2 * cnt1 >= cnt2);
+        g_isl.last_discover_used_pass1 = use_pass1 ? 1 : 0;
+        pass_cuts[0] = use_pass1 ? cut1 : cut2;
+        pass_cuts[1] = use_pass1 ? cut2 : 0.0;
+    } else {
+        double dt_target = 1.0e30;
+        if(user_frac > 1.0) {
+            dt_target = user_frac * dt_med;
+        } else if(user_frac < 0.0) {
+            const double dt_max_phys = All.ComovingIntegrationOn
+                ? (All.MaxSizeTimestep / std::max(hubble_function(All.Time), 1.0e-30))
+                : All.MaxSizeTimestep;
+            dt_target = fabs(user_frac) * dt_max_phys;
         }
-        out_cnt = c;
-        return (c >= ML_ISL_MIN_MEMBERS) ? cut : 0.0;
-    };
-
-    long long cnt1 = 0, cnt2 = 0;
-    const double cut1 = select_dt_cut(0.35, 16384LL, cnt1);
-    const double cut2 = select_dt_cut(0.65, 32768LL, cnt2);
-    /* Use Pass 1 when not forced to Pass 2 and it cleanly isolates a deep-rung sub-population. */
-    const bool use_pass1 = (!force_pass2) && (cut1 > 0.0) && (cnt2 == 0 || cnt2 > 3 * cnt1 || 2 * cnt1 >= cnt2);
-    g_isl.last_discover_used_pass1 = use_pass1 ? 1 : 0;
-    double pass_cuts[2] = {use_pass1 ? cut1 : cut2, use_pass1 ? cut2 : 0.0};
+        g_isl.last_discover_used_pass1 = 0;
+        pass_cuts[0] = dt_target;
+        pass_cuts[1] = 0.0;
+    }
 
     std::vector<CandRec> loc_cands;
     int loc_nc = 0, tot_nc = 0;
@@ -987,27 +1011,37 @@ static void discover_bound_islands(bool force_pass2 = false)
     for(int pass = 0; pass < 2; pass++) {
         const double dt_cut = pass_cuts[pass];
         if(!(dt_cut > 0.0)) {continue;}
-        loc_cands.clear();
+        /* Count matches BEFORE allocating loc_cands so an over-cap whole-system pass never blows memory. */
+        long long loc_cnt64 = 0, tot_nc64 = 0;
+        const bool all_elig_mode = (user_frac == 0.0);
         for(int idx : ActiveParticleList) {
             if(!is_island_eligible_type(idx)) {continue;}
+            if(all_elig_mode) {loc_cnt64++; continue;}
             const double dtg = dt_grav_of(idx);
-            if(dtg > 0.0 && dtg <= dt_cut) {
-                CandRec c;
-                c.pos[0] = P[idx].Pos[0]; c.pos[1] = P[idx].Pos[1]; c.pos[2] = P[idx].Pos[2];
-                c.vel[0] = P[idx].Vel[0]; c.vel[1] = P[idx].Vel[1]; c.vel[2] = P[idx].Vel[2];
-                c.acc_mag = P[idx].GravAccel.norm();
-                c.mass = P[idx].Mass;
-                c.h_soft = All.ForceSoftening[P[idx].Type];
-                c.rank = ThisTask;
-                c.idx = idx;
-                loc_cands.push_back(c);
+            if(dtg > 0.0 && dtg <= dt_cut) {loc_cnt64++;}
+        }
+        MPI_Allreduce(&loc_cnt64, &tot_nc64, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        if(tot_nc64 > g_isl.stat_cands_max) {g_isl.stat_cands_max = tot_nc64;}
+        if(tot_nc64 < ML_ISL_MIN_MEMBERS || tot_nc64 > (long long)ML_ISL_MAX_MEMBERS) {continue;}
+        loc_cands.clear();
+        loc_cands.reserve((size_t)loc_cnt64);
+        for(int idx : ActiveParticleList) {
+            if(!is_island_eligible_type(idx)) {continue;}
+            if(!all_elig_mode) {
+                const double dtg = dt_grav_of(idx);
+                if(!(dtg > 0.0 && dtg <= dt_cut)) {continue;}
             }
+            CandRec c;
+            c.pos[0] = P[idx].Pos[0]; c.pos[1] = P[idx].Pos[1]; c.pos[2] = P[idx].Pos[2];
+            c.vel[0] = P[idx].Vel[0]; c.vel[1] = P[idx].Vel[1]; c.vel[2] = P[idx].Vel[2];
+            c.acc_mag = P[idx].GravAccel.norm();
+            c.mass = P[idx].Mass;
+            c.h_soft = All.ForceSoftening[P[idx].Type];
+            c.rank = ThisTask;
+            c.idx = idx;
+            loc_cands.push_back(c);
         }
         loc_nc = (int)loc_cands.size();
-        long long loc_nc64 = (long long)loc_nc, tot_nc64 = 0;
-        MPI_Allreduce(&loc_nc64, &tot_nc64, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-        if(tot_nc64 > g_isl.stat_cands_max) {g_isl.stat_cands_max = tot_nc64;}
-        if(tot_nc64 < ML_ISL_MIN_MEMBERS || tot_nc64 > 65536LL) {continue;}
         tot_nc = (int)tot_nc64;
         break;
     }
@@ -1472,7 +1506,8 @@ void ml_local_islands_prepare_step(double dt_disp)
 
             /* 1. Fit 11-param conservative smooth local potential Phi_k directly to GIZMO's GravAccel in O(N_loc)! */
             double W_vir = 0.0, T_kin = 0.0;
-            const double force_resid = fit_island_smooth_potential(d, loc_idx, W_vir, T_kin);
+            bool fit_ok = false;
+            const double force_resid = fit_island_smooth_potential(d, loc_idx, W_vir, T_kin, fit_ok);
             d.tdyn = sqrt((a_fac * a_fac * a_fac) * (d.r50 * d.r50 * d.r50) / std::max(All.G * d.mass, 1.0e-12));
             /* Physical virial ratio: canonical velocity v_canon = a * v_phys -> 2 T_phys / |W_phys| = 2 T_canon / (a * |W_comov|) */
             d.virial = (W_vir < -1.0e-12) ? (2.0 * T_kin / (a_fac * fabs(W_vir))) : 9.99;
@@ -1579,13 +1614,15 @@ void ml_local_islands_prepare_step(double dt_disp)
 
             int bin = 0;
             integertime ti_bin = 0;
+            const double resid_max = (All.ML_IslandMaxResid > 0.0) ? All.ML_IslandMaxResid : ML_ISL_RESID_MAX;
+            const double win_tdyn  = (All.ML_IslandWindowTdyn > 0.0) ? All.ML_IslandWindowTdyn : 1.5;
             if(is_large_core) {
-                if(force_resid > ML_ISL_RESID_MAX) {
+                if(!fit_ok || force_resid > resid_max) {
                     g_isl.total_refused_islands++; g_isl.stat_refused_resid++;
                     retire_island();
                     continue;
                 }
-                if(!align_window_bin(std::min(1.5 * d.tdyn, dt_t2_stab_cap), bin, ti_bin) || bin < glob_min_bin + 1) {
+                if(!align_window_bin(std::min(win_tdyn * d.tdyn, dt_t2_stab_cap), bin, ti_bin) || bin < glob_min_bin + 1) {
                     retire_island();
                     continue;
                 }
@@ -1597,15 +1634,18 @@ void ml_local_islands_prepare_step(double dt_disp)
                 /* Compact cluster (N <= 256): try ML-advised Tier-2 smooth KDK when quiet & well-fitted,
                  * otherwise fall back to exact O(N^2) direct-sum Tier 1 (cost-gated BEFORE paying O(N^2)!). */
                 bool use_t2 = false;
-                const bool quiet_virial = (fabs(d.virial - 1.0) <= ML_ISL_VIR_TOL)
+                const double compact_resid_lim = std::max(0.38, resid_max);
+                const bool quiet_virial = fit_ok
+                                       && (fabs(d.virial - 1.0) <= ML_ISL_VIR_TOL)
                                        && (gamma_nb <= ML_ISL_GAMMA_TIER2)
-                                       && (force_resid <= 0.38);
+                                       && (force_resid <= compact_resid_lim);
                 if(quiet_virial && g_isl.advisor.n_updates >= 16) {
                     g_isl.tier2_eligible_count++;
                     const bool shadow_audit = ((g_isl.tier2_eligible_count % 16) == 0);
                     int bin2 = 0;
                     integertime ti_bin2 = 0;
-                    if(!shadow_audit && align_window_bin(std::min(2.0 * d.tdyn, dt_t2_stab_cap), bin2, ti_bin2) && bin2 >= glob_min_bin + 1) {
+                    const double t2_compact_win = std::min(std::max(2.0, win_tdyn) * d.tdyn, dt_t2_stab_cap);
+                    if(!shadow_audit && align_window_bin(t2_compact_win, bin2, ti_bin2) && bin2 >= glob_min_bin + 1) {
                         const double dD2 = isl_table_factor(DriftTable, (long long)All.Ti_Current,
                                                             (long long)(All.Ti_Current + ti_bin2));
                         const double dt_phys2 = All.ComovingIntegrationOn ? fabs(dD2) * a_fac * a_fac : fabs(dD2);
@@ -1625,8 +1665,8 @@ void ml_local_islands_prepare_step(double dt_disp)
                     const Vec3<double> a_com_v{d.com_acc[0], d.com_acc[1], d.com_acc[2]};
                     for(int i : loc_idx) {P[i].ML_IslandExtAccel = a_com_v;}
                 } else {
-                    /* Cost-gate Tier 1 BEFORE paying for opening O(N^2) direct-sum force split! */
-                    if(!align_window_bin(1.5 * d.tdyn, bin, ti_bin) || bin < glob_min_bin + 2) {
+                    /* Cost-gate Tier 1 BEFORE paying for opening O(N^2) direct-sum force split (cap <= 6.4 tdyn = 128 substeps)! */
+                    if(!align_window_bin(std::min(win_tdyn, 6.4) * d.tdyn, bin, ti_bin) || bin < glob_min_bin + 2) {
                         retire_island();
                         continue;
                     }
