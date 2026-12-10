@@ -425,16 +425,28 @@ static int sidx_widen_all_levels(gpu_index_segment_t *seg)
     const int *level_nodes = seg->d_level_nodes;
     /* Each level reads the one below it.  The levels are launched in order on one execution space instance, which runs
      * them in order, so the host waits once, after the last. */
-    for(int L = 0; L < seg->nlevels; L++) {
-        Kokkos::parallel_for("sidx_widen_level",
-                             Kokkos::RangePolicy<>(seg->h_level_offsets[L], seg->h_level_offsets[L + 1]),
-                             KOKKOS_LAMBDA(int q) {
-            tile_bvh_node_t *node = &bvh[level_nodes[q]];
-            if(node->left < 0) {sidx_widen_plain(node, tiles[-(node->left + 1)]);}
-            else {sidx_widen_plain(node, bvh[node->left]); sidx_widen_plain(node, bvh[node->right]);}
-        });
+    try {
+        for(int L = 0; L < seg->nlevels; L++) {
+            Kokkos::parallel_for("sidx_widen_level",
+                                 Kokkos::RangePolicy<>(seg->h_level_offsets[L], seg->h_level_offsets[L + 1]),
+                                 KOKKOS_LAMBDA(int q) {
+                tile_bvh_node_t *node = &bvh[level_nodes[q]];
+                if(node->left < 0) {sidx_widen_plain(node, tiles[-(node->left + 1)]);}
+                else {sidx_widen_plain(node, bvh[node->left]); sidx_widen_plain(node, bvh[node->right]);}
+            });
+        }
+        Kokkos::fence("sidx_widen_all_levels");
+    } catch(const std::exception &) {
+        try { Kokkos::fence("sidx_widen_all_levels_recover"); }
+        catch(const std::exception &) {
+            gizmo_fatal_fast_exit(7711, "sidx_widen_all_levels: recovery fence failed after Kokkos exception");
+        }
+        seg->rebuild_needed = 1;
+        sidx_clear_pending_motion();
+        gizmo_request_controlled_stop(7711, "GPU neighbor-index BVH widen raised a device exception",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return 1;
     }
-    Kokkos::fence("sidx_widen_all_levels");
     if(gizmo_gpu_check_last_error("sidx_widen_level", seg->nlevels)) {
         seg->rebuild_needed = 1;
         return 1;
@@ -1942,8 +1954,9 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
     const int source_base = seg->source_base, source_end = seg->source_base + seg->source_count;
     const int type_bitmask = idx->cache_tbm;
 
-    /* Count actual kept-index members (including retirement records) before sizing bulk upload
-     * or BVH-sweep cost so large star/DM-only kick batches do zero GPU staging and zero sweeps. */
+    /* Count actual kept-index members before sizing bulk upload or BVH-sweep cost so large
+     * star/DM-only kick batches do zero GPU staging and zero sweeps. Mixed batches compact
+     * valid indices in bounded chunks (<= SIDX_RAISE_CHUNK) without allocating O(n_valid) scratch. */
     int n_valid = 0;
 #ifdef _OPENMP
     #pragma omp parallel for schedule(static) reduction(+:n_valid) if(n >= 4096)
@@ -1953,49 +1966,14 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
     }
     if(n_valid <= 0) {return;}
 
-    std::vector<int> valid_idx;
-    const int *src_idx = idx_host;
-    int n_eff = n;
-    if(n_valid < n) {
-        try {
-            valid_idx.reserve((size_t) n_valid);
-            for(int k = 0; k < n; k++) {
-                const int j = idx_host[k];
-                if(sidx_motion_index_valid(j, source_base, source_end, type_bitmask)) {
-                    valid_idx.push_back(j);
-                }
-            }
-        } catch(const std::bad_alloc &) {
-            std::vector<int>().swap(valid_idx);
-            int fault = 0;
-#ifdef _OPENMP
-            #pragma omp parallel for schedule(static) reduction(|:fault) if(n >= 1024)
-#endif
-            for(int k = 0; k < n; k++) {
-                SidxRaiseRecord r_chk;
-                fault |= sidx_prepare_motion_record(r_chk, idx_host[k], source_base, source_end, type_bitmask);
-            }
-            seg->rebuild_needed = 1;
-            sidx_clear_pending_motion();
-            if(fault) {
-                gizmo_request_controlled_stop(7740, "a particle kept in the neighbour index has a velocity that is not finite, "
-                                              "so no search can bound where it is", __FILE__, __LINE__, __FUNCTION__);
-            }
-            return;
-        }
-        src_idx = valid_idx.data();
-        n_eff = (int) valid_idx.size();
-        if(n_eff <= 0) {return;}
-    }
-
     auto validate_and_rebuild = [&]() {
         int fault = 0;
 #ifdef _OPENMP
-        #pragma omp parallel for schedule(static) reduction(|:fault) if(n_eff >= 1024)
+        #pragma omp parallel for schedule(static) reduction(|:fault) if(n >= 1024)
 #endif
-        for(int k = 0; k < n_eff; k++) {
+        for(int k = 0; k < n; k++) {
             SidxRaiseRecord r_chk;
-            fault |= sidx_prepare_motion_record(r_chk, src_idx[k], source_base, source_end, type_bitmask);
+            fault |= sidx_prepare_motion_record(r_chk, idx_host[k], source_base, source_end, type_bitmask);
         }
         seg->rebuild_needed = 1;
         sidx_clear_pending_motion();
@@ -2009,12 +1987,12 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
         g_step_sidx_pending_motion = new (std::nothrow) std::vector<SidxRaiseRecord>();
         if(!g_step_sidx_pending_motion) {validate_and_rebuild(); return;}
     }
-    const int chunk_max = (n_eff < SIDX_RAISE_CHUNK) ? n_eff : SIDX_RAISE_CHUNK;
-    const size_t total_expected = g_step_sidx_pending_motion->size() + (size_t) n_eff;
+    const int chunk_max = (n_valid < SIDX_RAISE_CHUNK) ? n_valid : SIDX_RAISE_CHUNK;
+    const size_t total_expected = g_step_sidx_pending_motion->size() + (size_t) n_valid;
     /* Bulk fast path (total_expected >= SIDX_PENDING_MOTION_CAP): flush any queued pending
      * records first (which may grow g_sidx_raise_ws), then size g_sidx_raise_ws (~20 MiB max
-     * device + ~20 MiB pinned host) and stream the compacted valid batch in bounded chunks. Use
-     * the touched-tiles vs BVH-size cost model to choose between per-chunk ancestor walks and a
+     * device + ~20 MiB pinned host) and stream valid records in bounded chunks. Use the
+     * touched-tiles vs BVH-size cost model to choose between per-chunk ancestor walks and a
      * deferred full-BVH sweep so a small spill over the pending cap never sweeps the whole BVH. */
     if(total_expected >= SIDX_PENDING_MOTION_CAP) {
         GIZMO_GPU_ENSURE_ALL_FRESH();
@@ -2053,19 +2031,53 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
         }
         SidxRaiseRecord *h_rec = g_sidx_raise_ws.h_rec;
         const int h_pinned = g_sidx_raise_ws.h_pinned;
+        std::vector<int> chunk_idx;
+        if(n_valid < n) {
+            try { chunk_idx.resize((size_t) chunk_max); }
+            catch(const std::bad_alloc &) { std::vector<int>().swap(chunk_idx); }
+        }
         int any_applied = 0;
-        for(int base = 0; base < n_eff; base += chunk_max) {
-            const int nc = (n_eff - base < chunk_max) ? (n_eff - base) : chunk_max;
-            int fault = 0;
+        int pos = 0;
+        while(pos < n) {
             if(any_applied && use_bvh_sweep && checked_bulk_fence("sidx_raise_bulk_reuse", chunk_max) != 0) {
                 if(!gizmo_controlled_stop_code()) {validate_and_rebuild();}
                 return;
             }
+            int nc = 0;
+            int fault = 0;
+            if(n_valid == n) {
+                nc = (n - pos < chunk_max) ? (n - pos) : chunk_max;
+                const int base = pos;
+                pos += nc;
 #ifdef _OPENMP
-            #pragma omp parallel for schedule(static) reduction(|:fault) if(nc >= 1024)
+                #pragma omp parallel for schedule(static) reduction(|:fault) if(nc >= 1024)
 #endif
-            for(int k = 0; k < nc; k++) {
-                fault |= sidx_prepare_motion_record(h_rec[k], src_idx[base + k], source_base, source_end, type_bitmask);
+                for(int k = 0; k < nc; k++) {
+                    fault |= sidx_prepare_motion_record(h_rec[k], idx_host[base + k], source_base, source_end, type_bitmask);
+                }
+            } else if(!chunk_idx.empty()) {
+                int *cptr = chunk_idx.data();
+                while(pos < n && nc < chunk_max) {
+                    const int j = idx_host[pos++];
+                    if(sidx_motion_index_valid(j, source_base, source_end, type_bitmask)) {
+                        cptr[nc++] = j;
+                    }
+                }
+                if(nc <= 0) {break;}
+#ifdef _OPENMP
+                #pragma omp parallel for schedule(static) reduction(|:fault) if(nc >= 1024)
+#endif
+                for(int k = 0; k < nc; k++) {
+                    fault |= sidx_prepare_motion_record(h_rec[k], cptr[k], source_base, source_end, type_bitmask);
+                }
+            } else {
+                while(pos < n && nc < chunk_max) {
+                    const int j = idx_host[pos++];
+                    if(sidx_motion_index_valid(j, source_base, source_end, type_bitmask)) {
+                        fault |= sidx_prepare_motion_record(h_rec[nc++], j, source_base, source_end, type_bitmask);
+                    }
+                }
+                if(nc <= 0) {break;}
             }
             if(fault) {
                 seg->rebuild_needed = 1;
@@ -2080,7 +2092,7 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
             }
             any_applied = 1;
         }
-        if(any_applied && use_bvh_sweep && checked_bulk_fence("sidx_raise_bulk_done", n_eff) != 0) {return;}
+        if(any_applied && use_bvh_sweep && checked_bulk_fence("sidx_raise_bulk_done", n_valid) != 0) {return;}
         if(any_applied && use_bvh_sweep && sidx_widen_all_levels(seg) != 0) {seg->rebuild_needed = 1;}
         return;
     }
@@ -2088,11 +2100,42 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
     std::vector<SidxRaiseRecord> tmp;
     try {tmp.resize((size_t) chunk_max);} catch(const std::bad_alloc &) {validate_and_rebuild(); return;}
     int fault = 0;
+    int nc = 0;
+    if(n_valid == n) {
+        nc = n_valid;
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(static) reduction(|:fault) if(n_eff >= 1024)
+        #pragma omp parallel for schedule(static) reduction(|:fault) if(nc >= 1024)
 #endif
-    for(int k = 0; k < n_eff; k++) {
-        fault |= sidx_prepare_motion_record(tmp[(size_t) k], src_idx[k], source_base, source_end, type_bitmask);
+        for(int k = 0; k < nc; k++) {
+            fault |= sidx_prepare_motion_record(tmp[(size_t) k], idx_host[k], source_base, source_end, type_bitmask);
+        }
+    } else {
+        std::vector<int> chunk_idx;
+        try { chunk_idx.reserve((size_t) chunk_max); }
+        catch(const std::bad_alloc &) { std::vector<int>().swap(chunk_idx); }
+        if(chunk_idx.capacity() >= (size_t) chunk_max) {
+            for(int k = 0; k < n && nc < chunk_max; k++) {
+                const int j = idx_host[k];
+                if(sidx_motion_index_valid(j, source_base, source_end, type_bitmask)) {
+                    chunk_idx.push_back(j);
+                    nc++;
+                }
+            }
+            const int *cptr = chunk_idx.data();
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static) reduction(|:fault) if(nc >= 1024)
+#endif
+            for(int k = 0; k < nc; k++) {
+                fault |= sidx_prepare_motion_record(tmp[(size_t) k], cptr[k], source_base, source_end, type_bitmask);
+            }
+        } else {
+            for(int k = 0; k < n && nc < chunk_max; k++) {
+                const int j = idx_host[k];
+                if(sidx_motion_index_valid(j, source_base, source_end, type_bitmask)) {
+                    fault |= sidx_prepare_motion_record(tmp[(size_t) nc++], j, source_base, source_end, type_bitmask);
+                }
+            }
+        }
     }
     if(fault) {
         seg->rebuild_needed = 1;
@@ -2102,7 +2145,7 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
         return;
     }
     try {
-        for(int k = 0; k < n_eff; k++) {
+        for(int k = 0; k < nc; k++) {
             if(tmp[(size_t) k].j >= 0) {g_step_sidx_pending_motion->push_back(tmp[(size_t) k]);}
         }
     } catch(const std::bad_alloc &) {

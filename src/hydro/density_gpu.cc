@@ -1711,8 +1711,8 @@ int hydro_substep_dev_cache_unpack_ghosts_direct(const int *slots, const char *b
 #endif
         for(int k = 0; k < n; k++) {
             const int s = slots[k];
-            if(s < 0) {continue;}
-            if(s < max_slots && tg_beg < tg_end && std::binary_search(tg_beg, tg_end, s)) {continue;}
+            if(s < 0 || s >= max_slots) {continue;}
+            if(tg_beg < tg_end && std::binary_search(tg_beg, tg_end, s)) {continue;}
             const char *p = buf + (size_t)k * TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE_BYTES;
             transport_substep_direct_ghost_unpack_wire(p, CellP[s].Rad_E_gamma_Pred,
                                                        &CellP[s].Rad_Kappa[RT_FREQ_BIN_INFRARED],

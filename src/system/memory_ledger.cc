@@ -354,8 +354,10 @@ static void report_memory_ledger_impl(const char *when, int always)
            where the reserved-vs-touched gap shows up. */
         if(node_vm[0] > 0 || node_vm[1] > 0)
             n += snprintf(buf + n, (n < (int) sizeof(buf)) ? sizeof(buf) - n : 0,
-                          "  commit: virtual %.0f | resident %.0f | Committed_AS %.0f of %.0f physical\n",
-                          node_vm[0] / 1024.0, node_vm[1] / 1024.0, committed_kb / 1024.0, mem_total_kb / 1024.0);
+                          "  commit: virtual %.0f | summed-rank-RSS %.0f (shared %.0f counted per mapping rank) | Committed_AS %.0f of %.0f physical\n",
+                          node_vm[0] / 1024.0, node_vm[1] / 1024.0,
+                          node_family_bytes[GIZMO_MEM_SHARED_HOST] / (1024.0 * 1024.0),
+                          committed_kb / 1024.0, mem_total_kb / 1024.0);
         /* Kokkos observed is a SUPERSET of the pools above and is never summed with them; the
            residual against them is neighbour/ghost/scratch plus Kokkos internal caching. */
         if(!gizmo_kokkos_mem_available())
