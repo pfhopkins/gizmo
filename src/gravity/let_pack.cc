@@ -65,6 +65,33 @@
 #include "forcetree.h"          /* force_tree_grow_foreign_storage */
 #include "gpu_topology_finalize.h"       /* gpu_tree_alloc_bytes / gpu_tree_free_bytes */
 #include "gpu_gravity_tree.h"            /* suns_backup: the tree's own direct-child slots; the node mirror's foreign capacity */
+#include "gpu_topology_build.h"          /* gpu_topology_build_copy_particle_topleaf */
+
+static void let_collect_owned_topleaves(std::vector<int> &out)
+{
+    out.clear();
+    if(DomainStartList && DomainEndList && All.DomainSegmentsPerRank > 0)
+    {
+        const int segs = All.DomainSegmentsPerRank;
+        for(int m = 0; m < segs; m++)
+        {
+            const int s0 = DomainStartList[ThisTask * segs + m];
+            const int s1 = DomainEndList[ThisTask * segs + m];
+            for(int t = s0; t <= s1; t++)
+            {
+                if(t >= 0 && t < NTopleaves && DomainTask[t] == ThisTask) {out.push_back(t);}
+            }
+        }
+        if(segs > 1 && out.size() > 1) {std::sort(out.begin(), out.end());}
+    }
+    else
+    {
+        for(int t = 0; t < NTopleaves; t++)
+        {
+            if(DomainTask[t] == ThisTask) {out.push_back(t);}
+        }
+    }
+}
 
 
 
@@ -195,7 +222,7 @@ enum {LET_TARGET_NONE = -1, LET_TARGET_UNBUCKETABLE = -2};
 /* One local particle as a target of the receiver cover: the top-leaf whose box contains it (owned or not), or
  * LET_TARGET_NONE when it is no target of this tree, or LET_TARGET_UNBUCKETABLE when its Father chain reaches no
  * top-leaf.  For a top-leaf, *oa, *soft and *disp are its opening scalars. */
-static inline int let_target_classify(int i, const int *tl_lookup, double *oa, double *soft, double *disp)
+static inline int let_target_classify(int i, const int *tl_lookup, int pre_tl, double *oa, double *soft, double *disp)
 {
     if(P[i].Mass <= 0) {return LET_TARGET_NONE;}
     const int t = P[i].Type;
@@ -209,15 +236,23 @@ static inline int let_target_classify(int i, const int *tl_lookup, double *oa, d
      * so nothing is skipped there. */
     if(Father[i] < 0) {return LET_TARGET_NONE;}
 
-    /* Map particle -> the topleaf whose box contains it, via the Father chain. Top-tree leaves do
-     * not nest, so the chain passes through EXACTLY ONE topleaf (the containing one) before climbing
-     * internal top-tree nodes to the root -- the first topleaf reached IS that topleaf. */
-    int tl = -1, no = Father[i], guard = 0;
-    while(no >= All.TreeNodeIndexBase && no < All.TreeNodeIndexBase + MaxNodes && guard++ < 1024)
+    /* Map particle -> the topleaf whose box contains it. When a full-tree GPU build populated
+     * particle_topleaf directly, use that O(1) result; otherwise climb the Father chain to the
+     * unique containing topleaf via tl_lookup. */
+    int tl = -1;
+    if(tl_lookup)
     {
-        int cand = tl_lookup[no - All.TreeNodeIndexBase];
-        if(cand >= 0) { tl = cand; break; }
-        no = Nodes[no].u.d.father;
+        int no = Father[i], guard = 0;
+        while(no >= All.TreeNodeIndexBase && no < All.TreeNodeIndexBase + MaxNodes && guard++ < 1024)
+        {
+            int cand = tl_lookup[no - All.TreeNodeIndexBase];
+            if(cand >= 0) { tl = cand; break; }
+            no = Nodes[no].u.d.father;
+        }
+    }
+    else
+    {
+        if(pre_tl >= 0 && pre_tl < NTopleaves) {tl = pre_tl;}
     }
     /* No topleaf on the Father chain at all -> genuine tree-topology corruption (NOT mere drift): the target has no
      * geometry in ANY cover; the caller counts it for the collective controlled stop in let_run_exchange. */
@@ -301,7 +336,7 @@ static int    *g_lp_tl = NULL, *g_lp_oct = NULL, *g_lp_doct = NULL, *g_lp_order 
 static double *g_lp_val = NULL;   /* oa, soft, disp per particle */
 static int     g_lp_cap = 0;
 
-static void let_payload_targets(struct LETPerRankPayload *out, const int *tl_lookup)
+static void let_payload_targets(struct LETPerRankPayload *out)
 {
     const int n = NumPart, ntl = NTopleaves;
     if(n > g_lp_cap || !g_lp_tl)   /* at least one slot, so a rank with no particles still holds valid arrays */
@@ -323,6 +358,27 @@ static void let_payload_targets(struct LETPerRankPayload *out, const int *tl_loo
     (void) threaded;
 #endif
 
+    /* Fast path: reuse GPU topology build's particle->topleaf table via one bulk D2H DMA,
+     * skipping MaxNodes tl_lookup allocation/fill and 10M Father-chain pointer hops. */
+    int *tl_lookup = NULL;
+    const int have_fast_pt = (n > 0 && gpu_topology_build_copy_particle_topleaf(g_lp_tl, n)) ? 1 : 0;
+    if(!have_fast_pt)
+    {
+        tl_lookup = (int *) mymalloc("LET_tl_lookup_scalars", (size_t) MaxNodes * sizeof(int));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, MaxNodes))
+#endif
+        for(int k = 0; k < MaxNodes; k++) {tl_lookup[k] = -1;}
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NTopleaves))
+#endif
+        for(int t = 0; t < NTopleaves; t++)
+        {
+            int no = DomainNodeIndex[t];
+            if(no >= All.TreeNodeIndexBase && no < All.TreeNodeIndexBase + MaxNodes) tl_lookup[no - All.TreeNodeIndexBase] = t;
+        }
+    }
+
     /* 1. classify every local particle; whole-rank scalars and the unbucketable count by reduction */
     double min_oa = DBL_MAX, min_soft = DBL_MAX, max_soft_t[6] = {0, 0, 0, 0, 0, 0};
     int has_sink = 0, first_unbucketable = INT_MAX, any_orphan = 0;
@@ -331,7 +387,8 @@ static void let_payload_targets(struct LETPerRankPayload *out, const int *tl_loo
     for(int i = 0; i < n; i++)
     {
         double oa = 0, soft = 0, disp = 0;
-        const int tl = let_target_classify(i, tl_lookup, &oa, &soft, &disp);
+        const int pre_tl = have_fast_pt ? g_lp_tl[i] : -1;
+        const int tl = let_target_classify(i, tl_lookup, pre_tl, &oa, &soft, &disp);
         g_lp_tl[i] = tl;
         if(tl == LET_TARGET_UNBUCKETABLE) {n_unbucketable++; if(i < first_unbucketable) first_unbucketable = i; continue;}
         if(tl < 0) continue;
@@ -344,6 +401,7 @@ static void let_payload_targets(struct LETPerRankPayload *out, const int *tl_loo
         if(soft < min_soft) min_soft = soft;
         if(t == 5) has_sink = 1;
     }
+    if(tl_lookup) {myfree(tl_lookup); tl_lookup = NULL;}
     out->min_OldAcc = min_oa; out->min_soft = min_soft; out->has_sink = has_sink;
     for(int t = 0; t < 6; t++) out->max_soft_by_type[t] = max_soft_t[t];
     g_let_unbucketable = n_unbucketable;
@@ -366,7 +424,8 @@ static void let_payload_targets(struct LETPerRankPayload *out, const int *tl_loo
     std::vector<int> own_of_tl, own_tl, own_start, own_ncl, own_count;
     try {
         own_of_tl.assign((size_t) ntl, -1);
-        for(int tl = 0; tl < ntl; tl++) {if(DomainTask[tl] == ThisTask) {own_of_tl[tl] = (int) own_tl.size(); own_tl.push_back(tl);}}
+        let_collect_owned_topleaves(own_tl);
+        for(size_t o = 0; o < own_tl.size(); o++) {own_of_tl[(size_t) own_tl[o]] = (int) o;}
         const size_t nown = own_tl.size();
         own_start.assign(nown + 1, 0); own_ncl.assign(nown + 1, 0); own_count.assign((size_t) nth * (nown + 1), 0);
     } catch(const std::bad_alloc &) {
@@ -461,22 +520,46 @@ extern "C" void let_compute_local_payload(struct LETPerRankPayload *out)
     out->bbox_min[0] = out->bbox_min[1] = out->bbox_min[2] = DBL_MAX;
     out->bbox_max[0] = out->bbox_max[1] = out->bbox_max[2] = -DBL_MAX;
     int found_any = 0;
-    for(int i = 0; i < NTopleaves; i++)
+    std::vector<int> my_leaves_bbox;
+    try {let_collect_owned_topleaves(my_leaves_bbox);} catch(const std::bad_alloc &) {my_leaves_bbox.clear();}
+    if(!my_leaves_bbox.empty())
     {
-        if(DomainTask[i] != ThisTask) continue;
-        int no = DomainNodeIndex[i];
-        if(no < All.TreeNodeIndexBase || no >= All.TreeNodeIndexBase + MaxNodes) continue;
-        double cx = (double) Nodes[no].center[0];
-        double cy = (double) Nodes[no].center[1];
-        double cz = (double) Nodes[no].center[2];
-        double half = 0.5 * (double) Nodes[no].len;
-        if(cx - half < out->bbox_min[0]) out->bbox_min[0] = cx - half;
-        if(cy - half < out->bbox_min[1]) out->bbox_min[1] = cy - half;
-        if(cz - half < out->bbox_min[2]) out->bbox_min[2] = cz - half;
-        if(cx + half > out->bbox_max[0]) out->bbox_max[0] = cx + half;
-        if(cy + half > out->bbox_max[1]) out->bbox_max[1] = cy + half;
-        if(cz + half > out->bbox_max[2]) out->bbox_max[2] = cz + half;
-        found_any = 1;
+        for(int i : my_leaves_bbox)
+        {
+            int no = DomainNodeIndex[i];
+            if(no < All.TreeNodeIndexBase || no >= All.TreeNodeIndexBase + MaxNodes) continue;
+            double cx = (double) Nodes[no].center[0];
+            double cy = (double) Nodes[no].center[1];
+            double cz = (double) Nodes[no].center[2];
+            double half = 0.5 * (double) Nodes[no].len;
+            if(cx - half < out->bbox_min[0]) out->bbox_min[0] = cx - half;
+            if(cy - half < out->bbox_min[1]) out->bbox_min[1] = cy - half;
+            if(cz - half < out->bbox_min[2]) out->bbox_min[2] = cz - half;
+            if(cx + half > out->bbox_max[0]) out->bbox_max[0] = cx + half;
+            if(cy + half > out->bbox_max[1]) out->bbox_max[1] = cy + half;
+            if(cz + half > out->bbox_max[2]) out->bbox_max[2] = cz + half;
+            found_any = 1;
+        }
+    }
+    else
+    {
+        for(int i = 0; i < NTopleaves; i++)
+        {
+            if(DomainTask[i] != ThisTask) continue;
+            int no = DomainNodeIndex[i];
+            if(no < All.TreeNodeIndexBase || no >= All.TreeNodeIndexBase + MaxNodes) continue;
+            double cx = (double) Nodes[no].center[0];
+            double cy = (double) Nodes[no].center[1];
+            double cz = (double) Nodes[no].center[2];
+            double half = 0.5 * (double) Nodes[no].len;
+            if(cx - half < out->bbox_min[0]) out->bbox_min[0] = cx - half;
+            if(cy - half < out->bbox_min[1]) out->bbox_min[1] = cy - half;
+            if(cz - half < out->bbox_min[2]) out->bbox_min[2] = cz - half;
+            if(cx + half > out->bbox_max[0]) out->bbox_max[0] = cx + half;
+            if(cy + half > out->bbox_max[1]) out->bbox_max[1] = cy + half;
+            if(cz + half > out->bbox_max[2]) out->bbox_max[2] = cz + half;
+            found_any = 1;
+        }
     }
     if(!found_any)
     {
@@ -500,25 +583,9 @@ extern "C" void let_compute_local_payload(struct LETPerRankPayload *out)
 
     g_let_unbucketable = 0; g_let_unbucketable_first_id = -1;
 
-    /* Node[no] -> topleaf index, over ALL topleaves (owned AND foreign). Ownership is checked AFTER lookup
-     * (DomainTask[t]==ThisTask), not baked into the map -- one SSOT lookup. */
-    int *tl_lookup = (int *) mymalloc("LET_tl_lookup_scalars", (size_t) MaxNodes * sizeof(int));
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, MaxNodes))
-#endif
-    for(int k = 0; k < MaxNodes; k++) {tl_lookup[k] = -1;}
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NTopleaves))
-#endif
-    for(int t = 0; t < NTopleaves; t++)
-    {
-        int no = DomainNodeIndex[t];
-        if(no >= All.TreeNodeIndexBase && no < All.TreeNodeIndexBase + MaxNodes) tl_lookup[no - All.TreeNodeIndexBase] = t;
-    }
     g_my_orphans_n = 0;   /* drift-orphan records rebuilt each payload compute */
 
-    let_payload_targets(out, tl_lookup);
-    myfree(tl_lookup);
+    let_payload_targets(out);
 
     /* Resolve orphan-record sentinels to conservative bounds (same convention as the owned slice
      * below): min_OldAcc==DBL_MAX -> 0 (maximally-open relaccel), min_soft==DBL_MAX -> 0. A record
@@ -1398,6 +1465,8 @@ struct LETBucketCache {
     int                         pool_used;
 };
 static struct LETBucketCache g_let_bucket_cache = {NULL, NULL, 0, 0, 0};
+static std::vector<int> g_let_suns_host;
+static int g_let_suns_host_nodes = 0;
 #endif
 
 #if TREE_LEAF_BUCKET_SIZE > 1
@@ -1438,11 +1507,19 @@ static int let_bucket_scratch_ready(struct LETPackContext *pk)
 static int let_bucket_members(int no, int head, int sib_terminator,
                               int *slot_out, int *boundary_out, int *members_out)
 {
-    struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
-    if(!soa || !soa->suns_backup) {return 0;}
     const int psoa = no - All.TreeNodeIndexBase;
     if(psoa < 0 || psoa >= Numnodestree) {return 0;}
-    const int *suns = soa->suns_backup + (long) psoa * 8;
+    const int *suns = NULL;
+    if(g_let_suns_host_nodes >= Numnodestree && !g_let_suns_host.empty())
+    {
+        suns = g_let_suns_host.data() + (long) psoa * 8;
+    }
+    else
+    {
+        struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
+        if(!soa || !soa->suns_backup) {return 0;}
+        suns = soa->suns_backup + (long) psoa * 8;
+    }
 
     int slot = -1;
     for(int k = 0; k < 8; k++) {if(suns[k] == head) {slot = k; break;}}
@@ -4334,55 +4411,11 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
      * depend on the destination, so they are found once here rather than by every destination's pack. */
     std::vector<int> own_topleaves;
     try {
-#ifdef _OPENMP
-    if(NTopleaves >= 8192) {
-        const int nthr = omp_get_max_threads();
-        std::vector<size_t> thr_cnt((size_t) nthr, 0), thr_off((size_t) nthr, 0);
-#pragma omp parallel for schedule(static, 1) num_threads(nthr)
-        for(int t = 0; t < nthr; t++) {
-            const int i0 = (int)(((long long) NTopleaves * t) / nthr);
-            const int i1 = (int)(((long long) NTopleaves * (t + 1)) / nthr);
-            size_t cnt = 0;
-            for(int i = i0; i < i1; i++) {
-                if(DomainTask[i] != ThisTask) continue;
-                const int topleaf_no = DomainNodeIndex[i];
-                if(topleaf_no < All.TreeNodeIndexBase || topleaf_no >= All.TreeNodeIndexBase + MaxNodes) continue;
-                const int subtree_root = Nodes[topleaf_no].u.d.nextnode;
-                if(subtree_root < 0) continue;
-                if(subtree_root == Nodes[topleaf_no].u.d.sibling) continue;
-                cnt++;
-            }
-            thr_cnt[(size_t) t] = cnt;
-        }
-        size_t tot_own = 0;
-        for(int t = 0; t < nthr; t++) {
-            thr_off[(size_t) t] = tot_own;
-            tot_own += thr_cnt[(size_t) t];
-        }
-        own_topleaves.resize(tot_own);
-        int *own_ptr = own_topleaves.data();
-#pragma omp parallel for schedule(static, 1) num_threads(nthr)
-        for(int t = 0; t < nthr; t++) {
-            if(thr_cnt[(size_t) t] == 0) continue;
-            const int i0 = (int)(((long long) NTopleaves * t) / nthr);
-            const int i1 = (int)(((long long) NTopleaves * (t + 1)) / nthr);
-            size_t w = thr_off[(size_t) t];
-            for(int i = i0; i < i1; i++) {
-                if(DomainTask[i] != ThisTask) continue;
-                const int topleaf_no = DomainNodeIndex[i];
-                if(topleaf_no < All.TreeNodeIndexBase || topleaf_no >= All.TreeNodeIndexBase + MaxNodes) continue;
-                const int subtree_root = Nodes[topleaf_no].u.d.nextnode;
-                if(subtree_root < 0) continue;
-                if(subtree_root == Nodes[topleaf_no].u.d.sibling) continue;
-                own_ptr[w++] = i;
-            }
-        }
-    } else
-#endif
-    {
-        for(int i = 0; i < NTopleaves; i++)
+        std::vector<int> cand_leaves;
+        let_collect_owned_topleaves(cand_leaves);
+        own_topleaves.reserve(cand_leaves.size());
+        for(int i : cand_leaves)
         {
-            if(DomainTask[i] != ThisTask) continue;
             const int topleaf_no = DomainNodeIndex[i];
             if(topleaf_no < All.TreeNodeIndexBase || topleaf_no >= All.TreeNodeIndexBase + MaxNodes) continue;
             const int subtree_root = Nodes[topleaf_no].u.d.nextnode;
@@ -4390,7 +4423,6 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
             if(subtree_root == Nodes[topleaf_no].u.d.sibling) continue;      /* topleaf has no descendants */
             own_topleaves.push_back(i);
         }
-    }
     } catch(const std::bad_alloc &) {
         own_topleaves.clear();
         g_let_pack_oom = 1;
@@ -4484,6 +4516,23 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         }
 #endif
     }
+#if TREE_LEAF_BUCKET_SIZE > 1
+    /* Bulk D2H snapshot of soa->suns_backup into host DRAM once per pack so OpenMP
+     * let_bucket_members() reads L3/DRAM instead of random 32B XGMI loads from HBM. */
+    g_let_suns_host_nodes = 0;
+    if(!g_let_pack_oom && n_workers > 0 && n_cover_dest >= 1 && !own_topleaves.empty() && Numnodestree > 0)
+    {
+        try {
+            const size_t need_ints = (size_t) Numnodestree * 8;
+            if(g_let_suns_host.size() < need_ints) {g_let_suns_host.resize(need_ints);}
+            if(gpu_gravity_tree_copy_suns_to_host(g_let_suns_host.data(), Numnodestree))
+                {g_let_suns_host_nodes = Numnodestree;}
+        } catch(const std::bad_alloc &) {
+            g_let_suns_host.clear();
+            g_let_suns_host_nodes = 0;
+        }
+    }
+#endif
 
     if(g_let_pack_oom || n_workers <= 0)
     {
@@ -4715,6 +4764,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
 
     /* Release temporary pack-lifetime caches in strict LIFO order before let_exchange_nodes(). */
 #if TREE_LEAF_BUCKET_SIZE > 1
+    g_let_suns_host_nodes = 0;
     if(bucket_cache_alloc)
     {
         myfree(g_let_bucket_cache.pool);

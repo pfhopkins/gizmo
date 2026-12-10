@@ -442,8 +442,17 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
     }
     const struct gpu_gravity_tree_soa_t new_soa = soa_;
 
+    /* Async device-to-device copy over HBM/SharedSpace so grow_foreign runs at GPU
+     * memory bandwidth instead of serial CPU XGMI memcpy, with one fence before freeing old_soa. */
+    Kokkos::DefaultExecutionSpace grow_exec;
+    auto copy_soa_bytes = [&](void *dst_p, const void *src_p, size_t nbytes) {
+        if(!dst_p || !src_p || nbytes == 0) {return;}
+        Kokkos::View<char *, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dv((char *) dst_p, nbytes);
+        Kokkos::View<const char *, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> sv((const char *) src_p, nbytes);
+        Kokkos::deep_copy(grow_exec, dv, sv);
+    };
 #define GIZMO_SOA_COPY(field, count) \
-    do { if(new_soa.field && old_soa.field) {memcpy(new_soa.field, old_soa.field, (size_t)(count) * sizeof(*new_soa.field));} } while(0)
+    do { if(new_soa.field && old_soa.field && (count) > 0) {copy_soa_bytes(new_soa.field, old_soa.field, (size_t)(count) * sizeof(*new_soa.field));} } while(0)
     GIZMO_SOA_COPY(center,   n_old);
     GIZMO_SOA_COPY(len,      n_old);
     GIZMO_SOA_COPY(s,        n_old);
@@ -510,9 +519,8 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
 #endif
 #undef GIZMO_SOA_COPY
 
-    /* The copies above are host stores into SharedSpace that device kernels will read; fence
-     * before the old buffers go away, for the same reason the scatter path fences. */
-    Kokkos::fence();
+    /* Fence async D2D copies before releasing old_soa buffers. */
+    grow_exec.fence("gpu_gravity_tree_grow_foreign");
 
     soa_ = old_soa;    /* release the superseded set through the one function that knows it */
     free_arrays_();
@@ -520,6 +528,23 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
     soa_capacity_ = min_nodes;
     soa_valid_    = 1;
     return 1;
+}
+
+extern "C" int gpu_gravity_tree_copy_suns_to_host(int *dst_host, int n_nodes)
+{
+    if(!dst_host || n_nodes <= 0) {return 0;}
+    if(!soa_.suns_backup || soa_capacity_ < n_nodes) {return 0;}
+    const size_t n_ints = (size_t) n_nodes * 8;
+    try {
+        Kokkos::DefaultExecutionSpace ex;
+        Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hv(dst_host, n_ints);
+        Kokkos::View<const int *, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dv(soa_.suns_backup, n_ints);
+        Kokkos::deep_copy(ex, hv, dv);
+        ex.fence("gpu_gravity_tree_copy_suns_to_host");
+        return 1;
+    } catch(...) {
+        return 0;
+    }
 }
 
 extern "C" void gpu_gravity_tree_release(void)

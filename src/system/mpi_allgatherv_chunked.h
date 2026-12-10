@@ -34,6 +34,17 @@
  * core/gizmo_fatal.cc:128-146 (never touch MPI again after an MPI error). */
 [[noreturn]] void gizmo_fatal_fast_exit(int code, const char *reason_static);
 
+/* Striped hierarchical node-shared recursive doubling for large contiguous MPI_COMM_WORLD
+ * Allgatherv calls (defined in system/mpi_util.cc; avoids 8x intra-node duplicate NIC traffic
+ * while striping inter-node transfers across all ppn ranks to saturate all node NICs).
+ * Returns 1 if completed collectively, 0 if caller should run flat P2P recursive doubling. */
+int gizmo_mpi_allgatherv_hier_shm(void *recvbuf,
+                                  const uint64_t *prefix_bytes,
+                                  int ntask,
+                                  int my_rank,
+                                  MPI_Comm comm);
+void gizmo_mpi_allgatherv_hier_finalize(void);
+
 static constexpr uint64_t GIZMO_ALLGATHERV_P2P_DENSE_BYTES  = 4ULL * 1024ULL * 1024ULL;
 static constexpr uint64_t GIZMO_ALLGATHERV_P2P_SPARSE_BYTES = 64ULL * 1024ULL;
 static constexpr uint64_t GIZMO_ALLGATHERV_P2P_CHUNK_BYTES  = 1ULL << 30; /* 1 GiB <= INT_MAX */
@@ -320,6 +331,12 @@ static inline void gizmo_mpi_allgatherv_typed(const void *sendbuf,
             prefix_bytes[0] = 0;
             for(int r = 0; r < ntask; r++)
                 prefix_bytes[r + 1] = prefix_bytes[r] + (uint64_t) recvcounts[r] * elem_u64;
+
+            if(gizmo_mpi_allgatherv_hier_shm(recvbuf, prefix_bytes, ntask, my_rank, comm))
+            {
+                free(heap_prefix);
+                return;
+            }
 
             for(unsigned int mask = 1U; mask < (unsigned int) ntask; mask <<= 1)
             {

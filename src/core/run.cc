@@ -10,6 +10,7 @@
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../system/mpi_allgatherv_chunked.h"
 #include "../core/transport_subcycle.h"   /* the sub-step count and the sub-step loop's stride */
 #include "../gravity/gpu_gravity_tree.h"   /* gpu_gravity_tree_mark_born_current */
 #include "../mesh/neighbor_list.h"
@@ -99,6 +100,7 @@ int gizmo_poll_controlled_stop(void) { gizmo_collect_controlled_stop(); return g
 {
     mg_free_kept_amg_hierarchy(0);
     gizmo_kokkos_finalize();  /* must precede MPI_Finalize */
+    gizmo_mpi_allgatherv_hier_finalize();
     int mpi_init = 0, mpi_fin = 0;
     MPI_Initialized(&mpi_init);
     MPI_Finalized(&mpi_fin);

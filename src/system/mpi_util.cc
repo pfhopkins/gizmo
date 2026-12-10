@@ -15,6 +15,10 @@
 #include <stdlib.h>
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "mpi_allgatherv_chunked.h"
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 
 /* Persistent node-local (shared-memory) communicator and the counts derived from
@@ -177,5 +181,269 @@ int MPI_Sendrecv_into_particle_storage(void *sendbuf0, size_t sendcount, MPI_Dat
         recvbuf += (size_t) recv_now * (size_t) size_recvtype;
     }
     return 0;
+}
+
+
+/* =====================================================================
+ * Striped Hierarchical Node-Shared Recursive-Doubling Allgatherv
+ *
+ * On multi-rank-per-node clusters (e.g. Frontier: 8 ranks / 4 NICs per node),
+ * flat P2P recursive doubling over MPI_COMM_WORLD sends ppn identical copies
+ * of every byte across the inter-node fabric. Here:
+ *   1. Each local rank copies its own slice into a persistent node-shared
+ *      MPI_Win_allocate_shared buffer (zero network traffic).
+ *   2. Nodes execute log2(n_nodes) recursive-doubling hops, with each hop's
+ *      contiguous [my_lo, my_hi) / [peer_lo, peer_hi) payload striped evenly
+ *      across all ppn local ranks over per-local-rank inter-node comms so
+ *      every NIC on the node stays saturated while total fabric volume drops
+ *      by ppn (8x on Frontier).
+ *   3. Each rank copies the gathered node-shared buffer into its local recvbuf
+ *      in parallel (OpenMP) and synchronizes on the node barrier before return.
+ *
+ * Collective admission (rank-uniform across MPI_COMM_WORLD):
+ *   - comm == MPI_COMM_WORLD
+ *   - total_bytes in [4 MiB, 512 MiB]
+ *   - uniform ppn > 1, power-of-2 n_nodes > 1, contiguous-by-node rank layout
+ *   - MPI_Win_allocate_shared succeeds on every node (uses MPI_ERRORS_RETURN
+ *     on a private node-comm dup so OOM / small /dev/shm falls back cleanly).
+ * ===================================================================== */
+static constexpr uint64_t GIZMO_HIER_SHM_MAX_BYTES = 512ULL * 1024ULL * 1024ULL;
+static int      g_hier_init_done  = 0;
+static int      g_hier_eligible   = 0;
+static int      g_hier_ppn        = 1;
+static int      g_hier_nnodes     = 1;
+static int      g_hier_node_id    = 0;
+static int      g_hier_local_rank = 0;
+static MPI_Comm g_hier_node_comm  = MPI_COMM_NULL;
+static MPI_Comm g_hier_inter_comm = MPI_COMM_NULL;
+static MPI_Win  g_hier_shm_win    = MPI_WIN_NULL;
+static void    *g_hier_shm_base   = NULL;
+static uint64_t g_hier_shm_cap    = 0;
+
+static void hier_shm_win_release(void)
+{
+    if(g_hier_shm_win != MPI_WIN_NULL)
+    {
+        MPI_Win_unlock_all(g_hier_shm_win);
+        MPI_Win_free(&g_hier_shm_win);
+        g_hier_shm_win = MPI_WIN_NULL;
+    }
+    g_hier_shm_base = NULL;
+    g_hier_shm_cap  = 0;
+}
+
+void gizmo_mpi_allgatherv_hier_finalize(void)
+{
+    int mpi_init = 0, mpi_fin = 0;
+    MPI_Initialized(&mpi_init);
+    MPI_Finalized(&mpi_fin);
+    if(!mpi_init || mpi_fin) {return;}
+    hier_shm_win_release();
+    if(g_hier_inter_comm != MPI_COMM_NULL)
+    {
+        MPI_Comm_free(&g_hier_inter_comm);
+        g_hier_inter_comm = MPI_COMM_NULL;
+    }
+    if(g_hier_node_comm != MPI_COMM_NULL)
+    {
+        MPI_Comm_free(&g_hier_node_comm);
+        g_hier_node_comm = MPI_COMM_NULL;
+    }
+    g_hier_init_done = 0;
+    g_hier_eligible  = 0;
+}
+
+static void hier_shm_init_once(int ntask, int my_rank)
+{
+    if(g_hier_init_done) {return;}
+    g_hier_init_done = 1;
+    g_hier_eligible  = 0;
+
+    gizmo_node_comm_init();
+    const int ppn     = GizmoRanksThisNode;
+    const int n_nodes = GizmoNodeCount;
+    const int local_r = GizmoNodeRankOfTask;
+
+    int local_ok = (ppn > 1 && n_nodes > 1 && ((n_nodes & (n_nodes - 1)) == 0)
+                    && ((long long) n_nodes * (long long) ppn == (long long) ntask)) ? 1 : 0;
+    const int node_id = (ppn > 0) ? (my_rank / ppn) : -1;
+    if(local_ok)
+    {
+        if((my_rank % ppn) != local_r) {local_ok = 0;}
+        int min_nid = node_id, max_nid = node_id;
+        MPI_Allreduce(&node_id, &min_nid, 1, MPI_INT, MPI_MIN, GizmoNodeComm);
+        MPI_Allreduce(&node_id, &max_nid, 1, MPI_INT, MPI_MAX, GizmoNodeComm);
+        if(min_nid != node_id || max_nid != node_id) {local_ok = 0;}
+    }
+
+    int min_ppn = ppn, max_ppn = ppn, all_ok = 0;
+    MPI_Allreduce(&ppn, &min_ppn, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    MPI_Allreduce(&ppn, &max_ppn, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+
+    if(!all_ok || min_ppn != max_ppn || min_ppn <= 1) {return;}
+
+    int rc = MPI_Comm_dup(GizmoNodeComm, &g_hier_node_comm);
+    int dup_ok = (rc == MPI_SUCCESS && g_hier_node_comm != MPI_COMM_NULL) ? 1 : 0;
+    if(dup_ok) {MPI_Comm_set_errhandler(g_hier_node_comm, MPI_ERRORS_RETURN);}
+
+    rc = MPI_Comm_split(MPI_COMM_WORLD, local_r, node_id, &g_hier_inter_comm);
+    int split_ok = (rc == MPI_SUCCESS && g_hier_inter_comm != MPI_COMM_NULL) ? 1 : 0;
+    if(split_ok)
+    {
+        int isz = 0, irk = -1;
+        MPI_Comm_size(g_hier_inter_comm, &isz);
+        MPI_Comm_rank(g_hier_inter_comm, &irk);
+        if(isz != n_nodes || irk != node_id) {split_ok = 0;}
+    }
+
+    int comms_local_ok = (dup_ok && split_ok) ? 1 : 0;
+    int comms_all_ok = 0;
+    MPI_Allreduce(&comms_local_ok, &comms_all_ok, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(!comms_all_ok)
+    {
+        if(g_hier_inter_comm != MPI_COMM_NULL) {MPI_Comm_free(&g_hier_inter_comm); g_hier_inter_comm = MPI_COMM_NULL;}
+        if(g_hier_node_comm  != MPI_COMM_NULL) {MPI_Comm_free(&g_hier_node_comm);  g_hier_node_comm  = MPI_COMM_NULL;}
+        return;
+    }
+
+    gizmo_mpi_set_failfast_errhandler(g_hier_inter_comm);
+    g_hier_ppn        = ppn;
+    g_hier_nnodes     = n_nodes;
+    g_hier_node_id    = node_id;
+    g_hier_local_rank = local_r;
+    g_hier_eligible   = 1;
+}
+
+static int hier_shm_ensure_cap(uint64_t need_bytes)
+{
+    if(need_bytes <= g_hier_shm_cap && g_hier_shm_win != MPI_WIN_NULL && g_hier_shm_base != NULL)
+        return 1;
+    if(need_bytes > GIZMO_HIER_SHM_MAX_BYTES)
+        return 0;
+
+    hier_shm_win_release();
+
+    uint64_t req = (need_bytes + 65535ULL) & ~65535ULL;
+    if(req > GIZMO_HIER_SHM_MAX_BYTES) {req = GIZMO_HIER_SHM_MAX_BYTES;}
+
+    void *local_ptr = NULL;
+    MPI_Win new_win = MPI_WIN_NULL;
+    const MPI_Aint alloc_sz = (g_hier_local_rank == 0) ? (MPI_Aint) req : (MPI_Aint) 0;
+    int rc = MPI_Win_allocate_shared(alloc_sz, 1, MPI_INFO_NULL, g_hier_node_comm, &local_ptr, &new_win);
+    int win_ok = (rc == MPI_SUCCESS && new_win != MPI_WIN_NULL) ? 1 : 0;
+    void *base_ptr = NULL;
+    if(win_ok)
+    {
+        MPI_Aint qsz = 0;
+        int qdisp = 0;
+        rc = MPI_Win_shared_query(new_win, 0, &qsz, &qdisp, &base_ptr);
+        if(rc != MPI_SUCCESS || qsz < (MPI_Aint) req || qdisp != 1 || base_ptr == NULL)
+            win_ok = 0;
+    }
+
+    int all_win_ok = 0;
+    MPI_Allreduce(&win_ok, &all_win_ok, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(!all_win_ok)
+    {
+        if(new_win != MPI_WIN_NULL) {MPI_Win_free(&new_win);}
+        return 0;
+    }
+
+    rc = MPI_Win_lock_all(MPI_MODE_NOCHECK, new_win);
+    int lock_ok = (rc == MPI_SUCCESS) ? 1 : 0;
+    int all_lock_ok = 0;
+    MPI_Allreduce(&lock_ok, &all_lock_ok, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(!all_lock_ok)
+    {
+        if(lock_ok) {MPI_Win_unlock_all(new_win);}
+        MPI_Win_free(&new_win);
+        return 0;
+    }
+
+    g_hier_shm_win  = new_win;
+    g_hier_shm_base = base_ptr;
+    g_hier_shm_cap  = req;
+    return 1;
+}
+
+int gizmo_mpi_allgatherv_hier_shm(void *recvbuf,
+                                  const uint64_t *prefix_bytes,
+                                  int ntask,
+                                  int my_rank,
+                                  MPI_Comm comm)
+{
+    if(comm != MPI_COMM_WORLD) {return 0;}
+    const uint64_t total_bytes = prefix_bytes[ntask];
+    if(total_bytes < GIZMO_ALLGATHERV_P2P_DENSE_BYTES || total_bytes > GIZMO_HIER_SHM_MAX_BYTES)
+        return 0;
+
+    hier_shm_init_once(ntask, my_rank);
+    if(!g_hier_eligible) {return 0;}
+    if(!hier_shm_ensure_cap(total_bytes)) {return 0;}
+
+    char *shm = (char *) g_hier_shm_base;
+    const int ppn     = g_hier_ppn;
+    const int n_nodes = g_hier_nnodes;
+    const int node_id = g_hier_node_id;
+    const int local_r = g_hier_local_rank;
+    static const char dummy_byte = 0;
+
+    /* Stage 1: intra-node gather into shared memory window (zero NIC traffic).
+     * Caller already seeded our own slice into recvbuf[my_off .. my_off + my_len). */
+    const uint64_t my_off = prefix_bytes[my_rank];
+    const uint64_t my_len = prefix_bytes[my_rank + 1] - my_off;
+    if(my_len > 0)
+        memcpy(shm + (size_t) my_off, (const char *) recvbuf + (size_t) my_off, (size_t) my_len);
+    MPI_Win_sync(g_hier_shm_win);
+    MPI_Barrier(GizmoNodeComm);
+
+    /* Stage 2: log2(n_nodes) inter-node recursive doubling, striped across all ppn
+     * local ranks so all NICs on each node transfer disjoint slices in parallel. */
+    for(unsigned int mask = 1U; mask < (unsigned int) n_nodes; mask <<= 1)
+    {
+        const int peer_node = (int) ((unsigned int) node_id ^ mask);
+        const int my_nlo    = (int) ((unsigned int) node_id & ~(mask - 1U));
+        const int my_nhi    = my_nlo + (int) mask;
+        const int peer_nlo  = (int) ((unsigned int) peer_node & ~(mask - 1U));
+        const int peer_nhi  = peer_nlo + (int) mask;
+
+        const uint64_t s_base = prefix_bytes[my_nlo * ppn];
+        const uint64_t s_tot  = prefix_bytes[my_nhi * ppn] - s_base;
+        const uint64_t r_base = prefix_bytes[peer_nlo * ppn];
+        const uint64_t r_tot  = prefix_bytes[peer_nhi * ppn] - r_base;
+
+        const uint64_t s_b  = (s_tot * (uint64_t) local_r) / (uint64_t) ppn;
+        const uint64_t s_e  = (s_tot * (uint64_t) (local_r + 1)) / (uint64_t) ppn;
+        const uint64_t r_b  = (r_tot * (uint64_t) local_r) / (uint64_t) ppn;
+        const uint64_t r_e  = (r_tot * (uint64_t) (local_r + 1)) / (uint64_t) ppn;
+        const uint64_t slen = s_e - s_b;
+        const uint64_t rlen = r_e - r_b;
+
+        const char *sptr = (slen > 0) ? (shm + (size_t) (s_base + s_b)) : &dummy_byte;
+        char       *rptr = (rlen > 0) ? (shm + (size_t) (r_base + r_b)) : NULL;
+        gizmo_mpi_sendrecv_bytes(sptr, slen, peer_node, rptr, rlen, peer_node,
+                                 TAG_ALLGATHERV_P2P, g_hier_inter_comm);
+
+        MPI_Win_sync(g_hier_shm_win);
+        MPI_Barrier(GizmoNodeComm);
+    }
+
+    /* Stage 3: parallel local copy out from shared memory to each rank's recvbuf. */
+    char *dst = (char *) recvbuf;
+    const uint64_t chunk_sz = 1024ULL * 1024ULL;
+    const uint64_t n_chunks = (total_bytes + chunk_sz - 1ULL) / chunk_sz;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(n_chunks > 1)
+#endif
+    for(uint64_t c = 0; c < n_chunks; c++)
+    {
+        const uint64_t off = c * chunk_sz;
+        const uint64_t len = ((total_bytes - off) < chunk_sz) ? (total_bytes - off) : chunk_sz;
+        memcpy(dst + (size_t) off, shm + (size_t) off, (size_t) len);
+    }
+    /* Node barrier ensures no rank re-enters and overwrites shm while peers still read. */
+    MPI_Barrier(GizmoNodeComm);
+    return 1;
 }
 

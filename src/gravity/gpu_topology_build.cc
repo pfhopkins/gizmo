@@ -62,7 +62,8 @@ static int *g_topleaf_count_dev   = NULL;  /* [NTopleaves] bucket counts, accumu
 static int *g_topleaf_cursor_dev  = NULL;  /* [NTopleaves] scatter cursors */
 static int  g_topleaf_dev_cap     = 0;
 enum {TOPO_CTR_BFS_A = 0, TOPO_CTR_BFS_B, TOPO_CTR_BFS_NODES, TOPO_CTR_BFS_FAIL, TOPO_CTR_LEAF_CHAIN,
-      TOPO_CTR_PREP_CROSSED, TOPO_CTR_PREP_UNRECOVERED, TOPO_CTR_PREP_OUTSIDE, TOPO_CTR_UNREACHED, TOPO_NCOUNTERS};
+      TOPO_CTR_PREP_CROSSED, TOPO_CTR_PREP_UNRECOVERED, TOPO_CTR_PREP_OUTSIDE, TOPO_CTR_UNREACHED,
+      TOPO_CTR_LEAF_BAD, TOPO_NCOUNTERS};
 static int *g_counters_dev        = NULL;  /* [TOPO_NCOUNTERS] */
 static int *g_counters_host_pin   = NULL;  /* [TOPO_NCOUNTERS] pinned host staging for truly async D2H counter readback */
 static int  g_counters_host_fb[TOPO_NCOUNTERS]; /* fallback if pinned alloc fails */
@@ -186,6 +187,7 @@ static int  g_retained_n          = 0;
  * applied, or -1.  Positions, TopNodes and the retained attachment do not change while a build
  * retries for a larger arena, so the work is done once and every attempt reuses it. */
 static int  g_prepared_npart      = -1;
+static int  g_topleaf_data_full_npart = -1;
 #if TREE_LEAF_BUCKET_SIZE > 1
 /* How many particles the sorted order above currently describes.  A build may cover an arbitrary
  * subset of the particles, so this is not the tree's capacity and not the scratch's capacity: it is
@@ -620,11 +622,19 @@ extern "C" int gpu_topology_build_data_path(int npart, const struct unbind_data 
 
     /* Kernel 4: Morton order within each top-leaf range -- in one pass on a GPU, else (or when the one pass
      * cannot be set up) one sort per range. */
+    int sort_rc = 0;
     if(topo_sort_ranges_in_one_pass) {
         const int one_pass = topo_sort_ranges_one_pass(ntl, tsta[ntl]);
-        if(one_pass != 1) {return one_pass;}
+        sort_rc = (one_pass != 1) ? one_pass : topo_sort_ranges_one_by_one(ntl);
+    } else {
+        sort_rc = topo_sort_ranges_one_by_one(ntl);
     }
-    return topo_sort_ranges_one_by_one(ntl);
+    if(sort_rc == 0) {
+        g_topleaf_data_full_npart = (mp == NULL) ? npart : -1;
+    } else {
+        g_topleaf_data_full_npart = -1;
+    }
+    return sort_rc;
 }
 
 /* Pre-build stage, run while the standing tree is still intact.  For every particle it computes the
@@ -884,6 +894,7 @@ extern "C" int gpu_topology_bfs_level_bounds(const int **bounds_out)
 extern "C" void gpu_topology_invalidate_bfs_levels(void)
 {
     g_bfs_num_levels = 0;
+    g_topleaf_data_full_npart = -1;
 }
 
 extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_out)
@@ -1410,6 +1421,22 @@ extern "C" const int *gpu_topology_build_topleaf_start(void)     { return g_topl
 extern "C" const int *gpu_topology_build_topleaf_count(void)     { return g_topleaf_count;    }
 extern "C" const int *gpu_topology_build_particle_topleaf(void)  { return g_particle_topleaf; }
 
+extern "C" int gpu_topology_build_copy_particle_topleaf(int *dst_host, int npart)
+{
+    if(!dst_host || npart <= 0) {return 0;}
+    if(g_bfs_num_levels <= 0 || g_topleaf_data_full_npart != npart || !g_particle_topleaf) {return 0;}
+    try {
+        Kokkos::DefaultExecutionSpace ex;
+        Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hv(dst_host, (size_t) npart);
+        Kokkos::View<const int *, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dv(g_particle_topleaf, (size_t) npart);
+        Kokkos::deep_copy(ex, hv, dv);
+        ex.fence("gpu_topology_copy_particle_topleaf");
+        return 1;
+    } catch(...) {
+        return 0;
+    }
+}
+
 /* The two passes below finish a multi-particle leaf, and both divide a leaf across threads rather
  * than giving one thread the whole leaf.  That division is the point: a leaf may hold anything from
  * two particles to several thousand, and walking a long one in a single thread while its neighbours
@@ -1446,12 +1473,17 @@ extern "C" int gpu_leaf_chain_assign_fathers(void)
     const int *stp   = g_slot_map_active ? g_slot_to_particle : NULL;
     const int  slots = All.TreeParticleSlots;
     int *Father_uvm  = Father;
-    int *bad = (int *) gizmo_gpu_alloc_shared(sizeof(int), "treescratch_build_ctr");
-    if(!bad) {printf("gpu_leaf_chain_assign_fathers: could not allocate the fault flag\n"); return 1;}
-    *bad = 0;
+    int *ctr_dev = topo_counters_dev();
+    if(!ctr_dev) {printf("gpu_leaf_chain_assign_fathers: counter alloc failed\n"); return 1;}
+    Kokkos::DefaultExecutionSpace ex;
+    if(topo_counters_zero(ex, TOPO_CTR_LEAF_BAD, 1) != 0) {
+        printf("gpu_leaf_chain_assign_fathers: counter zero failed\n");
+        return 1;
+    }
+    int *bad = ctr_dev + TOPO_CTR_LEAF_BAD;
 
     if(leaf_members_run_flat()) {
-        Kokkos::parallel_for("leaf_chain_fathers", nrec, KOKKOS_LAMBDA(int r) {
+        Kokkos::parallel_for("leaf_chain_fathers", Kokkos::RangePolicy<>(ex, 0, nrec), KOKKOS_LAMBDA(int r) {
             const struct LeafChainRecord d = rec[r];
             for(int m = 0; m < d.count; m++) {
                 const int s = sidx[d.range_first + m];
@@ -1461,7 +1493,7 @@ extern "C" int gpu_leaf_chain_assign_fathers(void)
             }
         });
     } else {
-        Kokkos::TeamPolicy<> policy(nrec, Kokkos::AUTO, 1);
+        Kokkos::TeamPolicy<> policy(ex, nrec, Kokkos::AUTO, 1);
         Kokkos::parallel_for("leaf_chain_fathers", policy,
             KOKKOS_LAMBDA(const Kokkos::TeamPolicy<>::member_type &team) {
                 const struct LeafChainRecord d = rec[team.league_rank()];
@@ -1473,11 +1505,10 @@ extern "C" int gpu_leaf_chain_assign_fathers(void)
                 });
             });
     }
-    Kokkos::fence();
+    int fault = 0;
+    if(topo_counters_get(ex, TOPO_CTR_LEAF_BAD, &fault, 1, "leaf_chain_fathers") != 0) {return 1;}
     gizmo_gpu_check_last_error("leaf_chain_fathers", nrec);
 
-    const int fault = *bad;
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(bad);
     if(fault) {
         printf("gpu_leaf_chain_assign_fathers: rank %d recorded a leaf member outside the tree's\n"
                "particle slots (0..%d), so the range written for that leaf does not describe\n"
@@ -1522,20 +1553,25 @@ extern "C" int gpu_leaf_chain_materialize(void)
     const int *sidx = g_sorted_idx;
     const int *stp  = g_slot_map_active ? g_slot_to_particle : NULL;
 
-    /* 1. take each leaf's successor off its head, before anything overwrites it */
-    Kokkos::parallel_for("leaf_chain_capture", nrec, KOKKOS_LAMBDA(int r) {
+    int *ctr_dev = topo_counters_dev();
+    if(!ctr_dev) {printf("gpu_leaf_chain_materialize: counter alloc failed\n"); return 1;}
+    Kokkos::DefaultExecutionSpace ex;
+    if(topo_counters_zero(ex, TOPO_CTR_LEAF_BAD, 1) != 0) {
+        printf("gpu_leaf_chain_materialize: counter zero failed\n");
+        return 1;
+    }
+    int *bad = ctr_dev + TOPO_CTR_LEAF_BAD;
+
+    /* 1. take each leaf's successor off its head, before anything overwrites it (in-order on ex) */
+    Kokkos::parallel_for("leaf_chain_capture", Kokkos::RangePolicy<>(ex, 0, nrec), KOKKOS_LAMBDA(int r) {
         const int s = sidx[rec[r].range_first];
         rec[r].successor = aux[stp ? stp[s] : s];
     });
-    Kokkos::fence();
     gizmo_gpu_check_last_error("leaf_chain_capture", nrec);
 
     /* 2. join the members, successor onto the last */
-    int *bad = (int *) gizmo_gpu_alloc_shared(sizeof(int), "treescratch_build_ctr");
-    if(!bad) {printf("gpu_leaf_chain_materialize: could not allocate the fault flag\n"); return 1;}
-    *bad = 0;
     if(leaf_members_run_flat()) {
-        Kokkos::parallel_for("leaf_chain_link", nrec, KOKKOS_LAMBDA(int r) {
+        Kokkos::parallel_for("leaf_chain_link", Kokkos::RangePolicy<>(ex, 0, nrec), KOKKOS_LAMBDA(int r) {
             const struct LeafChainRecord d = rec[r];
             for(int m = 0; m < d.count; m++) {
                 const int s = sidx[d.range_first + m];
@@ -1546,7 +1582,7 @@ extern "C" int gpu_leaf_chain_materialize(void)
             }
         });
     } else {
-        Kokkos::TeamPolicy<> policy(nrec, Kokkos::AUTO, 1);
+        Kokkos::TeamPolicy<> policy(ex, nrec, Kokkos::AUTO, 1);
         Kokkos::parallel_for("leaf_chain_link", policy,
             KOKKOS_LAMBDA(const Kokkos::TeamPolicy<>::member_type &team) {
                 const struct LeafChainRecord d = rec[team.league_rank()];
@@ -1559,11 +1595,10 @@ extern "C" int gpu_leaf_chain_materialize(void)
                 });
             });
     }
-    Kokkos::fence();
+    int fault = 0;
+    if(topo_counters_get(ex, TOPO_CTR_LEAF_BAD, &fault, 1, "leaf_chain_link") != 0) {return 1;}
     gizmo_gpu_check_last_error("leaf_chain_link", nrec);
 
-    const int fault = *bad;
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(bad);
     if(fault) {
         printf("gpu_leaf_chain_materialize: rank %d recorded a leaf member outside the tree's particle\n"
                "slots (0..%d); the tree is not built.\n", ThisTask, slots - 1);
@@ -1606,6 +1641,7 @@ extern "C" void gpu_topology_build_release(void)
     g_retained_cap = 0;
     g_retained_n = 0;
     g_prepared_npart = -1;
+    g_topleaf_data_full_npart = -1;
     g_npart_cap = 0;
     g_topleaf_cap = 0;
     g_bfs_num_levels = 0;

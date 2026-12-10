@@ -110,11 +110,15 @@ extern "C" int gpu_topology_finalize_father(int n)
         father_soa[k]   = -1;
         bitflags_soa[k] = 0u;
     });
+#if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
     Kokkos::fence();
+#endif
     Kokkos::parallel_for("topo_father_init_parts", GxTreeResetRange(0, tree_slots), KOKKOS_LAMBDA(int i) {
         Father_uvm[i] = -1;
     });
+#if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
     Kokkos::fence();   /* the device passes below must see these writes */
+#endif
     gizmo_gpu_check_last_error("topo_father_init", n);
 
     /* Main pass: one thread per internal node.  For each occupied child slot,
@@ -142,7 +146,9 @@ extern "C" int gpu_topology_finalize_father(int n)
             /* else: pseudo-particle — no Father[] entry */
         }
     });
+#if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
     Kokkos::fence();
+#endif
     gizmo_gpu_check_last_error("topo_father_main", n);
 
 
@@ -207,7 +213,9 @@ extern "C" int gpu_topology_finalize_sibling(int n)
         }
         sibling_soa[k] = found;
     });
+#if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
     Kokkos::fence();
+#endif
     gizmo_gpu_check_last_error("topo_sibling_walk", n);
 
     return 0;
@@ -257,7 +265,9 @@ extern "C" int gpu_node_reset_ephemeral(int n)
     struct NODE    *Nodes_uvm    = Nodes_base;     /* UVM */
     struct extNODE *Extnodes_uvm = Extnodes_base;
 
+#if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
     Kokkos::fence();
+#endif
     Kokkos::parallel_for("node_reset_ephemeral", GxTreeResetRange(0, n), KOKKOS_LAMBDA(int k) {
         /* k is the SoA index; absolute Nodes[] index is All.TreeNodeIndexBase + k.
          * Nodes_base/Extnodes_base are the unshifted arrays (Nodes ==
@@ -278,7 +288,9 @@ extern "C" int gpu_node_reset_ephemeral(int n)
         Extnodes_uvm[k].sink_dp        = {};
 #endif
     });
+#if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
     Kokkos::fence();
+#endif
     gizmo_gpu_check_last_error("node_reset_ephemeral", n);
     return 0;
 }
