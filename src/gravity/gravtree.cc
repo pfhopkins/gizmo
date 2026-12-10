@@ -877,6 +877,7 @@ gravity_walk_attempt:
 
     /* Arena mirror-update is a no-op under UVM-canonical (arena_P
      * aliases host P[]); the post-loop above already wrote canonical state. */
+    gravity_last_ninter_note_active_means(ActiveParticleList.data(), (int) ActiveParticleList.size(), grav_work_at_call_start.data());
 
 #endif /* end SELFGRAVITY operations (check if SELFGRAVITY_OFF not enabled) */
 

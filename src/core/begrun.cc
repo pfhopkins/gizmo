@@ -1400,6 +1400,30 @@ int gizmo_gpu_offload_takes(enum GizmoOffloadSite site, long long count)
     return (count > 0 && count >= (long long) gpu_offload_resolve((int) site, nullptr)) ? 1 : 0;
 }
 
+/* Rank-total gravity interaction cap above which a GPU backend overrides GravityHostWalkBelowActive
+ * and routes the walk to the device. Bounds the rank work budget by BOTH the configured count
+ * threshold (min_count * 2048) AND host OpenMP throughput (single_cap * nthreads * 32), so large
+ * parameter-file overrides (e.g. GravityHostWalkBelowActive=100000) never stall 14k-100k active
+ * steps on CPU while leaving default GravityHostWalkBelowActive=1024 unchanged. Single SSOT shared
+ * by gizmo_gpu_offload_report() and gpu_gravtree_walk_primary(). */
+long long gizmo_grav_host_work_budget(void)
+{
+    if(All.GravityHostWalkMaxWork == 0) {return 0LL;}
+    const int min_count = gpu_offload_resolve(GPU_OFFLOAD_GRAVITY_WALK, nullptr);
+    if(min_count <= 0) {return 0LL;}
+    static constexpr long long GRAV_HEAVY_STRAGGLER_SINGLE_IA_DEFAULT = 16384LL;
+    static constexpr long long GRAV_NOMINAL_IA_PER_PART               = 2048LL;
+    static constexpr long long GRAV_HOST_WORK_PER_THREAD_MULT         = 32LL;
+    const long long single_cap = (All.GravityHostWalkMaxWork > 0)
+                                     ? (long long) All.GravityHostWalkMaxWork
+                                     : GRAV_HEAVY_STRAGGLER_SINGLE_IA_DEFAULT;
+    const long long count_budget = (long long) min_count * GRAV_NOMINAL_IA_PER_PART;
+    const int nthreads = gizmo_host_thread_count();
+    const long long eff_threads = (nthreads > 0) ? (long long) nthreads : 1LL;
+    const long long thread_budget = single_cap * eff_threads * GRAV_HOST_WORK_PER_THREAD_MULT;
+    return (count_budget < thread_budget) ? count_budget : thread_budget;
+}
+
 /* The per-MPI-task counts from which a host loop runs on all OpenMP threads.  One anchor, HostThreadMinCount, sets them all;
  * unset, it is max(64, 4 x threads): starting the threads must be repaid by a few items each, and that floor grows with the
  * thread count.  Each kind of loop scales it by how much work one item is:
@@ -1475,7 +1499,7 @@ void gizmo_gpu_offload_report(void)
                    "gravity walk heavy-straggler override", "off");
         } else {
             const int single_cap = (All.GravityHostWalkMaxWork > 0) ? All.GravityHostWalkMaxWork : 16384;
-            const long long sum_cap = (long long) grav_min * 2048LL;
+            const long long sum_cap = gizmo_grav_host_work_budget();
             printf("   %-46s %10d   (%s; rank work cap %lld interactions on GPU backends)\n",
                    "gravity walk heavy-straggler override", single_cap,
                    (All.GravityHostWalkMaxWork > 0) ? "set by GravityHostWalkMaxWork" : "default GravityHostWalkMaxWork",

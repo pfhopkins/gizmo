@@ -95,6 +95,7 @@ void gravity_last_ninter_free(void);
 void gravity_last_ninter_prepare(int nslots);
 void gravity_last_ninter_record(int target, int n_interactions);
 unsigned int gravity_last_ninter_get(int target);
+void gravity_last_ninter_note_active_means(const int *active_list, int n_active, const float *grav_work_start);
 
 /*! Time at which a host lazy node drift was last actually performed on this rank
  *  (-1 = never). The device node-drift sweep skips nodes already at its target time, so

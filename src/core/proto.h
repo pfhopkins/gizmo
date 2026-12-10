@@ -531,6 +531,7 @@ enum GizmoOffloadSite
 };
 int gizmo_gpu_offload_min_count(enum GizmoOffloadSite site);
 int gizmo_gpu_offload_takes(enum GizmoOffloadSite site, long long count);   /* 1 if `count` work items go to the device: at least the site's count, and never an empty batch */
+long long gizmo_grav_host_work_budget(void);   /* rank-total gravity interaction cap above which a GPU rank overrides GravityHostWalkBelowActive (0 = disabled) */
 void gizmo_gpu_offload_report(void);   /* rank 0 prints every resolved count and where it came from, the host-thread counts below included */
 /* A host loop runs on all OpenMP threads only from a per-MPI-task count of items, below which starting the threads costs more than
  * the loop.  One anchor, HostThreadMinCount, sets the count of each kind of loop below (core/begrun.cc), scaled by how much work an item is. */

@@ -285,6 +285,13 @@ static size_t g_grav_scratch_cap = 0;
  * threshold == 0). Released at shutdown via gravity_last_ninter_free(). */
 static std::vector<uint64_t> g_last_grav_ninter;
 static uint32_t g_last_grav_ninter_epoch = 1u;
+/* Per-TimeBin cold-start interaction mean predictor (pure host DRAM, 480 B).
+ * Populated from actual committed walk deltas (both GPU and host walks) and PRESERVED
+ * across gravity_last_ninter_invalidate() on domain/rearrange_particle_sequence so
+ * post-domain cold-start steps never regress to est_ia == 0 and drop onto CPU.
+ * Cleared only in gravity_last_ninter_free(). */
+static long long g_last_mean_ia_by_bin[TIMEBINS] = {0};
+static long long g_last_max_known_mean_ia = 0;
 
 static inline bool gravity_last_ninter_is_enabled(void)
 {
@@ -309,6 +316,65 @@ void gravity_last_ninter_free(void)
 {
     std::vector<uint64_t>().swap(g_last_grav_ninter);
     g_last_grav_ninter_epoch = 1u;
+    memset(g_last_mean_ia_by_bin, 0, sizeof(g_last_mean_ia_by_bin));
+    g_last_max_known_mean_ia = 0;
+}
+
+void gravity_last_ninter_note_active_means(const int *active_list, int n_active, const float *grav_work_start)
+{
+    if(!gravity_last_ninter_is_enabled() || !active_list || !grav_work_start || n_active <= 0) {return;}
+    long long bin_sum[TIMEBINS] = {0};
+    long long bin_cnt[TIMEBINS] = {0};
+#ifdef _OPENMP
+    if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_active)) {
+#pragma omp parallel
+        {
+            long long local_sum[TIMEBINS] = {0};
+            long long local_cnt[TIMEBINS] = {0};
+#pragma omp for schedule(static)
+            for(int ii = 0; ii < n_active; ii++) {
+                const int i = active_list[ii];
+                const double dw = (double) P[i].GravWork - (double) grav_work_start[ii];
+                if(dw > 0.0) {
+                    const int tb = P[i].TimeBin;
+                    if(tb >= 0 && tb < TIMEBINS) {
+                        local_sum[tb] += (long long) (dw + 0.5);
+                        local_cnt[tb] += 1;
+                    }
+                }
+            }
+#pragma omp critical(grav_last_ninter_bin_means)
+            {
+                for(int tb = 0; tb < TIMEBINS; tb++) {
+                    bin_sum[tb] += local_sum[tb];
+                    bin_cnt[tb] += local_cnt[tb];
+                }
+            }
+        }
+    } else
+#endif
+    {
+        for(int ii = 0; ii < n_active; ii++) {
+            const int i = active_list[ii];
+            const double dw = (double) P[i].GravWork - (double) grav_work_start[ii];
+            if(dw > 0.0) {
+                const int tb = P[i].TimeBin;
+                if(tb >= 0 && tb < TIMEBINS) {
+                    bin_sum[tb] += (long long) (dw + 0.5);
+                    bin_cnt[tb] += 1;
+                }
+            }
+        }
+    }
+    long long max_mean = 0;
+    for(int tb = 0; tb < TIMEBINS; tb++) {
+        if(bin_cnt[tb] > 0) {
+            const long long mean_tb = (bin_sum[tb] + bin_cnt[tb] - 1) / bin_cnt[tb];
+            g_last_mean_ia_by_bin[tb] = (mean_tb > 0) ? mean_tb : 1;
+        }
+        if(g_last_mean_ia_by_bin[tb] > max_mean) {max_mean = g_last_mean_ia_by_bin[tb];}
+    }
+    g_last_max_known_mean_ia = max_mean;
 }
 
 void gravity_last_ninter_prepare(int nslots)
@@ -360,13 +426,17 @@ static char *grav_walk_scratch_acquire(size_t bytes)
     return g_grav_scratch_buf;
 }
 
-/* Compact 64-byte device-HBM pre-drifted leaf cache for gpu_grav_evaluate_leaf()
- * and gpu_grav_leaf_member_accepts(). Built only on non-tiny walks (num_active > 256)
- * on GPU backends when no per-leaf velocity/acceleration/tidal payload is required,
- * eliminating scattered host-memory P_dev/CellP_dev reads and redundant per-pair drift
- * arithmetic on high-ia/part collapsed cores while preserving 0-ULP FP64 parity. */
-#if !defined(SINK_DYNFRICTION_FROMTREE) && !defined(COMPUTE_JERK_IN_GRAVTREE) \
-    && !defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) && !defined(SPECIAL_POINT_WEIGHTED_MOTION)
+/* Compact device-HBM pre-drifted leaf cache for gpu_grav_evaluate_leaf() and
+ * gpu_grav_leaf_member_accepts(). Built only on non-tiny walks (num_active > 256)
+ * on GPU backends when no per-leaf tidal/weighted-motion payload is required:
+ *   - Default (and SINK_DYNFRICTION_FROMTREE without COMPUTE_JERK_IN_GRAVTREE):
+ *     64-byte cache line (alignas(64)); under SINK_DYNFRICTION_FROMTREE only ptype==5
+ *     targets need leaf velocity and take the exact P_dev fallback path, while all
+ *     non-sink targets use the 64-byte HBM cache.
+ *   - Under COMPUTE_JERK_IN_GRAVTREE: 96-byte struct (alignas(32), three 32 B L2 sectors)
+ *     carrying pre-drifted vel[3] so jerk (and dynfriction if also on) use HBM with
+ *     0-ULP FP64 parity. */
+#if !defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) && !defined(SPECIAL_POINT_WEIGHTED_MOTION)
 #define GIZMO_GPU_GRAV_LEAF_PACK_ENABLED 1
 #else
 #define GIZMO_GPU_GRAV_LEAF_PACK_ENABLED 0
@@ -375,6 +445,19 @@ static char *grav_walk_scratch_acquire(size_t bytes)
 static constexpr int GPU_GRAV_LEAF_FLAG_AHEAD    = 1;
 static constexpr int GPU_GRAV_LEAF_FLAG_FALLBACK = 2;
 
+#ifdef COMPUTE_JERK_IN_GRAVTREE
+struct alignas(32) gpu_grav_leaf_pack_t {
+    double pos[3];     /* 24 B: drifted to walk time ctx.ti */
+    double mass;       /*  8 B: drifted/stored mass */
+    double h_p;        /*  8 B: secondary softening kernel radius */
+    double zeta_sec;   /*  8 B: secondary AGS zeta (0 when inactive for type) */
+    int    type;       /*  4 B: P_dev[p].Type */
+    int    flags;      /*  4 B: bit0=Ti_current>ti (deferred fault), bit1=consult P_dev */
+    double vel[3];     /* 24 B: predicted velocity at walk time ctx.ti */
+    double _pad_vel;   /*  8 B: pad to 96 B (three 32-byte L2 sectors) */
+};
+static_assert(sizeof(gpu_grav_leaf_pack_t) == 96, "gpu_grav_leaf_pack_t must span 96 bytes under COMPUTE_JERK_IN_GRAVTREE");
+#else
 struct alignas(64) gpu_grav_leaf_pack_t {
     double pos[3];     /* 24 B: drifted to walk time ctx.ti */
     double mass;       /*  8 B: drifted/stored mass */
@@ -384,6 +467,7 @@ struct alignas(64) gpu_grav_leaf_pack_t {
     int    flags;      /*  4 B: bit0=Ti_current>ti (deferred fault), bit1=consult P_dev */
 };
 static_assert(sizeof(gpu_grav_leaf_pack_t) == 64, "gpu_grav_leaf_pack_t must span one 64-byte cache line");
+#endif
 
 static inline void *grav_dev_alloc_(size_t bytes)
 {
@@ -413,12 +497,21 @@ static void grav_leaf_pack_release_(void)
     if(npart <= 0) {return NULL;}
     if(npart <= g_grav_leaf_pack_cap && g_grav_leaf_pack) {return g_grav_leaf_pack;}
     grav_leaf_pack_release_();
-    g_grav_leaf_pack = (gpu_grav_leaf_pack_t *) grav_dev_alloc_((size_t) npart * sizeof(gpu_grav_leaf_pack_t));
+    const long long want = (long long) npart + (long long) npart / 10LL + 1024LL;
+    const int cap = (want > INT_MAX) ? npart : (int) want;
+    g_grav_leaf_pack = (gpu_grav_leaf_pack_t *) grav_dev_alloc_((size_t) cap * sizeof(gpu_grav_leaf_pack_t));
+    if(!g_grav_leaf_pack && cap > npart) {
+        g_grav_leaf_pack = (gpu_grav_leaf_pack_t *) grav_dev_alloc_((size_t) npart * sizeof(gpu_grav_leaf_pack_t));
+        if(g_grav_leaf_pack) {
+            g_grav_leaf_pack_cap = npart;
+            return g_grav_leaf_pack;
+        }
+    }
     if(!g_grav_leaf_pack) {
         g_grav_leaf_pack_cap = 0;
         return NULL;   /* non-fatal OOM: walk falls back transparently to P_dev */
     }
-    g_grav_leaf_pack_cap = npart;
+    g_grav_leaf_pack_cap = cap;
     return g_grav_leaf_pack;
 }
 
@@ -663,7 +756,7 @@ struct gpu_grav_walk_ctx_t {
     struct gpu_cr_walk_data_t cr_data;
 #endif
     bool use_lazy_source;   /* evaluate the source payload on-device at each local leaf (no dense eager arrays) */
-    const gpu_grav_leaf_pack_t *d_leaf_pack;   /* optional 64 B HBM pre-drifted leaf cache (NULL on tiny-N / fallback) */
+    const gpu_grav_leaf_pack_t *d_leaf_pack;   /* optional HBM pre-drifted leaf cache (64 B default, 96 B with vel under COMPUTE_JERK_IN_GRAVTREE; NULL on tiny-N / fallback) */
     int leaf_pack_count;                       /* valid prefix length of d_leaf_pack (0 when d_leaf_pack == NULL) */
 #ifdef HERMITE_INTEGRATION
     struct gpu_hermite_walk_data_t hermite;   /* Hermite pass state, by value (a few words) */
@@ -1030,10 +1123,11 @@ gpu_grav_particle_source_at(struct particle_data *P_dev, struct gas_cell_data *C
     return out;
 }
 
-/* Populate one 64-byte pre-drifted HBM leaf cache entry for local particle p.
- * Mirrors gpu_grav_particle_source_at() + gpu_grav_evaluate_leaf() bit-for-bit;
- * any particle requiring velocity/Hermite/sink-proximity/ahead-fault handling sets
- * flags != 0 so gpu_grav_evaluate_leaf() takes the exact P_dev fallback path. */
+/* Populate one pre-drifted HBM leaf cache entry (64 B default, 96 B with vel[3] under
+ * COMPUTE_JERK_IN_GRAVTREE) for local particle p. Mirrors gpu_grav_particle_source_at() +
+ * gpu_grav_evaluate_leaf() bit-for-bit; any particle requiring Hermite/sink-proximity/
+ * ahead-fault handling sets flags != 0 so gpu_grav_evaluate_leaf() takes the exact P_dev
+ * fallback path. */
 static KOKKOS_INLINE_FUNCTION void
 gpu_grav_leaf_pack_fill_one(int p, struct particle_data *P_dev, struct gas_cell_data *CellP_dev,
                             integertime ti, const struct DriftKickTableView &tables,
@@ -1070,19 +1164,34 @@ gpu_grav_leaf_pack_fill_one(int p, struct particle_data *P_dev, struct gas_cell_
     lp.flags = flags;
     if(flags == 0) {
         Vec3<double> pos_now;
+#ifdef COMPUTE_JERK_IN_GRAVTREE
+        Vec3<double> vel_now;
+#endif
         double mass_now;
         if(ti_source == ti) {
             pos_now  = P_dev[p].Pos;
+#ifdef COMPUTE_JERK_IN_GRAVTREE
+            vel_now  = P_dev[p].Vel;
+#endif
             mass_now = P_dev[p].Mass;
         } else {
             struct particle_motion_prediction motion(P_dev, CellP_dev, p);
             predict_particle_motion(motion, ti, &tables);
             pos_now  = motion.pos_;
+#ifdef COMPUTE_JERK_IN_GRAVTREE
+            vel_now  = motion.vel_;
+#endif
             mass_now = motion.mass_;
         }
         lp.pos[0] = pos_now[0];
         lp.pos[1] = pos_now[1];
         lp.pos[2] = pos_now[2];
+#ifdef COMPUTE_JERK_IN_GRAVTREE
+        lp.vel[0]   = vel_now[0];
+        lp.vel[1]   = vel_now[1];
+        lp.vel[2]   = vel_now[2];
+        lp._pad_vel = 0.0;
+#endif
         lp.mass   = mass_now;
         lp.h_p    = gpu_force_softening_kernel_radius(P_dev, p);
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS)
@@ -1458,10 +1567,17 @@ gpu_grav_evaluate_leaf(const gpu_grav_walk_ctx_t &ctx, int no, const gpu_grav_me
     Vec3<double> src_vel{0.0, 0.0, 0.0};
     bool leaf_pack_fast = false;
 #if GIZMO_GPU_GRAV_LEAF_PACK_ENABLED
-    if(ctx.d_leaf_pack && no < ctx.leaf_pack_count) {
+    if(ctx.d_leaf_pack && no < ctx.leaf_pack_count
+#if defined(SINK_DYNFRICTION_FROMTREE) && !defined(COMPUTE_JERK_IN_GRAVTREE)
+       && in.open.ptype != 5
+#endif
+      ) {
         const gpu_grav_leaf_pack_t lp = ctx.d_leaf_pack[no];
         if(lp.flags == 0) {
             src_pos       = Vec3<double>{lp.pos[0], lp.pos[1], lp.pos[2]};
+#ifdef COMPUTE_JERK_IN_GRAVTREE
+            src_vel       = Vec3<double>{lp.vel[0], lp.vel[1], lp.vel[2]};
+#endif
             src.mass      = lp.mass;
             src.h_p       = lp.h_p;
             src.ptype_sec = lp.type;
@@ -2119,6 +2235,8 @@ struct gpu_grav_packet_scratch_plan_t {
  * team asks for none.  Zero leaves the region empty rather than merely unused -- the scratch
  * request is what team_size_max is asked about, so an unused region is a real cost in
  * occupancy, not just in bytes. */
+static constexpr int GRAV_PACKET_FOLD_SLOTS_MAX = 32;
+
 static struct gpu_grav_packet_scratch_plan_t
 gpu_grav_packet_scratch_plan(int q_dev, int mask_words, int team_size, int frontier_cap, int chunk_cap, int local_stack, int shares_member_state, int sums_in_scratch)
 {
@@ -2131,8 +2249,9 @@ gpu_grav_packet_scratch_plan(int q_dev, int mask_words, int team_size, int front
        full inputs, which every lane working on that member reads.  When sums live in scratch throughout
        the walk (sums_in_scratch), lane_sums needs its own non-overlapping region; when sums stay in
        registers and team scratch is only needed for the final post-walk fold (!sums_in_scratch &&
-       shares_member_state), the fold overlays the dead walk scratch at offset 0 using <= team_size/2
-       slots, roughly halving dynamic shared memory and raising SM occupancy. */
+       shares_member_state), the fold overlays the dead walk scratch at offset 0 using
+       min(team_size/2, GRAV_PACKET_FOLD_SLOTS_MAX) slots so wide 128T/256T teams fit inside 48 KB SMEM
+       even under heavy RT/sink payloads. */
     p.member_inputs  = layout.take(shares_member_state ? (size_t) q_dev * sizeof(gpu_grav_member_inputs_t) : 0, alignof(gpu_grav_member_inputs_t));
     p.lane_sums      = sums_in_scratch ? layout.take((size_t) team_size * sizeof(gpu_grav_member_sums_t), alignof(gpu_grav_member_sums_t)) : 0;
     p.frontier       = layout.take((size_t) frontier_cap * sizeof(device_packet_item_t), alignof(device_packet_item_t));
@@ -2143,8 +2262,9 @@ gpu_grav_packet_scratch_plan(int q_dev, int mask_words, int team_size, int front
     p.local_masks    = layout.take((size_t) team_size * local_stack * mask_words * sizeof(GravPacketMaskWord), alignof(GravPacketMaskWord));
     p.walker_masks   = layout.take((size_t) team_size * 3 * mask_words * sizeof(GravPacketMaskWord), alignof(GravPacketMaskWord));   /* a walker's item mask + its two scratch masks */
     p.counters       = layout.take(DEVICE_PACKET_COUNTER_SLOTS * sizeof(int), alignof(long long));
+    const int fold_slots = ((team_size / 2) < GRAV_PACKET_FOLD_SLOTS_MAX) ? (team_size / 2) : GRAV_PACKET_FOLD_SLOTS_MAX;
     const size_t fold_bytes = (!sums_in_scratch && shares_member_state)
-                                  ? ((size_t) (team_size / 2) * sizeof(gpu_grav_member_sums_t))
+                                  ? ((size_t) fold_slots * sizeof(gpu_grav_member_sums_t))
                                   : 0;
     p.bytes = (layout.bytes > fold_bytes) ? layout.bytes : fold_bytes;
     return p;
@@ -2665,19 +2785,38 @@ struct GpuGravPacketWalk {
                     }
                 } else {
                     /* All walk scratch (including ctr, read above) is dead once every thread passes
-                       this barrier; fold in O(log2(lanes)) steps using <= team_size/2 overlaid slots. */
+                       this barrier; fold using <= min(team_size/2, GRAV_PACKET_FOLD_SLOTS_MAX)
+                       overlaid slots. When lanes > 2 * per_member_cap (e.g. 128T/256T teams),
+                       first fold upper chunks into [0..per_member_cap-1], then tree-fold. */
                     team.team_barrier();
                     gpu_grav_member_sums_t *partials = (gpu_grav_member_sums_t *) (scratch + plan.lane_sums);
-                    const int half_stride = lanes / 2;
-                    for(int rem = lanes; rem > 1; ) {
+                    const int slot_cap = ((team.team_size() / 2) < GRAV_PACKET_FOLD_SLOTS_MAX)
+                                             ? (team.team_size() / 2) : GRAV_PACKET_FOLD_SLOTS_MAX;
+                    const int per_member_cap = (q_eff > 0 && slot_cap / q_eff > 0) ? (slot_cap / q_eff) : 1;
+                    int rem = lanes;
+                    if(rem > 2 * per_member_cap) {
+                        for(int base = per_member_cap; base < rem; base += per_member_cap) {
+                            const int chunk = (rem - base < per_member_cap) ? (rem - base) : per_member_cap;
+                            if(serves && sub_lane >= base && sub_lane < base + chunk) {
+                                partials[(size_t) member * per_member_cap + (sub_lane - base)] = sums;
+                            }
+                            team.team_barrier();
+                            if(serves && sub_lane < chunk) {
+                                gpu_grav_member_sums_combine(sums, partials[(size_t) member * per_member_cap + sub_lane], in.open.ptype);
+                            }
+                            team.team_barrier();
+                        }
+                        rem = per_member_cap;
+                    }
+                    for(; rem > 1; ) {
                         const int hi_start = (rem + 1) / 2;
                         const int n_hi = rem - hi_start;
                         if(serves && sub_lane >= hi_start && sub_lane < rem) {
-                            partials[(size_t) member * half_stride + (sub_lane - hi_start)] = sums;
+                            partials[(size_t) member * per_member_cap + (sub_lane - hi_start)] = sums;
                         }
                         team.team_barrier();
                         if(serves && sub_lane < n_hi) {
-                            gpu_grav_member_sums_combine(sums, partials[(size_t) member * half_stride + sub_lane], in.open.ptype);
+                            gpu_grav_member_sums_combine(sums, partials[(size_t) member * per_member_cap + sub_lane], in.open.ptype);
                         }
                         team.team_barrier();
                         rem = hi_start;
@@ -2818,6 +2957,20 @@ static const struct gpu_grav_sched_row_t g_grav_coop_rows[] = {
 };
 static const int g_grav_coop_n_rows = (int) (sizeof(g_grav_coop_rows) / sizeof(g_grav_coop_rows[0]));
 
+/* Single-target cooperative schedules, widest first: when a rank has only a handful of
+ * targets (e.g. tiny-N heavy stragglers), widening the single-target cooperative team to
+ * 256 or 128 threads while all targets still fit within one hardware wave gives 2-4x parallel
+ * walkers and evaluators per target with zero algorithmic change, stepping down cleanly if a
+ * heavy multi-physics payload exceeds the backend's dynamic shared-memory limit (never
+ * narrowing below the baseline 64-thread row). */
+static const struct gpu_grav_sched_row_t g_grav_coop_single_rows[] = {
+    {GRAV_SCHED_COOPERATIVE, 256, 256, 1, 512, 32},
+    {GRAV_SCHED_COOPERATIVE, 128, 128, 2, 512, 32},
+    {GRAV_SCHED_COOPERATIVE,  64,  64, 4, 512, 32},
+};
+static constexpr int g_grav_coop_single_n_rows =
+    (int) (sizeof(g_grav_coop_single_rows) / sizeof(g_grav_coop_single_rows[0]));
+
 /* The most lanes worth putting on one target's traversal. Beyond some width the walkers spend
  * more of the round waiting at the barrier and contending for the frontier than they save on the
  * descent, and the shared frontier has to hold a continuation for every one of them. Internal,
@@ -2888,7 +3041,7 @@ static int gpu_grav_coop_packet_width(int team_width)
     if(team_width > 0 && q > team_width) {q = team_width;}
     return (q > 0) ? q : 1;
 }
-static int gpu_grav_coop_wants_single(int n_cand, long long mean_est_ia = 0LL)
+static int gpu_grav_coop_wants_single(int n_cand, long long mean_est_ia)
 {
     if(n_cand <= 0) {return 0;}
     const long long lane_count = (long long) gizmo_gpu_lane_count();
@@ -2901,7 +3054,7 @@ static int gpu_grav_coop_wants_single(int n_cand, long long mean_est_ia = 0LL)
     }
     return ((long long) n_cand * (long long) GRAV_COOP_MAX_LANES_PER_TARGET <= budget_lanes) ? 1 : 0;
 }
-static int gpu_grav_coop_first_row(int n_cand, long long mean_est_ia = 0LL)
+static int gpu_grav_coop_first_row(int n_cand, long long mean_est_ia)
 {
     if(n_cand <= 0) {return -1;}
     if(gpu_grav_coop_wants_single(n_cand, mean_est_ia)) {return 0;}
@@ -2969,6 +3122,36 @@ static int gpu_grav_packet_launch_row(GpuGravPacketWalk<Policy> &f, const struct
     }
 }
 
+static constexpr long long    GRAV_COOP_WIDE_MIN_MEAN_IA   = 4096LL;
+static constexpr unsigned int GRAV_COOP_WIDE_MIN_SINGLE_IA = 8192u;
+
+static int gpu_grav_packet_launch_single_coop_(GpuGravPacketWalk<GravPacketSingleTeamPolicy> &f,
+                                               bool allow_wide, const char *kernel_name,
+                                               struct gpu_grav_packet_shape_t *shape_out)
+{
+    if(f.n_cand <= 0) {return 1;}
+    const long long lane_count = (long long) gizmo_gpu_lane_count();
+    int req = g_grav_coop_single_n_rows - 1;
+    if(allow_wide) {
+        for(int r = 0; r < g_grav_coop_single_n_rows - 1; r++) {
+            if((long long) f.n_cand * (long long) g_grav_coop_single_rows[r].team <= lane_count) {
+                req = r;
+                break;
+            }
+        }
+    }
+    static int s_row_ok[g_grav_coop_single_n_rows] = {-1, -1, -1};
+    for(int r = req; r < g_grav_coop_single_n_rows; r++) {
+        if(s_row_ok[r] == 0) {continue;}
+        if(gpu_grav_packet_launch_row(f, g_grav_coop_single_rows[r], req, r, kernel_name, shape_out) == 0) {
+            s_row_ok[r] = 1;
+            return 0;
+        }
+        s_row_ok[r] = 0;
+    }
+    return 1;
+}
+
 /* Choose and run a device schedule for this call's targets.
  *
  * Returns 0 when the engine ran and filled the outputs, 1 when the call should take the ORDINARY
@@ -2976,19 +3159,24 @@ static int gpu_grav_packet_launch_row(GpuGravPacketWalk<Policy> &f, const struct
  * the host": the host/device decision was taken before this function was reached and is not
  * revisited by it. */
 template <class Policy>
-static int gpu_grav_packet_launch(GpuGravPacketWalk<Policy> &f, const char *kernel_name,
+static int gpu_grav_packet_launch(GpuGravPacketWalk<Policy> &f, long long mean_est_ia,
+                                  bool allow_wide_coop, const char *kernel_name,
                                   struct gpu_grav_packet_shape_t *shape_out)
 {
     if constexpr (Policy::team_evaluates) {
         /* The flavour for a team wider than its packet is taken only where the criterion gives
-         * every target a whole team, so this is the cooperative row.  ONE attempt, at the row the
-         * criterion chose. There is deliberately no step-down to a narrower cooperative team: a
-         * partial team is the shape that was measured to lose, so a backend that cannot launch
-         * the full one takes the ordinary device schedule instead. */
-        const int first_row = gpu_grav_coop_first_row(f.n_cand);
+         * every target (or packet) a whole cooperative team. Single-target cooperative teams
+         * try 256 -> 128 -> 64 when allow_wide_coop is set (heavy/straggler/unknown work) and
+         * targets fit within one wave (never narrowing below 64); known-light calls keep the
+         * 64-thread row, and multi-target packed cooperative teams attempt only the 64-thread row. */
+        const int first_row = gpu_grav_coop_first_row(f.n_cand, mean_est_ia);
         if(first_row < 0) {return 1;}
-        return gpu_grav_packet_launch_row(f, g_grav_coop_rows[first_row], first_row, first_row,
-                                          kernel_name, shape_out);
+        if constexpr (Policy::packet_size == 1) {
+            return gpu_grav_packet_launch_single_coop_(f, allow_wide_coop, kernel_name, shape_out);
+        } else {
+            return gpu_grav_packet_launch_row(f, g_grav_coop_rows[first_row], first_row, first_row,
+                                              kernel_name, shape_out);
+        }
     } else {
         /* Not enough lanes for a whole team per target, but fewer targets than half the lanes:
          * MASKED PACKETS, where TREE_QUERY_PACKET_SIZE targets adjacent in the active list, and
@@ -3010,13 +3198,14 @@ static int gpu_grav_packet_launch(GpuGravPacketWalk<Policy> &f, const char *kern
 template <class Policy>
 static int gpu_gravtree_walk_packets_as(const gpu_grav_walk_ctx_t &ctx, const int *d_idx, int n_cand,
                                         Vec3<double> *d_acc, int *d_ninter, double *d_pot, int *d_failed,
-                                        int *d_fail_by_reason, const char *kernel_name)
+                                        int *d_fail_by_reason, long long mean_est_ia, bool allow_wide_coop,
+                                        const char *kernel_name)
 {
     GpuGravPacketWalk<Policy> f;
     f.ctx = ctx; f.d_idx = d_idx; f.n_cand = n_cand;
     f.d_acc = d_acc; f.d_ninter = d_ninter; f.d_pot = d_pot; f.d_failed = d_failed;
     f.d_fail_by_reason = d_fail_by_reason;
-    return gpu_grav_packet_launch(f, kernel_name, &g_packet_shape);
+    return gpu_grav_packet_launch(f, mean_est_ia, allow_wide_coop, kernel_name, &g_packet_shape);
 }
 
 /* Where every target can be given a whole team, the team evaluates each member's records over
@@ -3024,23 +3213,26 @@ static int gpu_gravtree_walk_packets_as(const gpu_grav_walk_ctx_t &ctx, const in
  * is compiled for the evaluation it does (GravPacketMaskedTeamPolicy says why). */
 static int gpu_gravtree_walk_packets(const gpu_grav_walk_ctx_t &ctx, const int *d_idx, int n_cand,
                                      Vec3<double> *d_acc, int *d_ninter, double *d_pot, int *d_failed,
-                                     int *d_fail_by_reason, long long mean_est_ia = 0LL)
+                                     int *d_fail_by_reason, long long mean_est_ia, bool allow_wide_coop)
 {
     if(gpu_grav_coop_first_row(n_cand, mean_est_ia) >= 0) {
         /* When gpu_grav_coop_wants_single(n_cand, mean_est_ia) selects the single-target regime
          * (<= 1/8 wave always, or <= 1 wave when q_dev == 1 or mean_est_ia < GRAV_COOP_PACK_MIN_MEAN_IA),
-         * launch GravPacketSingleTeamPolicy (q_dev=1): 64 lanes per target, zero cross-target
+         * launch GravPacketSingleTeamPolicy (q_dev=1): 64-256 lanes per target, zero cross-target
          * union-bloat, and inline multipole-node evaluation during walk(). */
         if(gpu_grav_coop_wants_single(n_cand, mean_est_ia))
         {
             return gpu_gravtree_walk_packets_as<GravPacketSingleTeamPolicy>(ctx, d_idx, n_cand, d_acc, d_ninter, d_pot, d_failed,
-                                                                            d_fail_by_reason, "gravtree_walk_packets_single_team");
+                                                                            d_fail_by_reason, mean_est_ia, allow_wide_coop,
+                                                                            "gravtree_walk_packets_single_team");
         }
         return gpu_gravtree_walk_packets_as<GravPacketMaskedTeamPolicy>(ctx, d_idx, n_cand, d_acc, d_ninter, d_pot, d_failed,
-                                                                        d_fail_by_reason, "gravtree_walk_packets_team");
+                                                                        d_fail_by_reason, mean_est_ia, false,
+                                                                        "gravtree_walk_packets_team");
     }
     return gpu_gravtree_walk_packets_as<GravPacketMaskedPolicy>(ctx, d_idx, n_cand, d_acc, d_ninter, d_pot, d_failed,
-                                                                d_fail_by_reason, "gravtree_walk_packets");
+                                                                d_fail_by_reason, mean_est_ia, false,
+                                                                "gravtree_walk_packets");
 }
 
 #ifdef PMGRID
@@ -3448,7 +3640,8 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
     int *idx_host = (int *) mymalloc("gpu_grav_idx", num_active_total * sizeof(int));
     int num_active = 0;
     unsigned int max_est_ia = 0;
-    long long sum_est_ia = 0;
+    long long sum_known_ia = 0;
+    long long sum_imputed_ia = 0;
     const bool check_work_override = (gravity_last_ninter_is_enabled() && !g_last_grav_ninter.empty());
     for(int a = 0; a < num_active_total; a++) {
         int i = ActiveParticleList[a];
@@ -3462,28 +3655,36 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
         idx_host[num_active++] = i;
         if(check_work_override) {
             const unsigned int est_ia = gravity_last_ninter_get(i);
-            if(est_ia > max_est_ia) {max_est_ia = est_ia;}
-            sum_est_ia += (long long) est_ia;
+            if(est_ia > 0u) {
+                if(est_ia > max_est_ia) {max_est_ia = est_ia;}
+                sum_known_ia += (long long) est_ia;
+            } else {
+                const int tb = P[i].TimeBin;
+                const long long imp = (tb >= 0 && tb < TIMEBINS && g_last_mean_ia_by_bin[tb] > 0)
+                                          ? g_last_mean_ia_by_bin[tb]
+                                          : g_last_max_known_mean_ia;
+                sum_imputed_ia += imp;
+            }
         }
     }
+    const long long sum_est_ia = sum_known_ia + sum_imputed_ia;
     if(host_candidates_left) {*host_candidates_left = num_active;}
     if(num_active <= 0) {myfree(idx_host); return 0;}
 
     /* Few enough candidates that the host walk is normally the cheaper route (gravity_walk_route_to_host).
      * When GravityHostWalkMaxWork != 0 on a GPU backend, still route to the device if any single target's
      * prior walk cost reached the heavy-straggler threshold (default 16384 interactions, where one CPU thread
-     * stalls for tens of ms while a 64-thread GPU cooperative team finishes in ~1-2 ms) or if total estimated
-     * interactions exceed the configured count threshold's nominal work budget (min_count * 2048). */
+     * stalls for tens of ms while a GPU cooperative team finishes in ~1-2 ms) or if total estimated
+     * interactions (using per-TimeBin cold-start imputation right after domain invalidation) reach the
+     * rank host-walk work budget gizmo_grav_host_work_budget(). */
     if(gravity_walk_route_to_host(num_active)) {
         bool heavy_override = false;
         if(check_work_override) {
             static constexpr unsigned int GRAV_HEAVY_STRAGGLER_SINGLE_IA_DEFAULT = 16384u;
-            static constexpr long long    GRAV_NOMINAL_IA_PER_PART               = 2048LL;
             const unsigned int single_cap = (All.GravityHostWalkMaxWork > 0)
                                                 ? (unsigned int) All.GravityHostWalkMaxWork
                                                 : GRAV_HEAVY_STRAGGLER_SINGLE_IA_DEFAULT;
-            const int min_count = gizmo_gpu_offload_min_count(GPU_OFFLOAD_GRAVITY_WALK);
-            const long long work_budget = (min_count > 0) ? ((long long) min_count * GRAV_NOMINAL_IA_PER_PART) : 0LL;
+            const long long work_budget = gizmo_grav_host_work_budget();
             if(max_est_ia >= single_cap || (work_budget > 0 && sum_est_ia >= work_budget)) {
                 heavy_override = true;
             }
@@ -3688,26 +3889,24 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
 #endif
 #endif
 
-    /* Acquire optional 64-byte HBM pre-drifted leaf cache for non-tiny GPU walks.
-     * When fused into an already-required eager device source sweep, enable unconditionally
-     * above GRAVTREE_LEAF_PACK_MIN_ACTIVE; in standalone (non-RT/sink/CR) configs, require
-     * NumPart <= 64 * num_active so fill work stays strictly O(N_active). Non-fatal on OOM. */
+    /* Acquire optional pre-drifted HBM leaf cache (64 B default, 96 B with vel under
+     * COMPUTE_JERK_IN_GRAVTREE) for GPU walks whose leaf-evaluation work amortizes the
+     * O(NumPart) pre-drift + HBM write pass: either NumPart <= 64 * num_active (large-N
+     * steps, strictly O(N_active)) or estimated interaction work >= 4 * NumPart (heavy
+     * collapsed-core ranks). Never fill 400-900 MB of leaf_pack on small active sets
+     * merely because an eager RT/sink source sweep is active (which only visits emitting
+     * star/sink types). Non-fatal on OOM. */
     gpu_grav_leaf_pack_t *d_leaf_pack = NULL;
     int leaf_pack_count = 0;
 #if GIZMO_GPU_GRAV_LEAF_PACK_ENABLED
-    constexpr long long GRAVTREE_LEAF_PACK_STANDALONE_RATIO = 64;
-    const bool fused_eager_source_sweep =
-#if defined(GRAVTREE_SOURCE_LAZY_SUPPORTED) && (defined(RT_USE_GRAVTREE) || defined(SINK_PHOTONMOMENTUM) || defined(COSMIC_RAY_SUBGRID_LEBRON))
-        (!use_lazy_source);
-#else
-        false;
-#endif
+    constexpr long long GRAVTREE_LEAF_PACK_RATIO    = 64;
+    constexpr long long GRAVTREE_LEAF_PACK_WORK_MUL = 4;
     const bool want_leaf_pack =
         !gizmo_gpu_default_space_is_host()
         && (long) num_active > GRAVTREE_LEAF_PACK_MIN_ACTIVE
         && NumPart > 0
-        && (fused_eager_source_sweep
-            || ((long long) NumPart <= GRAVTREE_LEAF_PACK_STANDALONE_RATIO * (long long) num_active));
+        && (((long long) NumPart <= GRAVTREE_LEAF_PACK_RATIO * (long long) num_active)
+            || (check_work_override && sum_est_ia >= GRAVTREE_LEAF_PACK_WORK_MUL * (long long) NumPart));
     if(want_leaf_pack) {
         d_leaf_pack = grav_leaf_pack_acquire_(NumPart);
         if(d_leaf_pack) {leaf_pack_count = NumPart;}
@@ -3923,8 +4122,11 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
      * point and is not reopened here: both of these run on the device. */
     const long long mean_est_ia = (check_work_override && num_active > 0)
                                       ? (sum_est_ia / (long long) num_active) : 0LL;
+    const bool allow_wide_coop = (!check_work_override || mean_est_ia == 0
+                                  || mean_est_ia >= GRAV_COOP_WIDE_MIN_MEAN_IA
+                                  || max_est_ia >= GRAV_COOP_WIDE_MIN_SINGLE_IA);
     int walked_as_packets = (gpu_gravtree_walk_packets(ctx, d_idx, num_active, d_acc, d_ninter, d_pot, d_failed,
-                                                       d_fail_by_reason, mean_est_ia) == 0);
+                                                       d_fail_by_reason, mean_est_ia, allow_wide_coop) == 0);
     if(walked_as_packets) {
         /* The launcher has waited on the kernel, so the tally is complete and in shared space. */
         for(int r = 0; r < GRAV_PACKET_FAIL_REASONS; r++) {g_packet_fail[r] = (long long) d_fail_by_reason[r];}
@@ -3998,8 +4200,8 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
                         f.ctx = ctx; f.d_idx = s_idx; f.n_cand = n_compact;
                         f.d_acc = s_acc; f.d_ninter = s_ninter; f.d_pot = s_pot;
                         f.d_failed = s_failed; f.d_fail_by_reason = s_fbr;
-                        coop_rc = gpu_grav_packet_launch_row(f, g_grav_coop_rows[0], 0, 0,
-                                                             "gravtree_straggler_coop_single", nullptr);
+                        coop_rc = gpu_grav_packet_launch_single_coop_(f, /*allow_wide=*/true,
+                                                                      "gravtree_straggler_coop_single", nullptr);
                     } else {
                         GpuGravPacketWalk<GravPacketMaskedTeamPolicy> f;
                         f.ctx = ctx; f.d_idx = s_idx; f.n_cand = n_compact;
