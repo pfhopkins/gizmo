@@ -541,7 +541,7 @@ void gradient_accumulate_neighbor(struct GasGraddata_in_ *local, struct GasGradd
 
     if(!gradient_pair_kernels<true>(kernel, r2, h_j, hinv, hinv3, hinv4, kernel_mode_i)) return;
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
-    out->MetalExchangeNumPairs += 1; Kokkos::atomic_add(&CellP[j].MetalExchangeNumPairs, 1); /* both cells of the pair: an upper bound on the metal exchange evaluations touching each */
+    out->MetalExchangeNumPairs += 1; /* GradientsSpec::pair_kernel adds the same pair to the neighbour's count */
 #endif
 
 #if (NUMDIMS == 3)

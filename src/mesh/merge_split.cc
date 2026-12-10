@@ -1651,7 +1651,7 @@ int merge_particles_ij(int i, int j, double target_share)
 #endif // CHIMES
 #ifdef METALS
 #if defined(METALS_EXACT_PAIRWISE_EXCHANGE) && defined(HYDRO_MESHLESS_FINITE_VOLUME)
-    for(k=0;k<NUM_METAL_SPECIES;k++) {P[j].Metallicity[k] = (mass_true_j*P[j].Metallicity[k] + mass_true_i*P[i].Metallicity[k]) / (mass_true_i + mass_true_j);}
+    if(mass_true_i + mass_true_j > 0) for(k=0;k<NUM_METAL_SPECIES;k++) {P[j].Metallicity[k] = (mass_true_j*P[j].Metallicity[k] + mass_true_i*P[i].Metallicity[k]) / (mass_true_i + mass_true_j);}
 #else
     for(k=0;k<NUM_METAL_SPECIES;k++) {P[j].Metallicity[k] = wt_j*P[j].Metallicity[k] + wt_i*P[i].Metallicity[k];} /* metal-mass conserving (includes nuclear species) */
 #endif

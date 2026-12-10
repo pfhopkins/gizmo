@@ -168,8 +168,8 @@ void turb_diff_metals_compute_pair(
     }
 #endif /* TURB_DIFF_METALS_LOWORDER */
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
-    /* debit bound: a cell gives at most (its holding) / N per evaluation; one factor for all species keeps the pair antisymmetric
-       and the total metallicity the sum of its species, so no floor has to act on the diffusive exchange afterwards */
+    /* debit bound: a cell gives at most (its holding) / N per evaluation; one factor for all species keeps the total
+       metallicity the sum of its species. In MFV the holding is the predicted mass times Z, not MassTrue*Z, so there it is not strict */
     double scale = 1;
     for(int k = 0; k < NUM_METAL_SPECIES; k++) {
         const double a = exchange[k];

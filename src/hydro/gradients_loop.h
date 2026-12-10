@@ -150,7 +150,8 @@ struct GradientsNeighborData
     struct particle_data *P;
     struct gas_cell_data *CellP;
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
-    unsigned char        *touched;   /* WakeupDirty: marks the cells whose pairs were counted */
+    int *touched_list, *touched_count; /* as in GradientsDeviceContext */
+    int touched_cap, n_gas_local;
 #endif
 };
 
@@ -173,7 +174,8 @@ struct GradientsDeviceContext : NeighborLoopDeviceContextBase
 {
     int grad_iter;
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
-    unsigned char *touched;
+    int *touched_list, *touched_count; /* the local cells whose pair count left zero in this pass (gradients_loop.cc) */
+    int touched_cap, n_gas_local;
 #endif
 };
 
@@ -185,7 +187,7 @@ struct GradientsSpec
     static constexpr const char *loop_name = "gradients";
     static constexpr bool writeback_writes_only_own_particle = true;   /* writes its own P[i]/CellP[i] fields, passer[i] and its own accumulator only */
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
-    static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::EpsilonAtomic; /* one j-side write: CellP[j].MetalExchangeNumPairs (integer atomic_add, never read back in this kernel) */
+    static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::EpsilonAtomic; /* one j-side write: CellP[j].MetalExchangeNumPairs (integer atomic_fetch_add; the first one also appends j to the touched list, whose order has no effect) */
 #else
     static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::BitwiseReadonly; /* i-side AccumData only (delegates to gradient_accumulate_neighbor: out-> + local kernel scratch); no j-write, no atomics -> threaded eval bit-identical */
 #endif
@@ -430,7 +432,7 @@ struct GradientsSpec
     {
         NeighborData nb{j, ctx.P, ctx.CellP};
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
-        nb.touched = ctx.touched;
+        nb.touched_list = ctx.touched_list; nb.touched_count = ctx.touched_count; nb.touched_cap = ctx.touched_cap; nb.n_gas_local = ctx.n_gas_local;
 #endif
         return nb;
     }
@@ -450,7 +452,7 @@ struct GradientsSpec
         if (!same_lagrangian_fluid_id(active.FluidType, neighbor.P[neighbor.j].FluidType)) return;
 #endif
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
-        neighbor.touched[neighbor.j] = 1; /* byte store of one value: any order gives the same */
+        const int n_pairs_before = accum.MetalExchangeNumPairs;
 #endif
         struct kernel_GasGrad kernel;
         kernel.h_i = active.local.KernelRadius;
@@ -460,6 +462,14 @@ struct GradientsSpec
             active.sph_gradients_flag_i, active.V_i,
             active.hinv, active.hinv3, active.hinv4, active.kernel_mode_i,
             neighbor.P, neighbor.CellP);
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+        /* both cells of the pair: an upper bound on the metal exchange evaluations touching each. The first count of a local cell records it. */
+        if(accum.MetalExchangeNumPairs != n_pairs_before && Kokkos::atomic_fetch_add(&neighbor.CellP[neighbor.j].MetalExchangeNumPairs, 1) == 0
+           && neighbor.j < neighbor.n_gas_local && neighbor.touched_count) {
+            const int slot = Kokkos::atomic_fetch_add(neighbor.touched_count, 1);
+            if(slot < neighbor.touched_cap) {neighbor.touched_list[slot] = neighbor.j;}
+        }
+#endif
 #if defined(CBE_INTEGRATOR_ON_GAS_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
         const int j = neighbor.j;
         if(kernel.r > 0 && kernel.r < kernel.h_i && kernel.wk_i != 0

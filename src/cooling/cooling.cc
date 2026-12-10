@@ -4532,6 +4532,9 @@ void gizmo_kokkos_finalize(void)
 #if defined(COOLING) && !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
     cooling_gpu_buffers_release();
 #endif
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    metal_exchange_release_touched();
+#endif
 #ifdef GALSF_FB_MECHANICAL
     mechfb_release_touched_tracker();
 #endif

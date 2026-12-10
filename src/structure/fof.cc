@@ -1654,6 +1654,9 @@ void fof_make_sink_particles(void)
         /* set hydro-ish variables */
         if(seed_was_gas) {
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+            metal_exchange_settle_mass_for_conversion(import_indices[n]);
+#endif
             P[import_indices[n]].Mass = CellP[import_indices[n]].MassTrue + CellP[import_indices[n]].dMass;
 #endif
             P[import_indices[n]].DensityAroundParticle = CellP[import_indices[n]].Density;

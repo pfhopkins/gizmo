@@ -128,6 +128,15 @@ static double fac_magnetic_pressure;
     hydro routines, AFTER the neighbors have all been checked and summed */
 /* --------------------------------------------------------------------------------- */
 /* --------------------------------------------------------------------------------- */
+#if defined(METALS_EXACT_PAIRWISE_EXCHANGE) && defined(HYDRO_MESHLESS_FINITE_VOLUME)
+/* metal mass is MassTrue*Z: a cell converted with its pending dMass keeps it */
+void metal_exchange_settle_mass_for_conversion(int i)
+{
+    const double m_new = CellP[i].MassTrue + CellP[i].dMass;
+    if(CellP[i].MassTrue > 0 && m_new > 0) {for(int k=0;k<NUM_METAL_SPECIES;k++) {P[i].Metallicity[k] *= CellP[i].MassTrue / m_new;}}
+}
+#endif
+
 void hydro_final_operations_and_cleanup(void)
 {
 #ifdef _OPENMP
@@ -463,32 +472,39 @@ void hydro_final_operations_and_cleanup(void)
     } // for (loop over active particles) //
 
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE /* owners wrote to inactive neighbours too: apply the exchange of every cell touched, then clear it */
-    long n_floored = 0; double mass_floored = 0;
+    static long long n_floored = 0; static double mass_floored = 0; /* since the last report */
+    long long n_fl = 0; double m_fl = 0;
+    const int *touched = NULL; const int n_touched = metal_exchange_take_touched(&touched), n_loop = (n_touched >= 0) ? n_touched : N_gas;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(+:n_floored,mass_floored)
+#pragma omp parallel for schedule(static) reduction(+:n_fl,m_fl)
 #endif
-    for(int i = 0; i < N_gas; i++)
+    for(int n = 0; n < n_loop; n++)
     {
-        if(!WakeupDirty[i]) {continue;} /* the gradient pass marks every cell whose pairs it counts; a mark without a count belongs to a wakeup */
-        if(!P[i].wakeup) {WakeupDirty[i] = 0;}
+        const int i = (n_touched >= 0) ? touched[n] : n;
         if(CellP[i].MetalExchangeNumPairs == 0) {continue;}
         CellP[i].MetalExchangeNumPairs = 0; /* counted anew by the next gradient pass */
-        if(P[i].Type != 0 || P[i].Mass <= 0) {for(int k=0;k<NUM_METAL_SPECIES;k++) {CellP[i].Dyield[k] = 0;} continue;}
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
-        double m_metal_ref = CellP[i].MassTrue; /* metal mass is MassTrue*Z, kept by the kick under mass change */
+        const double m_metal_ref = CellP[i].MassTrue; /* metal mass is MassTrue*Z, kept by the kick under mass change */
 #else
-        double m_metal_ref = P[i].Mass;
+        const double m_metal_ref = P[i].Mass;
 #endif
+        if(P[i].Type != 0 || P[i].Mass <= 0 || m_metal_ref <= 0) {for(int k=0;k<NUM_METAL_SPECIES;k++) {CellP[i].Dyield[k] = 0;} continue;}
         int floored = 0;
         for(int k=0;k<NUM_METAL_SPECIES;k++) {
             if(CellP[i].Dyield[k] == 0) {continue;}
             double x = P[i].Metallicity[k] + CellP[i].Dyield[k] / m_metal_ref;
-            if(x < 0 && CellP[i].Dyield[k] < 0) {floored = 1; mass_floored -= x * m_metal_ref; x = 0;} /* cannot happen for the bounded diffusive exchange; MFV metal advection follows the mass flux, whose limiter is per pair */
+            if(x < 0 && CellP[i].Dyield[k] < 0) {floored = 1; m_fl -= x * m_metal_ref; x = 0;} /* only in MFV: the advected metals follow the mass flux, whose limiter is per pair, and the bound uses the predicted mass */
             P[i].Metallicity[k] = x; CellP[i].Dyield[k] = 0;
         }
-        n_floored += floored;
+        n_fl += floored;
     }
-    if(n_floored > 0) {printf("METALS_EXACT_PAIRWISE_EXCHANGE: task %d floored %ld cells at zero, metal mass added %g (code), Time %.10g\n", ThisTask, n_floored, mass_floored, All.Time);}
+    n_floored += n_fl; mass_floored += m_fl;
+    if(PRINT_STATUS_THIS_STEP) /* same on every task */
+    {
+        double loc[2] = {(double)n_floored, mass_floored}, glob[2] = {0, 0};
+        MPI_Reduce(loc, glob, 2, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD); n_floored = 0; mass_floored = 0;
+        if(ThisTask == 0 && glob[0] > 0) {printf("METALS_EXACT_PAIRWISE_EXCHANGE: floored %.0f cells at zero since the last report, metal mass added %g (code), Time %.10g\n", glob[0], glob[1], All.Time);}
+    }
 #endif
 
     

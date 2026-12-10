@@ -438,6 +438,9 @@ void star_formation_parent_routine(void)
                         P[i].Sink_Formation_Mass = P[i].Mass; // save the mass we had at the time of sink formation, because we will use this later to understand how the sink has grown
                         if(p_sink>1) P[i].Sink_Mass *= p_sink; /* assume multiple seeds in particle merge */
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+                        metal_exchange_settle_mass_for_conversion(i);
+#endif
                         P[i].Mass = CellP[i].MassTrue + CellP[i].dMass;
 #endif
 #ifdef SINK_INCREASE_DYNAMIC_MASS
@@ -484,6 +487,9 @@ void star_formation_parent_routine(void)
                         TimeBinCountGas[P[i].TimeBin]--;
                         TimeBinSfr[P[i].TimeBin] -= CellP[i].Sfr;
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+                        metal_exchange_settle_mass_for_conversion(i);
+#endif
                         P[i_star].Mass = CellP[i].MassTrue + CellP[i].dMass; CellP[i_star].Mass = P[i_star].Mass;
 #endif
                     } else {

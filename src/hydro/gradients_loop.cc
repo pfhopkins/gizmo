@@ -49,6 +49,33 @@
 #include "../mesh/ghost_writeback.h"
 #include "../mesh/ghost_writeback_ops.h"
 
+/* The local cells the metal exchange can touch in this step, recorded when their pair count leaves zero, so that applying
+ * the exchange scales with the active cells. Without the memory, or past the cap, the caller scans all gas cells. */
+static const int METAL_EXCHANGE_TOUCHED_CAP = 65536;
+static int *s_metal_touched_list = nullptr, *s_metal_touched_count = nullptr;
+
+void metal_exchange_record_touched(int i)
+{
+    if(!s_metal_touched_count) {return;}
+    const int slot = __atomic_fetch_add(s_metal_touched_count, 1, __ATOMIC_RELAXED);
+    if(slot < METAL_EXCHANGE_TOUCHED_CAP) {s_metal_touched_list[slot] = i;}
+}
+
+/* number of recorded cells (the list in *list), or -1 if all gas cells have to be scanned; empties the record */
+int metal_exchange_take_touched(const int **list)
+{
+    *list = s_metal_touched_list;
+    if(!s_metal_touched_count) {return -1;}
+    const int n = *s_metal_touched_count; *s_metal_touched_count = 0;
+    return (n < 0 || n > METAL_EXCHANGE_TOUCHED_CAP) ? -1 : n;
+}
+
+void metal_exchange_release_touched(void)
+{
+    if(s_metal_touched_list)  {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_metal_touched_list);  s_metal_touched_list = nullptr;}
+    if(s_metal_touched_count) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_metal_touched_count); s_metal_touched_count = nullptr;}
+}
+
 /* Mode A: pair counts written to imported ghosts return to their home ranks */
 GHOST_WRITEBACK_BUNDLE_BEGIN(gradients)
     GHOST_WRITEBACK_GAS_ADD(MetalExchangeNumPairs)
@@ -425,7 +452,12 @@ void GradientsSpec::populate_device_context(const neighbor_loop_args& args,
                                              DeviceContext& ctx)
 {
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
-    ctx.touched = WakeupDirty;
+    if(!s_metal_touched_count) {
+        s_metal_touched_list  = (int *) gizmo_gpu_alloc_shared((size_t) METAL_EXCHANGE_TOUCHED_CAP * sizeof(int), "metal_exchange_touched");
+        s_metal_touched_count = (int *) gizmo_gpu_alloc_shared(sizeof(int), "metal_exchange_n_touched");
+        if(!s_metal_touched_list || !s_metal_touched_count) {metal_exchange_release_touched();} else {*s_metal_touched_count = 0;}
+    }
+    ctx.touched_list = s_metal_touched_list; ctx.touched_count = s_metal_touched_count; ctx.touched_cap = METAL_EXCHANGE_TOUCHED_CAP; ctx.n_gas_local = N_gas;
 #endif
     Aux *aux = nlr_aux<GradientsSpec>(args);
     ctx.grad_iter = (aux != nullptr) ? aux->grad_iter : 0;
@@ -537,7 +569,7 @@ void GradientsSpec::apply_active_writeback(const neighbor_loop_args& args,
         int j, k;
         MAX_ADD(passer[i].MaxDistance, out->MaxDistance, 0);
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
-        CellP[i].MetalExchangeNumPairs += out->MetalExchangeNumPairs; WakeupDirty[i] = 1; /* added: neighbours' counts are already in */
+        if(out->MetalExchangeNumPairs > 0 && __atomic_fetch_add(&CellP[i].MetalExchangeNumPairs, out->MetalExchangeNumPairs, __ATOMIC_RELAXED) == 0) {metal_exchange_record_touched(i);} /* added: neighbours' counts are already in */
 #endif
 #ifdef SOLID_OWN_VELOCITY_GRADIENT
         for(j = 0; j < 3; j++) { for(k = 0; k < 3; k++) { passer[i].SolidVelocityDifferences[j][k] += out->SolidVelocityDifferences[j][k]; passer[i].SolidSeparationMoments[j][k] += out->SolidSeparationMoments[j][k]; } }

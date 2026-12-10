@@ -592,7 +592,7 @@ void hydro_accumulate_neighbor(
         /* the owner moves the upwind metal mass with the mass it moves, to both sides (the kick keeps metal mass under mass change) */
         if(PAIR_EXCHANGE_I_OWNS(local.dt_hydrostep_i, dt_hydrostep_j_loc) || PAIR_EXCHANGE_SPLIT(local.dt_hydrostep_i, dt_hydrostep_j_loc)) { for(k=0;k<NUM_METAL_SPECIES;k++) {
             double dmetal = (PAIR_EXCHANGE_I_OWNS(local.dt_hydrostep_i, dt_hydrostep_j_loc) ? 1.0 : 0.5) * dmass_holder * ((dmass_holder > 0) ? P[j].Metallicity[k] : local.Metallicity[k]);
-            out.Dyield[k] += dmetal; HYDRO_ATOMIC_ADD(&CellP[j].Dyield[k], (MyFloat)(-dmetal)); } }
+            if(dmetal != 0) {out.Dyield[k] += dmetal; HYDRO_ATOMIC_ADD(&CellP[j].Dyield[k], (MyFloat)(-dmetal));} } }
 #elif defined(METALS)
         if(Fluxes.rho > 0) { for(k=0;k<NUM_METAL_SPECIES;k++) {out.Dyield[k] += (P[j].Metallicity[k] - local.Metallicity[k]) * dmass_holder;} }
 #endif
