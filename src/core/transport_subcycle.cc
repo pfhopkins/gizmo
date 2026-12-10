@@ -326,6 +326,8 @@ void transport_flux_initial_operations(int n_rows)
 }
 
 
+static int g_transport_substep_flush_failed = 0;
+
 #if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
 /* The gas-cell fields a sub-step's kick changes that a neighbour's pair evaluation reads:
    all the later sub-steps' ghost refresh has to carry. Everything else a pair reads is
@@ -407,7 +409,7 @@ static void transport_substep_ghost_pack(int index, char *dst)
 }
 static void transport_substep_ghost_unpack(int index, const char *src)
 {
-    if(P[index].Type != 0) {return;}
+    if(g_transport_substep_flush_failed || P[index].Type != 0) {return;}
 #ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
     transport_substep_direct_ghost_unpack_wire(src, CellP[index].Rad_E_gamma_Pred,
                                                &CellP[index].Rad_Kappa[RT_FREQ_BIN_INFRARED],
@@ -420,9 +422,11 @@ static void transport_substep_ghost_unpack(int index, const char *src)
 #ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
 static int transport_substep_ghost_unpack_batch(const int *slots, const char *buf, int n, size_t rb)
 {
+    if(g_transport_substep_flush_failed) {return 1;}
     if(n < 0) {
         if(!hydro_substep_dev_cache_flush_ghosts_to_host(CellP, ghost_get_num_local(), ghost_get_num_ghosts())) {
-            /* Flush failed (controlled stop requested, cell cache released): return 1 to skip host unpack on this rank. */
+            /* Flush failed (controlled stop requested, cell cache released): latch failure and skip host unpack on this rank. */
+            g_transport_substep_flush_failed = 1;
             return 1;
         }
         return 0;
@@ -430,7 +434,8 @@ static int transport_substep_ghost_unpack_batch(const int *slots, const char *bu
     if(hydro_substep_dev_cache_unpack_ghosts_direct(slots, buf, n, rb)) {return 1;}
     /* Direct unpack declined: flush any device-resident ghost state back to CellP before host unpack runs. */
     if(!hydro_substep_dev_cache_flush_ghosts_to_host(CellP, ghost_get_num_local(), ghost_get_num_ghosts())) {
-        /* Flush failed (controlled stop requested, cell cache released): return 1 to skip host unpack on this rank. */
+        /* Flush failed (controlled stop requested, cell cache released): latch failure and skip host unpack on this rank. */
+        g_transport_substep_flush_failed = 1;
         return 1;
     }
     return 0;
@@ -507,7 +512,6 @@ static int g_substep_geom_active = 0;
 static struct transport_grad_pair_weight *g_substep_grad_weights = NULL;
 static int64_t g_substep_grad_weight_pairs = 0;
 static int g_substep_run_on_host = 0;
-static int g_transport_substep_flush_failed = 0;
 
 static void transport_substep_cache_release(void)
 {
@@ -1150,6 +1154,8 @@ static void transport_level_assign(void)
         transport_level_sort_rows(n_classes, sort_old_ngb, sort_old_row, sort_old_act, sort_old_off);
         g_level_ghost_strides_valid = 1;
         g_level_ghost_epoch = ghost_provenance_epoch();
+static int g_transport_substep_flush_failed = 0;
+
 #if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
         if(NTask > 1) {
             size_t max_rb = transport_substep_ghost_record_bytes();
@@ -1231,6 +1237,8 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     if(transport_sub == 0) {cpu_charge(CPU_TRANSPORT_FLUX1, measure_time());}   /* the pair signal-speed store the later sub-steps read */
     int refreshed = GHOST_REFRESH_OK;
     if(transport_sub > 0 && NTask > 1) {
+static int g_transport_substep_flush_failed = 0;
+
 #if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
 #ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
         static struct ghost_compact_record transport_record = {transport_substep_ghost_record_bytes(), transport_substep_ghost_pack, transport_substep_ghost_unpack, transport_substep_ghost_unpack_batch};
@@ -1246,16 +1254,16 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
                 if(ghost_refresh_stride_plan_run(&transport_record, c_max)) {
                     refreshed = GHOST_REFRESH_OK;
                 } else {
-                    (void)hydro_substep_dev_cache_flush_ghosts_to_host(CellP, ghost_get_num_local(), ghost_get_num_ghosts());
+                    if(!hydro_substep_dev_cache_flush_ghosts_to_host(CellP, ghost_get_num_local(), ghost_get_num_ghosts())) {g_transport_substep_flush_failed = 1;}
                     const struct transport_level_ghost_filter_ctx fctx = {s_prev, -1};
                     refreshed = ghost_refresh_values_compact_filtered(&transport_record, transport_level_ghost_filter, &fctx);
                 }
             } else {
-                (void)hydro_substep_dev_cache_flush_ghosts_to_host(CellP, ghost_get_num_local(), ghost_get_num_ghosts());
+                if(!hydro_substep_dev_cache_flush_ghosts_to_host(CellP, ghost_get_num_local(), ghost_get_num_ghosts())) {g_transport_substep_flush_failed = 1;}
                 refreshed = ghost_refresh_values_compact(&transport_record);
             }
 #else
-            (void)hydro_substep_dev_cache_flush_ghosts_to_host(CellP, ghost_get_num_local(), ghost_get_num_ghosts());
+            if(!hydro_substep_dev_cache_flush_ghosts_to_host(CellP, ghost_get_num_local(), ghost_get_num_ghosts())) {g_transport_substep_flush_failed = 1;}
             refreshed = ghost_refresh_values_compact(&transport_record);
 #endif
         }   /* nothing to carry: nothing to refresh */
@@ -1263,6 +1271,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
         refreshed = ghost_refresh_values();
 #endif
     }
+    if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
     if(refreshed != GHOST_REFRESH_OK) {
         cpu_charge(CPU_TRANSPORT_GHOST, measure_time());
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS

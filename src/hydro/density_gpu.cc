@@ -184,6 +184,7 @@ static_assert(sizeof(struct transport_substep_ghost_wire_dyn) <= sizeof(struct t
  * sub-steps, and zero O(NumPart)/full-halo allocation on tiny-N steps or fallback flush. */
 struct SubstepDirectDirtySet {
     std::vector<int> slots;
+    std::vector<uint32_t> buckets; /* occupied bucket index in ht for each inserted slot */
     std::vector<int> ht; /* power-of-2 table, -1 = empty */
     static inline uint32_t hash_slot(int s) {
         uint32_t h = (uint32_t)s;
@@ -191,31 +192,35 @@ struct SubstepDirectDirtySet {
         return h;
     }
     void clear() {
-        if(slots.empty()) {return;}
+        for(uint32_t b : buckets) {ht[b] = -1;}
         slots.clear();
-        if(!ht.empty()) {std::fill(ht.begin(), ht.end(), -1);}
+        buckets.clear();
     }
     void release() {
         std::vector<int>().swap(slots);
+        std::vector<uint32_t>().swap(buckets);
         std::vector<int>().swap(ht);
     }
     void reserve_for(size_t add_n) {
         const size_t need = slots.size() + add_n;
         if(need == 0) {return;}
-        if(need > slots.capacity()) {
+        if(need > slots.capacity() || need > buckets.capacity()) {
             const size_t dbl = slots.capacity() * (size_t)2;
             const size_t cap = std::max(need, std::max((size_t)64, dbl));
             slots.reserve(cap);
+            buckets.reserve(cap);
         }
         if(need * 2ULL > ht.size()) {
             size_t new_cap = ht.empty() ? 128ULL : (ht.size() * 2ULL);
             while(new_cap < need * 2ULL) {new_cap <<= 1;}
             std::vector<int> new_ht(new_cap, -1);
             const uint32_t mask = (uint32_t)(new_cap - 1);
-            for(int s : slots) {
+            for(size_t i = 0; i < slots.size(); i++) {
+                const int s = slots[i];
                 uint32_t idx = hash_slot(s) & mask;
                 while(new_ht[idx] != -1) {idx = (idx + 1u) & mask;}
                 new_ht[idx] = s;
+                buckets[i] = idx;
             }
             ht.swap(new_ht);
         }
@@ -229,6 +234,7 @@ struct SubstepDirectDirtySet {
         }
         ht[idx] = s;
         slots.push_back(s);
+        buckets.push_back(idx);
     }
 };
 static SubstepDirectDirtySet g_substep_direct_dirty_slots;
@@ -1688,7 +1694,6 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
     g_substep_ghost_direct_synced = 0;
     if(!direct_synced && g_substep_host_ghosts_stale) {
         if(!hydro_substep_dev_cache_flush_ghosts_to_host(CellP_host, num_local, num_ghosts)) {
-            hydro_substep_cells_release();
             return;
         }
     }

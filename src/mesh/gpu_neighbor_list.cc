@@ -3083,14 +3083,12 @@ void gpu_build_symmetric_neighbor_list(struct particle_data *P_host, int num_tot
         if(!gizmo_gpu_copy_from_device_staged(out->neighbors, gpu_nl.neighbors,
                                               (size_t)gpu_nl.total_pairs * sizeof(int))) {
             /* Staged D2H already drained the stream and requested controlled stop 90009001;
-             * release the large heap neighbors block before debiting the kept-list ledger,
-             * leaving a 1-int placeholder matching free_neighbor_list()'s total_pairs==0 debit. */
+             * release the heap neighbors block with zero fallback allocation and debit its full
+             * kept-list ledger charge immediately (free_neighbor_list skips debit when NULL). */
             if(out->on_heap) {
                 free(out->neighbors);
-                out->neighbors = (int *) calloc(1, sizeof(int));
-                if(neighbors_bytes > sizeof(int)) {
-                    gizmo_kept_list_grow(-(long long)(neighbors_bytes - sizeof(int)));
-                }
+                out->neighbors = NULL;
+                gizmo_kept_list_grow(-(long long)neighbors_bytes);
             }
             memset(out->offsets, 0, (size_t)(num_active + 1) * sizeof(int64_t));
             out->total_pairs = 0;
