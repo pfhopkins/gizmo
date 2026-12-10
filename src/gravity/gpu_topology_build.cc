@@ -97,8 +97,11 @@ static void topo_drain_or_abort(Kokkos::DefaultExecutionSpace &ex, const std::st
         gizmo_fatal_hard_exit_reviewed(90009004, op ? op : "topo fence failed", __FILE__, __LINE__, __FUNCTION__);
     }
 }
+static const std::string g_topo_counters_recover_lbl("topo_counters_recover");
+
 static int topo_counters_get(Kokkos::DefaultExecutionSpace &ex, int first, int *vals, int n,
-                             const std::string &fence_label)
+                             const std::string &fence_label,
+                             const std::string *recover_label = nullptr)
 {
     int *dst = g_counters_host_pin ? g_counters_host_pin : g_counters_host_fb;
     int copy_ok = 1;
@@ -119,9 +122,24 @@ static int topo_counters_get(Kokkos::DefaultExecutionSpace &ex, int first, int *
         printf("topo_counters_get: copy failed (unknown exception)\n");
         copy_ok = 0;
     }
-    /* Always drain the execution space before callers inspect the error sentinel or free worklists;
-     * a failed fence leaves completion unknown and exits fail-fast per gizmo_fatal.h. */
-    topo_drain_or_abort(ex, fence_label, "topo_counters_get");
+    /* Always drain the execution space before callers inspect the error sentinel or free worklists.
+     * On a recoverable first-fence exception, attempt the recovery fence and return failure so
+     * callers route into the collective stop poll; hard-exit only if recovery itself fails. */
+    int fence_ok = 1;
+    try {
+        ex.fence(fence_label);
+    } catch(const std::exception &e) {
+        printf("topo_counters_get: fence failed: %s\n", e.what());
+        fence_ok = 0;
+    } catch(...) {
+        printf("topo_counters_get: fence failed (unknown exception)\n");
+        fence_ok = 0;
+    }
+    if(!fence_ok) {
+        const std::string &rlbl = recover_label ? *recover_label : g_topo_counters_recover_lbl;
+        topo_drain_or_abort(ex, rlbl, "topo_counters_get_recover");
+        return 1;
+    }
     if(!copy_ok) {return 1;}
     memcpy(vals, dst, (size_t) n * sizeof(int));
     return 0;
@@ -1558,8 +1576,8 @@ extern "C" int gpu_leaf_chain_assign_fathers(void)
         return 1;
     }
     int fault = 0;
-    if(topo_counters_get(ex, TOPO_CTR_LEAF_BAD, &fault, 1, fence_label) != 0) {return 1;}
-    gizmo_gpu_check_last_error("leaf_chain_fathers", nrec);
+    if(topo_counters_get(ex, TOPO_CTR_LEAF_BAD, &fault, 1, fence_label, &rollback_label) != 0) {return 1;}
+    if(gizmo_gpu_check_last_error("leaf_chain_fathers", nrec) != 0) {return 1;}
 
     if(fault) {
         printf("gpu_leaf_chain_assign_fathers: rank %d recorded a leaf member outside the tree's\n"
@@ -1698,8 +1716,8 @@ extern "C" int gpu_leaf_chain_materialize(void)
         return 1;
     }
     int fault = 0;
-    if(topo_counters_get(ex, TOPO_CTR_LEAF_BAD, &fault, 1, fence_label) != 0) {return 1;}
-    gizmo_gpu_check_last_error("leaf_chain_link", nrec);
+    if(topo_counters_get(ex, TOPO_CTR_LEAF_BAD, &fault, 1, fence_label, &rollback_label) != 0) {return 1;}
+    if(gizmo_gpu_check_last_error("leaf_chain_link", nrec) != 0) {return 1;}
 
     if(fault) {
         printf("gpu_leaf_chain_materialize: rank %d recorded a leaf member outside the tree's particle\n"

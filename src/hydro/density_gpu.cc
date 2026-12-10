@@ -1053,8 +1053,9 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
     const size_t dyn_bytes   = (size_t)(dyn_cap > 0 ? dyn_cap : 1) * sizeof(struct transport_substep_cell_dyn);
     const size_t out_bytes   = (size_t)out_rows * sizeof(struct transport_substep_out);
     if(g_substep_dev_cells != nullptr && g_substep_dev_cells_cap < n_slots) {
-        /* Free an undersized idle pool before the room check so we do not double-count it. */
-        gizmo_gpu_free_device(g_substep_dev_cells);
+        /* Free an undersized idle pool before the room check so we do not double-count it.
+         * Already fenced at acquire entry; use unfenced free to avoid an unguarded fence throw. */
+        gizmo_gpu_free_device_unfenced(g_substep_dev_cells);
         g_substep_dev_cells = nullptr;
         g_substep_dev_cells_cap = 0;
     }
@@ -1074,7 +1075,7 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
         /* If an idle geometry pool is held from a prior step, try releasing it first before declining. */
         if(!want_first_compact && g_substep_dev_geom_cells != nullptr) {
-            gizmo_gpu_free_device(g_substep_dev_geom_cells);
+            gizmo_gpu_free_device_unfenced(g_substep_dev_geom_cells);
             g_substep_dev_geom_cells = nullptr;
             g_substep_dev_geom_cap = 0;
         }
@@ -1144,7 +1145,7 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
     g_substep_first_sparse_only = first_sparse_only;
     if(want_first_compact) {
         if(g_substep_dev_geom_cells != nullptr && g_substep_dev_geom_cap < n_slots) {
-            gizmo_gpu_free_device(g_substep_dev_geom_cells);
+            gizmo_gpu_free_device_unfenced(g_substep_dev_geom_cells);
             g_substep_dev_geom_cells = nullptr;
             g_substep_dev_geom_cap = 0;
         }
