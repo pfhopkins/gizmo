@@ -1441,7 +1441,6 @@ static int domain_keep_owners_num_quantities(int *has_subcycle_out, int *base_qu
  * multi-quantity over-fitting does not reject 90%+ resident maps and trigger a full-box particle shuffle.
  * Memory caps (DomainMaxPartLocal / DomainMaxGasLocal) remain strict hard bounds. */
 static const double DOMAIN_KEEP_OWNERS_FAIR_SHARE_FLOOR = 1.02;
-static const double DOMAIN_KEEP_OWNERS_FAIR_SHARE_RETRY = 1.04;
 
 /* Single-source-of-truth selector mapping balanced quantity index `q` to its per-leaf array. */
 static inline void domain_keep_owners_select_array(int q, int base_quantities, int has_subcycle,
@@ -1473,8 +1472,7 @@ static inline void domain_keep_owners_select_array(int q, int base_quantities, i
  * memory caps) and roundoff allowances (`roundoff[q]`) from the currently installed baseline `DomainTask[]`.
  * Every rank reads identical globally reduced leaf arrays. */
 static void domain_keep_owners_baseline_bounds(int n_quantities, int base_quantities, int has_subcycle,
-                                               std::vector<double> &bound, std::vector<double> &roundoff,
-                                               double fair_share_floor = DOMAIN_KEEP_OWNERS_FAIR_SHARE_FLOOR)
+                                               std::vector<double> &bound, std::vector<double> &roundoff)
 {
     bound.assign((size_t) n_quantities, 0.0);
     roundoff.assign((size_t) n_quantities, 0.0);
@@ -1507,7 +1505,7 @@ static void domain_keep_owners_baseline_bounds(int n_quantities, int base_quanti
         double bq = 0.0;
         for(int t = 0; t < NTask; t++) {if(task_hold[(size_t) t] > bq) {bq = task_hold[(size_t) t];}}
         const double fair_q = (NTask > 0) ? (tot_q / (double) NTask) : tot_q;
-        double b_tol = DMAX(bq, fair_q * fair_share_floor);
+        double b_tol = DMAX(bq, fair_q * DOMAIN_KEEP_OWNERS_FAIR_SHARE_FLOOR);
         if(q == 1 && (double) DomainMaxPartLocal > bq && b_tol > (double) DomainMaxPartLocal) {b_tol = (double) DomainMaxPartLocal;}
         if(q == 3 && (double) DomainMaxGasLocal  > bq && b_tol > (double) DomainMaxGasLocal)  {b_tol = (double) DomainMaxGasLocal;}
         bound[(size_t) q] = b_tol;
@@ -2293,14 +2291,6 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                 }
                 int c1_ok = domain_targeted_keep_owners_solve(multipledomains, seg_tbl, n_quantities, bound, roundoff,
                                                               prev_owner_vec, prev_owner_vec, prev_bytes, cand1_owner);
-                if(!c1_ok)
-                {
-                    /* Single retry relaxing ONLY the fair-share floor (1.02 -> 1.04; exact baseline bq and memory caps unchanged). */
-                    std::vector<double> bound_r, roundoff_r;
-                    domain_keep_owners_baseline_bounds(n_quantities, base_quantities, has_subcycle, bound_r, roundoff_r, DOMAIN_KEEP_OWNERS_FAIR_SHARE_RETRY);
-                    c1_ok = domain_targeted_keep_owners_solve(multipledomains, seg_tbl, n_quantities, bound_r, roundoff_r,
-                                                              prev_owner_vec, prev_owner_vec, prev_bytes, cand1_owner);
-                }
                 if(c1_ok && domain_candidate_fits_memory(multipledomains, seg_tbl, n_quantities, cand1_owner))
                 {
                     cand1_map.resize((size_t) NTopleaves);
@@ -2359,16 +2349,6 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                 {
                     c2_ok = domain_targeted_keep_owners_solve(multipledomains, seg_tbl, n_quantities, bound, roundoff,
                                                               init_fresh_owner, pref_owner, pref_bytes, cand2_owner);
-                }
-                if(!c2_ok)
-                {
-                    std::vector<double> bound_r, roundoff_r;
-                    domain_keep_owners_baseline_bounds(n_quantities, base_quantities, has_subcycle, bound_r, roundoff_r, DOMAIN_KEEP_OWNERS_FAIR_SHARE_RETRY);
-                    if(domain_seed_owners_from_prefs(multipledomains, seg_tbl, n_quantities, bound_r, roundoff_r, pref_owner, pref_bytes, init_fresh_owner))
-                    {
-                        c2_ok = domain_targeted_keep_owners_solve(multipledomains, seg_tbl, n_quantities, bound_r, roundoff_r,
-                                                                  init_fresh_owner, pref_owner, pref_bytes, cand2_owner);
-                    }
                 }
                 if(c2_ok && domain_candidate_fits_memory(multipledomains, seg_tbl, n_quantities, cand2_owner))
                 {
@@ -2534,16 +2514,6 @@ static int domain_full_keep_owners(int multipledomains, const int *fresh_start, 
             {
                 cf_ok = domain_targeted_keep_owners_solve(multipledomains, seg_fresh, n_quantities, bound, roundoff,
                                                           init_owner, pref_owner, pref_bytes, cand_owner);
-            }
-            if(!cf_ok)
-            {
-                std::vector<double> bound_r, roundoff_r;
-                domain_keep_owners_baseline_bounds(n_quantities, base_quantities, has_subcycle, bound_r, roundoff_r, DOMAIN_KEEP_OWNERS_FAIR_SHARE_RETRY);
-                if(domain_seed_owners_from_prefs(multipledomains, seg_fresh, n_quantities, bound_r, roundoff_r, pref_owner, pref_bytes, init_owner))
-                {
-                    cf_ok = domain_targeted_keep_owners_solve(multipledomains, seg_fresh, n_quantities, bound_r, roundoff_r,
-                                                              init_owner, pref_owner, pref_bytes, cand_owner);
-                }
             }
             if(cf_ok && domain_candidate_fits_memory(multipledomains, seg_fresh, n_quantities, cand_owner))
             {

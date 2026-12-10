@@ -4266,6 +4266,8 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
                        ThisTask, g_let_unbucketable, g_let_unbucketable_first_id);
             fflush(stdout);
             endrun(90000094);
+            myfree(all_payloads);
+            return LET_UNPACK_INTERNAL;
         }
         if(prep_all[3] > 0)
         {

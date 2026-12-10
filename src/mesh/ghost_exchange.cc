@@ -1328,17 +1328,23 @@ static void gx_walk_export_discover(
         for(int th = 0; th < nthr; th++) {s_tsink[(size_t)th].ensure_size(NTask);}
         s_tsend_ntask = NTask;
     } else {
-        size_t cap_elems = 0;
+        size_t cap_bytes = 0;
         for(int th = 0; th < nthr; th++) {
             for(int t = 0; t < NTask; t++) {
-                cap_elems += s_tsend[(size_t)th][(size_t)t].capacity();
+                cap_bytes += s_tsend[(size_t)th][(size_t)t].capacity() * sizeof(struct gx_export_envelope_t);
                 s_tsend[(size_t)th][(size_t)t].clear();
+                cap_bytes += s_tsink[(size_t)th].nodes_per_peer[(size_t)t].capacity() * sizeof(int);
             }
+            cap_bytes += s_tsink[(size_t)th].touched_peers.capacity() * sizeof(int);
         }
-        /* Bound retained host capacity at 64 MiB so peak full-step buffers are not held indefinitely. */
-        if(cap_elems * sizeof(struct gx_export_envelope_t) > 64ULL * 1024ULL * 1024ULL) {
+        /* Bound combined retained host capacity (tsend + tsink) at 64 MiB. */
+        if(cap_bytes > 64ULL * 1024ULL * 1024ULL) {
             for(int th = 0; th < nthr; th++) {
-                for(int t = 0; t < NTask; t++) {std::vector<struct gx_export_envelope_t>().swap(s_tsend[(size_t)th][(size_t)t]);}
+                for(int t = 0; t < NTask; t++) {
+                    std::vector<struct gx_export_envelope_t>().swap(s_tsend[(size_t)th][(size_t)t]);
+                    std::vector<int>().swap(s_tsink[(size_t)th].nodes_per_peer[(size_t)t]);
+                }
+                std::vector<int>().swap(s_tsink[(size_t)th].touched_peers);
             }
         }
     }
@@ -2931,6 +2937,31 @@ int ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int ma
             }
         }
         if(n_req > 0) {MPI_Waitall(n_req, reqs, MPI_STATUSES_IGNORE);}
+        if(rec->unpack_batch) {
+            int tot_recv_fb = 0;
+            for(int p = 0; p < n_peers; p++) {tot_recv_fb += g_stride_plan.peers[(size_t)p].recv_end[c_idx];}
+            if(tot_recv_fb == 0) {
+                if(rec->unpack_batch(NULL, NULL, 0, rb)) {return 1;}
+            } else {
+                int direct_fb_ok = 0;
+                try {
+                    std::vector<int> tmp_rflat((size_t)tot_recv_fb);
+                    int w_fb = 0;
+                    for(int p = 0; p < n_peers; p++) {
+                        const GhostStridePeer &pe = g_stride_plan.peers[(size_t)p];
+                        const int nr = pe.recv_end[c_idx];
+                        if(nr > 0) {
+                            memcpy(tmp_rflat.data() + w_fb, rslots + pe.recv_base, (size_t)nr * sizeof(int));
+                            w_fb += nr;
+                        }
+                    }
+                    direct_fb_ok = rec->unpack_batch(tmp_rflat.data(), rbuf, tot_recv_fb, rb);
+                } catch(const std::bad_alloc &) {
+                    (void)rec->unpack_batch(NULL, NULL, -1, rb); /* flush any stale host ghosts before host unpack */
+                }
+                if(direct_fb_ok) {return 1;}
+            }
+        }
         if(r_off_b > 0) {
             size_t cur_off_b = 0;
             for(int p = 0; p < n_peers; p++) {

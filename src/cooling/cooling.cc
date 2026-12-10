@@ -4582,11 +4582,10 @@ extern "C" void gizmo_register_all_device_mirror(struct global_data_all_processe
 }
 #endif
 
-/* Central host->device sync. Fences before and after the per-TU mirror
-   copies only when host All bytes or the registered mirror count changed
-   since the previous sync, avoiding redundant double-fences and ~1 MB UVM
-   re-copies across repeated calls within a single step. On host-only Kokkos
-   backends there are no device mirrors, so this is a no-op. */
+/* Central host->device sync. Fences before updating per-TU mirrors only when host All
+   bytes or the registered mirror count changed since the previous sync, avoiding redundant
+   fences and ~1 MB UVM re-copies across repeated calls within a single step. On host-only
+   Kokkos backends there are no device mirrors, so this is a no-op. */
 void gizmo_gpu_sync_all(void) {
 #if defined(GIZMO_GPU_COMPILER)
     const struct global_data_all_processes *host_all = gizmo_host_all_ptr();
@@ -5965,12 +5964,14 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
 int transport_substep_kick_hbm_try_pack_ghost(int index, char *dst, size_t rb)
 {
 #ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
-    constexpr size_t wire_rb = sizeof(MyFloat) * N_RT_FREQ_BINS
-                             + sizeof(MyFloat)
-                             + sizeof(MyFloat)
-                             + sizeof(Vec3<MyFloat>) * N_RT_FREQ_BINS;
-    if(!g_kick_hbm_active || rb != wire_rb || !g_kick_host_exp_buf
-       || index < 0 || index >= (int)g_kick_cell_to_exp.size()) {
+    if(!g_kick_hbm_active) {return 0;}
+    if(rb != TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE_BYTES) {
+        gizmo_request_controlled_stop(7718, "transport_substep_kick_hbm_try_pack_ghost: wire record size mismatch",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        memset(dst, 0, rb);
+        return 1;
+    }
+    if(!g_kick_host_exp_buf || index < 0 || index >= (int)g_kick_cell_to_exp.size()) {
         return 0;
     }
     const int q = g_kick_cell_to_exp[(size_t)index];
@@ -5978,10 +5979,8 @@ int transport_substep_kick_hbm_try_pack_ghost(int index, char *dst, size_t rb)
         return 0;
     }
     const struct transport_substep_kick_ghost_export &src = g_kick_host_exp_buf[q];
-    memcpy(dst, src.Rad_E_gamma_Pred, sizeof(src.Rad_E_gamma_Pred)); dst += sizeof(src.Rad_E_gamma_Pred);
-    memcpy(dst, &src.Rad_Kappa_IR, sizeof(src.Rad_Kappa_IR)); dst += sizeof(src.Rad_Kappa_IR);
-    memcpy(dst, &src.Radiation_Temperature, sizeof(src.Radiation_Temperature)); dst += sizeof(src.Radiation_Temperature);
-    memcpy(dst, src.Rad_Flux_Pred, sizeof(src.Rad_Flux_Pred));
+    transport_substep_direct_ghost_pack_wire(dst, src.Rad_E_gamma_Pred, src.Rad_Kappa_IR,
+                                             src.Radiation_Temperature, src.Rad_Flux_Pred);
     return 1;
 #else
     (void)index; (void)dst; (void)rb;

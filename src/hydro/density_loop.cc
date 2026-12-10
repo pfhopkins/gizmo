@@ -912,7 +912,7 @@ void density(void)
         }
     }
 
-    /* (3) Reuse persistent converged output vectors across calls (capped at 512 MiB) so
+    /* (3) Reuse persistent converged output vectors across calls (capped at 320 MiB) so
      *     large full steps avoid per-call mmap/munmap TLB shootdowns and zero-page faults. */
     static DensitySpec::Aux s_aux;
     DensitySpec::Aux &aux = s_aux;
@@ -940,9 +940,9 @@ void density(void)
     /* (6) Post-runner finalize: per-active normalization + NV_T inversion
      *     + scatter accum -> P/CellP + legacy 620-795 post-loop physics. */
     density_finalize_post_runner(active_list_concat, aux, host_all);
-    /* Trim retained Aux capacity if an abnormally huge step exceeded 512 MiB. */
+    /* Trim retained Aux capacity if an abnormally huge step exceeded 320 MiB. */
     if (aux.per_active_final_accum.capacity() * sizeof(DensitySpec::AccumData)
-        + aux.per_active_final_h.capacity() * sizeof(double) > 512ULL * 1024ULL * 1024ULL) {
+        + aux.per_active_final_h.capacity() * sizeof(double) > 320ULL * 1024ULL * 1024ULL) {
         std::vector<DensitySpec::AccumData>().swap(aux.per_active_final_accum);
         std::vector<double>().swap(aux.per_active_final_h);
     }

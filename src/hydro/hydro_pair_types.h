@@ -280,6 +280,39 @@ struct transport_substep_cell_geom {
 #define TRANSPORT_SUBSTEP_KICK_COMPACT_HBM
 #if !defined(TRANSPORT_SUBCYCLE_COOLING) && !defined(RT_EVOLVE_INTENSITIES)
 #define TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE 1
+/* Single-source-of-truth wire layout shared by transport_subcycle.cc, cooling.cc (kick export),
+ * and density_gpu.cc (direct GPU ghost unpack). Field order matches transport_substep_ghost_fields. */
+static constexpr size_t TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE_BYTES =
+      sizeof(MyFloat) * N_RT_FREQ_BINS
+    + sizeof(MyFloat)
+    + sizeof(MyFloat)
+    + sizeof(Vec3<MyFloat>) * N_RT_FREQ_BINS;
+
+static inline void transport_substep_direct_ghost_pack_wire(
+    char *dst,
+    const MyFloat rad_e[N_RT_FREQ_BINS],
+    MyFloat kappa_ir,
+    MyFloat rad_temp,
+    const Vec3<MyFloat> rad_flux[N_RT_FREQ_BINS])
+{
+    memcpy(dst, rad_e, sizeof(MyFloat) * N_RT_FREQ_BINS); dst += sizeof(MyFloat) * N_RT_FREQ_BINS;
+    memcpy(dst, &kappa_ir, sizeof(MyFloat));               dst += sizeof(MyFloat);
+    memcpy(dst, &rad_temp, sizeof(MyFloat));               dst += sizeof(MyFloat);
+    memcpy(dst, rad_flux, sizeof(Vec3<MyFloat>) * N_RT_FREQ_BINS);
+}
+
+static inline void transport_substep_direct_ghost_unpack_wire(
+    const char *src,
+    MyFloat rad_e[N_RT_FREQ_BINS],
+    MyFloat *kappa_ir,
+    MyFloat *rad_temp,
+    Vec3<MyFloat> rad_flux[N_RT_FREQ_BINS])
+{
+    memcpy(rad_e, src, sizeof(MyFloat) * N_RT_FREQ_BINS); src += sizeof(MyFloat) * N_RT_FREQ_BINS;
+    memcpy(kappa_ir, src, sizeof(MyFloat));               src += sizeof(MyFloat);
+    memcpy(rad_temp, src, sizeof(MyFloat));               src += sizeof(MyFloat);
+    memcpy(rad_flux, src, sizeof(Vec3<MyFloat>) * N_RT_FREQ_BINS);
+}
 #endif
 #endif
 #endif /* TRANSPORT_SUBSTEP_COMPACT_HBM */

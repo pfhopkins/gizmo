@@ -42,6 +42,7 @@ extern void hydro_substep_dev_cache_release(void);
 extern int  hydro_substep_dev_cache_is_cells_active(void);
 extern void hydro_substep_dev_cache_set_direct_ghost_recv(int);
 extern int  hydro_substep_dev_cache_unpack_ghosts_direct(const int *, const char *, int, size_t);
+extern int  hydro_substep_dev_cache_flush_ghosts_to_host(struct gas_cell_data *, int, int);
 extern int  transport_substep_kick_hbm_is_active(void);
 extern int  transport_substep_kick_hbm_prepare(struct particle_data *, struct gas_cell_data *, const int *, int);
 extern int  transport_substep_kick_hbm_run(struct particle_data *, struct gas_cell_data *, int, double, struct transport_level_rows, int, int);
@@ -385,26 +386,51 @@ static inline void transport_substep_ghost_fields(struct gas_cell_data &c, Visit
 }
 static size_t transport_substep_ghost_record_bytes(void)
 {
+#ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
+    return TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE_BYTES;
+#else
     static struct gas_cell_data probe;
     size_t bytes = 0;
     transport_substep_ghost_fields(probe, [&](auto &field) {bytes += sizeof(field);});
     return bytes;
+#endif
 }
 static void transport_substep_ghost_pack(int index, char *dst)
 {
     const size_t rb = transport_substep_ghost_record_bytes();
     if(P[index].Type != 0 || index >= N_gas) {memset(dst, 0, rb); return;}
     if(transport_substep_kick_hbm_try_pack_ghost(index, dst, rb)) {return;}
+#ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
+    transport_substep_direct_ghost_pack_wire(dst, CellP[index].Rad_E_gamma_Pred,
+                                             CellP[index].Rad_Kappa[RT_FREQ_BIN_INFRARED],
+                                             CellP[index].Radiation_Temperature,
+                                             CellP[index].Rad_Flux_Pred);
+#else
     transport_substep_ghost_fields(CellP[index], [&](auto &field) {memcpy(dst, &field, sizeof(field)); dst += sizeof(field);});
+#endif
 }
 static void transport_substep_ghost_unpack(int index, const char *src)
 {
     if(P[index].Type != 0) {return;}
+#ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
+    transport_substep_direct_ghost_unpack_wire(src, CellP[index].Rad_E_gamma_Pred,
+                                               &CellP[index].Rad_Kappa[RT_FREQ_BIN_INFRARED],
+                                               &CellP[index].Radiation_Temperature,
+                                               CellP[index].Rad_Flux_Pred);
+#else
     transport_substep_ghost_fields(CellP[index], [&](auto &field) {memcpy(&field, src, sizeof(field)); src += sizeof(field);});
+#endif
 }
 static int transport_substep_ghost_unpack_batch(const int *slots, const char *buf, int n, size_t rb)
 {
-    return hydro_substep_dev_cache_unpack_ghosts_direct(slots, buf, n, rb);
+    if(n < 0) {
+        (void)hydro_substep_dev_cache_flush_ghosts_to_host(CellP, ghost_get_num_local(), ghost_get_num_ghosts());
+        return 0;
+    }
+    if(hydro_substep_dev_cache_unpack_ghosts_direct(slots, buf, n, rb)) {return 1;}
+    /* Direct unpack declined: flush any device-resident ghost state back to CellP before host unpack runs. */
+    (void)hydro_substep_dev_cache_flush_ghosts_to_host(CellP, ghost_get_num_local(), ghost_get_num_ghosts());
+    return 0;
 }
 #endif
 
@@ -536,8 +562,9 @@ static void transport_substep_vsig_acquire(void)
 
 /* Collective (every rank runs the same sub-steps). Acquires prefix-only pair
  * caches when eligible:
- *  1) g_substep_geom (64 B/pair) under HYDRO_PAIR_SUBSTEP_CACHED_GEOM, falling
- *     back collectively to g_substep_vsig under GALSF if any rank lacks room;
+ *  1) g_substep_geom (48 B/pair RT-only, 64 B/pair under COSMIC_RAY_FLUID) under
+ *     HYDRO_PAIR_SUBSTEP_CACHED_GEOM, falling back collectively to g_substep_vsig
+ *     under GALSF if any rank lacks room;
  *  2) g_substep_grad_weights (24 B/pair) under TRANSPORT_GRADIENTS_DIRECT_FASTPATH
  *     (optional acceleration; direct kernel computes weights on the fly if NULL). */
 static void transport_substep_cache_acquire(void)
@@ -1044,11 +1071,12 @@ static void transport_level_assign(void)
             const size_t need_ngb  = (pairs_now > 0) ? (size_t)pairs_now : 0;
             const size_t row_bytes = need_rows * (2 * sizeof(int) + sizeof(int64_t)) + sizeof(int64_t);
             const size_t ngb_bytes = need_ngb * sizeof(int);
+            const size_t retained_ngb_bytes = s_sort_scratch.ngb_cap * sizeof(int);
             if(need_rows <= s_sort_scratch.row_cap) {
                 sort_old_row = s_sort_scratch.row;
                 sort_old_act = s_sort_scratch.act;
                 sort_old_off = s_sort_scratch.off;
-            } else if(row_bytes <= kSortRetainMaxBytes / 2) {
+            } else if(row_bytes + retained_ngb_bytes <= kSortRetainMaxBytes) {
                 free(s_sort_scratch.off); free(s_sort_scratch.act); free(s_sort_scratch.row);
                 s_sort_scratch.row = (int *)malloc(need_rows * sizeof(int));
                 s_sort_scratch.act = (int *)malloc(need_rows * sizeof(int));
@@ -1071,10 +1099,12 @@ static void transport_level_assign(void)
                 sort_ephemeral_row = 1;
                 if(!sort_old_row || !sort_old_act || !sort_old_off) {sort_alloc_ok = 0;}
             }
+            const size_t retained_row_bytes = (s_sort_scratch.row_cap > 0)
+                ? (s_sort_scratch.row_cap * (2 * sizeof(int) + sizeof(int64_t)) + sizeof(int64_t)) : 0;
             if(sort_alloc_ok && need_ngb > 0) {
                 if(need_ngb <= s_sort_scratch.ngb_cap) {
                     sort_old_ngb = s_sort_scratch.ngb;
-                } else if(row_bytes + ngb_bytes <= kSortRetainMaxBytes) {
+                } else if(retained_row_bytes + ngb_bytes <= kSortRetainMaxBytes) {
                     free(s_sort_scratch.ngb);
                     s_sort_scratch.ngb = (int *)malloc(ngb_bytes);
                     if(s_sort_scratch.ngb) {
@@ -1208,13 +1238,16 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
                 if(ghost_refresh_stride_plan_run(&transport_record, c_max)) {
                     refreshed = GHOST_REFRESH_OK;
                 } else {
+                    (void)hydro_substep_dev_cache_flush_ghosts_to_host(CellP, ghost_get_num_local(), ghost_get_num_ghosts());
                     const struct transport_level_ghost_filter_ctx fctx = {s_prev, -1};
                     refreshed = ghost_refresh_values_compact_filtered(&transport_record, transport_level_ghost_filter, &fctx);
                 }
             } else {
+                (void)hydro_substep_dev_cache_flush_ghosts_to_host(CellP, ghost_get_num_local(), ghost_get_num_ghosts());
                 refreshed = ghost_refresh_values_compact(&transport_record);
             }
 #else
+            (void)hydro_substep_dev_cache_flush_ghosts_to_host(CellP, ghost_get_num_local(), ghost_get_num_ghosts());
             refreshed = ghost_refresh_values_compact(&transport_record);
 #endif
         }   /* nothing to carry: nothing to refresh */
