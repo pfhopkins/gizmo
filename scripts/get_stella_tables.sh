@@ -8,8 +8,9 @@
 #   get_stella_tables.sh [--latest] [--update] [PREFIX]
 #   (no option)          install the pinned commit into an empty PREFIX; a PREFIX holding another commit is only reported
 #   --latest             the newest commit of STELLA_TABLES_BRANCH (default main) instead of the pin
-#   --update             replace an install of another commit (the old one is kept as PREFIX.prev); a run keeps the tables
-#                        it started with, so update only while no run reads PREFIX
+#   --update             replace an install of another commit (the old one is kept as PREFIX.prev, and put back if the
+#                        new one cannot take its place); a run keeps the tables it started with, so update only while no run
+#                        reads PREFIX
 #   PREFIX               install directory (default: $STELLA_TABLES_PREFIX, else ~/.stella-tables/<commit or branch>)
 #   STELLA_TABLES_REF    a branch or full 40-character commit to install instead of the pin
 #   STELLA_TABLES_REPO   git URL or local path (default: the public GitHub repository)
@@ -90,7 +91,7 @@ cleanup() {   # only locks still ours
     if [ "$MOVED" = 1 ] && [ ! -e "$PREFIX" ] && [ -e "$PREFIX.prev" ]; then   # the old install was moved aside and the new one did not take its place
         if mv "$PREFIX.prev" "$PREFIX"; then echo "get_stella_tables: the previous install is back in $PREFIX" >&2
         else echo "get_stella_tables: the previous install is in $PREFIX.prev" >&2; fi
-    fi
+    elif [ ! -e "$PREFIX" ] && [ -e "$PREFIX.prev" ]; then echo "get_stella_tables: there is no $PREFIX, but an earlier install in $PREFIX.prev; move it back to use it" >&2; fi
     rm -rf "$NEW"
     for L in ${LOCKS[@]+"${LOCKS[@]}"}; do [ "$(cat "$L/owner" 2>/dev/null || true)" = "$ME" ] && rm -rf "$L"; done
     for L in ${STALE[@]+"${STALE[@]}"}; do [ -e "$L" ] && echo "get_stella_tables: left $L (a lock that changed hands; remove it once its owner $(cat "$L/owner" 2>/dev/null || echo '?') has finished)" >&2; done
@@ -99,7 +100,6 @@ cleanup() {   # only locks still ours
 trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
 lock_take "$PREFIX.lock.d"   # one installer at a time per PREFIX
-if [ ! -e "$PREFIX" ]; then MOVED=1; fi   # an installer killed outright between its two renames left only PREFIX.prev: put back if this one fails too
 
 HAVE=""; complete "$PREFIX" && HAVE="$(stamp "$PREFIX" stella-tables)"
 if [ -n "${STELLA_TABLES_FROM:-}" ]; then TARGET=""
