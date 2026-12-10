@@ -67,6 +67,7 @@ GIZMO_GPU_FUNCTION double evaluate_NH_from_GradRho(const Vec3<MyFloat>& gradrho,
 #include "../gravity/forcetree.h"        /* force_tree_release_retained at shutdown */
 #include "../gravity/gpu_gravity_tree.h" /* gpu_node_dirty_release at shutdown */
 #include "../gravity/gpu_topology_build.h" /* gpu_topology_build_release at shutdown */
+#include "../gravity/gpu_pseudo_update.h"  /* gpu_pseudo_scratch_release at shutdown */
 #include "../mesh/mode_b_local_walker.h" /* mode_b_host_tree_free at shutdown */
 #ifdef GALSF_FB_MECHANICAL
 #include "../galaxy_sf/galsf_gpu_decls.h" /* mechfb_persistent_buffers_release at shutdown */
@@ -3379,6 +3380,7 @@ void gizmo_kokkos_finalize(void)
     gpu_node_dirty_release();
     mode_b_host_tree_free();
     gpu_topology_build_release();
+    gpu_pseudo_scratch_release();
     gizmo_gpu_copy_staging_release();
     gizmo_gpu_device_cache_release();
     gizmo_gpu_shared_cache_release();

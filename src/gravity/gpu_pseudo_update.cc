@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <exception>
 
 #include <Kokkos_Core.hpp>
 
@@ -26,6 +27,56 @@
 #include "forcetree.h"
 #include "gravtree_moment_kernel.h"
 
+
+/* ===================================================================== */
+/* Persistent grow-only device staging pool for pseudodata pack/unpack   */
+/* and local-node flagging, backed by gizmo_gpu_alloc_device().          */
+/* ===================================================================== */
+using PsMemSp = Kokkos::DefaultExecutionSpace::memory_space;
+using PsUnmanaged = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+
+static int               *s_ps_dom_d    = NULL;
+static size_t             s_ps_dom_cap  = 0;
+static int               *s_ps_loc_d    = NULL;
+static size_t             s_ps_loc_cap  = 0;
+static int               *s_ps_nodes_d  = NULL;
+static size_t             s_ps_nodes_cap = 0;
+static struct DomainNODE *s_ps_wire_d   = NULL;
+static size_t             s_ps_wire_cap = 0;
+static int                s_pseudo_soa_published = 0;
+
+template<typename T>
+static int ps_ensure_dev_buf_(T **ptr, size_t *cap, size_t need, const char *label)
+{
+    if(need == 0) {return 0;}
+    if(*ptr && *cap >= need) {return 0;}
+    if(*ptr) {gizmo_gpu_free_device(*ptr); *ptr = NULL; *cap = 0;}
+    *ptr = (T *) gizmo_gpu_alloc_device(need * sizeof(T), label);
+    if(!*ptr) {*cap = 0; return -1;}
+    *cap = need;
+    return 0;
+}
+
+extern "C" void gpu_pseudo_scratch_release(void)
+{
+    s_pseudo_soa_published = 0;
+    if(!Kokkos::is_initialized() || Kokkos::is_finalized()) {
+        s_ps_dom_d = NULL; s_ps_dom_cap = 0;
+        s_ps_loc_d = NULL; s_ps_loc_cap = 0;
+        s_ps_nodes_d = NULL; s_ps_nodes_cap = 0;
+        s_ps_wire_d = NULL; s_ps_wire_cap = 0;
+        return;
+    }
+    if(s_ps_dom_d)   {gizmo_gpu_free_device(s_ps_dom_d);   s_ps_dom_d   = NULL; s_ps_dom_cap   = 0;}
+    if(s_ps_loc_d)   {gizmo_gpu_free_device(s_ps_loc_d);   s_ps_loc_d   = NULL; s_ps_loc_cap   = 0;}
+    if(s_ps_nodes_d) {gizmo_gpu_free_device(s_ps_nodes_d); s_ps_nodes_d = NULL; s_ps_nodes_cap = 0;}
+    if(s_ps_wire_d)  {gizmo_gpu_free_device(s_ps_wire_d);  s_ps_wire_d  = NULL; s_ps_wire_cap  = 0;}
+}
+
+extern "C" void gpu_pseudo_reset_soa_published(void)
+{
+    s_pseudo_soa_published = 0;
+}
 
 /* ===================================================================== */
 /* gpu_force_flag_localnodes                                             */
@@ -46,18 +97,10 @@ extern "C" int gpu_force_flag_localnodes(void)
     unsigned int *bitflags_soa = soa->bitflags;
     int          *father_soa   = soa->father;
 
-    /* Copy DomainNodeIndex[0..NTopleaves) to device-side storage.
-     * NTopleaves is small (≤ MaxTopNodes, typically a few hundred to a few
-     * thousand) so the copy cost is negligible. */
     int n_leaves = NTopleaves;
-    using ExSp = Kokkos::DefaultExecutionSpace;
-    using MemSp = ExSp::memory_space;
-    Kokkos::View<int*, Kokkos::HostSpace> dom_h(
-        Kokkos::ViewAllocateWithoutInitializing("ps_dom_h"), n_leaves);
-    for(int i = 0; i < n_leaves; i++) {dom_h[i] = DomainNodeIndex[i];}
-    Kokkos::View<int*, MemSp> dom_d(
-        Kokkos::ViewAllocateWithoutInitializing("ps_dom_d"), n_leaves);
-    Kokkos::deep_copy(dom_d, dom_h);
+    if(ps_ensure_dev_buf_(&s_ps_dom_d, &s_ps_dom_cap, (size_t) n_leaves, "ps_dom_d") != 0) {return 1;}
+    Kokkos::View<int*, PsMemSp, PsUnmanaged> dom_d(s_ps_dom_d, n_leaves);
+    Kokkos::deep_copy(dom_d, Kokkos::View<const int*, Kokkos::HostSpace, PsUnmanaged>(DomainNodeIndex, n_leaves));
 
     /* Collect DomainNodeIndex values for topleaves owned by ThisTask.
      * These are exactly the leaves over which the DEPENDS_ON_LOCAL_ELEMENT
@@ -68,7 +111,7 @@ extern "C" int gpu_force_flag_localnodes(void)
         int e = DomainEndList[ThisTask * All.DomainSegmentsPerRank + m];
         if(e >= s) {n_local += e - s + 1;}
     }
-    Kokkos::View<int*, MemSp> local_d;
+    Kokkos::View<int*, PsMemSp, PsUnmanaged> local_d;
     if(n_local > 0) {
         Kokkos::View<int*, Kokkos::HostSpace> local_h(
             Kokkos::ViewAllocateWithoutInitializing("ps_local_h"), n_local);
@@ -79,8 +122,8 @@ extern "C" int gpu_force_flag_localnodes(void)
                 local_h[idx++] = DomainNodeIndex[i];
             }
         }
-        local_d = Kokkos::View<int*, MemSp>(
-            Kokkos::ViewAllocateWithoutInitializing("ps_local_d"), n_local);
+        if(ps_ensure_dev_buf_(&s_ps_loc_d, &s_ps_loc_cap, (size_t) n_local, "ps_local_d") != 0) {return 1;}
+        local_d = Kokkos::View<int*, PsMemSp, PsUnmanaged>(s_ps_loc_d, n_local);
         Kokkos::deep_copy(local_d, local_h);
     }
 
@@ -88,30 +131,24 @@ extern "C" int gpu_force_flag_localnodes(void)
     constexpr unsigned int INTERNAL_BIT = (1u << BITFLAG_INTERNAL_TOPLEVEL);
     constexpr unsigned int DEPENDS_BIT  = (1u << BITFLAG_DEPENDS_ON_LOCAL_ELEMENT);
 
-    /* Pass 1: BITFLAG_TOPLEVEL — walk up from each DomainNodeIndex[i].
-     * Mirrors CPU: while(no >= 0) { if(already_set) break; set; no = father; }
-     * father_soa[k] stores the ABSOLUTE parent index (>= tree_base) or -1 for
-     * the root, so `k_abs < tree_base` is the termination condition. */
+    /* Passes 1-3 + AoS bitflags writeback run in order on the default execution
+     * stream. father_soa[k] holds absolute parent indices (>= tree_base) or -1
+     * at the root. Pass 2 starts at each leaf's parent so top-leaves get only
+     * BITFLAG_TOPLEVEL and not BITFLAG_INTERNAL_TOPLEVEL. */
     Kokkos::parallel_for("flag_toplevel", n_leaves, KOKKOS_LAMBDA(int i) {
         int k_abs = dom_d(i);
         while(k_abs >= tree_base) {
             int k = k_abs - tree_base;
             unsigned int old = Kokkos::atomic_fetch_or(&bitflags_soa[k], TOPLEVEL_BIT);
-            if(old & TOPLEVEL_BIT) {break;}   /* all ancestors already set */
+            if(old & TOPLEVEL_BIT) {break;}
             k_abs = father_soa[k];
         }
     });
-    Kokkos::fence();
-    gizmo_gpu_check_last_error("flag_toplevel", n_leaves);
 
-    /* Pass 2: BITFLAG_INTERNAL_TOPLEVEL — walk from *parent* of each
-     * DomainNodeIndex[i] to root.  Marks all strict ancestors of topleaves
-     * as internal-toplevel.  Topleaves themselves get only TOPLEVEL (pass 1),
-     * not INTERNAL_TOPLEVEL. */
     Kokkos::parallel_for("flag_internal_toplevel", n_leaves, KOKKOS_LAMBDA(int i) {
         int k_abs = dom_d(i);
         if(k_abs < tree_base) {return;}
-        k_abs = father_soa[k_abs - tree_base];   /* start one level above topleaf */
+        k_abs = father_soa[k_abs - tree_base];
         while(k_abs >= tree_base) {
             int k = k_abs - tree_base;
             unsigned int old = Kokkos::atomic_fetch_or(&bitflags_soa[k], INTERNAL_BIT);
@@ -119,11 +156,7 @@ extern "C" int gpu_force_flag_localnodes(void)
             k_abs = father_soa[k];
         }
     });
-    Kokkos::fence();
-    gizmo_gpu_check_last_error("flag_internal_toplevel", n_leaves);
 
-    /* Pass 3: BITFLAG_DEPENDS_ON_LOCAL_ELEMENT — walk from each topleaf
-     * owned by ThisTask to root. */
     if(n_local > 0) {
         Kokkos::parallel_for("flag_depends_local", n_local, KOKKOS_LAMBDA(int j) {
             int k_abs = local_d(j);
@@ -134,20 +167,18 @@ extern "C" int gpu_force_flag_localnodes(void)
                 k_abs = father_soa[k];
             }
         });
-        Kokkos::fence();
-        gizmo_gpu_check_last_error("flag_depends_local", n_local);
     }
 
-    /* AoS writeback: mirror bitflags_soa[0..NTopnodes) → Nodes[].u.d.bitflags.
-     * Required so that force_exchange_pseudodata (still CPU) reads
-     * the correct bitflags from AoS.  Inside-topleaf bitflags were already
-     * written by the fused publish pass at the end of gpu_moment_refresh;
-     * only the topnode range [0, NTopnodes) needs patching here. */
-    for(int k = 0; k < NTopnodes; k++) {
-        Nodes[All.TreeNodeIndexBase + k].u.d.bitflags = bitflags_soa[k];
+    if(NTopnodes > 0 && Nodes_base) {
+        struct NODE *nodes_aos = Nodes_base;
+        Kokkos::parallel_for("flag_local_aos_wb", NTopnodes, KOKKOS_LAMBDA(int k) {
+            nodes_aos[k].u.d.bitflags = bitflags_soa[k];
+        });
     }
+    Kokkos::fence();
+    gizmo_gpu_check_last_error("gpu_force_flag_localnodes", NTopnodes);
 
-    return 0;
+    return (gizmo_controlled_stop_local_reason() != NULL) ? 1 : 0;
 }
 
 /* The moment fields a node's mirror slot takes from its node record: mass, count, softening, the
@@ -210,12 +241,130 @@ static KOKKOS_INLINE_FUNCTION void tree_mirror_put_moments(struct gpu_gravity_tr
 }
 
 /* ===================================================================== */
+/* Device-side top-leaf pack / fused AoS+SoA foreign unpack              */
+/* (uses SSOT pseudo_pack_one_leaf_ / pseudo_unpack_one_foreign_leaf_    */
+/* from gpu_pseudo_update.h).                                            */
+/* ===================================================================== */
+
+extern "C" int gpu_pseudo_pack_own_leaves(struct DomainNODE *dst_host, const int *own_nodes_host, int n_own)
+{
+    if(n_own <= 0) {return 0;}
+    if(gizmo_gpu_default_space_is_host()) {return -1;}
+    if(!dst_host || !own_nodes_host || !Nodes_base || !Extnodes_base || Numnodestree <= 0) {return -1;}
+    const size_t alloc_cap = (size_t)((NTopleaves > n_own) ? NTopleaves : n_own);
+    if(ps_ensure_dev_buf_(&s_ps_nodes_d, &s_ps_nodes_cap, alloc_cap, "ps_pack_nodes_d") != 0) {return -1;}
+    if(ps_ensure_dev_buf_(&s_ps_wire_d,  &s_ps_wire_cap,  alloc_cap, "ps_pack_wire_d")  != 0) {return -1;}
+
+    Kokkos::View<int*, PsMemSp, PsUnmanaged> nodes_d(s_ps_nodes_d, n_own);
+    Kokkos::View<struct DomainNODE*, PsMemSp, PsUnmanaged> wire_d(s_ps_wire_d, n_own);
+    Kokkos::deep_copy(nodes_d, Kokkos::View<const int*, Kokkos::HostSpace, PsUnmanaged>(own_nodes_host, n_own));
+
+    const int tree_base = All.TreeNodeIndexBase;
+    const int num_nodes = Numnodestree;
+    const struct NODE *src_nodes = Nodes_base;
+    const struct extNODE *src_ext = Extnodes_base;
+
+    int bad_count = 0;
+    Kokkos::parallel_reduce("pseudo_pack_own", n_own, KOKKOS_LAMBDA(int k, int &bad_acc) {
+        const int off = nodes_d(k) - tree_base;
+        if(off < 0 || off >= num_nodes) {
+            struct DomainNODE z = {};
+            wire_d(k) = z;
+            bad_acc += 1;
+            return;
+        }
+        struct DomainNODE w = {};
+        pseudo_pack_one_leaf_(w, src_nodes[off], src_ext[off]);
+        wire_d(k) = w;
+    }, bad_count);
+    Kokkos::fence();
+    gizmo_gpu_check_last_error("pseudo_pack_own", n_own);
+    if(bad_count > 0) {
+        printf("Task=%d gpu_pseudo_pack_own_leaves: %d out-of-range node indices (num_nodes=%d)\n",
+               ThisTask, bad_count, num_nodes);
+        fflush(stdout);
+        endrun(90000091);
+        return -1;
+    }
+    if(gizmo_controlled_stop_local_reason() != NULL) {return -1;}
+
+    Kokkos::deep_copy(Kokkos::View<struct DomainNODE*, Kokkos::HostSpace, PsUnmanaged>(dst_host, n_own), wire_d);
+    return (gizmo_controlled_stop_local_reason() != NULL) ? -1 : 0;
+}
+
+extern "C" int gpu_pseudo_unpack_foreign_leaves(const struct DomainNODE *src_host, const int *nodes_host,
+                                                int own_off, int own_count, int tot_leaves, int also_write_soa)
+{
+    s_pseudo_soa_published = 0;
+    if(tot_leaves <= 0 || tot_leaves <= own_count) {
+        if(also_write_soa) {s_pseudo_soa_published = 1;}
+        return 0;
+    }
+    if(gizmo_gpu_default_space_is_host()) {return -1;}
+    if(!src_host || !nodes_host || !Nodes_base || !Extnodes_base || Numnodestree <= 0) {return -1;}
+    struct gpu_gravity_tree_soa_t *soa = also_write_soa ? gpu_gravity_tree_soa() : NULL;
+    if(also_write_soa && (!soa || gpu_gravity_tree_capacity() < Numnodestree)) {return -1;}
+
+    if(ps_ensure_dev_buf_(&s_ps_nodes_d, &s_ps_nodes_cap, (size_t) tot_leaves, "ps_unpack_nodes_d") != 0) {return -1;}
+    if(ps_ensure_dev_buf_(&s_ps_wire_d,  &s_ps_wire_cap,  (size_t) tot_leaves, "ps_unpack_wire_d")  != 0) {return -1;}
+
+    Kokkos::View<int*, PsMemSp, PsUnmanaged> nodes_d(s_ps_nodes_d, tot_leaves);
+    Kokkos::View<struct DomainNODE*, PsMemSp, PsUnmanaged> wire_d(s_ps_wire_d, tot_leaves);
+    Kokkos::deep_copy(nodes_d, Kokkos::View<const int*, Kokkos::HostSpace, PsUnmanaged>(nodes_host, tot_leaves));
+    Kokkos::deep_copy(wire_d,  Kokkos::View<const struct DomainNODE*, Kokkos::HostSpace, PsUnmanaged>(src_host, tot_leaves));
+
+    const int tree_base = All.TreeNodeIndexBase;
+    const int num_nodes = Numnodestree;
+    const int own_end   = own_off + own_count;
+    struct NODE *dst_nodes = Nodes_base;
+    struct extNODE *dst_ext = Extnodes_base;
+    struct gpu_gravity_tree_soa_t soa_v = {};
+    if(soa) {soa_v = *soa;}
+    const int do_soa = (soa != NULL) ? 1 : 0;
+
+    int bad_count = 0;
+    Kokkos::parallel_reduce("pseudo_unpack_foreign", tot_leaves, KOKKOS_LAMBDA(int k, int &bad_acc) {
+        if(k >= own_off && k < own_end) {return;}
+        const int off = nodes_d(k) - tree_base;
+        if(off < 0 || off >= num_nodes) {bad_acc += 1; return;}
+        struct NODE &nd = dst_nodes[off];
+        struct extNODE &ex = dst_ext[off];
+        pseudo_unpack_one_foreign_leaf_(wire_d(k), nd, ex);
+        if(do_soa) {
+            soa_v.len[off] = nd.len;
+            if(soa_v.node_ti) {soa_v.node_ti[off] = nd.Ti_current;}
+            soa_v.bitflags[off] = (soa_v.bitflags[off] & ~(1u << BITFLAG_MULTIPLEPARTICLES))
+                                | (nd.u.d.bitflags & (1u << BITFLAG_MULTIPLEPARTICLES));
+            struct gpu_gravity_tree_soa_t m_local = soa_v;
+            tree_mirror_put_moments(&m_local, off, nd, ex);
+        }
+    }, bad_count);
+    Kokkos::fence();
+    gizmo_gpu_check_last_error("pseudo_unpack_foreign", tot_leaves);
+    if(bad_count > 0) {
+        printf("Task=%d gpu_pseudo_unpack_foreign_leaves: %d out-of-range node indices (num_nodes=%d)\n",
+               ThisTask, bad_count, num_nodes);
+        fflush(stdout);
+        endrun(90000092);
+        return -1;
+    }
+    if(gizmo_controlled_stop_local_reason() != NULL) {return -1;}
+
+    if(do_soa) {s_pseudo_soa_published = 1;}
+    return 0;
+}
+
+/* ===================================================================== */
 /* gpu_scatter_pseudo_to_soa                                             */
 /* ===================================================================== */
 
 extern "C" int gpu_scatter_pseudo_to_soa(void)
 {
     GIZMO_GPU_ENSURE_ALL_FRESH();
+    if(s_pseudo_soa_published) {
+        s_pseudo_soa_published = 0;
+        return 0;
+    }
     if(NTopleaves <= 0) {return 0;}
 
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();

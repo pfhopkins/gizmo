@@ -1258,6 +1258,7 @@ INCL    += gr/gr.h gr/gr_functions.h gr/gr_con2prim_functions.h gr/gr_riemann_fu
 INCL    += 	declarations/allvars.h \
 			core/proto.h \
 			gravity/forcetree.h \
+			gravity/gpu_pseudo_update.h \
 			gravity/myfftw3.h \
 			domain/domain.h \
 			system/myqsort.h \
