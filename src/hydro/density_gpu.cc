@@ -163,6 +163,7 @@ static int g_substep_dev_cells_packed = 0;
 static int g_substep_dev_cells_active = 0;
 static int g_substep_dev_pool_acquiring = 0;
 static int g_substep_allow_later_full_pack = 0;
+static int g_substep_has_later_rows   = 0;
 static int g_substep_dirty_prefix_max = 0;
 static int g_substep_prepacked_act_rows = 0;
 static int g_substep_ghost_sync_all   = 0;
@@ -472,6 +473,7 @@ static void hydro_substep_cells_release(bool already_fenced = false, bool free_d
     g_substep_dev_cells_packed = 0;
     g_substep_dev_cells_active = 0;
     g_substep_allow_later_full_pack = 0;
+    g_substep_has_later_rows = 0;
     g_substep_dirty_prefix_max = 0;
     g_substep_prepacked_act_rows = 0;
     g_substep_ghost_sync_all = 0;
@@ -882,6 +884,7 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
     g_substep_prepacked_act_rows = 0;
     g_substep_ghost_sync_all   = 0;
     g_substep_allow_later_full_pack = want_later_compact ? 1 : 0;
+    g_substep_has_later_rows   = (n_rows_later > 0) ? 1 : 0;
     g_substep_dev_cells_active = 1;
 
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
@@ -1602,7 +1605,7 @@ int hydro_substep_dev_cache_unpack_ghosts_direct(const int *slots, const char *b
 {
 #ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
     if(!g_substep_direct_ghost_recv_en || !g_substep_dev_cells_active || !g_substep_dev_cells_packed
-       || g_substep_ghost_sync_all || g_substep_prepacked_act_rows > 0
+       || !g_substep_has_later_rows || g_substep_ghost_sync_all || g_substep_prepacked_act_rows > 0
        || !g_substep_dev_dyn || !g_substep_host_dyn) {
         return 0;
     }

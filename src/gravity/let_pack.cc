@@ -347,6 +347,14 @@ static inline int let_bulk_dev_snapshot_admitted(void)
     return (GlobNumForceUpdate >= min_active) ? 1 : 0;
 }
 
+static inline int let_local_pt_snapshot_admitted(int n_local)
+{
+    if(All.NumCurrentTiStep == 0 && GlobNumForceUpdate == 0) {return 1;}
+    if(n_local <= 0 || !let_bulk_dev_snapshot_admitted()) {return 0;}
+    const long long local_min = ((long long) n_local / 16 > 1024LL) ? ((long long) n_local / 16) : 1024LL;
+    return ((long long) ActiveParticleList.size() >= local_min) ? 1 : 0;
+}
+
 static void let_payload_targets(struct LETPerRankPayload *out)
 {
     g_let_cover_oom = 0;
@@ -386,7 +394,7 @@ static void let_payload_targets(struct LETPerRankPayload *out)
      * the transfer, verifying Father[] ancestry against DomainNodeIndex[pre_tl]. */
     int *tl_lookup = NULL;
     const int *fast_pt_src = (n > 0) ? gpu_topology_build_particle_topleaf_host_ptr(n) : NULL;
-    if(!fast_pt_src && n > 0 && let_bulk_dev_snapshot_admitted()
+    if(!fast_pt_src && n > 0 && let_local_pt_snapshot_admitted(n)
        && gpu_topology_build_copy_particle_topleaf(g_lp_tl, n))
     {
         fast_pt_src = g_lp_tl;

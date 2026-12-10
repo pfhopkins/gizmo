@@ -10,13 +10,14 @@
  *
  * Larger dense power-of-2 calls (> 4 MiB), sparse calls (> 64 KiB with any
  * zero-count rank), and > INT_MAX-byte calls use:
- *  - For dense MPI_COMM_WORLD calls (> 4 MiB, <= 512 MiB) on uniform multi-node
- *    power-of-2 node counts with contiguous prefix-sum layouts on Linux, a
- *    striped hierarchical node-shared route (gizmo_mpi_allgatherv_hier_shm in
- *    mpi_util.cc): eagerly reserved POSIX /dev/shm mmap gather, striped
- *    log2(N_nodes) inter-node recursive doubling across all local ranks/NICs,
- *    and local memcpy out. Retains up to one 512 MiB shared-memory mapping per
- *    node until gizmo_mpi_allgatherv_hier_finalize() at shutdown.
+ *  - For dense or sparse MPI_COMM_WORLD calls (> 4 MiB, <= 512 MiB) on uniform
+ *    multi-node power-of-2 node counts with contiguous prefix-sum layouts on
+ *    Linux, a striped hierarchical node-shared route (gizmo_mpi_allgatherv_hier_shm
+ *    in mpi_util.cc): eagerly reserved anonymous Linux memfd + mmap gather
+ *    verified across peers via fstat(dev, ino, size), striped log2(N_nodes)
+ *    inter-node recursive doubling across all local ranks/NICs, and local
+ *    memcpy out. Retains up to one 512 MiB shared-memory mapping per node until
+ *    gizmo_mpi_allgatherv_hier_finalize() at shutdown.
  *  - Otherwise, byte-chunked point-to-point / broadcast paths over MPI_BYTE:
  *    single-contributor and <= 4-contributor MPI_Bcast, log2(P)-step in-place
  *    MPI_Sendrecv recursive doubling for power-of-2 communicators with

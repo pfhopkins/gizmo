@@ -15,9 +15,11 @@
 #include <stdlib.h>
 #include <stdio.h>
 #if defined(__linux__)
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #endif
@@ -233,7 +235,6 @@ static MPI_Comm g_hier_node_comm  = MPI_COMM_NULL;
 static MPI_Comm g_hier_inter_comm = MPI_COMM_NULL;
 static void    *g_hier_shm_base   = NULL;
 static uint64_t g_hier_shm_cap    = 0;
-static uint64_t g_hier_shm_gen    = 0;
 static uint64_t g_hier_shm_failed_cap = UINT64_MAX;
 static int      g_hier_shm_failed_cooldown = 0;
 
@@ -384,10 +385,33 @@ static int hier_shm_dir_contains_self_pid(const char *cg_dir)
     return found;
 }
 
+static int hier_shm_verify_true_cgroup_root(int want_v2, const char *mpoint)
+{
+    const char *mp_pfx = (strcmp(mpoint, "/") == 0) ? "" : mpoint;
+    char p1[1024], p2[1024];
+    if(want_v2)
+    {
+        /* In Linux cgroup v2 (kernel/cgroup/cgroup.c), cgroup.events carries CFTYPE_NOT_ON_ROOT
+         * so it exists on every non-root cgroup (including nested cgroup namespace roots) and is
+         * absent (ENOENT) ONLY on the true global root cgroup. */
+        const int n1 = snprintf(p1, sizeof(p1), "%s/cgroup.controllers", mp_pfx);
+        const int n2 = snprintf(p2, sizeof(p2), "%s/cgroup.events", mp_pfx);
+        if(n1 <= 0 || (size_t) n1 >= sizeof(p1) || n2 <= 0 || (size_t) n2 >= sizeof(p2)) {return 0;}
+        if(access(p1, F_OK) != 0) {return 0;}
+        errno = 0;
+        if(access(p2, F_OK) == 0 || errno != ENOENT) {return 0;}
+        return 1;
+    }
+    /* In Linux cgroup v1 (kernel/cgroup/cgroup-v1.c), release_agent carries CFTYPE_ONLY_ON_ROOT
+     * so it exists ONLY on the true global root cgroup (never on sub-cgroups or nested namespace roots). */
+    const int n1 = snprintf(p1, sizeof(p1), "%s/release_agent", mp_pfx);
+    if(n1 <= 0 || (size_t) n1 >= sizeof(p1)) {return 0;}
+    return (access(p1, F_OK) == 0) ? 1 : 0;
+}
+
 static int hier_shm_resolve_cgroup_mount(int want_v2, const char *cg_path,
                                          char *mp_out, size_t mp_sz,
-                                         char *rel_out, size_t rel_sz,
-                                         int *root_full_out)
+                                         char *rel_out, size_t rel_sz)
 {
     if(hier_shm_path_has_dotdot(cg_path) || strchr(cg_path, '\\')) {return 0;}
     FILE *fm = fopen("/proc/self/mountinfo", "r");
@@ -428,44 +452,30 @@ static int hier_shm_resolve_cgroup_mount(int want_v2, const char *cg_path,
             continue;
         }
 
-        const char *rel = NULL;
-        int root_full = 0;
-        if(strcmp(mroot, "/") == 0)
-        {
-            rel = cg_path;
-            root_full = 1;
-        }
-        else if(!want_v2)
-        {
-            /* For cgroup v1 sub-mounts, accept only if mount_root is a true prefix of cg_path;
-             * hierarchical_memory_limit in memory.stat then provides ancestor limits above mount_root. */
-            const size_t mr_len = strlen(mroot);
-            if(strncmp(cg_path, mroot, mr_len) == 0 && (cg_path[mr_len] == '\0' || cg_path[mr_len] == '/'))
-            {
-                rel = (cg_path[mr_len] == '\0') ? "/" : (cg_path + mr_len);
-                root_full = 0;
-            }
-        }
-        if(!rel) {continue;}
+        /* Require full-hierarchy visibility (mount_root == "/" AND mount_point is provably
+         * the true global root cgroup) so no hidden ancestor outside a bind-mount or cgroup
+         * namespace can enforce a tighter limit or hold sibling usage we cannot observe. */
+        if(strcmp(mroot, "/") != 0) {continue;}
 
         size_t mp_len = strlen(mpoint);
         while(mp_len > 1 && mpoint[mp_len - 1] == '/') {mpoint[--mp_len] = '\0';}
-        const int is_root = (rel[0] == '/' && rel[1] == '\0');
+        if(!hier_shm_verify_true_cgroup_root(want_v2, mpoint)) {continue;}
+
+        const int is_root = (cg_path[0] == '/' && cg_path[1] == '\0');
         char leaf_dir[1024];
         const int ln = is_root
             ? snprintf(leaf_dir, sizeof(leaf_dir), "%s", mpoint)
-            : snprintf(leaf_dir, sizeof(leaf_dir), "%s%s", (strcmp(mpoint, "/") == 0) ? "" : mpoint, rel);
+            : snprintf(leaf_dir, sizeof(leaf_dir), "%s%s", (strcmp(mpoint, "/") == 0) ? "" : mpoint, cg_path);
         if(ln <= 0 || (size_t) ln >= sizeof(leaf_dir)) {continue;}
 
         /* Verify our own PID actually resides in this mounted cgroup directory. This rejects
          * inherited host-hierarchy mounts when /proc/self/cgroup reports a namespace-relative path. */
         if(!hier_shm_dir_contains_self_pid(leaf_dir)) {continue;}
 
-        if(strlen(mpoint) < mp_sz && strlen(rel) < rel_sz)
+        if(strlen(mpoint) < mp_sz && strlen(cg_path) < rel_sz)
         {
             snprintf(mp_out, mp_sz, "%s", mpoint);
-            snprintf(rel_out, rel_sz, "%s", rel);
-            *root_full_out = root_full;
+            snprintf(rel_out, rel_sz, "%s", cg_path);
             found = 1;
             break;
         }
@@ -537,9 +547,8 @@ static int hier_shm_check_cgroup_headroom(uint64_t req_bytes, uint64_t margin_by
     if(have_v2 && !have_v1)
     {
         char mpoint[512] = {0}, cur_rel[512] = {0};
-        int root_full = 0;
         if(!hier_shm_resolve_cgroup_mount(/*want_v2=*/1, v2_path, mpoint, sizeof(mpoint),
-                                          cur_rel, sizeof(cur_rel), &root_full) || !root_full)
+                                          cur_rel, sizeof(cur_rel)))
         {
             return 0;
         }
@@ -597,25 +606,28 @@ static int hier_shm_check_cgroup_headroom(uint64_t req_bytes, uint64_t margin_by
     if(have_v1)
     {
         char mpoint[512] = {0}, cur_rel[512] = {0};
-        int root_full = 0;
         if(!hier_shm_resolve_cgroup_mount(/*want_v2=*/0, v1_path, mpoint, sizeof(mpoint),
-                                          cur_rel, sizeof(cur_rel), &root_full))
+                                          cur_rel, sizeof(cur_rel)))
         {
             return 0;
         }
         const char *mp_pfx = (strcmp(mpoint, "/") == 0) ? "" : mpoint;
+        char leaf_stat[1024];
+        const int leaf_is_root = (cur_rel[0] == '\0' || (cur_rel[0] == '/' && cur_rel[1] == '\0'));
+        const int ls_n = snprintf(leaf_stat, sizeof(leaf_stat), "%s%s/memory.stat", mp_pfx, leaf_is_root ? "" : cur_rel);
+        if(ls_n <= 0 || (size_t) ls_n >= sizeof(leaf_stat)) {return 0;}
+        unsigned long long leaf_hier_lim = (1ULL << 61);
+        const int have_leaf_hier = hier_shm_read_v1_hier_limit(leaf_stat, &leaf_hier_lim);
+        unsigned long long min_visible_lim = (1ULL << 61);
         int verified_any = 0;
         for(;;)
         {
-            char p_lim[1024], p_use[1024], p_stat[1024];
+            char p_lim[1024], p_use[1024];
             const int is_root = (cur_rel[0] == '\0' || (cur_rel[0] == '/' && cur_rel[1] == '\0'));
             const char *sub = is_root ? "" : cur_rel;
             const int n1 = snprintf(p_lim, sizeof(p_lim), "%s%s/memory.limit_in_bytes", mp_pfx, sub);
             const int n2 = snprintf(p_use, sizeof(p_use), "%s%s/memory.usage_in_bytes", mp_pfx, sub);
-            const int n3 = snprintf(p_stat, sizeof(p_stat), "%s%s/memory.stat", mp_pfx, sub);
-            if(n1 <= 0 || (size_t) n1 >= sizeof(p_lim)
-               || n2 <= 0 || (size_t) n2 >= sizeof(p_use)
-               || n3 <= 0 || (size_t) n3 >= sizeof(p_stat))
+            if(n1 <= 0 || (size_t) n1 >= sizeof(p_lim) || n2 <= 0 || (size_t) n2 >= sizeof(p_use))
             {
                 return 0;
             }
@@ -627,25 +639,29 @@ static int hier_shm_check_cgroup_headroom(uint64_t req_bytes, uint64_t margin_by
                 if(fu) {fclose(fu);}
                 return 0;
             }
-            unsigned long long lim = 0, use = 0, hier_lim = (1ULL << 61);
+            unsigned long long lim = 0, use = 0;
             const int ok = (fscanf(fl, "%llu", &lim) == 1) && (fscanf(fu, "%llu", &use) == 1);
             fclose(fl);
             fclose(fu);
             if(!ok) {return 0;}
-            const int have_hier = hier_shm_read_v1_hier_limit(p_stat, &hier_lim);
-            if(!have_hier && !root_full) {return 0;}
-            unsigned long long eff_lim = lim;
-            if(have_hier && hier_lim < eff_lim) {eff_lim = hier_lim;}
+            if(lim < min_visible_lim) {min_visible_lim = lim;}
             verified_any = 1;
-            /* Values >= 2^60 denote unlimited in Linux cgroup v1. */
-            if(eff_lim < (1ULL << 60))
+            /* Pair each visible ancestor's limit strictly with its own usage_in_bytes.
+             * Values >= 2^60 denote unlimited in Linux cgroup v1. */
+            if(lim < (1ULL << 60))
             {
-                if(eff_lim <= use || (uint64_t)(eff_lim - use) < need) {return 0;}
+                if(lim <= use || (uint64_t)(lim - use) < need) {return 0;}
             }
             if(is_root) {break;}
             char *slash = strrchr(cur_rel, '/');
             if(!slash || slash == cur_rel) {cur_rel[0] = '/'; cur_rel[1] = '\0';}
             else {*slash = '\0';}
+        }
+        /* Defense-in-depth: if the kernel reports a tighter hierarchical_memory_limit than
+         * any visible ancestor we inspected, a hidden ancestor exists -> decline safely. */
+        if(have_leaf_hier && leaf_hier_lim < (1ULL << 60) && leaf_hier_lim < min_visible_lim)
+        {
+            return 0;
         }
         return verified_any ? 1 : 0;
     }
@@ -767,11 +783,10 @@ static int hier_shm_ensure_cap(uint64_t need_bytes)
         const uint64_t try_req = (attempt == 0) ? req : min_req;
         if(attempt == 1 && !(min_req < req)) {break;}
 
-        g_hier_shm_gen++;
         void *new_base = MAP_FAILED;
         int lead_ok = 0;
         int lead_fd = -1;
-        long long lead_info[2] = {-1LL, -1LL}; /* {pid, fd} */
+        long long lead_info[5] = {-1LL, -1LL, 0LL, 0LL, 0LL}; /* {pid, fd, st_dev, st_ino, st_size} */
         if(g_hier_local_rank == 0)
         {
             /* Verify soft RLIMIT_FSIZE before posix_fallocate so extending the anonymous
@@ -784,7 +799,12 @@ static int hier_shm_ensure_cap(uint64_t need_bytes)
                 lead_fd = (int) syscall(SYS_memfd_create, "gizmo_agv", 1U /* MFD_CLOEXEC */);
                 if(lead_fd >= 0)
                 {
-                    if(posix_fallocate(lead_fd, 0, (off_t) try_req) == 0)
+                    struct stat lst;
+                    if(posix_fallocate(lead_fd, 0, (off_t) try_req) == 0
+                       && fstat(lead_fd, &lst) == 0
+                       && S_ISREG(lst.st_mode)
+                       && lst.st_size >= 0
+                       && (uint64_t) lst.st_size >= try_req)
                     {
                         new_base = mmap(NULL, (size_t) try_req, PROT_READ | PROT_WRITE, MAP_SHARED, lead_fd, 0);
                         if(new_base != MAP_FAILED)
@@ -792,6 +812,9 @@ static int hier_shm_ensure_cap(uint64_t need_bytes)
                             lead_ok = 1;
                             lead_info[0] = (long long) getpid();
                             lead_info[1] = (long long) lead_fd;
+                            lead_info[2] = (long long) lst.st_dev;
+                            lead_info[3] = (long long) lst.st_ino;
+                            lead_info[4] = (long long) lst.st_size;
                         }
                     }
                     if(!lead_ok) {close(lead_fd); lead_fd = -1;}
@@ -804,7 +827,7 @@ static int hier_shm_ensure_cap(uint64_t need_bytes)
             gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: node MPI_Bcast(lead_ok) failed");
         if(lead_ok)
         {
-            rc = MPI_Bcast(lead_info, 2, MPI_LONG_LONG, 0, g_hier_node_comm);
+            rc = MPI_Bcast(lead_info, 5, MPI_LONG_LONG, 0, g_hier_node_comm);
             if(rc != MPI_SUCCESS)
                 gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: node MPI_Bcast(lead_info) failed");
             if(g_hier_local_rank > 0)
@@ -814,7 +837,17 @@ static int hier_shm_ensure_cap(uint64_t need_bytes)
                 int peer_fd = open(proc_path, O_RDWR | O_CLOEXEC);
                 if(peer_fd >= 0)
                 {
-                    new_base = mmap(NULL, (size_t) try_req, PROT_READ | PROT_WRITE, MAP_SHARED, peer_fd, 0);
+                    struct stat pst;
+                    if(fstat(peer_fd, &pst) == 0
+                       && S_ISREG(pst.st_mode)
+                       && (long long) pst.st_dev == lead_info[2]
+                       && (long long) pst.st_ino == lead_info[3]
+                       && (long long) pst.st_size == lead_info[4]
+                       && pst.st_size >= 0
+                       && (uint64_t) pst.st_size >= try_req)
+                    {
+                        new_base = mmap(NULL, (size_t) try_req, PROT_READ | PROT_WRITE, MAP_SHARED, peer_fd, 0);
+                    }
                     close(peer_fd);
                 }
             }
