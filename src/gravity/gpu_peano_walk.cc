@@ -260,6 +260,11 @@ extern "C" void gpu_peano_walk_mark_all_dirty(void)
     peano_invalidate_uploaded();
 }
 
+extern "C" uint64_t gpu_peano_walk_topnodes_epoch(void)
+{
+    return g_topnodes_epoch;
+}
+
 extern "C" void gpu_peano_walk_release(void)
 {
     peano_invalidate_uploaded();

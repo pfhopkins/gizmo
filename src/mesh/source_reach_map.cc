@@ -735,7 +735,14 @@ void source_reach_map_gate_apply(const long long *a, int symmetric)
     }
     if(a[SOURCE_REACH_GATE_STOPPED] < 0) {
         g_cur_censored = 1;
-        if(a[SOURCE_REACH_GATE_STOPPED] <= -2) {g_cur_vol_censored = 1;}
+        if(a[SOURCE_REACH_GATE_STOPPED] <= -2) {
+            g_cur_vol_censored = 1;
+            /* When a cold volume-abort fires, build_if_due() immediately builds the map on this
+             * same tree (setting g_map_this_tree = 1), bypassing the unmapped tree-close path.
+             * Set g_off_vol_censored here so subsequent mapped trees never drop g_wanted using
+             * this truncated (or zero) unmapped baseline until an uncensored off-rate exists. */
+            g_off_vol_censored = 1;
+        }
     }
     if(a[SOURCE_REACH_GATE_STOPPED] < 0 && !g_wanted && !g_map_this_tree) {
         g_wanted = 1;

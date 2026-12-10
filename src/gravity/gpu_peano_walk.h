@@ -26,6 +26,8 @@
 #ifndef GIZMO_GPU_PEANO_WALK_H
 #define GIZMO_GPU_PEANO_WALK_H
 
+#include <stdint.h>
+
 
 struct topnode_data;  /* forward decl; defined in declarations/allvars.h */
 
@@ -47,6 +49,9 @@ void gpu_peano_walk_mark_topnodes_dirty(void);
 void gpu_peano_walk_mark_domain_task_dirty(void);
 void gpu_peano_walk_mark_domain_idx_dirty(void);
 void gpu_peano_walk_mark_all_dirty(void);
+
+/* Current TopNodes host-mutation epoch (bumped on full decomp, domain park/restore, and restart read). */
+uint64_t gpu_peano_walk_topnodes_epoch(void);
 
 /* Free device mirrors.  Idempotent. */
 void gpu_peano_walk_release(void);

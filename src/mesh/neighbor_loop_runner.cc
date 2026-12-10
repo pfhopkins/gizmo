@@ -1531,6 +1531,24 @@ static void mode_b_remote_evaluate_into_buffer(
             cursor = N;   /* nothing to export (N==0 or single rank) */
         }
 
+        /* Hoist the round-termination check alongside an any-export vote BEFORE
+         * entering Stage 4's MPI_Alltoall(NTask): `cursor` is never mutated after
+         * Stage 3, so `glob_ev[1] == 0` is identical to the legacy end-of-round
+         * `ndone == NTask` check (zero extra collectives on exporting rounds!).
+         * When no rank exported any query this round (`glob_ev[0] == 0`), run any
+         * pending self-evaluation and skip the dense MPI_Alltoall + P2P completely. */
+        int loc_ev[2] = {(round_env_count > 0) ? 1 : 0, (cursor < N) ? 1 : 0};
+        int glob_ev[2] = {0, 0};
+        MPI_Allreduce(loc_ev, glob_ev, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if(glob_ev[0] == 0) {
+            if(self_eval_pending) {
+                self_eval_pending = false;
+                run_self_drift_and_eval();
+            }
+            ndone = (glob_ev[1] == 0) ? NTask : 0;
+            continue;
+        }
+
         /* Stage 4: exchange queries. Every rank participates even if it queued
          * 0 this round (peers may target this rank's pool); the Allreduce(ndone)
          * at the round's end keeps every rank's round count equal, so the
@@ -1696,15 +1714,10 @@ static void mode_b_remote_evaluate_into_buffer(
             }
         }
 
-        /* Termination (legacy 186-191): done when my cursor drained; the SUM
-         * Allreduce makes every rank run the SAME number of rounds so the
-         * per-round query/reply exchanges stay collective-balanced. Ranks that
-         * finished sending keep entering as 0-send receivers for peers still
-         * draining. */
-        int ndone_flag = (cursor >= N) ? 1 : 0;
-        {
-            MPI_Allreduce(&ndone_flag, &ndone, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-        }
+        /* Termination: `cursor` was finalized in Stage 3 and reduced into `glob_ev[1]`
+         * before Stage 4, so every rank agrees on the exact round count without a
+         * second end-of-round MPI_Allreduce. */
+        ndone = (glob_ev[1] == 0) ? NTask : 0;
     } while(ndone < NTask);
 
 
