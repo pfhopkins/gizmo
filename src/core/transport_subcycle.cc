@@ -1225,6 +1225,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
                 transport_substep_kick_hbm_prepare(P, CellP, gizmo_sym_active_indices, n_rows_now);
             }
         }
+        if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
     }
     if(!g_transport_substep_flush_failed && !direct_substep_out) {
         transport_flux_initial_operations(n_rows_now);

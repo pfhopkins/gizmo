@@ -569,6 +569,7 @@ void build_now(int usable)
          * unmapped rate to the baseline now (never on a moment refresh or failed build). */
         g_E_off_last = g_E_tree; g_n_off_last = g_n_tree; g_E_tree = 0; g_n_tree = 0;
         g_off_censored = g_cur_censored; g_cur_censored = 0;
+        g_off_vol_censored = g_cur_vol_censored; g_cur_vol_censored = 0;
     }
     g_valid = 1;
     g_build_hmax_gen = force_hmax_refresh_generation();

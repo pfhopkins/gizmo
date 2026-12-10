@@ -163,8 +163,10 @@ static int g_substep_dirty_prefix_max = 0;
 static int g_substep_prepacked_act_rows = 0;
 static int g_substep_ghost_sync_all   = 0;
 static std::vector<int> g_substep_ghost_idx_buf;
-static std::vector<uint8_t> g_substep_touch_mark;
+static std::vector<int> g_substep_touch_stamp;
+static int g_substep_touch_gen        = 0;
 static std::vector<int> g_substep_touched_slots;
+static std::vector<int> g_substep_touched_ghosts;
 static int g_substep_touch_active     = 0;
 static struct transport_substep_out *g_substep_dev_out  = nullptr;
 static struct transport_substep_out *g_substep_host_out = nullptr;
@@ -334,8 +336,10 @@ static void hydro_substep_host_buffers_free(void)
     g_substep_host_dyn_pinned = 0;
     g_substep_host_dyn_cap = 0;
     std::vector<int>().swap(g_substep_ghost_idx_buf);
-    std::vector<uint8_t>().swap(g_substep_touch_mark);
+    std::vector<int>().swap(g_substep_touch_stamp);
+    g_substep_touch_gen = 0;
     std::vector<int>().swap(g_substep_touched_slots);
+    std::vector<int>().swap(g_substep_touched_ghosts);
     g_substep_touch_active = 0;
 }
 
@@ -740,184 +744,220 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
     int used_sparse = 0;
 
     /* Sparse touched-slot fast path for medium steps (n_rows_all < n_gas_tot / 4):
-     * Collect unique slots in {active[0..n_rows_all)} U {neighbors[0..csr_pairs)} via atomic
-     * byte marks in L3-resident g_substep_touch_mark, and when n_touched < n_gas_tot / 2,
-     * stream + scatter ONLY n_touched cells instead of all N_gas + num_ghosts (~730 MB). */
+     * Deduplicate unique slots in {active[0..n_rows_all)} U {neighbors[0..csr_pairs)} directly
+     * in O(n_pairs_all) using a monotonic generation stamp (zero full-pool memset or scan),
+     * collecting both touched_slots and touched_ghosts (reused by later ghost delta syncs). */
     if(n_rows_all > 0 && n_rows_all < n_gas_tot / 4
        && active_host != nullptr && offsets_host != nullptr && neighbors_host != nullptr
        && n_slots > 0) {
-        bool mark_ok = true;
+        bool stamp_ok = true;
         try {
-            if((int)g_substep_touch_mark.size() < n_slots) {g_substep_touch_mark.resize((size_t)n_slots);}
-        } catch(const std::bad_alloc &) {mark_ok = false;}
-        if(mark_ok) {
-            uint8_t *mark = g_substep_touch_mark.data();
-            if(n_gas > 0)      {memset(mark, 0, (size_t)n_gas * sizeof(uint8_t));}
-            if(num_ghosts > 0) {memset(mark + num_local, 0, (size_t)num_ghosts * sizeof(uint8_t));}
+            if((int)g_substep_touch_stamp.size() < n_slots) {
+                g_substep_touch_stamp.assign((size_t)n_slots, 0);
+                g_substep_touch_gen = 0;
+            }
+            if(g_substep_touch_gen >= INT_MAX - 1) {
+                std::fill(g_substep_touch_stamp.begin(), g_substep_touch_stamp.end(), 0);
+                g_substep_touch_gen = 0;
+            }
+        } catch(const std::bad_alloc &) {stamp_ok = false;}
+        if(stamp_ok) {
+            const int gen = ++g_substep_touch_gen;
+            int *stamp = g_substep_touch_stamp.data();
             const int stamp_thr = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows_all);
+            int nthreads = 1;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 64) if(stamp_thr)
+            if(stamp_thr) {nthreads = omp_get_max_threads();}
 #endif
-            for(int aa = 0; aa < n_rows_all; aa++) {
-                const int ii = active_host[aa];
-                if(ii >= 0 && ii < n_slots) {
-                    if(stamp_thr) {
+            if(nthreads < 1) {nthreads = 1;}
+            bool vec_ok = true;
+            std::vector<std::vector<int>> tls_slots;
+            std::vector<std::vector<int>> tls_ghosts;
+            try {
+                tls_slots.resize((size_t)nthreads);
+                tls_ghosts.resize((size_t)nthreads);
+            } catch(const std::bad_alloc &) {vec_ok = false;}
+            if(vec_ok) {
+                int any_oom = 0;
+                const int ghost_hi = num_local + ((num_ghosts > 0) ? num_ghosts : 0);
 #ifdef _OPENMP
-#pragma omp atomic write
+#pragma omp parallel num_threads(nthreads) reduction(|:any_oom) if(stamp_thr && nthreads > 1)
 #endif
-                        mark[ii] = 1;
-                    } else {mark[ii] = 1;}
+                {
+                    int tid = 0, nt = 1;
+#ifdef _OPENMP
+                    tid = omp_get_thread_num(); nt = omp_get_num_threads();
+#endif
+                    const int slot_id = (tid < nthreads) ? tid : 0;
+                    std::vector<int> &my_slots = tls_slots[(size_t)slot_id];
+                    std::vector<int> &my_ghosts = tls_ghosts[(size_t)slot_id];
+                    auto claim_slot = [&](int s) {
+                        if(s < 0 || s >= n_slots) {return;}
+                        if(s >= n_gas && (s < num_local || s >= ghost_hi)) {return;}
+                        const int cur = (nt > 1) ? Kokkos::atomic_load(&stamp[s]) : stamp[s];
+                        if(cur == gen) {return;}
+                        const int prev = (nt > 1) ? Kokkos::atomic_exchange(&stamp[s], gen) : (stamp[s] = gen, gen - 1);
+                        if(prev != gen) {
+                            my_slots.push_back(s);
+                            if(s >= num_local && s < ghost_hi) {my_ghosts.push_back(s);}
+                        }
+                    };
+                    try {
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 64)
+#endif
+                        for(int aa = 0; aa < n_rows_all; aa++) {
+                            claim_slot(active_host[aa]);
+                            const int64_t q0 = offsets_host[aa], q1 = offsets_host[aa + 1];
+                            for(int64_t q = q0; q < q1; q++) {claim_slot(neighbors_host[q]);}
+                        }
+                    } catch(const std::bad_alloc &) {any_oom = 1;}
                 }
-                const int64_t q0 = offsets_host[aa], q1 = offsets_host[aa + 1];
-                for(int64_t q = q0; q < q1; q++) {
-                    const int jj = neighbors_host[q];
-                    if(jj >= 0 && jj < n_slots) {
-                        if(stamp_thr) {
-#ifdef _OPENMP
-#pragma omp atomic write
-#endif
-                            mark[jj] = 1;
-                        } else {mark[jj] = 1;}
+                int n_touched = 0, n_touched_gh = 0;
+                if(!any_oom) {
+                    for(int t = 0; t < nthreads; t++) {
+                        n_touched    += (int)tls_slots[(size_t)t].size();
+                        n_touched_gh += (int)tls_ghosts[(size_t)t].size();
                     }
                 }
-            }
-            int n_touched = 0;
-            const int cnt_thr = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_gas_tot);
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(+:n_touched) if(cnt_thr)
-#endif
-            for(int i = 0; i < n_gas; i++) {n_touched += (int)mark[i];}
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(+:n_touched) if(cnt_thr)
-#endif
-            for(int g = 0; g < num_ghosts; g++) {n_touched += (int)mark[num_local + g];}
+                void *pin_slots[2] = {NULL, NULL};
+                size_t pin_slot_bytes = 0;
+                const size_t full_sz = sizeof(struct transport_substep_cell_compact);
+                const size_t geom_sz = sizeof(struct transport_substep_cell_geom);
+                const size_t trip_sz = sizeof(int) + full_sz + geom_sz;
+                if(!any_oom && n_touched > 0 && n_touched < n_gas_tot / 2
+                   && gizmo_gpu_copy_staging_get_slots(&pin_slots[0], &pin_slots[1], &pin_slot_bytes)
+                   && pin_slot_bytes >= trip_sz + 192) {
+                    bool slots_ok = true;
+                    try {
+                        g_substep_touched_slots.resize((size_t)n_touched);
+                        g_substep_touched_ghosts.resize((size_t)n_touched_gh);
+                    } catch(const std::bad_alloc &) {slots_ok = false;}
+                    if(slots_ok) {
+                        int *tslots = g_substep_touched_slots.data();
+                        int *tghosts = g_substep_touched_ghosts.data();
+                        int pos = 0, gpos = 0;
+                        for(int t = 0; t < nthreads; t++) {
+                            if(!tls_slots[(size_t)t].empty()) {
+                                memcpy(tslots + pos, tls_slots[(size_t)t].data(), tls_slots[(size_t)t].size() * sizeof(int));
+                                pos += (int)tls_slots[(size_t)t].size();
+                            }
+                            if(!tls_ghosts[(size_t)t].empty()) {
+                                memcpy(tghosts + gpos, tls_ghosts[(size_t)t].data(), tls_ghosts[(size_t)t].size() * sizeof(int));
+                                gpos += (int)tls_ghosts[(size_t)t].size();
+                            }
+                        }
 
-            void *pin_slots[2] = {NULL, NULL};
-            size_t pin_slot_bytes = 0;
-            const size_t full_sz = sizeof(struct transport_substep_cell_compact);
-            const size_t geom_sz = sizeof(struct transport_substep_cell_geom);
-            const size_t trip_sz = sizeof(int) + full_sz + geom_sz;
-            if(n_touched > 0 && n_touched < n_gas_tot / 2
-               && gizmo_gpu_copy_staging_get_slots(&pin_slots[0], &pin_slots[1], &pin_slot_bytes)
-               && pin_slot_bytes >= trip_sz + 192) {
-                bool slots_ok = true;
-                try {g_substep_touched_slots.resize((size_t)n_touched);}
-                catch(const std::bad_alloc &) {slots_ok = false;}
-                if(slots_ok) {
-                    int *tslots = g_substep_touched_slots.data();
-                    int pos = 0;
-                    for(int i = 0; i < n_gas; i++)      {if(mark[i])            {tslots[pos++] = i;}}
-                    for(int g = 0; g < num_ghosts; g++) {if(mark[num_local + g]){tslots[pos++] = num_local + g;}}
-
-                    size_t chunk_cap_bytes = (pin_slot_bytes > 192) ? (pin_slot_bytes - 192) : 0;
-                    if(chunk_cap_bytes > 8ULL * 1024ULL * 1024ULL) {chunk_cap_bytes = 8ULL * 1024ULL * 1024ULL;}
-                    int chunk_max = (int)(chunk_cap_bytes / trip_sz);
-                    if(chunk_max > n_touched) {chunk_max = n_touched;}
-                    if(chunk_max > 0) {
-                        const size_t d_slot_b = ((size_t)chunk_max * sizeof(int) + 63u) & ~(size_t)63u;
-                        const size_t d_full_b = ((size_t)chunk_max * full_sz + 63u) & ~(size_t)63u;
-                        const size_t d_geom_b = ((size_t)chunk_max * geom_sz + 63u) & ~(size_t)63u;
-                        const size_t d_one_b  = d_slot_b + d_full_b + d_geom_b;
-                        if(gizmo_device_has_room(2 * d_one_b, 0.5)) {
-                            char *d_chunk[2] = {nullptr, nullptr};
-                            d_chunk[0] = (char *) gizmo_gpu_alloc_device(d_one_b, "tsub_pack_sp_0");
-                            d_chunk[1] = (char *) gizmo_gpu_alloc_device(d_one_b, "tsub_pack_sp_1");
-                            if(d_chunk[0] && d_chunk[1]) {
-                                Kokkos::DefaultExecutionSpace exec;
-                                GizmoGpuEvent ev[2];
-                                const int have_ev = (ev[0].create() == 0 && ev[1].create() == 0) ? 1 : 0;
-                                if(!have_ev) {ev[0].destroy(); ev[1].destroy();}
-                                int slot = 0, in_flight[2] = {0, 0}, ev_ok[2] = {0, 0}, sync_err = 0;
-                                for(int off = 0; off < n_touched && !sync_err; off += chunk_max) {
-                                    const int cnt = (n_touched - off < chunk_max) ? (n_touched - off) : chunk_max;
-                                    if(in_flight[slot]) {
-                                        if(ev_ok[slot]) {
-                                            if(ev[slot].synchronize() != 0) {sync_err = 1; break;}
-                                        } else {
-                                            try { exec.fence("tsub_pack_sp_chunk"); }
-                                            catch(const std::exception &) { sync_err = 1; break; }
+                        size_t chunk_cap_bytes = (pin_slot_bytes > 192) ? (pin_slot_bytes - 192) : 0;
+                        if(chunk_cap_bytes > 8ULL * 1024ULL * 1024ULL) {chunk_cap_bytes = 8ULL * 1024ULL * 1024ULL;}
+                        int chunk_max = (int)(chunk_cap_bytes / trip_sz);
+                        if(chunk_max > n_touched) {chunk_max = n_touched;}
+                        if(chunk_max > 0) {
+                            const size_t d_slot_b = ((size_t)chunk_max * sizeof(int) + 63u) & ~(size_t)63u;
+                            const size_t d_full_b = ((size_t)chunk_max * full_sz + 63u) & ~(size_t)63u;
+                            const size_t d_geom_b = ((size_t)chunk_max * geom_sz + 63u) & ~(size_t)63u;
+                            const size_t d_one_b  = d_slot_b + d_full_b + d_geom_b;
+                            if(gizmo_device_has_room(2 * d_one_b, 0.5)) {
+                                char *d_chunk[2] = {nullptr, nullptr};
+                                d_chunk[0] = (char *) gizmo_gpu_alloc_device(d_one_b, "tsub_pack_sp_0");
+                                d_chunk[1] = (char *) gizmo_gpu_alloc_device(d_one_b, "tsub_pack_sp_1");
+                                if(d_chunk[0] && d_chunk[1]) {
+                                    Kokkos::DefaultExecutionSpace exec;
+                                    GizmoGpuEvent ev[2];
+                                    const int have_ev = (ev[0].create() == 0 && ev[1].create() == 0) ? 1 : 0;
+                                    if(!have_ev) {ev[0].destroy(); ev[1].destroy();}
+                                    int slot = 0, in_flight[2] = {0, 0}, ev_ok[2] = {0, 0}, sync_err = 0;
+                                    for(int off = 0; off < n_touched && !sync_err; off += chunk_max) {
+                                        const int cnt = (n_touched - off < chunk_max) ? (n_touched - off) : chunk_max;
+                                        if(in_flight[slot]) {
+                                            if(ev_ok[slot]) {
+                                                if(ev[slot].synchronize() != 0) {sync_err = 1; break;}
+                                            } else {
+                                                try { exec.fence("tsub_pack_sp_chunk"); }
+                                                catch(const std::exception &) { sync_err = 1; break; }
+                                            }
+                                            in_flight[slot] = 0; ev_ok[slot] = 0;
                                         }
-                                        in_flight[slot] = 0; ev_ok[slot] = 0;
-                                    }
-                                    char *hb = (char *) pin_slots[slot];
-                                    const size_t h_slot_b = ((size_t)cnt * sizeof(int) + 63u) & ~(size_t)63u;
-                                    const size_t h_full_b = ((size_t)cnt * full_sz + 63u) & ~(size_t)63u;
-                                    int *h_slots = (int *) hb;
-                                    struct transport_substep_cell_compact *h_full = (struct transport_substep_cell_compact *)(hb + h_slot_b);
-                                    struct transport_substep_cell_geom *h_geom = (struct transport_substep_cell_geom *)(hb + h_slot_b + h_full_b);
-                                    int chunk_inact = 0;
+                                        char *hb = (char *) pin_slots[slot];
+                                        const size_t h_slot_b = ((size_t)cnt * sizeof(int) + 63u) & ~(size_t)63u;
+                                        const size_t h_full_b = ((size_t)cnt * full_sz + 63u) & ~(size_t)63u;
+                                        int *h_slots = (int *) hb;
+                                        struct transport_substep_cell_compact *h_full = (struct transport_substep_cell_compact *)(hb + h_slot_b);
+                                        struct transport_substep_cell_geom *h_geom = (struct transport_substep_cell_geom *)(hb + h_slot_b + h_full_b);
+                                        int chunk_inact = 0;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) reduction(|:chunk_inact) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, cnt))
 #endif
-                                    for(int q = 0; q < cnt; q++) {
-                                        const int idx = tslots[off + q];
-                                        h_slots[q] = idx;
-                                        pack_substep_cell_full(h_full[q], idx, P_host, CellP_host);
-                                        pack_substep_cell_geom(h_geom[q], idx, P_host, CellP_host);
-                                        if(P_host[idx].Type == 0 && P_host[idx].Mass > 0 && !TimeBinActive[P_host[idx].TimeBin]) {
-                                            chunk_inact |= 1;
+                                        for(int q = 0; q < cnt; q++) {
+                                            const int idx = tslots[off + q];
+                                            h_slots[q] = idx;
+                                            pack_substep_cell_full(h_full[q], idx, P_host, CellP_host);
+                                            pack_substep_cell_geom(h_geom[q], idx, P_host, CellP_host);
+                                            if(P_host[idx].Type == 0 && P_host[idx].Mass > 0 && !TimeBinActive[P_host[idx].TimeBin]) {
+                                                chunk_inact |= 1;
+                                            }
                                         }
-                                    }
-                                    any_inactive |= chunk_inact;
+                                        any_inactive |= chunk_inact;
 
-                                    int *d_slots = (int *) d_chunk[slot];
-                                    struct transport_substep_cell_compact *d_full = (struct transport_substep_cell_compact *)(d_chunk[slot] + d_slot_b);
-                                    struct transport_substep_cell_geom *d_geom = (struct transport_substep_cell_geom *)(d_chunk[slot] + d_slot_b + d_full_b);
-                                    try {
-                                        Kokkos::deep_copy(exec,
-                                            Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_slots, (size_t)cnt),
-                                            Kokkos::View<const int*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_slots, (size_t)cnt));
-                                        Kokkos::deep_copy(exec,
-                                            Kokkos::View<struct transport_substep_cell_compact*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_full, (size_t)cnt),
-                                            Kokkos::View<const struct transport_substep_cell_compact*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_full, (size_t)cnt));
-                                        Kokkos::deep_copy(exec,
-                                            Kokkos::View<struct transport_substep_cell_geom*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_geom, (size_t)cnt),
-                                            Kokkos::View<const struct transport_substep_cell_geom*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_geom, (size_t)cnt));
-                                        hydro_substep_scatter_first_chunk(exec, g_substep_dev_cells, g_substep_dev_geom_cells,
-                                                                          d_slots, d_full, d_geom, cnt, n_slots);
-                                    } catch(const std::exception &) {
-                                        sync_err = 1;
-                                        break;
+                                        int *d_slots = (int *) d_chunk[slot];
+                                        struct transport_substep_cell_compact *d_full = (struct transport_substep_cell_compact *)(d_chunk[slot] + d_slot_b);
+                                        struct transport_substep_cell_geom *d_geom = (struct transport_substep_cell_geom *)(d_chunk[slot] + d_slot_b + d_full_b);
+                                        try {
+                                            Kokkos::deep_copy(exec,
+                                                Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_slots, (size_t)cnt),
+                                                Kokkos::View<const int*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_slots, (size_t)cnt));
+                                            Kokkos::deep_copy(exec,
+                                                Kokkos::View<struct transport_substep_cell_compact*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_full, (size_t)cnt),
+                                                Kokkos::View<const struct transport_substep_cell_compact*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_full, (size_t)cnt));
+                                            Kokkos::deep_copy(exec,
+                                                Kokkos::View<struct transport_substep_cell_geom*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_geom, (size_t)cnt),
+                                                Kokkos::View<const struct transport_substep_cell_geom*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_geom, (size_t)cnt));
+                                            hydro_substep_scatter_first_chunk(exec, g_substep_dev_cells, g_substep_dev_geom_cells,
+                                                                              d_slots, d_full, d_geom, cnt, n_slots);
+                                        } catch(const std::exception &) {
+                                            sync_err = 1;
+                                            break;
+                                        }
+                                        /* Record reuse event AFTER scatter so neither pin_slots nor d_chunk is overwritten in flight. */
+                                        ev_ok[slot] = (have_ev && ev[slot].record(exec) == 0) ? 1 : 0;
+                                        if(!ev_ok[slot]) {
+                                            try { exec.fence("tsub_pack_sp_rec_fb"); }
+                                            catch(const std::exception &) { sync_err = 1; break; }
+                                        }
+                                        in_flight[slot] = ev_ok[slot];
+                                        slot ^= 1;
                                     }
-                                    /* Record reuse event AFTER scatter so neither pin_slots nor d_chunk is overwritten in flight. */
-                                    ev_ok[slot] = (have_ev && ev[slot].record(exec) == 0) ? 1 : 0;
-                                    if(!ev_ok[slot]) {
-                                        try { exec.fence("tsub_pack_sp_rec_fb"); }
-                                        catch(const std::exception &) { sync_err = 1; break; }
+                                    if(have_ev) {
+                                        for(int s = 0; s < 2; s++) {
+                                            if(!sync_err && in_flight[s] && ev_ok[s] && ev[s].synchronize() != 0) {sync_err = 1;}
+                                        }
+                                        ev[0].destroy(); ev[1].destroy();
+                                    } else if(!sync_err && (in_flight[0] || in_flight[1])) {
+                                        try { exec.fence("tsub_pack_sp_done"); }
+                                        catch(const std::exception &) { sync_err = 1; }
                                     }
-                                    in_flight[slot] = ev_ok[slot];
-                                    slot ^= 1;
-                                }
-                                if(have_ev) {
-                                    for(int s = 0; s < 2; s++) {
-                                        if(!sync_err && in_flight[s] && ev_ok[s] && ev[s].synchronize() != 0) {sync_err = 1;}
-                                    }
-                                    ev[0].destroy(); ev[1].destroy();
-                                } else if(!sync_err && (in_flight[0] || in_flight[1])) {
-                                    try { exec.fence("tsub_pack_sp_done"); }
-                                    catch(const std::exception &) { sync_err = 1; }
-                                }
-                                if(sync_err) {
-                                    try { exec.fence("tsub_pack_sp_err"); }
-                                    catch(const std::exception &e) {
-                                        char fmsg[256];
-                                        snprintf(fmsg, sizeof(fmsg), "hydro_substep_dev_cache_pack_first: sparse H2D recovery fence failed: %s", e.what());
-                                        gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+                                    if(sync_err) {
+                                        try { exec.fence("tsub_pack_sp_err"); }
+                                        catch(const std::exception &e) {
+                                            char fmsg[256];
+                                            snprintf(fmsg, sizeof(fmsg), "hydro_substep_dev_cache_pack_first: sparse H2D recovery fence failed: %s", e.what());
+                                            gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+                                        }
+                                        gizmo_gpu_free_device_unfenced(d_chunk[1]);
+                                        gizmo_gpu_free_device_unfenced(d_chunk[0]);
+                                        gizmo_request_controlled_stop(90009001, "hydro_substep_dev_cache_pack_first: sparse H2D transfer failed",
+                                                                      __FILE__, __LINE__, __FUNCTION__);
+                                        hydro_substep_cells_release(true);
+                                        return 0;
                                     }
                                     gizmo_gpu_free_device_unfenced(d_chunk[1]);
                                     gizmo_gpu_free_device_unfenced(d_chunk[0]);
-                                    gizmo_request_controlled_stop(90009001, "hydro_substep_dev_cache_pack_first: sparse H2D transfer failed",
-                                                                  __FILE__, __LINE__, __FUNCTION__);
-                                    hydro_substep_cells_release(true);
-                                    return 0;
+                                    g_substep_touch_active = 1;
+                                    used_sparse = 1;
+                                } else {
+                                    if(d_chunk[1]) {gizmo_gpu_free_device_unfenced(d_chunk[1]);}
+                                    if(d_chunk[0]) {gizmo_gpu_free_device_unfenced(d_chunk[0]);}
                                 }
-                                gizmo_gpu_free_device_unfenced(d_chunk[1]);
-                                gizmo_gpu_free_device_unfenced(d_chunk[0]);
-                                g_substep_touch_active = 1;
-                                used_sparse = 1;
-                            } else {
-                                if(d_chunk[1]) {gizmo_gpu_free_device_unfenced(d_chunk[1]);}
-                                if(d_chunk[0]) {gizmo_gpu_free_device_unfenced(d_chunk[0]);}
                             }
                         }
                     }
@@ -1250,25 +1290,37 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
     g_substep_prepacked_act_rows = 0;
 
     int n_gh_up = 0;
-    const uint8_t *touch_mark = (g_substep_touch_active && (int)g_substep_touch_mark.size() >= g_substep_dev_cells_slots)
-        ? g_substep_touch_mark.data() : nullptr;
-    bool use_ghost_filter = (num_ghosts > 0 && ((filter_active && !g_substep_ghost_sync_all
-                             && slot_stride != nullptr && filter_s_a >= 0) || touch_mark != nullptr));
+    const bool use_touched_ghosts = (g_substep_touch_active != 0);
+    const bool stride_filt = (num_ghosts > 0 && filter_active && !g_substep_ghost_sync_all
+                              && slot_stride != nullptr && filter_s_a >= 0);
+    bool use_ghost_filter = (num_ghosts > 0 && (stride_filt || use_touched_ghosts));
     if(use_ghost_filter) {
-        const bool stride_filt = (filter_active && !g_substep_ghost_sync_all
-                                  && slot_stride != nullptr && filter_s_a >= 0);
         if(!stride_filt) {g_substep_ghost_sync_all = 0;}
         g_substep_ghost_idx_buf.clear();
         try {
-            for(int g = 0; g < num_ghosts; g++) {
-                const int idx = num_local + g;
-                if(touch_mark != nullptr && (idx < 0 || idx >= g_substep_dev_cells_slots || !touch_mark[idx])) {continue;}
-                if(stride_filt) {
+            if(use_touched_ghosts) {
+                /* O(n_touched_ghosts): iterate ONLY ghosts referenced by this step's CSR. */
+                const int n_tg = (int)g_substep_touched_ghosts.size();
+                const int *tg = g_substep_touched_ghosts.data();
+                for(int q = 0; q < n_tg; q++) {
+                    const int idx = tg[q];
+                    if(idx < num_local || idx >= num_local + num_ghosts) {continue;}
+                    if(stride_filt) {
+                        const int st = (idx < slot_stride_len) ? slot_stride[idx] : 0;
+                        if(st <= 0) {continue;}
+                        if(!(((filter_s_a & (st - 1)) == 0) || (filter_s_b >= 0 && (filter_s_b & (st - 1)) == 0))) {continue;}
+                    }
+                    g_substep_ghost_idx_buf.push_back(idx);
+                }
+            } else {
+                for(int g = 0; g < num_ghosts; g++) {
+                    const int idx = num_local + g;
                     const int st = (idx >= 0 && idx < slot_stride_len) ? slot_stride[idx] : 0;
                     if(st <= 0) {continue;}
-                    if(!(((filter_s_a & (st - 1)) == 0) || (filter_s_b >= 0 && (filter_s_b & (st - 1)) == 0))) {continue;}
+                    if(((filter_s_a & (st - 1)) == 0) || (filter_s_b >= 0 && (filter_s_b & (st - 1)) == 0)) {
+                        g_substep_ghost_idx_buf.push_back(idx);
+                    }
                 }
-                g_substep_ghost_idx_buf.push_back(idx);
             }
             n_gh_up = (int)g_substep_ghost_idx_buf.size();
         } catch(const std::bad_alloc &) {

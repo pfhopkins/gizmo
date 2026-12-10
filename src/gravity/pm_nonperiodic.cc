@@ -282,53 +282,43 @@ static void pm_nonperiodic_build_and_link_cells(int grnr, int skip_type0, double
   const double c0 = All.Corner[grnr][0], c1 = All.Corner[grnr][1], c2 = All.Corner[grnr][2];
   const double u0 = All.UpperCorner[grnr][0], u1 = All.UpperCorner[grnr][1], u2 = All.UpperCorner[grnr][2];
   const int threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) NumPart);
-  int nthreads = 1;
+  int nblk = 1;
 #ifdef _OPENMP
-  if(threaded) {nthreads = omp_get_max_threads();}
+  if(threaded) {nblk = omp_get_max_threads();}
 #endif
-  if(nthreads < 1) {nthreads = 1;}
+  if(nblk < 1) {nblk = 1;}
 
-  std::vector<long> blk_off((size_t)nthreads + 1, 0);
+  std::vector<long> blk_off((size_t)nblk + 1, 0);
   int ix_min = INT_MAX, iy_min = INT_MAX, iz_min = INT_MAX;
   int ix_max = -1, iy_max = -1, iz_max = -1;
-  int nthreads_used = 1;
 
+  /* Fixed logical block partitioning [0..nblk): immune to OpenMP dynamic team-size changes between passes. */
 #ifdef _OPENMP
-#pragma omp parallel num_threads(nthreads) reduction(min:ix_min,iy_min,iz_min) reduction(max:ix_max,iy_max,iz_max) if(threaded)
+#pragma omp parallel for schedule(static, 1) num_threads(nblk) reduction(min:ix_min,iy_min,iz_min) reduction(max:ix_max,iy_max,iz_max) if(threaded && nblk > 1)
 #endif
-  {
-    int tid = 0, nt = 1;
-#ifdef _OPENMP
-    tid = omp_get_thread_num(); nt = omp_get_num_threads();
-#endif
-    const int lo = (int)((long long) NumPart * tid / nt);
-    const int hi = (int)((long long) NumPart * (tid + 1) / nt);
-    long cnt = 0;
-    for(int i = lo; i < hi; i++)
-      {
-        if(skip_type0 && P[i].Type == 0) {continue;}
-        const double px = P[i].Pos[0], py = P[i].Pos[1], pz = P[i].Pos[2];
-        if(px < c0 || px >= u0 || py < c1 || py >= u1 || pz < c2 || pz >= u2) {continue;}
-        const int sx = (int) (to_slab_fac * (px - c0));
-        const int sy = (int) (to_slab_fac * (py - c1));
-        const int sz = (int) (to_slab_fac * (pz - c2));
-        if(sx < ix_min) {ix_min = sx;} if(sx > ix_max) {ix_max = sx;}
-        if(sy < iy_min) {iy_min = sy;} if(sy > iy_max) {iy_max = sy;}
-        if(sz < iz_min) {iz_min = sz;} if(sz > iz_max) {iz_max = sz;}
-        cnt++;
-      }
-    blk_off[(size_t)tid + 1] = cnt;
-#ifdef _OPENMP
-#pragma omp barrier
-#pragma omp single
-#endif
+  for(int blk = 0; blk < nblk; blk++)
     {
-      for(int b = 1; b <= nt; b++) {blk_off[(size_t)b] += blk_off[(size_t)b - 1];}
-      nthreads_used = nt;
+      const int lo = (int)((long long) NumPart * blk / nblk);
+      const int hi = (int)((long long) NumPart * (blk + 1) / nblk);
+      long cnt = 0;
+      for(int i = lo; i < hi; i++)
+        {
+          if(skip_type0 && P[i].Type == 0) {continue;}
+          const double px = P[i].Pos[0], py = P[i].Pos[1], pz = P[i].Pos[2];
+          if(px < c0 || px >= u0 || py < c1 || py >= u1 || pz < c2 || pz >= u2) {continue;}
+          const int sx = (int) (to_slab_fac * (px - c0));
+          const int sy = (int) (to_slab_fac * (py - c1));
+          const int sz = (int) (to_slab_fac * (pz - c2));
+          if(sx < ix_min) {ix_min = sx;} if(sx > ix_max) {ix_max = sx;}
+          if(sy < iy_min) {iy_min = sy;} if(sy > iy_max) {iy_max = sy;}
+          if(sz < iz_min) {iz_min = sz;} if(sz > iz_max) {iz_max = sz;}
+          cnt++;
+        }
+      blk_off[(size_t)blk + 1] = cnt;
     }
-  }
+  for(int b = 1; b <= nblk; b++) {blk_off[(size_t)b] += blk_off[(size_t)b - 1];}
 
-  const long npart_grid = blk_off[(size_t)nthreads_used];
+  const long npart_grid = blk_off[(size_t)nblk];
   const long num_on_grid = 8L * npart_grid;
   *num_on_grid_out = num_on_grid;
 
@@ -358,91 +348,78 @@ static void pm_nonperiodic_build_and_link_cells(int grnr, int skip_type0, double
   if(use_bbox)
     {
       const int64_t yz_stride = dy_box * dz_box;
+      const int use_atomics = (threaded && nblk > 1) ? 1 : 0;
 #ifdef _OPENMP
-#pragma omp parallel num_threads(nthreads_used) if(threaded && nthreads_used > 1)
+#pragma omp parallel for schedule(static, 1) num_threads(nblk) if(use_atomics)
 #endif
-      {
-        int tid = 0, nt = 1;
-#ifdef _OPENMP
-        tid = omp_get_thread_num(); nt = omp_get_num_threads();
-#endif
-        const int lo = (int)((long long) NumPart * tid / nt);
-        const int hi = (int)((long long) NumPart * (tid + 1) / nt);
-        long out_idx = 8L * blk_off[(size_t)tid];
-        for(int i = lo; i < hi; i++)
-          {
-            if(skip_type0 && P[i].Type == 0) {continue;}
-            const double px = P[i].Pos[0], py = P[i].Pos[1], pz = P[i].Pos[2];
-            if(px < c0 || px >= u0 || py < c1 || py >= u1 || pz < c2 || pz >= u2) {continue;}
-            const int sx = (int) (to_slab_fac * (px - c0));
-            const int sy = (int) (to_slab_fac * (py - c1));
-            const int sz = (int) (to_slab_fac * (pz - c2));
-            const int64_t bx0 = (int64_t)(sx - ix_min);
-            const int64_t by0 = (int64_t)(sy - iy_min);
-            const int64_t bz0 = (int64_t)(sz - iz_min);
-            for(int xx = 0; xx < 2; xx++)
-              {
-                const int slab_xx = sx + xx;
-                const int64_t bx_off = (bx0 + xx) * yz_stride;
-                for(int yy = 0; yy < 2; yy++)
-                  {
-                    const int slab_yy = sy + yy;
-                    const int64_t bxy_off = bx_off + (by0 + yy) * dz_box;
-                    const large_array_offset g_xy = ((large_array_offset) GRID2)
-                                                  * ((large_array_offset) GRID * (large_array_offset) slab_xx
-                                                     + (large_array_offset) slab_yy);
-                    for(int zz = 0; zz < 2; zz++)
-                      {
-                        const int slab_zz = sz + zz;
-                        part[out_idx].partindex = (i << 3) + (xx << 2) + (yy << 1) + zz;
-                        part[out_idx].globalindex = g_xy + (large_array_offset) slab_zz;
-                        out_idx++;
-                        const int64_t b = bxy_off + (bz0 + zz);
-                        if(nt > 1)
-                          {
+      for(int blk = 0; blk < nblk; blk++)
+        {
+          const int lo = (int)((long long) NumPart * blk / nblk);
+          const int hi = (int)((long long) NumPart * (blk + 1) / nblk);
+          long out_idx = 8L * blk_off[(size_t)blk];
+          for(int i = lo; i < hi; i++)
+            {
+              if(skip_type0 && P[i].Type == 0) {continue;}
+              const double px = P[i].Pos[0], py = P[i].Pos[1], pz = P[i].Pos[2];
+              if(px < c0 || px >= u0 || py < c1 || py >= u1 || pz < c2 || pz >= u2) {continue;}
+              const int sx = (int) (to_slab_fac * (px - c0));
+              const int sy = (int) (to_slab_fac * (py - c1));
+              const int sz = (int) (to_slab_fac * (pz - c2));
+              const int64_t bx0 = (int64_t)(sx - ix_min);
+              const int64_t by0 = (int64_t)(sy - iy_min);
+              const int64_t bz0 = (int64_t)(sz - iz_min);
+              for(int xx = 0; xx < 2; xx++)
+                {
+                  const int slab_xx = sx + xx;
+                  const int64_t bx_off = (bx0 + xx) * yz_stride;
+                  for(int yy = 0; yy < 2; yy++)
+                    {
+                      const int slab_yy = sy + yy;
+                      const int64_t bxy_off = bx_off + (by0 + yy) * dz_box;
+                      const large_array_offset g_xy = ((large_array_offset) GRID2)
+                                                    * ((large_array_offset) GRID * (large_array_offset) slab_xx
+                                                       + (large_array_offset) slab_yy);
+                      for(int zz = 0; zz < 2; zz++)
+                        {
+                          const int slab_zz = sz + zz;
+                          part[out_idx].partindex = (i << 3) + (xx << 2) + (yy << 1) + zz;
+                          part[out_idx].globalindex = g_xy + (large_array_offset) slab_zz;
+                          out_idx++;
+                          const int64_t b = bxy_off + (bz0 + zz);
+                          if(use_atomics)
+                            {
 #ifdef _OPENMP
 #pragma omp atomic write
 #endif
-                            mark[b] = 1;
-                          }
-                        else {mark[b] = 1;}
-                      }
-                  }
-              }
-          }
-      }
+                              mark[b] = 1;
+                            }
+                          else {mark[b] = 1;}
+                        }
+                    }
+                }
+            }
+        }
 
       /* Prefix sum over bbox_vol in lexicographic (x, y, z) order == sorted globalindex order. */
       const int box_threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) bbox_vol);
-      int bthreads = 1;
+      int bblk = 1;
 #ifdef _OPENMP
-      if(box_threaded) {bthreads = omp_get_max_threads();}
+      if(box_threaded) {bblk = omp_get_max_threads();}
 #endif
-      if(bthreads < 1) {bthreads = 1;}
-      std::vector<long> box_off((size_t)bthreads + 1, 0);
-      int bthreads_used = 1;
+      if(bblk < 1) {bblk = 1;}
+      std::vector<long> box_off((size_t)bblk + 1, 0);
 #ifdef _OPENMP
-#pragma omp parallel num_threads(bthreads) if(box_threaded)
+#pragma omp parallel for schedule(static, 1) num_threads(bblk) if(box_threaded && bblk > 1)
 #endif
-      {
-        int tid = 0, nt = 1;
-#ifdef _OPENMP
-        tid = omp_get_thread_num(); nt = omp_get_num_threads();
-#endif
-        const int64_t lo = bbox_vol * tid / nt, hi = bbox_vol * (tid + 1) / nt;
-        long c = 0;
-        for(int64_t b = lo; b < hi; b++) {c += (long)mark[b];}
-        box_off[(size_t)tid + 1] = c;
-#ifdef _OPENMP
-#pragma omp barrier
-#pragma omp single
-#endif
+      for(int blk = 0; blk < bblk; blk++)
         {
-          for(int q = 1; q <= nt; q++) {box_off[(size_t)q] += box_off[(size_t)q - 1];}
-          bthreads_used = nt;
+          const int64_t lo = bbox_vol * blk / bblk, hi = bbox_vol * (blk + 1) / bblk;
+          long c = 0;
+          for(int64_t b = lo; b < hi; b++) {c += (long)mark[b];}
+          box_off[(size_t)blk + 1] = c;
         }
-      }
-      const long num_field_points = box_off[(size_t)bthreads_used];
+      for(int q = 1; q <= bblk; q++) {box_off[(size_t)q] += box_off[(size_t)q - 1];}
+      const long num_field_points = box_off[(size_t)bblk];
       *num_field_points_out = num_field_points;
 
       large_array_offset *lf_gidx = (large_array_offset *) mymalloc("localfield_globalindex",
@@ -454,30 +431,27 @@ static void pm_nonperiodic_build_and_link_cells(int grnr, int skip_type0, double
       int *lf_recv   = (int *) mymalloc("localfield_recv", NTask * sizeof(int));
 
 #ifdef _OPENMP
-#pragma omp parallel num_threads(bthreads_used) if(box_threaded && bthreads_used > 1)
+#pragma omp parallel for schedule(static, 1) num_threads(bblk) if(box_threaded && bblk > 1)
 #endif
-      {
-        int tid = 0, nt = 1;
-#ifdef _OPENMP
-        tid = omp_get_thread_num(); nt = omp_get_num_threads();
-#endif
-        const int64_t lo = bbox_vol * tid / nt, hi = bbox_vol * (tid + 1) / nt;
-        long k = box_off[(size_t)tid];
-        for(int64_t b = lo; b < hi; b++)
-          {
-            if(!mark[b]) {continue;}
-            cell_id[b] = (int) k;
-            const int64_t sx_rel = b / yz_stride;
-            const int64_t rem    = b - sx_rel * yz_stride;
-            const int64_t sy_rel = rem / dz_box;
-            const int64_t sz_rel = rem - sy_rel * dz_box;
-            const large_array_offset gx = (large_array_offset)(ix_min + (int)sx_rel);
-            const large_array_offset gy = (large_array_offset)(iy_min + (int)sy_rel);
-            const large_array_offset gz = (large_array_offset)(iz_min + (int)sz_rel);
-            lf_gidx[k] = ((large_array_offset) GRID2) * ((large_array_offset) GRID * gx + gy) + gz;
-            k++;
-          }
-      }
+      for(int blk = 0; blk < bblk; blk++)
+        {
+          const int64_t lo = bbox_vol * blk / bblk, hi = bbox_vol * (blk + 1) / bblk;
+          long k = box_off[(size_t)blk];
+          for(int64_t b = lo; b < hi; b++)
+            {
+              if(!mark[b]) {continue;}
+              cell_id[b] = (int) k;
+              const int64_t sx_rel = b / yz_stride;
+              const int64_t rem    = b - sx_rel * yz_stride;
+              const int64_t sy_rel = rem / dz_box;
+              const int64_t sz_rel = rem - sy_rel * dz_box;
+              const large_array_offset gx = (large_array_offset)(ix_min + (int)sx_rel);
+              const large_array_offset gy = (large_array_offset)(iy_min + (int)sy_rel);
+              const large_array_offset gz = (large_array_offset)(iz_min + (int)sz_rel);
+              lf_gidx[k] = ((large_array_offset) GRID2) * ((large_array_offset) GRID * gx + gy) + gz;
+              k++;
+            }
+        }
 
       for(int t = 0; t < NTask; t++) {lf_first[t] = 0; lf_count[t] = 0;}
       for(long f = 0; f < num_field_points; f++)
@@ -486,7 +460,12 @@ static void pm_nonperiodic_build_and_link_cells(int grnr, int skip_type0, double
           if(lf_count[task] == 0) {lf_first[task] = (int) f;}
           lf_count[task]++;
         }
-      lf_offset[0] = 0; for(int t = 1; t < NTask; t++) {lf_offset[t] = lf_offset[t - 1] + lf_count[t - 1];}
+      uint64_t off_acc = 0;
+      for(int t = 0; t < NTask; t++)
+        {
+          lf_offset[t] = (off_acc <= (uint64_t) INT_MAX) ? (int) off_acc : INT_MAX;
+          off_acc += (uint64_t) lf_count[t];
+        }
 
       /* Write part[].localindex directly from cell_id[] in parallel. */
       const int link_threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) npart_grid);
@@ -528,42 +507,39 @@ static void pm_nonperiodic_build_and_link_cells(int grnr, int skip_type0, double
       return;
     }
 
-  /* Fallback: parallel build of part[] + part_sortindex[], then mysort_pmnonperiodic + link. */
+  /* Fallback: fixed-block parallel build of part[] + part_sortindex[], then mysort_pmnonperiodic + link. */
   if(npart_grid > 0)
     {
 #ifdef _OPENMP
-#pragma omp parallel num_threads(nthreads_used) if(threaded && nthreads_used > 1)
+#pragma omp parallel for schedule(static, 1) num_threads(nblk) if(threaded && nblk > 1)
 #endif
-      {
-        int tid = 0, nt = 1;
-#ifdef _OPENMP
-        tid = omp_get_thread_num(); nt = omp_get_num_threads();
-#endif
-        const int lo = (int)((long long) NumPart * tid / nt);
-        const int hi = (int)((long long) NumPart * (tid + 1) / nt);
-        long out_idx = 8L * blk_off[(size_t)tid];
-        for(int i = lo; i < hi; i++)
-          {
-            if(skip_type0 && P[i].Type == 0) {continue;}
-            const double px = P[i].Pos[0], py = P[i].Pos[1], pz = P[i].Pos[2];
-            if(px < c0 || px >= u0 || py < c1 || py >= u1 || pz < c2 || pz >= u2) {continue;}
-            const int sx = (int) (to_slab_fac * (px - c0));
-            const int sy = (int) (to_slab_fac * (py - c1));
-            const int sz = (int) (to_slab_fac * (pz - c2));
-            for(int xx = 0; xx < 2; xx++)
-              for(int yy = 0; yy < 2; yy++)
-                for(int zz = 0; zz < 2; zz++)
-                  {
-                    const large_array_offset slab_xx = (large_array_offset)(sx + xx);
-                    const large_array_offset slab_yy = (large_array_offset)(sy + yy);
-                    const large_array_offset slab_zz = (large_array_offset)(sz + zz);
-                    part[out_idx].partindex = (i << 3) + (xx << 2) + (yy << 1) + zz;
-                    part[out_idx].globalindex = ((large_array_offset) GRID2) * ((large_array_offset) GRID * slab_xx + slab_yy) + slab_zz;
-                    part_sortindex[out_idx] = (int) out_idx;
-                    out_idx++;
-                  }
-          }
-      }
+      for(int blk = 0; blk < nblk; blk++)
+        {
+          const int lo = (int)((long long) NumPart * blk / nblk);
+          const int hi = (int)((long long) NumPart * (blk + 1) / nblk);
+          long out_idx = 8L * blk_off[(size_t)blk];
+          for(int i = lo; i < hi; i++)
+            {
+              if(skip_type0 && P[i].Type == 0) {continue;}
+              const double px = P[i].Pos[0], py = P[i].Pos[1], pz = P[i].Pos[2];
+              if(px < c0 || px >= u0 || py < c1 || py >= u1 || pz < c2 || pz >= u2) {continue;}
+              const int sx = (int) (to_slab_fac * (px - c0));
+              const int sy = (int) (to_slab_fac * (py - c1));
+              const int sz = (int) (to_slab_fac * (pz - c2));
+              for(int xx = 0; xx < 2; xx++)
+                for(int yy = 0; yy < 2; yy++)
+                  for(int zz = 0; zz < 2; zz++)
+                    {
+                      const large_array_offset slab_xx = (large_array_offset)(sx + xx);
+                      const large_array_offset slab_yy = (large_array_offset)(sy + yy);
+                      const large_array_offset slab_zz = (large_array_offset)(sz + zz);
+                      part[out_idx].partindex = (i << 3) + (xx << 2) + (yy << 1) + zz;
+                      part[out_idx].globalindex = ((large_array_offset) GRID2) * ((large_array_offset) GRID * slab_xx + slab_yy) + slab_zz;
+                      part_sortindex[out_idx] = (int) out_idx;
+                      out_idx++;
+                    }
+            }
+        }
     }
 
   mysort_pmnonperiodic(part_sortindex, num_on_grid, sizeof(int), pm_nonperiodic_compare_sortindex);
@@ -578,7 +554,14 @@ static void pm_nonperiodic_build_and_link_cells(int grnr, int skip_type0, double
   int *lf_recv   = (int *) mymalloc("localfield_recv", NTask * sizeof(int));
 
   num_field_points = pm_nonperiodic_link_field_points(num_on_grid, lf_gidx, lf_first, lf_count);
-  lf_offset[0] = 0; for(int t = 1; t < NTask; t++) {lf_offset[t] = lf_offset[t - 1] + lf_count[t - 1];}
+  {
+    uint64_t off_acc = 0;
+    for(int t = 0; t < NTask; t++)
+      {
+        lf_offset[t] = (off_acc <= (uint64_t) INT_MAX) ? (int) off_acc : INT_MAX;
+        off_acc += (uint64_t) lf_count[t];
+      }
+  }
 
   *num_field_points_out       = num_field_points;
   *localfield_globalindex_out = lf_gidx;
@@ -707,6 +690,29 @@ static void pm_nonperiodic_p2p_plan_init(struct pm_nonperiodic_p2p_plan *pl,
   pl->active = 1;
 }
 
+/*! Overflow-safe chunked pairwise MPI_Sendrecv for the hypercube fallback path (never narrows count*elem_size to int). */
+static void pm_nonperiodic_sendrecv_chunked(const void *sendbuf, int sendcount,
+                                            void *recvbuf, int recvcount,
+                                            size_t elem_size, int peer, int tag)
+{
+  const uint64_t max_chunk = GIZMO_ALLTOALLV_P2P_CHUNK_BYTES;
+  uint64_t srem = (sendcount > 0) ? ((uint64_t) sendcount * (uint64_t) elem_size) : 0ULL;
+  uint64_t rrem = (recvcount > 0) ? ((uint64_t) recvcount * (uint64_t) elem_size) : 0ULL;
+  const char *sp = (const char *) sendbuf;
+  char *rp = (char *) recvbuf;
+  MPI_Status status;
+  while(srem > 0ULL || rrem > 0ULL)
+    {
+      const int schunk = (srem > max_chunk) ? (int) max_chunk : (int) srem;
+      const int rchunk = (rrem > max_chunk) ? (int) max_chunk : (int) rrem;
+      MPI_Sendrecv((void *) sp, schunk, MPI_BYTE, peer, tag,
+                   (void *) rp, rchunk, MPI_BYTE, peer, tag,
+                   MPI_COMM_WORLD, &status);
+      sp += (size_t) schunk; srem -= (uint64_t) schunk;
+      rp += (size_t) rchunk; rrem -= (uint64_t) rchunk;
+    }
+}
+
 /*! Exchange local CIC densities and accumulate into `d_rhogrid` in exact `ThisTask ^ level` XOR order. */
 static void pm_nonperiodic_scatter_density(const struct pm_nonperiodic_p2p_plan *pl,
                                            d_fftw_real *dst_grid,
@@ -734,7 +740,6 @@ static void pm_nonperiodic_scatter_density(const struct pm_nonperiodic_p2p_plan 
       return;
     }
 
-  MPI_Status status;
   for(int level = 0; level < (1 << PTask); level++)
     {
       const int recvTask = ThisTask ^ level;
@@ -744,21 +749,19 @@ static void pm_nonperiodic_scatter_density(const struct pm_nonperiodic_p2p_plan 
           large_array_offset *import_globalindex;
           if(level > 0)
             {
-              import_d_data = (d_fftw_real *) mymalloc("import_d_data", localfield_recv[recvTask] * sizeof(d_fftw_real));
+              import_d_data = (d_fftw_real *) mymalloc("import_d_data", (size_t) localfield_recv[recvTask] * sizeof(d_fftw_real));
               import_globalindex = (large_array_offset *) mymalloc("import_globalindex",
-                                   localfield_recv[recvTask] * sizeof(large_array_offset));
+                                   (size_t) localfield_recv[recvTask] * sizeof(large_array_offset));
               if(localfield_count[recvTask] > 0 || localfield_recv[recvTask] > 0)
                 {
-                  MPI_Sendrecv((void *)(localfield_d_data + localfield_offset[recvTask]),
-                               localfield_count[recvTask] * sizeof(d_fftw_real), MPI_BYTE,
-                               recvTask, TAG_NONPERIOD_A, import_d_data,
-                               localfield_recv[recvTask] * sizeof(d_fftw_real), MPI_BYTE,
-                               recvTask, TAG_NONPERIOD_A, MPI_COMM_WORLD, &status);
-                  MPI_Sendrecv((void *)(localfield_globalindex + localfield_offset[recvTask]),
-                               localfield_count[recvTask] * sizeof(large_array_offset), MPI_BYTE,
-                               recvTask, TAG_NONPERIOD_B, import_globalindex,
-                               localfield_recv[recvTask] * sizeof(large_array_offset), MPI_BYTE,
-                               recvTask, TAG_NONPERIOD_B, MPI_COMM_WORLD, &status);
+                  pm_nonperiodic_sendrecv_chunked(localfield_d_data + localfield_offset[recvTask],
+                                                  localfield_count[recvTask], import_d_data,
+                                                  localfield_recv[recvTask], sizeof(d_fftw_real),
+                                                  recvTask, TAG_NONPERIOD_A);
+                  pm_nonperiodic_sendrecv_chunked(localfield_globalindex + localfield_offset[recvTask],
+                                                  localfield_count[recvTask], import_globalindex,
+                                                  localfield_recv[recvTask], sizeof(large_array_offset),
+                                                  recvTask, TAG_NONPERIOD_B);
                 }
             }
           else
@@ -801,7 +804,6 @@ static void pm_nonperiodic_gather_field(const struct pm_nonperiodic_p2p_plan *pl
       return;
     }
 
-  MPI_Status status;
   for(int level = 0; level < (1 << PTask); level++)
     {
       const int recvTask = ThisTask ^ level;
@@ -811,16 +813,15 @@ static void pm_nonperiodic_gather_field(const struct pm_nonperiodic_p2p_plan *pl
           large_array_offset *import_globalindex;
           if(level > 0)
             {
-              import_data = (fftw_real *) mymalloc("import_data", localfield_recv[recvTask] * sizeof(fftw_real));
+              import_data = (fftw_real *) mymalloc("import_data", (size_t) localfield_recv[recvTask] * sizeof(fftw_real));
               import_globalindex = (large_array_offset *) mymalloc("import_globalindex",
-                                   localfield_recv[recvTask] * sizeof(large_array_offset));
+                                   (size_t) localfield_recv[recvTask] * sizeof(large_array_offset));
               if(localfield_count[recvTask] > 0 || localfield_recv[recvTask] > 0)
                 {
-                  MPI_Sendrecv((void *)(localfield_globalindex + localfield_offset[recvTask]),
-                               localfield_count[recvTask] * sizeof(large_array_offset), MPI_BYTE,
-                               recvTask, TAG_NONPERIOD_C, import_globalindex,
-                               localfield_recv[recvTask] * sizeof(large_array_offset), MPI_BYTE,
-                               recvTask, TAG_NONPERIOD_C, MPI_COMM_WORLD, &status);
+                  pm_nonperiodic_sendrecv_chunked(localfield_globalindex + localfield_offset[recvTask],
+                                                  localfield_count[recvTask], import_globalindex,
+                                                  localfield_recv[recvTask], sizeof(large_array_offset),
+                                                  recvTask, TAG_NONPERIOD_C);
                 }
             }
           else
@@ -831,10 +832,13 @@ static void pm_nonperiodic_gather_field(const struct pm_nonperiodic_p2p_plan *pl
           pm_nonperiodic_gather_from_slab(import_data, src_grid, import_globalindex, localfield_recv[recvTask]);
           if(level > 0)
             {
-              MPI_Sendrecv(import_data, localfield_recv[recvTask] * sizeof(fftw_real), MPI_BYTE,
-                           recvTask, TAG_NONPERIOD_A, localfield_data + localfield_offset[recvTask],
-                           localfield_count[recvTask] * sizeof(fftw_real), MPI_BYTE,
-                           recvTask, TAG_NONPERIOD_A, MPI_COMM_WORLD, &status);
+              if(localfield_count[recvTask] > 0 || localfield_recv[recvTask] > 0)
+                {
+                  pm_nonperiodic_sendrecv_chunked(import_data, localfield_recv[recvTask],
+                                                  localfield_data + localfield_offset[recvTask],
+                                                  localfield_count[recvTask], sizeof(fftw_real),
+                                                  recvTask, TAG_NONPERIOD_A);
+                }
               myfree(import_globalindex);
               myfree(import_data);
             }
@@ -1036,9 +1040,22 @@ static void pm_nonperiodic_cic_bin(int grnr, double to_slab_fac, d_fftw_real *fi
     }
 }
 
-/*! CIC interpolation of `field` at particle `i = part[k].partindex >> 3` using its 8 corners `part[k..k+7]`. */
-static inline double pm_nonperiodic_cic_readout_entry(long k, int i, int grnr, double to_slab_fac,
-                                                      const fftw_real *field)
+static constexpr size_t PM_NONPERIODIC_FUSED_READOUT_CAP_BYTES = 64ULL * 1024ULL * 1024ULL;
+
+/*! Bounded allocation for an interleaved `ncomp`-component CIC readout buffer (rank-local; returns NULL above cap). */
+static inline fftw_real *pm_nonperiodic_alloc_fused_readout(long num_field_points, int ncomp)
+{
+  if(num_field_points <= 0 || ncomp <= 0) {return NULL;}
+  const size_t max_pts = PM_NONPERIODIC_FUSED_READOUT_CAP_BYTES / ((size_t) ncomp * sizeof(fftw_real));
+  if((size_t) num_field_points > max_pts) {return NULL;}
+  return (fftw_real *) malloc((size_t) num_field_points * (size_t) ncomp * sizeof(fftw_real));
+}
+
+/*! Shared CIC interpolation for `NCOMP` interleaved components at particle `i = part[k].partindex >> 3`,
+ *  preserving exact baseline corner and floating-point multiplication order `((val*(1-dx))*(1-dy))*(1-dz)`. */
+template <int NCOMP>
+static inline void pm_nonperiodic_cic_readout_interleaved(long k, int i, int grnr, double to_slab_fac,
+                                                          const fftw_real *field, double out[NCOMP])
 {
   const long slab_x = (long) (to_slab_fac * (P[i].Pos[0] - All.Corner[grnr][0]));
   const long slab_y = (long) (to_slab_fac * (P[i].Pos[1] - All.Corner[grnr][1]));
@@ -1046,14 +1063,34 @@ static inline double pm_nonperiodic_cic_readout_entry(long k, int i, int grnr, d
   const double dx = to_slab_fac * (P[i].Pos[0] - All.Corner[grnr][0]) - slab_x;
   const double dy = to_slab_fac * (P[i].Pos[1] - All.Corner[grnr][1]) - slab_y;
   const double dz = to_slab_fac * (P[i].Pos[2] - All.Corner[grnr][2]) - slab_z;
-  return +field[part[k + 0].localindex] * (1.0 - dx) * (1.0 - dy) * (1.0 - dz)
-         + field[part[k + 1].localindex] * (1.0 - dx) * (1.0 - dy) * dz
-         + field[part[k + 2].localindex] * (1.0 - dx) * dy * (1.0 - dz)
-         + field[part[k + 3].localindex] * (1.0 - dx) * dy * dz
-         + field[part[k + 4].localindex] * (dx) * (1.0 - dy) * (1.0 - dz)
-         + field[part[k + 5].localindex] * (dx) * (1.0 - dy) * dz
-         + field[part[k + 6].localindex] * (dx) * dy * (1.0 - dz)
-         + field[part[k + 7].localindex] * (dx) * dy * dz;
+  const fftw_real *c0 = field + (size_t) part[k + 0].localindex * (size_t) NCOMP;
+  const fftw_real *c1 = field + (size_t) part[k + 1].localindex * (size_t) NCOMP;
+  const fftw_real *c2 = field + (size_t) part[k + 2].localindex * (size_t) NCOMP;
+  const fftw_real *c3 = field + (size_t) part[k + 3].localindex * (size_t) NCOMP;
+  const fftw_real *c4 = field + (size_t) part[k + 4].localindex * (size_t) NCOMP;
+  const fftw_real *c5 = field + (size_t) part[k + 5].localindex * (size_t) NCOMP;
+  const fftw_real *c6 = field + (size_t) part[k + 6].localindex * (size_t) NCOMP;
+  const fftw_real *c7 = field + (size_t) part[k + 7].localindex * (size_t) NCOMP;
+  for(int d = 0; d < NCOMP; d++)
+    {
+      out[d] = +c0[d] * (1.0 - dx) * (1.0 - dy) * (1.0 - dz)
+               + c1[d] * (1.0 - dx) * (1.0 - dy) * dz
+               + c2[d] * (1.0 - dx) * dy * (1.0 - dz)
+               + c3[d] * (1.0 - dx) * dy * dz
+               + c4[d] * (dx) * (1.0 - dy) * (1.0 - dz)
+               + c5[d] * (dx) * (1.0 - dy) * dz
+               + c6[d] * (dx) * dy * (1.0 - dz)
+               + c7[d] * (dx) * dy * dz;
+    }
+}
+
+/*! CIC interpolation of `field` at particle `i = part[k].partindex >> 3` using its 8 corners `part[k..k+7]`. */
+static inline double pm_nonperiodic_cic_readout_entry(long k, int i, int grnr, double to_slab_fac,
+                                                      const fftw_real *field)
+{
+  double v[1];
+  pm_nonperiodic_cic_readout_interleaved<1>(k, i, grnr, to_slab_fac, field, v);
+  return v[0];
 }
 
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
@@ -1080,8 +1117,7 @@ static void pm_nonperiodic_eval_tidal_diff_from_potential(int grnr, int phase, d
   const double diag_prefac = -2.0 * grid_inv_size * fac;
   const double offdiag_prefac = -0.5 * fac * grid_inv_size;
 
-  fftw_real *fused_tid = (num_field_points > 0)
-    ? (fftw_real *) malloc((size_t) num_field_points * 6 * sizeof(fftw_real)) : NULL;
+  fftw_real *fused_tid = pm_nonperiodic_alloc_fused_readout(num_field_points, 6);
 
   for(int di = 0; di < 6; di++)
     {
@@ -1153,32 +1189,8 @@ static void pm_nonperiodic_eval_tidal_diff_from_potential(int grnr, int phase, d
 #ifdef PM_PLACEHIGHRESREGION
           if(grnr == 1 && !pmforce_is_particle_high_res(P[i].Type, P[i].Pos)) {continue;}
 #endif
-          const long slab_x = (long) (to_slab_fac * (P[i].Pos[0] - All.Corner[grnr][0]));
-          const long slab_y = (long) (to_slab_fac * (P[i].Pos[1] - All.Corner[grnr][1]));
-          const long slab_z = (long) (to_slab_fac * (P[i].Pos[2] - All.Corner[grnr][2]));
-          const double dx = to_slab_fac * (P[i].Pos[0] - All.Corner[grnr][0]) - slab_x;
-          const double dy = to_slab_fac * (P[i].Pos[1] - All.Corner[grnr][1]) - slab_y;
-          const double dz = to_slab_fac * (P[i].Pos[2] - All.Corner[grnr][2]) - slab_z;
-          const fftw_real *c0 = fused_tid + (size_t) part[k + 0].localindex * 6;
-          const fftw_real *c1 = fused_tid + (size_t) part[k + 1].localindex * 6;
-          const fftw_real *c2 = fused_tid + (size_t) part[k + 2].localindex * 6;
-          const fftw_real *c3 = fused_tid + (size_t) part[k + 3].localindex * 6;
-          const fftw_real *c4 = fused_tid + (size_t) part[k + 4].localindex * 6;
-          const fftw_real *c5 = fused_tid + (size_t) part[k + 5].localindex * 6;
-          const fftw_real *c6 = fused_tid + (size_t) part[k + 6].localindex * 6;
-          const fftw_real *c7 = fused_tid + (size_t) part[k + 7].localindex * 6;
           double tval[6];
-          for(int d = 0; d < 6; d++)
-            {
-              tval[d] = +c0[d] * (1.0 - dx) * (1.0 - dy) * (1.0 - dz)
-                        + c1[d] * (1.0 - dx) * (1.0 - dy) * dz
-                        + c2[d] * (1.0 - dx) * dy * (1.0 - dz)
-                        + c3[d] * (1.0 - dx) * dy * dz
-                        + c4[d] * (dx) * (1.0 - dy) * (1.0 - dz)
-                        + c5[d] * (dx) * (1.0 - dy) * dz
-                        + c6[d] * (dx) * dy * (1.0 - dz)
-                        + c7[d] * (dx) * dy * dz;
-            }
+          pm_nonperiodic_cic_readout_interleaved<6>(k, i, grnr, to_slab_fac, fused_tid, tval);
           P[i].tidal_tensorpsPM[0][0] += tval[0];
           P[i].tidal_tensorpsPM[0][1] += tval[1];
           P[i].tidal_tensorpsPM[0][2] += tval[2];
@@ -2002,8 +2014,7 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
 	    const double diag_prefac = -2.0 * grid_inv_size * fac;
 	    const double offdiag_prefac = -0.5 * fac * grid_inv_size;
 
-	    fftw_real *fused9 = (num_field_points > 0)
-	      ? (fftw_real *) malloc((size_t) num_field_points * 9 * sizeof(fftw_real)) : NULL;
+	    fftw_real *fused9 = pm_nonperiodic_alloc_fused_readout(num_field_points, 9);
 
 	    auto store_or_readout = [&](int slot, int is_tidal, int comp) {
 	      if(fused9)
@@ -2103,32 +2114,8 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
 #ifdef PM_PLACEHIGHRESREGION
 	            if(grnr == 1 && !pmforce_is_particle_high_res(P[pid].Type, P[pid].Pos)) {continue;}
 #endif
-	            const long slab_x = (long) (to_slab_fac * (P[pid].Pos[0] - All.Corner[grnr][0]));
-	            const long slab_y = (long) (to_slab_fac * (P[pid].Pos[1] - All.Corner[grnr][1]));
-	            const long slab_z = (long) (to_slab_fac * (P[pid].Pos[2] - All.Corner[grnr][2]));
-	            const double dx = to_slab_fac * (P[pid].Pos[0] - All.Corner[grnr][0]) - slab_x;
-	            const double dy = to_slab_fac * (P[pid].Pos[1] - All.Corner[grnr][1]) - slab_y;
-	            const double dz = to_slab_fac * (P[pid].Pos[2] - All.Corner[grnr][2]) - slab_z;
-	            const fftw_real *c0 = fused9 + (size_t) part[k + 0].localindex * 9;
-	            const fftw_real *c1 = fused9 + (size_t) part[k + 1].localindex * 9;
-	            const fftw_real *c2 = fused9 + (size_t) part[k + 2].localindex * 9;
-	            const fftw_real *c3 = fused9 + (size_t) part[k + 3].localindex * 9;
-	            const fftw_real *c4 = fused9 + (size_t) part[k + 4].localindex * 9;
-	            const fftw_real *c5 = fused9 + (size_t) part[k + 5].localindex * 9;
-	            const fftw_real *c6 = fused9 + (size_t) part[k + 6].localindex * 9;
-	            const fftw_real *c7 = fused9 + (size_t) part[k + 7].localindex * 9;
 	            double v[9];
-	            for(int d = 0; d < 9; d++)
-	              {
-	                v[d] = +c0[d] * (1.0 - dx) * (1.0 - dy) * (1.0 - dz)
-	                       + c1[d] * (1.0 - dx) * (1.0 - dy) * dz
-	                       + c2[d] * (1.0 - dx) * dy * (1.0 - dz)
-	                       + c3[d] * (1.0 - dx) * dy * dz
-	                       + c4[d] * (dx) * (1.0 - dy) * (1.0 - dz)
-	                       + c5[d] * (dx) * (1.0 - dy) * dz
-	                       + c6[d] * (dx) * dy * (1.0 - dz)
-	                       + c7[d] * (dx) * dy * dz;
-	              }
+	            pm_nonperiodic_cic_readout_interleaved<9>(k, pid, grnr, to_slab_fac, fused9, v);
 	            P[pid].GravPM[0] += v[0];
 	            P[pid].GravPM[1] += v[1];
 	            P[pid].GravPM[2] += v[2];
@@ -2147,8 +2134,7 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
 	else
 #endif
 	  {
-	    fftw_real *fused3 = (num_field_points > 0)
-	      ? (fftw_real *) malloc((size_t) num_field_points * 3 * sizeof(fftw_real)) : NULL;
+	    fftw_real *fused3 = pm_nonperiodic_alloc_fused_readout(num_field_points, 3);
 
 	    for(int dim = 2; dim >= 0; dim--)	/* Calculate each component of the force. */
 	      {
@@ -2213,31 +2199,9 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
 #ifdef PM_PLACEHIGHRESREGION
 	            if(grnr == 1 && !pmforce_is_particle_high_res(P[pid].Type, P[pid].Pos)) {continue;}
 #endif
-	            const long slab_x = (long) (to_slab_fac * (P[pid].Pos[0] - All.Corner[grnr][0]));
-	            const long slab_y = (long) (to_slab_fac * (P[pid].Pos[1] - All.Corner[grnr][1]));
-	            const long slab_z = (long) (to_slab_fac * (P[pid].Pos[2] - All.Corner[grnr][2]));
-	            const double dx = to_slab_fac * (P[pid].Pos[0] - All.Corner[grnr][0]) - slab_x;
-	            const double dy = to_slab_fac * (P[pid].Pos[1] - All.Corner[grnr][1]) - slab_y;
-	            const double dz = to_slab_fac * (P[pid].Pos[2] - All.Corner[grnr][2]) - slab_z;
-	            const fftw_real *c0 = fused3 + (size_t) part[k + 0].localindex * 3;
-	            const fftw_real *c1 = fused3 + (size_t) part[k + 1].localindex * 3;
-	            const fftw_real *c2 = fused3 + (size_t) part[k + 2].localindex * 3;
-	            const fftw_real *c3 = fused3 + (size_t) part[k + 3].localindex * 3;
-	            const fftw_real *c4 = fused3 + (size_t) part[k + 4].localindex * 3;
-	            const fftw_real *c5 = fused3 + (size_t) part[k + 5].localindex * 3;
-	            const fftw_real *c6 = fused3 + (size_t) part[k + 6].localindex * 3;
-	            const fftw_real *c7 = fused3 + (size_t) part[k + 7].localindex * 3;
-	            for(int d = 0; d < 3; d++)
-	              {
-	                P[pid].GravPM[d] += +c0[d] * (1.0 - dx) * (1.0 - dy) * (1.0 - dz)
-	                                    + c1[d] * (1.0 - dx) * (1.0 - dy) * dz
-	                                    + c2[d] * (1.0 - dx) * dy * (1.0 - dz)
-	                                    + c3[d] * (1.0 - dx) * dy * dz
-	                                    + c4[d] * (dx) * (1.0 - dy) * (1.0 - dz)
-	                                    + c5[d] * (dx) * (1.0 - dy) * dz
-	                                    + c6[d] * (dx) * dy * (1.0 - dz)
-	                                    + c7[d] * (dx) * dy * dz;
-	              }
+	            double v[3];
+	            pm_nonperiodic_cic_readout_interleaved<3>(k, pid, grnr, to_slab_fac, fused3, v);
+	            for(int d = 0; d < 3; d++) {P[pid].GravPM[d] += v[d];}
 	          }
 	        free(fused3);
 	      }
@@ -2492,20 +2456,20 @@ requests =  (MPI_Request *)  mymalloc("requests", 2 * NTask * sizeof(MPI_Request
 	for(z = 0; z < GRID2; z++)
 	  {
 	    scratch[GRID2 *  (first_slab_of_task[task] * nslab_x   +
-			      x *  slabs_per_task[task] + (y - first_slab_of_task[task])) + z] = 
+			      x *  slabs_per_task[task] + (y - first_slab_of_task[task])) + z] =
 	      field[GRID2 * (GRID * x + y) + z];
 	  }
-  
+
 
   for(task = 0; task < NTask; task++)
     {
       MPI_Isend(scratch + GRID2 * first_slab_of_task[task] * nslab_x,
-		GRID2 * nslab_x * slabs_per_task[task] * sizeof(fftw_real), 
+		GRID2 * nslab_x * slabs_per_task[task] * sizeof(fftw_real),
 		MPI_BYTE, task, TAG_KEY, MPI_COMM_WORLD,
 		&requests[nrequests++]);
 
       MPI_Irecv(field + GRID2 * first_slab_of_task[task] * nslab_x,
-		GRID2 * nslab_x * slabs_per_task[task] * sizeof(fftw_real), 
+		GRID2 * nslab_x * slabs_per_task[task] * sizeof(fftw_real),
 		MPI_BYTE, task, TAG_KEY, MPI_COMM_WORLD,
 		&requests[nrequests++]);
     }
@@ -2523,7 +2487,7 @@ requests =  (MPI_Request *)  mymalloc("requests", 2 * NTask * sizeof(MPI_Request
 	  field[GRID2 * (GRID * x + y) + z] =
 	    scratch[GRID2 * (x + y * nslab_x) + z];
 	}
-  
+
   myfree(requests);
 }
 */
