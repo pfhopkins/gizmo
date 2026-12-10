@@ -93,6 +93,19 @@ const char *gizmo_controlled_stop_local_reason(void) { return (ControlledStop_Lo
  * gizmo_kokkos_finalize() + MPI_Finalize() shutdown. */
 int gizmo_poll_controlled_stop(void) { gizmo_collect_controlled_stop(); return gizmo_controlled_stop_code(); }
 
+/* Collective clean exit: release any kept GPU/AMG resources and finalize Kokkos
+ * BEFORE MPI_Finalize(), matching main()'s shutdown order. */
+[[noreturn]] void gizmo_clean_exit(int status)
+{
+    mg_free_kept_amg_hierarchy(0);
+    gizmo_kokkos_finalize();  /* must precede MPI_Finalize */
+    int mpi_init = 0, mpi_fin = 0;
+    MPI_Initialized(&mpi_init);
+    MPI_Finalized(&mpi_fin);
+    if(mpi_init && !mpi_fin) { MPI_Finalize(); }
+    exit(status);
+}
+
 /* Graceful drain at an existing collective phase
  * boundary (no MPI_Abort). Call ONLY on the unconditional all-rank path -- in place of, or
  * immediately after, an existing MPI_Barrier / collective -- so every rank
@@ -115,9 +128,7 @@ void gizmo_exit_bad_stop_if_requested(const char *poll_site)
                r ? r : "(reason set on other rank only)");
         fflush(stdout);
     }
-    gizmo_kokkos_finalize();  /* must precede MPI_Finalize */
-    MPI_Finalize();
-    exit(1);                  /* small fixed nonzero; full code/reason printed above */
+    gizmo_clean_exit(1);      /* small fixed nonzero; full code/reason printed above */
 }
 
 /* The reviewed last-resort termination (formerly gizmo_emergency_hold_reviewed,

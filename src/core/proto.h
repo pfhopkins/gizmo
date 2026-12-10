@@ -1504,6 +1504,7 @@ void        gizmo_request_controlled_stop(int code, const char *reason,
 void        gizmo_collect_controlled_stop(void);
 int         gizmo_poll_controlled_stop(void);   /* collect + return global code; for top-level poll points */
 void        gizmo_exit_bad_stop_if_requested(const char *poll_site);  /* collect + graceful finalize+exit if any rank flagged; barrier-equivalent sync */
+[[noreturn]] void gizmo_clean_exit(int status);  /* collective clean teardown (AMG + Kokkos + MPI_Finalize) then exit(status) */
 int         gizmo_controlled_stop_code(void);
 const char *gizmo_controlled_stop_local_reason(void);
 /* Asking the working memory pool whether something will fit, before trying to take it.

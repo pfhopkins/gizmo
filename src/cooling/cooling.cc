@@ -68,6 +68,8 @@ GIZMO_GPU_FUNCTION double evaluate_NH_from_GradRho(const Vec3<MyFloat>& gradrho,
 #include "../gravity/gpu_gravity_tree.h" /* gpu_node_dirty_release at shutdown */
 #include "../gravity/forcetree.h"        /* force_tree_release_retained at shutdown */
 #include "../gravity/gpu_topology_build.h" /* gpu_topology_build_release at shutdown */
+#include "../gravity/gpu_morton.h"       /* gpu_morton_release at shutdown */
+#include "../gravity/gpu_peano_walk.h"   /* gpu_peano_walk_release at shutdown */
 #if defined(GALSF_FB_MECHANICAL) || defined(GALSF_FB_FIRE_RT_LOCALRP)
 #include "../galaxy_sf/galsf_gpu_decls.h"  /* mechfb/radfb_rp shutdown releases */
 #endif
@@ -4421,6 +4423,13 @@ int gizmo_gpu_device_memory(size_t *free_bytes, size_t *total_bytes)
 }
 void gizmo_kokkos_finalize(void)
 {
+    /* Idempotent: safe even if an early exit reaches here before init or twice. */
+    if(!Kokkos::is_initialized() || Kokkos::is_finalized()) { return; }
+
+    /* Drain all in-flight asynchronous device work before releasing any events,
+       execution-space instances, or raw Kokkos/CUDA allocations. */
+    Kokkos::fence("gizmo_kokkos_finalize");
+
     /* Persistent device-side state is handed back before Kokkos is torn down;
        finalizing with allocations still tracked is what this ordering avoids.
        This is the single chokepoint every shutdown path already routes through. */
@@ -4438,6 +4447,10 @@ void gizmo_kokkos_finalize(void)
     gpu_node_dirty_release();
     gpu_gravtree_tables_release();
     force_tree_release_retained();
+    gpu_gravity_tree_release();
+    gpu_leaf_mirror_release();
+    gpu_morton_release();
+    gpu_peano_walk_release();
     particle_staging_pool_release();
     gpu_drift_workspace_release();
     gpu_force_update_release();
