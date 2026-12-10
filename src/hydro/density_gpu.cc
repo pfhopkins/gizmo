@@ -26,6 +26,7 @@
 #include <string.h>
 #include <math.h>
 #include <vector>
+#include <algorithm>
 #include <type_traits>
 #include <Kokkos_Core.hpp>
 
@@ -787,10 +788,10 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
                 tls_ghosts.resize((size_t)nthreads);
             } catch(const std::bad_alloc &) {vec_ok = false;}
             if(vec_ok) {
-                int any_oom = 0;
+                int any_oom = 0, ht_overflow = 0;
                 const int ghost_hi = num_local + ((num_ghosts > 0) ? num_ghosts : 0);
 #ifdef _OPENMP
-#pragma omp parallel num_threads(nthreads) reduction(|:any_oom) if(stamp_thr && nthreads > 1)
+#pragma omp parallel num_threads(nthreads) reduction(|:any_oom, ht_overflow) if(stamp_thr && nthreads > 1)
 #endif
                 {
                     int tid = 0, nt = 1;
@@ -803,7 +804,9 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
                     auto claim_slot = [&](int s) {
                         if(s < 0 || s >= n_slots) {return;}
                         if(s >= n_gas && (s < num_local || s >= ghost_hi)) {return;}
-                        uint32_t idx = ((uint32_t)s * 2654435761u) & hash_mask;
+                        uint32_t h = (uint32_t)s;
+                        h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16;
+                        uint32_t idx = h & hash_mask;
                         for(uint32_t probe = 0; probe < probe_lim; probe++) {
                             const int cur = (nt > 1) ? Kokkos::atomic_load(&ht[idx]) : ht[idx];
                             if(cur == s) {return;}
@@ -820,26 +823,58 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
                             }
                             idx = (idx + 1u) & hash_mask;
                         }
-                        any_oom = 1; /* high load / table cap reached -> fall back to dense pack */
+                        ht_overflow = 1; /* probe limit reached -> fall back to sort+unique dedup */
                     };
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, 64)
 #endif
                     for(int aa = 0; aa < n_rows_all; aa++) {
-                        if(any_oom) {continue;}
+                        if(any_oom || ht_overflow) {continue;}
                         try {
                             claim_slot(active_host[aa]);
                             const int64_t q0 = offsets_host[aa], q1 = offsets_host[aa + 1];
-                            for(int64_t q = q0; q < q1; q++) {claim_slot(neighbors_host[q]);}
+                            for(int64_t q = q0; q < q1 && !ht_overflow; q++) {claim_slot(neighbors_host[q]);}
                         } catch(const std::bad_alloc &) {any_oom = 1;}
                     }
                 }
-                int n_touched = 0, n_touched_gh = 0;
-                if(!any_oom) {
+                int n_touched = 0, n_touched_gh = 0, used_sort_dedup = 0;
+                if(!any_oom && !ht_overflow) {
                     for(int t = 0; t < nthreads; t++) {
                         n_touched    += (int)tls_slots[(size_t)t].size();
                         n_touched_gh += (int)tls_ghosts[(size_t)t].size();
                     }
+                } else if(!any_oom && ht_overflow) {
+                    /* Exact O(n_raw log n_raw) sort+unique fallback on hash probe exhaustion so
+                     * sparse CSRs never fall through to a full-pool dense upload. */
+                    std::vector<std::vector<int>>().swap(tls_slots);
+                    std::vector<std::vector<int>>().swap(tls_ghosts);
+                    std::vector<int>().swap(touch_ht);
+                    try {
+                        std::vector<int> all_raw;
+                        all_raw.reserve((size_t)n_raw);
+                        auto push_valid = [&](int s) {
+                            if(s >= 0 && s < n_slots && (s < n_gas || (s >= num_local && s < ghost_hi))) {
+                                all_raw.push_back(s);
+                            }
+                        };
+                        for(int aa = 0; aa < n_rows_all; aa++) {
+                            push_valid(active_host[aa]);
+                            const int64_t q0 = offsets_host[aa], q1 = offsets_host[aa + 1];
+                            for(int64_t q = q0; q < q1; q++) {push_valid(neighbors_host[q]);}
+                        }
+                        std::sort(all_raw.begin(), all_raw.end());
+                        all_raw.erase(std::unique(all_raw.begin(), all_raw.end()), all_raw.end());
+                        n_touched = (int)all_raw.size();
+                        if(n_touched > 0 && n_touched < n_gas_tot / 2) {
+                            g_substep_touched_slots.swap(all_raw);
+                            g_substep_touched_ghosts.clear();
+                            for(int s : g_substep_touched_slots) {
+                                if(s >= num_local && s < ghost_hi) {g_substep_touched_ghosts.push_back(s);}
+                            }
+                            n_touched_gh = (int)g_substep_touched_ghosts.size();
+                            used_sort_dedup = 1;
+                        }
+                    } catch(const std::bad_alloc &) {any_oom = 1;}
                 }
                 void *pin_slots[2] = {NULL, NULL};
                 size_t pin_slot_bytes = 0;
@@ -850,24 +885,29 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
                    && gizmo_gpu_copy_staging_get_slots(&pin_slots[0], &pin_slots[1], &pin_slot_bytes)
                    && pin_slot_bytes >= trip_sz + 192) {
                     bool slots_ok = true;
-                    try {
-                        g_substep_touched_slots.resize((size_t)n_touched);
-                        g_substep_touched_ghosts.resize((size_t)n_touched_gh);
-                    } catch(const std::bad_alloc &) {slots_ok = false;}
-                    if(slots_ok) {
-                        int *tslots = g_substep_touched_slots.data();
-                        int *tghosts = g_substep_touched_ghosts.data();
-                        int pos = 0, gpos = 0;
-                        for(int t = 0; t < nthreads; t++) {
-                            if(!tls_slots[(size_t)t].empty()) {
-                                memcpy(tslots + pos, tls_slots[(size_t)t].data(), tls_slots[(size_t)t].size() * sizeof(int));
-                                pos += (int)tls_slots[(size_t)t].size();
-                            }
-                            if(!tls_ghosts[(size_t)t].empty()) {
-                                memcpy(tghosts + gpos, tls_ghosts[(size_t)t].data(), tls_ghosts[(size_t)t].size() * sizeof(int));
-                                gpos += (int)tls_ghosts[(size_t)t].size();
+                    if(!used_sort_dedup) {
+                        try {
+                            g_substep_touched_slots.resize((size_t)n_touched);
+                            g_substep_touched_ghosts.resize((size_t)n_touched_gh);
+                        } catch(const std::bad_alloc &) {slots_ok = false;}
+                        if(slots_ok) {
+                            int *tbuf = g_substep_touched_slots.data();
+                            int *tgh  = g_substep_touched_ghosts.data();
+                            int pos = 0, gpos = 0;
+                            for(int t = 0; t < nthreads; t++) {
+                                if(!tls_slots[(size_t)t].empty()) {
+                                    memcpy(tbuf + pos, tls_slots[(size_t)t].data(), tls_slots[(size_t)t].size() * sizeof(int));
+                                    pos += (int)tls_slots[(size_t)t].size();
+                                }
+                                if(!tls_ghosts[(size_t)t].empty()) {
+                                    memcpy(tgh + gpos, tls_ghosts[(size_t)t].data(), tls_ghosts[(size_t)t].size() * sizeof(int));
+                                    gpos += (int)tls_ghosts[(size_t)t].size();
+                                }
                             }
                         }
+                    }
+                    if(slots_ok) {
+                        int *tslots = g_substep_touched_slots.data();
 
                         size_t chunk_cap_bytes = (pin_slot_bytes > 192) ? (pin_slot_bytes - 192) : 0;
                         if(chunk_cap_bytes > 8ULL * 1024ULL * 1024ULL) {chunk_cap_bytes = 8ULL * 1024ULL * 1024ULL;}

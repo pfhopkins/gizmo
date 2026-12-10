@@ -364,9 +364,31 @@ static void pm_nonperiodic_build_and_link_cells(int grnr, int skip_type0, double
         }
     }
 
+  /* Collective arena preflight for mysort_pmnonperiodic's scratch buffer on non-bbox ranks. */
+  {
+    const size_t sort_need = use_bbox ? 0 : gizmo_mymalloc_rounded_size((size_t) num_on_grid * sizeof(int));
+    const int sort_blocks = use_bbox ? 0 : 1;
+    if(!gizmo_alloc_fits_all_ranks(sort_need, sort_blocks))
+      {
+        free(cell_id);
+        free(mark);
+        char pm_oom[384];
+        snprintf(pm_oom, sizeof(pm_oom),
+                 "pm_nonperiodic_build_and_link_cells: sort scratch arena preflight failed (OOM): "
+                 "num_on_grid=%ld, rounded=%g MB, blocks=%d",
+                 num_on_grid, (double) sort_need / (1024.0 * 1024.0), sort_blocks);
+        gizmo_request_controlled_stop(90000093, pm_oom, __FILE__, __LINE__, __FUNCTION__);
+        gizmo_exit_bad_stop_if_requested("pm_nonperiodic:sort_arena");
+      }
+  }
+
+  long num_field_points = 0;
+  const int64_t yz_stride = use_bbox ? (dy_box * dz_box) : 0;
+  int box_threaded = 0, bblk = 1;
+  std::vector<long> box_off;
+
   if(use_bbox)
     {
-      const int64_t yz_stride = dy_box * dz_box;
       const int use_atomics = (threaded && nblk > 1) ? 1 : 0;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static, 1) num_threads(nblk) if(use_atomics)
@@ -420,13 +442,12 @@ static void pm_nonperiodic_build_and_link_cells(int grnr, int skip_type0, double
         }
 
       /* Prefix sum over bbox_vol in lexicographic (x, y, z) order == sorted globalindex order. */
-      const int box_threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) bbox_vol);
-      int bblk = 1;
+      box_threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) bbox_vol);
 #ifdef _OPENMP
       if(box_threaded) {bblk = omp_get_max_threads();}
 #endif
       if(bblk < 1) {bblk = 1;}
-      std::vector<long> box_off((size_t)bblk + 1, 0);
+      box_off.assign((size_t)bblk + 1, 0);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static, 1) num_threads(bblk) if(box_threaded && bblk > 1)
 #endif
@@ -438,17 +459,77 @@ static void pm_nonperiodic_build_and_link_cells(int grnr, int skip_type0, double
           box_off[(size_t)blk + 1] = c;
         }
       for(int q = 1; q <= bblk; q++) {box_off[(size_t)q] += box_off[(size_t)q - 1];}
-      const long num_field_points = box_off[(size_t)bblk];
-      *num_field_points_out = num_field_points;
+      num_field_points = box_off[(size_t)bblk];
+    }
+  else
+    {
+      /* Fallback: fixed-block parallel build of part[] + part_sortindex[], then mysort_pmnonperiodic + count. */
+      if(npart_grid > 0)
+        {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static, 1) num_threads(nblk) if(threaded && nblk > 1)
+#endif
+          for(int blk = 0; blk < nblk; blk++)
+            {
+              const int lo = (int)((long long) NumPart * blk / nblk);
+              const int hi = (int)((long long) NumPart * (blk + 1) / nblk);
+              long out_idx = 8L * blk_off[(size_t)blk];
+              for(int i = lo; i < hi; i++)
+                {
+                  if(skip_type0 && P[i].Type == 0) {continue;}
+                  const double px = P[i].Pos[0], py = P[i].Pos[1], pz = P[i].Pos[2];
+                  if(px < c0 || px >= u0 || py < c1 || py >= u1 || pz < c2 || pz >= u2) {continue;}
+                  const int sx = (int) (to_slab_fac * (px - c0));
+                  const int sy = (int) (to_slab_fac * (py - c1));
+                  const int sz = (int) (to_slab_fac * (pz - c2));
+                  for(int xx = 0; xx < 2; xx++)
+                    for(int yy = 0; yy < 2; yy++)
+                      for(int zz = 0; zz < 2; zz++)
+                        {
+                          const large_array_offset slab_xx = (large_array_offset)(sx + xx);
+                          const large_array_offset slab_yy = (large_array_offset)(sy + yy);
+                          const large_array_offset slab_zz = (large_array_offset)(sz + zz);
+                          part[out_idx].partindex = (i << 3) + (xx << 2) + (yy << 1) + zz;
+                          part[out_idx].globalindex = ((large_array_offset) GRID2) * ((large_array_offset) GRID * slab_xx + slab_yy) + slab_zz;
+                          part_sortindex[out_idx] = (int) out_idx;
+                          out_idx++;
+                        }
+                }
+            }
+        }
+      mysort_pmnonperiodic(part_sortindex, num_on_grid, sizeof(int), pm_nonperiodic_compare_sortindex);
+      num_field_points = pm_nonperiodic_count_field_points(num_on_grid);
+    }
 
-      large_array_offset *lf_gidx = (large_array_offset *) mymalloc("localfield_globalindex",
-                                    num_field_points * sizeof(large_array_offset));
-      d_fftw_real *lf_data = (d_fftw_real *) mymalloc("localfield_d_data", num_field_points * sizeof(d_fftw_real));
-      int *lf_first  = (int *) mymalloc("localfield_first", NTask * sizeof(int));
-      int *lf_count  = (int *) mymalloc("localfield_count", NTask * sizeof(int));
-      int *lf_offset = (int *) mymalloc("localfield_offset", NTask * sizeof(int));
-      int *lf_recv   = (int *) mymalloc("localfield_recv", NTask * sizeof(int));
+  /* Collective arena preflight for the 6 localfield_* buffers on all ranks (bbox and sort paths). */
+  {
+    const size_t lf_need = gizmo_mymalloc_rounded_size((size_t) num_field_points * sizeof(large_array_offset))
+                         + gizmo_mymalloc_rounded_size((size_t) num_field_points * sizeof(d_fftw_real))
+                         + 4 * gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(int));
+    if(!gizmo_alloc_fits_all_ranks(lf_need, 6))
+      {
+        free(cell_id);
+        free(mark);
+        char pm_oom[384];
+        snprintf(pm_oom, sizeof(pm_oom),
+                 "pm_nonperiodic_build_and_link_cells: localfield arena preflight failed (OOM): "
+                 "num_field_points=%ld, NTask=%d, rounded=%g MB, blocks=6",
+                 num_field_points, NTask, (double) lf_need / (1024.0 * 1024.0));
+        gizmo_request_controlled_stop(90000093, pm_oom, __FILE__, __LINE__, __FUNCTION__);
+        gizmo_exit_bad_stop_if_requested("pm_nonperiodic:localfield_arena");
+      }
+  }
 
+  large_array_offset *lf_gidx = (large_array_offset *) mymalloc("localfield_globalindex",
+                                num_field_points * sizeof(large_array_offset));
+  d_fftw_real *lf_data = (d_fftw_real *) mymalloc("localfield_d_data", num_field_points * sizeof(d_fftw_real));
+  int *lf_first  = (int *) mymalloc("localfield_first", NTask * sizeof(int));
+  int *lf_count  = (int *) mymalloc("localfield_count", NTask * sizeof(int));
+  int *lf_offset = (int *) mymalloc("localfield_offset", NTask * sizeof(int));
+  int *lf_recv   = (int *) mymalloc("localfield_recv", NTask * sizeof(int));
+
+  if(use_bbox)
+    {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static, 1) num_threads(bblk) if(box_threaded && bblk > 1)
 #endif
@@ -479,8 +560,6 @@ static void pm_nonperiodic_build_and_link_cells(int grnr, int skip_type0, double
           if(lf_count[task] == 0) {lf_first[task] = (int) f;}
           lf_count[task]++;
         }
-      lf_offset[0] = 0;
-      for(int t = 1; t < NTask; t++) {lf_offset[t] = lf_offset[t - 1] + lf_count[t - 1];}
 
       /* Write part[].localindex directly from cell_id[] in parallel. */
       const int link_threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) npart_grid);
@@ -510,65 +589,14 @@ static void pm_nonperiodic_build_and_link_cells(int grnr, int skip_type0, double
                 }
             }
         }
-
       free(cell_id);
       free(mark);
-      *localfield_globalindex_out = lf_gidx;
-      *localfield_d_data_out      = lf_data;
-      *localfield_first_out       = lf_first;
-      *localfield_count_out       = lf_count;
-      *localfield_offset_out      = lf_offset;
-      *localfield_recv_out        = lf_recv;
-      return;
     }
-
-  /* Fallback: fixed-block parallel build of part[] + part_sortindex[], then mysort_pmnonperiodic + link. */
-  if(npart_grid > 0)
+  else
     {
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static, 1) num_threads(nblk) if(threaded && nblk > 1)
-#endif
-      for(int blk = 0; blk < nblk; blk++)
-        {
-          const int lo = (int)((long long) NumPart * blk / nblk);
-          const int hi = (int)((long long) NumPart * (blk + 1) / nblk);
-          long out_idx = 8L * blk_off[(size_t)blk];
-          for(int i = lo; i < hi; i++)
-            {
-              if(skip_type0 && P[i].Type == 0) {continue;}
-              const double px = P[i].Pos[0], py = P[i].Pos[1], pz = P[i].Pos[2];
-              if(px < c0 || px >= u0 || py < c1 || py >= u1 || pz < c2 || pz >= u2) {continue;}
-              const int sx = (int) (to_slab_fac * (px - c0));
-              const int sy = (int) (to_slab_fac * (py - c1));
-              const int sz = (int) (to_slab_fac * (pz - c2));
-              for(int xx = 0; xx < 2; xx++)
-                for(int yy = 0; yy < 2; yy++)
-                  for(int zz = 0; zz < 2; zz++)
-                    {
-                      const large_array_offset slab_xx = (large_array_offset)(sx + xx);
-                      const large_array_offset slab_yy = (large_array_offset)(sy + yy);
-                      const large_array_offset slab_zz = (large_array_offset)(sz + zz);
-                      part[out_idx].partindex = (i << 3) + (xx << 2) + (yy << 1) + zz;
-                      part[out_idx].globalindex = ((large_array_offset) GRID2) * ((large_array_offset) GRID * slab_xx + slab_yy) + slab_zz;
-                      part_sortindex[out_idx] = (int) out_idx;
-                      out_idx++;
-                    }
-            }
-        }
+      num_field_points = pm_nonperiodic_link_field_points(num_on_grid, lf_gidx, lf_first, lf_count);
     }
 
-  mysort_pmnonperiodic(part_sortindex, num_on_grid, sizeof(int), pm_nonperiodic_compare_sortindex);
-  long num_field_points = pm_nonperiodic_count_field_points(num_on_grid);
-
-  large_array_offset *lf_gidx = (large_array_offset *) mymalloc("localfield_globalindex",
-                                num_field_points * sizeof(large_array_offset));
-  d_fftw_real *lf_data = (d_fftw_real *) mymalloc("localfield_d_data", num_field_points * sizeof(d_fftw_real));
-  int *lf_first  = (int *) mymalloc("localfield_first", NTask * sizeof(int));
-  int *lf_count  = (int *) mymalloc("localfield_count", NTask * sizeof(int));
-  int *lf_offset = (int *) mymalloc("localfield_offset", NTask * sizeof(int));
-  int *lf_recv   = (int *) mymalloc("localfield_recv", NTask * sizeof(int));
-
-  num_field_points = pm_nonperiodic_link_field_points(num_on_grid, lf_gidx, lf_first, lf_count);
   lf_offset[0] = 0;
   for(int t = 1; t < NTask; t++) {lf_offset[t] = lf_offset[t - 1] + lf_count[t - 1];}
 
@@ -588,7 +616,6 @@ static void pm_nonperiodic_build_and_link_cells(int grnr, int skip_type0, double
  *  total element counts exceed INT_MAX or non-throwing host allocation fails on any rank. */
 struct pm_nonperiodic_p2p_plan {
   int active;
-  int oom;
   int total_recv;
   int *recv_displs;
   large_array_offset *import_slab_off;
@@ -609,7 +636,6 @@ static void pm_nonperiodic_p2p_plan_free(struct pm_nonperiodic_p2p_plan *pl)
   pl->recv_displs = NULL;
   pl->reqs_cap = 0;
   pl->total_recv = 0;
-  pl->oom = 0;
   pl->active = 0;
 }
 
@@ -620,7 +646,6 @@ static void pm_nonperiodic_p2p_plan_init(struct pm_nonperiodic_p2p_plan *pl,
                                          const int *localfield_recv)
 {
   pl->active = 0;
-  pl->oom = 0;
   pl->total_recv = 0;
   pl->recv_displs = NULL;
   pl->import_slab_off = NULL;
@@ -698,7 +723,6 @@ static void pm_nonperiodic_p2p_plan_init(struct pm_nonperiodic_p2p_plan *pl,
                    max_peer_recv, (double) fallback_need / (1024.0 * 1024.0));
           gizmo_request_controlled_stop(90000093, pm_oom, __FILE__, __LINE__, __FUNCTION__);
           gizmo_exit_bad_stop_if_requested("pm_nonperiodic:fallback_arena");
-          pl->oom = 1;
         }
       return;
     }
@@ -1947,18 +1971,6 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
       MPI_Alltoall(localfield_count, 1, MPI_INT, localfield_recv, 1, MPI_INT, MPI_COMM_WORLD);
       struct pm_nonperiodic_p2p_plan p2p_plan;
       pm_nonperiodic_p2p_plan_init(&p2p_plan, localfield_globalindex, localfield_count, localfield_offset, localfield_recv);
-      if(p2p_plan.oom)
-        {
-          pm_nonperiodic_p2p_plan_free(&p2p_plan);
-          myfree(localfield_recv);
-          myfree(localfield_offset);
-          myfree(localfield_count);
-          myfree(localfield_first);
-          myfree(localfield_d_data);
-          myfree(localfield_globalindex);
-          pm_init_nonperiodic_free();
-          return 1;
-        }
 
       /* exchange density contributions and scatter in exact ThisTask ^ level XOR order */
       pm_nonperiodic_scatter_density(&p2p_plan, d_rhogrid, localfield_d_data,
@@ -2589,18 +2601,6 @@ int pmpotential_nonperiodic(int grnr)
   MPI_Alltoall(localfield_count, 1, MPI_INT, localfield_recv, 1, MPI_INT, MPI_COMM_WORLD);
   struct pm_nonperiodic_p2p_plan p2p_plan;
   pm_nonperiodic_p2p_plan_init(&p2p_plan, localfield_globalindex, localfield_count, localfield_offset, localfield_recv);
-  if(p2p_plan.oom)
-    {
-      pm_nonperiodic_p2p_plan_free(&p2p_plan);
-      myfree(localfield_recv);
-      myfree(localfield_offset);
-      myfree(localfield_count);
-      myfree(localfield_first);
-      myfree(localfield_d_data);
-      myfree(localfield_globalindex);
-      pm_init_nonperiodic_free();
-      return 1;
-    }
   pm_nonperiodic_scatter_density(&p2p_plan, d_rhogrid, localfield_d_data,
                                  localfield_globalindex, localfield_count, localfield_offset, localfield_recv);
 
@@ -2834,18 +2834,6 @@ int pmtidaltensor_nonperiodic_diff(int grnr)
       MPI_Alltoall(localfield_count, 1, MPI_INT, localfield_recv, 1, MPI_INT, MPI_COMM_WORLD);
       struct pm_nonperiodic_p2p_plan p2p_plan;
       pm_nonperiodic_p2p_plan_init(&p2p_plan, localfield_globalindex, localfield_count, localfield_offset, localfield_recv);
-      if(p2p_plan.oom)
-        {
-          pm_nonperiodic_p2p_plan_free(&p2p_plan);
-          myfree(localfield_recv);
-          myfree(localfield_offset);
-          myfree(localfield_count);
-          myfree(localfield_first);
-          myfree(localfield_d_data);
-          myfree(localfield_globalindex);
-          pm_init_nonperiodic_free();
-          return 1;
-        }
 
       if(reuse_potential)
 	{
