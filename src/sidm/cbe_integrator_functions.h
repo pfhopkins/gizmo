@@ -3669,16 +3669,20 @@ static void cbe_rad_reconstruct_face_row(const double center[9], double V_com,
 }
 
 struct CbeRadMaterialFactors {
-    double transmission, scattering, slab;
+    double transmission, scattering, slab, slab_ext;
 };
 
 KOKKOS_INLINE_FUNCTION
 static CbeRadMaterialFactors cbe_rad_material_factors(double dt, double chi_a, double chi_s)
 {
     const double tau_a=DMAX(0.0,C_LIGHT_CODE_REDUCED*chi_a*dt);
+    const double tau_s=DMAX(0.0,C_LIGHT_CODE_REDUCED*chi_s*dt);
+    const double tau_ext=tau_a+tau_s;
     const double transmission=exp(-tau_a);
+    const double scattering=exp(-tau_s);
     const double slab=(tau_a<1.e-5)?1-0.5*tau_a:((tau_a>100)?1/tau_a:(1-transmission)/tau_a);
-    return {transmission,exp(-DMAX(0.0,C_LIGHT_CODE_REDUCED*chi_s*dt)),slab};
+    const double slab_ext=(tau_ext<1.e-5)?1-0.5*tau_ext:((tau_ext>100)?1/tau_ext:(1-transmission*scattering)/tau_ext);
+    return {transmission,scattering,slab,slab_ext};
 }
 
 KOKKOS_INLINE_FUNCTION
@@ -3710,7 +3714,12 @@ static void cbe_rad_material_row_operator(double row[9], const Flux flux[9], dou
     row[4]=E/3+(row[4]-E/3)*f.scattering;
     row[5]=E/3+(row[5]-E/3)*f.scattering;
     for(int km=6;km<9;km++) row[km]*=f.scattering;
-    for(int km=0;km<9;km++) row[km]+=dt*f.slab*flux[km];
+    const double dE_flux=dt*f.slab*flux[0];
+    row[0]+=dE_flux;
+    for(int kd=0;kd<3;kd++) row[1+kd]+=dt*f.slab_ext*flux[1+kd];
+    row[4]+=dE_flux/3+dt*f.slab_ext*(flux[4]-flux[0]/3);
+    row[5]+=dE_flux/3+dt*f.slab_ext*(flux[5]-flux[0]/3);
+    for(int km=6;km<9;km++) row[km]+=dt*f.slab_ext*flux[km];
     cbe_rad_add_isotropic_energy(row,emit*f.slab);
     cbe_rad_repair_row(row);
     absorbed_energy=DMAX(0.0,energy_without_absorption-row[0]);
@@ -3819,6 +3828,7 @@ static void cbe_rad_ugks_face_flux(const double row_i[9], const double row_j[9],
     const double lambda=(li>0 && lj>0)?2*li*lj/(li+lj):0;
     const double h=DMAX(0.0,DMIN(dt_i,dt_j)),z=lambda*h;
     const double ex=(z<50)?exp(-z):0;
+    const double one_minus_ex=(z<1.0e-5)?z*(1-0.5*z+z*z/6):(1-ex);
     const double B=(z<1.0e-6)?1-0.5*z+z*z/6:(1-ex)/z;
     const double ei=row_i[0]*inv_V_i_phys,ej=row_j[0]*inv_V_j_phys,ef=0.5*(ei+ej);
     double equilibrium[9]={-c_r*beta_eq*ef,c_r*ef*N_out[0]/3,c_r*ef*N_out[1]/3,c_r*ef*N_out[2]/3,
@@ -3830,7 +3840,7 @@ static void cbe_rad_ugks_face_flux(const double row_i[9], const double row_j[9],
         : (1-2*B+ex);
     const double time_coeff=(lambda>0)?(time_numerator/lambda):0;
     const double diffusion=-c_r*c_r*time_coeff*grad/3;
-    for(int k=0;k<9;k++) flux_out[k]=B*(fi[k]-fj[k])+(1-B)*equilibrium[k];
+    for(int k=0;k<9;k++) flux_out[k]=ex*(fi[k]-fj[k])+one_minus_ex*equilibrium[k];
     flux_out[0]+=diffusion;
     const double fourth=-c_r*c_r*time_coeff*grad/15;
     flux_out[4]+=fourth*(1+2*N_out[0]*N_out[0]);
