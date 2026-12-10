@@ -1017,7 +1017,7 @@ void ghost_exchange_cleanup(void);
  * zero-ghost pool. */
 int ghost_pool_is_live(void);
 const int *ghost_get_send_home_idx(int *count_out);
-int ghost_send_home_lookup_status(void);
+int ghost_send_home_lookup_status(int max_cold_send);
 int ghost_send_home_contains(int idx);
 /* Local particles may be added, removed or reordered only while no ghost pool is live: imported ghosts
  * occupy the slots just past the local particles.  Every function that changes the local layout calls

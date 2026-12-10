@@ -94,7 +94,6 @@ void find_timesteps(void)
 
     int i, bin, binold, prev, next;
     integertime ti_step, ti_step_old, ti_min, ti_stepmax, ti_max;
-    double aphys;
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
     int special_particle_active_with_this_index[SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM], j_specialpartical_counter=0;
     double xyz_local[SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM][3], xyz_global[SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM][3], special_particle_mass_local[SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM]={0}, special_particle_mass_global[SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM]={0};
@@ -163,6 +162,7 @@ void find_timesteps(void)
     for (int i : ActiveParticleList)
     {
         /* get_timestep freezes any dilation factor and returns the raw timeline step (already converted by 1/f). */
+        double aphys;
         ti_step = get_timestep(i, &aphys, 0);
         if(ti_step < ti_min) {ti_min = ti_step;}
         if(ti_step > ti_max) {ti_max = ti_step;}
@@ -209,6 +209,23 @@ void find_timesteps(void)
             use_fused_parallel = false;
         }
     }
+    auto compute_raw_step = [&](int idx) -> integertime {
+#ifdef FORCE_EQUAL_TIMESTEPS
+        (void)idx;
+        return ti_min_glob;  /* note that the dilation factor is already applied to ti_min_glob above - re-applying here would double-count it */
+#else
+        double aphys_loc;
+        integertime ts_loc = get_timestep(idx, &aphys_loc, 0);
+#if defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
+        if(ts_loc < 0) {ts_loc = ti_min_glob;}
+        if(is_particle_a_special_zoom_target(idx)) {
+            if(ts_loc > ti_min_glob) {ts_loc = ti_min_glob;}
+            if(ts_loc > ti_max_glob) {ts_loc = ti_max_glob;}
+        }
+#endif
+        return ts_loc;
+#endif
+    };
     if(use_fused_parallel)
     {
         const int *act = ActiveParticleList.data();
@@ -220,20 +237,7 @@ void find_timesteps(void)
         {
             const int ii = act[k];
             domain_record_step_work(ii);
-            integertime ts_k;
-#ifdef FORCE_EQUAL_TIMESTEPS
-            ts_k = ti_min_glob;
-#else
-            double aphys_k;
-            ts_k = get_timestep(ii, &aphys_k, 0);
-#if defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
-            if(ts_k < 0) {ts_k = ti_min_glob;}
-            if(is_particle_a_special_zoom_target(ii)) {
-                if(ts_k > ti_min_glob) {ts_k = ti_min_glob;}
-                if(ts_k > ti_max_glob) {ts_k = ti_max_glob;}
-            }
-#endif
-#endif
+            const integertime ts_k = compute_raw_step(ii);
             integertime ts_final = 0;
             int bin_final = 0;
             resolve_step_and_bin(ii, ts_k, &ts_final, &bin_final, &any_ti_step_one, &any_past_timeline_end);
@@ -267,18 +271,7 @@ void find_timesteps(void)
             binold = P[i].TimeBin;
         } else {
             if(!records_threaded) {domain_record_step_work(i);}   /* this step's work, before the timebin below changes */
-#ifdef FORCE_EQUAL_TIMESTEPS
-            ti_step = ti_min_glob;  /* note that the dilation factor is already applied to ti_min_glob above - re-applying here would double-count it */
-#else
-            ti_step = get_timestep(i, &aphys, 0);
-#endif
-#if !defined(FORCE_EQUAL_TIMESTEPS) && defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
-            if(ti_step < 0) {ti_step = ti_min_glob;}
-            if(is_particle_a_special_zoom_target(i)) {
-                if(ti_step > ti_min_glob) {ti_step = ti_min_glob;}
-                if(ti_step > ti_max_glob) {ti_step = ti_max_glob;}
-            }
-#endif
+            ti_step = compute_raw_step(i);
             int hit_one = 0, hit_end = 0;
             resolve_step_and_bin(i, ti_step, &ti_step, &bin, &hit_one, &hit_end);
             binold = P[i].TimeBin;

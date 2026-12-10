@@ -5100,9 +5100,10 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
     g_kick_exp_sorted.clear();
     std::vector<int> row_to_exp_slot;
     if(NTask > 1) {
-        const int send_status = ghost_send_home_lookup_status();
+        const int max_cold_send = (n_rows_all <= INT_MAX / 4) ? (n_rows_all * 4) : INT_MAX;
+        const int send_status = ghost_send_home_lookup_status(max_cold_send);
         if(send_status < 0) {
-            return 0; /* send-membership set exceeded cap or failed host alloc: decline HBM kick prep cleanly */
+            return 0; /* cold send-list exceeds active-work cap, or table exceeded cap/OOM'd: decline HBM kick prep cleanly */
         }
         const int stamp_span = (N_gas > 0 && N_gas < cells_slots) ? N_gas : cells_slots;
         if(send_status > 0 && stamp_span > 0) {

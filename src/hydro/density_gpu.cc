@@ -259,7 +259,9 @@ static int g_substep_host_out_pinned = 0;
 static int g_substep_host_dyn_pinned = 0;
 static int g_substep_host_dyn_inflight = 0;
 static int g_substep_defer_out_dl    = 0;
+static std::string g_substep_cells_release_lbl;
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
+static std::string g_substep_first_geom_release_lbl;
 static struct transport_substep_cell_geom *g_substep_dev_geom_cells = nullptr;
 static int g_substep_dev_geom_cap = 0;
 static struct transport_substep_cell_geom *g_substep_host_geom = nullptr;
@@ -374,7 +376,16 @@ static void hydro_substep_first_geom_release(bool keep_row_wakeup = false, bool 
                        || (g_substep_first_tb_active != nullptr)
                        || (free_dev_geom && g_substep_dev_geom_cells != nullptr);
     if(free_any && !already_fenced) {
-        Kokkos::fence("hydro_substep_first_geom_release");
+        try {
+            Kokkos::fence(g_substep_first_geom_release_lbl);
+        } catch(const std::exception &e) {
+            char fmsg[256];
+            snprintf(fmsg, sizeof(fmsg), "hydro_substep_first_geom_release: device fence failed: %s", e.what());
+            gizmo_fatal_hard_exit_reviewed(90009004, fmsg, __FILE__, __LINE__, __FUNCTION__);
+        } catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009004, "hydro_substep_first_geom_release: device fence failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
     }
     if(g_substep_first_any_wakeup) {
         gizmo_gpu_free_device_unfenced(g_substep_first_any_wakeup);
@@ -452,7 +463,16 @@ static void hydro_substep_cells_release(bool already_fenced = false, bool free_d
 #endif
     );
     if(need_fence) {
-        Kokkos::fence("hydro_substep_cells_release");
+        try {
+            Kokkos::fence(g_substep_cells_release_lbl);
+        } catch(const std::exception &e) {
+            char fmsg[256];
+            snprintf(fmsg, sizeof(fmsg), "hydro_substep_cells_release: device fence failed: %s", e.what());
+            gizmo_fatal_hard_exit_reviewed(90009004, fmsg, __FILE__, __LINE__, __FUNCTION__);
+        } catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009004, "hydro_substep_cells_release: device fence failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
         already_fenced = true;
     }
     g_substep_host_dyn_inflight = 0;
@@ -766,6 +786,20 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
         explicit AcqGuard(int &f) : flag(f) { flag = 1; }
         ~AcqGuard() { flag = 0; }
     } acq_guard(g_substep_dev_pool_acquiring);
+    /* Pre-allocate release fence labels before activating any device cache so cleanup
+     * paths under host memory exhaustion never throw constructing a std::string. */
+    try {
+        if(g_substep_cells_release_lbl.empty()) {
+            g_substep_cells_release_lbl.assign("hydro_substep_cells_release");
+        }
+#ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
+        if(g_substep_first_geom_release_lbl.empty()) {
+            g_substep_first_geom_release_lbl.assign("hydro_substep_first_geom_release");
+        }
+#endif
+    } catch(...) {
+        return;
+    }
 #endif
 
     /* Stage 1 (rank-local, O(csr_rows + csr_pairs)): Frozen CSR in device HBM.
@@ -2123,7 +2157,7 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
     try {
         sync_reuse_lbl.assign("hydro_substep_sync_dyn_reuse");
         sync_err_lbl.assign("hydro_substep_sync_dyn_err");
-    } catch(const std::bad_alloc &) {
+    } catch(...) {
         hydro_substep_cells_release();
         return;
     }

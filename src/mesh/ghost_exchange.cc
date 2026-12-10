@@ -3122,10 +3122,11 @@ const int *ghost_get_send_home_idx(int *count_out)
     if(count_out) {*count_out = ghost_send_home_count;}
     return ghost_send_home_idx;
 }
-int ghost_send_home_lookup_status(void)
+int ghost_send_home_lookup_status(int max_cold_send)
 {
     if(NumPart_before_ghost < 0 || ghost_send_home_count <= 0 || ghost_send_home_idx == NULL) {return 0;}
     if(!ghost_send_home_set.built) {
+        if(max_cold_send > 0 && ghost_send_home_count > max_cold_send) {return -1;}
         ghost_send_set_build(&ghost_send_home_set, ghost_send_home_idx, ghost_send_home_count);
     }
     if(ghost_send_home_set.failed) {return -1;}
