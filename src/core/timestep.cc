@@ -66,6 +66,25 @@ static inline void resolve_step_and_bin(int ii, integertime raw_step,
     *bin_out = bin;
 }
 
+#ifdef SINK_INTERACT_ON_GAS_TIMESTEP
+static inline void update_sink_gas_search_schedule(int idx)
+{
+    if(P[idx].Type != 5) {return;}
+    if(All.Ti_Current == 0) {
+        P[idx].dt_since_last_gas_search = get_physical_timestep_from_timebin(P[idx].TimeBin, idx, P);
+        P[idx].do_gas_search_this_timestep = 1;
+    } else {
+        P[idx].dt_since_last_gas_search += get_physical_timestep_from_timebin(P[idx].TimeBin, idx, P);
+        if(P[idx].dt_since_last_gas_search > 0.49 * get_physical_timestep_from_timebin(P[idx].Sink_TimeBinGasNeighbor, idx, P)) {
+            P[idx].do_gas_search_this_timestep = 1;
+        } else {P[idx].do_gas_search_this_timestep = 0;}
+    }
+#if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
+    if(P[idx].ProtoStellarStage == 6) {P[idx].do_gas_search_this_timestep = 1;}
+#endif
+}
+#endif
+
 
 /*! This function advances the system in momentum space, i.e. it does apply the 'kick' operation after the
  *  forces have been computed. Additionally, it assigns new timesteps to particles. At start-up, a
@@ -249,20 +268,7 @@ void find_timesteps(void)
             P[ii].Ti_begstep += ts_old;
             P[ii].dt_step = ti_final_arr[(size_t)k_act];
 #ifdef SINK_INTERACT_ON_GAS_TIMESTEP
-            if(P[ii].Type == 5) {
-                if(All.Ti_Current == 0) {
-                    P[ii].dt_since_last_gas_search = get_physical_timestep_from_timebin(P[ii].TimeBin, ii, P);
-                    P[ii].do_gas_search_this_timestep = 1;
-                } else {
-                    P[ii].dt_since_last_gas_search += get_physical_timestep_from_timebin(P[ii].TimeBin, ii, P);
-                    if(P[ii].dt_since_last_gas_search > 0.49 * get_physical_timestep_from_timebin(P[ii].Sink_TimeBinGasNeighbor, ii, P)) {
-                        P[ii].do_gas_search_this_timestep = 1;
-                    } else {P[ii].do_gas_search_this_timestep = 0;}
-                }
-#if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
-                if(P[ii].ProtoStellarStage == 6) {P[ii].do_gas_search_this_timestep = 1;}
-#endif
-            }
+            update_sink_gas_search_schedule(ii);
 #endif
         }
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
@@ -369,20 +375,7 @@ void find_timesteps(void)
         P[i].Ti_begstep += ti_step_old;
         P[i].dt_step = ti_step;
 #ifdef SINK_INTERACT_ON_GAS_TIMESTEP
-        if(P[i].Type == 5){
-            if(All.Ti_Current == 0) { // first timestep
-                P[i].dt_since_last_gas_search = get_physical_timestep_from_timebin(P[i].TimeBin, i, P);
-                P[i].do_gas_search_this_timestep = 1;
-            } else {
-                P[i].dt_since_last_gas_search += get_physical_timestep_from_timebin(P[i].TimeBin, i, P);
-                if(P[i].dt_since_last_gas_search > 0.49 * get_physical_timestep_from_timebin(P[i].Sink_TimeBinGasNeighbor, i, P)){
-                    P[i].do_gas_search_this_timestep = 1;
-                } else {P[i].do_gas_search_this_timestep = 0;}
-            }
-#if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
-	    if(P[i].ProtoStellarStage == 6) {P[i].do_gas_search_this_timestep = 1;} // always do gas search if we're rapidly spawning in new gas shells
-#endif
-        }
+        update_sink_gas_search_schedule(i);
 #endif
         
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM

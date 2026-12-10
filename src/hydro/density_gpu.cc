@@ -161,6 +161,7 @@ static int g_substep_dev_dyn_cap      = 0;
 static int g_substep_host_dyn_cap     = 0;
 static int g_substep_dev_cells_packed = 0;
 static int g_substep_dev_cells_active = 0;
+static int g_substep_allow_later_full_pack = 0;
 static int g_substep_dirty_prefix_max = 0;
 static int g_substep_prepacked_act_rows = 0;
 static int g_substep_ghost_sync_all   = 0;
@@ -469,6 +470,7 @@ static void hydro_substep_cells_release(bool already_fenced = false, bool free_d
     g_substep_dev_cells_slots = 0;
     g_substep_dev_cells_packed = 0;
     g_substep_dev_cells_active = 0;
+    g_substep_allow_later_full_pack = 0;
     g_substep_dirty_prefix_max = 0;
     g_substep_prepacked_act_rows = 0;
     g_substep_ghost_sync_all = 0;
@@ -689,7 +691,11 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
     auto has_room_or_trim_pool = [&](size_t need_b, double frac) -> bool {
         if(gizmo_device_has_room(need_b, frac)) {return true;}
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
-        if(g_substep_dev_cells != nullptr || g_substep_dev_geom_cells != nullptr) {
+        bool have_pool = (g_substep_dev_cells != nullptr);
+#ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
+        have_pool = have_pool || (g_substep_dev_geom_cells != nullptr);
+#endif
+        if(have_pool) {
             hydro_substep_cells_release(false, /*free_dev_pool=*/true);
             return (gizmo_device_has_room(need_b, frac) != 0);
         }
@@ -757,23 +763,46 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
     }
     const int out_rows = want_first_compact ? n_rows_all : n_rows_later;
     const int dyn_cap  = (n_rows_later > 0) ? (csr_rows + ((num_ghosts > 0) ? num_ghosts : 0)) : 1;
-    const size_t cells_bytes = (size_t)n_slots * sizeof(struct transport_substep_cell_compact);
     const size_t dyn_bytes   = (size_t)(dyn_cap > 0 ? dyn_cap : 1) * sizeof(struct transport_substep_cell_dyn);
     const size_t out_bytes   = (size_t)out_rows * sizeof(struct transport_substep_out);
+    if(g_substep_dev_cells != nullptr && g_substep_dev_cells_cap < n_slots) {
+        /* Free an undersized idle pool before the room check so we do not double-count it. */
+        gizmo_gpu_free_device(g_substep_dev_cells);
+        g_substep_dev_cells = nullptr;
+        g_substep_dev_cells_cap = 0;
+    }
     const bool reuse_cells   = (g_substep_dev_cells != nullptr && g_substep_dev_cells_cap >= n_slots);
+    int cells_alloc_cap      = n_slots;
+    if(!reuse_cells) {
+        const int padded = (n_slots <= INT_MAX - (n_slots >> 4) - 256) ? (n_slots + (n_slots >> 4) + 256) : n_slots;
+        const size_t padded_b = (size_t)padded * sizeof(struct transport_substep_cell_compact);
+        if(padded_b <= GIZMO_SUBSTEP_DEV_POOL_CAP_BYTES
+           && gizmo_device_has_room(prior_cache_bytes + csr_bytes + padded_b + dyn_bytes + out_bytes, 0.5)) {
+            cells_alloc_cap = padded;
+        }
+    }
+    const size_t cells_bytes = (size_t)cells_alloc_cap * sizeof(struct transport_substep_cell_compact);
     const size_t cells_need_b = reuse_cells ? 0 : cells_bytes;
     if(!gizmo_device_has_room(prior_cache_bytes + csr_bytes + cells_need_b + dyn_bytes + out_bytes, 0.5)) {
+#ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
+        /* If an idle geometry pool is held from a prior step, try releasing it first before declining. */
+        if(!want_first_compact && g_substep_dev_geom_cells != nullptr) {
+            gizmo_gpu_free_device(g_substep_dev_geom_cells);
+            g_substep_dev_geom_cells = nullptr;
+            g_substep_dev_geom_cap = 0;
+        }
+        if(!gizmo_device_has_room(prior_cache_bytes + csr_bytes + cells_need_b + dyn_bytes + out_bytes, 0.5)) {
+            hydro_substep_cells_release(false, /*free_dev_pool=*/true);
+            return;
+        }
+#else
         hydro_substep_cells_release(false, /*free_dev_pool=*/true);
         return;
+#endif
     }
     if(!reuse_cells) {
-        if(g_substep_dev_cells) {
-            gizmo_gpu_free_device(g_substep_dev_cells);
-            g_substep_dev_cells = nullptr;
-            g_substep_dev_cells_cap = 0;
-        }
         g_substep_dev_cells = (struct transport_substep_cell_compact *) gizmo_gpu_alloc_device(cells_bytes, "tsub_dev_cells");
-        if(g_substep_dev_cells) {g_substep_dev_cells_cap = n_slots;}
+        if(g_substep_dev_cells) {g_substep_dev_cells_cap = cells_alloc_cap;}
     }
     g_substep_dev_dyn   = (struct transport_substep_cell_dyn *)     gizmo_gpu_alloc_device(dyn_bytes, "tsub_dev_dyn");
     g_substep_dev_out   = (struct transport_substep_out *)          gizmo_gpu_alloc_device(out_bytes, "tsub_dev_out");
@@ -814,24 +843,35 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
     g_substep_dirty_prefix_max = 0;
     g_substep_prepacked_act_rows = 0;
     g_substep_ghost_sync_all   = 0;
+    g_substep_allow_later_full_pack = want_later_compact ? 1 : 0;
     g_substep_dev_cells_active = 1;
 
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
     g_substep_first_sparse_only = first_sparse_only;
     if(want_first_compact) {
-        const size_t geom_bytes = (size_t)n_slots * sizeof(struct transport_substep_cell_geom);
+        if(g_substep_dev_geom_cells != nullptr && g_substep_dev_geom_cap < n_slots) {
+            gizmo_gpu_free_device(g_substep_dev_geom_cells);
+            g_substep_dev_geom_cells = nullptr;
+            g_substep_dev_geom_cap = 0;
+        }
         const bool reuse_geom = (g_substep_dev_geom_cells != nullptr && g_substep_dev_geom_cap >= n_slots);
+        int geom_alloc_cap = n_slots;
+        if(!reuse_geom) {
+            const int padded = (n_slots <= INT_MAX - (n_slots >> 4) - 256) ? (n_slots + (n_slots >> 4) + 256) : n_slots;
+            const size_t cur_cells_b = (size_t)g_substep_dev_cells_cap * sizeof(struct transport_substep_cell_compact);
+            const size_t padded_b = (size_t)padded * sizeof(struct transport_substep_cell_geom);
+            if(cur_cells_b + padded_b <= GIZMO_SUBSTEP_DEV_POOL_CAP_BYTES
+               && gizmo_device_has_room(prior_cache_bytes + csr_bytes + cells_need_b + dyn_bytes + out_bytes + padded_b, 0.5)) {
+                geom_alloc_cap = padded;
+            }
+        }
+        const size_t geom_bytes = (size_t)geom_alloc_cap * sizeof(struct transport_substep_cell_geom);
         const size_t geom_need_b = reuse_geom ? 0 : geom_bytes;
         if(reuse_geom || gizmo_device_has_room(prior_cache_bytes + csr_bytes + cells_need_b + dyn_bytes + out_bytes + geom_need_b, 0.5)) {
             if(!reuse_geom) {
-                if(g_substep_dev_geom_cells) {
-                    gizmo_gpu_free_device(g_substep_dev_geom_cells);
-                    g_substep_dev_geom_cells = nullptr;
-                    g_substep_dev_geom_cap = 0;
-                }
                 g_substep_dev_geom_cells = (struct transport_substep_cell_geom *)
                     gizmo_gpu_alloc_device(geom_bytes, "tsub_dev_geom_cells");
-                if(g_substep_dev_geom_cells) {g_substep_dev_geom_cap = n_slots;}
+                if(g_substep_dev_geom_cells) {g_substep_dev_geom_cap = geom_alloc_cap;}
             }
             if(g_substep_dev_geom_cells) {
                 g_substep_first_geom_active = 1;
@@ -1355,6 +1395,7 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
         g_substep_first_any_wakeup = (int *) gizmo_gpu_alloc_device(sizeof(int), "tsub_first_any_wk");
         if(!g_substep_first_tb_active || !g_substep_first_row_wakeup || !g_substep_first_any_wakeup) {
             hydro_substep_first_geom_release();
+            if(!g_substep_allow_later_full_pack) {hydro_substep_cells_release();}
             return 0;
         }
     }
@@ -1648,6 +1689,10 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
         return;
     }
     if(!g_substep_dev_cells_packed) {
+        if(!g_substep_allow_later_full_pack) {
+            hydro_substep_cells_release();
+            return;
+        }
         if(n_rows_now <= 0) {return;} /* defer initial full pack until this rank actually runs a later substep */
         /* Pack and upload ONLY [0, n_gas) and [num_local, num_local + num_ghosts) via a retained host
          * staging buffer of size max(n_gas, num_ghosts) — skipping the [n_gas, num_local) DM/star hole

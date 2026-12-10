@@ -526,7 +526,9 @@ double rt_eqm_dust_temp_solve_impl(int i_id, double T, double Tdust_guess, doubl
      * wavefront if/else divergence and wide 10%-jump bracketing on consecutive
      * substeps where Tdust typically changes by < 1%. When the root lies beyond
      * +/- 1%, geometric 0.9 / 1.1 bracketing continues from T_probe (starting
-     * 1% closer to the root, so results stay within the solver tolerance). */
+     * closer to the previous-step temperature, which can resolve a nearer root
+     * at piecewise opacity zone boundaries or tighten convergence within the
+     * existing 1e-3*|T - Tdust| stopping criterion). */
     const double T_probe = (dEdt_guess < 0)
         ? DMAX(Tdust_floor, 0.99 * Tdust_guess)
         : DMIN(Tmax, 1.01 * Tdust_guess);

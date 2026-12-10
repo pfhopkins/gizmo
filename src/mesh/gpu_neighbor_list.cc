@@ -1913,13 +1913,19 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
     const size_t total_expected = g_step_sidx_pending_motion->size() + (size_t) n;
     /* Bulk fast path (total_expected >= SIDX_PENDING_MOTION_CAP): flush any queued pending
      * records first (which may grow g_sidx_raise_ws), then size g_sidx_raise_ws (~20 MiB max
-     * device + ~20 MiB pinned host) and capture its pointers before streaming the incoming batch
-     * with a single sidx_widen_all_levels(seg) sweep at the end. */
+     * device + ~20 MiB pinned host) and stream the incoming batch in bounded chunks. Use the
+     * touched-tiles vs BVH-size cost model to choose between per-chunk ancestor walks and a
+     * deferred full-BVH sweep so a small spill over the pending cap never sweeps the whole BVH. */
     if(total_expected >= SIDX_PENDING_MOTION_CAP) {
         GIZMO_GPU_ENSURE_ALL_FRESH();
+        const double touched_tiles = (total_expected < (size_t) seg->ntiles) ? (double) total_expected : (double) seg->ntiles;
+        const int use_bvh_sweep = (touched_tiles * seg->nlevels > SIDX_PATH_WALK_FACTOR * (double)(seg->ntiles + seg->bvh_nnodes)) ? 1 : 0;
         if(!g_step_sidx_pending_motion->empty()) {
-            if(sidx_flush_pending_motion(idx, /*defer_bvh_sweep=*/1) != 0) {return;}
-            Kokkos::fence("sidx_raise_bulk_pre");
+            if(sidx_flush_pending_motion(idx, /*defer_bvh_sweep=*/use_bvh_sweep) != 0) {return;}
+            if(use_bvh_sweep) {
+                Kokkos::fence("sidx_raise_bulk_pre");
+                if(gizmo_gpu_check_last_error("sidx_raise_members", chunk_max) != 0) {seg->rebuild_needed = 1; return;}
+            }
         }
         if(!sidx_raise_ws_ensure(chunk_max)) {seg->rebuild_needed = 1; return;}
         SidxRaiseRecord *h_rec = g_sidx_raise_ws.h_rec;
@@ -1928,7 +1934,7 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
         for(int base = 0; base < n; base += chunk_max) {
             const int nc = (n - base < chunk_max) ? (n - base) : chunk_max;
             int fault = 0;
-            if(any_applied) {
+            if(any_applied && use_bvh_sweep) {
                 Kokkos::fence("sidx_raise_bulk_reuse");
                 if(gizmo_gpu_check_last_error("sidx_raise_members", chunk_max) != 0) {seg->rebuild_needed = 1; return;}
             }
@@ -1954,14 +1960,14 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
                                               "so no search can bound where it is", __FILE__, __LINE__, __FUNCTION__);
                 return;
             }
-            if(sidx_apply_records(seg, h_rec, nc, /*defer_bvh_sweep=*/1, h_pinned) != 0) {return;}
+            if(sidx_apply_records(seg, h_rec, nc, /*defer_bvh_sweep=*/use_bvh_sweep, h_pinned) != 0) {return;}
             any_applied = 1;
         }
-        if(any_applied) {
+        if(any_applied && use_bvh_sweep) {
             Kokkos::fence("sidx_raise_bulk_done");
             if(gizmo_gpu_check_last_error("sidx_raise_members", n) != 0) {seg->rebuild_needed = 1; return;}
         }
-        if(sidx_widen_all_levels(seg) != 0) {seg->rebuild_needed = 1;}
+        if(use_bvh_sweep && sidx_widen_all_levels(seg) != 0) {seg->rebuild_needed = 1;}
         return;
     }
 
