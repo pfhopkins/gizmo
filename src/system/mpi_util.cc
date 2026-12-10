@@ -728,16 +728,20 @@ static int hier_shm_check_cgroup_headroom(uint64_t req_bytes, uint64_t margin_by
 }
 #endif
 
-int gizmo_node_cgroup_headroom_admits(long long bytes_this_rank)
+extern int gizmo_node_physical_headroom_ok(long long node_bytes);
+
+static int node_headroom_admits_impl(long long bytes_this_rank, int check_physical)
 {
     gizmo_node_comm_init();
     long long node_bytes = 0;
     const long long b_clamped = (bytes_this_rank > 0) ? bytes_this_rank : 0LL;
     int rc = MPI_Allreduce(&b_clamped, &node_bytes, 1, MPI_LONG_LONG, MPI_SUM, GizmoNodeComm);
     if(rc != MPI_SUCCESS)
-        gizmo_fatal_fast_exit(rc, "gizmo_node_cgroup_headroom_admits: node MPI_Allreduce failed");
+        gizmo_fatal_fast_exit(rc, "node_headroom_admits_impl: node MPI_Allreduce failed");
     int local_ok = 1;
-    if(node_bytes > 0)
+    if(check_physical)
+        local_ok = gizmo_node_physical_headroom_ok(node_bytes) ? 1 : 0;
+    if(local_ok && node_bytes > 0)
     {
 #if defined(__linux__)
         /* Check every allocating rank's own cgroup hierarchy (plus node rank 0) against
@@ -755,8 +759,13 @@ int gizmo_node_cgroup_headroom_admits(long long bytes_this_rank)
     int all_ok = 0;
     rc = MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
     if(rc != MPI_SUCCESS)
-        gizmo_fatal_fast_exit(rc, "gizmo_node_cgroup_headroom_admits: world MPI_Allreduce failed");
+        gizmo_fatal_fast_exit(rc, "node_headroom_admits_impl: world MPI_Allreduce failed");
     return all_ok;
+}
+
+int gizmo_node_cgroup_headroom_admits(long long bytes_this_rank)
+{
+    return node_headroom_admits_impl(bytes_this_rank, /*check_physical=*/0);
 }
 
 #if defined(__linux__) && defined(SYS_memfd_create)
@@ -765,16 +774,12 @@ static int hier_shm_check_backing_cap(uint64_t shm_add_bytes, uint64_t recv_touc
     /* Charge any new shared-memory backing (shm_add_bytes on the leader) PLUS per-rank
      * potentially untouched destination recvbuf pages (recv_touch_bytes) and page-table
      * overhead (pt_span_bytes/256 + 4 MB) that every rank may fault in during Stage 3.
-     * Both gizmo_node_headroom_admits and gizmo_node_cgroup_headroom_admits aggregate
-     * node_rank_charge across the node and verify every participating rank's cgroup
-     * hierarchy against the full node charge (covering shared job cgroups, shared
-     * non-leader ancestors, and per-rank cgroups alike). */
+     * Single node sum + single world verdict evaluates both physical/overcommit headroom
+     * and every participating rank's cgroup hierarchy against the full node charge. */
     const uint64_t pt_bytes = ((pt_span_bytes + 255ULL) / 256ULL) + 4ULL * 1024ULL * 1024ULL;
     const uint64_t per_rank_touch = recv_touch_bytes + pt_bytes;
     const uint64_t node_rank_charge = (g_hier_local_rank == 0) ? (shm_add_bytes + per_rank_touch) : per_rank_touch;
-    if(!gizmo_node_headroom_admits((long long) node_rank_charge))
-        return 0;
-    return gizmo_node_cgroup_headroom_admits((long long) node_rank_charge);
+    return node_headroom_admits_impl((long long) node_rank_charge, /*check_physical=*/1);
 }
 
 static int hier_shm_ensure_cap(uint64_t need_bytes)

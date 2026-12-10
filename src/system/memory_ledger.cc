@@ -107,10 +107,9 @@ void gizmo_kept_list_note_refused(long long bytes) {g_kept_list_refused = bytes;
    always bounds it, and a strict-commit node (vm.overcommit_memory = 2) refuses on the commit
    figure alone. Elsewhere CommitLimit is advisory and Committed_AS routinely exceeds it. A node
    whose memory cannot be read answers no. */
-int gizmo_node_headroom_admits(long long bytes_this_rank)
+/* Rank-local physical + strict-overcommit headroom check against an already-summed node_bytes. */
+int gizmo_node_physical_headroom_ok(long long node_bytes)
 {
-    long long node_bytes = 0;
-    MPI_Allreduce(&bytes_this_rank, &node_bytes, 1, MPI_LONG_LONG, MPI_SUM, GizmoNodeComm);
     long long avail_kb = 0, commit_headroom_kb = 0;
     int ok = report_node_memory_headroom(&avail_kb, &commit_headroom_kb);
     if(ok) {
@@ -122,6 +121,14 @@ int gizmo_node_headroom_admits(long long bytes_this_rank)
         if(strict_commit == 2 && commit_headroom_kb < headroom_kb) {headroom_kb = commit_headroom_kb;}
         ok = ok && (headroom_kb > 0) && (4 * node_bytes <= 1024LL * headroom_kb);
     }
+    return ok;
+}
+
+int gizmo_node_headroom_admits(long long bytes_this_rank)
+{
+    long long node_bytes = 0;
+    MPI_Allreduce(&bytes_this_rank, &node_bytes, 1, MPI_LONG_LONG, MPI_SUM, GizmoNodeComm);
+    int ok = gizmo_node_physical_headroom_ok(node_bytes);
     int all_ok = 0;
     MPI_Allreduce(&ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
     return all_ok;

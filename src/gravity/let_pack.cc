@@ -4341,9 +4341,10 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     int total_clusters = 0, total_orphans = 0, any_rank_wants_suns = 0;
     {
         /* Compute rank-uniform cluster and orphan gather byte totals BEFORE growing either
-         * receive buffer: if either gather exceeds the hierarchical shared-mapping cap,
-         * release any retained shared mapping synchronously first so a moving realloc does
-         * not commit pages while up to 512 MiB/node of optional shared backing stays resident. */
+         * receive buffer: if either gather exceeds the hierarchical shared-mapping cap OR
+         * either receive table will grow (moving realloc), release any retained shared
+         * mapping synchronously first so up to 512 MiB/node of optional shared backing does
+         * not remain resident during realloc page faults. */
         {
             uint64_t sum_clus = 0, sum_orph = 0;
             for(int r = 0; r < NTask; r++) {
@@ -4356,7 +4357,10 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
             const uint64_t orph_b = (sum_orph > UINT64_MAX / sizeof(struct LETOrphanRecord))
                                         ? UINT64_MAX
                                         : (sum_orph * (uint64_t) sizeof(struct LETOrphanRecord));
-            if(clus_b > GIZMO_ALLGATHERV_HIER_SHM_MAX_BYTES || orph_b > GIZMO_ALLGATHERV_HIER_SHM_MAX_BYTES)
+            const bool clus_will_grow = (sum_clus > 0 && sum_clus > (uint64_t) (g_cluster_all_cap > 0 ? g_cluster_all_cap : 0));
+            const bool orph_will_grow = (sum_orph > 0 && sum_orph > (uint64_t) (g_orphan_all_cap > 0 ? g_orphan_all_cap : 0));
+            if(clus_b > GIZMO_ALLGATHERV_HIER_SHM_MAX_BYTES || orph_b > GIZMO_ALLGATHERV_HIER_SHM_MAX_BYTES
+               || clus_will_grow || orph_will_grow)
                 gizmo_mpi_allgatherv_hier_release_oversized();
         }
         int clus_fail_local = 0, orph_fail_local = 0;
