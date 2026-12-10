@@ -2562,10 +2562,7 @@ void ghost_refresh_stride_plan_release_all(void)
     std::vector<int>().swap(g_stride_plan.send_slots);
     std::vector<int>().swap(g_stride_plan.recv_slots);
     for(int c = 0; c < 16; c++) {
-        std::vector<int>().swap(g_stride_plan.send_flat[c]);
-        std::vector<int>().swap(g_stride_plan.recv_flat[c]);
-        std::vector<int>().swap(g_stride_plan.send_peer_off[c]);
-        std::vector<int>().swap(g_stride_plan.recv_peer_off[c]);
+        gx_stride_flat_release_class(c);
     }
     std::vector<MPI_Request>().swap(g_stride_plan.reqs);
 }
@@ -2855,7 +2852,7 @@ int ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int ma
             for(int k = 0; k < tot_recv; k++) {rec->unpack(rflat[k], rbuf + (size_t)k * rb);}
         }
     } else {
-        /* Fallback if flat_built hit host OOM: original per-peer pack/unpack */
+        /* Fallback if flat_built hit the cap or host OOM: original per-peer pack/unpack */
         size_t r_off_b = 0;
         for(int p = 0; p < n_peers; p++) {
             const GhostStridePeer &pe = g_stride_plan.peers[(size_t)p];

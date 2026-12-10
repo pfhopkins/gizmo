@@ -2668,12 +2668,19 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
      * behind it is not something to repeat inside the loop. */
     using TeamKernel = NlrModeATeamPairKernel<Spec, DeviceCtx>;
     int team_width = 1;
+    int probe_exc = 0;
     if constexpr (nlr_mode_a_pair_policy<Spec>() == ModeAPairAssignment::TeamRowReduce) {
-        TeamKernel probe{ctx, d_actives, d_accums, offsets, neighbors, nullptr, nullptr, 0, cs};
-        team_width = nlr_mode_a_team_width<Spec>(probe);
+        try {
+            TeamKernel probe{ctx, d_actives, d_accums, offsets, neighbors, nullptr, nullptr, 0, cs};
+            team_width = nlr_mode_a_team_width<Spec>(probe);
+        } catch(const std::exception &) {
+            probe_exc = 1;
+            gizmo_request_controlled_stop(7711, "run_mode_a: team_width occupancy query failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
     }
 
-    for(int c0 = 0; c0 < N; c0 += K) {
+    for(int c0 = 0; !probe_exc && c0 < N; c0 += K) {
         const int n = (N - c0 < K) ? (N - c0) : K;
 
         /* Stage ActiveData for [c0, c0+n) into chunk-local [0,n) asynchronously on
@@ -6849,53 +6856,65 @@ static void nlr_iter_dispatch_subgroup_mode_a(NlrIterDriver<Spec>& drv, int sg)
 
             const int call_slot_base = drv.call_slot_base[sg];
             /* Enqueue staging and pair kernel back-to-back on the default in-order stream;
-             * the pair launch fences and checks device errors for both kernels together. */
-            Kokkos::parallel_for("nlr_iter_stage_active", Kokkos::RangePolicy<>(0, n_compacted), KOKKOS_LAMBDA(int k) {
-                int slot = active_set_arr[k];
-                int row  = csr_lookup[slot];
-                int i    = d_active_arr[row];
-                double h = radii_arr[slot];
-                d_actives[k] = Spec::load_active(dctx_local, call_slot_base + slot, i, h, cs_ref);
-            });
+             * the pair launch fences and checks device errors for both kernels together.
+             * Catch Kokkos launch/query exceptions so the collective ghost hooks below run. */
+            try {
+                Kokkos::parallel_for("nlr_iter_stage_active", Kokkos::RangePolicy<>(0, n_compacted), KOKKOS_LAMBDA(int k) {
+                    int slot = active_set_arr[k];
+                    int row  = csr_lookup[slot];
+                    int i    = d_active_arr[row];
+                    double h = radii_arr[slot];
+                    d_actives[k] = Spec::load_active(dctx_local, call_slot_base + slot, i, h, cs_ref);
+                });
 
-            const double t_pair_kernel_start = my_second();
-            const struct GxMotionTargetSet motion_targets = gx_motion_target_view();
+                const double t_pair_kernel_start = my_second();
+                const struct GxMotionTargetSet motion_targets = gx_motion_target_view();
 
-            /* Same two assignments as the single-pass site; see the commentary
-             * there. The only difference is the extra indirection from the
-             * compacted active set to the build-time CSR row and direct slot accum write. */
-            auto flat_kernel = KOKKOS_LAMBDA(int k) {
-                /* Captured outside the `if constexpr` below; see the single-pass site. */
-                const struct GxMotionTargetSet &targets = motion_targets;
-                int slot = active_set_arr[k];
-                int row  = csr_lookup[slot];
-                Spec::zero_accum(d_accums[slot]);
-                const ActiveData& a = d_actives[k];
-                ScatterData s{};
-                int64_t start = offsets[row], end = offsets[row + 1];
-                for (int64_t nn = start; nn < end; nn++) {
-                    int j = neighbors[nn];
-                    if constexpr (nlr_spec_writes_neighbour_motion_v<Spec>) {gx_motion_target_mark(targets, j);}
-                    IdentitySidecar id{};
-                    NeighborData nb = Spec::load_neighbor(dctx_local, j, id, a);
-                    Spec::pair_kernel(a, nb, d_accums[slot], s, cs_ref);
-                }
-            };
+                /* Same two assignments as the single-pass site; see the commentary
+                 * there. The only difference is the extra indirection from the
+                 * compacted active set to the build-time CSR row and direct slot accum write. */
+                auto flat_kernel = KOKKOS_LAMBDA(int k) {
+                    /* Captured outside the `if constexpr` below; see the single-pass site. */
+                    const struct GxMotionTargetSet &targets = motion_targets;
+                    int slot = active_set_arr[k];
+                    int row  = csr_lookup[slot];
+                    Spec::zero_accum(d_accums[slot]);
+                    const ActiveData& a = d_actives[k];
+                    ScatterData s{};
+                    int64_t start = offsets[row], end = offsets[row + 1];
+                    for (int64_t nn = start; nn < end; nn++) {
+                        int j = neighbors[nn];
+                        if constexpr (nlr_spec_writes_neighbour_motion_v<Spec>) {gx_motion_target_mark(targets, j);}
+                        IdentitySidecar id{};
+                        NeighborData nb = Spec::load_neighbor(dctx_local, j, id, a);
+                        Spec::pair_kernel(a, nb, d_accums[slot], s, cs_ref);
+                    }
+                };
 
-            if constexpr (nlr_mode_a_pair_policy<Spec>() == ModeAPairAssignment::TeamRowReduce) {
-                using TeamKernel = NlrModeATeamPairKernel<Spec, typename Spec::DeviceContext>;
-                TeamKernel fn{dctx_local, d_actives, d_accums, offsets, neighbors,
-                              active_set_arr, csr_lookup, 0, cs_ref, motion_targets};
-                const int team_width = nlr_mode_a_team_width<Spec>(fn);
-                if (team_width > 1) {
-                    nlr_mode_a_team_launch(Spec::loop_name, n_compacted, team_width, fn);
+                if constexpr (nlr_mode_a_pair_policy<Spec>() == ModeAPairAssignment::TeamRowReduce) {
+                    using TeamKernel = NlrModeATeamPairKernel<Spec, typename Spec::DeviceContext>;
+                    TeamKernel fn{dctx_local, d_actives, d_accums, offsets, neighbors,
+                                  active_set_arr, csr_lookup, 0, cs_ref, motion_targets};
+                    const int team_width = nlr_mode_a_team_width<Spec>(fn);
+                    if (team_width > 1) {
+                        nlr_mode_a_team_launch(Spec::loop_name, n_compacted, team_width, fn);
+                    } else {
+                        gizmo_gpu_kernel_launch(Spec::loop_name, n_compacted, flat_kernel);
+                    }
                 } else {
                     gizmo_gpu_kernel_launch(Spec::loop_name, n_compacted, flat_kernel);
                 }
-            } else {
-                gizmo_gpu_kernel_launch(Spec::loop_name, n_compacted, flat_kernel);
+                cpu_charge_child(CPU_PAIR_KERNEL, timediff(t_pair_kernel_start, my_second()));
+            } catch(const std::exception &) {
+                try { Kokkos::fence("nlr_iter_mode_a_launch_err"); }
+                catch(const std::exception &e) {
+                    char fmsg[256];
+                    snprintf(fmsg, sizeof(fmsg), "nlr_iter_mode_a: launch recovery fence failed: %s", e.what());
+                    gizmo_fatal_hard_exit_reviewed(7711, fmsg, __FILE__, __LINE__, __FUNCTION__);
+                }
+                gizmo_request_controlled_stop(7711, "nlr_iter_mode_a: device staging or pair kernel launch failed",
+                                              __FILE__, __LINE__, __FUNCTION__);
             }
-            cpu_charge_child(CPU_PAIR_KERNEL, timediff(t_pair_kernel_start, my_second()));
         }
     }
 
