@@ -30,6 +30,9 @@
 #define BITFLAG_SUBTREE_NOT_IMPORTED       10  /* another rank's top leaf whose owner shipped nothing because no target here would open it:
                                                   the replicated copy is used as a truncated aggregate (grav_classify_node).  Set or cleared
                                                   for every foreign top leaf at each build by let_finalize_unredirected_foreign_topleaves. */
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+#define BITFLAG_PURE_TYPE4_NODE            11  /* imported LET node whose sender-side contents were exclusively Type-4 stars; preserved when BITFLAG_TYPEPRESENT_MASK is cleared on export */
+#endif
 
 /* Which particle TYPES are present below a node, one bit per type, packed into the spare high
  * bits of the same bitflags word the topology flags use.  Stored shifted so it cannot collide

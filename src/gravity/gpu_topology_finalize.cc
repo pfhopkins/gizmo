@@ -95,12 +95,12 @@ extern "C" int gpu_topology_finalize_father(int n)
      * its prior (effectively undefined) value — using -1 is strictly safer
      * than uninitialized memory.
      *
-     * ALSO clear soa->bitflags[k] = 0 for k in [0, n).  Reason: the prior
-     * gpu_topology_writeback_to_aos in force_treebuild_single wrote u.suns
-     * into Nodes_base[].u, clobbering u.d.bitflags via the union with
-     * arbitrary garbage.  FUNR (now retired) used to reset bitflags via
-     *   Nodes[no].u.d.bitflags = multiple_flag    (forcetree.cc:964)
-     * so moment_refresh's acquire-then-mask saw clean state.  Without that
+     * ALSO clear soa->bitflags[k] = 0 for k in [0, n).  Reason: Nodes_base[]
+     * and the SoA bitflags array come from fresh or reused node storage,
+     * gpu_topology_writeback_to_aos writes only len and center, and FUNR
+     * (which previously reset Nodes[no].u.d.bitflags = multiple_flag) is
+     * retired on the GPU path.  Clearing bitflags here ensures
+     * moment_refresh's acquire-then-mask sees clean state.  Without that
      * reset, garbage TOPLEVEL/INTERNAL_TOPLEVEL bits bleed into
      * inside-topleaf nodes via moment_refresh's mask ((u.d.bitflags &
      * (TOPLEVEL|DEPENDS|INTERNAL_TOPLEVEL))) and break force_treeupdate_pseudos.
@@ -283,18 +283,30 @@ extern "C" int gpu_node_reset_ephemeral(int n)
     return 0;
 }
 
+static int *g_gpu_father_live_ptr = NULL;
+
 extern "C" int *gpu_father_alloc(int tree_particle_slots)
 {
     size_t bytes = (size_t)tree_particle_slots * sizeof(int);
     if(bytes == 0) {return NULL;}
     /* NULL on exhaustion, so the caller's controlled-stop path (force_treeallocate)
        fires instead of a hard terminate. */
-    return (int *) gizmo_gpu_alloc_shared(bytes, "tree_father");
+    int *p = (int *) gizmo_gpu_alloc_shared(bytes, "tree_father");
+    if(p) {g_gpu_father_live_ptr = p;}
+    return p;
 }
 
 extern "C" void gpu_father_free(int *p)
 {
-    if(p) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(p);}
+    if(p) {
+        if(p == g_gpu_father_live_ptr) {g_gpu_father_live_ptr = NULL;}
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(p);
+    }
+}
+
+extern "C" int gpu_father_is_shared_ptr(const int *p)
+{
+    return (p != NULL && p == g_gpu_father_live_ptr) ? 1 : 0;
 }
 
 /* Generic SharedSpace alloc/free for Nodes_base, Extnodes_base,
@@ -382,11 +394,11 @@ static hipError_t shared_prefetch(void *ptr, size_t bytes, int destination)
  *  whose length was never recorded.  Whether there is anything to do is a property of
  *  the backend: where shared space is ordinary host memory there is no migration and
  *  the release was never expensive. */
-extern "C" void gizmo_gpu_prepare_shared_for_free(void *ptr)
+extern "C" int gizmo_gpu_prepare_shared_for_free_async(void *ptr)
 {
-    if(!ptr) {return;}
+    if(!ptr) {return 0;}
     size_t bytes = shared_tracked_take(ptr);
-    if(bytes == 0) {return;}
+    if(bytes == 0) {return 0;}
 #if defined(KOKKOS_ENABLE_HIP)
     if(shared_prefetch(ptr, bytes, hipCpuDeviceId) != hipSuccess)
     {
@@ -406,11 +418,25 @@ extern "C" void gizmo_gpu_prepare_shared_for_free(void *ptr)
         }
 #endif
     }
-    /* Waits for the migration, and -- after a refused one too, whose error was cleared -- for any
-       device work still using the block, reporting an earlier asynchronous device error through the
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+extern "C" void gizmo_gpu_prepare_shared_for_free_sync(void)
+{
+#if defined(KOKKOS_ENABLE_HIP)
+    /* Waits for the queued migrations, and -- after a refused one too, whose error was cleared -- for any
+       device work still using the blocks, reporting an earlier asynchronous device error through the
        check every kernel launch uses rather than dropping it. */
     if(hipDeviceSynchronize() != hipSuccess) {gizmo_gpu_check_last_error("earlier asynchronous device work (reported while releasing a tree block)", 0);}
 #endif
+}
+
+extern "C" void gizmo_gpu_prepare_shared_for_free(void *ptr)
+{
+    if(gizmo_gpu_prepare_shared_for_free_async(ptr)) {gizmo_gpu_prepare_shared_for_free_sync();}
 }
 
 /*! Move `n` ranges of shared-space blocks to the device in one bulk migration each, and wait for

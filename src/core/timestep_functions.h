@@ -105,13 +105,11 @@ double nuclear_zoom_dilation_amplitude(double r)
 /* live dilation factor at the center of mass of tree node 'no', for drifting the node itself. Nodes
    carry no particle type, so the stars-only restriction is particle-only and does not apply here.
 
-   Nodes also carry no sink distance: Min_Distance_to_Sink is a per-particle result of the gravity
-   walk, and there is no node-level equivalent to feed the weighted-motion smoothing. So under
-   SPECIAL_POINT_WEIGHTED_MOTION (without the nuclear-zoom term, which does work for nodes) a node
-   drifts undilated while the particles it summarises drift at the smoothing weight, leaving its
-   center of mass inconsistent with them. Giving nodes that term means carrying a sink distance
-   through the tree moments. The weighted-motion module is still in development; this needs
-   resolving before it is relied on. */
+   Nodes also carry no sink distance or per-star local frame: Min_Distance_to_Sink and
+   STELLAR_DILATION_LOCAL_FRAME are per-particle results of the gravity walk, so under
+   SPECIAL_POINT_WEIGHTED_MOTION or STELLAR_DILATION_LOCAL_FRAME (without the nuclear-zoom term,
+   which does work for nodes) tree nodes drift undilated while dilated Type-4 stars drift at their
+   local-frame velocity. */
 KOKKOS_INLINE_FUNCTION
 double node_timestep_dilation_factor_at(const Vec3<double> &pos_node)
 {
@@ -740,7 +738,7 @@ void drift_position_finish(int i, const struct particle_data *pp, double dt_drif
 #if (NUMDIMS==2)
     pos[2] = 0;
 #endif
-#ifdef DILATION_FOR_STELLAR_KINEMATICS_ONLY
+#if defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY) && !defined(FREEZE_HYDRO)
     const double dilation = timestep_dilation_factor(i, pp); /* f = 1/a <= 1 */
     if(dilation < 1.) {pos += pp[i].vel_of_nearest_special * (dt_drift * (1./dilation - 1.));}
 #else
@@ -849,7 +847,7 @@ void particle_transport_velocity(int i, const struct particle_data *pp, const st
 #else
     (void)cell;
 #endif
-#ifdef DILATION_FOR_STELLAR_KINEMATICS_ONLY
+#if defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY) && !defined(FREEZE_HYDRO)
     if(f < 1.) {for(int k = 0; k < 3; k++) {u[k] += (1. - f) * (double)pp[i].vel_of_nearest_special[k];}}
 #endif
 #if (NUMDIMS == 1)
@@ -887,10 +885,27 @@ struct particle_motion_in_arrays {
 #if (SINGLE_STAR_TIMESTEPPING > 0)
     KOKKOS_INLINE_FUNCTION void fewbody_use_com_acceleration() const {pp[i].GravAccel = pp[i].COM_GravAccel;}
 #endif
-    KOKKOS_INLINE_FUNCTION void velocity_reflected(int j) const {if(pp[i].Type==0) {cell[i].VelPred[j]=pp[i].Vel[j]; cell[i].HydroAccel[j]=0;}}
+    KOKKOS_INLINE_FUNCTION void velocity_reflected(int j) const {
+        if(pp[i].Type==0) {cell[i].VelPred[j]=pp[i].Vel[j]; cell[i].HydroAccel[j]=0;}
+#ifdef DILATION_FOR_STELLAR_KINEMATICS_ONLY
+        if(pp[i].Type==4) {
+            pp[i].vel_of_nearest_special[j]=-pp[i].vel_of_nearest_special[j];
+#ifndef STELLAR_DILATION_LOCAL_FRAME
+            pp[i].acc_of_nearest_special[j]=-pp[i].acc_of_nearest_special[j];
+#endif
+        }
+#endif
+    }
     KOKKOS_INLINE_FUNCTION void add_reflected_momentum(int j, double mass_for_dp, double vel_before) const {pp[i].dp[j]+=(pp[i].Vel[j]-vel_before)*mass_for_dp;}
     KOKKOS_INLINE_FUNCTION void zero_momentum() const {pp[i].dp[0]=pp[i].dp[1]=pp[i].dp[2]=0;}
-    KOKKOS_INLINE_FUNCTION void outflow_removed_mass() const {if(pp[i].Type==0) {cell[i].Mass=0;}}
+    KOKKOS_INLINE_FUNCTION void outflow_removed_mass() const {
+        if(pp[i].Type==0) {
+            cell[i].Mass=0;
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
+            cell[i].CRShock = {};
+#endif
+        }
+    }
     /* A gas cell's radiation and cosmic-ray fluxes, and its evolved non-ideal MHD field, are mirrored with it: their normal components change sign. */
     KOKKOS_INLINE_FUNCTION void reflect_normal_fluxes(int j) const
     {
@@ -1073,7 +1088,12 @@ void apply_special_boundary_conditions_body(Motion &a, double mass_for_dp, int m
             else if(lower_hit) {x = -x0; crossings = 1; if(x >= L) {upper_hit = 1;}}
             else {x = 2 * L - x0; crossings = 1; if(x <= 0) {lower_hit = 1;}}
             /* an image exactly on a face crosses it once more if it is moving out through it */
-            const double v_image = (crossings & 1) ? -a.vel()[j] : a.vel()[j];
+            double v_face = a.vel()[j];
+#if defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY) && !defined(FREEZE_HYDRO)
+            const double dil_face = timestep_dilation_factor(a.i, a.particles());
+            if(dil_face < 1.) {v_face = dil_face * v_face + (1. - dil_face) * (double)a.stored().vel_of_nearest_special[j];}
+#endif
+            const double v_image = (crossings & 1) ? -v_face : v_face;
             if((x == 0 && reflect_lower && v_image < 0) || (x == L && reflect_upper && v_image > 0)) {crossings++;}
             if(x <= 0) {lower_hit = 1;}
             if(x >= L) {upper_hit = 1;}
@@ -1212,4 +1232,25 @@ void predict_particle_motion(struct particle_motion_prediction &m, integertime t
     (void)cell;
 #endif
     apply_special_boundary_conditions_body(m, m.mass(), 0, ti_to);
+}
+
+/* The read-only search uses this for both sides of a pair and discards particles
+   removed by the predicted motion. An invalid state differs from a removed one. */
+inline bool predict_neighbor_position(int i, struct particle_data *particles, struct gas_cell_data *cells,
+                                      integertime time, const DriftKickTableView &tables,
+                                      Vec3<double> &position, bool &alive)
+{
+    const integertime clock = particles[i].Ti_current;
+    if(clock < 0 || clock > time) {return false;}
+    if(clock == time) {
+        position = particles[i].Pos;
+        alive = particles[i].Mass > 0.;
+    } else {
+        particle_motion_prediction motion(particles, cells, i);
+        predict_particle_motion(motion, time, &tables);
+        position = motion.pos();
+        alive = motion.mass() > 0.;
+    }
+    for(int k = 0; k < 3; ++k) {if(!(position[k] - position[k] == 0.)) {return false;}}
+    return true;
 }

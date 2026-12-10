@@ -1441,6 +1441,9 @@ nlr_effective_neighbor_type_mask(const neighbor_loop_args& args,
 struct neighbor_loop_args_iterative : neighbor_loop_args {
     NlrSubgroup *subgroups;          /* host array, length num_subgroups */
     int          num_subgroups;      /* >= 1; caller short-circuits if 0 globally */
+    /* Optional output flag (nullptr = ignored): set true iff the call ran to
+     * completion and executed final writeback for every subgroup with actives. */
+    bool        *completed_out;
 };
 
 /* ============================================================================

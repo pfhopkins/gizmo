@@ -44,6 +44,7 @@
 #include "../mesh/ghost_writeback.h"
 #include "../mesh/ghost_writeback_ops.h"      /* GHOST_WRITEBACK_BUNDLE_* macros */
 #include "hydro_corridor.h"
+#include "cr_shock_finder.h"
 #include "hydro_force_loop.h"
 
 
@@ -82,15 +83,28 @@ GHOST_WRITEBACK_BUNDLE_END(hydro_force)
 /* ============================================================================
  * DeviceContext lifecycle.
  *
- * populate_device_context: allocate UVM TimeBinActive_uvm[TIMEBINS] + the
- *   single-int need_wakeup_uvm; copy host TimeBinActive[] into the UVM
- *   array; init need_wakeup to 0.
+ * populate_device_context: acquire pooled UVM TimeBinActive_uvm[TIMEBINS] +
+ *   single-int need_wakeup_uvm (safe because HydroForceSpec calls never nest
+ *   concurrently on a rank); copy host TimeBinActive[] and init need_wakeup=0.
  *
  * cleanup_device_context: OR the device-set wakeup flag into the global
  *   NeedToWakeupParticles_local (the AGS pattern — call-level event
  *   propagation lives here, not in apply_active_writeback or the
- *   toplevel caller). Free both UVM allocations.
+ *   toplevel caller). Keep pooled UVM slots for reuse (released before
+ *   Kokkos::finalize() via hydro_force_device_ctx_pool_release()).
  * ========================================================================== */
+
+/* Persistent tiny SharedSpace pool for TimeBinActive_uvm[TIMEBINS] + need_wakeup_uvm[1]
+ * (released before Kokkos::finalize() via hydro_force_device_ctx_pool_release()). */
+static int *g_hf_tb_uvm = nullptr;
+static int *g_hf_nw_uvm = nullptr;
+static int  g_hf_last_call_had_wakeup = 1;   /* conservative default; cleared by cleanup_device_context when *need_wakeup_uvm==0 */
+
+void hydro_force_device_ctx_pool_release(void)
+{
+    if(g_hf_nw_uvm) { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_hf_nw_uvm); g_hf_nw_uvm = nullptr; }
+    if(g_hf_tb_uvm) { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_hf_tb_uvm); g_hf_tb_uvm = nullptr; }
+}
 
 void HydroForceSpec::populate_device_context(const neighbor_loop_args& args,
                                               DeviceContext& ctx)
@@ -106,8 +120,10 @@ void HydroForceSpec::populate_device_context(const neighbor_loop_args& args,
         ctx.TimeBinActive_uvm = new (std::nothrow) int[TIMEBINS];
         ctx.need_wakeup_uvm = new (std::nothrow) int[1];
     } else {
-        ctx.TimeBinActive_uvm = (int *) gizmo_gpu_alloc_shared(TIMEBINS * sizeof(int), NULL);
-        ctx.need_wakeup_uvm = (int *) gizmo_gpu_alloc_shared(sizeof(int), NULL);
+        if(!g_hf_tb_uvm) { g_hf_tb_uvm = (int *) gizmo_gpu_alloc_shared(TIMEBINS * sizeof(int), "hf_timebin_uvm"); }
+        if(!g_hf_nw_uvm) { g_hf_nw_uvm = (int *) gizmo_gpu_alloc_shared(sizeof(int), "hf_wakeup_uvm"); }
+        ctx.TimeBinActive_uvm = g_hf_tb_uvm;
+        ctx.need_wakeup_uvm   = g_hf_nw_uvm;
     }
     if(!ctx.TimeBinActive_uvm || !ctx.need_wakeup_uvm) {
         ctx.populate_failed = 1;
@@ -170,14 +186,19 @@ void HydroForceSpec::cleanup_device_context(const neighbor_loop_args& /*args*/,
     }
 #endif
     if(ctx.need_wakeup_uvm) {
-        if(*ctx.need_wakeup_uvm) { NeedToWakeupParticles_local = 1; }
+        if(*ctx.need_wakeup_uvm) {
+            NeedToWakeupParticles_local = 1;
+            g_hf_last_call_had_wakeup = 1;
+        } else if(!ctx.populate_failed) {
+            g_hf_last_call_had_wakeup = 0;
+        }
         if(ctx.host_only) { delete[] ctx.need_wakeup_uvm; }
-        else              { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.need_wakeup_uvm); }
+        else if(ctx.need_wakeup_uvm != g_hf_nw_uvm) { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.need_wakeup_uvm); }
         ctx.need_wakeup_uvm = nullptr;
     }
     if(ctx.TimeBinActive_uvm) {
         if(ctx.host_only) { delete[] ctx.TimeBinActive_uvm; }
-        else              { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.TimeBinActive_uvm); }
+        else if(ctx.TimeBinActive_uvm != g_hf_tb_uvm) { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.TimeBinActive_uvm); }
         ctx.TimeBinActive_uvm = nullptr;
     }
 }
@@ -199,12 +220,18 @@ void HydroForceSpec::cleanup_device_context(const neighbor_loop_args& /*args*/,
 
 /* ghost_write_detector_begin/end: runner default (loop_name = "hydro_force"). */
 
-void HydroForceSpec::ghost_writeback_begin(const neighbor_loop_args& /*args*/,
+void HydroForceSpec::ghost_writeback_begin(const neighbor_loop_args& args,
                                             const NeighborLoopPlan& /*plan*/)
 {
+    /* Conservative default for this call: zero-active ranks cannot wake any ghost,
+     * while active ranks stay at 1 until cleanup_device_context confirms *need_wakeup_uvm==0. */
+    g_hf_last_call_had_wakeup = (args.num_active > 0) ? 1 : 0;
     int num_ghosts = ghost_get_num_ghosts();
     int num_local  = ghost_get_num_local();
     if(num_ghosts > 0) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, num_ghosts))
+#endif
         for(int g = 0; g < num_ghosts; g++) {
             int j = num_local + g;
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
@@ -212,15 +239,22 @@ void HydroForceSpec::ghost_writeback_begin(const neighbor_loop_args& /*args*/,
 #endif
             P[j].wakeup = 0;
         }
-        gpu_particles_arena_invalidate();
     }
+    /* ghost_writeback_begin_bundle snapshots the pre-zeroed ghosts and calls
+     * gpu_particles_arena_invalidate() once when num_ghosts > 0. */
     ghost_writeback_begin_bundle(hydro_force_ghost_writeback_bundle_ptr());
 }
 
 void HydroForceSpec::ghost_writeback_end(const neighbor_loop_args& /*args*/,
                                           const NeighborLoopPlan& /*plan*/)
 {
-    ghost_writeback_end_bundle(hydro_force_ghost_writeback_bundle_ptr());
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+    /* MFV bundle also carries CellP[j].dMass, which can be non-zero without any wakeup. */
+    const int skip_local_scan = 0;
+#else
+    const int skip_local_scan = (g_hf_last_call_had_wakeup == 0) ? 1 : 0;
+#endif
+    ghost_writeback_end_bundle_ex(hydro_force_ghost_writeback_bundle_ptr(), skip_local_scan);
 }
 
 /* ============================================================================
@@ -410,7 +444,7 @@ void HydroForceSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
 #endif
 #ifdef COSMIC_RAY_FLUID
     CellP[i].Face_DivVel_ForAdOps += out->Face_DivVel_ForAdOps;
-#if defined(CRFLUID_INJECTION_AT_SHOCKS)
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)
     CellP[i].DtCREgyNewInjectionFromShocks += out->DtCREgyNewInjectionFromShocks;
 #endif
     for(k = 0; k < N_CR_PARTICLE_BINS; k++) {
@@ -771,6 +805,10 @@ void hydro_force(void)
         }
         run_neighbor_loop<HydroForceSpec>(args);
     }
+
+    /* Model 2 requests authoritative shock endpoints to estimate crossing
+     * balances. The closing kick and cooling pay them from applied heat. */
+    cr_shock_surface_reconstruction();
 
     double t_postloop_start = my_second();
     hydro_final_operations_and_cleanup();

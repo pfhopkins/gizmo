@@ -134,8 +134,11 @@ void gpu_leaf_mirror_note_slots_moved(void) {g_leaf_slots_moved++;}
 
 void gpu_leaf_mirror_release(void)
 {
-    if(g_leaf_pos)  {gizmo_gpu_free_device(g_leaf_pos);  g_leaf_pos = nullptr;}
-    if(g_leaf_type) {gizmo_gpu_free_device(g_leaf_type); g_leaf_type = nullptr;}
+    if(g_leaf_pos || g_leaf_type) {
+        Kokkos::fence("gpu_leaf_mirror_release");
+        if(g_leaf_pos)  {gizmo_gpu_free_device_unfenced(g_leaf_pos);  g_leaf_pos = nullptr;}
+        if(g_leaf_type) {gizmo_gpu_free_device_unfenced(g_leaf_type); g_leaf_type = nullptr;}
+    }
     gpu_dirty_tracker_unregister(g_leaf_dirty); g_leaf_dirty = -1;
     g_leaf_capacity = 0;
     g_leaf_slots_moved_filled = 0;
@@ -319,13 +322,13 @@ static void sidx_segment_free(gpu_index_segment_t *seg)
        seg->d_shear_folds || seg->looseness) {
         Kokkos::fence();
     }
-    if(seg->d_compact_xyzh) {gizmo_gpu_free_device(seg->d_compact_xyzh);}
-    if(seg->d_pool) {gizmo_gpu_free_device(seg->d_pool);}
-    if(seg->d_bvh) {gizmo_gpu_free_device(seg->d_bvh);}
-    if(seg->d_tiles) {gizmo_gpu_free_device(seg->d_tiles);}
-    if(seg->d_slot_of) {gizmo_gpu_free_device(seg->d_slot_of);}
-    if(seg->d_level_nodes) {gizmo_gpu_free_device(seg->d_level_nodes);}
-    if(seg->d_shear_folds) {gizmo_gpu_free_device(seg->d_shear_folds);}
+    if(seg->d_compact_xyzh) {gizmo_gpu_free_device_unfenced(seg->d_compact_xyzh);}
+    if(seg->d_pool) {gizmo_gpu_free_device_unfenced(seg->d_pool);}
+    if(seg->d_bvh) {gizmo_gpu_free_device_unfenced(seg->d_bvh);}
+    if(seg->d_tiles) {gizmo_gpu_free_device_unfenced(seg->d_tiles);}
+    if(seg->d_slot_of) {gizmo_gpu_free_device_unfenced(seg->d_slot_of);}
+    if(seg->d_level_nodes) {gizmo_gpu_free_device_unfenced(seg->d_level_nodes);}
+    if(seg->d_shear_folds) {gizmo_gpu_free_device_unfenced(seg->d_shear_folds);}
     if(seg->h_level_offsets) {Kokkos::kokkos_free<Kokkos::HostSpace>(seg->h_level_offsets);}
     if(seg->looseness) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(seg->looseness);}
     if(seg == &g_step_sidx.owned) {sidx_clear_pending_motion();}
@@ -2259,7 +2262,6 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                            int64_t max_pairs,
                            int *fit_sources)
 {
-    GIZMO_GPU_ENSURE_ALL_FRESH();
     if(fit_sources) {*fit_sources = num_active;}
 
     gnl->num_active = num_active;
@@ -2316,17 +2318,15 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
         return;
     }
     /* Early-out: with no active particles there is nothing to search.
-     * Skip the SIDX build/refresh AND all kernel launches.  Allocate 1-element
-     * stubs so the caller's gpu_ngb_list_free path is well-defined (it always
-     * frees neighbors/offsets/d_active). */
+     * Skip GIZMO_GPU_ENSURE_ALL_FRESH(), the SIDX build/refresh, and all kernel launches.
+     * Only offsets[0]=0 is allocated (neighbors stays NULL since total_pairs==0 and every
+     * consumer/free checks total_pairs>0 / neighbors!=NULL), avoiding per-step device stub
+     * alloc/free fences on zero-active ranks. */
     if(num_active == 0) {
-        gnl->d_active  = (int *) ngl_alloc_shared(sizeof(int), "ngl_pairs_active_stub");
+        gnl->d_active  = NULL;
         gnl->offsets   = (int64_t *) ngl_alloc_shared(sizeof(int64_t), "ngl_pairs_offsets_stub");
-        gnl->neighbors = (int *) ngl_alloc_device(sizeof(int), "ngl_pairs_neighbors_stub");
-        /* Single elements: failing these means the node has no memory left at all.
-         * The empty list is the same one every other exhausted allocation here
-         * hands back, so the callers need no separate case. */
-        if(!gnl->d_active || !gnl->offsets || !gnl->neighbors) {
+        gnl->neighbors = NULL;
+        if(!gnl->offsets) {
             ngl_build_leave_empty(gnl, num_active, NULL, NULL, NULL, NULL,
                                   "the empty-list placeholders", sizeof(int64_t));
             cpu_charge_child(CPU_NGB_BUILD, cpu_minus_children(timediff(t_entry, my_second()), cpu_rows_child0));
@@ -2337,6 +2337,8 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
         cpu_charge_child(CPU_NGB_BUILD, cpu_minus_children(timediff(t_entry, my_second()), cpu_rows_child0));
         return;
     }
+
+    GIZMO_GPU_ENSURE_ALL_FRESH();
 
     /* Use cached spatial index if available, otherwise build fresh.
      * If caller provided a cached_idx but it's not yet built, populate it (this
@@ -3078,11 +3080,22 @@ void gpu_build_symmetric_neighbor_list(struct particle_data *P_host, int num_tot
      * gpu_nl.neighbors is DEVICE_SPACE (CudaSpace) → must use deep_copy, not host memcpy. */
     memcpy(out->offsets, gpu_nl.offsets, (size_t)(num_active + 1) * sizeof(int64_t));
     if(gpu_nl.total_pairs > 0) {
-        Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
-            h_neighbors(out->neighbors, (size_t)gpu_nl.total_pairs);
-        Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
-            d_neighbors(gpu_nl.neighbors, (size_t)gpu_nl.total_pairs);
-        Kokkos::deep_copy(h_neighbors, d_neighbors);
+        if(!gizmo_gpu_copy_from_device_staged(out->neighbors, gpu_nl.neighbors,
+                                              (size_t)gpu_nl.total_pairs * sizeof(int))) {
+            /* Staged D2H already drained the stream and requested controlled stop 90009001;
+             * release the heap neighbors block with zero fallback allocation and debit its full
+             * kept-list ledger charge immediately (free_neighbor_list skips debit when NULL). */
+            if(out->on_heap) {
+                free(out->neighbors);
+                out->neighbors = NULL;
+                gizmo_kept_list_grow(-(long long)neighbors_bytes);
+            }
+            memset(out->offsets, 0, (size_t)(num_active + 1) * sizeof(int64_t));
+            out->total_pairs = 0;
+            gpu_ngb_list_free(&gpu_nl);
+            if(keep_device) {gpu_ngb_list_free(keep_device);}
+            return;
+        }
     }
 
 
@@ -3140,11 +3153,13 @@ void gpu_build_cross_type_neighbor_list(struct particle_data *P_host, int num_to
     /* See gpu_build_symmetric_neighbor_list for why neighbors needs deep_copy. */
     memcpy(out->offsets, gpu_nl.offsets, (size_t)(num_active + 1) * sizeof(int64_t));
     if(gpu_nl.total_pairs > 0) {
-        Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
-            h_neighbors(out->neighbors, (size_t)gpu_nl.total_pairs);
-        Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
-            d_neighbors(gpu_nl.neighbors, (size_t)gpu_nl.total_pairs);
-        Kokkos::deep_copy(h_neighbors, d_neighbors);
+        if(!gizmo_gpu_copy_from_device_staged(out->neighbors, gpu_nl.neighbors,
+                                              (size_t)gpu_nl.total_pairs * sizeof(int))) {
+            memset(out->offsets, 0, (size_t)(num_active + 1) * sizeof(int64_t));
+            out->total_pairs = 0;
+            gpu_ngb_list_free(&gpu_nl);
+            return;
+        }
     }
 
     /* Free GPU temporaries. */
@@ -3612,14 +3627,16 @@ static Kokkos::DefaultExecutionSpace *gx_mode_d_copy_instance = NULL;
 /* The exchange's evaluation queue, made with the copy queue, and the completion event of each evaluation buffer. */
 static Kokkos::DefaultExecutionSpace *gx_mode_d_eval_instance = NULL;
 static GizmoGpuEvent gx_mode_d_eval_events[MODE_D_EVAL_EVENTS];
+static GizmoGpuEvent gx_mode_d_copy_events[MODE_D_COPY_EVENTS];
+static constexpr size_t GX_MODE_D_STAGING_ALLOC_BYTES = GX_MODE_D_STAGING_BYTES + 64;
 
 int gx_mode_d_staging_acquire(void)
 {
     if(gx_mode_d_staging_base) {return 0;}
     if(gx_mode_d_staging_refused) {return 1;}
-    gx_mode_d_staging_base = (char *) gizmo_gpu_alloc_pinned_host(GX_MODE_D_STAGING_BYTES, "ngl_moded_staging");
+    gx_mode_d_staging_base = (char *) gizmo_gpu_alloc_pinned_host(GX_MODE_D_STAGING_ALLOC_BYTES, "ngl_moded_staging");
     if(!gx_mode_d_staging_base) {return 1;}
-    gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, (long long) GX_MODE_D_STAGING_BYTES);
+    gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, (long long) GX_MODE_D_STAGING_ALLOC_BYTES);
     try {
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
         const auto instances = Kokkos::Experimental::partition_space(Kokkos::DefaultExecutionSpace(), 1, 1);
@@ -3634,23 +3651,31 @@ int gx_mode_d_staging_acquire(void)
         timing_breakdown_register_instance(*gx_mode_d_copy_instance);
         timing_breakdown_register_instance(*gx_mode_d_eval_instance);
     }
-    int events_made = 0;
+    int events_made = 0, copy_events_made = 0;
     if(gx_mode_d_copy_instance && gx_mode_d_eval_instance) {
         for(; events_made < MODE_D_EVAL_EVENTS; events_made++) {if(gx_mode_d_eval_events[events_made].create() != 0) {break;}}
+        if(events_made == MODE_D_EVAL_EVENTS) {
+            for(; copy_events_made < MODE_D_COPY_EVENTS; copy_events_made++) {if(gx_mode_d_copy_events[copy_events_made].create() != 0) {break;}}
+        }
     }
-    if(events_made < MODE_D_EVAL_EVENTS) {
+    if(events_made < MODE_D_EVAL_EVENTS || copy_events_made < MODE_D_COPY_EVENTS) {
+        for(int k = 0; k < copy_events_made; k++) {gx_mode_d_copy_events[k].destroy();}
         for(int k = 0; k < events_made; k++) {gx_mode_d_eval_events[k].destroy();}
         delete gx_mode_d_copy_instance; gx_mode_d_copy_instance = NULL;
         delete gx_mode_d_eval_instance; gx_mode_d_eval_instance = NULL;
         gizmo_gpu_free_pinned_host(gx_mode_d_staging_base); gx_mode_d_staging_base = NULL;
-        gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, -(long long) GX_MODE_D_STAGING_BYTES); return 1;
+        gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, -(long long) GX_MODE_D_STAGING_ALLOC_BYTES); return 1;
     }
+    *(int *)(gx_mode_d_staging_base + GX_MODE_D_STAGING_BYTES) = 0;
     return 0;
 }
 
 const Kokkos::DefaultExecutionSpace &gx_mode_d_copy_space(void) {return *gx_mode_d_copy_instance;}
 const Kokkos::DefaultExecutionSpace &gx_mode_d_eval_space(void) {return *gx_mode_d_eval_instance;}
 GizmoGpuEvent &gx_mode_d_eval_event(int k) {return gx_mode_d_eval_events[k];}
+GizmoGpuEvent &gx_mode_d_copy_event(int role, int slot) {return gx_mode_d_copy_events[role * GX_MODE_D_SLOTS_PER_ROLE + slot];}
+GizmoGpuEvent &gx_mode_d_batch_fill_event(int batch) {return gx_mode_d_copy_events[GX_MODE_D_STAGING_ROLES * GX_MODE_D_SLOTS_PER_ROLE + batch];}
+int *gx_mode_d_walk_word_host(void) {return gx_mode_d_staging_base ? (int *)(gx_mode_d_staging_base + GX_MODE_D_STAGING_BYTES) : NULL;}
 
 void gx_mode_d_staging_mark_unavailable(void)
 {
@@ -3670,12 +3695,13 @@ void gx_mode_d_staging_release(void)
 {
     if(!gx_mode_d_staging_base) {return;}
     Kokkos::fence("gx_mode_d_staging_release");   /* copies from or into it may still be enqueued */
+    for(int k = 0; k < MODE_D_COPY_EVENTS; k++) {gx_mode_d_copy_events[k].destroy();}
     for(int k = 0; k < MODE_D_EVAL_EVENTS; k++) {gx_mode_d_eval_events[k].destroy();}
     delete gx_mode_d_copy_instance; gx_mode_d_copy_instance = NULL;
     delete gx_mode_d_eval_instance; gx_mode_d_eval_instance = NULL;
     gizmo_gpu_free_pinned_host(gx_mode_d_staging_base);
     gx_mode_d_staging_base = NULL;
-    gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, -(long long) GX_MODE_D_STAGING_BYTES);
+    gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, -(long long) GX_MODE_D_STAGING_ALLOC_BYTES);
 }
 
 /* The top-leaf map (see gpu_neighbor_list.h): one device array per tree, built on first use after a build. */
@@ -3687,7 +3713,7 @@ static int  gx_top_leaf_map_given_up = 0;   /* refused or discarded for the curr
 
 void gx_top_leaf_map_release(void)
 {
-    if(gx_top_leaf_map) {Kokkos::fence("gx_top_leaf_map_release"); gizmo_gpu_free_device(gx_top_leaf_map);}
+    if(gx_top_leaf_map) {Kokkos::fence("gx_top_leaf_map_release"); gizmo_gpu_free_device_unfenced(gx_top_leaf_map);}
     gx_top_leaf_map = NULL; gx_top_leaf_map_cap = 0; gx_top_leaf_map_span = 0; gx_top_leaf_map_built = 0;
 }
 

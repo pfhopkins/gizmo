@@ -215,8 +215,7 @@ int main(int argc, char **argv)
 	         argv[1], (int) strlen(argv[1]), (int) sizeof(ParameterFile) - 1);
 	  fflush(stdout);
 	}
-      MPI_Finalize();
-      exit(1);
+      gizmo_clean_exit(1);
     }
   strcpy(ParameterFile, argv[1]);
 

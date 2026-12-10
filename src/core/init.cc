@@ -287,6 +287,14 @@ void init(void)
            here on every startup path, since All.Time equals All.TimeBegin until the first step, but
            writing it this way keeps the seed correct if that ever stops holding. Each timestep
            assignment re-freezes the value thereafter. */
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+        P[i].StellarDilationCandidate = 1;
+        P[i].StellarDilationRadius = (P[i].Type == 4) ? (MyFloat)(4.0 * ForceSoftening_KernelRadius(i)) : 0;
+        P[i].StellarDilationCharAccel = 0;
+        P[i].StellarDilationBoundWeight = 0;
+        P[i].vel_of_nearest_special = P[i].Vel;
+        P[i].acc_of_nearest_special = {};
+#endif
         P[i].TimestepDilationFactor = return_timestep_dilation_factor(i, P);
 #endif
         if(header.flag_ic_info != FLAG_SECOND_ORDER_ICS) {P[i].OldAcc = 0;}	/* Do not zero in 2lpt case as masses are stored here */
@@ -342,6 +350,10 @@ void init(void)
 #endif
 #endif
 #if defined(SINK_PARTICLES) && defined(SINK_WIND_SPAWN) /* the guard the reservoirs are declared under */
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+            /* Type-4 pending masses are carried by binary restarts only. */
+            if(P[i].Type == 4) {P[i].unspawned_snia_mass = P[i].unspawned_wind_mass = 0;}
+#endif
             /* spawn reservoirs of a sink read from an IC rather than formed in-run would otherwise hold whatever
                was in the slot: both are skipped by read_ic on a fresh start and read back on a snapshot restart */
             if(RestartFlag == 0)
@@ -398,26 +410,24 @@ void init(void)
 #endif
         
 #if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
-        if(P[i].Type == 0)
-        {
-            if(!(isfinite(P[i].Grain_Size) && P[i].Grain_Size > 0))
-                P[i].Grain_Size = All.Grain_Size_Min;
-#ifdef GRAIN_EVOLUTION
-            double grain_composition_sum = 0;
-            int grain_composition_valid = 1;
-            for(int s = 0; s < GRAIN_NUM_SPECIES; s++) {
-                if(!isfinite(P[i].Composition[s]) || P[i].Composition[s] < 0)
-                    grain_composition_valid = 0;
-                grain_composition_sum += P[i].Composition[s];
-            }
-            if(!grain_composition_valid || !(grain_composition_sum > 0)) {
-                for(int s = 0; s < GRAIN_NUM_SPECIES; s++) P[i].Composition[s] = 0;
-                P[i].Composition[0] = 1; /* refractory silicate default */
-            } else {
-                for(int s = 0; s < GRAIN_NUM_SPECIES; s++)
-                    P[i].Composition[s] /= grain_composition_sum;
-            }
+        if(P[i].Type==0 && !(isfinite(P[i].Grain_Size) && P[i].Grain_Size>0))
+            P[i].Grain_Size=All.Grain_Size_Min;
 #endif
+#if defined(CBE_INTEGRATOR_DUST) && defined(GRAIN_EVOLUTION)
+        if(
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+           P[i].Type==0 ||
+#endif
+           (CBE_INTEGRATOR_MASSIVE_DOES_TYPE(P[i].Type) && IS_DUST_GRAIN(P[i].Type)))
+        {
+            double sum=0;
+            bool valid=true;
+            for(int s=0;s<GRAIN_NUM_SPECIES;s++) {
+                valid=valid && isfinite(P[i].Composition[s]) && P[i].Composition[s]>=0;
+                sum+=P[i].Composition[s];
+            }
+            for(int s=0;s<GRAIN_NUM_SPECIES;s++)
+                P[i].Composition[s]=(valid && sum>0)?P[i].Composition[s]/sum:(s==0);
         }
 #endif
 
@@ -859,8 +869,15 @@ void init(void)
 #endif
 #ifdef COSMIC_RAY_FLUID
         if(RestartFlag == 0) {for(j=0;j<N_CR_PARTICLE_BINS;j++) {CellP[i].CosmicRayEnergy[j] = 0;}}
-#if defined(CRFLUID_INJECTION_AT_SHOCKS)
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)
         if(RestartFlag != 1) {CellP[i].DtCREgyNewInjectionFromShocks = 0;}
+#elif defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
+        /* Binary restarts preserve the cell struct. Snapshot/IC restarts have
+           no event-history block, so deliberately begin with no guard. */
+        if(RestartFlag != 1) {CellP[i].CRShock = {};}
+#if defined(COOLING) && !defined(COOLING_OPERATOR_SPLIT)
+        CellP[i].CRShockCoolingPayment = 0.;
+#endif
 #endif
 #if defined(SINK_CR_INJECTION_AT_TERMINATION)
         if(RestartFlag != 1) {CellP[i].Sink_CR_Energy_Available_For_Injection = 0;}

@@ -46,6 +46,7 @@ static int block_written_in_snapshot(enum iofields blocknr)
 #ifdef MHD_NON_IDEAL_EVOLVED_FLUX
     if(blocknr == IO_NONIDEAL_FLUX && All.SnapFormat != 3) {return 0;} /* written to HDF5 snapshots only: legacy binary formats never carry it */
 #endif
+    if(blocknr == IO_SPAWNED_EJECTA_ORIGIN && All.SnapFormat != 3) {return 0;}
     return blockpresent(blocknr);
 }
 
@@ -688,6 +689,17 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
                     *ip_int++ = (int) P[pindex].MHD_PIC_SubType;
                     n++;
                 }
+#endif
+            break;
+
+        case IO_SPAWNED_EJECTA_ORIGIN:
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+            for(n = 0; n < pc; pindex++) {
+                if(P[pindex].Type == type) {
+                    *ip_int++ = (P[pindex].ID == All.SpawnedWindCellID) ? (int) CellP[pindex].SpawnedEjectaOrigin : 0;
+                    n++;
+                }
+            }
 #endif
             break;
 
@@ -1926,7 +1938,7 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
             break;
             
         case IO_RAD_FLUX:
-#if defined(OUTPUT_RT_RAD_FLUX) && defined(RT_EVOLVE_FLUX)
+#if defined(OUTPUT_RT_RAD_FLUX) && (defined(RT_EVOLVE_FLUX) || defined(CBE_INTEGRATOR_RADIATION))
             for(n = 0; n < pc; pindex++)
                 if(P[pindex].Type == type)
                 {
@@ -2305,6 +2317,7 @@ int get_bytes_per_blockelement(enum iofields blocknr, int mode)
         case IO_EOSCOMP:
         case IO_EOSPHASE:
         case IO_STAGE_PROTOSTAR:
+        case IO_SPAWNED_EJECTA_ORIGIN:
         case IO_FLUIDTYPE:
             bytes_per_blockelement = sizeof(int);
             break;
@@ -2674,6 +2687,7 @@ int get_datatype_in_block(enum iofields blocknr)
         case IO_EOSCOMP:
         case IO_EOSPHASE:
         case IO_STAGE_PROTOSTAR:
+        case IO_SPAWNED_EJECTA_ORIGIN:
         case IO_FLUIDTYPE:
             typekey = 0;		/* native int */
             break;
@@ -2774,6 +2788,7 @@ int get_values_per_blockelement(enum iofields blocknr)
         case IO_GRAINSIZE:
         case IO_DUST_TO_GAS:
         case IO_GRAINTYPE:
+        case IO_SPAWNED_EJECTA_ORIGIN:
         case IO_FLUIDTYPE:
         case IO_DELAYTIME:
         case IO_HSMS:
@@ -3111,6 +3126,7 @@ long long get_particles_in_block(enum iofields blocknr, int *typelist, const lon
         case IO_DUST_TEMP:
         case IO_RAD_FLUX:
         case IO_EDDINGTON_TENSOR:
+        case IO_SPAWNED_EJECTA_ORIGIN:
         case IO_U:
         case IO_RHO:
         case IO_NE:
@@ -3358,7 +3374,7 @@ int blockpresent(enum iofields blocknr)
             break;
 
         case IO_RAD_FLUX:
-#if defined(OUTPUT_RT_RAD_FLUX) && defined(RT_EVOLVE_FLUX)
+#if defined(OUTPUT_RT_RAD_FLUX) && (defined(RT_EVOLVE_FLUX) || defined(CBE_INTEGRATOR_RADIATION))
             return 1;
 #endif
             break;
@@ -3389,7 +3405,7 @@ int blockpresent(enum iofields blocknr)
             break;
 
         case IO_GRAIN_COMPOSITION:
-#if defined(GRAIN_EVOLUTION) && defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+#if defined(GRAIN_EVOLUTION) && defined(CBE_INTEGRATOR_DUST)
             return 1;
 #endif
             break;
@@ -3402,6 +3418,12 @@ int blockpresent(enum iofields blocknr)
 
         case IO_GRAINTYPE:
 #ifdef PIC_MHD
+            return 1;
+#endif
+            break;
+
+        case IO_SPAWNED_EJECTA_ORIGIN:
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
             return 1;
 #endif
             break;
@@ -4145,6 +4167,9 @@ void get_Tab_IO_Label(enum iofields blocknr, char *label)
         case IO_GRAINTYPE:
             strncpy(label, "GRTP", 4);
             break;
+        case IO_SPAWNED_EJECTA_ORIGIN:
+            strncpy(label, "SEOR", 4);
+            break;
         case IO_FLUIDTYPE:
             strncpy(label, "FLTP", 4);
             break;
@@ -4643,6 +4668,9 @@ void get_dataset_name(enum iofields blocknr, char *buf)
             break;
         case IO_GRAINTYPE:
             strcpy(buf, "PICParticleType");
+            break;
+        case IO_SPAWNED_EJECTA_ORIGIN:
+            strcpy(buf, "SpawnedEjectaOrigin");
             break;
         case IO_FLUIDTYPE:
             strcpy(buf, "FluidType");

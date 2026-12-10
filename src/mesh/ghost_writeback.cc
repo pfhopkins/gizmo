@@ -61,9 +61,9 @@
  * so no reverse-comm is needed. The runner's nlr_path_uses_imported_ghosts
  * predicate gates the begin_bundle/end_bundle calls to Mode A only.
  *
- * Legacy invalidation timing preserved exactly:
+ * Legacy invalidation timing preserved (with zero-record short-circuit):
  *   begin: arena_invalidate only when num_ghosts > 0
- *   end:   arena_invalidate only when NTask > 1
+ *   end:   arena_invalidate when NTask > 1 and at least one rank sends a record
  *   end:   register_writeback always (when bundle non-empty)
  * ========================================================================== */
 
@@ -81,6 +81,11 @@ void ghost_writeback_begin_bundle(const struct ghost_writeback_bundle *bundle)
 }
 
 void ghost_writeback_end_bundle(const struct ghost_writeback_bundle *bundle)
+{
+    ghost_writeback_end_bundle_ex(bundle, 0);
+}
+
+void ghost_writeback_end_bundle_ex(const struct ghost_writeback_bundle *bundle, int skip_local_scan)
 {
     if (!bundle || bundle->n_callbacks == 0) return;  /* strict no-op */
 
@@ -120,10 +125,10 @@ void ghost_writeback_end_bundle(const struct ghost_writeback_bundle *bundle)
      * OpenMP thread is caught in-region and falls back cleanly to the serial pass. */
     struct WritebackHit { int g; int c; };
     std::vector<std::vector<WritebackHit>> thread_hits;
-    bool have_compact_hits = false;
+    bool have_compact_hits = (skip_local_scan != 0);
 
 #ifdef _OPENMP
-    const int use_omp = (send_count != NULL && num_ghosts > 0
+    const int use_omp = (!skip_local_scan && send_count != NULL && num_ghosts > 0
                          && gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) num_ghosts));
 #else
     const int use_omp = 0;
@@ -260,9 +265,10 @@ void ghost_writeback_end_bundle(const struct ghost_writeback_bundle *bundle)
     int *pack_progress = send_layout_ok ? (int *) calloc((size_t)N * NTask, sizeof(int)) : NULL;
     if (!send_buf || !pack_progress) {send_layout_ok = 0;}
     {
-        int send_ok_all = 0;
-        MPI_Allreduce(&send_layout_ok, &send_ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-        if (!send_ok_all) {
+        int wb_flags_local[2]  = {send_layout_ok ? 0 : 1, (local_records_sent > 0) ? 1 : 0};
+        int wb_flags_global[2] = {0, 0};
+        MPI_Allreduce(wb_flags_local, wb_flags_global, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if (wb_flags_global[0]) {
             if (!send_layout_ok) {
                 fprintf(stderr, "ghost_writeback_end_bundle: rank %d send/count layout overflow or OOM (total_send_bytes=%zu)\n",
                         ThisTask, total_send_bytes);
@@ -273,6 +279,18 @@ void ghost_writeback_end_bundle(const struct ghost_writeback_bundle *bundle)
             thread_hits.clear(); thread_hits.shrink_to_fit();
             endrun(7741);
             gizmo_exit_bad_stop_if_requested("ghost_writeback:send_layout");
+            return;
+        }
+        if (!wb_flags_global[1]) {
+            /* Zero ghost modifications on every rank: skip Alltoall, 2nd Allreduce,
+             * Alltoallv, apply pass, arena_invalidate, and status MPI_Reduce. */
+            free(pack_progress); free(send_buf); free(recv_count); free(alltoall_recv); free(alltoall_send);
+            free(cb_off); free(send_byte_disp); free(send_bytes); free(send_count);
+            thread_hits.clear(); thread_hits.shrink_to_fit();
+            for (int c = 0; c < N; c++) {
+                const ghost_writeback_callback *cb = bundle->callbacks[c];
+                cb->cleanup(cb->ctx);
+            }
             return;
         }
     }

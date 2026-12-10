@@ -9,6 +9,7 @@
  */
 
 #include <mpi.h>            /* MPI_Datatype used in declarations/typedefs.h via gpu_all_mirror.h's transitive include */
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
@@ -282,7 +283,16 @@ IterResult DensitySpec::after_iter(const AfterIterContext<DensitySpec>& ctx,
     int stop_code = 0;
     const IterResult r = after_iter_body(ctx.args.P, ctx.args.CellP, ctx.i, ctx.iter_index, ctx.h_search_current,
                                          ctx.scalars, ctx.scratch, accum, ThisTask, stop_code);
-    if(stop_code) {endrun(stop_code);}
+    if(stop_code) {
+        if(stop_code == 90001056) {
+            static std::atomic<int> after_iter_nvt_printed{0};
+            if(after_iter_nvt_printed.exchange(1, std::memory_order_relaxed) == 0) {
+                printf("DensitySpec::after_iter: NV_T conditioning failed (task=%d i=%d)\n", ThisTask, ctx.i);
+                fflush(stdout);
+            }
+        }
+        endrun(stop_code);
+    }
     return r;
 }
 
@@ -441,9 +451,14 @@ void density_finalize_post_runner(const std::vector<int>& active_list_concat,
             P[i].Gas_Velocity[1] = (MyFloat)accum.GasVel[1];
             P[i].Gas_Velocity[2] = (MyFloat)accum.GasVel[2];
   #if defined(DO_FLUID_DRAG_CALCULATION_WITHBFIELDS)
-            P[i].Gas_B[0] = (MyFloat)accum.Gas_B[0];
-            P[i].Gas_B[1] = (MyFloat)accum.Gas_B[1];
-            P[i].Gas_B[2] = (MyFloat)accum.Gas_B[2];
+            double bnorm=1;
+    #if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH)
+            if(CBE_INTEGRATOR_MASSIVE_DOES_TYPE(P[i].Type) && IS_DUST_GRAIN(P[i].Type)) {
+                /* BPred stores the extensive field B*V. */
+                bnorm=(accum.Gas_BWeight>0)?1/accum.Gas_BWeight:0;
+            }
+    #endif
+            for(int k=0;k<3;k++) P[i].Gas_B[k]=(MyFloat)(bnorm*accum.Gas_B[k]);
   #endif
   #if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (32|64))
             for (int kv = 0; kv < GRAIN_NUM_VOLATILE_SPECIES; ++kv) {
@@ -498,15 +513,32 @@ void density_finalize_post_runner(const std::vector<int>& active_list_concat,
             const double ConditionNumber_threshold = 10.0 * CONDITION_NUMBER_DANGER;
             const double trace_initial = NV_T_local[0][0] + NV_T_local[1][1] + NV_T_local[2][2];
             double conditioning_term_to_add = 1.05 * (trace_initial / NUMDIMS) / ConditionNumber_threshold;
-            double Tinv[3][3];
+            double Tinv[3][3] = {};
             double ConditionNumber = 0;
-            while (true) {
+            int conditioned = 0;
+            for (int cond_iter = 0; cond_iter < 200; ++cond_iter) {
                 ConditionNumber = matrix_invert_ndims(NV_T_local, Tinv);
-                if (ConditionNumber < ConditionNumber_threshold) break;
+                if (isfinite(ConditionNumber) && ConditionNumber < ConditionNumber_threshold) { conditioned = 1; break; }
+                if (!(conditioning_term_to_add > 0) || !isfinite(conditioning_term_to_add)) break;
                 for (int k1 = 0; k1 < NUMDIMS; ++k1) {
                     NV_T_local[k1][k1] += conditioning_term_to_add;
                 }
                 conditioning_term_to_add *= 1.2;
+            }
+            if (!conditioned) {
+                ConditionNumber = matrix_invert_ndims(NV_T_local, Tinv);
+                if (isfinite(ConditionNumber) && ConditionNumber < ConditionNumber_threshold) { conditioned = 1; }
+            }
+            if (!conditioned) {
+                for (int k1 = 0; k1 < 3; ++k1) { for (int k2 = 0; k2 < 3; ++k2) { Tinv[k1][k2] = 0.0; } }
+                ConditionNumber = ConditionNumber_threshold;
+                static std::atomic<int> finalize_nvt_printed{0};
+                if(finalize_nvt_printed.exchange(1, std::memory_order_relaxed) == 0) {
+                    printf("density_finalize_post_runner: NV_T conditioning failed (trace=%g task=%d i=%d)\n",
+                           trace_initial, ThisTask, i);
+                    fflush(stdout);
+                }
+                gizmo_request_controlled_stop(90001057, "density NV_T conditioning failed", __FILE__, __LINE__, __FUNCTION__);
             }
             /* Write back inverted matrix (legacy line 292): upper triangle only. */
             for (int k1 = 0; k1 < 3; ++k1) {
@@ -885,8 +917,10 @@ void density(void)
         }
     }
 
-    /* (3) Allocate converged output vectors to num_active. */
-    DensitySpec::Aux aux;
+    /* (3) Reuse persistent converged output vectors across calls (capped at 320 MiB) so
+     *     large full steps avoid per-call mmap/munmap TLB shootdowns and zero-page faults. */
+    static DensitySpec::Aux s_aux;
+    DensitySpec::Aux &aux = s_aux;
     aux.per_active_final_accum.resize(active_list_concat.size());
     aux.per_active_final_h    .resize(active_list_concat.size());
 
@@ -905,15 +939,29 @@ void density(void)
     args.aux                 = &aux;
     args.num_subgroups       = (int)subgroups.size();
     args.subgroups           = subgroups.data();
+    bool runner_completed = false;
     args.ghost_safety_factor = gsl_safety;
+    args.completed_out       = &runner_completed;
     run_neighbor_loop_iterative<DensitySpec>(args);
 
     /* (6) Post-runner finalize: per-active normalization + NV_T inversion
-     *     + scatter accum -> P/CellP + legacy 620-795 post-loop physics. */
-    density_finalize_post_runner(active_list_concat, aux, host_all);
+     *     + scatter accum -> P/CellP + legacy 620-795 post-loop physics.
+     *     Skip finalize if the iterative runner aborted early (e.g. controlled stop)
+     *     so retained Aux entries from a prior step are never published into P/CellP. */
+    if (runner_completed) {
+        density_finalize_post_runner(active_list_concat, aux, host_all);
+    }
+    /* Trim retained Aux capacity if an abnormally huge step exceeded 320 MiB. */
+    if (aux.per_active_final_accum.capacity() * sizeof(DensitySpec::AccumData)
+        + aux.per_active_final_h.capacity() * sizeof(double) > 320ULL * 1024ULL * 1024ULL) {
+        std::vector<DensitySpec::AccumData>().swap(aux.per_active_final_accum);
+        std::vector<double>().swap(aux.per_active_final_h);
+    }
     /* The finalize wrote each active's converged KernelRadius: a kept neighbour index takes the new
      * reaches before its next walk. */
-    gizmo_mark_kernel_radius_only_dirty_indices(active_list_concat.data(), (int)active_list_concat.size());
+    if (runner_completed) {
+        gizmo_mark_kernel_radius_only_dirty_indices(active_list_concat.data(), (int)active_list_concat.size());
+    }
 
     /* (7) NO downstream ghost-pool handoff here. Every downstream consumer owns
      *     its own ghost lifecycle and cleans up any prior pool before importing,

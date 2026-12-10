@@ -423,8 +423,10 @@ void hydro_accumulate_neighbor(
             substep_geom->Face_Area_Vec[1] = Face_Area_Vec[1];
             substep_geom->Face_Area_Vec[2] = Face_Area_Vec[2];
             substep_geom->half_dfvel       = 0.5 * fabs(face_vel_i - face_vel_j);
+#ifndef HYDRO_PAIR_SUBSTEP_GEOM_RT_ONLY
             substep_geom->vsig             = kernel.vsig;
             substep_geom->r                = kernel.r;
+#endif
             substep_geom->Particle_Size_j  = Particle_Size_j;
             substep_geom->Face_Area_Norm   = Face_Area_Norm;
         }
@@ -450,11 +452,11 @@ void hydro_accumulate_neighbor(
        bhat/bhat_mag are declared unconditionally so per-pair physics functions
        can take them as plain arguments without #ifdef MAGNETIC in the signature.
        On transport sub-steps, v_hll is unused and bhat is only read when
-       CRFLUID_EVOLVE_SCATTERINGWAVES or CRFLUID_INJECTION_AT_SHOCKS is active. */
+       CRFLUID_EVOLVE_SCATTERINGWAVES or shock injection model 1 is active. */
     Vec3<double> bhat = {};
     double bhat_mag = 0;
 #ifdef MAGNETIC
-#if defined(CRFLUID_EVOLVE_SCATTERINGWAVES) || defined(CRFLUID_INJECTION_AT_SHOCKS)
+#if defined(CRFLUID_EVOLVE_SCATTERINGWAVES) || (defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1))
     {
         bhat = 0.5 * (local.BPred + BPred_j) * All.cf_a2inv;
         bhat_mag = bhat.norm_sq();

@@ -166,6 +166,9 @@ struct DensityAccumData {
     MyDouble                   Gas_fion;
   #if defined(DO_FLUID_DRAG_CALCULATION_WITHBFIELDS)
     Vec3<MyDouble>             Gas_B;
+    #if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH)
+    MyDouble                   Gas_BWeight;
+    #endif
   #endif
   #if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (32|64))
     MyDouble                   Gas_VolatileSpecies[GRAIN_NUM_VOLATILE_SPECIES];  /* precompiler_logic.h:1247 #define = 4 */
@@ -475,6 +478,9 @@ struct DensitySpec {
         local.Gas_B[0] += peer.Gas_B[0];
         local.Gas_B[1] += peer.Gas_B[1];
         local.Gas_B[2] += peer.Gas_B[2];
+    #if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH)
+        local.Gas_BWeight += peer.Gas_BWeight;
+    #endif
   #endif
   #if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (32|64))
         for (int kv = 0; kv < GRAIN_NUM_VOLATILE_SPECIES; ++kv) {
@@ -582,14 +588,25 @@ struct DensitySpec {
             const double ConditionNumber_threshold = 10.0 * CONDITION_NUMBER_DANGER;
             const double trace_initial = NV_T_local[0][0] + NV_T_local[1][1] + NV_T_local[2][2];
             double conditioning_term_to_add = 1.05 * (trace_initial / NUMDIMS) / ConditionNumber_threshold;
-            double Tinv[3][3];
-            while (true) {
+            double Tinv[3][3] = {};
+            int conditioned = 0;
+            for (int cond_iter = 0; cond_iter < 200; ++cond_iter) {
                 ConditionNumber = matrix_invert_ndims(NV_T_local, Tinv);
-                if (ConditionNumber < ConditionNumber_threshold) break;
+                if (isfinite(ConditionNumber) && ConditionNumber < ConditionNumber_threshold) { conditioned = 1; break; }
+                if (!(conditioning_term_to_add > 0) || !isfinite(conditioning_term_to_add)) break;
                 for (int k1 = 0; k1 < NUMDIMS; ++k1) {
                     NV_T_local[k1][k1] += conditioning_term_to_add;
                 }
                 conditioning_term_to_add *= 1.2;
+            }
+            if (!conditioned) {
+                ConditionNumber = matrix_invert_ndims(NV_T_local, Tinv);
+                if (isfinite(ConditionNumber) && ConditionNumber < ConditionNumber_threshold) { conditioned = 1; }
+            }
+            if (!conditioned) {
+                for (int k1 = 0; k1 < 3; ++k1) { for (int k2 = 0; k2 < 3; ++k2) { Tinv[k1][k2] = 0.0; } }
+                stop_code = 90001056;
+                return IterResult{IterStatus::Converged, h};
             }
 
 #if !defined(HYDRO_KERNEL_SURFACE_VOLCORR)
@@ -1020,6 +1037,9 @@ struct DensitySpec {
         accum.Gas_fion = 0;
   #if defined(DO_FLUID_DRAG_CALCULATION_WITHBFIELDS)
         accum.Gas_B[0] = 0; accum.Gas_B[1] = 0; accum.Gas_B[2] = 0;
+    #if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH)
+        accum.Gas_BWeight = 0;
+    #endif
   #endif
   #if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (32|64))
         for(int kv = 0; kv < GRAIN_NUM_VOLATILE_SPECIES; ++kv) accum.Gas_VolatileSpecies[kv] = 0;
@@ -1212,6 +1232,9 @@ struct DensitySpec {
                 accum.GasVel[1] += mj_wk * ((double)i_active.Vel[1] - dv[1]);
                 accum.GasVel[2] += mj_wk * ((double)i_active.Vel[2] - dv[2]);
 #if defined(DO_FLUID_DRAG_CALCULATION_WITHBFIELDS)
+#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH)
+                if(CellPj->Density > 0) accum.Gas_BWeight += mj_wk / CellPj->Density;
+#endif
                 accum.Gas_B[0] += wk * (double)CellPj->BPred[0];
                 accum.Gas_B[1] += wk * (double)CellPj->BPred[1];
                 accum.Gas_B[2] += wk * (double)CellPj->BPred[2];

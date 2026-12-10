@@ -471,7 +471,6 @@ int subfind_unbind(struct unbind_data *ud, int len, int *len_non_gas)
             /* note: add self-energy */
             double h_grav = ForceSoftening_KernelRadius(p);
             P[p].u.DM_Potential = pot - P[p].Mass / h_grav * kernel_gravity(0,1,1,-1); // subtract self-contribution
-            P[p].u.DM_Potential = pot + P[p].Mass / h_grav;
             P[p].u.DM_Potential *= All.G / atime;
 
             if(All.TotN_gas > 0 && (FOF_PRIMARY_LINK_TYPES & 1) == 0 && (FOF_SECONDARY_LINK_TYPES & 1) == 0 && All.OmegaBaryon > 0) {P[p].u.DM_Potential *= All.OmegaMatter / (All.OmegaMatter - All.OmegaBaryon);}

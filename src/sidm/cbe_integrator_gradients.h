@@ -530,8 +530,8 @@ static void cbe_grad_bj_pair_kernel_body(const CBEGradActiveState& active,
 #if defined(CBE_INTEGRATOR_SECONDMOMENT)
         /* ----- S block (stress slots): per-slot BJ + tensor PSD ----- */
         {
-            const int s_start = 1 + NUMDIMS;
-            const int s_end   = CBE_INTEGRATOR_NMOMENTS;
+            const int s_start = CBE_STRESS_BEGIN;
+            const int s_end   = CBE_STRESS_END;   /* == q_start; excludes heat-flux slots (never NMOMENTS) */
 
             /* Per-slot BJ over stress block — find tightest (block-min) BJ φ. */
             double phi_S_BJ_block = 1.0;
@@ -551,7 +551,7 @@ static void cbe_grad_bj_pair_kernel_body(const CBEGradActiveState& active,
              * (3D) requires bisection (off-diagonal coupling makes PSD a
              * non-linear condition in φ). */
             double phi_S;
-            if(CBE_INTEGRATOR_NMOMENTS == 3) {
+            if(NUMDIMS == 1) {
                 /* 1D: scalar S_xx ≥ 0. Linear in φ → closed form. */
                 const double S_xx_i  = prim_i[m][s_start];
                 const double S_delta = g_row[s_start];
@@ -594,6 +594,33 @@ static void cbe_grad_bj_pair_kernel_body(const CBEGradActiveState& active,
             }
         }
 #endif  /* CBE_INTEGRATOR_SECONDMOMENT */
+
+#if defined(CBE_INTEGRATOR_HEATFLUX)
+        /* ----- q block (heat-flux slots): per-slot BJ, oppsign eps=0 ----- */
+        {
+            /* Dimensionless-skew scale floor sigma^3 = (trS/D)^{3/2} (the q~
+             * primitive scales as velocity^3) so near-symmetric rows (q~ ~ 0)
+             * are not limited by LSQ roundoff. q~ carries no positivity/PSD
+             * role, so each slot gets an independent BJ with hard opposite-sign
+             * clamp (eps=0; unlike v it does NOT get the CBE_VOPPSIGN tolerance).
+             * trS read from the primitive stress slots (central S). */
+            const double trS_i = cbe_basis_T_trace_active(prim_i[m], 1.0);
+            const double trS_j = cbe_basis_T_trace_active(prim_j[n], 1.0);
+            const double sD    = DMAX(DMAX(trS_i, trS_j), 0.0) / (double)NUMDIMS;
+            const double sig3  = sD * sqrt(sD);
+            double phi_q=1.0;
+            for(int kk = 0; kk < NUMDIMS; kk++) {
+                const int qs = cbe_q_idx(kk);
+                const double scale_q =
+                    DMAX(DMAX(fabs(prim_i[m][qs]), fabs(prim_j[n][qs])), sig3);
+                const double dprim = prim_j[n][qs] - prim_i[m][qs];
+                double phi_k = cbe_bj_phi_pair_scaled(dprim, g_row[qs], scale_q, 0.0);
+                if(phi_k < phi_q)phi_q=phi_k;
+            }
+            if(phi_q<0)phi_q=0;if(phi_q>1)phi_q=1;
+            for(int kk=0;kk<NUMDIMS;kk++){const int qs=cbe_q_idx(kk);if(phi_q<accum.phi[m][qs])accum.phi[m][qs]=phi_q;}
+        }
+#endif  /* CBE_INTEGRATOR_HEATFLUX */
     }
     (void)j;
 }

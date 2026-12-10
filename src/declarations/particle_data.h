@@ -168,6 +168,11 @@ extern ALIGN(32) struct particle_data
     Vec3<MyFloat> Grain_DeltaMomentum;
 #if defined(CBE_INTEGRATOR_DUST)
     MyFloat Grain_DeltaInternalEnergyDrag;
+#ifdef CBE_DUST_PHASE_TRANSFER
+    MyDouble Grain_PhaseMass;
+    Vec3<MyDouble> Grain_PhaseMomentum;
+    MyDouble Grain_PhaseKineticEnergy;
+#endif
 #endif
 #endif
 #if defined(DO_FLUID_DRAG_CALCULATION_WITHBFIELDS)
@@ -210,6 +215,9 @@ extern ALIGN(32) struct particle_data
     int IndexMapToTempStruc;   /*!< allows for mapping to SinkTempInfo struc */
 #ifdef SINK_WIND_SPAWN
     MyFloat unspawned_wind_mass;    /*!< tabulates the wind mass which has not yet been spawned */
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+    MyFloat unspawned_snia_mass;    /*!< FIRE Type-4 Ia ejecta waiting for a complete spawn batch */
+#endif
 #ifdef SINGLE_STAR_FB_JETS
     MyFloat unspawned_jet_mass;    /*!< separate reservoir for jet (accretion) mass not yet spawned; jets and main-sequence winds bank into their own reservoirs, and only whichever currently holds the discrete-spawn channel (wind_mode) drains, see sink.cc */
 #endif
@@ -277,7 +285,13 @@ extern ALIGN(32) struct particle_data
     
     
     Vec3<MyFloat> vel_of_nearest_special;
-    Vec3<MyFloat> acc_of_nearest_special;
+    Vec3<MyFloat> acc_of_nearest_special; /* local stellar tree force under STELLAR_DILATION_LOCAL_FRAME */
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    MyFloat StellarDilationCandidate;   /*!< dilation factor proposed by the latest gravity finalize */
+    MyFloat StellarDilationRadius;      /*!< adaptive local stellar frame aperture (code length) */
+    MyFloat StellarDilationCharAccel;   /*!< window-level characteristic internal acceleration (code units) */
+    MyFloat StellarDilationBoundWeight; /*!< smooth boundness weight in [0, 1] from local stellar potential */
+#endif
     MyFloat weight_sum_for_special_point_smoothing;
 #ifdef SINK_CALC_DISTANCES
     MyFloat Min_Distance_to_Sink;
@@ -479,6 +493,9 @@ extern ALIGN(32) struct particle_data
     MyFloat CBE_Rad_moments[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
     MyFloat CBE_Rad_moments_pred[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
     MyFloat CBE_Rad_moments_dt[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
+#if !defined(CBE_INTEGRATOR_ON_GAS_MESH) && !defined(RT_INJECT_PHOTONS_DISCRETELY)
+    MyFloat CBE_Rad_Je[N_RT_FREQ_BINS]; /*!< isotropic source luminosity per frequency bin */
+#endif
 #ifdef RT_INFRARED
     MyFloat CBE_Rad_IR_S[CBE_INTEGRATOR_NBASIS];
     MyFloat CBE_Rad_IR_S_pred[CBE_INTEGRATOR_NBASIS];

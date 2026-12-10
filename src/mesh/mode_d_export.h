@@ -204,16 +204,23 @@ const Kokkos::DefaultExecutionSpace &gx_mode_d_copy_space(void);
 struct GizmoGpuEvent;
 const Kokkos::DefaultExecutionSpace &gx_mode_d_eval_space(void);
 GizmoGpuEvent &gx_mode_d_eval_event(int k);
+GizmoGpuEvent &gx_mode_d_copy_event(int role, int slot);
+GizmoGpuEvent &gx_mode_d_batch_fill_event(int batch);
+int           *gx_mode_d_walk_word_host(void);
 
 inline void mode_d_copy_to_host(void *host_dst, const void *device_src, size_t bytes)
 {
     if(bytes == 0) {return;}
-    Kokkos::deep_copy(ModeDHostBytes((char *) host_dst, bytes), ModeDDeviceBytes((char *) device_src, bytes));
+    Kokkos::DefaultExecutionSpace exec;
+    Kokkos::deep_copy(exec, ModeDHostBytes((char *) host_dst, bytes), ModeDDeviceBytes((char *) device_src, bytes));
+    exec.fence("mode_d_copy_to_host");
 }
 inline void mode_d_copy_to_device(void *device_dst, const void *host_src, size_t bytes)
 {
     if(bytes == 0) {return;}
-    Kokkos::deep_copy(ModeDDeviceBytes((char *) device_dst, bytes), ModeDHostBytes((char *) host_src, bytes));
+    Kokkos::DefaultExecutionSpace exec;
+    Kokkos::deep_copy(exec, ModeDDeviceBytes((char *) device_dst, bytes), ModeDHostBytes((char *) host_src, bytes));
+    exec.fence("mode_d_copy_to_device");
 }
 
 /* The running maximum of the (peer, query) run starts.  A scan's partial results are joined by its join: a maximum

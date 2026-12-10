@@ -5,6 +5,7 @@
 #include <math.h>
 #include <unistd.h>
 #include <ctype.h>
+#include <atomic>
 #include <vector>
 
 #include "../declarations/allvars.h"
@@ -51,7 +52,7 @@ extern "C" int  gizmo_cpu_log_consume_force_print(void);
  * The diagnostic is COPIED into owned static storage (callers may pass stack
  * buffers), so there is no lifetime requirement on the caller's reason string.
  * -------------------------------------------------------------------------- */
-static int  ControlledStop_LocalCode  = 0;
+static std::atomic<int> ControlledStop_LocalCode{0};
 static int  ControlledStop_GlobalCode = 0;
 /* Owned static storage for the first-set local diagnostic. We COPY here rather
  * than store the caller's pointer: callers may pass stack buffers, so a stored
@@ -70,11 +71,11 @@ void gizmo_request_controlled_stop(int code, const char *reason,
 #pragma omp critical(gizmo_controlled_stop_request)
 #endif
     if(ControlledStop_LocalCode == 0) {
-        ControlledStop_LocalCode = code;
         snprintf(ControlledStop_LocalDiag, MAX_PATH_BUFFERSIZE_TOUSE,
                  "%s (%s()/%s/line %d)",
                  reason ? reason : "(no reason given)",
                  func ? func : "(?)", file ? file : "(?)", line);
+        ControlledStop_LocalCode = code;
         /* Printed here by the requesting rank: the drain reports only rank 0's own reason. */
         printf("Controlled stop requested on task %d (code=%d): %s\n", ThisTask, code, ControlledStop_LocalDiag);
         fflush(stdout);
@@ -98,6 +99,25 @@ const char *gizmo_controlled_stop_local_reason(void) { return (ControlledStop_Lo
  * gizmo_kokkos_finalize() + MPI_Finalize() shutdown. */
 int gizmo_poll_controlled_stop(void) { gizmo_collect_controlled_stop(); return gizmo_controlled_stop_code(); }
 
+/* Collective clean exit: release any kept GPU/AMG resources and finalize Kokkos
+ * BEFORE MPI_Finalize(), matching main()'s shutdown order. */
+[[noreturn]] void gizmo_clean_exit(int status)
+{
+    mg_free_kept_amg_hierarchy(0);
+#ifdef ML_SMOOTH_ORBIT
+    ml_smooth_orbit_finalize();
+#endif
+#ifdef ML_LOCAL_ISLANDS
+    ml_local_islands_finalize();
+#endif
+    gizmo_kokkos_finalize();  /* must precede MPI_Finalize */
+    int mpi_init = 0, mpi_fin = 0;
+    MPI_Initialized(&mpi_init);
+    MPI_Finalized(&mpi_fin);
+    if(mpi_init && !mpi_fin) { MPI_Finalize(); }
+    exit(status);
+}
+
 /* Graceful drain at an existing collective phase
  * boundary (no MPI_Abort). Call ONLY on the unconditional all-rank path -- in place of, or
  * immediately after, an existing MPI_Barrier / collective -- so every rank
@@ -120,15 +140,7 @@ void gizmo_exit_bad_stop_if_requested(const char *poll_site)
                r ? r : "(reason set on other rank only)");
         fflush(stdout);
     }
-#ifdef ML_SMOOTH_ORBIT
-    ml_smooth_orbit_finalize();
-#endif
-#ifdef ML_LOCAL_ISLANDS
-    ml_local_islands_finalize();
-#endif
-    gizmo_kokkos_finalize();  /* must precede MPI_Finalize */
-    MPI_Finalize();
-    exit(1);                  /* small fixed nonzero; full code/reason printed above */
+    gizmo_clean_exit(1);      /* small fixed nonzero; full code/reason printed above */
 }
 
 /* The reviewed last-resort termination (formerly gizmo_emergency_hold_reviewed,
@@ -708,6 +720,11 @@ void calculate_non_standard_physics(void)
     {
         sink_accretion();
 #ifdef SINK_WIND_SPAWN
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+        for(int i : ActiveParticleList) {
+            if(fire_sn_spawn_ready(i)) {Max_Unspawned_MassUnits_fromSink = DMAX(Max_Unspawned_MassUnits_fromSink, 2.); break;}
+        }
+#endif
         double Max_Unspawned_MassUnits_fromSink_global;
         MPI_Allreduce(&Max_Unspawned_MassUnits_fromSink, &Max_Unspawned_MassUnits_fromSink_global, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
         if(Max_Unspawned_MassUnits_fromSink_global > 1)
@@ -716,12 +733,6 @@ void calculate_non_standard_physics(void)
             rearrange_particle_sequence();
             Max_Unspawned_MassUnits_fromSink=Max_Unspawned_MassUnits_fromSink_global=0.;
         }
-#if defined(GALSF_FB_MECHANICAL_SNE_SPAWN)
-        {int i; for(i=0;i<NumPart;i++) {if(P[i].Type != 4) {continue;}
-            double n_unspawned = P[i].unspawned_wind_mass / ((SINK_WIND_SPAWN)*target_mass_for_wind_spawning(i)); // number of spawned gas cells that can be made from the mass in the reservoir
-            if(n_unspawned> Max_Unspawned_MassUnits_fromSink) {Max_Unspawned_MassUnits_fromSink = n_unspawned;} // track the maximum integer number of elements this sink could spawn
-        }}
-#endif
 #endif
         gizmo_exit_bad_stop_if_requested("run:after_sinks"); cpu_charge(CPU_SINKS, measure_time());
     }
@@ -776,8 +787,10 @@ void calculate_non_standard_physics(void)
     /* --- recompute transport fluxes every sub-step and apply kick --- */
     transport_subcycle_exchange_fluxes(transport_sub);
     transport_subcycle_kick(transport_sub);
+#if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
     gizmo_exit_bad_stop_if_requested("run:transport_subcycle_after_kick");
     cpu_charge(CPU_TRANSPORT_SYNC, measure_time());   /* the stop poll is collective: what it holds is the wait for the slowest rank's sub-step */
+#endif
 #endif
 
 #if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
@@ -811,6 +824,10 @@ void calculate_non_standard_physics(void)
     gizmo_sym_neighbor_list_free();
     ghost_exchange_cleanup();
     cpu_charge(CPU_TRANSPORT_TOPO, measure_time());
+#if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
+    gizmo_exit_bad_stop_if_requested("run:transport_subcycle_after_loop");
+    cpu_charge(CPU_TRANSPORT_SYNC, measure_time());
+#endif
 #if defined(TRANSPORT_SUBCYCLE_COOLING) && !defined(COOLING_OPERATOR_SPLIT)
     /* zero DtInternalEnergy after the subcycle loop — the hydro work has been fully applied across all sub-steps */
     for(int idx : ActiveParticleList) {
@@ -994,7 +1011,9 @@ void find_next_sync_point_and_drift(void)
     else {All.Time = All.TimeBegin + All.Ti_Current * All.Timebase_interval;}
 
   set_cosmo_factors_for_current_time();
-  gizmo_gpu_sync_all();
+  /* Every GPU dispatch refreshes All lazily via GIZMO_GPU_ENSURE_ALL_FRESH(), and
+   * All.TimeStep / NumForcesSinceLastTreeBuild / HighestActiveTimeBin are updated
+   * immediately below, so an eager gizmo_gpu_sync_all() here would only add fences. */
 #ifdef BOX_SHEARING
     calc_shearing_box_pos_offset();
 #endif

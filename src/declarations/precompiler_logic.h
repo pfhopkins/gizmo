@@ -105,6 +105,9 @@
 #if defined(SPECIAL_POINT_MOTION) && !defined(SINK_CALC_DISTANCES)
 #define SINK_CALC_DISTANCES
 #endif
+#if defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY) && !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) && !defined(SPECIAL_POINT_MOTION)
+#define STELLAR_DILATION_LOCAL_FRAME
+#endif
 
 #if defined(EOS_DAMAGE_POROSITY)
 /* damage + porosity bitfield (bit 0 fracture damage, bit 1 pressure-dependent strength, bit 2 P-alpha Jutzi) auto-implies elastic+Tillotson machinery */
@@ -305,14 +308,37 @@
 #elif defined(CBE_INTEGRATOR_OWN_MESH) && !defined(ADAPTIVE_GRAVSOFT_FORALL) && !defined(SELFGRAVITY_OFF)
 #define ADAPTIVE_GRAVSOFT_FORALL ((CBE_INTEGRATOR_PARTICLETYPES) & ~1)
 #endif
-/* define the moment number. for now implemented is a 10-moment scheme, will expand to 13-moment */
+/* define the moment number. base is the 10-moment scheme [norm, D-mom, symm
+ * D(D+1)/2 stress]; CBE_INTEGRATOR_HEATFLUX appends a D-component contracted
+ * third-moment (heat-flux) vector -> 13-moment in 3D. */
+/* heat flux is the third moment about the evolved second moment, and the
+ * regularized 13-moment closure is built around a near-Maxwellian basis, so
+ * HEATFLUX implies both SECONDMOMENT and RP_GAUSSIAN (split-normal closure). */
+#if defined(CBE_INTEGRATOR_HEATFLUX) && !defined(CBE_INTEGRATOR_SECONDMOMENT)
+#define CBE_INTEGRATOR_SECONDMOMENT
+#endif
+#if defined(CBE_INTEGRATOR_HEATFLUX) && !defined(CBE_INTEGRATOR_RP_GAUSSIAN)
+#define CBE_INTEGRATOR_RP_GAUSSIAN
+#endif
 #ifdef CBE_INTEGRATOR_SECONDMOMENT
 #if (BOX_SPATIAL_DIMENSION==1) || defined(ONEDIM)
+#ifdef CBE_INTEGRATOR_HEATFLUX
+#define CBE_INTEGRATOR_NMOMENTS 4  /* [norm, 1-mom, 1-second, 1-heatflux] */
+#else
 #define CBE_INTEGRATOR_NMOMENTS 3  /* [0-norm,1-mom,1-second] */
+#endif
 #elif (BOX_SPATIAL_DIMENSION==2) || defined(TWODIMS)
+#ifdef CBE_INTEGRATOR_HEATFLUX
+#define CBE_INTEGRATOR_NMOMENTS 8  /* [norm, 2-mom, 3-symm-tensor, 2-heatflux] */
+#else
 #define CBE_INTEGRATOR_NMOMENTS 6  /* [0-norm,2-mom,3-symm-tensor] */
+#endif
+#else
+#ifdef CBE_INTEGRATOR_HEATFLUX
+#define CBE_INTEGRATOR_NMOMENTS 13  /* [norm, 3-mom, 6-symm-tensor, 3-heatflux] */
 #else
 #define CBE_INTEGRATOR_NMOMENTS 10  /* 10 non-trivial moments [0th/norm, 3-mom, 6-symm-tensor] */
+#endif
 #endif
 #else
 #define CBE_INTEGRATOR_NMOMENTS (NUMDIMS + 1)
@@ -327,6 +353,14 @@
 #endif
 #ifndef CBE_PAIRING_ASSIGN
 #define CBE_PAIRING_ASSIGN          CBE_ASSIGN_GREEDY /* harness §4.1 + Phil */
+#endif
+#endif
+
+/* Own-mesh dust returns eroded mass and its momentum to the gas. */
+#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH) && defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (8|16|32|64))
+#define CBE_DUST_PHASE_TRANSFER
+#if (GRAIN_EVOLUTION & (8|16)) && !defined(GRAIN_BACKREACTION)
+#define GRAIN_BACKREACTION
 #endif
 #endif
 
@@ -570,6 +604,12 @@
 
 
 /* set default modules for different cosmic ray transport settings/packages */
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && !defined(COSMIC_RAY_FLUID)
+#error "CRFLUID_INJECTION_AT_SHOCKS requires COSMIC_RAY_FLUID."
+#endif
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && ((CRFLUID_INJECTION_AT_SHOCKS) != 1) && ((CRFLUID_INJECTION_AT_SHOCKS) != 2)
+#error "CRFLUID_INJECTION_AT_SHOCKS is a model selector: use 1 for the legacy pairwise model or 2 for the Böss et al. (arXiv:2610.38700) reconstructed-surface model."
+#endif
 #ifdef COSMIC_RAY_FLUID
 #if !defined(CRFLUID_SPEEDOFLIGHT_REDUCTION)
 #define CRFLUID_SPEEDOFLIGHT_REDUCTION (1.0)
@@ -726,8 +766,10 @@
    the HII_region tests do exactly that. SINGLE_STAR_FB_RAD defines it above, so what that flag
    produces is unchanged. */
 #ifdef SINGLE_STAR_RT_DEFAULTS
+#ifndef CBE_INTEGRATOR_RADIATION
 #define RT_M1
 #define RT_COMOVING
+#endif
 #ifndef OUTPUT_RT_RAD_FLUX
 #define OUTPUT_RT_RAD_FLUX
 #if !defined(SINGLE_STAR_AND_SSP_HYBRID_MODEL)
@@ -1297,7 +1339,8 @@
 #endif
 
 #ifdef RT_SOURCE_INJECTION
-#if (defined(GALSF) || defined(CBE_INTEGRATOR_RAD_OWN_MESH)) && !defined(RT_INJECT_PHOTONS_DISCRETELY)
+/* The packet-only Iliev test 1 uses the full-step continuous source update. */
+#if (defined(GALSF) || (defined(CBE_INTEGRATOR_RAD_OWN_MESH) && (!defined(RT_ILIEV_TEST1) || defined(CBE_INTEGRATOR_ON_GAS_MESH)))) && !defined(RT_INJECT_PHOTONS_DISCRETELY)
 #define RT_INJECT_PHOTONS_DISCRETELY // modules will not work correctly with differential timestepping with point sources without discrete injection
 #endif
 #if defined(RT_INJECT_PHOTONS_DISCRETELY) && defined(RT_RAD_PRESSURE_FORCES) && (defined(RT_ENABLE_R15_GRADIENTFIX) || defined(GALSF)) && !defined(CBE_INTEGRATOR_RADIATION)
@@ -2094,6 +2137,10 @@
 /* last, after every block that can switch on an equation of state (GRAIN_FLUID_PROMOTION turns on EOS_TILLOTSON above) */
 #if defined(HYDRO_KERNEL_SURFACE_VOLCORR) && (defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS))
 #define KERNEL_SURFACE_VOLCORR_MATERIAL_AWARE /* cells carry a CompositionType: the surface correction stands down at material interfaces (mesh/kernel.h) */
+#endif
+
+#if defined(GALSF_FB_MECHANICAL_SNE_SPAWN) && !(defined(GALSF) && defined(GALSF_FB_MECHANICAL) && defined(GALSF_FB_FIRE_STELLAREVOLUTION) && defined(SINK_PARTICLES) && defined(SINK_WIND_SPAWN))
+#error "GALSF_FB_MECHANICAL_SNE_SPAWN requires FIRE stellar evolution, mechanical feedback and sink wind spawning (e.g., FIRE_PHYSICS_DEFAULTS=3 with FIRE_BHS)."
 #endif
 
 /* what the tabulated equations of state imply: the global parameter, cell and EOS structures depend on these, so every file must see them */

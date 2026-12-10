@@ -347,7 +347,7 @@ struct hydro_data_out
 #ifdef COSMIC_RAY_FLUID
     MyDouble Face_DivVel_ForAdOps;
     MyDouble DtCosmicRayEnergy[N_CR_PARTICLE_BINS];
-#if defined(CRFLUID_INJECTION_AT_SHOCKS)
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)
     MyDouble DtCREgyNewInjectionFromShocks;
 #endif
 #if defined(CRFLUID_EVOLVE_SPECTRUM)

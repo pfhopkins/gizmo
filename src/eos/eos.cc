@@ -268,7 +268,7 @@ void calculate_and_assign_conduction_and_viscosity_coefficients(int i, struct pa
     cell[i].Kappa_Conduction = All.ConductionCoeff;
 #ifdef CONDUCTION_SPITZER
     /* calculate the thermal conductivities: use the Spitzer formula */
-    cell[i].Kappa_Conduction *= ion_frac * pow(u_int, 2.5);
+    cell[i].Kappa_Conduction *= ion_frac * (u_int * u_int * sqrt(u_int));
     /* account for saturation (when the mean free path of electrons is large): estimate whether we're in that limit with the gradients */
     double electron_free_path = All.ElectronFreePathFactor * u_int * u_int / rho;
     double du_conduction=0; for(k=0;k<3;k++) {du_conduction += cell[i].Gradients.InternalEnergy[k] * cell[i].Gradients.InternalEnergy[k];}
@@ -285,7 +285,7 @@ void calculate_and_assign_conduction_and_viscosity_coefficients(int i, struct pa
     cell[i].Eta_ShearViscosity = All.ShearViscosityCoeff; cell[i].Zeta_BulkViscosity = All.BulkViscosityCoeff;
 #ifdef VISCOSITY_BRAGINSKII
     /* calculate the viscosity coefficients: use the Braginskii shear tensor formulation expanded to first order */
-    cell[i].Eta_ShearViscosity *= ion_frac * pow(u_int, 2.5); cell[i].Zeta_BulkViscosity = 0;
+    cell[i].Eta_ShearViscosity *= ion_frac * (u_int * u_int * sqrt(u_int)); cell[i].Zeta_BulkViscosity = 0;
     /* again need to account for possible saturation (when the mean free path of ions is large): estimate whether we're in that limit with the gradients */
     double ion_free_path = All.ElectronFreePathFactor * u_int * u_int / rho; double dv_magnitude=0, v_magnitude=1.0e-33; /* seeded nonzero: an IC exactly at rest leaves both
         sums zero and the ratio below is 0/0, which makes the velocity scale length NaN and poisons the timestep */
