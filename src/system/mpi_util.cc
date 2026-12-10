@@ -749,26 +749,16 @@ static int hier_shm_check_backing_cap(uint64_t shm_add_bytes, uint64_t recv_touc
     /* Charge any new shared-memory backing (shm_add_bytes on the leader) PLUS per-rank
      * potentially untouched destination recvbuf pages (recv_touch_bytes) and page-table
      * overhead (pt_span_bytes/256 + 4 MB) that every rank may fault in during Stage 3.
-     * Leader checks shm_add_bytes + ppn*(recv_touch_bytes + pt_bytes) in its cgroup (covering
-     * shared job cgroups), while every non-leader checks recv_touch_bytes + pt_bytes (covering
-     * per-rank cgroups). */
+     * Both gizmo_node_headroom_admits and gizmo_node_cgroup_headroom_admits aggregate
+     * node_rank_charge across the node and verify every participating rank's cgroup
+     * hierarchy against the full node charge (covering shared job cgroups, shared
+     * non-leader ancestors, and per-rank cgroups alike). */
     const uint64_t pt_bytes = ((pt_span_bytes + 255ULL) / 256ULL) + 4ULL * 1024ULL * 1024ULL;
     const uint64_t per_rank_touch = recv_touch_bytes + pt_bytes;
     const uint64_t node_rank_charge = (g_hier_local_rank == 0) ? (shm_add_bytes + per_rank_touch) : per_rank_touch;
     if(!gizmo_node_headroom_admits((long long) node_rank_charge))
         return 0;
-
-    const uint64_t cgroup_margin = 2ULL * 1024ULL * 1024ULL * 1024ULL;
-    const uint64_t ppn = (g_hier_ppn > 0) ? (uint64_t) g_hier_ppn : 1ULL;
-    const uint64_t cgroup_charge = (g_hier_local_rank == 0)
-                                       ? (shm_add_bytes + ppn * per_rank_touch)
-                                       : per_rank_touch;
-    int local_ok = hier_shm_check_cgroup_headroom(cgroup_charge, cgroup_margin) ? 1 : 0;
-    int all_ok = 0;
-    const int rc = MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-    if(rc != MPI_SUCCESS)
-        gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: backing preflight MPI_Allreduce failed");
-    return all_ok;
+    return gizmo_node_cgroup_headroom_admits((long long) node_rank_charge);
 }
 
 static int hier_shm_ensure_cap(uint64_t need_bytes)
@@ -791,8 +781,13 @@ static int hier_shm_ensure_cap(uint64_t need_bytes)
     const uint64_t min_req = (need_bytes + 65535ULL) & ~65535ULL;
     if(min_req >= g_hier_shm_failed_cap)
     {
-        /* Rank-uniform cooldown: retry transient headroom/mapping failures after 64 calls. */
-        if(++g_hier_shm_failed_cooldown < 64) {return 0;}
+        /* Rank-uniform cooldown: release any retained smaller mapping before falling back
+         * to flat recursive doubling, and retry transient failures after 64 calls. */
+        if(++g_hier_shm_failed_cooldown < 64)
+        {
+            hier_shm_win_release();
+            return 0;
+        }
         g_hier_shm_failed_cap = UINT64_MAX;
         g_hier_shm_failed_cooldown = 0;
     }

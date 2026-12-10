@@ -4355,7 +4355,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
                 off_ll += (long long) c;
                 if(off_ll > (long long) INT_MAX) {
                     printf("let cluster exchange: total clusters (%lld) exceeds INT_MAX (rank=%d). Stopping.\n",
-                           off_ll, ThisTask); fflush(stdout); clus_fail_local = 1; break;
+                           off_ll, ThisTask); fflush(stdout); clus_fail_local = 2; break;
                 }
                 g_cluster_off[r + 1] = (int) off_ll;
             }
@@ -4385,7 +4385,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
                 off_ll += (long long) c;
                 if(off_ll > (long long) INT_MAX) {
                     printf("let orphan exchange: total orphans (%lld) exceeds INT_MAX (rank=%d). Stopping.\n",
-                           off_ll, ThisTask); fflush(stdout); orph_fail_local = 1; break;
+                           off_ll, ThisTask); fflush(stdout); orph_fail_local = 2; break;
                 }
                 g_orphan_off[r + 1] = (int) off_ll;
             }
@@ -4440,6 +4440,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         MPI_Allreduce(prep_local, prep_all, 5, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
         any_rank_wants_suns = (prep_all[4] > 0) ? 1 : 0;
         (void) any_rank_wants_suns;
+        if(prep_all[0] == 2 || prep_all[1] == 2) { myfree(all_payloads); return LET_UNPACK_INTERNAL; }
         if(prep_all[0] > 0 || prep_all[1] > 0) { myfree(all_payloads); return LET_COVER_OOM; }
         if(prep_all[2] > 0)
         {
