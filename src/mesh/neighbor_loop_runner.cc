@@ -1126,21 +1126,213 @@ static void run_mode_b_local(const neighbor_loop_args& args, const double *radii
  * the bounded round loop -- does not know which backend ran and must not learn.
  * There is one body of MPI choreography for the peer wire and it stays that way.
  * ========================================================================== */
+/* Call-local receiver-side candidate cache for one-way envelope-cached iterative
+ * Mode-B Specs (e.g. density). Uses an open-addressed table and flat candidate
+ * buffer so total heap capacity is bounded strictly by kMaxBytes (32 MiB) with
+ * zero per-entry heap allocations. Keyed by (origin_rank, cache_slot) where
+ * cache_slot >= 0 identifies a single-chunk query's persistent subgroup slot. */
+struct NlrModeBPeerIterCache {
+    static constexpr size_t   kMaxBytes      = 32u << 20;
+    static constexpr size_t   kMaxTableBytes = 8u << 20;
+    static constexpr size_t   kMaxCandBytes  = kMaxBytes - kMaxTableBytes;
+    static constexpr uint64_t kEmptyKey      = ~0ULL;
+    struct Entry {
+        uint64_t key      = kEmptyKey;
+        size_t   off      = 0;
+        int      cnt      = 0;
+        double   h_cached = 0.0;
+    };
+    std::vector<Entry> table;
+    std::vector<int>   cand_data;
+    size_t             n_entries = 0;
+    bool               cand_full = false;
+
+    static inline uint64_t make_key(int origin_rank, int cache_slot) {
+        return (static_cast<uint64_t>(static_cast<uint32_t>(origin_rank)) << 32) |
+               static_cast<uint64_t>(static_cast<uint32_t>(cache_slot));
+    }
+    static inline size_t hash_key(uint64_t k, size_t mask) {
+        k ^= k >> 33;
+        k *= 0xff51afd7ed558ccdULL;
+        k ^= k >> 33;
+        return static_cast<size_t>(k) & mask;
+    }
+
+    size_t capacity_bytes() const {
+        return table.capacity() * sizeof(Entry) + cand_data.capacity() * sizeof(int);
+    }
+
+    const Entry *find(uint64_t key) const {
+        if(table.empty()) return nullptr;
+        const size_t mask = table.size() - 1u;
+        size_t idx = hash_key(key, mask);
+        for(size_t step = 0; step < table.size(); step++) {
+            const Entry &e = table[idx];
+            if(e.key == key) return &e;
+            if(e.key == kEmptyKey) return nullptr;
+            idx = (idx + 1u) & mask;
+        }
+        return nullptr;
+    }
+
+    bool ensure_table_capacity(size_t add_entries) {
+        const size_t need = n_entries + add_entries;
+        if(!table.empty() && need * 2u <= table.size()) return true;
+        size_t new_sz = table.empty() ? 256u : table.size();
+        while(new_sz < need * 2u) {
+            if(new_sz > (kMaxTableBytes / sizeof(Entry)) / 2u) return false;
+            new_sz <<= 1;
+        }
+        if(new_sz * sizeof(Entry) > kMaxTableBytes) return false;
+        std::vector<Entry> nt(new_sz);
+        const size_t mask = new_sz - 1u;
+        for(const Entry &e : table) {
+            if(e.key == kEmptyKey) continue;
+            size_t idx = hash_key(e.key, mask);
+            while(nt[idx].key != kEmptyKey) idx = (idx + 1u) & mask;
+            nt[idx] = e;
+        }
+        table.swap(nt);
+        return true;
+    }
+
+    bool upsert(uint64_t key, double h_val, const std::vector<int> &cands) {
+        if(!ensure_table_capacity(1u)) return false;
+        const size_t need_cands = cand_data.size() + cands.size();
+        const size_t max_ints = kMaxCandBytes / sizeof(int);
+        if(need_cands > max_ints) return false;
+        if(need_cands > cand_data.capacity()) {
+            if(cand_full) return false;
+            /* Grow geometrically up to the hard candidate-buffer ceiling so
+             * total copy work across a call stays O(max_ints), never O(N^2). */
+            size_t new_cap = cand_data.capacity() ? cand_data.capacity() * 2u : 1024u;
+            if(new_cap < need_cands) new_cap = need_cands;
+            if(new_cap > max_ints) new_cap = max_ints;
+            std::vector<int> grown;
+            grown.reserve(new_cap);
+            if(grown.capacity() > max_ints) {
+                cand_full = true;
+                return false;
+            }
+            grown.insert(grown.end(), cand_data.begin(), cand_data.end());
+            cand_data.swap(grown);
+        }
+        const size_t off = cand_data.size();
+        cand_data.insert(cand_data.end(), cands.begin(), cands.end());
+        const size_t mask = table.size() - 1u;
+        size_t idx = hash_key(key, mask);
+        while(table[idx].key != kEmptyKey && table[idx].key != key) {
+            idx = (idx + 1u) & mask;
+        }
+        if(table[idx].key == kEmptyKey) {n_entries++;}
+        table[idx] = Entry{key, off, (int)cands.size(), h_val};
+        return true;
+    }
+};
+
 template <typename Spec>
 struct NlrPeerAnswerHostWalk {
     using AccumData = typename Spec::AccumData;
 
     /* The host path, unchanged: collect against the local pool, drift what the
-     * walk touched, evaluate. */
+     * walk touched, evaluate. When an envelope-cached iterative Spec supplies
+     * peer_cache, single-chunk queries whose h_search <= cached radius reuse
+     * their post-drift local candidates without re-walking or re-drifting. */
     static void answer(const typename Spec::DeviceContext& ctx,
                        const typename Spec::CallScalars& cs,
                        const std::vector<typename Spec::ActiveData>& peer_actives,
                        const std::vector<int>& peer_nodelist_flat,
                        const std::vector<int>& peer_nnodes,
                        unsigned int neighbor_type_mask,
-                       std::vector<AccumData>& peer_replies_out)
+                       std::vector<AccumData>& peer_replies_out,
+                       NlrModeBPeerIterCache *peer_cache = nullptr,
+                       const std::vector<uint64_t> *peer_cache_keys = nullptr)
     {
-        /* Stage 6: collect PEER candidate sets PRE-DRIFT (against MY local pool). */
+        const int K = (int)peer_actives.size();
+        if(K <= 0) return;
+
+        if constexpr (nlr_spec_modeb_envelope_iter_cache_v<Spec>) {
+            if(peer_cache != nullptr && peer_cache_keys != nullptr && (int)peer_cache_keys->size() == K) {
+                std::vector<int> k_miss_idx(K, -1);
+                std::vector<int> miss_to_k;
+                std::vector<size_t> hit_off(K, 0);
+                std::vector<int> hit_cnt(K, 0);
+                miss_to_k.reserve(K);
+                for(int k = 0; k < K; k++) {
+                    const uint64_t key = (*peer_cache_keys)[k];
+                    const double h_q = (double)peer_actives[k].h_search;
+                    if(key != NlrModeBPeerIterCache::kEmptyKey && h_q > 0.0) {
+                        const NlrModeBPeerIterCache::Entry *e = peer_cache->find(key);
+                        if(e != nullptr && h_q <= e->h_cached) {
+                            hit_off[k] = e->off;
+                            hit_cnt[k] = e->cnt;
+                            continue;
+                        }
+                    }
+                    k_miss_idx[k] = (int)miss_to_k.size();
+                    miss_to_k.push_back(k);
+                }
+                const int n_miss = (int)miss_to_k.size();
+                std::vector<std::vector<int>> cand_miss;
+                if(n_miss > 0) {
+                    if(n_miss == K) {
+                        collect_candidates_for_remote_queries<Spec>(peer_actives,
+                                                                     peer_nodelist_flat, peer_nnodes,
+                                                                     neighbor_type_mask,
+                                                                     DispatchPath::ModeB_HostWalker,
+                                                                     cand_miss);
+                    } else {
+                        std::vector<typename Spec::ActiveData> miss_actives(n_miss);
+                        std::vector<int> miss_nl((size_t)n_miss * NODELISTLENGTH);
+                        std::vector<int> miss_nn(n_miss);
+                        for(int mi = 0; mi < n_miss; mi++) {
+                            const int k = miss_to_k[mi];
+                            miss_actives[mi] = peer_actives[k];
+                            miss_nn[mi] = peer_nnodes[k];
+                            memcpy(&miss_nl[(size_t)mi * NODELISTLENGTH],
+                                   &peer_nodelist_flat[(size_t)k * NODELISTLENGTH],
+                                   NODELISTLENGTH * sizeof(int));
+                        }
+                        collect_candidates_for_remote_queries<Spec>(miss_actives,
+                                                                     miss_nl, miss_nn,
+                                                                     neighbor_type_mask,
+                                                                     DispatchPath::ModeB_HostWalker,
+                                                                     cand_miss);
+                    }
+                    drift_and_filter_candidates<Spec>(cand_miss, neighbor_type_mask, [&](int mi, double *pos, double &h_q) {
+                        const int k = miss_to_k[mi];
+                        pos[0] = (double)peer_actives[k].pos[0];
+                        pos[1] = (double)peer_actives[k].pos[1];
+                        pos[2] = (double)peer_actives[k].pos[2];
+                        h_q    = (double)peer_actives[k].h_search;
+                    });
+                    for(int mi = 0; mi < n_miss; mi++) {
+                        const int k = miss_to_k[mi];
+                        const uint64_t key = (*peer_cache_keys)[k];
+                        const double h_q = (double)peer_actives[k].h_search;
+                        if(key != NlrModeBPeerIterCache::kEmptyKey && h_q > 0.0) {
+                            (void) peer_cache->upsert(key, h_q, cand_miss[mi]);
+                        }
+                    }
+                }
+                const int *cache_buf = peer_cache->cand_data.data();
+                evaluate_pairs_post_drift_with_getter<Spec>(
+                    ctx, peer_actives.data(), K,
+                    [&](int k) -> std::pair<const int *, int> {
+                        const int mi = k_miss_idx[k];
+                        if(mi < 0) {
+                            const int cnt = hit_cnt[k];
+                            return {cnt > 0 ? (cache_buf + hit_off[k]) : nullptr, cnt};
+                        }
+                        const auto &v = cand_miss[mi];
+                        return {v.data(), (int)v.size()};
+                    },
+                    peer_replies_out.data(), cs, EvalOMPPolicy::AllowProduction);
+                return;
+            }
+        }
+
+        /* Collect PEER candidate sets PRE-DRIFT (against MY local pool). */
         std::vector<std::vector<int>> cand_peer_tree;
         {
             collect_candidates_for_remote_queries<Spec>(peer_actives,
@@ -1148,15 +1340,9 @@ struct NlrPeerAnswerHostWalk {
                                                          neighbor_type_mask,
                                                          DispatchPath::ModeB_HostWalker,
                                                          cand_peer_tree);
-            /* Reported rather than recorded here: the threaded-walk note is the
-             * transport's own diagnostic, and it lives in a lambda that closes
-             * over the transport's locals.  A backend that reached for it would
-             * be reaching out of its scope, which is what the first draft of
-             * this extraction did. */
         }
 
-        /* Stage 7 (peer): drift THIS round's peer candidate sets (self candidates
-         * were drifted once before the round loop). Idempotent to All.Ti_Current. */
+        /* Drift THIS round's peer candidate sets (idempotent to All.Ti_Current). */
         {
             drift_and_filter_candidates<Spec>(cand_peer_tree, neighbor_type_mask, [&](int k, double *pos, double &h_q) {
                 pos[0] = (double)peer_actives[k].pos[0]; pos[1] = (double)peer_actives[k].pos[1]; pos[2] = (double)peer_actives[k].pos[2];
@@ -1164,13 +1350,9 @@ struct NlrPeerAnswerHostWalk {
             });
         }
 
-        /* Stage 9: evaluate PEER queries post-drift -> peer_replies, shipped back
-         * to the home rank. */
-        const int K = (int)peer_actives.size();
-        if(K > 0) {
-            evaluate_pairs_post_drift<Spec>(ctx, peer_actives.data(), K,
-                                              cand_peer_tree, peer_replies_out.data(), cs, EvalOMPPolicy::AllowProduction);
-        }
+        /* Evaluate PEER queries post-drift -> peer_replies, shipped back to home rank. */
+        evaluate_pairs_post_drift<Spec>(ctx, peer_actives.data(), K,
+                                          cand_peer_tree, peer_replies_out.data(), cs, EvalOMPPolicy::AllowProduction);
     }
 };
 
@@ -1248,11 +1430,28 @@ struct NlrFusedExportRec { int peer; int node_off; int n_nodes; };
  * Strict total byte cap (kMaxBytes) covers metadata + flat candidate buffer +
  * export records + exported start-nodes; slots exceeding the cap stay uncached
  * and walk normally. Hit paths read directly from flat arrays (zero copies). */
+/* Conservative search-radius envelope for iterative one-way Mode-B caches.
+ * Iteration 0 walks at exact h_q so cells converging on the first pass pay zero
+ * inflation; unconverged misses at iter >= 1 walk with a 1.35x buffer clamped to
+ * MaxKernelRadius while guaranteeing h_env >= h_q even when a sink/source cap
+ * exceeds MaxKernelRadius. */
+static inline double nlr_mode_b_envelope_radius(double h_q, int iter_index)
+{
+    if(iter_index <= 0 || h_q <= 0.0) {return h_q;}
+    double h_env = 1.35 * h_q;
+    if(All.MaxKernelRadius > 0.0 && h_env > (double)All.MaxKernelRadius) {
+        h_env = (double)All.MaxKernelRadius;
+    }
+    if(h_env < h_q) {h_env = h_q;}
+    return h_env;
+}
+
 struct NlrModeBFixedIterCache {
     static constexpr size_t kMaxBytes = 64u << 20;
-    bool initialized = false;
-    bool check_pos   = false;
-    int  num_slots   = 0;
+    bool initialized   = false;
+    bool check_pos     = false;
+    bool envelope_mode = false;
+    int  num_slots     = 0;
     std::vector<uint8_t>           slot_cached;
     std::vector<double>            cached_radius;
     std::vector<double>            cached_pos_x;
@@ -1283,9 +1482,10 @@ struct NlrModeBFixedIterCache {
     }
 
     void release() {
-        initialized = false;
-        check_pos   = false;
-        num_slots   = 0;
+        initialized   = false;
+        check_pos     = false;
+        envelope_mode = false;
+        num_slots     = 0;
         fixed_cap_bytes = 0;
         used_bytes  = 0;
         std::vector<uint8_t>().swap(slot_cached);
@@ -1302,10 +1502,11 @@ struct NlrModeBFixedIterCache {
         std::vector<int>().swap(csr_nodes);
     }
 
-    void init_once(int n_slots) {
+    void init_once(int n_slots, bool use_envelope = false) {
         if(initialized || n_slots <= 0) {return;}
-        initialized = true;
-        check_pos   = false;
+        initialized   = true;
+        check_pos     = false;
+        envelope_mode = use_envelope;
         const size_t meta_bytes = (size_t)n_slots * per_slot_bytes(false);
         if(meta_bytes >= kMaxBytes) {return;}
         num_slots = n_slots;
@@ -1416,8 +1617,13 @@ struct NlrModeBFixedIterCache {
     }
 
     bool is_hit(int slot, double radius, const double *pos = nullptr) const {
-        if(slot < 0 || slot >= num_slots || !slot_cached[(size_t)slot] || cached_radius[(size_t)slot] != radius) {
+        if(slot < 0 || slot >= num_slots || !slot_cached[(size_t)slot]) {
             return false;
+        }
+        if(envelope_mode) {
+            if(radius > cached_radius[(size_t)slot]) {return false;}
+        } else {
+            if(cached_radius[(size_t)slot] != radius) {return false;}
         }
         if(check_pos) {
             if(!pos) {return false;}
@@ -1541,9 +1747,11 @@ static void mode_b_remote_evaluate_into_buffer(
     const typename Spec::DeviceContext& ctx,         /* caller-owned */
     unsigned int neighbor_type_mask,                  /* explicit caller param */
     typename Spec::AccumData *accums_out,             /* size = args.num_active; caller-owned */
-    NlrModeBFixedIterCache *iter_cache = nullptr,     /* optional fixed-radius cross-iter/step cache */
+    NlrModeBFixedIterCache *iter_cache = nullptr,     /* optional fixed-radius or envelope cross-iter/step cache */
     const int *subgroup_slots = nullptr,              /* [N] maps aa -> subgroup slot in iter_cache */
-    bool populate_cache = true)                       /* false for read-only consumer hits */
+    bool populate_cache = true,                       /* false for read-only consumer hits */
+    int iter_index = 0,                               /* current iteration (envelope inflation applies at iter > 0) */
+    NlrModeBPeerIterCache *peer_cache = nullptr)      /* optional receiver-side cross-iter candidate cache */
 {
     using ActiveData    = typename Spec::ActiveData;
     using AccumData     = typename Spec::AccumData;
@@ -1631,6 +1839,7 @@ static void mode_b_remote_evaluate_into_buffer(
      * cross-iter cache is supplied. Non-iterative and radius-iterative calls
      * pass iter_cache == nullptr (all actives take the walk path). */
     const bool use_cache = (iter_cache != nullptr && subgroup_slots != nullptr && iter_cache->num_slots > 0);
+    const bool use_envelope = (use_cache && iter_cache->envelope_mode && nlr_spec_modeb_envelope_iter_cache_v<Spec>);
     std::vector<int> aa_miss_idx;        /* [N]: -1 if served from iter_cache, else index in [0..n_miss) */
     std::vector<int> miss_to_aa;         /* [n_miss]: maps mi -> aa */
     int n_miss = N;
@@ -1661,7 +1870,18 @@ static void mode_b_remote_evaluate_into_buffer(
         n_miss = (int)miss_to_aa.size();
     }
 
-    /* Stage 3: collect SELF candidates PRE-DRIFT for cache misses (all N when uncached). */
+    /* Search radius per cache miss: exact h_q unless envelope mode inflates on iter > 0. */
+    std::vector<double> miss_walk_radii;
+    if(n_miss > 0 && use_envelope) {
+        miss_walk_radii.resize(n_miss);
+        for(int mi = 0; mi < n_miss; mi++) {
+            const int aa = miss_to_aa[mi];
+            const double h_q = (nt > 1) ? (double)actives[aa].h_search : radii[aa];
+            miss_walk_radii[mi] = nlr_mode_b_envelope_radius(h_q, iter_index);
+        }
+    }
+
+    /* Collect SELF candidates PRE-DRIFT for cache misses (all N when uncached). */
     std::vector<std::vector<int>> cand_self_tree;
     if(n_miss > 0) {
         if(nt > 1) {
@@ -1695,7 +1915,7 @@ static void mode_b_remote_evaluate_into_buffer(
                     AaMeta& m = meta[mi];
                     m.tid = tid; m.rec_off = (int)lrecs.size(); m.node_off = (int)lnodes.size();
                     m.n_recs = 0; m.n_nodes = 0;
-                    const double h_q = (double)actives[aa].h_search;
+                    const double h_q = use_envelope ? miss_walk_radii[mi] : (double)actives[aa].h_search;
                     if(h_q <= 0) continue;
                     double pos_arr[3] = {(double)actives[aa].pos[0],
                                          (double)actives[aa].pos[1],
@@ -1743,7 +1963,7 @@ static void mode_b_remote_evaluate_into_buffer(
                 for(int mi = 0; mi < n_miss; mi++) {
                     const int aa = use_cache ? miss_to_aa[mi] : mi;
                     csr_rec_off[mi] = (int)csr_recs.size();
-                    const double h_q = (double)actives[aa].h_search;
+                    const double h_q = use_envelope ? miss_walk_radii[mi] : (double)actives[aa].h_search;
                     if(h_q <= 0) continue;
                     double pos_arr[3] = {(double)actives[aa].pos[0],
                                          (double)actives[aa].pos[1],
@@ -1769,13 +1989,13 @@ static void mode_b_remote_evaluate_into_buffer(
             }
         } else {
             /* single rank: no peers to export to → plain candidate walk. */
-            if(use_cache && n_miss < N) {
+            if(use_cache && (n_miss < N || use_envelope)) {
                 std::vector<int> miss_act_idx(n_miss);
                 std::vector<double> miss_rad(n_miss);
                 for(int mi = 0; mi < n_miss; mi++) {
                     const int aa = miss_to_aa[mi];
                     miss_act_idx[mi] = args.active_list[aa];
-                    miss_rad[mi]     = radii[aa];
+                    miss_rad[mi]     = use_envelope ? miss_walk_radii[mi] : radii[aa];
                 }
                 neighbor_loop_args miss_args = args;
                 miss_args.active_list = miss_act_idx.data();
@@ -1801,18 +2021,18 @@ static void mode_b_remote_evaluate_into_buffer(
             const int aa = use_cache ? miss_to_aa[mi] : mi;
             if(nt > 1) {
                 pos[0] = (double)actives[aa].pos[0]; pos[1] = (double)actives[aa].pos[1]; pos[2] = (double)actives[aa].pos[2];
-                h_q = (double)actives[aa].h_search;
+                h_q = use_envelope ? miss_walk_radii[mi] : (double)actives[aa].h_search;
             } else {
                 const int i = args.active_list[aa];
                 pos[0] = (double)args.P[i].Pos[0]; pos[1] = (double)args.P[i].Pos[1]; pos[2] = (double)args.P[i].Pos[2];
-                h_q = radii[aa];
+                h_q = use_envelope ? miss_walk_radii[mi] : radii[aa];
             }
         });
     }
 
-    /* Populate fixed-radius cross-iter/step cache strictly within kMaxBytes.
-     * Pre-count exact batch additions and reserve exact totals (no geometric
-     * overshoot) so owned capacities never exceed kMaxBytes. */
+    /* Populate cross-iter/step cache strictly within kMaxBytes. In envelope mode,
+     * a slot that missed at a larger radius upgrades in place if budget allows
+     * (leaving the prior entry intact if the cap is full). */
     if(use_cache && populate_cache && n_miss > 0) {
         size_t add_cands = 0, add_recs = 0, add_nodes = 0;
         size_t budget_rem = (iter_cache->used_bytes < NlrModeBFixedIterCache::kMaxBytes)
@@ -1822,7 +2042,8 @@ static void mode_b_remote_evaluate_into_buffer(
         for(int mi = 0; mi < n_miss; mi++) {
             const int aa = miss_to_aa[mi];
             const int slot = subgroup_slots[aa];
-            if(slot < 0 || slot >= iter_cache->num_slots || iter_cache->slot_cached[(size_t)slot]) continue;
+            if(slot < 0 || slot >= iter_cache->num_slots) continue;
+            if(!use_envelope && iter_cache->slot_cached[(size_t)slot]) continue;
             const size_t nc = cand_self_tree[mi].size();
             const size_t nr = (nt > 1) ? (size_t)(csr_rec_off[mi + 1] - csr_rec_off[mi]) : 0;
             size_t nn = 0;
@@ -1857,8 +2078,6 @@ static void mode_b_remote_evaluate_into_buffer(
             iter_cache->csr_recs.reserve(req_recs);
             iter_cache->csr_nodes.reserve(req_nodes);
             if(iter_cache->total_capacity_bytes() > NlrModeBFixedIterCache::kMaxBytes) {
-                /* Over-allocating STL reserve() exceeded kMaxBytes: restore capacities to <= old size
-                 * and skip storing these new entries so subsequent inserts cannot allocate past the cap. */
                 if(was_empty) {
                     std::vector<int>().swap(iter_cache->cand_data);
                     std::vector<NlrFusedExportRec>().swap(iter_cache->csr_recs);
@@ -1877,7 +2096,9 @@ static void mode_b_remote_evaluate_into_buffer(
                 if(!store_flag[mi]) continue;
                 const int aa = miss_to_aa[mi];
                 const int slot = subgroup_slots[aa];
-                const double h_q = (nt > 1) ? (double)actives[aa].h_search : radii[aa];
+                const double h_stored = use_envelope
+                    ? miss_walk_radii[mi]
+                    : ((nt > 1) ? (double)actives[aa].h_search : radii[aa]);
                 const auto& cv = cand_self_tree[mi];
                 iter_cache->cand_off[(size_t)slot] = iter_cache->cand_data.size();
                 iter_cache->cand_cnt[(size_t)slot] = (int)cv.size();
@@ -1899,7 +2120,7 @@ static void mode_b_remote_evaluate_into_buffer(
                     iter_cache->rec_off[(size_t)slot] = 0;
                     iter_cache->rec_cnt[(size_t)slot] = 0;
                 }
-                iter_cache->cached_radius[(size_t)slot] = h_q;
+                iter_cache->cached_radius[(size_t)slot] = h_stored;
                 if(iter_cache->check_pos) {
                     if(nt > 1) {
                         iter_cache->cached_pos_x[(size_t)slot] = (double)actives[aa].pos[0];
@@ -1989,25 +2210,37 @@ static void mode_b_remote_evaluate_into_buffer(
          * (graceful; loud diag) instead of aborting. */
         if(N > 0 && nt > 1) {
             int aa = cursor;
+            std::vector<int> pruned_nodes;
             for(; aa < N; aa++) {
                 const bool from_cache = (use_cache && aa_miss_idx[aa] < 0);
                 const NlrFusedExportRec *recs_base = nullptr;
                 const int *nodes_base = nullptr;
                 int r0 = 0, r1 = 0;
+                double export_built_h = (double)actives[aa].h_search;
                 if(from_cache) {
                     const int slot = subgroup_slots[aa];
                     recs_base  = iter_cache->csr_recs.data();
                     nodes_base = iter_cache->csr_nodes.data();
                     r0 = iter_cache->rec_off[(size_t)slot];
                     r1 = r0 + iter_cache->rec_cnt[(size_t)slot];
+                    export_built_h = iter_cache->cached_radius[(size_t)slot];
                 } else {
                     const int mi = use_cache ? aa_miss_idx[aa] : aa;
                     recs_base  = csr_recs.data();
                     nodes_base = csr_nodes.data();
                     r0 = csr_rec_off[mi];
                     r1 = csr_rec_off[mi + 1];
+                    if(use_envelope) {export_built_h = miss_walk_radii[mi];}
                 }
-                /* envelopes this active would add across all peers */
+                const double h_q = (double)actives[aa].h_search;
+                const bool prune_env_nodes = (use_envelope && export_built_h > h_q);
+                double pos_aa[3] = {0.0, 0.0, 0.0};
+                if(prune_env_nodes) {
+                    pos_aa[0] = (double)actives[aa].pos[0];
+                    pos_aa[1] = (double)actives[aa].pos[1];
+                    pos_aa[2] = (double)actives[aa].pos[2];
+                }
+                /* envelopes this active would add across all peers (conservative count before pruning) */
                 long long add = 0;
                 for(int r = r0; r < r1; r++)
                     add += (recs_base[r].n_nodes + NODELISTLENGTH - 1) / NODELISTLENGTH;
@@ -2019,21 +2252,27 @@ static void mode_b_remote_evaluate_into_buffer(
                         "oversized round — cap ineffective for this call (raise CommChunkSize).",
                         Spec::loop_name, add, add * kEnvPairBytes, bunch);
                 }
-                /* commit: chunked envelopes per exported peer, straight from this active's
-                 * records (peer-ascending, so each peer's envelopes keep the order a scan
-                 * over every rank gave). */
+                long long actual_add = 0;
                 for(int rr = r0; rr < r1; rr++) {
                     const NlrFusedExportRec& rec = recs_base[rr];
                     const int p = rec.peer;
                     const int* nd = &nodes_base[rec.node_off];
-                    const int nn = rec.n_nodes;
+                    int nn = rec.n_nodes;
+                    if(prune_env_nodes) {
+                        pruned_nodes.clear();
+                        for(int k = 0; k < nn; k++) {
+                            if(mode_b_oneway_node_overlaps_query(pos_aa, h_q, nd[k])) {
+                                pruned_nodes.push_back(nd[k]);
+                            }
+                        }
+                        nn = (int)pruned_nodes.size();
+                        if(nn == 0) continue;
+                        nd = pruned_nodes.data();
+                    }
                     diag_export_qr++; diag_node_appends += nn;
-                    /* Chunk into NODELISTLENGTH-sized records (legacy opens a
-                     * fresh export slot when a NodeList fills). Chunks cover
-                     * disjoint subtrees → the slot-keyed reply merge sums their
-                     * partial results without double counting. All chunks of a
-                     * (query,peer) group land in THIS round (all-or-nothing
-                     * above), so each group stays contiguous. */
+                    const int n_chunks = (nn + NODELISTLENGTH - 1) / NODELISTLENGTH;
+                    const int env_cache_slot = (use_envelope && n_chunks == 1 && subgroup_slots != nullptr)
+                                                   ? subgroup_slots[aa] : -1;
                     for(int c = 0; c < nn; c += NODELISTLENGTH) {
                         Envelope env;
                         env.origin_slot = aa;
@@ -2043,13 +2282,14 @@ static void mode_b_remote_evaluate_into_buffer(
                             env.NodeList[cnt] = nd[c + cnt];
                         }
                         env.n_nodes = cnt;
-                        env.reserved_wire_padding = 0;
+                        env.cache_slot = env_cache_slot;
                         for(int t = cnt; t < NODELISTLENGTH; t++) env.NodeList[t] = -1;
                         env.active = actives[aa];
                         queries_per_peer[p].push_back(env);
+                        actual_add++;
                     }
                 }
-                round_env_count += add;
+                round_env_count += actual_add;
             }
             cursor = aa;
         } else {
@@ -2106,6 +2346,7 @@ static void mode_b_remote_evaluate_into_buffer(
      * (collect_candidates_for_remote_queries) resumes from those nodes. */
     std::vector<int> peer_nodelist_flat;
     std::vector<int> peer_nnodes;
+    std::vector<uint64_t> peer_cache_keys;
     size_t total_recv = 0, total_recv_bytes = 0;
     for(size_t gi = 0; gi < group_peers.size(); gi++) {
         total_recv += group_queries[gi].size();
@@ -2115,6 +2356,8 @@ static void mode_b_remote_evaluate_into_buffer(
     peer_provenance.reserve(total_recv);
     peer_nodelist_flat.reserve(total_recv * NODELISTLENGTH);
     peer_nnodes.reserve(total_recv);
+    const bool use_peer_cache = (peer_cache != nullptr && nlr_spec_modeb_envelope_iter_cache_v<Spec>);
+    if(use_peer_cache) {peer_cache_keys.reserve(total_recv);}
     for(size_t gi = 0; gi < group_peers.size(); gi++) {
         const int p = group_peers[gi];
         for(int qi = 0; qi < (int)group_queries[gi].size(); qi++) {
@@ -2128,32 +2371,26 @@ static void mode_b_remote_evaluate_into_buffer(
                 fflush(stderr);
                 endrun(81220);
             }
-            /* Soft bad-stop on corruption but DO NOT skip: the reply array is sized by
-             * recv_counts[p], so omitting this qi would leave a default-initialized reply
-             * (bogus origin_rank=0 could be merged into slot 0 on the peer). Keep the entry
-             * with the transport-consistent origin rank p (== env.origin_rank when clean);
-             * the run drains at the next phase poll with reply choreography intact. */
             peer_actives.push_back(env.active);
             peer_provenance.push_back({(int)gi, p, qi, env.origin_slot, p});
             peer_nnodes.push_back(env.n_nodes);
             for(int t = 0; t < NODELISTLENGTH; t++) peer_nodelist_flat.push_back(env.NodeList[t]);
+            if(use_peer_cache) {
+                peer_cache_keys.push_back(env.cache_slot >= 0
+                    ? NlrModeBPeerIterCache::make_key(p, env.cache_slot)
+                    : NlrModeBPeerIterCache::kEmptyKey);
+            }
         }
     }
-    /* Note: receiver-side binding of peer_actives (and per-eval-pass rebinding
-     * of both self actives and peer actives) is performed inside
-     * evaluate_pairs_post_drift, gated on
-     * nlr_spec_has_bind_active_to_eval_context_v<Spec>. The bind runs once
-     * per active per eval pass with the EXACT eval ctx. No standalone
-     * post-flatten rebind needed here. */
 
-    /* Stages 6, 7 and 9 -- find this round's peer neighbours, bring them current,
-     * and evaluate -- are one backend operation.  See NlrPeerAnswerHostWalk. */
     const int K = (int)peer_actives.size();
     std::vector<AccumData> peer_replies(K);
     NlrPeerAnswerHostWalk<Spec>::answer(ctx, cs, peer_actives,
                                         peer_nodelist_flat, peer_nnodes,
                                         neighbor_type_mask,
-                                        peer_replies);
+                                        peer_replies,
+                                        use_peer_cache ? peer_cache : nullptr,
+                                        use_peer_cache ? &peer_cache_keys : nullptr);
     /* Stage 10 (per group): build reply envelopes (origin_slot/rank copied from
      * each received query envelope), unflatten into per-peer arrays via the
      * provenance map, then send THIS group's replies — after which the group's
@@ -2915,8 +3152,11 @@ static inline int nlr_mode_a_call_team_width(int resolved_max, int n_active, int
     return resolved_max;
 #else
     if(resolved_max > 32 && n_active > 0) {
-        const int64_t mean_len = total_pairs / (int64_t)n_active;
-        if(mean_len <= 48) {return 32;}
+        const long long lane_count = (long long)gizmo_gpu_lane_count();
+        if((long long)n_active * (long long)resolved_max >= lane_count) {
+            const int64_t mean_len = total_pairs / (int64_t)n_active;
+            if(mean_len <= 48) {return 32;}
+        }
     }
     return resolved_max;
 #endif
@@ -5096,7 +5336,8 @@ void NlrIterDriver<Spec>::rebuild_mode_a_arena_and_ctx_for_current_active_union(
  */
 template <typename Spec>
 static void nlr_iter_dispatch_subgroup_mode_b_remote(NlrIterDriver<Spec>& drv, int sg,
-                                                     NlrModeBFixedIterCache *iter_cache = nullptr)
+                                                     NlrModeBFixedIterCache *iter_cache = nullptr,
+                                                     NlrModeBPeerIterCache *peer_cache = nullptr)
 {
     using AccumData = typename Spec::AccumData;
 
@@ -5105,7 +5346,9 @@ static void nlr_iter_dispatch_subgroup_mode_b_remote(NlrIterDriver<Spec>& drv, i
     /* Note: even if n_compacted == 0 on this rank, the helper MUST be
      * entered because Mode B remote uses collectives (alltoallv exchange
      * of queries / replies). Empty rank participates with N=0. */
-    if(iter_cache != nullptr) {iter_cache->init_once(sgr.num_active_local);}
+    if(iter_cache != nullptr) {
+        iter_cache->init_once(sgr.num_active_local, nlr_spec_modeb_envelope_iter_cache_v<Spec>);
+    }
 
     /* Compact active particle indices + radii for the still-active slots. */
     std::vector<int>    active_particle_indices;
@@ -5153,7 +5396,10 @@ static void nlr_iter_dispatch_subgroup_mode_b_remote(NlrIterDriver<Spec>& drv, i
         (unsigned int)sgr.j_type_bitmask, /* per-subgroup mask */
         (n_dispatch > 0) ? accums_compacted.data() : nullptr,
         iter_cache,
-        (n_dispatch > 0) ? subgroup_slots.data() : nullptr);
+        (n_dispatch > 0) ? subgroup_slots.data() : nullptr,
+        /*populate_cache=*/true,
+        drv.iter_index,
+        peer_cache);
 
     /* Scatter compacted accums back into driver-owned per-slot accum_uvm.
      * Slots NOT in active_set_uvm keep their last-evaluated value (the
@@ -7286,7 +7532,9 @@ static void nlr_iter_dispatch_subgroup_mode_b_local(NlrIterDriver<Spec>& drv, in
     const NlrSubgroup& sgr = drv.args.subgroups[sg];
     const int n_compacted  = drv.active_set_size[sg];
     if (n_compacted <= 0) return;     /* All actives in this subgroup converged. */
-    if (iter_cache != nullptr) {iter_cache->init_once(sgr.num_active_local);}
+    if (iter_cache != nullptr) {
+        iter_cache->init_once(sgr.num_active_local, nlr_spec_modeb_envelope_iter_cache_v<Spec>);
+    }
 
     /* Build a base sub-args restricted to the still-active slots in this subgroup.
      * This is per-iter — the active_list/num_active reflect the COMPACTED set
@@ -7332,6 +7580,7 @@ static void nlr_iter_dispatch_subgroup_mode_b_local(NlrIterDriver<Spec>& drv, in
     }
 
     const bool use_cache = (iter_cache != nullptr && iter_cache->num_slots > 0);
+    const bool use_envelope = (use_cache && iter_cache->envelope_mode && nlr_spec_modeb_envelope_iter_cache_v<Spec>);
     std::vector<int> aa_miss_idx;
     std::vector<int> miss_to_aa;
     int n_miss = n_dispatch;
@@ -7347,15 +7596,23 @@ static void nlr_iter_dispatch_subgroup_mode_b_local(NlrIterDriver<Spec>& drv, in
         n_miss = (int)miss_to_aa.size();
     }
 
+    std::vector<double> miss_walk_radii;
+    if (n_miss > 0 && use_envelope) {
+        miss_walk_radii.resize(n_miss);
+        for (int mi = 0; mi < n_miss; mi++) {
+            miss_walk_radii[mi] = nlr_mode_b_envelope_radius(radii_compacted[miss_to_aa[mi]], drv.iter_index);
+        }
+    }
+
     std::vector<std::vector<int>> cand_modeB;
     if (n_miss > 0) {
-        if (use_cache && n_miss < n_dispatch) {
+        if (use_cache && (n_miss < n_dispatch || use_envelope)) {
             std::vector<int> miss_idx(n_miss);
             std::vector<double> miss_rad(n_miss);
             for (int mi = 0; mi < n_miss; mi++) {
                 const int k = miss_to_aa[mi];
                 miss_idx[mi] = active_particle_indices[k];
-                miss_rad[mi] = radii_compacted[k];
+                miss_rad[mi] = use_envelope ? miss_walk_radii[mi] : radii_compacted[k];
             }
             neighbor_loop_args miss_sub = sub;
             miss_sub.active_list = miss_idx.data();
@@ -7372,7 +7629,7 @@ static void nlr_iter_dispatch_subgroup_mode_b_local(NlrIterDriver<Spec>& drv, in
             const int k = use_cache ? miss_to_aa[mi] : mi;
             const int i = active_particle_indices[k];
             pos[0] = (double)sub.P[i].Pos[0]; pos[1] = (double)sub.P[i].Pos[1]; pos[2] = (double)sub.P[i].Pos[2];
-            h_q = radii_compacted[k];
+            h_q = use_envelope ? miss_walk_radii[mi] : radii_compacted[k];
         });
         if (use_cache) {
             size_t add_cands = 0;
@@ -7382,7 +7639,8 @@ static void nlr_iter_dispatch_subgroup_mode_b_local(NlrIterDriver<Spec>& drv, in
             std::vector<uint8_t> store_flag(n_miss, 0);
             for (int mi = 0; mi < n_miss; mi++) {
                 const int slot = subgroup_slots[miss_to_aa[mi]];
-                if (slot < 0 || slot >= iter_cache->num_slots || iter_cache->slot_cached[(size_t)slot]) continue;
+                if (slot < 0 || slot >= iter_cache->num_slots) continue;
+                if (!use_envelope && iter_cache->slot_cached[(size_t)slot]) continue;
                 const size_t need = cand_modeB[mi].size() * sizeof(int);
                 if (need <= budget_rem) {
                     budget_rem -= need;
@@ -7392,7 +7650,15 @@ static void nlr_iter_dispatch_subgroup_mode_b_local(NlrIterDriver<Spec>& drv, in
                 }
             }
             if (n_store > 0) {
-                iter_cache->cand_data.reserve(iter_cache->cand_data.size() + add_cands);
+                const size_t req_cands = iter_cache->cand_data.size() + add_cands;
+                iter_cache->cand_data.reserve(req_cands);
+                if (iter_cache->total_capacity_bytes() > NlrModeBFixedIterCache::kMaxBytes) {
+                    std::vector<int>(iter_cache->cand_data).swap(iter_cache->cand_data);
+                    iter_cache->used_bytes = iter_cache->total_capacity_bytes();
+                    n_store = 0;
+                }
+            }
+            if (n_store > 0) {
                 for (int mi = 0; mi < n_miss; mi++) {
                     if (!store_flag[mi]) continue;
                     const int k = miss_to_aa[mi];
@@ -7401,11 +7667,13 @@ static void nlr_iter_dispatch_subgroup_mode_b_local(NlrIterDriver<Spec>& drv, in
                     iter_cache->cand_off[(size_t)slot] = iter_cache->cand_data.size();
                     iter_cache->cand_cnt[(size_t)slot] = (int)cv.size();
                     iter_cache->cand_data.insert(iter_cache->cand_data.end(), cv.begin(), cv.end());
-                    iter_cache->cached_radius[(size_t)slot] = radii_compacted[k];
+                    iter_cache->cached_radius[(size_t)slot] = use_envelope ? miss_walk_radii[mi] : radii_compacted[k];
                     iter_cache->slot_cached[(size_t)slot]   = 1;
                     aa_miss_idx[k] = -1;
                 }
-                iter_cache->used_bytes += add_cands * sizeof(int);
+                const size_t cap_bytes = iter_cache->total_capacity_bytes();
+                const size_t log_bytes = iter_cache->fixed_cap_bytes + iter_cache->cand_data.size() * sizeof(int);
+                iter_cache->used_bytes = (cap_bytes > log_bytes) ? cap_bytes : log_bytes;
             }
         }
     }
@@ -8168,12 +8436,24 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
         }
     }
 
+    if constexpr (nlr_spec_modeb_envelope_iter_cache_v<Spec>) {
+        static_assert(Spec::search_mode == MODE_B_SEARCH_ONEWAY &&
+                      Spec::radius_policy == MODE_B_RADIUS_DEFAULT &&
+                      Spec::write_pattern == WritePattern::ActiveReduceOnly &&
+                      nlr_spec_modeb_eval_omp<Spec>() == ModeBEvalOMP::BitwiseReadonly,
+                      "modeb_envelope_iter_cache requires a one-way KernelRadiusOnly read-only Spec");
+    }
     constexpr bool kModeBFixedIterCache =
-        !nlr_spec_mode_a_rebuild_csr_every_iter_v<Spec> &&
-        std::is_same_v<typename Spec::IterScratch, NoIterScratch>;
+        (!nlr_spec_mode_a_rebuild_csr_every_iter_v<Spec> &&
+         std::is_same_v<typename Spec::IterScratch, NoIterScratch>) ||
+        nlr_spec_modeb_envelope_iter_cache_v<Spec>;
     std::vector<NlrModeBFixedIterCache> mode_b_iter_caches;
+    std::vector<NlrModeBPeerIterCache>  mode_b_peer_caches;
     if constexpr (kModeBFixedIterCache) {
         mode_b_iter_caches.resize(args.num_subgroups);
+    }
+    if constexpr (nlr_spec_modeb_envelope_iter_cache_v<Spec>) {
+        if (NTask > 1) {mode_b_peer_caches.resize(args.num_subgroups);}
     }
 
     for (drv.iter_index = 0; drv.iter_index < Spec::max_iters; drv.iter_index++) {
@@ -8332,10 +8612,11 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
             switch (path) {
                 case DispatchPath::ModeB_HostWalker: {
                     NlrModeBFixedIterCache *icache = kModeBFixedIterCache ? &mode_b_iter_caches[sg] : nullptr;
+                    NlrModeBPeerIterCache  *pcache = (!mode_b_peer_caches.empty()) ? &mode_b_peer_caches[sg] : nullptr;
                     if (NTask == 1) {
                         nlr_iter_dispatch_subgroup_mode_b_local<Spec>(drv, sg, icache);
                     } else {
-                        nlr_iter_dispatch_subgroup_mode_b_remote<Spec>(drv, sg, icache);
+                        nlr_iter_dispatch_subgroup_mode_b_remote<Spec>(drv, sg, icache, pcache);
                     }
                     break;
                 }

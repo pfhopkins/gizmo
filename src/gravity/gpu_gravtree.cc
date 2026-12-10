@@ -598,6 +598,32 @@ static int grav_source_buffers_acquire_(int npart)
 }
 #endif /* RT_USE_GRAVTREE || SINK_PHOTONMOMENTUM || COSMIC_RAY_SUBGRID_LEBRON */
 
+static char  *g_grav_split_scratch = NULL;
+static size_t g_grav_split_scratch_cap = 0;
+
+static void grav_split_scratch_release_(void)
+{
+    if(g_grav_split_scratch) {
+        grav_dev_free_(g_grav_split_scratch);
+        g_grav_split_scratch = NULL;
+    }
+    g_grav_split_scratch_cap = 0;
+}
+
+static char *grav_split_scratch_acquire_(size_t bytes)
+{
+    if(bytes == 0) {return NULL;}
+    if(bytes <= g_grav_split_scratch_cap && g_grav_split_scratch) {return g_grav_split_scratch;}
+    grav_split_scratch_release_();
+    g_grav_split_scratch = (char *) grav_dev_alloc_(bytes);
+    if(!g_grav_split_scratch) {
+        g_grav_split_scratch_cap = 0;
+        return NULL;
+    }
+    g_grav_split_scratch_cap = bytes;
+    return g_grav_split_scratch;
+}
+
 extern "C" void gpu_gravtree_tables_release(void)
 {
     if(tu_drift_kick_table_dev) {
@@ -613,6 +639,7 @@ extern "C" void gpu_gravtree_tables_release(void)
     grav_source_buffers_release_();
 #endif
     grav_leaf_pack_release_();
+    grav_split_scratch_release_();
 }
 
 /* Host: acquire the Ewald tables (idempotent) and fill the potential POD.
@@ -2290,10 +2317,36 @@ enum {
 enum {
     GRAV_PACKET_CTR_NOTE_INCOMPLETE = DEVICE_PACKET_CTR_CLIENT_BASE,   /* import-completeness notes, held until success */
     GRAV_PACKET_CTR_NOTE_UNSHIPPABLE,
+    GRAV_PACKET_CTR_SPLIT_COUNT,       /* live unwalked subtrees at round boundary (frontier-split prefix) */
+    GRAV_PACKET_CTR_SPLIT_WRITE,       /* output slot cursor when exporting frontier items */
+    GRAV_PACKET_CTR_SUBTREE_GOT,       /* whether team leader pulled another item from the split queue */
     GRAV_PACKET_CTR_COUNT
 };
 static_assert(GRAV_PACKET_CTR_COUNT <= DEVICE_PACKET_COUNTER_SLOTS,
               "the gravity walk's counters must fit the team's counter block");
+
+enum GravSplitRole {
+    GRAV_SPLIT_NONE    = 0,
+    GRAV_SPLIT_PREFIX  = 1,
+    GRAV_SPLIT_SUBTREE = 2
+};
+
+struct gpu_grav_split_buffers_t {
+    device_packet_item_t   *d_frontier;
+    int                    *d_frontier_n;
+    int                    *d_frontier_cursor;
+    int                    *d_prefix_state;   /* 1 = finished/failed in prefix, 2 = split into subtrees */
+    int                    *d_any_split;      /* [1] count of targets that split */
+    gpu_grav_member_sums_t *d_prefix_sums;
+    int                    *d_prefix_notes;   /* [2 * n_cand] */
+    gpu_grav_member_sums_t *d_partial_sums;   /* [n_cand * split_k] */
+    int                    *d_partial_notes;  /* [2 * n_cand * split_k] */
+    int                    *d_partial_fail;   /* [n_cand * split_k]: 0 = ok, >0 = fail reason */
+    int                    *d_partial_valid;  /* [n_cand * split_k]: 1 if team walked >= 1 item */
+    int                     split_k;
+    int                     frontier_cap;
+    int                     split_min_items;
+};
 
 /* What a walker does when it reaches a node or a leaf: the per-node decision, and what
  * becomes of the elements that decision accepts.
@@ -2337,6 +2390,7 @@ struct GravPacketMaskedPolicy {
        into records[] so all lanes evaluate them in a pure-leaf flush with zero node/leaf warp
        divergence. False for multi-member packets and depth-first single-walker packets. */
     static constexpr bool eval_nodes_inline = false;
+    static constexpr GravSplitRole split_role = GRAV_SPLIT_NONE;
 
     /* Which members take this particle leaf, and the record that the flush evaluates. */
     template <class Engine>
@@ -2417,6 +2471,17 @@ struct GravPacketSingleTeamPolicy : GravPacketMaskedTeamPolicy {
     static constexpr bool eval_nodes_inline = true;
 };
 
+/* Multi-team frontier-split variants of the single-target cooperative walk.
+ * Both share the exact walk(), flush_lane_records(), and fold logic of
+ * GpuGravPacketWalk via compile-time split_role dispatch so existing single-team
+ * and multi-member kernels keep their exact compiled layout. */
+struct GravPacketSplitPrefixPolicy : GravPacketSingleTeamPolicy {
+    static constexpr GravSplitRole split_role = GRAV_SPLIT_PREFIX;
+};
+struct GravPacketSplitSubtreePolicy : GravPacketSingleTeamPolicy {
+    static constexpr GravSplitRole split_role = GRAV_SPLIT_SUBTREE;
+};
+
 template <class Policy>
 struct GpuGravPacketWalk {
     static_assert(!Policy::eval_nodes_inline || (Policy::packet_size == 1 && Policy::team_evaluates),
@@ -2445,6 +2510,7 @@ struct GpuGravPacketWalk {
     struct gpu_grav_packet_scratch_plan_t plan;
     Vec3<double> *d_acc; int *d_ninter; double *d_pot; int *d_failed;
     int *d_fail_by_reason;   /* [GRAV_PACKET_FAIL_REASONS] packets given up, by reason */
+    gpu_grav_split_buffers_t split;
     /* The flavour, by value; it carries no state, only the per-node decisions. */
     Policy policy;
 
@@ -2618,10 +2684,14 @@ struct GpuGravPacketWalk {
     KOKKOS_INLINE_FUNCTION void operator()(const TeamMember &team) const
     {
         const int W = trav.mask_words;
-        const int p = team.league_rank();
+        const int lr = team.league_rank();
+        const int p = (Policy::split_role == GRAV_SPLIT_SUBTREE) ? (lr / split.split_k) : lr;
+        const int t = team.team_rank();
+        if constexpr (Policy::split_role == GRAV_SPLIT_SUBTREE) {
+            if(split.d_prefix_state[p] != 2) {return;}
+        }
         const int first = p * q_dev;
         const int q_eff = (n_cand - first < q_dev) ? (n_cand - first) : q_dev;
-        const int t = team.team_rank();
         char *scratch = (char *) team.team_scratch(0).get_shmem(plan.bytes);
         gpu_grav_open_inputs_t    *open     = (gpu_grav_open_inputs_t *)    (scratch + plan.open_inputs);
         device_packet_item_t      *frontier = (device_packet_item_t *)      (scratch + plan.frontier);
@@ -2688,6 +2758,37 @@ struct GpuGravPacketWalk {
         int item_live = (t == 0) ? device_packet_mask_any(mask, W) : 0;   /* a packet of massless targets walks nothing */
         int local_head = 0, local_count = 0;
 
+        if constexpr (Policy::split_role == GRAV_SPLIT_SUBTREE) {
+            item_live = 0;
+            if(t == 0) {
+                const int n_fr = split.d_frontier_n[p];
+                const device_packet_item_t *in_fr = split.d_frontier + (size_t) p * (size_t) split.frontier_cap;
+                int got = 0;
+                while(1) {
+                    const int j = Kokkos::atomic_fetch_add(&split.d_frontier_cursor[p], 1);
+                    if(j >= n_fr) {break;}
+                    const device_packet_item_t it = in_fr[j];
+                    if(it.no >= 0 && it.no != it.exit) {
+                        frontier[0] = it;
+                        device_packet_mask_clear(fmasks, W);
+                        device_packet_mask_set(fmasks, 0);
+                        ctr[DEVICE_PACKET_CTR_FR_PUB] = 1;
+                        got = 1;
+                        break;
+                    }
+                }
+                ctr[GRAV_PACKET_CTR_SUBTREE_GOT] = got;
+            }
+            team.team_barrier();
+            if(!ctr[GRAV_PACKET_CTR_SUBTREE_GOT]) {
+                if(t == 0) {
+                    split.d_partial_valid[lr] = 0;
+                    split.d_partial_fail[lr]  = 0;
+                }
+                return;
+            }
+        }
+
         const gpu_grav_member_inputs_t *inline_in   = nullptr;
         gpu_grav_member_sums_t         *inline_sums = nullptr;
         if constexpr (Policy::eval_nodes_inline) {
@@ -2702,6 +2803,7 @@ struct GpuGravPacketWalk {
             }
         }
 
+        int did_split = 0;
         while(1)
         {
             if(is_walker && !ctr[DEVICE_PACKET_CTR_FAILED]) {
@@ -2712,16 +2814,26 @@ struct GpuGravPacketWalk {
             const int chunk_full = trav.round_boundary(team, ctr, frontier, fmasks, GRAV_PACKET_FAIL_NO_PROGRESS);
             if(chunk_full < 0) {break;}   /* the packet gave up */
 
-            /* the chunk is full, or the traversal has finished: every member evaluates its records */
-            if(ctr[DEVICE_PACKET_CTR_RECORDS] > 0 && (chunk_full || ctr[DEVICE_PACKET_CTR_DONE])) {
-                /* the member's lanes take its records in turn: lane k of the member takes
-                   records k, k + lanes, k + 2*lanes, ... that carry the member's bit */
-                /* A record this member cannot reproduce fails the whole packet, exactly as a
-                   pseudo-particle does: nothing this team computed is committed, and the
-                   replay walks every member again. */
+            int split_now = 0;
+            if constexpr (Policy::split_role == GRAV_SPLIT_PREFIX) {
+                if(!ctr[DEVICE_PACKET_CTR_DONE] && !ctr[DEVICE_PACKET_CTR_FAILED]) {
+                    if(t == 0) {ctr[GRAV_PACKET_CTR_SPLIT_COUNT] = ctr[DEVICE_PACKET_CTR_FR_PUB];}
+                    team.team_barrier();
+                    const int my_items = ((item_live && no >= 0 && no != exit) ? 1 : 0) + local_count;
+                    if(my_items > 0) {Kokkos::atomic_fetch_add(&ctr[GRAV_PACKET_CTR_SPLIT_COUNT], my_items);}
+                    team.team_barrier();
+                    const int tot_items = ctr[GRAV_PACKET_CTR_SPLIT_COUNT];
+                    if(tot_items >= split.split_min_items && tot_items <= split.frontier_cap) {
+                        split_now = 1;
+                    }
+                }
+            }
+
+            /* the chunk is full, the traversal has finished, or the prefix is about to hand off:
+             * flush every buffered leaf record before exporting the frontier so no accepted
+             * leaf is ever dropped across a split boundary. */
+            if(ctr[DEVICE_PACKET_CTR_RECORDS] > 0 && (chunk_full || ctr[DEVICE_PACKET_CTR_DONE] || split_now)) {
                 if constexpr (Policy::sums_in_scratch) {
-                    /* inputs read in place; the core taken from the lane's slot for this pass only and
-                       put back before the barrier below, the optional groups added to in the slot */
                     const gpu_grav_member_inputs_t &in_shared = ((const gpu_grav_member_inputs_t *) (scratch + plan.member_inputs))[member];
                     if(serves && in_shared.open.alive) {
                         gpu_grav_member_sums_t &slot = ((gpu_grav_member_sums_t *) (scratch + plan.lane_sums))[t];
@@ -2741,12 +2853,72 @@ struct GpuGravPacketWalk {
             }
             team.team_barrier();
             if(ctr[DEVICE_PACKET_CTR_FAILED]) {break;}
-            if(ctr[DEVICE_PACKET_CTR_DONE]) {break;}
+            if(ctr[DEVICE_PACKET_CTR_DONE]) {
+                if constexpr (Policy::split_role == GRAV_SPLIT_SUBTREE) {
+                    if(t == 0) {
+                        const int n_fr = split.d_frontier_n[p];
+                        const device_packet_item_t *in_fr = split.d_frontier + (size_t) p * (size_t) split.frontier_cap;
+                        int got = 0;
+                        while(1) {
+                            const int j = Kokkos::atomic_fetch_add(&split.d_frontier_cursor[p], 1);
+                            if(j >= n_fr) {break;}
+                            const device_packet_item_t it = in_fr[j];
+                            if(it.no >= 0 && it.no != it.exit) {
+                                frontier[0] = it;
+                                device_packet_mask_clear(fmasks, W);
+                                device_packet_mask_set(fmasks, 0);
+                                ctr[DEVICE_PACKET_CTR_FR_PUB] = 1;
+                                ctr[DEVICE_PACKET_CTR_DONE]   = 0;
+                                got = 1;
+                                break;
+                            }
+                        }
+                        ctr[GRAV_PACKET_CTR_SUBTREE_GOT] = got;
+                    }
+                    team.team_barrier();
+                    if(!ctr[GRAV_PACKET_CTR_SUBTREE_GOT]) {break;}
+                    continue;
+                } else {
+                    break;
+                }
+            }
+            if constexpr (Policy::split_role == GRAV_SPLIT_PREFIX) {
+                if(split_now) {
+                    if(t == 0) {ctr[GRAV_PACKET_CTR_SPLIT_WRITE] = 0;}
+                    team.team_barrier();
+                    device_packet_item_t *out_fr = split.d_frontier + (size_t) p * (size_t) split.frontier_cap;
+                    const int fr_pub = ctr[DEVICE_PACKET_CTR_FR_PUB];
+                    for(int idx = t; idx < fr_pub; idx += team.team_size()) {
+                        const int s = Kokkos::atomic_fetch_add(&ctr[GRAV_PACKET_CTR_SPLIT_WRITE], 1);
+                        out_fr[s] = frontier[idx];
+                    }
+                    if(item_live && no >= 0 && no != exit) {
+                        const int s = Kokkos::atomic_fetch_add(&ctr[GRAV_PACKET_CTR_SPLIT_WRITE], 1);
+                        out_fr[s] = device_packet_item_t{no, exit};
+                    }
+                    for(int lc = 0; lc < local_count; lc++) {
+                        const int lslot = (local_head + lc) % Policy::local_stack;
+                        const int s = Kokkos::atomic_fetch_add(&ctr[GRAV_PACKET_CTR_SPLIT_WRITE], 1);
+                        out_fr[s] = local[lslot];
+                    }
+                    team.team_barrier();
+                    did_split = 1;
+                    break;
+                }
+            }
             team.team_barrier();
         }
 
         /* commit, or discard everything */
         if(ctr[DEVICE_PACKET_CTR_FAILED]) {
+            if constexpr (Policy::split_role == GRAV_SPLIT_SUBTREE) {
+                if(t == 0) {
+                    const int r = ctr[DEVICE_PACKET_CTR_FAIL_REASON];
+                    split.d_partial_fail[lr]  = (r > 0 && r < GRAV_PACKET_FAIL_REASONS) ? r : 1;
+                    split.d_partial_valid[lr] = 1;
+                }
+                return;
+            }
             /* Once per packet, not per member: the leader owns the tally, so the count is packets
              * given up rather than targets replayed, which is the quantity the budget question
              * asks.  d_failed is the replay's channel and is rewritten by it, so the reason needs
@@ -2756,10 +2928,21 @@ struct GpuGravPacketWalk {
                 Kokkos::atomic_fetch_add(&d_fail_by_reason[(r > 0 && r < GRAV_PACKET_FAIL_REASONS) ? r : 0], 1);
             }
             if(have_member && d_failed) {d_failed[first + t] = 1;}
+            if constexpr (Policy::split_role == GRAV_SPLIT_PREFIX) {
+                if(t == 0) {split.d_prefix_state[p] = 1;}
+            }
             return;
         }
-        /* Commit import notes while ctr is still live; the post-walk fold below may overlay scratch. */
-        if(t == 0) {gpu_grav_note_commit(ctr[GRAV_PACKET_CTR_NOTE_INCOMPLETE], ctr[GRAV_PACKET_CTR_NOTE_UNSHIPPABLE]);}
+        /* Read team counters while ctr is still live; the post-walk fold below may overlay scratch. */
+        const int notes_inc    = ctr[GRAV_PACKET_CTR_NOTE_INCOMPLETE];
+        const int notes_unship = ctr[GRAV_PACKET_CTR_NOTE_UNSHIPPABLE];
+        [[maybe_unused]] const int split_exported = (Policy::split_role == GRAV_SPLIT_PREFIX && did_split)
+                                                        ? ctr[GRAV_PACKET_CTR_SPLIT_WRITE] : 0;
+        if constexpr (Policy::split_role == GRAV_SPLIT_NONE) {
+            if(t == 0) {gpu_grav_note_commit(notes_inc, notes_unship);}
+        } else if constexpr (Policy::split_role == GRAV_SPLIT_PREFIX) {
+            if(!did_split && t == 0) {gpu_grav_note_commit(notes_inc, notes_unship);}
+        }
         /* Fold each member's partial sums into its first lane.  `lanes` is the same on every thread
            of the team, so the whole team takes this branch together or not at all. */
         if constexpr (Policy::team_evaluates) {
@@ -2825,15 +3008,53 @@ struct GpuGravPacketWalk {
             }
         }
         if(serves && sub_lane == 0) {
-            Vec3<double> acc = Vec3<double>{0,0,0}; int ninter = 0; double pot = 0.0;
-            if constexpr (Policy::sums_in_scratch) {
-                const gpu_grav_member_inputs_t &in_shared = ((const gpu_grav_member_inputs_t *) (scratch + plan.member_inputs))[member];
-                gpu_grav_member_sums_t &slot = ((gpu_grav_member_sums_t *) (scratch + plan.lane_sums))[t];
-                if(in_shared.open.alive) {gpu_grav_member_finish(ctx, in_shared, slot.core, slot.pair, slot.optional, acc, ninter, pot);}
+            if constexpr (Policy::split_role == GRAV_SPLIT_SUBTREE) {
+                if constexpr (Policy::sums_in_scratch) {
+                    split.d_partial_sums[lr] = ((const gpu_grav_member_sums_t *) (scratch + plan.lane_sums))[t];
+                } else {
+                    split.d_partial_sums[lr] = sums;
+                }
+                split.d_partial_notes[2 * lr]     = notes_inc;
+                split.d_partial_notes[2 * lr + 1] = notes_unship;
+                split.d_partial_fail[lr]          = 0;
+                split.d_partial_valid[lr]         = 1;
+            } else if constexpr (Policy::split_role == GRAV_SPLIT_PREFIX) {
+                if(did_split) {
+                    if constexpr (Policy::sums_in_scratch) {
+                        split.d_prefix_sums[p] = ((const gpu_grav_member_sums_t *) (scratch + plan.lane_sums))[t];
+                    } else {
+                        split.d_prefix_sums[p] = sums;
+                    }
+                    split.d_prefix_notes[2 * p]     = notes_inc;
+                    split.d_prefix_notes[2 * p + 1] = notes_unship;
+                    split.d_frontier_n[p]           = split_exported;
+                    split.d_frontier_cursor[p]      = 0;
+                    split.d_prefix_state[p]         = 2;
+                    d_failed[p]                     = 1;   /* cleared only once final multi-team reduction succeeds */
+                    Kokkos::atomic_fetch_add(&split.d_any_split[0], 1);
+                } else {
+                    Vec3<double> acc = Vec3<double>{0,0,0}; int ninter = 0; double pot = 0.0;
+                    if constexpr (Policy::sums_in_scratch) {
+                        const gpu_grav_member_inputs_t &in_shared = ((const gpu_grav_member_inputs_t *) (scratch + plan.member_inputs))[member];
+                        gpu_grav_member_sums_t &slot = ((gpu_grav_member_sums_t *) (scratch + plan.lane_sums))[t];
+                        if(in_shared.open.alive) {gpu_grav_member_finish(ctx, in_shared, slot.core, slot.pair, slot.optional, acc, ninter, pot);}
+                    } else {
+                        if(in.open.alive) {gpu_grav_member_finish(ctx, in, sums.core, sums.pair, sums.optional, acc, ninter, pot);}
+                    }
+                    d_acc[first + member] = acc; d_ninter[first + member] = ninter; d_pot[first + member] = pot; d_failed[first + member] = 0;
+                    split.d_prefix_state[p] = 1;
+                }
             } else {
-                if(in.open.alive) {gpu_grav_member_finish(ctx, in, sums.core, sums.pair, sums.optional, acc, ninter, pot);}
+                Vec3<double> acc = Vec3<double>{0,0,0}; int ninter = 0; double pot = 0.0;
+                if constexpr (Policy::sums_in_scratch) {
+                    const gpu_grav_member_inputs_t &in_shared = ((const gpu_grav_member_inputs_t *) (scratch + plan.member_inputs))[member];
+                    gpu_grav_member_sums_t &slot = ((gpu_grav_member_sums_t *) (scratch + plan.lane_sums))[t];
+                    if(in_shared.open.alive) {gpu_grav_member_finish(ctx, in_shared, slot.core, slot.pair, slot.optional, acc, ninter, pot);}
+                } else {
+                    if(in.open.alive) {gpu_grav_member_finish(ctx, in, sums.core, sums.pair, sums.optional, acc, ninter, pot);}
+                }
+                d_acc[first + member] = acc; d_ninter[first + member] = ninter; d_pot[first + member] = pot; d_failed[first + member] = 0;
             }
-            d_acc[first + member] = acc; d_ninter[first + member] = ninter; d_pot[first + member] = pot; d_failed[first + member] = 0;
         }
     }
 };
@@ -3124,6 +3345,195 @@ static int gpu_grav_packet_launch_row(GpuGravPacketWalk<Policy> &f, const struct
 
 static constexpr long long    GRAV_COOP_WIDE_MIN_MEAN_IA   = 4096LL;
 static constexpr unsigned int GRAV_COOP_WIDE_MIN_SINGLE_IA = 8192u;
+static constexpr int          GRAV_SPLIT_MAX_CAND          = 128;
+static constexpr int          GRAV_SPLIT_MAX_TOTAL_TEAMS   = 1024;
+static constexpr int          GRAV_SPLIT_MAX_K             = 64;
+static constexpr int          GRAV_SPLIT_FRONTIER_CAP      = 1024;
+
+/* Multi-team exact-frontier cooperative gravity walk for sparse heavy target sets.
+ * When a rank has only a small number of heavy targets (1..GRAV_SPLIT_MAX_CAND),
+ * a single cooperative team per target leaves most GPU SMs idle. Here a prefix
+ * traversal uses the exact production opening predicate to collect a disjoint
+ * frontier of opened subtrees, a league of (n_cand * split_k) cooperative teams
+ * dynamically work-steals those subtrees via an atomic queue cursor into complete
+ * gpu_grav_member_sums_t partials, and a final reduction combines every partial
+ * with gpu_grav_member_sums_combine() before invoking gpu_grav_member_finish() once.
+ * Returns 0 on completion, nonzero to fall back cleanly to single-team launch. */
+static int gpu_grav_packet_launch_split_coop_(const GpuGravPacketWalk<GravPacketSingleTeamPolicy> &base,
+                                              int split_k, struct gpu_grav_packet_shape_t *shape_out)
+{
+    if(base.n_cand <= 0 || base.n_cand > GRAV_SPLIT_MAX_CAND || split_k < 4) {return 1;}
+    const struct gpu_grav_sched_row_t &row = g_grav_coop_single_rows[g_grav_coop_single_n_rows - 1];
+    const int team = row.team;
+
+    GpuGravPacketWalk<GravPacketSplitPrefixPolicy> f_pre{};
+    f_pre.ctx = base.ctx; f_pre.d_idx = base.d_idx; f_pre.n_cand = base.n_cand;
+    f_pre.d_acc = base.d_acc; f_pre.d_ninter = base.d_ninter; f_pre.d_pot = base.d_pot;
+    f_pre.d_failed = base.d_failed; f_pre.d_fail_by_reason = base.d_fail_by_reason;
+    f_pre.q_dev = 1;
+    f_pre.trav.n_walkers = (row.n_walkers < team) ? row.n_walkers : team;
+    f_pre.trav.steps_per_round = row.steps_per_round;
+    f_pre.trav.frontier_cap = (row.frontier_mul * team > 16) ? row.frontier_mul * team : 16;
+    f_pre.trav.mask_words = device_packet_mask_words<GravPacketMaskWord>(1);
+
+    GpuGravPacketWalk<GravPacketSplitSubtreePolicy> f_sub{};
+    f_sub.ctx = base.ctx; f_sub.d_idx = base.d_idx; f_sub.n_cand = base.n_cand;
+    f_sub.d_acc = base.d_acc; f_sub.d_ninter = base.d_ninter; f_sub.d_pot = base.d_pot;
+    f_sub.d_failed = base.d_failed; f_sub.d_fail_by_reason = base.d_fail_by_reason;
+    f_sub.q_dev = 1;
+    f_sub.trav = f_pre.trav;
+
+    /* Resolve and cache launchable chunk size for BOTH kernels before any launch. */
+    static int s_split_chunk = -1;
+    if(s_split_chunk < 0) {
+        int chunk = row.chunk;
+        const int min_chunk = (row.chunk < 256) ? row.chunk : 256;
+        int found = 0;
+        for(;;) {
+            f_pre.trav.chunk_cap = chunk;
+            f_pre.plan = gpu_grav_packet_scratch_plan(1, f_pre.trav.mask_words, team, f_pre.trav.frontier_cap, chunk,
+                                                      GravPacketSplitPrefixPolicy::local_stack,
+                                                      GpuGravPacketWalk<GravPacketSplitPrefixPolicy>::shares_member_state,
+                                                      GravPacketSplitPrefixPolicy::sums_in_scratch ? 1 : 0);
+            f_sub.trav.chunk_cap = chunk;
+            f_sub.plan = f_pre.plan;
+            if(gizmo_gpu_team_size_max(f_pre, f_pre.plan.bytes) >= team &&
+               gizmo_gpu_team_size_max(f_sub, f_sub.plan.bytes) >= team)
+            {
+                found = chunk;
+                break;
+            }
+            if(chunk <= min_chunk) {break;}
+            chunk = (chunk > 384) ? 384 : min_chunk;
+        }
+        s_split_chunk = found;
+    }
+    if(s_split_chunk <= 0) {return 1;}
+    f_pre.trav.chunk_cap = s_split_chunk;
+    f_pre.plan = gpu_grav_packet_scratch_plan(1, f_pre.trav.mask_words, team, f_pre.trav.frontier_cap, s_split_chunk,
+                                              GravPacketSplitPrefixPolicy::local_stack,
+                                              GpuGravPacketWalk<GravPacketSplitPrefixPolicy>::shares_member_state,
+                                              GravPacketSplitPrefixPolicy::sums_in_scratch ? 1 : 0);
+    f_sub.trav.chunk_cap = s_split_chunk;
+    f_sub.plan = f_pre.plan;
+
+    /* Acquire persistent O(n_cand * split_k) device scratch sized via sizeof(gpu_grav_member_sums_t). */
+    const int n_cand = base.n_cand;
+    const size_t n_teams = (size_t) n_cand * (size_t) split_k;
+    DevicePacketScratchLayout lay;
+    const size_t off_fr       = lay.take((size_t) n_cand * (size_t) GRAV_SPLIT_FRONTIER_CAP * sizeof(device_packet_item_t), alignof(device_packet_item_t));
+    const size_t off_fr_n     = lay.take((size_t) n_cand * sizeof(int), alignof(int));
+    const size_t off_fr_cur   = lay.take((size_t) n_cand * sizeof(int), alignof(int));
+    const size_t off_state    = lay.take((size_t) n_cand * sizeof(int), alignof(int));
+    const size_t off_any      = lay.take(sizeof(int), alignof(int));
+    const size_t off_pre_sum  = lay.take((size_t) n_cand * sizeof(gpu_grav_member_sums_t), alignof(gpu_grav_member_sums_t));
+    const size_t off_pre_note = lay.take((size_t) n_cand * 2u * sizeof(int), alignof(int));
+    const size_t off_sub_sum  = lay.take(n_teams * sizeof(gpu_grav_member_sums_t), alignof(gpu_grav_member_sums_t));
+    const size_t off_sub_note = lay.take(n_teams * 2u * sizeof(int), alignof(int));
+    const size_t off_sub_fail = lay.take(n_teams * sizeof(int), alignof(int));
+    const size_t off_sub_val  = lay.take(n_teams * sizeof(int), alignof(int));
+    char *slab = grav_split_scratch_acquire_(lay.bytes);
+    if(!slab) {return 1;}
+
+    gpu_grav_split_buffers_t bufs{};
+    bufs.d_frontier        = (device_packet_item_t *)   (slab + off_fr);
+    bufs.d_frontier_n      = (int *)                    (slab + off_fr_n);
+    bufs.d_frontier_cursor = (int *)                    (slab + off_fr_cur);
+    bufs.d_prefix_state    = (int *)                    (slab + off_state);
+    bufs.d_any_split       = (int *)                    (slab + off_any);
+    bufs.d_prefix_sums     = (gpu_grav_member_sums_t *) (slab + off_pre_sum);
+    bufs.d_prefix_notes    = (int *)                    (slab + off_pre_note);
+    bufs.d_partial_sums    = (gpu_grav_member_sums_t *) (slab + off_sub_sum);
+    bufs.d_partial_notes   = (int *)                    (slab + off_sub_note);
+    bufs.d_partial_fail    = (int *)                    (slab + off_sub_fail);
+    bufs.d_partial_valid   = (int *)                    (slab + off_sub_val);
+    bufs.split_k           = split_k;
+    bufs.frontier_cap      = GRAV_SPLIT_FRONTIER_CAP;
+    bufs.split_min_items   = (split_k * 2 < 192) ? (split_k * 2) : 192;
+    f_pre.split = bufs;
+    f_sub.split = bufs;
+
+    using DevMem = Kokkos::DefaultExecutionSpace::memory_space;
+    int h_any = 0;
+    Kokkos::View<int *, DevMem, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_any_v(bufs.d_any_split, 1);
+    Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_any_v(&h_any, 1);
+    Kokkos::deep_copy(d_any_v, h_any_v);
+
+    gizmo_gpu_team_kernel_launch("gravtree_split_prefix", n_cand, team, f_pre.plan.bytes, f_pre);
+    Kokkos::deep_copy(h_any_v, d_any_v);
+
+    if(h_any > 0) {
+        gizmo_gpu_team_kernel_launch("gravtree_split_subtrees", n_cand * split_k, team, f_sub.plan.bytes, f_sub);
+
+        const gpu_grav_walk_ctx_t ctx_cap = base.ctx;
+        const int *d_idx_cap = base.d_idx;
+        Vec3<double> *d_acc_cap = base.d_acc;
+        int *d_ninter_cap = base.d_ninter;
+        double *d_pot_cap = base.d_pot;
+        int *d_failed_cap = base.d_failed;
+        int *d_fbr_cap = base.d_fail_by_reason;
+        Kokkos::parallel_for("gravtree_split_finish", Kokkos::RangePolicy<>(0, n_cand),
+            KOKKOS_LAMBDA(const int a) {
+                if(bufs.d_prefix_state[a] != 2) {return;}
+                int fail_reason = 0;
+                for(int k = 0; k < split_k; k++) {
+                    const int lr = a * split_k + k;
+                    if(bufs.d_partial_valid[lr] && bufs.d_partial_fail[lr] != 0) {
+                        fail_reason = bufs.d_partial_fail[lr];
+                        break;
+                    }
+                }
+                if(fail_reason != 0) {
+                    if(d_fbr_cap) {
+                        const int r = (fail_reason > 0 && fail_reason < GRAV_PACKET_FAIL_REASONS) ? fail_reason : 0;
+                        Kokkos::atomic_fetch_add(&d_fbr_cap[r], 1);
+                    }
+                    if(d_failed_cap) {d_failed_cap[a] = 1;}
+                    return;
+                }
+                gpu_grav_member_inputs_t in;
+                (void) gpu_grav_member_inputs_init(ctx_cap, d_idx_cap[a], in);
+                gpu_grav_member_sums_t tot = bufs.d_prefix_sums[a];
+                int notes_inc    = bufs.d_prefix_notes[2 * a];
+                int notes_unship = bufs.d_prefix_notes[2 * a + 1];
+                for(int k = 0; k < split_k; k++) {
+                    const int lr = a * split_k + k;
+                    if(bufs.d_partial_valid[lr]) {
+                        gpu_grav_member_sums_combine(tot, bufs.d_partial_sums[lr], in.open.ptype);
+                        notes_inc    += bufs.d_partial_notes[2 * lr];
+                        notes_unship += bufs.d_partial_notes[2 * lr + 1];
+                    }
+                }
+                gpu_grav_note_commit(notes_inc, notes_unship);
+                Vec3<double> acc = Vec3<double>{0, 0, 0};
+                int ninter = 0;
+                double pot = 0.0;
+                if(in.open.alive) {
+                    gpu_grav_member_finish(ctx_cap, in, tot.core, tot.pair, tot.optional, acc, ninter, pot);
+                }
+                d_acc_cap[a] = acc;
+                d_ninter_cap[a] = ninter;
+                d_pot_cap[a] = pot;
+                d_failed_cap[a] = 0;
+            });
+        Kokkos::fence("gravtree_split_finish");
+        gizmo_gpu_check_last_error("gravtree_split_finish", n_cand);
+    }
+
+    if(shape_out) {
+        shape_out->mode = (int) row.mode;
+        shape_out->team = (h_any > 0) ? (team * split_k) : team;
+        shape_out->q_dev = 1;
+        shape_out->n_walkers = f_pre.trav.n_walkers;
+        shape_out->frontier = f_pre.trav.frontier_cap;
+        shape_out->chunk = s_split_chunk;
+        shape_out->steps_per_round = row.steps_per_round;
+        shape_out->row_requested = g_grav_coop_single_n_rows - 1;
+        shape_out->row_effective = g_grav_coop_single_n_rows - 1;
+        shape_out->scratch_bytes = (long long) f_pre.plan.bytes;
+    }
+    return 0;
+}
 
 static int gpu_grav_packet_launch_single_coop_(GpuGravPacketWalk<GravPacketSingleTeamPolicy> &f,
                                                bool allow_wide, const char *kernel_name,
@@ -3141,6 +3551,23 @@ static int gpu_grav_packet_launch_single_coop_(GpuGravPacketWalk<GravPacketSingl
         }
     }
     static int s_row_ok[g_grav_coop_single_n_rows] = {-1, -1, -1};
+    /* On non-host backends with few heavy targets, fan out each target's opened frontier across
+     * multiple 64-thread teams when that strictly beats any launchable single-team width. */
+    if(allow_wide && !gizmo_gpu_default_space_is_host() && f.n_cand <= GRAV_SPLIT_MAX_CAND) {
+        int target_teams = (int) (lane_count / (64LL * 4LL));
+        if(target_teams < 64) {target_teams = 64;}
+        if(target_teams > GRAV_SPLIT_MAX_TOTAL_TEAMS) {target_teams = GRAV_SPLIT_MAX_TOTAL_TEAMS;}
+        int split_k = target_teams / f.n_cand;
+        if(split_k > GRAV_SPLIT_MAX_K) {split_k = GRAV_SPLIT_MAX_K;}
+        const int best_single_team = (s_row_ok[0] != 0) ? g_grav_coop_single_rows[0].team
+                                   : ((s_row_ok[1] != 0) ? g_grav_coop_single_rows[1].team
+                                                         : g_grav_coop_single_rows[2].team);
+        if(split_k >= 4 && (split_k * 64 > best_single_team || s_row_ok[0] == 0)) {
+            if(gpu_grav_packet_launch_split_coop_(f, split_k, shape_out) == 0) {
+                return 0;
+            }
+        }
+    }
     for(int r = req; r < g_grav_coop_single_n_rows; r++) {
         if(s_row_ok[r] == 0) {continue;}
         if(gpu_grav_packet_launch_row(f, g_grav_coop_single_rows[r], req, r, kernel_name, shape_out) == 0) {

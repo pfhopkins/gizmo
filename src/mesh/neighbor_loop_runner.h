@@ -519,6 +519,17 @@ template <typename Spec>
 struct nlr_spec_has_modeb_eval_omp<
     Spec, std::void_t<decltype(Spec::modeb_eval_omp)>> : std::true_type {};
 
+template <typename Spec, typename = void>
+struct nlr_spec_modeb_envelope_iter_cache : std::false_type {};
+
+template <typename Spec>
+struct nlr_spec_modeb_envelope_iter_cache<
+    Spec, std::enable_if_t<Spec::modeb_envelope_iter_cache>> : std::true_type {};
+
+template <typename Spec>
+inline constexpr bool nlr_spec_modeb_envelope_iter_cache_v =
+    nlr_spec_modeb_envelope_iter_cache<Spec>::value;
+
 template <typename Spec>
 constexpr ModeBEvalOMP nlr_spec_modeb_eval_omp() {
     static_assert(nlr_spec_has_modeb_eval_omp<Spec>::value,
@@ -2260,13 +2271,12 @@ struct NlrQueryEnvelope {
      * reply merge sums them). n_nodes==0 = broadcast query (full local walk on
      * the receiver: uncovered-policy loops). */
     int        n_nodes;
-    /* Reserved, always zero. Holds the wire slot of a removed Mode-B probe
-     * flag. Kept so sizeof(NlrQueryEnvelope) is unchanged: the envelope size
-     * divides All.CommChunkSize to set the streaming round boundary, and round
-     * boundaries fix the order in which replies merge into accums_out. Dropping
-     * the field would therefore shift floating-point summation order at large
-     * active counts. Reuse this slot before growing the envelope. */
-    int        reserved_wire_padding;
+    /* Call-scoped subgroup slot for receiver-side iterative envelope caching
+     * (>= 0 only for single-chunk queries of Specs that opt into
+     * modeb_envelope_iter_cache; -1 otherwise). Reuses the former 4-byte wire
+     * padding slot so sizeof(NlrQueryEnvelope) and streaming round boundaries
+     * stay unchanged. */
+    int        cache_slot;
     int        NodeList[NODELISTLENGTH];
     ActiveData active;
 };

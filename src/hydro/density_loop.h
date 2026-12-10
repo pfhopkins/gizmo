@@ -287,6 +287,7 @@ struct DensitySpec {
     static constexpr bool after_iter_host_parallel_safe      = true;   /* after_iter_device touches only this active's own scratch/radius */
     static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::BitwiseReadonly; /* i-side AccumData only; no j-write, no atomics -> threaded eval bit-identical */
     static constexpr int  modeb_omp_work_per_active          = 4;      /* one-way gas walk (~32-64 ngbs/cell) parallelizes from N >= 16 */
+    static constexpr bool modeb_envelope_iter_cache          = true;   /* one-way KernelRadiusOnly read-only pair kernel: monotone superset cache valid across Newton-Raphson iterations */
 
     /* Search policy: legacy density CSR builder uses NGB_SEARCH_ONEWAY
      * with j-bitmask = 1 (gas only) per density_gpu.cc:256. Pair predicate

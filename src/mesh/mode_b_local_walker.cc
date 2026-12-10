@@ -894,6 +894,29 @@ void mode_b_walk_from_start_nodes(const double pos[3],
     }
 }
 
+int mode_b_oneway_node_overlaps_query(const double pos[3], double h_q, int node_no)
+{
+    if(h_q <= 0.0) return 0;
+    if(All.TreeNodeIndexBase <= 0 || Nodes == NULL) return 1;
+    const int tree_base = All.TreeNodeIndexBase;
+    if(node_no < tree_base || node_no >= tree_base + MaxNodes) return 1;
+    const integertime ti_now = All.Ti_Current;
+    integertime last_ti = ti_now;
+    double last_dt_widen = 0.0;
+    double node_len = 0.0, node_h = 0.0;
+    const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
+    const int off = node_no - tree_base;
+    if(hv && off >= 0 && off < hv->num_nodes) {
+        const ModeBHostNode &hn = hv->nodes[off];
+        mode_b_predict_host_node_bounds(hn, node_no, ti_now, /*oneway=*/1, 0u, 1.0,
+                                        &last_ti, &last_dt_widen, &node_len, &node_h);
+        return sphere_aabb_overlap_center_len(pos, hn.center, node_len, h_q);
+    }
+    mode_b_predict_node_bounds(node_no, ti_now, /*oneway=*/1, 0u, 1.0,
+                               &last_ti, &last_dt_widen, &node_len, &node_h);
+    return sphere_aabb_overlap_len(pos, &Nodes[node_no], node_len, h_q);
+}
+
 /* Read-only post-drift candidate filter: keeps exactly those candidates satisfying
  * (pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale) in walk order. */
 void mode_b_filter_candidates_post_drift(const double pos[3],

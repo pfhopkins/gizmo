@@ -239,6 +239,11 @@ void mode_b_walk_from_start_nodes(const double pos[3],
                                   std::vector<int>& out,
                                   double j_reach_scale = 1.0);
 
+/* Exact one-way overlap test between query sphere (pos, h_q) and a single tree
+ * node's widened AABB at All.Ti_Current. Used to prune cached export start-nodes
+ * when an iterative one-way search shrinks h_q below its cached envelope radius. */
+int mode_b_oneway_node_overlaps_query(const double pos[3], double h_q, int node_no);
+
 /* Targeted-export eligibility gate RETIRED. Every Mode-B loop now
  * routes via targeted export: the sender's SYMMETRIC node prune uses the cross-rank
  * PER-TYPE band (mode_b_node_symmetric_radius), which dominates every radius_policy
