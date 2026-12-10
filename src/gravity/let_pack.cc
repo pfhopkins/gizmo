@@ -1983,12 +1983,98 @@ static int let_wire_leaf_eligible(const struct LETNodeWire *w)
     return same.ok;
 }
 
+struct LETWireTally {
+    size_t pay_bytes;
+    long long kicked_records;
+    int kicked_records_first;
+    long long leaves_compact, leaves_full;
+    int overflow;
+};
+
+/* Classify and size records [0, n), tallying kicked/compact-leaf diagnostics.
+ * When out_kinds != NULL, writes each record's LET_WIRE_KIND_* to out_kinds[j].
+ * When out_kinds == NULL and store_in_pad != 0, caches the decided kind in recs[j]._pad1
+ * (unsent alignment padding) so Pass 3 never re-evaluates eligibility. */
+static struct LETWireTally let_wire_size_and_tally_records(struct LETNodeWire *recs, int n,
+                                                           unsigned char *out_kinds, int store_in_pad)
+{
+    const size_t full_bytes = let_wire_record_bytes(LET_WIRE_KIND_FULL);
+    const size_t leaf_bytes = let_wire_record_bytes(LET_WIRE_KIND_LEAF);
+    struct LETWireTally t = {0, 0, -1, 0, 0, 0};
+    for(int j = 0; j < n; j++)
+    {
+        struct LETNodeWire *w = &recs[j];
+        /* The fields left out are read only behind the kicked bit; a shipped record carrying it would make
+         * that omission wrong, so it is refused, every time, not assumed. */
+        if(w->node.u.d.bitflags & (1u << BITFLAG_NODEHASBEENKICKED))
+        {
+            t.kicked_records++;
+            if(t.kicked_records_first < 0 || w->remote_id < t.kicked_records_first) {t.kicked_records_first = w->remote_id;}
+        }
+        const int leaf = let_wire_leaf_eligible(w);
+        if(w->leaf_tag == LET_LEAF_TAG_REAL_LEAF) {if(leaf) {t.leaves_compact++;} else {t.leaves_full++;}}
+        const int kind = leaf ? LET_WIRE_KIND_LEAF : LET_WIRE_KIND_FULL;
+        if(out_kinds) {out_kinds[j] = (unsigned char) kind;}
+        else if(store_in_pad) {w->_pad1 = kind;}
+        const size_t rbytes = leaf ? leaf_bytes : full_bytes;
+        if(rbytes > SIZE_MAX - t.pay_bytes) {t.overflow = 1; break;}
+        t.pay_bytes += rbytes;
+    }
+    return t;
+}
+
+static void let_wire_merge_tally(struct LETPackContext *pk, const struct LETWireTally &t)
+{
+    pk->kicked_records += t.kicked_records;
+    if(t.kicked_records_first >= 0 &&
+       (pk->kicked_records_first < 0 || t.kicked_records_first < pk->kicked_records_first))
+    {
+        pk->kicked_records_first = t.kicked_records_first;
+    }
+    pk->leaves_compact += t.leaves_compact;
+    pk->leaves_full    += t.leaves_full;
+}
+
+/* Allocate a unit-padded wire stream for `n` kind bytes plus `pay_bytes` payload bytes,
+ * zero only the unit-alignment tail padding, update pk's wire ledger, and return the unit
+ * count (> 0) or -1 on overflow/OOM (setting pk->pack_oom). */
+static long long let_wire_alloc_stream(struct LETPackContext *pk, int n, size_t pay_bytes, unsigned char **out)
+{
+    *out = NULL;
+    if(n <= 0) {return 0;}
+    const size_t kind_bytes = (size_t) n;
+    if(pay_bytes > SIZE_MAX - kind_bytes) {pk->pack_oom = 1; return -1;}
+    const size_t total_bytes = kind_bytes + pay_bytes;
+    if(total_bytes > SIZE_MAX - (LET_WIRE_UNIT_BYTES - 1)) {pk->pack_oom = 1; return -1;}
+    const size_t units = (total_bytes + LET_WIRE_UNIT_BYTES - 1) / LET_WIRE_UNIT_BYTES;
+    if(units > (size_t) INT_MAX || units > SIZE_MAX / LET_WIRE_UNIT_BYTES)
+    {
+        printf("LET pack: rank %d's import for one destination encodes to %g GB, beyond what one exchange can carry.\n",
+               ThisTask, (double) total_bytes / 1e9);
+        pk->pack_oom = 1;
+        return -1;
+    }
+    const size_t alloc_bytes = units * LET_WIRE_UNIT_BYTES;
+    unsigned char *buf = (unsigned char *) malloc(alloc_bytes);
+    if(!buf)
+    {
+        if(let_realloc_fail_should_print(pk)) {printf("LET pack: wire stream malloc failed (%g MB)\n", (double) alloc_bytes / (1024.0 * 1024.0));}
+        pk->wire_failed_bytes += (long long) alloc_bytes;
+        pk->pack_oom = 1;
+        return -1;
+    }
+    if(alloc_bytes > total_bytes) {memset(buf + total_bytes, 0, alloc_bytes - total_bytes);}
+    pk->wire_grow_bytes += (long long) alloc_bytes;
+    *out = buf;
+    return (long long) units;
+}
+
 /* Encode the n full records of one destination into a newly allocated stream: n kind bytes, then the
  * records, zero-padded to whole units.  The kinds are decided first, so the stream is allocated once at
  * its exact size and written in place.  Returns the number of units, or -1 if the stream could not be
  * had (the pack is then flagged as failed and nothing is shipped).  Tallies the leaves sent compact and
  * the leaves sent in full in the pack's counters. */
-static long long let_wire_encode_destination(struct LETPackContext *pk, const struct LETNodeWire *full, int n,
+static long long let_wire_encode_destination(struct LETPackContext *pk, struct LETNodeWire *full, int n,
                                              unsigned char **out)
 {
     *out = NULL;
@@ -2006,47 +2092,16 @@ static long long let_wire_encode_destination(struct LETPackContext *pk, const st
         pk->wire_grow_bytes += (long long)(n - (long long) pk->wire_kinds_cap);
         pk->wire_kinds = nk; pk->wire_kinds_cap = (size_t) n;
     }
-    const size_t full_bytes = let_wire_record_bytes(LET_WIRE_KIND_FULL), leaf_bytes = let_wire_record_bytes(LET_WIRE_KIND_LEAF);
-    size_t bytes = (size_t) n;
-    for(int j = 0; j < n; j++)
-    {
-        const struct LETNodeWire *w = &full[j];
-        /* The fields left out are read only behind the kicked bit; a shipped record carrying it would make
-         * that omission wrong, so it is refused, every time, not assumed. */
-        if(w->node.u.d.bitflags & (1u << BITFLAG_NODEHASBEENKICKED))
-        {
-            pk->kicked_records++;
-            if(pk->kicked_records_first < 0 || w->remote_id < pk->kicked_records_first) {pk->kicked_records_first = w->remote_id;}
-        }
-        const int leaf = let_wire_leaf_eligible(w);
-        if(w->leaf_tag == LET_LEAF_TAG_REAL_LEAF) {if(leaf) {pk->leaves_compact++;} else {pk->leaves_full++;}}
-        pk->wire_kinds[j] = (unsigned char)(leaf ? LET_WIRE_KIND_LEAF : LET_WIRE_KIND_FULL);
-        bytes += leaf ? leaf_bytes : full_bytes;
-    }
-
-    const size_t units = (bytes + LET_WIRE_UNIT_BYTES - 1) / LET_WIRE_UNIT_BYTES;
-    if(units > (size_t) INT_MAX)
-    {
-        printf("LET pack: rank %d's import for one destination encodes to %g GB, beyond what one exchange can carry.\n",
-               ThisTask, (double) bytes / 1e9);
-        pk->pack_oom = 1;
-        return -1;
-    }
-    unsigned char *buf = (unsigned char *) malloc(units * LET_WIRE_UNIT_BYTES);
-    if(!buf)
-    {
-        if(let_realloc_fail_should_print(pk)) {printf("LET pack: wire stream malloc failed (%g MB)\n", (double)(units * LET_WIRE_UNIT_BYTES) / (1024.0 * 1024.0));}
-        pk->wire_failed_bytes += (long long)(units * LET_WIRE_UNIT_BYTES);
-        pk->pack_oom = 1;
-        return -1;
-    }
+    const struct LETWireTally t = let_wire_size_and_tally_records(full, n, pk->wire_kinds, 0);
+    let_wire_merge_tally(pk, t);
+    if(t.overflow) {pk->pack_oom = 1; return -1;}
+    const long long units = let_wire_alloc_stream(pk, n, t.pay_bytes, out);
+    if(units <= 0) {return units;}
+    unsigned char *buf = *out;
     memcpy(buf, pk->wire_kinds, (size_t) n);
     let_wire_writer wr = {buf + n};
     for(int j = 0; j < n; j++) {let_wire_fields(wr, full[j], (int) pk->wire_kinds[j]);}
-    memset(wr.p, 0, (size_t)(buf + units * LET_WIRE_UNIT_BYTES - wr.p));
-    pk->wire_grow_bytes += (long long)(units * LET_WIRE_UNIT_BYTES);
-    *out = buf;
-    return (long long) units;
+    return units;
 }
 
 #ifndef SUBFIND   /* see the top-leaf branch in let_pack_topleaves */
@@ -2219,16 +2274,21 @@ pack_oom_bail:
 static struct LETPackContext *g_pack_dest = NULL;
 static int g_pack_dest_n = 0;
 
-/* A run of own top leaves packed for one destination, kept until the destination's runs are joined. */
+/* A run of own top leaves packed for one destination, kept until encoded into the destination's stream. */
 struct LETPackRun {
     int r, dest_idx, k0, k1, n, cap, hcnt, hcap, failed;
     struct LETNodeWire *buf;
     struct LETSubtreeHeader *hdr;
+    /* Per-run wire-encode metadata populated while x.buf is hot in cache (Pass 1)
+     * and consumed by destination offset scan (Pass 2) and direct parallel encode (Pass 3). */
+    struct LETWireTally tally;
+    int rec_base, hdr_base;
+    size_t pay_off;
 };
 
 /* Pack an explicit list of destinations as per-destination particle-weighted runs of own top leaves
  * across all workers.  Destinations are kept in caller order (heaviest first), and each destination's
- * runs are appended strictly in ascending top-leaf order (k0) and joined over [dest_run_begin[d],
+ * runs are placed by prefix offsets strictly in ascending top-leaf order (k0) over [dest_run_begin[d],
  * dest_run_end[d]) so the emitted wire stream, links, and subtree headers are bitwise-identical to a
  * single unsplit let_pack_for_rank() call.  A cover or buffer failure makes that destination ship
  * nothing while setting g_let_pack_oom / pk->pack_oom so the collective exchange stays in lockstep. */
@@ -2248,7 +2308,7 @@ static void let_pack_subset_in_runs(int n_workers, const int *own_topleaves, int
     }
     std::vector<long long> weight_prefix;
     std::vector<struct LETPackRun> runs;
-    std::vector<int> dest_run_begin, dest_run_end, bounds, dest_cover_ok;
+    std::vector<int> dest_run_begin, dest_run_end, bounds, dest_cover_ok, dest_total, dest_ok;
     try
     {
         weight_prefix.assign((size_t) n_own + 1, 0);
@@ -2283,12 +2343,15 @@ static void let_pack_subset_in_runs(int n_workers, const int *own_topleaves, int
                     x.dest_idx = d;
                     x.k0 = bounds[(size_t) c];
                     x.k1 = bounds[(size_t) c + 1];
+                    x.tally.kicked_records_first = -1;
                     runs.push_back(x);
                 }
             }
             dest_run_end[(size_t) d] = (int) runs.size();
         }
         dest_cover_ok.assign((size_t) n_sel, 1);
+        dest_total.assign((size_t) n_sel, 0);
+        dest_ok.assign((size_t) n_sel, 0);
     }
     catch(const std::bad_alloc &)
     {
@@ -2312,6 +2375,9 @@ static void let_pack_subset_in_runs(int n_workers, const int *own_topleaves, int
         if(!dest_cover_ok[(size_t) d]) {g_let_pack_oom = 1;}
     }
 
+    /* Pass 1: pack each run across all workers and immediately classify/size its encoded payload
+     * while x.buf is hot in cache, caching the decided wire kind in x.buf[w]._pad1 (zero auxiliary
+     * kind-array allocation and guaranteed Pass 1 == Pass 3 consistency). */
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic) num_threads(n_workers)
 #endif
@@ -2337,61 +2403,126 @@ static void let_pack_subset_in_runs(int n_workers, const int *own_topleaves, int
         pk->pack_oom = prev_oom | x.failed;
         pk->cover = own_cover; pk->cover_n = own_cover_n; pk->cover_leaves = own_leaves;
         pk->cover_cap = own_cover_cap; pk->cover_leaf_cap = own_leaf_cap;
+        if(!x.failed && x.n > 0)
+        {
+            x.tally = let_wire_size_and_tally_records(x.buf, x.n, NULL, 1);
+            if(x.tally.overflow) {x.failed = 1;}
+        }
     }
 
-    /* Join each destination's runs strictly in ascending top-leaf order [dest_run_begin[d], dest_run_end[d]), then encode. */
+    /* Pass 2: prefix-scan each destination's runs strictly in ascending top-leaf order
+     * [dest_run_begin[d], dest_run_end[d]), check all narrowing/size bounds once, allocate the
+     * final encoded wire stream and header array via the shared stream allocator. */
+    {
+        struct LETPackContext *pk = &g_pack_ctx[0];
+        for(int d = 0; d < n_sel; d++)
+        {
+            const int r = dests[(size_t) d];
+            const int u0 = dest_run_begin[(size_t) d], u1 = dest_run_end[(size_t) d];
+            long long total_ll = 0, htotal_ll = 0;
+            size_t total_pay_bytes = 0;
+            int failed = dest_cover_ok[(size_t) d] ? 0 : 1;
+            int pay_overflow = 0;
+            for(int u = u0; u < u1; u++)
+            {
+                struct LETPackRun &x = runs[(size_t) u];
+                failed |= x.failed;
+                if(!failed)
+                {
+                    if(x.tally.pay_bytes > SIZE_MAX - total_pay_bytes) {pay_overflow = 1;}
+                    if(!pay_overflow && total_ll <= (long long) INT_MAX && htotal_ll <= (long long) INT_MAX)
+                    {
+                        x.rec_base = (int) total_ll;
+                        x.hdr_base = (int) htotal_ll;
+                        x.pay_off  = total_pay_bytes;
+                    }
+                    total_ll += x.n;
+                    htotal_ll += x.hcnt;
+                    if(!pay_overflow) {total_pay_bytes += x.tally.pay_bytes;}
+                }
+            }
+            if(pay_overflow || total_ll > (long long) INT_MAX || total_ll > (long long) LET_WIRE_MAX_CAP || htotal_ll > (long long) INT_MAX)
+            {
+                failed = 1;
+            }
+
+            /* Tally kicked-node and compact-leaf diagnostics whenever all runs succeeded and counts fit
+             * (matching let_wire_encode_destination, which tallies before stream allocation). */
+            if(!failed && total_ll > 0)
+            {
+                for(int u = u0; u < u1; u++) {let_wire_merge_tally(pk, runs[(size_t) u].tally);}
+            }
+
+            const int total_i  = (!failed && total_ll > 0) ? (int) total_ll  : 0;
+            const int htotal_i = (!failed && total_ll > 0) ? (int) htotal_ll : 0;
+            long long units = 0;
+            const int prev_oom = pk->pack_oom;
+            pk->pack_oom = 0;
+            if(!failed && total_i > 0)
+            {
+                int hcap = 0;
+                grow_hdr_buf(pk, &send_hdr_per_rank[r], htotal_i, &hcap);
+                if(pk->pack_oom) {failed = 1;}
+                else
+                {
+                    units = let_wire_alloc_stream(pk, total_i, total_pay_bytes, &send_per_rank[r]);
+                    if(units < 0) {failed = 1;}
+                }
+            }
+            pk->pack_oom = prev_oom | failed;
+            const int ok = (!failed && total_i > 0 && units > 0) ? 1 : 0;
+            dest_ok[(size_t) d]    = ok;
+            dest_total[(size_t) d] = ok ? total_i : 0;
+            send_count[r]          = ok ? total_i : 0;
+            send_units[r]          = ok ? (int) units : 0;
+            send_hdr_count[r]      = ok ? htotal_i : 0;
+        }
+    }
+
+    /* Pass 3: rebase and encode each run directly into its destination's final wire stream and
+     * header array across all workers, reading each record's Pass-1 wire kind from _pad1, then
+     * release the run's full-record buffers immediately. */
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic) num_threads(n_workers)
 #endif
-    for(int d = 0; d < n_sel; d++)
+    for(int u = 0; u < (int) runs.size(); u++)
     {
+        struct LETPackRun &x = runs[(size_t) u];
+        const int d = x.dest_idx;
+        const int r = x.r;
 #ifdef _OPENMP
         struct LETPackContext *pk = &g_pack_ctx[omp_get_thread_num()];
 #else
         struct LETPackContext *pk = &g_pack_ctx[0];
 #endif
-        const int r = dests[(size_t) d];
-        const int u0 = dest_run_begin[(size_t) d], u1 = dest_run_end[(size_t) d];
-        long long total = 0, htotal = 0;
-        int failed = dest_cover_ok[(size_t) d] ? 0 : 1;
-        for(int u = u0; u < u1; u++) {total += runs[(size_t) u].n; htotal += runs[(size_t) u].hcnt; failed |= runs[(size_t) u].failed;}
-        if(total > (long long) LET_WIRE_MAX_CAP || htotal > (long long) INT_MAX) {failed = 1;}
-        int hcap = 0;
-        const int prev_oom = pk->pack_oom;
-        pk->pack_oom = 0;
-        if(!failed && total > 0) {grow_wire_buf(pk, &pk->scratch, (int) total, &pk->scratch_cap); grow_hdr_buf(pk, &send_hdr_per_rank[r], (int) htotal, &hcap);}
-        failed |= pk->pack_oom;
-        int base = 0, hbase = 0;
-        for(int u = u0; u < u1; u++)
+        if(dest_ok[(size_t) d] && x.n > 0)
         {
-            const struct LETPackRun &x = runs[(size_t) u];
-            if(failed) {continue;}
+            unsigned char *dst_kinds = send_per_rank[r] + (size_t) x.rec_base;
+            let_wire_writer wr = {send_per_rank[r] + (size_t) dest_total[(size_t) d] + x.pay_off};
+            const int rec_base = x.rec_base;
             for(int w = 0; w < x.n; w++)
             {
                 struct LETNodeWire rec = x.buf[w];
-                if(rec.node.u.d.nextnode >= 0) {rec.node.u.d.nextnode += base;}
-                if(rec.node.u.d.sibling  >= 0) {rec.node.u.d.sibling  += base;}
-                pk->scratch[base + w] = rec;
+                const int kind = rec._pad1;
+                dst_kinds[w] = (unsigned char) kind;
+                if(rec.node.u.d.nextnode >= 0) {rec.node.u.d.nextnode += rec_base;}
+                if(rec.node.u.d.sibling  >= 0) {rec.node.u.d.sibling  += rec_base;}
+                let_wire_fields(wr, rec, kind);
             }
-            for(int h = 0; h < x.hcnt; h++) {struct LETSubtreeHeader hd = x.hdr[h]; hd.wire_offset += base; send_hdr_per_rank[r][hbase + h] = hd;}
-            base += x.n; hbase += x.hcnt;
+            if(x.hcnt > 0)
+            {
+                struct LETSubtreeHeader *dst_hdr = send_hdr_per_rank[r] + x.hdr_base;
+                for(int h = 0; h < x.hcnt; h++)
+                {
+                    struct LETSubtreeHeader hd = x.hdr[h];
+                    hd.wire_offset += rec_base;
+                    dst_hdr[h] = hd;
+                }
+            }
         }
-        const long long units = (failed || total == 0) ? (failed ? -1 : 0) : let_wire_encode_destination(pk, pk->scratch, total, &send_per_rank[r]);
-        if(units < 0) {if(send_per_rank[r]) {free(send_per_rank[r]); send_per_rank[r] = NULL;} total = 0; htotal = 0; failed = 1;}
-        pk->pack_oom = prev_oom | failed;
-        send_count[r] = total;
-        send_units[r] = (units > 0) ? (int) units : 0;
-        send_hdr_count[r] = htotal;
-        /* this destination's runs are no longer needed: free them now, so the joined copy and the runs of every destination
-         * are not all held at once.  Their growth went on the ledgers of the workers that packed them; the release goes on
-         * this worker's, and the ledgers are summed after the pack. */
-        for(int u = u0; u < u1; u++)
-        {
-            struct LETPackRun &x = runs[(size_t) u];
-            pk->wire_released_bytes += (long long) x.cap * (long long) sizeof(struct LETNodeWire)
-                                     + (long long) x.hcap * (long long) sizeof(struct LETSubtreeHeader);
-            free(x.buf); free(x.hdr); x.buf = NULL; x.hdr = NULL;
-        }
+        pk->wire_released_bytes += (long long) x.cap * (long long) sizeof(struct LETNodeWire)
+                                 + (long long) x.hcap * (long long) sizeof(struct LETSubtreeHeader);
+        free(x.buf); free(x.hdr); x.buf = NULL; x.hdr = NULL;
     }
 }
 
@@ -2746,18 +2877,75 @@ extern "C" let_exchange_status_t let_exchange_nodes(unsigned char **send_buf_per
         struct LETSubtreeHeader *flat_hdr_recv = (struct LETSubtreeHeader *) mymalloc("LET_flat_hdr_recv",
             (size_t) hr_off * hdr_sz + 1);
 
-        /* Concatenate this window's per-rank send buffers */
-        for(int r = 0; r < NTask; r++)
+        /* Concatenate this window's per-rank send buffers. Large windows are split into 4 MiB chunks
+         * across OpenMP threads using an O(NTask) chunk-prefix table (with serial fallback on bad_alloc)
+         * so even a small number of heavy destinations saturate host memory bandwidth. */
         {
-            if(round_send_units[r] > 0 && send_buf_per_rank[r])
+            int did_parallel_wire = 0;
+#ifdef _OPENMP
+            const size_t total_send_bytes = (size_t) s_off * unit_sz;
+            constexpr size_t FLAT_COPY_CHUNK = (size_t) 4u << 20;
+            if(total_send_bytes >= ((size_t) 2u << 20) && omp_get_max_threads() > 1)
             {
-                memcpy(flat_send + (size_t) send_offsets[r] * unit_sz, send_buf_per_rank[r],
-                       (size_t) round_send_units[r] * unit_sz);
+                try
+                {
+                    std::vector<size_t> chunk_off((size_t) NTask + 1, 0);
+                    for(int r = 0; r < NTask; r++)
+                    {
+                        size_t nc = 0;
+                        if(round_send_units[r] > 0 && send_buf_per_rank[r])
+                        {
+                            const size_t nbytes = (size_t) round_send_units[r] * unit_sz;
+                            nc = (nbytes + FLAT_COPY_CHUNK - 1) / FLAT_COPY_CHUNK;
+                        }
+                        chunk_off[(size_t) r + 1] = chunk_off[(size_t) r] + nc;
+                    }
+                    const long long total_chunks = (long long) chunk_off[(size_t) NTask];
+                    if(total_chunks > 1)
+                    {
+#pragma omp parallel for schedule(dynamic, 1)
+                        for(long long c = 0; c < total_chunks; c++)
+                        {
+                            const size_t cu = (size_t) c;
+                            auto it = std::upper_bound(chunk_off.begin() + 1, chunk_off.end(), cu);
+                            const int r = (int) (it - chunk_off.begin()) - 1;
+                            const size_t local_c = cu - chunk_off[(size_t) r];
+                            const size_t nbytes = (size_t) round_send_units[r] * unit_sz;
+                            const size_t off = local_c * FLAT_COPY_CHUNK;
+                            const size_t len = (nbytes - off > FLAT_COPY_CHUNK) ? FLAT_COPY_CHUNK : (nbytes - off);
+                            memcpy(flat_send + (size_t) send_offsets[r] * unit_sz + off,
+                                   send_buf_per_rank[r] + off, len);
+                        }
+                        did_parallel_wire = 1;
+                    }
+                }
+                catch(const std::bad_alloc &)
+                {
+                    did_parallel_wire = 0;
+                }
             }
-            if(round_send_hdr_counts[r] > 0 && send_hdr_per_rank[r])
+#endif
+            if(!did_parallel_wire)
             {
-                memcpy(flat_hdr_send + send_hdr_offsets[r], send_hdr_per_rank[r],
-                       (size_t) round_send_hdr_counts[r] * hdr_sz);
+                for(int r = 0; r < NTask; r++)
+                {
+                    if(round_send_units[r] > 0 && send_buf_per_rank[r])
+                    {
+                        memcpy(flat_send + (size_t) send_offsets[r] * unit_sz, send_buf_per_rank[r],
+                               (size_t) round_send_units[r] * unit_sz);
+                    }
+                }
+            }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) if(hs_off >= 4096)
+#endif
+            for(int r = 0; r < NTask; r++)
+            {
+                if(round_send_hdr_counts[r] > 0 && send_hdr_per_rank[r])
+                {
+                    memcpy(flat_hdr_send + send_hdr_offsets[r], send_hdr_per_rank[r],
+                           (size_t) round_send_hdr_counts[r] * hdr_sz);
+                }
             }
         }
 
