@@ -93,6 +93,22 @@ const char *gizmo_controlled_stop_local_reason(void) { return (ControlledStop_Lo
  * gizmo_kokkos_finalize() + MPI_Finalize() shutdown. */
 int gizmo_poll_controlled_stop(void) { gizmo_collect_controlled_stop(); return gizmo_controlled_stop_code(); }
 
+/* Collective clean exit: release any kept GPU/AMG resources and finalize Kokkos
+ * BEFORE MPI_Finalize(), matching main()'s shutdown order. */
+[[noreturn]] void gizmo_clean_exit(int status)
+{
+    mg_free_kept_amg_hierarchy(0);
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+    stellar_evolution_tables_free(); /* device copies and the node-shared window, before Kokkos and MPI end */
+#endif
+    gizmo_kokkos_finalize();  /* must precede MPI_Finalize */
+    int mpi_init = 0, mpi_fin = 0;
+    MPI_Initialized(&mpi_init);
+    MPI_Finalized(&mpi_fin);
+    if(mpi_init && !mpi_fin) { MPI_Finalize(); }
+    exit(status);
+}
+
 /* Graceful drain at an existing collective phase
  * boundary (no MPI_Abort). Call ONLY on the unconditional all-rank path -- in place of, or
  * immediately after, an existing MPI_Barrier / collective -- so every rank
@@ -115,12 +131,7 @@ void gizmo_exit_bad_stop_if_requested(const char *poll_site)
                r ? r : "(reason set on other rank only)");
         fflush(stdout);
     }
-#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
-    stellar_evolution_tables_free(); /* device copies and the node-shared window, before Kokkos and MPI end */
-#endif
-    gizmo_kokkos_finalize();  /* must precede MPI_Finalize */
-    MPI_Finalize();
-    exit(1);                  /* small fixed nonzero; full code/reason printed above */
+    gizmo_clean_exit(1);      /* small fixed nonzero; full code/reason printed above */
 }
 
 /* The reviewed last-resort termination (formerly gizmo_emergency_hold_reviewed,
@@ -749,8 +760,10 @@ void calculate_non_standard_physics(void)
     /* --- recompute transport fluxes every sub-step and apply kick --- */
     transport_subcycle_exchange_fluxes(transport_sub);
     transport_subcycle_kick(transport_sub);
+#if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
     gizmo_exit_bad_stop_if_requested("run:transport_subcycle_after_kick");
     cpu_charge(CPU_TRANSPORT_SYNC, measure_time());   /* the stop poll is collective: what it holds is the wait for the slowest rank's sub-step */
+#endif
 #endif
 
 #if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
@@ -784,6 +797,10 @@ void calculate_non_standard_physics(void)
     gizmo_sym_neighbor_list_free();
     ghost_exchange_cleanup();
     cpu_charge(CPU_TRANSPORT_TOPO, measure_time());
+#if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
+    gizmo_exit_bad_stop_if_requested("run:transport_subcycle_after_loop");
+    cpu_charge(CPU_TRANSPORT_SYNC, measure_time());
+#endif
 #if defined(TRANSPORT_SUBCYCLE_COOLING) && !defined(COOLING_OPERATOR_SPLIT)
     /* zero DtInternalEnergy after the subcycle loop — the hydro work has been fully applied across all sub-steps */
     for(int idx : ActiveParticleList) {
@@ -967,7 +984,9 @@ void find_next_sync_point_and_drift(void)
     else {All.Time = All.TimeBegin + All.Ti_Current * All.Timebase_interval;}
 
   set_cosmo_factors_for_current_time();
-  gizmo_gpu_sync_all();
+  /* Every GPU dispatch refreshes All lazily via GIZMO_GPU_ENSURE_ALL_FRESH(), and
+   * All.TimeStep / NumForcesSinceLastTreeBuild / HighestActiveTimeBin are updated
+   * immediately below, so an eager gizmo_gpu_sync_all() here would only add fences. */
 #ifdef BOX_SHEARING
     calc_shearing_box_pos_offset();
 #endif

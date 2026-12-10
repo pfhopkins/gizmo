@@ -120,8 +120,9 @@ struct ghost_writeback_bundle {
  *                 per-callback cleanup; exactly-once arena_invalidate
  *                 (NTask>1 only). Strict no-op when n_callbacks==0.
  */
-void ghost_writeback_begin_bundle(const struct ghost_writeback_bundle *bundle);
-void ghost_writeback_end_bundle  (const struct ghost_writeback_bundle *bundle);
+void ghost_writeback_begin_bundle (const struct ghost_writeback_bundle *bundle);
+void ghost_writeback_end_bundle   (const struct ghost_writeback_bundle *bundle);
+void ghost_writeback_end_bundle_ex(const struct ghost_writeback_bundle *bundle, int skip_local_scan);
 
 /* Per-physics compatibility wrappers retired:
  *   - ghost_writeback_{zero_,}hydro      — hydro corridor commit 8b retired

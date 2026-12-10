@@ -15,6 +15,7 @@
 #include "../core/proto.h"
 #include "../core/timestep_functions.h"   /* aggregate_radius_bound */
 #include "../gravity/forcetree.h"         /* force_hmax_per_type_particle_radius, tree_lifetime_drift */
+#include "../system/mpi_alltoallv_typed.h" /* gizmo_mpi_alltoallv_p2p */
 #include "ghost_exchange_functions.h"     /* gx_extended_overlap_wrap_and_test, gx_extended_wrapped_separation */
 #include "ghost_symlist_lifecycle.h"      /* gizmo_ghost_safety_factor */
 #include "mode_b_local_walker.h"          /* ModeBTopleafMap */
@@ -57,6 +58,8 @@ double g_e_fresh = -1;            /* corridor imbalance of the first discovery o
 double g_q_fresh = 0;             /* that discovery's largest per-rank query count */
 int g_cur_censored = 0;           /* the current tree's no-map imbalance includes a stopped cold call (a lower bound) */
 int g_off_censored = 0;           /* the no-map baseline in g_E_off_last is such a lower bound */
+int g_cur_vol_censored = 0;       /* the current tree's cold call aborted early on envelope volume before Alltoallv */
+int g_off_vol_censored = 0;       /* g_E_off_last came from a volume-aborted probe (never use as measured off-rate) */
 double g_E_decay = 0;             /* imbalance above that, summed since: the map's decay, to set against a rebuild */
 integertime g_build_ti = 0;
 double g_lifetime_drift = 0.0;    /* undilated drift factor over the tree's expected lifetime, from the build */
@@ -66,6 +69,7 @@ std::vector<unsigned char> g_stale;                      /* per top leaf */
 int g_stale_count = 0;                                   /* count of stale leaves on this rank (atomic) */
 long g_build_hmax_gen = -1;                              /* force_hmax_refresh_generation() when current map was built */
 int g_b_dirty = 0;                                       /* 1 if g_b_local changed since last g_B_all sync (rank-uniform) */
+int g_unused_mapped_trees = 0;                           /* consecutive mapped trees with zero symmetric discoveries (rank-uniform) */
 constexpr long long SRM_STALE_REFRESH_INV_FRAC = 20;     /* defensive refresh at >= 5% stale top leaves (if built pre-density) */
 constexpr long long SRM_STALE_REFRESH_ACTIVE_INV_FRAC = 20; /* ...and >= 5% of All.TotNumPart active globally */
 std::vector<float> g_top_enclose;                        /* per top-level node: half side of a cube on its centre holding every leaf below at the build */
@@ -327,6 +331,9 @@ void build_now(int usable)
         __atomic_store_n(&g_stale_count, 0, __ATOMIC_RELAXED);
         g_covered.assign(All.TreeParticleSlots > 0 ? All.TreeParticleSlots : 0, -1.0f);
         g_own.clear();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(NTopleaves >= 4096)
+#endif
         for(int t = 0; t < NTopleaves; t++) {
             const int no = DomainNodeIndex[t];
             /* top-leaf moment exchange syncs vmax/divVmax at build/refresh, force_update_hmax
@@ -342,7 +349,10 @@ void build_now(int usable)
             const double max_widen  = SOURCE_REACH_MAX_WIDEN_LEAF_MULT * (double) Nodes[no].len;
             g_widen_allowed[t]  = float_at_or_below(DMIN(raw_widen, max_widen));
             g_growth_allowed[t] = float_at_or_below(DMIN(raw_growth, SOURCE_REACH_MAX_GROWTH_ALLOWANCE));
+        }
+        for(int t = 0; t < NTopleaves; t++) {
             if(DomainTask[t] == ThisTask) {
+                const int no = DomainNodeIndex[t];
                 OwnLeaf own; own.leaf = t; own.half_len = float_at_or_below(0.5 * (double) Nodes[no].len);
                 own.recv_first = own.recv_end = 0;
                 g_own.push_back(own);
@@ -351,6 +361,9 @@ void build_now(int usable)
         /* pruning sizes of the replicated top-level tree, from the leaves up (children sit above their father in Nodes) */
         const int base = All.TreeNodeIndexBase;
         g_top_enclose.assign(NTopnodes, 0.0f);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(NTopnodes >= 8192)
+#endif
         for(int k = 0; k < NTopnodes; k++) {g_top_enclose[k] = float_at_or_above(0.5 * (double) Nodes[base + k].len);}
         for(int k = NTopnodes - 1; k >= 1; k--) {
             const int f = Nodes[base + k].u.d.father - base;
@@ -422,11 +435,22 @@ void build_now(int usable)
         recv_bytes += recv_counts[r];
         if(recv_bytes > (long long) INT_MAX) {ok = 0; break;}
     }
-    try {if(ok) {g_recv.resize((size_t) (recv_bytes / (long long) sizeof(SourceReachEntry)));}} catch(const std::bad_alloc &) {ok = 0;}
+    std::vector<MPI_Request> p2p_reqs;
+    try {
+        if(ok) {
+            g_recv.resize((size_t) (recv_bytes / (long long) sizeof(SourceReachEntry)));
+            const uint64_t n_reqs = gizmo_mpi_alltoallv_p2p_req_count(send_counts.data(), recv_counts.data(), 1, MPI_COMM_WORLD);
+            if(n_reqs > (uint64_t) INT_MAX) {ok = 0;}
+            else if(n_reqs > 0) {p2p_reqs.resize((size_t) n_reqs);}
+        }
+    } catch(const std::bad_alloc &) {ok = 0;}
     MPI_Allreduce(&ok, &ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
     if(ok_all < 2) {build_failed(ok_all, t_call); return;}
-    MPI_Alltoallv(outgoing.data(), send_counts.data(), send_offsets.data(), MPI_BYTE,
-                  g_recv.data(), recv_counts.data(), recv_offsets.data(), MPI_BYTE, MPI_COMM_WORLD);
+    gizmo_mpi_alltoallv_p2p_with_reqs(outgoing.data(), send_counts.data(), send_offsets.data(),
+                                      g_recv.data(), recv_counts.data(), recv_offsets.data(),
+                                      1, MPI_COMM_WORLD,
+                                      p2p_reqs.empty() ? NULL : p2p_reqs.data(), (int) p2p_reqs.size());
+    std::vector<MPI_Request>().swap(p2p_reqs);
     std::vector<SourceReachEntry>().swap(outgoing);
     {
         const size_t n_recv = g_recv.size();
@@ -438,27 +462,78 @@ void build_now(int usable)
                 std::vector<int> leaf_slot((size_t) NTopleaves, -1);
                 for(int s = 0; s < n_own; s++) {leaf_slot[g_own[s].leaf] = s;}
                 std::vector<long long> bcnt((size_t) n_own, 0);
-                for(size_t i = 0; i < n_recv; i++) {
-                    const int ul = g_recv[i].u_leaf;
-                    if(ul >= 0 && ul < NTopleaves) {
-                        const int s = leaf_slot[ul];
-                        if(s >= 0) {bcnt[s]++;}
-                    }
-                }
-                std::vector<long long> bcur((size_t) n_own, 0);
                 long long acc = 0;
-                for(int s = 0; s < n_own; s++) {
-                    g_own[s].recv_first = acc;
-                    bcur[s] = acc;
-                    acc += bcnt[s];
-                    g_own[s].recv_end = acc;
-                }
-                std::vector<SourceReachEntry> sorted_recv((size_t) acc);
-                for(size_t i = 0; i < n_recv; i++) {
-                    const int ul = g_recv[i].u_leaf;
-                    if(ul >= 0 && ul < NTopleaves) {
-                        const int s = leaf_slot[ul];
-                        if(s >= 0) {sorted_recv[(size_t) (bcur[s]++)] = g_recv[i];}
+                std::vector<SourceReachEntry> sorted_recv;
+#ifdef _OPENMP
+                const int nthr_b = omp_get_max_threads();
+                if(n_recv >= 16384 && nthr_b > 1 && (size_t) nthr_b * (size_t) n_own <= (1ULL << 20)) {
+                    std::vector<long long> thr_cnt((size_t) nthr_b * (size_t) n_own, 0);
+                    std::vector<long long> thr_cur((size_t) nthr_b * (size_t) n_own, 0);
+                    int resize_oom = 0;
+#pragma omp parallel num_threads(nthr_b)
+                    {
+                        const int tid = omp_get_thread_num();
+                        const int team_n = omp_get_num_threads();
+                        const size_t i0 = (n_recv * (size_t) tid) / (size_t) team_n;
+                        const size_t i1 = (n_recv * (size_t) (tid + 1)) / (size_t) team_n;
+                        long long *lc = &thr_cnt[(size_t) tid * (size_t) n_own];
+                        for(size_t i = i0; i < i1; i++) {
+                            const int ul = g_recv[i].u_leaf;
+                            if(ul >= 0 && ul < NTopleaves) {
+                                const int s = leaf_slot[ul];
+                                if(s >= 0) {lc[s]++;}
+                            }
+                        }
+#pragma omp barrier
+#pragma omp single
+                        {
+                            for(int s = 0; s < n_own; s++) {
+                                g_own[s].recv_first = acc;
+                                for(int t = 0; t < team_n; t++) {
+                                    thr_cur[(size_t) t * (size_t) n_own + (size_t) s] = acc;
+                                    acc += thr_cnt[(size_t) t * (size_t) n_own + (size_t) s];
+                                }
+                                g_own[s].recv_end = acc;
+                            }
+                            try { sorted_recv.resize((size_t) acc); }
+                            catch(const std::bad_alloc &) { resize_oom = 1; }
+                        }
+                        if(!resize_oom) {
+                            long long *lcur = &thr_cur[(size_t) tid * (size_t) n_own];
+                            for(size_t i = i0; i < i1; i++) {
+                                const int ul = g_recv[i].u_leaf;
+                                if(ul >= 0 && ul < NTopleaves) {
+                                    const int s = leaf_slot[ul];
+                                    if(s >= 0) {sorted_recv[(size_t) (lcur[s]++)] = g_recv[i];}
+                                }
+                            }
+                        }
+                    }
+                    if(resize_oom) {throw std::bad_alloc();}
+                } else
+#endif
+                {
+                    for(size_t i = 0; i < n_recv; i++) {
+                        const int ul = g_recv[i].u_leaf;
+                        if(ul >= 0 && ul < NTopleaves) {
+                            const int s = leaf_slot[ul];
+                            if(s >= 0) {bcnt[s]++;}
+                        }
+                    }
+                    std::vector<long long> bcur((size_t) n_own, 0);
+                    for(int s = 0; s < n_own; s++) {
+                        g_own[s].recv_first = acc;
+                        bcur[s] = acc;
+                        acc += bcnt[s];
+                        g_own[s].recv_end = acc;
+                    }
+                    sorted_recv.resize((size_t) acc);
+                    for(size_t i = 0; i < n_recv; i++) {
+                        const int ul = g_recv[i].u_leaf;
+                        if(ul >= 0 && ul < NTopleaves) {
+                            const int s = leaf_slot[ul];
+                            if(s >= 0) {sorted_recv[(size_t) (bcur[s]++)] = g_recv[i];}
+                        }
                     }
                 }
                 g_recv.swap(sorted_recv);
@@ -494,6 +569,7 @@ void build_now(int usable)
          * unmapped rate to the baseline now (never on a moment refresh or failed build). */
         g_E_off_last = g_E_tree; g_n_off_last = g_n_tree; g_E_tree = 0; g_n_tree = 0;
         g_off_censored = g_cur_censored; g_cur_censored = 0;
+        g_off_vol_censored = g_cur_vol_censored; g_cur_vol_censored = 0;
     }
     g_valid = 1;
     g_build_hmax_gen = force_hmax_refresh_generation();
@@ -526,18 +602,35 @@ void source_reach_map_build(int usable)
             g_b_dirty = 0;
         }
         if(g_map_this_tree) {
-            /* saved = the imbalance the same discoveries had without the map, at the unmapped rate, minus what they had with it */
-            const double saved = ((g_n_off_last > 0) ? g_E_off_last / g_n_off_last : 0.0) * g_n_tree - g_E_tree;
-            /* the map did not save more than it cost: drop it (including an unused mapped tree with g_n_tree==0).
-               A no-map rate that is only a lower bound (a stopped cold call) skips this decision once -- the first
-               mapped tree -- and is then used as it stands; a wrong drop is corrected by the next unmapped tree. */
-            const int skip_once = g_off_censored; g_off_censored = 0;
-            if(!(saved > g_B_all) && !skip_once) {
-                g_wanted = 0; g_E_nogain = g_E_off_last;
-                if(ThisTask == 0) {printf("source-reach map: off (saved %g s, cost %g s per tree)\n", saved, g_B_all); fflush(stdout);}
+            if(g_n_tree > 0) {
+                const int skip_once = g_off_censored; g_off_censored = 0;
+                g_unused_mapped_trees = 0;
+                /* saved = the imbalance the same discoveries had without the map, at the unmapped rate, minus what they had with it */
+                const double saved = ((g_n_off_last > 0) ? g_E_off_last / g_n_off_last : 0.0) * g_n_tree - g_E_tree;
+                /* the map did not save more than it cost: drop it.
+                   A no-map rate that is only a lower bound (a time-stopped cold call) skips this decision once -- the first
+                   mapped tree with measured discoveries -- and is then used as it stands. A volume-aborted cold call never
+                   completed Alltoallv or the receiver walk, so its duration is not a measured off-rate: keep the map until
+                   either an uncensored unmapped sample exists or two consecutive mapped trees see zero symmetric discoveries. */
+                if(!(saved > g_B_all) && !skip_once && !g_off_vol_censored) {
+                    g_wanted = 0; g_E_nogain = g_E_off_last;
+                    if(ThisTask == 0) {printf("source-reach map: off (saved %g s, cost %g s per tree)\n", saved, g_B_all); fflush(stdout);}
+                }
+            } else {
+                /* Zero symmetric discoveries ran on this tree: no evidence that the map failed to save
+                 * time, and do not consume g_off_censored without a measured discovery sample. Only turn
+                 * off g_wanted after two consecutive unused mapped trees, leaving g_E_nogain untouched
+                 * so the cold probe stays armed if symmetric discoveries resume. */
+                g_unused_mapped_trees++;
+                if(g_unused_mapped_trees >= 2) {
+                    g_wanted = 0;
+                    g_unused_mapped_trees = 0;
+                    if(ThisTask == 0) {printf("source-reach map: off (2 consecutive trees with zero symmetric discoveries)\n"); fflush(stdout);}
+                }
             }
-        } else if(g_n_tree > 0) {g_E_off_last = g_E_tree; g_n_off_last = g_n_tree; g_off_censored = g_cur_censored;}
+        } else if(g_n_tree > 0) {g_unused_mapped_trees = 0; g_E_off_last = g_E_tree; g_n_off_last = g_n_tree; g_off_censored = g_cur_censored; g_off_vol_censored = g_cur_vol_censored;}
         g_cur_censored = 0;
+        g_cur_vol_censored = 0;
         g_E_tree = 0; g_n_tree = 0; g_map_this_tree = 0;
         g_last_tree_gen = tree_gen;
     }
@@ -613,7 +706,7 @@ void source_reach_map_gate_fill(long long *v, double t_discovery, int stopped, l
     v[1] = vote_us(t_discovery);                             /* -> fastest rank */
     v[2] = -vote_us(g_tb_local);                             /* -> slowest tree build */
     v[3] = (g_b_local < 0) ? 1 : -vote_us(g_b_local);        /* -> slowest map build; 1 = never built */
-    v[4] = stopped ? -1 : 0;                                 /* -> some rank stopped its cold receiver walk */
+    v[4] = (stopped > 0) ? -(long long)stopped : 0;          /* -1 = time-stopped cold walk; -2 = volume-stopped before Alltoallv */
     v[5] = -(n_queries > 0 ? n_queries : 0);                 /* -> the largest per-rank query count */
 }
 
@@ -641,10 +734,26 @@ void source_reach_map_gate_apply(const long long *a, int symmetric)
             g_E_decay = 0;
         }
     }
-    if(a[SOURCE_REACH_GATE_STOPPED] < 0) {g_cur_censored = 1;}
+    if(a[SOURCE_REACH_GATE_STOPPED] < 0) {
+        g_cur_censored = 1;
+        if(a[SOURCE_REACH_GATE_STOPPED] <= -2) {
+            g_cur_vol_censored = 1;
+            /* When a cold volume-abort fires, build_if_due() immediately builds the map on this
+             * same tree (setting g_map_this_tree = 1), bypassing the unmapped tree-close path.
+             * Set g_off_vol_censored here so subsequent mapped trees never drop g_wanted using
+             * this truncated (or zero) unmapped baseline until an uncensored off-rate exists. */
+            g_off_vol_censored = 1;
+        }
+    }
     if(a[SOURCE_REACH_GATE_STOPPED] < 0 && !g_wanted && !g_map_this_tree) {
         g_wanted = 1;
-        if(ThisTask == 0) {printf("source-reach map: on (cold receiver walk stopped after the map's cost)\n"); fflush(stdout);}
+        if(ThisTask == 0) {
+            printf("source-reach map: on (%s)\n",
+                   (a[SOURCE_REACH_GATE_STOPPED] <= -2)
+                       ? "cold envelope flood stopped before Alltoallv"
+                       : "cold receiver walk stopped after the map's cost");
+            fflush(stdout);
+        }
     }
     if(g_wanted || g_map_this_tree) {return;}
     /* the map's measured cost per tree, or before it was ever built the tree build it is part of */

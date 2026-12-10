@@ -123,9 +123,9 @@ static int g_let_kicked_records_first = -1;
 /* Single-particle leaves this rank sent compact, and in full, this exchange (reported with the exchange). */
 static long long g_let_leaves_compact = 0, g_let_leaves_full = 0;
 
-static struct LETCoverLeaf *g_my_clusters = NULL;
+static struct LETClusterWire *g_my_clusters = NULL;
 static int g_my_clusters_n = 0, g_my_clusters_cap = 0;
-static struct LETCoverLeaf *g_cluster_all = NULL;
+static struct LETClusterWire *g_cluster_all = NULL;
 static int g_cluster_all_cap = 0;
 static int *g_cluster_off = NULL;
 static int g_cluster_off_cap = 0;
@@ -259,6 +259,35 @@ static inline void let_cluster_close(struct LETCoverLeaf *c)
     if(c->s.min_OldAcc == DBL_MAX) c->s.min_OldAcc = 0.0;   /* conservative-zero (maximally-open relaccel) */
     if(c->s.min_soft   == DBL_MAX) c->s.min_soft   = 0.0;
 }
+static inline struct LETClusterWire let_cluster_pack_wire(const struct LETCoverLeaf *c)
+{
+    struct LETClusterWire w;
+    const double d = c->s.max_displacement;
+    for(int dim = 0; dim < 3; dim++) {
+        w.bmin[dim] = c->bmin[dim] - d;
+        w.bmax[dim] = c->bmax[dim] + d;
+    }
+    w.min_OldAcc = c->s.min_OldAcc;
+    w.min_soft   = c->s.min_soft;
+    double ms = 0.0;
+    for(int t = 0; t < 6; t++) {if(c->s.max_soft_by_type[t] > ms) ms = c->s.max_soft_by_type[t];}
+    if(!(ms > 0.0)) ms = 0.0;
+    uint64_t bits = 0;
+    memcpy(&bits, &ms, sizeof(bits));
+    bits &= ~(1ULL << 63);
+    if(c->s.has_sink) {bits |= (1ULL << 63);}
+    w.max_soft_and_sink = bits;
+    return w;
+}
+static inline void let_cluster_unpack_wire(const struct LETClusterWire *w, double *max_soft_out, int *has_sink_out)
+{
+    uint64_t bits = w->max_soft_and_sink;
+    *has_sink_out = (int)((bits >> 63) & 1ULL);
+    bits &= ~(1ULL << 63);
+    double ms = 0.0;
+    memcpy(&ms, &bits, sizeof(ms));
+    *max_soft_out = ms;
+}
 
 /* The receiver cover of the local targets, built on all host threads: the same clusters, in the same order and
  * with the same values, as collecting every target as a member and sorting the members by (top-leaf, softening
@@ -296,9 +325,9 @@ static void let_payload_targets(struct LETPerRankPayload *out, const int *tl_loo
 
     /* 1. classify every local particle; whole-rank scalars and the unbucketable count by reduction */
     double min_oa = DBL_MAX, min_soft = DBL_MAX, max_soft_t[6] = {0, 0, 0, 0, 0, 0};
-    int has_sink = 0, first_unbucketable = INT_MAX;
+    int has_sink = 0, first_unbucketable = INT_MAX, any_orphan = 0;
     long long n_unbucketable = 0;
-#pragma omp parallel for schedule(static) if(threaded) reduction(min: min_oa, min_soft, first_unbucketable) reduction(max: max_soft_t[:6], has_sink) reduction(+: n_unbucketable)
+#pragma omp parallel for schedule(static) if(threaded) reduction(min: min_oa, min_soft, first_unbucketable) reduction(max: max_soft_t[:6], has_sink, any_orphan) reduction(+: n_unbucketable)
     for(int i = 0; i < n; i++)
     {
         double oa = 0, soft = 0, disp = 0;
@@ -306,6 +335,7 @@ static void let_payload_targets(struct LETPerRankPayload *out, const int *tl_loo
         g_lp_tl[i] = tl;
         if(tl == LET_TARGET_UNBUCKETABLE) {n_unbucketable++; if(i < first_unbucketable) first_unbucketable = i; continue;}
         if(tl < 0) continue;
+        if(DomainTask[tl] != ThisTask) {any_orphan = 1;}
         double *v = &g_lp_val[3 * (size_t) i]; v[0] = oa; v[1] = soft; v[2] = disp;
         g_lp_oct[i] = let_octave(soft); g_lp_doct[i] = let_octave(disp);
         const int t = P[i].Type;
@@ -320,11 +350,14 @@ static void let_payload_targets(struct LETPerRankPayload *out, const int *tl_loo
     g_let_unbucketable_first_id = n_unbucketable ? (long long) P[first_unbucketable].ID : -1;
 
     /* 2. drift-orphans (targets in a top-leaf another rank owns): rare, merged in particle order */
-    for(int i = 0; i < n; i++)
+    if(any_orphan)
     {
-        const int tl = g_lp_tl[i];
-        if(tl >= 0 && DomainTask[tl] != ThisTask)
-            {const double *v = &g_lp_val[3 * (size_t) i]; let_orphan_merge(let_my_orphan_for_topleaf(tl), v[0], v[1], v[2], P[i].Type);}
+        for(int i = 0; i < n; i++)
+        {
+            const int tl = g_lp_tl[i];
+            if(tl >= 0 && DomainTask[tl] != ThisTask)
+                {const double *v = &g_lp_val[3 * (size_t) i]; let_orphan_merge(let_my_orphan_for_topleaf(tl), v[0], v[1], v[2], P[i].Type);}
+        }
     }
 
     /* 3. owned targets bucketed by owned top-leaf (in ascending top-leaf order, the order the clusters are listed in):
@@ -386,7 +419,7 @@ static void let_payload_targets(struct LETPerRankPayload *out, const int *tl_loo
     for(int o = 0; o < nown; o++) {const int c = own_ncl[o]; own_ncl[o] = (int) ncl_total; ncl_total += c;}
     if(ncl_total > g_my_clusters_cap)
     {
-        struct LETCoverLeaf *nb = (struct LETCoverLeaf *) realloc(g_my_clusters, (size_t) ncl_total * sizeof(struct LETCoverLeaf));
+        struct LETClusterWire *nb = (struct LETClusterWire *) realloc(g_my_clusters, (size_t) ncl_total * sizeof(struct LETClusterWire));
         if(!nb) { printf("let_payload_targets: cluster cover realloc failed (n=%lld, rank=%d). Stopping.\n", ncl_total, ThisTask); fflush(stdout); endrun(90000100); }
         g_my_clusters = nb; g_my_clusters_cap = (int) ncl_total;
     }
@@ -409,7 +442,7 @@ static void let_payload_targets(struct LETPerRankPayload *out, const int *tl_loo
                 q++;
             }
             let_cluster_close(&c);
-            g_my_clusters[k++] = c;
+            g_my_clusters[k++] = let_cluster_pack_wire(&c);
             p = q;
         }
     }
@@ -470,7 +503,13 @@ extern "C" void let_compute_local_payload(struct LETPerRankPayload *out)
     /* Node[no] -> topleaf index, over ALL topleaves (owned AND foreign). Ownership is checked AFTER lookup
      * (DomainTask[t]==ThisTask), not baked into the map -- one SSOT lookup. */
     int *tl_lookup = (int *) mymalloc("LET_tl_lookup_scalars", (size_t) MaxNodes * sizeof(int));
-    memset(tl_lookup, -1, (size_t) MaxNodes * sizeof(int));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, MaxNodes))
+#endif
+    for(int k = 0; k < MaxNodes; k++) {tl_lookup[k] = -1;}
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NTopleaves))
+#endif
     for(int t = 0; t < NTopleaves; t++)
     {
         int no = DomainNodeIndex[t];
@@ -589,6 +628,8 @@ struct LETPackContext {
     int                  cover_n;        /* nodes used by the current build */
     int                  cover_max_depth;/* maximum root-to-leaf depth of the current cover tree */
     int                  last_open_leaf; /* hint: most recent cover leaf that opened a node (-1 if none) */
+    int                  cover_lazy_rank;/* >= 0 when cover_root_stub holds rank R's root aggregate only (BVH deferred) */
+    struct LETCoverNode  cover_root_stub;/* precomputed root aggregate for lazy BVH materialization */
     struct LETCoverLeaf *cover_leaves;   /* this destination's cover leaves (clusters + orphans),
                                           * each an arbitrary AABB plus its opening scalars by value;
                                           * partitioned in place by cover_build */
@@ -678,6 +719,7 @@ static int let_pack_contexts_prepare(int want)
         g_pack_ctx[t].cover_n = 0;
         g_pack_ctx[t].cover_max_depth = 0;
         g_pack_ctx[t].last_open_leaf = -1;
+        g_pack_ctx[t].cover_lazy_rank = -1;
         g_pack_ctx[t].malformed_singleton = 0; g_pack_ctx[t].malformed_singleton_first = -1;
         g_pack_ctx[t].realloc_fail_msgs = 0;   g_pack_ctx[t].pack_oom = 0;
         g_pack_ctx[t].compact_cache_oom = 0;
@@ -758,6 +800,7 @@ static void let_build_cover_tree(struct LETPackContext *pk, int R)
     pk->cover_n = 0;
     pk->cover_max_depth = 0;
     pk->last_open_leaf = -1;
+    pk->cover_lazy_rank = -1;
     /* Cover leaves = R's rule-1 clusters (bbox + scalars, straight from the exchange) + R's drift-orphan
      * records (extra leaves at foreign-topleaf boxes). An empty owned topleaf produced no clusters, so it
      * contributes nothing -- the old populated=0 exclusion is now structural. */
@@ -776,9 +819,22 @@ static void let_build_cover_tree(struct LETPackContext *pk, int R)
         pk->cover_leaves = nl; pk->cover_leaf_cap = cap_need;
     }
     int nleaf = 0;
-    /* R's clusters: bbox + scalars are self-contained in the exchanged record. */
-    for(int k = (g_cluster_off ? g_cluster_off[R] : 0); k < (g_cluster_off ? g_cluster_off[R + 1] : 0); k++)
-        pk->cover_leaves[nleaf++] = g_cluster_all[k];
+    /* R's clusters: bbox (already widened by max_displacement at producer) + packed scalars. */
+    for(int k = (g_cluster_off ? g_cluster_off[R] : 0); k < (g_cluster_off ? g_cluster_off[R + 1] : 0); k++) {
+        const struct LETClusterWire *w = &g_cluster_all[k];
+        struct LETCoverLeaf *L = &pk->cover_leaves[nleaf++];
+        for(int d = 0; d < 3; d++) { L->bmin[d] = w->bmin[d]; L->bmax[d] = w->bmax[d]; }
+        double ms = 0.0; int hs = 0;
+        let_cluster_unpack_wire(w, &ms, &hs);
+        L->s.min_OldAcc = w->min_OldAcc;
+        L->s.max_soft_by_type[0] = ms;
+        for(int t = 1; t < 6; t++) { L->s.max_soft_by_type[t] = 0.0; }
+        L->s.min_soft = w->min_soft;
+        L->s.max_displacement = 0.0;   /* already widened in LETClusterWire */
+        L->s.has_sink = hs;
+        L->s.populated = 1;
+    }
+    const int n_cluster_leaves = nleaf;
     /* R's drift-orphans: geometry = the reached foreign topleaf's box (replicated top-tree geometry, valid on
      * every rank), scalars = the merged orphan record. Conservative completeness extension -- never drops coverage. */
     for(int k = (g_orphan_off ? g_orphan_off[R] : 0); k < (g_orphan_off ? g_orphan_off[R + 1] : 0); k++) {
@@ -790,10 +846,8 @@ static void let_build_cover_tree(struct LETPackContext *pk, int R)
         for(int d = 0; d < 3; d++) { L->bmin[d] = (double) Nodes[no].center[d] - h; L->bmax[d] = (double) Nodes[no].center[d] + h; }
         L->s = g_orphan_all[k].s;
     }
-    /* Widen every leaf by how far its targets may move before the tree is rebuilt, so the cover holds them where the
-       walk will find them and not only where they were when the import was pruned.  The one place the cover is
-       widened, for clusters and orphans alike. */
-    for(int k = 0; k < nleaf; k++) {
+    /* Widen drift-orphan leaves by their max_displacement (cluster leaves were already widened at producer). */
+    for(int k = n_cluster_leaves; k < nleaf; k++) {
         const double d = pk->cover_leaves[k].s.max_displacement;
         for(int dim = 0; dim < 3; dim++) {pk->cover_leaves[k].bmin[dim] -= d; pk->cover_leaves[k].bmax[dim] += d;}
     }
@@ -812,6 +866,83 @@ static void let_build_cover_tree(struct LETPackContext *pk, int R)
     cover_build(pk, 0, nleaf, 0);              /* root = node 0 */
 }
 
+/* Compute rank R's root cover aggregate node in O(ncl + n_orph) without allocating or partitioning
+ * a BVH. Returns the number of cover leaves (>0 iff R has a non-empty cover). Exact match to node 0
+ * of let_build_cover_tree(pk, R). */
+static int let_compute_rank_root_agg(int R, struct LETCoverNode *out)
+{
+    out->bmin[0] = out->bmin[1] = out->bmin[2] =  DBL_MAX;
+    out->bmax[0] = out->bmax[1] = out->bmax[2] = -DBL_MAX;
+    out->max_soft = 0.0;
+    out->aold_min = DBL_MAX;
+    out->min_soft = DBL_MAX;
+    out->has_sink = 0;
+    out->c0 = -1;
+    out->c1 = -1;
+    int nleaf = 0;
+    auto merge_leaf = [&](const double bmin[3], const double bmax[3], const struct LETTopleafScalars &s) {
+        const double d = s.max_displacement;
+        for(int dim = 0; dim < 3; dim++) {
+            const double lo = bmin[dim] - d, hi = bmax[dim] + d;
+            if(lo < out->bmin[dim]) {out->bmin[dim] = lo;}
+            if(hi > out->bmax[dim]) {out->bmax[dim] = hi;}
+        }
+        double m = 0.0;
+        for(int t = 0; t < 6; t++) {if(s.max_soft_by_type[t] > m) {m = s.max_soft_by_type[t];}}
+        if(m > out->max_soft) {out->max_soft = m;}
+        const double ao = s.min_OldAcc * All.ErrTolForceAcc;
+        if(ao < out->aold_min) {out->aold_min = ao;}
+        if(s.min_soft < out->min_soft) {out->min_soft = s.min_soft;}
+        out->has_sink |= s.has_sink;
+        nleaf++;
+    };
+    const int c0 = g_cluster_off ? g_cluster_off[R] : 0;
+    const int c1 = g_cluster_off ? g_cluster_off[R + 1] : 0;
+    for(int k = c0; k < c1; k++) {
+        const struct LETClusterWire *w = &g_cluster_all[k];
+        for(int dim = 0; dim < 3; dim++) {
+            if(w->bmin[dim] < out->bmin[dim]) {out->bmin[dim] = w->bmin[dim];}
+            if(w->bmax[dim] > out->bmax[dim]) {out->bmax[dim] = w->bmax[dim];}
+        }
+        double ms = 0.0; int hs = 0;
+        let_cluster_unpack_wire(w, &ms, &hs);
+        if(ms > out->max_soft) {out->max_soft = ms;}
+        const double ao = w->min_OldAcc * All.ErrTolForceAcc;
+        if(ao < out->aold_min) {out->aold_min = ao;}
+        if(w->min_soft < out->min_soft) {out->min_soft = w->min_soft;}
+        out->has_sink |= hs;
+        nleaf++;
+    }
+    const int o0 = g_orphan_off ? g_orphan_off[R] : 0;
+    const int o1 = g_orphan_off ? g_orphan_off[R + 1] : 0;
+    for(int k = o0; k < o1; k++) {
+        const int t = g_orphan_all[k].topleaf;
+        const int no = (t >= 0 && t < NTopleaves) ? DomainNodeIndex[t] : -1;
+        if(no < All.TreeNodeIndexBase || no >= All.TreeNodeIndexBase + MaxNodes) {continue;}
+        const double h = 0.5 * (double) Nodes[no].len;
+        const double bmin[3] = {(double) Nodes[no].center[0] - h, (double) Nodes[no].center[1] - h, (double) Nodes[no].center[2] - h};
+        const double bmax[3] = {(double) Nodes[no].center[0] + h, (double) Nodes[no].center[1] + h, (double) Nodes[no].center[2] + h};
+        merge_leaf(bmin, bmax, g_orphan_all[k].s);
+    }
+    if(nleaf > 1) {out->c0 = -2;}   /* >1 leaf: materialize full BVH only if root opens */
+    return nleaf;
+}
+
+static inline void let_init_cover_root_only(struct LETPackContext *pk, int R,
+                                            const struct LETCoverNode *root_agg, int nleaf)
+{
+    pk->cover_n = 0;
+    pk->cover_max_depth = 0;
+    pk->last_open_leaf = -1;
+    if(nleaf <= 0) {
+        pk->cover_lazy_rank = -1;
+        return;
+    }
+    pk->cover_root_stub = *root_agg;
+    pk->cover_lazy_rank = R;
+    pk->cover_n = 1;
+}
+
 /* Does ANY of R's per-topleaf covers OPEN this source node? Walk the cover tree
  * with the SAME predicate; prune a subtree whose AGGREGATE box does not open
  * (conservativeness: child box subset of aggregate => min_dist(node,child) >=
@@ -827,6 +958,17 @@ static int let_cover_opens(struct LETPackContext *pk, double cx, double cy, doub
                            double rcut, double rcut2, int is_first_step)
 {
     if(pk->cover_n <= 0) return 0;
+    if(pk->cover_lazy_rank >= 0) {
+        const struct LETCoverNode *cn = &pk->cover_root_stub;
+        gravtree_open_t d = gravtree_open_decision_cell(cx, cy, cz, sx, sy, sz, len, mass, maxsoft,
+            node_nsink, cn->bmin, cn->bmax,
+            cn->max_soft, cn->min_soft, cn->aold_min, cn->has_sink, rcut, rcut2, is_first_step);
+        if(d != GRAV_OPEN_NODE) return 0;           /* root aggregate does not open -> skip BVH build entirely */
+        if(cn->c0 == -1) {pk->last_open_leaf = 0; return 1;} /* single-leaf cover opened */
+        const int R = pk->cover_lazy_rank;
+        let_build_cover_tree(pk, R);                /* materializes full BVH and clears cover_lazy_rank */
+        if(pk->pack_oom || pk->cover_n <= 0) return 0;
+    }
     /* Branch-priority hint: cover_build assigns preorder DFS indices so left subtree = [c0, c1)
      * and right subtree = [c1, ...).  Pushing the branch containing last_open_leaf second on the
      * LIFO stack pops it first, preserving every ancestor test while reaching the opening leaf in
@@ -1391,13 +1533,24 @@ static void let_build_bucket_aggregate(struct LETPackContext *pk, int n, int hea
 
     moment_node_ref<MyFloat> ref;
     let_wire_moment_ref(w, &ref);
-    for(int m = 0; m < n; m++) {moment_accum_add_particle<moment_plain_ops, MyFloat>(ref, pk->member_src[m]);}
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    bool all_type4 = (n > 0);
+#endif
+    for(int m = 0; m < n; m++) {
+        moment_accum_add_particle<moment_plain_ops, MyFloat>(ref, pk->member_src[m]);
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+        if(P[pk->member_idx[m]].Type != 4) {all_type4 = false;}
+#endif
+    }
     Vec3<MyFloat> c = {(MyFloat) cen[0], (MyFloat) cen[1], (MyFloat) cen[2]};
     moment_finalize<MyFloat>(ref, c);
 
     w->node.center       = c;
     w->node.len          = (MyFloat) len;
     w->node.u.d.bitflags = (1u << BITFLAG_MULTIPLEPARTICLES);
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    if(all_type4) {w->node.u.d.bitflags |= (1u << BITFLAG_PURE_TYPE4_NODE);}
+#endif
     w->node.u.d.sibling  = LET_WIRE_EXIT;
     w->node.u.d.nextnode = LET_WIRE_EXIT;
     w->node.u.d.father   = -1;
@@ -1737,6 +1890,12 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
     w->leaf_id = 0;
 #endif
     w->node = Nodes[no];     /* full struct copy including all #ifdef payloads */
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    if(!(w->node.u.d.bitflags & (1u << BITFLAG_INTERNAL_TOPLEVEL)) &&
+       NODE_TYPE_PRESENCE(w->node.u.d.bitflags) == (1u << 4)) {
+        w->node.u.d.bitflags |= (1u << BITFLAG_PURE_TYPE4_NODE);
+    }
+#endif
     /* The per-node type-presence bits mean "present and owned by the rank that holds this node",
      * so they must not travel: on the receiver this node describes somebody else's particles, and
      * the receiver's walks only ever look for its own.  Cleared here rather than on arrival so a
@@ -2417,7 +2576,8 @@ static int let_pack_topleaves(struct LETPackContext *pk, const int *own_topleave
            short and is repaired, as at any other truncated node.  Not done with SUBFIND, whose potential walk opens by
            its own test and uses a truncated node as it finds it, so there every top leaf keeps its children. */
         if((Nodes[topleaf_no].u.d.bitflags & (1u << BITFLAG_MULTIPLEPARTICLES)) && Nodes[topleaf_no].u.d.mass > 0
-           && !let_topleaf_essential(pk, topleaf_no)) {continue;}   /* a massless top leaf with particles still ships, so R's check at install sees it redirected, as before */
+           && !let_topleaf_essential(pk, topleaf_no)) {if(pk->pack_oom) goto pack_oom_bail; continue;}   /* a massless top leaf with particles still ships, so R's check at install sees it redirected, as before */
+        if(pk->pack_oom) goto pack_oom_bail;
 #endif
         while(child != sib_term && child >= 0)
         {
@@ -3352,12 +3512,10 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
         }
     }
 
-    /* Report how the exchange was split, once per distinct round count.  The figures are reduced
-     * over ranks because the interesting ones belong to whichever rank is under most pressure, and
-     * that is never reliably rank 0: on one run rank 0's largest round was a quarter of the rank
-     * that ran out, on another it was two thirds. The largest single pair is the figure that says
-     * whether pairing can keep bounding this at all -- once one pair alone approaches the arena,
-     * rounds cannot get any shorter. */
+    /* Report how the exchange was split, once per distinct round count. Gate the diagnostic
+     * reductions on PRINT_STATUS_THIS_STEP (or multi-round pressure, which is rank-uniform) so
+     * single-round non-full steps do not pay three extra MPI_Reduce collectives just for logging. */
+    if(PRINT_STATUS_THIS_STEP || rounds_done > 1)
     {
         long long local[3]  = {largest_round_bytes, largest_pair_bytes, (long long) FreeBytes};
         long long global[3] = {0, 0, 0};
@@ -3842,26 +4000,54 @@ extern "C" let_exchange_status_t let_unpack_and_install(const unsigned char *rec
     }
 
     /* Pass 2, sender by sender, now that every record is in, linked and mirrored: point each subtree's local
-     * topleaf at the subtree's root (AoS + SoA). */
-    int hdr_off  = 0;     /* running offset into recv_hdr_buf (per-sender) */
-    for(int r = 0; r < NTask; r++)
-    {
-        const int rcount = recv_count_per_rank[r];
-        const int hcount = recv_hdr_count_per_rank[r];
-        if(rcount == 0) {continue;}   /* and then no headers either, checked above */
-        const int slot_base = All.TreeNodeIndexBase + MaxNodes + foreign_slot_prefix[r];
-        for(int hh = 0; hh < hcount; hh++)
-        {
-            const struct LETSubtreeHeader *h = &recv_hdr_buf[hdr_off + hh];
-            int local_topleaf_no, exit_to;
-            if(!let_header_target(h, rcount, &local_topleaf_no, &exit_to)) {continue;}
-            Nodes[local_topleaf_no].u.d.nextnode = slot_base + h->wire_offset;
-            gpu_set_soa_nextnode(local_topleaf_no, slot_base + h->wire_offset);
+     * topleaf at the subtree's root (AoS + SoA). Precompute per-sender header offsets and parallelize over
+     * total headers when large (distinct local topleaves per header -> race-free). */
+    std::vector<int> hdr_off_per_rank;
+    int hdr_off = 0;
+    try {
+        hdr_off_per_rank.assign((size_t) NTask, 0);
+        for(int r = 0; r < NTask; r++) {
+            hdr_off_per_rank[(size_t) r] = hdr_off;
+            if(recv_count_per_rank[r] == 0) {continue;}
+            Numforeignnodes += recv_count_per_rank[r];
+            if((long long) Numforeignnodes > Numforeignnodes_highwater) {Numforeignnodes_highwater = Numforeignnodes;}
+            hdr_off += recv_hdr_count_per_rank[r];
         }
-
-        Numforeignnodes += rcount;
-        if((long long) Numforeignnodes > Numforeignnodes_highwater) {Numforeignnodes_highwater = Numforeignnodes;}
-        hdr_off  += hcount;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 4) if(hdr_off >= 2048 && NTask > 1)
+#endif
+        for(int r = 0; r < NTask; r++) {
+            const int rcount = recv_count_per_rank[r];
+            const int hcount = recv_hdr_count_per_rank[r];
+            if(rcount == 0 || hcount == 0) {continue;}
+            const int slot_base = All.TreeNodeIndexBase + MaxNodes + foreign_slot_prefix[r];
+            const int base_h = hdr_off_per_rank[(size_t) r];
+            for(int hh = 0; hh < hcount; hh++) {
+                const struct LETSubtreeHeader *h = &recv_hdr_buf[base_h + hh];
+                int local_topleaf_no, exit_to;
+                if(!let_header_target(h, rcount, &local_topleaf_no, &exit_to)) {continue;}
+                Nodes[local_topleaf_no].u.d.nextnode = slot_base + h->wire_offset;
+                gpu_set_soa_nextnode(local_topleaf_no, slot_base + h->wire_offset);
+            }
+        }
+    } catch(const std::bad_alloc &) {
+        hdr_off = 0;
+        for(int r = 0; r < NTask; r++) {
+            const int rcount = recv_count_per_rank[r];
+            const int hcount = recv_hdr_count_per_rank[r];
+            if(rcount == 0) {continue;}
+            const int slot_base = All.TreeNodeIndexBase + MaxNodes + foreign_slot_prefix[r];
+            for(int hh = 0; hh < hcount; hh++) {
+                const struct LETSubtreeHeader *h = &recv_hdr_buf[hdr_off + hh];
+                int local_topleaf_no, exit_to;
+                if(!let_header_target(h, rcount, &local_topleaf_no, &exit_to)) {continue;}
+                Nodes[local_topleaf_no].u.d.nextnode = slot_base + h->wire_offset;
+                gpu_set_soa_nextnode(local_topleaf_no, slot_base + h->wire_offset);
+            }
+            Numforeignnodes += rcount;
+            if((long long) Numforeignnodes > Numforeignnodes_highwater) {Numforeignnodes_highwater = Numforeignnodes;}
+            hdr_off += hcount;
+        }
     }
 
     return LET_OK;
@@ -3942,8 +4128,8 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
             if(!clus_fail_local) {
                 total_clusters = g_cluster_off[NTask];
                 if(total_clusters > 0 && g_cluster_all_cap < total_clusters) {
-                    struct LETCoverLeaf *na = (struct LETCoverLeaf *) realloc(g_cluster_all,
-                        (size_t) total_clusters * sizeof(struct LETCoverLeaf));
+                    struct LETClusterWire *na = (struct LETClusterWire *) realloc(g_cluster_all,
+                        (size_t) total_clusters * sizeof(struct LETClusterWire));
                     if(!na) { printf("let cluster exchange: g_cluster_all realloc failed (total=%d, rank=%d). Stopping.\n",
                                      total_clusters, ThisTask); fflush(stdout); clus_fail_local = 1; }
                     else { g_cluster_all = na; g_cluster_all_cap = total_clusters; }
@@ -3960,10 +4146,10 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
             /* Seed MY slice, then in-place chunked Allgatherv (mirrors the orphan-record exchange). */
             if(g_my_clusters_n > 0)
                 memcpy(g_cluster_all + g_cluster_off[ThisTask], g_my_clusters,
-                       (size_t) g_my_clusters_n * sizeof(struct LETCoverLeaf));
+                       (size_t) g_my_clusters_n * sizeof(struct LETClusterWire));
             gizmo_mpi_allgatherv_typed(MPI_IN_PLACE, 0,
                                        g_cluster_all, rc, g_cluster_off,
-                                       sizeof(struct LETCoverLeaf), MPI_COMM_WORLD);
+                                       sizeof(struct LETClusterWire), MPI_COMM_WORLD);
             myfree(rc);
         }
     }
@@ -4094,15 +4280,67 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     /* This rank's top leaves with a subtree to pack, in ascending order.  Which ones qualify does not
      * depend on the destination, so they are found once here rather than by every destination's pack. */
     std::vector<int> own_topleaves;
-    for(int i = 0; i < NTopleaves; i++)
+    try {
+#ifdef _OPENMP
+    if(NTopleaves >= 8192) {
+        const int nthr = omp_get_max_threads();
+        std::vector<size_t> thr_cnt((size_t) nthr, 0), thr_off((size_t) nthr, 0);
+#pragma omp parallel for schedule(static, 1) num_threads(nthr)
+        for(int t = 0; t < nthr; t++) {
+            const int i0 = (int)(((long long) NTopleaves * t) / nthr);
+            const int i1 = (int)(((long long) NTopleaves * (t + 1)) / nthr);
+            size_t cnt = 0;
+            for(int i = i0; i < i1; i++) {
+                if(DomainTask[i] != ThisTask) continue;
+                const int topleaf_no = DomainNodeIndex[i];
+                if(topleaf_no < All.TreeNodeIndexBase || topleaf_no >= All.TreeNodeIndexBase + MaxNodes) continue;
+                const int subtree_root = Nodes[topleaf_no].u.d.nextnode;
+                if(subtree_root < 0) continue;
+                if(subtree_root == Nodes[topleaf_no].u.d.sibling) continue;
+                cnt++;
+            }
+            thr_cnt[(size_t) t] = cnt;
+        }
+        size_t tot_own = 0;
+        for(int t = 0; t < nthr; t++) {
+            thr_off[(size_t) t] = tot_own;
+            tot_own += thr_cnt[(size_t) t];
+        }
+        own_topleaves.resize(tot_own);
+        int *own_ptr = own_topleaves.data();
+#pragma omp parallel for schedule(static, 1) num_threads(nthr)
+        for(int t = 0; t < nthr; t++) {
+            if(thr_cnt[(size_t) t] == 0) continue;
+            const int i0 = (int)(((long long) NTopleaves * t) / nthr);
+            const int i1 = (int)(((long long) NTopleaves * (t + 1)) / nthr);
+            size_t w = thr_off[(size_t) t];
+            for(int i = i0; i < i1; i++) {
+                if(DomainTask[i] != ThisTask) continue;
+                const int topleaf_no = DomainNodeIndex[i];
+                if(topleaf_no < All.TreeNodeIndexBase || topleaf_no >= All.TreeNodeIndexBase + MaxNodes) continue;
+                const int subtree_root = Nodes[topleaf_no].u.d.nextnode;
+                if(subtree_root < 0) continue;
+                if(subtree_root == Nodes[topleaf_no].u.d.sibling) continue;
+                own_ptr[w++] = i;
+            }
+        }
+    } else
+#endif
     {
-        if(DomainTask[i] != ThisTask) continue;
-        const int topleaf_no = DomainNodeIndex[i];
-        if(topleaf_no < All.TreeNodeIndexBase || topleaf_no >= All.TreeNodeIndexBase + MaxNodes) continue;
-        const int subtree_root = Nodes[topleaf_no].u.d.nextnode;
-        if(subtree_root < 0) continue;                                   /* empty topleaf */
-        if(subtree_root == Nodes[topleaf_no].u.d.sibling) continue;      /* topleaf has no descendants */
-        own_topleaves.push_back(i);
+        for(int i = 0; i < NTopleaves; i++)
+        {
+            if(DomainTask[i] != ThisTask) continue;
+            const int topleaf_no = DomainNodeIndex[i];
+            if(topleaf_no < All.TreeNodeIndexBase || topleaf_no >= All.TreeNodeIndexBase + MaxNodes) continue;
+            const int subtree_root = Nodes[topleaf_no].u.d.nextnode;
+            if(subtree_root < 0) continue;                                   /* empty topleaf */
+            if(subtree_root == Nodes[topleaf_no].u.d.sibling) continue;      /* topleaf has no descendants */
+            own_topleaves.push_back(i);
+        }
+    }
+    } catch(const std::bad_alloc &) {
+        own_topleaves.clear();
+        g_let_pack_oom = 1;
     }
     /* Workers for the pack: one destination per worker, or with fewer destinations than workers (two ranks included) each
      * destination split into runs over all of them. */
@@ -4194,9 +4432,9 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
 #endif
     }
 
-    if(n_workers <= 0)
+    if(g_let_pack_oom || n_workers <= 0)
     {
-        /* No scratch to pack into.  The send counts are already zero, so this rank ships nothing
+        /* Leaf-list OOM or no scratch to pack into.  The send counts are already zero, so this rank ships nothing
          * and reports the failure the same way a refused wire buffer does. */
         g_let_pack_oom = 1;
     }
@@ -4289,11 +4527,36 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
             heavy_done.clear();
         }
     }
-    /* Exactly as many workers as there are contexts, so a worker's number indexes its own scratch
-     * and no two can land on the same one. */
-#pragma omp parallel for schedule(dynamic) num_threads(n_workers) if(par_dest)
 #else
     (void) par_dest;
+#endif
+    /* Precompute each rank's root cover aggregate once in parallel so remote ranks whose root box
+     * never opens any of our topleaves skip let_build_cover_tree() completely (exact same wire output). */
+    std::vector<struct LETCoverNode> rank_root_agg;
+    std::vector<int> rank_root_nleaf;
+    int have_rank_roots = 0;
+    if(own_topleaves.size() > 1 && NTask > 1) {
+        try {
+            rank_root_agg.resize((size_t) NTask);
+            rank_root_nleaf.assign((size_t) NTask, 0);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 4) num_threads(n_workers) if(par_dest)
+#endif
+            for(int r = 0; r < NTask; r++) {
+                if(r == ThisTask || !all_payloads[r].has_cover) {continue;}
+                rank_root_nleaf[(size_t) r] = let_compute_rank_root_agg(r, &rank_root_agg[(size_t) r]);
+            }
+            have_rank_roots = 1;
+        } catch(const std::bad_alloc &) {
+            rank_root_agg.clear();
+            rank_root_nleaf.clear();
+            have_rank_roots = 0;
+        }
+    }
+    /* Exactly as many workers as there are contexts, so a worker's number indexes its own scratch
+     * and no two can land on the same one. */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic) num_threads(n_workers) if(par_dest)
 #endif
     for(int ord = 0; ord < NTask; ord++)
     {
@@ -4325,7 +4588,11 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         }
         else
         {
-            let_build_cover_tree(pk, r);
+            if(have_rank_roots) {
+                let_init_cover_root_only(pk, r, &rank_root_agg[(size_t) r], rank_root_nleaf[(size_t) r]);
+            } else {
+                let_build_cover_tree(pk, r);
+            }
             if(pk->pack_oom)
             {
                 n = 0; hcnt = 0; units = -1;
@@ -4551,17 +4818,19 @@ extern "C" void let_finalize_unredirected_foreign_topleaves(void)
     const long long pseudo_lo = (long long)All.TreeNodeIndexBase + MaxNodes + MaxForeignNodes;
     const long long pseudo_hi = pseudo_lo + NTopleaves;
     int n_patched = 0;
+    int first_bad_oor = INT_MAX, first_bad_unred = INT_MAX;
 
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(+:n_patched) reduction(min:first_bad_oor,first_bad_unred) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NTopleaves))
+#endif
     for(int t = 0; t < NTopleaves; t++)
     {
         if(DomainTask[t] == ThisTask) continue;          /* local topleaf */
         int no = DomainNodeIndex[t];
         if(no < All.TreeNodeIndexBase || no >= All.TreeNodeIndexBase + MaxNodes)
         {
-            printf("LET finalize FATAL: foreign topleaf t=%d owner=%d has out-of-range "
-                   "DomainNodeIndex=%d (local node range [%d,%d)).\n",
-                   t, DomainTask[t], no, All.TreeNodeIndexBase, All.TreeNodeIndexBase + MaxNodes);
-            fflush(stdout); endrun(90000063); continue; /* soft bad-stop + skip this topleaf before the Nodes[no] deref; drains at gravtree:after_treebuild before the walk */
+            if(t < first_bad_oor) {first_bad_oor = t;}
+            continue;
         }
         /* The not-imported mark is this build's decision alone: cleared here on every foreign top leaf, set below only where
          * the owner deliberately shipped nothing. */
@@ -4592,15 +4861,31 @@ extern "C" void let_finalize_unredirected_foreign_topleaves(void)
 #endif
         else
         {
-            printf("LET finalize FATAL: foreign topleaf t=%d owner_rank=%d node=%d still "
-                   "unredirected (nextnode=%d in pseudo range) and NOT provably empty: "
-                   "mass=%g N_part=%ld len=%g sibling=%d. The Locally Essential Tree failed "
-                   "to ship this subtree (rank=%d)\n",
-                   t, DomainTask[t], no, (int)nn, mass, npart, (double)Nodes[no].len,
-                   Nodes[no].u.d.sibling, ThisTask);
-            fflush(stdout); endrun(90000064); continue; /* soft bad-stop: incomplete LET state drains at gravtree:after_treebuild before the GPU walk reads it */
+            if(t < first_bad_unred) {first_bad_unred = t;}
         }
     }
+    if(first_bad_oor < INT_MAX)
+    {
+        const int t = first_bad_oor;
+        printf("LET finalize FATAL: foreign topleaf t=%d owner=%d has out-of-range "
+               "DomainNodeIndex=%d (local node range [%d,%d)).\n",
+               t, DomainTask[t], DomainNodeIndex[t], All.TreeNodeIndexBase, All.TreeNodeIndexBase + MaxNodes);
+        fflush(stdout); endrun(90000063);
+    }
+    if(first_bad_unred < INT_MAX)
+    {
+        const int t = first_bad_unred;
+        const int no = DomainNodeIndex[t];
+        const long long nn = Nodes[no].u.d.nextnode;
+        printf("LET finalize FATAL: foreign topleaf t=%d owner_rank=%d node=%d still "
+               "unredirected (nextnode=%d in pseudo range) and NOT provably empty: "
+               "mass=%g N_part=%ld len=%g sibling=%d. The Locally Essential Tree failed "
+               "to ship this subtree (rank=%d)\n",
+               t, DomainTask[t], no, (int)nn, (double)Nodes[no].u.d.mass, Nodes[no].N_part,
+               (double)Nodes[no].len, Nodes[no].u.d.sibling, ThisTask);
+        fflush(stdout); endrun(90000064);
+    }
+    (void) n_patched;
 }
 
 /* ----------------------------------------------------------------------
@@ -4685,6 +4970,12 @@ static int let_patch_emit_internal_child(int c, const struct DriftKickTableView 
     w.remote_id = c;
     w.leaf_tag = LET_LEAF_TAG_TRUNCATED_AGGREGATE;
     w.node = Nodes[c];
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    if(!(w.node.u.d.bitflags & (1u << BITFLAG_INTERNAL_TOPLEVEL)) &&
+       NODE_TYPE_PRESENCE(w.node.u.d.bitflags) == (1u << 4)) {
+        w.node.u.d.bitflags |= (1u << BITFLAG_PURE_TYPE4_NODE);
+    }
+#endif
     w.node.u.d.bitflags &= ~BITFLAG_TYPEPRESENT_MASK;
     w.extnode = Extnodes[c];
     if(w.node.u.d.bitflags & (1u << BITFLAG_NODEHASBEENKICKED))

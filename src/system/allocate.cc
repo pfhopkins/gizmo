@@ -300,7 +300,7 @@ int resize_particle_storage(int new_maxpart)
 #ifdef SUBFIND
   if(subfind_loctree_is_allocated())
     {
-      gizmo_request_controlled_stop(7723, "resize_particle_storage: called while the halo-finder local tree is standing (it offsets the shared Nodes pointer by the particle capacity)", __FILE__, __LINE__, __FUNCTION__);
+      gizmo_request_controlled_stop(7723, "resize_particle_storage: called while the halo-finder local tree is standing (the local tree arrays are sized for the current particle capacity)", __FILE__, __LINE__, __FUNCTION__);
       return 7723;
     }
 #endif

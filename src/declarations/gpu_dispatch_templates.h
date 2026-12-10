@@ -250,6 +250,7 @@ struct GizmoGpuEvent {
         const cudaError_t last = cudaGetLastError();
         return (last == cudaSuccess || last == cudaErrorNotReady) ? GIZMO_GPU_EVENT_NOT_READY : GIZMO_GPU_EVENT_ERROR;
     }
+    int synchronize() const {return (event && cudaEventSynchronize(event) != cudaSuccess) ? 1 : 0;}
     void destroy() {if(event) {cudaEventDestroy(event); event = nullptr;}}
     int create_timed() {return (cudaEventCreate(&event) == cudaSuccess) ? 0 : 1;}
     static int error_pending() {return cudaPeekAtLastError() != cudaSuccess;}
@@ -267,6 +268,7 @@ struct GizmoGpuEvent {
         const hipError_t last = hipGetLastError();
         return (last == hipSuccess || last == hipErrorNotReady) ? GIZMO_GPU_EVENT_NOT_READY : GIZMO_GPU_EVENT_ERROR;
     }
+    int synchronize() const {return (event && hipEventSynchronize(event) != hipSuccess) ? 1 : 0;}
     void destroy() {if(event) {(void) hipEventDestroy(event); event = nullptr;}}
     int create_timed() {return (hipEventCreate(&event) == hipSuccess) ? 0 : 1;}
     static int error_pending() {return hipPeekAtLastError() != hipSuccess;}
@@ -277,6 +279,7 @@ struct GizmoGpuEvent {
     int create() {return 0;}
     int record(const Kokkos::DefaultExecutionSpace &) {return 0;}
     int query() const {return GIZMO_GPU_EVENT_COMPLETE;}
+    int synchronize() const {return 0;}
     void destroy() {}
     int create_timed() {return 0;}
     static int error_pending() {return 0;}

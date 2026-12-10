@@ -283,7 +283,13 @@ extern ALIGN(32) struct particle_data
     
     
     Vec3<MyFloat> vel_of_nearest_special;
-    Vec3<MyFloat> acc_of_nearest_special;
+    Vec3<MyFloat> acc_of_nearest_special; /* local stellar tree force under STELLAR_DILATION_LOCAL_FRAME */
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    MyFloat StellarDilationCandidate;   /*!< dilation factor proposed by the latest gravity finalize */
+    MyFloat StellarDilationRadius;      /*!< adaptive local stellar frame aperture (code length) */
+    MyFloat StellarDilationCharAccel;   /*!< window-level characteristic internal acceleration (code units) */
+    MyFloat StellarDilationBoundWeight; /*!< smooth boundness weight in [0, 1] from local stellar potential */
+#endif
     MyFloat weight_sum_for_special_point_smoothing;
 #ifdef SINK_CALC_DISTANCES
     MyFloat Min_Distance_to_Sink;

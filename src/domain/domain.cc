@@ -19,6 +19,7 @@
 #include "../core/wakeup_sidecar.h"
 #include "../system/gpu_particles_arena.h"
 #include "../mesh/gpu_neighbor_list.h" /* gizmo_mark_kernel_radius_dirty_range */
+#include "../gravity/gpu_peano_walk.h"
 #include "../mesh/source_reach_map.h"   /* off from here to the next tree build */
 
 
@@ -607,6 +608,9 @@ static inline double domain_subcycle_work(int i)
 static void domain_init_subcycle_work_total(void)
 {
     double local_sub = 0.0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(+:local_sub) if(NumPart >= 4096)
+#endif
     for(int i = 0; i < NumPart; i++)
     {
 #ifdef SUBFIND
@@ -913,6 +917,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
           TopNodes[i].Daughter = topNodes[i].Daughter;
           TopNodes[i].Leaf = topNodes[i].Leaf;
       }
+      gpu_peano_walk_mark_topnodes_dirty();
 
       myfree(topNodes);
 
@@ -1175,8 +1180,12 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     domain_compute_particle_costs();
     sumup_large_ints(6, NtypeLocal, Ntype);
     for(i = 0, totpartcount = 0; i < 6; i++) {totpartcount += Ntype[i];}
-    MPI_Allreduce(&gravcost, &totgravcost, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(&gascost, &totgascost, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    {
+        double loc_cg[2] = {gravcost, gascost}, glob_cg[2] = {0.0, 0.0};
+        MPI_Allreduce(loc_cg, glob_cg, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        totgravcost = glob_cg[0];
+        totgascost  = glob_cg[1];
+    }
 
 #if (DOMAIN_TIMEBINS == 1)
     domain_init_timebin_costs();
@@ -1538,6 +1547,7 @@ static void domain_keep_owners_fill_seg_table(int n_segments, const int *seg_sta
  * leaving feasibility repair to the swap solver and memory-cap check). Returns 1 if a complete seed was formed,
  * 0 if no open rank remained. */
 static int domain_seed_owners_from_prefs(int multipledomains, const std::vector<double> &seg, int n_quantities,
+                                         const std::vector<double> &bound, const std::vector<double> &roundoff,
                                          const std::vector<int> &pref_owner, const std::vector<double> &pref_bytes,
                                          std::vector<int> &out_owner)
 {
@@ -1553,17 +1563,15 @@ static int domain_seed_owners_from_prefs(int multipledomains, const std::vector<
     const double cap_particles = DOMAIN_MEMORY_SAFETY_FRACTION * DomainMaxPartLocal;
     const double cap_gas       = DOMAIN_MEMORY_SAFETY_FRACTION * DomainMaxGasLocal;
     std::vector<int> per_task((size_t) NTask, 0);
-    std::vector<double> t_work((size_t) NTask, 0.0), t_load((size_t) NTask, 0.0), t_gas((size_t) NTask, 0.0);
-    double tot_work = 0.0, tot_load = 0.0, tot_gas = 0.0;
-    for(int s = 0; s < n_segments; s++)
+    /* Track ALL balanced quantities (work, load, gas work, gas load, per-timebin grav/hydro, subcycle)
+     * so overflow placement minimizes the true max normalized excess instead of only (work, load, gas). */
+    std::vector<double> t_held((size_t) NTask * (size_t) n_quantities, 0.0);
+    std::vector<double> inv_lim((size_t) n_quantities, 0.0);
+    for(int q = 0; q < n_quantities; q++)
     {
-        tot_work += seg[(size_t) s * (size_t) n_quantities + 0];
-        tot_load += seg[(size_t) s * (size_t) n_quantities + 1];
-        tot_gas  += seg[(size_t) s * (size_t) n_quantities + 3];
+        const double lim = bound[(size_t) q] + roundoff[(size_t) q];
+        inv_lim[(size_t) q] = (lim > 0.0) ? (1.0 / lim) : 0.0;
     }
-    const double inv_work = (tot_work > 0.0) ? (1.0 / tot_work) : 0.0;
-    const double inv_load = (tot_load > 0.0) ? (1.0 / tot_load) : 0.0;
-    const double inv_gas  = (tot_gas  > 0.0) ? (1.0 / tot_gas)  : 0.0;
 
     std::vector<int> overflow;
     overflow.reserve((size_t) n_segments);
@@ -1571,17 +1579,27 @@ static int domain_seed_owners_from_prefs(int multipledomains, const std::vector<
     {
         const int s = order[(size_t) idx];
         const int t = pref_owner[(size_t) s];
-        const double sw = seg[(size_t) s * (size_t) n_quantities + 0];
-        const double sl = seg[(size_t) s * (size_t) n_quantities + 1];
-        const double sg = seg[(size_t) s * (size_t) n_quantities + 3];
-        if(t >= 0 && t < NTask && per_task[(size_t) t] < multipledomains
-           && t_load[(size_t) t] + sl <= cap_particles && t_gas[(size_t) t] + sg <= cap_gas)
+        const double *srow = &seg[(size_t) s * (size_t) n_quantities];
+        const double sl = srow[1];
+        const double sg = srow[3];
+        int fits_home = (t >= 0 && t < NTask && per_task[(size_t) t] < multipledomains
+                         && t_held[(size_t) t * (size_t) n_quantities + 1] + sl <= cap_particles
+                         && t_held[(size_t) t * (size_t) n_quantities + 3] + sg <= cap_gas) ? 1 : 0;
+        if(fits_home)
+        {
+            const double *hrow = &t_held[(size_t) t * (size_t) n_quantities];
+            for(int q = 0; q < n_quantities; q++)
+            {
+                const double lim = bound[(size_t) q] + roundoff[(size_t) q];
+                if(lim > 0.0 && hrow[q] + srow[q] > lim) {fits_home = 0; break;}
+            }
+        }
+        if(fits_home)
         {
             out_owner[(size_t) s] = t;
             per_task[(size_t) t]++;
-            t_work[(size_t) t] += sw;
-            t_load[(size_t) t] += sl;
-            t_gas[(size_t) t]  += sg;
+            double *hrow = &t_held[(size_t) t * (size_t) n_quantities];
+            for(int q = 0; q < n_quantities; q++) {hrow[q] += srow[q];}
         }
         else
         {
@@ -1591,10 +1609,20 @@ static int domain_seed_owners_from_prefs(int multipledomains, const std::vector<
 
     if(!overflow.empty())
     {
+        std::vector<double> seg_heavy((size_t) n_segments, 0.0);
+        for(int s : overflow)
+        {
+            const double *srow = &seg[(size_t) s * (size_t) n_quantities];
+            double mx = 0.0;
+            for(int q = 0; q < n_quantities; q++)
+            {
+                const double v = srow[q] * inv_lim[(size_t) q];
+                if(v > mx) {mx = v;}
+            }
+            seg_heavy[(size_t) s] = mx;
+        }
         std::sort(overflow.begin(), overflow.end(), [&](int a, int b) {
-            const double wa = seg[(size_t) a * (size_t) n_quantities + 0] * inv_work + seg[(size_t) a * (size_t) n_quantities + 1] * inv_load;
-            const double wb = seg[(size_t) b * (size_t) n_quantities + 0] * inv_work + seg[(size_t) b * (size_t) n_quantities + 1] * inv_load;
-            if(wa != wb) {return wa > wb;}
+            if(seg_heavy[(size_t) a] != seg_heavy[(size_t) b]) {return seg_heavy[(size_t) a] > seg_heavy[(size_t) b];}
             return a < b;
         });
         std::vector<int> open_tasks;
@@ -1606,9 +1634,9 @@ static int domain_seed_owners_from_prefs(int multipledomains, const std::vector<
             const int s = overflow[oi];
             const size_t n_open = open_tasks.size();
             if(n_open == 0) {return 0;}
-            const double sw = seg[(size_t) s * (size_t) n_quantities + 0];
-            const double sl = seg[(size_t) s * (size_t) n_quantities + 1];
-            const double sg = seg[(size_t) s * (size_t) n_quantities + 3];
+            const double *srow = &seg[(size_t) s * (size_t) n_quantities];
+            const double sl = srow[1];
+            const double sg = srow[3];
             const size_t n_probe = (n_open < max_window) ? n_open : max_window;
             const size_t start_idx = (oi * 17ULL) % n_open;
             int best_fit = -1, best_any = -1;
@@ -1618,13 +1646,15 @@ static int domain_seed_owners_from_prefs(int multipledomains, const std::vector<
             {
                 const size_t pos = (start_idx + k) % n_open;
                 const int t = open_tasks[pos];
-                const double w_after = (t_work[(size_t) t] + sw) * inv_work;
-                const double l_after = (t_load[(size_t) t] + sl) * inv_load;
-                const double g_after = (t_gas[(size_t) t]  + sg) * inv_gas;
-                double sc = w_after;
-                if(l_after > sc) {sc = l_after;}
-                if(g_after > sc) {sc = g_after;}
-                const int fits = (t_load[(size_t) t] + sl <= cap_particles && t_gas[(size_t) t] + sg <= cap_gas) ? 1 : 0;
+                const double *hrow = &t_held[(size_t) t * (size_t) n_quantities];
+                double sc = 0.0;
+                for(int q = 0; q < n_quantities; q++)
+                {
+                    if(inv_lim[(size_t) q] <= 0.0) {continue;}
+                    const double r_after = (hrow[q] + srow[q]) * inv_lim[(size_t) q];
+                    if(r_after > sc) {sc = r_after;}
+                }
+                const int fits = (hrow[1] + sl <= cap_particles && hrow[3] + sg <= cap_gas) ? 1 : 0;
                 if(fits && (best_fit < 0 || sc < score_fit || (sc == score_fit && t < best_fit)))
                 {
                     best_fit = t; best_fit_pos = pos; score_fit = sc;
@@ -1638,9 +1668,8 @@ static int domain_seed_owners_from_prefs(int multipledomains, const std::vector<
             const size_t chosen_pos = (best_fit >= 0) ? best_fit_pos : best_any_pos;
             out_owner[(size_t) s] = chosen;
             per_task[(size_t) chosen]++;
-            t_work[(size_t) chosen] += sw;
-            t_load[(size_t) chosen] += sl;
-            t_gas[(size_t) chosen]  += sg;
+            double *hrow = &t_held[(size_t) chosen * (size_t) n_quantities];
+            for(int q = 0; q < n_quantities; q++) {hrow[q] += srow[q];}
             if(per_task[(size_t) chosen] >= multipledomains)
             {
                 open_tasks[chosen_pos] = open_tasks.back();
@@ -2025,18 +2054,19 @@ static int domain_targeted_keep_owners_solve(int multipledomains,
     return 0;
 }
 
-/* Compute exact global export bytes (summed across all ranks in one collective) for up to 3 candidate
+/* Compute exact global export bytes (summed across all ranks in one collective) for up to 4 candidate
  * `leaf_owner` maps from the pre-reduced `g_local_leaf_counts` snapshot in O(NTopleaves) (never rescans P[]).
  * Caller must have collectively verified `g_local_leaf_counts_valid && g_local_leaf_counts_n == NTopleaves`. */
 static void domain_measure_export_bytes_multi(int n_maps, const int *const *maps, unsigned long long *global_bytes_out)
 {
     const unsigned long long p_bytes = (unsigned long long)(sizeof(struct particle_data) + sizeof(peanokey));
     const unsigned long long g_bytes = (unsigned long long) sizeof(struct gas_cell_data);
-    unsigned long long local_b[3] = {0ULL, 0ULL, 0ULL};
-    unsigned long long b0 = 0ULL, b1 = 0ULL, b2 = 0ULL;
+    unsigned long long local_b[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+    unsigned long long b0 = 0ULL, b1 = 0ULL, b2 = 0ULL, b3 = 0ULL;
     const int *m0 = (n_maps > 0) ? maps[0] : NULL;
     const int *m1 = (n_maps > 1) ? maps[1] : NULL;
     const int *m2 = (n_maps > 2) ? maps[2] : NULL;
+    const int *m3 = (n_maps > 3) ? maps[3] : NULL;
     const int *lc_part = g_local_leaf_counts;
     const int *lc_gas  = g_local_leaf_counts + (size_t) NTopleaves;
     for(int leaf = 0; leaf < NTopleaves; leaf++)
@@ -2047,9 +2077,65 @@ static void domain_measure_export_bytes_multi(int n_maps, const int *const *maps
         if(m0 && m0[leaf] != ThisTask) {b0 += w;}
         if(m1 && m1[leaf] != ThisTask) {b1 += w;}
         if(m2 && m2[leaf] != ThisTask) {b2 += w;}
+        if(m3 && m3[leaf] != ThisTask) {b3 += w;}
     }
-    local_b[0] = b0; local_b[1] = b1; local_b[2] = b2;
+    local_b[0] = b0; local_b[1] = b1; local_b[2] = b2; local_b[3] = b3;
     MPI_Allreduce(local_b, global_bytes_out, n_maps, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+}
+
+/* Deterministic greedy max-overlap rank-ID permutation of the fresh baseline assignment:
+ * permutes task IDs {0..NTask-1} -> {0..NTask-1} (exact bijection, 0% change to any load-balance
+ * quantity or memory bound!) to maximize byte overlap with prior/resident owners.
+ * Input `edges` holds (fresh_task, target_rank, overlap_bytes) pairs identical on every rank.
+ * Returns 1 if a non-identity permutation was constructed. */
+struct DomainRelabelEdge { double weight; int fresh_t; int target_t; };
+static int domain_build_relabel_candidate(int multipledomains, const int *fresh_start, const int *fresh_end,
+                                          std::vector<DomainRelabelEdge> &edges,
+                                          std::vector<int> &out_owner, std::vector<int> &out_map)
+{
+    if(edges.empty() || NTask <= 1) {return 0;}
+    std::sort(edges.begin(), edges.end(), [](const DomainRelabelEdge &a, const DomainRelabelEdge &b) {
+        if(a.weight != b.weight) {return a.weight > b.weight;}
+        if(a.fresh_t != b.fresh_t) {return a.fresh_t < b.fresh_t;}
+        return a.target_t < b.target_t;
+    });
+    std::vector<int> perm((size_t) NTask, -1);
+    std::vector<unsigned char> used((size_t) NTask, 0);
+    for(const DomainRelabelEdge &e : edges)
+    {
+        if(e.fresh_t < 0 || e.fresh_t >= NTask || e.target_t < 0 || e.target_t >= NTask) {continue;}
+        if(perm[(size_t) e.fresh_t] < 0 && !used[(size_t) e.target_t])
+        {
+            perm[(size_t) e.fresh_t] = e.target_t;
+            used[(size_t) e.target_t] = 1;
+        }
+    }
+    int next_free = 0;
+    int non_identity = 0;
+    for(int t = 0; t < NTask; t++)
+    {
+        if(perm[(size_t) t] < 0)
+        {
+            while(next_free < NTask && used[(size_t) next_free]) {next_free++;}
+            if(next_free >= NTask) {return 0;}
+            perm[(size_t) t] = next_free;
+            used[(size_t) next_free] = 1;
+        }
+        if(perm[(size_t) t] != t) {non_identity = 1;}
+    }
+    if(!non_identity) {return 0;}
+    const int n_segments = multipledomains * NTask;
+    out_owner.resize((size_t) n_segments);
+    out_map.resize((size_t) NTopleaves);
+    for(int s = 0; s < n_segments; s++)
+    {
+        const int ft = DomainTask[fresh_start[s]];
+        if(ft < 0 || ft >= NTask) {out_owner.clear(); out_map.clear(); return 0;}
+        const int nt = perm[(size_t) ft];
+        out_owner[(size_t) s] = nt;
+        for(int leaf = fresh_start[s]; leaf <= fresh_end[s]; leaf++) {out_map[(size_t) leaf] = nt;}
+    }
+    return 1;
 }
 
 /* Verify that installing `(seg_start, seg_end, cand_owner)` satisfies `domain_check_memory_bound(multipledomains)`.
@@ -2112,12 +2198,14 @@ static int domain_install_verified_candidate(int multipledomains, const int *seg
         DomainEndList[k]   = seg_end[s];
         for(int leaf = seg_start[s]; leaf <= seg_end[s]; leaf++) {DomainTask[leaf] = t;}
     }
+    gpu_peano_walk_mark_domain_task_dirty();
     int installed = 1;
     if(domain_check_memory_bound(multipledomains) != 0)
     {
         std::copy(fresh_start.begin(), fresh_start.end(), DomainStartList);
         std::copy(fresh_end.begin(), fresh_end.end(), DomainEndList);
         std::copy(fresh_task.begin(), fresh_task.end(), DomainTask);
+        gpu_peano_walk_mark_domain_task_dirty();
         std::copy(fresh_load.begin(), fresh_load.end(), list_load);
         std::copy(fresh_loadgas.begin(), fresh_loadgas.end(), list_loadgas);
         std::copy(fresh_work.begin(), fresh_work.end(), list_work);
@@ -2154,8 +2242,8 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
     int prev_valid = 1;
     std::vector<int> per_task;
     std::vector<double> bound, roundoff, seg_tbl, prev_bytes, pref_bytes;
-    std::vector<int> prev_owner_vec, pref_owner, init_fresh_owner, cand1_owner, cand2_owner;
-    std::vector<int> cand1_map, cand2_map;
+    std::vector<int> prev_owner_vec, pref_owner, init_fresh_owner, cand1_owner, cand2_owner, cand3_owner;
+    std::vector<int> cand1_map, cand2_map, cand3_map;
     int alloc_ok = (g_local_leaf_counts_valid && g_local_leaf_counts && g_local_leaf_counts_n == NTopleaves) ? 1 : 0;
     if(alloc_ok)
     {
@@ -2241,7 +2329,7 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                     pref_owner[(size_t) s] = best_r;
                     pref_bytes[(size_t) s] = best_b;
                 }
-                if(domain_seed_owners_from_prefs(multipledomains, seg_tbl, n_quantities, pref_owner, pref_bytes, init_fresh_owner)
+                if(domain_seed_owners_from_prefs(multipledomains, seg_tbl, n_quantities, bound, roundoff, pref_owner, pref_bytes, init_fresh_owner)
                    && domain_targeted_keep_owners_solve(multipledomains, seg_tbl, n_quantities, bound, roundoff,
                                                         init_fresh_owner, pref_owner, pref_bytes, cand2_owner)
                    && domain_candidate_fits_memory(multipledomains, seg_tbl, n_quantities, cand2_owner))
@@ -2254,6 +2342,46 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                     }
                 }
                 std::vector<double>().swap(seg_tbl);
+            }
+
+            /* Candidate 3: exact rank-ID bijection of the fresh baseline maximizing byte overlap
+             * with prev_leaf_owner (0% change to load balance or memory caps, zero extra MPI).
+             * Built whenever Candidate 1 did not cleanly succeed with <=15% moved segments. */
+            if(run_cand2)
+            {
+                std::vector<std::vector<int>> task_segs((size_t) NTask);
+                for(int s = 0; s < n_segments; s++)
+                {
+                    const int ft = DomainTask[fresh_start[s]];
+                    if(ft >= 0 && ft < NTask) {task_segs[(size_t) ft].push_back(s);}
+                }
+                std::vector<double> r_acc((size_t) NTask, 0.0);
+                std::vector<int> touched;
+                touched.reserve(64);
+                std::vector<DomainRelabelEdge> edges;
+                edges.reserve((size_t) NTask * 4);
+                for(int ft = 0; ft < NTask; ft++)
+                {
+                    touched.clear();
+                    for(int s : task_segs[(size_t) ft])
+                    {
+                        for(int leaf = fresh_start[s]; leaf <= fresh_end[s]; leaf++)
+                        {
+                            const int pr = prev_leaf_owner[leaf];
+                            if(pr < 0 || pr >= NTask) {continue;}
+                            const double b = (double) domainCount[leaf] * p_bytes + (double) domainCountGas[leaf] * g_bytes;
+                            if(b <= 0.0) {continue;}
+                            if(r_acc[(size_t) pr] == 0.0) {touched.push_back(pr);}
+                            r_acc[(size_t) pr] += b;
+                        }
+                    }
+                    for(int pr : touched)
+                    {
+                        edges.push_back(DomainRelabelEdge{r_acc[(size_t) pr], ft, pr});
+                        r_acc[(size_t) pr] = 0.0;
+                    }
+                }
+                domain_build_relabel_candidate(multipledomains, fresh_start, fresh_end, edges, cand3_owner, cand3_map);
             }
         }
         catch(const std::bad_alloc &)
@@ -2268,20 +2396,23 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
 
     const int has1 = !cand1_map.empty() ? 1 : 0;
     const int has2 = !cand2_map.empty() ? 1 : 0;
-    if(!has1 && !has2) {return 0;}
+    const int has3 = !cand3_map.empty() ? 1 : 0;
+    if(!has1 && !has2 && !has3) {return 0;}
 
     /* Compare exact real export bytes across baseline + surviving candidate(s) in one collective. */
-    const int *maps[3] = {DomainTask, has1 ? cand1_map.data() : NULL, has2 ? cand2_map.data() : NULL};
-    unsigned long long gbytes[3] = {0ULL, 0ULL, 0ULL};
-    domain_measure_export_bytes_multi(3, maps, gbytes);
+    const int *maps[4] = {DomainTask, has1 ? cand1_map.data() : NULL, has2 ? cand2_map.data() : NULL, has3 ? cand3_map.data() : NULL};
+    unsigned long long gbytes[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+    domain_measure_export_bytes_multi(4, maps, gbytes);
 
     int winner = 0;
     unsigned long long best_bytes = gbytes[0];
     if(has1 && gbytes[1] < best_bytes) {winner = 1; best_bytes = gbytes[1];}
     if(has2 && gbytes[2] < best_bytes) {winner = 2; best_bytes = gbytes[2];}
+    if(has3 && gbytes[3] < best_bytes) {winner = 3; best_bytes = gbytes[3];}
 
     if(winner == 1) {return domain_install_verified_candidate(multipledomains, prev_start, prev_end, cand1_owner, 1);}
     if(winner == 2) {return domain_install_verified_candidate(multipledomains, fresh_start, fresh_end, cand2_owner, 0);}
+    if(winner == 3) {return domain_install_verified_candidate(multipledomains, fresh_start, fresh_end, cand3_owner, 0);}
     return 0;
 }
 
@@ -2339,7 +2470,7 @@ static int domain_full_keep_owners(int multipledomains, const int *fresh_start, 
     std::vector<DomainSegMaxLoc>().swap(loc_ml);
 
     std::vector<double> bound, roundoff, seg_fresh, pref_bytes;
-    std::vector<int> pref_owner, init_owner, cand_owner, cand_map;
+    std::vector<int> pref_owner, init_owner, cand_owner, cand_map, relabel_owner, relabel_map;
     int solve_ok = 1;
     try
     {
@@ -2360,7 +2491,7 @@ static int domain_full_keep_owners(int multipledomains, const int *fresh_start, 
         {
             domain_keep_owners_baseline_bounds(n_quantities, base_quantities, has_subcycle, bound, roundoff);
             domain_keep_owners_fill_seg_table(n_segments, fresh_start, fresh_end, n_quantities, base_quantities, has_subcycle, seg_fresh);
-            if(domain_seed_owners_from_prefs(multipledomains, seg_fresh, n_quantities, pref_owner, pref_bytes, init_owner)
+            if(domain_seed_owners_from_prefs(multipledomains, seg_fresh, n_quantities, bound, roundoff, pref_owner, pref_bytes, init_owner)
                && domain_targeted_keep_owners_solve(multipledomains, seg_fresh, n_quantities, bound, roundoff,
                                                     init_owner, pref_owner, pref_bytes, cand_owner)
                && domain_candidate_fits_memory(multipledomains, seg_fresh, n_quantities, cand_owner))
@@ -2373,6 +2504,40 @@ static int domain_full_keep_owners(int multipledomains, const int *fresh_start, 
                 }
             }
             std::vector<double>().swap(seg_fresh);
+
+            /* Fallback candidate: exact rank-ID bijection of the fresh baseline maximizing overlap
+             * with the resident segment owners gathered above (0% load-balance change, zero extra MPI). */
+            {
+                std::vector<std::vector<int>> task_segs((size_t) NTask);
+                for(int s = 0; s < n_segments; s++)
+                {
+                    const int ft = DomainTask[fresh_start[s]];
+                    if(ft >= 0 && ft < NTask) {task_segs[(size_t) ft].push_back(s);}
+                }
+                std::vector<double> r_acc((size_t) NTask, 0.0);
+                std::vector<int> touched;
+                touched.reserve(32);
+                std::vector<DomainRelabelEdge> edges;
+                edges.reserve((size_t) NTask * 4);
+                for(int ft = 0; ft < NTask; ft++)
+                {
+                    touched.clear();
+                    for(int s : task_segs[(size_t) ft])
+                    {
+                        const int pr = pref_owner[(size_t) s];
+                        const double b = pref_bytes[(size_t) s];
+                        if(pr < 0 || pr >= NTask || b <= 0.0) {continue;}
+                        if(r_acc[(size_t) pr] == 0.0) {touched.push_back(pr);}
+                        r_acc[(size_t) pr] += b;
+                    }
+                    for(int pr : touched)
+                    {
+                        edges.push_back(DomainRelabelEdge{r_acc[(size_t) pr], ft, pr});
+                        r_acc[(size_t) pr] = 0.0;
+                    }
+                }
+                domain_build_relabel_candidate(multipledomains, fresh_start, fresh_end, edges, relabel_owner, relabel_map);
+            }
         }
     }
     catch(const std::bad_alloc &)
@@ -2389,15 +2554,19 @@ static int domain_full_keep_owners(int multipledomains, const int *fresh_start, 
 
     int solve_all = 0;
     MPI_Allreduce(&solve_ok, &solve_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-    if(!solve_all || cand_map.empty()) {return 0;}
+    const int has_cand = !cand_map.empty() ? 1 : 0;
+    const int has_relabel = !relabel_map.empty() ? 1 : 0;
+    if(!solve_all || (!has_cand && !has_relabel)) {return 0;}
 
-    const int *maps[2] = {DomainTask, cand_map.data()};
-    unsigned long long gbytes[2] = {0ULL, 0ULL};
-    domain_measure_export_bytes_multi(2, maps, gbytes);
-    if(gbytes[1] < gbytes[0])
-    {
-        return domain_install_verified_candidate(multipledomains, fresh_start, fresh_end, cand_owner, 0);
-    }
+    const int *maps[3] = {DomainTask, has_cand ? cand_map.data() : NULL, has_relabel ? relabel_map.data() : NULL};
+    unsigned long long gbytes[3] = {0ULL, 0ULL, 0ULL};
+    domain_measure_export_bytes_multi(3, maps, gbytes);
+    int winner = 0;
+    unsigned long long best_bytes = gbytes[0];
+    if(has_cand && gbytes[1] < best_bytes) {winner = 1; best_bytes = gbytes[1];}
+    if(has_relabel && gbytes[2] < best_bytes) {winner = 2; best_bytes = gbytes[2];}
+    if(winner == 1) {return domain_install_verified_candidate(multipledomains, fresh_start, fresh_end, cand_owner, 0);}
+    if(winner == 2) {return domain_install_verified_candidate(multipledomains, fresh_start, fresh_end, relabel_owner, 0);}
     return 0;
 }
 
@@ -2497,6 +2666,7 @@ void domain_free_trick(int segments_per_rank_while_parked)
       save_TopNodes = TopNodes;
       save_DomainEndList = DomainEndList;
       save_DomainStartList = DomainStartList;
+      gpu_peano_walk_mark_all_dirty();
       domain_allocated_flag = 0;
       domain_layout_parked = 1;
       domain_parked_segments_per_rank = All.DomainSegmentsPerRank;
@@ -2514,6 +2684,7 @@ void domain_allocate_trick(void)
   TopNodes = save_TopNodes;
   DomainEndList = save_DomainEndList;
   DomainStartList = save_DomainStartList;
+  gpu_peano_walk_mark_all_dirty();
   /* The count goes back with the arrays it sized; restoring one without the other is what would
    * corrupt them.  Only a count that was really parked: domain_free_trick leaves the saved value
    * alone when it finds nothing allocated, and installing that would zero the live count. */
@@ -2955,8 +3126,12 @@ int domain_decompose(void)
 
     for(i = 0, totpartcount = 0; i < 6; i++) {totpartcount += Ntype[i];}
 
-    MPI_Allreduce(&gravcost, &totgravcost, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(&gascost, &totgascost, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    {
+        double loc_cg[2] = {gravcost, gascost}, glob_cg[2] = {0.0, 0.0};
+        MPI_Allreduce(loc_cg, glob_cg, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        totgravcost = glob_cg[0];
+        totgascost  = glob_cg[1];
+    }
 
 #if (DOMAIN_TIMEBINS == 1)
     domain_init_timebin_costs(); /* compute per-timebin normalization before tree building / cost accumulation */
@@ -4407,15 +4582,36 @@ void domain_assign_load_or_work_balanced(int mode, int multipledomains)
      is cached, with the three tasks holding the largest of them.  A swap that leaves the task holding the objective
      untouched cannot lower it, so it is rejected without being scored.  A swap may not take a task over its memory cap,
      nor further over it.  The search stops once no task carries any avoidable imbalance. */
-  if(mode == 1 && multipledomains * NTask > 1)
+  if(mode == 1 && multipledomains * NTask > 1 && NTask > 1)
   {
       int nswaps_accepted = 0;
       long long iterations_done = 0;
       const int n_segments = multipledomains * NTask;
-      const long long max_iterations = 200LL * n_segments; /* scale attempts with problem size */
+      /* Target swaps directly at top[0] (the task holding the objective): uniform sampling of
+         (s1, s2) over n_segments rejects (1 - 2/NTask) (~99.8% at NTask=1024) of attempts before
+         scoring, yielding ~400*multipledomains actual top[0] proposals out of 200*n_segments.
+         Direct top[0] sampling evaluates up to 800*multipledomains (2x more active proposals!)
+         in O(multipledomains) time with identical determinism across all ranks. */
+      const long long max_iterations = (800LL * multipledomains > 8192LL) ? (800LL * multipledomains) : 8192LL;
+      const long long max_stale      = (400LL * multipledomains > 4096LL) ? (400LL * multipledomains) : 4096LL;
       /* deterministic 64-bit generator, drawn from its high bits so every segment index is reachable however many there are */
       unsigned long long seed = 42ULL + (unsigned long long) NTask;
-      auto random_segment = [&]() -> int {seed = seed * 6364136223846793005ULL + 1442695040888963407ULL; return (int) ((seed >> 33) % (unsigned long long) n_segments);};
+      auto next_rand_u64 = [&]() -> unsigned long long {seed = seed * 6364136223846793005ULL + 1442695040888963407ULL; return (seed >> 33);};
+      auto random_segment = [&]() -> int {return (int) (next_rand_u64() % (unsigned long long) n_segments);};
+
+      /* Maintain per-task segment lists (compact O(n_segments) ints) for O(1) top[0] selection & swap update. */
+      std::vector<int> task_nseg(NTask, 0), task_off(NTask + 1, 0), task_segs(n_segments, 0), seg_pos(n_segments, 0);
+      for(int s = 0; s < n_segments; s++) {task_nseg[domainAssign[s].task]++;}
+      for(int t = 0; t < NTask; t++) {task_off[t + 1] = task_off[t] + task_nseg[t];}
+      {
+          std::vector<int> cur(task_off.begin(), task_off.begin() + NTask);
+          for(int s = 0; s < n_segments; s++) {
+              int t = domainAssign[s].task;
+              int p = cur[t]++ - task_off[t];
+              task_segs[task_off[t] + p] = s;
+              seg_pos[s] = p;
+          }
+      }
 
       /* the balanced quantities: work, particles, active-gas work, gas cells, per balanced timebin gravity and hydro, and s>0 subcycle work */
 #if (DOMAIN_TIMEBINS == 1)
@@ -4489,17 +4685,20 @@ void domain_assign_load_or_work_balanced(int mode, int multipledomains)
       rank_top();
       double current_imbalance = task_share[top[0]];
       const double stop_at = 1.0e-12;   /* no avoidable imbalance left, to round-off */
+      long long stale_iters = 0;
 
-      for(long long iter = 0; iter < max_iterations && current_imbalance > stop_at; iter++)
+      for(long long iter = 0; iter < max_iterations && current_imbalance > stop_at && stale_iters < max_stale; iter++)
       {
           iterations_done = iter + 1;
-          /* pick two random segments assigned to different tasks */
-          int s1 = random_segment();
+          stale_iters++;
+          /* pick s1 directly from top[0]'s segments, and s2 uniformly from all other segments */
+          int t1 = top[0];
+          int n1 = (t1 >= 0) ? task_nseg[t1] : 0;
+          if(n1 <= 0) {break;}
+          int s1 = task_segs[task_off[t1] + (int) (next_rand_u64() % (unsigned long long) n1)];
           int s2 = random_segment();
-          if(s1 == s2) continue;
-          int t1 = domainAssign[s1].task, t2 = domainAssign[s2].task;
+          int t2 = domainAssign[s2].task;
           if(t1 == t2) continue;
-          if(t1 != top[0] && t2 != top[0]) continue;   /* the task holding the objective keeps it */
 
           double load1 = tasklist[t1].load + (domainAssign[s2].load - domainAssign[s1].load), gas1 = tasklist[t1].load_gas + (domainAssign[s2].load_gas - domainAssign[s1].load_gas);
           double load2 = tasklist[t2].load + (domainAssign[s1].load - domainAssign[s2].load), gas2 = tasklist[t2].load_gas + (domainAssign[s1].load_gas - domainAssign[s2].load_gas);
@@ -4532,6 +4731,9 @@ void domain_assign_load_or_work_balanced(int mode, int multipledomains)
               tasklist[t1].work_subcycle += domainAssign[s2].work_subcycle - domainAssign[s1].work_subcycle;
               tasklist[t2].work_subcycle += domainAssign[s1].work_subcycle - domainAssign[s2].work_subcycle;
 #endif
+              int p1 = seg_pos[s1], p2 = seg_pos[s2];
+              task_segs[task_off[t1] + p1] = s2; seg_pos[s2] = p1;
+              task_segs[task_off[t2] + p2] = s1; seg_pos[s1] = p2;
               domainAssign[s1].task = t2;
               domainAssign[s2].task = t1;
               score_rank.erase(std::make_pair(task_share[t1], t1)); score_rank.erase(std::make_pair(task_share[t2], t2));
@@ -4541,6 +4743,7 @@ void domain_assign_load_or_work_balanced(int mode, int multipledomains)
               rank_top();
               current_imbalance = task_share[top[0]];
               nswaps_accepted++;
+              stale_iters = 0;
           }
       }
       /* the objective is a transformed quantity, so report the largest raw share beside it, with that quantity's floor */
@@ -4561,6 +4764,7 @@ void domain_assign_load_or_work_balanced(int mode, int multipledomains)
 
       for(i = DomainStartList[n]; i <= DomainEndList[n]; i++) {DomainTask[i] = domainAssign[n].task;}
     }
+  gpu_peano_walk_mark_domain_task_dirty();
 
   myfree(tasklist);
 
@@ -5575,22 +5779,22 @@ void domain_sumCost(void)
   #define DOMAIN_SUMCOST_SUBCYCLE_PART(n, no, wk, wsub, add_to_wk)
 #endif
 #if defined(DOMAIN_TIMEBINS) && (DOMAIN_TIMEBINS == 1)
-  #define DOMAIN_SUMCOST_PARTICLE_BODY(n, no, wk, wkg, cnt, cntg) \
+  #define DOMAIN_SUMCOST_PARTICLE_BODY(n, no, stride, wk, wkg, cnt, cntg) \
     { const double grav_work_ = domain_gravity_work(n), stellar_work_ = domain_stellar_work(n); \
       const int grav_bin_ = domain_work_bin(P[n].MinGravWorkBin, P[n].TimeBin); \
       const int lg_ = domain_timebin_last_k_lookup(last_k_for_bin, grav_bin_, ntb); \
-      if(lg_ >= 0 && grav_work_ > 0.0) {my_binGravCost[(size_t) lg_ * (size_t) NTopleaves + (size_t) no] += (float) grav_work_;} \
+      if(lg_ >= 0 && grav_work_ > 0.0) {my_binGravCost[(size_t) lg_ * (size_t) (stride) + (size_t) (no)] += (float) grav_work_;} \
       if(stellar_work_ > 0.0) { \
           const int ls_ = domain_timebin_last_k_lookup(last_k_for_bin, domain_stellar_work_bin(n), ntb); \
-          if(ls_ >= 0) {my_binGravCost[(size_t) ls_ * (size_t) NTopleaves + (size_t) no] += (float) stellar_work_;} } \
+          if(ls_ >= 0) {my_binGravCost[(size_t) ls_ * (size_t) (stride) + (size_t) (no)] += (float) stellar_work_;} } \
       if(P[n].Type == 0) { \
           const int lh_ = domain_timebin_last_k_lookup(last_k_for_bin, domain_work_bin(CellP[n].MinHydroWorkBin, P[n].TimeBin), ntb); \
-          if(lh_ >= 0) {my_binHydroCost[(size_t) lh_ * (size_t) NTopleaves + (size_t) no] += (float) domain_hydro_bin_work(n);} \
+          if(lh_ >= 0) {my_binHydroCost[(size_t) lh_ * (size_t) (stride) + (size_t) (no)] += (float) domain_hydro_bin_work(n);} \
           wkg[no] += particle_hydro_cost[n]; cntg[no] += 1; } \
       DOMAIN_SUMCOST_SUBCYCLE_PART(n, no, wk, my_workSubcycle, 0) \
       cnt[no] += 1; }
 #else
-  #define DOMAIN_SUMCOST_PARTICLE_BODY(n, no, wk, wkg, cnt, cntg) \
+  #define DOMAIN_SUMCOST_PARTICLE_BODY(n, no, stride, wk, wkg, cnt, cntg) \
     { wk[no] += particle_total_cost[n]; \
       DOMAIN_SUMCOST_SUBCYCLE_PART(n, no, wk, my_workSubcycle, 0) \
       cnt[no] += 1; \
@@ -5600,149 +5804,218 @@ void domain_sumCost(void)
   int parallel_ran = 0;
 #ifdef _OPENMP
   const int nth = omp_get_max_threads();
-  if(nth > 1 && NTopleaves > 0 && gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, NumPart))
+  if(nth > 1 && NTopleaves > 0 && pleaf_out != NULL && gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, NumPart))
   {
+    /* Compact touched-leaf per-thread histograms: each rank's particles only touch ~NTopleaves/NTask
+     * leaves (e.g. ~600 out of 587,000 at 1,024 ranks). Histogramming into dense [0..k_touched)
+     * shrinks per-thread buffers from ~674 MB (transient malloc/memset/free thrash) to <1 MB
+     * (L2-resident, always retained), then scatters into the exact dense MPI_Allreduce arrays in
+     * deterministic ascending thread order. */
+    std::vector<unsigned char> leaf_touched;
+    std::vector<int> leaf_to_dense;
+    std::vector<int> dense_to_leaf;
+    bool compact_ok = true;
+    try {
+      leaf_touched.assign((size_t) NTopleaves, 0);
+      leaf_to_dense.resize((size_t) NTopleaves);
+    } catch(const std::bad_alloc &) {
+      compact_ok = false;
+    }
+    if(compact_ok)
+    {
+      #pragma omp parallel for schedule(static) num_threads(nth)
+      for(int p = 0; p < NumPart; p++)
+      {
+#ifdef SUBFIND
+        if(GrNr >= 0 && P[p].GrNr != GrNr) {pleaf_out[p] = -1; continue;}
+#endif
+        const int leaf = domain_toptree_leaf(Key[p], topNodes);
+        pleaf_out[p] = leaf;
+        if(leaf >= 0 && leaf < NTopleaves) {__atomic_store_n(&leaf_touched[(size_t) leaf], (unsigned char) 1, __ATOMIC_RELAXED);}
+      }
+      int k_touched = 0;
+      for(int l = 0; l < NTopleaves; l++) {if(leaf_touched[(size_t) l]) {k_touched++;}}
+      try {
+        dense_to_leaf.resize((size_t) k_touched);
+      } catch(const std::bad_alloc &) {
+        compact_ok = false;
+      }
+      if(compact_ok)
+      {
+        int d_idx = 0;
+        for(int l = 0; l < NTopleaves; l++)
+        {
+          if(leaf_touched[(size_t) l])
+          {
+            leaf_to_dense[(size_t) l] = d_idx;
+            dense_to_leaf[(size_t) d_idx] = l;
+            d_idx++;
+          }
+          else
+          {
+            leaf_to_dense[(size_t) l] = -1;
+          }
+        }
+        const size_t k_stride = (size_t) (k_touched > 0 ? k_touched : 1);
 #if (DOMAIN_TIMEBINS == 1)
-    const size_t bin_elems = (size_t) ntb * (size_t) NTopleaves;
-    size_t flt_per_thr = 2 * (size_t) NTopleaves + 2 * bin_elems;
+        const size_t bin_elems_k = (size_t) ntb * k_stride;
+        size_t flt_per_thr = 2 * k_stride + 2 * bin_elems_k;
 #else
-    size_t flt_per_thr = 2 * (size_t) NTopleaves;
+        size_t flt_per_thr = 2 * k_stride;
 #endif
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-    const size_t sub_off = flt_per_thr;
-    flt_per_thr += (size_t) NTopleaves;
+        const size_t sub_off = flt_per_thr;
+        flt_per_thr += k_stride;
 #endif
-    const size_t int_per_thr = 2 * (size_t) NTopleaves;
-    const size_t want_flt = (size_t) nth * flt_per_thr;
-    const size_t want_int = (size_t) nth * int_per_thr;
-    const size_t want_bytes = want_flt * sizeof(float) + want_int * sizeof(int);
+        const size_t int_per_thr = 2 * k_stride;
+        const size_t want_flt = (size_t) nth * flt_per_thr;
+        const size_t want_int = (size_t) nth * int_per_thr;
+        const size_t want_bytes = want_flt * sizeof(float) + want_int * sizeof(int);
 
-    float *flt_buf = NULL;
-    int   *int_buf = NULL;
-    int    transient = 0;
-    if(want_flt <= g_sumcost_flt_cap && want_int <= g_sumcost_int_cap && g_sumcost_flt && g_sumcost_int)
-    {
-      flt_buf = g_sumcost_flt;
-      int_buf = g_sumcost_int;
-    }
-    else
-    {
-      /* Release any undersized cached per-thread buffers (without touching g_bin_cost_buf/pleaf_out). */
-      free(g_sumcost_flt); g_sumcost_flt = NULL; g_sumcost_flt_cap = 0;
-      free(g_sumcost_int); g_sumcost_int = NULL; g_sumcost_int_cap = 0;
-      if(want_bytes <= GIZMO_SUMCOST_RETAIN_CAP_BYTES)
-      {
-        flt_buf = (float *) malloc(want_flt * sizeof(float));
-        int_buf = (int *)   malloc(want_int * sizeof(int));
-        if(flt_buf && int_buf)
+        float *flt_buf = NULL;
+        int   *int_buf = NULL;
+        int    transient = 0;
+        if(want_flt <= g_sumcost_flt_cap && want_int <= g_sumcost_int_cap && g_sumcost_flt && g_sumcost_int)
         {
-          g_sumcost_flt = flt_buf; g_sumcost_flt_cap = want_flt;
-          g_sumcost_int = int_buf; g_sumcost_int_cap = want_int;
+          flt_buf = g_sumcost_flt;
+          int_buf = g_sumcost_int;
         }
         else
         {
-          free(flt_buf); free(int_buf);
-          flt_buf = NULL; int_buf = NULL;
+          free(g_sumcost_flt); g_sumcost_flt = NULL; g_sumcost_flt_cap = 0;
+          free(g_sumcost_int); g_sumcost_int = NULL; g_sumcost_int_cap = 0;
+          if(want_bytes <= GIZMO_SUMCOST_RETAIN_CAP_BYTES)
+          {
+            flt_buf = (float *) malloc(want_flt * sizeof(float));
+            int_buf = (int *)   malloc(want_int * sizeof(int));
+            if(flt_buf && int_buf)
+            {
+              g_sumcost_flt = flt_buf; g_sumcost_flt_cap = want_flt;
+              g_sumcost_int = int_buf; g_sumcost_int_cap = want_int;
+            }
+            else
+            {
+              free(flt_buf); free(int_buf);
+              flt_buf = NULL; int_buf = NULL;
+            }
+          }
+          else
+          {
+            flt_buf = (float *) malloc(want_flt * sizeof(float));
+            int_buf = (int *)   malloc(want_int * sizeof(int));
+            if(flt_buf && int_buf) {transient = 1;}
+            else {free(flt_buf); free(int_buf); flt_buf = NULL; int_buf = NULL;}
+          }
         }
-      }
-      else
-      {
-        flt_buf = (float *) malloc(want_flt * sizeof(float));
-        int_buf = (int *)   malloc(want_int * sizeof(int));
-        if(flt_buf && int_buf) {transient = 1;}
-        else {free(flt_buf); free(int_buf); flt_buf = NULL; int_buf = NULL;}
-      }
-    }
 
-    if(flt_buf && int_buf)
-    {
-      #pragma omp parallel num_threads(nth)
-      {
-        const int n_actual = omp_get_num_threads();
-        const int tid = omp_get_thread_num();
-        float *my_flt = flt_buf + (size_t) tid * flt_per_thr;
-        int   *my_int = int_buf + (size_t) tid * int_per_thr;
-        memset(my_flt, 0, flt_per_thr * sizeof(float));
-        memset(my_int, 0, int_per_thr * sizeof(int));
-
-        float *my_domainWork    = my_flt;
-        float *my_domainWorkGas = my_flt + NTopleaves;
-        int   *my_domainCount    = my_int;
-        int   *my_domainCountGas = my_int + NTopleaves;
+        if(flt_buf && int_buf)
+        {
+          #pragma omp parallel num_threads(nth)
+          {
+            const int n_actual = omp_get_num_threads();
+            const int tid = omp_get_thread_num();
+            /* Parallel zero of dense rank output arrays + tiny L2-resident thread histograms. */
+            #pragma omp for schedule(static) nowait
+            for(int k_ = 0; k_ < NTopleaves; k_++)
+            {
+              local_domainWork[k_]     = 0.0f;
+              local_domainWorkGas[k_]  = 0.0f;
+              local_domainCount[k_]    = 0;
+              local_domainCountGas[k_] = 0;
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+              domainWorkSubcycle[k_]   = 0.0f;
+#endif
+            }
 #if (DOMAIN_TIMEBINS == 1)
-        float *my_binGravCost  = my_flt + 2 * (size_t) NTopleaves;
-        float *my_binHydroCost = my_binGravCost + bin_elems;
+            const size_t full_bin_elems = (size_t) ntb * (size_t) NTopleaves;
+            #pragma omp for schedule(static) nowait
+            for(size_t k_ = 0; k_ < full_bin_elems; k_++)
+            {
+              domainBinGravCost[k_]  = 0.0f;
+              domainBinHydroCost[k_] = 0.0f;
+            }
+#endif
+            float *my_flt = flt_buf + (size_t) tid * flt_per_thr;
+            int   *my_int = int_buf + (size_t) tid * int_per_thr;
+            memset(my_flt, 0, flt_per_thr * sizeof(float));
+            memset(my_int, 0, int_per_thr * sizeof(int));
+
+            float *my_domainWork    = my_flt;
+            float *my_domainWorkGas = my_flt + k_stride;
+            int   *my_domainCount    = my_int;
+            int   *my_domainCountGas = my_int + k_stride;
+#if (DOMAIN_TIMEBINS == 1)
+            float *my_binGravCost  = my_flt + 2 * k_stride;
+            float *my_binHydroCost = my_binGravCost + bin_elems_k;
 #endif
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-        float *my_workSubcycle = my_flt + sub_off;
+            float *my_workSubcycle = my_flt + sub_off;
 #endif
 
-        #pragma omp for schedule(static)
-        for(int p = 0; p < NumPart; p++)
-        {
-#ifdef SUBFIND
-          if(GrNr >= 0 && P[p].GrNr != GrNr) {if(pleaf_out) {pleaf_out[p] = -1;} continue;}
-#endif
-          int leaf = domain_toptree_leaf(Key[p], topNodes);
-          if(pleaf_out) {pleaf_out[p] = leaf;}
-          DOMAIN_SUMCOST_PARTICLE_BODY(p, leaf, my_domainWork, my_domainWorkGas, my_domainCount, my_domainCountGas)
-        }
+            #pragma omp for schedule(static)
+            for(int p = 0; p < NumPart; p++)
+            {
+              const int leaf = pleaf_out[p];
+              if(leaf < 0 || leaf >= NTopleaves) {continue;}
+              const int d = leaf_to_dense[(size_t) leaf];
+              if(d < 0) {continue;}
+              DOMAIN_SUMCOST_PARTICLE_BODY(p, d, k_stride, my_domainWork, my_domainWorkGas, my_domainCount, my_domainCountGas)
+            }
 
-        /* Parallel striped reduction in exact ascending thread order (0..n_actual-1) so float
-           sums remain bit-for-bit deterministic for a given thread count without serializing
-           threads behind per-thread barriers. */
-        #pragma omp for schedule(static)
-        for(int k_ = 0; k_ < NTopleaves; k_++)
-        {
-          float sw = 0, swg = 0;
-          int   sc = 0, scg = 0;
-          for(int t_ = 0; t_ < n_actual; t_++)
-          {
-            const float *tf = flt_buf + (size_t) t_ * flt_per_thr;
-            const int   *ti = int_buf + (size_t) t_ * int_per_thr;
-            sw  += tf[k_];
-            swg += tf[NTopleaves + k_];
-            sc  += ti[k_];
-            scg += ti[NTopleaves + k_];
-          }
-          local_domainWork[k_]    = sw;
-          local_domainWorkGas[k_] = swg;
-          local_domainCount[k_]    = sc;
-          local_domainCountGas[k_] = scg;
-        }
-#if (DOMAIN_TIMEBINS == 1)
-        const size_t b_off_g = 2 * (size_t) NTopleaves;
-        const size_t b_off_h = b_off_g + bin_elems;
-        #pragma omp for schedule(static)
-        for(size_t k_ = 0; k_ < bin_elems; k_++)
-        {
-          float sg = 0, sh = 0;
-          for(int t_ = 0; t_ < n_actual; t_++)
-          {
-            const float *tf = flt_buf + (size_t) t_ * flt_per_thr;
-            sg += tf[b_off_g + k_];
-            sh += tf[b_off_h + k_];
-          }
-          domainBinGravCost[k_]  = sg;
-          domainBinHydroCost[k_] = sh;
-        }
-#endif
+            /* Implicit barrier above guarantees BOTH dense zeroing and per-thread histograms finished.
+             * Reduce ONLY the k_touched entries in exact ascending thread order (0..n_actual-1). */
+            #pragma omp for schedule(static)
+            for(int d = 0; d < k_touched; d++)
+            {
+              const int leaf = dense_to_leaf[(size_t) d];
+              float sw = 0.0f, swg = 0.0f;
+              int   sc = 0, scg = 0;
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-        #pragma omp for schedule(static)
-        for(int k_ = 0; k_ < NTopleaves; k_++)
-        {
-          float ssub = 0;
-          for(int t_ = 0; t_ < n_actual; t_++)
-          {
-            const float *tf = flt_buf + (size_t) t_ * flt_per_thr;
-            ssub += tf[sub_off + (size_t) k_];
-          }
-          domainWorkSubcycle[k_] = ssub;
-        }
+              float ssub = 0.0f;
 #endif
+              for(int t_ = 0; t_ < n_actual; t_++)
+              {
+                const float *tf = flt_buf + (size_t) t_ * flt_per_thr;
+                const int   *ti = int_buf + (size_t) t_ * int_per_thr;
+                sw  += tf[d];
+                swg += tf[k_stride + (size_t) d];
+                sc  += ti[d];
+                scg += ti[k_stride + (size_t) d];
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+                ssub += tf[sub_off + (size_t) d];
+#endif
+              }
+              local_domainWork[leaf]     = sw;
+              local_domainWorkGas[leaf]  = swg;
+              local_domainCount[leaf]    = sc;
+              local_domainCountGas[leaf] = scg;
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+              domainWorkSubcycle[leaf]   = ssub;
+#endif
+#if (DOMAIN_TIMEBINS == 1)
+              const size_t b_off_g = 2 * k_stride;
+              const size_t b_off_h = b_off_g + bin_elems_k;
+              for(int b_ = 0; b_ < ntb; b_++)
+              {
+                const size_t kd = (size_t) b_ * k_stride + (size_t) d;
+                float sg = 0.0f, sh = 0.0f;
+                for(int t_ = 0; t_ < n_actual; t_++)
+                {
+                  const float *tf = flt_buf + (size_t) t_ * flt_per_thr;
+                  sg += tf[b_off_g + kd];
+                  sh += tf[b_off_h + kd];
+                }
+                const size_t kl = (size_t) b_ * (size_t) NTopleaves + (size_t) leaf;
+                domainBinGravCost[kl]  = sg;
+                domainBinHydroCost[kl] = sh;
+              }
+#endif
+            }
+          }
+          if(transient) {free(flt_buf); free(int_buf);}
+          parallel_ran = 1;
+        }
       }
-      if(transient) {free(flt_buf); free(int_buf);}
-      parallel_ran = 1;
     }
   }
 #endif
@@ -5775,7 +6048,7 @@ void domain_sumCost(void)
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
       float *my_workSubcycle = domainWorkSubcycle;
 #endif
-      DOMAIN_SUMCOST_PARTICLE_BODY(n, leaf, local_domainWork, local_domainWorkGas, local_domainCount, local_domainCountGas)
+      DOMAIN_SUMCOST_PARTICLE_BODY(n, leaf, NTopleaves, local_domainWork, local_domainWorkGas, local_domainCount, local_domainCountGas)
     }
   }
   if(pleaf_out) {g_domain_particle_leaf_n = NumPart; g_domain_particle_leaf_valid = 1;}

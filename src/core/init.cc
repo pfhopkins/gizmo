@@ -288,6 +288,14 @@ void init(void)
            here on every startup path, since All.Time equals All.TimeBegin until the first step, but
            writing it this way keeps the seed correct if that ever stops holding. Each timestep
            assignment re-freezes the value thereafter. */
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+        P[i].StellarDilationCandidate = 1;
+        P[i].StellarDilationRadius = (P[i].Type == 4) ? (MyFloat)(4.0 * ForceSoftening_KernelRadius(i)) : 0;
+        P[i].StellarDilationCharAccel = 0;
+        P[i].StellarDilationBoundWeight = 0;
+        P[i].vel_of_nearest_special = P[i].Vel;
+        P[i].acc_of_nearest_special = {};
+#endif
         P[i].TimestepDilationFactor = return_timestep_dilation_factor(i, P);
 #endif
         if(header.flag_ic_info != FLAG_SECOND_ORDER_ICS) {P[i].OldAcc = 0;}	/* Do not zero in 2lpt case as masses are stored here */

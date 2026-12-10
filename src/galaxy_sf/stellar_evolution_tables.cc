@@ -71,7 +71,8 @@ static int stbl_read(hid_t file, const char *name, hid_t memtype, void *buf, siz
 {
     hid_t ds = H5Dopen(file, name); /* 1.6 API (H5_USE_16_API) */
     if(ds < 0) {printf("ERROR: stellar evolution table: no dataset '%s'\n", name); return 1;}
-    hid_t sp = H5Dget_space(ds); hssize_t npts = H5Sget_simple_extent_npoints(sp); H5Sclose(sp);
+    hid_t sp = H5Dget_space(ds); hssize_t npts = (sp >= 0) ? H5Sget_simple_extent_npoints(sp) : -1;
+    if(sp >= 0) {H5Sclose(sp);}
     int err = (npts < 0 || (size_t)npts != n);
     if(err) {printf("ERROR: stellar evolution table: dataset '%s' has %lld elements, expected %zu (grid does not match STBL_*)\n", name, (long long)npts, n);}
     else if(H5Dread(ds, memtype, H5S_ALL, H5S_ALL, H5P_DEFAULT, buf) < 0) {printf("ERROR: stellar evolution table: reading '%s' failed\n", name); err = 1;}
@@ -162,12 +163,27 @@ void stellar_evolution_tables_load(void)
     MPI_Info_create(&stbl_info);
     MPI_Info_set(stbl_info, "alloc_shared_noncontig", "false");
     MPI_Info_set(stbl_info, "mpi_assert_memory_alloc_kinds", "system");
-    MPI_Win_allocate_shared(segsize, sizeof(float), stbl_info, GizmoNodeComm, &seg, &stbl_win);
+    /* a failed allocation is returned (the communicator's handler applies to it) and stops the run in a controlled way on every rank */
+    MPI_Errhandler old_handler; MPI_Comm_get_errhandler(GizmoNodeComm, &old_handler); MPI_Comm_set_errhandler(GizmoNodeComm, MPI_ERRORS_RETURN);
+    int win_bad = (MPI_Win_allocate_shared(segsize, sizeof(float), stbl_info, GizmoNodeComm, &seg, &stbl_win) != MPI_SUCCESS), node_bad = 0, any_bad = 0;
+    MPI_Comm_set_errhandler(GizmoNodeComm, old_handler); MPI_Errhandler_free(&old_handler);
     MPI_Info_free(&stbl_info);
-    MPI_Win_set_errhandler(stbl_win, MPI_ERRORS_ARE_FATAL); /* a window error stops the run at once */
+    if(win_bad) {stbl_win = MPI_WIN_NULL;}
+    MPI_Allreduce(&win_bad, &node_bad, 1, MPI_INT, MPI_MAX, GizmoNodeComm);
+    if(!node_bad) {
+        MPI_Aint sz = 0; int du = 0; MPI_Win_set_errhandler(stbl_win, MPI_ERRORS_RETURN);
+        if(MPI_Win_shared_query(stbl_win, 0, &sz, &du, &seg) != MPI_SUCCESS || !seg || sz < (MPI_Aint)(nfloat * sizeof(float))) {win_bad = 1;}
+        MPI_Win_set_errhandler(stbl_win, MPI_ERRORS_ARE_FATAL); /* from here on a window error stops the run at once */
+    }
+    MPI_Allreduce(&win_bad, &any_bad, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if(any_bad) {
+        if(win_bad) {printf("Stellar evolution tables: rank %d has no node-shared window (%.0f MB per node)\n", ThisTask, nfloat * sizeof(float) / 1e6); fflush(stdout);}
+        if(node_bad) {stbl_win = MPI_WIN_NULL;} /* freeing is collective: not possible if a rank of the node has no window */
+        gizmo_request_controlled_stop(7804, "stellar evolution tables: the node-shared window could not be allocated", __FILE__, __LINE__, __FUNCTION__);
+        return; /* a complete window is freed by stellar_evolution_tables_free */
+    }
     gizmo_mem_account_add(GIZMO_MEM_SINGLE_STARS, (long long) segsize + (long long) sizeof(StellarTbl)); /* the segment on its node's lead rank; the plain tables on every rank */
     stbl_ledger_bytes += (long long) segsize + (long long) sizeof(StellarTbl);
-    { MPI_Aint sz; int du; MPI_Win_shared_query(stbl_win, 0, &sz, &du, &seg); }
     for(int k = 0; k < N3; k++) {*f3[k] = seg + k * n3d;}
     StellarTbl.surface_abundances = seg + N3 * n3d;
     StellarTbl.elem_ej_wind_cumulative = seg + N3 * n3d + n4d;

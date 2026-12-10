@@ -871,7 +871,7 @@ void star_formation_parent_routine(void)
             /* convert to solar masses per yr */
             rate_in_msunperyear = rate * UNIT_MASS_IN_SOLAR / UNIT_TIME_IN_YR;
             fprintf(FdSfr, "%.16g %g %g %g %g\n", All.Time, total_sm, totsfrrate, rate_in_msunperyear, total_sum_mass_stars);
-            fflush(FdSfr); // can flush it, because only occuring on domain-level steps anyways
+            if(All.HighestActiveTimeBin == All.HighestOccupiedTimeBin) {fflush(FdSfr);} /* avoid Lustre fflush on every tiny sub-step */
         } // thistask==0
     }
     cpu_charge(CPU_COOLINGSFR, measure_time());

@@ -274,15 +274,15 @@ KOKKOS_INLINE_FUNCTION double stbl_cum_wind_star(const float *cum, int stride, c
     return c0 * (1 - fa) + cum[(size_t)(ia + 1) * stride] * fa;
 }
 
-/* Wind speed of a grid star at log10(age) (v holds it at the N grid ages, stride values apart): between the last grid age before
-   death and death the speed of that last grid age */
-KOKKOS_INLINE_FUNCTION double stbl_v_wind_star(const float *v, int stride, const double *log_age, int N, double lifetime_yr, double log_age_q)
+/* Value of a grid star at log10(age) (v holds it at the N grid ages, stride values apart), the age clamped at the star's lifetime;
+   from the last grid age before death on it is the value of that last grid age: the entries after death are zero, never mixed in */
+KOKKOS_INLINE_FUNCTION double stbl_alive_star(const float *v, int stride, const double *log_age, int N, double lifetime_yr, double log_age_q)
 {
     double llt = (lifetime_yr > 0) ? log10(lifetime_yr) : log_age[N - 1];
+    double la = (log_age_q > llt) ? llt : log_age_q;
     int ia; double fa;
-    stbl_idx_bsearch(log_age, N, log_age_q, &ia, &fa);
-    if(log_age[ia + 1] > llt && llt > log_age[ia] && log_age_q <= llt)
-        return v[(size_t)ia * stride];
+    stbl_idx_bsearch(log_age, N, la, &ia, &fa);
+    if(log_age[ia + 1] > llt) {return v[(size_t)ia * stride];}
     return v[(size_t)ia * stride] * (1 - fa) + v[(size_t)(ia + 1) * stride] * fa;
 }
 
@@ -293,13 +293,12 @@ KOKKOS_INLINE_FUNCTION double stbl_v_wind(const StellarTablesView &T, double log
     int iz, im; double fz, fm; stbl_idx_ZM(T, logM, logZ, &iz, &fz, &im, &fm);
     double c[2][2];
     for(int a = 0; a < 2; a++) for(int b = 0; b < 2; b++) {
-        c[a][b] = stbl_v_wind_star(&T.v_wind[STBL_IDX3(iz + a, im + b, 0)], 1, T.log_age, STBL_NAGE, T.lifetime_yr[STBL_IDX2(iz + a, im + b)], log_age);
+        c[a][b] = stbl_alive_star(&T.v_wind[STBL_IDX3(iz + a, im + b, 0)], 1, T.log_age, STBL_NAGE, T.lifetime_yr[STBL_IDX2(iz + a, im + b)], log_age);
     }
     return (c[0][0]*(1-fm) + c[0][1]*fm)*(1-fz) + (c[1][0]*(1-fm) + c[1][1]*fm)*fz;
 }
 
-/* Surface abundance (mass fraction) of element `elem`: per-corner age clamp at the corner's lifetime (each corner dies at its own
-   age: no mixing of live values with post-death ones), then bilinear */
+/* Surface abundance (mass fraction) of element `elem`: bilinear over the four grid stars, each read at the star's age */
 KOKKOS_INLINE_FUNCTION double stbl_surface_abundance(const StellarTablesView &T, double logM, double logZ, double log_age, int elem)
 {
     if(!T.surface_abundances || elem < 0 || elem >= STBL_NELEM) return 0;
@@ -308,13 +307,8 @@ KOKKOS_INLINE_FUNCTION double stbl_surface_abundance(const StellarTablesView &T,
     const int iz_c[4] = {iz, iz, iz+1, iz+1};
     const int im_c[4] = {im, im+1, im, im+1};
     for(int c = 0; c < 4; c++) {
-        double lt = T.lifetime_yr[STBL_IDX2(iz_c[c], im_c[c])];
-        double log_age_c = (lt > 0 && log_age > log10(lt)) ? log10(lt) : log_age;
-        int ia_c; double fa_c;
-        stbl_idx_bsearch(T.log_age, STBL_NAGE, log_age_c, &ia_c, &fa_c);
-        double v0 = T.surface_abundances[STBL_IDX4(iz_c[c], im_c[c], ia_c,   elem)];
-        double v1 = T.surface_abundances[STBL_IDX4(iz_c[c], im_c[c], ia_c+1, elem)];
-        corners[c] = v0*(1-fa_c) + v1*fa_c;
+        corners[c] = stbl_alive_star(&T.surface_abundances[STBL_IDX4(iz_c[c], im_c[c], 0, elem)], STBL_NELEM, T.log_age, STBL_NAGE,
+                                     T.lifetime_yr[STBL_IDX2(iz_c[c], im_c[c])], log_age);
     }
     return (corners[0]*(1-fm) + corners[1]*fm)*(1-fz) + (corners[2]*(1-fm) + corners[3]*fm)*fz;
 }

@@ -88,17 +88,13 @@ int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_out);
 int gpu_topology_bfs_level_bounds(const int **bounds_out);
 void gpu_topology_invalidate_bfs_levels(void);
 
-/* Helper: copy GPU-built topology (suns_backup, center, len)
- * back into the AoS Nodes_base[] array for the SoA index range
- * [first_soa_idx, last_soa_idx).  Required while force_update_node_recursive
- * still walks AoS u.suns to set sibling/father for the whole tree; retiring
- * force_update_node_recursive on the GPU compile path will eliminate this
- * writeback.
- *
- * Runs as an OMP host loop -- Nodes_base is host malloc, not SharedSpace.
- * The SoA fields live in SharedSpace UVM so reads incur first-touch page
- * faults but no explicit copy.  Cost is bounded by the number of GPU-built
- * inside-topleaf internal nodes and is one-time per tree-build.
+/* Device kernel: copy GPU-built geometry (center, len) from SoA back into
+ * the SharedSpace AoS Nodes_base[] array for [first_soa_idx, last_soa_idx).
+ * Called on [topnode_end, numnodes) after gpu_topology_emit_bfs() so that
+ * gpu_moment_refresh (whose mr_writeback_node_ reads Nodes_base[k].len) sees
+ * valid geometry for BFS-emitted internal nodes; u.suns is omitted because
+ * gpu_nextnode_thread consumes SoA suns_backup directly and
+ * gpu_topology_writeback_d_to_aos overwrites AoS u.d afterwards.
  *
  * Returns 0 on success. */
 int gpu_topology_writeback_to_aos(int first_soa_idx, int last_soa_idx);

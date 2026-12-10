@@ -198,7 +198,7 @@ int subfind_loctree_treebuild(int npart, struct unbind_data *mp)
 void subfind_loctree_update_node_recursive(int no, int sib, int father)
 {
     int j, jj, p, pp = 0, nextsib, suns[8];
-    double mass, s[3];
+    double mass, maxsoft, s[3];
     
     if(no >= All.TreeNodeIndexBase)
     {
@@ -210,6 +210,7 @@ void subfind_loctree_update_node_recursive(int no, int sib, int father)
         
         last = no;
         mass = 0;
+        maxsoft = 0;
         s[0] = 0;
         s[1] = 0;
         s[2] = 0;
@@ -229,6 +230,7 @@ void subfind_loctree_update_node_recursive(int no, int sib, int father)
                 if(p >= All.TreeNodeIndexBase)    /* an internal node or pseudo particle */
                 {
                     mass += Nodes[p].u.d.mass;    /* we assume a fixed particle mass */
+                    if(Nodes[p].maxsoft > maxsoft) {maxsoft = Nodes[p].maxsoft;}
                     s[0] += Nodes[p].u.d.mass * Nodes[p].u.d.s[0];
                     s[1] += Nodes[p].u.d.mass * Nodes[p].u.d.s[1];
                     s[2] += Nodes[p].u.d.mass * Nodes[p].u.d.s[2];
@@ -236,6 +238,8 @@ void subfind_loctree_update_node_recursive(int no, int sib, int father)
                 else        /* a particle */
                 {
                     mass += P[p].Mass;
+                    double soft = ForceSoftening_KernelRadius(p);
+                    if(soft > maxsoft) {maxsoft = soft;}
                     s[0] += P[p].Mass * P[p].Pos[0];
                     s[1] += P[p].Mass * P[p].Pos[1];
                     s[2] += P[p].Mass * P[p].Pos[2];
@@ -260,6 +264,7 @@ void subfind_loctree_update_node_recursive(int no, int sib, int father)
         Nodes[no].u.d.s[1] = s[1];
         Nodes[no].u.d.s[2] = s[2];
         Nodes[no].u.d.mass = mass;
+        Nodes[no].maxsoft = maxsoft;
         
         Nodes[no].u.d.sibling = sib;
         Nodes[no].u.d.father = father;
@@ -506,10 +511,8 @@ int subfind_locngb_treefind_variable(Vec3<double>& searchcenter, double hguess)
 
 static int loctree_allocated_flag = 0;
 
-/*! Whether the local halo-finder tree is currently standing. It offsets the shared Nodes pointer
- *  by All.TreeNodeIndexBase (the gravity tree's node base) while borrowing the global Nodes/Nextnode/Father symbols, so that offset would
- *  be wrong the instant the particle capacity moved: the storage resize refuses to run inside
- *  this window and asks here. */
+/*! Whether the local halo-finder tree is currently standing. Its Nextnode and Father arrays
+ *  share the gravity tree's pointers and are sized for the current particle capacity. */
 int subfind_loctree_is_allocated(void) {return loctree_allocated_flag;}
 
 /* that function allocates memory used for storage of the tree
