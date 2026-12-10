@@ -37,7 +37,7 @@ void stellar_evolution_tables_init(void)
     double t0 = MPI_Wtime();
     int bad = 1;
     try {bad = stellar_tables_verify({All.StellarTablesFile, stellar_wind_tables_path()});}
-    catch(...) {printf("STELLAR TABLES: out of memory in the hash check\n");} /* rank 0 must reach the poll the other ranks wait at */
+    catch(...) {printf("STELLAR TABLES: the hash check failed (out of memory?)\n");} /* rank 0 must reach the poll the other ranks wait at */
     printf("STELLAR TABLES: hash check took %.2f s\n", MPI_Wtime() - t0); fflush(stdout);
     if(bad) {
         gizmo_request_controlled_stop(7801, "stellar evolution tables missing, unreadable or not as their install recorded them; install with scripts/get_stella_tables.sh", __FILE__, __LINE__, __FUNCTION__);
@@ -145,7 +145,7 @@ static void stellar_tables_device_build(void)
 
 void stellar_evolution_tables_free(void)
 {
-    stbl_free_device_copies();
+    stbl_free_device_copies(); stbl_device_failed = 0;
     memset(&All.StellarTablesDev, 0, sizeof(All.StellarTablesDev));
     if(stbl_win != MPI_WIN_NULL) {MPI_Win_free(&stbl_win);}
     gizmo_mem_account_add(GIZMO_MEM_SINGLE_STARS, -stbl_ledger_bytes); stbl_ledger_bytes = 0;
@@ -199,7 +199,7 @@ void stellar_evolution_tables_load(void)
     if(ThisTask == 0)
     {
         std::string wind;
-        try {wind = stellar_wind_tables_path();} catch(...) {err = 1;} /* rank 0 must reach the broadcast of err; an empty name fails to open */
+        try {wind = stellar_wind_tables_path();} catch(...) {err = 1; printf("ERROR: stellar evolution table: out of memory for the file name\n");} /* rank 0 must reach the broadcast of err; an empty name fails to open */
         printf("Stellar evolution tables: loading %s and %s\n", All.StellarTablesFile, wind.c_str());
         hid_t f = H5Fopen(All.StellarTablesFile, H5F_ACC_RDONLY, H5P_DEFAULT);
         if(f < 0) {printf("ERROR: stellar evolution table: cannot open %s\n", All.StellarTablesFile); err = 1;}
@@ -229,7 +229,7 @@ void stellar_evolution_tables_load(void)
         }
     }
     MPI_Bcast(&err, 1, MPI_INT, 0, MPI_COMM_WORLD);
-    if(err) {gizmo_request_controlled_stop(7802, "stellar evolution tables: a dataset is missing or has the wrong size", __FILE__, __LINE__, __FUNCTION__); return;}
+    if(err) {gizmo_request_controlled_stop(7802, "stellar evolution tables: not read (the lines above say which file or dataset)", __FILE__, __LINE__, __FUNCTION__); return;}
     /* everything before the pointers is plain data: one broadcast to all ranks */
     MPI_Bcast(&StellarTbl, (int)offsetof(struct StellarEvolutionTables, v_wind), MPI_BYTE, 0, MPI_COMM_WORLD);
     MPI_Bcast(StellarTbl.elem_ej_SN_mass, (int)(3 * n2d * STBL_NELEM + (size_t)STBL_NZ * STBL_NELEM), MPI_DOUBLE, 0, MPI_COMM_WORLD);
