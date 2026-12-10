@@ -2537,24 +2537,39 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
      * without running the MHD Riemann solver over XNACK CellP. Only rows that actually touch
      * an inactive neighbor j (which can receive wakeups) run a sparse wakeup-only Riemann pass. */
     if(use_first_compact_kernel) {
+        /* Pre-allocate all first-pass fence labels BEFORE any async wakeup fills, kernel
+         * launch, or readbacks so OOM never frees in-flight buffers or throws during recovery. */
+        std::string first_k_lbl, first_out_lbl, first_err_lbl;
+        try {
+            first_k_lbl.assign("hydro_substep_first_compact_kernel");
+            first_out_lbl.assign("hydro_substep_first_out_dl");
+            first_err_lbl.assign("hydro_substep_first_compact_recover");
+        } catch(...) {
+            gizmo_request_controlled_stop(90009001,
+                "hydro_evaluate_gpu: could not allocate fence labels for first-pass compact pass",
+                __FILE__, __LINE__, __FUNCTION__);
+            hydro_substep_first_geom_release(false, /*already_fenced=*/false, /*free_dev_geom=*/true);
+            return;
+        }
+        auto fail_first_compact = [&](const char *msg) {
+            try {
+                Kokkos::fence(first_err_lbl);
+            } catch(const std::exception &re) {
+                char fmsg[256];
+                snprintf(fmsg, sizeof(fmsg), "%s (recovery fence failed: %s)", msg, re.what());
+                gizmo_fatal_hard_exit_reviewed(90009004, fmsg, __FILE__, __LINE__, __FUNCTION__);
+            } catch(...) {
+                gizmo_fatal_hard_exit_reviewed(90009004, "hydro_substep_first_compact: recovery fence failed",
+                                               __FILE__, __LINE__, __FUNCTION__);
+            }
+            gizmo_request_controlled_stop(90009001, msg, __FILE__, __LINE__, __FUNCTION__);
+            hydro_substep_first_geom_release(false, /*already_fenced=*/true, /*free_dev_geom=*/true);
+        };
         int any_wakeup_host = 0;
         bool wakeup_all_rows_fallback = false;
         bool first_kernel_fenced = false;
         std::vector<int> wakeup_rows;
         if(num_active > 0) {
-            /* Pre-allocate fence labels BEFORE any async wakeup fills or kernel launch so
-             * label failure never frees in-flight buffers and recovery fencing never allocates. */
-            std::string first_k_lbl, first_err_lbl;
-            try {
-                first_k_lbl.assign("hydro_substep_first_compact_kernel");
-                first_err_lbl.assign("hydro_substep_first_compact_recover");
-            } catch(...) {
-                gizmo_request_controlled_stop(90009001,
-                    "hydro_evaluate_gpu: could not allocate fence labels for first-pass compact kernel",
-                    __FILE__, __LINE__, __FUNCTION__);
-                hydro_substep_first_geom_release(false, /*already_fenced=*/false, /*free_dev_geom=*/true);
-                return;
-            }
             const bool check_wakeup = (g_substep_first_any_inactive_local != 0);
             int *d_tb_active = g_substep_first_tb_active;
             unsigned char *d_row_wakeup = g_substep_first_row_wakeup;
@@ -2762,31 +2777,12 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 Kokkos::fence(first_k_lbl);
                 first_err = gizmo_gpu_check_last_error("hydro_substep_first_compact_kernel", num_active);
             } catch(const std::exception &e) {
-                try {
-                    Kokkos::fence(first_err_lbl);
-                } catch(const std::exception &re) {
-                    char fmsg[256];
-                    snprintf(fmsg, sizeof(fmsg), "hydro_substep_first_compact_kernel: recovery fence failed: %s", re.what());
-                    gizmo_fatal_hard_exit_reviewed(90009004, fmsg, __FILE__, __LINE__, __FUNCTION__);
-                } catch(...) {
-                    gizmo_fatal_hard_exit_reviewed(90009004, "hydro_substep_first_compact_kernel: recovery fence failed",
-                                                   __FILE__, __LINE__, __FUNCTION__);
-                }
                 char msg[256];
                 snprintf(msg, sizeof(msg), "hydro_substep_first_compact_kernel failed: %s", e.what());
-                gizmo_request_controlled_stop(90009001, msg, __FILE__, __LINE__, __FUNCTION__);
-                hydro_substep_first_geom_release(false, /*already_fenced=*/true, /*free_dev_geom=*/true);
+                fail_first_compact(msg);
                 return;
             } catch(...) {
-                try {
-                    Kokkos::fence(first_err_lbl);
-                } catch(...) {
-                    gizmo_fatal_hard_exit_reviewed(90009004, "hydro_substep_first_compact_kernel: recovery fence failed",
-                                                   __FILE__, __LINE__, __FUNCTION__);
-                }
-                gizmo_request_controlled_stop(90009001, "hydro_substep_first_compact_kernel raised an unknown exception",
-                                              __FILE__, __LINE__, __FUNCTION__);
-                hydro_substep_first_geom_release(false, /*already_fenced=*/true, /*free_dev_geom=*/true);
+                fail_first_compact("hydro_substep_first_compact_kernel raised an unknown exception");
                 return;
             }
             first_kernel_fenced = true;
@@ -2799,32 +2795,55 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 /* Outputs remain in g_substep_dev_out in device HBM for the HBM kick kernel
                  * immediately following on the same in-order stream (skipping D2H + CPU scatter). */
             } else {
-                if(g_substep_host_out_pinned) {
-                    Kokkos::View<struct transport_substep_out *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v(g_substep_host_out, (size_t)num_active);
-                    Kokkos::View<const struct transport_substep_out *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v(g_substep_dev_out, (size_t)num_active);
-                    Kokkos::DefaultExecutionSpace exec;
-                    Kokkos::deep_copy(exec, h_v, d_v);
-                    exec.fence("hydro_substep_first_out_dl");
-                } else {
-                    gizmo_gpu_copy_to_host(g_substep_host_out, g_substep_dev_out,
-                                           (size_t)num_active * sizeof(struct transport_substep_out));
+                try {
+                    if(g_substep_host_out_pinned) {
+                        Kokkos::View<struct transport_substep_out *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v(g_substep_host_out, (size_t)num_active);
+                        Kokkos::View<const struct transport_substep_out *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v(g_substep_dev_out, (size_t)num_active);
+                        Kokkos::DefaultExecutionSpace exec;
+                        Kokkos::deep_copy(exec, h_v, d_v);
+                        exec.fence(first_out_lbl);
+                    } else {
+                        gizmo_gpu_copy_to_host(g_substep_host_out, g_substep_dev_out,
+                                               (size_t)num_active * sizeof(struct transport_substep_out));
+                    }
+                } catch(...) {
+                    fail_first_compact("hydro_evaluate_gpu: first-pass output readback failed");
+                    return;
                 }
             }
             if(check_wakeup) {
-                gizmo_gpu_copy_to_host(&any_wakeup_host, d_any_wakeup, sizeof(int));
+                try {
+                    gizmo_gpu_copy_to_host(&any_wakeup_host, d_any_wakeup, sizeof(int));
+                } catch(...) {
+                    fail_first_compact("hydro_evaluate_gpu: first-pass wakeup flag readback failed");
+                    return;
+                }
                 if(any_wakeup_host != 0) {
+                    std::vector<unsigned char> h_row_wakeup;
                     try {
-                        std::vector<unsigned char> h_row_wakeup((size_t)num_active);
-                        gizmo_gpu_copy_to_host(h_row_wakeup.data(), d_row_wakeup, (size_t)num_active * sizeof(unsigned char));
-                        wakeup_rows.reserve((size_t)num_active / 8 + 16);
-                        for(int aa = 0; aa < num_active; aa++) {
-                            if(h_row_wakeup[aa]) {wakeup_rows.push_back(aa);}
-                        }
+                        h_row_wakeup.resize((size_t)num_active);
                     } catch(const std::bad_alloc &) {
                         /* Stream device wakeup markers in fixed stack chunks below without heap
                          * staging, preserving exact row eligibility and collective ghost writeback. */
                         wakeup_rows.clear();
                         wakeup_all_rows_fallback = true;
+                    }
+                    if(!wakeup_all_rows_fallback) {
+                        try {
+                            gizmo_gpu_copy_to_host(h_row_wakeup.data(), d_row_wakeup, (size_t)num_active * sizeof(unsigned char));
+                        } catch(...) {
+                            fail_first_compact("hydro_evaluate_gpu: first-pass wakeup row readback failed");
+                            return;
+                        }
+                        try {
+                            wakeup_rows.reserve((size_t)num_active / 8 + 16);
+                            for(int aa = 0; aa < num_active; aa++) {
+                                if(h_row_wakeup[aa]) {wakeup_rows.push_back(aa);}
+                            }
+                        } catch(const std::bad_alloc &) {
+                            wakeup_rows.clear();
+                            wakeup_all_rows_fallback = true;
+                        }
                     }
                 }
             }
@@ -2984,7 +3003,12 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 unsigned char wk_chunk[WK_CHUNK];
                 for(int base = 0; base < num_active; base += WK_CHUNK) {
                     const int cnt = ((num_active - base) < WK_CHUNK) ? (num_active - base) : WK_CHUNK;
-                    gizmo_gpu_copy_to_host(wk_chunk, g_substep_first_row_wakeup + base, (size_t)cnt * sizeof(unsigned char));
+                    try {
+                        gizmo_gpu_copy_to_host(wk_chunk, g_substep_first_row_wakeup + base, (size_t)cnt * sizeof(unsigned char));
+                    } catch(...) {
+                        fail_first_compact("hydro_evaluate_gpu: chunked wakeup row readback failed");
+                        return;
+                    }
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 16) reduction(|:need_wakeup_host) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, cnt))
 #endif

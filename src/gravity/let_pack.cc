@@ -4523,9 +4523,9 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         myfree(rc);
     }
     /* Release any retained hierarchical shared-memory gather mapping synchronously after the
-     * cover gathers finish so mandatory LET pack and foreign-tree allocations get full node RAM. */
-    if(total_clusters > 0 || total_orphans > 0)
-        gizmo_mpi_allgatherv_hier_release_oversized();
+     * cover gathers finish (including empty-cover steps where pseudodata retained a mapping)
+     * so mandatory LET pack and foreign-tree allocations get full node RAM. */
+    gizmo_mpi_allgatherv_hier_release_oversized();
     unsigned char **send_per_rank = (unsigned char **) mymalloc("LET_send_perrank", NTask * sizeof(unsigned char *));
     unsigned char **send_kinds_per_rank = (unsigned char **) mymalloc("LET_send_kinds", NTask * sizeof(unsigned char *));
     size_t *send_payload_bytes = (size_t *) mymalloc("LET_send_paybytes", NTask * sizeof(size_t));

@@ -1640,9 +1640,13 @@ struct SidxRaiseWorkspace {
 };
 static SidxRaiseWorkspace g_sidx_raise_ws;
 
-static void sidx_raise_ws_free(void)
+static void sidx_raise_ws_free(int already_fenced = 0)
 {
-    if(g_sidx_raise_ws.d_rec) {gizmo_gpu_free_device(g_sidx_raise_ws.d_rec); g_sidx_raise_ws.d_rec = nullptr;}
+    if(g_sidx_raise_ws.d_rec) {
+        if(already_fenced) {gizmo_gpu_free_device_unfenced(g_sidx_raise_ws.d_rec);}
+        else               {gizmo_gpu_free_device(g_sidx_raise_ws.d_rec);}
+        g_sidx_raise_ws.d_rec = nullptr;
+    }
     if(g_sidx_raise_ws.h_rec) {
         if(g_sidx_raise_ws.h_pinned) {gizmo_gpu_free_pinned_host(g_sidx_raise_ws.h_rec);}
         else                         {delete[] g_sidx_raise_ws.h_rec;}
@@ -1655,7 +1659,7 @@ static void sidx_raise_ws_free(void)
 void sidx_raise_workspace_release(void)
 {
     if(g_sidx_raise_ws.d_rec) {Kokkos::fence();}
-    sidx_raise_ws_free();
+    sidx_raise_ws_free(/*already_fenced=*/1);
     delete g_step_sidx_pending_motion;
     g_step_sidx_pending_motion = nullptr;
 }
@@ -1668,7 +1672,30 @@ static int sidx_raise_ws_ensure(int want)
     int new_cap = (g_sidx_raise_ws.cap > 0) ? g_sidx_raise_ws.cap : 4096;
     while(new_cap < want && new_cap < SIDX_RAISE_CHUNK) {new_cap *= 2;}
     if(new_cap > SIDX_RAISE_CHUNK) {new_cap = SIDX_RAISE_CHUNK;}
-    sidx_raise_ws_free();
+    if(g_sidx_raise_ws.d_rec) {
+        /* Fence any prior in-flight use with pre-allocated labels before releasing old workspace. */
+        std::string ws_lbl, ws_rec_lbl;
+        try {
+            ws_lbl.assign("sidx_raise_ws_grow");
+            ws_rec_lbl.assign("sidx_raise_ws_grow_recover");
+        } catch(...) {
+            return 0; /* host OOM preparing fence label: leave old workspace intact and fall back */
+        }
+        try {
+            Kokkos::fence(ws_lbl);
+        } catch(...) {
+            try { Kokkos::fence(ws_rec_lbl); }
+            catch(...) {
+                gizmo_fatal_fast_exit(7711, "sidx_raise_ws_ensure: recovery fence failed before workspace release");
+            }
+            gizmo_request_controlled_stop(7711, "GPU neighbor-index motion workspace fence failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return 0;
+        }
+        sidx_raise_ws_free(/*already_fenced=*/1);
+    } else {
+        sidx_raise_ws_free(/*already_fenced=*/1);
+    }
     for(int attempt = 0; attempt < 2; attempt++) {
         const int try_cap = (attempt == 0) ? new_cap : want;
         if(attempt == 1 && try_cap >= new_cap) {break;}
@@ -1682,7 +1709,8 @@ static int sidx_raise_ws_ensure(int want)
             catch(const std::bad_alloc &) {h_rec = nullptr;}
         }
         if(!h_rec) {
-            gizmo_gpu_free_device(d_rec);
+            /* Never used on any stream: unfenced release avoids allocating a fence label under host OOM. */
+            gizmo_gpu_free_device_unfenced(d_rec);
             continue;
         }
         g_sidx_raise_ws.d_rec    = d_rec;
