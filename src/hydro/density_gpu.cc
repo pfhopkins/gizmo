@@ -397,7 +397,9 @@ static void hydro_substep_cells_release(bool already_fenced = false)
     }
     const size_t cur_dyn_b = (size_t)g_substep_host_dyn_cap * sizeof(struct transport_substep_cell_dyn);
     const size_t cur_out_b = (size_t)g_substep_host_out_cap * sizeof(struct transport_substep_out);
-    if(full_b + geom_b + cur_dyn_b + cur_out_b > GIZMO_SUBSTEP_HOST_RETAIN_CAP_BYTES) {
+    const size_t touch_b = (g_substep_touch_stamp.capacity() + g_substep_touched_slots.capacity()
+                            + g_substep_touched_ghosts.capacity()) * sizeof(int);
+    if(full_b + geom_b + cur_dyn_b + cur_out_b + touch_b > GIZMO_SUBSTEP_HOST_RETAIN_CAP_BYTES) {
         if(g_substep_host_full) {
             free(g_substep_host_full); g_substep_host_full = nullptr; g_substep_host_full_cap = 0;
         }
@@ -406,6 +408,10 @@ static void hydro_substep_cells_release(bool already_fenced = false)
             free(g_substep_host_geom); g_substep_host_geom = nullptr; g_substep_host_geom_cap = 0;
         }
 #endif
+        std::vector<int>().swap(g_substep_touch_stamp);
+        g_substep_touch_gen = 0;
+        std::vector<int>().swap(g_substep_touched_slots);
+        std::vector<int>().swap(g_substep_touched_ghosts);
         if(cur_dyn_b + cur_out_b > GIZMO_SUBSTEP_HOST_RETAIN_CAP_BYTES) {
             hydro_substep_host_buffers_free();
         }
@@ -802,16 +808,17 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
                             if(s >= num_local && s < ghost_hi) {my_ghosts.push_back(s);}
                         }
                     };
-                    try {
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, 64)
 #endif
-                        for(int aa = 0; aa < n_rows_all; aa++) {
+                    for(int aa = 0; aa < n_rows_all; aa++) {
+                        if(any_oom) {continue;}
+                        try {
                             claim_slot(active_host[aa]);
                             const int64_t q0 = offsets_host[aa], q1 = offsets_host[aa + 1];
                             for(int64_t q = q0; q < q1; q++) {claim_slot(neighbors_host[q]);}
-                        }
-                    } catch(const std::bad_alloc &) {any_oom = 1;}
+                        } catch(const std::bad_alloc &) {any_oom = 1;}
+                    }
                 }
                 int n_touched = 0, n_touched_gh = 0;
                 if(!any_oom) {

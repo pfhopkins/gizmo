@@ -221,6 +221,25 @@ static void pm_nonperiodic_gather_from_slab(fftw_real *dst, const fftw_real *gri
  *  Prints the lowest-index offending particle deterministically and returns 1 if any rank fails. */
 static int pm_nonperiodic_check_bounds(int grnr)
 {
+  /* Collective 32-bit cell-list representability check: part_sortindex and localfield_offset are int,
+   * so 8*NumPart must fit in INT_MAX on every rank before allocating or filling part[]. */
+  int idx_overflow = (NumPart < 0 || (long long) NumPart > (long long) (INT_MAX / 8)) ? 1 : 0;
+  int any_idx_overflow = 0;
+  MPI_Allreduce(&idx_overflow, &any_idx_overflow, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+  if(any_idx_overflow)
+    {
+      if(idx_overflow)
+        {
+          char msg[256];
+          snprintf(msg, sizeof(msg),
+                   "pm_nonperiodic_check_bounds: task %d NumPart=%d exceeds 8*NumPart <= INT_MAX cell-list limit",
+                   ThisTask, NumPart);
+          gizmo_request_controlled_stop(90000006, msg, __FILE__, __LINE__, __FUNCTION__);
+        }
+      gizmo_exit_bad_stop_if_requested("pm_nonperiodic_check_bounds:index_range");
+      return 1;
+    }
+
   long flag = 0;
   int first_bad = INT_MAX;
   const int threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) NumPart);
@@ -460,12 +479,8 @@ static void pm_nonperiodic_build_and_link_cells(int grnr, int skip_type0, double
           if(lf_count[task] == 0) {lf_first[task] = (int) f;}
           lf_count[task]++;
         }
-      uint64_t off_acc = 0;
-      for(int t = 0; t < NTask; t++)
-        {
-          lf_offset[t] = (off_acc <= (uint64_t) INT_MAX) ? (int) off_acc : INT_MAX;
-          off_acc += (uint64_t) lf_count[t];
-        }
+      lf_offset[0] = 0;
+      for(int t = 1; t < NTask; t++) {lf_offset[t] = lf_offset[t - 1] + lf_count[t - 1];}
 
       /* Write part[].localindex directly from cell_id[] in parallel. */
       const int link_threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) npart_grid);
@@ -554,14 +569,8 @@ static void pm_nonperiodic_build_and_link_cells(int grnr, int skip_type0, double
   int *lf_recv   = (int *) mymalloc("localfield_recv", NTask * sizeof(int));
 
   num_field_points = pm_nonperiodic_link_field_points(num_on_grid, lf_gidx, lf_first, lf_count);
-  {
-    uint64_t off_acc = 0;
-    for(int t = 0; t < NTask; t++)
-      {
-        lf_offset[t] = (off_acc <= (uint64_t) INT_MAX) ? (int) off_acc : INT_MAX;
-        off_acc += (uint64_t) lf_count[t];
-      }
-  }
+  lf_offset[0] = 0;
+  for(int t = 1; t < NTask; t++) {lf_offset[t] = lf_offset[t - 1] + lf_count[t - 1];}
 
   *num_field_points_out       = num_field_points;
   *localfield_globalindex_out = lf_gidx;
@@ -624,7 +633,10 @@ static void pm_nonperiodic_p2p_plan_init(struct pm_nonperiodic_p2p_plan *pl,
       tot_send += (uint64_t) localfield_count[t];
       tot_recv += (uint64_t) localfield_recv[t];
     }
-  if(tot_send > (uint64_t) INT_MAX || tot_recv > (uint64_t) INT_MAX) {ok = 0;}
+  static constexpr uint64_t PM_NONPERIODIC_P2P_CAP_BYTES = 256ULL * 1024ULL * 1024ULL;
+  const uint64_t per_recv_bytes = (uint64_t) sizeof(large_array_offset) + (uint64_t) sizeof(d_fftw_real);
+  if(tot_send > (uint64_t) INT_MAX || tot_recv > (uint64_t) INT_MAX
+     || tot_recv > PM_NONPERIODIC_P2P_CAP_BYTES / per_recv_bytes) {ok = 0;}
 
   uint64_t reqs_idx = 0, reqs_val = 0, max_reqs = 0;
   if(ok)

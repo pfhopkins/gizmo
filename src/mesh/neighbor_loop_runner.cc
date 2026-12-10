@@ -1550,11 +1550,11 @@ static void mode_b_remote_evaluate_into_buffer(
         }
 
         /* Stage 4: exchange queries. Every rank participates even if it queued
-         * 0 this round (peers may target this rank's pool); the Allreduce(ndone)
-         * at the round's end keeps every rank's round count equal, so the
-         * exchange stays balanced. begin() posts ALL query-payload Isends + ALL
-         * reply Irecvs up front; the receiver then stages, evaluates, and
-         * answers incoming queries in memory-bounded WHOLE-PEER groups (the
+         * 0 this round (peers may target this rank's pool); the pre-exchange
+         * 2-int Allreduce above (glob_ev[0]=any_export, glob_ev[1]=any_cursor_left)
+         * keeps every rank's round count equal, so the exchange stays balanced.
+         * begin() posts ALL query-payload Isends + ALL reply Irecvs up front;
+         * the receiver then stages, evaluates, and answers incoming queries in memory-bounded WHOLE-PEER groups (the
          * legacy import sub-chunk loop, code_block_xchange_perform_ops.h:96-174)
          * instead of materializing every peer's payload at once. Group budget =
          * the same All.CommChunkSize that sizes the sender bunch. The bound covers
