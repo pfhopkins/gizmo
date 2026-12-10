@@ -1154,8 +1154,6 @@ static void transport_level_assign(void)
         transport_level_sort_rows(n_classes, sort_old_ngb, sort_old_row, sort_old_act, sort_old_off);
         g_level_ghost_strides_valid = 1;
         g_level_ghost_epoch = ghost_provenance_epoch();
-static int g_transport_substep_flush_failed = 0;
-
 #if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
         if(NTask > 1) {
             size_t max_rb = transport_substep_ghost_record_bytes();
@@ -1237,8 +1235,6 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     if(transport_sub == 0) {cpu_charge(CPU_TRANSPORT_FLUX1, measure_time());}   /* the pair signal-speed store the later sub-steps read */
     int refreshed = GHOST_REFRESH_OK;
     if(transport_sub > 0 && NTask > 1) {
-static int g_transport_substep_flush_failed = 0;
-
 #if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
 #ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
         static struct ghost_compact_record transport_record = {transport_substep_ghost_record_bytes(), transport_substep_ghost_pack, transport_substep_ghost_unpack, transport_substep_ghost_unpack_batch};

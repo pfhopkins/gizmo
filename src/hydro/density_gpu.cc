@@ -204,10 +204,14 @@ struct SubstepDirectDirtySet {
     void reserve_for(size_t add_n) {
         const size_t need = slots.size() + add_n;
         if(need == 0) {return;}
-        if(need > slots.capacity() || need > buckets.capacity()) {
+        if(need > slots.capacity()) {
             const size_t dbl = slots.capacity() * (size_t)2;
             const size_t cap = std::max(need, std::max((size_t)64, dbl));
             slots.reserve(cap);
+        }
+        if(need > buckets.capacity()) {
+            const size_t dbl = buckets.capacity() * (size_t)2;
+            const size_t cap = std::max(need, std::max((size_t)64, dbl));
             buckets.reserve(cap);
         }
         if(need * 2ULL > ht.size()) {
@@ -1322,6 +1326,7 @@ int hydro_substep_dev_cache_flush_ghosts_to_host(struct gas_cell_data *CellP_hos
         hydro_substep_cells_release();
         return 0;
     }
+    /* Compacts slots in place without moving buckets; every exit path below calls clear() or release() before any insert/rehash. */
     const int ghost_hi = num_local + num_ghosts;
     size_t write_pos = 0;
     for(size_t i = 0; i < g_substep_direct_dirty_slots.slots.size(); i++) {
