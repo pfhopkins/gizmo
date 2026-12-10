@@ -733,14 +733,15 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     // TO: we don't have to call this before merge_and_split particles()
     // Actually we shouldn't because there are tree-walks in merge_and_split_particles().
     //rearrange_particle_sequence();
+    /* Release kept neighbour indexes before merge_and_split_particles (whose msplit query builds
+     * its own temporary index with cached_idx=NULL) and before decomposition allocations; done
+     * prior to cpu_charge(CPU_DOMAIN) so teardown time stays accounted inside CPU_DOMAIN. */
+    gpu_step_sidx_invalidate_full();
     /* Close the measure_time chain BEFORE this bracket's own t0. The
      * cpu_chain_sync at the end of the bracket advances the clock to its
      * t1, so without this the interval preceding t0 is charged to nobody. */
     cpu_charge(CPU_DOMAIN, measure_time());
     const double child0_drift = CPU_ChildCharged;
-    /* Release kept neighbour indexes before merge_and_split_particles (whose msplit query builds
-     * its own temporary index with cached_idx=NULL) and before decomposition allocations. */
-    gpu_step_sidx_invalidate_full();
     double t_drift_start = my_second(), t_mergesplit=0, t_rearrange=0, t_drift_loop=0, t_treefree=0, t_boxwrap=0, t_barrier=0;
     if((All.Ti_Current > All.TimeBegin)&&(do_particle_mergesplit_key==1))
     {
@@ -1057,12 +1058,12 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     LightRepartitionCount++;
     DomainCallsSincePeanoOrder++; /* a repartition exchanges particles, so it decays the ordering just as a full decomposition does */
 
+    gpu_step_sidx_invalidate_full();   /* released before msplit / rearrange / repartition allocations; charged to CPU_DOMAIN */
     /* Close the measure_time chain BEFORE this bracket's own t0. The
      * cpu_chain_sync at the end of the bracket advances the clock to its
      * t1, so without this the interval preceding t0 is charged to nobody. */
     cpu_charge(CPU_DOMAIN, measure_time());
     const double child0_light = CPU_ChildCharged;
-    gpu_step_sidx_invalidate_full();   /* released before msplit / rearrange / repartition allocations */
     double t_light_start = my_second(), t_light_mergesplit=0, t_light_rearrange=0, t_light_drift=0, t_light_boxwrap=0, t_light_barrier=0;
     if((All.Ti_Current > All.TimeBegin) && (do_particle_mergesplit_key == 1))
     {

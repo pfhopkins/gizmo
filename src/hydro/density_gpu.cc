@@ -2007,84 +2007,30 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
 
     const int n_delta = n_act_up + n_gh_up;
     if(n_delta <= 0) {return;}
-    if(n_delta > g_substep_dev_dyn_cap) {
+    const int chunk_cap = g_substep_dev_dyn_cap;
+    if(chunk_cap <= 0 || n_act_up > chunk_cap) {
         hydro_substep_cells_release();
         return;
     }
-    /* Guard pinned host staging buffer against overwrite if the previous sub-step ran
-     * asynchronously without a trailing stream fence (e.g. deferred HBM kick with n_exp_now==0). */
-    if(g_substep_host_dyn_inflight) {
-        Kokkos::DefaultExecutionSpace().fence("hydro_substep_sync_dyn_reuse");
-        g_substep_host_dyn_inflight = 0;
-    }
-    if(n_act_up > n_act_pre && active_indices != nullptr) {
-        const int n_pack_rem = n_act_up - n_act_pre;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_pack_rem))
-#endif
-        for(int aa = n_act_pre; aa < n_act_up; aa++) {
-            const int i = active_indices[aa];
-            if(i >= 0 && i < g_substep_dev_cells_slots && P_host[i].Type == 0 && P_host[i].Mass > 0) {
-                g_substep_host_dyn[aa].slot = i;
-                pack_substep_cell_dyn(g_substep_host_dyn[aa], CellP_host[i]);
-            } else {
-                g_substep_host_dyn[aa].slot = -1;
-            }
-        }
-    }
-    if(n_gh_up > 0) {
-        if(use_ghost_filter) {
-            const int *gh_idx = g_substep_ghost_idx_buf.data();
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_gh_up))
-#endif
-            for(int q = 0; q < n_gh_up; q++) {
-                const int idx = gh_idx[q];
-                const int dst = n_act_up + q;
-                if(P_host[idx].Type == 0 && P_host[idx].Mass > 0) {
-                    g_substep_host_dyn[dst].slot = idx;
-                    pack_substep_cell_dyn(g_substep_host_dyn[dst], CellP_host[idx]);
-                } else {
-                    g_substep_host_dyn[dst].slot = -1;
-                }
-            }
+    auto upload_and_scatter = [&](int cnt) -> bool {
+        if(cnt <= 0) {return true;}
+        if(g_substep_host_dyn_pinned) {
+            Kokkos::View<struct transport_substep_cell_dyn *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v(g_substep_dev_dyn, (size_t)cnt);
+            Kokkos::View<const struct transport_substep_cell_dyn *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v(g_substep_host_dyn, (size_t)cnt);
+            Kokkos::deep_copy(Kokkos::DefaultExecutionSpace(), d_v, h_v);
+            g_substep_host_dyn_inflight = 1;
         } else {
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_gh_up))
-#endif
-            for(int g = 0; g < n_gh_up; g++) {
-                const int idx = num_local + g;
-                const int dst = n_act_up + g;
-                if(P_host[idx].Type == 0 && P_host[idx].Mass > 0) {
-                    g_substep_host_dyn[dst].slot = idx;
-                    pack_substep_cell_dyn(g_substep_host_dyn[dst], CellP_host[idx]);
-                } else {
-                    g_substep_host_dyn[dst].slot = -1;
-                }
+            if(!gizmo_gpu_copy_to_device_staged(g_substep_dev_dyn, g_substep_host_dyn, (size_t)cnt * sizeof(struct transport_substep_cell_dyn))) {
+                hydro_substep_cells_release();
+                return false;
             }
+            g_substep_host_dyn_inflight = 0;
         }
-    }
-    /* Async DMA upload on default in-order stream (ordered ahead of hydro_substep_scatter_dyn and
-     * hydro_substep_cached_compact_kernel; gizmo_gpu_kernel_launch fences after the flux kernel,
-     * guaranteeing g_substep_host_dyn reads have completed before the next kick prepacks into it). */
-    if(g_substep_host_dyn_pinned) {
-        Kokkos::View<struct transport_substep_cell_dyn *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v(g_substep_dev_dyn, (size_t)n_delta);
-        Kokkos::View<const struct transport_substep_cell_dyn *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v(g_substep_host_dyn, (size_t)n_delta);
-        Kokkos::deep_copy(Kokkos::DefaultExecutionSpace(), d_v, h_v);
-        g_substep_host_dyn_inflight = 1;
-    } else {
-        if(!gizmo_gpu_copy_to_device_staged(g_substep_dev_dyn, g_substep_host_dyn, (size_t)n_delta * sizeof(struct transport_substep_cell_dyn))) {
-            hydro_substep_cells_release();
-            return;
-        }
-        g_substep_host_dyn_inflight = 0;
-    }
-    /* Fast in-HBM scatter into g_substep_dev_cells (~0.1-0.2 ms at HBM bandwidth). */
-    {
+        /* Fast in-HBM scatter into g_substep_dev_cells (~0.1-0.2 ms at HBM bandwidth). */
         struct transport_substep_cell_compact *cells = g_substep_dev_cells;
         const struct transport_substep_cell_dyn *dyn = g_substep_dev_dyn;
         const int max_slots = g_substep_dev_cells_slots;
-        Kokkos::parallel_for("hydro_substep_scatter_dyn", n_delta, KOKKOS_LAMBDA(int q) {
+        Kokkos::parallel_for("hydro_substep_scatter_dyn", cnt, KOKKOS_LAMBDA(int q) {
             const int s = dyn[q].slot;
             if(s < 0 || s >= max_slots) {return;}
             struct transport_substep_cell_compact &dst = cells[s];
@@ -2109,8 +2055,80 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
             dst.Radiation_Temperature = src.Radiation_Temperature;
 #endif
         });
-        /* In-order default stream: hydro_substep_cached_compact_kernel follows immediately on the same stream. */
+        return true;
+    };
+    auto pack_ghost_slice = [&](int g_off, int g_cnt, int dst_base) {
+        if(g_cnt <= 0) {return;}
+        if(use_ghost_filter) {
+            const int *gh_idx = g_substep_ghost_idx_buf.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, g_cnt))
+#endif
+            for(int q = 0; q < g_cnt; q++) {
+                const int idx = gh_idx[g_off + q];
+                const int dst = dst_base + q;
+                if(P_host[idx].Type == 0 && P_host[idx].Mass > 0) {
+                    g_substep_host_dyn[dst].slot = idx;
+                    pack_substep_cell_dyn(g_substep_host_dyn[dst], CellP_host[idx]);
+                } else {
+                    g_substep_host_dyn[dst].slot = -1;
+                }
+            }
+        } else {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, g_cnt))
+#endif
+            for(int q = 0; q < g_cnt; q++) {
+                const int idx = num_local + g_off + q;
+                const int dst = dst_base + q;
+                if(P_host[idx].Type == 0 && P_host[idx].Mass > 0) {
+                    g_substep_host_dyn[dst].slot = idx;
+                    pack_substep_cell_dyn(g_substep_host_dyn[dst], CellP_host[idx]);
+                } else {
+                    g_substep_host_dyn[dst].slot = -1;
+                }
+            }
+        }
+    };
+
+    /* Guard pinned host staging buffer against overwrite if the previous sub-step ran
+     * asynchronously without a trailing stream fence (e.g. deferred HBM kick with n_exp_now==0). */
+    if(g_substep_host_dyn_inflight) {
+        Kokkos::DefaultExecutionSpace().fence("hydro_substep_sync_dyn_reuse");
+        g_substep_host_dyn_inflight = 0;
     }
+    if(n_act_up > n_act_pre && active_indices != nullptr) {
+        const int n_pack_rem = n_act_up - n_act_pre;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_pack_rem))
+#endif
+        for(int aa = n_act_pre; aa < n_act_up; aa++) {
+            const int i = active_indices[aa];
+            if(i >= 0 && i < g_substep_dev_cells_slots && P_host[i].Type == 0 && P_host[i].Mass > 0) {
+                g_substep_host_dyn[aa].slot = i;
+                pack_substep_cell_dyn(g_substep_host_dyn[aa], CellP_host[i]);
+            } else {
+                g_substep_host_dyn[aa].slot = -1;
+            }
+        }
+    }
+    /* First batch: active prefix (preserving prepacked [0..n_act_pre)) + as many ghosts as fit. */
+    const int gh_room_first = chunk_cap - n_act_up;
+    const int gh_first = (n_gh_up < gh_room_first) ? n_gh_up : gh_room_first;
+    pack_ghost_slice(0, gh_first, n_act_up);
+    if(!upload_and_scatter(n_act_up + gh_first)) {return;}
+    /* Stream any remaining host-staged ghosts in bounded chunks so sparse-only staging caps
+     * never discard the compact cache when direct wire receive declines. */
+    for(int g_off = gh_first; g_off < n_gh_up; g_off += chunk_cap) {
+        const int cnt = (n_gh_up - g_off < chunk_cap) ? (n_gh_up - g_off) : chunk_cap;
+        if(g_substep_host_dyn_inflight) {
+            Kokkos::DefaultExecutionSpace().fence("hydro_substep_sync_dyn_reuse");
+            g_substep_host_dyn_inflight = 0;
+        }
+        pack_ghost_slice(g_off, cnt, 0);
+        if(!upload_and_scatter(cnt)) {return;}
+    }
+    /* In-order default stream: hydro_substep_cached_compact_kernel follows immediately on the same stream. */
 #else
     (void)P_host; (void)CellP_host; (void)n_gas; (void)num_local; (void)num_ghosts;
     (void)active_indices; (void)n_rows_grad_dirty; (void)n_rows_now;

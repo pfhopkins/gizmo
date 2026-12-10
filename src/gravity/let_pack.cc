@@ -4303,10 +4303,28 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     /* Collectively verify local cover construction and LET_payloads arena room before
      * allocating or entering let_exchange_payloads so no rank hard-exits while peers wait. */
     const size_t pay_bytes = gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(struct LETPerRankPayload));
-    const int pay_ok = (!g_let_cover_oom && gizmo_alloc_fits_this_rank(pay_bytes, 1)) ? 1 : 0;
+    const int pay_arena_ok = gizmo_alloc_fits_this_rank(pay_bytes, 1) ? 1 : 0;
+    const int pay_ok = (!g_let_cover_oom && pay_arena_ok) ? 1 : 0;
     int all_pay_ok = 0;
     MPI_Allreduce(&pay_ok, &all_pay_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-    if(!all_pay_ok) {return LET_PACK_OOM;}
+    if(!all_pay_ok)
+    {
+        if(!g_let_cover_oom && !pay_arena_ok)
+        {
+            if(pay_bytes > FreeBytes)
+            {
+                printf("LET pack: rank %d cannot allocate LET_payloads (%g MB requested, %g MB arena free).\n",
+                       ThisTask, (double) pay_bytes / (1024.0 * 1024.0), (double) FreeBytes / (1024.0 * 1024.0));
+            }
+            else
+            {
+                printf("LET pack: rank %d lacks a free arena block-table slot for LET_payloads (%g MB requested, %g MB arena free).\n",
+                       ThisTask, (double) pay_bytes / (1024.0 * 1024.0), (double) FreeBytes / (1024.0 * 1024.0));
+            }
+            fflush(stdout);
+        }
+        return LET_ARENA_SHORT;
+    }
 
     struct LETPerRankPayload *all_payloads =
         (struct LETPerRankPayload *) mymalloc("LET_payloads", NTask * sizeof(struct LETPerRankPayload));
