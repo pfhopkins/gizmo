@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <Kokkos_Core.hpp>
 
+#include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "../system/gpu_particles_arena.h"

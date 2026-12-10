@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <Kokkos_Core.hpp>
 
+#include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "../mesh/kernel.h"
@@ -189,6 +190,7 @@ static void compute_pack_internal_accel(std::vector<IslandMemberRec> &pack,
 #else
             const double pm_asmth = 0.0;
 #endif
+            GIZMO_GPU_ENSURE_ALL_FRESH();
             Kokkos::parallel_for("ml_isl_direct_grav",
                 Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(0, n),
                 KOKKOS_LAMBDA(const int i) {
@@ -1724,6 +1726,14 @@ void ml_local_islands_prepare_step(double dt_disp)
         }
     }
     g_isl.has_any_active = any_active;
+    if(ThisTask == 0 && did_discover) {
+        printf("ML_LOCAL_ISLANDS summary: tier1_windows=%lld tier2_windows=%lld refused=%lld "
+               "(discover=%lld cands_max=%lld ref_size=%lld ref_vir=%lld ref_res=%lld ref_tide=%lld)\n",
+               g_isl.total_tier1_windows, g_isl.total_tier2_windows, g_isl.total_refused_islands,
+               g_isl.stat_discover_calls, g_isl.stat_cands_max, g_isl.stat_refused_size,
+               g_isl.stat_refused_virial, g_isl.stat_refused_resid, g_isl.stat_refused_tide);
+        fflush(stdout);
+    }
 }
 
 /* Called right after do_first_halfstep_kick(): lock post-kick1 anchors and set
