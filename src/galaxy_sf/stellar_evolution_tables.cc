@@ -5,6 +5,7 @@
 #include <string.h>
 #include <stddef.h>
 #include <math.h>
+#include <new>
 #include <string>
 #include <vector>
 #include <mpi.h>
@@ -34,8 +35,9 @@ void stellar_evolution_tables_init(void)
 {
     if(ThisTask != 0) {return;}
     double t0 = MPI_Wtime();
-    std::vector<std::string> paths = {All.StellarTablesFile, stellar_wind_tables_path()};
-    int bad = stellar_tables_verify(paths);
+    int bad = 1;
+    try {bad = stellar_tables_verify({All.StellarTablesFile, stellar_wind_tables_path()});}
+    catch(...) {printf("STELLAR TABLES: out of memory in the hash check\n");} /* rank 0 must reach the poll the other ranks wait at */
     printf("STELLAR TABLES: hash check took %.2f s\n", MPI_Wtime() - t0); fflush(stdout);
     if(bad) {
         gizmo_request_controlled_stop(7801, "stellar evolution tables missing, unreadable or not as their install recorded them; install with scripts/get_stella_tables.sh", __FILE__, __LINE__, __FUNCTION__);
@@ -67,14 +69,18 @@ static struct StellarTablesView stbl_host; /* set once the tables are loaded */
  *  Loading: world rank 0 reads; 1D/2D tables are broadcast to every rank, the 3D/4D tables to one rank per node,
  *  which holds them in MPI shared memory for the other ranks of its node.
  * ======================================================================== */
-static int stbl_read(hid_t file, const char *name, hid_t memtype, void *buf, size_t n)
+static int stbl_read(hid_t file, const char *name, hid_t memtype, void *buf, hsize_t n0, hsize_t n1 = 0, hsize_t n2 = 0, hsize_t n3 = 0)
 {
     hid_t ds = H5Dopen(file, name); /* 1.6 API (H5_USE_16_API) */
     if(ds < 0) {printf("ERROR: stellar evolution table: no dataset '%s'\n", name); return 1;}
-    hid_t sp = H5Dget_space(ds); hssize_t npts = (sp >= 0) ? H5Sget_simple_extent_npoints(sp) : -1;
+    const hsize_t want[4] = {n0, n1, n2, n3}; const int nd = 1 + (n1 > 0) + (n2 > 0) + (n3 > 0); /* every extent, not the element count: a transposed table must not pass */
+    hsize_t dim[4] = {0, 0, 0, 0};
+    hid_t sp = H5Dget_space(ds); const int rank = (sp >= 0) ? H5Sget_simple_extent_ndims(sp) : -1;
+    int err = (rank != nd || H5Sget_simple_extent_dims(sp, dim, NULL) != nd);
+    for(int k = 0; k < nd; k++) {if(dim[k] != want[k]) {err = 1;}}
     if(sp >= 0) {H5Sclose(sp);}
-    int err = (npts < 0 || (size_t)npts != n);
-    if(err) {printf("ERROR: stellar evolution table: dataset '%s' has %lld elements, expected %zu (grid does not match STBL_*)\n", name, (long long)npts, n);}
+    if(err) {printf("ERROR: stellar evolution table: dataset '%s' has rank %d, extents %llu %llu %llu %llu, expected rank %d, %llu %llu %llu %llu (grid does not match STBL_*)\n", name, rank,
+        (unsigned long long)dim[0], (unsigned long long)dim[1], (unsigned long long)dim[2], (unsigned long long)dim[3], nd, (unsigned long long)n0, (unsigned long long)n1, (unsigned long long)n2, (unsigned long long)n3);}
     else if(H5Dread(ds, memtype, H5S_ALL, H5S_ALL, H5P_DEFAULT, buf) < 0) {printf("ERROR: stellar evolution table: reading '%s' failed\n", name); err = 1;}
     H5Dclose(ds);
     return err;
@@ -105,8 +111,9 @@ template<typename T> static const T *stbl_to_device(const T *src, size_t n, cons
 {
     if(!src || n == 0 || stbl_device_failed) {return NULL;}
     const size_t bytes = n * sizeof(T);
-    void *d = gizmo_gpu_alloc_device(bytes, label);
-    if(!d) {printf("Stellar evolution tables: rank %d has no device memory for %s (%zu bytes)\n", ThisTask, label, bytes); fflush(stdout);
+    void *d = NULL;
+    try {stbl_device_copies.reserve(stbl_device_copies.size() + 1); d = gizmo_gpu_alloc_device(bytes, label);} catch(const std::bad_alloc &) {} /* stops below, in step with the other ranks */
+    if(!d) {printf("Stellar evolution tables: rank %d has no memory for the device copy of %s (%zu bytes)\n", ThisTask, label, bytes); fflush(stdout);
         stbl_device_failed = 1; endrun(7803); return NULL;} /* host endrun only requests the stop: never copy to NULL */
     gizmo_gpu_copy_to_device(d, src, bytes);
     stbl_device_copies.push_back(d); stbl_device_bytes += (long long) bytes;
@@ -142,7 +149,7 @@ void stellar_evolution_tables_free(void)
     memset(&All.StellarTablesDev, 0, sizeof(All.StellarTablesDev));
     if(stbl_win != MPI_WIN_NULL) {MPI_Win_free(&stbl_win);}
     gizmo_mem_account_add(GIZMO_MEM_SINGLE_STARS, -stbl_ledger_bytes); stbl_ledger_bytes = 0;
-    StellarTbl.loaded = 0;
+    memset(&StellarTbl, 0, sizeof(StellarTbl)); memset(&stbl_host, 0, sizeof(stbl_host)); /* both point into the freed window */
 }
 
 void stellar_evolution_tables_load(void)
@@ -191,7 +198,8 @@ void stellar_evolution_tables_load(void)
     int err = 0;
     if(ThisTask == 0)
     {
-        std::string wind = stellar_wind_tables_path();
+        std::string wind;
+        try {wind = stellar_wind_tables_path();} catch(...) {err = 1;} /* rank 0 must reach the broadcast of err; an empty name fails to open */
         printf("Stellar evolution tables: loading %s and %s\n", All.StellarTablesFile, wind.c_str());
         hid_t f = H5Fopen(All.StellarTablesFile, H5F_ACC_RDONLY, H5P_DEFAULT);
         if(f < 0) {printf("ERROR: stellar evolution table: cannot open %s\n", All.StellarTablesFile); err = 1;}
@@ -201,22 +209,22 @@ void stellar_evolution_tables_load(void)
         err |= stbl_read(f, "log_M_init", H5T_NATIVE_DOUBLE, StellarTbl.log_M, STBL_NM);
         err |= stbl_read(f, "M_init", H5T_NATIVE_DOUBLE, StellarTbl.M, STBL_NM);
         err |= stbl_read(f, "log_age_yr", H5T_NATIVE_DOUBLE, StellarTbl.log_age, STBL_NAGE);
-        err |= stbl_read(f, "lifetime_yr", H5T_NATIVE_DOUBLE, StellarTbl.lifetime_yr, n2d);
-        err |= stbl_read(f, "remnant_mass", H5T_NATIVE_DOUBLE, StellarTbl.remnant_mass, n2d);
-        err |= stbl_read(f, "remnant_type", H5T_NATIVE_INT, StellarTbl.remnant_type, n2d);
-        err |= stbl_read(f, "t_PMS", H5T_NATIVE_DOUBLE, StellarTbl.t_PMS, n2d);
-        for(int k = 0; k < N3; k++) {err |= stbl_read(f, n3[k], H5T_NATIVE_FLOAT, *f3[k], n3d);}
-        err |= stbl_read(f, "surface_abundances", H5T_NATIVE_FLOAT, StellarTbl.surface_abundances, n4d);
-        err |= stbl_read(f, "elem_ej_SN_mass", H5T_NATIVE_DOUBLE, StellarTbl.elem_ej_SN_mass, n2d * STBL_NELEM);
-        err |= stbl_read(f, "elem_ej_AGB_mass", H5T_NATIVE_DOUBLE, StellarTbl.elem_ej_AGB_mass, n2d * STBL_NELEM);
-        err |= stbl_read(f, "type_ia_yields", H5T_NATIVE_DOUBLE, StellarTbl.type_ia_yields, (size_t)STBL_NZ * STBL_NELEM);
+        err |= stbl_read(f, "lifetime_yr", H5T_NATIVE_DOUBLE, StellarTbl.lifetime_yr, STBL_NZ, STBL_NM);
+        err |= stbl_read(f, "remnant_mass", H5T_NATIVE_DOUBLE, StellarTbl.remnant_mass, STBL_NZ, STBL_NM);
+        err |= stbl_read(f, "remnant_type", H5T_NATIVE_INT, StellarTbl.remnant_type, STBL_NZ, STBL_NM);
+        err |= stbl_read(f, "t_PMS", H5T_NATIVE_DOUBLE, StellarTbl.t_PMS, STBL_NZ, STBL_NM);
+        for(int k = 0; k < N3; k++) {err |= stbl_read(f, n3[k], H5T_NATIVE_FLOAT, *f3[k], STBL_NZ, STBL_NM, STBL_NAGE);}
+        err |= stbl_read(f, "surface_abundances", H5T_NATIVE_FLOAT, StellarTbl.surface_abundances, STBL_NZ, STBL_NM, STBL_NAGE, STBL_NELEM);
+        err |= stbl_read(f, "elem_ej_SN_mass", H5T_NATIVE_DOUBLE, StellarTbl.elem_ej_SN_mass, STBL_NZ, STBL_NM, STBL_NELEM);
+        err |= stbl_read(f, "elem_ej_AGB_mass", H5T_NATIVE_DOUBLE, StellarTbl.elem_ej_AGB_mass, STBL_NZ, STBL_NM, STBL_NELEM);
+        err |= stbl_read(f, "type_ia_yields", H5T_NATIVE_DOUBLE, StellarTbl.type_ia_yields, STBL_NZ, STBL_NELEM);
         H5Fclose(f);
         }
         hid_t w = H5Fopen(wind.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
         if(w < 0) {printf("ERROR: stellar evolution table: cannot open %s\n", wind.c_str()); err = 1;}
         else {
-            err |= stbl_read(w, "elem_ej_wind_cumulative", H5T_NATIVE_FLOAT, StellarTbl.elem_ej_wind_cumulative, n4d);
-            err |= stbl_read(w, "elem_ej_wind_total", H5T_NATIVE_DOUBLE, StellarTbl.elem_ej_wind_total, n2d * STBL_NELEM);
+            err |= stbl_read(w, "elem_ej_wind_cumulative", H5T_NATIVE_FLOAT, StellarTbl.elem_ej_wind_cumulative, STBL_NZ, STBL_NM, STBL_NAGE, STBL_NELEM);
+            err |= stbl_read(w, "elem_ej_wind_total", H5T_NATIVE_DOUBLE, StellarTbl.elem_ej_wind_total, STBL_NZ, STBL_NM, STBL_NELEM);
             H5Fclose(w);
         }
     }

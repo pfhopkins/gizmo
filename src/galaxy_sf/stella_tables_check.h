@@ -76,9 +76,10 @@ static inline herr_t stella_tables_collect_dataset(hid_t g, const char *name, co
     if(info->type != H5L_TYPE_HARD) {return 0;}
     hid_t o = H5Oopen(g, name, H5P_DEFAULT);
     if(o < 0) {return -1;}
-    if(H5Iget_type(o) == H5I_DATASET) {((std::vector<std::string> *)out)->push_back(name);}
+    herr_t rc = 0;
+    try {if(H5Iget_type(o) == H5I_DATASET) {((std::vector<std::string> *)out)->push_back(name);}} catch(...) {rc = -1;} /* no exception through the HDF5 library */
     H5Oclose(o);
-    return 0;
+    return rc;
 }
 
 /* content hash of one table file; "" if it cannot be read */

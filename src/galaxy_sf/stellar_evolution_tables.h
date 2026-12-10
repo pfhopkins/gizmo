@@ -261,11 +261,14 @@ KOKKOS_INLINE_FUNCTION double stbl_wind_cumulative(const StellarTablesView &T, d
 
 /* Cumulative wind of one element of a grid star at log10(age): cum holds it at the N grid ages, stride values apart (all wind at the
    grid ages after death); total = all wind of that element (elem_ej_wind_total). The age is clamped at the star's lifetime; between
-   the last grid age before death and death the rest leaves linearly in log age */
+   the last grid age before death and death the rest leaves linearly in log age; from death on the value is total */
 KOKKOS_INLINE_FUNCTION double stbl_cum_wind_star(const float *cum, int stride, const double *log_age, int N, double lifetime_yr, double total, double log_age_q)
 {
     double llt = (lifetime_yr > 0) ? log10(lifetime_yr) : log_age[N - 1];
+    if(lifetime_yr > 0 && log_age_q >= llt) {return total;}
     double la = (log_age_q > llt) ? llt : log_age_q;
+    if(la > log_age[N - 1]) { /* the star dies after the last grid age */
+        const double cl = cum[(size_t)(N - 1) * stride]; return cl + (total - cl) * (la - log_age[N - 1]) / (llt - log_age[N - 1]);}
     int ia; double fa;
     stbl_idx_bsearch(log_age, N, la, &ia, &fa);
     double c0 = cum[(size_t)ia * stride];
@@ -349,22 +352,10 @@ KOKKOS_INLINE_FUNCTION void stbl_death_fractions(const StellarTablesView &T, int
     const double *ej = ((rt == REM_WD) ? T.elem_ej_AGB_mass : T.elem_ej_SN_mass) + (size_t)inode * STBL_NELEM;
     double sum = 0;
     for(int k = 0; k < STBL_NELEM; k++) {e[k] = (ej[k] > 0) ? ej[k] : 0;}
-#ifndef GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP
-    { /* the cumulative wind lookup at the grid star's lifetime, which with the late-wind release is its total wind */
-        const int iz = inode / STBL_NM, im = inode % STBL_NM;
-        const double log_end = log10((T.lifetime_yr[inode] > 100.) ? T.lifetime_yr[inode] : 100.);
-        for(int k = 0; k < STBL_NELEM; k++) {e[k] += stbl_wind_cumulative(T, T.log_M[im], T.log_Z[iz], log_end, k);}
-    }
-#else
     if(T.elem_ej_wind_total) {
         const double *wt = T.elem_ej_wind_total + (size_t)inode * STBL_NELEM;
         for(int k = 0; k < STBL_NELEM; k++) {if(wt[k] > 0) e[k] += wt[k];}
-    } else {
-        const int iz = inode / STBL_NM, im = inode % STBL_NM;
-        const double log_end = log10((T.lifetime_yr[inode] > 100.) ? T.lifetime_yr[inode] : 100.);
-        for(int k = 0; k < STBL_NELEM; k++) {e[k] += stbl_wind_cumulative(T, T.log_M[im], T.log_Z[iz], log_end, k);}
     }
-#endif
     for(int k = 0; k < STBL_NELEM; k++) {sum += e[k];}
     const double D = sum + ((rt == REM_PISN) ? 0 : ((T.remnant_mass[inode] > 0) ? T.remnant_mass[inode] : 0));
     for(int k = 0; k < STBL_NELEM; k++) {e[k] = (D > 0) ? e[k] / D : 0;}
