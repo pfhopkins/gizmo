@@ -1905,6 +1905,22 @@ static int sidx_flush_pending_motion(gpu_spatial_index_t *idx, int defer_bvh_swe
     return rc;
 }
 
+/* Shared motion-record preparation (SSOT for both bulk and queued motion raises).
+ * Returns 1 if the particle's velocity is non-finite (caller stops), 0 otherwise. */
+static inline int sidx_prepare_motion_record(SidxRaiseRecord &r, int j,
+                                             int source_base, int source_end, int type_bitmask)
+{
+    r.j = -1; r.type = -1; r.r = 0; r.r_drifted = 0; r.rho = 0;
+    for(int d = 0; d < 3; d++) {r.u_min[d] = MAX_REAL_NUMBER; r.u_max[d] = -MAX_REAL_NUMBER;}
+    if(j < source_base || j >= source_end) {return 0;}
+    const int type = (int) P[j].Type;
+    if(type < 0 || type >= TILE_NUM_PTYPES || !((1 << type) & type_bitmask)) {r.j = j; r.type = SIDX_RAISE_LEFT_POOL; return 0;}
+    if(!sfc_pool_member(&P[j], type_bitmask)) {return 0;}
+    if(sfc_member_motion_range(j, P, CellP, r.u_min, r.u_max, &r.rho)) {return 1;}
+    r.j = j;
+    return 0;
+}
+
 /* The kept gas index follows the velocities of its members: particles idx_host[0..n) (host indices)
  * just had their velocity changed.  Called after the kick of the active set, and by every other writer
  * of a particle's velocity through gizmo_motion_bound_raise.  Motion bounds are captured immediately on
@@ -1965,16 +1981,7 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
             #pragma omp parallel for schedule(static) reduction(|:fault) if(nc >= 1024)
 #endif
             for(int k = 0; k < nc; k++) {
-                SidxRaiseRecord &r = h_rec[k];
-                const int j = idx_host[base + k];
-                r.j = -1; r.type = -1; r.r = 0; r.r_drifted = 0; r.rho = 0;
-                for(int d = 0; d < 3; d++) {r.u_min[d] = MAX_REAL_NUMBER; r.u_max[d] = -MAX_REAL_NUMBER;}
-                if(j < source_base || j >= source_end) {continue;}
-                const int type = (int) P[j].Type;
-                if(type < 0 || type >= TILE_NUM_PTYPES || !((1 << type) & type_bitmask)) {r.j = j; r.type = SIDX_RAISE_LEFT_POOL; continue;}
-                if(!sfc_pool_member(&P[j], type_bitmask)) {continue;}
-                if(sfc_member_motion_range(j, P, CellP, r.u_min, r.u_max, &r.rho)) {fault |= 1; continue;}
-                r.j = j;
+                fault |= sidx_prepare_motion_record(h_rec[k], idx_host[base + k], source_base, source_end, type_bitmask);
             }
             if(fault) {
                 seg->rebuild_needed = 1;
@@ -1998,16 +2005,7 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
     #pragma omp parallel for schedule(static) reduction(|:fault) if(n >= 1024)
 #endif
     for(int k = 0; k < n; k++) {
-        SidxRaiseRecord &r = tmp[(size_t) k];
-        const int j = idx_host[k];
-        r.j = -1; r.type = -1; r.r = 0; r.r_drifted = 0; r.rho = 0;
-        for(int d = 0; d < 3; d++) {r.u_min[d] = MAX_REAL_NUMBER; r.u_max[d] = -MAX_REAL_NUMBER;}
-        if(j < source_base || j >= source_end) {continue;}
-        const int type = (int) P[j].Type;
-        if(type < 0 || type >= TILE_NUM_PTYPES || !((1 << type) & type_bitmask)) {r.j = j; r.type = SIDX_RAISE_LEFT_POOL; continue;}
-        if(!sfc_pool_member(&P[j], type_bitmask)) {continue;}
-        if(sfc_member_motion_range(j, P, CellP, r.u_min, r.u_max, &r.rho)) {fault |= 1; continue;}
-        r.j = j;
+        fault |= sidx_prepare_motion_record(tmp[(size_t) k], idx_host[k], source_base, source_end, type_bitmask);
     }
     if(fault) {
         seg->rebuild_needed = 1;

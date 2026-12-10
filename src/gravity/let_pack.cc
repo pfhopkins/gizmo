@@ -4501,12 +4501,18 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     }
 #if TREE_LEAF_BUCKET_SIZE > 1
     /* Bulk D2H snapshot of soa->suns_backup into host DRAM once per pack when the current tree
-     * has multi-particle leaves and enough exchange work to amortize the copy, so OpenMP
-     * let_bucket_members() reads host DRAM instead of random device loads. */
+     * has multi-particle leaves, enough exchange work to amortize the copy, and verified node
+     * host-memory headroom (collective gizmo_node_headroom_admits + 128 MiB/rank cap); otherwise
+     * let_bucket_members() falls back to direct reads. */
     g_let_suns_host_nodes = 0;
-    if(!g_let_pack_oom && n_workers > 0
-       && gpu_topology_build_had_multi_particle_leaves()
-       && n_cover_dest >= 2 && (int) own_topleaves.size() >= 16 && Numnodestree > 0)
+    const bool want_suns_host = (!g_let_pack_oom && n_workers > 0
+                                 && gpu_topology_build_had_multi_particle_leaves()
+                                 && n_cover_dest >= 2 && (int) own_topleaves.size() >= 16
+                                 && Numnodestree > 0
+                                 && (size_t) Numnodestree <= ((128ULL << 20) / (8 * sizeof(int))));
+    const size_t suns_need_bytes = want_suns_host ? ((size_t) Numnodestree * 8 * sizeof(int)) : 0;
+    const int suns_host_admitted = gizmo_node_headroom_admits((long long) suns_need_bytes);
+    if(want_suns_host && suns_host_admitted)
     {
         try {
             const size_t need_ints = (size_t) Numnodestree * 8;

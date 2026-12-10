@@ -2470,11 +2470,10 @@ template <typename F> static inline void nlr_mode_a_team_launch(const char *tag,
 
 /* Lanes per row for a TeamRowReduce Spec, or 1 to select the flat kernel.
  *
- * Keyed only on structural properties -- execution space, the Spec's assignment
- * policy, its search_mode, and sizeof(AccumData). No caller name appears here,
- * so every ONEWAY loop gets the one-way width and every SYMMETRIC loop the
- * symmetric one with no per-loop work, which is the whole point of resolving it
- * in one place.
+ * Keyed on structural properties -- execution space, the Spec's assignment
+ * policy, its search_mode, and sizeof(AccumData) -- plus optional mean row degree
+ * (num_active / total_pairs) for HIP run_mode_a SYMMETRIC wavefront packing. No
+ * caller name appears here, so width selection stays resolved in one place.
  *
  * The Kokkos bound is applied last and is a LEGALITY clamp: it reports the
  * largest team the backend can launch for this functor, and does not shrink as
@@ -2811,10 +2810,9 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
              * per active particle, which then walks its whole CSR row in sequence.
              * The team form gives one team per active particle whose lanes stride
              * the row together and combine through Spec::merge_accum. Which one runs
-             * is decided by nlr_mode_a_team_width from structural properties only;
-             * width 1 selects the flat form, and does so through if constexpr, so a
-             * width-1 Spec compiles to exactly the kernel it compiled to before
-             * teams existed rather than to a one-lane imitation of a team. */
+             * is decided by nlr_mode_a_team_width (structural properties, plus mean row
+             * degree on HIP for SYMMETRIC wavefront packing); width 1 selects the flat
+             * form via if constexpr, so a width-1 Spec compiles to the flat kernel. */
             {
                 const double t_pair_kernel_start = my_second();
                 const struct GxMotionTargetSet motion_targets = gx_motion_target_view();

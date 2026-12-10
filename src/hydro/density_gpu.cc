@@ -768,14 +768,14 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
     const int n_gas_slots_raw = N_gas + ((num_ghosts > 0) ? num_ghosts : 0);
     const int n_gas_slots = (n_gas_slots_raw > 0 && n_gas_slots_raw < n_slots) ? n_gas_slots_raw : n_slots;
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
-    /* Complementary to the host-OMP threshold (hydro_substep_use_host_omp): any GPU rank
-     * outside host-OMP is eligible for first-compact. Ranks below n_gas_slots / 4 are
-     * sparse-only: they only enter compact HBM when BOTH compact and geometry pools are
-     * already retained with cap >= n_slots (zero fresh O(n_slots) HBM allocation on sparse
-     * steps), keeping pack_first strictly O(n_rows + n_pairs). */
+    /* Classify sub-step 0 sparsity using distinct active rows (n_rows_all), not cumulative
+     * later visits: sparse steps (< 25% of n_gas_slots) only enter first-compact when both
+     * compact and geometry pools are already retained (zero fresh O(n_slots) HBM allocation)
+     * and never fall through to an O(N_gas) full pack. Cumulative total_later_rows is used
+     * solely by want_later_compact to judge whether later sub-steps amortize dense packing. */
     const bool pool_ready_for_first = (g_substep_dev_cells != nullptr && g_substep_dev_cells_cap >= n_slots
                                        && g_substep_dev_geom_cells != nullptr && g_substep_dev_geom_cap >= n_slots);
-    const int first_sparse_only = ((total_later_rows + (long long)n_rows_all) < (long long)n_gas_slots / 4) ? 1 : 0;
+    const int first_sparse_only = ((long long)n_rows_all < (long long)n_gas_slots / 4) ? 1 : 0;
     const bool want_first_compact = (n_slots > 0
                                      && n_rows_all > 0
                                      && !hydro_substep_use_host_omp(n_rows_all, n_pairs_all)
@@ -1353,7 +1353,7 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
                 }
                 gizmo_request_controlled_stop(90009001, "hydro_substep_dev_cache_pack_first: streamed H2D transfer failed",
                                               __FILE__, __LINE__, __FUNCTION__);
-                hydro_substep_first_geom_release(false, true, /*free_dev_pool=*/true);
+                hydro_substep_first_geom_release(false, true, /*free_dev_geom=*/true);
                 hydro_substep_cells_release(true, /*free_dev_pool=*/true);
                 return 0;
             }
@@ -1387,7 +1387,7 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
                                                     (size_t)n_gas * full_sz)
                    || !gizmo_gpu_copy_to_device_staged(g_substep_dev_geom_cells, g_substep_host_geom,
                                                        (size_t)n_gas * geom_sz)) {
-                    hydro_substep_first_geom_release(false, false, /*free_dev_pool=*/true);
+                    hydro_substep_first_geom_release(false, false, /*free_dev_geom=*/true);
                     hydro_substep_cells_release(false, /*free_dev_pool=*/true);
                     return 0;
                 }
@@ -1408,7 +1408,7 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
                                                     (size_t)num_ghosts * full_sz)
                    || !gizmo_gpu_copy_to_device_staged(g_substep_dev_geom_cells + num_local, g_substep_host_geom,
                                                        (size_t)num_ghosts * geom_sz)) {
-                    hydro_substep_first_geom_release(false, false, /*free_dev_pool=*/true);
+                    hydro_substep_first_geom_release(false, false, /*free_dev_geom=*/true);
                     hydro_substep_cells_release(false, /*free_dev_pool=*/true);
                     return 0;
                 }
