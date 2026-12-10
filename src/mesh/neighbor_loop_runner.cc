@@ -7674,6 +7674,7 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
     uint64_t s_ghost0 = g_ghost_import_counter;
     uint64_t s_arena0 = g_gpu_arena_acquire_counter;
     int      s_np0    = NumPart;
+    bool mode_a_iter_stopped = false;
 
     /* ===== Driver lifetime wrapped in inner scope =====
      * Driver destructor runs at scope exit; Mode B hard-corridor check fires
@@ -7741,7 +7742,6 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
      * when the Spec opts into actives_partition_by_subgroup. Compile-time
      * no-op for Specs that don't. */
     std::vector<unsigned int> partition_expected_bm_key;
-    bool mode_a_iter_stopped = false;
     if constexpr (nlr_spec_actives_partition_by_subgroup_v<Spec>) {
         static_assert(nlr_spec_has_active_subgroup_key_v<Spec>,
                       "Spec::actives_partition_by_subgroup=true requires "
@@ -7932,6 +7932,8 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
         /* A stop agreed in this iteration's exchange: every rank leaves the iterations here, before any
          * result of it is read, and the stop drains at the run's next poll. */
         if (drv.mode_d_lease && drv.mode_d_lease->stopped) break;
+        /* Mode A: a staging, CSR, or launch failure is rank-local; agree on it here,
+         * before after_iter reads accumulators that were never filled. */
         if (path == DispatchPath::ModeA_GPU_NGL) {
             int local_stop = (gizmo_controlled_stop_local_reason() != NULL) ? 1 : 0;
             int global_stop = local_stop;
@@ -8222,6 +8224,12 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
 
 
     }  /* end inner scope: driver destructs HERE */
+
+    /* Drain an agreed Mode A iteration stop on every rank after driver cleanup,
+     * before callers (e.g. density_finalize_post_runner) can read skipped writebacks. */
+    if (mode_a_iter_stopped) {
+        gizmo_exit_bad_stop_if_requested("nlr:mode_a_iter_stop");
+    }
 
     /* ===== Mode B hard-corridor enforcement =====
      * Check AFTER final apply_active_writeback AND after driver destruction
