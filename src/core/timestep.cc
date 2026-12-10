@@ -296,8 +296,9 @@ void find_timesteps(void)
         rebuild_timebin_lists_local();
     }
     else
-    /* Now assign new timesteps  */
-    for(long k_act = 0; k_act < n_steps; k_act++)
+    {
+        /* Now assign new timesteps */
+        for(long k_act = 0; k_act < n_steps; k_act++)
     {
         i = ActiveParticleList[k_act];
         if(use_fused_parallel) {
@@ -389,6 +390,7 @@ void find_timesteps(void)
         if(is_particle_a_special_zoom_target(i) && P[i].Mass > 0) {xyz_local[j_specialpartical_counter][0]=P[i].Pos[0]; xyz_local[j_specialpartical_counter][1]=P[i].Pos[1]; xyz_local[j_specialpartical_counter][2]=P[i].Pos[2]; special_particle_active_with_this_index[j_specialpartical_counter]=i; special_particle_mass_local[j_specialpartical_counter]=P[i].Mass; j_specialpartical_counter++;} // active on this processor, set
 #endif
         
+        }
     }
 
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM

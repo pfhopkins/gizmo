@@ -328,9 +328,11 @@ static inline void let_cluster_unpack_wire(const struct LETClusterWire *w, doubl
 static int    *g_lp_tl = NULL, *g_lp_oct = NULL, *g_lp_doct = NULL, *g_lp_order = NULL;
 static double *g_lp_val = NULL;   /* oa, soft, disp per particle */
 static int     g_lp_cap = 0;
+static int     g_let_cover_oom = 0;
 
 static void let_payload_targets(struct LETPerRankPayload *out)
 {
+    g_let_cover_oom = 0;
     const int n = NumPart, ntl = NTopleaves;
     if(n > g_lp_cap || !g_lp_tl)   /* at least one slot, so a rank with no particles still holds valid arrays */
     {
@@ -422,8 +424,12 @@ static void let_payload_targets(struct LETPerRankPayload *out)
         const size_t nown = own_tl.size();
         own_start.assign(nown + 1, 0); own_ncl.assign(nown + 1, 0); own_count.assign((size_t) nth * (nown + 1), 0);
     } catch(const std::bad_alloc &) {
-        printf("let_compute_local_payload: no memory for the cover's top-leaf counts (%d top-leaves, %d threads, rank=%d). Stopping.\n", ntl, nth, ThisTask);
-        fflush(stdout); endrun(90000093);
+        printf("let_compute_local_payload: no memory for the cover's top-leaf counts (%d top-leaves, %d threads, rank=%d). Failing LET pack collectively.\n", ntl, nth, ThisTask);
+        fflush(stdout);
+        g_my_clusters_n = 0;
+        g_my_orphans_n = 0;
+        g_let_cover_oom = 1;
+        return;
     }
     const int nown = (int) own_tl.size();
     int team = 1;
@@ -4232,7 +4238,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
      * running the cluster/orphan Allgatherv collectives. */
     int total_clusters = 0, total_orphans = 0;
     {
-        int clus_fail_local = 0, orph_fail_local = 0;
+        int clus_fail_local = g_let_cover_oom ? 1 : 0, orph_fail_local = 0;
         if(g_cluster_off_cap < NTask + 1) {
             int *nof = (int *) realloc(g_cluster_off, (size_t)(NTask + 1) * sizeof(int));
             if(!nof) { printf("let cluster exchange: g_cluster_off realloc failed (NTask=%d, rank=%d). Stopping.\n",

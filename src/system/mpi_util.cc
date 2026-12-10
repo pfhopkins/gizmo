@@ -228,6 +228,7 @@ static MPI_Comm g_hier_inter_comm = MPI_COMM_NULL;
 static MPI_Win  g_hier_shm_win    = MPI_WIN_NULL;
 static void    *g_hier_shm_base   = NULL;
 static uint64_t g_hier_shm_cap    = 0;
+static uint64_t g_hier_shm_failed_cap = UINT64_MAX;
 
 static void hier_shm_win_release(void)
 {
@@ -240,6 +241,8 @@ static void hier_shm_win_release(void)
         if(rc != MPI_SUCCESS)
             gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: MPI_Win_free failed");
         g_hier_shm_win = MPI_WIN_NULL;
+        if(g_hier_local_rank == 0 && g_hier_shm_cap > 0)
+            gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, -(long long) g_hier_shm_cap);
     }
     g_hier_shm_base = NULL;
     g_hier_shm_cap  = 0;
@@ -264,6 +267,7 @@ void gizmo_mpi_allgatherv_hier_finalize(void)
     }
     g_hier_init_done = 0;
     g_hier_eligible  = 0;
+    g_hier_shm_failed_cap = UINT64_MAX;
 }
 
 static void hier_shm_init_once(int ntask, int my_rank)
@@ -338,51 +342,167 @@ static void hier_shm_init_once(int ntask, int my_rank)
     g_hier_eligible   = 1;
 }
 
-static int hier_shm_check_backing_cap(uint64_t req_bytes)
+#if defined(__linux__)
+/* Verify effective Linux memory cgroup headroom (v2 memory.max/memory.current along
+ * the ancestor chain, or v1 memory.limit_in_bytes/memory.usage_in_bytes). Returns 1
+ * only when the job's effective memory limit is read and confirmed to have at least
+ * extra_bytes + margin_bytes free; returns 0 whenever unreadable or tight. */
+static int hier_shm_check_cgroup_headroom(uint64_t extra_bytes, uint64_t margin_bytes)
 {
+    FILE *fp = fopen("/proc/self/cgroup", "r");
+    if(!fp) {return 0;}
+    char line[512];
+    char v2_path[512] = {0};
+    char v1_path[512] = {0};
+    int have_v2 = 0, have_v1 = 0;
+    while(fgets(line, sizeof(line), fp))
+    {
+        size_t len = strlen(line);
+        while(len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {line[--len] = '\0';}
+        char *c1 = strchr(line, ':');
+        if(!c1) {continue;}
+        char *c2 = strchr(c1 + 1, ':');
+        if(!c2) {continue;}
+        *c2 = '\0';
+        const char *controllers = c1 + 1;
+        const char *cg_path = c2 + 1;
+        if(controllers[0] == '\0')
+        {
+            snprintf(v2_path, sizeof(v2_path), "%s", cg_path);
+            have_v2 = 1;
+        }
+        else
+        {
+            const char *tok = strstr(controllers, "memory");
+            if(tok && (tok == controllers || tok[-1] == ',')
+               && (tok[6] == '\0' || tok[6] == ','))
+            {
+                snprintf(v1_path, sizeof(v1_path), "%s", cg_path);
+                have_v1 = 1;
+            }
+        }
+    }
+    fclose(fp);
+
+    const uint64_t need = (extra_bytes > UINT64_MAX - margin_bytes) ? UINT64_MAX : (extra_bytes + margin_bytes);
+    if(have_v2)
+    {
+        char cur_rel[512];
+        snprintf(cur_rel, sizeof(cur_rel), "%s", v2_path);
+        int verified_any = 0;
+        for(;;)
+        {
+            char p_max[640], p_cur[640];
+            if(cur_rel[0] == '\0' || (cur_rel[0] == '/' && cur_rel[1] == '\0'))
+            {
+                snprintf(p_max, sizeof(p_max), "/sys/fs/cgroup/memory.max");
+                snprintf(p_cur, sizeof(p_cur), "/sys/fs/cgroup/memory.current");
+            }
+            else
+            {
+                snprintf(p_max, sizeof(p_max), "/sys/fs/cgroup%s/memory.max", cur_rel);
+                snprintf(p_cur, sizeof(p_cur), "/sys/fs/cgroup%s/memory.current", cur_rel);
+            }
+            FILE *fm = fopen(p_max, "r");
+            if(fm)
+            {
+                char mbuf[64] = {0};
+                if(fscanf(fm, "%63s", mbuf) == 1)
+                {
+                    fclose(fm);
+                    verified_any = 1;
+                    if(strcmp(mbuf, "max") != 0)
+                    {
+                        char *endp = NULL;
+                        unsigned long long lim = strtoull(mbuf, &endp, 10);
+                        if(!endp || *endp != '\0') {return 0;}
+                        FILE *fc = fopen(p_cur, "r");
+                        if(!fc) {return 0;}
+                        unsigned long long cur_val = 0;
+                        const int ok_cur = (fscanf(fc, "%llu", &cur_val) == 1);
+                        fclose(fc);
+                        if(!ok_cur || lim <= cur_val || (uint64_t)(lim - cur_val) < need) {return 0;}
+                    }
+                }
+                else
+                {
+                    fclose(fm);
+                    return 0;
+                }
+            }
+            else if(cur_rel[0] != '\0' && !(cur_rel[0] == '/' && cur_rel[1] == '\0'))
+            {
+                return 0; /* non-root cgroup v2 memory.max unreadable: cannot verify job limit */
+            }
+            if(cur_rel[0] == '\0' || (cur_rel[0] == '/' && cur_rel[1] == '\0')) {break;}
+            char *slash = strrchr(cur_rel, '/');
+            if(!slash || slash == cur_rel) {cur_rel[0] = '/'; cur_rel[1] = '\0';}
+            else {*slash = '\0';}
+        }
+        return verified_any ? 1 : 0;
+    }
+    if(have_v1)
+    {
+        char p_lim[640], p_use[640];
+        const char *sub = (v1_path[0] == '/' && v1_path[1] == '\0') ? "" : v1_path;
+        snprintf(p_lim, sizeof(p_lim), "/sys/fs/cgroup/memory%s/memory.limit_in_bytes", sub);
+        snprintf(p_use, sizeof(p_use), "/sys/fs/cgroup/memory%s/memory.usage_in_bytes", sub);
+        FILE *fl = fopen(p_lim, "r");
+        FILE *fu = fopen(p_use, "r");
+        if(!fl || !fu)
+        {
+            if(fl) {fclose(fl);}
+            if(fu) {fclose(fu);}
+            return 0;
+        }
+        unsigned long long lim = 0, use = 0;
+        const int ok = (fscanf(fl, "%llu", &lim) == 1) && (fscanf(fu, "%llu", &use) == 1);
+        fclose(fl);
+        fclose(fu);
+        if(!ok) {return 0;}
+        /* Values >= 2^60 denote unlimited in Linux cgroup v1. */
+        if(lim < (1ULL << 60))
+        {
+            if(lim <= use || (uint64_t)(lim - use) < need) {return 0;}
+        }
+        return 1;
+    }
+    return 0;
+}
+#endif
+
+static int hier_shm_check_backing_cap(uint64_t req_bytes, uint64_t old_cap)
+{
+    const uint64_t extra_bytes = (req_bytes > old_cap) ? (req_bytes - old_cap) : 0;
+    /* Collective node physical + commit-limit headroom (memory_ledger.cc SSOT). */
+    if(!gizmo_node_headroom_admits((g_hier_local_rank == 0) ? (long long) extra_bytes : 0LL))
+        return 0;
+
     int local_ok = 0;
 #if defined(__linux__)
     if(g_hier_local_rank == 0)
     {
         struct statvfs vfs;
-        uint64_t shm_avail = 0;
         int shm_ok = 0;
         if(statvfs("/dev/shm", &vfs) == 0 && vfs.f_frsize > 0)
         {
             const uint64_t b = (uint64_t) vfs.f_bavail;
             const uint64_t s = (uint64_t) vfs.f_frsize;
-            shm_avail = (b > UINT64_MAX / s) ? UINT64_MAX : (b * s);
+            const uint64_t shm_avail = (b > UINT64_MAX / s) ? UINT64_MAX : (b * s);
             const uint64_t shm_margin = 64ULL * 1024ULL * 1024ULL;
-            if(shm_avail >= req_bytes && (shm_avail - req_bytes) >= shm_margin)
+            if(shm_avail >= extra_bytes && (shm_avail - extra_bytes) >= shm_margin)
                 shm_ok = 1;
         }
-        int mem_ok = 0;
-        FILE *fp = fopen("/proc/meminfo", "r");
-        if(fp)
-        {
-            char line[256];
-            while(fgets(line, sizeof(line), fp))
-            {
-                unsigned long long kb = 0;
-                if(sscanf(line, "MemAvailable: %llu kB", &kb) == 1)
-                {
-                    const uint64_t mem_avail = (kb > UINT64_MAX / 1024ULL) ? UINT64_MAX : ((uint64_t) kb * 1024ULL);
-                    const uint64_t mem_margin = 2ULL * 1024ULL * 1024ULL * 1024ULL;
-                    if(mem_avail >= req_bytes && (mem_avail - req_bytes) >= mem_margin)
-                        mem_ok = 1;
-                    break;
-                }
-            }
-            fclose(fp);
-        }
-        local_ok = (shm_ok && mem_ok) ? 1 : 0;
+        const uint64_t cgroup_margin = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+        const int cg_ok = hier_shm_check_cgroup_headroom(extra_bytes, cgroup_margin);
+        local_ok = (shm_ok && cg_ok) ? 1 : 0;
     }
     else
     {
         local_ok = 1;
     }
 #else
-    (void) req_bytes;
+    (void) extra_bytes;
     local_ok = 0;
 #endif
     int all_ok = 0;
@@ -400,15 +520,29 @@ static int hier_shm_ensure_cap(uint64_t need_bytes)
         return 0;
 
     const uint64_t old_cap = g_hier_shm_cap;
-    uint64_t req = (need_bytes + 65535ULL) & ~65535ULL;
+    const uint64_t min_req = (need_bytes + 65535ULL) & ~65535ULL;
+    if(min_req >= g_hier_shm_failed_cap)
+        return 0;
+
+    uint64_t req = min_req;
     if(old_cap > 0 && req < old_cap * 2ULL) {req = old_cap * 2ULL;}
     if(req > GIZMO_HIER_SHM_MAX_BYTES) {req = GIZMO_HIER_SHM_MAX_BYTES;}
 
-    /* Verify shared-memory backing capacity collectively BEFORE releasing any
-     * existing window or calling MPI_Win_allocate_shared, so systems without
-     * verified /dev/shm + RAM headroom stay safely on the flat exchange. */
-    if(!hier_shm_check_backing_cap(req))
-        return 0;
+    /* Verify shared-memory backing + cgroup + node commit headroom collectively BEFORE
+     * releasing any existing window or calling MPI_Win_allocate_shared. If geometric
+     * growth fails preflight, retry once with exact rounded need_bytes. */
+    if(req >= g_hier_shm_failed_cap || !hier_shm_check_backing_cap(req, old_cap))
+    {
+        if(min_req < req && hier_shm_check_backing_cap(min_req, old_cap))
+        {
+            req = min_req;
+        }
+        else
+        {
+            g_hier_shm_failed_cap = min_req;
+            return 0;
+        }
+    }
 
     hier_shm_win_release();
 
@@ -462,6 +596,8 @@ static int hier_shm_ensure_cap(uint64_t need_bytes)
     g_hier_shm_win  = new_win;
     g_hier_shm_base = base_ptr;
     g_hier_shm_cap  = req;
+    if(g_hier_local_rank == 0)
+        gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, (long long) req);
     return 1;
 }
 

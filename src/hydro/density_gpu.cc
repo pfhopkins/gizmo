@@ -1244,7 +1244,7 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
                                         gizmo_gpu_free_device_unfenced(d_chunk[0]);
                                         gizmo_request_controlled_stop(90009001, "hydro_substep_dev_cache_pack_first: sparse H2D transfer failed",
                                                                       __FILE__, __LINE__, __FUNCTION__);
-                                        hydro_substep_cells_release(true);
+                                        hydro_substep_cells_release(true, /*free_dev_pool=*/true);
                                         return 0;
                                     }
                                     gizmo_gpu_free_device_unfenced(d_chunk[1]);
@@ -1353,8 +1353,8 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
                 }
                 gizmo_request_controlled_stop(90009001, "hydro_substep_dev_cache_pack_first: streamed H2D transfer failed",
                                               __FILE__, __LINE__, __FUNCTION__);
-                hydro_substep_first_geom_release();
-                hydro_substep_cells_release();
+                hydro_substep_first_geom_release(false, true, /*free_dev_pool=*/true);
+                hydro_substep_cells_release(true, /*free_dev_pool=*/true);
                 return 0;
             }
         } else {
@@ -1387,8 +1387,8 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
                                                     (size_t)n_gas * full_sz)
                    || !gizmo_gpu_copy_to_device_staged(g_substep_dev_geom_cells, g_substep_host_geom,
                                                        (size_t)n_gas * geom_sz)) {
-                    hydro_substep_first_geom_release();
-                    hydro_substep_cells_release();
+                    hydro_substep_first_geom_release(false, false, /*free_dev_pool=*/true);
+                    hydro_substep_cells_release(false, /*free_dev_pool=*/true);
                     return 0;
                 }
             }
@@ -1408,8 +1408,8 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
                                                     (size_t)num_ghosts * full_sz)
                    || !gizmo_gpu_copy_to_device_staged(g_substep_dev_geom_cells + num_local, g_substep_host_geom,
                                                        (size_t)num_ghosts * geom_sz)) {
-                    hydro_substep_first_geom_release();
-                    hydro_substep_cells_release();
+                    hydro_substep_first_geom_release(false, false, /*free_dev_pool=*/true);
+                    hydro_substep_cells_release(false, /*free_dev_pool=*/true);
                     return 0;
                 }
             }

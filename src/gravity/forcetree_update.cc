@@ -782,9 +782,17 @@ void gravity_flush_pending_motion_bounds(void)
     pending_topnodes_ensure();
     int *counts = (int *) mymalloc("mb_counts", sizeof(int) * NTask);
     int n_local = g_pending_topnode_n;
-    MPI_Allgather(&n_local, 1, MPI_INT, counts, 1, MPI_INT, MPI_COMM_WORLD);
-    int total = 0;
-    for(int ta = 0; ta < NTask; ta++) {total += counts[ta];}
+    const int local_stop = (gizmo_controlled_stop_local_reason() != NULL) ? 1 : 0;
+    /* Piggyback the local controlled-stop bit into the existing all-rank count exchange
+     * (negative entry = -(n_local + 1)) so any non-finite rate/motion bound stops cleanly
+     * before find_next_sync_point_and_drift() with zero extra collectives on healthy steps. */
+    int msg = local_stop ? -(n_local + 1) : n_local;
+    MPI_Allgather(&msg, 1, MPI_INT, counts, 1, MPI_INT, MPI_COMM_WORLD);
+    int total = 0, any_stop = 0;
+    for(int ta = 0; ta < NTask; ta++) {
+        if(counts[ta] < 0) {any_stop = 1; counts[ta] = -counts[ta] - 1;}
+        total += counts[ta];
+    }
     if(total > 0)
     {
         struct NodeBound {int node; int placed; MyFloat vmax; MyFloat cover; /* gravity_note_set_positions */
@@ -836,6 +844,9 @@ void gravity_flush_pending_motion_bounds(void)
     }
     myfree(counts);
     gravity_clear_pending_motion_bounds();
+    if(any_stop) {
+        gizmo_exit_bad_stop_if_requested("kicks:after_motion_bounds");
+    }
 }
 
 void force_finish_kick_nodes(void)
