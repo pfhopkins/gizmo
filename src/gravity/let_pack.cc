@@ -4648,8 +4648,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
                                      && Numnodestree > 0
                                      && (size_t) Numnodestree <= ((128ULL << 20) / (8 * sizeof(int))));
         const size_t suns_need_bytes = want_suns_host ? ((size_t) Numnodestree * 8 * sizeof(int)) : 0;
-        const int suns_host_admitted = gizmo_node_headroom_admits((long long) suns_need_bytes)
-                                    && gizmo_node_cgroup_headroom_admits((long long) suns_need_bytes);
+        const int suns_host_admitted = gizmo_node_phys_and_cgroup_headroom_admits((long long) suns_need_bytes);
         if(want_suns_host && suns_host_admitted)
         {
             try {

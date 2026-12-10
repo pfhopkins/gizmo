@@ -307,6 +307,27 @@ double sidx_tile_looseness(const sfc_tile_t &tile)
     return w;
 }
 
+/* Concurrent-writer variant: reads mutable motion/reach bounds atomically while other threads
+ * may be widening the same tile via sidx_widen(). tile->lo/hi are immutable after build. */
+KOKKOS_INLINE_FUNCTION
+double sidx_tile_looseness_atomic(sfc_tile_t *tile)
+{
+    double w = 0;
+    const double rho  = Kokkos::atomic_load(&tile->rho);
+    const double hmax = Kokkos::atomic_load(&tile->hmax);
+    for(int k = 0; k < 3; k++) {
+        const double u_min = Kokkos::atomic_load(&tile->u_min[k]);
+        const double u_max = Kokkos::atomic_load(&tile->u_max[k]);
+        const double growth = (u_max - u_min) + 2.0 * rho;
+        if(!(growth > 0)) {continue;}
+        double size = tile->hi[k] - tile->lo[k];
+        if(hmax > size) {size = hmax;}
+        const double r = (size > 0) ? growth / size : MAX_REAL_NUMBER;
+        if(r > w) {w = r;}
+    }
+    return w;
+}
+
 /* Release one segment.  Its own dirty-tracker registration goes with it, so releasing one segment never
  * touches another's. */
 static void sidx_segment_free(gpu_index_segment_t *seg)
@@ -381,21 +402,21 @@ struct SidxRaise {
 };
 
 /* Widen the bounds of a tile or node to cover `m` (a member, a tile or a node).  Called concurrently
- * -- members of one tile, walks up shared ancestors -- so each field is raised atomically; the plain
- * read first skips the atomic when the bound already covers the value.  Returns 1 if a bound moved. */
+ * -- members of one tile, walks up shared ancestors -- so each field is checked with an atomic load
+ * and raised atomically; skips the atomic RMW when the bound already covers the value.  Returns 1 if a bound moved. */
 template <class Box, class Src>
 KOKKOS_INLINE_FUNCTION
 int sidx_widen(Box *b, const Src &m)
 {
     int moved = 0;
     for(int k = 0; k < 3; k++) {
-        if(m.u_min[k] < b->u_min[k] && Kokkos::atomic_fetch_min(&b->u_min[k], m.u_min[k]) > m.u_min[k]) {moved = 1;}
-        if(m.u_max[k] > b->u_max[k] && Kokkos::atomic_fetch_max(&b->u_max[k], m.u_max[k]) < m.u_max[k]) {moved = 1;}
+        if(m.u_min[k] < Kokkos::atomic_load(&b->u_min[k]) && Kokkos::atomic_fetch_min(&b->u_min[k], m.u_min[k]) > m.u_min[k]) {moved = 1;}
+        if(m.u_max[k] > Kokkos::atomic_load(&b->u_max[k]) && Kokkos::atomic_fetch_max(&b->u_max[k], m.u_max[k]) < m.u_max[k]) {moved = 1;}
     }
-    if(m.rho  > b->rho  && Kokkos::atomic_fetch_max(&b->rho,  m.rho)  < m.rho)  {moved = 1;}
-    if(m.hmax > b->hmax && Kokkos::atomic_fetch_max(&b->hmax, m.hmax) < m.hmax) {moved = 1;}
+    if(m.rho  > Kokkos::atomic_load(&b->rho)  && Kokkos::atomic_fetch_max(&b->rho,  m.rho)  < m.rho)  {moved = 1;}
+    if(m.hmax > Kokkos::atomic_load(&b->hmax) && Kokkos::atomic_fetch_max(&b->hmax, m.hmax) < m.hmax) {moved = 1;}
     for(int t = 0; t < TILE_NUM_PTYPES; t++) {
-        if(m.hmax_by_type[t] > b->hmax_by_type[t] &&
+        if(m.hmax_by_type[t] > Kokkos::atomic_load(&b->hmax_by_type[t]) &&
            Kokkos::atomic_fetch_max(&b->hmax_by_type[t], m.hmax_by_type[t]) < m.hmax_by_type[t]) {moved = 1;}
     }
     return moved;
@@ -1835,7 +1856,7 @@ static int sidx_raise_members(gpu_spatial_index_t *idx, const int *list, int n, 
              * raising its ancestors too, or they were covering it already. */
             if(!sidx_widen(tile, m)) {return;}
             if(refit) {return;}
-            Kokkos::atomic_max(looseness, sidx_tile_looseness(*tile));
+            Kokkos::atomic_max(looseness, sidx_tile_looseness_atomic(tile));
             if(!walk_paths) {return;}
             for(int node = tile->bvh_leaf; node >= 0 && sidx_widen(&bvh[node], m); node = bvh[node].parent) {}
         });
@@ -1926,7 +1947,7 @@ static int sidx_apply_records(gpu_index_segment_t *seg, const SidxRaiseRecord *r
                 }
                 sfc_tile_t *tile = &tiles[slot / TILE_TARGET_SIZE];
                 if(!sidx_widen(tile, m)) {return;}
-                Kokkos::atomic_max(looseness, sidx_tile_looseness(*tile));
+                Kokkos::atomic_max(looseness, sidx_tile_looseness_atomic(tile));
                 if(!walk_paths) {return;}
                 for(int node = tile->bvh_leaf; node >= 0 && sidx_widen(&bvh[node], m); node = bvh[node].parent) {}
             });

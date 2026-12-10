@@ -723,7 +723,8 @@ int domain_segments_per_rank_for_particles(long long total_particles, int *lower
  *  the routine-driven decompositions of the main loop set it, while startup, restart and group finding order every time. */
 void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_mergesplit_key, int allow_peano_order_cadence)
 {
-    if(ghost_require_no_live_pool_for_layout_change("domain_Decomposition")) {return;}
+    (void) ghost_require_no_live_pool_for_layout_change("domain_Decomposition");
+    gizmo_exit_bad_stop_if_requested("domain:precondition");
     source_reach_map_invalidate();   /* the top-leaf layout is about to change */
 #ifdef TRANSPORT_SUBCYCLE
     hydro_substep_dev_pool_trim();   /* return retained transport HBM pool before decomposition/tree allocations */
@@ -1047,7 +1048,8 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     same step. */
 void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_key)
 {
-    if(ghost_require_no_live_pool_for_layout_change("domain_Decomposition_light")) {return;}
+    (void) ghost_require_no_live_pool_for_layout_change("domain_Decomposition_light");
+    gizmo_exit_bad_stop_if_requested("domain:precondition");
     source_reach_map_invalidate();   /* the top-leaf layout is about to change */
 #ifdef TRANSPORT_SUBCYCLE
     hydro_substep_dev_pool_trim();   /* return retained transport HBM pool before decomposition/tree allocations */

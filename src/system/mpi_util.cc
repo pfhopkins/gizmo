@@ -763,9 +763,9 @@ static int node_headroom_admits_impl(long long bytes_this_rank, int check_physic
     return all_ok;
 }
 
-int gizmo_node_cgroup_headroom_admits(long long bytes_this_rank)
+int gizmo_node_phys_and_cgroup_headroom_admits(long long bytes_this_rank)
 {
-    return node_headroom_admits_impl(bytes_this_rank, /*check_physical=*/0);
+    return node_headroom_admits_impl(bytes_this_rank, /*check_physical=*/1);
 }
 
 #if defined(__linux__) && defined(SYS_memfd_create)
