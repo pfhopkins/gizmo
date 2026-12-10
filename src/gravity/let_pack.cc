@@ -4302,7 +4302,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
 
     /* Collectively verify local cover construction and LET_payloads arena room before
      * allocating or entering let_exchange_payloads so no rank hard-exits while peers wait.
-     * Distinguish host heap OOM (g_let_cover_oom == 1 -> LET_PACK_OOM) from Base arena
+     * Distinguish host heap OOM (g_let_cover_oom == 1 -> LET_COVER_OOM) from Base arena
      * refusal (g_let_cover_oom == 2 or !pay_arena_ok -> LET_ARENA_SHORT). */
     const size_t pay_bytes = gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(struct LETPerRankPayload));
     const int pay_arena_ok = gizmo_alloc_fits_this_rank(pay_bytes, 1) ? 1 : 0;
@@ -4328,7 +4328,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
             }
             fflush(stdout);
         }
-        return pay_fail_all[0] ? LET_PACK_OOM : LET_ARENA_SHORT;
+        return pay_fail_all[0] ? LET_COVER_OOM : LET_ARENA_SHORT;
     }
 
     struct LETPerRankPayload *all_payloads =
@@ -4440,7 +4440,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         MPI_Allreduce(prep_local, prep_all, 5, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
         any_rank_wants_suns = (prep_all[4] > 0) ? 1 : 0;
         (void) any_rank_wants_suns;
-        if(prep_all[0] > 0 || prep_all[1] > 0) { myfree(all_payloads); return LET_PACK_OOM; }
+        if(prep_all[0] > 0 || prep_all[1] > 0) { myfree(all_payloads); return LET_COVER_OOM; }
         if(prep_all[2] > 0)
         {
             if(g_let_unbucketable > 0)

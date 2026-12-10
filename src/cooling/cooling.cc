@@ -4708,11 +4708,11 @@ static struct transport_substep_kick_ghost_export *g_kick_host_exp_buf = nullptr
 static int g_kick_host_exp_cap    = 0;
 static int g_kick_host_exp_pinned = 0;
 static int *g_kick_host_warn_pin  = nullptr;
-/* Topology-epoch-cached O(n_send) open-addressed membership hash set (built once per fresh
- * ghost import and reused in O(1) across kept-topology park/restore, with bounded-probe
- * sorted fallback) plus an O(n_exp)-sized open-addressed lookup table (with bounded-probe
- * sorted fallback) mapping exported cell_idx -> export slot q_exp so sparse transport steps
- * stay strictly O(n_rows_all) with zero O(N_gas) or O(n_send) work and bounded worst-case probes. */
+/* Per-kick O(n_exp)-sized open-addressed lookup table (with bounded-probe sorted fallback)
+ * mapping exported cell_idx -> export slot q_exp; send-list membership comes from the
+ * ghost-pool-owned bitset ghost_get_send_home_bits() (built lazily once per ghost import,
+ * preserved across park/restore, freed on cleanup) so active-row probing stays strictly
+ * O(n_rows_all) with zero O(n_send) rescan on kept topologies and bounded worst-case probes. */
 static inline uint32_t kick_hash_idx(int x)
 {
     uint32_t u = (uint32_t)x;
@@ -5086,10 +5086,11 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
     const size_t st_bytes  = (size_t)n_rows_all * sizeof(struct transport_substep_kick_static);
     const size_t dyn_bytes = (size_t)n_rows_all * sizeof(struct transport_substep_kick_dyn);
 
-    /* Identify the exact subset of active rows that appear in this rank's MPI ghost send list.
-     * Build a temporary active-row-sized lookup (strictly O(n_rows_all) memory, never O(n_send))
-     * and scan send_idx once sequentially, then store per-kick lookup in an O(n_exp) table.
-     * Sorted by row index aa so any substep's prefix [0, n_act) maps to a contiguous prefix via upper_bound. */
+    /* Identify the exact subset of active rows that appear in this rank's MPI ghost send list
+     * using the ghost-pool-owned bitset (built lazily once per ghost pool, preserved across
+     * park/restore, freed with the pool) so active-row probing is strictly O(n_rows_all).
+     * Per-kick lookup uses an O(n_exp) open-addressed table (with sorted fallback). Sorted by
+     * row index aa so any substep's prefix [0, n_act) maps to a contiguous prefix via upper_bound. */
     g_kick_export_rows.clear();
     g_kick_exp_ht_mask = 0;
     g_kick_exp_use_sorted = 0;
@@ -5098,118 +5099,53 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
     g_kick_exp_sorted.clear();
     std::vector<int> row_to_exp_slot;
     if(NTask > 1) {
-        int n_send = 0;
-        const int *send_idx = ghost_get_send_home_idx(&n_send);
+        int bits_n_cells = 0;
+        const unsigned char *send_bits = ghost_get_send_home_bits(&bits_n_cells);
+        if(bits_n_cells < 0) {
+            return 0; /* bitset exceeds retention cap or failed host alloc: decline HBM kick prep cleanly */
+        }
         const int stamp_span = (N_gas > 0 && N_gas < cells_slots) ? N_gas : cells_slots;
-        if(send_idx != nullptr && n_send > 0 && stamp_span > 0) {
+        const int bit_lim = (stamp_span < bits_n_cells) ? stamp_span : bits_n_cells;
+        if(send_bits != nullptr && bit_lim > 0) {
             try {
-                size_t act_ht_sz = 16;
-                while(act_ht_sz < (size_t)n_rows_all * 2ULL) {act_ht_sz <<= 1;}
-                std::vector<int> act_ht_key(act_ht_sz, -1);
-                std::vector<int> act_ht_val(act_ht_sz, -1);
-                std::vector<std::pair<int, int>> act_sorted;
-                const uint32_t amask = (uint32_t)(act_ht_sz - 1);
-                int act_use_sorted = 0;
+                row_to_exp_slot.assign((size_t)n_rows_all, -1);
+                int q_exp = 0;
                 for(int aa = 0; aa < n_rows_all; aa++) {
                     const int i = active_indices[aa];
-                    if(i < 0 || i >= stamp_span) {continue;}
-                    uint32_t h = kick_hash_idx(i) & amask;
-                    int probes = 0;
-                    while(act_ht_key[h] != -1) {
-                        if(act_ht_key[h] == i) {break;}
-                        if(++probes >= KICK_HT_MAX_PROBE) {act_use_sorted = 1; break;}
-                        h = (h + 1u) & amask;
-                    }
-                    if(act_use_sorted) {break;}
-                    act_ht_key[h] = i;
-                    act_ht_val[h] = aa;
-                }
-                if(act_use_sorted) {
-                    std::vector<int>().swap(act_ht_key);
-                    std::vector<int>().swap(act_ht_val);
-                    act_sorted.reserve((size_t)n_rows_all);
-                    for(int aa = 0; aa < n_rows_all; aa++) {
-                        const int i = active_indices[aa];
-                        if(i >= 0 && i < stamp_span) {act_sorted.emplace_back(i, aa);}
-                    }
-                    std::sort(act_sorted.begin(), act_sorted.end(),
-                              [](const std::pair<int, int> &a, const std::pair<int, int> &b) {
-                                  return a.first < b.first;
-                              });
-                }
-                std::vector<unsigned char> row_is_export((size_t)n_rows_all, 0);
-                int any_export = 0;
-                if(act_use_sorted) {
-                    const auto as_beg = act_sorted.begin();
-                    const auto as_end = act_sorted.end();
-                    for(int q = 0; q < n_send; q++) {
-                        const int s = send_idx[q];
-                        if(s < 0 || s >= stamp_span) {continue;}
-                        auto it = std::lower_bound(as_beg, as_end, s,
-                                                   [](const std::pair<int, int> &kv, int key) {
-                                                       return kv.first < key;
-                                                   });
-                        if(it != as_end && it->first == s) {
-                            row_is_export[(size_t)it->second] = 1;
-                            any_export = 1;
-                        }
-                    }
-                } else {
-                    const int *ak = act_ht_key.data();
-                    const int *av = act_ht_val.data();
-                    for(int q = 0; q < n_send; q++) {
-                        const int s = send_idx[q];
-                        if(s < 0 || s >= stamp_span) {continue;}
-                        uint32_t h = kick_hash_idx(s) & amask;
-                        for(int p = 0; p < KICK_HT_MAX_PROBE && ak[h] != -1; p++) {
-                            if(ak[h] == s) {
-                                row_is_export[(size_t)av[h]] = 1;
-                                any_export = 1;
-                                break;
-                            }
-                            h = (h + 1u) & amask;
-                        }
+                    if(i >= 0 && i < bit_lim && ((send_bits[(size_t)i >> 3] >> (i & 7)) & 1u)) {
+                        g_kick_export_rows.push_back(aa);
+                        row_to_exp_slot[(size_t)aa] = q_exp++;
                     }
                 }
-                if(any_export) {
-                    row_to_exp_slot.assign((size_t)n_rows_all, -1);
-                    int q_exp = 0;
-                    for(int aa = 0; aa < n_rows_all; aa++) {
-                        if(row_is_export[(size_t)aa]) {
-                            g_kick_export_rows.push_back(aa);
-                            row_to_exp_slot[(size_t)aa] = q_exp++;
+                if(q_exp > 0) {
+                    size_t ht_sz = 16;
+                    while(ht_sz < (size_t)q_exp * 2ULL) {ht_sz <<= 1;}
+                    g_kick_exp_ht_key.assign(ht_sz, -1);
+                    g_kick_exp_ht_val.assign(ht_sz, -1);
+                    const uint32_t mask = (uint32_t)(ht_sz - 1);
+                    g_kick_exp_ht_mask = mask;
+                    int exp_probe_exceeded = 0;
+                    for(int q = 0; q < q_exp; q++) {
+                        const int ci = active_indices[g_kick_export_rows[(size_t)q]];
+                        uint32_t h = kick_hash_idx(ci) & mask;
+                        int probes = 0;
+                        while(g_kick_exp_ht_key[h] != -1) {
+                            if(++probes >= KICK_HT_MAX_PROBE) {exp_probe_exceeded = 1; break;}
+                            h = (h + 1u) & mask;
                         }
+                        if(exp_probe_exceeded) {break;}
+                        g_kick_exp_ht_key[h] = ci;
+                        g_kick_exp_ht_val[h] = q;
                     }
-                    if(q_exp > 0) {
-                        size_t ht_sz = 16;
-                        while(ht_sz < (size_t)q_exp * 2ULL) {ht_sz <<= 1;}
-                        g_kick_exp_ht_key.assign(ht_sz, -1);
-                        g_kick_exp_ht_val.assign(ht_sz, -1);
-                        const uint32_t mask = (uint32_t)(ht_sz - 1);
-                        g_kick_exp_ht_mask = mask;
-                        int exp_probe_exceeded = 0;
+                    if(exp_probe_exceeded) {
+                        transport_substep_kick_exp_lookup_release();
+                        g_kick_exp_sorted.reserve((size_t)q_exp);
                         for(int q = 0; q < q_exp; q++) {
-                            const int ci = active_indices[g_kick_export_rows[(size_t)q]];
-                            uint32_t h = kick_hash_idx(ci) & mask;
-                            int probes = 0;
-                            while(g_kick_exp_ht_key[h] != -1) {
-                                if(++probes >= KICK_HT_MAX_PROBE) {exp_probe_exceeded = 1; break;}
-                                h = (h + 1u) & mask;
-                            }
-                            if(exp_probe_exceeded) {break;}
-                            g_kick_exp_ht_key[h] = ci;
-                            g_kick_exp_ht_val[h] = q;
+                            g_kick_exp_sorted.push_back(std::make_pair(active_indices[g_kick_export_rows[(size_t)q]], q));
                         }
-                        if(exp_probe_exceeded) {
-                            transport_substep_kick_exp_lookup_release();
-                            g_kick_exp_sorted.reserve((size_t)q_exp);
-                            for(int q = 0; q < q_exp; q++) {
-                                g_kick_exp_sorted.push_back(std::make_pair(active_indices[g_kick_export_rows[(size_t)q]], q));
-                            }
-                            std::sort(g_kick_exp_sorted.begin(), g_kick_exp_sorted.end(),
-                                      [](const std::pair<int, int> &a, const std::pair<int, int> &b) { return a.first < b.first; });
-                            g_kick_exp_use_sorted = 1;
-                        }
+                        std::sort(g_kick_exp_sorted.begin(), g_kick_exp_sorted.end(),
+                                  [](const std::pair<int, int> &a, const std::pair<int, int> &b) { return a.first < b.first; });
+                        g_kick_exp_use_sorted = 1;
                     }
                 }
             } catch(const std::bad_alloc &) {

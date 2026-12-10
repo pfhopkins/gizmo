@@ -423,6 +423,18 @@ static int sidx_widen_all_levels(gpu_index_segment_t *seg)
     const sfc_tile_t *tiles = seg->d_tiles;
     tile_bvh_node_t *bvh = seg->d_bvh;
     const int *level_nodes = seg->d_level_nodes;
+    /* Pre-construct fence labels before submitting work so recovery fencing cannot allocate. */
+    std::string fence_label, recover_label;
+    try {
+        fence_label.assign("sidx_widen_all_levels");
+        recover_label.assign("sidx_widen_all_levels_recover");
+    } catch(...) {
+        seg->rebuild_needed = 1;
+        sidx_clear_pending_motion();
+        gizmo_request_controlled_stop(7711, "GPU neighbor-index BVH widen could not allocate fence labels",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return 1;
+    }
     /* Each level reads the one below it.  The levels are launched in order on one execution space instance, which runs
      * them in order, so the host waits once, after the last. */
     try {
@@ -435,10 +447,10 @@ static int sidx_widen_all_levels(gpu_index_segment_t *seg)
                 else {sidx_widen_plain(node, bvh[node->left]); sidx_widen_plain(node, bvh[node->right]);}
             });
         }
-        Kokkos::fence("sidx_widen_all_levels");
-    } catch(const std::exception &) {
-        try { Kokkos::fence("sidx_widen_all_levels_recover"); }
-        catch(const std::exception &) {
+        Kokkos::fence(fence_label);
+    } catch(...) {
+        try { Kokkos::fence(recover_label); }
+        catch(...) {
             gizmo_fatal_fast_exit(7711, "sidx_widen_all_levels: recovery fence failed after Kokkos exception");
         }
         seg->rebuild_needed = 1;
@@ -1844,6 +1856,17 @@ static int sidx_apply_records(gpu_index_segment_t *seg, const SidxRaiseRecord *r
     double *looseness = seg->looseness;
     const int *shear_folds = seg->d_shear_folds;
     int *pool = seg->d_pool;
+    std::string fence_label, recover_label;
+    try {
+        fence_label.assign("sidx_raise_members");
+        recover_label.assign("sidx_raise_members_recover");
+    } catch(...) {
+        seg->rebuild_needed = 1;
+        sidx_clear_pending_motion();
+        gizmo_request_controlled_stop(7711, "GPU neighbor-index motion staging could not allocate fence labels",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return 2;
+    }
     Kokkos::DefaultExecutionSpace exec;
     for(int k0 = 0; k0 < n; k0 += chunk) {
         const int nk = (n - k0 < chunk) ? n - k0 : chunk;
@@ -1881,15 +1904,15 @@ static int sidx_apply_records(gpu_index_segment_t *seg, const SidxRaiseRecord *r
             });
             /* Only fence between chunks when reusing the single d_rec buffer for a subsequent chunk, or at the end when not deferring. */
             if(k0 + chunk < n || !defer_bvh_sweep) {
-                exec.fence("sidx_raise_members");
+                exec.fence(fence_label);
                 if(gizmo_gpu_check_last_error("sidx_raise_members", nk) != 0) {
                     seg->rebuild_needed = 1;
                     return 2;
                 }
             }
-        } catch(const std::exception &) {
-            try { exec.fence("sidx_raise_members_recover"); }
-            catch(const std::exception &) {
+        } catch(...) {
+            try { exec.fence(recover_label); }
+            catch(...) {
                 gizmo_fatal_fast_exit(7711, "sidx_apply_records: recovery fence failed after Kokkos exception");
             }
             seg->rebuild_needed = 1;
@@ -1996,14 +2019,27 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
      * deferred full-BVH sweep so a small spill over the pending cap never sweeps the whole BVH. */
     if(total_expected >= SIDX_PENDING_MOTION_CAP) {
         GIZMO_GPU_ENSURE_ALL_FRESH();
+        std::string bulk_pre_label, bulk_reuse_label, bulk_done_label, bulk_recover_label;
+        try {
+            bulk_pre_label.assign("sidx_raise_bulk_pre");
+            bulk_reuse_label.assign("sidx_raise_bulk_reuse");
+            bulk_done_label.assign("sidx_raise_bulk_done");
+            bulk_recover_label.assign("sidx_raise_bulk_recover");
+        } catch(...) {
+            seg->rebuild_needed = 1;
+            sidx_clear_pending_motion();
+            gizmo_request_controlled_stop(7711, "GPU neighbor-index bulk motion could not allocate fence labels",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return;
+        }
         const double touched_tiles = (total_expected < (size_t) seg->ntiles) ? (double) total_expected : (double) seg->ntiles;
         const int use_bvh_sweep = (touched_tiles * seg->nlevels > SIDX_PATH_WALK_FACTOR * (double)(seg->ntiles + seg->bvh_nnodes)) ? 1 : 0;
-        auto checked_bulk_fence = [&](const char *label, int count) -> int {
+        auto checked_bulk_fence = [&](const std::string &label, int count) -> int {
             try {
                 Kokkos::fence(label);
-            } catch(const std::exception &) {
-                try { Kokkos::fence("sidx_raise_bulk_recover"); }
-                catch(const std::exception &) {
+            } catch(...) {
+                try { Kokkos::fence(bulk_recover_label); }
+                catch(...) {
                     gizmo_fatal_fast_exit(7711, "gpu_step_sidx_raise_motion: recovery fence failed after Kokkos exception");
                 }
                 seg->rebuild_needed = 1;
@@ -2020,7 +2056,7 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
                 if(!gizmo_controlled_stop_local_reason()) {validate_and_rebuild();}
                 return;
             }
-            if(use_bvh_sweep && checked_bulk_fence("sidx_raise_bulk_pre", chunk_max) != 0) {
+            if(use_bvh_sweep && checked_bulk_fence(bulk_pre_label, chunk_max) != 0) {
                 if(!gizmo_controlled_stop_local_reason()) {validate_and_rebuild();}
                 return;
             }
@@ -2039,7 +2075,7 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
         int any_applied = 0;
         int pos = 0;
         while(pos < n) {
-            if(any_applied && use_bvh_sweep && checked_bulk_fence("sidx_raise_bulk_reuse", chunk_max) != 0) {
+            if(any_applied && use_bvh_sweep && checked_bulk_fence(bulk_reuse_label, chunk_max) != 0) {
                 if(!gizmo_controlled_stop_local_reason()) {validate_and_rebuild();}
                 return;
             }
@@ -2092,7 +2128,7 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
             }
             any_applied = 1;
         }
-        if(any_applied && use_bvh_sweep && checked_bulk_fence("sidx_raise_bulk_done", n_valid) != 0) {return;}
+        if(any_applied && use_bvh_sweep && checked_bulk_fence(bulk_done_label, n_valid) != 0) {return;}
         if(any_applied && use_bvh_sweep && sidx_widen_all_levels(seg) != 0) {seg->rebuild_needed = 1;}
         return;
     }

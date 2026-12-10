@@ -791,7 +791,7 @@ let_build_attempt:
      * collective). */
     long long flags_local[4], flags_any[4] = {0, 0, 0, 0};
     flags_local[0] = (let_status == LET_OVERFLOW_RETRYABLE) ? 1LL : 0LL;
-    flags_local[1] = ((let_status == LET_PACK_OOM) || (let_status == LET_ARENA_SHORT) || (let_status == LET_FOREIGN_STORAGE_SHORT) || (let_status == LET_UNPACK_INTERNAL) || (pseudo_status != 0) || flag_failed) ? 1LL : 0LL;
+    flags_local[1] = ((let_status == LET_PACK_OOM) || (let_status == LET_COVER_OOM) || (let_status == LET_ARENA_SHORT) || (let_status == LET_FOREIGN_STORAGE_SHORT) || (let_status == LET_UNPACK_INTERNAL) || (pseudo_status != 0) || flag_failed) ? 1LL : 0LL;
     /* Whether this is a build over the whole particle set, for the integrity check at the end.
        It rides here rather than in its own reduction, and must be reduced UNCONDITIONALLY: the
        predicate is rank-local, and SUBFIND calls force_treebuild(NumPartGroup, NULL) after an
@@ -817,11 +817,11 @@ let_build_attempt:
                    ThisTask);
             fflush(stdout);
         }
-        /* LET_ARENA_SHORT and LET_FOREIGN_STORAGE_SHORT already reported themselves, from the rank
-         * that is actually short and with the sizes involved, at the point the shortfall was found.
-         * Every rank carries those statuses because the decision is collective, so anything printed
-         * here would print NTask times and say nothing the short rank has not said more precisely. */
-        if(let_status == LET_PACK_OOM || let_status == LET_ARENA_SHORT
+        /* LET_COVER_OOM, LET_ARENA_SHORT, and LET_FOREIGN_STORAGE_SHORT already reported themselves,
+         * from the rank that actually failed and with the sizes involved, at the point the shortfall
+         * was found. Every rank carries those statuses because the decision is collective, so anything
+         * printed here would print NTask times and say nothing the failing rank has not said more precisely. */
+        if(let_status == LET_PACK_OOM || let_status == LET_COVER_OOM || let_status == LET_ARENA_SHORT
            || let_status == LET_FOREIGN_STORAGE_SHORT || let_status == LET_UNPACK_INTERNAL) {endrun(90000072);}
     }
     else if(overflow_any)

@@ -119,6 +119,8 @@ static int *ghost_wb_send_disp = NULL;      /* [NTask] displacement for what eac
    indexes the old slot layout. */
 static int *ghost_send_home_idx = NULL;     /* [ghost_send_home_count] exported local indices, send order */
 static int  ghost_send_home_count = 0;      /* == total_send at last import */
+static unsigned char *ghost_send_home_bits = NULL; /* lazy O(1)-lookup bitset for [0, ghost_send_home_bits_cells) */
+static int  ghost_send_home_bits_cells = 0;
 static unsigned long long g_ghost_provenance_epoch = 0; /* import counter (see above) */
 
 /* Persistent supply-pool cache for the request-driven ghost exchange.  Within
@@ -2071,6 +2073,8 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
     /* Preserve send-side provenance for ghost_refresh_values() (take ownership
        of send_home_idx; the free() below then no-ops on NULL). */
     if(ghost_send_home_idx) free(ghost_send_home_idx);
+    if(ghost_send_home_bits) { free(ghost_send_home_bits); ghost_send_home_bits = NULL; }
+    ghost_send_home_bits_cells = 0;
     ghost_send_home_idx   = send_home_idx;
     ghost_send_home_count = total_send;
     send_home_idx         = NULL;
@@ -2179,6 +2183,8 @@ void ghost_exchange_cleanup(void)
     if(ghost_wb_send_count)  { free(ghost_wb_send_count);  ghost_wb_send_count = NULL; }
     if(ghost_wb_send_disp)   { free(ghost_wb_send_disp);   ghost_wb_send_disp = NULL; }
     if(ghost_send_home_idx)  { free(ghost_send_home_idx);  ghost_send_home_idx = NULL; }
+    if(ghost_send_home_bits) { free(ghost_send_home_bits); ghost_send_home_bits = NULL; }
+    ghost_send_home_bits_cells = 0;
     ghost_send_home_count = 0;
     /* g_ghost_provenance_epoch is a monotonic stamp — NOT reset here. */
 }
@@ -2190,9 +2196,10 @@ void ghost_exchange_cleanup(void)
  * layout back under a NEW provenance epoch with the values unspecified: the caller refreshes
  * them (ghost_refresh_values) before anything reads a ghost. */
 static struct {
-    int parked, num_local, num_gas_live, num_ghosts, send_home_count;
+    int parked, num_local, num_gas_live, num_ghosts, send_home_count, send_home_bits_cells;
     int *home_rank, *home_index, *recv_count, *recv_disp, *send_count, *send_disp, *send_home_idx;
-} g_parked_pool = {0, 0, 0, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+    unsigned char *send_home_bits;
+} g_parked_pool = {0, 0, 0, 0, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
 
 int ghost_pool_park(void)
 {
@@ -2207,9 +2214,12 @@ int ghost_pool_park(void)
     g_parked_pool.recv_count = ghost_wb_recv_count;    g_parked_pool.recv_disp = ghost_wb_recv_disp;
     g_parked_pool.send_count = ghost_wb_send_count;    g_parked_pool.send_disp = ghost_wb_send_disp;
     g_parked_pool.send_home_idx = ghost_send_home_idx;
+    g_parked_pool.send_home_bits = ghost_send_home_bits;
+    g_parked_pool.send_home_bits_cells = ghost_send_home_bits_cells;
     ghost_home_rank_map = ghost_home_index_map = NULL;
     ghost_wb_recv_count = ghost_wb_recv_disp = ghost_wb_send_count = ghost_wb_send_disp = NULL;
     ghost_send_home_idx = NULL; ghost_send_home_count = 0;
+    ghost_send_home_bits = NULL; ghost_send_home_bits_cells = 0;
     NumPart = NumPart_before_ghost; N_gas = N_gas_before_ghost;
     NumGhostParticles = 0; NumPart_before_ghost = -1; g_ghost_pool_current_ti = -1;
     return 1;
@@ -2226,6 +2236,9 @@ int ghost_pool_restore(void)
     ghost_wb_recv_count = g_parked_pool.recv_count;    ghost_wb_recv_disp = g_parked_pool.recv_disp;
     ghost_wb_send_count = g_parked_pool.send_count;    ghost_wb_send_disp = g_parked_pool.send_disp;
     ghost_send_home_idx = g_parked_pool.send_home_idx; ghost_send_home_count = g_parked_pool.send_home_count;
+    ghost_send_home_bits = g_parked_pool.send_home_bits;
+    ghost_send_home_bits_cells = g_parked_pool.send_home_bits_cells;
+    g_parked_pool.send_home_bits = NULL; g_parked_pool.send_home_bits_cells = 0;
     g_parked_pool.parked = 0;
     g_ghost_provenance_epoch++;   /* a new pool as far as anything keyed on imports is concerned */
     g_ghost_pool_current_ti = -1; /* values unspecified until refreshed */
@@ -2239,6 +2252,8 @@ void ghost_pool_discard_parked(void)
     free(g_parked_pool.recv_count); free(g_parked_pool.recv_disp);
     free(g_parked_pool.send_count); free(g_parked_pool.send_disp);
     free(g_parked_pool.send_home_idx);
+    free(g_parked_pool.send_home_bits);
+    g_parked_pool.send_home_bits = NULL; g_parked_pool.send_home_bits_cells = 0;
     g_parked_pool.parked = 0;
 }
 
@@ -3018,6 +3033,45 @@ const int *ghost_get_send_home_idx(int *count_out)
     }
     if(count_out) {*count_out = ghost_send_home_count;}
     return ghost_send_home_idx;
+}
+const unsigned char *ghost_get_send_home_bits(int *n_cells_out)
+{
+    if(NumPart_before_ghost < 0 || ghost_send_home_count <= 0 || ghost_send_home_idx == NULL) {
+        if(n_cells_out) {*n_cells_out = 0;}
+        return NULL;
+    }
+    if(ghost_send_home_bits != NULL) {
+        if(n_cells_out) {*n_cells_out = ghost_send_home_bits_cells;}
+        return ghost_send_home_bits;
+    }
+    const int n_cells = (N_gas_before_ghost > 0 && N_gas_before_ghost <= NumPart_before_ghost)
+                            ? N_gas_before_ghost
+                            : 0;
+    if(n_cells <= 0) {
+        if(n_cells_out) {*n_cells_out = 0;}
+        return NULL;
+    }
+    const size_t nbytes = ((size_t) n_cells + 7ULL) >> 3;
+    const size_t max_bytes = 32ULL * 1024ULL * 1024ULL;
+    if(nbytes == 0 || nbytes > max_bytes) {
+        if(n_cells_out) {*n_cells_out = -1;}
+        return NULL;
+    }
+    unsigned char *bits = (unsigned char *) calloc(nbytes, 1);
+    if(!bits) {
+        if(n_cells_out) {*n_cells_out = -1;}
+        return NULL;
+    }
+    for(int q = 0; q < ghost_send_home_count; q++) {
+        const int s = ghost_send_home_idx[q];
+        if(s >= 0 && s < n_cells) {
+            bits[(size_t) s >> 3] |= (unsigned char) (1u << (s & 7));
+        }
+    }
+    ghost_send_home_bits = bits;
+    ghost_send_home_bits_cells = n_cells;
+    if(n_cells_out) {*n_cells_out = n_cells;}
+    return ghost_send_home_bits;
 }
 int ghost_get_epoch_high_water(void)
 {

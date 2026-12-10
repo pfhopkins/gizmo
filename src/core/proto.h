@@ -1017,6 +1017,7 @@ void ghost_exchange_cleanup(void);
  * zero-ghost pool. */
 int ghost_pool_is_live(void);
 const int *ghost_get_send_home_idx(int *count_out);
+const unsigned char *ghost_get_send_home_bits(int *n_cells_out);
 /* Local particles may be added, removed or reordered only while no ghost pool is live: imported ghosts
  * occupy the slots just past the local particles.  Every function that changes the local layout calls
  * this first and returns at once when it returns 1, having requested a controlled stop that names `who`.
