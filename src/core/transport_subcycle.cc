@@ -26,10 +26,11 @@
 extern void hydro_evaluate_gpu(struct particle_data *, struct gas_cell_data *,
                                int, int *, int, int64_t *, int *, int64_t, void *, int, double *,
                                struct transport_substep_pair_geom *, int64_t, struct transport_level_rows,
-                               int);
+                               int, int);
 extern void hydro_substep_dev_cache_acquire(int, int, long long, int, int64_t, int, const int *, const int64_t *, const int *, int64_t, size_t);
 extern int  hydro_substep_dev_cache_can_run_first_compact(int, int64_t);
-extern int  hydro_substep_dev_cache_pack_first(struct particle_data *, struct gas_cell_data *, int, int, int);
+extern int  hydro_substep_dev_cache_pack_first(struct particle_data *, struct gas_cell_data *, int, int, int,
+                                               const int *, int, const int64_t *, const int *);
 extern void hydro_substep_dev_cache_sync_cells(struct particle_data *, struct gas_cell_data *,
                                                int, int, int, const int *, int, int,
                                                int, const int *, int, int, int);
@@ -450,21 +451,29 @@ static int64_t g_substep_geom_pairs = 0;
 static int g_substep_geom_active = 0;
 static struct transport_grad_pair_weight *g_substep_grad_weights = NULL;
 static int64_t g_substep_grad_weight_pairs = 0;
+static int g_substep_run_on_host = 0;
 static int g_transport_substep_flush_failed = 0;
 
 static void transport_substep_cache_release(void)
 {
     if(!transport_substep_kick_hbm_flush_and_release(P, CellP)) {g_transport_substep_flush_failed = 1;}
     hydro_substep_dev_cache_release();
-    if(g_substep_grad_weights || g_substep_geom || g_substep_vsig) {
-        gizmo_gpu_fence_device();
+    if(g_substep_run_on_host) {
+        if(g_substep_grad_weights) {free(g_substep_grad_weights); g_substep_grad_weights = NULL;}
+        if(g_substep_geom) {free(g_substep_geom); g_substep_geom = NULL;}
+        if(g_substep_vsig) {free(g_substep_vsig); g_substep_vsig = NULL;}
+    } else {
+        if(g_substep_grad_weights || g_substep_geom || g_substep_vsig) {
+            gizmo_gpu_fence_device();
+        }
+        if(g_substep_grad_weights) {gizmo_gpu_free_device_unfenced(g_substep_grad_weights); g_substep_grad_weights = NULL;}
+        if(g_substep_geom) {gizmo_gpu_free_device_unfenced(g_substep_geom); g_substep_geom = NULL;}
+        if(g_substep_vsig) {gizmo_gpu_free_device_unfenced(g_substep_vsig); g_substep_vsig = NULL;}
     }
-    if(g_substep_grad_weights) {gizmo_gpu_free_device_unfenced(g_substep_grad_weights); g_substep_grad_weights = NULL;}
     g_substep_grad_weight_pairs = 0;
-    if(g_substep_geom) {gizmo_gpu_free_device_unfenced(g_substep_geom); g_substep_geom = NULL;}
     g_substep_geom_pairs = 0;
     g_substep_geom_active = 0;
-    if(g_substep_vsig) {gizmo_gpu_free_device_unfenced(g_substep_vsig); g_substep_vsig = NULL;}
+    g_substep_run_on_host = 0;
 }
 
 static int transport_substep_later_row_limit(long long *total_rows_out);
@@ -476,16 +485,25 @@ static void transport_substep_vsig_acquire(void)
     const size_t n_act = (size_t)(gizmo_sym_num_active > 0 ? gizmo_sym_num_active : 1);
     const size_t nbytes = pairs * sizeof(double);
     const size_t substep_staging = pairs * sizeof(int) + (n_act + 1) * sizeof(int64_t) + n_act * (sizeof(int) + sizeof(struct hydro_data_out));
-    if(gizmo_device_has_room(nbytes + substep_staging, 0.5)) {g_substep_vsig = (double *) gizmo_gpu_alloc_device(nbytes, "transport_substep_vsig");}
+    if(g_substep_run_on_host) {
+        g_substep_vsig = (double *) malloc(nbytes);
+    } else if(gizmo_device_has_room(nbytes + substep_staging, 0.5)) {
+        g_substep_vsig = (double *) gizmo_gpu_alloc_device(nbytes, "transport_substep_vsig");
+    }
     int got = g_substep_vsig ? 1 : 0, all_got = 0;
     MPI_Allreduce(&got, &all_got, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
     if(!all_got) {
-        transport_substep_cache_release();
+        if(g_substep_vsig) {
+            if(g_substep_run_on_host) {free(g_substep_vsig);}
+            else                      {gizmo_gpu_free_device(g_substep_vsig);}
+            g_substep_vsig = NULL;
+        }
         static int reported = 0;
         if(!reported && !got) {
             reported = 1;
-            printf("Transport sub-steps (task %d): no device room for the stored pair signal speeds (%.1f MB); "
-                   "every sub-step solves its Riemann problems (reported once)\n", ThisTask, (double) nbytes / (1024. * 1024.));
+            printf("Transport sub-steps (task %d): no %s room for the stored pair signal speeds (%.1f MB); "
+                   "every sub-step solves its Riemann problems (reported once)\n",
+                   ThisTask, g_substep_run_on_host ? "host" : "device", (double) nbytes / (1024. * 1024.));
         }
     }
 }
@@ -500,6 +518,16 @@ static void transport_substep_vsig_acquire(void)
 static void transport_substep_cache_acquire(void)
 {
     transport_substep_cache_release();
+#if !defined(GALSF_ISMDUSTCHEM_MODEL)
+    /* Per-step rank-local host dispatch for tiny active sets: avoids ~30 tiny XNACK GPU
+     * launches + fences + SharedSpace allocs per step when CPU OpenMP evaluates in L2/L3 cache. */
+    g_substep_run_on_host = (gizmo_gpu_default_space_is_host() == 0
+                             && gizmo_sym_num_active > 0
+                             && gizmo_sym_num_active < 256
+                             && gizmo_sym_neighbor_list.total_pairs < 16384) ? 1 : 0;
+#else
+    g_substep_run_on_host = 0;
+#endif
     long long total_later_rows = 0;
     const int n_rows_later = transport_substep_later_row_limit(&total_later_rows);
     const int64_t n_pairs_later = (n_rows_later > 0) ? gizmo_sym_neighbor_list.offsets[n_rows_later] : 0;
@@ -539,6 +567,9 @@ static void transport_substep_cache_acquire(void)
         if(!overflow) {
             if(n_pairs_later == 0) {
                 got = 1; /* zero-byte prefix is valid and needs no allocation */
+            } else if(g_substep_run_on_host) {
+                g_substep_geom = (struct transport_substep_pair_geom *) malloc(nbytes);
+                got = (g_substep_geom != NULL) ? 1 : 0;
             } else if(gizmo_device_has_room(nbytes + substep_staging, 0.5)) {
                 g_substep_geom = (struct transport_substep_pair_geom *)
                     gizmo_gpu_alloc_device(nbytes, "transport_substep_geom");
@@ -550,15 +581,19 @@ static void transport_substep_cache_acquire(void)
         if(all_got) {
             g_substep_geom_pairs = n_pairs_later;
             g_substep_geom_active = 1;
-            prior_cache_bytes = nbytes;
+            prior_cache_bytes = g_substep_run_on_host ? 0 : nbytes;
         } else {
-            if(g_substep_geom) {gizmo_gpu_free_device(g_substep_geom); g_substep_geom = NULL;}
+            if(g_substep_geom) {
+                if(g_substep_run_on_host) {free(g_substep_geom);}
+                else                      {gizmo_gpu_free_device(g_substep_geom);}
+                g_substep_geom = NULL;
+            }
             static int geom_reported = 0;
             if(!geom_reported && !got) {
                 geom_reported = 1;
-                printf("Transport sub-steps (task %d): no device room for cached pair geometry (%.1f MB for %lld prefix pairs); "
+                printf("Transport sub-steps (task %d): no %s room for cached pair geometry (%.1f MB for %lld prefix pairs); "
                        "falling back to standard sub-step path (reported once)\n",
-                       ThisTask, (double) nbytes / (1024. * 1024.), (long long) n_pairs_later);
+                       ThisTask, g_substep_run_on_host ? "host" : "device", (double) nbytes / (1024. * 1024.), (long long) n_pairs_later);
             }
         }
     }
@@ -566,7 +601,7 @@ static void transport_substep_cache_acquire(void)
 #ifdef GALSF
     if(!g_substep_geom_active) {
         transport_substep_vsig_acquire();
-        if(g_substep_vsig && pairs <= max_sz / sizeof(double)) {
+        if(g_substep_vsig && !g_substep_run_on_host && pairs <= max_sz / sizeof(double)) {
             prior_cache_bytes = pairs * sizeof(double);
         }
     }
@@ -592,6 +627,9 @@ static void transport_substep_cache_acquire(void)
         if(!overflow) {
             if(n_pairs_later == 0) {
                 got = 1;
+            } else if(g_substep_run_on_host) {
+                g_substep_grad_weights = (struct transport_grad_pair_weight *) malloc(nbytes);
+                got = (g_substep_grad_weights != NULL) ? 1 : 0;
             } else if(gizmo_device_has_room(req_bytes, 0.5)) {
                 g_substep_grad_weights = (struct transport_grad_pair_weight *)
                     gizmo_gpu_alloc_device(nbytes, "transport_grad_weights");
@@ -602,14 +640,15 @@ static void transport_substep_cache_acquire(void)
         MPI_Allreduce(&got, &all_got, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
         if(all_got) {
             g_substep_grad_weight_pairs = n_pairs_later;
-            prior_cache_bytes += nbytes;
+            if(!g_substep_run_on_host) {prior_cache_bytes += nbytes;}
         } else if(g_substep_grad_weights) {
-            gizmo_gpu_free_device(g_substep_grad_weights);
+            if(g_substep_run_on_host) {free(g_substep_grad_weights);}
+            else                      {gizmo_gpu_free_device(g_substep_grad_weights);}
             g_substep_grad_weights = NULL;
         }
     }
 #endif
-    {
+    if(!g_substep_run_on_host) {
         const int n_slots = IMAX(NumPart, ghost_get_num_local() + ghost_get_num_ghosts());
         hydro_substep_dev_cache_acquire(n_slots, ghost_get_num_ghosts(), total_later_rows,
                                         gizmo_sym_num_active, gizmo_sym_neighbor_list.total_pairs,
@@ -1109,7 +1148,8 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
        the source injection and chemistry since), then what the neighbours read of them to the ghosts. */
     if(!g_transport_substep_flush_failed) {
         hydro_transport_gradients_refresh(n_rows_grad, transport_sub,
-                                          g_substep_grad_weights, g_substep_grad_weight_pairs);
+                                          g_substep_grad_weights, g_substep_grad_weight_pairs,
+                                          g_substep_run_on_host);
         if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
     }
     if(transport_subcycle_last_round(transport_sub)) {hydro_transport_gradients_release();}
@@ -1173,7 +1213,10 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     if(!g_transport_substep_flush_failed && substep_mode == HYDRO_PAIR_SUBSTEP_FIRST && n_rows_now > 0
        && g_substep_vsig == NULL
        && hydro_substep_dev_cache_can_run_first_compact(n_rows_now, csr_pairs_now)) {
-        if(hydro_substep_dev_cache_pack_first(P, CellP, N_gas, ghost_get_num_local(), ghost_get_num_ghosts())) {
+        if(hydro_substep_dev_cache_pack_first(P, CellP, N_gas, ghost_get_num_local(), ghost_get_num_ghosts(),
+                                              gizmo_sym_active_indices, n_rows_now,
+                                              gizmo_sym_neighbor_list.offsets,
+                                              gizmo_sym_neighbor_list.neighbors)) {
             direct_substep_out = 1;
             /* Prepare pure-HBM GPU kick state (O(n_rows_now)) when multi-substep loop runs in HBM;
              * sets defer_out_dl=1 so Dt_Rad_* stays in HBM across all sub-steps. */
@@ -1249,7 +1292,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
                                (void *)hydro_out, substep_mode, g_substep_vsig,
                                g_substep_geom_active ? g_substep_geom : NULL,
                                g_substep_geom_active ? g_substep_geom_pairs : 0,
-                               levels_now, direct_substep_out);
+                               levels_now, direct_substep_out, g_substep_run_on_host);
             if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
         }
         if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {
