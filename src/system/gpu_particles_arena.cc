@@ -1366,6 +1366,95 @@ extern "C" void gizmo_gpu_copy_to_host(void *dst_host, const void *src_device, s
                       Kokkos::View<const char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((const char *) src_device, nbytes));
 }
 
+extern "C" int gizmo_gpu_copy_from_device_staged(void *dst_host, const void *src_device, size_t nbytes)
+{
+    if(nbytes == 0) {return 1;}
+    auto fail_staged_d2h = [&](const char *msg, Kokkos::DefaultExecutionSpace *ex_opt) -> int {
+        /* Mirror H2D recovery contract: always drain before returning so pinned staging slots
+         * are never reused while DMA may still be in flight; fail-fast if the drain itself fails. */
+        try {
+            if(ex_opt) { ex_opt->fence("gizmo_gpu_copy_from_device_staged_err"); }
+            else       { Kokkos::DefaultExecutionSpace().fence("gizmo_gpu_copy_from_device_staged_err"); }
+        } catch(const std::exception &e) {
+            char fmsg[256];
+            snprintf(fmsg, sizeof(fmsg), "%s (recovery fence failed: %s)", msg, e.what());
+            gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+        }
+        if(ex_opt && g_copy_staging_ev_ready) {
+            g_copy_staging_ev[0].destroy();
+            g_copy_staging_ev[1].destroy();
+            g_copy_staging_ev_ready = 0;
+        }
+        gizmo_request_controlled_stop(90009001, msg, __FILE__, __LINE__, __FUNCTION__);
+        return 0;
+    };
+    if(nbytes < COPY_STAGING_MIN_BYTES || !gizmo_gpu_copy_staging_ensure()) {
+        try {
+            Kokkos::DefaultExecutionSpace exec;
+            Kokkos::deep_copy(exec,
+                              Kokkos::View<char*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((char *) dst_host, nbytes),
+                              Kokkos::View<const char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((const char *) src_device, nbytes));
+            exec.fence("gizmo_gpu_copy_from_device_staged_direct");
+        } catch(const std::exception &) {
+            return fail_staged_d2h("gizmo_gpu_copy_from_device_staged: direct D2H copy failed", NULL);
+        }
+        return 1;
+    }
+    Kokkos::DefaultExecutionSpace exec;
+    const size_t chunk = g_copy_staging_slot_bytes;
+    int slot = 0;
+    int in_flight[2] = {0, 0};
+    int ev_ok[2] = {0, 0};
+    size_t pending_off[2] = {0, 0}, pending_n[2] = {0, 0};
+    auto drain_slot = [&](int s) -> int {
+        if(!in_flight[s]) {return 1;}
+        if(ev_ok[s]) {
+            if(g_copy_staging_ev[s].synchronize() != 0) {
+                return fail_staged_d2h("gizmo_gpu_copy_from_device_staged: event synchronize failed", &exec);
+            }
+        } else {
+            try { exec.fence("gizmo_gpu_copy_from_device_staged"); }
+            catch(const std::exception &) {
+                return fail_staged_d2h("gizmo_gpu_copy_from_device_staged: drain fence failed", &exec);
+            }
+        }
+        in_flight[s] = 0; ev_ok[s] = 0;
+        const size_t n = pending_n[s], off = pending_off[s];
+        const char *src_s = (const char *) g_copy_staging[s];
+        const long npieces = (long)((n + COPY_STAGING_PIECE_BYTES - 1) / COPY_STAGING_PIECE_BYTES);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(npieces > 1 && gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) n))
+#endif
+        for(long q = 0; q < npieces; q++) {
+            const size_t a = (size_t) q * COPY_STAGING_PIECE_BYTES;
+            const size_t m = (n - a < COPY_STAGING_PIECE_BYTES) ? n - a : COPY_STAGING_PIECE_BYTES;
+            memcpy((char *) dst_host + off + a, src_s + a, m);
+        }
+        return 1;
+    };
+    for(size_t off = 0; off < nbytes; off += chunk) {
+        if(!drain_slot(slot)) {return 0;}
+        const size_t n = (nbytes - off < chunk) ? (nbytes - off) : chunk;
+        char *dst_s = (char *) g_copy_staging[slot];
+        try {
+            Kokkos::deep_copy(exec,
+                              Kokkos::View<char*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(dst_s, n),
+                              Kokkos::View<const char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((const char *) src_device + off, n));
+        } catch(const std::exception &) {
+            return fail_staged_d2h("gizmo_gpu_copy_from_device_staged: async D2H copy failed", &exec);
+        }
+        pending_off[slot] = off;
+        pending_n[slot] = n;
+        ev_ok[slot] = (g_copy_staging_ev_ready && g_copy_staging_ev[slot].record(exec) == 0) ? 1 : 0;
+        in_flight[slot] = 1;
+        slot ^= 1;
+    }
+    /* Drain older in-flight slot first so its host memcpy overlaps with the final chunk's DMA. */
+    if(!drain_slot(slot)) {return 0;}
+    if(!drain_slot(slot ^ 1)) {return 0;}
+    return 1;
+}
+
 extern "C" void *gizmo_gpu_alloc_host(size_t nbytes, const char *label)
 {
     try { return label ? Kokkos::kokkos_malloc<Kokkos::HostSpace>(label, nbytes)

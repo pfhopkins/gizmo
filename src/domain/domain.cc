@@ -970,12 +970,18 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
      * peano_hilbert_order / topnode compaction / tree alloc below, so soft
      * bad-stop on the first offender and poll AFTER the loop -- all ranks call
      * the poll (one domain-phase Allreduce on the clean path). */
+    int first_bad_type = NumPart;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(min:first_bad_type) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, NumPart))
+#endif
     for(i = 0; i < NumPart; i++) {
         if(P[i].Type > 5 || P[i].Type < 0) {
-            printf("task=%d:  P[i=%d].Type=%d\n", ThisTask, i, P[i].Type);
-            endrun(90000011);
-            break;
+            if(i < first_bad_type) {first_bad_type = i;}
         }
+    }
+    if(first_bad_type < NumPart) {
+        printf("task=%d:  P[i=%d].Type=%d\n", ThisTask, first_bad_type, P[first_bad_type].Type);
+        endrun(90000011);
     }
     gizmo_exit_bad_stop_if_requested("domain:particle_type_check");
 
@@ -1199,8 +1205,8 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     domainCount = (int *) mymalloc("domainCount", NTopnodes * sizeof(int));
     domainCountGas = (int *) mymalloc("domainCountGas", NTopnodes * sizeof(int));
 
-    /* recompute costs per top-tree leaf */
-    domain_sumCost();
+    /* recompute costs per top-tree leaf (TopNodes[k].Leaf & NTopleaves are unchanged in light decomp) */
+    domain_sumCost_ex(/*skip_walk_toptree=*/1);
 
     /* free cost caches (LIFO: domainCountGas is on top, but we need them for the split below,
        so free cost arrays first since they sit below domainWork on the stack) */
@@ -1753,8 +1759,13 @@ static int domain_targeted_keep_owners_solve(int multipledomains,
 
     const double cap_particles = DOMAIN_MEMORY_SAFETY_FRACTION * DomainMaxPartLocal;
     const double cap_gas       = DOMAIN_MEMORY_SAFETY_FRACTION * DomainMaxGasLocal;
-    const long long max_pair_evals = 400000LL;
-    int max_swaps = (4 * n_segments < 8192) ? (4 * n_segments) : 8192;
+    int n_over = 0;
+    for(int t = 0; t < NTask; t++) {if(rank_excess[(size_t) t] > 1.0) {n_over++;}}
+    long long max_pair_evals = 400000LL;
+    const long long scaled_evals = (long long) (n_over > 0 ? n_over : 1) * 4096LL;
+    if(scaled_evals > max_pair_evals) {max_pair_evals = scaled_evals;}
+    if(max_pair_evals > 8000000LL) {max_pair_evals = 8000000LL;}
+    int max_swaps = (4 * n_segments < 16384) ? (4 * n_segments) : 16384;
     if(16 * NTask < max_swaps) {max_swaps = 16 * NTask;}
     long long pair_evals = 0;
     int swaps = 0;
@@ -1805,7 +1816,7 @@ static int domain_targeted_keep_owners_solve(int multipledomains,
         return 1;
     };
 
-    auto pair_score = [&](int t1, int s1, int t2, int s2, double old_r1, double r1, double r2) -> double {
+    auto pair_score = [&](int t1, int s1, int t2, int s2, double old_r1, double r1, double r2, double &mig_delta_out) -> double {
         const double mx = (r1 > r2) ? r1 : r2;
         const double drop = old_r1 - mx;
         double mig_delta = 0.0;
@@ -1813,6 +1824,7 @@ static int domain_targeted_keep_owners_solve(int multipledomains,
         else if(home_owner[(size_t) s1] == t2) {mig_delta -= home_bytes[(size_t) s1];}
         if(home_owner[(size_t) s2] == t2)      {mig_delta += home_bytes[(size_t) s2];}
         else if(home_owner[(size_t) s2] == t1) {mig_delta -= home_bytes[(size_t) s2];}
+        mig_delta_out = mig_delta;
         const double mig_pen = (mig_delta > 0.0) ? (mig_delta / avg_seg_bytes) : 0.0;
         double sc = drop / (1.0 + 0.5 * mig_pen);
         if(r1 <= 1.0 && r2 <= 1.0) {sc *= 2.0;}
@@ -1885,7 +1897,7 @@ static int domain_targeted_keep_owners_solve(int multipledomains,
         if(n_lt == 0) {break;}
 
         int best_s1 = -1, best_t2 = -1, best_s2 = -1, best_q1 = -1, best_q2 = -1;
-        double best_r1 = 0.0, best_r2 = 0.0, best_sc = -1.0;
+        double best_r1 = 0.0, best_r2 = 0.0, best_sc = -1.0, best_mig_delta = 1.0e300;
 
         /* 3. Evaluate targeted (cand_s1 x low_t x cand_s2) window. */
         for(int ti = 0; ti < n_lt && pair_evals < max_pair_evals; ti++)
@@ -1940,16 +1952,20 @@ static int domain_targeted_keep_owners_solve(int multipledomains,
                     double r1 = 0.0, r2 = 0.0;
                     int q1 = -1, q2 = -1;
                     if(!eval_pair(t1, s1, t2, s2, thresh, r1, q1, r2, q2)) {continue;}
-                    const double sc = pair_score(t1, s1, t2, s2, old_r1, r1, r2);
+                    double mig_delta = 0.0;
+                    const double sc = pair_score(t1, s1, t2, s2, old_r1, r1, r2, mig_delta);
                     if(best_s1 < 0 || sc > best_sc
                        || (sc == best_sc && (s1 < best_s1 || (s1 == best_s1 && (t2 < best_t2 || (t2 == best_t2 && s2 < best_s2))))))
                     {
                         best_s1 = s1; best_t2 = t2; best_s2 = s2;
                         best_r1 = r1; best_q1 = q1; best_r2 = r2; best_q2 = q2;
-                        best_sc = sc;
+                        best_sc = sc; best_mig_delta = mig_delta;
                     }
                 }
             }
+            /* Finish evaluating the current partner rank, then exit early if its best swap
+             * already brings both ranks within bound without increasing migration. */
+            if(best_s1 >= 0 && best_r1 <= 1.0 && best_r2 <= 1.0 && best_mig_delta <= 0.0) {break;}
         }
 
         /* 4. Wider bounded fallback if the compact (16x16x8) window found no improving swap. */
@@ -2273,9 +2289,9 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                     prev_bytes[(size_t) s] = seg_tbl[(size_t) s * (size_t) n_quantities + 1] * p_bytes
                                            + seg_tbl[(size_t) s * (size_t) n_quantities + 3] * g_bytes;
                 }
-                if(domain_targeted_keep_owners_solve(multipledomains, seg_tbl, n_quantities, bound, roundoff,
-                                                     prev_owner_vec, prev_owner_vec, prev_bytes, cand1_owner)
-                   && domain_candidate_fits_memory(multipledomains, seg_tbl, n_quantities, cand1_owner))
+                int c1_ok = domain_targeted_keep_owners_solve(multipledomains, seg_tbl, n_quantities, bound, roundoff,
+                                                              prev_owner_vec, prev_owner_vec, prev_bytes, cand1_owner);
+                if(c1_ok && domain_candidate_fits_memory(multipledomains, seg_tbl, n_quantities, cand1_owner))
                 {
                     cand1_map.resize((size_t) NTopleaves);
                     for(int s = 0; s < n_segments; s++)
@@ -2328,10 +2344,13 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                     pref_owner[(size_t) s] = best_r;
                     pref_bytes[(size_t) s] = best_b;
                 }
-                if(domain_seed_owners_from_prefs(multipledomains, seg_tbl, n_quantities, bound, roundoff, pref_owner, pref_bytes, init_fresh_owner)
-                   && domain_targeted_keep_owners_solve(multipledomains, seg_tbl, n_quantities, bound, roundoff,
-                                                        init_fresh_owner, pref_owner, pref_bytes, cand2_owner)
-                   && domain_candidate_fits_memory(multipledomains, seg_tbl, n_quantities, cand2_owner))
+                int c2_ok = 0;
+                if(domain_seed_owners_from_prefs(multipledomains, seg_tbl, n_quantities, bound, roundoff, pref_owner, pref_bytes, init_fresh_owner))
+                {
+                    c2_ok = domain_targeted_keep_owners_solve(multipledomains, seg_tbl, n_quantities, bound, roundoff,
+                                                              init_fresh_owner, pref_owner, pref_bytes, cand2_owner);
+                }
+                if(c2_ok && domain_candidate_fits_memory(multipledomains, seg_tbl, n_quantities, cand2_owner))
                 {
                     cand2_map.resize((size_t) NTopleaves);
                     for(int s = 0; s < n_segments; s++)
@@ -2490,10 +2509,13 @@ static int domain_full_keep_owners(int multipledomains, const int *fresh_start, 
         {
             domain_keep_owners_baseline_bounds(n_quantities, base_quantities, has_subcycle, bound, roundoff);
             domain_keep_owners_fill_seg_table(n_segments, fresh_start, fresh_end, n_quantities, base_quantities, has_subcycle, seg_fresh);
-            if(domain_seed_owners_from_prefs(multipledomains, seg_fresh, n_quantities, bound, roundoff, pref_owner, pref_bytes, init_owner)
-               && domain_targeted_keep_owners_solve(multipledomains, seg_fresh, n_quantities, bound, roundoff,
-                                                    init_owner, pref_owner, pref_bytes, cand_owner)
-               && domain_candidate_fits_memory(multipledomains, seg_fresh, n_quantities, cand_owner))
+            int cf_ok = 0;
+            if(domain_seed_owners_from_prefs(multipledomains, seg_fresh, n_quantities, bound, roundoff, pref_owner, pref_bytes, init_owner))
+            {
+                cf_ok = domain_targeted_keep_owners_solve(multipledomains, seg_fresh, n_quantities, bound, roundoff,
+                                                          init_owner, pref_owner, pref_bytes, cand_owner);
+            }
+            if(cf_ok && domain_candidate_fits_memory(multipledomains, seg_fresh, n_quantities, cand_owner))
             {
                 cand_map.resize((size_t) NTopleaves);
                 for(int s = 0; s < n_segments; s++)
@@ -4890,7 +4912,25 @@ int domain_countToGo(size_t nlimit)
         MPI_Allgather(&All.MaxPartGas, 1, MPI_INT, list_MaxPartGas, 1, MPI_INT, MPI_COMM_WORLD);
         int flag, flagsum, ntoomany, ta, i, target;
         int count_togo, count_toget, count_togo_gas, count_toget_gas;
-        
+
+        /* Fast collective check: if NO rank exceeds MaxPartGas or MaxPart, skip the
+         * 4*NTask sequential MPI_Bcast sweep completely (100% identical when no overflow exists). */
+        {
+            int loc_cnts[4] = {0, 0, 0, 0};
+            for(i = 0; i < NTask; i++)
+            {
+                loc_cnts[0] += toGo[i];
+                loc_cnts[1] += toGet[i];
+                loc_cnts[2] += toGoGas[i];
+                loc_cnts[3] += toGetGas[i];
+            }
+            int any_overflow = (list_N_gas[ThisTask] + loc_cnts[3] - loc_cnts[2] > list_MaxPartGas[ThisTask]
+                                || list_NumPart[ThisTask] + loc_cnts[1] - loc_cnts[0] > list_MaxPart[ThisTask]) ? 1 : 0;
+            int glob_overflow = 0;
+            MPI_Allreduce(&any_overflow, &glob_overflow, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+            if(glob_overflow)
+            {
+
         do
         {
             flagsum = 0;
@@ -5055,6 +5095,8 @@ int domain_countToGo(size_t nlimit)
             }
         }
         while(flagsum);
+            }
+        }
 
         if(domain_flagged_bytes_valid)
         {
@@ -5648,12 +5690,25 @@ void domain_sumcost_release(void)
 
 void domain_sumCost(void)
 {
+  domain_sumCost_ex(0);
+}
+
+void domain_sumCost_ex(int skip_walk_toptree)
+{
   int i, n;
-  NTopleaves = 0;
-  domain_walktoptree(0);
+  if(!skip_walk_toptree || NTopleaves <= 0)
+  {
+      NTopleaves = 0;
+      domain_walktoptree(0);
+  }
 
   const size_t ntl = (size_t)(NTopleaves > 0 ? NTopleaves : 1);
-  float *local_work_pair  = (float *) mymalloc("local_work_pair",  2 * ntl * sizeof(float));
+#if !(DOMAIN_TIMEBINS == 1) && defined(TRANSPORT_SUBCYCLE_CELL_LEVELS)
+  const int fuse_subcycle_allreduce = (NTopleaves <= INT_MAX / 3) ? 1 : 0;
+#else
+  const int fuse_subcycle_allreduce = 0;
+#endif
+  float *local_work_pair  = (float *) mymalloc("local_work_pair",  (fuse_subcycle_allreduce ? 3 : 2) * ntl * sizeof(float));
   int   *local_count_pair = (int *)   mymalloc("local_count_pair", 2 * ntl * sizeof(int));
   float *local_domainWork    = local_work_pair;
   float *local_domainWorkGas = local_work_pair + ntl;
@@ -6085,6 +6140,20 @@ void domain_sumCost(void)
       domainWork[no] = (float) wk_sum;
     }
 #else
+#if !(DOMAIN_TIMEBINS == 1) && defined(TRANSPORT_SUBCYCLE_CELL_LEVELS)
+    if(fuse_subcycle_allreduce)
+    {
+      memcpy(local_work_pair + 2 * ntl, domainWorkSubcycle, (size_t) NTopleaves * sizeof(float));
+      MPI_Allreduce(MPI_IN_PLACE, local_work_pair,  3 * NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
+      MPI_Allreduce(MPI_IN_PLACE, local_count_pair, 2 * NTopleaves, MPI_INT,   MPI_SUM, MPI_COMM_WORLD);
+      memcpy(domainWork,         local_domainWork,          (size_t) NTopleaves * sizeof(float));
+      memcpy(domainWorkGas,      local_domainWorkGas,       (size_t) NTopleaves * sizeof(float));
+      memcpy(domainWorkSubcycle, local_work_pair + 2 * ntl, (size_t) NTopleaves * sizeof(float));
+      memcpy(domainCount,        local_domainCount,         (size_t) NTopleaves * sizeof(int));
+      memcpy(domainCountGas,     local_domainCountGas,      (size_t) NTopleaves * sizeof(int));
+    }
+    else
+#endif
     if(NTopleaves <= INT_MAX / 2)
     {
       MPI_Allreduce(MPI_IN_PLACE, local_work_pair,  2 * NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
@@ -6102,7 +6171,10 @@ void domain_sumCost(void)
       MPI_Allreduce(local_domainCountGas, domainCountGas, NTopleaves, MPI_INT,   MPI_SUM, MPI_COMM_WORLD);
     }
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-    MPI_Allreduce(MPI_IN_PLACE, domainWorkSubcycle, NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
+    if(!fuse_subcycle_allreduce)
+    {
+      MPI_Allreduce(MPI_IN_PLACE, domainWorkSubcycle, NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
+    }
 #endif
 #endif
   }
@@ -6157,30 +6229,28 @@ static const double DOMAIN_EXTENT_PADDING_FACTOR = 1.01;
 void domain_findExtent(void)
 {
   int i, j;
-  double len, xmin[3], xmax[3], xmin_glob[3], xmax_glob[3];
+  double len, xmin_glob[3], xmax_glob[3];
 
   /* determine local extension */
-  for(j = 0; j < 3; j++)
-    {
-      xmin[j] = MAX_REAL_NUMBER;
-      xmax[j] = -MAX_REAL_NUMBER;
-    }
-
+  double xmin0 = MAX_REAL_NUMBER, xmin1 = MAX_REAL_NUMBER, xmin2 = MAX_REAL_NUMBER;
+  double xmax0 = -MAX_REAL_NUMBER, xmax1 = -MAX_REAL_NUMBER, xmax2 = -MAX_REAL_NUMBER;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(min:xmin0,xmin1,xmin2) reduction(max:xmax0,xmax1,xmax2) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, NumPart))
+#endif
   for(i = 0; i < NumPart; i++)
     {
 #ifdef SUBFIND
       if(GrNr >= 0 && P[i].GrNr != GrNr) {continue;}
 #endif
-
-      for(j = 0; j < 3; j++)
-	{
-	  if(xmin[j] > P[i].Pos[j]) {xmin[j] = P[i].Pos[j];}
-	  if(xmax[j] < P[i].Pos[j]) {xmax[j] = P[i].Pos[j];}
-	}
+      const double p0 = P[i].Pos[0], p1 = P[i].Pos[1], p2 = P[i].Pos[2];
+      if(p0 < xmin0) {xmin0 = p0;} if(p0 > xmax0) {xmax0 = p0;}
+      if(p1 < xmin1) {xmin1 = p1;} if(p1 > xmax1) {xmax1 = p1;}
+      if(p2 < xmin2) {xmin2 = p2;} if(p2 > xmax2) {xmax2 = p2;}
     }
-
-  MPI_Allreduce(xmin, xmin_glob, 3, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
-  MPI_Allreduce(xmax, xmax_glob, 3, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+  double loc_ext[6] = {xmin0, xmin1, xmin2, -xmax0, -xmax1, -xmax2};
+  double glob_ext[6];
+  MPI_Allreduce(loc_ext, glob_ext, 6, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+  for(j = 0; j < 3; j++) {xmin_glob[j] = glob_ext[j]; xmax_glob[j] = -glob_ext[3 + j];}
 
   len = 0;
   for(j = 0; j < 3; j++) {if(xmax_glob[j] - xmin_glob[j] > len) {len = xmax_glob[j] - xmin_glob[j];}}

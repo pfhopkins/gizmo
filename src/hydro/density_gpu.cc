@@ -163,6 +163,86 @@ static int g_substep_dev_cells_active = 0;
 static int g_substep_dirty_prefix_max = 0;
 static int g_substep_prepacked_act_rows = 0;
 static int g_substep_ghost_sync_all   = 0;
+static int g_substep_direct_ghost_recv_en = 0;
+/* While g_substep_host_ghosts_stale == 1, g_substep_dev_cells holds the authoritative ghost
+ * radiation state and host CellP[ghost] is stale; any host-driven unpack or sync_cells fallback
+ * MUST first call hydro_substep_dev_cache_flush_ghosts_to_host() before reading/merging CellP. */
+static int g_substep_ghost_direct_synced  = 0;
+static int g_substep_host_ghosts_stale    = 0;
+#ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
+struct transport_substep_ghost_wire_dyn {
+    int slot;
+    MyFloat Rad_E_gamma_Pred[N_RT_FREQ_BINS];
+    Vec3<MyFloat> Rad_Flux_Pred[N_RT_FREQ_BINS];
+    MyFloat Rad_Kappa_IR;
+    MyFloat Radiation_Temperature;
+};
+static_assert(sizeof(struct transport_substep_ghost_wire_dyn) <= sizeof(struct transport_substep_cell_dyn),
+              "transport_substep_ghost_wire_dyn must fit inside g_substep_dev_dyn/host_dyn slots");
+/* Open-addressed sparse set of unique ghost slots written by direct GPU unpack since the
+ * last flush/pack: O(1) amortized insert with geometric growth, zero duplicates across
+ * sub-steps, and zero O(NumPart)/full-halo allocation on tiny-N steps or fallback flush. */
+struct SubstepDirectDirtySet {
+    std::vector<int> slots;
+    std::vector<uint32_t> buckets; /* occupied bucket index in ht for each inserted slot */
+    std::vector<int> ht; /* power-of-2 table, -1 = empty */
+    static inline uint32_t hash_slot(int s) {
+        uint32_t h = (uint32_t)s;
+        h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16;
+        return h;
+    }
+    void clear() {
+        for(uint32_t b : buckets) {ht[b] = -1;}
+        slots.clear();
+        buckets.clear();
+    }
+    void release() {
+        std::vector<int>().swap(slots);
+        std::vector<uint32_t>().swap(buckets);
+        std::vector<int>().swap(ht);
+    }
+    void reserve_for(size_t add_n) {
+        const size_t need = slots.size() + add_n;
+        if(need == 0) {return;}
+        if(need > slots.capacity()) {
+            const size_t dbl = slots.capacity() * (size_t)2;
+            const size_t cap = std::max(need, std::max((size_t)64, dbl));
+            slots.reserve(cap);
+        }
+        if(need > buckets.capacity()) {
+            const size_t dbl = buckets.capacity() * (size_t)2;
+            const size_t cap = std::max(need, std::max((size_t)64, dbl));
+            buckets.reserve(cap);
+        }
+        if(need * 2ULL > ht.size()) {
+            size_t new_cap = ht.empty() ? 128ULL : (ht.size() * 2ULL);
+            while(new_cap < need * 2ULL) {new_cap <<= 1;}
+            std::vector<int> new_ht(new_cap, -1);
+            const uint32_t mask = (uint32_t)(new_cap - 1);
+            for(size_t i = 0; i < slots.size(); i++) {
+                const int s = slots[i];
+                uint32_t idx = hash_slot(s) & mask;
+                while(new_ht[idx] != -1) {idx = (idx + 1u) & mask;}
+                new_ht[idx] = s;
+                buckets[i] = idx;
+            }
+            ht.swap(new_ht);
+        }
+    }
+    void insert_unchecked(int s) {
+        const uint32_t mask = (uint32_t)(ht.size() - 1);
+        uint32_t idx = hash_slot(s) & mask;
+        while(ht[idx] != -1) {
+            if(ht[idx] == s) {return;}
+            idx = (idx + 1u) & mask;
+        }
+        ht[idx] = s;
+        slots.push_back(s);
+        buckets.push_back(idx);
+    }
+};
+static SubstepDirectDirtySet g_substep_direct_dirty_slots;
+#endif
 static std::vector<int> g_substep_ghost_idx_buf;
 static std::vector<int> g_substep_touched_slots;
 static std::vector<int> g_substep_touched_ghosts;
@@ -337,6 +417,9 @@ static void hydro_substep_host_buffers_free(void)
     std::vector<int>().swap(g_substep_ghost_idx_buf);
     std::vector<int>().swap(g_substep_touched_slots);
     std::vector<int>().swap(g_substep_touched_ghosts);
+#ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
+    g_substep_direct_dirty_slots.release();
+#endif
     g_substep_touch_active = 0;
 }
 
@@ -371,6 +454,12 @@ static void hydro_substep_cells_release(bool already_fenced = false)
     g_substep_dirty_prefix_max = 0;
     g_substep_prepacked_act_rows = 0;
     g_substep_ghost_sync_all = 0;
+    g_substep_direct_ghost_recv_en = 0;
+    g_substep_ghost_direct_synced = 0;
+    g_substep_host_ghosts_stale = 0;
+#ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
+    g_substep_direct_dirty_slots.release();
+#endif
     g_substep_touch_active = 0;
     std::vector<int>().swap(g_substep_ghost_idx_buf);
     const size_t dyn_b  = (size_t)g_substep_host_dyn_cap  * sizeof(struct transport_substep_cell_dyn);
@@ -1195,11 +1284,272 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
     g_substep_dirty_prefix_max = 0;
     g_substep_prepacked_act_rows = 0;
     g_substep_ghost_sync_all = 0;
+    g_substep_ghost_direct_synced = 0;
+    g_substep_host_ghosts_stale = 0;
+#ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
+    g_substep_direct_dirty_slots.clear();
+#endif
     g_substep_first_any_inactive_local = any_inactive;
     return 1;
 #else
     (void)P_host; (void)CellP_host; (void)n_gas; (void)num_local; (void)num_ghosts;
     (void)active_host; (void)n_rows_all; (void)offsets_host; (void)neighbors_host;
+    return 0;
+#endif
+}
+
+void hydro_substep_dev_cache_set_direct_ghost_recv(int enabled)
+{
+#ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
+    g_substep_direct_ghost_recv_en = enabled ? 1 : 0;
+    if(!enabled) {g_substep_ghost_direct_synced = 0;}
+#else
+    (void)enabled;
+#endif
+}
+
+int hydro_substep_dev_cache_flush_ghosts_to_host(struct gas_cell_data *CellP_host, int num_local, int num_ghosts)
+{
+#ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
+    g_substep_ghost_direct_synced = 0;
+    if(!g_substep_host_ghosts_stale) {return 1;}
+    if(num_ghosts <= 0) {
+        g_substep_host_ghosts_stale = 0;
+        g_substep_direct_dirty_slots.clear();
+        return 1;
+    }
+    if(!CellP_host || !g_substep_dev_cells_active || !g_substep_dev_cells_packed || !g_substep_dev_cells
+       || !g_substep_dev_dyn || !g_substep_host_dyn || g_substep_dev_dyn_cap <= 0
+       || num_local < 0 || (num_local + num_ghosts) > g_substep_dev_cells_slots) {
+        gizmo_request_controlled_stop(7718, "hydro_substep_dev_cache_flush_ghosts_to_host: stale ghosts cannot be flushed without valid device cell cache",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        hydro_substep_cells_release();
+        return 0;
+    }
+    /* Compacts slots in place without moving buckets; every exit path below calls clear() or release() before any insert/rehash. */
+    const int ghost_hi = num_local + num_ghosts;
+    size_t write_pos = 0;
+    for(size_t i = 0; i < g_substep_direct_dirty_slots.slots.size(); i++) {
+        const int s = g_substep_direct_dirty_slots.slots[i];
+        if(s >= num_local && s < ghost_hi) {g_substep_direct_dirty_slots.slots[write_pos++] = s;}
+    }
+    if(write_pos == 0) {
+        g_substep_direct_dirty_slots.clear();
+        g_substep_host_ghosts_stale = 0;
+        return 1;
+    }
+    Kokkos::DefaultExecutionSpace exec;
+    auto fail_flush = [&](const char *msg) -> int {
+        try { exec.fence("hydro_substep_flush_gh_err"); }
+        catch(const std::exception &e) {
+            char fmsg[256];
+            snprintf(fmsg, sizeof(fmsg), "%s (recovery fence failed: %s)", msg, e.what());
+            gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+        }
+        g_substep_host_dyn_inflight = 0;
+        gizmo_request_controlled_stop(90009001, msg, __FILE__, __LINE__, __FUNCTION__);
+        hydro_substep_cells_release(/*already_fenced=*/true);
+        return 0;
+    };
+    if(g_substep_host_dyn_inflight) {
+        try { exec.fence("hydro_substep_flush_gh_reuse"); }
+        catch(const std::exception &) {
+            return fail_flush("hydro_substep_dev_cache_flush_ghosts_to_host: staging reuse fence failed");
+        }
+        g_substep_host_dyn_inflight = 0;
+    }
+    g_substep_prepacked_act_rows = 0; /* staging below reuses host_dyn; sync_cells repacks from CellP */
+    struct transport_substep_ghost_wire_dyn *h_gh = (struct transport_substep_ghost_wire_dyn *)g_substep_host_dyn;
+    struct transport_substep_ghost_wire_dyn *d_gh = (struct transport_substep_ghost_wire_dyn *)g_substep_dev_dyn;
+    const struct transport_substep_cell_compact *cells = g_substep_dev_cells;
+    const int max_slots = g_substep_dev_cells_slots;
+    const size_t chunk_cap = (size_t)g_substep_dev_dyn_cap;
+    const int *dirty = g_substep_direct_dirty_slots.slots.data();
+    for(size_t off = 0; off < write_pos; off += chunk_cap) {
+        const int cnt = (int)((write_pos - off < chunk_cap) ? (write_pos - off) : chunk_cap);
+        for(int q = 0; q < cnt; q++) {h_gh[q].slot = dirty[off + (size_t)q];}
+        if(g_substep_host_dyn_pinned) {
+            try {
+                Kokkos::View<struct transport_substep_ghost_wire_dyn *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v(d_gh, (size_t)cnt);
+                Kokkos::View<const struct transport_substep_ghost_wire_dyn *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v(h_gh, (size_t)cnt);
+                Kokkos::deep_copy(exec, d_v, h_v);
+            } catch(const std::exception &) {
+                return fail_flush("hydro_substep_dev_cache_flush_ghosts_to_host: slot H2D failed");
+            }
+        } else {
+            if(!gizmo_gpu_copy_to_device_staged(d_gh, h_gh, (size_t)cnt * sizeof(struct transport_substep_ghost_wire_dyn))) {
+                return fail_flush("hydro_substep_dev_cache_flush_ghosts_to_host: staged slot H2D failed");
+            }
+        }
+        try {
+            struct transport_substep_ghost_wire_dyn *gh = d_gh;
+            Kokkos::parallel_for("hydro_substep_gather_ghost_wire", cnt, KOKKOS_LAMBDA(int q) {
+                const int s = gh[q].slot;
+                if(s < 0 || s >= max_slots) {return;}
+                const struct transport_substep_cell_compact &src = cells[s];
+                struct transport_substep_ghost_wire_dyn &dst = gh[q];
+                for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                    dst.Rad_E_gamma_Pred[kf] = (MyFloat)src.Rad_E_gamma_Pred[kf];
+                    dst.Rad_Flux_Pred[kf]    = Vec3<MyFloat>{(MyFloat)src.Rad_Flux_Pred[kf][0],
+                                                             (MyFloat)src.Rad_Flux_Pred[kf][1],
+                                                             (MyFloat)src.Rad_Flux_Pred[kf][2]};
+                }
+                dst.Rad_Kappa_IR          = (MyFloat)src.Rad_Kappa[RT_FREQ_BIN_INFRARED];
+                dst.Radiation_Temperature = (MyFloat)src.Radiation_Temperature;
+            });
+        } catch(const std::exception &) {
+            return fail_flush("hydro_substep_dev_cache_flush_ghosts_to_host: gather kernel launch failed");
+        }
+        if(g_substep_host_dyn_pinned) {
+            try {
+                Kokkos::View<struct transport_substep_ghost_wire_dyn *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v(h_gh, (size_t)cnt);
+                Kokkos::View<const struct transport_substep_ghost_wire_dyn *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v(d_gh, (size_t)cnt);
+                Kokkos::deep_copy(exec, h_v, d_v);
+                exec.fence("hydro_substep_flush_gh_dl");
+            } catch(const std::exception &) {
+                return fail_flush("hydro_substep_dev_cache_flush_ghosts_to_host: pinned D2H failed");
+            }
+        } else {
+            if(!gizmo_gpu_copy_from_device_staged(h_gh, d_gh, (size_t)cnt * sizeof(struct transport_substep_ghost_wire_dyn))) {
+                hydro_substep_cells_release(/*already_fenced=*/true);
+                return 0;
+            }
+        }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, cnt))
+#endif
+        for(int q = 0; q < cnt; q++) {
+            const int s = h_gh[q].slot;
+            if(s < num_local || s >= ghost_hi) {continue;}
+            struct gas_cell_data &dst = CellP_host[s];
+            const struct transport_substep_ghost_wire_dyn &src = h_gh[q];
+            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                dst.Rad_E_gamma_Pred[kf] = src.Rad_E_gamma_Pred[kf];
+                dst.Rad_Flux_Pred[kf]    = src.Rad_Flux_Pred[kf];
+            }
+            dst.Rad_Kappa[RT_FREQ_BIN_INFRARED] = src.Rad_Kappa_IR;
+            dst.Radiation_Temperature           = src.Radiation_Temperature;
+        }
+    }
+    g_substep_direct_dirty_slots.clear();
+    g_substep_host_ghosts_stale = 0;
+    return 1;
+#else
+    (void)CellP_host; (void)num_local; (void)num_ghosts;
+    return 1;
+#endif
+}
+
+int hydro_substep_dev_cache_unpack_ghosts_direct(const int *slots, const char *buf, int n, size_t rb)
+{
+#ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
+    if(!g_substep_direct_ghost_recv_en || !g_substep_dev_cells_active || !g_substep_dev_cells_packed
+       || g_substep_ghost_sync_all || g_substep_prepacked_act_rows > 0
+       || !g_substep_dev_dyn || !g_substep_host_dyn) {
+        return 0;
+    }
+    if(rb != TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE_BYTES) {
+        gizmo_request_controlled_stop(7718, "hydro_substep_dev_cache_unpack_ghosts_direct: wire record size mismatch",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        g_substep_ghost_direct_synced = 1;
+        return 1;
+    }
+    if(n < 0 || n > g_substep_dev_dyn_cap) {
+        g_substep_ghost_direct_synced = 0;
+        g_substep_ghost_sync_all = 1;
+        return 0;
+    }
+    if(n == 0) {
+        g_substep_ghost_direct_synced = 1;
+        return 1;
+    }
+    if(!slots || !buf) {
+        g_substep_ghost_direct_synced = 0;
+        g_substep_ghost_sync_all = 1;
+        return 0;
+    }
+    const int max_slots = g_substep_dev_cells_slots;
+    try { g_substep_direct_dirty_slots.reserve_for((size_t)n); }
+    catch(const std::bad_alloc &) {
+        g_substep_ghost_direct_synced = 0;
+        g_substep_ghost_sync_all = 1;
+        return 0;
+    }
+    Kokkos::DefaultExecutionSpace exec;
+    auto fail_direct_recv = [&](const char *msg) -> int {
+        try { exec.fence("hydro_substep_direct_gh_err"); }
+        catch(const std::exception &e) {
+            char fmsg[256];
+            snprintf(fmsg, sizeof(fmsg), "%s (recovery fence failed: %s)", msg, e.what());
+            gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+        }
+        g_substep_host_dyn_inflight = 0;
+        gizmo_request_controlled_stop(90009001, msg, __FILE__, __LINE__, __FUNCTION__);
+        g_substep_ghost_direct_synced = 1;
+        return 1; /* handled via controlled stop; never throw across MPI P2P boundary */
+    };
+    if(g_substep_host_dyn_inflight) {
+        try { exec.fence("hydro_substep_direct_gh_reuse"); }
+        catch(const std::exception &) {
+            return fail_direct_recv("hydro_substep_dev_cache_unpack_ghosts_direct: staging reuse fence failed");
+        }
+        g_substep_host_dyn_inflight = 0;
+    }
+    struct transport_substep_ghost_wire_dyn *h_gh = (struct transport_substep_ghost_wire_dyn *)g_substep_host_dyn;
+    struct transport_substep_ghost_wire_dyn *d_gh = (struct transport_substep_ghost_wire_dyn *)g_substep_dev_dyn;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n))
+#endif
+    for(int k = 0; k < n; k++) {
+        const int s = slots[k];
+        h_gh[k].slot = (s >= 0 && s < max_slots) ? s : -1;
+        if(h_gh[k].slot < 0) {continue;}
+        const char *p = buf + (size_t)k * TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE_BYTES;
+        transport_substep_direct_ghost_unpack_wire(p, h_gh[k].Rad_E_gamma_Pred, &h_gh[k].Rad_Kappa_IR,
+                                                   &h_gh[k].Radiation_Temperature, h_gh[k].Rad_Flux_Pred);
+    }
+    if(g_substep_host_dyn_pinned) {
+        try {
+            Kokkos::View<struct transport_substep_ghost_wire_dyn *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v(d_gh, (size_t)n);
+            Kokkos::View<const struct transport_substep_ghost_wire_dyn *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v(h_gh, (size_t)n);
+            Kokkos::deep_copy(exec, d_v, h_v);
+            g_substep_host_dyn_inflight = 1;
+        } catch(const std::exception &) {
+            return fail_direct_recv("hydro_substep_dev_cache_unpack_ghosts_direct: pinned H2D failed");
+        }
+    } else {
+        if(!gizmo_gpu_copy_to_device_staged(d_gh, h_gh, (size_t)n * sizeof(struct transport_substep_ghost_wire_dyn))) {
+            return fail_direct_recv("hydro_substep_dev_cache_unpack_ghosts_direct: staged H2D failed");
+        }
+        g_substep_host_dyn_inflight = 0;
+    }
+    try {
+        struct transport_substep_cell_compact *cells = g_substep_dev_cells;
+        const struct transport_substep_ghost_wire_dyn *gh = d_gh;
+        Kokkos::parallel_for("hydro_substep_scatter_ghost_wire", n, KOKKOS_LAMBDA(int q) {
+            const int s = gh[q].slot;
+            if(s < 0 || s >= max_slots) {return;}
+            struct transport_substep_cell_compact &dst = cells[s];
+            const struct transport_substep_ghost_wire_dyn &src = gh[q];
+            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                dst.Rad_E_gamma_Pred[kf] = src.Rad_E_gamma_Pred[kf];
+                dst.Rad_Flux_Pred[kf]    = src.Rad_Flux_Pred[kf];
+            }
+            dst.Rad_Kappa[RT_FREQ_BIN_INFRARED] = src.Rad_Kappa_IR;
+            dst.Radiation_Temperature           = src.Radiation_Temperature;
+        });
+    } catch(const std::exception &) {
+        return fail_direct_recv("hydro_substep_dev_cache_unpack_ghosts_direct: scatter kernel launch failed");
+    }
+    for(int k = 0; k < n; k++) {
+        const int s = slots[k];
+        if(s >= 0 && s < max_slots) {g_substep_direct_dirty_slots.insert_unchecked(s);}
+    }
+    g_substep_ghost_direct_synced = 1;
+    g_substep_host_ghosts_stale   = 1;
+    return 1;
+#else
+    (void)slots; (void)buf; (void)n; (void)rb;
     return 0;
 #endif
 }
@@ -1336,16 +1686,28 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
         g_substep_dirty_prefix_max = 0;
         g_substep_prepacked_act_rows = 0;
         g_substep_ghost_sync_all = 0;
+        g_substep_ghost_direct_synced = 0;
+        g_substep_host_ghosts_stale = 0;
+#ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
+        g_substep_direct_dirty_slots.clear();
+#endif
         return;
     }
     /* Local rows updated on CPU (e.g. gradient refresh or CPU-fallback kick) must be uploaded;
      * rows updated by transport_subcycle_kick_gpu were already written directly into g_substep_dev_cells. */
+    const int direct_synced = g_substep_ghost_direct_synced;
+    g_substep_ghost_direct_synced = 0;
+    if(!direct_synced && g_substep_host_ghosts_stale) {
+        if(!hydro_substep_dev_cache_flush_ghosts_to_host(CellP_host, num_local, num_ghosts)) {
+            return;
+        }
+    }
     if(n_rows_grad_dirty > 0) {
         g_substep_prepacked_act_rows = 0;
         if(n_rows_grad_dirty > g_substep_dirty_prefix_max) {g_substep_dirty_prefix_max = n_rows_grad_dirty;}
     }
     if(n_rows_now <= 0) {
-        if(num_ghosts > 0) {g_substep_ghost_sync_all = 1;}
+        if(num_ghosts > 0 && !direct_synced) {g_substep_ghost_sync_all = 1;}
         return;
     }
 
@@ -1360,7 +1722,11 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
     const bool stride_filt = (num_ghosts > 0 && filter_active && !g_substep_ghost_sync_all
                               && slot_stride != nullptr && filter_s_a >= 0);
     bool use_ghost_filter = (num_ghosts > 0 && (stride_filt || use_touched_ghosts));
-    if(use_ghost_filter) {
+    if(direct_synced) {
+        n_gh_up = 0;
+        use_ghost_filter = false;
+        g_substep_ghost_sync_all = 0;
+    } else if(use_ghost_filter) {
         if(!stride_filt) {g_substep_ghost_sync_all = 0;}
         g_substep_ghost_idx_buf.clear();
         try {
@@ -1604,7 +1970,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
             unsigned char *k_row_wakeup = d_row_wakeup;
             int *k_any_wakeup = d_any_wakeup;
 
-            gizmo_gpu_kernel_launch("hydro_substep_first_compact_kernel", num_active, KOKKOS_LAMBDA(int aa) {
+            auto first_body = KOKKOS_LAMBDA(int aa) {
                 const int ii = active[aa];
                 const struct transport_substep_cell_compact &ci = cells[ii];
                 const struct transport_substep_cell_geom &gi = gcells[ii];
@@ -1732,8 +2098,10 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                         geom_slot->Face_Area_Vec[1] = Face_Area_Vec[1];
                         geom_slot->Face_Area_Vec[2] = Face_Area_Vec[2];
                         geom_slot->half_dfvel       = half_dfvel;
+#ifndef HYDRO_PAIR_SUBSTEP_GEOM_RT_ONLY
                         geom_slot->vsig             = 0.0;
                         geom_slot->r                = kernel.r;
+#endif
                         geom_slot->Particle_Size_j  = Particle_Size_j;
                         geom_slot->Face_Area_Norm   = Face_Area_Norm;
                     }
@@ -1761,7 +2129,17 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                     k_row_wakeup[aa] = 1;
                     Kokkos::atomic_store(k_any_wakeup, 1);
                 }
-            });
+            };
+#ifdef __HIPCC__
+            {
+                Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 2>> first_pol(0, num_active);
+                Kokkos::parallel_for("hydro_substep_first_compact_kernel", first_pol, first_body);
+                Kokkos::fence();
+                gizmo_gpu_check_last_error("hydro_substep_first_compact_kernel", num_active);
+            }
+#else
+            gizmo_gpu_kernel_launch("hydro_substep_first_compact_kernel", num_active, first_body);
+#endif
 
             if(g_substep_defer_out_dl && use_direct_cellp) {
                 /* Outputs remain in g_substep_dev_out in device HBM for the HBM kick kernel
@@ -2039,7 +2417,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
 
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
     /* Fast path for later cached-geometry transport sub-steps: reads ONLY device HBM
-     * (frozen CSR + compact ~312 B cell snapshot + cached 64 B pair geometry) and writes
+     * (frozen CSR + compact ~312 B cell snapshot + cached 48/64 B pair geometry) and writes
      * ONLY compact outputs in HBM, avoiding all arena acquisition and CellP XNACK traffic. */
     if(!exec_on_host && use_cached_kernel && gizmo_gpu_default_space_is_host() == 0
        && g_substep_dev_csr_active && g_substep_dev_cells_active && g_substep_dev_cells_packed
@@ -2110,10 +2488,24 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
             if(defer_dl) {
                 /* Enqueue asynchronously on default in-order stream; the HBM kick kernel
                  * runs next on the same stream and owns the fence + device error check. */
+#ifdef __HIPCC__
+                Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 2>> cached_pol(0, num_active);
+                Kokkos::parallel_for("hydro_substep_cached_compact_kernel", cached_pol, cached_body);
+#else
                 Kokkos::parallel_for("hydro_substep_cached_compact_kernel", num_active, cached_body);
+#endif
                 return;
             }
+#ifdef __HIPCC__
+            {
+                Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 2>> cached_pol(0, num_active);
+                Kokkos::parallel_for("hydro_substep_cached_compact_kernel", cached_pol, cached_body);
+                Kokkos::fence();
+                gizmo_gpu_check_last_error("hydro_substep_cached_compact_kernel", num_active);
+            }
+#else
             gizmo_gpu_kernel_launch("hydro_substep_cached_compact_kernel", num_active, cached_body);
+#endif
             g_substep_host_dyn_inflight = 0;
             if(g_substep_host_out_pinned) {
                 Kokkos::View<struct transport_substep_out *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v(g_substep_host_out, (size_t)num_active);

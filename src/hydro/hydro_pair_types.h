@@ -53,18 +53,30 @@
 #define HYDRO_PAIR_SUBSTEP_CACHED_GEOM
 #endif
 
-/* Compact 64-byte POD caching frozen pair geometry from transport sub-step 0
- * for the prefix of CSR pairs that execute on later sub-steps (s > 0). */
+/* Compact POD caching frozen pair geometry from transport sub-step 0
+ * for the prefix of CSR pairs that execute on later sub-steps (s > 0).
+ * Without COSMIC_RAY_FLUID, r and vsig are never read by the cached RT evaluator,
+ * so the struct shrinks from 64 B -> 48 B (25% less HBM footprint & pair bandwidth). */
+#if !defined(COSMIC_RAY_FLUID)
+#define HYDRO_PAIR_SUBSTEP_GEOM_RT_ONLY 1
+#endif
 struct transport_substep_pair_geom {
     double Face_Area_Vec[3];
     double Face_Area_Norm;   /* 0.0 sentinel: pair skipped or zero face */
     double half_dfvel;       /* 0.5 * fabs(face_vel_i - face_vel_j) */
+#ifndef HYDRO_PAIR_SUBSTEP_GEOM_RT_ONLY
     double vsig;             /* kernel.vsig from sub-step 0 Riemann solve */
     double r;                /* kernel.r */
+#endif
     double Particle_Size_j;  /* cell size of neighbor j */
 };
+#ifdef HYDRO_PAIR_SUBSTEP_GEOM_RT_ONLY
+static_assert(sizeof(struct transport_substep_pair_geom) == 48,
+              "RT-only transport_substep_pair_geom must be 48 bytes");
+#else
 static_assert(sizeof(struct transport_substep_pair_geom) == 64,
               "transport_substep_pair_geom must be 64 bytes");
+#endif
 static_assert(std::is_trivially_copyable<struct transport_substep_pair_geom>::value,
               "transport_substep_pair_geom must be trivially copyable");
 static_assert(std::is_standard_layout<struct transport_substep_pair_geom>::value,
@@ -266,6 +278,42 @@ struct transport_substep_cell_geom {
     !defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION) && \
     !defined(HYDRO_MULTIFLUID_DM) && !defined(COOLING_OPERATOR_SPLIT)
 #define TRANSPORT_SUBSTEP_KICK_COMPACT_HBM
+#if !defined(TRANSPORT_SUBCYCLE_COOLING) && !defined(RT_EVOLVE_INTENSITIES)
+#define TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE 1
+/* Single-source-of-truth wire layout shared by transport_subcycle.cc, cooling.cc (kick export),
+ * and density_gpu.cc (direct GPU ghost unpack). Field order matches transport_substep_ghost_fields. */
+static constexpr size_t TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE_BYTES =
+      sizeof(MyFloat) * N_RT_FREQ_BINS
+    + sizeof(MyFloat)
+    + sizeof(MyFloat)
+    + sizeof(Vec3<MyFloat>) * N_RT_FREQ_BINS;
+
+static inline void transport_substep_direct_ghost_pack_wire(
+    char *dst,
+    const MyFloat rad_e[N_RT_FREQ_BINS],
+    MyFloat kappa_ir,
+    MyFloat rad_temp,
+    const Vec3<MyFloat> rad_flux[N_RT_FREQ_BINS])
+{
+    memcpy(dst, rad_e, sizeof(MyFloat) * N_RT_FREQ_BINS); dst += sizeof(MyFloat) * N_RT_FREQ_BINS;
+    memcpy(dst, &kappa_ir, sizeof(MyFloat));               dst += sizeof(MyFloat);
+    memcpy(dst, &rad_temp, sizeof(MyFloat));               dst += sizeof(MyFloat);
+    memcpy(dst, rad_flux, sizeof(Vec3<MyFloat>) * N_RT_FREQ_BINS);
+}
+
+static inline void transport_substep_direct_ghost_unpack_wire(
+    const char *src,
+    MyFloat rad_e[N_RT_FREQ_BINS],
+    MyFloat *kappa_ir,
+    MyFloat *rad_temp,
+    Vec3<MyFloat> rad_flux[N_RT_FREQ_BINS])
+{
+    memcpy(rad_e, src, sizeof(MyFloat) * N_RT_FREQ_BINS); src += sizeof(MyFloat) * N_RT_FREQ_BINS;
+    memcpy(kappa_ir, src, sizeof(MyFloat));               src += sizeof(MyFloat);
+    memcpy(rad_temp, src, sizeof(MyFloat));               src += sizeof(MyFloat);
+    memcpy(rad_flux, src, sizeof(Vec3<MyFloat>) * N_RT_FREQ_BINS);
+}
+#endif
 #endif
 #endif /* TRANSPORT_SUBSTEP_COMPACT_HBM */
 #endif /* HYDRO_PAIR_SUBSTEP_CACHED_GEOM */

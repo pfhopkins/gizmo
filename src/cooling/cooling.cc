@@ -1125,8 +1125,9 @@ void cooling_parent_routine(void)
     int ran_compact = 0;
     if(!in_place) {
         static const int compact_ladder[3] = {131072, 65536, 32768};
+        const int start_tier = (N_active > 32768 && N_active <= 65536) ? 2 : ((N_active > 65536 && N_active <= 131072) ? 1 : 0);
         int c_batch = 0, c_cap = 0, c_pipe = 0, prev_c = -1;
-        for(int tier = 0; tier < 3; tier++) {
+        for(int tier = start_tier; tier < 3; tier++) {
             const int tb = compact_ladder[tier];
             const int tc = (N_active < tb) ? N_active : tb;
             if(tc <= 0 || tc == prev_c) {continue;}
@@ -4581,11 +4582,10 @@ extern "C" void gizmo_register_all_device_mirror(struct global_data_all_processe
 }
 #endif
 
-/* Central host->device sync. Fences before and after the per-TU mirror
-   copies only when host All bytes or the registered mirror count changed
-   since the previous sync, avoiding redundant double-fences and ~1 MB UVM
-   re-copies across repeated calls within a single step. On host-only Kokkos
-   backends there are no device mirrors, so this is a no-op. */
+/* Central host->device sync. Fences before updating per-TU mirrors only when host All
+   bytes or the registered mirror count changed since the previous sync, avoiding redundant
+   fences and ~1 MB UVM re-copies across repeated calls within a single step. On host-only
+   Kokkos backends there are no device mirrors, so this is a no-op. */
 void gizmo_gpu_sync_all(void) {
 #if defined(GIZMO_GPU_COMPILER)
     const struct global_data_all_processes *host_all = gizmo_host_all_ptr();
@@ -4602,7 +4602,6 @@ void gizmo_gpu_sync_all(void) {
     memcpy(&s_last_synced_all, host_all, sizeof(*host_all));
     s_last_reg_size = reg.size();
     s_has_synced = 1;
-    Kokkos::fence();
 #endif
 }
 
@@ -4704,6 +4703,7 @@ static int g_kick_host_exp_cap    = 0;
 static int g_kick_host_exp_pinned = 0;
 static int *g_kick_host_warn_pin  = nullptr;
 static std::vector<int> g_kick_exp_stamp;
+static std::vector<int> g_kick_cell_to_exp;
 static int g_kick_exp_gen = 0;
 
 static std::vector<int> g_kick_export_rows;
@@ -4711,6 +4711,7 @@ static std::vector<int> g_kick_cell_idx;
 static int g_kick_hbm_active = 0;
 static int g_kick_hbm_rows   = 0;
 static int g_kick_hbm_exp_n  = 0;
+static int g_kick_host_exp_high_n = 0;
 static int g_kick_hbm_dirty  = 0;
 static int g_kick_hbm_streamed = 0;
 static int g_kick_host_dyn_h2d_inflight = 0;
@@ -4730,7 +4731,7 @@ void transport_substep_kick_hbm_release_all(void)
     if(g_kick_dev_exp_buf)    {gizmo_gpu_free_device_unfenced(g_kick_dev_exp_buf);    g_kick_dev_exp_buf = nullptr;}
     if(g_kick_dev_dyn)        {gizmo_gpu_free_device_unfenced(g_kick_dev_dyn);        g_kick_dev_dyn = nullptr;}
     if(g_kick_dev_static)     {gizmo_gpu_free_device_unfenced(g_kick_dev_static);     g_kick_dev_static = nullptr;}
-    g_kick_hbm_active = 0; g_kick_hbm_rows = 0; g_kick_hbm_exp_n = 0; g_kick_hbm_dirty = 0; g_kick_hbm_streamed = 0;
+    g_kick_hbm_active = 0; g_kick_hbm_rows = 0; g_kick_hbm_exp_n = 0; g_kick_host_exp_high_n = 0; g_kick_hbm_dirty = 0; g_kick_hbm_streamed = 0;
     hydro_substep_dev_cache_set_defer_out_dl(0);
     if(g_kick_host_static) {free(g_kick_host_static); g_kick_host_static = nullptr; g_kick_host_static_cap = 0;}
     if(g_kick_host_dyn) {
@@ -4745,6 +4746,7 @@ void transport_substep_kick_hbm_release_all(void)
     }
     if(g_kick_host_warn_pin) {gizmo_gpu_free_pinned_host(g_kick_host_warn_pin); g_kick_host_warn_pin = nullptr;}
     std::vector<int>().swap(g_kick_exp_stamp);
+    std::vector<int>().swap(g_kick_cell_to_exp);
     g_kick_exp_gen = 0;
     std::vector<int>().swap(g_kick_export_rows);
     std::vector<int>().swap(g_kick_cell_idx);
@@ -4764,9 +4766,17 @@ static void transport_substep_kick_hbm_device_release(int already_fenced = 0)
     if(g_kick_dev_exp_buf)    {gizmo_gpu_free_device_unfenced(g_kick_dev_exp_buf);    g_kick_dev_exp_buf = nullptr;}
     if(g_kick_dev_dyn)        {gizmo_gpu_free_device_unfenced(g_kick_dev_dyn);        g_kick_dev_dyn = nullptr;}
     if(g_kick_dev_static)     {gizmo_gpu_free_device_unfenced(g_kick_dev_static);     g_kick_dev_static = nullptr;}
+    for(size_t q = 0; q < g_kick_export_rows.size(); q++) {
+        const int aa = g_kick_export_rows[q];
+        if(aa >= 0 && aa < (int)g_kick_cell_idx.size()) {
+            const int ci = g_kick_cell_idx[(size_t)aa];
+            if(ci >= 0 && ci < (int)g_kick_cell_to_exp.size()) {g_kick_cell_to_exp[(size_t)ci] = -1;}
+        }
+    }
     g_kick_hbm_active = 0;
     g_kick_hbm_rows   = 0;
     g_kick_hbm_exp_n  = 0;
+    g_kick_host_exp_high_n = 0;
     g_kick_hbm_dirty  = 0;
     g_kick_hbm_streamed = 0;
     g_kick_export_rows.clear();
@@ -5054,6 +5064,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
         if(send_idx != nullptr && n_send > 0 && stamp_span > 0) {
             try {
                 if((int)g_kick_exp_stamp.size() < stamp_span) {g_kick_exp_stamp.assign((size_t)stamp_span, 0); g_kick_exp_gen = 0;}
+                if((int)g_kick_cell_to_exp.size() < stamp_span) {g_kick_cell_to_exp.resize((size_t)stamp_span, -1);}
                 if(g_kick_exp_gen == INT_MAX) {std::fill(g_kick_exp_stamp.begin(), g_kick_exp_stamp.end(), 0); g_kick_exp_gen = 0;}
                 const int gen = ++g_kick_exp_gen;
                 for(int q = 0; q < n_send; q++) {
@@ -5066,6 +5077,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                     const int i = active_indices[aa];
                     if(i >= 0 && i < stamp_span && g_kick_exp_stamp[(size_t)i] == gen) {
                         g_kick_export_rows.push_back(aa);
+                        g_kick_cell_to_exp[(size_t)i] = q_exp;
                         row_to_exp_slot[aa] = q_exp++;
                     }
                 }
@@ -5927,6 +5939,8 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
             transport_substep_kick_hbm_device_release();
             return 1;
         }
+        if(n_exp_now > g_kick_host_exp_high_n) {g_kick_host_exp_high_n = n_exp_now;}
+#ifndef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_exp_now))
 #endif
@@ -5942,8 +5956,36 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
             CellP_host[i].Radiation_Temperature           = src.Radiation_Temperature;
             CellP_host[i].Dust_Temperature                = src.Dust_Temperature;
         }
+#endif
     }
     return 1;
+}
+
+int transport_substep_kick_hbm_try_pack_ghost(int index, char *dst, size_t rb)
+{
+#ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
+    if(!g_kick_hbm_active) {return 0;}
+    if(rb != TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE_BYTES) {
+        gizmo_request_controlled_stop(7718, "transport_substep_kick_hbm_try_pack_ghost: wire record size mismatch",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        memset(dst, 0, rb);
+        return 1;
+    }
+    if(!g_kick_host_exp_buf || index < 0 || index >= (int)g_kick_cell_to_exp.size()) {
+        return 0;
+    }
+    const int q = g_kick_cell_to_exp[(size_t)index];
+    if(q < 0 || q >= g_kick_host_exp_high_n || g_kick_host_exp_buf[q].cell_idx != index) {
+        return 0;
+    }
+    const struct transport_substep_kick_ghost_export &src = g_kick_host_exp_buf[q];
+    transport_substep_direct_ghost_pack_wire(dst, src.Rad_E_gamma_Pred, src.Rad_Kappa_IR,
+                                             src.Radiation_Temperature, src.Rad_Flux_Pred);
+    return 1;
+#else
+    (void)index; (void)dst; (void)rb;
+    return 0;
+#endif
 }
 #else
 void transport_substep_kick_hbm_release_all(void) {}
@@ -5951,5 +5993,6 @@ int  transport_substep_kick_hbm_is_active(void) {return 0;}
 int  transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, struct gas_cell_data *CellP_host) {(void)P_host; (void)CellP_host; return 1;}
 int  transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_cell_data *CellP_host, const int *active_indices, int n_rows_all) {(void)P_host; (void)CellP_host; (void)active_indices; (void)n_rows_all; return 0;}
 int  transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell_data *CellP_host, int n_act, double sub_frac, struct transport_level_rows levels_now, int use_levels, int is_last_round) {(void)P_host; (void)CellP_host; (void)n_act; (void)sub_frac; (void)levels_now; (void)use_levels; (void)is_last_round; return 0;}
+int  transport_substep_kick_hbm_try_pack_ghost(int index, char *dst, size_t rb) {(void)index; (void)dst; (void)rb; return 0;}
 #endif /* TRANSPORT_SUBSTEP_KICK_COMPACT_HBM */
 #endif /* TRANSPORT_SUBCYCLE */
