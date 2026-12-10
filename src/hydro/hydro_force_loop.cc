@@ -433,6 +433,67 @@ void HydroForceSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
  * walker also called these even on empty steps.
  * ========================================================================== */
 
+/* Compile-time typed compact ghost refresh record for the "pre_hydro_force" corridor
+ * checkpoint: carries every gas_cell_data field written between gizmo_hydro_corridor_begin()
+ * and hydro_force() (hydro_gradient_calc + hydro_force_initial_operations_preloop) that
+ * HydroForceSpec's pair kernel reads on neighbour j. Uncovered intervening writers or
+ * exotic physics modules fall back cleanly to the full ghost_refresh_values() path. */
+#if !defined(TURB_DIFF_DYNAMIC) && !defined(MHD_MODIFIED_GRADIENT) \
+    && !(defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES) && (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES >= 4)) \
+    && !defined(EOS_ELASTIC) && !defined(SOLID_OWN_VELOCITY_GRADIENT) \
+    && !defined(GENERAL_RELATIVITY) && !defined(KERNEL_CRK_FACES) \
+    && !defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION) \
+    && !defined(HYDRO_SPH) && !defined(CBE_INTEGRATOR)
+#define GIZMO_PRE_HYDRO_FORCE_COMPACT_REFRESH 1
+template <typename Visit>
+static inline void pre_hydro_force_ghost_fields(struct gas_cell_data &c, Visit &&visit)
+{
+    visit(c.Gradients);
+#ifdef MHD_CONSTRAINED_GRADIENT
+    visit(c.FlagForConstrainedGradients);
+#endif
+#ifdef CONDUCTION
+    visit(c.Kappa_Conduction);
+#endif
+#ifdef VISCOSITY
+    visit(c.Eta_ShearViscosity);
+    visit(c.Zeta_BulkViscosity);
+#endif
+#ifdef MHD_NON_IDEAL
+    visit(c.Eta_MHD_OhmicResistivity_Coeff);
+    visit(c.Eta_MHD_HallEffect_Coeff);
+    visit(c.Eta_MHD_AmbiPolarDiffusion_Coeff);
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+    visit(c.NonIdealMHDFluxPred);
+#endif
+#endif
+#ifdef TURB_DIFFUSION
+    visit(c.TD_DiffCoeff);
+#endif
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION == 6)
+    visit(c.ParticleVel);
+#endif
+    gizmo_transport_gradient_non_grad_ghost_fields(c, visit);
+}
+static size_t pre_hydro_force_ghost_record_bytes(void)
+{
+    static struct gas_cell_data probe;
+    size_t bytes = 0;
+    pre_hydro_force_ghost_fields(probe, [&](auto &field) {bytes += sizeof(field);});
+    return bytes;
+}
+static void pre_hydro_force_ghost_pack(int index, char *dst)
+{
+    if(P[index].Type != 0 || index >= N_gas) {memset(dst, 0, pre_hydro_force_ghost_record_bytes()); return;}
+    pre_hydro_force_ghost_fields(CellP[index], [&](auto &field) {memcpy(dst, &field, sizeof(field)); dst += sizeof(field);});
+}
+static void pre_hydro_force_ghost_unpack(int index, const char *src)
+{
+    if(P[index].Type != 0) {return;}
+    pre_hydro_force_ghost_fields(CellP[index], [&](auto &field) {memcpy(&field, src, sizeof(field)); src += sizeof(field);});
+}
+#endif
+
 void hydro_force(void)
 {
     cpu_charge(CPU_MISC, measure_time());
@@ -448,7 +509,18 @@ void hydro_force(void)
      * own runner import+cleanup may have torn the corridor pool down — the
      * refresh re-imports and republishes the CSR view, so a fetch before it
      * would be stale. No-op on Mode B / unpublished corridor. */
+#ifdef GIZMO_PRE_HYDRO_FORCE_COMPACT_REFRESH
+    {
+        static const struct ghost_compact_record pre_hydro_rec = {
+            pre_hydro_force_ghost_record_bytes(),
+            pre_hydro_force_ghost_pack,
+            pre_hydro_force_ghost_unpack
+        };
+        gizmo_hydro_corridor_refresh_ghost_values_compact("pre_hydro_force", &pre_hydro_rec);
+    }
+#else
     gizmo_hydro_corridor_refresh_ghost_values("pre_hydro_force");
+#endif
     const nlr_external_csr        *corridor_csr  = gizmo_hydro_corridor_external_csr();
     const GizmoHydroCorridorMode   corridor_mode = gizmo_hydro_corridor_get_mode();
 

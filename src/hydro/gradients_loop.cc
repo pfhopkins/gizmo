@@ -687,6 +687,37 @@ void hydro_transport_gradients_release(void)
  *      per-i purity audit of calculate_and_assign_* first).
  *   7. No final refresh here — hydro_force refreshes at its own top.
  * ========================================================================== */
+#if defined(MHD_CONSTRAINED_GRADIENT)
+/* Compact ghost refresh record for the MHD constrained-gradient between-iter stage
+ * ("mhd_cg_iter"): the grad_iter > 0 kernel (gradient_functions.h:418,469) reads only
+ * Gradients.B (and Gradients.Phi under MIDPOINT) among fields modified between iterations. */
+template <typename Visit>
+static inline void mhd_cg_iter_ghost_fields(struct gas_cell_data &c, Visit &&visit)
+{
+    visit(c.Gradients.B);
+#if defined(DIVBCLEANING_DEDNER) && defined(MHD_CONSTRAINED_GRADIENT_MIDPOINT)
+    visit(c.Gradients.Phi);
+#endif
+}
+static size_t mhd_cg_iter_ghost_record_bytes(void)
+{
+    static struct gas_cell_data probe;
+    size_t bytes = 0;
+    mhd_cg_iter_ghost_fields(probe, [&](auto &field) {bytes += sizeof(field);});
+    return bytes;
+}
+static void mhd_cg_iter_ghost_pack(int index, char *dst)
+{
+    if(P[index].Type != 0 || index >= N_gas) {memset(dst, 0, mhd_cg_iter_ghost_record_bytes()); return;}
+    mhd_cg_iter_ghost_fields(CellP[index], [&](auto &field) {memcpy(dst, &field, sizeof(field)); dst += sizeof(field);});
+}
+static void mhd_cg_iter_ghost_unpack(int index, const char *src)
+{
+    if(P[index].Type != 0) {return;}
+    mhd_cg_iter_ghost_fields(CellP[index], [&](auto &field) {memcpy(&field, src, sizeof(field)); src += sizeof(field);});
+}
+#endif
+
 void hydro_gradient_calc(void)
 {
     cpu_charge(CPU_DENSMISC, measure_time());
@@ -1044,7 +1075,12 @@ void hydro_gradient_calc(void)
 #if defined(MHD_CONSTRAINED_GRADIENT)
         if(grad_iter + 1 < NUMBER_OF_GRADIENT_ITERATIONS && NTask > 1) {
             if(corridor_built_csr) {
-                gizmo_hydro_corridor_refresh_ghost_values("mhd_cg_iter");
+                static const struct ghost_compact_record cg_rec = {
+                    mhd_cg_iter_ghost_record_bytes(),
+                    mhd_cg_iter_ghost_pack,
+                    mhd_cg_iter_ghost_unpack
+                };
+                gizmo_hydro_corridor_refresh_ghost_values_compact("mhd_cg_iter", &cg_rec);
             }
         }
 #endif

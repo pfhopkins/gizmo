@@ -173,7 +173,44 @@ void gizmo_hydro_corridor_begin(void);
  * per MHD-CG iteration), never cache the view across a refresh.
  * `stage` is a short diagnostic label ("pre_gradients", "mhd_cg_iter",
  * "pre_hydro_force"). */
+struct ghost_compact_record;
+
 void gizmo_hydro_corridor_refresh_ghost_values(const char *stage);
+
+/* Compact typed variant of gizmo_hydro_corridor_refresh_ghost_values: on the
+ * fast path (live pool matches corridor epoch), refreshes ONLY the fields in
+ * *rec via ghost_refresh_values_compact(). If the compact refresh fails (e.g.
+ * pool-time guard), falls back softly to full ghost_refresh_values() before
+ * tearing down and rebuilding the CSR. When rec == nullptr or rec->bytes == 0,
+ * behaves identically to gizmo_hydro_corridor_refresh_ghost_values(). */
+void gizmo_hydro_corridor_refresh_ghost_values_compact(const char *stage,
+                                                       const struct ghost_compact_record *rec);
+
+#ifdef __cplusplus
+/* Shared SSOT visitor for non-Gradients transport fields written by
+ * gradient_transport_finalize() (RT opacities, floored IR temperatures,
+ * flux limiters, CR diffusion coefficients) that pair kernels read on
+ * neighbour j. Called by both transport_subcycle.cc and pre_hydro_force
+ * compact ghost refresh so the two contracts cannot drift apart. */
+template <typename CellT, typename Visit>
+static inline void gizmo_transport_gradient_non_grad_ghost_fields(CellT &c, Visit &&visit)
+{
+#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES)
+    visit(c.CosmicRayDiffusionCoeff);   /* cosmic-ray pair flux (kappa_j); evolved with scattering waves */
+#endif
+#ifdef RADTRANSFER
+    visit(c.Rad_Kappa);                 /* radiation pair fluxes (optical depth, diffusion coefficient of j) */
+#ifdef RT_INFRARED
+    visit(c.Radiation_Temperature);     /* rt_kappa() floors both IR temperatures; read by IR pair flux */
+    visit(c.Dust_Temperature);
+#endif
+#endif
+#if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+    visit(c.Rad_Flux_Limiter);          /* diffusion coefficient of j (FLD, OTVET) */
+#endif
+    (void)c; (void)visit;
+}
+#endif
 
 /* For a call site where no owner field a later neighbour-side reader consumes
  * can have been written since the pool was packed: re-import (the FULL path

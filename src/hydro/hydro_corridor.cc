@@ -280,13 +280,18 @@ bool gizmo_hydro_corridor_csr_arrays(const int **rows, int *n_rows, const int64_
     return true;
 }
 
-static void corridor_refresh(const char *stage, bool values_current);
+static void corridor_refresh(const char *stage, bool values_current, const struct ghost_compact_record *rec);
 
-void gizmo_hydro_corridor_refresh_ghost_values(const char *stage) {corridor_refresh(stage, false);}
+void gizmo_hydro_corridor_refresh_ghost_values(const char *stage) {corridor_refresh(stage, false, nullptr);}
 
-void gizmo_hydro_corridor_revalidate_ghost_pool(const char *stage) {corridor_refresh(stage, true);}
+void gizmo_hydro_corridor_refresh_ghost_values_compact(const char *stage, const struct ghost_compact_record *rec)
+{
+    corridor_refresh(stage, false, rec);
+}
 
-static void corridor_refresh(const char *stage, bool values_current)
+void gizmo_hydro_corridor_revalidate_ghost_pool(const char *stage) {corridor_refresh(stage, true, nullptr);}
+
+static void corridor_refresh(const char *stage, bool values_current, const struct ghost_compact_record *rec)
 {
     /* No-op unless the corridor owns a published Mode-A view this step —
      * Mode B / fallback paths keep their own refresh semantics. At NTask==1
@@ -308,6 +313,14 @@ static void corridor_refresh(const char *stage, bool values_current)
     MPI_Allreduce(MPI_IN_PLACE, &same_pool, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);   /* both paths are collective */
     if(same_pool && values_current) {return;}
     if(same_pool) {
+        if(rec && rec->bytes > 0) {
+            if(ghost_refresh_values_compact(rec) == GHOST_REFRESH_OK) {
+                return;
+            }
+            /* Softer fallback: if the compact refresh was refused (e.g. pool
+             * current-time guard), try a full in-place refresh before paying
+             * a full ghost teardown + CSR rebuild. */
+        }
         int refresh_rc = ghost_refresh_values();
         if(refresh_rc == GHOST_REFRESH_OK) {
             return;

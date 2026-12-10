@@ -27,6 +27,7 @@ extern void hydro_evaluate_gpu(struct particle_data *, struct gas_cell_data *,
 #include "../mesh/ghost_symlist_lifecycle.h"   /* gizmo_gradients_prep_symlist (topology build) */
 #include "../mesh/ghost_writeback.h"
 #include "../mesh/ghost_writeback_ops.h"
+#include "../hydro/hydro_corridor.h"           /* gizmo_transport_gradient_non_grad_ghost_fields */
 
 /* The first sub-step's pair evaluation can raise wake-ups on neighbours that are ghost
    copies; their owners take the largest, as after the hydro pass. */
@@ -275,18 +276,7 @@ static void transport_substep_ghost_unpack(int index, const char *src)
 template <typename Visit>
 static inline void transport_gradient_ghost_fields(struct gas_cell_data &c, Visit &&visit)
 {
-#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES)
-    visit(c.CosmicRayDiffusionCoeff);   /* cosmic-ray pair flux (kappa_j); evolved, and carried above, with scattering waves */
-#endif
-#ifdef RT_SOLVER_EXPLICIT
-    visit(c.Rad_Kappa);                 /* radiation pair fluxes (optical depth, diffusion coefficient of j) */
-#ifdef RT_INFRARED
-    visit(c.Radiation_Temperature); visit(c.Dust_Temperature);   /* the opacity call floors them; read by the IR pair flux */
-#endif
-#endif
-#if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
-    visit(c.Rad_Flux_Limiter);          /* diffusion coefficient of j (FLD, OTVET) */
-#endif
+    gizmo_transport_gradient_non_grad_ghost_fields(c, visit);
 #if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && !defined(RT_EVOLVE_FLUX)
     visit(c.Gradients.Rad_E_gamma_ET);  /* face slope of j's radiation energy (FLD, OTVET; the M1 flux reads only its own, RT_ENHANCED_NUMERICAL_DIFFUSION being always defined) */
 #endif
