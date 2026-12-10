@@ -1425,16 +1425,21 @@ extern "C" int gpu_topology_build_copy_particle_topleaf(int *dst_host, int npart
 {
     if(!dst_host || npart <= 0) {return 0;}
     if(g_bfs_num_levels <= 0 || g_topleaf_data_full_npart != npart || !g_particle_topleaf) {return 0;}
+    Kokkos::DefaultExecutionSpace ex;
+    int copy_ok = 1;
     try {
-        Kokkos::DefaultExecutionSpace ex;
         Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hv(dst_host, (size_t) npart);
         Kokkos::View<const int *, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dv(g_particle_topleaf, (size_t) npart);
         Kokkos::deep_copy(ex, hv, dv);
         ex.fence("gpu_topology_copy_particle_topleaf");
-        return 1;
     } catch(...) {
+        copy_ok = 0;
+    }
+    if(!copy_ok) {
+        topo_drain_or_abort(ex, "gpu_topology_copy_particle_topleaf_rollback", "gpu_topology_build_copy_particle_topleaf");
         return 0;
     }
+    return 1;
 }
 
 /* The two passes below finish a multi-particle leaf, and both divide a leaf across threads rather

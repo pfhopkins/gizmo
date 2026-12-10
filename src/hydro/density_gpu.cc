@@ -686,12 +686,22 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
      * fall back to the later-only prefix if full CSR does not fit in HBM. */
     int csr_rows = n_rows_later;
     int64_t csr_pairs = n_pairs_later;
+    auto has_room_or_trim_pool = [&](size_t need_b, double frac) -> bool {
+        if(gizmo_device_has_room(need_b, frac)) {return true;}
+#ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
+        if(g_substep_dev_cells != nullptr || g_substep_dev_geom_cells != nullptr) {
+            hydro_substep_cells_release(false, /*free_dev_pool=*/true);
+            return (gizmo_device_has_room(need_b, frac) != 0);
+        }
+#endif
+        return false;
+    };
     if(n_rows_all > 0) {
         const size_t all_off_b = (size_t)(n_rows_all + 1) * sizeof(int64_t);
         const size_t all_ngb_b = (size_t)((n_pairs_all > 0) ? n_pairs_all : 1) * sizeof(int);
         const size_t all_act_b = (size_t)n_rows_all * sizeof(int);
         const bool worth_full_csr = (n_rows_later > 0) || (n_rows_all >= 2048) || (n_pairs_all >= 262144);
-        if(worth_full_csr && gizmo_device_has_room(prior_cache_bytes + all_off_b + all_ngb_b + all_act_b, 0.5)) {
+        if(worth_full_csr && has_room_or_trim_pool(prior_cache_bytes + all_off_b + all_ngb_b + all_act_b, 0.5)) {
             csr_rows  = n_rows_all;
             csr_pairs = n_pairs_all;
         }
@@ -703,7 +713,7 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
     const size_t act_bytes = (size_t)csr_rows * sizeof(int);
     const size_t csr_bytes = off_bytes + ngb_bytes + act_bytes;
 
-    if(!gizmo_device_has_room(prior_cache_bytes + csr_bytes, 0.5)) {return;}
+    if(!has_room_or_trim_pool(prior_cache_bytes + csr_bytes, 0.5)) {return;}
     g_substep_dev_offsets   = (int64_t *) gizmo_gpu_alloc_device(off_bytes, "tsub_dev_offsets");
     g_substep_dev_neighbors = (int *)     gizmo_gpu_alloc_device(ngb_bytes, "tsub_dev_neighbors");
     g_substep_dev_active    = (int *)     gizmo_gpu_alloc_device(act_bytes, "tsub_dev_active");
@@ -2199,30 +2209,20 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                     Kokkos::atomic_store(k_any_wakeup, 1);
                 }
             };
-            const size_t geom_pool_bytes = (size_t)g_substep_dev_cells_cap * sizeof(struct transport_substep_cell_compact)
-                                         + (size_t)g_substep_dev_geom_cap * sizeof(struct transport_substep_cell_geom);
-            const bool drop_geom_now = (geom_pool_bytes > GIZMO_SUBSTEP_DEV_POOL_CAP_BYTES);
-            const bool first_async_defer = (g_substep_defer_out_dl && use_direct_cellp && !check_wakeup && !drop_geom_now);
-            if(first_async_defer) {
-                /* Enqueue asynchronously on default in-order stream; the HBM kick kernel
-                 * runs immediately after on the same stream and owns the fence + error check. */
+            /* Always fence + check this TU's device error sentinel after sub-step 0 (runs once per
+             * hydro step) so any device endrun() in hydro_substep_first_compact_kernel is caught
+             * before the kick TU runs. */
 #ifdef __HIPCC__
-                Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 2>> first_pol(0, num_active);
-                Kokkos::parallel_for("hydro_substep_first_compact_kernel", first_pol, first_body);
-#else
-                Kokkos::parallel_for("hydro_substep_first_compact_kernel", num_active, first_body);
-#endif
-            } else {
-#ifdef __HIPCC__
+            {
                 Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 2>> first_pol(0, num_active);
                 Kokkos::parallel_for("hydro_substep_first_compact_kernel", first_pol, first_body);
                 Kokkos::fence();
                 gizmo_gpu_check_last_error("hydro_substep_first_compact_kernel", num_active);
-#else
-                gizmo_gpu_kernel_launch("hydro_substep_first_compact_kernel", num_active, first_body);
-#endif
-                first_kernel_fenced = true;
             }
+#else
+            gizmo_gpu_kernel_launch("hydro_substep_first_compact_kernel", num_active, first_body);
+#endif
+            first_kernel_fenced = true;
 
             if(g_substep_defer_out_dl && use_direct_cellp) {
                 /* Outputs remain in g_substep_dev_out in device HBM for the HBM kick kernel

@@ -369,7 +369,7 @@ static void let_payload_targets(struct LETPerRankPayload *out)
 #endif
 
     /* Fast path: reuse GPU topology build's particle->topleaf table via one bulk D2H DMA,
-     * skipping MaxNodes tl_lookup allocation/fill and 10M Father-chain pointer hops. */
+     * avoiding the 8 MB tl_lookup allocation/fill while still verifying Father[] ancestry. */
     int *tl_lookup = NULL;
     const int have_fast_pt = (n > 0 && gpu_topology_build_copy_particle_topleaf(g_lp_tl, n)) ? 1 : 0;
     if(!have_fast_pt)
@@ -530,46 +530,30 @@ extern "C" void let_compute_local_payload(struct LETPerRankPayload *out)
     out->bbox_min[0] = out->bbox_min[1] = out->bbox_min[2] = DBL_MAX;
     out->bbox_max[0] = out->bbox_max[1] = out->bbox_max[2] = -DBL_MAX;
     int found_any = 0;
+    auto fold_leaf_bbox = [&](int i) {
+        int no = DomainNodeIndex[i];
+        if(no < All.TreeNodeIndexBase || no >= All.TreeNodeIndexBase + MaxNodes) return;
+        double cx = (double) Nodes[no].center[0];
+        double cy = (double) Nodes[no].center[1];
+        double cz = (double) Nodes[no].center[2];
+        double half = 0.5 * (double) Nodes[no].len;
+        if(cx - half < out->bbox_min[0]) out->bbox_min[0] = cx - half;
+        if(cy - half < out->bbox_min[1]) out->bbox_min[1] = cy - half;
+        if(cz - half < out->bbox_min[2]) out->bbox_min[2] = cz - half;
+        if(cx + half > out->bbox_max[0]) out->bbox_max[0] = cx + half;
+        if(cy + half > out->bbox_max[1]) out->bbox_max[1] = cy + half;
+        if(cz + half > out->bbox_max[2]) out->bbox_max[2] = cz + half;
+        found_any = 1;
+    };
     std::vector<int> my_leaves_bbox;
     try {let_collect_owned_topleaves(my_leaves_bbox);} catch(const std::bad_alloc &) {my_leaves_bbox.clear();}
     if(!my_leaves_bbox.empty())
     {
-        for(int i : my_leaves_bbox)
-        {
-            int no = DomainNodeIndex[i];
-            if(no < All.TreeNodeIndexBase || no >= All.TreeNodeIndexBase + MaxNodes) continue;
-            double cx = (double) Nodes[no].center[0];
-            double cy = (double) Nodes[no].center[1];
-            double cz = (double) Nodes[no].center[2];
-            double half = 0.5 * (double) Nodes[no].len;
-            if(cx - half < out->bbox_min[0]) out->bbox_min[0] = cx - half;
-            if(cy - half < out->bbox_min[1]) out->bbox_min[1] = cy - half;
-            if(cz - half < out->bbox_min[2]) out->bbox_min[2] = cz - half;
-            if(cx + half > out->bbox_max[0]) out->bbox_max[0] = cx + half;
-            if(cy + half > out->bbox_max[1]) out->bbox_max[1] = cy + half;
-            if(cz + half > out->bbox_max[2]) out->bbox_max[2] = cz + half;
-            found_any = 1;
-        }
+        for(int i : my_leaves_bbox) {fold_leaf_bbox(i);}
     }
     else
     {
-        for(int i = 0; i < NTopleaves; i++)
-        {
-            if(DomainTask[i] != ThisTask) continue;
-            int no = DomainNodeIndex[i];
-            if(no < All.TreeNodeIndexBase || no >= All.TreeNodeIndexBase + MaxNodes) continue;
-            double cx = (double) Nodes[no].center[0];
-            double cy = (double) Nodes[no].center[1];
-            double cz = (double) Nodes[no].center[2];
-            double half = 0.5 * (double) Nodes[no].len;
-            if(cx - half < out->bbox_min[0]) out->bbox_min[0] = cx - half;
-            if(cy - half < out->bbox_min[1]) out->bbox_min[1] = cy - half;
-            if(cz - half < out->bbox_min[2]) out->bbox_min[2] = cz - half;
-            if(cx + half > out->bbox_max[0]) out->bbox_max[0] = cx + half;
-            if(cy + half > out->bbox_max[1]) out->bbox_max[1] = cy + half;
-            if(cz + half > out->bbox_max[2]) out->bbox_max[2] = cz + half;
-            found_any = 1;
-        }
+        for(int i = 0; i < NTopleaves; i++) {if(DomainTask[i] == ThisTask) {fold_leaf_bbox(i);}}
     }
     if(!found_any)
     {

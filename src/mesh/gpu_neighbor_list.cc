@@ -1587,7 +1587,9 @@ enum { SIDX_RAISE_MOTION = 1, SIDX_RAISE_REACH = 2, SIDX_REFIT_REACH = 4 };
 /* A raise record's type for a particle that left the pool in place: its slot is retired. */
 static constexpr int SIDX_RAISE_LEFT_POOL = -2;
 /* Raise records staged per round: a bounded buffer beside the segment, whatever the member count. */
-static constexpr int SIDX_RAISE_CHUNK = 1 << 18; /* 262144 records (~16 MiB max; grown geometrically from 4096) */
+static constexpr int SIDX_RAISE_CHUNK = 1 << 18; /* 262144 records (~20 MiB device + ~20 MiB pinned host max; grown geometrically from 4096) */
+static_assert(SIDX_PENDING_MOTION_CAP <= (size_t) SIDX_RAISE_CHUNK,
+              "SIDX_PENDING_MOTION_CAP must not exceed SIDX_RAISE_CHUNK");
 
 /* The ratio of the two ways to widen the nodes above n touched members: walking each member's path, or
  * one sweep of the index.  The walk is taken while it costs at most this times the sweep. */
@@ -1909,18 +1911,19 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
     }
     const int chunk_max = (n < SIDX_RAISE_CHUNK) ? n : SIDX_RAISE_CHUNK;
     const size_t total_expected = g_step_sidx_pending_motion->size() + (size_t) n;
-    /* Bulk fast path (total_expected >= SIDX_PENDING_MOTION_CAP): stream directly through the
-     * shared g_sidx_raise_ws pinned host + device staging workspace (<= 16 MiB) with zero
-     * std::vector push_back copies and a single sidx_widen_all_levels(seg) sweep at the end. */
+    /* Bulk fast path (total_expected >= SIDX_PENDING_MOTION_CAP): flush any queued pending
+     * records first (which may grow g_sidx_raise_ws), then size g_sidx_raise_ws (~20 MiB max
+     * device + ~20 MiB pinned host) and capture its pointers before streaming the incoming batch
+     * with a single sidx_widen_all_levels(seg) sweep at the end. */
     if(total_expected >= SIDX_PENDING_MOTION_CAP) {
-        if(!sidx_raise_ws_ensure(chunk_max)) {seg->rebuild_needed = 1; sidx_clear_pending_motion(); return;}
-        SidxRaiseRecord *h_rec = g_sidx_raise_ws.h_rec;
-        const int h_pinned = g_sidx_raise_ws.h_pinned;
         GIZMO_GPU_ENSURE_ALL_FRESH();
         if(!g_step_sidx_pending_motion->empty()) {
             if(sidx_flush_pending_motion(idx, /*defer_bvh_sweep=*/1) != 0) {return;}
             Kokkos::fence("sidx_raise_bulk_pre");
         }
+        if(!sidx_raise_ws_ensure(chunk_max)) {seg->rebuild_needed = 1; return;}
+        SidxRaiseRecord *h_rec = g_sidx_raise_ws.h_rec;
+        const int h_pinned = g_sidx_raise_ws.h_pinned;
         int any_applied = 0;
         for(int base = 0; base < n; base += chunk_max) {
             const int nc = (n - base < chunk_max) ? (n - base) : chunk_max;

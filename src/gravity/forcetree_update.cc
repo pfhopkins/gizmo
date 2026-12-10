@@ -714,39 +714,6 @@ void gravity_note_set_positions(const int *idx, int n)
  * is frozen anew when the particle is given a step (or woken), after force_update_hmax has folded the rate with
  * the old factor, and the particle drifts at the new rate from now on. So its nodes take the new rate now, before
  * anything drifts; other ranks' copies of the top-level tree receive it at the flush that follows, still before the drift, as raised speeds do. */
-#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
-static inline bool atomic_raise_myfloat(MyFloat *addr, MyFloat val)
-{
-    if constexpr (sizeof(MyFloat) == sizeof(uint64_t)) {
-        uint64_t cur_bits = __atomic_load_n(reinterpret_cast<uint64_t *>(addr), __ATOMIC_RELAXED);
-        uint64_t val_bits = 0;
-        memcpy(&val_bits, &val, sizeof(uint64_t));
-        for(;;) {
-            MyFloat cur_val;
-            memcpy(&cur_val, &cur_bits, sizeof(MyFloat));
-            if(cur_val >= val) {return false;}
-            if(__atomic_compare_exchange_n(reinterpret_cast<uint64_t *>(addr), &cur_bits, val_bits,
-                                           true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-                return true;
-            }
-        }
-    } else {
-        uint32_t cur_bits = __atomic_load_n(reinterpret_cast<uint32_t *>(addr), __ATOMIC_RELAXED);
-        uint32_t val_bits = 0;
-        memcpy(&val_bits, &val, sizeof(uint32_t));
-        for(;;) {
-            MyFloat cur_val;
-            memcpy(&cur_val, &cur_bits, sizeof(MyFloat));
-            if(cur_val >= val) {return false;}
-            if(__atomic_compare_exchange_n(reinterpret_cast<uint32_t *>(addr), &cur_bits, val_bits,
-                                           true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-                return true;
-            }
-        }
-    }
-}
-#endif
-
 void gravity_note_radius_growth_rates(const int *idx, int n)
 {
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
@@ -754,31 +721,26 @@ void gravity_note_radius_growth_rates(const int *idx, int n)
     pending_topnodes_ensure();
 #ifdef _OPENMP
     if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n)) {
-        int nthr = omp_get_max_threads();
-        if(nthr < 1) {nthr = 1;}
-        std::vector<std::vector<int>> tls_top((size_t)nthr);
-        #pragma omp parallel num_threads(nthr)
+        #pragma omp parallel for schedule(static)
+        for(int k = 0; k < n; k++)
         {
-            const int tid = omp_get_thread_num();
-            std::vector<int> &my_top = tls_top[(size_t)tid];
-            #pragma omp for schedule(static)
-            for(int k = 0; k < n; k++)
+            const int i = idx[k];
+            if(i < 0 || i >= NumPart || i >= All.TreeParticleSlots) {continue;}
+            if(P[i].Mass <= 0 || !particle_radius_drifts_with_divergence_P(i, P)) {continue;}
+            const double rate = particle_radius_growth_rate(i, P);
+            for(int no = Father[i]; no >= 0; no = Nodes[no].u.d.father)
             {
-                const int i = idx[k];
-                if(i < 0 || i >= NumPart || i >= All.TreeParticleSlots) {continue;}
-                if(P[i].Mass <= 0 || !particle_radius_drifts_with_divergence_P(i, P)) {continue;}
-                const MyFloat rate = (MyFloat) particle_radius_growth_rate(i, P);
-                for(int no = Father[i]; no >= 0; no = Nodes[no].u.d.father)
+                /* Any thread that raises a node continues up its ancestor chain before the OMP barrier,
+                 * so a thread observing divVmax >= rate can break safely and still preserve the ancestor invariant. */
+                if(!atomic_max_double(&Extnodes[no].divVmax, rate)) {break;}
+                if(Nodes[no].u.d.bitflags & (1 << BITFLAG_TOPLEVEL))
                 {
-                    /* Any thread that raises a node continues up its ancestor chain before the OMP barrier,
-                     * so a thread observing divVmax >= rate can break safely and still preserve the ancestor invariant. */
-                    if(!atomic_raise_myfloat(&Extnodes[no].divVmax, rate)) {break;}
-                    if(Nodes[no].u.d.bitflags & (1 << BITFLAG_TOPLEVEL)) {my_top.push_back(no);}
+                    #pragma omp critical(PendingTopnodeRadiusGrowth)
+                    {
+                        list_pending_topnode(no);
+                    }
                 }
             }
-        }
-        for(int th = 0; th < nthr; th++) {
-            for(int no : tls_top[(size_t)th]) {list_pending_topnode(no);}
         }
         return;
     }

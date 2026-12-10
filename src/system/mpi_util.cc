@@ -204,8 +204,9 @@ int MPI_Sendrecv_into_particle_storage(void *sendbuf0, size_t sendcount, MPI_Dat
  *   - comm == MPI_COMM_WORLD
  *   - total_bytes in [4 MiB, 512 MiB]
  *   - uniform ppn > 1, power-of-2 n_nodes > 1, contiguous-by-node rank layout
- *   - MPI_Win_allocate_shared succeeds on every node (uses MPI_ERRORS_RETURN
- *     on a private node-comm dup so OOM / small /dev/shm falls back cleanly).
+ *   - MPI_Win_allocate_shared succeeds with MPI_WIN_UNIFIED on every node
+ *     (uses MPI_ERRORS_RETURN on a private node-comm dup & window; note that
+ *     OS lazy-commit limits on shared memory are outside MPI error returns).
  * ===================================================================== */
 static constexpr uint64_t GIZMO_HIER_SHM_MAX_BYTES = 512ULL * 1024ULL * 1024ULL;
 static int      g_hier_init_done  = 0;
@@ -224,8 +225,12 @@ static void hier_shm_win_release(void)
 {
     if(g_hier_shm_win != MPI_WIN_NULL)
     {
-        MPI_Win_unlock_all(g_hier_shm_win);
-        MPI_Win_free(&g_hier_shm_win);
+        int rc = MPI_Win_unlock_all(g_hier_shm_win);
+        if(rc != MPI_SUCCESS)
+            gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: MPI_Win_unlock_all failed");
+        rc = MPI_Win_free(&g_hier_shm_win);
+        if(rc != MPI_SUCCESS)
+            gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: MPI_Win_free failed");
         g_hier_shm_win = MPI_WIN_NULL;
     }
     g_hier_shm_base = NULL;
@@ -322,17 +327,26 @@ static int hier_shm_ensure_cap(uint64_t need_bytes)
     if(need_bytes > GIZMO_HIER_SHM_MAX_BYTES)
         return 0;
 
+    const uint64_t old_cap = g_hier_shm_cap;
     hier_shm_win_release();
 
     uint64_t req = (need_bytes + 65535ULL) & ~65535ULL;
-    if(g_hier_shm_cap > 0 && req < g_hier_shm_cap * 2ULL) {req = g_hier_shm_cap * 2ULL;}
+    if(old_cap > 0 && req < old_cap * 2ULL) {req = old_cap * 2ULL;}
     if(req > GIZMO_HIER_SHM_MAX_BYTES) {req = GIZMO_HIER_SHM_MAX_BYTES;}
 
     void *local_ptr = NULL;
     MPI_Win new_win = MPI_WIN_NULL;
     const MPI_Aint alloc_sz = (g_hier_local_rank == 0) ? (MPI_Aint) req : (MPI_Aint) 0;
     int rc = MPI_Win_allocate_shared(alloc_sz, 1, MPI_INFO_NULL, g_hier_node_comm, &local_ptr, &new_win);
-    int win_ok = (rc == MPI_SUCCESS && new_win != MPI_WIN_NULL) ? 1 : 0;
+    const int have_win = (rc == MPI_SUCCESS && new_win != MPI_WIN_NULL) ? 1 : 0;
+    int node_all_have_win = 0, node_any_have_win = 0;
+    if(MPI_Allreduce(&have_win, &node_all_have_win, 1, MPI_INT, MPI_LAND, g_hier_node_comm) != MPI_SUCCESS
+       || MPI_Allreduce(&have_win, &node_any_have_win, 1, MPI_INT, MPI_LOR, g_hier_node_comm) != MPI_SUCCESS)
+        gizmo_fatal_fast_exit(rc ? rc : 90009110, "gizmo_mpi_allgatherv_hier_shm: node win check failed");
+    if(node_any_have_win && !node_all_have_win)
+        gizmo_fatal_fast_exit(90009111, "gizmo_mpi_allgatherv_hier_shm: asymmetric MPI_Win_allocate_shared outcome within node");
+
+    int win_ok = node_all_have_win;
     void *base_ptr = NULL;
     if(win_ok)
     {
@@ -358,21 +372,37 @@ static int hier_shm_ensure_cap(uint64_t need_bytes)
     }
 
     int all_win_ok = 0;
-    MPI_Allreduce(&win_ok, &all_win_ok, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(MPI_Allreduce(&win_ok, &all_win_ok, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD) != MPI_SUCCESS)
+        gizmo_fatal_fast_exit(90009112, "gizmo_mpi_allgatherv_hier_shm: world win check failed");
     if(!all_win_ok)
     {
-        if(new_win != MPI_WIN_NULL) {MPI_Win_free(&new_win);}
+        if(node_all_have_win)
+        {
+            rc = MPI_Win_free(&new_win);
+            if(rc != MPI_SUCCESS)
+                gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: MPI_Win_free rollback failed");
+        }
+        g_hier_eligible = 0;   /* rank-uniform: do not repeat failed allocation on subsequent calls */
         return 0;
     }
 
     rc = MPI_Win_lock_all(MPI_MODE_NOCHECK, new_win);
     int lock_ok = (rc == MPI_SUCCESS) ? 1 : 0;
     int all_lock_ok = 0;
-    MPI_Allreduce(&lock_ok, &all_lock_ok, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(MPI_Allreduce(&lock_ok, &all_lock_ok, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD) != MPI_SUCCESS)
+        gizmo_fatal_fast_exit(90009113, "gizmo_mpi_allgatherv_hier_shm: world lock check failed");
     if(!all_lock_ok)
     {
-        if(lock_ok) {MPI_Win_unlock_all(new_win);}
-        MPI_Win_free(&new_win);
+        if(lock_ok)
+        {
+            rc = MPI_Win_unlock_all(new_win);
+            if(rc != MPI_SUCCESS)
+                gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: MPI_Win_unlock_all rollback failed");
+        }
+        rc = MPI_Win_free(&new_win);
+        if(rc != MPI_SUCCESS)
+            gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: MPI_Win_free lock rollback failed");
+        g_hier_eligible = 0;   /* rank-uniform */
         return 0;
     }
 
@@ -404,15 +434,25 @@ int gizmo_mpi_allgatherv_hier_shm(void *recvbuf,
     const int local_r = g_hier_local_rank;
     static const char dummy_byte = 0;
 
+    auto checked_node_handoff = [&]() {
+        int hrc = MPI_Win_sync(g_hier_shm_win);
+        if(hrc != MPI_SUCCESS)
+            gizmo_fatal_fast_exit(hrc, "gizmo_mpi_allgatherv_hier_shm: writer MPI_Win_sync failed");
+        hrc = MPI_Barrier(GizmoNodeComm);
+        if(hrc != MPI_SUCCESS)
+            gizmo_fatal_fast_exit(hrc, "gizmo_mpi_allgatherv_hier_shm: node MPI_Barrier failed");
+        hrc = MPI_Win_sync(g_hier_shm_win);
+        if(hrc != MPI_SUCCESS)
+            gizmo_fatal_fast_exit(hrc, "gizmo_mpi_allgatherv_hier_shm: reader MPI_Win_sync failed");
+    };
+
     /* Stage 1: intra-node gather into shared memory window (zero NIC traffic).
      * Caller already seeded our own slice into recvbuf[my_off .. my_off + my_len). */
     const uint64_t my_off = prefix_bytes[my_rank];
     const uint64_t my_len = prefix_bytes[my_rank + 1] - my_off;
     if(my_len > 0)
         memcpy(shm + (size_t) my_off, (const char *) recvbuf + (size_t) my_off, (size_t) my_len);
-    MPI_Win_sync(g_hier_shm_win);
-    MPI_Barrier(GizmoNodeComm);
-    MPI_Win_sync(g_hier_shm_win);
+    checked_node_handoff();
 
     /* Stage 2: log2(n_nodes) inter-node recursive doubling, striped across all ppn
      * local ranks so all NICs on each node transfer disjoint slices in parallel. */
@@ -441,9 +481,7 @@ int gizmo_mpi_allgatherv_hier_shm(void *recvbuf,
         gizmo_mpi_sendrecv_bytes(sptr, slen, peer_node, rptr, rlen, peer_node,
                                  TAG_ALLGATHERV_P2P, g_hier_inter_comm);
 
-        MPI_Win_sync(g_hier_shm_win);
-        MPI_Barrier(GizmoNodeComm);
-        MPI_Win_sync(g_hier_shm_win);
+        checked_node_handoff();
     }
 
     /* Stage 3: parallel local copy out from shared memory to each rank's recvbuf. */
@@ -460,7 +498,9 @@ int gizmo_mpi_allgatherv_hier_shm(void *recvbuf,
         memcpy(dst + (size_t) off, shm + (size_t) off, (size_t) len);
     }
     /* Node barrier ensures no rank re-enters and overwrites shm while peers still read. */
-    MPI_Barrier(GizmoNodeComm);
+    const int brc = MPI_Barrier(GizmoNodeComm);
+    if(brc != MPI_SUCCESS)
+        gizmo_fatal_fast_exit(brc, "gizmo_mpi_allgatherv_hier_shm: trailing MPI_Barrier failed");
     return 1;
 }
 

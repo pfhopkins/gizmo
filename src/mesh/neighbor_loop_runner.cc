@@ -2503,9 +2503,10 @@ static int nlr_mode_a_team_width(const Functor& f, int num_active = 0, int64_t t
             if(sizeof(typename Spec::AccumData) > NLR_TEAM_FAT_ACCUM_BYTES) {
                 target = NLR_TEAM_WIDTH_FAT_ACCUM;
             }
-            /* When the backend wavefront/launch bound exceeds 32 lanes (64-lane wavefronts),
-             * pick a narrower power-of-2 width for low/moderate-degree SYMMETRIC loops so
-             * 2-4 rows pack per wavefront instead of leaving >50% of lanes idle:
+#if defined(KOKKOS_ENABLE_HIP)
+            /* Multi-row wavefront packing is HIP-only (64-lane wavefronts; CUDA keeps full 32-lane
+             * warps without packing). Narrow SYMMETRIC team width by mean row degree so 2-4 rows
+             * pack per wavefront instead of leaving >50% of lanes idle:
              *   - avg_deg <= 18 and small accum (<= 64 B, e.g. gradients): width 16 (4 rows/wf)
              *   - avg_deg <= 36 (e.g. 3D MFM hydro degree ~28-32):        width 32 (2 rows/wf)
              *   - avg_deg >  36 (high-degree SPH / Wendland):             full width 64. */
@@ -2517,6 +2518,9 @@ static int nlr_mode_a_team_width(const Functor& f, int num_active = 0, int64_t t
                     target = 32;
                 }
             }
+#else
+            (void)num_active; (void)total_pairs;
+#endif
         }
         if(hw_max < target) { target = hw_max; }
         int w = 1;
@@ -2770,9 +2774,8 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
     int64_t *offsets      = gnl.offsets;
     int     *neighbors    = gnl.neighbors;
 
-    /* Team width is a property of the Spec and the kernel type, not of a chunk,
-     * so it is resolved once here rather than per chunk -- the occupancy query
-     * behind it is not something to repeat inside the loop. */
+    /* Team width depends on the Spec, kernel legality clamp, and this dispatch's
+     * mean row degree (resolved once here rather than per chunk). */
     using TeamKernel = NlrModeATeamPairKernel<Spec, DeviceCtx>;
     int team_width = 1;
     int probe_exc = 0;
