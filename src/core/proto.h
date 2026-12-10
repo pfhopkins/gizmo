@@ -780,7 +780,12 @@ extern "C" int hydro_substep_dev_pool_trim_if_idle(void);
 /* SSOT CPU-OpenMP vs GPU-compact-HBM active-set cutoff for transport subcycling. */
 static inline int hydro_substep_use_host_omp(int n_rows, int64_t n_pairs)
 {
+#if defined(GALSF_ISMDUSTCHEM_MODEL)
+    (void)n_rows; (void)n_pairs;
+    return 0;
+#else
     return (n_rows > 0 && n_rows < 2048 && n_pairs < 262144) ? 1 : 0;
+#endif
 }
 void nlr_mode_a_staging_release(void);
 void hydro_force_device_ctx_pool_release(void);

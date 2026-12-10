@@ -878,6 +878,29 @@ let_build_attempt:
 #endif
             if(pseudo_ok && gpu_topnode_moment_resum() != 0) {endrun(90000074); pseudo_ok = 0;}
         }
+        /* Tree-integrity invariant (runs before publishing tree generation/validity).
+           The root node's count is re-accumulated across foreign domains above, so after
+           the resum it must equal the global particle number. A particle inserted under a
+           top node owned by another task is detached and appears in NO rank's tree. */
+        if(pseudo_ok && !not_whole_tree_any)
+        {
+            long long in_tree = (long long) Nodes[All.TreeNodeIndexBase].N_part;
+            if(in_tree != (long long) All.TotNumPart)
+            {
+                if(ThisTask == 0)
+                {
+                    printf("STOP: tree integrity check failed: root node holds %lld particles, expected %lld. "
+                           "Particles missing from the tree contribute to no rank's multipole moments, so the "
+                           "forces on everything else are wrong by their mass. Stopping.\n",
+                           in_tree, (long long) All.TotNumPart);
+                    fflush(stdout);
+                }
+                endrun(90000102);
+            }
+        }
+        /* Drain any late finalization or tree-integrity stop collectively BEFORE publishing
+         * tree generation, reach map, or topology validity to callers (gravity, SUBFIND, etc.). */
+        gizmo_exit_bad_stop_if_requested("treebuild:before_publish");
         g_force_treebuild_generation++;   /* topology + Father[] + node structure changed: before the map build, which reads the top-leaf map cached per generation */
         force_kick_top_shadow_on_treebuild();   /* pre-size host top-tree kick shadow outside tiny-N kick paths */
         source_reach_map_build(!not_whole_tree_any && pseudo_ok);   /* closes the prior tree's gate account and arms the deferred post-density build */
@@ -887,32 +910,6 @@ let_build_attempt:
                rarely instead of at every new high; a jump past that is taken as it stands, with no quarter on top. */
             const long long by_quarter = (5 * remembered_foreign_slots + 3) / 4;
             remembered_foreign_slots = (foreign_needed > by_quarter) ? foreign_needed : by_quarter;
-        }
-    }
-    /* Tree-integrity invariant. The root node's count is re-accumulated across foreign domains
-       above, so after the resum it must equal the global particle number. A particle inserted
-       under a top node owned by another task is detached and then appears in NO rank's tree:
-       absent from every multipole moment, contributing to no force, and otherwise silent. The
-       test is on the count rather than the mass because node masses are MyFloat, so one particle
-       lost in a million falls below the accumulated summation error. A failure stops the run: the
-       forces after it are wrong, and the count is exact, so there is no false positive to tolerate.
-       Every rank holds the same root count (the top-leaf counts are exchanged), so every rank
-       requests the stop. Group finding builds over subsets, whose root legitimately holds fewer,
-       hence the veto reduced above. */
-    if(!not_whole_tree_any)
-    {
-        long long in_tree = (long long) Nodes[All.TreeNodeIndexBase].N_part;
-        if(in_tree != (long long) All.TotNumPart)
-        {
-            if(ThisTask == 0)
-            {
-                printf("STOP: tree integrity check failed: root node holds %lld particles, expected %lld. "
-                       "Particles missing from the tree contribute to no rank's multipole moments, so the "
-                       "forces on everything else are wrong by their mass. Stopping.\n",
-                       in_tree, (long long) All.TotNumPart);
-                fflush(stdout);
-            }
-            endrun(90000102);
         }
     }
 

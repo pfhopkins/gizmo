@@ -224,7 +224,7 @@ int MPI_Sendrecv_into_particle_storage(void *sendbuf0, size_t sendcount, MPI_Dat
  *     before replacing any existing mapping. Any reservation or mapping failure
  *     falls back cleanly to flat recursive doubling with zero leaked shm files.
  * ===================================================================== */
-static constexpr uint64_t GIZMO_HIER_SHM_MAX_BYTES = 512ULL * 1024ULL * 1024ULL;
+static constexpr uint64_t GIZMO_HIER_SHM_MAX_BYTES = GIZMO_ALLGATHERV_HIER_SHM_MAX_BYTES;
 static int      g_hier_init_done  = 0;
 static int      g_hier_eligible   = 0;
 static int      g_hier_ppn        = 1;
@@ -960,6 +960,13 @@ static int hier_shm_ensure_cap(uint64_t need_bytes)
     return 0;
 }
 #endif /* defined(__linux__) && defined(SYS_memfd_create) */
+
+void gizmo_mpi_allgatherv_hier_release_oversized(void)
+{
+#if defined(__linux__) && defined(SYS_memfd_create)
+    hier_shm_win_release_sync();
+#endif
+}
 
 int gizmo_mpi_allgatherv_hier_shm(void *recvbuf,
                                   const uint64_t *prefix_bytes,

@@ -53,11 +53,13 @@ int gizmo_mpi_allgatherv_hier_shm(void *recvbuf,
                                   int ntask,
                                   int my_rank,
                                   MPI_Comm comm);
+void gizmo_mpi_allgatherv_hier_release_oversized(void);
 void gizmo_mpi_allgatherv_hier_finalize(void);
 
-static constexpr uint64_t GIZMO_ALLGATHERV_P2P_DENSE_BYTES  = 4ULL * 1024ULL * 1024ULL;
-static constexpr uint64_t GIZMO_ALLGATHERV_P2P_SPARSE_BYTES = 64ULL * 1024ULL;
-static constexpr uint64_t GIZMO_ALLGATHERV_P2P_CHUNK_BYTES  = 1ULL << 30; /* 1 GiB <= INT_MAX */
+static constexpr uint64_t GIZMO_ALLGATHERV_P2P_DENSE_BYTES    = 4ULL * 1024ULL * 1024ULL;
+static constexpr uint64_t GIZMO_ALLGATHERV_P2P_SPARSE_BYTES   = 64ULL * 1024ULL;
+static constexpr uint64_t GIZMO_ALLGATHERV_P2P_CHUNK_BYTES    = 1ULL << 30; /* 1 GiB <= INT_MAX */
+static constexpr uint64_t GIZMO_ALLGATHERV_HIER_SHM_MAX_BYTES = 512ULL * 1024ULL * 1024ULL;
 
 static inline void gizmo_mpi_allgatherv_ensure_elem_type(MPI_Datatype *elem_type, size_t elem_size)
 {
@@ -174,6 +176,10 @@ static inline void gizmo_mpi_allgatherv_typed(const void *sendbuf,
     if(total_elems == 0) {return;}
 
     const uint64_t total_bytes = (total_elems > UINT64_MAX / elem_u64) ? UINT64_MAX : (total_elems * elem_u64);
+    /* Rank-uniform oversized MPI_COMM_WORLD gather (> 512 MiB): release any retained
+     * node-shared mapping synchronously BEFORE route selection or touching recvbuf. */
+    if(comm == MPI_COMM_WORLD && total_bytes > GIZMO_ALLGATHERV_HIER_SHM_MAX_BYTES)
+        gizmo_mpi_allgatherv_hier_release_oversized();
     const int is_pow2 = ((ntask & (ntask - 1)) == 0);
     /* Routing depends strictly on recvcounts[] and ntask, which MPI requires all ranks to agree on.
      * Dense non-power-of-2 calls within INT_MAX stay on native MPI_Allgatherv to avoid O(P) ring fallback. */
