@@ -611,22 +611,35 @@ void hydro_substep_dev_pool_trim(void)
 }
 
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
-static void hydro_substep_drop_idle_pool_checked(const char *tag)
+static int hydro_substep_drop_idle_pool_checked(const char *tag)
 {
+    std::string fence_label;
     try {
-        Kokkos::fence(tag);
+        fence_label.assign(tag ? tag : "hydro_substep_drop_idle_pool");
+    } catch(...) {
+        return 0; /* host OOM preparing optional trim label: decline trim cleanly */
+    }
+    try {
+        Kokkos::fence(fence_label);
     } catch(const std::exception &e) {
         char fmsg[256];
-        snprintf(fmsg, sizeof(fmsg), "%s: device fence failed: %s", tag, e.what());
+        snprintf(fmsg, sizeof(fmsg), "%s: device fence failed: %s", tag ? tag : "hydro_substep_drop_idle_pool", e.what());
         gizmo_fatal_hard_exit_reviewed(90009004, fmsg, __FILE__, __LINE__, __FUNCTION__);
+    } catch(...) {
+        gizmo_fatal_hard_exit_reviewed(90009004, "hydro_substep_drop_idle_pool_checked: device fence failed",
+                                       __FILE__, __LINE__, __FUNCTION__);
     }
     try {
         hydro_substep_cells_release(/*already_fenced=*/true, /*free_dev_pool=*/true);
     } catch(const std::exception &e) {
         char fmsg[256];
-        snprintf(fmsg, sizeof(fmsg), "%s: pool release failed: %s", tag, e.what());
+        snprintf(fmsg, sizeof(fmsg), "%s: pool release failed: %s", tag ? tag : "hydro_substep_drop_idle_pool", e.what());
         gizmo_fatal_hard_exit_reviewed(90009004, fmsg, __FILE__, __LINE__, __FUNCTION__);
+    } catch(...) {
+        gizmo_fatal_hard_exit_reviewed(90009004, "hydro_substep_drop_idle_pool_checked: pool release failed",
+                                       __FILE__, __LINE__, __FUNCTION__);
     }
+    return 1;
 }
 #endif
 
@@ -640,8 +653,14 @@ extern "C" int hydro_substep_dev_pool_trim_if_idle(void)
          * g_substep_dev_geom_cells is idle even while g_substep_dev_cells stays live
          * for wakeup/substeps 1..N; reclaim it independently under HBM pressure. */
         if(g_substep_dev_geom_cells != nullptr && g_substep_first_geom_active == 0) {
+            std::string fence_label;
             try {
-                Kokkos::fence("hydro_substep_trim_idle_geom");
+                fence_label.assign("hydro_substep_trim_idle_geom");
+            } catch(...) {
+                return 0; /* host OOM preparing optional trim label: decline trim cleanly */
+            }
+            try {
+                Kokkos::fence(fence_label);
             } catch(const std::exception &e) {
                 char fmsg[256];
                 snprintf(fmsg, sizeof(fmsg), "hydro_substep_trim_idle_geom: device fence failed: %s", e.what());
@@ -663,8 +682,7 @@ extern "C" int hydro_substep_dev_pool_trim_if_idle(void)
     have_pool = have_pool || (g_substep_dev_geom_cells != nullptr);
 #endif
     if(!have_pool) {return 0;}
-    hydro_substep_drop_idle_pool_checked("hydro_substep_dev_pool_trim_if_idle");
-    return 1;
+    return hydro_substep_drop_idle_pool_checked("hydro_substep_dev_pool_trim_if_idle");
 #else
     return 0;
 #endif
@@ -763,8 +781,7 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
         have_pool = have_pool || (g_substep_dev_geom_cells != nullptr);
 #endif
-        if(have_pool) {
-            hydro_substep_drop_idle_pool_checked("hydro_substep_acquire_trim_pool");
+        if(have_pool && hydro_substep_drop_idle_pool_checked("hydro_substep_acquire_trim_pool")) {
             return (gizmo_device_has_room(need_b, frac) != 0);
         }
 #endif
@@ -806,8 +823,7 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
         have_idle_pool = have_idle_pool || (g_substep_dev_geom_cells != nullptr);
 #endif
-        if(attempt == 0 && have_idle_pool) {
-            hydro_substep_drop_idle_pool_checked("hydro_substep_csr_retry_trim_pool");
+        if(attempt == 0 && have_idle_pool && hydro_substep_drop_idle_pool_checked("hydro_substep_csr_retry_trim_pool")) {
             continue;
         }
 #endif
@@ -908,7 +924,13 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
     }
     if(!reuse_cells) {
         g_substep_dev_cells = (struct transport_substep_cell_compact *) gizmo_gpu_alloc_device(cells_bytes, "tsub_dev_cells");
-        if(g_substep_dev_cells) {g_substep_dev_cells_cap = cells_alloc_cap;}
+        if(g_substep_dev_cells) {
+            g_substep_dev_cells_cap = cells_alloc_cap;
+        } else if(cells_alloc_cap > n_slots) {
+            const size_t exact_b = (size_t)n_slots * sizeof(struct transport_substep_cell_compact);
+            g_substep_dev_cells = (struct transport_substep_cell_compact *) gizmo_gpu_alloc_device(exact_b, "tsub_dev_cells");
+            if(g_substep_dev_cells) {g_substep_dev_cells_cap = n_slots;}
+        }
     }
     g_substep_dev_dyn   = (struct transport_substep_cell_dyn *)     gizmo_gpu_alloc_device(dyn_bytes, "tsub_dev_dyn");
     g_substep_dev_out   = (struct transport_substep_out *)          gizmo_gpu_alloc_device(out_bytes, "tsub_dev_out");
@@ -980,7 +1002,14 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
             if(!reuse_geom) {
                 g_substep_dev_geom_cells = (struct transport_substep_cell_geom *)
                     gizmo_gpu_alloc_device(geom_bytes, "tsub_dev_geom_cells");
-                if(g_substep_dev_geom_cells) {g_substep_dev_geom_cap = geom_alloc_cap;}
+                if(g_substep_dev_geom_cells) {
+                    g_substep_dev_geom_cap = geom_alloc_cap;
+                } else if(geom_alloc_cap > n_slots) {
+                    const size_t exact_b = (size_t)n_slots * sizeof(struct transport_substep_cell_geom);
+                    g_substep_dev_geom_cells = (struct transport_substep_cell_geom *)
+                        gizmo_gpu_alloc_device(exact_b, "tsub_dev_geom_cells");
+                    if(g_substep_dev_geom_cells) {g_substep_dev_geom_cap = n_slots;}
+                }
             }
             if(g_substep_dev_geom_cells) {
                 g_substep_first_geom_active = 1;

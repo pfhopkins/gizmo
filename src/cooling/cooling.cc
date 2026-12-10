@@ -4710,9 +4710,9 @@ static int g_kick_host_exp_pinned = 0;
 static int *g_kick_host_warn_pin  = nullptr;
 /* Per-kick O(n_exp)-sized open-addressed lookup table (with bounded-probe sorted fallback)
  * mapping exported cell_idx -> export slot q_exp; send-list membership comes from the
- * ghost-pool-owned bitset ghost_get_send_home_bits() (built lazily once per ghost import,
- * preserved across park/restore, freed on cleanup) so active-row probing stays strictly
- * O(n_rows_all) with zero O(n_send) rescan on kept topologies and bounded worst-case probes. */
+ * ghost-pool-owned O(n_exported) set built during ghost import (preserved across park/restore,
+ * freed on cleanup) so active-row probing stays strictly O(n_rows_all) with zero O(N_gas) or
+ * O(n_send) work during kick preparation and bounded worst-case probes. */
 static inline uint32_t kick_hash_idx(int x)
 {
     uint32_t u = (uint32_t)x;
@@ -5087,8 +5087,8 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
     const size_t dyn_bytes = (size_t)n_rows_all * sizeof(struct transport_substep_kick_dyn);
 
     /* Identify the exact subset of active rows that appear in this rank's MPI ghost send list
-     * using the ghost-pool-owned bitset (built lazily once per ghost pool, preserved across
-     * park/restore, freed with the pool) so active-row probing is strictly O(n_rows_all).
+     * using the ghost-pool-owned O(n_exported) membership set built during ghost import
+     * (preserved across park/restore, freed with the pool) so kick prep only probes active rows.
      * Per-kick lookup uses an O(n_exp) open-addressed table (with sorted fallback). Sorted by
      * row index aa so any substep's prefix [0, n_act) maps to a contiguous prefix via upper_bound. */
     g_kick_export_rows.clear();
@@ -5099,20 +5099,18 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
     g_kick_exp_sorted.clear();
     std::vector<int> row_to_exp_slot;
     if(NTask > 1) {
-        int bits_n_cells = 0;
-        const unsigned char *send_bits = ghost_get_send_home_bits(&bits_n_cells);
-        if(bits_n_cells < 0) {
-            return 0; /* bitset exceeds retention cap or failed host alloc: decline HBM kick prep cleanly */
+        const int send_status = ghost_send_home_lookup_status();
+        if(send_status < 0) {
+            return 0; /* send-membership set exceeded cap or failed host alloc: decline HBM kick prep cleanly */
         }
         const int stamp_span = (N_gas > 0 && N_gas < cells_slots) ? N_gas : cells_slots;
-        const int bit_lim = (stamp_span < bits_n_cells) ? stamp_span : bits_n_cells;
-        if(send_bits != nullptr && bit_lim > 0) {
+        if(send_status > 0 && stamp_span > 0) {
             try {
                 row_to_exp_slot.assign((size_t)n_rows_all, -1);
                 int q_exp = 0;
                 for(int aa = 0; aa < n_rows_all; aa++) {
                     const int i = active_indices[aa];
-                    if(i >= 0 && i < bit_lim && ((send_bits[(size_t)i >> 3] >> (i & 7)) & 1u)) {
+                    if(i >= 0 && i < stamp_span && ghost_send_home_contains(i)) {
                         g_kick_export_rows.push_back(aa);
                         row_to_exp_slot[(size_t)aa] = q_exp++;
                     }

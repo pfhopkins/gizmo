@@ -725,13 +725,12 @@ let_build_attempt:
      * a soft bad-stop. Once a local stop is pending, skip all subsequent
      * dependent finalize calls so invalid state cannot flow into downstream
      * kernels (e.g. leaf_chain_materialize reading unthreaded Nextnode[]),
-     * while every rank still reaches the collective treebuild:after_leaf_fathers
-     * and treebuild:after_leaf_materialize polls below. */
+     * while every rank meets at the single collective treebuild:after_leaf_materialize
+     * poll below before any downstream host/pseudo/LET work. */
     if(!gizmo_controlled_stop_local_reason() && gpu_topology_finalize_father(Numnodestree) != 0) {endrun(90000065);}
     /* Every further member of a multi-particle leaf takes the same father as its head. Must precede
      * the moment pass, which accumulates through Father[] one particle at a time. */
     if(!gizmo_controlled_stop_local_reason() && gpu_leaf_chain_assign_fathers() != 0) {endrun(90000081);}
-    gizmo_exit_bad_stop_if_requested("treebuild:after_leaf_fathers");
     if(!gizmo_controlled_stop_local_reason() && gpu_topology_finalize_sibling(Numnodestree) != 0) {endrun(90000066);}
     /* Cover the retained particles' true positions.  gpu_topology_finalize_father above is what
      * establishes the particle Father[] links this walks, and the pseudo-particle exchange further
