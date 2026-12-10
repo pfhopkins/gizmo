@@ -451,9 +451,14 @@ void density_finalize_post_runner(const std::vector<int>& active_list_concat,
             P[i].Gas_Velocity[1] = (MyFloat)accum.GasVel[1];
             P[i].Gas_Velocity[2] = (MyFloat)accum.GasVel[2];
   #if defined(DO_FLUID_DRAG_CALCULATION_WITHBFIELDS)
-            P[i].Gas_B[0] = (MyFloat)accum.Gas_B[0];
-            P[i].Gas_B[1] = (MyFloat)accum.Gas_B[1];
-            P[i].Gas_B[2] = (MyFloat)accum.Gas_B[2];
+            double bnorm=1;
+    #if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH)
+            if(CBE_INTEGRATOR_MASSIVE_DOES_TYPE(P[i].Type) && IS_DUST_GRAIN(P[i].Type)) {
+                /* BPred stores the extensive field B*V. */
+                bnorm=(accum.Gas_BWeight>0)?1/accum.Gas_BWeight:0;
+            }
+    #endif
+            for(int k=0;k<3;k++) P[i].Gas_B[k]=(MyFloat)(bnorm*accum.Gas_B[k]);
   #endif
   #if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (32|64))
             for (int kv = 0; kv < GRAIN_NUM_VOLATILE_SPECIES; ++kv) {

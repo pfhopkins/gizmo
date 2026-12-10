@@ -322,17 +322,30 @@ KOKKOS_INLINE_FUNCTION
 static int rt_source_injection_packet_pair_body(const RtSrcLocalIn& local,
     struct particle_data& Pj,double r2,const Vec3<double>& dp)
 {
-    const double r=sqrt(r2),hinv=1.0/local.KernelRadius;
+    const double hinv=1.0/local.KernelRadius;
     const double w=DMAX(0.0,(1.0-r2*hinv*hinv)/local.KernelSum_Around_RT_Source);
+#ifdef RT_INJECT_PHOTONS_DISCRETELY
+    const double r=sqrt(r2);
     double nhat[3]={-dp[0]/r,-dp[1]/r,-dp[2]/r};volatile int axis=0;
     if(fabs(nhat[1])>fabs(nhat[axis]))axis=1;if(fabs(nhat[2])>fabs(nhat[axis]))axis=2;
-    const int kb=(2*axis+(nhat[axis]<0))%CBE_INTEGRATOR_NBASIS;int touched=0;
+    const int kb=(2*axis+(nhat[axis]<0))%CBE_INTEGRATOR_NBASIS;
+#else
+    (void)dp;
+#endif
+    int touched=0;
     for(int kf=0;kf<N_RT_FREQ_BINS;kf++) {
-        const double dE=w*local.Luminosity[kf];if(dE==0)continue;touched=1;
+        const double deposited=w*local.Luminosity[kf];
+        if(deposited==0) continue;
+        touched=1;
+#ifndef RT_INJECT_PHOTONS_DISCRETELY
+        Kokkos::atomic_add(&Pj.CBE_Rad_Je[kf],(MyFloat)deposited);
+#else
+        const double dE=deposited;
         const double add[9]={dE,dE*nhat[0],dE*nhat[1],dE*nhat[2],dE*nhat[0]*nhat[0],dE*nhat[1]*nhat[1],dE*nhat[0]*nhat[1],dE*nhat[0]*nhat[2],dE*nhat[1]*nhat[2]};
         for(int km=0;km<9;km++){Kokkos::atomic_add(&Pj.CBE_Rad_moments[kf][kb][km],(MyFloat)add[km]);Kokkos::atomic_add(&Pj.CBE_Rad_moments_pred[kf][kb][km],(MyFloat)add[km]);}
 #ifdef RT_INFRARED
         if(kf==RT_FREQ_BIN_INFRARED){const double Te=DMAX(All.InitGasTemp,100.0);Kokkos::atomic_add(&Pj.CBE_Rad_IR_S[kb],(MyFloat)(dE/Te));Kokkos::atomic_add(&Pj.CBE_Rad_IR_S_pred[kb],(MyFloat)(dE/Te));}
+#endif
 #endif
     }
     return touched;

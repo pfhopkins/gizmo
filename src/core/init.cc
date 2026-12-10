@@ -410,26 +410,24 @@ void init(void)
 #endif
         
 #if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
-        if(P[i].Type == 0)
-        {
-            if(!(isfinite(P[i].Grain_Size) && P[i].Grain_Size > 0))
-                P[i].Grain_Size = All.Grain_Size_Min;
-#ifdef GRAIN_EVOLUTION
-            double grain_composition_sum = 0;
-            int grain_composition_valid = 1;
-            for(int s = 0; s < GRAIN_NUM_SPECIES; s++) {
-                if(!isfinite(P[i].Composition[s]) || P[i].Composition[s] < 0)
-                    grain_composition_valid = 0;
-                grain_composition_sum += P[i].Composition[s];
-            }
-            if(!grain_composition_valid || !(grain_composition_sum > 0)) {
-                for(int s = 0; s < GRAIN_NUM_SPECIES; s++) P[i].Composition[s] = 0;
-                P[i].Composition[0] = 1; /* refractory silicate default */
-            } else {
-                for(int s = 0; s < GRAIN_NUM_SPECIES; s++)
-                    P[i].Composition[s] /= grain_composition_sum;
-            }
+        if(P[i].Type==0 && !(isfinite(P[i].Grain_Size) && P[i].Grain_Size>0))
+            P[i].Grain_Size=All.Grain_Size_Min;
 #endif
+#if defined(CBE_INTEGRATOR_DUST) && defined(GRAIN_EVOLUTION)
+        if(
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+           P[i].Type==0 ||
+#endif
+           (CBE_INTEGRATOR_MASSIVE_DOES_TYPE(P[i].Type) && IS_DUST_GRAIN(P[i].Type)))
+        {
+            double sum=0;
+            bool valid=true;
+            for(int s=0;s<GRAIN_NUM_SPECIES;s++) {
+                valid=valid && isfinite(P[i].Composition[s]) && P[i].Composition[s]>=0;
+                sum+=P[i].Composition[s];
+            }
+            for(int s=0;s<GRAIN_NUM_SPECIES;s++)
+                P[i].Composition[s]=(valid && sum>0)?P[i].Composition[s]/sum:(s==0);
         }
 #endif
 

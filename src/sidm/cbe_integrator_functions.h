@@ -3668,30 +3668,53 @@ static void cbe_rad_reconstruct_face_row(const double center[9], double V_com,
     cbe_rad_repair_row(face);
 }
 
-/* SSOT material operator for one CBE radiation row.  Both the gas-cell
- * adapter and the packet adapter supply physical extinction coefficients and
- * the material velocity; this routine owns absorption, scattering relaxation,
- * realizability repair, and the exact extensive exchange bookkeeping. */
+struct CbeRadMaterialFactors {
+    double transmission, scattering, slab;
+};
+
 KOKKOS_INLINE_FUNCTION
-static void cbe_rad_material_row_operator(double row[9], double dt,
-    double chi_a, double chi_s, const double v_material_phys[3],
+static CbeRadMaterialFactors cbe_rad_material_factors(double dt, double chi_a, double chi_s)
+{
+    const double tau_a=DMAX(0.0,C_LIGHT_CODE_REDUCED*chi_a*dt);
+    const double transmission=exp(-tau_a);
+    const double slab=(tau_a<1.e-5)?1-0.5*tau_a:((tau_a>100)?1/tau_a:(1-transmission)/tau_a);
+    return {transmission,exp(-DMAX(0.0,C_LIGHT_CODE_REDUCED*chi_s*dt)),slab};
+}
+
+KOKKOS_INLINE_FUNCTION
+static void cbe_rad_add_isotropic_energy(double row[9], double energy)
+{
+    row[0]+=energy;
+    row[4]+=energy/3;
+    row[5]+=energy/3;
+}
+
+/* Material exchange is measured relative to the full transport and emission
+ * increment. Continuous inputs see the slab average of the absorption. */
+template<typename Flux>
+KOKKOS_INLINE_FUNCTION
+static void cbe_rad_material_row_operator(double row[9], const Flux flux[9], double dt,
+    const CbeRadMaterialFactors &f, const double v_material_phys[3], double emit,
     double &absorbed_energy, double delta_moment[3])
 {
-    const double oldE=row[0],oldM[3]={row[1],row[2],row[3]};
-    const double fa=exp(-DMAX(0.0,C_LIGHT_CODE_REDUCED*chi_a*dt));
-    const double fs=exp(-DMAX(0.0,C_LIGHT_CODE_REDUCED*chi_s*dt));
-    for(int km=0;km<9;km++) row[km]*=fa;
+    const double energy_without_absorption=row[0]+dt*flux[0]+emit;
+    double momentum_without_material[3];
+    for(int kd=0;kd<3;kd++) momentum_without_material[kd]=row[1+kd]+dt*flux[1+kd];
+    for(int km=0;km<9;km++) row[km]*=f.transmission;
     const double E=row[0];
     for(int kd=0;kd<3;kd++) {
         const double Meq=(4.0/3.0)*E*v_material_phys[kd]/C_LIGHT_CODE;
-        row[1+kd]=Meq+(row[1+kd]-Meq)*fs;
+        row[1+kd]=Meq+(row[1+kd]-Meq)*f.scattering;
+        row[1+kd]+=(4.0/3.0)*emit*f.slab*v_material_phys[kd]/C_LIGHT_CODE;
     }
-    row[4]=E/3+(row[4]-E/3)*fs;
-    row[5]=E/3+(row[5]-E/3)*fs;
-    for(int km=6;km<9;km++) row[km]*=fs;
+    row[4]=E/3+(row[4]-E/3)*f.scattering;
+    row[5]=E/3+(row[5]-E/3)*f.scattering;
+    for(int km=6;km<9;km++) row[km]*=f.scattering;
+    for(int km=0;km<9;km++) row[km]+=dt*f.slab*flux[km];
+    cbe_rad_add_isotropic_energy(row,emit*f.slab);
     cbe_rad_repair_row(row);
-    absorbed_energy=DMAX(0.0,oldE-row[0]);
-    for(int kd=0;kd<3;kd++) delta_moment[kd]=row[1+kd]-oldM[kd];
+    absorbed_energy=DMAX(0.0,energy_without_absorption-row[0]);
+    for(int kd=0;kd<3;kd++) delta_moment[kd]=row[1+kd]-momentum_without_material[kd];
 }
 
 KOKKOS_INLINE_FUNCTION

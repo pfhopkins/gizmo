@@ -467,7 +467,6 @@ void grain_evolution_apply_cond_subl(int i, struct particle_data *P, double dt)
     /* Sum mass change over all species. */
     double dM_total_code = 0.0;
     for(int k = 0; k < GRAIN_EVOLUTION_NUM_ICE; k++) { dM_total_code += dM_per_species_code[k]; }
-    if(dM_total_code == 0) { return; }
 
     /* Update grain Mass + Composition. Number-of-grains stays implicit
      * (mantle change affects M and Composition; the grain core is
@@ -582,13 +581,14 @@ void grain_evolution_local_step_state(GrainLocalEvolState &state,double dt,bool 
         state.dust_mass_delta[k]=dM_cgs/UNIT_MASS_IN_CGS;
         state.gas_energy_delta+=dM_cgs*latent/UNIT_ENERGY_IN_CGS;
     }
-    double total_delta=0; for(int k=0;k<GRAIN_EVOLUTION_NUM_ICE;k++) total_delta+=state.dust_mass_delta[k];
-    const double new_mass=old_mass+total_delta;
-    if(new_mass==old_mass) {
-        for(int k=0;k<GRAIN_EVOLUTION_NUM_ICE;k++) state.dust_mass_delta[k]=0;
-        state.gas_energy_delta=0;
+    double total_delta=0;
+    bool phase_changed=false;
+    for(int k=0;k<GRAIN_EVOLUTION_NUM_ICE;k++) {
+        total_delta+=state.dust_mass_delta[k];
+        phase_changed|=state.dust_mass_delta[k]!=0;
     }
-    if(new_mass>0 && total_delta!=0) {
+    const double new_mass=old_mass+total_delta;
+    if(phase_changed && new_mass>0) {
         for(int s=0;s<GRAIN_NUM_SPECIES;s++) {
             double ms=old_mass*state.composition[s];
             if(s>=GRAIN_NUM_REFRACTORY_SPECIES) ms+=state.dust_mass_delta[s-GRAIN_NUM_REFRACTORY_SPECIES];
@@ -606,7 +606,7 @@ void grain_evolution_local_step_state(GrainLocalEvolState &state,double dt,bool 
  * generate piggybacks on the generic grainbackrx ghost-writeback bundle in
  * solids/grain_physics_loop.cc. No parallel pass. */
 KOKKOS_INLINE_FUNCTION
-void grain_evolution_local_step(int i, struct particle_data *P, double dt,
+double grain_evolution_local_step(int i, struct particle_data *P, double dt,
                                 double v_slip_rms_phys=-1,
                                 bool update_size_on_cond_subl=false)
 {
@@ -620,12 +620,17 @@ void grain_evolution_local_step(int i, struct particle_data *P, double dt,
     for(int k=0;k<GRAIN_NUM_VOLATILE_SPECIES;k++) state.volatile_fraction[k]=P[i].Gas_VolatileSpecies[k];
 #endif
     grain_evolution_local_step_state(state,dt,update_size_on_cond_subl);
+    double condensed_mass=0;
     P[i].Mass=state.dust_mass; P[i].Grain_Size=state.grain_size;
     for(int s=0;s<GRAIN_NUM_SPECIES;s++) P[i].Composition[s]=(MyFloat)state.composition[s];
 #if (GRAIN_EVOLUTION & (32|64))
-    for(int k=0;k<GRAIN_NUM_VOLATILE_SPECIES;k++) P[i].Grain_DeltaVolatileMass[k]+=(MyFloat)state.dust_mass_delta[k];
+    for(int k=0;k<GRAIN_NUM_VOLATILE_SPECIES;k++) {
+        P[i].Grain_DeltaVolatileMass[k]+=(MyFloat)state.dust_mass_delta[k];
+        condensed_mass+=DMAX(0.0,state.dust_mass_delta[k]);
+    }
     P[i].Grain_DeltaInternalEnergyHeating+=(MyFloat)state.gas_energy_delta;
 #endif
+    return condensed_mass;
 }
 
 #endif /* GRAIN_EVOLUTION */
