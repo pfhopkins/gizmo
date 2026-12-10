@@ -243,9 +243,6 @@ extern "C" int gpu_topology_writeback_d_to_aos(int n)
         Nodes_uvm[k].u.d.sibling = sibling_soa[k];
         Nodes_uvm[k].u.d.father  = father_soa[k];
     });
-    /* Single checked fence for the entire ordered gpu_topology_finalize.cc batch
-     * (father_init/main, sibling_walk, node_reset_ephemeral, writeback_d_to_aos)
-     * when GPU_TREE_PASSES_ON_DEVICE=1, before any host post-build pass consumes outputs. */
     Kokkos::fence();
     gizmo_gpu_check_last_error("topo_writeback_d_to_aos", n);
     return 0;

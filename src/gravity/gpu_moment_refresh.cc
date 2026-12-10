@@ -294,10 +294,6 @@ static int  fmirror_cap_     = 0;   /* current capacity in particles */
 
 static int *father_mirror_ensure_(int N)
 {
-    /* Protect host reads of Father[] below when GPU_TREE_PASSES_ON_DEVICE=1 ran
-     * gpu_topology_finalize_father asynchronously without an intervening fence
-     * (e.g. TREE_LEAF_BUCKET_SIZE == 1 or zero multi-particle leaves). */
-    Kokkos::fence("father_mirror_ensure");
     /* At least one entry: a rank holding no particles (a few-body run decomposed over more ranks than it
      * has busy particles) still builds a tree, and NULL is this function's failure signal. */
     if(fmirror_cap_ < N || !fmirror_persist_) {

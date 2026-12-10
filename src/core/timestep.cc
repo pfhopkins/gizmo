@@ -189,9 +189,8 @@ void find_timesteps(void)
 
 
     /* Fuse domain_record_step_work + get_timestep + bin computation in a single OpenMP pass
-     * over ActiveParticleList. For large active sets (> 25% of NumPart), update particle timebin
-     * fields in parallel and rebuild local timebin linked lists rank-locally (zero MPI collectives,
-     * preserving ActiveParticleList and NumForceUpdate untouched). */
+     * over ActiveParticleList, then apply the existing incremental timebin relinking so
+     * within-bin encounter order stays identical across thread counts. */
     const long n_steps = (long) ActiveParticleList.size();
     const int steps_threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_steps);
     const int records_threaded = steps_threaded || gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) n_steps);
@@ -260,51 +259,8 @@ void find_timesteps(void)
         for(long k = 0; k < n_steps; k++) {domain_record_step_work(act[k]);}
     }
 
-#if (defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) && (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM > 1)) || defined(SINK_WIND_SPAWN)
-    /* Multi-center nuclear zoom and SINK_WIND_SPAWN rely on active-list encounter order
-     * within timebins; preserve incremental chain relinking while keeping the parallel timestep pass. */
-    const bool bulk_local_rebuild = false;
-#else
-    const bool bulk_local_rebuild = use_fused_parallel && (NumPart > 0) && (n_steps > (long)(NumPart / 4));
-#endif
-    if(bulk_local_rebuild)
-    {
-        const int *act = ActiveParticleList.data();
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static)
-#endif
-        for(long k_act = 0; k_act < n_steps; k_act++)
-        {
-            const int ii = act[k_act];
-            P[ii].TimeBin = bin_final_arr[(size_t)k_act];
-            const integertime ts_old = P[ii].dt_step;
-            P[ii].Ti_begstep += ts_old;
-            P[ii].dt_step = ti_final_arr[(size_t)k_act];
-#ifdef SINK_INTERACT_ON_GAS_TIMESTEP
-            update_sink_gas_search_schedule(ii);
-#endif
-        }
-#ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
-        for(long k_act = 0; k_act < n_steps; k_act++) {
-            const int ii = act[k_act];
-            if(is_particle_a_special_zoom_target(ii) && P[ii].Mass > 0) {
-                xyz_local[j_specialpartical_counter][0] = P[ii].Pos[0];
-                xyz_local[j_specialpartical_counter][1] = P[ii].Pos[1];
-                xyz_local[j_specialpartical_counter][2] = P[ii].Pos[2];
-                special_particle_active_with_this_index[j_specialpartical_counter] = ii;
-                special_particle_mass_local[j_specialpartical_counter] = P[ii].Mass;
-                j_specialpartical_counter++;
-            }
-        }
-#endif
-        /* Rank-local parallel rebuild of timebin chains & bin counters ONLY (SSOT in predict.cc;
-         * zero MPI collectives, ActiveParticleList / NumForceUpdate remain untouched). */
-        rebuild_timebin_lists_local();
-    }
-    else
-    {
-        /* Now assign new timesteps */
-        for(long k_act = 0; k_act < n_steps; k_act++)
+    /* Now assign new timesteps (preserving exact incremental timebin chain order). */
+    for(long k_act = 0; k_act < n_steps; k_act++)
     {
         i = ActiveParticleList[k_act];
         if(use_fused_parallel) {
@@ -396,7 +352,6 @@ void find_timesteps(void)
         if(is_particle_a_special_zoom_target(i) && P[i].Mass > 0) {xyz_local[j_specialpartical_counter][0]=P[i].Pos[0]; xyz_local[j_specialpartical_counter][1]=P[i].Pos[1]; xyz_local[j_specialpartical_counter][2]=P[i].Pos[2]; special_particle_active_with_this_index[j_specialpartical_counter]=i; special_particle_mass_local[j_specialpartical_counter]=P[i].Mass; j_specialpartical_counter++;} // active on this processor, set
 #endif
         
-        }
     }
 
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM

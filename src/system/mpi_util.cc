@@ -17,6 +17,7 @@
 #if defined(__linux__)
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
 #endif
@@ -617,18 +618,26 @@ static int hier_shm_ensure_cap(uint64_t need_bytes)
         int lead_ok = 0;
         if(g_hier_local_rank == 0)
         {
-            snprintf(shm_path, sizeof(shm_path), "/dev/shm/gizmo_agv_%ld_%d_%llu",
-                     (long) getpid(), g_hier_node_id, (unsigned long long) g_hier_shm_gen);
-            int fd = open(shm_path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
-            if(fd >= 0)
+            /* Verify soft RLIMIT_FSIZE before posix_fallocate so extending the backing file
+             * cannot trigger SIGXFSZ and terminate the node leader before broadcasting lead_ok. */
+            struct rlimit fsz_lim;
+            const int fsz_ok = (getrlimit(RLIMIT_FSIZE, &fsz_lim) == 0
+                                && (fsz_lim.rlim_cur == RLIM_INFINITY || (uint64_t) fsz_lim.rlim_cur >= try_req)) ? 1 : 0;
+            if(fsz_ok)
             {
-                if(posix_fallocate(fd, 0, (off_t) try_req) == 0)
+                snprintf(shm_path, sizeof(shm_path), "/dev/shm/gizmo_agv_%ld_%d_%llu",
+                         (long) getpid(), g_hier_node_id, (unsigned long long) g_hier_shm_gen);
+                int fd = open(shm_path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
+                if(fd >= 0)
                 {
-                    new_base = mmap(NULL, (size_t) try_req, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-                    if(new_base != MAP_FAILED) {lead_ok = 1;}
+                    if(posix_fallocate(fd, 0, (off_t) try_req) == 0)
+                    {
+                        new_base = mmap(NULL, (size_t) try_req, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                        if(new_base != MAP_FAILED) {lead_ok = 1;}
+                    }
+                    close(fd);
+                    if(!lead_ok) {unlink(shm_path);}
                 }
-                close(fd);
-                if(!lead_ok) {unlink(shm_path);}
             }
         }
 

@@ -980,7 +980,6 @@ void gizmo_hydro_corridor_end(void);
 size_t sizemax(size_t a, size_t b);
 
 void reconstruct_timebins(void);
-void rebuild_timebin_lists_local(void);
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
 void hermite_local_sources_rebuild(void);
 void hermite_ghost_table_release(void);

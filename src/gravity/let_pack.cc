@@ -4277,6 +4277,14 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     struct LETPerRankPayload my_payload;
     let_compute_local_payload(&my_payload);
 
+    /* Collectively verify local cover construction and LET_payloads arena room before
+     * allocating or entering let_exchange_payloads so no rank hard-exits while peers wait. */
+    const size_t pay_bytes = gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(struct LETPerRankPayload));
+    const int pay_ok = (!g_let_cover_oom && gizmo_alloc_fits_this_rank(pay_bytes, 1)) ? 1 : 0;
+    int all_pay_ok = 0;
+    MPI_Allreduce(&pay_ok, &all_pay_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    if(!all_pay_ok) {return LET_PACK_OOM;}
+
     struct LETPerRankPayload *all_payloads =
         (struct LETPerRankPayload *) mymalloc("LET_payloads", NTask * sizeof(struct LETPerRankPayload));
     let_exchange_payloads(&my_payload, all_payloads);
