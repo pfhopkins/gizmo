@@ -4414,7 +4414,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         long long suns_want_local = 0;
 #if TREE_LEAF_BUCKET_SIZE > 1
         if(let_local_dev_snapshot_admitted(NumPart)
-           && gpu_gravity_tree_suns_is_device_resident()
+           && gpu_gravity_tree_suns_prefers_host_snapshot()
            && gpu_topology_build_had_multi_particle_leaves()
            && Numnodestree > 0
            && (size_t) Numnodestree <= ((128ULL << 20) / (8 * sizeof(int)))
@@ -4632,7 +4632,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     {
         const bool want_suns_host = (!g_let_pack_oom && n_workers > 0
                                      && let_local_dev_snapshot_admitted(NumPart)
-                                     && gpu_gravity_tree_suns_is_device_resident()
+                                     && gpu_gravity_tree_suns_prefers_host_snapshot()
                                      && gpu_topology_build_had_multi_particle_leaves()
                                      && n_cover_dest >= 2 && (int) own_topleaves.size() >= 16
                                      && Numnodestree > 0

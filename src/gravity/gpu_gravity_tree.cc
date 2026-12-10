@@ -444,6 +444,19 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
     }
     const struct gpu_gravity_tree_soa_t new_soa = soa_;
 
+    /* Pre-construct fence labels before submitting async D2D copies so no std::string
+     * allocation can throw after work has been enqueued on grow_exec. */
+    std::string fence_label, rollback_label;
+    try {
+        fence_label.assign("gpu_gravity_tree_grow_foreign");
+        rollback_label.assign("gpu_gravity_tree_grow_foreign_rollback");
+    } catch(...) {
+        soa_ = new_soa;
+        free_arrays_();
+        soa_ = old_soa;
+        return 0;
+    }
+
     /* Async device-to-device copy over HBM/SharedSpace so grow_foreign runs at GPU
      * memory bandwidth instead of serial CPU XGMI memcpy, with one fence before freeing old_soa.
      * Any copy/fence exception rolls back cleanly to old_soa so callers reach the collective
@@ -526,7 +539,7 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
 #undef GIZMO_SOA_COPY
 
     /* Fence async D2D copies before releasing old_soa buffers. */
-    grow_exec.fence("gpu_gravity_tree_grow_foreign");
+    grow_exec.fence(fence_label);
     } catch(const std::exception &e) {
         if(!quiet) {printf("gpu_gravity_tree_grow_foreign: D2D copy/fence failed: %s\n", e.what());}
         copy_ok = 0;
@@ -537,7 +550,7 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
     if(!copy_ok)
     {
         try {
-            grow_exec.fence("gpu_gravity_tree_grow_foreign_rollback");
+            grow_exec.fence(rollback_label);
         } catch(const std::exception &e) {
             char msg[256];
             snprintf(msg, sizeof(msg), "gpu_gravity_tree_grow_foreign rollback fence failed: %s", e.what());
@@ -560,15 +573,29 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
     return 1;
 }
 
-extern "C" int gpu_gravity_tree_suns_is_device_resident(void)
+extern "C" int gpu_gravity_tree_suns_prefers_host_snapshot(void)
 {
-    return gizmo_gpu_default_space_is_host() ? 0 : 1;
+    if(gizmo_gpu_default_space_is_host()) {return 0;}
+#if GPU_TREE_STORAGE_PLACEMENT == GRAV_TREE_PLACEMENT_HOST
+    return 0;
+#else
+    return 1;
+#endif
 }
 
 extern "C" int gpu_gravity_tree_copy_suns_to_host(int *dst_host, int n_nodes)
 {
     if(!dst_host || n_nodes <= 0) {return 0;}
     if(!soa_.suns_backup || soa_capacity_ < n_nodes) {return 0;}
+    /* Pre-construct fence labels before submitting the D2H copy so no std::string allocation
+     * can throw after work is enqueued. */
+    std::string fence_label, rollback_label;
+    try {
+        fence_label.assign("gpu_gravity_tree_copy_suns_to_host");
+        rollback_label.assign("gpu_gravity_tree_copy_suns_to_host_rollback");
+    } catch(...) {
+        return 0;
+    }
     const size_t n_ints = (size_t) n_nodes * 8;
     Kokkos::DefaultExecutionSpace ex;
     int copy_ok = 1;
@@ -576,14 +603,14 @@ extern "C" int gpu_gravity_tree_copy_suns_to_host(int *dst_host, int n_nodes)
         Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hv(dst_host, n_ints);
         Kokkos::View<const int *, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dv(soa_.suns_backup, n_ints);
         Kokkos::deep_copy(ex, hv, dv);
-        ex.fence("gpu_gravity_tree_copy_suns_to_host");
+        ex.fence(fence_label);
     } catch(...) {
         copy_ok = 0;
     }
     if(!copy_ok) {
         /* Drain ex before caller may free or reuse dst_host; fail-fast if recovery fence throws. */
         try {
-            ex.fence("gpu_gravity_tree_copy_suns_to_host_rollback");
+            ex.fence(rollback_label);
         } catch(const std::exception &e) {
             char msg[256];
             snprintf(msg, sizeof(msg), "gpu_gravity_tree_copy_suns_to_host rollback fence failed: %s", e.what());
