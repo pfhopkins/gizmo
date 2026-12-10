@@ -558,31 +558,25 @@ void mode_b_host_tree_sync_nodes(const int *nodes, int n)
     }
 }
 
-void mode_b_host_tree_raise_vmax(int no, double vmax)
+void mode_b_host_tree_sync_nodes_from_device(const int *node_list_dev, int n)
 {
     nlr_mode_b_sym_step_cache_invalidate();
-    if(!g_host_tree.valid || !g_host_tree.m_nodes) {return;}
-    const int off = no - g_host_tree.view.tree_base;
-    if(off < 0 || off >= g_host_tree.view.num_nodes) {return;}
-    if(vmax > g_host_tree.m_nodes[off].vmax) {g_host_tree.m_nodes[off].vmax = vmax;}
+    if(mode_b_host_tree_view_if_ready() == nullptr || !node_list_dev || n <= 0) {return;}
+    if(gpu_mode_b_host_tree_sync_nodes_device(g_host_tree.m_nodes, node_list_dev, n,
+                                              g_host_tree.view.tree_base, g_host_tree.view.num_nodes) != 0)
+    {
+        mode_b_host_tree_sync_nodes(node_list_dev, n);
+    }
 }
 
-void mode_b_host_tree_raise_len(int no, double len)
+void mode_b_host_tree_refresh_nodes_from_device(void)
 {
     nlr_mode_b_sym_step_cache_invalidate();
-    if(!g_host_tree.valid || !g_host_tree.m_nodes) {return;}
-    const int off = no - g_host_tree.view.tree_base;
-    if(off < 0 || off >= g_host_tree.view.num_nodes) {return;}
-    if(len > g_host_tree.m_nodes[off].len) {g_host_tree.m_nodes[off].len = len;}
-}
-
-void mode_b_host_tree_raise_divvmax(int no, double divvmax)
-{
-    nlr_mode_b_sym_step_cache_invalidate();
-    if(!g_host_tree.valid || !g_host_tree.m_nodes) {return;}
-    const int off = no - g_host_tree.view.tree_base;
-    if(off < 0 || off >= g_host_tree.view.num_nodes) {return;}
-    if(divvmax > g_host_tree.m_nodes[off].divVmax) {g_host_tree.m_nodes[off].divVmax = divvmax;}
+    if(mode_b_host_tree_view_if_ready() == nullptr) {return;}
+    if(gpu_mode_b_host_tree_refresh_all_nodes(g_host_tree.m_nodes, g_host_tree.view.num_nodes) != 0)
+    {
+        mode_b_host_tree_invalidate();
+    }
 }
 
 void mode_b_host_tree_on_insert(int iparent, int ichild, int next_after_parent,

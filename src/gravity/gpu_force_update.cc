@@ -420,16 +420,15 @@ extern "C" void gpu_force_update_tree(void)
             fflush(stdout);
             endrun(929705);
         }
-        /* Keep the compact host-DRAM Mode-B tree view coherent with any raised node vmax. */
+        /* Keep the compact host-DRAM Mode-B tree view coherent with drifted len/Ti_current and
+         * raised vmax directly on the device (avoiding stale-Ti_current retroactive over-widening,
+         * serial host C2C reads, and permanent overflow invalidation). */
         if(mode_b_host_tree_view_if_ready() != NULL) {
             if(flags_dev[4]) {
-                mode_b_host_tree_invalidate();
-            } else {
+                mode_b_host_tree_refresh_nodes_from_device();
+            } else if(flags_dev[3] > 0) {
                 const int n_vr = (flags_dev[3] < vmax_cap_i) ? flags_dev[3] : vmax_cap_i;
-                for(int vk = 0; vk < n_vr; vk++) {
-                    const int vno = vmax_raised_dev[vk];
-                    mode_b_host_tree_raise_vmax(vno, (double) Extnodes[vno].vmax);
-                }
+                mode_b_host_tree_sync_nodes_from_device(vmax_raised_dev, n_vr);
             }
         }
 
@@ -524,7 +523,7 @@ extern "C" void gpu_force_update_hmax_release(void)
     if(g_hmax_raised_overflow)
     {
         gpu_node_dirty_mark_unsafe();
-        mode_b_host_tree_invalidate();
+        mode_b_host_tree_refresh_nodes_from_device();
     }
     else if(g_hmax_raised_n > 0)
     {
@@ -532,7 +531,7 @@ extern "C" void gpu_force_update_hmax_release(void)
         {
             gpu_node_dirty_mark_unsafe();
         }
-        mode_b_host_tree_sync_nodes(g_hmax_raised_list, g_hmax_raised_n);
+        mode_b_host_tree_sync_nodes_from_device(g_hmax_raised_list, g_hmax_raised_n);
     }
     g_hmax_raised_list = NULL; g_hmax_raised_n = 0; g_hmax_raised_overflow = 0;
     DomainList = NULL;

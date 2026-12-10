@@ -174,9 +174,8 @@ void mode_b_host_tree_invalidate(void);
 void mode_b_host_tree_free(void);
 void mode_b_host_tree_sync_node(int no);
 void mode_b_host_tree_sync_nodes(const int *nodes, int n);
-void mode_b_host_tree_raise_vmax(int no, double vmax);
-void mode_b_host_tree_raise_len(int no, double len);
-void mode_b_host_tree_raise_divvmax(int no, double divvmax);
+void mode_b_host_tree_sync_nodes_from_device(const int *node_list_dev, int n);
+void mode_b_host_tree_refresh_nodes_from_device(void);
 void mode_b_host_tree_swap_father(int a, int b);
 void mode_b_host_tree_on_insert(int iparent, int ichild, int next_after_parent,
                                 int father, int ptype, double htmp, double new_hmax);

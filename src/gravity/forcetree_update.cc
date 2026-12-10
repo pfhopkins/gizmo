@@ -194,11 +194,12 @@ void force_kick_node(int i, Vec3<MyDouble>& dp)
 #ifdef SINK_NODE_MOTION_TRACKED
         Extnodes[no].sink_dp += sink_dp;
 #endif
-        if(Extnodes[no].vmax < vmax) {Extnodes[no].vmax = vmax;}
-        mode_b_host_tree_raise_vmax(no, (double) Extnodes[no].vmax);
+        const int vmax_grew = (Extnodes[no].vmax < vmax);
+        if(vmax_grew) {Extnodes[no].vmax = vmax;}
         force_soa_mark_kick(no, Extnodes[no].vmax);   /* keep the walk's mirror conservative */
         Nodes[no].u.d.bitflags |= (1 << BITFLAG_NODEHASBEENKICKED);
         Extnodes[no].Ti_lastkicked = All.Ti_Current;
+        if(vmax_grew) {mode_b_host_tree_sync_node(no);}
 
         if(Nodes[no].u.d.bitflags & (1 << BITFLAG_TOPLEVEL))    /* top-level node reached: the rest of the chain is shared with other ranks and is handled by the exchange in force_finish_kick_nodes */
         {
@@ -329,8 +330,10 @@ void gravity_clear_pending_motion_bounds(void)
 /* Raise one node's bound, in the node and in the walk's mirror. */
 static inline void raise_node_motion_bound(int no, MyFloat vmax)
 {
-    if(Extnodes[no].vmax < vmax) {Extnodes[no].vmax = vmax;}
-    mode_b_host_tree_raise_vmax(no, (double) Extnodes[no].vmax);
+    if(Extnodes[no].vmax < vmax) {
+        Extnodes[no].vmax = vmax;
+        mode_b_host_tree_sync_node(no);
+    }
     (void) force_soa_raise_vmax(no, Extnodes[no].vmax);
 }
 
@@ -439,7 +442,7 @@ void gravity_note_set_positions(const int *idx, int n)
             const double need = node_length_to_hold(no, i);
             if(Nodes[no].len >= need) {continue;}
             Nodes[no].len = (MyFloat) (need * (1. + 1.e-6)); /* slack for roundoff */
-            mode_b_host_tree_raise_len(no, (double) Nodes[no].len);
+            mode_b_host_tree_sync_node(no);
             force_soa_raise_len(no, Nodes[no].len);
             if(Nodes[no].u.d.bitflags & (1 << BITFLAG_TOPLEVEL))
             {
@@ -471,7 +474,7 @@ void gravity_note_radius_growth_rates(const int *idx, int n)
             /* A node already bounding the rate has ancestors that do too. */
             if(Extnodes[no].divVmax >= rate) {break;}
             Extnodes[no].divVmax = rate;
-            mode_b_host_tree_raise_divvmax(no, (double) rate);
+            mode_b_host_tree_sync_node(no);
             if(Nodes[no].u.d.bitflags & (1 << BITFLAG_TOPLEVEL)) {list_pending_topnode(no);}
         }
     }
@@ -524,15 +527,16 @@ void gravity_flush_pending_motion_bounds(void)
             /* a particle was placed in this top leaf (gravity_note_set_positions) */
             if(all[r].placed) {source_reach_map_mark_stale(topleaf_map.topleaf_of(no, All.TreeNodeIndexBase));}
             /* the same centre on every rank, so the length that holds the placed particle holds it in this copy too */
-            if(Nodes[no].len < all[r].cover) {Nodes[no].len = all[r].cover; mode_b_host_tree_raise_len(no, (double) Nodes[no].len); force_soa_raise_len(no, Nodes[no].len);}
+            if(Nodes[no].len < all[r].cover) {Nodes[no].len = all[r].cover; mode_b_host_tree_sync_node(no); force_soa_raise_len(no, Nodes[no].len);}
             const MyFloat vmax = all[r].vmax;
             while(no >= 0)
             {
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
                 const int vmax_bounded = (Extnodes[no].vmax >= vmax), divv_bounded = (Extnodes[no].divVmax >= all[r].divVmax);
                 if(vmax_bounded && divv_bounded) {break;}
+                if(!divv_bounded) {Extnodes[no].divVmax = all[r].divVmax;}
                 if(!vmax_bounded) {raise_node_motion_bound(no, vmax);}
-                if(!divv_bounded) {Extnodes[no].divVmax = all[r].divVmax; mode_b_host_tree_raise_divvmax(no, (double) all[r].divVmax);}
+                else if(!divv_bounded) {mode_b_host_tree_sync_node(no);}
 #else
                 if(Extnodes[no].vmax >= vmax) {break;}
                 raise_node_motion_bound(no, vmax);
@@ -692,15 +696,16 @@ void force_finish_kick_nodes(void)
 #ifdef SINK_NODE_MOTION_TRACKED
         for(int d = 0; d < 3; d++) {Extnodes[no].sink_dp[d] += acc[k].sink_dp[d];}
 #endif
-        if(Extnodes[no].vmax < acc[k].vmax)
+        const int vmax_grew = (Extnodes[no].vmax < acc[k].vmax);
+        if(vmax_grew)
           Extnodes[no].vmax = acc[k].vmax;
-        mode_b_host_tree_raise_vmax(no, (double) Extnodes[no].vmax);
         /* The MERGED cross-rank value, not this rank's contribution: this site runs on
            BOTH kick routes (gpu_force_update.cc:279 calls it too), so it is where the
            top-level set gets its final answer. */
         force_soa_mark_kick(no, Extnodes[no].vmax);
         Nodes[no].u.d.bitflags |= (1 << BITFLAG_NODEHASBEENKICKED);
         Extnodes[no].Ti_lastkicked = All.Ti_Current;
+        if(vmax_grew) {mode_b_host_tree_sync_node(no);}
 
         const int father_slot = marked_top_level_slot(node_slot, Nodes[no].u.d.father);
         if(father_slot >= 0) {kick_accumulate(acc[father_slot], acc[k]);}
