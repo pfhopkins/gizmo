@@ -105,6 +105,9 @@
 #if defined(SPECIAL_POINT_MOTION) && !defined(SINK_CALC_DISTANCES)
 #define SINK_CALC_DISTANCES
 #endif
+#if defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY) && !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) && !defined(SPECIAL_POINT_MOTION)
+#define STELLAR_DILATION_LOCAL_FRAME
+#endif
 
 #if defined(EOS_DAMAGE_POROSITY)
 /* damage + porosity bitfield (bit 0 fracture damage, bit 1 pressure-dependent strength, bit 2 P-alpha Jutzi) auto-implies elastic+Tillotson machinery */
@@ -593,6 +596,12 @@
 
 
 /* set default modules for different cosmic ray transport settings/packages */
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && !defined(COSMIC_RAY_FLUID)
+#error "CRFLUID_INJECTION_AT_SHOCKS requires COSMIC_RAY_FLUID."
+#endif
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && ((CRFLUID_INJECTION_AT_SHOCKS) != 1) && ((CRFLUID_INJECTION_AT_SHOCKS) != 2)
+#error "CRFLUID_INJECTION_AT_SHOCKS is a model selector: use 1 for the legacy pairwise model or 2 for the Böss et al. (arXiv:2610.38700) reconstructed-surface model."
+#endif
 #ifdef COSMIC_RAY_FLUID
 #if !defined(CRFLUID_SPEEDOFLIGHT_REDUCTION)
 #define CRFLUID_SPEEDOFLIGHT_REDUCTION (1.0)
@@ -2117,6 +2126,10 @@
 /* last, after every block that can switch on an equation of state (GRAIN_FLUID_PROMOTION turns on EOS_TILLOTSON above) */
 #if defined(HYDRO_KERNEL_SURFACE_VOLCORR) && (defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS))
 #define KERNEL_SURFACE_VOLCORR_MATERIAL_AWARE /* cells carry a CompositionType: the surface correction stands down at material interfaces (mesh/kernel.h) */
+#endif
+
+#if defined(GALSF_FB_MECHANICAL_SNE_SPAWN) && !(defined(GALSF) && defined(GALSF_FB_MECHANICAL) && defined(GALSF_FB_FIRE_STELLAREVOLUTION) && defined(SINK_PARTICLES) && defined(SINK_WIND_SPAWN))
+#error "GALSF_FB_MECHANICAL_SNE_SPAWN requires FIRE stellar evolution, mechanical feedback and sink wind spawning (e.g., FIRE_PHYSICS_DEFAULTS=3 with FIRE_BHS)."
 #endif
 
 /* what the tabulated equations of state imply: the global parameter, cell and EOS structures depend on these, so every file must see them */

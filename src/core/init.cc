@@ -287,6 +287,14 @@ void init(void)
            here on every startup path, since All.Time equals All.TimeBegin until the first step, but
            writing it this way keeps the seed correct if that ever stops holding. Each timestep
            assignment re-freezes the value thereafter. */
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+        P[i].StellarDilationCandidate = 1;
+        P[i].StellarDilationRadius = (P[i].Type == 4) ? (MyFloat)(4.0 * ForceSoftening_KernelRadius(i)) : 0;
+        P[i].StellarDilationCharAccel = 0;
+        P[i].StellarDilationBoundWeight = 0;
+        P[i].vel_of_nearest_special = P[i].Vel;
+        P[i].acc_of_nearest_special = {};
+#endif
         P[i].TimestepDilationFactor = return_timestep_dilation_factor(i, P);
 #endif
         if(header.flag_ic_info != FLAG_SECOND_ORDER_ICS) {P[i].OldAcc = 0;}	/* Do not zero in 2lpt case as masses are stored here */
@@ -342,6 +350,10 @@ void init(void)
 #endif
 #endif
 #if defined(SINK_PARTICLES) && defined(SINK_WIND_SPAWN) /* the guard the reservoirs are declared under */
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+            /* Type-4 pending masses are carried by binary restarts only. */
+            if(P[i].Type == 4) {P[i].unspawned_snia_mass = P[i].unspawned_wind_mass = 0;}
+#endif
             /* spawn reservoirs of a sink read from an IC rather than formed in-run would otherwise hold whatever
                was in the slot: both are skipped by read_ic on a fresh start and read back on a snapshot restart */
             if(RestartFlag == 0)
@@ -859,8 +871,15 @@ void init(void)
 #endif
 #ifdef COSMIC_RAY_FLUID
         if(RestartFlag == 0) {for(j=0;j<N_CR_PARTICLE_BINS;j++) {CellP[i].CosmicRayEnergy[j] = 0;}}
-#if defined(CRFLUID_INJECTION_AT_SHOCKS)
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)
         if(RestartFlag != 1) {CellP[i].DtCREgyNewInjectionFromShocks = 0;}
+#elif defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
+        /* Binary restarts preserve the cell struct. Snapshot/IC restarts have
+           no event-history block, so deliberately begin with no guard. */
+        if(RestartFlag != 1) {CellP[i].CRShock = {};}
+#if defined(COOLING) && !defined(COOLING_OPERATOR_SPLIT)
+        CellP[i].CRShockCoolingPayment = 0.;
+#endif
 #endif
 #if defined(SINK_CR_INJECTION_AT_TERMINATION)
         if(RestartFlag != 1) {CellP[i].Sink_CR_Energy_Available_For_Injection = 0;}

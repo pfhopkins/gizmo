@@ -118,10 +118,12 @@ void mech_fb_local_fill(int i, int loop_iteration, struct MechFBLocalIn *loc) {
                 if (channel >= 0) {
 #ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
                     const MyFloat unspawned_before = P[i].unspawned_wind_mass; /* the SN routine books the spawned fraction; the coupling pass does that */
+                    const MyFloat unspawned_snia_before = P[i].unspawned_snia_mass;
 #endif
                     particle2in_addFB_fromstars(&fb, i, channel);
 #ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
                     P[i].unspawned_wind_mass = unspawned_before;
+                    P[i].unspawned_snia_mass = unspawned_snia_before;
 #endif
                     if (fb.Msne <= 0) {fb.Msne = P[i].Mass;}
                 }

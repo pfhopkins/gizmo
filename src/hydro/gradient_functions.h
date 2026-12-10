@@ -538,8 +538,16 @@ void gradient_accumulate_neighbor(struct GasGraddata_in_ *local, struct GasGradd
 
     if(!gradient_pair_kernels<true>(kernel, r2, h_j, hinv, hinv3, hinv4, kernel_mode_i)) return;
 
-    double Particle_Size_j = pow(P[j].Mass / CellP[j].Density, 1./NUMDIMS); /* same cell-volume definition on both sides */
-    double Particle_Size_i = pow(local->Mass / local->GQuant.Density, 1./NUMDIMS);
+#if (NUMDIMS == 3)
+    double Particle_Size_j = cbrt(P[j].Mass / CellP[j].Density); /* same cell-volume definition on both sides */
+    double Particle_Size_i = cbrt(local->Mass / local->GQuant.Density);
+#elif (NUMDIMS == 2)
+    double Particle_Size_j = sqrt(P[j].Mass / CellP[j].Density);
+    double Particle_Size_i = sqrt(local->Mass / local->GQuant.Density);
+#else
+    double Particle_Size_j = P[j].Mass / CellP[j].Density;
+    double Particle_Size_i = local->Mass / local->GQuant.Density;
+#endif
 
     /* ---- MHD constrained gradient face computation ---- */
 #if defined(MHD_CONSTRAINED_GRADIENT)
@@ -809,8 +817,16 @@ void gradient_accumulate_neighbor_iter(struct GasGraddata_in_ *local, struct Gas
      * omitted — Velocity_hat is not an iter>0 output.) */
     if(!gradient_pair_kernels<true>(kernel, r2, h_j, hinv, hinv3, hinv4, kernel_mode_i)) return;
 
-    double Particle_Size_j = pow(P[j].Mass / CellP[j].Density, 1./NUMDIMS); /* same cell-volume definition on both sides */
-    double Particle_Size_i = pow(local->Mass / local->GQuant.Density, 1./NUMDIMS);
+#if (NUMDIMS == 3)
+    double Particle_Size_j = cbrt(P[j].Mass / CellP[j].Density); /* same cell-volume definition on both sides */
+    double Particle_Size_i = cbrt(local->Mass / local->GQuant.Density);
+#elif (NUMDIMS == 2)
+    double Particle_Size_j = sqrt(P[j].Mass / CellP[j].Density);
+    double Particle_Size_i = sqrt(local->Mass / local->GQuant.Density);
+#else
+    double Particle_Size_j = P[j].Mass / CellP[j].Density;
+    double Particle_Size_i = local->Mass / local->GQuant.Density;
+#endif
 
     {
         double V_j = P[j].Mass / CellP[j].Density;

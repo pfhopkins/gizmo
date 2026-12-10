@@ -66,6 +66,7 @@
 #include "../declarations/gpu_error_check.h"
 #include "../system/gpu_particles_arena.h"
 #include "gpu_gravity_tree.h"
+#include "gpu_topology_finalize.h"
 #include "forcetree.h"
 #include "../core/timestep_functions.h"   /* dilation, for the motion bound */
 #include "gravtree_moment_kernel.h"
@@ -217,35 +218,30 @@ static void precompute_fill_(int N)
 {
 #if defined(RT_USE_GRAVTREE) || defined(SINK_PHOTONMOMENTUM) || defined(COSMIC_RAY_SUBGRID_LEBRON)
     precomputed_t& pre = pre_persist_;
-#ifdef RT_USE_GRAVTREE
-    memset(pre.src_lum, 0, (long)N * N_RT_FREQ_BINS * sizeof(MyFloat));
-#ifdef CHIMES_STELLAR_FLUXES
-    memset(pre.src_lum_G0,  0, (long)N * CHIMES_LOCAL_UV_NBINS * sizeof(double));
-    memset(pre.src_lum_ion, 0, (long)N * CHIMES_LOCAL_UV_NBINS * sizeof(double));
+    /* Single OpenMP host pass: compute gated physics via the shared SSOT helper and
+     * write/zero each particle's slice in one pass (avoids a separate serial memset pass
+     * and parallelizes the O(NumPart) scan across host threads). */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(N >= 4096)
 #endif
-#endif
-#ifdef SINK_PHOTONMOMENTUM
-    memset(pre.bh_lum,   0, (long)N * sizeof(MyFloat));
-    memset(pre.bh_angle, 0, (long)N * sizeof(Vec3<MyFloat>));
-#endif
-#ifdef COSMIC_RAY_SUBGRID_LEBRON
-    memset(pre.cr_inject, 0, (long)N * sizeof(MyFloat));
-#endif
-
-    /* Single host pass: gated physics in the shared SSOT helper, then copy ONLY
-     * the active entries into this venue's SharedSpace arrays (already bulk-zeroed
-     * above), matching the legacy per-section write pattern. */
     for(int p = 0; p < N; p++) {
         struct gravtree_source_inputs_t in;
         gravtree_fill_particle_source_inputs(p, P, CellP, &in);
 #ifdef RT_USE_GRAVTREE
         if(in.rt_active) {
-            int kf;
-            for(kf = 0; kf < N_RT_FREQ_BINS; kf++) {pre.src_lum[(long)p * N_RT_FREQ_BINS + kf] = in.src_lum[kf];}
+            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {pre.src_lum[(long)p * N_RT_FREQ_BINS + kf] = in.src_lum[kf];}
 #ifdef CHIMES_STELLAR_FLUXES
-            for(kf = 0; kf < CHIMES_LOCAL_UV_NBINS; kf++) {
+            for(int kf = 0; kf < CHIMES_LOCAL_UV_NBINS; kf++) {
                 pre.src_lum_G0[(long)p * CHIMES_LOCAL_UV_NBINS + kf]  = in.src_lum_G0[kf];
                 pre.src_lum_ion[(long)p * CHIMES_LOCAL_UV_NBINS + kf] = in.src_lum_ion[kf];
+            }
+#endif
+        } else {
+            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {pre.src_lum[(long)p * N_RT_FREQ_BINS + kf] = 0;}
+#ifdef CHIMES_STELLAR_FLUXES
+            for(int kf = 0; kf < CHIMES_LOCAL_UV_NBINS; kf++) {
+                pre.src_lum_G0[(long)p * CHIMES_LOCAL_UV_NBINS + kf]  = 0;
+                pre.src_lum_ion[(long)p * CHIMES_LOCAL_UV_NBINS + kf] = 0;
             }
 #endif
         }
@@ -254,10 +250,13 @@ static void precompute_fill_(int N)
         if(in.bh_active) {
             pre.bh_lum[p]   = in.bh_lum;
             pre.bh_angle[p] = in.bh_angle;
+        } else {
+            pre.bh_lum[p]   = 0;
+            pre.bh_angle[p] = {0, 0, 0};
         }
 #endif
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
-        if(in.cr_inject != 0) {pre.cr_inject[p] = in.cr_inject;}
+        pre.cr_inject[p] = in.cr_inject;
 #endif
     }
 #else
@@ -853,7 +852,12 @@ extern "C" int gpu_moment_refresh(int active_root_node)
 
     if(precompute_ensure_(N) != 0) {return 1;}   /* soft bad-stop: ensure freed the pool on failure; caller (forcetree) drains at next poll */
     precompute_fill_(N);
-    int *fmirror = father_mirror_ensure_(N);
+    /* Father[] is allocated in GIZMO_KOKKOS_SHARED_SPACE by gpu_father_alloc() and freshly
+     * populated on device by topo_father_main / leaf_chain_fathers.  Read it directly only when
+     * gpu_father_is_shared_ptr(Father) confirms it is that SharedSpace block (excluding host
+     * mymalloc Father arrays such as Subfind's) and N <= All.TreeParticleSlots; otherwise fall
+     * back to father_mirror_ensure_. */
+    int *fmirror = (gpu_father_is_shared_ptr(Father) && N <= All.TreeParticleSlots) ? Father : father_mirror_ensure_(N);
     if(!fmirror) {return 1;}   /* soft bad-stop: persistent pools kept; caller drains at next poll */
 
     /* ---------------- 2. device-local or direct-SoA scratch ------------ */

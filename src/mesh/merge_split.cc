@@ -8,6 +8,7 @@
 #include <sys/resource.h>
 #include <unistd.h>
 #include <signal.h>
+#include <unordered_set>
 #include "../system/eigen_symmetric.h"
 
 #include "../declarations/allvars.h"
@@ -66,7 +67,35 @@ static Vec3<double> merged_position(int i, int j);
 #ifndef MERGE_SPLIT_MAX_KINETIC_DISSIPATION_FRACTION
 #define MERGE_SPLIT_MAX_KINETIC_DISSIPATION_FRACTION (0.5)
 #endif
+#if defined(GALSF_FB_MECHANICAL_SNE_SPAWN)
+[[maybe_unused]] static bool is_type4_spawned_ejecta(int i)
+{
+    return P[i].Type == 0 && P[i].ID == All.SpawnedWindCellID && CellP[i].SpawnedEjectaOrigin == 1;
+}
+#endif
+#if defined(SINK_SPAWN_MERGE_WHEN_AMBIENT) || (defined(GALSF_FB_MECHANICAL_SNE_SPAWN) && !defined(SINK_SPAWN_MERGE_ANY_NEIGHBOR) && !defined(SINK_SPAWN_NO_MERGE))
+#define BUILD_SPAWN_AMBIENT_RETIREMENT
+static bool apply_spawn_ambient_retirement(int i)
+{
+#ifdef SINK_SPAWN_MERGE_WHEN_AMBIENT
+    return P[i].Type == 0 && P[i].ID == All.SpawnedWindCellID;
+#else
+    return is_type4_spawned_ejecta(i);
+#endif
+}
+#endif
+#if defined(MERGE_SPLIT_LIMIT_KINETIC_DISSIPATION) || (defined(GALSF_FB_MECHANICAL_SNE_SPAWN) && !defined(MERGE_SPLIT_ALLOW_KINETIC_DISSIPATION) && !defined(SINK_SPAWN_NO_MERGE))
+#define BUILD_SPAWN_KINETIC_RETIREMENT
+static bool apply_spawn_kinetic_retirement(int i)
+{
 #ifdef MERGE_SPLIT_LIMIT_KINETIC_DISSIPATION
+    return P[i].Type == 0 && P[i].ID == All.SpawnedWindCellID;
+#else
+    return is_type4_spawned_ejecta(i);
+#endif
+}
+#endif
+#ifdef BUILD_SPAWN_KINETIC_RETIREMENT
 /*! Fraction of the energy involved in a candidate merger which is kinetic, KE_com/(KE_com+E_light).
     A merge conserves momentum but not energy: it thermalizes KE_com = (1/2)*mu*|dv|^2, which cooling
     then radiates away, so where that dominates the merge acts as an unresolved shock. Normalized to
@@ -498,7 +527,20 @@ void merge_and_split_particles(void)
            The later proposal, in list order, waits for the next pass, where its partner and result may differ. This only sees the
            merges of this rank; two ranks can still, rarely, produce the same point across a domain boundary. A merge that would
            land exactly on a cell that is already there (e.g. two cells two lattice spacings apart) waits too. */
-        std::set<std::array<double,3>> merged_positions_this_pass;
+        struct MergePosHash {
+            size_t operator()(const std::array<double,3> &a) const noexcept {
+                size_t h = 0;
+                for (int k = 0; k < 3; k++) {
+                    double v = (a[k] == 0.0) ? 0.0 : a[k]; /* canonicalize -0.0 and +0.0 */
+                    uint64_t bits = 0; memcpy(&bits, &v, sizeof(bits));
+                    bits ^= bits >> 33; bits *= 0xff51afd7ed558ccdULL; bits ^= bits >> 33;
+                    h ^= (size_t)bits + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                }
+                return h;
+            }
+        };
+        std::unordered_set<std::array<double,3>, MergePosHash> merged_positions_this_pass;
+        if (num_src > 16) {merged_positions_this_pass.reserve((size_t)num_src / 4 + 16);}
         for (int aa = 0; aa < num_src; aa++) {
             i = ms_src_idx[aa];
             /* A particle already claimed as somebody's merge target must not also
@@ -520,18 +562,29 @@ void merge_and_split_particles(void)
                                                         (double)P[i].Pos[2] - P[j_c].Pos[2], h_src, 0.0, NGB_SEARCH_ONEWAY);};
 #ifdef SINK_WIND_SPAWN
                 const int is_spawned_i = (P[i].ID==All.SpawnedWindCellID && P[i].Type==0);
-#ifdef SINK_SPAWN_MERGE_WHEN_AMBIENT
+#ifdef BUILD_SPAWN_AMBIENT_RETIREMENT
                 /* Judge retirement against the bulk flow the cell is joining rather than against
                    whichever single neighbour happens to be picked as the merge target. Spawned cells are
                    excluded from the average: a jet cell among jet cells is still resolving the outflow. */
                 Vec3<double> v_ambient = {0,0,0}; double m_ambient=0, cs_ambient=0, lnu_ambient=0;
-                if (is_spawned_i) {
+                const bool apply_ambient_i = apply_spawn_ambient_retirement(i);
+                if (apply_ambient_i) {
                     for (int64_t na = nl_start; na < nl_end; na++) {
                         int j_amb = gnl_neighbors[na];
                         if ((j_amb < 0) || (j_amb == i) || (j_amb >= local_count)) {continue;}
                         if (!in_source_kernel(j_amb)) {continue;}
                         if ((P[j_amb].Type != 0) || (P[j_amb].Mass <= 0)) {continue;}
                         if (P[j_amb].ID == All.SpawnedWindCellID) {continue;} /* ambient means non-spawned gas */
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+                        if (is_type4_spawned_ejecta(i)) {
+#ifdef HYDRO_MULTIFLUID
+                            if (!same_lagrangian_fluid_id(P[i].FluidType, P[j_amb].FluidType)) {continue;}
+#endif
+#if defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS)
+                            if (CellP[i].CompositionType != CellP[j_amb].CompositionType) {continue;}
+#endif
+                        }
+#endif
                         double w = P[j_amb].Mass;
                         for (int kv = 0; kv < 3; kv++) {v_ambient[kv] += w * P[j_amb].Vel[kv];}
                         cs_ambient += w * CellP[j_amb].effective_soundspeed();
@@ -553,7 +606,7 @@ void merge_and_split_particles(void)
                     if (P[i].Type==4 && P[j].Type==4) {m_eff=evaluate_starstar_merger_for_starcluster_particle_pair(i,j); if(m_eff<=0) {do_allow_merger=0;} else {do_allow_merger=1;}}
 #endif
 #ifdef SINK_WIND_SPAWN
-                    if (P[i].ID==All.SpawnedWindCellID && P[i].Type==0) {
+                    if (is_spawned_i) {
                         if (P[i].Mass>=MASS_THRESHOLD_FOR_WINDPROMO(i)) {
                             if ((P[j].ID != All.SpawnedWindCellID) || (P[j].Mass >= MASS_THRESHOLD_FOR_WINDPROMO(j))) {do_allow_merger *= 1;} else {do_allow_merger = 0;}
                         } else if (do_allow_merger) {
@@ -585,7 +638,7 @@ void merge_and_split_particles(void)
                        merged and unmerged outflows can be compared directly. */
                     if (is_spawned_i || (P[j].ID==All.SpawnedWindCellID && P[j].Type==0)) {do_allow_merger = 0;}
 #endif
-#ifdef SINK_SPAWN_MERGE_WHEN_AMBIENT
+#ifdef BUILD_SPAWN_AMBIENT_RETIREMENT
                     /* Retire a spawned cell only once it has actually joined the ambient medium, rather
                        than as soon as its velocity relative to one neighbour drops below that neighbour's
                        sound speed. The target must be normal gas, and the cell must be subsonic with
@@ -595,7 +648,7 @@ void merge_and_split_particles(void)
                        remaining a distinct phase. The thermal test compares specific internal energy and
                        not an entropic function, which is only a state function for a single-gamma ideal
                        gas; here gamma varies with composition and temperature. */
-                    if (is_spawned_i && do_allow_merger) {
+                    if (apply_ambient_i && do_allow_merger) {
                         if (P[j].ID == All.SpawnedWindCellID) {do_allow_merger = 0;}
                         else if (!(m_ambient > 0)) {do_allow_merger = 0;} /* still buried inside the outflow */
                         else {
@@ -604,16 +657,24 @@ void merge_and_split_particles(void)
                             else if (fabs(log(DMAX(CellP[i].InternalEnergyPred, MIN_REAL_NUMBER)) - lnu_ambient) > SINK_SPAWN_MERGE_MAX_THERMAL_CONTRAST) {do_allow_merger = 0;}
                         }
                     }
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+                    /* Retire Type-4 ejecta as a source so its own ambient test cannot be bypassed. */
+                    if (is_type4_spawned_ejecta(j) && apply_spawn_ambient_retirement(j)) {do_allow_merger = 0;}
 #endif
-#ifdef MERGE_SPLIT_LIMIT_KINETIC_DISSIPATION
+#endif
+#ifdef BUILD_SPAWN_KINETIC_RETIREMENT
                     /* Do not retire a spawned cell into a target if that would convert the majority of the
                        energy involved from kinetic into heat, which cooling then radiates: such a merge is
                        an artificial unresolved shock, and vetoing it lets the solver follow the shock.
                        Deliberately confined to spawned cells. De-refinement elsewhere is a resolution
                        policy, and applying a kinematic veto to it would suppress de-refinement wherever
                        these feedback modules happen to be compiled in. */
-                    if (do_allow_merger && is_spawned_i && (P[j].Type == 0) && (P[j].Mass > 0)) {
-                        if (merge_kinetic_dissipation_fraction(i,j) > MERGE_SPLIT_MAX_KINETIC_DISSIPATION_FRACTION) {do_allow_merger = 0;}
+                    if (do_allow_merger && P[j].Type == 0 && P[j].Mass > 0) {
+                        bool check_kinetic = apply_spawn_kinetic_retirement(i);
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+                        check_kinetic = check_kinetic || (is_type4_spawned_ejecta(j) && apply_spawn_kinetic_retirement(j));
+#endif
+                        if (check_kinetic && merge_kinetic_dissipation_fraction(i,j) > MERGE_SPLIT_MAX_KINETIC_DISSIPATION_FRACTION) {do_allow_merger = 0;}
                     }
 #endif
 #endif
@@ -978,8 +1039,12 @@ int split_particle_i(int i, int n_particles_split, double r_near)
         CellP[j].Injected_Sink_Energy = mass_of_new_particle * CellP[i].Injected_Sink_Energy; CellP[i].Injected_Sink_Energy -= CellP[j].Injected_Sink_Energy; /* pending energy (not specific): partition with the mass */
 #endif
 #ifdef COSMIC_RAY_FLUID
-#if defined(CRFLUID_INJECTION_AT_SHOCKS)
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)
         CellP[j].DtCREgyNewInjectionFromShocks = mass_of_new_particle * CellP[i].DtCREgyNewInjectionFromShocks; CellP[i].DtCREgyNewInjectionFromShocks -= CellP[j].DtCREgyNewInjectionFromShocks;
+#elif defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
+        CellP[j].CRShock = CellP[i].CRShock;
+        CellP[j].CRShock.remaining = mass_of_new_particle * CellP[i].CRShock.remaining;
+        CellP[i].CRShock.remaining -= CellP[j].CRShock.remaining;
 #endif
 #if defined(SINK_CR_INJECTION_AT_TERMINATION)
         CellP[j].Sink_CR_Energy_Available_For_Injection = mass_of_new_particle * CellP[i].Sink_CR_Energy_Available_For_Injection; CellP[i].Sink_CR_Energy_Available_For_Injection -= CellP[j].Sink_CR_Energy_Available_For_Injection;
@@ -1148,7 +1213,15 @@ int merge_particles_ij(int i, int j, double target_share)
     int swap_ids = 0; if(P[i].Mass > P[j].Mass) {swap_ids = 1;} /* retain the IDs of the more massive progenitor */
 #ifdef SINK_WIND_SPAWN
     if(P[i].ID == All.SpawnedWindCellID) {swap_ids = 0;} /* don't copy an agn wind id */
-    if(P[j].ID == All.SpawnedWindCellID) {P[j].ID = All.SpawnedWindCellID + 1;} /* offset this to avoid checks through code */
+    if(P[j].ID == All.SpawnedWindCellID) {
+        P[j].ID = All.SpawnedWindCellID + 1; /* offset this to avoid checks through code */
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+        if(P[j].Type == 0) {CellP[j].SpawnedEjectaOrigin = 0;}
+#endif
+    }
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+    if(P[i].Type == 0 && P[i].ID == All.SpawnedWindCellID) {CellP[i].SpawnedEjectaOrigin = 0;}
+#endif
 #endif
     if(swap_ids) {P[j].ID=P[i].ID; P[j].ID_child_number=P[i].ID_child_number; P[j].ID_generation=P[i].ID_generation;} /* swap the ids so save the desired set */
     domain_merge_work_history(i, j);
@@ -1189,6 +1262,19 @@ int merge_particles_ij(int i, int j, double target_share)
 #ifdef GALSF
         if(P[i].Type==4 && P[j].Type==4) // couple extra potentially-important fields to carry for star particles
         {
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+            P[j].vel_of_nearest_special = P[j].vel_of_nearest_special * wt_j + P[i].vel_of_nearest_special * wt_i;
+            P[j].acc_of_nearest_special = P[j].acc_of_nearest_special * wt_j + P[i].acc_of_nearest_special * wt_i;
+            P[j].StellarDilationCharAccel = P[j].StellarDilationCharAccel * wt_j + P[i].StellarDilationCharAccel * wt_i;
+            P[j].StellarDilationBoundWeight = P[j].StellarDilationBoundWeight * wt_j + P[i].StellarDilationBoundWeight * wt_i;
+            P[j].StellarDilationCandidate = DMIN(P[j].StellarDilationCandidate, P[i].StellarDilationCandidate);
+            P[j].StellarDilationRadius = DMIN(P[j].StellarDilationRadius, P[i].StellarDilationRadius);
+#endif
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+            P[j].unspawned_snia_mass += P[i].unspawned_snia_mass;
+            P[j].unspawned_wind_mass += P[i].unspawned_wind_mass;
+            P[i].unspawned_snia_mass = P[i].unspawned_wind_mass = 0;
+#endif
 #ifdef GALSF_SFR_IMF_SAMPLING
 #ifdef GALSF_SFR_IMF_SAMPLING_DISTRIBUTE_SF
             P[j].TimeDistribOfStarFormation = wt_j*P[j].TimeDistribOfStarFormation + wt_i*P[i].TimeDistribOfStarFormation; // average formation time //
@@ -1591,8 +1677,28 @@ int merge_particles_ij(int i, int j, double target_share)
     CellP[j].Injected_Sink_Energy += CellP[i].Injected_Sink_Energy; /* pending energy (not specific): the survivor keeps both */
 #endif
 #ifdef COSMIC_RAY_FLUID
-#if defined(CRFLUID_INJECTION_AT_SHOCKS)
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)
     CellP[j].DtCREgyNewInjectionFromShocks += CellP[i].DtCREgyNewInjectionFromShocks;
+#elif defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
+    {
+        auto &src = CellP[i].CRShock;
+        auto &dst = CellP[j].CRShock;
+        const double e_src = src.available(All.Ti_Current), e_dst = dst.available(All.Ti_Current);
+        dst.accepted_expiry = DMAX(src.accepted_expiry, dst.accepted_expiry);
+        if(e_src > 0. && e_dst > 0.) {
+            const double total = e_src + e_dst;
+            dst.speed = (e_src / total) * src.speed + (e_dst / total) * dst.speed;
+            dst.expiry = DMIN(src.expiry, dst.expiry);
+            dst.remaining = total;
+        } else if(e_src > 0.) {
+            dst.remaining = e_src;
+            dst.speed = src.speed;
+            dst.expiry = src.expiry;
+        } else if(!(e_dst > 0.)) {
+            dst.clear_balance();
+        }
+        src = {};
+    }
 #endif
 #if defined(SINK_CR_INJECTION_AT_TERMINATION)
     CellP[j].Sink_CR_Energy_Available_For_Injection += CellP[i].Sink_CR_Energy_Available_For_Injection;

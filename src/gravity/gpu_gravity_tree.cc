@@ -79,78 +79,92 @@ static void free_arrays_(void)
      * it describes would be a stale certification waiting for the first grow. */
     gpu_gravity_soa_invalidate_drift_stamp_();
     gpu_gravity_soa_invalidate_born_stamp_();
-    if(soa_.center)   {gizmo_gpu_tree_soa_release(soa_.center);   soa_.center   = NULL;}
-    if(soa_.len)      {gizmo_gpu_tree_soa_release(soa_.len);      soa_.len      = NULL;}
-    if(soa_.s)        {gizmo_gpu_tree_soa_release(soa_.s);        soa_.s        = NULL;}
-    if(soa_.mass)     {gizmo_gpu_tree_soa_release(soa_.mass);     soa_.mass     = NULL;}
-    if(soa_.sibling)  {gizmo_gpu_tree_soa_release(soa_.sibling);  soa_.sibling  = NULL;}
-    if(soa_.nextnode) {gizmo_gpu_tree_soa_release(soa_.nextnode); soa_.nextnode = NULL;}
-    if(soa_.father)   {gizmo_gpu_tree_soa_release(soa_.father);   soa_.father   = NULL;}
-    if(soa_.bitflags) {gizmo_gpu_tree_soa_release(soa_.bitflags); soa_.bitflags = NULL;}
-    if(soa_.maxsoft)  {gizmo_gpu_tree_soa_release(soa_.maxsoft);  soa_.maxsoft  = NULL;}
-    if(soa_.N_part)   {gizmo_gpu_tree_soa_release(soa_.N_part);   soa_.N_part   = NULL;}
-    if(soa_.foreign_leaf_tag)  {gizmo_gpu_tree_soa_release(soa_.foreign_leaf_tag);  soa_.foreign_leaf_tag  = NULL;}
-    if(soa_.foreign_leaf_type) {gizmo_gpu_tree_soa_release(soa_.foreign_leaf_type); soa_.foreign_leaf_type = NULL;}
-    if(soa_.foreign_leaf_zeta) {gizmo_gpu_tree_soa_release(soa_.foreign_leaf_zeta); soa_.foreign_leaf_zeta = NULL;}
-    if(soa_.foreign_leaf_soft) {gizmo_gpu_tree_soa_release(soa_.foreign_leaf_soft); soa_.foreign_leaf_soft = NULL;}
+    /* Batch all async host prefetches behind ONE hipDeviceSynchronize() before freeing,
+     * eliminating ~25 sequential per-array device syncs on every treebuild/realloc. */
+    void *to_free[48];
+    int n_free = 0;
+    int any_prefetched = 0;
+    auto queue_free = [&](auto *&ptr) {
+        if(ptr) {
+            any_prefetched |= gizmo_gpu_prepare_shared_for_free_async((void *) ptr);
+            to_free[n_free++] = (void *) ptr;
+            ptr = NULL;
+        }
+    };
+    queue_free(soa_.center);
+    queue_free(soa_.len);
+    queue_free(soa_.s);
+    queue_free(soa_.mass);
+    queue_free(soa_.sibling);
+    queue_free(soa_.nextnode);
+    queue_free(soa_.father);
+    queue_free(soa_.bitflags);
+    queue_free(soa_.maxsoft);
+    queue_free(soa_.N_part);
+    queue_free(soa_.foreign_leaf_tag);
+    queue_free(soa_.foreign_leaf_type);
+    queue_free(soa_.foreign_leaf_zeta);
+    queue_free(soa_.foreign_leaf_soft);
     soa_.foreign_leaf_cap = 0;
     /* nextnode_aux is an alias to Nextnode[] (UVM, owned by
      * forcetree.cc).  Do NOT free or clear here — the alias persists across
      * SoA realloc cycles and is set/cleared exclusively by
      * gpu_gravity_tree_alias_nextnode().  free_arrays_ runs whenever capacity
      * changes, but the alias outlives that. */
-    if(soa_.suns_backup)  {gizmo_gpu_tree_soa_release(soa_.suns_backup);  soa_.suns_backup  = NULL;}
+    queue_free(soa_.suns_backup);
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
-    if(soa_.gasmass)        {gizmo_gpu_tree_soa_release(soa_.gasmass);        soa_.gasmass        = NULL;}
+    queue_free(soa_.gasmass);
 #endif
 #ifdef RT_USE_GRAVTREE
-    if(soa_.stellar_lum)    {gizmo_gpu_tree_soa_release(soa_.stellar_lum);    soa_.stellar_lum    = NULL;}
+    queue_free(soa_.stellar_lum);
 #ifdef CHIMES_STELLAR_FLUXES
-    if(soa_.chimes_stellar_lum_G0)  {gizmo_gpu_tree_soa_release(soa_.chimes_stellar_lum_G0);  soa_.chimes_stellar_lum_G0  = NULL;}
-    if(soa_.chimes_stellar_lum_ion) {gizmo_gpu_tree_soa_release(soa_.chimes_stellar_lum_ion); soa_.chimes_stellar_lum_ion = NULL;}
+    queue_free(soa_.chimes_stellar_lum_G0);
+    queue_free(soa_.chimes_stellar_lum_ion);
 #endif
 #endif
 #ifdef RT_SEPARATELY_TRACK_LUMPOS
-    if(soa_.rt_source_lum_s)  {gizmo_gpu_tree_soa_release(soa_.rt_source_lum_s);  soa_.rt_source_lum_s  = NULL;}
-    if(soa_.rt_source_lum_vs) {gizmo_gpu_tree_soa_release(soa_.rt_source_lum_vs); soa_.rt_source_lum_vs = NULL;}
+    queue_free(soa_.rt_source_lum_s);
+    queue_free(soa_.rt_source_lum_vs);
 #endif
 #ifdef SINK_PHOTONMOMENTUM
-    if(soa_.sink_lum)       {gizmo_gpu_tree_soa_release(soa_.sink_lum);       soa_.sink_lum       = NULL;}
-    if(soa_.sink_lum_grad)  {gizmo_gpu_tree_soa_release(soa_.sink_lum_grad);  soa_.sink_lum_grad  = NULL;}
+    queue_free(soa_.sink_lum);
+    queue_free(soa_.sink_lum_grad);
 #endif
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
-    if(soa_.cr_injection)   {gizmo_gpu_tree_soa_release(soa_.cr_injection);   soa_.cr_injection   = NULL;}
+    queue_free(soa_.cr_injection);
 #endif
 #ifdef SINK_CALC_DISTANCES
-    if(soa_.sink_mass)      {gizmo_gpu_tree_soa_release(soa_.sink_mass);      soa_.sink_mass      = NULL;}
-    if(soa_.sink_pos)       {gizmo_gpu_tree_soa_release(soa_.sink_pos);       soa_.sink_pos       = NULL;}
+    queue_free(soa_.sink_mass);
+    queue_free(soa_.sink_pos);
 #if defined(SINK_NODE_MOTION_TRACKED)
-    if(soa_.sink_vel)       {gizmo_gpu_tree_soa_release(soa_.sink_vel);       soa_.sink_vel       = NULL;}
+    queue_free(soa_.sink_vel);
 #endif
 #if defined(SPECIAL_POINT_MOTION)
-    if(soa_.sink_acc)       {gizmo_gpu_tree_soa_release(soa_.sink_acc);       soa_.sink_acc       = NULL;}
+    queue_free(soa_.sink_acc);
 #endif
 #if defined(SINK_NODE_MOTION_TRACKED)
-    if(soa_.N_SINK)         {gizmo_gpu_tree_soa_release(soa_.N_SINK);         soa_.N_SINK         = NULL;}
+    queue_free(soa_.N_SINK);
 #endif
 #if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
-    if(soa_.MaxFeedbackVel) {gizmo_gpu_tree_soa_release(soa_.MaxFeedbackVel); soa_.MaxFeedbackVel = NULL;}
+    queue_free(soa_.MaxFeedbackVel);
 #endif
 #endif
     /* Unconditional Extnodes mirrors. */
-    if(soa_.node_vs)        {gizmo_gpu_tree_soa_release(soa_.node_vs);        soa_.node_vs        = NULL;}
-    if(soa_.hmax)           {gizmo_gpu_tree_soa_release(soa_.hmax);           soa_.hmax           = NULL;}
-    if(soa_.vmax)           {gizmo_gpu_tree_soa_release(soa_.vmax);           soa_.vmax           = NULL;}
-    if(soa_.divVmax)        {gizmo_gpu_tree_soa_release(soa_.divVmax);        soa_.divVmax        = NULL;}
-    if(soa_.node_ti)        {gizmo_gpu_tree_soa_release(soa_.node_ti);        soa_.node_ti        = NULL;}
+    queue_free(soa_.node_vs);
+    queue_free(soa_.hmax);
+    queue_free(soa_.vmax);
+    queue_free(soa_.divVmax);
+    queue_free(soa_.node_ti);
 #ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
-    if(soa_.tidal_tensorps) {gizmo_gpu_tree_soa_release(soa_.tidal_tensorps); soa_.tidal_tensorps = NULL;}
+    queue_free(soa_.tidal_tensorps);
 #endif
 #ifdef DM_SCALARFIELD_SCREENING
-    if(soa_.mass_dm)        {gizmo_gpu_tree_soa_release(soa_.mass_dm);        soa_.mass_dm        = NULL;}
-    if(soa_.s_dm)           {gizmo_gpu_tree_soa_release(soa_.s_dm);           soa_.s_dm           = NULL;}
-    if(soa_.vs_dm)          {gizmo_gpu_tree_soa_release(soa_.vs_dm);          soa_.vs_dm          = NULL;}
+    queue_free(soa_.mass_dm);
+    queue_free(soa_.s_dm);
+    queue_free(soa_.vs_dm);
 #endif
+    if(any_prefetched) {gizmo_gpu_prepare_shared_for_free_sync();}
+    for(int k = 0; k < n_free; k++) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(to_free[k]);}
     soa_.nnodes = 0;
     /* Do NOT touch nextnode_aux / nextnode_aux_size here — the
      * alias is owned by force_treeallocate and outlives SoA realloc cycles. */

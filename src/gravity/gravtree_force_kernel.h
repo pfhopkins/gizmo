@@ -186,7 +186,7 @@ KOKKOS_INLINE_FUNCTION double grav_pm_asmthfac(double asmth)
 
 struct grav_force_pair_t {
     double fac_accel;
-#ifdef EVALPOTENTIAL
+#if defined(EVALPOTENTIAL) || defined(STELLAR_DILATION_LOCAL_FRAME)
     double fac_pot;
 #endif
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
@@ -247,7 +247,7 @@ KOKKOS_INLINE_FUNCTION grav_force_pair_t grav_force_pair(
 {
     grav_force_pair_t out;
     double fac_accel, h_inv, h3_inv, h_p_inv, h_p3_inv, u, u_p;
-#ifdef EVALPOTENTIAL
+#if defined(EVALPOTENTIAL) || defined(STELLAR_DILATION_LOCAL_FRAME)
     double fac_pot;
 #endif
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
@@ -259,7 +259,7 @@ KOKKOS_INLINE_FUNCTION grav_force_pair_t grav_force_pair(
     if((r >= h) && (r >= h_p)) // can safely do a purely-Newtonian force (can be done by kernel-gravity as well, but no need to enter all the conditional statements below so just do it here for simplicity //
     {
         fac_accel = mass / (r2 * r);
-#ifdef EVALPOTENTIAL
+#if defined(EVALPOTENTIAL) || defined(STELLAR_DILATION_LOCAL_FRAME)
         fac_pot = -mass / r;
 #endif
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
@@ -274,7 +274,7 @@ KOKKOS_INLINE_FUNCTION grav_force_pair_t grav_force_pair(
 #endif
         h_inv=1./h_grav; h3_inv=h_inv*h_inv*h_inv; u=r*h_inv; // set here to ensure this is using the correct values //
         fac_accel = mass * kernel_gravity(u, h_inv, h3_inv, 1);
-#ifdef EVALPOTENTIAL
+#if defined(EVALPOTENTIAL) || defined(STELLAR_DILATION_LOCAL_FRAME)
         fac_pot = mass * kernel_gravity(u, h_inv, h3_inv, -1);
 #endif
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE /* second derivatives needed -> calculate them from softened potential */
@@ -296,7 +296,7 @@ KOKKOS_INLINE_FUNCTION grav_force_pair_t grav_force_pair(
             {
                 h_p_inv=1./h_p; h_p3_inv=h_p_inv*h_p_inv*h_p_inv; u_p=r*h_p_inv;
                 fac_accel = 0.5 * (prefac_corr_orig * fac_accel + prefac_corr_p * mass * kernel_gravity(u_p, h_p_inv, h_p3_inv, 1)); // average with neighbor
-#ifdef EVALPOTENTIAL
+#if defined(EVALPOTENTIAL) || defined(STELLAR_DILATION_LOCAL_FRAME)
                 fac_pot = 0.5 * (prefac_corr_orig * fac_pot + prefac_corr_p * mass * kernel_gravity(u_p, h_p_inv, h_p3_inv, -1)); // average with neighbor
 #endif
 #if defined(COMPUTE_TIDAL_TENSOR_IN_GRAVTREE)
@@ -340,7 +340,7 @@ KOKKOS_INLINE_FUNCTION grav_force_pair_t grav_force_pair(
     } // closes r < h (else) clause [where we need to deal with inside-the-softening factors]
 
     out.fac_accel = fac_accel;
-#ifdef EVALPOTENTIAL
+#if defined(EVALPOTENTIAL) || defined(STELLAR_DILATION_LOCAL_FRAME)
     out.fac_pot = fac_pot;
 #endif
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
@@ -589,6 +589,9 @@ struct grav_pair_tgt_t {
     double zeta;                  /* adaptive-softening correction term (0 when unused) */
     int ags_bitflag;              /* types this target shares an adaptive-softening kernel with */
     grav_pm_shortrange_t pm;      /* PM short-range snapshot incl. any high-res override (empty when !PMGRID) */
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    double stellar_r_loc;         /* adaptive local stellar frame aperture for Type-4 targets */
+#endif
 #ifdef SINK_DYNFRICTION_FROMTREE
     double sink_mass;             /* sink mass of a sink target, else 0 */
 #endif
@@ -606,6 +609,10 @@ struct grav_pair_tgt_t {
  * symmetry force law, so the payload blocks that follow see the same dr the accumulation used. */
 struct grav_pair_src_t {
     Vec3<double> dr;
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    Vec3<double> stellar_velocity; /* velocity of a local/imported Type-4 leaf or pure-Type-4 node */
+    int is_stellar_source;         /* 1 for Type-4 leaf or pure-Type-4 node, else 0 */
+#endif
     double r2, mass, h_p, zeta_sec;
     int ptype_sec;                /* -1 for a node source */
 #if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
@@ -635,10 +642,20 @@ struct grav_pair_core_acc_t {
 
 /* Set exactly when the pair-optional accumulator below has a field (the device team form of the flat
  * walk exists only then). */
-#if defined(COMPUTE_TIDAL_TENSOR_IN_GRAVTREE) || defined(COMPUTE_JERK_IN_GRAVTREE) || defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION)
+#if defined(COMPUTE_TIDAL_TENSOR_IN_GRAVTREE) || defined(COMPUTE_JERK_IN_GRAVTREE) || defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) || defined(STELLAR_DILATION_LOCAL_FRAME)
 #define GRAV_PAIR_HAS_OPTIONAL_ACC
 #endif
 struct grav_pair_optional_acc_t {
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    Vec3<double> stellar_momentum, stellar_acc, stellar_acc_unweighted;
+    double stellar_mass, stellar_mr2, stellar_pot, stellar_count;
+    Vec3<double> leaf_momentum;
+    double leaf_mass, leaf_mass_v2, leaf_count;
+    Vec3<double> shell_momentum, shell_acc;
+    double shell_mass, shell_pot, shell_count;
+    Vec3<double> shell_leaf_momentum;
+    double shell_leaf_mass, shell_leaf_mass_v2, shell_leaf_count;
+#endif
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
     SymmetricTensor2<double> tidal_tensorps;
 #endif
@@ -656,7 +673,7 @@ struct grav_pair_optional_acc_t {
  * memory, which spills once the walk's registers are full; with less it keeps the member's inputs and
  * sums in registers, which measured faster there.  (The jerk implies the tidal tensor; both are named
  * because the pair is what was measured.) */
-#if defined(COMPUTE_TIDAL_TENSOR_IN_GRAVTREE) && defined(COMPUTE_JERK_IN_GRAVTREE)
+#if (defined(COMPUTE_TIDAL_TENSOR_IN_GRAVTREE) && defined(COMPUTE_JERK_IN_GRAVTREE)) || defined(STELLAR_DILATION_LOCAL_FRAME)
 static constexpr bool grav_pair_carries_tidal_tensor_and_jerk = true;
 #else
 static constexpr bool grav_pair_carries_tidal_tensor_and_jerk = false;
@@ -675,6 +692,16 @@ KOKKOS_INLINE_FUNCTION void grav_pair_core_acc_init(grav_pair_core_acc_t &core)
 
 KOKKOS_INLINE_FUNCTION void grav_pair_optional_acc_init(grav_pair_optional_acc_t &optional)
 {
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    optional.stellar_mass = optional.stellar_mr2 = optional.stellar_pot = optional.stellar_count = 0;
+    optional.stellar_momentum = optional.stellar_acc = optional.stellar_acc_unweighted = {};
+    optional.leaf_mass = optional.leaf_mass_v2 = optional.leaf_count = 0;
+    optional.leaf_momentum = {};
+    optional.shell_mass = optional.shell_pot = optional.shell_count = 0;
+    optional.shell_momentum = optional.shell_acc = {};
+    optional.shell_leaf_mass = optional.shell_leaf_mass_v2 = optional.shell_leaf_count = 0;
+    optional.shell_leaf_momentum = {};
+#endif
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
     optional.tidal_tensorps = {};
 #endif
@@ -701,6 +728,28 @@ KOKKOS_INLINE_FUNCTION void grav_pair_core_acc_combine(grav_pair_core_acc_t &a, 
 
 KOKKOS_INLINE_FUNCTION void grav_pair_optional_acc_combine(grav_pair_optional_acc_t &a, const grav_pair_optional_acc_t &b)
 {
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    a.stellar_mass += b.stellar_mass;
+    a.stellar_mr2 += b.stellar_mr2;
+    a.stellar_pot += b.stellar_pot;
+    a.stellar_count += b.stellar_count;
+    a.stellar_momentum += b.stellar_momentum;
+    a.stellar_acc += b.stellar_acc;
+    a.stellar_acc_unweighted += b.stellar_acc_unweighted;
+    a.leaf_mass += b.leaf_mass;
+    a.leaf_mass_v2 += b.leaf_mass_v2;
+    a.leaf_count += b.leaf_count;
+    a.leaf_momentum += b.leaf_momentum;
+    a.shell_mass += b.shell_mass;
+    a.shell_pot += b.shell_pot;
+    a.shell_count += b.shell_count;
+    a.shell_momentum += b.shell_momentum;
+    a.shell_acc += b.shell_acc;
+    a.shell_leaf_mass += b.shell_leaf_mass;
+    a.shell_leaf_mass_v2 += b.shell_leaf_mass_v2;
+    a.shell_leaf_count += b.shell_leaf_count;
+    a.shell_leaf_momentum += b.shell_leaf_momentum;
+#endif
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
     for(int k = 0; k < 6; k++) {a.tidal_tensorps.data[k] += b.tidal_tensorps.data[k];}
 #endif
@@ -721,6 +770,205 @@ struct grav_pair_result_t {
     double fac_accel;
 };
 
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+/* Local-frame stellar dilation parameters: aperture bounds (in units of force softening h),
+   virial boundness ramp [alpha_lo, alpha_hi], and probe-shell leakage thresholds. */
+static constexpr double STELLAR_DILATION_R_MIN_H      = 2.0;
+static constexpr double STELLAR_DILATION_R_MAX_H      = 32.0;
+static constexpr double STELLAR_DILATION_ALPHA_LO     = 0.75;
+static constexpr double STELLAR_DILATION_ALPHA_HI     = 1.00;
+static constexpr double STELLAR_DILATION_ALPHA_GROW   = 0.85;
+static constexpr double STELLAR_DILATION_SHELL_LO     = 0.10;
+static constexpr double STELLAR_DILATION_SHELL_HI     = 0.25;
+static constexpr double STELLAR_DILATION_RRMS_GROW    = 0.45;
+static constexpr double STELLAR_DILATION_RRMS_SHRINK  = 0.25;
+static constexpr double STELLAR_DILATION_MIN_LEAF_N   = 4.0;
+
+/* Smooth C1 cubic Hermite ramp from 1 at lo to 0 at hi. */
+KOKKOS_INLINE_FUNCTION double grav_stellar_smooth_ramp(double x, double lo, double hi)
+{
+    if(x <= lo) {return 1.0;}
+    if(x >= hi) {return 0.0;}
+    const double s = (x - lo) / (hi - lo);
+    return 1.0 - s * s * (3.0 - 2.0 * s);
+}
+
+/* Effective local aperture for a Type-4 star, shared by target setup and publish so
+   newly formed stars (stored radius 0) use the same initial 4*h aperture everywhere. */
+KOKKOS_INLINE_FUNCTION double grav_stellar_effective_radius(double r_stored, double h)
+{
+    const double r_min = STELLAR_DILATION_R_MIN_H * h;
+    const double r_max = STELLAR_DILATION_R_MAX_H * h;
+    double r_loc = r_stored;
+    if(!(r_loc >= r_min)) {r_loc = DMAX(4.0 * h, r_min);}
+    if(r_loc > r_max && r_max > 0.) {r_loc = r_max;}
+    return r_loc;
+}
+
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+#define GIZMO_STELLAR_NOINLINE __attribute__((noinline))
+#else
+#define GIZMO_STELLAR_NOINLINE
+#endif
+
+/* Outlined on device to avoid inflating walk-kernel register count (CUDA) and to avoid
+   ROCm/LLVM SIFixSGPRCopies backend issues on masked packet walks (HIP). */
+static KOKKOS_FUNCTION GIZMO_STELLAR_NOINLINE void grav_accum_stellar_pair(
+    double r, double r2, double stellar_r_loc, double src_mass, double fac_pot_raw,
+    int ptype_sec, const Vec3<double> &src_vel, const Vec3<double> &da_pair,
+    grav_pair_optional_acc_t &optional)
+{
+    if(r < stellar_r_loc) {
+        const double w = grav_stellar_smooth_ramp(r / stellar_r_loc, 0.5, 1.0);
+        const double wm = w * src_mass;
+        const double pot_mag = (fac_pot_raw < 0.) ? (-fac_pot_raw) : 0.;
+        optional.stellar_mass += wm;
+        optional.stellar_mr2 += wm * r2;
+        optional.stellar_pot += w * pot_mag;
+        optional.stellar_count += w;
+        optional.stellar_momentum += wm * src_vel;
+        optional.stellar_acc += w * da_pair;
+        optional.stellar_acc_unweighted += da_pair;
+        if(ptype_sec == 4) {
+            optional.leaf_mass += wm;
+            optional.leaf_mass_v2 += wm * src_vel.norm_sq();
+            optional.leaf_count += w;
+            optional.leaf_momentum += wm * src_vel;
+        }
+    } else if(r < 2.0 * stellar_r_loc) {
+        const double pot_mag = (fac_pot_raw < 0.) ? (-fac_pot_raw) : 0.;
+        optional.shell_mass += src_mass;
+        optional.shell_pot += pot_mag;
+        optional.shell_count += 1.0;
+        optional.shell_momentum += src_mass * src_vel;
+        optional.shell_acc += da_pair;
+        if(ptype_sec == 4) {
+            optional.shell_leaf_mass += src_mass;
+            optional.shell_leaf_mass_v2 += src_mass * src_vel.norm_sq();
+            optional.shell_leaf_count += 1.0;
+            optional.shell_leaf_momentum += src_mass * src_vel;
+        }
+    }
+}
+
+/* Publish the local Type-4 stellar frame, characteristic acceleration, boundness weight,
+   and updated local aperture from the completed gravity walk. Final dilation factor
+   computation happens in gravtree.cc after All.G scaling and analytic/PM terms.
+   Velocity dispersion is estimated from self plus Type-4 leaves (ptype_sec == 4) about
+   v_frame and applied to the full stellar mass, preventing accepted internal nodes
+   (whose mean velocity omits internal dispersion) from making supervirial systems look bound. */
+static KOKKOS_FUNCTION GIZMO_STELLAR_NOINLINE void grav_publish_stellar_frame(int i, struct particle_data *pp, double h,
+    const grav_pair_core_acc_t &core, const grav_pair_optional_acc_t &local)
+{
+    if(pp[i].Type != 4) {return;}
+    const double r_min = STELLAR_DILATION_R_MIN_H * h;
+    const double r_max = STELLAR_DILATION_R_MAX_H * h;
+    const double r_loc = grav_stellar_effective_radius((double)pp[i].StellarDilationRadius, h);
+
+    pp[i].vel_of_nearest_special = pp[i].Vel;
+    pp[i].acc_of_nearest_special = {};
+    pp[i].StellarDilationCharAccel = 0;
+    pp[i].StellarDilationBoundWeight = 0;
+    pp[i].StellarDilationCandidate = 1;
+
+    if(!(h > 0 && pp[i].Mass > 0)) {
+        pp[i].StellarDilationRadius = (MyFloat)r_loc;
+        return;
+    }
+
+    const double m_self = (double)pp[i].Mass;
+    const Vec3<double> v_self = {(double)pp[i].Vel[0], (double)pp[i].Vel[1], (double)pp[i].Vel[2]};
+    const double m_loc = m_self + local.stellar_mass;
+    const Vec3<double> v_frame = (local.stellar_momentum + m_self * v_self) / m_loc;
+    double r_rms = 0.0;
+    if(local.stellar_mass > 0. && local.stellar_mr2 > 0.) {
+        r_rms = sqrt(local.stellar_mr2 / local.stellar_mass);
+    }
+    const double r_char = DMAX(h, r_rms);
+
+    /* Mass-symmetric local virial ratio alpha = K_loc / U_loc in comoving-consistent units:
+       v_phys = v_code / a, |Phi_phys| = G * |phi_code| / a.
+       Dispersion is measured from self + Type-4 leaves about v_frame (unbiased by accepted
+       multipole nodes whose mean velocity omits internal dispersion) and applied to m_loc.
+       For N=2 (stellar_count=1, leaf-only), U_loc = G * m_self * phi_loc = G*m1*m2/r_soft;
+       for N>>1, U_loc -> 0.5 * M_loc * G * phi_loc. */
+    const double m_leaf_tot = m_self + local.leaf_mass;
+    const double v_leaf_mean2 = (m_self * v_self.norm_sq() + local.leaf_mass_v2) / m_leaf_tot;
+    const Vec3<double> v_leaf_bar = (m_self * v_self + local.leaf_momentum) / m_leaf_tot;
+    const double sigma_leaf2 = DMAX(0.0, v_leaf_mean2 - 2.0 * dot(v_leaf_bar, v_frame) + v_frame.norm_sq());
+    const double k_loc = 0.5 * m_loc * sigma_leaf2;
+    const double n_ngb_eff = DMAX(1.0, local.stellar_count);
+    const double u_mass_eff = m_self + 0.5 * local.stellar_mass * (1.0 - 1.0 / n_ngb_eff);
+    const double u_loc = All.G * All.cf_atime * u_mass_eff * local.stellar_pot;
+    const bool leaf_sample_ok = (local.leaf_mass >= 0.25 * local.stellar_mass) ||
+                                (local.leaf_count >= STELLAR_DILATION_MIN_LEAF_N && local.leaf_mass >= 0.05 * local.stellar_mass);
+    double bound_weight = 0.0;
+    if(local.stellar_mass > 0. && u_loc > 0. && leaf_sample_ok) {
+        const double alpha = k_loc / u_loc;
+        bound_weight = grav_stellar_smooth_ramp(alpha, STELLAR_DILATION_ALPHA_LO, STELLAR_DILATION_ALPHA_HI);
+    }
+
+    /* Always publish the measured local stellar frame & acceleration when neighbors exist,
+       even if bound_weight drops to 0 for the NEXT step: a star closing an already-dilated
+       step (f_old < 1) must still subtract local.stellar_acc on its closing kick rather than
+       injecting 100% of internal self-gravity into the undilated add-back. */
+    if(local.stellar_mass > 0.) {
+        pp[i].vel_of_nearest_special = Vec3<MyFloat>{(MyFloat)v_frame[0], (MyFloat)v_frame[1], (MyFloat)v_frame[2]};
+        pp[i].acc_of_nearest_special = Vec3<MyFloat>{(MyFloat)local.stellar_acc[0], (MyFloat)local.stellar_acc[1], (MyFloat)local.stellar_acc[2]};
+    }
+
+    const double a_char = (local.stellar_mass > 0.) ? (All.G * m_loc / (r_char * r_char)) : 0.0;
+
+    /* Adaptive local radius update with hard cap, self-gravity guard, and hysteresis.
+       Grow both when bound stellar force sits in the probe shell [R_loc, 2 R_loc] AND when
+       bound members sit in the outer taper zone [0.5 R_loc, R_loc] (r_rms > 0.45 R_loc) so
+       all bound members move inside w=1 before dilation engages. */
+    const double a_inner = local.stellar_acc.norm();
+    const double a_shell = local.shell_acc.norm();
+    /* Use unweighted inner+shell stellar acceleration so (1-w) taper leakage does not inflate a_ext_walk. */
+    const double a_ext_walk = All.G * (core.acc - local.stellar_acc_unweighted - local.shell_acc).norm();
+    double r_new = r_loc;
+    bool grow = false;
+    const bool has_outer_stars = (local.shell_mass > 0.) || (local.stellar_mass > 0. && r_rms > STELLAR_DILATION_RRMS_GROW * r_loc);
+    if(has_outer_stars && r_loc < r_max) {
+        const double m_comb = m_loc + local.shell_mass;
+        const Vec3<double> v_comb = (m_self * v_self + local.stellar_momentum + local.shell_momentum) / m_comb;
+        const double m_comb_leaf = m_self + local.leaf_mass + local.shell_leaf_mass;
+        const double v_comb_leaf2 = (m_self * v_self.norm_sq() + local.leaf_mass_v2 + local.shell_leaf_mass_v2) / m_comb_leaf;
+        const Vec3<double> v_comb_leaf_bar = (m_self * v_self + local.leaf_momentum + local.shell_leaf_momentum) / m_comb_leaf;
+        const double sig_comb2 = DMAX(0.0, v_comb_leaf2 - 2.0 * dot(v_comb_leaf_bar, v_comb) + v_comb.norm_sq());
+        const double n_comb = DMAX(1.0, local.stellar_count + local.shell_count);
+        const double u_comb = All.G * All.cf_atime * (m_self + 0.5 * (local.stellar_mass + local.shell_mass) * (1.0 - 1.0 / n_comb)) * (local.stellar_pot + local.shell_pot);
+        const bool comb_leaf_ok = (local.leaf_mass + local.shell_leaf_mass >= 0.25 * (local.stellar_mass + local.shell_mass)) ||
+                                  (local.leaf_count + local.shell_leaf_count >= STELLAR_DILATION_MIN_LEAF_N &&
+                                   local.leaf_mass + local.shell_leaf_mass >= 0.05 * (local.stellar_mass + local.shell_mass));
+        const double alpha_comb = (u_comb > 0. && comb_leaf_ok) ? (0.5 * m_comb * sig_comb2 / u_comb) : 2.0;
+        const double a_comb_char = All.G * m_comb / (r_loc * r_loc);
+        if(alpha_comb < STELLAR_DILATION_ALPHA_GROW && a_comb_char > a_ext_walk &&
+           (local.stellar_mass < m_self || a_shell > STELLAR_DILATION_SHELL_LO * a_inner || r_rms > STELLAR_DILATION_RRMS_GROW * r_loc)) {
+            grow = true;
+        }
+    }
+    if(grow) {
+        r_new = DMIN(r_max, 2.0 * r_loc);
+        bound_weight = 0.0; /* wait until R_loc encloses the local clump before dilating */
+    } else if(bound_weight <= 0. || (local.stellar_mass > 0. && r_rms < STELLAR_DILATION_RRMS_SHRINK * r_loc && a_shell <= 0.03 * a_inner)) {
+        r_new = DMAX(r_min, 0.85 * r_loc);
+    }
+    pp[i].StellarDilationRadius = (MyFloat)r_new;
+
+    /* Suppress dilation if significant local self-gravity still sits in the outer shell. */
+    if(bound_weight > 0. && a_inner > 0. && a_shell > STELLAR_DILATION_SHELL_LO * a_inner) {
+        bound_weight *= grav_stellar_smooth_ramp(a_shell / a_inner, STELLAR_DILATION_SHELL_LO, STELLAR_DILATION_SHELL_HI);
+    }
+
+    if(bound_weight > 0. && a_char > 0.) {
+        pp[i].StellarDilationCharAccel = (MyFloat)a_char;
+        pp[i].StellarDilationBoundWeight = (MyFloat)bound_weight;
+    }
+}
+#endif
+
 /* Evaluate one accepted element for one target: the pair force, the PM short-range gate and
  * truncation, the spherical-symmetry override, and every accumulation that lives inside the
  * gate, in the order the CPU walk has always used. The periodic-image potential correction is
@@ -736,6 +984,9 @@ grav_pair_evaluate_core(const grav_pair_tgt_t &tgt, grav_pair_src_t &src, grav_p
     const double r = sqrt(src.r2);
     double fac_accel;
     double fac_pot = 0;   /* a dead 0 when !EVALPOTENTIAL (consumed only under that gate) */
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    double fac_pot_raw = 0;
+#endif
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
     double fac_tidal = 0.0, fac2_tidal = 0.0;
 #endif
@@ -745,6 +996,9 @@ grav_pair_evaluate_core(const grav_pair_tgt_t &tgt, grav_pair_src_t &src, grav_p
         fac_accel = pair_out.fac_accel;
 #ifdef EVALPOTENTIAL
         fac_pot = pair_out.fac_pot;
+#endif
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+        fac_pot_raw = pair_out.fac_pot;
 #endif
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
         fac_tidal = pair_out.fac_tidal; fac2_tidal = pair_out.fac2_tidal;
@@ -767,6 +1021,11 @@ grav_pair_evaluate_core(const grav_pair_tgt_t &tgt, grav_pair_src_t &src, grav_p
         grav_spherical_symmetry_force_override(src.r_source, r_target, tgt.h, src.mass, tgt.center[0],tgt.center[1],tgt.center[2],
                                                tgt.pos[0],tgt.pos[1],tgt.pos[2], src.dr, fac_accel);
 #endif
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+        Vec3<double> acc_before = {};
+        const bool check_stellar_pair = (tgt.ptype == 4 && src.is_stellar_source && src.mass > 0.);
+        if(check_stellar_pair) {acc_before = core.acc;}
+#endif
         core.acc += fac_accel * src.dr;
 #ifdef SINK_DYNFRICTION_FROMTREE
         grav_sink_dynfriction_accumulate(src.dr, src.dv, fac_accel, src.mass, tgt.sink_mass, src.m_j_eff_for_df, tgt.ptype, core.acc);
@@ -774,6 +1033,15 @@ grav_pair_evaluate_core(const grav_pair_tgt_t &tgt, grav_pair_src_t &src, grav_p
 #ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
         grav_ags_tidal_criterion_accumulate(r, src.r2, src.dr, src.mass, tgt.h, src.h_p, tgt.ptype, src.ptype_sec, fac_tidal, fac2_tidal,
                                             tgt.i_zeta_tidal_tensorps_prevstep, src.j_zeta_tidal_tensorps_prevstep, optional.tidal_zeta, core.acc);
+#endif
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+        if(check_stellar_pair) {
+            const double stellar_r_loc = DMAX(tgt.stellar_r_loc, 2.0 * DMAX(tgt.h, src.h_p));
+            if(r < 2.0 * stellar_r_loc) {
+                grav_accum_stellar_pair(r, src.r2, stellar_r_loc, src.mass, fac_pot_raw,
+                                        src.ptype_sec, src.stellar_velocity, core.acc - acc_before, optional);
+            }
+        }
 #endif
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
 #ifdef GRAVITY_SPHERICAL_SYMMETRY

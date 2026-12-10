@@ -89,6 +89,9 @@ struct ParticleMinOp {
         c->num_ghosts = num_ghosts;
         if (num_ghosts <= 0) { c->snap = nullptr; return; }
         c->snap = (FieldT*) malloc(num_ghosts * sizeof(FieldT));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, num_ghosts))
+#endif
         for (int g = 0; g < num_ghosts; g++) {
             c->snap[g] = P[num_local + g].*MemPtr;
         }
@@ -178,6 +181,9 @@ struct ParticleMaxOp {
         c->num_ghosts = num_ghosts;
         if (num_ghosts <= 0) { c->snap = nullptr; return; }
         c->snap = (FieldT*) malloc(num_ghosts * sizeof(FieldT));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, num_ghosts))
+#endif
         for (int g = 0; g < num_ghosts; g++) {
             c->snap[g] = P[num_local + g].*MemPtr;
         }
@@ -264,6 +270,9 @@ struct ParticleMulOp {
         c->num_ghosts = num_ghosts;
         if (num_ghosts <= 0) { c->snap = nullptr; return; }
         c->snap = (FieldT*) malloc(num_ghosts * sizeof(FieldT));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, num_ghosts))
+#endif
         for (int g = 0; g < num_ghosts; g++) {
             c->snap[g] = P[num_local + g].*MemPtr;
         }
@@ -412,6 +421,9 @@ struct ParticleAddOp {
         c->num_ghosts = num_ghosts;
         if (num_ghosts <= 0) { c->snap = nullptr; return; }
         c->snap = (FieldT*) malloc(num_ghosts * sizeof(FieldT));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, num_ghosts))
+#endif
         for (int g = 0; g < num_ghosts; g++) {
             c->snap[g] = P[num_local + g].*MemPtr;
         }
