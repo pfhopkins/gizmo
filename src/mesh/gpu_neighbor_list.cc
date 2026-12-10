@@ -1982,7 +1982,7 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
      * valid indices in bounded chunks (<= SIDX_RAISE_CHUNK) without allocating O(n_valid) scratch. */
     int n_valid = 0;
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(static) reduction(+:n_valid) if(n >= 4096)
+    #pragma omp parallel for schedule(static) reduction(+:n_valid) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) n))
 #endif
     for(int k = 0; k < n; k++) {
         n_valid += sidx_motion_index_valid(idx_host[k], source_base, source_end, type_bitmask);
@@ -1992,7 +1992,7 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
     auto validate_and_rebuild = [&]() {
         int fault = 0;
 #ifdef _OPENMP
-        #pragma omp parallel for schedule(static) reduction(|:fault) if(n >= 1024)
+        #pragma omp parallel for schedule(static) reduction(|:fault) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n))
 #endif
         for(int k = 0; k < n; k++) {
             SidxRaiseRecord r_chk;
@@ -2086,7 +2086,7 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
                 const int base = pos;
                 pos += nc;
 #ifdef _OPENMP
-                #pragma omp parallel for schedule(static) reduction(|:fault) if(nc >= 1024)
+                #pragma omp parallel for schedule(static) reduction(|:fault) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) nc))
 #endif
                 for(int k = 0; k < nc; k++) {
                     fault |= sidx_prepare_motion_record(h_rec[k], idx_host[base + k], source_base, source_end, type_bitmask);
@@ -2101,7 +2101,7 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
                 }
                 if(nc <= 0) {break;}
 #ifdef _OPENMP
-                #pragma omp parallel for schedule(static) reduction(|:fault) if(nc >= 1024)
+                #pragma omp parallel for schedule(static) reduction(|:fault) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) nc))
 #endif
                 for(int k = 0; k < nc; k++) {
                     fault |= sidx_prepare_motion_record(h_rec[k], cptr[k], source_base, source_end, type_bitmask);
@@ -2140,7 +2140,7 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
     if(n_valid == n) {
         nc = n_valid;
 #ifdef _OPENMP
-        #pragma omp parallel for schedule(static) reduction(|:fault) if(nc >= 1024)
+        #pragma omp parallel for schedule(static) reduction(|:fault) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) nc))
 #endif
         for(int k = 0; k < nc; k++) {
             fault |= sidx_prepare_motion_record(tmp[(size_t) k], idx_host[k], source_base, source_end, type_bitmask);
@@ -2159,7 +2159,7 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
             }
             const int *cptr = chunk_idx.data();
 #ifdef _OPENMP
-            #pragma omp parallel for schedule(static) reduction(|:fault) if(nc >= 1024)
+            #pragma omp parallel for schedule(static) reduction(|:fault) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) nc))
 #endif
             for(int k = 0; k < nc; k++) {
                 fault |= sidx_prepare_motion_record(tmp[(size_t) k], cptr[k], source_base, source_end, type_bitmask);

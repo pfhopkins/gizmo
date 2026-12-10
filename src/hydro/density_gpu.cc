@@ -376,6 +376,11 @@ static inline void pack_substep_cell_geom(struct transport_substep_cell_geom &ds
     dst.TimeBin         = p.TimeBin;
 }
 
+static inline bool hydro_substep_first_sparse_eligible(int n_rows_all, int n_gas_slots)
+{
+    return (n_rows_all > 0 && n_gas_slots > 0 && (long long)n_rows_all * 4LL < (long long)n_gas_slots);
+}
+
 static void hydro_substep_first_geom_release(bool keep_row_wakeup = false, bool already_fenced = false, bool free_dev_geom = true)
 {
     const bool free_any = (g_substep_first_any_wakeup != nullptr)
@@ -1006,14 +1011,16 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
     const bool first_amortizes_pack  = (n_slots > 0 && n_rows_all >= 2048
                                         && (long long)n_rows_all * 4LL >= (long long)n_gas_slots);
     const bool can_alloc_geom = geom_pool_ready || first_amortizes_alloc;
-    const int first_sparse_only = (!want_later_compact
-                                   && !(pool_ready_for_first ? first_amortizes_pack : first_amortizes_alloc)) ? 1 : 0;
+    const bool first_amortizes_dense = pool_ready_for_first ? first_amortizes_pack : first_amortizes_alloc;
+    const bool first_is_sparse = (!want_later_compact && !first_amortizes_dense);
+    const int first_sparse_only = first_is_sparse ? 1 : 0;
     const bool want_first_compact = (n_slots > 0
                                      && n_rows_all > 0
                                      && !hydro_substep_use_host_omp(n_rows_all, n_pairs_all)
                                      && csr_rows >= n_rows_all && csr_pairs >= n_pairs_all
                                      && can_alloc_geom
-                                     && (!first_sparse_only || pool_ready_for_first));
+                                     && (!first_is_sparse
+                                         || (pool_ready_for_first && hydro_substep_first_sparse_eligible(n_rows_all, n_gas_slots))));
 #else
     const bool want_first_compact = false;
     const int first_sparse_only = 0;
@@ -1236,7 +1243,7 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
      * strictly O(n_rows_all + n_pairs_all) time and memory using a bounded lock-free open-addressing
      * hash set (<= 16 MiB, zero n_slots allocation or scan), collecting both touched_slots and
      * touched_ghosts (reused by later ghost delta syncs). */
-    if(n_rows_all > 0 && n_rows_all < n_gas_tot / 4
+    if(hydro_substep_first_sparse_eligible(n_rows_all, n_gas_tot)
        && active_host != nullptr && offsets_host != nullptr && neighbors_host != nullptr
        && n_slots > 0) {
         const int64_t n_pairs_all = offsets_host[n_rows_all];
@@ -2727,20 +2734,57 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                     Kokkos::atomic_store(k_any_wakeup, 1);
                 }
             };
-            /* Always fence + check this TU's device error sentinel after sub-step 0 (runs once per
-             * hydro step) so any device endrun() in hydro_substep_first_compact_kernel is caught
-             * before the kick TU runs. */
-            int first_err = 0;
-#ifdef __HIPCC__
-            {
-                Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 2>> first_pol(0, num_active);
-                Kokkos::parallel_for("hydro_substep_first_compact_kernel", first_pol, first_body);
-                Kokkos::fence();
-                first_err = gizmo_gpu_check_last_error("hydro_substep_first_compact_kernel", num_active);
+            /* Pre-allocate fence labels and guard launch/fence/error-check on all backends so
+             * a device launch/fence exception never escapes before ghost writeback. */
+            std::string first_k_lbl, first_err_lbl;
+            try {
+                first_k_lbl.assign("hydro_substep_first_compact_kernel");
+                first_err_lbl.assign("hydro_substep_first_compact_recover");
+            } catch(...) {
+                gizmo_request_controlled_stop(90009001,
+                    "hydro_evaluate_gpu: could not allocate fence labels for first-pass compact kernel",
+                    __FILE__, __LINE__, __FUNCTION__);
+                hydro_substep_first_geom_release(false, /*already_fenced=*/true, /*free_dev_geom=*/true);
+                return;
             }
+            int first_err = 0;
+            try {
+#ifdef __HIPCC__
+                Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 2>> first_pol(0, num_active);
+                Kokkos::parallel_for(first_k_lbl, first_pol, first_body);
 #else
-            gizmo_gpu_kernel_launch("hydro_substep_first_compact_kernel", num_active, first_body);
+                Kokkos::parallel_for(first_k_lbl, num_active, first_body);
 #endif
+                Kokkos::fence(first_k_lbl);
+                first_err = gizmo_gpu_check_last_error("hydro_substep_first_compact_kernel", num_active);
+            } catch(const std::exception &e) {
+                try {
+                    Kokkos::fence(first_err_lbl);
+                } catch(const std::exception &re) {
+                    char fmsg[256];
+                    snprintf(fmsg, sizeof(fmsg), "hydro_substep_first_compact_kernel: recovery fence failed: %s", re.what());
+                    gizmo_fatal_hard_exit_reviewed(90009004, fmsg, __FILE__, __LINE__, __FUNCTION__);
+                } catch(...) {
+                    gizmo_fatal_hard_exit_reviewed(90009004, "hydro_substep_first_compact_kernel: recovery fence failed",
+                                                   __FILE__, __LINE__, __FUNCTION__);
+                }
+                char msg[256];
+                snprintf(msg, sizeof(msg), "hydro_substep_first_compact_kernel failed: %s", e.what());
+                gizmo_request_controlled_stop(90009001, msg, __FILE__, __LINE__, __FUNCTION__);
+                hydro_substep_first_geom_release(false, /*already_fenced=*/true, /*free_dev_geom=*/true);
+                return;
+            } catch(...) {
+                try {
+                    Kokkos::fence(first_err_lbl);
+                } catch(...) {
+                    gizmo_fatal_hard_exit_reviewed(90009004, "hydro_substep_first_compact_kernel: recovery fence failed",
+                                                   __FILE__, __LINE__, __FUNCTION__);
+                }
+                gizmo_request_controlled_stop(90009001, "hydro_substep_first_compact_kernel raised an unknown exception",
+                                              __FILE__, __LINE__, __FUNCTION__);
+                hydro_substep_first_geom_release(false, /*already_fenced=*/true, /*free_dev_geom=*/true);
+                return;
+            }
             first_kernel_fenced = true;
             if(first_err != 0 || gizmo_controlled_stop_local_reason() != NULL) {
                 hydro_substep_first_geom_release(false, /*already_fenced=*/true, /*free_dev_geom=*/true);
