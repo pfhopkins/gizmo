@@ -946,13 +946,17 @@ extern "C" int gizmo_particle_storage_device_reads_in_place(void)
    run that never exhausts memory pays nothing. The label is forwarded exactly as given, including
    absent: the memory ledger buckets allocations by label prefix, so inventing one here would move a
    call site into a different bucket. */
+extern "C" void gizmo_gpu_device_cache_drain(void);
+
 extern "C" void *gizmo_gpu_alloc_shared(size_t nbytes, const char *label)
 {
     try { return label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(label, nbytes)
                        : Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(nbytes); }
     catch(const std::exception &) {
         int trimmed = particle_staging_pool_trim_if_idle();
-        trimmed |= hydro_substep_dev_pool_trim_if_idle();
+        const int t_sub = hydro_substep_dev_pool_trim_if_idle();
+        if(t_sub) {gizmo_gpu_device_cache_drain();}
+        trimmed |= t_sub;
         if(trimmed)
         {
             try { return label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(label, nbytes)
@@ -1045,7 +1049,9 @@ static void *device_alloc_plain(size_t nbytes, const char *label)
                        : Kokkos::kokkos_malloc<GIZMO_KOKKOS_DEVICE_SPACE>(nbytes); }
     catch(const std::exception &) {
         int trimmed = particle_staging_pool_trim_if_idle();
-        trimmed |= hydro_substep_dev_pool_trim_if_idle();
+        const int t_sub = hydro_substep_dev_pool_trim_if_idle();
+        if(t_sub) {gizmo_gpu_device_cache_drain();}
+        trimmed |= t_sub;
         if(trimmed)
         {
             try { return label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_DEVICE_SPACE>(label, nbytes)

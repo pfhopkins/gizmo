@@ -564,8 +564,7 @@ static void transport_substep_vsig_acquire(void)
     const size_t substep_staging = pairs * sizeof(int) + (n_act + 1) * sizeof(int64_t) + n_act * (sizeof(int) + sizeof(struct hydro_data_out));
     if(g_substep_run_on_host) {
         g_substep_vsig = (double *) malloc(nbytes);
-    } else if(gizmo_device_has_room(nbytes + substep_staging, 0.5)
-              || (hydro_substep_dev_pool_trim_if_idle() && gizmo_device_has_room(nbytes + substep_staging, 0.5))) {
+    } else if(gizmo_device_has_room(nbytes + substep_staging, 0.5)) {
         g_substep_vsig = (double *) gizmo_gpu_alloc_device(nbytes, "transport_substep_vsig");
     }
     int got = g_substep_vsig ? 1 : 0, all_got = 0;
@@ -650,8 +649,7 @@ static void transport_substep_cache_acquire(void)
             } else if(g_substep_run_on_host) {
                 g_substep_geom = (struct transport_substep_pair_geom *) malloc(nbytes);
                 got = (g_substep_geom != NULL) ? 1 : 0;
-            } else if(gizmo_device_has_room(nbytes + substep_staging, 0.5)
-                      || (hydro_substep_dev_pool_trim_if_idle() && gizmo_device_has_room(nbytes + substep_staging, 0.5))) {
+            } else if(gizmo_device_has_room(nbytes + substep_staging, 0.5)) {
                 g_substep_geom = (struct transport_substep_pair_geom *)
                     gizmo_gpu_alloc_device(nbytes, "transport_substep_geom");
                 got = (g_substep_geom != NULL) ? 1 : 0;
@@ -711,8 +709,7 @@ static void transport_substep_cache_acquire(void)
             } else if(g_substep_run_on_host) {
                 g_substep_grad_weights = (struct transport_grad_pair_weight *) malloc(nbytes);
                 got = (g_substep_grad_weights != NULL) ? 1 : 0;
-            } else if(gizmo_device_has_room(req_bytes, 0.5)
-                      || (hydro_substep_dev_pool_trim_if_idle() && gizmo_device_has_room(req_bytes, 0.5))) {
+            } else if(gizmo_device_has_room(req_bytes, 0.5)) {
                 g_substep_grad_weights = (struct transport_grad_pair_weight *)
                     gizmo_gpu_alloc_device(nbytes, "transport_grad_weights");
                 got = (g_substep_grad_weights != NULL) ? 1 : 0;

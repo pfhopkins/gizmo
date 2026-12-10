@@ -1978,6 +1978,7 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
     g_substep_prepacked_act_rows = 0;
 
     int n_gh_up = 0;
+    const int *gh_src_list = nullptr;
     const bool use_touched_ghosts = (g_substep_touch_active != 0);
     const bool stride_filt = (num_ghosts > 0 && filter_active && !g_substep_ghost_sync_all
                               && slot_stride != nullptr && filter_s_a >= 0);
@@ -2014,12 +2015,19 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
                     }
                 }
             }
+            gh_src_list = g_substep_ghost_idx_buf.data();
             n_gh_up = (int)g_substep_ghost_idx_buf.size();
         } catch(const std::bad_alloc &) {
             g_substep_ghost_idx_buf.clear();
-            use_ghost_filter = false;
-            n_gh_up = num_ghosts;
             g_substep_ghost_sync_all = 0;
+            if(use_touched_ghosts) {
+                /* Zero-alloc sparse fallback: stream directly from existing touched-ghost list. */
+                gh_src_list = g_substep_touched_ghosts.data();
+                n_gh_up = (int)g_substep_touched_ghosts.size();
+            } else {
+                use_ghost_filter = false;
+                n_gh_up = num_ghosts;
+            }
         }
     } else {
         n_gh_up = (num_ghosts > 0) ? num_ghosts : 0;
@@ -2102,15 +2110,15 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
     };
     auto pack_ghost_slice = [&](int g_off, int g_cnt, int dst_base) {
         if(g_cnt <= 0) {return;}
-        if(use_ghost_filter) {
-            const int *gh_idx = g_substep_ghost_idx_buf.data();
+        if(use_ghost_filter && gh_src_list != nullptr) {
+            const int *gh_idx = gh_src_list;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, g_cnt))
 #endif
             for(int q = 0; q < g_cnt; q++) {
                 const int idx = gh_idx[g_off + q];
                 const int dst = dst_base + q;
-                if(P_host[idx].Type == 0 && P_host[idx].Mass > 0) {
+                if(idx >= num_local && idx < num_local + num_ghosts && P_host[idx].Type == 0 && P_host[idx].Mass > 0) {
                     g_substep_host_dyn[dst].slot = idx;
                     pack_substep_cell_dyn(g_substep_host_dyn[dst], CellP_host[idx]);
                 } else {

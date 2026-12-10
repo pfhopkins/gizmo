@@ -1988,9 +1988,26 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
         if(n_eff <= 0) {return;}
     }
 
+    auto validate_and_rebuild = [&]() {
+        int fault = 0;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) reduction(|:fault) if(n_eff >= 1024)
+#endif
+        for(int k = 0; k < n_eff; k++) {
+            SidxRaiseRecord r_chk;
+            fault |= sidx_prepare_motion_record(r_chk, src_idx[k], source_base, source_end, type_bitmask);
+        }
+        seg->rebuild_needed = 1;
+        sidx_clear_pending_motion();
+        if(fault) {
+            gizmo_request_controlled_stop(7740, "a particle kept in the neighbour index has a velocity that is not finite, "
+                                          "so no search can bound where it is", __FILE__, __LINE__, __FUNCTION__);
+        }
+    };
+
     if(!g_step_sidx_pending_motion) {
         g_step_sidx_pending_motion = new (std::nothrow) std::vector<SidxRaiseRecord>();
-        if(!g_step_sidx_pending_motion) {seg->rebuild_needed = 1; return;}
+        if(!g_step_sidx_pending_motion) {validate_and_rebuild(); return;}
     }
     const int chunk_max = (n_eff < SIDX_RAISE_CHUNK) ? n_eff : SIDX_RAISE_CHUNK;
     const size_t total_expected = g_step_sidx_pending_motion->size() + (size_t) n_eff;
@@ -2021,24 +2038,17 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
             return 0;
         };
         if(!g_step_sidx_pending_motion->empty()) {
-            if(sidx_flush_pending_motion(idx, /*defer_bvh_sweep=*/use_bvh_sweep) != 0) {return;}
-            if(use_bvh_sweep && checked_bulk_fence("sidx_raise_bulk_pre", chunk_max) != 0) {return;}
+            if(sidx_flush_pending_motion(idx, /*defer_bvh_sweep=*/use_bvh_sweep) != 0) {
+                if(!gizmo_controlled_stop_code()) {validate_and_rebuild();}
+                return;
+            }
+            if(use_bvh_sweep && checked_bulk_fence("sidx_raise_bulk_pre", chunk_max) != 0) {
+                if(!gizmo_controlled_stop_code()) {validate_and_rebuild();}
+                return;
+            }
         }
         if(!sidx_raise_ws_ensure(chunk_max)) {
-            int fault = 0;
-#ifdef _OPENMP
-            #pragma omp parallel for schedule(static) reduction(|:fault) if(n_eff >= 1024)
-#endif
-            for(int k = 0; k < n_eff; k++) {
-                SidxRaiseRecord r_chk;
-                fault |= sidx_prepare_motion_record(r_chk, src_idx[k], source_base, source_end, type_bitmask);
-            }
-            seg->rebuild_needed = 1;
-            sidx_clear_pending_motion();
-            if(fault) {
-                gizmo_request_controlled_stop(7740, "a particle kept in the neighbour index has a velocity that is not finite, "
-                                              "so no search can bound where it is", __FILE__, __LINE__, __FUNCTION__);
-            }
+            validate_and_rebuild();
             return;
         }
         SidxRaiseRecord *h_rec = g_sidx_raise_ws.h_rec;
@@ -2047,7 +2057,10 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
         for(int base = 0; base < n_eff; base += chunk_max) {
             const int nc = (n_eff - base < chunk_max) ? (n_eff - base) : chunk_max;
             int fault = 0;
-            if(any_applied && use_bvh_sweep && checked_bulk_fence("sidx_raise_bulk_reuse", chunk_max) != 0) {return;}
+            if(any_applied && use_bvh_sweep && checked_bulk_fence("sidx_raise_bulk_reuse", chunk_max) != 0) {
+                if(!gizmo_controlled_stop_code()) {validate_and_rebuild();}
+                return;
+            }
 #ifdef _OPENMP
             #pragma omp parallel for schedule(static) reduction(|:fault) if(nc >= 1024)
 #endif
@@ -2061,7 +2074,10 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
                                               "so no search can bound where it is", __FILE__, __LINE__, __FUNCTION__);
                 return;
             }
-            if(sidx_apply_records(seg, h_rec, nc, /*defer_bvh_sweep=*/use_bvh_sweep, h_pinned) != 0) {return;}
+            if(sidx_apply_records(seg, h_rec, nc, /*defer_bvh_sweep=*/use_bvh_sweep, h_pinned) != 0) {
+                if(!gizmo_controlled_stop_code()) {validate_and_rebuild();}
+                return;
+            }
             any_applied = 1;
         }
         if(any_applied && use_bvh_sweep && checked_bulk_fence("sidx_raise_bulk_done", n_eff) != 0) {return;}
@@ -2070,7 +2086,7 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
     }
 
     std::vector<SidxRaiseRecord> tmp;
-    try {tmp.resize((size_t) chunk_max);} catch(const std::bad_alloc &) {seg->rebuild_needed = 1; sidx_clear_pending_motion(); return;}
+    try {tmp.resize((size_t) chunk_max);} catch(const std::bad_alloc &) {validate_and_rebuild(); return;}
     int fault = 0;
 #ifdef _OPENMP
     #pragma omp parallel for schedule(static) reduction(|:fault) if(n_eff >= 1024)
