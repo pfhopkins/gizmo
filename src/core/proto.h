@@ -1018,6 +1018,7 @@ void ghost_exchange_cleanup(void);
 int ghost_pool_is_live(void);
 const int *ghost_get_send_home_idx(int *count_out);
 unsigned long long ghost_send_topology_epoch(void);
+int ghost_send_topology_is_retained(unsigned long long epoch);
 /* Local particles may be added, removed or reordered only while no ghost pool is live: imported ghosts
  * occupy the slots just past the local particles.  Every function that changes the local layout calls
  * this first and returns at once when it returns 1, having requested a controlled stop that names `who`.

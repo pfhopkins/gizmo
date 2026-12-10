@@ -10,10 +10,10 @@
  *
  * Larger dense power-of-2 calls (> 4 MiB), sparse calls (> 64 KiB with any
  * zero-count rank), and > INT_MAX-byte calls use:
- *  - For dense or sparse MPI_COMM_WORLD calls (> 4 MiB, <= 512 MiB) on uniform
- *    multi-node power-of-2 node counts with contiguous prefix-sum layouts on
- *    Linux, a striped hierarchical node-shared route (gizmo_mpi_allgatherv_hier_shm
- *    in mpi_util.cc): eagerly reserved anonymous Linux memfd + mmap gather
+ *  - For dense or sparse MPI_COMM_WORLD calls (> 4 MiB, <= 512 MiB) on power-of-2
+ *    total rank counts with uniform multi-node power-of-2 node counts and
+ *    contiguous prefix-sum layouts on Linux, a striped hierarchical node-shared
+ *    route (gizmo_mpi_allgatherv_hier_shm in mpi_util.cc): eagerly reserved anonymous Linux memfd + mmap gather
  *    verified across peers via fstat(dev, ino, size), striped log2(N_nodes)
  *    inter-node recursive doubling across all local ranks/NICs, and local
  *    memcpy out. Retains up to one 512 MiB shared-memory mapping per node until

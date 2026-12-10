@@ -3029,6 +3029,13 @@ const int *ghost_get_send_home_idx(int *count_out)
     return ghost_send_home_idx;
 }
 unsigned long long ghost_send_topology_epoch(void) { return g_ghost_send_topology_epoch; }
+int ghost_send_topology_is_retained(unsigned long long epoch)
+{
+    if(epoch == 0ULL) {return 0;}
+    if(epoch == g_ghost_send_topology_epoch) {return 1;}
+    if(g_parked_pool.parked && epoch == g_parked_pool.send_topology_epoch) {return 1;}
+    return 0;
+}
 int ghost_get_epoch_high_water(void)
 {
     return (GhostPreviousEpochHighWater > GhostEpochHighWater) ? GhostPreviousEpochHighWater

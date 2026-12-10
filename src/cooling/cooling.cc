@@ -4709,17 +4709,53 @@ static int g_kick_host_exp_cap    = 0;
 static int g_kick_host_exp_pinned = 0;
 static int *g_kick_host_warn_pin  = nullptr;
 /* Topology-epoch-cached O(n_send) open-addressed membership hash set (built once per fresh
- * ghost import and reused in O(1) across kept-topology park/restore without sorting) plus an
- * O(n_exp)-sized open-addressed lookup table mapping exported cell_idx -> export slot q_exp
- * so sparse transport steps stay strictly O(n_rows_all) with zero O(N_gas) or O(n_send) work. */
+ * ghost import and reused in O(1) across kept-topology park/restore, with bounded-probe
+ * sorted fallback) plus an O(n_exp)-sized open-addressed lookup table (with bounded-probe
+ * sorted fallback) mapping exported cell_idx -> export slot q_exp so sparse transport steps
+ * stay strictly O(n_rows_all) with zero O(N_gas) or O(n_send) work and bounded worst-case probes. */
+static inline uint32_t kick_hash_idx(int x)
+{
+    uint32_t u = (uint32_t)x;
+    u ^= u >> 16;
+    u *= 0x7feb352du;
+    u ^= u >> 15;
+    u *= 0x846ca68bu;
+    u ^= u >> 16;
+    return u;
+}
+static constexpr int KICK_HT_MAX_PROBE = 64;
 static std::vector<int> g_kick_send_ht;
 static uint32_t g_kick_send_ht_mask = 0;
+static std::vector<int> g_kick_send_sorted;
+static int g_kick_send_use_sorted = 0;
 static unsigned long long g_kick_send_epoch = 0;
 static const int *g_kick_send_ptr_cached = nullptr;
 static int g_kick_send_n_cached = -1;
 static std::vector<int> g_kick_exp_ht_key;
 static std::vector<int> g_kick_exp_ht_val;
 static uint32_t g_kick_exp_ht_mask = 0;
+static std::vector<std::pair<int, int>> g_kick_exp_sorted;
+static int g_kick_exp_use_sorted = 0;
+
+static void transport_substep_kick_send_cache_clear(void)
+{
+    std::vector<int>().swap(g_kick_send_ht);
+    g_kick_send_ht_mask = 0;
+    std::vector<int>().swap(g_kick_send_sorted);
+    g_kick_send_use_sorted = 0;
+    g_kick_send_epoch = 0;
+    g_kick_send_ptr_cached = nullptr;
+    g_kick_send_n_cached = -1;
+}
+
+static void transport_substep_kick_exp_lookup_release(void)
+{
+    g_kick_exp_ht_mask = 0;
+    g_kick_exp_use_sorted = 0;
+    std::vector<int>().swap(g_kick_exp_ht_key);
+    std::vector<int>().swap(g_kick_exp_ht_val);
+    std::vector<std::pair<int, int>>().swap(g_kick_exp_sorted);
+}
 
 static std::vector<int> g_kick_export_rows;
 static std::vector<int> g_kick_cell_idx;
@@ -4760,14 +4796,8 @@ void transport_substep_kick_hbm_release_all(void)
         g_kick_host_exp_buf = nullptr; g_kick_host_exp_pinned = 0; g_kick_host_exp_cap = 0;
     }
     if(g_kick_host_warn_pin) {gizmo_gpu_free_pinned_host(g_kick_host_warn_pin); g_kick_host_warn_pin = nullptr;}
-    std::vector<int>().swap(g_kick_send_ht);
-    g_kick_send_ht_mask = 0;
-    g_kick_send_epoch = 0;
-    g_kick_send_ptr_cached = nullptr;
-    g_kick_send_n_cached = -1;
-    std::vector<int>().swap(g_kick_exp_ht_key);
-    std::vector<int>().swap(g_kick_exp_ht_val);
-    g_kick_exp_ht_mask = 0;
+    transport_substep_kick_send_cache_clear();
+    transport_substep_kick_exp_lookup_release();
     std::vector<int>().swap(g_kick_export_rows);
     std::vector<int>().swap(g_kick_cell_idx);
 }
@@ -4787,8 +4817,13 @@ static void transport_substep_kick_hbm_device_release(int already_fenced = 0)
     if(g_kick_dev_dyn)        {gizmo_gpu_free_device_unfenced(g_kick_dev_dyn);        g_kick_dev_dyn = nullptr;}
     if(g_kick_dev_static)     {gizmo_gpu_free_device_unfenced(g_kick_dev_static);     g_kick_dev_static = nullptr;}
     g_kick_exp_ht_mask = 0;
+    g_kick_exp_use_sorted = 0;
     g_kick_exp_ht_key.clear();
     g_kick_exp_ht_val.clear();
+    g_kick_exp_sorted.clear();
+    if(g_kick_send_epoch != 0ULL && !ghost_send_topology_is_retained(g_kick_send_epoch)) {
+        transport_substep_kick_send_cache_clear();
+    }
     g_kick_hbm_active = 0;
     g_kick_hbm_rows   = 0;
     g_kick_hbm_exp_n  = 0;
@@ -4815,9 +4850,17 @@ static void transport_substep_kick_hbm_device_release(int already_fenced = 0)
     }
     const size_t cur_dyn_b = (size_t)g_kick_host_dyn_cap * sizeof(struct transport_substep_kick_dyn);
     const size_t cur_exp_b = (size_t)g_kick_host_exp_cap * sizeof(struct transport_substep_kick_ghost_export);
-    if(st_b + cur_dyn_b + cur_exp_b > GIZMO_KICK_HOST_RETAIN_CAP_BYTES) {
+    const size_t lookup_b  = (g_kick_send_ht.capacity() + g_kick_send_sorted.capacity()
+                              + g_kick_exp_ht_key.capacity() + g_kick_exp_ht_val.capacity()
+                              + g_kick_export_rows.capacity() + g_kick_cell_idx.capacity()) * sizeof(int)
+                             + g_kick_exp_sorted.capacity() * sizeof(std::pair<int, int>);
+    if(st_b + cur_dyn_b + cur_exp_b + lookup_b > GIZMO_KICK_HOST_RETAIN_CAP_BYTES) {
         if(g_kick_host_static) {free(g_kick_host_static); g_kick_host_static = nullptr; g_kick_host_static_cap = 0;}
-        if(cur_dyn_b + cur_exp_b > GIZMO_KICK_HOST_RETAIN_CAP_BYTES) {
+        transport_substep_kick_exp_lookup_release();
+        std::vector<int>().swap(g_kick_export_rows);
+        std::vector<int>().swap(g_kick_cell_idx);
+        const size_t send_b = (g_kick_send_ht.capacity() + g_kick_send_sorted.capacity()) * sizeof(int);
+        if(cur_dyn_b + cur_exp_b + send_b > GIZMO_KICK_HOST_RETAIN_CAP_BYTES) {
             transport_substep_kick_hbm_release_all();
         }
     }
@@ -5074,8 +5117,10 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
      * any substep's prefix [0, n_act) maps to a contiguous prefix via upper_bound. */
     g_kick_export_rows.clear();
     g_kick_exp_ht_mask = 0;
+    g_kick_exp_use_sorted = 0;
     g_kick_exp_ht_key.clear();
     g_kick_exp_ht_val.clear();
+    g_kick_exp_sorted.clear();
     std::vector<int> row_to_exp_slot;
     if(NTask > 1) {
         int n_send = 0;
@@ -5090,33 +5135,60 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                     g_kick_send_ht.assign(ht_sz, -1);
                     const uint32_t smask = (uint32_t)(ht_sz - 1);
                     g_kick_send_ht_mask = smask;
+                    g_kick_send_use_sorted = 0;
+                    std::vector<int>().swap(g_kick_send_sorted);
+                    int probe_exceeded = 0;
                     for(int q = 0; q < n_send; q++) {
                         const int s = send_idx[q];
                         if(s < 0) {continue;}
-                        uint32_t h = ((uint32_t)s * 2654435761u) & smask;
+                        uint32_t h = kick_hash_idx(s) & smask;
+                        int probes = 0;
                         while(g_kick_send_ht[h] != -1) {
                             if(g_kick_send_ht[h] == s) {break;}
+                            if(++probes >= KICK_HT_MAX_PROBE) {probe_exceeded = 1; break;}
                             h = (h + 1u) & smask;
                         }
+                        if(probe_exceeded) {break;}
                         g_kick_send_ht[h] = s;
+                    }
+                    if(probe_exceeded) {
+                        std::vector<int>().swap(g_kick_send_ht);
+                        g_kick_send_ht_mask = 0;
+                        g_kick_send_sorted.reserve((size_t)n_send);
+                        for(int q = 0; q < n_send; q++) {
+                            if(send_idx[q] >= 0) {g_kick_send_sorted.push_back(send_idx[q]);}
+                        }
+                        std::sort(g_kick_send_sorted.begin(), g_kick_send_sorted.end());
+                        g_kick_send_sorted.erase(std::unique(g_kick_send_sorted.begin(), g_kick_send_sorted.end()),
+                                                 g_kick_send_sorted.end());
+                        g_kick_send_use_sorted = 1;
                     }
                     g_kick_send_epoch = ep;
                     g_kick_send_ptr_cached = send_idx;
                     g_kick_send_n_cached = n_send;
                 }
-                if(g_kick_send_ht_mask != 0 && !g_kick_send_ht.empty()) {
+                const bool have_send = g_kick_send_use_sorted
+                    ? (!g_kick_send_sorted.empty())
+                    : (g_kick_send_ht_mask != 0 && !g_kick_send_ht.empty());
+                if(have_send) {
                     const int *sht = g_kick_send_ht.data();
                     const uint32_t smask = g_kick_send_ht_mask;
+                    const int *ss_beg = g_kick_send_sorted.data();
+                    const int *ss_end = ss_beg + g_kick_send_sorted.size();
                     row_to_exp_slot.assign((size_t)n_rows_all, -1);
                     int q_exp = 0;
                     for(int aa = 0; aa < n_rows_all; aa++) {
                         const int i = active_indices[aa];
                         if(i < 0 || i >= stamp_span) {continue;}
-                        uint32_t h = ((uint32_t)i * 2654435761u) & smask;
                         bool found = false;
-                        while(sht[h] != -1) {
-                            if(sht[h] == i) {found = true; break;}
-                            h = (h + 1u) & smask;
+                        if(g_kick_send_use_sorted) {
+                            found = std::binary_search(ss_beg, ss_end, i);
+                        } else {
+                            uint32_t h = kick_hash_idx(i) & smask;
+                            for(int p = 0; p < KICK_HT_MAX_PROBE && sht[h] != -1; p++) {
+                                if(sht[h] == i) {found = true; break;}
+                                h = (h + 1u) & smask;
+                            }
                         }
                         if(found) {
                             g_kick_export_rows.push_back(aa);
@@ -5130,24 +5202,35 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                         g_kick_exp_ht_val.assign(ht_sz, -1);
                         const uint32_t mask = (uint32_t)(ht_sz - 1);
                         g_kick_exp_ht_mask = mask;
+                        int exp_probe_exceeded = 0;
                         for(int q = 0; q < q_exp; q++) {
                             const int ci = active_indices[g_kick_export_rows[(size_t)q]];
-                            uint32_t h = ((uint32_t)ci * 2654435761u) & mask;
-                            while(g_kick_exp_ht_key[h] != -1) {h = (h + 1u) & mask;}
+                            uint32_t h = kick_hash_idx(ci) & mask;
+                            int probes = 0;
+                            while(g_kick_exp_ht_key[h] != -1) {
+                                if(++probes >= KICK_HT_MAX_PROBE) {exp_probe_exceeded = 1; break;}
+                                h = (h + 1u) & mask;
+                            }
+                            if(exp_probe_exceeded) {break;}
                             g_kick_exp_ht_key[h] = ci;
                             g_kick_exp_ht_val[h] = q;
+                        }
+                        if(exp_probe_exceeded) {
+                            transport_substep_kick_exp_lookup_release();
+                            g_kick_exp_sorted.reserve((size_t)q_exp);
+                            for(int q = 0; q < q_exp; q++) {
+                                g_kick_exp_sorted.push_back(std::make_pair(active_indices[g_kick_export_rows[(size_t)q]], q));
+                            }
+                            std::sort(g_kick_exp_sorted.begin(), g_kick_exp_sorted.end(),
+                                      [](const std::pair<int, int> &a, const std::pair<int, int> &b) { return a.first < b.first; });
+                            g_kick_exp_use_sorted = 1;
                         }
                     }
                 }
             } catch(const std::bad_alloc &) {
-                g_kick_send_ht_mask = 0;
-                g_kick_send_epoch = 0;
-                g_kick_send_ptr_cached = nullptr;
-                g_kick_send_n_cached = -1;
+                transport_substep_kick_send_cache_clear();
                 g_kick_export_rows.clear();
-                g_kick_exp_ht_mask = 0;
-                g_kick_exp_ht_key.clear();
-                g_kick_exp_ht_val.clear();
+                transport_substep_kick_exp_lookup_release();
                 return 0;
             }
         }
@@ -6071,15 +6154,21 @@ int transport_substep_kick_hbm_try_pack_ghost(int index, char *dst, size_t rb)
         memset(dst, 0, rb);
         return 1;
     }
-    if(!g_kick_host_exp_buf || index < 0 || g_kick_exp_ht_mask == 0 || g_kick_exp_ht_key.empty()) {
+    if(!g_kick_host_exp_buf || index < 0) {
         return 0;
     }
-    const uint32_t mask = g_kick_exp_ht_mask;
-    uint32_t h = ((uint32_t)index * 2654435761u) & mask;
     int q = -1;
-    while(g_kick_exp_ht_key[h] != -1) {
-        if(g_kick_exp_ht_key[h] == index) {q = g_kick_exp_ht_val[h]; break;}
-        h = (h + 1u) & mask;
+    if(g_kick_exp_use_sorted) {
+        auto it = std::lower_bound(g_kick_exp_sorted.begin(), g_kick_exp_sorted.end(), index,
+                                   [](const std::pair<int, int> &kv, int key) { return kv.first < key; });
+        if(it != g_kick_exp_sorted.end() && it->first == index) {q = it->second;}
+    } else if(g_kick_exp_ht_mask != 0 && !g_kick_exp_ht_key.empty()) {
+        const uint32_t mask = g_kick_exp_ht_mask;
+        uint32_t h = kick_hash_idx(index) & mask;
+        for(int p = 0; p < KICK_HT_MAX_PROBE && g_kick_exp_ht_key[h] != -1; p++) {
+            if(g_kick_exp_ht_key[h] == index) {q = g_kick_exp_ht_val[h]; break;}
+            h = (h + 1u) & mask;
+        }
     }
     if(q < 0 || q >= g_kick_host_exp_high_n || g_kick_host_exp_buf[q].cell_idx != index) {
         return 0;

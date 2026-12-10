@@ -73,14 +73,18 @@ static inline void gizmo_gpu_tree_soa_release(void *ptr)
     Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ptr);
 }
 
-static void free_arrays_(void)
+static void free_arrays_(bool invalidate_stamps = true)
 {
-    /* SSOT: freeing any SoA buffer invalidates BOTH currency records — covers
-     * every free_arrays_ caller (acquire realloc, release,
-     * gpu_nextnode_backup_suns). A born-current record that outlived the mirror
-     * it describes would be a stale certification waiting for the first grow. */
-    gpu_gravity_soa_invalidate_drift_stamp_();
-    gpu_gravity_soa_invalidate_born_stamp_();
+    /* SSOT: freeing the live SoA buffer invalidates BOTH currency records —
+     * covers every live free_arrays_ caller (acquire realloc, release,
+     * gpu_nextnode_backup_suns, grow_foreign success).  grow_foreign rollback
+     * paths pass invalidate_stamps=false when dropping an uncommitted new_soa
+     * so the untouched old_soa keeps its valid drift/born currency stamps. */
+    if(invalidate_stamps)
+    {
+        gpu_gravity_soa_invalidate_drift_stamp_();
+        gpu_gravity_soa_invalidate_born_stamp_();
+    }
     /* Batch all async host prefetches behind ONE hipDeviceSynchronize() before freeing,
      * eliminating ~25 sequential per-array device syncs on every treebuild/realloc. */
     void *to_free[48];
@@ -438,8 +442,8 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
     }
     if(!alloc_arrays_(min_nodes, quiet))
     {
-        free_arrays_();        /* drop the partially-allocated new set, and only that */
-        soa_ = old_soa;        /* the tree's mirror is untouched and still current */
+        free_arrays_(/*invalidate_stamps=*/false); /* drop the partially-allocated new set, and only that */
+        soa_ = old_soa;                            /* the tree's mirror is untouched and still current */
         return 0;
     }
     const struct gpu_gravity_tree_soa_t new_soa = soa_;
@@ -452,7 +456,7 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
         rollback_label.assign("gpu_gravity_tree_grow_foreign_rollback");
     } catch(...) {
         soa_ = new_soa;
-        free_arrays_();
+        free_arrays_(/*invalidate_stamps=*/false);
         soa_ = old_soa;
         return 0;
     }
@@ -560,7 +564,7 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
                                            __FILE__, __LINE__, __FUNCTION__);
         }
         soa_ = new_soa;
-        free_arrays_();
+        free_arrays_(/*invalidate_stamps=*/false);
         soa_ = old_soa;
         return 0;
     }
