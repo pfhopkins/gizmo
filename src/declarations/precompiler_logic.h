@@ -2145,6 +2145,12 @@
 #if defined(GALSF_MERGER_STARCLUSTER_PARTICLES)
 #error "GALSF_RESOLVEDISM: incompatible with GALSF_MERGER_STARCLUSTER_PARTICLES (merges star particles into clusters; a single star is never merged)"
 #endif
+/* not implemented yet: a seed taken from a star leaves the star's record behind */
+#if defined(SINK_SEED_FROM_FOF)
+#if (SINK_SEED_FROM_FOF == 1)
+#error "GALSF_RESOLVEDISM: SINK_SEED_FROM_FOF=1 (sinks seeded from star particles) is not implemented yet"
+#endif
+#endif
 /* not implemented yet (pfhopkins/gizmo#69): these give every Type-4 particle the rates of a stellar population; each check goes with the
    change that gives single stars their own source term */
 #if defined(GALSF_FB_MECHANICAL) || defined(GALSF_FB_THERMAL) || defined(GALSF_FB_FIRE_STELLAREVOLUTION)

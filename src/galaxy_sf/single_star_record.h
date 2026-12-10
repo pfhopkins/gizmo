@@ -47,13 +47,12 @@ void single_star_records_free_all(void);       /* before Kokkos is finalised */
 void single_star_record_rebuild_free_list(void); /* restart read: after the arrays are read */
 static inline int single_star_slot(int star_idx) {return star_idx - 1;}
 
-/* records travelling with their stars through a raw particle exchange (domain_exchange, SUBFIND redistribution):
-   detach each outgoing star's record in send order, swap them with the same partner as the particles, attach to the received stars in order */
-struct single_star_xfer {std::vector<std::vector<struct single_star_record> > send, recv;};
+/* records travelling with their stars through a raw particle exchange (domain_exchange, SUBFIND redistribution): detach each outgoing
+   star's record in send order; once the particles have arrived, finish swaps the records and gives the received stars their new slots */
+struct single_star_xfer {std::vector<std::vector<struct single_star_record> > send, recv; int failed;};
 void single_star_xfer_init(struct single_star_xfer &x, int ntask);
 void single_star_xfer_detach(struct single_star_xfer &x, const struct particle_data &p, int target); /* frees the local slot; p keeps StarIdx > 0 as the marker */
-void single_star_xfer_swap(struct single_star_xfer &x, int target, const struct particle_data *recv_first, int count_recv); /* after the particles arrived */
-void single_star_xfer_attach(struct single_star_xfer &x, int target, struct particle_data *recv_first, int count_recv);
+void single_star_xfer_finish(struct single_star_xfer &x, struct particle_data *base, const int *offset_recv, const int *count_recv); /* collective; the particles from rank t start at base + offset_recv[t] */
 
 #endif
 #endif

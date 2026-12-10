@@ -54,12 +54,13 @@ static void npart_in_file_from_binary_header(void) {for(int t = 0; t < 6; t++) {
 static long long stella_ic_no_drawn_mass; /* Type 4 particles read without a drawn mass */
 static void stella_ic_stars_check(void)
 {
+    if(All.ICFormat != 3) {if(ThisTask == 0) {printf("INPUT_READ_STELLA_STARS needs HDF5 initial conditions (ICFormat 3)\n"); fflush(stdout);} endrun(91610); return;}
     long long n[8] = {stella_ic_no_drawn_mass, 0, 0, 0, 0, 0, 0, 0}; /* + no age, age after TimeBegin, no birth Z, birth Z <= 0, stars, formation scale factor <= 0, mass <= 0 */
     for(int i = 0; i < NumPart; i++) {
         if(P[i].Type != 4 || P[i].StarIdx <= 0) {continue;}
         double Zb = SingleStars.Z_birth[single_star_slot(P[i].StarIdx)];
         n[5]++;
-        if(isnan(P[i].StellarAge)) {n[1]++;} else if(P[i].StellarAge > All.TimeBegin) {n[2]++;}
+        if(isnan(P[i].StellarAge)) {n[1]++;} else if((float)P[i].StellarAge > (float)All.TimeBegin) {n[2]++;} /* as floats: the file may hold single precision */
         if(All.ComovingIntegrationOn && !isnan(P[i].StellarAge) && P[i].StellarAge <= 0) {n[6]++;} /* a formation scale factor; physical time 0 is legal */
         if(isnan(Zb)) {n[3]++;} else if(Zb <= 0) {n[4]++;}
         if(!(P[i].Mass > 0)) {n[7]++;} /* a massless star would be taken for one still collecting its gas */

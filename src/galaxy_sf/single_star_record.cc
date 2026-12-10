@@ -2,6 +2,7 @@
    Author: Ulrich Steinwandel (uli@mpa-garching.mpg.de) */
 #include <stdlib.h>
 #include <string.h>
+#include <new>
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "single_star_record.h"
@@ -11,6 +12,7 @@
 
 struct single_star_records SingleStars;
 static int *single_star_free_slots = NULL, single_star_n_free = 0; /* stack of unused slots */
+static int single_star_no_memory = 0; /* an enlargement failed and the stop is pending: not tried again for every further star */
 
 /* bytes per slot: every field, the used flag and the free-list entry */
 static size_t ssr_slot_bytes(void)
@@ -46,6 +48,7 @@ int single_star_record_resize(int capacity)
 {
     const int n_old = SingleStars.capacity;
     if(capacity <= n_old) {return 1;}
+    if(single_star_no_memory) {return 0;}
     struct single_star_records t = SingleStars; int ok = 1;
 #define SSR_GROW(type, name, comment) t.name = (type *) ssr_enlarged(SingleStars.name, sizeof(type), n_old, capacity); if(!t.name) {ok = 0;}
     GALSF_RESOLVEDISM_RECORD_FIELDS(SSR_GROW)
@@ -55,7 +58,7 @@ int single_star_record_resize(int capacity)
     if(!ok || !t.used || !slots) {
         ssr_free_arrays(&t, slots);
         printf("GALSF_RESOLVEDISM: rank %d has no memory for %d star records\n", ThisTask, capacity); fflush(stdout);
-        endrun(7821); return 0;
+        single_star_no_memory = 1; endrun(7821); return 0;
     }
     ssr_free_arrays(&SingleStars, single_star_free_slots);
     SingleStars = t; SingleStars.capacity = capacity; single_star_free_slots = slots;
@@ -112,31 +115,44 @@ void single_star_record_get(int star_idx, struct single_star_record *r)
 #undef SSR_GET
 }
 
-void single_star_xfer_init(struct single_star_xfer &x, int ntask) {x.send.assign(ntask, std::vector<struct single_star_record>()); x.recv.assign(ntask, std::vector<struct single_star_record>());}
+void single_star_xfer_init(struct single_star_xfer &x, int ntask)
+{
+    x.failed = 0;
+    try {x.send.assign(ntask, std::vector<struct single_star_record>()); x.recv.assign(ntask, std::vector<struct single_star_record>());} catch(const std::bad_alloc&) {x.failed = 1;}
+}
 
 void single_star_xfer_detach(struct single_star_xfer &x, const struct particle_data &p, int target)
 {
     if(p.StarIdx <= 0) {return;}
     struct single_star_record r; single_star_record_get(p.StarIdx, &r); single_star_record_free(p.StarIdx);
-    x.send[target].push_back(r);
+    if(x.failed) {return;}
+    try {x.send[target].push_back(r);} catch(const std::bad_alloc&) {x.failed = 1;}
 }
 
-void single_star_xfer_swap(struct single_star_xfer &x, int target, const struct particle_data *recv_first, int count_recv)
+void single_star_xfer_finish(struct single_star_xfer &x, struct particle_data *base, const int *offset_recv, const int *count_recv)
 {
-    int n_send = (int) x.send[target].size(), n_recv = 0; /* the receiver counts the stars with records it just received */
-    for(int q = 0; q < count_recv; q++) {if(recv_first[q].StarIdx > 0) {n_recv++;}}
-    x.recv[target].resize(n_recv);
-    if(n_send == 0 && n_recv == 0) {return;}
-    MPI_Sizelimited_Sendrecv(x.send[target].data(), n_send * sizeof(struct single_star_record), MPI_BYTE, target, TAG_SINGLESTAR_DATA,
-                             x.recv[target].data(), n_recv * sizeof(struct single_star_record), MPI_BYTE, target, TAG_SINGLESTAR_DATA, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
-}
-
-void single_star_xfer_attach(struct single_star_xfer &x, int target, struct particle_data *recv_first, int count_recv)
-{
-    size_t k = 0;
-    for(int i = 0; i < count_recv; i++)
-        {if(recv_first[i].StarIdx > 0) {recv_first[i].StarIdx = (k < x.recv[target].size()) ? single_star_record_new(&x.recv[target][k]) : 0; k++;}}
-    if(k != x.recv[target].size()) {endrun(7822);} /* records and stars out of step */
+    /* the receiver counts the stars with records it just received; every rank has its buffers before any record moves */
+    for(int t = 0; t < NTask && !x.failed; t++) {
+        size_t n = 0; for(int q = 0; q < count_recv[t]; q++) {if(base[offset_recv[t] + q].StarIdx > 0) {n++;}}
+        try {x.recv[t].resize(n);} catch(const std::bad_alloc&) {x.failed = 1;}
+    }
+    int any_failed = 0;
+    MPI_Allreduce(&x.failed, &any_failed, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if(any_failed) { /* the stars arrive without records; the controlled stop follows at the next poll */
+        if(x.failed) {printf("GALSF_RESOLVEDISM: rank %d has no memory to exchange star records\n", ThisTask); fflush(stdout); endrun(7823);}
+        for(int t = 0; t < NTask; t++) {for(int q = 0; q < count_recv[t]; q++) {base[offset_recv[t] + q].StarIdx = 0;}}
+        return;
+    }
+    for(int ngrp = 1; ngrp < (1 << PTask); ngrp++) {
+        const int t = ThisTask ^ ngrp;
+        if(t >= NTask || (x.send[t].empty() && x.recv[t].empty())) {continue;}
+        MPI_Sizelimited_Sendrecv(x.send[t].data(), x.send[t].size() * sizeof(struct single_star_record), MPI_BYTE, t, TAG_SINGLESTAR_DATA,
+                                 x.recv[t].data(), x.recv[t].size() * sizeof(struct single_star_record), MPI_BYTE, t, TAG_SINGLESTAR_DATA, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+    }
+    for(int t = 0; t < NTask; t++) { /* new local slots, in send order */
+        size_t k = 0; struct particle_data *p = base + offset_recv[t];
+        for(int q = 0; q < count_recv[t]; q++) {if(p[q].StarIdx > 0) {p[q].StarIdx = single_star_record_new(&x.recv[t][k]); k++;}}
+    }
 }
 
 #endif

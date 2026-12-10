@@ -190,13 +190,10 @@ void subfind_distribute_particles(int mode)
 		       MPI_BYTE, target, TAG_PDATA,
 		       P + NumPart + Recv_offset[target], Recv_count[target] * sizeof(struct particle_data),
 		       MPI_BYTE, target, TAG_PDATA, MPI_COMM_WORLD, MPI_STATUS_IGNORE, 0);
-#ifdef GALSF_RESOLVEDISM_RECORDS
-	  single_star_xfer_swap(ssx, target, P + NumPart + Recv_offset[target], Recv_count[target]);
-#endif
 	}
     }
 #ifdef GALSF_RESOLVEDISM_RECORDS
-  for(target = 0; target < NTask; target++) {single_star_xfer_attach(ssx, target, P + NumPart + Recv_offset[target], Recv_count[target]);}
+  single_star_xfer_finish(ssx, P + NumPart, Recv_offset, Recv_count);
 #endif
   NumPart += nimport;
   wakeup_sidecar_invalidate();   /* particles redistributed → rebuild WakeupDirty from P[] next scan */
@@ -405,14 +402,11 @@ void subfind_exchange(void)
 			   P + offset_recv[target], count_recv[target] * sizeof(struct particle_data),
 			   MPI_BYTE, target, TAG_PDATA, MPI_COMM_WORLD, MPI_STATUS_IGNORE, 0);
 	    }
-#ifdef GALSF_RESOLVEDISM_RECORDS
-	  single_star_xfer_swap(ssx, target, P + offset_recv[target], count_recv[target]);
-#endif
 	}
     }
 
 #ifdef GALSF_RESOLVEDISM_RECORDS
-  for(target = 0; target < NTask; target++) {single_star_xfer_attach(ssx, target, P + offset_recv[target], count_recv[target]);}
+  single_star_xfer_finish(ssx, P, offset_recv, count_recv);
 #endif
   NumPart += count_get;
   wakeup_sidecar_invalidate();   /* particles redistributed → rebuild WakeupDirty from P[] next scan */

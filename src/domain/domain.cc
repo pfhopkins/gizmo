@@ -4144,15 +4144,7 @@ void domain_exchange(void)
 #endif 
 
 #ifdef GALSF_RESOLVEDISM_RECORDS
-  /* the star records, after the particles on either exchange path (non-blocking or the blocking fallback): the receiver
-     counts the stars it just received */
-  for(ngrp = 1; ngrp < (1 << PTask); ngrp++)
-    {
-      target = ThisTask ^ ngrp;
-      if(target >= NTask) {continue;}
-      single_star_xfer_swap(ssx, target, P + offset_recv[target], count_recv[target]);
-    }
-  for(target = 0; target < NTask; target++) {single_star_xfer_attach(ssx, target, P + offset_recv[target], count_recv[target]);} /* new local slots, in send order */
+  single_star_xfer_finish(ssx, P, offset_recv, count_recv); /* the star records, after the particles on either exchange path (non-blocking or the blocking fallback) */
 #endif
   NumPart += count_get;
   N_gas += count_get_gas;
