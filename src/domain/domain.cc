@@ -2566,7 +2566,6 @@ static int domain_full_keep_owners(int multipledomains, const int *fresh_start, 
     if(has_relabel && gbytes[2] < best_bytes) {winner = 2; best_bytes = gbytes[2];}
     if(winner == 1) {return domain_install_verified_candidate(multipledomains, fresh_start, fresh_end, cand_owner, 0);}
     if(winner == 2) {return domain_install_verified_candidate(multipledomains, fresh_start, fresh_end, relabel_owner, 0);}
-    }
     return 0;
 }
 
