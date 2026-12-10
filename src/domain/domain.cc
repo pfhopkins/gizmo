@@ -5627,7 +5627,7 @@ void domain_sumCost(void)
 #endif
         const int leaf = domain_toptree_leaf(Key[p], topNodes);
         pleaf_out[p] = leaf;
-        if(leaf >= 0 && leaf < NTopleaves) {leaf_touched[(size_t) leaf] = 1;}
+        if(leaf >= 0 && leaf < NTopleaves) {__atomic_store_n(&leaf_touched[(size_t) leaf], (unsigned char) 1, __ATOMIC_RELAXED);}
       }
       int k_touched = 0;
       for(int l = 0; l < NTopleaves; l++) {if(leaf_touched[(size_t) l]) {k_touched++;}}
@@ -5754,6 +5754,7 @@ void domain_sumCost(void)
               const int leaf = pleaf_out[p];
               if(leaf < 0 || leaf >= NTopleaves) {continue;}
               const int d = leaf_to_dense[(size_t) leaf];
+              if(d < 0) {continue;}
               DOMAIN_SUMCOST_PARTICLE_BODY(p, d, k_stride, my_domainWork, my_domainWorkGas, my_domainCount, my_domainCountGas)
             }
 

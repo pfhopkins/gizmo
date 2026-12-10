@@ -32,6 +32,7 @@
 #include <stdint.h>
 #include <vector>
 #include <algorithm>
+#include <chrono>
 #include "../declarations/allvars.h"
 #include "../declarations/lifecycle_counters.h"
 #include "../core/proto.h"
@@ -1296,14 +1297,10 @@ static void gx_walk_export_discover(
      * Any rank exceeding probe_budget stops its walk and votes through the collective gate
      * below so every rank builds the map and retries once with allow_cold_probe=0. */
     const double probe_budget = (allow_cold_probe && search_mode != NGB_SEARCH_ONEWAY) ? source_reach_map_cold_budget() : -1.0;
-    auto gx_probe_clock = []() -> double {
-#ifdef _OPENMP
-        return omp_get_wtime();   /* thread-safe: read inside OpenMP walks below */
-#else
-        return MPI_Wtime();
-#endif
+    const auto probe_tp0 = std::chrono::steady_clock::now();
+    auto gx_probe_elapsed = [probe_tp0]() -> double {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - probe_tp0).count();
     };
-    const double probe_t0 = gx_probe_clock();
     int probe_stopped = 0;
 
     /* (b) SENDER: build per-peer envelope lists (export is a byproduct of the walk).
@@ -1331,7 +1328,7 @@ static void gx_walk_export_discover(
         for(int qi = 0; qi < n_local_queries; qi++) {
             if(probe_budget > 0) {
                 if(__atomic_load_n(&probe_stopped, __ATOMIC_RELAXED)) {continue;}
-                if((qi & 63) == 0 && gx_probe_clock() - probe_t0 > probe_budget) {
+                if((qi & 63) == 0 && gx_probe_elapsed() > probe_budget) {
                     __atomic_store_n(&probe_stopped, 1, __ATOMIC_RELAXED);
                     continue;
                 }
@@ -1525,7 +1522,7 @@ static void gx_walk_export_discover(
             if(__atomic_load_n(&walk_oom, __ATOMIC_RELAXED)) {continue;}
             if(probe_budget > 0) {
                 if(__atomic_load_n(&probe_stopped, __ATOMIC_RELAXED)) {continue;}
-                if((k & 63) == 0 && gx_probe_clock() - probe_t0 > probe_budget) {__atomic_store_n(&probe_stopped, 1, __ATOMIC_RELAXED); continue;}
+                if((k & 63) == 0 && gx_probe_elapsed() > probe_budget) {__atomic_store_n(&probe_stopped, 1, __ATOMIC_RELAXED); continue;}
             }
 #ifdef _OPENMP
             const int tid = omp_get_thread_num();
@@ -2453,6 +2450,7 @@ struct GhostStridePlan {
     /* Lazily flattened per-class slot arrays & per-peer offsets so pack/unpack run as
      * ONE flat OpenMP parallel loop across all peers instead of serial <256 per-peer loops. */
     int flat_built[16] = {0};
+    size_t flat_bytes_used = 0;
     std::vector<int> send_flat[16];
     std::vector<int> recv_flat[16];
     std::vector<int> send_peer_off[16];
@@ -2468,6 +2466,7 @@ struct GhostStridePlan {
 };
 static GhostStridePlan g_stride_plan;
 static constexpr size_t GIZMO_STRIDE_PLAN_PINNED_CAP_BYTES = 64ULL * 1024ULL * 1024ULL;
+static constexpr size_t GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES   = 16ULL * 1024ULL * 1024ULL;
 
 static void gx_stride_free_buf(char *&buf, size_t &cap, int &pinned)
 {
@@ -2512,12 +2511,24 @@ void ghost_refresh_stride_plan_clear(void)
     g_stride_plan.peers.clear();
     g_stride_plan.send_slots.clear();
     g_stride_plan.recv_slots.clear();
+    g_stride_plan.flat_bytes_used = 0;
+    size_t flat_cap_bytes = 0;
     for(int c = 0; c < 16; c++) {
         g_stride_plan.flat_built[c] = 0;
+        flat_cap_bytes += (g_stride_plan.send_flat[c].capacity() + g_stride_plan.recv_flat[c].capacity()
+                           + g_stride_plan.send_peer_off[c].capacity() + g_stride_plan.recv_peer_off[c].capacity()) * sizeof(int);
         g_stride_plan.send_flat[c].clear();
         g_stride_plan.recv_flat[c].clear();
         g_stride_plan.send_peer_off[c].clear();
         g_stride_plan.recv_peer_off[c].clear();
+    }
+    if(flat_cap_bytes > GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES) {
+        for(int c = 0; c < 16; c++) {
+            std::vector<int>().swap(g_stride_plan.send_flat[c]);
+            std::vector<int>().swap(g_stride_plan.recv_flat[c]);
+            std::vector<int>().swap(g_stride_plan.send_peer_off[c]);
+            std::vector<int>().swap(g_stride_plan.recv_peer_off[c]);
+        }
     }
     /* Trim buffers exceeding the retention cap; keep <=64 MiB pinned/host buffers for reuse. */
     if(g_stride_plan.send_cap > GIZMO_STRIDE_PLAN_PINNED_CAP_BYTES) {
@@ -2729,38 +2740,47 @@ int ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int ma
     MPI_Request *reqs = g_stride_plan.reqs.data();
     int n_req = 0;
 
-    /* Lazily flatten slot indices for class c_idx once per plan so pack & unpack execute
-     * as ONE flat OpenMP loop across all peers instead of serial <256 per-peer loops. */
+    /* Lazily flatten slot indices for class c_idx once per plan (bounded by GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES
+     * across all classes) so pack & unpack execute as ONE flat OpenMP loop across all peers. */
     if(!g_stride_plan.flat_built[c_idx]) {
-        try {
-            auto &soff = g_stride_plan.send_peer_off[c_idx];
-            auto &roff = g_stride_plan.recv_peer_off[c_idx];
-            soff.resize((size_t)n_peers + 1);
-            roff.resize((size_t)n_peers + 1);
-            int ts = 0, tr = 0;
-            for(int p = 0; p < n_peers; p++) {
-                soff[(size_t)p] = ts; ts += g_stride_plan.peers[(size_t)p].send_end[c_idx];
-                roff[(size_t)p] = tr; tr += g_stride_plan.peers[(size_t)p].recv_end[c_idx];
-            }
-            soff[(size_t)n_peers] = ts;
-            roff[(size_t)n_peers] = tr;
-            auto &sflat = g_stride_plan.send_flat[c_idx];
-            auto &rflat = g_stride_plan.recv_flat[c_idx];
-            sflat.resize((size_t)ts);
-            rflat.resize((size_t)tr);
+        int ts = 0, tr = 0;
+        for(int p = 0; p < n_peers; p++) {
+            ts += g_stride_plan.peers[(size_t)p].send_end[c_idx];
+            tr += g_stride_plan.peers[(size_t)p].recv_end[c_idx];
+        }
+        const size_t need_flat_bytes = ((size_t)ts + (size_t)tr + 2 * ((size_t)n_peers + 1)) * sizeof(int);
+        if(g_stride_plan.flat_bytes_used + need_flat_bytes <= GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES) {
+            try {
+                auto &soff = g_stride_plan.send_peer_off[c_idx];
+                auto &roff = g_stride_plan.recv_peer_off[c_idx];
+                soff.resize((size_t)n_peers + 1);
+                roff.resize((size_t)n_peers + 1);
+                int run_s = 0, run_r = 0;
+                for(int p = 0; p < n_peers; p++) {
+                    soff[(size_t)p] = run_s; run_s += g_stride_plan.peers[(size_t)p].send_end[c_idx];
+                    roff[(size_t)p] = run_r; run_r += g_stride_plan.peers[(size_t)p].recv_end[c_idx];
+                }
+                soff[(size_t)n_peers] = run_s;
+                roff[(size_t)n_peers] = run_r;
+                auto &sflat = g_stride_plan.send_flat[c_idx];
+                auto &rflat = g_stride_plan.recv_flat[c_idx];
+                sflat.resize((size_t)ts);
+                rflat.resize((size_t)tr);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(n_peers >= 4 && (ts + tr) >= 2048)
 #endif
-            for(int p = 0; p < n_peers; p++) {
-                const GhostStridePeer &pe = g_stride_plan.peers[(size_t)p];
-                const int ns = pe.send_end[c_idx];
-                if(ns > 0) {memcpy(sflat.data() + soff[(size_t)p], sslots + pe.send_base, (size_t)ns * sizeof(int));}
-                const int nr = pe.recv_end[c_idx];
-                if(nr > 0) {memcpy(rflat.data() + roff[(size_t)p], rslots + pe.recv_base, (size_t)nr * sizeof(int));}
+                for(int p = 0; p < n_peers; p++) {
+                    const GhostStridePeer &pe = g_stride_plan.peers[(size_t)p];
+                    const int ns = pe.send_end[c_idx];
+                    if(ns > 0) {memcpy(sflat.data() + soff[(size_t)p], sslots + pe.send_base, (size_t)ns * sizeof(int));}
+                    const int nr = pe.recv_end[c_idx];
+                    if(nr > 0) {memcpy(rflat.data() + roff[(size_t)p], rslots + pe.recv_base, (size_t)nr * sizeof(int));}
+                }
+                g_stride_plan.flat_bytes_used += need_flat_bytes;
+                g_stride_plan.flat_built[c_idx] = 1;
+            } catch(const std::bad_alloc &) {
+                g_stride_plan.flat_built[c_idx] = 0;
             }
-            g_stride_plan.flat_built[c_idx] = 1;
-        } catch(const std::bad_alloc &) {
-            g_stride_plan.flat_built[c_idx] = 0;
         }
     }
 

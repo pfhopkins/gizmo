@@ -1363,6 +1363,7 @@ void transport_subcycle_kick(int transport_sub)
     const struct transport_level_rows levels_now = transport_level_rows_for(transport_sub);
     if(was_hbm_active) {
         const int hbm_ok = transport_substep_kick_hbm_run(P, CellP, n_act, sub_frac, levels_now, 1, is_last);
+        if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
         if(is_last) {
             transport_substep_cache_release();
             transport_level_clear_strides();
@@ -1399,6 +1400,7 @@ void transport_subcycle_kick(int transport_sub)
         const struct transport_level_rows no_levels = {0, 1, {0}};
         if(was_hbm_active) {
             const int hbm_ok = transport_substep_kick_hbm_run(P, CellP, gizmo_sym_num_active, sub_frac, no_levels, 0, is_last);
+            if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
             if(is_last) {transport_substep_cache_release();}
             if(hbm_ok) {
                 cpu_charge(CPU_TRANSPORT_KICK, measure_time());

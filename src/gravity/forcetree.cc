@@ -1276,7 +1276,6 @@ static int *pseudo_elem_offset_pending = NULL;
 static int *pseudo_recvcounts_pending = NULL;
 static int *pseudo_recvoffset_pending = NULL;
 static int  pseudo_segments_pending = 0;
-static MPI_Datatype pseudo_elem_type_pending = MPI_DATATYPE_NULL;
 
 static void force_exchange_pseudodata_post(int blocking);
 void force_exchange_pseudodata_issue(void) {force_exchange_pseudodata_post(0);}
@@ -1284,8 +1283,9 @@ void force_exchange_pseudodata_issue(void) {force_exchange_pseudodata_post(0);}
 /* Packs all segments owned by each rank into one contiguous run per rank so the entire
  * topleaf moment exchange runs as ONE collective instead of All.DomainSegmentsPerRank
  * separate collectives (32x fewer collective starts/progress contexts at 128 nodes).
- * blocking=1 (moment refresh) or sparse >GIZMO_ALLGATHERV_P2P_SPARSE_BYTES uses gizmo_mpi_allgatherv_typed();
- * nonblocking dense calls overlap a single MPI_Iallgatherv(MPI_BYTE) with LET exchange. */
+ * blocking=1 (moment refresh), sparse >GIZMO_ALLGATHERV_P2P_SPARSE_BYTES, dense power-of-2
+ * >GIZMO_ALLGATHERV_P2P_DENSE_BYTES, or >INT_MAX totals use gizmo_mpi_allgatherv_typed();
+ * smaller/non-power-of-2 nonblocking dense calls overlap a single MPI_Iallgatherv(MPI_BYTE). */
 static void force_exchange_pseudodata_post(int blocking)
 {
     /* Re-entrant issue() (a prior issue had no matching complete()): soft
@@ -1297,7 +1297,6 @@ static void force_exchange_pseudodata_post(int blocking)
     const int segments = All.DomainSegmentsPerRank;
     pseudo_segments_pending = segments;
     pseudo_request_pending = MPI_REQUEST_NULL;
-    pseudo_elem_type_pending = MPI_DATATYPE_NULL;
 
     int total_leaves = 0;
     for(int ta = 0; ta < NTask; ta++)
@@ -1447,11 +1446,6 @@ int force_exchange_pseudodata_complete(void)
     {
         MPI_Wait(&pseudo_request_pending, MPI_STATUS_IGNORE);
         pseudo_request_pending = MPI_REQUEST_NULL;
-    }
-    if(pseudo_elem_type_pending != MPI_DATATYPE_NULL)
-    {
-        MPI_Type_free(&pseudo_elem_type_pending);
-        pseudo_elem_type_pending = MPI_DATATYPE_NULL;
     }
 
     /* The segment count this exchange was posted with, not whatever it is now: the domain lists

@@ -2732,7 +2732,12 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
             cpu_charge_child(CPU_PAIR_KERNEL, timediff(t_pair_kernel_start, my_second()));
         }
         /* Launches fenced internally by gizmo_gpu_kernel_launch / nlr_mode_a_team_launch.
-         * On discrete GPUs, DMA d_accums -> pinned host staging once per chunk before
+         * If the pair kernel reported a device error (controlled stop requested), skip
+         * downloading or applying partial accumulators and drain via the caller's phase poll. */
+        if(gizmo_controlled_stop_local_reason() != NULL) {
+            break;
+        }
+        /* On discrete GPUs, DMA d_accums -> pinned host staging once per chunk before
          * OpenMP writeback (or double-buffered 32 MiB D2H tiles overlapped with writeback
          * for large unchunkable active sets); on coherent UVM / host-only, h_accums aliases d_accums. */
         if(accum_streamed_hbm) {

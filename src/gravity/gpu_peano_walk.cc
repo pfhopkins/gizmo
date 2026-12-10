@@ -66,16 +66,30 @@ static int peano_upload_buf(Kokkos::DefaultExecutionSpace &exec, void *dst, cons
     if(bytes == 0 || !src || !dst) {return 0;}
     if(is_hbm) {
         /* Large buffers (>= 4 MiB, e.g. 26 MB TopNodes at 128N) use staged pinned DMA;
-         * smaller buffers queue async H2D copies behind a single shared fence. */
-        if(bytes >= (4ULL << 20)) {
-            if(*need_fence) {exec.fence("gpu_peano_walk_pre_staged"); *need_fence = 0;}
-            return gizmo_gpu_copy_to_device_staged(dst, src, bytes) ? 0 : 1;
+         * smaller buffers queue async H2D copies behind a single shared fence. Catch transfer
+         * exceptions so callers convert failures through the collective treebuild vote. */
+        try {
+            if(bytes >= (4ULL << 20)) {
+                if(*need_fence) {exec.fence("gpu_peano_walk_pre_staged"); *need_fence = 0;}
+                return gizmo_gpu_copy_to_device_staged(dst, src, bytes) ? 0 : 1;
+            }
+            Kokkos::View<char *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v((char *)dst, bytes);
+            Kokkos::View<const char *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v((const char *)src, bytes);
+            Kokkos::deep_copy(exec, d_v, h_v);
+            *need_fence = 1;
+            return 0;
+        } catch(const std::exception &) {
+            if(*need_fence) {
+                try { exec.fence("gpu_peano_walk_upload_err"); }
+                catch(const std::exception &e) {
+                    char fmsg[256];
+                    snprintf(fmsg, sizeof(fmsg), "gpu_peano_walk_acquire: H2D recovery fence failed: %s", e.what());
+                    gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+                }
+                *need_fence = 0;
+            }
+            return 1;
         }
-        Kokkos::View<char *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v((char *)dst, bytes);
-        Kokkos::View<const char *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v((const char *)src, bytes);
-        Kokkos::deep_copy(exec, d_v, h_v);
-        *need_fence = 1;
-        return 0;
     }
     memcpy(dst, src, bytes);
     return 0;
@@ -140,17 +154,29 @@ extern "C" int gpu_peano_walk_acquire(void)
     /* Copy host -> Device HBM (staged DMA for large arrays, single-fence async for small) or SharedSpace. */
     Kokkos::DefaultExecutionSpace exec;
     int need_fence = 0;
+    int upload_err = 0;
     if(NTopnodes > 0 && TopNodes) {
-        if(peano_upload_buf(exec, g_topnodes_dev, TopNodes, (size_t)NTopnodes * sizeof(struct topnode_data), g_topnodes_hbm, &need_fence) != 0) {return 1;}
+        if(peano_upload_buf(exec, g_topnodes_dev, TopNodes, (size_t)NTopnodes * sizeof(struct topnode_data), g_topnodes_hbm, &need_fence) != 0) {upload_err = 1;}
     }
-    if(NTopleaves > 0 && DomainNodeIndex) {
-        if(peano_upload_buf(exec, g_domain_idx_dev, DomainNodeIndex, (size_t)NTopleaves * sizeof(int), g_domain_idx_hbm, &need_fence) != 0) {return 1;}
+    if(!upload_err && NTopleaves > 0 && DomainNodeIndex) {
+        if(peano_upload_buf(exec, g_domain_idx_dev, DomainNodeIndex, (size_t)NTopleaves * sizeof(int), g_domain_idx_hbm, &need_fence) != 0) {upload_err = 1;}
     }
-    if(NTopleaves > 0 && DomainTask) {
-        if(peano_upload_buf(exec, g_domain_task_dev, DomainTask, (size_t)NTopleaves * sizeof(int), g_domain_task_hbm, &need_fence) != 0) {return 1;}
+    if(!upload_err && NTopleaves > 0 && DomainTask) {
+        if(peano_upload_buf(exec, g_domain_task_dev, DomainTask, (size_t)NTopleaves * sizeof(int), g_domain_task_hbm, &need_fence) != 0) {upload_err = 1;}
     }
-    if(need_fence) {exec.fence("gpu_peano_walk_upload");}
-    return 0;
+    if(need_fence) {
+        try { exec.fence("gpu_peano_walk_upload"); }
+        catch(const std::exception &) {
+            try { exec.fence("gpu_peano_walk_upload_rec"); }
+            catch(const std::exception &e) {
+                char fmsg[256];
+                snprintf(fmsg, sizeof(fmsg), "gpu_peano_walk_acquire: upload fence recovery failed: %s", e.what());
+                gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+            }
+            upload_err = 1;
+        }
+    }
+    return upload_err;
 }
 
 extern "C" void gpu_peano_walk_release(void)

@@ -97,6 +97,39 @@ double return_uvb_shieldfac(int target, double gamma_12, double nHcgs, double lo
 /* ================================================================
    find_abundances_and_rates — ionization equilibrium solver
    ================================================================ */
+#if defined(RT_CHEM_PHOTOION)
+/* Single-source RT photoionization band sums shared between find_abundances_and_rates_impl()
+ * and DoCooling()'s per-cell invariant cache (preserving exact band order and factor placement). */
+KOKKOS_INLINE_FUNCTION
+void cooling_rt_photoion_band_sums(int target, const struct gas_cell_data *cell,
+                                   double *rt_H0_out, double *rt_He0_out, double *rt_Hep_out,
+                                   double *neb_loc_out)
+{
+    double r_h0 = 0.0, r_he0 = 0.0, r_hep = 0.0, neb_loc = 0.0;
+    if(target >= 0)
+    {
+        for(int k = 0; k < N_RT_FREQ_BINS; k++)
+        {
+            if(RT_BAND_IS_IONIZING(k))
+            {
+                const double n_gamma_tot = rt_ionizing_band_photon_number_density(target, k, cell);
+                if(All.rt_ion_G_HI[k] > 0)
+                {
+                    r_h0 += All.rt_ion_sigma_HI[k] * n_gamma_tot;
+                    if(neb_loc_out) {neb_loc += All.rt_ion_sigma_HI[k] * (C_LIGHT_CGS / UNIT_LENGTH_IN_CGS) * n_gamma_tot;}
+                }
+                if(All.rt_ion_G_HeI[k] > 0)  {r_he0 += All.rt_ion_sigma_HeI[k]  * n_gamma_tot;}
+                if(All.rt_ion_G_HeII[k] > 0) {r_hep += All.rt_ion_sigma_HeII[k] * n_gamma_tot;}
+            }
+        }
+    }
+    if(rt_H0_out)   {*rt_H0_out   = r_h0;}
+    if(rt_He0_out)  {*rt_He0_out  = r_he0;}
+    if(rt_Hep_out)  {*rt_Hep_out  = r_hep;}
+    if(neb_loc_out) {*neb_loc_out = neb_loc;}
+}
+#endif
+
 KOKKOS_INLINE_FUNCTION
 double find_abundances_and_rates_impl(double logT, double rho, int target, double shieldfac, int return_cooling_mode,
                                  double *ne_guess, double *nH0_guess, double *nHp_guess, double *nHe0_guess, double *nHep_guess, double *nHepp_guess,
@@ -196,18 +229,9 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
         rt_He0_sum = rt_ion_sums_opt[1];
         rt_Hep_sum = rt_ion_sums_opt[2];
     }
-    else if(target >= 0)
+    else
     {
-        for(int k = 0; k < N_RT_FREQ_BINS; k++)
-        {
-            if(RT_BAND_IS_IONIZING(k))
-            {
-                const double n_gamma_tot = rt_ionizing_band_photon_number_density(target, k, cell);
-                if(All.rt_ion_G_HI[k] > 0)   {rt_H0_sum  += All.rt_ion_sigma_HI[k]   * n_gamma_tot;}
-                if(All.rt_ion_G_HeI[k] > 0)  {rt_He0_sum += All.rt_ion_sigma_HeI[k]  * n_gamma_tot;}
-                if(All.rt_ion_G_HeII[k] > 0) {rt_Hep_sum += All.rt_ion_sigma_HeII[k] * n_gamma_tot;}
-            }
-        }
+        cooling_rt_photoion_band_sums(target, cell, &rt_H0_sum, &rt_He0_sum, &rt_Hep_sum, nullptr);
     }
 #else
     (void)rt_ion_sums_opt;
