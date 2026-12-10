@@ -417,6 +417,7 @@ static void transport_substep_ghost_unpack(int index, const char *src)
     transport_substep_ghost_fields(CellP[index], [&](auto &field) {memcpy(&field, src, sizeof(field)); src += sizeof(field);});
 #endif
 }
+#ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
 static int transport_substep_ghost_unpack_batch(const int *slots, const char *buf, int n, size_t rb)
 {
     if(n < 0) {
@@ -428,6 +429,7 @@ static int transport_substep_ghost_unpack_batch(const int *slots, const char *bu
     (void)hydro_substep_dev_cache_flush_ghosts_to_host(CellP, ghost_get_num_local(), ghost_get_num_ghosts());
     return 0;
 }
+#endif
 #endif
 
 #ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS

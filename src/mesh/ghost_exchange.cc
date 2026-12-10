@@ -1348,8 +1348,6 @@ static void gx_walk_export_discover(
         s_tsink.resize((size_t)nthr);
         for(int th = 0; th < nthr; th++) {s_tsink[(size_t)th].ensure_size(NTask);}
         s_tsend_ntask = NTask;
-    } else {
-        gx_clear_and_trim_sender_scratch();
     }
     auto &tsend = s_tsend;
     if(n_local_queries > 0) {
@@ -1403,12 +1401,13 @@ static void gx_walk_export_discover(
         /* index-array alloc failure is per-rank; make it collective before the Alltoall. */
         int a_ok_local = 0, a_ok_all = 0;
         MPI_Allreduce(&a_ok_local, &a_ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        gx_clear_and_trim_sender_scratch();
         free(sc); free(sd); free(rc); free(rd);
         if(res) res->status = GX_WALK_EXPORT_ALLOC_FAIL; return;
     } else {
         int a_ok_local = 1, a_ok_all = 0;
         MPI_Allreduce(&a_ok_local, &a_ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-        if(!a_ok_all) { free(sc); free(sd); free(rc); free(rd); if(res) res->status = GX_WALK_EXPORT_ALLOC_FAIL; return; }
+        if(!a_ok_all) { gx_clear_and_trim_sender_scratch(); free(sc); free(sd); free(rc); free(rd); if(res) res->status = GX_WALK_EXPORT_ALLOC_FAIL; return; }
     }
     /* Per-peer counts are bounded by this rank's query set, but the prefix sums and
      * totals are not: the typed Alltoallv below consumes int displacements, so a value
@@ -1474,6 +1473,7 @@ static void gx_walk_export_discover(
                        spec->caller_name ? spec->caller_name : "?");
                 fflush(stdout);
             }
+            gx_clear_and_trim_sender_scratch();
             free(sc); free(sd); free(rc); free(rd);
             if(res) res->status = GX_WALK_EXPORT_UNAVAILABLE;
             return;
@@ -1484,7 +1484,7 @@ static void gx_walk_export_discover(
     /* buffer alloc — collective before the Alltoallv (a NULL recv would fault the collective). */
     int buf_ok_local = (sendbuf && recv) ? 1 : 0, buf_ok_all = 0;
     MPI_Allreduce(&buf_ok_local, &buf_ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-    if(!buf_ok_all) { free(sendbuf); free(recv); free(sc); free(sd); free(rc); free(rd);
+    if(!buf_ok_all) { gx_clear_and_trim_sender_scratch(); free(sendbuf); free(recv); free(sc); free(sd); free(rc); free(rd);
                       if(res) res->status = GX_WALK_EXPORT_ALLOC_FAIL; return; }
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic) if(tot_s > 4096)

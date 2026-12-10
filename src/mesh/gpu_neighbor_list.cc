@@ -3084,6 +3084,9 @@ void gpu_build_symmetric_neighbor_list(struct particle_data *P_host, int num_tot
                                               (size_t)gpu_nl.total_pairs * sizeof(int))) {
             /* Staged D2H already drained the stream and requested controlled stop 90009001;
              * zero the host CSR cleanly instead of issuing an unguarded Kokkos::deep_copy. */
+            if(out->on_heap && neighbors_bytes > sizeof(int)) {
+                gizmo_kept_list_grow(-(long long)(neighbors_bytes - sizeof(int)));
+            }
             memset(out->offsets, 0, (size_t)(num_active + 1) * sizeof(int64_t));
             out->total_pairs = 0;
             gpu_ngb_list_free(&gpu_nl);
