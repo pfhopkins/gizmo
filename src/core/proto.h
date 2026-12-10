@@ -1063,6 +1063,8 @@ int ghost_refresh_values_compact_filtered(const struct ghost_compact_record *rec
 int  ghost_refresh_stride_plan_build(const int *slot_stride, int slot_stride_len, int n_classes, size_t max_rec_bytes);
 int  ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int max_class);
 void ghost_refresh_stride_plan_clear(void);
+void ghost_refresh_stride_plan_release_all(void);
+int  hydro_evaluate_gpu_last_call_had_wakeup(void);
 /* Set the live ghost pool aside (NumPart back to local, provenance held privately), restore it
  * (same slot layout, new provenance epoch, values to be refreshed by the caller), or drop it.
  * Restore is local and returns 0 when the layout it needs is not there; callers decide

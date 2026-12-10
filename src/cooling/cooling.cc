@@ -4464,6 +4464,7 @@ void gizmo_kokkos_finalize(void)
 #endif
     gpu_topology_build_release();
     gizmo_gpu_copy_staging_release();
+    ghost_refresh_stride_plan_release_all();
     gizmo_gpu_device_cache_release();
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
     hermite_ghost_table_release();
@@ -4620,6 +4621,9 @@ static int g_kick_host_dyn_pinned = 0;
 static struct transport_substep_kick_ghost_export *g_kick_host_exp_buf = nullptr;
 static int g_kick_host_exp_cap    = 0;
 static int g_kick_host_exp_pinned = 0;
+static int *g_kick_host_warn_pin  = nullptr;
+static std::vector<int> g_kick_exp_stamp;
+static int g_kick_exp_gen = 0;
 
 static std::vector<int> g_kick_export_rows;
 static std::vector<int> g_kick_cell_idx;
@@ -4658,6 +4662,9 @@ void transport_substep_kick_hbm_release_all(void)
         else                       {free(g_kick_host_exp_buf);}
         g_kick_host_exp_buf = nullptr; g_kick_host_exp_pinned = 0; g_kick_host_exp_cap = 0;
     }
+    if(g_kick_host_warn_pin) {gizmo_gpu_free_pinned_host(g_kick_host_warn_pin); g_kick_host_warn_pin = nullptr;}
+    std::vector<int>().swap(g_kick_exp_stamp);
+    g_kick_exp_gen = 0;
     std::vector<int>().swap(g_kick_export_rows);
     std::vector<int>().swap(g_kick_cell_idx);
 }
@@ -4964,16 +4971,18 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
         const int *send_idx = ghost_get_send_home_idx(&n_send);
         if(send_idx != nullptr && n_send > 0 && cells_slots > 0) {
             try {
-                std::vector<unsigned char> is_exp((size_t)cells_slots, (unsigned char)0);
+                if((int)g_kick_exp_stamp.size() < cells_slots) {g_kick_exp_stamp.assign((size_t)cells_slots, 0); g_kick_exp_gen = 0;}
+                if(g_kick_exp_gen == INT_MAX) {std::fill(g_kick_exp_stamp.begin(), g_kick_exp_stamp.end(), 0); g_kick_exp_gen = 0;}
+                const int gen = ++g_kick_exp_gen;
                 for(int q = 0; q < n_send; q++) {
                     const int s = send_idx[q];
-                    if(s >= 0 && s < cells_slots) {is_exp[s] = 1;}
+                    if(s >= 0 && s < cells_slots) {g_kick_exp_stamp[(size_t)s] = gen;}
                 }
                 row_to_exp_slot.assign((size_t)n_rows_all, -1);
                 int q_exp = 0;
                 for(int aa = 0; aa < n_rows_all; aa++) {
                     const int i = active_indices[aa];
-                    if(i >= 0 && i < cells_slots && is_exp[i]) {
+                    if(i >= 0 && i < cells_slots && g_kick_exp_stamp[(size_t)i] == gen) {
                         g_kick_export_rows.push_back(aa);
                         row_to_exp_slot[aa] = q_exp++;
                     }
@@ -5764,16 +5773,28 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
     if(n_act > 0 && n_exp_now > 0) {
         int warn_h[2] = {0, 0};
         if(g_kick_host_exp_pinned) {
+            if(!g_kick_host_warn_pin) {
+                g_kick_host_warn_pin = (int *) gizmo_gpu_alloc_pinned_host(2 * sizeof(int), "tsub_kick_warn_pin");
+            }
             Kokkos::View<struct transport_substep_kick_ghost_export *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v(g_kick_host_exp_buf, (size_t)n_exp_now);
             Kokkos::View<const struct transport_substep_kick_ghost_export *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v(g_kick_dev_exp_buf, (size_t)n_exp_now);
             Kokkos::DefaultExecutionSpace exec;
             Kokkos::deep_copy(exec, h_v, d_v);
             if(g_kick_dev_warn_flags) {
-                Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hw_v(warn_h, 2);
                 Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dw_v(g_kick_dev_warn_flags, 2);
-                Kokkos::deep_copy(exec, hw_v, dw_v);
+                if(g_kick_host_warn_pin) {
+                    Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hw_v(g_kick_host_warn_pin, 2);
+                    Kokkos::deep_copy(exec, hw_v, dw_v);
+                } else {
+                    Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hw_v(warn_h, 2);
+                    Kokkos::deep_copy(exec, hw_v, dw_v);
+                }
             }
             exec.fence("transport_substep_kick_exp_dl");
+            if(g_kick_dev_warn_flags && g_kick_host_warn_pin) {
+                warn_h[0] = g_kick_host_warn_pin[0];
+                warn_h[1] = g_kick_host_warn_pin[1];
+            }
         } else {
             gizmo_gpu_copy_to_host(g_kick_host_exp_buf, g_kick_dev_exp_buf,
                                    (size_t)n_exp_now * sizeof(struct transport_substep_kick_ghost_export));
@@ -5783,7 +5804,10 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
         }
         g_kick_host_dyn_h2d_inflight = 0;
         hydro_substep_dev_cache_note_stream_fenced();
-        gizmo_gpu_check_last_error("transport_substep_kick_compact_kernel", n_act, -1);
+        if(gizmo_gpu_check_last_error("transport_substep_kick_compact_kernel", n_act, -1) != 0) {
+            transport_substep_kick_hbm_device_release(/*already_fenced=*/1);
+            return 1;
+        }
         if(warn_h[0] > 0) {
             char msg[256];
             snprintf(msg, sizeof(msg),
