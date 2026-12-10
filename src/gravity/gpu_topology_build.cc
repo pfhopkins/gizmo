@@ -1497,28 +1497,33 @@ extern "C" int gpu_leaf_chain_assign_fathers(void)
     }
     int *bad = ctr_dev + TOPO_CTR_LEAF_BAD;
 
-    if(leaf_members_run_flat()) {
-        Kokkos::parallel_for("leaf_chain_fathers", Kokkos::RangePolicy<>(ex, 0, nrec), KOKKOS_LAMBDA(int r) {
-            const struct LeafChainRecord d = rec[r];
-            for(int m = 0; m < d.count; m++) {
-                const int s = sidx[d.range_first + m];
-                const int p = stp ? stp[s] : s;
-                if(p < 0 || p >= slots) {Kokkos::atomic_fetch_max(bad, 1);}
-                else {Father_uvm[p] = d.parent_abs;}
-            }
-        });
-    } else {
-        Kokkos::TeamPolicy<> policy(ex, nrec, Kokkos::AUTO, 1);
-        Kokkos::parallel_for("leaf_chain_fathers", policy,
-            KOKKOS_LAMBDA(const Kokkos::TeamPolicy<>::member_type &team) {
-                const struct LeafChainRecord d = rec[team.league_rank()];
-                Kokkos::parallel_for(Kokkos::TeamThreadRange(team, d.count), [&](const int m) {
+    try {
+        if(leaf_members_run_flat()) {
+            Kokkos::parallel_for("leaf_chain_fathers", Kokkos::RangePolicy<>(ex, 0, nrec), KOKKOS_LAMBDA(int r) {
+                const struct LeafChainRecord d = rec[r];
+                for(int m = 0; m < d.count; m++) {
                     const int s = sidx[d.range_first + m];
                     const int p = stp ? stp[s] : s;
                     if(p < 0 || p >= slots) {Kokkos::atomic_fetch_max(bad, 1);}
                     else {Father_uvm[p] = d.parent_abs;}
-                });
+                }
             });
+        } else {
+            Kokkos::TeamPolicy<> policy(ex, nrec, Kokkos::AUTO, 1);
+            Kokkos::parallel_for("leaf_chain_fathers", policy,
+                KOKKOS_LAMBDA(const Kokkos::TeamPolicy<>::member_type &team) {
+                    const struct LeafChainRecord d = rec[team.league_rank()];
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, d.count), [&](const int m) {
+                        const int s = sidx[d.range_first + m];
+                        const int p = stp ? stp[s] : s;
+                        if(p < 0 || p >= slots) {Kokkos::atomic_fetch_max(bad, 1);}
+                        else {Father_uvm[p] = d.parent_abs;}
+                    });
+                });
+        }
+    } catch(...) {
+        topo_drain_or_abort(ex, "leaf_chain_fathers_rollback", "gpu_leaf_chain_assign_fathers");
+        return 1;
     }
     int fault = 0;
     if(topo_counters_get(ex, TOPO_CTR_LEAF_BAD, &fault, 1, "leaf_chain_fathers") != 0) {return 1;}
@@ -1577,38 +1582,43 @@ extern "C" int gpu_leaf_chain_materialize(void)
     }
     int *bad = ctr_dev + TOPO_CTR_LEAF_BAD;
 
-    /* 1. take each leaf's successor off its head, before anything overwrites it (in-order on ex);
-     *    error sentinel is checked after topo_counters_get()'s fence below for the combined batch. */
-    Kokkos::parallel_for("leaf_chain_capture", Kokkos::RangePolicy<>(ex, 0, nrec), KOKKOS_LAMBDA(int r) {
-        const int s = sidx[rec[r].range_first];
-        rec[r].successor = aux[stp ? stp[s] : s];
-    });
-
-    /* 2. join the members, successor onto the last */
-    if(leaf_members_run_flat()) {
-        Kokkos::parallel_for("leaf_chain_link", Kokkos::RangePolicy<>(ex, 0, nrec), KOKKOS_LAMBDA(int r) {
-            const struct LeafChainRecord d = rec[r];
-            for(int m = 0; m < d.count; m++) {
-                const int s = sidx[d.range_first + m];
-                const int p = stp ? stp[s] : s;
-                if(p < 0 || p >= slots) {Kokkos::atomic_fetch_max(bad, 1); continue;}
-                if(m + 1 < d.count) {const int sn = sidx[d.range_first + m + 1]; aux[p] = stp ? stp[sn] : sn;}
-                else {aux[p] = d.successor;}
-            }
+    try {
+        /* 1. take each leaf's successor off its head, before anything overwrites it (in-order on ex);
+         *    error sentinel is checked after topo_counters_get()'s fence below for the combined batch. */
+        Kokkos::parallel_for("leaf_chain_capture", Kokkos::RangePolicy<>(ex, 0, nrec), KOKKOS_LAMBDA(int r) {
+            const int s = sidx[rec[r].range_first];
+            rec[r].successor = aux[stp ? stp[s] : s];
         });
-    } else {
-        Kokkos::TeamPolicy<> policy(ex, nrec, Kokkos::AUTO, 1);
-        Kokkos::parallel_for("leaf_chain_link", policy,
-            KOKKOS_LAMBDA(const Kokkos::TeamPolicy<>::member_type &team) {
-                const struct LeafChainRecord d = rec[team.league_rank()];
-                Kokkos::parallel_for(Kokkos::TeamThreadRange(team, d.count), [&](const int m) {
+
+        /* 2. join the members, successor onto the last */
+        if(leaf_members_run_flat()) {
+            Kokkos::parallel_for("leaf_chain_link", Kokkos::RangePolicy<>(ex, 0, nrec), KOKKOS_LAMBDA(int r) {
+                const struct LeafChainRecord d = rec[r];
+                for(int m = 0; m < d.count; m++) {
                     const int s = sidx[d.range_first + m];
                     const int p = stp ? stp[s] : s;
-                    if(p < 0 || p >= slots) {Kokkos::atomic_fetch_max(bad, 1); return;}
+                    if(p < 0 || p >= slots) {Kokkos::atomic_fetch_max(bad, 1); continue;}
                     if(m + 1 < d.count) {const int sn = sidx[d.range_first + m + 1]; aux[p] = stp ? stp[sn] : sn;}
                     else {aux[p] = d.successor;}
-                });
+                }
             });
+        } else {
+            Kokkos::TeamPolicy<> policy(ex, nrec, Kokkos::AUTO, 1);
+            Kokkos::parallel_for("leaf_chain_link", policy,
+                KOKKOS_LAMBDA(const Kokkos::TeamPolicy<>::member_type &team) {
+                    const struct LeafChainRecord d = rec[team.league_rank()];
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, d.count), [&](const int m) {
+                        const int s = sidx[d.range_first + m];
+                        const int p = stp ? stp[s] : s;
+                        if(p < 0 || p >= slots) {Kokkos::atomic_fetch_max(bad, 1); return;}
+                        if(m + 1 < d.count) {const int sn = sidx[d.range_first + m + 1]; aux[p] = stp ? stp[sn] : sn;}
+                        else {aux[p] = d.successor;}
+                    });
+                });
+        }
+    } catch(...) {
+        topo_drain_or_abort(ex, "leaf_chain_link_rollback", "gpu_leaf_chain_materialize");
+        return 1;
     }
     int fault = 0;
     if(topo_counters_get(ex, TOPO_CTR_LEAF_BAD, &fault, 1, "leaf_chain_link") != 0) {return 1;}

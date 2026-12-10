@@ -793,7 +793,14 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
         return;
     }
     const int out_rows = want_first_compact ? n_rows_all : n_rows_later;
-    const int dyn_cap  = (n_rows_later > 0) ? (csr_rows + ((num_ghosts > 0) ? num_ghosts : 0)) : 1;
+    /* On sparse-only steps, bound ghost staging by touched pairs (capped at 16384) instead
+     * of the full imported ghost pool; larger direct ghost batches chunk cleanly. */
+    const int64_t sparse_gh_lim = (n_pairs_later > 0 && (int64_t)num_ghosts > n_pairs_later)
+        ? n_pairs_later : (int64_t)((num_ghosts > 0) ? num_ghosts : 0);
+    const int gh_budget = first_sparse_only
+        ? (int)((sparse_gh_lim < 16384) ? sparse_gh_lim : 16384)
+        : ((num_ghosts > 0) ? num_ghosts : 0);
+    const int dyn_cap  = (n_rows_later > 0) ? (csr_rows + gh_budget) : 1;
     const size_t dyn_bytes   = (size_t)(dyn_cap > 0 ? dyn_cap : 1) * sizeof(struct transport_substep_cell_dyn);
     const size_t out_bytes   = (size_t)out_rows * sizeof(struct transport_substep_out);
     if(g_substep_dev_cells != nullptr && g_substep_dev_cells_cap < n_slots) {
@@ -1605,7 +1612,7 @@ int hydro_substep_dev_cache_unpack_ghosts_direct(const int *slots, const char *b
         g_substep_ghost_direct_synced = 1;
         return 1;
     }
-    if(n < 0 || n > g_substep_dev_dyn_cap) {
+    if(n < 0 || g_substep_dev_dyn_cap <= 0) {
         g_substep_ghost_direct_synced = 0;
         g_substep_ghost_sync_all = 1;
         return 0;
@@ -1639,58 +1646,62 @@ int hydro_substep_dev_cache_unpack_ghosts_direct(const int *slots, const char *b
         g_substep_ghost_direct_synced = 1;
         return 1; /* handled via controlled stop; never throw across MPI P2P boundary */
     };
-    if(g_substep_host_dyn_inflight) {
-        try { exec.fence("hydro_substep_direct_gh_reuse"); }
-        catch(const std::exception &) {
-            return fail_direct_recv("hydro_substep_dev_cache_unpack_ghosts_direct: staging reuse fence failed");
-        }
-        g_substep_host_dyn_inflight = 0;
-    }
     struct transport_substep_ghost_wire_dyn *h_gh = (struct transport_substep_ghost_wire_dyn *)g_substep_host_dyn;
     struct transport_substep_ghost_wire_dyn *d_gh = (struct transport_substep_ghost_wire_dyn *)g_substep_dev_dyn;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n))
-#endif
-    for(int k = 0; k < n; k++) {
-        const int s = slots[k];
-        h_gh[k].slot = (s >= 0 && s < max_slots) ? s : -1;
-        if(h_gh[k].slot < 0) {continue;}
-        const char *p = buf + (size_t)k * TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE_BYTES;
-        transport_substep_direct_ghost_unpack_wire(p, h_gh[k].Rad_E_gamma_Pred, &h_gh[k].Rad_Kappa_IR,
-                                                   &h_gh[k].Radiation_Temperature, h_gh[k].Rad_Flux_Pred);
-    }
-    if(g_substep_host_dyn_pinned) {
-        try {
-            Kokkos::View<struct transport_substep_ghost_wire_dyn *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v(d_gh, (size_t)n);
-            Kokkos::View<const struct transport_substep_ghost_wire_dyn *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v(h_gh, (size_t)n);
-            Kokkos::deep_copy(exec, d_v, h_v);
-            g_substep_host_dyn_inflight = 1;
-        } catch(const std::exception &) {
-            return fail_direct_recv("hydro_substep_dev_cache_unpack_ghosts_direct: pinned H2D failed");
-        }
-    } else {
-        if(!gizmo_gpu_copy_to_device_staged(d_gh, h_gh, (size_t)n * sizeof(struct transport_substep_ghost_wire_dyn))) {
-            return fail_direct_recv("hydro_substep_dev_cache_unpack_ghosts_direct: staged H2D failed");
-        }
-        g_substep_host_dyn_inflight = 0;
-    }
-    try {
-        struct transport_substep_cell_compact *cells = g_substep_dev_cells;
-        const struct transport_substep_ghost_wire_dyn *gh = d_gh;
-        Kokkos::parallel_for("hydro_substep_scatter_ghost_wire", n, KOKKOS_LAMBDA(int q) {
-            const int s = gh[q].slot;
-            if(s < 0 || s >= max_slots) {return;}
-            struct transport_substep_cell_compact &dst = cells[s];
-            const struct transport_substep_ghost_wire_dyn &src = gh[q];
-            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-                dst.Rad_E_gamma_Pred[kf] = src.Rad_E_gamma_Pred[kf];
-                dst.Rad_Flux_Pred[kf]    = src.Rad_Flux_Pred[kf];
+    const int chunk_cap = g_substep_dev_dyn_cap;
+    for(int off = 0; off < n; off += chunk_cap) {
+        const int cnt = (n - off < chunk_cap) ? (n - off) : chunk_cap;
+        if(g_substep_host_dyn_inflight || off > 0) {
+            try { exec.fence("hydro_substep_direct_gh_reuse"); }
+            catch(const std::exception &) {
+                return fail_direct_recv("hydro_substep_dev_cache_unpack_ghosts_direct: staging reuse fence failed");
             }
-            dst.Rad_Kappa[RT_FREQ_BIN_INFRARED] = src.Rad_Kappa_IR;
-            dst.Radiation_Temperature           = src.Radiation_Temperature;
-        });
-    } catch(const std::exception &) {
-        return fail_direct_recv("hydro_substep_dev_cache_unpack_ghosts_direct: scatter kernel launch failed");
+            g_substep_host_dyn_inflight = 0;
+        }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, cnt))
+#endif
+        for(int k = 0; k < cnt; k++) {
+            const int s = slots[off + k];
+            h_gh[k].slot = (s >= 0 && s < max_slots) ? s : -1;
+            if(h_gh[k].slot < 0) {continue;}
+            const char *p = buf + (size_t)(off + k) * TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE_BYTES;
+            transport_substep_direct_ghost_unpack_wire(p, h_gh[k].Rad_E_gamma_Pred, &h_gh[k].Rad_Kappa_IR,
+                                                       &h_gh[k].Radiation_Temperature, h_gh[k].Rad_Flux_Pred);
+        }
+        if(g_substep_host_dyn_pinned) {
+            try {
+                Kokkos::View<struct transport_substep_ghost_wire_dyn *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v(d_gh, (size_t)cnt);
+                Kokkos::View<const struct transport_substep_ghost_wire_dyn *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v(h_gh, (size_t)cnt);
+                Kokkos::deep_copy(exec, d_v, h_v);
+                g_substep_host_dyn_inflight = 1;
+            } catch(const std::exception &) {
+                return fail_direct_recv("hydro_substep_dev_cache_unpack_ghosts_direct: pinned H2D failed");
+            }
+        } else {
+            if(!gizmo_gpu_copy_to_device_staged(d_gh, h_gh, (size_t)cnt * sizeof(struct transport_substep_ghost_wire_dyn))) {
+                return fail_direct_recv("hydro_substep_dev_cache_unpack_ghosts_direct: staged H2D failed");
+            }
+            g_substep_host_dyn_inflight = 0;
+        }
+        try {
+            struct transport_substep_cell_compact *cells = g_substep_dev_cells;
+            const struct transport_substep_ghost_wire_dyn *gh = d_gh;
+            Kokkos::parallel_for("hydro_substep_scatter_ghost_wire", cnt, KOKKOS_LAMBDA(int q) {
+                const int s = gh[q].slot;
+                if(s < 0 || s >= max_slots) {return;}
+                struct transport_substep_cell_compact &dst = cells[s];
+                const struct transport_substep_ghost_wire_dyn &src = gh[q];
+                for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                    dst.Rad_E_gamma_Pred[kf] = src.Rad_E_gamma_Pred[kf];
+                    dst.Rad_Flux_Pred[kf]    = src.Rad_Flux_Pred[kf];
+                }
+                dst.Rad_Kappa[RT_FREQ_BIN_INFRARED] = src.Rad_Kappa_IR;
+                dst.Radiation_Temperature           = src.Radiation_Temperature;
+            });
+        } catch(const std::exception &) {
+            return fail_direct_recv("hydro_substep_dev_cache_unpack_ghosts_direct: scatter kernel launch failed");
+        }
     }
     for(int k = 0; k < n; k++) {
         const int s = slots[k];

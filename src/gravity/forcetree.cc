@@ -729,6 +729,7 @@ let_build_attempt:
     /* Every further member of a multi-particle leaf takes the same father as its head. Must precede
      * the moment pass, which accumulates through Father[] one particle at a time. */
     if(gpu_leaf_chain_assign_fathers() != 0) {endrun(90000081);}
+    gizmo_exit_bad_stop_if_requested("treebuild:after_leaf_fathers");
     if(gpu_topology_finalize_sibling(Numnodestree) != 0) {endrun(90000066);}
     /* Cover the retained particles' true positions.  gpu_topology_finalize_father above is what
      * establishes the particle Father[] links this walks, and the pseudo-particle exchange further
@@ -746,6 +747,7 @@ let_build_attempt:
      * exporting an unlinked leaf would ship its first particle and silently omit the rest. */
     if(gpu_leaf_chain_materialize() != 0) {endrun(90000079);}
     if(gpu_topology_writeback_d_to_aos(Numnodestree) != 0) {endrun(90000070);}
+    gizmo_exit_bad_stop_if_requested("treebuild:after_leaf_materialize");
     /* Mode B: GPU moment refresh writes scalar hmax but not per-type bands;
      * re-seed those host-side now. MUST run AFTER gpu_topology_writeback_d_to_aos
      * because force_refresh_hmax_per_type_host's Step 3 propagation walks via

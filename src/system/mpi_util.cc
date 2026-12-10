@@ -19,6 +19,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/statvfs.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #endif
 #include "../declarations/allvars.h"
@@ -199,8 +200,9 @@ int MPI_Sendrecv_into_particle_storage(void *sendbuf0, size_t sendcount, MPI_Dat
  * flat P2P recursive doubling over MPI_COMM_WORLD sends ppn identical copies
  * of every byte across the inter-node fabric. Here:
  *   1. Each local rank copies its own slice into a persistent node-shared
- *      POSIX /dev/shm mapping (eagerly reserved with posix_fallocate + mmap,
- *      zero network traffic) and synchronizes via node barrier.
+ *      anonymous Linux memfd mapping (eagerly reserved with posix_fallocate +
+ *      mmap, zero network traffic and zero /dev/shm files left behind on kill)
+ *      and synchronizes via node barrier.
  *   2. Nodes execute log2(n_nodes) recursive-doubling hops, with each hop's
  *      contiguous [my_lo, my_hi) / [peer_lo, peer_hi) payload striped evenly
  *      across all ppn local ranks over per-local-rank inter-node comms so
@@ -213,13 +215,13 @@ int MPI_Sendrecv_into_particle_storage(void *sendbuf0, size_t sendcount, MPI_Dat
  *   - comm == MPI_COMM_WORLD
  *   - total_bytes in [4 MiB, 512 MiB]
  *   - uniform ppn > 1, power-of-2 n_nodes > 1, contiguous-by-node rank layout
- *   - collective preflight verifies node headroom, /dev/shm space, and cgroup
- *     v1/v2 ancestors BEFORE allocating, then reserves the full backing via
- *     POSIX open("/dev/shm/...") + posix_fallocate() + mmap() on every local
- *     rank (immediately unlinking the path after all local ranks map it) and
- *     verifies all-rank mapping success via MPI_Allreduce before replacing any
- *     existing mapping. Any reservation or mapping failure falls back cleanly
- *     to flat recursive doubling without entering MPI error paths or faulting.
+ *   - collective preflight verifies node headroom and cgroup v1/v2 ancestors
+ *     BEFORE allocating, then reserves anonymous backing via Linux
+ *     memfd_create() + posix_fallocate() + mmap() on the node leader, with
+ *     local peers mapping /proc/<leader_pid>/fd/<leader_fd> before the leader
+ *     closes the fd. All-rank mapping success is verified via MPI_Allreduce
+ *     before replacing any existing mapping. Any reservation or mapping failure
+ *     falls back cleanly to flat recursive doubling with zero leaked shm files.
  * ===================================================================== */
 static constexpr uint64_t GIZMO_HIER_SHM_MAX_BYTES = 512ULL * 1024ULL * 1024ULL;
 static int      g_hier_init_done  = 0;
@@ -601,42 +603,46 @@ static int hier_shm_ensure_cap(uint64_t need_bytes)
         }
     }
 
-    /* Reserve backing blocks eagerly via posix_fallocate() and mmap() on every local
-     * rank with a collectively checked failure path, so /dev/shm exhaustion, cgroup
-     * limits, or per-rank RLIMIT_AS failures fall back cleanly to flat recursive
-     * doubling without faulting or invoking MPI error handlers. If geometric growth
-     * (req > min_req) fails actual reservation/mapping, retry exact min_req once
-     * before recording g_hier_shm_failed_cap. */
+    /* Reserve anonymous backing blocks eagerly via Linux memfd_create() + posix_fallocate()
+     * + mmap() on the node leader, with local peers mapping /proc/<pid>/fd/<fd>. Because
+     * memfd backing is completely anonymous, an interrupted job or SIGKILL can never leave
+     * a stale file behind in /dev/shm. Any reservation, /proc open, or mmap failure falls
+     * back cleanly to flat recursive doubling across MPI_COMM_WORLD. If geometric growth
+     * (req > min_req) fails, retry exact min_req once before latching g_hier_shm_failed_cap. */
+#if defined(SYS_memfd_create)
     for(int attempt = 0; attempt < 2; attempt++)
     {
         const uint64_t try_req = (attempt == 0) ? req : min_req;
         if(attempt == 1 && !(min_req < req)) {break;}
 
         g_hier_shm_gen++;
-        char shm_path[128] = {0};
         void *new_base = MAP_FAILED;
         int lead_ok = 0;
+        int lead_fd = -1;
+        long long lead_info[2] = {-1LL, -1LL}; /* {pid, fd} */
         if(g_hier_local_rank == 0)
         {
-            /* Verify soft RLIMIT_FSIZE before posix_fallocate so extending the backing file
-             * cannot trigger SIGXFSZ and terminate the node leader before broadcasting lead_ok. */
+            /* Verify soft RLIMIT_FSIZE before posix_fallocate so extending the anonymous
+             * memfd cannot trigger SIGXFSZ and terminate the leader before broadcasting. */
             struct rlimit fsz_lim;
             const int fsz_ok = (getrlimit(RLIMIT_FSIZE, &fsz_lim) == 0
                                 && (fsz_lim.rlim_cur == RLIM_INFINITY || (uint64_t) fsz_lim.rlim_cur >= try_req)) ? 1 : 0;
             if(fsz_ok)
             {
-                snprintf(shm_path, sizeof(shm_path), "/dev/shm/gizmo_agv_%ld_%d_%llu",
-                         (long) getpid(), g_hier_node_id, (unsigned long long) g_hier_shm_gen);
-                int fd = open(shm_path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
-                if(fd >= 0)
+                lead_fd = (int) syscall(SYS_memfd_create, "gizmo_agv", 1U /* MFD_CLOEXEC */);
+                if(lead_fd >= 0)
                 {
-                    if(posix_fallocate(fd, 0, (off_t) try_req) == 0)
+                    if(posix_fallocate(lead_fd, 0, (off_t) try_req) == 0)
                     {
-                        new_base = mmap(NULL, (size_t) try_req, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-                        if(new_base != MAP_FAILED) {lead_ok = 1;}
+                        new_base = mmap(NULL, (size_t) try_req, PROT_READ | PROT_WRITE, MAP_SHARED, lead_fd, 0);
+                        if(new_base != MAP_FAILED)
+                        {
+                            lead_ok = 1;
+                            lead_info[0] = (long long) getpid();
+                            lead_info[1] = (long long) lead_fd;
+                        }
                     }
-                    close(fd);
-                    if(!lead_ok) {unlink(shm_path);}
+                    if(!lead_ok) {close(lead_fd); lead_fd = -1;}
                 }
             }
         }
@@ -646,23 +652,25 @@ static int hier_shm_ensure_cap(uint64_t need_bytes)
             gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: node MPI_Bcast(lead_ok) failed");
         if(lead_ok)
         {
-            rc = MPI_Bcast(shm_path, (int) sizeof(shm_path), MPI_CHAR, 0, g_hier_node_comm);
+            rc = MPI_Bcast(lead_info, 2, MPI_LONG_LONG, 0, g_hier_node_comm);
             if(rc != MPI_SUCCESS)
-                gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: node MPI_Bcast(shm_path) failed");
+                gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: node MPI_Bcast(lead_info) failed");
             if(g_hier_local_rank > 0)
             {
-                int fd = open(shm_path, O_RDWR | O_CLOEXEC);
-                if(fd >= 0)
+                char proc_path[128];
+                snprintf(proc_path, sizeof(proc_path), "/proc/%lld/fd/%lld", lead_info[0], lead_info[1]);
+                int peer_fd = open(proc_path, O_RDWR | O_CLOEXEC);
+                if(peer_fd >= 0)
                 {
-                    new_base = mmap(NULL, (size_t) try_req, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-                    close(fd);
+                    new_base = mmap(NULL, (size_t) try_req, PROT_READ | PROT_WRITE, MAP_SHARED, peer_fd, 0);
+                    close(peer_fd);
                 }
             }
             rc = MPI_Barrier(g_hier_node_comm);
             if(rc != MPI_SUCCESS)
                 gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: node MPI_Barrier(mmap) failed");
-            /* Immediately unlink so no file can linger in /dev/shm even on SIGKILL. */
-            if(g_hier_local_rank == 0) {unlink(shm_path);}
+            /* All local peers have finished mapping; close leader fd (mapping keeps backing alive). */
+            if(g_hier_local_rank == 0 && lead_fd >= 0) {close(lead_fd); lead_fd = -1;}
         }
 
         const int local_ok = (lead_ok && new_base != MAP_FAILED && new_base != NULL) ? 1 : 0;
@@ -682,6 +690,7 @@ static int hier_shm_ensure_cap(uint64_t need_bytes)
         if(new_base != MAP_FAILED && new_base != NULL)
             munmap(new_base, (size_t) try_req);
     }
+#endif
 
     g_hier_shm_failed_cap = min_req;
     g_hier_shm_failed_cooldown = 0;

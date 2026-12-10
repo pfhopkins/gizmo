@@ -4294,7 +4294,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
      * running the cluster/orphan Allgatherv collectives. */
     int total_clusters = 0, total_orphans = 0, any_rank_wants_suns = 0;
     {
-        int clus_fail_local = g_let_cover_oom ? 1 : 0, orph_fail_local = 0;
+        int clus_fail_local = 0, orph_fail_local = 0;
         if(g_cluster_off_cap < NTask + 1) {
             int *nof = (int *) realloc(g_cluster_off, (size_t)(NTask + 1) * sizeof(int));
             if(!nof) { printf("let cluster exchange: g_cluster_off realloc failed (NTask=%d, rank=%d). Stopping.\n",
