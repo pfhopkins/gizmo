@@ -743,26 +743,26 @@ int gizmo_node_cgroup_headroom_admits(long long bytes_this_rank)
 
 static int hier_shm_check_backing_cap(uint64_t req_bytes)
 {
-    /* Charge the full replacement mapping size before unmapping the old buffer so concurrent
-     * old+new mappings fit safely within node physical RAM and job cgroup limits. memfd_create
-     * allocates from the kernel's internal shmem filesystem (not /dev/shm), and posix_fallocate
-     * enforces actual backing-store reservation collectively during growth. */
-    if(!gizmo_node_headroom_admits((g_hier_local_rank == 0) ? (long long) req_bytes : 0LL))
+    /* Charge the full replacement mapping size to the node leader plus a conservative
+     * per-rank page-table allowance (4 KB PTEs = req_bytes/512, doubled to req_bytes/256 + 4 MB
+     * for PMD/PUD/kernel metadata) on every rank that faults in the mapping during Stage 3.
+     * Leader checks req_bytes + ppn*pt_bytes in its cgroup (covering shared job cgroups),
+     * while every non-leader checks its own pt_bytes allowance (covering per-rank cgroups). */
+    const uint64_t pt_bytes = ((req_bytes + 255ULL) / 256ULL) + 4ULL * 1024ULL * 1024ULL;
+    const uint64_t node_rank_charge = (g_hier_local_rank == 0) ? (req_bytes + pt_bytes) : pt_bytes;
+    if(!gizmo_node_headroom_admits((long long) node_rank_charge))
         return 0;
 
     int local_ok = 0;
 #if defined(__linux__)
-    if(g_hier_local_rank == 0)
     {
         const uint64_t cgroup_margin = 2ULL * 1024ULL * 1024ULL * 1024ULL;
-        local_ok = hier_shm_check_cgroup_headroom(req_bytes, cgroup_margin) ? 1 : 0;
-    }
-    else
-    {
-        local_ok = 1;
+        const uint64_t ppn = (g_hier_ppn > 0) ? (uint64_t) g_hier_ppn : 1ULL;
+        const uint64_t cgroup_charge = (g_hier_local_rank == 0) ? (req_bytes + ppn * pt_bytes) : pt_bytes;
+        local_ok = hier_shm_check_cgroup_headroom(cgroup_charge, cgroup_margin) ? 1 : 0;
     }
 #else
-    (void) req_bytes;
+    (void) node_rank_charge;
     local_ok = 0;
 #endif
     int all_ok = 0;

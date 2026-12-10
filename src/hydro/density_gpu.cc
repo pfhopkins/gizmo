@@ -633,7 +633,31 @@ static void hydro_substep_drop_idle_pool_checked(const char *tag)
 extern "C" int hydro_substep_dev_pool_trim_if_idle(void)
 {
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
-    if(g_substep_dev_cells_active != 0 || g_substep_dev_pool_acquiring != 0) {return 0;}
+    if(g_substep_dev_pool_acquiring != 0) {return 0;}
+    if(g_substep_dev_cells_active != 0) {
+#ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
+        /* Once the first-pass kernel has finished (g_substep_first_geom_active == 0),
+         * g_substep_dev_geom_cells is idle even while g_substep_dev_cells stays live
+         * for wakeup/substeps 1..N; reclaim it independently under HBM pressure. */
+        if(g_substep_dev_geom_cells != nullptr && g_substep_first_geom_active == 0) {
+            try {
+                Kokkos::fence("hydro_substep_trim_idle_geom");
+            } catch(const std::exception &e) {
+                char fmsg[256];
+                snprintf(fmsg, sizeof(fmsg), "hydro_substep_trim_idle_geom: device fence failed: %s", e.what());
+                gizmo_fatal_hard_exit_reviewed(90009004, fmsg, __FILE__, __LINE__, __FUNCTION__);
+            } catch(...) {
+                gizmo_fatal_hard_exit_reviewed(90009004, "hydro_substep_trim_idle_geom: device fence failed",
+                                               __FILE__, __LINE__, __FUNCTION__);
+            }
+            gizmo_gpu_free_device_unfenced(g_substep_dev_geom_cells);
+            g_substep_dev_geom_cells = nullptr;
+            g_substep_dev_geom_cap = 0;
+            return 1;
+        }
+#endif
+        return 0;
+    }
     bool have_pool = (g_substep_dev_cells != nullptr);
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
     have_pool = have_pool || (g_substep_dev_geom_cells != nullptr);

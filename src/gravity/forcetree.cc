@@ -722,33 +722,33 @@ let_build_attempt:
      *      pulled into SoA by gpu_nextnode_backup_suns inside
      *      force_treebuild_single. */
     /* The GPU tree-finalize steps below are rank-local; on failure they set
-     * a soft bad-stop. Leaf-chain father/materialize failures drain early at the
-     * treebuild:after_leaf_fathers and treebuild:after_leaf_materialize polls
-     * below; other finalize failures fall through the matched, topology-driven
-     * pseudo/LET collectives and drain at gravtree:after_treebuild before the
-     * GPU gravity walk reads any moments. */
-    if(gpu_topology_finalize_father(Numnodestree)  != 0) {endrun(90000065);}
+     * a soft bad-stop. Once a local stop is pending, skip all subsequent
+     * dependent finalize calls so invalid state cannot flow into downstream
+     * kernels (e.g. leaf_chain_materialize reading unthreaded Nextnode[]),
+     * while every rank still reaches the collective treebuild:after_leaf_fathers
+     * and treebuild:after_leaf_materialize polls below. */
+    if(!gizmo_controlled_stop_local_reason() && gpu_topology_finalize_father(Numnodestree) != 0) {endrun(90000065);}
     /* Every further member of a multi-particle leaf takes the same father as its head. Must precede
      * the moment pass, which accumulates through Father[] one particle at a time. */
-    if(gpu_leaf_chain_assign_fathers() != 0) {endrun(90000081);}
+    if(!gizmo_controlled_stop_local_reason() && gpu_leaf_chain_assign_fathers() != 0) {endrun(90000081);}
     gizmo_exit_bad_stop_if_requested("treebuild:after_leaf_fathers");
-    if(gpu_topology_finalize_sibling(Numnodestree) != 0) {endrun(90000066);}
+    if(!gizmo_controlled_stop_local_reason() && gpu_topology_finalize_sibling(Numnodestree) != 0) {endrun(90000066);}
     /* Cover the retained particles' true positions.  gpu_topology_finalize_father above is what
      * establishes the particle Father[] links this walks, and the pseudo-particle exchange further
      * down is what carries a grown top-leaf length to the other ranks, so it belongs between them. */
-    if(gpu_topology_grow_retained_paths() != 0) {endrun(90000090);}
+    if(!gizmo_controlled_stop_local_reason() && gpu_topology_grow_retained_paths() != 0) {endrun(90000090);}
     /* GPU kernel resets the ephemeral fields for all
      * nodes.  On the CPU path FUNR does this work inline; on the GPU path
      * FUNR is retired so the kernel takes its place.  Replaces a
      * host loop over Numnodestree -- the worst sparse-active scaling. */
-    if(gpu_node_reset_ephemeral(Numnodestree) != 0) {endrun(90000067);}
-    if(gpu_moment_refresh(-1) != 0) {endrun(90000068);}
-    if(gpu_nextnode_thread() != 0) {endrun(90000069);}
+    if(!gizmo_controlled_stop_local_reason() && gpu_node_reset_ephemeral(Numnodestree) != 0) {endrun(90000067);}
+    if(!gizmo_controlled_stop_local_reason() && gpu_moment_refresh(-1) != 0) {endrun(90000068);}
+    if(!gizmo_controlled_stop_local_reason() && gpu_nextnode_thread() != 0) {endrun(90000069);}
     /* Link each multi-particle leaf's members now that its successor is known. ⛔ Must run BEFORE the
      * writeback and the tree export below: the export enumerates a leaf by following these links, so
      * exporting an unlinked leaf would ship its first particle and silently omit the rest. */
-    if(gpu_leaf_chain_materialize() != 0) {endrun(90000079);}
-    if(gpu_topology_writeback_d_to_aos(Numnodestree) != 0) {endrun(90000070);}
+    if(!gizmo_controlled_stop_local_reason() && gpu_leaf_chain_materialize() != 0) {endrun(90000079);}
+    if(!gizmo_controlled_stop_local_reason() && gpu_topology_writeback_d_to_aos(Numnodestree) != 0) {endrun(90000070);}
     gizmo_exit_bad_stop_if_requested("treebuild:after_leaf_materialize");
     /* Mode B: GPU moment refresh writes scalar hmax but not per-type bands;
      * re-seed those host-side now. MUST run AFTER gpu_topology_writeback_d_to_aos
