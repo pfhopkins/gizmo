@@ -7,15 +7,6 @@
 #include "single_star_record.h"
 
 /* compact per-star record of IMF-sampled single stars; see single_star_record.h */
-#ifdef GALSF_RESOLVEDISM
-/* no stellar feedback or radiation is driven by single stars yet: the stellar-population models would treat them as populations */
-#if defined(GALSF_FB_MECHANICAL) || defined(GALSF_FB_THERMAL) || defined(GALSF_FB_FIRE_STELLAREVOLUTION) || defined(GALSF_FB_FIRE_RT_LOCALRP) || defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_FB_FIRE_RT_LONGRANGE) || defined(RADTRANSFER) || defined(RT_USE_GRAVTREE)
-#error "GALSF_RESOLVEDISM: single stars do not yet drive feedback or radiation; the stellar-population models would give them population rates"
-#endif
-#if defined(GALSF_SFR_IMF_SAMPLING) || defined(GALSF_SFR_IMF_VARIATION) || defined(SINGLE_STAR_SINK_DYNAMICS) || defined(SINGLE_STAR_SINK_FORMATION) || defined(GALSF_MERGER_STARCLUSTER_PARTICLES)
-#error "GALSF_RESOLVEDISM: another stellar-mass model is switched on (GALSF_SFR_IMF_SAMPLING, GALSF_SFR_IMF_VARIATION, STARFORGE sinks or GALSF_MERGER_STARCLUSTER_PARTICLES)"
-#endif
-#endif
 #ifdef GALSF_RESOLVEDISM_RECORDS
 
 struct single_star_records SingleStars;
@@ -31,40 +22,59 @@ static size_t ssr_slot_bytes(void)
     return b;
 }
 
-/* the slots live in Kokkos shared space, where device kernels can read them as they read the particles */
-static void *ssr_grow(void *p, size_t elem, int n_old, int n_new)
+/* a larger copy of one array; NULL if there is no memory for it (the old array stays) */
+static void *ssr_enlarged(const void *p, size_t elem, int n_old, int n_new)
 {
-    void *q = gizmo_gpu_alloc_shared((size_t)n_new * elem, "single_star_records");
-    if(!q) {printf("GALSF_RESOLVEDISM_RECORDS: rank %d cannot grow the star records to %d slots\n", ThisTask, n_new); fflush(stdout); endrun(7821);}
+    void *q = gizmo_gpu_alloc_shared((size_t)n_new * elem, "single_star_records"); /* Kokkos shared space: device kernels read it as they read the particles */
+    if(!q) {return NULL;}
     if(p && n_old > 0) {memcpy(q, p, (size_t)n_old * elem);}
     memset((char *)q + (size_t)n_old * elem, 0, (size_t)(n_new - n_old) * elem);
-    gizmo_gpu_free_shared(p);
     return q;
 }
 
-void single_star_record_resize(int capacity)
+static void ssr_free_arrays(struct single_star_records *t, int *slots)
 {
-    int n_old = SingleStars.capacity;
-    if(capacity <= n_old) {return;}
-#define SSR_GROW(type, name, comment) SingleStars.name = (type *) ssr_grow(SingleStars.name, sizeof(type), n_old, capacity);
-    GALSF_RESOLVEDISM_RECORD_FIELDS(SSR_GROW)
-#undef SSR_GROW
-    SingleStars.used = (uint8_t *) ssr_grow(SingleStars.used, sizeof(uint8_t), n_old, capacity);
-    single_star_free_slots = (int *) ssr_grow(single_star_free_slots, sizeof(int), n_old, capacity);
-    for(int s = capacity - 1; s >= n_old; s--) {if(!SingleStars.used[s]) {single_star_free_slots[single_star_n_free++] = s;}}
-    SingleStars.capacity = capacity;
-    gizmo_mem_account_add(GIZMO_MEM_SINGLE_STARS, (long long)(capacity - n_old) * (long long)ssr_slot_bytes());
-}
-
-void single_star_record_reset(int capacity)
-{
-#define SSR_FREE(type, name, comment) gizmo_gpu_free_shared(SingleStars.name);
+#define SSR_FREE(type, name, comment) gizmo_gpu_free_shared(t->name);
     GALSF_RESOLVEDISM_RECORD_FIELDS(SSR_FREE)
 #undef SSR_FREE
-    gizmo_gpu_free_shared(SingleStars.used); gizmo_gpu_free_shared(single_star_free_slots);
+    gizmo_gpu_free_shared(t->used); gizmo_gpu_free_shared(slots);
+}
+
+/* all arrays or none: without the memory the old slots stay as they are and a controlled stop is requested (endrun returns on the host;
+   the caller goes on through the collectives of its phase, the stop follows at the next poll of all ranks) */
+int single_star_record_resize(int capacity)
+{
+    const int n_old = SingleStars.capacity;
+    if(capacity <= n_old) {return 1;}
+    struct single_star_records t = SingleStars; int ok = 1;
+#define SSR_GROW(type, name, comment) t.name = (type *) ssr_enlarged(SingleStars.name, sizeof(type), n_old, capacity); if(!t.name) {ok = 0;}
+    GALSF_RESOLVEDISM_RECORD_FIELDS(SSR_GROW)
+#undef SSR_GROW
+    t.used = (uint8_t *) ssr_enlarged(SingleStars.used, sizeof(uint8_t), n_old, capacity);
+    int *slots = (int *) ssr_enlarged(single_star_free_slots, sizeof(int), n_old, capacity);
+    if(!ok || !t.used || !slots) {
+        ssr_free_arrays(&t, slots);
+        printf("GALSF_RESOLVEDISM: rank %d has no memory for %d star records\n", ThisTask, capacity); fflush(stdout);
+        endrun(7821); return 0;
+    }
+    ssr_free_arrays(&SingleStars, single_star_free_slots);
+    SingleStars = t; SingleStars.capacity = capacity; single_star_free_slots = slots;
+    for(int s = capacity - 1; s >= n_old; s--) {single_star_free_slots[single_star_n_free++] = s;}
+    gizmo_mem_account_add(GIZMO_MEM_SINGLE_STARS, (long long)(capacity - n_old) * (long long)ssr_slot_bytes());
+    return 1;
+}
+
+void single_star_records_free_all(void)
+{
+    ssr_free_arrays(&SingleStars, single_star_free_slots);
     gizmo_mem_account_add(GIZMO_MEM_SINGLE_STARS, -(long long)SingleStars.capacity * (long long)ssr_slot_bytes());
     memset(&SingleStars, 0, sizeof(SingleStars)); single_star_free_slots = NULL; single_star_n_free = 0;
-    single_star_record_resize(capacity);
+}
+
+int single_star_record_reset(int capacity)
+{
+    single_star_records_free_all();
+    return single_star_record_resize(capacity);
 }
 
 void single_star_record_rebuild_free_list(void)
@@ -75,7 +85,7 @@ void single_star_record_rebuild_free_list(void)
 
 int single_star_record_new(const struct single_star_record *r)
 {
-    if(single_star_n_free == 0) {single_star_record_resize((SingleStars.capacity > 0) ? 2 * SingleStars.capacity : 64);}
+    if(single_star_n_free == 0 && !single_star_record_resize((SingleStars.capacity > 0) ? 2 * SingleStars.capacity : 64)) {return 0;}
     int s = single_star_free_slots[--single_star_n_free];
     SingleStars.used[s] = 1; SingleStars.n_used++;
 #define SSR_SET(type, name, comment) SingleStars.name[s] = r->name;

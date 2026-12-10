@@ -503,7 +503,7 @@ enum {
   GIZMO_MEM_TREE_NODES,         /* local + foreign tree-node arrays (UVM) */
   GIZMO_MEM_STL_TIMEBIN,        /* ActiveParticleList / Next- / PrevInTimeBin (host STL) */
 #if defined(GALSF_RESOLVEDISM_RECORDS) || defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
-  GIZMO_MEM_SINGLE_STARS,       /* single-star records, gas-collection sums, stellar-evolution tables (galaxy_sf/) */
+  GIZMO_MEM_SINGLE_STARS,       /* single-star records, stellar-evolution tables (galaxy_sf/) */
 #endif
   GIZMO_MEM_PINNED_HOST,        /* persistent page-locked host buffers (the staged host-to-device copy, Mode D's transfer staging) */
   GIZMO_MEM_NFAMILY
@@ -1514,6 +1514,9 @@ void        gizmo_exit_bad_stop_if_requested(const char *poll_site);  /* collect
 void stellar_evolution_tables_init(void);  /* start-up check of the installed tables (rank 0) */
 void stellar_evolution_tables_load(void);  /* collective: read on rank 0, shared per node, device copy */
 void stellar_evolution_tables_free(void);  /* collective: device copies and the node-shared window; idempotent */
+#endif
+#ifdef GALSF_RESOLVEDISM_RECORDS
+void single_star_records_free_all(void);  /* galaxy_sf/single_star_record.cc */
 #endif
 int         gizmo_controlled_stop_code(void);
 const char *gizmo_controlled_stop_local_reason(void);

@@ -38,15 +38,16 @@ struct single_star_records {
 };
 extern struct single_star_records SingleStars;
 
-int  single_star_record_new(const struct single_star_record *r); /* returns slot + 1 */
+int  single_star_record_new(const struct single_star_record *r); /* returns slot + 1; 0 without memory for it (a controlled stop is requested) */
 void single_star_record_free(int star_idx);
 void single_star_record_get(int star_idx, struct single_star_record *r);
-void single_star_record_resize(int capacity);
-void single_star_record_reset(int capacity);   /* restart read: empty arrays of this capacity, then read them */
+int  single_star_record_resize(int capacity);  /* 1, or 0 without the memory: the old slots stay and a controlled stop is requested */
+int  single_star_record_reset(int capacity);   /* restart read: empty arrays of this capacity, then read them; returns as resize */
+void single_star_records_free_all(void);       /* before Kokkos is finalised */
 void single_star_record_rebuild_free_list(void); /* restart read: after the arrays are read */
 static inline int single_star_slot(int star_idx) {return star_idx - 1;}
 
-/* records travelling with their stars through a raw particle exchange (SUBFIND redistribution; domain_exchange has its own copy of this):
+/* records travelling with their stars through a raw particle exchange (domain_exchange, SUBFIND redistribution):
    detach each outgoing star's record in send order, swap them with the same partner as the particles, attach to the received stars in order */
 struct single_star_xfer {std::vector<std::vector<struct single_star_record> > send, recv;};
 void single_star_xfer_init(struct single_star_xfer &x, int ntask);

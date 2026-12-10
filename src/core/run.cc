@@ -98,6 +98,9 @@ int gizmo_poll_controlled_stop(void) { gizmo_collect_controlled_stop(); return g
 [[noreturn]] void gizmo_clean_exit(int status)
 {
     mg_free_kept_amg_hierarchy(0);
+#ifdef GALSF_RESOLVEDISM_RECORDS
+    single_star_records_free_all(); /* Kokkos shared space: before Kokkos is finalised */
+#endif
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
     stellar_evolution_tables_free(); /* device copies and the node-shared window, before Kokkos and MPI end */
 #endif
