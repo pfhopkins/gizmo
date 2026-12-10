@@ -427,9 +427,8 @@ static int  g_kick_top_shadow_base = -1;
 static unsigned int g_kick_top_valid_gen = 0;
 static unsigned int g_kick_top_flag_gen = 0;
 
-static int kick_top_shadow_prepare(void)
+static int kick_top_shadow_prepare_for_gen(long gen)
 {
-    const long gen = force_treebuild_generation();
     const int base = All.TreeNodeIndexBase;
     if(g_kick_top_shadow_gen == gen && g_kick_top_shadow_n == NTopnodes && g_kick_top_shadow_base == base) {return 1;}
     const size_t need = (size_t)(NTopnodes > 0 ? NTopnodes : 0);
@@ -462,10 +461,18 @@ static int kick_top_shadow_prepare(void)
     return 1;
 }
 
+static int kick_top_shadow_prepare(void)
+{
+    return kick_top_shadow_prepare_for_gen(force_treebuild_generation());
+}
+
 }  /* temporarily close anonymous namespace for external treebuild hook */
 void force_kick_top_shadow_on_treebuild(void)
 {
-    if(!kick_top_shadow_prepare()) {return;}
+    /* Called immediately BEFORE treebuild's collective pre-publish stop poll and
+     * g_force_treebuild_generation++ so any host OOM here drains before publishing
+     * the new generation or topology validity. */
+    if(!kick_top_shadow_prepare_for_gen(force_treebuild_generation() + 1L)) {return;}
     /* Populate the top-tree topology shadow in parallel while Nodes[] are hot in host DRAM at
      * treebuild time so the first force_finish_kick_nodes() does not pay cold per-node fetches. */
     const int ntop = g_kick_top_shadow_n;

@@ -191,11 +191,6 @@ struct SubstepDirectDirtySet {
     std::vector<int> slots;
     std::vector<uint32_t> buckets; /* occupied bucket index in ht for each inserted slot */
     std::vector<int> ht; /* power-of-2 table, -1 = empty */
-    static inline uint32_t hash_slot(int s) {
-        uint32_t h = (uint32_t)s;
-        h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16;
-        return h;
-    }
     void clear() {
         for(uint32_t b : buckets) {ht[b] = -1;}
         slots.clear();
@@ -226,7 +221,7 @@ struct SubstepDirectDirtySet {
             const uint32_t mask = (uint32_t)(new_cap - 1);
             for(size_t i = 0; i < slots.size(); i++) {
                 const int s = slots[i];
-                uint32_t idx = hash_slot(s) & mask;
+                uint32_t idx = gizmo_hash_slot_u32(s) & mask;
                 while(new_ht[idx] != -1) {idx = (idx + 1u) & mask;}
                 new_ht[idx] = s;
                 buckets[i] = idx;
@@ -236,7 +231,7 @@ struct SubstepDirectDirtySet {
     }
     void insert_unchecked(int s) {
         const uint32_t mask = (uint32_t)(ht.size() - 1);
-        uint32_t idx = hash_slot(s) & mask;
+        uint32_t idx = gizmo_hash_slot_u32(s) & mask;
         while(ht[idx] != -1) {
             if(ht[idx] == s) {return;}
             idx = (idx + 1u) & mask;

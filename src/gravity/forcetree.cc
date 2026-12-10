@@ -899,11 +899,14 @@ let_build_attempt:
                 endrun(90000102);
             }
         }
-        /* Drain any late finalization or tree-integrity stop collectively BEFORE publishing
-         * tree generation, reach map, or topology validity to callers (gravity, SUBFIND, etc.). */
+        /* Prepare host top-tree kick shadow for the upcoming generation BEFORE the
+         * collective pre-publish stop poll so any host OOM drains cleanly before
+         * publishing generation, reach map, or topology validity to callers. */
+        if(pseudo_ok && !gizmo_controlled_stop_local_reason()) {
+            force_kick_top_shadow_on_treebuild();
+        }
         gizmo_exit_bad_stop_if_requested("treebuild:before_publish");
         g_force_treebuild_generation++;   /* topology + Father[] + node structure changed: before the map build, which reads the top-leaf map cached per generation */
-        force_kick_top_shadow_on_treebuild();   /* pre-size host top-tree kick shadow outside tiny-N kick paths */
         source_reach_map_build(!not_whole_tree_any && pseudo_ok);   /* closes the prior tree's gate account and arms the deferred post-density build */
         if(building_gravity_tree && !not_whole_tree_any && foreign_needed > remembered_foreign_slots)
         {
