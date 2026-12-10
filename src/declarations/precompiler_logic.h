@@ -1221,9 +1221,8 @@
 
 /* the thermodynamics follows gas into the optically thick regime (cooling not restricted to optically thin gas, the infrared
    radiation that traps it, or a barotropic equation of state), so a collapsing core stalls at the opacity limit: sink formation
-   and sink capture both ask this one question (after every block above that can switch on one of its inputs); both read it only
-   with SINGLE_STAR_SINK_DYNAMICS, so it is defined only there */
-#if defined(SINGLE_STAR_SINK_DYNAMICS) && ((defined(COOLING) && !defined(COOL_LOWTEMP_THIN_ONLY)) || defined(RT_INFRARED) || defined(EOS_GMC_BAROTROPIC))
+   and sink capture both ask this one question (after every block above that can switch on one of its inputs) */
+#if (defined(COOLING) && !defined(COOL_LOWTEMP_THIN_ONLY)) || defined(RT_INFRARED) || defined(EOS_GMC_BAROTROPIC)
 #define SINK_OPACITY_LIMIT_THERMODYNAMICS
 #endif
 
@@ -1860,9 +1859,7 @@
 
 /* offset of ISM dustchem species within Metallicity array */
 #define AGE_TRACER_OFFSET (1+NUM_LIVE_SPECIES_FOR_COOLTABLES+NUM_RPROCESS_SPECIES) /* first enrichment-age-tracer slot in Metallicity[]; other tracers and scalars follow */
-#ifdef STARFORGE_FEEDBACK_TRACERS
 #define STARFORGE_FEEDBACK_TRACER_OFFSET (1+NUM_LIVE_SPECIES_FOR_COOLTABLES+NUM_RPROCESS_SPECIES+NUM_AGE_TRACERS) /* first feedback-tracer slot in Metallicity[]; dust-chemistry and nuclear scalars follow the tracers */
-#endif
 #define ISMDUSTCHEM_SPECIES_OFFSET_IN_METALLICITY (1+NUM_LIVE_SPECIES_FOR_COOLTABLES+NUM_RPROCESS_SPECIES+NUM_AGE_TRACERS+NUM_STARFORGE_FEEDBACK_TRACERS)
 
 /* Sub-block offsets within Metallicity[] / yields[] / Z_injected[] for the dustchem layout.

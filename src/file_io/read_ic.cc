@@ -46,43 +46,45 @@ static void npart_in_file_from_binary_header(void) {for(int t = 0; t < 6; t++) {
  * by Phil Hopkins (phopkins@caltech.edu) for GIZMO.
  */
 
-#ifdef INPUT_READ_STELLA_STARS
-/* fresh start (RestartFlag 0) with the single stars of the initial conditions. An absent dataset of the stars (formation time,
-   drawn mass, birth metallicity) arrives as NaN, told apart from a value of zero: the stars missing one are counted here and the
-   run stops. The fill is per file, so in multi-file ICs a star in a file without the dataset is caught. Binary IC formats (1, 2)
-   have no block labels, so an absent block cannot be told this way. ICs without SingleStarDrawnMass have no single stars. */
-static long long stella_ic_no_drawn_mass; /* Type 4 particles read without a drawn mass */
-static void stella_ic_stars_check(void)
+#ifdef GALSF_RESOLVEDISM
+/* the single stars (Type 4 with a record) as read: from initial conditions (RestartFlag 0, INPUT_READ_STELLA_STARS) or a snapshot
+   (RestartFlag 2). An absent dataset that a star needs arrives as NaN, told apart from a value of zero; the fill is per file, so in
+   a multi-file set a star in a file without the dataset is caught. Type 4 without a positive SingleStarDrawnMass is no single star. */
+static long long stella_no_drawn_mass; /* Type 4 particles of the initial conditions read without a drawn mass */
+static void stella_stars_check(void)
 {
-    if(All.ICFormat != 3) {if(ThisTask == 0) {printf("INPUT_READ_STELLA_STARS needs HDF5 initial conditions (ICFormat 3)\n"); fflush(stdout);} endrun(91610); return;}
-    long long n[8] = {stella_ic_no_drawn_mass, 0, 0, 0, 0, 0, 0, 0}; /* + no age, age after TimeBegin, no birth Z, birth Z <= 0, stars, formation scale factor <= 0, mass <= 0 */
+    enum {NO_DRAWN, BAD_AGE, LATE_AGE, BAD_Z, LOW_Z, STARS, LOW_A, BAD_MASS, BAD_DRAWN, NCOUNT};
+    long long n[NCOUNT] = {0}; n[NO_DRAWN] = stella_no_drawn_mass;
     for(int i = 0; i < NumPart; i++) {
         if(P[i].Type != 4 || P[i].StarIdx <= 0) {continue;}
-        double Zb = SingleStars.Z_birth[single_star_slot(P[i].StarIdx)];
-        n[5]++;
-        if(isnan(P[i].StellarAge)) {n[1]++;} else if((float)P[i].StellarAge > (float)All.TimeBegin) {n[2]++;} /* as floats: the file may hold single precision */
-        if(All.ComovingIntegrationOn && !isnan(P[i].StellarAge) && P[i].StellarAge <= 0) {n[6]++;} /* a formation scale factor; physical time 0 is legal */
-        if(isnan(Zb)) {n[3]++;} else if(Zb <= 0) {n[4]++;}
-        if(!(P[i].Mass > 0)) {n[7]++;} /* a massless star would be taken for one still collecting its gas */
+        const double Zb = SingleStars.Z_birth[single_star_slot(P[i].StarIdx)];
+        n[STARS]++;
+        if(!isfinite(P[i].StellarAge)) {n[BAD_AGE]++;} else if((float)P[i].StellarAge > (float)All.TimeBegin) {n[LATE_AGE]++;} /* as floats: the file may hold single precision */
+        else if(All.ComovingIntegrationOn && P[i].StellarAge <= 0) {n[LOW_A]++;} /* a formation scale factor; physical time 0 is legal */
+        if(!isfinite(Zb)) {n[BAD_Z]++;} else if(Zb < 0 || (Zb == 0 && RestartFlag == 0)) {n[LOW_Z]++;} /* a snapshot may hold a star born in metal-free gas */
+        if(!isfinite(P[i].Mass) || P[i].Mass <= 0) {n[BAD_MASS]++;} /* a massless star would be taken for one still collecting its gas */
+        if(!isfinite(SingleStars.M_drawn[single_star_slot(P[i].StarIdx)])) {n[BAD_DRAWN]++;}
     }
-    MPI_Allreduce(MPI_IN_PLACE, n, 8, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, n, NCOUNT, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
     if(ThisTask == 0) {
-        printf("INPUT_READ_STELLA_STARS: %lld single stars in the initial conditions keep their formation time and record\n", n[5]);
-        if(n[0]) {printf("INPUT_READ_STELLA_STARS: the ICs have no SingleStarDrawnMass for %lld Type 4 particles: they are not single stars\n", n[0]);}
-        if(n[1]) {printf("INPUT_READ_STELLA_STARS: %lld single stars (positive drawn mass) have no StellarFormationTime dataset\n", n[1]);}
-        if(n[2]) {printf("INPUT_READ_STELLA_STARS: %lld single stars have a StellarFormationTime after TimeBegin (negative age)\n", n[2]);}
-        if(n[3]) {printf("INPUT_READ_STELLA_STARS: %lld single stars have no SingleStarBirthMetallicity dataset\n", n[3]);}
-        if(n[4]) {printf("INPUT_READ_STELLA_STARS: %lld single stars have a SingleStarBirthMetallicity of zero or below\n", n[4]);}
-        if(n[6]) {printf("INPUT_READ_STELLA_STARS: %lld single stars have a formation scale factor of zero or below (ComovingIntegrationOn)\n", n[6]);}
-        if(n[7]) {printf("INPUT_READ_STELLA_STARS: %lld single stars have a mass of zero or below\n", n[7]);}
+        printf("Single stars: %lld read with their formation time and record\n", n[STARS]);
+        if(n[NO_DRAWN]) {printf("Single stars: the ICs have no SingleStarDrawnMass for %lld Type 4 particles: they are not single stars\n", n[NO_DRAWN]);}
+        if(n[BAD_AGE]) {printf("Single stars: %lld have no StellarFormationTime dataset or a value that is not finite\n", n[BAD_AGE]);}
+        if(n[LATE_AGE]) {printf("Single stars: %lld have a StellarFormationTime after TimeBegin (negative age)\n", n[LATE_AGE]);}
+        if(n[LOW_A]) {printf("Single stars: %lld have a formation scale factor of zero or below (ComovingIntegrationOn)\n", n[LOW_A]);}
+        if(n[BAD_Z]) {printf("Single stars: %lld have no SingleStarBirthMetallicity dataset or a value that is not finite\n", n[BAD_Z]);}
+        if(n[LOW_Z]) {printf("Single stars: %lld have a SingleStarBirthMetallicity %s\n", n[LOW_Z], RestartFlag == 0 ? "of zero or below" : "below zero");}
+        if(n[BAD_MASS]) {printf("Single stars: %lld have a mass of zero or below, or not finite\n", n[BAD_MASS]);}
+        if(n[BAD_DRAWN]) {printf("Single stars: %lld have a SingleStarDrawnMass that is not finite\n", n[BAD_DRAWN]);}
         fflush(stdout);
     }
-    if(n[1]) {endrun(91603);}
-    if(n[2]) {endrun(91604);}
-    if(n[3]) {endrun(91605);}
-    if(n[4]) {endrun(91606);}
-    if(n[6]) {endrun(91608);}
-    if(n[7]) {endrun(91609);}
+    if(n[BAD_AGE]) {endrun(91603);}
+    if(n[LATE_AGE]) {endrun(91604);}
+    if(n[BAD_Z]) {endrun(91605);}
+    if(n[LOW_Z]) {endrun(91606);}
+    if(n[LOW_A]) {endrun(91608);}
+    if(n[BAD_MASS]) {endrun(91609);}
+    if(n[BAD_DRAWN]) {endrun(91611);}
 }
 #endif
 
@@ -102,8 +104,15 @@ void read_ic(char *fname)
      * branch after H5Dread succeeds. */
     for(int t = 0; t < 6; t++) { CBE_Moments_LoadedFromIC_PType[t] = 0; }
 #endif
+#ifdef GALSF_RESOLVEDISM
+    stella_no_drawn_mass = 0;
+#endif
 #ifdef INPUT_READ_STELLA_STARS
-    stella_ic_no_drawn_mass = 0;
+    if(RestartFlag == 0 && All.ICFormat != 3) /* binary formats have no block labels: an absent block of the stars cannot be told */
+    {
+        if(ThisTask == 0) {printf("INPUT_READ_STELLA_STARS needs HDF5 initial conditions (ICFormat 3)\n"); fflush(stdout);}
+        endrun(91610); gizmo_exit_bad_stop_if_requested("read_ic:stella_stars");
+    }
 #endif
 #ifdef METALS
     for(int t = 0; t < 6; t++) { Metallicity_LoadedFromIC_PType[t] = 0; }
@@ -462,8 +471,11 @@ void read_ic(char *fname)
     }
 
     for(i = 0; i < N_gas; i++) {CellP[i].InternalEnergyPred = CellP[i].InternalEnergy = DMAX(All.MinEgySpec, CellP[i].InternalEnergy);}
+#ifdef GALSF_RESOLVEDISM
 #ifdef INPUT_READ_STELLA_STARS
-    if(RestartFlag == 0) {stella_ic_stars_check();}
+    if(RestartFlag == 0) {stella_stars_check();}
+#endif
+    if(RestartFlag == 2) {stella_stars_check();}
 #endif
     gizmo_exit_bad_stop_if_requested("read_ic:done");   /* final all-rank drain (replaces the closing barrier) */
     if(ThisTask == 0) {printf("Reading done. Total number of particles :  %d%09d\n\n", (int) (All.TotNumPart / 1000000000), (int) (All.TotNumPart % 1000000000)); fflush(stdout);}
@@ -639,7 +651,7 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
                 double v = *fp++;
                 if(blocknr == IO_SINGLE_STAR_DRAWN_MASS) {
 #ifdef INPUT_READ_STELLA_STARS
-                    if(RestartFlag == 0 && P[offset + n].Type == 4 && isnan(v)) {stella_ic_no_drawn_mass++;}
+                    if(RestartFlag == 0 && P[offset + n].Type == 4 && isnan(v)) {stella_no_drawn_mass++;}
 #endif
                     if(v > 0 && P[offset + n].StarIdx <= 0) {struct single_star_record r; memset(&r, 0, sizeof(r)); P[offset + n].StarIdx = single_star_record_new(&r);}
                     if(P[offset + n].StarIdx > 0) {SingleStars.M_drawn[single_star_slot(P[offset + n].StarIdx)] = v;}
@@ -1624,6 +1636,9 @@ int read_file(char *fname, int readTask, int lastTask)
     if(read_status) {endrun(read_status); return read_status;}
 
     memmove(&P[N_gas + nall], &P[N_gas], (NumPart - N_gas) * sizeof(struct particle_data));
+#ifdef GALSF_RESOLVEDISM_RECORDS
+    for(int i_s = N_gas; i_s < N_gas + nall; i_s++) {P[i_s].StarIdx = 0;} /* the opened slots still hold the moved particles' bytes: a later file must not reach their records */
+#endif
     nstart = N_gas;
 
 
@@ -2092,8 +2107,8 @@ int read_file(char *fname, int readTask, int lastTask)
                                             else {for(int n_one = 0; n_one < pc; n_one++) {((float *) CommBuffer)[n_one] = -1;}}
                                         }
 #endif
-#ifdef INPUT_READ_STELLA_STARS
-                                        if(RestartFlag == 0 && type == 4 && (blocknr == IO_AGE || blocknr == IO_SINGLE_STAR_DRAWN_MASS || blocknr == IO_SINGLE_STAR_BIRTH_Z)) /* absent: NaN = not in the file, told apart from a present zero */
+#ifdef GALSF_RESOLVEDISM
+                                        if(type == 4 && ((RestartFlag == 0 && (blocknr == IO_AGE || blocknr == IO_SINGLE_STAR_DRAWN_MASS)) || ((RestartFlag == 0 || RestartFlag == 2) && blocknr == IO_SINGLE_STAR_BIRTH_Z))) /* absent: NaN = not in the file, told apart from a present zero */
                                         {
                                             if(get_input_float_bytes(blocknr) == sizeof(double)) {for(int n_one = 0; n_one < pc; n_one++) {((double *) CommBuffer)[n_one] = NAN;}}
                                             else {for(int n_one = 0; n_one < pc; n_one++) {((float *) CommBuffer)[n_one] = NAN;}}
