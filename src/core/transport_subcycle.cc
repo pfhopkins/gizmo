@@ -27,6 +27,7 @@ extern void hydro_evaluate_gpu(struct particle_data *, struct gas_cell_data *,
                                int, int *, int, int64_t *, int *, int64_t, void *, int, double *,
                                struct transport_substep_pair_geom *, int64_t, struct transport_level_rows,
                                int, int);
+extern int  hydro_substep_default_space_is_host(void);
 extern void hydro_substep_dev_cache_acquire(int, int, long long, int, int64_t, int, const int *, const int64_t *, const int *, int64_t, size_t);
 extern int  hydro_substep_dev_cache_can_run_first_compact(int, int64_t);
 extern int  hydro_substep_dev_cache_pack_first(struct particle_data *, struct gas_cell_data *, int, int, int,
@@ -521,7 +522,7 @@ static void transport_substep_cache_acquire(void)
 #if !defined(GALSF_ISMDUSTCHEM_MODEL)
     /* Per-step rank-local host dispatch for tiny active sets: avoids ~30 tiny XNACK GPU
      * launches + fences + SharedSpace allocs per step when CPU OpenMP evaluates in L2/L3 cache. */
-    g_substep_run_on_host = (gizmo_gpu_default_space_is_host() == 0
+    g_substep_run_on_host = (hydro_substep_default_space_is_host() == 0
                              && gizmo_sym_num_active > 0
                              && gizmo_sym_num_active < 256
                              && gizmo_sym_neighbor_list.total_pairs < 16384) ? 1 : 0;

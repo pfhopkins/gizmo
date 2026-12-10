@@ -494,6 +494,11 @@ void hydro_substep_host_cache_release(void)
 #endif
 }
 
+int hydro_substep_default_space_is_host(void)
+{
+    return gizmo_gpu_default_space_is_host() ? 1 : 0;
+}
+
 void hydro_substep_dev_cache_set_defer_out_dl(int defer)
 {
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
