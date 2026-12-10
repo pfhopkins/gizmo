@@ -254,8 +254,8 @@ void HydroForceSpec::ghost_writeback_begin(const neighbor_loop_args& args,
 void HydroForceSpec::ghost_writeback_end(const neighbor_loop_args& /*args*/,
                                           const NeighborLoopPlan& /*plan*/)
 {
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
-    /* MFV bundle also carries CellP[j].dMass, which can be non-zero without any wakeup. */
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+    /* the bundle also carries CellP[j].dMass (MFV) or Dyield, which can be non-zero without any wakeup. */
     const int skip_local_scan = 0;
 #else
     const int skip_local_scan = (g_hf_last_call_had_wakeup == 0) ? 1 : 0;
