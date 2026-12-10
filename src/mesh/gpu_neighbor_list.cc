@@ -3082,11 +3082,13 @@ void gpu_build_symmetric_neighbor_list(struct particle_data *P_host, int num_tot
     if(gpu_nl.total_pairs > 0) {
         if(!gizmo_gpu_copy_from_device_staged(out->neighbors, gpu_nl.neighbors,
                                               (size_t)gpu_nl.total_pairs * sizeof(int))) {
-            Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
-                h_neighbors(out->neighbors, (size_t)gpu_nl.total_pairs);
-            Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
-                d_neighbors(gpu_nl.neighbors, (size_t)gpu_nl.total_pairs);
-            Kokkos::deep_copy(h_neighbors, d_neighbors);
+            /* Staged D2H already drained the stream and requested controlled stop 90009001;
+             * zero the host CSR cleanly instead of issuing an unguarded Kokkos::deep_copy. */
+            memset(out->offsets, 0, (size_t)(num_active + 1) * sizeof(int64_t));
+            out->total_pairs = 0;
+            gpu_ngb_list_free(&gpu_nl);
+            if(keep_device) {gpu_ngb_list_free(keep_device);}
+            return;
         }
     }
 
@@ -3147,11 +3149,10 @@ void gpu_build_cross_type_neighbor_list(struct particle_data *P_host, int num_to
     if(gpu_nl.total_pairs > 0) {
         if(!gizmo_gpu_copy_from_device_staged(out->neighbors, gpu_nl.neighbors,
                                               (size_t)gpu_nl.total_pairs * sizeof(int))) {
-            Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
-                h_neighbors(out->neighbors, (size_t)gpu_nl.total_pairs);
-            Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
-                d_neighbors(gpu_nl.neighbors, (size_t)gpu_nl.total_pairs);
-            Kokkos::deep_copy(h_neighbors, d_neighbors);
+            memset(out->offsets, 0, (size_t)(num_active + 1) * sizeof(int64_t));
+            out->total_pairs = 0;
+            gpu_ngb_list_free(&gpu_nl);
+            return;
         }
     }
 

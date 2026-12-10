@@ -1322,12 +1322,7 @@ static void gx_walk_export_discover(
     static std::vector<std::vector<std::vector<struct gx_export_envelope_t>>> s_tsend;
     static std::vector<ModeBExportSink> s_tsink;
     static int s_tsend_ntask = 0;
-    if((int)s_tsend.size() != nthr || s_tsend_ntask != NTask) {
-        s_tsend.assign((size_t)nthr, std::vector<std::vector<struct gx_export_envelope_t>>((size_t)NTask));
-        s_tsink.resize((size_t)nthr);
-        for(int th = 0; th < nthr; th++) {s_tsink[(size_t)th].ensure_size(NTask);}
-        s_tsend_ntask = NTask;
-    } else {
+    auto gx_clear_and_trim_sender_scratch = [&]() {
         size_t cap_bytes = 0;
         for(int th = 0; th < nthr; th++) {
             for(int t = 0; t < NTask; t++) {
@@ -1335,9 +1330,9 @@ static void gx_walk_export_discover(
                 s_tsend[(size_t)th][(size_t)t].clear();
                 cap_bytes += s_tsink[(size_t)th].nodes_per_peer[(size_t)t].capacity() * sizeof(int);
             }
+            s_tsink[(size_t)th].clear_all();
             cap_bytes += s_tsink[(size_t)th].touched_peers.capacity() * sizeof(int);
         }
-        /* Bound combined retained host capacity (tsend + tsink) at 64 MiB. */
         if(cap_bytes > 64ULL * 1024ULL * 1024ULL) {
             for(int th = 0; th < nthr; th++) {
                 for(int t = 0; t < NTask; t++) {
@@ -1347,6 +1342,14 @@ static void gx_walk_export_discover(
                 std::vector<int>().swap(s_tsink[(size_t)th].touched_peers);
             }
         }
+    };
+    if((int)s_tsend.size() != nthr || s_tsend_ntask != NTask) {
+        s_tsend.assign((size_t)nthr, std::vector<std::vector<struct gx_export_envelope_t>>((size_t)NTask));
+        s_tsink.resize((size_t)nthr);
+        for(int th = 0; th < nthr; th++) {s_tsink[(size_t)th].ensure_size(NTask);}
+        s_tsend_ntask = NTask;
+    } else {
+        gx_clear_and_trim_sender_scratch();
     }
     auto &tsend = s_tsend;
     if(n_local_queries > 0) {
@@ -1454,7 +1457,7 @@ static void gx_walk_export_discover(
              * sender walk: abort collectively BEFORE payload allocation and MPI_Alltoallv, publish
              * the stopped-probe vote through the existing source-reach gate, build the map now,
              * and retry once with allow_cold_probe=0. */
-            tsend.clear(); tsend.shrink_to_fit();
+            gx_clear_and_trim_sender_scratch();
             free(sc); free(sd); free(rc); free(rd);
             long long gate_vote[1 + SOURCE_REACH_GATE_NVOTE], gate_all[1 + SOURCE_REACH_GATE_NVOTE];
             gate_vote[0] = 0;
@@ -1497,7 +1500,7 @@ static void gx_walk_export_discover(
             }
         }
     }
-    tsend.clear(); tsend.shrink_to_fit();
+    gx_clear_and_trim_sender_scratch();
     gizmo_mpi_alltoallv_p2p(sendbuf, sc, sd, recv, rc, rd,
                             sizeof(struct gx_export_envelope_t), MPI_COMM_WORLD);
     free(sendbuf); free(sc); free(sd);

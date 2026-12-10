@@ -8316,16 +8316,18 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
      * max_iters terminated for everyone). The active_list semantics for
      * apply_active_writeback are the SUBGROUP'S full active_indices —
      * every active particle gets its converged result written back. */
+    bool all_sg_completed = !(mode_a_iter_stopped || (drv.mode_d_lease && drv.mode_d_lease->stopped));
     for (int sg = 0; sg < args.num_subgroups; sg++) {
         /* A Mode D or Mode A iteration of this call ended in an agreed stop: no result is written back. */
-        if (mode_a_iter_stopped || (drv.mode_d_lease && drv.mode_d_lease->stopped)) break;
+        if (mode_a_iter_stopped || (drv.mode_d_lease && drv.mode_d_lease->stopped)) {all_sg_completed = false; break;}
         const NlrSubgroup& sgr = args.subgroups[sg];
         const int n_total = sgr.num_active_local;
         /* This loop is bounded by the subgroup's ORIGINAL active count, not by
          * how many are still iterating, so it also has to skip a subgroup whose
          * per-active state could never be staged: there are no results to write
          * back, and the constructor has already asked for the stop. */
-        if (n_total <= 0 || drv.accum_uvm[sg] == nullptr) continue;
+        if (n_total <= 0) continue;
+        if (drv.accum_uvm[sg] == nullptr) {all_sg_completed = false; continue;}
         /* Use args: Mode A iterative refreshed
          * P/CellP/num_total after ghost import; apply_active_writeback hooks
          * may read these for correctness. Mode B leaves args ==
@@ -8361,6 +8363,8 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
         }
     }
 
+
+    if (args.completed_out != nullptr) {*args.completed_out = all_sg_completed;}
 
     }  /* end inner scope: driver destructs HERE */
 

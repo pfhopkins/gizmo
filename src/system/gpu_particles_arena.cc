@@ -1449,8 +1449,9 @@ extern "C" int gizmo_gpu_copy_from_device_staged(void *dst_host, const void *src
         in_flight[slot] = 1;
         slot ^= 1;
     }
-    if(!drain_slot(slot ^ 1)) {return 0;}
+    /* Drain older in-flight slot first so its host memcpy overlaps with the final chunk's DMA. */
     if(!drain_slot(slot)) {return 0;}
+    if(!drain_slot(slot ^ 1)) {return 0;}
     return 1;
 }
 

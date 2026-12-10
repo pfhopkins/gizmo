@@ -179,6 +179,9 @@ struct transport_substep_ghost_wire_dyn {
 };
 static_assert(sizeof(struct transport_substep_ghost_wire_dyn) <= sizeof(struct transport_substep_cell_dyn),
               "transport_substep_ghost_wire_dyn must fit inside g_substep_dev_dyn/host_dyn slots");
+/* Per-slot dirty mask tracking which ghost slots were actually written by direct GPU unpack
+ * since the last flush/pack, so sparse-packed uninitialized slots are never copied back to CellP. */
+static std::vector<unsigned char> g_substep_direct_ghost_dirty_mark;
 #endif
 static std::vector<int> g_substep_ghost_idx_buf;
 static std::vector<int> g_substep_touched_slots;
@@ -354,6 +357,9 @@ static void hydro_substep_host_buffers_free(void)
     std::vector<int>().swap(g_substep_ghost_idx_buf);
     std::vector<int>().swap(g_substep_touched_slots);
     std::vector<int>().swap(g_substep_touched_ghosts);
+#ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
+    std::vector<unsigned char>().swap(g_substep_direct_ghost_dirty_mark);
+#endif
     g_substep_touch_active = 0;
 }
 
@@ -391,6 +397,9 @@ static void hydro_substep_cells_release(bool already_fenced = false)
     g_substep_direct_ghost_recv_en = 0;
     g_substep_ghost_direct_synced = 0;
     g_substep_host_ghosts_stale = 0;
+#ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
+    std::vector<unsigned char>().swap(g_substep_direct_ghost_dirty_mark);
+#endif
     g_substep_touch_active = 0;
     std::vector<int>().swap(g_substep_ghost_idx_buf);
     const size_t dyn_b  = (size_t)g_substep_host_dyn_cap  * sizeof(struct transport_substep_cell_dyn);
@@ -1217,6 +1226,9 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
     g_substep_ghost_sync_all = 0;
     g_substep_ghost_direct_synced = 0;
     g_substep_host_ghosts_stale = 0;
+#ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
+    g_substep_direct_ghost_dirty_mark.clear();
+#endif
     g_substep_first_any_inactive_local = any_inactive;
     return 1;
 #else
@@ -1239,11 +1251,18 @@ void hydro_substep_dev_cache_set_direct_ghost_recv(int enabled)
 int hydro_substep_dev_cache_flush_ghosts_to_host(struct gas_cell_data *CellP_host, int num_local, int num_ghosts)
 {
 #ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
+    g_substep_ghost_direct_synced = 0;
     if(!g_substep_host_ghosts_stale) {return 1;}
-    if(!CellP_host || !g_substep_dev_cells_active || !g_substep_dev_cells_packed || !g_substep_dev_cells
-       || num_ghosts <= 0 || num_local < 0 || (num_local + num_ghosts) > g_substep_dev_cells_slots) {
+    if(num_ghosts <= 0) {
         g_substep_host_ghosts_stale = 0;
+        std::fill(g_substep_direct_ghost_dirty_mark.begin(), g_substep_direct_ghost_dirty_mark.end(), (unsigned char)0);
         return 1;
+    }
+    if(!CellP_host || !g_substep_dev_cells_active || !g_substep_dev_cells_packed || !g_substep_dev_cells
+       || num_local < 0 || (num_local + num_ghosts) > g_substep_dev_cells_slots) {
+        gizmo_request_controlled_stop(7718, "hydro_substep_dev_cache_flush_ghosts_to_host: stale ghosts cannot be flushed without valid device cell cache",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return 0;
     }
     std::vector<struct transport_substep_cell_compact> h_gh;
     try { h_gh.resize((size_t)num_ghosts); }
@@ -1256,11 +1275,15 @@ int hydro_substep_dev_cache_flush_ghosts_to_host(struct gas_cell_data *CellP_hos
     if(!gizmo_gpu_copy_from_device_staged(h_gh.data(), g_substep_dev_cells + num_local, nbytes)) {
         return 0;
     }
+    const int dirty_sz = (int)g_substep_direct_ghost_dirty_mark.size();
+    const unsigned char *dirty_mark = g_substep_direct_ghost_dirty_mark.data();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, num_ghosts))
 #endif
     for(int g = 0; g < num_ghosts; g++) {
-        struct gas_cell_data &dst = CellP_host[num_local + g];
+        const int slot = num_local + g;
+        if(slot >= dirty_sz || !dirty_mark[slot]) {continue;}
+        struct gas_cell_data &dst = CellP_host[slot];
         const struct transport_substep_cell_compact &src = h_gh[(size_t)g];
         for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
             dst.Rad_E_gamma_Pred[kf] = (MyFloat)src.Rad_E_gamma_Pred[kf];
@@ -1271,6 +1294,7 @@ int hydro_substep_dev_cache_flush_ghosts_to_host(struct gas_cell_data *CellP_hos
         dst.Rad_Kappa[RT_FREQ_BIN_INFRARED] = (MyFloat)src.Rad_Kappa[RT_FREQ_BIN_INFRARED];
         dst.Radiation_Temperature           = (MyFloat)src.Radiation_Temperature;
     }
+    std::fill(g_substep_direct_ghost_dirty_mark.begin(), g_substep_direct_ghost_dirty_mark.end(), (unsigned char)0);
     g_substep_host_ghosts_stale = 0;
     return 1;
 #else
@@ -1294,13 +1318,28 @@ int hydro_substep_dev_cache_unpack_ghosts_direct(const int *slots, const char *b
         return 1;
     }
     if(n < 0 || n > g_substep_dev_dyn_cap) {
+        g_substep_ghost_direct_synced = 0;
+        g_substep_ghost_sync_all = 1;
         return 0;
     }
     if(n == 0) {
         g_substep_ghost_direct_synced = 1;
         return 1;
     }
-    if(!slots || !buf) {return 0;}
+    if(!slots || !buf) {
+        g_substep_ghost_direct_synced = 0;
+        g_substep_ghost_sync_all = 1;
+        return 0;
+    }
+    const int max_slots = g_substep_dev_cells_slots;
+    if((int)g_substep_direct_ghost_dirty_mark.size() < max_slots) {
+        try { g_substep_direct_ghost_dirty_mark.resize((size_t)max_slots, (unsigned char)0); }
+        catch(const std::bad_alloc &) {
+            g_substep_ghost_direct_synced = 0;
+            g_substep_ghost_sync_all = 1;
+            return 0;
+        }
+    }
     Kokkos::DefaultExecutionSpace exec;
     auto fail_direct_recv = [&](const char *msg) -> int {
         try { exec.fence("hydro_substep_direct_gh_err"); }
@@ -1323,7 +1362,6 @@ int hydro_substep_dev_cache_unpack_ghosts_direct(const int *slots, const char *b
     }
     struct transport_substep_ghost_wire_dyn *h_gh = (struct transport_substep_ghost_wire_dyn *)g_substep_host_dyn;
     struct transport_substep_ghost_wire_dyn *d_gh = (struct transport_substep_ghost_wire_dyn *)g_substep_dev_dyn;
-    const int max_slots = g_substep_dev_cells_slots;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n))
 #endif
@@ -1367,6 +1405,11 @@ int hydro_substep_dev_cache_unpack_ghosts_direct(const int *slots, const char *b
         });
     } catch(const std::exception &) {
         return fail_direct_recv("hydro_substep_dev_cache_unpack_ghosts_direct: scatter kernel launch failed");
+    }
+    unsigned char *dirty_mark = g_substep_direct_ghost_dirty_mark.data();
+    for(int k = 0; k < n; k++) {
+        const int s = slots[k];
+        if(s >= 0 && s < max_slots) {dirty_mark[s] = 1;}
     }
     g_substep_ghost_direct_synced = 1;
     g_substep_host_ghosts_stale   = 1;
@@ -1509,6 +1552,11 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
         g_substep_dirty_prefix_max = 0;
         g_substep_prepacked_act_rows = 0;
         g_substep_ghost_sync_all = 0;
+        g_substep_ghost_direct_synced = 0;
+        g_substep_host_ghosts_stale = 0;
+#ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
+        g_substep_direct_ghost_dirty_mark.clear();
+#endif
         return;
     }
     /* Local rows updated on CPU (e.g. gradient refresh or CPU-fallback kick) must be uploaded;
@@ -2236,7 +2284,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
 
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
     /* Fast path for later cached-geometry transport sub-steps: reads ONLY device HBM
-     * (frozen CSR + compact ~312 B cell snapshot + cached 64 B pair geometry) and writes
+     * (frozen CSR + compact ~312 B cell snapshot + cached 48/64 B pair geometry) and writes
      * ONLY compact outputs in HBM, avoiding all arena acquisition and CellP XNACK traffic. */
     if(!exec_on_host && use_cached_kernel && gizmo_gpu_default_space_is_host() == 0
        && g_substep_dev_csr_active && g_substep_dev_cells_active && g_substep_dev_cells_packed

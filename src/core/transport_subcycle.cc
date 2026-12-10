@@ -386,14 +386,10 @@ static inline void transport_substep_ghost_fields(struct gas_cell_data &c, Visit
 }
 static size_t transport_substep_ghost_record_bytes(void)
 {
-#ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
-    return TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE_BYTES;
-#else
     static struct gas_cell_data probe;
     size_t bytes = 0;
     transport_substep_ghost_fields(probe, [&](auto &field) {bytes += sizeof(field);});
     return bytes;
-#endif
 }
 static void transport_substep_ghost_pack(int index, char *dst)
 {
@@ -1228,7 +1224,11 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     int refreshed = GHOST_REFRESH_OK;
     if(transport_sub > 0 && NTask > 1) {
 #if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
+#ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
         static struct ghost_compact_record transport_record = {transport_substep_ghost_record_bytes(), transport_substep_ghost_pack, transport_substep_ghost_unpack, transport_substep_ghost_unpack_batch};
+#else
+        static struct ghost_compact_record transport_record = {transport_substep_ghost_record_bytes(), transport_substep_ghost_pack, transport_substep_ghost_unpack, NULL};
+#endif
         if(transport_record.bytes > 0) {
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
             if(g_level_ghost_strides_valid && ghost_provenance_epoch() == g_level_ghost_epoch) {
@@ -1323,6 +1323,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
 #endif
     if(transport_sub > 0 && later_ok) {substep_mode = HYDRO_PAIR_SUBSTEP_LATER;}
     else if(transport_sub > 0) {
+        if(!hydro_substep_dev_cache_flush_ghosts_to_host(CellP, ghost_get_num_local(), ghost_get_num_ghosts())) {g_transport_substep_flush_failed = 1;}
         if(!transport_substep_kick_hbm_flush_and_release(P, CellP)) {g_transport_substep_flush_failed = 1;}
         hydro_substep_dev_cache_release();
     }
