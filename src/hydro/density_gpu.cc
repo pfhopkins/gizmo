@@ -125,6 +125,7 @@ static int     *g_substep_dev_active    = nullptr;
 static int      g_substep_dev_csr_rows  = 0;
 static int64_t  g_substep_dev_csr_pairs = 0;
 static int      g_substep_dev_csr_active = 0;
+static std::string g_substep_dev_cache_release_lbl;
 
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
 #if !defined(TRANSPORT_SUBCYCLE_COOLING) && !defined(CBE_INTEGRATOR_RADIATION) && !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && defined(RT_INFRARED)
@@ -610,7 +611,16 @@ void hydro_substep_dev_cache_release(void)
 #endif
         ;
     if(any_dev) {
-        Kokkos::fence("hydro_substep_dev_cache_release");
+        try {
+            Kokkos::fence(g_substep_dev_cache_release_lbl);
+        } catch(const std::exception &e) {
+            char fmsg[256];
+            snprintf(fmsg, sizeof(fmsg), "hydro_substep_dev_cache_release: device fence failed: %s", e.what());
+            gizmo_fatal_hard_exit_reviewed(90009004, fmsg, __FILE__, __LINE__, __FUNCTION__);
+        } catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009004, "hydro_substep_dev_cache_release: device fence failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
         did_fence = true;
     }
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
@@ -780,6 +790,15 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
 {
     hydro_substep_dev_cache_release();
     if(gizmo_gpu_default_space_is_host() != 0 || (n_rows_all <= 0 && n_rows_later <= 0)) {return;}
+    /* Pre-allocate the outer release fence label before publishing any CSR or compact buffers
+     * so teardown/controlled-stop release under host OOM never throws constructing a std::string. */
+    try {
+        if(g_substep_dev_cache_release_lbl.empty()) {
+            g_substep_dev_cache_release_lbl.assign("hydro_substep_dev_cache_release");
+        }
+    } catch(...) {
+        return;
+    }
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
     struct AcqGuard {
         int &flag;

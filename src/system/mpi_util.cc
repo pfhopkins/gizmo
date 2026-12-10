@@ -275,6 +275,7 @@ void gizmo_mpi_allgatherv_hier_finalize(void)
     g_hier_shm_failed_cooldown = 0;
 }
 
+#if defined(__linux__) && defined(SYS_memfd_create)
 static void hier_shm_init_once(int ntask, int my_rank)
 {
     if(g_hier_init_done) {return;}
@@ -346,6 +347,7 @@ static void hier_shm_init_once(int ntask, int my_rank)
     g_hier_local_rank = local_r;
     g_hier_eligible   = 1;
 }
+#endif /* defined(__linux__) && defined(SYS_memfd_create) */
 
 #if defined(__linux__)
 /* Verify effective Linux memory cgroup headroom (v2 memory.max/memory.current along
@@ -741,30 +743,27 @@ int gizmo_node_cgroup_headroom_admits(long long bytes_this_rank)
     return all_ok;
 }
 
-static int hier_shm_check_backing_cap(uint64_t req_bytes)
+#if defined(__linux__) && defined(SYS_memfd_create)
+static int hier_shm_check_backing_cap(uint64_t shm_add_bytes, uint64_t recv_touch_bytes, uint64_t pt_span_bytes)
 {
-    /* Charge the full replacement mapping size to the node leader plus a conservative
-     * per-rank page-table allowance (4 KB PTEs = req_bytes/512, doubled to req_bytes/256 + 4 MB
-     * for PMD/PUD/kernel metadata) on every rank that faults in the mapping during Stage 3.
-     * Leader checks req_bytes + ppn*pt_bytes in its cgroup (covering shared job cgroups),
-     * while every non-leader checks its own pt_bytes allowance (covering per-rank cgroups). */
-    const uint64_t pt_bytes = ((req_bytes + 255ULL) / 256ULL) + 4ULL * 1024ULL * 1024ULL;
-    const uint64_t node_rank_charge = (g_hier_local_rank == 0) ? (req_bytes + pt_bytes) : pt_bytes;
+    /* Charge any new shared-memory backing (shm_add_bytes on the leader) PLUS per-rank
+     * potentially untouched destination recvbuf pages (recv_touch_bytes) and page-table
+     * overhead (pt_span_bytes/256 + 4 MB) that every rank may fault in during Stage 3.
+     * Leader checks shm_add_bytes + ppn*(recv_touch_bytes + pt_bytes) in its cgroup (covering
+     * shared job cgroups), while every non-leader checks recv_touch_bytes + pt_bytes (covering
+     * per-rank cgroups). */
+    const uint64_t pt_bytes = ((pt_span_bytes + 255ULL) / 256ULL) + 4ULL * 1024ULL * 1024ULL;
+    const uint64_t per_rank_touch = recv_touch_bytes + pt_bytes;
+    const uint64_t node_rank_charge = (g_hier_local_rank == 0) ? (shm_add_bytes + per_rank_touch) : per_rank_touch;
     if(!gizmo_node_headroom_admits((long long) node_rank_charge))
         return 0;
 
-    int local_ok = 0;
-#if defined(__linux__)
-    {
-        const uint64_t cgroup_margin = 2ULL * 1024ULL * 1024ULL * 1024ULL;
-        const uint64_t ppn = (g_hier_ppn > 0) ? (uint64_t) g_hier_ppn : 1ULL;
-        const uint64_t cgroup_charge = (g_hier_local_rank == 0) ? (req_bytes + ppn * pt_bytes) : pt_bytes;
-        local_ok = hier_shm_check_cgroup_headroom(cgroup_charge, cgroup_margin) ? 1 : 0;
-    }
-#else
-    (void) node_rank_charge;
-    local_ok = 0;
-#endif
+    const uint64_t cgroup_margin = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+    const uint64_t ppn = (g_hier_ppn > 0) ? (uint64_t) g_hier_ppn : 1ULL;
+    const uint64_t cgroup_charge = (g_hier_local_rank == 0)
+                                       ? (shm_add_bytes + ppn * per_rank_touch)
+                                       : per_rank_touch;
+    int local_ok = hier_shm_check_cgroup_headroom(cgroup_charge, cgroup_margin) ? 1 : 0;
     int all_ok = 0;
     const int rc = MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
     if(rc != MPI_SUCCESS)
@@ -774,13 +773,20 @@ static int hier_shm_check_backing_cap(uint64_t req_bytes)
 
 static int hier_shm_ensure_cap(uint64_t need_bytes)
 {
-    if(need_bytes <= g_hier_shm_cap && g_hier_shm_base != NULL)
-        return 1;
     if(need_bytes > GIZMO_HIER_SHM_MAX_BYTES)
         return 0;
-#if !defined(__linux__)
-    return 0;
-#else
+    if(need_bytes <= g_hier_shm_cap && g_hier_shm_base != NULL)
+    {
+        /* Even when reusing an existing shared mapping, verify that faulting destination
+         * recvbuf pages + page tables fits safely; if not, release the retained mapping
+         * before falling back to flat recursive doubling. */
+        if(!hier_shm_check_backing_cap(/*shm_add_bytes=*/0ULL, /*recv_touch_bytes=*/need_bytes, /*pt_span_bytes=*/need_bytes))
+        {
+            hier_shm_win_release();
+            return 0;
+        }
+        return 1;
+    }
     const uint64_t old_cap = g_hier_shm_cap;
     const uint64_t min_req = (need_bytes + 65535ULL) & ~65535ULL;
     if(min_req >= g_hier_shm_failed_cap)
@@ -795,17 +801,19 @@ static int hier_shm_ensure_cap(uint64_t need_bytes)
     if(old_cap > 0 && req < old_cap * 2ULL) {req = old_cap * 2ULL;}
     if(req > GIZMO_HIER_SHM_MAX_BYTES) {req = GIZMO_HIER_SHM_MAX_BYTES;}
 
-    /* Verify shared-memory backing + cgroup + node commit headroom collectively for
-     * the full replacement size BEFORE attempting POSIX reservation/mapping. If
-     * geometric growth fails preflight, retry once with exact rounded need_bytes. */
-    if(req >= g_hier_shm_failed_cap || !hier_shm_check_backing_cap(req))
+    /* Verify shared-memory backing + untouched recvbuf pages + cgroup + node headroom
+     * collectively BEFORE attempting POSIX reservation/mapping. If geometric growth fails
+     * preflight, retry once with exact rounded need_bytes; on failure release any retained
+     * old mapping before falling back to flat recursive doubling. */
+    if(req >= g_hier_shm_failed_cap || !hier_shm_check_backing_cap(req, need_bytes, req))
     {
-        if(min_req < req && hier_shm_check_backing_cap(min_req))
+        if(min_req < req && hier_shm_check_backing_cap(min_req, need_bytes, min_req))
         {
             req = min_req;
         }
         else
         {
+            hier_shm_win_release();
             g_hier_shm_failed_cap = min_req;
             g_hier_shm_failed_cooldown = 0;
             return 0;
@@ -818,7 +826,6 @@ static int hier_shm_ensure_cap(uint64_t need_bytes)
      * a stale file behind in /dev/shm. Any reservation, /proc open, or mmap failure falls
      * back cleanly to flat recursive doubling across MPI_COMM_WORLD. If geometric growth
      * (req > min_req) fails, retry exact min_req once before latching g_hier_shm_failed_cap. */
-#if defined(SYS_memfd_create)
     for(int attempt = 0; attempt < 2; attempt++)
     {
         const uint64_t try_req = (attempt == 0) ? req : min_req;
@@ -916,13 +923,13 @@ static int hier_shm_ensure_cap(uint64_t need_bytes)
         if(new_base != MAP_FAILED && new_base != NULL)
             munmap(new_base, (size_t) try_req);
     }
-#endif
 
+    hier_shm_win_release();
     g_hier_shm_failed_cap = min_req;
     g_hier_shm_failed_cooldown = 0;
     return 0;
-#endif
 }
+#endif /* defined(__linux__) && defined(SYS_memfd_create) */
 
 int gizmo_mpi_allgatherv_hier_shm(void *recvbuf,
                                   const uint64_t *prefix_bytes,
@@ -930,6 +937,10 @@ int gizmo_mpi_allgatherv_hier_shm(void *recvbuf,
                                   int my_rank,
                                   MPI_Comm comm)
 {
+#if !defined(__linux__) || !defined(SYS_memfd_create)
+    (void) recvbuf; (void) prefix_bytes; (void) ntask; (void) my_rank; (void) comm;
+    return 0;
+#else
     if(comm != MPI_COMM_WORLD) {return 0;}
     const uint64_t total_bytes = prefix_bytes[ntask];
     if(total_bytes < GIZMO_ALLGATHERV_P2P_DENSE_BYTES || total_bytes > GIZMO_HIER_SHM_MAX_BYTES)
@@ -1008,5 +1019,6 @@ int gizmo_mpi_allgatherv_hier_shm(void *recvbuf,
     /* Node barrier ensures no rank re-enters and overwrites shm while peers still read. */
     checked_node_handoff();
     return 1;
+#endif /* defined(__linux__) && defined(SYS_memfd_create) */
 }
 
