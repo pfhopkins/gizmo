@@ -2960,7 +2960,7 @@ int ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int ma
                     }
                     direct_fb_ok = rec->unpack_batch(tmp_rflat.data(), rbuf, tot_recv_fb, rb);
                 } catch(const std::bad_alloc &) {
-                    (void)rec->unpack_batch(NULL, NULL, -1, rb); /* flush any stale host ghosts before host unpack */
+                    direct_fb_ok = rec->unpack_batch(NULL, NULL, -1, rb); /* flush stale ghosts; returns 1 if flush failed to skip host unpack */
                 }
                 if(direct_fb_ok) {return 1;}
             }

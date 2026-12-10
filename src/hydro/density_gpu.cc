@@ -179,9 +179,59 @@ struct transport_substep_ghost_wire_dyn {
 };
 static_assert(sizeof(struct transport_substep_ghost_wire_dyn) <= sizeof(struct transport_substep_cell_dyn),
               "transport_substep_ghost_wire_dyn must fit inside g_substep_dev_dyn/host_dyn slots");
-/* Sparse list of ghost slots written by direct GPU unpack since the last flush/pack,
- * keeping tracking and fallback D2H strictly O(n_direct_received) with zero NumPart/halo allocation. */
-static std::vector<int> g_substep_direct_dirty_slots;
+/* Open-addressed sparse set of unique ghost slots written by direct GPU unpack since the
+ * last flush/pack: O(1) amortized insert with geometric growth, zero duplicates across
+ * sub-steps, and zero O(NumPart)/full-halo allocation on tiny-N steps or fallback flush. */
+struct SubstepDirectDirtySet {
+    std::vector<int> slots;
+    std::vector<int> ht; /* power-of-2 table, -1 = empty */
+    static inline uint32_t hash_slot(int s) {
+        uint32_t h = (uint32_t)s;
+        h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16;
+        return h;
+    }
+    void clear() {
+        if(slots.empty()) {return;}
+        slots.clear();
+        if(!ht.empty()) {std::fill(ht.begin(), ht.end(), -1);}
+    }
+    void release() {
+        std::vector<int>().swap(slots);
+        std::vector<int>().swap(ht);
+    }
+    void reserve_for(size_t add_n) {
+        const size_t need = slots.size() + add_n;
+        if(need == 0) {return;}
+        if(need > slots.capacity()) {
+            const size_t dbl = slots.capacity() * (size_t)2;
+            const size_t cap = std::max(need, std::max((size_t)64, dbl));
+            slots.reserve(cap);
+        }
+        if(need * 2ULL > ht.size()) {
+            size_t new_cap = ht.empty() ? 128ULL : (ht.size() * 2ULL);
+            while(new_cap < need * 2ULL) {new_cap <<= 1;}
+            std::vector<int> new_ht(new_cap, -1);
+            const uint32_t mask = (uint32_t)(new_cap - 1);
+            for(int s : slots) {
+                uint32_t idx = hash_slot(s) & mask;
+                while(new_ht[idx] != -1) {idx = (idx + 1u) & mask;}
+                new_ht[idx] = s;
+            }
+            ht.swap(new_ht);
+        }
+    }
+    void insert_unchecked(int s) {
+        const uint32_t mask = (uint32_t)(ht.size() - 1);
+        uint32_t idx = hash_slot(s) & mask;
+        while(ht[idx] != -1) {
+            if(ht[idx] == s) {return;}
+            idx = (idx + 1u) & mask;
+        }
+        ht[idx] = s;
+        slots.push_back(s);
+    }
+};
+static SubstepDirectDirtySet g_substep_direct_dirty_slots;
 #endif
 static std::vector<int> g_substep_ghost_idx_buf;
 static std::vector<int> g_substep_touched_slots;
@@ -358,7 +408,7 @@ static void hydro_substep_host_buffers_free(void)
     std::vector<int>().swap(g_substep_touched_slots);
     std::vector<int>().swap(g_substep_touched_ghosts);
 #ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
-    std::vector<int>().swap(g_substep_direct_dirty_slots);
+    g_substep_direct_dirty_slots.release();
 #endif
     g_substep_touch_active = 0;
 }
@@ -398,7 +448,7 @@ static void hydro_substep_cells_release(bool already_fenced = false)
     g_substep_ghost_direct_synced = 0;
     g_substep_host_ghosts_stale = 0;
 #ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
-    std::vector<int>().swap(g_substep_direct_dirty_slots);
+    g_substep_direct_dirty_slots.release();
 #endif
     g_substep_touch_active = 0;
     std::vector<int>().swap(g_substep_ghost_idx_buf);
@@ -1263,20 +1313,17 @@ int hydro_substep_dev_cache_flush_ghosts_to_host(struct gas_cell_data *CellP_hos
        || num_local < 0 || (num_local + num_ghosts) > g_substep_dev_cells_slots) {
         gizmo_request_controlled_stop(7718, "hydro_substep_dev_cache_flush_ghosts_to_host: stale ghosts cannot be flushed without valid device cell cache",
                                       __FILE__, __LINE__, __FUNCTION__);
+        hydro_substep_cells_release();
         return 0;
     }
     const int ghost_hi = num_local + num_ghosts;
-    std::sort(g_substep_direct_dirty_slots.begin(), g_substep_direct_dirty_slots.end());
-    g_substep_direct_dirty_slots.erase(
-        std::unique(g_substep_direct_dirty_slots.begin(), g_substep_direct_dirty_slots.end()),
-        g_substep_direct_dirty_slots.end());
     size_t write_pos = 0;
-    for(size_t i = 0; i < g_substep_direct_dirty_slots.size(); i++) {
-        const int s = g_substep_direct_dirty_slots[i];
-        if(s >= num_local && s < ghost_hi) {g_substep_direct_dirty_slots[write_pos++] = s;}
+    for(size_t i = 0; i < g_substep_direct_dirty_slots.slots.size(); i++) {
+        const int s = g_substep_direct_dirty_slots.slots[i];
+        if(s >= num_local && s < ghost_hi) {g_substep_direct_dirty_slots.slots[write_pos++] = s;}
     }
-    g_substep_direct_dirty_slots.resize(write_pos);
     if(write_pos == 0) {
+        g_substep_direct_dirty_slots.clear();
         g_substep_host_ghosts_stale = 0;
         return 1;
     }
@@ -1290,6 +1337,7 @@ int hydro_substep_dev_cache_flush_ghosts_to_host(struct gas_cell_data *CellP_hos
         }
         g_substep_host_dyn_inflight = 0;
         gizmo_request_controlled_stop(90009001, msg, __FILE__, __LINE__, __FUNCTION__);
+        hydro_substep_cells_release(/*already_fenced=*/true);
         return 0;
     };
     if(g_substep_host_dyn_inflight) {
@@ -1299,12 +1347,13 @@ int hydro_substep_dev_cache_flush_ghosts_to_host(struct gas_cell_data *CellP_hos
         }
         g_substep_host_dyn_inflight = 0;
     }
+    g_substep_prepacked_act_rows = 0; /* staging below reuses host_dyn; sync_cells repacks from CellP */
     struct transport_substep_ghost_wire_dyn *h_gh = (struct transport_substep_ghost_wire_dyn *)g_substep_host_dyn;
     struct transport_substep_ghost_wire_dyn *d_gh = (struct transport_substep_ghost_wire_dyn *)g_substep_dev_dyn;
     const struct transport_substep_cell_compact *cells = g_substep_dev_cells;
     const int max_slots = g_substep_dev_cells_slots;
     const size_t chunk_cap = (size_t)g_substep_dev_dyn_cap;
-    const int *dirty = g_substep_direct_dirty_slots.data();
+    const int *dirty = g_substep_direct_dirty_slots.slots.data();
     for(size_t off = 0; off < write_pos; off += chunk_cap) {
         const int cnt = (int)((write_pos - off < chunk_cap) ? (write_pos - off) : chunk_cap);
         for(int q = 0; q < cnt; q++) {h_gh[q].slot = dirty[off + (size_t)q];}
@@ -1351,6 +1400,7 @@ int hydro_substep_dev_cache_flush_ghosts_to_host(struct gas_cell_data *CellP_hos
             }
         } else {
             if(!gizmo_gpu_copy_from_device_staged(h_gh, d_gh, (size_t)cnt * sizeof(struct transport_substep_ghost_wire_dyn))) {
+                hydro_substep_cells_release(/*already_fenced=*/true);
                 return 0;
             }
         }
@@ -1408,14 +1458,7 @@ int hydro_substep_dev_cache_unpack_ghosts_direct(const int *slots, const char *b
         return 0;
     }
     const int max_slots = g_substep_dev_cells_slots;
-    const size_t dirty_compact_thresh = (size_t)g_substep_dev_dyn_cap * 2ULL;
-    if(g_substep_direct_dirty_slots.size() + (size_t)n > dirty_compact_thresh && !g_substep_direct_dirty_slots.empty()) {
-        std::sort(g_substep_direct_dirty_slots.begin(), g_substep_direct_dirty_slots.end());
-        g_substep_direct_dirty_slots.erase(
-            std::unique(g_substep_direct_dirty_slots.begin(), g_substep_direct_dirty_slots.end()),
-            g_substep_direct_dirty_slots.end());
-    }
-    try { g_substep_direct_dirty_slots.reserve(g_substep_direct_dirty_slots.size() + (size_t)n); }
+    try { g_substep_direct_dirty_slots.reserve_for((size_t)n); }
     catch(const std::bad_alloc &) {
         g_substep_ghost_direct_synced = 0;
         g_substep_ghost_sync_all = 1;
@@ -1487,15 +1530,9 @@ int hydro_substep_dev_cache_unpack_ghosts_direct(const int *slots, const char *b
     } catch(const std::exception &) {
         return fail_direct_recv("hydro_substep_dev_cache_unpack_ghosts_direct: scatter kernel launch failed");
     }
-    const size_t base_sz = g_substep_direct_dirty_slots.size();
-    g_substep_direct_dirty_slots.resize(base_sz + (size_t)n);
-    int *dst_dirty = g_substep_direct_dirty_slots.data() + base_sz;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n))
-#endif
     for(int k = 0; k < n; k++) {
         const int s = slots[k];
-        dst_dirty[k] = (s >= 0 && s < max_slots) ? s : -1;
+        if(s >= 0 && s < max_slots) {g_substep_direct_dirty_slots.insert_unchecked(s);}
     }
     g_substep_ghost_direct_synced = 1;
     g_substep_host_ghosts_stale   = 1;

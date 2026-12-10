@@ -421,12 +421,18 @@ static void transport_substep_ghost_unpack(int index, const char *src)
 static int transport_substep_ghost_unpack_batch(const int *slots, const char *buf, int n, size_t rb)
 {
     if(n < 0) {
-        (void)hydro_substep_dev_cache_flush_ghosts_to_host(CellP, ghost_get_num_local(), ghost_get_num_ghosts());
+        if(!hydro_substep_dev_cache_flush_ghosts_to_host(CellP, ghost_get_num_local(), ghost_get_num_ghosts())) {
+            /* Flush failed (controlled stop requested, cell cache released): return 1 to skip host unpack on this rank. */
+            return 1;
+        }
         return 0;
     }
     if(hydro_substep_dev_cache_unpack_ghosts_direct(slots, buf, n, rb)) {return 1;}
     /* Direct unpack declined: flush any device-resident ghost state back to CellP before host unpack runs. */
-    (void)hydro_substep_dev_cache_flush_ghosts_to_host(CellP, ghost_get_num_local(), ghost_get_num_ghosts());
+    if(!hydro_substep_dev_cache_flush_ghosts_to_host(CellP, ghost_get_num_local(), ghost_get_num_ghosts())) {
+        /* Flush failed (controlled stop requested, cell cache released): return 1 to skip host unpack on this rank. */
+        return 1;
+    }
     return 0;
 }
 #endif
