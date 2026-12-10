@@ -338,9 +338,17 @@ static inline void transport_substep_ghost_fields(struct gas_cell_data &c, Visit
 #endif
 #endif
 #ifndef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+#if !defined(TRANSPORT_SUBCYCLE_COOLING) && !defined(CBE_INTEGRATOR_RADIATION) && defined(RT_INFRARED)
+    /* Without in-substep cooling or CBE radiation, only the IR opacity and Radiation_Temperature
+     * evolve between substeps; bands != IR are static from substep 0 and Dust_Temperature is unread
+     * by rt_diffusion_explicit_functions.h (saves 40 B/ghost on every substep halo exchange). */
+    visit(c.Rad_Kappa[RT_FREQ_BIN_INFRARED]);
+    visit(c.Radiation_Temperature);
+#else
     visit(c.Rad_Kappa);
 #ifdef RT_INFRARED
     visit(c.Radiation_Temperature); visit(c.Dust_Temperature);
+#endif
 #endif
 #endif
 #ifdef RT_EVOLVE_FLUX
@@ -395,7 +403,7 @@ static inline void transport_gradient_ghost_fields(struct gas_cell_data &c, Visi
 #ifdef RT_SOLVER_EXPLICIT
     visit(c.Rad_Kappa);                 /* radiation pair fluxes (optical depth, diffusion coefficient of j) */
 #ifdef RT_INFRARED
-    visit(c.Radiation_Temperature); visit(c.Dust_Temperature);   /* the opacity call floors them; read by the IR pair flux */
+    visit(c.Radiation_Temperature); visit(c.Dust_Temperature);   /* the opacity call floors them; Radiation_Temperature is read by the IR pair flux */
 #endif
 #endif
 #if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
@@ -1188,7 +1196,11 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
 
         if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {
             const int num_local = ghost_get_num_local();
-            for(int g = 0; g < ghost_get_num_ghosts(); g++) {P[num_local + g].wakeup = 0;}
+            const int num_ghosts_wb = ghost_get_num_ghosts();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, num_ghosts_wb))
+#endif
+            for(int g = 0; g < num_ghosts_wb; g++) {P[num_local + g].wakeup = 0;}
             ghost_writeback_begin_bundle(transport_substep_ghost_writeback_bundle_ptr());
         }
         if(substep_mode == HYDRO_PAIR_SUBSTEP_LATER) {
@@ -1233,7 +1245,10 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
                                levels_now, direct_substep_out);
             if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
         }
-        if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {ghost_writeback_end_bundle(transport_substep_ghost_writeback_bundle_ptr());}
+        if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {
+            const int skip_local_scan = (n_rows_now <= 0 || !hydro_evaluate_gpu_last_call_had_wakeup()) ? 1 : 0;
+            ghost_writeback_end_bundle_ex(transport_substep_ghost_writeback_bundle_ptr(), skip_local_scan);
+        }
 
         if(!direct_substep_out) {
             /* Scatter only the transport (RT and cosmic-ray) rate outputs; discard the hydro forces */
@@ -1348,6 +1363,7 @@ void transport_subcycle_kick(int transport_sub)
     const struct transport_level_rows levels_now = transport_level_rows_for(transport_sub);
     if(was_hbm_active) {
         const int hbm_ok = transport_substep_kick_hbm_run(P, CellP, n_act, sub_frac, levels_now, 1, is_last);
+        if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
         if(is_last) {
             transport_substep_cache_release();
             transport_level_clear_strides();
@@ -1384,6 +1400,7 @@ void transport_subcycle_kick(int transport_sub)
         const struct transport_level_rows no_levels = {0, 1, {0}};
         if(was_hbm_active) {
             const int hbm_ok = transport_substep_kick_hbm_run(P, CellP, gizmo_sym_num_active, sub_frac, no_levels, 0, is_last);
+            if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
             if(is_last) {transport_substep_cache_release();}
             if(hbm_ok) {
                 cpu_charge(CPU_TRANSPORT_KICK, measure_time());

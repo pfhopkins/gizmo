@@ -126,11 +126,18 @@ static int64_t  g_substep_dev_csr_pairs = 0;
 static int      g_substep_dev_csr_active = 0;
 
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
+#if !defined(TRANSPORT_SUBCYCLE_COOLING) && !defined(CBE_INTEGRATOR_RADIATION) && !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && defined(RT_INFRARED)
+#define TRANSPORT_SUBSTEP_DYN_IR_KAPPA_ONLY 1
+#endif
 struct transport_substep_cell_dyn {
     int slot;
     MyDouble Rad_E_gamma_Pred[N_RT_FREQ_BINS];
     Vec3<MyDouble> Rad_Flux_Pred[N_RT_FREQ_BINS];
+#ifdef TRANSPORT_SUBSTEP_DYN_IR_KAPPA_ONLY
+    MyDouble Rad_Kappa_IR;
+#else
     MyDouble Rad_Kappa[N_RT_FREQ_BINS];
+#endif
 #ifdef RT_FLUXLIMITER
     MyFloat Rad_Flux_Limiter[N_RT_FREQ_BINS];
 #endif
@@ -175,8 +182,30 @@ static unsigned char *g_substep_first_row_wakeup = nullptr;
 static int *g_substep_first_any_wakeup = nullptr;
 #endif
 
-template <typename DstT>
-static inline void pack_substep_cell_dyn(DstT &dst, const struct gas_cell_data &c)
+static inline void pack_substep_cell_dyn(struct transport_substep_cell_dyn &dst, const struct gas_cell_data &c)
+{
+    for(int k = 0; k < N_RT_FREQ_BINS; k++) {
+        dst.Rad_E_gamma_Pred[k] = c.Rad_E_gamma_Pred[k];
+        dst.Rad_Flux_Pred[k]    = c.Rad_Flux_Pred[k];
+#ifndef TRANSPORT_SUBSTEP_DYN_IR_KAPPA_ONLY
+        dst.Rad_Kappa[k]        = c.Rad_Kappa[k];
+#endif
+#ifdef RT_FLUXLIMITER
+        dst.Rad_Flux_Limiter[k] = c.Rad_Flux_Limiter[k];
+#endif
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+        dst.ET[k]               = c.ET[k];
+#endif
+    }
+#ifdef TRANSPORT_SUBSTEP_DYN_IR_KAPPA_ONLY
+    dst.Rad_Kappa_IR = c.Rad_Kappa[RT_FREQ_BIN_INFRARED];
+#endif
+#ifdef RT_INFRARED
+    dst.Radiation_Temperature = c.Radiation_Temperature;
+#endif
+}
+
+static inline void pack_substep_cell_dyn_full(struct transport_substep_cell_compact &dst, const struct gas_cell_data &c)
 {
     for(int k = 0; k < N_RT_FREQ_BINS; k++) {
         dst.Rad_E_gamma_Pred[k] = c.Rad_E_gamma_Pred[k];
@@ -219,7 +248,7 @@ static inline void pack_substep_cell_full(struct transport_substep_cell_compact 
     if(c.FlagForConstrainedGradients == 0) {dst.ConditionNumber *= -1;}
 #endif
 #endif
-    pack_substep_cell_dyn(dst, c);
+    pack_substep_cell_dyn_full(dst, c);
 }
 
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
@@ -541,19 +570,20 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
     g_substep_dev_csr_active = 1;
 
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
-    /* Stage 2 (rank-local, amortized O(n_slots) gate): Compact HBM cell snapshot + pinned sparse-delta
-     * staging + pinned output buffer. Enabled when this rank's sub-step work amortizes the one-time
-     * O(n_slots) initial pack, so tiny-N steps do zero O(n_slots) work while busy ranks run sub-step 0
-     * AND all later sub-steps at full HBM bandwidth. */
+    /* Stage 2 (rank-local, amortized O(n_gas_slots) gate): Compact HBM cell snapshot + pinned sparse-delta
+     * staging + pinned output buffer. The initial pack only touches gas + ghosts (N_gas + num_ghosts),
+     * not dark matter or stars, so gate against n_gas_slots instead of total NumPart-sized n_slots. */
+    const int n_gas_slots_raw = N_gas + ((num_ghosts > 0) ? num_ghosts : 0);
+    const int n_gas_slots = (n_gas_slots_raw > 0 && n_gas_slots_raw < n_slots) ? n_gas_slots_raw : n_slots;
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
     const bool want_first_compact = (n_slots > 0 && n_rows_all >= 2048
                                      && csr_rows >= n_rows_all && csr_pairs >= n_pairs_all
-                                     && (total_later_rows + (long long)n_rows_all) >= (long long)n_slots / 4);
+                                     && (total_later_rows + (long long)n_rows_all) >= (long long)n_gas_slots / 4);
 #else
     const bool want_first_compact = false;
 #endif
     const bool want_later_compact = (n_slots > 0 && n_rows_later >= 2048
-                                     && total_later_rows >= (long long)n_slots / 2);
+                                     && total_later_rows >= (long long)n_gas_slots / 2);
     if(!want_first_compact && !want_later_compact) {
         return;
     }
@@ -1087,7 +1117,9 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
             for(int k = 0; k < N_RT_FREQ_BINS; k++) {
                 dst.Rad_E_gamma_Pred[k] = src.Rad_E_gamma_Pred[k];
                 dst.Rad_Flux_Pred[k]    = src.Rad_Flux_Pred[k];
+#ifndef TRANSPORT_SUBSTEP_DYN_IR_KAPPA_ONLY
                 dst.Rad_Kappa[k]        = src.Rad_Kappa[k];
+#endif
 #ifdef RT_FLUXLIMITER
                 dst.Rad_Flux_Limiter[k] = src.Rad_Flux_Limiter[k];
 #endif
@@ -1095,6 +1127,9 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
                 dst.ET[k]               = src.ET[k];
 #endif
             }
+#ifdef TRANSPORT_SUBSTEP_DYN_IR_KAPPA_ONLY
+            dst.Rad_Kappa[RT_FREQ_BIN_INFRARED] = src.Rad_Kappa_IR;
+#endif
 #ifdef RT_INFRARED
             dst.Radiation_Temperature = src.Radiation_Temperature;
 #endif
@@ -1109,6 +1144,9 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
 }
 #endif /* TRANSPORT_SUBCYCLE */
 
+static int g_hydro_eval_last_call_had_wakeup = 1;
+int hydro_evaluate_gpu_last_call_had_wakeup(void) {return g_hydro_eval_last_call_had_wakeup;}
+
 void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *CellP_host,
                         int num_total, int *active_indices_host, int num_active,
                         int64_t *csr_offsets_host, int *csr_neighbors_host, int64_t csr_total_pairs,
@@ -1117,6 +1155,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                         struct transport_level_rows levels, int direct_cellp_out)
 {
     GIZMO_GPU_ENSURE_ALL_FRESH();
+    g_hydro_eval_last_call_had_wakeup = 1;   /* conservative until this call confirms zero wakeups */
     struct hydro_data_out *out_host = (struct hydro_data_out *)out_host_void;
 #if defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && defined(TRANSPORT_SUBCYCLE)
     const bool use_cached_kernel = (substep_mode == HYDRO_PAIR_SUBSTEP_LATER && substep_geom != nullptr && csr_total_pairs <= substep_geom_pairs);
@@ -1549,6 +1588,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                     }
                 }
                 if(need_wakeup_host) {NeedToWakeupParticles_local = 1;}
+                g_hydro_eval_last_call_had_wakeup = need_wakeup_host ? 1 : 0;
                 hydro_substep_first_geom_release();
             } else if(n_wake < 1024) {
                 int need_wakeup_host = 0;
@@ -1564,6 +1604,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                     if(local_nw) {need_wakeup_host |= 1;}
                 }
                 if(need_wakeup_host) {NeedToWakeupParticles_local = 1;}
+                g_hydro_eval_last_call_had_wakeup = need_wakeup_host ? 1 : 0;
             } else {
                 gpu_particles_arena_set_site("density_gpu_hydro_wakeup");
                 gpu_particles_arena_acquire(num_total, P_host, CellP_host);
@@ -1602,6 +1643,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                                     P_gpu, CellP_gpu, d_tb_s, d_nw_s, kWakeupDirty, klevels);
                 });
                 if(*d_nw_s) {NeedToWakeupParticles_local = 1;}
+                g_hydro_eval_last_call_had_wakeup = (*d_nw_s != 0) ? 1 : 0;
                 if(P_gpu != P_host) {
                     for(int w = 0; w < n_wake; w++) {
                         const int aa = wakeup_rows[w];
@@ -1616,6 +1658,8 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 gizmo_gpu_free_device(d_wk_rows);
                 gpu_particles_arena_invalidate();
             }
+        } else {
+            g_hydro_eval_last_call_had_wakeup = 0;
         }
         return;
     }
@@ -2295,7 +2339,10 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
     }
 
     /* Copy wakeup flag back (Kokkos::fence() above guarantees visibility before read/return) */
-    if(d_NeedToWakeup && *d_NeedToWakeup) NeedToWakeupParticles_local = 1;
+    if(d_NeedToWakeup) {
+        if(*d_NeedToWakeup) {NeedToWakeupParticles_local = 1;}
+        g_hydro_eval_last_call_had_wakeup = (*d_NeedToWakeup != 0) ? 1 : 0;
+    }
 
     /* SPARSE scatter (replaces former full-num_total loop). The kernel writes
      * only P_gpu[j].wakeup (atomic_max) — and only for j's that appear in the CSR neighbors[].

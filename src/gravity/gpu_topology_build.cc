@@ -233,7 +233,7 @@ struct topo_build_ctx {
     const int                 *dni;
 };
 
-static int topo_acquire_(int npart, const struct unbind_data *mp, const char *site, struct topo_build_ctx *ctx)
+static int topo_acquire_(int npart, const struct unbind_data *mp, const char *site, struct topo_build_ctx *ctx, int peano_already_acquired)
 {
     /* Reset the subset map state first: any early-return failure below then
      * leaves an identity (safe) build, never a stale subset map from a prior
@@ -241,9 +241,13 @@ static int topo_acquire_(int npart, const struct unbind_data *mp, const char *si
     g_slot_map_active = 0;
     GIZMO_GPU_ENSURE_ALL_FRESH();
 
-    /* Acquire dependencies. */
-    int rc = gpu_peano_walk_acquire();
-    if(rc) {printf("gpu_topology_build: gpu_peano_walk_acquire failed\n"); return rc;}
+    /* Acquire dependencies. When called from gpu_topology_build_data_path(),
+     * force_treebuild_single() just acquired the peano-walk mirrors 24 lines earlier
+     * with no intervening mutation to TopNodes/DomainNodeIndex/DomainTask. */
+    if(!peano_already_acquired || !gpu_peano_walk_topnodes() || !gpu_peano_walk_domain_node_index()) {
+        int rc = gpu_peano_walk_acquire();
+        if(rc) {printf("gpu_topology_build: gpu_peano_walk_acquire failed\n"); return rc;}
+    }
     ctx->keys = gpu_morton_keys_acquire(npart);
     if(!ctx->keys) {return 1;}
 
@@ -422,7 +426,7 @@ extern "C" int gpu_topology_build_data_path(int npart, const struct unbind_data 
     /* A rank holding no particles runs this too, over zero particles: that leaves zero counts for the emit
      * instead of the previous build's. */
     struct topo_build_ctx ctx;
-    int rc = topo_acquire_(npart, mp, "gpu_topology_build_data_path", &ctx);
+    int rc = topo_acquire_(npart, mp, "gpu_topology_build_data_path", &ctx, /*peano_already_acquired=*/1);
     if(rc) {return rc;}
     Morton128                 *keys  = ctx.keys;
     struct particle_data      *P_dev = ctx.P_dev;
@@ -647,7 +651,7 @@ extern "C" int gpu_topology_prepare_retained_attachment(int npart, int topology_
     if(npart <= 0) {return 0;}
 
     struct topo_build_ctx ctx;
-    int rc = topo_acquire_(npart, NULL, "gpu_topology_prepare_retained_attachment", &ctx);
+    int rc = topo_acquire_(npart, NULL, "gpu_topology_prepare_retained_attachment", &ctx, /*peano_already_acquired=*/0);
     if(rc) {return rc;}
 
     const int *dtask = gpu_peano_walk_domain_task();

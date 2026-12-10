@@ -1013,7 +1013,7 @@ int force_treebuild_single(int npart, struct unbind_data *mp)
         if(gpu_peano_walk_acquire() != 0)
         {
             printf("force_treebuild_single: rank %d could not acquire the peano-walk mirrors. That is an allocation\n"
-                   "failure, not a shortage of tree nodes, so the build is not retried with a larger node arena.\n", ThisTask);
+                   "or upload failure, not a shortage of tree nodes, so the build is not retried with a larger node arena.\n", ThisTask);
             fflush(stdout);
             return FORCE_TREEBUILD_HARD_FAILURE;
         }
@@ -1276,7 +1276,6 @@ static int *pseudo_elem_offset_pending = NULL;
 static int *pseudo_recvcounts_pending = NULL;
 static int *pseudo_recvoffset_pending = NULL;
 static int  pseudo_segments_pending = 0;
-static MPI_Datatype pseudo_elem_type_pending = MPI_DATATYPE_NULL;
 
 static void force_exchange_pseudodata_post(int blocking);
 void force_exchange_pseudodata_issue(void) {force_exchange_pseudodata_post(0);}
@@ -1284,8 +1283,9 @@ void force_exchange_pseudodata_issue(void) {force_exchange_pseudodata_post(0);}
 /* Packs all segments owned by each rank into one contiguous run per rank so the entire
  * topleaf moment exchange runs as ONE collective instead of All.DomainSegmentsPerRank
  * separate collectives (32x fewer collective starts/progress contexts at 128 nodes).
- * blocking=1 (moment refresh) or sparse >GIZMO_ALLGATHERV_P2P_SPARSE_BYTES uses gizmo_mpi_allgatherv_typed();
- * nonblocking dense calls overlap a single MPI_Iallgatherv(MPI_BYTE) with LET exchange. */
+ * blocking=1 (moment refresh), sparse >GIZMO_ALLGATHERV_P2P_SPARSE_BYTES, dense power-of-2
+ * >GIZMO_ALLGATHERV_P2P_DENSE_BYTES, or >INT_MAX totals use gizmo_mpi_allgatherv_typed();
+ * smaller/non-power-of-2 nonblocking dense calls overlap a single MPI_Iallgatherv(MPI_BYTE). */
 static void force_exchange_pseudodata_post(int blocking)
 {
     /* Re-entrant issue() (a prior issue had no matching complete()): soft
@@ -1297,7 +1297,6 @@ static void force_exchange_pseudodata_post(int blocking)
     const int segments = All.DomainSegmentsPerRank;
     pseudo_segments_pending = segments;
     pseudo_request_pending = MPI_REQUEST_NULL;
-    pseudo_elem_type_pending = MPI_DATATYPE_NULL;
 
     int total_leaves = 0;
     for(int ta = 0; ta < NTask; ta++)
@@ -1406,13 +1405,17 @@ static void force_exchange_pseudodata_post(int blocking)
     if(total_leaves == 0) {return;}
 
     const uint64_t total_bytes = (uint64_t) total_leaves * (uint64_t) sizeof(struct DomainNODE);
-    if(blocking || (any_zero && total_bytes > GIZMO_ALLGATHERV_P2P_SPARSE_BYTES))
+    const int is_pow2 = (NTask > 1 && (NTask & (NTask - 1)) == 0);
+    if(blocking
+       || (any_zero && total_bytes > GIZMO_ALLGATHERV_P2P_SPARSE_BYTES)
+       || (is_pow2 && total_bytes > GIZMO_ALLGATHERV_P2P_DENSE_BYTES)
+       || (total_bytes > (uint64_t) INT_MAX))
     {
         gizmo_mpi_allgatherv_typed(MPI_IN_PLACE, 0, &DomainMoment[0],
                                    pseudo_recvcounts_pending, pseudo_elem_offset_pending,
                                    sizeof(struct DomainNODE), MPI_COMM_WORLD);
     }
-    else if(total_bytes <= (uint64_t) INT_MAX)
+    else
     {
         for(int ta = 0; ta < NTask; ta++)
         {
@@ -1422,19 +1425,6 @@ static void force_exchange_pseudodata_post(int blocking)
         MPI_Iallgatherv(MPI_IN_PLACE, 0, MPI_DATATYPE_NULL,
                         &DomainMoment[0], pseudo_recvcounts_pending, pseudo_recvoffset_pending,
                         MPI_BYTE, MPI_COMM_WORLD, &pseudo_request_pending);
-    }
-    else
-    {
-        int rc_t = MPI_SUCCESS;
-        if(sizeof(struct DomainNODE) > (size_t) INT_MAX)
-            gizmo_fatal_fast_exit(90009105, "force_exchange_pseudodata_post: DomainNODE exceeds INT_MAX");
-        if((rc_t = MPI_Type_contiguous((int) sizeof(struct DomainNODE), MPI_BYTE, &pseudo_elem_type_pending)) != MPI_SUCCESS)
-            gizmo_fatal_fast_exit(rc_t, "force_exchange_pseudodata_post: MPI_Type_contiguous failed");
-        if((rc_t = MPI_Type_commit(&pseudo_elem_type_pending)) != MPI_SUCCESS)
-            gizmo_fatal_fast_exit(rc_t, "force_exchange_pseudodata_post: MPI_Type_commit failed");
-        MPI_Iallgatherv(MPI_IN_PLACE, 0, MPI_DATATYPE_NULL,
-                        &DomainMoment[0], pseudo_recvcounts_pending, pseudo_elem_offset_pending,
-                        pseudo_elem_type_pending, MPI_COMM_WORLD, &pseudo_request_pending);
     }
 }
 
@@ -1456,11 +1446,6 @@ int force_exchange_pseudodata_complete(void)
     {
         MPI_Wait(&pseudo_request_pending, MPI_STATUS_IGNORE);
         pseudo_request_pending = MPI_REQUEST_NULL;
-    }
-    if(pseudo_elem_type_pending != MPI_DATATYPE_NULL)
-    {
-        MPI_Type_free(&pseudo_elem_type_pending);
-        pseudo_elem_type_pending = MPI_DATATYPE_NULL;
     }
 
     /* The segment count this exchange was posted with, not whatever it is now: the domain lists

@@ -1540,6 +1540,7 @@ static void domain_keep_owners_fill_seg_table(int n_segments, const int *seg_sta
  * leaving feasibility repair to the swap solver and memory-cap check). Returns 1 if a complete seed was formed,
  * 0 if no open rank remained. */
 static int domain_seed_owners_from_prefs(int multipledomains, const std::vector<double> &seg, int n_quantities,
+                                         const std::vector<double> &bound, const std::vector<double> &roundoff,
                                          const std::vector<int> &pref_owner, const std::vector<double> &pref_bytes,
                                          std::vector<int> &out_owner)
 {
@@ -1555,17 +1556,15 @@ static int domain_seed_owners_from_prefs(int multipledomains, const std::vector<
     const double cap_particles = DOMAIN_MEMORY_SAFETY_FRACTION * DomainMaxPartLocal;
     const double cap_gas       = DOMAIN_MEMORY_SAFETY_FRACTION * DomainMaxGasLocal;
     std::vector<int> per_task((size_t) NTask, 0);
-    std::vector<double> t_work((size_t) NTask, 0.0), t_load((size_t) NTask, 0.0), t_gas((size_t) NTask, 0.0);
-    double tot_work = 0.0, tot_load = 0.0, tot_gas = 0.0;
-    for(int s = 0; s < n_segments; s++)
+    /* Track ALL balanced quantities (work, load, gas work, gas load, per-timebin grav/hydro, subcycle)
+     * so overflow placement minimizes the true max normalized excess instead of only (work, load, gas). */
+    std::vector<double> t_held((size_t) NTask * (size_t) n_quantities, 0.0);
+    std::vector<double> inv_lim((size_t) n_quantities, 0.0);
+    for(int q = 0; q < n_quantities; q++)
     {
-        tot_work += seg[(size_t) s * (size_t) n_quantities + 0];
-        tot_load += seg[(size_t) s * (size_t) n_quantities + 1];
-        tot_gas  += seg[(size_t) s * (size_t) n_quantities + 3];
+        const double lim = bound[(size_t) q] + roundoff[(size_t) q];
+        inv_lim[(size_t) q] = (lim > 0.0) ? (1.0 / lim) : 0.0;
     }
-    const double inv_work = (tot_work > 0.0) ? (1.0 / tot_work) : 0.0;
-    const double inv_load = (tot_load > 0.0) ? (1.0 / tot_load) : 0.0;
-    const double inv_gas  = (tot_gas  > 0.0) ? (1.0 / tot_gas)  : 0.0;
 
     std::vector<int> overflow;
     overflow.reserve((size_t) n_segments);
@@ -1573,17 +1572,17 @@ static int domain_seed_owners_from_prefs(int multipledomains, const std::vector<
     {
         const int s = order[(size_t) idx];
         const int t = pref_owner[(size_t) s];
-        const double sw = seg[(size_t) s * (size_t) n_quantities + 0];
-        const double sl = seg[(size_t) s * (size_t) n_quantities + 1];
-        const double sg = seg[(size_t) s * (size_t) n_quantities + 3];
+        const double *srow = &seg[(size_t) s * (size_t) n_quantities];
+        const double sl = srow[1];
+        const double sg = srow[3];
         if(t >= 0 && t < NTask && per_task[(size_t) t] < multipledomains
-           && t_load[(size_t) t] + sl <= cap_particles && t_gas[(size_t) t] + sg <= cap_gas)
+           && t_held[(size_t) t * (size_t) n_quantities + 1] + sl <= cap_particles
+           && t_held[(size_t) t * (size_t) n_quantities + 3] + sg <= cap_gas)
         {
             out_owner[(size_t) s] = t;
             per_task[(size_t) t]++;
-            t_work[(size_t) t] += sw;
-            t_load[(size_t) t] += sl;
-            t_gas[(size_t) t]  += sg;
+            double *hrow = &t_held[(size_t) t * (size_t) n_quantities];
+            for(int q = 0; q < n_quantities; q++) {hrow[q] += srow[q];}
         }
         else
         {
@@ -1593,10 +1592,20 @@ static int domain_seed_owners_from_prefs(int multipledomains, const std::vector<
 
     if(!overflow.empty())
     {
+        std::vector<double> seg_heavy((size_t) n_segments, 0.0);
+        for(int s : overflow)
+        {
+            const double *srow = &seg[(size_t) s * (size_t) n_quantities];
+            double mx = 0.0;
+            for(int q = 0; q < n_quantities; q++)
+            {
+                const double v = srow[q] * inv_lim[(size_t) q];
+                if(v > mx) {mx = v;}
+            }
+            seg_heavy[(size_t) s] = mx;
+        }
         std::sort(overflow.begin(), overflow.end(), [&](int a, int b) {
-            const double wa = seg[(size_t) a * (size_t) n_quantities + 0] * inv_work + seg[(size_t) a * (size_t) n_quantities + 1] * inv_load;
-            const double wb = seg[(size_t) b * (size_t) n_quantities + 0] * inv_work + seg[(size_t) b * (size_t) n_quantities + 1] * inv_load;
-            if(wa != wb) {return wa > wb;}
+            if(seg_heavy[(size_t) a] != seg_heavy[(size_t) b]) {return seg_heavy[(size_t) a] > seg_heavy[(size_t) b];}
             return a < b;
         });
         std::vector<int> open_tasks;
@@ -1608,9 +1617,9 @@ static int domain_seed_owners_from_prefs(int multipledomains, const std::vector<
             const int s = overflow[oi];
             const size_t n_open = open_tasks.size();
             if(n_open == 0) {return 0;}
-            const double sw = seg[(size_t) s * (size_t) n_quantities + 0];
-            const double sl = seg[(size_t) s * (size_t) n_quantities + 1];
-            const double sg = seg[(size_t) s * (size_t) n_quantities + 3];
+            const double *srow = &seg[(size_t) s * (size_t) n_quantities];
+            const double sl = srow[1];
+            const double sg = srow[3];
             const size_t n_probe = (n_open < max_window) ? n_open : max_window;
             const size_t start_idx = (oi * 17ULL) % n_open;
             int best_fit = -1, best_any = -1;
@@ -1620,13 +1629,15 @@ static int domain_seed_owners_from_prefs(int multipledomains, const std::vector<
             {
                 const size_t pos = (start_idx + k) % n_open;
                 const int t = open_tasks[pos];
-                const double w_after = (t_work[(size_t) t] + sw) * inv_work;
-                const double l_after = (t_load[(size_t) t] + sl) * inv_load;
-                const double g_after = (t_gas[(size_t) t]  + sg) * inv_gas;
-                double sc = w_after;
-                if(l_after > sc) {sc = l_after;}
-                if(g_after > sc) {sc = g_after;}
-                const int fits = (t_load[(size_t) t] + sl <= cap_particles && t_gas[(size_t) t] + sg <= cap_gas) ? 1 : 0;
+                const double *hrow = &t_held[(size_t) t * (size_t) n_quantities];
+                double sc = 0.0;
+                for(int q = 0; q < n_quantities; q++)
+                {
+                    if(inv_lim[(size_t) q] <= 0.0) {continue;}
+                    const double r_after = (hrow[q] + srow[q]) * inv_lim[(size_t) q];
+                    if(r_after > sc) {sc = r_after;}
+                }
+                const int fits = (hrow[1] + sl <= cap_particles && hrow[3] + sg <= cap_gas) ? 1 : 0;
                 if(fits && (best_fit < 0 || sc < score_fit || (sc == score_fit && t < best_fit)))
                 {
                     best_fit = t; best_fit_pos = pos; score_fit = sc;
@@ -1640,9 +1651,8 @@ static int domain_seed_owners_from_prefs(int multipledomains, const std::vector<
             const size_t chosen_pos = (best_fit >= 0) ? best_fit_pos : best_any_pos;
             out_owner[(size_t) s] = chosen;
             per_task[(size_t) chosen]++;
-            t_work[(size_t) chosen] += sw;
-            t_load[(size_t) chosen] += sl;
-            t_gas[(size_t) chosen]  += sg;
+            double *hrow = &t_held[(size_t) chosen * (size_t) n_quantities];
+            for(int q = 0; q < n_quantities; q++) {hrow[q] += srow[q];}
             if(per_task[(size_t) chosen] >= multipledomains)
             {
                 open_tasks[chosen_pos] = open_tasks.back();
@@ -2243,7 +2253,7 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                     pref_owner[(size_t) s] = best_r;
                     pref_bytes[(size_t) s] = best_b;
                 }
-                if(domain_seed_owners_from_prefs(multipledomains, seg_tbl, n_quantities, pref_owner, pref_bytes, init_fresh_owner)
+                if(domain_seed_owners_from_prefs(multipledomains, seg_tbl, n_quantities, bound, roundoff, pref_owner, pref_bytes, init_fresh_owner)
                    && domain_targeted_keep_owners_solve(multipledomains, seg_tbl, n_quantities, bound, roundoff,
                                                         init_fresh_owner, pref_owner, pref_bytes, cand2_owner)
                    && domain_candidate_fits_memory(multipledomains, seg_tbl, n_quantities, cand2_owner))
@@ -2362,7 +2372,7 @@ static int domain_full_keep_owners(int multipledomains, const int *fresh_start, 
         {
             domain_keep_owners_baseline_bounds(n_quantities, base_quantities, has_subcycle, bound, roundoff);
             domain_keep_owners_fill_seg_table(n_segments, fresh_start, fresh_end, n_quantities, base_quantities, has_subcycle, seg_fresh);
-            if(domain_seed_owners_from_prefs(multipledomains, seg_fresh, n_quantities, pref_owner, pref_bytes, init_owner)
+            if(domain_seed_owners_from_prefs(multipledomains, seg_fresh, n_quantities, bound, roundoff, pref_owner, pref_bytes, init_owner)
                && domain_targeted_keep_owners_solve(multipledomains, seg_fresh, n_quantities, bound, roundoff,
                                                     init_owner, pref_owner, pref_bytes, cand_owner)
                && domain_candidate_fits_memory(multipledomains, seg_fresh, n_quantities, cand_owner))
@@ -5565,22 +5575,22 @@ void domain_sumCost(void)
   #define DOMAIN_SUMCOST_SUBCYCLE_PART(n, no, wk, wsub, add_to_wk)
 #endif
 #if defined(DOMAIN_TIMEBINS) && (DOMAIN_TIMEBINS == 1)
-  #define DOMAIN_SUMCOST_PARTICLE_BODY(n, no, wk, wkg, cnt, cntg) \
+  #define DOMAIN_SUMCOST_PARTICLE_BODY(n, no, stride, wk, wkg, cnt, cntg) \
     { const double grav_work_ = domain_gravity_work(n), stellar_work_ = domain_stellar_work(n); \
       const int grav_bin_ = domain_work_bin(P[n].MinGravWorkBin, P[n].TimeBin); \
       const int lg_ = domain_timebin_last_k_lookup(last_k_for_bin, grav_bin_, ntb); \
-      if(lg_ >= 0 && grav_work_ > 0.0) {my_binGravCost[(size_t) lg_ * (size_t) NTopleaves + (size_t) no] += (float) grav_work_;} \
+      if(lg_ >= 0 && grav_work_ > 0.0) {my_binGravCost[(size_t) lg_ * (size_t) (stride) + (size_t) (no)] += (float) grav_work_;} \
       if(stellar_work_ > 0.0) { \
           const int ls_ = domain_timebin_last_k_lookup(last_k_for_bin, domain_stellar_work_bin(n), ntb); \
-          if(ls_ >= 0) {my_binGravCost[(size_t) ls_ * (size_t) NTopleaves + (size_t) no] += (float) stellar_work_;} } \
+          if(ls_ >= 0) {my_binGravCost[(size_t) ls_ * (size_t) (stride) + (size_t) (no)] += (float) stellar_work_;} } \
       if(P[n].Type == 0) { \
           const int lh_ = domain_timebin_last_k_lookup(last_k_for_bin, domain_work_bin(CellP[n].MinHydroWorkBin, P[n].TimeBin), ntb); \
-          if(lh_ >= 0) {my_binHydroCost[(size_t) lh_ * (size_t) NTopleaves + (size_t) no] += (float) domain_hydro_bin_work(n);} \
+          if(lh_ >= 0) {my_binHydroCost[(size_t) lh_ * (size_t) (stride) + (size_t) (no)] += (float) domain_hydro_bin_work(n);} \
           wkg[no] += particle_hydro_cost[n]; cntg[no] += 1; } \
       DOMAIN_SUMCOST_SUBCYCLE_PART(n, no, wk, my_workSubcycle, 0) \
       cnt[no] += 1; }
 #else
-  #define DOMAIN_SUMCOST_PARTICLE_BODY(n, no, wk, wkg, cnt, cntg) \
+  #define DOMAIN_SUMCOST_PARTICLE_BODY(n, no, stride, wk, wkg, cnt, cntg) \
     { wk[no] += particle_total_cost[n]; \
       DOMAIN_SUMCOST_SUBCYCLE_PART(n, no, wk, my_workSubcycle, 0) \
       cnt[no] += 1; \
@@ -5590,149 +5600,218 @@ void domain_sumCost(void)
   int parallel_ran = 0;
 #ifdef _OPENMP
   const int nth = omp_get_max_threads();
-  if(nth > 1 && NTopleaves > 0 && gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, NumPart))
+  if(nth > 1 && NTopleaves > 0 && pleaf_out != NULL && gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, NumPart))
   {
+    /* Compact touched-leaf per-thread histograms: each rank's particles only touch ~NTopleaves/NTask
+     * leaves (e.g. ~600 out of 587,000 at 1,024 ranks). Histogramming into dense [0..k_touched)
+     * shrinks per-thread buffers from ~674 MB (transient malloc/memset/free thrash) to <1 MB
+     * (L2-resident, always retained), then scatters into the exact dense MPI_Allreduce arrays in
+     * deterministic ascending thread order. */
+    std::vector<unsigned char> leaf_touched;
+    std::vector<int> leaf_to_dense;
+    std::vector<int> dense_to_leaf;
+    bool compact_ok = true;
+    try {
+      leaf_touched.assign((size_t) NTopleaves, 0);
+      leaf_to_dense.resize((size_t) NTopleaves);
+    } catch(const std::bad_alloc &) {
+      compact_ok = false;
+    }
+    if(compact_ok)
+    {
+      #pragma omp parallel for schedule(static) num_threads(nth)
+      for(int p = 0; p < NumPart; p++)
+      {
+#ifdef SUBFIND
+        if(GrNr >= 0 && P[p].GrNr != GrNr) {pleaf_out[p] = -1; continue;}
+#endif
+        const int leaf = domain_toptree_leaf(Key[p], topNodes);
+        pleaf_out[p] = leaf;
+        if(leaf >= 0 && leaf < NTopleaves) {__atomic_store_n(&leaf_touched[(size_t) leaf], (unsigned char) 1, __ATOMIC_RELAXED);}
+      }
+      int k_touched = 0;
+      for(int l = 0; l < NTopleaves; l++) {if(leaf_touched[(size_t) l]) {k_touched++;}}
+      try {
+        dense_to_leaf.resize((size_t) k_touched);
+      } catch(const std::bad_alloc &) {
+        compact_ok = false;
+      }
+      if(compact_ok)
+      {
+        int d_idx = 0;
+        for(int l = 0; l < NTopleaves; l++)
+        {
+          if(leaf_touched[(size_t) l])
+          {
+            leaf_to_dense[(size_t) l] = d_idx;
+            dense_to_leaf[(size_t) d_idx] = l;
+            d_idx++;
+          }
+          else
+          {
+            leaf_to_dense[(size_t) l] = -1;
+          }
+        }
+        const size_t k_stride = (size_t) (k_touched > 0 ? k_touched : 1);
 #if (DOMAIN_TIMEBINS == 1)
-    const size_t bin_elems = (size_t) ntb * (size_t) NTopleaves;
-    size_t flt_per_thr = 2 * (size_t) NTopleaves + 2 * bin_elems;
+        const size_t bin_elems_k = (size_t) ntb * k_stride;
+        size_t flt_per_thr = 2 * k_stride + 2 * bin_elems_k;
 #else
-    size_t flt_per_thr = 2 * (size_t) NTopleaves;
+        size_t flt_per_thr = 2 * k_stride;
 #endif
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-    const size_t sub_off = flt_per_thr;
-    flt_per_thr += (size_t) NTopleaves;
+        const size_t sub_off = flt_per_thr;
+        flt_per_thr += k_stride;
 #endif
-    const size_t int_per_thr = 2 * (size_t) NTopleaves;
-    const size_t want_flt = (size_t) nth * flt_per_thr;
-    const size_t want_int = (size_t) nth * int_per_thr;
-    const size_t want_bytes = want_flt * sizeof(float) + want_int * sizeof(int);
+        const size_t int_per_thr = 2 * k_stride;
+        const size_t want_flt = (size_t) nth * flt_per_thr;
+        const size_t want_int = (size_t) nth * int_per_thr;
+        const size_t want_bytes = want_flt * sizeof(float) + want_int * sizeof(int);
 
-    float *flt_buf = NULL;
-    int   *int_buf = NULL;
-    int    transient = 0;
-    if(want_flt <= g_sumcost_flt_cap && want_int <= g_sumcost_int_cap && g_sumcost_flt && g_sumcost_int)
-    {
-      flt_buf = g_sumcost_flt;
-      int_buf = g_sumcost_int;
-    }
-    else
-    {
-      /* Release any undersized cached per-thread buffers (without touching g_bin_cost_buf/pleaf_out). */
-      free(g_sumcost_flt); g_sumcost_flt = NULL; g_sumcost_flt_cap = 0;
-      free(g_sumcost_int); g_sumcost_int = NULL; g_sumcost_int_cap = 0;
-      if(want_bytes <= GIZMO_SUMCOST_RETAIN_CAP_BYTES)
-      {
-        flt_buf = (float *) malloc(want_flt * sizeof(float));
-        int_buf = (int *)   malloc(want_int * sizeof(int));
-        if(flt_buf && int_buf)
+        float *flt_buf = NULL;
+        int   *int_buf = NULL;
+        int    transient = 0;
+        if(want_flt <= g_sumcost_flt_cap && want_int <= g_sumcost_int_cap && g_sumcost_flt && g_sumcost_int)
         {
-          g_sumcost_flt = flt_buf; g_sumcost_flt_cap = want_flt;
-          g_sumcost_int = int_buf; g_sumcost_int_cap = want_int;
+          flt_buf = g_sumcost_flt;
+          int_buf = g_sumcost_int;
         }
         else
         {
-          free(flt_buf); free(int_buf);
-          flt_buf = NULL; int_buf = NULL;
+          free(g_sumcost_flt); g_sumcost_flt = NULL; g_sumcost_flt_cap = 0;
+          free(g_sumcost_int); g_sumcost_int = NULL; g_sumcost_int_cap = 0;
+          if(want_bytes <= GIZMO_SUMCOST_RETAIN_CAP_BYTES)
+          {
+            flt_buf = (float *) malloc(want_flt * sizeof(float));
+            int_buf = (int *)   malloc(want_int * sizeof(int));
+            if(flt_buf && int_buf)
+            {
+              g_sumcost_flt = flt_buf; g_sumcost_flt_cap = want_flt;
+              g_sumcost_int = int_buf; g_sumcost_int_cap = want_int;
+            }
+            else
+            {
+              free(flt_buf); free(int_buf);
+              flt_buf = NULL; int_buf = NULL;
+            }
+          }
+          else
+          {
+            flt_buf = (float *) malloc(want_flt * sizeof(float));
+            int_buf = (int *)   malloc(want_int * sizeof(int));
+            if(flt_buf && int_buf) {transient = 1;}
+            else {free(flt_buf); free(int_buf); flt_buf = NULL; int_buf = NULL;}
+          }
         }
-      }
-      else
-      {
-        flt_buf = (float *) malloc(want_flt * sizeof(float));
-        int_buf = (int *)   malloc(want_int * sizeof(int));
-        if(flt_buf && int_buf) {transient = 1;}
-        else {free(flt_buf); free(int_buf); flt_buf = NULL; int_buf = NULL;}
-      }
-    }
 
-    if(flt_buf && int_buf)
-    {
-      #pragma omp parallel num_threads(nth)
-      {
-        const int n_actual = omp_get_num_threads();
-        const int tid = omp_get_thread_num();
-        float *my_flt = flt_buf + (size_t) tid * flt_per_thr;
-        int   *my_int = int_buf + (size_t) tid * int_per_thr;
-        memset(my_flt, 0, flt_per_thr * sizeof(float));
-        memset(my_int, 0, int_per_thr * sizeof(int));
-
-        float *my_domainWork    = my_flt;
-        float *my_domainWorkGas = my_flt + NTopleaves;
-        int   *my_domainCount    = my_int;
-        int   *my_domainCountGas = my_int + NTopleaves;
+        if(flt_buf && int_buf)
+        {
+          #pragma omp parallel num_threads(nth)
+          {
+            const int n_actual = omp_get_num_threads();
+            const int tid = omp_get_thread_num();
+            /* Parallel zero of dense rank output arrays + tiny L2-resident thread histograms. */
+            #pragma omp for schedule(static) nowait
+            for(int k_ = 0; k_ < NTopleaves; k_++)
+            {
+              local_domainWork[k_]     = 0.0f;
+              local_domainWorkGas[k_]  = 0.0f;
+              local_domainCount[k_]    = 0;
+              local_domainCountGas[k_] = 0;
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+              domainWorkSubcycle[k_]   = 0.0f;
+#endif
+            }
 #if (DOMAIN_TIMEBINS == 1)
-        float *my_binGravCost  = my_flt + 2 * (size_t) NTopleaves;
-        float *my_binHydroCost = my_binGravCost + bin_elems;
+            const size_t full_bin_elems = (size_t) ntb * (size_t) NTopleaves;
+            #pragma omp for schedule(static) nowait
+            for(size_t k_ = 0; k_ < full_bin_elems; k_++)
+            {
+              domainBinGravCost[k_]  = 0.0f;
+              domainBinHydroCost[k_] = 0.0f;
+            }
+#endif
+            float *my_flt = flt_buf + (size_t) tid * flt_per_thr;
+            int   *my_int = int_buf + (size_t) tid * int_per_thr;
+            memset(my_flt, 0, flt_per_thr * sizeof(float));
+            memset(my_int, 0, int_per_thr * sizeof(int));
+
+            float *my_domainWork    = my_flt;
+            float *my_domainWorkGas = my_flt + k_stride;
+            int   *my_domainCount    = my_int;
+            int   *my_domainCountGas = my_int + k_stride;
+#if (DOMAIN_TIMEBINS == 1)
+            float *my_binGravCost  = my_flt + 2 * k_stride;
+            float *my_binHydroCost = my_binGravCost + bin_elems_k;
 #endif
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-        float *my_workSubcycle = my_flt + sub_off;
+            float *my_workSubcycle = my_flt + sub_off;
 #endif
 
-        #pragma omp for schedule(static)
-        for(int p = 0; p < NumPart; p++)
-        {
-#ifdef SUBFIND
-          if(GrNr >= 0 && P[p].GrNr != GrNr) {if(pleaf_out) {pleaf_out[p] = -1;} continue;}
-#endif
-          int leaf = domain_toptree_leaf(Key[p], topNodes);
-          if(pleaf_out) {pleaf_out[p] = leaf;}
-          DOMAIN_SUMCOST_PARTICLE_BODY(p, leaf, my_domainWork, my_domainWorkGas, my_domainCount, my_domainCountGas)
-        }
+            #pragma omp for schedule(static)
+            for(int p = 0; p < NumPart; p++)
+            {
+              const int leaf = pleaf_out[p];
+              if(leaf < 0 || leaf >= NTopleaves) {continue;}
+              const int d = leaf_to_dense[(size_t) leaf];
+              if(d < 0) {continue;}
+              DOMAIN_SUMCOST_PARTICLE_BODY(p, d, k_stride, my_domainWork, my_domainWorkGas, my_domainCount, my_domainCountGas)
+            }
 
-        /* Parallel striped reduction in exact ascending thread order (0..n_actual-1) so float
-           sums remain bit-for-bit deterministic for a given thread count without serializing
-           threads behind per-thread barriers. */
-        #pragma omp for schedule(static)
-        for(int k_ = 0; k_ < NTopleaves; k_++)
-        {
-          float sw = 0, swg = 0;
-          int   sc = 0, scg = 0;
-          for(int t_ = 0; t_ < n_actual; t_++)
-          {
-            const float *tf = flt_buf + (size_t) t_ * flt_per_thr;
-            const int   *ti = int_buf + (size_t) t_ * int_per_thr;
-            sw  += tf[k_];
-            swg += tf[NTopleaves + k_];
-            sc  += ti[k_];
-            scg += ti[NTopleaves + k_];
-          }
-          local_domainWork[k_]    = sw;
-          local_domainWorkGas[k_] = swg;
-          local_domainCount[k_]    = sc;
-          local_domainCountGas[k_] = scg;
-        }
-#if (DOMAIN_TIMEBINS == 1)
-        const size_t b_off_g = 2 * (size_t) NTopleaves;
-        const size_t b_off_h = b_off_g + bin_elems;
-        #pragma omp for schedule(static)
-        for(size_t k_ = 0; k_ < bin_elems; k_++)
-        {
-          float sg = 0, sh = 0;
-          for(int t_ = 0; t_ < n_actual; t_++)
-          {
-            const float *tf = flt_buf + (size_t) t_ * flt_per_thr;
-            sg += tf[b_off_g + k_];
-            sh += tf[b_off_h + k_];
-          }
-          domainBinGravCost[k_]  = sg;
-          domainBinHydroCost[k_] = sh;
-        }
-#endif
+            /* Implicit barrier above guarantees BOTH dense zeroing and per-thread histograms finished.
+             * Reduce ONLY the k_touched entries in exact ascending thread order (0..n_actual-1). */
+            #pragma omp for schedule(static)
+            for(int d = 0; d < k_touched; d++)
+            {
+              const int leaf = dense_to_leaf[(size_t) d];
+              float sw = 0.0f, swg = 0.0f;
+              int   sc = 0, scg = 0;
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-        #pragma omp for schedule(static)
-        for(int k_ = 0; k_ < NTopleaves; k_++)
-        {
-          float ssub = 0;
-          for(int t_ = 0; t_ < n_actual; t_++)
-          {
-            const float *tf = flt_buf + (size_t) t_ * flt_per_thr;
-            ssub += tf[sub_off + (size_t) k_];
-          }
-          domainWorkSubcycle[k_] = ssub;
-        }
+              float ssub = 0.0f;
 #endif
+              for(int t_ = 0; t_ < n_actual; t_++)
+              {
+                const float *tf = flt_buf + (size_t) t_ * flt_per_thr;
+                const int   *ti = int_buf + (size_t) t_ * int_per_thr;
+                sw  += tf[d];
+                swg += tf[k_stride + (size_t) d];
+                sc  += ti[d];
+                scg += ti[k_stride + (size_t) d];
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+                ssub += tf[sub_off + (size_t) d];
+#endif
+              }
+              local_domainWork[leaf]     = sw;
+              local_domainWorkGas[leaf]  = swg;
+              local_domainCount[leaf]    = sc;
+              local_domainCountGas[leaf] = scg;
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+              domainWorkSubcycle[leaf]   = ssub;
+#endif
+#if (DOMAIN_TIMEBINS == 1)
+              const size_t b_off_g = 2 * k_stride;
+              const size_t b_off_h = b_off_g + bin_elems_k;
+              for(int b_ = 0; b_ < ntb; b_++)
+              {
+                const size_t kd = (size_t) b_ * k_stride + (size_t) d;
+                float sg = 0.0f, sh = 0.0f;
+                for(int t_ = 0; t_ < n_actual; t_++)
+                {
+                  const float *tf = flt_buf + (size_t) t_ * flt_per_thr;
+                  sg += tf[b_off_g + kd];
+                  sh += tf[b_off_h + kd];
+                }
+                const size_t kl = (size_t) b_ * (size_t) NTopleaves + (size_t) leaf;
+                domainBinGravCost[kl]  = sg;
+                domainBinHydroCost[kl] = sh;
+              }
+#endif
+            }
+          }
+          if(transient) {free(flt_buf); free(int_buf);}
+          parallel_ran = 1;
+        }
       }
-      if(transient) {free(flt_buf); free(int_buf);}
-      parallel_ran = 1;
     }
   }
 #endif
@@ -5765,7 +5844,7 @@ void domain_sumCost(void)
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
       float *my_workSubcycle = domainWorkSubcycle;
 #endif
-      DOMAIN_SUMCOST_PARTICLE_BODY(n, leaf, local_domainWork, local_domainWorkGas, local_domainCount, local_domainCountGas)
+      DOMAIN_SUMCOST_PARTICLE_BODY(n, leaf, NTopleaves, local_domainWork, local_domainWorkGas, local_domainCount, local_domainCountGas)
     }
   }
   if(pleaf_out) {g_domain_particle_leaf_n = NumPart; g_domain_particle_leaf_valid = 1;}

@@ -975,7 +975,9 @@ void find_next_sync_point_and_drift(void)
     else {All.Time = All.TimeBegin + All.Ti_Current * All.Timebase_interval;}
 
   set_cosmo_factors_for_current_time();
-  gizmo_gpu_sync_all();
+  /* Every GPU dispatch refreshes All lazily via GIZMO_GPU_ENSURE_ALL_FRESH(), and
+   * All.TimeStep / NumForcesSinceLastTreeBuild / HighestActiveTimeBin are updated
+   * immediately below, so an eager gizmo_gpu_sync_all() here would only add fences. */
 #ifdef BOX_SHEARING
     calc_shearing_box_pos_offset();
 #endif

@@ -82,6 +82,11 @@ void ghost_writeback_begin_bundle(const struct ghost_writeback_bundle *bundle)
 
 void ghost_writeback_end_bundle(const struct ghost_writeback_bundle *bundle)
 {
+    ghost_writeback_end_bundle_ex(bundle, 0);
+}
+
+void ghost_writeback_end_bundle_ex(const struct ghost_writeback_bundle *bundle, int skip_local_scan)
+{
     if (!bundle || bundle->n_callbacks == 0) return;  /* strict no-op */
 
     /* Always register the writeback when the bundle is non-empty, even on
@@ -120,10 +125,10 @@ void ghost_writeback_end_bundle(const struct ghost_writeback_bundle *bundle)
      * OpenMP thread is caught in-region and falls back cleanly to the serial pass. */
     struct WritebackHit { int g; int c; };
     std::vector<std::vector<WritebackHit>> thread_hits;
-    bool have_compact_hits = false;
+    bool have_compact_hits = (skip_local_scan != 0);
 
 #ifdef _OPENMP
-    const int use_omp = (send_count != NULL && num_ghosts > 0
+    const int use_omp = (!skip_local_scan && send_count != NULL && num_ghosts > 0
                          && gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) num_ghosts));
 #else
     const int use_omp = 0;
