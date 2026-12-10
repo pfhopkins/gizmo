@@ -2472,7 +2472,7 @@ template <typename F> static inline void nlr_mode_a_team_launch(const char *tag,
  *
  * Keyed on structural properties -- execution space, the Spec's assignment
  * policy, its search_mode, and sizeof(AccumData) -- plus optional mean row degree
- * (num_active / total_pairs) for HIP run_mode_a SYMMETRIC wavefront packing. No
+ * (total_pairs / num_active) for HIP run_mode_a SYMMETRIC wavefront packing. No
  * caller name appears here, so width selection stays resolved in one place.
  *
  * The Kokkos bound is applied last and is a LEGALITY clamp: it reports the

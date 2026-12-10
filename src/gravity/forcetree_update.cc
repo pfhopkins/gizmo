@@ -793,6 +793,12 @@ void gravity_flush_pending_motion_bounds(void)
         if(counts[ta] < 0) {any_stop = 1; counts[ta] = -counts[ta] - 1;}
         total += counts[ta];
     }
+    if(any_stop) {
+        myfree(counts);
+        gravity_clear_pending_motion_bounds();
+        gizmo_exit_bad_stop_if_requested("kicks:after_motion_bounds");
+        return;
+    }
     if(total > 0)
     {
         struct NodeBound {int node; int placed; MyFloat vmax; MyFloat cover; /* gravity_note_set_positions */
@@ -844,9 +850,6 @@ void gravity_flush_pending_motion_bounds(void)
     }
     myfree(counts);
     gravity_clear_pending_motion_bounds();
-    if(any_stop) {
-        gizmo_exit_bad_stop_if_requested("kicks:after_motion_bounds");
-    }
 }
 
 void force_finish_kick_nodes(void)

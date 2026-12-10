@@ -353,10 +353,15 @@ static void let_payload_targets(struct LETPerRankPayload *out)
     (void) threaded;
 #endif
 
-    /* Fast path: copy the GPU topology build's particle->topleaf table via one bulk D2H DMA
-     * and verify Father[] ancestry against DomainNodeIndex[pre_tl]. */
+    /* Fast path: read the topology build's particle->topleaf table directly on CPU Kokkos
+     * builds (zero copy) or via one bulk D2H DMA on GPU builds, verifying Father[] ancestry
+     * against DomainNodeIndex[pre_tl]. */
     int *tl_lookup = NULL;
-    const int have_fast_pt = (n > 0 && gpu_topology_build_copy_particle_topleaf(g_lp_tl, n)) ? 1 : 0;
+    const int *fast_pt_src = (n > 0) ? gpu_topology_build_particle_topleaf_host_ptr(n) : NULL;
+    if(!fast_pt_src && n > 0 && gpu_topology_build_copy_particle_topleaf(g_lp_tl, n)) {
+        fast_pt_src = g_lp_tl;
+    }
+    const int have_fast_pt = (fast_pt_src != NULL) ? 1 : 0;
     if(!have_fast_pt)
     {
         tl_lookup = (int *) mymalloc("LET_tl_lookup_scalars", (size_t) MaxNodes * sizeof(int));
@@ -382,7 +387,7 @@ static void let_payload_targets(struct LETPerRankPayload *out)
     for(int i = 0; i < n; i++)
     {
         double oa = 0, soft = 0, disp = 0;
-        const int pre_tl = have_fast_pt ? g_lp_tl[i] : -1;
+        const int pre_tl = have_fast_pt ? fast_pt_src[i] : -1;
         const int tl = let_target_classify(i, tl_lookup, pre_tl, &oa, &soft, &disp);
         g_lp_tl[i] = tl;
         if(tl == LET_TARGET_UNBUCKETABLE) {n_unbucketable++; if(i < first_unbucketable) first_unbucketable = i; continue;}
@@ -4500,31 +4505,34 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
 #endif
     }
 #if TREE_LEAF_BUCKET_SIZE > 1
-    /* Bulk D2H snapshot of soa->suns_backup into host DRAM once per pack when the current tree
-     * has multi-particle leaves, enough exchange work to amortize the copy, and verified node
-     * host-memory headroom (collective gizmo_node_headroom_admits + 128 MiB/rank cap); otherwise
-     * let_bucket_members() falls back to direct reads. */
+    /* Bulk D2H snapshot of soa->suns_backup into host DRAM once per pack on GPU builds when
+     * the current tree has multi-particle leaves, enough exchange work to amortize the copy,
+     * and verified node host-memory headroom (collective gizmo_node_headroom_admits + 128 MiB/rank
+     * cap). Bypassed completely (zero copy, zero reductions) on CPU-only Kokkos builds. */
     g_let_suns_host_nodes = 0;
-    const bool want_suns_host = (!g_let_pack_oom && n_workers > 0
-                                 && gpu_topology_build_had_multi_particle_leaves()
-                                 && n_cover_dest >= 2 && (int) own_topleaves.size() >= 16
-                                 && Numnodestree > 0
-                                 && (size_t) Numnodestree <= ((128ULL << 20) / (8 * sizeof(int))));
-    const size_t suns_need_bytes = want_suns_host ? ((size_t) Numnodestree * 8 * sizeof(int)) : 0;
-    const int suns_host_admitted = gizmo_node_headroom_admits((long long) suns_need_bytes);
-    if(want_suns_host && suns_host_admitted)
+    if(gpu_gravity_tree_suns_is_device_resident())
     {
-        try {
-            const size_t need_ints = (size_t) Numnodestree * 8;
-            g_let_suns_host.clear();
-            g_let_suns_host.resize(need_ints);
-            if(gpu_gravity_tree_copy_suns_to_host(g_let_suns_host.data(), Numnodestree))
-                {g_let_suns_host_nodes = Numnodestree;}
-            else
-                {std::vector<int>().swap(g_let_suns_host);}
-        } catch(const std::bad_alloc &) {
-            std::vector<int>().swap(g_let_suns_host);
-            g_let_suns_host_nodes = 0;
+        const bool want_suns_host = (!g_let_pack_oom && n_workers > 0
+                                     && gpu_topology_build_had_multi_particle_leaves()
+                                     && n_cover_dest >= 2 && (int) own_topleaves.size() >= 16
+                                     && Numnodestree > 0
+                                     && (size_t) Numnodestree <= ((128ULL << 20) / (8 * sizeof(int))));
+        const size_t suns_need_bytes = want_suns_host ? ((size_t) Numnodestree * 8 * sizeof(int)) : 0;
+        const int suns_host_admitted = gizmo_node_headroom_admits((long long) suns_need_bytes);
+        if(want_suns_host && suns_host_admitted)
+        {
+            try {
+                const size_t need_ints = (size_t) Numnodestree * 8;
+                g_let_suns_host.clear();
+                g_let_suns_host.resize(need_ints);
+                if(gpu_gravity_tree_copy_suns_to_host(g_let_suns_host.data(), Numnodestree))
+                    {g_let_suns_host_nodes = Numnodestree;}
+                else
+                    {std::vector<int>().swap(g_let_suns_host);}
+            } catch(const std::bad_alloc &) {
+                std::vector<int>().swap(g_let_suns_host);
+                g_let_suns_host_nodes = 0;
+            }
         }
     }
 #endif

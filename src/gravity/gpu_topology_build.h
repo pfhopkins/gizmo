@@ -57,6 +57,8 @@ const int *gpu_topology_build_particle_topleaf(void);
  * populated it (g_bfs_num_levels > 0 && mp == NULL && npart matches). Returns 1 on success,
  * 0 if unavailable so caller falls back to walking Father[] through tl_lookup. */
 int gpu_topology_build_copy_particle_topleaf(int *dst_host, int npart);
+/* Zero-copy host pointer to particle_topleaf[0..npart) on CPU-only Kokkos builds; NULL on GPU builds. */
+const int *gpu_topology_build_particle_topleaf_host_ptr(int npart);
 
 /* BFS topology emission: take the Morton-sorted-per-topleaf
  * data laid out by gpu_topology_build_data_path and emit internal-node

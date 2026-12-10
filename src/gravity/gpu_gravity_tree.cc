@@ -18,6 +18,7 @@
 #include "../declarations/allvars.h"
 #include "../core/gizmo_fatal.h"
 #include "../declarations/gpu_error_check.h"
+#include "../declarations/gpu_dispatch_templates.h"   /* gizmo_gpu_default_space_is_host */
 #include "gpu_gravity_tree.h"
 #include "gpu_topology_finalize.h"   /* gizmo_gpu_prepare_shared_for_free */
 #include "forcetree.h"   /* force_treebuild_generation() — SoA-drift stamp invalidation key */
@@ -557,6 +558,11 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
     soa_capacity_ = min_nodes;
     soa_valid_    = 1;
     return 1;
+}
+
+extern "C" int gpu_gravity_tree_suns_is_device_resident(void)
+{
+    return gizmo_gpu_default_space_is_host() ? 0 : 1;
 }
 
 extern "C" int gpu_gravity_tree_copy_suns_to_host(int *dst_host, int n_nodes)

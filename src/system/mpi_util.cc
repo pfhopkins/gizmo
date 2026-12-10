@@ -15,7 +15,10 @@
 #include <stdlib.h>
 #include <stdio.h>
 #if defined(__linux__)
+#include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/statvfs.h>
+#include <unistd.h>
 #endif
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
@@ -208,13 +211,13 @@ int MPI_Sendrecv_into_particle_storage(void *sendbuf0, size_t sendcount, MPI_Dat
  *   - comm == MPI_COMM_WORLD
  *   - total_bytes in [4 MiB, 512 MiB]
  *   - uniform ppn > 1, power-of-2 n_nodes > 1, contiguous-by-node rank layout
- *   - collective preflight verifies shared-memory backing headroom (/dev/shm
- *     and MemAvailable on Linux) BEFORE calling MPI_Win_allocate_shared, so
- *     nodes without verified backing stay on the flat exchange without faulting
- *   - MPI_Win_allocate_shared returns MPI_WIN_UNIFIED with contiguous layout
- *     on every node (any non-success MPI return fails fast via
- *     gizmo_fatal_fast_exit using MPI_ERRORS_RETURN on the window and the
- *     fail-fast handler on the private communicators).
+ *   - collective preflight verifies node headroom, /dev/shm space, and cgroup
+ *     v1/v2 ancestors BEFORE allocating, then reserves the full backing via
+ *     POSIX open("/dev/shm/...") + posix_fallocate() + mmap() on every local
+ *     rank (immediately unlinking the path after all local ranks map it) and
+ *     verifies all-rank mapping success via MPI_Allreduce before replacing any
+ *     existing mapping. Any reservation or mapping failure falls back cleanly
+ *     to flat recursive doubling without entering MPI error paths or faulting.
  * ===================================================================== */
 static constexpr uint64_t GIZMO_HIER_SHM_MAX_BYTES = 512ULL * 1024ULL * 1024ULL;
 static int      g_hier_init_done  = 0;
@@ -225,23 +228,19 @@ static int      g_hier_node_id    = 0;
 static int      g_hier_local_rank = 0;
 static MPI_Comm g_hier_node_comm  = MPI_COMM_NULL;
 static MPI_Comm g_hier_inter_comm = MPI_COMM_NULL;
-static MPI_Win  g_hier_shm_win    = MPI_WIN_NULL;
 static void    *g_hier_shm_base   = NULL;
 static uint64_t g_hier_shm_cap    = 0;
+static uint64_t g_hier_shm_gen    = 0;
 static uint64_t g_hier_shm_failed_cap = UINT64_MAX;
 
 static void hier_shm_win_release(void)
 {
-    if(g_hier_shm_win != MPI_WIN_NULL)
+    if(g_hier_shm_base != NULL && g_hier_shm_cap > 0)
     {
-        int rc = MPI_Win_unlock_all(g_hier_shm_win);
-        if(rc != MPI_SUCCESS)
-            gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: MPI_Win_unlock_all failed");
-        rc = MPI_Win_free(&g_hier_shm_win);
-        if(rc != MPI_SUCCESS)
-            gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: MPI_Win_free failed");
-        g_hier_shm_win = MPI_WIN_NULL;
-        if(g_hier_local_rank == 0 && g_hier_shm_cap > 0)
+#if defined(__linux__)
+        munmap(g_hier_shm_base, (size_t) g_hier_shm_cap);
+#endif
+        if(g_hier_local_rank == 0)
             gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, -(long long) g_hier_shm_cap);
     }
     g_hier_shm_base = NULL;
@@ -529,11 +528,13 @@ static int hier_shm_check_backing_cap(uint64_t req_bytes)
 
 static int hier_shm_ensure_cap(uint64_t need_bytes)
 {
-    if(need_bytes <= g_hier_shm_cap && g_hier_shm_win != MPI_WIN_NULL && g_hier_shm_base != NULL)
+    if(need_bytes <= g_hier_shm_cap && g_hier_shm_base != NULL)
         return 1;
     if(need_bytes > GIZMO_HIER_SHM_MAX_BYTES)
         return 0;
-
+#if !defined(__linux__)
+    return 0;
+#else
     const uint64_t old_cap = g_hier_shm_cap;
     const uint64_t min_req = (need_bytes + 65535ULL) & ~65535ULL;
     if(min_req >= g_hier_shm_failed_cap)
@@ -544,9 +545,8 @@ static int hier_shm_ensure_cap(uint64_t need_bytes)
     if(req > GIZMO_HIER_SHM_MAX_BYTES) {req = GIZMO_HIER_SHM_MAX_BYTES;}
 
     /* Verify shared-memory backing + cgroup + node commit headroom collectively for
-     * the full replacement size BEFORE releasing any existing window or calling
-     * MPI_Win_allocate_shared. If geometric growth fails preflight, retry once with
-     * exact rounded need_bytes. */
+     * the full replacement size BEFORE attempting POSIX reservation/mapping. If
+     * geometric growth fails preflight, retry once with exact rounded need_bytes. */
     if(req >= g_hier_shm_failed_cap || !hier_shm_check_backing_cap(req))
     {
         if(min_req < req && hier_shm_check_backing_cap(min_req))
@@ -560,61 +560,75 @@ static int hier_shm_ensure_cap(uint64_t need_bytes)
         }
     }
 
-    hier_shm_win_release();
-
-    void *local_ptr = NULL;
-    MPI_Win new_win = MPI_WIN_NULL;
-    const MPI_Aint alloc_sz = (g_hier_local_rank == 0) ? (MPI_Aint) req : (MPI_Aint) 0;
-    /* Fail fast on any non-success MPI return instead of re-entering MPI collectives
-     * after an error (consistent with gizmo_fatal.cc); collective fallback is reserved
-     * strictly for successful MPI queries reporting an unsupported window model/layout. */
-    int rc = MPI_Win_allocate_shared(alloc_sz, 1, MPI_INFO_NULL, g_hier_node_comm, &local_ptr, &new_win);
-    if(rc != MPI_SUCCESS || new_win == MPI_WIN_NULL)
-        gizmo_fatal_fast_exit(rc ? rc : 90009110, "gizmo_mpi_allgatherv_hier_shm: MPI_Win_allocate_shared failed");
-    /* Windows do not inherit the communicator's error handler; install MPI_ERRORS_RETURN
-     * so every subsequent MPI_Win_* error is caught and routed to gizmo_fatal_fast_exit. */
-    rc = MPI_Win_set_errhandler(new_win, MPI_ERRORS_RETURN);
-    if(rc != MPI_SUCCESS)
-        gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: MPI_Win_set_errhandler failed");
-
-    int model_flag = 0;
-    void *model_ptr = NULL;
-    rc = MPI_Win_get_attr(new_win, MPI_WIN_MODEL, &model_ptr, &model_flag);
-    if(rc != MPI_SUCCESS)
-        gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: MPI_Win_get_attr(MPI_WIN_MODEL) failed");
-
-    void *base_ptr = NULL;
-    MPI_Aint qsz = 0;
-    int qdisp = 0;
-    rc = MPI_Win_shared_query(new_win, 0, &qsz, &qdisp, &base_ptr);
-    if(rc != MPI_SUCCESS)
-        gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: MPI_Win_shared_query failed");
-
-    const int win_ok = (model_flag && model_ptr && (*(int *) model_ptr == MPI_WIN_UNIFIED)
-                        && qsz >= (MPI_Aint) req && qdisp == 1 && base_ptr != NULL) ? 1 : 0;
-    int all_win_ok = 0;
-    rc = MPI_Allreduce(&win_ok, &all_win_ok, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-    if(rc != MPI_SUCCESS)
-        gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: world win capability check failed");
-    if(!all_win_ok)
+    /* Reserve backing blocks eagerly via posix_fallocate() and mmap() on every local
+     * rank with a collectively checked failure path, so /dev/shm exhaustion, cgroup
+     * limits, or per-rank RLIMIT_AS failures fall back cleanly to flat recursive
+     * doubling without faulting or invoking MPI error handlers. */
+    g_hier_shm_gen++;
+    char shm_path[128] = {0};
+    void *new_base = MAP_FAILED;
+    int lead_ok = 0;
+    if(g_hier_local_rank == 0)
     {
-        rc = MPI_Win_free(&new_win);
+        snprintf(shm_path, sizeof(shm_path), "/dev/shm/gizmo_agv_%ld_%d_%llu",
+                 (long) getpid(), g_hier_node_id, (unsigned long long) g_hier_shm_gen);
+        int fd = open(shm_path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
+        if(fd >= 0)
+        {
+            if(posix_fallocate(fd, 0, (off_t) req) == 0)
+            {
+                new_base = mmap(NULL, (size_t) req, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                if(new_base != MAP_FAILED) {lead_ok = 1;}
+            }
+            close(fd);
+            if(!lead_ok) {unlink(shm_path);}
+        }
+    }
+
+    int rc = MPI_Bcast(&lead_ok, 1, MPI_INT, 0, g_hier_node_comm);
+    if(rc != MPI_SUCCESS)
+        gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: node MPI_Bcast(lead_ok) failed");
+    if(lead_ok)
+    {
+        rc = MPI_Bcast(shm_path, (int) sizeof(shm_path), MPI_CHAR, 0, g_hier_node_comm);
         if(rc != MPI_SUCCESS)
-            gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: MPI_Win_free unsupported-model rollback failed");
-        g_hier_eligible = 0;   /* rank-uniform: do not retry unsupported window model/layout */
+            gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: node MPI_Bcast(shm_path) failed");
+        if(g_hier_local_rank > 0)
+        {
+            int fd = open(shm_path, O_RDWR | O_CLOEXEC);
+            if(fd >= 0)
+            {
+                new_base = mmap(NULL, (size_t) req, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                close(fd);
+            }
+        }
+        rc = MPI_Barrier(g_hier_node_comm);
+        if(rc != MPI_SUCCESS)
+            gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: node MPI_Barrier(mmap) failed");
+        /* Immediately unlink so no file can linger in /dev/shm even on SIGKILL. */
+        if(g_hier_local_rank == 0) {unlink(shm_path);}
+    }
+
+    const int local_ok = (lead_ok && new_base != MAP_FAILED && new_base != NULL) ? 1 : 0;
+    int all_ok = 0;
+    rc = MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(rc != MPI_SUCCESS)
+        gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: world mmap check failed");
+    if(!all_ok)
+    {
+        if(new_base != MAP_FAILED && new_base != NULL)
+            munmap(new_base, (size_t) req);
+        g_hier_shm_failed_cap = min_req;
         return 0;
     }
 
-    rc = MPI_Win_lock_all(MPI_MODE_NOCHECK, new_win);
-    if(rc != MPI_SUCCESS)
-        gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: MPI_Win_lock_all failed");
-
-    g_hier_shm_win  = new_win;
-    g_hier_shm_base = base_ptr;
+    hier_shm_win_release();
+    g_hier_shm_base = new_base;
     g_hier_shm_cap  = req;
     if(g_hier_local_rank == 0)
         gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, (long long) req);
     return 1;
+#endif
 }
 
 int gizmo_mpi_allgatherv_hier_shm(void *recvbuf,
@@ -640,15 +654,11 @@ int gizmo_mpi_allgatherv_hier_shm(void *recvbuf,
     static const char dummy_byte = 0;
 
     auto checked_node_handoff = [&]() {
-        int hrc = MPI_Win_sync(g_hier_shm_win);
-        if(hrc != MPI_SUCCESS)
-            gizmo_fatal_fast_exit(hrc, "gizmo_mpi_allgatherv_hier_shm: writer MPI_Win_sync failed");
-        hrc = MPI_Barrier(GizmoNodeComm);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        const int hrc = MPI_Barrier(g_hier_node_comm);
         if(hrc != MPI_SUCCESS)
             gizmo_fatal_fast_exit(hrc, "gizmo_mpi_allgatherv_hier_shm: node MPI_Barrier failed");
-        hrc = MPI_Win_sync(g_hier_shm_win);
-        if(hrc != MPI_SUCCESS)
-            gizmo_fatal_fast_exit(hrc, "gizmo_mpi_allgatherv_hier_shm: reader MPI_Win_sync failed");
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
     };
 
     /* Stage 1: intra-node gather into shared memory window (zero NIC traffic).
@@ -703,9 +713,7 @@ int gizmo_mpi_allgatherv_hier_shm(void *recvbuf,
         memcpy(dst + (size_t) off, shm + (size_t) off, (size_t) len);
     }
     /* Node barrier ensures no rank re-enters and overwrites shm while peers still read. */
-    const int brc = MPI_Barrier(GizmoNodeComm);
-    if(brc != MPI_SUCCESS)
-        gizmo_fatal_fast_exit(brc, "gizmo_mpi_allgatherv_hier_shm: trailing MPI_Barrier failed");
+    checked_node_handoff();
     return 1;
 }
 

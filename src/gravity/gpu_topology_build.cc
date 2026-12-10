@@ -1424,6 +1424,13 @@ extern "C" const int *gpu_topology_build_topleaf_start(void)     { return g_topl
 extern "C" const int *gpu_topology_build_topleaf_count(void)     { return g_topleaf_count;    }
 extern "C" const int *gpu_topology_build_particle_topleaf(void)  { return g_particle_topleaf; }
 
+extern "C" const int *gpu_topology_build_particle_topleaf_host_ptr(int npart)
+{
+    if(!gizmo_gpu_default_space_is_host() || npart <= 0) {return NULL;}
+    if(g_bfs_num_levels <= 0 || g_topleaf_data_full_npart != npart || !g_particle_topleaf) {return NULL;}
+    return g_particle_topleaf;
+}
+
 extern "C" int gpu_topology_build_copy_particle_topleaf(int *dst_host, int npart)
 {
     if(!dst_host || npart <= 0) {return 0;}
