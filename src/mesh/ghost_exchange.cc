@@ -2784,6 +2784,7 @@ int ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int ma
     const int c_idx = (max_class < 0) ? 0 : ((max_class >= g_stride_plan.n_classes) ? (g_stride_plan.n_classes - 1) : max_class);
     const int tag = 27400 + (int)(g_stride_plan.seq++ & 63u);
     if(n_peers == 0) {
+        if(rec->unpack_batch && rec->unpack_batch(NULL, NULL, 0, rec->bytes)) {return 1;}
         ghost_refresh_make_device_visible(NumPart_before_ghost, NumGhostParticles);
         return 1;
     }
@@ -2887,8 +2888,11 @@ int ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int ma
                 }
             }
         }
-        /* 3. Complete pure P2P exchange and flat 1-OMP unpack */
+        /* 3. Complete pure P2P exchange and flat 1-OMP unpack (or direct GPU batch unpack) */
         if(n_req > 0) {MPI_Waitall(n_req, reqs, MPI_STATUSES_IGNORE);}
+        if(rec->unpack_batch && rec->unpack_batch(rflat, rbuf, tot_recv, rb)) {
+            return 1;
+        }
         if(tot_recv > 0) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, tot_recv))

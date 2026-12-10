@@ -4779,6 +4779,7 @@ static int g_kick_host_exp_cap    = 0;
 static int g_kick_host_exp_pinned = 0;
 static int *g_kick_host_warn_pin  = nullptr;
 static std::vector<int> g_kick_exp_stamp;
+static std::vector<int> g_kick_cell_to_exp;
 static int g_kick_exp_gen = 0;
 
 static std::vector<int> g_kick_export_rows;
@@ -4786,6 +4787,7 @@ static std::vector<int> g_kick_cell_idx;
 static int g_kick_hbm_active = 0;
 static int g_kick_hbm_rows   = 0;
 static int g_kick_hbm_exp_n  = 0;
+static int g_kick_host_exp_high_n = 0;
 static int g_kick_hbm_dirty  = 0;
 static int g_kick_hbm_streamed = 0;
 static int g_kick_host_dyn_h2d_inflight = 0;
@@ -4805,7 +4807,7 @@ void transport_substep_kick_hbm_release_all(void)
     if(g_kick_dev_exp_buf)    {gizmo_gpu_free_device_unfenced(g_kick_dev_exp_buf);    g_kick_dev_exp_buf = nullptr;}
     if(g_kick_dev_dyn)        {gizmo_gpu_free_device_unfenced(g_kick_dev_dyn);        g_kick_dev_dyn = nullptr;}
     if(g_kick_dev_static)     {gizmo_gpu_free_device_unfenced(g_kick_dev_static);     g_kick_dev_static = nullptr;}
-    g_kick_hbm_active = 0; g_kick_hbm_rows = 0; g_kick_hbm_exp_n = 0; g_kick_hbm_dirty = 0; g_kick_hbm_streamed = 0;
+    g_kick_hbm_active = 0; g_kick_hbm_rows = 0; g_kick_hbm_exp_n = 0; g_kick_host_exp_high_n = 0; g_kick_hbm_dirty = 0; g_kick_hbm_streamed = 0;
     hydro_substep_dev_cache_set_defer_out_dl(0);
     if(g_kick_host_static) {free(g_kick_host_static); g_kick_host_static = nullptr; g_kick_host_static_cap = 0;}
     if(g_kick_host_dyn) {
@@ -4820,6 +4822,7 @@ void transport_substep_kick_hbm_release_all(void)
     }
     if(g_kick_host_warn_pin) {gizmo_gpu_free_pinned_host(g_kick_host_warn_pin); g_kick_host_warn_pin = nullptr;}
     std::vector<int>().swap(g_kick_exp_stamp);
+    std::vector<int>().swap(g_kick_cell_to_exp);
     g_kick_exp_gen = 0;
     std::vector<int>().swap(g_kick_export_rows);
     std::vector<int>().swap(g_kick_cell_idx);
@@ -4839,9 +4842,17 @@ static void transport_substep_kick_hbm_device_release(int already_fenced = 0)
     if(g_kick_dev_exp_buf)    {gizmo_gpu_free_device_unfenced(g_kick_dev_exp_buf);    g_kick_dev_exp_buf = nullptr;}
     if(g_kick_dev_dyn)        {gizmo_gpu_free_device_unfenced(g_kick_dev_dyn);        g_kick_dev_dyn = nullptr;}
     if(g_kick_dev_static)     {gizmo_gpu_free_device_unfenced(g_kick_dev_static);     g_kick_dev_static = nullptr;}
+    for(size_t q = 0; q < g_kick_export_rows.size(); q++) {
+        const int aa = g_kick_export_rows[q];
+        if(aa >= 0 && aa < (int)g_kick_cell_idx.size()) {
+            const int ci = g_kick_cell_idx[(size_t)aa];
+            if(ci >= 0 && ci < (int)g_kick_cell_to_exp.size()) {g_kick_cell_to_exp[(size_t)ci] = -1;}
+        }
+    }
     g_kick_hbm_active = 0;
     g_kick_hbm_rows   = 0;
     g_kick_hbm_exp_n  = 0;
+    g_kick_host_exp_high_n = 0;
     g_kick_hbm_dirty  = 0;
     g_kick_hbm_streamed = 0;
     g_kick_export_rows.clear();
@@ -5129,6 +5140,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
         if(send_idx != nullptr && n_send > 0 && stamp_span > 0) {
             try {
                 if((int)g_kick_exp_stamp.size() < stamp_span) {g_kick_exp_stamp.assign((size_t)stamp_span, 0); g_kick_exp_gen = 0;}
+                if((int)g_kick_cell_to_exp.size() < stamp_span) {g_kick_cell_to_exp.resize((size_t)stamp_span, -1);}
                 if(g_kick_exp_gen == INT_MAX) {std::fill(g_kick_exp_stamp.begin(), g_kick_exp_stamp.end(), 0); g_kick_exp_gen = 0;}
                 const int gen = ++g_kick_exp_gen;
                 for(int q = 0; q < n_send; q++) {
@@ -5141,6 +5153,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                     const int i = active_indices[aa];
                     if(i >= 0 && i < stamp_span && g_kick_exp_stamp[(size_t)i] == gen) {
                         g_kick_export_rows.push_back(aa);
+                        g_kick_cell_to_exp[(size_t)i] = q_exp;
                         row_to_exp_slot[aa] = q_exp++;
                     }
                 }
@@ -6002,6 +6015,8 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
             transport_substep_kick_hbm_device_release();
             return 1;
         }
+        if(n_exp_now > g_kick_host_exp_high_n) {g_kick_host_exp_high_n = n_exp_now;}
+#ifndef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_exp_now))
 #endif
@@ -6017,8 +6032,36 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
             CellP_host[i].Radiation_Temperature           = src.Radiation_Temperature;
             CellP_host[i].Dust_Temperature                = src.Dust_Temperature;
         }
+#endif
     }
     return 1;
+}
+
+int transport_substep_kick_hbm_try_pack_ghost(int index, char *dst, size_t rb)
+{
+#ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
+    constexpr size_t wire_rb = sizeof(MyFloat) * N_RT_FREQ_BINS
+                             + sizeof(MyFloat)
+                             + sizeof(MyFloat)
+                             + sizeof(Vec3<MyFloat>) * N_RT_FREQ_BINS;
+    if(!g_kick_hbm_active || rb != wire_rb || !g_kick_host_exp_buf
+       || index < 0 || index >= (int)g_kick_cell_to_exp.size()) {
+        return 0;
+    }
+    const int q = g_kick_cell_to_exp[(size_t)index];
+    if(q < 0 || q >= g_kick_host_exp_high_n || g_kick_host_exp_buf[q].cell_idx != index) {
+        return 0;
+    }
+    const struct transport_substep_kick_ghost_export &src = g_kick_host_exp_buf[q];
+    memcpy(dst, src.Rad_E_gamma_Pred, sizeof(src.Rad_E_gamma_Pred)); dst += sizeof(src.Rad_E_gamma_Pred);
+    memcpy(dst, &src.Rad_Kappa_IR, sizeof(src.Rad_Kappa_IR)); dst += sizeof(src.Rad_Kappa_IR);
+    memcpy(dst, &src.Radiation_Temperature, sizeof(src.Radiation_Temperature)); dst += sizeof(src.Radiation_Temperature);
+    memcpy(dst, src.Rad_Flux_Pred, sizeof(src.Rad_Flux_Pred));
+    return 1;
+#else
+    (void)index; (void)dst; (void)rb;
+    return 0;
+#endif
 }
 #else
 void transport_substep_kick_hbm_release_all(void) {}
@@ -6026,5 +6069,6 @@ int  transport_substep_kick_hbm_is_active(void) {return 0;}
 int  transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, struct gas_cell_data *CellP_host) {(void)P_host; (void)CellP_host; return 1;}
 int  transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_cell_data *CellP_host, const int *active_indices, int n_rows_all) {(void)P_host; (void)CellP_host; (void)active_indices; (void)n_rows_all; return 0;}
 int  transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell_data *CellP_host, int n_act, double sub_frac, struct transport_level_rows levels_now, int use_levels, int is_last_round) {(void)P_host; (void)CellP_host; (void)n_act; (void)sub_frac; (void)levels_now; (void)use_levels; (void)is_last_round; return 0;}
+int  transport_substep_kick_hbm_try_pack_ghost(int index, char *dst, size_t rb) {(void)index; (void)dst; (void)rb; return 0;}
 #endif /* TRANSPORT_SUBSTEP_KICK_COMPACT_HBM */
 #endif /* TRANSPORT_SUBCYCLE */

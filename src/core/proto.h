@@ -1049,6 +1049,7 @@ struct ghost_compact_record {
     size_t bytes;                                   /* per ghost */
     void (*pack)(int index, char *dst);
     void (*unpack)(int index, const char *src);
+    int (*unpack_batch)(const int *slots, const char *buf, int n, size_t rb); /* optional batch unpack; returns 1 if handled directly */
 };
 int ghost_refresh_values_compact(const struct ghost_compact_record *rec);
 typedef int (*ghost_slot_predicate_fn)(int slot, const void *ctx);

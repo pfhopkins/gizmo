@@ -40,10 +40,13 @@ extern void hydro_substep_dev_cache_prepack_row(int, int, const struct particle_
 extern void hydro_substep_dev_cache_mark_cpu_kicked(int, int);
 extern void hydro_substep_dev_cache_release(void);
 extern int  hydro_substep_dev_cache_is_cells_active(void);
+extern void hydro_substep_dev_cache_set_direct_ghost_recv(int);
+extern int  hydro_substep_dev_cache_unpack_ghosts_direct(const int *, const char *, int, size_t);
 extern int  transport_substep_kick_hbm_is_active(void);
 extern int  transport_substep_kick_hbm_prepare(struct particle_data *, struct gas_cell_data *, const int *, int);
 extern int  transport_substep_kick_hbm_run(struct particle_data *, struct gas_cell_data *, int, double, struct transport_level_rows, int, int);
 extern int  transport_substep_kick_hbm_flush_and_release(struct particle_data *, struct gas_cell_data *);
+extern int  transport_substep_kick_hbm_try_pack_ghost(int, char *, size_t);
 
 #ifdef TRANSPORT_SUBCYCLE
 
@@ -389,13 +392,19 @@ static size_t transport_substep_ghost_record_bytes(void)
 }
 static void transport_substep_ghost_pack(int index, char *dst)
 {
-    if(P[index].Type != 0 || index >= N_gas) {memset(dst, 0, transport_substep_ghost_record_bytes()); return;}
+    const size_t rb = transport_substep_ghost_record_bytes();
+    if(P[index].Type != 0 || index >= N_gas) {memset(dst, 0, rb); return;}
+    if(transport_substep_kick_hbm_try_pack_ghost(index, dst, rb)) {return;}
     transport_substep_ghost_fields(CellP[index], [&](auto &field) {memcpy(dst, &field, sizeof(field)); dst += sizeof(field);});
 }
 static void transport_substep_ghost_unpack(int index, const char *src)
 {
     if(P[index].Type != 0) {return;}
     transport_substep_ghost_fields(CellP[index], [&](auto &field) {memcpy(&field, src, sizeof(field)); src += sizeof(field);});
+}
+static int transport_substep_ghost_unpack_batch(const int *slots, const char *buf, int n, size_t rb)
+{
+    return hydro_substep_dev_cache_unpack_ghosts_direct(slots, buf, n, rb);
 }
 #endif
 
@@ -1189,7 +1198,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     int refreshed = GHOST_REFRESH_OK;
     if(transport_sub > 0 && NTask > 1) {
 #if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
-        static struct ghost_compact_record transport_record = {transport_substep_ghost_record_bytes(), transport_substep_ghost_pack, transport_substep_ghost_unpack};
+        static struct ghost_compact_record transport_record = {transport_substep_ghost_record_bytes(), transport_substep_ghost_pack, transport_substep_ghost_unpack, transport_substep_ghost_unpack_batch};
         if(transport_record.bytes > 0) {
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
             if(g_level_ghost_strides_valid && ghost_provenance_epoch() == g_level_ghost_epoch) {
@@ -1301,6 +1310,8 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
              * sets defer_out_dl=1 so Dt_Rad_* stays in HBM across all sub-steps. */
             if(All.Transport_Subcycle_N >= 2 && g_substep_geom_active) {
                 transport_substep_kick_hbm_prepare(P, CellP, gizmo_sym_active_indices, n_rows_now);
+                hydro_substep_dev_cache_set_direct_ghost_recv((!g_substep_run_on_host && hydro_substep_dev_cache_is_cells_active()
+                                                               && transport_substep_kick_hbm_is_active()) ? 1 : 0);
             }
         }
         if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}

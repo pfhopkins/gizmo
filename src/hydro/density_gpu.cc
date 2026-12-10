@@ -163,6 +163,19 @@ static int g_substep_dev_cells_active = 0;
 static int g_substep_dirty_prefix_max = 0;
 static int g_substep_prepacked_act_rows = 0;
 static int g_substep_ghost_sync_all   = 0;
+static int g_substep_direct_ghost_recv_en = 0;
+static int g_substep_ghost_direct_synced  = 0;
+#ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
+struct transport_substep_ghost_wire_dyn {
+    int slot;
+    MyFloat Rad_E_gamma_Pred[N_RT_FREQ_BINS];
+    Vec3<MyFloat> Rad_Flux_Pred[N_RT_FREQ_BINS];
+    MyFloat Rad_Kappa_IR;
+    MyFloat Radiation_Temperature;
+};
+static_assert(sizeof(struct transport_substep_ghost_wire_dyn) <= sizeof(struct transport_substep_cell_dyn),
+              "transport_substep_ghost_wire_dyn must fit inside g_substep_dev_dyn/host_dyn slots");
+#endif
 static std::vector<int> g_substep_ghost_idx_buf;
 static std::vector<int> g_substep_touched_slots;
 static std::vector<int> g_substep_touched_ghosts;
@@ -371,6 +384,8 @@ static void hydro_substep_cells_release(bool already_fenced = false)
     g_substep_dirty_prefix_max = 0;
     g_substep_prepacked_act_rows = 0;
     g_substep_ghost_sync_all = 0;
+    g_substep_direct_ghost_recv_en = 0;
+    g_substep_ghost_direct_synced = 0;
     g_substep_touch_active = 0;
     std::vector<int>().swap(g_substep_ghost_idx_buf);
     const size_t dyn_b  = (size_t)g_substep_host_dyn_cap  * sizeof(struct transport_substep_cell_dyn);
@@ -1195,11 +1210,95 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
     g_substep_dirty_prefix_max = 0;
     g_substep_prepacked_act_rows = 0;
     g_substep_ghost_sync_all = 0;
+    g_substep_ghost_direct_synced = 0;
     g_substep_first_any_inactive_local = any_inactive;
     return 1;
 #else
     (void)P_host; (void)CellP_host; (void)n_gas; (void)num_local; (void)num_ghosts;
     (void)active_host; (void)n_rows_all; (void)offsets_host; (void)neighbors_host;
+    return 0;
+#endif
+}
+
+void hydro_substep_dev_cache_set_direct_ghost_recv(int enabled)
+{
+#ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
+    g_substep_direct_ghost_recv_en = enabled ? 1 : 0;
+    if(!enabled) {g_substep_ghost_direct_synced = 0;}
+#else
+    (void)enabled;
+#endif
+}
+
+int hydro_substep_dev_cache_unpack_ghosts_direct(const int *slots, const char *buf, int n, size_t rb)
+{
+#ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
+    constexpr size_t wire_rb = sizeof(MyFloat) * N_RT_FREQ_BINS
+                             + sizeof(MyFloat)
+                             + sizeof(MyFloat)
+                             + sizeof(Vec3<MyFloat>) * N_RT_FREQ_BINS;
+    if(!g_substep_direct_ghost_recv_en || !g_substep_dev_cells_active || !g_substep_dev_cells_packed
+       || g_substep_ghost_sync_all || g_substep_prepacked_act_rows > 0
+       || !g_substep_dev_dyn || !g_substep_host_dyn
+       || rb != wire_rb || n < 0 || n > g_substep_dev_dyn_cap) {
+        return 0;
+    }
+    if(n == 0) {
+        g_substep_ghost_direct_synced = 1;
+        return 1;
+    }
+    if(!slots || !buf) {return 0;}
+    if(g_substep_host_dyn_inflight) {
+        Kokkos::DefaultExecutionSpace().fence("hydro_substep_direct_gh_reuse");
+        g_substep_host_dyn_inflight = 0;
+    }
+    struct transport_substep_ghost_wire_dyn *h_gh = (struct transport_substep_ghost_wire_dyn *)g_substep_host_dyn;
+    struct transport_substep_ghost_wire_dyn *d_gh = (struct transport_substep_ghost_wire_dyn *)g_substep_dev_dyn;
+    const int max_slots = g_substep_dev_cells_slots;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n))
+#endif
+    for(int k = 0; k < n; k++) {
+        const int s = slots[k];
+        h_gh[k].slot = (s >= 0 && s < max_slots) ? s : -1;
+        if(h_gh[k].slot < 0) {continue;}
+        const char *p = buf + (size_t)k * wire_rb;
+        memcpy(h_gh[k].Rad_E_gamma_Pred, p, sizeof(h_gh[k].Rad_E_gamma_Pred)); p += sizeof(h_gh[k].Rad_E_gamma_Pred);
+        memcpy(&h_gh[k].Rad_Kappa_IR, p, sizeof(h_gh[k].Rad_Kappa_IR)); p += sizeof(h_gh[k].Rad_Kappa_IR);
+        memcpy(&h_gh[k].Radiation_Temperature, p, sizeof(h_gh[k].Radiation_Temperature)); p += sizeof(h_gh[k].Radiation_Temperature);
+        memcpy(h_gh[k].Rad_Flux_Pred, p, sizeof(h_gh[k].Rad_Flux_Pred));
+    }
+    if(g_substep_host_dyn_pinned) {
+        Kokkos::View<struct transport_substep_ghost_wire_dyn *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v(d_gh, (size_t)n);
+        Kokkos::View<const struct transport_substep_ghost_wire_dyn *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v(h_gh, (size_t)n);
+        Kokkos::deep_copy(Kokkos::DefaultExecutionSpace(), d_v, h_v);
+        g_substep_host_dyn_inflight = 1;
+    } else {
+        if(!gizmo_gpu_copy_to_device_staged(d_gh, h_gh, (size_t)n * sizeof(struct transport_substep_ghost_wire_dyn))) {
+            return 0;
+        }
+        g_substep_host_dyn_inflight = 0;
+    }
+    {
+        struct transport_substep_cell_compact *cells = g_substep_dev_cells;
+        const struct transport_substep_ghost_wire_dyn *gh = d_gh;
+        Kokkos::parallel_for("hydro_substep_scatter_ghost_wire", n, KOKKOS_LAMBDA(int q) {
+            const int s = gh[q].slot;
+            if(s < 0 || s >= max_slots) {return;}
+            struct transport_substep_cell_compact &dst = cells[s];
+            const struct transport_substep_ghost_wire_dyn &src = gh[q];
+            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                dst.Rad_E_gamma_Pred[kf] = src.Rad_E_gamma_Pred[kf];
+                dst.Rad_Flux_Pred[kf]    = src.Rad_Flux_Pred[kf];
+            }
+            dst.Rad_Kappa[RT_FREQ_BIN_INFRARED] = src.Rad_Kappa_IR;
+            dst.Radiation_Temperature           = src.Radiation_Temperature;
+        });
+    }
+    g_substep_ghost_direct_synced = 1;
+    return 1;
+#else
+    (void)slots; (void)buf; (void)n; (void)rb;
     return 0;
 #endif
 }
@@ -1340,12 +1439,14 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
     }
     /* Local rows updated on CPU (e.g. gradient refresh or CPU-fallback kick) must be uploaded;
      * rows updated by transport_subcycle_kick_gpu were already written directly into g_substep_dev_cells. */
+    const int direct_synced = g_substep_ghost_direct_synced;
+    g_substep_ghost_direct_synced = 0;
     if(n_rows_grad_dirty > 0) {
         g_substep_prepacked_act_rows = 0;
         if(n_rows_grad_dirty > g_substep_dirty_prefix_max) {g_substep_dirty_prefix_max = n_rows_grad_dirty;}
     }
     if(n_rows_now <= 0) {
-        if(num_ghosts > 0) {g_substep_ghost_sync_all = 1;}
+        if(num_ghosts > 0 && !direct_synced) {g_substep_ghost_sync_all = 1;}
         return;
     }
 
@@ -1360,7 +1461,11 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
     const bool stride_filt = (num_ghosts > 0 && filter_active && !g_substep_ghost_sync_all
                               && slot_stride != nullptr && filter_s_a >= 0);
     bool use_ghost_filter = (num_ghosts > 0 && (stride_filt || use_touched_ghosts));
-    if(use_ghost_filter) {
+    if(direct_synced) {
+        n_gh_up = 0;
+        use_ghost_filter = false;
+        g_substep_ghost_sync_all = 0;
+    } else if(use_ghost_filter) {
         if(!stride_filt) {g_substep_ghost_sync_all = 0;}
         g_substep_ghost_idx_buf.clear();
         try {
