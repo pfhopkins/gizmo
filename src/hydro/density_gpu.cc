@@ -980,20 +980,32 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
      * O(n_touched) sparse compact path whenever the retained pool is already present). */
     const int n_gas_slots_raw = N_gas + ((num_ghosts > 0) ? num_ghosts : 0);
     const int n_gas_slots = (n_gas_slots_raw > 0 && n_gas_slots_raw < n_slots) ? n_gas_slots_raw : n_slots;
-    const bool want_later_compact = (n_slots > 0 && n_rows_later >= 2048
-                                     && (long long)n_rows_later >= (long long)n_gas_slots / 4
-                                     && total_later_rows >= (long long)n_gas_slots / 2);
+    const bool cells_pool_ready = (g_substep_dev_cells != nullptr && g_substep_dev_cells_cap >= n_slots);
+    /* Gate fresh O(n_slots) HBM allocation on the actual allocation span n_slots (4*n_rows >= n_slots
+     * and >= 2048 active rows, never truncating small counts to 0); once the pool is already resident
+     * at >= n_slots, dense packing touches only gas+ghost slots (n_gas_slots). */
+    const bool later_amortizes_alloc = (n_slots > 0 && n_rows_later >= 2048
+                                        && (long long)n_rows_later * 4LL >= (long long)n_slots
+                                        && total_later_rows * 2LL >= (long long)n_slots);
+    const bool later_amortizes_pack  = (n_slots > 0 && n_rows_later >= 2048
+                                        && (long long)n_rows_later * 4LL >= (long long)n_gas_slots
+                                        && total_later_rows * 2LL >= (long long)n_gas_slots);
+    const bool want_later_compact = cells_pool_ready ? later_amortizes_pack : later_amortizes_alloc;
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
     /* Classify sub-step 0 sparsity using distinct active rows (n_rows_all) when later
      * sub-steps do not independently amortize dense packing (!want_later_compact):
-     * sparse steps (< 25% of n_gas_slots and !want_later_compact) only enter first-compact
-     * when both compact and geometry pools are already retained (zero fresh O(n_slots) HBM
-     * allocation) and never fall through to an O(N_gas) full pack. When want_later_compact
-     * is true, later sub-steps already amortize dense packing so sub-step 0 packs once
-     * up front and enables the HBM kick path for the whole step. */
-    const bool pool_ready_for_first = (g_substep_dev_cells != nullptr && g_substep_dev_cells_cap >= n_slots
+     * sparse steps only enter first-compact when both compact and geometry pools are
+     * already retained (zero fresh O(n_slots) HBM allocation) and never fall through to
+     * an O(N_gas) full pack. When want_later_compact is true, later sub-steps already
+     * amortize dense packing so sub-step 0 packs once up front and enables HBM kicks. */
+    const bool pool_ready_for_first = (cells_pool_ready
                                        && g_substep_dev_geom_cells != nullptr && g_substep_dev_geom_cap >= n_slots);
-    const int first_sparse_only = (!want_later_compact && (long long)n_rows_all < (long long)n_gas_slots / 4) ? 1 : 0;
+    const bool first_amortizes_alloc = (n_slots > 0 && n_rows_all >= 2048
+                                        && (long long)n_rows_all * 4LL >= (long long)n_slots);
+    const bool first_amortizes_pack  = (n_slots > 0 && n_rows_all >= 2048
+                                        && (long long)n_rows_all * 4LL >= (long long)n_gas_slots);
+    const int first_sparse_only = (!want_later_compact
+                                   && !(pool_ready_for_first ? first_amortizes_pack : first_amortizes_alloc)) ? 1 : 0;
     const bool want_first_compact = (n_slots > 0
                                      && n_rows_all > 0
                                      && !hydro_substep_use_host_omp(n_rows_all, n_pairs_all)
@@ -1490,9 +1502,6 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
                                     gizmo_gpu_free_device_unfenced(d_chunk[1]);
                                     gizmo_gpu_free_device_unfenced(d_chunk[0]);
                                     if(!used_sort_dedup) {
-                                        if(g_substep_touched_ghosts.size() > 1) {
-                                            std::sort(g_substep_touched_ghosts.begin(), g_substep_touched_ghosts.end());
-                                        }
                                         g_substep_touch_ht.swap(touch_ht);
                                         g_substep_touch_ht_mask = hash_mask;
                                         g_substep_touch_ht_probe = probe_lim;

@@ -840,6 +840,7 @@ let_build_attempt:
                        LET_MAX_RETRY, ThisTask, foreign_needed, MaxForeignNodes, MaxNodes);
             fflush(stdout);
             endrun(90000062);   /* graceful drain; skip the foreign-moment steps */
+            gizmo_exit_bad_stop_if_requested("treebuild:let_retry_exhausted");
         }
         else
         {
