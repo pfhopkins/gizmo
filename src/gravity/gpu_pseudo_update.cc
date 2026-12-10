@@ -314,7 +314,6 @@ static KOKKOS_INLINE_FUNCTION void tree_mirror_put_moments(struct gpu_gravity_tr
 
 extern "C" int gpu_scatter_pseudo_to_soa(void)
 {
-    GIZMO_GPU_ENSURE_ALL_FRESH();
     if(NTopleaves <= 0 || NTask <= 1) {return 0;}
 
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
@@ -731,7 +730,6 @@ static double topnode_resum_node_aos_(int no_abs,
 
 extern "C" int gpu_topnode_moment_resum(void)
 {
-    GIZMO_GPU_ENSURE_ALL_FRESH();
     if(NTopnodes <= 0) {return 0;}
 
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();

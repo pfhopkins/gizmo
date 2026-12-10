@@ -808,7 +808,7 @@ let_build_attempt:
     {
         /* Non-retryable. The failing rank records the cause; pseudodata failures
          * already soft-stopped in force_exchange_pseudodata_post() or _complete(). Skip the
-         * foreign-moment scatter/finalize/resum; drains at gravtree:after_treebuild. */
+         * foreign-moment scatter/finalize/resum; drains below at treebuild:let_or_pseudo_hardfail. */
         if(let_status == LET_PACK_OOM)
         {
             printf("LET wire OOM on rank %d: ran out of memory reserving ghost-import (LET) transport buffers "

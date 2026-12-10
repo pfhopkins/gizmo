@@ -127,6 +127,7 @@ static int64_t  g_substep_dev_csr_pairs = 0;
 static int      g_substep_dev_csr_active = 0;
 static std::string g_substep_dev_cache_release_lbl;
 static std::string g_substep_release_recover_lbl;
+static const std::string g_hydro_eval_all_recover_lbl("hydro_eval_all_recover");
 
 /* Fence before freeing transport device buffers: if the first fence throws (e.g. a
  * recoverable host exception), establish device completion with a pre-allocated recovery
@@ -2527,7 +2528,23 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                         struct transport_level_rows levels, int direct_cellp_out, int run_on_host)
 {
     const bool exec_on_host = (run_on_host != 0 && gizmo_gpu_default_space_is_host() == 0);
-    if(!exec_on_host) {GIZMO_GPU_ENSURE_ALL_FRESH();}
+    if(!exec_on_host) {
+        try {
+            GIZMO_GPU_ENSURE_ALL_FRESH();
+        } catch(...) {
+            try {
+                Kokkos::fence(g_hydro_eval_all_recover_lbl);
+            } catch(...) {
+                gizmo_fatal_hard_exit_reviewed(90009003,
+                    "hydro_evaluate_gpu: All-mirror sync recovery fence failed",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+            gizmo_request_controlled_stop(7716,
+                "hydro_evaluate_gpu: All-mirror synchronization failed",
+                __FILE__, __LINE__, __FUNCTION__);
+            return;
+        }
+    }
     g_hydro_eval_last_call_had_wakeup = 1;   /* conservative until this call confirms zero wakeups */
     struct hydro_data_out *out_host = (struct hydro_data_out *)out_host_void;
 #if defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && defined(TRANSPORT_SUBCYCLE)

@@ -5518,7 +5518,22 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
         transport_substep_kick_hbm_flush_and_release(P_host, CellP_host);
         return 1;
     }
-    GIZMO_GPU_ENSURE_ALL_FRESH();
+    try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+    } catch(...) {
+        try {
+            Kokkos::fence(g_tsub_kick_err_recover_lbl);
+        } catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009003,
+                "transport_substep_kick_hbm_run: All-mirror sync recovery fence failed",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+        gizmo_request_controlled_stop(7717,
+            "transport_substep_kick_hbm_run: All-mirror synchronization failed",
+            __FILE__, __LINE__, __FUNCTION__);
+        transport_substep_kick_hbm_flush_and_release(P_host, CellP_host);
+        return 1;
+    }
     int csr_rows = 0, out_rows = 0, cells_slots = 0, cells_active = 0;
     int *dev_active = nullptr;
     void *dev_out_v = nullptr, *dev_cells_v = nullptr;

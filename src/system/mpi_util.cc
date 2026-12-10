@@ -959,7 +959,16 @@ static int hier_shm_ensure_cap(uint64_t need_bytes)
             break;
     }
 
-    hier_shm_win_release_sync();
+    hier_shm_win_release();
+    /* Unconditionally synchronize node peers after unmapping any failed temporary attempt
+     * (and any retained mapping) before returning to flat recursive doubling so no fast
+     * peer faults flat-gather receive pages while another rank still holds failed backing. */
+    if(g_hier_node_comm != MPI_COMM_NULL)
+    {
+        int brc = MPI_Barrier(g_hier_node_comm);
+        if(brc != MPI_SUCCESS)
+            gizmo_fatal_fast_exit(brc, "gizmo_mpi_allgatherv_hier_shm: node MPI_Barrier(fail_unmap) failed");
+    }
     g_hier_shm_failed_cap = min_req;
     g_hier_shm_failed_cooldown = 0;
     return 0;
