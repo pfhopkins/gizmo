@@ -238,7 +238,8 @@ void subfind_loctree_update_node_recursive(int no, int sib, int father)
                 else        /* a particle */
                 {
                     mass += P[p].Mass;
-                    if(ForceSoftening_KernelRadius(p) > maxsoft) {maxsoft = ForceSoftening_KernelRadius(p);}
+                    double soft = ForceSoftening_KernelRadius(p);
+                    if(soft > maxsoft) {maxsoft = soft;}
                     s[0] += P[p].Mass * P[p].Pos[0];
                     s[1] += P[p].Mass * P[p].Pos[1];
                     s[2] += P[p].Mass * P[p].Pos[2];
