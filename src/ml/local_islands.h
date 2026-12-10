@@ -1,13 +1,13 @@
-/* Multi-island local-clock and statistical phase-space orbit engine.
+/* Multi-island local-clock and smooth-potential KDK orbit engine.
  *
  * Discovers an arbitrary number K of dense bound collisionless islands
  * (star clusters, galaxy bulges/cores, compact substructures) anywhere in the
  * simulation domain, decouples their fast internal orbits from the global
- * timestep hierarchy via exact external-acceleration splitting
- * (a_ext = a_tree - a_int), moves inactive islands coherently along CoM(t)
- * via ordinary GIZMO drift with zero fine-tick overhead, and integrates each
- * island on its private local clock (Tier 1 exact KDK or Tier 2 O(N) phase-
- * advance jump) at coarse window boundaries.
+ * timestep hierarchy (Tier 1: exact a_ext = a_tree - a_int direct-sum KDK;
+ * Tier 2: distributed O(N) curl-free smooth-potential KDK with CoM external
+ * acceleration a_com), moves inactive islands coherently along CoM(t) via
+ * ordinary GIZMO drift with zero fine-tick overhead, and materializes exact
+ * member states at coarse window boundaries.
  */
 #ifndef GIZMO_ML_LOCAL_ISLANDS_H
 #define GIZMO_ML_LOCAL_ISLANDS_H
@@ -23,14 +23,14 @@ struct LocalIslandDesc
     unsigned int gen;           /* monotonic window generation */
     int owner_rank;             /* MPI rank that runs this island's local solve */
     int n_members;              /* global member count in this island */
-    int tier;                   /* 1 = exact local-clock KDK, 2 = O(N) phase jump */
+    int tier;                   /* 1 = exact direct-sum local-clock KDK, 2 = distributed O(N) smooth-potential KDK */
     int group_timebin;          /* shared aligned coarse timebin */
     int active;                 /* nonzero while an open window is in flight */
     int closed;                 /* nonzero once current window has been closed/materialized */
     long long ti_open;          /* window opening integer tick */
     long long ti_close;         /* window closing integer tick */
     double mass;                /* total bound island mass */
-    double r50;                 /* half-mass radius */
+    double r50;                 /* representative scale radius (initial half-mass radius, refreshed via mass-weighted geometric mean) */
     double tdyn;                /* internal dynamical time */
     double virial;              /* 2T / |W| at admission */
     double gamma_tide;          /* external-to-internal tidal ratio */
@@ -38,6 +38,11 @@ struct LocalIslandDesc
     double com_pos[3];          /* CoM position at window open */
     double com_vel[3];          /* CoM velocity after kick1 */
     double com_acc[3];          /* CoM external acceleration */
+    double phi_c[6];            /* smooth local potential: 5 active non-negative radial Plummer-knot amplitudes (slot 5 unused) */
+    double phi_s[6];            /* smooth local potential: 5 log-spaced scale radii (slot 5 unused) */
+    double phi_Q[6];            /* smooth local potential: symmetric 3x3 tapered quadrupole tensor (xx,yy,zz,xy,xz,yz) */
+    double force_resid;         /* capped mass-weighted relative L1 force residual |a_tree - a_model| / |a_tree - a_com| */
+    int    uses_smooth_ext;     /* 1 = ML_IslandExtAccel is a_com (Tier-2 smooth), 0 = a_tree - a_int (Tier-1 direct) */
 };
 
 #if defined(ML_LOCAL_ISLANDS) && defined(ML_SMOOTH_ORBIT)
@@ -47,7 +52,7 @@ struct LocalIslandDesc
 #ifdef ML_LOCAL_ISLANDS
 void ml_local_islands_init(void);
 void ml_local_islands_finalize(void);
-void ml_local_islands_prepare_step(void);
+void ml_local_islands_prepare_step(double dt_disp);
 void ml_local_islands_open_windows(void);
 void ml_local_islands_close_due_windows(void);
 void ml_local_islands_snapshot_begin(void);

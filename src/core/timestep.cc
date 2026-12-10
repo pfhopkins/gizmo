@@ -48,9 +48,6 @@ void find_timesteps(void)
 #ifdef ML_SMOOTH_ORBIT
     ml_smooth_orbit_prepare_step();
 #endif
-#ifdef ML_LOCAL_ISLANDS
-    ml_local_islands_prepare_step();
-#endif
 
     int i, bin, binold, prev, next;
     integertime ti_step, ti_step_old, ti_min, ti_stepmax, ti_max;
@@ -63,6 +60,10 @@ void find_timesteps(void)
 
     if(All.HighestActiveTimeBin == All.HighestOccupiedTimeBin || dt_displacement == 0)
         find_dt_displacement_constraint(All.cf_hubble_a * All.cf_atime * All.cf_atime);
+
+#ifdef ML_LOCAL_ISLANDS
+    ml_local_islands_prepare_step(dt_displacement);
+#endif
 
 #ifdef DIVBCLEANING_DEDNER
     /* need to calculate the global fastest wave speed to manage the damping terms stably */
@@ -1787,6 +1788,15 @@ void process_wake_ups(void)
 	    }
 #if !defined(AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE)
 	    if(P[i].Type != 0) {continue;} // only gas particles can be awakened
+#endif
+#ifdef ML_LOCAL_ISLANDS
+	    /* Never split an open collisionless island's shared timestep via an AGS wakeup;
+	     * the island closes coherently at ti_close and re-enters native scheduling cleanly. */
+	    if(P[i].Type != 0 && ml_local_islands_is_member_active(i)) {
+		P[i].wakeup = 0;
+		if(WakeupDirty) {WakeupDirty[i] = 0;}
+		continue;
+	    }
 #endif
 	    if(P[i].Mass <= 0) {continue;}
 	    binold = P[i].TimeBin;
