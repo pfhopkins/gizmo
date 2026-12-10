@@ -58,6 +58,8 @@ double g_e_fresh = -1;            /* corridor imbalance of the first discovery o
 double g_q_fresh = 0;             /* that discovery's largest per-rank query count */
 int g_cur_censored = 0;           /* the current tree's no-map imbalance includes a stopped cold call (a lower bound) */
 int g_off_censored = 0;           /* the no-map baseline in g_E_off_last is such a lower bound */
+int g_cur_vol_censored = 0;       /* the current tree's cold call aborted early on envelope volume before Alltoallv */
+int g_off_vol_censored = 0;       /* g_E_off_last came from a volume-aborted probe (never use as measured off-rate) */
 double g_E_decay = 0;             /* imbalance above that, summed since: the map's decay, to set against a rebuild */
 integertime g_build_ti = 0;
 double g_lifetime_drift = 0.0;    /* undilated drift factor over the tree's expected lifetime, from the build */
@@ -605,9 +607,11 @@ void source_reach_map_build(int usable)
                 /* saved = the imbalance the same discoveries had without the map, at the unmapped rate, minus what they had with it */
                 const double saved = ((g_n_off_last > 0) ? g_E_off_last / g_n_off_last : 0.0) * g_n_tree - g_E_tree;
                 /* the map did not save more than it cost: drop it.
-                   A no-map rate that is only a lower bound (a stopped cold call) skips this decision once -- the first
-                   mapped tree with measured discoveries -- and is then used as it stands; a wrong drop is corrected by the next unmapped tree. */
-                if(!(saved > g_B_all) && !skip_once) {
+                   A no-map rate that is only a lower bound (a time-stopped cold call) skips this decision once -- the first
+                   mapped tree with measured discoveries -- and is then used as it stands. A volume-aborted cold call never
+                   completed Alltoallv or the receiver walk, so its duration is not a measured off-rate: keep the map until
+                   either an uncensored unmapped sample exists or two consecutive mapped trees see zero symmetric discoveries. */
+                if(!(saved > g_B_all) && !skip_once && !g_off_vol_censored) {
                     g_wanted = 0; g_E_nogain = g_E_off_last;
                     if(ThisTask == 0) {printf("source-reach map: off (saved %g s, cost %g s per tree)\n", saved, g_B_all); fflush(stdout);}
                 }
@@ -623,8 +627,9 @@ void source_reach_map_build(int usable)
                     if(ThisTask == 0) {printf("source-reach map: off (2 consecutive trees with zero symmetric discoveries)\n"); fflush(stdout);}
                 }
             }
-        } else if(g_n_tree > 0) {g_unused_mapped_trees = 0; g_E_off_last = g_E_tree; g_n_off_last = g_n_tree; g_off_censored = g_cur_censored;}
+        } else if(g_n_tree > 0) {g_unused_mapped_trees = 0; g_E_off_last = g_E_tree; g_n_off_last = g_n_tree; g_off_censored = g_cur_censored; g_off_vol_censored = g_cur_vol_censored;}
         g_cur_censored = 0;
+        g_cur_vol_censored = 0;
         g_E_tree = 0; g_n_tree = 0; g_map_this_tree = 0;
         g_last_tree_gen = tree_gen;
     }
@@ -700,7 +705,7 @@ void source_reach_map_gate_fill(long long *v, double t_discovery, int stopped, l
     v[1] = vote_us(t_discovery);                             /* -> fastest rank */
     v[2] = -vote_us(g_tb_local);                             /* -> slowest tree build */
     v[3] = (g_b_local < 0) ? 1 : -vote_us(g_b_local);        /* -> slowest map build; 1 = never built */
-    v[4] = stopped ? -1 : 0;                                 /* -> some rank stopped its cold receiver walk */
+    v[4] = (stopped > 0) ? -(long long)stopped : 0;          /* -1 = time-stopped cold walk; -2 = volume-stopped before Alltoallv */
     v[5] = -(n_queries > 0 ? n_queries : 0);                 /* -> the largest per-rank query count */
 }
 
@@ -728,10 +733,19 @@ void source_reach_map_gate_apply(const long long *a, int symmetric)
             g_E_decay = 0;
         }
     }
-    if(a[SOURCE_REACH_GATE_STOPPED] < 0) {g_cur_censored = 1;}
+    if(a[SOURCE_REACH_GATE_STOPPED] < 0) {
+        g_cur_censored = 1;
+        if(a[SOURCE_REACH_GATE_STOPPED] <= -2) {g_cur_vol_censored = 1;}
+    }
     if(a[SOURCE_REACH_GATE_STOPPED] < 0 && !g_wanted && !g_map_this_tree) {
         g_wanted = 1;
-        if(ThisTask == 0) {printf("source-reach map: on (cold receiver walk stopped after the map's cost)\n"); fflush(stdout);}
+        if(ThisTask == 0) {
+            printf("source-reach map: on (%s)\n",
+                   (a[SOURCE_REACH_GATE_STOPPED] <= -2)
+                       ? "cold envelope flood stopped before Alltoallv"
+                       : "cold receiver walk stopped after the map's cost");
+            fflush(stdout);
+        }
     }
     if(g_wanted || g_map_this_tree) {return;}
     /* the map's measured cost per tree, or before it was ever built the tree build it is part of */

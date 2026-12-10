@@ -18,6 +18,7 @@
 #include "../core/wakeup_sidecar.h"
 #include "../system/gpu_particles_arena.h"
 #include "../mesh/gpu_neighbor_list.h" /* gizmo_mark_kernel_radius_dirty_range */
+#include "../gravity/gpu_peano_walk.h"
 #include "../mesh/source_reach_map.h"   /* off from here to the next tree build */
 
 
@@ -915,6 +916,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
           TopNodes[i].Daughter = topNodes[i].Daughter;
           TopNodes[i].Leaf = topNodes[i].Leaf;
       }
+      gpu_peano_walk_mark_topnodes_dirty();
 
       myfree(topNodes);
 
@@ -2124,12 +2126,14 @@ static int domain_install_verified_candidate(int multipledomains, const int *seg
         DomainEndList[k]   = seg_end[s];
         for(int leaf = seg_start[s]; leaf <= seg_end[s]; leaf++) {DomainTask[leaf] = t;}
     }
+    gpu_peano_walk_mark_domain_task_dirty();
     int installed = 1;
     if(domain_check_memory_bound(multipledomains) != 0)
     {
         std::copy(fresh_start.begin(), fresh_start.end(), DomainStartList);
         std::copy(fresh_end.begin(), fresh_end.end(), DomainEndList);
         std::copy(fresh_task.begin(), fresh_task.end(), DomainTask);
+        gpu_peano_walk_mark_domain_task_dirty();
         std::copy(fresh_load.begin(), fresh_load.end(), list_load);
         std::copy(fresh_loadgas.begin(), fresh_loadgas.end(), list_loadgas);
         std::copy(fresh_work.begin(), fresh_work.end(), list_work);
@@ -2509,6 +2513,7 @@ void domain_free_trick(int segments_per_rank_while_parked)
       save_TopNodes = TopNodes;
       save_DomainEndList = DomainEndList;
       save_DomainStartList = DomainStartList;
+      gpu_peano_walk_mark_all_dirty();
       domain_allocated_flag = 0;
       domain_layout_parked = 1;
       domain_parked_segments_per_rank = All.DomainSegmentsPerRank;
@@ -2526,6 +2531,7 @@ void domain_allocate_trick(void)
   TopNodes = save_TopNodes;
   DomainEndList = save_DomainEndList;
   DomainStartList = save_DomainStartList;
+  gpu_peano_walk_mark_all_dirty();
   /* The count goes back with the arrays it sized; restoring one without the other is what would
    * corrupt them.  Only a count that was really parked: domain_free_trick leaves the saved value
    * alone when it finds nothing allocated, and installing that would zero the live count. */
@@ -4561,6 +4567,7 @@ void domain_assign_load_or_work_balanced(int mode, int multipledomains)
 
       for(i = DomainStartList[n]; i <= DomainEndList[n]; i++) {DomainTask[i] = domainAssign[n].task;}
     }
+  gpu_peano_walk_mark_domain_task_dirty();
 
   myfree(tasklist);
 

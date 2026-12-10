@@ -44,6 +44,30 @@ static int                  g_topnodes_hbm      = 0;
 static int                  g_domain_idx_hbm    = 0;
 static int                  g_domain_task_hbm   = 0;
 
+/* Separate host-mutation epochs for TopNodes, DomainNodeIndex, and DomainTask so
+ * gpu_peano_walk_acquire() skips redundant multi-tens-of-MB H2D uploads and fences
+ * when TopNodes/DomainTask did not change since the last upload (including the
+ * second acquire inside force_treebuild_single()). */
+static uint64_t             g_topnodes_epoch           = 1;
+static uint64_t             g_domain_idx_epoch         = 1;
+static uint64_t             g_domain_task_epoch        = 1;
+static uint64_t             g_topnodes_uploaded_epoch  = 0;
+static uint64_t             g_domain_idx_uploaded_epoch = 0;
+static uint64_t             g_domain_task_uploaded_epoch = 0;
+static int                  g_topnodes_uploaded_n      = -1;
+static int                  g_domain_idx_uploaded_n    = -1;
+static int                  g_domain_task_uploaded_n   = -1;
+static const void          *g_topnodes_uploaded_src    = NULL;
+static const void          *g_domain_idx_uploaded_src  = NULL;
+static const void          *g_domain_task_uploaded_src = NULL;
+
+static void peano_invalidate_uploaded(void)
+{
+    g_topnodes_uploaded_epoch    = 0; g_topnodes_uploaded_n    = -1; g_topnodes_uploaded_src    = NULL;
+    g_domain_idx_uploaded_epoch  = 0; g_domain_idx_uploaded_n  = -1; g_domain_idx_uploaded_src  = NULL;
+    g_domain_task_uploaded_epoch = 0; g_domain_task_uploaded_n = -1; g_domain_task_uploaded_src = NULL;
+}
+
 static void peano_free_buf(void *ptr, int is_hbm)
 {
     if(!ptr) {return;}
@@ -124,6 +148,7 @@ extern "C" int gpu_peano_walk_acquire(void)
     if(grow_tn) {
         peano_free_buf(g_topnodes_dev, g_topnodes_hbm);
         g_topnodes_dev = NULL; g_topnodes_hbm = 0; g_topnodes_cap = 0;
+        g_topnodes_uploaded_epoch = 0; g_topnodes_uploaded_n = -1; g_topnodes_uploaded_src = NULL;
         long bytes = (long)NTopnodes * (long)sizeof(struct topnode_data);
         g_topnodes_dev = (struct topnode_data *) peano_alloc_buf((size_t)bytes, "treescratch_build_topnodes", want_hbm, &g_topnodes_hbm);
         if(!g_topnodes_dev) {
@@ -137,6 +162,7 @@ extern "C" int gpu_peano_walk_acquire(void)
     if(grow_di) {
         peano_free_buf(g_domain_idx_dev, g_domain_idx_hbm);
         g_domain_idx_dev = NULL; g_domain_idx_hbm = 0; g_domain_idx_cap = 0;
+        g_domain_idx_uploaded_epoch = 0; g_domain_idx_uploaded_n = -1; g_domain_idx_uploaded_src = NULL;
         long bytes = (long)NTopleaves * (long)sizeof(int);
         g_domain_idx_dev = (int *) peano_alloc_buf((size_t)bytes, "treescratch_build_domainidx", want_hbm, &g_domain_idx_hbm);
         if(!g_domain_idx_dev) {
@@ -150,6 +176,7 @@ extern "C" int gpu_peano_walk_acquire(void)
     if(grow_dt) {
         peano_free_buf(g_domain_task_dev, g_domain_task_hbm);
         g_domain_task_dev = NULL; g_domain_task_hbm = 0; g_domain_task_cap = 0;
+        g_domain_task_uploaded_epoch = 0; g_domain_task_uploaded_n = -1; g_domain_task_uploaded_src = NULL;
         long bytes = (long)NTopleaves * (long)sizeof(int);
         g_domain_task_dev = (int *) peano_alloc_buf((size_t)bytes, "treescratch_build_domaintask", want_hbm, &g_domain_task_hbm);
         if(!g_domain_task_dev) {
@@ -160,17 +187,29 @@ extern "C" int gpu_peano_walk_acquire(void)
         g_domain_task_cap = NTopleaves;
     }
 
-    /* Copy host -> Device HBM (staged DMA for large arrays, single-fence async for small) or SharedSpace. */
+    /* Copy host -> Device HBM (staged DMA for large arrays, single-fence async for small) or SharedSpace,
+     * skipping any mirror whose host epoch, length, and source pointer already match the uploaded copy. */
+    const int need_tn = (NTopnodes > 0 && TopNodes)
+        && (grow_tn || g_topnodes_uploaded_epoch != g_topnodes_epoch
+            || g_topnodes_uploaded_n != NTopnodes || g_topnodes_uploaded_src != (const void *)TopNodes);
+    const int need_di = (NTopleaves > 0 && DomainNodeIndex)
+        && (grow_di || g_domain_idx_uploaded_epoch != g_domain_idx_epoch
+            || g_domain_idx_uploaded_n != NTopleaves || g_domain_idx_uploaded_src != (const void *)DomainNodeIndex);
+    const int need_dt = (NTopleaves > 0 && DomainTask)
+        && (grow_dt || g_domain_task_uploaded_epoch != g_domain_task_epoch
+            || g_domain_task_uploaded_n != NTopleaves || g_domain_task_uploaded_src != (const void *)DomainTask);
+    if(!need_tn && !need_di && !need_dt) {return 0;}
+
     Kokkos::DefaultExecutionSpace exec;
     int need_fence = 0;
     int upload_err = 0;
-    if(NTopnodes > 0 && TopNodes) {
+    if(need_tn) {
         if(peano_upload_buf(exec, g_topnodes_dev, TopNodes, (size_t)NTopnodes * sizeof(struct topnode_data), g_topnodes_hbm, &need_fence) != 0) {upload_err = 1;}
     }
-    if(!upload_err && NTopleaves > 0 && DomainNodeIndex) {
+    if(!upload_err && need_di) {
         if(peano_upload_buf(exec, g_domain_idx_dev, DomainNodeIndex, (size_t)NTopleaves * sizeof(int), g_domain_idx_hbm, &need_fence) != 0) {upload_err = 1;}
     }
-    if(!upload_err && NTopleaves > 0 && DomainTask) {
+    if(!upload_err && need_dt) {
         if(peano_upload_buf(exec, g_domain_task_dev, DomainTask, (size_t)NTopleaves * sizeof(int), g_domain_task_hbm, &need_fence) != 0) {upload_err = 1;}
     }
     if(need_fence) {
@@ -185,11 +224,45 @@ extern "C" int gpu_peano_walk_acquire(void)
             upload_err = 1;
         }
     }
+    if(upload_err) {
+        if(need_tn) {g_topnodes_uploaded_epoch = 0; g_topnodes_uploaded_n = -1; g_topnodes_uploaded_src = NULL;}
+        if(need_di) {g_domain_idx_uploaded_epoch = 0; g_domain_idx_uploaded_n = -1; g_domain_idx_uploaded_src = NULL;}
+        if(need_dt) {g_domain_task_uploaded_epoch = 0; g_domain_task_uploaded_n = -1; g_domain_task_uploaded_src = NULL;}
+    } else {
+        if(need_tn) {g_topnodes_uploaded_epoch = g_topnodes_epoch; g_topnodes_uploaded_n = NTopnodes; g_topnodes_uploaded_src = (const void *)TopNodes;}
+        if(need_di) {g_domain_idx_uploaded_epoch = g_domain_idx_epoch; g_domain_idx_uploaded_n = NTopleaves; g_domain_idx_uploaded_src = (const void *)DomainNodeIndex;}
+        if(need_dt) {g_domain_task_uploaded_epoch = g_domain_task_epoch; g_domain_task_uploaded_n = NTopleaves; g_domain_task_uploaded_src = (const void *)DomainTask;}
+    }
     return upload_err;
+}
+
+extern "C" void gpu_peano_walk_mark_topnodes_dirty(void)
+{
+    g_topnodes_epoch++;
+    g_domain_task_epoch++;
+}
+
+extern "C" void gpu_peano_walk_mark_domain_task_dirty(void)
+{
+    g_domain_task_epoch++;
+}
+
+extern "C" void gpu_peano_walk_mark_domain_idx_dirty(void)
+{
+    g_domain_idx_epoch++;
+}
+
+extern "C" void gpu_peano_walk_mark_all_dirty(void)
+{
+    g_topnodes_epoch++;
+    g_domain_idx_epoch++;
+    g_domain_task_epoch++;
+    peano_invalidate_uploaded();
 }
 
 extern "C" void gpu_peano_walk_release(void)
 {
+    peano_invalidate_uploaded();
     if((g_topnodes_dev && g_topnodes_hbm)
        || (g_domain_idx_dev && g_domain_idx_hbm)
        || (g_domain_task_dev && g_domain_task_hbm)) {

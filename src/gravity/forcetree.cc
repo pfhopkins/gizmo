@@ -972,6 +972,7 @@ int force_treebuild_single(int npart, struct unbind_data *mp)
         DomainNodeIndex[TopNodes[0].Leaf] = All.TreeNodeIndexBase;
     }
     if(force_create_empty_nodes(All.TreeNodeIndexBase, 0, 1, 0, 0, 0, &numnodes, &nfree) < 0) {return FORCE_TREEBUILD_OUT_OF_NODES;}
+    gpu_peano_walk_mark_domain_idx_dirty();
     /* H0 post-build validation: every topnode must map to a valid Nodes[] slot. */
     {
         const int node_lo = All.TreeNodeIndexBase, node_hi = All.TreeNodeIndexBase + MaxNodes;

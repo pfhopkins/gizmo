@@ -757,8 +757,10 @@ void calculate_non_standard_physics(void)
     /* --- recompute transport fluxes every sub-step and apply kick --- */
     transport_subcycle_exchange_fluxes(transport_sub);
     transport_subcycle_kick(transport_sub);
+#if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
     gizmo_exit_bad_stop_if_requested("run:transport_subcycle_after_kick");
     cpu_charge(CPU_TRANSPORT_SYNC, measure_time());   /* the stop poll is collective: what it holds is the wait for the slowest rank's sub-step */
+#endif
 #endif
 
 #if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
@@ -792,6 +794,10 @@ void calculate_non_standard_physics(void)
     gizmo_sym_neighbor_list_free();
     ghost_exchange_cleanup();
     cpu_charge(CPU_TRANSPORT_TOPO, measure_time());
+#if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
+    gizmo_exit_bad_stop_if_requested("run:transport_subcycle_after_loop");
+    cpu_charge(CPU_TRANSPORT_SYNC, measure_time());
+#endif
 #if defined(TRANSPORT_SUBCYCLE_COOLING) && !defined(COOLING_OPERATOR_SPLIT)
     /* zero DtInternalEnergy after the subcycle loop — the hydro work has been fully applied across all sub-steps */
     for(int idx : ActiveParticleList) {
