@@ -748,18 +748,19 @@ let_build_attempt:
      * exporting an unlinked leaf would ship its first particle and silently omit the rest. */
     if(!gizmo_controlled_stop_local_reason() && gpu_leaf_chain_materialize() != 0) {endrun(90000079);}
     if(!gizmo_controlled_stop_local_reason() && gpu_topology_writeback_d_to_aos(Numnodestree) != 0) {endrun(90000070);}
-    gizmo_exit_bad_stop_if_requested("treebuild:after_leaf_materialize");
     /* Mode B: GPU moment refresh writes scalar hmax but not per-type bands;
      * re-seed those host-side now. MUST run AFTER gpu_topology_writeback_d_to_aos
      * because force_refresh_hmax_per_type_host's Step 3 propagation walks via
      * Nodes[no].u.d.father, which is only valid post-writeback (the SoA→AoS
      * writeback overwrites the union slot from the build-time u.suns layout). */
-    force_refresh_hmax_per_type(Numnodestree, /*skip_internal_topnodes=*/1);
+    if(!gizmo_controlled_stop_local_reason()) {
+        force_refresh_hmax_per_type(Numnodestree, /*skip_internal_topnodes=*/1);
+    }
     /* set TOPLEVEL/INTERNAL_TOPLEVEL/DEPENDS bitflags in SoA
      * (and mirror to AoS for force_exchange_pseudodata / force_treeupdate_pseudos
      * which still run on CPU). */
-    int flag_failed = 0;
-    if(gpu_force_flag_localnodes() != 0) {endrun(90000071); flag_failed = 1;}
+    if(!gizmo_controlled_stop_local_reason() && gpu_force_flag_localnodes() != 0) {endrun(90000071);}
+    gizmo_exit_bad_stop_if_requested("treebuild:after_leaf_materialize");
     /* Non-blocking overlap: post the pseudo-data Iallgathervs first, then run the
      * LET MPI round concurrently, then wait/unpack pseudo-data and resum.
      * LET pack reads only LOCAL Nodes/Extnodes (which are already valid from
@@ -790,7 +791,7 @@ let_build_attempt:
      * collective). */
     long long flags_local[4], flags_any[4] = {0, 0, 0, 0};
     flags_local[0] = (let_status == LET_OVERFLOW_RETRYABLE) ? 1LL : 0LL;
-    flags_local[1] = ((let_status == LET_PACK_OOM) || (let_status == LET_COVER_OOM) || (let_status == LET_ARENA_SHORT) || (let_status == LET_FOREIGN_STORAGE_SHORT) || (let_status == LET_UNPACK_INTERNAL) || (pseudo_status != 0) || flag_failed) ? 1LL : 0LL;
+    flags_local[1] = ((let_status == LET_PACK_OOM) || (let_status == LET_COVER_OOM) || (let_status == LET_ARENA_SHORT) || (let_status == LET_FOREIGN_STORAGE_SHORT) || (let_status == LET_UNPACK_INTERNAL) || (pseudo_status != 0)) ? 1LL : 0LL;
     /* Whether this is a build over the whole particle set, for the integrity check at the end.
        It rides here rather than in its own reduction, and must be reduced UNCONDITIONALLY: the
        predicate is rank-local, and SUBFIND calls force_treebuild(NumPartGroup, NULL) after an

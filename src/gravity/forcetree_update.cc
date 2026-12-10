@@ -576,15 +576,32 @@ static int   g_pending_stamp         = 1;
 
 static void pending_topnodes_ensure(void)
 {
-    if(g_pending_topnode_cap == NTopnodes && g_pending_topnode_list) {return;}
+    if(g_pending_topnode_cap == NTopnodes &&
+       g_pending_topnode_list && g_pending_topnode_stamp &&
+       g_pending_topnode_cover && g_pending_topnode_placed) {return;}
     free(g_pending_topnode_list); free(g_pending_topnode_stamp); free(g_pending_topnode_cover); free(g_pending_topnode_placed);
-    g_pending_topnode_cap   = NTopnodes;
-    g_pending_topnode_list  = (int *) calloc((size_t)(NTopnodes > 0 ? NTopnodes : 1), sizeof(int));
-    g_pending_topnode_stamp = (int *) calloc((size_t)(NTopnodes > 0 ? NTopnodes : 1), sizeof(int));
-    g_pending_topnode_cover = (MyFloat *) calloc((size_t)(NTopnodes > 0 ? NTopnodes : 1), sizeof(MyFloat));
-    g_pending_topnode_placed = (unsigned char *) calloc((size_t)(NTopnodes > 0 ? NTopnodes : 1), sizeof(unsigned char));
-    g_pending_topnode_n = 0;
-    g_pending_stamp = 1;
+    g_pending_topnode_list   = NULL;
+    g_pending_topnode_stamp  = NULL;
+    g_pending_topnode_cover  = NULL;
+    g_pending_topnode_placed = NULL;
+    g_pending_topnode_cap    = 0;
+    g_pending_topnode_n      = 0;
+    g_pending_stamp          = 1;
+    const size_t n_alloc = (size_t)(NTopnodes > 0 ? NTopnodes : 1);
+    int *n_list = (int *) calloc(n_alloc, sizeof(int));
+    int *n_stamp = (int *) calloc(n_alloc, sizeof(int));
+    MyFloat *n_cover = (MyFloat *) calloc(n_alloc, sizeof(MyFloat));
+    unsigned char *n_placed = (unsigned char *) calloc(n_alloc, sizeof(unsigned char));
+    if(!n_list || !n_stamp || !n_cover || !n_placed) {
+        free(n_list); free(n_stamp); free(n_cover); free(n_placed);
+        gizmo_request_controlled_stop(7717, "pending_topnodes_ensure: host allocation failed", __FILE__, __LINE__, __FUNCTION__);
+        return;
+    }
+    g_pending_topnode_cap    = NTopnodes;
+    g_pending_topnode_list   = n_list;
+    g_pending_topnode_stamp  = n_stamp;
+    g_pending_topnode_cover  = n_cover;
+    g_pending_topnode_placed = n_placed;
 }
 
 void gravity_clear_pending_motion_bounds(void)
@@ -608,6 +625,7 @@ static inline void raise_node_motion_bound(int no, MyFloat vmax)
  * locally as well, so this rank's own walks see it before the exchange. */
 static inline void list_pending_topnode(int no)
 {
+    if(!g_pending_topnode_list || !g_pending_topnode_stamp || !g_pending_topnode_cover || !g_pending_topnode_placed) {return;}
     const int t = no - All.TreeNodeIndexBase;
     if(t >= 0 && t < g_pending_topnode_cap && g_pending_topnode_stamp[t] != g_pending_stamp)
     {
@@ -701,7 +719,7 @@ void gravity_note_set_positions(const int *idx, int n)
                 top_leaf_listed = 1;
                 pending_topnodes_ensure(); list_pending_topnode(no);
                 const int t = no - All.TreeNodeIndexBase;
-                if(t >= 0 && t < g_pending_topnode_cap) {g_pending_topnode_placed[t] = 1;}
+                if(g_pending_topnode_placed && t >= 0 && t < g_pending_topnode_cap) {g_pending_topnode_placed[t] = 1;}
             }
             const double need = node_length_to_hold(no, i);
             if(Nodes[no].len >= need) {continue;}
@@ -711,7 +729,7 @@ void gravity_note_set_positions(const int *idx, int n)
             {
                 pending_topnodes_ensure(); list_pending_topnode(no);
                 const int t = no - All.TreeNodeIndexBase;
-                if(t >= 0 && t < g_pending_topnode_cap && g_pending_topnode_cover[t] < Nodes[no].len) {g_pending_topnode_cover[t] = Nodes[no].len;}
+                if(g_pending_topnode_cover && t >= 0 && t < g_pending_topnode_cap && g_pending_topnode_cover[t] < Nodes[no].len) {g_pending_topnode_cover[t] = Nodes[no].len;}
             }
         }
     }
@@ -786,7 +804,7 @@ void gravity_note_radius_growth_rates(const int *idx, int n)
 void gravity_flush_pending_motion_bounds(void)
 {
     /* Every rank enters, with or without pending nodes of its own. */
-    pending_topnodes_ensure();
+    if(!gizmo_controlled_stop_local_reason()) {pending_topnodes_ensure();}
     int *counts = (int *) mymalloc("mb_counts", sizeof(int) * NTask);
     int n_local = g_pending_topnode_n;
     const int local_stop = (gizmo_controlled_stop_local_reason() != NULL) ? 1 : 0;

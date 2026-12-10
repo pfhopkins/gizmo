@@ -1939,7 +1939,7 @@ int hydro_substep_dev_cache_unpack_ghosts_direct(const int *slots, const char *b
          * ghosts unpack directly on host, and touched indices append to touched_k. */
         static constexpr int GH_CLASSIFY_CHUNK = 16384;
         unsigned char chunk_touched[GH_CLASSIFY_CHUNK];
-        for(int base = 0; base < n; base += GH_CLASSIFY_CHUNK) {
+        for(int base = 0; base < n; ) {
             const int cnt = ((n - base) < GH_CLASSIFY_CHUNK) ? (n - base) : GH_CLASSIFY_CHUNK;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, cnt))
@@ -1981,6 +1981,7 @@ int hydro_substep_dev_cache_unpack_ghosts_direct(const int *slots, const char *b
                     }
                 }
             }
+            base += cnt;
         }
         if(touched_k.empty()) {
             g_substep_ghost_direct_synced = 1;
@@ -2016,7 +2017,7 @@ int hydro_substep_dev_cache_unpack_ghosts_direct(const int *slots, const char *b
     struct transport_substep_ghost_wire_dyn *d_gh = (struct transport_substep_ghost_wire_dyn *)g_substep_dev_dyn;
     const int chunk_cap = g_substep_dev_dyn_cap;
     const int *tk_ptr = filter_touched ? touched_k.data() : nullptr;
-    for(int off = 0; off < n_dev; off += chunk_cap) {
+    for(int off = 0; off < n_dev; ) {
         const int cnt = (n_dev - off < chunk_cap) ? (n_dev - off) : chunk_cap;
         if(g_substep_host_dyn_inflight || off > 0) {
             try { exec.fence(g_substep_direct_gh_reuse_lbl); }
@@ -2070,6 +2071,7 @@ int hydro_substep_dev_cache_unpack_ghosts_direct(const int *slots, const char *b
         } catch(const std::exception &) {
             return fail_direct_recv("hydro_substep_dev_cache_unpack_ghosts_direct: scatter kernel launch failed");
         }
+        off += cnt;
     }
     for(int m = 0; m < n_dev; m++) {
         const int src_k = tk_ptr ? tk_ptr[m] : m;
