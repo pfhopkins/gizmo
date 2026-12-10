@@ -347,7 +347,7 @@ static inline int let_bulk_dev_snapshot_admitted(void)
     return (GlobNumForceUpdate >= min_active) ? 1 : 0;
 }
 
-static inline int let_local_pt_snapshot_admitted(int n_local)
+static inline int let_local_dev_snapshot_admitted(int n_local)
 {
     if(All.NumCurrentTiStep == 0 && GlobNumForceUpdate == 0) {return 1;}
     if(n_local <= 0 || !let_bulk_dev_snapshot_admitted()) {return 0;}
@@ -394,7 +394,7 @@ static void let_payload_targets(struct LETPerRankPayload *out)
      * the transfer, verifying Father[] ancestry against DomainNodeIndex[pre_tl]. */
     int *tl_lookup = NULL;
     const int *fast_pt_src = (n > 0) ? gpu_topology_build_particle_topleaf_host_ptr(n) : NULL;
-    if(!fast_pt_src && n > 0 && let_local_pt_snapshot_admitted(n)
+    if(!fast_pt_src && n > 0 && let_local_dev_snapshot_admitted(n)
        && gpu_topology_build_copy_particle_topleaf(g_lp_tl, n))
     {
         fast_pt_src = g_lp_tl;
@@ -4390,7 +4390,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
 
         long long suns_want_local = 0;
 #if TREE_LEAF_BUCKET_SIZE > 1
-        if(let_bulk_dev_snapshot_admitted()
+        if(let_local_dev_snapshot_admitted(NumPart)
            && gpu_gravity_tree_suns_is_device_resident()
            && gpu_topology_build_had_multi_particle_leaves()
            && Numnodestree > 0
@@ -4608,7 +4608,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     if(any_rank_wants_suns)
     {
         const bool want_suns_host = (!g_let_pack_oom && n_workers > 0
-                                     && let_bulk_dev_snapshot_admitted()
+                                     && let_local_dev_snapshot_admitted(NumPart)
                                      && gpu_gravity_tree_suns_is_device_resident()
                                      && gpu_topology_build_had_multi_particle_leaves()
                                      && n_cover_dest >= 2 && (int) own_topleaves.size() >= 16

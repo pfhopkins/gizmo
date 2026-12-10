@@ -246,7 +246,7 @@ static void hier_shm_win_release(void)
         munmap(g_hier_shm_base, (size_t) g_hier_shm_cap);
 #endif
         if(g_hier_local_rank == 0)
-            gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, -(long long) g_hier_shm_cap);
+            gizmo_mem_account_add(GIZMO_MEM_SHARED_HOST, -(long long) g_hier_shm_cap);
     }
     g_hier_shm_base = NULL;
     g_hier_shm_cap  = 0;
@@ -869,7 +869,7 @@ static int hier_shm_ensure_cap(uint64_t need_bytes)
             g_hier_shm_base = new_base;
             g_hier_shm_cap  = try_req;
             if(g_hier_local_rank == 0)
-                gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, (long long) try_req);
+                gizmo_mem_account_add(GIZMO_MEM_SHARED_HOST, (long long) try_req);
             return 1;
         }
         if(new_base != MAP_FAILED && new_base != NULL)
