@@ -1481,13 +1481,24 @@ static void let_build_bucket_aggregate(struct LETPackContext *pk, int n, int hea
 
     moment_node_ref<MyFloat> ref;
     let_wire_moment_ref(w, &ref);
-    for(int m = 0; m < n; m++) {moment_accum_add_particle<moment_plain_ops, MyFloat>(ref, pk->member_src[m]);}
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    bool all_type4 = (n > 0);
+#endif
+    for(int m = 0; m < n; m++) {
+        moment_accum_add_particle<moment_plain_ops, MyFloat>(ref, pk->member_src[m]);
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+        if(P[pk->member_idx[m]].Type != 4) {all_type4 = false;}
+#endif
+    }
     Vec3<MyFloat> c = {(MyFloat) cen[0], (MyFloat) cen[1], (MyFloat) cen[2]};
     moment_finalize<MyFloat>(ref, c);
 
     w->node.center       = c;
     w->node.len          = (MyFloat) len;
     w->node.u.d.bitflags = (1u << BITFLAG_MULTIPLEPARTICLES);
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    if(all_type4) {w->node.u.d.bitflags |= (1u << BITFLAG_PURE_TYPE4_NODE);}
+#endif
     w->node.u.d.sibling  = LET_WIRE_EXIT;
     w->node.u.d.nextnode = LET_WIRE_EXIT;
     w->node.u.d.father   = -1;
@@ -1827,6 +1838,12 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
     w->leaf_id = 0;
 #endif
     w->node = Nodes[no];     /* full struct copy including all #ifdef payloads */
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    if(!(w->node.u.d.bitflags & (1u << BITFLAG_INTERNAL_TOPLEVEL)) &&
+       NODE_TYPE_PRESENCE(w->node.u.d.bitflags) == (1u << 4)) {
+        w->node.u.d.bitflags |= (1u << BITFLAG_PURE_TYPE4_NODE);
+    }
+#endif
     /* The per-node type-presence bits mean "present and owned by the rank that holds this node",
      * so they must not travel: on the receiver this node describes somebody else's particles, and
      * the receiver's walks only ever look for its own.  Cleared here rather than on arrival so a
@@ -4903,6 +4920,12 @@ static int let_patch_emit_internal_child(int c, const struct DriftKickTableView 
     w.remote_id = c;
     w.leaf_tag = LET_LEAF_TAG_TRUNCATED_AGGREGATE;
     w.node = Nodes[c];
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    if(!(w.node.u.d.bitflags & (1u << BITFLAG_INTERNAL_TOPLEVEL)) &&
+       NODE_TYPE_PRESENCE(w.node.u.d.bitflags) == (1u << 4)) {
+        w.node.u.d.bitflags |= (1u << BITFLAG_PURE_TYPE4_NODE);
+    }
+#endif
     w.node.u.d.bitflags &= ~BITFLAG_TYPEPRESENT_MASK;
     w.extnode = Extnodes[c];
     if(w.node.u.d.bitflags & (1u << BITFLAG_NODEHASBEENKICKED))

@@ -1501,6 +1501,12 @@ int force_exchange_pseudodata_complete(void)
                 Nodes[no].u.d.bitflags = (Nodes[no].u.d.bitflags
                                             & (~((1 << BITFLAG_MULTIPLEPARTICLES) | BITFLAG_TYPEPRESENT_MASK)))
                                          | (dm.bitflags & ((1 << BITFLAG_MULTIPLEPARTICLES)));
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+                Nodes[no].u.d.bitflags &= ~(1u << BITFLAG_PURE_TYPE4_NODE);
+                if(NODE_TYPE_PRESENCE(dm.bitflags) == (1u << 4)) {
+                    Nodes[no].u.d.bitflags |= (1u << BITFLAG_PURE_TYPE4_NODE);
+                }
+#endif
                 Nodes[no].maxsoft = dm.maxsoft;
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
                 Nodes[no].cr_injection = dm.cr_injection;
@@ -2459,6 +2465,9 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
 #endif
         /* the target's inputs to the shared pair evaluation, fixed for this walk */
         grav_pair_tgt_t tgt{}; tgt.ptype = mem.open.ptype; tgt.pmass = mem.pmass; tgt.h = mem.open.soft; tgt.zeta = mem.zeta; tgt.ags_bitflag = AGS_kernel_shared_BITFLAG; tgt.pm = pm;
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+        tgt.stellar_r_loc = (mem.open.ptype == 4) ? grav_stellar_effective_radius((double)P[tm].StellarDilationRadius, mem.open.soft) : 0.0;
+#endif
 #ifdef SINK_DYNFRICTION_FROMTREE
         tgt.sink_mass = sink_mass;
 #endif
@@ -2630,6 +2639,15 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                     }
 #endif
                     dr = src_pos - pos;
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+                    src.is_stellar_source = (ptype == 4 && P[no].Type == 4) ? 1 : 0;
+                    if(src.is_stellar_source) {
+                        src.stellar_velocity = src_vel;
+#ifdef BOX_SHEARING
+                        NGB_SHEARBOX_BOUNDARY_VELCORR_(pos, src_pos, src.stellar_velocity, -1);
+#endif
+                    }
+#endif
                     GRAVITY_NEAREST_XYZ(dr[0],dr[1],dr[2],-1);
                     r2 = dr.norm_sq();
                     mass = P[no].GravitatingMass();
@@ -2776,6 +2794,22 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                      * secondary semantics -- restore the Type + AGS_zeta the node moment cannot carry,
                      * via the shared seam (identical to the GPU walk). */
                     if(fl_tag == 1) { grav_apply_foreign_leaf_identity(fl_tag, fl_type, fl_zeta, fl_soft, &ptype_sec, &zeta_sec, &h_p); }
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+                    {
+                        const unsigned int bf = nop->u.d.bitflags;
+                        const bool local_pure_star = !(bf & (1u << BITFLAG_INTERNAL_TOPLEVEL)) &&
+                            (NODE_TYPE_PRESENCE(bf) == (1u << 4));
+                        const bool pure_star_node = (ptype_sec < 0) &&
+                            (local_pure_star || (bf & (1u << BITFLAG_PURE_TYPE4_NODE)));
+                        src.is_stellar_source = (ptype == 4 && (ptype_sec == 4 || pure_star_node)) ? 1 : 0;
+                        if(src.is_stellar_source) {
+                            src.stellar_velocity = Extnodes[no].vs;
+#ifdef BOX_SHEARING
+                            NGB_SHEARBOX_BOUNDARY_VELCORR_(pos, nop->u.d.s, src.stellar_velocity, -1);
+#endif
+                        }
+                    }
+#endif
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
                     gasmass = nop->gasmass;
 #endif
@@ -2801,6 +2835,14 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                             r2 = dr.norm_sq();
 #if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
                             dv = HermiteGhostTab[k_gh].vel - vel;
+#endif
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+                            if(ptype == 4 && ptype_sec == 4) {
+                                src.stellar_velocity = HermiteGhostTab[k_gh].vel;
+#ifdef BOX_SHEARING
+                                NGB_SHEARBOX_BOUNDARY_VELCORR_(pos, HermiteGhostTab[k_gh].pos, src.stellar_velocity, -1);
+#endif
+                            }
 #endif
                         }
                     }
@@ -3330,6 +3372,9 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
 #endif
 #ifdef EVALPOTENTIAL
         P[target_m].Potential = out.core.pot;
+#endif
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+        grav_publish_stellar_frame(target_m, P, mem.open.soft, out.core, out.optional);
 #endif
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
         P[target_m].tidal_tensorps = out.optional.tidal_tensorps;

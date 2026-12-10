@@ -1262,6 +1262,14 @@ int merge_particles_ij(int i, int j, double target_share)
 #ifdef GALSF
         if(P[i].Type==4 && P[j].Type==4) // couple extra potentially-important fields to carry for star particles
         {
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+            P[j].vel_of_nearest_special = P[j].vel_of_nearest_special * wt_j + P[i].vel_of_nearest_special * wt_i;
+            P[j].acc_of_nearest_special = P[j].acc_of_nearest_special * wt_j + P[i].acc_of_nearest_special * wt_i;
+            P[j].StellarDilationCharAccel = P[j].StellarDilationCharAccel * wt_j + P[i].StellarDilationCharAccel * wt_i;
+            P[j].StellarDilationBoundWeight = P[j].StellarDilationBoundWeight * wt_j + P[i].StellarDilationBoundWeight * wt_i;
+            P[j].StellarDilationCandidate = DMIN(P[j].StellarDilationCandidate, P[i].StellarDilationCandidate);
+            P[j].StellarDilationRadius = DMIN(P[j].StellarDilationRadius, P[i].StellarDilationRadius);
+#endif
 #ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
             P[j].unspawned_snia_mass += P[i].unspawned_snia_mass;
             P[j].unspawned_wind_mass += P[i].unspawned_wind_mass;

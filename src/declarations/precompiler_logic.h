@@ -105,6 +105,9 @@
 #if defined(SPECIAL_POINT_MOTION) && !defined(SINK_CALC_DISTANCES)
 #define SINK_CALC_DISTANCES
 #endif
+#if defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY) && !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) && !defined(SPECIAL_POINT_MOTION)
+#define STELLAR_DILATION_LOCAL_FRAME
+#endif
 
 #if defined(EOS_DAMAGE_POROSITY)
 /* damage + porosity bitfield (bit 0 fracture damage, bit 1 pressure-dependent strength, bit 2 P-alpha Jutzi) auto-implies elastic+Tillotson machinery */

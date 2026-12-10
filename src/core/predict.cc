@@ -394,6 +394,9 @@ void do_box_wrapping(void)
         {
             P[i].Vel[BOX_SHEARING_PHI_COORDINATE] -= Shearing_Box_Vel_Offset;
             P[i].dp[BOX_SHEARING_PHI_COORDINATE] -= Shearing_Box_Vel_Offset * P[i].Mass;
+#ifdef DILATION_FOR_STELLAR_KINEMATICS_ONLY
+            if(P[i].Type==4) {P[i].vel_of_nearest_special[BOX_SHEARING_PHI_COORDINATE] -= Shearing_Box_Vel_Offset;}
+#endif
             if(P[i].Type==0)
             {
                 CellP[i].VelPred[BOX_SHEARING_PHI_COORDINATE] -= Shearing_Box_Vel_Offset;
@@ -406,6 +409,9 @@ void do_box_wrapping(void)
         {
             P[i].Vel[BOX_SHEARING_PHI_COORDINATE] += Shearing_Box_Vel_Offset;
             P[i].dp[BOX_SHEARING_PHI_COORDINATE] += Shearing_Box_Vel_Offset * P[i].Mass;
+#ifdef DILATION_FOR_STELLAR_KINEMATICS_ONLY
+            if(P[i].Type==4) {P[i].vel_of_nearest_special[BOX_SHEARING_PHI_COORDINATE] += Shearing_Box_Vel_Offset;}
+#endif
             if(P[i].Type==0)
             {
                 CellP[i].VelPred[BOX_SHEARING_PHI_COORDINATE] += Shearing_Box_Vel_Offset;

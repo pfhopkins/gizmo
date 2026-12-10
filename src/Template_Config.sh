@@ -753,6 +753,6 @@
 
 ####################################################################################################-
 #-------------------------------- misc dev flags needing to be incorporated here (in testing)
-#DILATION_FOR_STELLAR_KINEMATICS_ONLY       #- special version of time dilation designed for stellar kinematics in e.g. dense star clusters or galaxy centers
+#DILATION_FOR_STELLAR_KINEMATICS_ONLY       #- stellar-only timestep dilation for dense bound star clusters or galactic nuclei. Without SPECIAL_POINT_MOTION or SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM, estimates each Type-4 star's local bound stellar frame during the gravity tree walk, dilating internal relative kinematics while keeping bulk orbital motion and stellar feedback/evolution on the physical clock. Cite Hopkins & Most, arXiv:2510.09756.
 ####################################################################################################-
 
