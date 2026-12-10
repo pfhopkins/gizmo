@@ -767,15 +767,19 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
      * not dark matter or stars, so gate against n_gas_slots instead of total NumPart-sized n_slots. */
     const int n_gas_slots_raw = N_gas + ((num_ghosts > 0) ? num_ghosts : 0);
     const int n_gas_slots = (n_gas_slots_raw > 0 && n_gas_slots_raw < n_slots) ? n_gas_slots_raw : n_slots;
+    const bool want_later_compact = (n_slots > 0 && n_rows_later >= 2048
+                                     && total_later_rows >= (long long)n_gas_slots / 2);
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
-    /* Classify sub-step 0 sparsity using distinct active rows (n_rows_all), not cumulative
-     * later visits: sparse steps (< 25% of n_gas_slots) only enter first-compact when both
-     * compact and geometry pools are already retained (zero fresh O(n_slots) HBM allocation)
-     * and never fall through to an O(N_gas) full pack. Cumulative total_later_rows is used
-     * solely by want_later_compact to judge whether later sub-steps amortize dense packing. */
+    /* Classify sub-step 0 sparsity using distinct active rows (n_rows_all) when later
+     * sub-steps do not independently amortize dense packing (!want_later_compact):
+     * sparse steps (< 25% of n_gas_slots and !want_later_compact) only enter first-compact
+     * when both compact and geometry pools are already retained (zero fresh O(n_slots) HBM
+     * allocation) and never fall through to an O(N_gas) full pack. When want_later_compact
+     * is true, later sub-steps already amortize dense packing so sub-step 0 packs once
+     * up front and enables the HBM kick path for the whole step. */
     const bool pool_ready_for_first = (g_substep_dev_cells != nullptr && g_substep_dev_cells_cap >= n_slots
                                        && g_substep_dev_geom_cells != nullptr && g_substep_dev_geom_cap >= n_slots);
-    const int first_sparse_only = ((long long)n_rows_all < (long long)n_gas_slots / 4) ? 1 : 0;
+    const int first_sparse_only = (!want_later_compact && (long long)n_rows_all < (long long)n_gas_slots / 4) ? 1 : 0;
     const bool want_first_compact = (n_slots > 0
                                      && n_rows_all > 0
                                      && !hydro_substep_use_host_omp(n_rows_all, n_pairs_all)
@@ -785,8 +789,6 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
     const bool want_first_compact = false;
     const int first_sparse_only = 0;
 #endif
-    const bool want_later_compact = (n_slots > 0 && n_rows_later >= 2048
-                                     && total_later_rows >= (long long)n_gas_slots / 2);
     if(!want_first_compact && !want_later_compact) {
         return;
     }
@@ -1265,7 +1267,8 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
 
     if(!used_sparse && g_substep_first_sparse_only) {
         /* Sparse-only admission declined dense O(N_gas) fallback: release cleanly so small steps stay O(n_active). */
-        hydro_substep_cells_release();
+        hydro_substep_first_geom_release();
+        if(!g_substep_allow_later_full_pack) {hydro_substep_cells_release();}
         return 0;
     }
     const int need_cap = (n_gas > num_ghosts) ? n_gas : num_ghosts;

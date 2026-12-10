@@ -498,7 +498,10 @@ int gizmo_node_cgroup_headroom_admits(long long bytes_this_rank)
     if(node_bytes > 0)
     {
 #if defined(__linux__)
-        if(GizmoNodeRankOfTask == 0)
+        /* Check every allocating rank's own cgroup hierarchy (plus node rank 0) against
+         * the aggregate node_bytes so both shared ancestors and tighter per-rank sibling
+         * cgroups are verified before any rank allocates and touches pages. */
+        if(b_clamped > 0 || GizmoNodeRankOfTask == 0)
         {
             const uint64_t cgroup_margin = 2ULL * 1024ULL * 1024ULL * 1024ULL;
             local_ok = hier_shm_check_cgroup_headroom((uint64_t) node_bytes, cgroup_margin);

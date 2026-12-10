@@ -379,6 +379,17 @@ static void let_payload_targets(struct LETPerRankPayload *out)
     const int have_fast_pt = (fast_pt_src != NULL) ? 1 : 0;
     if(!have_fast_pt)
     {
+        const size_t tl_bytes = gizmo_mymalloc_rounded_size((size_t) MaxNodes * sizeof(int));
+        if(!gizmo_alloc_fits_this_rank(tl_bytes, 1))
+        {
+            printf("let_compute_local_payload: no arena room for tl_lookup (%d nodes, rank=%d). Failing LET pack collectively.\n",
+                   MaxNodes, ThisTask);
+            fflush(stdout);
+            g_my_clusters_n = 0;
+            g_my_orphans_n = 0;
+            g_let_cover_oom = 1;
+            return;
+        }
         tl_lookup = (int *) mymalloc("LET_tl_lookup_scalars", (size_t) MaxNodes * sizeof(int));
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, MaxNodes))
@@ -4273,7 +4284,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     /* Prepare cluster-cover and drift-orphan receive tables + unbucketable-particle check +
      * send-metadata arena preflight, and validate all four in ONE collective MPI_Allreduce before
      * running the cluster/orphan Allgatherv collectives. */
-    int total_clusters = 0, total_orphans = 0;
+    int total_clusters = 0, total_orphans = 0, any_rank_wants_suns = 0;
     {
         int clus_fail_local = g_let_cover_oom ? 1 : 0, orph_fail_local = 0;
         if(g_cluster_off_cap < NTask + 1) {
@@ -4346,14 +4357,34 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
             + gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(int));
         const int meta_ok = gizmo_alloc_fits_this_rank(meta_bytes, 7) ? 1 : 0;
 
-        long long prep_local[4] = {
+        long long suns_want_local = 0;
+#if TREE_LEAF_BUCKET_SIZE > 1
+        if(gpu_gravity_tree_suns_is_device_resident()
+           && gpu_topology_build_had_multi_particle_leaves()
+           && Numnodestree > 0
+           && (size_t) Numnodestree <= ((128ULL << 20) / (8 * sizeof(int)))
+           && domain_collect_owned_topleaves(NULL, 0) >= 16)
+        {
+            int n_cov_est = 0;
+            for(int r = 0; r < NTask; r++) {
+                if(r != ThisTask && all_payloads[r].has_cover) {
+                    if(++n_cov_est >= 2) {suns_want_local = 1; break;}
+                }
+            }
+        }
+#endif
+
+        long long prep_local[5] = {
             (long long) clus_fail_local,
             (long long) orph_fail_local,
             g_let_unbucketable,
-            meta_ok ? 0LL : 1LL
+            meta_ok ? 0LL : 1LL,
+            suns_want_local
         };
-        long long prep_all[4] = {0, 0, 0, 0};
-        MPI_Allreduce(prep_local, prep_all, 4, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+        long long prep_all[5] = {0, 0, 0, 0, 0};
+        MPI_Allreduce(prep_local, prep_all, 5, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+        any_rank_wants_suns = (prep_all[4] > 0) ? 1 : 0;
+        (void) any_rank_wants_suns;
         if(prep_all[0] > 0 || prep_all[1] > 0) { myfree(all_payloads); return LET_PACK_OOM; }
         if(prep_all[2] > 0)
         {
@@ -4538,13 +4569,14 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     }
 #if TREE_LEAF_BUCKET_SIZE > 1
     /* Bulk D2H snapshot of soa->suns_backup into host DRAM once per pack on GPU builds when
-     * the current tree has multi-particle leaves, enough exchange work to amortize the copy,
-     * and verified node host-memory headroom (collective gizmo_node_headroom_admits + 128 MiB/rank
-     * cap). Bypassed completely (zero copy, zero reductions) on CPU-only Kokkos builds. */
+     * at least one rank wants the snapshot (multi-particle leaves + non-trivial exchange work,
+     * pre-reduced in prep_all[4] above) and node physical/cgroup headroom admits it. Bypassed
+     * completely (zero copy, zero reductions) on CPU builds and GPU steps with no snapshot demand. */
     g_let_suns_host_nodes = 0;
-    if(gpu_gravity_tree_suns_is_device_resident())
+    if(any_rank_wants_suns)
     {
         const bool want_suns_host = (!g_let_pack_oom && n_workers > 0
+                                     && gpu_gravity_tree_suns_is_device_resident()
                                      && gpu_topology_build_had_multi_particle_leaves()
                                      && n_cover_dest >= 2 && (int) own_topleaves.size() >= 16
                                      && Numnodestree > 0
