@@ -37,6 +37,7 @@
 #include "../declarations/allvars.h"
 #include "../declarations/lifecycle_counters.h"      /* g_global_drift_counter etc. for Mode B corridor */
 #include "../core/proto.h"
+#include "../gravity/gpu_peano_walk.h"
 #include "../system/gpu_particles_arena.h"
 #include "../declarations/gpu_dispatch_templates.h"  /* gizmo_gpu_kernel_launch */
 
@@ -2376,6 +2377,78 @@ static_assert(NLR_TEAM_WIDTH_ONEWAY <= nlr_mode_a_team_max_lanes && NLR_TEAM_WID
 template <typename F> static inline int nlr_mode_a_team_size_max(const F& f) {return gizmo_gpu_bounded_team_size_max<nlr_mode_a_team_max_lanes>(f);}
 template <typename F> static inline void nlr_mode_a_team_launch(const char *tag, int league, int width, F&& f)
     {gizmo_gpu_bounded_team_kernel_launch<nlr_mode_a_team_max_lanes>(tag, league, width, std::forward<F>(f));}
+
+/* Multi-row wavefront-packed Mode-A pair kernel for HIP (64-lane wavefronts):
+ * when a Spec selects team_width < 64 (16 lanes for fat-accum GradientsSpec, 32 lanes for
+ * ONEWAY Density/AGS), launching one team per 64-lane wavefront leaves 50-75% of SIMD lanes
+ * masked off. Packing rows_per_wg = 64 / team_width independent rows via TeamPolicy(league,
+ * rows_per_wg, team_width) fills all 64 wavefront lanes while keeping each row's reduction
+ * inside its own team_width contiguous vector lanes (pure intra-wavefront shuffle, 0 LDS,
+ * 0 cross-row __syncthreads) under the exact same LaunchBounds<64, 1> VGPR budget. */
+template <typename Spec, typename DeviceCtx>
+struct NlrModeAPackedTeamPairKernel {
+    using ActiveData   = typename Spec::ActiveData;
+    using AccumData    = typename Spec::AccumData;
+    using ScatterData  = typename Spec::ScatterData;
+    using NeighborData = typename Spec::NeighborData;
+    using TeamMember   = typename Kokkos::TeamPolicy<Kokkos::LaunchBounds<nlr_mode_a_team_max_lanes, 1>>::member_type;
+
+    DeviceCtx      ctx;
+    ActiveData    *d_actives;
+    AccumData     *d_accums;
+    const int64_t *offsets;
+    const int     *neighbors;
+    const int     *active_set;
+    const int     *csr_lookup;
+    int            chunk_base;
+    int            n_items;
+    int            rows_per_wg;
+    typename Spec::CallScalars cs;
+    struct GxMotionTargetSet   motion_targets;
+
+    KOKKOS_INLINE_FUNCTION void operator()(const TeamMember& team) const {
+        const int base_i = team.league_rank() * rows_per_wg;
+        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, rows_per_wg), [&](int r) {
+            const int i = base_i + r;
+            if(i >= n_items) {return;}
+            const int out_idx = (active_set != nullptr) ? active_set[i] : i;
+            const int row = (active_set != nullptr) ? csr_lookup[out_idx] : chunk_base + i;
+            const ActiveData& a = d_actives[i];
+            const int64_t start = offsets[row], end = offsets[row + 1];
+            const int row_len = (end > start) ? (int)(end - start) : 0;
+            if(row_len == 0) {
+                Kokkos::single(Kokkos::PerThread(team), [&]() { Spec::zero_accum(d_accums[out_idx]); });
+                return;
+            }
+            AccumData row_accum;
+            Kokkos::parallel_reduce(
+                Kokkos::ThreadVectorRange(team, row_len),
+                [&](int nn, AccumData& lane_accum) {
+                    ScatterData     s{};
+                    IdentitySidecar id{};
+                    if constexpr (nlr_spec_writes_neighbour_motion_v<Spec>) {gx_motion_target_mark(motion_targets, neighbors[start + nn]);}
+                    NeighborData    nb = Spec::load_neighbor(ctx, neighbors[start + nn], id, a);
+                    Spec::pair_kernel(a, nb, lane_accum, s, cs);
+                },
+                NlrAccumReducer<Spec>(row_accum));
+            Kokkos::single(Kokkos::PerThread(team), [&]() { d_accums[out_idx] = row_accum; });
+        });
+    }
+};
+
+template <typename Spec, typename DeviceCtx>
+static int nlr_mode_a_packed_rows_per_wg(const NlrModeAPackedTeamPairKernel<Spec, DeviceCtx>& probe, int team_width)
+{
+    if(team_width <= 1 || team_width >= nlr_mode_a_team_max_lanes || (nlr_mode_a_team_max_lanes % team_width) != 0) {
+        return 1;
+    }
+    const int target_rows = nlr_mode_a_team_max_lanes / team_width;
+    static const int resolved = [&]() {
+        const int hw = gizmo_gpu_bounded_team_vec_size_max<nlr_mode_a_team_max_lanes>(probe, team_width);
+        return (hw >= target_rows) ? target_rows : 1;
+    }();
+    return resolved;
+}
 #else
 template <typename F> static inline int nlr_mode_a_team_size_max(const F& f) {return gizmo_gpu_team_size_max(f);}
 template <typename F> static inline void nlr_mode_a_team_launch(const char *tag, int league, int width, F&& f)
@@ -2744,8 +2817,22 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
 
                 if constexpr (nlr_mode_a_pair_policy<Spec>() == ModeAPairAssignment::TeamRowReduce) {
                     if(team_width > 1) {
+#if defined(KOKKOS_ENABLE_HIP)
+                        using PackedKernel = NlrModeAPackedTeamPairKernel<Spec, DeviceCtx>;
+                        PackedKernel pfn{ctx, d_actives, d_accums, offsets, neighbors, nullptr, nullptr, c0, n, 1, cs, motion_targets};
+                        const int rpw = nlr_mode_a_packed_rows_per_wg<Spec, DeviceCtx>(pfn, team_width);
+                        if(rpw > 1) {
+                            pfn.rows_per_wg = rpw;
+                            const int league = (n + rpw - 1) / rpw;
+                            gizmo_gpu_bounded_team_vec_kernel_launch<nlr_mode_a_team_max_lanes>(Spec::loop_name, league, rpw, team_width, pfn);
+                        } else {
+                            TeamKernel fn{ctx, d_actives, d_accums, offsets, neighbors, nullptr, nullptr, c0, cs, motion_targets};
+                            nlr_mode_a_team_launch(Spec::loop_name, n, team_width, fn);
+                        }
+#else
                         TeamKernel fn{ctx, d_actives, d_accums, offsets, neighbors, nullptr, nullptr, c0, cs, motion_targets};
                         nlr_mode_a_team_launch(Spec::loop_name, n, team_width, fn);
+#endif
                     } else {
                         gizmo_gpu_kernel_launch(Spec::loop_name, n, flat_kernel);
                     }
@@ -3236,6 +3323,13 @@ static long long mode_d_checked_sum(long long a, long long b)
 static long long mode_d_worst_envelopes_per_active(void)
 {
     if(NTask <= 1 || NTopleaves <= 0) {return 0;}
+    static int s_cached_ntask = -1, s_cached_ntopleaves = -1;
+    static uint64_t s_cached_dt_epoch = 0;
+    static long long s_cached_worst = -1;
+    const uint64_t dt_epoch = gpu_peano_walk_domain_task_epoch();
+    if(s_cached_worst >= 0 && s_cached_ntask == NTask && s_cached_ntopleaves == NTopleaves && s_cached_dt_epoch == dt_epoch) {
+        return s_cached_worst;
+    }
     std::vector<long long> leaves_of_task;
     try {leaves_of_task.assign((size_t) NTask, 0);} catch(const std::bad_alloc &) {return -1;}
     for(int i = 0; i < NTopleaves; i++) {
@@ -3244,6 +3338,7 @@ static long long mode_d_worst_envelopes_per_active(void)
     }
     long long worst = 0;
     for(int t = 0; t < NTask; t++) {worst += (leaves_of_task[(size_t) t] + NODELISTLENGTH - 1) / NODELISTLENGTH;}
+    s_cached_ntask = NTask; s_cached_ntopleaves = NTopleaves; s_cached_dt_epoch = dt_epoch; s_cached_worst = worst;
     return worst;
 }
 
@@ -4097,6 +4192,7 @@ NlrIterDriver<Spec>::NlrIterDriver(neighbor_loop_args_iterative& a,
         bool consistent = (base == args.num_active);
         for (int sg = 0; consistent && sg < args.num_subgroups; sg++) {
             const NlrSubgroup& sgr = args.subgroups[sg];
+            if (sgr.num_active_local <= 0 || sgr.active_indices == args.active_list + call_slot_base[sg]) {continue;}
             for (int k = 0; k < sgr.num_active_local; k++) {
                 if (args.active_list[call_slot_base[sg] + k] != sgr.active_indices[k]) {consistent = false; break;}
             }
@@ -4155,7 +4251,20 @@ NlrIterDriver<Spec>::NlrIterDriver(neighbor_loop_args_iterative& a,
         }
 
         /* Byte-zero IterScratch ONCE — persists across iters. */
-        std::memset(scratch_uvm[sg], 0, n * sizeof(IterScratch));
+        if (gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n)) {
+            const int chunk = 16384;
+            const int n_chunks = (n + chunk - 1) / chunk;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+            for (int c = 0; c < n_chunks; c++) {
+                const int lo = c * chunk;
+                const int cnt = (lo + chunk < n) ? chunk : (n - lo);
+                std::memset(scratch_uvm[sg] + lo, 0, (size_t)cnt * sizeof(IterScratch));
+            }
+        } else {
+            std::memset(scratch_uvm[sg], 0, (size_t)n * sizeof(IterScratch));
+        }
         /* AccumData NOT zeroed here; runner zeros via Spec::zero_accum at start of each iter. */
 
         /* Build a sub-args view for Spec::search_radius. Mirrors the per-
@@ -4165,6 +4274,9 @@ NlrIterDriver<Spec>::NlrIterDriver(neighbor_loop_args_iterative& a,
         sub.active_list = sgr.active_indices;
         sub.num_active  = n;
 
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n))
+#endif
         for (int slot = 0; slot < n; slot++) {
             radii_uvm[sg][slot]      = Spec::search_radius(sub, slot, sgr.active_indices[slot]);
             active_set_uvm[sg][slot] = slot;     /* {0..n-1} initial */
@@ -6910,7 +7022,21 @@ static void nlr_iter_dispatch_subgroup_mode_a(NlrIterDriver<Spec>& drv, int sg)
                                   active_set_arr, csr_lookup, 0, cs_ref, motion_targets};
                     const int team_width = nlr_mode_a_team_width<Spec>(fn);
                     if (team_width > 1) {
+#if defined(KOKKOS_ENABLE_HIP)
+                        using PackedKernel = NlrModeAPackedTeamPairKernel<Spec, typename Spec::DeviceContext>;
+                        PackedKernel pfn{dctx_local, d_actives, d_accums, offsets, neighbors,
+                                         active_set_arr, csr_lookup, 0, n_compacted, 1, cs_ref, motion_targets};
+                        const int rpw = nlr_mode_a_packed_rows_per_wg<Spec, typename Spec::DeviceContext>(pfn, team_width);
+                        if (rpw > 1) {
+                            pfn.rows_per_wg = rpw;
+                            const int league = (n_compacted + rpw - 1) / rpw;
+                            gizmo_gpu_bounded_team_vec_kernel_launch<nlr_mode_a_team_max_lanes>(Spec::loop_name, league, rpw, team_width, pfn);
+                        } else {
+                            nlr_mode_a_team_launch(Spec::loop_name, n_compacted, team_width, fn);
+                        }
+#else
                         nlr_mode_a_team_launch(Spec::loop_name, n_compacted, team_width, fn);
+#endif
                     } else {
                         gizmo_gpu_kernel_launch(Spec::loop_name, n_compacted, flat_kernel);
                     }

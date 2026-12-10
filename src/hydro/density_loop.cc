@@ -912,8 +912,10 @@ void density(void)
         }
     }
 
-    /* (3) Allocate converged output vectors to num_active. */
-    DensitySpec::Aux aux;
+    /* (3) Reuse persistent converged output vectors across calls (capped at 512 MiB) so
+     *     large full steps avoid per-call mmap/munmap TLB shootdowns and zero-page faults. */
+    static DensitySpec::Aux s_aux;
+    DensitySpec::Aux &aux = s_aux;
     aux.per_active_final_accum.resize(active_list_concat.size());
     aux.per_active_final_h    .resize(active_list_concat.size());
 
@@ -938,6 +940,12 @@ void density(void)
     /* (6) Post-runner finalize: per-active normalization + NV_T inversion
      *     + scatter accum -> P/CellP + legacy 620-795 post-loop physics. */
     density_finalize_post_runner(active_list_concat, aux, host_all);
+    /* Trim retained Aux capacity if an abnormally huge step exceeded 512 MiB. */
+    if (aux.per_active_final_accum.capacity() * sizeof(DensitySpec::AccumData)
+        + aux.per_active_final_h.capacity() * sizeof(double) > 512ULL * 1024ULL * 1024ULL) {
+        std::vector<DensitySpec::AccumData>().swap(aux.per_active_final_accum);
+        std::vector<double>().swap(aux.per_active_final_h);
+    }
     /* The finalize wrote each active's converged KernelRadius: a kept neighbour index takes the new
      * reaches before its next walk. */
     gizmo_mark_kernel_radius_only_dirty_indices(active_list_concat.data(), (int)active_list_concat.size());

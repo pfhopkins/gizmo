@@ -4958,8 +4958,8 @@ int domain_countToGo(size_t nlimit)
                                 || list_NumPart[ThisTask] + loc_cnts[1] - loc_cnts[0] > list_MaxPart[ThisTask]) ? 1 : 0;
             int glob_overflow = 0;
             MPI_Allreduce(&any_overflow, &glob_overflow, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-            if(!glob_overflow) {return ret;}
-        }
+            if(glob_overflow)
+            {
 
         do
         {
@@ -5125,6 +5125,8 @@ int domain_countToGo(size_t nlimit)
             }
         }
         while(flagsum);
+            }
+        }
 
         if(domain_flagged_bytes_valid)
         {

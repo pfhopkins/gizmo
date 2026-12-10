@@ -265,6 +265,11 @@ extern "C" uint64_t gpu_peano_walk_topnodes_epoch(void)
     return g_topnodes_epoch;
 }
 
+extern "C" uint64_t gpu_peano_walk_domain_task_epoch(void)
+{
+    return g_domain_task_epoch;
+}
+
 extern "C" void gpu_peano_walk_release(void)
 {
     peano_invalidate_uploaded();
