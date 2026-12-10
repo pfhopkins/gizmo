@@ -2262,7 +2262,6 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                            int64_t max_pairs,
                            int *fit_sources)
 {
-    GIZMO_GPU_ENSURE_ALL_FRESH();
     if(fit_sources) {*fit_sources = num_active;}
 
     gnl->num_active = num_active;
@@ -2319,17 +2318,15 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
         return;
     }
     /* Early-out: with no active particles there is nothing to search.
-     * Skip the SIDX build/refresh AND all kernel launches.  Allocate 1-element
-     * stubs so the caller's gpu_ngb_list_free path is well-defined (it always
-     * frees neighbors/offsets/d_active). */
+     * Skip GIZMO_GPU_ENSURE_ALL_FRESH(), the SIDX build/refresh, and all kernel launches.
+     * Only offsets[0]=0 is allocated (neighbors stays NULL since total_pairs==0 and every
+     * consumer/free checks total_pairs>0 / neighbors!=NULL), avoiding per-step device stub
+     * alloc/free fences on zero-active ranks. */
     if(num_active == 0) {
-        gnl->d_active  = (int *) ngl_alloc_shared(sizeof(int), "ngl_pairs_active_stub");
+        gnl->d_active  = NULL;
         gnl->offsets   = (int64_t *) ngl_alloc_shared(sizeof(int64_t), "ngl_pairs_offsets_stub");
-        gnl->neighbors = (int *) ngl_alloc_device(sizeof(int), "ngl_pairs_neighbors_stub");
-        /* Single elements: failing these means the node has no memory left at all.
-         * The empty list is the same one every other exhausted allocation here
-         * hands back, so the callers need no separate case. */
-        if(!gnl->d_active || !gnl->offsets || !gnl->neighbors) {
+        gnl->neighbors = NULL;
+        if(!gnl->offsets) {
             ngl_build_leave_empty(gnl, num_active, NULL, NULL, NULL, NULL,
                                   "the empty-list placeholders", sizeof(int64_t));
             cpu_charge_child(CPU_NGB_BUILD, cpu_minus_children(timediff(t_entry, my_second()), cpu_rows_child0));
@@ -2340,6 +2337,8 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
         cpu_charge_child(CPU_NGB_BUILD, cpu_minus_children(timediff(t_entry, my_second()), cpu_rows_child0));
         return;
     }
+
+    GIZMO_GPU_ENSURE_ALL_FRESH();
 
     /* Use cached spatial index if available, otherwise build fresh.
      * If caller provided a cached_idx but it's not yet built, populate it (this
@@ -3081,11 +3080,14 @@ void gpu_build_symmetric_neighbor_list(struct particle_data *P_host, int num_tot
      * gpu_nl.neighbors is DEVICE_SPACE (CudaSpace) → must use deep_copy, not host memcpy. */
     memcpy(out->offsets, gpu_nl.offsets, (size_t)(num_active + 1) * sizeof(int64_t));
     if(gpu_nl.total_pairs > 0) {
-        Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
-            h_neighbors(out->neighbors, (size_t)gpu_nl.total_pairs);
-        Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
-            d_neighbors(gpu_nl.neighbors, (size_t)gpu_nl.total_pairs);
-        Kokkos::deep_copy(h_neighbors, d_neighbors);
+        if(!gizmo_gpu_copy_from_device_staged(out->neighbors, gpu_nl.neighbors,
+                                              (size_t)gpu_nl.total_pairs * sizeof(int))) {
+            Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
+                h_neighbors(out->neighbors, (size_t)gpu_nl.total_pairs);
+            Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
+                d_neighbors(gpu_nl.neighbors, (size_t)gpu_nl.total_pairs);
+            Kokkos::deep_copy(h_neighbors, d_neighbors);
+        }
     }
 
 
@@ -3143,11 +3145,14 @@ void gpu_build_cross_type_neighbor_list(struct particle_data *P_host, int num_to
     /* See gpu_build_symmetric_neighbor_list for why neighbors needs deep_copy. */
     memcpy(out->offsets, gpu_nl.offsets, (size_t)(num_active + 1) * sizeof(int64_t));
     if(gpu_nl.total_pairs > 0) {
-        Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
-            h_neighbors(out->neighbors, (size_t)gpu_nl.total_pairs);
-        Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
-            d_neighbors(gpu_nl.neighbors, (size_t)gpu_nl.total_pairs);
-        Kokkos::deep_copy(h_neighbors, d_neighbors);
+        if(!gizmo_gpu_copy_from_device_staged(out->neighbors, gpu_nl.neighbors,
+                                              (size_t)gpu_nl.total_pairs * sizeof(int))) {
+            Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
+                h_neighbors(out->neighbors, (size_t)gpu_nl.total_pairs);
+            Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
+                d_neighbors(gpu_nl.neighbors, (size_t)gpu_nl.total_pairs);
+            Kokkos::deep_copy(h_neighbors, d_neighbors);
+        }
     }
 
     /* Free GPU temporaries. */

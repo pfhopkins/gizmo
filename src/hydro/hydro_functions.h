@@ -423,8 +423,10 @@ void hydro_accumulate_neighbor(
             substep_geom->Face_Area_Vec[1] = Face_Area_Vec[1];
             substep_geom->Face_Area_Vec[2] = Face_Area_Vec[2];
             substep_geom->half_dfvel       = 0.5 * fabs(face_vel_i - face_vel_j);
+#ifndef HYDRO_PAIR_SUBSTEP_GEOM_RT_ONLY
             substep_geom->vsig             = kernel.vsig;
             substep_geom->r                = kernel.r;
+#endif
             substep_geom->Particle_Size_j  = Particle_Size_j;
             substep_geom->Face_Area_Norm   = Face_Area_Norm;
         }

@@ -4602,7 +4602,6 @@ void gizmo_gpu_sync_all(void) {
     memcpy(&s_last_synced_all, host_all, sizeof(*host_all));
     s_last_reg_size = reg.size();
     s_has_synced = 1;
-    Kokkos::fence();
 #endif
 }
 

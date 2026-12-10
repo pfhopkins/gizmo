@@ -287,18 +287,19 @@ double force_hmax_per_type_particle_radius(int i)
     return force_hmax_per_type_radius(P[i], (double)All.MaxKernelRadius);
 }
 
-static void force_refresh_hmax_per_type_host(int Numnodestree);
+static void force_refresh_hmax_per_type_host(int Numnodestree, int skip_internal_topnodes = 0);
 /* The per-type bands of a fresh tree: on the device where the tree passes run there (GPU_TREE_PASSES_ON_DEVICE, a machine
    choice: the node pages then stay on the device between the build's device passes), else on the host. */
-static void force_refresh_hmax_per_type(int Numnodestree)
+static void force_refresh_hmax_per_type(int Numnodestree, int skip_internal_topnodes = 0)
 {
 #if defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE
+    (void)skip_internal_topnodes;
     if(gpu_refresh_hmax_per_type(Numnodestree) == 0) {return;}
 #endif
-    force_refresh_hmax_per_type_host(Numnodestree);
+    force_refresh_hmax_per_type_host(Numnodestree, skip_internal_topnodes);
 }
 
-static void force_refresh_hmax_per_type_host(int Numnodestree)
+static void force_refresh_hmax_per_type_host(int Numnodestree, int skip_internal_topnodes)
 {
     /* Step 1: zero per-type bands in all internal nodes. */
 #ifdef _OPENMP
@@ -371,13 +372,18 @@ static void force_refresh_hmax_per_type_host(int Numnodestree)
                 }
             }
         }
-        /* Topnode skeleton [0, lvl_bounds[0]) reduces serially in reverse order. */
-        for(int no = base + lvl_bounds[0] - 1; no >= base; no--) {
-            int father = Nodes[no].u.d.father;
-            if(father < base || father >= base + Numnodestree) continue;
-            for(int t = 0; t < 6; t++) {
-                MyFloat v = Extnodes[no].hmax_per_type[t];
-                if(v > Extnodes[father].hmax_per_type[t]) {Extnodes[father].hmax_per_type[t] = v;}
+        /* Topnode skeleton [0, lvl_bounds[0]) reduces serially in reverse order.
+         * All edges from local subtree roots into topleaves already ran in the level loops above;
+         * every remaining edge inside [base, base + lvl_bounds[0]) writes only to internal topnodes,
+         * which gpu_topnode_moment_resum() recomputes from zero after pseudodata exchange when NTask > 1. */
+        if(!(skip_internal_topnodes && NTask > 1)) {
+            for(int no = base + lvl_bounds[0] - 1; no >= base; no--) {
+                int father = Nodes[no].u.d.father;
+                if(father < base || father >= base + Numnodestree) continue;
+                for(int t = 0; t < 6; t++) {
+                    MyFloat v = Extnodes[no].hmax_per_type[t];
+                    if(v > Extnodes[father].hmax_per_type[t]) {Extnodes[father].hmax_per_type[t] = v;}
+                }
             }
         }
     } else {
@@ -740,7 +746,7 @@ let_build_attempt:
      * because force_refresh_hmax_per_type_host's Step 3 propagation walks via
      * Nodes[no].u.d.father, which is only valid post-writeback (the SoA→AoS
      * writeback overwrites the union slot from the build-time u.suns layout). */
-    force_refresh_hmax_per_type(Numnodestree);
+    force_refresh_hmax_per_type(Numnodestree, /*skip_internal_topnodes=*/1);
     /* set TOPLEVEL/INTERNAL_TOPLEVEL/DEPENDS bitflags in SoA
      * (and mirror to AoS for force_exchange_pseudodata / force_treeupdate_pseudos
      * which still run on CPU). */

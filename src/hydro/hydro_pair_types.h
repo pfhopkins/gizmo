@@ -53,18 +53,30 @@
 #define HYDRO_PAIR_SUBSTEP_CACHED_GEOM
 #endif
 
-/* Compact 64-byte POD caching frozen pair geometry from transport sub-step 0
- * for the prefix of CSR pairs that execute on later sub-steps (s > 0). */
+/* Compact POD caching frozen pair geometry from transport sub-step 0
+ * for the prefix of CSR pairs that execute on later sub-steps (s > 0).
+ * Without COSMIC_RAY_FLUID, r and vsig are never read by the cached RT evaluator,
+ * so the struct shrinks from 64 B -> 48 B (25% less HBM footprint & pair bandwidth). */
+#if !defined(COSMIC_RAY_FLUID)
+#define HYDRO_PAIR_SUBSTEP_GEOM_RT_ONLY 1
+#endif
 struct transport_substep_pair_geom {
     double Face_Area_Vec[3];
     double Face_Area_Norm;   /* 0.0 sentinel: pair skipped or zero face */
     double half_dfvel;       /* 0.5 * fabs(face_vel_i - face_vel_j) */
+#ifndef HYDRO_PAIR_SUBSTEP_GEOM_RT_ONLY
     double vsig;             /* kernel.vsig from sub-step 0 Riemann solve */
     double r;                /* kernel.r */
+#endif
     double Particle_Size_j;  /* cell size of neighbor j */
 };
+#ifdef HYDRO_PAIR_SUBSTEP_GEOM_RT_ONLY
+static_assert(sizeof(struct transport_substep_pair_geom) == 48,
+              "RT-only transport_substep_pair_geom must be 48 bytes");
+#else
 static_assert(sizeof(struct transport_substep_pair_geom) == 64,
               "transport_substep_pair_geom must be 64 bytes");
+#endif
 static_assert(std::is_trivially_copyable<struct transport_substep_pair_geom>::value,
               "transport_substep_pair_geom must be trivially copyable");
 static_assert(std::is_standard_layout<struct transport_substep_pair_geom>::value,

@@ -1309,7 +1309,9 @@ static void gx_walk_export_discover(
      * per-peer send buffers; the walker's node lazy-drift is race-safe (omp
      * per-node locks + release/acquire).  Each thread's per-peer buffers are copied directly
      * into sendbuf below (no intermediate merged vector).  The routed SET is unchanged
-     * (order-independent bitmap); only per-peer envelope ORDER differs (D6: FP-reorder only). */
+     * (order-independent bitmap); only per-peer envelope ORDER differs (D6: FP-reorder only).
+     * Persistent thread-local scratch avoids 2*nthr*NTask (~14,336 at 1024 ranks) std::vector
+     * heap alloc/free churn on every corridor call (including zero-query calls). */
     const ModeBTopleafMap &map = mode_b_topleaf_map_current();
 #ifdef _OPENMP
     int nthr = omp_get_max_threads();
@@ -1317,11 +1319,32 @@ static void gx_walk_export_discover(
     int nthr = 1;
 #endif
     if(nthr < 1) nthr = 1;
-    std::vector<std::vector<std::vector<struct gx_export_envelope_t>>> tsend(nthr);
-    for(int th = 0; th < nthr; th++) tsend[th].assign(NTask, std::vector<struct gx_export_envelope_t>{});
-    {
-        std::vector<ModeBExportSink> tsink(nthr);
-        for(int th = 0; th < nthr; th++) tsink[th].ensure_size(NTask);
+    static std::vector<std::vector<std::vector<struct gx_export_envelope_t>>> s_tsend;
+    static std::vector<ModeBExportSink> s_tsink;
+    static int s_tsend_ntask = 0;
+    if((int)s_tsend.size() != nthr || s_tsend_ntask != NTask) {
+        s_tsend.assign((size_t)nthr, std::vector<std::vector<struct gx_export_envelope_t>>((size_t)NTask));
+        s_tsink.resize((size_t)nthr);
+        for(int th = 0; th < nthr; th++) {s_tsink[(size_t)th].ensure_size(NTask);}
+        s_tsend_ntask = NTask;
+    } else {
+        size_t cap_elems = 0;
+        for(int th = 0; th < nthr; th++) {
+            for(int t = 0; t < NTask; t++) {
+                cap_elems += s_tsend[(size_t)th][(size_t)t].capacity();
+                s_tsend[(size_t)th][(size_t)t].clear();
+            }
+        }
+        /* Bound retained host capacity at 64 MiB so peak full-step buffers are not held indefinitely. */
+        if(cap_elems * sizeof(struct gx_export_envelope_t) > 64ULL * 1024ULL * 1024ULL) {
+            for(int th = 0; th < nthr; th++) {
+                for(int t = 0; t < NTask; t++) {std::vector<struct gx_export_envelope_t>().swap(s_tsend[(size_t)th][(size_t)t]);}
+            }
+        }
+    }
+    auto &tsend = s_tsend;
+    if(n_local_queries > 0) {
+        auto &tsink = s_tsink;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 16)
 #endif
@@ -1338,7 +1361,7 @@ static void gx_walk_export_discover(
 #else
             const int tid = 0;
 #endif
-            ModeBExportSink &sink = tsink[tid];
+            ModeBExportSink &sink = tsink[(size_t)tid];
             sink.clear_all();
             mode_b_walk_and_export(local_queries[qi].pos, local_queries[qi].h,
                                    supply_mask, search_mode, spec->radius_policy,
@@ -1356,7 +1379,7 @@ static void gx_walk_export_discover(
                     e.n_nodes = (int)((nn - base < NODELISTLENGTH) ? (nn - base) : NODELISTLENGTH);
                     for(int k = 0; k < e.n_nodes; k++) e.nodes[k] = nl[base + k];
                     e._pad = 0;
-                    tsend[tid][t].push_back(e);
+                    tsend[(size_t)tid][(size_t)t].push_back(e);
                 }
             }
         }
@@ -1990,6 +2013,9 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
     }
     send_set->slots = NULL;
     send_set->capacity = send_set->used = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)total_send))
+#endif
     for(int off = 0; off < total_send; off++) {send_home_idx[off] = h_pool[send_home_idx[off]];}
     /* Advance the exported particles before copying them, so nothing goes on the
      * wire behind the time its receiver will read it at. */
@@ -2015,6 +2041,9 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
                             sizeof(int), MPI_COMM_WORLD);
     ghost_home_rank_map = (int *) malloc((total_recv > 0 ? total_recv : 1) * sizeof(int));
     ghost_home_index_map = recv_home_idx;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)total_recv))
+#endif
     for(int t = 0; t < NTask; t++) {
         for(int g = 0; g < recv_count[t]; g++) {
             ghost_home_rank_map[recv_disp[t] + g] = t;

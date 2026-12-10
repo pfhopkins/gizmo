@@ -525,7 +525,11 @@ double rt_eqm_dust_temp_solve_impl(int i_id, double T, double Tdust_guess, doubl
             n_iter++;
         }
         if(dEdt < 0) {
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
             if(n_iter >= MAXITER) {PRINT_WARNING("Dust temperature bracketing (cooling side) failed to converge: ID=%lld iter=%d T=%g Tdust=%g Tfloor=%g dEdt=%g.\n", (long long)i_id, n_iter, T, Tdust, Tdust_floor, dEdt);}
+#else
+            (void)i_id;
+#endif
             return DMAX(Tdust, Tdust_floor);
         }
         T_lower = Tdust; dEdt_lower = dEdt;
@@ -539,7 +543,14 @@ double rt_eqm_dust_temp_solve_impl(int i_id, double T, double Tdust_guess, doubl
             scalefac *= 1.1;
             n_iter++;
         }
-        if(n_iter >= MAXITER && dEdt > 0) {PRINT_WARNING("Dust temperature bracketing (heating side) failed to converge: ID=%lld iter=%d T=%g Tdust=%g dEdt=%g.\n", (long long)i_id, n_iter, T, Tdust, dEdt); return DMIN(Tdust, Tmax);}
+        if(n_iter >= MAXITER && dEdt > 0) {
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+            PRINT_WARNING("Dust temperature bracketing (heating side) failed to converge: ID=%lld iter=%d T=%g Tdust=%g dEdt=%g.\n", (long long)i_id, n_iter, T, Tdust, dEdt);
+#else
+            (void)i_id;
+#endif
+            return DMIN(Tdust, Tmax);
+        }
         T_upper = Tdust; dEdt_upper = dEdt;
     }
     if(T_upper == Tmax && dEdt_upper > 0) {return Tmax;}
@@ -570,7 +581,11 @@ double rt_eqm_dust_temp_solve_impl(int i_id, double T, double Tdust_guess, doubl
         if(dEdt > 0) {T_lower = Tdust;} else {T_upper = Tdust;}
         n_iter++;
         if(n_iter > MAXITER - 10) {
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
             PRINT_WARNING("Warning: Dust temperature iteration converging slowly: ID=%lld iter=%d T=%g Tdust=%g Tdust_guess=%g T_upper=%g T_lower=%g dEdt=%g fac=%g.\n", (long long)i_id, n_iter, T, Tdust, Tdust_guess, T_upper, T_lower, dEdt, fac);
+#else
+            (void)i_id;
+#endif
             if(n_iter > MAXITER) {break;}
         }
     } while(fabs(dT_dustgas - (T - Tdust)) > 1.e-3 * fabs(T - Tdust));
