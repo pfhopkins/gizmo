@@ -71,7 +71,7 @@ lock_take() {   # lock_take DIR: wait up to 600 s
         fi
         O="$(cat "$L/owner" 2>/dev/null || true)"; OH="${O% *}"; OP="${O##* }"; S=""
         if [ -n "$O" ]; then
-            if [ "$OH" = "$HOST" ] && ! ps -p "$OP" >/dev/null 2>&1; then S=1; fi   # ps also sees other users' processes
+            if [ "$OH" = "$HOST" ] && [[ "$(LC_ALL=C kill -0 "$OP" 2>&1 || true)" == *"No such process"* ]]; then S=1; fi   # another user's process answers "not permitted": it runs
         elif [ -n "$(find "$L" -maxdepth 0 -mmin +10 2>/dev/null)" ]; then S=1; fi
         if [ -n "$S" ] && mv "$L" "$L.stale.$$" 2>/dev/null; then
             if [ "$(cat "$L.stale.$$/owner" 2>/dev/null || true)" = "$O" ]; then
