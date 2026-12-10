@@ -304,13 +304,20 @@ extern ALIGN(32) struct particle_data
 #endif
 #endif
 
-#ifdef ML_SMOOTH_ORBIT
-    Vec3<MyDouble> ML_AnchorPos;     /*!< post-kick1 anchor position for smooth-potential orbit drift */
-    Vec3<MyDouble> ML_AnchorVel;     /*!< post-kick1 anchor velocity for smooth-potential orbit drift */
+#if defined(ML_SMOOTH_ORBIT) || defined(ML_LOCAL_ISLANDS)
+    Vec3<MyDouble> ML_AnchorPos;     /*!< post-kick1 anchor position for smooth/island orbit drift */
+    Vec3<MyDouble> ML_AnchorVel;     /*!< post-kick1 anchor velocity for smooth/island orbit drift */
     integertime ML_AnchorTi;         /*!< integer tick of the post-kick1 anchor */
+#endif
+#ifdef ML_SMOOTH_ORBIT
     MyFloat ML_SpeedBound;           /*!< lab-frame speed bound covering curved internal orbit */
     unsigned int ML_CohortGen;       /*!< window cohort generation ID for active promotion */
     unsigned char ML_SmoothOrbitActive; /*!< nonzero when this particle is promoted to the smooth-potential group */
+#endif
+#ifdef ML_LOCAL_ISLANDS
+    Vec3<MyDouble> ML_IslandExtAccel; /*!< per-particle external tidal acceleration (a_tree - a_int) */
+    unsigned int ML_IslandID;        /*!< active local island id (1..ML_MAX_ISLANDS, 0 = native) */
+    unsigned int ML_IslandGen;       /*!< active window generation for island membership */
 #endif
     
     

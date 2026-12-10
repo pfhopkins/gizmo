@@ -8,6 +8,9 @@
 #ifdef ML_SMOOTH_ORBIT
 #include "../ml/smooth_orbit.h"
 #endif
+#ifdef ML_LOCAL_ISLANDS
+#include "../ml/local_islands.h"
+#endif
 #include "timestep_functions.h" /* apply_special_boundary_conditions_P */
 #ifdef GENERAL_RELATIVITY
 #include "../gr/gr_kick_functions.h" /* gr_kick_impl */
@@ -110,6 +113,9 @@ void do_second_halfstep_kick(void)
     int i; integertime ti_step, tstart=0, tend=0;
 #ifdef ML_SMOOTH_ORBIT
     ml_smooth_orbit_sync_group_momentum();
+#endif
+#ifdef ML_LOCAL_ISLANDS
+    ml_local_islands_refresh_ext_accel_before_kick2();
 #endif
 
 #if defined(CBE_INTEGRATOR_OWN_MESH)
@@ -613,6 +619,12 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
                 const Vec3<double> a_com{ml_m->center_acc[0], ml_m->center_acc[1], ml_m->center_acc[2]};
                 dp += (a_com - P[i].GravAccel) * (mass_pred * dt_gravkick);
             }
+        }
+#endif
+#ifdef ML_LOCAL_ISLANDS
+        if(ml_local_islands_is_member_active(i))
+        {
+            dp += (P[i].ML_IslandExtAccel - P[i].GravAccel) * (mass_pred * dt_gravkick);
         }
 #endif
 #ifdef HERMITE_INTEGRATION

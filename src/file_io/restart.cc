@@ -15,6 +15,9 @@
 #ifdef ML_SMOOTH_ORBIT
 #include "../ml/smooth_orbit.h"
 #endif
+#ifdef ML_LOCAL_ISLANDS
+#include "../ml/local_islands.h"
+#endif
 #include "../domain/domain.h"
 #include "../gravity/let_data.h"
 
@@ -322,6 +325,13 @@ void restart(int modus)
 	      ml_smooth_orbit_restart_buffer(&ml_state_ptr, &ml_state_bytes);
 	      if(ml_state_ptr && ml_state_bytes > 0) {byten(ml_state_ptr, ml_state_bytes, modus);}
 	      if(modus > 0) {ml_smooth_orbit_post_restart();}
+#endif
+#ifdef ML_LOCAL_ISLANDS
+	      void *isl_state_ptr = NULL;
+	      size_t isl_state_bytes = 0;
+	      ml_local_islands_restart_buffer(&isl_state_ptr, &isl_state_bytes);
+	      if(isl_state_ptr && isl_state_bytes > 0) {byten(isl_state_ptr, isl_state_bytes, modus);}
+	      if(modus > 0) {ml_local_islands_post_restart();}
 #endif
 	    }
 

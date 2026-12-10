@@ -659,6 +659,10 @@ void star_formation_parent_routine(void)
                             P[i_star].ML_SmoothOrbitActive = 0;
                             P[i_star].ML_CohortGen = 0;
 #endif
+#ifdef ML_LOCAL_ISLANDS
+                            P[i_star].ML_IslandID = 0;
+                            P[i_star].ML_IslandGen = 0;
+#endif
                         } // if we didn't set to type 5 above, default to type 4
                         /* a new star (type 4; a sink formed above has already asked for a refresh) enters the type-conditioned node
                            moments, its luminosity among them, only at the next build or refresh, deliberately: its luminosity keys off its

@@ -9,6 +9,9 @@
 #ifdef ML_SMOOTH_ORBIT
 #include "../ml/smooth_orbit.h"
 #endif
+#ifdef ML_LOCAL_ISLANDS
+#include "../ml/local_islands.h"
+#endif
 #include "../core/wakeup_sidecar.h"
 #include "../mesh/kernel.h"
 #if defined(DM_SIDM)
@@ -44,6 +47,9 @@ void find_timesteps(void)
     cpu_charge(CPU_MISC, measure_time());
 #ifdef ML_SMOOTH_ORBIT
     ml_smooth_orbit_prepare_step();
+#endif
+#ifdef ML_LOCAL_ISLANDS
+    ml_local_islands_prepare_step();
 #endif
 
     int i, bin, binold, prev, next;
@@ -206,6 +212,17 @@ void find_timesteps(void)
         {
             bin = ml_smooth_orbit_get_group_timebin();
             ti_step = GET_INTEGERTIME_FROM_TIMEBIN(bin);
+        }
+#endif
+#ifdef ML_LOCAL_ISLANDS
+        if(ml_local_islands_is_member_active(i))
+        {
+            const int isl_bin = ml_local_islands_get_timebin(P[i].ML_IslandID, P[i].ML_IslandGen);
+            if(isl_bin > 0 && isl_bin < TIMEBINS && TimeBinActive[isl_bin])
+            {
+                bin = isl_bin;
+                ti_step = GET_INTEGERTIME_FROM_TIMEBIN(bin);
+            }
         }
 #endif
         binold = P[i].TimeBin;

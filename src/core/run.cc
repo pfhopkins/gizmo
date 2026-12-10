@@ -20,6 +20,9 @@
 #ifdef ML_SMOOTH_ORBIT
 #include "../ml/smooth_orbit.h"
 #endif
+#ifdef ML_LOCAL_ISLANDS
+#include "../ml/local_islands.h"
+#endif
 
 
 /*! \file run.c
@@ -120,6 +123,9 @@ void gizmo_exit_bad_stop_if_requested(const char *poll_site)
 #ifdef ML_SMOOTH_ORBIT
     ml_smooth_orbit_finalize();
 #endif
+#ifdef ML_LOCAL_ISLANDS
+    ml_local_islands_finalize();
+#endif
     gizmo_kokkos_finalize();  /* must precede MPI_Finalize */
     MPI_Finalize();
     exit(1);                  /* small fixed nonzero; full code/reason printed above */
@@ -167,6 +173,9 @@ void run(void)
     cpu_charge(CPU_MISC, measure_time());
 #ifdef ML_SMOOTH_ORBIT
     ml_smooth_orbit_init();
+#endif
+#ifdef ML_LOCAL_ISLANDS
+    ml_local_islands_init();
 #endif
 
     if(RestartFlag != 1)		/* need to compute forces at initial synchronization time, unless we restarted from restart files */
@@ -336,6 +345,9 @@ void run(void)
 #ifdef ML_SMOOTH_ORBIT
         ml_smooth_orbit_capture_anchors();
 #endif
+#ifdef ML_LOCAL_ISLANDS
+        ml_local_islands_open_windows();
+#endif
         /* The kept neighbour index follows the kicked velocities before anything drifts on them. Every
            velocity change since the last kick -- the second half-kick and the end-of-step writers (winds,
            cooling back-reaction, sink drag) -- was to these same synchronous particles. */
@@ -363,6 +375,9 @@ void run(void)
                                              */
 #ifdef ML_SMOOTH_ORBIT
         ml_smooth_orbit_drift_stale_members();
+#endif
+#ifdef ML_LOCAL_ISLANDS
+        ml_local_islands_close_due_windows();
 #endif
         cpu_charge(CPU_DRIFT, measure_time());
         {   /* new sync point: the gas SIDX is kept across the drift (every walk
