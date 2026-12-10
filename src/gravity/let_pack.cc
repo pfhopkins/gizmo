@@ -410,7 +410,7 @@ static void let_payload_targets(struct LETPerRankPayload *out)
             fflush(stdout);
             g_my_clusters_n = 0;
             g_my_orphans_n = 0;
-            g_let_cover_oom = 1;
+            g_let_cover_oom = 2;
             return;
         }
         tl_lookup = (int *) mymalloc("LET_tl_lookup_scalars", (size_t) MaxNodes * sizeof(int));
@@ -4301,15 +4301,20 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     let_compute_local_payload(&my_payload);
 
     /* Collectively verify local cover construction and LET_payloads arena room before
-     * allocating or entering let_exchange_payloads so no rank hard-exits while peers wait. */
+     * allocating or entering let_exchange_payloads so no rank hard-exits while peers wait.
+     * Distinguish host heap OOM (g_let_cover_oom == 1 -> LET_PACK_OOM) from Base arena
+     * refusal (g_let_cover_oom == 2 or !pay_arena_ok -> LET_ARENA_SHORT). */
     const size_t pay_bytes = gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(struct LETPerRankPayload));
     const int pay_arena_ok = gizmo_alloc_fits_this_rank(pay_bytes, 1) ? 1 : 0;
-    const int pay_ok = (!g_let_cover_oom && pay_arena_ok) ? 1 : 0;
-    int all_pay_ok = 0;
-    MPI_Allreduce(&pay_ok, &all_pay_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-    if(!all_pay_ok)
+    int pay_fail_local[2] = {
+        (g_let_cover_oom == 1) ? 1 : 0,
+        (g_let_cover_oom == 2 || !pay_arena_ok) ? 1 : 0
+    };
+    int pay_fail_all[2] = {0, 0};
+    MPI_Allreduce(pay_fail_local, pay_fail_all, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if(pay_fail_all[0] || pay_fail_all[1])
     {
-        if(!g_let_cover_oom && !pay_arena_ok)
+        if(g_let_cover_oom == 0 && !pay_arena_ok)
         {
             if(pay_bytes > FreeBytes)
             {
@@ -4323,7 +4328,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
             }
             fflush(stdout);
         }
-        return LET_ARENA_SHORT;
+        return pay_fail_all[0] ? LET_PACK_OOM : LET_ARENA_SHORT;
     }
 
     struct LETPerRankPayload *all_payloads =
