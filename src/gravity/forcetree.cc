@@ -722,9 +722,11 @@ let_build_attempt:
      *      pulled into SoA by gpu_nextnode_backup_suns inside
      *      force_treebuild_single. */
     /* The GPU tree-finalize steps below are rank-local; on failure they set
-     * a soft bad-stop and fall through the matched, topology-driven pseudo/
-     * LET collectives, which drain at the gravtree:after_treebuild poll
-     * before the GPU gravity walk reads any moments. */
+     * a soft bad-stop. Leaf-chain father/materialize failures drain early at the
+     * treebuild:after_leaf_fathers and treebuild:after_leaf_materialize polls
+     * below; other finalize failures fall through the matched, topology-driven
+     * pseudo/LET collectives and drain at gravtree:after_treebuild before the
+     * GPU gravity walk reads any moments. */
     if(gpu_topology_finalize_father(Numnodestree)  != 0) {endrun(90000065);}
     /* Every further member of a multi-particle leaf takes the same father as its head. Must precede
      * the moment pass, which accumulates through Father[] one particle at a time. */

@@ -746,12 +746,15 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
 #endif
         return false;
     };
+    /* prior_cache_bytes are already allocated on device and reflected in live free HBM;
+     * check only the incremental CSR allocation against available device headroom. */
+    (void)prior_cache_bytes;
     if(n_rows_all > 0) {
         const size_t all_off_b = (size_t)(n_rows_all + 1) * sizeof(int64_t);
         const size_t all_ngb_b = (size_t)((n_pairs_all > 0) ? n_pairs_all : 1) * sizeof(int);
         const size_t all_act_b = (size_t)n_rows_all * sizeof(int);
         const bool worth_full_csr = (n_rows_later > 0) || !hydro_substep_use_host_omp(n_rows_all, n_pairs_all);
-        if(worth_full_csr && has_room_or_trim_pool(prior_cache_bytes + all_off_b + all_ngb_b + all_act_b, 0.5)) {
+        if(worth_full_csr && has_room_or_trim_pool(all_off_b + all_ngb_b + all_act_b, 0.5)) {
             csr_rows  = n_rows_all;
             csr_pairs = n_pairs_all;
         }
@@ -763,7 +766,7 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
     const size_t act_bytes = (size_t)csr_rows * sizeof(int);
     const size_t csr_bytes = off_bytes + ngb_bytes + act_bytes;
 
-    if(!has_room_or_trim_pool(prior_cache_bytes + csr_bytes, 0.5)) {return;}
+    if(!has_room_or_trim_pool(csr_bytes, 0.5)) {return;}
     for(int attempt = 0; attempt < 2; attempt++) {
         g_substep_dev_offsets   = (int64_t *) gizmo_gpu_alloc_device(off_bytes, "tsub_dev_offsets");
         g_substep_dev_neighbors = (int *)     gizmo_gpu_alloc_device(ngb_bytes, "tsub_dev_neighbors");
@@ -1315,8 +1318,10 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
     }
 
     if(!used_sparse && g_substep_first_sparse_only) {
-        /* Sparse-only admission declined dense O(N_gas) fallback: release cleanly so small steps stay O(n_active). */
-        hydro_substep_first_geom_release();
+        /* Sparse-only admission declined dense O(N_gas) fallback: release active first-pass state
+         * while retaining the geometry HBM pool (free_dev_geom=false) so subsequent sparse steps
+         * stay eligible; hydro_substep_cells_release still enforces the combined pool cap. */
+        hydro_substep_first_geom_release(/*keep_row_wakeup=*/false, /*already_fenced=*/false, /*free_dev_geom=*/false);
         if(!g_substep_allow_later_full_pack) {hydro_substep_cells_release();}
         return 0;
     }

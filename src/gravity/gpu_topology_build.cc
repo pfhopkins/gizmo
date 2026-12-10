@@ -1325,7 +1325,7 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
                 const struct LeafChainRecord d = chk[r];
                 int why = 0;
                 if(d.count < 2)                                   {why = 1;}
-                else if(d.range_first < 0 || d.range_first + d.count > np_chk) {why = 2;}
+                else if(d.count > np_chk || d.range_first < 0 || d.range_first > np_chk - d.count) {why = 2;}
                 else if(d.parent_abs < node_lo || d.parent_abs >= node_hi)     {why = 3;}
                 else {
                     for(int m = 0; m < d.count && !why; m++) {
@@ -1435,18 +1435,27 @@ extern "C" int gpu_topology_build_copy_particle_topleaf(int *dst_host, int npart
 {
     if(!dst_host || npart <= 0) {return 0;}
     if(g_bfs_num_levels <= 0 || g_topleaf_data_full_npart != npart || !g_particle_topleaf) {return 0;}
+    /* Pre-construct fence labels before submitting the D2H copy so no std::string allocation
+     * can throw after work is enqueued. */
+    std::string fence_label, rollback_label;
+    try {
+        fence_label.assign("gpu_topology_copy_particle_topleaf");
+        rollback_label.assign("gpu_topology_copy_particle_topleaf_rollback");
+    } catch(...) {
+        return 0;
+    }
     Kokkos::DefaultExecutionSpace ex;
     int copy_ok = 1;
     try {
         Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hv(dst_host, (size_t) npart);
         Kokkos::View<const int *, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dv(g_particle_topleaf, (size_t) npart);
         Kokkos::deep_copy(ex, hv, dv);
-        ex.fence("gpu_topology_copy_particle_topleaf");
+        ex.fence(fence_label);
     } catch(...) {
         copy_ok = 0;
     }
     if(!copy_ok) {
-        topo_drain_or_abort(ex, "gpu_topology_copy_particle_topleaf_rollback", "gpu_topology_build_copy_particle_topleaf");
+        topo_drain_or_abort(ex, rollback_label, "gpu_topology_build_copy_particle_topleaf");
         return 0;
     }
     return 1;
@@ -1514,7 +1523,7 @@ extern "C" int gpu_leaf_chain_assign_fathers(void)
         if(leaf_members_run_flat()) {
             Kokkos::parallel_for("leaf_chain_fathers", Kokkos::RangePolicy<>(ex, 0, nrec), KOKKOS_LAMBDA(int r) {
                 const struct LeafChainRecord d = rec[r];
-                if(d.range_first < 0 || d.count <= 0 || d.range_first > n_sorted - d.count) {
+                if(d.count <= 0 || d.count > n_sorted || d.range_first < 0 || d.range_first > n_sorted - d.count) {
                     Kokkos::atomic_fetch_max(bad, 1);
                     return;
                 }
@@ -1531,7 +1540,7 @@ extern "C" int gpu_leaf_chain_assign_fathers(void)
             Kokkos::parallel_for("leaf_chain_fathers", policy,
                 KOKKOS_LAMBDA(const Kokkos::TeamPolicy<>::member_type &team) {
                     const struct LeafChainRecord d = rec[team.league_rank()];
-                    if(d.range_first < 0 || d.count <= 0 || d.range_first > n_sorted - d.count) {
+                    if(d.count <= 0 || d.count > n_sorted || d.range_first < 0 || d.range_first > n_sorted - d.count) {
                         Kokkos::single(Kokkos::PerTeam(team), [&]() {Kokkos::atomic_fetch_max(bad, 1);});
                         return;
                     }
@@ -1623,7 +1632,7 @@ extern "C" int gpu_leaf_chain_materialize(void)
          *    error sentinel is checked after topo_counters_get()'s fence below for the combined batch. */
         Kokkos::parallel_for("leaf_chain_capture", Kokkos::RangePolicy<>(ex, 0, nrec), KOKKOS_LAMBDA(int r) {
             const struct LeafChainRecord d = rec[r];
-            if(d.range_first < 0 || d.count <= 0 || d.range_first > n_sorted - d.count) {
+            if(d.count <= 0 || d.count > n_sorted || d.range_first < 0 || d.range_first > n_sorted - d.count) {
                 Kokkos::atomic_fetch_max(bad, 1);
                 return;
             }
@@ -1638,7 +1647,7 @@ extern "C" int gpu_leaf_chain_materialize(void)
         if(leaf_members_run_flat()) {
             Kokkos::parallel_for("leaf_chain_link", Kokkos::RangePolicy<>(ex, 0, nrec), KOKKOS_LAMBDA(int r) {
                 const struct LeafChainRecord d = rec[r];
-                if(d.range_first < 0 || d.count <= 0 || d.range_first > n_sorted - d.count) {
+                if(d.count <= 0 || d.count > n_sorted || d.range_first < 0 || d.range_first > n_sorted - d.count) {
                     Kokkos::atomic_fetch_max(bad, 1);
                     return;
                 }
@@ -1663,7 +1672,7 @@ extern "C" int gpu_leaf_chain_materialize(void)
             Kokkos::parallel_for("leaf_chain_link", policy,
                 KOKKOS_LAMBDA(const Kokkos::TeamPolicy<>::member_type &team) {
                     const struct LeafChainRecord d = rec[team.league_rank()];
-                    if(d.range_first < 0 || d.count <= 0 || d.range_first > n_sorted - d.count) {
+                    if(d.count <= 0 || d.count > n_sorted || d.range_first < 0 || d.range_first > n_sorted - d.count) {
                         Kokkos::single(Kokkos::PerTeam(team), [&]() {Kokkos::atomic_fetch_max(bad, 1);});
                         return;
                     }
