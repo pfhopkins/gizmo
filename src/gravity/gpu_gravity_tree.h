@@ -378,8 +378,7 @@ int gpu_moment_refresh(int active_root_node);
 void gpu_moment_refresh_release(void);
 
 /* Bulk write SoA[k=0..n) back into Nodes[TreeNodeIndexBase+k] / Extnodes[TreeNodeIndexBase+k].
- * Invokes from gpu_moment_refresh(); declared here so unit-test scaffolding
- * could call it directly. Caller must have a valid SoA acquired. */
+ * Retained for unit-test scaffolding and external callers; gpu_moment_refresh() uses the fused pass. */
 void gpu_moment_writeback_to_aos(int n);
 
 /* Snapshot Nodes_base[k].u.suns[0..7] for k in [0..n) into the

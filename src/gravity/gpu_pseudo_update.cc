@@ -141,7 +141,7 @@ extern "C" int gpu_force_flag_localnodes(void)
     /* AoS writeback: mirror bitflags_soa[0..NTopnodes) → Nodes[].u.d.bitflags.
      * Required so that force_exchange_pseudodata (still CPU) reads
      * the correct bitflags from AoS.  Inside-topleaf bitflags were already
-     * written by gpu_moment_writeback_to_aos at the end of gpu_moment_refresh;
+     * written by the fused publish pass at the end of gpu_moment_refresh;
      * only the topnode range [0, NTopnodes) needs patching here. */
     for(int k = 0; k < NTopnodes; k++) {
         Nodes[All.TreeNodeIndexBase + k].u.d.bitflags = bitflags_soa[k];
@@ -587,7 +587,7 @@ static double topnode_resum_node_(int no_abs,
     for(int t = 0; t < 6; t++) {soa->tidal_tensorps[(long)no_k * 6 + t] = (MyGravFloat) tidal_tensorps_prevstep.data[t];}
 #endif
 
-    /* --- AoS writeback (mirrors gpu_moment_writeback_to_aos for topnodes) */
+    /* --- AoS writeback (mirrors gpu_moment_refresh fused AoS writeback for topnodes) */
     if((MyFloat)(nominal_len + excess) > Nodes[no_abs].len) {Nodes[no_abs].len = (MyFloat)(nominal_len + excess);}
     Nodes[no_abs].u.d.mass     = mass;
     Nodes[no_abs].u.d.s        = s;
