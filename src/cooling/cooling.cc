@@ -4741,6 +4741,7 @@ static int g_kick_host_dyn_h2d_inflight = 0;
 
 static constexpr size_t GIZMO_KICK_PINNED_RETAIN_CAP_BYTES = 128ULL * 1024ULL * 1024ULL;
 static constexpr size_t GIZMO_KICK_HOST_RETAIN_CAP_BYTES   = 256ULL * 1024ULL * 1024ULL;
+static const std::string g_tsub_kick_err_recover_lbl("tsub_kick_err_recover");
 
 void transport_substep_kick_hbm_release_all(void)
 {
@@ -4970,11 +4971,14 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
                 }
                 if(d2h_err) {
                     flush_ok = 0;
-                    try { exec.fence("tsub_kick_flush_err"); }
+                    try { exec.fence(g_tsub_kick_err_recover_lbl); }
                     catch(const std::exception &e) {
                         char fmsg[256];
                         snprintf(fmsg, sizeof(fmsg), "transport_substep_kick_hbm_flush: streamed D2H recovery fence failed: %s", e.what());
                         gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+                    } catch(...) {
+                        gizmo_fatal_hard_exit_reviewed(90009003, "transport_substep_kick_hbm_flush: streamed D2H recovery fence failed",
+                                                       __FILE__, __LINE__, __FUNCTION__);
                     }
                     gizmo_request_controlled_stop(7718, "transport_substep_kick_hbm_flush: streamed D2H failed; stopping after incomplete state scatter",
                                                   __FILE__, __LINE__, __FUNCTION__);
@@ -5339,11 +5343,14 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
     try {
         Kokkos::deep_copy(exec, Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_kick_dev_warn_flags, 2), 0);
     } catch(const std::exception &) {
-        try { exec.fence("tsub_kick_prep_warn_err"); }
+        try { exec.fence(g_tsub_kick_err_recover_lbl); }
         catch(const std::exception &e) {
             char fmsg[256];
             snprintf(fmsg, sizeof(fmsg), "transport_substep_kick_hbm_prepare: warn-init recovery fence failed: %s", e.what());
             gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+        } catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009003, "transport_substep_kick_hbm_prepare: warn-init recovery fence failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
         }
         gizmo_request_controlled_stop(90009001, "transport_substep_kick_hbm_prepare: warn-flag initialization failed",
                                       __FILE__, __LINE__, __FUNCTION__);
@@ -5416,11 +5423,14 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
             catch(const std::exception &) { sync_err = 1; }
         }
         if(sync_err) {
-            try { exec.fence("tsub_kick_prep_err"); }
+            try { exec.fence(g_tsub_kick_err_recover_lbl); }
             catch(const std::exception &e) {
                 char fmsg[256];
                 snprintf(fmsg, sizeof(fmsg), "transport_substep_kick_hbm_prepare: streamed H2D recovery fence failed: %s", e.what());
                 gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+            } catch(...) {
+                gizmo_fatal_hard_exit_reviewed(90009003, "transport_substep_kick_hbm_prepare: streamed H2D recovery fence failed",
+                                               __FILE__, __LINE__, __FUNCTION__);
             }
             gizmo_request_controlled_stop(90009001, "transport_substep_kick_hbm_prepare: streamed H2D transfer failed",
                                           __FILE__, __LINE__, __FUNCTION__);
@@ -5464,11 +5474,14 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
             try {
                 Kokkos::deep_copy(exec, d_v, h_v);
             } catch(const std::exception &) {
-                try { exec.fence("tsub_kick_prep_pin_err"); }
+                try { exec.fence(g_tsub_kick_err_recover_lbl); }
                 catch(const std::exception &e) {
                     char fmsg[256];
                     snprintf(fmsg, sizeof(fmsg), "transport_substep_kick_hbm_prepare: pinned H2D recovery fence failed: %s", e.what());
                     gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+                } catch(...) {
+                    gizmo_fatal_hard_exit_reviewed(90009003, "transport_substep_kick_hbm_prepare: pinned H2D recovery fence failed",
+                                                   __FILE__, __LINE__, __FUNCTION__);
                 }
                 gizmo_request_controlled_stop(90009001, "transport_substep_kick_hbm_prepare: pinned H2D upload failed",
                                               __FILE__, __LINE__, __FUNCTION__);
@@ -6016,11 +6029,14 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                 }
             } catch(const std::exception &) {
                 dl_err = 1;
-                try { exec.fence("transport_substep_kick_exp_dl_err"); }
+                try { exec.fence(g_tsub_kick_err_recover_lbl); }
                 catch(const std::exception &e) {
                     char fmsg[256];
                     snprintf(fmsg, sizeof(fmsg), "transport_substep_kick_hbm_run: export D2H recovery fence failed: %s", e.what());
                     gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+                } catch(...) {
+                    gizmo_fatal_hard_exit_reviewed(90009003, "transport_substep_kick_hbm_run: export D2H recovery fence failed",
+                                                   __FILE__, __LINE__, __FUNCTION__);
                 }
             }
         } else {
@@ -6032,11 +6048,14 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                 }
             } catch(const std::exception &) {
                 dl_err = 1;
-                try { Kokkos::fence("transport_substep_kick_exp_dl_err"); }
+                try { Kokkos::fence(g_tsub_kick_err_recover_lbl); }
                 catch(const std::exception &e) {
                     char fmsg[256];
                     snprintf(fmsg, sizeof(fmsg), "transport_substep_kick_hbm_run: fallback D2H recovery fence failed: %s", e.what());
                     gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+                } catch(...) {
+                    gizmo_fatal_hard_exit_reviewed(90009003, "transport_substep_kick_hbm_run: fallback D2H recovery fence failed",
+                                                   __FILE__, __LINE__, __FUNCTION__);
                 }
             }
         }

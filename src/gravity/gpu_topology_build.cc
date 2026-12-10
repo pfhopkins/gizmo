@@ -804,10 +804,12 @@ extern "C" void gpu_topology_forget_prepared(void)
  * before the moments and the pseudo-particle exchange, which is what carries the grown top-leaf length
  * to the other ranks.  Walks the node's own SoA father links, because the AoS union still holds the
  * build-time suns layout at this point. */
+static const std::string g_lbl_topo_retained_grow("topo_retained_grow");
+static const std::string g_lbl_topo_retained_grow_recover("topo_retained_grow_recover");
+
 extern "C" int gpu_topology_grow_retained_paths(void)
 {
     if(g_retained_n <= 0) {return 0;}
-    GIZMO_GPU_ENSURE_ALL_FRESH();
 
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
     if(!soa || !soa->center || !soa->len || !soa->father) {printf("gpu_topology_grow_retained_paths: SoA not ready\n"); return 1;}
@@ -838,42 +840,60 @@ extern "C" int gpu_topology_grow_retained_paths(void)
         return 1;
     }
 
-    Kokkos::parallel_for("topo_retained_grow", Kokkos::RangePolicy<>(ex, 0, nret), KOKKOS_LAMBDA(int j) {
-        int i = ret[j];
-        /* Same index, same reason as the clamp: bound the leaf before reading the map. */
-        const int lf = pt[i];
-        int leaf_node = (lf >= 0 && lf < ntl) ? dni[lf] : -1;
-        int no = father[i];
-        volatile int reached_leaf = 0;
-        for(int guard = 0; guard < GIZMO_GPU_MORTON_MAX_DEPTH + 8; guard++) {
-            if(no < tbase || no >= tbase + maxn) {break;}
-            const int k = no - tbase;
-            Vec3<double> sep = {(double)P_dev[i].Pos[0] - (double)soa_center[k][0],
-                                (double)P_dev[i].Pos[1] - (double)soa_center[k][1],
-                                (double)P_dev[i].Pos[2] - (double)soa_center[k][2]};
-            nearest_xyz(sep, -1);
-            double reach = fabs(sep[0]);
-            if(fabs(sep[1]) > reach) {reach = fabs(sep[1]);}
-            if(fabs(sep[2]) > reach) {reach = fabs(sep[2]);}
-            /* Unconditional: several retained particles can share a node, so reading the length
-             * first to decide whether to raise it would be a plain load racing with their atomic
-             * writes.  The maximum is already a no-op when the node is wide enough, and this path
-             * only runs for particles that crossed a top-leaf boundary. */
-            const MyFloat need = (MyFloat)(2.0 * reach);
-            Kokkos::atomic_max(&Nodes_uvm[no].len, need);
-            Kokkos::atomic_max(&soa_len[k], need);
-            if(no == leaf_node) {reached_leaf = 1; break;}
-            no = soa_father[k];
-        }
-        /* The retained top-leaf is an ancestor of this particle's node by construction, so failing to
-         * arrive at it means the node chain is not what the build just emitted.  It matters because
-         * that leaf is the one whose length is exchanged: left ungrown, every other rank would bound
-         * it by its nominal cube while it holds a particle outside. */
-        if(!reached_leaf) {Kokkos::atomic_fetch_add(&ctr_dev[TOPO_CTR_UNREACHED], 1);}
-    });
+    int launch_ok = 1;
+    try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+        Kokkos::parallel_for(g_lbl_topo_retained_grow, Kokkos::RangePolicy<>(ex, 0, nret), KOKKOS_LAMBDA(int j) {
+            int i = ret[j];
+            /* Same index, same reason as the clamp: bound the leaf before reading the map. */
+            const int lf = pt[i];
+            int leaf_node = (lf >= 0 && lf < ntl) ? dni[lf] : -1;
+            int no = father[i];
+            volatile int reached_leaf = 0;
+            for(int guard = 0; guard < GIZMO_GPU_MORTON_MAX_DEPTH + 8; guard++) {
+                if(no < tbase || no >= tbase + maxn) {break;}
+                const int k = no - tbase;
+                Vec3<double> sep = {(double)P_dev[i].Pos[0] - (double)soa_center[k][0],
+                                    (double)P_dev[i].Pos[1] - (double)soa_center[k][1],
+                                    (double)P_dev[i].Pos[2] - (double)soa_center[k][2]};
+                nearest_xyz(sep, -1);
+                double reach = fabs(sep[0]);
+                if(fabs(sep[1]) > reach) {reach = fabs(sep[1]);}
+                if(fabs(sep[2]) > reach) {reach = fabs(sep[2]);}
+                /* Unconditional: several retained particles can share a node, so reading the length
+                 * first to decide whether to raise it would be a plain load racing with their atomic
+                 * writes.  The maximum is already a no-op when the node is wide enough, and this path
+                 * only runs for particles that crossed a top-leaf boundary. */
+                const MyFloat need = (MyFloat)(2.0 * reach);
+                Kokkos::atomic_max(&Nodes_uvm[no].len, need);
+                Kokkos::atomic_max(&soa_len[k], need);
+                if(no == leaf_node) {reached_leaf = 1; break;}
+                no = soa_father[k];
+            }
+            /* The retained top-leaf is an ancestor of this particle's node by construction, so failing to
+             * arrive at it means the node chain is not what the build just emitted.  It matters because
+             * that leaf is the one whose length is exchanged: left ungrown, every other rank would bound
+             * it by its nominal cube while it holds a particle outside. */
+            if(!reached_leaf) {Kokkos::atomic_fetch_add(&ctr_dev[TOPO_CTR_UNREACHED], 1);}
+        });
+    } catch(const std::exception &e) {
+        printf("gpu_topology_grow_retained_paths: launch failed: %s\n", e.what());
+        launch_ok = 0;
+    } catch(...) {
+        printf("gpu_topology_grow_retained_paths: launch failed\n");
+        launch_ok = 0;
+    }
+    if(!launch_ok) {
+        topo_drain_or_abort(ex, g_lbl_topo_retained_grow_recover, "topo_retained_grow");
+        (void) gizmo_gpu_check_last_error("topo_retained_grow", nret);
+        return 1;
+    }
     int n_unreached = 0;
-    if(topo_counters_get(ex, TOPO_CTR_UNREACHED, &n_unreached, 1, "topo_retained_grow") != 0) {return 1;}
-    gizmo_gpu_check_last_error("topo_retained_grow", nret);
+    if(topo_counters_get(ex, TOPO_CTR_UNREACHED, &n_unreached, 1, g_lbl_topo_retained_grow, &g_lbl_topo_retained_grow_recover) != 0) {
+        (void) gizmo_gpu_check_last_error("topo_retained_grow", nret);
+        return 1;
+    }
+    if(gizmo_gpu_check_last_error("topo_retained_grow", nret) != 0) {return 1;}
     if(n_unreached) {
         printf("gpu_topology_grow_retained_paths: task %d failed to reach the retained top-leaf for %d of "
                "%d particles; their leaves would be published at a length that does not bound them.\n",
@@ -1008,8 +1028,8 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
     BfsItem *wl_a = (BfsItem *) gizmo_gpu_alloc_device(wl_bytes, "treescratch_build_bfs_wl_a");
     BfsItem *wl_b = wl_a ? (BfsItem *) gizmo_gpu_alloc_device(wl_bytes, "treescratch_build_bfs_wl_b") : NULL;
     if(!wl_a || !wl_b) {
-        gizmo_gpu_free_device(wl_a);
-        gizmo_gpu_free_device(wl_b);
+        gizmo_gpu_free_device_unfenced(wl_a);
+        gizmo_gpu_free_device_unfenced(wl_b);
         printf("gpu_topology_emit_bfs: worklist alloc failed (max_nodes=%d)\n", max_nodes);
         return 3;
     }
@@ -1018,8 +1038,8 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
     std::string bfs_fence_label;
     try { bfs_fence_label = "topo_bfs"; }
     catch(...) {
-        gizmo_gpu_free_device(wl_a);
-        gizmo_gpu_free_device(wl_b);
+        gizmo_gpu_free_device_unfenced(wl_a);
+        gizmo_gpu_free_device_unfenced(wl_b);
         printf("gpu_topology_emit_bfs: fence label alloc failed\n");
         return 3;
     }
@@ -1044,8 +1064,8 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
     if(!init_ok) {
         topo_drain_or_abort(ex, bfs_fence_label, "topo_bfs_ctr_init");
         (void) gizmo_gpu_check_last_error("topo_bfs_ctr_init", 1);
-        gizmo_gpu_free_device(wl_a);
-        gizmo_gpu_free_device(wl_b);
+        gizmo_gpu_free_device_unfenced(wl_a);
+        gizmo_gpu_free_device_unfenced(wl_b);
         return 3;
     }
     int cur = TOPO_CTR_BFS_A;   /* which slot holds the current worklist's size */
@@ -1092,25 +1112,25 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
     if(!init_ok) {
         topo_drain_or_abort(ex, bfs_fence_label, "topo_bfs_init");
         (void) gizmo_gpu_check_last_error("topo_bfs_init", ntl);
-        gizmo_gpu_free_device(wl_a);
-        gizmo_gpu_free_device(wl_b);
+        gizmo_gpu_free_device_unfenced(wl_a);
+        gizmo_gpu_free_device_unfenced(wl_b);
         return 3;
     }
     if(topo_counters_get(ex, TOPO_CTR_BFS_A, h, TOPO_CTR_LEAF_CHAIN + 1, bfs_fence_label) != 0) {
         (void) gizmo_gpu_check_last_error("topo_bfs_init", ntl);
-        gizmo_gpu_free_device(wl_a);
-        gizmo_gpu_free_device(wl_b);
+        gizmo_gpu_free_device_unfenced(wl_a);
+        gizmo_gpu_free_device_unfenced(wl_b);
         return 3;
     }
     if(gizmo_gpu_check_last_error("topo_bfs_init", ntl) != 0) {
-        gizmo_gpu_free_device(wl_a);
-        gizmo_gpu_free_device(wl_b);
+        gizmo_gpu_free_device_unfenced(wl_a);
+        gizmo_gpu_free_device_unfenced(wl_b);
         return 3;
     }
 
     if(h[TOPO_CTR_BFS_FAIL]) {
-        gizmo_gpu_free_device(wl_a);
-        gizmo_gpu_free_device(wl_b);
+        gizmo_gpu_free_device_unfenced(wl_a);
+        gizmo_gpu_free_device_unfenced(wl_b);
         printf("gpu_topology_emit_bfs: worklist overflow at init\n");
         return h[TOPO_CTR_BFS_FAIL];
     }
@@ -1128,8 +1148,8 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
         if(topo_counters_zero(ex, TOPO_CTR_BFS_A + TOPO_CTR_BFS_B - cur, 1) != 0) {
             topo_drain_or_abort(ex, bfs_fence_label, "topo_bfs_level_zero");
             (void) gizmo_gpu_check_last_error("topo_bfs_level_zero", 1);
-            gizmo_gpu_free_device(wl_a);
-            gizmo_gpu_free_device(wl_b);
+            gizmo_gpu_free_device_unfenced(wl_a);
+            gizmo_gpu_free_device_unfenced(wl_b);
             return 3;
         }
 
@@ -1286,8 +1306,8 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
         if(!level_ok) {
             topo_drain_or_abort(ex, bfs_fence_label, "topo_bfs_level");
             (void) gizmo_gpu_check_last_error("topo_bfs_level", curr_size);
-            gizmo_gpu_free_device(wl_a);
-            gizmo_gpu_free_device(wl_b);
+            gizmo_gpu_free_device_unfenced(wl_a);
+            gizmo_gpu_free_device_unfenced(wl_b);
             return 3;
         }
         /* Swap worklists. */
@@ -1297,19 +1317,19 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
         level_guard++;
         if(topo_counters_get(ex, TOPO_CTR_BFS_A, h, TOPO_CTR_LEAF_CHAIN + 1, bfs_fence_label) != 0) {
             (void) gizmo_gpu_check_last_error("topo_bfs_level", curr_size);
-            gizmo_gpu_free_device(wl_a);
-            gizmo_gpu_free_device(wl_b);
+            gizmo_gpu_free_device_unfenced(wl_a);
+            gizmo_gpu_free_device_unfenced(wl_b);
             return 3;
         }
         if(gizmo_gpu_check_last_error("topo_bfs_level", curr_size) != 0) {
-            gizmo_gpu_free_device(wl_a);
-            gizmo_gpu_free_device(wl_b);
+            gizmo_gpu_free_device_unfenced(wl_a);
+            gizmo_gpu_free_device_unfenced(wl_b);
             return 3;
         }
         bfs_bounds_tmp[++bfs_nlevels_tmp] = h[TOPO_CTR_BFS_NODES];
     }
-    gizmo_gpu_free_device(wl_a);
-    gizmo_gpu_free_device(wl_b);
+    gizmo_gpu_free_device_unfenced(wl_a);
+    gizmo_gpu_free_device_unfenced(wl_b);
 #if TREE_LEAF_BUCKET_SIZE > 1
     g_leaf_chain_count = h[TOPO_CTR_LEAF_CHAIN];
     g_last_build_leaf_chain_count = g_leaf_chain_count;

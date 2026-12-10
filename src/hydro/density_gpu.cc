@@ -1512,11 +1512,14 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
                                         catch(const std::exception &) { sync_err = 1; }
                                     }
                                     if(sync_err) {
-                                        try { exec.fence("tsub_pack_sp_err"); }
+                                        try { exec.fence(g_substep_release_recover_lbl); }
                                         catch(const std::exception &e) {
                                             char fmsg[256];
                                             snprintf(fmsg, sizeof(fmsg), "hydro_substep_dev_cache_pack_first: sparse H2D recovery fence failed: %s", e.what());
                                             gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+                                        } catch(...) {
+                                            gizmo_fatal_hard_exit_reviewed(90009003, "hydro_substep_dev_cache_pack_first: sparse H2D recovery fence failed",
+                                                                           __FILE__, __LINE__, __FUNCTION__);
                                         }
                                         gizmo_gpu_free_device_unfenced(d_chunk[1]);
                                         gizmo_gpu_free_device_unfenced(d_chunk[0]);
@@ -1634,11 +1637,14 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
                 catch(const std::exception &) { sync_err = 1; }
             }
             if(sync_err) {
-                try { exec.fence("tsub_pack_first_err"); }
+                try { exec.fence(g_substep_release_recover_lbl); }
                 catch(const std::exception &e) {
                     char fmsg[256];
                     snprintf(fmsg, sizeof(fmsg), "hydro_substep_dev_cache_pack_first: streamed H2D recovery fence failed: %s", e.what());
                     gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+                } catch(...) {
+                    gizmo_fatal_hard_exit_reviewed(90009003, "hydro_substep_dev_cache_pack_first: streamed H2D recovery fence failed",
+                                                   __FILE__, __LINE__, __FUNCTION__);
                 }
                 gizmo_request_controlled_stop(90009001, "hydro_substep_dev_cache_pack_first: streamed H2D transfer failed",
                                               __FILE__, __LINE__, __FUNCTION__);
@@ -2187,15 +2193,18 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
                     catch(const std::exception &) { sync_err = 1; }
                 }
                 if(sync_err) {
-                    try { exec.fence("tsub_sync_full_err"); }
+                    try { exec.fence(g_substep_release_recover_lbl); }
                     catch(const std::exception &e) {
                         char fmsg[256];
                         snprintf(fmsg, sizeof(fmsg), "hydro_substep_dev_cache_sync_cells: streamed H2D recovery fence failed: %s", e.what());
                         gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+                    } catch(...) {
+                        gizmo_fatal_hard_exit_reviewed(90009003, "hydro_substep_dev_cache_sync_cells: streamed H2D recovery fence failed",
+                                                       __FILE__, __LINE__, __FUNCTION__);
                     }
                     gizmo_request_controlled_stop(90009001, "hydro_substep_dev_cache_sync_cells: streamed H2D transfer failed",
                                                   __FILE__, __LINE__, __FUNCTION__);
-                    hydro_substep_cells_release();
+                    hydro_substep_cells_release(true, /*free_dev_pool=*/true);
                     return;
                 }
             } else {
