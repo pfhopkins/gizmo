@@ -403,9 +403,12 @@ static int topo_sort_ranges_one_pass(int ntl, int total)
         });
         Kokkos::fence();
         gizmo_gpu_check_last_error("topo_rangesort_scatter", total);
+        gizmo_gpu_free_device_unfenced(key_buf);
+        gizmo_gpu_free_device_unfenced(val_buf);
+    } else {
+        gizmo_gpu_free_device(key_buf);
+        gizmo_gpu_free_device(val_buf);
     }
-    gizmo_gpu_free_device(key_buf);
-    gizmo_gpu_free_device(val_buf);
     return rc;
 }
 

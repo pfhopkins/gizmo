@@ -14,6 +14,7 @@
 #include "../core/proto.h"
 #include "../domain/domain.h"
 #include "../gravity/let_data.h"
+#include "../gravity/gpu_peano_walk.h"
 
 static FILE *fd;
 
@@ -676,6 +677,7 @@ void restart(int modus)
 
 	      if(modus)		/* read */
 		{
+		  gpu_peano_walk_mark_all_dirty();
 		  /* Extnodes[].Flag is serialized just above; GlobFlag, the counter it is compared
 		     against, is a plain global and is not. A resume restarts the counter at 0 while the
 		     nodes still carry markers from the previous run, so a node whose stored Flag happens

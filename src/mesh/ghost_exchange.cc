@@ -1401,15 +1401,30 @@ static void gx_walk_export_discover(
         tot_r += rc[t];
     }
     if(tot_s > INT_MAX || tot_r > INT_MAX) env_range_ok = 0;
+    /* Cold-probe envelope-flood abort BEFORE payload malloc and MPI_Alltoallv: on Step 0 (or any
+     * unmapped symmetric call with cold probe armed), the sender walk can finish within the time
+     * budget while queueing tens/hundreds of millions of unmapped false-positive envelopes. Stop
+     * collectively here, build the source-reach map, and retry once with allow_cold_probe=0.
+     * Encode probe_stopped=2 for volume-triggered stops so source_reach_map never treats the
+     * truncated duration as an uncensored off-rate. */
+    if(probe_budget > 0.0 && !probe_stopped) {
+        const long long env_bytes = ((long long)(tot_s > 0 ? tot_s : 0) + (long long)(tot_r > 0 ? tot_r : 0))
+                                    * (long long)sizeof(struct gx_export_envelope_t);
+        long long max_recv = (n_local_queries > 0) ? (4LL * (long long)n_local_queries) : 0LL;
+        if(max_recv < 262144LL) {max_recv = 262144LL;}
+        if(!env_range_ok || tot_r > max_recv || env_bytes > (64LL << 20)) {
+            probe_stopped = 2;
+        }
+    }
     {
         int range_probe_loc[2] = {env_range_ok, probe_stopped ? 0 : 1};
         int range_probe_all[2] = {0, 0};
         MPI_Allreduce(range_probe_loc, range_probe_all, 2, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
         if(range_probe_all[1] == 0) {
-            /* At least one rank hit the cold-probe budget during the sender walk:
-             * abort collectively BEFORE payload allocation and MPI_Alltoallv, publish
-             * the stopped-probe vote through the existing source-reach gate, build the
-             * map now, and retry once with allow_cold_probe=0. */
+            /* At least one rank hit the cold-probe time or envelope-volume budget during the
+             * sender walk: abort collectively BEFORE payload allocation and MPI_Alltoallv, publish
+             * the stopped-probe vote through the existing source-reach gate, build the map now,
+             * and retry once with allow_cold_probe=0. */
             tsend.clear(); tsend.shrink_to_fit();
             free(sc); free(sd); free(rc); free(rd);
             long long gate_vote[1 + SOURCE_REACH_GATE_NVOTE], gate_all[1 + SOURCE_REACH_GATE_NVOTE];

@@ -3512,12 +3512,10 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
         }
     }
 
-    /* Report how the exchange was split, once per distinct round count.  The figures are reduced
-     * over ranks because the interesting ones belong to whichever rank is under most pressure, and
-     * that is never reliably rank 0: on one run rank 0's largest round was a quarter of the rank
-     * that ran out, on another it was two thirds. The largest single pair is the figure that says
-     * whether pairing can keep bounding this at all -- once one pair alone approaches the arena,
-     * rounds cannot get any shorter. */
+    /* Report how the exchange was split, once per distinct round count. Gate the diagnostic
+     * reductions on PRINT_STATUS_THIS_STEP (or multi-round pressure, which is rank-uniform) so
+     * single-round non-full steps do not pay three extra MPI_Reduce collectives just for logging. */
+    if(PRINT_STATUS_THIS_STEP || rounds_done > 1)
     {
         long long local[3]  = {largest_round_bytes, largest_pair_bytes, (long long) FreeBytes};
         long long global[3] = {0, 0, 0};

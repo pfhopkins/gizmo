@@ -26,6 +26,8 @@
 #ifndef GIZMO_GPU_PEANO_WALK_H
 #define GIZMO_GPU_PEANO_WALK_H
 
+#include <stdint.h>
+
 
 struct topnode_data;  /* forward decl; defined in declarations/allvars.h */
 
@@ -35,9 +37,21 @@ extern "C" {
 
 /* Copy host TopNodes[0..NTopnodes), DomainNodeIndex[0..NTopleaves), and
  * DomainTask[0..NTopleaves) into device-only mirrors (Device HBM on discrete
- * GPUs).  Allocates / grows mirrors on first call or capacity growth.
+ * GPUs).  Allocates / grows mirrors on first call or capacity growth, and
+ * skips redundant uploads when a mirror's epoch + count + host pointer match.
  * Returns 0 on success. */
 int gpu_peano_walk_acquire(void);
+
+/* Mark device mirrors dirty when their host source arrays are mutated or swapped
+ * (full/light domain decomposition, domain parking/restoration, restart read, or
+ * force_create_empty_nodes populating DomainNodeIndex). */
+void gpu_peano_walk_mark_topnodes_dirty(void);
+void gpu_peano_walk_mark_domain_task_dirty(void);
+void gpu_peano_walk_mark_domain_idx_dirty(void);
+void gpu_peano_walk_mark_all_dirty(void);
+
+/* Current TopNodes host-mutation epoch (bumped on full decomp, domain park/restore, and restart read). */
+uint64_t gpu_peano_walk_topnodes_epoch(void);
 
 /* Free device mirrors.  Idempotent. */
 void gpu_peano_walk_release(void);
