@@ -251,6 +251,9 @@ static SubstepDirectDirtySet g_substep_direct_dirty_slots;
 static std::vector<int> g_substep_ghost_idx_buf;
 static std::vector<int> g_substep_touched_slots;
 static std::vector<int> g_substep_touched_ghosts;
+static std::vector<int> g_substep_touch_ht;
+static uint32_t g_substep_touch_ht_mask  = 0u;
+static uint32_t g_substep_touch_ht_probe = 0u;
 static int g_substep_touch_active     = 0;
 static struct transport_substep_out *g_substep_dev_out  = nullptr;
 static struct transport_substep_out *g_substep_host_out = nullptr;
@@ -261,6 +264,14 @@ static int g_substep_host_dyn_pinned = 0;
 static int g_substep_host_dyn_inflight = 0;
 static int g_substep_defer_out_dl    = 0;
 static std::string g_substep_cells_release_lbl;
+#ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
+static std::string g_substep_flush_gh_err_lbl;
+static std::string g_substep_flush_gh_reuse_lbl;
+static std::string g_substep_flush_gh_dl_lbl;
+static std::string g_substep_direct_gh_reuse_lbl;
+static std::string g_substep_direct_gh_err_lbl;
+static int g_substep_direct_gh_labels_ready = 0;
+#endif
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
 static std::string g_substep_first_geom_release_lbl;
 static struct transport_substep_cell_geom *g_substep_dev_geom_cells = nullptr;
@@ -438,6 +449,9 @@ static void hydro_substep_host_buffers_free(void)
     std::vector<int>().swap(g_substep_ghost_idx_buf);
     std::vector<int>().swap(g_substep_touched_slots);
     std::vector<int>().swap(g_substep_touched_ghosts);
+    std::vector<int>().swap(g_substep_touch_ht);
+    g_substep_touch_ht_mask = 0u;
+    g_substep_touch_ht_probe = 0u;
 #ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
     g_substep_direct_dirty_slots.release();
 #endif
@@ -527,7 +541,8 @@ static void hydro_substep_cells_release(bool already_fenced = false, bool free_d
     }
     const size_t cur_dyn_b = (size_t)g_substep_host_dyn_cap * sizeof(struct transport_substep_cell_dyn);
     const size_t cur_out_b = (size_t)g_substep_host_out_cap * sizeof(struct transport_substep_out);
-    const size_t touch_b = (g_substep_touched_slots.capacity() + g_substep_touched_ghosts.capacity()) * sizeof(int);
+    const size_t touch_b = (g_substep_touched_slots.capacity() + g_substep_touched_ghosts.capacity()
+                          + g_substep_touch_ht.capacity()) * sizeof(int);
     if(full_b + geom_b + cur_dyn_b + cur_out_b + touch_b > GIZMO_SUBSTEP_HOST_RETAIN_CAP_BYTES) {
         if(g_substep_host_full) {
             free(g_substep_host_full); g_substep_host_full = nullptr; g_substep_host_full_cap = 0;
@@ -539,10 +554,17 @@ static void hydro_substep_cells_release(bool already_fenced = false, bool free_d
 #endif
         std::vector<int>().swap(g_substep_touched_slots);
         std::vector<int>().swap(g_substep_touched_ghosts);
+        std::vector<int>().swap(g_substep_touch_ht);
+        g_substep_touch_ht_mask = 0u;
+        g_substep_touch_ht_probe = 0u;
         if(cur_dyn_b + cur_out_b > GIZMO_SUBSTEP_HOST_RETAIN_CAP_BYTES) {
             hydro_substep_host_buffers_free();
         }
     }
+    g_substep_touch_active = 0;
+    g_substep_touch_ht.clear();
+    g_substep_touch_ht_mask = 0u;
+    g_substep_touch_ht_probe = 0u;
 }
 #endif /* TRANSPORT_SUBSTEP_COMPACT_HBM */
 
@@ -819,6 +841,20 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
     } catch(...) {
         return;
     }
+#ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
+    if(!g_substep_direct_gh_labels_ready) {
+        try {
+            g_substep_flush_gh_err_lbl.assign("hydro_substep_flush_gh_err");
+            g_substep_flush_gh_reuse_lbl.assign("hydro_substep_flush_gh_reuse");
+            g_substep_flush_gh_dl_lbl.assign("hydro_substep_flush_gh_dl");
+            g_substep_direct_gh_reuse_lbl.assign("hydro_substep_direct_gh_reuse");
+            g_substep_direct_gh_err_lbl.assign("hydro_substep_direct_gh_err");
+            g_substep_direct_gh_labels_ready = 1;
+        } catch(...) {
+            g_substep_direct_gh_labels_ready = 0;
+        }
+    }
+#endif
 #endif
 
     /* Stage 1 (rank-local, O(csr_rows + csr_pairs)): Frozen CSR in device HBM.
@@ -1131,6 +1167,9 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
         return 0;
     }
     g_substep_touch_active = 0;
+    g_substep_touch_ht.clear();
+    g_substep_touch_ht_mask = 0u;
+    g_substep_touch_ht_probe = 0u;
     const int n_slots = g_substep_dev_cells_slots;
     const int n_gas_tot = n_gas + ((num_ghosts > 0) ? num_ghosts : 0);
     int any_inactive = 0;
@@ -1411,8 +1450,17 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
                                     }
                                     gizmo_gpu_free_device_unfenced(d_chunk[1]);
                                     gizmo_gpu_free_device_unfenced(d_chunk[0]);
-                                    if(!used_sort_dedup && g_substep_touched_ghosts.size() > 1) {
-                                        std::sort(g_substep_touched_ghosts.begin(), g_substep_touched_ghosts.end());
+                                    if(!used_sort_dedup) {
+                                        if(g_substep_touched_ghosts.size() > 1) {
+                                            std::sort(g_substep_touched_ghosts.begin(), g_substep_touched_ghosts.end());
+                                        }
+                                        g_substep_touch_ht.swap(touch_ht);
+                                        g_substep_touch_ht_mask = hash_mask;
+                                        g_substep_touch_ht_probe = probe_lim;
+                                    } else {
+                                        g_substep_touch_ht.clear();
+                                        g_substep_touch_ht_mask = 0u;
+                                        g_substep_touch_ht_probe = 0u;
                                     }
                                     g_substep_touch_active = 1;
                                     used_sparse = 1;
@@ -1617,8 +1665,12 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
 void hydro_substep_dev_cache_set_direct_ghost_recv(int enabled)
 {
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
+#ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
+    g_substep_direct_ghost_recv_en = (enabled && g_substep_direct_gh_labels_ready) ? 1 : 0;
+#else
     g_substep_direct_ghost_recv_en = enabled ? 1 : 0;
-    if(!enabled) {g_substep_ghost_direct_synced = 0;}
+#endif
+    if(!g_substep_direct_ghost_recv_en) {g_substep_ghost_direct_synced = 0;}
 #else
     (void)enabled;
 #endif
@@ -1656,11 +1708,14 @@ int hydro_substep_dev_cache_flush_ghosts_to_host(struct gas_cell_data *CellP_hos
     }
     Kokkos::DefaultExecutionSpace exec;
     auto fail_flush = [&](const char *msg) -> int {
-        try { exec.fence("hydro_substep_flush_gh_err"); }
+        try { exec.fence(g_substep_flush_gh_err_lbl); }
         catch(const std::exception &e) {
             char fmsg[256];
             snprintf(fmsg, sizeof(fmsg), "%s (recovery fence failed: %s)", msg, e.what());
             gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+        } catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009003, "hydro_substep_dev_cache_flush_ghosts_to_host: recovery fence failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
         }
         g_substep_host_dyn_inflight = 0;
         gizmo_request_controlled_stop(90009001, msg, __FILE__, __LINE__, __FUNCTION__);
@@ -1668,8 +1723,8 @@ int hydro_substep_dev_cache_flush_ghosts_to_host(struct gas_cell_data *CellP_hos
         return 0;
     };
     if(g_substep_host_dyn_inflight) {
-        try { exec.fence("hydro_substep_flush_gh_reuse"); }
-        catch(const std::exception &) {
+        try { exec.fence(g_substep_flush_gh_reuse_lbl); }
+        catch(...) {
             return fail_flush("hydro_substep_dev_cache_flush_ghosts_to_host: staging reuse fence failed");
         }
         g_substep_host_dyn_inflight = 0;
@@ -1721,8 +1776,8 @@ int hydro_substep_dev_cache_flush_ghosts_to_host(struct gas_cell_data *CellP_hos
                 Kokkos::View<struct transport_substep_ghost_wire_dyn *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v(h_gh, (size_t)cnt);
                 Kokkos::View<const struct transport_substep_ghost_wire_dyn *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v(d_gh, (size_t)cnt);
                 Kokkos::deep_copy(exec, h_v, d_v);
-                exec.fence("hydro_substep_flush_gh_dl");
-            } catch(const std::exception &) {
+                exec.fence(g_substep_flush_gh_dl_lbl);
+            } catch(...) {
                 return fail_flush("hydro_substep_dev_cache_flush_ghosts_to_host: pinned D2H failed");
             }
         } else {
@@ -1787,20 +1842,51 @@ int hydro_substep_dev_cache_unpack_ghosts_direct(const int *slots, const char *b
     const int max_slots = g_substep_dev_cells_slots;
     const bool filter_touched = (g_substep_touch_active != 0);
     std::vector<int> touched_k;
+    std::vector<unsigned char> is_touched;
     if(filter_touched) {
         const size_t cap_hint = ((size_t)n < g_substep_touched_ghosts.size())
             ? (size_t)n : g_substep_touched_ghosts.size();
-        try { touched_k.reserve(cap_hint); }
-        catch(const std::bad_alloc &) {
+        try {
+            is_touched.assign((size_t)n, 0);
+            touched_k.reserve(cap_hint);
+        } catch(const std::bad_alloc &) {
             g_substep_ghost_direct_synced = 0;
             g_substep_ghost_sync_all = 1;
             return 0;
         }
+        const bool use_ht = (!g_substep_touch_ht.empty() && g_substep_touch_ht_probe > 0u);
+        const int *tht = g_substep_touch_ht.data();
+        const uint32_t tmask = g_substep_touch_ht_mask;
+        const uint32_t tprobe = g_substep_touch_ht_probe;
         const int *tg_beg = g_substep_touched_ghosts.data();
         const int *tg_end = tg_beg + g_substep_touched_ghosts.size();
+        unsigned char *it_ptr = is_touched.data();
+        /* Classify each incoming record ONCE in parallel via the retained O(1) hash table
+         * (or sorted fallback), reusing is_touched[] for both touched_k and host unpack. */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n))
+#endif
         for(int k = 0; k < n; k++) {
             const int s = slots[k];
-            if(s >= 0 && s < max_slots && tg_beg < tg_end && std::binary_search(tg_beg, tg_end, s)) {
+            if(s < 0 || s >= max_slots) {continue;}
+            bool hit = false;
+            if(use_ht) {
+                uint32_t h = (uint32_t)s;
+                h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16;
+                uint32_t idx = h & tmask;
+                for(uint32_t p = 0; p < tprobe; p++) {
+                    const int cur = tht[idx];
+                    if(cur == s) {hit = true; break;}
+                    if(cur == -1) {break;}
+                    idx = (idx + 1u) & tmask;
+                }
+            } else if(tg_beg < tg_end) {
+                hit = std::binary_search(tg_beg, tg_end, s);
+            }
+            if(hit) {it_ptr[k] = 1;}
+        }
+        for(int k = 0; k < n; k++) {
+            if(it_ptr[k]) {
                 try { touched_k.push_back(k); }
                 catch(const std::bad_alloc &) {
                     g_substep_ghost_direct_synced = 0;
@@ -1820,17 +1906,16 @@ int hydro_substep_dev_cache_unpack_ghosts_direct(const int *slots, const char *b
         }
     }
     if(filter_touched) {
-        /* Unpack all non-CSR-touched ghosts directly on host so later host fallbacks see current values,
-         * while avoiding device uploads and dirty-set growth for ghosts not referenced by this rank's CSR. */
-        const int *tg_beg = g_substep_touched_ghosts.data();
-        const int *tg_end = tg_beg + g_substep_touched_ghosts.size();
+        /* Unpack all non-CSR-touched ghosts directly on host using the cached is_touched[]
+         * classification (no second search), avoiding device uploads for unreferenced ghosts. */
+        const unsigned char *it_ptr = is_touched.data();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n))
 #endif
         for(int k = 0; k < n; k++) {
+            if(it_ptr[k]) {continue;}
             const int s = slots[k];
             if(s < 0 || s >= max_slots) {continue;}
-            if(tg_beg < tg_end && std::binary_search(tg_beg, tg_end, s)) {continue;}
             const char *p = buf + (size_t)k * TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE_BYTES;
             transport_substep_direct_ghost_unpack_wire(p, CellP[s].Rad_E_gamma_Pred,
                                                        &CellP[s].Rad_Kappa[RT_FREQ_BIN_INFRARED],
@@ -1842,24 +1927,16 @@ int hydro_substep_dev_cache_unpack_ghosts_direct(const int *slots, const char *b
             return 1;
         }
     }
-    /* Pre-construct fence labels before submitting device work so no std::string allocation
-     * can throw during recovery under memory pressure. */
-    std::string gh_reuse_lbl, gh_err_lbl;
-    try {
-        gh_reuse_lbl.assign("hydro_substep_direct_gh_reuse");
-        gh_err_lbl.assign("hydro_substep_direct_gh_err");
-    } catch(const std::bad_alloc &) {
-        g_substep_ghost_direct_synced = 0;
-        g_substep_ghost_sync_all = 1;
-        return 0;
-    }
     Kokkos::DefaultExecutionSpace exec;
     auto fail_direct_recv = [&](const char *msg) -> int {
-        try { exec.fence(gh_err_lbl); }
+        try { exec.fence(g_substep_direct_gh_err_lbl); }
         catch(const std::exception &e) {
             char fmsg[256];
             snprintf(fmsg, sizeof(fmsg), "%s (recovery fence failed: %s)", msg, e.what());
             gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+        } catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009003, "hydro_substep_dev_cache_unpack_ghosts_direct: recovery fence failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
         }
         g_substep_host_dyn_inflight = 0;
         gizmo_request_controlled_stop(90009001, msg, __FILE__, __LINE__, __FUNCTION__);
@@ -1873,8 +1950,8 @@ int hydro_substep_dev_cache_unpack_ghosts_direct(const int *slots, const char *b
     for(int off = 0; off < n_dev; off += chunk_cap) {
         const int cnt = (n_dev - off < chunk_cap) ? (n_dev - off) : chunk_cap;
         if(g_substep_host_dyn_inflight || off > 0) {
-            try { exec.fence(gh_reuse_lbl); }
-            catch(const std::exception &) {
+            try { exec.fence(g_substep_direct_gh_reuse_lbl); }
+            catch(...) {
                 return fail_direct_recv("hydro_substep_dev_cache_unpack_ghosts_direct: staging reuse fence failed");
             }
             g_substep_host_dyn_inflight = 0;

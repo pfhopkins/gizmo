@@ -798,17 +798,31 @@ static int hier_shm_ensure_cap(uint64_t need_bytes)
 
     /* Verify shared-memory backing + untouched recvbuf pages + cgroup + node headroom
      * collectively BEFORE attempting POSIX reservation/mapping. If geometric growth fails
-     * preflight, retry once with exact rounded need_bytes; on failure release any retained
-     * old mapping before falling back to flat recursive doubling. */
+     * preflight, retry exact rounded need_bytes; if a retained smaller mapping was consuming
+     * headroom, release it collectively and retry exact-size admission once before latching
+     * the cooldown and falling back to flat recursive doubling. */
     if(req >= g_hier_shm_failed_cap || !hier_shm_check_backing_cap(req, need_bytes, req))
     {
         if(min_req < req && hier_shm_check_backing_cap(min_req, need_bytes, min_req))
         {
             req = min_req;
         }
-        else
+        else if(g_hier_shm_base != NULL)
         {
             hier_shm_win_release();
+            if(hier_shm_check_backing_cap(min_req, need_bytes, min_req))
+            {
+                req = min_req;
+            }
+            else
+            {
+                g_hier_shm_failed_cap = min_req;
+                g_hier_shm_failed_cooldown = 0;
+                return 0;
+            }
+        }
+        else
+        {
             g_hier_shm_failed_cap = min_req;
             g_hier_shm_failed_cooldown = 0;
             return 0;

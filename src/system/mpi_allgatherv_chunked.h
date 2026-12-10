@@ -17,7 +17,8 @@
  *    verified across peers via fstat(dev, ino, size), striped log2(N_nodes)
  *    inter-node recursive doubling across all local ranks/NICs, and local
  *    memcpy out. Retains up to one 512 MiB shared-memory mapping per node until
- *    gizmo_mpi_allgatherv_hier_finalize() at shutdown.
+ *    gizmo_mpi_allgatherv_hier_finalize() at shutdown, or releases it earlier when
+ *    headroom admission fails or cooldown falls back to flat recursive doubling.
  *  - Otherwise, byte-chunked point-to-point / broadcast paths over MPI_BYTE:
  *    single-contributor and <= 4-contributor MPI_Bcast, log2(P)-step in-place
  *    MPI_Sendrecv recursive doubling for power-of-2 communicators with
