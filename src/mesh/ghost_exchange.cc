@@ -126,16 +126,6 @@ typedef struct {
     int failed;
 } ghost_send_set_t;
 
-static inline uint32_t ghost_send_hash_idx(int x)
-{
-    uint32_t u = (uint32_t) x;
-    u ^= u >> 16;
-    u *= 0x7feb352du;
-    u ^= u >> 15;
-    u *= 0x846ca68bu;
-    u ^= u >> 16;
-    return u;
-}
 static constexpr int GHOST_SEND_HT_MAX_PROBE = 64;
 static constexpr size_t GHOST_SEND_SET_MAX_BYTES = 32ULL * 1024ULL * 1024ULL;
 
@@ -172,7 +162,7 @@ static void ghost_send_set_build(ghost_send_set_t *s, const int *send_idx, int n
             for(int q = 0; q < n_send; q++) {
                 const int v = send_idx[q];
                 if(v < 0) {continue;}
-                uint32_t h = ghost_send_hash_idx(v) & mask;
+                uint32_t h = gizmo_hash_slot_u32(v) & mask;
                 int probes = 0;
                 while(ht[h] != -1) {
                     if(ht[h] == v) {break;}
@@ -3139,7 +3129,7 @@ int ghost_send_home_contains(int idx)
     if(ghost_send_home_set.ht != NULL) {
         const int *ht = ghost_send_home_set.ht;
         const uint32_t mask = ghost_send_home_set.ht_mask;
-        uint32_t h = ghost_send_hash_idx(idx) & mask;
+        uint32_t h = gizmo_hash_slot_u32(idx) & mask;
         for(int p = 0; p < GHOST_SEND_HT_MAX_PROBE && ht[h] != -1; p++) {
             if(ht[h] == idx) {return 1;}
             h = (h + 1u) & mask;

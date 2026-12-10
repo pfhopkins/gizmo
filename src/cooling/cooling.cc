@@ -4713,16 +4713,6 @@ static int *g_kick_host_warn_pin  = nullptr;
  * ghost-pool-owned O(n_exported) set built lazily on first compact-HBM transport use
  * (preserved across park/restore, freed on cleanup) so non-HBM imports pay zero overhead
  * and active-row probing stays strictly O(n_rows_all) with bounded worst-case probes. */
-static inline uint32_t kick_hash_idx(int x)
-{
-    uint32_t u = (uint32_t)x;
-    u ^= u >> 16;
-    u *= 0x7feb352du;
-    u ^= u >> 15;
-    u *= 0x846ca68bu;
-    u ^= u >> 16;
-    return u;
-}
 static constexpr int KICK_HT_MAX_PROBE = 64;
 static std::vector<int> g_kick_exp_ht_key;
 static std::vector<int> g_kick_exp_ht_val;
@@ -5127,7 +5117,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                     int exp_probe_exceeded = 0;
                     for(int q = 0; q < q_exp; q++) {
                         const int ci = active_indices[g_kick_export_rows[(size_t)q]];
-                        uint32_t h = kick_hash_idx(ci) & mask;
+                        uint32_t h = gizmo_hash_slot_u32(ci) & mask;
                         int probes = 0;
                         while(g_kick_exp_ht_key[h] != -1) {
                             if(++probes >= KICK_HT_MAX_PROBE) {exp_probe_exceeded = 1; break;}
@@ -6085,7 +6075,7 @@ int transport_substep_kick_hbm_try_pack_ghost(int index, char *dst, size_t rb)
         if(it != g_kick_exp_sorted.end() && it->first == index) {q = it->second;}
     } else if(g_kick_exp_ht_mask != 0 && !g_kick_exp_ht_key.empty()) {
         const uint32_t mask = g_kick_exp_ht_mask;
-        uint32_t h = kick_hash_idx(index) & mask;
+        uint32_t h = gizmo_hash_slot_u32(index) & mask;
         for(int p = 0; p < KICK_HT_MAX_PROBE && g_kick_exp_ht_key[h] != -1; p++) {
             if(g_kick_exp_ht_key[h] == index) {q = g_kick_exp_ht_val[h]; break;}
             h = (h + 1u) & mask;

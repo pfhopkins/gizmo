@@ -957,7 +957,14 @@ int gizmo_mpi_allgatherv_hier_shm(void *recvbuf,
 #else
     if(comm != MPI_COMM_WORLD) {return 0;}
     const uint64_t total_bytes = prefix_bytes[ntask];
-    if(total_bytes < GIZMO_ALLGATHERV_P2P_DENSE_BYTES || total_bytes > GIZMO_HIER_SHM_MAX_BYTES)
+    if(total_bytes > GIZMO_HIER_SHM_MAX_BYTES)
+    {
+        /* Rank-uniform oversized world gather: release any retained shared mapping before
+         * the flat fallback faults in a larger receive buffer on every rank. */
+        hier_shm_win_release();
+        return 0;
+    }
+    if(total_bytes < GIZMO_ALLGATHERV_P2P_DENSE_BYTES)
         return 0;
 
     hier_shm_init_once(ntask, my_rank);

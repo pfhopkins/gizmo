@@ -675,11 +675,14 @@ static int hydro_substep_drop_idle_pool_checked(const char *tag)
         Kokkos::fence(fence_label);
     } catch(const std::exception &e) {
         char fmsg[256];
-        snprintf(fmsg, sizeof(fmsg), "%s: device fence failed: %s", tag ? tag : "hydro_substep_drop_idle_pool", e.what());
-        gizmo_fatal_hard_exit_reviewed(90009004, fmsg, __FILE__, __LINE__, __FUNCTION__);
+        snprintf(fmsg, sizeof(fmsg), "%s: optional idle-pool trim fence failed: %s",
+                 tag ? tag : "hydro_substep_drop_idle_pool", e.what());
+        gizmo_request_controlled_stop(90009004, fmsg, __FILE__, __LINE__, __FUNCTION__);
+        return 0; /* leave idle pool buffers and ownership intact; route stop collectively */
     } catch(...) {
-        gizmo_fatal_hard_exit_reviewed(90009004, "hydro_substep_drop_idle_pool_checked: device fence failed",
-                                       __FILE__, __LINE__, __FUNCTION__);
+        gizmo_request_controlled_stop(90009004, "hydro_substep_drop_idle_pool_checked: optional idle-pool trim fence failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return 0;
     }
     try {
         hydro_substep_cells_release(/*already_fenced=*/true, /*free_dev_pool=*/true);
@@ -715,11 +718,13 @@ extern "C" int hydro_substep_dev_pool_trim_if_idle(void)
                 Kokkos::fence(fence_label);
             } catch(const std::exception &e) {
                 char fmsg[256];
-                snprintf(fmsg, sizeof(fmsg), "hydro_substep_trim_idle_geom: device fence failed: %s", e.what());
-                gizmo_fatal_hard_exit_reviewed(90009004, fmsg, __FILE__, __LINE__, __FUNCTION__);
+                snprintf(fmsg, sizeof(fmsg), "hydro_substep_trim_idle_geom: optional trim fence failed: %s", e.what());
+                gizmo_request_controlled_stop(90009004, fmsg, __FILE__, __LINE__, __FUNCTION__);
+                return 0; /* leave idle geom buffer intact; route stop collectively */
             } catch(...) {
-                gizmo_fatal_hard_exit_reviewed(90009004, "hydro_substep_trim_idle_geom: device fence failed",
-                                               __FILE__, __LINE__, __FUNCTION__);
+                gizmo_request_controlled_stop(90009004, "hydro_substep_trim_idle_geom: optional trim fence failed",
+                                              __FILE__, __LINE__, __FUNCTION__);
+                return 0;
             }
             gizmo_gpu_free_device_unfenced(g_substep_dev_geom_cells);
             g_substep_dev_geom_cells = nullptr;
@@ -1237,9 +1242,7 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
                     auto claim_slot = [&](int s) {
                         if(s < 0 || s >= n_slots) {return;}
                         if(s >= n_gas && (s < num_local || s >= ghost_hi)) {return;}
-                        uint32_t h = (uint32_t)s;
-                        h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16;
-                        uint32_t idx = h & hash_mask;
+                        uint32_t idx = gizmo_hash_slot_u32(s) & hash_mask;
                         for(uint32_t probe = 0; probe < probe_lim; probe++) {
                             const int cur = (nt > 1) ? Kokkos::atomic_load(&ht[idx]) : ht[idx];
                             if(cur == s) {return;}
@@ -1843,12 +1846,27 @@ int hydro_substep_dev_cache_unpack_ghosts_direct(const int *slots, const char *b
     const int max_slots = g_substep_dev_cells_slots;
     const bool filter_touched = (g_substep_touch_active != 0);
     std::vector<int> touched_k;
-    std::vector<unsigned char> is_touched;
     if(filter_touched) {
+        if(g_substep_touched_ghosts.empty()) {
+            /* No CSR-touched ghosts on this rank: unpack all incoming ghosts directly on host. */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n))
+#endif
+            for(int k = 0; k < n; k++) {
+                const int s = slots[k];
+                if(s < 0 || s >= max_slots) {continue;}
+                const char *p = buf + (size_t)k * TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE_BYTES;
+                transport_substep_direct_ghost_unpack_wire(p, CellP[s].Rad_E_gamma_Pred,
+                                                           &CellP[s].Rad_Kappa[RT_FREQ_BIN_INFRARED],
+                                                           &CellP[s].Radiation_Temperature,
+                                                           CellP[s].Rad_Flux_Pred);
+            }
+            g_substep_ghost_direct_synced = 1;
+            return 1;
+        }
         const size_t cap_hint = ((size_t)n < g_substep_touched_ghosts.size())
             ? (size_t)n : g_substep_touched_ghosts.size();
         try {
-            is_touched.assign((size_t)n, 0);
             touched_k.reserve(cap_hint);
         } catch(const std::bad_alloc &) {
             g_substep_ghost_direct_synced = 0;
@@ -1861,40 +1879,57 @@ int hydro_substep_dev_cache_unpack_ghosts_direct(const int *slots, const char *b
         const uint32_t tprobe = g_substep_touch_ht_probe;
         const int *tg_beg = g_substep_touched_ghosts.data();
         const int *tg_end = tg_beg + g_substep_touched_ghosts.size();
-        unsigned char *it_ptr = is_touched.data();
-        /* Classify each incoming record ONCE in parallel via the retained O(1) hash table
-         * (or sorted fallback), reusing is_touched[] for both touched_k and host unpack. */
+        /* Classify and unpack non-CSR-touched ghosts in bounded stack chunks (zero O(n)
+         * heap allocation): each incoming record is looked up ONCE in O(1), non-touched
+         * ghosts unpack directly on host, and touched indices append to touched_k. */
+        static constexpr int GH_CLASSIFY_CHUNK = 16384;
+        unsigned char chunk_touched[GH_CLASSIFY_CHUNK];
+        for(int base = 0; base < n; base += GH_CLASSIFY_CHUNK) {
+            const int cnt = ((n - base) < GH_CLASSIFY_CHUNK) ? (n - base) : GH_CLASSIFY_CHUNK;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n))
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, cnt))
 #endif
-        for(int k = 0; k < n; k++) {
-            const int s = slots[k];
-            if(s < 0 || s >= max_slots) {continue;}
-            bool hit = false;
-            if(use_ht) {
-                uint32_t h = (uint32_t)s;
-                h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16;
-                uint32_t idx = h & tmask;
-                for(uint32_t p = 0; p < tprobe; p++) {
-                    const int cur = tht[idx];
-                    if(cur == s) {hit = true; break;}
-                    if(cur == -1) {break;}
-                    idx = (idx + 1u) & tmask;
+            for(int c = 0; c < cnt; c++) {
+                const int k = base + c;
+                const int s = slots[k];
+                if(s < 0 || s >= max_slots) {chunk_touched[c] = 0; continue;}
+                bool hit = false;
+                if(use_ht) {
+                    uint32_t idx = gizmo_hash_slot_u32(s) & tmask;
+                    for(uint32_t p = 0; p < tprobe; p++) {
+                        const int cur = tht[idx];
+                        if(cur == s) {hit = true; break;}
+                        if(cur == -1) {break;}
+                        idx = (idx + 1u) & tmask;
+                    }
+                } else if(tg_beg < tg_end) {
+                    hit = std::binary_search(tg_beg, tg_end, s);
                 }
-            } else if(tg_beg < tg_end) {
-                hit = std::binary_search(tg_beg, tg_end, s);
+                if(hit) {
+                    chunk_touched[c] = 1;
+                } else {
+                    chunk_touched[c] = 0;
+                    const char *p = buf + (size_t)k * TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE_BYTES;
+                    transport_substep_direct_ghost_unpack_wire(p, CellP[s].Rad_E_gamma_Pred,
+                                                               &CellP[s].Rad_Kappa[RT_FREQ_BIN_INFRARED],
+                                                               &CellP[s].Radiation_Temperature,
+                                                               CellP[s].Rad_Flux_Pred);
+                }
             }
-            if(hit) {it_ptr[k] = 1;}
+            for(int c = 0; c < cnt; c++) {
+                if(chunk_touched[c]) {
+                    try { touched_k.push_back(base + c); }
+                    catch(const std::bad_alloc &) {
+                        g_substep_ghost_direct_synced = 0;
+                        g_substep_ghost_sync_all = 1;
+                        return 0;
+                    }
+                }
+            }
         }
-        for(int k = 0; k < n; k++) {
-            if(it_ptr[k]) {
-                try { touched_k.push_back(k); }
-                catch(const std::bad_alloc &) {
-                    g_substep_ghost_direct_synced = 0;
-                    g_substep_ghost_sync_all = 1;
-                    return 0;
-                }
-            }
+        if(touched_k.empty()) {
+            g_substep_ghost_direct_synced = 1;
+            return 1;
         }
     }
     const int n_dev = filter_touched ? (int)touched_k.size() : n;
@@ -1904,28 +1939,6 @@ int hydro_substep_dev_cache_unpack_ghosts_direct(const int *slots, const char *b
             g_substep_ghost_direct_synced = 0;
             g_substep_ghost_sync_all = 1;
             return 0;
-        }
-    }
-    if(filter_touched) {
-        /* Unpack all non-CSR-touched ghosts directly on host using the cached is_touched[]
-         * classification (no second search), avoiding device uploads for unreferenced ghosts. */
-        const unsigned char *it_ptr = is_touched.data();
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n))
-#endif
-        for(int k = 0; k < n; k++) {
-            if(it_ptr[k]) {continue;}
-            const int s = slots[k];
-            if(s < 0 || s >= max_slots) {continue;}
-            const char *p = buf + (size_t)k * TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE_BYTES;
-            transport_substep_direct_ghost_unpack_wire(p, CellP[s].Rad_E_gamma_Pred,
-                                                       &CellP[s].Rad_Kappa[RT_FREQ_BIN_INFRARED],
-                                                       &CellP[s].Radiation_Temperature,
-                                                       CellP[s].Rad_Flux_Pred);
-        }
-        if(n_dev == 0) {
-            g_substep_ghost_direct_synced = 1;
-            return 1;
         }
     }
     Kokkos::DefaultExecutionSpace exec;

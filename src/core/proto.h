@@ -1016,6 +1016,16 @@ void ghost_exchange_cleanup(void);
  * do not infer liveness from ghost_get_num_ghosts()==0, which also holds for a live
  * zero-ghost pool. */
 int ghost_pool_is_live(void);
+static inline uint32_t gizmo_hash_slot_u32(int x)
+{
+    uint32_t u = (uint32_t) x;
+    u ^= u >> 16;
+    u *= 0x7feb352du;
+    u ^= u >> 15;
+    u *= 0x846ca68bu;
+    u ^= u >> 16;
+    return u;
+}
 const int *ghost_get_send_home_idx(int *count_out);
 int ghost_send_home_lookup_status(int max_cold_send);
 int ghost_send_home_contains(int idx);
