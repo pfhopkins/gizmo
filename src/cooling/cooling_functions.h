@@ -101,7 +101,7 @@ double return_uvb_shieldfac(int target, double gamma_12, double nHcgs, double lo
 /* Single-source RT photoionization band sums shared between find_abundances_and_rates_impl()
  * and DoCooling()'s per-cell invariant cache (preserving exact band order and factor placement). */
 KOKKOS_INLINE_FUNCTION
-void cooling_rt_photoion_band_sums(int target, const struct gas_cell_data *cell,
+void cooling_rt_photoion_band_sums(int target, struct gas_cell_data *cell,
                                    double *rt_H0_out, double *rt_He0_out, double *rt_Hep_out,
                                    double *neb_loc_out)
 {

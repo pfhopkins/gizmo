@@ -1312,7 +1312,6 @@ void thermal_fb_calc(void);
 #ifdef COOL_METAL_LINES_BY_SPECIES
 /*double GetMetalLambda(double, double);*/
 #ifndef CHIMES
-GIZMO_GPU_FUNCTION double GetCoolingRateWSpecies(double nHcgs, double logT, double *Z);
 GIZMO_GPU_FUNCTION double GetLambdaSpecies(long k_index, long index_x0y0, long index_x0y1, long index_x1y0, long index_x1y1, double dx, double dy, double dz, double mdz);
 void LoadMultiSpeciesTables(void);
 void ReadMultiSpeciesTables(int iT);

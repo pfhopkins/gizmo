@@ -2678,63 +2678,74 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
 
         /* Stage ActiveData for [c0, c0+n) into chunk-local [0,n) asynchronously on
          * the default in-order stream; the pair kernel runs immediately after on the
-         * same stream and owns the fence + device error check. */
-        Kokkos::parallel_for("nlr_stage_active", n, KOKKOS_LAMBDA(int kk) {
-            const int aa = c0 + kk;
-            d_actives[kk] = Spec::load_active(ctx, aa, d_active_idx[aa],
-                                              radii_uvm[aa], cs);
-        });
-
-        /* pair-kernel over [c0, c0+n) — generic over Spec.
-         *
-         * Two assignments of the same physics. The flat form gives one work item
-         * per active particle, which then walks its whole CSR row in sequence.
-         * The team form gives one team per active particle whose lanes stride
-         * the row together and combine through Spec::merge_accum. Which one runs
-         * is decided by nlr_mode_a_team_width from structural properties only;
-         * width 1 selects the flat form, and does so through if constexpr, so a
-         * width-1 Spec compiles to exactly the kernel it compiled to before
-         * teams existed rather than to a one-lane imitation of a team. */
-        {
-            const double t_pair_kernel_start = my_second();
-            const struct GxMotionTargetSet motion_targets = gx_motion_target_view();
-
-            auto flat_kernel = KOKKOS_LAMBDA(int kk) {
-                /* Named here, unconditionally, so that the capture happens outside the
-                 * `if constexpr` below: a device lambda may not first-capture a variable
-                 * inside one, and a Spec that does not write neighbour motion would
-                 * otherwise reach the capture only through the discarded branch. */
-                const struct GxMotionTargetSet &targets = motion_targets;
+         * same stream and owns the fence + device error check. Catch Kokkos launch/fence
+         * exceptions so cleanup and caller-side collective ghost hooks always execute. */
+        int launch_exc = 0;
+        try {
+            Kokkos::parallel_for("nlr_stage_active", n, KOKKOS_LAMBDA(int kk) {
                 const int aa = c0 + kk;
-                Spec::zero_accum(d_accums[kk]);
-                const ActiveData& a = d_actives[kk];
-                ScatterData s{};                     /* NoScatter for ActiveReduceOnly */
-                int64_t start = offsets[aa], end = offsets[aa + 1];
-                for(int64_t nn = start; nn < end; nn++) {
-                    int j = neighbors[nn];
-                    if constexpr (nlr_spec_writes_neighbour_motion_v<Spec>) {gx_motion_target_mark(targets, j);}
-                    IdentitySidecar id{};            /* NoIdentity */
-                    NeighborData nb = Spec::load_neighbor(ctx, j, id, a);
-                    Spec::pair_kernel(a, nb, d_accums[kk], s, cs);
-                }
-            };
+                d_actives[kk] = Spec::load_active(ctx, aa, d_active_idx[aa],
+                                                  radii_uvm[aa], cs);
+            });
 
-            if constexpr (nlr_mode_a_pair_policy<Spec>() == ModeAPairAssignment::TeamRowReduce) {
-                if(team_width > 1) {
-                    TeamKernel fn{ctx, d_actives, d_accums, offsets, neighbors, nullptr, nullptr, c0, cs, motion_targets};
-                    nlr_mode_a_team_launch(Spec::loop_name, n, team_width, fn);
+            /* pair-kernel over [c0, c0+n) — generic over Spec.
+             *
+             * Two assignments of the same physics. The flat form gives one work item
+             * per active particle, which then walks its whole CSR row in sequence.
+             * The team form gives one team per active particle whose lanes stride
+             * the row together and combine through Spec::merge_accum. Which one runs
+             * is decided by nlr_mode_a_team_width from structural properties only;
+             * width 1 selects the flat form, and does so through if constexpr, so a
+             * width-1 Spec compiles to exactly the kernel it compiled to before
+             * teams existed rather than to a one-lane imitation of a team. */
+            {
+                const double t_pair_kernel_start = my_second();
+                const struct GxMotionTargetSet motion_targets = gx_motion_target_view();
+
+                auto flat_kernel = KOKKOS_LAMBDA(int kk) {
+                    /* Named here, unconditionally, so that the capture happens outside the
+                     * `if constexpr` below: a device lambda may not first-capture a variable
+                     * inside one, and a Spec that does not write neighbour motion would
+                     * otherwise reach the capture only through the discarded branch. */
+                    const struct GxMotionTargetSet &targets = motion_targets;
+                    const int aa = c0 + kk;
+                    Spec::zero_accum(d_accums[kk]);
+                    const ActiveData& a = d_actives[kk];
+                    ScatterData s{};                     /* NoScatter for ActiveReduceOnly */
+                    int64_t start = offsets[aa], end = offsets[aa + 1];
+                    for(int64_t nn = start; nn < end; nn++) {
+                        int j = neighbors[nn];
+                        if constexpr (nlr_spec_writes_neighbour_motion_v<Spec>) {gx_motion_target_mark(targets, j);}
+                        IdentitySidecar id{};            /* NoIdentity */
+                        NeighborData nb = Spec::load_neighbor(ctx, j, id, a);
+                        Spec::pair_kernel(a, nb, d_accums[kk], s, cs);
+                    }
+                };
+
+                if constexpr (nlr_mode_a_pair_policy<Spec>() == ModeAPairAssignment::TeamRowReduce) {
+                    if(team_width > 1) {
+                        TeamKernel fn{ctx, d_actives, d_accums, offsets, neighbors, nullptr, nullptr, c0, cs, motion_targets};
+                        nlr_mode_a_team_launch(Spec::loop_name, n, team_width, fn);
+                    } else {
+                        gizmo_gpu_kernel_launch(Spec::loop_name, n, flat_kernel);
+                    }
                 } else {
                     gizmo_gpu_kernel_launch(Spec::loop_name, n, flat_kernel);
                 }
-            } else {
-                gizmo_gpu_kernel_launch(Spec::loop_name, n, flat_kernel);
+                cpu_charge_child(CPU_PAIR_KERNEL, timediff(t_pair_kernel_start, my_second()));
             }
-            cpu_charge_child(CPU_PAIR_KERNEL, timediff(t_pair_kernel_start, my_second()));
+        } catch(const std::exception &) {
+            launch_exc = 1;
+            try { Kokkos::fence("run_mode_a_launch_err"); }
+            catch(const std::exception &e) {
+                char fmsg[256];
+                snprintf(fmsg, sizeof(fmsg), "run_mode_a: launch recovery fence failed: %s", e.what());
+                gizmo_fatal_hard_exit_reviewed(7711, fmsg, __FILE__, __LINE__, __FUNCTION__);
+            }
+            gizmo_request_controlled_stop(7711, "run_mode_a: device staging or pair kernel launch failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
         }
-        /* Launches fenced internally by gizmo_gpu_kernel_launch / nlr_mode_a_team_launch.
-         * If the pair kernel reported a device error (controlled stop requested), skip
-         * downloading or applying partial accumulators and drain via the caller's phase poll. */
-        if(gizmo_controlled_stop_local_reason() != NULL) {
+        if(launch_exc || gizmo_controlled_stop_local_reason() != NULL) {
             break;
         }
         /* On discrete GPUs, DMA d_accums -> pinned host staging once per chunk before
@@ -2819,11 +2830,25 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
         } else {
             if(accum_in_device_hbm) {
                 const size_t copy_bytes = (size_t)n * sizeof(AccumData);
-                Kokkos::View<char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v((char *)h_accums, copy_bytes);
-                Kokkos::View<const char *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v((const char *)d_accums, copy_bytes);
                 Kokkos::DefaultExecutionSpace exec;
-                Kokkos::deep_copy(exec, h_v, d_v);
-                exec.fence("modea_accum_dl");
+                int pin_err = 0;
+                try {
+                    Kokkos::View<char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v((char *)h_accums, copy_bytes);
+                    Kokkos::View<const char *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v((const char *)d_accums, copy_bytes);
+                    Kokkos::deep_copy(exec, h_v, d_v);
+                    exec.fence("modea_accum_dl");
+                } catch(const std::exception &) {
+                    pin_err = 1;
+                    try { exec.fence("modea_accum_dl_err"); }
+                    catch(const std::exception &e) {
+                        char fmsg[256];
+                        snprintf(fmsg, sizeof(fmsg), "run_mode_a: pinned D2H recovery fence failed: %s", e.what());
+                        gizmo_fatal_hard_exit_reviewed(7711, fmsg, __FILE__, __LINE__, __FUNCTION__);
+                    }
+                    gizmo_request_controlled_stop(7711, "run_mode_a: pinned D2H transfer failed",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                }
+                if(pin_err) {break;}
             }
 
             /* (4) host writeback for [c0, c0+n) before the next chunk reuses arrays. */

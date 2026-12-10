@@ -7,9 +7,9 @@
  * Lifecycle notes:
  *   - TopNodes[] and DomainNodeIndex[] are populated on host as part of
  *     domain decomposition (TopNodes) and force_treebuild (DomainNodeIndex
- *     via force_create_empty_nodes).  We mirror them into SharedSpace
- *     after both are valid -- typically just before the GPU build kernel
- *     fires.
+ *     via force_create_empty_nodes).  We mirror them into device-only HBM
+ *     (on discrete GPUs; SharedSpace on coherent APU/host backends) after
+ *     both are valid -- typically just before the GPU build kernel fires.
  *   - Mirrors are sized to MaxTopNodes + 1 / NTopleaves so the realloc
  *     path is rare.  Free + re-alloc when host arrays grow beyond the
  *     mirror capacity.
@@ -75,8 +75,8 @@ static int peano_upload_buf(Kokkos::DefaultExecutionSpace &exec, void *dst, cons
             }
             Kokkos::View<char *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v((char *)dst, bytes);
             Kokkos::View<const char *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v((const char *)src, bytes);
-            Kokkos::deep_copy(exec, d_v, h_v);
             *need_fence = 1;
+            Kokkos::deep_copy(exec, d_v, h_v);
             return 0;
         } catch(const std::exception &) {
             if(*need_fence) {
@@ -109,7 +109,16 @@ extern "C" int gpu_peano_walk_acquire(void)
     if((grow_tn && g_topnodes_dev && g_topnodes_hbm)
        || (grow_di && g_domain_idx_dev && g_domain_idx_hbm)
        || (grow_dt && g_domain_task_dev && g_domain_task_hbm)) {
-        Kokkos::fence("gpu_peano_walk_grow");
+        try { Kokkos::fence("gpu_peano_walk_grow"); }
+        catch(const std::exception &) {
+            try { Kokkos::fence("gpu_peano_walk_grow_rec"); }
+            catch(const std::exception &e) {
+                char fmsg[256];
+                snprintf(fmsg, sizeof(fmsg), "gpu_peano_walk_acquire: grow fence recovery failed: %s", e.what());
+                gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+            }
+            return 1;
+        }
     }
 
     if(grow_tn) {

@@ -1013,7 +1013,7 @@ int force_treebuild_single(int npart, struct unbind_data *mp)
         if(gpu_peano_walk_acquire() != 0)
         {
             printf("force_treebuild_single: rank %d could not acquire the peano-walk mirrors. That is an allocation\n"
-                   "failure, not a shortage of tree nodes, so the build is not retried with a larger node arena.\n", ThisTask);
+                   "or upload failure, not a shortage of tree nodes, so the build is not retried with a larger node arena.\n", ThisTask);
             fflush(stdout);
             return FORCE_TREEBUILD_HARD_FAILURE;
         }

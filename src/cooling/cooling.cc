@@ -365,7 +365,6 @@ KOKKOS_FUNCTION double evaluate_Compton_heating_cooling_rate(int target, double 
 KOKKOS_FUNCTION double get_background_radiation_temperature_for_emission_corrections(int target, struct gas_cell_data *cell);
 KOKKOS_FUNCTION void update_explicit_molecular_fraction(int i, double dtime_cgs, struct particle_data *pp, struct gas_cell_data *cell);
 KOKKOS_FUNCTION double molecfrac_rootfind_function(double fH2, double x00, double x01, double x_b_0, double x_c, double y_a, double G_LW_dt_unshielded);
-KOKKOS_FUNCTION double GetCoolingRateWSpecies(double nHcgs, double logT, double *Z, int target);
 KOKKOS_FUNCTION double GetLambdaSpecies(long kspecies, long NCOOLTAB_LOCAL, long ki, long kip, long kj, double dki, double dkj, double tmin, double tdiff);
 double chimes_convert_u_to_temp(double u, double rho, int target, struct particle_data *pp, struct gas_cell_data *cell);
 
@@ -3605,19 +3604,11 @@ static double GetCoolingRateWSpeciesImpl(double nHcgs, double logT, int target, 
     return Lambda;
 }
 
-KOKKOS_FUNCTION
-double GetCoolingRateWSpecies(double nHcgs, double logT, double *Z, int target)
-{
-    return GetCoolingRateWSpeciesImpl(nHcgs, logT, target, [Z](int idx) {return Z[idx];});
-}
-
-#ifndef CHIMES
 static KOKKOS_FUNCTION
 double GetCoolingRateWSpeciesCell(double nHcgs, double logT, int target, const struct particle_data *pp, const struct gas_cell_data *cell)
 {
     return GetCoolingRateWSpeciesImpl(nHcgs, logT, target, [target, pp, cell](int idx) {return cooling_gas_phase_Z(idx, target, pp, cell);});
 }
-#endif
 
 
 KOKKOS_FUNCTION

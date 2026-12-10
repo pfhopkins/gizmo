@@ -2450,7 +2450,6 @@ struct GhostStridePlan {
     /* Lazily flattened per-class slot arrays & per-peer offsets so pack/unpack run as
      * ONE flat OpenMP parallel loop across all peers instead of serial <256 per-peer loops. */
     int flat_built[16] = {0};
-    size_t flat_bytes_used = 0;
     std::vector<int> send_flat[16];
     std::vector<int> recv_flat[16];
     std::vector<int> send_peer_off[16];
@@ -2501,6 +2500,28 @@ static inline int gx_floor_log2_pos(int k)
 }
 } /* anonymous namespace */
 
+static size_t gx_stride_flat_class_cap_bytes(int c)
+{
+    return (g_stride_plan.send_flat[c].capacity() + g_stride_plan.recv_flat[c].capacity()
+            + g_stride_plan.send_peer_off[c].capacity() + g_stride_plan.recv_peer_off[c].capacity()) * sizeof(int);
+}
+
+static size_t gx_stride_flat_total_cap_bytes(void)
+{
+    size_t tot = 0;
+    for(int c = 0; c < 16; c++) {tot += gx_stride_flat_class_cap_bytes(c);}
+    return tot;
+}
+
+static void gx_stride_flat_release_class(int c)
+{
+    g_stride_plan.flat_built[c] = 0;
+    std::vector<int>().swap(g_stride_plan.send_flat[c]);
+    std::vector<int>().swap(g_stride_plan.recv_flat[c]);
+    std::vector<int>().swap(g_stride_plan.send_peer_off[c]);
+    std::vector<int>().swap(g_stride_plan.recv_peer_off[c]);
+}
+
 void ghost_refresh_stride_plan_clear(void)
 {
     g_stride_plan.valid = 0;
@@ -2511,23 +2532,16 @@ void ghost_refresh_stride_plan_clear(void)
     g_stride_plan.peers.clear();
     g_stride_plan.send_slots.clear();
     g_stride_plan.recv_slots.clear();
-    g_stride_plan.flat_bytes_used = 0;
-    size_t flat_cap_bytes = 0;
+    const size_t flat_cap_bytes = gx_stride_flat_total_cap_bytes();
     for(int c = 0; c < 16; c++) {
-        g_stride_plan.flat_built[c] = 0;
-        flat_cap_bytes += (g_stride_plan.send_flat[c].capacity() + g_stride_plan.recv_flat[c].capacity()
-                           + g_stride_plan.send_peer_off[c].capacity() + g_stride_plan.recv_peer_off[c].capacity()) * sizeof(int);
-        g_stride_plan.send_flat[c].clear();
-        g_stride_plan.recv_flat[c].clear();
-        g_stride_plan.send_peer_off[c].clear();
-        g_stride_plan.recv_peer_off[c].clear();
-    }
-    if(flat_cap_bytes > GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES) {
-        for(int c = 0; c < 16; c++) {
-            std::vector<int>().swap(g_stride_plan.send_flat[c]);
-            std::vector<int>().swap(g_stride_plan.recv_flat[c]);
-            std::vector<int>().swap(g_stride_plan.send_peer_off[c]);
-            std::vector<int>().swap(g_stride_plan.recv_peer_off[c]);
+        if(flat_cap_bytes > GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES) {
+            gx_stride_flat_release_class(c);
+        } else {
+            g_stride_plan.flat_built[c] = 0;
+            g_stride_plan.send_flat[c].clear();
+            g_stride_plan.recv_flat[c].clear();
+            g_stride_plan.send_peer_off[c].clear();
+            g_stride_plan.recv_peer_off[c].clear();
         }
     }
     /* Trim buffers exceeding the retention cap; keep <=64 MiB pinned/host buffers for reuse. */
@@ -2740,8 +2754,9 @@ int ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int ma
     MPI_Request *reqs = g_stride_plan.reqs.data();
     int n_req = 0;
 
-    /* Lazily flatten slot indices for class c_idx once per plan (bounded by GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES
-     * across all classes) so pack & unpack execute as ONE flat OpenMP loop across all peers. */
+    /* Lazily flatten slot indices for class c_idx once per plan (charging actual retained
+     * capacity across all 16 classes against GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES, reclaiming any
+     * partial or excess allocation before falling back to the per-peer path). */
     if(!g_stride_plan.flat_built[c_idx]) {
         int ts = 0, tr = 0;
         for(int p = 0; p < n_peers; p++) {
@@ -2749,7 +2764,15 @@ int ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int ma
             tr += g_stride_plan.peers[(size_t)p].recv_end[c_idx];
         }
         const size_t need_flat_bytes = ((size_t)ts + (size_t)tr + 2 * ((size_t)n_peers + 1)) * sizeof(int);
-        if(g_stride_plan.flat_bytes_used + need_flat_bytes <= GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES) {
+        size_t other_cap_bytes = gx_stride_flat_total_cap_bytes() - gx_stride_flat_class_cap_bytes(c_idx);
+        if(other_cap_bytes + need_flat_bytes > GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES) {
+            /* Reclaim unused retained capacity from unbuilt classes before declining. */
+            for(int c = 0; c < 16; c++) {
+                if(c != c_idx && !g_stride_plan.flat_built[c]) {gx_stride_flat_release_class(c);}
+            }
+            other_cap_bytes = gx_stride_flat_total_cap_bytes() - gx_stride_flat_class_cap_bytes(c_idx);
+        }
+        if(other_cap_bytes + need_flat_bytes <= GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES) {
             try {
                 auto &soff = g_stride_plan.send_peer_off[c_idx];
                 auto &roff = g_stride_plan.recv_peer_off[c_idx];
@@ -2766,20 +2789,27 @@ int ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int ma
                 auto &rflat = g_stride_plan.recv_flat[c_idx];
                 sflat.resize((size_t)ts);
                 rflat.resize((size_t)tr);
+                if(gx_stride_flat_total_cap_bytes() > GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES) {
+                    /* Vector growth over-allocated beyond the cap: shrink to exact fit or release. */
+                    soff.shrink_to_fit(); roff.shrink_to_fit(); sflat.shrink_to_fit(); rflat.shrink_to_fit();
+                }
+                if(gx_stride_flat_total_cap_bytes() <= GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(n_peers >= 4 && (ts + tr) >= 2048)
 #endif
-                for(int p = 0; p < n_peers; p++) {
-                    const GhostStridePeer &pe = g_stride_plan.peers[(size_t)p];
-                    const int ns = pe.send_end[c_idx];
-                    if(ns > 0) {memcpy(sflat.data() + soff[(size_t)p], sslots + pe.send_base, (size_t)ns * sizeof(int));}
-                    const int nr = pe.recv_end[c_idx];
-                    if(nr > 0) {memcpy(rflat.data() + roff[(size_t)p], rslots + pe.recv_base, (size_t)nr * sizeof(int));}
+                    for(int p = 0; p < n_peers; p++) {
+                        const GhostStridePeer &pe = g_stride_plan.peers[(size_t)p];
+                        const int ns = pe.send_end[c_idx];
+                        if(ns > 0) {memcpy(sflat.data() + soff[(size_t)p], sslots + pe.send_base, (size_t)ns * sizeof(int));}
+                        const int nr = pe.recv_end[c_idx];
+                        if(nr > 0) {memcpy(rflat.data() + roff[(size_t)p], rslots + pe.recv_base, (size_t)nr * sizeof(int));}
+                    }
+                    g_stride_plan.flat_built[c_idx] = 1;
+                } else {
+                    gx_stride_flat_release_class(c_idx);
                 }
-                g_stride_plan.flat_bytes_used += need_flat_bytes;
-                g_stride_plan.flat_built[c_idx] = 1;
             } catch(const std::bad_alloc &) {
-                g_stride_plan.flat_built[c_idx] = 0;
+                gx_stride_flat_release_class(c_idx);
             }
         }
     }

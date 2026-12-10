@@ -617,7 +617,7 @@ void source_reach_map_build(int usable)
                  * off g_wanted after two consecutive unused mapped trees, leaving g_E_nogain untouched
                  * so the cold probe stays armed if symmetric discoveries resume. */
                 g_unused_mapped_trees++;
-                if(g_unused_mapped_trees >= 2 && !g_off_censored) {
+                if(g_unused_mapped_trees >= 2) {
                     g_wanted = 0;
                     g_unused_mapped_trees = 0;
                     if(ThisTask == 0) {printf("source-reach map: off (2 consecutive trees with zero symmetric discoveries)\n"); fflush(stdout);}
