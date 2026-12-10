@@ -334,6 +334,19 @@ static double *g_lp_val = NULL;   /* oa, soft, disp per particle */
 static int     g_lp_cap = 0;
 static int     g_let_cover_oom = 0;
 
+/* Admit whole-array device->host snapshots (particle_topleaf and suns_backup) only when
+ * global active work can amortize the bulk transfer: initial setup build (Step 0 before first
+ * sync point) or full/large-active-fraction steps. Sparse gravity-walk repairs reached from
+ * gravtree.cc with a handful of active targets keep the existing ancestry lookup and direct
+ * child-slot reads with zero whole-array D2H copies. GlobNumForceUpdate is identical on all ranks. */
+static inline int let_bulk_dev_snapshot_admitted(void)
+{
+    if(All.NumCurrentTiStep == 0 && GlobNumForceUpdate == 0) {return 1;}
+    if(All.TotNumPart <= 0) {return 0;}
+    const long long min_active = (All.TotNumPart / 16 > 1024LL) ? (All.TotNumPart / 16) : 1024LL;
+    return (GlobNumForceUpdate >= min_active) ? 1 : 0;
+}
+
 static void let_payload_targets(struct LETPerRankPayload *out)
 {
     g_let_cover_oom = 0;
@@ -369,11 +382,13 @@ static void let_payload_targets(struct LETPerRankPayload *out)
 #endif
 
     /* Fast path: read the topology build's particle->topleaf table directly on CPU Kokkos
-     * builds (zero copy) or via one bulk D2H DMA on GPU builds, verifying Father[] ancestry
-     * against DomainNodeIndex[pre_tl]. */
+     * builds (zero copy) or via one bulk D2H DMA on GPU builds when active work amortizes
+     * the transfer, verifying Father[] ancestry against DomainNodeIndex[pre_tl]. */
     int *tl_lookup = NULL;
     const int *fast_pt_src = (n > 0) ? gpu_topology_build_particle_topleaf_host_ptr(n) : NULL;
-    if(!fast_pt_src && n > 0 && gpu_topology_build_copy_particle_topleaf(g_lp_tl, n)) {
+    if(!fast_pt_src && n > 0 && let_bulk_dev_snapshot_admitted()
+       && gpu_topology_build_copy_particle_topleaf(g_lp_tl, n))
+    {
         fast_pt_src = g_lp_tl;
     }
     const int have_fast_pt = (fast_pt_src != NULL) ? 1 : 0;
@@ -4367,7 +4382,8 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
 
         long long suns_want_local = 0;
 #if TREE_LEAF_BUCKET_SIZE > 1
-        if(gpu_gravity_tree_suns_is_device_resident()
+        if(let_bulk_dev_snapshot_admitted()
+           && gpu_gravity_tree_suns_is_device_resident()
            && gpu_topology_build_had_multi_particle_leaves()
            && Numnodestree > 0
            && (size_t) Numnodestree <= ((128ULL << 20) / (8 * sizeof(int)))
@@ -4584,6 +4600,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     if(any_rank_wants_suns)
     {
         const bool want_suns_host = (!g_let_pack_oom && n_workers > 0
+                                     && let_bulk_dev_snapshot_admitted()
                                      && gpu_gravity_tree_suns_is_device_resident()
                                      && gpu_topology_build_had_multi_particle_leaves()
                                      && n_cover_dest >= 2 && (int) own_topleaves.size() >= 16

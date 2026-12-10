@@ -1921,6 +1921,14 @@ static inline int sidx_prepare_motion_record(SidxRaiseRecord &r, int j,
     return 0;
 }
 
+static inline int sidx_motion_index_valid(int j, int source_base, int source_end, int type_bitmask)
+{
+    if(j < source_base || j >= source_end) {return 0;}
+    const int type = (int) P[j].Type;
+    if(type < 0 || type >= TILE_NUM_PTYPES || !((1 << type) & type_bitmask)) {return 1;} /* retirement record */
+    return sfc_pool_member(&P[j], type_bitmask) ? 1 : 0;
+}
+
 /* The kept gas index follows the velocities of its members: particles idx_host[0..n) (host indices)
  * just had their velocity changed.  Called after the kick of the active set, and by every other writer
  * of a particle's velocity through gizmo_motion_bound_raise.  Motion bounds are captured immediately on
@@ -1933,16 +1941,63 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
     if(!seg->valid || seg->rebuild_needed || seg->owned_epoch_when_built != g_sidx_owned_epoch || n <= 0 || !idx_host) {return;}
     const int source_base = seg->source_base, source_end = seg->source_base + seg->source_count;
     const int type_bitmask = idx->cache_tbm;
+
+    /* Count actual kept-index members (including retirement records) before sizing bulk upload
+     * or BVH-sweep cost so large star/DM-only kick batches do zero GPU staging and zero sweeps. */
+    int n_valid = 0;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) reduction(+:n_valid) if(n >= 4096)
+#endif
+    for(int k = 0; k < n; k++) {
+        n_valid += sidx_motion_index_valid(idx_host[k], source_base, source_end, type_bitmask);
+    }
+    if(n_valid <= 0) {return;}
+
+    std::vector<int> valid_idx;
+    const int *src_idx = idx_host;
+    int n_eff = n;
+    if(n_valid < n) {
+        try {
+            valid_idx.reserve((size_t) n_valid);
+            for(int k = 0; k < n; k++) {
+                const int j = idx_host[k];
+                if(sidx_motion_index_valid(j, source_base, source_end, type_bitmask)) {
+                    valid_idx.push_back(j);
+                }
+            }
+        } catch(const std::bad_alloc &) {
+            std::vector<int>().swap(valid_idx);
+            int fault = 0;
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static) reduction(|:fault) if(n >= 1024)
+#endif
+            for(int k = 0; k < n; k++) {
+                SidxRaiseRecord r_chk;
+                fault |= sidx_prepare_motion_record(r_chk, idx_host[k], source_base, source_end, type_bitmask);
+            }
+            seg->rebuild_needed = 1;
+            sidx_clear_pending_motion();
+            if(fault) {
+                gizmo_request_controlled_stop(7740, "a particle kept in the neighbour index has a velocity that is not finite, "
+                                              "so no search can bound where it is", __FILE__, __LINE__, __FUNCTION__);
+            }
+            return;
+        }
+        src_idx = valid_idx.data();
+        n_eff = (int) valid_idx.size();
+        if(n_eff <= 0) {return;}
+    }
+
     if(!g_step_sidx_pending_motion) {
         g_step_sidx_pending_motion = new (std::nothrow) std::vector<SidxRaiseRecord>();
         if(!g_step_sidx_pending_motion) {seg->rebuild_needed = 1; return;}
     }
-    const int chunk_max = (n < SIDX_RAISE_CHUNK) ? n : SIDX_RAISE_CHUNK;
-    const size_t total_expected = g_step_sidx_pending_motion->size() + (size_t) n;
+    const int chunk_max = (n_eff < SIDX_RAISE_CHUNK) ? n_eff : SIDX_RAISE_CHUNK;
+    const size_t total_expected = g_step_sidx_pending_motion->size() + (size_t) n_eff;
     /* Bulk fast path (total_expected >= SIDX_PENDING_MOTION_CAP): flush any queued pending
      * records first (which may grow g_sidx_raise_ws), then size g_sidx_raise_ws (~20 MiB max
-     * device + ~20 MiB pinned host) and stream the incoming batch in bounded chunks. Use the
-     * touched-tiles vs BVH-size cost model to choose between per-chunk ancestor walks and a
+     * device + ~20 MiB pinned host) and stream the compacted valid batch in bounded chunks. Use
+     * the touched-tiles vs BVH-size cost model to choose between per-chunk ancestor walks and a
      * deferred full-BVH sweep so a small spill over the pending cap never sweeps the whole BVH. */
     if(total_expected >= SIDX_PENDING_MOTION_CAP) {
         GIZMO_GPU_ENSURE_ALL_FRESH();
@@ -1972,11 +2027,11 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
         if(!sidx_raise_ws_ensure(chunk_max)) {
             int fault = 0;
 #ifdef _OPENMP
-            #pragma omp parallel for schedule(static) reduction(|:fault) if(n >= 1024)
+            #pragma omp parallel for schedule(static) reduction(|:fault) if(n_eff >= 1024)
 #endif
-            for(int k = 0; k < n; k++) {
+            for(int k = 0; k < n_eff; k++) {
                 SidxRaiseRecord r_chk;
-                fault |= sidx_prepare_motion_record(r_chk, idx_host[k], source_base, source_end, type_bitmask);
+                fault |= sidx_prepare_motion_record(r_chk, src_idx[k], source_base, source_end, type_bitmask);
             }
             seg->rebuild_needed = 1;
             sidx_clear_pending_motion();
@@ -1989,15 +2044,15 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
         SidxRaiseRecord *h_rec = g_sidx_raise_ws.h_rec;
         const int h_pinned = g_sidx_raise_ws.h_pinned;
         int any_applied = 0;
-        for(int base = 0; base < n; base += chunk_max) {
-            const int nc = (n - base < chunk_max) ? (n - base) : chunk_max;
+        for(int base = 0; base < n_eff; base += chunk_max) {
+            const int nc = (n_eff - base < chunk_max) ? (n_eff - base) : chunk_max;
             int fault = 0;
             if(any_applied && use_bvh_sweep && checked_bulk_fence("sidx_raise_bulk_reuse", chunk_max) != 0) {return;}
 #ifdef _OPENMP
             #pragma omp parallel for schedule(static) reduction(|:fault) if(nc >= 1024)
 #endif
             for(int k = 0; k < nc; k++) {
-                fault |= sidx_prepare_motion_record(h_rec[k], idx_host[base + k], source_base, source_end, type_bitmask);
+                fault |= sidx_prepare_motion_record(h_rec[k], src_idx[base + k], source_base, source_end, type_bitmask);
             }
             if(fault) {
                 seg->rebuild_needed = 1;
@@ -2009,8 +2064,8 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
             if(sidx_apply_records(seg, h_rec, nc, /*defer_bvh_sweep=*/use_bvh_sweep, h_pinned) != 0) {return;}
             any_applied = 1;
         }
-        if(any_applied && use_bvh_sweep && checked_bulk_fence("sidx_raise_bulk_done", n) != 0) {return;}
-        if(use_bvh_sweep && sidx_widen_all_levels(seg) != 0) {seg->rebuild_needed = 1;}
+        if(any_applied && use_bvh_sweep && checked_bulk_fence("sidx_raise_bulk_done", n_eff) != 0) {return;}
+        if(any_applied && use_bvh_sweep && sidx_widen_all_levels(seg) != 0) {seg->rebuild_needed = 1;}
         return;
     }
 
@@ -2018,10 +2073,10 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
     try {tmp.resize((size_t) chunk_max);} catch(const std::bad_alloc &) {seg->rebuild_needed = 1; sidx_clear_pending_motion(); return;}
     int fault = 0;
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(static) reduction(|:fault) if(n >= 1024)
+    #pragma omp parallel for schedule(static) reduction(|:fault) if(n_eff >= 1024)
 #endif
-    for(int k = 0; k < n; k++) {
-        fault |= sidx_prepare_motion_record(tmp[(size_t) k], idx_host[k], source_base, source_end, type_bitmask);
+    for(int k = 0; k < n_eff; k++) {
+        fault |= sidx_prepare_motion_record(tmp[(size_t) k], src_idx[k], source_base, source_end, type_bitmask);
     }
     if(fault) {
         seg->rebuild_needed = 1;
@@ -2031,7 +2086,7 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
         return;
     }
     try {
-        for(int k = 0; k < n; k++) {
+        for(int k = 0; k < n_eff; k++) {
             if(tmp[(size_t) k].j >= 0) {g_step_sidx_pending_motion->push_back(tmp[(size_t) k]);}
         }
     } catch(const std::bad_alloc &) {

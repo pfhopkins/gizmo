@@ -18,7 +18,6 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
-#include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #endif
@@ -352,6 +351,149 @@ static void hier_shm_init_once(int ntask, int my_rank)
  * the ancestor chain, or v1 memory.limit_in_bytes/memory.usage_in_bytes along the
  * ancestor chain). Returns 1 only when the job's effective memory limit is read and
  * confirmed to have at least req_bytes + margin_bytes free; returns 0 otherwise. */
+static int hier_shm_path_has_dotdot(const char *path)
+{
+    if(!path || path[0] != '/') {return 1;}
+    const char *p = path;
+    while(*p)
+    {
+        while(*p == '/') {p++;}
+        if(!*p) {break;}
+        const char *seg = p;
+        while(*p && *p != '/') {p++;}
+        if((p - seg) == 2 && seg[0] == '.' && seg[1] == '.') {return 1;}
+    }
+    return 0;
+}
+
+static int hier_shm_dir_contains_self_pid(const char *cg_dir)
+{
+    char p_procs[1024];
+    const int n = snprintf(p_procs, sizeof(p_procs), "%s/cgroup.procs", cg_dir);
+    if(n <= 0 || (size_t) n >= sizeof(p_procs)) {return 0;}
+    FILE *fp = fopen(p_procs, "r");
+    if(!fp) {return 0;}
+    const long self_pid = (long) getpid();
+    long pid = -1;
+    int found = 0;
+    while(fscanf(fp, "%ld", &pid) == 1)
+    {
+        if(pid == self_pid) {found = 1; break;}
+    }
+    fclose(fp);
+    return found;
+}
+
+static int hier_shm_resolve_cgroup_mount(int want_v2, const char *cg_path,
+                                         char *mp_out, size_t mp_sz,
+                                         char *rel_out, size_t rel_sz,
+                                         int *root_full_out)
+{
+    if(hier_shm_path_has_dotdot(cg_path) || strchr(cg_path, '\\')) {return 0;}
+    FILE *fm = fopen("/proc/self/mountinfo", "r");
+    if(!fm) {return 0;}
+    char line[2048];
+    int found = 0;
+    while(fgets(line, sizeof(line), fm))
+    {
+        const size_t len = strlen(line);
+        if(len == sizeof(line) - 1 && line[len - 1] != '\n')
+        {
+            /* Skip overly long mountinfo lines safely without misparsing fragments. */
+            int ch;
+            while((ch = fgetc(fm)) != EOF && ch != '\n') {}
+            continue;
+        }
+        char *sep = strstr(line, " - ");
+        if(!sep) {continue;}
+        char mroot[512] = {0}, mpoint[512] = {0};
+        if(sscanf(line, "%*s %*s %*s %511s %511s", mroot, mpoint) != 2) {continue;}
+        char fstype[64] = {0}, sopts[512] = {0};
+        if(sscanf(sep + 3, "%63s %*s %511s", fstype, sopts) != 2) {continue;}
+
+        if(want_v2)
+        {
+            if(strcmp(fstype, "cgroup2") != 0) {continue;}
+        }
+        else
+        {
+            if(strcmp(fstype, "cgroup") != 0) {continue;}
+            const char *tok = strstr(sopts, "memory");
+            if(!tok || (tok != sopts && tok[-1] != ',') || (tok[6] != '\0' && tok[6] != ',')) {continue;}
+        }
+
+        if(hier_shm_path_has_dotdot(mroot) || hier_shm_path_has_dotdot(mpoint)
+           || strchr(mroot, '\\') || strchr(mpoint, '\\'))
+        {
+            continue;
+        }
+
+        const char *rel = NULL;
+        int root_full = 0;
+        if(strcmp(mroot, "/") == 0)
+        {
+            rel = cg_path;
+            root_full = 1;
+        }
+        else if(!want_v2)
+        {
+            /* For cgroup v1 sub-mounts, accept only if mount_root is a true prefix of cg_path;
+             * hierarchical_memory_limit in memory.stat then provides ancestor limits above mount_root. */
+            const size_t mr_len = strlen(mroot);
+            if(strncmp(cg_path, mroot, mr_len) == 0 && (cg_path[mr_len] == '\0' || cg_path[mr_len] == '/'))
+            {
+                rel = (cg_path[mr_len] == '\0') ? "/" : (cg_path + mr_len);
+                root_full = 0;
+            }
+        }
+        if(!rel) {continue;}
+
+        size_t mp_len = strlen(mpoint);
+        while(mp_len > 1 && mpoint[mp_len - 1] == '/') {mpoint[--mp_len] = '\0';}
+        const int is_root = (rel[0] == '/' && rel[1] == '\0');
+        char leaf_dir[1024];
+        const int ln = is_root
+            ? snprintf(leaf_dir, sizeof(leaf_dir), "%s", mpoint)
+            : snprintf(leaf_dir, sizeof(leaf_dir), "%s%s", (strcmp(mpoint, "/") == 0) ? "" : mpoint, rel);
+        if(ln <= 0 || (size_t) ln >= sizeof(leaf_dir)) {continue;}
+
+        /* Verify our own PID actually resides in this mounted cgroup directory. This rejects
+         * inherited host-hierarchy mounts when /proc/self/cgroup reports a namespace-relative path. */
+        if(!hier_shm_dir_contains_self_pid(leaf_dir)) {continue;}
+
+        if(strlen(mpoint) < mp_sz && strlen(rel) < rel_sz)
+        {
+            snprintf(mp_out, mp_sz, "%s", mpoint);
+            snprintf(rel_out, rel_sz, "%s", rel);
+            *root_full_out = root_full;
+            found = 1;
+            break;
+        }
+    }
+    fclose(fm);
+    return found;
+}
+
+static int hier_shm_read_v1_hier_limit(const char *stat_path, unsigned long long *hier_lim_out)
+{
+    FILE *fs = fopen(stat_path, "r");
+    if(!fs) {return 0;}
+    char key[128];
+    unsigned long long val = 0;
+    int ok = 0;
+    while(fscanf(fs, "%127s %llu", key, &val) == 2)
+    {
+        if(strcmp(key, "hierarchical_memory_limit") == 0)
+        {
+            *hier_lim_out = val;
+            ok = 1;
+            break;
+        }
+    }
+    fclose(fs);
+    return ok;
+}
+
 static int hier_shm_check_cgroup_headroom(uint64_t req_bytes, uint64_t margin_bytes)
 {
     FILE *fp = fopen("/proc/self/cgroup", "r");
@@ -394,22 +536,26 @@ static int hier_shm_check_cgroup_headroom(uint64_t req_bytes, uint64_t margin_by
      * way as hbt_subfind.cc: take v2 only when no v1 memory controller is present. */
     if(have_v2 && !have_v1)
     {
-        char cur_rel[512];
-        snprintf(cur_rel, sizeof(cur_rel), "%s", v2_path);
+        char mpoint[512] = {0}, cur_rel[512] = {0};
+        int root_full = 0;
+        if(!hier_shm_resolve_cgroup_mount(/*want_v2=*/1, v2_path, mpoint, sizeof(mpoint),
+                                          cur_rel, sizeof(cur_rel), &root_full) || !root_full)
+        {
+            return 0;
+        }
+        const char *mp_pfx = (strcmp(mpoint, "/") == 0) ? "" : mpoint;
         int verified_any = 0;
         for(;;)
         {
-            char p_max[640], p_cur[640];
-            if(cur_rel[0] == '\0' || (cur_rel[0] == '/' && cur_rel[1] == '\0'))
-            {
-                snprintf(p_max, sizeof(p_max), "/sys/fs/cgroup/memory.max");
-                snprintf(p_cur, sizeof(p_cur), "/sys/fs/cgroup/memory.current");
-            }
-            else
-            {
-                snprintf(p_max, sizeof(p_max), "/sys/fs/cgroup%s/memory.max", cur_rel);
-                snprintf(p_cur, sizeof(p_cur), "/sys/fs/cgroup%s/memory.current", cur_rel);
-            }
+            char p_max[1024], p_cur[1024];
+            const int is_root = (cur_rel[0] == '\0' || (cur_rel[0] == '/' && cur_rel[1] == '\0'));
+            const int n1 = is_root
+                ? snprintf(p_max, sizeof(p_max), "%s/memory.max", mp_pfx)
+                : snprintf(p_max, sizeof(p_max), "%s%s/memory.max", mp_pfx, cur_rel);
+            const int n2 = is_root
+                ? snprintf(p_cur, sizeof(p_cur), "%s/memory.current", mp_pfx)
+                : snprintf(p_cur, sizeof(p_cur), "%s%s/memory.current", mp_pfx, cur_rel);
+            if(n1 <= 0 || (size_t) n1 >= sizeof(p_max) || n2 <= 0 || (size_t) n2 >= sizeof(p_cur)) {return 0;}
             FILE *fm = fopen(p_max, "r");
             if(fm)
             {
@@ -437,11 +583,11 @@ static int hier_shm_check_cgroup_headroom(uint64_t req_bytes, uint64_t margin_by
                     return 0;
                 }
             }
-            else if(cur_rel[0] != '\0' && !(cur_rel[0] == '/' && cur_rel[1] == '\0'))
+            else if(!is_root)
             {
                 return 0; /* non-root cgroup v2 memory.max unreadable: cannot verify job limit */
             }
-            if(cur_rel[0] == '\0' || (cur_rel[0] == '/' && cur_rel[1] == '\0')) {break;}
+            if(is_root) {break;}
             char *slash = strrchr(cur_rel, '/');
             if(!slash || slash == cur_rel) {cur_rel[0] = '/'; cur_rel[1] = '\0';}
             else {*slash = '\0';}
@@ -450,17 +596,29 @@ static int hier_shm_check_cgroup_headroom(uint64_t req_bytes, uint64_t margin_by
     }
     if(have_v1)
     {
-        /* Walk the cgroup v1 memory hierarchy up to root so tighter job-level ancestors are checked. */
-        char cur_rel[512];
-        snprintf(cur_rel, sizeof(cur_rel), "%s", v1_path);
+        char mpoint[512] = {0}, cur_rel[512] = {0};
+        int root_full = 0;
+        if(!hier_shm_resolve_cgroup_mount(/*want_v2=*/0, v1_path, mpoint, sizeof(mpoint),
+                                          cur_rel, sizeof(cur_rel), &root_full))
+        {
+            return 0;
+        }
+        const char *mp_pfx = (strcmp(mpoint, "/") == 0) ? "" : mpoint;
         int verified_any = 0;
         for(;;)
         {
-            char p_lim[640], p_use[640];
+            char p_lim[1024], p_use[1024], p_stat[1024];
             const int is_root = (cur_rel[0] == '\0' || (cur_rel[0] == '/' && cur_rel[1] == '\0'));
             const char *sub = is_root ? "" : cur_rel;
-            snprintf(p_lim, sizeof(p_lim), "/sys/fs/cgroup/memory%s/memory.limit_in_bytes", sub);
-            snprintf(p_use, sizeof(p_use), "/sys/fs/cgroup/memory%s/memory.usage_in_bytes", sub);
+            const int n1 = snprintf(p_lim, sizeof(p_lim), "%s%s/memory.limit_in_bytes", mp_pfx, sub);
+            const int n2 = snprintf(p_use, sizeof(p_use), "%s%s/memory.usage_in_bytes", mp_pfx, sub);
+            const int n3 = snprintf(p_stat, sizeof(p_stat), "%s%s/memory.stat", mp_pfx, sub);
+            if(n1 <= 0 || (size_t) n1 >= sizeof(p_lim)
+               || n2 <= 0 || (size_t) n2 >= sizeof(p_use)
+               || n3 <= 0 || (size_t) n3 >= sizeof(p_stat))
+            {
+                return 0;
+            }
             FILE *fl = fopen(p_lim, "r");
             FILE *fu = fopen(p_use, "r");
             if(!fl || !fu)
@@ -469,16 +627,20 @@ static int hier_shm_check_cgroup_headroom(uint64_t req_bytes, uint64_t margin_by
                 if(fu) {fclose(fu);}
                 return 0;
             }
-            unsigned long long lim = 0, use = 0;
+            unsigned long long lim = 0, use = 0, hier_lim = (1ULL << 61);
             const int ok = (fscanf(fl, "%llu", &lim) == 1) && (fscanf(fu, "%llu", &use) == 1);
             fclose(fl);
             fclose(fu);
             if(!ok) {return 0;}
+            const int have_hier = hier_shm_read_v1_hier_limit(p_stat, &hier_lim);
+            if(!have_hier && !root_full) {return 0;}
+            unsigned long long eff_lim = lim;
+            if(have_hier && hier_lim < eff_lim) {eff_lim = hier_lim;}
             verified_any = 1;
             /* Values >= 2^60 denote unlimited in Linux cgroup v1. */
-            if(lim < (1ULL << 60))
+            if(eff_lim < (1ULL << 60))
             {
-                if(lim <= use || (uint64_t)(lim - use) < need) {return 0;}
+                if(eff_lim <= use || (uint64_t)(eff_lim - use) < need) {return 0;}
             }
             if(is_root) {break;}
             char *slash = strrchr(cur_rel, '/');
@@ -524,8 +686,10 @@ int gizmo_node_cgroup_headroom_admits(long long bytes_this_rank)
 
 static int hier_shm_check_backing_cap(uint64_t req_bytes)
 {
-    /* Charge the full replacement mapping size before unmapping the old buffer so
-     * concurrent old+new mappings and /dev/shm reservation both fit safely. */
+    /* Charge the full replacement mapping size before unmapping the old buffer so concurrent
+     * old+new mappings fit safely within node physical RAM and job cgroup limits. memfd_create
+     * allocates from the kernel's internal shmem filesystem (not /dev/shm), and posix_fallocate
+     * enforces actual backing-store reservation collectively during growth. */
     if(!gizmo_node_headroom_admits((g_hier_local_rank == 0) ? (long long) req_bytes : 0LL))
         return 0;
 
@@ -533,20 +697,8 @@ static int hier_shm_check_backing_cap(uint64_t req_bytes)
 #if defined(__linux__)
     if(g_hier_local_rank == 0)
     {
-        struct statvfs vfs;
-        int shm_ok = 0;
-        if(statvfs("/dev/shm", &vfs) == 0 && vfs.f_frsize > 0)
-        {
-            const uint64_t b = (uint64_t) vfs.f_bavail;
-            const uint64_t s = (uint64_t) vfs.f_frsize;
-            const uint64_t shm_avail = (b > UINT64_MAX / s) ? UINT64_MAX : (b * s);
-            const uint64_t shm_margin = 64ULL * 1024ULL * 1024ULL;
-            if(shm_avail >= req_bytes && (shm_avail - req_bytes) >= shm_margin)
-                shm_ok = 1;
-        }
         const uint64_t cgroup_margin = 2ULL * 1024ULL * 1024ULL * 1024ULL;
-        const int cg_ok = hier_shm_check_cgroup_headroom(req_bytes, cgroup_margin);
-        local_ok = (shm_ok && cg_ok) ? 1 : 0;
+        local_ok = hier_shm_check_cgroup_headroom(req_bytes, cgroup_margin) ? 1 : 0;
     }
     else
     {

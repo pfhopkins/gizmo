@@ -194,20 +194,18 @@ void find_timesteps(void)
     const long n_steps = (long) ActiveParticleList.size();
     const int steps_threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_steps);
     const int records_threaded = steps_threaded || gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) n_steps);
-    std::vector<integertime> ti_final_arr;
-    std::vector<int> bin_final_arr;
+    struct StepBinEntry { integertime ti; int bin; };
+    std::vector<StepBinEntry> step_bin_arr;
     int any_past_timeline_end = 0;
     int any_ti_step_one = 0;
     bool use_fused_parallel = (steps_threaded != 0);
     if(use_fused_parallel)
     {
         try {
-            ti_final_arr.resize((size_t)n_steps);
-            bin_final_arr.resize((size_t)n_steps);
+            step_bin_arr.resize((size_t)n_steps);
         } catch(const std::bad_alloc &) {
             /* Fall back rank-locally to the zero-alloc serial assignment path so MPI peers are never stranded. */
-            ti_final_arr.clear();
-            bin_final_arr.clear();
+            std::vector<StepBinEntry>().swap(step_bin_arr);
             use_fused_parallel = false;
         }
     }
@@ -239,8 +237,8 @@ void find_timesteps(void)
             integertime ts_final = 0;
             int bin_final = 0;
             resolve_step_and_bin(ii, ts_k, &ts_final, &bin_final, &any_ti_step_one, &any_past_timeline_end);
-            ti_final_arr[(size_t)k] = ts_final;
-            bin_final_arr[(size_t)k] = bin_final;
+            step_bin_arr[(size_t)k].ti = ts_final;
+            step_bin_arr[(size_t)k].bin = bin_final;
         }
         if(any_ti_step_one) {
             (void)get_timestep_bin(1);
@@ -264,8 +262,8 @@ void find_timesteps(void)
     {
         i = ActiveParticleList[k_act];
         if(use_fused_parallel) {
-            ti_step = ti_final_arr[(size_t)k_act];
-            bin = bin_final_arr[(size_t)k_act];
+            ti_step = step_bin_arr[(size_t)k_act].ti;
+            bin = step_bin_arr[(size_t)k_act].bin;
             binold = P[i].TimeBin;
         } else {
             if(!records_threaded) {domain_record_step_work(i);}   /* this step's work, before the timebin below changes */
