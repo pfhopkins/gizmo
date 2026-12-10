@@ -22,12 +22,13 @@ namespace {
 struct SmoothOrbitState
 {
     SmoothOrbitModel model;
+    double anchor_torque[3];
     int model_fitted;
     int recovery_steps_left;
     int consecutive_refusals;
     int capture_anchors_pending;
-    int group_counted;
-    long long total_group_members;
+    int no_eligible_cached;
+    long long last_cohort_size;
     long long n_accepted_windows;
     long long n_refused_windows;
 };
@@ -43,10 +44,27 @@ constexpr int    ML_SO_RECOVERY_STEPS_BASE = 4;
 constexpr int    ML_SO_RECOVERY_STEPS_MAX = 32;
 constexpr int    ML_SO_MIN_GROUP_MEMBERS = 32;
 constexpr int    ML_SO_MIN_OOD_SAMPLES = 16;
+constexpr size_t ML_SO_MAX_SAMPLES_PER_RANK = 8192;
 
-static inline bool is_group_member(int i)
+#ifdef ML_SMOOTH_ORBIT_TYPEMASK
+constexpr unsigned int ML_SO_ELIGIBLE_MASK = ((unsigned int)(ML_SMOOTH_ORBIT_TYPEMASK)) & ~((1u << 0) | (1u << 5));
+constexpr bool ML_SO_USE_CORE_FILTER = true;
+#else
+constexpr unsigned int ML_SO_ELIGIBLE_MASK = ((1u << (ML_SMOOTH_ORBIT))) & ~((1u << 0) | (1u << 5));
+constexpr bool ML_SO_USE_CORE_FILTER = false;
+#endif
+
+static inline bool is_eligible_member(int i)
 {
-    return (P[i].Mass > 0.0 && P[i].Type == ML_SMOOTH_ORBIT);
+    if(P[i].Mass <= 0.0) {return false;}
+    const int t = P[i].Type;
+    if(t <= 0 || t == 5 || t >= 6) {return false;}
+    return ((ML_SO_ELIGIBLE_MASK & (1u << t)) != 0u);
+}
+
+static inline bool is_active_cohort_member(int i)
+{
+    return (P[i].Mass > 0.0 && P[i].ML_SmoothOrbitActive > 0 && P[i].ML_CohortGen == g_state.model.cohort_gen);
 }
 
 static inline Vec3<double> min_image_diff(const Vec3<double> &a, const Vec3<double> &b)
@@ -76,7 +94,10 @@ static void invalidate_group_window(const std::vector<int> &local_members, bool 
     g_state.model.valid = 0;
     g_state.capture_anchors_pending = 0;
     if(reset_fit) {g_state.model_fitted = 0;}
-    for(int idx : local_members) {P[idx].ML_SmoothOrbitActive = 0;}
+    for(int idx : local_members) {
+        P[idx].ML_SmoothOrbitActive = 0;
+        P[idx].ML_CohortGen = 0;
+    }
     sync_model_to_shared();
 }
 
@@ -107,8 +128,6 @@ static void init_model_weights(SmoothOrbitModel &m)
 }
 
 /* Pack/unpack the 744 trainable parameters (W1, b1, W2, b2, W3) for Adam + MPI_Allreduce. */
-constexpr int ML_SO_NPARAMS = ML_SO_H * ML_SO_IN + ML_SO_H + ML_SO_H * ML_SO_H + ML_SO_H + ML_SO_H;
-
 static void pack_params(const SmoothOrbitModel &m, double *buf)
 {
     int p = 0;
@@ -338,7 +357,10 @@ static double compute_tidal_ood_score(const SmoothOrbitModel &m,
     return sqrt(n_res) / sqrt(n_int);
 }
 
-/* Distributed Adam fit of SmoothOrbitModel across all MPI ranks (bit-identical weights). */
+/* Distributed Kokkos-native Adam fit of SmoothOrbitModel across all MPI ranks.
+ * Subsamples deterministically to at most ML_SO_MAX_SAMPLES_PER_RANK per rank
+ * and runs gradient accumulation via Kokkos::parallel_for + atomic_add on the
+ * active execution space (OpenMP/CUDA/HIP). */
 static void fit_model_distributed(SmoothOrbitModel &m, const std::vector<int> &local_members,
                                   int n_steps, bool warm_start)
 {
@@ -348,17 +370,39 @@ static void fit_model_distributed(SmoothOrbitModel &m, const std::vector<int> &l
     const double inv_as = 1.0 / m.a_scale;
 
     const size_t n_loc = local_members.size();
-    std::vector<double> rel_buf(3 * n_loc), tgt_buf(3 * n_loc), w_buf(n_loc);
+    const size_t stride = (n_loc > ML_SO_MAX_SAMPLES_PER_RANK)
+                        ? ((n_loc + ML_SO_MAX_SAMPLES_PER_RANK - 1) / ML_SO_MAX_SAMPLES_PER_RANK)
+                        : 1;
+    const size_t n_sub = (n_loc > 0) ? ((n_loc + stride - 1) / stride) : 0;
+
+    /* Allocate device-visible shared sample & gradient buffers (fall back to host if unavailable). */
+    double *rel_dev = (n_sub > 0) ? static_cast<double *>(gizmo_gpu_alloc_shared(3 * n_sub * sizeof(double), "ml_so_rel")) : nullptr;
+    double *tgt_dev = (n_sub > 0) ? static_cast<double *>(gizmo_gpu_alloc_shared(3 * n_sub * sizeof(double), "ml_so_tgt")) : nullptr;
+    double *w_dev   = (n_sub > 0) ? static_cast<double *>(gizmo_gpu_alloc_shared(n_sub * sizeof(double), "ml_so_w")) : nullptr;
+    double *grad_dev = static_cast<double *>(gizmo_gpu_alloc_shared(ML_SO_NPARAMS * sizeof(double), "ml_so_grad"));
+    const bool use_kokkos = (g_shared_model != nullptr && grad_dev != nullptr && (n_sub == 0 || (rel_dev && tgt_dev && w_dev)));
+
+    std::vector<double> rel_host, tgt_host, w_host;
+    if(!use_kokkos) {
+        rel_host.resize(3 * n_sub);
+        tgt_host.resize(3 * n_sub);
+        w_host.resize(n_sub);
+    }
+    double *rel_ptr = use_kokkos ? rel_dev : rel_host.data();
+    double *tgt_ptr = use_kokkos ? tgt_dev : tgt_host.data();
+    double *w_ptr   = use_kokkos ? w_dev   : w_host.data();
+
     double w_sum_loc = 0.0;
-    for(size_t s = 0; s < n_loc; s++) {
-        const int idx = local_members[s];
+    const double w_stride = (double)stride;
+    for(size_t s = 0; s < n_sub; s++) {
+        const int idx = local_members[s * stride];
         const Vec3<double> rel = min_image_diff(P[idx].Pos, c_pos) * inv_rs;
         const Vec3<double> aint = (P[idx].GravAccel - a_com) * inv_as;
-        rel_buf[3*s+0] = rel[0];  rel_buf[3*s+1] = rel[1];  rel_buf[3*s+2] = rel[2];
-        tgt_buf[3*s+0] = aint[0]; tgt_buf[3*s+1] = aint[1]; tgt_buf[3*s+2] = aint[2];
+        rel_ptr[3*s+0] = rel[0];  rel_ptr[3*s+1] = rel[1];  rel_ptr[3*s+2] = rel[2];
+        tgt_ptr[3*s+0] = aint[0]; tgt_ptr[3*s+1] = aint[1]; tgt_ptr[3*s+2] = aint[2];
         const double am = aint.norm();
-        const double w = 1.0 / ((am + 0.3) * (am + 0.3));
-        w_buf[s] = w;
+        const double w = w_stride / ((am + 0.3) * (am + 0.3));
+        w_ptr[s] = w;
         w_sum_loc += w;
     }
     double w_sum_glob = 0.0;
@@ -375,12 +419,31 @@ static void fit_model_distributed(SmoothOrbitModel &m, const std::vector<int> &l
     double b1t = 1.0, b2t = 1.0;
 
     for(int step = 0; step < n_steps; step++) {
-        SmoothOrbitModel g_acc = {};
-        for(size_t s = 0; s < n_loc; s++) {
-            accum_sample_grad(m, &rel_buf[3*s], &tgt_buf[3*s], w_buf[s] * inv_w_glob, g_acc);
+        if(use_kokkos) {
+            memcpy(g_shared_model, &m, sizeof(SmoothOrbitModel));
+            memset(grad_dev, 0, ML_SO_NPARAMS * sizeof(double));
+            if(n_sub > 0) {
+                const SmoothOrbitModel *m_d = g_shared_model;
+                const double *r_d = rel_dev;
+                const double *t_d = tgt_dev;
+                const double *w_d = w_dev;
+                double *g_d = grad_dev;
+                Kokkos::parallel_for("ml_so_grad",
+                    Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(0, n_sub),
+                    KOKKOS_LAMBDA(const size_t s) {
+                        ml_so_accum_sample_grad_atomic(*m_d, &r_d[3*s], &t_d[3*s], w_d[s] * inv_w_glob, g_d);
+                    });
+                Kokkos::fence("ml_so_grad");
+            }
+            MPI_Allreduce(grad_dev, grad_glob, ML_SO_NPARAMS, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        } else {
+            SmoothOrbitModel g_acc = {};
+            for(size_t s = 0; s < n_sub; s++) {
+                accum_sample_grad(m, &rel_ptr[3*s], &tgt_ptr[3*s], w_ptr[s] * inv_w_glob, g_acc);
+            }
+            pack_params(g_acc, grad_loc);
+            MPI_Allreduce(grad_loc, grad_glob, ML_SO_NPARAMS, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
         }
-        pack_params(g_acc, grad_loc);
-        MPI_Allreduce(grad_loc, grad_glob, ML_SO_NPARAMS, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
 
         b1t *= beta1;
         b2t *= beta2;
@@ -395,6 +458,11 @@ static void fit_model_distributed(SmoothOrbitModel &m, const std::vector<int> &l
         }
         unpack_params(theta, m);
     }
+
+    if(rel_dev)  {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(rel_dev);}
+    if(tgt_dev)  {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(tgt_dev);}
+    if(w_dev)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(w_dev);}
+    if(grad_dev) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(grad_dev);}
 }
 
 } // anonymous namespace
@@ -445,52 +513,101 @@ void ml_smooth_orbit_finalize(void)
 }
 
 /* Called at the top of find_timesteps() after do_second_halfstep_kick() and
- * before bins are assigned. O(1) no-op on fine ticks where group is inactive
- * or when no eligible group exists. */
+ * before bins are assigned. O(1) no-op on fine ticks where the active cohort
+ * is not synchronized or when no eligible collisionless particles exist. */
 void ml_smooth_orbit_prepare_step(void)
 {
     if(!g_initialized) {ml_smooth_orbit_init();}
+    if(ML_SO_ELIGIBLE_MASK == 0u) {return;}
 
-    /* Non-cosmological collisionless scope for v1. */
-    if(All.ComovingIntegrationOn) {
-        g_state.model.valid = 0;
-        sync_model_to_shared();
-        return;
-    }
-
-    /* Count total group members once (cached even when 0 so zero-member runs are O(1)). */
-    if(!g_state.group_counted) {
-        long long loc_tot = 0;
-        for(int i = 0; i < NumPart; i++) {
-            P[i].ML_SmoothOrbitActive = 0;
-            if(is_group_member(i)) {loc_tot++;}
-        }
-        MPI_Allreduce(&loc_tot, &g_state.total_group_members, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-        g_state.group_counted = 1;
-    }
-    if(g_state.total_group_members < ML_SO_MIN_GROUP_MEMBERS) {return;}
-
-    /* Fast path on tiny steps: if the group is currently promoted and its coarse
+    /* Fast path on tiny steps: if the cohort is currently promoted and its coarse
      * bin is not active on this sync point, return immediately with zero MPI. */
     if(g_state.model.valid && All.Ti_Current > 0 && All.HighestActiveTimeBin < g_state.model.group_timebin) {
         return;
     }
 
-    /* Collect active group members from ActiveParticleList (O(N_active)). */
-    std::vector<int> local_members;
-    local_members.reserve(ActiveParticleList.size());
+    /* Fast path for simulations with zero eligible particles (rechecked on top-level steps). */
+    if(g_state.no_eligible_cached && All.Ti_Current > 0 && All.HighestActiveTimeBin < All.HighestOccupiedTimeBin) {
+        return;
+    }
+
+    /* Collect active eligible collisionless particles with resolved gravity. */
+    std::vector<int> candidates;
+    candidates.reserve(ActiveParticleList.size());
+    double loc_ma[2] = {0.0, 0.0}; /* [0]=sum m, [1]=sum m*|a| */
     for(int idx : ActiveParticleList) {
-        if(is_group_member(idx)) {local_members.push_back(idx);}
+        if(!is_eligible_member(idx)) {continue;}
+        const double am = P[idx].GravAccel.norm();
+        if(am > 0.0) {
+            candidates.push_back(idx);
+            loc_ma[0] += P[idx].Mass;
+            loc_ma[1] += P[idx].Mass * am;
+        }
+    }
+
+    std::vector<int> local_members;
+    if(ML_SO_USE_CORE_FILTER) {
+        /* Multi-type mode: if a cohort is already active and fitted, keep its exact
+         * membership fixed across consecutive accepted windows (no per-step churn);
+         * only rediscover the dense core on initial fit or after OOD refusal. */
+        if(g_state.model.valid && g_state.model_fitted) {
+            local_members.reserve(candidates.size());
+            for(int idx : candidates) {
+                if(is_active_cohort_member(idx)) {local_members.push_back(idx);}
+            }
+        } else {
+            /* Discover a new multi-type dense core only on a top-level synchronized tick
+             * so the full eligible population is visible (never a tiny fine-bin subset). */
+            if(All.Ti_Current > 0 && All.HighestActiveTimeBin < All.HighestOccupiedTimeBin) {
+                for(int idx : candidates) {P[idx].ML_SmoothOrbitActive = 0; P[idx].ML_CohortGen = 0;}
+                return;
+            }
+            /* Robust spike-immune dense-core selection: particles with |a| >= 1.5 * a_mean
+             * (mass-weighted mean over all eligible particles), avoiding single-pair spikes. */
+            double glob_ma[2] = {0.0, 0.0};
+            MPI_Allreduce(loc_ma, glob_ma, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+            if(!(glob_ma[0] > 0.0) || !(glob_ma[1] > 0.0)) {
+                g_state.no_eligible_cached = 1;
+                invalidate_group_window(candidates, true);
+                return;
+            }
+            g_state.no_eligible_cached = 0;
+            const double a_cut = 1.5 * (glob_ma[1] / glob_ma[0]);
+            local_members.reserve(candidates.size());
+            for(int idx : candidates) {
+                if(P[idx].GravAccel.norm() >= a_cut) {local_members.push_back(idx);}
+                else {P[idx].ML_SmoothOrbitActive = 0; P[idx].ML_CohortGen = 0;}
+            }
+        }
+    } else {
+        /* Single-type mode: dynamically check live population count so SF/swallowing
+         * never leaves a stale lifetime total. */
+        long long loc_counts[2] = {(long long)candidates.size(), 0};
+        for(int i = 0; i < NumPart; i++) {
+            if(is_eligible_member(i)) {loc_counts[1]++;}
+        }
+        long long glob_counts[2] = {0, 0};
+        MPI_Allreduce(loc_counts, glob_counts, 2, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        if(glob_counts[1] < ML_SO_MIN_GROUP_MEMBERS) {
+            g_state.no_eligible_cached = (glob_counts[1] == 0) ? 1 : 0;
+            invalidate_group_window(candidates, true);
+            return;
+        }
+        g_state.no_eligible_cached = 0;
+        if(glob_counts[0] < glob_counts[1]) {
+            for(int idx : candidates) {P[idx].ML_SmoothOrbitActive = 0; P[idx].ML_CohortGen = 0;}
+            return;
+        }
+        local_members.swap(candidates);
     }
 
     long long n_act_loc = (long long)local_members.size(), n_act_glob = 0;
     MPI_Allreduce(&n_act_loc, &n_act_glob, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-
-    /* Wait until all group members are synchronized at this tick. */
-    if(n_act_glob < g_state.total_group_members || n_act_glob < ML_SO_MIN_GROUP_MEMBERS) {
-        for(int idx : local_members) {P[idx].ML_SmoothOrbitActive = 0;}
+    if(n_act_glob < ML_SO_MIN_GROUP_MEMBERS) {
+        invalidate_group_window(local_members, true);
         return;
     }
+    g_state.last_cohort_size = n_act_glob;
 
     if(g_state.recovery_steps_left > 0) {
         g_state.recovery_steps_left--;
@@ -579,21 +696,41 @@ void ml_smooth_orbit_prepare_step(void)
     }
     g_state.consecutive_refusals = 0;
 
-    /* Choose shared coarse timebin: ~0.80 * sqrt(r_scale / a_scale), synchronized to Ti_Current. */
-    const double t_dyn_char = sqrt(g_state.model.r_scale / g_state.model.a_scale);
-    double dt_target = 0.80 * t_dyn_char;
+    /* Choose shared coarse timebin: ~0.80 * t_dyn_phys, synchronized to Ti_Current
+     * and capped at PM_Ti_endstep under PMGRID so PM kicks never split an active window. */
+    const double a_fac = All.ComovingIntegrationOn ? All.Time : 1.0;
+    const double t_dyn_phys = sqrt((a_fac * a_fac * a_fac) * g_state.model.r_scale / g_state.model.a_scale);
+    double dt_target = 0.80 * t_dyn_phys;
+    if(All.ComovingIntegrationOn) {
+        dt_target *= hubble_function(All.Time); /* physical dt -> d(ln a) */
+    }
     if(dt_target > All.MaxSizeTimestep) {dt_target = All.MaxSizeTimestep;}
     integertime ti_want = (integertime)(dt_target / All.Timebase_interval);
     if(ti_want < 2) {ti_want = 2;}
+#ifdef PMGRID
+    /* On a PM rollover tick (PM_Ti_endstep <= Ti_Current), the next PM interval has not
+     * yet been assigned in find_timesteps(); take one native step so the next window is
+     * capped cleanly against the known PM_Ti_endstep. */
+    if(All.PM_Ti_endstep <= All.Ti_Current) {
+        invalidate_group_window(local_members, false);
+        return;
+    }
+    const integertime ti_pm_rem = All.PM_Ti_endstep - All.Ti_Current;
+    if(ti_want > ti_pm_rem) {ti_want = ti_pm_rem;}
+#endif
     integertime ti_pow2 = TIMEBASE >> 1;
     while(ti_pow2 > ti_want && ti_pow2 > 1) {ti_pow2 >>= 1;}
     int bin = get_timestep_bin(ti_pow2);
     if(bin >= TIMEBINS) {bin = TIMEBINS - 1;}
     if(bin < 1) {bin = 1;}
     while(bin > 1 && TimeBinActive[bin] == 0) {bin--;}
+    const integertime ti_bin = GET_INTEGERTIME_FROM_TIMEBIN(bin);
 
+    g_state.model.cohort_gen++;
+    if(g_state.model.cohort_gen == 0u) {g_state.model.cohort_gen = 1u;}
     g_state.model.group_timebin = bin;
-    g_state.model.substep_dt = 0.04 * t_dyn_char;
+    g_state.model.substep_dt = 0.04 * t_dyn_phys;
+    g_state.model.substep_dti = (long long)((ti_bin >= 20) ? (ti_bin / 20) : 1);
     g_state.model.max_speed_bound = c_vel.norm() + sqrt(vmax2_glob + 4.0 * g_state.model.a_scale * g_state.model.r_scale);
     g_state.model.ti_ref = (long long)All.Ti_Current;
     g_state.model.valid = 1;
@@ -601,9 +738,10 @@ void ml_smooth_orbit_prepare_step(void)
     g_state.n_accepted_windows++;
 
     if(fitted_now && ThisTask == 0) {
-        printf("ML_SMOOTH_ORBIT: fitted at Time=%g (N=%lld, r_scale=%.4g, a_scale=%.4g, ood=%.4f, bin=%d, dt=%.4g, h_sub=%.4g)\n",
-               All.Time, g_state.total_group_members, g_state.model.r_scale, g_state.model.a_scale, ood,
-               bin, GET_INTEGERTIME_FROM_TIMEBIN(bin) * All.Timebase_interval, g_state.model.substep_dt);
+        printf("ML_SMOOTH_ORBIT: fitted at Time=%g (N=%lld, gen=%u, r_scale=%.4g, a_scale=%.4g, ood=%.4f, bin=%d, dt=%.4g, h_sub=%.4g)\n",
+               All.Time, g_state.last_cohort_size, g_state.model.cohort_gen,
+               g_state.model.r_scale, g_state.model.a_scale, ood,
+               bin, ti_bin * All.Timebase_interval, g_state.model.substep_dt);
         fflush(stdout);
     }
 
@@ -611,38 +749,52 @@ void ml_smooth_orbit_prepare_step(void)
     const double pot_term = 4.0 * g_state.model.a_scale * g_state.model.r_scale;
     for(int idx : local_members) {
         P[idx].ML_SmoothOrbitActive = 1;
+        P[idx].ML_CohortGen = g_state.model.cohort_gen;
         const double vrel2 = (P[idx].Vel - c_vel).norm_sq();
         P[idx].ML_SpeedBound = (MyFloat)(vcom_mag + sqrt(vrel2 + pot_term));
     }
     sync_model_to_shared();
 }
 
-/* Called right after do_first_halfstep_kick() to lock post-kick1 anchors and
+/* Called right after do_first_halfstep_kick() to lock post-kick1 anchors,
+ * record the initial external tidal torque tau_ext(t0) on the group, and
  * update lab-frame speed bounds with post-kick1 velocities. */
 void ml_smooth_orbit_capture_anchors(void)
 {
     if(!g_state.model.valid || !g_state.capture_anchors_pending) {return;}
     g_state.capture_anchors_pending = 0;
 
-    double loc_v[4] = {0.0}, glob_v[4] = {0.0};
+    const Vec3<double> c_pos{g_state.model.center_pos[0], g_state.model.center_pos[1], g_state.model.center_pos[2]};
+    const Vec3<double> a_com{g_state.model.center_acc[0], g_state.model.center_acc[1], g_state.model.center_acc[2]};
+
+    double loc_v[7] = {0.0}, glob_v[7] = {0.0};
     for(int idx : ActiveParticleList) {
-        if(P[idx].Mass > 0.0 && P[idx].ML_SmoothOrbitActive > 0) {
-            P[idx].ML_AnchorPos = P[idx].Pos;
+        if(is_active_cohort_member(idx)) {
+            const Vec3<double> r = min_image_diff(P[idx].Pos, c_pos);
+            P[idx].ML_AnchorPos = c_pos + r;
             P[idx].ML_AnchorVel = P[idx].Vel;
             P[idx].ML_AnchorTi  = All.Ti_Current;
-            loc_v[0] += P[idx].Mass;
-            for(int d = 0; d < 3; d++) {loc_v[1 + d] += P[idx].Mass * P[idx].Vel[d];}
+            const double m = P[idx].Mass;
+            loc_v[0] += m;
+            for(int d = 0; d < 3; d++) {loc_v[1 + d] += m * P[idx].Vel[d];}
+            const Vec3<double> a_rel = P[idx].GravAccel - a_com;
+            loc_v[4] += m * (r[1]*a_rel[2] - r[2]*a_rel[1]);
+            loc_v[5] += m * (r[2]*a_rel[0] - r[0]*a_rel[2]);
+            loc_v[6] += m * (r[0]*a_rel[1] - r[1]*a_rel[0]);
         }
     }
-    MPI_Allreduce(loc_v, glob_v, 4, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(loc_v, glob_v, 7, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
     if(glob_v[0] > 0.0) {
-        for(int d = 0; d < 3; d++) {g_state.model.center_vel[d] = glob_v[1 + d] / glob_v[0];}
+        for(int d = 0; d < 3; d++) {
+            g_state.model.center_vel[d] = glob_v[1 + d] / glob_v[0];
+            g_state.anchor_torque[d]    = glob_v[4 + d];
+        }
         g_state.model.ti_ref = (long long)All.Ti_Current;
         const Vec3<double> c_vel{g_state.model.center_vel[0], g_state.model.center_vel[1], g_state.model.center_vel[2]};
         const double vcom_mag = c_vel.norm();
         const double pot_term = 4.0 * g_state.model.a_scale * g_state.model.r_scale;
         for(int idx : ActiveParticleList) {
-            if(P[idx].Mass > 0.0 && P[idx].ML_SmoothOrbitActive > 0) {
+            if(is_active_cohort_member(idx)) {
                 const double vrel2 = (P[idx].Vel - c_vel).norm_sq();
                 P[idx].ML_SpeedBound = (MyFloat)(vcom_mag + sqrt(vrel2 + pot_term));
             }
@@ -662,7 +814,7 @@ void ml_smooth_orbit_drift_stale_members(void)
 
     int drifted_any = 0;
     for(int i = 0; i < NumPart; i++) {
-        if(P[i].Mass > 0.0 && P[i].ML_SmoothOrbitActive > 0 && P[i].Ti_current < All.Ti_Current) {
+        if(is_active_cohort_member(i) && P[i].Ti_current < All.Ti_Current) {
             drift_particle(i, All.Ti_Current);
             drifted_any = 1;
         }
@@ -681,7 +833,7 @@ void ml_smooth_orbit_sync_group_momentum(void)
     std::vector<int> local_members;
     local_members.reserve(ActiveParticleList.size());
     for(int idx : ActiveParticleList) {
-        if(P[idx].Mass > 0.0 && P[idx].ML_SmoothOrbitActive > 0) {local_members.push_back(idx);}
+        if(is_active_cohort_member(idx)) {local_members.push_back(idx);}
     }
 
     Vec3<double> ref_pos{0.0, 0.0, 0.0};
@@ -711,9 +863,12 @@ void ml_smooth_orbit_sync_group_momentum(void)
     const Vec3<double> v_now{glob[4] * invM, glob[5] * invM, glob[6] * invM};
     const Vec3<double> c_anc{ref_pos[0] + glob[7] * invM, ref_pos[1] + glob[8] * invM, ref_pos[2] + glob[9] * invM};
     const Vec3<double> v_exp{g_state.model.center_vel[0], g_state.model.center_vel[1], g_state.model.center_vel[2]};
+    const Vec3<double> a_com_now{g_state.model.center_acc[0], g_state.model.center_acc[1], g_state.model.center_acc[2]};
     const Vec3<double> dv_lin = v_exp - v_now;
 
-    double loc_ang[9] = {0.0}, glob_ang[9] = {0.0};
+    /* Preserve real physical external tidal torque across [t0, t1] via trapezoidal rule:
+     * L_target = L_anc + 0.5 * dt_win * (tau_ext(t0) + tau_ext(t1)). */
+    double loc_ang[12] = {0.0}, glob_ang[12] = {0.0}; /* [0..2]=L_anc-L_now, [3..8]=I_sym, [9..11]=tau_now */
     for(int idx : local_members) {
         P[idx].Vel += dv_lin;
         const double m = P[idx].Mass;
@@ -721,6 +876,7 @@ void ml_smooth_orbit_sync_group_momentum(void)
         const Vec3<double> v_rel = P[idx].Vel - v_exp;
         const Vec3<double> r_anc = min_image_diff(P[idx].ML_AnchorPos, c_anc);
         const Vec3<double> v_anc = P[idx].ML_AnchorVel - v_exp;
+        const Vec3<double> a_rel = P[idx].GravAccel - a_com_now;
         const Vec3<double> L_now{r_now[1]*v_rel[2] - r_now[2]*v_rel[1],
                                  r_now[2]*v_rel[0] - r_now[0]*v_rel[2],
                                  r_now[0]*v_rel[1] - r_now[1]*v_rel[0]};
@@ -736,8 +892,22 @@ void ml_smooth_orbit_sync_group_momentum(void)
         loc_ang[6] += m * (r2 - r_now[1]*r_now[1]);
         loc_ang[7] += m * (-r_now[1]*r_now[2]);
         loc_ang[8] += m * (r2 - r_now[2]*r_now[2]);
+        loc_ang[9]  += m * (r_now[1]*a_rel[2] - r_now[2]*a_rel[1]);
+        loc_ang[10] += m * (r_now[2]*a_rel[0] - r_now[0]*a_rel[2]);
+        loc_ang[11] += m * (r_now[0]*a_rel[1] - r_now[1]*a_rel[0]);
     }
-    MPI_Allreduce(loc_ang, glob_ang, 9, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(loc_ang, glob_ang, 12, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+
+    const double dt_win = All.ComovingIntegrationOn
+        ? ml_so_table_factor(GravKickTable, g_state.model.ti_ref, (long long)All.Ti_Current,
+                             DriftTable_logTimeBegin, DriftTable_logTimeMax,
+                             All.Timebase_interval, DRIFT_TABLE_LENGTH)
+        : (double)(All.Ti_Current - (integertime)g_state.model.ti_ref) * All.Timebase_interval;
+    const double dL_corr[3] = {
+        glob_ang[0] + 0.5 * dt_win * (g_state.anchor_torque[0] + glob_ang[9]),
+        glob_ang[1] + 0.5 * dt_win * (g_state.anchor_torque[1] + glob_ang[10]),
+        glob_ang[2] + 0.5 * dt_win * (g_state.anchor_torque[2] + glob_ang[11])
+    };
 
     const double tr = glob_ang[3] + glob_ang[6] + glob_ang[8];
     if(!(tr > 0.0) || !isfinite(tr)) {return;}
@@ -747,7 +917,7 @@ void ml_smooth_orbit_sync_group_momentum(void)
         {glob_ang[4],       glob_ang[6] + reg, glob_ang[7]},
         {glob_ang[5],       glob_ang[7],       glob_ang[8] + reg}
     };
-    double rhs[3][3] = {{glob_ang[0], 0, 0}, {glob_ang[1], 0, 0}, {glob_ang[2], 0, 0}};
+    double rhs[3][3] = {{dL_corr[0], 0, 0}, {dL_corr[1], 0, 0}, {dL_corr[2], 0, 0}};
     double sol[3][3] = {};
     if(solve_3x3(Imat, rhs, sol)) {
         const Vec3<double> omega{sol[0][0], sol[1][0], sol[2][0]};

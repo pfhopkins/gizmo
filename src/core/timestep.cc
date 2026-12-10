@@ -201,7 +201,8 @@ void find_timesteps(void)
         ti_step = ti_min;
         bin = get_timestep_bin(ti_step);
 #ifdef ML_SMOOTH_ORBIT
-        if(P[i].ML_SmoothOrbitActive > 0 && ml_smooth_orbit_is_group_active())
+        if(P[i].ML_SmoothOrbitActive > 0 && ml_smooth_orbit_is_group_active()
+           && P[i].ML_CohortGen == ml_smooth_orbit_host_model_ptr()->cohort_gen)
         {
             bin = ml_smooth_orbit_get_group_timebin();
             ti_step = GET_INTEGERTIME_FROM_TIMEBIN(bin);

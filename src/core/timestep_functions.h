@@ -1149,13 +1149,17 @@ void particle_position_step(Motion &a, double dt_drift, Vec3<double> &fewbody_ki
     volatile int super_timestepped_sink = is_super_timestepped_sink(a.i, a.particles());
 #endif
 #ifdef ML_SMOOTH_ORBIT
-    volatile int ml_smooth_member = (a.stored().ML_SmoothOrbitActive > 0 && tables && tables->ml_model && tables->ml_model->valid) ? 1 : 0;
+    volatile int ml_smooth_member = (a.stored().ML_SmoothOrbitActive > 0 && tables && tables->ml_model
+                                     && tables->ml_model->valid
+                                     && a.stored().ML_CohortGen == tables->ml_model->cohort_gen) ? 1 : 0;
     if(ml_smooth_member)
     {
         Vec3<double> out_pos, out_vel;
         ml_smooth_orbit_evaluate(a.stored().ML_AnchorPos, a.stored().ML_AnchorVel,
                                  (long long)a.stored().ML_AnchorTi, (long long)ti_to,
-                                 tables->timebase_interval, *(tables->ml_model), out_pos, out_vel);
+                                 tables->timebase_interval, tables->drift, tables->gravkick,
+                                 tables->logTimeBegin, tables->logTimeMax, tables->comoving,
+                                 DRIFT_TABLE_LENGTH, *(tables->ml_model), out_pos, out_vel);
         a.pos() = out_pos;
         a.vel() = out_vel;
     }

@@ -608,8 +608,11 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
         if(P[i].ML_SmoothOrbitActive > 0 && ml_smooth_orbit_is_group_active())
         {
             const SmoothOrbitModel *ml_m = ml_smooth_orbit_host_model_ptr();
-            const Vec3<double> a_com{ml_m->center_acc[0], ml_m->center_acc[1], ml_m->center_acc[2]};
-            dp += (a_com - P[i].GravAccel) * (mass_pred * dt_gravkick);
+            if(P[i].ML_CohortGen == ml_m->cohort_gen)
+            {
+                const Vec3<double> a_com{ml_m->center_acc[0], ml_m->center_acc[1], ml_m->center_acc[2]};
+                dp += (a_com - P[i].GravAccel) * (mass_pred * dt_gravkick);
+            }
         }
 #endif
 #ifdef HERMITE_INTEGRATION
