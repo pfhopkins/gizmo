@@ -252,6 +252,22 @@ static void hier_shm_win_release(void)
     g_hier_shm_cap  = 0;
 }
 
+#if defined(__linux__) && defined(SYS_memfd_create)
+static void hier_shm_win_release_sync(void)
+{
+    const int had_map = (g_hier_shm_base != NULL && g_hier_shm_cap > 0) ? 1 : 0;
+    hier_shm_win_release();
+    if(had_map && g_hier_node_comm != MPI_COMM_NULL)
+    {
+        /* Ensure every local rank has unmapped the memfd backing before any peer enters
+         * flat recursive doubling and faults destination receive pages. */
+        const int brc = MPI_Barrier(g_hier_node_comm);
+        if(brc != MPI_SUCCESS)
+            gizmo_fatal_fast_exit(brc, "gizmo_mpi_allgatherv_hier_shm: node MPI_Barrier(unmap) failed");
+    }
+}
+#endif
+
 void gizmo_mpi_allgatherv_hier_finalize(void)
 {
     int mpi_init = 0, mpi_fin = 0;
@@ -772,7 +788,7 @@ static int hier_shm_ensure_cap(uint64_t need_bytes)
          * before falling back to flat recursive doubling. */
         if(!hier_shm_check_backing_cap(/*shm_add_bytes=*/0ULL, /*recv_touch_bytes=*/need_bytes, /*pt_span_bytes=*/need_bytes))
         {
-            hier_shm_win_release();
+            hier_shm_win_release_sync();
             return 0;
         }
         return 1;
@@ -785,7 +801,7 @@ static int hier_shm_ensure_cap(uint64_t need_bytes)
          * to flat recursive doubling, and retry transient failures after 64 calls. */
         if(++g_hier_shm_failed_cooldown < 64)
         {
-            hier_shm_win_release();
+            hier_shm_win_release_sync();
             return 0;
         }
         g_hier_shm_failed_cap = UINT64_MAX;
@@ -809,7 +825,7 @@ static int hier_shm_ensure_cap(uint64_t need_bytes)
         }
         else if(g_hier_shm_base != NULL)
         {
-            hier_shm_win_release();
+            hier_shm_win_release_sync();
             if(hier_shm_check_backing_cap(min_req, need_bytes, min_req))
             {
                 req = min_req;
@@ -938,7 +954,7 @@ static int hier_shm_ensure_cap(uint64_t need_bytes)
             break;
     }
 
-    hier_shm_win_release();
+    hier_shm_win_release_sync();
     g_hier_shm_failed_cap = min_req;
     g_hier_shm_failed_cooldown = 0;
     return 0;
@@ -959,9 +975,9 @@ int gizmo_mpi_allgatherv_hier_shm(void *recvbuf,
     const uint64_t total_bytes = prefix_bytes[ntask];
     if(total_bytes > GIZMO_HIER_SHM_MAX_BYTES)
     {
-        /* Rank-uniform oversized world gather: release any retained shared mapping before
-         * the flat fallback faults in a larger receive buffer on every rank. */
-        hier_shm_win_release();
+        /* Rank-uniform oversized world gather: release any retained shared mapping and
+         * synchronize unmap completion before the flat fallback faults in a larger recvbuf. */
+        hier_shm_win_release_sync();
         return 0;
     }
     if(total_bytes < GIZMO_ALLGATHERV_P2P_DENSE_BYTES)

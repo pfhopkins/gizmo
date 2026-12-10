@@ -822,6 +822,9 @@ let_build_attempt:
          * printed here would print NTask times and say nothing the failing rank has not said more precisely. */
         if(let_status == LET_PACK_OOM || let_status == LET_COVER_OOM || let_status == LET_ARENA_SHORT
            || let_status == LET_FOREIGN_STORAGE_SHORT || let_status == LET_UNPACK_INTERNAL) {endrun(90000072);}
+        /* Globally agreed hard failure (after pseudo completion): drain the controlled stop
+         * immediately so no caller (gravity, SUBFIND, two-point) sees a published valid tree. */
+        gizmo_exit_bad_stop_if_requested("treebuild:let_or_pseudo_hardfail");
     }
     else if(overflow_any)
     {

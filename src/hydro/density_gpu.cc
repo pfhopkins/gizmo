@@ -665,21 +665,39 @@ void hydro_substep_dev_pool_trim(void)
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
 static int hydro_substep_drop_idle_pool_checked(const char *tag)
 {
-    std::string fence_label;
+    std::string fence_label, recover_label;
     try {
         fence_label.assign(tag ? tag : "hydro_substep_drop_idle_pool");
+        recover_label.assign("hydro_substep_drop_idle_pool_recover");
     } catch(...) {
         return 0; /* host OOM preparing optional trim label: decline trim cleanly */
     }
     try {
         Kokkos::fence(fence_label);
     } catch(const std::exception &e) {
+        try {
+            Kokkos::fence(recover_label);
+        } catch(const std::exception &re) {
+            char fmsg[256];
+            snprintf(fmsg, sizeof(fmsg), "%s: optional trim recovery fence failed: %s",
+                     tag ? tag : "hydro_substep_drop_idle_pool", re.what());
+            gizmo_fatal_hard_exit_reviewed(90009004, fmsg, __FILE__, __LINE__, __FUNCTION__);
+        } catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009004, "hydro_substep_drop_idle_pool_checked: optional trim recovery fence failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
         char fmsg[256];
         snprintf(fmsg, sizeof(fmsg), "%s: optional idle-pool trim fence failed: %s",
                  tag ? tag : "hydro_substep_drop_idle_pool", e.what());
         gizmo_request_controlled_stop(90009004, fmsg, __FILE__, __LINE__, __FUNCTION__);
-        return 0; /* leave idle pool buffers and ownership intact; route stop collectively */
+        return 0; /* recovery fence established device health: leave idle pool intact, stop collectively */
     } catch(...) {
+        try {
+            Kokkos::fence(recover_label);
+        } catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009004, "hydro_substep_drop_idle_pool_checked: optional trim recovery fence failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
         gizmo_request_controlled_stop(90009004, "hydro_substep_drop_idle_pool_checked: optional idle-pool trim fence failed",
                                       __FILE__, __LINE__, __FUNCTION__);
         return 0;
@@ -708,20 +726,37 @@ extern "C" int hydro_substep_dev_pool_trim_if_idle(void)
          * g_substep_dev_geom_cells is idle even while g_substep_dev_cells stays live
          * for wakeup/substeps 1..N; reclaim it independently under HBM pressure. */
         if(g_substep_dev_geom_cells != nullptr && g_substep_first_geom_active == 0) {
-            std::string fence_label;
+            std::string fence_label, recover_label;
             try {
                 fence_label.assign("hydro_substep_trim_idle_geom");
+                recover_label.assign("hydro_substep_trim_idle_geom_recover");
             } catch(...) {
                 return 0; /* host OOM preparing optional trim label: decline trim cleanly */
             }
             try {
                 Kokkos::fence(fence_label);
             } catch(const std::exception &e) {
+                try {
+                    Kokkos::fence(recover_label);
+                } catch(const std::exception &re) {
+                    char fmsg[256];
+                    snprintf(fmsg, sizeof(fmsg), "hydro_substep_trim_idle_geom: recovery fence failed: %s", re.what());
+                    gizmo_fatal_hard_exit_reviewed(90009004, fmsg, __FILE__, __LINE__, __FUNCTION__);
+                } catch(...) {
+                    gizmo_fatal_hard_exit_reviewed(90009004, "hydro_substep_trim_idle_geom: recovery fence failed",
+                                                   __FILE__, __LINE__, __FUNCTION__);
+                }
                 char fmsg[256];
                 snprintf(fmsg, sizeof(fmsg), "hydro_substep_trim_idle_geom: optional trim fence failed: %s", e.what());
                 gizmo_request_controlled_stop(90009004, fmsg, __FILE__, __LINE__, __FUNCTION__);
-                return 0; /* leave idle geom buffer intact; route stop collectively */
+                return 0; /* recovery fence established device health: leave idle geom intact, stop collectively */
             } catch(...) {
+                try {
+                    Kokkos::fence(recover_label);
+                } catch(...) {
+                    gizmo_fatal_hard_exit_reviewed(90009004, "hydro_substep_trim_idle_geom: recovery fence failed",
+                                                   __FILE__, __LINE__, __FUNCTION__);
+                }
                 gizmo_request_controlled_stop(90009004, "hydro_substep_trim_idle_geom: optional trim fence failed",
                                               __FILE__, __LINE__, __FUNCTION__);
                 return 0;
