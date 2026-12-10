@@ -1455,8 +1455,8 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 #ifdef STELLAR_DILATION_LOCAL_FRAME
     const double stellar_dilation = timestep_dilation_factor(p, P);
     if(P[p].Type == 4 && stellar_dilation < 1.) {
-        /* get_timestep returns the local (dilated) interval. Bound the raw
-           interval used by the external-force add-back before converting. */
+        /* dt is the local (dilated) interval (get_timestep converts dt / f to raw timeline ticks
+           before returning). Bound the raw interval used by the external-force add-back first. */
         double external_accel = (P[p].GravAccel - P[p].acc_of_nearest_special).norm();
 #ifdef PMGRID
         external_accel += P[p].GravPM.norm(); /* conservative bound; the PM kick itself has its own clock */

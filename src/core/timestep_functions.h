@@ -863,7 +863,12 @@ struct particle_motion_in_arrays {
     KOKKOS_INLINE_FUNCTION void velocity_reflected(int j) const {
         if(pp[i].Type==0) {cell[i].VelPred[j]=pp[i].Vel[j]; cell[i].HydroAccel[j]=0;}
 #ifdef DILATION_FOR_STELLAR_KINEMATICS_ONLY
-        if(pp[i].Type==4) {pp[i].vel_of_nearest_special[j]=-pp[i].vel_of_nearest_special[j]; pp[i].acc_of_nearest_special[j]=-pp[i].acc_of_nearest_special[j];}
+        if(pp[i].Type==4) {
+            pp[i].vel_of_nearest_special[j]=-pp[i].vel_of_nearest_special[j];
+#ifndef STELLAR_DILATION_LOCAL_FRAME
+            pp[i].acc_of_nearest_special[j]=-pp[i].acc_of_nearest_special[j];
+#endif
+        }
 #endif
     }
     KOKKOS_INLINE_FUNCTION void add_reflected_momentum(int j, double mass_for_dp, double vel_before) const {pp[i].dp[j]+=(pp[i].Vel[j]-vel_before)*mass_for_dp;}
