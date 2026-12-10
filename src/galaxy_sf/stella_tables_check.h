@@ -152,18 +152,26 @@ static inline std::string stella_tables_build_env(const char *path)
     hid_t f = H5Fopen(path, H5F_ACC_RDONLY, H5P_DEFAULT);
     if(f < 0) {return out;}
     if(H5Aexists(f, "build_environment") > 0) {
-        hid_t a = H5Aopen(f, "build_environment", H5P_DEFAULT), t = H5Aget_type(a);
-        if(H5Tget_class(t) == H5T_STRING) {
-            if(H5Tis_variable_str(t) > 0) {
-                hid_t m = H5Tcopy(H5T_C_S1); H5Tset_size(m, H5T_VARIABLE); char *v = NULL;
-                if(H5Aread(a, m, &v) >= 0 && v) {out = v; H5free_memory(v);}
-                H5Tclose(m);
-            } else {
-                size_t sz = H5Tget_size(t); std::vector<char> b(sz + 1, 0);
-                if(H5Aread(a, t, b.data()) >= 0) {out = b.data();}
+        hid_t a = H5Aopen(f, "build_environment", H5P_DEFAULT);
+        hid_t t = (a >= 0) ? H5Aget_type(a) : -1;
+        hid_t sp = (a >= 0) ? H5Aget_space(a) : -1;
+        if(t >= 0 && sp >= 0 && H5Sget_simple_extent_npoints(sp) == 1 && H5Tget_class(t) == H5T_STRING) { /* one string: the buffers below hold one */
+            const htri_t variable = H5Tis_variable_str(t);
+            if(variable > 0) {
+                hid_t m = H5Tcopy(H5T_C_S1); char *v = NULL;
+                if(m >= 0 && H5Tset_size(m, H5T_VARIABLE) >= 0 && H5Aread(a, m, &v) >= 0 && v) {out = v; H5free_memory(v);}
+                if(m >= 0) {H5Tclose(m);}
+            } else if(variable == 0) {
+                const size_t sz = H5Tget_size(t);
+                if(sz > 0 && sz <= ((size_t)1 << 20)) {
+                    std::vector<char> b(sz + 1, 0);
+                    if(H5Aread(a, t, b.data()) >= 0) {out = b.data();}
+                }
             }
         }
-        H5Tclose(t); H5Aclose(a);
+        if(sp >= 0) {H5Sclose(sp);}
+        if(t >= 0) {H5Tclose(t);}
+        if(a >= 0) {H5Aclose(a);}
     }
     H5Fclose(f);
     return out;
