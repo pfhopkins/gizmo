@@ -1969,7 +1969,23 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
             if(sidx_flush_pending_motion(idx, /*defer_bvh_sweep=*/use_bvh_sweep) != 0) {return;}
             if(use_bvh_sweep && checked_bulk_fence("sidx_raise_bulk_pre", chunk_max) != 0) {return;}
         }
-        if(!sidx_raise_ws_ensure(chunk_max)) {seg->rebuild_needed = 1; return;}
+        if(!sidx_raise_ws_ensure(chunk_max)) {
+            int fault = 0;
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static) reduction(|:fault) if(n >= 1024)
+#endif
+            for(int k = 0; k < n; k++) {
+                SidxRaiseRecord r_chk;
+                fault |= sidx_prepare_motion_record(r_chk, idx_host[k], source_base, source_end, type_bitmask);
+            }
+            seg->rebuild_needed = 1;
+            sidx_clear_pending_motion();
+            if(fault) {
+                gizmo_request_controlled_stop(7740, "a particle kept in the neighbour index has a velocity that is not finite, "
+                                              "so no search can bound where it is", __FILE__, __LINE__, __FUNCTION__);
+            }
+            return;
+        }
         SidxRaiseRecord *h_rec = g_sidx_raise_ws.h_rec;
         const int h_pinned = g_sidx_raise_ws.h_pinned;
         int any_applied = 0;

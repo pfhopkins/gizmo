@@ -149,10 +149,8 @@ extern "C" int gpu_topology_finalize_father(int n)
             /* else: pseudo-particle — no Father[] entry */
         }
     });
-#if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
     Kokkos::fence();
     gizmo_gpu_check_last_error("topo_father_main", n);
-#endif
 
 
     return 0;
@@ -216,10 +214,8 @@ extern "C" int gpu_topology_finalize_sibling(int n)
         }
         sibling_soa[k] = found;
     });
-#if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
     Kokkos::fence();
     gizmo_gpu_check_last_error("topo_sibling_walk", n);
-#endif
 
     return 0;
 }
@@ -294,10 +290,8 @@ extern "C" int gpu_node_reset_ephemeral(int n)
         Extnodes_uvm[k].sink_dp        = {};
 #endif
     });
-#if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
     Kokkos::fence();
     gizmo_gpu_check_last_error("node_reset_ephemeral", n);
-#endif
     return 0;
 }
 

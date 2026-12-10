@@ -260,9 +260,9 @@ void find_timesteps(void)
         for(long k = 0; k < n_steps; k++) {domain_record_step_work(act[k]);}
     }
 
-#if defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) && (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM > 1)
-    /* Multi-center nuclear zoom maps accretion slots by active-list encounter order;
-     * preserve incremental chain relinking while keeping the parallel timestep pass. */
+#if (defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) && (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM > 1)) || defined(SINK_WIND_SPAWN)
+    /* Multi-center nuclear zoom and SINK_WIND_SPAWN rely on active-list encounter order
+     * within timebins; preserve incremental chain relinking while keeping the parallel timestep pass. */
     const bool bulk_local_rebuild = false;
 #else
     const bool bulk_local_rebuild = use_fused_parallel && (NumPart > 0) && (n_steps > (long)(NumPart / 4));

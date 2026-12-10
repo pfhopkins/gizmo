@@ -233,6 +233,7 @@ static void    *g_hier_shm_base   = NULL;
 static uint64_t g_hier_shm_cap    = 0;
 static uint64_t g_hier_shm_gen    = 0;
 static uint64_t g_hier_shm_failed_cap = UINT64_MAX;
+static int      g_hier_shm_failed_cooldown = 0;
 
 static void hier_shm_win_release(void)
 {
@@ -268,6 +269,7 @@ void gizmo_mpi_allgatherv_hier_finalize(void)
     g_hier_init_done = 0;
     g_hier_eligible  = 0;
     g_hier_shm_failed_cap = UINT64_MAX;
+    g_hier_shm_failed_cooldown = 0;
 }
 
 static void hier_shm_init_once(int ntask, int my_rank)
@@ -570,7 +572,12 @@ static int hier_shm_ensure_cap(uint64_t need_bytes)
     const uint64_t old_cap = g_hier_shm_cap;
     const uint64_t min_req = (need_bytes + 65535ULL) & ~65535ULL;
     if(min_req >= g_hier_shm_failed_cap)
-        return 0;
+    {
+        /* Rank-uniform cooldown: retry transient headroom/mapping failures after 64 calls. */
+        if(++g_hier_shm_failed_cooldown < 64) {return 0;}
+        g_hier_shm_failed_cap = UINT64_MAX;
+        g_hier_shm_failed_cooldown = 0;
+    }
 
     uint64_t req = min_req;
     if(old_cap > 0 && req < old_cap * 2ULL) {req = old_cap * 2ULL;}
@@ -588,6 +595,7 @@ static int hier_shm_ensure_cap(uint64_t need_bytes)
         else
         {
             g_hier_shm_failed_cap = min_req;
+            g_hier_shm_failed_cooldown = 0;
             return 0;
         }
     }
@@ -667,6 +675,7 @@ static int hier_shm_ensure_cap(uint64_t need_bytes)
     }
 
     g_hier_shm_failed_cap = min_req;
+    g_hier_shm_failed_cooldown = 0;
     return 0;
 #endif
 }
