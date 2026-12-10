@@ -129,18 +129,19 @@ void single_star_xfer_detach(struct single_star_xfer &x, const struct particle_d
     try {x.send[target].push_back(r);} catch(const std::bad_alloc&) {x.failed = 1;}
 }
 
-void single_star_xfer_finish(struct single_star_xfer &x, struct particle_data *base, const int *offset_recv, const int *count_recv)
+template <typename I>
+void single_star_xfer_finish(struct single_star_xfer &x, struct particle_data *base, const I *offset_recv, const I *count_recv)
 {
     /* the receiver counts the stars with records it just received; every rank has its buffers before any record moves */
     for(int t = 0; t < NTask && !x.failed; t++) {
-        size_t n = 0; for(int q = 0; q < count_recv[t]; q++) {if(base[offset_recv[t] + q].StarIdx > 0) {n++;}}
+        size_t n = 0; for(I q = 0; q < count_recv[t]; q++) {if(base[offset_recv[t] + q].StarIdx > 0) {n++;}}
         try {x.recv[t].resize(n);} catch(const std::bad_alloc&) {x.failed = 1;}
     }
     int any_failed = 0;
     MPI_Allreduce(&x.failed, &any_failed, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     if(any_failed) { /* the stars arrive without records; the controlled stop follows at the next poll */
         if(x.failed) {printf("GALSF_RESOLVEDISM: rank %d has no memory to exchange star records\n", ThisTask); fflush(stdout); endrun(7823);}
-        for(int t = 0; t < NTask; t++) {for(int q = 0; q < count_recv[t]; q++) {base[offset_recv[t] + q].StarIdx = 0;}}
+        for(int t = 0; t < NTask; t++) {for(I q = 0; q < count_recv[t]; q++) {base[offset_recv[t] + q].StarIdx = 0;}}
         return;
     }
     for(int ngrp = 1; ngrp < (1 << PTask); ngrp++) {
@@ -151,8 +152,10 @@ void single_star_xfer_finish(struct single_star_xfer &x, struct particle_data *b
     }
     for(int t = 0; t < NTask; t++) { /* new local slots, in send order */
         size_t k = 0; struct particle_data *p = base + offset_recv[t];
-        for(int q = 0; q < count_recv[t]; q++) {if(p[q].StarIdx > 0) {p[q].StarIdx = single_star_record_new(&x.recv[t][k]); k++;}}
+        for(I q = 0; q < count_recv[t]; q++) {if(p[q].StarIdx > 0) {p[q].StarIdx = single_star_record_new(&x.recv[t][k]); k++;}}
     }
 }
+template void single_star_xfer_finish<int>(struct single_star_xfer &, struct particle_data *, const int *, const int *);    /* SUBFIND */
+template void single_star_xfer_finish<long>(struct single_star_xfer &, struct particle_data *, const long *, const long *); /* domain_exchange */
 
 #endif
