@@ -2001,6 +2001,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
     if(use_first_compact_kernel) {
         int any_wakeup_host = 0;
         bool wakeup_all_rows_fallback = false;
+        bool first_kernel_fenced = false;
         std::vector<int> wakeup_rows;
         if(num_active > 0) {
             const bool check_wakeup = (g_substep_first_any_inactive_local != 0);
@@ -2195,16 +2196,30 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                     Kokkos::atomic_store(k_any_wakeup, 1);
                 }
             };
+            const size_t geom_pool_bytes = (size_t)g_substep_dev_cells_cap * sizeof(struct transport_substep_cell_compact)
+                                         + (size_t)g_substep_dev_geom_cap * sizeof(struct transport_substep_cell_geom);
+            const bool drop_geom_now = (geom_pool_bytes > GIZMO_SUBSTEP_DEV_POOL_CAP_BYTES);
+            const bool first_async_defer = (g_substep_defer_out_dl && use_direct_cellp && !check_wakeup && !drop_geom_now);
+            if(first_async_defer) {
+                /* Enqueue asynchronously on default in-order stream; the HBM kick kernel
+                 * runs immediately after on the same stream and owns the fence + error check. */
 #ifdef __HIPCC__
-            {
+                Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 2>> first_pol(0, num_active);
+                Kokkos::parallel_for("hydro_substep_first_compact_kernel", first_pol, first_body);
+#else
+                Kokkos::parallel_for("hydro_substep_first_compact_kernel", num_active, first_body);
+#endif
+            } else {
+#ifdef __HIPCC__
                 Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 2>> first_pol(0, num_active);
                 Kokkos::parallel_for("hydro_substep_first_compact_kernel", first_pol, first_body);
                 Kokkos::fence();
                 gizmo_gpu_check_last_error("hydro_substep_first_compact_kernel", num_active);
-            }
 #else
-            gizmo_gpu_kernel_launch("hydro_substep_first_compact_kernel", num_active, first_body);
+                gizmo_gpu_kernel_launch("hydro_substep_first_compact_kernel", num_active, first_body);
 #endif
+                first_kernel_fenced = true;
+            }
 
             if(g_substep_defer_out_dl && use_direct_cellp) {
                 /* Outputs remain in g_substep_dev_out in device HBM for the HBM kick kernel
@@ -2284,10 +2299,15 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 }
             }
         }
-        /* Free sub-step-0 geometry + tb/any markers immediately BEFORE the sparse wakeup pass so
-         * peak HBM never rises on the common path; keep ONLY g_substep_first_row_wakeup alive
-         * when the rare std::bad_alloc chunked fallback needs to stream it. */
-        hydro_substep_first_geom_release(wakeup_all_rows_fallback);
+        /* Release temporary wakeup markers immediately; retain g_substep_dev_geom_cells in the
+         * bounded HBM pool across non-decomp steps (trimmed on domain decomp/teardown) so small/med
+         * steps skip repeated ~145 MB hipMalloc/hipFree churn. */
+        {
+            const size_t geom_pool_bytes = (size_t)g_substep_dev_cells_cap * sizeof(struct transport_substep_cell_compact)
+                                         + (size_t)g_substep_dev_geom_cap * sizeof(struct transport_substep_cell_geom);
+            const bool drop_geom_now = (geom_pool_bytes > GIZMO_SUBSTEP_DEV_POOL_CAP_BYTES);
+            hydro_substep_first_geom_release(wakeup_all_rows_fallback, /*already_fenced=*/first_kernel_fenced, /*free_dev_geom=*/drop_geom_now);
+        }
 
         /* Sparse wakeup-only Riemann pass for rows that actually touched an inactive neighbor j.
          * Preserves bit-for-bit identical P[j].wakeup and NeedToWakeupParticles_local. */

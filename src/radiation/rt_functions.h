@@ -507,6 +507,7 @@ static KOKKOS_INLINE_FUNCTION
 double rt_eqm_dust_temp_solve_impl(int i_id, double T, double Tdust_guess, double dEdt_guess, EvalFn &&eval_dEdt)
 {
     const double Tmax = MAX_DUST_TEMP;
+    const double Tdust_floor = 2.73 / All.cf_atime; // CMB temperature floor
     double T_old, T_lower = 0, T_upper = MAX_REAL_NUMBER, T_secant, Tdust = Tdust_guess;
     double dEdt = dEdt_guess, dEdt_upper = 0, dEdt_lower = 0, fac, scalefac;
     int n_iter = 0;
@@ -514,32 +515,56 @@ double rt_eqm_dust_temp_solve_impl(int i_id, double T, double Tdust_guess, doubl
     if(dEdt == 0) {return Tdust_guess;}
     if(dEdt < 0)
     {
-        scalefac = 0.9;
-        const double Tdust_floor = 2.73 / All.cf_atime; // CMB temperature floor
+        if(Tdust <= Tdust_floor) {return DMAX(Tdust, Tdust_floor);}
         T_upper = DMIN(Tmax, Tdust); dEdt_upper = dEdt_guess;
-        while(dEdt < 0 && Tdust > Tdust_floor && n_iter < MAXITER) {
-            Tdust *= scalefac; Tdust = DMAX(Tdust, Tdust_floor);
-            dEdt = eval_dEdt(Tdust);
-            if(dEdt == 0) {return Tdust;}
-            scalefac *= 0.9;
-            n_iter++;
-        }
-        if(dEdt < 0) {
-            if(n_iter >= MAXITER) {PRINT_WARNING("Dust temperature bracketing (cooling side) failed to converge: ID=%lld iter=%d T=%g Tdust=%g Tfloor=%g dEdt=%g.\n", (long long)i_id, n_iter, T, Tdust, Tdust_floor, dEdt);}
-            return DMAX(Tdust, Tdust_floor);
+    } else {
+        if(Tdust >= Tmax) {return Tmax;}
+        T_lower = Tdust; dEdt_lower = dEdt_guess;
+    }
+
+    /* Unified 1% lockstep probe across cooling and heating lanes: avoids 64-lane
+     * wavefront if/else divergence and wide 10%-jump bracketing on consecutive
+     * substeps where Tdust typically changes by < 1%. Falls back identically to
+     * 0.9 / 1.1 geometric bracketing whenever the root lies beyond +/- 1%. */
+    const double T_probe = (dEdt_guess < 0)
+        ? DMAX(Tdust_floor, 0.99 * Tdust_guess)
+        : DMIN(Tmax, 1.01 * Tdust_guess);
+    dEdt = eval_dEdt(T_probe);
+    if(dEdt == 0) {return T_probe;}
+    Tdust = T_probe;
+    n_iter = 1;
+
+    if(dEdt_guess < 0)
+    {
+        if(dEdt < 0)
+        {
+            scalefac = 0.9;
+            while(dEdt < 0 && Tdust > Tdust_floor && n_iter < MAXITER) {
+                Tdust *= scalefac; Tdust = DMAX(Tdust, Tdust_floor);
+                dEdt = eval_dEdt(Tdust);
+                if(dEdt == 0) {return Tdust;}
+                scalefac *= 0.9;
+                n_iter++;
+            }
+            if(dEdt < 0) {
+                if(n_iter >= MAXITER) {PRINT_WARNING("Dust temperature bracketing (cooling side) failed to converge: ID=%lld iter=%d T=%g Tdust=%g Tfloor=%g dEdt=%g.\n", (long long)i_id, n_iter, T, Tdust, Tdust_floor, dEdt);}
+                return DMAX(Tdust, Tdust_floor);
+            }
         }
         T_lower = Tdust; dEdt_lower = dEdt;
     } else {
-        T_lower = Tdust; dEdt_lower = dEdt_guess;
-        scalefac = 1.1;
-        while(dEdt > 0 && Tdust < Tmax && n_iter < MAXITER) {
-            Tdust *= scalefac; Tdust = DMIN(Tdust, Tmax);
-            dEdt = eval_dEdt(Tdust);
-            if(dEdt == 0) {return Tdust;}
-            scalefac *= 1.1;
-            n_iter++;
+        if(dEdt > 0)
+        {
+            scalefac = 1.1;
+            while(dEdt > 0 && Tdust < Tmax && n_iter < MAXITER) {
+                Tdust *= scalefac; Tdust = DMIN(Tdust, Tmax);
+                dEdt = eval_dEdt(Tdust);
+                if(dEdt == 0) {return Tdust;}
+                scalefac *= 1.1;
+                n_iter++;
+            }
+            if(n_iter >= MAXITER && dEdt > 0) {PRINT_WARNING("Dust temperature bracketing (heating side) failed to converge: ID=%lld iter=%d T=%g Tdust=%g dEdt=%g.\n", (long long)i_id, n_iter, T, Tdust, dEdt); return DMIN(Tdust, Tmax);}
         }
-        if(n_iter >= MAXITER && dEdt > 0) {PRINT_WARNING("Dust temperature bracketing (heating side) failed to converge: ID=%lld iter=%d T=%g Tdust=%g dEdt=%g.\n", (long long)i_id, n_iter, T, Tdust, dEdt); return DMIN(Tdust, Tmax);}
         T_upper = Tdust; dEdt_upper = dEdt;
     }
     if(T_upper == Tmax && dEdt_upper > 0) {return Tmax;}
