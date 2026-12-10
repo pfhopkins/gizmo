@@ -931,6 +931,11 @@ static int hier_shm_ensure_cap(uint64_t need_bytes)
         }
         if(new_base != MAP_FAILED && new_base != NULL)
             munmap(new_base, (size_t) try_req);
+        /* Before retrying exact min_req, run collective headroom preflight after all peers
+         * have unmapped the failed geometric attempt (its node reduction also synchronizes
+         * unmap completion so the leader never reserves min_req while peers still hold req). */
+        if(attempt == 0 && min_req < req && !hier_shm_check_backing_cap(min_req, need_bytes, min_req))
+            break;
     }
 
     hier_shm_win_release();

@@ -902,11 +902,12 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
         g_substep_dev_neighbors = (int *)     gizmo_gpu_alloc_device(ngb_bytes, "tsub_dev_neighbors");
         g_substep_dev_active    = (int *)     gizmo_gpu_alloc_device(act_bytes, "tsub_dev_active");
         if(g_substep_dev_offsets && g_substep_dev_neighbors && g_substep_dev_active) {break;}
-        /* Free any partial CSR allocation; if an idle retained transport pool is still held,
-         * drop it and retry the CSR allocation once before giving up. */
-        if(g_substep_dev_active)    {gizmo_gpu_free_device(g_substep_dev_active);    g_substep_dev_active = nullptr;}
-        if(g_substep_dev_neighbors) {gizmo_gpu_free_device(g_substep_dev_neighbors); g_substep_dev_neighbors = nullptr;}
-        if(g_substep_dev_offsets)   {gizmo_gpu_free_device(g_substep_dev_offsets);   g_substep_dev_offsets = nullptr;}
+        /* Free any partial CSR allocation (never uploaded or read by any kernel yet, so
+         * unfenced release avoids allocating a fence label on the allocation-failure path);
+         * if an idle retained transport pool is still held, drop it and retry once. */
+        if(g_substep_dev_active)    {gizmo_gpu_free_device_unfenced(g_substep_dev_active);    g_substep_dev_active = nullptr;}
+        if(g_substep_dev_neighbors) {gizmo_gpu_free_device_unfenced(g_substep_dev_neighbors); g_substep_dev_neighbors = nullptr;}
+        if(g_substep_dev_offsets)   {gizmo_gpu_free_device_unfenced(g_substep_dev_offsets);   g_substep_dev_offsets = nullptr;}
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
         bool have_idle_pool = (g_substep_dev_cells != nullptr);
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
