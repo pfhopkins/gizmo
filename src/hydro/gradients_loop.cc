@@ -45,6 +45,25 @@
 #ifdef TURB_DIFF_DYNAMIC
 #include "../mesh/ghost_symlist_lifecycle.h"  /* gizmo_ghost_safety_factor */
 #endif
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+#include "../mesh/ghost_writeback.h"
+#include "../mesh/ghost_writeback_ops.h"
+
+/* Mode A: pair counts written to imported ghosts return to their home ranks */
+GHOST_WRITEBACK_BUNDLE_BEGIN(gradients)
+    GHOST_WRITEBACK_GAS_ADD(MetalExchangeNumPairs)
+GHOST_WRITEBACK_BUNDLE_END(gradients)
+
+void GradientsSpec::ghost_writeback_begin(const neighbor_loop_args& /*args*/, const NeighborLoopPlan& /*plan*/)
+{
+    ghost_writeback_begin_bundle(gradients_ghost_writeback_bundle_ptr());
+}
+
+void GradientsSpec::ghost_writeback_end(const neighbor_loop_args& /*args*/, const NeighborLoopPlan& /*plan*/)
+{
+    ghost_writeback_end_bundle(gradients_ghost_writeback_bundle_ptr());
+}
+#endif
 
 #if defined(CBE_INTEGRATOR_ON_GAS_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
 struct cbe_gas_gradient_ghost_payload {
@@ -405,6 +424,9 @@ double GradientsSpec::symmetric_neighbor_radius_scale()
 void GradientsSpec::populate_device_context(const neighbor_loop_args& args,
                                              DeviceContext& ctx)
 {
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    ctx.touched = WakeupDirty;
+#endif
     Aux *aux = nlr_aux<GradientsSpec>(args);
     ctx.grad_iter = (aux != nullptr) ? aux->grad_iter : 0;
 }
@@ -514,6 +536,9 @@ void GradientsSpec::apply_active_writeback(const neighbor_loop_args& args,
     {
         int j, k;
         MAX_ADD(passer[i].MaxDistance, out->MaxDistance, 0);
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+        CellP[i].MetalExchangeNumPairs += out->MetalExchangeNumPairs; WakeupDirty[i] = 1; /* added: neighbours' counts are already in */
+#endif
 #ifdef SOLID_OWN_VELOCITY_GRADIENT
         for(j = 0; j < 3; j++) { for(k = 0; k < 3; k++) { passer[i].SolidVelocityDifferences[j][k] += out->SolidVelocityDifferences[j][k]; passer[i].SolidSeparationMoments[j][k] += out->SolidSeparationMoments[j][k]; } }
         passer[i].GasNeighbours += out->GasNeighbours;

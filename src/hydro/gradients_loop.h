@@ -149,6 +149,9 @@ struct GradientsNeighborData
     int                   j;
     struct particle_data *P;
     struct gas_cell_data *CellP;
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    unsigned char        *touched;   /* WakeupDirty: marks the cells whose pairs were counted */
+#endif
 };
 
 /* Aux carries the legacy `GasGradDataPasser` base pointer + the current
@@ -169,6 +172,9 @@ struct GradientsAux
 struct GradientsDeviceContext : NeighborLoopDeviceContextBase
 {
     int grad_iter;
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    unsigned char *touched;
+#endif
 };
 
 /* ============================================================================
@@ -178,7 +184,11 @@ struct GradientsSpec
 {
     static constexpr const char *loop_name = "gradients";
     static constexpr bool writeback_writes_only_own_particle = true;   /* writes its own P[i]/CellP[i] fields, passer[i] and its own accumulator only */
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::EpsilonAtomic; /* one j-side write: CellP[j].MetalExchangeNumPairs (integer atomic_add, never read back in this kernel) */
+#else
     static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::BitwiseReadonly; /* i-side AccumData only (delegates to gradient_accumulate_neighbor: out-> + local kernel scratch); no j-write, no atomics -> threaded eval bit-identical */
+#endif
 
     /* Symmetric gas-gas topology (matches gizmo_sym_neighbor_list + the
      * legacy gradient_evaluate_gpu CSR consumer). */
@@ -190,10 +200,19 @@ struct GradientsSpec
      * CellP[i].Gradients / GasGradDataPasser[i]). No ghost-writeback. */
     static constexpr WritePattern   write_pattern              = WritePattern::ActiveReduceOnly;
     static constexpr SidxCacheKind  sidx_cache_kind            = SidxCacheKind::GasOnly;
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    /* the pair count of the metal exchange is written to the neighbour: Mode A returns the ghosts' counts to their
+     * home ranks (bundle in gradients_loop.cc); the hydro force loop's ghost refresh then carries the totals back */
+    static constexpr bool           uses_ghost_writeback       = true;
+    static constexpr bool           uses_ghost_write_detector  = true;
+    static void ghost_writeback_begin     (const struct neighbor_loop_args&, const struct NeighborLoopPlan&);
+    static void ghost_writeback_end       (const struct neighbor_loop_args&, const struct NeighborLoopPlan&);
+#else
     static constexpr bool           uses_ghost_writeback       = false;
     static constexpr bool           uses_ghost_write_detector  = false;
+#endif
 
-#ifndef MHD_CONSTRAINED_GRADIENT
+#if !defined(MHD_CONSTRAINED_GRADIENT) && !defined(METALS_EXACT_PAIRWISE_EXCHANGE) /* with the pair count the kernel writes neighbours, which the audit below does not cover */
     /* run_mode_a may chunk this Spec's per-active staging. Audited safe: the
      * pair kernel reads only primitive GQuant fields; apply_active_writeback
      * writes only OUTPUT gradients (CellP[i].Gradients.*) + the separate
@@ -410,6 +429,9 @@ struct GradientsSpec
                                        const ActiveData& /*active*/)
     {
         NeighborData nb{j, ctx.P, ctx.CellP};
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+        nb.touched = ctx.touched;
+#endif
         return nb;
     }
 
@@ -426,6 +448,9 @@ struct GradientsSpec
         if(!active.enabled) return;   /* dead row (Mass<=0 mid-corridor): zero contribution */
 #if defined(HYDRO_MULTIFLUID)
         if (!same_lagrangian_fluid_id(active.FluidType, neighbor.P[neighbor.j].FluidType)) return;
+#endif
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+        neighbor.touched[neighbor.j] = 1; /* byte store of one value: any order gives the same */
 #endif
         struct kernel_GasGrad kernel;
         kernel.h_i = active.local.KernelRadius;
@@ -618,6 +643,9 @@ struct GradientsSpec
 #endif
 
         MERGE_MAX(MaxDistance);
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+        MERGE_ADD(MetalExchangeNumPairs);
+#endif
 
 #if defined(CBE_INTEGRATOR_ON_GAS_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
         for(int ka = 0; ka < 3; ka++)

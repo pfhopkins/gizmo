@@ -139,7 +139,7 @@ struct HydroForceSpec
     static constexpr const char *loop_name = "hydro_force";
     static constexpr bool writeback_writes_only_own_particle = true;   /* writes CellP[i] and its own accumulator only */
     /* Eval-thread tier: j-side writes are CellP[j].dMass (Kokkos::atomic_add,
-     * MFV), P[j].wakeup (Kokkos::atomic_max, order-invariant), NeedToWakeup
+     * MFV), CellP[j].Dyield (atomic_add, METALS_EXACT_PAIRWISE_EXCHANGE), P[j].wakeup (Kokkos::atomic_max, order-invariant), NeedToWakeup
      * (Kokkos::atomic_store 1, idempotent) — all via HYDRO_ATOMIC_* in
      * hydro_functions.h. Only dMass is
      * order-sensitive (FP reduction across concurrent actives -> ulp class);
@@ -353,6 +353,9 @@ struct HydroForceSpec
 #endif
 #if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))
         for(int k = 0; k < NUM_METAL_SPECIES; k++) { local.Metallicity[k] = kp[i].Metallicity[k]; }
+#endif
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+        local.MetalExchangeNumPairs = kc[i].MetalExchangeNumPairs;
 #endif
 #ifdef COSMIC_RAY_FLUID
         for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {

@@ -4,7 +4,8 @@
 /* Wakeup dirty sidecar — acceleration index for process_wake_ups().
  *
  * WakeupDirty[i] is a SUPERSET index over the authoritative P[i].wakeup: when
- * WakeupDirtyValid, it is set for every i<NumPart with P[i].wakeup!=0. False
+ * WakeupDirtyValid, it is set for every i<NumPart with P[i].wakeup!=0. (METALS_EXACT_PAIRWISE_EXCHANGE also
+ * marks the cells its pairs touch, from the gradient pass to the end of the hydro pass.) False
  * positives are allowed (the scan self-clears them); a missed SET is the only
  * correctness hazard. P[i].wakeup stays the sole authoritative wakeup state.
  * The scan reads this contiguous byte array instead of striding fat P[].

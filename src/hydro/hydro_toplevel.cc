@@ -324,7 +324,7 @@ void hydro_final_operations_and_cleanup(void)
 #endif
 
 
-#if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME)) /* update the metal masses from exchange */
+#if (defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))) && !defined(METALS_EXACT_PAIRWISE_EXCHANGE) /* update the metal masses from exchange */
             for(k=0;k<NUM_METAL_SPECIES;k++) {P[i].Metallicity[k] = DMAX(P[i].Metallicity[k] + CellP[i].Dyield[k] / P[i].Mass , 0.01*P[i].Metallicity[k]);}
 #if defined(GALSF_ISMDUSTCHEM_MODEL) /* update the dust masses from exchange: offsets within Dyield match Metallicity layout */
             {int dc0 = ISMDUSTCHEM_SPECIES_OFFSET_IN_METALLICITY; /* base offset for dustchem in Metallicity/Dyield */
@@ -461,6 +461,35 @@ void hydro_final_operations_and_cleanup(void)
 
         } // closes P[i].Type==0 check and so closes loop over particles i
     } // for (loop over active particles) //
+
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE /* owners wrote to inactive neighbours too: apply the exchange of every cell touched, then clear it */
+    long n_floored = 0; double mass_floored = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(+:n_floored,mass_floored)
+#endif
+    for(int i = 0; i < N_gas; i++)
+    {
+        if(!WakeupDirty[i]) {continue;} /* the gradient pass marks every cell whose pairs it counts; a mark without a count belongs to a wakeup */
+        if(!P[i].wakeup) {WakeupDirty[i] = 0;}
+        if(CellP[i].MetalExchangeNumPairs == 0) {continue;}
+        CellP[i].MetalExchangeNumPairs = 0; /* counted anew by the next gradient pass */
+        if(P[i].Type != 0 || P[i].Mass <= 0) {for(int k=0;k<NUM_METAL_SPECIES;k++) {CellP[i].Dyield[k] = 0;} continue;}
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+        double m_metal_ref = CellP[i].MassTrue; /* metal mass is MassTrue*Z, kept by the kick under mass change */
+#else
+        double m_metal_ref = P[i].Mass;
+#endif
+        int floored = 0;
+        for(int k=0;k<NUM_METAL_SPECIES;k++) {
+            if(CellP[i].Dyield[k] == 0) {continue;}
+            double x = P[i].Metallicity[k] + CellP[i].Dyield[k] / m_metal_ref;
+            if(x < 0 && CellP[i].Dyield[k] < 0) {floored = 1; mass_floored -= x * m_metal_ref; x = 0;} /* cannot happen for the bounded diffusive exchange; MFV metal advection follows the mass flux, whose limiter is per pair */
+            P[i].Metallicity[k] = x; CellP[i].Dyield[k] = 0;
+        }
+        n_floored += floored;
+    }
+    if(n_floored > 0) {printf("METALS_EXACT_PAIRWISE_EXCHANGE: task %d floored %ld cells at zero, metal mass added %g (code), Time %.10g\n", ThisTask, n_floored, mass_floored, All.Time);}
+#endif
 
     
 #ifdef TURB_DRIVING
