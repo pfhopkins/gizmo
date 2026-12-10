@@ -7741,6 +7741,7 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
      * when the Spec opts into actives_partition_by_subgroup. Compile-time
      * no-op for Specs that don't. */
     std::vector<unsigned int> partition_expected_bm_key;
+    bool mode_a_iter_stopped = false;
     if constexpr (nlr_spec_actives_partition_by_subgroup_v<Spec>) {
         static_assert(nlr_spec_has_active_subgroup_key_v<Spec>,
                       "Spec::actives_partition_by_subgroup=true requires "
@@ -7931,6 +7932,12 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
         /* A stop agreed in this iteration's exchange: every rank leaves the iterations here, before any
          * result of it is read, and the stop drains at the run's next poll. */
         if (drv.mode_d_lease && drv.mode_d_lease->stopped) break;
+        if (path == DispatchPath::ModeA_GPU_NGL) {
+            int local_stop = (gizmo_controlled_stop_local_reason() != NULL) ? 1 : 0;
+            int global_stop = local_stop;
+            if (NTask > 1) {MPI_Allreduce(&local_stop, &global_stop, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);}
+            if (global_stop) {mode_a_iter_stopped = true; break;}
+        }
 
         /* (b) Per-active Spec::after_iter — collect IterStatus, compact
          * active_set per subgroup, mutate radii on AdjustRadius. */
@@ -8153,7 +8160,8 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
     }
 
     /* ===== Max-iter exceeded check (matches legacy density / ags_density endrun(1155)) ===== */
-    if (drv.iter_index >= Spec::max_iters && drv.global_active_total > 0) {
+    if (!mode_a_iter_stopped && !(drv.mode_d_lease && drv.mode_d_lease->stopped) &&
+        drv.iter_index >= Spec::max_iters && drv.global_active_total > 0) {
         if constexpr (nlr_spec_has_on_max_iter_exceeded_v<Spec>) {
             Spec::on_max_iter_exceeded(drv);
         } else {
@@ -8168,8 +8176,8 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
      * apply_active_writeback are the SUBGROUP'S full active_indices —
      * every active particle gets its converged result written back. */
     for (int sg = 0; sg < args.num_subgroups; sg++) {
-        /* A Mode D exchange of this call ended in an agreed stop: no result is written back. */
-        if (drv.mode_d_lease && drv.mode_d_lease->stopped) break;
+        /* A Mode D or Mode A iteration of this call ended in an agreed stop: no result is written back. */
+        if (mode_a_iter_stopped || (drv.mode_d_lease && drv.mode_d_lease->stopped)) break;
         const NlrSubgroup& sgr = args.subgroups[sg];
         const int n_total = sgr.num_active_local;
         /* This loop is bounded by the subgroup's ORIGINAL active count, not by
