@@ -484,24 +484,30 @@ static int hier_shm_resolve_cgroup_mount(int want_v2, const char *cg_path,
     return found;
 }
 
-static int hier_shm_read_v1_hier_limit(const char *stat_path, unsigned long long *hier_lim_out)
+static void hier_shm_read_v1_hier_limits(const char *stat_path,
+                                         int *have_mem_out, unsigned long long *hier_mem_out,
+                                         int *have_memsw_out, unsigned long long *hier_memsw_out)
 {
+    *have_mem_out = 0;
+    *have_memsw_out = 0;
     FILE *fs = fopen(stat_path, "r");
-    if(!fs) {return 0;}
+    if(!fs) {return;}
     char key[128];
     unsigned long long val = 0;
-    int ok = 0;
     while(fscanf(fs, "%127s %llu", key, &val) == 2)
     {
         if(strcmp(key, "hierarchical_memory_limit") == 0)
         {
-            *hier_lim_out = val;
-            ok = 1;
-            break;
+            *hier_mem_out = val;
+            *have_mem_out = 1;
+        }
+        else if(strcmp(key, "hierarchical_memsw_limit") == 0)
+        {
+            *hier_memsw_out = val;
+            *have_memsw_out = 1;
         }
     }
     fclose(fs);
-    return ok;
 }
 
 static int hier_shm_check_cgroup_headroom(uint64_t req_bytes, uint64_t margin_bytes)
@@ -616,18 +622,26 @@ static int hier_shm_check_cgroup_headroom(uint64_t req_bytes, uint64_t margin_by
         const int leaf_is_root = (cur_rel[0] == '\0' || (cur_rel[0] == '/' && cur_rel[1] == '\0'));
         const int ls_n = snprintf(leaf_stat, sizeof(leaf_stat), "%s%s/memory.stat", mp_pfx, leaf_is_root ? "" : cur_rel);
         if(ls_n <= 0 || (size_t) ls_n >= sizeof(leaf_stat)) {return 0;}
-        unsigned long long leaf_hier_lim = (1ULL << 61);
-        const int have_leaf_hier = hier_shm_read_v1_hier_limit(leaf_stat, &leaf_hier_lim);
+        unsigned long long leaf_hier_lim = (1ULL << 61), leaf_hier_memsw = (1ULL << 61);
+        int have_leaf_hier = 0, have_leaf_memsw = 0;
+        hier_shm_read_v1_hier_limits(leaf_stat, &have_leaf_hier, &leaf_hier_lim,
+                                     &have_leaf_memsw, &leaf_hier_memsw);
         unsigned long long min_visible_lim = (1ULL << 61);
+        unsigned long long min_visible_memsw = (1ULL << 61);
         int verified_any = 0;
         for(;;)
         {
-            char p_lim[1024], p_use[1024];
+            char p_lim[1024], p_use[1024], p_sw_lim[1024], p_sw_use[1024];
             const int is_root = (cur_rel[0] == '\0' || (cur_rel[0] == '/' && cur_rel[1] == '\0'));
             const char *sub = is_root ? "" : cur_rel;
             const int n1 = snprintf(p_lim, sizeof(p_lim), "%s%s/memory.limit_in_bytes", mp_pfx, sub);
             const int n2 = snprintf(p_use, sizeof(p_use), "%s%s/memory.usage_in_bytes", mp_pfx, sub);
-            if(n1 <= 0 || (size_t) n1 >= sizeof(p_lim) || n2 <= 0 || (size_t) n2 >= sizeof(p_use))
+            const int n3 = snprintf(p_sw_lim, sizeof(p_sw_lim), "%s%s/memory.memsw.limit_in_bytes", mp_pfx, sub);
+            const int n4 = snprintf(p_sw_use, sizeof(p_sw_use), "%s%s/memory.memsw.usage_in_bytes", mp_pfx, sub);
+            if(n1 <= 0 || (size_t) n1 >= sizeof(p_lim)
+               || n2 <= 0 || (size_t) n2 >= sizeof(p_use)
+               || n3 <= 0 || (size_t) n3 >= sizeof(p_sw_lim)
+               || n4 <= 0 || (size_t) n4 >= sizeof(p_sw_use))
             {
                 return 0;
             }
@@ -652,14 +666,41 @@ static int hier_shm_check_cgroup_headroom(uint64_t req_bytes, uint64_t margin_by
             {
                 if(lim <= use || (uint64_t)(lim - use) < need) {return 0;}
             }
+            /* Also check combined memory+swap limit when swap accounting is enabled on this kernel. */
+            errno = 0;
+            FILE *fsl = fopen(p_sw_lim, "r");
+            if(fsl)
+            {
+                unsigned long long sw_lim = 0, sw_use = 0;
+                const int ok_swl = (fscanf(fsl, "%llu", &sw_lim) == 1);
+                fclose(fsl);
+                if(!ok_swl) {return 0;}
+                if(sw_lim < min_visible_memsw) {min_visible_memsw = sw_lim;}
+                if(sw_lim < (1ULL << 60))
+                {
+                    FILE *fsu = fopen(p_sw_use, "r");
+                    if(!fsu) {return 0;}
+                    const int ok_swu = (fscanf(fsu, "%llu", &sw_use) == 1);
+                    fclose(fsu);
+                    if(!ok_swu || sw_lim <= sw_use || (uint64_t)(sw_lim - sw_use) < need) {return 0;}
+                }
+            }
+            else if(errno != ENOENT)
+            {
+                return 0; /* memsw file exists but is unreadable: cannot verify combined limit */
+            }
             if(is_root) {break;}
             char *slash = strrchr(cur_rel, '/');
             if(!slash || slash == cur_rel) {cur_rel[0] = '/'; cur_rel[1] = '\0';}
             else {*slash = '\0';}
         }
-        /* Defense-in-depth: if the kernel reports a tighter hierarchical_memory_limit than
-         * any visible ancestor we inspected, a hidden ancestor exists -> decline safely. */
+        /* Defense-in-depth: if the kernel reports a tighter hierarchical limit (mem or memsw)
+         * than any visible ancestor we inspected, a hidden ancestor exists -> decline safely. */
         if(have_leaf_hier && leaf_hier_lim < (1ULL << 60) && leaf_hier_lim < min_visible_lim)
+        {
+            return 0;
+        }
+        if(have_leaf_memsw && leaf_hier_memsw < (1ULL << 60) && leaf_hier_memsw < min_visible_memsw)
         {
             return 0;
         }

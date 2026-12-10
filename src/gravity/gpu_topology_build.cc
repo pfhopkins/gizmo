@@ -1490,8 +1490,19 @@ extern "C" int gpu_leaf_chain_assign_fathers(void)
     int *Father_uvm  = Father;
     int *ctr_dev = topo_counters_dev();
     if(!ctr_dev) {printf("gpu_leaf_chain_assign_fathers: counter alloc failed\n"); return 1;}
+    /* Pre-construct fence labels before submitting work so no std::string allocation can throw
+     * after a kernel is enqueued. */
+    std::string fence_label, rollback_label;
+    try {
+        fence_label.assign("leaf_chain_fathers");
+        rollback_label.assign("leaf_chain_fathers_rollback");
+    } catch(...) {
+        printf("gpu_leaf_chain_assign_fathers: fence label allocation failed\n");
+        return 1;
+    }
     Kokkos::DefaultExecutionSpace ex;
     if(topo_counters_zero(ex, TOPO_CTR_LEAF_BAD, 1) != 0) {
+        topo_drain_or_abort(ex, rollback_label, "gpu_leaf_chain_assign_fathers");
         printf("gpu_leaf_chain_assign_fathers: counter zero failed\n");
         return 1;
     }
@@ -1522,11 +1533,11 @@ extern "C" int gpu_leaf_chain_assign_fathers(void)
                 });
         }
     } catch(...) {
-        topo_drain_or_abort(ex, "leaf_chain_fathers_rollback", "gpu_leaf_chain_assign_fathers");
+        topo_drain_or_abort(ex, rollback_label, "gpu_leaf_chain_assign_fathers");
         return 1;
     }
     int fault = 0;
-    if(topo_counters_get(ex, TOPO_CTR_LEAF_BAD, &fault, 1, "leaf_chain_fathers") != 0) {return 1;}
+    if(topo_counters_get(ex, TOPO_CTR_LEAF_BAD, &fault, 1, fence_label) != 0) {return 1;}
     gizmo_gpu_check_last_error("leaf_chain_fathers", nrec);
 
     if(fault) {
@@ -1575,8 +1586,19 @@ extern "C" int gpu_leaf_chain_materialize(void)
 
     int *ctr_dev = topo_counters_dev();
     if(!ctr_dev) {printf("gpu_leaf_chain_materialize: counter alloc failed\n"); return 1;}
+    /* Pre-construct fence labels before submitting work so no std::string allocation can throw
+     * after a kernel is enqueued. */
+    std::string fence_label, rollback_label;
+    try {
+        fence_label.assign("leaf_chain_link");
+        rollback_label.assign("leaf_chain_link_rollback");
+    } catch(...) {
+        printf("gpu_leaf_chain_materialize: fence label allocation failed\n");
+        return 1;
+    }
     Kokkos::DefaultExecutionSpace ex;
     if(topo_counters_zero(ex, TOPO_CTR_LEAF_BAD, 1) != 0) {
+        topo_drain_or_abort(ex, rollback_label, "gpu_leaf_chain_materialize");
         printf("gpu_leaf_chain_materialize: counter zero failed\n");
         return 1;
     }
@@ -1617,11 +1639,11 @@ extern "C" int gpu_leaf_chain_materialize(void)
                 });
         }
     } catch(...) {
-        topo_drain_or_abort(ex, "leaf_chain_link_rollback", "gpu_leaf_chain_materialize");
+        topo_drain_or_abort(ex, rollback_label, "gpu_leaf_chain_materialize");
         return 1;
     }
     int fault = 0;
-    if(topo_counters_get(ex, TOPO_CTR_LEAF_BAD, &fault, 1, "leaf_chain_link") != 0) {return 1;}
+    if(topo_counters_get(ex, TOPO_CTR_LEAF_BAD, &fault, 1, fence_label) != 0) {return 1;}
     gizmo_gpu_check_last_error("leaf_chain_link", nrec);
 
     if(fault) {
