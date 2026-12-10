@@ -92,7 +92,6 @@ void mechfb_populate_aux_initial(MechFBSpec::Aux& aux,
     aux.n_ghost_alloc          = 0;
     aux.home_touched           = mechfb_get_persistent_home_touched();
     aux.ghost_touched          = {nullptr, nullptr, 0};
-    aux.total_ghost_packs      = 0;
 }
 
 /* ============================================================================
@@ -536,12 +535,7 @@ void MechFBSpec::after_iter_global(const neighbor_loop_args& args,
  *                                               MPI Alltoallv; apply via _add;
  *                                               cleanup_fn zeros d_gas_iter for
  *                                               the next iter.
- *   cleanup_device_context          (end of call): single free of Aux::d_gas_iter.
- *
- * MA-N validation criterion: Aux::total_ghost_packs
- * is incremented in pack_fn via a pointer stored in Ctx, then MPI_Allreduce-
- * summed at end of mechfb_run_iterative. Nonzero proves the path was
- * exercised — "did not abort" alone is not sufficient evidence. */
+ *   cleanup_device_context          (end of call): single free of Aux::d_gas_iter. */
 namespace mechfb_writeback_detail {
 
 /* SSOT field-touch helpers. Gating mirrored 1:1 against MechFBGasDelta in
@@ -618,9 +612,8 @@ struct Ctx {
     struct MechFBTouchedList  ghost_touched;       /* mirror of aux->ghost_touched         */
     int                       num_local_gas;       /* = aux->num_local_gas (apply bound)   */
     int                       num_ghosts;          /* set by snapshot_fn                   */
-    long long                *total_ghost_packs;   /* points into aux->total_ghost_packs   */
 };
-static Ctx s_ctx{nullptr, nullptr, {nullptr, nullptr, 0}, {nullptr, nullptr, 0}, 0, 0, nullptr};
+static Ctx s_ctx{nullptr, nullptr, {nullptr, nullptr, 0}, {nullptr, nullptr, 0}, 0, 0};
 
 static void snapshot_fn(void * /*vctx — using static s_ctx*/, int num_ghosts, int /*num_local*/) {
     /* Pre-kernel hook. d_gas_iter is zeroed in reset_per_iter_device_context
@@ -641,7 +634,6 @@ static void pack_fn(void * /*vctx*/, int g, int /*num_local*/, void *out) {
     Wire *w = static_cast<Wire*>(out);
     w->home_index = ghost_get_home_index()[g];
     w->delta      = s_ctx.d_gas_iter[g];                /* trivially-copyable */
-    if (s_ctx.total_ghost_packs) (*s_ctx.total_ghost_packs)++;
 }
 
 static void apply_fn(void * /*vctx*/, const void *in) {
@@ -716,10 +708,7 @@ static const struct ghost_writeback_callback callback = {
 };
 
 static const struct ghost_writeback_callback *const raw_cbs[] = { & callback, nullptr };
-/* loop_name = nullptr: mechfb already prints its own MA-N evidence via
- * Aux::total_ghost_packs at end of mechfb_run_iterative. Silent here avoids
- * duplicating that line. Future cleanup could retire the bespoke counter
- * and adopt the generic print by setting loop_name = "mechfb". */
+/* loop_name = nullptr: silent writeback bundle (no per-call diagnostic collective/print). */
 static const struct ghost_writeback_bundle bundle = { raw_cbs, 1, nullptr };
 
 }  /* namespace mechfb_writeback_detail */
@@ -739,7 +728,6 @@ void MechFBSpec::ghost_writeback_begin(const neighbor_loop_args& args,
     mechfb_writeback_detail::s_ctx.home_touched      = aux ? aux->home_touched          : MechFBTouchedList{nullptr, nullptr, 0};
     mechfb_writeback_detail::s_ctx.ghost_touched     = aux ? aux->ghost_touched         : MechFBTouchedList{nullptr, nullptr, 0};
     mechfb_writeback_detail::s_ctx.num_local_gas     = aux ? aux->num_local_gas         : 0;
-    mechfb_writeback_detail::s_ctx.total_ghost_packs = aux ? &aux->total_ghost_packs    : nullptr;
     /* num_ghosts is set by snapshot_fn inside begin_bundle (it's passed as the
      * runner-side ghost_get_num_ghosts() snapshot). */
     ghost_writeback_begin_bundle(&mechfb_writeback_detail::bundle);
@@ -1007,8 +995,6 @@ void mechfb_reset_one_gas_delta(struct MechFBGasDelta *p, int j) {
  *   MULTI-RANK Mode A — ghost-side writes land in d_gas_iter (allocated per
  *      iter from ghost_get_num_ghosts()) and are shipped to their home ranks
  *      by the MechFBGasDelta ghost-writeback bundle in this file.
- *      Aux::total_ghost_packs counts the records sent and is the evidence
- *      that cross-rank coupling actually happened.
  *   MULTI-RANK Mode B — held by the collective-symmetry invariant (every rank
  *      enters with num_subgroups=1 even if local num_active=0).
  */
@@ -1049,23 +1035,6 @@ void mechfb_run_iterative(int *active_list, int num_active,
     args.ghost_safety_factor = gizmo_ghost_safety_factor();
 
     run_neighbor_loop_iterative<MechFBSpec>(args);
-
-    /* Validation readout — proves the multi-rank Mode A
-     * ghost-writeback path was actually exercised. MA-N pass criterion:
-     * total > 0 in at least one mechfb call ("did not abort" is not
-     * sufficient evidence). Single-rank / Mode B:
-     * always 0 (no ghost imports). Cheap one-shot Allreduce + rank-0 print. */
-    {
-        long long local_packs = aux.total_ghost_packs;
-        long long global_packs = 0;
-        MPI_Allreduce(&local_packs, &global_packs, 1, MPI_LONG_LONG, MPI_SUM,
-                       MPI_COMM_WORLD);
-        if (global_packs > 0 && ThisTask == 0) {
-            fprintf(stdout, "[mechfb] ghost-writeback packs this call: total=%lld\n",
-                    global_packs);
-            fflush(stdout);
-        }
-    }
 }
 
 #endif /* GALSF_FB_MECHANICAL */

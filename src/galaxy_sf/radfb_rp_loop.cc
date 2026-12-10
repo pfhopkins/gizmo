@@ -526,23 +526,23 @@ void RadFBRPSpec::ghost_writeback_end(const neighbor_loop_args& args,
  * available and none emitting is exactly what columns (2) and (3) exist to show, and
  * skipping it would leave the log silent on the case it was added to expose. Every
  * rank must reach the reduce, so both call sites are on paths every rank takes. */
-static void radfb_rp_write_momwinds_log(int num_firing_local)
+static void radfb_rp_write_momwinds_log(const double glob_pre[4], int ran_runner)
 {
-    double loc_tot[8] = {radfb_rp_log_n_checked,   (double) num_firing_local,
-                         radfb_rp_log_sum_radius,  radfb_rp_log_mom_supply,
-                         radfb_rp_log_n_touched,   radfb_rp_log_mom_coupled,
-                         radfb_rp_log_sum_v_kick,  radfb_rp_log_sum_taufac};
-    double glob_tot[8] = {0,0,0,0,0,0,0,0};
-    MPI_Reduce(loc_tot, glob_tot, 8, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    double glob_post[4] = {0.0, 0.0, 0.0, 0.0};
+    if (ran_runner) {
+        double loc_post[4] = {radfb_rp_log_n_touched, radfb_rp_log_mom_coupled,
+                              radfb_rp_log_sum_v_kick, radfb_rp_log_sum_taufac};
+        MPI_Reduce(loc_post, glob_post, 4, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    }
     if (ThisTask != 0) {return;}
 
-    const double n_checked  = glob_tot[0], n_firing    = glob_tot[1];
-    const double sum_radius = glob_tot[2], mom_supply  = glob_tot[3];
-    const double n_touched  = glob_tot[4], mom_coupled = glob_tot[5];
-    const double sum_v      = glob_tot[6];
+    const double n_checked  = glob_pre[0],  n_firing    = glob_pre[1];
+    const double sum_radius = glob_pre[2],  mom_supply  = glob_pre[3];
+    const double n_touched  = glob_post[0], mom_coupled = glob_post[1];
+    const double sum_v      = glob_post[2];
     const double avg_radius = sum_radius  / (MIN_REAL_NUMBER + n_firing);
     const double avg_v      = sum_v       / (MIN_REAL_NUMBER + n_touched);
-    const double avg_taufac = glob_tot[7] / (MIN_REAL_NUMBER + mom_coupled);
+    const double avg_taufac = glob_post[3] / (MIN_REAL_NUMBER + mom_coupled);
     fprintf(FdMomWinds, "%.16g %g %g %g %g %g %g %g %g \n",
             All.Time, n_checked, n_firing, n_touched, avg_radius,
             mom_supply, mom_coupled, avg_v, avg_taufac);
@@ -650,13 +650,15 @@ void radiation_pressure_winds_consolidated(void)
     }
     const int num_active = (int)active_src.size();
 
-    /* Collective-symmetry: every rank must enter the runner so MPI
-     * collectives inside (ghost_exchange, Allreduce, Alltoallv) stay in
-     * lockstep. The runner accepts num_active=0 as a no-op participant.
-     * Short-circuit ONLY if globally zero firing sources. */
-    int any_local = (num_active > 0) ? 1 : 0, any_active = 0;
-    MPI_Allreduce(&any_local, &any_active, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-    if (!any_active) {radfb_rp_write_momwinds_log(num_active); return;}
+    /* Collective-symmetry + pre-work log sums in one Allreduce: every rank
+     * agrees on global firing count (exact in IEEE-754 double up to 2^53).
+     * Short-circuit ONLY if globally zero firing sources, skipping both the
+     * runner and the post-work diagnostic Reduce (post-work totals are 0). */
+    const double loc_pre[4] = {radfb_rp_log_n_checked, (double) num_active,
+                               radfb_rp_log_sum_radius, radfb_rp_log_mom_supply};
+    double glob_pre[4] = {0.0, 0.0, 0.0, 0.0};
+    MPI_Allreduce(loc_pre, glob_pre, 4, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    if (glob_pre[1] <= 0.0) {radfb_rp_write_momwinds_log(glob_pre, /*ran_runner=*/0); return;}
 
     /* Aux carries non-owning pointers to the toplevel-owned active arrays.
      * iter_index is set by reset_per_iter_device_context on every iter.
@@ -690,7 +692,7 @@ void radiation_pressure_winds_consolidated(void)
 
     run_neighbor_loop_iterative<RadFBRPSpec>(args);
 
-    radfb_rp_write_momwinds_log(num_active);
+    radfb_rp_write_momwinds_log(glob_pre, /*ran_runner=*/1);
 
     /* host_locals + active_src are stack-local std::vectors; their lifetime
      * extends through the runner call. apply_active_writeback reads

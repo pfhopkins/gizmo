@@ -589,12 +589,17 @@ void HII_heating_singledomain(void)    /* this version of the HII routine only c
         }
     }
 
-    /* Collective dispatch: all ranks must agree on which path runs, since the
-     * GPU path's ghost_exchange is collective. */
-    const long long num_src = (long long)src.size();
-    long long global_num_src = 0;   /* compared against the threshold, and can exceed 2^31 */
-    MPI_Allreduce(&num_src, &global_num_src, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    /* Collective dispatch + pre-work census in one Allreduce: all ranks agree
+     * on global_num_src (exact in IEEE-754 double up to 2^53), and on quiet
+     * steps with zero firing sources the post-work diagnostic Reduce is skipped
+     * because total_m_ionized / total_N_ionized / avg_RHII are identically 0. */
+    const double loc_pre[3] = {(double)src.size(), stats.total_N_ionizing_part, stats.total_Ndot_ionizing};
+    double glob_pre[3] = {0.0, 0.0, 0.0};
+    MPI_Allreduce(loc_pre, glob_pre, 3, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    const long long global_num_src = (long long)glob_pre[0];
 
+    double totMPI_N_ionizing_part = glob_pre[1], totMPI_Ndot_ionizing = glob_pre[2];
+    double totMPI_m_ionized = 0.0, totMPI_N_ionized = 0.0, totMPI_avg_RHII = 0.0;
     if(global_num_src > 0) {
         int threshold = gizmo_nlr_modeb_threshold_sum_for("hii", /*spec_default=*/256);
         if(global_num_src <= threshold) {
@@ -602,14 +607,13 @@ void HII_heating_singledomain(void)    /* this version of the HII routine only c
         } else {
             hii_gpu_path(src, uion, stats);
         }
+        double loc_post[3] = {stats.total_m_ionized, stats.total_N_ionized, stats.avg_RHII};
+        double glob_post[3] = {0.0, 0.0, 0.0};
+        MPI_Reduce(loc_post, glob_post, 3, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+        totMPI_m_ionized = glob_post[0];
+        totMPI_N_ionized = glob_post[1];
+        totMPI_avg_RHII  = glob_post[2];
     }
-
-    double loc_hii[5] = {stats.total_N_ionizing_part, stats.total_Ndot_ionizing,
-                         stats.total_m_ionized, stats.total_N_ionized, stats.avg_RHII};
-    double glob_hii[5] = {0, 0, 0, 0, 0};
-    MPI_Reduce(loc_hii, glob_hii, 5, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
-    double totMPI_N_ionizing_part = glob_hii[0], totMPI_Ndot_ionizing = glob_hii[1],
-           totMPI_m_ionized = glob_hii[2], totMPI_N_ionized = glob_hii[3], totMPI_avg_RHII = glob_hii[4];
     if(ThisTask == 0)
     {
         if(totMPI_N_ionizing_part>0)

@@ -1486,6 +1486,12 @@ struct neighbor_loop_args {
                                   * to enforce coherent Mode A/B across all
                                   * corridor consumers — cellcorrections/gradients/
                                   * hydro_force as they are runner-ported). */
+    bool global_active_known_nonempty = false;
+                                 /* Collective-symmetric caller guarantee that at least
+                                  * one rank has num_active > 0. When dispatch_override
+                                  * forces Mode B, lets the runner skip its redundant
+                                  * global-zero-active Allreduce while keeping the
+                                  * exact same non-empty execution path. */
 };
 
 /* Effective neighbor-type mask for a non-iterative run_neighbor_loop call:

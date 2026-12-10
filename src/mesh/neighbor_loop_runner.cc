@@ -1923,8 +1923,9 @@ static void mode_b_remote_evaluate_into_buffer(
 
     /* ---- PEER round loop (streaming). Build a CommChunkSize-bounded batch of
      * query envelopes from actives[cursor..N), exchange+evaluate+reply, advance
-     * cursor, iterate until every rank is drained (legacy do/while +
-     * Allreduce(ndone), code_block_xchange_perform_ops.h:9-191). Bounds total
+     * cursor, iterate until every rank is drained (each round piggybacks its
+     * `cursor < N` continuation flag onto the count Alltoall so all ranks agree
+     * on the exact round count without an extra trailing Allreduce). Bounds total
      * in-flight export envelopes so forced-Mode-B is memory-safe at large
      * N_active. This caps the SENDER side only; the full large-N fix needs
      * receiver group staging.
@@ -1948,9 +1949,12 @@ static void mode_b_remote_evaluate_into_buffer(
 
     long long diag_export_qr = 0, diag_node_appends = 0;   /* scalar export volume (NLR diag) */
     int cursor = 0;
-    int ndone  = 0;
+    int any_more_rounds = 0;
+    using XReply = ReplyEnvelope;
+    ModeBBoundedExchange<Envelope, XReply> xch;
 
     do {
+        any_more_rounds = 0;
         long long round_env_count = 0;
         std::vector<std::vector<Envelope>> queries_per_peer(nt);
 
@@ -2032,9 +2036,10 @@ static void mode_b_remote_evaluate_into_buffer(
         }
 
         /* Stage 4: exchange queries. Every rank participates even if it queued
-         * 0 this round (peers may target this rank's pool); the Allreduce(ndone)
-         * at the round's end keeps every rank's round count equal, so the
-         * exchange stays balanced. begin() posts ALL query-payload Isends + ALL
+         * 0 this round (peers may target this rank's pool); `my_more_rounds`
+         * (`cursor < N`, final before `begin()`) is piggybacked onto the count
+         * Alltoall so every rank agrees on the exact round count without an
+         * extra end-of-round Allreduce. begin() posts ALL query-payload Isends + ALL
          * reply Irecvs up front; the receiver then stages, evaluates, and
          * answers incoming queries in memory-bounded WHOLE-PEER groups (the
          * legacy import sub-chunk loop, code_block_xchange_perform_ops.h:96-174)
@@ -2045,10 +2050,9 @@ static void mode_b_remote_evaluate_into_buffer(
          * NTask. Peers are consumed in ascending rank order, so the
          * concatenated per-group evaluation sequence — and the post-loop reply
          * merge — keep the exact pre-group order (matters for j-writing specs). */
-        using XReply = ReplyEnvelope;
-        ModeBBoundedExchange<Envelope, XReply> xch;
+        const int my_more_rounds = (cursor < N) ? 1 : 0;
         {
-            xch.begin(queries_per_peer);
+            xch.begin(queries_per_peer, my_more_rounds, &any_more_rounds);
         }
         const size_t group_budget_bytes = comm_chunk_bytes();
 
@@ -2192,16 +2196,10 @@ static void mode_b_remote_evaluate_into_buffer(
             }
         }
 
-        /* Termination (legacy 186-191): done when my cursor drained; the SUM
-         * Allreduce makes every rank run the SAME number of rounds so the
-         * per-round query/reply exchanges stay collective-balanced. Ranks that
-         * finished sending keep entering as 0-send receivers for peers still
-         * draining. */
-        int ndone_flag = (cursor >= N) ? 1 : 0;
-        {
-            MPI_Allreduce(&ndone_flag, &ndone, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-        }
-    } while(ndone < NTask);
+        /* Termination: `any_more_rounds` was computed collectively in `xch.begin()`
+         * from each rank's final post-packing `cursor < N`, so every rank executes
+         * the exact same number of rounds without an extra trailing Allreduce. */
+    } while(any_more_rounds);
 
 
 
@@ -4195,12 +4193,15 @@ void run_neighbor_loop(const neighbor_loop_args& args_in)
         selected_mode = nlr_select_mode<Spec>(sum_act, max_act);
         select_mode_b = (selected_mode == NlrMode::B);
     } else if(force_b) {
-        /* Forced Mode B skipped the dispatch Allreduce; the globally-zero-active
-         * return below still needs the global count, so it is done here. */
-        const long long local_act_64 = args.num_active;
-        long long sum_act = 0;
-        MPI_Allreduce(&local_act_64, &sum_act, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-        global_num_active = sum_act;
+        /* Forced Mode B skipped the dispatch Allreduce; only run the global
+         * active-count Allreduce when the caller has not already proved the
+         * active set is globally non-empty (leaving global_num_active = -1). */
+        if(!args.global_active_known_nonempty) {
+            const long long local_act_64 = args.num_active;
+            long long sum_act = 0;
+            MPI_Allreduce(&local_act_64, &sum_act, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+            global_num_active = sum_act;
+        }
     }
     /* Globally-zero-active call: do NO neighbor work. global_num_active is the
      * dispatch Allreduce of active particles (set on the threshold + force-B
@@ -7922,9 +7923,11 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
     if (force_mode == NlrForceMode::A) {
         path = DispatchPath::ModeA_GPU_NGL;
     } else if (force_mode == NlrForceMode::B) {
-        const long long local_act_64 = args.num_active;
-        MPI_Allreduce(&local_act_64, &global_active_sum, 1,
-                      MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        if (!args.global_active_known_nonempty) {
+            const long long local_act_64 = args.num_active;
+            MPI_Allreduce(&local_act_64, &global_active_sum, 1,
+                          MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        }
         path = DispatchPath::ModeB_HostWalker;
     } else {
         /* Threshold dispatch: Allreduce sum + max of base args.num_active

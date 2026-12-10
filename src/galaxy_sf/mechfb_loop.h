@@ -216,13 +216,6 @@ struct MechFBSpec {
         struct MechFBTouchedList     home_touched;              /* borrowed from persistent home buffer */
         struct MechFBTouchedList     ghost_touched;             /* owned by Aux alongside d_gas_iter */
 
-        /* MA-N validation counter: incremented in callback pack_fn each time a
-         * ghost-side MechFBGasDelta entry is shipped. End of mechfb_run_iterative
-         * MPI_Allreduce-sums across ranks and rank-0 prints; nonzero proves the
-         * new Mode-A-multi-rank ghost-writeback path was actually exercised
-         * ("did not abort" alone is not sufficient evidence). */
-        long long                    total_ghost_packs;
-
     };
 
     /* ====================================================================
@@ -289,7 +282,7 @@ struct MechFBSpec {
      * mechfb_writeback_detail (mechfb_loop.cc) ships nonzero ghost-side
      * MechFBGasDelta entries to home ranks. ghost_writeback_begin populates
      * the bundle's Ctx from Aux (d_gas_iter, LocalGasMechFBInfoTemp,
-     * num_local_gas, total_ghost_packs counter); the Mode-A dispatcher
+     * num_local_gas); the Mode-A dispatcher
      * guarantees pair-kernel completion (Kokkos::fence) before invoking
      * ghost_writeback_end, which then calls _end_bundle to pack/MPI/apply via
      * mechfb_gas_delta_{nonzero,zero,add} helpers (TU-local in mechfb_loop.cc;
