@@ -384,6 +384,11 @@ static inline void gizmo_mpi_allgatherv_typed(const void *sendbuf,
             return;
         }
         free(heap_prefix);
+        /* If prefix allocation failed or layout fell back out of recursive doubling on
+         * MPI_COMM_WORLD, release any retained shared-memory mapping collectively before
+         * the broadcast/ring fallback begins touching destination receive pages. */
+        if(comm == MPI_COMM_WORLD)
+            gizmo_mpi_allgatherv_hier_release_retained();
     }
 
     /* Few-contributor sparse fallback: bounded broadcasts beat P-1 ring hops on large non-pow2 comms. */

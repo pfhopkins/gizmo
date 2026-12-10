@@ -537,7 +537,8 @@ integertime tree_lifetime_dti(void) {return g_tree_lifetime_dti;}
 double tree_lifetime_drift(void) {return g_tree_lifetime_drift;}
 
 
-static int force_exchange_pseudodata_preflight_local(void);
+static int force_exchange_pseudodata_total_leaves(int segments);
+static int force_exchange_pseudodata_preflight_local(int total_leaves);
 
 int force_treebuild(int npart, struct unbind_data *mp)
 {
@@ -762,7 +763,9 @@ let_build_attempt:
      * (and mirror to AoS for force_exchange_pseudodata / force_treeupdate_pseudos
      * which still run on CPU). */
     if(!gizmo_controlled_stop_local_reason() && gpu_force_flag_localnodes() != 0) {endrun(90000071);}
-    if(!gizmo_controlled_stop_local_reason()) {(void) force_exchange_pseudodata_preflight_local();}
+    if(!gizmo_controlled_stop_local_reason()) {
+        (void) force_exchange_pseudodata_preflight_local(force_exchange_pseudodata_total_leaves(All.DomainSegmentsPerRank));
+    }
     gizmo_exit_bad_stop_if_requested("treebuild:after_leaf_materialize");
     /* Non-blocking overlap: post the pseudo-data Iallgathervs first, then run the
      * LET MPI round concurrently, then wait/unpack pseudo-data and resum.
@@ -1467,6 +1470,8 @@ void force_exchange_pseudodata_issue(void) {force_exchange_pseudodata_post(0, /*
  * blocking=1 (moment refresh), sparse >GIZMO_ALLGATHERV_P2P_SPARSE_BYTES, dense power-of-2
  * >GIZMO_ALLGATHERV_P2P_DENSE_BYTES, or >INT_MAX totals use gizmo_mpi_allgatherv_typed();
  * smaller/non-power-of-2 nonblocking dense calls overlap a single MPI_Iallgatherv(MPI_BYTE). */
+static int pseudo_preflight_leaves = -1;
+
 static int force_exchange_pseudodata_total_leaves(int segments)
 {
     int total_leaves = 0;
@@ -1482,9 +1487,9 @@ static int force_exchange_pseudodata_total_leaves(int segments)
     return total_leaves;
 }
 
-static int force_exchange_pseudodata_preflight_local(void)
+static int force_exchange_pseudodata_preflight_local(int total_leaves)
 {
-    const int total_leaves = force_exchange_pseudodata_total_leaves(All.DomainSegmentsPerRank);
+    pseudo_preflight_leaves = total_leaves;
     const size_t n_dm = (size_t)(total_leaves > 0 ? total_leaves : 1);
     const size_t dm_bytes = gizmo_mymalloc_rounded_size(n_dm * sizeof(struct DomainNODE));
     const size_t rk_bytes = gizmo_mymalloc_rounded_size((size_t)NTask * sizeof(int));
@@ -1511,11 +1516,14 @@ static void force_exchange_pseudodata_post(int blocking, int already_preflighted
     pseudo_segments_pending = segments;
     pseudo_request_pending = MPI_REQUEST_NULL;
 
-    const int total_leaves = force_exchange_pseudodata_total_leaves(segments);
+    const int total_leaves = (already_preflighted && pseudo_preflight_leaves >= 0)
+        ? pseudo_preflight_leaves : force_exchange_pseudodata_total_leaves(segments);
+    pseudo_preflight_leaves = -1;
     const size_t n_dm = (size_t)(total_leaves > 0 ? total_leaves : 1);
     if(!already_preflighted)
     {
-        if(!gizmo_controlled_stop_local_reason()) {(void) force_exchange_pseudodata_preflight_local();}
+        if(!gizmo_controlled_stop_local_reason()) {(void) force_exchange_pseudodata_preflight_local(total_leaves);}
+        pseudo_preflight_leaves = -1;
         gizmo_exit_bad_stop_if_requested("refresh:pseudo_staging_oom");
     }
 
@@ -5114,17 +5122,17 @@ void force_refresh_node_moments(void)
             Extnodes[no].sink_dp = {};   /* sink_pos/sink_vel are set fresh by the moment pass */
 #endif
         }
-        /* Rank-local GPU refresh steps: on failure set a soft bad-stop and
-         * fall through force_exchange_pseudodata (matched, topology-driven);
-         * the gravtree:after_refresh_moments poll drains before the walk. */
-        if(gpu_moment_refresh(-1) != 0)          {endrun(90000086);}
+        /* Rank-local GPU refresh steps: on failure set a soft bad-stop, skip
+         * remaining local tree/device work, and fall through force_exchange_pseudodata
+         * so every rank reaches its collective stop poll cleanly. */
+        if(!gizmo_controlled_stop_local_reason() && gpu_moment_refresh(-1) != 0) {endrun(90000086);}
         /* Mode B: re-seed per-type bands; gpu_moment_refresh wrote scalar
          * hmax to AoS but not per-type. Without this, hmax_per_type[] are
          * left at zero by the GPU bypass and Mode B's SYMMETRIC walker
          * over-prunes (observed as lost neighbours). */
-        force_refresh_hmax_per_type(Numnodestree);
+        if(!gizmo_controlled_stop_local_reason()) {force_refresh_hmax_per_type(Numnodestree);}
         int flag_failed = 0;
-        if(gpu_force_flag_localnodes() != 0)     {endrun(90000087); flag_failed = 1;}
+        if(!gizmo_controlled_stop_local_reason() && gpu_force_flag_localnodes() != 0) {endrun(90000087); flag_failed = 1;}
         int pseudo_status = force_exchange_pseudodata();
         /* skip dependent pseudo-update on an unmatched complete or a post stopped part-way (soft bad-stop set);
          * drains at gravtree:after_refresh_moments. */
