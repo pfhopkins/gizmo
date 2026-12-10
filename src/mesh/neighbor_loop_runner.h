@@ -582,11 +582,12 @@ constexpr ModeAPairAssignment nlr_mode_a_pair_policy() {
 
 /* Team widths for TeamRowReduce, in lanes per row.
  *
- * The two targets are properties of the neighbor-count physics, not of any
- * device: a measured row-length census over FIRE, FIF and evrard put the
- * symmetric corridor at a median of 102-144 neighbors per row with under 1% of
- * rows below 64, and put 92.8% (FIRE) / 99.5% (FIF) of one-way density pair work
- * in rows of at least 32.
+ * The two targets are upper bounds from neighbor-count physics: dense symmetric
+ * corridors can exceed 64 neighbors per row (so NLR_TEAM_WIDTH_SYMMETRIC=64
+ * remains the ceiling and matches HIP's 64-lane wavefront), while exact-filtered
+ * symmetric CSRs on FIRE/FIF often average ~34-37 neighbors/row, for which
+ * nlr_mode_a_call_team_width narrows CUDA launches to a single 32-lane warp
+ * when mean row length <= 48. One-way density pair work averages ~32+ neighbors.
  *
  * The fat-accumulator cap is a different kind of number and is deliberately not
  * dressed up as anything else: it is a SPILL HEURISTIC, and a blunt one. A lane

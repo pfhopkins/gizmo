@@ -765,14 +765,14 @@ static void collect_candidates_for_remote_queries(
 }
 
 /* Drift each query's walk candidates to the current time and keep exactly its neighbours at their
- * current positions (mode_b_drift_and_filter_candidates).  query_at(aa, pos, h_q) must give the query
- * that list was walked with; every query is read before any candidate is drifted, since a query's own
- * particle may be another query's candidate.  Serial, as drift_particle requires; drift_particle
- * returns at once for a particle already current, so one reached by several queries is drifted once.
- * It runs only after every walk has finished (the walks' OpenMP loop ends in its barrier), so no particle
- * is drifted while a walk reads its clock and position -- which is why the walker's leaf reads them
- * plainly.  Drifting candidates while walks are still running would need deduplication across threads
- * and a synchronised clock and position, not just a different load in the leaf. */
+ * current positions.  query_at(aa, pos, h_q) must give the query that list was walked with; every
+ * query is read before any candidate is drifted, since a query's own particle may be another
+ * query's candidate.  Distinct stale candidates are collected and drifted in parallel
+ * (mode_b_drift_distinct_candidates), followed by parallel read-only filtering
+ * (mode_b_filter_candidates_post_drift); on OOM before drifting, the fallback drifts and filters
+ * per query serially via mode_b_drift_and_filter_candidates.  This runs only after every walk has
+ * finished (the walks' OpenMP loop ends in its barrier), so no particle is drifted while a walk
+ * reads its clock and position -- which is why the walker's leaf reads them plainly. */
 template <typename Spec, typename QueryAt>
 static void drift_and_filter_candidates(std::vector<std::vector<int>>& per_active_cands,
                                         unsigned int neighbor_type_mask,
@@ -780,16 +780,34 @@ static void drift_and_filter_candidates(std::vector<std::vector<int>>& per_activ
 {
     const double jscale = nlr_spec_symmetric_j_radius_scale<Spec>();
     const size_t n_queries = per_active_cands.size();
+    if(n_queries == 0) return;
     std::vector<double> queries(4 * n_queries);   /* pos[3], h_q per query */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n_queries))
+#endif
     for(size_t aa = 0; aa < n_queries; aa++) {
         if(per_active_cands[aa].empty()) continue;
         query_at((int)aa, &queries[4 * aa], queries[4 * aa + 3]);
     }
-    for(size_t aa = 0; aa < n_queries; aa++) {
-        std::vector<int>& v = per_active_cands[aa];
-        if(v.empty()) continue;
-        mode_b_drift_and_filter_candidates(&queries[4 * aa], queries[4 * aa + 3], neighbor_type_mask,
-                                           Spec::search_mode, Spec::radius_policy, jscale, v);
+    if(mode_b_drift_distinct_candidates(per_active_cands) == 0) {
+        const int chunk = gizmo_omp_particle_chunk((long long)n_queries);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, chunk) if(gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, (long long)n_queries))
+#endif
+        for(size_t aa = 0; aa < n_queries; aa++) {
+            std::vector<int>& v = per_active_cands[aa];
+            if(v.empty()) continue;
+            mode_b_filter_candidates_post_drift(&queries[4 * aa], queries[4 * aa + 3], neighbor_type_mask,
+                                                Spec::search_mode, Spec::radius_policy, jscale, v);
+        }
+    } else {
+        /* OOM fallback: drift + dirty-mark + filter atomically per query without partial state. */
+        for(size_t aa = 0; aa < n_queries; aa++) {
+            std::vector<int>& v = per_active_cands[aa];
+            if(v.empty()) continue;
+            mode_b_drift_and_filter_candidates(&queries[4 * aa], queries[4 * aa + 3], neighbor_type_mask,
+                                               Spec::search_mode, Spec::radius_policy, jscale, v);
+        }
     }
 }
 
@@ -948,6 +966,9 @@ static void build_self_actives_host_pre_drift(
     typename Spec::ActiveData *actives_out)
 {
     const int N = args.num_active;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long)N))
+#endif
     for(int aa = 0; aa < N; aa++) {
         const int slot = args.active_call_slot ? args.active_call_slot[aa] : aa;
         actives_out[aa] = Spec::load_active(ctx, slot, args.active_list[aa],
@@ -2522,11 +2543,23 @@ nlr_external_csr_mismatch(const nlr_external_csr *ec, const int *rows, int n,
     if(ec->total_pairs > 0 && !ec->neighbors)         {*code = 7305; return "null neighbors with total_pairs>0";}
     if(n > 0 && ec->offsets[0] != 0)                  {*code = 7306; return "offsets[0]!=0";}
     if(n > 0 && ec->offsets[n] != ec->total_pairs)    {*code = 7307; return "offsets[N]!=total_pairs";}
+    int first_bad_row = n;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(min:first_bad_row) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n))
+#endif
     for(int aa = 0; aa < n; aa++) {
+        if(ec->active_indices[aa] != rows[aa] ||
+           ec->offsets[aa+1] < ec->offsets[aa] ||
+           (wider_ok ? !(radii[aa] <= ec->query_radii[aa])
+                     : !(radii[aa] == ec->query_radii[aa]))) {
+            if(aa < first_bad_row) first_bad_row = aa;
+        }
+    }
+    if(first_bad_row < n) {
+        const int aa = first_bad_row;
         if(ec->active_indices[aa] != rows[aa])        {*code = 7308; return "row order != active_list";}
         if(ec->offsets[aa+1] < ec->offsets[aa])       {*code = 7309; return "non-monotonic offsets";}
-        if(wider_ok ? !(radii[aa] <= ec->query_radii[aa])
-                    : !(radii[aa] == ec->query_radii[aa])) {*code = 7300; return "a row was searched with another radius";}
+        *code = 7300; return "a row was searched with another radius";
     }
     if(NTask > 1 && ec->pool_epoch != ghost_provenance_epoch()) {*code = 7313; return "built against another ghost import";}
     return nullptr;
@@ -2869,6 +2902,26 @@ static int nlr_mode_a_team_width(const Functor& f)
     }
 }
 
+/* Refine a call's Mode-A team width from its actual mean row length. On 32-lane warp
+ * backends (CUDA), exact-filtered 3D symmetric rows typically average 34-37 neighbors;
+ * launching 64 lanes leaves ~85% of the second warp idle and pays a cross-warp shared-memory
+ * reduction on every active cell. Narrowing to 32 lanes when mean_row_len <= 48 keeps one
+ * full warp per cell with zero cross-warp barrier while retaining 64 for wide/quintic rows.
+ * HIP keeps 64-lane wavefront width unchanged. */
+static inline int nlr_mode_a_call_team_width(int resolved_max, int n_active, int64_t total_pairs)
+{
+#if defined(KOKKOS_ENABLE_HIP)
+    (void)n_active; (void)total_pairs;
+    return resolved_max;
+#else
+    if(resolved_max > 32 && n_active > 0) {
+        const int64_t mean_len = total_pairs / (int64_t)n_active;
+        if(mean_len <= 48) {return 32;}
+    }
+    return resolved_max;
+#endif
+}
+
 template <typename Spec>
 static void run_mode_a(const neighbor_loop_args& args, const double *radii)
 {
@@ -3117,14 +3170,14 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
     int64_t *offsets      = gnl.offsets;
     int     *neighbors    = gnl.neighbors;
 
-    /* Team width is a property of the Spec and the kernel type, not of a chunk,
-     * so it is resolved once here rather than per chunk -- the occupancy query
-     * behind it is not something to repeat inside the loop. */
+    /* Team width depends on the Spec, kernel occupancy, and this CSR's mean row
+     * length (not on a chunk), so resolve it once here rather than per chunk --
+     * the occupancy query behind it is not something to repeat inside the loop. */
     using TeamKernel = NlrModeATeamPairKernel<Spec, DeviceCtx>;
     int team_width = 1;
     if constexpr (nlr_mode_a_pair_policy<Spec>() == ModeAPairAssignment::TeamRowReduce) {
         TeamKernel probe{ctx, d_actives, d_accums, offsets, neighbors, nullptr, nullptr, 0, cs};
-        team_width = nlr_mode_a_team_width<Spec>(probe);
+        team_width = nlr_mode_a_call_team_width(nlr_mode_a_team_width<Spec>(probe), N, gnl.total_pairs);
     }
 
     if(use_double_buf) {
@@ -4262,6 +4315,9 @@ void run_neighbor_loop(const neighbor_loop_args& args_in)
      * prep (Mode A) AND the chosen walker. Pointer is call-lifetime only;
      * see contract in mesh/neighbor_loop_runner.h. */
     std::vector<double> radii(args.num_active);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)args.num_active))
+#endif
     for(int aa = 0; aa < args.num_active; ++aa) {
         radii[aa] = Spec::search_radius(args, aa, args.active_list[aa]);
     }
@@ -5103,6 +5159,9 @@ static void nlr_iter_dispatch_subgroup_mode_b_remote(NlrIterDriver<Spec>& drv, i
      * Slots NOT in active_set_uvm keep their last-evaluated value (the
      * v4.4 invariant: converged slots' final accum persists for
      * apply_active_writeback). */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n_dispatch))
+#endif
     for (int k = 0; k < n_dispatch; k++) {
         int slot = subgroup_slots[k];
         drv.accum_uvm[sg][slot] = accums_compacted[k];
@@ -7183,7 +7242,12 @@ static void nlr_iter_dispatch_subgroup_mode_a(NlrIterDriver<Spec>& drv, int sg)
                 using TeamKernel = NlrModeATeamPairKernel<Spec, typename Spec::DeviceContext>;
                 TeamKernel fn{dctx_local, d_actives, d_accums, offsets, neighbors,
                               active_set_arr, csr_lookup, 0, cs_ref, motion_targets};
-                const int team_width = nlr_mode_a_team_width<Spec>(fn);
+                /* Use cached CSR O(1) host metadata (num_active, total_pairs) rather than
+                 * reading SharedSpace offsets between unfenced nlr_iter_stage_active and launch. */
+                const int team_width = nlr_mode_a_call_team_width(
+                    nlr_mode_a_team_width<Spec>(fn),
+                    drv.mode_a_cached_gnl[sg].num_active,
+                    drv.mode_a_cached_gnl[sg].total_pairs);
                 if (team_width > 1) {
                     nlr_mode_a_team_launch(Spec::loop_name, n_dispatch, team_width, fn);
                 } else {
@@ -7260,6 +7324,9 @@ static void nlr_iter_dispatch_subgroup_mode_b_local(NlrIterDriver<Spec>& drv, in
                                               drv.cs, actives_compacted.data());
 
     std::vector<AccumData> accums_compacted(n_dispatch);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n_dispatch))
+#endif
     for (int k = 0; k < n_dispatch; k++) {
         Spec::zero_accum(accums_compacted[k]);     /* per-iter zero */
     }
@@ -7360,6 +7427,9 @@ static void nlr_iter_dispatch_subgroup_mode_b_local(NlrIterDriver<Spec>& drv, in
     /* Scatter compacted accums back into driver-owned per-slot accum_uvm.
      * Slots NOT in active_set_uvm keep their stale values (will not be
      * read this iter — after_iter only fires on still-active slots). */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n_dispatch))
+#endif
     for (int k = 0; k < n_dispatch; k++) {
         int slot = subgroup_slots[k];
         drv.accum_uvm[sg][slot] = accums_compacted[k];

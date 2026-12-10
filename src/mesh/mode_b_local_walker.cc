@@ -22,6 +22,9 @@
 #include <cstring>
 #include <algorithm>
 #include <new>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
@@ -891,6 +894,143 @@ void mode_b_walk_from_start_nodes(const double pos[3],
     }
 }
 
+/* Read-only post-drift candidate filter: keeps exactly those candidates satisfying
+ * (pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale) in walk order. */
+void mode_b_filter_candidates_post_drift(const double pos[3],
+                                         double h_q,
+                                         unsigned int type_mask,
+                                         int search_mode,
+                                         mode_b_radius_policy_t radius_policy,
+                                         double j_reach_scale,
+                                         std::vector<int>& cands)
+{
+    if(cands.empty()) return;
+    size_t n_kept = 0;
+    for(size_t k = 0; k < cands.size(); k++) {
+        const int j = cands[k];
+        if(particle_passes(j, pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale)) {cands[n_kept++] = j;}
+    }
+    cands.resize(n_kept);
+}
+
+/* Batched Mode-B lazy drift over all queries' candidate lists. Memory is bounded by
+ * stale candidate occurrences (never allocates or touches O(num_local) storage on tiny-N
+ * calls). Separate from ghost_exchange.cc:gx_drift_distinct_add_rows because Mode B must
+ * avoid both O(NumPart) stamp arrays and drift_particles_batch (no Kokkos/arena/counter).
+ * Returns 0 on success, nonzero on OOM before drifting any particle so the caller can fall
+ * back cleanly to the per-query mode_b_drift_and_filter_candidates() path. */
+int mode_b_drift_distinct_candidates(const std::vector<std::vector<int>>& per_active_cands)
+{
+    const size_t n_queries = per_active_cands.size();
+    if(n_queries == 0) return 0;
+    const int num_local = ghost_get_num_local();
+    if(num_local <= 0) return 0;
+    const integertime time1 = All.Ti_Current;
+    std::vector<int> drifted;
+    try {
+#ifdef _OPENMP
+        if(gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, (long long)n_queries)) {
+            const int nthr = std::max(1, gizmo_host_thread_count());
+            const int chunk = gizmo_omp_particle_chunk((long long)n_queries);
+            std::vector<std::vector<int>> per_t((size_t)nthr);
+            std::vector<std::vector<int>> buckets((size_t)nthr);
+            int oom = 0;
+#pragma omp parallel num_threads(nthr)
+            {
+                const int tid = omp_get_thread_num();
+                std::vector<int> mine;
+#pragma omp for schedule(dynamic, chunk)
+                for(size_t aa = 0; aa < n_queries; aa++) {
+                    if(__atomic_load_n(&oom, __ATOMIC_RELAXED)) continue;
+                    const std::vector<int>& v = per_active_cands[aa];
+                    for(size_t k = 0; k < v.size(); k++) {
+                        const int j = v[k];
+                        if(j >= 0 && j < num_local && P[j].Ti_current != time1) {
+                            try {
+                                mine.push_back(j);
+                            } catch(const std::bad_alloc &) {
+                                __atomic_store_n(&oom, 1, __ATOMIC_RELAXED);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if(!__atomic_load_n(&oom, __ATOMIC_RELAXED) && mine.size() > 1) {
+                    std::sort(mine.begin(), mine.end());
+                    mine.erase(std::unique(mine.begin(), mine.end()), mine.end());
+                }
+                per_t[(size_t)tid].swap(mine);
+#pragma omp barrier
+                /* Parallel range-bucketed merge/dedup across per_t[0..nthr-1] so
+                 * cross-thread duplicates never trigger a serial sort. */
+                if(!__atomic_load_n(&oom, __ATOMIC_RELAXED)) {
+                    const int lo = (int)(((long long)tid * (long long)num_local) / nthr);
+                    const int hi = (int)(((long long)(tid + 1) * (long long)num_local) / nthr);
+                    std::vector<int> b;
+                    try {
+                        for(int src = 0; src < nthr; src++) {
+                            const std::vector<int>& sv = per_t[(size_t)src];
+                            if(sv.empty()) continue;
+                            auto it_lo = std::lower_bound(sv.begin(), sv.end(), lo);
+                            auto it_hi = std::lower_bound(it_lo, sv.end(), hi);
+                            if(it_lo != it_hi) b.insert(b.end(), it_lo, it_hi);
+                        }
+                        if(b.size() > 1) {
+                            std::sort(b.begin(), b.end());
+                            b.erase(std::unique(b.begin(), b.end()), b.end());
+                        }
+                        buckets[(size_t)tid].swap(b);
+                    } catch(const std::bad_alloc &) {
+                        __atomic_store_n(&oom, 1, __ATOMIC_RELAXED);
+                    }
+                }
+            }
+            if(oom) return 1;
+            std::vector<size_t> boff((size_t)nthr + 1, 0);
+            for(int t = 0; t < nthr; t++) boff[(size_t)t + 1] = boff[(size_t)t] + buckets[(size_t)t].size();
+            const size_t total = boff[(size_t)nthr];
+            if(total > 0) {
+                drifted.resize(total);
+#pragma omp parallel for schedule(static) num_threads(nthr) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)total))
+                for(int t = 0; t < nthr; t++) {
+                    const std::vector<int>& b = buckets[(size_t)t];
+                    if(!b.empty()) memcpy(drifted.data() + boff[(size_t)t], b.data(), b.size() * sizeof(int));
+                }
+            }
+        } else
+#endif
+        {
+            for(size_t aa = 0; aa < n_queries; aa++) {
+                const std::vector<int>& v = per_active_cands[aa];
+                for(size_t k = 0; k < v.size(); k++) {
+                    const int j = v[k];
+                    if(j >= 0 && j < num_local && P[j].Ti_current != time1) {drifted.push_back(j);}
+                }
+            }
+            if(drifted.size() > 1) {
+                std::sort(drifted.begin(), drifted.end());
+                drifted.erase(std::unique(drifted.begin(), drifted.end()), drifted.end());
+            }
+        }
+    } catch(const std::bad_alloc &) {
+        return 1;
+    }
+
+    const int n_drifted = (int)drifted.size();
+    if(n_drifted <= 0) return 0;
+
+    /* Pure host-side parallel drift over distinct indices (no Kokkos kernel, no arena_acquire,
+     * no move_particles / g_global_drift_counter increment -- preserves Mode B contract). */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 256) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_drifted))
+#endif
+    for(int k = 0; k < n_drifted; k++) {
+        drift_particle(drifted[k], time1);
+    }
+    gizmo_mark_kernel_radius_dirty_indices(drifted.data(), n_drifted);
+    return 0;
+}
+
 /* Drift a walk's candidates to the current time, then keep exactly those that satisfy the query at
  * their current position and radius, in walk order.  Called only once no walk is running (callers run
  * their walks to completion first), since the walker reads a particle's clock and position plainly. */
@@ -915,10 +1055,5 @@ void mode_b_drift_and_filter_candidates(const double pos[3],
     /* drift_particle moves the KernelRadius of the particles it advanced, so the spatial index
      * must refresh those rows; a particle already current kept its own. */
     gizmo_mark_kernel_radius_dirty_indices(drifted.data(), (int)drifted.size());
-    size_t n_kept = 0;
-    for(size_t k = 0; k < cands.size(); k++) {
-        const int j = cands[k];
-        if(particle_passes(j, pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale)) {cands[n_kept++] = j;}
-    }
-    cands.resize(n_kept);
+    mode_b_filter_candidates_post_drift(pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale, cands);
 }

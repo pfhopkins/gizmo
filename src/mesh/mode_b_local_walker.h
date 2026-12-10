@@ -267,4 +267,23 @@ void mode_b_drift_and_filter_candidates(const double pos[3],
                                         double j_reach_scale,
                                         std::vector<int>& cands);
 
+/* Batched Mode-B lazy drift: collects distinct stale local candidates across all queries
+ * using strictly O(N_stale_touched) memory (no O(num_local) allocation), drifts them in
+ * parallel on host threads via drift_particle() (never invoking Kokkos/arena/move_particles),
+ * and issues one bulk gizmo_mark_kernel_radius_dirty_indices() call. Returns 0 on success,
+ * nonzero on allocation failure BEFORE mutating any particle (caller falls back to per-query
+ * mode_b_drift_and_filter_candidates). */
+int mode_b_drift_distinct_candidates(const std::vector<std::vector<int>>& per_active_cands);
+
+/* Read-only post-drift candidate filter: compacts cands in place (preserving walk order)
+ * keeping exactly those satisfying (pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale).
+ * Thread-safe across distinct cands vectors once all candidates are drifted to All.Ti_Current. */
+void mode_b_filter_candidates_post_drift(const double pos[3],
+                                         double h_q,
+                                         unsigned int type_mask,
+                                         int search_mode,
+                                         mode_b_radius_policy_t radius_policy,
+                                         double j_reach_scale,
+                                         std::vector<int>& cands);
+
 #endif /* MODE_B_LOCAL_WALKER_H */
