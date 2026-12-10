@@ -1,6 +1,5 @@
 /* Start-up record and check of the installed stellar-evolution tables (no pinned version): each file against the hash its
- * install recorded (stella_tables.stamp of scripts/get_stella_tables.sh), the stella-tables commit printed; the same check
- * as for the chemistry tables, galaxy_sf/stella_tables_check.h. */
+ * install recorded (stella_tables.stamp of scripts/get_stella_tables.sh), the stella-tables commit printed (galaxy_sf/stella_tables_check.h). */
 
 #include <string>
 #include <vector>
