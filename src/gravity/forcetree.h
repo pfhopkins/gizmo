@@ -30,6 +30,9 @@
 #define BITFLAG_SUBTREE_NOT_IMPORTED       10  /* another rank's top leaf whose owner shipped nothing because no target here would open it:
                                                   the replicated copy is used as a truncated aggregate (grav_classify_node).  Set or cleared
                                                   for every foreign top leaf at each build by let_finalize_unredirected_foreign_topleaves. */
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+#define BITFLAG_PURE_TYPE4_NODE            11  /* imported LET node whose sender-side contents were exclusively Type-4 stars; preserved when BITFLAG_TYPEPRESENT_MASK is cleared on export */
+#endif
 
 /* Which particle TYPES are present below a node, one bit per type, packed into the spare high
  * bits of the same bitflags word the topology flags use.  Stored shifted so it cannot collide
@@ -97,6 +100,32 @@ void force_dynamic_update_node(int no, int mode, MyFloat *minbound, MyFloat *max
 void force_update_hmax(void);
 void force_update_hmax_of_node(int no, int mode);
 void force_finish_kick_nodes(void);
+void force_kick_top_shadow_on_treebuild(void);
+
+struct TopNodeKick
+{
+    MyDouble dp[3];
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+    MyDouble rt_dp[3];
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+    MyDouble dp_dm[3];
+#endif
+#ifdef SINK_NODE_MOTION_TRACKED
+    MyDouble sink_dp[3];
+#endif
+    MyFloat vmax;
+};
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+int gpu_force_update_backend_is_device(void);
+int gpu_force_finish_kick_apply(const int *uniq_host, const struct TopNodeKick *acc_host,
+                                int nuniq, integertime ti_now);
+#ifdef __cplusplus
+}
+#endif
 
 /* A particle's velocity was changed outside the kick (a feedback receiver, a
  * swallowed cell's neighbour, a scattered dark matter particle): raise the

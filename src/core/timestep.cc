@@ -95,10 +95,8 @@ void find_timesteps(void)
     for (int i : ActiveParticleList)
     {
 #if defined(FORCE_EQUAL_TIMESTEPS)
-        /* get the timestep for this particle, and apply any dilation factor -- we're trying to find the minimum active BIN, not the minimum active timestep in float.
-           get_timestep sets the particle's dilation factor, so it must be called in its own statement before the factor is read. */
-        integertime ti_step_undilated = get_timestep(i, &aphys, 0);
-        ti_step = (integertime)(((double)ti_step_undilated) / timestep_dilation_factor(i, P));
+        /* get_timestep freezes any dilation factor and returns the raw timeline step (already converted by 1/f). */
+        ti_step = get_timestep(i, &aphys, 0);
 #elif defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
         if(is_particle_a_special_zoom_target(i)==0) {ti_step = P[i].dt_step;} else {ti_step = TIMEBASE;} // set the source particle to have a timestep no more than 4 bins larger than the previous smallest active particle/cell bin timestep
 #endif
@@ -158,8 +156,7 @@ void find_timesteps(void)
         {
             const int i = act[k];
             double aphys_k;
-            const integertime t = get_timestep(i, &aphys_k, 0);
-            ti_desired[k] = (integertime)(((double)t) / timestep_dilation_factor(i, P)); /* get_timestep froze the factor for this particle */
+            ti_desired[k] = get_timestep(i, &aphys_k, 0);
             ti_desired_set[k] = 1;
         }
     }
@@ -174,11 +171,7 @@ void find_timesteps(void)
         ti_step = ti_min_glob;  /* note that the dilation factor is already applied to ti_min_glob above - re-applying here would double-count it */
 #else
         if(steps_threaded && ti_desired_set[k_act]) {ti_step = ti_desired[k_act];}
-        else
-        {
-            ti_step = get_timestep(i, &aphys, 0);
-            ti_step = (integertime)(((double)ti_step) / timestep_dilation_factor(i, P)); /* get_timestep above froze the factor for this particle */
-        }
+        else {ti_step = get_timestep(i, &aphys, 0);}
 #endif
         
 #if !defined(FORCE_EQUAL_TIMESTEPS) && defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
@@ -358,9 +351,13 @@ double cosmic_ray_courant_dt(double L_particle, double cr_speed) {return 0.4 * (
 /* Courant step of the reduced-speed-of-light radiation (M1, ray-grid) in cell p of (comoving) size L_particle */
 double radiation_courant_dt(int p, double L_particle)
 {
-    double dt_courant = All.CourantFac * (L_particle*All.cf_atime) / C_LIGHT_CODE_REDUCED; /* courant-type criterion, using the reduced speed of light */
+    double v_face_mag = 0;
+#if defined(CBE_INTEGRATOR_RADIATION) && !defined(FREEZE_HYDRO)
+    v_face_mag = P[p].Vel.norm()/All.cf_atime;
+#endif
+    double dt_courant = All.CourantFac * (L_particle*All.cf_atime) / (C_LIGHT_CODE_REDUCED + v_face_mag);
 #if defined(SINGLE_STAR_STARFORGE_DEFAULTS)
-    dt_courant = 0.4 * (L_particle*All.cf_atime) / C_LIGHT_CODE_REDUCED; /* hacked here for starforge, where mike's experimentation suggests we can get away with a slightly larger courant factor. remains experimental. courant-type criterion, using the reduced speed of light - here we hardcode the most aggressive possible Courant factor as an optimization */
+    dt_courant = 0.4 * (L_particle*All.cf_atime) / (C_LIGHT_CODE_REDUCED + v_face_mag);
 #ifdef SINK_WIND_SPAWN
     if((CellP[p].MaxSignalVel > 0.5*C_LIGHT_CODE_REDUCED) || (P[p].ID == All.SpawnedWindCellID && P[p].Type == 0)) {dt_courant *= 0.5;} // be more careful if this is a jet cell or there are transluminal velocities
 #endif
@@ -607,8 +604,8 @@ integertime get_timestep(int p,		/*!< particle index */
 #endif
         }
 
-#if defined(CBE_INTEGRATOR)
-        if(CBE_INTEGRATOR_DOES_TYPE(P[p].Type))
+#if defined(CBE_INTEGRATOR_OWN_MESH)
+        if(CBE_INTEGRATOR_MASSIVE_DOES_TYPE(P[p].Type))
         {   /* CBE moment-flux acceleration enters the accel timestep like HydroAccel does for gas;
              * reduces to the hydro acceleration when all bases are identical isotropic Gaussians */
             double a_cbe[3]; cbe_particle_moment_accel(p, a_cbe);
@@ -634,8 +631,8 @@ integertime get_timestep(int p,		/*!< particle index */
         return flag;
     }
     {double h_for_accel_dt = KERNEL_CORE_SIZE * ForceSoftening_KernelRadius(p);
-#if defined(CBE_INTEGRATOR)
-    if(CBE_INTEGRATOR_DOES_TYPE(P[p].Type)) {h_for_accel_dt = KERNEL_CORE_SIZE * Get_Particle_Size_AGS(p);} /* AGS particle size, not force-softening, like gas */
+#if defined(CBE_INTEGRATOR_OWN_MESH)
+    if(CBE_INTEGRATOR_MASSIVE_DOES_TYPE(P[p].Type)) {h_for_accel_dt = KERNEL_CORE_SIZE * Get_Particle_Size_AGS(p);} /* AGS particle size, not force-softening, like gas */
 #endif
     if(h_for_accel_dt <= 0) {h_for_accel_dt = P[p].Get_Particle_Size() * All.cf_atime;} /* a particle without a force softening (e.g. grains without gravity, or an element whose type changed this step before its softening was refreshed) uses the inter-particle spacing as the characteristic length scale */
     dt = sqrt(2 * All.ErrTolIntAccuracy * All.cf_atime * h_for_accel_dt / ac);}
@@ -762,7 +759,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
        AGS_vsig existence), NOT on ADAPTIVE_GRAVSOFT_FORALL alone -- that flag is
        only one of several triggers (SIDM / fuzzy / CBE also need this limiter). */
     int need_agscfl = 0;
-#if defined(CBE_INTEGRATOR)
+#if defined(CBE_INTEGRATOR_OWN_MESH)
     int need_cbe_agscfl = 0;
 #endif
 #ifdef ADAPTIVE_GRAVSOFT_FORALL
@@ -771,8 +768,8 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 #ifdef DM_SIDM
     if((1 << P[p].Type) & (DM_SIDM)) {need_agscfl = 1;}
 #endif
-#if defined(CBE_INTEGRATOR)
-    if(CBE_INTEGRATOR_DOES_TYPE(P[p].Type))
+#if defined(CBE_INTEGRATOR_OWN_MESH)
+    if(CBE_INTEGRATOR_MASSIVE_DOES_TYPE(P[p].Type))
     {
         need_agscfl = 1;
         need_cbe_agscfl = 1; /* CBE-moment-flux particle: gets the stricter factor below */
@@ -786,7 +783,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
         double dt_divv = 0.1 / (MIN_REAL_NUMBER + All.cf_a2inv*fabs(P[p].Particle_DivVel)); // with new integration accuracy in gravtree, we may not need to be super-conservative here. old code used pre-factor 0.25 here, see if we can get away with the larger value which is standard for gas below
         if(dt_divv < dt) {dt = dt_divv;}
         double dt_cour = 2. * All.CourantFac * (Get_Particle_Size_AGS(p)*All.cf_atime) / (MIN_REAL_NUMBER + 0.5*P[p].AGS_vsig); // can be generous here, really the signal velocity isn't that important in the collisionless case, but it is important with some of the physics above //
-#if defined(CBE_INTEGRATOR)
+#if defined(CBE_INTEGRATOR_OWN_MESH)
 #if defined(CBE_INTEGRATOR_RP_GAUSSIAN)
         if(need_cbe_agscfl) {dt_cour *= 0.25;} // stricter criterion for CBE moment fluxes (CBE particles only, not other AGS-CFL types) //
 #else
@@ -841,7 +838,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
         csnd = sqrt(csnd);
         double L_particle = P[p].Get_Particle_Size();
         dt_courant = 0.5 * All.CourantFac * (L_particle*All.cf_atime) / csnd;
-#if defined(GRAIN_BACKREACTION)
+#if defined(GRAIN_BACKREACTION) || defined(CBE_INTEGRATOR_DUST)
         if(6.*P[p].Grain_AccelTimeMin < dt_courant) {dt_courant = 6.*P[p].Grain_AccelTimeMin;}
 #endif
 #if defined(GRAIN_LORENTZFORCE) && defined(GRAIN_RDI_TESTPROBLEM)
@@ -875,6 +872,30 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
             csnd = 0.5 * CellP[p].MaxSignalVel ;
             double L_particle = P[p].Get_Particle_Size();
             dt_courant = gas_courant_dt(p, L_particle);
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+            double m_cbe = 0;
+            for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++)
+                m_cbe += DMAX(CellP[p].CBE_basis_moments[kb][0], 0.0);
+            if(m_cbe > 0) {
+#ifdef CBE_INTEGRATOR_RP_GAUSSIAN
+                const double cbe_courant_fac = 0.25;
+#else
+                const double cbe_courant_fac = 0.125;
+#endif
+                if(CellP[p].CBE_MaxSignalVel > 0) {
+                    const double dt_cbe = 2.0 * All.CourantFac * cbe_courant_fac
+                                        * (L_particle * All.cf_atime) / CellP[p].CBE_MaxSignalVel;
+                    dt_courant = DMIN(dt_courant, dt_cbe);
+                }
+                for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++) {
+                    const double m_eff = DMAX(CellP[p].CBE_basis_moments[kb][0],
+                                              All.CBEMassEffFloor * m_cbe);
+                    const double rate = CellP[p].CBE_basis_out_mass_dt[kb];
+                    if(rate > MIN_REAL_NUMBER)
+                        dt_courant = DMIN(dt_courant, 0.1 * m_eff / rate);
+                }
+            }
+#endif
             if(dt_courant < dt) dt = dt_courant;
 #ifdef GENERAL_RELATIVITY
             {
@@ -1078,12 +1099,26 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 #endif
 
 
-#if defined(RADTRANSFER)
+#if defined(RADTRANSFER) && (!defined(CBE_INTEGRATOR_RADIATION) || defined(CBE_INTEGRATOR_ON_GAS_MESH))
             {
+#if defined(CBE_INTEGRATOR_RADIATION)
+                double dt_rad=radiation_courant_dt(p,L_particle);
+                dt_courant=dt_rad;
+#if defined(RT_CHEM_PHOTOION) && defined(RT_TIMESTEP_LIMIT_RECOMBINATION)
+                double ne_cgs=CellP[p].Density*All.cf_a3inv*UNIT_DENSITY_IN_NHCGS;
+                double dt_recombination=All.CourantFac*(3.3e12/ne_cgs)/UNIT_TIME_IN_CGS;
+                double dE_dt=0; for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) dE_dt+=CellP[p].CBE_Rad_moments_dt[RT_FREQ_BIN_H0][kb][0];
+                double dt_change=1.e10*dt;
+                if(CellP[p].Rad_E_gamma[RT_FREQ_BIN_H0]>0&&fabs(dE_dt)>0) dt_change=CellP[p].Rad_E_gamma[RT_FREQ_BIN_H0]/fabs(dE_dt);
+                dt_recombination=DMIN(DMAX(dt_recombination,dt_change),DMAX(dt_courant,dt_rad));
+                if(dt_recombination<dt_rad) dt_rad=dt_recombination;
+#endif
+#else
 #ifdef SUPER_TIMESTEP_DIFFUSION
                 double dt_rad = radiation_transport_dt(p, dt, L_particle, csnd, dt_prefac_diffusion, &dt_courant, &dt_superstep_explicit);
 #else
                 double dt_rad = radiation_transport_dt(p, dt, L_particle, csnd, dt_prefac_diffusion, &dt_courant, NULL);
+#endif
 #endif
                 if(dt_rad < dt) {
 #ifdef TRANSPORT_SUBCYCLE
@@ -1126,7 +1161,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
             }
 #endif
 
-#if defined(GRAIN_BACKREACTION)
+#if defined(GRAIN_BACKREACTION) || (defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_ON_GAS_MESH))
             if(6.*P[p].Grain_AccelTimeMin < dt) {dt = 6.*P[p].Grain_AccelTimeMin;}
 #endif
 
@@ -1288,6 +1323,10 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 #endif
         if(dt_stellar_evol < 1.e-6) {dt_stellar_evol = 1.e-6;}
         dt_stellar_evol /= (UNIT_TIME_IN_GYR); // convert to code units //
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+        /* Stellar evolution and feedback run on the undilated physical clock. */
+        dt_stellar_evol *= timestep_dilation_factor(p, P);
+#endif
         if(dt_stellar_evol>0) {if(dt_stellar_evol<dt) {dt = dt_stellar_evol;}}
     }
 #endif
@@ -1396,7 +1435,12 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
     if((P[p].Type==5) || (P[p].Type==0 && P[p].ID==All.SpawnedWindCellID && CellP[p].IniDen<0)) {if(dt>All.Sink_spawn_injectionradius/All.Sink_outflow_velocity && All.Sink_spawn_injectionradius>0 && All.Sink_outflow_velocity>0) {dt=All.Sink_spawn_injectionradius/All.Sink_outflow_velocity;}}
 #endif
 #endif // SINK_PARTICLES
-    
+
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+    if(CBE_INTEGRATOR_RAD_DOES_TYPE(P[p].Type))
+        dt = All.CourantFac * KERNEL_CORE_SIZE * Get_Particle_Size_AGS(p) * All.cf_atime
+             / (2.0 * C_LIGHT_CODE_REDUCED);
+#endif
 
 
 
@@ -1407,9 +1451,30 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 
     if(dt >= dt_displacement) {dt = dt_displacement;}
 
-    /* "Below two ticks of the integer timeline", compared in floating point: a step far longer than the run
-       (MaxSizeTimestep >> TimeMax - TimeBegin) would overflow the integer conversion; the cap below handles it. */
-    if((dt < All.MinSizeTimestep) || !(dt / All.Timebase_interval >= 2.0))
+    double dt_min_policy = All.MinSizeTimestep;
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    const double stellar_dilation = timestep_dilation_factor(p, P);
+    if(P[p].Type == 4 && stellar_dilation < 1.) {
+        /* dt is the local (dilated) interval (get_timestep converts dt / f to raw timeline ticks
+           before returning). Bound the raw interval used by the external-force add-back first. */
+        double external_accel = (P[p].GravAccel - P[p].acc_of_nearest_special).norm();
+#ifdef PMGRID
+        external_accel += P[p].GravPM.norm(); /* conservative bound; the PM kick itself has its own clock */
+#endif
+        const double h = KERNEL_CORE_SIZE * ForceSoftening_KernelRadius(p);
+        if(external_accel > 0. && h > 0.) {
+            const double dt_external = sqrt(2. * All.ErrTolIntAccuracy * All.cf_atime * h / (external_accel * All.cf_a2inv));
+            dt = DMIN(dt, dt_external * All.cf_hubble_a * stellar_dilation);
+        }
+        dt = DMIN(dt, stellar_dilation * DMIN(All.MaxSizeTimestep, dt_displacement));
+        dt_min_policy *= stellar_dilation;
+    }
+#endif
+
+    const double dilation_fac = timestep_dilation_factor(p, P);
+    /* Physical MinSizeTimestep policy (on the local interval) and "below two ticks of the integer timeline"
+       (on the raw timeline interval dt / dilation_fac), compared in floating point before integer conversion. */
+    if((dt < dt_min_policy) || !((dt / dilation_fac) / All.Timebase_interval >= 2.0))
     {
         PRINT_WARNING("Timestep wants to be below the limit `MinSizeTimestep'");
         double agrav_pm=0, agrav = P[p].GravAccel.norm() * All.cf_a2inv;
@@ -1455,11 +1520,12 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
                 __FILE__, __LINE__, __FUNCTION__);
         }
 #endif
-        dt = All.MinSizeTimestep;
+        dt = dt_min_policy;
     }
 
-    if(dt > 0.5 * TIMEBASE * All.Timebase_interval) {dt = 0.5 * TIMEBASE * All.Timebase_interval;} /* prevent integer timeline overflow */
-    ti_step = (integertime) (dt / All.Timebase_interval);
+    double dt_timeline = dt / dilation_fac;
+    if(dt_timeline > 0.5 * TIMEBASE * All.Timebase_interval) {dt_timeline = 0.5 * TIMEBASE * All.Timebase_interval;} /* prevent integer timeline overflow */
+    ti_step = (integertime) (dt_timeline / All.Timebase_interval);
     /* Floor the step on the integer timeline. This is not the MinSizeTimestep policy: a run that
        has asked for a controlled stop still has to reach the next phase boundary to take it, and a
        zero-length step here would instead abort hard from inside a per-particle loop. */
@@ -1905,6 +1971,20 @@ double return_timestep_dilation_factor(int i, struct particle_data *pp)
 
     if(All.Time <= All.TimeBegin) {return 1;}
     if(i < 0) {return 1;}
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    if(pp[i].Type != 4) {return 1;}
+#ifdef HERMITE_INTEGRATION
+    if(eligible_for_hermite(i, pp)) {return 1;} /* Hermite-integrated stars remain on the undilated physical clock */
+#endif
+    double candidate = pp[i].StellarDilationCandidate;
+    if(!(candidate > 0. && candidate < 1.)) {candidate = 1.;}
+    double f_old = pp[i].TimestepDilationFactor;
+    if(!(f_old > 0. && f_old <= 1.)) {f_old = 1.;}
+    /* Ramp the dilation factor by at most a factor of two per step to match
+       the power-of-two timebin hierarchy and avoid abrupt kick transitions. */
+    candidate = DMAX(0.5 * f_old, DMIN(2.0 * f_old, candidate));
+    return DMAX(0.25, DMIN(1.0, candidate));
+#endif
 #ifdef DILATION_FOR_STELLAR_KINEMATICS_ONLY
 #ifdef SPECIAL_POINT_WEIGHTED_MOTION
     if(pp[i].Type != 4 && pp[i].Type != SPECIAL_POINT_TYPE_FOR_NODE_DISTANCES) {return 1;} /* only do cosmological 'stars' type -and- the special smoothing-source-types */
@@ -1946,7 +2026,12 @@ double return_node_timestep_dilation_factor(int no)
 double get_particle_feedback_timestep_in_physical(int i, struct particle_data *pp)
 {
 #ifdef DILATION_FOR_STELLAR_KINEMATICS_ONLY
-    return pp[i].integertime_step() * (All.Timebase_interval / All.cf_hubble_a); /* no dilation */
+    double dt_fb = pp[i].integertime_step() * (All.Timebase_interval / All.cf_hubble_a); /* no dilation */
+#ifdef GALSF_LIMIT_FBTIMESTEPS_FROM_BELOW
+    return DMAX(dt_fb, All.Dt_Min_Between_FBCalc_Gyr / UNIT_TIME_IN_GYR);
+#else
+    return dt_fb;
+#endif
 #elif defined(GALSF_LIMIT_FBTIMESTEPS_FROM_BELOW)
     return DMAX(get_particle_timestep_in_physical(i, pp), All.Dt_Min_Between_FBCalc_Gyr / UNIT_TIME_IN_GYR);
 #else

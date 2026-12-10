@@ -464,6 +464,7 @@ static constexpr size_t GX_MODE_D_STAGING_SLAB_BYTES        = (size_t) 8 * 1024 
 static constexpr int    GX_MODE_D_STAGING_SLABS_PER_ROLE    = 2;
 static constexpr size_t GX_MODE_D_STAGING_BYTES             = GX_MODE_D_STAGING_SLAB_BYTES * GX_MODE_D_STAGING_SLABS_PER_ROLE * GX_MODE_D_STAGING_ROLES;
 static constexpr size_t GX_MODE_D_STAGING_MAX_MESSAGE_BYTES = GX_MODE_D_STAGING_SLAB_BYTES / 4;
+static constexpr int    GX_MODE_D_SLOTS_PER_ROLE            = (int) ((GX_MODE_D_STAGING_SLABS_PER_ROLE * GX_MODE_D_STAGING_SLAB_BYTES) / GX_MODE_D_STAGING_MAX_MESSAGE_BYTES);
 /* 0 when this rank holds the staging (already, or allocated now); 1 when the allocation was
    refused.  The allocation alone decides: the budget is fixed and small, and a per-rank guess at
    node headroom cannot see what the other ranks already hold.  Rank-local: the caller votes on it. */
@@ -477,6 +478,9 @@ void  gx_mode_d_staging_release(void);
 /* The evaluation buffers of a Mode D exchange that each carry a completion event (made with the staging): this rank's own
    queries, and each of the two received batches. */
 static constexpr int MODE_D_EVAL_EVENTS = 3;
+/* Per-slot copy-queue completion events (4 roles x SLOTS), plus 2 received-batch H2D completion events
+   and 1 evaluation walk-flag D2H completion event — eliminates blocking copy_space.fence() per segment. */
+static constexpr int MODE_D_COPY_EVENTS = GX_MODE_D_STAGING_ROLES * GX_MODE_D_SLOTS_PER_ROLE + 2;
 
 /* Which top leaf each node of this rank's tree is, for a device walk that decides where a query must be
    sent: node offset (node index minus the tree's node base) -> top-leaf id, or -1 for a node that is not

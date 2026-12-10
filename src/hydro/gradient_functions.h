@@ -129,6 +129,16 @@ struct GasGraddata_in_
     MyFloat NV_DivVel;
 #endif
     struct Quantities_for_Gradients GQuant;
+#if defined(CBE_INTEGRATOR_ON_GAS_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
+    MyDouble CBE_basis_moments_pred[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
+    MyDouble Gradients_CBE_prev_rho[CBE_INTEGRATOR_NBASIS][3];
+#ifdef CBE_INTEGRATOR_RADIATION
+    MyFloat CBE_Rad_moments_pred[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
+#ifdef RT_INFRARED
+    MyFloat CBE_Rad_IR_S_pred[CBE_INTEGRATOR_NBASIS];
+#endif
+#endif
+#endif
 #ifdef TURB_DIFF_DYNAMIC
     MyDouble Norm_hat;
 #ifdef GALSF_SUBGRID_WINDS
@@ -141,6 +151,16 @@ struct GasGraddata_in_
 /* output struct: data accumulated across neighbor pairs */
 struct GasGraddata_out_
 {
+#if defined(CBE_INTEGRATOR_ON_GAS_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
+    MyDouble CBE_M[3][3];
+    MyDouble CBE_B[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS][3];
+#ifdef CBE_INTEGRATOR_RADIATION
+    MyDouble CBE_Rad_B[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9][3];
+#ifdef RT_INFRARED
+    MyDouble CBE_Rad_IR_S_B[CBE_INTEGRATOR_NBASIS][3];
+#endif
+#endif
+#endif
 #if defined(KERNEL_CRK_FACES)
     MyDouble m0;
     MyDouble m1[3];

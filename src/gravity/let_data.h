@@ -215,6 +215,22 @@ struct LETCoverLeaf {
                                   * (populated=1) */
 };
 
+/* Compact 72-byte exact wire representation of one rule-1 cluster cover leaf (vs 128 B LETCoverLeaf):
+ *   - bmin/bmax are already widened by max_displacement at the producer (so consumers skip re-widening clusters,
+ *     while drift-orphan records remain unchanged and are widened at the consumer).
+ *   - max_soft (max over all 6 types, >= 0) and has_sink (1 bit) are bit-packed into max_soft_and_sink via
+ *     integer memcpy on bit 63 (immune to -ffast-math sign-of-zero folding).
+ * Cuts the global cluster Allgatherv payload and host storage by 43.75% with bit-identical cover geometry/scalars. */
+struct LETClusterWire {
+    double   bmin[3], bmax[3];
+    double   min_OldAcc;
+    double   min_soft;
+    uint64_t max_soft_and_sink;
+};
+#ifdef __cplusplus
+static_assert(sizeof(struct LETClusterWire) == 72, "LETClusterWire must remain 72 bytes");
+#endif
+
 /* ----------------------------------------------------------------------
  * Full record for one shipped foreign node.
  *

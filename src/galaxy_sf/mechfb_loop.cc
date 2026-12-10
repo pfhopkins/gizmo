@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <new>
 #include <vector>
 #include <Kokkos_Core.hpp>
 
@@ -117,10 +118,12 @@ void mech_fb_local_fill(int i, int loop_iteration, struct MechFBLocalIn *loc) {
                 if (channel >= 0) {
 #ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
                     const MyFloat unspawned_before = P[i].unspawned_wind_mass; /* the SN routine books the spawned fraction; the coupling pass does that */
+                    const MyFloat unspawned_snia_before = P[i].unspawned_snia_mass;
 #endif
                     particle2in_addFB_fromstars(&fb, i, channel);
 #ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
                     P[i].unspawned_wind_mass = unspawned_before;
+                    P[i].unspawned_snia_mass = unspawned_snia_before;
 #endif
                     if (fb.Msne <= 0) {fb.Msne = P[i].Mass;}
                 }
@@ -284,7 +287,9 @@ void MechFBSpec::populate_device_context(const neighbor_loop_args& args,
     if (N > 0) {
         const size_t need_bytes = (size_t) N * sizeof(MechFBLocalIn);
         MechFBLocalIn *uvm = nullptr;
-        if (need_bytes <= MECHFB_LOCAL_RETAIN_MAX_BYTES) {
+        if (ctx.host_only) {
+            uvm = new (std::nothrow) MechFBLocalIn[N];
+        } else if (need_bytes <= MECHFB_LOCAL_RETAIN_MAX_BYTES) {
             if (N > s_mechfb_local_in_cap || !s_mechfb_local_in) {
                 if (s_mechfb_local_in) {
                     Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_local_in);
@@ -328,9 +333,13 @@ void MechFBSpec::populate_device_context(const neighbor_loop_args& args,
  * Retained s_mechfb_local_in (<= 4 MiB) is released at shutdown by mechfb_release_touched_tracker(). */
 void MechFBSpec::cleanup_device_context(const neighbor_loop_args& args,
                                          DeviceContext& ctx) {
-    if (ctx.per_active_local && ctx.per_active_local != s_mechfb_local_in) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(
-            const_cast<MechFBLocalIn *>(ctx.per_active_local));
+    if (ctx.per_active_local) {
+        if (ctx.host_only) {
+            delete[] const_cast<MechFBLocalIn *>(ctx.per_active_local);
+        } else if (ctx.per_active_local != s_mechfb_local_in) {
+            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(
+                const_cast<MechFBLocalIn *>(ctx.per_active_local));
+        }
     }
     ctx.per_active_local = nullptr;
     auto *aux = static_cast<Aux*>(args.aux);
@@ -673,9 +682,8 @@ void MechFBSpec::reset_per_iter_device_context(
         for (int k = 0; k < N; ++k) {
             mech_fb_local_fill(args_iter.active_list[k], ctx.loop_iteration, &dst[k]);
         }
-        /* Backend hygiene: fence after host->SharedSpace write so the freshly
-         * repacked per_active_local is visible to the next device launch. */
-        Kokkos::fence();
+        /* Backend hygiene: fence after host->SharedSpace write on device paths. */
+        if (!ctx.host_only) { Kokkos::fence(); }
     }
 
     /* Lazy d_gas_iter alloc/grow for this iter's ghost imports.

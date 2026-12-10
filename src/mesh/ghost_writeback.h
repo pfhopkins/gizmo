@@ -74,7 +74,9 @@ struct ghost_writeback_callback {
     void (*snapshot)(void *ctx, int num_ghosts, int num_local);
 
     /* Returns 1 if ghost g (g in [0, num_ghosts)) needs reverse-comm; 0
-     * otherwise. Hot path: called twice per ghost (count + pack passes). */
+     * otherwise. Hot path: must be read-only, side-effect-free, and thread-safe
+     * (normally called once per ghost, possibly concurrently across OpenMP
+     * threads, and may be retried during OOM fallback). */
     int  (*delta_for_ghost)(void *ctx, int g, int num_local);
 
     /* Write delta_size bytes describing ghost g's change to *out_delta. */
@@ -118,8 +120,9 @@ struct ghost_writeback_bundle {
  *                 per-callback cleanup; exactly-once arena_invalidate
  *                 (NTask>1 only). Strict no-op when n_callbacks==0.
  */
-void ghost_writeback_begin_bundle(const struct ghost_writeback_bundle *bundle);
-void ghost_writeback_end_bundle  (const struct ghost_writeback_bundle *bundle);
+void ghost_writeback_begin_bundle (const struct ghost_writeback_bundle *bundle);
+void ghost_writeback_end_bundle   (const struct ghost_writeback_bundle *bundle);
+void ghost_writeback_end_bundle_ex(const struct ghost_writeback_bundle *bundle, int skip_local_scan);
 
 /* Per-physics compatibility wrappers retired:
  *   - ghost_writeback_{zero_,}hydro      — hydro corridor commit 8b retired

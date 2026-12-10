@@ -42,8 +42,52 @@ extern struct gas_cell_data
     Vec3<MyDouble> VelPred;         /*!< predicted gas cell velocity at the current time */
     Vec3<MyDouble> HydroAccel;      /*!< acceleration due to hydrodynamical force (for drifting) */
 
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+    MyDouble CBE_basis_moments[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
+    MyDouble CBE_basis_moments_pred[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
+    MyDouble CBE_basis_moments_dt[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
+    MyDouble CBE_basis_out_mass_dt[CBE_INTEGRATOR_NBASIS];
+    MyDouble CBE_MaxSignalVel;
+#ifdef CBE_INTEGRATOR_DUST
+    MyDouble CBE_GrainNumber;       /*!< conserved grain-number proxy sum_b(M_d,b)/a^3 */
+    MyDouble CBE_GrainNumber_dt;    /*!< gas-face transport rate of CBE_GrainNumber */
+#ifdef GRAIN_EVOLUTION
+    MyDouble CBE_DustSpeciesMass[GRAIN_NUM_SPECIES];    /*!< extensive dust species masses */
+    MyDouble CBE_DustSpeciesMass_dt[GRAIN_NUM_SPECIES]; /*!< gas-face transport rates */
+#endif
+#endif
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+    MyDouble Gradients_CBE_basis_moments[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS][3];
+    MyDouble Gradients_CBE_prev_rho[CBE_INTEGRATOR_NBASIS][3];
+#endif
+
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    MyFloat CBE_Rad_moments[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
+    MyFloat CBE_Rad_moments_pred[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
+    MyFloat CBE_Rad_moments_dt[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+    float CBE_Rad_gradients[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9][3];
+#endif
+#ifdef RT_INFRARED
+    MyFloat CBE_Rad_IR_S[CBE_INTEGRATOR_NBASIS];
+    MyFloat CBE_Rad_IR_S_pred[CBE_INTEGRATOR_NBASIS];
+    MyFloat CBE_Rad_IR_S_dt[CBE_INTEGRATOR_NBASIS];
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+    float CBE_Rad_IR_S_gradients[CBE_INTEGRATOR_NBASIS][3];
+#endif
+#endif
+#endif
+#endif
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+    MyDouble CBE_Rad_ReturnEnergy;
+    Vec3<MyDouble> CBE_Rad_ReturnMomentum;
+#endif
+
     float HydroWorkEstimate;        /*!< hydro work since the last domain decomposition: the per-step neighbour-count weight summed over active steps (an estimate, not a measurement); predictive like P[].GravWork */
     signed char MinHydroWorkBin;    /*!< smallest timebin it was active on, -1 if none */
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+    unsigned char SpawnedEjectaOrigin; /*!< zero if unknown or ordinary, one for Type-4 ejecta, two for other spawned gas */
+#endif
 
 #ifdef HYDRO_EXPLICITLY_INTEGRATE_VOLUME
     MyDouble Density_ExplicitInt;   /*!< explicitly integrated volume/density variable to be used if integrating the SPH-like form of the continuity directly */
@@ -118,8 +162,20 @@ extern struct gas_cell_data
     MyFloat DtCosmicRayEnergy[N_CR_PARTICLE_BINS];      /*!< time derivative of cosmic ray energy */
     MyFloat CosmicRayDiffusionCoeff[N_CR_PARTICLE_BINS];/*!< diffusion coefficient kappa for cosmic ray fluid */
     MyFloat Face_DivVel_ForAdOps;                       /*!< face-centered definition of the velocity divergence, needed to carefully handle adiabatic terms when Pcr >> Pgas */
-#if defined(CRFLUID_INJECTION_AT_SHOCKS)
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)
     MyFloat DtCREgyNewInjectionFromShocks;              /*!< scalar to record energy injection at shock interfaces for acceleration from resolved shocks */
+#elif defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
+    struct {
+        double remaining;            /*!< physical energy still payable from this crossing */
+        double speed;                /*!< upstream-frame speed used to set the injection spectrum */
+        integertime expiry;          /*!< exclusive end of the published crossing window */
+        integertime accepted_expiry; /*!< once paid, retains the lockout even if the balance is exhausted */
+        GIZMO_GPU_FUNCTION inline double available(integertime now) const {return now < expiry ? remaining : 0.;}
+        GIZMO_GPU_FUNCTION inline void clear_balance() {remaining = speed = 0.; expiry = 0;}
+    } CRShock;
+#if defined(COOLING) && !defined(COOLING_OPERATOR_SPLIT)
+    double CRShockCoolingPayment;   /*!< thermal debit already applied by the solve, for the EOS tail to deposit */
+#endif
 #endif
 #if defined(SINK_CR_INJECTION_AT_TERMINATION)
     MyDouble Sink_CR_Energy_Available_For_Injection;     /*!< Energy reservoir from CRs */
@@ -130,6 +186,11 @@ extern struct gas_cell_data
     MyFloat CosmicRayAlfvenEnergy[N_CR_PARTICLE_BINS][2];       /*!< forward and backward-traveling Alfven wave-packet energies */
     MyFloat CosmicRayAlfvenEnergyPred[N_CR_PARTICLE_BINS][2];   /*!< drifted forward and backward-traveling Alfven wave-packet energies */
     MyFloat DtCosmicRayAlfvenEnergy[N_CR_PARTICLE_BINS][2];     /*!< time derivative fof forward and backward-traveling Alfven wave-packet energies */
+    GIZMO_GPU_FUNCTION inline double cr_scattering_wave_specific_energy(int bin) const {
+        if(!(Mass > 0)) {return 0.;}
+        const double energy = (double)CosmicRayAlfvenEnergyPred[bin][0] + CosmicRayAlfvenEnergyPred[bin][1];
+        return energy / Mass;
+    }
 #endif
 #if defined(CRFLUID_EVOLVE_SPECTRUM)
     MyFloat CosmicRay_Number_in_Bin[N_CR_PARTICLE_BINS];         /*!< effective number of CRs in the bin, which we evolve alongside total energy. */
@@ -407,7 +468,7 @@ extern struct gas_cell_data
     MyFloat Rad_Intensity_Pred[N_RT_FREQ_BINS][N_RT_INTENSITY_BINS]; /*!< predicted [drifted] values of intensities */
     MyFloat Dt_Rad_Intensity[N_RT_FREQ_BINS][N_RT_INTENSITY_BINS]; /*!< time derivative of intensities */
 #endif
-#ifdef RT_EVOLVE_FLUX
+#if defined(RT_EVOLVE_FLUX) || defined(CBE_INTEGRATOR_RADIATION)
     Vec3<MyFloat> Rad_Flux[N_RT_FREQ_BINS];    /*!< photon energy flux density (energy/time/area), for methods which track this explicitly (e.g. M1) */
     Vec3<MyFloat> Rad_Flux_Pred[N_RT_FREQ_BINS];/*!< predicted photon energy flux density for drift operations (needed for adaptive timestepping) */
 #if !defined(RT_COMPGRAD_EDDINGTON_TENSOR) /* otherwise the flux update takes the pressure-tensor divergence from the gradients and never reads this */

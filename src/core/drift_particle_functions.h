@@ -74,6 +74,13 @@ void drift_extra_physics_P(int i, integertime tstart, integertime tend, double d
     nonideal_mhd_flux_update_driftkick(i, dt_entr, 1, pp, cell);
 #endif
 #ifdef RADTRANSFER
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    if(All.ComovingIntegrationOn) {
+        const double a_beg=All.TimeBegin*exp(tstart*All.Timebase_interval);
+        const double a_end=All.TimeBegin*exp(tend*All.Timebase_interval);
+        cbe_rad_apply_redshift(i,a_beg,a_end,1,pp,cell);
+    }
+#endif
     rt_update_driftkick(i, dt_entr, 1, pp, cell);
 #endif
 #ifdef EOS_ELASTIC

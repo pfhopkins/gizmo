@@ -16,13 +16,95 @@
 #include "../declarations/allvars.h"
 #include "../mesh/kernel.h"          /* kernel_main */
 #include "../sidm/sidm_helper_functions.h"
+#if defined(GRAIN_LORENTZFORCE) || (defined(MHD_BATTERY_MECHANISMS) && (MHD_BATTERY_MECHANISMS & 8))
+#include "grain_charge_functions.h"
+#endif
 
 #ifndef KOKKOS_INLINE_FUNCTION
 #define KOKKOS_INLINE_FUNCTION inline
 #endif
 
+KOKKOS_INLINE_FUNCTION
+static double grain_epstein_supersonic_decay_ratio(double x0, double stopping_rate,
+                                                   double dt)
+{
+    if(!(stopping_rate > 0) || !(dt > 0)) return 1.0;
+    if(!(x0 > 0)) return exp(-stopping_rate * dt);
+    const double C1 = -(1.0 + sqrt(1.0 + x0*x0)) / x0;
+    const double y = stopping_rate * dt;
+    if(y >= 100.0) return 0.0;
+    const double C2 = C1 * exp(y);
+    const double xf = -2.0 * C2 / (C2*C2 - 1.0);
+    return xf / x0;
+}
+
+KOKKOS_INLINE_FUNCTION
+static double grain_stopping_rate(double rho_gas_phys, double sound_speed,
+                                  double drift_speed, double gas_temperature,
+                                  double gas_ion_fraction, double grain_radius_cgs,
+                                  double grain_density_cgs, int grain_subtype,
+                                  double gamma_eff)
+{
+    if(!(rho_gas_phys > 0) || !(sound_speed > 0) || !(grain_radius_cgs > 0)
+       || !(grain_density_cgs > 0) || grain_subtype > 2) return 0;
+    const double radius_code = grain_radius_cgs / UNIT_LENGTH_IN_CGS;
+    const double density_code = grain_density_cgs / UNIT_DENSITY_IN_CGS;
+    const double x0 = 0.469993 * sqrt(gamma_eff) * drift_speed / sound_speed;
+    double rate = 1.59577 / sqrt(gamma_eff) * rho_gas_phys * sound_speed
+                / (radius_code * density_code);
+#ifdef GRAIN_EPSTEIN_STOKES
+    if(grain_subtype == 0 || grain_subtype == 1) {
+        const double mu_gas = molecular_weight_estimator_for_gas_around_grain(gas_temperature, gas_ion_fraction);
+        const double mu = mu_gas * PROTONMASS_CGS;
+        double cross_section = GRAIN_EPSTEIN_STOKES * 2.0e-15 * (1.0 + 70.0/gas_temperature);
+        cross_section /= UNIT_LENGTH_IN_CGS * UNIT_LENGTH_IN_CGS;
+        const double n_mol = rho_gas_phys * UNIT_MASS_IN_CGS / mu;
+        const double mean_free_path = 1.0 / (n_mol * cross_section);
+        const double corr_mfp = radius_code / ((9.0/4.0) * mean_free_path);
+        if(corr_mfp > 1) rate /= corr_mfp;
+    }
+#endif
+#if defined(DO_FLUID_DRAG_CALCULATION_WITHBFIELDS) && defined(GRAIN_EPSTEIN_STOKES)
+    if(grain_subtype == 1) {
+        const double tau = grain_radius_cgs * (2.3*PROTONMASS_CGS)
+                         * pow(sound_speed*UNIT_VEL_IN_CGS, 2)
+                         / (gamma_eff * ELECTRONCHARGE_CGS*ELECTRONCHARGE_CGS);
+        const double Z = grain_charge_dynamics_fit(grain_radius_cgs, sound_speed, gamma_eff);
+        const double a_coul = sqrt(2.0*gamma_eff*gamma_eff*gamma_eff/(9.0*M_PI));
+        double coul = 0.797885/sqrt(gamma_eff) * rho_gas_phys * sound_speed
+                    / (radius_code*density_code);
+        const double drift_over_cs=drift_speed/sound_speed;
+        coul /= (1.0 + a_coul*drift_over_cs*drift_over_cs*drift_over_cs) * sqrt(1.0+x0*x0);
+        coul *= (Z/tau)*(Z/tau)/17.0;
+        const double fion = gas_ion_fraction >= 0 ? DMAX(0.0, DMIN(1.0, gas_ion_fraction))
+                          : ((gas_temperature > 1000) ? exp(-15000.0/gas_temperature) : 0.0);
+        rate += coul * fion;
+    }
+#endif
+    return rate;
+}
+
+
+#if defined(GRAIN_COLLISIONS) || (defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_COLLISIONS))
+
+KOKKOS_INLINE_FUNCTION
+double grain_cross_section_per_unit_mass(double grain_radius, double renormalization)
+{
+    if(!(grain_radius > 0) || !(All.Grain_Internal_Density > 0)) return 0;
+    return renormalization * 3.0
+         / (All.Grain_Internal_Density * grain_radius) * UNIT_SURFDEN_IN_CGS;
+}
+
+#endif
 
 #if defined(DM_SIDM) && defined(GRAIN_COLLISIONS)
+
+KOKKOS_INLINE_FUNCTION
+double return_grain_cross_section_per_unit_mass_P(int i, const struct particle_data *P_arr)
+{
+    return grain_cross_section_per_unit_mass((double)P_arr[i].Grain_Size,
+                                             All.DM_InteractionCrossSection);
+}
 
 /* Mass of ONE grain of the given radius -- the micro-particle a macro-particle
    stands for.  SSOT for the count N = M / grain_particle_mass(R). */
@@ -31,14 +113,6 @@ double grain_particle_mass(double grain_radius)
 {
     return (4.0*M_PI/3.0) * grain_radius*grain_radius*grain_radius * All.Grain_Internal_Density;
 }
-
-/* Per-particle cross-section per unit mass. Reads P[i].Grain_Size. */
-KOKKOS_INLINE_FUNCTION
-double return_grain_cross_section_per_unit_mass_P(int i, const struct particle_data *P_arr)
-{
-    return All.DM_InteractionCrossSection * 0.75 / (P_arr[i].Grain_Size * All.Grain_Internal_Density);
-}
-
 
 /* Pairwise grain-grain collision probability.
 

@@ -22,6 +22,9 @@
 
 #include "hydro_pair_types.h"
 #include "compute_finitevol_faces_functions.h"
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+#include "../sidm/cbe_integrator_flux_functions.h"
+#endif
 
 #ifdef GENERAL_RELATIVITY
 /* GR quantities of the neighbour j that the pair body derives once and the meshless core consumes */
@@ -79,7 +82,10 @@ void hydro_core_meshless_compute_pair(
     struct Riemann_outputs &Riemann_out,
     struct Conserved_var_Riemann &Fluxes,
     struct hydro_data_out &out,
-    int substep_mode)
+    int substep_mode,
+    int *TimeBinActive_arr,
+    int *NeedToWakeup_flag,
+    unsigned char *WakeupDirty_arr)
 {
 #ifndef HYDRO_SPH
     int k;
@@ -157,6 +163,177 @@ void hydro_core_meshless_compute_pair(
     v_frame = rinv * (-s_i * VelPred_j + s_j * local.Vel);
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME)
     v_frame = rinv * (-s_i * ParticleVel_j + s_j * local.ParticleVel);
+#endif
+
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+    if(substep_mode == HYDRO_PAIR_HYDRO_PASS && Face_Area_Norm > 0) {
+        double Q_i[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
+        double Q_j[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
+        cbe_build_flux_frame_Q_from_canonical_moments(local.CBE_basis_moments_pred, V_i,
+                                                       All.cf_a3inv, All.cf_atime, Q_i);
+        cbe_build_flux_frame_Q_from_canonical_moments(CellP[j].CBE_basis_moments_pred, V_j,
+                                                       All.cf_a3inv, All.cf_atime, Q_j);
+
+        CbeFaceGeometry face = {};
+        face.Face_Area_Norm = Face_Area_Norm;
+        face.h_i = kernel.h_i;
+        face.h_j = kernel.h_j;
+        face.V_i = V_i;
+        face.V_j = V_j;
+        face.psi_i = face.psi_j = 0.5;
+        face.motion_policy = CBE_FACE_VEL_PRESCRIBED;
+#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_COLLISIONS)
+        const double grain_size_i = (local.CBE_GrainSize > 0) ? local.CBE_GrainSize : All.Grain_Size_Min;
+        const double grain_size_j = (P[j].Grain_Size > 0) ? P[j].Grain_Size : All.Grain_Size_Min;
+        face.collision_sigma_over_mass = 0.5 *
+            (grain_cross_section_per_unit_mass(grain_size_i, All.CBEGrainCrossSectionRenorm) +
+             grain_cross_section_per_unit_mass(grain_size_j, All.CBEGrainCrossSectionRenorm));
+#elif defined(CBE_INTEGRATOR_COLLISIONS)
+        face.collision_sigma_over_mass = All.CBECollisionCrossSection;
+#else
+        face.collision_sigma_over_mass = 0;
+#endif
+        for(int kd = 0; kd < 3; kd++) {
+            face.Face_Area_Vec[kd] = -Face_Area_Vec[kd];
+            face.A_hat[kd] = face.Face_Area_Vec[kd] / Face_Area_Norm;
+            face.dp[kd] = kernel.dp[kd];
+#ifdef FREEZE_HYDRO
+            face.v_face_phys[kd] = 0;
+#else
+            face.v_face_phys[kd] = v_frame[kd] / All.cf_atime;
+#endif
+        }
+
+        CbeFaceReconstruction recon = {};
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+        recon.grad_i = local.Gradients_CBE_basis_moments;
+        recon.grad_j = CellP[j].Gradients_CBE_basis_moments;
+        for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++) {
+            for(int kd = 0; kd < 3; kd++) {
+                recon.prev_rho_grad_i[kb][kd] = local.Gradients_CBE_prev_rho[kb][kd];
+                recon.prev_rho_grad_j[kb][kd] = CellP[j].Gradients_CBE_prev_rho[kb][kd];
+            }
+        }
+#endif
+
+        double physical_dt[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS] = {};
+        double face_out_mass_dt[CBE_INTEGRATOR_NBASIS] = {};
+        CbeFaceFluxOut cbe_out = {};
+        cbe_out.moments_dt = physical_dt;
+        cbe_out.out_mass_dt = face_out_mass_dt;
+        cbe_out.max_vsig = &out.CBE_MaxSignalVel;
+        const double neighbor_max_vsig = DMAX(CellP[j].CBE_MaxSignalVel,
+                                               CellP[j].MaxSignalVel);
+        cbe_out.neighbor_max_vsig = &neighbor_max_vsig;
+        cbe_out.neighbor_is_active = TimeBinActive_arr ? TimeBinActive_arr[P[j].TimeBin] : 1;
+        cbe_evaluate_face_core(Q_i, Q_j, recon, face, cbe_out);
+
+        const double a = All.cf_atime;
+        for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++) {
+            out.CBE_basis_out_mass_dt[kb] += face_out_mass_dt[kb];
+            out.CBE_basis_moments_dt[kb][0] += physical_dt[kb][0];
+#ifdef CBE_INTEGRATOR_DUST
+            const double mass_out = DMAX(0.0,face_out_mass_dt[kb]);
+            const double mass_in = DMAX(0.0,physical_dt[kb][0]+mass_out);
+            const double size_in = (P[j].Grain_Size > 0) ? P[j].Grain_Size : All.Grain_Size_Min;
+            const double size_out = (local.CBE_GrainSize > 0) ? local.CBE_GrainSize : All.Grain_Size_Min;
+            out.CBE_GrainNumber_dt += mass_in/(size_in*size_in*size_in)
+                                           - mass_out/(size_out*size_out*size_out);
+#ifdef GRAIN_EVOLUTION
+            for(int gs=0;gs<GRAIN_NUM_SPECIES;gs++) {
+                out.CBE_DustSpeciesMass_dt[gs] += mass_in*P[j].Composition[gs]
+                                                   - mass_out*local.CBE_DustComposition[gs];
+            }
+#endif
+#endif
+            for(int kd = 0; kd < NUMDIMS; kd++)
+                cbe_basis_p_a(out.CBE_basis_moments_dt[kb], kd,
+                              a * cbe_basis_p_r(physical_dt[kb], kd));
+#ifdef CBE_INTEGRATOR_SECONDMOMENT
+            for(int ka = 0; ka < NUMDIMS; ka++)
+                for(int kb2 = ka; kb2 < NUMDIMS; kb2++)
+                    cbe_basis_T_w(out.CBE_basis_moments_dt[kb], ka, kb2,
+                                  cbe_basis_T_r(out.CBE_basis_moments_dt[kb], ka, kb2)
+                                  + a * a * cbe_basis_T_r(physical_dt[kb], ka, kb2));
+#endif
+#ifdef CBE_INTEGRATOR_HEATFLUX
+            for(int kd = 0; kd < NUMDIMS; kd++)
+                cbe_basis_q_w(out.CBE_basis_moments_dt[kb], kd,
+                              cbe_basis_q_r(out.CBE_basis_moments_dt[kb], kd)
+                              + a * a * a * cbe_basis_q_r(physical_dt[kb], kd));
+#endif
+        }
+        if(cbe_out.set_wakeup_j) {
+            const int wakeup_val = wakeup_flag_from_timebin(local.TimeBin);
+            HYDRO_ATOMIC_MAX(&P[j].wakeup, wakeup_val);
+            if(NeedToWakeup_flag) HYDRO_ATOMIC_STORE(NeedToWakeup_flag, 1);
+            if(WakeupDirty_arr) WakeupDirty_arr[j] = 1;
+        }
+    }
+#endif
+
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+#ifdef TRANSPORT_SUBCYCLE
+    const volatile int cbe_rad_transport_pass=(substep_mode!=HYDRO_PAIR_HYDRO_PASS);
+#else
+    const volatile int cbe_rad_transport_pass=(substep_mode==HYDRO_PAIR_HYDRO_PASS);
+#endif
+    if(cbe_rad_transport_pass && Face_Area_Norm>0) {
+        double N_out[3],dp_hat[3],v_face_phys[3],v_gas_face_phys[3];
+        double vgeom_dot_n=0,veq_dot_n=0;
+        for(int kd=0;kd<3;kd++) {
+            N_out[kd]=-Face_Area_Vec[kd]/Face_Area_Norm;
+            dp_hat[kd]=-kernel.dp[kd]*rinv;
+#ifdef FREEZE_HYDRO
+            v_face_phys[kd]=0;
+            v_gas_face_phys[kd]=0;
+#else
+            v_face_phys[kd]=v_frame[kd]/All.cf_atime;
+            v_gas_face_phys[kd]=0.5*(local.Vel[kd]+VelPred_j[kd])/All.cf_atime;
+#endif
+            vgeom_dot_n+=v_face_phys[kd]*N_out[kd];
+            veq_dot_n+=(v_face_phys[kd]-v_gas_face_phys[kd])*N_out[kd];
+        }
+        const double beta_geom=vgeom_dot_n/C_LIGHT_CODE_REDUCED;
+        const double beta_eq=veq_dot_n/C_LIGHT_CODE_REDUCED;
+        double dt_i=local.CBE_Rad_dt_face,dt_j=get_particle_timestep_in_physical(j,P);
+#ifdef TRANSPORT_SUBCYCLE
+        dt_i*=All.Transport_Subcycle_dt_fraction; dt_j*=All.Transport_Subcycle_dt_fraction;
+#endif
+        const double rhoi=local.Density*All.cf_a3inv,rhoj=CellP[j].Density*All.cf_a3inv;
+        const double invVi=All.cf_a3inv/V_i,invVj=All.cf_a3inv/V_j;
+        for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {
+            double ri[9],rj[9],ff[9],fs=0;
+            for(int km=0;km<9;km++) { ri[km]=local.CBE_Rad_moments_pred[kf][kb][km]; rj[km]=CellP[j].CBE_Rad_moments_pred[kf][kb][km]; }
+            double Si=0,Sj=0;
+#ifdef RT_INFRARED
+            if(kf==RT_FREQ_BIN_INFRARED) { Si=local.CBE_Rad_IR_S_pred[kb]; Sj=CellP[j].CBE_Rad_IR_S_pred[kb]; }
+#endif
+            const double ei_center=ri[0]*invVi,ej_center=rj[0]*invVj;
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+            const double off_i[3]={-0.5*kernel.dp[0],-0.5*kernel.dp[1],-0.5*kernel.dp[2]};
+            const double off_j[3]={ 0.5*kernel.dp[0], 0.5*kernel.dp[1], 0.5*kernel.dp[2]};
+            const float *gsi=(const float*)0,*gsj=(const float*)0;
+#ifdef RT_INFRARED
+            if(kf==RT_FREQ_BIN_INFRARED) { gsi=&local.CBE_Rad_IR_S_gradients[kb][0]; gsj=&CellP[j].CBE_Rad_IR_S_gradients[kb][0]; }
+#endif
+            double rif[9],rjf[9],Sif=Si,Sjf=Sj;
+            cbe_rad_reconstruct_face_row(ri,V_i,&local.CBE_Rad_gradients[kf][kb][0][0],off_i,
+                v_face_phys,dt_i,All.cf_atime,C_LIGHT_CODE_REDUCED,Si,gsi,rif,Sif);
+            cbe_rad_reconstruct_face_row(rj,V_j,&CellP[j].CBE_Rad_gradients[kf][kb][0][0],off_j,
+                v_face_phys,dt_j,All.cf_atime,C_LIGHT_CODE_REDUCED,Sj,gsj,rjf,Sjf);
+            for(int km=0;km<9;km++) { ri[km]=rif[km]; rj[km]=rjf[km]; }
+            Si=Sif; Sj=Sjf;
+#endif
+            cbe_rad_ugks_face_flux(ri,rj,invVi,invVj,N_out,dp_hat,ei_center,ej_center,beta_geom,beta_eq,C_LIGHT_CODE_REDUCED,
+                rhoi,rhoj,local.Rad_Kappa[kf],CellP[j].Rad_Kappa[kf],
+                dt_i,dt_j,kernel.r*All.cf_atime,Si,Sj,ff,fs);
+            for(int km=0;km<9;km++) out.CBE_Rad_moments_dt[kf][kb][km]-=Face_Area_Norm*ff[km];
+#ifdef RT_INFRARED
+            if(kf==RT_FREQ_BIN_INFRARED) out.CBE_Rad_IR_S_dt[kb]-=Face_Area_Norm*fs;
+#endif
+        }
+    }
 #endif
 
 #ifdef GENERAL_RELATIVITY
@@ -460,7 +637,7 @@ void hydro_core_meshless_compute_pair(
     kernel.vsig = 2. * Riemann_out.S_M + DMAX(0, face_vel_j - face_vel_i);
 #endif
 #ifdef HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN
-    if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {return;} /* the first transport sub-step needs the solve only for kernel.vsig and S_M */
+    if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST || substep_mode == HYDRO_PAIR_SUBSTEP_WAKEUP_ONLY) {return;} /* the first transport sub-step (or sparse wakeup-only pass) needs the solve only for kernel.vsig and S_M */
 #endif
 
     /* de-boost to simulation frame (Pakmor et al. 2011) */

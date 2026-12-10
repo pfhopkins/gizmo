@@ -140,6 +140,7 @@ TMP_WRAP_Z_S(x,y,z,sign);} /* note the ORDER MATTERS here for shearing boxes: Y-
    core/proto.h. Plain C++ linkage matches core/proto.h. */
 void        gizmo_request_controlled_stop(int code, const char *reason,
                                           const char *file, int line, const char *func);
+[[noreturn]] void gizmo_clean_exit(int status);
 [[noreturn]] void gizmo_fatal_hard_exit_reviewed(int code, const char *reason,
                                             const char *file, int line, const char *func);
 
@@ -259,7 +260,7 @@ void        gizmo_request_controlled_stop(int code, const char *reason,
    exactly once.  */
 #define endrun(x) do { \
     int gizmo_endrun_code = (x); \
-    if(gizmo_endrun_code == 0) { MPI_Finalize(); exit(0); } \
+    if(gizmo_endrun_code == 0) { gizmo_clean_exit(0); } \
     else { \
         char termbuf[MAX_PATH_BUFFERSIZE_TOUSE]; \
         snprintf(termbuf, MAX_PATH_BUFFERSIZE_TOUSE, "ENDRUN issued on task=%d, function '%s()', file '%s', line %d: error level %d", ThisTask, __FUNCTION__, __FILE__, __LINE__, gizmo_endrun_code); \

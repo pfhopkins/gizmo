@@ -46,6 +46,52 @@
 #include "../mesh/ghost_symlist_lifecycle.h"  /* gizmo_ghost_safety_factor */
 #endif
 
+#if defined(CBE_INTEGRATOR_ON_GAS_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
+struct cbe_gas_gradient_ghost_payload {
+    MyDouble prev_rho[CBE_INTEGRATOR_NBASIS][3];
+};
+static void cbe_gas_gradient_ghost_pack(int index, char *dst)
+{
+    struct cbe_gas_gradient_ghost_payload p = {};
+    if(index < N_gas && P[index].Type == 0) {
+        memcpy(p.prev_rho, CellP[index].Gradients_CBE_prev_rho, sizeof(p.prev_rho));
+    }
+    memcpy(dst, &p, sizeof(p));
+}
+static void cbe_gas_gradient_ghost_unpack(int index, const char *src)
+{
+    if(P[index].Type != 0) return;
+    struct cbe_gas_gradient_ghost_payload p;
+    memcpy(&p, src, sizeof(p));
+    memcpy(CellP[index].Gradients_CBE_prev_rho, p.prev_rho, sizeof(p.prev_rho));
+}
+static const struct ghost_compact_record cbe_gas_gradient_ghost_record = {
+    sizeof(struct cbe_gas_gradient_ghost_payload),
+    cbe_gas_gradient_ghost_pack,
+    cbe_gas_gradient_ghost_unpack
+};
+
+void CbeGasGradLimitSpec::apply_active_writeback(const neighbor_loop_args&, int, int i,
+                                                  const AccumData &a)
+{
+    for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++)
+        for(int km = 0; km < CBE_INTEGRATOR_NMOMENTS; km++) {
+            const double phi = isfinite(a.phi[kb][km]) ? DMAX(0.0, DMIN(1.0, a.phi[kb][km])) : 0.0;
+            for(int kd = 0; kd < 3; kd++)
+                CellP[i].Gradients_CBE_basis_moments[kb][km][kd] *= phi;
+        }
+#ifdef CBE_INTEGRATOR_RADIATION
+    for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {
+        const double phi=isfinite(a.rad_phi[kf][kb])?DMAX(0.0,DMIN(1.0,a.rad_phi[kf][kb])):0.0;
+        for(int km=0;km<9;km++) for(int kd=0;kd<3;kd++) CellP[i].CBE_Rad_gradients[kf][kb][km][kd]*=(float)phi;
+#ifdef RT_INFRARED
+        if(kf==RT_FREQ_BIN_INFRARED) for(int kd=0;kd<3;kd++) CellP[i].CBE_Rad_IR_S_gradients[kb][kd]*=(float)phi;
+#endif
+    }
+#endif
+}
+#endif
+
 /* MAX/MIN macros mirroring the legacy preset versions from
  * hydro/gradients.cc (mode parameter ignored — these are the symmetric
  * re-formulation versions). Local to this file. */
@@ -386,6 +432,54 @@ void GradientsSpec::apply_active_writeback(const neighbor_loop_args& args,
      * but only read it. const_cast to reuse legacy assignment macros. */
     struct GasGraddata_out_ *out = const_cast<struct GasGraddata_out_*>(&accum_in);
 
+#if defined(CBE_INTEGRATOR_ON_GAS_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
+    if(grad_iter == 0) {
+        double M[3][3], Minv[3][3];
+        for(int ka = 0; ka < 3; ka++)
+            for(int kb = 0; kb < 3; kb++) M[ka][kb] = out->CBE_M[ka][kb];
+        const double cond_threshold = 10.0 * CONDITION_NUMBER_DANGER;
+        double trace = 0;
+        for(int kd = 0; kd < NUMDIMS; kd++) trace += M[kd][kd];
+        double cond_term = 1.05 * (trace / (double)NUMDIMS) / cond_threshold;
+        bool valid = false;
+        for(int it = 0; it < 50; it++) {
+            const double cond = matrix_invert_ndims(M, Minv);
+            valid = isfinite(cond) && cond < cond_threshold;
+            for(int ka = 0; ka < NUMDIMS && valid; ka++)
+                for(int kb = 0; kb < NUMDIMS && valid; kb++)
+                    if(!isfinite(Minv[ka][kb])) valid = false;
+            if(valid) break;
+            if(!isfinite(cond_term) || cond_term <= 0) cond_term = MIN_REAL_NUMBER;
+            for(int kd = 0; kd < NUMDIMS; kd++) M[kd][kd] += cond_term;
+            cond_term *= 1.2;
+        }
+        for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++)
+            for(int km = 0; km < CBE_INTEGRATOR_NMOMENTS; km++)
+                for(int kd = 0; kd < 3; kd++) {
+                    double g = 0;
+                    if(valid)
+                        for(int ke = 0; ke < 3; ke++) g += Minv[kd][ke] * out->CBE_B[kb][km][ke];
+                    CellP[i].Gradients_CBE_basis_moments[kb][km][kd] = isfinite(g) ? g : 0;
+                }
+#ifdef CBE_INTEGRATOR_RADIATION
+        for(int kf=0;kf<N_RT_FREQ_BINS;kf++)
+            for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++)
+                for(int km=0;km<9;km++) for(int kd=0;kd<3;kd++) {
+                    double g=0;
+                    if(valid) for(int ke=0;ke<3;ke++) g+=Minv[kd][ke]*out->CBE_Rad_B[kf][kb][km][ke];
+                    CellP[i].CBE_Rad_gradients[kf][kb][km][kd]=(float)(isfinite(g)?g:0);
+                }
+#ifdef RT_INFRARED
+        for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) for(int kd=0;kd<3;kd++) {
+            double g=0;
+            if(valid) for(int ke=0;ke<3;ke++) g+=Minv[kd][ke]*out->CBE_Rad_IR_S_B[kb][ke];
+            CellP[i].CBE_Rad_IR_S_gradients[kb][kd]=(float)(isfinite(g)?g:0);
+        }
+#endif
+#endif
+    }
+#endif
+
     /* ---------- iter>0 path: out2particle_GasGrad_iter ---------- */
 #ifdef MHD_CONSTRAINED_GRADIENT
     if(grad_iter > 0) {
@@ -614,7 +708,7 @@ void TransportGradientsSpec::apply_active_writeback(const neighbor_loop_args& ar
 extern void transport_gradients_evaluate_gpu(
     struct particle_data *, struct gas_cell_data *,
     int, int *, int, int64_t *, int *, int64_t,
-    int, struct transport_grad_pair_weight *, int64_t);
+    int, struct transport_grad_pair_weight *, int64_t, int);
 #endif
 
 /* Recompute, for the active gas of the shared symmetric list (gizmo_sym_*, the
@@ -623,7 +717,8 @@ extern void transport_gradients_evaluate_gpu(
  * current transported values. Collective: every rank calls it on every sub-step. */
 void hydro_transport_gradients_refresh(int n_rows, int transport_sub,
                                        struct transport_grad_pair_weight *grad_weights,
-                                       int64_t grad_weight_pairs)
+                                       int64_t grad_weight_pairs,
+                                       int run_on_host)
 {
     if(!gizmo_sym_any_active_global) {return;}   /* the same answer on every rank */
 #if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
@@ -641,7 +736,8 @@ void hydro_transport_gradients_refresh(int n_rows, int transport_sub,
                                          gizmo_sym_neighbor_list.offsets,
                                          gizmo_sym_neighbor_list.neighbors,
                                          csr_pairs_now, transport_sub,
-                                         grad_weights, grad_weight_pairs);
+                                         grad_weights, grad_weight_pairs,
+                                         run_on_host);
 #if defined(RADTRANSFER) || (defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && !defined(CRFLUID_DIFFUSION_SIMPLE_DEVICE))
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 64) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
@@ -664,7 +760,7 @@ void hydro_transport_gradients_refresh(int n_rows, int transport_sub,
     }
     return;
 #else
-    (void)grad_weights; (void)grad_weight_pairs;
+    (void)grad_weights; (void)grad_weight_pairs; (void)run_on_host;
     g_transport_grad_passer.resize((size_t)(n_rows > 0 ? n_rows : 1));
     struct transport_gradient_passer *passer = g_transport_grad_passer.data();
 #ifdef _OPENMP
@@ -832,6 +928,21 @@ void hydro_gradient_calc(void)
         endrun(7315);
     }
 
+#if defined(CBE_INTEGRATOR_ON_GAS_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_active_list))
+#endif
+    for(int idx = 0; idx < n_active_list; idx++) {
+        const int i = ActiveParticleList[idx];
+        if(P[i].Type != 0 || P[i].Mass <= 0) continue;
+        for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++)
+            for(int kd = 0; kd < 3; kd++)
+                CellP[i].Gradients_CBE_prev_rho[kb][kd] =
+                    CellP[i].Gradients_CBE_basis_moments[kb][0][kd];
+    }
+    gizmo_hydro_corridor_refresh_ghost_values_compact("cbe_prev_rho", &cbe_gas_gradient_ghost_record);
+#endif
+
     /* (2) Per-active gradient scratch — persistent capacity-managed buffer
      * (grow-only). Transient scratch: every entry that is read is first zeroed
      * by the per-active memset below, and non-active entries are never accessed
@@ -988,6 +1099,19 @@ void hydro_gradient_calc(void)
         {
             run_neighbor_loop<GradientsSpec>(args);
         }
+
+#if defined(CBE_INTEGRATOR_ON_GAS_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
+        if(grad_iter == 0) {
+            const nlr_external_csr *cbe_csr = gizmo_hydro_corridor_external_csr();
+            if(cbe_csr != nullptr) {
+                args.external_csr = cbe_csr;
+                args.active_list = cbe_csr->active_indices;
+                args.num_active = cbe_csr->num_active;
+                args.dispatch_override = NlrForceMode::A;
+            }
+            run_neighbor_loop<CbeGasGradLimitSpec>(args);
+        }
+#endif
 
         /* (5d) Host between-iter MHD-CG block — verbatim from
          * hydro/gradients.cc:689-829. */
