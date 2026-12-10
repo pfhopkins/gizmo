@@ -43,6 +43,10 @@ static int               *s_ps_nodes_d  = NULL;
 static size_t             s_ps_nodes_cap = 0;
 static struct DomainNODE *s_ps_wire_d   = NULL;
 static size_t             s_ps_wire_cap = 0;
+/* Grow-only device metadata staging for gpu_let_install_blocks (bounded by peak(nblocks) <= ceil(AllocatedForeignNodes/4096) + NTopleaves). */
+static struct let_install_block *s_let_blk_d   = NULL;
+static size_t                    s_let_blk_cap = 0;
+static long long                *s_let_bad_d   = NULL;
 static int                s_pseudo_soa_published = 0;
 
 template<typename T>
@@ -65,12 +69,16 @@ extern "C" void gpu_pseudo_scratch_release(void)
         s_ps_loc_d = NULL; s_ps_loc_cap = 0;
         s_ps_nodes_d = NULL; s_ps_nodes_cap = 0;
         s_ps_wire_d = NULL; s_ps_wire_cap = 0;
+        s_let_blk_d = NULL; s_let_blk_cap = 0;
+        s_let_bad_d = NULL;
         return;
     }
     if(s_ps_dom_d)   {gizmo_gpu_free_device(s_ps_dom_d);   s_ps_dom_d   = NULL; s_ps_dom_cap   = 0;}
     if(s_ps_loc_d)   {gizmo_gpu_free_device(s_ps_loc_d);   s_ps_loc_d   = NULL; s_ps_loc_cap   = 0;}
     if(s_ps_nodes_d) {gizmo_gpu_free_device(s_ps_nodes_d); s_ps_nodes_d = NULL; s_ps_nodes_cap = 0;}
     if(s_ps_wire_d)  {gizmo_gpu_free_device(s_ps_wire_d);  s_ps_wire_d  = NULL; s_ps_wire_cap  = 0;}
+    if(s_let_blk_d)  {gizmo_gpu_free_device(s_let_blk_d);  s_let_blk_d  = NULL; s_let_blk_cap  = 0;}
+    if(s_let_bad_d)  {gizmo_gpu_free_device(s_let_bad_d);  s_let_bad_d  = NULL;}
 }
 
 extern "C" void gpu_pseudo_reset_soa_published(void)
@@ -913,8 +921,11 @@ extern "C" int gpu_set_soa_bitflags(int abs_idx, unsigned int new_bitflags)
  * gpu_let_install_blocks -- the LET install's decode-and-store pass on the device.
  *
  * The host plans the received streams into blocks (let_wire_plan_stream: kinds checked, records fitted to their stream, a
- * block never across a subtree) and hands them here as offsets into the receive buffer.  The buffer is copied to device
- * memory once, sized from the received total and freed before this returns.  One team per block: a team prefix sum over the
+ * block never across a subtree) and hands them here as offsets into the receive buffer.  The receive buffer is staged to
+ * device memory once via pinned-staged H2D and freed before this returns (reading 1-2 GB of unaligned byte-packed wire
+ * records directly from pageable host memory over ATS regressed treebuild +280..660 ms/build on GB200).  Block metadata
+ * and the failure slot live in grow-only persistent device buffers released in gpu_pseudo_scratch_release().  One team per
+ * block: a team prefix sum over the
  * record sizes (from the kind bytes) gives each record's offset, and each lane decodes its records with the shared decoder,
  * resolves their links with the shared rule and stores them -- node, extnode, foreign-leaf identity, mirror -- exactly as
  * the host install's sink does.  Every record has its own slot, so the result does not depend on the order.
@@ -923,7 +934,7 @@ extern "C" int gpu_set_soa_bitflags(int abs_idx, unsigned int new_bitflags)
  * ========================================================================= */
 extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_t recv_bytes,
                                            const struct let_install_block *blocks_host, int nblocks, integertime ti_build,
-                                           int full_bytes, int leaf_bytes, int plain_bytes, int foreign_id_cap)
+                                           struct let_wire_kind_sizes kind_sizes, int foreign_id_cap)
 {
     if(nblocks <= 0) {return -1;}
     GIZMO_GPU_ENSURE_ALL_FRESH();
@@ -931,22 +942,26 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
     if(gizmo_gpu_default_space_is_host()) {return -2;}
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
     if(!soa) {return -2;}
-    /* Non-throwing: a device that cannot hold one more receive-buffer-sized block sends the install to the host. */
-    unsigned char *buf_dev = (unsigned char *) gizmo_gpu_alloc_device(recv_bytes > 0 ? recv_bytes : 1, "let_install_recv");
-    struct let_install_block *blk_dev = (struct let_install_block *) gizmo_gpu_alloc_device((size_t) nblocks * sizeof(struct let_install_block), "let_install_blocks");
-    long long *bad_dev = (long long *) gizmo_gpu_alloc_device(sizeof(long long), "let_install_bad");
-    if(!buf_dev || !blk_dev || !bad_dev)
+
+    /* Persistent tiny metadata buffers (released in gpu_pseudo_scratch_release). */
+    if(ps_ensure_dev_buf_(&s_let_blk_d, &s_let_blk_cap, (size_t) nblocks, "let_install_blocks") != 0) {return -2;}
+    if(!s_let_bad_d)
     {
-        gizmo_gpu_free_device(buf_dev); gizmo_gpu_free_device(blk_dev); gizmo_gpu_free_device(bad_dev);
-        return -2;
+        s_let_bad_d = (long long *) gizmo_gpu_alloc_device(sizeof(long long), "let_install_bad");
+        if(!s_let_bad_d) {return -2;}
     }
+
+    /* Stage recv_buf into transient device HBM via pinned-staged H2D so the decode kernel reads
+     * unaligned wire fields at full HBM bandwidth instead of crossing NVLink-C2C/ATS page tables. */
+    unsigned char *buf_dev = (unsigned char *) gizmo_gpu_alloc_device(recv_bytes > 0 ? recv_bytes : 1, "let_install_recv");
+    if(!buf_dev) {return -2;}
+    gizmo_gpu_copy_to_device_staged(buf_dev, recv_buf, recv_bytes);   /* the receive buffer is pageable and 1-2 GB: staged */
     {
-        gizmo_gpu_copy_to_device_staged(buf_dev, recv_buf, recv_bytes);   /* the receive buffer is pageable and 1-2 GB: staged */
-        Kokkos::View<struct let_install_block *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> bto(blk_dev, (size_t) nblocks);
+        Kokkos::View<struct let_install_block *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> bto(s_let_blk_d, (size_t) nblocks);
         Kokkos::View<const struct let_install_block *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> bfrom(blocks_host, (size_t) nblocks);
         Kokkos::deep_copy(bto, bfrom);
         const long long none = (long long) nblocks;
-        Kokkos::View<long long, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> bad(bad_dev);
+        Kokkos::View<long long, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> bad(s_let_bad_d);
         Kokkos::deep_copy(bad, none);
     }
     struct NODE    *No = Nodes;
@@ -965,8 +980,8 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
     const int tree_base = host_all->TreeNodeIndexBase, max_nodes = MaxNodes, n_foreign = AllocatedForeignNodes;
     struct gpu_gravity_tree_soa_t mirror = *soa;   /* the mirror's arrays, captured by value */
     const unsigned char *buf = buf_dev;
-    const struct let_install_block *blk = blk_dev;
-    long long *bad = bad_dev;
+    const struct let_install_block *blk = s_let_blk_d;
+    long long *bad = s_let_bad_d;
     Kokkos::parallel_for("let_install_blocks", Kokkos::TeamPolicy<>(nblocks, Kokkos::AUTO), KOKKOS_LAMBDA(const Kokkos::TeamPolicy<>::member_type &team) {
         const struct let_install_block b = blk[team.league_rank()];
         const unsigned char *kinds = buf + b.kinds_off;
@@ -1000,8 +1015,7 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
                     mirror_put_imported_node(&m, abs_idx, &rec, tree_base, max_nodes);
                 }
             }
-            off += (kind == LET_WIRE_KIND_FULL) ? full_bytes
-                 : ((kind == LET_WIRE_KIND_LEAF) ? leaf_bytes : plain_bytes);   /* the planner admitted only these three kinds */
+            off += (kind >= 0 && kind < LET_WIRE_KIND_COUNT) ? kind_sizes.bytes[kind] : 0;   /* planner validated kind in [1, LET_WIRE_KIND_COUNT) */
         });
         if(failed) {Kokkos::atomic_min(bad, (long long) team.league_rank());}
     });
@@ -1010,11 +1024,9 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
     long long bad_host = 0;
     {
         Kokkos::View<long long, Kokkos::HostSpace> h("let_install_bad_h");
-        Kokkos::View<long long, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d(bad_dev);
+        Kokkos::View<long long, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d(s_let_bad_d);
         Kokkos::deep_copy(h, d); bad_host = h();
     }
-    gizmo_gpu_free_device(buf_dev);
-    gizmo_gpu_free_device(blk_dev);
-    gizmo_gpu_free_device(bad_dev);
+    if(buf_dev) {gizmo_gpu_free_device(buf_dev);}
     return (bad_host < (long long) nblocks) ? bad_host : -1;
 }
