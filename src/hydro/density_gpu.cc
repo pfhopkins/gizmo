@@ -305,6 +305,8 @@ static int g_substep_direct_gh_labels_ready = 0;
 #endif
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
 static std::string g_substep_first_geom_release_lbl;
+static std::string g_substep_first_wk_kernel_lbl;
+static std::string g_substep_first_wk_fence_lbl;
 static struct transport_substep_cell_geom *g_substep_dev_geom_cells = nullptr;
 static int g_substep_dev_geom_cap = 0;
 static struct transport_substep_cell_geom *g_substep_host_geom = nullptr;
@@ -894,6 +896,12 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
         if(g_substep_first_geom_release_lbl.empty()) {
             g_substep_first_geom_release_lbl.assign("hydro_substep_first_geom_release");
+        }
+        if(g_substep_first_wk_kernel_lbl.empty()) {
+            g_substep_first_wk_kernel_lbl.assign("hydro_substep_wakeup_only_kernel");
+        }
+        if(g_substep_first_wk_fence_lbl.empty()) {
+            g_substep_first_wk_fence_lbl.assign("hydro_substep_wakeup_only_fence");
         }
 #endif
     } catch(...) {
@@ -3100,16 +3108,14 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 const int     *wk_rows   = d_wk_rows;
                 unsigned char *kWakeupDirty = WakeupDirty;
                 const struct transport_level_rows klevels = levels;
-                static const std::string g_lbl_tsub_wk_kernel("hydro_substep_wakeup_only_kernel");
-                static const std::string g_lbl_tsub_wk_fence("hydro_substep_wakeup_only_fence");
                 int wk_launch_ok = 1;
                 try {
                     GIZMO_GPU_ENSURE_ALL_FRESH();
-                    Kokkos::parallel_for(g_lbl_tsub_wk_kernel, n_wake, KOKKOS_LAMBDA(int w) {
+                    Kokkos::parallel_for(g_substep_first_wk_kernel_lbl, n_wake, KOKKOS_LAMBDA(int w) {
                         eval_wakeup_row(wk_rows[w], offsets, neighbors, active,
                                         P_gpu, CellP_gpu, d_tb_s, d_nw_s, kWakeupDirty, klevels);
                     });
-                    Kokkos::fence(g_lbl_tsub_wk_fence);
+                    Kokkos::fence(g_substep_first_wk_fence_lbl);
                 } catch(...) {
                     wk_launch_ok = 0;
                     try {

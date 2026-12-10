@@ -41,7 +41,6 @@
 
 extern "C" int gpu_force_flag_localnodes(void)
 {
-    GIZMO_GPU_ENSURE_ALL_FRESH();
     if(NTopleaves <= 0) {return 0;}
 
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
@@ -81,14 +80,17 @@ extern "C" int gpu_force_flag_localnodes(void)
      * marks BITFLAG_TOPLEVEL on every topleaf, TOPLEVEL|INTERNAL_TOPLEVEL on every strict
      * ancestor, and BITFLAG_DEPENDS_ON_LOCAL_ELEMENT on local topleaves and their ancestors,
      * with zero temporary staging allocations or host-to-device index copies. */
-    std::string fence_label;
-    try { fence_label = "gpu_force_flag_localnodes"; }
-    catch(...) {
+    std::string fence_label, recover_label;
+    try {
+        fence_label = "gpu_force_flag_localnodes";
+        recover_label = "gpu_force_flag_localnodes_recover";
+    } catch(...) {
         printf("gpu_force_flag_localnodes: fence label alloc failed\n");
         return 1;
     }
     int launch_ok = 1;
     try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
         Kokkos::parallel_for("flag_localnodes",
                              Kokkos::RangePolicy<ExSp>(ex, 0, n_leaves),
                              KOKKOS_LAMBDA(int i) {
@@ -115,9 +117,8 @@ extern "C" int gpu_force_flag_localnodes(void)
         launch_ok = 0;
     }
     /* Always drain before inspecting the error sentinel or reading bitflags_soa on the host;
-     * on a recoverable first-fence exception, attempt a pre-allocated recovery fence and return 1
+     * on a recoverable first-fence exception, attempt the pre-allocated recovery fence and return 1
      * so forcetree.cc drains at the collective stop poll; hard-exit only if recovery itself fails. */
-    static const std::string g_lbl_flag_localnodes_recover("gpu_force_flag_localnodes_recover");
     int fence_ok = 1;
     try {
         ex.fence(fence_label);
@@ -130,7 +131,7 @@ extern "C" int gpu_force_flag_localnodes(void)
     }
     if(!fence_ok) {
         try {
-            ex.fence(g_lbl_flag_localnodes_recover);
+            ex.fence(recover_label);
         } catch(const std::exception &re) {
             char msg[256];
             snprintf(msg, sizeof(msg), "gpu_force_flag_localnodes recovery fence failed: %s", re.what());

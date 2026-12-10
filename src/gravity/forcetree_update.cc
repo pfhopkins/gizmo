@@ -579,6 +579,7 @@ static int   g_mb_offsets_inline[MB_INLINE_NTASK_MAX];
 static int  *g_mb_counts_heap  = NULL;
 static int  *g_mb_offsets_heap = NULL;
 static int   g_mb_heap_cap     = 0;
+static int   g_mb_heap_ready_all = 0;
 
 static int pending_mb_buffers_ensure(int **counts_out, int **offsets_out)
 {
@@ -609,11 +610,6 @@ static int pending_mb_buffers_ensure(int **counts_out, int **offsets_out)
 
 static void pending_topnodes_ensure(void)
 {
-    int *mb_c_dummy = NULL, *mb_o_dummy = NULL;
-    if(!pending_mb_buffers_ensure(&mb_c_dummy, &mb_o_dummy)) {
-        gizmo_request_controlled_stop(7717, "pending_topnodes_ensure: host count-buffer allocation failed", __FILE__, __LINE__, __FUNCTION__);
-        return;
-    }
     if(g_pending_topnode_cap == NTopnodes &&
        g_pending_topnode_list && g_pending_topnode_stamp &&
        g_pending_topnode_cover && g_pending_topnode_placed) {return;}
@@ -844,8 +840,29 @@ void gravity_flush_pending_motion_bounds(void)
     /* Every rank enters, with or without pending nodes of its own. */
     if(!gizmo_controlled_stop_local_reason()) {pending_topnodes_ensure();}
     int *counts = NULL, *offsets = NULL;
-    if(!pending_mb_buffers_ensure(&counts, &offsets)) {
-        gizmo_fatal_fast_exit(7717, "gravity_flush_pending_motion_bounds: host count-buffer allocation failed");
+    if(NTask <= MB_INLINE_NTASK_MAX) {
+        counts = g_mb_counts_inline;
+        offsets = g_mb_offsets_inline;
+    } else if(g_mb_heap_ready_all) {
+        counts = g_mb_counts_heap;
+        offsets = g_mb_offsets_heap;
+    } else {
+        /* Above MB_INLINE_NTASK_MAX ranks, reserve per-rank count/offset buffers once collectively
+         * so any host allocation failure drains cleanly through controlled stop before MPI_Allgather. */
+        int buf_fail_local = (!pending_mb_buffers_ensure(&counts, &offsets)) ? 1 : 0;
+        int buf_fail_any = 0;
+        MPI_Allreduce(&buf_fail_local, &buf_fail_any, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if(buf_fail_any) {
+            if(buf_fail_local) {
+                gizmo_request_controlled_stop(7717,
+                    "gravity_flush_pending_motion_bounds: host count-buffer allocation failed",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+            gravity_clear_pending_motion_bounds();
+            gizmo_exit_bad_stop_if_requested("kicks:after_motion_bounds");
+            return;
+        }
+        g_mb_heap_ready_all = 1;
     }
     int n_local = g_pending_topnode_n;
     const int local_stop = (gizmo_controlled_stop_local_reason() != NULL) ? 1 : 0;
