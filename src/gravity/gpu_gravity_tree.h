@@ -384,7 +384,6 @@ int gpu_nextnode_thread(void);
  * millions of CPU XGMI HBM reads during host LET multi-particle leaf packing).
  * Returns 1 on success, 0 if unavailable. */
 int gpu_gravity_tree_copy_suns_to_host(int *dst_host, int n_nodes);
-/* Rank-uniform check: returns 1 when Kokkos default execution space is a GPU device (not host CPU). */
 /* Returns 1 when soa_.suns_backup is eligible for a host DRAM snapshot (non-host Kokkos
  * default execution space and GPU_TREE_STORAGE_PLACEMENT is not host-placed). */
 int gpu_gravity_tree_suns_prefers_host_snapshot(void);

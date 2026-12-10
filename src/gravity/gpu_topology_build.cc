@@ -1443,6 +1443,10 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
     }
     return rc;
 }
+static const std::string g_lbl_topo_writeback_to_aos("topo_writeback_to_aos");
+static const std::string g_lbl_topo_writeback_fence("topo_writeback_to_aos_fence");
+static const std::string g_lbl_topo_writeback_recover("topo_writeback_to_aos_recover");
+
 extern "C" int gpu_topology_writeback_to_aos(int first_soa_idx, int last_soa_idx)
 {
     if(last_soa_idx <= first_soa_idx) {return 0;}
@@ -1459,13 +1463,26 @@ extern "C" int gpu_topology_writeback_to_aos(int first_soa_idx, int last_soa_idx
     struct NODE *Nodes_uvm = Nodes_base;
     int range = last_soa_idx - first_soa_idx;
     int base_k = first_soa_idx;
-    Kokkos::parallel_for("topo_writeback_to_aos", range, KOKKOS_LAMBDA(int j) {
-        int k = base_k + j;
-        Nodes_uvm[k].len       = soa_len[k];
-        Nodes_uvm[k].center    = soa_center[k];
-    });
-    Kokkos::fence();
-    gizmo_gpu_check_last_error("topo_writeback_to_aos", range);
+    Kokkos::DefaultExecutionSpace ex;
+    try {
+        Kokkos::parallel_for(g_lbl_topo_writeback_to_aos, Kokkos::RangePolicy<>(ex, 0, range), KOKKOS_LAMBDA(int j) {
+            int k = base_k + j;
+            Nodes_uvm[k].len       = soa_len[k];
+            Nodes_uvm[k].center    = soa_center[k];
+        });
+        ex.fence(g_lbl_topo_writeback_fence);
+    } catch(const std::exception &e) {
+        printf("gpu_topology_writeback_to_aos: launch/fence failed: %s\n", e.what());
+        topo_drain_or_abort(ex, g_lbl_topo_writeback_recover, "topo_writeback_to_aos");
+        (void) gizmo_gpu_check_last_error("topo_writeback_to_aos", range);
+        return 1;
+    } catch(...) {
+        printf("gpu_topology_writeback_to_aos: launch/fence failed\n");
+        topo_drain_or_abort(ex, g_lbl_topo_writeback_recover, "topo_writeback_to_aos");
+        (void) gizmo_gpu_check_last_error("topo_writeback_to_aos", range);
+        return 1;
+    }
+    if(gizmo_gpu_check_last_error("topo_writeback_to_aos", range) != 0) {return 1;}
     return 0;
 }
 

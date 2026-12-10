@@ -537,6 +537,8 @@ integertime tree_lifetime_dti(void) {return g_tree_lifetime_dti;}
 double tree_lifetime_drift(void) {return g_tree_lifetime_drift;}
 
 
+static int force_exchange_pseudodata_preflight_local(void);
+
 int force_treebuild(int npart, struct unbind_data *mp)
 {
     int flag;
@@ -760,6 +762,7 @@ let_build_attempt:
      * (and mirror to AoS for force_exchange_pseudodata / force_treeupdate_pseudos
      * which still run on CPU). */
     if(!gizmo_controlled_stop_local_reason() && gpu_force_flag_localnodes() != 0) {endrun(90000071);}
+    if(!gizmo_controlled_stop_local_reason()) {(void) force_exchange_pseudodata_preflight_local();}
     gizmo_exit_bad_stop_if_requested("treebuild:after_leaf_materialize");
     /* Non-blocking overlap: post the pseudo-data Iallgathervs first, then run the
      * LET MPI round concurrently, then wait/unpack pseudo-data and resum.
@@ -1455,8 +1458,8 @@ static int *pseudo_recvcounts_pending = NULL;
 static int *pseudo_recvoffset_pending = NULL;
 static int  pseudo_segments_pending = 0;
 
-static void force_exchange_pseudodata_post(int blocking);
-void force_exchange_pseudodata_issue(void) {force_exchange_pseudodata_post(0);}
+static void force_exchange_pseudodata_post(int blocking, int already_preflighted);
+void force_exchange_pseudodata_issue(void) {force_exchange_pseudodata_post(0, /*already_preflighted=*/1);}
 
 /* Packs all segments owned by each rank into one contiguous run per rank so the entire
  * topleaf moment exchange runs as ONE collective instead of All.DomainSegmentsPerRank
@@ -1464,7 +1467,39 @@ void force_exchange_pseudodata_issue(void) {force_exchange_pseudodata_post(0);}
  * blocking=1 (moment refresh), sparse >GIZMO_ALLGATHERV_P2P_SPARSE_BYTES, dense power-of-2
  * >GIZMO_ALLGATHERV_P2P_DENSE_BYTES, or >INT_MAX totals use gizmo_mpi_allgatherv_typed();
  * smaller/non-power-of-2 nonblocking dense calls overlap a single MPI_Iallgatherv(MPI_BYTE). */
-static void force_exchange_pseudodata_post(int blocking)
+static int force_exchange_pseudodata_total_leaves(int segments)
+{
+    int total_leaves = 0;
+    for(int ta = 0; ta < NTask; ta++)
+    {
+        for(int m = 0; m < segments; m++)
+        {
+            const int s = DomainStartList[ta * segments + m];
+            const int e = DomainEndList[ta * segments + m];
+            if(e >= s) {total_leaves += (e - s + 1);}
+        }
+    }
+    return total_leaves;
+}
+
+static int force_exchange_pseudodata_preflight_local(void)
+{
+    const int total_leaves = force_exchange_pseudodata_total_leaves(All.DomainSegmentsPerRank);
+    const size_t n_dm = (size_t)(total_leaves > 0 ? total_leaves : 1);
+    const size_t dm_bytes = gizmo_mymalloc_rounded_size(n_dm * sizeof(struct DomainNODE));
+    const size_t rk_bytes = gizmo_mymalloc_rounded_size((size_t)NTask * sizeof(int));
+    const size_t need_bytes = dm_bytes + 3 * rk_bytes;
+    if(!gizmo_alloc_fits_this_rank(need_bytes, 4))
+    {
+        gizmo_request_controlled_stop(90000077,
+            "force_exchange_pseudodata_post: insufficient Base arena for DomainMoment staging",
+            __FILE__, __LINE__, __FUNCTION__);
+        return 0;
+    }
+    return 1;
+}
+
+static void force_exchange_pseudodata_post(int blocking, int already_preflighted)
 {
     /* Re-entrant issue() (a prior issue had no matching complete()): soft
      * bad-stop + return BEFORE allocating/posting a second exchange, so the
@@ -1476,31 +1511,12 @@ static void force_exchange_pseudodata_post(int blocking)
     pseudo_segments_pending = segments;
     pseudo_request_pending = MPI_REQUEST_NULL;
 
-    int total_leaves = 0;
-    for(int ta = 0; ta < NTask; ta++)
-    {
-        for(int m = 0; m < segments; m++)
-        {
-            const int s = DomainStartList[ta * segments + m];
-            const int e = DomainEndList[ta * segments + m];
-            if(e >= s) {total_leaves += (e - s + 1);}
-        }
-    }
-
+    const int total_leaves = force_exchange_pseudodata_total_leaves(segments);
     const size_t n_dm = (size_t)(total_leaves > 0 ? total_leaves : 1);
-    const size_t dm_bytes = gizmo_mymalloc_rounded_size(n_dm * sizeof(struct DomainNODE));
-    const size_t rk_bytes = gizmo_mymalloc_rounded_size((size_t)NTask * sizeof(int));
-    const size_t need_bytes = dm_bytes + 3 * rk_bytes;
-    if(!gizmo_alloc_fits_all_ranks(need_bytes, 4))
+    if(!already_preflighted)
     {
-        if(!gizmo_alloc_fits_this_rank(need_bytes, 4))
-        {
-            gizmo_request_controlled_stop(90000077,
-                "force_exchange_pseudodata_post: insufficient Base arena for DomainMoment staging",
-                __FILE__, __LINE__, __FUNCTION__);
-        }
-        gizmo_exit_bad_stop_if_requested("treebuild:pseudo_staging_oom");
-        return;
+        if(!gizmo_controlled_stop_local_reason()) {(void) force_exchange_pseudodata_preflight_local();}
+        gizmo_exit_bad_stop_if_requested("refresh:pseudo_staging_oom");
     }
 
     DomainMoment_pending = (struct DomainNODE *) mymalloc("DomainMoment",
@@ -1752,7 +1768,7 @@ int force_exchange_pseudodata_complete(void)
  *  pseudo-update work and drains at its poll). */
 int force_exchange_pseudodata(void)
 {
-    force_exchange_pseudodata_post(1);
+    force_exchange_pseudodata_post(1, /*already_preflighted=*/0);
     return force_exchange_pseudodata_complete();
 }
 

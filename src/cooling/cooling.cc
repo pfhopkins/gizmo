@@ -4742,13 +4742,45 @@ static int g_kick_host_dyn_h2d_inflight = 0;
 static constexpr size_t GIZMO_KICK_PINNED_RETAIN_CAP_BYTES = 128ULL * 1024ULL * 1024ULL;
 static constexpr size_t GIZMO_KICK_HOST_RETAIN_CAP_BYTES   = 256ULL * 1024ULL * 1024ULL;
 static const std::string g_tsub_kick_err_recover_lbl("tsub_kick_err_recover");
+static const std::string g_tsub_kick_release_lbl("transport_substep_kick_release");
 static const std::string g_tsub_kick_compact_kernel_lbl("transport_substep_kick_compact_kernel");
+
+static void transport_substep_kick_release_fence_checked(const char *site)
+{
+    try {
+        Kokkos::fence(g_tsub_kick_release_lbl);
+    } catch(const std::exception &e) {
+        try {
+            Kokkos::fence(g_tsub_kick_err_recover_lbl);
+        } catch(const std::exception &re) {
+            char fmsg[256];
+            snprintf(fmsg, sizeof(fmsg), "%s: recovery fence failed: %s", site, re.what());
+            gizmo_fatal_hard_exit_reviewed(90009004, fmsg, __FILE__, __LINE__, __FUNCTION__);
+        } catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009004, "transport_substep_kick_release_fence_checked: recovery fence failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        char fmsg[256];
+        snprintf(fmsg, sizeof(fmsg), "%s: device fence failed: %s", site, e.what());
+        gizmo_request_controlled_stop(90009004, fmsg, __FILE__, __LINE__, __FUNCTION__);
+    } catch(...) {
+        try {
+            Kokkos::fence(g_tsub_kick_err_recover_lbl);
+        } catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009004, "transport_substep_kick_release_fence_checked: recovery fence failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        char fmsg[256];
+        snprintf(fmsg, sizeof(fmsg), "%s: device fence failed", site);
+        gizmo_request_controlled_stop(90009004, fmsg, __FILE__, __LINE__, __FUNCTION__);
+    }
+}
 
 void transport_substep_kick_hbm_release_all(void)
 {
     if(g_kick_host_dyn_h2d_inflight || g_kick_dev_warn_flags || g_kick_dev_exp_buf
        || g_kick_dev_dyn || g_kick_dev_static) {
-        Kokkos::fence("transport_substep_kick_release_all");
+        transport_substep_kick_release_fence_checked("transport_substep_kick_hbm_release_all");
         g_kick_host_dyn_h2d_inflight = 0;
         hydro_substep_dev_cache_note_stream_fenced();
     }
@@ -4779,7 +4811,7 @@ static void transport_substep_kick_hbm_device_release(int already_fenced = 0)
 {
     if(!already_fenced && (g_kick_host_dyn_h2d_inflight || g_kick_dev_warn_flags || g_kick_dev_exp_buf
        || g_kick_dev_dyn || g_kick_dev_static)) {
-        Kokkos::fence("transport_substep_kick_h2d_release");
+        transport_substep_kick_release_fence_checked("transport_substep_kick_hbm_device_release");
         g_kick_host_dyn_h2d_inflight = 0;
         hydro_substep_dev_cache_note_stream_fenced();
     } else if(already_fenced) {
@@ -6109,7 +6141,7 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                      ThisTask, warn_h[0]);
             PRINT_WARNING("%s\n", msg);
             gizmo_request_controlled_stop(7718, msg, __FILE__, __LINE__, __FUNCTION__);
-            transport_substep_kick_hbm_device_release();
+            transport_substep_kick_hbm_device_release(/*already_fenced=*/1);
             return 1;
         }
         if(n_exp_now > g_kick_host_exp_high_n) {g_kick_host_exp_high_n = n_exp_now;}
