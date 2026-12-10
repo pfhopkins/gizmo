@@ -999,18 +999,20 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
      * already retained (zero fresh O(n_slots) HBM allocation) and never fall through to
      * an O(N_gas) full pack. When want_later_compact is true, later sub-steps already
      * amortize dense packing so sub-step 0 packs once up front and enables HBM kicks. */
-    const bool pool_ready_for_first = (cells_pool_ready
-                                       && g_substep_dev_geom_cells != nullptr && g_substep_dev_geom_cap >= n_slots);
+    const bool geom_pool_ready = (g_substep_dev_geom_cells != nullptr && g_substep_dev_geom_cap >= n_slots);
+    const bool pool_ready_for_first = (cells_pool_ready && geom_pool_ready);
     const bool first_amortizes_alloc = (n_slots > 0 && n_rows_all >= 2048
                                         && (long long)n_rows_all * 4LL >= (long long)n_slots);
     const bool first_amortizes_pack  = (n_slots > 0 && n_rows_all >= 2048
                                         && (long long)n_rows_all * 4LL >= (long long)n_gas_slots);
+    const bool can_alloc_geom = geom_pool_ready || first_amortizes_alloc;
     const int first_sparse_only = (!want_later_compact
                                    && !(pool_ready_for_first ? first_amortizes_pack : first_amortizes_alloc)) ? 1 : 0;
     const bool want_first_compact = (n_slots > 0
                                      && n_rows_all > 0
                                      && !hydro_substep_use_host_omp(n_rows_all, n_pairs_all)
                                      && csr_rows >= n_rows_all && csr_pairs >= n_pairs_all
+                                     && can_alloc_geom
                                      && (!first_sparse_only || pool_ready_for_first));
 #else
     const bool want_first_compact = false;
@@ -1248,13 +1250,15 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
         }
         const uint32_t hash_mask = hash_cap - 1u;
         const uint32_t probe_lim = (hash_cap < 256u) ? hash_cap : 256u;
-        std::vector<int> touch_ht;
         bool stamp_ok = true;
         try {
-            touch_ht.resize((size_t)hash_cap);
-        } catch(const std::bad_alloc &) {stamp_ok = false;}
+            g_substep_touch_ht.resize((size_t)hash_cap);
+        } catch(const std::bad_alloc &) {
+            std::vector<int>().swap(g_substep_touch_ht);
+            stamp_ok = false;
+        }
         if(stamp_ok) {
-            int *ht = touch_ht.data();
+            int *ht = g_substep_touch_ht.data();
             const int init_thr = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)hash_cap);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(init_thr)
@@ -1335,7 +1339,7 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
                     static constexpr uint64_t MAX_SORT_RAW = 16ULL * 1024ULL * 1024ULL;
                     std::vector<std::vector<int>>().swap(tls_slots);
                     std::vector<std::vector<int>>().swap(tls_ghosts);
-                    std::vector<int>().swap(touch_ht);
+                    std::vector<int>().swap(g_substep_touch_ht);
                     if(n_claimed < (int64_t)(n_gas_tot / 2) && n_raw <= MAX_SORT_RAW) {
                         try {
                             std::vector<int> all_raw;
@@ -1503,7 +1507,6 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
                                     gizmo_gpu_free_device_unfenced(d_chunk[1]);
                                     gizmo_gpu_free_device_unfenced(d_chunk[0]);
                                     if(!used_sort_dedup) {
-                                        g_substep_touch_ht.swap(touch_ht);
                                         g_substep_touch_ht_mask = hash_mask;
                                         g_substep_touch_ht_probe = probe_lim;
                                     } else {
@@ -2727,17 +2730,22 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
             /* Always fence + check this TU's device error sentinel after sub-step 0 (runs once per
              * hydro step) so any device endrun() in hydro_substep_first_compact_kernel is caught
              * before the kick TU runs. */
+            int first_err = 0;
 #ifdef __HIPCC__
             {
                 Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 2>> first_pol(0, num_active);
                 Kokkos::parallel_for("hydro_substep_first_compact_kernel", first_pol, first_body);
                 Kokkos::fence();
-                gizmo_gpu_check_last_error("hydro_substep_first_compact_kernel", num_active);
+                first_err = gizmo_gpu_check_last_error("hydro_substep_first_compact_kernel", num_active);
             }
 #else
             gizmo_gpu_kernel_launch("hydro_substep_first_compact_kernel", num_active, first_body);
 #endif
             first_kernel_fenced = true;
+            if(first_err != 0 || gizmo_controlled_stop_local_reason() != NULL) {
+                hydro_substep_first_geom_release(false, /*already_fenced=*/true, /*free_dev_geom=*/true);
+                return;
+            }
 
             if(g_substep_defer_out_dl && use_direct_cellp) {
                 /* Outputs remain in g_substep_dev_out in device HBM for the HBM kick kernel

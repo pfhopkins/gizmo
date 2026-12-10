@@ -973,14 +973,15 @@ void gizmo_mpi_allgatherv_hier_release_oversized(void)
 #endif
 }
 
-int gizmo_mpi_allgatherv_hier_shm(void *recvbuf,
+int gizmo_mpi_allgatherv_hier_shm(const void *sendbuf,
+                                  void *recvbuf,
                                   const uint64_t *prefix_bytes,
                                   int ntask,
                                   int my_rank,
                                   MPI_Comm comm)
 {
 #if !defined(__linux__) || !defined(SYS_memfd_create)
-    (void) recvbuf; (void) prefix_bytes; (void) ntask; (void) my_rank; (void) comm;
+    (void) sendbuf; (void) recvbuf; (void) prefix_bytes; (void) ntask; (void) my_rank; (void) comm;
     return 0;
 #else
     if(comm != MPI_COMM_WORLD) {return 0;}
@@ -1015,11 +1016,17 @@ int gizmo_mpi_allgatherv_hier_shm(void *recvbuf,
     };
 
     /* Stage 1: intra-node gather into shared memory window (zero NIC traffic).
-     * Caller already seeded our own slice into recvbuf[my_off .. my_off + my_len). */
+     * Copy directly from sendbuf on out-of-place gathers (or recvbuf[my_off] for MPI_IN_PLACE)
+     * AFTER admission has succeeded so recvbuf is never faulted before admission. */
     const uint64_t my_off = prefix_bytes[my_rank];
     const uint64_t my_len = prefix_bytes[my_rank + 1] - my_off;
     if(my_len > 0)
-        memcpy(shm + (size_t) my_off, (const char *) recvbuf + (size_t) my_off, (size_t) my_len);
+    {
+        const char *my_src = (sendbuf == MPI_IN_PLACE)
+                                 ? ((const char *) recvbuf + (size_t) my_off)
+                                 : (const char *) sendbuf;
+        memcpy(shm + (size_t) my_off, my_src, (size_t) my_len);
+    }
     checked_node_handoff();
 
     /* Stage 2: log2(n_nodes) inter-node recursive doubling, striped across all ppn
