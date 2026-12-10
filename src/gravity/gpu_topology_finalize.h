@@ -75,7 +75,8 @@ void  gpu_tree_free_bytes(void *p);        /* matching free */
 int   gpu_tree_node_arrays_on_device(void); /* 1 iff GPU_TREE_NODE_ARRAYS_PLACEMENT == 2 on a non-host default Kokkos space */
 int   gpu_tree_storage_on_device(void);     /* 1 iff GPU_TREE_STORAGE_PLACEMENT == 2 on a non-host default Kokkos space */
 void  gpu_tree_fill_int(int *ptr, size_t count, int value); /* initialize a SharedSpace int array on the default space */
-void  gpu_tree_copy_to_host_bytes(void *dst_host, const void *src_shared, size_t bytes); /* bulk DMA copy from SharedSpace to HostSpace */
+void  gpu_tree_copy_to_host_bytes(void *dst_host, const void *src_shared, size_t bytes); /* bulk staged DMA copy from SharedSpace to HostSpace */
+void  gpu_tree_copy_device_bytes(void *dst_shared, const void *src_shared, size_t bytes); /* device-side copy between SharedSpace tree allocations */
 
 /*! Put a shared-space block into the state its release is cheapest from; call it
  *  immediately before releasing one.  gpu_tree_free_bytes and the gravity-tree mirror

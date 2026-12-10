@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <limits.h>
 
 #include <Kokkos_Core.hpp>
 #if defined(KOKKOS_ENABLE_HIP)
@@ -542,9 +543,47 @@ extern "C" void gpu_tree_fill_int(int *ptr, size_t count, int value)
 extern "C" void gpu_tree_copy_to_host_bytes(void *dst_host, const void *src_shared, size_t bytes)
 {
     if(!dst_host || !src_shared || bytes == 0) {return;}
-    Kokkos::View<char *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dst_v((char *) dst_host, bytes);
-    Kokkos::View<const char *, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> src_v((const char *) src_shared, bytes);
-    Kokkos::deep_copy(dst_v, src_v);
+    gizmo_gpu_copy_from_shared_staged(dst_host, src_shared, bytes);
+}
+
+extern "C" void gpu_tree_copy_device_bytes(void *dst_shared, const void *src_shared, size_t bytes)
+{
+    if(!dst_shared || !src_shared || bytes == 0) {return;}
+    if(gizmo_gpu_default_space_is_host())
+    {
+        memcpy(dst_shared, src_shared, bytes);
+        return;
+    }
+    const uintptr_t align_mask = ((uintptr_t) dst_shared | (uintptr_t) src_shared) & (uintptr_t) 7u;
+    unsigned char *d_b = (unsigned char *) dst_shared;
+    const unsigned char *s_b = (const unsigned char *) src_shared;
+    if(align_mask == 0u && bytes >= 8u)
+    {
+        const size_t nwords = bytes / 8u;
+        /* Copy via unsigned char* + memcpy into a 64-bit temporary: strict-aliasing compliant
+         * for arbitrary object representations (NODE/extNODE) while lowering to 64-bit HBM loads/stores. */
+        Kokkos::parallel_for("gpu_tree_copy_u64", Kokkos::RangePolicy<Kokkos::IndexType<size_t>>(0, nwords),
+                             KOKKOS_LAMBDA(const size_t i) {
+                                 uint64_t tmp;
+                                 const size_t off = i * (size_t) 8u;
+                                 memcpy(&tmp, s_b + off, sizeof(tmp));
+                                 memcpy(d_b + off, &tmp, sizeof(tmp));
+                             });
+        const size_t tail_off = nwords * 8u;
+        if(tail_off < bytes)
+        {
+            const size_t ntail = bytes - tail_off;
+            Kokkos::parallel_for("gpu_tree_copy_tail", Kokkos::RangePolicy<Kokkos::IndexType<size_t>>(0, ntail),
+                                 KOKKOS_LAMBDA(const size_t i) { d_b[tail_off + i] = s_b[tail_off + i]; });
+        }
+    }
+    else
+    {
+        Kokkos::parallel_for("gpu_tree_copy_u8", Kokkos::RangePolicy<Kokkos::IndexType<size_t>>(0, bytes),
+                             KOKKOS_LAMBDA(const size_t i) { d_b[i] = s_b[i]; });
+    }
+    Kokkos::fence();
+    gizmo_gpu_check_last_error("gpu_tree_copy_device_bytes", (int) (bytes > (size_t) INT_MAX ? INT_MAX : bytes));
 }
 
 /* Grow-only host-preferred SharedSpace backing for ModeBHostTreeView.

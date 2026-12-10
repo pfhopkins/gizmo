@@ -66,6 +66,7 @@
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "../declarations/gpu_error_check.h"
+#include "../declarations/gpu_dispatch_templates.h"   /* gizmo_gpu_default_space_is_host */
 #include "../system/gpu_particles_arena.h"
 #include "gpu_gravity_tree.h"
 #include "gpu_gravtree.h"
@@ -187,6 +188,7 @@ using PreMemSpace = GIZMO_KOKKOS_SHARED_SPACE;
 #endif
 static precomputed_t pre_persist_ = {};
 static int           pre_cap_     = 0;   /* current capacity in particles */
+static int           pre_valid_n_ = 0;   /* NumPart filled by the most recent gpu_moment_refresh(), or 0 if invalid */
 static void precompute_free_(precomputed_t& pre);   /* defined just below */
 
 /* Grow the persistent source-input pool to hold at least N particles (no shrink).
@@ -301,6 +303,7 @@ static void precompute_fill_(int N, struct particle_data *P_dev, struct gas_cell
 
 static void precompute_free_(precomputed_t& pre)
 {
+    pre_valid_n_ = 0;
 #ifdef RT_USE_GRAVTREE
     if(pre.src_lum) {Kokkos::kokkos_free<PreMemSpace>(pre.src_lum); pre.src_lum = NULL;}
 #ifdef CHIMES_STELLAR_FLUXES
@@ -952,6 +955,7 @@ KOKKOS_INLINE_FUNCTION static void mr_writeback_node_(const struct gpu_gravity_t
 extern "C" int gpu_moment_refresh(int active_root_node)
 {
     (void) active_root_node; /* reserved hook, currently unused */
+    pre_valid_n_ = 0;
     if(Numnodestree <= 0) {return 0;}
     /* Defensive idempotent sync of AllDevice before any device-side All.* read. */
     GIZMO_GPU_ENSURE_ALL_FRESH();
@@ -979,6 +983,7 @@ extern "C" int gpu_moment_refresh(int active_root_node)
 
     if(precompute_ensure_(N) != 0) {return 1;}   /* soft bad-stop: ensure freed the pool on failure; caller (forcetree) drains at next poll */
     precompute_fill_(N, P_dev, CellP_dev);
+    pre_valid_n_ = N;
     const int *father_arr = Father;
     const int n_part_in_tree = (N < All.TreeParticleSlots) ? N : All.TreeParticleSlots;
     if(n_part_in_tree > 0 && !father_arr) {printf("gpu_moment_refresh: Father null\n"); return 1;}
@@ -1135,8 +1140,98 @@ extern "C" void gpu_moment_refresh_release(void)
 {
     precompute_free_(pre_persist_);
     pre_cap_ = 0;
+    pre_valid_n_ = 0;
     mr_rawpool_free_();
     raw_cap_ = 0;
+}
+
+extern "C" int gpu_moment_refresh_sources_ready(int npart)
+{
+#if defined(RT_USE_GRAVTREE) || defined(SINK_PHOTONMOMENTUM) || defined(COSMIC_RAY_SUBGRID_LEBRON)
+    if(gizmo_gpu_default_space_is_host()) {return 0;}
+    if(npart <= 0 || npart != NumPart || pre_valid_n_ != npart) {return 0;}
+#ifdef RT_USE_GRAVTREE
+    if(!pre_persist_.src_lum) {return 0;}
+#ifdef CHIMES_STELLAR_FLUXES
+    if(!pre_persist_.src_lum_G0 || !pre_persist_.src_lum_ion) {return 0;}
+#endif
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+    if(!pre_persist_.bh_lum || !pre_persist_.bh_angle) {return 0;}
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    if(!pre_persist_.cr_inject) {return 0;}
+#endif
+    return 1;
+#else
+    (void) npart;
+    return 0;
+#endif
+}
+
+extern "C" int gpu_moment_refresh_copy_sources_to_host(int npart,
+                                                       MyFloat *dst_src_lum,
+                                                       double *dst_src_lum_G0,
+                                                       double *dst_src_lum_ion,
+                                                       MyFloat *dst_bh_lum,
+                                                       Vec3<MyFloat> *dst_bh_angle,
+                                                       MyFloat *dst_cr_inject)
+{
+#if defined(RT_USE_GRAVTREE) || defined(SINK_PHOTONMOMENTUM) || defined(COSMIC_RAY_SUBGRID_LEBRON)
+    if(gizmo_gpu_default_space_is_host()) {return 1;}
+    if(npart <= 0 || npart != NumPart || pre_valid_n_ != npart) {return 1;}
+    auto copy_src_bytes = [](void *dst_host, const void *src_mem, size_t bytes) {
+        if constexpr (std::is_same<PreMemSpace, GIZMO_KOKKOS_DEVICE_SPACE>::value) {
+            gizmo_gpu_copy_from_device_staged(dst_host, src_mem, bytes);
+        } else {
+            gizmo_gpu_copy_from_shared_staged(dst_host, src_mem, bytes);
+        }
+    };
+#ifdef RT_USE_GRAVTREE
+    if(!dst_src_lum || !pre_persist_.src_lum) {return 1;}
+#ifdef CHIMES_STELLAR_FLUXES
+    if(!dst_src_lum_G0 || !dst_src_lum_ion || !pre_persist_.src_lum_G0 || !pre_persist_.src_lum_ion) {return 1;}
+#endif
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+    if(!dst_bh_lum || !dst_bh_angle || !pre_persist_.bh_lum || !pre_persist_.bh_angle) {return 1;}
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    if(!dst_cr_inject || !pre_persist_.cr_inject) {return 1;}
+#endif
+
+#ifdef RT_USE_GRAVTREE
+    copy_src_bytes(dst_src_lum, pre_persist_.src_lum, (size_t) npart * (size_t) N_RT_FREQ_BINS * sizeof(MyFloat));
+#ifdef CHIMES_STELLAR_FLUXES
+    copy_src_bytes(dst_src_lum_G0,  pre_persist_.src_lum_G0,  (size_t) npart * (size_t) CHIMES_LOCAL_UV_NBINS * sizeof(double));
+    copy_src_bytes(dst_src_lum_ion, pre_persist_.src_lum_ion, (size_t) npart * (size_t) CHIMES_LOCAL_UV_NBINS * sizeof(double));
+#endif
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+    copy_src_bytes(dst_bh_lum,   pre_persist_.bh_lum,   (size_t) npart * sizeof(MyFloat));
+    copy_src_bytes(dst_bh_angle, pre_persist_.bh_angle, (size_t) npart * sizeof(Vec3<MyFloat>));
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    copy_src_bytes(dst_cr_inject, pre_persist_.cr_inject, (size_t) npart * sizeof(MyFloat));
+#endif
+#ifndef RT_USE_GRAVTREE
+    (void) dst_src_lum;
+#endif
+#ifndef CHIMES_STELLAR_FLUXES
+    (void) dst_src_lum_G0; (void) dst_src_lum_ion;
+#endif
+#ifndef SINK_PHOTONMOMENTUM
+    (void) dst_bh_lum; (void) dst_bh_angle;
+#endif
+#ifndef COSMIC_RAY_SUBGRID_LEBRON
+    (void) dst_cr_inject;
+#endif
+    return 0;
+#else
+    (void) npart; (void) dst_src_lum; (void) dst_src_lum_G0; (void) dst_src_lum_ion;
+    (void) dst_bh_lum; (void) dst_bh_angle; (void) dst_cr_inject;
+    return 1;
+#endif
 }
 
 extern "C" void gpu_moment_writeback_to_aos(int n)

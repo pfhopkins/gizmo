@@ -17,6 +17,7 @@
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
 #include "../declarations/gpu_error_check.h"
+#include "../declarations/gpu_dispatch_templates.h"   /* gizmo_gpu_default_space_is_host */
 #include "gpu_gravity_tree.h"
 #include "gpu_pseudo_update.h"
 #include "gpu_topology_finalize.h"   /* gizmo_gpu_prepare_shared_for_free */
@@ -452,6 +453,8 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes)
 
     const struct gpu_gravity_tree_soa_t old_soa = soa_;
     const int n_old = (soa_capacity_ < min_nodes) ? soa_capacity_ : min_nodes;
+    const long long live_slots = (long long) MaxNodes + 1LL + (long long) Numforeignnodes;
+    const int n_copy = ((long long) n_old < live_slots) ? n_old : (int) live_slots;
 
     /* Hand alloc_arrays_ a BLANK set to fill.  It returns at the first field it cannot allocate,
      * leaving every later field as it found it -- so if it were given the live set, the rollback
@@ -472,77 +475,90 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes)
     }
     const struct gpu_gravity_tree_soa_t new_soa = soa_;
 
-#define GIZMO_SOA_COPY(field, count) \
-    do { if(new_soa.field && old_soa.field) {memcpy(new_soa.field, old_soa.field, (size_t)(count) * sizeof(*new_soa.field));} } while(0)
-    GIZMO_SOA_COPY(center,   n_old);
-    GIZMO_SOA_COPY(len,      n_old);
-    GIZMO_SOA_COPY(s,        n_old);
-    GIZMO_SOA_COPY(mass,     n_old);
-    GIZMO_SOA_COPY(sibling,  n_old);
-    GIZMO_SOA_COPY(nextnode, n_old);
-    GIZMO_SOA_COPY(father,   n_old);
-    GIZMO_SOA_COPY(bitflags, n_old);
-    GIZMO_SOA_COPY(maxsoft,  n_old);
-    GIZMO_SOA_COPY(N_part,   n_old);
-    GIZMO_SOA_COPY(suns_backup, (long) n_old * 8);
+    const int host_copy = gizmo_gpu_default_space_is_host();
+#define GIZMO_SOA_COPY(field, count)                                                                            \
+    do {                                                                                                        \
+        const size_t n_el_ = (size_t)(count);                                                                   \
+        if(new_soa.field && old_soa.field && n_el_ > 0) {                                                       \
+            if(host_copy) {                                                                                     \
+                memcpy(new_soa.field, old_soa.field, n_el_ * sizeof(*new_soa.field));                           \
+            } else {                                                                                            \
+                auto *dst_p_ = new_soa.field;                                                                   \
+                const auto *src_p_ = old_soa.field;                                                             \
+                Kokkos::parallel_for("soa_grow_copy", Kokkos::RangePolicy<Kokkos::IndexType<size_t>>(0, n_el_), \
+                                     KOKKOS_LAMBDA(const size_t i_) { dst_p_[i_] = src_p_[i_]; });              \
+            }                                                                                                   \
+        }                                                                                                       \
+    } while(0)
+    GIZMO_SOA_COPY(center,   n_copy);
+    GIZMO_SOA_COPY(len,      n_copy);
+    GIZMO_SOA_COPY(s,        n_copy);
+    GIZMO_SOA_COPY(mass,     n_copy);
+    GIZMO_SOA_COPY(sibling,  n_copy);
+    GIZMO_SOA_COPY(nextnode, n_copy);
+    GIZMO_SOA_COPY(father,   n_copy);
+    GIZMO_SOA_COPY(bitflags, n_copy);
+    GIZMO_SOA_COPY(maxsoft,  n_copy);
+    GIZMO_SOA_COPY(N_part,   n_copy);
+    GIZMO_SOA_COPY(suns_backup, (long) n_copy * 8);
     /* foreign_leaf_* are deliberately NOT copied: they describe the previous import, which the
      * scatter overwrites for every slot it installs. */
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
-    GIZMO_SOA_COPY(gasmass, n_old);
+    GIZMO_SOA_COPY(gasmass, n_copy);
 #endif
 #ifdef RT_USE_GRAVTREE
-    GIZMO_SOA_COPY(stellar_lum, (long) n_old * N_RT_FREQ_BINS);
+    GIZMO_SOA_COPY(stellar_lum, (long) n_copy * N_RT_FREQ_BINS);
 #ifdef CHIMES_STELLAR_FLUXES
-    GIZMO_SOA_COPY(chimes_stellar_lum_G0,  (long) n_old * CHIMES_LOCAL_UV_NBINS);
-    GIZMO_SOA_COPY(chimes_stellar_lum_ion, (long) n_old * CHIMES_LOCAL_UV_NBINS);
+    GIZMO_SOA_COPY(chimes_stellar_lum_G0,  (long) n_copy * CHIMES_LOCAL_UV_NBINS);
+    GIZMO_SOA_COPY(chimes_stellar_lum_ion, (long) n_copy * CHIMES_LOCAL_UV_NBINS);
 #endif
 #endif
 #ifdef RT_SEPARATELY_TRACK_LUMPOS
-    GIZMO_SOA_COPY(rt_source_lum_s,  n_old);
-    GIZMO_SOA_COPY(rt_source_lum_vs, n_old);
+    GIZMO_SOA_COPY(rt_source_lum_s,  n_copy);
+    GIZMO_SOA_COPY(rt_source_lum_vs, n_copy);
 #endif
 #ifdef SINK_PHOTONMOMENTUM
-    GIZMO_SOA_COPY(sink_lum,      n_old);
-    GIZMO_SOA_COPY(sink_lum_grad, n_old);
+    GIZMO_SOA_COPY(sink_lum,      n_copy);
+    GIZMO_SOA_COPY(sink_lum_grad, n_copy);
 #endif
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
-    GIZMO_SOA_COPY(cr_injection, n_old);
+    GIZMO_SOA_COPY(cr_injection, n_copy);
 #endif
 #ifdef SINK_CALC_DISTANCES
-    GIZMO_SOA_COPY(sink_mass, n_old);
-    GIZMO_SOA_COPY(sink_pos,  n_old);
+    GIZMO_SOA_COPY(sink_mass, n_copy);
+    GIZMO_SOA_COPY(sink_pos,  n_copy);
 #if defined(SINK_NODE_MOTION_TRACKED)
-    GIZMO_SOA_COPY(sink_vel, n_old);
+    GIZMO_SOA_COPY(sink_vel, n_copy);
 #endif
 #if defined(SPECIAL_POINT_MOTION)
-    GIZMO_SOA_COPY(sink_acc, n_old);
+    GIZMO_SOA_COPY(sink_acc, n_copy);
 #endif
 #if defined(SINK_NODE_MOTION_TRACKED)
-    GIZMO_SOA_COPY(N_SINK, n_old);
+    GIZMO_SOA_COPY(N_SINK, n_copy);
 #endif
 #if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
-    GIZMO_SOA_COPY(MaxFeedbackVel, n_old);
+    GIZMO_SOA_COPY(MaxFeedbackVel, n_copy);
 #endif
 #endif
-    GIZMO_SOA_COPY(node_vs, n_old);
-    GIZMO_SOA_COPY(hmax,    n_old);
-    GIZMO_SOA_COPY(vmax,    n_old);
-    GIZMO_SOA_COPY(divVmax, n_old);
-    GIZMO_SOA_COPY(node_ti, n_old);   /* MUST pair with len across a grow: uninitialised
-                                         garbage >= ti_now silently disables widening */
+    GIZMO_SOA_COPY(node_vs, n_copy);
+    GIZMO_SOA_COPY(hmax,    n_copy);
+    GIZMO_SOA_COPY(vmax,    n_copy);
+    GIZMO_SOA_COPY(divVmax, n_copy);
+    GIZMO_SOA_COPY(node_ti, n_copy);   /* MUST pair with len across a grow: uninitialised
+                                          garbage >= ti_now silently disables widening */
 #ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
-    GIZMO_SOA_COPY(tidal_tensorps, (long) n_old * 6);
+    GIZMO_SOA_COPY(tidal_tensorps, (long) n_copy * 6);
 #endif
 #ifdef DM_SCALARFIELD_SCREENING
-    GIZMO_SOA_COPY(mass_dm, n_old);
-    GIZMO_SOA_COPY(s_dm,    n_old);
-    GIZMO_SOA_COPY(vs_dm,   n_old);
+    GIZMO_SOA_COPY(mass_dm, n_copy);
+    GIZMO_SOA_COPY(s_dm,    n_copy);
+    GIZMO_SOA_COPY(vs_dm,   n_copy);
 #endif
 #undef GIZMO_SOA_COPY
 
-    /* The copies above are host stores into SharedSpace that device kernels will read; fence
-     * before the old buffers go away, for the same reason the scatter path fences. */
+    /* Wait for all device copies to complete before releasing the old buffers. */
     Kokkos::fence();
+    if(!host_copy) {gizmo_gpu_check_last_error("gpu_gravity_tree_grow_foreign", n_copy);}
 
     soa_ = old_soa;    /* release the superseded set through the one function that knows it */
     free_arrays_();

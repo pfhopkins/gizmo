@@ -4082,9 +4082,9 @@ int force_tree_grow_foreign_storage(long long foreign_needed)
     if(need_realloc_nodes)
     {
         new_nodes = (struct NODE *) gpu_tree_alloc_host_built_bytes((size_t) new_slots * sizeof(struct NODE), "tree_nodes");
-        if(new_nodes) {memcpy(new_nodes, Nodes_base, (size_t) keep_slots * sizeof(struct NODE));}
+        if(new_nodes) {gpu_tree_copy_device_bytes(new_nodes, Nodes_base, (size_t) keep_slots * sizeof(struct NODE));}
         new_extnodes = (struct extNODE *) gpu_tree_alloc_host_built_bytes((size_t) new_slots * sizeof(struct extNODE), "tree_extnodes");
-        if(new_extnodes) {memcpy(new_extnodes, Extnodes_base, (size_t) keep_slots * sizeof(struct extNODE));}
+        if(new_extnodes) {gpu_tree_copy_device_bytes(new_extnodes, Extnodes_base, (size_t) keep_slots * sizeof(struct extNODE));}
     }
 
     /* Foreign-leaf identity sidecar: one entry per foreign slot, describing THIS import, so

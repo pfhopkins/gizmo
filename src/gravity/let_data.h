@@ -277,8 +277,9 @@ static_assert(sizeof(struct LETNodeWire) % 8 == 0,
               "LETNodeWire not 8-byte aligned");
 #endif
 /* What a record costs on the wire is set by the codec's field list, not by this struct: a FULL record
- * carries every field a reader of an imported node uses, a LEAF record (most single-particle leaves)
- * fewer; both depend on the compile flags. */
+ * carries every field a reader of an imported node uses, a LEAF record (emitting single-particle leaves)
+ * fewer, and a LEAF_PLAIN record (non-emitting single-particle leaves with canonical defaults) fewer
+ * still; all depend on the compile flags. */
 
 /* ----------------------------------------------------------------------
  * Foreign-leaf sidecar arrays (receiver side).

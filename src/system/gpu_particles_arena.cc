@@ -27,6 +27,7 @@
  * the include order in hydro/density_gpu.cc and other GPU TUs. */
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
+#include "../declarations/gpu_dispatch_templates.h"   /* gizmo_gpu_default_space_is_host */
 #include "../declarations/lifecycle_counters.h"
 #include "../core/proto.h"
 #include "../core/timestep_functions.h"
@@ -1030,18 +1031,25 @@ static void  *g_copy_staging = NULL;
 static size_t g_copy_staging_bytes = 0;
 static int    g_copy_staging_refused = 0;   /* the pinned allocation failed once: not asked for again */
 static const size_t COPY_STAGING_CHUNK_BYTES = (size_t) 64 << 20;
-static const size_t COPY_STAGING_PIECE_BYTES = (size_t) 1 << 20;
+static const size_t COPY_STAGING_MIN_BYTES   = (size_t)  4 << 20;
+static const size_t COPY_STAGING_PIECE_BYTES = (size_t)  1 << 20;
+
+static void copy_staging_ensure_(size_t nbytes)
+{
+    if(g_copy_staging || g_copy_staging_refused || nbytes < COPY_STAGING_MIN_BYTES || gizmo_gpu_default_space_is_host())
+    {
+        return;
+    }
+    g_copy_staging = gizmo_gpu_alloc_pinned_host(COPY_STAGING_CHUNK_BYTES, "copy_to_device_staging");
+    if(g_copy_staging) {g_copy_staging_bytes = COPY_STAGING_CHUNK_BYTES; gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, (long long) g_copy_staging_bytes);}
+    else {g_copy_staging_refused = 1;}
+}
 
 extern "C" void gizmo_gpu_copy_to_device_staged(void *dst_device, const void *src_host, size_t nbytes)
 {
     if(nbytes == 0) {return;}
-    if(!g_copy_staging && !g_copy_staging_refused && nbytes > COPY_STAGING_CHUNK_BYTES)
-    {
-        g_copy_staging = gizmo_gpu_alloc_pinned_host(COPY_STAGING_CHUNK_BYTES, "copy_to_device_staging");
-        if(g_copy_staging) {g_copy_staging_bytes = COPY_STAGING_CHUNK_BYTES; gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, (long long) g_copy_staging_bytes);}
-        else {g_copy_staging_refused = 1;}
-    }
-    if(!g_copy_staging || nbytes <= COPY_STAGING_CHUNK_BYTES) {gizmo_gpu_copy_to_device(dst_device, src_host, nbytes); return;}
+    copy_staging_ensure_(nbytes);
+    if(!g_copy_staging || nbytes < COPY_STAGING_MIN_BYTES) {gizmo_gpu_copy_to_device(dst_device, src_host, nbytes); return;}
     for(size_t off = 0; off < nbytes; off += g_copy_staging_bytes)
     {
         const size_t n = (nbytes - off < g_copy_staging_bytes) ? nbytes - off : g_copy_staging_bytes;
@@ -1059,6 +1067,51 @@ extern "C" void gizmo_gpu_copy_to_device_staged(void *dst_device, const void *sr
         Kokkos::deep_copy(Kokkos::View<char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((char *) dst_device + off, n),
                           Kokkos::View<const char*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((const char *) g_copy_staging, n));
     }
+}
+
+template <class SrcSpace>
+static void copy_from_space_staged_(void *dst_host, const void *src, size_t nbytes)
+{
+    if(!dst_host || !src || nbytes == 0) {return;}
+    if(gizmo_gpu_default_space_is_host())
+    {
+        memcpy(dst_host, src, nbytes);
+        return;
+    }
+    copy_staging_ensure_(nbytes);
+    if(!g_copy_staging || nbytes < COPY_STAGING_MIN_BYTES)
+    {
+        Kokkos::deep_copy(Kokkos::View<char*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((char *) dst_host, nbytes),
+                          Kokkos::View<const char*, SrcSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((const char *) src, nbytes));
+        return;
+    }
+    for(size_t off = 0; off < nbytes; off += g_copy_staging_bytes)
+    {
+        const size_t n = (nbytes - off < g_copy_staging_bytes) ? nbytes - off : g_copy_staging_bytes;
+        /* Blocking D2H into the pinned staging buffer saturates NVLink-C2C/PCIe DMA;
+         * the OpenMP memcpy into pageable host memory saturates host DRAM bandwidth. */
+        Kokkos::deep_copy(Kokkos::View<char*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((char *) g_copy_staging, n),
+                          Kokkos::View<const char*, SrcSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((const char *) src + off, n));
+        const long npieces = (long) ((n + COPY_STAGING_PIECE_BYTES - 1) / COPY_STAGING_PIECE_BYTES);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+        for(long q = 0; q < npieces; q++)
+        {
+            const size_t a = (size_t) q * COPY_STAGING_PIECE_BYTES, m = (n - a < COPY_STAGING_PIECE_BYTES) ? n - a : COPY_STAGING_PIECE_BYTES;
+            memcpy((char *) dst_host + off + a, (const char *) g_copy_staging + a, m);
+        }
+    }
+}
+
+extern "C" void gizmo_gpu_copy_from_shared_staged(void *dst_host, const void *src_shared, size_t nbytes)
+{
+    copy_from_space_staged_<GIZMO_KOKKOS_SHARED_SPACE>(dst_host, src_shared, nbytes);
+}
+
+extern "C" void gizmo_gpu_copy_from_device_staged(void *dst_host, const void *src_device, size_t nbytes)
+{
+    copy_from_space_staged_<GIZMO_KOKKOS_DEVICE_SPACE>(dst_host, src_device, nbytes);
 }
 
 extern "C" void gizmo_gpu_copy_staging_release(void)

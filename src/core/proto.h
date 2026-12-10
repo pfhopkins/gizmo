@@ -704,6 +704,8 @@ extern "C" void  gizmo_gpu_free_pinned_host(void *ptr);                         
 extern "C" void  gizmo_gpu_free_device(void *ptr);                                              /* releases gizmo_gpu_alloc_device memory */
 extern "C" void  gizmo_gpu_copy_to_device(void *dst_device, const void *src_host, size_t nbytes); /* blocking bulk copies between */
 extern "C" void  gizmo_gpu_copy_to_device_staged(void *dst_device, const void *src_host, size_t nbytes); /* the same, for a large pageable source: through a small persistent page-locked buffer */
+extern "C" void  gizmo_gpu_copy_from_shared_staged(void *dst_host, const void *src_shared, size_t nbytes); /* symmetric staged D2H copy from SharedSpace into pageable host memory (reuses the same pinned buffer) */
+extern "C" void  gizmo_gpu_copy_from_device_staged(void *dst_host, const void *src_device, size_t nbytes); /* symmetric staged D2H copy from DeviceSpace into pageable host memory (reuses the same pinned buffer) */
 extern "C" void  gizmo_gpu_device_cache_drain(void);     /* returns the device blocks kept for reuse */
 extern "C" void  gizmo_gpu_device_cache_release(void);   /* the same at teardown, and later releases pass through */
 extern "C" size_t gizmo_gpu_device_cache_bytes(void);    /* bytes kept for reuse (free on demand) */

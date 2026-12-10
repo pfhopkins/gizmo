@@ -282,7 +282,7 @@ void gpu_mirror_publish_imported_node(struct gpu_gravity_tree_soa_t *m, int no, 
    failing block, -2 = not taken (no device copy; nothing written). */
 struct let_install_block;
 long long gpu_let_install_blocks(const unsigned char *recv_buf, size_t recv_bytes, const struct let_install_block *blocks, int nblocks,
-                                 integertime ti_build, int full_bytes, int leaf_bytes, int foreign_id_cap);
+                                 integertime ti_build, int full_bytes, int leaf_bytes, int plain_bytes, int foreign_id_cap);
 
 /* Mirror a single AoS field write into the corresponding SoA
  * slot.  Used by let_unpack_and_install to redirect a local topleaf's

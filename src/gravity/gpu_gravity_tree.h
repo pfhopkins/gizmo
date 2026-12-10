@@ -377,6 +377,22 @@ int gpu_moment_refresh(int active_root_node);
  * refresh. */
 void gpu_moment_refresh_release(void);
 
+/* Returns 1 iff gpu_moment_refresh() populated device/shared per-particle source inputs
+ * for npart == NumPart on a non-host Kokkos backend and they are ready to stage to host. */
+int gpu_moment_refresh_sources_ready(int npart);
+
+/* Stage the per-particle RT/CHIMES/sink/CR source inputs computed by the most recent
+ * gpu_moment_refresh() into caller-owned host buffers via pinned-staged D2H.
+ * Returns 0 on success (copied for all active source payloads), 1 when unavailable
+ * (host-default build, no active source payloads, stale/empty refresh, or null dest). */
+int gpu_moment_refresh_copy_sources_to_host(int npart,
+                                            MyFloat *dst_src_lum,
+                                            double *dst_src_lum_G0,
+                                            double *dst_src_lum_ion,
+                                            MyFloat *dst_bh_lum,
+                                            Vec3<MyFloat> *dst_bh_angle,
+                                            MyFloat *dst_cr_inject);
+
 /* Bulk write SoA[k=0..n) back into Nodes[TreeNodeIndexBase+k] / Extnodes[TreeNodeIndexBase+k].
  * Retained for unit-test scaffolding and external callers; gpu_moment_refresh() uses the fused pass. */
 void gpu_moment_writeback_to_aos(int n);

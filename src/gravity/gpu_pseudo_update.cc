@@ -923,7 +923,7 @@ extern "C" int gpu_set_soa_bitflags(int abs_idx, unsigned int new_bitflags)
  * ========================================================================= */
 extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_t recv_bytes,
                                            const struct let_install_block *blocks_host, int nblocks, integertime ti_build,
-                                           int full_bytes, int leaf_bytes, int foreign_id_cap)
+                                           int full_bytes, int leaf_bytes, int plain_bytes, int foreign_id_cap)
 {
     if(nblocks <= 0) {return -1;}
     GIZMO_GPU_ENSURE_ALL_FRESH();
@@ -1000,7 +1000,8 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
                     mirror_put_imported_node(&m, abs_idx, &rec, tree_base, max_nodes);
                 }
             }
-            off += (kind == LET_WIRE_KIND_FULL) ? full_bytes : leaf_bytes;   /* the planner admitted only these two kinds */
+            off += (kind == LET_WIRE_KIND_FULL) ? full_bytes
+                 : ((kind == LET_WIRE_KIND_LEAF) ? leaf_bytes : plain_bytes);   /* the planner admitted only these three kinds */
         });
         if(failed) {Kokkos::atomic_min(bad, (long long) team.league_rank());}
     });
