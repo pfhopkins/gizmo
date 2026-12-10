@@ -529,7 +529,7 @@ static void let_payload_targets(struct LETPerRankPayload *out, const int *tl_loo
     }
 
     /* 4. within each owned top-leaf, members ordered by (softening octave, displacement octave); one cluster per run */
-#pragma omp parallel for schedule(dynamic, 16) if(threaded)
+#pragma omp parallel for schedule(dynamic, 1) if(threaded)
     for(int o = 0; o < nown; o++)
     {
         int *b = g_lp_order + own_start[o], *e = g_lp_order + own_start[o + 1];
@@ -550,7 +550,7 @@ static void let_payload_targets(struct LETPerRankPayload *out, const int *tl_loo
         if(!nb) { printf("let_payload_targets: cluster cover realloc failed (n=%lld, rank=%d). Stopping.\n", ncl_total, ThisTask); fflush(stdout); endrun(90000100); }
         g_my_clusters = nb; g_my_clusters_cap = (int) ncl_total;
     }
-#pragma omp parallel for schedule(dynamic, 16) if(threaded)
+#pragma omp parallel for schedule(dynamic, 1) if(threaded)
     for(int o = 0; o < nown; o++)
     {
         const int *b = g_lp_order + own_start[o], *e = g_lp_order + own_start[o + 1];
@@ -1469,25 +1469,50 @@ void let_foreign_leaf_id_release(void)
 }
 #endif
 
+static constexpr int LET_WIRE_MAX_CAP = (int) (
+    ((size_t) INT_MAX < (SIZE_MAX / sizeof(struct LETNodeWire)))
+        ? (size_t) INT_MAX
+        : (SIZE_MAX / sizeof(struct LETNodeWire))
+);
+
 static void grow_wire_buf(struct LETPackContext *pk, struct LETNodeWire **buf, int needed, int *capacity)
 {
+    if(needed <= 0) {pk->pack_oom = 1; return;}
     if(needed <= *capacity) return;
-    int new_cap = (*capacity == 0) ? 1024 : *capacity;
-    while(new_cap < needed) new_cap *= 2;
-    struct LETNodeWire *nb = (struct LETNodeWire *) realloc(*buf, (size_t)new_cap * sizeof(struct LETNodeWire));
+    if(needed > LET_WIRE_MAX_CAP) {pk->pack_oom = 1; return;}
+    size_t new_cap = (*capacity <= 0) ? 1024u : (size_t) (*capacity);
+    while(new_cap < (size_t) needed)
+    {
+        if(new_cap > (size_t) LET_WIRE_MAX_CAP / 2u) {new_cap = (size_t) needed; break;}
+        new_cap *= 2u;
+    }
+    if(new_cap > (size_t) LET_WIRE_MAX_CAP) {new_cap = (size_t) LET_WIRE_MAX_CAP;}
+    struct LETNodeWire *nb = (struct LETNodeWire *) realloc(*buf, new_cap * sizeof(struct LETNodeWire));
     if(!nb)
     {
         if(let_realloc_fail_should_print(pk))
-            printf("LET pack: realloc failed (cap=%d, sizeof=%zu, total=%g MB)\n",
+            printf("LET pack: realloc failed (cap=%zu, sizeof=%zu, total=%g MB)\n",
                    new_cap, sizeof(struct LETNodeWire),
                    (double)new_cap * sizeof(struct LETNodeWire) / (1024.0*1024.0));
-        pk->wire_failed_bytes += (long long)(new_cap - *capacity) * (long long) sizeof(struct LETNodeWire);
+        pk->wire_failed_bytes += (long long)(new_cap - (size_t)(*capacity)) * (long long) sizeof(struct LETNodeWire);
         pk->pack_oom = 1;   /* leave the buffer and capacity unchanged; caller bails before any OOB write */
         return;
     }
     *buf = nb;
-    pk->wire_grow_bytes += (long long)(new_cap - *capacity) * (long long) sizeof(struct LETNodeWire);
-    *capacity = new_cap;
+    pk->wire_grow_bytes += (long long)(new_cap - (size_t)(*capacity)) * (long long) sizeof(struct LETNodeWire);
+    *capacity = (int) new_cap;
+}
+
+/* Exact-capacity pre-reservation bounded by an aggregate host-DRAM budget across workers.
+ * Avoids power-of-two oversizing and is non-fatal on OOM (falls back to incremental growth). */
+static void pre_reserve_wire_buf(struct LETPackContext *pk, struct LETNodeWire **buf, int target_cap, int *capacity)
+{
+    if(target_cap <= *capacity || target_cap <= 0 || target_cap > LET_WIRE_MAX_CAP) return;
+    struct LETNodeWire *nb = (struct LETNodeWire *) realloc(*buf, (size_t) target_cap * sizeof(struct LETNodeWire));
+    if(!nb) return;
+    *buf = nb;
+    pk->wire_grow_bytes += (long long)(target_cap - *capacity) * (long long) sizeof(struct LETNodeWire);
+    *capacity = target_cap;
 }
 
 #if TREE_LEAF_BUCKET_SIZE > 1
@@ -2327,12 +2352,14 @@ static void let_pack_subset_in_runs(int n_workers, const int *own_topleaves, int
 #endif
         const int r = dests[(size_t) d];
         const int u0 = dest_run_begin[(size_t) d], u1 = dest_run_end[(size_t) d];
-        int total = 0, htotal = 0, failed = dest_cover_ok[(size_t) d] ? 0 : 1;
+        long long total = 0, htotal = 0;
+        int failed = dest_cover_ok[(size_t) d] ? 0 : 1;
         for(int u = u0; u < u1; u++) {total += runs[(size_t) u].n; htotal += runs[(size_t) u].hcnt; failed |= runs[(size_t) u].failed;}
+        if(total > (long long) LET_WIRE_MAX_CAP || htotal > (long long) INT_MAX) {failed = 1;}
         int hcap = 0;
         const int prev_oom = pk->pack_oom;
         pk->pack_oom = 0;
-        if(!failed && total > 0) {grow_wire_buf(pk, &pk->scratch, total, &pk->scratch_cap); grow_hdr_buf(pk, &send_hdr_per_rank[r], htotal, &hcap);}
+        if(!failed && total > 0) {grow_wire_buf(pk, &pk->scratch, (int) total, &pk->scratch_cap); grow_hdr_buf(pk, &send_hdr_per_rank[r], (int) htotal, &hcap);}
         failed |= pk->pack_oom;
         int base = 0, hbase = 0;
         for(int u = u0; u < u1; u++)
@@ -3449,8 +3476,16 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     if(sched_ok && !light_dests.empty())
     {
         /* Dispatch remaining destinations in descending order of previous-build shipped node count
-         * (LPT scheduling) so the heaviest remaining neighbor ranks start first under schedule(dynamic). */
+         * (LPT scheduling) so the heaviest remaining neighbor ranks start first under schedule(dynamic).
+         * Pre-reserve per-worker scratch to exact previous count (+12.5% headroom), capped by an
+         * aggregate 128 MiB budget across all workers to bound temporary host-DRAM usage. */
         const int n_light = (int) light_dests.size();
+        constexpr size_t LET_PACK_PRE_RESERVE_BUDGET_BYTES = (size_t) 128u * 1024u * 1024u;
+        const size_t per_worker_max_recs = (n_workers > 0)
+            ? (LET_PACK_PRE_RESERVE_BUDGET_BYTES / ((size_t) n_workers * sizeof(struct LETNodeWire)))
+            : 0u;
+        const int per_worker_cap_limit = (per_worker_max_recs > (size_t) LET_WIRE_MAX_CAP)
+            ? LET_WIRE_MAX_CAP : (int) per_worker_max_recs;
 #ifdef _OPENMP
     /* Exactly as many workers as there are contexts, so a worker's number indexes its own scratch
      * and no two can land on the same one. */
@@ -3467,6 +3502,13 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
 #endif
             const int prev_oom = pk->pack_oom;
             pk->pack_oom = 0;
+            const int last_n = g_last_send_count[(size_t) r];
+            if(last_n > 0 && per_worker_cap_limit > 0)
+            {
+                long long want = (long long) last_n + (long long) (last_n / 8) + 64LL;
+                if(want > (long long) per_worker_cap_limit) {want = (long long) per_worker_cap_limit;}
+                pre_reserve_wire_buf(pk, &pk->scratch, (int) want, &pk->scratch_cap);
+            }
             n = let_pack_for_rank(pk, r, all_payloads, own_topleaves.data(), n_own,
                                   &pk->scratch, &pk->scratch_cap,
                                   &send_hdr_per_rank[r], &hcap, &hcnt);

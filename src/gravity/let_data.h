@@ -471,8 +471,9 @@ let_exchange_status_t let_run_exchange(long long *foreign_needed_out);
 void let_finalize_unredirected_foreign_topleaves(void);
 
 /*! Release persistent host-DRAM local-tree staging buffers used during LET pack
- *  when device-preferred tree storage is active.  Called from force_treefree() and
- *  force_treefree_keep_storage(). */
+ *  when device-preferred tree storage is active.  Retained across
+ *  force_treefree_keep_storage(); released by force_treefree(),
+ *  force_tree_release_retained() (resize/shutdown), and OOM recovery. */
 void let_local_tree_stage_release(void);
 long long let_local_tree_stage_bytes(void);
 

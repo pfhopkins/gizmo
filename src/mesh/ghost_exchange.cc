@@ -30,6 +30,7 @@
 #include <math.h>
 #include <limits.h>
 #include <stdint.h>
+#include <new>
 #include <vector>
 #include <algorithm>
 #include "../declarations/allvars.h"
@@ -259,14 +260,54 @@ struct ghost_send_set {
 };
 static struct ghost_send_set g_send_set = {NULL, 0, 0, NULL, NULL, 0, NULL, 0, 0, -1, -1, 0, NULL, 0};
 
-/* Sort the finished peer's run into pool order and clear its marks. */
+/* Sort the finished peer's run into pool order and clear its marks.
+ * When a peer exports a dense fraction of the supply pool (>= 1/16 of num_pool)
+ * and host threading is worthwhile, scan the live marker in parallel via
+ * GizmoOrderedSelection to materialize the exact same ascending pool-index run
+ * in O(num_pool / nthreads) without a serial O(n log n) sort, then clear the
+ * marker in parallel. Sparse and tiny-N peers stay strictly O(n log n) + O(n)
+ * so we never touch the full marker array on small steps. */
 static void gx_send_set_finish_peer(struct ghost_send_set *s)
 {
     if(s->peer < 0) {return;}
     int *run = s->slots + s->start[s->peer];
     const int n = s->count[s->peer];
-    std::sort(run, run + n);
-    for(int k = 0; k < n; k++) {s->mark[run[k]] = 0;}
+    if(n <= 0) {
+        s->peer = -1;
+        return;
+    }
+    int used_dense_scan = 0;
+    if(s->num_pool > 0 && n >= s->num_pool / 16 &&
+       gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)s->num_pool)) {
+        try {
+            const unsigned char *mark = s->mark;
+            auto is_marked = [mark](long p) { return mark[p] != 0; };
+            GizmoOrderedSelection sel;
+            const long n_marked = sel.count((long)s->num_pool, HOST_THREAD_BOOKKEEPING, is_marked);
+            if(n_marked == (long)n) {
+                sel.fill(is_marked, [run](long p, long out) {
+                    run[out] = (int)p;
+                    return false;
+                });
+                unsigned char *mark_mut = s->mark;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+                for(int p = 0; p < s->num_pool; p++) {mark_mut[p] = 0;}
+                used_dense_scan = 1;
+            }
+        } catch(const std::bad_alloc &) {
+            used_dense_scan = 0;
+        }
+    }
+    if(!used_dense_scan) {
+        std::sort(run, run + n);
+        unsigned char *mark_mut = s->mark;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n))
+#endif
+        for(int k = 0; k < n; k++) {mark_mut[run[k]] = 0;}
+    }
     s->marks_outstanding -= n;
     s->peer = -1;
 }
@@ -328,16 +369,49 @@ static int gx_send_set_begin(struct ghost_send_set *s, unsigned char *mark, int 
     return 0;
 }
 
-static int gx_send_set_grow(struct ghost_send_set *s)
+static int gx_send_set_reserve(struct ghost_send_set *s, long needed)
 {
-    if(s->capacity > LONG_MAX / 2) {return 1;}
-    const long new_capacity = 2 * s->capacity;
+    if(needed < 0) {return 1;}
+    if(needed <= s->capacity) {return 0;}
+    long new_capacity = (s->capacity > 0) ? s->capacity : 256;
+    while(new_capacity < needed) {
+        if(new_capacity > LONG_MAX / 2) {new_capacity = needed; break;}
+        new_capacity *= 2;
+    }
     if((unsigned long)new_capacity > (unsigned long)(SIZE_MAX / sizeof(int))) {return 1;}
     int *grown = (int *) realloc(s->slots, (size_t)new_capacity * sizeof(int));
     if(!grown) {return 1;}
     s->slots = grown;
     s->capacity = new_capacity;
     return 0;
+}
+
+static int gx_send_set_grow(struct ghost_send_set *s)
+{
+    if(s->capacity > LONG_MAX / 2) {return 1;}
+    return gx_send_set_reserve(s, 2 * s->capacity);
+}
+
+static int gx_send_set_invalid_emission(struct ghost_send_set *s, int peer, int n)
+{
+    printf("ERROR: ghost send set on task %d was handed %d slots for peer %d after peer %d (pool %d); "
+           "peers must arrive in ascending order, each in one run, with slots inside the pool\n",
+           ThisTask, n, peer, s->last_peer, s->num_pool);
+    fflush(stdout);
+    gizmo_request_controlled_stop(7734, "ghost_exchange: send set handed an invalid emission",
+                                  __FILE__, __LINE__, __FUNCTION__);
+    s->failed = 1;
+    return 1;
+}
+
+static void gx_send_set_begin_peer(struct ghost_send_set *s, int peer)
+{
+    if(peer != s->peer) {
+        gx_send_set_finish_peer(s);
+        s->peer = peer;
+        s->last_peer = peer;
+        s->start[peer] = s->used;
+    }
 }
 
 int gx_send_set_emit(struct ghost_send_set *s, int peer, const int *slots, int n)
@@ -349,22 +423,8 @@ int gx_send_set_emit(struct ghost_send_set *s, int peer, const int *slots, int n
      * the call.  Stop rather than build on it. */
     int bad = (peer < 0 || peer >= NTask || n < 0 || (peer != s->peer && peer <= s->last_peer));
     for(int k = 0; k < n && !bad; k++) {bad = ((unsigned)slots[k] >= (unsigned)s->num_pool);}
-    if(bad) {
-        printf("ERROR: ghost send set on task %d was handed %d slots for peer %d after peer %d (pool %d); "
-               "peers must arrive in ascending order, each in one run, with slots inside the pool\n",
-               ThisTask, n, peer, s->last_peer, s->num_pool);
-        fflush(stdout);
-        gizmo_request_controlled_stop(7734, "ghost_exchange: send set handed an invalid emission",
-                                      __FILE__, __LINE__, __FUNCTION__);
-        s->failed = 1;
-        return 1;
-    }
-    if(peer != s->peer) {
-        gx_send_set_finish_peer(s);
-        s->peer = peer;
-        s->last_peer = peer;
-        s->start[peer] = s->used;
-    }
+    if(bad) {return gx_send_set_invalid_emission(s, peer, n);}
+    gx_send_set_begin_peer(s, peer);
     for(int k = 0; k < n; k++) {
         const int p = slots[k];
         if(s->mark[p]) {continue;}
@@ -574,6 +634,203 @@ static int gx_drift_distinct_add(const int *idx, int n, integertime t_now)
     return 0;
 }
 
+static int gx_drift_distinct_add_rows(const struct gx_candidate_row *rows, long n_rows,
+                                      integertime t_now, int rows_threaded)
+{
+#ifdef _OPENMP
+    const int nthreads = rows_threaded ? omp_get_max_threads() : 1;
+    if(nthreads > 1 && n_rows > 0) {
+        std::vector<std::vector<int>> per_t;
+        try {
+            per_t.resize((size_t)nthreads);
+        } catch(const std::bad_alloc &) {
+            return gx_drift_distinct_storage_failed();
+        }
+        unsigned int *seen = gx_behind_seen.data();
+        const unsigned int gen = gx_behind_seen_gen;
+        int oom = 0;
+#pragma omp parallel num_threads(nthreads)
+        {
+            const int tid = omp_get_thread_num();
+            std::vector<int> mine;
+#pragma omp for schedule(dynamic, 64)
+            for(long r = 0; r < n_rows; r++) {
+                if(__atomic_load_n(&oom, __ATOMIC_RELAXED)) {continue;}
+                const int *idx = rows[r].local_index;
+                const int n = rows[r].count;
+                for(int k = 0; k < n; k++) {
+                    const int j = idx[k];
+                    if(j < 0 || j >= NumPart) {continue;}
+                    if(__atomic_load_n(&seen[(size_t)j], __ATOMIC_RELAXED) == gen) {continue;}
+                    if(__atomic_exchange_n(&seen[(size_t)j], gen, __ATOMIC_RELAXED) == gen) {continue;}
+                    if(P[j].Ti_current != t_now) {
+                        try {
+                            mine.push_back(j);
+                        } catch(const std::bad_alloc &) {
+                            __atomic_store_n(&oom, 1, __ATOMIC_RELAXED);
+                            break;
+                        }
+                    }
+                }
+            }
+            per_t[(size_t)tid].swap(mine);
+        }
+        if(oom) {return gx_drift_distinct_storage_failed();}
+        size_t add_total = 0;
+        for(int t = 0; t < nthreads; t++) {add_total += per_t[(size_t)t].size();}
+        if(add_total > 0) {
+            try {
+                gx_behind_list.reserve(gx_behind_list.size() + add_total);
+                for(int t = 0; t < nthreads; t++) {
+                    gx_behind_list.insert(gx_behind_list.end(),
+                                          per_t[(size_t)t].begin(), per_t[(size_t)t].end());
+                }
+            } catch(const std::bad_alloc &) {
+                return gx_drift_distinct_storage_failed();
+            }
+        }
+        return 0;
+    }
+#else
+    (void)rows_threaded;
+#endif
+    for(long r = 0; r < n_rows; r++) {
+        if(gx_drift_distinct_add(rows[r].local_index, rows[r].count, t_now) != 0) {return 1;}
+    }
+    return 0;
+}
+
+/* Emit a contiguous run rows[r0..r1-1] belonging to a single peer.  Preserves the
+ * exact send-set state machine of gx_send_set_emit (including multi-batch peers
+ * that continue across calls) while parallelizing dedup across rows when the run
+ * is large enough to benefit.  On any allocation failure, every mark transitioned
+ * by this call is rolled back before returning so s->mark[] stays consistent with
+ * s->slots and s->marks_outstanding. */
+static int gx_send_set_emit_peer_rows(struct ghost_send_set *s, int peer,
+                                      const struct gx_candidate_row *rows, long r0, long r1,
+                                      long long tot_slots)
+{
+    if(s->failed) {return 1;}
+    if(tot_slots <= 0) {return 0;}
+#ifdef _OPENMP
+    const int nthreads = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, tot_slots)
+                             ? omp_get_max_threads()
+                             : 1;
+    if(nthreads > 1 && (r1 - r0) > 1) {
+        int bad = (peer < 0 || peer >= NTask || (peer != s->peer && peer <= s->last_peer));
+        if(!bad) {
+#pragma omp parallel for schedule(dynamic, 64) reduction(|:bad) num_threads(nthreads)
+            for(long r = r0; r < r1; r++) {
+                const int n = rows[r].count;
+                if(n < 0) {bad = 1; continue;}
+                const int *slots = rows[r].local_index;
+                for(int k = 0; k < n; k++) {
+                    if((unsigned)slots[k] >= (unsigned)s->num_pool) {bad = 1;}
+                }
+            }
+        }
+        if(bad) {
+            int bad_n = 0;
+            for(long r = r0; r < r1; r++) {
+                if(rows[r].count > 0) {bad_n = rows[r].count; break;}
+            }
+            return gx_send_set_invalid_emission(s, peer, bad_n);
+        }
+
+        std::vector<std::vector<int>> per_t;
+        std::vector<long> offs;
+        int outer_alloc_ok = 1;
+        try {
+            per_t.resize((size_t)nthreads);
+            offs.assign((size_t)nthreads, 0);
+        } catch(const std::bad_alloc &) {
+            outer_alloc_ok = 0;
+        }
+        if(outer_alloc_ok) {
+            gx_send_set_begin_peer(s, peer);
+            unsigned char *mark = s->mark;
+            int alloc_failed = 0;
+#pragma omp parallel num_threads(nthreads)
+            {
+                const int tid = omp_get_thread_num();
+                std::vector<int> mine;
+#pragma omp for schedule(dynamic, 32)
+                for(long r = r0; r < r1; r++) {
+                    if(__atomic_load_n(&alloc_failed, __ATOMIC_RELAXED)) {continue;}
+                    const int n = rows[r].count;
+                    if(n <= 0) {continue;}
+                    const int *slots = rows[r].local_index;
+                    for(int k = 0; k < n; k++) {
+                        const int p = slots[k];
+                        if(__atomic_load_n(&mark[p], __ATOMIC_RELAXED) != 0) {continue;}
+                        if(__atomic_exchange_n(&mark[p], (unsigned char)1, __ATOMIC_RELAXED) != 0) {continue;}
+                        try {
+                            mine.push_back(p);
+                        } catch(const std::bad_alloc &) {
+                            __atomic_store_n(&mark[p], (unsigned char)0, __ATOMIC_RELAXED);
+                            __atomic_store_n(&alloc_failed, 1, __ATOMIC_RELAXED);
+                            break;
+                        }
+                    }
+                }
+                per_t[(size_t)tid].swap(mine);
+            }
+
+            auto rollback_marks = [&]() {
+                for(int t = 0; t < nthreads; t++) {
+                    const std::vector<int> &v = per_t[(size_t)t];
+                    for(size_t k = 0; k < v.size(); k++) {mark[v[k]] = 0;}
+                }
+            };
+
+            if(alloc_failed) {
+                rollback_marks();
+                s->failed = 1;
+                return 1;
+            }
+
+            long n_added = 0;
+            for(int t = 0; t < nthreads; t++) {
+                const size_t sz = per_t[(size_t)t].size();
+                if(sz > (size_t)(LONG_MAX - n_added) || n_added > LONG_MAX - s->used) {
+                    rollback_marks();
+                    s->failed = 1;
+                    return 1;
+                }
+                offs[(size_t)t] = s->used + n_added;
+                n_added += (long)sz;
+            }
+            if(n_added == 0) {return 0;}
+            if(n_added > (long)(INT_MAX - s->count[peer]) ||
+               n_added > LONG_MAX - s->used ||
+               gx_send_set_reserve(s, s->used + n_added) != 0) {
+                rollback_marks();
+                s->failed = 1;
+                return 1;
+            }
+
+            int *dst = s->slots;
+#pragma omp parallel for schedule(static) if(n_added >= 4096) num_threads(nthreads)
+            for(int t = 0; t < nthreads; t++) {
+                const std::vector<int> &v = per_t[(size_t)t];
+                if(!v.empty()) {
+                    memcpy(dst + offs[(size_t)t], v.data(), v.size() * sizeof(int));
+                }
+            }
+            s->used += n_added;
+            s->count[peer] += (int)n_added;
+            s->marks_outstanding += n_added;
+            return 0;
+        }
+    }
+#endif
+    for(long r = r0; r < r1; r++) {
+        if(rows[r].count > 0 &&
+           gx_send_set_emit(s, rows[r].peer, rows[r].local_index, rows[r].count) != 0) {return 1;}
+    }
+    return 0;
+}
+
 /* Returns 0 when every gathered particle stands at t_now, nonzero when the drift that
  * would have advanced them did not complete -- see drift_particles_batch. */
 static int gx_drift_distinct_to_time(integertime t_now)
@@ -607,7 +864,8 @@ static int gx_certify_send_list_current(const int *home_idx, int n_slots, intege
  * Rows must arrive with peers in ascending order (the send set's contract), each with
  * candidate storage of its own: a row's candidates are compacted in place, so no second
  * buffer is needed, and rows are compacted at the same time on different threads.  The accept
- * pass runs on all threads; the emission pass after it stays in row order. */
+ * pass runs on all threads; peers are emitted in ascending order, rows within a large peer run
+ * may be deduplicated concurrently, and finishing each peer restores ascending pool order. */
 int gx_send_set_accept_rows(struct ghost_send_set *s, struct gx_candidate_row *rows, long n_rows,
                             int search_mode, mode_b_radius_policy_t radius_policy,
                             double j_radius_scale, double safety_factor)
@@ -659,9 +917,7 @@ int gx_send_set_accept_rows(struct ghost_send_set *s, struct gx_candidate_row *r
     }
 
     if(gx_drift_distinct_begin() != 0) {s->failed = 1; return 1;}
-    for(long r = 0; r < n_rows; r++) {
-        if(gx_drift_distinct_add(rows[r].local_index, rows[r].count, t_now) != 0) {s->failed = 1; return 1;}
-    }
+    if(gx_drift_distinct_add_rows(rows, n_rows, t_now, rows_threaded) != 0) {s->failed = 1; return 1;}
     if(gx_drift_distinct_to_time(t_now) != 0) {s->failed = 1; return 1;}
 
     /* Exact acceptance at current positions; accepted pool slots replace the
@@ -692,9 +948,17 @@ int gx_send_set_accept_rows(struct ghost_send_set *s, struct gx_candidate_row *r
         row->count = n_accepted;
     }
 
-    for(long r = 0; r < n_rows; r++) {
-        if(rows[r].count > 0 &&
-           gx_send_set_emit(s, rows[r].peer, rows[r].local_index, rows[r].count) != 0) {return 1;}
+    for(long r0 = 0; r0 < n_rows; ) {
+        if(rows[r0].count == 0) {r0++; continue;}
+        const int peer = rows[r0].peer;
+        long long tot_slots = 0;
+        long r1 = r0;
+        while(r1 < n_rows && rows[r1].peer == peer) {
+            if(rows[r1].count > 0) {tot_slots += (long long)rows[r1].count;}
+            r1++;
+        }
+        if(gx_send_set_emit_peer_rows(s, peer, rows, r0, r1, tot_slots) != 0) {return 1;}
+        r0 = r1;
     }
     return 0;
 }
@@ -1267,8 +1531,9 @@ static void gx_walk_export_discover(
     /* Host backend.  THREADED: the WALK (dominant cost) runs per received envelope into a pre-sized
      * per-envelope cand slot — each thread writes ONLY its own index (no shared write), walker
      * race-safe.  The walk records what may be a neighbour once drifted; the shared accept
-     * then drifts and accepts those candidates (threaded) and emits SERIALLY, peer by
-     * peer in ascending order, which is the order the send set requires. */
+     * then drifts and accepts those candidates (threaded) and emits peer by peer in ascending
+     * order (deduplicating rows within a large peer concurrently; finishing each peer restores
+     * ascending pool order). */
     /* cold-call probe: with no map yet and one buildable now, a walk that has run longer than the map would cost stops; the
        discovery is then redone with the map (below), so nothing from the stopped walk is used */
     const double probe_budget = (search_mode != NGB_SEARCH_ONEWAY) ? source_reach_map_cold_budget() : -1.0;

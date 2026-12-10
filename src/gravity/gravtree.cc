@@ -437,7 +437,16 @@ gravity_walk_attempt:
     for(Ewald_iter = 0; Ewald_iter <= ewald_max; Ewald_iter++)
     {
         NextParticle = 0;	/* begin with this index */
-        memset(ProcessedFlag, 0, All.MaxPart * sizeof(unsigned char));
+        /* Every reader and writer of ProcessedFlag indexes ActiveParticleList, so only active
+         * entries need clearing (keeping tiny-N steps strictly O(N_active)). */
+        {
+            const size_t n_act_pf = ActiveParticleList.size();
+            const int *act_pf = ActiveParticleList.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) n_act_pf))
+#endif
+            for(size_t k = 0; k < n_act_pf; k++) {ProcessedFlag[act_pf[k]] = 0;}
+        }
         BufferCollisionFlag = 0; /* set to zero before operations begin */
 
         /* Speculative GPU pre-pass: walks the local tree on GPU for each

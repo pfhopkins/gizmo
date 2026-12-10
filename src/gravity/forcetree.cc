@@ -290,6 +290,7 @@ static int retained_tree_release_all_for_oom_(void)
 
 void force_tree_release_retained(void)
 {
+    let_local_tree_stage_release();
     retained_tree_free_foreign_();
     retained_tree_free_father_();
     retained_tree_free_nextnode_();
@@ -4335,7 +4336,10 @@ void force_treefree_keep_storage(void)
 {
     source_reach_map_invalidate();   /* the map describes the tree being torn down */
     mode_b_host_tree_invalidate();
-    let_local_tree_stage_release();
+    /* Retain the LET host-DRAM staging buffers alongside the other kept tree buffers at their
+     * high-water size (bounded by the largest local node and particle counts staged since the
+     * last release). Full force_treefree(), force_tree_release_retained() (resize/shutdown),
+     * and OOM recovery release them via let_local_tree_stage_release(). */
     if(tree_allocated_flag)
     {
         gpu_gravity_tree_alias_nextnode(NULL, 0);

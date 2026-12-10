@@ -223,8 +223,8 @@ void   force_tree_swap_attachment_slots(int i, int j);
 int    force_treebuild_single(int npart, struct unbind_data *mp);
 int    force_treeevaluate_direct(int target, int mode);
 void   force_treefree(void);
-void   force_treefree_keep_storage(void); /* domain decomposition: drop live tree, keep SharedSpace buffers for immediate reuse */
-void   force_tree_release_retained(void); /* free any buffers retained by force_treefree_keep_storage (OOM, resize, shutdown) */
+void   force_treefree_keep_storage(void); /* domain decomposition: drop live tree, keep SharedSpace and LET host-stage buffers for immediate reuse */
+void   force_tree_release_retained(void); /* free any buffers retained by force_treefree_keep_storage including LET host stage (OOM, resize, shutdown) */
 int    force_tree_is_allocated(void);   /* nonzero while tree storage is held */
 
 /*! Give the foreign-node range storage for the `foreign_needed` nodes this rank is about to
