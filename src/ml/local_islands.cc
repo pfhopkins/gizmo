@@ -478,39 +478,59 @@ static void discover_bound_islands(void)
     g_isl.n_islands = 0;
     g_isl.has_any_active = 0;
 
-    /* Collect eligible collisionless particles and compute mass-weighted mean |GravAccel|. */
-    double loc_ma[2] = {0.0, 0.0};
-    long long loc_elig = 0;
+    /* Estimate global median gravitational timestep dt_grav = sqrt(2 * eta * h_soft / |a|)
+     * via a 64-bin log2 histogram (O(N), single MPI_Allreduce) so candidate selection targets
+     * the actual fast-timestep bottleneck rather than raw |a| in smooth galaxy bulges. */
+    constexpr int N_DT_BINS = 64;
+    long long loc_hist[N_DT_BINS] = {0}, glob_hist[N_DT_BINS] = {0};
+    long long loc_elig = 0, glob_elig = 0;
+    const double eta2 = 2.0 * All.ErrTolIntAccuracy;
+    auto dt_grav_of = [&](int idx) -> double {
+        const double am = P[idx].GravAccel.norm();
+        if(!(am > 0.0)) {return 0.0;}
+        const double h = std::max(1.0e-12, All.ForceSoftening[P[idx].Type]);
+        return sqrt(eta2 * h / am);
+    };
+    auto dt_to_bin = [](double dt) -> int {
+        int b = (int)floor(log2(std::max(dt, 1.0e-30))) + 32;
+        if(b < 0) {b = 0;}
+        if(b >= N_DT_BINS) {b = N_DT_BINS - 1;}
+        return b;
+    };
     for(int idx : ActiveParticleList) {
         if(!is_island_eligible_type(idx)) {continue;}
-        const double am = P[idx].GravAccel.norm();
-        if(am > 0.0) {
-            loc_ma[0] += P[idx].Mass;
-            loc_ma[1] += P[idx].Mass * am;
+        const double dtg = dt_grav_of(idx);
+        if(dtg > 0.0) {
+            loc_hist[dt_to_bin(dtg)]++;
             loc_elig++;
         }
     }
-    double glob_ma[2] = {0.0, 0.0};
-    long long glob_elig = 0;
-    MPI_Allreduce(loc_ma, glob_ma, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(loc_hist, glob_hist, N_DT_BINS, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
     MPI_Allreduce(&loc_elig, &glob_elig, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-    if(glob_elig < ML_ISL_MIN_MEMBERS || !(glob_ma[0] > 0.0) || !(glob_ma[1] > 0.0)) {
+    if(glob_elig < ML_ISL_MIN_MEMBERS) {
         g_isl.no_candidates_cached = (glob_elig == 0) ? 1 : 0;
         return;
     }
     g_isl.no_candidates_cached = 0;
 
-    /* Select high-acceleration core candidates (|a| >= 1.5 * a_mean, capped at 32k total). */
-    const double a_cut = 1.5 * (glob_ma[1] / glob_ma[0]);
+    int med_bin = 0;
+    long long cum = 0;
+    for(int b = 0; b < N_DT_BINS; b++) {
+        cum += glob_hist[b];
+        if(cum * 2 >= glob_elig) {med_bin = b; break;}
+    }
+    const double dt_med = ldexp(1.0, med_bin - 32);
+    const double dt_cut = 0.45 * dt_med; /* >= ~2.2x faster than bulk collisionless median dt */
+
     std::vector<CandRec> loc_cands;
     for(int idx : ActiveParticleList) {
         if(!is_island_eligible_type(idx)) {continue;}
-        const double am = P[idx].GravAccel.norm();
-        if(am >= a_cut) {
+        const double dtg = dt_grav_of(idx);
+        if(dtg > 0.0 && dtg <= dt_cut) {
             CandRec c;
             c.pos[0] = P[idx].Pos[0]; c.pos[1] = P[idx].Pos[1]; c.pos[2] = P[idx].Pos[2];
             c.vel[0] = P[idx].Vel[0]; c.vel[1] = P[idx].Vel[1]; c.vel[2] = P[idx].Vel[2];
-            c.acc_mag = am;
+            c.acc_mag = P[idx].GravAccel.norm();
             c.mass = P[idx].Mass;
             c.h_soft = All.ForceSoftening[P[idx].Type];
             c.rank = ThisTask;
@@ -543,14 +563,18 @@ static void discover_bound_islands(void)
                 all_cands.data(), byte_counts.data(), byte_displs.data(), MPI_BYTE,
                 0, MPI_COMM_WORLD);
 
-    /* Rank 0 runs O(N) spatial-grid union-find (link length = 4 * median softening). */
+    /* Rank 0 runs O(N) spatial-grid union-find using a scale-free physical linking length
+     * r_scale_i = sqrt(G * 64 * m_i / |a_i|) (~0.5 * R_cluster, independent of softening). */
     std::vector<unsigned int> cand_island_id;
     if(ThisTask == 0) {
         cand_island_id.assign(tot_nc, 0u);
-        std::vector<double> hs(tot_nc);
-        for(int i = 0; i < tot_nc; i++) {hs[i] = all_cands[i].h_soft;}
-        std::nth_element(hs.begin(), hs.begin() + tot_nc / 2, hs.end());
-        const double l_link = std::max(1.0e-5, 4.0 * hs[tot_nc / 2]);
+        std::vector<double> rscales(tot_nc);
+        for(int i = 0; i < tot_nc; i++) {
+            const double rs = sqrt(All.G * 64.0 * all_cands[i].mass / std::max(all_cands[i].acc_mag, 1.0e-30));
+            rscales[i] = std::max(2.0 * all_cands[i].h_soft, 2.0 * rs);
+        }
+        std::nth_element(rscales.begin(), rscales.begin() + tot_nc / 2, rscales.end());
+        const double l_link = std::max(1.0e-5, rscales[tot_nc / 2]);
         const double inv_l = 1.0 / l_link;
 
         /* Union-find over 3D grid cells */
@@ -959,10 +983,6 @@ void ml_local_islands_prepare_step(void)
             if(All.ComovingIntegrationOn) {dt_c *= hubble_function(All.Time);}
             if(dt_c > All.MaxSizeTimestep) {dt_c = All.MaxSizeTimestep;}
             integertime ti_c = (integertime)(dt_c / All.Timebase_interval);
-            if(All.Ti_nextoutput > All.Ti_Current) {
-                const integertime ti_out_rem = All.Ti_nextoutput - All.Ti_Current;
-                if(ti_c > ti_out_rem) {ti_c = ti_out_rem;}
-            }
 #ifdef PMGRID
             const integertime ti_pm_rem = All.PM_Ti_endstep - All.Ti_Current;
             if(ti_c > ti_pm_rem) {ti_c = ti_pm_rem;}
