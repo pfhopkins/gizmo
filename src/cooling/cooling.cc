@@ -4677,6 +4677,12 @@ struct transport_substep_kick_dyn {
 #endif
     MyFloat Last_Dt_Rad_E_gamma[N_RT_FREQ_BINS];
     MyFloat Last_Dt_Rad_E_gamma_T_weighted_IR;
+    /* Cross-substep IR opacity cache keyed on stored MyFloat temperatures (bit-exact skip of substep Call #1). */
+    MyFloat cached_ir_tdust;
+    MyFloat cached_ir_trad;
+    double  cached_ir_ktot;
+    double  cached_ir_kd_abs;
+    double  cached_ir_kg_abs;
 };
 
 struct transport_substep_kick_ghost_export {
@@ -5239,6 +5245,11 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
             kd.InternalEnergy_FromIR_Pending    = CellP_host[i].InternalEnergy_FromIR_Pending;
 #endif
             kd.Last_Dt_Rad_E_gamma_T_weighted_IR = CellP_host[i].Dt_Rad_E_gamma_T_weighted_IR;
+            kd.cached_ir_tdust = (MyFloat)(-1.0);
+            kd.cached_ir_trad  = (MyFloat)(-1.0);
+            kd.cached_ir_ktot  = 0.0;
+            kd.cached_ir_kd_abs = 0.0;
+            kd.cached_ir_kg_abs = 0.0;
         }
     };
 
@@ -5446,7 +5457,7 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
 
         Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 2>> kick_policy(0, n_act);
         Kokkos::parallel_for("transport_substep_kick_compact_kernel", kick_policy, KOKKOS_LAMBDA(int aa) {
-            if(kwarn && Kokkos::atomic_load(&kwarn[0]) > 0) {return;}
+            if(kwarn && kwarn[0] > 0) {return;}
             const struct transport_substep_kick_static &ks = kstat[aa];
             const int i = ks.cell_idx;
             const int exp_q = (kexp_buf != nullptr && ks.exp_slot >= 0 && ks.exp_slot < k_exp_limit) ? ks.exp_slot : -1;
@@ -5520,7 +5531,7 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                 if(td != ir_fdust_T) {ir_fdust_val = rt_ir_fdust_vs_solar_pure(td); ir_fdust_T = td;}
                 return ir_fdust_val;
             };
-            double ir_last_ktot = 0.0, ir_last_tdust = -1.0, ir_last_trad = -1.0;
+            double ir_last_ktot = 0.0, ir_last_kd_abs = 0.0, ir_last_kg_abs = 0.0, ir_last_tdust = -1.0, ir_last_trad = -1.0;
 
             for(int k_tmp = 0; k_tmp < N_RT_FREQ_BINS; k_tmp++) {
                 int kf = k_tmp;
@@ -5529,20 +5540,29 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                     else if(kf == N_RT_FREQ_BINS - 1) {kf = RT_FREQ_BIN_INFRARED;}
                 }
                 double a0_abs = 0.0;
-                double ir_ktot = 0.0, ir_kgas_abs = 0.0, ir_tdust_eval = 0.0, ir_trad_eval = 0.0;
+                double ir_ktot = 0.0, ir_kd_abs = 0.0, ir_kgas_abs = 0.0, ir_tdust_eval = 0.0, ir_trad_eval = 0.0;
                 if(kf == RT_FREQ_BIN_INFRARED) {
                     if(isnan(Tdust_cur)) {Tdust_cur = 1.e4;}
                     if(Tdust_cur <= T_min) {Tdust_cur = T_min;}
                     if(Trad_cur  <= T_min) {Trad_cur  = T_min;}
                     ir_tdust_eval = Tdust_cur;
                     ir_trad_eval  = Trad_cur;
-                    const double fd0 = eval_fdust_cached(ir_tdust_eval);
-                    double kd_tot = 0, kd_abs = 0, kg_tot = 0, kg_abs = 0;
-                    rt_kappa_adaptive_IR_from_cache(ir_tdust_eval, ir_trad_eval, fd0, 1, 1,
-                                                    ks.ir_gas_st, &ir_trad_tc, &kd_tot, &kd_abs, &kg_tot, &kg_abs);
-                    ir_ktot = kd_tot + kg_tot;
-                    ir_kgas_abs = kg_abs;
-                    const double k_abs = kd_abs + kg_abs;
+                    if(kd.cached_ir_tdust > (MyFloat)0.0
+                       && ir_tdust_eval == (double)kd.cached_ir_tdust
+                       && ir_trad_eval  == (double)kd.cached_ir_trad) {
+                        ir_ktot     = kd.cached_ir_ktot;
+                        ir_kd_abs   = kd.cached_ir_kd_abs;
+                        ir_kgas_abs = kd.cached_ir_kg_abs;
+                    } else {
+                        const double fd0 = eval_fdust_cached(ir_tdust_eval);
+                        double kd_tot = 0, kd_abs = 0, kg_tot = 0, kg_abs = 0;
+                        rt_kappa_adaptive_IR_from_cache(ir_tdust_eval, ir_trad_eval, fd0, 1, 1,
+                                                        ks.ir_gas_st, &ir_trad_tc, &kd_tot, &kd_abs, &kg_tot, &kg_abs);
+                        ir_ktot     = kd_tot + kg_tot;
+                        ir_kd_abs   = kd_abs;
+                        ir_kgas_abs = kg_abs;
+                    }
+                    const double k_abs = ir_kd_abs + ir_kgas_abs;
                     a0_abs = -((C_LIGHT_CODE_REDUCED) * (k_abs / (MIN_REAL_NUMBER + ir_ktot)) * (ir_ktot * ks.rho_phys));
                 } else {
                     bool handled_dust_band = false;
@@ -5612,7 +5632,8 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                             double kd_tot = 0, kd_abs = 0, kg_tot = 0, kg_abs = 0;
                             rt_kappa_adaptive_IR_from_cache(ir_tdust_eval, ir_trad_eval, fd1, 1, 1,
                                                             ks.ir_gas_st, &ir_trad_tc, &kd_tot, &kd_abs, &kg_tot, &kg_abs);
-                            ir_ktot = kd_tot + kg_tot;
+                            ir_ktot     = kd_tot + kg_tot;
+                            ir_kd_abs   = kd_abs;
                             ir_kgas_abs = kg_abs;
                             const double k_abs = kd_abs + kg_abs;
                             a0_abs = -((C_LIGHT_CODE_REDUCED) * (k_abs / (MIN_REAL_NUMBER + ir_ktot)) * (ir_ktot * ks.rho_phys));
@@ -5624,18 +5645,21 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
 #endif
                     if(Tdust_cur < T_min) {Tdust_cur = T_min;}
                     const double Tdust_eff = Tdust_cur, Trad_eff = Trad_cur;
-                    double kappa_gas = ir_kgas_abs, kappa_total = ir_ktot;
+                    double kappa_gas = ir_kgas_abs, kappa_dust_abs = ir_kd_abs, kappa_total = ir_ktot;
                     if(Tdust_eff != ir_tdust_eval || Trad_eff != ir_trad_eval) {
                         const double fd2 = eval_fdust_cached(Tdust_eff);
                         double kd_tot = 0, kd_abs = 0, kg_tot = 0, kg_abs = 0;
                         rt_kappa_adaptive_IR_from_cache(Tdust_eff, Trad_eff, fd2, 1, 1,
                                                         ks.ir_gas_st, &ir_trad_tc, &kd_tot, &kd_abs, &kg_tot, &kg_abs);
                         kappa_gas = kg_abs;
+                        kappa_dust_abs = kd_abs;
                         kappa_total = kd_tot + kg_tot;
                     }
-                    ir_last_ktot  = kappa_total;
-                    ir_last_tdust = Tdust_eff;
-                    ir_last_trad  = Trad_eff;
+                    ir_last_ktot   = kappa_total;
+                    ir_last_kd_abs = kappa_dust_abs;
+                    ir_last_kg_abs = kappa_gas;
+                    ir_last_tdust  = Tdust_eff;
+                    ir_last_trad   = Trad_eff;
                     IRBand_opacity_fraction_from_gas_absorption = kappa_gas / (kappa_total + MIN_REAL_NUMBER);
                     total_de_dt = (E_abs_tot_toIR + (double)ks.Rad_Je[kf]) + dt_e_gamma_band;
                     if(Tdust_eff <= MAX_DUST_TEMP) {
@@ -5772,19 +5796,36 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
             }
 #endif
 
-            /* Final IR kappa refresh (reuses cached ir_last_ktot when temps match). */
+            /* Final IR kappa refresh (reuses cached ir_last_ktot when temps match) and persist across substeps. */
             {
                 if(isnan(Tdust_cur)) {Tdust_cur = 1.e4;}
                 if(Tdust_cur <= T_min) {Tdust_cur = T_min;}
                 if(Trad_cur  <= T_min) {Trad_cur  = T_min;}
+                double fin_ktot = 0.0, fin_kd_abs = 0.0, fin_kg_abs = 0.0;
                 if(Tdust_cur == ir_last_tdust && Trad_cur == ir_last_trad) {
-                    kd.Rad_Kappa_IR = (MyFloat)ir_last_ktot;
+                    fin_ktot   = ir_last_ktot;
+                    fin_kd_abs = ir_last_kd_abs;
+                    fin_kg_abs = ir_last_kg_abs;
                 } else {
                     const double fd_f = eval_fdust_cached(Tdust_cur);
                     double kd_tot = 0, kd_abs = 0, kg_tot = 0, kg_abs = 0;
                     rt_kappa_adaptive_IR_from_cache(Tdust_cur, Trad_cur, fd_f, 1, 1,
                                                     ks.ir_gas_st, &ir_trad_tc, &kd_tot, &kd_abs, &kg_tot, &kg_abs);
-                    kd.Rad_Kappa_IR = (MyFloat)(kd_tot + kg_tot);
+                    fin_ktot   = kd_tot + kg_tot;
+                    fin_kd_abs = kd_abs;
+                    fin_kg_abs = kg_abs;
+                }
+                kd.Rad_Kappa_IR = (MyFloat)fin_ktot;
+                const MyFloat td_stored = (MyFloat)Tdust_cur;
+                const MyFloat tr_stored = (MyFloat)Trad_cur;
+                if((double)td_stored == Tdust_cur && (double)tr_stored == Trad_cur) {
+                    kd.cached_ir_tdust  = td_stored;
+                    kd.cached_ir_trad   = tr_stored;
+                    kd.cached_ir_ktot   = fin_ktot;
+                    kd.cached_ir_kd_abs = fin_kd_abs;
+                    kd.cached_ir_kg_abs = fin_kg_abs;
+                } else {
+                    kd.cached_ir_tdust = (MyFloat)(-1.0);
                 }
             }
             kd.Dust_Temperature      = (MyFloat)Tdust_cur;

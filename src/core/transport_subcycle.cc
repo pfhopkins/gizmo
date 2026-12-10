@@ -150,23 +150,59 @@ static int transport_subcycle_reuse_kept_topology(void)
           && (NumPart == g_kept_topology.num_local) && (N_gas == g_kept_topology.num_gas_local) && !ghost_pool_is_live();
     int local_pruned = 0;
     if(ok) {   /* surviving active gas rows must be an exact subsequence of gizmo_sym_active_indices, with only Mass<=0 rows dropped */
-        int k = 0;
-        for(int ii : ActiveParticleList) {
-            if(P[ii].Type != 0 || P[ii].Mass <= 0) {continue;}
-            while(k < gizmo_sym_num_active && gizmo_sym_active_indices[k] != ii) {
+        const long n_act_list = (long)ActiveParticleList.size();
+        const int *act_data = ActiveParticleList.data();
+        if(n_act_list == (long)gizmo_sym_num_active && gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_act_list)) {
+            /* Fast parallel check when every active particle is still present 1-to-1 in gizmo_sym_active_indices. */
+            int all_match = 1;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(&:all_match)
+#endif
+            for(long k = 0; k < n_act_list; k++) {
+                const int ii = act_data[k];
+                if(ii != gizmo_sym_active_indices[k] || P[ii].Type != 0 || P[ii].Mass <= 0) {all_match = 0;}
+            }
+            if(!all_match) {
+                int k = 0;
+                for(long idx = 0; idx < n_act_list; idx++) {
+                    const int ii = act_data[idx];
+                    if(P[ii].Type != 0 || P[ii].Mass <= 0) {continue;}
+                    while(k < gizmo_sym_num_active && gizmo_sym_active_indices[k] != ii) {
+                        const int skipped = gizmo_sym_active_indices[k];
+                        if(skipped < 0 || skipped >= NumPart || P[skipped].Type != 0 || P[skipped].Mass > 0) {ok = 0; break;}
+                        local_pruned = 1;
+                        k++;
+                    }
+                    if(!ok || k >= gizmo_sym_num_active) {ok = 0; break;}
+                    k++;
+                }
+                while(ok && k < gizmo_sym_num_active) {
+                    const int skipped = gizmo_sym_active_indices[k];
+                    if(skipped < 0 || skipped >= NumPart || P[skipped].Type != 0 || P[skipped].Mass > 0) {ok = 0; break;}
+                    local_pruned = 1;
+                    k++;
+                }
+            }
+        } else {
+            int k = 0;
+            for(long idx = 0; idx < n_act_list; idx++) {
+                const int ii = act_data[idx];
+                if(P[ii].Type != 0 || P[ii].Mass <= 0) {continue;}
+                while(k < gizmo_sym_num_active && gizmo_sym_active_indices[k] != ii) {
+                    const int skipped = gizmo_sym_active_indices[k];
+                    if(skipped < 0 || skipped >= NumPart || P[skipped].Type != 0 || P[skipped].Mass > 0) {ok = 0; break;}
+                    local_pruned = 1;
+                    k++;
+                }
+                if(!ok || k >= gizmo_sym_num_active) {ok = 0; break;}
+                k++;
+            }
+            while(ok && k < gizmo_sym_num_active) {
                 const int skipped = gizmo_sym_active_indices[k];
                 if(skipped < 0 || skipped >= NumPart || P[skipped].Type != 0 || P[skipped].Mass > 0) {ok = 0; break;}
                 local_pruned = 1;
                 k++;
             }
-            if(!ok || k >= gizmo_sym_num_active) {ok = 0; break;}
-            k++;
-        }
-        while(ok && k < gizmo_sym_num_active) {
-            const int skipped = gizmo_sym_active_indices[k];
-            if(skipped < 0 || skipped >= NumPart || P[skipped].Type != 0 || P[skipped].Mass > 0) {ok = 0; break;}
-            local_pruned = 1;
-            k++;
         }
     }
     int restored = 0;
@@ -579,12 +615,13 @@ static void transport_substep_cache_acquire(void)
 {
     transport_substep_cache_release();
 #if !defined(GALSF_ISMDUSTCHEM_MODEL)
-    /* Per-step rank-local host dispatch for tiny active sets: avoids ~30 tiny XNACK GPU
-     * launches + fences + SharedSpace allocs per step when CPU OpenMP evaluates in L2/L3 cache. */
+    /* Per-step rank-local host dispatch for small active sets: complementary to the
+     * GPU compact HBM threshold (n_rows >= 2048 || n_pairs >= 262144) so no rank falls
+     * into an uncached XNACK dead zone between CPU OpenMP and compact HBM GPU paths. */
     g_substep_run_on_host = (hydro_substep_default_space_is_host() == 0
                              && gizmo_sym_num_active > 0
-                             && gizmo_sym_num_active < 256
-                             && gizmo_sym_neighbor_list.total_pairs < 16384) ? 1 : 0;
+                             && gizmo_sym_num_active < 2048
+                             && gizmo_sym_neighbor_list.total_pairs < 262144) ? 1 : 0;
 #else
     g_substep_run_on_host = 0;
 #endif

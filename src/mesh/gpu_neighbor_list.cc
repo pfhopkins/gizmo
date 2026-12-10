@@ -307,6 +307,23 @@ double sidx_tile_looseness(const sfc_tile_t &tile)
     return w;
 }
 
+static SidxRaiseRecord *g_sidx_raise_dev = NULL;
+static int g_sidx_raise_dev_cap = 0;
+static SidxRaiseRecord *g_sidx_raise_host = NULL;
+static int g_sidx_raise_host_cap = 0;
+static int g_sidx_raise_host_pinned = 0;
+
+static void sidx_raise_scratch_release(bool already_fenced = false)
+{
+    if(!already_fenced && g_sidx_raise_dev) {Kokkos::fence();}
+    if(g_sidx_raise_dev) {gizmo_gpu_free_device_unfenced(g_sidx_raise_dev); g_sidx_raise_dev = NULL; g_sidx_raise_dev_cap = 0;}
+    if(g_sidx_raise_host) {
+        if(g_sidx_raise_host_pinned) {gizmo_gpu_free_pinned_host(g_sidx_raise_host);}
+        else                         {free(g_sidx_raise_host);}
+        g_sidx_raise_host = NULL; g_sidx_raise_host_cap = 0; g_sidx_raise_host_pinned = 0;
+    }
+}
+
 /* Release one segment.  Its own dirty-tracker registration goes with it, so releasing one segment never
  * touches another's. */
 static void sidx_segment_free(gpu_index_segment_t *seg)
@@ -319,7 +336,7 @@ static void sidx_segment_free(gpu_index_segment_t *seg)
      * guard, and putting the rule in any one of those leaves the next caller free
      * to reintroduce the hazard. Skipped when there is nothing device-side to release. */
     if(seg->d_compact_xyzh || seg->d_pool || seg->d_bvh || seg->d_tiles || seg->d_slot_of || seg->d_level_nodes ||
-       seg->d_shear_folds || seg->looseness) {
+       seg->d_shear_folds || seg->looseness || (seg == &g_step_sidx.owned && g_sidx_raise_dev)) {
         Kokkos::fence();
     }
     if(seg->d_compact_xyzh) {gizmo_gpu_free_device_unfenced(seg->d_compact_xyzh);}
@@ -331,7 +348,7 @@ static void sidx_segment_free(gpu_index_segment_t *seg)
     if(seg->d_shear_folds) {gizmo_gpu_free_device_unfenced(seg->d_shear_folds);}
     if(seg->h_level_offsets) {Kokkos::kokkos_free<Kokkos::HostSpace>(seg->h_level_offsets);}
     if(seg->looseness) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(seg->looseness);}
-    if(seg == &g_step_sidx.owned) {sidx_clear_pending_motion();}
+    if(seg == &g_step_sidx.owned) {sidx_clear_pending_motion(); sidx_raise_scratch_release(/*already_fenced=*/true);}
     if(seg->dirty_handle >= 0) {gpu_dirty_tracker_unregister(seg->dirty_handle);}
     *seg = gpu_index_segment_t{};
 }
@@ -1812,16 +1829,22 @@ static void sidx_clear_pending_motion(void)
  * When defer_bvh_sweep != 0, tile bounds are updated without ancestor path walks or a full
  * BVH sweep so a multi-chunk caller can issue one sidx_widen_all_levels(seg) at the end.
  * Returns 0 on success, 2 if device staging or kernel execution failed. */
-static int sidx_apply_records(gpu_index_segment_t *seg, const SidxRaiseRecord *records, int n, int defer_bvh_sweep = 0)
+static int sidx_apply_records(gpu_index_segment_t *seg, const SidxRaiseRecord *records, int n, int defer_bvh_sweep = 0, int src_is_pinned = 0)
 {
     if(n <= 0 || !seg->valid) {return 0;}
     const int source_base = seg->source_base;
     const double touched_tiles = (n < seg->ntiles) ? (double) n : (double) seg->ntiles;
     const int walk_paths = !defer_bvh_sweep
                         && (touched_tiles * seg->nlevels <= SIDX_PATH_WALK_FACTOR * (double)(seg->ntiles + seg->bvh_nnodes));
-    const int chunk = (n < SIDX_RAISE_CHUNK) ? n : SIDX_RAISE_CHUNK;
-    SidxRaiseRecord *d_rec = (SidxRaiseRecord *) ngl_alloc_device((size_t) chunk * sizeof(SidxRaiseRecord), "sidx_raise_records");
-    if(!d_rec) {seg->rebuild_needed = 1; return 2;}
+    const int max_chunk = (int) SIDX_PENDING_MOTION_CAP;
+    const int chunk = (n < max_chunk) ? n : max_chunk;
+    if(!g_sidx_raise_dev || g_sidx_raise_dev_cap < chunk) {
+        if(g_sidx_raise_dev) {gizmo_gpu_free_device(g_sidx_raise_dev); g_sidx_raise_dev = NULL; g_sidx_raise_dev_cap = 0;}
+        g_sidx_raise_dev = (SidxRaiseRecord *) ngl_alloc_device((size_t) chunk * sizeof(SidxRaiseRecord), "sidx_raise_records");
+        if(!g_sidx_raise_dev) {seg->rebuild_needed = 1; return 2;}
+        g_sidx_raise_dev_cap = chunk;
+    }
+    SidxRaiseRecord *d_rec = g_sidx_raise_dev;
     sfc_tile_t *tiles = seg->d_tiles;
     tile_bvh_node_t *bvh = seg->d_bvh;
     const int *slot_of = seg->d_slot_of;
@@ -1829,14 +1852,19 @@ static int sidx_apply_records(gpu_index_segment_t *seg, const SidxRaiseRecord *r
     double *looseness = seg->looseness;
     const int *shear_folds = seg->d_shear_folds;
     int *pool = seg->d_pool;
+    Kokkos::DefaultExecutionSpace exec;
     for(int k0 = 0; k0 < n; k0 += chunk) {
         const int nk = (n - k0 < chunk) ? n - k0 : chunk;
-        {
-            Kokkos::View<const SidxRaiseRecord*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hv(records + k0, (size_t) nk);
+        if(src_is_pinned) {
+            Kokkos::View<const SidxRaiseRecord*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hv(records + k0, (size_t) nk);
             Kokkos::View<SidxRaiseRecord*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dv(d_rec, (size_t) nk);
-            Kokkos::deep_copy(dv, hv);
+            Kokkos::deep_copy(exec, dv, hv);
+        } else if(!gizmo_gpu_copy_to_device_staged(d_rec, records + k0, (size_t) nk * sizeof(SidxRaiseRecord))) {
+            seg->rebuild_needed = 1;
+            return 2;
         }
-        Kokkos::parallel_for("sidx_raise_members", nk, KOKKOS_LAMBDA(int k) {
+        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace> pol(exec, 0, nk);
+        Kokkos::parallel_for("sidx_raise_members", pol, KOKKOS_LAMBDA(int k) {
             const SidxRaiseRecord &r = d_rec[k];
             if(r.j < 0) {return;}
             const int slot = slot_of[r.j - source_base];
@@ -1858,14 +1886,15 @@ static int sidx_apply_records(gpu_index_segment_t *seg, const SidxRaiseRecord *r
             if(!walk_paths) {return;}
             for(int node = tile->bvh_leaf; node >= 0 && sidx_widen(&bvh[node], m); node = bvh[node].parent) {}
         });
-        Kokkos::fence();
-        if(gizmo_gpu_check_last_error("sidx_raise_members", nk) != 0) {
-            gizmo_gpu_free_device(d_rec);
-            seg->rebuild_needed = 1;
-            return 2;
+        /* Only fence between chunks when reusing the single d_rec buffer for a subsequent chunk, or at the end when not deferring. */
+        if(k0 + chunk < n || !defer_bvh_sweep) {
+            exec.fence("sidx_raise_members");
+            if(gizmo_gpu_check_last_error("sidx_raise_members", nk) != 0) {
+                seg->rebuild_needed = 1;
+                return 2;
+            }
         }
     }
-    gizmo_gpu_free_device(d_rec);
     if(!walk_paths && !defer_bvh_sweep && sidx_widen_all_levels(seg) != 0) {
         seg->rebuild_needed = 1;
         return 2;
@@ -1900,68 +1929,106 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
         g_step_sidx_pending_motion = new (std::nothrow) std::vector<SidxRaiseRecord>();
         if(!g_step_sidx_pending_motion) {seg->rebuild_needed = 1; return;}
     }
-    std::vector<SidxRaiseRecord> tmp;
     const int chunk_max = (n < (int) SIDX_PENDING_MOTION_CAP) ? n : (int) SIDX_PENDING_MOTION_CAP;
-    try {tmp.resize((size_t) chunk_max);} catch(const std::bad_alloc &) {seg->rebuild_needed = 1; sidx_clear_pending_motion(); return;}
-    /* Decide once across the complete raise whether chunked flushes should defer ancestor
-     * propagation to a single post-loop sidx_widen_all_levels(seg) sweep. */
     const size_t total_expected = g_step_sidx_pending_motion->size() + (size_t) n;
-    const double total_touched = (total_expected < (size_t) seg->ntiles) ? (double) total_expected : (double) seg->ntiles;
-    const int multi_chunk_defer = (total_expected >= SIDX_PENDING_MOTION_CAP)
-                               && (total_touched * (double) seg->nlevels > SIDX_PATH_WALK_FACTOR * (double)(seg->ntiles + seg->bvh_nnodes));
-    int did_deferred_flush = 0;
-    for(int base = 0; base < n; base += chunk_max) {
-        const int nc = (n - base < chunk_max) ? (n - base) : chunk_max;
-        int fault = 0;
-#ifdef _OPENMP
-        #pragma omp parallel for schedule(static) reduction(|:fault) if(nc >= 1024)
-#endif
-        for(int k = 0; k < nc; k++) {
-            SidxRaiseRecord &r = tmp[(size_t) k];
-            const int j = idx_host[base + k];
-            r.j = -1; r.type = -1; r.r = 0; r.r_drifted = 0; r.rho = 0;
-            for(int d = 0; d < 3; d++) {r.u_min[d] = MAX_REAL_NUMBER; r.u_max[d] = -MAX_REAL_NUMBER;}
-            if(j < source_base || j >= source_end) {continue;}
-            const int type = (int) P[j].Type;
-            if(type < 0 || type >= TILE_NUM_PTYPES || !((1 << type) & type_bitmask)) {r.j = j; r.type = SIDX_RAISE_LEFT_POOL; continue;}
-            if(!sfc_pool_member(&P[j], type_bitmask)) {continue;}
-            if(sfc_member_motion_range(j, P, CellP, r.u_min, r.u_max, &r.rho)) {fault |= 1; continue;}
-            r.j = j;
-        }
-        if(fault) {
-            seg->rebuild_needed = 1;
-            sidx_clear_pending_motion();
-            gizmo_request_controlled_stop(7740, "a particle kept in the neighbour index has a velocity that is not finite, "
-                                          "so no search can bound where it is", __FILE__, __LINE__, __FUNCTION__);
-            return;
-        }
-        try {
-            for(int k = 0; k < nc; k++) {
-                if(tmp[(size_t) k].j >= 0) {
-                    if(g_step_sidx_pending_motion->size() >= SIDX_PENDING_MOTION_CAP) {
-                        if(sidx_flush_pending_motion(idx, multi_chunk_defer) != 0) {return;}
-                        if(multi_chunk_defer) {did_deferred_flush = 1;}
-                    }
-                    g_step_sidx_pending_motion->push_back(tmp[(size_t) k]);
-                }
+    /* Bulk fast path (total_expected >= SIDX_PENDING_MOTION_CAP): stream directly from a retained
+     * pinned host buffer (<= 16 MiB) into the retained device buffer with zero std::vector push_back
+     * copies and a single sidx_widen_all_levels(seg) sweep at the end. */
+    if(total_expected >= SIDX_PENDING_MOTION_CAP) {
+        const size_t hbytes = (size_t) chunk_max * sizeof(SidxRaiseRecord);
+        if(!g_sidx_raise_host || g_sidx_raise_host_cap < chunk_max) {
+            if(g_sidx_raise_host) {
+                if(g_sidx_raise_host_pinned) {gizmo_gpu_free_pinned_host(g_sidx_raise_host);}
+                else                         {free(g_sidx_raise_host);}
+                g_sidx_raise_host = NULL; g_sidx_raise_host_cap = 0; g_sidx_raise_host_pinned = 0;
             }
-        } catch(const std::bad_alloc &) {
-            seg->rebuild_needed = 1;
-            sidx_clear_pending_motion();
-            return;
+            g_sidx_raise_host = (SidxRaiseRecord *) gizmo_gpu_alloc_pinned_host(hbytes, "sidx_raise_host");
+            if(g_sidx_raise_host) {g_sidx_raise_host_pinned = 1; g_sidx_raise_host_cap = chunk_max;}
+            else {
+                g_sidx_raise_host = (SidxRaiseRecord *) malloc(hbytes);
+                if(g_sidx_raise_host) {g_sidx_raise_host_cap = chunk_max;}
+            }
         }
-        if(g_step_sidx_pending_motion->size() >= SIDX_PENDING_MOTION_CAP) {
-            if(sidx_flush_pending_motion(idx, multi_chunk_defer) != 0) {return;}
-            if(multi_chunk_defer) {did_deferred_flush = 1;}
-        }
-    }
-    if(did_deferred_flush) {
+        if(!g_sidx_raise_host) {seg->rebuild_needed = 1; sidx_clear_pending_motion(); return;}
+        GIZMO_GPU_ENSURE_ALL_FRESH();
         if(!g_step_sidx_pending_motion->empty()) {
             if(sidx_flush_pending_motion(idx, /*defer_bvh_sweep=*/1) != 0) {return;}
+            Kokkos::fence("sidx_raise_bulk_pre");
         }
-        if(sidx_widen_all_levels(seg) != 0) {
-            seg->rebuild_needed = 1;
+        int any_applied = 0;
+        for(int base = 0; base < n; base += chunk_max) {
+            const int nc = (n - base < chunk_max) ? (n - base) : chunk_max;
+            int fault = 0;
+            if(any_applied) {
+                Kokkos::fence("sidx_raise_bulk_reuse");
+                if(gizmo_gpu_check_last_error("sidx_raise_members", chunk_max) != 0) {seg->rebuild_needed = 1; return;}
+            }
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static) reduction(|:fault) if(nc >= 1024)
+#endif
+            for(int k = 0; k < nc; k++) {
+                SidxRaiseRecord &r = g_sidx_raise_host[k];
+                const int j = idx_host[base + k];
+                r.j = -1; r.type = -1; r.r = 0; r.r_drifted = 0; r.rho = 0;
+                for(int d = 0; d < 3; d++) {r.u_min[d] = MAX_REAL_NUMBER; r.u_max[d] = -MAX_REAL_NUMBER;}
+                if(j < source_base || j >= source_end) {continue;}
+                const int type = (int) P[j].Type;
+                if(type < 0 || type >= TILE_NUM_PTYPES || !((1 << type) & type_bitmask)) {r.j = j; r.type = SIDX_RAISE_LEFT_POOL; continue;}
+                if(!sfc_pool_member(&P[j], type_bitmask)) {continue;}
+                if(sfc_member_motion_range(j, P, CellP, r.u_min, r.u_max, &r.rho)) {fault |= 1; continue;}
+                r.j = j;
+            }
+            if(fault) {
+                seg->rebuild_needed = 1;
+                sidx_clear_pending_motion();
+                gizmo_request_controlled_stop(7740, "a particle kept in the neighbour index has a velocity that is not finite, "
+                                              "so no search can bound where it is", __FILE__, __LINE__, __FUNCTION__);
+                return;
+            }
+            if(sidx_apply_records(seg, g_sidx_raise_host, nc, /*defer_bvh_sweep=*/1, g_sidx_raise_host_pinned) != 0) {return;}
+            any_applied = 1;
         }
+        if(any_applied) {
+            Kokkos::fence("sidx_raise_bulk_done");
+            if(gizmo_gpu_check_last_error("sidx_raise_members", n) != 0) {seg->rebuild_needed = 1; return;}
+        }
+        if(sidx_widen_all_levels(seg) != 0) {seg->rebuild_needed = 1;}
+        return;
+    }
+
+    std::vector<SidxRaiseRecord> tmp;
+    try {tmp.resize((size_t) chunk_max);} catch(const std::bad_alloc &) {seg->rebuild_needed = 1; sidx_clear_pending_motion(); return;}
+    int fault = 0;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) reduction(|:fault) if(n >= 1024)
+#endif
+    for(int k = 0; k < n; k++) {
+        SidxRaiseRecord &r = tmp[(size_t) k];
+        const int j = idx_host[k];
+        r.j = -1; r.type = -1; r.r = 0; r.r_drifted = 0; r.rho = 0;
+        for(int d = 0; d < 3; d++) {r.u_min[d] = MAX_REAL_NUMBER; r.u_max[d] = -MAX_REAL_NUMBER;}
+        if(j < source_base || j >= source_end) {continue;}
+        const int type = (int) P[j].Type;
+        if(type < 0 || type >= TILE_NUM_PTYPES || !((1 << type) & type_bitmask)) {r.j = j; r.type = SIDX_RAISE_LEFT_POOL; continue;}
+        if(!sfc_pool_member(&P[j], type_bitmask)) {continue;}
+        if(sfc_member_motion_range(j, P, CellP, r.u_min, r.u_max, &r.rho)) {fault |= 1; continue;}
+        r.j = j;
+    }
+    if(fault) {
+        seg->rebuild_needed = 1;
+        sidx_clear_pending_motion();
+        gizmo_request_controlled_stop(7740, "a particle kept in the neighbour index has a velocity that is not finite, "
+                                      "so no search can bound where it is", __FILE__, __LINE__, __FUNCTION__);
+        return;
+    }
+    try {
+        for(int k = 0; k < n; k++) {
+            if(tmp[(size_t) k].j >= 0) {g_step_sidx_pending_motion->push_back(tmp[(size_t) k]);}
+        }
+    } catch(const std::bad_alloc &) {
+        seg->rebuild_needed = 1;
+        sidx_clear_pending_motion();
+        return;
     }
 }
 

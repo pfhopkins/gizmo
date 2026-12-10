@@ -724,10 +724,9 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
 {
     if(ghost_require_no_live_pool_for_layout_change("domain_Decomposition")) {return;}
     source_reach_map_invalidate();   /* the top-leaf layout is about to change */
-    /* The kept neighbour indexes will not be read again before the layout changes, so
-     * their memory is returned now, before this decomposition's own allocations and
-     * the tree allocation at its end. */
-    gpu_step_sidx_invalidate_full();
+#ifdef TRANSPORT_SUBCYCLE
+    hydro_substep_dev_pool_trim();   /* return retained transport HBM pool before decomposition/tree allocations */
+#endif
     int i, ret, retsum; size_t bytes, all_bytes; double t0, t1;
     
     /* call first -before- a merge-split, to be sure particles are in the correct order in the tree */
@@ -742,8 +741,11 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     double t_drift_start = my_second(), t_mergesplit=0, t_rearrange=0, t_drift_loop=0, t_treefree=0, t_boxwrap=0, t_barrier=0;
     if((All.Ti_Current > All.TimeBegin)&&(do_particle_mergesplit_key==1))
     {
-        merge_and_split_particles(); /* do the particle split/merge operations: only do this on tree-building super-steps */
+        merge_and_split_particles(); /* reuse kept gas g_step_sidx before tearing it down below */
     }
+    /* Release kept neighbour indexes after merge_and_split_particles (so its msplit query reuses
+     * the kept gas index) and before rearrange_particle_sequence / decomposition allocations. */
+    gpu_step_sidx_invalidate_full();
     t_mergesplit = timediff(t_drift_start, my_second());
     double t_tmp = my_second();
     rearrange_particle_sequence(1); /* must be called after merge_and_split_particles, and should always be called before new domains are built; the tree is freed below */
@@ -1044,7 +1046,9 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
 {
     if(ghost_require_no_live_pool_for_layout_change("domain_Decomposition_light")) {return;}
     source_reach_map_invalidate();   /* the top-leaf layout is about to change */
-    gpu_step_sidx_invalidate_full();   /* as in domain_Decomposition: released before any allocation here */
+#ifdef TRANSPORT_SUBCYCLE
+    hydro_substep_dev_pool_trim();   /* return retained transport HBM pool before decomposition/tree allocations */
+#endif
     int i; size_t bytes; double t0, t1;
 
     /* fall back to full decomposition if persistent state is not available, or if
@@ -1061,8 +1065,9 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     double t_light_start = my_second(), t_light_mergesplit=0, t_light_rearrange=0, t_light_drift=0, t_light_boxwrap=0, t_light_barrier=0;
     if((All.Ti_Current > All.TimeBegin) && (do_particle_mergesplit_key == 1))
     {
-        merge_and_split_particles(); /* do the particle split/merge operations */
+        merge_and_split_particles(); /* reuse kept gas g_step_sidx before tearing it down below */
     }
+    gpu_step_sidx_invalidate_full();   /* released after msplit and before rearrange/repartition allocations */
     t_light_mergesplit = timediff(t_light_start, my_second());
     double t_tmp_light = my_second();
     rearrange_particle_sequence(1); /* must be called after merge_and_split_particles, and should always be called before new domains are built; the tree is freed below */

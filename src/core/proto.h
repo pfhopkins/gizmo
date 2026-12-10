@@ -773,6 +773,7 @@ void gpu_drift_workspace_release(void);
 void gpu_force_update_release(void);
 void domain_sumcost_release(void);
 void hydro_substep_host_cache_release(void);
+void hydro_substep_dev_pool_trim(void);
 void nlr_mode_a_staging_release(void);
 void hydro_force_device_ctx_pool_release(void);
 void put_symbol(double t0, double t1, char c);
