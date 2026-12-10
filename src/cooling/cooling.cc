@@ -4710,9 +4710,9 @@ static int g_kick_host_exp_pinned = 0;
 static int *g_kick_host_warn_pin  = nullptr;
 /* Per-kick O(n_exp)-sized open-addressed lookup table (with bounded-probe sorted fallback)
  * mapping exported cell_idx -> export slot q_exp; send-list membership comes from the
- * ghost-pool-owned O(n_exported) set built during ghost import (preserved across park/restore,
- * freed on cleanup) so active-row probing stays strictly O(n_rows_all) with zero O(N_gas) or
- * O(n_send) work during kick preparation and bounded worst-case probes. */
+ * ghost-pool-owned O(n_exported) set built lazily on first compact-HBM transport use
+ * (preserved across park/restore, freed on cleanup) so non-HBM imports pay zero overhead
+ * and active-row probing stays strictly O(n_rows_all) with bounded worst-case probes. */
 static inline uint32_t kick_hash_idx(int x)
 {
     uint32_t u = (uint32_t)x;
@@ -5087,10 +5087,11 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
     const size_t dyn_bytes = (size_t)n_rows_all * sizeof(struct transport_substep_kick_dyn);
 
     /* Identify the exact subset of active rows that appear in this rank's MPI ghost send list
-     * using the ghost-pool-owned O(n_exported) membership set built during ghost import
-     * (preserved across park/restore, freed with the pool) so kick prep only probes active rows.
-     * Per-kick lookup uses an O(n_exp) open-addressed table (with sorted fallback). Sorted by
-     * row index aa so any substep's prefix [0, n_act) maps to a contiguous prefix via upper_bound. */
+     * using the ghost-pool-owned O(n_exported) membership set built lazily on first compact-HBM
+     * transport use (preserved across park/restore, freed with the pool) so non-HBM imports pay
+     * zero overhead and kick prep only probes active rows. Per-kick lookup uses an O(n_exp)
+     * open-addressed table (with sorted fallback). Sorted by row index aa so any substep's
+     * prefix [0, n_act) maps to a contiguous prefix via upper_bound. */
     g_kick_export_rows.clear();
     g_kick_exp_ht_mask = 0;
     g_kick_exp_use_sorted = 0;
