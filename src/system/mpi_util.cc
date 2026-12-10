@@ -289,30 +289,40 @@ static void hier_shm_init_once(int ntask, int my_rank)
     if(!all_ok || min_ppn != max_ppn || min_ppn <= 1) {return;}
 
     int rc = MPI_Comm_dup(GizmoNodeComm, &g_hier_node_comm);
-    int dup_ok = (rc == MPI_SUCCESS && g_hier_node_comm != MPI_COMM_NULL) ? 1 : 0;
-    if(dup_ok) {MPI_Comm_set_errhandler(g_hier_node_comm, MPI_ERRORS_RETURN);}
+    if(rc != MPI_SUCCESS || g_hier_node_comm == MPI_COMM_NULL)
+        gizmo_fatal_fast_exit(rc ? rc : 90009108, "gizmo_mpi_allgatherv_hier_shm: MPI_Comm_dup failed");
+    gizmo_mpi_set_failfast_errhandler(g_hier_node_comm);
 
     rc = MPI_Comm_split(MPI_COMM_WORLD, local_r, node_id, &g_hier_inter_comm);
-    int split_ok = (rc == MPI_SUCCESS && g_hier_inter_comm != MPI_COMM_NULL) ? 1 : 0;
-    if(split_ok)
-    {
-        int isz = 0, irk = -1;
-        MPI_Comm_size(g_hier_inter_comm, &isz);
-        MPI_Comm_rank(g_hier_inter_comm, &irk);
-        if(isz != n_nodes || irk != node_id) {split_ok = 0;}
-    }
+    if(rc != MPI_SUCCESS || g_hier_inter_comm == MPI_COMM_NULL)
+        gizmo_fatal_fast_exit(rc ? rc : 90009109, "gizmo_mpi_allgatherv_hier_shm: MPI_Comm_split failed");
+    gizmo_mpi_set_failfast_errhandler(g_hier_inter_comm);
 
-    int comms_local_ok = (dup_ok && split_ok) ? 1 : 0;
+    int isz = 0, irk = -1;
+    rc = MPI_Comm_size(g_hier_inter_comm, &isz);
+    if(rc != MPI_SUCCESS)
+        gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: MPI_Comm_size failed");
+    rc = MPI_Comm_rank(g_hier_inter_comm, &irk);
+    if(rc != MPI_SUCCESS)
+        gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: MPI_Comm_rank failed");
+    int comms_local_ok = (isz == n_nodes && irk == node_id) ? 1 : 0;
     int comms_all_ok = 0;
-    MPI_Allreduce(&comms_local_ok, &comms_all_ok, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    rc = MPI_Allreduce(&comms_local_ok, &comms_all_ok, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(rc != MPI_SUCCESS)
+        gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: inter-comm layout check failed");
     if(!comms_all_ok)
     {
-        if(g_hier_inter_comm != MPI_COMM_NULL) {MPI_Comm_free(&g_hier_inter_comm); g_hier_inter_comm = MPI_COMM_NULL;}
-        if(g_hier_node_comm  != MPI_COMM_NULL) {MPI_Comm_free(&g_hier_node_comm);  g_hier_node_comm  = MPI_COMM_NULL;}
+        rc = MPI_Comm_free(&g_hier_inter_comm);
+        if(rc != MPI_SUCCESS)
+            gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: MPI_Comm_free(inter) failed");
+        g_hier_inter_comm = MPI_COMM_NULL;
+        rc = MPI_Comm_free(&g_hier_node_comm);
+        if(rc != MPI_SUCCESS)
+            gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: MPI_Comm_free(node) failed");
+        g_hier_node_comm = MPI_COMM_NULL;
         return;
     }
 
-    gizmo_mpi_set_failfast_errhandler(g_hier_inter_comm);
     g_hier_ppn        = ppn;
     g_hier_nnodes     = n_nodes;
     g_hier_node_id    = node_id;
@@ -337,74 +347,44 @@ static int hier_shm_ensure_cap(uint64_t need_bytes)
     void *local_ptr = NULL;
     MPI_Win new_win = MPI_WIN_NULL;
     const MPI_Aint alloc_sz = (g_hier_local_rank == 0) ? (MPI_Aint) req : (MPI_Aint) 0;
+    /* Fail fast on any non-success MPI return instead of re-entering MPI collectives
+     * after an error (consistent with gizmo_fatal.cc); collective fallback is reserved
+     * strictly for successful MPI queries reporting an unsupported window model/layout. */
     int rc = MPI_Win_allocate_shared(alloc_sz, 1, MPI_INFO_NULL, g_hier_node_comm, &local_ptr, &new_win);
-    const int have_win = (rc == MPI_SUCCESS && new_win != MPI_WIN_NULL) ? 1 : 0;
-    int node_all_have_win = 0, node_any_have_win = 0;
-    if(MPI_Allreduce(&have_win, &node_all_have_win, 1, MPI_INT, MPI_LAND, g_hier_node_comm) != MPI_SUCCESS
-       || MPI_Allreduce(&have_win, &node_any_have_win, 1, MPI_INT, MPI_LOR, g_hier_node_comm) != MPI_SUCCESS)
-        gizmo_fatal_fast_exit(rc ? rc : 90009110, "gizmo_mpi_allgatherv_hier_shm: node win check failed");
-    if(node_any_have_win && !node_all_have_win)
-        gizmo_fatal_fast_exit(90009111, "gizmo_mpi_allgatherv_hier_shm: asymmetric MPI_Win_allocate_shared outcome within node");
+    if(rc != MPI_SUCCESS || new_win == MPI_WIN_NULL)
+        gizmo_fatal_fast_exit(rc ? rc : 90009110, "gizmo_mpi_allgatherv_hier_shm: MPI_Win_allocate_shared failed");
 
-    int win_ok = node_all_have_win;
+    int model_flag = 0;
+    void *model_ptr = NULL;
+    rc = MPI_Win_get_attr(new_win, MPI_WIN_MODEL, &model_ptr, &model_flag);
+    if(rc != MPI_SUCCESS)
+        gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: MPI_Win_get_attr(MPI_WIN_MODEL) failed");
+
     void *base_ptr = NULL;
-    if(win_ok)
-    {
-        /* Windows do not inherit the communicator's error handler; install MPI_ERRORS_RETURN
-         * on the window itself so query/lock errors fall back cleanly instead of aborting. */
-        if(MPI_Win_set_errhandler(new_win, MPI_ERRORS_RETURN) != MPI_SUCCESS) {win_ok = 0;}
-        int model_flag = 0;
-        void *model_ptr = NULL;
-        if(win_ok)
-        {
-            rc = MPI_Win_get_attr(new_win, MPI_WIN_MODEL, &model_ptr, &model_flag);
-            if(rc != MPI_SUCCESS || !model_flag || !model_ptr || (*(int *) model_ptr != MPI_WIN_UNIFIED))
-                win_ok = 0;
-        }
-        if(win_ok)
-        {
-            MPI_Aint qsz = 0;
-            int qdisp = 0;
-            rc = MPI_Win_shared_query(new_win, 0, &qsz, &qdisp, &base_ptr);
-            if(rc != MPI_SUCCESS || qsz < (MPI_Aint) req || qdisp != 1 || base_ptr == NULL)
-                win_ok = 0;
-        }
-    }
+    MPI_Aint qsz = 0;
+    int qdisp = 0;
+    rc = MPI_Win_shared_query(new_win, 0, &qsz, &qdisp, &base_ptr);
+    if(rc != MPI_SUCCESS)
+        gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: MPI_Win_shared_query failed");
 
+    const int win_ok = (model_flag && model_ptr && (*(int *) model_ptr == MPI_WIN_UNIFIED)
+                        && qsz >= (MPI_Aint) req && qdisp == 1 && base_ptr != NULL) ? 1 : 0;
     int all_win_ok = 0;
-    if(MPI_Allreduce(&win_ok, &all_win_ok, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD) != MPI_SUCCESS)
-        gizmo_fatal_fast_exit(90009112, "gizmo_mpi_allgatherv_hier_shm: world win check failed");
+    rc = MPI_Allreduce(&win_ok, &all_win_ok, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(rc != MPI_SUCCESS)
+        gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: world win capability check failed");
     if(!all_win_ok)
     {
-        if(node_all_have_win)
-        {
-            rc = MPI_Win_free(&new_win);
-            if(rc != MPI_SUCCESS)
-                gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: MPI_Win_free rollback failed");
-        }
-        g_hier_eligible = 0;   /* rank-uniform: do not repeat failed allocation on subsequent calls */
+        rc = MPI_Win_free(&new_win);
+        if(rc != MPI_SUCCESS)
+            gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: MPI_Win_free unsupported-model rollback failed");
+        g_hier_eligible = 0;   /* rank-uniform: do not retry unsupported window model/layout */
         return 0;
     }
 
     rc = MPI_Win_lock_all(MPI_MODE_NOCHECK, new_win);
-    int lock_ok = (rc == MPI_SUCCESS) ? 1 : 0;
-    int all_lock_ok = 0;
-    if(MPI_Allreduce(&lock_ok, &all_lock_ok, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD) != MPI_SUCCESS)
-        gizmo_fatal_fast_exit(90009113, "gizmo_mpi_allgatherv_hier_shm: world lock check failed");
-    if(!all_lock_ok)
-    {
-        if(lock_ok)
-        {
-            rc = MPI_Win_unlock_all(new_win);
-            if(rc != MPI_SUCCESS)
-                gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: MPI_Win_unlock_all rollback failed");
-        }
-        rc = MPI_Win_free(&new_win);
-        if(rc != MPI_SUCCESS)
-            gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: MPI_Win_free lock rollback failed");
-        g_hier_eligible = 0;   /* rank-uniform */
-        return 0;
-    }
+    if(rc != MPI_SUCCESS)
+        gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: MPI_Win_lock_all failed");
 
     g_hier_shm_win  = new_win;
     g_hier_shm_base = base_ptr;

@@ -774,6 +774,11 @@ void gpu_force_update_release(void);
 void domain_sumcost_release(void);
 void hydro_substep_host_cache_release(void);
 void hydro_substep_dev_pool_trim(void);
+/* SSOT CPU-OpenMP vs GPU-compact-HBM active-set cutoff for transport subcycling. */
+static inline int hydro_substep_use_host_omp(int n_rows, int64_t n_pairs)
+{
+    return (n_rows > 0 && n_rows < 2048 && n_pairs < 262144) ? 1 : 0;
+}
 void nlr_mode_a_staging_release(void);
 void hydro_force_device_ctx_pool_release(void);
 void put_symbol(double t0, double t1, char c);
@@ -973,6 +978,7 @@ void gizmo_hydro_corridor_end(void);
 size_t sizemax(size_t a, size_t b);
 
 void reconstruct_timebins(void);
+void rebuild_timebin_lists_local(void);
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
 void hermite_local_sources_rebuild(void);
 void hermite_ghost_table_release(void);

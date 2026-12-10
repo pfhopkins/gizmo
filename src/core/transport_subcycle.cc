@@ -597,13 +597,11 @@ static void transport_substep_cache_acquire(void)
 {
     transport_substep_cache_release();
 #if !defined(GALSF_ISMDUSTCHEM_MODEL)
-    /* Per-step rank-local host dispatch for small active sets: complementary to the
-     * GPU compact HBM threshold (n_rows >= 2048 || n_pairs >= 262144) so no rank falls
-     * into an uncached XNACK dead zone between CPU OpenMP and compact HBM GPU paths. */
+    /* Per-step rank-local host dispatch for small active sets: shares the SSOT cutoff
+     * (hydro_substep_use_host_omp in proto.h) with GPU compact HBM admission so no rank
+     * falls into an uncached XNACK dead zone between CPU OpenMP and compact HBM GPU paths. */
     g_substep_run_on_host = (hydro_substep_default_space_is_host() == 0
-                             && gizmo_sym_num_active > 0
-                             && gizmo_sym_num_active < 2048
-                             && gizmo_sym_neighbor_list.total_pairs < 262144) ? 1 : 0;
+                             && hydro_substep_use_host_omp(gizmo_sym_num_active, gizmo_sym_neighbor_list.total_pairs)) ? 1 : 0;
 #else
     g_substep_run_on_host = 0;
 #endif

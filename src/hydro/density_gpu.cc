@@ -706,7 +706,7 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
         const size_t all_off_b = (size_t)(n_rows_all + 1) * sizeof(int64_t);
         const size_t all_ngb_b = (size_t)((n_pairs_all > 0) ? n_pairs_all : 1) * sizeof(int);
         const size_t all_act_b = (size_t)n_rows_all * sizeof(int);
-        const bool worth_full_csr = (n_rows_later > 0) || (n_rows_all >= 2048) || (n_pairs_all >= 262144);
+        const bool worth_full_csr = (n_rows_later > 0) || !hydro_substep_use_host_omp(n_rows_all, n_pairs_all);
         if(worth_full_csr && has_room_or_trim_pool(prior_cache_bytes + all_off_b + all_ngb_b + all_act_b, 0.5)) {
             csr_rows  = n_rows_all;
             csr_pairs = n_pairs_all;
@@ -744,14 +744,19 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
     const int n_gas_slots_raw = N_gas + ((num_ghosts > 0) ? num_ghosts : 0);
     const int n_gas_slots = (n_gas_slots_raw > 0 && n_gas_slots_raw < n_slots) ? n_gas_slots_raw : n_slots;
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
-    /* Complementary to the host-OMP threshold (n_rows < 2048 && n_pairs < 262144): any GPU
-     * rank outside host-OMP is eligible for first-compact. Ranks below n_gas_slots / 4 are
-     * marked sparse-only so pack_first stays strictly O(n_rows + n_pairs) and never falls
-     * through to a full O(N_gas) pack. */
-    const bool want_first_compact = (n_slots > 0
-                                     && (n_rows_all >= 2048 || n_pairs_all >= 262144)
-                                     && csr_rows >= n_rows_all && csr_pairs >= n_pairs_all);
+    /* Complementary to the host-OMP threshold (hydro_substep_use_host_omp): any GPU rank
+     * outside host-OMP is eligible for first-compact. Ranks below n_gas_slots / 4 are
+     * sparse-only: they only enter compact HBM when BOTH compact and geometry pools are
+     * already retained with cap >= n_slots (zero fresh O(n_slots) HBM allocation on sparse
+     * steps), keeping pack_first strictly O(n_rows + n_pairs). */
+    const bool pool_ready_for_first = (g_substep_dev_cells != nullptr && g_substep_dev_cells_cap >= n_slots
+                                       && g_substep_dev_geom_cells != nullptr && g_substep_dev_geom_cap >= n_slots);
     const int first_sparse_only = ((total_later_rows + (long long)n_rows_all) < (long long)n_gas_slots / 4) ? 1 : 0;
+    const bool want_first_compact = (n_slots > 0
+                                     && n_rows_all > 0
+                                     && !hydro_substep_use_host_omp(n_rows_all, n_pairs_all)
+                                     && csr_rows >= n_rows_all && csr_pairs >= n_pairs_all
+                                     && (!first_sparse_only || pool_ready_for_first));
 #else
     const bool want_first_compact = false;
     const int first_sparse_only = 0;

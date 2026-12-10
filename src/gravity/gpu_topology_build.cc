@@ -1567,12 +1567,12 @@ extern "C" int gpu_leaf_chain_materialize(void)
     }
     int *bad = ctr_dev + TOPO_CTR_LEAF_BAD;
 
-    /* 1. take each leaf's successor off its head, before anything overwrites it (in-order on ex) */
+    /* 1. take each leaf's successor off its head, before anything overwrites it (in-order on ex);
+     *    error sentinel is checked after topo_counters_get()'s fence below for the combined batch. */
     Kokkos::parallel_for("leaf_chain_capture", Kokkos::RangePolicy<>(ex, 0, nrec), KOKKOS_LAMBDA(int r) {
         const int s = sidx[rec[r].range_first];
         rec[r].successor = aux[stp ? stp[s] : s];
     });
-    gizmo_gpu_check_last_error("leaf_chain_capture", nrec);
 
     /* 2. join the members, successor onto the last */
     if(leaf_members_run_flat()) {

@@ -252,10 +252,10 @@ struct transport_substep_cell_compact {
 #define TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
 /* Substep-0-only geometry companion (~96 B/cell): active only for sub-step 0 and
  * retained in the idle device HBM pool across non-decomp steps up to the 640 MiB
- * combined pool cap (freed on domain decomposition, OOM trim, or teardown). Supplies
- * the exact inputs needed by compute_finitevol_faces() and inactive-neighbor wakeup
- * detection without reading full 3.4 KB CellP over XNACK or bloating
- * transport_substep_cell_compact. */
+ * combined pool cap (freed on domain decomposition, full gravity tree builds,
+ * transport-acquire trim, or teardown). Supplies the exact inputs needed by
+ * compute_finitevol_faces() and inactive-neighbor wakeup detection without
+ * reading full 3.4 KB CellP over XNACK or bloating transport_substep_cell_compact. */
 struct transport_substep_cell_geom {
     Vec3<MyDouble> Pos;
     MyDouble KernelRadius;

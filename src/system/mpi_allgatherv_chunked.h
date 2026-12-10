@@ -9,14 +9,22 @@
  * signature as n entries of MPI_Type_contiguous(elem_size, MPI_BYTE)).
  *
  * Larger dense power-of-2 calls (> 4 MiB), sparse calls (> 64 KiB with any
- * zero-count rank), and > INT_MAX-byte calls use byte-chunked point-to-point /
- * broadcast paths over MPI_BYTE: single-contributor and <= 4-contributor
- * MPI_Bcast, log2(P)-step in-place MPI_Sendrecv recursive doubling for
- * power-of-2 communicators with contiguous prefix-sum layouts, and a
- * zero-scratch ring fallback for arbitrary communicators or non-contiguous
- * layouts. This avoids Cray MPICH 9.1.0's MPI_Allgatherv regressions on
- * zero-count/large exchanges while matching optimal O(log P) latency and full
- * NIC bandwidth, with transparent 1 GiB chunking past INT_MAX bytes. */
+ * zero-count rank), and > INT_MAX-byte calls use:
+ *  - For dense MPI_COMM_WORLD calls (> 4 MiB, <= 512 MiB) on uniform multi-node
+ *    power-of-2 node counts with contiguous prefix-sum layouts, a striped
+ *    hierarchical node-shared route (gizmo_mpi_allgatherv_hier_shm in
+ *    mpi_util.cc): intra-node MPI shared-memory gather, striped log2(N_nodes)
+ *    inter-node recursive doubling across all local ranks/NICs, and local memcpy
+ *    out. Retains up to one 512 MiB MPI shared-memory window per node until
+ *    gizmo_mpi_allgatherv_hier_finalize() at shutdown.
+ *  - Otherwise, byte-chunked point-to-point / broadcast paths over MPI_BYTE:
+ *    single-contributor and <= 4-contributor MPI_Bcast, log2(P)-step in-place
+ *    MPI_Sendrecv recursive doubling for power-of-2 communicators with
+ *    contiguous prefix-sum layouts, and a zero-scratch ring fallback for
+ *    arbitrary communicators or non-contiguous layouts. This avoids Cray MPICH
+ *    9.1.0's MPI_Allgatherv regressions on zero-count/large exchanges while
+ *    matching optimal O(log P) latency and full NIC bandwidth, with transparent
+ *    1 GiB chunking past INT_MAX bytes. */
 
 #ifndef MPI_ALLGATHERV_CHUNKED_H
 #define MPI_ALLGATHERV_CHUNKED_H

@@ -30,9 +30,6 @@
 
 static double dt_displacement = 0;
 
-/* Defined in core/predict.cc: rank-local, collective-free timebin list/counter rebuild (SSOT). */
-void rebuild_timebin_lists_local(void);
-
 /* Shared step-to-bin + synchronization + timeline-end clamp logic (SSOT for both the
  * parallel fused pass and the serial fallback in find_timesteps). */
 static inline void resolve_step_and_bin(int ii, integertime raw_step,
@@ -202,11 +199,21 @@ void find_timesteps(void)
     std::vector<int> bin_final_arr;
     int any_past_timeline_end = 0;
     int any_ti_step_one = 0;
-    const bool use_fused_parallel = (steps_threaded != 0);
+    bool use_fused_parallel = (steps_threaded != 0);
     if(use_fused_parallel)
     {
-        ti_final_arr.resize((size_t)n_steps);
-        bin_final_arr.resize((size_t)n_steps);
+        try {
+            ti_final_arr.resize((size_t)n_steps);
+            bin_final_arr.resize((size_t)n_steps);
+        } catch(const std::bad_alloc &) {
+            /* Fall back rank-locally to the zero-alloc serial assignment path so MPI peers are never stranded. */
+            ti_final_arr.clear();
+            bin_final_arr.clear();
+            use_fused_parallel = false;
+        }
+    }
+    if(use_fused_parallel)
+    {
         const int *act = ActiveParticleList.data();
 #ifdef _OPENMP
         const int step_chunk = gizmo_omp_particle_chunk((long long) n_steps);

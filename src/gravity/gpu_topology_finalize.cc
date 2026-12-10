@@ -121,8 +121,8 @@ extern "C" int gpu_topology_finalize_father(int n)
     });
 #if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
     Kokkos::fence();   /* the device passes below must see these writes */
-#endif
     gizmo_gpu_check_last_error("topo_father_init", n);
+#endif
 
     /* Main pass: one thread per internal node.  For each occupied child slot,
      * write that child's father back to this node (absolute index = tree_base + k).
@@ -151,8 +151,8 @@ extern "C" int gpu_topology_finalize_father(int n)
     });
 #if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
     Kokkos::fence();
-#endif
     gizmo_gpu_check_last_error("topo_father_main", n);
+#endif
 
 
     return 0;
@@ -218,8 +218,8 @@ extern "C" int gpu_topology_finalize_sibling(int n)
     });
 #if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
     Kokkos::fence();
-#endif
     gizmo_gpu_check_last_error("topo_sibling_walk", n);
+#endif
 
     return 0;
 }
@@ -247,6 +247,9 @@ extern "C" int gpu_topology_writeback_d_to_aos(int n)
         Nodes_uvm[k].u.d.sibling = sibling_soa[k];
         Nodes_uvm[k].u.d.father  = father_soa[k];
     });
+    /* Single checked fence for the entire ordered gpu_topology_finalize.cc batch
+     * (father_init/main, sibling_walk, node_reset_ephemeral, writeback_d_to_aos)
+     * when GPU_TREE_PASSES_ON_DEVICE=1, before any host post-build pass consumes outputs. */
     Kokkos::fence();
     gizmo_gpu_check_last_error("topo_writeback_d_to_aos", n);
     return 0;
@@ -293,8 +296,8 @@ extern "C" int gpu_node_reset_ephemeral(int n)
     });
 #if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
     Kokkos::fence();
-#endif
     gizmo_gpu_check_last_error("node_reset_ephemeral", n);
+#endif
     return 0;
 }
 

@@ -198,6 +198,11 @@ static int node_arrays_foreign_slots = 0;   /* foreign slots the node arrays wer
 int force_tree_remembered_foreign_slots(void) {return (int) ((remembered_foreign_slots < (long long) INT_MAX) ? remembered_foreign_slots : INT_MAX);}
 int force_treebuild_gravity(void)
 {
+#ifdef TRANSPORT_SUBCYCLE
+    /* Release idle retained transport HBM pool before any full gravity tree build (including
+     * in-call repair rebuilds) so the tree allocator gets full device headroom. */
+    hydro_substep_dev_pool_trim();
+#endif
     building_gravity_tree = 1;
     const int status = force_treebuild(NumPart, NULL);
     building_gravity_tree = 0;
