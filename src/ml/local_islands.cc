@@ -52,6 +52,7 @@ struct LocalIslandsState
     long long total_tier1_windows;
     long long total_tier2_windows;
     long long total_refused_islands;
+    long long tier2_eligible_count;
     IslandWindowAdvisor advisor;
 };
 
@@ -703,6 +704,89 @@ void ml_local_islands_restart_buffer(void **ptr, size_t *nbytes)
 
 void ml_local_islands_post_restart(void) { g_isl_initialized = 1; }
 
+void ml_local_islands_apply_frame_shift(const double delta[3])
+{
+#ifdef BOX_PERIODIC
+    const double boxL[3] = {boxSize_X, boxSize_Y, boxSize_Z};
+#endif
+    for(int k = 0; k < g_isl.n_islands; k++) {
+        for(int q = 0; q < 3; q++) {
+            double p = g_isl.islands[k].com_pos[q] + delta[q];
+#ifdef BOX_PERIODIC
+            if(boxL[q] > 0.0) {
+                p = fmod(p, boxL[q]);
+                if(p < 0.0) {p += boxL[q];}
+            }
+#endif
+            g_isl.islands[k].com_pos[q] = p;
+        }
+    }
+}
+
+void ml_local_islands_rescale_timeline(void)
+{
+    for(int k = 0; k < g_isl.n_islands; k++) {
+        LocalIslandDesc &d = g_isl.islands[k];
+        d.ti_open  /= 2;
+        d.ti_close /= 2;
+        if(d.group_timebin > 1) {d.group_timebin--;}
+    }
+}
+
+/* Tiny online-trained 4 -> 12 -> 1 MLP advising Tier-2 admission and safe window
+ * multiplier inside hard physical caps, trained on Tier-1 exact local solves. */
+static void advisor_init(IslandWindowAdvisor &a)
+{
+    unsigned long long s = 0x9E3779B97F4A7C15ULL;
+    auto urand = [&]() -> double {
+        s ^= s >> 12; s ^= s << 25; s ^= s >> 27;
+        return (double)((s * 2685821657736338717ULL) >> 11) * (1.0 / 9007199254740992.0);
+    };
+    for(int i = 0; i < 12; i++) {
+        a.b1[i] = 0.0;
+        a.W2[i] = (2.0 * urand() - 1.0) * 0.1;
+        for(int k = 0; k < 4; k++) {a.W1[i][k] = (2.0 * urand() - 1.0) * 0.25;}
+    }
+    a.b2 = -3.0; /* log(0.05) initial neutral prior */
+    a.n_updates = 0;
+    a.fitted = 1;
+}
+
+static double advisor_predict_log_err(const IslandWindowAdvisor &a, const double x[4])
+{
+    if(!a.fitted) {return 0.0;}
+    double out = a.b2;
+    for(int i = 0; i < 12; i++) {
+        double s = a.b1[i];
+        for(int k = 0; k < 4; k++) {s += a.W1[i][k] * x[k];}
+        out += a.W2[i] * tanh(s);
+    }
+    return out;
+}
+
+static void advisor_sgd_step(IslandWindowAdvisor &a, const double x[4], double target_log_err)
+{
+    if(!a.fitted) {advisor_init(a);}
+    double h[12], out = a.b2;
+    for(int i = 0; i < 12; i++) {
+        double s = a.b1[i];
+        for(int k = 0; k < 4; k++) {s += a.W1[i][k] * x[k];}
+        h[i] = tanh(s);
+        out += a.W2[i] * h[i];
+    }
+    const double diff = std::max(-2.0, std::min(2.0, out - target_log_err));
+    const double lr = 0.02 / (1.0 + 0.01 * a.n_updates);
+    a.b2 -= lr * diff;
+    for(int i = 0; i < 12; i++) {
+        const double w2_old = a.W2[i];
+        a.W2[i] -= lr * diff * h[i];
+        const double dz = diff * w2_old * (1.0 - h[i] * h[i]);
+        a.b1[i] -= lr * dz;
+        for(int k = 0; k < 4; k++) {a.W1[i][k] -= lr * dz * x[k];}
+    }
+    a.n_updates++;
+}
+
 int ml_local_islands_is_member_active(int i)
 {
     const unsigned int iid = P[i].ML_IslandID;
@@ -868,33 +952,73 @@ void ml_local_islands_prepare_step(void)
             continue;
         }
 
-        /* Choose Tier 1 (exact local-clock) vs Tier 2 (O(N) phase-advance jump) */
-        d.tier = (d.n_members <= ML_ISL_DIRECT_MAX) ? 1 : 2;
-
-        /* Safe coarse window length: up to 1.5 * t_dyn (or 4 * t_dyn for quiet Tier 2), capped by approach & MaxSizeTimestep */
-        double dt_want = (d.tier == 2) ? (2.0 * d.tdyn) : (1.5 * d.tdyn);
-        if(dt_want > dt_approach) {dt_want = dt_approach;}
-        if(All.ComovingIntegrationOn) {dt_want *= hubble_function(All.Time);}
-        if(dt_want > All.MaxSizeTimestep) {dt_want = All.MaxSizeTimestep;}
-
-        integertime ti_want = (integertime)(dt_want / All.Timebase_interval);
-        if(ti_want < 2) {ti_want = 2;}
+        /* Helper: cap and align a candidate physical window duration dt_req into a legal active timebin. */
+        auto align_window_bin = [&](double dt_req, int &bin_out, integertime &ti_bin_out) -> bool {
+            double dt_c = dt_req;
+            if(dt_c > dt_approach) {dt_c = dt_approach;}
+            if(All.ComovingIntegrationOn) {dt_c *= hubble_function(All.Time);}
+            if(dt_c > All.MaxSizeTimestep) {dt_c = All.MaxSizeTimestep;}
+            integertime ti_c = (integertime)(dt_c / All.Timebase_interval);
+            if(All.Ti_nextoutput > All.Ti_Current) {
+                const integertime ti_out_rem = All.Ti_nextoutput - All.Ti_Current;
+                if(ti_c > ti_out_rem) {ti_c = ti_out_rem;}
+            }
 #ifdef PMGRID
-        const integertime ti_pm_rem = All.PM_Ti_endstep - All.Ti_Current;
-        if(ti_want > ti_pm_rem) {ti_want = ti_pm_rem;}
+            const integertime ti_pm_rem = All.PM_Ti_endstep - All.Ti_Current;
+            if(ti_c > ti_pm_rem) {ti_c = ti_pm_rem;}
 #endif
-        integertime ti_pow2 = TIMEBASE >> 1;
-        while(ti_pow2 > ti_want && ti_pow2 > 1) {ti_pow2 >>= 1;}
-        int bin = get_timestep_bin(ti_pow2);
-        if(bin >= TIMEBINS) {bin = TIMEBINS - 1;}
-        if(bin < 1) {bin = 1;}
-        while(bin > 1 && TimeBinActive[bin] == 0) {bin--;}
-        const integertime ti_bin = GET_INTEGERTIME_FROM_TIMEBIN(bin);
+            if(ti_c < 2) {return false;}
+            integertime ti_pow2 = TIMEBASE >> 1;
+            while(ti_pow2 > ti_c && ti_pow2 > 1) {ti_pow2 >>= 1;}
+            if(ti_pow2 < 2) {return false;}
+            int b = get_timestep_bin(ti_pow2);
+            if(b >= TIMEBINS) {b = TIMEBINS - 1;}
+            if(b < 1) {b = 1;}
+            while(b > 1 && TimeBinActive[b] == 0) {b--;}
+            if(b < 1 || TimeBinActive[b] == 0) {return false;}
+            bin_out = b;
+            ti_bin_out = GET_INTEGERTIME_FROM_TIMEBIN(b);
+            return (ti_bin_out >= 2);
+        };
+
+        /* Choose Tier 1 (exact local-clock) vs Tier 2 (O(N) zero-evaporation phase-advance jump).
+         * Quiet virialized islands may graduate to Tier 2 once the online advisor has trained on
+         * >= 16 paired Tier-1/Tier-2 observations and predicts Tier-2 drift < 8% at the actual
+         * aligned window duration, with 1-in-16 Tier-1 shadow audits. */
+        int bin = 0;
+        integertime ti_bin = 0;
+        if(!align_window_bin(1.5 * d.tdyn, bin, ti_bin)) {
+            d.active = 0;
+            d.closed = 0;
+            continue;
+        }
+        d.tier = 1;
+        const bool quiet_virial = (fabs(d.virial - 1.0) <= ML_ISL_VIR_TOL) && (d.gamma_tide <= ML_ISL_GAMMA_TIER2);
+        if(quiet_virial && g_isl.advisor.n_updates >= 16) {
+            g_isl.tier2_eligible_count++;
+            const bool shadow_audit = ((g_isl.tier2_eligible_count % 16) == 0);
+            int bin2 = 0;
+            integertime ti_bin2 = 0;
+            if(!shadow_audit && align_window_bin(2.5 * d.tdyn, bin2, ti_bin2)) {
+                const double dt_phys2 = isl_table_factor(DriftTable, (long long)All.Ti_Current,
+                                                         (long long)(All.Ti_Current + ti_bin2));
+                const double dt_ratio2 = dt_phys2 / std::max(d.tdyn, 1.0e-6);
+                const double feat[4] = {log((double)d.n_members / 100.0), d.virial - 1.0,
+                                        log(d.gamma_tide + 1.0e-4), dt_ratio2};
+                const double pred_err = exp(advisor_predict_log_err(g_isl.advisor, feat));
+                if(pred_err < 0.08) {
+                    d.tier = 2;
+                    bin = bin2;
+                    ti_bin = ti_bin2;
+                }
+            }
+        }
 
         d.group_timebin = bin;
         d.ti_open  = (long long)All.Ti_Current;
         d.ti_close = (long long)(All.Ti_Current + ti_bin);
         d.active   = 1;
+        d.closed   = 0;
         any_active = 1;
         if(d.tier == 1) {g_isl.total_tier1_windows++;} else {g_isl.total_tier2_windows++;}
 
@@ -952,15 +1076,52 @@ void ml_local_islands_close_due_windows(void)
     std::vector<int> dirty_indices;
     for(int k = 0; k < g_isl.n_islands; k++) {
         LocalIslandDesc &d = g_isl.islands[k];
-        if(!d.active || All.Ti_Current < d.ti_close) {continue;}
+        if(!d.active || d.closed || All.Ti_Current < d.ti_close) {continue;}
 
         std::vector<IslandMemberRec> pack;
         std::vector<int> loc_idx;
         gather_island_members(d.island_id, d.gen, d.owner_rank, true, pack, loc_idx);
 
+        double obs_sample[5] = {0.0}; /* [0]=has_obs, [1..3]=r50_after,dt_ratio,target_log_err */
         if(ThisTask == d.owner_rank && !pack.empty()) {
-            if(d.tier == 1) {solve_island_tier1_exact(pack, d);}
-            else            {solve_island_tier2_phase(pack, d);}
+            if(d.tier == 1) {
+                /* Paired Tier-1 vs Tier-2 evaluation from the same opening anchors to train
+                 * the online advisor on the true Tier-2 phase-jump structural error at dt_w. */
+                std::vector<IslandMemberRec> pack_t2 = pack;
+                solve_island_tier1_exact(pack, d);
+                solve_island_tier2_phase(pack_t2, d);
+                auto measure_r50 = [&](const std::vector<IslandMemberRec> &p) -> double {
+                    const Vec3<double> ref{p[0].pos[0], p[0].pos[1], p[0].pos[2]};
+                    double M_s = 0.0, dp_s[3] = {0,0,0};
+                    for(const auto &r : p) {
+                        const Vec3<double> dp = isl_min_image(Vec3<double>{r.pos[0], r.pos[1], r.pos[2]}, ref);
+                        M_s += r.mass;
+                        for(int q = 0; q < 3; q++) {dp_s[q] += r.mass * dp[q];}
+                    }
+                    const Vec3<double> cp{ref[0] + dp_s[0]/M_s, ref[1] + dp_s[1]/M_s, ref[2] + dp_s[2]/M_s};
+                    std::vector<double> rs(p.size());
+                    for(size_t i = 0; i < p.size(); i++) {
+                        rs[i] = isl_min_image(Vec3<double>{p[i].pos[0], p[i].pos[1], p[i].pos[2]}, cp).norm();
+                    }
+                    std::nth_element(rs.begin(), rs.begin() + rs.size()/2, rs.end());
+                    return std::max(1.0e-5, rs[rs.size()/2]);
+                };
+                const double r50_t1 = measure_r50(pack);
+                const double r50_t2 = measure_r50(pack_t2);
+                const double rel_dr = fabs(r50_t2 - r50_t1) / std::max(r50_t1, 1.0e-5);
+                const double dt_w = isl_table_factor(DriftTable, d.ti_open, d.ti_close);
+                obs_sample[0] = 1.0;
+                obs_sample[1] = dt_w / std::max(d.tdyn, 1.0e-6);
+                obs_sample[2] = log(rel_dr + 1.0e-4);
+            } else {
+                solve_island_tier2_phase(pack, d);
+            }
+        }
+        MPI_Bcast(obs_sample, 3, MPI_DOUBLE, d.owner_rank, MPI_COMM_WORLD);
+        if(obs_sample[0] > 0.5) {
+            const double feat[4] = {log((double)d.n_members / 100.0), d.virial - 1.0,
+                                    log(d.gamma_tide + 1.0e-4), obs_sample[1]};
+            advisor_sgd_step(g_isl.advisor, feat, obs_sample[2]);
         }
 
         std::vector<IslandMemberRec> loc_back;
@@ -976,6 +1137,7 @@ void ml_local_islands_close_due_windows(void)
             P[i].Ti_current = All.Ti_Current;
             dirty_indices.push_back(i);
         }
+        d.closed = 1;
         closed_any = 1;
     }
 
@@ -988,6 +1150,62 @@ void ml_local_islands_close_due_windows(void)
     }
 }
 
+namespace {
+struct SnapBackup { int idx; Vec3<double> pos; Vec3<double> vel; };
+std::vector<SnapBackup> g_snap_backup;
+} // anonymous namespace
+
+/* Materialize true physical member positions & velocities before savepositions()
+ * so snapshots at t=0 or any mid-window time never see frozen V_com drift velocities. */
+void ml_local_islands_snapshot_begin(void)
+{
+    if(!g_isl.has_any_active) {return;}
+    ml_local_islands_close_due_windows();
+    g_snap_backup.clear();
+
+    for(int k = 0; k < g_isl.n_islands; k++) {
+        LocalIslandDesc &d = g_isl.islands[k];
+        if(!d.active || d.closed || All.Ti_Current >= d.ti_close) {continue;}
+
+        if((long long)All.Ti_Current <= d.ti_open) {
+            for(int i = 0; i < NumPart; i++) {
+                if(P[i].Mass > 0.0 && P[i].ML_IslandID == d.island_id && P[i].ML_IslandGen == d.gen) {
+                    g_snap_backup.push_back({i, P[i].Pos, P[i].Vel});
+                    P[i].Pos = P[i].ML_AnchorPos;
+                    P[i].Vel = P[i].ML_AnchorVel;
+                }
+            }
+        } else {
+            std::vector<IslandMemberRec> pack;
+            std::vector<int> loc_idx;
+            gather_island_members(d.island_id, d.gen, d.owner_rank, true, pack, loc_idx);
+            if(ThisTask == d.owner_rank && !pack.empty()) {
+                LocalIslandDesc d_tmp = d;
+                d_tmp.ti_close = (long long)All.Ti_Current;
+                if(d.tier == 1) {solve_island_tier1_exact(pack, d_tmp);}
+                else {solve_island_tier2_phase(pack, d_tmp);}
+            }
+            std::vector<IslandMemberRec> loc_back;
+            scatter_island_members(d.owner_rank, pack, (int)loc_idx.size(), loc_back);
+            for(size_t m = 0; m < loc_idx.size(); m++) {
+                const int i = loc_idx[m];
+                g_snap_backup.push_back({i, P[i].Pos, P[i].Vel});
+                P[i].Pos = Vec3<double>{loc_back[m].pos[0], loc_back[m].pos[1], loc_back[m].pos[2]};
+                P[i].Vel = Vec3<double>{loc_back[m].vel[0], loc_back[m].vel[1], loc_back[m].vel[2]};
+            }
+        }
+    }
+}
+
+void ml_local_islands_snapshot_end(void)
+{
+    for(const auto &b : g_snap_backup) {
+        P[b.idx].Pos = b.pos;
+        P[b.idx].Vel = b.vel;
+    }
+    g_snap_backup.clear();
+}
+
 /* Called at the start of do_second_halfstep_kick() so closing islands receive
  * exact fresh external accelerations a_ext(t_close) = GravAccel(t_close) - a_int(t_close). */
 void ml_local_islands_refresh_ext_accel_before_kick2(void)
@@ -996,7 +1214,7 @@ void ml_local_islands_refresh_ext_accel_before_kick2(void)
 
     for(int k = 0; k < g_isl.n_islands; k++) {
         LocalIslandDesc &d = g_isl.islands[k];
-        if(!d.active || All.Ti_Current < d.ti_close) {continue;}
+        if(!d.active || !d.closed || All.Ti_Current < d.ti_close) {continue;}
 
         std::vector<IslandMemberRec> pack;
         std::vector<int> loc_idx;

@@ -10,6 +10,9 @@
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#ifdef ML_LOCAL_ISLANDS
+#include "../ml/local_islands.h"
+#endif
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
 #include "../core/transport_subcycle.h"
 #endif
@@ -5057,6 +5060,9 @@ void domain_apply_random_shift(void)
     for(i = 0; i < NumPart; i++)
     {
         int k; for(k = 0; k < 3; k++) {P[i].Pos[k] += delta[k];}
+#if defined(ML_SMOOTH_ORBIT) || defined(ML_LOCAL_ISLANDS)
+        for(k = 0; k < 3; k++) {P[i].ML_AnchorPos[k] += delta[k];}
+#endif
         /* The stored positions below are carried into the new frame with Pos, and are folded back
            into the box exactly as do_box_wrapping() is about to fold Pos: they are positions in the
            same frame, and left unwrapped they would walk a whole box further out at every
@@ -5094,6 +5100,9 @@ void domain_apply_random_shift(void)
         }
 #endif
     }
+#ifdef ML_LOCAL_ISLANDS
+    ml_local_islands_apply_frame_shift(delta);
+#endif
 
     /* keep the accumulated offset in [0,box) so it cannot grow without bound over a long run;
        coordinates are only defined mod box, and the un-shift on output is followed by a wrap */

@@ -9,6 +9,9 @@
 #include <sys/types.h>
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#ifdef ML_LOCAL_ISLANDS
+#include "../ml/local_islands.h"
+#endif
 #include "../mesh/kernel.h"
 #include "../core/timestep_functions.h"   /* the Hermite predicted state written by IO_HERMITE_SYNC */
 #include "../core/predict_functions.h"    /* box_wrap_position_to_primary_image: the shear-periodic image a snapshot writes */
@@ -201,6 +204,9 @@ void savepositions(int num)
         ngroups = All.NumFilesPerSnapshot / All.NumFilesWrittenInParallel;
         if((All.NumFilesPerSnapshot % All.NumFilesWrittenInParallel)) {ngroups++;}
 
+#ifdef ML_LOCAL_ISLANDS
+        ml_local_islands_snapshot_begin();
+#endif
         for(gr = 0; gr < ngroups; gr++)
         {
             if((filenr / All.NumFilesWrittenInParallel) == gr)	/* ok, it's this processor's turn */
@@ -212,6 +218,9 @@ void savepositions(int num)
              * the next turn, in place of the closing MPI_Barrier. */
             gizmo_exit_bad_stop_if_requested("io:write_file_turn");
         }
+#ifdef ML_LOCAL_ISLANDS
+        ml_local_islands_snapshot_end();
+#endif
 
         myfree(CommBuffer);
 

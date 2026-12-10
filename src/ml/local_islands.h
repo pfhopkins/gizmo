@@ -26,6 +26,7 @@ struct LocalIslandDesc
     int tier;                   /* 1 = exact local-clock KDK, 2 = O(N) phase jump */
     int group_timebin;          /* shared aligned coarse timebin */
     int active;                 /* nonzero while an open window is in flight */
+    int closed;                 /* nonzero once current window has been closed/materialized */
     long long ti_open;          /* window opening integer tick */
     long long ti_close;         /* window closing integer tick */
     double mass;                /* total bound island mass */
@@ -49,9 +50,13 @@ void ml_local_islands_finalize(void);
 void ml_local_islands_prepare_step(void);
 void ml_local_islands_open_windows(void);
 void ml_local_islands_close_due_windows(void);
+void ml_local_islands_snapshot_begin(void);
+void ml_local_islands_snapshot_end(void);
 void ml_local_islands_refresh_ext_accel_before_kick2(void);
 void ml_local_islands_restart_buffer(void **ptr, size_t *nbytes);
 void ml_local_islands_post_restart(void);
+void ml_local_islands_apply_frame_shift(const double delta[3]);
+void ml_local_islands_rescale_timeline(void);
 int  ml_local_islands_get_timebin(unsigned int island_id, unsigned int gen);
 int  ml_local_islands_is_member_active(int i);
 #endif

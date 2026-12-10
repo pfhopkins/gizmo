@@ -12,6 +12,9 @@
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#ifdef ML_LOCAL_ISLANDS
+#include "../ml/local_islands.h"
+#endif
 #include "../mesh/kernel.h"
 #include "../sidm/dm_cooling_tables.h"   /* InitCool_dm() declaration only; the full dm_fluid_functions.h chain belongs in GPU_OBJS TUs where Kokkos_Core.hpp is in-scope, not in host TUs like this one */
 #ifdef CBE_INTEGRATOR_RADIATION
@@ -4057,6 +4060,9 @@ void readjust_timebase(double TimeMax_old, double TimeMax_new)
       StTPrev /= 2;
       StTUpdatedAt /= 2;
 #endif
+#ifdef ML_LOCAL_ISLANDS
+      ml_local_islands_rescale_timeline();
+#endif
       if(All.HighestActiveTimeBin > 0) {All.HighestActiveTimeBin--;} /* every occupied bin moves down by one below */
       if(All.HighestOccupiedTimeBin > 0) {All.HighestOccupiedTimeBin--;}
 
@@ -4065,6 +4071,9 @@ void readjust_timebase(double TimeMax_old, double TimeMax_new)
         P[i].Ti_begstep /= 2;
         P[i].Ti_current /= 2;
         P[i].dt_step /= 2;
+#if defined(ML_SMOOTH_ORBIT) || defined(ML_LOCAL_ISLANDS)
+        P[i].ML_AnchorTi /= 2;
+#endif
         if(P[i].wakeup > 0 && wakeup_timebin_from_flag(P[i].wakeup) > 0) {P[i].wakeup = wakeup_flag_from_timebin(wakeup_timebin_from_flag(P[i].wakeup) - 1);} /* a pending request names its waker's bin, which moves down with the others */
         if(P[i].TimeBin > 0)
 	    {
