@@ -1486,6 +1486,8 @@ extern "C" int gpu_leaf_chain_assign_fathers(void)
     const struct LeafChainRecord *rec = g_leaf_chain;
     const int *sidx  = g_sorted_idx;
     const int *stp   = g_slot_map_active ? g_slot_to_particle : NULL;
+    const int  n_sorted = (g_sorted_npart >= 0 && g_sorted_npart <= g_npart_cap) ? g_sorted_npart : 0;
+    const int  slot_lim = stp ? ((g_slot_cap < n_sorted) ? g_slot_cap : n_sorted) : n_sorted;
     const int  slots = All.TreeParticleSlots;
     int *Father_uvm  = Father;
     int *ctr_dev = topo_counters_dev();
@@ -1512,8 +1514,13 @@ extern "C" int gpu_leaf_chain_assign_fathers(void)
         if(leaf_members_run_flat()) {
             Kokkos::parallel_for("leaf_chain_fathers", Kokkos::RangePolicy<>(ex, 0, nrec), KOKKOS_LAMBDA(int r) {
                 const struct LeafChainRecord d = rec[r];
+                if(d.range_first < 0 || d.count <= 0 || d.range_first > n_sorted - d.count) {
+                    Kokkos::atomic_fetch_max(bad, 1);
+                    return;
+                }
                 for(int m = 0; m < d.count; m++) {
                     const int s = sidx[d.range_first + m];
+                    if(s < 0 || s >= slot_lim) {Kokkos::atomic_fetch_max(bad, 1); continue;}
                     const int p = stp ? stp[s] : s;
                     if(p < 0 || p >= slots) {Kokkos::atomic_fetch_max(bad, 1);}
                     else {Father_uvm[p] = d.parent_abs;}
@@ -1524,8 +1531,13 @@ extern "C" int gpu_leaf_chain_assign_fathers(void)
             Kokkos::parallel_for("leaf_chain_fathers", policy,
                 KOKKOS_LAMBDA(const Kokkos::TeamPolicy<>::member_type &team) {
                     const struct LeafChainRecord d = rec[team.league_rank()];
+                    if(d.range_first < 0 || d.count <= 0 || d.range_first > n_sorted - d.count) {
+                        Kokkos::single(Kokkos::PerTeam(team), [&]() {Kokkos::atomic_fetch_max(bad, 1);});
+                        return;
+                    }
                     Kokkos::parallel_for(Kokkos::TeamThreadRange(team, d.count), [&](const int m) {
                         const int s = sidx[d.range_first + m];
+                        if(s < 0 || s >= slot_lim) {Kokkos::atomic_fetch_max(bad, 1); return;}
                         const int p = stp ? stp[s] : s;
                         if(p < 0 || p >= slots) {Kokkos::atomic_fetch_max(bad, 1);}
                         else {Father_uvm[p] = d.parent_abs;}
@@ -1583,6 +1595,8 @@ extern "C" int gpu_leaf_chain_materialize(void)
     int *aux = soa->nextnode_aux;
     const int *sidx = g_sorted_idx;
     const int *stp  = g_slot_map_active ? g_slot_to_particle : NULL;
+    const int  n_sorted = (g_sorted_npart >= 0 && g_sorted_npart <= g_npart_cap) ? g_sorted_npart : 0;
+    const int  slot_lim = stp ? ((g_slot_cap < n_sorted) ? g_slot_cap : n_sorted) : n_sorted;
 
     int *ctr_dev = topo_counters_dev();
     if(!ctr_dev) {printf("gpu_leaf_chain_materialize: counter alloc failed\n"); return 1;}
@@ -1608,20 +1622,40 @@ extern "C" int gpu_leaf_chain_materialize(void)
         /* 1. take each leaf's successor off its head, before anything overwrites it (in-order on ex);
          *    error sentinel is checked after topo_counters_get()'s fence below for the combined batch. */
         Kokkos::parallel_for("leaf_chain_capture", Kokkos::RangePolicy<>(ex, 0, nrec), KOKKOS_LAMBDA(int r) {
-            const int s = sidx[rec[r].range_first];
-            rec[r].successor = aux[stp ? stp[s] : s];
+            const struct LeafChainRecord d = rec[r];
+            if(d.range_first < 0 || d.count <= 0 || d.range_first > n_sorted - d.count) {
+                Kokkos::atomic_fetch_max(bad, 1);
+                return;
+            }
+            const int s = sidx[d.range_first];
+            if(s < 0 || s >= slot_lim) {Kokkos::atomic_fetch_max(bad, 1); return;}
+            const int p = stp ? stp[s] : s;
+            if(p < 0 || p >= slots) {Kokkos::atomic_fetch_max(bad, 1); return;}
+            rec[r].successor = aux[p];
         });
 
         /* 2. join the members, successor onto the last */
         if(leaf_members_run_flat()) {
             Kokkos::parallel_for("leaf_chain_link", Kokkos::RangePolicy<>(ex, 0, nrec), KOKKOS_LAMBDA(int r) {
                 const struct LeafChainRecord d = rec[r];
+                if(d.range_first < 0 || d.count <= 0 || d.range_first > n_sorted - d.count) {
+                    Kokkos::atomic_fetch_max(bad, 1);
+                    return;
+                }
                 for(int m = 0; m < d.count; m++) {
                     const int s = sidx[d.range_first + m];
+                    if(s < 0 || s >= slot_lim) {Kokkos::atomic_fetch_max(bad, 1); continue;}
                     const int p = stp ? stp[s] : s;
                     if(p < 0 || p >= slots) {Kokkos::atomic_fetch_max(bad, 1); continue;}
-                    if(m + 1 < d.count) {const int sn = sidx[d.range_first + m + 1]; aux[p] = stp ? stp[sn] : sn;}
-                    else {aux[p] = d.successor;}
+                    if(m + 1 < d.count) {
+                        const int sn = sidx[d.range_first + m + 1];
+                        if(sn < 0 || sn >= slot_lim) {Kokkos::atomic_fetch_max(bad, 1); continue;}
+                        const int pn = stp ? stp[sn] : sn;
+                        if(pn < 0 || pn >= slots) {Kokkos::atomic_fetch_max(bad, 1); continue;}
+                        aux[p] = pn;
+                    } else {
+                        aux[p] = d.successor;
+                    }
                 }
             });
         } else {
@@ -1629,12 +1663,24 @@ extern "C" int gpu_leaf_chain_materialize(void)
             Kokkos::parallel_for("leaf_chain_link", policy,
                 KOKKOS_LAMBDA(const Kokkos::TeamPolicy<>::member_type &team) {
                     const struct LeafChainRecord d = rec[team.league_rank()];
+                    if(d.range_first < 0 || d.count <= 0 || d.range_first > n_sorted - d.count) {
+                        Kokkos::single(Kokkos::PerTeam(team), [&]() {Kokkos::atomic_fetch_max(bad, 1);});
+                        return;
+                    }
                     Kokkos::parallel_for(Kokkos::TeamThreadRange(team, d.count), [&](const int m) {
                         const int s = sidx[d.range_first + m];
+                        if(s < 0 || s >= slot_lim) {Kokkos::atomic_fetch_max(bad, 1); return;}
                         const int p = stp ? stp[s] : s;
                         if(p < 0 || p >= slots) {Kokkos::atomic_fetch_max(bad, 1); return;}
-                        if(m + 1 < d.count) {const int sn = sidx[d.range_first + m + 1]; aux[p] = stp ? stp[sn] : sn;}
-                        else {aux[p] = d.successor;}
+                        if(m + 1 < d.count) {
+                            const int sn = sidx[d.range_first + m + 1];
+                            if(sn < 0 || sn >= slot_lim) {Kokkos::atomic_fetch_max(bad, 1); return;}
+                            const int pn = stp ? stp[sn] : sn;
+                            if(pn < 0 || pn >= slots) {Kokkos::atomic_fetch_max(bad, 1); return;}
+                            aux[p] = pn;
+                        } else {
+                            aux[p] = d.successor;
+                        }
                     });
                 });
         }

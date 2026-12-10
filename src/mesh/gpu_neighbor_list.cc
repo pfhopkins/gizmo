@@ -2017,11 +2017,11 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
         };
         if(!g_step_sidx_pending_motion->empty()) {
             if(sidx_flush_pending_motion(idx, /*defer_bvh_sweep=*/use_bvh_sweep) != 0) {
-                if(!gizmo_controlled_stop_code()) {validate_and_rebuild();}
+                if(!gizmo_controlled_stop_local_reason()) {validate_and_rebuild();}
                 return;
             }
             if(use_bvh_sweep && checked_bulk_fence("sidx_raise_bulk_pre", chunk_max) != 0) {
-                if(!gizmo_controlled_stop_code()) {validate_and_rebuild();}
+                if(!gizmo_controlled_stop_local_reason()) {validate_and_rebuild();}
                 return;
             }
         }
@@ -2040,7 +2040,7 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
         int pos = 0;
         while(pos < n) {
             if(any_applied && use_bvh_sweep && checked_bulk_fence("sidx_raise_bulk_reuse", chunk_max) != 0) {
-                if(!gizmo_controlled_stop_code()) {validate_and_rebuild();}
+                if(!gizmo_controlled_stop_local_reason()) {validate_and_rebuild();}
                 return;
             }
             int nc = 0;
@@ -2087,7 +2087,7 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
                 return;
             }
             if(sidx_apply_records(seg, h_rec, nc, /*defer_bvh_sweep=*/use_bvh_sweep, h_pinned) != 0) {
-                if(!gizmo_controlled_stop_code()) {validate_and_rebuild();}
+                if(!gizmo_controlled_stop_local_reason()) {validate_and_rebuild();}
                 return;
             }
             any_applied = 1;

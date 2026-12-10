@@ -851,13 +851,13 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
         const int padded = (n_slots <= INT_MAX - (n_slots >> 4) - 256) ? (n_slots + (n_slots >> 4) + 256) : n_slots;
         const size_t padded_b = (size_t)padded * sizeof(struct transport_substep_cell_compact);
         if(padded_b <= GIZMO_SUBSTEP_DEV_POOL_CAP_BYTES
-           && gizmo_device_has_room(prior_cache_bytes + csr_bytes + padded_b + dyn_bytes + out_bytes, 0.5)) {
+           && gizmo_device_has_room(padded_b + dyn_bytes + out_bytes, 0.5)) {
             cells_alloc_cap = padded;
         }
     }
     const size_t cells_bytes = (size_t)cells_alloc_cap * sizeof(struct transport_substep_cell_compact);
     const size_t cells_need_b = reuse_cells ? 0 : cells_bytes;
-    if(!gizmo_device_has_room(prior_cache_bytes + csr_bytes + cells_need_b + dyn_bytes + out_bytes, 0.5)) {
+    if(!gizmo_device_has_room(cells_need_b + dyn_bytes + out_bytes, 0.5)) {
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
         /* If an idle geometry pool is held from a prior step, try releasing it first before declining. */
         if(!want_first_compact && g_substep_dev_geom_cells != nullptr) {
@@ -865,7 +865,7 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
             g_substep_dev_geom_cells = nullptr;
             g_substep_dev_geom_cap = 0;
         }
-        if(!gizmo_device_has_room(prior_cache_bytes + csr_bytes + cells_need_b + dyn_bytes + out_bytes, 0.5)) {
+        if(!gizmo_device_has_room(cells_need_b + dyn_bytes + out_bytes, 0.5)) {
             hydro_substep_cells_release(false, /*free_dev_pool=*/true);
             return;
         }
@@ -935,14 +935,16 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
             const int padded = (n_slots <= INT_MAX - (n_slots >> 4) - 256) ? (n_slots + (n_slots >> 4) + 256) : n_slots;
             const size_t cur_cells_b = (size_t)g_substep_dev_cells_cap * sizeof(struct transport_substep_cell_compact);
             const size_t padded_b = (size_t)padded * sizeof(struct transport_substep_cell_geom);
+            /* CSR, compact cells, dyn staging, outputs, and prior caches are already allocated and
+             * reflected in current free HBM, so check only the incremental geometry allocation. */
             if(cur_cells_b + padded_b <= GIZMO_SUBSTEP_DEV_POOL_CAP_BYTES
-               && gizmo_device_has_room(prior_cache_bytes + csr_bytes + cells_need_b + dyn_bytes + out_bytes + padded_b, 0.5)) {
+               && gizmo_device_has_room(padded_b, 0.5)) {
                 geom_alloc_cap = padded;
             }
         }
         const size_t geom_bytes = (size_t)geom_alloc_cap * sizeof(struct transport_substep_cell_geom);
         const size_t geom_need_b = reuse_geom ? 0 : geom_bytes;
-        if(reuse_geom || gizmo_device_has_room(prior_cache_bytes + csr_bytes + cells_need_b + dyn_bytes + out_bytes + geom_need_b, 0.5)) {
+        if(reuse_geom || gizmo_device_has_room(geom_need_b, 0.5)) {
             if(!reuse_geom) {
                 g_substep_dev_geom_cells = (struct transport_substep_cell_geom *)
                     gizmo_gpu_alloc_device(geom_bytes, "tsub_dev_geom_cells");
