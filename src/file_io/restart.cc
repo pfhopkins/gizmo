@@ -12,6 +12,9 @@
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#ifdef ML_SMOOTH_ORBIT
+#include "../ml/smooth_orbit.h"
+#endif
 #include "../domain/domain.h"
 #include "../gravity/let_data.h"
 
@@ -313,6 +316,13 @@ void restart(int modus)
 	    {
 	      byten(&All, sizeof(struct global_data_all_processes), modus);
 	      if(ThisTask == 0 && modus > 0) {all_task0 = All;}
+#ifdef ML_SMOOTH_ORBIT
+	      void *ml_state_ptr = NULL;
+	      size_t ml_state_bytes = 0;
+	      ml_smooth_orbit_restart_buffer(&ml_state_ptr, &ml_state_bytes);
+	      if(ml_state_ptr && ml_state_bytes > 0) {byten(ml_state_ptr, ml_state_bytes, modus);}
+	      if(modus > 0) {ml_smooth_orbit_post_restart();}
+#endif
 	    }
 
 	  if(modus > 0 && groupTask == 0)	/* read -- required Bcast: must fire on every participant even on failure */

@@ -1297,6 +1297,12 @@ endif
 # cpu.txt timing breakdown (OUTPUT_TIMING_BREAKDOWN): Kokkos Tools callbacks and device events; empty without the flag
 GPU_OBJS += system/timing_breakdown.o
 
+# on-the-fly smooth-potential orbit propagator (ML_SMOOTH_ORBIT): Kokkos-native model fit and device evaluator
+ifeq (ML_SMOOTH_ORBIT,$(findstring ML_SMOOTH_ORBIT,$(CONFIGVARS)))
+GPU_OBJS += ml/smooth_orbit.o
+INCL     += ml/smooth_orbit.h
+endif
+
 # history-based subhalo finder (SUBFIND_HBT): host driver, Kokkos kernels of the unbinding in a device object
 ifeq (SUBFIND_HBT,$(findstring SUBFIND_HBT,$(CONFIGVARS)))
 INCL     += structure/hbt/hbt_key.h
@@ -1513,6 +1519,8 @@ system/gpu_particles_arena.o: system/gpu_particles_arena.cc $(INCL) $(CONFIG) co
 system/kokkos_mem_telemetry.o: system/kokkos_mem_telemetry.cc $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 system/timing_breakdown.o: system/timing_breakdown.cc $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+ml/smooth_orbit.o: ml/smooth_orbit.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 structure/hbt/hbt_kokkos.o: structure/hbt/hbt_kokkos.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@

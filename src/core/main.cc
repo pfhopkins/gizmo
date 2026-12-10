@@ -23,6 +23,9 @@
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#ifdef ML_SMOOTH_ORBIT
+#include "../ml/smooth_orbit.h"
+#endif
 /* Kokkos lifecycle wrappers declared in proto.h, defined in cooling/cooling.cc */
 
 static unsigned long long ExecutableFNV1a64 = 0; /*!< 64-bit FNV-1a hash of the running executable (0 if it could not be read) */
@@ -260,6 +263,9 @@ int main(int argc, char **argv)
   int badstop_exit = (gizmo_controlled_stop_code() != 0) ? 1 : 0;
 
   mg_free_kept_amg_hierarchy(0);  /* the MG solver's kept AMG hierarchy, if any */
+#ifdef ML_SMOOTH_ORBIT
+  ml_smooth_orbit_finalize();
+#endif
   gizmo_kokkos_finalize();  /* must come before MPI_Finalize */
   MPI_Finalize();		/* clean up & finalize MPI */
 

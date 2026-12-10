@@ -6,6 +6,9 @@
 #include "../declarations/allvars.h"
 #include "../declarations/multifluid_helpers.h"
 #include "../core/proto.h"
+#ifdef ML_SMOOTH_ORBIT
+#include "../ml/smooth_orbit.h"
+#endif
 #include "../core/wakeup_sidecar.h"
 #include "../mesh/kernel.h"
 #if defined(DM_SIDM)
@@ -39,6 +42,9 @@ static double dt_displacement = 0;
 void find_timesteps(void)
 {
     cpu_charge(CPU_MISC, measure_time());
+#ifdef ML_SMOOTH_ORBIT
+    ml_smooth_orbit_prepare_step();
+#endif
 
     int i, bin, binold, prev, next;
     integertime ti_step, ti_step_old, ti_min, ti_stepmax, ti_max;
@@ -194,6 +200,13 @@ void find_timesteps(void)
         while(ti_min > ti_step) {ti_min >>= 1;}
         ti_step = ti_min;
         bin = get_timestep_bin(ti_step);
+#ifdef ML_SMOOTH_ORBIT
+        if(P[i].ML_SmoothOrbitActive > 0 && ml_smooth_orbit_is_group_active())
+        {
+            bin = ml_smooth_orbit_get_group_timebin();
+            ti_step = GET_INTEGERTIME_FROM_TIMEBIN(bin);
+        }
+#endif
         binold = P[i].TimeBin;
         if(bin > binold)		/* timestep wants to increase */
         {

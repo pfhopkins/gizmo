@@ -115,7 +115,7 @@ void drift_particle_impl(int i, integertime time1, struct particle_data *pp,
 #endif
     {
         particle_motion_in_arrays motion = {pp, cell, i};
-        particle_position_step(motion, dt_drift, fewbody_kick_dv);
+        particle_position_step(motion, dt_drift, fewbody_kick_dv, time1, tables);
     }
 
     /* Predicted compression over this drift, capped by the rule the tree-node drift also

@@ -433,8 +433,7 @@ void drift_particle(int i, integertime time1)
 {
     /* The bounds are the cached ones init_drift_table() built the tables over; recomputing
        them here would put two libm calls on every drifted particle. */
-    struct DriftKickTableView tables = drift_kick_table_view(DriftTable, GravKickTable,
-            DriftTable_logTimeBegin, DriftTable_logTimeMax, All.Timebase_interval, All.ComovingIntegrationOn);
+    struct DriftKickTableView tables = drift_kick_table_view_host();
     struct EosTableView eos_tables = eos_tables_view();
     drift_particle_impl(i, time1, P, CellP, &tables, &eos_tables);
     /* A particle drifted outside the domain extent would get a wrong Peano key from any tree build or

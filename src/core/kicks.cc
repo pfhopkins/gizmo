@@ -5,6 +5,9 @@
 #include <math.h>
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#ifdef ML_SMOOTH_ORBIT
+#include "../ml/smooth_orbit.h"
+#endif
 #include "timestep_functions.h" /* apply_special_boundary_conditions_P */
 #ifdef GENERAL_RELATIVITY
 #include "../gr/gr_kick_functions.h" /* gr_kick_impl */
@@ -105,6 +108,9 @@ void do_first_halfstep_kick(void)
 void do_second_halfstep_kick(void)
 {
     int i; integertime ti_step, tstart=0, tend=0;
+#ifdef ML_SMOOTH_ORBIT
+    ml_smooth_orbit_sync_group_momentum();
+#endif
 
 #if defined(CBE_INTEGRATOR_OWN_MESH)
     /* Palindromic operator split: kick1 is gravity->CBE; kick2 is CBE->gravity,
@@ -597,6 +603,14 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
         }
 #if (SINGLE_STAR_TIMESTEPPING > 0)  //if we're super-timestepping, the above accounts for the change in COM velocity. Now we do the internal binary velocity change
         if((P[i].Type == 5) && (P[i].SuperTimestepFlag>=2)) {dp += (P[i].COM_GravAccel - P[i].GravAccel) * (mass_pred * dt_gravkick);}
+#endif
+#ifdef ML_SMOOTH_ORBIT
+        if(P[i].ML_SmoothOrbitActive > 0 && ml_smooth_orbit_is_group_active())
+        {
+            const SmoothOrbitModel *ml_m = ml_smooth_orbit_host_model_ptr();
+            const Vec3<double> a_com{ml_m->center_acc[0], ml_m->center_acc[1], ml_m->center_acc[2]};
+            dp += (a_com - P[i].GravAccel) * (mass_pred * dt_gravkick);
+        }
 #endif
 #ifdef HERMITE_INTEGRATION
         // we augment this to a whole-step kick for the initial Hermite prediction step, which is done alongside the first half-step kick.

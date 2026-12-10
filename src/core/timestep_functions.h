@@ -16,6 +16,9 @@
 #if (SINGLE_STAR_TIMESTEPPING > 0)
 #include "../gravity/binary_functions.h"   /* binary_relative_speed_bound, for the motion bound below */
 #endif
+#ifdef ML_SMOOTH_ORBIT
+#include "../ml/smooth_orbit.h"
+#endif
 
 KOKKOS_INLINE_FUNCTION
 double timestep_dilation_factor(int i, const struct particle_data *pp)
@@ -169,6 +172,9 @@ struct DriftKickTableView
     double logTimeMax;          /*!< log of the scale factor they end at */
     double timebase_interval;   /*!< code time per unit of integer time */
     int comoving;               /*!< nonzero if the tables are live and must be used */
+#ifdef ML_SMOOTH_ORBIT
+    const struct SmoothOrbitModel *ml_model; /*!< immutable smooth-potential model for promoted orbits */
+#endif
 };
 
 /* Assembles a view. Both the host entry points and the device-side mirror build
@@ -185,6 +191,9 @@ struct DriftKickTableView drift_kick_table_view(const double *drift, const doubl
     view.logTimeMax = logTimeMax;
     view.timebase_interval = timebase_interval;
     view.comoving = comoving;
+#ifdef ML_SMOOTH_ORBIT
+    view.ml_model = NULL;
+#endif
     return view;
 }
 
@@ -192,8 +201,12 @@ struct DriftKickTableView drift_kick_table_view(const double *drift, const doubl
    arbitrary interval goes through here rather than naming the four globals again. */
 static inline struct DriftKickTableView drift_kick_table_view_host(void)
 {
-    return drift_kick_table_view(DriftTable, GravKickTable, DriftTable_logTimeBegin,
-                                 DriftTable_logTimeMax, All.Timebase_interval, All.ComovingIntegrationOn);
+    struct DriftKickTableView view = drift_kick_table_view(DriftTable, GravKickTable, DriftTable_logTimeBegin,
+                                                           DriftTable_logTimeMax, All.Timebase_interval, All.ComovingIntegrationOn);
+#ifdef ML_SMOOTH_ORBIT
+    view.ml_model = ml_smooth_orbit_host_model_ptr();
+#endif
+    return view;
 }
 
 /* The one interpolator. Returns the time integral over [time0, time1] with no
@@ -615,6 +628,12 @@ double particle_motion_speed_bound(int i, const struct particle_data *pp, const 
         bound += share * binary_relative_speed_bound(i, pp);
     }
 #endif
+#ifdef ML_SMOOTH_ORBIT
+    if(pp[i].ML_SmoothOrbitActive > 0 && (double)pp[i].ML_SpeedBound > bound)
+    {
+        bound = (double)pp[i].ML_SpeedBound;
+    }
+#endif
     const double dilation = timestep_dilation_factor(i, pp);   /* 1 unless zoom dilation is active */
     bound *= dilation;
 #ifdef DILATION_FOR_STELLAR_KINEMATICS_ONLY
@@ -694,6 +713,12 @@ struct particle_straight_motion particle_straight_line_motion(int i, const struc
     }
 #endif
     m.velocity = particle_drift_velocity(i, pp, cell);
+#ifdef ML_SMOOTH_ORBIT
+    if(pp[i].ML_SmoothOrbitActive > 0)
+    {
+        m.residual_speed = m.velocity.norm() + (double)pp[i].ML_SpeedBound;
+    }
+#endif
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION == 2) || (HYDRO_FIX_MESH_MOTION == 3))
     if(pp[i].Type == 0) {m.residual_speed = 2.0 * m.velocity.norm();}
 #endif
@@ -1110,15 +1135,33 @@ void apply_special_boundary_conditions_P(int i, double mass_for_dp, int mode, in
    binary's velocity kick, which the drift also applies to the gas velocity it predicts. */
 template <class Motion>
 KOKKOS_INLINE_FUNCTION
-void particle_position_step(Motion &a, double dt_drift, Vec3<double> &fewbody_kick_dv)
+void particle_position_step(Motion &a, double dt_drift, Vec3<double> &fewbody_kick_dv,
+                            integertime ti_to, const struct DriftKickTableView *tables)
 {
     (void)fewbody_kick_dv;
+    (void)ti_to;
+    (void)tables;
 #if !defined(FREEZE_HYDRO)
     /* A finite-volume gas cell moves with its mesh-generating point, a super-timestepped sink
-       with its binary, everything else with its own velocity.  The two special cases are
-       different particle types, so both must be live in a build that has both. */
+       with its binary, a smooth-orbit member along its anchored potential flow, everything else
+       with its own velocity. */
 #if (SINGLE_STAR_TIMESTEPPING > 0)
     volatile int super_timestepped_sink = is_super_timestepped_sink(a.i, a.particles());
+#endif
+#ifdef ML_SMOOTH_ORBIT
+    volatile int ml_smooth_member = (a.stored().ML_SmoothOrbitActive > 0 && tables && tables->ml_model && tables->ml_model->valid) ? 1 : 0;
+    if(ml_smooth_member)
+    {
+        Vec3<double> out_pos, out_vel;
+        ml_smooth_orbit_evaluate(a.stored().ML_AnchorPos, a.stored().ML_AnchorVel,
+                                 (long long)a.stored().ML_AnchorTi, (long long)ti_to,
+                                 tables->timebase_interval, *(tables->ml_model), out_pos, out_vel);
+        a.pos() = out_pos;
+        a.vel() = out_vel;
+    }
+    else
+#endif
+#if (SINGLE_STAR_TIMESTEPPING > 0)
     if(super_timestepped_sink)
     {
         /* The orbit integration reads the binary's stored state, so the centre-of-mass velocity does too. */
@@ -1158,7 +1201,7 @@ void predict_particle_motion(struct particle_motion_prediction &m, integertime t
     if(ti_to <= ti_from) {return;}
     const double dt_drift = get_drift_factor_impl(ti_from, ti_to, timestep_dilation_factor(i, pp), tables);
     Vec3<double> fewbody_kick_dv = {};
-    particle_position_step(m, dt_drift, fewbody_kick_dv);
+    particle_position_step(m, dt_drift, fewbody_kick_dv, ti_to, tables);
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     if((pp[i].Type == 0) && (m.mass() > 0)) {m.mass() = mfv_drifted_mass(m.mass(), cell[i].DtMass, cell[i].MassTrue, (ti_to - ti_from) * unit_integertime_in_physical(i, pp));}
 #else

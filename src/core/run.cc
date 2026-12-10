@@ -17,6 +17,9 @@
 #include "../cooling/disk_betacool.h"
 #include "../cooling/planet_heating.h"
 #include "../solids/grain_promotion.h"
+#ifdef ML_SMOOTH_ORBIT
+#include "../ml/smooth_orbit.h"
+#endif
 
 
 /*! \file run.c
@@ -114,6 +117,9 @@ void gizmo_exit_bad_stop_if_requested(const char *poll_site)
                r ? r : "(reason set on other rank only)");
         fflush(stdout);
     }
+#ifdef ML_SMOOTH_ORBIT
+    ml_smooth_orbit_finalize();
+#endif
     gizmo_kokkos_finalize();  /* must precede MPI_Finalize */
     MPI_Finalize();
     exit(1);                  /* small fixed nonzero; full code/reason printed above */
@@ -159,6 +165,9 @@ static void compute_transport_subcycle_count(void)
 void run(void)
 {
     cpu_charge(CPU_MISC, measure_time());
+#ifdef ML_SMOOTH_ORBIT
+    ml_smooth_orbit_init();
+#endif
 
     if(RestartFlag != 1)		/* need to compute forces at initial synchronization time, unless we restarted from restart files */
     {
@@ -324,6 +333,9 @@ void run(void)
         HermiteOnlyFlag = 0;
 #endif
         do_first_halfstep_kick();	/* half-step kick at beginning of timestep for synchronous particles */
+#ifdef ML_SMOOTH_ORBIT
+        ml_smooth_orbit_capture_anchors();
+#endif
         /* The kept neighbour index follows the kicked velocities before anything drifts on them. Every
            velocity change since the last kick -- the second half-kick and the end-of-step writers (winds,
            cooling back-reaction, sink drag) -- was to these same synchronous particles. */
@@ -349,6 +361,9 @@ void run(void)
                                              * If needed, this function will also write an output file
                                              * at the desired time.
                                              */
+#ifdef ML_SMOOTH_ORBIT
+        ml_smooth_orbit_drift_stale_members();
+#endif
         cpu_charge(CPU_DRIFT, measure_time());
         {   /* new sync point: the gas SIDX is kept across the drift (every walk
              * reads it at the time of the search); the all-types SIDX is

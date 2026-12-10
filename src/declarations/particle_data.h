@@ -303,6 +303,14 @@ extern ALIGN(32) struct particle_data
 #endif
 #endif
 #endif
+
+#ifdef ML_SMOOTH_ORBIT
+    Vec3<MyDouble> ML_AnchorPos;     /*!< post-kick1 anchor position for smooth-potential orbit drift */
+    Vec3<MyDouble> ML_AnchorVel;     /*!< post-kick1 anchor velocity for smooth-potential orbit drift */
+    integertime ML_AnchorTi;         /*!< integer tick of the post-kick1 anchor */
+    MyFloat ML_SpeedBound;           /*!< energy-based speed bound covering curved internal orbit */
+    unsigned char ML_SmoothOrbitActive; /*!< nonzero when this particle is promoted to the smooth-potential group */
+#endif
     
     
 #ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
