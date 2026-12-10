@@ -1487,8 +1487,24 @@ static void force_exchange_pseudodata_post(int blocking)
         }
     }
 
+    const size_t n_dm = (size_t)(total_leaves > 0 ? total_leaves : 1);
+    const size_t dm_bytes = gizmo_mymalloc_rounded_size(n_dm * sizeof(struct DomainNODE));
+    const size_t rk_bytes = gizmo_mymalloc_rounded_size((size_t)NTask * sizeof(int));
+    const size_t need_bytes = dm_bytes + 3 * rk_bytes;
+    if(!gizmo_alloc_fits_all_ranks(need_bytes, 4))
+    {
+        if(!gizmo_alloc_fits_this_rank(need_bytes, 4))
+        {
+            gizmo_request_controlled_stop(90000077,
+                "force_exchange_pseudodata_post: insufficient Base arena for DomainMoment staging",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+        gizmo_exit_bad_stop_if_requested("treebuild:pseudo_staging_oom");
+        return;
+    }
+
     DomainMoment_pending = (struct DomainNODE *) mymalloc("DomainMoment",
-        (size_t)(total_leaves > 0 ? total_leaves : 1) * sizeof(struct DomainNODE));
+        n_dm * sizeof(struct DomainNODE));
     struct DomainNODE *DomainMoment = DomainMoment_pending;
     pseudo_elem_offset_pending = (int *) mymalloc("pseudo_elem_offset", NTask * sizeof(int));
     pseudo_recvcounts_pending  = (int *) mymalloc("pseudo_recvcounts",  NTask * sizeof(int));

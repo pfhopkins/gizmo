@@ -127,7 +127,6 @@ static int64_t  g_substep_dev_csr_pairs = 0;
 static int      g_substep_dev_csr_active = 0;
 static std::string g_substep_dev_cache_release_lbl;
 static std::string g_substep_release_recover_lbl;
-static const std::string g_hydro_eval_all_recover_lbl("hydro_eval_all_recover");
 
 /* Fence before freeing transport device buffers: if the first fence throws (e.g. a
  * recoverable host exception), establish device completion with a pre-allocated recovery
@@ -2518,6 +2517,8 @@ extern "C" int hydro_substep_dev_pool_trim_if_idle(void) {return 0;}
 #endif /* TRANSPORT_SUBCYCLE */
 
 static int g_hydro_eval_last_call_had_wakeup = 1;
+static const std::string g_hydro_eval_all_recover_lbl("hydro_eval_all_recover");
+
 int hydro_evaluate_gpu_last_call_had_wakeup(void) {return g_hydro_eval_last_call_had_wakeup;}
 
 void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *CellP_host,

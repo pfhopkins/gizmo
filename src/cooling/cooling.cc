@@ -4742,6 +4742,7 @@ static int g_kick_host_dyn_h2d_inflight = 0;
 static constexpr size_t GIZMO_KICK_PINNED_RETAIN_CAP_BYTES = 128ULL * 1024ULL * 1024ULL;
 static constexpr size_t GIZMO_KICK_HOST_RETAIN_CAP_BYTES   = 256ULL * 1024ULL * 1024ULL;
 static const std::string g_tsub_kick_err_recover_lbl("tsub_kick_err_recover");
+static const std::string g_tsub_kick_compact_kernel_lbl("transport_substep_kick_compact_kernel");
 
 void transport_substep_kick_hbm_release_all(void)
 {
@@ -5565,8 +5566,9 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
         const int kuse_levels = use_levels;
         const int k_update_cells = (!is_last_round) ? 1 : 0;
 
-        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 2>> kick_policy(0, n_act);
-        Kokkos::parallel_for("transport_substep_kick_compact_kernel", kick_policy, KOKKOS_LAMBDA(int aa) {
+        try {
+            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 2>> kick_policy(0, n_act);
+            Kokkos::parallel_for(g_tsub_kick_compact_kernel_lbl, kick_policy, KOKKOS_LAMBDA(int aa) {
             if(kwarn && Kokkos::atomic_load(&kwarn[0]) > 0) {return;}
             const struct transport_substep_kick_static &ks = kstat[aa];
             const int i = ks.cell_idx;
@@ -5998,7 +6000,21 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                 edst.Radiation_Temperature = kd.Radiation_Temperature;
                 edst.Dust_Temperature      = kd.Dust_Temperature;
             }
-        });
+            });
+        } catch(...) {
+            try {
+                Kokkos::fence(g_tsub_kick_err_recover_lbl);
+            } catch(...) {
+                gizmo_fatal_hard_exit_reviewed(90009003,
+                    "transport_substep_kick_hbm_run: compact kick launch recovery fence failed",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+            gizmo_request_controlled_stop(7717,
+                "transport_substep_kick_hbm_run: compact kick kernel launch failed",
+                __FILE__, __LINE__, __FUNCTION__);
+            transport_substep_kick_hbm_device_release(1);
+            return 1;
+        }
         g_kick_hbm_dirty = 1;
     }
 
