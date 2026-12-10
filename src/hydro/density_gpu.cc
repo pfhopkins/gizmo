@@ -804,9 +804,14 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
     /* Stage 2 (rank-local, amortized O(n_gas_slots) gate): Compact HBM cell snapshot + pinned sparse-delta
      * staging + pinned output buffer. The initial pack only touches gas + ghosts (N_gas + num_ghosts),
      * not dark matter or stars, so gate against n_gas_slots instead of total NumPart-sized n_slots. */
+    /* Gate full-slot dense compact allocation/packing on distinct later-row coverage (>= 25%
+     * of gas+ghost slots) as well as cumulative multi-round work, so sparse steps with many
+     * sub-steps never trigger fresh O(N_gas) allocation or dense packing (they still use the
+     * O(n_touched) sparse compact path whenever the retained pool is already present). */
     const int n_gas_slots_raw = N_gas + ((num_ghosts > 0) ? num_ghosts : 0);
     const int n_gas_slots = (n_gas_slots_raw > 0 && n_gas_slots_raw < n_slots) ? n_gas_slots_raw : n_slots;
     const bool want_later_compact = (n_slots > 0 && n_rows_later >= 2048
+                                     && (long long)n_rows_later >= (long long)n_gas_slots / 4
                                      && total_later_rows >= (long long)n_gas_slots / 2);
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
     /* Classify sub-step 0 sparsity using distinct active rows (n_rows_all) when later
@@ -1731,9 +1736,20 @@ int hydro_substep_dev_cache_unpack_ghosts_direct(const int *slots, const char *b
             return 1;
         }
     }
+    /* Pre-construct fence labels before submitting device work so no std::string allocation
+     * can throw during recovery under memory pressure. */
+    std::string gh_reuse_lbl, gh_err_lbl;
+    try {
+        gh_reuse_lbl.assign("hydro_substep_direct_gh_reuse");
+        gh_err_lbl.assign("hydro_substep_direct_gh_err");
+    } catch(const std::bad_alloc &) {
+        g_substep_ghost_direct_synced = 0;
+        g_substep_ghost_sync_all = 1;
+        return 0;
+    }
     Kokkos::DefaultExecutionSpace exec;
     auto fail_direct_recv = [&](const char *msg) -> int {
-        try { exec.fence("hydro_substep_direct_gh_err"); }
+        try { exec.fence(gh_err_lbl); }
         catch(const std::exception &e) {
             char fmsg[256];
             snprintf(fmsg, sizeof(fmsg), "%s (recovery fence failed: %s)", msg, e.what());
@@ -1751,7 +1767,7 @@ int hydro_substep_dev_cache_unpack_ghosts_direct(const int *slots, const char *b
     for(int off = 0; off < n_dev; off += chunk_cap) {
         const int cnt = (n_dev - off < chunk_cap) ? (n_dev - off) : chunk_cap;
         if(g_substep_host_dyn_inflight || off > 0) {
-            try { exec.fence("hydro_substep_direct_gh_reuse"); }
+            try { exec.fence(gh_reuse_lbl); }
             catch(const std::exception &) {
                 return fail_direct_recv("hydro_substep_dev_cache_unpack_ghosts_direct: staging reuse fence failed");
             }
@@ -2048,9 +2064,19 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
         hydro_substep_cells_release();
         return;
     }
+    /* Pre-construct fence labels before submitting device work so no std::string allocation
+     * can throw during recovery under memory pressure. */
+    std::string sync_reuse_lbl, sync_err_lbl;
+    try {
+        sync_reuse_lbl.assign("hydro_substep_sync_dyn_reuse");
+        sync_err_lbl.assign("hydro_substep_sync_dyn_err");
+    } catch(const std::bad_alloc &) {
+        hydro_substep_cells_release();
+        return;
+    }
     Kokkos::DefaultExecutionSpace exec;
     auto fail_sync_cells = [&](const char *msg) {
-        try { exec.fence("hydro_substep_sync_dyn_err"); }
+        try { exec.fence(sync_err_lbl); }
         catch(const std::exception &e) {
             char fmsg[256];
             snprintf(fmsg, sizeof(fmsg), "%s (recovery fence failed: %s)", msg, e.what());
@@ -2152,7 +2178,7 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
     /* Guard pinned host staging buffer against overwrite if the previous sub-step ran
      * asynchronously without a trailing stream fence (e.g. deferred HBM kick with n_exp_now==0). */
     if(g_substep_host_dyn_inflight) {
-        try { exec.fence("hydro_substep_sync_dyn_reuse"); }
+        try { exec.fence(sync_reuse_lbl); }
         catch(const std::exception &) {
             fail_sync_cells("hydro_substep_dev_cache_sync_cells: staging reuse fence failed");
             return;
@@ -2184,7 +2210,7 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
     for(int g_off = gh_first; g_off < n_gh_up; g_off += chunk_cap) {
         const int cnt = (n_gh_up - g_off < chunk_cap) ? (n_gh_up - g_off) : chunk_cap;
         if(g_substep_host_dyn_inflight) {
-            try { exec.fence("hydro_substep_sync_dyn_reuse"); }
+            try { exec.fence(sync_reuse_lbl); }
             catch(const std::exception &) {
                 fail_sync_cells("hydro_substep_dev_cache_sync_cells: inter-chunk staging fence failed");
                 return;

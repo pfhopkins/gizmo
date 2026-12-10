@@ -4708,10 +4708,12 @@ static struct transport_substep_kick_ghost_export *g_kick_host_exp_buf = nullptr
 static int g_kick_host_exp_cap    = 0;
 static int g_kick_host_exp_pinned = 0;
 static int *g_kick_host_warn_pin  = nullptr;
-/* Epoch-cached sorted send-home list (rebuilt once per ghost_provenance_epoch, never per step)
- * and O(n_exp)-sized open-addressed lookup table mapping exported cell_idx -> export slot q_exp
- * so sparse transport steps never allocate or scan O(N_gas) / O(n_send) scratch. */
-static std::vector<int> g_kick_send_sorted;
+/* Topology-epoch-cached O(n_send) open-addressed membership hash set (built once per fresh
+ * ghost import and reused in O(1) across kept-topology park/restore without sorting) plus an
+ * O(n_exp)-sized open-addressed lookup table mapping exported cell_idx -> export slot q_exp
+ * so sparse transport steps stay strictly O(n_rows_all) with zero O(N_gas) or O(n_send) work. */
+static std::vector<int> g_kick_send_ht;
+static uint32_t g_kick_send_ht_mask = 0;
 static unsigned long long g_kick_send_epoch = 0;
 static const int *g_kick_send_ptr_cached = nullptr;
 static int g_kick_send_n_cached = -1;
@@ -4758,7 +4760,8 @@ void transport_substep_kick_hbm_release_all(void)
         g_kick_host_exp_buf = nullptr; g_kick_host_exp_pinned = 0; g_kick_host_exp_cap = 0;
     }
     if(g_kick_host_warn_pin) {gizmo_gpu_free_pinned_host(g_kick_host_warn_pin); g_kick_host_warn_pin = nullptr;}
-    std::vector<int>().swap(g_kick_send_sorted);
+    std::vector<int>().swap(g_kick_send_ht);
+    g_kick_send_ht_mask = 0;
     g_kick_send_epoch = 0;
     g_kick_send_ptr_cached = nullptr;
     g_kick_send_n_cached = -1;
@@ -5065,10 +5068,10 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
     const size_t dyn_bytes = (size_t)n_rows_all * sizeof(struct transport_substep_kick_dyn);
 
     /* Identify the exact subset of active rows that appear in this rank's MPI ghost send list.
-     * Sorted export membership is cached once per ghost_provenance_epoch(), and per-kick lookup
-     * uses an O(n_exp)-sized open-addressed table so sparse steps do zero O(N_gas) or O(n_send)
-     * work on prepare. Sorted by row index aa so any substep's prefix [0, n_act) maps to a
-     * contiguous prefix via upper_bound. */
+     * Export membership is built once in O(n_send) (no sort) per ghost_send_topology_epoch() and
+     * reused in O(1) across kept-topology park/restore; per-kick lookup uses an O(n_exp)-sized
+     * open-addressed table so sparse steps stay strictly O(n_rows_all). Sorted by row index aa so
+     * any substep's prefix [0, n_act) maps to a contiguous prefix via upper_bound. */
     g_kick_export_rows.clear();
     g_kick_exp_ht_mask = 0;
     g_kick_exp_ht_key.clear();
@@ -5080,29 +5083,42 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
         const int stamp_span = (N_gas > 0 && N_gas < cells_slots) ? N_gas : cells_slots;
         if(send_idx != nullptr && n_send > 0 && stamp_span > 0) {
             try {
-                const unsigned long long ep = ghost_provenance_epoch();
-                if(ep != g_kick_send_epoch || send_idx != g_kick_send_ptr_cached || n_send != g_kick_send_n_cached) {
-                    g_kick_send_sorted.clear();
-                    g_kick_send_sorted.reserve((size_t)n_send);
+                const unsigned long long ep = ghost_send_topology_epoch();
+                if(ep == 0 || ep != g_kick_send_epoch || send_idx != g_kick_send_ptr_cached || n_send != g_kick_send_n_cached) {
+                    size_t ht_sz = 16;
+                    while(ht_sz < (size_t)n_send * 2ULL) {ht_sz <<= 1;}
+                    g_kick_send_ht.assign(ht_sz, -1);
+                    const uint32_t smask = (uint32_t)(ht_sz - 1);
+                    g_kick_send_ht_mask = smask;
                     for(int q = 0; q < n_send; q++) {
                         const int s = send_idx[q];
-                        if(s >= 0 && s < stamp_span) {g_kick_send_sorted.push_back(s);}
+                        if(s < 0) {continue;}
+                        uint32_t h = ((uint32_t)s * 2654435761u) & smask;
+                        while(g_kick_send_ht[h] != -1) {
+                            if(g_kick_send_ht[h] == s) {break;}
+                            h = (h + 1u) & smask;
+                        }
+                        g_kick_send_ht[h] = s;
                     }
-                    std::sort(g_kick_send_sorted.begin(), g_kick_send_sorted.end());
-                    g_kick_send_sorted.erase(std::unique(g_kick_send_sorted.begin(), g_kick_send_sorted.end()),
-                                             g_kick_send_sorted.end());
                     g_kick_send_epoch = ep;
                     g_kick_send_ptr_cached = send_idx;
                     g_kick_send_n_cached = n_send;
                 }
-                const int *ss_beg = g_kick_send_sorted.data();
-                const int *ss_end = ss_beg + g_kick_send_sorted.size();
-                if(ss_beg < ss_end) {
+                if(g_kick_send_ht_mask != 0 && !g_kick_send_ht.empty()) {
+                    const int *sht = g_kick_send_ht.data();
+                    const uint32_t smask = g_kick_send_ht_mask;
                     row_to_exp_slot.assign((size_t)n_rows_all, -1);
                     int q_exp = 0;
                     for(int aa = 0; aa < n_rows_all; aa++) {
                         const int i = active_indices[aa];
-                        if(i >= 0 && i < stamp_span && std::binary_search(ss_beg, ss_end, i)) {
+                        if(i < 0 || i >= stamp_span) {continue;}
+                        uint32_t h = ((uint32_t)i * 2654435761u) & smask;
+                        bool found = false;
+                        while(sht[h] != -1) {
+                            if(sht[h] == i) {found = true; break;}
+                            h = (h + 1u) & smask;
+                        }
+                        if(found) {
                             g_kick_export_rows.push_back(aa);
                             row_to_exp_slot[(size_t)aa] = q_exp++;
                         }
@@ -5124,6 +5140,10 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                     }
                 }
             } catch(const std::bad_alloc &) {
+                g_kick_send_ht_mask = 0;
+                g_kick_send_epoch = 0;
+                g_kick_send_ptr_cached = nullptr;
+                g_kick_send_n_cached = -1;
                 g_kick_export_rows.clear();
                 g_kick_exp_ht_mask = 0;
                 g_kick_exp_ht_key.clear();
