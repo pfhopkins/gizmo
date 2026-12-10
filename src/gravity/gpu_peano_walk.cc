@@ -61,11 +61,21 @@ static void *peano_alloc_buf(size_t bytes, const char *label, int want_hbm, int 
     return gizmo_gpu_alloc_shared(bytes, label);
 }
 
-static int peano_upload_buf(void *dst, const void *src, size_t bytes, int is_hbm)
+static int peano_upload_buf(Kokkos::DefaultExecutionSpace &exec, void *dst, const void *src, size_t bytes, int is_hbm, int *need_fence)
 {
     if(bytes == 0 || !src || !dst) {return 0;}
     if(is_hbm) {
-        return gizmo_gpu_copy_to_device_staged(dst, src, bytes) ? 0 : 1;
+        /* Large buffers (>= 4 MiB, e.g. 26 MB TopNodes at 128N) use staged pinned DMA;
+         * smaller buffers queue async H2D copies behind a single shared fence. */
+        if(bytes >= (4ULL << 20)) {
+            if(*need_fence) {exec.fence("gpu_peano_walk_pre_staged"); *need_fence = 0;}
+            return gizmo_gpu_copy_to_device_staged(dst, src, bytes) ? 0 : 1;
+        }
+        Kokkos::View<char *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v((char *)dst, bytes);
+        Kokkos::View<const char *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v((const char *)src, bytes);
+        Kokkos::deep_copy(exec, d_v, h_v);
+        *need_fence = 1;
+        return 0;
     }
     memcpy(dst, src, bytes);
     return 0;
@@ -127,16 +137,19 @@ extern "C" int gpu_peano_walk_acquire(void)
         g_domain_task_cap = NTopleaves;
     }
 
-    /* Copy host -> Device HBM (staged DMA on discrete GPUs) or SharedSpace. */
+    /* Copy host -> Device HBM (staged DMA for large arrays, single-fence async for small) or SharedSpace. */
+    Kokkos::DefaultExecutionSpace exec;
+    int need_fence = 0;
     if(NTopnodes > 0 && TopNodes) {
-        if(peano_upload_buf(g_topnodes_dev, TopNodes, (size_t)NTopnodes * sizeof(struct topnode_data), g_topnodes_hbm) != 0) {return 1;}
+        if(peano_upload_buf(exec, g_topnodes_dev, TopNodes, (size_t)NTopnodes * sizeof(struct topnode_data), g_topnodes_hbm, &need_fence) != 0) {return 1;}
     }
     if(NTopleaves > 0 && DomainNodeIndex) {
-        if(peano_upload_buf(g_domain_idx_dev, DomainNodeIndex, (size_t)NTopleaves * sizeof(int), g_domain_idx_hbm) != 0) {return 1;}
+        if(peano_upload_buf(exec, g_domain_idx_dev, DomainNodeIndex, (size_t)NTopleaves * sizeof(int), g_domain_idx_hbm, &need_fence) != 0) {return 1;}
     }
     if(NTopleaves > 0 && DomainTask) {
-        if(peano_upload_buf(g_domain_task_dev, DomainTask, (size_t)NTopleaves * sizeof(int), g_domain_task_hbm) != 0) {return 1;}
+        if(peano_upload_buf(exec, g_domain_task_dev, DomainTask, (size_t)NTopleaves * sizeof(int), g_domain_task_hbm, &need_fence) != 0) {return 1;}
     }
+    if(need_fence) {exec.fence("gpu_peano_walk_upload");}
     return 0;
 }
 

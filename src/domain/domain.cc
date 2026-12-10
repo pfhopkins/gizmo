@@ -1540,6 +1540,7 @@ static void domain_keep_owners_fill_seg_table(int n_segments, const int *seg_sta
  * leaving feasibility repair to the swap solver and memory-cap check). Returns 1 if a complete seed was formed,
  * 0 if no open rank remained. */
 static int domain_seed_owners_from_prefs(int multipledomains, const std::vector<double> &seg, int n_quantities,
+                                         const std::vector<double> &bound, const std::vector<double> &roundoff,
                                          const std::vector<int> &pref_owner, const std::vector<double> &pref_bytes,
                                          std::vector<int> &out_owner)
 {
@@ -1555,17 +1556,15 @@ static int domain_seed_owners_from_prefs(int multipledomains, const std::vector<
     const double cap_particles = DOMAIN_MEMORY_SAFETY_FRACTION * DomainMaxPartLocal;
     const double cap_gas       = DOMAIN_MEMORY_SAFETY_FRACTION * DomainMaxGasLocal;
     std::vector<int> per_task((size_t) NTask, 0);
-    std::vector<double> t_work((size_t) NTask, 0.0), t_load((size_t) NTask, 0.0), t_gas((size_t) NTask, 0.0);
-    double tot_work = 0.0, tot_load = 0.0, tot_gas = 0.0;
-    for(int s = 0; s < n_segments; s++)
+    /* Track ALL balanced quantities (work, load, gas work, gas load, per-timebin grav/hydro, subcycle)
+     * so overflow placement minimizes the true max normalized excess instead of only (work, load, gas). */
+    std::vector<double> t_held((size_t) NTask * (size_t) n_quantities, 0.0);
+    std::vector<double> inv_lim((size_t) n_quantities, 0.0);
+    for(int q = 0; q < n_quantities; q++)
     {
-        tot_work += seg[(size_t) s * (size_t) n_quantities + 0];
-        tot_load += seg[(size_t) s * (size_t) n_quantities + 1];
-        tot_gas  += seg[(size_t) s * (size_t) n_quantities + 3];
+        const double lim = bound[(size_t) q] + roundoff[(size_t) q];
+        inv_lim[(size_t) q] = (lim > 0.0) ? (1.0 / lim) : 0.0;
     }
-    const double inv_work = (tot_work > 0.0) ? (1.0 / tot_work) : 0.0;
-    const double inv_load = (tot_load > 0.0) ? (1.0 / tot_load) : 0.0;
-    const double inv_gas  = (tot_gas  > 0.0) ? (1.0 / tot_gas)  : 0.0;
 
     std::vector<int> overflow;
     overflow.reserve((size_t) n_segments);
@@ -1573,17 +1572,17 @@ static int domain_seed_owners_from_prefs(int multipledomains, const std::vector<
     {
         const int s = order[(size_t) idx];
         const int t = pref_owner[(size_t) s];
-        const double sw = seg[(size_t) s * (size_t) n_quantities + 0];
-        const double sl = seg[(size_t) s * (size_t) n_quantities + 1];
-        const double sg = seg[(size_t) s * (size_t) n_quantities + 3];
+        const double *srow = &seg[(size_t) s * (size_t) n_quantities];
+        const double sl = srow[1];
+        const double sg = srow[3];
         if(t >= 0 && t < NTask && per_task[(size_t) t] < multipledomains
-           && t_load[(size_t) t] + sl <= cap_particles && t_gas[(size_t) t] + sg <= cap_gas)
+           && t_held[(size_t) t * (size_t) n_quantities + 1] + sl <= cap_particles
+           && t_held[(size_t) t * (size_t) n_quantities + 3] + sg <= cap_gas)
         {
             out_owner[(size_t) s] = t;
             per_task[(size_t) t]++;
-            t_work[(size_t) t] += sw;
-            t_load[(size_t) t] += sl;
-            t_gas[(size_t) t]  += sg;
+            double *hrow = &t_held[(size_t) t * (size_t) n_quantities];
+            for(int q = 0; q < n_quantities; q++) {hrow[q] += srow[q];}
         }
         else
         {
@@ -1593,10 +1592,20 @@ static int domain_seed_owners_from_prefs(int multipledomains, const std::vector<
 
     if(!overflow.empty())
     {
+        std::vector<double> seg_heavy((size_t) n_segments, 0.0);
+        for(int s : overflow)
+        {
+            const double *srow = &seg[(size_t) s * (size_t) n_quantities];
+            double mx = 0.0;
+            for(int q = 0; q < n_quantities; q++)
+            {
+                const double v = srow[q] * inv_lim[(size_t) q];
+                if(v > mx) {mx = v;}
+            }
+            seg_heavy[(size_t) s] = mx;
+        }
         std::sort(overflow.begin(), overflow.end(), [&](int a, int b) {
-            const double wa = seg[(size_t) a * (size_t) n_quantities + 0] * inv_work + seg[(size_t) a * (size_t) n_quantities + 1] * inv_load;
-            const double wb = seg[(size_t) b * (size_t) n_quantities + 0] * inv_work + seg[(size_t) b * (size_t) n_quantities + 1] * inv_load;
-            if(wa != wb) {return wa > wb;}
+            if(seg_heavy[(size_t) a] != seg_heavy[(size_t) b]) {return seg_heavy[(size_t) a] > seg_heavy[(size_t) b];}
             return a < b;
         });
         std::vector<int> open_tasks;
@@ -1608,9 +1617,9 @@ static int domain_seed_owners_from_prefs(int multipledomains, const std::vector<
             const int s = overflow[oi];
             const size_t n_open = open_tasks.size();
             if(n_open == 0) {return 0;}
-            const double sw = seg[(size_t) s * (size_t) n_quantities + 0];
-            const double sl = seg[(size_t) s * (size_t) n_quantities + 1];
-            const double sg = seg[(size_t) s * (size_t) n_quantities + 3];
+            const double *srow = &seg[(size_t) s * (size_t) n_quantities];
+            const double sl = srow[1];
+            const double sg = srow[3];
             const size_t n_probe = (n_open < max_window) ? n_open : max_window;
             const size_t start_idx = (oi * 17ULL) % n_open;
             int best_fit = -1, best_any = -1;
@@ -1620,13 +1629,15 @@ static int domain_seed_owners_from_prefs(int multipledomains, const std::vector<
             {
                 const size_t pos = (start_idx + k) % n_open;
                 const int t = open_tasks[pos];
-                const double w_after = (t_work[(size_t) t] + sw) * inv_work;
-                const double l_after = (t_load[(size_t) t] + sl) * inv_load;
-                const double g_after = (t_gas[(size_t) t]  + sg) * inv_gas;
-                double sc = w_after;
-                if(l_after > sc) {sc = l_after;}
-                if(g_after > sc) {sc = g_after;}
-                const int fits = (t_load[(size_t) t] + sl <= cap_particles && t_gas[(size_t) t] + sg <= cap_gas) ? 1 : 0;
+                const double *hrow = &t_held[(size_t) t * (size_t) n_quantities];
+                double sc = 0.0;
+                for(int q = 0; q < n_quantities; q++)
+                {
+                    if(inv_lim[(size_t) q] <= 0.0) {continue;}
+                    const double r_after = (hrow[q] + srow[q]) * inv_lim[(size_t) q];
+                    if(r_after > sc) {sc = r_after;}
+                }
+                const int fits = (hrow[1] + sl <= cap_particles && hrow[3] + sg <= cap_gas) ? 1 : 0;
                 if(fits && (best_fit < 0 || sc < score_fit || (sc == score_fit && t < best_fit)))
                 {
                     best_fit = t; best_fit_pos = pos; score_fit = sc;
@@ -1640,9 +1651,8 @@ static int domain_seed_owners_from_prefs(int multipledomains, const std::vector<
             const size_t chosen_pos = (best_fit >= 0) ? best_fit_pos : best_any_pos;
             out_owner[(size_t) s] = chosen;
             per_task[(size_t) chosen]++;
-            t_work[(size_t) chosen] += sw;
-            t_load[(size_t) chosen] += sl;
-            t_gas[(size_t) chosen]  += sg;
+            double *hrow = &t_held[(size_t) chosen * (size_t) n_quantities];
+            for(int q = 0; q < n_quantities; q++) {hrow[q] += srow[q];}
             if(per_task[(size_t) chosen] >= multipledomains)
             {
                 open_tasks[chosen_pos] = open_tasks.back();
@@ -2243,7 +2253,7 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                     pref_owner[(size_t) s] = best_r;
                     pref_bytes[(size_t) s] = best_b;
                 }
-                if(domain_seed_owners_from_prefs(multipledomains, seg_tbl, n_quantities, pref_owner, pref_bytes, init_fresh_owner)
+                if(domain_seed_owners_from_prefs(multipledomains, seg_tbl, n_quantities, bound, roundoff, pref_owner, pref_bytes, init_fresh_owner)
                    && domain_targeted_keep_owners_solve(multipledomains, seg_tbl, n_quantities, bound, roundoff,
                                                         init_fresh_owner, pref_owner, pref_bytes, cand2_owner)
                    && domain_candidate_fits_memory(multipledomains, seg_tbl, n_quantities, cand2_owner))
@@ -2362,7 +2372,7 @@ static int domain_full_keep_owners(int multipledomains, const int *fresh_start, 
         {
             domain_keep_owners_baseline_bounds(n_quantities, base_quantities, has_subcycle, bound, roundoff);
             domain_keep_owners_fill_seg_table(n_segments, fresh_start, fresh_end, n_quantities, base_quantities, has_subcycle, seg_fresh);
-            if(domain_seed_owners_from_prefs(multipledomains, seg_fresh, n_quantities, pref_owner, pref_bytes, init_owner)
+            if(domain_seed_owners_from_prefs(multipledomains, seg_fresh, n_quantities, bound, roundoff, pref_owner, pref_bytes, init_owner)
                && domain_targeted_keep_owners_solve(multipledomains, seg_fresh, n_quantities, bound, roundoff,
                                                     init_owner, pref_owner, pref_bytes, cand_owner)
                && domain_candidate_fits_memory(multipledomains, seg_fresh, n_quantities, cand_owner))

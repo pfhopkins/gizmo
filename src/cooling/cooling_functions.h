@@ -101,7 +101,8 @@ KOKKOS_INLINE_FUNCTION
 double find_abundances_and_rates_impl(double logT, double rho, int target, double shieldfac, int return_cooling_mode,
                                  double *ne_guess, double *nH0_guess, double *nHp_guess, double *nHe0_guess, double *nHep_guess, double *nHepp_guess,
                                  double *mu_guess, double *LambdaExc_return, double *LambdaIon_return, double *LambdaRec_return, double *LambdaFF_return,
-                                 struct particle_data *pp, struct gas_cell_data *cell, const struct PhysicsTablesView *tables)
+                                 struct particle_data *pp, struct gas_cell_data *cell, const struct PhysicsTablesView *tables,
+                                 const double *rt_ion_sums_opt = nullptr)
 {
     int j, jp, niter;
     double Tlow, Thi, flow, fhi, t, gJH0ne, gJHe0ne, gJHepne, logT_input, rho_input, ne_input, neold, nenew;
@@ -189,7 +190,13 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
     const double uvb_Hep_num = (tables->cooling->J_UV != 0) ? (tables->cooling->gJHep * local_gammamultiplier * shieldfac) : 0.0;
 #if defined(RT_CHEM_PHOTOION)
     double rt_H0_sum = 0.0, rt_He0_sum = 0.0, rt_Hep_sum = 0.0;
-    if(target >= 0)
+    if(rt_ion_sums_opt)
+    {
+        rt_H0_sum  = rt_ion_sums_opt[0];
+        rt_He0_sum = rt_ion_sums_opt[1];
+        rt_Hep_sum = rt_ion_sums_opt[2];
+    }
+    else if(target >= 0)
     {
         for(int k = 0; k < N_RT_FREQ_BINS; k++)
         {
@@ -202,6 +209,8 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
             }
         }
     }
+#else
+    (void)rt_ion_sums_opt;
 #endif
 #ifdef COOL_LOW_TEMPERATURES
 #ifdef SIMPLE_STEADYSTATE_CHEMISTRY
@@ -318,9 +327,6 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
 
     if(niter >= MAXITER) {printf("failed to converge in find_abundances_and_rates(): logT_input=%g  rho_input=%g  ne_input=%g target=%d ID=%ld shieldfac=%g cooling_return=%d", logT_input, rho_input, ne_input, target, (long)(long long)target, shieldfac, return_cooling_mode); endrun(13);}
 
-    bH0 = flow * tables->cooling->BetaH0[j] + fhi * tables->cooling->BetaH0[jp];
-    bHep = flow * tables->cooling->BetaHep[j] + fhi * tables->cooling->BetaHep[jp];
-    bff = flow * tables->cooling->Betaff[j] + fhi * tables->cooling->Betaff[jp];
     *nH0_guess=nH0; *nHe0_guess=nHe0; *nHp_guess=nHp; *nHep_guess=nHep; *nHepp_guess=nHepp; *ne_guess=n_elec;
     const double gJH0_rad = sqrt(shieldfac) * (tables->cooling->gJH0 / 2.29e-10);
     *mu_guess=Get_Gas_Mean_Molecular_Weight_mu(T_lin, rho, nH0_guess, ne_guess, gJH0_rad, target, pp, cell);
@@ -333,6 +339,9 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
 
     if(return_cooling_mode==1)
     {
+        bH0 = flow * tables->cooling->BetaH0[j] + fhi * tables->cooling->BetaH0[jp];
+        bHep = flow * tables->cooling->BetaHep[j] + fhi * tables->cooling->BetaHep[jp];
+        bff = flow * tables->cooling->Betaff[j] + fhi * tables->cooling->Betaff[jp];
         double LambdaExcH0 = bH0 * n_elec * nH0;
         double LambdaExcHep = bHep * n_elec * nHep;
         double LambdaExc = LambdaExcH0 + LambdaExcHep;
