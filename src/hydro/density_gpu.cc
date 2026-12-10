@@ -295,6 +295,9 @@ static int g_substep_host_dyn_pinned = 0;
 static int g_substep_host_dyn_inflight = 0;
 static int g_substep_defer_out_dl    = 0;
 static std::string g_substep_cells_release_lbl;
+static const std::string g_substep_cached_kernel_lbl("hydro_substep_cached_compact_kernel");
+static const std::string g_substep_cached_fence_lbl("hydro_substep_cached_compact_fence");
+static const std::string g_substep_out_dl_lbl("hydro_substep_out_dl");
 #ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
 static std::string g_substep_flush_gh_err_lbl;
 static std::string g_substep_flush_gh_reuse_lbl;
@@ -3250,37 +3253,60 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 }
                 kout_c[aa] = tout;
             };
+            auto recover_cached_substep = [&](const char *reason) {
+                try {
+                    Kokkos::fence(g_substep_release_recover_lbl);
+                } catch(...) {
+                    gizmo_fatal_hard_exit_reviewed(90009003,
+                        "hydro_evaluate_gpu: cached substep recovery fence failed",
+                        __FILE__, __LINE__, __FUNCTION__);
+                }
+                g_substep_host_dyn_inflight = 0;
+                gizmo_request_controlled_stop(7716, reason, __FILE__, __LINE__, __FUNCTION__);
+            };
             if(defer_dl) {
                 /* Enqueue asynchronously on default in-order stream; the HBM kick kernel
                  * runs next on the same stream and owns the fence + device error check. */
+                try {
 #ifdef __HIPCC__
-                Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 2>> cached_pol(0, num_active);
-                Kokkos::parallel_for("hydro_substep_cached_compact_kernel", cached_pol, cached_body);
+                    Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 2>> cached_pol(0, num_active);
+                    Kokkos::parallel_for(g_substep_cached_kernel_lbl, cached_pol, cached_body);
 #else
-                Kokkos::parallel_for("hydro_substep_cached_compact_kernel", num_active, cached_body);
+                    Kokkos::parallel_for(g_substep_cached_kernel_lbl, num_active, cached_body);
 #endif
+                } catch(...) {
+                    recover_cached_substep("hydro_evaluate_gpu: deferred cached substep kernel launch failed");
+                }
                 return;
             }
+            try {
 #ifdef __HIPCC__
-            {
                 Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 2>> cached_pol(0, num_active);
-                Kokkos::parallel_for("hydro_substep_cached_compact_kernel", cached_pol, cached_body);
-                Kokkos::fence();
-                gizmo_gpu_check_last_error("hydro_substep_cached_compact_kernel", num_active);
-            }
+                Kokkos::parallel_for(g_substep_cached_kernel_lbl, cached_pol, cached_body);
 #else
-            gizmo_gpu_kernel_launch("hydro_substep_cached_compact_kernel", num_active, cached_body);
+                Kokkos::parallel_for(g_substep_cached_kernel_lbl, num_active, cached_body);
 #endif
+                Kokkos::fence(g_substep_cached_fence_lbl);
+            } catch(...) {
+                recover_cached_substep("hydro_evaluate_gpu: cached substep kernel launch/fence failed");
+                return;
+            }
             g_substep_host_dyn_inflight = 0;
-            if(g_substep_host_out_pinned) {
-                Kokkos::View<struct transport_substep_out *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v(g_substep_host_out, (size_t)num_active);
-                Kokkos::View<const struct transport_substep_out *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v(g_substep_dev_out, (size_t)num_active);
-                Kokkos::DefaultExecutionSpace exec;
-                Kokkos::deep_copy(exec, h_v, d_v);
-                exec.fence("hydro_substep_out_dl");
-            } else {
-                gizmo_gpu_copy_to_host(g_substep_host_out, g_substep_dev_out,
-                                       (size_t)num_active * sizeof(struct transport_substep_out));
+            if(gizmo_gpu_check_last_error("hydro_substep_cached_compact_kernel", num_active) != 0) {return;}
+            try {
+                if(g_substep_host_out_pinned) {
+                    Kokkos::View<struct transport_substep_out *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v(g_substep_host_out, (size_t)num_active);
+                    Kokkos::View<const struct transport_substep_out *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v(g_substep_dev_out, (size_t)num_active);
+                    Kokkos::DefaultExecutionSpace exec;
+                    Kokkos::deep_copy(exec, h_v, d_v);
+                    exec.fence(g_substep_out_dl_lbl);
+                } else {
+                    gizmo_gpu_copy_to_host(g_substep_host_out, g_substep_dev_out,
+                                           (size_t)num_active * sizeof(struct transport_substep_out));
+                }
+            } catch(...) {
+                recover_cached_substep("hydro_evaluate_gpu: cached substep output readback failed");
+                return;
             }
             if(use_direct_cellp) {
 #ifdef _OPENMP

@@ -616,9 +616,14 @@ static int hier_shm_check_cgroup_headroom(uint64_t req_bytes, uint64_t margin_by
                     return 0;
                 }
             }
-            else if(!is_root)
+            else if(is_root && errno == ENOENT)
             {
-                return 0; /* non-root cgroup v2 memory.max unreadable: cannot verify job limit */
+                /* Verified global cgroup v2 root has no memory.max; physical headroom check governs. */
+                verified_any = 1;
+            }
+            else
+            {
+                return 0; /* cgroup v2 memory.max unreadable: cannot verify job limit */
             }
             if(is_root) {break;}
             char *slash = strrchr(cur_rel, '/');
