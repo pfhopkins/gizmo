@@ -588,6 +588,7 @@ static void pm_nonperiodic_build_and_link_cells(int grnr, int skip_type0, double
  *  total element counts exceed INT_MAX or non-throwing host allocation fails on any rank. */
 struct pm_nonperiodic_p2p_plan {
   int active;
+  int oom;
   int total_recv;
   int *recv_displs;
   large_array_offset *import_slab_off;
@@ -608,6 +609,7 @@ static void pm_nonperiodic_p2p_plan_free(struct pm_nonperiodic_p2p_plan *pl)
   pl->recv_displs = NULL;
   pl->reqs_cap = 0;
   pl->total_recv = 0;
+  pl->oom = 0;
   pl->active = 0;
 }
 
@@ -618,6 +620,7 @@ static void pm_nonperiodic_p2p_plan_init(struct pm_nonperiodic_p2p_plan *pl,
                                          const int *localfield_recv)
 {
   pl->active = 0;
+  pl->oom = 0;
   pl->total_recv = 0;
   pl->recv_displs = NULL;
   pl->import_slab_off = NULL;
@@ -676,6 +679,27 @@ static void pm_nonperiodic_p2p_plan_init(struct pm_nonperiodic_p2p_plan *pl,
   if(!all_ok)
     {
       pm_nonperiodic_p2p_plan_free(pl);
+      /* Collective arena preflight for the pairwise hypercube fallback's two mymalloc buffers. */
+      size_t max_peer_recv = 0;
+      for(int t = 0; t < NTask; t++)
+        {
+          if(t != ThisTask && localfield_recv[t] > 0 && (size_t) localfield_recv[t] > max_peer_recv)
+            {max_peer_recv = (size_t) localfield_recv[t];}
+        }
+      const size_t val_elem = (sizeof(d_fftw_real) > sizeof(fftw_real)) ? sizeof(d_fftw_real) : sizeof(fftw_real);
+      const size_t fallback_need = gizmo_mymalloc_rounded_size(max_peer_recv * val_elem)
+                                 + gizmo_mymalloc_rounded_size(max_peer_recv * sizeof(large_array_offset));
+      if(!gizmo_alloc_fits_all_ranks(fallback_need, 2))
+        {
+          char pm_oom[384];
+          snprintf(pm_oom, sizeof(pm_oom),
+                   "pm_nonperiodic_p2p_plan_init: pairwise fallback arena preflight failed (OOM): "
+                   "max_peer_recv=%zu, rounded=%g MB, blocks=2",
+                   max_peer_recv, (double) fallback_need / (1024.0 * 1024.0));
+          gizmo_request_controlled_stop(90000093, pm_oom, __FILE__, __LINE__, __FUNCTION__);
+          gizmo_exit_bad_stop_if_requested("pm_nonperiodic:fallback_arena");
+          pl->oom = 1;
+        }
       return;
     }
 
@@ -1923,6 +1947,18 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
       MPI_Alltoall(localfield_count, 1, MPI_INT, localfield_recv, 1, MPI_INT, MPI_COMM_WORLD);
       struct pm_nonperiodic_p2p_plan p2p_plan;
       pm_nonperiodic_p2p_plan_init(&p2p_plan, localfield_globalindex, localfield_count, localfield_offset, localfield_recv);
+      if(p2p_plan.oom)
+        {
+          pm_nonperiodic_p2p_plan_free(&p2p_plan);
+          myfree(localfield_recv);
+          myfree(localfield_offset);
+          myfree(localfield_count);
+          myfree(localfield_first);
+          myfree(localfield_d_data);
+          myfree(localfield_globalindex);
+          pm_init_nonperiodic_free();
+          return 1;
+        }
 
       /* exchange density contributions and scatter in exact ThisTask ^ level XOR order */
       pm_nonperiodic_scatter_density(&p2p_plan, d_rhogrid, localfield_d_data,
@@ -2553,6 +2589,18 @@ int pmpotential_nonperiodic(int grnr)
   MPI_Alltoall(localfield_count, 1, MPI_INT, localfield_recv, 1, MPI_INT, MPI_COMM_WORLD);
   struct pm_nonperiodic_p2p_plan p2p_plan;
   pm_nonperiodic_p2p_plan_init(&p2p_plan, localfield_globalindex, localfield_count, localfield_offset, localfield_recv);
+  if(p2p_plan.oom)
+    {
+      pm_nonperiodic_p2p_plan_free(&p2p_plan);
+      myfree(localfield_recv);
+      myfree(localfield_offset);
+      myfree(localfield_count);
+      myfree(localfield_first);
+      myfree(localfield_d_data);
+      myfree(localfield_globalindex);
+      pm_init_nonperiodic_free();
+      return 1;
+    }
   pm_nonperiodic_scatter_density(&p2p_plan, d_rhogrid, localfield_d_data,
                                  localfield_globalindex, localfield_count, localfield_offset, localfield_recv);
 
@@ -2786,6 +2834,18 @@ int pmtidaltensor_nonperiodic_diff(int grnr)
       MPI_Alltoall(localfield_count, 1, MPI_INT, localfield_recv, 1, MPI_INT, MPI_COMM_WORLD);
       struct pm_nonperiodic_p2p_plan p2p_plan;
       pm_nonperiodic_p2p_plan_init(&p2p_plan, localfield_globalindex, localfield_count, localfield_offset, localfield_recv);
+      if(p2p_plan.oom)
+        {
+          pm_nonperiodic_p2p_plan_free(&p2p_plan);
+          myfree(localfield_recv);
+          myfree(localfield_offset);
+          myfree(localfield_count);
+          myfree(localfield_first);
+          myfree(localfield_d_data);
+          myfree(localfield_globalindex);
+          pm_init_nonperiodic_free();
+          return 1;
+        }
 
       if(reuse_potential)
 	{

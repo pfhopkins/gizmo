@@ -163,8 +163,6 @@ static int g_substep_dirty_prefix_max = 0;
 static int g_substep_prepacked_act_rows = 0;
 static int g_substep_ghost_sync_all   = 0;
 static std::vector<int> g_substep_ghost_idx_buf;
-static std::vector<int> g_substep_touch_stamp;
-static int g_substep_touch_gen        = 0;
 static std::vector<int> g_substep_touched_slots;
 static std::vector<int> g_substep_touched_ghosts;
 static int g_substep_touch_active     = 0;
@@ -336,8 +334,6 @@ static void hydro_substep_host_buffers_free(void)
     g_substep_host_dyn_pinned = 0;
     g_substep_host_dyn_cap = 0;
     std::vector<int>().swap(g_substep_ghost_idx_buf);
-    std::vector<int>().swap(g_substep_touch_stamp);
-    g_substep_touch_gen = 0;
     std::vector<int>().swap(g_substep_touched_slots);
     std::vector<int>().swap(g_substep_touched_ghosts);
     g_substep_touch_active = 0;
@@ -397,8 +393,7 @@ static void hydro_substep_cells_release(bool already_fenced = false)
     }
     const size_t cur_dyn_b = (size_t)g_substep_host_dyn_cap * sizeof(struct transport_substep_cell_dyn);
     const size_t cur_out_b = (size_t)g_substep_host_out_cap * sizeof(struct transport_substep_out);
-    const size_t touch_b = (g_substep_touch_stamp.capacity() + g_substep_touched_slots.capacity()
-                            + g_substep_touched_ghosts.capacity()) * sizeof(int);
+    const size_t touch_b = (g_substep_touched_slots.capacity() + g_substep_touched_ghosts.capacity()) * sizeof(int);
     if(full_b + geom_b + cur_dyn_b + cur_out_b + touch_b > GIZMO_SUBSTEP_HOST_RETAIN_CAP_BYTES) {
         if(g_substep_host_full) {
             free(g_substep_host_full); g_substep_host_full = nullptr; g_substep_host_full_cap = 0;
@@ -408,8 +403,6 @@ static void hydro_substep_cells_release(bool already_fenced = false)
             free(g_substep_host_geom); g_substep_host_geom = nullptr; g_substep_host_geom_cap = 0;
         }
 #endif
-        std::vector<int>().swap(g_substep_touch_stamp);
-        g_substep_touch_gen = 0;
         std::vector<int>().swap(g_substep_touched_slots);
         std::vector<int>().swap(g_substep_touched_ghosts);
         if(cur_dyn_b + cur_out_b > GIZMO_SUBSTEP_HOST_RETAIN_CAP_BYTES) {
@@ -750,26 +743,36 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
     int used_sparse = 0;
 
     /* Sparse touched-slot fast path for medium steps (n_rows_all < n_gas_tot / 4):
-     * Deduplicate unique slots in {active[0..n_rows_all)} U {neighbors[0..csr_pairs)} directly
-     * in O(n_pairs_all) using a monotonic generation stamp (zero full-pool memset or scan),
-     * collecting both touched_slots and touched_ghosts (reused by later ghost delta syncs). */
+     * Deduplicate unique slots in {active[0..n_rows_all)} U {neighbors[0..csr_pairs)} in
+     * strictly O(n_rows_all + n_pairs_all) time and memory using a bounded lock-free open-addressing
+     * hash set (<= 16 MiB, zero n_slots allocation or scan), collecting both touched_slots and
+     * touched_ghosts (reused by later ghost delta syncs). */
     if(n_rows_all > 0 && n_rows_all < n_gas_tot / 4
        && active_host != nullptr && offsets_host != nullptr && neighbors_host != nullptr
        && n_slots > 0) {
+        const int64_t n_pairs_all = offsets_host[n_rows_all];
+        const uint64_t n_raw = (uint64_t)n_rows_all + (uint64_t)((n_pairs_all > 0) ? n_pairs_all : 0);
+        const uint64_t max_u_lim = (uint64_t)(n_gas_tot / 2);
+        const uint64_t target_u = (n_raw < max_u_lim) ? n_raw : max_u_lim;
+        static constexpr uint32_t MAX_TOUCH_HT_SLOTS = (1u << 22); /* 4M ints = 16 MiB cap */
+        uint32_t hash_cap = 64u;
+        while(hash_cap < MAX_TOUCH_HT_SLOTS && (uint64_t)hash_cap < target_u * 2ULL) {
+            hash_cap <<= 1;
+        }
+        const uint32_t hash_mask = hash_cap - 1u;
+        const uint32_t probe_lim = (hash_cap < 256u) ? hash_cap : 256u;
+        std::vector<int> touch_ht;
         bool stamp_ok = true;
         try {
-            if((int)g_substep_touch_stamp.size() < n_slots) {
-                g_substep_touch_stamp.assign((size_t)n_slots, 0);
-                g_substep_touch_gen = 0;
-            }
-            if(g_substep_touch_gen >= INT_MAX - 1) {
-                std::fill(g_substep_touch_stamp.begin(), g_substep_touch_stamp.end(), 0);
-                g_substep_touch_gen = 0;
-            }
+            touch_ht.resize((size_t)hash_cap);
         } catch(const std::bad_alloc &) {stamp_ok = false;}
         if(stamp_ok) {
-            const int gen = ++g_substep_touch_gen;
-            int *stamp = g_substep_touch_stamp.data();
+            int *ht = touch_ht.data();
+            const int init_thr = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)hash_cap);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(init_thr)
+#endif
+            for(uint32_t h = 0; h < hash_cap; h++) {ht[h] = -1;}
             const int stamp_thr = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows_all);
             int nthreads = 1;
 #ifdef _OPENMP
@@ -800,13 +803,24 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
                     auto claim_slot = [&](int s) {
                         if(s < 0 || s >= n_slots) {return;}
                         if(s >= n_gas && (s < num_local || s >= ghost_hi)) {return;}
-                        const int cur = (nt > 1) ? Kokkos::atomic_load(&stamp[s]) : stamp[s];
-                        if(cur == gen) {return;}
-                        const int prev = (nt > 1) ? Kokkos::atomic_exchange(&stamp[s], gen) : (stamp[s] = gen, gen - 1);
-                        if(prev != gen) {
-                            my_slots.push_back(s);
-                            if(s >= num_local && s < ghost_hi) {my_ghosts.push_back(s);}
+                        uint32_t idx = ((uint32_t)s * 2654435761u) & hash_mask;
+                        for(uint32_t probe = 0; probe < probe_lim; probe++) {
+                            const int cur = (nt > 1) ? Kokkos::atomic_load(&ht[idx]) : ht[idx];
+                            if(cur == s) {return;}
+                            if(cur == -1) {
+                                const int prev = (nt > 1)
+                                    ? Kokkos::atomic_compare_exchange(&ht[idx], -1, s)
+                                    : (ht[idx] = s, -1);
+                                if(prev == -1) {
+                                    my_slots.push_back(s);
+                                    if(s >= num_local && s < ghost_hi) {my_ghosts.push_back(s);}
+                                    return;
+                                }
+                                if(prev == s) {return;}
+                            }
+                            idx = (idx + 1u) & hash_mask;
                         }
+                        any_oom = 1; /* high load / table cap reached -> fall back to dense pack */
                     };
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, 64)
