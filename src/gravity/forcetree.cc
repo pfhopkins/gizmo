@@ -965,10 +965,14 @@ static struct {
     double domain_len;
     double domain_center[3];
     int numnodes;
+    int last_di_valid;
+    uint64_t last_di_epoch;
+    int last_di_ntopleaves;
+    int last_di_base;
     std::vector<CachedTopTreeNode> nodes;
     std::vector<int> topnode_rel;
     std::vector<int> domain_idx_rel;
-} g_toptree_skel_cache = {0, 0, 0, 0, 0.0, {0.0, 0.0, 0.0}, 0, {}, {}, {}};
+} g_toptree_skel_cache = {0, 0, 0, 0, 0.0, {0.0, 0.0, 0.0}, 0, 0, 0, 0, 0, {}, {}, {}};
 
 static void force_toptree_skel_cache_release(void)
 {
@@ -977,6 +981,10 @@ static void force_toptree_skel_cache_release(void)
     g_toptree_skel_cache.n_topnodes = 0;
     g_toptree_skel_cache.n_topleaves = 0;
     g_toptree_skel_cache.numnodes = 0;
+    g_toptree_skel_cache.last_di_valid = 0;
+    g_toptree_skel_cache.last_di_epoch = 0;
+    g_toptree_skel_cache.last_di_ntopleaves = 0;
+    g_toptree_skel_cache.last_di_base = 0;
     std::vector<CachedTopTreeNode>().swap(g_toptree_skel_cache.nodes);
     std::vector<int>().swap(g_toptree_skel_cache.topnode_rel);
     std::vector<int>().swap(g_toptree_skel_cache.domain_idx_rel);
@@ -1037,7 +1045,17 @@ int force_treebuild_single(int npart, struct unbind_data *mp)
         numnodes = n_skel;
         nfree = base + n_skel;
         nfreep = &Nodes[nfree];
-        gpu_peano_walk_mark_domain_idx_dirty();
+        if(!(g_toptree_skel_cache.last_di_valid
+             && g_toptree_skel_cache.last_di_epoch == tn_epoch
+             && g_toptree_skel_cache.last_di_ntopleaves == NTopleaves
+             && g_toptree_skel_cache.last_di_base == base))
+        {
+            gpu_peano_walk_mark_domain_idx_dirty();
+            g_toptree_skel_cache.last_di_valid = 1;
+            g_toptree_skel_cache.last_di_epoch = tn_epoch;
+            g_toptree_skel_cache.last_di_ntopleaves = NTopleaves;
+            g_toptree_skel_cache.last_di_base = base;
+        }
     }
     else
     {
@@ -1116,6 +1134,10 @@ int force_treebuild_single(int npart, struct unbind_data *mp)
                 g_toptree_skel_cache.domain_center[1] = DomainCenter[1];
                 g_toptree_skel_cache.domain_center[2] = DomainCenter[2];
                 g_toptree_skel_cache.numnodes = numnodes;
+                g_toptree_skel_cache.last_di_valid = 1;
+                g_toptree_skel_cache.last_di_epoch = tn_epoch;
+                g_toptree_skel_cache.last_di_ntopleaves = NTopleaves;
+                g_toptree_skel_cache.last_di_base = base;
                 g_toptree_skel_cache.valid = 1;
             }
             catch(const std::bad_alloc &)

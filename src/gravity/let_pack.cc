@@ -3178,8 +3178,9 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
     if(round_budget > (long long) INT_MAX * (long long) unit_sz) round_budget = (long long) INT_MAX * (long long) unit_sz;
     if(round_budget < 1) round_budget = 1;
 
-    /* Bytes this rank trades at one step, both directions, nodes and headers. */
-    auto step_bytes = [&](int step) -> long long {
+    /* Bytes this rank allocates for one step: full 4-buffer fallback vs 2-buffer direct P2P
+     * (direct P2P sends directly from per-rank buffers without flat_send or flat_hdr_send). */
+    auto step_bytes_fb = [&](int step) -> long long {
         int peer = ThisTask ^ step;
         if(peer >= NTask || peer == ThisTask) return 0;
         return (long long) send_units_int[peer] * (long long) unit_sz
@@ -3187,6 +3188,44 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
              + (long long) send_hdr_counts[peer] * (long long) hdr_sz
              + (long long) recv_hdr_counts[peer] * (long long) hdr_sz;
     };
+    auto step_bytes_p2p = [&](int step) -> long long {
+        int peer = ThisTask ^ step;
+        if(peer >= NTask || peer == ThisTask) return 0;
+        return (long long) recv_units_int[peer] * (long long) unit_sz
+             + (long long) recv_hdr_counts[peer] * (long long) hdr_sz;
+    };
+
+    /* Pre-check direct-P2P metadata eligibility once across all peers so round sizing uses
+     * the true 2-buffer P2P footprint instead of spuriously splitting into 2 rounds on the
+     * 4-buffer fallback estimate (with automatic unposted-round fallback retry if a round
+     * ever drops out of P2P due to MPI_Request reserve failure). */
+    int p2p_meta_ok_local = 1;
+    for(int s = 1; s < n_steps && p2p_meta_ok_local; s++)
+    {
+        const int peer = ThisTask ^ s;
+        if(peer >= NTask || peer == ThisTask) continue;
+        if(recv_units_int[peer] > 0)
+        {
+            const uint64_t rstream = (uint64_t) recv_units_int[peer] * (uint64_t) unit_sz;
+            const uint64_t rk = (recv_counts_int[peer] > 0) ? (uint64_t) recv_counts_int[peer] : 0ULL;
+            if(rk == 0 || rk > rstream) {p2p_meta_ok_local = 0; break;}
+        }
+        if(send_units_int[peer] > 0)
+        {
+            const uint64_t sstream = (uint64_t) send_units_int[peer] * (uint64_t) unit_sz;
+            const uint64_t sk = (send_count_per_rank[peer] > 0) ? (uint64_t) send_count_per_rank[peer] : 0ULL;
+            if(sk == 0 || sk > sstream || !send_buf_per_rank[peer]) {p2p_meta_ok_local = 0; break;}
+            if(send_kinds_per_rank && send_kinds_per_rank[peer])
+            {
+                if(!send_payload_bytes_per_rank || send_payload_bytes_per_rank[peer] != (size_t)(sstream - sk))
+                    {p2p_meta_ok_local = 0; break;}
+            }
+        }
+        if(send_hdr_counts[peer] > 0 && !send_hdr_per_rank[peer]) {p2p_meta_ok_local = 0; break;}
+    }
+    int p2p_meta_ok_all = 0;
+    MPI_Allreduce(&p2p_meta_ok_local, &p2p_meta_ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    int force_fb_sizing = p2p_meta_ok_all ? 0 : 1;
 
     /* The heaviest single pair, over the WHOLE walk rather than however far the rounds got.  It is
      * the floor on how short a round can be made, so it is what says whether pairing can still keep
@@ -3195,7 +3234,7 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
     long long largest_pair_bytes = 0;
     for(int s = 1; s < n_steps; s++)
     {
-        long long b = step_bytes(s);
+        long long b = p2p_meta_ok_all ? step_bytes_p2p(s) : step_bytes_fb(s);
         if(b > largest_pair_bytes) largest_pair_bytes = b;
     }
 
@@ -3225,16 +3264,27 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
 
     while(step < n_steps)
     {
-        /* How many further steps THIS rank could take within its budget.  At least one, always:
-         * a step that does not fit on its own is reported by the check below rather than skipped,
-         * and the walk has to keep moving or it would never finish. */
+        /* How many further steps THIS rank could take within its budget and int offset limits.
+         * At least one, always: a step that does not fit on its own is reported by the check
+         * below rather than skipped, and the walk has to keep moving or it would never finish. */
+        const int p2p_sizing = (!force_fb_sizing) ? 1 : 0;
         int steps_here = 0;
-        long long acc = 0;
+        long long acc = 0, acc_su = 0, acc_ru = 0, acc_sh = 0, acc_rh = 0;
         for(int s = step; s < n_steps; s++)
         {
-            long long add = step_bytes(s);
-            if(steps_here > 0 && acc + add > round_budget) break;
+            const int peer = ThisTask ^ s;
+            const long long add = p2p_sizing ? step_bytes_p2p(s) : step_bytes_fb(s);
+            const long long su = (peer < NTask && peer != ThisTask) ? (long long) send_units_int[peer] : 0;
+            const long long ru = (peer < NTask && peer != ThisTask) ? (long long) recv_units_int[peer] : 0;
+            const long long sh = (peer < NTask && peer != ThisTask) ? (long long) send_hdr_counts[peer] : 0;
+            const long long rh = (peer < NTask && peer != ThisTask) ? (long long) recv_hdr_counts[peer] : 0;
+            if(steps_here > 0
+               && (acc + add > round_budget
+                   || acc_su + su > (long long) INT_MAX || acc_ru + ru > (long long) INT_MAX
+                   || acc_sh + sh > (long long) INT_MAX || acc_rh + rh > (long long) INT_MAX))
+                break;
             acc += add;
+            acc_su += su; acc_ru += ru; acc_sh += sh; acc_rh += rh;
             steps_here++;
         }
         if(steps_here < 1) steps_here = 1;
@@ -3267,7 +3317,6 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
             round_recv_records[peer]    = recv_counts_int[peer];
             round_recv_hdr_counts[peer] = recv_hdr_counts[peer];
         }
-        step = round_s1;
 
         int s_off = 0, r_off = 0, hs_off = 0, hr_off = 0;
         for(int r = 0; r < NTask; r++)
@@ -3282,15 +3331,14 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
             hr_off += round_recv_hdr_counts[r];
         }
 
-        /* Prefer zero-flat_send direct P2P exchange (two tags: TAG_LET_KINDS + TAG_LET_PAY) directly
-         * from per-rank send buffers into flat_recv, preserving the exact [kinds][payload][zero_pad]
-         * receiver stream layout while avoiding flat_send allocation and O(total_send) memcpy.
-         * Pre-count and collectively admit request storage; any rank that cannot reserve requests
-         * (or holds non-standard stream metadata) falls back collectively to flat_send + MPI_Alltoallv. */
+        /* Prefer zero-flat_send / zero-flat_hdr_send direct P2P exchange (three tags:
+         * TAG_LET_KINDS + TAG_LET_PAY + TAG_LET_HDR) directly from per-rank send buffers into
+         * flat_recv and flat_hdr_recv in a single MPI_Waitall, avoiding both flat_send buffers,
+         * O(total_send) memcpy, and a separate blocking header Alltoallv. */
         auto chunk_reqs = [](uint64_t nbytes) -> uint64_t {
             return (nbytes == 0) ? 0ULL : ((nbytes + GIZMO_ALLTOALLV_P2P_CHUNK_BYTES - 1ULL) / GIZMO_ALLTOALLV_P2P_CHUNK_BYTES);
         };
-        int p2p_ok_local = 1;
+        int p2p_ok_local = p2p_meta_ok_all ? 1 : 0;
         uint64_t req_count = 0;
         for(int s = round_s0; s < round_s1 && p2p_ok_local; s++)
         {
@@ -3302,6 +3350,13 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
                 const uint64_t rk = (round_recv_records[peer] > 0) ? (uint64_t) round_recv_records[peer] : 0ULL;
                 if(rk == 0 || rk > rstream) {p2p_ok_local = 0; break;}
                 const uint64_t add = chunk_reqs(rk) + chunk_reqs(rstream - rk);
+                if(req_count > (uint64_t) INT_MAX - add) {p2p_ok_local = 0; break;}
+                req_count += add;
+            }
+            if(round_recv_hdr_counts[peer] > 0)
+            {
+                const uint64_t rhb = (uint64_t) round_recv_hdr_counts[peer] * (uint64_t) hdr_sz;
+                const uint64_t add = chunk_reqs(rhb);
                 if(req_count > (uint64_t) INT_MAX - add) {p2p_ok_local = 0; break;}
                 req_count += add;
             }
@@ -3319,6 +3374,14 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
                 if(req_count > (uint64_t) INT_MAX - add) {p2p_ok_local = 0; break;}
                 req_count += add;
             }
+            if(round_send_hdr_counts[peer] > 0)
+            {
+                if(!send_hdr_per_rank[peer]) {p2p_ok_local = 0; break;}
+                const uint64_t shb = (uint64_t) round_send_hdr_counts[peer] * (uint64_t) hdr_sz;
+                const uint64_t add = chunk_reqs(shb);
+                if(req_count > (uint64_t) INT_MAX - add) {p2p_ok_local = 0; break;}
+                req_count += add;
+            }
         }
         std::vector<MPI_Request> p2p_reqs;
         if(p2p_ok_local && req_count > 0)
@@ -3327,13 +3390,13 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
             catch(const std::bad_alloc &) {p2p_ok_local = 0;}
         }
         /* Fuse P2P admission and arena-fit checks into a single MPI_MAX collective per round:
-         * direct P2P omits flat_send (3 blocks), while the fallback takes all 4 blocks. */
+         * direct P2P omits flat_send + flat_hdr_send (2 blocks), while fallback takes all 4 blocks. */
         const long long base_round_bytes = (long long) gizmo_mymalloc_rounded_size((size_t) r_off  * unit_sz + 1)
-                                         + (long long) gizmo_mymalloc_rounded_size((size_t) hs_off * hdr_sz + 1)
                                          + (long long) gizmo_mymalloc_rounded_size((size_t) hr_off * hdr_sz + 1);
         const long long fb_round_bytes   = base_round_bytes
-                                         + (long long) gizmo_mymalloc_rounded_size((size_t) s_off * unit_sz + 1);
-        const int short_p2p_local = gizmo_alloc_fits_this_rank((size_t) base_round_bytes, 3) ? 0 : 1;
+                                         + (long long) gizmo_mymalloc_rounded_size((size_t) s_off  * unit_sz + 1)
+                                         + (long long) gizmo_mymalloc_rounded_size((size_t) hs_off * hdr_sz + 1);
+        const int short_p2p_local = gizmo_alloc_fits_this_rank((size_t) base_round_bytes, 2) ? 0 : 1;
         const int short_fb_local  = gizmo_alloc_fits_this_rank((size_t) fb_round_bytes,   4) ? 0 : 1;
         int rd_chk_local[3] = { p2p_ok_local ? 0 : 1, short_p2p_local, short_fb_local };
         int rd_chk_all[3]   = { 0, 0, 0 };
@@ -3341,7 +3404,17 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
         const int p2p_ok_all = (rd_chk_all[0] == 0) ? 1 : 0;
         if(!p2p_ok_all) {std::vector<MPI_Request>().swap(p2p_reqs);}
 
-        const int n_arena_blocks = p2p_ok_all ? 3 : 4;
+        /* If a round sized under 2-buffer P2P had to fall back to 4-buffer Alltoallv and
+         * exceeded arena room on any rank, nothing is posted yet: switch collectively to
+         * 4-buffer sizing and retry the same step window cleanly. */
+        if(!p2p_ok_all && rd_chk_all[2] != 0 && p2p_sizing && steps_this_round > 1)
+        {
+            force_fb_sizing = 1;
+            continue;
+        }
+        step = round_s1;
+
+        const int n_arena_blocks = p2p_ok_all ? 2 : 4;
         const long long round_bytes = p2p_ok_all ? base_round_bytes : fb_round_bytes;
         const long long arena_room  = (long long) FreeBytes;
         rounds_done++;
@@ -3377,21 +3450,10 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
         if(p2p_ok_all)
         {
             unsigned char *flat_recv = (unsigned char *) mymalloc("LET_flat_recv", (size_t) r_off * unit_sz + 1);
-            struct LETSubtreeHeader *flat_hdr_send = (struct LETSubtreeHeader *) mymalloc("LET_flat_hdr_send",
-                (size_t) hs_off * hdr_sz + 1);
             struct LETSubtreeHeader *flat_hdr_recv = (struct LETSubtreeHeader *) mymalloc("LET_flat_hdr_recv",
                 (size_t) hr_off * hdr_sz + 1);
 
-            for(int r = 0; r < NTask; r++)
-            {
-                if(round_send_hdr_counts[r] > 0 && send_hdr_per_rank[r])
-                {
-                    memcpy(flat_hdr_send + send_hdr_offsets[r], send_hdr_per_rank[r],
-                           (size_t) round_send_hdr_counts[r] * hdr_sz);
-                }
-            }
-
-            /* Post all non-blocking receives first, then sends, directly into flat_recv offsets. */
+            /* Post all non-blocking receives first, then sends, directly into flat_recv and flat_hdr_recv. */
             auto post_chunked = [&](int is_send, const void *sptr, void *rptr, uint64_t nbytes, int peer, int tag) {
                 uint64_t off = 0;
                 while(off < nbytes)
@@ -3413,24 +3475,40 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
             for(int s = round_s0; s < round_s1; s++)
             {
                 const int peer = ThisTask ^ s;
-                if(peer >= NTask || peer == ThisTask || round_recv_units[peer] <= 0) continue;
-                unsigned char *dst = flat_recv + (size_t) recv_offsets[peer] * unit_sz;
-                const uint64_t rstream = (uint64_t) round_recv_units[peer] * (uint64_t) unit_sz;
-                const uint64_t rk = (uint64_t) round_recv_records[peer];
-                post_chunked(0, NULL, dst, rk, peer, TAG_LET_KINDS);
-                if(rstream > rk) {post_chunked(0, NULL, dst + rk, rstream - rk, peer, TAG_LET_PAY);}
+                if(peer >= NTask || peer == ThisTask) continue;
+                if(round_recv_units[peer] > 0)
+                {
+                    unsigned char *dst = flat_recv + (size_t) recv_offsets[peer] * unit_sz;
+                    const uint64_t rstream = (uint64_t) round_recv_units[peer] * (uint64_t) unit_sz;
+                    const uint64_t rk = (uint64_t) round_recv_records[peer];
+                    post_chunked(0, NULL, dst, rk, peer, TAG_LET_KINDS);
+                    if(rstream > rk) {post_chunked(0, NULL, dst + rk, rstream - rk, peer, TAG_LET_PAY);}
+                }
+                if(round_recv_hdr_counts[peer] > 0)
+                {
+                    post_chunked(0, NULL, flat_hdr_recv + recv_hdr_offsets[peer],
+                                 (uint64_t) round_recv_hdr_counts[peer] * (uint64_t) hdr_sz, peer, TAG_LET_HDR);
+                }
             }
             for(int s = round_s0; s < round_s1; s++)
             {
                 const int peer = ThisTask ^ s;
-                if(peer >= NTask || peer == ThisTask || round_send_units[peer] <= 0) continue;
-                const uint64_t sstream = (uint64_t) round_send_units[peer] * (uint64_t) unit_sz;
-                const uint64_t sk = (uint64_t) send_count_per_rank[peer];
-                const int split = (send_kinds_per_rank && send_kinds_per_rank[peer]) ? 1 : 0;
-                const unsigned char *kptr = split ? send_kinds_per_rank[peer] : send_buf_per_rank[peer];
-                const unsigned char *pptr = split ? send_buf_per_rank[peer] : (send_buf_per_rank[peer] + sk);
-                post_chunked(1, kptr, NULL, sk, peer, TAG_LET_KINDS);
-                if(sstream > sk) {post_chunked(1, pptr, NULL, sstream - sk, peer, TAG_LET_PAY);}
+                if(peer >= NTask || peer == ThisTask) continue;
+                if(round_send_units[peer] > 0)
+                {
+                    const uint64_t sstream = (uint64_t) round_send_units[peer] * (uint64_t) unit_sz;
+                    const uint64_t sk = (uint64_t) send_count_per_rank[peer];
+                    const int split = (send_kinds_per_rank && send_kinds_per_rank[peer]) ? 1 : 0;
+                    const unsigned char *kptr = split ? send_kinds_per_rank[peer] : send_buf_per_rank[peer];
+                    const unsigned char *pptr = split ? send_buf_per_rank[peer] : (send_buf_per_rank[peer] + sk);
+                    post_chunked(1, kptr, NULL, sk, peer, TAG_LET_KINDS);
+                    if(sstream > sk) {post_chunked(1, pptr, NULL, sstream - sk, peer, TAG_LET_PAY);}
+                }
+                if(round_send_hdr_counts[peer] > 0)
+                {
+                    post_chunked(1, send_hdr_per_rank[peer], NULL,
+                                 (uint64_t) round_send_hdr_counts[peer] * (uint64_t) hdr_sz, peer, TAG_LET_HDR);
+                }
             }
             if(!p2p_reqs.empty())
             {
@@ -3439,16 +3517,11 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
                     gizmo_fatal_fast_exit(rc, "let_exchange_nodes: MPI_Waitall failed");
             }
 
-            gizmo_mpi_alltoallv_typed(flat_hdr_send, round_send_hdr_counts, send_hdr_offsets,
-                                      flat_hdr_recv, round_recv_hdr_counts, recv_hdr_offsets,
-                                      hdr_sz, MPI_COMM_WORLD);
-
             let_exchange_status_t st = let_unpack_and_install(flat_recv, round_recv_records, round_recv_units,
                                     flat_hdr_recv, round_recv_hdr_counts, hr_off, slot_prefix);
             if(st != LET_OK) unpack_status = st;
 
             myfree(flat_hdr_recv);
-            myfree(flat_hdr_send);
             myfree(flat_recv);
         }
         else
@@ -4100,19 +4173,18 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         (struct LETPerRankPayload *) mymalloc("LET_payloads", NTask * sizeof(struct LETPerRankPayload));
     let_exchange_payloads(&my_payload, all_payloads);
 
-    /* Exchange the per-rank CLUSTER cover leaves (bbox + scalars). Counts rode the payload Allgather
-     * (all_payloads[r].n_clusters), so every rank agrees on the global total and enters/skips the cluster
-     * Allgatherv COLLECTIVELY. g_cluster_off[R..R+1) then selects R's clusters when building R's cover.
-     * Mirrors the drift-orphan exchange (variable count per rank). */
+    /* Prepare cluster-cover and drift-orphan receive tables + unbucketable-particle check +
+     * send-metadata arena preflight, and validate all four in ONE collective MPI_Allreduce before
+     * running the cluster/orphan Allgatherv collectives. */
+    int total_clusters = 0, total_orphans = 0;
     {
-        int clus_fail_local = 0, clus_fail_any = 0;
+        int clus_fail_local = 0, orph_fail_local = 0;
         if(g_cluster_off_cap < NTask + 1) {
             int *nof = (int *) realloc(g_cluster_off, (size_t)(NTask + 1) * sizeof(int));
             if(!nof) { printf("let cluster exchange: g_cluster_off realloc failed (NTask=%d, rank=%d). Stopping.\n",
                              NTask, ThisTask); fflush(stdout); clus_fail_local = 1; }
             else { g_cluster_off = nof; g_cluster_off_cap = NTask + 1; }
         }
-        int total_clusters = 0;
         if(!clus_fail_local) {
             long long off_ll = 0;
             g_cluster_off[0] = 0;
@@ -4136,37 +4208,13 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
                 }
             }
         }
-        MPI_Allreduce(&clus_fail_local, &clus_fail_any, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-        if(clus_fail_any) { myfree(all_payloads); return LET_PACK_OOM; }
-        if(total_clusters > 0) {
-            int *rc = (int *) mymalloc("LET_clus_rc", NTask * sizeof(int));
-            for(int r = 0; r < NTask; r++) {
-                rc[r] = g_cluster_off[r + 1] - g_cluster_off[r];
-            }
-            /* Seed MY slice, then in-place chunked Allgatherv (mirrors the orphan-record exchange). */
-            if(g_my_clusters_n > 0)
-                memcpy(g_cluster_all + g_cluster_off[ThisTask], g_my_clusters,
-                       (size_t) g_my_clusters_n * sizeof(struct LETClusterWire));
-            gizmo_mpi_allgatherv_typed(MPI_IN_PLACE, 0,
-                                       g_cluster_all, rc, g_cluster_off,
-                                       sizeof(struct LETClusterWire), MPI_COMM_WORLD);
-            myfree(rc);
-        }
-    }
 
-    /* Exchange drift-orphan receiver-cover records. The counts already rode the payload Allgather
-     * (all_payloads[r].n_orphans), so every rank agrees on the global total and enters/skips the
-     * orphan Allgatherv COLLECTIVELY (no rank-local branch around a collective). g_orphan_off[R..R+1)
-     * then selects R's records when building R's cover. */
-    {
-        int orph_fail_local = 0, orph_fail_any = 0;
         if(g_orphan_off_cap < NTask + 1) {
             int *nof = (int *) realloc(g_orphan_off, (size_t)(NTask + 1) * sizeof(int));
             if(!nof) { printf("let orphan exchange: g_orphan_off realloc failed (NTask=%d, rank=%d). Stopping.\n",
                              NTask, ThisTask); fflush(stdout); orph_fail_local = 1; }
             else { g_orphan_off = nof; g_orphan_off_cap = NTask + 1; }
         }
-        int total_orphans = 0;
         if(!orph_fail_local) {
             long long off_ll = 0;
             g_orphan_off[0] = 0;
@@ -4190,47 +4238,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
                 }
             }
         }
-        MPI_Allreduce(&orph_fail_local, &orph_fail_any, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-        if(orph_fail_any) { myfree(all_payloads); return LET_PACK_OOM; }
-        if(total_orphans > 0) {
-            int *rc = (int *) mymalloc("LET_orph_rc", NTask * sizeof(int));
-            for(int r = 0; r < NTask; r++) {
-                rc[r] = g_orphan_off[r + 1] - g_orphan_off[r];
-            }
-            /* Seed MY slice, then in-place chunked Allgatherv (mirrors the per-topleaf scalar table exchange). */
-            if(g_my_orphans_n > 0)
-                memcpy(g_orphan_all + g_orphan_off[ThisTask], g_my_orphans,
-                       (size_t) g_my_orphans_n * sizeof(struct LETOrphanRecord));
-            gizmo_mpi_allgatherv_typed(MPI_IN_PLACE, 0,
-                                       g_orphan_all, rc, g_orphan_off,
-                                       sizeof(struct LETOrphanRecord), MPI_COMM_WORLD);
-            myfree(rc);
-        }
-    }
 
-    /* Collective controlled stop if ANY rank saw a local particle whose Father chain reaches NO topleaf
-     * at all -> genuine tree-topology corruption (its target has geometry in no cover). A particle that
-     * merely drifted under a FOREIGN topleaf is NOT unbucketable -- it is handled above as a drift-orphan
-     * cover extension. This guard is the real-corruption backstop, NOT a fold-into-every-leaf downgrade. */
-    {
-        long long unbuck_max = 0;
-        MPI_Allreduce(&g_let_unbucketable, &unbuck_max, 1, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
-        if(unbuck_max > 0)
-        {
-            if(g_let_unbucketable > 0)
-                printf("LET cover: rank=%d had %lld local particle(s) (first ID=%lld) whose Father chain "
-                       "reached NO topleaf -- tree-topology corruption. Stopping.\n",
-                       ThisTask, g_let_unbucketable, g_let_unbucketable_first_id);
-            fflush(stdout);
-            endrun(90000094);
-        }
-    }
-
-    /* Pack per remote rank: each destination's encoded stream (record count, and size in stream units)
-     * and its subtree headers.  Streaming destinations keep kinds and payload split until flat_send
-     * assembly so let_stream_encoder_finish avoids a destination-wide memmove.  Preflight all 7 arena
-     * blocks collectively so an arena-tight rank returns LET_ARENA_SHORT cleanly before mymalloc hard-exits. */
-    {
         const size_t meta_bytes =
               gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(unsigned char *))
             + gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(unsigned char *))
@@ -4239,10 +4247,27 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
             + gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(int))
             + gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(int))
             + gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(int));
-        int meta_ok = gizmo_alloc_fits_this_rank(meta_bytes, 7) ? 1 : 0;
-        int meta_ok_all = 0;
-        MPI_Allreduce(&meta_ok, &meta_ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-        if(!meta_ok_all)
+        const int meta_ok = gizmo_alloc_fits_this_rank(meta_bytes, 7) ? 1 : 0;
+
+        long long prep_local[4] = {
+            (long long) clus_fail_local,
+            (long long) orph_fail_local,
+            g_let_unbucketable,
+            meta_ok ? 0LL : 1LL
+        };
+        long long prep_all[4] = {0, 0, 0, 0};
+        MPI_Allreduce(prep_local, prep_all, 4, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+        if(prep_all[0] > 0 || prep_all[1] > 0) { myfree(all_payloads); return LET_PACK_OOM; }
+        if(prep_all[2] > 0)
+        {
+            if(g_let_unbucketable > 0)
+                printf("LET cover: rank=%d had %lld local particle(s) (first ID=%lld) whose Father chain "
+                       "reached NO topleaf -- tree-topology corruption. Stopping.\n",
+                       ThisTask, g_let_unbucketable, g_let_unbucketable_first_id);
+            fflush(stdout);
+            endrun(90000094);
+        }
+        if(prep_all[3] > 0)
         {
             if(!meta_ok)
             {
@@ -4261,6 +4286,32 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
             myfree(all_payloads);
             return LET_ARENA_SHORT;
         }
+    }
+    if(total_clusters > 0) {
+        int *rc = (int *) mymalloc("LET_clus_rc", NTask * sizeof(int));
+        for(int r = 0; r < NTask; r++) {
+            rc[r] = g_cluster_off[r + 1] - g_cluster_off[r];
+        }
+        if(g_my_clusters_n > 0)
+            memcpy(g_cluster_all + g_cluster_off[ThisTask], g_my_clusters,
+                   (size_t) g_my_clusters_n * sizeof(struct LETClusterWire));
+        gizmo_mpi_allgatherv_typed(MPI_IN_PLACE, 0,
+                                   g_cluster_all, rc, g_cluster_off,
+                                   sizeof(struct LETClusterWire), MPI_COMM_WORLD);
+        myfree(rc);
+    }
+    if(total_orphans > 0) {
+        int *rc = (int *) mymalloc("LET_orph_rc", NTask * sizeof(int));
+        for(int r = 0; r < NTask; r++) {
+            rc[r] = g_orphan_off[r + 1] - g_orphan_off[r];
+        }
+        if(g_my_orphans_n > 0)
+            memcpy(g_orphan_all + g_orphan_off[ThisTask], g_my_orphans,
+                   (size_t) g_my_orphans_n * sizeof(struct LETOrphanRecord));
+        gizmo_mpi_allgatherv_typed(MPI_IN_PLACE, 0,
+                                   g_orphan_all, rc, g_orphan_off,
+                                   sizeof(struct LETOrphanRecord), MPI_COMM_WORLD);
+        myfree(rc);
     }
     unsigned char **send_per_rank = (unsigned char **) mymalloc("LET_send_perrank", NTask * sizeof(unsigned char *));
     unsigned char **send_kinds_per_rank = (unsigned char **) mymalloc("LET_send_kinds", NTask * sizeof(unsigned char *));

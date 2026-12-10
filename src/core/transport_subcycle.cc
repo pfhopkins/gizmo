@@ -167,7 +167,8 @@ static int transport_subcycle_reuse_kept_topology(void)
     }
     int restored = 0;
     if(ok && g_kept_topology.parked) {restored = ghost_pool_restore(); ok = restored;}
-    int flags_in[2] = {ok ? 0 : 1, (eligibility != g_kept_topology.eligibility_epoch || local_pruned) ? 1 : 0};
+    const int local_elig_changed = (eligibility != g_kept_topology.eligibility_epoch || local_pruned) ? 1 : 0;
+    int flags_in[2] = {ok ? 0 : 1, local_elig_changed};
     int flags_out[2] = {0, 0};
     MPI_Allreduce(flags_in, flags_out, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     int all_ok = (flags_out[0] == 0);
@@ -179,45 +180,59 @@ static int transport_subcycle_reuse_kept_topology(void)
         return 0;
     }
     if(any_elig_changed) {
-        const int old_n_act = gizmo_sym_num_active;
-        const int64_t old_pairs = gizmo_sym_neighbor_list.total_pairs;
-        int new_n_act = 0;
-        int64_t new_pairs = 0;
-        int64_t *offsets = gizmo_sym_neighbor_list.offsets;
-        int *neighbors = gizmo_sym_neighbor_list.neighbors;
-        if(old_n_act > 0 && offsets && neighbors) {
-            for(int aa = 0; aa < old_n_act; aa++) {
-                const int i = gizmo_sym_active_indices[aa];
-                const int64_t q0 = offsets[aa], q1 = offsets[aa + 1];
-                if(i < 0 || i >= NumPart || P[i].Type != 0 || P[i].Mass <= 0) {continue;}
-                gizmo_sym_active_indices[new_n_act] = i;
-                offsets[new_n_act] = new_pairs;
-                for(int64_t q = q0; q < q1; q++) {
-                    const int j = neighbors[q];
-                    if(j >= 0 && j < NumPart && P[j].Type == 0 && P[j].Mass > 0) {
-                        neighbors[new_pairs++] = j;
-                    }
-                }
-                new_n_act++;
+        /* Only ranks that lost a local gas cell or hold a ghost slot whose refreshed owner became
+         * non-gas / Mass<=0 can have dead entries in gizmo_sym_*; unaffected ranks skip the full
+         * pair compaction scan in O(N_ghost) instead of O(total_pairs). */
+        int need_local_prune = local_elig_changed;
+        if(!need_local_prune && ghost_pool_is_live()) {
+            const int g0 = ghost_get_num_local();
+            const int g1 = g0 + ghost_get_num_ghosts();
+            for(int j = g0; j < g1; j++) {
+                if(P[j].Type != 0 || P[j].Mass <= 0) {need_local_prune = 1; break;}
             }
-            offsets[new_n_act] = new_pairs;
         }
-        /* Keep memory_ledger kept-list accounting exact against free_neighbor_list / gizmo_sym_neighbor_list_free */
-        if(gizmo_sym_neighbor_list.on_heap) {
-            const long long old_csr_bytes = (long long)((size_t)(old_n_act + 1) * sizeof(int64_t)
-                                            + (size_t)(old_pairs > 0 ? old_pairs : 1) * sizeof(int));
-            const long long new_csr_bytes = (long long)((size_t)(new_n_act + 1) * sizeof(int64_t)
-                                            + (size_t)(new_pairs > 0 ? new_pairs : 1) * sizeof(int));
-            if(new_csr_bytes != old_csr_bytes) {gizmo_kept_list_grow(new_csr_bytes - old_csr_bytes);}
+        int new_n_act = gizmo_sym_num_active;
+        if(need_local_prune) {
+            const int old_n_act = gizmo_sym_num_active;
+            const int64_t old_pairs = gizmo_sym_neighbor_list.total_pairs;
+            new_n_act = 0;
+            int64_t new_pairs = 0;
+            int64_t *offsets = gizmo_sym_neighbor_list.offsets;
+            int *neighbors = gizmo_sym_neighbor_list.neighbors;
+            if(old_n_act > 0 && offsets && neighbors) {
+                for(int aa = 0; aa < old_n_act; aa++) {
+                    const int i = gizmo_sym_active_indices[aa];
+                    const int64_t q0 = offsets[aa], q1 = offsets[aa + 1];
+                    if(i < 0 || i >= NumPart || P[i].Type != 0 || P[i].Mass <= 0) {continue;}
+                    gizmo_sym_active_indices[new_n_act] = i;
+                    offsets[new_n_act] = new_pairs;
+                    for(int64_t q = q0; q < q1; q++) {
+                        const int j = neighbors[q];
+                        if(j >= 0 && j < NumPart && P[j].Type == 0 && P[j].Mass > 0) {
+                            neighbors[new_pairs++] = j;
+                        }
+                    }
+                    new_n_act++;
+                }
+                offsets[new_n_act] = new_pairs;
+            }
+            /* Keep memory_ledger kept-list accounting exact against free_neighbor_list / gizmo_sym_neighbor_list_free */
+            if(gizmo_sym_neighbor_list.on_heap) {
+                const long long old_csr_bytes = (long long)((size_t)(old_n_act + 1) * sizeof(int64_t)
+                                                + (size_t)(old_pairs > 0 ? old_pairs : 1) * sizeof(int));
+                const long long new_csr_bytes = (long long)((size_t)(new_n_act + 1) * sizeof(int64_t)
+                                                + (size_t)(new_pairs > 0 ? new_pairs : 1) * sizeof(int));
+                if(new_csr_bytes != old_csr_bytes) {gizmo_kept_list_grow(new_csr_bytes - old_csr_bytes);}
+            }
+            if(gizmo_sym_active_indices_on_heap) {
+                const long long old_act_bytes = (long long)((size_t)(old_n_act > 0 ? old_n_act : 1) * sizeof(int));
+                const long long new_act_bytes = (long long)((size_t)(new_n_act > 0 ? new_n_act : 1) * sizeof(int));
+                if(new_act_bytes != old_act_bytes) {gizmo_kept_list_grow(new_act_bytes - old_act_bytes);}
+            }
+            gizmo_sym_num_active = new_n_act;
+            gizmo_sym_neighbor_list.num_active = new_n_act;
+            gizmo_sym_neighbor_list.total_pairs = new_pairs;
         }
-        if(gizmo_sym_active_indices_on_heap) {
-            const long long old_act_bytes = (long long)((size_t)(old_n_act > 0 ? old_n_act : 1) * sizeof(int));
-            const long long new_act_bytes = (long long)((size_t)(new_n_act > 0 ? new_n_act : 1) * sizeof(int));
-            if(new_act_bytes != old_act_bytes) {gizmo_kept_list_grow(new_act_bytes - old_act_bytes);}
-        }
-        gizmo_sym_num_active = new_n_act;
-        gizmo_sym_neighbor_list.num_active = new_n_act;
-        gizmo_sym_neighbor_list.total_pairs = new_pairs;
         int has_act = (new_n_act > 0) ? 1 : 0;
         MPI_Allreduce(&has_act, &gizmo_sym_any_active_global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     }
@@ -980,12 +995,28 @@ static void transport_level_assign(void)
     }
     free(next_stride);
     /* Pre-allocate row-sort scratch non-throwingly BEFORE the k_min collective ONLY on ranks whose
-       local rows actually span >1 stride class, so single-class ranks allocate nothing and any OOM
-       on a multi-class rank agrees collectively to fall back cleanly to stride=1, round_step=1. */
+       local rows actually span >1 stride class, reusing persistent bounded (<=256 MiB) host buffers
+       so multi-class full steps avoid per-step mmap/munmap TLB shootdowns and zero-page faults. */
+    static struct TransportLevelSortScratch {
+        int *row = NULL;
+        int *act = NULL;
+        int64_t *off = NULL;
+        int *ngb = NULL;
+        size_t row_cap = 0;
+        size_t ngb_cap = 0;
+        void release(void) {
+            free(ngb); free(off); free(act); free(row);
+            ngb = NULL; off = NULL; act = NULL; row = NULL;
+            row_cap = 0; ngb_cap = 0;
+        }
+        ~TransportLevelSortScratch() { release(); }
+    } s_sort_scratch;
+    constexpr size_t kSortRetainMaxBytes = 256ULL * 1024ULL * 1024ULL;
     const int n_rows_now = gizmo_sym_num_active;
     const int64_t pairs_now = (n_rows_now > 0) ? gizmo_sym_neighbor_list.offsets[n_rows_now] : 0;
     int *sort_old_ngb = NULL, *sort_old_row = NULL, *sort_old_act = NULL;
     int64_t *sort_old_off = NULL;
+    int sort_ephemeral_row = 0, sort_ephemeral_ngb = 0;
     int sort_alloc_ok = 1;
     int k_min_local = sentinel;
     unsigned int class_mask = 0u;
@@ -1000,12 +1031,58 @@ static void transport_level_assign(void)
         }
         const int local_multi_class = ((class_mask & (class_mask - 1u)) != 0u) ? 1 : 0;
         if(local_multi_class && n_classes > 1 && n_rows_now > 0) {
-            sort_old_row = (int *)malloc((size_t)n_rows_now * sizeof(int));
-            sort_old_act = (int *)malloc((size_t)n_rows_now * sizeof(int));
-            sort_old_off = (int64_t *)malloc((size_t)(n_rows_now + 1) * sizeof(int64_t));
-            if(pairs_now > 0) {sort_old_ngb = (int *)malloc((size_t)pairs_now * sizeof(int));}
-            if(!sort_old_row || !sort_old_act || !sort_old_off || (pairs_now > 0 && !sort_old_ngb)) {
-                sort_alloc_ok = 0;
+            const size_t need_rows = (size_t)n_rows_now;
+            const size_t need_ngb  = (pairs_now > 0) ? (size_t)pairs_now : 0;
+            const size_t row_bytes = need_rows * (2 * sizeof(int) + sizeof(int64_t)) + sizeof(int64_t);
+            const size_t ngb_bytes = need_ngb * sizeof(int);
+            if(need_rows <= s_sort_scratch.row_cap) {
+                sort_old_row = s_sort_scratch.row;
+                sort_old_act = s_sort_scratch.act;
+                sort_old_off = s_sort_scratch.off;
+            } else if(row_bytes <= kSortRetainMaxBytes / 2) {
+                free(s_sort_scratch.off); free(s_sort_scratch.act); free(s_sort_scratch.row);
+                s_sort_scratch.row = (int *)malloc(need_rows * sizeof(int));
+                s_sort_scratch.act = (int *)malloc(need_rows * sizeof(int));
+                s_sort_scratch.off = (int64_t *)malloc((need_rows + 1) * sizeof(int64_t));
+                if(s_sort_scratch.row && s_sort_scratch.act && s_sort_scratch.off) {
+                    s_sort_scratch.row_cap = need_rows;
+                    sort_old_row = s_sort_scratch.row;
+                    sort_old_act = s_sort_scratch.act;
+                    sort_old_off = s_sort_scratch.off;
+                } else {
+                    free(s_sort_scratch.off); free(s_sort_scratch.act); free(s_sort_scratch.row);
+                    s_sort_scratch.row = NULL; s_sort_scratch.act = NULL; s_sort_scratch.off = NULL;
+                    s_sort_scratch.row_cap = 0;
+                    sort_alloc_ok = 0;
+                }
+            } else {
+                sort_old_row = (int *)malloc(need_rows * sizeof(int));
+                sort_old_act = (int *)malloc(need_rows * sizeof(int));
+                sort_old_off = (int64_t *)malloc((need_rows + 1) * sizeof(int64_t));
+                sort_ephemeral_row = 1;
+                if(!sort_old_row || !sort_old_act || !sort_old_off) {sort_alloc_ok = 0;}
+            }
+            if(sort_alloc_ok && need_ngb > 0) {
+                if(need_ngb <= s_sort_scratch.ngb_cap) {
+                    sort_old_ngb = s_sort_scratch.ngb;
+                } else if(row_bytes + ngb_bytes <= kSortRetainMaxBytes) {
+                    free(s_sort_scratch.ngb);
+                    s_sort_scratch.ngb = (int *)malloc(ngb_bytes);
+                    if(s_sort_scratch.ngb) {
+                        s_sort_scratch.ngb_cap = need_ngb;
+                        sort_old_ngb = s_sort_scratch.ngb;
+                    } else {
+                        s_sort_scratch.ngb_cap = 0;
+                        sort_alloc_ok = 0;
+                    }
+                } else {
+                    sort_old_ngb = (int *)malloc(ngb_bytes);
+                    sort_ephemeral_ngb = 1;
+                    if(!sort_old_ngb) {sort_alloc_ok = 0;}
+                }
+            }
+            if(!sort_alloc_ok) {
+                s_sort_scratch.release();
             }
         }
     }
@@ -1044,7 +1121,8 @@ static void transport_level_assign(void)
         }
 #endif
     }
-    free(sort_old_ngb); free(sort_old_off); free(sort_old_act); free(sort_old_row);
+    if(sort_ephemeral_ngb) {free(sort_old_ngb);}
+    if(sort_ephemeral_row) {free(sort_old_off); free(sort_old_act); free(sort_old_row);}
 }
 #endif /* TRANSPORT_SUBCYCLE_CELL_LEVELS */
 #ifndef TRANSPORT_SUBCYCLE_CELL_LEVELS
