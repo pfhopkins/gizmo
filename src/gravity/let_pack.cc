@@ -4297,6 +4297,11 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
      * grouped) that the pack now uses: per-topleaf refines min_dist selectivity while
      * this all-local scalar cover keeps completeness. The shared cell predicate
      * (conservative + walk-consistent) + the self-sizing foreign arena keep it safe. */
+    /* Release any retained hierarchical shared-memory window before mandatory per-particle
+     * cover and scratch growth in let_compute_local_payload() (collective; no-op with zero
+     * barrier when no mapping is retained). */
+    gizmo_mpi_allgatherv_hier_release_retained();
+
     struct LETPerRankPayload my_payload;
     let_compute_local_payload(&my_payload);
 

@@ -150,7 +150,7 @@ extern "C" int gpu_topology_finalize_father(int n)
         });
 #if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
         Kokkos::fence(g_lbl_topo_finalize_fence);   /* the device passes below must see these writes */
-        gizmo_gpu_check_last_error("topo_father_init", n);
+        if(gizmo_gpu_check_last_error("topo_father_init", n) != 0) {return 1;}
 #endif
 
         /* Main pass: one thread per internal node.  For each occupied child slot,
@@ -183,7 +183,7 @@ extern "C" int gpu_topology_finalize_father(int n)
     } catch(...) {
         return topo_finalize_handle_exception("gpu_topology_finalize_father", "unknown");
     }
-    gizmo_gpu_check_last_error("topo_father_main", n);
+    if(gizmo_gpu_check_last_error("topo_father_main", n) != 0) {return 1;}
 
 
     return 0;
@@ -254,7 +254,7 @@ extern "C" int gpu_topology_finalize_sibling(int n)
     } catch(...) {
         return topo_finalize_handle_exception("gpu_topology_finalize_sibling", "unknown");
     }
-    gizmo_gpu_check_last_error("topo_sibling_walk", n);
+    if(gizmo_gpu_check_last_error("topo_sibling_walk", n) != 0) {return 1;}
 
     return 0;
 }
@@ -289,7 +289,7 @@ extern "C" int gpu_topology_writeback_d_to_aos(int n)
     } catch(...) {
         return topo_finalize_handle_exception("gpu_topology_writeback_d_to_aos", "unknown");
     }
-    gizmo_gpu_check_last_error("topo_writeback_d_to_aos", n);
+    if(gizmo_gpu_check_last_error("topo_writeback_d_to_aos", n) != 0) {return 1;}
     return 0;
 }
 
@@ -339,7 +339,7 @@ extern "C" int gpu_node_reset_ephemeral(int n)
     } catch(...) {
         return topo_finalize_handle_exception("gpu_node_reset_ephemeral", "unknown");
     }
-    gizmo_gpu_check_last_error("node_reset_ephemeral", n);
+    if(gizmo_gpu_check_last_error("node_reset_ephemeral", n) != 0) {return 1;}
     return 0;
 }
 

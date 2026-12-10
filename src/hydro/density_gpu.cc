@@ -126,6 +126,42 @@ static int      g_substep_dev_csr_rows  = 0;
 static int64_t  g_substep_dev_csr_pairs = 0;
 static int      g_substep_dev_csr_active = 0;
 static std::string g_substep_dev_cache_release_lbl;
+static std::string g_substep_release_recover_lbl;
+
+/* Fence before freeing transport device buffers: if the first fence throws (e.g. a
+ * recoverable host exception), establish device completion with a pre-allocated recovery
+ * fence and request a controlled stop rather than hard-exiting one rank prematurely.
+ * Only hard-exit if the recovery fence itself fails to establish device completion. */
+static void hydro_substep_release_fence_checked(const std::string &fence_lbl, const char *site)
+{
+    try {
+        Kokkos::fence(fence_lbl);
+    } catch(const std::exception &e) {
+        try {
+            Kokkos::fence(g_substep_release_recover_lbl);
+        } catch(const std::exception &re) {
+            char fmsg[256];
+            snprintf(fmsg, sizeof(fmsg), "%s: recovery fence failed: %s", site, re.what());
+            gizmo_fatal_hard_exit_reviewed(90009004, fmsg, __FILE__, __LINE__, __FUNCTION__);
+        } catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009004, "hydro_substep_release_fence_checked: recovery fence failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        char fmsg[256];
+        snprintf(fmsg, sizeof(fmsg), "%s: device fence failed: %s", site, e.what());
+        gizmo_request_controlled_stop(90009004, fmsg, __FILE__, __LINE__, __FUNCTION__);
+    } catch(...) {
+        try {
+            Kokkos::fence(g_substep_release_recover_lbl);
+        } catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009004, "hydro_substep_release_fence_checked: recovery fence failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        char fmsg[256];
+        snprintf(fmsg, sizeof(fmsg), "%s: device fence failed", site);
+        gizmo_request_controlled_stop(90009004, fmsg, __FILE__, __LINE__, __FUNCTION__);
+    }
+}
 
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
 #if !defined(TRANSPORT_SUBCYCLE_COOLING) && !defined(CBE_INTEGRATOR_RADIATION) && !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && defined(RT_INFRARED)
@@ -388,16 +424,7 @@ static void hydro_substep_first_geom_release(bool keep_row_wakeup = false, bool 
                        || (g_substep_first_tb_active != nullptr)
                        || (free_dev_geom && g_substep_dev_geom_cells != nullptr);
     if(free_any && !already_fenced) {
-        try {
-            Kokkos::fence(g_substep_first_geom_release_lbl);
-        } catch(const std::exception &e) {
-            char fmsg[256];
-            snprintf(fmsg, sizeof(fmsg), "hydro_substep_first_geom_release: device fence failed: %s", e.what());
-            gizmo_fatal_hard_exit_reviewed(90009004, fmsg, __FILE__, __LINE__, __FUNCTION__);
-        } catch(...) {
-            gizmo_fatal_hard_exit_reviewed(90009004, "hydro_substep_first_geom_release: device fence failed",
-                                           __FILE__, __LINE__, __FUNCTION__);
-        }
+        hydro_substep_release_fence_checked(g_substep_first_geom_release_lbl, "hydro_substep_first_geom_release");
     }
     if(g_substep_first_any_wakeup) {
         gizmo_gpu_free_device_unfenced(g_substep_first_any_wakeup);
@@ -478,16 +505,7 @@ static void hydro_substep_cells_release(bool already_fenced = false, bool free_d
 #endif
     );
     if(need_fence) {
-        try {
-            Kokkos::fence(g_substep_cells_release_lbl);
-        } catch(const std::exception &e) {
-            char fmsg[256];
-            snprintf(fmsg, sizeof(fmsg), "hydro_substep_cells_release: device fence failed: %s", e.what());
-            gizmo_fatal_hard_exit_reviewed(90009004, fmsg, __FILE__, __LINE__, __FUNCTION__);
-        } catch(...) {
-            gizmo_fatal_hard_exit_reviewed(90009004, "hydro_substep_cells_release: device fence failed",
-                                           __FILE__, __LINE__, __FUNCTION__);
-        }
+        hydro_substep_release_fence_checked(g_substep_cells_release_lbl, "hydro_substep_cells_release");
         already_fenced = true;
     }
     g_substep_host_dyn_inflight = 0;
@@ -633,16 +651,7 @@ void hydro_substep_dev_cache_release(void)
 #endif
         ;
     if(any_dev) {
-        try {
-            Kokkos::fence(g_substep_dev_cache_release_lbl);
-        } catch(const std::exception &e) {
-            char fmsg[256];
-            snprintf(fmsg, sizeof(fmsg), "hydro_substep_dev_cache_release: device fence failed: %s", e.what());
-            gizmo_fatal_hard_exit_reviewed(90009004, fmsg, __FILE__, __LINE__, __FUNCTION__);
-        } catch(...) {
-            gizmo_fatal_hard_exit_reviewed(90009004, "hydro_substep_dev_cache_release: device fence failed",
-                                           __FILE__, __LINE__, __FUNCTION__);
-        }
+        hydro_substep_release_fence_checked(g_substep_dev_cache_release_lbl, "hydro_substep_dev_cache_release");
         did_fence = true;
     }
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
@@ -863,6 +872,9 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
     try {
         if(g_substep_dev_cache_release_lbl.empty()) {
             g_substep_dev_cache_release_lbl.assign("hydro_substep_dev_cache_release");
+        }
+        if(g_substep_release_recover_lbl.empty()) {
+            g_substep_release_recover_lbl.assign("hydro_substep_release_recover");
         }
     } catch(...) {
         return;
@@ -3004,7 +3016,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 const struct transport_level_rows klevels = levels;
                 constexpr int WK_CHUNK = 4096;
                 unsigned char wk_chunk[WK_CHUNK];
-                for(int base = 0; base < num_active; base += WK_CHUNK) {
+                for(int base = 0; base < num_active; ) {
                     const int cnt = ((num_active - base) < WK_CHUNK) ? (num_active - base) : WK_CHUNK;
                     try {
                         gizmo_gpu_copy_to_host(wk_chunk, g_substep_first_row_wakeup + base, (size_t)cnt * sizeof(unsigned char));
@@ -3022,10 +3034,11 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                                         P_host, CellP_host, TimeBinActive, &local_nw, WakeupDirty, klevels);
                         if(local_nw) {need_wakeup_host |= 1;}
                     }
+                    base += cnt;
                 }
                 if(need_wakeup_host) {NeedToWakeupParticles_local = 1;}
                 g_hydro_eval_last_call_had_wakeup = need_wakeup_host ? 1 : 0;
-                hydro_substep_first_geom_release();
+                hydro_substep_first_geom_release(/*keep_row_wakeup=*/false, /*already_fenced=*/true, /*free_dev_geom=*/false);
             } else if(n_wake < 1024) {
                 int need_wakeup_host = 0;
                 const int *wk_ptr = wakeup_rows.data();
