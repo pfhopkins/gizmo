@@ -5,6 +5,7 @@
 #include <string.h>
 #include <stddef.h>
 #include <math.h>
+#include <new>
 #include <string>
 #include <vector>
 #include <mpi.h>
@@ -110,8 +111,9 @@ template<typename T> static const T *stbl_to_device(const T *src, size_t n, cons
 {
     if(!src || n == 0 || stbl_device_failed) {return NULL;}
     const size_t bytes = n * sizeof(T);
-    void *d = gizmo_gpu_alloc_device(bytes, label);
-    if(!d) {printf("Stellar evolution tables: rank %d has no device memory for %s (%zu bytes)\n", ThisTask, label, bytes); fflush(stdout);
+    void *d = NULL;
+    try {stbl_device_copies.reserve(stbl_device_copies.size() + 1); d = gizmo_gpu_alloc_device(bytes, label);} catch(const std::bad_alloc &) {} /* stops below, in step with the other ranks */
+    if(!d) {printf("Stellar evolution tables: rank %d has no memory for the device copy of %s (%zu bytes)\n", ThisTask, label, bytes); fflush(stdout);
         stbl_device_failed = 1; endrun(7803); return NULL;} /* host endrun only requests the stop: never copy to NULL */
     gizmo_gpu_copy_to_device(d, src, bytes);
     stbl_device_copies.push_back(d); stbl_device_bytes += (long long) bytes;

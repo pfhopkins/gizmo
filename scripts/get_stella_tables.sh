@@ -86,7 +86,7 @@ lock_take() {   # lock_take DIR: wait up to 600 s
     die "$L is held by ${O:-an installer that wrote no owner}; it was not taken over (another host, or still running)"
 }
 cleanup() {   # only locks still ours
-    local L
+    local L; trap '' INT TERM HUP   # a second signal must not cut this short
     if [ "$MOVED" = 1 ] && [ ! -e "$PREFIX" ] && [ -e "$PREFIX.prev" ]; then   # the old install was moved aside and the new one did not take its place
         if mv "$PREFIX.prev" "$PREFIX"; then echo "get_stella_tables: the previous install is back in $PREFIX" >&2
         else echo "get_stella_tables: the previous install is in $PREFIX.prev" >&2; fi
@@ -99,6 +99,7 @@ cleanup() {   # only locks still ours
 trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
 lock_take "$PREFIX.lock.d"   # one installer at a time per PREFIX
+if [ ! -e "$PREFIX" ]; then MOVED=1; fi   # an installer killed outright between its two renames left only PREFIX.prev: put back if this one fails too
 
 HAVE=""; complete "$PREFIX" && HAVE="$(stamp "$PREFIX" stella-tables)"
 if [ -n "${STELLA_TABLES_FROM:-}" ]; then TARGET=""
