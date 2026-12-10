@@ -739,10 +739,8 @@ void source_reach_map_gate_apply(const long long *a, int symmetric)
         const double e = DMAX(tmax - tmin, 0.0);
         const double q = (double) (-a[5]);
         if(g_e_fresh < 0) {g_e_fresh = e; g_q_fresh = q;}
-        /* what a fresh map lets through at this call's size: scale proportionally with query count
-         * with a 20 ms latency floor so fixed tiny-step collective overhead never triggers spurious
-         * rebuilds while multi-second decay spikes on small steps are still caught promptly */
-        const double allowed = DMAX(0.02, g_e_fresh * DMAX(0.05, q / DMAX(1.0, g_q_fresh)));
+        /* what a fresh map lets through at this call's size: the first call's imbalance, scaled up with the query count */
+        const double allowed = g_e_fresh * DMAX(1.0, q / DMAX(1.0, g_q_fresh));
         g_E_decay += DMAX(e - allowed, 0.0);
         const double rebuild_cost = tb + DMAX(g_B_all, 0.0);
         if(g_E_decay > rebuild_cost && !TreeReconstructFlag) {

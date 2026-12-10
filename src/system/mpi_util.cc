@@ -198,7 +198,8 @@ int MPI_Sendrecv_into_particle_storage(void *sendbuf0, size_t sendcount, MPI_Dat
  * flat P2P recursive doubling over MPI_COMM_WORLD sends ppn identical copies
  * of every byte across the inter-node fabric. Here:
  *   1. Each local rank copies its own slice into a persistent node-shared
- *      MPI_Win_allocate_shared buffer (zero network traffic).
+ *      POSIX /dev/shm mapping (eagerly reserved with posix_fallocate + mmap,
+ *      zero network traffic) and synchronizes via node barrier.
  *   2. Nodes execute log2(n_nodes) recursive-doubling hops, with each hop's
  *      contiguous [my_lo, my_hi) / [peer_lo, peer_hi) payload striped evenly
  *      across all ppn local ranks over per-local-rank inter-node comms so
@@ -485,10 +486,38 @@ static int hier_shm_check_cgroup_headroom(uint64_t req_bytes, uint64_t margin_by
 }
 #endif
 
+int gizmo_node_cgroup_headroom_admits(long long bytes_this_rank)
+{
+    gizmo_node_comm_init();
+    long long node_bytes = 0;
+    const long long b_clamped = (bytes_this_rank > 0) ? bytes_this_rank : 0LL;
+    int rc = MPI_Allreduce(&b_clamped, &node_bytes, 1, MPI_LONG_LONG, MPI_SUM, GizmoNodeComm);
+    if(rc != MPI_SUCCESS)
+        gizmo_fatal_fast_exit(rc, "gizmo_node_cgroup_headroom_admits: node MPI_Allreduce failed");
+    int local_ok = 1;
+    if(node_bytes > 0)
+    {
+#if defined(__linux__)
+        if(GizmoNodeRankOfTask == 0)
+        {
+            const uint64_t cgroup_margin = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+            local_ok = hier_shm_check_cgroup_headroom((uint64_t) node_bytes, cgroup_margin);
+        }
+#else
+        local_ok = 0;
+#endif
+    }
+    int all_ok = 0;
+    rc = MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(rc != MPI_SUCCESS)
+        gizmo_fatal_fast_exit(rc, "gizmo_node_cgroup_headroom_admits: world MPI_Allreduce failed");
+    return all_ok;
+}
+
 static int hier_shm_check_backing_cap(uint64_t req_bytes)
 {
-    /* Charge the full replacement window size (do not credit old_cap, since a lazily
-     * backed tmpfs window only releases the pages previously touched). */
+    /* Charge the full replacement mapping size before unmapping the old buffer so
+     * concurrent old+new mappings and /dev/shm reservation both fit safely. */
     if(!gizmo_node_headroom_admits((g_hier_local_rank == 0) ? (long long) req_bytes : 0LL))
         return 0;
 
@@ -563,71 +592,79 @@ static int hier_shm_ensure_cap(uint64_t need_bytes)
     /* Reserve backing blocks eagerly via posix_fallocate() and mmap() on every local
      * rank with a collectively checked failure path, so /dev/shm exhaustion, cgroup
      * limits, or per-rank RLIMIT_AS failures fall back cleanly to flat recursive
-     * doubling without faulting or invoking MPI error handlers. */
-    g_hier_shm_gen++;
-    char shm_path[128] = {0};
-    void *new_base = MAP_FAILED;
-    int lead_ok = 0;
-    if(g_hier_local_rank == 0)
+     * doubling without faulting or invoking MPI error handlers. If geometric growth
+     * (req > min_req) fails actual reservation/mapping, retry exact min_req once
+     * before recording g_hier_shm_failed_cap. */
+    for(int attempt = 0; attempt < 2; attempt++)
     {
-        snprintf(shm_path, sizeof(shm_path), "/dev/shm/gizmo_agv_%ld_%d_%llu",
-                 (long) getpid(), g_hier_node_id, (unsigned long long) g_hier_shm_gen);
-        int fd = open(shm_path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
-        if(fd >= 0)
-        {
-            if(posix_fallocate(fd, 0, (off_t) req) == 0)
-            {
-                new_base = mmap(NULL, (size_t) req, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-                if(new_base != MAP_FAILED) {lead_ok = 1;}
-            }
-            close(fd);
-            if(!lead_ok) {unlink(shm_path);}
-        }
-    }
+        const uint64_t try_req = (attempt == 0) ? req : min_req;
+        if(attempt == 1 && !(min_req < req)) {break;}
 
-    int rc = MPI_Bcast(&lead_ok, 1, MPI_INT, 0, g_hier_node_comm);
-    if(rc != MPI_SUCCESS)
-        gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: node MPI_Bcast(lead_ok) failed");
-    if(lead_ok)
-    {
-        rc = MPI_Bcast(shm_path, (int) sizeof(shm_path), MPI_CHAR, 0, g_hier_node_comm);
-        if(rc != MPI_SUCCESS)
-            gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: node MPI_Bcast(shm_path) failed");
-        if(g_hier_local_rank > 0)
+        g_hier_shm_gen++;
+        char shm_path[128] = {0};
+        void *new_base = MAP_FAILED;
+        int lead_ok = 0;
+        if(g_hier_local_rank == 0)
         {
-            int fd = open(shm_path, O_RDWR | O_CLOEXEC);
+            snprintf(shm_path, sizeof(shm_path), "/dev/shm/gizmo_agv_%ld_%d_%llu",
+                     (long) getpid(), g_hier_node_id, (unsigned long long) g_hier_shm_gen);
+            int fd = open(shm_path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
             if(fd >= 0)
             {
-                new_base = mmap(NULL, (size_t) req, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                if(posix_fallocate(fd, 0, (off_t) try_req) == 0)
+                {
+                    new_base = mmap(NULL, (size_t) try_req, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                    if(new_base != MAP_FAILED) {lead_ok = 1;}
+                }
                 close(fd);
+                if(!lead_ok) {unlink(shm_path);}
             }
         }
-        rc = MPI_Barrier(g_hier_node_comm);
+
+        int rc = MPI_Bcast(&lead_ok, 1, MPI_INT, 0, g_hier_node_comm);
         if(rc != MPI_SUCCESS)
-            gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: node MPI_Barrier(mmap) failed");
-        /* Immediately unlink so no file can linger in /dev/shm even on SIGKILL. */
-        if(g_hier_local_rank == 0) {unlink(shm_path);}
-    }
+            gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: node MPI_Bcast(lead_ok) failed");
+        if(lead_ok)
+        {
+            rc = MPI_Bcast(shm_path, (int) sizeof(shm_path), MPI_CHAR, 0, g_hier_node_comm);
+            if(rc != MPI_SUCCESS)
+                gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: node MPI_Bcast(shm_path) failed");
+            if(g_hier_local_rank > 0)
+            {
+                int fd = open(shm_path, O_RDWR | O_CLOEXEC);
+                if(fd >= 0)
+                {
+                    new_base = mmap(NULL, (size_t) try_req, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                    close(fd);
+                }
+            }
+            rc = MPI_Barrier(g_hier_node_comm);
+            if(rc != MPI_SUCCESS)
+                gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: node MPI_Barrier(mmap) failed");
+            /* Immediately unlink so no file can linger in /dev/shm even on SIGKILL. */
+            if(g_hier_local_rank == 0) {unlink(shm_path);}
+        }
 
-    const int local_ok = (lead_ok && new_base != MAP_FAILED && new_base != NULL) ? 1 : 0;
-    int all_ok = 0;
-    rc = MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-    if(rc != MPI_SUCCESS)
-        gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: world mmap check failed");
-    if(!all_ok)
-    {
+        const int local_ok = (lead_ok && new_base != MAP_FAILED && new_base != NULL) ? 1 : 0;
+        int all_ok = 0;
+        rc = MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+        if(rc != MPI_SUCCESS)
+            gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: world mmap check failed");
+        if(all_ok)
+        {
+            hier_shm_win_release();
+            g_hier_shm_base = new_base;
+            g_hier_shm_cap  = try_req;
+            if(g_hier_local_rank == 0)
+                gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, (long long) try_req);
+            return 1;
+        }
         if(new_base != MAP_FAILED && new_base != NULL)
-            munmap(new_base, (size_t) req);
-        g_hier_shm_failed_cap = min_req;
-        return 0;
+            munmap(new_base, (size_t) try_req);
     }
 
-    hier_shm_win_release();
-    g_hier_shm_base = new_base;
-    g_hier_shm_cap  = req;
-    if(g_hier_local_rank == 0)
-        gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, (long long) req);
-    return 1;
+    g_hier_shm_failed_cap = min_req;
+    return 0;
 #endif
 }
 

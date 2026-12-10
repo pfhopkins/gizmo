@@ -185,8 +185,12 @@ static struct LETOrphanRecord *let_my_orphan_for_topleaf(int t)
         int nc = g_my_orphans_cap ? 2 * g_my_orphans_cap : 8;
         struct LETOrphanRecord *nb = (struct LETOrphanRecord *)
             realloc(g_my_orphans, (size_t) nc * sizeof(struct LETOrphanRecord));
-        if(!nb) { printf("let_my_orphan_for_topleaf: realloc failed (nc=%d, rank=%d). Stopping.\n",
-                         nc, ThisTask); fflush(stdout); endrun(90000095); }
+        if(!nb) {
+            printf("let_my_orphan_for_topleaf: realloc failed (nc=%d, rank=%d). Failing LET pack collectively.\n",
+                   nc, ThisTask);
+            fflush(stdout);
+            return NULL;
+        }
         g_my_orphans = nb; g_my_orphans_cap = nc;
     }
     struct LETOrphanRecord *r = &g_my_orphans[g_my_orphans_n++];
@@ -342,7 +346,18 @@ static void let_payload_targets(struct LETPerRankPayload *out)
         g_lp_doct = (int *) malloc(cap * sizeof(int)); g_lp_order = (int *) malloc(cap * sizeof(int));
         g_lp_val = (double *) malloc(cap * 3 * sizeof(double));
         if(!g_lp_tl || !g_lp_oct || !g_lp_doct || !g_lp_order || !g_lp_val)
-            {printf("let_compute_local_payload: no memory for the threaded cover scratch (%d particles, rank=%d). Stopping.\n", n, ThisTask); fflush(stdout); endrun(90000093);}
+        {
+            printf("let_compute_local_payload: no memory for the threaded cover scratch (%d particles, rank=%d). Failing LET pack collectively.\n", n, ThisTask);
+            fflush(stdout);
+            free(g_lp_tl); free(g_lp_oct); free(g_lp_doct); free(g_lp_order); free(g_lp_val);
+            g_lp_tl = g_lp_oct = g_lp_doct = g_lp_order = NULL;
+            g_lp_val = NULL;
+            g_lp_cap = 0;
+            g_my_clusters_n = 0;
+            g_my_orphans_n = 0;
+            g_let_cover_oom = 1;
+            return;
+        }
         g_lp_cap = (int) cap;
     }
     const int threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n);
@@ -414,7 +429,17 @@ static void let_payload_targets(struct LETPerRankPayload *out)
         {
             const int tl = g_lp_tl[i];
             if(tl >= 0 && DomainTask[tl] != ThisTask)
-                {const double *v = &g_lp_val[3 * (size_t) i]; let_orphan_merge(let_my_orphan_for_topleaf(tl), v[0], v[1], v[2], P[i].Type);}
+            {
+                struct LETOrphanRecord *orp = let_my_orphan_for_topleaf(tl);
+                if(!orp) {
+                    g_my_clusters_n = 0;
+                    g_my_orphans_n = 0;
+                    g_let_cover_oom = 1;
+                    return;
+                }
+                const double *v = &g_lp_val[3 * (size_t) i];
+                let_orphan_merge(orp, v[0], v[1], v[2], P[i].Type);
+            }
         }
     }
 
@@ -483,7 +508,14 @@ static void let_payload_targets(struct LETPerRankPayload *out)
     if(ncl_total > g_my_clusters_cap)
     {
         struct LETClusterWire *nb = (struct LETClusterWire *) realloc(g_my_clusters, (size_t) ncl_total * sizeof(struct LETClusterWire));
-        if(!nb) { printf("let_payload_targets: cluster cover realloc failed (n=%lld, rank=%d). Stopping.\n", ncl_total, ThisTask); fflush(stdout); endrun(90000100); }
+        if(!nb) {
+            printf("let_payload_targets: cluster cover realloc failed (n=%lld, rank=%d). Failing LET pack collectively.\n", ncl_total, ThisTask);
+            fflush(stdout);
+            g_my_clusters_n = 0;
+            g_my_orphans_n = 0;
+            g_let_cover_oom = 1;
+            return;
+        }
         g_my_clusters = nb; g_my_clusters_cap = (int) ncl_total;
     }
 #pragma omp parallel for schedule(dynamic, 16) if(threaded)
@@ -4518,7 +4550,8 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
                                      && Numnodestree > 0
                                      && (size_t) Numnodestree <= ((128ULL << 20) / (8 * sizeof(int))));
         const size_t suns_need_bytes = want_suns_host ? ((size_t) Numnodestree * 8 * sizeof(int)) : 0;
-        const int suns_host_admitted = gizmo_node_headroom_admits((long long) suns_need_bytes);
+        const int suns_host_admitted = gizmo_node_headroom_admits((long long) suns_need_bytes)
+                                    && gizmo_node_cgroup_headroom_admits((long long) suns_need_bytes);
         if(want_suns_host && suns_host_admitted)
         {
             try {
