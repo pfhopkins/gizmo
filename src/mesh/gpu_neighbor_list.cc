@@ -1922,6 +1922,7 @@ static int sidx_apply_records(gpu_index_segment_t *seg, const SidxRaiseRecord *r
     for(int k0 = 0; k0 < n; k0 += chunk) {
         const int nk = (n - k0 < chunk) ? n - k0 : chunk;
         try {
+            if(k0 == 0) {GIZMO_GPU_ENSURE_ALL_FRESH();}
             if(src_is_pinned) {
                 Kokkos::View<const SidxRaiseRecord*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hv(records + k0, (size_t) nk);
                 Kokkos::View<SidxRaiseRecord*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dv(d_rec, (size_t) nk);
@@ -1985,7 +1986,6 @@ static int sidx_flush_pending_motion(gpu_spatial_index_t *idx, int defer_bvh_swe
     if(idx != &g_step_sidx || !g_step_sidx_pending_motion || g_step_sidx_pending_motion->empty()) {return 0;}
     gpu_index_segment_t *seg = &idx->owned;
     if(!seg->valid || seg->rebuild_needed) {g_step_sidx_pending_motion->clear(); return 0;}
-    GIZMO_GPU_ENSURE_ALL_FRESH();
     const int rc = sidx_apply_records(seg, g_step_sidx_pending_motion->data(), (int) g_step_sidx_pending_motion->size(), defer_bvh_sweep);
     g_step_sidx_pending_motion->clear();
     return rc;
@@ -2069,7 +2069,6 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
      * touched-tiles vs BVH-size cost model to choose between per-chunk ancestor walks and a
      * deferred full-BVH sweep so a small spill over the pending cap never sweeps the whole BVH. */
     if(total_expected >= SIDX_PENDING_MOTION_CAP) {
-        GIZMO_GPU_ENSURE_ALL_FRESH();
         std::string bulk_pre_label, bulk_reuse_label, bulk_done_label, bulk_recover_label;
         try {
             bulk_pre_label.assign("sidx_raise_bulk_pre");
@@ -2080,6 +2079,19 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
             seg->rebuild_needed = 1;
             sidx_clear_pending_motion();
             gizmo_request_controlled_stop(7711, "GPU neighbor-index bulk motion could not allocate fence labels",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return;
+        }
+        try {
+            GIZMO_GPU_ENSURE_ALL_FRESH();
+        } catch(...) {
+            try { Kokkos::fence(bulk_recover_label); }
+            catch(...) {
+                gizmo_fatal_fast_exit(7711, "gpu_step_sidx_raise_motion: recovery fence failed after All sync exception");
+            }
+            seg->rebuild_needed = 1;
+            sidx_clear_pending_motion();
+            gizmo_request_controlled_stop(7711, "GPU neighbor-index bulk motion raised an All-mirror sync exception",
                                           __FILE__, __LINE__, __FUNCTION__);
             return;
         }

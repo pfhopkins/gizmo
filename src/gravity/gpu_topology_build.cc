@@ -1337,12 +1337,9 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
 
 
 #if TREE_LEAF_BUCKET_SIZE > 1
-    /* Check every record before anything indexes through one.  These replaced the chain guards that
-     * used to sit in the passes themselves, so they are now the only thing standing between a
-     * miswritten range and a device read at an arbitrary offset; checking here means neither
-     * consumer has to, and neither is the first place a bad range would be noticed.  Reported with
-     * the offending record rather than as a count, because one bad range is a build fault and the
-     * rest tell you nothing further. */
+    /* Early diagnostic check of every leaf-chain record before father assignment and link
+     * materialization run (both consumers also retain range/index guards at dereference sites).
+     * Reports the first offending record and specific failure reason rather than just a count. */
     if(g_leaf_chain_count >= 0 && g_leaf_chain_count <= g_leaf_chain_cap) {
         const int nrec_chk = g_leaf_chain_count;
         const struct LeafChainRecord *chk = g_leaf_chain;
@@ -1382,7 +1379,22 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
             printf("gpu_topology_emit_bfs: leaf_chain_check launch failed\n");
             chk_ok = 0;
         }
-        topo_drain_or_abort(ex, bfs_fence_label, "leaf_chain_check");
+        int chk_fence_ok = 1;
+        try {
+            ex.fence(bfs_fence_label);
+        } catch(const std::exception &e) {
+            printf("gpu_topology_emit_bfs: leaf_chain_check fence failed: %s\n", e.what());
+            chk_fence_ok = 0;
+        } catch(...) {
+            printf("gpu_topology_emit_bfs: leaf_chain_check fence failed\n");
+            chk_fence_ok = 0;
+        }
+        if(!chk_fence_ok) {
+            topo_drain_or_abort(ex, g_topo_counters_recover_lbl, "leaf_chain_check_recover");
+            (void) gizmo_gpu_check_last_error("leaf_chain_check", nrec_chk);
+            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(badrec);
+            return 3;
+        }
         if(!chk_ok || gizmo_gpu_check_last_error("leaf_chain_check", nrec_chk) != 0) {
             Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(badrec);
             return 3;
