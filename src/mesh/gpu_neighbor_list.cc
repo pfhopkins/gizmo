@@ -1835,44 +1835,56 @@ static int sidx_apply_records(gpu_index_segment_t *seg, const SidxRaiseRecord *r
     Kokkos::DefaultExecutionSpace exec;
     for(int k0 = 0; k0 < n; k0 += chunk) {
         const int nk = (n - k0 < chunk) ? n - k0 : chunk;
-        if(src_is_pinned) {
-            Kokkos::View<const SidxRaiseRecord*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hv(records + k0, (size_t) nk);
-            Kokkos::View<SidxRaiseRecord*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dv(d_rec, (size_t) nk);
-            Kokkos::deep_copy(exec, dv, hv);
-        } else if(!gizmo_gpu_copy_to_device_staged(d_rec, records + k0, (size_t) nk * sizeof(SidxRaiseRecord))) {
-            seg->rebuild_needed = 1;
-            return 2;
-        }
-        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace> pol(exec, 0, nk);
-        Kokkos::parallel_for("sidx_raise_members", pol, KOKKOS_LAMBDA(int k) {
-            const SidxRaiseRecord &r = d_rec[k];
-            if(r.j < 0) {return;}
-            const int slot = slot_of[r.j - source_base];
-            if(slot < 0) {return;}
-            if(r.type == SIDX_RAISE_LEFT_POOL) {Kokkos::atomic_store(&pool[slot], -1); return;}
-            struct SidxRaise m;
-            for(int d = 0; d < 3; d++) {m.u_min[d] = r.u_min[d]; m.u_max[d] = r.u_max[d];}
-            if(shear_folds && m.u_min[0] <= m.u_max[0]) {sidx_image_velocity_union(m.u_min, m.u_max, shear_folds[2 * (size_t)slot], shear_folds[2 * (size_t)slot + 1]);}
-            m.rho = r.rho; m.hmax = 0;
-            for(int t = 0; t < TILE_NUM_PTYPES; t++) {m.hmax_by_type[t] = 0;}
-            if(r.type >= 0) {
-                rows[(size_t)slot * SIDX_ROW_WIDTH + 3] = r.r;
-                rows[(size_t)slot * SIDX_ROW_WIDTH + 4] = r.r_drifted;
-                m.hmax = r.r_drifted; m.hmax_by_type[r.type] = r.r_drifted;
-            }
-            sfc_tile_t *tile = &tiles[slot / TILE_TARGET_SIZE];
-            if(!sidx_widen(tile, m)) {return;}
-            Kokkos::atomic_max(looseness, sidx_tile_looseness(*tile));
-            if(!walk_paths) {return;}
-            for(int node = tile->bvh_leaf; node >= 0 && sidx_widen(&bvh[node], m); node = bvh[node].parent) {}
-        });
-        /* Only fence between chunks when reusing the single d_rec buffer for a subsequent chunk, or at the end when not deferring. */
-        if(k0 + chunk < n || !defer_bvh_sweep) {
-            exec.fence("sidx_raise_members");
-            if(gizmo_gpu_check_last_error("sidx_raise_members", nk) != 0) {
+        try {
+            if(src_is_pinned) {
+                Kokkos::View<const SidxRaiseRecord*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hv(records + k0, (size_t) nk);
+                Kokkos::View<SidxRaiseRecord*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dv(d_rec, (size_t) nk);
+                Kokkos::deep_copy(exec, dv, hv);
+            } else if(!gizmo_gpu_copy_to_device_staged(d_rec, records + k0, (size_t) nk * sizeof(SidxRaiseRecord))) {
                 seg->rebuild_needed = 1;
                 return 2;
             }
+            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace> pol(exec, 0, nk);
+            Kokkos::parallel_for("sidx_raise_members", pol, KOKKOS_LAMBDA(int k) {
+                const SidxRaiseRecord &r = d_rec[k];
+                if(r.j < 0) {return;}
+                const int slot = slot_of[r.j - source_base];
+                if(slot < 0) {return;}
+                if(r.type == SIDX_RAISE_LEFT_POOL) {Kokkos::atomic_store(&pool[slot], -1); return;}
+                struct SidxRaise m;
+                for(int d = 0; d < 3; d++) {m.u_min[d] = r.u_min[d]; m.u_max[d] = r.u_max[d];}
+                if(shear_folds && m.u_min[0] <= m.u_max[0]) {sidx_image_velocity_union(m.u_min, m.u_max, shear_folds[2 * (size_t)slot], shear_folds[2 * (size_t)slot + 1]);}
+                m.rho = r.rho; m.hmax = 0;
+                for(int t = 0; t < TILE_NUM_PTYPES; t++) {m.hmax_by_type[t] = 0;}
+                if(r.type >= 0) {
+                    rows[(size_t)slot * SIDX_ROW_WIDTH + 3] = r.r;
+                    rows[(size_t)slot * SIDX_ROW_WIDTH + 4] = r.r_drifted;
+                    m.hmax = r.r_drifted; m.hmax_by_type[r.type] = r.r_drifted;
+                }
+                sfc_tile_t *tile = &tiles[slot / TILE_TARGET_SIZE];
+                if(!sidx_widen(tile, m)) {return;}
+                Kokkos::atomic_max(looseness, sidx_tile_looseness(*tile));
+                if(!walk_paths) {return;}
+                for(int node = tile->bvh_leaf; node >= 0 && sidx_widen(&bvh[node], m); node = bvh[node].parent) {}
+            });
+            /* Only fence between chunks when reusing the single d_rec buffer for a subsequent chunk, or at the end when not deferring. */
+            if(k0 + chunk < n || !defer_bvh_sweep) {
+                exec.fence("sidx_raise_members");
+                if(gizmo_gpu_check_last_error("sidx_raise_members", nk) != 0) {
+                    seg->rebuild_needed = 1;
+                    return 2;
+                }
+            }
+        } catch(const std::exception &) {
+            try { exec.fence("sidx_raise_members_recover"); }
+            catch(const std::exception &) {
+                gizmo_fatal_fast_exit(7711, "sidx_apply_records: recovery fence failed after Kokkos exception");
+            }
+            seg->rebuild_needed = 1;
+            sidx_clear_pending_motion();
+            gizmo_request_controlled_stop(7711, "GPU neighbor-index motion staging raised a device exception",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return 2;
         }
     }
     if(!walk_paths && !defer_bvh_sweep && sidx_widen_all_levels(seg) != 0) {
@@ -1920,12 +1932,26 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
         GIZMO_GPU_ENSURE_ALL_FRESH();
         const double touched_tiles = (total_expected < (size_t) seg->ntiles) ? (double) total_expected : (double) seg->ntiles;
         const int use_bvh_sweep = (touched_tiles * seg->nlevels > SIDX_PATH_WALK_FACTOR * (double)(seg->ntiles + seg->bvh_nnodes)) ? 1 : 0;
+        auto checked_bulk_fence = [&](const char *label, int count) -> int {
+            try {
+                Kokkos::fence(label);
+            } catch(const std::exception &) {
+                try { Kokkos::fence("sidx_raise_bulk_recover"); }
+                catch(const std::exception &) {
+                    gizmo_fatal_fast_exit(7711, "gpu_step_sidx_raise_motion: recovery fence failed after Kokkos exception");
+                }
+                seg->rebuild_needed = 1;
+                sidx_clear_pending_motion();
+                gizmo_request_controlled_stop(7711, "GPU neighbor-index bulk motion fence raised a device exception",
+                                              __FILE__, __LINE__, __FUNCTION__);
+                return 1;
+            }
+            if(gizmo_gpu_check_last_error("sidx_raise_members", count) != 0) {seg->rebuild_needed = 1; return 1;}
+            return 0;
+        };
         if(!g_step_sidx_pending_motion->empty()) {
             if(sidx_flush_pending_motion(idx, /*defer_bvh_sweep=*/use_bvh_sweep) != 0) {return;}
-            if(use_bvh_sweep) {
-                Kokkos::fence("sidx_raise_bulk_pre");
-                if(gizmo_gpu_check_last_error("sidx_raise_members", chunk_max) != 0) {seg->rebuild_needed = 1; return;}
-            }
+            if(use_bvh_sweep && checked_bulk_fence("sidx_raise_bulk_pre", chunk_max) != 0) {return;}
         }
         if(!sidx_raise_ws_ensure(chunk_max)) {seg->rebuild_needed = 1; return;}
         SidxRaiseRecord *h_rec = g_sidx_raise_ws.h_rec;
@@ -1934,10 +1960,7 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
         for(int base = 0; base < n; base += chunk_max) {
             const int nc = (n - base < chunk_max) ? (n - base) : chunk_max;
             int fault = 0;
-            if(any_applied && use_bvh_sweep) {
-                Kokkos::fence("sidx_raise_bulk_reuse");
-                if(gizmo_gpu_check_last_error("sidx_raise_members", chunk_max) != 0) {seg->rebuild_needed = 1; return;}
-            }
+            if(any_applied && use_bvh_sweep && checked_bulk_fence("sidx_raise_bulk_reuse", chunk_max) != 0) {return;}
 #ifdef _OPENMP
             #pragma omp parallel for schedule(static) reduction(|:fault) if(nc >= 1024)
 #endif
@@ -1963,10 +1986,7 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
             if(sidx_apply_records(seg, h_rec, nc, /*defer_bvh_sweep=*/use_bvh_sweep, h_pinned) != 0) {return;}
             any_applied = 1;
         }
-        if(any_applied && use_bvh_sweep) {
-            Kokkos::fence("sidx_raise_bulk_done");
-            if(gizmo_gpu_check_last_error("sidx_raise_members", n) != 0) {seg->rebuild_needed = 1; return;}
-        }
+        if(any_applied && use_bvh_sweep && checked_bulk_fence("sidx_raise_bulk_done", n) != 0) {return;}
         if(use_bvh_sweep && sidx_widen_all_levels(seg) != 0) {seg->rebuild_needed = 1;}
         return;
     }

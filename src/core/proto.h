@@ -774,6 +774,7 @@ void gpu_force_update_release(void);
 void domain_sumcost_release(void);
 void hydro_substep_host_cache_release(void);
 void hydro_substep_dev_pool_trim(void);
+extern "C" int hydro_substep_dev_pool_trim_if_idle(void);
 /* SSOT CPU-OpenMP vs GPU-compact-HBM active-set cutoff for transport subcycling. */
 static inline int hydro_substep_use_host_omp(int n_rows, int64_t n_pairs)
 {
@@ -986,6 +987,7 @@ void let_foreign_leaf_id_release(void);
 #endif
 int domain_topleaf_of_key(peanokey key);                /* top leaf of TopNodes holding key */
 int domain_topleaf_of_position(const double pos[3]);   /* top leaf whose key range holds pos */
+int domain_collect_owned_topleaves(int *out, int cap); /* sorted local owned top-leaf indices */
 peanokey domain_peano_key(int i);                     /* Peano key of particle i: the ONLY host route from a position to a key */
 peanokey peano_hilbert_key(peano1D x, peano1D y, peano1D z, int bits);
 peanokey peano_and_morton_key(peano1D x, peano1D y, peano1D z, int bits, peanokey *morton);

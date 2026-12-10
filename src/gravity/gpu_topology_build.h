@@ -146,6 +146,8 @@ int gpu_topology_grow_retained_paths(void);
  * successor threading and before the tree is written back or exported. */
 int gpu_leaf_chain_assign_fathers(void);
 int gpu_leaf_chain_materialize(void);
+/* Returns 1 if the most recently completed GPU tree build emitted any multi-particle leaf records. */
+int gpu_topology_build_had_multi_particle_leaves(void);
 
 void gpu_topology_build_release(void);
 

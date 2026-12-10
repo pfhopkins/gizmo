@@ -191,7 +191,7 @@ void find_timesteps(void)
     /* Fuse domain_record_step_work + get_timestep + bin computation in a single OpenMP pass
      * over ActiveParticleList. For large active sets (> 25% of NumPart), update particle timebin
      * fields in parallel and rebuild local timebin linked lists rank-locally (zero MPI collectives,
-     * preserving ActiveParticleList and NumForceUpdate untouched) instead of 1.28M serial splices. */
+     * preserving ActiveParticleList and NumForceUpdate untouched). */
     const long n_steps = (long) ActiveParticleList.size();
     const int steps_threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_steps);
     const int records_threaded = steps_threaded || gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) n_steps);

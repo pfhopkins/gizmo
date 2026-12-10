@@ -13,6 +13,10 @@
 #include <string.h>
 #include <limits.h>
 #include <stdlib.h>
+#include <stdio.h>
+#if defined(__linux__)
+#include <sys/statvfs.h>
+#endif
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "mpi_allgatherv_chunked.h"
@@ -204,9 +208,13 @@ int MPI_Sendrecv_into_particle_storage(void *sendbuf0, size_t sendcount, MPI_Dat
  *   - comm == MPI_COMM_WORLD
  *   - total_bytes in [4 MiB, 512 MiB]
  *   - uniform ppn > 1, power-of-2 n_nodes > 1, contiguous-by-node rank layout
- *   - MPI_Win_allocate_shared succeeds with MPI_WIN_UNIFIED on every node
- *     (uses MPI_ERRORS_RETURN on a private node-comm dup & window; note that
- *     OS lazy-commit limits on shared memory are outside MPI error returns).
+ *   - collective preflight verifies shared-memory backing headroom (/dev/shm
+ *     and MemAvailable on Linux) BEFORE calling MPI_Win_allocate_shared, so
+ *     nodes without verified backing stay on the flat exchange without faulting
+ *   - MPI_Win_allocate_shared returns MPI_WIN_UNIFIED with contiguous layout
+ *     on every node (any non-success MPI return fails fast via
+ *     gizmo_fatal_fast_exit using MPI_ERRORS_RETURN on the window and the
+ *     fail-fast handler on the private communicators).
  * ===================================================================== */
 static constexpr uint64_t GIZMO_HIER_SHM_MAX_BYTES = 512ULL * 1024ULL * 1024ULL;
 static int      g_hier_init_done  = 0;
@@ -330,6 +338,60 @@ static void hier_shm_init_once(int ntask, int my_rank)
     g_hier_eligible   = 1;
 }
 
+static int hier_shm_check_backing_cap(uint64_t req_bytes)
+{
+    int local_ok = 0;
+#if defined(__linux__)
+    if(g_hier_local_rank == 0)
+    {
+        struct statvfs vfs;
+        uint64_t shm_avail = 0;
+        int shm_ok = 0;
+        if(statvfs("/dev/shm", &vfs) == 0 && vfs.f_frsize > 0)
+        {
+            const uint64_t b = (uint64_t) vfs.f_bavail;
+            const uint64_t s = (uint64_t) vfs.f_frsize;
+            shm_avail = (b > UINT64_MAX / s) ? UINT64_MAX : (b * s);
+            const uint64_t shm_margin = 64ULL * 1024ULL * 1024ULL;
+            if(shm_avail >= req_bytes && (shm_avail - req_bytes) >= shm_margin)
+                shm_ok = 1;
+        }
+        int mem_ok = 0;
+        FILE *fp = fopen("/proc/meminfo", "r");
+        if(fp)
+        {
+            char line[256];
+            while(fgets(line, sizeof(line), fp))
+            {
+                unsigned long long kb = 0;
+                if(sscanf(line, "MemAvailable: %llu kB", &kb) == 1)
+                {
+                    const uint64_t mem_avail = (kb > UINT64_MAX / 1024ULL) ? UINT64_MAX : ((uint64_t) kb * 1024ULL);
+                    const uint64_t mem_margin = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+                    if(mem_avail >= req_bytes && (mem_avail - req_bytes) >= mem_margin)
+                        mem_ok = 1;
+                    break;
+                }
+            }
+            fclose(fp);
+        }
+        local_ok = (shm_ok && mem_ok) ? 1 : 0;
+    }
+    else
+    {
+        local_ok = 1;
+    }
+#else
+    (void) req_bytes;
+    local_ok = 0;
+#endif
+    int all_ok = 0;
+    const int rc = MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    if(rc != MPI_SUCCESS)
+        gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: backing preflight MPI_Allreduce failed");
+    return all_ok;
+}
+
 static int hier_shm_ensure_cap(uint64_t need_bytes)
 {
     if(need_bytes <= g_hier_shm_cap && g_hier_shm_win != MPI_WIN_NULL && g_hier_shm_base != NULL)
@@ -338,11 +400,17 @@ static int hier_shm_ensure_cap(uint64_t need_bytes)
         return 0;
 
     const uint64_t old_cap = g_hier_shm_cap;
-    hier_shm_win_release();
-
     uint64_t req = (need_bytes + 65535ULL) & ~65535ULL;
     if(old_cap > 0 && req < old_cap * 2ULL) {req = old_cap * 2ULL;}
     if(req > GIZMO_HIER_SHM_MAX_BYTES) {req = GIZMO_HIER_SHM_MAX_BYTES;}
+
+    /* Verify shared-memory backing capacity collectively BEFORE releasing any
+     * existing window or calling MPI_Win_allocate_shared, so systems without
+     * verified /dev/shm + RAM headroom stay safely on the flat exchange. */
+    if(!hier_shm_check_backing_cap(req))
+        return 0;
+
+    hier_shm_win_release();
 
     void *local_ptr = NULL;
     MPI_Win new_win = MPI_WIN_NULL;
@@ -353,6 +421,11 @@ static int hier_shm_ensure_cap(uint64_t need_bytes)
     int rc = MPI_Win_allocate_shared(alloc_sz, 1, MPI_INFO_NULL, g_hier_node_comm, &local_ptr, &new_win);
     if(rc != MPI_SUCCESS || new_win == MPI_WIN_NULL)
         gizmo_fatal_fast_exit(rc ? rc : 90009110, "gizmo_mpi_allgatherv_hier_shm: MPI_Win_allocate_shared failed");
+    /* Windows do not inherit the communicator's error handler; install MPI_ERRORS_RETURN
+     * so every subsequent MPI_Win_* error is caught and routed to gizmo_fatal_fast_exit. */
+    rc = MPI_Win_set_errhandler(new_win, MPI_ERRORS_RETURN);
+    if(rc != MPI_SUCCESS)
+        gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_shm: MPI_Win_set_errhandler failed");
 
     int model_flag = 0;
     void *model_ptr = NULL;

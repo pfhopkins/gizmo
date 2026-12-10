@@ -6516,3 +6516,45 @@ void mysort_domain(void *b, size_t n, size_t s)
   parallel_sort_phdata_domain(arr, n);
 #endif
 }
+
+/* Collect this rank's owned top-leaf indices in ascending order into out[0..cap),
+ * using DomainStartList/DomainEndList segments when available and falling back to
+ * a full DomainTask scan otherwise. If out == NULL, counts owned top-leaves without
+ * writing so callers can size buffers to O(n_owned). */
+int domain_collect_owned_topleaves(int *out, int cap)
+{
+  if(NTopleaves <= 0 || !DomainTask) {return 0;}
+  const int limit = out ? cap : NTopleaves;
+  if(limit <= 0) {return 0;}
+  int count = 0;
+  if(DomainStartList && DomainEndList && All.DomainSegmentsPerRank > 0)
+  {
+    const int segs = All.DomainSegmentsPerRank;
+    for(int m = 0; m < segs && count < limit; m++)
+    {
+      const int s0 = DomainStartList[ThisTask * segs + m];
+      const int s1 = DomainEndList[ThisTask * segs + m];
+      for(int t = s0; t <= s1 && count < limit; t++)
+      {
+        if(t >= 0 && t < NTopleaves && DomainTask[t] == ThisTask)
+        {
+          if(out) {out[count] = t;}
+          count++;
+        }
+      }
+    }
+    if(out && segs > 1 && count > 1) {std::sort(out, out + count);}
+  }
+  else
+  {
+    for(int t = 0; t < NTopleaves && count < limit; t++)
+    {
+      if(DomainTask[t] == ThisTask)
+      {
+        if(out) {out[count] = t;}
+        count++;
+      }
+    }
+  }
+  return count;
+}

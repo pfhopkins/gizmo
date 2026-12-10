@@ -721,13 +721,15 @@ void gravity_note_radius_growth_rates(const int *idx, int n)
     pending_topnodes_ensure();
 #ifdef _OPENMP
     if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n)) {
-        #pragma omp parallel for schedule(static)
+        int bad_rate = 0;
+        #pragma omp parallel for schedule(static) reduction(|:bad_rate)
         for(int k = 0; k < n; k++)
         {
             const int i = idx[k];
             if(i < 0 || i >= NumPart || i >= All.TreeParticleSlots) {continue;}
             if(P[i].Mass <= 0 || !particle_radius_drifts_with_divergence_P(i, P)) {continue;}
             const double rate = particle_radius_growth_rate(i, P);
+            if(!std::isfinite(rate)) {bad_rate |= 1; continue;}
             for(int no = Father[i]; no >= 0; no = Nodes[no].u.d.father)
             {
                 /* Any thread that raises a node continues up its ancestor chain before the OMP barrier,
@@ -742,15 +744,21 @@ void gravity_note_radius_growth_rates(const int *idx, int n)
                 }
             }
         }
+        if(bad_rate) {
+            gizmo_request_controlled_stop(7741, "a particle has a non-finite radius growth rate, so its tree node bound cannot be updated",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
         return;
     }
 #endif
+    int bad_rate = 0;
     for(int k = 0; k < n; k++)
     {
         const int i = idx[k];
         if(i < 0 || i >= NumPart || i >= All.TreeParticleSlots) {continue;}
         if(P[i].Mass <= 0 || !particle_radius_drifts_with_divergence_P(i, P)) {continue;}
         const MyFloat rate = (MyFloat) particle_radius_growth_rate(i, P);
+        if(!std::isfinite((double) rate)) {bad_rate |= 1; continue;}
         for(int no = Father[i]; no >= 0; no = Nodes[no].u.d.father)
         {
             /* A node already bounding the rate has ancestors that do too. */
@@ -758,6 +766,10 @@ void gravity_note_radius_growth_rates(const int *idx, int n)
             Extnodes[no].divVmax = rate;
             if(Nodes[no].u.d.bitflags & (1 << BITFLAG_TOPLEVEL)) {list_pending_topnode(no);}
         }
+    }
+    if(bad_rate) {
+        gizmo_request_controlled_stop(7741, "a particle has a non-finite radius growth rate, so its tree node bound cannot be updated",
+                                      __FILE__, __LINE__, __FUNCTION__);
     }
 #else
     (void) idx; (void) n;   /* without dilation the rate changes only with the divergence, which force_update_hmax folds */

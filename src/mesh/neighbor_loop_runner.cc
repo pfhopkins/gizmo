@@ -2366,10 +2366,10 @@ struct NlrModeATeamPairKernel {
  * none, the Mode-A pair kernels 17-20 % faster on two FIRE problems).  The team width chosen below came out the
  * same with and without the bound in every loop checked on MI250X (the backend reported 1024 lanes unbounded and
  * 64 bounded, both at or above every target, for accumulators from 1 to 760 bytes), so there the compiled code
- * changed and the order of no sum did.  Note that for SYMMETRIC loops whose backend lane bound
- * is 64 (HIP), `nlr_mode_a_team_width` below may select a narrower team width (16 or 32) from the
- * current dispatch's mean row degree to pack 2-4 rows per wavefront, which changes reduction order
- * within floating-point associativity.  The price is occupancy: a kernel that did not spill can use more
+ * changed and the order of no sum did.  Note that for `run_mode_a` SYMMETRIC dispatches on HIP
+ * (64-lane wavefronts), `nlr_mode_a_team_width` below may select a narrower team width (16 or 32)
+ * from the CSR's mean row degree to pack 2-4 rows per wavefront (changing reduction order within
+ * floating-point associativity), while iterative Mode-A dispatches retain the fixed target width.  The price is occupancy: a kernel that did not spill can use more
  * registers than it needs (the sink swallow kernel goes from 111 to 152 vector registers, occupancy 4 -> 1 on
  * MI250X; measured on a STARFORGE run with 761 sinks, its device time was unchanged).  CUDA keeps the unbounded
  * launch: on GB200 the bound removed no spill and gave no measured gain. */
@@ -2488,10 +2488,10 @@ static int nlr_mode_a_team_width(const Functor& f, int num_active = 0, int64_t t
     } else if constexpr (nlr_mode_a_pair_policy<Spec>() == ModeAPairAssignment::RowSerial) {
         return 1;
     } else {
-        /* Cache the hardware legality clamp once per (Spec, kernel); choose the
-         * target width per dispatch using the current CSR's mean row degree so
-         * moderate-degree SYMMETRIC loops (e.g. MFM degree ~28) pack 2-4 rows
-         * per 64-lane wavefront while high-degree SPH/Wendland loops keep width 64. */
+        /* Cache the hardware legality clamp once per (Spec, kernel). When the caller
+         * supplies CSR counts (run_mode_a on HIP), narrow SYMMETRIC team widths by mean
+         * row degree so moderate-degree loops pack 2-4 rows per 64-lane wavefront while
+         * high-degree SPH/Wendland loops and iterative Mode-A dispatches keep width 64. */
         static const int hw_max = nlr_mode_a_team_size_max(f);
         if(hw_max <= 0) { return 1; }
         int target;
@@ -2507,7 +2507,7 @@ static int nlr_mode_a_team_width(const Functor& f, int num_active = 0, int64_t t
             /* Multi-row wavefront packing is HIP-only (64-lane wavefronts; CUDA keeps full 32-lane
              * warps without packing). Narrow SYMMETRIC team width by mean row degree so 2-4 rows
              * pack per wavefront instead of leaving >50% of lanes idle:
-             *   - avg_deg <= 18 and small accum (<= 64 B, e.g. gradients): width 16 (4 rows/wf)
+             *   - avg_deg <= 18 and small accum (<= 64 B):                width 16 (4 rows/wf)
              *   - avg_deg <= 36 (e.g. 3D MFM hydro degree ~28-32):        width 32 (2 rows/wf)
              *   - avg_deg >  36 (high-degree SPH / Wendland):             full width 64. */
             else if(Spec::search_mode != MODE_B_SEARCH_ONEWAY && target > 32 && num_active > 0 && total_pairs >= 0) {

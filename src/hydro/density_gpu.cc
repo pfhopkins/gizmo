@@ -161,6 +161,7 @@ static int g_substep_dev_dyn_cap      = 0;
 static int g_substep_host_dyn_cap     = 0;
 static int g_substep_dev_cells_packed = 0;
 static int g_substep_dev_cells_active = 0;
+static int g_substep_dev_pool_acquiring = 0;
 static int g_substep_allow_later_full_pack = 0;
 static int g_substep_dirty_prefix_max = 0;
 static int g_substep_prepacked_act_rows = 0;
@@ -609,6 +610,22 @@ void hydro_substep_dev_pool_trim(void)
 #endif
 }
 
+extern "C" int hydro_substep_dev_pool_trim_if_idle(void)
+{
+#ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
+    if(g_substep_dev_cells_active != 0 || g_substep_dev_pool_acquiring != 0) {return 0;}
+    bool have_pool = (g_substep_dev_cells != nullptr);
+#ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
+    have_pool = have_pool || (g_substep_dev_geom_cells != nullptr);
+#endif
+    if(!have_pool) {return 0;}
+    hydro_substep_cells_release(false, /*free_dev_pool=*/true);
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 void hydro_substep_host_cache_release(void)
 {
     hydro_substep_dev_cache_release();
@@ -681,6 +698,13 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
 {
     hydro_substep_dev_cache_release();
     if(gizmo_gpu_default_space_is_host() != 0 || (n_rows_all <= 0 && n_rows_later <= 0)) {return;}
+#ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
+    struct AcqGuard {
+        int &flag;
+        explicit AcqGuard(int &f) : flag(f) { flag = 1; }
+        ~AcqGuard() { flag = 0; }
+    } acq_guard(g_substep_dev_pool_acquiring);
+#endif
 
     /* Stage 1 (rank-local, O(csr_rows + csr_pairs)): Frozen CSR in device HBM.
      * Prefer staging the full active CSR [0..n_rows_all) so sub-step 0 and all later
@@ -2006,6 +2030,8 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
     (void)filter_active; (void)slot_stride; (void)slot_stride_len; (void)filter_s_a; (void)filter_s_b;
 #endif
 }
+#else
+extern "C" int hydro_substep_dev_pool_trim_if_idle(void) {return 0;}
 #endif /* TRANSPORT_SUBCYCLE */
 
 static int g_hydro_eval_last_call_had_wakeup = 1;

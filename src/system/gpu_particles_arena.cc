@@ -951,7 +951,9 @@ extern "C" void *gizmo_gpu_alloc_shared(size_t nbytes, const char *label)
     try { return label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(label, nbytes)
                        : Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(nbytes); }
     catch(const std::exception &) {
-        if(particle_staging_pool_trim_if_idle())
+        int trimmed = particle_staging_pool_trim_if_idle();
+        trimmed |= hydro_substep_dev_pool_trim_if_idle();
+        if(trimmed)
         {
             try { return label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(label, nbytes)
                                : Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(nbytes); }
@@ -1042,7 +1044,9 @@ static void *device_alloc_plain(size_t nbytes, const char *label)
     try { return label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_DEVICE_SPACE>(label, nbytes)
                        : Kokkos::kokkos_malloc<GIZMO_KOKKOS_DEVICE_SPACE>(nbytes); }
     catch(const std::exception &) {
-        if(particle_staging_pool_trim_if_idle())
+        int trimmed = particle_staging_pool_trim_if_idle();
+        trimmed |= hydro_substep_dev_pool_trim_if_idle();
+        if(trimmed)
         {
             try { return label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_DEVICE_SPACE>(label, nbytes)
                                : Kokkos::kokkos_malloc<GIZMO_KOKKOS_DEVICE_SPACE>(nbytes); }

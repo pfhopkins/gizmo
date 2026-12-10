@@ -69,27 +69,11 @@
 
 static void let_collect_owned_topleaves(std::vector<int> &out)
 {
-    out.clear();
-    if(DomainStartList && DomainEndList && All.DomainSegmentsPerRank > 0)
-    {
-        const int segs = All.DomainSegmentsPerRank;
-        for(int m = 0; m < segs; m++)
-        {
-            const int s0 = DomainStartList[ThisTask * segs + m];
-            const int s1 = DomainEndList[ThisTask * segs + m];
-            for(int t = s0; t <= s1; t++)
-            {
-                if(t >= 0 && t < NTopleaves && DomainTask[t] == ThisTask) {out.push_back(t);}
-            }
-        }
-        if(segs > 1 && out.size() > 1) {std::sort(out.begin(), out.end());}
-    }
-    else
-    {
-        for(int t = 0; t < NTopleaves; t++)
-        {
-            if(DomainTask[t] == ThisTask) {out.push_back(t);}
-        }
+    const int n_own = domain_collect_owned_topleaves(NULL, 0);
+    out.resize((size_t) n_own);
+    if(n_own > 0) {
+        const int wrote = domain_collect_owned_topleaves(out.data(), n_own);
+        out.resize((size_t) wrote);
     }
 }
 
@@ -237,9 +221,8 @@ static inline int let_target_classify(int i, const int *tl_lookup, int pre_tl, d
     if(Father[i] < 0) {return LET_TARGET_NONE;}
 
     /* Map particle -> the topleaf whose box contains it. When a full-tree GPU build populated
-     * particle_topleaf directly, still verify that the finalized Father[] chain actually reaches
-     * DomainNodeIndex[pre_tl] (preserving exact LET_TARGET_UNBUCKETABLE corruption detection
-     * while eliminating the 8 MB tl_lookup allocation/fill and L3 lookup misses). */
+     * particle_topleaf directly, verify that the finalized Father[] chain reaches
+     * DomainNodeIndex[pre_tl] so LET_TARGET_UNBUCKETABLE detection stays exact. */
     int tl = -1;
     if(tl_lookup)
     {
@@ -368,8 +351,8 @@ static void let_payload_targets(struct LETPerRankPayload *out)
     (void) threaded;
 #endif
 
-    /* Fast path: reuse GPU topology build's particle->topleaf table via one bulk D2H DMA,
-     * avoiding the 8 MB tl_lookup allocation/fill while still verifying Father[] ancestry. */
+    /* Fast path: copy the GPU topology build's particle->topleaf table via one bulk D2H DMA
+     * and verify Father[] ancestry against DomainNodeIndex[pre_tl]. */
     int *tl_lookup = NULL;
     const int have_fast_pt = (n > 0 && gpu_topology_build_copy_particle_topleaf(g_lp_tl, n)) ? 1 : 0;
     if(!have_fast_pt)
@@ -4511,10 +4494,13 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
 #endif
     }
 #if TREE_LEAF_BUCKET_SIZE > 1
-    /* Bulk D2H snapshot of soa->suns_backup into host DRAM once per pack so OpenMP
-     * let_bucket_members() reads L3/DRAM instead of random 32B XGMI loads from HBM. */
+    /* Bulk D2H snapshot of soa->suns_backup into host DRAM once per pack when the current tree
+     * has multi-particle leaves and enough exchange work to amortize the copy, so OpenMP
+     * let_bucket_members() reads host DRAM instead of random device loads. */
     g_let_suns_host_nodes = 0;
-    if(!g_let_pack_oom && n_workers > 0 && n_cover_dest >= 1 && !own_topleaves.empty() && Numnodestree > 0)
+    if(!g_let_pack_oom && n_workers > 0
+       && gpu_topology_build_had_multi_particle_leaves()
+       && n_cover_dest >= 2 && (int) own_topleaves.size() >= 16 && Numnodestree > 0)
     {
         try {
             const size_t need_ints = (size_t) Numnodestree * 8;

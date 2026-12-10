@@ -360,35 +360,18 @@ void build_now(int usable)
             g_widen_allowed[t]  = float_at_or_below(DMIN(raw_widen, max_widen));
             g_growth_allowed[t] = float_at_or_below(DMIN(raw_growth, SOURCE_REACH_MAX_GROWTH_ALLOWANCE));
         }
-        if(DomainStartList && DomainEndList && All.DomainSegmentsPerRank > 0) {
-            const int segs = All.DomainSegmentsPerRank;
-            for(int m = 0; m < segs; m++) {
-                const int s0 = DomainStartList[ThisTask * segs + m];
-                const int s1 = DomainEndList[ThisTask * segs + m];
-                for(int t = s0; t <= s1; t++) {
-                    if(t >= 0 && t < NTopleaves && DomainTask[t] == ThisTask) {
-                        const int no = DomainNodeIndex[t];
-                        OwnLeaf own; own.leaf = t; own.half_len = float_at_or_below(0.5 * (double) Nodes[no].len);
-                        own.recv_first = own.recv_end = 0;
-                        g_own.push_back(own);
-                    }
-                }
-            }
-            if(segs > 1 && g_own.size() > 1) {
-                std::sort(g_own.begin(), g_own.end(),
-                          [](const OwnLeaf &a, const OwnLeaf &b) {return a.leaf < b.leaf;});
-            }
-            for(size_t s = 0; s < g_own.size(); s++) {g_leaf_to_own_slot[(size_t) g_own[s].leaf] = (int) s;}
-        } else {
-            for(int t = 0; t < NTopleaves; t++) {
-                if(DomainTask[t] == ThisTask) {
-                    const int no = DomainNodeIndex[t];
-                    const int slot_idx = (int) g_own.size();
-                    OwnLeaf own; own.leaf = t; own.half_len = float_at_or_below(0.5 * (double) Nodes[no].len);
-                    own.recv_first = own.recv_end = 0;
-                    g_own.push_back(own);
-                    g_leaf_to_own_slot[(size_t) t] = slot_idx;
-                }
+        {
+            const int n_own = domain_collect_owned_topleaves(NULL, 0);
+            std::vector<int> own_ids((size_t) n_own);
+            const int wrote = (n_own > 0) ? domain_collect_owned_topleaves(own_ids.data(), n_own) : 0;
+            g_own.reserve((size_t) wrote);
+            for(int s = 0; s < wrote; s++) {
+                const int t = own_ids[(size_t) s];
+                const int no = DomainNodeIndex[t];
+                OwnLeaf own; own.leaf = t; own.half_len = float_at_or_below(0.5 * (double) Nodes[no].len);
+                own.recv_first = own.recv_end = 0;
+                g_own.push_back(own);
+                g_leaf_to_own_slot[(size_t) t] = s;
             }
         }
         /* pruning sizes of the replicated top-level tree, from the leaves up (children sit above their father in Nodes) */
