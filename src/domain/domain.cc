@@ -20,7 +20,7 @@
 #include "../mesh/gpu_neighbor_list.h" /* gizmo_mark_kernel_radius_dirty_range */
 #include "../gravity/gpu_peano_walk.h"
 #include "../mesh/source_reach_map.h"   /* off from here to the next tree build */
-#include "../system/mpi_allgatherv_chunked.h" /* gizmo_mpi_allgatherv_hier_release_oversized */
+#include "../system/mpi_allgatherv_chunked.h" /* gizmo_mpi_allgatherv_hier_release_retained */
 
 
 /*! Announce that the local particle array was re-indexed: particles were
@@ -728,7 +728,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
 #ifdef TRANSPORT_SUBCYCLE
     hydro_substep_dev_pool_trim();   /* return retained transport HBM pool before decomposition/tree allocations */
 #endif
-    gizmo_mpi_allgatherv_hier_release_oversized(); /* release retained hierarchical SHM window before decomposition allocations */
+    gizmo_mpi_allgatherv_hier_release_retained(); /* release retained hierarchical SHM window before decomposition allocations */
     int i, ret, retsum; size_t bytes, all_bytes; double t0, t1;
     
     /* call first -before- a merge-split, to be sure particles are in the correct order in the tree */
@@ -1052,7 +1052,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
 #ifdef TRANSPORT_SUBCYCLE
     hydro_substep_dev_pool_trim();   /* return retained transport HBM pool before decomposition/tree allocations */
 #endif
-    gizmo_mpi_allgatherv_hier_release_oversized(); /* release retained hierarchical SHM window before decomposition allocations */
+    gizmo_mpi_allgatherv_hier_release_retained(); /* release retained hierarchical SHM window before decomposition allocations */
     int i; size_t bytes; double t0, t1;
 
     /* fall back to full decomposition if persistent state is not available, or if

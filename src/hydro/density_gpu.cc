@@ -1031,11 +1031,12 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
     const int out_rows = want_first_compact ? n_rows_all : n_rows_later;
     /* On sparse-only steps, bound ghost staging by touched pairs (capped at 16384) instead
      * of the full imported ghost pool; larger direct ghost batches chunk cleanly. */
-    const int64_t sparse_gh_lim = (n_pairs_later > 0 && (int64_t)num_ghosts > n_pairs_later)
-        ? n_pairs_later : (int64_t)((num_ghosts > 0) ? num_ghosts : 0);
+    const int64_t gh_avail = (num_ghosts > 0) ? (int64_t)num_ghosts : 0;
+    const int64_t later_pairs_lim = (n_pairs_later > 0) ? n_pairs_later : 0;
+    const int64_t sparse_gh_lim = (gh_avail < later_pairs_lim) ? gh_avail : later_pairs_lim;
     const int gh_budget = first_sparse_only
         ? (int)((sparse_gh_lim < 16384) ? sparse_gh_lim : 16384)
-        : ((num_ghosts > 0) ? num_ghosts : 0);
+        : (int)gh_avail;
     const int dyn_cap  = (n_rows_later > 0) ? (csr_rows + gh_budget) : 1;
     const size_t dyn_bytes   = (size_t)(dyn_cap > 0 ? dyn_cap : 1) * sizeof(struct transport_substep_cell_dyn);
     const size_t out_bytes   = (size_t)out_rows * sizeof(struct transport_substep_out);

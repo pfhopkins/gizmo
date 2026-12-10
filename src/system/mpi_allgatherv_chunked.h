@@ -54,7 +54,11 @@ int gizmo_mpi_allgatherv_hier_shm(const void *sendbuf,
                                   int ntask,
                                   int my_rank,
                                   MPI_Comm comm);
-void gizmo_mpi_allgatherv_hier_release_oversized(void);
+/* Release any retained hierarchical shared-memory window before large non-SHM
+ * allocations or fallbacks. COLLECTIVE across all ranks on every participating
+ * node (enters a node barrier after munmap whenever a mapping is held; no-op
+ * with zero barrier when no mapping is retained). */
+void gizmo_mpi_allgatherv_hier_release_retained(void);
 void gizmo_mpi_allgatherv_hier_finalize(void);
 
 static constexpr uint64_t GIZMO_ALLGATHERV_P2P_DENSE_BYTES    = 4ULL * 1024ULL * 1024ULL;
@@ -180,7 +184,7 @@ static inline void gizmo_mpi_allgatherv_typed(const void *sendbuf,
     /* Rank-uniform oversized MPI_COMM_WORLD gather (> 512 MiB): release any retained
      * node-shared mapping synchronously BEFORE route selection or touching recvbuf. */
     if(comm == MPI_COMM_WORLD && total_bytes > GIZMO_ALLGATHERV_HIER_SHM_MAX_BYTES)
-        gizmo_mpi_allgatherv_hier_release_oversized();
+        gizmo_mpi_allgatherv_hier_release_retained();
     const int is_pow2 = ((ntask & (ntask - 1)) == 0);
     /* Routing depends strictly on recvcounts[] and ntask, which MPI requires all ranks to agree on.
      * Dense non-power-of-2 calls within INT_MAX stay on native MPI_Allgatherv to avoid O(P) ring fallback. */

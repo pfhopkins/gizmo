@@ -4361,7 +4361,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
             const bool orph_will_grow = (sum_orph > 0 && sum_orph > (uint64_t) (g_orphan_all_cap > 0 ? g_orphan_all_cap : 0));
             if(clus_b > GIZMO_ALLGATHERV_HIER_SHM_MAX_BYTES || orph_b > GIZMO_ALLGATHERV_HIER_SHM_MAX_BYTES
                || clus_will_grow || orph_will_grow)
-                gizmo_mpi_allgatherv_hier_release_oversized();
+                gizmo_mpi_allgatherv_hier_release_retained();
         }
         int clus_fail_local = 0, orph_fail_local = 0;
         if(g_cluster_off_cap < NTask + 1) {
@@ -4525,7 +4525,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     /* Release any retained hierarchical shared-memory gather mapping synchronously after the
      * cover gathers finish (including empty-cover steps where pseudodata retained a mapping)
      * so mandatory LET pack and foreign-tree allocations get full node RAM. */
-    gizmo_mpi_allgatherv_hier_release_oversized();
+    gizmo_mpi_allgatherv_hier_release_retained();
     unsigned char **send_per_rank = (unsigned char **) mymalloc("LET_send_perrank", NTask * sizeof(unsigned char *));
     unsigned char **send_kinds_per_rank = (unsigned char **) mymalloc("LET_send_kinds", NTask * sizeof(unsigned char *));
     size_t *send_payload_bytes = (size_t *) mymalloc("LET_send_paybytes", NTask * sizeof(size_t));

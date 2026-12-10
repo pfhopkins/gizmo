@@ -5108,27 +5108,56 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                     }
                 }
                 if(q_exp > 0) {
+                    /* Enforce the host retention cap BEFORE allocating the power-of-two hash
+                     * table (>= 16 B/row): prefer the hash table when it fits, fall back to
+                     * the compact sorted representation (8 B/row) if that fits, and decline
+                     * compact HBM kick preparation if neither fits. */
+                    const size_t base_host_b =
+                        (size_t)g_kick_host_static_cap * sizeof(struct transport_substep_kick_static)
+                        + (size_t)g_kick_host_dyn_cap * sizeof(struct transport_substep_kick_dyn)
+                        + (size_t)g_kick_host_exp_cap * sizeof(struct transport_substep_kick_ghost_export)
+                        + (g_kick_export_rows.capacity() + g_kick_cell_idx.capacity()) * sizeof(int);
+                    const size_t lookup_budget_b = (base_host_b < GIZMO_KICK_HOST_RETAIN_CAP_BYTES)
+                        ? (GIZMO_KICK_HOST_RETAIN_CAP_BYTES - base_host_b) : 0;
+                    const size_t sorted_bytes = (size_t)q_exp * sizeof(std::pair<int, int>);
                     size_t ht_sz = 16;
-                    while(ht_sz < (size_t)q_exp * 2ULL) {ht_sz <<= 1;}
-                    g_kick_exp_ht_key.assign(ht_sz, -1);
-                    g_kick_exp_ht_val.assign(ht_sz, -1);
-                    const uint32_t mask = (uint32_t)(ht_sz - 1);
-                    g_kick_exp_ht_mask = mask;
-                    int exp_probe_exceeded = 0;
-                    for(int q = 0; q < q_exp; q++) {
-                        const int ci = active_indices[g_kick_export_rows[(size_t)q]];
-                        uint32_t h = gizmo_hash_slot_u32(ci) & mask;
-                        int probes = 0;
-                        while(g_kick_exp_ht_key[h] != -1) {
-                            if(++probes >= KICK_HT_MAX_PROBE) {exp_probe_exceeded = 1; break;}
-                            h = (h + 1u) & mask;
+                    while(ht_sz < (size_t)q_exp * 2ULL && ht_sz <= (SIZE_MAX >> 1)) {ht_sz <<= 1;}
+                    const bool ht_sz_ok = (ht_sz >= (size_t)q_exp * 2ULL)
+                                       && (ht_sz <= (size_t)UINT32_MAX)
+                                       && (ht_sz <= SIZE_MAX / (2ULL * sizeof(int)));
+                    const size_t ht_bytes = ht_sz_ok ? (ht_sz * 2ULL * sizeof(int)) : SIZE_MAX;
+                    int use_sorted_lookup = 0;
+                    if(ht_bytes <= lookup_budget_b) {
+                        std::vector<std::pair<int, int>>().swap(g_kick_exp_sorted);
+                        g_kick_exp_ht_key.assign(ht_sz, -1);
+                        g_kick_exp_ht_val.assign(ht_sz, -1);
+                        const uint32_t mask = (uint32_t)(ht_sz - 1);
+                        g_kick_exp_ht_mask = mask;
+                        for(int q = 0; q < q_exp; q++) {
+                            const int ci = active_indices[g_kick_export_rows[(size_t)q]];
+                            uint32_t h = gizmo_hash_slot_u32(ci) & mask;
+                            int probes = 0;
+                            while(g_kick_exp_ht_key[h] != -1) {
+                                if(++probes >= KICK_HT_MAX_PROBE) {use_sorted_lookup = 1; break;}
+                                h = (h + 1u) & mask;
+                            }
+                            if(use_sorted_lookup) {break;}
+                            g_kick_exp_ht_key[h] = ci;
+                            g_kick_exp_ht_val[h] = q;
                         }
-                        if(exp_probe_exceeded) {break;}
-                        g_kick_exp_ht_key[h] = ci;
-                        g_kick_exp_ht_val[h] = q;
-                    }
-                    if(exp_probe_exceeded) {
+                    } else if(sorted_bytes <= lookup_budget_b) {
+                        use_sorted_lookup = 1;
+                    } else {
+                        g_kick_export_rows.clear();
                         transport_substep_kick_exp_lookup_release();
+                        return 0;
+                    }
+                    if(use_sorted_lookup) {
+                        transport_substep_kick_exp_lookup_release();
+                        if(sorted_bytes > lookup_budget_b) {
+                            g_kick_export_rows.clear();
+                            return 0;
+                        }
                         g_kick_exp_sorted.reserve((size_t)q_exp);
                         for(int q = 0; q < q_exp; q++) {
                             g_kick_exp_sorted.push_back(std::make_pair(active_indices[g_kick_export_rows[(size_t)q]], q));

@@ -966,7 +966,7 @@ static int hier_shm_ensure_cap(uint64_t need_bytes)
 }
 #endif /* defined(__linux__) && defined(SYS_memfd_create) */
 
-void gizmo_mpi_allgatherv_hier_release_oversized(void)
+void gizmo_mpi_allgatherv_hier_release_retained(void)
 {
 #if defined(__linux__) && defined(SYS_memfd_create)
     hier_shm_win_release_sync();
