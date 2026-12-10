@@ -2542,6 +2542,19 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
         bool first_kernel_fenced = false;
         std::vector<int> wakeup_rows;
         if(num_active > 0) {
+            /* Pre-allocate fence labels BEFORE any async wakeup fills or kernel launch so
+             * label failure never frees in-flight buffers and recovery fencing never allocates. */
+            std::string first_k_lbl, first_err_lbl;
+            try {
+                first_k_lbl.assign("hydro_substep_first_compact_kernel");
+                first_err_lbl.assign("hydro_substep_first_compact_recover");
+            } catch(...) {
+                gizmo_request_controlled_stop(90009001,
+                    "hydro_evaluate_gpu: could not allocate fence labels for first-pass compact kernel",
+                    __FILE__, __LINE__, __FUNCTION__);
+                hydro_substep_first_geom_release(false, /*already_fenced=*/false, /*free_dev_geom=*/true);
+                return;
+            }
             const bool check_wakeup = (g_substep_first_any_inactive_local != 0);
             int *d_tb_active = g_substep_first_tb_active;
             unsigned char *d_row_wakeup = g_substep_first_row_wakeup;
@@ -2551,11 +2564,6 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                     gpu_particles_arena_invalidate();
                     return;
                 }
-                Kokkos::DefaultExecutionSpace exec;
-                Kokkos::View<unsigned char *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> v_rw(d_row_wakeup, (size_t)num_active);
-                Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> v_aw(d_any_wakeup, 1);
-                Kokkos::deep_copy(exec, v_rw, (unsigned char)0);
-                Kokkos::deep_copy(exec, v_aw, 0);
             }
 
             const int64_t *offsets   = g_substep_dev_offsets;
@@ -2734,21 +2742,17 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                     Kokkos::atomic_store(k_any_wakeup, 1);
                 }
             };
-            /* Pre-allocate fence labels and guard launch/fence/error-check on all backends so
-             * a device launch/fence exception never escapes before ghost writeback. */
-            std::string first_k_lbl, first_err_lbl;
-            try {
-                first_k_lbl.assign("hydro_substep_first_compact_kernel");
-                first_err_lbl.assign("hydro_substep_first_compact_recover");
-            } catch(...) {
-                gizmo_request_controlled_stop(90009001,
-                    "hydro_evaluate_gpu: could not allocate fence labels for first-pass compact kernel",
-                    __FILE__, __LINE__, __FUNCTION__);
-                hydro_substep_first_geom_release(false, /*already_fenced=*/true, /*free_dev_geom=*/true);
-                return;
-            }
+            /* Guard async wakeup fills, kernel launch, fence, and error-check in one scope
+             * on all backends so exceptions never escape or free in-flight wakeup buffers. */
             int first_err = 0;
             try {
+                if(check_wakeup) {
+                    Kokkos::DefaultExecutionSpace exec;
+                    Kokkos::View<unsigned char *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> v_rw(d_row_wakeup, (size_t)num_active);
+                    Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> v_aw(d_any_wakeup, 1);
+                    Kokkos::deep_copy(exec, v_rw, (unsigned char)0);
+                    Kokkos::deep_copy(exec, v_aw, 0);
+                }
 #ifdef __HIPCC__
                 Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 2>> first_pol(0, num_active);
                 Kokkos::parallel_for(first_k_lbl, first_pol, first_body);
