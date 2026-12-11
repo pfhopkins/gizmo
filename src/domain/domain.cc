@@ -4464,25 +4464,86 @@ static struct domain_segments_data
  *domainAssign;
 
 
-/* One balance queue: the tasks that can still take a segment, ordered by their current total of one balanced quantity, lowest
-   first; among equal totals the task that reached its total earliest comes first (stamp = order of insertion).  A sorted set
-   rather than a list re-sorted by walking it: assigning a segment re-files one task in O(log NTask), where the walk passed every
-   task already loaded -- quadratic in the rank count over a decomposition. */
+/* One balance queue: flat indexed binary min-heap of tasks that can still take a segment,
+   ordered by (value, stamp) lowest first — bit-exact equivalent of std::set<balance_queue_entry>
+   with zero per-mutation heap allocations and contiguous L1-resident storage. */
 struct balance_queue_entry
 {
   double value;
   long long stamp;
   int task;
 };
-struct balance_queue_order
+static inline bool balance_queue_less(const balance_queue_entry &a, const balance_queue_entry &b)
 {
-  bool operator()(const balance_queue_entry &a, const balance_queue_entry &b) const
+  if(a.value != b.value) {return a.value < b.value;}
+  return a.stamp < b.stamp;
+}
+struct DomainBalanceHeap
+{
+  std::vector<balance_queue_entry> heap;
+  std::vector<int> pos;
+  void init_zero(int ntask)
   {
-    if(a.value != b.value) {return a.value < b.value;}
-    return a.stamp < b.stamp;
+    heap.resize((size_t)ntask);
+    pos.resize((size_t)ntask);
+    for(int ta = 0; ta < ntask; ta++) {
+      heap[(size_t)ta] = {0.0, (long long)ta, ta};
+      pos[(size_t)ta] = ta;
+    }
+  }
+  inline void swap_idx(int i, int j)
+  {
+    balance_queue_entry tmp = heap[(size_t)i];
+    heap[(size_t)i] = heap[(size_t)j];
+    heap[(size_t)j] = tmp;
+    pos[(size_t)heap[(size_t)i].task] = i;
+    pos[(size_t)heap[(size_t)j].task] = j;
+  }
+  inline void sift_up(int i)
+  {
+    while(i > 0) {
+      int p = (i - 1) >> 1;
+      if(!balance_queue_less(heap[(size_t)i], heap[(size_t)p])) {break;}
+      swap_idx(i, p);
+      i = p;
+    }
+  }
+  inline void sift_down(int i)
+  {
+    const int n = (int)heap.size();
+    for(;;) {
+      int l = (i << 1) + 1;
+      if(l >= n) {break;}
+      int best = (l + 1 < n && balance_queue_less(heap[(size_t)(l + 1)], heap[(size_t)l])) ? (l + 1) : l;
+      if(!balance_queue_less(heap[(size_t)best], heap[(size_t)i])) {break;}
+      swap_idx(i, best);
+      i = best;
+    }
+  }
+  inline void update_or_erase(int task, double new_val, long long new_stamp, bool keep)
+  {
+    int idx = pos[(size_t)task];
+    if(idx < 0) {return;}
+    if(keep) {
+      heap[(size_t)idx].value = new_val;
+      heap[(size_t)idx].stamp = new_stamp;
+      sift_up(idx);
+      sift_down(pos[(size_t)task]);
+    } else {
+      int last = (int)heap.size() - 1;
+      if(idx != last) {
+        heap[(size_t)idx] = heap[(size_t)last];
+        pos[(size_t)heap[(size_t)idx].task] = idx;
+      }
+      heap.pop_back();
+      pos[(size_t)task] = -1;
+      if(idx < (int)heap.size()) {
+        sift_up(idx);
+        sift_down(pos[(size_t)heap[(size_t)idx].task]);
+      }
+    }
   }
 };
-typedef std::set<balance_queue_entry, balance_queue_order> balance_queue;
 
 struct tasklist_data
 {
@@ -4625,33 +4686,35 @@ void domain_assign_load_or_work_balanced(int mode, int multipledomains)
 
   qsort(domainAssign, multipledomains * NTask, sizeof(struct domain_segments_data), domain_sort_load);
 
-  /* initialize queues (4 queues: work, load, active gas, gas memory), every task at zero in task order */
-  std::vector<balance_queue> queues(N_DOMAINDECOMP_QUEUES);
-  std::vector<std::vector<balance_queue_entry>> queue_entry(N_DOMAINDECOMP_QUEUES, std::vector<balance_queue_entry>(NTask));
-  long long queue_stamp = 0;
-  for(ta = 0; ta < NTask; ta++)
-    {
-      for(q = 0; q < N_DOMAINDECOMP_QUEUES; q++)
-        {
-          queue_entry[q][ta].value = 0; queue_entry[q][ta].stamp = queue_stamp; queue_entry[q][ta].task = ta;
-          queues[q].insert(queues[q].end(), queue_entry[q][ta]);
-        }
-      queue_stamp++;
-    }
+  /* initialize queues (4 flat indexed min-heaps: work, load, active gas, gas memory), every task at zero in task order */
+  std::vector<DomainBalanceHeap> queues(N_DOMAINDECOMP_QUEUES);
+  for(q = 0; q < N_DOMAINDECOMP_QUEUES; q++) {queues[q].init_zero(NTask);}
+  long long queue_stamp = (long long)NTask;
 
-  /* The task a segment goes to from one queue: its least-loaded task, or under the memory cap the first one in queue order the
-     segment fits on (the least-loaded one when none fits, accepting the overload rather than stopping).  A queue holds only
-     tasks with room for another segment.  Only that memory-cap search walks the queue; the ordinary pick is its first entry. */
+  /* The task a segment goes to from one queue: its least-loaded task (heap[0]), or under the memory cap the
+     minimum-(value,stamp) live task the segment fits on (returning heap[0] when none fits, accepting overload
+     rather than stopping). Comparing keys before reading tasklist avoids unnecessary cache misses on the rare
+     cap-bound fallback while preserving exact std::set traversal order. */
   auto queue_target = [&](int qq, int seg) -> int {
-      balance_queue::const_iterator it = queues[qq].begin();
-      int chosen = it->task;
+      const auto &h = queues[qq].heap;
+      const int chosen = h[0].task;
       if(mode == 1 && (tasklist[chosen].load + domainAssign[seg].load > max_load_per_task || tasklist[chosen].load_gas + domainAssign[seg].load_gas > max_gasload_per_task))
         {
-          for(++it; it != queues[qq].end(); ++it)
+          const int sz = (int)h.size();
+          int best_t = -1;
+          balance_queue_entry best_e = {0.0, 0, -1};
+          for(int idx = 1; idx < sz; idx++)
             {
-              const int t = it->task;
-              if(tasklist[t].load + domainAssign[seg].load <= max_load_per_task && tasklist[t].load_gas + domainAssign[seg].load_gas <= max_gasload_per_task) {return t;}
+              const balance_queue_entry &e = h[(size_t)idx];
+              if(best_t >= 0 && !balance_queue_less(e, best_e)) {continue;}
+              const int t = e.task;
+              if(tasklist[t].load + domainAssign[seg].load <= max_load_per_task && tasklist[t].load_gas + domainAssign[seg].load_gas <= max_gasload_per_task)
+                {
+                  best_t = t;
+                  best_e = e;
+                }
             }
+          if(best_t >= 0) {return best_t;}
         }
       return chosen;
   };
@@ -4741,9 +4804,7 @@ void domain_assign_load_or_work_balanced(int mode, int multipledomains)
 	      value = 0;
 	      break;
 	    }
-	  queues[q].erase(queue_entry[q][target]);
-	  queue_entry[q][target].value = value; queue_entry[q][target].stamp = queue_stamp;
-	  if(tasklist[target].count < multipledomains) {queues[q].insert(queue_entry[q][target]);}
+	  queues[q].update_or_erase(target, value, queue_stamp, tasklist[target].count < multipledomains);
 	}
       queue_stamp++;
     }
@@ -4848,15 +4909,63 @@ void domain_assign_load_or_work_balanced(int mode, int multipledomains)
       };
       std::vector<double> task_share(NTask);
       for(int t = 0; t < NTask; t++) {task_share[t] = share_after(t, -1, -1);}
-      /* every task's score, largest first, ties to the lower task number; a swap re-files its two tasks rather than re-ranking all */
-      struct score_order {bool operator()(const std::pair<double,int> &a, const std::pair<double,int> &b) const {return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);}};
-      std::set<std::pair<double,int>, score_order> score_rank;
-      for(int t = 0; t < NTask; t++) {score_rank.insert(std::make_pair(task_share[t], t));}
+      /* Flat indexed binary max-heap of task scores (largest first, ties to lower task number):
+         in-place O(log NTask) updates per swap with zero allocations and O(1) exact top-3 extraction. */
+      auto score_better = [](const std::pair<double, int> &a, const std::pair<double, int> &b) -> bool {
+          return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+      };
+      std::vector<std::pair<double, int>> score_heap((size_t)NTask);
+      std::vector<int> score_pos((size_t)NTask);
+      for(int t = 0; t < NTask; t++) {score_heap[(size_t)t] = std::make_pair(task_share[t], t); score_pos[(size_t)t] = t;}
+      auto score_swap = [&](int i, int j) {
+          std::pair<double, int> tmp = score_heap[(size_t)i];
+          score_heap[(size_t)i] = score_heap[(size_t)j];
+          score_heap[(size_t)j] = tmp;
+          score_pos[(size_t)score_heap[(size_t)i].second] = i;
+          score_pos[(size_t)score_heap[(size_t)j].second] = j;
+      };
+      auto score_sift_up = [&](int i) {
+          while(i > 0) {
+              int p = (i - 1) >> 1;
+              if(!score_better(score_heap[(size_t)i], score_heap[(size_t)p])) {break;}
+              score_swap(i, p);
+              i = p;
+          }
+      };
+      auto score_sift_down = [&](int i) {
+          const int n = (int)score_heap.size();
+          for(;;) {
+              int l = (i << 1) + 1;
+              if(l >= n) {break;}
+              int best = (l + 1 < n && score_better(score_heap[(size_t)(l + 1)], score_heap[(size_t)l])) ? (l + 1) : l;
+              if(!score_better(score_heap[(size_t)best], score_heap[(size_t)i])) {break;}
+              score_swap(i, best);
+              i = best;
+          }
+      };
+      for(int i = (NTask >> 1) - 1; i >= 0; i--) {score_sift_down(i);}
+      auto score_update = [&](int t, double val) {
+          int idx = score_pos[(size_t)t];
+          score_heap[(size_t)idx].first = val;
+          score_sift_up(idx);
+          score_sift_down(score_pos[(size_t)t]);
+      };
       int top[3] = {-1, -1, -1};   /* the three tasks holding the largest scores, largest first */
       auto rank_top = [&]() {
           top[0] = top[1] = top[2] = -1;
-          int m = 0;
-          for(auto it = score_rank.begin(); it != score_rank.end() && m < 3; ++it, ++m) {top[m] = it->second;}
+          const int sz = (int)score_heap.size();
+          if(sz < 1) {return;}
+          top[0] = score_heap[0].second;
+          if(sz < 2) {return;}
+          const int i1 = (sz >= 3 && score_better(score_heap[2], score_heap[1])) ? 2 : 1;
+          top[1] = score_heap[(size_t)i1].second;
+          if(sz < 3) {return;}
+          int best_idx = 3 - i1;
+          const int c1 = (i1 << 1) + 1;
+          const int c2 = c1 + 1;
+          if(c1 < sz && score_better(score_heap[(size_t)c1], score_heap[(size_t)best_idx])) {best_idx = c1;}
+          if(c2 < sz && score_better(score_heap[(size_t)c2], score_heap[(size_t)best_idx])) {best_idx = c2;}
+          top[2] = score_heap[(size_t)best_idx].second;
       };
       rank_top();
       double current_imbalance = task_share[top[0]];
@@ -4912,10 +5021,10 @@ void domain_assign_load_or_work_balanced(int mode, int multipledomains)
               task_segs[task_off[t2] + p2] = s1; seg_pos[s1] = p2;
               domainAssign[s1].task = t2;
               domainAssign[s2].task = t1;
-              score_rank.erase(std::make_pair(task_share[t1], t1)); score_rank.erase(std::make_pair(task_share[t2], t2));
               task_share[t1] = share_after(t1, -1, -1);
               task_share[t2] = share_after(t2, -1, -1);
-              score_rank.insert(std::make_pair(task_share[t1], t1)); score_rank.insert(std::make_pair(task_share[t2], t2));
+              score_update(t1, task_share[t1]);
+              score_update(t2, task_share[t2]);
               rank_top();
               current_imbalance = task_share[top[0]];
               nswaps_accepted++;
@@ -6288,7 +6397,7 @@ void domain_sumCost_ex(int skip_walk_toptree)
     MPI_Allreduce(local_domainWorkGas, domainWorkGas, NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
     if(NTopleaves <= INT_MAX / 2)
     {
-      MPI_Allreduce(MPI_IN_PLACE, local_count_pair, 2 * NTopleaves, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+      gizmo_mpi_allreduce_sum_hier_int_inplace(local_count_pair, 2 * NTopleaves);
       memcpy(domainCount,    local_domainCount,    (size_t) NTopleaves * sizeof(int));
       memcpy(domainCountGas, local_domainCountGas, (size_t) NTopleaves * sizeof(int));
     }

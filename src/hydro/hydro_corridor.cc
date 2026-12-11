@@ -286,15 +286,27 @@ bool gizmo_hydro_corridor_csr_arrays(const int **rows, int *n_rows, const int64_
     return true;
 }
 
-static void corridor_refresh(const char *stage, bool values_current, const struct ghost_compact_record *rec);
+static int corridor_active_gas_ghost_pred(int slot, const void *ctx)
+{
+    (void)ctx;
+    return (P[slot].Type == 0 && TimeBinActive[P[slot].TimeBin]) ? 1 : 0;
+}
 
-void gizmo_hydro_corridor_refresh_ghost_values(const char *stage) {corridor_refresh(stage, false, NULL);}
+static void corridor_refresh(const char *stage, bool values_current,
+                             const struct ghost_compact_record *rec,
+                             bool active_gas_only);
 
-void gizmo_hydro_corridor_refresh_ghost_values_compact(const char *stage, const struct ghost_compact_record *rec) {corridor_refresh(stage, false, rec);}
+void gizmo_hydro_corridor_refresh_ghost_values(const char *stage) {corridor_refresh(stage, false, NULL, false);}
 
-void gizmo_hydro_corridor_revalidate_ghost_pool(const char *stage) {corridor_refresh(stage, true, NULL);}
+void gizmo_hydro_corridor_refresh_ghost_values_compact(const char *stage, const struct ghost_compact_record *rec) {corridor_refresh(stage, false, rec, false);}
 
-static void corridor_refresh(const char *stage, bool values_current, const struct ghost_compact_record *rec)
+void gizmo_hydro_corridor_refresh_ghost_values_compact_active_gas(const char *stage, const struct ghost_compact_record *rec) {corridor_refresh(stage, false, rec, true);}
+
+void gizmo_hydro_corridor_revalidate_ghost_pool(const char *stage) {corridor_refresh(stage, true, NULL, false);}
+
+static void corridor_refresh(const char *stage, bool values_current,
+                             const struct ghost_compact_record *rec,
+                             bool active_gas_only)
 {
     /* No-op unless the corridor owns a published Mode-A view this step —
      * Mode B / fallback paths keep their own refresh semantics. At NTask==1
@@ -317,7 +329,14 @@ static void corridor_refresh(const char *stage, bool values_current, const struc
     MPI_Allreduce(MPI_IN_PLACE, &same_pool, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);   /* both paths are collective */
     if(same_pool && values_current) {return;}
     if(same_pool) {
-        int refresh_rc = rec ? ghost_refresh_values_compact(rec) : ghost_refresh_values();
+        int refresh_rc;
+        if(rec && active_gas_only && All.HighestActiveTimeBin < All.HighestOccupiedTimeBin) {
+            refresh_rc = ghost_refresh_values_compact_filtered(rec, corridor_active_gas_ghost_pred, NULL);
+        } else if(rec) {
+            refresh_rc = ghost_refresh_values_compact(rec);
+        } else {
+            refresh_rc = ghost_refresh_values();
+        }
         if(refresh_rc == GHOST_REFRESH_OK) {
             return;
         }

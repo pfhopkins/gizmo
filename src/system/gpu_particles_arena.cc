@@ -1399,6 +1399,126 @@ extern "C" int gizmo_gpu_copy_to_device_staged(void *dst_device, const void *src
     return 1;
 }
 
+extern "C" int gizmo_gpu_copy_to_device_staged_batch(const struct gizmo_gpu_copy_region *regions, int n_regions)
+{
+    if(!regions || n_regions <= 0) {return 1;}
+    size_t total_bytes = 0;
+    for(int r = 0; r < n_regions; r++) {
+        if(regions[r].nbytes == 0) {continue;}
+        if(regions[r].nbytes > SIZE_MAX - total_bytes) {total_bytes = SIZE_MAX; break;}
+        total_bytes += regions[r].nbytes;
+    }
+    if(total_bytes == 0) {return 1;}
+    /* Small-size bypass: avoid triggering the first 64 MiB pinned staging allocation
+     * on tiny steps, and fall back cleanly on host-only / staging-OOM builds. */
+    if(total_bytes < COPY_STAGING_MIN_BYTES || !gizmo_gpu_copy_staging_ensure()) {
+        for(int r = 0; r < n_regions; r++) {
+            if(regions[r].nbytes == 0) {continue;}
+            if(!gizmo_gpu_copy_to_device_staged(regions[r].dst_device, regions[r].src_host, regions[r].nbytes)) {
+                return 0;
+            }
+        }
+        return 1;
+    }
+    Kokkos::DefaultExecutionSpace exec;
+    auto fail_batch = [&](const char *msg) -> int {
+        try {
+            exec.fence("gizmo_gpu_copy_to_device_staged_batch_err");
+        } catch(const std::exception &e) {
+            char fmsg[256];
+            snprintf(fmsg, sizeof(fmsg), "%s (recovery fence failed: %s)", msg, e.what());
+            gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+        }
+        if(g_copy_staging_ev_ready) {
+            g_copy_staging_ev[0].destroy();
+            g_copy_staging_ev[1].destroy();
+            g_copy_staging_ev_ready = 0;
+        }
+        gizmo_request_controlled_stop(90009001, msg, __FILE__, __LINE__, __FUNCTION__);
+        return 0;
+    };
+    int slot = 0;
+    size_t slot_used = 0;
+    int in_flight[2] = {0, 0};
+    int ev_ok[2] = {0, 0};
+    auto retire_slot = [&]() -> int {
+        if(slot_used == 0) {return 1;}
+        ev_ok[slot] = (g_copy_staging_ev_ready && g_copy_staging_ev[slot].record(exec) == 0) ? 1 : 0;
+        if(!ev_ok[slot]) {
+            try { exec.fence("gizmo_gpu_copy_to_device_staged_batch"); }
+            catch(const std::exception &) {
+                return fail_batch("gizmo_gpu_copy_to_device_staged_batch: fallback fence failed");
+            }
+        }
+        in_flight[slot] = ev_ok[slot];
+        slot ^= 1;
+        slot_used = 0;
+        return 1;
+    };
+    auto acquire_slot = [&]() -> int {
+        if(!in_flight[slot]) {return 1;}
+        if(ev_ok[slot]) {
+            if(g_copy_staging_ev[slot].synchronize() != 0) {
+                return fail_batch("gizmo_gpu_copy_to_device_staged_batch: event synchronize failed");
+            }
+        } else {
+            try { exec.fence("gizmo_gpu_copy_to_device_staged_batch"); }
+            catch(const std::exception &) {
+                return fail_batch("gizmo_gpu_copy_to_device_staged_batch: fence failed");
+            }
+        }
+        in_flight[slot] = 0;
+        ev_ok[slot] = 0;
+        return 1;
+    };
+    constexpr size_t kAlign = 64;
+    for(int r = 0; r < n_regions; r++) {
+        const size_t rbytes = regions[r].nbytes;
+        if(rbytes == 0) {continue;}
+        char *const dst_base = (char *) regions[r].dst_device;
+        const char *const src_base = (const char *) regions[r].src_host;
+        for(size_t off = 0; off < rbytes; ) {
+            const size_t aligned_used = (slot_used + (kAlign - 1)) & ~(kAlign - 1);
+            if(aligned_used >= g_copy_staging_slot_bytes) {
+                if(!retire_slot()) {return 0;}
+            } else {
+                slot_used = aligned_used;
+            }
+            if(slot_used == 0 && !acquire_slot()) {return 0;}
+            const size_t avail = g_copy_staging_slot_bytes - slot_used;
+            const size_t rem = rbytes - off;
+            const size_t n = (rem < avail) ? rem : avail;
+            char *const dst_s = (char *) g_copy_staging[slot] + slot_used;
+            const long npieces = (long) ((n + COPY_STAGING_PIECE_BYTES - 1) / COPY_STAGING_PIECE_BYTES);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(npieces > 1)
+#endif
+            for(long q = 0; q < npieces; q++) {
+                const size_t a = (size_t) q * COPY_STAGING_PIECE_BYTES;
+                const size_t m = (n - a < COPY_STAGING_PIECE_BYTES) ? n - a : COPY_STAGING_PIECE_BYTES;
+                memcpy(dst_s + a, src_base + off + a, m);
+            }
+            try {
+                Kokkos::deep_copy(exec,
+                                  Kokkos::View<char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(dst_base + off, n),
+                                  Kokkos::View<const char*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(dst_s, n));
+            } catch(const std::exception &) {
+                return fail_batch("gizmo_gpu_copy_to_device_staged_batch: staged H2D copy failed");
+            }
+            slot_used += n;
+            off += n;
+            if(slot_used >= g_copy_staging_slot_bytes) {
+                if(!retire_slot()) {return 0;}
+            }
+        }
+    }
+    try { exec.fence("gizmo_gpu_copy_to_device_staged_batch"); }
+    catch(const std::exception &) {
+        return fail_batch("gizmo_gpu_copy_to_device_staged_batch: final fence failed");
+    }
+    return 1;
+}
+
 extern "C" void gizmo_gpu_copy_staging_release(void)
 {
     if(!g_copy_staging[0] && !g_copy_staging[1]) {return;}

@@ -48,6 +48,7 @@ double mpi_report_comittable_memory(long long BaseMem, int verbose);
 int report_node_memory_headroom(long long *avail_kb, long long *commit_headroom_kb);
 int gizmo_node_headroom_admits(long long bytes_this_rank);
 int gizmo_device_has_room(size_t bytes, double fraction);
+int gizmo_tree_speculative_grow_fits(size_t host_bytes, size_t dev_bytes);
 void gizmo_kept_list_grow(long long delta_bytes);
 void gizmo_kept_list_note_refused(long long bytes);
 long long report_comittable_memory(long long *MemTotal,
@@ -493,9 +494,12 @@ void particle_receive_staging_init(void);   /* allocates the staging buffer wher
 int getNodeCount(void);
 void gizmo_node_comm_init(void);
 extern MPI_Comm GizmoNodeComm;
+extern MPI_Comm GizmoNodeLeaderComm;
 extern int GizmoNodeRankOfTask;
 extern int GizmoRanksThisNode;
 extern int GizmoNodeCount;
+extern int GizmoHierCommEnabled;
+void gizmo_mpi_allreduce_sum_hier_int_inplace(int *buf, int count);
 /* Allocation families the memory ledger tracks outside the central Base arena.
    Each family updates its byte counter at its own allocation seam. */
 enum {
@@ -701,6 +705,8 @@ extern "C" void  gizmo_gpu_free_device_unfenced(void *ptr);                     
 extern "C" void  gizmo_gpu_fence_device(void);                                                  /* unconditional device-wide Kokkos::fence() for host TUs */
 extern "C" void  gizmo_gpu_copy_to_device(void *dst_device, const void *src_host, size_t nbytes); /* blocking bulk copies between */
 extern "C" int   gizmo_gpu_copy_to_device_staged(void *dst_device, const void *src_host, size_t nbytes); /* returns 1 on success, 0 on transfer/sync failure (with controlled stop requested); stages large pageable copies through persistent page-locked slots */
+struct gizmo_gpu_copy_region { void *dst_device; const void *src_host; size_t nbytes; };
+extern "C" int   gizmo_gpu_copy_to_device_staged_batch(const struct gizmo_gpu_copy_region *regions, int n_regions); /* batches multiple separate H2D device targets through the 2-slot pinned staging ring behind one trailing fence */
 extern "C" int   gizmo_gpu_copy_from_device_staged(void *dst_host, const void *src_device, size_t nbytes); /* returns 1 on success, 0 on transfer/sync failure; stages large pageable D2H copies through persistent page-locked slots */
 extern "C" int   gizmo_gpu_copy_staging_get_slots(void **slot0_out, void **slot1_out, size_t *slot_bytes_out); /* returns 1 + two 32 MiB pinned staging slots if available (0 on host/OOM) */
 extern "C" void  gizmo_gpu_device_cache_drain(void);     /* returns the device blocks kept for reuse */

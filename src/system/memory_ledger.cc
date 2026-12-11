@@ -160,6 +160,27 @@ int gizmo_device_has_room(size_t bytes, double fraction)
     return 0;
 }
 
+/* Non-trimming headroom query for speculative foreign-node growth during a synchronized
+   grow barrier: checks BOTH device free HBM (without evicting idle transport/corridor pools)
+   AND node-level host physical/strict-overcommit RAM scaled by ranks on this node so
+   concurrent grows on a node cannot induce host or device OOM. */
+int gizmo_tree_speculative_grow_fits(size_t host_bytes, size_t dev_bytes)
+{
+    if(dev_bytes > 0) {
+        size_t free_bytes = 0, total_bytes = 0;
+        if(gizmo_gpu_device_memory(&free_bytes, &total_bytes)) {
+            if((double) dev_bytes > 0.50 * (double) free_bytes) {return 0;}
+        }
+    }
+    if(host_bytes > 0) {
+        const long long n_ranks_node = (GizmoRanksThisNode > 0) ? (long long) GizmoRanksThisNode : 1LL;
+        if(host_bytes > (size_t)(LLONG_MAX / n_ranks_node)) {return 0;}
+        const long long node_bytes = (long long) host_bytes * n_ranks_node;
+        if(!gizmo_node_physical_headroom_ok(node_bytes)) {return 0;}
+    }
+    return 1;
+}
+
 /* Per-process virtual and resident size from /proc/self/status (Linux; 0 elsewhere).
    VIRTUAL/committed (VmSize) is what mmap reserved -- the quantity strict-overcommit
    nodes (Frontera) fail on -- and can far exceed RESIDENT (VmRSS), the pages actually

@@ -4820,6 +4820,8 @@ static void transport_substep_kick_exp_lookup_release(void)
 
 static std::vector<int> g_kick_export_rows;
 static std::vector<int> g_kick_cell_idx;
+static std::vector<int> g_kick_row_to_exp_slot;
+static std::vector<uint8_t> g_kick_is_exp_scratch;
 static int g_kick_hbm_active = 0;
 static int g_kick_hbm_rows   = 0;
 static int g_kick_hbm_exp_n  = 0;
@@ -4932,6 +4934,8 @@ void transport_substep_kick_hbm_release_all(void)
     transport_substep_kick_exp_lookup_release();
     std::vector<int>().swap(g_kick_export_rows);
     std::vector<int>().swap(g_kick_cell_idx);
+    std::vector<int>().swap(g_kick_row_to_exp_slot);
+    std::vector<uint8_t>().swap(g_kick_is_exp_scratch);
 }
 
 static void transport_substep_kick_hbm_device_release(int already_fenced = 0, int free_dev_pool = 0)
@@ -4962,6 +4966,8 @@ static void transport_substep_kick_hbm_device_release(int already_fenced = 0, in
     g_kick_hbm_streamed = 0;
     g_kick_export_rows.clear();
     g_kick_cell_idx.clear();
+    g_kick_row_to_exp_slot.clear();
+    g_kick_is_exp_scratch.clear();
     hydro_substep_dev_cache_set_defer_out_dl(0);
 
     const size_t st_b  = (size_t)g_kick_host_static_cap * sizeof(struct transport_substep_kick_static);
@@ -4981,13 +4987,17 @@ static void transport_substep_kick_hbm_device_release(int already_fenced = 0, in
     const size_t cur_dyn_b = (size_t)g_kick_host_dyn_cap * sizeof(struct transport_substep_kick_dyn);
     const size_t cur_exp_b = (size_t)g_kick_host_exp_cap * sizeof(struct transport_substep_kick_ghost_export);
     const size_t lookup_b  = (g_kick_exp_ht_key.capacity() + g_kick_exp_ht_val.capacity()
-                              + g_kick_export_rows.capacity() + g_kick_cell_idx.capacity()) * sizeof(int)
+                              + g_kick_export_rows.capacity() + g_kick_cell_idx.capacity()
+                              + g_kick_row_to_exp_slot.capacity()) * sizeof(int)
+                             + g_kick_is_exp_scratch.capacity() * sizeof(uint8_t)
                              + g_kick_exp_sorted.capacity() * sizeof(std::pair<int, int>);
     if(st_b + cur_dyn_b + cur_exp_b + lookup_b > GIZMO_KICK_HOST_RETAIN_CAP_BYTES) {
         if(g_kick_host_static) {free(g_kick_host_static); g_kick_host_static = nullptr; g_kick_host_static_cap = 0;}
         transport_substep_kick_exp_lookup_release();
         std::vector<int>().swap(g_kick_export_rows);
         std::vector<int>().swap(g_kick_cell_idx);
+        std::vector<int>().swap(g_kick_row_to_exp_slot);
+        std::vector<uint8_t>().swap(g_kick_is_exp_scratch);
         if(cur_dyn_b + cur_exp_b > GIZMO_KICK_HOST_RETAIN_CAP_BYTES) {
             transport_substep_kick_hbm_release_all();
         }
@@ -5281,106 +5291,185 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
     g_kick_exp_ht_key.clear();
     g_kick_exp_ht_val.clear();
     g_kick_exp_sorted.clear();
-    std::vector<int> row_to_exp_slot;
+    int has_exp_map = 0;
+
+    int send_status = 0;
+    int stamp_span = 0;
     if(NTask > 1) {
         const int max_cold_send = (n_rows_all <= INT_MAX / 4) ? (n_rows_all * 4) : INT_MAX;
-        const int send_status = ghost_send_home_lookup_status(max_cold_send);
+        send_status = ghost_send_home_lookup_status(max_cold_send);
         if(send_status < 0) {
             return 0; /* cold send-list exceeds active-work cap, or table exceeded cap/OOM'd: decline HBM kick prep cleanly */
         }
-        const int stamp_span = (N_gas > 0 && N_gas < cells_slots) ? N_gas : cells_slots;
-        if(send_status > 0 && stamp_span > 0) {
-            try {
-                std::vector<uint8_t> is_exp((size_t)n_rows_all, 0);
-                uint8_t *is_exp_p = is_exp.data();
-                int q_exp_cnt = 0;
+        stamp_span = (N_gas > 0 && N_gas < cells_slots) ? N_gas : cells_slots;
+    }
+    const int check_exp = (NTask > 1 && send_status > 0 && stamp_span > 0) ? 1 : 0;
+
+    /* Fused pre-scan: populate compact g_kick_cell_idx (4 B/row), detect any operator-split
+     * cooling cell, and mark exported rows in one pass over active_indices. Evaluate is_exp
+     * BEFORE any kick-eligibility continue so the exported row set is identical to the
+     * separate scan (preserving invalid-export sentinel writes on rejected kick rows). */
+    int any_split = 0;
+    int q_exp_cnt = 0;
+    try {
+        g_kick_cell_idx.resize((size_t)n_rows_all);
+        if(check_exp) {g_kick_is_exp_scratch.resize((size_t)n_rows_all);}
+    } catch(const std::bad_alloc &) {
+        transport_substep_kick_hbm_device_release();
+        return 0;
+    }
+    int *cidx_ptr = g_kick_cell_idx.data();
+    uint8_t *is_exp_p = check_exp ? g_kick_is_exp_scratch.data() : nullptr;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(+:q_exp_cnt) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows_all))
+#pragma omp parallel for schedule(static) reduction(|:any_split) reduction(+:q_exp_cnt) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows_all))
 #endif
-                for(int aa = 0; aa < n_rows_all; aa++) {
-                    const int i = active_indices[aa];
-                    if(i >= 0 && i < stamp_span && ghost_send_home_contains(i)) {
-                        is_exp_p[aa] = 1;
-                        q_exp_cnt++;
-                    }
+    for(int aa = 0; aa < n_rows_all; aa++) {
+        const int i = active_indices[aa];
+        if(check_exp) {
+            const uint8_t e = (i >= 0 && i < stamp_span && ghost_send_home_contains(i)) ? (uint8_t)1 : (uint8_t)0;
+            is_exp_p[aa] = e;
+            q_exp_cnt += (int)e;
+        }
+        if(i < 0 || P_host[i].Type != 0 || !(P_host[i].Mass > 0)) {
+            cidx_ptr[aa] = -1;
+            continue;
+        }
+#ifdef COOLING
+        if(CellP_host[i].CoolingIsOperatorSplitThisTimestep != 0) {
+            any_split |= 1;
+            cidx_ptr[aa] = -1;
+            continue;
+        }
+#endif
+        cidx_ptr[aa] = i;
+    }
+    if(any_split) {
+        transport_substep_kick_hbm_device_release();
+        return 0;
+    }
+
+    if(check_exp && q_exp_cnt > 0) {
+        try {
+            g_kick_export_rows.resize((size_t)q_exp_cnt);
+            g_kick_row_to_exp_slot.resize((size_t)n_rows_all);
+            int *exp_rows_p = g_kick_export_rows.data();
+            int *r2e_p = g_kick_row_to_exp_slot.data();
+            constexpr int kChunk = 4096;
+            const int n_chunks = 1 + (n_rows_all - 1) / kChunk;
+            if(n_chunks > 1 && gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows_all)) {
+                std::vector<int> chunk_cnt((size_t)n_chunks, 0);
+                int *cc_p = chunk_cnt.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+                for(int c = 0; c < n_chunks; c++) {
+                    const int a0 = c * kChunk;
+                    const int rem = n_rows_all - a0;
+                    const int a1 = a0 + ((rem < kChunk) ? rem : kChunk);
+                    int cnt = 0;
+                    for(int aa = a0; aa < a1; aa++) {cnt += (int)is_exp_p[aa];}
+                    cc_p[c] = cnt;
                 }
-                row_to_exp_slot.assign((size_t)n_rows_all, -1);
-                int q_exp = 0;
-                if(q_exp_cnt > 0) {
-                    g_kick_export_rows.reserve((size_t)q_exp_cnt);
-                    int *r2e_p = row_to_exp_slot.data();
-                    for(int aa = 0; aa < n_rows_all; aa++) {
+                int pref = 0;
+                for(int c = 0; c < n_chunks; c++) {
+                    const int cnt = cc_p[c];
+                    cc_p[c] = pref;
+                    pref += cnt;
+                }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+                for(int c = 0; c < n_chunks; c++) {
+                    const int a0 = c * kChunk;
+                    const int rem = n_rows_all - a0;
+                    const int a1 = a0 + ((rem < kChunk) ? rem : kChunk);
+                    int w = cc_p[c];
+                    for(int aa = a0; aa < a1; aa++) {
                         if(is_exp_p[aa]) {
-                            g_kick_export_rows.push_back(aa);
-                            r2e_p[aa] = q_exp++;
+                            exp_rows_p[w] = aa;
+                            r2e_p[aa] = w++;
+                        } else {
+                            r2e_p[aa] = -1;
                         }
                     }
                 }
-                if(q_exp > 0) {
-                    /* Enforce the host retention cap BEFORE allocating the power-of-two hash
-                     * table (>= 16 B/row): prefer the hash table when it fits, fall back to
-                     * the compact sorted representation (8 B/row) if that fits, and decline
-                     * compact HBM kick preparation if neither fits. */
-                    const size_t base_host_b =
-                        (size_t)g_kick_host_static_cap * sizeof(struct transport_substep_kick_static)
-                        + (size_t)g_kick_host_dyn_cap * sizeof(struct transport_substep_kick_dyn)
-                        + (size_t)g_kick_host_exp_cap * sizeof(struct transport_substep_kick_ghost_export)
-                        + (g_kick_export_rows.capacity() + g_kick_cell_idx.capacity()) * sizeof(int);
-                    const size_t lookup_budget_b = (base_host_b < GIZMO_KICK_HOST_RETAIN_CAP_BYTES)
-                        ? (GIZMO_KICK_HOST_RETAIN_CAP_BYTES - base_host_b) : 0;
-                    const size_t sorted_bytes = (size_t)q_exp * sizeof(std::pair<int, int>);
-                    size_t ht_sz = 16;
-                    while(ht_sz < (size_t)q_exp * 2ULL && ht_sz <= (SIZE_MAX >> 1)) {ht_sz <<= 1;}
-                    const bool ht_sz_ok = (ht_sz >= (size_t)q_exp * 2ULL)
-                                       && (ht_sz <= (size_t)UINT32_MAX)
-                                       && (ht_sz <= SIZE_MAX / (2ULL * sizeof(int)));
-                    const size_t ht_bytes = ht_sz_ok ? (ht_sz * 2ULL * sizeof(int)) : SIZE_MAX;
-                    int use_sorted_lookup = 0;
-                    if(ht_bytes <= lookup_budget_b) {
-                        std::vector<std::pair<int, int>>().swap(g_kick_exp_sorted);
-                        g_kick_exp_ht_key.assign(ht_sz, -1);
-                        g_kick_exp_ht_val.assign(ht_sz, -1);
-                        const uint32_t mask = (uint32_t)(ht_sz - 1);
-                        g_kick_exp_ht_mask = mask;
-                        for(int q = 0; q < q_exp; q++) {
-                            const int ci = active_indices[g_kick_export_rows[(size_t)q]];
-                            uint32_t h = gizmo_hash_slot_u32(ci) & mask;
-                            int probes = 0;
-                            while(g_kick_exp_ht_key[h] != -1) {
-                                if(++probes >= KICK_HT_MAX_PROBE) {use_sorted_lookup = 1; break;}
-                                h = (h + 1u) & mask;
-                            }
-                            if(use_sorted_lookup) {break;}
-                            g_kick_exp_ht_key[h] = ci;
-                            g_kick_exp_ht_val[h] = q;
-                        }
-                    } else if(sorted_bytes <= lookup_budget_b) {
-                        use_sorted_lookup = 1;
+            } else {
+                int w = 0;
+                for(int aa = 0; aa < n_rows_all; aa++) {
+                    if(is_exp_p[aa]) {
+                        exp_rows_p[w] = aa;
+                        r2e_p[aa] = w++;
                     } else {
-                        g_kick_export_rows.clear();
-                        transport_substep_kick_exp_lookup_release();
-                        return 0;
-                    }
-                    if(use_sorted_lookup) {
-                        transport_substep_kick_exp_lookup_release();
-                        if(sorted_bytes > lookup_budget_b) {
-                            g_kick_export_rows.clear();
-                            return 0;
-                        }
-                        g_kick_exp_sorted.reserve((size_t)q_exp);
-                        for(int q = 0; q < q_exp; q++) {
-                            g_kick_exp_sorted.push_back(std::make_pair(active_indices[g_kick_export_rows[(size_t)q]], q));
-                        }
-                        std::sort(g_kick_exp_sorted.begin(), g_kick_exp_sorted.end(),
-                                  [](const std::pair<int, int> &a, const std::pair<int, int> &b) { return a.first < b.first; });
-                        g_kick_exp_use_sorted = 1;
+                        r2e_p[aa] = -1;
                     }
                 }
-            } catch(const std::bad_alloc &) {
+            }
+            has_exp_map = 1;
+            const int q_exp = q_exp_cnt;
+            /* Enforce the host retention cap BEFORE allocating the power-of-two hash
+             * table (>= 16 B/row): prefer the hash table when it fits, fall back to
+             * the compact sorted representation (8 B/row) if that fits, and decline
+             * compact HBM kick preparation if neither fits. */
+            const size_t base_host_b =
+                (size_t)g_kick_host_static_cap * sizeof(struct transport_substep_kick_static)
+                + (size_t)g_kick_host_dyn_cap * sizeof(struct transport_substep_kick_dyn)
+                + (size_t)g_kick_host_exp_cap * sizeof(struct transport_substep_kick_ghost_export)
+                + (g_kick_export_rows.capacity() + g_kick_cell_idx.capacity()
+                   + g_kick_row_to_exp_slot.capacity()) * sizeof(int)
+                + g_kick_is_exp_scratch.capacity() * sizeof(uint8_t);
+            const size_t lookup_budget_b = (base_host_b < GIZMO_KICK_HOST_RETAIN_CAP_BYTES)
+                ? (GIZMO_KICK_HOST_RETAIN_CAP_BYTES - base_host_b) : 0;
+            const size_t sorted_bytes = (size_t)q_exp * sizeof(std::pair<int, int>);
+            size_t ht_sz = 16;
+            while(ht_sz < (size_t)q_exp * 2ULL && ht_sz <= (SIZE_MAX >> 1)) {ht_sz <<= 1;}
+            const bool ht_sz_ok = (ht_sz >= (size_t)q_exp * 2ULL)
+                               && (ht_sz <= (size_t)UINT32_MAX)
+                               && (ht_sz <= SIZE_MAX / (2ULL * sizeof(int)));
+            const size_t ht_bytes = ht_sz_ok ? (ht_sz * 2ULL * sizeof(int)) : SIZE_MAX;
+            int use_sorted_lookup = 0;
+            if(ht_bytes <= lookup_budget_b) {
+                std::vector<std::pair<int, int>>().swap(g_kick_exp_sorted);
+                g_kick_exp_ht_key.assign(ht_sz, -1);
+                g_kick_exp_ht_val.assign(ht_sz, -1);
+                const uint32_t mask = (uint32_t)(ht_sz - 1);
+                g_kick_exp_ht_mask = mask;
+                for(int q = 0; q < q_exp; q++) {
+                    const int ci = active_indices[g_kick_export_rows[(size_t)q]];
+                    uint32_t h = gizmo_hash_slot_u32(ci) & mask;
+                    int probes = 0;
+                    while(g_kick_exp_ht_key[h] != -1) {
+                        if(++probes >= KICK_HT_MAX_PROBE) {use_sorted_lookup = 1; break;}
+                        h = (h + 1u) & mask;
+                    }
+                    if(use_sorted_lookup) {break;}
+                    g_kick_exp_ht_key[h] = ci;
+                    g_kick_exp_ht_val[h] = q;
+                }
+            } else if(sorted_bytes <= lookup_budget_b) {
+                use_sorted_lookup = 1;
+            } else {
                 g_kick_export_rows.clear();
                 transport_substep_kick_exp_lookup_release();
                 return 0;
             }
+            if(use_sorted_lookup) {
+                transport_substep_kick_exp_lookup_release();
+                if(sorted_bytes > lookup_budget_b) {
+                    g_kick_export_rows.clear();
+                    return 0;
+                }
+                g_kick_exp_sorted.reserve((size_t)q_exp);
+                for(int q = 0; q < q_exp; q++) {
+                    g_kick_exp_sorted.push_back(std::make_pair(active_indices[g_kick_export_rows[(size_t)q]], q));
+                }
+                std::sort(g_kick_exp_sorted.begin(), g_kick_exp_sorted.end(),
+                          [](const std::pair<int, int> &a, const std::pair<int, int> &b) { return a.first < b.first; });
+                g_kick_exp_use_sorted = 1;
+            }
+        } catch(const std::bad_alloc &) {
+            g_kick_export_rows.clear();
+            transport_substep_kick_exp_lookup_release();
+            return 0;
         }
     }
     const int n_exp = (int)g_kick_export_rows.size();
@@ -5426,35 +5515,6 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
         return 0;
     }
 
-    /* Fast pre-scan: populate compact g_kick_cell_idx (4 B/row) and detect any operator-split
-     * cooling cell BEFORE allocating device buffers or packing staging chunks. */
-    int any_split = 0;
-    try { g_kick_cell_idx.resize((size_t)n_rows_all); }
-    catch(const std::bad_alloc &) { transport_substep_kick_hbm_device_release(); return 0; }
-    int *cidx_ptr = g_kick_cell_idx.data();
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(|:any_split) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows_all))
-#endif
-    for(int aa = 0; aa < n_rows_all; aa++) {
-        const int i = active_indices[aa];
-        if(i < 0 || P_host[i].Type != 0 || !(P_host[i].Mass > 0)) {
-            cidx_ptr[aa] = -1;
-            continue;
-        }
-#ifdef COOLING
-        if(CellP_host[i].CoolingIsOperatorSplitThisTimestep != 0) {
-            any_split |= 1;
-            cidx_ptr[aa] = -1;
-            continue;
-        }
-#endif
-        cidx_ptr[aa] = i;
-    }
-    if(any_split) {
-        transport_substep_kick_hbm_device_release();
-        return 0;
-    }
-
     if(need_row_alloc) {
         g_kick_dev_static   = (struct transport_substep_kick_static *)   gizmo_gpu_alloc_device(st_bytes,  "tsub_kick_dev_static");
         g_kick_dev_dyn      = (struct transport_substep_kick_dyn *)      gizmo_gpu_alloc_device(dyn_bytes, "tsub_kick_dev_dyn");
@@ -5473,7 +5533,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
         return 0;
     }
 
-    const int *row_exp_ptr = row_to_exp_slot.empty() ? nullptr : row_to_exp_slot.data();
+    const int *row_exp_ptr = has_exp_map ? g_kick_row_to_exp_slot.data() : nullptr;
     auto pack_kick_range = [&](struct transport_substep_kick_static *dst_st,
                                struct transport_substep_kick_dyn *dst_dyn,
                                int row_off, int cnt) {
