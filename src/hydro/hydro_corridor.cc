@@ -214,7 +214,13 @@ void gizmo_hydro_corridor_begin(void)
 #ifdef TRANSPORT_SUBCYCLE
     g_corridor_keep_for_substeps = transport_subcycle_keep_wanted();
 #endif
-    gizmo_gradients_prep_symlist(gsl_safety, gsl_safety, false, g_corridor_keep_for_substeps, &gizmo_sym_neighbor_list_device);
+    /* Skip host neighbor D2H copy when only device consumers read the corridor CSR:
+     * keep host neighbors when subcycling retains the list or on MG steps (host MG
+     * solver reads gizmo_sym_neighbor_list.neighbors); gpu_build_symmetric_neighbor_list
+     * also forces host neighbors on host-only builds. */
+    const int need_host_neighbors = (g_corridor_keep_for_substeps || g_mg_step) ? 1 : 0;
+    gizmo_gradients_prep_symlist(gsl_safety, gsl_safety, false, g_corridor_keep_for_substeps,
+                                 &gizmo_sym_neighbor_list_device, need_host_neighbors);
 
     /* Publish the corridor's view ONLY when the runner's caller-owned-pool
      * contract can be satisfied: at NTask>1 that requires a LIVE ghost pool
@@ -327,7 +333,9 @@ static void corridor_refresh(const char *stage, bool values_current, const struc
     const double gsl_safety = gizmo_ghost_safety_factor();
     /* Only a list that was admitted to the heap at prep tries again (the same answer, once per step). */
     g_corridor_keep_for_substeps = gizmo_sym_neighbor_list.on_heap;
-    gizmo_gradients_refresh_symlist(gsl_safety, gsl_safety, false, g_corridor_keep_for_substeps, &gizmo_sym_neighbor_list_device);
+    const int need_host_neighbors = (g_corridor_keep_for_substeps || g_mg_step) ? 1 : 0;
+    gizmo_gradients_refresh_symlist(gsl_safety, gsl_safety, false, g_corridor_keep_for_substeps,
+                                    &gizmo_sym_neighbor_list_device, need_host_neighbors);
 
     /* Republish. The active set is frozen across the corridor span, so
      * active_indices/num_active are pointer-stable; only the CSR arrays
@@ -344,6 +352,7 @@ static void corridor_refresh(const char *stage, bool values_current, const struc
 
 void gizmo_hydro_corridor_end(void)
 {
+    nlr_mode_a_hbm_mirror_release();
     g_corridor_mode      = GizmoHydroCorridorMode::UNSET;
     g_corridor_csr_valid = false;
     g_mg_step            = false;

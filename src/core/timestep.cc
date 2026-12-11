@@ -2,7 +2,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
 #include <math.h>
+#include <algorithm>
+#include <atomic>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include "../declarations/allvars.h"
 #include "../declarations/multifluid_helpers.h"
 #include "../core/proto.h"
@@ -1754,7 +1760,36 @@ int get_timestep_bin(integertime ti_step)
 void wakeup_sidecar_rebuild(void)
 {
     if(WakeupDirty) {
-        for(int i = 0; i < NumPart; i++) { WakeupDirty[i] = (P[i].wakeup != 0) ? 1 : 0; }
+        const int n_part    = NumPart;
+        const int n_blk     = wakeup_sidecar_block_count(n_part);
+        const int n_blk_cap = wakeup_sidecar_block_count(All.MaxPart);
+        unsigned char *const wd = WakeupDirty;
+        unsigned int  *const wb = WakeupDirtyBlock;
+        int           *const wq = WakeupDirtyBlockQueue;
+        if(wq) {wq[0] = 0; wq[1] = 0;}
+#ifdef _OPENMP
+        const int use_omp = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) n_part);
+#pragma omp parallel for schedule(static) if(use_omp)
+#endif
+        for(int b = 0; b < n_blk; b++) {
+            const int lo = b << WAKEUP_DIRTY_BLOCK_SHIFT;
+            const int hi = ((n_part - lo) > WAKEUP_DIRTY_BLOCK_SIZE) ? (lo + WAKEUP_DIRTY_BLOCK_SIZE) : n_part;
+            unsigned int blk_dirty = 0u;
+            for(int i = lo; i < hi; i++) {
+                const unsigned char d = (P[i].wakeup != 0) ? 1 : 0;
+                wd[i] = d;
+                if(d) {blk_dirty = 1u;}
+            }
+            if(wb) {wb[b] = blk_dirty;}
+            if(blk_dirty && wq) {
+                const int qpos = __atomic_fetch_add(&wq[0], 1, __ATOMIC_RELAXED);
+                if(qpos < WakeupDirtyBlockQueueCap) {wq[2 + qpos] = b;}
+                else {__atomic_store_n(&wq[1], 1, __ATOMIC_RELAXED);}
+            }
+        }
+        if(wb) {
+            for(int b = n_blk; b < n_blk_cap; b++) {wb[b] = 0u;}
+        }
     }
     WakeupDirtyValid = 1;
 }
@@ -1825,29 +1860,26 @@ void process_wake_ups(void)
 	MPI_Allreduce(&local_lowest_occupied_active_bin, &lowest_occupied_active_bin,
 	              1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
 
-	/* Dirty-sidecar scan: reject on the contiguous WakeupDirty byte array
-	 * instead of striding the fat P[] struct. Rebuild from P[] if the index
-	 * mapping changed since the last scan (domain decomp / rearrange / init). */
+	/* Dirty-sidecar scan: 2-level coarse block bitmap (WakeupDirtyBlock, ~9 KB in L1)
+	 * + contiguous WakeupDirty byte array. Tiny-N steps with 0 or few dirty blocks
+	 * run in O(N_dirty_blocks) without touching clean particles; large-N steps with
+	 * many dirty blocks scan dirty blocks in parallel and process candidates in exact
+	 * ascending index order. Rebuild from P[] if the index mapping changed since the
+	 * last scan (domain decomp / subfind / init). */
 	if(WakeupDirty && !WakeupDirtyValid) { wakeup_sidecar_rebuild(); }
-	for(i = 0; i < NumPart; i++)
-	{
-	    if(WakeupDirty) {
-		if(!WakeupDirty[i]) {continue;}
-		if(!P[i].wakeup) {WakeupDirty[i] = 0; continue;}   /* superset false positive — self-clear */
-	    } else {
-		if(!P[i].wakeup) {continue;}
-	    }
+
+	auto process_one_wakeup_candidate = [&](int idx_p) {
 #if !defined(AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE)
-	    if(P[i].Type != 0) {continue;} // only gas particles can be awakened
+	    if(P[idx_p].Type != 0) {return;} // only gas particles can be awakened
 #endif
-	    if(P[i].Mass <= 0) {continue;}
-	    binold = P[i].TimeBin;
-	    if(TimeBinActive[binold]) {continue;}
+	    if(P[idx_p].Mass <= 0) {return;}
+	    binold = P[idx_p].TimeBin;
+	    if(TimeBinActive[binold]) {return;}
 
 	    int waker_bin = -1;
-	    if(P[i].wakeup > 0) {
+	    if(P[idx_p].wakeup > 0) {
 		/* hydro wakeup: target timestep = dt_waker / WAKEUP */
-		waker_bin = wakeup_timebin_from_flag(P[i].wakeup);
+		waker_bin = wakeup_timebin_from_flag(P[idx_p].wakeup);
 		bin = IMAX(0, waker_bin - wakeup_bin_offset);
 		/* Floor at the lowest-currently-occupied-and-active bin (see comment
 		 * above the i-loop). Prevents the multiplicative wakeup cascade. */
@@ -1859,7 +1891,7 @@ void process_wake_ups(void)
 #ifndef HYDRO_MESHLESS_FINITE_VOLUME
 	    /* a hydro-woken cell that closes its old step and opens the new one now (new_step_starts_now below) needs only a bin
 	       that is active now, which its target is (at or below its waker's); a truncated step must still end at the next kick */
-	    const int hydro_wake_starts_now = (P[i].wakeup > 0) && TimeBinActive[bin] && (P[i].integertime_step() == GET_INTEGERTIME_FROM_TIMEBIN(binold));
+	    const int hydro_wake_starts_now = (P[idx_p].wakeup > 0) && TimeBinActive[bin] && (P[idx_p].integertime_step() == GET_INTEGERTIME_FROM_TIMEBIN(binold));
 #else
 	    const int hydro_wake_starts_now = 0;
 #endif
@@ -1869,16 +1901,16 @@ void process_wake_ups(void)
 #ifdef STOP_WHEN_BELOW_MINTIMESTEP
 	    /* Check the final assigned bin against MinSizeTimestep (after clamping). Without this, the wakeup-application
 	     * path could silently floor at bin 0 (dt ~ Timebase_interval) bypassing the get_timestep() warning. */
-	    if(bin != binold && P[i].wakeup > 0) {
+	    if(bin != binold && P[idx_p].wakeup > 0) {
 		double dt_assigned_physical = (double)GET_INTEGERTIME_FROM_TIMEBIN(bin) * All.Timebase_interval;
 		if(dt_assigned_physical < All.MinSizeTimestep) {
 		    printf("\n[WAKEUP-MINTIMESTEP] ABORT: rank=%d i=%d ID=%llu Type=%d  binold=%d -> bin=%d  waker_bin=%d  wakeup_bin_offset=%d  dt_assigned_physical=%g < MinSizeTimestep=%g  Mass=%g\n",
-			ThisTask, i, (unsigned long long)P[i].ID, P[i].Type, binold, bin,
+			ThisTask, idx_p, (unsigned long long)P[idx_p].ID, P[idx_p].Type, binold, bin,
 			waker_bin, wakeup_bin_offset,
-			dt_assigned_physical, All.MinSizeTimestep, P[i].Mass);
-		    if(P[i].Type == 0) {
+			dt_assigned_physical, All.MinSizeTimestep, P[idx_p].Mass);
+		    if(P[idx_p].Type == 0) {
 			printf("[WAKEUP-MINTIMESTEP]   Pressure=%g Density=%g InternalEnergy=%g MaxSignalVel=%g\n",
-			    CellP[i].Pressure, CellP[i].Density, CellP[i].InternalEnergy, CellP[i].MaxSignalVel);
+			    CellP[idx_p].Pressure, CellP[idx_p].Density, CellP[idx_p].InternalEnergy, CellP[idx_p].MaxSignalVel);
 		    }
 		    fflush(stdout);
 		    endrun(889);
@@ -1892,48 +1924,48 @@ void process_wake_ups(void)
 		   time. Its old step ends now, so it is drifted to now first: moving its clock forward without the
 		   drift would drop that interval's motion and every predicted quantity. The neighbour indexes are told
 		   right after find_timesteps returns (run.cc). */
-		if(P[i].Ti_current < All.Ti_Current) {drift_particle(i, All.Ti_Current);}
-		integertime tstart = P[i].Ti_begstep + P[i].integertime_step(); /* the step this particle is actually on, which a previous demotion may have truncated below its bin length */
+		if(P[idx_p].Ti_current < All.Ti_Current) {drift_particle(idx_p, All.Ti_Current);}
+		integertime tstart = P[idx_p].Ti_begstep + P[idx_p].integertime_step(); /* the step this particle is actually on, which a previous demotion may have truncated below its bin length */
 #ifdef TURB_DRIVING
-		const integertime ti_previous_step_start = P[i].Ti_begstep;
+		const integertime ti_previous_step_start = P[idx_p].Ti_begstep;
 #endif
-		integertime t_2 = P[i].Ti_current;
+		integertime t_2 = P[idx_p].Ti_current;
 		if(t_2 > tstart) {tstart = t_2;}
 		integertime tend = All.Ti_Current;
 #ifndef HYDRO_MESHLESS_FINITE_VOLUME
-		const integertime old_midpoint = P[i].Ti_begstep + P[i].integertime_step() / 2;
-		const int new_step_starts_now = (P[i].integertime_step() == GET_INTEGERTIME_FROM_TIMEBIN(binold)); /* a truncated step (a spawned element's first step, sink_swallow_and_kick.cc) has no midpoint to continue from */
+		const integertime old_midpoint = P[idx_p].Ti_begstep + P[idx_p].integertime_step() / 2;
+		const int new_step_starts_now = (P[idx_p].integertime_step() == GET_INTEGERTIME_FROM_TIMEBIN(binold)); /* a truncated step (a spawned element's first step, sink_swallow_and_kick.cc) has no midpoint to continue from */
 #endif
 
 		TimeBinCount[binold]--;
-		if(P[i].Type == 0) {TimeBinCountGas[binold]--;}
+		if(P[idx_p].Type == 0) {TimeBinCountGas[binold]--;}
 
-		prev = PrevInTimeBin[i];
-		next = NextInTimeBin[i];
+		prev = PrevInTimeBin[idx_p];
+		next = NextInTimeBin[idx_p];
 
-		if(FirstInTimeBin[binold] == i) {FirstInTimeBin[binold] = next;}
-		if(LastInTimeBin[binold] == i) {LastInTimeBin[binold] = prev;}
+		if(FirstInTimeBin[binold] == idx_p) {FirstInTimeBin[binold] = next;}
+		if(LastInTimeBin[binold] == idx_p) {LastInTimeBin[binold] = prev;}
 		if(prev >= 0) {NextInTimeBin[prev] = next;}
 		if(next >= 0) {PrevInTimeBin[next] = prev;}
 
 		if(TimeBinCount[bin] > 0)
 		{
-		    PrevInTimeBin[i] = LastInTimeBin[bin];
-		    NextInTimeBin[LastInTimeBin[bin]] = i;
-		    NextInTimeBin[i] = -1;
-		    LastInTimeBin[bin] = i;
+		    PrevInTimeBin[idx_p] = LastInTimeBin[bin];
+		    NextInTimeBin[LastInTimeBin[bin]] = idx_p;
+		    NextInTimeBin[idx_p] = -1;
+		    LastInTimeBin[bin] = idx_p;
 		}
 		else
 		{
-		    FirstInTimeBin[bin] = LastInTimeBin[bin] = i;
-		    PrevInTimeBin[i] = NextInTimeBin[i] = -1;
+		    FirstInTimeBin[bin] = LastInTimeBin[bin] = idx_p;
+		    PrevInTimeBin[idx_p] = NextInTimeBin[idx_p] = -1;
 		}
 		TimeBinCount[bin]++;
-		if(P[i].Type == 0) {TimeBinCountGas[bin]++;}
-		P[i].TimeBin = bin;
+		if(P[idx_p].Type == 0) {TimeBinCountGas[bin]++;}
+		P[idx_p].TimeBin = bin;
 		NumForceUpdate++;
 		n++;
-		WokenParticles.push_back(i);
+		WokenParticles.push_back(idx_p);
 
 #ifndef HYDRO_MESHLESS_FINITE_VOLUME
 		/* The old step kicked this particle only to its midpoint, so that is where its velocity and
@@ -1946,30 +1978,259 @@ void process_wake_ups(void)
 		   never reached. (Finite-volume gas runs its first kick by time bin, so it gets the first
 		   half-kick but not this completion of the old step. A particle in the cases excluded above
 		   gets no kick.) */
-		if(new_step_starts_now) {do_the_kick(i, old_midpoint, All.Ti_Current, P[i].Ti_current, 1);}
+		if(new_step_starts_now) {do_the_kick(idx_p, old_midpoint, All.Ti_Current, P[idx_p].Ti_current, 1);}
 #endif
-		if(tend < tstart) {set_predicted_quantities_for_extra_physics(i);}
+		if(tend < tstart) {set_predicted_quantities_for_extra_physics(idx_p);}
 		/* The old step ends at the current system time, so the interval the applied kick already covered is
 		   not integrated twice, and the new step starts there. A step is still read from integertime_step(),
 		   never derived from the bin. */
-		P[i].Ti_begstep = All.Ti_Current; P[i].dt_step = GET_INTEGERTIME_FROM_TIMEBIN(bin);
+		P[idx_p].Ti_begstep = All.Ti_Current; P[idx_p].dt_step = GET_INTEGERTIME_FROM_TIMEBIN(bin);
 #if defined(USE_TIMESTEP_DILATION_FOR_ZOOMS)
         /* a wakeup starts a new step for this particle, so freeze its dilation factor at the
            position it now holds, as a normal timestep assignment would. Where the old step was
            completed above, that kick covered time under the old step's factor and so had to come
            first; the interval of the new step is converted with the factor frozen here. */
-        P[i].TimestepDilationFactor = return_timestep_dilation_factor(i, P);
+        P[idx_p].TimestepDilationFactor = return_timestep_dilation_factor(idx_p, P);
 #endif
 #ifdef TURB_DRIVING
-		turb_accel_refresh_for_new_step(i, ti_previous_step_start);
+		turb_accel_refresh_for_new_step(idx_p, ti_previous_step_start);
 #endif
 #ifndef HYDRO_MESHLESS_FINITE_VOLUME
-		if(new_step_starts_now) {do_the_kick(i, P[i].Ti_begstep, P[i].Ti_begstep + P[i].integertime_step() / 2, P[i].Ti_current, 0);} /* the first half-kick of the new step, as do_first_halfstep_kick gives an active particle */
-		if(new_step_starts_now && P[i].wakeup > 0) {
-		    P[i].wakeup = 0; /* served: left set, it would be read again at sync points before the cell is next active, which may now come after the next kick, and demote it a second time */
-		    if(WakeupDirty) {WakeupDirty[i] = 0;}
+		if(new_step_starts_now) {do_the_kick(idx_p, P[idx_p].Ti_begstep, P[idx_p].Ti_begstep + P[idx_p].integertime_step() / 2, P[idx_p].Ti_current, 0);} /* the first half-kick of the new step, as do_first_halfstep_kick gives an active particle */
+		if(new_step_starts_now && P[idx_p].wakeup > 0) {
+		    P[idx_p].wakeup = 0; /* served: left set, it would be read again at sync points before the cell is next active, which may now come after the next kick, and demote it a second time */
+		    if(WakeupDirty) {WakeupDirty[idx_p] = 0;}
 		}
 #endif
+	    }
+	};
+
+	if(WakeupDirty && WakeupDirtyBlock) {
+	    const int n_part = NumPart;
+	    const int n_blk  = wakeup_sidecar_block_count(n_part);
+	    unsigned char *const wd = WakeupDirty;
+	    unsigned int  *const wb = WakeupDirtyBlock;
+	    int           *const wq = WakeupDirtyBlockQueue;
+
+	    const int q_cap = WakeupDirtyBlockQueueCap;
+	    const int n_blk_cap = wakeup_sidecar_block_count(All.MaxPart);
+	    auto requeue_still_dirty_block = [&](int b) {
+		if(!wq) {return;}
+		const int qpos = wq[0];
+		if(qpos < q_cap) {
+		    wq[2 + qpos] = b;
+		    wq[0] = qpos + 1;
+		} else {
+		    wq[1] = 1;
+		}
+	    };
+
+	    auto scan_dirty_block_direct = [&](int b) {
+		const int lo = b << WAKEUP_DIRTY_BLOCK_SHIFT;
+		const int hi = ((n_part - lo) > WAKEUP_DIRTY_BLOCK_SIZE) ? (lo + WAKEUP_DIRTY_BLOCK_SIZE) : n_part;
+		bool still_dirty = false;
+		int idx = lo;
+		while(hi - idx >= 8) {
+		    uint64_t w;
+		    memcpy(&w, wd + idx, sizeof(w));
+		    if(w == 0) {idx += 8; continue;}
+		    for(int sub = 0; sub < 8; sub++) {
+			const int p = idx + sub;
+			if(!wd[p]) {continue;}
+			if(!P[p].wakeup) {wd[p] = 0; continue;}
+			process_one_wakeup_candidate(p);
+			if(wd[p]) {still_dirty = true;}
+		    }
+		    idx += 8;
+		}
+		for(; idx < hi; idx++) {
+		    if(!wd[idx]) {continue;}
+		    if(!P[idx].wakeup) {wd[idx] = 0; continue;}
+		    process_one_wakeup_candidate(idx);
+		    if(wd[idx]) {still_dirty = true;}
+		}
+		if(!still_dirty) {wb[b] = 0u;}
+		else {requeue_still_dirty_block(b);}
+	    };
+
+	    /* True O(1) idle-rank fast path and O(N_dirty_blocks) active path via the
+	     * bounded dirty-block queue populated on atomic 0->1 bitmap transitions.
+	     * Queue overflow (or absent queue) falls back cleanly to scanning wb[0..n_blk). */
+	    int stack_blocks[64];
+	    std::vector<int> heap_blocks;
+	    const int *db_ptr = nullptr;
+	    int n_db = 0;
+	    bool use_full_bitmap_scan = false;
+
+	    if(wq) {
+		const int q_raw = wq[0];
+		const int q_ovf = wq[1];
+		if(!q_ovf && q_raw <= 0) {
+		    /* Zero dirty blocks on this rank: O(1) exit, zero particle/bitmap scans. */
+		    n_db = 0;
+		} else if(!q_ovf) {
+		    const int q_n = (q_raw < q_cap) ? q_raw : q_cap;
+		    if(q_n <= 64) {
+			for(int k = 0; k < q_n; k++) {
+			    const int b = wq[2 + k];
+			    if(b >= 0 && b < n_blk) {
+				if(wb[b]) {stack_blocks[n_db++] = b;}
+			    } else if(b >= n_blk && b < n_blk_cap) {
+				wb[b] = 0u;
+			    }
+			}
+			std::sort(stack_blocks, stack_blocks + n_db);
+			n_db = (int)(std::unique(stack_blocks, stack_blocks + n_db) - stack_blocks);
+			db_ptr = stack_blocks;
+		    } else {
+			try {
+			    heap_blocks.reserve((size_t) q_n);
+			    for(int k = 0; k < q_n; k++) {
+				const int b = wq[2 + k];
+				if(b >= 0 && b < n_blk) {
+				    if(wb[b]) {heap_blocks.push_back(b);}
+				} else if(b >= n_blk && b < n_blk_cap) {
+				    wb[b] = 0u;
+				}
+			    }
+			    std::sort(heap_blocks.begin(), heap_blocks.end());
+			    heap_blocks.erase(std::unique(heap_blocks.begin(), heap_blocks.end()), heap_blocks.end());
+			    db_ptr = heap_blocks.data();
+			    n_db = (int) heap_blocks.size();
+			} catch(const std::bad_alloc &) {
+			    heap_blocks.clear();
+			    use_full_bitmap_scan = true;
+			}
+		    }
+		    /* Drain queue before processing; any block that stays dirty is re-enqueued. */
+		    wq[0] = 0; wq[1] = 0;
+		} else {
+		    use_full_bitmap_scan = true;
+		    wq[0] = 0; wq[1] = 0;
+		}
+	    } else {
+		use_full_bitmap_scan = true;
+	    }
+
+	    if(use_full_bitmap_scan) {
+		for(int b = n_blk; b < n_blk_cap; b++) {wb[b] = 0u;}
+		try {
+		    for(int b = 0; b < n_blk; b++) {if(wb[b]) {heap_blocks.push_back(b);}}
+		    db_ptr = heap_blocks.data();
+		    n_db = (int) heap_blocks.size();
+		} catch(const std::bad_alloc &) {
+		    heap_blocks.clear();
+		    db_ptr = nullptr;
+		    n_db = 0;
+		}
+	    }
+
+	    bool parallel_done = false;
+#ifdef _OPENMP
+	    if(db_ptr && n_db >= 64 &&
+	       gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) n_db * (long long) WAKEUP_DIRTY_BLOCK_SIZE))
+	    {
+		std::vector<std::vector<int>> t_cands;
+		bool alloc_ok = true;
+		const int max_thr = (omp_get_max_threads() > 1) ? omp_get_max_threads() : 1;
+		try {
+		    t_cands.resize((size_t) max_thr);
+		} catch(const std::bad_alloc &) {
+		    alloc_ok = false;
+		}
+		if(alloc_ok) {
+		    std::atomic<int> oom_flag{0};
+		    int nthr_used = 1;
+#pragma omp parallel num_threads(max_thr)
+		    {
+			const int nt  = omp_get_num_threads();
+			const int tid = omp_get_thread_num();
+			if(tid == 0) {nthr_used = nt;}
+			const int b_lo = (int)(((long long) n_db * tid) / nt);
+			const int b_hi = (int)(((long long) n_db * (tid + 1)) / nt);
+			auto &mine = t_cands[(size_t) tid];
+			try {
+			    for(int kb = b_lo; kb < b_hi; kb++) {
+				if(oom_flag.load(std::memory_order_relaxed)) {break;}
+				const int b = db_ptr[kb];
+				const int lo = b << WAKEUP_DIRTY_BLOCK_SHIFT;
+				const int hi = ((n_part - lo) > WAKEUP_DIRTY_BLOCK_SIZE) ? (lo + WAKEUP_DIRTY_BLOCK_SIZE) : n_part;
+				bool any_true = false;
+				int idx = lo;
+				while(hi - idx >= 8) {
+				    uint64_t w;
+				    memcpy(&w, wd + idx, sizeof(w));
+				    if(w == 0) {idx += 8; continue;}
+				    for(int sub = 0; sub < 8; sub++) {
+					const int p = idx + sub;
+					if(!wd[p]) {continue;}
+					if(!P[p].wakeup) {wd[p] = 0; continue;}
+					mine.push_back(p);
+					any_true = true;
+				    }
+				    idx += 8;
+				}
+				for(; idx < hi; idx++) {
+				    if(!wd[idx]) {continue;}
+				    if(!P[idx].wakeup) {wd[idx] = 0; continue;}
+				    mine.push_back(idx);
+				    any_true = true;
+				}
+				if(!any_true) {wb[b] = 0u;}
+			    }
+			} catch(const std::bad_alloc &) {
+			    oom_flag.store(1, std::memory_order_relaxed);
+			}
+		    }
+		    if(!oom_flag.load(std::memory_order_relaxed)) {
+			int cur_blk = -1;
+			bool cur_blk_dirty = false;
+			for(int t = 0; t < nthr_used; t++) {
+			    for(int p : t_cands[(size_t) t]) {
+				const int blk = p >> WAKEUP_DIRTY_BLOCK_SHIFT;
+				if(blk != cur_blk) {
+				    if(cur_blk >= 0) {
+					if(!cur_blk_dirty) {wb[cur_blk] = 0u;}
+					else {requeue_still_dirty_block(cur_blk);}
+				    }
+				    cur_blk = blk;
+				    cur_blk_dirty = false;
+				}
+				process_one_wakeup_candidate(p);
+				if(wd[p]) {cur_blk_dirty = true;}
+			    }
+			}
+			if(cur_blk >= 0) {
+			    if(!cur_blk_dirty) {wb[cur_blk] = 0u;}
+			    else {requeue_still_dirty_block(cur_blk);}
+			}
+			parallel_done = true;
+		    }
+		}
+	    }
+#endif
+	    if(!parallel_done) {
+		if(db_ptr && n_db > 0) {
+		    for(int kb = 0; kb < n_db; kb++) {
+			const int b = db_ptr[kb];
+			if(wb[b]) {scan_dirty_block_direct(b);}
+		    }
+		} else if(use_full_bitmap_scan) {
+		    for(int b = 0; b < n_blk; b++) {
+			if(wb[b]) {scan_dirty_block_direct(b);}
+		    }
+		}
+	    }
+	} else {
+	    for(i = 0; i < NumPart; i++)
+	    {
+		if(WakeupDirty) {
+		    if(!WakeupDirty[i]) {continue;}
+		    if(!P[i].wakeup) {WakeupDirty[i] = 0; continue;}   /* superset false positive — self-clear */
+		} else {
+		    if(!P[i].wakeup) {continue;}
+		}
+		process_one_wakeup_candidate(i);
 	    }
 	}
     }

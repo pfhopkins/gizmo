@@ -345,14 +345,54 @@ struct ghost_send_set {
 };
 static struct ghost_send_set g_send_set = {NULL, 0, 0, NULL, NULL, 0, NULL, 0, 0, -1, -1, 0, NULL, 0};
 
-/* Sort the finished peer's run into pool order and clear its marks. */
+/* Sort the finished peer's run into pool order and clear its marks.
+ * When a peer exports a dense fraction of the supply pool (>= 1/16 of num_pool)
+ * and host threading is worthwhile, scan the live marker in parallel via
+ * GizmoOrderedSelection to materialize the exact same ascending pool-index run
+ * in O(num_pool / nthreads) without a serial O(n log n) sort, then clear the
+ * marker in parallel. Sparse and tiny-N peers stay strictly O(n log n) + O(n)
+ * so we never touch the full marker array on small steps. */
 static void gx_send_set_finish_peer(struct ghost_send_set *s)
 {
     if(s->peer < 0) {return;}
     int *run = s->slots + s->start[s->peer];
     const int n = s->count[s->peer];
-    std::sort(run, run + n);
-    for(int k = 0; k < n; k++) {s->mark[run[k]] = 0;}
+    if(n <= 0) {
+        s->peer = -1;
+        return;
+    }
+    int used_dense_scan = 0;
+    if(s->num_pool > 0 && n >= s->num_pool / 16 &&
+       gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)s->num_pool)) {
+        try {
+            const unsigned char *mark = s->mark;
+            auto is_marked = [mark](long p) { return mark[p] != 0; };
+            GizmoOrderedSelection sel;
+            const long n_marked = sel.count((long)s->num_pool, HOST_THREAD_BOOKKEEPING, is_marked);
+            if(n_marked == (long)n) {
+                sel.fill(is_marked, [run](long p, long out) {
+                    run[out] = (int)p;
+                    return false;
+                });
+                unsigned char *mark_mut = s->mark;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+                for(int p = 0; p < s->num_pool; p++) {mark_mut[p] = 0;}
+                used_dense_scan = 1;
+            }
+        } catch(const std::bad_alloc &) {
+            used_dense_scan = 0;
+        }
+    }
+    if(!used_dense_scan) {
+        std::sort(run, run + n);
+        unsigned char *mark_mut = s->mark;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n))
+#endif
+        for(int k = 0; k < n; k++) {mark_mut[run[k]] = 0;}
+    }
     s->marks_outstanding -= n;
     s->peer = -1;
 }
@@ -2351,7 +2391,8 @@ static inline void ghost_refresh_make_device_visible(int ghost_base, int ghost_c
 }
 
 static int ghost_refresh_values_with(const struct ghost_compact_record *rec,
-                                     ghost_slot_predicate_fn pred = NULL, const void *pred_ctx = NULL)
+                                     ghost_slot_predicate_fn pred = NULL, const void *pred_ctx = NULL,
+                                     int restore_mode = 0)
 {
     /* Fail-closed guards (production callers fall back to full cleanup+reimport).
        A non-NULL ghost_send_home_idx already implies an import happened with no
@@ -2370,9 +2411,17 @@ static int ghost_refresh_values_with(const struct ghost_compact_record *rec,
         if(NumPart != NumPart_before_ghost + NumGhostParticles ||
            recv_tot != (long long)NumGhostParticles ||
            send_tot != (long long)ghost_send_home_count) {rc = GHOST_REFRESH_FAIL_POOL_MUTATED;}
-        /* A compact record carries no positions or kernel radii: it may only refresh a pool
-           already current to this time, so nothing it leaves out can have moved. */
-        if(rec && g_ghost_pool_current_ti != All.Ti_Current) {rc = GHOST_REFRESH_FAIL_POOL_MUTATED;}
+        /* A compact record normally carries no positions or kernel radii: it may only refresh a
+           pool already current to this time, unless the caller explicitly uses restore_mode
+           (compact restore of a parked pool, carrying Pos/KernelRadius/Mass/Type/TimeBin/etc.)
+           which certifies/drifts send slots to All.Ti_Current below before the status collective. */
+        if(rec && !restore_mode && g_ghost_pool_current_ti != All.Ti_Current) {rc = GHOST_REFRESH_FAIL_POOL_MUTATED;}
+        if(restore_mode && (!rec || pred != NULL)) {rc = GHOST_REFRESH_FAIL_POOL_MUTATED;}
+    }
+    if(rc == GHOST_REFRESH_OK && restore_mode) {
+        if(gx_certify_send_list_current(ghost_send_home_idx, ghost_send_home_count, All.Ti_Current) != 0) {
+            rc = GHOST_REFRESH_FAIL_POOL_MUTATED;
+        }
     }
     /* Prepare compact-refresh send/recv metadata locally before the single unconditional
        status/capacity collective so that a single-round compact refresh agrees on validity,
@@ -2509,6 +2558,7 @@ static int ghost_refresh_values_with(const struct ghost_compact_record *rec,
     const int uniform_filter = (flags_global[1] == 0) || (flags_global[4] == 0);
     if(flags_global[2] == 0 && uniform_filter) {
         if(flags_global[3] == 0) {
+            if(restore_mode) {g_ghost_pool_current_ti = All.Ti_Current;}
             ghost_refresh_make_device_visible(NumPart_before_ghost, NumGhostParticles);
             return GHOST_REFRESH_OK;
         }
@@ -2523,6 +2573,7 @@ static int ghost_refresh_values_with(const struct ghost_compact_record *rec,
             rec,
             use_filtered ? (sub_recv_target_slots.empty() ? NULL : sub_recv_target_slots.data()) : NULL,
             /*agreed_one_round=*/1);
+        if(restore_mode) {g_ghost_pool_current_ti = All.Ti_Current;}
         ghost_refresh_make_device_visible(NumPart_before_ghost, NumGhostParticles);
         return GHOST_REFRESH_OK;
     }
@@ -2561,6 +2612,10 @@ static int ghost_refresh_values_with(const struct ghost_compact_record *rec,
 }
 int ghost_refresh_values(void) {return ghost_refresh_values_with(NULL);}
 int ghost_refresh_values_compact(const struct ghost_compact_record *rec) {return ghost_refresh_values_with(rec);}
+int ghost_refresh_values_compact_restore(const struct ghost_compact_record *rec)
+{
+    return ghost_refresh_values_with(rec, NULL, NULL, /*restore_mode=*/1);
+}
 int ghost_refresh_values_compact_filtered(const struct ghost_compact_record *rec,
                                           ghost_slot_predicate_fn pred, const void *ctx)
 {

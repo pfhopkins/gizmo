@@ -267,7 +267,6 @@ int main(int argc, char **argv)
   stellar_evolution_tables_free(); /* device copies and the node-shared window, before Kokkos and MPI end */
 #endif
   gizmo_kokkos_finalize();  /* must come before MPI_Finalize */
-  gizmo_mpi_allgatherv_hier_finalize();
   MPI_Finalize();		/* clean up & finalize MPI */
 
   return badstop_exit;

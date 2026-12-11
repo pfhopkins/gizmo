@@ -130,4 +130,5 @@
 #define TAG_LET_KINDS                322      /*!< let_pack.cc: direct P2P LET record kind bytes into flat_recv */
 #define TAG_LET_PAY                  323      /*!< let_pack.cc: direct P2P LET padded record payload bytes into flat_recv */
 #define TAG_LET_HDR                  324      /*!< let_pack.cc: direct P2P LET subtree header structs into flat_hdr_recv */
+#define TAG_PSEUDO_RD                325      /*!< forcetree.cc: non-blocking stepped recursive-doubling pseudodata Allgatherv */
 

@@ -904,23 +904,28 @@ extern "C" int gpu_set_soa_foreign_leaf_tag(int abs_idx, int new_tag)
  * resolves their links with the shared rule and stores them -- node, extnode, foreign-leaf identity, mirror -- exactly as
  * the host install's sink does.  Every record has its own slot, so the result does not depend on the order.
  * Returns -1 when every block installed, else the lowest failing block (the host then re-decodes it to name the record),
- * or -2 when the device copy could not be had (nothing has been written; the caller installs on the host).
+ * -2 when the device copy could not be had (nothing has been written; the caller installs on the host), or
+ * -3 on device failure (controlled stop requested; slots may be partially written, caller must not fall back to host install).
  * ========================================================================= */
+static const std::string g_let_install_recover_lbl("let_install_err_recover");
+
 extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_t recv_bytes,
                                            const struct let_install_block *blocks_host, int nblocks, integertime ti_build,
-                                           int full_bytes, int leaf_bytes, int foreign_id_cap,
+                                           struct let_wire_kind_sizes kind_sizes, int foreign_id_cap,
                                            int *foreign_remote_id_host, int foreign_remote_id_cap)
 {
     if(nblocks <= 0) {return -1;}
-    GIZMO_GPU_ENSURE_ALL_FRESH();
+    try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+    } catch(...) {
+        gizmo_request_controlled_stop(7712, "gpu_let_install_blocks: All-mirror sync failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return -3;
+    }
     /* A build without a device installs on the host: the pass would only copy the receive buffer once more. */
     if(gizmo_gpu_default_space_is_host()) {return -2;}
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
     if(!soa) {return -2;}
-    /* Non-throwing: a device that cannot hold one more receive-buffer-sized block sends the install to the host. */
-    unsigned char *buf_dev = (unsigned char *) gizmo_gpu_alloc_device(recv_bytes > 0 ? recv_bytes : 1, "let_install_recv");
-    struct let_install_block *blk_dev = (struct let_install_block *) gizmo_gpu_alloc_device((size_t) nblocks * sizeof(struct let_install_block), "let_install_blocks");
-    long long *bad_dev = (long long *) gizmo_gpu_alloc_device(sizeof(long long), "let_install_bad");
     const int track_rid = (foreign_remote_id_host != NULL && foreign_remote_id_cap > 0);
     /* Stage only this round's installed nodes' remote_ids (O(round_nodes) D2H, zero H2D upload of
      * foreign_remote_id_host) and scatter into foreign_remote_id_host after a clean fence so earlier
@@ -943,130 +948,172 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
         }
         catch(const std::bad_alloc &)
         {
-            gizmo_gpu_free_device(buf_dev); gizmo_gpu_free_device(blk_dev); gizmo_gpu_free_device(bad_dev);
             return -2;
         }
     }
     const int stage_rid = (track_rid && rid_total_nodes > 0) ? 1 : 0;
-    int    *f_rid_dev   = stage_rid ? (int *)    gizmo_gpu_alloc_device(rid_total_nodes * sizeof(int), "let_install_rid") : NULL;
-    size_t *rid_off_dev = stage_rid ? (size_t *) gizmo_gpu_alloc_device((size_t) nblocks * sizeof(size_t), "let_install_rid_off") : NULL;
-    if(!buf_dev || !blk_dev || !bad_dev || (stage_rid && (!f_rid_dev || !rid_off_dev)))
+    unsigned char *buf_dev = NULL;
+    struct let_install_block *blk_dev = NULL;
+    long long *bad_dev = NULL;
+    int    *f_rid_dev   = NULL;
+    size_t *rid_off_dev = NULL;
+    auto free_dev_bufs_unfenced = [&]() {
+        auto take_free = [](auto *&p) {
+            if(p) { auto *q = p; p = NULL; gizmo_gpu_free_device_unfenced(q); }
+        };
+        take_free(rid_off_dev);
+        take_free(f_rid_dev);
+        take_free(buf_dev);
+        take_free(blk_dev);
+        take_free(bad_dev);
+    };
+    long long bad_host = 0;
+    try
     {
-        gizmo_gpu_free_device(buf_dev); gizmo_gpu_free_device(blk_dev); gizmo_gpu_free_device(bad_dev);
-        gizmo_gpu_free_device(f_rid_dev); gizmo_gpu_free_device(rid_off_dev);
-        return -2;
-    }
-    {
+        /* Non-throwing decline: a device that cannot hold one more receive-buffer-sized block sends the install to the host.
+         * If an internal pool trim recorded a controlled stop during allocation, abort with -3 instead of falling back. */
+        buf_dev = (unsigned char *) gizmo_gpu_alloc_device(recv_bytes > 0 ? recv_bytes : 1, "let_install_recv");
+        if(gizmo_controlled_stop_local_reason() != NULL) {free_dev_bufs_unfenced(); return -3;}
+        blk_dev = (struct let_install_block *) gizmo_gpu_alloc_device((size_t) nblocks * sizeof(struct let_install_block), "let_install_blocks");
+        if(gizmo_controlled_stop_local_reason() != NULL) {free_dev_bufs_unfenced(); return -3;}
+        bad_dev = (long long *) gizmo_gpu_alloc_device(sizeof(long long), "let_install_bad");
+        if(gizmo_controlled_stop_local_reason() != NULL) {free_dev_bufs_unfenced(); return -3;}
+        if(stage_rid)
+        {
+            f_rid_dev = (int *) gizmo_gpu_alloc_device(rid_total_nodes * sizeof(int), "let_install_rid");
+            if(gizmo_controlled_stop_local_reason() != NULL) {free_dev_bufs_unfenced(); return -3;}
+            rid_off_dev = (size_t *) gizmo_gpu_alloc_device((size_t) nblocks * sizeof(size_t), "let_install_rid_off");
+            if(gizmo_controlled_stop_local_reason() != NULL) {free_dev_bufs_unfenced(); return -3;}
+        }
+        if(!buf_dev || !blk_dev || !bad_dev || (stage_rid && (!f_rid_dev || !rid_off_dev)))
+        {
+            free_dev_bufs_unfenced();
+            return -2;
+        }
         if(!gizmo_gpu_copy_to_device_staged(buf_dev, recv_buf, recv_bytes))   /* the receive buffer is pageable and 1-2 GB: staged */
         {
-            gizmo_gpu_free_device(buf_dev); gizmo_gpu_free_device(blk_dev); gizmo_gpu_free_device(bad_dev);
-            gizmo_gpu_free_device(f_rid_dev); gizmo_gpu_free_device(rid_off_dev);
-            return -2;
+            free_dev_bufs_unfenced();
+            return -3; /* fail_staged already requested a controlled stop */
         }
         Kokkos::View<struct let_install_block *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> bto(blk_dev, (size_t) nblocks);
         Kokkos::View<const struct let_install_block *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> bfrom(blocks_host, (size_t) nblocks);
         Kokkos::deep_copy(bto, bfrom);
         const long long none = (long long) nblocks;
-        Kokkos::View<long long, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> bad(bad_dev);
-        Kokkos::deep_copy(bad, none);
+        Kokkos::View<long long, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> bad_v(bad_dev);
+        Kokkos::deep_copy(bad_v, none);
         if(stage_rid)
         {
             Kokkos::View<size_t *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> odev(rid_off_dev, (size_t) nblocks);
             Kokkos::View<const size_t *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> ohost(rid_off_host.data(), (size_t) nblocks);
             Kokkos::deep_copy(odev, ohost);
         }
-    }
-    struct NODE    *No = Nodes;
-    struct extNODE *Ex = Extnodes;
-    int     *f_tag  = ForeignLeafTag;
-    int     *f_type = ForeignLeafType;
-    MyFloat *f_zeta = ForeignLeafZeta;
-    MyFloat *f_soft = ForeignLeafSoft;
+        struct NODE    *No = Nodes;
+        struct extNODE *Ex = Extnodes;
+        int     *f_tag  = ForeignLeafTag;
+        int     *f_type = ForeignLeafType;
+        MyFloat *f_zeta = ForeignLeafZeta;
+        MyFloat *f_soft = ForeignLeafSoft;
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
-    MyIDType *f_id = ForeignLeafID;
-    const int f_id_cap = foreign_id_cap;
+        MyIDType *f_id = ForeignLeafID;
+        const int f_id_cap = foreign_id_cap;
 #else
-    (void) foreign_id_cap;
+        (void) foreign_id_cap;
 #endif
-    int *f_rid = f_rid_dev;
-    const size_t *rid_off_d = rid_off_dev;
-    const struct global_data_all_processes *host_all = gizmo_host_all_ptr();
-    const int tree_base = host_all->TreeNodeIndexBase, max_nodes = MaxNodes, n_foreign = AllocatedForeignNodes;
-    struct gpu_gravity_tree_soa_t mirror = *soa;   /* the mirror's arrays, captured by value */
-    const unsigned char *buf = buf_dev;
-    const struct let_install_block *blk = blk_dev;
-    long long *bad = bad_dev;
-    Kokkos::parallel_for("let_install_blocks", Kokkos::TeamPolicy<>(nblocks, Kokkos::AUTO), KOKKOS_LAMBDA(const Kokkos::TeamPolicy<>::member_type &team) {
-        const struct let_install_block b = blk[team.league_rank()];
-        const size_t r_base = rid_off_d ? rid_off_d[team.league_rank()] : (size_t) 0;
-        const unsigned char *kinds = buf + b.kinds_off;
-        const unsigned char *payload = buf + b.payload_off, *end = buf + b.end_off;
-        int failed = 0;
-        Kokkos::parallel_scan(Kokkos::TeamThreadRange(team, b.j1 - b.j0), [&](const int q, long long &off, const bool final) {
-            const int j = b.j0 + q;
-            const int kind = (int) kinds[j];
-            if(final)
-            {
-                struct LETNodeWire rec;
-                let_wire_reader rd = {payload + off, end, 0};
-                if(!let_wire_decode(kind, rd, &rec, ti_build) || !let_wire_link_record(rec, b.lo, b.hi, b.exit_to, b.slot_base)) {failed = 1;}
-                else
+        int *f_rid = f_rid_dev;
+        const size_t *rid_off_d = rid_off_dev;
+        const struct global_data_all_processes *host_all = gizmo_host_all_ptr();
+        const int tree_base = host_all->TreeNodeIndexBase, max_nodes = MaxNodes, n_foreign = AllocatedForeignNodes;
+        struct gpu_gravity_tree_soa_t mirror = *soa;   /* the mirror's arrays, captured by value */
+        const unsigned char *buf = buf_dev;
+        const struct let_install_block *blk = blk_dev;
+        long long *bad = bad_dev;
+        Kokkos::parallel_for("let_install_blocks", Kokkos::TeamPolicy<>(nblocks, Kokkos::AUTO), KOKKOS_LAMBDA(const Kokkos::TeamPolicy<>::member_type &team) {
+            const struct let_install_block b = blk[team.league_rank()];
+            const size_t r_base = rid_off_d ? rid_off_d[team.league_rank()] : (size_t) 0;
+            const unsigned char *kinds = buf + b.kinds_off;
+            const unsigned char *payload = buf + b.payload_off, *end = buf + b.end_off;
+            int failed = 0;
+            Kokkos::parallel_scan(Kokkos::TeamThreadRange(team, b.j1 - b.j0), [&](const int q, long long &off, const bool final) {
+                const int j = b.j0 + q;
+                const int kind = (int) kinds[j];
+                if(final)
                 {
-                    const int abs_idx = b.slot_base + j;
-                    No[abs_idx] = rec.node;
-                    Ex[abs_idx] = rec.extnode;
-                    const int foreign_slot = abs_idx - (tree_base + max_nodes);
-                    if(f_tag && foreign_slot >= 0 && foreign_slot < n_foreign)
+                    struct LETNodeWire rec;
+                    let_wire_reader rd = {payload + off, end, 0};
+                    if(!let_wire_decode(kind, rd, &rec, ti_build) || !let_wire_link_record(rec, b.lo, b.hi, b.exit_to, b.slot_base)) {failed = 1;}
+                    else
                     {
-                        f_tag[foreign_slot]  = rec.leaf_tag;
-                        f_type[foreign_slot] = rec.leaf_type;
-                        f_zeta[foreign_slot] = rec.leaf_ags_zeta;
-                        f_soft[foreign_slot] = rec.leaf_force_softening;
+                        const int abs_idx = b.slot_base + j;
+                        No[abs_idx] = rec.node;
+                        Ex[abs_idx] = rec.extnode;
+                        const int foreign_slot = abs_idx - (tree_base + max_nodes);
+                        if(f_tag && foreign_slot >= 0 && foreign_slot < n_foreign)
+                        {
+                            f_tag[foreign_slot]  = rec.leaf_tag;
+                            f_type[foreign_slot] = rec.leaf_type;
+                            f_zeta[foreign_slot] = rec.leaf_ags_zeta;
+                            f_soft[foreign_slot] = rec.leaf_force_softening;
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
-                        if(f_id && foreign_slot < f_id_cap) {f_id[foreign_slot] = rec.leaf_id;}
+                            if(f_id && foreign_slot < f_id_cap) {f_id[foreign_slot] = rec.leaf_id;}
 #endif
+                        }
+                        if(f_rid) {f_rid[r_base + (size_t) q] = rec.remote_id;}
+                        struct gpu_gravity_tree_soa_t m = mirror;
+                        mirror_put_imported_node(&m, abs_idx, &rec, tree_base, max_nodes);
                     }
-                    if(f_rid) {f_rid[r_base + (size_t) q] = rec.remote_id;}
-                    struct gpu_gravity_tree_soa_t m = mirror;
-                    mirror_put_imported_node(&m, abs_idx, &rec, tree_base, max_nodes);
                 }
-            }
-            off += (kind == LET_WIRE_KIND_FULL) ? full_bytes : leaf_bytes;   /* the planner admitted only these two kinds */
+                off += (kind >= 0 && kind < LET_WIRE_KIND_COUNT) ? kind_sizes.bytes[kind] : 0;   /* planner validated kind in [1, LET_WIRE_KIND_COUNT) */
+            });
+            if(failed) {Kokkos::atomic_min(bad, (long long) team.league_rank());}
         });
-        if(failed) {Kokkos::atomic_min(bad, (long long) team.league_rank());}
-    });
-    Kokkos::fence();
-    gizmo_gpu_check_last_error("let_install_blocks", nblocks);
-    long long bad_host = 0;
-    {
-        Kokkos::View<long long, Kokkos::HostSpace> h("let_install_bad_h");
-        Kokkos::View<long long, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d(bad_dev);
-        Kokkos::deep_copy(h, d); bad_host = h();
-        if(stage_rid && bad_host >= (long long) nblocks)
+        Kokkos::fence();
+        if(gizmo_gpu_check_last_error("let_install_blocks", nblocks) != 0)
         {
-            Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> rhost(rid_stage_host.data(), rid_total_nodes);
-            Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> rdev(f_rid_dev, rid_total_nodes);
-            Kokkos::deep_copy(rhost, rdev);
-            for(int b = 0; b < nblocks; b++)
+            free_dev_bufs_unfenced();
+            return -3;
+        }
+        {
+            Kokkos::View<long long, Kokkos::HostSpace> h("let_install_bad_h");
+            Kokkos::View<long long, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d(bad_dev);
+            Kokkos::deep_copy(h, d); bad_host = h();
+            if(stage_rid && bad_host >= (long long) nblocks)
             {
-                const int cnt = blocks_host[b].j1 - blocks_host[b].j0;
-                const size_t r_base = rid_off_host[(size_t) b];
-                const int slot_start = blocks_host[b].slot_base + blocks_host[b].j0 - (tree_base + max_nodes);
-                for(int q = 0; q < cnt; q++)
+                Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> rhost(rid_stage_host.data(), rid_total_nodes);
+                Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> rdev(f_rid_dev, rid_total_nodes);
+                Kokkos::deep_copy(rhost, rdev);
+                for(int b = 0; b < nblocks; b++)
                 {
-                    const int foreign_slot = slot_start + q;
-                    if(f_tag && foreign_slot >= 0 && foreign_slot < n_foreign && foreign_slot < foreign_remote_id_cap)
+                    const int cnt = blocks_host[b].j1 - blocks_host[b].j0;
+                    const size_t r_base = rid_off_host[(size_t) b];
+                    const int slot_start = blocks_host[b].slot_base + blocks_host[b].j0 - (tree_base + max_nodes);
+                    for(int q = 0; q < cnt; q++)
                     {
-                        foreign_remote_id_host[foreign_slot] = rid_stage_host[r_base + (size_t) q];
+                        const int foreign_slot = slot_start + q;
+                        if(f_tag && foreign_slot >= 0 && foreign_slot < n_foreign && foreign_slot < foreign_remote_id_cap)
+                        {
+                            foreign_remote_id_host[foreign_slot] = rid_stage_host[r_base + (size_t) q];
+                        }
                     }
                 }
             }
         }
     }
-    gizmo_gpu_free_device(rid_off_dev);
-    gizmo_gpu_free_device(f_rid_dev);
-    gizmo_gpu_free_device(buf_dev);
-    gizmo_gpu_free_device(blk_dev);
-    gizmo_gpu_free_device(bad_dev);
+    catch(...)
+    {
+        try { Kokkos::fence(g_let_install_recover_lbl); }
+        catch(const std::exception &e) {
+            char fmsg[256];
+            snprintf(fmsg, sizeof(fmsg), "gpu_let_install_blocks: recovery fence failed: %s", e.what());
+            gizmo_fatal_hard_exit_reviewed(7712, fmsg, __FILE__, __LINE__, __FUNCTION__);
+        } catch(...) {
+            gizmo_fatal_hard_exit_reviewed(7712, "gpu_let_install_blocks: recovery fence failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        free_dev_bufs_unfenced();
+        gizmo_request_controlled_stop(7712, "gpu_let_install_blocks: device copy/launch/fence failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return -3;
+    }
+    free_dev_bufs_unfenced();
     return (bad_host < (long long) nblocks) ? bad_host : -1;
 }
