@@ -1449,9 +1449,6 @@ void hydro_force(void);
 void metal_exchange_record_touched(int i);              /* a local cell whose pair count left zero (gradients_loop.cc) */
 int metal_exchange_take_touched(const int **list);
 void metal_exchange_release_touched(void);
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
-void metal_exchange_settle_mass_for_conversion(int i);  /* before a cell becomes a star or sink of mass MassTrue+dMass (hydro_toplevel.cc) */
-#endif
 #endif
 void init(void);
 double GetCoolingTime(double u_old, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);

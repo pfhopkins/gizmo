@@ -128,15 +128,6 @@ static double fac_magnetic_pressure;
     hydro routines, AFTER the neighbors have all been checked and summed */
 /* --------------------------------------------------------------------------------- */
 /* --------------------------------------------------------------------------------- */
-#if defined(METALS_EXACT_PAIRWISE_EXCHANGE) && defined(HYDRO_MESHLESS_FINITE_VOLUME)
-/* metal mass is MassTrue*Z: a cell converted with its pending dMass keeps it */
-void metal_exchange_settle_mass_for_conversion(int i)
-{
-    const double m_new = CellP[i].MassTrue + CellP[i].dMass;
-    if(CellP[i].MassTrue > 0 && m_new > 0) {for(int k=0;k<NUM_METAL_SPECIES;k++) {P[i].Metallicity[k] *= CellP[i].MassTrue / m_new;}}
-}
-#endif
-
 void hydro_final_operations_and_cleanup(void)
 {
 #ifdef _OPENMP
@@ -484,16 +475,20 @@ void hydro_final_operations_and_cleanup(void)
         if(CellP[i].MetalExchangeNumPairs == 0) {continue;}
         CellP[i].MetalExchangeNumPairs = 0; /* counted anew by the next gradient pass */
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
-        const double m_metal_ref = CellP[i].MassTrue; /* metal mass is MassTrue*Z, kept by the kick under mass change */
+        const double m_metal_ref = CellP[i].mass_of_metals(); /* the opening kick left no dMass pending in any cell, so dMass is this pass's exchange, as Dyield is */
 #else
         const double m_metal_ref = P[i].Mass;
 #endif
         if(P[i].Type != 0 || P[i].Mass <= 0 || m_metal_ref <= 0) {for(int k=0;k<NUM_METAL_SPECIES;k++) {CellP[i].Dyield[k] = 0;} continue;}
         int floored = 0;
         for(int k=0;k<NUM_METAL_SPECIES;k++) {
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+            double x = (P[i].Metallicity[k] * CellP[i].MassTrue + CellP[i].Dyield[k]) / m_metal_ref; /* every species: the mass changes too */
+#else
             if(CellP[i].Dyield[k] == 0) {continue;}
             double x = P[i].Metallicity[k] + CellP[i].Dyield[k] / m_metal_ref;
-            if(x < 0 && CellP[i].Dyield[k] < 0) {floored = 1; m_fl -= x * m_metal_ref; x = 0;} /* only in MFV: the advected metals follow the mass flux, whose limiter is per pair, and the bound uses the predicted mass */
+#endif
+            if(x < 0 && CellP[i].Dyield[k] < 0) {floored = 1; m_fl -= x * m_metal_ref; x = 0;} /* only in MFV: the advected metals follow the mass flux, whose limiter is per pair, so a cell can be asked for more than it has */
             P[i].Metallicity[k] = x; CellP[i].Dyield[k] = 0;
         }
         n_fl += floored;

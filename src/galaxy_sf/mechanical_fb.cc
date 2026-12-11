@@ -166,10 +166,17 @@ void verify_and_assign_local_mechfb_integrals(void)
             const Vec3<MyDouble> vel_before_deposit = P[j].Vel;
             double m0=P[j].Mass, dm=LocalGasMechFBInfoTemp[j].m_injected; P[j].Mass += dm; /* update mass */ if(P[j].Type==0) {CellP[j].Mass = P[j].Mass;}
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+            const double m0_metals = CellP[j].mass_of_metals(); /* part of the mass exchange is still pending after the closing kick, its metals are not */
+#endif
             m0=CellP[j].MassTrue; CellP[j].MassTrue += dm; /* update conserved mass */
 #endif
             double mf=m0+dm; /* save for below */
+#if defined(METALS_EXACT_PAIRWISE_EXCHANGE) && defined(HYDRO_MESHLESS_FINITE_VOLUME)
+            for(k=0;k<NUM_METAL_SPECIES;k++) {P[j].Metallicity[k] = (m0_metals*P[j].Metallicity[k] + LocalGasMechFBInfoTemp[j].Z_injected[k]) / CellP[j].mass_of_metals();}
+#else
             for(k=0;k<NUM_METAL_SPECIES;k++) {P[j].Metallicity[k] = (m0/mf)*P[j].Metallicity[k] + (1./mf)*LocalGasMechFBInfoTemp[j].Z_injected[k];} /* update metallicity */
+#endif
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
             update_ISMDustChem_after_mechanical_injection(j, LocalGasMechFBInfoTemp[j].Mass_Where_Dust_Shocked, m0, mf, LocalGasMechFBInfoTemp[j].Z_injected); /* update dust chemistry quantities */
 #endif

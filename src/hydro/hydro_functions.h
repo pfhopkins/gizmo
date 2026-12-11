@@ -589,7 +589,7 @@ void hydro_accumulate_neighbor(
            that transfers it repays that, so the pair's total energy is conserved (normalised per unit mass in hydro_toplevel) */
         out.GravWorkTerm += kernel.dp * mass_flux_accepted;
 #if defined(METALS) && defined(METALS_EXACT_PAIRWISE_EXCHANGE)
-        /* the owner moves the upwind metal mass with the mass it moves, to both sides (the kick keeps metal mass under mass change) */
+        /* the owner moves the upwind metal mass with the mass it moves, to both sides (Metallicity changes once, at the end of the hydro step) */
         if(PAIR_EXCHANGE_I_OWNS(local.dt_hydrostep_i, dt_hydrostep_j_loc) || PAIR_EXCHANGE_SPLIT(local.dt_hydrostep_i, dt_hydrostep_j_loc)) { for(k=0;k<NUM_METAL_SPECIES;k++) {
             double dmetal = (PAIR_EXCHANGE_I_OWNS(local.dt_hydrostep_i, dt_hydrostep_j_loc) ? 1.0 : 0.5) * dmass_holder * ((dmass_holder > 0) ? P[j].Metallicity[k] : local.Metallicity[k]);
             if(dmetal != 0) {out.Dyield[k] += dmetal; HYDRO_ATOMIC_ADD(&CellP[j].Dyield[k], (MyFloat)(-dmetal));} } }
