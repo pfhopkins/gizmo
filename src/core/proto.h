@@ -712,6 +712,7 @@ extern "C" void  gizmo_gpu_copy_to_host(void *dst_host, const void *src_device, 
    through host staging (MPI_Sendrecv_into_particle_storage, the ghost transport).  0 on HIP and host builds. */
 extern "C" int gizmo_particle_storage_needs_staged_mpi_receive(void);
 extern "C" int gizmo_particle_storage_device_reads_in_place(void);   /* 1 if device kernels can work on scattered particle records in place (coherent memory or device-preferred storage) */
+extern "C" int gizmo_particle_storage_is_host_resident(void);        /* 1 when particle storage is CUDA coherent system memory (GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) on a GPU build */
 /* Tree-array byte breakdown at the current allocation (forcetree.cc provider; zeros when
    no tree is allocated). Foreign "used" is the since-start high-water of Numforeignnodes
    (current-at-print is misleading: force_treeallocate resets it before a stop ledger).
@@ -777,6 +778,10 @@ void domain_sumcost_release(void);
 void hydro_substep_host_cache_release(void);
 void hydro_substep_dev_pool_trim(void);
 extern "C" int hydro_substep_dev_pool_trim_if_idle(void);
+extern "C" int nlr_mode_a_hbm_mirror_trim_if_idle(void);
+extern "C" int transport_substep_kick_pool_trim_if_idle(void);
+extern "C" int transport_substep_geom_pool_trim_if_idle(void);
+void transport_substep_geom_pool_release_all(void);
 /* SSOT CPU-OpenMP vs GPU-compact-HBM active-set cutoff for transport subcycling. */
 static inline int hydro_substep_use_host_omp(int n_rows, int64_t n_pairs)
 {
@@ -788,6 +793,7 @@ static inline int hydro_substep_use_host_omp(int n_rows, int64_t n_pairs)
 #endif
 }
 void nlr_mode_a_staging_release(void);
+void nlr_mode_a_hbm_mirror_release(void);
 void hydro_force_device_ctx_pool_release(void);
 void put_symbol(double t0, double t1, char c);
 void write_cpu_log(void);
@@ -1079,6 +1085,7 @@ struct ghost_compact_record {
     int (*unpack_batch)(const int *slots, const char *buf, int n, size_t rb); /* optional batch unpack; returns 1 if handled directly */
 };
 int ghost_refresh_values_compact(const struct ghost_compact_record *rec);
+int ghost_refresh_values_compact_restore(const struct ghost_compact_record *rec);
 typedef int (*ghost_slot_predicate_fn)(int slot, const void *ctx);
 /* Filtered compact refresh: exchanges only slots where pred(slot, ctx) != 0.
    Caller MUST guarantee pred evaluates identically on sender's home slot and

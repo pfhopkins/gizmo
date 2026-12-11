@@ -3326,6 +3326,19 @@ extern "C" void let_note_particle_slots_rearranged(void)
     g_let_slot_rearrange_epoch++;
 }
 
+static let_exchange_status_t let_unpack_and_install_peers(
+    const unsigned char *recv_buf,
+    const int *recv_count_per_rank,
+    const int *recv_units_per_rank,
+    const int *recv_offsets_per_rank,
+    const struct LETSubtreeHeader *recv_hdr_buf,
+    const int *recv_hdr_count_per_rank,
+    const int *recv_hdr_offsets_per_rank,
+    int recv_hdr_count_total,
+    const int *foreign_slot_prefix,
+    const int *peers,
+    int n_peers);
+
 static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_per_rank,
                                    unsigned char **send_kinds_per_rank,
                                    const size_t *send_payload_bytes_per_rank,
@@ -3660,8 +3673,8 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
 
         /* Prefer zero-flat_send / zero-flat_hdr_send direct P2P exchange (three tags:
          * TAG_LET_KINDS + TAG_LET_PAY + TAG_LET_HDR) directly from per-rank send buffers into
-         * flat_recv and flat_hdr_recv in a single MPI_Waitall, avoiding both flat_send buffers,
-         * O(total_send) memcpy, and a separate blocking header Alltoallv. */
+         * flat_recv and flat_hdr_recv with one MPI_Waitall per window, avoiding both flat_send
+         * buffers, O(total_send) memcpy, and a separate blocking header Alltoallv. */
         auto chunk_reqs = [](uint64_t nbytes) -> uint64_t {
             return (nbytes == 0) ? 0ULL : ((nbytes + GIZMO_ALLTOALLV_P2P_CHUNK_BYTES - 1ULL) / GIZMO_ALLTOALLV_P2P_CHUNK_BYTES);
         };
@@ -3710,11 +3723,24 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
                 req_count += add;
             }
         }
-        std::vector<MPI_Request> p2p_reqs;
-        if(p2p_ok_local && req_count > 0)
+        const int n_steps_win = round_s1 - round_s0;
+        const int win_step = (n_steps_win >= 16) ? IMIN(64, IMAX(16, n_steps_win / 8)) : (n_steps_win > 0 ? n_steps_win : 1);
+        const int n_win = (n_steps_win + win_step - 1) / win_step;
+        std::vector<MPI_Request> win_reqs[2];
+        std::vector<int> win_peers[2];
+        if(p2p_ok_local && n_win > 0)
         {
-            try {p2p_reqs.reserve((size_t) req_count);}
-            catch(const std::bad_alloc &) {p2p_ok_local = 0;}
+            /* Pre-reserve both double-buffered window vectors BEFORE the p2p_ok_all
+             * collective so posting MPI_Irecv/MPI_Isend cannot throw std::bad_alloc. */
+            const size_t per_win_req_cap = (size_t) req_count;
+            try {
+                if(per_win_req_cap > 0) {
+                    win_reqs[0].reserve(per_win_req_cap);
+                    win_reqs[1].reserve(per_win_req_cap);
+                }
+                win_peers[0].reserve((size_t) win_step);
+                win_peers[1].reserve((size_t) win_step);
+            } catch(const std::bad_alloc &) {p2p_ok_local = 0;}
         }
         /* Fuse P2P admission and arena-fit checks into a single MPI_MAX collective per round:
          * direct P2P omits flat_send + flat_hdr_send (2 blocks), while fallback takes all 4 blocks. */
@@ -3729,7 +3755,12 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
         int rd_chk_all[3]   = { 0, 0, 0 };
         MPI_Allreduce(rd_chk_local, rd_chk_all, 3, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
         const int p2p_ok_all = (rd_chk_all[0] == 0) ? 1 : 0;
-        if(!p2p_ok_all) {std::vector<MPI_Request>().swap(p2p_reqs);}
+        if(!p2p_ok_all) {
+            std::vector<MPI_Request>().swap(win_reqs[0]);
+            std::vector<MPI_Request>().swap(win_reqs[1]);
+            std::vector<int>().swap(win_peers[0]);
+            std::vector<int>().swap(win_peers[1]);
+        }
 
         /* If a round sized under 2-buffer P2P had to fall back to 4-buffer Alltoallv and
          * exceeded arena room on any rank, nothing is posted yet: switch collectively to
@@ -3780,8 +3811,27 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
             struct LETSubtreeHeader *flat_hdr_recv = (struct LETSubtreeHeader *) mymalloc("LET_flat_hdr_recv",
                 (size_t) hr_off * hdr_sz + 1);
 
-            /* Post all non-blocking receives first, then sends, directly into flat_recv and flat_hdr_recv. */
-            auto post_chunked = [&](int is_send, const void *sptr, void *rptr, uint64_t nbytes, int peer, int tag) {
+            /* On the windowed P2P path, lay out recv_offsets and recv_hdr_offsets in XOR
+             * step order (s = round_s0 .. round_s1 - 1) so every window w occupies ONE
+             * contiguous byte slice of flat_recv completely disjoint from window w+1's
+             * in-flight MPI_Irecv destinations, and GPU install uploads each byte once. */
+            int p2p_r_off = 0, p2p_hr_off = 0;
+            for(int s = round_s0; s < round_s1; s++)
+            {
+                const int peer = ThisTask ^ s;
+                if(peer >= NTask || peer == ThisTask) continue;
+                recv_offsets[peer]     = p2p_r_off;
+                recv_hdr_offsets[peer] = p2p_hr_off;
+                p2p_r_off  += round_recv_units[peer];
+                p2p_hr_off += round_recv_hdr_counts[peer];
+            }
+
+            /* Windowed double-buffered XOR direct-P2P exchange: up to 2 windows are live
+             * concurrently (<= 128 peers -> <= 768 unchunked requests/rank, plus any extra
+             * chunked requests for payloads > GIZMO_ALLTOALLV_P2P_CHUNK_BYTES, down from
+             * ~6,138 at 1024 ranks), overlapping host/GPU decode of window w with NIC
+             * transfers of window w+1 into disjoint XOR-ordered slices of flat_recv. */
+            auto post_chunked_vec = [&](std::vector<MPI_Request> &reqs, int is_send, const void *sptr, void *rptr, uint64_t nbytes, int peer, int tag) {
                 uint64_t off = 0;
                 while(off < nbytes)
                 {
@@ -3795,58 +3845,89 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
                         rc = MPI_Irecv((unsigned char *) rptr + off, chunk, MPI_BYTE, peer, tag, MPI_COMM_WORLD, &req);
                     if(rc != MPI_SUCCESS)
                         gizmo_fatal_fast_exit(rc, is_send ? "let_exchange_nodes: MPI_Isend failed" : "let_exchange_nodes: MPI_Irecv failed");
-                    p2p_reqs.push_back(req);
+                    reqs.push_back(req);
                     off += (uint64_t) chunk;
                 }
             };
-            for(int s = round_s0; s < round_s1; s++)
-            {
-                const int peer = ThisTask ^ s;
-                if(peer >= NTask || peer == ThisTask) continue;
-                if(round_recv_units[peer] > 0)
+            auto post_window = [&](int w, std::vector<MPI_Request> &reqs, std::vector<int> &peers) {
+                reqs.clear();
+                peers.clear();
+                const int s0 = round_s0 + w * win_step;
+                const int s1 = IMIN(round_s1, s0 + win_step);
+                for(int s = s0; s < s1; s++)
                 {
-                    unsigned char *dst = flat_recv + (size_t) recv_offsets[peer] * unit_sz;
-                    const uint64_t rstream = (uint64_t) round_recv_units[peer] * (uint64_t) unit_sz;
-                    const uint64_t rk = (uint64_t) round_recv_records[peer];
-                    post_chunked(0, NULL, dst, rk, peer, TAG_LET_KINDS);
-                    if(rstream > rk) {post_chunked(0, NULL, dst + rk, rstream - rk, peer, TAG_LET_PAY);}
+                    const int peer = ThisTask ^ s;
+                    if(peer >= NTask || peer == ThisTask) continue;
+                    if(round_recv_units[peer] > 0 || round_recv_hdr_counts[peer] > 0 || round_recv_records[peer] != 0)
+                    {
+                        peers.push_back(peer);
+                    }
+                    if(round_recv_units[peer] > 0)
+                    {
+                        unsigned char *dst = flat_recv + (size_t) recv_offsets[peer] * unit_sz;
+                        const uint64_t rstream = (uint64_t) round_recv_units[peer] * (uint64_t) unit_sz;
+                        const uint64_t rk = (uint64_t) round_recv_records[peer];
+                        post_chunked_vec(reqs, 0, NULL, dst, rk, peer, TAG_LET_KINDS);
+                        if(rstream > rk) {post_chunked_vec(reqs, 0, NULL, dst + rk, rstream - rk, peer, TAG_LET_PAY);}
+                    }
+                    if(round_recv_hdr_counts[peer] > 0)
+                    {
+                        post_chunked_vec(reqs, 0, NULL, flat_hdr_recv + recv_hdr_offsets[peer],
+                                         (uint64_t) round_recv_hdr_counts[peer] * (uint64_t) hdr_sz, peer, TAG_LET_HDR);
+                    }
                 }
-                if(round_recv_hdr_counts[peer] > 0)
+                for(int s = s0; s < s1; s++)
                 {
-                    post_chunked(0, NULL, flat_hdr_recv + recv_hdr_offsets[peer],
-                                 (uint64_t) round_recv_hdr_counts[peer] * (uint64_t) hdr_sz, peer, TAG_LET_HDR);
+                    const int peer = ThisTask ^ s;
+                    if(peer >= NTask || peer == ThisTask) continue;
+                    if(round_send_units[peer] > 0)
+                    {
+                        const uint64_t sstream = (uint64_t) round_send_units[peer] * (uint64_t) unit_sz;
+                        const uint64_t sk = (uint64_t) send_count_per_rank[peer];
+                        const int split = (send_kinds_per_rank && send_kinds_per_rank[peer]) ? 1 : 0;
+                        const unsigned char *kptr = split ? send_kinds_per_rank[peer] : send_buf_per_rank[peer];
+                        const unsigned char *pptr = split ? send_buf_per_rank[peer] : (send_buf_per_rank[peer] + sk);
+                        post_chunked_vec(reqs, 1, kptr, NULL, sk, peer, TAG_LET_KINDS);
+                        if(sstream > sk) {post_chunked_vec(reqs, 1, pptr, NULL, sstream - sk, peer, TAG_LET_PAY);}
+                    }
+                    if(round_send_hdr_counts[peer] > 0)
+                    {
+                        post_chunked_vec(reqs, 1, send_hdr_per_rank[peer], NULL,
+                                         (uint64_t) round_send_hdr_counts[peer] * (uint64_t) hdr_sz, peer, TAG_LET_HDR);
+                    }
                 }
-            }
-            for(int s = round_s0; s < round_s1; s++)
-            {
-                const int peer = ThisTask ^ s;
-                if(peer >= NTask || peer == ThisTask) continue;
-                if(round_send_units[peer] > 0)
-                {
-                    const uint64_t sstream = (uint64_t) round_send_units[peer] * (uint64_t) unit_sz;
-                    const uint64_t sk = (uint64_t) send_count_per_rank[peer];
-                    const int split = (send_kinds_per_rank && send_kinds_per_rank[peer]) ? 1 : 0;
-                    const unsigned char *kptr = split ? send_kinds_per_rank[peer] : send_buf_per_rank[peer];
-                    const unsigned char *pptr = split ? send_buf_per_rank[peer] : (send_buf_per_rank[peer] + sk);
-                    post_chunked(1, kptr, NULL, sk, peer, TAG_LET_KINDS);
-                    if(sstream > sk) {post_chunked(1, pptr, NULL, sstream - sk, peer, TAG_LET_PAY);}
-                }
-                if(round_send_hdr_counts[peer] > 0)
-                {
-                    post_chunked(1, send_hdr_per_rank[peer], NULL,
-                                 (uint64_t) round_send_hdr_counts[peer] * (uint64_t) hdr_sz, peer, TAG_LET_HDR);
-                }
-            }
-            if(!p2p_reqs.empty())
-            {
-                const int rc = MPI_Waitall((int) p2p_reqs.size(), p2p_reqs.data(), MPI_STATUSES_IGNORE);
-                if(rc != MPI_SUCCESS)
-                    gizmo_fatal_fast_exit(rc, "let_exchange_nodes: MPI_Waitall failed");
-            }
+            };
 
-            let_exchange_status_t st = let_unpack_and_install(flat_recv, round_recv_records, round_recv_units,
-                                    flat_hdr_recv, round_recv_hdr_counts, hr_off, slot_prefix);
-            if(st != LET_OK) unpack_status = st;
+            if(n_win > 0)
+            {
+                post_window(0, win_reqs[0], win_peers[0]);
+            }
+            for(int w = 0; w < n_win; w++)
+            {
+                const int cur = w & 1;
+                const int nxt = (w + 1) & 1;
+                if(w + 1 < n_win)
+                {
+                    post_window(w + 1, win_reqs[nxt], win_peers[nxt]);
+                }
+                if(!win_reqs[cur].empty())
+                {
+                    const int rc = MPI_Waitall((int) win_reqs[cur].size(), win_reqs[cur].data(), MPI_STATUSES_IGNORE);
+                    if(rc != MPI_SUCCESS)
+                        gizmo_fatal_fast_exit(rc, "let_exchange_nodes: MPI_Waitall failed");
+                    win_reqs[cur].clear();
+                }
+                force_exchange_pseudodata_progress();
+                if(unpack_status == LET_OK && !win_peers[cur].empty())
+                {
+                    let_exchange_status_t st = let_unpack_and_install_peers(
+                        flat_recv, round_recv_records, round_recv_units, recv_offsets,
+                        flat_hdr_recv, round_recv_hdr_counts, recv_hdr_offsets, hr_off,
+                        slot_prefix, win_peers[cur].data(), (int) win_peers[cur].size());
+                    if(st != LET_OK) {unpack_status = st;}
+                }
+                force_exchange_pseudodata_progress();
+            }
 
             myfree(flat_hdr_recv);
             myfree(flat_recv);
@@ -3900,10 +3981,14 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
                                       hdr_sz, MPI_COMM_WORLD);
 
             /* Install this window's senders while their buffers are still alive on the mymalloc stack.
-             * Each lands at its prefix slot, so the result does not depend on which window carried it. */
-            let_exchange_status_t st = let_unpack_and_install(flat_recv, round_recv_records, round_recv_units,
-                                    flat_hdr_recv, round_recv_hdr_counts, hr_off, slot_prefix);
-            if(st != LET_OK) unpack_status = st;
+             * Each lands at its prefix slot, so the result does not depend on which window carried it.
+             * Retain the first unpack failure while still finishing the remaining collective exchanges. */
+            if(unpack_status == LET_OK)
+            {
+                let_exchange_status_t st = let_unpack_and_install(flat_recv, round_recv_records, round_recv_units,
+                                        flat_hdr_recv, round_recv_hdr_counts, hr_off, slot_prefix);
+                if(st != LET_OK) unpack_status = st;
+            }
 
             myfree(flat_hdr_recv);
             myfree(flat_hdr_send);
@@ -4188,18 +4273,24 @@ struct let_install_sink {
 };
 
 
-extern "C" let_exchange_status_t let_unpack_and_install(const unsigned char *recv_buf,
-                                       const int *recv_count_per_rank,
-                                       const int *recv_units_per_rank,
-                                       const struct LETSubtreeHeader *recv_hdr_buf,
-                                       const int *recv_hdr_count_per_rank,
-                                       int recv_hdr_count_total,
-                                       const int *foreign_slot_prefix)
+static let_exchange_status_t let_unpack_and_install_peers(
+    const unsigned char *recv_buf,
+    const int *recv_count_per_rank,
+    const int *recv_units_per_rank,
+    const int *recv_offsets_per_rank,
+    const struct LETSubtreeHeader *recv_hdr_buf,
+    const int *recv_hdr_count_per_rank,
+    const int *recv_hdr_offsets_per_rank,
+    int recv_hdr_count_total,
+    const int *foreign_slot_prefix,
+    const int *peers,
+    int n_peers)
 {
-    /* Pass 1: validate sender metadata, build a compact list of nonempty senders, plan each
-     * nonempty sender's stream into blocks in parallel, and install on the device
-     * (GPU_TREE_PASSES_ON_DEVICE) or directly on the host without flattening. */
-    size_t recv_units_total = 0;   /* the receive buffer's extent, in stream units */
+    /* Pass 1: validate sender metadata for this peer subset (or all ranks when peers==NULL),
+     * plan each nonempty sender's stream into blocks in parallel, and install into disjoint
+     * foreign slots (AoS + SoA mirror). */
+    size_t recv_units_min = SIZE_MAX, recv_units_max = 0;
+    const int count_iter = peers ? n_peers : NTask;
     {
         struct let_active_sender {
             int r, rcount, runits, hcount, slot_base, bad;
@@ -4207,24 +4298,31 @@ extern "C" let_exchange_status_t let_unpack_and_install(const unsigned char *rec
             const struct LETSubtreeHeader *hdrs;
         };
         std::vector<struct let_active_sender> active_senders;
-        size_t unit_off = 0;  /* running offset into recv_buf, in stream units (per-sender) */
-        int hdr_scan = 0;     /* running offset into recv_hdr_buf (per-sender) */
+        size_t unit_off = 0;  /* running offset when recv_offsets_per_rank == NULL */
+        int hdr_scan = 0;     /* running offset when recv_hdr_offsets_per_rank == NULL */
         try
         {
-            for(int r = 0; r < NTask; r++)
+            for(int idx = 0; idx < count_iter; idx++)
             {
+                const int r = peers ? peers[idx] : idx;
                 const int rcount = recv_count_per_rank[r], runits = recv_units_per_rank[r], hcount = recv_hdr_count_per_rank[r];
-                if(hcount < 0 || hcount > recv_hdr_count_total - hdr_scan)
+                const size_t my_uoff = recv_offsets_per_rank ? (size_t) recv_offsets_per_rank[r] : unit_off;
+                const int my_hoff = recv_hdr_offsets_per_rank ? recv_hdr_offsets_per_rank[r] : hdr_scan;
+                if(hcount < 0 || my_hoff < 0 || hcount > recv_hdr_count_total - my_hoff)
                 {
-                    printf("LET install: rank %d sent %d subtree headers but only %d of the %d received remain, on rank %d; stopping.\n",
-                           r, hcount, recv_hdr_count_total - hdr_scan, recv_hdr_count_total, ThisTask);
+                    printf("LET install: rank %d sent %d subtree headers at offset %d exceeding %d received, on rank %d; stopping.\n",
+                           r, hcount, my_hoff, recv_hdr_count_total, ThisTask);
                     fflush(stdout);
                     return LET_UNPACK_INTERNAL;
                 }
-                const unsigned char *stream = recv_buf + unit_off * LET_WIRE_UNIT_BYTES;
-                const struct LETSubtreeHeader *hdrs = recv_hdr_buf + hdr_scan;
+                const unsigned char *stream = recv_buf + my_uoff * LET_WIRE_UNIT_BYTES;
+                const struct LETSubtreeHeader *hdrs = recv_hdr_buf + my_hoff;
                 unit_off += (size_t) runits;
                 hdr_scan += hcount;
+                if(runits > 0) {
+                    if(my_uoff < recv_units_min) {recv_units_min = my_uoff;}
+                    if(my_uoff + (size_t) runits > recv_units_max) {recv_units_max = my_uoff + (size_t) runits;}
+                }
                 if(rcount == 0)
                 {
                     if(runits != 0 || hcount != 0)
@@ -4254,8 +4352,7 @@ extern "C" let_exchange_status_t let_unpack_and_install(const unsigned char *rec
             fflush(stdout);
             return LET_UNPACK_INTERNAL;
         }
-        recv_units_total = unit_off;
-        if(hdr_scan != recv_hdr_count_total)
+        if(!peers && hdr_scan != recv_hdr_count_total)
         {
             printf("LET install: %d subtree headers received but the senders' counts add to %d, on rank %d; stopping.\n",
                    recv_hdr_count_total, hdr_scan, ThisTask);
@@ -4347,22 +4444,28 @@ extern "C" let_exchange_status_t let_unpack_and_install(const unsigned char *rec
 #if defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE
                 /* On the device where the tree passes run there: flatten planned blocks as offsets into the
                  * receive buffer, which the device copies once for the pass and frees after it. */
-                if(total_blocks <= (long long) INT_MAX)
+                if(total_blocks <= (long long) INT_MAX && recv_units_min < recv_units_max)
                 {
                     try
                     {
+                        /* On the windowed P2P path, recv_offsets is laid out in XOR step order so
+                         * [recv_units_min, recv_units_max) is the exact contiguous slice owned by
+                         * this completed window — never touching any in-flight next-window MPI_Irecv
+                         * region and uploading each received byte exactly once. */
+                        const unsigned char *win_buf = recv_buf + recv_units_min * LET_WIRE_UNIT_BYTES;
+                        const size_t win_bytes = (recv_units_max - recv_units_min) * LET_WIRE_UNIT_BYTES;
                         std::vector<struct let_install_block> dev_blocks;
                         dev_blocks.reserve((size_t) total_blocks);
                         for(int a = 0; a < n_active; a++)
                         {
                             for(const struct let_decode_block &b : sender_blocks[(size_t) a])
                             {
-                                dev_blocks.push_back({(long long)(b.kinds - recv_buf), (long long)(b.payload - recv_buf), (long long)(b.end - recv_buf),
+                                dev_blocks.push_back({(long long)(b.kinds - win_buf), (long long)(b.payload - win_buf), (long long)(b.end - win_buf),
                                                       b.sender, b.rcount, b.j0, b.j1, b.slot_base, b.lo, b.hi, b.exit_to});
                             }
                         }
                         const struct let_wire_kind_sizes kind_sizes = let_wire_build_kind_sizes();
-                        bad = gpu_let_install_blocks(recv_buf, recv_units_total * LET_WIRE_UNIT_BYTES, dev_blocks.data(), (int) dev_blocks.size(),
+                        bad = gpu_let_install_blocks(win_buf, win_bytes, dev_blocks.data(), (int) dev_blocks.size(),
                                                      (integertime) All.Ti_Current, kind_sizes,
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
                                                      ForeignLeafIDCap,
@@ -4376,7 +4479,12 @@ extern "C" let_exchange_status_t let_unpack_and_install(const unsigned char *rec
                     {
                         bad = -2;   /* fall back to host install */
                     }
+                    catch(...)
+                    {
+                        return LET_UNPACK_INTERNAL;
+                    }
                 }
+                if(bad == -3) {return LET_UNPACK_INTERNAL;}
 #endif
                 if(bad == -2)   /* the host install: no device pass asked for, or none could be had */
                 {
@@ -4408,26 +4516,29 @@ extern "C" let_exchange_status_t let_unpack_and_install(const unsigned char *rec
     /* Pass 2, sender by sender, now that every record is in, linked and mirrored: point each subtree's local
      * topleaf at the subtree's root (AoS + SoA). Precompute per-sender header offsets and parallelize over
      * total headers when large (distinct local topleaves per header -> race-free). */
-    std::vector<int> hdr_off_per_rank;
+    std::vector<int> hdr_off_per_idx;
     int hdr_off = 0;
     try {
-        hdr_off_per_rank.assign((size_t) NTask, 0);
-        for(int r = 0; r < NTask; r++) {
-            hdr_off_per_rank[(size_t) r] = hdr_off;
+        hdr_off_per_idx.assign((size_t) count_iter, 0);
+        for(int idx = 0; idx < count_iter; idx++) {
+            const int r = peers ? peers[idx] : idx;
+            const int my_hoff = recv_hdr_offsets_per_rank ? recv_hdr_offsets_per_rank[r] : hdr_off;
+            hdr_off_per_idx[(size_t) idx] = my_hoff;
             if(recv_count_per_rank[r] == 0) {continue;}
             Numforeignnodes += recv_count_per_rank[r];
             if((long long) Numforeignnodes > Numforeignnodes_highwater) {Numforeignnodes_highwater = Numforeignnodes;}
             hdr_off += recv_hdr_count_per_rank[r];
         }
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 4) if(hdr_off >= 2048 && NTask > 1)
+#pragma omp parallel for schedule(dynamic, 4) if(hdr_off >= 2048 && count_iter > 1)
 #endif
-        for(int r = 0; r < NTask; r++) {
+        for(int idx = 0; idx < count_iter; idx++) {
+            const int r = peers ? peers[idx] : idx;
             const int rcount = recv_count_per_rank[r];
             const int hcount = recv_hdr_count_per_rank[r];
             if(rcount == 0 || hcount == 0) {continue;}
             const int slot_base = All.TreeNodeIndexBase + MaxNodes + foreign_slot_prefix[r];
-            const int base_h = hdr_off_per_rank[(size_t) r];
+            const int base_h = hdr_off_per_idx[(size_t) idx];
             for(int hh = 0; hh < hcount; hh++) {
                 const struct LETSubtreeHeader *h = &recv_hdr_buf[base_h + hh];
                 int local_topleaf_no, exit_to;
@@ -4438,13 +4549,15 @@ extern "C" let_exchange_status_t let_unpack_and_install(const unsigned char *rec
         }
     } catch(const std::bad_alloc &) {
         hdr_off = 0;
-        for(int r = 0; r < NTask; r++) {
+        for(int idx = 0; idx < count_iter; idx++) {
+            const int r = peers ? peers[idx] : idx;
             const int rcount = recv_count_per_rank[r];
             const int hcount = recv_hdr_count_per_rank[r];
+            const int base_h = recv_hdr_offsets_per_rank ? recv_hdr_offsets_per_rank[r] : hdr_off;
             if(rcount == 0) {continue;}
             const int slot_base = All.TreeNodeIndexBase + MaxNodes + foreign_slot_prefix[r];
             for(int hh = 0; hh < hcount; hh++) {
-                const struct LETSubtreeHeader *h = &recv_hdr_buf[hdr_off + hh];
+                const struct LETSubtreeHeader *h = &recv_hdr_buf[base_h + hh];
                 int local_topleaf_no, exit_to;
                 if(!let_header_target(h, rcount, &local_topleaf_no, &exit_to)) {continue;}
                 Nodes[local_topleaf_no].u.d.nextnode = slot_base + h->wire_offset;
@@ -4457,6 +4570,19 @@ extern "C" let_exchange_status_t let_unpack_and_install(const unsigned char *rec
     }
 
     return LET_OK;
+}
+
+extern "C" let_exchange_status_t let_unpack_and_install(const unsigned char *recv_buf,
+                                       const int *recv_count_per_rank,
+                                       const int *recv_units_per_rank,
+                                       const struct LETSubtreeHeader *recv_hdr_buf,
+                                       const int *recv_hdr_count_per_rank,
+                                       int recv_hdr_count_total,
+                                       const int *foreign_slot_prefix)
+{
+    return let_unpack_and_install_peers(recv_buf, recv_count_per_rank, recv_units_per_rank, NULL,
+                                        recv_hdr_buf, recv_hdr_count_per_rank, NULL, recv_hdr_count_total,
+                                        foreign_slot_prefix, NULL, 0);
 }
 
 /* ----------------------------------------------------------------------
@@ -4941,12 +5067,19 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         }
     }
     /* Exactly as many workers as there are contexts, so a worker's number indexes its own scratch
-     * and no two can land on the same one. */
+     * and no two can land on the same one. Split into waves on multi-rank runs so main-thread
+     * force_exchange_pseudodata_progress() overlaps the non-blocking recursive-doubling DomainNODE
+     * exchange across the pure-CPU pack phase with zero extra threads or MPI thread-level requirement. */
+    const int pack_wave = (NTask >= 32) ? IMAX(16, (NTask + 7) / 8) : (NTask > 0 ? NTask : 1);
+    for(int ord0 = 0; ord0 < NTask; ord0 += pack_wave)
+    {
+        const int ord1 = IMIN(NTask, ord0 + pack_wave);
+        force_exchange_pseudodata_progress();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic) num_threads(n_workers) if(par_dest)
 #endif
-    for(int ord = 0; ord < NTask; ord++)
-    {
+        for(int ord = ord0; ord < ord1; ord++)
+        {
 #ifdef _OPENMP
         const int r = dest_order.empty() ? ord : dest_order[(size_t) ord];
         if(!heavy_done.empty() && heavy_done[(size_t) r]) {continue;}
@@ -5029,7 +5162,9 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         send_count[r] = n;
         send_units[r] = (units > 0) ? (int) units : 0;
         send_hdr_count[r] = hcnt;
+        }
     }
+    force_exchange_pseudodata_progress();
 #ifdef _OPENMP
     if(par_dest)
     {

@@ -3310,7 +3310,8 @@ void gpu_build_symmetric_neighbor_list(struct particle_data *P_host, int num_tot
                                        int *active_indices, int num_active,
                                        neighbor_list_t *out,
                                        double search_radius_factor, int try_heap,
-                                       gpu_neighbor_list_t *keep_device)
+                                       gpu_neighbor_list_t *keep_device,
+                                       int copy_host_neighbors)
 {
     /* Use the per-step particle arena instead of a dedicated full-NumPart memcpy.
      * The arena's fast path is a no-op when valid (e.g. when gradient/hydro
@@ -3345,10 +3346,14 @@ void gpu_build_symmetric_neighbor_list(struct particle_data *P_host, int num_tot
                        search_radius_factor /* j_kernel_radius_scale */);
 
 
-    /* Copy CSR into the host neighbor_list_t */
+    /* Copy CSR into the host neighbor_list_t.  When copy_host_neighbors == 0 and a device
+     * twin is kept (without try_heap), omit host neighbors allocation and D2H transfer. */
+    const int alloc_host_neighbors = (copy_host_neighbors || keep_device == NULL || try_heap || gizmo_gpu_default_space_is_host()) ? 1 : 0;
     out->num_active = num_active;
     out->total_pairs = gpu_nl.total_pairs;
     out->on_heap = 0;
+    out->offsets = NULL;
+    out->neighbors = NULL;
     const size_t offsets_bytes = (size_t)(num_active + 1) * sizeof(int64_t);
     const size_t neighbors_bytes = (size_t)(gpu_nl.total_pairs > 0 ? gpu_nl.total_pairs : 1) * sizeof(int);
     /* What keeping costs in all: this list plus the active-index array that is kept with it. */
@@ -3359,16 +3364,18 @@ void gpu_build_symmetric_neighbor_list(struct particle_data *P_host, int num_tot
         int got = (out->offsets && out->neighbors) ? 1 : 0, all_got = 0;
         MPI_Allreduce(&got, &all_got, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
         if(all_got) {out->on_heap = 1; gizmo_kept_list_grow((long long)(offsets_bytes + neighbors_bytes)); gizmo_kept_list_note_refused(0);}
-        else {free(out->offsets); free(out->neighbors); gizmo_kept_list_note_refused(kept_bytes);}
+        else {free(out->offsets); free(out->neighbors); out->offsets = NULL; out->neighbors = NULL; gizmo_kept_list_note_refused(kept_bytes);}
     } else if(try_heap) {gizmo_kept_list_note_refused(kept_bytes);}
     if(!out->on_heap) {
         out->offsets = (int64_t *) mymalloc("ngb_offsets", offsets_bytes);
-        out->neighbors = (int *) mymalloc("ngb_neighbors", neighbors_bytes);
+        if(alloc_host_neighbors) {
+            out->neighbors = (int *) mymalloc("ngb_neighbors", neighbors_bytes);
+        }
     }
     /* gpu_nl.offsets is SharedSpace (UVM) → host memcpy is fine.
-     * gpu_nl.neighbors is DEVICE_SPACE (CudaSpace) → must use deep_copy, not host memcpy. */
+     * gpu_nl.neighbors is DEVICE_SPACE (CudaSpace/HIPSpace) → must use staged D2H copy. */
     memcpy(out->offsets, gpu_nl.offsets, (size_t)(num_active + 1) * sizeof(int64_t));
-    if(gpu_nl.total_pairs > 0) {
+    if(alloc_host_neighbors && gpu_nl.total_pairs > 0) {
         if(!gizmo_gpu_copy_from_device_staged(out->neighbors, gpu_nl.neighbors,
                                               (size_t)gpu_nl.total_pairs * sizeof(int))) {
             /* Staged D2H already drained the stream and requested controlled stop 90009001;
