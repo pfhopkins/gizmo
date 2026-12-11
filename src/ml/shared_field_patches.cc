@@ -105,6 +105,7 @@ static long long g_stat_rej_phi       = 0;
 static long long g_stat_rej_jerk      = 0;
 static long long g_stat_rej_acc       = 0;
 static long long g_stat_rej_tid       = 0;
+static long long g_stat_jerk_guard    = 0;
 static double    g_time_sel           = 0.0;
 static double    g_time_fit           = 0.0;
 static double    g_time_fb            = 0.0;
@@ -375,11 +376,11 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
     const double t0 = my_second();
     int n_fallback = 0;
     long long s_tot = 0, s_acc = 0, s_rej = 0, s_saved = 0, s_anch = 0, s_fallb = 0;
-    long long r_nan = 0, r_sink = 0, r_svd = 0, r_phi = 0, r_jerk = 0, r_acc = 0, r_tid = 0;
+    long long r_nan = 0, r_sink = 0, r_svd = 0, r_phi = 0, r_jerk = 0, r_acc = 0, r_tid = 0, r_jguard = 0;
 
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 1) if(n_patches >= 4) \
-    reduction(+:n_fallback,s_tot,s_acc,s_rej,s_saved,s_anch,s_fallb,r_nan,r_sink,r_svd,r_phi,r_jerk,r_acc,r_tid)
+    reduction(+:n_fallback,s_tot,s_acc,s_rej,s_saved,s_anch,s_fallb,r_nan,r_sink,r_svd,r_phi,r_jerk,r_acc,r_tid,r_jguard)
 #endif
     for(int p = 0; p < n_patches; p++) {
         const PatchEntry &pe = g_patches[p];
@@ -412,6 +413,8 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
         const double T_rms = sqrt(std::max(T_rms2 / (double)ML_SFP_N_ANCH, 1.0e-30));
 
 #ifdef SINK_CALC_DISTANCES
+        /* Min_xyz_to_Sink = x_SINK - x_i (see forcetree.cc:3540, gravtree_force_kernel.h:1415),
+         * so for x_i = x_0 + dx_rel, Min_xyz_to_Sink(i) = xyz_sink0 - dx_rel. */
         const double d_sink0 = P[i0].Min_Distance_to_Sink;
         const Vec3<double> xyz_sink0 = P[i0].Min_xyz_to_Sink;
         const bool has_any_sink = (d_sink0 < 0.5 * MAX_REAL_NUMBER && std::isfinite(d_sink0));
@@ -420,7 +423,7 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
             for(int a = 1; sink_ok && a < ML_SFP_N_ANCH; a++) {
                 const int idx = pe.anchors[a];
                 if(!(P[idx].Min_Distance_to_Sink > 5.0 * scale)) {sink_ok = false; break;}
-                const Vec3<double> pred_xyz = xyz_sink0 + sfp_min_image(P[idx].Pos, x0);
+                const Vec3<double> pred_xyz = xyz_sink0 - sfp_min_image(P[idx].Pos, x0);
                 if((P[idx].Min_xyz_to_Sink - pred_xyz).norm() > 0.01 * d_sink0) {sink_ok = false; break;}
             }
             if(!sink_ok) {rej_reason = 2;}
@@ -509,8 +512,18 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
         }
 #endif
 #ifdef COMPUTE_JERK_IN_GRAVTREE
+        /* Galilean-invariant comoving jerk fit: subtract patch mean velocity v_bar so large bulk
+         * cosmological/galactic velocities cancel identically before fitting linear j_eul_comov(u).
+         * If only the jerk holdout fails while (GravAccel, TidalTensor, Potential) pass, we still
+         * accept the patch and flag synthesized targets via time_since_last_treeforce=1e30 so ATFU
+         * never extrapolates from a noisy jerk on the next step. */
         double j_coef[3][4] = {{0}};
+        Vec3<double> v_bar{0.0, 0.0, 0.0};
+        bool jerk_ok = false;
         if(rej_reason == 0) {
+            for(int a = 0; a < ML_SFP_N_FIT; a++) {v_bar += P[pe.anchors[a]].Vel;}
+            v_bar *= (1.0 / (double)ML_SFP_N_FIT);
+
             double AJ[4][4] = {{0}}, rhsJ[3][4] = {{0}};
             double j_rms2 = 0.0;
             for(int a = 0; a < ML_SFP_N_ANCH; a++) {j_rms2 += P[pe.anchors[a]].GravJerk.norm_sq();}
@@ -519,11 +532,11 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
                 const int idx = pe.anchors[a];
                 const Vec3<double> u = sfp_min_image(P[idx].Pos, x0) * inv_scale;
                 const double b4[4] = {1.0, u[0], u[1], u[2]};
-                const Vec3<double> &v = P[idx].Vel;
+                const Vec3<double> dv = P[idx].Vel - v_bar;
                 const double Tv[3] = {
-                    P[idx].tidal_tensorps[0][0]*v[0] + P[idx].tidal_tensorps[0][1]*v[1] + P[idx].tidal_tensorps[0][2]*v[2],
-                    P[idx].tidal_tensorps[0][1]*v[0] + P[idx].tidal_tensorps[1][1]*v[1] + P[idx].tidal_tensorps[1][2]*v[2],
-                    P[idx].tidal_tensorps[0][2]*v[0] + P[idx].tidal_tensorps[1][2]*v[1] + P[idx].tidal_tensorps[2][2]*v[2]
+                    P[idx].tidal_tensorps[0][0]*dv[0] + P[idx].tidal_tensorps[0][1]*dv[1] + P[idx].tidal_tensorps[0][2]*dv[2],
+                    P[idx].tidal_tensorps[0][1]*dv[0] + P[idx].tidal_tensorps[1][1]*dv[1] + P[idx].tidal_tensorps[1][2]*dv[2],
+                    P[idx].tidal_tensorps[0][2]*dv[0] + P[idx].tidal_tensorps[1][2]*dv[1] + P[idx].tidal_tensorps[2][2]*dv[2]
                 };
                 for(int r = 0; r < 4; r++) {
                     for(int c = 0; c < 4; c++) {AJ[r][c] += b4[r] * b4[c];}
@@ -562,11 +575,11 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
                 for(int h_k = ML_SFP_N_FIT; jok && h_k < ML_SFP_N_ANCH; h_k++) {
                     const int idx = pe.anchors[h_k];
                     const Vec3<double> u = sfp_min_image(P[idx].Pos, x0) * inv_scale;
-                    const Vec3<double> &v = P[idx].Vel;
+                    const Vec3<double> dv = P[idx].Vel - v_bar;
                     const double Tv[3] = {
-                        P[idx].tidal_tensorps[0][0]*v[0] + P[idx].tidal_tensorps[0][1]*v[1] + P[idx].tidal_tensorps[0][2]*v[2],
-                        P[idx].tidal_tensorps[0][1]*v[0] + P[idx].tidal_tensorps[1][1]*v[1] + P[idx].tidal_tensorps[1][2]*v[2],
-                        P[idx].tidal_tensorps[0][2]*v[0] + P[idx].tidal_tensorps[1][2]*v[1] + P[idx].tidal_tensorps[2][2]*v[2]
+                        P[idx].tidal_tensorps[0][0]*dv[0] + P[idx].tidal_tensorps[0][1]*dv[1] + P[idx].tidal_tensorps[0][2]*dv[2],
+                        P[idx].tidal_tensorps[0][1]*dv[0] + P[idx].tidal_tensorps[1][1]*dv[1] + P[idx].tidal_tensorps[1][2]*dv[2],
+                        P[idx].tidal_tensorps[0][2]*dv[0] + P[idx].tidal_tensorps[1][2]*dv[1] + P[idx].tidal_tensorps[2][2]*dv[2]
                     };
                     double dj2 = 0.0;
                     for(int q = 0; q < 3; q++) {
@@ -578,7 +591,12 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
                     if(!std::isfinite(ej) || ej > 0.05) {jok = false;}
                 }
             }
-            if(!jok) {rej_reason = 5;}
+            jerk_ok = jok;
+#if !defined(ADAPTIVE_TREEFORCE_UPDATE)
+            /* Without ATFU, GravJerk is only consumed by Hermite (already excluded) or diagnostics;
+             * if ADAPTIVE_TREEFORCE_UPDATE is off and nothing else guards it, reject on bad jerk. */
+            if(!jerk_ok) {rej_reason = 5;}
+#endif
         }
 #endif
         if(rej_reason == 0) {
@@ -677,21 +695,25 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
             P[idx].Potential = (phi0 - scale * psi) - phi_self;
 #endif
 #ifdef COMPUTE_JERK_IN_GRAVTREE
-            const Vec3<double> &v = P[idx].Vel;
-            const double Tv[3] = {
-                t00*v[0] + t01*v[1] + t02*v[2],
-                t01*v[0] + t11*v[1] + t12*v[2],
-                t02*v[0] + t12*v[1] + t22*v[2]
-            };
-            P[idx].GravJerk = Vec3<double>{
-                j_coef[0][0] + j_coef[0][1]*u[0] + j_coef[0][2]*u[1] + j_coef[0][3]*u[2] + Tv[0],
-                j_coef[1][0] + j_coef[1][1]*u[0] + j_coef[1][2]*u[1] + j_coef[1][3]*u[2] + Tv[1],
-                j_coef[2][0] + j_coef[2][1]*u[0] + j_coef[2][2]*u[1] + j_coef[2][3]*u[2] + Tv[2]
-            };
+            if(jerk_ok) {
+                const Vec3<double> dv = P[idx].Vel - v_bar;
+                const double Tv[3] = {
+                    t00*dv[0] + t01*dv[1] + t02*dv[2],
+                    t01*dv[0] + t11*dv[1] + t12*dv[2],
+                    t02*dv[0] + t12*dv[1] + t22*dv[2]
+                };
+                P[idx].GravJerk = Vec3<double>{
+                    j_coef[0][0] + j_coef[0][1]*u[0] + j_coef[0][2]*u[1] + j_coef[0][3]*u[2] + Tv[0],
+                    j_coef[1][0] + j_coef[1][1]*u[0] + j_coef[1][2]*u[1] + j_coef[1][3]*u[2] + Tv[1],
+                    j_coef[2][0] + j_coef[2][1]*u[0] + j_coef[2][2]*u[1] + j_coef[2][3]*u[2] + Tv[2]
+                };
+            } else {
+                P[idx].GravJerk = Vec3<double>{0.0, 0.0, 0.0};
+            }
 #endif
 #ifdef SINK_CALC_DISTANCES
             if(has_any_sink) {
-                const Vec3<double> dxyz = xyz_sink0 + dx_rel;
+                const Vec3<double> dxyz = xyz_sink0 - dx_rel;
                 P[idx].Min_xyz_to_Sink = dxyz;
                 P[idx].Min_Distance_to_Sink = dxyz.norm();
             } else {
@@ -700,6 +722,17 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
             }
 #endif
         }
+#if defined(COMPUTE_JERK_IN_GRAVTREE) && defined(ADAPTIVE_TREEFORCE_UPDATE)
+        if(!jerk_ok) {
+            r_jguard++;
+#ifdef _OPENMP
+#pragma omp critical(ml_sfp_synth_guard)
+#endif
+            {
+                g_synthesized_indices.insert(g_synthesized_indices.end(), pe.skipped.begin(), pe.skipped.end());
+            }
+        }
+#endif
     }
     g_stat_patches_tot   += s_tot;
     g_stat_patches_acc   += s_acc;
@@ -714,6 +747,7 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
     g_stat_rej_jerk      += r_jerk;
     g_stat_rej_acc       += r_acc;
     g_stat_rej_tid       += r_tid;
+    g_stat_jerk_guard    += r_jguard;
     g_patches.clear();
     g_time_fit += timediff(t0, my_second());
     return n_fallback;
@@ -726,22 +760,22 @@ void ml_sfp_record_fallback_time(double dt_sec)
 
 static void ml_sfp_print_summary(void)
 {
-    long long loc[15] = {
+    long long loc[16] = {
         g_stat_patches_tot, g_stat_patches_acc, g_stat_patches_rej,
         g_stat_walks_saved, g_stat_walks_anchors, g_stat_walks_fallb,
         g_stat_elig_walks, g_stat_unpatched,
         g_stat_rej_nan, g_stat_rej_sink, g_stat_rej_svd, g_stat_rej_phi,
-        g_stat_rej_jerk, g_stat_rej_acc, g_stat_rej_tid
+        g_stat_rej_jerk, g_stat_rej_acc, g_stat_rej_tid, g_stat_jerk_guard
     };
-    long long glob[15] = {0};
-    MPI_Reduce(loc, glob, 15, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+    long long glob[16] = {0};
+    MPI_Reduce(loc, glob, 16, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
     double tloc[3] = {g_time_sel, g_time_fit, g_time_fb};
     double tmax[3] = {0.0, 0.0, 0.0};
     MPI_Reduce(tloc, tmax, 3, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
     if(ThisTask == 0 && (glob[0] > 0 || glob[6] > 0)) {
-        printf("ML_SHARED_FIELD_PATCHES summary: patches=%lld (acc=%lld rej=%lld [nan=%lld sink=%lld svd=%lld phi=%lld jerk=%lld acc=%lld tid=%lld]) "
+        printf("ML_SHARED_FIELD_PATCHES summary: patches=%lld (acc=%lld [jguard=%lld] rej=%lld [nan=%lld sink=%lld svd=%lld phi=%lld jerk=%lld acc=%lld tid=%lld]) "
                "walks(elig=%lld unpatch=%lld anch=%lld saved=%lld fallb=%lld) maxrank_s(sel=%.2f fit=%.2f fb=%.2f)\n",
-               glob[0], glob[1], glob[2],
+               glob[0], glob[1], glob[15], glob[2],
                glob[8], glob[9], glob[10], glob[11], glob[12], glob[13], glob[14],
                glob[6], glob[7], glob[4], glob[3], glob[5],
                tmax[0], tmax[1], tmax[2]);
