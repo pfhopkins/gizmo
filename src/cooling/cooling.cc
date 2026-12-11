@@ -202,6 +202,9 @@ static int dm_InitCoolMemory_impl(void)
                      "dm cooling tables: could not allocate %s (%.1f MB)", \
                      #name, (double)(N * sizeof(double)) / (1024.0 * 1024.0)); \
             gizmo_request_controlled_stop(7717, _msg, __FILE__, __LINE__, __FUNCTION__); \
+        } else { \
+            /* Small read-mostly tables (~714 KB total) read heavily by device cooling kernels. */ \
+            gizmo_gpu_place_shared_device(name, _bytes, #name); \
         } \
     } while(0)
     DMCOOLMEM(BetaH0);
@@ -2301,7 +2304,9 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
         cr_heat_cache.valid = 1;
     }
 #endif
+    double last_u_eval = -1.0;
     auto cooling_residual_u_du = [&](double u_trial, double du) { /* control the *relative* error on the *change* in u */
+        last_u_eval = u_trial;
 #ifdef RT_INFRARED
         cell[target].Dust_Temperature = Tdust_entry;
 #endif
@@ -2338,35 +2343,95 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
     };
     double x_upper = 0.0, x_lower = 0.0;
 
-    /* bracketing */
+    /* Downhill-first bracketing carrying the tight near end of the bracket, with an
+       opposite-side fallback if a non-monotonic residual fails to bracket in the primary
+       direction. */
     double u_step_fac = 1.1;
     int bracket_iter = 0, skip_rootfind = 0;
-    while(du_net_upper * du_net_lower > 0 && bracket_iter<MAXITER){
-        if((u_lower <= u_min) && isfinite(u_lower) && isfinite(u_upper) && isfinite(du_net_lower) && isfinite(du_net_upper) && (du_net_lower > 0) && (du_net_upper > 0)){skip_rootfind = 1; break;} // will never find the root because bouncing off the lower limit
-        if(solve_in_log) {
-            const double log_step = log(u_step_fac);
-            x_upper += log_step;
-            u_upper = u_from_x(x_upper);
-            du_net_upper = x_residual(x_upper);
-            if(du_net*du_net_upper < 0){x_lower = 0.0; u_lower = u; du_net_lower = du_net; break;} // let u_upper and u_old be the brackets
-            x_lower = DMAX(x_lower - log_step, x_min);
-            u_lower = u_from_x(x_lower);
-            du_net_lower = x_residual(x_lower);
-            if(du_net*du_net_lower < 0){x_upper = 0.0; u_upper = u; du_net_upper = du_net; break;} // let u_lower and u_old be the brackets
+    if(du_net > 0) {
+        if(u_lower <= u_min) {
+            skip_rootfind = 1;
         } else {
+            int at_floor = 0;
+            while(du_net_upper * du_net_lower > 0 && bracket_iter < MAXITER) {
+                if((at_floor || u_lower <= u_min) && isfinite(u_lower) && isfinite(u_upper)
+                   && isfinite(du_net_lower) && isfinite(du_net_upper)
+                   && (du_net_lower > 0) && (du_net_upper > 0)) {
+                    skip_rootfind = 1;
+                    break;
+                }
+                const double x_prev = x_lower, u_prev = u_lower, f_prev = du_net_lower;
+                x_lower = DMAX(x_lower - log(u_step_fac), x_min);
+                at_floor = (x_lower <= x_min);
+                u_lower = u_from_x(x_lower);
+                du_net_lower = x_residual(x_lower);
+                if(du_net * du_net_lower <= 0 || !isfinite(du_net_lower)) {
+                    x_upper = x_prev; u_upper = u_prev; du_net_upper = f_prev;
+                    break;
+                }
+                if(at_floor && isfinite(u_lower) && isfinite(du_net_lower) && du_net_lower > 0) {
+                    x_upper = x_lower; u_upper = u_lower; du_net_upper = du_net_lower;
+                    skip_rootfind = 1;
+                    break;
+                }
+                x_upper = x_lower; u_upper = u_lower; du_net_upper = du_net_lower;
+                u_step_fac *= 1.1;
+                bracket_iter++;
+            }
+            if(!skip_rootfind && (du_net_upper * du_net_lower > 0) && isfinite(du_net_lower)) {
+                /* Defensive uphill fallback for non-monotonic residuals. */
+                x_upper = 0.0; x_lower = 0.0; u_upper = u_lower = u_old;
+                du_net_upper = du_net_lower = du_net; u_step_fac = 1.1; bracket_iter = 0;
+                while(du_net_upper * du_net_lower > 0 && bracket_iter < MAXITER) {
+                    const double x_prev = x_upper, u_prev = u_upper, f_prev = du_net_upper;
+                    x_upper += log(u_step_fac);
+                    u_upper = u_from_x(x_upper);
+                    du_net_upper = x_residual(x_upper);
+                    if(du_net * du_net_upper <= 0 || !isfinite(du_net_upper)) {
+                        x_lower = x_prev; u_lower = u_prev; du_net_lower = f_prev;
+                        break;
+                    }
+                    x_lower = x_upper; u_lower = u_upper; du_net_lower = du_net_upper;
+                    u_step_fac *= 1.1;
+                    bracket_iter++;
+                }
+            }
+        }
+    } else if(du_net < 0) {
+        while(du_net_upper * du_net_lower > 0 && bracket_iter < MAXITER) {
+            const double x_prev = x_upper, u_prev = u_upper, f_prev = du_net_upper;
             u_upper *= u_step_fac;
             x_upper = u_upper - u_old;
             u_upper = u_from_x(x_upper);
             du_net_upper = x_residual(x_upper);
-            if(du_net*du_net_upper < 0){x_lower = 0.0; u_lower = u; du_net_lower = du_net; break;} // let u_upper and u_old be the brackets
-            u_lower = DMAX(u_lower/u_step_fac, u_min); // bound u_lower because we don't trust cooling function below this
-            x_lower = u_lower - u_old;
-            u_lower = u_from_x(x_lower);
-            du_net_lower = x_residual(x_lower);
-            if(du_net*du_net_lower < 0){x_upper = 0.0; u_upper = u; du_net_upper = du_net; break;} // let u_lower and u_old be the brackets
+            if(du_net * du_net_upper <= 0 || !isfinite(du_net_upper)) {
+                x_lower = x_prev; u_lower = u_prev; du_net_lower = f_prev;
+                break;
+            }
+            x_lower = x_upper; u_lower = u_upper; du_net_lower = du_net_upper;
+            u_step_fac *= 1.1;
+            bracket_iter++;
         }
-        u_step_fac *= 1.1;
-        bracket_iter++;
+        if((du_net_upper * du_net_lower > 0) && isfinite(du_net_upper)) {
+            /* Defensive downhill fallback for non-monotonic residuals. */
+            x_upper = 0.0; x_lower = 0.0; u_upper = u_lower = u_old;
+            du_net_upper = du_net_lower = du_net; u_step_fac = 1.1; bracket_iter = 0;
+            while(du_net_upper * du_net_lower > 0 && bracket_iter < MAXITER) {
+                if(u_lower <= u_min) {break;}
+                const double x_prev = x_lower, u_prev = u_lower, f_prev = du_net_lower;
+                u_lower = DMAX(u_lower / u_step_fac, u_min);
+                x_lower = u_lower - u_old;
+                u_lower = u_from_x(x_lower);
+                du_net_lower = x_residual(x_lower);
+                if(du_net * du_net_lower <= 0 || !isfinite(du_net_lower)) {
+                    x_upper = x_prev; u_upper = u_prev; du_net_upper = f_prev;
+                    break;
+                }
+                x_upper = x_lower; u_upper = u_lower; du_net_upper = du_net_lower;
+                u_step_fac *= 1.1;
+                bracket_iter++;
+            }
+        }
     }
     if(isfinite(du_net_upper) && fabs(du_net_upper) < MIN_REAL_NUMBER && isfinite(u_upper)) {u=u_upper;}
     else if(isfinite(du_net_lower) && fabs(du_net_lower) < MIN_REAL_NUMBER && isfinite(u_lower)) {u=u_lower;}
@@ -2384,7 +2449,7 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
             const double x_b = x_lower;
             const double f_a = du_net_upper;
             const double f_b = du_net_lower;
-            const double rel_tol_use = solve_in_log ? (1e-2 / DMAX(1.0, fabs(x_b))) : 1e-2;
+            const double rel_tol_use = solve_in_log ? (1e-2 / DMAX(1.0, DMAX(fabs(x_a), fabs(x_b)))) : 1e-2;
             const double x_min_log = (u_min > 0.0 && u_old > 0.0 && isfinite(u_min) && isfinite(u_old))
                                      ? (log(u_min) - log(u_old)) : DMIN(x_a, x_b);
             const double x_min_use = DMIN(DMIN(x_a, x_b), solve_in_log ? x_min_log : (u_min - u_old));
@@ -2414,6 +2479,16 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
         *ne_eval = ne_guess;
         continue;
     }
+#endif
+#if defined(RADTRANSFER) || defined(RT_INFRARED) || defined(OUTPUT_DUST_TEMPERATURE) || defined(OUTPUT_COOLRATE_DETAIL) || defined(OUTPUT_MOLECULAR_FRACTION)
+    /* Ensure RT/dust/diagnostic cooling side effects (Dust_Temperature, Radiation_Temperature_CoolingWeighted,
+       Lambda_RadiativeCooling_toRHDBins[], and optional cooling-rate/molecular diagnostics) correspond to
+       the exact returned energy u when Brent returns a non-latest endpoint or u was clamped to u_min. */
+    if(isfinite(u) && u != last_u_eval) {
+        cooling_residual_u_du(u, u - u_old);
+    }
+#endif
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
     break;
     } while(true);
 #endif
@@ -3097,6 +3172,9 @@ int InitCoolMemory(void)
                      "InitCoolMemory: could not allocate cooling table %s (%.1f MB)", \
                      #name, (double) _bytes / (1024.0 * 1024.0)); \
             gizmo_request_controlled_stop(7717, _msg, __FILE__, __LINE__, __FUNCTION__); \
+        } else { \
+            /* Small read-mostly tables (~714 KB total) read heavily by device cooling kernels. */ \
+            gizmo_gpu_place_shared_device(name, _bytes, #name); \
         } \
     } while(0)
     COOLMEM(CoolTables.BetaH0,    double, NCOOLTAB + 1);
