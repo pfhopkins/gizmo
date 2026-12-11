@@ -357,8 +357,8 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
         if(processed_flag[i]) {continue;}
         if(!is_sfp_eligible(i)) {continue;}
         if(!gravity_treewalk_candidate_prewalk(i, ii)) {continue;}
-#if defined(ADAPTIVE_TREEFORCE_UPDATE) && (defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW))
-        /* Forced-refresh guard before BOTH L0 and S1 so jerk-zeroed targets always get a fresh walk. */
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+        /* Forced-refresh invariant for L0 and S1: a jerk-zeroed target always gets a fresh walk. */
         if(P[i].time_since_last_treeforce > 1.0e20) {continue;}
 #endif
         const double h = particle_h_soft(i);

@@ -106,18 +106,32 @@ static inline double spp_particle_h(int i)
     return h;
 }
 
-/* Codex r23 P0 fix: All-source Barnes-Hut octree clump pre-gate.
+static inline Vec3<double> spp_wrap_vec(const Vec3<double> &v)
+{
+    double dx = v[0], dy = v[1], dz = v[2];
+    gravity_box_nearest_image(dx, dy, dz, -1);
+    return Vec3<double>{dx, dy, dz};
+}
+
+/* Codex r23/r24 P0 fix: All-source Barnes-Hut octree clump pre-gate.
  * Walks GIZMO's already-built Nodes[] tree (active + inactive local particles, all species,
  * AND imported foreign LET nodes) overlapping [ctr - 0.55*dx, ctr + 0.55*dx].
- * Vetoes if any compact sub-node (0.04*dx <= len <= 0.35*dx, N_part >= 8, mass >= 8*m_med)
- * exceeds SPP_OCT_CLUMP_FAC * rho_parent, or if an uncovered remote pseudo-particle sits inside. */
+ * Uses Extnodes[no].vmax * dt_drift for conservative current overlap bounds on reused trees
+ * without mutating Nodes[]/Extnodes[].
+ * Conservatively vetoes if:
+ *   - tree is unavailable, or visit budget expires with work pending,
+ *   - an uncovered remote pseudo-particle or un-descendable foreign terminal aggregate
+ *     (nextnode == sibling, N_part >= 8, mass >= 8*m_med, len > len_min) overlaps the cube,
+ *   - any compact sub-node (0.04*dx <= len <= 0.35*dx, N_part >= 8, mass >= 8*m_med)
+ *     exceeds SPP_OCT_CLUMP_FAC * rho_parent. */
 static bool octree_has_compact_clump(const Vec3<double> &ctr, double dx,
                                      double m_active_cube, double m_med)
 {
-    if(!Nodes || !Nextnode || All.TreeNodeIndexBase <= 0) {return false;}
-    const int treeBase  = All.TreeNodeIndexBase;
-    const int treeSlots = All.TreeParticleSlots;
-    const int nodeEnd   = treeBase + MaxNodes + MaxForeignNodes;
+    if(!Nodes || !Nextnode || !Extnodes || All.TreeNodeIndexBase <= 0) {return true;}
+    const int treeBase   = All.TreeNodeIndexBase;
+    const int treeSlots  = All.TreeParticleSlots;
+    const int foreignBeg = treeBase + MaxNodes;
+    const int nodeEnd    = foreignBeg + MaxForeignNodes;
     const double half_q = 0.55 * dx;
     const double m_min_clump = 8.0 * m_med;
     const double len_min = 0.04 * dx;
@@ -142,17 +156,30 @@ static bool octree_has_compact_clump(const Vec3<double> &ctr, double dx,
         visits++;
         const struct NODE *nd = &Nodes[no];
         const double nlen = (double)nd->len;
-        const double hlen = 0.5 * nlen;
+        double pad_len = 0.0;
+        if(nd->Ti_current != All.Ti_Current) {
+            const double dt_drift = (All.ComovingIntegrationOn)
+                ? get_drift_factor(nd->Ti_current, All.Ti_Current, 0, 0)
+                : ((double)(All.Ti_Current - nd->Ti_current) * All.Timebase_interval);
+            if(!(dt_drift >= 0.0) || !std::isfinite(dt_drift)) {return true;}
+            pad_len = 2.0 * (double)Extnodes[no].vmax * dt_drift;
+        }
+        const double eff_hlen = 0.5 * (nlen + pad_len);
         const Vec3<double> d = spp_min_image(Vec3<double>{(double)nd->center[0],
                                                           (double)nd->center[1],
                                                           (double)nd->center[2]}, ctr);
-        if(fabs(d[0]) > half_q + hlen || fabs(d[1]) > half_q + hlen || fabs(d[2]) > half_q + hlen) {
+        if(fabs(d[0]) > half_q + eff_hlen || fabs(d[1]) > half_q + eff_hlen || fabs(d[2]) > half_q + eff_hlen) {
             no = nd->u.d.sibling;
             continue;
         }
         const double nmass = (double)nd->u.d.mass;
+        /* Foreign terminal aggregate whose children were never imported could hide a clump. */
+        if(no >= foreignBeg && nlen > len_min && nd->u.d.nextnode == nd->u.d.sibling &&
+           nd->N_part >= 8 && nmass >= m_min_clump) {
+            return true;
+        }
         if(nlen >= 0.5 * dx && nlen < best_parent_len &&
-           fabs(d[0]) <= hlen && fabs(d[1]) <= hlen && fabs(d[2]) <= hlen && nmass > 0.0) {
+           fabs(d[0]) <= eff_hlen && fabs(d[1]) <= eff_hlen && fabs(d[2]) <= eff_hlen && nmass > 0.0) {
             best_parent_len = nlen;
             const double rp = nmass / (nlen * nlen * nlen);
             if(rp > rho_parent) {rho_parent = rp;}
@@ -167,6 +194,7 @@ static bool octree_has_compact_clump(const Vec3<double> &ctr, double dx,
             no = nd->u.d.nextnode;
         }
     }
+    if(no >= 0) {return true;} /* visit budget expired with work pending: conservative veto */
     return (rho_max_sub > SPP_OCT_CLUMP_FAC * rho_parent);
 }
 
@@ -384,7 +412,7 @@ struct SppPending
     long long cand = 0, tot = 0, acc = 0, rej = 0;
     long long pre_vox = 0, pre_3d = 0, pre_oct = 0;
     long long saved = 0, anch = 0, fallb = 0;
-    long long r_nan = 0, r_fit = 0, r_med = 0, r_gen = 0, r_bias = 0, r_coh = 0, r_var = 0, r_untrim = 0, r_phi = 0;
+    long long r_nan = 0, r_fit = 0, r_med = 0, r_gen = 0, r_bias = 0, r_coh = 0, r_var = 0, r_untrim = 0, r_phi = 0, r_tid = 0, r_sink = 0;
     long long lvl_acc[SPP_N_LEVELS] = {0};
     long long lvl_rej[SPP_N_LEVELS] = {0};
     long long sh_cnt = 0;
@@ -399,7 +427,7 @@ static long long g_stat_cand = 0, g_stat_tot = 0, g_stat_acc = 0, g_stat_rej = 0
 static long long g_stat_pre_vox = 0, g_stat_pre_3d = 0, g_stat_pre_oct = 0;
 static long long g_stat_saved = 0, g_stat_anch = 0, g_stat_fallb = 0;
 static long long g_stat_r_nan = 0, g_stat_r_fit = 0, g_stat_r_med = 0, g_stat_r_gen = 0;
-static long long g_stat_r_bias = 0, g_stat_r_coh = 0, g_stat_r_var = 0, g_stat_r_untrim = 0, g_stat_r_phi = 0;
+static long long g_stat_r_bias = 0, g_stat_r_coh = 0, g_stat_r_var = 0, g_stat_r_untrim = 0, g_stat_r_phi = 0, g_stat_r_tid = 0, g_stat_r_sink = 0;
 static long long g_stat_lvl_acc[SPP_N_LEVELS] = {0};
 static long long g_stat_lvl_rej[SPP_N_LEVELS] = {0};
 static long long g_stat_sh_cnt = 0;
@@ -410,7 +438,7 @@ static double    g_time_sel = 0.0, g_time_fit = 0.0;
 
 static void print_spp_summary(void)
 {
-    constexpr int N_BASE = 20;
+    constexpr int N_BASE = 22;
     constexpr int N_TOT  = N_BASE + 2 * SPP_N_LEVELS + SPP_N_ERR_BINS;
     long long loc[N_TOT] = {
         g_stat_cand, g_stat_tot, g_stat_acc, g_stat_rej,
@@ -418,7 +446,7 @@ static void print_spp_summary(void)
         g_stat_saved, g_stat_anch, g_stat_fallb,
         g_stat_r_nan, g_stat_r_fit, g_stat_r_med, g_stat_r_gen,
         g_stat_r_bias, g_stat_r_coh, g_stat_r_var, g_stat_r_untrim, g_stat_r_phi,
-        g_stat_sh_cnt
+        g_stat_sh_cnt, g_stat_r_tid, g_stat_r_sink
     };
     int off = N_BASE;
     for(int l = 0; l < SPP_N_LEVELS; l++) {loc[off++] = g_stat_lvl_acc[l];}
@@ -431,11 +459,11 @@ static void print_spp_summary(void)
     MPI_Reduce(tloc, tmax, 3, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
     if(ThisTask == 0 && (glob[0] > 0 || glob[1] > 0)) {
         printf("ML_SFP_SPARSE_%s summary: patches=%lld (acc=%lld rej=%lld | pre_rej: oct=%lld vox=%lld 3d=%lld | "
-               "gate_ovlp: nan=%lld fit=%lld med=%lld gen=%lld bias=%lld coh=%lld var=%lld untrim=%lld phi=%lld) "
+               "gate_ovlp: nan=%lld fit=%lld med=%lld gen=%lld bias=%lld coh=%lld var=%lld untrim=%lld phi=%lld tid=%lld sink=%lld) "
                "walks(cand=%lld anch=%lld saved=%lld fallb=%lld) crit_rank(%lld->%lld, %.2fx) maxrank_s(sel=%.2f fit=%.2f)\n",
                SPP_SHADOW_ONLY ? "SHADOW" : "POISSON",
                glob[1], glob[2], glob[3], glob[6], glob[4], glob[5],
-               glob[10], glob[11], glob[12], glob[13], glob[14], glob[15], glob[16], glob[17], glob[18],
+               glob[10], glob[11], glob[12], glob[13], glob[14], glob[15], glob[16], glob[17], glob[18], glob[20], glob[21],
                glob[0], glob[8], glob[7], glob[9],
                g_stat_crit_cand, g_stat_crit_after,
                (double)g_stat_crit_cand / std::max(g_stat_crit_after, 1LL),
@@ -476,10 +504,6 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
     g_synth_indices.clear();
     g_pend = SppPending{};
 
-#ifdef SINK_CALC_DISTANCES
-    print_startup_banner_once("INACTIVE (SINK_CALC_DISTANCES enabled; L0 continues handling dense clusters)");
-    return;
-#endif
 #if defined(BOX_PERIODIC) && !defined(PMGRID) && defined(EVALPOTENTIAL)
     /* Codex r23 P1-2: In pure-tree periodic builds, raw Potential includes spatially varying Ewald
      * image terms before Ewald_iter==1 corrects GravAccel; leave on ordinary walk. */
@@ -678,7 +702,7 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
     int n_fallback = 0;
     long long s_tot = n_patches, s_acc = 0, s_rej = 0;
     long long s_saved = 0, s_anch = 0, s_fallb = 0;
-    long long r_nan = 0, r_fit = 0, r_med = 0, r_gen = 0, r_bias = 0, r_coh = 0, r_var = 0, r_untrim = 0, r_phi = 0;
+    long long r_nan = 0, r_fit = 0, r_med = 0, r_gen = 0, r_bias = 0, r_coh = 0, r_var = 0, r_untrim = 0, r_phi = 0, r_tid = 0, r_sink = 0;
     std::vector<unsigned char> patch_acc(n_patches, 0);
 
 #if SPP_SHADOW_ONLY
@@ -690,11 +714,11 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
 #ifdef _OPENMP
 #if SPP_SHADOW_ONLY
 #pragma omp parallel for schedule(dynamic, 4) \
-    reduction(+:s_acc,s_rej,s_saved,s_anch,s_fallb,r_nan,r_fit,r_med,r_gen,r_bias,r_coh,r_var,r_untrim,r_phi,sh_cnt) \
+    reduction(+:s_acc,s_rej,s_saved,s_anch,s_fallb,r_nan,r_fit,r_med,r_gen,r_bias,r_coh,r_var,r_untrim,r_phi,r_tid,r_sink,sh_cnt) \
     reduction(max:sh_max)
 #else
 #pragma omp parallel for schedule(dynamic, 4) \
-    reduction(+:n_fallback,s_acc,s_rej,s_saved,s_anch,s_fallb,r_nan,r_fit,r_med,r_gen,r_bias,r_coh,r_var,r_untrim,r_phi)
+    reduction(+:n_fallback,s_acc,s_rej,s_saved,s_anch,s_fallb,r_nan,r_fit,r_med,r_gen,r_bias,r_coh,r_var,r_untrim,r_phi,r_tid,r_sink)
 #endif
 #endif
     for(int p = 0; p < n_patches; p++) {
@@ -855,13 +879,77 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
             p_phi = (phi_err[SPP_N_HOLD / 2] / phi_scale <= SPP_MAX_PHI_REL);
 #endif
 
+            bool p_tid = true;
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+            /* Codex r24 P1-3: Conservative tidal-timestep guard: ensure smooth Hess(Phi_3)
+             * does not collapse below 0.35x the median holdout tidal Frobenius norm. */
+            double t_anch_n[SPP_N_HOLD], t_pred_n[SPP_N_HOLD];
+            double Pv_t[SPP_N_PARAMS], G_t[3][SPP_N_PARAMS], H_t[6][SPP_N_PARAMS];
+            for(int k = 0; k < SPP_N_HOLD; k++) {
+                const int idx = pe.hold_anch[k];
+                eval_basis_point_sp(u_hold[k], Pv_t, G_t, H_t);
+                double hp[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+                for(int m = 0; m < SPP_N_PARAMS; m++)
+                    for(int r = 0; r < 6; r++)
+                        hp[r] += H_t[r][m] * coef[m];
+                const double fn_p = sqrt(hp[0]*hp[0] + hp[1]*hp[1] + hp[2]*hp[2] +
+                                         2.0*(hp[3]*hp[3] + hp[4]*hp[4] + hp[5]*hp[5])) * inv_half;
+                const auto &T = P[idx].tidal_tensorps;
+                const double fn_a = sqrt(T[0][0]*T[0][0] + T[1][1]*T[1][1] + T[2][2]*T[2][2] +
+                                         2.0*(T[0][1]*T[0][1] + T[0][2]*T[0][2] + T[1][2]*T[1][2]));
+                t_pred_n[k] = fn_p;
+                t_anch_n[k] = fn_a;
+            }
+            std::sort(t_pred_n, t_pred_n + SPP_N_HOLD);
+            std::sort(t_anch_n, t_anch_n + SPP_N_HOLD);
+            if(t_anch_n[SPP_N_HOLD / 2] > 1.0e-30 && t_pred_n[SPP_N_HOLD / 2] < 0.35 * t_anch_n[SPP_N_HOLD / 2]) {
+                p_tid = false;
+            }
+#endif
+
+            bool p_sink = true;
+#ifdef SINK_CALC_DISTANCES
+            /* Codex r24 P1-1: Validate L0's exact nearest-sink contract across all 32 anchors
+             * so L0+S1 union runs cleanly on FIRE_BHS (FIRE-big, fire2ics). Require either no sink
+             * (sentinel >= 1e29 on all 32) or distant sink (d > 4*dx, <=1% agreement on all 32). */
+            const int idx0 = pe.fit_anch[0];
+            const Vec3<double> x0_s = P[idx0].Pos;
+            const double d_sink0 = P[idx0].Min_Distance_to_Sink;
+            const Vec3<double> xyz_sink0 = P[idx0].Min_xyz_to_Sink;
+            const bool has_any_sink = (d_sink0 < 1.0e29);
+            if(has_any_sink && d_sink0 <= 4.0 * pe.dx) {
+                p_sink = false;
+            } else {
+                for(int k = 0; k < SPP_N_FIT && p_sink; k++) {
+                    const int id = pe.fit_anch[k];
+                    const bool h_s = (P[id].Min_Distance_to_Sink < 1.0e29);
+                    if(h_s != has_any_sink) {p_sink = false; break;}
+                    if(has_any_sink) {
+                        const Vec3<double> drel = spp_min_image(P[id].Pos, x0_s);
+                        const Vec3<double> pred = spp_wrap_vec(xyz_sink0 - drel);
+                        if(spp_min_image(pred, P[id].Min_xyz_to_Sink).norm() > 0.01 * d_sink0) {p_sink = false; break;}
+                    }
+                }
+                for(int k = 0; k < SPP_N_HOLD && p_sink; k++) {
+                    const int id = pe.hold_anch[k];
+                    const bool h_s = (P[id].Min_Distance_to_Sink < 1.0e29);
+                    if(h_s != has_any_sink) {p_sink = false; break;}
+                    if(has_any_sink) {
+                        const Vec3<double> drel = spp_min_image(P[id].Pos, x0_s);
+                        const Vec3<double> pred = spp_wrap_vec(xyz_sink0 - drel);
+                        if(spp_min_image(pred, P[id].Min_xyz_to_Sink).norm() > 0.01 * d_sink0) {p_sink = false; break;}
+                    }
+                }
+            }
+#endif
+
             const bool p_med    = (rel_med <= SPP_MAX_REL_MED);
             const bool p_gen    = (gen_ratio <= SPP_MAX_GEN_R) || (rel_med <= SPP_GEN_BYPASS);
             const bool p_bias   = (rel_bias <= std::max(0.020, 2.2 * rel_med / sqrt((double)Kt))) && (rel_bias <= SPP_MAX_REL_BIAS);
             const bool p_coh    = (rel_coh <= SPP_MAX_REL_COH);
             const bool p_var    = (a_var <= SPP_MAX_A_VAR);
             const bool p_untrim = (rel_max <= SPP_MAX_UNTRIM);
-            accepted = (p_med && p_gen && p_bias && p_coh && p_var && p_untrim && p_phi);
+            accepted = (p_med && p_gen && p_bias && p_coh && p_var && p_untrim && p_phi && p_tid && p_sink);
             if(!accepted) {
                 if(!p_med)    r_med++;
                 if(!p_gen)    r_gen++;
@@ -870,6 +958,8 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
                 if(!p_var)    r_var++;
                 if(!p_untrim) r_untrim++;
                 if(!p_phi)    r_phi++;
+                if(!p_tid)    r_tid++;
+                if(!p_sink)   r_sink++;
             }
         }
 
@@ -949,6 +1039,22 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
 #ifdef COMPUTE_JERK_IN_GRAVTREE
             P[idx].GravJerk = Vec3<double>{0.0, 0.0, 0.0};
 #endif
+#ifdef SINK_CALC_DISTANCES
+            {
+                const int idx0 = pe.fit_anch[0];
+                const double d_s0 = P[idx0].Min_Distance_to_Sink;
+                const Vec3<double> xyz_s0 = P[idx0].Min_xyz_to_Sink;
+                if(d_s0 < 1.0e29) {
+                    const Vec3<double> drel = spp_min_image(P[idx].Pos, P[idx0].Pos);
+                    const Vec3<double> dxyz = spp_wrap_vec(xyz_s0 - drel);
+                    P[idx].Min_xyz_to_Sink = dxyz;
+                    P[idx].Min_Distance_to_Sink = dxyz.norm();
+                } else {
+                    P[idx].Min_xyz_to_Sink = xyz_s0;
+                    P[idx].Min_Distance_to_Sink = d_s0;
+                }
+            }
+#endif
         }
 #ifdef ADAPTIVE_TREEFORCE_UPDATE
 #ifdef _OPENMP
@@ -982,6 +1088,8 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
     g_pend.r_var    = r_var;
     g_pend.r_untrim = r_untrim;
     g_pend.r_phi    = r_phi;
+    g_pend.r_tid    = r_tid;
+    g_pend.r_sink   = r_sink;
 #if SPP_SHADOW_ONLY
     g_pend.sh_cnt = sh_cnt;
     g_pend.sh_max = sh_max;
@@ -1018,6 +1126,8 @@ void ml_sfp_sparse_post_finalize(void)
         g_stat_r_var    += g_pend.r_var;
         g_stat_r_untrim += g_pend.r_untrim;
         g_stat_r_phi    += g_pend.r_phi;
+        g_stat_r_tid    += g_pend.r_tid;
+        g_stat_r_sink   += g_pend.r_sink;
         for(int l = 0; l < SPP_N_LEVELS; l++) {
             g_stat_lvl_acc[l] += g_pend.lvl_acc[l];
             g_stat_lvl_rej[l] += g_pend.lvl_rej[l];
