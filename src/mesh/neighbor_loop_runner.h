@@ -531,6 +531,22 @@ template <typename Spec>
 inline constexpr bool nlr_spec_modeb_envelope_iter_cache_v =
     nlr_spec_modeb_envelope_iter_cache<Spec>::value;
 
+/* Opt-in Mode-B self-evaluation overlap for audited non-BitwiseReadonly Specs
+ * whose j-side writes (e.g. wakeup max, MFV dMass atomic-add) are never read
+ * back by the pair kernel. BitwiseReadonly Specs qualify automatically;
+ * order-dependent EpsilonAtomic/SerialOnly Specs keep strict self-before-peer
+ * ordering unless they explicitly opt in here. */
+template <typename Spec, typename = void>
+struct nlr_spec_modeb_allow_self_overlap : std::false_type {};
+
+template <typename Spec>
+struct nlr_spec_modeb_allow_self_overlap<
+    Spec, std::enable_if_t<Spec::modeb_allow_self_overlap>> : std::true_type {};
+
+template <typename Spec>
+inline constexpr bool nlr_spec_modeb_allow_self_overlap_v =
+    nlr_spec_modeb_allow_self_overlap<Spec>::value;
+
 /* Opt-in Mode-A read-only HBM gas mirror: when true and particle storage lives
  * in host system memory (GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY=1), run_mode_a
  * may stage the live gas slices of P[] and CellP[] into device HBM for the

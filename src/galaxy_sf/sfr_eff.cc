@@ -3,6 +3,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include "../declarations/gpu_rng.h"
 #include "../system/eigen_symmetric.h"
 #include "../declarations/allvars.h"
@@ -407,24 +411,88 @@ void star_formation_parent_routine(void)
     stars_spawned = stars_converted = 0; sum_sm = sum_mass_stars = 0;
     for(bits = 0; GALSF_GENERATIONS > (1 << bits); bits++);
 
-    for (int i : ActiveParticleList)
-    {
-        if((P[i].Type == 0)&&(P[i].Mass>0))
-        {
-            CellP[i].Sfr = 0; flag = 1; /* will be reset below if flag==0, but default to flag = 1 (non-eligible) */
-            dtime = get_particle_timestep_in_physical(i, P); /*  the actual time-step */
-            
-            /* check whether an initial (not fully-complete!) conditions for star formation are fulfilled for a given particle */
-            if(CellP[i].Density * All.cf_a3inv >= All.PhysDensThresh) {flag = 0;} // if sufficiently dense, go forward into SF routine //
-            if(All.ComovingIntegrationOn) {if(CellP[i].Density < All.OverDensThresh) {flag = 1;}} // (additional density check for cosmological runs) //
-            
+    auto prefilter_gas_cell = [](int p_i, double &dtime_out) -> int {
+        CellP[p_i].Sfr = 0;
+        int cell_flag = 1; /* will be reset below if eligible, default non-eligible */
+        dtime_out = get_particle_timestep_in_physical(p_i, P); /* the actual time-step */
+        /* check whether initial conditions for star formation are fulfilled for this cell */
+        if(CellP[p_i].Density * All.cf_a3inv >= All.PhysDensThresh) {cell_flag = 0;}
+        if(All.ComovingIntegrationOn) {if(CellP[p_i].Density < All.OverDensThresh) {cell_flag = 1;}}
 #ifdef GALSF_SUBGRID_WINDS
-            if(CellP[i].DelayTime > 0) {flag=1; CellP[i].DelayTime -= dtime;} /* no star formation for particles in the wind; update our wind delay-time calculations */
-            if((CellP[i].DelayTime < 0) || (CellP[i].Density*All.cf_a3inv < All.WindFreeTravelDensFac*All.PhysDensThresh)) {CellP[i].DelayTime=0;}
+        if(CellP[p_i].DelayTime > 0) {cell_flag = 1; CellP[p_i].DelayTime -= dtime_out;}
+        if((CellP[p_i].DelayTime < 0) || (CellP[p_i].Density * All.cf_a3inv < All.WindFreeTravelDensFac * All.PhysDensThresh)) {CellP[p_i].DelayTime = 0;}
 #endif
 #ifdef GALSF_FB_TURNOFF_COOLING
-            if(CellP[i].DelayTimeCoolingSNe > 0) {flag=1; CellP[i].DelayTimeCoolingSNe -= dtime;} /* no star formation for particles in the wind; update our wind delay-time calculations */
+        if(CellP[p_i].DelayTimeCoolingSNe > 0) {cell_flag = 1; CellP[p_i].DelayTimeCoolingSNe -= dtime_out;}
 #endif
+        return cell_flag;
+    };
+
+    const size_t n_active_init = ActiveParticleList.size();
+    std::vector<int> sf_eligible;
+    bool used_parallel_prefilter = false;
+    bool allow_parallel_prefilter = true;
+#if defined(GALSF_SUBGRID_WINDS)
+    if(All.ComovingIntegrationOn == 0) {allow_parallel_prefilter = false;}
+#endif
+    if(allow_parallel_prefilter && n_active_init >= 4096 &&
+       gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long)n_active_init))
+    {
+        const int n_thr = gizmo_host_thread_count();
+        if(n_thr > 1)
+        {
+            used_parallel_prefilter = true;
+            std::vector<std::vector<int>> thr_elig((size_t)n_thr);
+            const int *active_ptr = ActiveParticleList.data();
+#ifdef _OPENMP
+#pragma omp parallel num_threads(n_thr)
+#endif
+            {
+#ifdef _OPENMP
+                const int tid = omp_get_thread_num();
+#else
+                const int tid = 0;
+#endif
+                auto &my_elig = thr_elig[(size_t)tid];
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+                for(size_t idx = 0; idx < n_active_init; idx++)
+                {
+                    const int p_i = active_ptr[idx];
+                    if((P[p_i].Type == 0) && (P[p_i].Mass > 0))
+                    {
+                        double ldtime = 0.0;
+                        const int lflag = prefilter_gas_cell(p_i, ldtime);
+                        if((lflag == 0) && (ldtime > 0)) {my_elig.push_back(p_i);}
+                    }
+                }
+            }
+            size_t total_elig = 0;
+            for(int t = 0; t < n_thr; t++) {total_elig += thr_elig[(size_t)t].size();}
+            sf_eligible.reserve(total_elig);
+            for(int t = 0; t < n_thr; t++)
+            {
+                sf_eligible.insert(sf_eligible.end(), thr_elig[(size_t)t].begin(), thr_elig[(size_t)t].end());
+            }
+        }
+    }
+
+    const size_t n_sf_loop = used_parallel_prefilter ? sf_eligible.size() : n_active_init;
+    for(size_t sf_idx = 0; sf_idx < n_sf_loop; sf_idx++)
+    {
+        i = used_parallel_prefilter ? sf_eligible[sf_idx] : ActiveParticleList[sf_idx];
+        if((P[i].Type == 0)&&(P[i].Mass>0))
+        {
+            if(used_parallel_prefilter)
+            {
+                dtime = get_particle_timestep_in_physical(i, P);
+                flag = 0;
+            }
+            else
+            {
+                flag = prefilter_gas_cell(i, dtime);
+            }
             
             if((flag == 0)&&(dtime>0))        /* active star formation (upon start-up, we need to protect against dt==0) */
             {

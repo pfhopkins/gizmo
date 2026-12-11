@@ -113,6 +113,10 @@ public:
                             size_t reply_bytes);
     void wait_group_replies(int ticket);
 
+    /* Non-blocking MPI progress nudge for in-flight query sends, reply sends,
+     * and reply receives while the caller performs local work before finish(). */
+    void progress();
+
     /* Close the round. Every reply_from_peer buffer then holds its sent_counts[p]
      * replies. */
     void finish(size_t reply_bytes, double *dt_reply_finish_wait = nullptr);
@@ -127,6 +131,7 @@ private:
     std::vector<MPI_Request> reqs_group_query;
     std::vector<MPI_Request> reqs_reply_send;
     std::vector<int>         reply_send_group_start;   /* ticket -> first request in reqs_reply_send */
+    bool reply_recvs_done = false;
     int next_peer = 0;
 };
 
@@ -325,6 +330,9 @@ public:
         }
         (void)core.send_group_replies(group_peers, src.data(), sizeof(TReply));
     }
+
+    /* Advance in-flight non-blocking MPI requests during overlapped local work. */
+    void progress() { core.progress(); }
 
     /* Wait out the round; returns recv_replies[p] with exactly sent_counts[p] entries. */
     std::vector<std::vector<TReply>> finish(double *dt_reply_finish_wait = nullptr)
