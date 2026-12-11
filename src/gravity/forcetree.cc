@@ -1467,6 +1467,76 @@ static int *pseudo_recvcounts_pending = NULL;
 static int *pseudo_recvoffset_pending = NULL;
 static int  pseudo_segments_pending = 0;
 
+/* Non-blocking stepped recursive-doubling state for power-of-2 dense pseudodata
+ * exchanges (>4 MiB, <=1 GiB). Uses zero dynamic memory (reads contiguous offsets
+ * directly from pseudo_elem_offset_pending and keeps at most 2 static MPI_Requests
+ * per hop on dedicated TAG_PSEUDO_RD) so the 50-230 MB DomainNODE exchange overlaps
+ * let_run_exchange() cleanly while avoiding Cray MPICH MPI_Iallgatherv issues. */
+static int          pseudo_rd_active = 0;
+static unsigned int pseudo_rd_mask = 0;
+static uint64_t     pseudo_rd_total_bytes = 0;
+static int          pseudo_rd_nreqs = 0;
+static MPI_Request  pseudo_rd_reqs[2] = {MPI_REQUEST_NULL, MPI_REQUEST_NULL};
+
+static inline uint64_t pseudo_rd_byte_off(int rank_idx)
+{
+    if(rank_idx >= NTask) {return pseudo_rd_total_bytes;}
+    return (uint64_t) pseudo_elem_offset_pending[rank_idx] * (uint64_t) sizeof(struct DomainNODE);
+}
+
+static void pseudo_rd_post_hop(unsigned int mask)
+{
+    pseudo_rd_nreqs = 0;
+    const int peer    = (int) ((unsigned int) ThisTask ^ mask);
+    const int my_lo   = (int) ((unsigned int) ThisTask & ~(mask - 1U));
+    const int my_hi   = my_lo + (int) mask;
+    const int peer_lo = (int) ((unsigned int) peer & ~(mask - 1U));
+    const int peer_hi = peer_lo + (int) mask;
+    const uint64_t send_off = pseudo_rd_byte_off(my_lo);
+    const uint64_t send_len = pseudo_rd_byte_off(my_hi) - send_off;
+    const uint64_t recv_off = pseudo_rd_byte_off(peer_lo);
+    const uint64_t recv_len = pseudo_rd_byte_off(peer_hi) - recv_off;
+    unsigned char *base = (unsigned char *) DomainMoment_pending;
+    if(recv_len > 0)
+    {
+        const int rc = MPI_Irecv(base + (size_t) recv_off, (int) recv_len, MPI_BYTE,
+                                 peer, TAG_PSEUDO_RD, MPI_COMM_WORLD, &pseudo_rd_reqs[pseudo_rd_nreqs++]);
+        if(rc != MPI_SUCCESS) {gizmo_fatal_fast_exit(rc, "force_exchange_pseudodata: MPI_Irecv failed");}
+    }
+    if(send_len > 0)
+    {
+        const int rc = MPI_Isend(base + (size_t) send_off, (int) send_len, MPI_BYTE,
+                                 peer, TAG_PSEUDO_RD, MPI_COMM_WORLD, &pseudo_rd_reqs[pseudo_rd_nreqs++]);
+        if(rc != MPI_SUCCESS) {gizmo_fatal_fast_exit(rc, "force_exchange_pseudodata: MPI_Isend failed");}
+    }
+}
+
+void force_exchange_pseudodata_progress(void)
+{
+    if(!pseudo_rd_active) {return;}
+    while(pseudo_rd_active)
+    {
+        if(pseudo_rd_nreqs > 0)
+        {
+            int flag = 0;
+            const int rc = MPI_Testall(pseudo_rd_nreqs, pseudo_rd_reqs, &flag, MPI_STATUSES_IGNORE);
+            if(rc != MPI_SUCCESS) {gizmo_fatal_fast_exit(rc, "force_exchange_pseudodata_progress: MPI_Testall failed");}
+            if(!flag) {return;}
+            pseudo_rd_nreqs = 0;
+        }
+        pseudo_rd_mask <<= 1;
+        if(pseudo_rd_mask < (unsigned int) NTask)
+        {
+            pseudo_rd_post_hop(pseudo_rd_mask);
+            if(pseudo_rd_nreqs > 0) {return;}
+        }
+        else
+        {
+            pseudo_rd_active = 0;
+        }
+    }
+}
+
 static void force_exchange_pseudodata_post(int blocking, int already_preflighted);
 void force_exchange_pseudodata_issue(void) {force_exchange_pseudodata_post(0, /*already_preflighted=*/1);}
 
@@ -1633,10 +1703,23 @@ static void force_exchange_pseudodata_post(int blocking, int already_preflighted
 
     const uint64_t total_bytes = (uint64_t) total_leaves * (uint64_t) sizeof(struct DomainNODE);
     const int is_pow2 = (NTask > 1 && (NTask & (NTask - 1)) == 0);
-    if(blocking
-       || (any_zero && total_bytes > GIZMO_ALLGATHERV_P2P_SPARSE_BYTES)
-       || (is_pow2 && total_bytes > GIZMO_ALLGATHERV_P2P_DENSE_BYTES)
-       || (total_bytes > (uint64_t) INT_MAX))
+    if(!blocking && is_pow2 && !any_zero
+       && total_bytes > GIZMO_ALLGATHERV_P2P_DENSE_BYTES
+       && total_bytes <= GIZMO_ALLGATHERV_P2P_CHUNK_BYTES)
+    {
+        /* Non-blocking stepped recursive-doubling: post hop 0 immediately so
+         * force_exchange_pseudodata_progress() overlaps hops across let_run_exchange(). */
+        pseudo_rd_active      = 1;
+        pseudo_rd_mask        = 1U;
+        pseudo_rd_total_bytes = total_bytes;
+        pseudo_rd_nreqs       = 0;
+        pseudo_rd_post_hop(1U);
+        if(pseudo_rd_nreqs == 0) {force_exchange_pseudodata_progress();}
+    }
+    else if(blocking
+            || (any_zero && total_bytes > GIZMO_ALLGATHERV_P2P_SPARSE_BYTES)
+            || (is_pow2 && total_bytes > GIZMO_ALLGATHERV_P2P_DENSE_BYTES)
+            || (total_bytes > (uint64_t) INT_MAX))
     {
         gizmo_mpi_allgatherv_typed(MPI_IN_PLACE, 0, &DomainMoment[0],
                                    pseudo_recvcounts_pending, pseudo_elem_offset_pending,
@@ -1669,6 +1752,24 @@ int force_exchange_pseudodata_complete(void)
     if(DomainMoment_pending == NULL) {endrun(90000076); return 1;}
     struct DomainNODE *DomainMoment = DomainMoment_pending;
 
+    while(pseudo_rd_active)
+    {
+        if(pseudo_rd_nreqs > 0)
+        {
+            const int rc = MPI_Waitall(pseudo_rd_nreqs, pseudo_rd_reqs, MPI_STATUSES_IGNORE);
+            if(rc != MPI_SUCCESS) {gizmo_fatal_fast_exit(rc, "force_exchange_pseudodata_complete: MPI_Waitall failed");}
+            pseudo_rd_nreqs = 0;
+        }
+        pseudo_rd_mask <<= 1;
+        if(pseudo_rd_mask < (unsigned int) NTask)
+        {
+            pseudo_rd_post_hop(pseudo_rd_mask);
+        }
+        else
+        {
+            pseudo_rd_active = 0;
+        }
+    }
     if(pseudo_request_pending != MPI_REQUEST_NULL)
     {
         MPI_Wait(&pseudo_request_pending, MPI_STATUS_IGNORE);
