@@ -1405,6 +1405,54 @@ void cooling_parent_routine(void)
                 return 1;
             };
 
+            /* Within-batch O(N) 64-bin (log2_rho, log2_u) stiffness bucketing: groups gas cells
+             * of similar density & temperature into contiguous 64-lane AMD wavefronts / 32-lane
+             * NVIDIA warps while staying strictly inside each batch slice to preserve host-gather
+             * locality. Each cell is independent in do_the_cooling_for_particle, and pack+unpack
+             * read the exact same immutable permuted cool_indices slice. On OOM, keep original order. */
+            if(N_active >= 2048) {
+                try {
+                    std::vector<int> bucket_tmp((size_t) c_batch);
+                    auto cool_stiffness_bin = [&](int cell_i) -> int {
+                        const double rho_v = (double) CellP[cell_i].Density;
+                        const double u_v   = (double) CellP[cell_i].InternalEnergy;
+                        int rb = 0, ub = 0;
+                        if(isfinite(rho_v) && rho_v > 0.0) {
+                            int e = 0;
+                            (void) std::frexp(rho_v, &e);
+                            /* Span ~32 orders of magnitude in log2(rho) across 8 coarse bins (stride 4) */
+                            rb = (e + 16) >> 2;
+                            if(rb < 0) {rb = 0;} else if(rb > 7) {rb = 7;}
+                        }
+                        if(isfinite(u_v) && u_v > 0.0) {
+                            int e = 0;
+                            (void) std::frexp(u_v, &e);
+                            ub = (e + 8) >> 2;
+                            if(ub < 0) {ub = 0;} else if(ub > 7) {ub = 7;}
+                        }
+                        return (rb << 3) | ub;
+                    };
+                    for(int b0 = 0; b0 < N_active; b0 += c_batch) {
+                        int bn = N_active - b0;
+                        if(bn > c_batch) {bn = c_batch;}
+                        if(bn < 2048) {continue;}
+                        int *slice = cool_indices.data() + b0;
+                        int counts[64] = {0};
+                        for(int j = 0; j < bn; j++) {counts[cool_stiffness_bin(slice[j])]++;}
+                        int offs[64];
+                        int acc = 0;
+                        for(int b = 0; b < 64; b++) {offs[b] = acc; acc += counts[b];}
+                        for(int j = 0; j < bn; j++) {
+                            const int ci = slice[j];
+                            bucket_tmp[(size_t)(offs[cool_stiffness_bin(ci)]++)] = ci;
+                        }
+                        memcpy(slice, bucket_tmp.data(), (size_t) bn * sizeof(int));
+                    }
+                } catch(const std::bad_alloc &) {
+                    /* Keep original order cleanly under host memory pressure. */
+                }
+            }
+
             if(N_active > 0 && c_pipe) {
                 const int n_batches = (N_active + c_batch - 1) / c_batch;
                 int slot_start[2] = {0, 0}, slot_count[2] = {0, 0};

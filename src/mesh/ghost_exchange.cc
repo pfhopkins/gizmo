@@ -1438,6 +1438,13 @@ static void gx_walk_export_discover(
      * Persistent thread-local scratch avoids 2*nthr*NTask (~14,336 at 1024 ranks) std::vector
      * heap alloc/free churn on every corridor call (including zero-query calls). */
     const ModeBTopleafMap &map = mode_b_topleaf_map_current();
+    SourceReachSplitPrep split_prep;
+    /* Gate O(NTopleaves) split prep on both an absolute floor and O(n_local_queries) scaling
+     * so small-active steps never scan the global top-leaf table. */
+    if(search_mode != NGB_SEARCH_ONEWAY && n_local_queries >= 4096 &&
+       (long long) n_local_queries * 2LL >= (long long) NTopleaves) {
+        source_reach_map_build_split_prep(split_prep, supply_mask, walker_j_reach_scale);
+    }
 #ifdef _OPENMP
     int nthr = omp_get_max_threads();
 #else
@@ -1446,6 +1453,7 @@ static void gx_walk_export_discover(
     if(nthr < 1) nthr = 1;
     static std::vector<std::vector<std::vector<struct gx_export_envelope_t>>> s_tsend;
     static std::vector<ModeBExportSink> s_tsink;
+    static std::vector<std::vector<int>> s_tleaves;
     static int s_tsend_ntask = 0;
     auto gx_clear_and_trim_sender_scratch = [&]() {
         size_t cap_bytes = 0;
@@ -1471,6 +1479,7 @@ static void gx_walk_export_discover(
     if((int)s_tsend.size() != nthr || s_tsend_ntask != NTask) {
         s_tsend.assign((size_t)nthr, std::vector<std::vector<struct gx_export_envelope_t>>((size_t)NTask));
         s_tsink.resize((size_t)nthr);
+        s_tleaves.resize((size_t)nthr);
         for(int th = 0; th < nthr; th++) {s_tsink[(size_t)th].ensure_size(NTask);}
         s_tsend_ntask = NTask;
     }
@@ -1495,9 +1504,15 @@ static void gx_walk_export_discover(
 #endif
             ModeBExportSink &sink = tsink[(size_t)tid];
             sink.clear_all();
-            mode_b_walk_and_export(local_queries[qi].pos, local_queries[qi].h,
-                                   supply_mask, search_mode, spec->radius_policy,
-                                   /*cand_out=*/NULL, map, sink, walker_j_reach_scale);
+            if(split_prep.valid) {
+                mode_b_walk_and_export_split(local_queries[qi].pos, local_queries[qi].h,
+                                             supply_mask, search_mode, spec->radius_policy,
+                                             map, split_prep, s_tleaves[(size_t)tid], sink, walker_j_reach_scale);
+            } else {
+                mode_b_walk_and_export(local_queries[qi].pos, local_queries[qi].h,
+                                       supply_mask, search_mode, spec->radius_policy,
+                                       /*cand_out=*/NULL, map, sink, walker_j_reach_scale);
+            }
             for(int t : sink.sorted_touched_peers()) {
                 if(t == ThisTask) continue;
                 long nn = (long)sink.nodes_per_peer[t].size();

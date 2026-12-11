@@ -267,6 +267,8 @@ static double domain_assigned_objective = -1;      /*!< largest share of a balan
 static double domain_leaf_share_after_full = -1;   /*!< largest share of a balanced quantity in one refinable top leaf, after the last full decomposition */
 static double domain_largest_refinable_leaf_share(void);
 static void domain_light_free_work_arrays(void);
+static int domain_prev_owners_already_balanced(int multipledomains, const int *prev_start, const int *prev_end,
+                                               const int *prev_owner, const int *prev_leaf_owner);
 static int domain_light_keep_owners(int multipledomains, const int *prev_start, const int *prev_end, const int *prev_owner,
                                     const int *prev_leaf_owner, const int *fresh_start, const int *fresh_end);
 static int domain_full_keep_owners(int multipledomains, const int *fresh_start, const int *fresh_end);
@@ -1272,49 +1274,84 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     MPI_Allreduce(&light_snap_ok, &light_snap_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
     if(!light_snap_all) {release_light_snaps();}
 
-    /* re-split and re-assign */
-    domain_findSplit_work_balanced(multipledomains * NTask, NTopleaves);
-    if(light_snap_all)
+    /* Fast path: if the previous leaf-to-rank ownership map ALREADY satisfies every balanced
+     * quantity within the 2% fair-share floor (DOMAIN_KEEP_OWNERS_FAIR_SHARE_FLOOR / NTask +
+     * roundoff) and both strict memory caps, no fresh split can improve the balance target or
+     * migrate fewer particles than keeping the existing map (drifted particles still go through
+     * the export scan and domain_exchange() below). Deterministic across all ranks because every
+     * leaf array is globally reduced identically. */
+    int kept_owners = 0;
+    int status = 0;
+    int give_way_to_full = 0;
+    double leaf_share = 0;
+    int fast_keep_prev = 0;
+    if(light_snap_all && NTask > 1 && !UseAllParticles
+#ifdef SUBFIND
+       && GrNr < 0
+#endif
+       )
     {
-        std::copy(DomainStartList, DomainStartList + n_segments_light, fresh_start.begin());
-        std::copy(DomainEndList, DomainEndList + n_segments_light, fresh_end.begin());
+        fast_keep_prev = domain_prev_owners_already_balanced(multipledomains, prev_start.data(), prev_end.data(),
+                                                             prev_owner.data(), prev_leaf_owner.data());
     }
-    domain_assign_load_or_work_balanced(1, multipledomains);
-
-    int status = domain_check_memory_bound(multipledomains);
-    if(status != 0)
+    if(fast_keep_prev)
     {
-        domain_findSplit_load_balanced(multipledomains * NTask, NTopleaves);
+        /* Still run domain_check_memory_bound() to populate list_load / list_load_gas and certify
+         * both strict caps identically to the standard path; fall closed if it rejects. */
+        status = domain_check_memory_bound(multipledomains);
+        if(status == 0)
+        {
+            kept_owners = 1;
+        }
+        else
+        {
+            fast_keep_prev = 0;
+        }
+    }
+
+    if(!fast_keep_prev)
+    {
+        /* re-split and re-assign */
+        domain_findSplit_work_balanced(multipledomains * NTask, NTopleaves);
         if(light_snap_all)
         {
             std::copy(DomainStartList, DomainStartList + n_segments_light, fresh_start.begin());
             std::copy(DomainEndList, DomainEndList + n_segments_light, fresh_end.begin());
         }
-        domain_assign_load_or_work_balanced(0, multipledomains);
-        status = domain_check_memory_bound(multipledomains);
-        if(status != 0) {if(ThisTask == 0) {printf("Lightweight repartition: memory bound violated.\n");}}
-    }
-    /* every input is reduced across ranks and the assignment is identical on all of them, so all take the same branch */
-    int give_way_to_full = 0;
-    double leaf_share = 0;
-    if(status == 0 && !UseAllParticles && domain_assigned_objective > 0)
-    {
-        leaf_share = domain_largest_refinable_leaf_share();
-        give_way_to_full = (leaf_share > LIGHT_REPARTITION_LEAF_SHARE_LIMIT / NTask)
-                        && (leaf_share >= LIGHT_REPARTITION_LEAF_LIMITED_FRACTION * domain_assigned_objective)
-                        && (leaf_share > LIGHT_REPARTITION_LEAF_SHARE_GROWTH * domain_leaf_share_after_full);
-    }
+        domain_assign_load_or_work_balanced(1, multipledomains);
 
-    /* The fresh assignment above (whether work-balanced or load-balanced retry) sets the balance to meet;
-       keep particles resident where possible (trying both the existing segment boundaries and locality-seeded
-       ownership on the fresh split, installing whichever migrates strictly fewer actual bytes while meeting
-       every per-quantity bound [with the 2% fair-share floor] and both strict memory caps). */
-    int kept_owners = 0;
-    if(status == 0 && !give_way_to_full && light_snap_all)
-    {
-        kept_owners = domain_light_keep_owners(multipledomains, prev_start.data(), prev_end.data(),
-                                               prev_owner.data(), prev_leaf_owner.data(),
-                                               fresh_start.data(), fresh_end.data());
+        status = domain_check_memory_bound(multipledomains);
+        if(status != 0)
+        {
+            domain_findSplit_load_balanced(multipledomains * NTask, NTopleaves);
+            if(light_snap_all)
+            {
+                std::copy(DomainStartList, DomainStartList + n_segments_light, fresh_start.begin());
+                std::copy(DomainEndList, DomainEndList + n_segments_light, fresh_end.begin());
+            }
+            domain_assign_load_or_work_balanced(0, multipledomains);
+            status = domain_check_memory_bound(multipledomains);
+            if(status != 0) {if(ThisTask == 0) {printf("Lightweight repartition: memory bound violated.\n");}}
+        }
+        /* every input is reduced across ranks and the assignment is identical on all of them, so all take the same branch */
+        if(status == 0 && !UseAllParticles && domain_assigned_objective > 0)
+        {
+            leaf_share = domain_largest_refinable_leaf_share();
+            give_way_to_full = (leaf_share > LIGHT_REPARTITION_LEAF_SHARE_LIMIT / NTask)
+                            && (leaf_share >= LIGHT_REPARTITION_LEAF_LIMITED_FRACTION * domain_assigned_objective)
+                            && (leaf_share > LIGHT_REPARTITION_LEAF_SHARE_GROWTH * domain_leaf_share_after_full);
+        }
+
+        /* The fresh assignment above (whether work-balanced or load-balanced retry) sets the balance to meet;
+           keep particles resident where possible (trying both the existing segment boundaries and locality-seeded
+           ownership on the fresh split, installing whichever migrates strictly fewer actual bytes while meeting
+           every per-quantity bound [with the 2% fair-share floor] and both strict memory caps). */
+        if(status == 0 && !give_way_to_full && light_snap_all)
+        {
+            kept_owners = domain_light_keep_owners(multipledomains, prev_start.data(), prev_end.data(),
+                                                   prev_owner.data(), prev_leaf_owner.data(),
+                                                   fresh_start.data(), fresh_end.data());
+        }
     }
     release_light_snaps();
 
@@ -1443,6 +1480,74 @@ static int domain_keep_owners_num_quantities(int *has_subcycle_out, int *base_qu
  * multi-quantity over-fitting does not reject 90%+ resident maps and trigger a full-box particle shuffle.
  * Memory caps (DomainMaxPartLocal / DomainMaxGasLocal) remain strict hard bounds. */
 static const double DOMAIN_KEEP_OWNERS_FAIR_SHARE_FLOOR = 1.02;
+
+static int domain_keep_owners_num_quantities(int *has_subcycle_out, int *base_quantities_out);
+static inline void domain_keep_owners_select_array(int q, int base_quantities, int has_subcycle,
+                                                   const float **farr_out, const int **iarr_out);
+
+/* Return 1 iff the existing leaf-to-rank map already satisfies every balanced quantity within
+ * DOMAIN_KEEP_OWNERS_FAIR_SHARE_FLOOR / NTask (+ roundoff) AND both strict memory caps. */
+static int domain_prev_owners_already_balanced(int multipledomains, const int *prev_start, const int *prev_end,
+                                               const int *prev_owner, const int *prev_leaf_owner)
+{
+    if(NTask <= 1 || NTopleaves <= 0) {return 0;}
+    const int n_segments = multipledomains * NTask;
+    std::vector<int> per_task((size_t) NTask, 0);
+    for(int s = 0; s < n_segments; s++)
+    {
+        const int t = prev_owner[s];
+        if(t < 0 || t >= NTask || prev_start[s] < 0 || prev_end[s] >= NTopleaves || prev_start[s] > prev_end[s]) {return 0;}
+        per_task[(size_t) t]++;
+    }
+    for(int t = 0; t < NTask; t++) {if(per_task[(size_t) t] != multipledomains) {return 0;}}
+    int has_subcycle = 0, base_quantities = 4;
+    const int n_quantities = domain_keep_owners_num_quantities(&has_subcycle, &base_quantities);
+    std::vector<double> task_hold((size_t) NTask, 0.0);
+    for(int q = 0; q < n_quantities; q++)
+    {
+        const float *farr = NULL;
+        const int   *iarr = NULL;
+        domain_keep_owners_select_array(q, base_quantities, has_subcycle, &farr, &iarr);
+        std::fill(task_hold.begin(), task_hold.end(), 0.0);
+        double tot_q = 0.0;
+        if(farr)
+        {
+            for(int leaf = 0; leaf < NTopleaves; leaf++)
+            {
+                const int t = prev_leaf_owner[leaf];
+                if(t < 0 || t >= NTask) {return 0;}
+                const double v = (double) farr[leaf];
+                tot_q += v;
+                task_hold[(size_t) t] += v;
+            }
+        }
+        else if(iarr)
+        {
+            for(int leaf = 0; leaf < NTopleaves; leaf++)
+            {
+                const int t = prev_leaf_owner[leaf];
+                if(t < 0 || t >= NTask) {return 0;}
+                const double v = (double) iarr[leaf];
+                tot_q += v;
+                task_hold[(size_t) t] += v;
+            }
+        }
+        double max_q = 0.0;
+        for(int t = 0; t < NTask; t++) {if(task_hold[(size_t) t] > max_q) {max_q = task_hold[(size_t) t];}}
+        if(q == 1 && max_q > (double) DomainMaxPartLocal) {return 0;}
+        if(q == 3 && max_q > (double) DomainMaxGasLocal)  {return 0;}
+        if(tot_q > 0.0)
+        {
+            const double fair_q = tot_q / (double) NTask;
+            double b_tol = fair_q * DOMAIN_KEEP_OWNERS_FAIR_SHARE_FLOOR;
+            if(q == 1 && b_tol > (double) DomainMaxPartLocal) {b_tol = (double) DomainMaxPartLocal;}
+            if(q == 3 && b_tol > (double) DomainMaxGasLocal)  {b_tol = (double) DomainMaxGasLocal;}
+            const double eps = 1.0e-9 * b_tol + 1.0e-12 * tot_q;
+            if(max_q > b_tol + eps) {return 0;}
+        }
+    }
+    return 1;
+}
 
 /* Single-source-of-truth selector mapping balanced quantity index `q` to its per-leaf array. */
 static inline void domain_keep_owners_select_array(int q, int base_quantities, int has_subcycle,
@@ -6288,7 +6393,7 @@ void domain_sumCost_ex(int skip_walk_toptree)
     MPI_Allreduce(local_domainWorkGas, domainWorkGas, NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
     if(NTopleaves <= INT_MAX / 2)
     {
-      MPI_Allreduce(MPI_IN_PLACE, local_count_pair, 2 * NTopleaves, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+      gizmo_mpi_allreduce_sum_hier_int_inplace(local_count_pair, 2 * NTopleaves);
       memcpy(domainCount,    local_domainCount,    (size_t) NTopleaves * sizeof(int));
       memcpy(domainCountGas, local_domainCountGas, (size_t) NTopleaves * sizeof(int));
     }

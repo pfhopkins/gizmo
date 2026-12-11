@@ -48,6 +48,7 @@ double mpi_report_comittable_memory(long long BaseMem, int verbose);
 int report_node_memory_headroom(long long *avail_kb, long long *commit_headroom_kb);
 int gizmo_node_headroom_admits(long long bytes_this_rank);
 int gizmo_device_has_room(size_t bytes, double fraction);
+int gizmo_tree_speculative_grow_fits(size_t host_bytes, size_t dev_bytes);
 void gizmo_kept_list_grow(long long delta_bytes);
 void gizmo_kept_list_note_refused(long long bytes);
 long long report_comittable_memory(long long *MemTotal,
@@ -493,9 +494,12 @@ void particle_receive_staging_init(void);   /* allocates the staging buffer wher
 int getNodeCount(void);
 void gizmo_node_comm_init(void);
 extern MPI_Comm GizmoNodeComm;
+extern MPI_Comm GizmoNodeLeaderComm;
 extern int GizmoNodeRankOfTask;
 extern int GizmoRanksThisNode;
 extern int GizmoNodeCount;
+extern int GizmoHierCommEnabled;
+void gizmo_mpi_allreduce_sum_hier_int_inplace(int *buf, int count);
 /* Allocation families the memory ledger tracks outside the central Base arena.
    Each family updates its byte counter at its own allocation seam. */
 enum {

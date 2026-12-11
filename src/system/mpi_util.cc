@@ -22,10 +22,12 @@
    it. MPI_COMM_WORLD is split once by shared-memory node and the result is kept for
    the run, so anything that needs node-scoped grouping (node count, per-node memory
    aggregation) uses the same single communicator rather than re-splitting. */
-MPI_Comm GizmoNodeComm      = MPI_COMM_NULL;
+MPI_Comm GizmoNodeComm       = MPI_COMM_NULL;
+MPI_Comm GizmoNodeLeaderComm = MPI_COMM_NULL;
 int      GizmoNodeRankOfTask = 0;   /* this task's rank within its node */
 int      GizmoRanksThisNode  = 1;   /* MPI tasks sharing this node */
 int      GizmoNodeCount      = 1;   /* number of distinct shared-memory nodes */
+int      GizmoHierCommEnabled = 0;  /* communicator-wide: >1 nodes AND >1 rank on at least one node */
 
 /** Build the persistent node-local communicator and its derived counts. The first
     (initializing) call is COLLECTIVE over MPI_COMM_WORLD -- it does an Allreduce to
@@ -40,6 +42,31 @@ void gizmo_node_comm_init(void)
     MPI_Comm_size(GizmoNodeComm, &GizmoRanksThisNode);
     int is_node_lead = (GizmoNodeRankOfTask == 0) ? 1 : 0;
     MPI_Allreduce(&is_node_lead, &GizmoNodeCount, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Comm_split(MPI_COMM_WORLD, is_node_lead ? 0 : MPI_UNDEFINED, ThisTask, &GizmoNodeLeaderComm);
+    if(GizmoNodeLeaderComm != MPI_COMM_NULL) {
+        gizmo_mpi_set_failfast_errhandler(GizmoNodeLeaderComm);
+    }
+    GizmoHierCommEnabled = (GizmoNodeCount > 1 && NTask > GizmoNodeCount) ? 1 : 0;
+}
+
+/** Node-hierarchical in-place MPI_SUM allreduce for int arrays (zero scratch, bit-exact
+    integer sum, communicator-wide gate safe on heterogeneous node layouts including
+    singleton nodes). Falls back cleanly to flat MPI_Allreduce for small buffers or
+    single-node / 1-rank-per-node runs. */
+void gizmo_mpi_allreduce_sum_hier_int_inplace(int *buf, int count)
+{
+    if(count <= 0) {return;}
+    if(!GizmoHierCommEnabled || GizmoNodeComm == MPI_COMM_NULL || count < 16384) {
+        MPI_Allreduce(MPI_IN_PLACE, buf, count, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+        return;
+    }
+    if(GizmoNodeRankOfTask == 0) {
+        MPI_Reduce(MPI_IN_PLACE, buf, count, MPI_INT, MPI_SUM, 0, GizmoNodeComm);
+        MPI_Allreduce(MPI_IN_PLACE, buf, count, MPI_INT, MPI_SUM, GizmoNodeLeaderComm);
+    } else {
+        MPI_Reduce(buf, NULL, count, MPI_INT, MPI_SUM, 0, GizmoNodeComm);
+    }
+    MPI_Bcast(buf, count, MPI_INT, 0, GizmoNodeComm);
 }
 
 /** Number of unique -nodes- (shared memory machine structures), not MPI tasks, on

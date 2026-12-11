@@ -110,6 +110,27 @@ inline double grown_radius(double h, double growth)
     return invalid ? -1.0 : r;
 }
 
+/* Shared member-box overlap test for a received SourceReachEntry (SSOT between source_reach_map_verdict
+ * and source_reach_map_collect_j_side): returns 1 if the entry's widened member box overlaps (pos, j_reach_scale*grown),
+ * 0 if disjoint or no requested type is present, or -1 if grown_radius failed (caller falls back to node bound). */
+inline int source_reach_entry_overlaps(const SourceReachEntry &e, const double center[3],
+                                       double widen, double growth, const double pos[3],
+                                       unsigned int type_mask, double j_reach_scale)
+{
+    double reach = -1.0;
+    for(int t = 0; t < 6; t++) {if((type_mask & (1u << t)) && (double) e.reach[t] > reach) {reach = (double) e.reach[t];}}
+    if(reach < 0.0) {return 0;}
+    const double grown = grown_radius(reach, growth);
+    if(!(grown >= 0.0)) {return -1;}
+    double cc[3], hw[3];
+    for(int k = 0; k < 3; k++) {
+        cc[k] = center[k] + 0.5 * ((double) e.lo[k] + (double) e.hi[k]) - pos[k];
+        hw[k] = 0.5 * ((double) e.hi[k] - (double) e.lo[k]) + widen;
+        hw[k] += 1.0e-12 * (fabs(center[k]) + hw[k]);   /* the box is re-formed in double from float offsets: round outward */
+    }
+    return gx_extended_overlap_wrap_and_test(cc[0], cc[1], cc[2], hw[0], hw[1], hw[2], j_reach_scale * grown) ? 1 : 0;
+}
+
 inline int own_slot(int leaf)
 {
     if(leaf >= 0 && leaf < (int) g_leaf_to_own_slot.size()) {return g_leaf_to_own_slot[(size_t) leaf];}
@@ -819,18 +840,86 @@ int source_reach_map_verdict(int query_leaf, int leaf, int leaf_node, const doub
     const OwnLeaf &own = g_own[query_leaf];
     const SourceReachEntry *e = find_entry(g_recv, own.recv_first, own.recv_end, own.leaf, leaf, 1);
     if(!e) {return 0;}
-    double reach = -1;
-    for(int t = 0; t < 6; t++) {if((type_mask & (1u << t)) && (double) e->reach[t] > reach) {reach = (double) e->reach[t];}}
-    if(reach < 0) {return 0;}
-    const double grown = grown_radius(reach, growth);
-    if(!(grown >= 0)) {return -1;}
-    double cc[3], hw[3];
-    for(int k = 0; k < 3; k++) {
-        cc[k] = (double) nop->center[k] + 0.5 * ((double) e->lo[k] + (double) e->hi[k]) - pos[k];
-        hw[k] = 0.5 * ((double) e->hi[k] - (double) e->lo[k]) + widen;
-        hw[k] += 1.0e-12 * (fabs((double) nop->center[k]) + hw[k]);   /* the box is re-formed in double from float offsets: round outward */
+    const double center[3] = {(double) nop->center[0], (double) nop->center[1], (double) nop->center[2]};
+    return source_reach_entry_overlaps(*e, center, widen, growth, pos, type_mask, j_reach_scale);
+}
+
+void source_reach_map_build_split_prep(SourceReachSplitPrep &prep, unsigned int type_mask, double j_reach_scale)
+{
+    prep.valid = 0;
+    prep.fallback_leaves.clear();
+    source_reach_map_prepare();
+    if(!g_valid || g_now_ti != All.Ti_Current || !(j_reach_scale <= g_scale_max) || NTopleaves <= 0) {return;}
+    if((int) g_stale.size() < NTopleaves || (int) g_widen_allowed.size() < NTopleaves || (int) g_growth_allowed.size() < NTopleaves) {return;}
+    try {
+        prep.remote.resize((size_t) NTopleaves);
+    } catch(const std::bad_alloc &) {
+        prep.remote.clear();
+        return;
     }
-    return gx_extended_overlap_wrap_and_test(cc[0], cc[1], cc[2], hw[0], hw[1], hw[2], j_reach_scale * grown) ? 1 : 0;
+    prep.type_mask = type_mask;
+    prep.j_reach_scale = j_reach_scale;
+    for(int leaf = 0; leaf < NTopleaves; leaf++) {
+        SourceReachRemoteLeafPrep &rp = prep.remote[(size_t) leaf];
+        if(DomainTask[leaf] == ThisTask) {
+            rp.node_h = 0.0;
+            rp.fallback = 0;
+            continue;
+        }
+        const int leaf_node = DomainNodeIndex[leaf];
+        double leaf_vmax = 0.0, leaf_divvmax = 0.0;
+        mode_b_snapshot_topleaf_bounds(leaf_node, type_mask, j_reach_scale,
+                                       rp.center, &rp.half_len, &rp.node_h, &leaf_vmax, &leaf_divvmax);
+        rp.widen = TREE_NODE_WIDENING_DELTA(leaf_vmax, g_now_drift);
+        rp.growth = leaf_divvmax * g_now_drift;
+        const unsigned char fb = (g_stale[leaf] || !(rp.widen <= (double) g_widen_allowed[leaf]) ||
+                                  !(rp.growth <= (double) g_growth_allowed[leaf])) ? (unsigned char) 1 : (unsigned char) 0;
+        rp.fallback = fb;
+        if(fb) {
+            if((long long) prep.fallback_leaves.size() >= SOURCE_REACH_SPLIT_MAX_LINEAR_WORK) {
+                prep.remote.clear();
+                prep.fallback_leaves.clear();
+                return;
+            }
+            try {prep.fallback_leaves.push_back(leaf);} catch(const std::bad_alloc &) {prep.valid = 0; return;}
+        }
+    }
+    prep.valid = 1;
+}
+
+long long source_reach_map_own_recv_count(int query_leaf)
+{
+    if(query_leaf < 0 || query_leaf >= (int) g_own.size()) {return 0;}
+    const OwnLeaf &own = g_own[(size_t) query_leaf];
+    return own.recv_end - own.recv_first;
+}
+
+void source_reach_map_collect_j_side(const SourceReachSplitPrep &prep, int query_leaf, const double pos[3],
+                                     std::vector<int> &out_leaves)
+{
+    if(!prep.valid || query_leaf < 0 || query_leaf >= (int) g_own.size()) {return;}
+    const OwnLeaf &own = g_own[(size_t) query_leaf];
+    for(long long idx = own.recv_first; idx < own.recv_end; idx++) {
+        const SourceReachEntry &e = g_recv[(size_t) idx];
+        const int leaf = e.t_leaf;
+        const SourceReachRemoteLeafPrep &rp = prep.remote[(size_t) leaf];
+        if(rp.fallback || !(rp.node_h > 0.0)) {continue;}
+        const int hit = source_reach_entry_overlaps(e, rp.center, rp.widen, rp.growth, pos,
+                                                    prep.type_mask, prep.j_reach_scale);
+        if(hit == 0) {continue;}
+        if(gx_extended_overlap_wrap_and_test(rp.center[0] - pos[0], rp.center[1] - pos[1], rp.center[2] - pos[2],
+                                             rp.half_len, rp.half_len, rp.half_len, rp.node_h)) {
+            out_leaves.push_back(leaf);
+        }
+    }
+    for(int leaf : prep.fallback_leaves) {
+        const SourceReachRemoteLeafPrep &rp = prep.remote[(size_t) leaf];
+        if(!(rp.node_h > 0.0)) {continue;}
+        if(gx_extended_overlap_wrap_and_test(rp.center[0] - pos[0], rp.center[1] - pos[1], rp.center[2] - pos[2],
+                                             rp.half_len, rp.half_len, rp.half_len, rp.node_h)) {
+            out_leaves.push_back(leaf);
+        }
+    }
 }
 
 int source_reach_map_mark_stale(int leaf)

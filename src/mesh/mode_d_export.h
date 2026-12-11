@@ -174,7 +174,51 @@ struct ModeDExportPacketClient {
 template <class Item, class KeyFn>
 Item *mode_d_stable_radix(Item *items, Item *spare, int *scan, int n, KeyFn key, int key_bits, int *n_clear)
 {
-    if(n <= 1) {return items;}
+    if(n <= 1 || key_bits <= 0) {return items;}
+    /* 4-bit (16-bucket) tiled stable radix sort when key_bits >= 3 and the digit-major
+     * tile histogram (16 * n_tiles ints) fits inside the caller's existing `scan[n]` buffer.
+     * Cuts 10-bit (1024-rank) sorting from 10 full-n 1-bit passes (20 launches) to 3 passes
+     * (9 launches) with 16x-64x smaller prefix scans and zero extra allocations. */
+    const int tile_sz = (n >= 65536) ? 256 : 64;
+    const int n_tiles = (n + tile_sz - 1) / tile_sz;
+    if(key_bits >= 3 && n >= 512 && n_tiles <= INT_MAX / 16 && 16 * n_tiles <= n) {
+        const int n_hist = 16 * n_tiles;
+        for(int shift = 0; shift < key_bits; shift += 4) {
+            const Item *src = items;
+            Item *dst = spare;
+            Kokkos::parallel_for("mode_d_radix4_hist", Kokkos::RangePolicy<>(0, n_tiles), KOKKOS_LAMBDA(int t) {
+                int cnt[16];
+                for(int d = 0; d < 16; d++) {cnt[d] = 0;}
+                const int lo = t * tile_sz;
+                int hi = lo + tile_sz;
+                if(hi > n) {hi = n;}
+                for(int i = lo; i < hi; i++) {
+                    const unsigned int d = (key(src[i]) >> shift) & 15u;
+                    cnt[d]++;
+                }
+                for(int d = 0; d < 16; d++) {scan[d * n_tiles + t] = cnt[d];}
+            });
+            Kokkos::parallel_scan("mode_d_radix4_scan", Kokkos::RangePolicy<>(0, n_hist), KOKKOS_LAMBDA(int idx, int &before, const bool last) {
+                const int c = scan[idx];
+                if(last) {scan[idx] = before;}
+                before += c;
+            });
+            Kokkos::parallel_for("mode_d_radix4_place", Kokkos::RangePolicy<>(0, n_tiles), KOKKOS_LAMBDA(int t) {
+                int off[16];
+                for(int d = 0; d < 16; d++) {off[d] = scan[d * n_tiles + t];}
+                const int lo = t * tile_sz;
+                int hi = lo + tile_sz;
+                if(hi > n) {hi = n;}
+                for(int i = lo; i < hi; i++) {
+                    const Item it = src[i];
+                    const unsigned int d = (key(it) >> shift) & 15u;
+                    dst[off[d]++] = it;
+                }
+            });
+            spare = items; items = dst;
+        }
+        return items;
+    }
     for(int bit = 0; bit < key_bits; bit++) {
         const Item *src = items;
         Item *dst = spare;
