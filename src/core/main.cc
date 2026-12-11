@@ -32,6 +32,9 @@
 #ifdef ML_DEEP_ORBIT
 #include "../ml/deep_orbit.h"
 #endif
+#ifdef ML_FEWBODY_MULTIPLES
+#include "../ml/fewbody_multiples.h"
+#endif
 #ifdef ML_SHARED_FIELD_PATCHES
 #include "../ml/shared_field_patches.h"
 #endif
@@ -283,6 +286,9 @@ int main(int argc, char **argv)
 #endif
 #ifdef ML_DEEP_ORBIT
   ml_deep_orbit_finalize();
+#endif
+#ifdef ML_FEWBODY_MULTIPLES
+  ml_fewbody_finalize();
 #endif
   gizmo_kokkos_finalize();  /* must come before MPI_Finalize */
   MPI_Finalize();		/* clean up & finalize MPI */

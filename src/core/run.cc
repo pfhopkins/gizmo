@@ -28,6 +28,9 @@
 #ifdef ML_DEEP_ORBIT
 #include "../ml/deep_orbit.h"
 #endif
+#ifdef ML_FEWBODY_MULTIPLES
+#include "../ml/fewbody_multiples.h"
+#endif
 
 
 /*! \file run.c
@@ -367,6 +370,9 @@ void run(void)
 #ifdef ML_DEEP_ORBIT
         ml_deep_orbit_open_windows();
 #endif
+#ifdef ML_FEWBODY_MULTIPLES
+        ml_fewbody_open_windows();
+#endif
         /* The kept neighbour index follows the kicked velocities before anything drifts on them. Every
            velocity change since the last kick -- the second half-kick and the end-of-step writers (winds,
            cooling back-reaction, sink drag) -- was to these same synchronous particles. */
@@ -400,6 +406,9 @@ void run(void)
 #endif
 #ifdef ML_DEEP_ORBIT
         ml_deep_orbit_close_due_windows();
+#endif
+#ifdef ML_FEWBODY_MULTIPLES
+        ml_fewbody_close_due_windows();
 #endif
         cpu_charge(CPU_DRIFT, measure_time());
         {   /* new sync point: the gas SIDX is kept across the drift (every walk
@@ -470,6 +479,9 @@ void run(void)
 #ifdef ML_DEEP_ORBIT
         ml_deep_orbit_on_tree_step((domain_cadence_reached || DomainReconstructFlag || TreeReconstructFlag) ? 1 : 0);
 #endif
+#ifdef ML_FEWBODY_MULTIPLES
+        ml_fewbody_on_tree_step((domain_cadence_reached || DomainReconstructFlag || TreeReconstructFlag) ? 1 : 0);
+#endif
         /* A decomposition always brings a new tree with it, but a new tree does not need a
          * decomposition: redistributing particles between tasks is a cost and balance question,
          * while how long a tree may be reused is an accuracy one.  The tree the rebuild below
@@ -488,6 +500,9 @@ void run(void)
 #ifdef ML_DEEP_ORBIT
             ml_deep_orbit_before_domain_decomp();
 #endif
+#ifdef ML_FEWBODY_MULTIPLES
+            ml_fewbody_before_domain_decomp();
+#endif
             domain_arm_step_prepay(1);   /* these also cost the step they are made for (domain.cc) */
 #ifdef DOMAIN_LIGHTWEIGHT_REPARTITION
             /* Which of the two the step gets is a domain question.  This once keyed on
@@ -501,6 +516,9 @@ void run(void)
             domain_arm_step_prepay(0);
 #ifdef ML_DEEP_ORBIT
             ml_deep_orbit_after_domain_decomp();
+#endif
+#ifdef ML_FEWBODY_MULTIPLES
+            ml_fewbody_after_domain_decomp();
 #endif
             /* Cleared here rather than inside the decomposition, because the request is made to
                this loop: group finding raises it and then runs decompositions of its own, which
@@ -613,6 +631,9 @@ void run(void)
 
         calculate_non_standard_physics();	/* source terms are here treated in a strang-split fashion (sinks, cooling, FoF, RT subcycle) */
 
+#ifdef ML_FEWBODY_MULTIPLES
+        ml_fewbody_before_hermite_step();
+#endif
 #ifdef HERMITE_INTEGRATION // we do a prediction step using the saved "old" pos, accel and jerk from the beginning of the timestep. Then we recompute accel and jerk and do the correction
         do_hermite_prediction();
         cpu_charge(CPU_KICKS, measure_time());
@@ -625,7 +646,11 @@ void run(void)
 #endif
         /* Check whether we need to interrupt the run */
         int stopflag = 0;
-        if(ThisTask == 0)
+        if(ThisTask == 0
+#ifdef ML_FEWBODY_MULTIPLES
+           && !ml_fewbody_is_window_open()
+#endif
+           )
         {
             static double t_last_stopcheck = -1;
             double t_now = MPI_Wtime();
@@ -680,6 +705,9 @@ void run(void)
             if((CPUThisRun - All.TimeLastRestartFile) >= All.CpuTimeBetRestartFile
 #ifdef ML_DEEP_ORBIT
                && !ml_deep_orbit_is_window_open()
+#endif
+#ifdef ML_FEWBODY_MULTIPLES
+               && !ml_fewbody_is_window_open()
 #endif
                )
             {

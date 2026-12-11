@@ -19,6 +19,9 @@
 #ifdef ML_SMOOTH_ORBIT
 #include "../ml/smooth_orbit.h"
 #endif
+#ifdef ML_FEWBODY_MULTIPLES
+#include "../ml/fewbody_multiples.h"
+#endif
 
 KOKKOS_INLINE_FUNCTION
 double timestep_dilation_factor(int i, const struct particle_data *pp)
@@ -442,6 +445,9 @@ int eligible_for_hermite(int i, struct particle_data *pp)
        jump is carried into the Hermite step's starting state instead (sink_final_operations). */
 #if (SINGLE_STAR_TIMESTEPPING > 0)
     if(pp[i].SuperTimestepFlag >= 2) {return 0;}
+#endif
+#if defined(ML_FEWBODY_MULTIPLES) && !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+    if(ml_fewbody_is_hermite_excluded(i)) {return 0;}
 #endif
     return 1;
 }

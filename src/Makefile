@@ -1344,6 +1344,12 @@ GPU_OBJS += ml/deep_orbit.o
 INCL     += ml/deep_orbit.h
 endif
 
+# 0-byte single-owner private few-body multiple integrator for STARFORGE Type-5 sinks (ML_FEWBODY_MULTIPLES)
+ifneq (,$(filter ML_FEWBODY_MULTIPLES,$(CONFIGVARS)))
+GPU_OBJS += ml/fewbody_multiples.o
+INCL     += ml/fewbody_multiples.h
+endif
+
 # history-based subhalo finder (SUBFIND_HBT): host driver, Kokkos kernels of the unbinding in a device object
 ifeq (SUBFIND_HBT,$(findstring SUBFIND_HBT,$(CONFIGVARS)))
 INCL     += structure/hbt/hbt_key.h
@@ -1570,6 +1576,8 @@ ml/shared_field_patches.o: ml/shared_field_patches.cc $(INCL) $(CONFIG) compile_
 ml/sfp_sparse_poisson.o: ml/sfp_sparse_poisson.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 ml/deep_orbit.o: ml/deep_orbit.cc $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+ml/fewbody_multiples.o: ml/fewbody_multiples.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 structure/hbt/hbt_kokkos.o: structure/hbt/hbt_kokkos.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@

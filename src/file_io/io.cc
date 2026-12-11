@@ -15,6 +15,9 @@
 #ifdef ML_DEEP_ORBIT
 #include "../ml/deep_orbit.h"
 #endif
+#ifdef ML_FEWBODY_MULTIPLES
+#include "../ml/fewbody_multiples.h"
+#endif
 #include "../mesh/kernel.h"
 #include "../core/timestep_functions.h"   /* the Hermite predicted state written by IO_HERMITE_SYNC */
 #include "../core/predict_functions.h"    /* box_wrap_position_to_primary_image: the shear-periodic image a snapshot writes */
@@ -214,6 +217,9 @@ void savepositions(int num)
 #ifdef ML_DEEP_ORBIT
         ml_deep_orbit_snapshot_begin();
 #endif
+#ifdef ML_FEWBODY_MULTIPLES
+        ml_fewbody_snapshot_begin();
+#endif
         for(gr = 0; gr < ngroups; gr++)
         {
             if((filenr / All.NumFilesWrittenInParallel) == gr)	/* ok, it's this processor's turn */
@@ -225,6 +231,9 @@ void savepositions(int num)
              * the next turn, in place of the closing MPI_Barrier. */
             gizmo_exit_bad_stop_if_requested("io:write_file_turn");
         }
+#ifdef ML_FEWBODY_MULTIPLES
+        ml_fewbody_snapshot_end();
+#endif
 #ifdef ML_DEEP_ORBIT
         ml_deep_orbit_snapshot_end();
 #endif

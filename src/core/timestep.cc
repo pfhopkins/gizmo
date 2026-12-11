@@ -21,6 +21,9 @@
 #ifdef ML_DEEP_ORBIT
 #include "../ml/deep_orbit.h"
 #endif
+#ifdef ML_FEWBODY_MULTIPLES
+#include "../ml/fewbody_multiples.h"
+#endif
 #include "../core/wakeup_sidecar.h"
 #include "../mesh/kernel.h"
 #if defined(DM_SIDM)
@@ -126,6 +129,9 @@ void find_timesteps(void)
 #endif
 #ifdef ML_DEEP_ORBIT
     ml_deep_orbit_prepare_step(dt_displacement);
+#endif
+#ifdef ML_FEWBODY_MULTIPLES
+    ml_fewbody_prepare_step(dt_displacement);
 #endif
 
 #ifdef DIVBCLEANING_DEDNER
@@ -332,6 +338,16 @@ void find_timesteps(void)
                 if(do_bin > 0 && do_bin < TIMEBINS && TimeBinActive[do_bin])
                 {
                     bin = do_bin;
+                    ti_step = GET_INTEGERTIME_FROM_TIMEBIN(bin);
+                }
+            }
+#endif
+#ifdef ML_FEWBODY_MULTIPLES
+            {
+                const int fb_bin = ml_fewbody_maybe_promote_bin(i, bin);
+                if(fb_bin > 0 && fb_bin < TIMEBINS && TimeBinActive[fb_bin])
+                {
+                    bin = fb_bin;
                     ti_step = GET_INTEGERTIME_FROM_TIMEBIN(bin);
                 }
             }
@@ -1940,6 +1956,13 @@ void process_wake_ups(void)
 #endif
 #ifdef ML_DEEP_ORBIT
 	    if(P[idx_p].Type != 0 && ml_deep_orbit_is_inflight_member(idx_p)) {
+		P[idx_p].wakeup = 0;
+		if(WakeupDirty) {WakeupDirty[idx_p] = 0;}
+		return;
+	    }
+#endif
+#ifdef ML_FEWBODY_MULTIPLES
+	    if(P[idx_p].Type == 5 && ml_fewbody_is_inflight_member(idx_p)) {
 		P[idx_p].wakeup = 0;
 		if(WakeupDirty) {WakeupDirty[idx_p] = 0;}
 		return;

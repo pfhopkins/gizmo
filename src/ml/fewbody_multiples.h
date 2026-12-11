@@ -1,0 +1,61 @@
+#ifndef GIZMO_ML_FEWBODY_MULTIPLES_H
+#define GIZMO_ML_FEWBODY_MULTIPLES_H
+
+#ifdef ML_FEWBODY_MULTIPLES
+
+/* Called at the start of find_timesteps() before individual particle bins are assigned. */
+void ml_fewbody_prepare_step(double dt_displacement);
+
+/* Called inside find_timesteps() serial assignment loop for each active particle i
+ * with its freshly computed native bin. Returns promoted bin (>0) or 0 if unchanged. */
+int  ml_fewbody_maybe_promote_bin(int i, int native_bin);
+
+/* True for members opening a few-body window on this step (skips mode-0 half-kick). */
+bool ml_fewbody_is_opening_member(int i);
+
+/* True for members closing a few-body window on this step (skips mode-1 half-kick & Hermite pass 2). */
+bool ml_fewbody_is_closing_member(int i);
+
+/* True when a member is in-flight OR closing (excludes whole multiple from native Hermite predictor/corrector). */
+bool ml_fewbody_is_hermite_excluded(int i);
+
+/* True if any few-body window is currently in flight (defers periodic restarts & guards wakeups). */
+bool ml_fewbody_is_window_open(void);
+
+/* True if particle i is currently an in-flight few-body member (guards AGS wakeups). */
+bool ml_fewbody_is_inflight_member(int i);
+
+/* Called right after do_first_halfstep_kick() in run.cc (AFTER HermiteOnlyFlag=1 gravity_tree!):
+ * gathers fresh (Pos, Vel, GravAccel, GravJerk), integrates each N=2..16 multiple once on rank 0
+ * with adaptive 4th-order Hermite + per-member (a_ext, j_ext), and sets chord velocity + P[i].dp. */
+void ml_fewbody_open_windows(void);
+
+/* Called right after drift in run.cc (before domain_Decomposition): restores exact (x_end, v_end),
+ * updates P[i].dp, and arms closing-step suppression for mode-1 kick & Hermite pass 2. */
+void ml_fewbody_close_due_windows(void);
+
+/* Called right before do_hermite_prediction() in run.cc to revalidate particle indices if
+ * calculate_non_standard_physics() (e.g. SINK_WIND_SPAWN / merge_split) rearranged P[]. */
+void ml_fewbody_before_hermite_step(void);
+
+/* Called on every tree step in run.cc to clear unconsumed carried P[i].dp on tree rebuilds. */
+void ml_fewbody_on_tree_step(int tree_rebuilt);
+
+/* Called AFTER gizmo_full_drift_to(All.Ti_Current) and BEFORE domain_Decomposition() in run.cc:
+ * cleanly evaluates exact (x, v) at All.Ti_Current and closes any open window before P[] migrates. */
+void ml_fewbody_before_domain_decomp(void);
+
+/* Called right after domain_Decomposition() in run.cc: synchronizes closing-member keys across ranks. */
+void ml_fewbody_after_domain_decomp(void);
+
+/* Snapshot hooks around write_file() in io.cc: write exact physical (x(t), v(t)) into P[]
+ * (which IO_HERMITE_SYNC reads directly since members are Hermite-excluded while in-flight). */
+void ml_fewbody_snapshot_begin(void);
+void ml_fewbody_snapshot_end(void);
+
+/* Called at end of run in main.cc to print telemetry. */
+void ml_fewbody_finalize(void);
+
+#endif /* ML_FEWBODY_MULTIPLES */
+
+#endif /* GIZMO_ML_FEWBODY_MULTIPLES_H */
