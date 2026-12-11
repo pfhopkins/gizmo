@@ -29,6 +29,9 @@
 #ifdef ML_LOCAL_ISLANDS
 #include "../ml/local_islands.h"
 #endif
+#ifdef ML_SHARED_FIELD_PATCHES
+#include "../ml/shared_field_patches.h"
+#endif
 /* Kokkos lifecycle wrappers declared in proto.h, defined in cooling/cooling.cc */
 
 static unsigned long long ExecutableFNV1a64 = 0; /*!< 64-bit FNV-1a hash of the running executable (0 if it could not be read) */
@@ -271,6 +274,9 @@ int main(int argc, char **argv)
 #endif
 #ifdef ML_LOCAL_ISLANDS
   ml_local_islands_finalize();
+#endif
+#ifdef ML_SHARED_FIELD_PATCHES
+  ml_sfp_finalize();
 #endif
   gizmo_kokkos_finalize();  /* must come before MPI_Finalize */
   MPI_Finalize();		/* clean up & finalize MPI */
