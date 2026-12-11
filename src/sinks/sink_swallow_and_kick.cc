@@ -234,11 +234,10 @@ void sink_swallow_and_kick_loop(void)
        and the node moments are deliberately not refreshed for them: a refresh is an all-node pass, and swallows happen on
        the smallest steps (see the moment-refresh note in gravtree.cc). */
 
-    int Ntot_gas = 0, Ntot_sink = 0, Ntot_star = 0, Ntot_dm = 0;
-    MPI_Reduce(&N_gas_sw,  &Ntot_gas,  1, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
-    MPI_Reduce(&N_sink_sw, &Ntot_sink, 1, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
-    MPI_Reduce(&N_star_sw, &Ntot_star, 1, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
-    MPI_Reduce(&N_dm_sw,   &Ntot_dm,   1, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
+    int loc_sw[4] = {N_gas_sw, N_sink_sw, N_star_sw, N_dm_sw};
+    int tot_sw[4] = {0, 0, 0, 0};
+    MPI_Reduce(loc_sw, tot_sw, 4, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
+    int Ntot_gas = tot_sw[0], Ntot_sink = tot_sw[1], Ntot_star = tot_sw[2], Ntot_dm = tot_sw[3];
     if(ThisTask == 0 && (Ntot_gas || Ntot_sink || Ntot_star || Ntot_dm)) {
         printf("Accretion done: swallowed %d gas, %d star, %d dm, and %d sink particles\n",
                Ntot_gas, Ntot_star, Ntot_dm, Ntot_sink);

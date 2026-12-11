@@ -213,13 +213,6 @@ struct MechFBSpec {
         struct MechFBGasDelta       *d_gas_iter;                /* SharedSpace, length n_ghost_alloc; nullptr when num_ghosts==0 */
         int                          n_ghost_alloc;             /* current d_gas_iter capacity */
 
-        /* MA-N validation counter: incremented in callback pack_fn each time a
-         * ghost-side MechFBGasDelta entry is shipped. End of mechfb_run_iterative
-         * MPI_Allreduce-sums across ranks and rank-0 prints; nonzero proves the
-         * new Mode-A-multi-rank ghost-writeback path was actually exercised
-         * ("did not abort" alone is not sufficient evidence). */
-        long long                    total_ghost_packs;
-
     };
 
     /* ====================================================================
@@ -285,7 +278,7 @@ struct MechFBSpec {
      * mechfb_writeback_detail (mechfb_loop.cc) ships nonzero ghost-side
      * MechFBGasDelta entries to home ranks. ghost_writeback_begin populates
      * the bundle's Ctx from Aux (d_gas_iter, LocalGasMechFBInfoTemp,
-     * num_local_gas, total_ghost_packs counter); ghost_writeback_end fences
+     * num_local_gas); ghost_writeback_end fences
      * Kokkos so device atomic writes to d_gas_iter are visible to the host
      * bundle scan, then calls _end_bundle which packs/MPI/applies via
      * mechfb_gas_delta_{nonzero,zero,add} helpers (TU-local in mechfb_loop.cc;

@@ -803,6 +803,166 @@ static void mr_normalize_payloads_(const mr_scratch_t& scr, int k, const Vec3<My
                                                    (MyGravFloat) center[2]});
 }
 
+/* Copy one node's normalized moments from device scratch into the SharedSpace SoA. */
+KOKKOS_INLINE_FUNCTION static void mr_copy_scr_to_soa_node_(const mr_scratch_t &scr,
+                                                            const struct gpu_gravity_tree_soa_t &soa,
+                                                            int k)
+{
+    soa.mass[k]     = scr.mass(k);
+    soa.s[k]        = scr.s(k);
+    soa.node_vs[k]  = scr.vs(k);
+    soa.N_part[k]   = scr.Npart(k);
+    soa.hmax[k]     = scr.hmax(k);
+    soa.vmax[k]     = scr.vmax(k);
+    soa.divVmax[k]  = scr.divVmax(k);
+    soa.maxsoft[k]  = scr.maxsoft(k);
+    soa.bitflags[k] = scr.bitflags(k);
+#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
+    soa.gasmass[k]  = scr.gasmass(k);
+#endif
+#ifdef RT_USE_GRAVTREE
+    for(int b = 0; b < N_RT_FREQ_BINS; b++) {
+        soa.stellar_lum[(long)k * N_RT_FREQ_BINS + b] = scr.stellar_lum((long)k * N_RT_FREQ_BINS + b);
+    }
+#ifdef CHIMES_STELLAR_FLUXES
+    for(int b = 0; b < CHIMES_LOCAL_UV_NBINS; b++) {
+        soa.chimes_stellar_lum_G0 [(long)k * CHIMES_LOCAL_UV_NBINS + b] = scr.chimes_G0 ((long)k * CHIMES_LOCAL_UV_NBINS + b);
+        soa.chimes_stellar_lum_ion[(long)k * CHIMES_LOCAL_UV_NBINS + b] = scr.chimes_ion((long)k * CHIMES_LOCAL_UV_NBINS + b);
+    }
+#endif
+#endif
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+    soa.rt_source_lum_s[k]  = scr.rt_s(k);
+    soa.rt_source_lum_vs[k] = scr.rt_vs(k);
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+    soa.sink_lum[k]      = scr.sink_lum(k);
+    soa.sink_lum_grad[k] = scr.sink_lum_grad(k);
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    soa.cr_injection[k] = scr.cr_inject(k);
+#endif
+#ifdef SINK_CALC_DISTANCES
+    soa.sink_mass[k] = scr.sink_mass(k);
+    soa.sink_pos[k]  = scr.sink_pos(k);
+#if defined(SINK_NODE_MOTION_TRACKED)
+    soa.N_SINK[k]    = scr.N_SINK(k);
+    soa.sink_vel[k]  = scr.sink_vel(k);
+#endif
+#if defined(SPECIAL_POINT_MOTION)
+    soa.sink_acc[k]  = scr.sink_acc(k);
+#endif
+#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+    soa.MaxFeedbackVel[k] = scr.max_fbvel(k);
+#endif
+#endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+    for(int kk = 0; kk < 6; kk++) {
+        soa.tidal_tensorps[(long)k * 6 + kk] = scr.tidal((long)k * 6 + kk);
+    }
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+    soa.mass_dm[k] = scr.mass_dm(k);
+    soa.s_dm[k]    = scr.s_dm(k);
+    soa.vs_dm[k]   = scr.vs_dm(k);
+#endif
+}
+
+/* One node of the SoA -> AoS write-back: copies and casts only.  nodes/extnodes are the unshifted arrays
+ * (Nodes_base, Extnodes_base), so k is both the SoA and the array index. */
+KOKKOS_INLINE_FUNCTION static void mr_writeback_node_(const struct gpu_gravity_tree_soa_t &soa, struct NODE *nodes,
+                                                      struct extNODE *extnodes, int k)
+{
+    /* The host stamped every node current before this refresh (forcetree.cc, the reset
+     * that mirrors the build's moment pass), and the kernel above just recomputed vmax.
+     * The device walk widens a node's stored length from the time that length describes,
+     * using vmax; so the length and its time go to the mirror together with the new
+     * moments, or the mirror is left pairing a fresh vmax and an old time with whatever
+     * length it last saw, and a walk on it can open too little. */
+    soa.len[k] = nodes[k].len;
+    if(soa.node_ti) {soa.node_ti[k] = nodes[k].Ti_current;}
+    nodes[k].u.d.mass     = (MyFloat) soa.mass[k];
+    nodes[k].u.d.s        = Vec3<MyFloat>{(MyFloat) soa.s[k][0],
+                                            (MyFloat) soa.s[k][1],
+                                            (MyFloat) soa.s[k][2]};
+    nodes[k].u.d.bitflags = soa.bitflags[k];
+    nodes[k].N_part       = soa.N_part[k];
+    nodes[k].maxsoft      = (MyFloat) soa.maxsoft[k];
+    extnodes[k].vs       = Vec3<MyFloat>{(MyFloat) soa.node_vs[k][0],
+                                           (MyFloat) soa.node_vs[k][1],
+                                           (MyFloat) soa.node_vs[k][2]};
+    extnodes[k].hmax     = (MyFloat) soa.hmax[k];
+    extnodes[k].vmax     = (MyFloat) soa.vmax[k];
+    extnodes[k].divVmax  = (MyFloat) soa.divVmax[k];
+#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
+    nodes[k].gasmass     = (MyFloat) soa.gasmass[k];
+#endif
+#ifdef RT_USE_GRAVTREE
+    for(int b = 0; b < N_RT_FREQ_BINS; b++) {
+        nodes[k].stellar_lum[b] = (MyFloat) soa.stellar_lum[(long)k * N_RT_FREQ_BINS + b];
+    }
+#ifdef CHIMES_STELLAR_FLUXES
+    for(int b = 0; b < CHIMES_LOCAL_UV_NBINS; b++) {
+        nodes[k].chimes_stellar_lum_G0 [b] = soa.chimes_stellar_lum_G0 [(long)k * CHIMES_LOCAL_UV_NBINS + b];
+        nodes[k].chimes_stellar_lum_ion[b] = soa.chimes_stellar_lum_ion[(long)k * CHIMES_LOCAL_UV_NBINS + b];
+    }
+#endif
+#endif
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+    nodes[k].rt_source_lum_s   = Vec3<MyFloat>{(MyFloat) soa.rt_source_lum_s [k][0],
+                                                 (MyFloat) soa.rt_source_lum_s [k][1],
+                                                 (MyFloat) soa.rt_source_lum_s [k][2]};
+    extnodes[k].rt_source_lum_vs = Vec3<MyFloat>{(MyFloat) soa.rt_source_lum_vs[k][0],
+                                                   (MyFloat) soa.rt_source_lum_vs[k][1],
+                                                   (MyFloat) soa.rt_source_lum_vs[k][2]};
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+    nodes[k].sink_lum      = (MyFloat) soa.sink_lum[k];
+    nodes[k].sink_lum_grad = Vec3<MyFloat>{(MyFloat) soa.sink_lum_grad[k][0],
+                                             (MyFloat) soa.sink_lum_grad[k][1],
+                                             (MyFloat) soa.sink_lum_grad[k][2]};
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    nodes[k].cr_injection = (MyFloat) soa.cr_injection[k];
+#endif
+#ifdef SINK_CALC_DISTANCES
+    nodes[k].sink_mass = (MyFloat) soa.sink_mass[k];
+    nodes[k].sink_pos  = Vec3<MyFloat>{(MyFloat) soa.sink_pos[k][0],
+                                         (MyFloat) soa.sink_pos[k][1],
+                                         (MyFloat) soa.sink_pos[k][2]};
+#if defined(SINK_NODE_MOTION_TRACKED)
+    nodes[k].sink_vel  = Vec3<MyFloat>{(MyFloat) soa.sink_vel[k][0],
+                                         (MyFloat) soa.sink_vel[k][1],
+                                         (MyFloat) soa.sink_vel[k][2]};
+#endif
+#if defined(SPECIAL_POINT_MOTION)
+    nodes[k].sink_acc  = Vec3<MyFloat>{(MyFloat) soa.sink_acc[k][0],
+                                         (MyFloat) soa.sink_acc[k][1],
+                                         (MyFloat) soa.sink_acc[k][2]};
+#endif
+#if defined(SINK_NODE_MOTION_TRACKED)
+    nodes[k].N_SINK    = soa.N_SINK[k];
+#endif
+#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+    nodes[k].MaxFeedbackVel = (MyFloat) soa.MaxFeedbackVel[k];
+#endif
+#endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+    for(int kk = 0; kk < 6; kk++) {
+        nodes[k].tidal_tensorps_prevstep.data[kk] = (MyFloat) soa.tidal_tensorps[(long)k * 6 + kk];
+    }
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+    nodes[k].mass_dm = (MyFloat) soa.mass_dm[k];
+    nodes[k].s_dm    = Vec3<MyFloat>{(MyFloat) soa.s_dm[k][0],
+                                        (MyFloat) soa.s_dm[k][1],
+                                        (MyFloat) soa.s_dm[k][2]};
+    extnodes[k].vs_dm = Vec3<MyFloat>{(MyFloat) soa.vs_dm[k][0],
+                                        (MyFloat) soa.vs_dm[k][1],
+                                        (MyFloat) soa.vs_dm[k][2]};
+#endif
+}
+
 /* Pending-counter init launcher.  For each k in [0..n_iter), atomically
  * increments pending[father(k) - tree_base] when father falls within
  * [range_lo, range_hi).  The topnode-subtree variant passes a
@@ -1013,9 +1173,17 @@ extern "C" int gpu_moment_refresh(int active_root_node)
             }
         });
 
-        /* ---------------- Kernel 5: normalize ------------------------------ */
+        /* ---------------- Kernel 5: normalize + SoA + AoS publish ---------- */
+        /* Fused single device pass replaces separate mr_normalize + 15-24
+         * per-field Kokkos::deep_copy calls + separate AoS writeback kernel. */
+        const struct gpu_gravity_tree_soa_t soa_v = *soa;
+        struct NODE *nodes_aos = Nodes_base;
+        struct extNODE *extnodes_aos = Extnodes_base;
+        const int copy_to_soa = !direct_soa;
         Kokkos::parallel_for(g_lbl_mr_normalize, n, KOKKOS_LAMBDA(int k) {
             mr_normalize_payloads_(scr, k, center_soa[k]);
+            if(copy_to_soa) { mr_copy_scr_to_soa_node_(scr, soa_v, k); }
+            mr_writeback_node_(soa_v, nodes_aos, extnodes_aos, k);
         });
 
         Kokkos::fence(g_lbl_mr_fence);
@@ -1026,84 +1194,9 @@ extern "C" int gpu_moment_refresh(int active_root_node)
     }
     if(gizmo_gpu_check_last_error("mr_moment_refresh", n) != 0) {return 1;}
 
-    /* ---------------- Bulk deep-copy scratch → SharedSpace SoA -------- */
-    /* Skipped when scr.* is already bound directly over soa->*.
-     * On the staged path, enqueue all scratch -> SharedSpace SoA copies
-     * asynchronously on the default execution space; gpu_moment_writeback_to_aos(n)
-     * immediately below runs in-order on the same default execution space and
-     * fences upon completion. */
-    if(!direct_soa) {
-        try {
-            using UV_unmanaged = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
-            const Kokkos::DefaultExecutionSpace mr_ex;
-            auto cp = [&mr_ex](auto *dst, const auto *src_p, size_t cnt) {
-                using ValT = std::remove_const_t<std::remove_pointer_t<decltype(src_p)>>;
-                Kokkos::deep_copy(mr_ex,
-                                  Kokkos::View<ValT*, GIZMO_KOKKOS_SHARED_SPACE, UV_unmanaged>(dst, cnt),
-                                  Kokkos::View<const ValT*, MrMemSpace, UV_unmanaged>(src_p, cnt));
-            };
-
-            cp(soa->mass,    raw_.mass,    (size_t)n);
-            cp(soa->s,       raw_.s,       (size_t)n);
-            cp(soa->node_vs, raw_.vs,      (size_t)n);
-            cp(soa->N_part,  raw_.Npart,   (size_t)n);
-            cp(soa->hmax,    raw_.hmax,    (size_t)n);
-            cp(soa->vmax,    raw_.vmax,    (size_t)n);
-            cp(soa->divVmax, raw_.divVmax, (size_t)n);
-            cp(soa->maxsoft, raw_.maxsoft, (size_t)n);
-            cp(soa->bitflags,raw_.bitflags,(size_t)n);
-#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
-            cp(soa->gasmass, raw_.gasmass, (size_t)n);
-#endif
-#ifdef RT_USE_GRAVTREE
-            cp(soa->stellar_lum, raw_.stellar_lum, (size_t)n * N_RT_FREQ_BINS);
-#ifdef CHIMES_STELLAR_FLUXES
-            cp(soa->chimes_stellar_lum_G0,  raw_.chimes_G0,  (size_t)n * CHIMES_LOCAL_UV_NBINS);
-            cp(soa->chimes_stellar_lum_ion, raw_.chimes_ion, (size_t)n * CHIMES_LOCAL_UV_NBINS);
-#endif
-#endif
-#ifdef RT_SEPARATELY_TRACK_LUMPOS
-            cp(soa->rt_source_lum_s,  raw_.rt_s,  (size_t)n);
-            cp(soa->rt_source_lum_vs, raw_.rt_vs, (size_t)n);
-#endif
-#ifdef SINK_PHOTONMOMENTUM
-            cp(soa->sink_lum,      raw_.sink_lum,      (size_t)n);
-            cp(soa->sink_lum_grad, raw_.sink_lum_grad, (size_t)n);
-#endif
-#ifdef COSMIC_RAY_SUBGRID_LEBRON
-            cp(soa->cr_injection, raw_.cr_inject, (size_t)n);
-#endif
-#ifdef SINK_CALC_DISTANCES
-            cp(soa->sink_mass, raw_.sink_mass, (size_t)n);
-            cp(soa->sink_pos,  raw_.sink_pos,  (size_t)n);
-#if defined(SINK_NODE_MOTION_TRACKED)
-            cp(soa->N_SINK,    raw_.N_SINK,    (size_t)n);
-            cp(soa->sink_vel,  raw_.sink_vel,  (size_t)n);
-#endif
-#if defined(SPECIAL_POINT_MOTION)
-            cp(soa->sink_acc,  raw_.sink_acc,  (size_t)n);
-#endif
-#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
-            cp(soa->MaxFeedbackVel, raw_.max_fbvel, (size_t)n);
-#endif
-#endif
-#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
-            cp(soa->tidal_tensorps, raw_.tidal, (size_t)n * 6);
-#endif
-#ifdef DM_SCALARFIELD_SCREENING
-            cp(soa->mass_dm, raw_.mass_dm, (size_t)n);
-            cp(soa->s_dm,    raw_.s_dm,    (size_t)n);
-            cp(soa->vs_dm,   raw_.vs_dm,   (size_t)n);
-#endif
-        } catch(const std::exception &e) {
-            return mr_handle_exception("mr_staged_copy", e.what());
-        } catch(...) {
-            return mr_handle_exception("mr_staged_copy", "unknown");
-        }
-    } else {
-        /* First direct call: one copy at the staged path's copy point, so the HIP runtime opens its copy-engine queue before
-           the staging streams exist, as on the staged path; otherwise it opens one more (~133 MB host memory per rank).
-           1 MiB because small copies (4 KiB and below on MI300A) run as a kernel and open no copy-engine queue. */
+    /* First call on either path: one 1 MiB copy so the HIP runtime opens its copy-engine queue
+     * before staging streams exist (prevents an extra ~133 MB/rank host queue allocation). */
+    {
         static bool queue_warmed = false;
         if(!queue_warmed) {
             constexpr size_t warmup_elems = 262144;
@@ -1136,9 +1229,6 @@ extern "C" int gpu_moment_refresh(int active_root_node)
             queue_warmed = true;
         }
     }
-
-    /* ---------------- AoS write-back ---------------------------------- */
-    gpu_moment_writeback_to_aos(n);
     if(gizmo_controlled_stop_local_reason()) {return 1;}
 
     /* ---------------- cleanup ----------------------------------------- */
@@ -1172,105 +1262,6 @@ extern "C" void gpu_moment_refresh_release(void)
 /* moments.  One kernel over the local nodes (threaded on the host in  */
 /* builds without a GPU).  Callers fence the SoA writes before this.   */
 /* =================================================================== */
-/* One node of the SoA -> AoS write-back: copies and casts only.  nodes/extnodes are the unshifted arrays
- * (Nodes_base, Extnodes_base), so k is both the SoA and the array index. */
-KOKKOS_INLINE_FUNCTION static void mr_writeback_node_(const struct gpu_gravity_tree_soa_t &soa, struct NODE *nodes,
-                                                      struct extNODE *extnodes, int k)
-{
-    /* The host stamped every node current before this refresh (forcetree.cc, the reset
-     * that mirrors the build's moment pass), and the kernel above just recomputed vmax.
-     * The device walk widens a node's stored length from the time that length describes,
-     * using vmax; so the length and its time go to the mirror together with the new
-     * moments, or the mirror is left pairing a fresh vmax and an old time with whatever
-     * length it last saw, and a walk on it can open too little. */
-    soa.len[k] = nodes[k].len;
-    if(soa.node_ti) {soa.node_ti[k] = nodes[k].Ti_current;}
-    nodes[k].u.d.mass     = (MyFloat) soa.mass[k];
-    nodes[k].u.d.s        = Vec3<MyFloat>{(MyFloat) soa.s[k][0],
-                                            (MyFloat) soa.s[k][1],
-                                            (MyFloat) soa.s[k][2]};
-    nodes[k].u.d.bitflags = soa.bitflags[k];
-    nodes[k].N_part       = soa.N_part[k];
-    nodes[k].maxsoft      = (MyFloat) soa.maxsoft[k];
-    /* Ti_current: matches CPU step-1 reset, but we only
-     * touch them in the same way force_refresh_node_moments did
-     * before our dispatch was wired in. They are reset on the host
-     * before this routine is called (see forcetree.cc step 1). */
-    extnodes[k].vs       = Vec3<MyFloat>{(MyFloat) soa.node_vs[k][0],
-                                           (MyFloat) soa.node_vs[k][1],
-                                           (MyFloat) soa.node_vs[k][2]};
-    extnodes[k].hmax     = (MyFloat) soa.hmax[k];
-    extnodes[k].vmax     = (MyFloat) soa.vmax[k];
-    extnodes[k].divVmax  = (MyFloat) soa.divVmax[k];
-#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
-    nodes[k].gasmass     = (MyFloat) soa.gasmass[k];
-#endif
-#ifdef RT_USE_GRAVTREE
-    for(int b = 0; b < N_RT_FREQ_BINS; b++) {
-        nodes[k].stellar_lum[b] = (MyFloat) soa.stellar_lum[(long)k * N_RT_FREQ_BINS + b];
-    }
-#ifdef CHIMES_STELLAR_FLUXES
-    for(int b = 0; b < CHIMES_LOCAL_UV_NBINS; b++) {
-        nodes[k].chimes_stellar_lum_G0 [b] = soa.chimes_stellar_lum_G0 [(long)k * CHIMES_LOCAL_UV_NBINS + b];
-        nodes[k].chimes_stellar_lum_ion[b] = soa.chimes_stellar_lum_ion[(long)k * CHIMES_LOCAL_UV_NBINS + b];
-    }
-#endif
-#endif
-#ifdef RT_SEPARATELY_TRACK_LUMPOS
-    nodes[k].rt_source_lum_s   = Vec3<MyFloat>{(MyFloat) soa.rt_source_lum_s [k][0],
-                                                 (MyFloat) soa.rt_source_lum_s [k][1],
-                                                 (MyFloat) soa.rt_source_lum_s [k][2]};
-    extnodes[k].rt_source_lum_vs = Vec3<MyFloat>{(MyFloat) soa.rt_source_lum_vs[k][0],
-                                                   (MyFloat) soa.rt_source_lum_vs[k][1],
-                                                   (MyFloat) soa.rt_source_lum_vs[k][2]};
-#endif
-#ifdef SINK_PHOTONMOMENTUM
-    nodes[k].sink_lum      = (MyFloat) soa.sink_lum[k];
-    nodes[k].sink_lum_grad = Vec3<MyFloat>{(MyFloat) soa.sink_lum_grad[k][0],
-                                             (MyFloat) soa.sink_lum_grad[k][1],
-                                             (MyFloat) soa.sink_lum_grad[k][2]};
-#endif
-#ifdef COSMIC_RAY_SUBGRID_LEBRON
-    nodes[k].cr_injection = (MyFloat) soa.cr_injection[k];
-#endif
-#ifdef SINK_CALC_DISTANCES
-    nodes[k].sink_mass = (MyFloat) soa.sink_mass[k];
-    nodes[k].sink_pos  = Vec3<MyFloat>{(MyFloat) soa.sink_pos[k][0],
-                                         (MyFloat) soa.sink_pos[k][1],
-                                         (MyFloat) soa.sink_pos[k][2]};
-#if defined(SINK_NODE_MOTION_TRACKED)
-    nodes[k].sink_vel  = Vec3<MyFloat>{(MyFloat) soa.sink_vel[k][0],
-                                         (MyFloat) soa.sink_vel[k][1],
-                                         (MyFloat) soa.sink_vel[k][2]};
-#endif
-#if defined(SPECIAL_POINT_MOTION)
-    nodes[k].sink_acc  = Vec3<MyFloat>{(MyFloat) soa.sink_acc[k][0],
-                                         (MyFloat) soa.sink_acc[k][1],
-                                         (MyFloat) soa.sink_acc[k][2]};
-#endif
-#if defined(SINK_NODE_MOTION_TRACKED)
-    nodes[k].N_SINK    = soa.N_SINK[k];
-#endif
-#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
-    nodes[k].MaxFeedbackVel = (MyFloat) soa.MaxFeedbackVel[k];
-#endif
-#endif
-#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
-    for(int kk = 0; kk < 6; kk++) {
-        nodes[k].tidal_tensorps_prevstep.data[kk] = (MyFloat) soa.tidal_tensorps[(long)k * 6 + kk];
-    }
-#endif
-#ifdef DM_SCALARFIELD_SCREENING
-    nodes[k].mass_dm = (MyFloat) soa.mass_dm[k];
-    nodes[k].s_dm    = Vec3<MyFloat>{(MyFloat) soa.s_dm[k][0],
-                                        (MyFloat) soa.s_dm[k][1],
-                                        (MyFloat) soa.s_dm[k][2]};
-    extnodes[k].vs_dm = Vec3<MyFloat>{(MyFloat) soa.vs_dm[k][0],
-                                        (MyFloat) soa.vs_dm[k][1],
-                                        (MyFloat) soa.vs_dm[k][2]};
-#endif
-}
-
 extern "C" void gpu_moment_writeback_to_aos(int n)
 {
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
