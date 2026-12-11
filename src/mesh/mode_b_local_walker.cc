@@ -234,7 +234,7 @@ static inline void mode_b_predict_node_bounds(int no,
 }
 
 /* SYMMETRIC node-open reach: a SINGLE per-type band for BOTH candidate traversal
- * and targeted export (mode_b_node_symmetric_radius = max_{t in mask}
+ * and targeted export (predicted read-only by mode_b_predict_node_bounds() from
  * Extnodes[no].hmax_per_type[t]).  ONEWAY uses h_q (no band).
  *
  * Post-substrate (sink-radius cap + DomainNODE per-type exchange +
@@ -256,7 +256,7 @@ static inline void mode_b_predict_node_bounds(int no,
  * cand_out / export_out sinks choose WHERE a reached node is recorded (local
  * candidate vs remote-topleaf export).  They change the reach in one way only: a
  * walk with no candidate sink does not descend an opened LOCAL topleaf, since
- * nothing below it can export -- so such a walk also leaves the nodes there undrifted.
+ * nothing below it can export (the walk is read-only and never drifts Nodes[]).
  *
  * (Historically the export decision used the gas-biased cross-rank SCALAR hmax and
  * a fused walk re-tested exports against it; the non-gas SYMMETRIC loops could not
@@ -387,7 +387,7 @@ static void mode_b_walk_impl(const double pos[3],
                 if(leaf >= 0) {
                     if(DomainTask[leaf] != ThisTask) {
                         /* the node bound opened it; the source-reach map may show no member can pair with this query */
-                        if(oneway || source_reach_map_verdict(reach_map_leaf, leaf, no, pos, h_q, type_mask, j_reach_scale) != 0) {
+                        if(oneway || source_reach_map_verdict(reach_map_leaf, leaf, no, node_len, pos, h_q, type_mask, j_reach_scale) != 0) {
                             export_out->add(DomainTask[leaf], DomainNodeIndex[leaf]);
                         }
                         no = nop->u.d.sibling;
@@ -440,7 +440,7 @@ static void mode_b_walk_impl(const double pos[3],
                                                        &last_node_ti, &last_dt_widen, &tl_len, &node_h);
                             const double R_exp_tl = (node_h > h_q) ? node_h : h_q;
                             do_export = sphere_aabb_overlap_len(pos, &Nodes[tl_node], tl_len, R_exp_tl);
-                            if(do_export && source_reach_map_verdict(reach_map_leaf, leaf, tl_node, pos, h_q, type_mask, j_reach_scale) == 0) {do_export = 0;}
+                            if(do_export && source_reach_map_verdict(reach_map_leaf, leaf, tl_node, tl_len, pos, h_q, type_mask, j_reach_scale) == 0) {do_export = 0;}
                         }
                     }
                     if(do_export) export_out->add(DomainTask[leaf], DomainNodeIndex[leaf]);

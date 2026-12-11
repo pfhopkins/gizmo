@@ -194,17 +194,18 @@ static int dm_InitCoolMemory_impl(void)
     const size_t N = (size_t)(NCOOLTAB_DM + 1);
     int all_tables_obtained = 1;
     #define DMCOOLMEM(name) do { \
-        DMCoolTables.name = (double *) gizmo_gpu_alloc_shared(N * sizeof(double), #name); \
+        const size_t _dm_bytes = N * sizeof(double); \
+        DMCoolTables.name = (double *) gizmo_gpu_alloc_shared(_dm_bytes, #name); \
         if(!DMCoolTables.name) { \
             all_tables_obtained = 0; \
             char _msg[256]; \
             snprintf(_msg, sizeof(_msg), \
                      "dm cooling tables: could not allocate %s (%.1f MB)", \
-                     #name, (double)(N * sizeof(double)) / (1024.0 * 1024.0)); \
+                     #name, (double)_dm_bytes / (1024.0 * 1024.0)); \
             gizmo_request_controlled_stop(7717, _msg, __FILE__, __LINE__, __FUNCTION__); \
         } else { \
-            /* Small read-mostly tables (~714 KB total) read heavily by device cooling kernels. */ \
-            gizmo_gpu_place_shared_device(name, _bytes, #name); \
+            /* Small read-mostly tables read heavily by device cooling kernels. */ \
+            gizmo_gpu_place_shared_device(DMCoolTables.name, _dm_bytes, #name); \
         } \
     } while(0)
     DMCOOLMEM(BetaH0);
@@ -2330,7 +2331,9 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
        share the exact same x_residual(x) and energy reconstruction so endpoint signs cannot
        diverge across a coordinate roundtrip. */
     const int solve_in_log = (du_net > 0);
-    const double x_min = solve_in_log ? ((u_old > u_min) ? log(u_min / u_old) : 0.0) : (u_min - u_old);
+    const double x_min = solve_in_log
+                         ? ((u_min > 0.0) ? ((u_old > u_min) ? log(u_min / u_old) : 0.0) : -700.0)
+                         : (u_min - u_old);
     auto u_from_x = [&](double x) {
         if(x <= x_min) { return u_min; }
         return DMAX(u_min, solve_in_log ? (u_old * exp(x)) : (u_old + x));
@@ -2343,9 +2346,11 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
     };
     double x_upper = 0.0, x_lower = 0.0;
 
-    /* Downhill-first bracketing carrying the tight near end of the bracket, with an
-       opposite-side fallback if a non-monotonic residual fails to bracket in the primary
-       direction. */
+    /* Downhill-first bracketing carrying the tight near end of the bracket:
+       - For net cooling (du_net > 0), step down in x = ln(u/u_old) until bracketing
+         a root or hitting u_min with du_net(u_min) > 0 (clamped to temperature floor).
+       - For net heating (du_net < 0), step up in x = u - u_old, with a defensive
+         downhill fallback if a non-monotonic residual fails to bracket uphill. */
     double u_step_fac = 1.1;
     int bracket_iter = 0, skip_rootfind = 0;
     if(du_net > 0) {
@@ -2377,24 +2382,6 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
                 x_upper = x_lower; u_upper = u_lower; du_net_upper = du_net_lower;
                 u_step_fac *= 1.1;
                 bracket_iter++;
-            }
-            if(!skip_rootfind && (du_net_upper * du_net_lower > 0) && isfinite(du_net_lower)) {
-                /* Defensive uphill fallback for non-monotonic residuals. */
-                x_upper = 0.0; x_lower = 0.0; u_upper = u_lower = u_old;
-                du_net_upper = du_net_lower = du_net; u_step_fac = 1.1; bracket_iter = 0;
-                while(du_net_upper * du_net_lower > 0 && bracket_iter < MAXITER) {
-                    const double x_prev = x_upper, u_prev = u_upper, f_prev = du_net_upper;
-                    x_upper += log(u_step_fac);
-                    u_upper = u_from_x(x_upper);
-                    du_net_upper = x_residual(x_upper);
-                    if(du_net * du_net_upper <= 0 || !isfinite(du_net_upper)) {
-                        x_lower = x_prev; u_lower = u_prev; du_net_lower = f_prev;
-                        break;
-                    }
-                    x_lower = x_upper; u_lower = u_upper; du_net_lower = du_net_upper;
-                    u_step_fac *= 1.1;
-                    bracket_iter++;
-                }
             }
         }
     } else if(du_net < 0) {
@@ -2483,9 +2470,12 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
 #if defined(RADTRANSFER) || defined(RT_INFRARED) || defined(OUTPUT_DUST_TEMPERATURE) || defined(OUTPUT_COOLRATE_DETAIL) || defined(OUTPUT_MOLECULAR_FRACTION)
     /* Ensure RT/dust/diagnostic cooling side effects (Dust_Temperature, Radiation_Temperature_CoolingWeighted,
        Lambda_RadiativeCooling_toRHDBins[], and optional cooling-rate/molecular diagnostics) correspond to
-       the exact returned energy u when Brent returns a non-latest endpoint or u was clamped to u_min. */
+       the exact returned energy u when Brent returns a non-latest endpoint or u was clamped to u_min.
+       Preserve *ne_eval so output-only diagnostic flags cannot alter the final chemistry seed. */
     if(isfinite(u) && u != last_u_eval) {
+        const double ne_eval_saved = *ne_eval;
         cooling_residual_u_du(u, u - u_old);
+        *ne_eval = ne_eval_saved;
     }
 #endif
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)

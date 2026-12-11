@@ -560,8 +560,9 @@ void RadFBRPSpec::ghost_writeback_end(const neighbor_loop_args& args,
  *
  * Called on EVERY step, including those where nothing fired: a step with sources
  * available and none emitting is exactly what columns (2) and (3) exist to show, and
- * skipping it would leave the log silent on the case it was added to expose. Every
- * rank must reach the reduce, so both call sites are on paths every rank takes. */
+ * skipping it would leave the log silent on the case it was added to expose. The
+ * pre-work global firing count gates the post-work MPI_Reduce (quiet steps skip it
+ * because post-work totals are identically 0, while rank 0 still writes the census). */
 static void radfb_rp_write_momwinds_log(const double glob_pre[4], int ran_runner)
 {
     double glob_post[4] = {0.0, 0.0, 0.0, 0.0};

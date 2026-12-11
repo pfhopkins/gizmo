@@ -31,7 +31,7 @@ struct WakeupDirtyDeviceView {
 
 static inline int wakeup_sidecar_block_count(int n)
 {
-    return (n > 0) ? ((n + WAKEUP_DIRTY_BLOCK_SIZE - 1) >> WAKEUP_DIRTY_BLOCK_SHIFT) : 0;
+    return (n > 0) ? (((n - 1) >> WAKEUP_DIRTY_BLOCK_SHIFT) + 1) : 0;
 }
 
 static inline WakeupDirtyDeviceView wakeup_sidecar_device_view(void)

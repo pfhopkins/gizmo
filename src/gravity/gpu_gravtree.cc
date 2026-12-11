@@ -2329,14 +2329,14 @@ struct GpuGravPacketWalk {
                        core store -- came before one of its barriers */
                     gpu_grav_member_sums_t *lane_sums = (gpu_grav_member_sums_t *) (scratch + plan.lane_sums);
                     const int ptype = serves ? ((const gpu_grav_member_inputs_t *) (scratch + plan.member_inputs))[member].open.ptype : 0;
-                    for(int rem = lanes; rem > 1; ) {
-                        const int hi_start = (rem + 1) / 2;
-                        const int n_hi = rem - hi_start;
-                        if(serves && sub_lane < n_hi) {
-                            gpu_grav_member_sums_combine(lane_sums[t], lane_sums[t + hi_start * q_eff], ptype);
+                    /* Adjacent-pair ascending fold so every combine(left, right) has all lanes in
+                     * left < all lanes in right (exact left-most tie-breaking matching register path). */
+                    for(int stride = 1; stride < lanes; stride <<= 1) {
+                        const int span = stride << 1;
+                        if(serves && (sub_lane & (span - 1)) == 0 && (sub_lane + stride) < lanes) {
+                            gpu_grav_member_sums_combine(lane_sums[t], lane_sums[t + stride * q_eff], ptype);
                         }
                         team.team_barrier();
-                        rem = hi_start;
                     }
                 } else {
                     /* All walk scratch (including ctr, read above) is dead once every thread passes

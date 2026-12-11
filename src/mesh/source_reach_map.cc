@@ -166,6 +166,9 @@ struct SourceReachMember {
 
 struct SourceReachLeafBatch {
     int t_leaf = -1;
+    double tc[3] = {0.0, 0.0, 0.0};
+    double th = 0.0;
+    double reach_max = 0.0;
     std::vector<SourceReachMember> oct[8];
     double bc[8][3];
     double bhw[8][3];
@@ -249,6 +252,7 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread)
      *      member chunks, evaluated in parallel per chunk, and merged in double precision per u_leaf
      *      before emitting identical SourceReachEntry bounds. */
     const size_t kMaxBatchMembers = 1u << 20;
+    const size_t kMaxWorkItems    = 1u << 18;   /* <= 262,144 candidate pairs (~10 MB) per Phase-2 chunk */
 
     int failed = 0, behind = 0;
     std::vector<size_t> leaf_nm;
@@ -361,6 +365,7 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread)
                 if(failed || behind || nonfinite || chunk_nm == 0) {break;}
 
                 std::vector<SourceReachWorkItem> chunk_work;
+                std::vector<std::vector<SourceReachDoubleAccum>> chunk_thr;
                 try {
                     for(int o = 0; o < 8; o++) {
                         if(ld.oct[o].empty()) {continue;}
@@ -371,7 +376,64 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread)
                         std::sort(ld.oct[o].begin(), ld.oct[o].end(),
                                   [](const SourceReachMember &a, const SourceReachMember &b) {return a.test > b.test;});
                     }
+                    chunk_thr.resize(per_thread.size());
+                } catch(...) {
+                    failed = 1;
+                    break;
+                }
+
+                auto flush_chunk_work = [&]() {
+                    const long long n_work = (long long) chunk_work.size();
+                    if(n_work == 0 || failed) {chunk_work.clear(); return;}
+                    for(auto &ct : chunk_thr) {ct.clear();}
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 16) reduction(|:failed)
+#endif
+                    for(long long wi_idx = 0; wi_idx < n_work; wi_idx++) {
+                        try {
+#ifdef _OPENMP
+                            std::vector<SourceReachDoubleAccum> &cout = chunk_thr[omp_get_thread_num()];
+#else
+                            std::vector<SourceReachDoubleAccum> &cout = chunk_thr[0];
+#endif
+                            const SourceReachWorkItem &wi = chunk_work[(size_t) wi_idx];
+                            SourceReachDoubleAccum acc;
+                            acc.u_leaf = wi.u_leaf;
+                            if(eval_leaf_octants_against_remote(ld, wi, acc.lo, acc.hi, acc.rr)) {
+                                cout.push_back(acc);
+                            }
+                        } catch(...) {failed = 1;}
+                    }
+                    chunk_work.clear();
+                    if(failed) {return;}
+                    try {
+                        for(const auto &ct : chunk_thr) {
+                            for(const auto &acc : ct) {
+                                int slot = u_slot[(size_t) acc.u_leaf];
+                                if(slot < 0) {
+                                    slot = (int) merged.size();
+                                    u_slot[(size_t) acc.u_leaf] = slot;
+                                    merged.push_back(acc);
+                                } else {
+                                    SourceReachDoubleAccum &dst = merged[(size_t) slot];
+                                    for(int k = 0; k < 3; k++) {
+                                        dst.lo[k] = DMIN(dst.lo[k], acc.lo[k]);
+                                        dst.hi[k] = DMAX(dst.hi[k], acc.hi[k]);
+                                    }
+                                    for(int k = 0; k < 6; k++) {
+                                        if(acc.rr[k] > dst.rr[k]) {dst.rr[k] = acc.rr[k];}
+                                    }
+                                }
+                            }
+                        }
+                    } catch(...) {
+                        failed = 1;
+                    }
+                };
+
+                try {
                     for_remote_leaves_near(tc, thw, chunk_reach_max, [&](int u, int u_node) {
+                        if(failed) {return;}
                         SourceReachWorkItem wi;
                         wi.batch_leaf = 0;
                         wi.u_leaf     = u;
@@ -380,64 +442,14 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread)
                         wi.uc[2] = (double) Nodes[u_node].center[2];
                         wi.uh = 0.5 * (double) Nodes[u_node].len;
                         chunk_work.push_back(wi);
+                        if(chunk_work.size() >= kMaxWorkItems) {flush_chunk_work();}
                     });
                 } catch(...) {
                     failed = 1;
                     break;
                 }
-                const long long n_work = (long long) chunk_work.size();
-                if(n_work == 0) {continue;}
-
-                std::vector<std::vector<SourceReachDoubleAccum>> chunk_thr;
-                try {
-                    chunk_thr.resize(per_thread.size());
-                } catch(...) {
-                    failed = 1;
-                    break;
-                }
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 16) reduction(|:failed)
-#endif
-                for(long long wi_idx = 0; wi_idx < n_work; wi_idx++) {
-                    try {
-#ifdef _OPENMP
-                        std::vector<SourceReachDoubleAccum> &cout = chunk_thr[omp_get_thread_num()];
-#else
-                        std::vector<SourceReachDoubleAccum> &cout = chunk_thr[0];
-#endif
-                        const SourceReachWorkItem &wi = chunk_work[(size_t) wi_idx];
-                        SourceReachDoubleAccum acc;
-                        acc.u_leaf = wi.u_leaf;
-                        if(eval_leaf_octants_against_remote(ld, wi, acc.lo, acc.hi, acc.rr)) {
-                            cout.push_back(acc);
-                        }
-                    } catch(...) {failed = 1;}
-                }
+                flush_chunk_work();
                 if(failed) {break;}
-                try {
-                    for(const auto &ct : chunk_thr) {
-                        for(const auto &acc : ct) {
-                            int slot = u_slot[(size_t) acc.u_leaf];
-                            if(slot < 0) {
-                                slot = (int) merged.size();
-                                u_slot[(size_t) acc.u_leaf] = slot;
-                                merged.push_back(acc);
-                            } else {
-                                SourceReachDoubleAccum &dst = merged[(size_t) slot];
-                                for(int k = 0; k < 3; k++) {
-                                    dst.lo[k] = DMIN(dst.lo[k], acc.lo[k]);
-                                    dst.hi[k] = DMAX(dst.hi[k], acc.hi[k]);
-                                }
-                                for(int k = 0; k < 6; k++) {
-                                    if(acc.rr[k] > dst.rr[k]) {dst.rr[k] = acc.rr[k];}
-                                }
-                            }
-                        }
-                    }
-                } catch(...) {
-                    failed = 1;
-                    break;
-                }
             }
             if(!failed && !behind && !nonfinite) {
                 try {
@@ -463,16 +475,14 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread)
         }
         const int nb = s_cursor - s_start;
         std::vector<SourceReachLeafBatch> batch_leaves;
-        std::vector<std::vector<SourceReachWorkItem>> leaf_work;
         try {
             batch_leaves.resize((size_t) nb);
-            leaf_work.resize((size_t) nb);
         } catch(...) {
             failed = 1;
             break;
         }
 
-        /* Phase 1: gather members into 8 octants per leaf and collect candidate remote leaves. */
+        /* Phase 1: gather members into 8 sorted octants per leaf. */
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic) reduction(|:failed, behind)
 #endif
@@ -486,7 +496,9 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread)
                 ld.t_leaf = t;
                 const double widen = (double) g_widen_allowed[t], growth = (double) g_growth_allowed[t];
                 const double tc[3] = {(double) Nodes[t_node].center[0], (double) Nodes[t_node].center[1], (double) Nodes[t_node].center[2]};
-                const double th = 0.5 * (double) Nodes[t_node].len, thw[3] = {th, th, th};
+                const double th = 0.5 * (double) Nodes[t_node].len;
+                ld.tc[0] = tc[0]; ld.tc[1] = tc[1]; ld.tc[2] = tc[2];
+                ld.th = th;
                 double blo[8][3], bhi[8][3];
                 for(int o = 0; o < 8; o++) {
                     ld.max_test[o] = -1.0;
@@ -537,8 +549,10 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread)
                 }
                 if(nm == 0 || nonfinite) {
                     for(int o = 0; o < 8; o++) {std::vector<SourceReachMember>().swap(ld.oct[o]);}
+                    ld.t_leaf = -1;
                     continue;
                 }
+                ld.reach_max = t_reach_max;
                 for(int o = 0; o < 8; o++) {
                     if(ld.oct[o].empty()) {continue;}
                     for(int k = 0; k < 3; k++) {
@@ -548,8 +562,45 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread)
                     std::sort(ld.oct[o].begin(), ld.oct[o].end(),
                               [](const SourceReachMember &a, const SourceReachMember &b) {return a.test > b.test;});
                 }
-                std::vector<SourceReachWorkItem> &lw = leaf_work[b];
-                for_remote_leaves_near(tc, thw, t_reach_max, [&](int u, int u_node) {
+            } catch(...) {failed = 1;}
+        }
+
+        if(failed || behind) {break;}
+
+        /* Phase 2: stream candidate (leaf, remote_leaf) pairs in bounded <= kMaxWorkItems chunks
+         * (<= ~10 MB) and evaluate each chunk in parallel with O(1) 8-octant culling. */
+        std::vector<SourceReachWorkItem> batch_work;
+        auto flush_batch_work = [&]() {
+            const long long n_work = (long long) batch_work.size();
+            if(n_work == 0 || failed) {batch_work.clear(); return;}
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 16) reduction(|:failed)
+#endif
+            for(long long wi_idx = 0; wi_idx < n_work; wi_idx++) {
+                try {
+#ifdef _OPENMP
+                    std::vector<SourceReachEntry> &out = per_thread[omp_get_thread_num()];
+#else
+                    std::vector<SourceReachEntry> &out = per_thread[0];
+#endif
+                    const SourceReachWorkItem &wi = batch_work[(size_t) wi_idx];
+                    const SourceReachLeafBatch &ld = batch_leaves[(size_t) wi.batch_leaf];
+                    double lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY};
+                    double rr[6] = {-1, -1, -1, -1, -1, -1};
+                    if(!eval_leaf_octants_against_remote(ld, wi, lo, hi, rr)) {continue;}
+                    out.push_back(finalize_source_reach_entry(ld.t_leaf, wi.u_leaf, lo, hi, rr));
+                } catch(...) {failed = 1;}
+            }
+            batch_work.clear();
+        };
+
+        try {
+            for(int b = 0; b < nb && !failed; b++) {
+                const SourceReachLeafBatch &ld = batch_leaves[(size_t) b];
+                if(ld.t_leaf < 0) {continue;}
+                const double thw[3] = {ld.th, ld.th, ld.th};
+                for_remote_leaves_near(ld.tc, thw, ld.reach_max, [&](int u, int u_node) {
+                    if(failed) {return;}
                     SourceReachWorkItem wi;
                     wi.batch_leaf = b;
                     wi.u_leaf     = u;
@@ -557,50 +608,15 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread)
                     wi.uc[1] = (double) Nodes[u_node].center[1];
                     wi.uc[2] = (double) Nodes[u_node].center[2];
                     wi.uh = 0.5 * (double) Nodes[u_node].len;
-                    lw.push_back(wi);
+                    batch_work.push_back(wi);
+                    if(batch_work.size() >= kMaxWorkItems) {flush_batch_work();}
                 });
-            } catch(...) {failed = 1;}
-        }
-
-        if(failed || behind) {break;}
-
-        /* Flatten candidate (leaf, remote_leaf) pairs for balanced Phase-2 work distribution. */
-        std::vector<SourceReachWorkItem> batch_work;
-        try {
-            size_t total_work = 0;
-            for(int b = 0; b < nb; b++) {total_work += leaf_work[b].size();}
-            batch_work.reserve(total_work);
-            for(int b = 0; b < nb; b++) {
-                batch_work.insert(batch_work.end(), leaf_work[b].begin(), leaf_work[b].end());
-                std::vector<SourceReachWorkItem>().swap(leaf_work[b]);
             }
         } catch(...) {
             failed = 1;
             break;
         }
-        std::vector<std::vector<SourceReachWorkItem>>().swap(leaf_work);
-
-        /* Phase 2: evaluate all (t, u) pairs across threads with O(1) 8-octant culling. */
-        const long long n_work = (long long) batch_work.size();
-        if(n_work == 0) {continue;}
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 16) reduction(|:failed)
-#endif
-        for(long long wi_idx = 0; wi_idx < n_work; wi_idx++) {
-            try {
-#ifdef _OPENMP
-                std::vector<SourceReachEntry> &out = per_thread[omp_get_thread_num()];
-#else
-                std::vector<SourceReachEntry> &out = per_thread[0];
-#endif
-                const SourceReachWorkItem &wi = batch_work[(size_t) wi_idx];
-                const SourceReachLeafBatch &ld = batch_leaves[(size_t) wi.batch_leaf];
-                double lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY};
-                double rr[6] = {-1, -1, -1, -1, -1, -1};
-                if(!eval_leaf_octants_against_remote(ld, wi, lo, hi, rr)) {continue;}
-                out.push_back(finalize_source_reach_entry(ld.t_leaf, wi.u_leaf, lo, hi, rr));
-            } catch(...) {failed = 1;}
-        }
+        flush_batch_work();
     }
     return failed ? 1 : (behind ? 2 : 0);
 }
@@ -1146,13 +1162,13 @@ int source_reach_map_query_leaf(const double pos[3])
     return slot;
 }
 
-int source_reach_map_verdict(int query_leaf, int leaf, int leaf_node, const double pos[3], double h_q,
+int source_reach_map_verdict(int query_leaf, int leaf, int leaf_node, double leaf_len_now, const double pos[3], double h_q,
                              unsigned int type_mask, double j_reach_scale)
 {
     if(!g_valid || g_now_ti != All.Ti_Current || query_leaf < 0 || leaf < 0 || leaf >= NTopleaves) {return -1;}
     if(!(j_reach_scale <= g_scale_max) || g_stale[leaf]) {return -1;}
     const struct NODE *nop = &Nodes[leaf_node];
-    const double hn = 0.5 * (double) nop->len;
+    const double hn = 0.5 * leaf_len_now;
     /* r < h_q: the query's own radius against the leaf's box */
     if(gx_extended_overlap_wrap_and_test((double) nop->center[0] - pos[0], (double) nop->center[1] - pos[1], (double) nop->center[2] - pos[2], hn, hn, hn, h_q)) {return 1;}
     /* r < s h_j: only while the leaf has moved and grown no more than its lists allowed for */

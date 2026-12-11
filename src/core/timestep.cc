@@ -1773,8 +1773,7 @@ void wakeup_sidecar_rebuild(void)
 #endif
         for(int b = 0; b < n_blk; b++) {
             const int lo = b << WAKEUP_DIRTY_BLOCK_SHIFT;
-            int hi = lo + WAKEUP_DIRTY_BLOCK_SIZE;
-            if(hi > n_part) {hi = n_part;}
+            const int hi = ((n_part - lo) > WAKEUP_DIRTY_BLOCK_SIZE) ? (lo + WAKEUP_DIRTY_BLOCK_SIZE) : n_part;
             unsigned int blk_dirty = 0u;
             for(int i = lo; i < hi; i++) {
                 const unsigned char d = (P[i].wakeup != 0) ? 1 : 0;
@@ -2028,11 +2027,10 @@ void process_wake_ups(void)
 
 	    auto scan_dirty_block_direct = [&](int b) {
 		const int lo = b << WAKEUP_DIRTY_BLOCK_SHIFT;
-		int hi = lo + WAKEUP_DIRTY_BLOCK_SIZE;
-		if(hi > n_part) {hi = n_part;}
+		const int hi = ((n_part - lo) > WAKEUP_DIRTY_BLOCK_SIZE) ? (lo + WAKEUP_DIRTY_BLOCK_SIZE) : n_part;
 		bool still_dirty = false;
 		int idx = lo;
-		while(idx + 8 <= hi) {
+		while(hi - idx >= 8) {
 		    uint64_t w;
 		    memcpy(&w, wd + idx, sizeof(w));
 		    if(w == 0) {idx += 8; continue;}
@@ -2156,11 +2154,10 @@ void process_wake_ups(void)
 				if(oom_flag.load(std::memory_order_relaxed)) {break;}
 				const int b = db_ptr[kb];
 				const int lo = b << WAKEUP_DIRTY_BLOCK_SHIFT;
-				int hi = lo + WAKEUP_DIRTY_BLOCK_SIZE;
-				if(hi > n_part) {hi = n_part;}
+				const int hi = ((n_part - lo) > WAKEUP_DIRTY_BLOCK_SIZE) ? (lo + WAKEUP_DIRTY_BLOCK_SIZE) : n_part;
 				bool any_true = false;
 				int idx = lo;
-				while(idx + 8 <= hi) {
+				while(hi - idx >= 8) {
 				    uint64_t w;
 				    memcpy(&w, wd + idx, sizeof(w));
 				    if(w == 0) {idx += 8; continue;}
