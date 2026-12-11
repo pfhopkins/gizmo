@@ -323,6 +323,40 @@ static inline void mode_b_predict_host_node_bounds(const ModeBHostNode &hn,
     *node_h_out = rmax * (1.0 + MODE_B_NODE_H_SLACK) * j_reach_scale;
 }
 
+void mode_b_predict_topleaf_bounds(int leaf_node,
+                                   const ModeBHostTreeView *hv,
+                                   integertime ti_now,
+                                   unsigned int type_mask,
+                                   double j_reach_scale,
+                                   integertime *last_ti,
+                                   double *last_dt_widen,
+                                   double center_out[3],
+                                   double *len_out,
+                                   double *node_h_out,
+                                   double *vmax_out,
+                                   double *divvmax_out)
+{
+    if(hv && leaf_node >= hv->tree_base && leaf_node - hv->tree_base < hv->num_nodes) {
+        const ModeBHostNode &hn = hv->nodes[leaf_node - hv->tree_base];
+        center_out[0] = hn.center[0];
+        center_out[1] = hn.center[1];
+        center_out[2] = hn.center[2];
+        *vmax_out     = hn.vmax;
+        *divvmax_out  = hn.divVmax;
+        mode_b_predict_host_node_bounds(hn, leaf_node, ti_now, /*oneway=*/0, type_mask, j_reach_scale,
+                                        last_ti, last_dt_widen, len_out, node_h_out);
+    } else {
+        const struct NODE *nop = &Nodes[leaf_node];
+        center_out[0] = (double) nop->center[0];
+        center_out[1] = (double) nop->center[1];
+        center_out[2] = (double) nop->center[2];
+        *vmax_out     = (double) Extnodes[leaf_node].vmax;
+        *divvmax_out  = (double) Extnodes[leaf_node].divVmax;
+        mode_b_predict_node_bounds(leaf_node, ti_now, /*oneway=*/0, type_mask, j_reach_scale,
+                                   last_ti, last_dt_widen, len_out, node_h_out);
+    }
+}
+
 /* -------------------------------------------------------------------------
  * Compact Host-DRAM Mode-B Tree View (active iff GPU_TREE_NODE_ARRAYS_PLACEMENT == 2
  * on a non-host Kokkos backend). Keeps pure host copies of local nodes (128 B/node)
@@ -858,6 +892,119 @@ void mode_b_walk_and_export(const double pos[3],
     mode_b_walk_impl(pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale,
                      /*start_no=*/All.TreeNodeIndexBase, /*stop_at_toplevel=*/false,
                      cand_out, &topleaf_map, &sink);
+}
+
+/* Narrow ONEWAY top-tree walk collecting remote top-leaf indices overlapping (pos, h_q).
+ * Never descends into local topleaves and never uses symmetric node_h bands. */
+static void mode_b_walk_oneway_remote_leaves(const double pos[3],
+                                             double h_q,
+                                             const ModeBTopleafMap &topleaf_map,
+                                             std::vector<int> &out_leaves)
+{
+    const int tree_base    = All.TreeNodeIndexBase;
+    const int tree_slots   = All.TreeParticleSlots;
+    const int pseudo_start = tree_base + MaxNodes + MaxForeignNodes;
+    const integertime ti_now = All.Ti_Current;
+    const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
+    integertime last_node_ti = ti_now;
+    double last_dt_widen = 0.0;
+    int no = tree_base;
+
+    while(no >= 0) {
+        if(no >= tree_slots && no < tree_base) {
+            endrun(90001024);
+            return;
+        }
+        if(no < tree_slots) {
+            no = hv ? hv->nextnode[no] : Nextnode[no];
+        } else if(no < pseudo_start) {
+            const int off = no - tree_base;
+            if(hv && off >= 0 && off < hv->num_nodes) {
+                const ModeBHostNode &hn = hv->nodes[off];
+                double node_len = 0.0, node_h = 0.0;
+                mode_b_predict_host_node_bounds(hn, no, ti_now, /*oneway=*/1, 0u, 1.0,
+                                                &last_node_ti, &last_dt_widen, &node_len, &node_h);
+                if(sphere_aabb_overlap_center_len(pos, hn.center, node_len, h_q)) {
+                    const int leaf = topleaf_map.topleaf_of(no, tree_base);
+                    if(leaf >= 0) {
+                        if(DomainTask[leaf] != ThisTask) {out_leaves.push_back(leaf);}
+                        no = hn.sibling;
+                        continue;
+                    }
+                    const int child = hn.nextnode;
+                    no = (child >= tree_base + MaxNodes && child < pseudo_start) ? hn.sibling : child;
+                } else {
+                    no = hn.sibling;
+                }
+            } else {
+                struct NODE *nop = &Nodes[no];
+                double node_len = 0.0, node_h = 0.0;
+                mode_b_predict_node_bounds(no, ti_now, /*oneway=*/1, 0u, 1.0,
+                                           &last_node_ti, &last_dt_widen, &node_len, &node_h);
+                if(sphere_aabb_overlap_len(pos, nop, node_len, h_q)) {
+                    const int leaf = topleaf_map.topleaf_of(no, tree_base);
+                    if(leaf >= 0) {
+                        if(DomainTask[leaf] != ThisTask) {out_leaves.push_back(leaf);}
+                        no = nop->u.d.sibling;
+                        continue;
+                    }
+                    const int child = nop->u.d.nextnode;
+                    no = (child >= tree_base + MaxNodes && child < pseudo_start) ? nop->u.d.sibling : child;
+                } else {
+                    no = nop->u.d.sibling;
+                }
+            }
+        } else {
+            const int leaf = no - pseudo_start;
+            if(leaf >= 0 && leaf < NTopleaves && DomainTask[leaf] != ThisTask) {
+                out_leaves.push_back(leaf);
+            }
+            const int pseudo_ord = no - pseudo_start;
+            no = (hv && pseudo_ord >= 0 && pseudo_ord < hv->ntopleaves)
+                     ? hv->nextnode[tree_slots + pseudo_ord]
+                     : Nextnode[tree_slots + pseudo_ord];
+        }
+    }
+}
+
+void mode_b_walk_and_export_split(const double pos[3],
+                                  double h_q,
+                                  unsigned int type_mask,
+                                  int search_mode,
+                                  mode_b_radius_policy_t radius_policy,
+                                  const ModeBTopleafMap& topleaf_map,
+                                  const SourceReachSplitPrep& split_prep,
+                                  std::vector<int>& leaf_scratch,
+                                  ModeBExportSink& sink,
+                                  double j_reach_scale)
+{
+    if(!split_prep.valid || search_mode == MODE_B_SEARCH_ONEWAY || topleaf_map.topnode_map_size <= 0 ||
+       All.TreeNodeIndexBase <= 0 || Nodes == NULL || Nextnode == NULL)
+    {
+        mode_b_walk_and_export(pos, h_q, type_mask, search_mode, radius_policy,
+                               /*cand_out=*/nullptr, topleaf_map, sink, j_reach_scale);
+        return;
+    }
+    const int reach_map_leaf = source_reach_map_query_leaf(pos);
+    if(reach_map_leaf < 0 ||
+       source_reach_map_own_recv_count(reach_map_leaf) + (long long) split_prep.fallback_leaves.size() > SOURCE_REACH_SPLIT_MAX_LINEAR_WORK)
+    {
+        mode_b_walk_and_export(pos, h_q, type_mask, search_mode, radius_policy,
+                               /*cand_out=*/nullptr, topleaf_map, sink, j_reach_scale);
+        return;
+    }
+    leaf_scratch.clear();
+    mode_b_walk_oneway_remote_leaves(pos, h_q, topleaf_map, leaf_scratch);
+    source_reach_map_collect_j_side(split_prep, reach_map_leaf, pos, leaf_scratch);
+    if(leaf_scratch.size() > 1)
+    {
+        std::sort(leaf_scratch.begin(), leaf_scratch.end());
+        leaf_scratch.erase(std::unique(leaf_scratch.begin(), leaf_scratch.end()), leaf_scratch.end());
+    }
+    for(int leaf : leaf_scratch)
+    {
+        sink.add(DomainTask[leaf], DomainNodeIndex[leaf]);
+    }
 }
 
 /* RECEIVER walk: resume from each exported start-node (open its children like

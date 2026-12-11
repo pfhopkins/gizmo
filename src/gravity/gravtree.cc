@@ -250,6 +250,20 @@ void gravity_tree(void)
     /* initialize variables */
     int i, j, iter; i = 0; j = 0; iter = 0;
     double t0, t1, timeall = 0, timetree1 = 0, timetree2 = 0, timewait2 = 0;
+#ifndef SELFGRAVITY_OFF
+    int built_this_call = 0;
+    int repaired_this_call = 0;
+    static double g_grav_last_tb_local = 0.0;
+    static double g_grav_ref_time[TIMEBINS];
+    static double g_grav_ref_ia[TIMEBINS];
+    static int    g_grav_ref_inited = 0;
+    static double g_grav_excess_s = 0.0;
+    static int    g_grav_steps_since_tb = 0;
+    if(!g_grav_ref_inited) {
+        for(int b = 0; b < TIMEBINS; b++) {g_grav_ref_time[b] = -1.0; g_grav_ref_ia[b] = -1.0;}
+        g_grav_ref_inited = 1;
+    }
+#endif
     cpu_charge(CPU_MISC, measure_time());
 
     /* set new softening lengths */
@@ -284,6 +298,11 @@ void gravity_tree(void)
 #endif
     if(TreeReconstructFlag)
     {
+#ifndef SELFGRAVITY_OFF
+        built_this_call = 1;
+        const double t_tb_start = my_second();
+        double t_tb_decomp_excl = 0.0;
+#endif
         PRINT_STATUS("Tree construction initiated (presently allocated=%g MB)", AllocatedBytes / (1024.0 * 1024.0));
         cpu_charge(CPU_MISC, measure_time());
         move_particles(All.Ti_Current);
@@ -296,7 +315,13 @@ void gravity_tree(void)
             /* A particle has left the extent the domain was built on.  A full decomposition re-measures
              * it, and drifts, wraps and re-lists every particle on the way.  The refinement pass is
              * suppressed: this is a recovery, not the step's merge/split. */
+#ifndef SELFGRAVITY_OFF
+            const double t_ex0 = my_second();
+#endif
             domain_Decomposition(0, 0, 0, 1);
+#ifndef SELFGRAVITY_OFF
+            t_tb_decomp_excl += timediff(t_ex0, my_second());
+#endif
             gravity_clear_pending_motion_bounds();   /* noted against the top tree just replaced */
             build_status = force_treebuild_gravity();
             if(build_status == FORCE_TREE_NEEDS_DOMAIN_REBUILD) {endrun(91572);}
@@ -310,7 +335,13 @@ void gravity_tree(void)
              * ordinary build has nothing to retain.  The refinement pass is suppressed: this is a
              * recovery, not the step's merge/split, and running it here would refine twice. */
             if(ThisTask == 0) {printf("Tree build: restoring geometric particle ownership before rebuilding.\n"); fflush(stdout);}
+#ifndef SELFGRAVITY_OFF
+            const double t_ex0 = my_second();
+#endif
             domain_Decomposition_light(0, 0);
+#ifndef SELFGRAVITY_OFF
+            t_tb_decomp_excl += timediff(t_ex0, my_second());
+#endif
             const int retry_status = force_treebuild_gravity();
             if(retry_status < 0)
             {
@@ -335,6 +366,12 @@ void gravity_tree(void)
          * return, and a tree whose build asked to stop must never be recorded as
          * current -- not even for the few statements before the poll exits. */
         gizmo_exit_bad_stop_if_requested("gravtree:after_treebuild"); cpu_charge(CPU_TREEBUILD, measure_time()); /* and sync after treebuild as well */
+#ifndef SELFGRAVITY_OFF
+        {
+            const double t_tb_net = timediff(t_tb_start, my_second()) - t_tb_decomp_excl;
+            if(t_tb_net > 0.0) {g_grav_last_tb_local = t_tb_net;}
+        }
+#endif
         if(gizmo_full_drift_ti() == All.Ti_Current) {gpu_gravity_tree_mark_born_current(All.Ti_Current);}
         report_memory_ledger_on_growth("post-treebuild");  /* after force_treebuild (LET exchange ran); rebuild-only all-rank boundary */
         TreeReconstructFlag = 0;
@@ -432,6 +469,7 @@ void gravity_tree(void)
     for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {feedback_time_at_call_start[ii] = P[ActiveParticleList[ii]].Min_Sink_FeedbackTime;}
 #endif
 gravity_walk_attempt:
+    const double pass_timetree1_start = timetree1;
 
     /* begin main communication and tree-walk loop. note the ewald-iter terms here allow for multiple iterations for periodic-tree corrections if needed */
     for(Ewald_iter = 0; Ewald_iter <= ewald_max; Ewald_iter++)
@@ -544,18 +582,53 @@ gravity_walk_attempt:
         gravity_walk_workspace_free();
     } /* Ewald_iter */
 
-    /* Resolve this pass's import completeness.  Every rank left the loop above only once all of
-     * them were done, so they arrive here together and reduce the same question; the decision is
-     * taken from the reduced value alone, so every rank takes the same branch and the rebuild
-     * below stays collective. */
+    /* Resolve this pass's import completeness and piggyback the measured-cost tree-widening
+     * decay vote on the same single collective (4-element MPI_MAX; the exact 3-element MPI_SUM
+     * runs only on the rare shortfall repair path where max_shortfall > 0). */
     {
         long long shortfall_local = gravity_incomplete_import_count();
         long long unshippable_local = gravity_unshippable_import_count();
-        long long tally[3] = {shortfall_local, (shortfall_local > 0) ? 1 : 0, unshippable_local};
-        long long total[3] = {0, 0, 0};
-        MPI_Allreduce(tally, total, 3, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-        if(total[0] > 0)
+        const double pass_walk_s = DMAX(timetree1 - pass_timetree1_start, 0.0);
+        int hermite_skip = 0;
+#ifdef HERMITE_INTEGRATION
+        hermite_skip = (HermiteOnlyFlag != 0) ? 1 : 0;
+#endif
+        const int hbin = (All.HighestActiveTimeBin >= 0 && All.HighestActiveTimeBin < TIMEBINS)
+                       ? (int) All.HighestActiveTimeBin : 0;
+        double ia_local = 0.0;
+        double t_fresh_local = pass_walk_s;
+        if(!built_this_call && !repaired_this_call && !hermite_skip)
         {
+            long long n_walked_local = 0;
+            const size_t n_act = ActiveParticleList.size();
+            const int *act_ptr = ActiveParticleList.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(+:n_walked_local) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) n_act))
+#endif
+            for(size_t ii = 0; ii < n_act; ii++)
+            {
+                if(gravity_treewalk_candidate_prewalk(act_ptr[ii], (int) ii)) {n_walked_local++;}
+            }
+            if(n_walked_local > 0 && Costtotal > 0.0) {ia_local = Costtotal / (double) n_walked_local;}
+            if(g_grav_ref_time[hbin] >= 0.0 && g_grav_ref_ia[hbin] > 0.0 && ia_local > 1.5 * g_grav_ref_ia[hbin])
+            {
+                t_fresh_local = DMIN(pass_walk_s, g_grav_ref_time[hbin]);
+            }
+        }
+        auto grav_vote_us = [](double t) -> long long {return (t > 0.0) ? (long long) (t * 1.0e6) : 0LL;};
+        long long max_local[4] = {
+            shortfall_local,
+            grav_vote_us(pass_walk_s),
+            grav_vote_us(t_fresh_local),
+            grav_vote_us(g_grav_last_tb_local)
+        };
+        long long max_all[4] = {0, 0, 0, 0};
+        MPI_Allreduce(max_local, max_all, 4, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+        if(max_all[0] > 0)
+        {
+            long long tally[3] = {shortfall_local, (shortfall_local > 0) ? 1 : 0, unshippable_local};
+            long long total[3] = {0, 0, 0};
+            MPI_Allreduce(tally, total, 3, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
             /* A shortfall is worth a rebuild only if a rebuild could answer it.  Where the walk
              * opened a subtree the sender never owned, the import is short for a topological
              * reason: the same pack against current positions reaches the same conclusion, so the
@@ -615,7 +688,9 @@ gravity_walk_attempt:
             {
                 const double t_repair_start = my_second();
                 const double child0_repair = CPU_ChildCharged;
+                double t_repair_decomp_excl = 0.0;
                 gravity_let_repair_attempts++;
+                repaired_this_call = 1;
 
                 /* The detector tables were allocated after the tree, so they sit above it in the
                  * arena.  force_treebuild frees and reallocates the tree when it has to grow the
@@ -649,7 +724,9 @@ gravity_walk_attempt:
 #if defined(ADAPTIVE_TREEFORCE_UPDATE) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
                     for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {P[ActiveParticleList[ii]].Min_Sink_FeedbackTime = feedback_time_at_call_start[ii];}
 #endif
+                    const double t_rex0 = my_second();
                     domain_Decomposition(0, 0, 0, 1);
+                    t_repair_decomp_excl += timediff(t_rex0, my_second());
                     gravity_clear_pending_motion_bounds();   /* noted against the top tree just replaced */
                     repair_status = force_treebuild_gravity();
                     if(repair_status == FORCE_TREE_NEEDS_DOMAIN_REBUILD) {endrun(91573);}
@@ -682,8 +759,53 @@ gravity_walk_attempt:
                 /* The repair goes through the same build and the same walks as any other, so its
                  * cost belongs in the same rows; charge the build here so the walk row it sits
                  * inside does not absorb it. */
+                const double t_repair_net = timediff(t_repair_start, my_second()) - t_repair_decomp_excl;
+                if(t_repair_net > 0.0) {g_grav_last_tb_local = t_repair_net;}
                 cpu_charge_child(CPU_TREEBUILD, cpu_minus_children(timediff(t_repair_start, my_second()), child0_repair));
                 goto gravity_walk_attempt;
+            }
+        }
+        else if(!hermite_skip)
+        {
+            /* This pass completed with zero global shortfall: update per-bin fresh references and
+             * measured-cost tree-widening decay state cleanly (rank-uniform trigger).  Excluded under
+             * RANDOMIZE_GRAVTREE where TreeReconstructFlag forces a full domain decomposition. */
+            if(built_this_call || repaired_this_call)
+            {
+                for(int b = 0; b < TIMEBINS; b++) {g_grav_ref_time[b] = -1.0; g_grav_ref_ia[b] = -1.0;}
+                g_grav_excess_s = 0.0;
+                g_grav_steps_since_tb = 0;
+            }
+            else
+            {
+                if(g_grav_ref_time[hbin] < 0.0)
+                {
+                    g_grav_ref_time[hbin] = pass_walk_s;
+                    g_grav_ref_ia[hbin] = ia_local;
+                }
+                else if(pass_walk_s < g_grav_ref_time[hbin] && ia_local <= g_grav_ref_ia[hbin])
+                {
+                    g_grav_ref_time[hbin] = pass_walk_s;
+                    g_grav_ref_ia[hbin] = ia_local;
+                }
+#ifndef RANDOMIZE_GRAVTREE
+                const double step_excess_s = DMAX(((double) max_all[1] - (double) max_all[2]) * 1.0e-6, 0.0);
+                const double tb_cost_s = (double) max_all[3] * 1.0e-6;
+                g_grav_excess_s += step_excess_s;
+                g_grav_steps_since_tb++;
+                if(tb_cost_s > 0.0 && g_grav_steps_since_tb >= 16 &&
+                   g_grav_excess_s > 1.5 * tb_cost_s && !TreeReconstructFlag)
+                {
+                    TreeReconstructFlag = 1;
+                    if(ThisTask == 0)
+                    {
+                        printf("gravity tree: rebuild requested (widening decay %.2f s > 1.5 x build %.2f s after %d steps)\n",
+                               g_grav_excess_s, tb_cost_s, g_grav_steps_since_tb);
+                        fflush(stdout);
+                    }
+                    g_grav_excess_s = 0.0;
+                }
+#endif
             }
         }
     }

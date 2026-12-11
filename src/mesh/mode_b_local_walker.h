@@ -180,6 +180,22 @@ void mode_b_host_tree_swap_father(int a, int b);
 void mode_b_host_tree_on_insert(int iparent, int ichild, int next_after_parent,
                                 int father, int ptype, double htmp, double new_hmax);
 
+/* Read-only top-leaf geometry and canonical symmetric node-bound prediction at `ti_now`.
+ * Uses the host tree snapshot `hv` when available and falls back to live Nodes[]/Extnodes[],
+ * sharing the exact drift-widening, radius-growth, and MODE_B_NODE_H_SLACK logic of the walker. */
+void mode_b_predict_topleaf_bounds(int leaf_node,
+                                   const ModeBHostTreeView *hv,
+                                   integertime ti_now,
+                                   unsigned int type_mask,
+                                   double j_reach_scale,
+                                   integertime *last_ti,
+                                   double *last_dt_widen,
+                                   double center_out[3],
+                                   double *len_out,
+                                   double *node_h_out,
+                                   double *vmax_out,
+                                   double *divvmax_out);
+
 /* Per-query export sink — the WRITE half. add() records, for the CURRENT
  * query, the DomainNodeIndex start-nodes to export to each owning peer task
  * (legacy pseudo-node export: after_condition_unthreaded.h:19-67). Reused
@@ -213,6 +229,8 @@ struct ModeBExportSink {
  * mode==0 walk: one traversal, two sinks, each gated by its own predicate
  * (candidates by the per-type leaf test, exports by the scalar reach) — see
  * the ModeBWalkReach table in mode_b_local_walker.cc. */
+struct SourceReachSplitPrep;
+
 void mode_b_walk_and_export(const double pos[3],
                             double h_q,
                             unsigned int type_mask,
@@ -222,6 +240,21 @@ void mode_b_walk_and_export(const double pos[3],
                             const ModeBTopleafMap& topleaf_map,
                             ModeBExportSink& sink,
                             double j_reach_scale = 1.0);
+
+/* Split symmetric pure-export walk: when `split_prep` is valid and the query lies inside an
+ * owned top-leaf cube, splits r < max(h_q, s*h_j) into a narrow ONEWAY h_q top-tree walk plus a
+ * direct scan of the query's SourceReachEntry list (gated by live node bounds), falling back to
+ * mode_b_walk_and_export() otherwise.  `leaf_scratch` is a per-thread reused buffer. */
+void mode_b_walk_and_export_split(const double pos[3],
+                                  double h_q,
+                                  unsigned int type_mask,
+                                  int search_mode,
+                                  mode_b_radius_policy_t radius_policy,
+                                  const ModeBTopleafMap& topleaf_map,
+                                  const SourceReachSplitPrep& split_prep,
+                                  std::vector<int>& leaf_scratch,
+                                  ModeBExportSink& sink,
+                                  double j_reach_scale = 1.0);
 
 /* RECEIVER walk (legacy mode==1): for each exported start-node in
  * node_list[0..n_nodes) (a DomainNodeIndex, -1 terminates early), resume the

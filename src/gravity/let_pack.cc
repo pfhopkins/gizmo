@@ -1624,10 +1624,10 @@ static void let_bucket_cube(int no, int slot, const int *members, int n,
  * from let_node_len_over_tree_lifetime, for the same reason (the tree stands while its particles
  * move).  The aggregate's vmax was accumulated from its members' own motion bounds, so it already
  * carries each member's dilation, and the interval is the undilated one, as for a real node. */
-static double let_aggregate_len_over_tree_lifetime(const struct LETNodeWire *w, double len)
+static double let_aggregate_len_over_tree_lifetime_vmax(double vmax, double len)
 {
     if(tree_lifetime_dti() <= 0) {return len;}
-    return len + TREE_NODE_WIDENING_DELTA((double) w->extnode.vmax, tree_lifetime_drift());
+    return len + TREE_NODE_WIDENING_DELTA(vmax, tree_lifetime_drift());
 }
 
 /* Build the leaf's aggregate wire from the members already gathered in the worker's scratch.
@@ -1815,28 +1815,33 @@ static int let_emit_leaf_group(struct LETPackContext *pk, int no, int child, int
     double cen[3], len;
     let_bucket_cube(no, slot, pk->member_idx, n, cen, &len);
 
-    struct LETNodeWire cand;
-    let_build_bucket_aggregate(pk, n, child, cen, len, &cand);
-
+    /* Compute ONLY the 5 opening-criterion scalars first so buckets that open (~80%) skip the
+     * full multipole aggregate construction and 368-byte LETNodeWire zeroing/finalization. */
+    const Vec3<MyFloat> cen_f = {(MyFloat) cen[0], (MyFloat) cen[1], (MyFloat) cen[2]};
+    MyFloat cand_mass = (MyFloat) 0, cand_vmax = (MyFloat) 0, cand_maxsoft = (MyFloat) 0;
+    Vec3<MyFloat> cand_s = {};
     int cand_nsink = 0;
-#if (defined(SINGLE_STAR_TIMESTEPPING) || defined(SINGLE_STAR_FIND_BINARIES)) && defined(SINGLE_STAR_DIRECT_GRAVITY_RADIUS)
-    cand_nsink = cand.node.N_SINK;
+    moment_opening_scalars_from_particles<MyFloat>(
+        pk->member_src, n, cen_f,
+        &cand_mass, &cand_s, &cand_vmax, &cand_maxsoft, &cand_nsink);
+#if !((defined(SINGLE_STAR_TIMESTEPPING) || defined(SINGLE_STAR_FIND_BINARIES)) && defined(SINGLE_STAR_DIRECT_GRAVITY_RADIUS))
+    cand_nsink = 0;
 #endif
     /* Decided on exactly the geometry the wire carries, so a receiver applying this same predicate
      * to what it was sent cannot open, within this exchange, what was closed here.  Later motion
      * still can, which is what the truncated-aggregate tag and its repair path are for. */
-    const double cand_len_decide = let_aggregate_len_over_tree_lifetime(&cand, len);
+    const double cand_len_decide = let_aggregate_len_over_tree_lifetime_vmax((double) cand_vmax, len);
     const int cand_essential = let_node_essential_for_rank(pk, cen[0], cen[1], cen[2],
-            (double) cand.node.u.d.s[0], (double) cand.node.u.d.s[1], (double) cand.node.u.d.s[2],
-            cand_len_decide, (double) cand.node.u.d.mass, (double) cand.node.maxsoft, cand_nsink, hint_leaf, NULL);
+            (double) cand_s[0], (double) cand_s[1], (double) cand_s[2],
+            cand_len_decide, (double) cand_mass, (double) cand_maxsoft, cand_nsink, hint_leaf, NULL);
 
     if(!cand_essential)
     {
-        /* No target on the receiving rank opens this leaf: it ships whole, as one multipole. */
+        /* No target on the receiving rank opens this leaf: build its multipole directly in the wire buffer. */
         grow_wire_buf(pk, buf, *count + 1, capacity);
         if(pk->pack_oom) return -1;
         *first_wire = *last_wire = (*count)++;
-        (*buf)[*first_wire] = cand;
+        let_build_bucket_aggregate(pk, n, child, cen, len, &(*buf)[*first_wire]);
     }
     else
     {
@@ -2763,7 +2768,8 @@ static void let_pack_subset_in_runs(int n_workers, const int *own_topleaves, int
             const int rec_base = x.rec_base;
             for(int w = 0; w < x.n; w++)
             {
-                struct LETNodeWire rec = x.buf[w];
+                /* Rebase in place: x.buf is owned by this run and freed right after this loop. */
+                struct LETNodeWire &rec = x.buf[w];
                 const int kind = rec._pad1;
                 dst_kinds[w] = (unsigned char) kind;
                 if(rec.node.u.d.nextnode >= 0) {rec.node.u.d.nextnode += rec_base;}

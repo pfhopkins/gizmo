@@ -1387,6 +1387,13 @@ static void gx_walk_export_discover(
      * sendbuf (using per-(thread,peer) displacements).  The routed SET is
      * unchanged (order-independent bitmap); only per-peer envelope ORDER differs (D6: FP-reorder only). */
     const ModeBTopleafMap &map = mode_b_topleaf_map_current();
+    SourceReachSplitPrep split_prep;
+    /* Gate O(NTopleaves) split prep on both an absolute floor and O(n_local_queries) scaling
+     * so small-active steps never scan the global top-leaf table. */
+    if(search_mode != NGB_SEARCH_ONEWAY && n_local_queries >= 4096 &&
+       (long long) n_local_queries * 2LL >= (long long) NTopleaves) {
+        source_reach_map_build_split_prep(split_prep, supply_mask, walker_j_reach_scale);
+    }
 #ifdef _OPENMP
     int nthr = omp_get_max_threads();
 #else
@@ -1396,6 +1403,7 @@ static void gx_walk_export_discover(
     std::vector<std::vector<std::vector<struct gx_export_envelope_t>>> tsend(nthr);
     {
         std::vector<ModeBExportSink> tsink(nthr);
+        std::vector<std::vector<int>> tleaves(nthr);
         for(int th = 0; th < nthr; th++) tsink[th].ensure_size(NTask);
         for(int th = 0; th < nthr; th++) tsend[th].assign(NTask, std::vector<struct gx_export_envelope_t>{});
         const int walk_chunk = gizmo_omp_particle_chunk((long long)n_local_queries);
@@ -1410,9 +1418,15 @@ static void gx_walk_export_discover(
 #endif
             ModeBExportSink &sink = tsink[tid];
             sink.clear_all();
-            mode_b_walk_and_export(local_queries[qi].pos, local_queries[qi].h,
-                                   supply_mask, search_mode, spec->radius_policy,
-                                   /*cand_out=*/NULL, map, sink, walker_j_reach_scale);
+            if(split_prep.valid) {
+                mode_b_walk_and_export_split(local_queries[qi].pos, local_queries[qi].h,
+                                             supply_mask, search_mode, spec->radius_policy,
+                                             map, split_prep, tleaves[tid], sink, walker_j_reach_scale);
+            } else {
+                mode_b_walk_and_export(local_queries[qi].pos, local_queries[qi].h,
+                                       supply_mask, search_mode, spec->radius_policy,
+                                       /*cand_out=*/NULL, map, sink, walker_j_reach_scale);
+            }
             for(int t : sink.sorted_touched_peers()) {
                 if(t == ThisTask) continue;
                 long nn = (long)sink.nodes_per_peer[t].size();

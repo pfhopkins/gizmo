@@ -306,6 +306,53 @@ struct moment_particle_src {
 };
 
 template <class AccT>
+KOKKOS_INLINE_FUNCTION static AccT moment_particle_maxsoft(const moment_particle_src<AccT>& p)
+{
+    AccT ms = (AccT) p.force_softening;
+#ifdef SINGLE_STAR_SINK_DYNAMICS
+    if(p.type == 5) {
+        if((AccT) p.kernel_radius > ms) { ms = (AccT) p.kernel_radius; }
+    }
+#endif
+    return ms;
+}
+
+/* Compute ONLY the 5 opening-criterion scalars (mass, normalized COM s, vmax, maxsoft, and N_SINK)
+ * for a particle bucket, matching moment_accum_add_particle<moment_plain_ops, AccT> + moment_finalize
+ * bit-for-bit. Used by LET leaf-group packing to test whether a bucket opens before building its full
+ * multipole wire. */
+template <class AccT>
+KOKKOS_INLINE_FUNCTION static void moment_opening_scalars_from_particles(
+    const moment_particle_src<AccT> *src, int n, const Vec3<AccT>& center,
+    AccT *mass_out, Vec3<AccT> *s_out, AccT *vmax_out, AccT *maxsoft_out, int *nsink_out)
+{
+    AccT mass = (AccT) 0;
+    Vec3<AccT> s = {};
+    AccT vmax = (AccT) 0;
+    AccT maxsoft = (AccT) 0;
+    int nsink = 0;
+    for(int m = 0; m < n; m++) {
+        const moment_particle_src<AccT>& p = src[m];
+        mass += (AccT) p.mass;
+        s    += moment_weighted_vec3<AccT>(p.mass, p.pos[0], p.pos[1], p.pos[2]);
+        const AccT pv = (AccT) p.motion_bound;
+        if(pv > vmax) { vmax = pv; }
+        const AccT ms = moment_particle_maxsoft<AccT>(p);
+        if(ms > maxsoft) { maxsoft = ms; }
+#if defined(SINK_CALC_DISTANCES) && defined(SINK_NODE_MOTION_TRACKED)
+        if(p.type == SPECIAL_POINT_TYPE_FOR_NODE_DISTANCES) { nsink++; }
+#endif
+    }
+    if(mass > 0) { s = s / mass; }
+    else         { s = center; }
+    *mass_out    = mass;
+    *s_out       = s;
+    *vmax_out    = vmax;
+    *maxsoft_out = maxsoft;
+    if(nsink_out) { *nsink_out = nsink; }
+}
+
+template <class AccT>
 KOKKOS_INLINE_FUNCTION static moment_node_accum<AccT> moment_source_from_particle(const moment_particle_src<AccT>& p)
 {
     moment_node_accum<AccT> a = {};
@@ -318,12 +365,7 @@ KOKKOS_INLINE_FUNCTION static moment_node_accum<AccT> moment_source_from_particl
 
     a.vmax = (AccT) p.motion_bound;
 
-    a.maxsoft = (AccT) p.force_softening;
-#ifdef SINGLE_STAR_SINK_DYNAMICS
-    if(p.type == 5) {
-        if((AccT) p.kernel_radius > a.maxsoft) { a.maxsoft = (AccT) p.kernel_radius; }
-    }
-#endif
+    a.maxsoft = moment_particle_maxsoft<AccT>(p);
 
     if(p.type == 0) {
         a.hmax    = (AccT) moment_gas_hmax_from_kernelradius(p.kernel_radius, p.max_kernel_radius);

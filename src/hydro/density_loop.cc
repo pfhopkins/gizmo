@@ -750,15 +750,10 @@ void density_finalize_post_runner(const std::vector<int>& active_list_concat,
  *   (4) Allocate both Aux vectors to active_list.size().
  *   (5) Build single gas-only subgroup; build args; drive runner.
  *   (6) density_finalize_post_runner reads Aux + writes P/CellP.
- *   (7) gizmo_hydro_density_import_ghosts_fresh_no_drift: build the broad
- *       downstream hydro-oneway ghost pool consumed by cellcorrections_calc,
- *       hydro_gradient_calc, hydro_force. the iterative
- *       runner's exact-query Mode A pool is too narrow / wrong shape to grow
- *       into the downstream one, so we build the broad pool fresh from
- *       converged radii after the runner has cleaned its internal pool.
- *       IMPORT-ONLY (no drift): post-density move_particles at All.Ti_Current
- *       breaks downstream hydro's drift contract (SP4 abort
- *       'no prediction into past allowed').
+ *   (7) Downstream hydro-oneway ghost import is built lazily when the first
+ *       downstream consumer needs it (broad pool built on demand from
+ *       converged radii after the runner cleans its internal pool, without
+ *       re-drifting at All.Ti_Current).
  *   (8) Timing: cpu_charge(CPU_MISC, measure_time()) at entry; PRINT_STATUS
  *       at end mirroring legacy line 800-802.
  * ==================================================================== */
