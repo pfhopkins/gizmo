@@ -19,6 +19,9 @@
 #include "../declarations/gpu_rng.h"
 #include "./analytic_gravity.h"
 #include "../ml/shared_field_patches.h"
+#ifdef ML_SFP_SPARSE_SHADOW
+#include "../ml/sfp_sparse_shadow.h"
+#endif
 #include "gpu_topology_finalize.h"   /* gpu_tree_alloc_bytes: the Hermite ghost table is SharedSpace */
 #include <vector>
 #include <algorithm>
@@ -960,6 +963,9 @@ gravity_walk_attempt:
     } /* end of loop over active particles*/
 #ifdef ML_SHARED_FIELD_PATCHES
     ml_sfp_post_finalize();
+#endif
+#ifdef ML_SFP_SPARSE_SHADOW
+    ml_sfp_sparse_shadow_probe();
 #endif
 
     /* Arena mirror-update is a no-op under UVM-canonical (arena_P

@@ -27,6 +27,9 @@
 #ifdef ML_SHARED_FIELD_PATCHES
 
 #include "shared_field_patches.h"
+#ifdef ML_SFP_SPARSE_POISSON
+#include "sfp_sparse_poisson.h"
+#endif
 
 #if defined(COMPUTE_TIDAL_TENSOR_IN_GRAVTREE)
 
@@ -96,6 +99,9 @@ static std::vector<SfpKeyIdx>  g_keys;
 static std::vector<SfpKeyIdx>  g_leftover;
 static std::vector<PatchEntry> g_patches;
 static std::vector<int>        g_synthesized_indices;
+#ifdef ML_SFP_SPARSE_POISSON
+static std::vector<int>        g_sp_candidates;
+#endif
 static long long g_stat_elig_walks    = 0;
 static long long g_stat_unpatched     = 0;
 static long long g_stat_patches_tot   = 0;
@@ -316,14 +322,27 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
     init_ema();
     g_patches.clear();
     g_synthesized_indices.clear();
+#ifdef ML_SFP_SPARSE_POISSON
+    g_sp_candidates.clear();
+#endif
     g_pending = SfpPendingAttempt{};
 
     /* Skip Step 0 (initial geometric-opening force pass before GravAccel is populated):
      * avoids sorting full-box Step-0 active sets and prevents Step-0 rejections from poisoning L1 EMA. */
-    if(All.NumCurrentTiStep == 0) {return;}
+    if(All.NumCurrentTiStep == 0) {
+#ifdef ML_SFP_SPARSE_POISSON
+        ml_sfp_sparse_select(g_sp_candidates, processed_flag);
+#endif
+        return;
+    }
 
     const int n_act = (int)ActiveParticleList.size();
-    if(n_act < ML_SFP_MIN_POP) {return;}
+    if(n_act < ML_SFP_MIN_POP) {
+#ifdef ML_SFP_SPARSE_POISSON
+        ml_sfp_sparse_select(g_sp_candidates, processed_flag);
+#endif
+        return;
+    }
 
     g_pending.active = true;
     const double t0 = my_second();
@@ -392,6 +411,9 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
                     }
                 } else {
                     g_pending.unpatched += (long long)np;
+#ifdef ML_SFP_SPARSE_POISSON
+                    for(int k = run_start; k < run_end; k++) {g_sp_candidates.push_back(g_keys[k].pidx);}
+#endif
                 }
                 run_start = run_end;
                 continue;
@@ -461,8 +483,14 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
     }
     if(!g_keys.empty()) {
         g_pending.unpatched += (long long)g_keys.size();
+#ifdef ML_SFP_SPARSE_POISSON
+        for(const auto &k : g_keys) {g_sp_candidates.push_back(k.pidx);}
+#endif
     }
     g_pending.t_sel = timediff(t0, my_second());
+#ifdef ML_SFP_SPARSE_POISSON
+    ml_sfp_sparse_select(g_sp_candidates, processed_flag);
+#endif
 }
 
 /* Called right after the primary Ewald_iter == 0 walk finishes, BEFORE All.G / PM / analytic finalization.
@@ -471,7 +499,13 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
 int ml_sfp_fit_and_fill(unsigned char *processed_flag)
 {
     const int n_patches = (int)g_patches.size();
-    if(n_patches == 0) {return 0;}
+    if(n_patches == 0) {
+#ifdef ML_SFP_SPARSE_POISSON
+        return ml_sfp_sparse_fit_and_fill(processed_flag);
+#else
+        return 0;
+#endif
+    }
 
     const double t0 = my_second();
     int n_fallback = 0;
@@ -873,6 +907,9 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
     g_pending.r_jguard = r_jguard;
     g_patches.clear();
     g_pending.t_fit = timediff(t0, my_second());
+#ifdef ML_SFP_SPARSE_POISSON
+    n_fallback += ml_sfp_sparse_fit_and_fill(processed_flag);
+#endif
     return n_fallback;
 }
 
@@ -968,11 +1005,17 @@ void ml_sfp_post_finalize(void)
     if(g_sfp_post_calls == 1 || (g_sfp_post_calls % 250) == 0) {
         ml_sfp_print_summary();
     }
+#ifdef ML_SFP_SPARSE_POISSON
+    ml_sfp_sparse_post_finalize();
+#endif
 }
 
 void ml_sfp_finalize(void)
 {
     ml_sfp_print_summary();
+#ifdef ML_SFP_SPARSE_POISSON
+    ml_sfp_sparse_finalize();
+#endif
 }
 
 #else /* !COMPUTE_TIDAL_TENSOR_IN_GRAVTREE */

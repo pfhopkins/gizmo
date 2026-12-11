@@ -1332,6 +1332,18 @@ GPU_OBJS += ml/shared_field_patches.o
 INCL     += ml/shared_field_patches.h
 endif
 
+# read-only shadow occupancy & accuracy probe for sparse Poisson-aware patches (ML_SFP_SPARSE_SHADOW)
+ifneq (,$(filter ML_SFP_SPARSE_SHADOW,$(CONFIGVARS)))
+GPU_OBJS += ml/sfp_sparse_shadow.o
+INCL     += ml/sfp_sparse_shadow.h
+endif
+
+# opt-in sparse Poisson-aware smooth field patches (ML_SFP_SPARSE_POISSON)
+ifneq (,$(filter ML_SFP_SPARSE_POISSON,$(CONFIGVARS)))
+GPU_OBJS += ml/sfp_sparse_poisson.o
+INCL     += ml/sfp_sparse_poisson.h
+endif
+
 # history-based subhalo finder (SUBFIND_HBT): host driver, Kokkos kernels of the unbinding in a device object
 ifeq (SUBFIND_HBT,$(findstring SUBFIND_HBT,$(CONFIGVARS)))
 INCL     += structure/hbt/hbt_key.h
@@ -1554,6 +1566,10 @@ ml/smooth_orbit.o: ml/smooth_orbit.cc $(INCL) $(CONFIG) compile_time_info.cc
 ml/local_islands.o: ml/local_islands.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 ml/shared_field_patches.o: ml/shared_field_patches.cc $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+ml/sfp_sparse_shadow.o: ml/sfp_sparse_shadow.cc $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+ml/sfp_sparse_poisson.o: ml/sfp_sparse_poisson.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 structure/hbt/hbt_kokkos.o: structure/hbt/hbt_kokkos.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
