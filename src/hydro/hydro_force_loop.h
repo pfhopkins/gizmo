@@ -106,9 +106,10 @@ struct HydroForceNeighborData
     int                   j;
     struct particle_data *P;
     struct gas_cell_data *CellP;
+    struct particle_data *P_write;              /* canonical live P for atomic wakeup writes */
     int                  *TimeBinActive_ptr;    /* evaluating ctx UVM */
     int                  *need_wakeup_ptr;      /* evaluating ctx UVM */
-    unsigned char        *wakeup_dirty_ptr;     /* WakeupDirty sidecar base */
+    WakeupDirtyDeviceView wakeup_dirty;          /* 2-level + queue wakeup dirty sidecar */
 };
 
 /* DeviceContext extension. UVM pointers backing the per-call scratch the
@@ -119,7 +120,7 @@ struct HydroForceDeviceContext : NeighborLoopDeviceContextBase
 {
     int  *TimeBinActive_uvm;   /* UVM int[TIMEBINS]; populate copies from host */
     int  *need_wakeup_uvm;     /* UVM int[1]; populate inits to 0 */
-    unsigned char *wakeup_dirty_base;  /* WakeupDirty sidecar base (global UVM); populate sets from WakeupDirty */
+    WakeupDirtyDeviceView wakeup_dirty;          /* 2-level + queue wakeup dirty sidecar (global UVM) */
 #if defined(GALSF_ISMDUSTCHEM_MODEL) && (defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME)))
     /* UVM double[num_active * NUM_ISMDUSTCHEM_PASSIVE_SCALARS]; host-precomputed
      * per-active passive scalars (legacy density_gpu.cc:169-188). nullptr when
@@ -147,6 +148,7 @@ struct HydroForceSpec
      * AccumData is order-independent. Threaded eval re-orders the SAME atomics
      * Mode A already applies -> EpsilonAtomic (not bitwise). */
     static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::EpsilonAtomic;
+    static constexpr bool modeb_allow_self_overlap = true; /* j-writes (wakeup max, MFV dMass atomic-add) are write-only; self eval may overlap round-0 peer exchange */
 
     /* Symmetric gas-gas topology (matches gizmo_sym_neighbor_list + the
      * legacy hydro_evaluate_gpu CSR consumer). */
@@ -161,6 +163,11 @@ struct HydroForceSpec
     static constexpr SidxCacheKind  sidx_cache_kind            = SidxCacheKind::GasOnly;
     static constexpr bool           uses_ghost_writeback       = true;
     static constexpr bool           uses_ghost_write_detector  = true;
+#if !defined(HYDRO_MESHLESS_FINITE_VOLUME)
+    /* Under MFM, CellP[j] is strictly read-only and P[j] is only written for
+     * wakeup via P_write; MFV atomic-adds CellP[j].dMass and keeps live storage. */
+    static constexpr bool           mode_a_hbm_ro_mirror       = true;
+#endif
 
     /* Broad active predicate matching the legacy GPU walker's row source
      * `gizmo_sym_active_indices` (Type==0 && Mass>0). */
@@ -501,9 +508,10 @@ struct HydroForceSpec
         nb.j                  = j;
         nb.P                  = ctx.P;
         nb.CellP              = ctx.CellP;
+        nb.P_write            = (ctx.P_write != nullptr) ? ctx.P_write : ctx.P;
         nb.TimeBinActive_ptr  = ctx.TimeBinActive_uvm;
         nb.need_wakeup_ptr    = ctx.need_wakeup_uvm;
-        nb.wakeup_dirty_ptr   = ctx.wakeup_dirty_base;
+        nb.wakeup_dirty       = ctx.wakeup_dirty;
         return nb;
     }
 
@@ -549,8 +557,8 @@ struct HydroForceSpec
             neighbor.P, neighbor.CellP,
             neighbor.TimeBinActive_ptr,
             neighbor.need_wakeup_ptr,
-            neighbor.wakeup_dirty_ptr, HYDRO_PAIR_HYDRO_PASS, nullptr,
-            active.precomp);
+            neighbor.wakeup_dirty, HYDRO_PAIR_HYDRO_PASS, nullptr,
+            active.precomp, nullptr, neighbor.P_write);
     }
 
     /* Host writebacks (post-dispatch). Body in hydro_force_loop.cc.

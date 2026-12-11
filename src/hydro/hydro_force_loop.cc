@@ -115,7 +115,7 @@ void HydroForceSpec::populate_device_context(const neighbor_loop_args& args,
 #if defined(GALSF_ISMDUSTCHEM_MODEL) && (defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME)))
     ctx.ismdc_uvm = nullptr;
 #endif
-    ctx.wakeup_dirty_base = WakeupDirty;   /* global UVM sidecar base; kernel marks WakeupDirty[j] on wakeup */
+    ctx.wakeup_dirty = wakeup_sidecar_device_view();   /* global UVM sidecar; kernel marks on wakeup */
     if(ctx.host_only) {
         ctx.TimeBinActive_uvm = new (std::nothrow) int[TIMEBINS];
         ctx.need_wakeup_uvm = new (std::nothrow) int[1];

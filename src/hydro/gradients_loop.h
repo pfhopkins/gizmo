@@ -192,6 +192,7 @@ struct GradientsSpec
     static constexpr SidxCacheKind  sidx_cache_kind            = SidxCacheKind::GasOnly;
     static constexpr bool           uses_ghost_writeback       = false;
     static constexpr bool           uses_ghost_write_detector  = false;
+    static constexpr bool           mode_a_hbm_ro_mirror       = true;
 
 #ifndef MHD_CONSTRAINED_GRADIENT
     /* run_mode_a may chunk this Spec's per-active staging. Audited safe: the
@@ -879,6 +880,7 @@ struct GradientsIterSpec
     static constexpr SidxCacheKind  sidx_cache_kind            = SidxCacheKind::GasOnly;
     static constexpr bool           uses_ghost_writeback       = false;
     static constexpr bool           uses_ghost_write_detector  = false;
+    static constexpr bool           mode_a_hbm_ro_mirror       = true;
 
     using CallScalars   = NlrCommonScalars;
     using ActiveData    = GradientsActiveData;

@@ -671,15 +671,9 @@ void hydro_substep_dev_cache_release(void)
     g_substep_dev_csr_active = 0;
 }
 
-extern "C" void gizmo_gpu_device_cache_drain(void);
-
 void hydro_substep_dev_pool_trim(void)
 {
-    if(hydro_substep_dev_pool_trim_if_idle()) {
-        /* Immediately return any <= 32 MiB trimmed blocks from the generic device cache
-         * back to the runtime so subsequent tree/shared allocations see the reclaimed HBM. */
-        gizmo_gpu_device_cache_drain();
-    }
+    (void) hydro_substep_dev_pool_trim_if_idle();
 }
 
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
@@ -837,6 +831,42 @@ int hydro_substep_dev_cache_is_cells_active(void)
 #else
     return 0;
 #endif
+}
+
+#ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
+static inline bool hydro_substep_first_geom_pool_ready(int n_slots)
+{
+    return (g_substep_dev_geom_cells != nullptr && g_substep_dev_geom_cap >= n_slots);
+}
+static inline bool hydro_substep_first_amortizes_alloc_rule(int n_rows_all, int n_slots)
+{
+    return (n_slots > 0 && n_rows_all >= 2048 && (long long)n_rows_all * 4LL >= (long long)n_slots);
+}
+#endif
+
+/* Conservative pre-acquire hint sharing hydro_substep_dev_cache_acquire()'s pool and
+ * allocation predicates: returns 1 when this rank will not take first-compact HBM
+ * (host backend, host-OpenMP small-step dispatch, or non-cell-level sparse step without
+ * resident pools and without enough later-substep work to amortize fresh allocation). */
+int hydro_substep_dev_cache_needs_full_ghosts_early(int n_rows_all, int64_t n_pairs_all, int n_slots, int n_sub_known)
+{
+    if(gizmo_gpu_default_space_is_host() != 0) {return 1;}
+    if(n_rows_all <= 0) {return 0;}
+    if(hydro_substep_use_host_omp(n_rows_all, n_pairs_all)) {return 1;}
+#if defined(TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM) && !defined(TRANSPORT_SUBCYCLE_CELL_LEVELS)
+    if(n_slots > 0) {
+        const bool cells_ready = (g_substep_dev_cells != nullptr && g_substep_dev_cells_cap >= n_slots);
+        const bool pool_ready  = (cells_ready && hydro_substep_first_geom_pool_ready(n_slots));
+        const bool amortizes_alloc = hydro_substep_first_amortizes_alloc_rule(n_rows_all, n_slots);
+        const long long later_rows = (n_sub_known > 1) ? (long long)n_rows_all * (long long)(n_sub_known - 1) : 0LL;
+        const bool later_may_amortize = (n_rows_all >= 2048 && later_rows > 0
+                                         && (cells_ready || later_rows * 2LL >= (long long)n_slots));
+        if(!pool_ready && !amortizes_alloc && !later_may_amortize) {return 1;}
+    }
+#else
+    (void)n_slots; (void)n_sub_known;
+#endif
+    return 0;
 }
 
 void hydro_substep_dev_cache_get_kick_views(int *n_csr_rows_out, int **dev_active_out,
@@ -1025,10 +1055,9 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
      * an O(N_gas) full pack. When want_later_compact is true, later sub-steps already
      * amortize dense packing so sub-step 0 packs both compact + geom once up front and
      * enables HBM kicks. */
-    const bool geom_pool_ready = (g_substep_dev_geom_cells != nullptr && g_substep_dev_geom_cap >= n_slots);
+    const bool geom_pool_ready = hydro_substep_first_geom_pool_ready(n_slots);
     const bool pool_ready_for_first = (cells_pool_ready && geom_pool_ready);
-    const bool first_amortizes_alloc = (n_slots > 0 && n_rows_all >= 2048
-                                        && (long long)n_rows_all * 4LL >= (long long)n_slots);
+    const bool first_amortizes_alloc = hydro_substep_first_amortizes_alloc_rule(n_rows_all, n_slots);
     const bool first_amortizes_pack  = (n_slots > 0 && n_rows_all >= 2048
                                         && (long long)n_rows_all * 4LL >= (long long)n_gas_slots);
     const bool can_alloc_geom = geom_pool_ready || first_amortizes_alloc || want_later_compact;
@@ -2969,7 +2998,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
             auto eval_wakeup_row = KOKKOS_LAMBDA(int aa,
                                                  const int64_t *offsets, const int *neighbors, const int *active,
                                                  struct particle_data *kp, struct gas_cell_data *kc,
-                                                 int *kTimeBinActive, int *kNeedWakeup, unsigned char *kWakeupDirty,
+                                                 int *kTimeBinActive, int *kNeedWakeup, const WakeupDirtyDeviceView &kWakeupDirty,
                                                  const struct transport_level_rows &klevels) {
                 const int ii = active[aa];
                 if(!(kp[ii].Mass > 0) || !(kc[ii].Density > 0)) {return;}
@@ -3076,7 +3105,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                         if(!wk_chunk[k]) {continue;}
                         int local_nw = 0;
                         eval_wakeup_row(base + k, csr_offsets_host, csr_neighbors_host, active_indices_host,
-                                        P_host, CellP_host, TimeBinActive, &local_nw, WakeupDirty, klevels);
+                                        P_host, CellP_host, TimeBinActive, &local_nw, wakeup_sidecar_device_view(), klevels);
                         if(local_nw) {need_wakeup_host |= 1;}
                     }
                     base += cnt;
@@ -3094,7 +3123,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 for(int w = 0; w < n_wake; w++) {
                     int local_nw = 0;
                     eval_wakeup_row(wk_ptr[w], csr_offsets_host, csr_neighbors_host, active_indices_host,
-                                    P_host, CellP_host, TimeBinActive, &local_nw, WakeupDirty, klevels);
+                                    P_host, CellP_host, TimeBinActive, &local_nw, wakeup_sidecar_device_view(), klevels);
                     if(local_nw) {need_wakeup_host |= 1;}
                 }
                 if(need_wakeup_host) {NeedToWakeupParticles_local = 1;}
@@ -3133,7 +3162,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 const int     *neighbors = g_substep_dev_neighbors;
                 const int     *active    = g_substep_dev_active;
                 const int     *wk_rows   = d_wk_rows;
-                unsigned char *kWakeupDirty = WakeupDirty;
+                const WakeupDirtyDeviceView kWakeupDirty = wakeup_sidecar_device_view();
                 const struct transport_level_rows klevels = levels;
                 int wk_launch_ok = 1;
                 try {
@@ -3514,7 +3543,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
         struct transport_substep_pair_geom *kgeom = substep_geom;
         const int64_t kgeom_pairs = substep_geom_pairs;
         const struct transport_level_rows klevels = levels;
-        unsigned char *kWakeupDirty = WakeupDirty;   /* global UVM sidecar base; kernel marks WakeupDirty[j] on wakeup */
+        const WakeupDirtyDeviceView kWakeupDirty = wakeup_sidecar_device_view();   /* global UVM sidecar; kernel marks on wakeup */
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
         double *ismdc = d_ismdc;
         const int ismdc_n = n_ismdc;

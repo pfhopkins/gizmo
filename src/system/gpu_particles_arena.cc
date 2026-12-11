@@ -938,6 +938,22 @@ extern "C" int gizmo_particle_storage_device_reads_in_place(void)
     return (p_on_device && cellp_on_device) ? 1 : 0;
 }
 
+extern "C" int gizmo_particle_storage_is_host_resident(void)
+{
+    if(gizmo_gpu_default_space_is_host()) {return 0;}
+#if defined(KOKKOS_ENABLE_CUDA) && defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
+    /* High-bandwidth coherent host-to-GPU interconnect (e.g. NVLink-C2C ~400 GB/s):
+     * streaming the full 3 KB P+CellP gas slice into HBM amortizes in ~10 ms vs 2.2-3.9x
+     * pair-kernel speedup. On discrete GPUs over ~20 GB/s/GCD Infinity Fabric/PCIe,
+     * copying full P+CellP 3x/corridor (~4.5 s) breaks even with the pair-kernel win
+     * (-4.09 s, Frontier 8N job 6155889), so full-struct mirroring stays gated to
+     * coherent system-memory storage. */
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 /* Non-throwing allocation for the GPU transients, one entry point per memory space. Kokkos throws
    when it cannot serve a request, and an exception leaving a dispatcher takes the rank down where it
    stands, before the phase boundary that drains a controlled stop -- so one rank dies and the others
@@ -956,6 +972,9 @@ extern "C" void *gizmo_gpu_alloc_shared(size_t nbytes, const char *label)
     catch(const std::exception &) {
         int trimmed = particle_staging_pool_trim_if_idle();
         trimmed |= hydro_substep_dev_pool_trim_if_idle();
+        trimmed |= nlr_mode_a_hbm_mirror_trim_if_idle();
+        trimmed |= transport_substep_kick_pool_trim_if_idle();
+        trimmed |= transport_substep_geom_pool_trim_if_idle();
         trimmed |= device_cache_drain_any();
         if(trimmed)
         {
@@ -1010,6 +1029,11 @@ extern "C" void gizmo_gpu_place_shared(void *p, size_t nbytes, int placement, co
     }
 }
 
+extern "C" void gizmo_gpu_place_shared_device(void *p, size_t nbytes, const char *what)
+{
+    gizmo_gpu_place_shared(p, nbytes, PARTICLE_STORAGE_PLACEMENT_DEVICE, what);
+}
+
 /* Device blocks of a call's lifetime are reused instead of returned.  Each allocation and release costs host time on a GPU --
  * the runtime call, and for Kokkos a copy of the block's header to the device and a wait for it -- tens of times per step on
  * the steps whose device work is small (measured on Grace-Blackwell: ~9.5 ms of a 300 ms step).  A released block of up to
@@ -1050,6 +1074,9 @@ static void *device_alloc_plain(size_t nbytes, const char *label)
     catch(const std::exception &) {
         int trimmed = particle_staging_pool_trim_if_idle();
         trimmed |= hydro_substep_dev_pool_trim_if_idle();
+        trimmed |= nlr_mode_a_hbm_mirror_trim_if_idle();
+        trimmed |= transport_substep_kick_pool_trim_if_idle();
+        trimmed |= transport_substep_geom_pool_trim_if_idle();
         trimmed |= device_cache_drain_any();
         if(trimmed)
         {
@@ -1127,7 +1154,14 @@ extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
         }
         /* a class-size block under one label, so kept bytes are never booked to whichever caller first used the size */
         void *p = device_alloc_plain(device_cache_class_bytes(c), "gpu_device_cache");
-        if(!p) {gizmo_gpu_device_cache_drain(); p = device_alloc_plain(device_cache_class_bytes(c), "gpu_device_cache");}
+        if(!p) {
+            (void) hydro_substep_dev_pool_trim_if_idle();
+            (void) nlr_mode_a_hbm_mirror_trim_if_idle();
+            (void) transport_substep_kick_pool_trim_if_idle();
+            (void) transport_substep_geom_pool_trim_if_idle();
+            gizmo_gpu_device_cache_drain();
+            p = device_alloc_plain(device_cache_class_bytes(c), "gpu_device_cache");
+        }
         if(p) {
             std::lock_guard<std::mutex> guard(g_device_cache_mutex);
             try {g_device_cache_issued[p] = c;}
@@ -1140,7 +1174,14 @@ extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
         return p;
     }
     void *p = device_alloc_plain(nbytes, label);
-    if(!p && nbytes > 0) {gizmo_gpu_device_cache_drain(); p = device_alloc_plain(nbytes, label);}
+    if(!p && nbytes > 0) {
+        (void) hydro_substep_dev_pool_trim_if_idle();
+        (void) nlr_mode_a_hbm_mirror_trim_if_idle();
+        (void) transport_substep_kick_pool_trim_if_idle();
+        (void) transport_substep_geom_pool_trim_if_idle();
+        gizmo_gpu_device_cache_drain();
+        p = device_alloc_plain(nbytes, label);
+    }
     /* this address may once have held a class-size block released without this function: it is not one now */
     if(p) {std::lock_guard<std::mutex> guard(g_device_cache_mutex); g_device_cache_issued.erase(p);}
     return p;
