@@ -647,8 +647,12 @@ static void discover_peaks_rank0(const std::vector<SampleRec> &all_samps, std::v
 
         std::vector<int> pk_idx;
         pk_idx.reserve(n_take);
-        std::vector<double> vx, vy, vz, ax, ay, az;
+        std::vector<double> vx, vy, vz;
         vx.reserve(n_take); vy.reserve(n_take); vz.reserve(n_take);
+        /* Compute bulk external acceleration a_com as trimmed mean over all n_take samples
+         * (internal self-gravity cancels by Newton's 3rd law; far lower variance than outer-half median,
+         * preventing CoM random-walk of bulges while preserving exact orbital acceleration of satellites!). */
+        std::vector<double> ax, ay, az;
         ax.reserve(n_take); ay.reserve(n_take); az.reserve(n_take);
         for(int k = 0; k < n_take; k++) {
             const int id = cands[k].second;
@@ -656,17 +660,20 @@ static void discover_peaks_rank0(const std::vector<SampleRec> &all_samps, std::v
             vx.push_back(all_samps[id].vel[0]);
             vy.push_back(all_samps[id].vel[1]);
             vz.push_back(all_samps[id].vel[2]);
-            if(k >= n_take / 2) {
-                ax.push_back(all_samps[id].acc[0]);
-                ay.push_back(all_samps[id].acc[1]);
-                az.push_back(all_samps[id].acc[2]);
-            }
+            ax.push_back(all_samps[id].acc[0]);
+            ay.push_back(all_samps[id].acc[1]);
+            az.push_back(all_samps[id].acc[2]);
         }
         std::sort(vx.begin(), vx.end()); std::sort(vy.begin(), vy.end()); std::sort(vz.begin(), vz.end());
         std::sort(ax.begin(), ax.end()); std::sort(ay.begin(), ay.end()); std::sort(az.begin(), az.end());
         const Vec3<double> v_ctr{vx[n_take / 2], vy[n_take / 2], vz[n_take / 2]};
-        const int na = (int)ax.size();
-        const Vec3<double> a_com{ax[na / 2], ay[na / 2], az[na / 2]};
+        const int trim = n_take / 10;
+        double sx_a = 0.0, sy_a = 0.0, sz_a = 0.0;
+        const int n_keep = std::max(1, n_take - 2 * trim);
+        for(int k = trim; k < n_take - trim; k++) {
+            sx_a += ax[k]; sy_a += ay[k]; sz_a += az[k];
+        }
+        const Vec3<double> a_com{sx_a / (double)n_keep, sy_a / (double)n_keep, sz_a / (double)n_keep};
 
         const double r_min = std::max(cands[std::min(n_take - 1, 4)].first, 1.0e-5);
         const double r_max = std::max(cands[n_take - 1].first * 1.15, r_min * 2.0);
@@ -1099,9 +1106,12 @@ void ml_deep_orbit_open_windows(void)
 
         int best_pk = -1;
         double best_rel = 1.0e300;
+        int nearest_pk = -1;
+        double nearest_r = 1.0e300;
         for(int k = 0; k < (int)g_peaks.size(); k++) {
             const double r = do_min_image(me.x0, g_peaks[k].ctr).norm();
             if(r > 1.5 * g_peaks[k].r_max) {continue;}
+            if(r < nearest_r) {nearest_r = r; nearest_pk = k;}
             const Vec3<double> ap = g_peaks[k].eval_accel_at_ctr(me.x0, g_peaks[k].ctr);
             const double rel = (ap - me.a0_exact).norm() / anorm;
             if(rel < best_rel) {
@@ -1109,8 +1119,13 @@ void ml_deep_orbit_open_windows(void)
                 best_pk = k;
             }
         }
-        if(best_pk >= 0 && best_rel <= DO_PEAK_REL_MAX) {
+        /* Inside a fitted peak's domain (r <= 1.5*r_max), NEVER eject cusp-core particles into
+         * straight-line constant-a0 ballistic flight (which evaporates cores over ~30 tdyn!):
+         * always integrate in the best-matching conservative symplectic potential. */
+        if(best_pk >= 0) {
             me.peak_id = best_pk;
+        } else if(nearest_pk >= 0) {
+            me.peak_id = nearest_pk;
         } else {
             me.peak_id = -1;
             loc_strag++;

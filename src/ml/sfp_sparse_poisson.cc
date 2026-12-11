@@ -62,7 +62,7 @@ constexpr double SPP_MAX_PHI_REL   = 0.05;  /* holdout Potential consistency tol
 constexpr double SPP_OCT_CLUMP_FAC = 10.0;  /* all-source octree sub-node overdensity veto */
 constexpr double SPP_THROTTLE_EMA  = 0.45;  /* promote low-acceptance sparse levels upward on rank */
 #if defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE
-constexpr int    SPP_MIN_RANK_CAND = 2048;  /* skip latency-bound tiny GPU steps where fallback doubles launch cost */
+constexpr int    SPP_MIN_RANK_CAND = 16384; /* skip tiny/medium GPU steps where host octree sel exceeds GPU walk savings */
 #else
 constexpr int    SPP_MIN_RANK_CAND = SPP_MIN_POP;
 #endif
