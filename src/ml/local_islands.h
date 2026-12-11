@@ -64,6 +64,8 @@ void ml_local_islands_apply_frame_shift(const double delta[3]);
 void ml_local_islands_rescale_timeline(void);
 int  ml_local_islands_get_timebin(unsigned int island_id, unsigned int gen);
 int  ml_local_islands_is_member_active(int i);
+int  ml_local_islands_consume_tree_repair_flag(void);
+void ml_local_islands_on_tree_step(int rebuilt_tree);
 #endif
 
 #endif /* GIZMO_ML_LOCAL_ISLANDS_H */

@@ -451,6 +451,12 @@ void run(void)
          * decomposition across several tree builds; the startup notice in begrun() says so. */
         if(TreeReconstructFlag || domain_cadence_reached) {DomainReconstructFlag = 1;}
 #endif
+#ifdef ML_LOCAL_ISLANDS
+        /* Same-domain-frame tree-only repair for closing islands that fell back from chord drift:
+         * rebuilds the tree on the existing domain frame without forcing a randomized domain decomp. */
+        if(ml_local_islands_consume_tree_repair_flag()) {TreeReconstructFlag = 1;}
+        ml_local_islands_on_tree_step((domain_cadence_reached || DomainReconstructFlag || TreeReconstructFlag) ? 1 : 0);
+#endif
         /* A decomposition always brings a new tree with it, but a new tree does not need a
          * decomposition: redistributing particles between tasks is a cost and balance question,
          * while how long a tree may be reused is an accuracy one.  The tree the rebuild below

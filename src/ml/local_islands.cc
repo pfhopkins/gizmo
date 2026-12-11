@@ -62,11 +62,75 @@ struct LocalIslandsState
     long long stat_refused_virial;
     long long stat_refused_resid;
     long long stat_refused_tide;
+    long long stat_chord_closes;
+    long long stat_tree_repairs;
     IslandWindowAdvisor advisor;
 };
 
 LocalIslandsState g_isl = {};
 int g_isl_initialized = 0;
+int g_isl_tree_repair_needed = 0;
+std::vector<int> g_isl_open_dp_idx;
+std::vector<int> g_isl_close_dp_idx;
+std::vector<int> g_isl_carried_dp_idx;
+
+/* Invalidatable rank-local index cache for island members and Type-5 sinks,
+ * keyed on GIZMO's centralized particle-layout stamp (ghost_exchange_topology_stamp)
+ * plus NumPart, N_gas, and island generation so reopen/close/kick2 never scan NumPart. */
+struct LocalIndexCache
+{
+    long long id_epoch;
+    long long el_epoch;
+    int numpart;
+    int ngas;
+    unsigned int isl_gen;
+    int n_islands;
+    int valid;
+    std::vector<int> members[ML_MAX_ISLANDS];
+    std::vector<int> sinks;
+};
+LocalIndexCache g_idx_cache = {};
+
+static void invalidate_local_index_cache(void)
+{
+    g_idx_cache.valid = 0;
+}
+
+static void ensure_local_index_cache(void)
+{
+    long long id_ep = 0, el_ep = 0;
+    ghost_exchange_topology_stamp(&id_ep, &el_ep);
+    if(g_idx_cache.valid
+       && g_idx_cache.id_epoch == id_ep
+       && g_idx_cache.el_epoch == el_ep
+       && g_idx_cache.numpart == NumPart
+       && g_idx_cache.ngas == N_gas
+       && g_idx_cache.isl_gen == g_isl.next_gen
+       && g_idx_cache.n_islands == g_isl.n_islands) {
+        return;
+    }
+    for(int k = 0; k < ML_MAX_ISLANDS; k++) {g_idx_cache.members[k].clear();}
+    g_idx_cache.sinks.clear();
+    const int n_isl = g_isl.n_islands;
+    for(int i = 0; i < NumPart; i++) {
+        if(P[i].Mass <= 0.0) {continue;}
+        if(P[i].Type == 5) {
+            g_idx_cache.sinks.push_back(i);
+            continue;
+        }
+        const unsigned int iid = P[i].ML_IslandID;
+        if(iid > 0u && (int)iid <= n_isl && P[i].ML_IslandGen == g_isl.islands[iid - 1].gen) {
+            g_idx_cache.members[iid - 1].push_back(i);
+        }
+    }
+    g_idx_cache.id_epoch  = id_ep;
+    g_idx_cache.el_epoch  = el_ep;
+    g_idx_cache.numpart   = NumPart;
+    g_idx_cache.ngas      = N_gas;
+    g_idx_cache.isl_gen   = g_isl.next_gen;
+    g_idx_cache.n_islands = n_isl;
+    g_idx_cache.valid     = 1;
+}
 
 /* Compact POD record for MPI gather/scatter of island members. */
 struct IslandMemberRec
@@ -85,9 +149,18 @@ static inline bool is_island_eligible_type(int i)
     if(P[i].Mass <= 0.0) {return false;}
     const int t = P[i].Type;
     if(t <= 0 || t == 5 || t >= 6) {return false;}
+#ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
+    if(is_particle_a_special_zoom_target(i)) {return false;}
+#endif
+#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
+    if(fabs(P[i].TimestepDilationFactor - 1.0) > 1.0e-6 || fabs(return_timestep_dilation_factor(i, P) - 1.0) > 1.0e-6) {return false;}
+#endif
+#ifdef GRAIN_FLUID
+    if(IS_DUST_GRAIN(t)) {return false;}
+#endif
 #ifdef GALSF_FB_FIRE_STELLAREVOLUTION
     /* Never overrule young-star feedback/SN clocks (< 50 Myr). */
-    if(t == 4 && evaluate_stellar_age_Gyr(P[i].StellarAge) < 0.05) {return false;}
+    if(is_galsf_stellar_candidate_type(t, All.ComovingIntegrationOn) && evaluate_stellar_age_Gyr(i) < 0.05) {return false;}
 #endif
 #ifdef ML_LOCAL_ISLANDS_TYPEMASK
     return ((((unsigned int)(ML_LOCAL_ISLANDS_TYPEMASK)) & (1u << t)) != 0u);
@@ -107,6 +180,7 @@ static inline Vec3<double> isl_min_image(const Vec3<double> &a, const Vec3<doubl
     return Vec3<double>{dx, dy, dz};
 }
 
+#ifdef BOX_PERIODIC
 static inline double isl_box_wrap_1d(double x, double L)
 {
     if(L <= 0.0) {return x;}
@@ -114,6 +188,7 @@ static inline double isl_box_wrap_1d(double x, double L)
     while(x >= L)  {x -= L;}
     return x;
 }
+#endif
 
 static inline double isl_table_factor(const double *table, long long ti0, long long ti1)
 {
@@ -214,11 +289,13 @@ static void compute_pack_internal_accel(std::vector<IslandMemberRec> &pack,
                             const double h3_inv = h_inv * h_inv * h_inv;
                             fac = m_d[j] * kernel_gravity(r * h_inv, h_inv, h3_inv, 1);
                         }
+#ifdef PMGRID
                         if(pm_asmth > 0.0) {
                             const double u_pm = 0.5 * r / pm_asmth;
                             if(u_pm > 4.5) {fac = 0.0;}
                             else {fac *= (erfc(u_pm) + 1.1283791670955126 * u_pm * exp(-u_pm * u_pm));}
                         }
+#endif
                         ax += dx * fac;
                         ay += dy * fac;
                         az += dz * fac;
@@ -512,17 +589,34 @@ static double fit_island_smooth_potential(LocalIslandDesc &d, const std::vector<
     const Vec3<double> cv{d.com_vel[0], d.com_vel[1], d.com_vel[2]};
     const Vec3<double> ca{d.com_acc[0], d.com_acc[1], d.com_acc[2]};
 
-    /* Refresh representative radius r50 via mass-weighted geometric mean radius so knots & tdyn never go stale. */
-    double loc_lr = 0.0, glob_lr = 0.0;
+    /* Refresh true mass-weighted median radius r50 via a 64-bin log-radial mass histogram
+     * (1 MPI_Allreduce, O(N_loc)) so knots, tdyn, and reporting always use actual r50. */
+    constexpr int N_R_BINS = 64;
     const double r_floor = std::max(1.0e-6, 0.25 * d.h_soft);
+    const double r_ref_lo = std::max(r_floor, 0.02 * std::max(d.r50, 1.0e-5));
+    const double r_ref_hi = std::max(r_ref_lo * 100.0, 50.0 * std::max(d.r50, 1.0e-5));
+    const double lr_lo = log(r_ref_lo);
+    const double inv_dlr = (double)N_R_BINS / log(r_ref_hi / r_ref_lo);
+    double loc_rh[N_R_BINS] = {0.0}, glob_rh[N_R_BINS] = {0.0};
     for(int i : loc_idx) {
-        const double r = isl_min_image(P[i].Pos, cp).norm();
-        loc_lr += P[i].Mass * log(std::max(r, r_floor));
+        const double r = std::max(isl_min_image(P[i].Pos, cp).norm(), r_floor);
+        int b = (int)floor((log(r) - lr_lo) * inv_dlr);
+        if(b < 0) {b = 0;}
+        if(b >= N_R_BINS) {b = N_R_BINS - 1;}
+        loc_rh[b] += P[i].Mass;
     }
-    MPI_Allreduce(&loc_lr, &glob_lr, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    const double r_geom = exp(glob_lr / d.mass);
-    if(std::isfinite(r_geom) && r_geom > 1.0e-6) {
-        d.r50 = std::max(1.0e-5, r_geom);
+    MPI_Allreduce(loc_rh, glob_rh, N_R_BINS, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    double mc_r = 0.0, r_med = d.r50;
+    for(int b = 0; b < N_R_BINS; b++) {
+        if(mc_r + glob_rh[b] >= 0.5 * d.mass) {
+            const double frac = (glob_rh[b] > 0.0) ? ((0.5 * d.mass - mc_r) / glob_rh[b]) : 0.5;
+            r_med = exp(lr_lo + ((double)b + std::max(0.0, std::min(1.0, frac))) / inv_dlr);
+            break;
+        }
+        mc_r += glob_rh[b];
+    }
+    if(std::isfinite(r_med) && r_med > 1.0e-6) {
+        d.r50 = std::max(1.0e-5, r_med);
         for(int b = 0; b < 5; b++) {d.phi_s[b] = std::max(1.0e-6, kKnotMult[b] * d.r50);}
     }
 
@@ -740,99 +834,218 @@ static void solve_island_tier2_phase(std::vector<IslandMemberRec> &pack, const L
     }
 }
 
-/* Distributed O(N_loc) Tier-2 smooth-potential KDK integrator (ZERO gather/scatter!):
- * advances local island members directly from ML_AnchorPos/Vel over [ti_open, ti_target],
- * subtracting global mass-weighted mean model acceleration at every subkick (exact vm == 0). */
-static void solve_island_smooth_kdk_local(const LocalIslandDesc &d, const std::vector<int> &loc_idx,
-                                          long long ti_target, bool commit_state,
-                                          std::vector<int> *dirty_out)
+enum SmoothKdkMode
 {
-    if(ti_target <= d.ti_open) {return;}
-    const Vec3<double> c_open{d.com_pos[0], d.com_pos[1], d.com_pos[2]};
-    const Vec3<double> v_com{d.com_vel[0], d.com_vel[1], d.com_vel[2]};
-    const double dD_tot = isl_table_factor(DriftTable, d.ti_open, ti_target);
-    const Vec3<double> c_close = c_open + v_com * dD_tot;
+    SMOOTH_KDK_SNAPSHOT = 0,     /* write (pf, vf) temporarily for snapshot; no dp/Ti_current touch */
+    SMOOTH_KDK_OPEN_CHORD = 1,   /* at ti_open: pre-solve to d.ti_close and set chord drift velocity */
+    SMOOTH_KDK_CLOSE_COMMIT = 2  /* at ti_close: check chord residual, snap Pos, restore vf & dp */
+};
 
-    const double dt_phys = (All.ComovingIntegrationOn && All.Time > 0.0)
-        ? fabs(dD_tot) * (All.Time * All.Time) : fabs(dD_tot);
-    const double dt_sub_lim = std::min(0.06 * d.tdyn, smooth_model_dt_stab(d));
-    int nsub = (int)ceil(dt_phys / std::max(dt_sub_lim, 1.0e-8));
-    if(nsub < 8)  {nsub = 8;}
-    if(nsub > 64) {nsub = 64;}
+/* Batched distributed O(N_loc) Tier-2 smooth-potential KDK integrator (ZERO gather/scatter,
+ * 1 MPI_Allreduce per substep across ALL simultaneously opening/closing islands):
+ * advances local island members directly from ML_AnchorPos/Vel over [ti_open, t_end],
+ * subtracting global mass-weighted mean model acceleration at every subkick (exact vm == 0). */
+static double solve_islands_smooth_kdk_batched(const std::vector<int> &isl_indices,
+                                               const std::vector<std::vector<int>> &due_loc,
+                                               long long ti_target, SmoothKdkMode mode,
+                                               std::vector<int> *dirty_out)
+{
+    const int K = (int)isl_indices.size();
+    if(K <= 0) {return 0.0;}
 
-    const long long dti_tot = ti_target - d.ti_open;
-    const long long q_sub = dti_tot / nsub;
-    const long long r_sub = dti_tot % nsub;
+    struct BatchIsl {
+        const LocalIslandDesc *d;
+        const std::vector<int> *loc;
+        Vec3<double> c_open, v_com, c_close;
+        int nsub;
+        long long t_end, dti_tot, q_sub, r_sub;
+        double dD_tot;
+        double inv_M;
+        std::vector<Vec3<double>> rx, rv, ra;
+    };
+    std::vector<BatchIsl> B(K);
+    std::vector<double> loc_M(K, 0.0), glob_M(K, 0.0);
+    int max_nsub = 0;
 
-    const size_t nloc = loc_idx.size();
-    std::vector<Vec3<double>> rx(nloc), rv(nloc), ra(nloc);
-    double loc_M = 0.0, glob_M = 0.0;
-    for(size_t m = 0; m < nloc; m++) {
-        const int i = loc_idx[m];
-        rx[m] = isl_min_image(P[i].ML_AnchorPos, c_open);
-        rv[m] = P[i].ML_AnchorVel - v_com;
-        loc_M += P[i].Mass;
-    }
-    MPI_Allreduce(&loc_M, &glob_M, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    const double inv_M = (glob_M > 0.0) ? (1.0 / glob_M) : 0.0;
-
-    auto eval_zero_mean_accel = [&]() {
-        double loc_a[3] = {0.0, 0.0, 0.0}, glob_a[3] = {0.0, 0.0, 0.0};
-        for(size_t m = 0; m < nloc; m++) {
-            ra[m] = eval_smooth_accel(d, rx[m]);
-            const double pm = P[loc_idx[m]].Mass;
-            loc_a[0] += pm * ra[m][0]; loc_a[1] += pm * ra[m][1]; loc_a[2] += pm * ra[m][2];
+    for(int bi = 0; bi < K; bi++) {
+        const int k = isl_indices[bi];
+        const LocalIslandDesc &d = g_isl.islands[k];
+        B[bi].d = &d;
+        B[bi].loc = &due_loc[k];
+        B[bi].c_open = Vec3<double>{d.com_pos[0], d.com_pos[1], d.com_pos[2]};
+        B[bi].v_com  = Vec3<double>{d.com_vel[0], d.com_vel[1], d.com_vel[2]};
+        const long long t_end = (mode == SMOOTH_KDK_OPEN_CHORD) ? d.ti_close : ti_target;
+        B[bi].t_end = t_end;
+        if(t_end <= d.ti_open) {
+            B[bi].nsub = 0;
+            B[bi].dD_tot = 0.0;
+            B[bi].c_close = B[bi].c_open;
+            continue;
         }
-        MPI_Allreduce(loc_a, glob_a, 3, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-        const Vec3<double> am{glob_a[0] * inv_M, glob_a[1] * inv_M, glob_a[2] * inv_M};
-        for(size_t m = 0; m < nloc; m++) {ra[m] -= am;}
+        /* Use GIZMO's exact get_drift_factor_undilated() so chord drift matches drift_particle_impl() to roundoff. */
+        const double dD_tot = get_drift_factor_undilated((integertime)d.ti_open, (integertime)t_end);
+        B[bi].dD_tot = dD_tot;
+        B[bi].c_close = B[bi].c_open + B[bi].v_com * dD_tot;
+        /* Evaluate scale factor at d.ti_open so OPEN_CHORD and CLOSE_COMMIT choose the exact same nsub. */
+        const double a_open = All.ComovingIntegrationOn
+            ? (All.TimeBegin * exp((double)d.ti_open * All.Timebase_interval)) : 1.0;
+        const double dt_phys = (All.ComovingIntegrationOn && a_open > 0.0)
+            ? fabs(dD_tot) * (a_open * a_open) : fabs(dD_tot);
+        const double dt_sub_lim = std::min(0.06 * d.tdyn, smooth_model_dt_stab(d));
+        int nsub = (int)ceil(dt_phys / std::max(dt_sub_lim, 1.0e-8));
+        if(nsub < 8)  {nsub = 8;}
+        if(nsub > 64) {nsub = 64;}
+        B[bi].nsub = nsub;
+        if(nsub > max_nsub) {max_nsub = nsub;}
+        B[bi].dti_tot = t_end - d.ti_open;
+        B[bi].q_sub   = B[bi].dti_tot / nsub;
+        B[bi].r_sub   = B[bi].dti_tot % nsub;
+
+        const size_t nloc = due_loc[k].size();
+        B[bi].rx.resize(nloc); B[bi].rv.resize(nloc); B[bi].ra.resize(nloc);
+        for(size_t m = 0; m < nloc; m++) {
+            const int i = due_loc[k][m];
+            B[bi].rx[m] = isl_min_image(P[i].ML_AnchorPos, B[bi].c_open);
+            B[bi].rv[m] = P[i].ML_AnchorVel - B[bi].v_com;
+            loc_M[bi] += P[i].Mass;
+        }
+    }
+    if(max_nsub <= 0) {return 0.0;}
+
+    MPI_Allreduce(loc_M.data(), glob_M.data(), K, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    for(int bi = 0; bi < K; bi++) {
+        B[bi].inv_M = (glob_M[bi] > 0.0) ? (1.0 / glob_M[bi]) : 0.0;
+    }
+
+    std::vector<double> loc_a(3 * K, 0.0), glob_a(3 * K, 0.0);
+    auto eval_zero_mean_all = [&](int step_idx) {
+        std::fill(loc_a.begin(), loc_a.end(), 0.0);
+        for(int bi = 0; bi < K; bi++) {
+            if(step_idx >= B[bi].nsub) {continue;}
+            const LocalIslandDesc &d = *B[bi].d;
+            const auto &loc = *B[bi].loc;
+            const size_t nloc = loc.size();
+            double ax = 0.0, ay = 0.0, az = 0.0;
+            for(size_t m = 0; m < nloc; m++) {
+                B[bi].ra[m] = eval_smooth_accel(d, B[bi].rx[m]);
+                const double pm = P[loc[m]].Mass;
+                ax += pm * B[bi].ra[m][0]; ay += pm * B[bi].ra[m][1]; az += pm * B[bi].ra[m][2];
+            }
+            loc_a[3*bi+0] = ax; loc_a[3*bi+1] = ay; loc_a[3*bi+2] = az;
+        }
+        MPI_Allreduce(loc_a.data(), glob_a.data(), 3 * K, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        for(int bi = 0; bi < K; bi++) {
+            if(step_idx >= B[bi].nsub) {continue;}
+            const Vec3<double> am{glob_a[3*bi+0] * B[bi].inv_M,
+                                  glob_a[3*bi+1] * B[bi].inv_M,
+                                  glob_a[3*bi+2] * B[bi].inv_M};
+            const size_t nloc = B[bi].loc->size();
+            for(size_t m = 0; m < nloc; m++) {B[bi].ra[m] -= am;}
+        }
     };
 
-    eval_zero_mean_accel();
-    for(int s = 0; s < nsub; s++) {
-        const long long ti_a = d.ti_open + q_sub * s + (r_sub * s) / nsub;
-        const long long ti_b = d.ti_open + q_sub * (s + 1) + (r_sub * (s + 1)) / nsub;
-        const double dD = isl_table_factor(DriftTable, ti_a, ti_b);
-        const double dK = isl_table_factor(GravKickTable, ti_a, ti_b);
-        for(size_t m = 0; m < nloc; m++) {
-            rv[m] += ra[m] * (0.5 * dK);
-            rx[m] += rv[m] * dD;
+    eval_zero_mean_all(0);
+    for(int s = 0; s < max_nsub; s++) {
+        for(int bi = 0; bi < K; bi++) {
+            if(s >= B[bi].nsub) {continue;}
+            const LocalIslandDesc &d = *B[bi].d;
+            const long long ti_a = d.ti_open + B[bi].q_sub * s + (B[bi].r_sub * s) / B[bi].nsub;
+            const long long ti_b = d.ti_open + B[bi].q_sub * (s + 1) + (B[bi].r_sub * (s + 1)) / B[bi].nsub;
+            const double dD = isl_table_factor(DriftTable, ti_a, ti_b);
+            const double dK = isl_table_factor(GravKickTable, ti_a, ti_b);
+            const size_t nloc = B[bi].loc->size();
+            for(size_t m = 0; m < nloc; m++) {
+                B[bi].rv[m] += B[bi].ra[m] * (0.5 * dK);
+                B[bi].rx[m] += B[bi].rv[m] * dD;
+            }
         }
-        eval_zero_mean_accel();
-        for(size_t m = 0; m < nloc; m++) {
-            rv[m] += ra[m] * (0.5 * dK);
+        eval_zero_mean_all(s);
+        for(int bi = 0; bi < K; bi++) {
+            if(s >= B[bi].nsub) {continue;}
+            const LocalIslandDesc &d = *B[bi].d;
+            const long long ti_a = d.ti_open + B[bi].q_sub * s + (B[bi].r_sub * s) / B[bi].nsub;
+            const long long ti_b = d.ti_open + B[bi].q_sub * (s + 1) + (B[bi].r_sub * (s + 1)) / B[bi].nsub;
+            const double dK = isl_table_factor(GravKickTable, ti_a, ti_b);
+            const size_t nloc = B[bi].loc->size();
+            for(size_t m = 0; m < nloc; m++) {
+                B[bi].rv[m] += B[bi].ra[m] * (0.5 * dK);
+            }
         }
     }
 
-    double loc_cm[6] = {0.0}, glob_cm[6] = {0.0};
-    for(size_t m = 0; m < nloc; m++) {
-        const double pm = P[loc_idx[m]].Mass;
-        for(int q = 0; q < 3; q++) {loc_cm[q] += pm * rx[m][q]; loc_cm[3 + q] += pm * rv[m][q];}
-    }
-    MPI_Allreduce(loc_cm, glob_cm, 6, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    const Vec3<double> xm{glob_cm[0]*inv_M, glob_cm[1]*inv_M, glob_cm[2]*inv_M};
-    const Vec3<double> vm{glob_cm[3]*inv_M, glob_cm[4]*inv_M, glob_cm[5]*inv_M};
-    for(size_t m = 0; m < nloc; m++) {
-        const int i = loc_idx[m];
-        Vec3<double> pf = c_close + (rx[m] - xm);
-#ifdef BOX_PERIODIC
-        pf[0] = isl_box_wrap_1d(pf[0], boxSize_X);
-        pf[1] = isl_box_wrap_1d(pf[1], boxSize_Y);
-        pf[2] = isl_box_wrap_1d(pf[2], boxSize_Z);
-#endif
-        const Vec3<double> vf = v_com + (rv[m] - vm);
-        if(commit_state) {
-            P[i].dp += (vf - P[i].Vel) * P[i].Mass;
-            P[i].Ti_current = All.Ti_Current;
-#ifdef ADAPTIVE_TREEFORCE_UPDATE
-            /* Force a fresh tree-force walk on window close so ADAPTIVE_TREEFORCE_UPDATE never reuses stale t_open GravAccel! */
-            P[i].time_since_last_treeforce = 1.0e30;
-#endif
-            if(dirty_out) {dirty_out->push_back(i);}
+    std::vector<double> loc_cm(6 * K, 0.0), glob_cm(6 * K, 0.0);
+    for(int bi = 0; bi < K; bi++) {
+        if(B[bi].nsub <= 0) {continue;}
+        const auto &loc = *B[bi].loc;
+        const size_t nloc = loc.size();
+        for(size_t m = 0; m < nloc; m++) {
+            const double pm = P[loc[m]].Mass;
+            for(int q = 0; q < 3; q++) {
+                loc_cm[6*bi + q]     += pm * B[bi].rx[m][q];
+                loc_cm[6*bi + 3 + q] += pm * B[bi].rv[m][q];
+            }
         }
-        P[i].Pos = pf;
-        P[i].Vel = vf;
     }
+    MPI_Allreduce(loc_cm.data(), glob_cm.data(), 6 * K, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+
+    double loc_max_dx_ratio = 0.0;
+    for(int bi = 0; bi < K; bi++) {
+        if(B[bi].nsub <= 0) {continue;}
+        const Vec3<double> xm{glob_cm[6*bi+0]*B[bi].inv_M, glob_cm[6*bi+1]*B[bi].inv_M, glob_cm[6*bi+2]*B[bi].inv_M};
+        const Vec3<double> vm{glob_cm[6*bi+3]*B[bi].inv_M, glob_cm[6*bi+4]*B[bi].inv_M, glob_cm[6*bi+5]*B[bi].inv_M};
+        const auto &loc = *B[bi].loc;
+        const size_t nloc = loc.size();
+        const double inv_dD = (B[bi].dD_tot > 0.0) ? (1.0 / B[bi].dD_tot) : 0.0;
+        for(size_t m = 0; m < nloc; m++) {
+            const int i = loc[m];
+            Vec3<double> pf = B[bi].c_close + (B[bi].rx[m] - xm);
+#ifdef BOX_PERIODIC
+            pf[0] = isl_box_wrap_1d(pf[0], boxSize_X);
+            pf[1] = isl_box_wrap_1d(pf[1], boxSize_Y);
+            pf[2] = isl_box_wrap_1d(pf[2], boxSize_Z);
+#endif
+            const Vec3<double> vf = B[bi].v_com + (B[bi].rv[m] - vm);
+            if(mode == SMOOTH_KDK_OPEN_CHORD) {
+                /* Set chord velocity so GIZMO's ordinary drift + force_update_tree carry both
+                 * P[i].Pos and every tree node CoM continuously to pf at d.ti_close (zero jump!). */
+                const Vec3<double> v_drift = (inv_dD > 0.0)
+                    ? (isl_min_image(pf, P[i].ML_AnchorPos) * inv_dD) : B[bi].v_com;
+                P[i].dp += (v_drift - P[i].Vel) * P[i].Mass;
+                P[i].Vel = v_drift;
+                g_isl_open_dp_idx.push_back(i);
+            } else if(mode == SMOOTH_KDK_CLOSE_COMMIT) {
+                const double dx_res = isl_min_image(pf, P[i].Pos).norm();
+                const double h_i = std::max(1.0e-12, ForceSoftening_KernelRadius(i));
+                const double ratio = dx_res / h_i;
+                if(ratio > loc_max_dx_ratio) {loc_max_dx_ratio = ratio;}
+                P[i].dp += (vf - P[i].Vel) * P[i].Mass;
+                P[i].Pos = pf;
+                P[i].Vel = vf;
+                P[i].Ti_current = All.Ti_Current;
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+                P[i].time_since_last_treeforce = 1.0e30;
+#endif
+                g_isl_close_dp_idx.push_back(i);
+                if(dirty_out) {dirty_out->push_back(i);}
+            } else {
+                P[i].Pos = pf;
+                P[i].Vel = vf;
+            }
+        }
+    }
+    return loc_max_dx_ratio;
+}
+
+/* Single-island wrapper (used for mid-window snapshot materialization). */
+static void solve_island_smooth_kdk_local(const LocalIslandDesc &d, const std::vector<int> &loc_idx,
+                                          long long ti_target)
+{
+    const int k = (int)d.island_id - 1;
+    if(k < 0 || k >= g_isl.n_islands) {return;}
+    std::vector<int> one = {k};
+    std::vector<std::vector<int>> due(g_isl.n_islands);
+    due[k] = loc_idx;
+    solve_islands_smooth_kdk_batched(one, due, ti_target, SMOOTH_KDK_SNAPSHOT, nullptr);
 }
 
 /* Gather all members of island_id across MPI ranks to owner_rank using MPI_Gatherv. */
@@ -842,19 +1055,25 @@ static void gather_island_members(unsigned int island_id, unsigned int gen, int 
 {
     local_indices.clear();
     std::vector<IslandMemberRec> loc_buf;
-    for(int i = 0; i < NumPart; i++) {
-        if(P[i].Mass > 0.0 && P[i].ML_IslandID == island_id && P[i].ML_IslandGen == gen) {
-            IslandMemberRec r = {};
-            const Vec3<double> &p = use_anchors ? P[i].ML_AnchorPos : P[i].Pos;
-            const Vec3<double> &v = use_anchors ? P[i].ML_AnchorVel : P[i].Vel;
-            r.pos[0] = p[0]; r.pos[1] = p[1]; r.pos[2] = p[2];
-            r.vel[0] = v[0]; r.vel[1] = v[1]; r.vel[2] = v[2];
-            r.mass   = P[i].Mass;
-            r.h_soft = All.ForceSoftening[P[i].Type];
-            r.origin_rank = ThisTask;
-            r.local_idx   = i;
-            loc_buf.push_back(r);
-            local_indices.push_back(i);
+    ensure_local_index_cache();
+    if(island_id > 0u && (int)island_id <= g_isl.n_islands) {
+        const auto &cached = g_idx_cache.members[island_id - 1];
+        loc_buf.reserve(cached.size());
+        local_indices.reserve(cached.size());
+        for(int i : cached) {
+            if(i >= 0 && i < NumPart && P[i].Mass > 0.0 && P[i].ML_IslandID == island_id && P[i].ML_IslandGen == gen) {
+                IslandMemberRec r = {};
+                const Vec3<double> &p = use_anchors ? P[i].ML_AnchorPos : P[i].Pos;
+                const Vec3<double> &v = use_anchors ? P[i].ML_AnchorVel : P[i].Vel;
+                r.pos[0] = p[0]; r.pos[1] = p[1]; r.pos[2] = p[2];
+                r.vel[0] = v[0]; r.vel[1] = v[1]; r.vel[2] = v[2];
+                r.mass   = P[i].Mass;
+                r.h_soft = All.ForceSoftening[P[i].Type];
+                r.origin_rank = ThisTask;
+                r.local_idx   = i;
+                loc_buf.push_back(r);
+                local_indices.push_back(i);
+            }
         }
     }
 
@@ -912,6 +1131,7 @@ static void discover_bound_islands(bool force_pass2 = false)
     g_isl.n_islands = 0;
     g_isl.has_any_active = 0;
     g_isl.last_discover_used_pass1 = 0;
+    invalidate_local_index_cache();
 
     g_isl.stat_discover_calls++;
     /* Estimate global median native gravitational timestep via a 256-bin quarter-octave log2
@@ -962,34 +1182,35 @@ static void discover_bound_islands(bool force_pass2 = false)
     const double dt_med = pow(2.0, ((double)(med_bin - 128) + 0.5) * 0.25);
 
     /* Candidate timestep cutoff controlled by All.ML_IslandDtCutFrac (default 0.65):
-     *   0 < frac <= 1.0 : default two-pass compact/core discovery relative to dt_med
-     *   frac > 1.0      : broad/whole-system discovery up to frac * dt_med (cap ML_ISL_MAX_MEMBERS)
-     *   frac < 0.0      : discovery relative to MaxSizeTimestep: dt_grav <= |frac| * dt_max_phys
-     *   frac == 0.0     : whole-system mode (all eligible collisionless particles up to ML_ISL_MAX_MEMBERS) */
+     *   0 < frac <= 1.0 : two-pass compact/core discovery relative to dt_med (hard-capped at 32k / 131k)
+     *   frac > 1.0      : broad discovery up to frac * dt_med (hard-capped at ML_ISL_MAX_MEMBERS)
+     *   frac < 0.0      : discovery relative to MaxSizeTimestep: dt_grav <= |frac| * dt_max_phys (hard-capped)
+     *   frac == 0.0     : whole-system mode (all eligible collisionless particles, hard-capped at ML_ISL_MAX_MEMBERS)
+     * Every mode enforces a strict hard cap via complete coarse bins + 64-sub-bin fine split + rank-prefix quota. */
     const double user_frac = All.ML_IslandDtCutFrac;
-    double pass_cuts[2] = {0.0, 0.0};
+    double pass_dt_lim[2] = {0.0, 0.0};
+    long long pass_cap[2] = {0, 0};
     if(user_frac > 0.0 && user_frac <= 1.0) {
-        auto select_dt_cut = [&](double frac_med, long long max_cands, long long &out_cnt) -> double {
+        const double frac1 = std::min(0.35, 0.54 * user_frac);
+        const double lim1 = frac1 * dt_med;
+        const double lim2 = user_frac * dt_med;
+        auto rough_count = [&](double lim) -> long long {
             long long c = 0;
-            double cut = 0.0;
             for(int b = 0; b < N_DT_BINS; b++) {
                 const double dt_hi = pow(2.0, ((double)(b - 128) + 1.0) * 0.25);
-                if(dt_hi > frac_med * dt_med) {break;}
-                if(c + glob_hist[b] > max_cands && c >= ML_ISL_MIN_MEMBERS) {break;}
+                if(dt_hi > lim) {break;}
                 c += glob_hist[b];
-                cut = dt_hi;
             }
-            out_cnt = c;
-            return (c >= ML_ISL_MIN_MEMBERS) ? cut : 0.0;
+            return c;
         };
-        long long cnt1 = 0, cnt2 = 0;
-        const double frac1 = std::min(0.35, 0.54 * user_frac);
-        const double cut1 = select_dt_cut(frac1, 16384LL, cnt1);
-        const double cut2 = select_dt_cut(user_frac, 32768LL, cnt2);
-        const bool use_pass1 = (!force_pass2) && (cut1 > 0.0) && (cnt2 == 0 || cnt2 > 3 * cnt1 || 2 * cnt1 >= cnt2);
+        const long long cnt1 = rough_count(lim1);
+        const long long cnt2 = rough_count(lim2);
+        const bool use_pass1 = (!force_pass2) && (cnt1 >= ML_ISL_MIN_MEMBERS) && (cnt2 == 0 || cnt2 > 3 * cnt1 || 2 * cnt1 >= cnt2);
         g_isl.last_discover_used_pass1 = use_pass1 ? 1 : 0;
-        pass_cuts[0] = use_pass1 ? cut1 : cut2;
-        pass_cuts[1] = use_pass1 ? cut2 : 0.0;
+        pass_dt_lim[0] = use_pass1 ? lim1 : lim2;
+        pass_cap[0]    = use_pass1 ? 32768LL : 131072LL;
+        pass_dt_lim[1] = use_pass1 ? lim2 : 0.0;
+        pass_cap[1]    = use_pass1 ? 131072LL : 0;
     } else {
         double dt_target = 1.0e30;
         if(user_frac > 1.0) {
@@ -1001,8 +1222,10 @@ static void discover_bound_islands(bool force_pass2 = false)
             dt_target = fabs(user_frac) * dt_max_phys;
         }
         g_isl.last_discover_used_pass1 = 0;
-        pass_cuts[0] = dt_target;
-        pass_cuts[1] = 0.0;
+        pass_dt_lim[0] = dt_target;
+        pass_cap[0]    = (long long)ML_ISL_MAX_MEMBERS;
+        pass_dt_lim[1] = 0.0;
+        pass_cap[1]    = 0;
     }
 
     std::vector<CandRec> loc_cands;
@@ -1011,28 +1234,117 @@ static void discover_bound_islands(bool force_pass2 = false)
     std::vector<unsigned int> cand_island_id;
 
     for(int pass = 0; pass < 2; pass++) {
-        const double dt_cut = pass_cuts[pass];
-        if(!(dt_cut > 0.0)) {continue;}
-        /* Count matches BEFORE allocating loc_cands so an over-cap whole-system pass never blows memory. */
-        long long loc_cnt64 = 0, tot_nc64 = 0;
+        const double dt_lim = pass_dt_lim[pass];
+        const long long max_cands = std::min(pass_cap[pass], (long long)ML_ISL_MAX_MEMBERS);
+        if(!(dt_lim > 0.0) || max_cands < ML_ISL_MIN_MEMBERS) {continue;}
+
         const bool all_elig_mode = (user_frac == 0.0);
-        for(int idx : ActiveParticleList) {
-            if(!is_island_eligible_type(idx)) {continue;}
-            if(all_elig_mode) {loc_cnt64++; continue;}
-            const double dtg = dt_grav_of(idx);
-            if(dtg > 0.0 && dtg <= dt_cut) {loc_cnt64++;}
-        }
-        MPI_Allreduce(&loc_cnt64, &tot_nc64, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-        if(tot_nc64 > g_isl.stat_cands_max) {g_isl.stat_cands_max = tot_nc64;}
-        if(tot_nc64 < ML_ISL_MIN_MEMBERS || tot_nc64 > (long long)ML_ISL_MAX_MEMBERS) {continue;}
-        loc_cands.clear();
-        loc_cands.reserve((size_t)loc_cnt64);
-        for(int idx : ActiveParticleList) {
-            if(!is_island_eligible_type(idx)) {continue;}
-            if(!all_elig_mode) {
-                const double dtg = dt_grav_of(idx);
-                if(!(dtg > 0.0 && dtg <= dt_cut)) {continue;}
+        double dt_strict = 0.0, dt_tie_hi = 0.0;
+        long long cum_strict = 0;
+        if(all_elig_mode && glob_elig <= max_cands) {
+            dt_strict = 1.0e30;
+            cum_strict = glob_elig;
+        } else {
+            /* 1. Include all complete coarse quarter-octave bins up to dt_lim that fit within max_cands. */
+            int b_bound = -1;
+            for(int b = 0; b < N_DT_BINS; b++) {
+                const double dt_lo = pow(2.0, ((double)(b - 128)) * 0.25);
+                const double dt_hi = pow(2.0, ((double)(b - 128) + 1.0) * 0.25);
+                if(!all_elig_mode && dt_lo >= dt_lim) {break;}
+                if(glob_hist[b] == 0) {continue;}
+                const bool partial_end = (!all_elig_mode && dt_hi > dt_lim);
+                if(!partial_end && (cum_strict + glob_hist[b] <= max_cands)) {
+                    cum_strict += glob_hist[b];
+                    dt_strict = dt_hi;
+                } else {
+                    b_bound = b;
+                    break;
+                }
             }
+            /* 2. Refine the single boundary bin with a 64-sub-bin log2 histogram so we pack tightly up to max_cands. */
+            if(b_bound >= 0 && cum_strict < max_cands) {
+                constexpr int N_SUB = 64;
+                const double blo = std::max(dt_strict, pow(2.0, ((double)(b_bound - 128)) * 0.25));
+                const double bhi_raw = pow(2.0, ((double)(b_bound - 128) + 1.0) * 0.25);
+                const double bhi = all_elig_mode ? bhi_raw : std::min(bhi_raw, dt_lim);
+                if(bhi > blo) {
+                    const double llo = log2(std::max(blo, 1.0e-30));
+                    const double lspan = std::max(log2(std::max(bhi, 1.0e-30)) - llo, 1.0e-12);
+                    long long loc_sub[N_SUB] = {0}, glob_sub[N_SUB] = {0};
+                    for(int idx : ActiveParticleList) {
+                        if(!is_island_eligible_type(idx)) {continue;}
+                        const double dtg = dt_grav_of(idx);
+                        if(dtg > dt_strict && dtg <= bhi) {
+                            int sb = (int)floor(((log2(std::max(dtg, 1.0e-30)) - llo) / lspan) * (double)N_SUB);
+                            if(sb < 0) {sb = 0;}
+                            if(sb >= N_SUB) {sb = N_SUB - 1;}
+                            loc_sub[sb]++;
+                        }
+                    }
+                    MPI_Allreduce(loc_sub, glob_sub, N_SUB, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+                    for(int sb = 0; sb < N_SUB; sb++) {
+                        const double sub_hi = pow(2.0, llo + ((double)(sb + 1) / (double)N_SUB) * lspan);
+                        if(cum_strict + glob_sub[sb] <= max_cands) {
+                            cum_strict += glob_sub[sb];
+                            dt_strict = sub_hi;
+                        } else {
+                            dt_tie_hi = sub_hi;
+                            break;
+                        }
+                    }
+                } else {
+                    dt_tie_hi = bhi;
+                }
+            }
+        }
+
+        /* 3. Exact count of strict candidates (dtg <= dt_strict) plus optional deterministic quota in (dt_strict, dt_tie_hi]. */
+        long long loc_strict = 0, glob_strict = 0;
+        long long loc_tie = 0, glob_tie = 0;
+        for(int idx : ActiveParticleList) {
+            if(!is_island_eligible_type(idx)) {continue;}
+            if(all_elig_mode && dt_strict >= 1.0e29) {loc_strict++; continue;}
+            const double dtg = dt_grav_of(idx);
+            if(!(dtg > 0.0)) {continue;}
+            if(dtg <= dt_strict) {loc_strict++;}
+            else if(dt_tie_hi > dt_strict && dtg <= dt_tie_hi) {loc_tie++;}
+        }
+        long long loc_pair[2] = {loc_strict, loc_tie}, glob_pair[2] = {0, 0};
+        MPI_Allreduce(loc_pair, glob_pair, 2, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        glob_strict = glob_pair[0];
+        glob_tie    = glob_pair[1];
+
+        const long long tie_budget = (glob_strict < max_cands && glob_tie > 0)
+            ? std::min(glob_tie, max_cands - glob_strict) : 0;
+        long long tie_prefix = 0;
+        if(tie_budget > 0) {
+            MPI_Exscan(&loc_tie, &tie_prefix, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+            if(ThisTask == 0) {tie_prefix = 0;}
+        }
+        const long long loc_tie_take = (tie_budget > tie_prefix)
+            ? std::min(loc_tie, tie_budget - tie_prefix) : 0;
+        const long long tot_take = glob_strict + tie_budget;
+        if(tot_take > g_isl.stat_cands_max) {g_isl.stat_cands_max = tot_take;}
+        if(tot_take < ML_ISL_MIN_MEMBERS || tot_take > (long long)ML_ISL_MAX_MEMBERS) {continue;}
+
+        loc_cands.clear();
+        loc_cands.reserve((size_t)(loc_strict + loc_tie_take));
+        long long tie_taken = 0;
+        for(int idx : ActiveParticleList) {
+            if(!is_island_eligible_type(idx)) {continue;}
+            bool take = false;
+            if(all_elig_mode && dt_strict >= 1.0e29) {
+                take = true;
+            } else {
+                const double dtg = dt_grav_of(idx);
+                if(dtg > 0.0 && dtg <= dt_strict) {
+                    take = true;
+                } else if(dt_tie_hi > dt_strict && dtg > dt_strict && dtg <= dt_tie_hi && tie_taken < loc_tie_take) {
+                    take = true;
+                    tie_taken++;
+                }
+            }
+            if(!take) {continue;}
             CandRec c;
             c.pos[0] = P[idx].Pos[0]; c.pos[1] = P[idx].Pos[1]; c.pos[2] = P[idx].Pos[2];
             c.vel[0] = P[idx].Vel[0]; c.vel[1] = P[idx].Vel[1]; c.vel[2] = P[idx].Vel[2];
@@ -1044,7 +1356,7 @@ static void discover_bound_islands(bool force_pass2 = false)
             loc_cands.push_back(c);
         }
         loc_nc = (int)loc_cands.size();
-        tot_nc = (int)tot_nc64;
+        tot_nc = (int)tot_take;
         break;
     }
     if(tot_nc < ML_ISL_MIN_MEMBERS) {return;}
@@ -1243,18 +1555,26 @@ void ml_local_islands_init(void)
 {
     if(g_isl_initialized) {return;}
     if(RestartFlag != 1) {memset(&g_isl, 0, sizeof(g_isl));}
+    g_isl_tree_repair_needed = 0;
+    invalidate_local_index_cache();
     g_isl_initialized = 1;
 }
 
 void ml_local_islands_finalize(void)
 {
     ml_t1_free_scratch();
+    invalidate_local_index_cache();
+    g_isl_tree_repair_needed = 0;
+    g_isl_open_dp_idx.clear();
+    g_isl_close_dp_idx.clear();
+    g_isl_carried_dp_idx.clear();
     if(ThisTask == 0 && (g_isl.stat_discover_calls > 0 || g_isl.total_tier1_windows > 0 || g_isl.total_tier2_windows > 0)) {
         printf("ML_LOCAL_ISLANDS summary: tier1_windows=%lld tier2_windows=%lld refused=%lld "
-               "(discover=%lld cands_max=%lld ref_size=%lld ref_vir=%lld ref_res=%lld ref_tide=%lld)\n",
+               "(discover=%lld cands_max=%lld ref_size=%lld ref_vir=%lld ref_res=%lld ref_tide=%lld chord=%lld repair=%lld)\n",
                g_isl.total_tier1_windows, g_isl.total_tier2_windows, g_isl.total_refused_islands,
                g_isl.stat_discover_calls, g_isl.stat_cands_max, g_isl.stat_refused_size,
-               g_isl.stat_refused_virial, g_isl.stat_refused_resid, g_isl.stat_refused_tide);
+               g_isl.stat_refused_virial, g_isl.stat_refused_resid, g_isl.stat_refused_tide,
+               g_isl.stat_chord_closes, g_isl.stat_tree_repairs);
         fflush(stdout);
     }
     g_isl_initialized = 0;
@@ -1266,7 +1586,19 @@ void ml_local_islands_restart_buffer(void **ptr, size_t *nbytes)
     if(nbytes) {*nbytes = sizeof(g_isl);}
 }
 
-void ml_local_islands_post_restart(void) { g_isl_initialized = 1; }
+void ml_local_islands_post_restart(void)
+{
+    g_isl_tree_repair_needed = 0;
+    invalidate_local_index_cache();
+    g_isl_initialized = 1;
+}
+
+int ml_local_islands_consume_tree_repair_flag(void)
+{
+    int f = g_isl_tree_repair_needed;
+    g_isl_tree_repair_needed = 0;
+    return f;
+}
 
 void ml_local_islands_apply_frame_shift(const double delta[3])
 {
@@ -1392,8 +1724,8 @@ void ml_local_islands_prepare_step(double dt_disp)
     if(g_isl.no_candidates_cached && !is_top_sync) {return;}
 
     /* Compute upcoming PM endpoint cleanly on PM rollover ticks instead of starving discovery! */
-    integertime ti_pm_rem_global = TIMEBASE;
 #ifdef PMGRID
+    integertime ti_pm_rem_global = TIMEBASE;
     if(All.PM_Ti_endstep > All.Ti_Current) {
         ti_pm_rem_global = All.PM_Ti_endstep - All.Ti_Current;
     } else if(dt_disp > 0.0 && All.Ti_Current < TIMEBASE) {
@@ -1430,34 +1762,6 @@ void ml_local_islands_prepare_step(double dt_disp)
     int any_active = 0;
     const double a_fac = All.ComovingIntegrationOn ? All.Time : 1.0;
 
-    /* Gather compact global list of massive nonmember Type-5 sinks/BHs (typically 0..10 particles)
-     * so close/fast encounters with external sinks always cap dt_approach & gamma_nb. */
-    struct SinkInfo { double pos[3]; double vel[3]; double mass; };
-    std::vector<SinkInfo> loc_sinks, all_sinks;
-    for(int i = 0; i < NumPart; i++) {
-        if(P[i].Type == 5 && P[i].Mass > 0.0) {
-            SinkInfo s;
-            s.pos[0] = P[i].Pos[0]; s.pos[1] = P[i].Pos[1]; s.pos[2] = P[i].Pos[2];
-            s.vel[0] = P[i].Vel[0]; s.vel[1] = P[i].Vel[1]; s.vel[2] = P[i].Vel[2];
-            s.mass = P[i].Mass;
-            loc_sinks.push_back(s);
-        }
-    }
-    int loc_ns = (int)loc_sinks.size();
-    std::vector<int> ns_counts(NTask, 0), ns_bytes(NTask, 0), ns_displs(NTask, 0);
-    MPI_Allgather(&loc_ns, 1, MPI_INT, ns_counts.data(), 1, MPI_INT, MPI_COMM_WORLD);
-    int tot_ns = 0;
-    for(int r = 0; r < NTask; r++) {
-        ns_bytes[r] = ns_counts[r] * (int)sizeof(SinkInfo);
-        ns_displs[r] = tot_ns * (int)sizeof(SinkInfo);
-        tot_ns += ns_counts[r];
-    }
-    if(tot_ns > 0 && tot_ns <= 1024) {
-        all_sinks.resize(tot_ns);
-        MPI_Allgatherv(loc_sinks.data(), loc_ns * (int)sizeof(SinkInfo), MPI_BYTE,
-                       all_sinks.data(), ns_bytes.data(), ns_displs.data(), MPI_BYTE, MPI_COMM_WORLD);
-    }
-
     /* Evaluate discovered/reopening islands; if a fresh Pass-1 discovery yields zero islands or zero
      * admitted islands (e.g. SMBH-adjacent tracer subset in a smooth disk+bulge), retry Pass 2 once. */
     for(int attempt = 0; attempt < 2; attempt++) {
@@ -1467,13 +1771,56 @@ void ml_local_islands_prepare_step(double dt_disp)
         }
         if(g_isl.n_islands <= 0) {continue;}
 
-        /* Single scan to bucket local member indices by island (avoids O(K * NumPart) scans). */
-        std::vector<std::vector<int>> isl_loc_idx(g_isl.n_islands);
-        for(int i = 0; i < NumPart; i++) {
-            const unsigned int iid = P[i].ML_IslandID;
-            if(iid > 0u && (int)iid <= g_isl.n_islands && P[i].Mass > 0.0 && P[i].ML_IslandGen == g_isl.islands[iid - 1].gen) {
-                isl_loc_idx[iid - 1].push_back(i);
+        /* Use centralized invalidatable local index cache (zero NumPart scans on reopen!). */
+        ensure_local_index_cache();
+        const int n_isl = g_isl.n_islands;
+        std::vector<std::vector<int>> isl_loc_idx(n_isl);
+        for(int k = 0; k < n_isl; k++) {
+            const LocalIslandDesc &dk = g_isl.islands[k];
+            const auto &cached = g_idx_cache.members[k];
+            isl_loc_idx[k].reserve(cached.size());
+            for(int i : cached) {
+                if(i >= 0 && i < NumPart && P[i].Mass > 0.0 && P[i].ML_IslandID == dk.island_id && P[i].ML_IslandGen == dk.gen) {
+                    isl_loc_idx[k].push_back(i);
+                }
             }
+        }
+
+        /* Zero-cap distributed Type-5 sink/BH flyby guard: every rank tests its local sinks
+         * against all n_isl islands -> 1 MPI_Allreduce(MAX) for gamma & 1 MPI_Allreduce(MIN) for dt_approach. */
+        int loc_has_sinks = !g_idx_cache.sinks.empty() ? 1 : 0;
+        int glob_has_sinks = 0;
+        MPI_Allreduce(&loc_has_sinks, &glob_has_sinks, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        std::vector<double> glob_sink_gamma(n_isl, 0.0), glob_sink_dtapp(n_isl, 1.0e30);
+        if(glob_has_sinks) {
+            std::vector<double> loc_sink_gamma(n_isl, 0.0), loc_sink_dtapp(n_isl, 1.0e30);
+            const double v_scale = All.ComovingIntegrationOn ? (1.0 / (a_fac * a_fac)) : 1.0;
+            for(int si : g_idx_cache.sinks) {
+                if(si < 0 || si >= NumPart || P[si].Type != 5 || P[si].Mass <= 0.0) {continue;}
+                const Vec3<double> sp = P[si].Pos;
+                const Vec3<double> sv = P[si].Vel;
+                const double sm = P[si].Mass;
+                for(int k = 0; k < n_isl; k++) {
+                    const LocalIslandDesc &dk = g_isl.islands[k];
+                    if(dk.n_members < ML_ISL_MIN_MEMBERS) {continue;}
+                    const Vec3<double> cp{dk.com_pos[0], dk.com_pos[1], dk.com_pos[2]};
+                    const Vec3<double> cv{dk.com_vel[0], dk.com_vel[1], dk.com_vel[2]};
+                    const Vec3<double> dp = isl_min_image(sp, cp);
+                    const double dist = dp.norm();
+                    if(dist <= 0.5 * dk.r50) {continue;} /* central BH already baked into smooth core potential */
+                    const double T_int = All.G * dk.mass / std::max(dk.r50 * dk.r50 * dk.r50, 1.0e-9);
+                    const double T_pair = 2.0 * All.G * sm / std::max(dist*dist*dist, 1.0e-9);
+                    if(T_pair / T_int > loc_sink_gamma[k]) {loc_sink_gamma[k] = T_pair / T_int;}
+                    const Vec3<double> dv = sv - cv;
+                    const double v_close = -v_scale * (dp[0]*dv[0] + dp[1]*dv[1] + dp[2]*dv[2]) / std::max(dist, 1.0e-9);
+                    if(v_close > 0.0) {
+                        const double t_app = 0.25 * std::max(0.0, dist - 1.2 * dk.r50) / v_close;
+                        if(t_app < loc_sink_dtapp[k]) {loc_sink_dtapp[k] = t_app;}
+                    }
+                }
+            }
+            MPI_Allreduce(loc_sink_gamma.data(), glob_sink_gamma.data(), n_isl, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+            MPI_Allreduce(loc_sink_dtapp.data(), glob_sink_dtapp.data(), n_isl, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
         }
 
         for(int k = 0; k < g_isl.n_islands; k++) {
@@ -1557,23 +1904,12 @@ void ml_local_islands_prepare_step(double dt_disp)
                     if(t_app < dt_approach) {dt_approach = t_app;}
                 }
             }
-            /* Also check massive nonmember Type-5 sinks/BHs for close/fast flyby encounters. */
-            for(const auto &sk : all_sinks) {
-                const Vec3<double> dp = isl_min_image(Vec3<double>{sk.pos[0], sk.pos[1], sk.pos[2]}, cp);
-                const double dist = dp.norm();
-                if(dist <= 0.5 * d.r50) {continue;} /* central BH already baked into smooth core potential */
-                const double T_pair = 2.0 * All.G * sk.mass / std::max(dist*dist*dist, 1.0e-9);
-                if(T_pair / T_int > gamma_nb) {gamma_nb = T_pair / T_int;}
-                const Vec3<double> dv{sk.vel[0] - cv[0], sk.vel[1] - cv[1], sk.vel[2] - cv[2]};
-                const double v_scale = All.ComovingIntegrationOn ? (1.0 / (a_fac * a_fac)) : 1.0;
-                const double v_close = -v_scale * (dp[0]*dv[0] + dp[1]*dv[1] + dp[2]*dv[2]) / std::max(dist, 1.0e-9);
-                if(v_close > 0.0) {
-                    const double t_app = 0.25 * std::max(0.0, dist - 1.2 * d.r50) / v_close;
-                    if(t_app < dt_approach) {dt_approach = t_app;}
-                }
-            }
+            /* Fold in distributed Type-5 sink/BH tidal & approach guards (zero global sink count cap). */
+            if(glob_sink_gamma[k] > gamma_nb) {gamma_nb = glob_sink_gamma[k];}
+            if(glob_sink_dtapp[k] < dt_approach) {dt_approach = glob_sink_dtapp[k];}
             d.gamma_tide = gamma_nb;
-            const double dt_t2_stab_cap = 64.0 * smooth_model_dt_stab(d);
+            /* Enforce both 0.06*tdyn and smooth_model_dt_stab so nsub<=64 never violates dt_sub_lim. */
+            const double dt_t2_stab_cap = 64.0 * std::min(0.06 * d.tdyn, smooth_model_dt_stab(d));
 
             /* Helper: cap and align a candidate physical window duration dt_req into a legal active timebin. */
             auto align_window_bin = [&](double dt_req, int &bin_out, integertime &ti_bin_out) -> bool {
@@ -1605,11 +1941,21 @@ void ml_local_islands_prepare_step(double dt_disp)
             const bool is_large_core = (d.n_members > ML_ISL_DIRECT_MAX);
             if(d.virial > 2.2) {
                 g_isl.total_refused_islands++; g_isl.stat_refused_virial++;
+                if(ThisTask == 0 && g_isl.total_refused_islands <= 8) {
+                    printf("ML_LOCAL_ISLANDS: refused island %u (reason=virial, N=%d, r50=%.4g, vir=%.2f, res=%.3f, gam=%.3f)\n",
+                           d.island_id, d.n_members, d.r50, d.virial, force_resid, gamma_nb);
+                    fflush(stdout);
+                }
                 retire_island();
                 continue;
             }
             if(gamma_nb > ML_ISL_GAMMA_MAX || dt_approach < 0.25 * d.tdyn) {
                 g_isl.total_refused_islands++; g_isl.stat_refused_tide++;
+                if(ThisTask == 0 && g_isl.total_refused_islands <= 8) {
+                    printf("ML_LOCAL_ISLANDS: refused island %u (reason=tide, N=%d, r50=%.4g, vir=%.2f, res=%.3f, gam=%.3f, dt_app/tdyn=%.3f)\n",
+                           d.island_id, d.n_members, d.r50, d.virial, force_resid, gamma_nb, dt_approach / std::max(d.tdyn, 1.0e-30));
+                    fflush(stdout);
+                }
                 retire_island();
                 continue;
             }
@@ -1621,6 +1967,11 @@ void ml_local_islands_prepare_step(double dt_disp)
             if(is_large_core) {
                 if(!fit_ok || force_resid > resid_max) {
                     g_isl.total_refused_islands++; g_isl.stat_refused_resid++;
+                    if(ThisTask == 0 && g_isl.total_refused_islands <= 8) {
+                        printf("ML_LOCAL_ISLANDS: refused island %u (reason=resid, N=%d, r50=%.4g, vir=%.2f, res=%.3f, fit_ok=%d)\n",
+                               d.island_id, d.n_members, d.r50, d.virial, force_resid, (int)fit_ok);
+                        fflush(stdout);
+                    }
                     retire_island();
                     continue;
                 }
@@ -1726,48 +2077,74 @@ void ml_local_islands_prepare_step(double dt_disp)
         }
     }
     g_isl.has_any_active = any_active;
-    if(ThisTask == 0 && did_discover) {
+    const long long tot_wins = g_isl.total_tier1_windows + g_isl.total_tier2_windows;
+    if(ThisTask == 0 && (did_discover || (tot_wins > 0 && (tot_wins % 25) == 0))) {
         printf("ML_LOCAL_ISLANDS summary: tier1_windows=%lld tier2_windows=%lld refused=%lld "
-               "(discover=%lld cands_max=%lld ref_size=%lld ref_vir=%lld ref_res=%lld ref_tide=%lld)\n",
+               "(discover=%lld cands_max=%lld ref_size=%lld ref_vir=%lld ref_res=%lld ref_tide=%lld chord=%lld repair=%lld)\n",
                g_isl.total_tier1_windows, g_isl.total_tier2_windows, g_isl.total_refused_islands,
                g_isl.stat_discover_calls, g_isl.stat_cands_max, g_isl.stat_refused_size,
-               g_isl.stat_refused_virial, g_isl.stat_refused_resid, g_isl.stat_refused_tide);
+               g_isl.stat_refused_virial, g_isl.stat_refused_resid, g_isl.stat_refused_tide,
+               g_isl.stat_chord_closes, g_isl.stat_tree_repairs);
         fflush(stdout);
     }
 }
 
-/* Called right after do_first_halfstep_kick(): lock post-kick1 anchors and set
- * P[i].Vel = V_com so GIZMO's ordinary drift moves each island coherently along
- * CoM(t) with zero fine-tick overhead and zero NumPart sweeps! */
+/* Called right after do_first_halfstep_kick(): lock post-kick1 anchors and assign drift velocities.
+ * For Tier-2 islands, pre-solve the smooth-potential KDK to d.ti_close and set chord velocity
+ * v_chord = (x_end - x_0) / dD_window so GIZMO's ordinary drift + force_update_tree carry both
+ * P[i].Pos and all tree node CoMs continuously to x_end (eliminating close-time tree rebuilds!). */
 void ml_local_islands_open_windows(void)
 {
     if(!g_isl.has_any_active) {return;}
 
+    std::vector<int> open_ids;
     for(int k = 0; k < g_isl.n_islands; k++) {
-        LocalIslandDesc &d = g_isl.islands[k];
-        if(!d.active || d.ti_open != (long long)All.Ti_Current) {continue;}
+        const LocalIslandDesc &d = g_isl.islands[k];
+        if(d.active && d.ti_open == (long long)All.Ti_Current) {open_ids.push_back(k);}
+    }
+    if(open_ids.empty()) {return;}
 
-        double loc_v[4] = {0.0}, glob_v[4] = {0.0};
-        for(int idx : ActiveParticleList) {
-            if(P[idx].Mass > 0.0 && P[idx].ML_IslandID == d.island_id && P[idx].ML_IslandGen == d.gen) {
+    ensure_local_index_cache();
+    const int n_open = (int)open_ids.size();
+    std::vector<double> loc_v(4 * n_open, 0.0), glob_v(4 * n_open, 0.0);
+    std::vector<std::vector<int>> open_loc(g_isl.n_islands);
+    std::vector<int> open_t2_ids;
+    for(int m = 0; m < n_open; m++) {
+        const int k = open_ids[m];
+        const LocalIslandDesc &d = g_isl.islands[k];
+        open_loc[k].reserve(g_idx_cache.members[k].size());
+        for(int idx : g_idx_cache.members[k]) {
+            if(idx >= 0 && idx < NumPart && P[idx].Mass > 0.0
+               && P[idx].ML_IslandID == d.island_id && P[idx].ML_IslandGen == d.gen) {
                 P[idx].ML_AnchorPos = P[idx].Pos;
                 P[idx].ML_AnchorVel = P[idx].Vel;
                 P[idx].ML_AnchorTi  = All.Ti_Current;
-                loc_v[0] += P[idx].Mass;
-                for(int q = 0; q < 3; q++) {loc_v[1 + q] += P[idx].Mass * P[idx].Vel[q];}
+                open_loc[k].push_back(idx);
+                loc_v[4 * m + 0] += P[idx].Mass;
+                for(int q = 0; q < 3; q++) {loc_v[4 * m + 1 + q] += P[idx].Mass * P[idx].Vel[q];}
             }
         }
-        MPI_Allreduce(loc_v, glob_v, 4, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-        if(glob_v[0] > 0.0) {
-            for(int q = 0; q < 3; q++) {d.com_vel[q] = glob_v[1 + q] / glob_v[0];}
-            const Vec3<double> vcom{d.com_vel[0], d.com_vel[1], d.com_vel[2]};
-            for(int idx : ActiveParticleList) {
-                if(P[idx].Mass > 0.0 && P[idx].ML_IslandID == d.island_id && P[idx].ML_IslandGen == d.gen) {
+    }
+    MPI_Allreduce(loc_v.data(), glob_v.data(), 4 * n_open, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    for(int m = 0; m < n_open; m++) {
+        const int k = open_ids[m];
+        LocalIslandDesc &d = g_isl.islands[k];
+        if(glob_v[4 * m + 0] > 0.0) {
+            for(int q = 0; q < 3; q++) {d.com_vel[q] = glob_v[4 * m + 1 + q] / glob_v[4 * m + 0];}
+            if(d.tier == 2) {
+                open_t2_ids.push_back(k);
+            } else {
+                const Vec3<double> vcom{d.com_vel[0], d.com_vel[1], d.com_vel[2]};
+                for(int idx : open_loc[k]) {
                     P[idx].dp += (vcom - P[idx].Vel) * P[idx].Mass;
                     P[idx].Vel = vcom;
+                    g_isl_open_dp_idx.push_back(idx);
                 }
             }
         }
+    }
+    if(!open_t2_ids.empty()) {
+        solve_islands_smooth_kdk_batched(open_t2_ids, open_loc, 0LL, SMOOTH_KDK_OPEN_CHORD, nullptr);
     }
 }
 
@@ -1784,31 +2161,38 @@ void ml_local_islands_close_due_windows(void)
     }
     if(!any_due) {return;}
 
-    /* Single scan to collect local members of all due islands */
+    /* Collect local members of due islands from the centralized invalidatable index cache (zero NumPart scan). */
+    ensure_local_index_cache();
     std::vector<std::vector<int>> due_loc(g_isl.n_islands);
-    for(int i = 0; i < NumPart; i++) {
-        const unsigned int iid = P[i].ML_IslandID;
-        if(iid > 0u && (int)iid <= g_isl.n_islands && P[i].Mass > 0.0) {
-            const LocalIslandDesc &d = g_isl.islands[iid - 1];
-            if(d.active && !d.closed && All.Ti_Current >= d.ti_close && P[i].ML_IslandGen == d.gen) {
-                due_loc[iid - 1].push_back(i);
+    std::vector<int> due_t2_ids;
+    for(int k = 0; k < g_isl.n_islands; k++) {
+        const LocalIslandDesc &d = g_isl.islands[k];
+        if(!d.active || d.closed || All.Ti_Current < d.ti_close) {continue;}
+        const auto &cached = g_idx_cache.members[k];
+        due_loc[k].reserve(cached.size());
+        for(int i : cached) {
+            if(i >= 0 && i < NumPart && P[i].Mass > 0.0 && P[i].ML_IslandID == d.island_id && P[i].ML_IslandGen == d.gen) {
+                due_loc[k].push_back(i);
             }
         }
+        if(d.tier == 2) {due_t2_ids.push_back(k);}
     }
 
-    int closed_any = 0;
+    int closed_any = 0, closed_tier1 = 0;
+    double loc_max_dx_ratio = 0.0;
     std::vector<int> dirty_indices;
+    if(!due_t2_ids.empty()) {
+        /* Batched distributed O(N_loc) Tier-2 smooth-potential KDK (1 collective per substep across all due islands). */
+        loc_max_dx_ratio = solve_islands_smooth_kdk_batched(due_t2_ids, due_loc, (long long)All.Ti_Current,
+                                                            SMOOTH_KDK_CLOSE_COMMIT, &dirty_indices);
+        for(int k : due_t2_ids) {g_isl.islands[k].closed = 1;}
+        closed_any = 1;
+    }
+
     for(int k = 0; k < g_isl.n_islands; k++) {
         LocalIslandDesc &d = g_isl.islands[k];
         if(!d.active || d.closed || All.Ti_Current < d.ti_close) {continue;}
-
-        if(d.tier == 2) {
-            /* Zero-gather/scatter distributed O(N_loc) 3D smooth-potential KDK! */
-            solve_island_smooth_kdk_local(d, due_loc[k], (long long)All.Ti_Current, true, &dirty_indices);
-            d.closed = 1;
-            closed_any = 1;
-            continue;
-        }
+        if(d.tier == 2) {continue;}
 
         std::vector<IslandMemberRec> pack;
         std::vector<int> loc_idx;
@@ -1875,18 +2259,51 @@ void ml_local_islands_close_due_windows(void)
             /* Force a fresh tree-force walk on window close so ADAPTIVE_TREEFORCE_UPDATE never reuses stale t_open GravAccel! */
             P[i].time_since_last_treeforce = 1.0e30;
 #endif
+            g_isl_close_dp_idx.push_back(i);
             dirty_indices.push_back(i);
         }
         d.closed = 1;
         closed_any = 1;
+        closed_tier1 = 1;
     }
 
     if(closed_any) {
+        double glob_max_dx_ratio = 0.0;
+        MPI_Allreduce(&loc_max_dx_ratio, &glob_max_dx_ratio, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
         if(!dirty_indices.empty()) {
             gizmo_mark_kernel_radius_dirty_indices(dirty_indices.data(), (int)dirty_indices.size());
         }
         gpu_particles_arena_invalidate();
-        TreeReconstructFlag = 1;
+        if(closed_tier1 || glob_max_dx_ratio > 0.25) {
+            g_isl_tree_repair_needed = 1;
+            g_isl.stat_tree_repairs++;
+        } else {
+            g_isl.stat_chord_closes++;
+        }
+    }
+}
+
+void ml_local_islands_on_tree_step(int rebuilt_tree)
+{
+    if(rebuilt_tree) {
+        /* Tree rebuild constructs node velocities directly from P[].Vel (bypassing force_update_tree),
+         * so zero any island-written P[i].dp ledgers that were not yet consumed to prevent double-application. */
+        auto zero_list = [](std::vector<int> &v) {
+            for(int i : v) {
+                if(i >= 0 && i < NumPart) {P[i].dp = {};}
+            }
+            v.clear();
+        };
+        zero_list(g_isl_carried_dp_idx);
+        zero_list(g_isl_open_dp_idx);
+        zero_list(g_isl_close_dp_idx);
+    } else {
+        /* Tree is reused: force_update_tree() right below consumes ActiveParticleList's P[].dp
+         * (which includes g_isl_carried_dp_idx and g_isl_open_dp_idx), while g_isl_close_dp_idx
+         * joins ActiveParticleList on this step and will be consumed on the next step. */
+        g_isl_carried_dp_idx.swap(g_isl_close_dp_idx);
+        g_isl_close_dp_idx.clear();
+        g_isl_open_dp_idx.clear();
     }
 }
 
@@ -1903,13 +2320,16 @@ void ml_local_islands_snapshot_begin(void)
     ml_local_islands_close_due_windows();
     g_snap_backup.clear();
 
+    ensure_local_index_cache();
     for(int k = 0; k < g_isl.n_islands; k++) {
         LocalIslandDesc &d = g_isl.islands[k];
         if(!d.active || d.closed || All.Ti_Current >= d.ti_close) {continue;}
 
         std::vector<int> loc_idx;
-        for(int i = 0; i < NumPart; i++) {
-            if(P[i].Mass > 0.0 && P[i].ML_IslandID == d.island_id && P[i].ML_IslandGen == d.gen) {
+        const auto &cached = g_idx_cache.members[k];
+        loc_idx.reserve(cached.size());
+        for(int i : cached) {
+            if(i >= 0 && i < NumPart && P[i].Mass > 0.0 && P[i].ML_IslandID == d.island_id && P[i].ML_IslandGen == d.gen) {
                 loc_idx.push_back(i);
             }
         }
@@ -1921,7 +2341,7 @@ void ml_local_islands_snapshot_begin(void)
             }
         } else if(d.tier == 2) {
             for(int i : loc_idx) {g_snap_backup.push_back({i, P[i].Pos, P[i].Vel});}
-            solve_island_smooth_kdk_local(d, loc_idx, (long long)All.Ti_Current, false, nullptr);
+            solve_island_smooth_kdk_local(d, loc_idx, (long long)All.Ti_Current);
         } else {
             std::vector<IslandMemberRec> pack;
             std::vector<int> loc_idx_g;
@@ -1965,13 +2385,16 @@ void ml_local_islands_refresh_ext_accel_before_kick2(void)
     }
     if(!any_due) {return;}
 
+    ensure_local_index_cache();
     std::vector<std::vector<int>> due_loc(g_isl.n_islands);
-    for(int i = 0; i < NumPart; i++) {
-        const unsigned int iid = P[i].ML_IslandID;
-        if(iid > 0u && (int)iid <= g_isl.n_islands && P[i].Mass > 0.0) {
-            const LocalIslandDesc &d = g_isl.islands[iid - 1];
-            if(d.active && d.closed && All.Ti_Current >= d.ti_close && P[i].ML_IslandGen == d.gen) {
-                due_loc[iid - 1].push_back(i);
+    for(int k = 0; k < g_isl.n_islands; k++) {
+        const LocalIslandDesc &d = g_isl.islands[k];
+        if(!d.active || !d.closed || All.Ti_Current < d.ti_close) {continue;}
+        const auto &cached = g_idx_cache.members[k];
+        due_loc[k].reserve(cached.size());
+        for(int i : cached) {
+            if(i >= 0 && i < NumPart && P[i].Mass > 0.0 && P[i].ML_IslandID == d.island_id && P[i].ML_IslandGen == d.gen) {
+                due_loc[k].push_back(i);
             }
         }
     }
