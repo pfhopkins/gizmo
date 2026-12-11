@@ -212,6 +212,7 @@ struct GradientsSpec
 #else
     static constexpr bool           uses_ghost_writeback       = false;
     static constexpr bool           uses_ghost_write_detector  = false;
+    static constexpr bool           mode_a_hbm_ro_mirror       = true; /* not with the pair count: the kernel then writes neighbours */
 #endif
 
 #if !defined(MHD_CONSTRAINED_GRADIENT) && !defined(METALS_EXACT_PAIRWISE_EXCHANGE) /* with the pair count the kernel writes neighbours, which the audit below does not cover */
@@ -917,6 +918,7 @@ struct GradientsIterSpec
     static constexpr SidxCacheKind  sidx_cache_kind            = SidxCacheKind::GasOnly;
     static constexpr bool           uses_ghost_writeback       = false;
     static constexpr bool           uses_ghost_write_detector  = false;
+    static constexpr bool           mode_a_hbm_ro_mirror       = true;
 
     using CallScalars   = NlrCommonScalars;
     using ActiveData    = GradientsActiveData;

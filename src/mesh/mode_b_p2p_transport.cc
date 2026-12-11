@@ -74,6 +74,7 @@ void BoundedPeerExchangeCore::exchange_counts(const int *counts_to_peer, double 
     reply_recv_peer.clear();
     reqs_reply_send.clear();
     reply_send_group_start.clear();
+    reply_recvs_done = false;
     next_peer = 0;
     if(nt <= 1) {return;}
 
@@ -168,6 +169,22 @@ void BoundedPeerExchangeCore::wait_group_replies(int ticket)
     MPI_Waitall(last - first, reqs_reply_send.data() + first, MPI_STATUSES_IGNORE);
 }
 
+void BoundedPeerExchangeCore::progress()
+{
+    int flag = 0;
+    if(!reqs_query_send.empty()) {
+        MPI_Testall((int) reqs_query_send.size(), reqs_query_send.data(), &flag, MPI_STATUSES_IGNORE);
+    }
+    if(!reqs_reply_send.empty()) {
+        MPI_Testall((int) reqs_reply_send.size(), reqs_reply_send.data(), &flag, MPI_STATUSES_IGNORE);
+    }
+    if(!reply_recvs_done && !reqs_reply_recv.empty()) {
+        reply_recv_status.resize(reqs_reply_recv.size());
+        MPI_Testall((int) reqs_reply_recv.size(), reqs_reply_recv.data(), &flag, reply_recv_status.data());
+        if(flag) {reply_recvs_done = true;}
+    }
+}
+
 void BoundedPeerExchangeCore::finish(size_t reply_bytes, double *dt_reply_finish_wait)
 {
     const double t0 = dt_reply_finish_wait ? MPI_Wtime() : 0.0;
@@ -175,8 +192,12 @@ void BoundedPeerExchangeCore::finish(size_t reply_bytes, double *dt_reply_finish
     /* Reply sends still in flight: waiting them here lets their completion overlap the
      * reply-recv wait below instead of blocking per group. */
     MPI_Waitall((int) reqs_reply_send.size(), reqs_reply_send.data(), MPI_STATUSES_IGNORE);
-    reply_recv_status.resize(reqs_reply_recv.size());
-    MPI_Waitall((int) reqs_reply_recv.size(), reqs_reply_recv.data(), reply_recv_status.data());
+    if(!reply_recvs_done) {
+        reply_recv_status.resize(reqs_reply_recv.size());
+        MPI_Waitall((int) reqs_reply_recv.size(), reqs_reply_recv.data(), reply_recv_status.data());
+    } else if(reqs_reply_recv.empty()) {
+        reply_recv_status.clear();
+    }
     if(dt_reply_finish_wait) {*dt_reply_finish_wait += MPI_Wtime() - t0;}
     for(size_t i = 0; i < reply_recv_status.size(); i++) {
         int got_bytes = 0;
@@ -198,6 +219,7 @@ void BoundedPeerExchangeCore::finish(size_t reply_bytes, double *dt_reply_finish
     reply_recv_peer.clear();
     reqs_reply_send.clear();
     reply_send_group_start.clear();
+    reply_recvs_done = false;
 }
 
 /* ---------------------------------------------------------------------------------------------------------- */

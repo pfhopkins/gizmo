@@ -354,6 +354,7 @@ enum class ModeBEvalOMP : int {
 struct NeighborLoopDeviceContextBase {
     struct particle_data *P;
     struct gas_cell_data *CellP;
+    struct particle_data *P_write = nullptr;   /* canonical live P when P/CellP point to a read-only HBM mirror */
     int                   num_total;
 
     /* Set by a Spec's populate_device_context when it could not obtain one of
@@ -525,6 +526,37 @@ constexpr ModeBEvalOMP nlr_spec_modeb_eval_omp() {
                   "every Spec declares its eval tier; a loop is never serialised by omission");
     return Spec::modeb_eval_omp;
 }
+
+/* Opt-in Mode-B Round-0 self-evaluation overlap: always permitted for
+ * BitwiseReadonly Specs, and also for EpsilonAtomic Specs (e.g. HydroForceSpec)
+ * whose j-writes are write-only atomics and declare modeb_allow_self_overlap = true. */
+template <typename Spec, typename = void>
+struct nlr_spec_modeb_allow_self_overlap_opt : std::false_type {};
+
+template <typename Spec>
+struct nlr_spec_modeb_allow_self_overlap_opt<
+    Spec, std::enable_if_t<Spec::modeb_allow_self_overlap>> : std::true_type {};
+
+template <typename Spec>
+inline constexpr bool nlr_spec_modeb_allow_self_overlap_v =
+    (nlr_spec_modeb_eval_omp<Spec>() == ModeBEvalOMP::BitwiseReadonly) ||
+    nlr_spec_modeb_allow_self_overlap_opt<Spec>::value;
+
+/* Opt-in Mode-A read-only HBM gas mirror: when true and particle storage is
+ * confirmed host-resident on a GPU build (CUDA system memory or confirmed HOST
+ * managed placement), run_mode_a may stage the live gas slices of P[] and CellP[]
+ * into device HBM for the duration of the pair kernel while keeping ctx.P_write
+ * bound to canonical P[] for any side-channel particle writes (e.g. wakeup). */
+template <typename Spec, typename = void>
+struct nlr_spec_mode_a_hbm_ro_mirror : std::false_type {};
+
+template <typename Spec>
+struct nlr_spec_mode_a_hbm_ro_mirror<
+    Spec, std::enable_if_t<Spec::mode_a_hbm_ro_mirror>> : std::true_type {};
+
+template <typename Spec>
+inline constexpr bool nlr_spec_mode_a_hbm_ro_mirror_v =
+    nlr_spec_mode_a_hbm_ro_mirror<Spec>::value;
 
 /* ============================================================================
  * ModeAPairAssignment — how a Mode-A pair kernel divides one CSR row.
