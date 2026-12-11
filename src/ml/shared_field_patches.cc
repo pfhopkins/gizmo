@@ -10,8 +10,10 @@
 #include <stdint.h>
 #include <math.h>
 #include <vector>
-#include <unordered_map>
 #include <algorithm>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
@@ -64,14 +66,48 @@ static void init_monomials(void)
     g_monos_init = true;
 }
 
+struct SfpKeyIdx
+{
+    int64_t ix, iy, iz;
+    int     tag;  /* ((ptype << 1) | pm_reg) << 16 | (qh & 0xFFFF) */
+    int     pidx;
+    double  dx;
+};
+
+static inline bool sfp_key_less(const SfpKeyIdx &a, const SfpKeyIdx &b)
+{
+    if(a.tag != b.tag) {return a.tag < b.tag;}
+    if(a.ix  != b.ix)  {return a.ix  < b.ix;}
+    if(a.iy  != b.iy)  {return a.iy  < b.iy;}
+    return a.iz < b.iz;
+}
+
+static inline bool sfp_key_same(const SfpKeyIdx &a, const SfpKeyIdx &b)
+{
+    return (a.tag == b.tag) && (a.ix == b.ix) && (a.iy == b.iy) && (a.iz == b.iz);
+}
+
+static std::vector<SfpKeyIdx>  g_keys;
 static std::vector<PatchEntry> g_patches;
 static std::vector<int>        g_synthesized_indices;
+static long long g_stat_elig_walks    = 0;
+static long long g_stat_unpatched     = 0;
 static long long g_stat_patches_tot   = 0;
 static long long g_stat_patches_acc   = 0;
 static long long g_stat_patches_rej   = 0;
 static long long g_stat_walks_saved   = 0;
 static long long g_stat_walks_anchors = 0;
 static long long g_stat_walks_fallb   = 0;
+static long long g_stat_rej_nan       = 0;
+static long long g_stat_rej_sink      = 0;
+static long long g_stat_rej_svd       = 0;
+static long long g_stat_rej_phi       = 0;
+static long long g_stat_rej_jerk      = 0;
+static long long g_stat_rej_acc       = 0;
+static long long g_stat_rej_tid       = 0;
+static double    g_time_sel           = 0.0;
+static double    g_time_fit           = 0.0;
+static double    g_time_fb            = 0.0;
 
 static inline Vec3<double> sfp_min_image(const Vec3<double> &a, const Vec3<double> &b)
 {
@@ -82,17 +118,6 @@ static inline Vec3<double> sfp_min_image(const Vec3<double> &a, const Vec3<doubl
     NEAREST_XYZ(dx, dy, dz, -1);
 #endif
     return Vec3<double>{dx, dy, dz};
-}
-
-static inline uint64_t hash_patch_key(int ptype, int qh, int64_t ix, int64_t iy, int64_t iz)
-{
-    uint64_t h = (uint64_t)(ptype & 0x7) | ((uint64_t)(qh & 0xFF) << 3);
-    h ^= (uint64_t)ix * 0x9e3779b97f4a7c15ULL;
-    h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    h ^= (uint64_t)iy * 0x94d049bb133111ebULL;
-    h = (h ^ (h >> 27)) * 0x94d049bb133111ebULL;
-    h ^= (uint64_t)iz * 0x9e3779b97f4a7c15ULL;
-    return h ^ (h >> 31);
 }
 
 static inline bool is_sfp_eligible(int i)
@@ -238,19 +263,13 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
     const int n_act = (int)ActiveParticleList.size();
     if(n_act < ML_SFP_MIN_POP) {return;}
 
-    /* Hash active eligible collisionless particles into (type, h_bin, 0.20*h cube) buckets. */
-    struct Bucket {
-        int ptype;
-        int qh;
-        int pm_reg;
-        int64_t ix, iy, iz;
-        double dx;
-        std::vector<int> idx;
+    const double t0 = my_second();
+    static constexpr double kPow2Quarter[4] = {
+        1.0, 1.1892071150027210667, 1.4142135623730950488, 1.6817928305074290861
     };
-    std::unordered_map<uint64_t, int> bucket_map;
-    bucket_map.reserve((size_t)std::min(n_act, 65536));
-    std::vector<Bucket> buckets;
 
+    /* Flat zero-allocation key extraction (avoids unordered_map & per-bucket vector heap thrashing). */
+    g_keys.clear();
     for(int ii = 0; ii < n_act; ii++) {
         const int i = ActiveParticleList[ii];
         if(processed_flag[i]) {continue;}
@@ -259,8 +278,7 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
         const double h = particle_h_soft(i);
         if(!(h > 0.0) || !std::isfinite(h)) {continue;}
         const int qh = (int)floor(4.0 * log2(h));
-        /* Use the exact quantized h_grid for every particle in bucket qh so all members share one identical cube width. */
-        const double dx = ML_SFP_PATCH_FRAC * pow(2.0, 0.25 * (double)qh);
+        const double dx = ML_SFP_PATCH_FRAC * ldexp(kPow2Quarter[qh & 3], qh >> 2);
         const double inv_dx = 1.0 / dx;
         const int64_t ix = (int64_t)floor(P[i].Pos[0] * inv_dx);
         const int64_t iy = (int64_t)floor(P[i].Pos[1] * inv_dx);
@@ -270,49 +288,52 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
 #else
         const int pm_reg = 0;
 #endif
-        const uint64_t key = hash_patch_key((P[i].Type << 1) | pm_reg, qh, ix, iy, iz);
-        auto it = bucket_map.find(key);
-        if(it == bucket_map.end()) {
-            const int bid = (int)buckets.size();
-            bucket_map.emplace(key, bid);
-            Bucket b;
-            b.ptype = P[i].Type; b.qh = qh; b.pm_reg = pm_reg; b.ix = ix; b.iy = iy; b.iz = iz; b.dx = dx;
-            b.idx.push_back(i);
-            buckets.push_back(std::move(b));
-        } else {
-            Bucket &b = buckets[it->second];
-            /* Guard against 64-bit hash collision by checking exact bucket coordinates & PM regime. */
-            if(b.ptype == P[i].Type && b.qh == qh && b.pm_reg == pm_reg && b.ix == ix && b.iy == iy && b.iz == iz) {
-                b.idx.push_back(i);
-            }
-        }
+        const int tag = (((P[i].Type << 1) | pm_reg) << 16) | ((qh + 32768) & 0xFFFF);
+        g_keys.push_back(SfpKeyIdx{ix, iy, iz, tag, i, dx});
     }
 
-    for(auto &b : buckets) {
-        const int np = (int)b.idx.size();
-        if(np < ML_SFP_MIN_POP) {continue;}
+    const int n_elig = (int)g_keys.size();
+    g_stat_elig_walks += (long long)n_elig;
+    if(n_elig < ML_SFP_MIN_POP) {
+        g_stat_unpatched += (long long)n_elig;
+        g_time_sel += timediff(t0, my_second());
+        return;
+    }
+
+    std::sort(g_keys.begin(), g_keys.end(), sfp_key_less);
+
+    std::vector<unsigned char> is_anch;
+    std::vector<double> min_d2;
+    int run_start = 0;
+    while(run_start < n_elig) {
+        int run_end = run_start + 1;
+        while(run_end < n_elig && sfp_key_same(g_keys[run_start], g_keys[run_end])) {run_end++;}
+        const int np = run_end - run_start;
+        if(np < ML_SFP_MIN_POP) {
+            g_stat_unpatched += (long long)np;
+            run_start = run_end;
+            continue;
+        }
 
         /* Choose anchor 0 closest to patch centroid, then 9 farthest-spaced anchors (8 fit + 2 holdout). */
-        const Vec3<double> ref = P[b.idx[0]].Pos;
+        const Vec3<double> ref = P[g_keys[run_start].pidx].Pos;
         Vec3<double> dsum{0.0, 0.0, 0.0};
-        for(int k = 0; k < np; k++) {dsum += sfp_min_image(P[b.idx[k]].Pos, ref);}
+        for(int k = 0; k < np; k++) {dsum += sfp_min_image(P[g_keys[run_start + k].pidx].Pos, ref);}
         const Vec3<double> cen = ref + dsum * (1.0 / (double)np);
 
         int best0 = 0;
         double d0_min = 1.0e300;
         for(int k = 0; k < np; k++) {
-            const double d2 = sfp_min_image(P[b.idx[k]].Pos, cen).norm_sq();
+            const double d2 = sfp_min_image(P[g_keys[run_start + k].pidx].Pos, cen).norm_sq();
             if(d2 < d0_min) {d0_min = d2; best0 = k;}
         }
 
         PatchEntry pe;
-        pe.dx_scale = b.dx;
-        std::vector<unsigned char> is_anch(np, 0);
-        std::vector<double> min_d2(np, 1.0e300);
-        int chosen[ML_SFP_N_ANCH];
-        chosen[0] = best0;
+        pe.dx_scale = g_keys[run_start].dx;
+        is_anch.assign(np, 0);
+        min_d2.assign(np, 1.0e300);
         is_anch[best0] = 1;
-        pe.anchors[0] = b.idx[best0];
+        pe.anchors[0] = g_keys[run_start + best0].pidx;
 
         for(int a = 1; a < ML_SFP_N_ANCH; a++) {
             const Vec3<double> &pa = P[pe.anchors[a - 1]].Pos;
@@ -320,26 +341,27 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
             double best_d2 = -1.0;
             for(int k = 0; k < np; k++) {
                 if(is_anch[k]) {continue;}
-                const double d2 = sfp_min_image(P[b.idx[k]].Pos, pa).norm_sq();
+                const double d2 = sfp_min_image(P[g_keys[run_start + k].pidx].Pos, pa).norm_sq();
                 if(d2 < min_d2[k]) {min_d2[k] = d2;}
                 if(min_d2[k] > best_d2) {best_d2 = min_d2[k]; best_k = k;}
             }
             if(best_k < 0) {break;}
-            chosen[a] = best_k;
             is_anch[best_k] = 1;
-            pe.anchors[a] = b.idx[best_k];
+            pe.anchors[a] = g_keys[run_start + best_k].pidx;
         }
 
         pe.skipped.reserve(np - ML_SFP_N_ANCH);
         for(int k = 0; k < np; k++) {
             if(!is_anch[k]) {
-                const int pidx = b.idx[k];
+                const int pidx = g_keys[run_start + k].pidx;
                 pe.skipped.push_back(pidx);
                 processed_flag[pidx] = 1; /* skip in primary GPU/CPU walk */
             }
         }
         g_patches.push_back(std::move(pe));
+        run_start = run_end;
     }
+    g_time_sel += timediff(t0, my_second());
 }
 
 /* Called right after the primary Ewald_iter == 0 walk finishes, BEFORE All.G / PM / analytic finalization.
@@ -350,34 +372,39 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
     const int n_patches = (int)g_patches.size();
     if(n_patches == 0) {return 0;}
 
+    const double t0 = my_second();
     int n_fallback = 0;
+    long long s_tot = 0, s_acc = 0, s_rej = 0, s_saved = 0, s_anch = 0, s_fallb = 0;
+    long long r_nan = 0, r_sink = 0, r_svd = 0, r_phi = 0, r_jerk = 0, r_acc = 0, r_tid = 0;
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) if(n_patches >= 4) \
+    reduction(+:n_fallback,s_tot,s_acc,s_rej,s_saved,s_anch,s_fallb,r_nan,r_sink,r_svd,r_phi,r_jerk,r_acc,r_tid)
+#endif
     for(int p = 0; p < n_patches; p++) {
         const PatchEntry &pe = g_patches[p];
-        g_stat_patches_tot++;
-        g_stat_walks_anchors += ML_SFP_N_ANCH;
+        s_tot++;
+        s_anch += ML_SFP_N_ANCH;
 
         const int i0 = pe.anchors[0];
         const Vec3<double> x0 = P[i0].Pos;
         const double scale = pe.dx_scale;
         const double inv_scale = 1.0 / scale;
 
-        /* Assemble 34x34 normal equations ATA * coef = ATb from 8 fit anchors' (GravAccel, tidal_tensorps).
-         * Add each anchor's missing zero-separation self-tidal term T_self = -m * kernel_gravity(0, 1/h, 1/h^3, 1) * I
-         * so all anchors sample the exact same common smooth field (Codex r19 P0-2). */
         double ATA[ML_SFP_N_PARAMS][ML_SFP_N_PARAMS];
         double ATb[ML_SFP_N_PARAMS];
         memset(ATA, 0, sizeof(ATA));
         memset(ATb, 0, sizeof(ATb));
 
         double a_rms2 = 0.0, T_rms2 = 0.0;
-        bool inputs_finite = true;
+        int rej_reason = 0; /* 0=ok, 1=nan, 2=sink, 3=svd, 4=phi, 5=jerk, 6=acc, 7=tid */
         for(int a = 0; a < ML_SFP_N_ANCH; a++) {
             const int idx = pe.anchors[a];
             const double an2 = P[idx].GravAccel.norm_sq();
             const double t00 = P[idx].tidal_tensorps[0][0], t11 = P[idx].tidal_tensorps[1][1], t22 = P[idx].tidal_tensorps[2][2];
             const double t01 = P[idx].tidal_tensorps[0][1], t02 = P[idx].tidal_tensorps[0][2], t12 = P[idx].tidal_tensorps[1][2];
             const double tn2 = t00*t00 + t11*t11 + t22*t22 + 2.0*(t01*t01 + t02*t02 + t12*t12);
-            if(!std::isfinite(an2) || !std::isfinite(tn2)) {inputs_finite = false; break;}
+            if(!std::isfinite(an2) || !std::isfinite(tn2)) {rej_reason = 1; break;}
             a_rms2 += an2;
             T_rms2 += tn2;
         }
@@ -385,72 +412,70 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
         const double T_rms = sqrt(std::max(T_rms2 / (double)ML_SFP_N_ANCH, 1.0e-30));
 
 #ifdef SINK_CALC_DISTANCES
-        /* Verify all 10 anchors share the same well-separated nearest sink (Min_Distance_to_Sink > 5*scale),
-         * so exact nearest-sink displacement Min_xyz_to_Sink = Min_xyz(0) + (Pos - x0) holds for all skipped members. */
-        bool sink_ok = true;
         const double d_sink0 = P[i0].Min_Distance_to_Sink;
         const Vec3<double> xyz_sink0 = P[i0].Min_xyz_to_Sink;
         const bool has_any_sink = (d_sink0 < 0.5 * MAX_REAL_NUMBER && std::isfinite(d_sink0));
-        if(has_any_sink) {
-            if(d_sink0 <= 5.0 * scale) {sink_ok = false;}
+        if(rej_reason == 0 && has_any_sink) {
+            bool sink_ok = (d_sink0 > 5.0 * scale);
             for(int a = 1; sink_ok && a < ML_SFP_N_ANCH; a++) {
                 const int idx = pe.anchors[a];
                 if(!(P[idx].Min_Distance_to_Sink > 5.0 * scale)) {sink_ok = false; break;}
                 const Vec3<double> pred_xyz = xyz_sink0 + sfp_min_image(P[idx].Pos, x0);
                 if((P[idx].Min_xyz_to_Sink - pred_xyz).norm() > 0.01 * d_sink0) {sink_ok = false; break;}
             }
+            if(!sink_ok) {rej_reason = 2;}
         }
-        if(!sink_ok) {inputs_finite = false;}
 #endif
 
-        for(int a = 0; a < ML_SFP_N_FIT; a++) {
-            const int idx = pe.anchors[a];
-            const Vec3<double> u = sfp_min_image(P[idx].Pos, x0) * inv_scale;
-            double Pval[ML_SFP_N_PARAMS], G[3][ML_SFP_N_PARAMS], H[6][ML_SFP_N_PARAMS];
-            eval_basis_point(u, Pval, G, H);
-
-            const double h_a = particle_h_soft(idx);
-            const double hinv = 1.0 / h_a;
-            const double T_self = -P[idx].Mass * kernel_gravity(0.0, hinv, hinv*hinv*hinv, 1);
-
-            const double acc_rhs[3] = {P[idx].GravAccel[0], P[idx].GravAccel[1], P[idx].GravAccel[2]};
-            const double tid_rhs[6] = {
-                0.5 * scale * (P[idx].tidal_tensorps[0][0] + T_self),
-                0.5 * scale * (P[idx].tidal_tensorps[1][1] + T_self),
-                0.5 * scale * (P[idx].tidal_tensorps[2][2] + T_self),
-                0.5 * scale *  P[idx].tidal_tensorps[0][1],
-                0.5 * scale *  P[idx].tidal_tensorps[0][2],
-                0.5 * scale *  P[idx].tidal_tensorps[1][2]
-            };
-
-            for(int r = 0; r < 3; r++) {
-                for(int c1 = 0; c1 < ML_SFP_N_PARAMS; c1++) {
-                    const double g1 = G[r][c1];
-                    if(g1 == 0.0) {continue;}
-                    ATb[c1] += g1 * acc_rhs[r];
-                    for(int c2 = c1; c2 < ML_SFP_N_PARAMS; c2++) {ATA[c1][c2] += g1 * G[r][c2];}
-                }
-            }
-            for(int r = 0; r < 6; r++) {
-                for(int c1 = 0; c1 < ML_SFP_N_PARAMS; c1++) {
-                    const double h1 = 0.5 * H[r][c1];
-                    if(h1 == 0.0) {continue;}
-                    ATb[c1] += h1 * tid_rhs[r];
-                    for(int c2 = c1; c2 < ML_SFP_N_PARAMS; c2++) {ATA[c1][c2] += h1 * (0.5 * H[r][c2]);}
-                }
-            }
-        }
-        for(int c1 = 0; c1 < ML_SFP_N_PARAMS; c1++) {
-            for(int c2 = 0; c2 < c1; c2++) {ATA[c1][c2] = ATA[c2][c1];}
-        }
-
         double coef[ML_SFP_N_PARAMS], cond = 1.0e30;
-        bool ok = inputs_finite && solve_spd_jacobi(ATA, ATb, coef, cond);
+        if(rej_reason == 0) {
+            for(int a = 0; a < ML_SFP_N_FIT; a++) {
+                const int idx = pe.anchors[a];
+                const Vec3<double> u = sfp_min_image(P[idx].Pos, x0) * inv_scale;
+                double Pval[ML_SFP_N_PARAMS], G[3][ML_SFP_N_PARAMS], H[6][ML_SFP_N_PARAMS];
+                eval_basis_point(u, Pval, G, H);
+
+                const double h_a = particle_h_soft(idx);
+                const double hinv = 1.0 / h_a;
+                const double T_self = -P[idx].Mass * kernel_gravity(0.0, hinv, hinv*hinv*hinv, 1);
+
+                const double acc_rhs[3] = {P[idx].GravAccel[0], P[idx].GravAccel[1], P[idx].GravAccel[2]};
+                const double tid_rhs[6] = {
+                    0.5 * scale * (P[idx].tidal_tensorps[0][0] + T_self),
+                    0.5 * scale * (P[idx].tidal_tensorps[1][1] + T_self),
+                    0.5 * scale * (P[idx].tidal_tensorps[2][2] + T_self),
+                    0.5 * scale *  P[idx].tidal_tensorps[0][1],
+                    0.5 * scale *  P[idx].tidal_tensorps[0][2],
+                    0.5 * scale *  P[idx].tidal_tensorps[1][2]
+                };
+
+                for(int r = 0; r < 3; r++) {
+                    for(int c1 = 0; c1 < ML_SFP_N_PARAMS; c1++) {
+                        const double g1 = G[r][c1];
+                        if(g1 == 0.0) {continue;}
+                        ATb[c1] += g1 * acc_rhs[r];
+                        for(int c2 = c1; c2 < ML_SFP_N_PARAMS; c2++) {ATA[c1][c2] += g1 * G[r][c2];}
+                    }
+                }
+                for(int r = 0; r < 6; r++) {
+                    for(int c1 = 0; c1 < ML_SFP_N_PARAMS; c1++) {
+                        const double h1 = 0.5 * H[r][c1];
+                        if(h1 == 0.0) {continue;}
+                        ATb[c1] += h1 * tid_rhs[r];
+                        for(int c2 = c1; c2 < ML_SFP_N_PARAMS; c2++) {ATA[c1][c2] += h1 * (0.5 * H[r][c2]);}
+                    }
+                }
+            }
+            for(int c1 = 0; c1 < ML_SFP_N_PARAMS; c1++) {
+                for(int c2 = 0; c2 < c1; c2++) {ATA[c1][c2] = ATA[c2][c1];}
+            }
+            if(!solve_spd_jacobi(ATA, ATb, coef, cond)) {rej_reason = 3;}
+        }
 
         /* Verify against the 2 independent holdout anchors (acceleration, tidal tensor, and potential/jerk if enabled)! */
 #ifdef EVALPOTENTIAL
         double phi0 = 0.0;
-        if(ok) {
+        if(rej_reason == 0) {
             double phi0_sum = 0.0, phi_rms2 = 0.0;
             for(int a = 0; a < ML_SFP_N_FIT; a++) {
                 const int idx = pe.anchors[a];
@@ -467,7 +492,7 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
             }
             phi0 = phi0_sum / (double)ML_SFP_N_FIT;
             const double phi_rms = sqrt(std::max(phi_rms2 / (double)ML_SFP_N_FIT, 1.0e-30));
-            for(int h_k = ML_SFP_N_FIT; ok && h_k < ML_SFP_N_ANCH; h_k++) {
+            for(int h_k = ML_SFP_N_FIT; rej_reason == 0 && h_k < ML_SFP_N_ANCH; h_k++) {
                 const int idx = pe.anchors[h_k];
                 const Vec3<double> u = sfp_min_image(P[idx].Pos, x0) * inv_scale;
                 double Pval[ML_SFP_N_PARAMS], G[3][ML_SFP_N_PARAMS], H[6][ML_SFP_N_PARAMS];
@@ -479,15 +504,13 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
                 const double phi_self = P[idx].Mass * kernel_gravity(0.0, hinv, hinv*hinv*hinv, -1);
                 const double phi_pred = (phi0 - scale * psi) - phi_self;
                 const double ep = fabs(phi_pred - P[idx].Potential) / phi_rms;
-                if(!std::isfinite(ep) || ep > ML_SFP_ACC_TOL) {ok = false;}
+                if(!std::isfinite(ep) || ep > ML_SFP_ACC_TOL) {rej_reason = 4;}
             }
         }
 #endif
 #ifdef COMPUTE_JERK_IN_GRAVTREE
-        /* Fit 4-parameter linear Eulerian jerk j_eul(u) = j0 + J1 * u to 8 anchors' (GravJerk - T * v),
-         * then reconstruct exact target-velocity jerk j_i = j_eul(u_i) + T_pred(u_i) * v_i (preserves ATFU natively!). */
         double j_coef[3][4] = {{0}};
-        if(ok) {
+        if(rej_reason == 0) {
             double AJ[4][4] = {{0}}, rhsJ[3][4] = {{0}};
             double j_rms2 = 0.0;
             for(int a = 0; a < ML_SFP_N_ANCH; a++) {j_rms2 += P[pe.anchors[a]].GravJerk.norm_sq();}
@@ -508,7 +531,6 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
                 }
             }
             for(int r = 0; r < 4; r++) {AJ[r][r] += 1.0e-10;}
-            /* Solve 4x4 Gaussian elimination for all 3 components simultaneously. */
             double M4[4][7];
             for(int r = 0; r < 4; r++) {
                 for(int c = 0; c < 4; c++) {M4[r][c] = AJ[r][c];}
@@ -556,10 +578,10 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
                     if(!std::isfinite(ej) || ej > 0.05) {jok = false;}
                 }
             }
-            if(!jok) {ok = false;}
+            if(!jok) {rej_reason = 5;}
         }
 #endif
-        if(ok) {
+        if(rej_reason == 0) {
             double max_ea = 0.0, max_eT = 0.0;
             for(int h_k = ML_SFP_N_FIT; h_k < ML_SFP_N_ANCH; h_k++) {
                 const int idx = pe.anchors[h_k];
@@ -581,7 +603,7 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
                 const double day = ap[1] - P[idx].GravAccel[1];
                 const double daz = ap[2] - P[idx].GravAccel[2];
                 const double ea = sqrt(dax*dax + day*day + daz*daz) / a_rms;
-                if(!std::isfinite(ea)) {ok = false; break;}
+                if(!std::isfinite(ea)) {rej_reason = 6; break;}
                 if(ea > max_ea) {max_ea = ea;}
 
                 const double dt00 = hp[0]*inv_scale - T_self - P[idx].tidal_tensorps[0][0];
@@ -591,24 +613,33 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
                 const double dt02 = hp[4]*inv_scale - P[idx].tidal_tensorps[0][2];
                 const double dt12 = hp[5]*inv_scale - P[idx].tidal_tensorps[1][2];
                 const double eT = sqrt(dt00*dt00 + dt11*dt11 + dt22*dt22 + 2.0*(dt01*dt01 + dt02*dt02 + dt12*dt12)) / T_rms;
-                if(!std::isfinite(eT)) {ok = false; break;}
+                if(!std::isfinite(eT)) {rej_reason = 7; break;}
                 if(eT > max_eT) {max_eT = eT;}
             }
-            if(!ok || !(max_ea <= ML_SFP_ACC_TOL && max_eT <= ML_SFP_TID_TOL)) {ok = false;}
+            if(rej_reason == 0) {
+                if(!(max_ea <= ML_SFP_ACC_TOL)) {rej_reason = 6;}
+                else if(!(max_eT <= ML_SFP_TID_TOL)) {rej_reason = 7;}
+            }
         }
 
-        if(!ok) {
-            /* Rejected: unmask ONLY the interior targets for fallback walk (10 anchors stay walked!). */
-            g_stat_patches_rej++;
+        if(rej_reason != 0) {
+            s_rej++;
+            if(rej_reason == 1)      {r_nan++;}
+            else if(rej_reason == 2) {r_sink++;}
+            else if(rej_reason == 3) {r_svd++;}
+            else if(rej_reason == 4) {r_phi++;}
+            else if(rej_reason == 5) {r_jerk++;}
+            else if(rej_reason == 6) {r_acc++;}
+            else                     {r_tid++;}
             for(int idx : pe.skipped) {processed_flag[idx] = 0;}
             n_fallback += (int)pe.skipped.size();
-            g_stat_walks_fallb += (long long)pe.skipped.size();
+            s_fallb += (long long)pe.skipped.size();
             continue;
         }
 
         /* ACCEPTED! Synthesize (GravAccel, tidal_tensorps, Potential, GravJerk, SinkDist) for all interior targets. */
-        g_stat_patches_acc++;
-        g_stat_walks_saved += (long long)pe.skipped.size();
+        s_acc++;
+        s_saved += (long long)pe.skipped.size();
         for(int idx : pe.skipped) {
             const Vec3<double> dx_rel = sfp_min_image(P[idx].Pos, x0);
             const Vec3<double> u = dx_rel * inv_scale;
@@ -670,20 +701,50 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
 #endif
         }
     }
+    g_stat_patches_tot   += s_tot;
+    g_stat_patches_acc   += s_acc;
+    g_stat_patches_rej   += s_rej;
+    g_stat_walks_saved   += s_saved;
+    g_stat_walks_anchors += s_anch;
+    g_stat_walks_fallb   += s_fallb;
+    g_stat_rej_nan       += r_nan;
+    g_stat_rej_sink      += r_sink;
+    g_stat_rej_svd       += r_svd;
+    g_stat_rej_phi       += r_phi;
+    g_stat_rej_jerk      += r_jerk;
+    g_stat_rej_acc       += r_acc;
+    g_stat_rej_tid       += r_tid;
     g_patches.clear();
+    g_time_fit += timediff(t0, my_second());
     return n_fallback;
+}
+
+void ml_sfp_record_fallback_time(double dt_sec)
+{
+    g_time_fb += dt_sec;
 }
 
 static void ml_sfp_print_summary(void)
 {
-    long long loc[6] = {g_stat_patches_tot, g_stat_patches_acc, g_stat_patches_rej,
-                        g_stat_walks_saved, g_stat_walks_anchors, g_stat_walks_fallb};
-    long long glob[6] = {0};
-    MPI_Reduce(loc, glob, 6, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
-    if(ThisTask == 0 && (glob[0] > 0 || glob[3] > 0)) {
-        printf("ML_SHARED_FIELD_PATCHES summary: patches=%lld (acc=%lld rej=%lld) "
-               "walks_saved=%lld walks_anchors=%lld walks_fallback=%lld\n",
-               glob[0], glob[1], glob[2], glob[3], glob[4], glob[5]);
+    long long loc[15] = {
+        g_stat_patches_tot, g_stat_patches_acc, g_stat_patches_rej,
+        g_stat_walks_saved, g_stat_walks_anchors, g_stat_walks_fallb,
+        g_stat_elig_walks, g_stat_unpatched,
+        g_stat_rej_nan, g_stat_rej_sink, g_stat_rej_svd, g_stat_rej_phi,
+        g_stat_rej_jerk, g_stat_rej_acc, g_stat_rej_tid
+    };
+    long long glob[15] = {0};
+    MPI_Reduce(loc, glob, 15, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+    double tloc[3] = {g_time_sel, g_time_fit, g_time_fb};
+    double tmax[3] = {0.0, 0.0, 0.0};
+    MPI_Reduce(tloc, tmax, 3, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+    if(ThisTask == 0 && (glob[0] > 0 || glob[6] > 0)) {
+        printf("ML_SHARED_FIELD_PATCHES summary: patches=%lld (acc=%lld rej=%lld [nan=%lld sink=%lld svd=%lld phi=%lld jerk=%lld acc=%lld tid=%lld]) "
+               "walks(elig=%lld unpatch=%lld anch=%lld saved=%lld fallb=%lld) maxrank_s(sel=%.2f fit=%.2f fb=%.2f)\n",
+               glob[0], glob[1], glob[2],
+               glob[8], glob[9], glob[10], glob[11], glob[12], glob[13], glob[14],
+               glob[6], glob[7], glob[4], glob[3], glob[5],
+               tmax[0], tmax[1], tmax[2]);
         fflush(stdout);
     }
 }
@@ -715,6 +776,7 @@ void ml_sfp_finalize(void)
 
 void ml_sfp_select_and_mask(unsigned char *processed_flag) { (void)processed_flag; }
 int  ml_sfp_fit_and_fill(unsigned char *processed_flag)    { (void)processed_flag; return 0; }
+void ml_sfp_record_fallback_time(double dt_sec)            { (void)dt_sec; }
 void ml_sfp_post_finalize(void) {}
 void ml_sfp_finalize(void)
 {

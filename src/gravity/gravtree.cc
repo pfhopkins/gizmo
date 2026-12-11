@@ -476,6 +476,9 @@ gravity_walk_attempt:
         if(Ewald_iter == 0) {timetree1 += timediff(tstart, tend);}
         else                {timetree2 += timediff(tstart, tend);}
         gravity_walk_workspace_allocate(host_candidates);
+#ifdef ML_SHARED_FIELD_PATCHES
+        bool sfp_fit_done = (Ewald_iter != 0);
+#endif
 
         do /* primary point-element loop */
         {
@@ -539,6 +542,42 @@ gravity_walk_attempt:
              * point, the GIZMO_GPU_ARENA_DEBUG=1 byte-compare guard will abort
              * with the site name -- rely on that trip wire instead of a
              * cargo-cult invalidate. */
+#ifdef ML_SHARED_FIELD_PATCHES
+            if(!sfp_fit_done && NextParticle >= (int)ActiveParticleList.size())
+            {
+                sfp_fit_done = true;
+                const int sfp_fallback = ml_sfp_fit_and_fill(ProcessedFlag);
+                if(sfp_fallback > 0)
+                {
+                    const double t_fb0 = my_second();
+                    gravity_walk_workspace_free();
+                    tstart = my_second();
+                    int fb_host_candidates = 0;
+                    gpu_gravtree_walk_primary(&fb_host_candidates);
+                    tend = my_second(); timetree1 += timediff(tstart, tend);
+                    gravity_walk_workspace_allocate(fb_host_candidates);
+                    NextParticle = 0;
+                    BufferFullFlag = 0; Nexport = 0;
+                    tstart = my_second();
+#ifdef _OPENMP
+#pragma omp parallel
+#endif
+                    {
+#ifdef _OPENMP
+                        int mainthreadid = omp_get_thread_num();
+#else
+                        int mainthreadid = 0;
+#endif
+                        gravity_primary_loop(&mainthreadid);
+                    }
+                    tend = my_second(); timetree1 += timediff(tstart, tend);
+                    ml_sfp_record_fallback_time(timediff(t_fb0, tend));
+                    if(Nexport > 0) {
+                        gizmo_request_controlled_stop(914040, "gravtree(sfp_fallback): LET did not cover some targets' gravity", __FILE__, __LINE__, __FUNCTION__);
+                    }
+                }
+            }
+#endif
             if(NextParticle >= (int)ActiveParticleList.size()) {ndone_flag = 1;} else {ndone_flag = 0;} /* figure out if we are done with the particular active set here */
             tstart = my_second();
             MPI_Allreduce(&ndone_flag, &ndone, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD); /* call an allreduce to figure out if all tasks are also done here, otherwise we need to iterate */
@@ -547,40 +586,6 @@ gravity_walk_attempt:
         }
         while(ndone < NTask);
         gravity_walk_workspace_free();
-#ifdef ML_SHARED_FIELD_PATCHES
-        if(Ewald_iter == 0)
-        {
-            const int sfp_fallback = ml_sfp_fit_and_fill(ProcessedFlag);
-            if(sfp_fallback > 0)
-            {
-                tstart = my_second();
-                int fb_host_candidates = 0;
-                gpu_gravtree_walk_primary(&fb_host_candidates);
-                tend = my_second(); timetree1 += timediff(tstart, tend);
-                gravity_walk_workspace_allocate(fb_host_candidates);
-                NextParticle = 0;
-                BufferFullFlag = 0; Nexport = 0;
-                tstart = my_second();
-#ifdef _OPENMP
-#pragma omp parallel
-#endif
-                {
-#ifdef _OPENMP
-                    int mainthreadid = omp_get_thread_num();
-#else
-                    int mainthreadid = 0;
-#endif
-                    gravity_primary_loop(&mainthreadid);
-                }
-                tend = my_second(); timetree1 += timediff(tstart, tend);
-                if(Nexport > 0) {
-                    gizmo_request_controlled_stop(914040, "gravtree(sfp_fallback): LET did not cover some targets' gravity", __FILE__, __LINE__, __FUNCTION__);
-                }
-                gravity_walk_workspace_free();
-            }
-            gizmo_exit_bad_stop_if_requested("gravtree:sfp_fallback");
-        }
-#endif
     } /* Ewald_iter */
 
     /* Resolve this pass's import completeness.  Every rank left the loop above only once all of
