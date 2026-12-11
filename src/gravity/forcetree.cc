@@ -198,6 +198,11 @@ static int node_arrays_foreign_slots = 0;   /* foreign slots the node arrays wer
 int force_tree_remembered_foreign_slots(void) {return (int) ((remembered_foreign_slots < (long long) INT_MAX) ? remembered_foreign_slots : INT_MAX);}
 int force_treebuild_gravity(void)
 {
+#ifdef TRANSPORT_SUBCYCLE
+    /* Release idle retained transport HBM pool before any full gravity tree build (including
+     * in-call repair rebuilds) so the tree allocator gets full device headroom. */
+    hydro_substep_dev_pool_trim();
+#endif
     building_gravity_tree = 1;
     const int status = force_treebuild(NumPart, NULL);
     building_gravity_tree = 0;
@@ -532,6 +537,9 @@ integertime tree_lifetime_dti(void) {return g_tree_lifetime_dti;}
 double tree_lifetime_drift(void) {return g_tree_lifetime_drift;}
 
 
+static int force_exchange_pseudodata_total_leaves(int segments);
+static int force_exchange_pseudodata_preflight_local(int total_leaves);
+
 int force_treebuild(int npart, struct unbind_data *mp)
 {
     int flag;
@@ -717,41 +725,48 @@ let_build_attempt:
      *      pulled into SoA by gpu_nextnode_backup_suns inside
      *      force_treebuild_single. */
     /* The GPU tree-finalize steps below are rank-local; on failure they set
-     * a soft bad-stop and fall through the matched, topology-driven pseudo/
-     * LET collectives, which drain at the gravtree:after_treebuild poll
-     * before the GPU gravity walk reads any moments. */
-    if(gpu_topology_finalize_father(Numnodestree)  != 0) {endrun(90000065);}
+     * a soft bad-stop. Once a local stop is pending, skip all subsequent
+     * dependent finalize calls so invalid state cannot flow into downstream
+     * kernels (e.g. leaf_chain_materialize reading unthreaded Nextnode[]),
+     * while every rank meets at the single collective treebuild:after_leaf_materialize
+     * poll below before any downstream host/pseudo/LET work. */
+    if(!gizmo_controlled_stop_local_reason() && gpu_topology_finalize_father(Numnodestree) != 0) {endrun(90000065);}
     /* Every further member of a multi-particle leaf takes the same father as its head. Must precede
      * the moment pass, which accumulates through Father[] one particle at a time. */
-    if(gpu_leaf_chain_assign_fathers() != 0) {endrun(90000081);}
-    if(gpu_topology_finalize_sibling(Numnodestree) != 0) {endrun(90000066);}
+    if(!gizmo_controlled_stop_local_reason() && gpu_leaf_chain_assign_fathers() != 0) {endrun(90000081);}
+    if(!gizmo_controlled_stop_local_reason() && gpu_topology_finalize_sibling(Numnodestree) != 0) {endrun(90000066);}
     /* Cover the retained particles' true positions.  gpu_topology_finalize_father above is what
      * establishes the particle Father[] links this walks, and the pseudo-particle exchange further
      * down is what carries a grown top-leaf length to the other ranks, so it belongs between them. */
-    if(gpu_topology_grow_retained_paths() != 0) {endrun(90000090);}
+    if(!gizmo_controlled_stop_local_reason() && gpu_topology_grow_retained_paths() != 0) {endrun(90000090);}
     /* GPU kernel resets the ephemeral fields for all
      * nodes.  On the CPU path FUNR does this work inline; on the GPU path
      * FUNR is retired so the kernel takes its place.  Replaces a
      * host loop over Numnodestree -- the worst sparse-active scaling. */
-    if(gpu_node_reset_ephemeral(Numnodestree) != 0) {endrun(90000067);}
-    if(gpu_moment_refresh(-1) != 0) {endrun(90000068);}
-    if(gpu_nextnode_thread() != 0) {endrun(90000069);}
+    if(!gizmo_controlled_stop_local_reason() && gpu_node_reset_ephemeral(Numnodestree) != 0) {endrun(90000067);}
+    if(!gizmo_controlled_stop_local_reason() && gpu_moment_refresh(-1) != 0) {endrun(90000068);}
+    if(!gizmo_controlled_stop_local_reason() && gpu_nextnode_thread() != 0) {endrun(90000069);}
     /* Link each multi-particle leaf's members now that its successor is known. ⛔ Must run BEFORE the
      * writeback and the tree export below: the export enumerates a leaf by following these links, so
      * exporting an unlinked leaf would ship its first particle and silently omit the rest. */
-    if(gpu_leaf_chain_materialize() != 0) {endrun(90000079);}
-    if(gpu_topology_writeback_d_to_aos(Numnodestree) != 0) {endrun(90000070);}
+    if(!gizmo_controlled_stop_local_reason() && gpu_leaf_chain_materialize() != 0) {endrun(90000079);}
+    if(!gizmo_controlled_stop_local_reason() && gpu_topology_writeback_d_to_aos(Numnodestree) != 0) {endrun(90000070);}
     /* Mode B: GPU moment refresh writes scalar hmax but not per-type bands;
      * re-seed those host-side now. MUST run AFTER gpu_topology_writeback_d_to_aos
      * because force_refresh_hmax_per_type_host's Step 3 propagation walks via
      * Nodes[no].u.d.father, which is only valid post-writeback (the SoA→AoS
      * writeback overwrites the union slot from the build-time u.suns layout). */
-    force_refresh_hmax_per_type(Numnodestree, /*skip_internal_topnodes=*/1);
+    if(!gizmo_controlled_stop_local_reason()) {
+        force_refresh_hmax_per_type(Numnodestree, /*skip_internal_topnodes=*/1);
+    }
     /* set TOPLEVEL/INTERNAL_TOPLEVEL/DEPENDS bitflags in SoA
      * (and mirror to AoS for force_exchange_pseudodata / force_treeupdate_pseudos
      * which still run on CPU). */
-    int flag_failed = 0;
-    if(gpu_force_flag_localnodes() != 0) {endrun(90000071); flag_failed = 1;}
+    if(!gizmo_controlled_stop_local_reason() && gpu_force_flag_localnodes() != 0) {endrun(90000071);}
+    if(!gizmo_controlled_stop_local_reason()) {
+        (void) force_exchange_pseudodata_preflight_local(force_exchange_pseudodata_total_leaves(All.DomainSegmentsPerRank));
+    }
+    gizmo_exit_bad_stop_if_requested("treebuild:after_leaf_materialize");
     /* Non-blocking overlap: post the pseudo-data Iallgathervs first, then run the
      * LET MPI round concurrently, then wait/unpack pseudo-data and resum.
      * LET pack reads only LOCAL Nodes/Extnodes (which are already valid from
@@ -782,7 +797,7 @@ let_build_attempt:
      * collective). */
     long long flags_local[4], flags_any[4] = {0, 0, 0, 0};
     flags_local[0] = (let_status == LET_OVERFLOW_RETRYABLE) ? 1LL : 0LL;
-    flags_local[1] = ((let_status == LET_PACK_OOM) || (let_status == LET_ARENA_SHORT) || (let_status == LET_FOREIGN_STORAGE_SHORT) || (let_status == LET_UNPACK_INTERNAL) || (pseudo_status != 0) || flag_failed) ? 1LL : 0LL;
+    flags_local[1] = ((let_status == LET_PACK_OOM) || (let_status == LET_COVER_OOM) || (let_status == LET_ARENA_SHORT) || (let_status == LET_FOREIGN_STORAGE_SHORT) || (let_status == LET_UNPACK_INTERNAL) || (pseudo_status != 0)) ? 1LL : 0LL;
     /* Whether this is a build over the whole particle set, for the integrity check at the end.
        It rides here rather than in its own reduction, and must be reduced UNCONDITIONALLY: the
        predicate is rank-local, and SUBFIND calls force_treebuild(NumPartGroup, NULL) after an
@@ -799,7 +814,7 @@ let_build_attempt:
     {
         /* Non-retryable. The failing rank records the cause; pseudodata failures
          * already soft-stopped in force_exchange_pseudodata_post() or _complete(). Skip the
-         * foreign-moment scatter/finalize/resum; drains at gravtree:after_treebuild. */
+         * foreign-moment scatter/finalize/resum; drains below at treebuild:let_or_pseudo_hardfail. */
         if(let_status == LET_PACK_OOM)
         {
             printf("LET wire OOM on rank %d: ran out of memory reserving ghost-import (LET) transport buffers "
@@ -808,12 +823,15 @@ let_build_attempt:
                    ThisTask);
             fflush(stdout);
         }
-        /* LET_ARENA_SHORT and LET_FOREIGN_STORAGE_SHORT already reported themselves, from the rank
-         * that is actually short and with the sizes involved, at the point the shortfall was found.
-         * Every rank carries those statuses because the decision is collective, so anything printed
-         * here would print NTask times and say nothing the short rank has not said more precisely. */
-        if(let_status == LET_PACK_OOM || let_status == LET_ARENA_SHORT
+        /* LET_COVER_OOM, LET_ARENA_SHORT, and LET_FOREIGN_STORAGE_SHORT already reported themselves,
+         * from the rank that actually failed and with the sizes involved, at the point the shortfall
+         * was found. Every rank carries those statuses because the decision is collective, so anything
+         * printed here would print NTask times and say nothing the failing rank has not said more precisely. */
+        if(let_status == LET_PACK_OOM || let_status == LET_COVER_OOM || let_status == LET_ARENA_SHORT
            || let_status == LET_FOREIGN_STORAGE_SHORT || let_status == LET_UNPACK_INTERNAL) {endrun(90000072);}
+        /* Globally agreed hard failure (after pseudo completion): drain the controlled stop
+         * immediately so no caller (gravity, SUBFIND, two-point) sees a published valid tree. */
+        gizmo_exit_bad_stop_if_requested("treebuild:let_or_pseudo_hardfail");
     }
     else if(overflow_any)
     {
@@ -829,6 +847,7 @@ let_build_attempt:
                        LET_MAX_RETRY, ThisTask, foreign_needed, MaxForeignNodes, MaxNodes);
             fflush(stdout);
             endrun(90000062);   /* graceful drain; skip the foreign-moment steps */
+            gizmo_exit_bad_stop_if_requested("treebuild:let_retry_exhausted");
         }
         else
         {
@@ -867,8 +886,34 @@ let_build_attempt:
 #endif
             if(pseudo_ok && gpu_topnode_moment_resum() != 0) {endrun(90000074); pseudo_ok = 0;}
         }
+        /* Tree-integrity invariant (runs before publishing tree generation/validity).
+           The root node's count is re-accumulated across foreign domains above, so after
+           the resum it must equal the global particle number. A particle inserted under a
+           top node owned by another task is detached and appears in NO rank's tree. */
+        if(pseudo_ok && !not_whole_tree_any)
+        {
+            long long in_tree = (long long) Nodes[All.TreeNodeIndexBase].N_part;
+            if(in_tree != (long long) All.TotNumPart)
+            {
+                if(ThisTask == 0)
+                {
+                    printf("STOP: tree integrity check failed: root node holds %lld particles, expected %lld. "
+                           "Particles missing from the tree contribute to no rank's multipole moments, so the "
+                           "forces on everything else are wrong by their mass. Stopping.\n",
+                           in_tree, (long long) All.TotNumPart);
+                    fflush(stdout);
+                }
+                endrun(90000102);
+            }
+        }
+        /* Prepare host top-tree kick shadow for the upcoming generation BEFORE the
+         * collective pre-publish stop poll so any host OOM drains cleanly before
+         * publishing generation, reach map, or topology validity to callers. */
+        if(pseudo_ok && !gizmo_controlled_stop_local_reason()) {
+            force_kick_top_shadow_on_treebuild();
+        }
+        gizmo_exit_bad_stop_if_requested("treebuild:before_publish");
         g_force_treebuild_generation++;   /* topology + Father[] + node structure changed: before the map build, which reads the top-leaf map cached per generation */
-        force_kick_top_shadow_on_treebuild();   /* pre-size host top-tree kick shadow outside tiny-N kick paths */
         source_reach_map_build(!not_whole_tree_any && pseudo_ok);   /* closes the prior tree's gate account and arms the deferred post-density build */
         if(building_gravity_tree && !not_whole_tree_any && foreign_needed > remembered_foreign_slots)
         {
@@ -876,32 +921,6 @@ let_build_attempt:
                rarely instead of at every new high; a jump past that is taken as it stands, with no quarter on top. */
             const long long by_quarter = (5 * remembered_foreign_slots + 3) / 4;
             remembered_foreign_slots = (foreign_needed > by_quarter) ? foreign_needed : by_quarter;
-        }
-    }
-    /* Tree-integrity invariant. The root node's count is re-accumulated across foreign domains
-       above, so after the resum it must equal the global particle number. A particle inserted
-       under a top node owned by another task is detached and then appears in NO rank's tree:
-       absent from every multipole moment, contributing to no force, and otherwise silent. The
-       test is on the count rather than the mass because node masses are MyFloat, so one particle
-       lost in a million falls below the accumulated summation error. A failure stops the run: the
-       forces after it are wrong, and the count is exact, so there is no false positive to tolerate.
-       Every rank holds the same root count (the top-leaf counts are exchanged), so every rank
-       requests the stop. Group finding builds over subsets, whose root legitimately holds fewer,
-       hence the veto reduced above. */
-    if(!not_whole_tree_any)
-    {
-        long long in_tree = (long long) Nodes[All.TreeNodeIndexBase].N_part;
-        if(in_tree != (long long) All.TotNumPart)
-        {
-            if(ThisTask == 0)
-            {
-                printf("STOP: tree integrity check failed: root node holds %lld particles, expected %lld. "
-                       "Particles missing from the tree contribute to no rank's multipole moments, so the "
-                       "forces on everything else are wrong by their mass. Stopping.\n",
-                       in_tree, (long long) All.TotNumPart);
-                fflush(stdout);
-            }
-            endrun(90000102);
         }
     }
 
@@ -1442,8 +1461,8 @@ static int *pseudo_recvcounts_pending = NULL;
 static int *pseudo_recvoffset_pending = NULL;
 static int  pseudo_segments_pending = 0;
 
-static void force_exchange_pseudodata_post(int blocking);
-void force_exchange_pseudodata_issue(void) {force_exchange_pseudodata_post(0);}
+static void force_exchange_pseudodata_post(int blocking, int already_preflighted);
+void force_exchange_pseudodata_issue(void) {force_exchange_pseudodata_post(0, /*already_preflighted=*/1);}
 
 /* Packs all segments owned by each rank into one contiguous run per rank so the entire
  * topleaf moment exchange runs as ONE collective instead of All.DomainSegmentsPerRank
@@ -1451,7 +1470,41 @@ void force_exchange_pseudodata_issue(void) {force_exchange_pseudodata_post(0);}
  * blocking=1 (moment refresh), sparse >GIZMO_ALLGATHERV_P2P_SPARSE_BYTES, dense power-of-2
  * >GIZMO_ALLGATHERV_P2P_DENSE_BYTES, or >INT_MAX totals use gizmo_mpi_allgatherv_typed();
  * smaller/non-power-of-2 nonblocking dense calls overlap a single MPI_Iallgatherv(MPI_BYTE). */
-static void force_exchange_pseudodata_post(int blocking)
+static int pseudo_preflight_leaves = -1;
+
+static int force_exchange_pseudodata_total_leaves(int segments)
+{
+    int total_leaves = 0;
+    for(int ta = 0; ta < NTask; ta++)
+    {
+        for(int m = 0; m < segments; m++)
+        {
+            const int s = DomainStartList[ta * segments + m];
+            const int e = DomainEndList[ta * segments + m];
+            if(e >= s) {total_leaves += (e - s + 1);}
+        }
+    }
+    return total_leaves;
+}
+
+static int force_exchange_pseudodata_preflight_local(int total_leaves)
+{
+    pseudo_preflight_leaves = total_leaves;
+    const size_t n_dm = (size_t)(total_leaves > 0 ? total_leaves : 1);
+    const size_t dm_bytes = gizmo_mymalloc_rounded_size(n_dm * sizeof(struct DomainNODE));
+    const size_t rk_bytes = gizmo_mymalloc_rounded_size((size_t)NTask * sizeof(int));
+    const size_t need_bytes = dm_bytes + 3 * rk_bytes;
+    if(!gizmo_alloc_fits_this_rank(need_bytes, 4))
+    {
+        gizmo_request_controlled_stop(90000077,
+            "force_exchange_pseudodata_post: insufficient Base arena for DomainMoment staging",
+            __FILE__, __LINE__, __FUNCTION__);
+        return 0;
+    }
+    return 1;
+}
+
+static void force_exchange_pseudodata_post(int blocking, int already_preflighted)
 {
     /* Re-entrant issue() (a prior issue had no matching complete()): soft
      * bad-stop + return BEFORE allocating/posting a second exchange, so the
@@ -1463,19 +1516,19 @@ static void force_exchange_pseudodata_post(int blocking)
     pseudo_segments_pending = segments;
     pseudo_request_pending = MPI_REQUEST_NULL;
 
-    int total_leaves = 0;
-    for(int ta = 0; ta < NTask; ta++)
+    const int total_leaves = (already_preflighted && pseudo_preflight_leaves >= 0)
+        ? pseudo_preflight_leaves : force_exchange_pseudodata_total_leaves(segments);
+    pseudo_preflight_leaves = -1;
+    const size_t n_dm = (size_t)(total_leaves > 0 ? total_leaves : 1);
+    if(!already_preflighted)
     {
-        for(int m = 0; m < segments; m++)
-        {
-            const int s = DomainStartList[ta * segments + m];
-            const int e = DomainEndList[ta * segments + m];
-            if(e >= s) {total_leaves += (e - s + 1);}
-        }
+        if(!gizmo_controlled_stop_local_reason()) {(void) force_exchange_pseudodata_preflight_local(total_leaves);}
+        pseudo_preflight_leaves = -1;
+        gizmo_exit_bad_stop_if_requested("refresh:pseudo_staging_oom");
     }
 
     DomainMoment_pending = (struct DomainNODE *) mymalloc("DomainMoment",
-        (size_t)(total_leaves > 0 ? total_leaves : 1) * sizeof(struct DomainNODE));
+        n_dm * sizeof(struct DomainNODE));
     struct DomainNODE *DomainMoment = DomainMoment_pending;
     pseudo_elem_offset_pending = (int *) mymalloc("pseudo_elem_offset", NTask * sizeof(int));
     pseudo_recvcounts_pending  = (int *) mymalloc("pseudo_recvcounts",  NTask * sizeof(int));
@@ -1723,7 +1776,7 @@ int force_exchange_pseudodata_complete(void)
  *  pseudo-update work and drains at its poll). */
 int force_exchange_pseudodata(void)
 {
-    force_exchange_pseudodata_post(1);
+    force_exchange_pseudodata_post(1, /*already_preflighted=*/0);
     return force_exchange_pseudodata_complete();
 }
 
@@ -5069,17 +5122,17 @@ void force_refresh_node_moments(void)
             Extnodes[no].sink_dp = {};   /* sink_pos/sink_vel are set fresh by the moment pass */
 #endif
         }
-        /* Rank-local GPU refresh steps: on failure set a soft bad-stop and
-         * fall through force_exchange_pseudodata (matched, topology-driven);
-         * the gravtree:after_refresh_moments poll drains before the walk. */
-        if(gpu_moment_refresh(-1) != 0)          {endrun(90000086);}
+        /* Rank-local GPU refresh steps: on failure set a soft bad-stop, skip
+         * remaining local tree/device work, and fall through force_exchange_pseudodata
+         * so every rank reaches its collective stop poll cleanly. */
+        if(!gizmo_controlled_stop_local_reason() && gpu_moment_refresh(-1) != 0) {endrun(90000086);}
         /* Mode B: re-seed per-type bands; gpu_moment_refresh wrote scalar
          * hmax to AoS but not per-type. Without this, hmax_per_type[] are
          * left at zero by the GPU bypass and Mode B's SYMMETRIC walker
          * over-prunes (observed as lost neighbours). */
-        force_refresh_hmax_per_type(Numnodestree);
+        if(!gizmo_controlled_stop_local_reason()) {force_refresh_hmax_per_type(Numnodestree);}
         int flag_failed = 0;
-        if(gpu_force_flag_localnodes() != 0)     {endrun(90000087); flag_failed = 1;}
+        if(!gizmo_controlled_stop_local_reason() && gpu_force_flag_localnodes() != 0) {endrun(90000087); flag_failed = 1;}
         int pseudo_status = force_exchange_pseudodata();
         /* skip dependent pseudo-update on an unmatched complete or a post stopped part-way (soft bad-stop set);
          * drains at gravtree:after_refresh_moments. */

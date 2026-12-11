@@ -16,7 +16,9 @@
  * eagerly-parsed templates referencing it. Matches density_gpu.cc include order. */
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
+#include "../core/gizmo_fatal.h"
 #include "../declarations/gpu_error_check.h"
+#include "../declarations/gpu_dispatch_templates.h"   /* gizmo_gpu_default_space_is_host */
 #include "gpu_gravity_tree.h"
 #include "gpu_topology_finalize.h"   /* gizmo_gpu_prepare_shared_for_free */
 #include "forcetree.h"   /* force_treebuild_generation() — SoA-drift stamp invalidation key */
@@ -71,14 +73,18 @@ static inline void gizmo_gpu_tree_soa_release(void *ptr)
     Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ptr);
 }
 
-static void free_arrays_(void)
+static void free_arrays_(bool invalidate_stamps = true)
 {
-    /* SSOT: freeing any SoA buffer invalidates BOTH currency records — covers
-     * every free_arrays_ caller (acquire realloc, release,
-     * gpu_nextnode_backup_suns). A born-current record that outlived the mirror
-     * it describes would be a stale certification waiting for the first grow. */
-    gpu_gravity_soa_invalidate_drift_stamp_();
-    gpu_gravity_soa_invalidate_born_stamp_();
+    /* SSOT: freeing the live SoA buffer invalidates BOTH currency records —
+     * covers every live free_arrays_ caller (acquire realloc, release,
+     * gpu_nextnode_backup_suns, grow_foreign success).  grow_foreign rollback
+     * paths pass invalidate_stamps=false when dropping an uncommitted new_soa
+     * so the untouched old_soa keeps its valid drift/born currency stamps. */
+    if(invalidate_stamps)
+    {
+        gpu_gravity_soa_invalidate_drift_stamp_();
+        gpu_gravity_soa_invalidate_born_stamp_();
+    }
     /* Batch all async host prefetches behind ONE hipDeviceSynchronize() before freeing,
      * eliminating ~25 sequential per-array device syncs on every treebuild/realloc. */
     void *to_free[48];
@@ -436,14 +442,40 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
     }
     if(!alloc_arrays_(min_nodes, quiet))
     {
-        free_arrays_();        /* drop the partially-allocated new set, and only that */
-        soa_ = old_soa;        /* the tree's mirror is untouched and still current */
+        free_arrays_(/*invalidate_stamps=*/false); /* drop the partially-allocated new set, and only that */
+        soa_ = old_soa;                            /* the tree's mirror is untouched and still current */
         return 0;
     }
     const struct gpu_gravity_tree_soa_t new_soa = soa_;
 
+    /* Pre-construct fence labels before submitting async D2D copies so no std::string
+     * allocation can throw after work has been enqueued on grow_exec. */
+    std::string fence_label, rollback_label;
+    try {
+        fence_label.assign("gpu_gravity_tree_grow_foreign");
+        rollback_label.assign("gpu_gravity_tree_grow_foreign_rollback");
+    } catch(...) {
+        soa_ = new_soa;
+        free_arrays_(/*invalidate_stamps=*/false);
+        soa_ = old_soa;
+        return 0;
+    }
+
+    /* Async device-to-device copy over HBM/SharedSpace so grow_foreign runs at GPU
+     * memory bandwidth instead of serial CPU XGMI memcpy, with one fence before freeing old_soa.
+     * Any copy/fence exception rolls back cleanly to old_soa so callers reach the collective
+     * grow-status reduction; a failed recovery fence exits fail-fast per gizmo_fatal.h. */
+    Kokkos::DefaultExecutionSpace grow_exec;
+    int copy_ok = 1;
+    try {
+    auto copy_soa_bytes = [&](void *dst_p, const void *src_p, size_t nbytes) {
+        if(!dst_p || !src_p || nbytes == 0) {return;}
+        Kokkos::View<char *, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dv((char *) dst_p, nbytes);
+        Kokkos::View<const char *, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> sv((const char *) src_p, nbytes);
+        Kokkos::deep_copy(grow_exec, dv, sv);
+    };
 #define GIZMO_SOA_COPY(field, count) \
-    do { if(new_soa.field && old_soa.field) {memcpy(new_soa.field, old_soa.field, (size_t)(count) * sizeof(*new_soa.field));} } while(0)
+    do { if(new_soa.field && old_soa.field && (count) > 0) {copy_soa_bytes(new_soa.field, old_soa.field, (size_t)(count) * sizeof(*new_soa.field));} } while(0)
     GIZMO_SOA_COPY(center,   n_old);
     GIZMO_SOA_COPY(len,      n_old);
     GIZMO_SOA_COPY(s,        n_old);
@@ -510,15 +542,89 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
 #endif
 #undef GIZMO_SOA_COPY
 
-    /* The copies above are host stores into SharedSpace that device kernels will read; fence
-     * before the old buffers go away, for the same reason the scatter path fences. */
-    Kokkos::fence();
+    /* Fence async D2D copies before releasing old_soa buffers. */
+    grow_exec.fence(fence_label);
+    } catch(const std::exception &e) {
+        if(!quiet) {printf("gpu_gravity_tree_grow_foreign: D2D copy/fence failed: %s\n", e.what());}
+        copy_ok = 0;
+    } catch(...) {
+        if(!quiet) {printf("gpu_gravity_tree_grow_foreign: D2D copy/fence failed (unknown exception)\n");}
+        copy_ok = 0;
+    }
+    if(!copy_ok)
+    {
+        try {
+            grow_exec.fence(rollback_label);
+        } catch(const std::exception &e) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "gpu_gravity_tree_grow_foreign rollback fence failed: %s", e.what());
+            gizmo_fatal_hard_exit_reviewed(90009004, msg, __FILE__, __LINE__, __FUNCTION__);
+        } catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009004, "gpu_gravity_tree_grow_foreign rollback fence failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        soa_ = new_soa;
+        free_arrays_(/*invalidate_stamps=*/false);
+        soa_ = old_soa;
+        return 0;
+    }
 
     soa_ = old_soa;    /* release the superseded set through the one function that knows it */
     free_arrays_();
     soa_ = new_soa;
     soa_capacity_ = min_nodes;
     soa_valid_    = 1;
+    return 1;
+}
+
+extern "C" int gpu_gravity_tree_suns_prefers_host_snapshot(void)
+{
+    if(gizmo_gpu_default_space_is_host()) {return 0;}
+#if GPU_TREE_STORAGE_PLACEMENT == GRAV_TREE_PLACEMENT_HOST
+    return 0;
+#else
+    return 1;
+#endif
+}
+
+extern "C" int gpu_gravity_tree_copy_suns_to_host(int *dst_host, int n_nodes)
+{
+    if(!dst_host || n_nodes <= 0) {return 0;}
+    if(!soa_.suns_backup || soa_capacity_ < n_nodes) {return 0;}
+    /* Pre-construct fence labels before submitting the D2H copy so no std::string allocation
+     * can throw after work is enqueued. */
+    std::string fence_label, rollback_label;
+    try {
+        fence_label.assign("gpu_gravity_tree_copy_suns_to_host");
+        rollback_label.assign("gpu_gravity_tree_copy_suns_to_host_rollback");
+    } catch(...) {
+        return 0;
+    }
+    const size_t n_ints = (size_t) n_nodes * 8;
+    Kokkos::DefaultExecutionSpace ex;
+    int copy_ok = 1;
+    try {
+        Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hv(dst_host, n_ints);
+        Kokkos::View<const int *, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dv(soa_.suns_backup, n_ints);
+        Kokkos::deep_copy(ex, hv, dv);
+        ex.fence(fence_label);
+    } catch(...) {
+        copy_ok = 0;
+    }
+    if(!copy_ok) {
+        /* Drain ex before caller may free or reuse dst_host; fail-fast if recovery fence throws. */
+        try {
+            ex.fence(rollback_label);
+        } catch(const std::exception &e) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "gpu_gravity_tree_copy_suns_to_host rollback fence failed: %s", e.what());
+            gizmo_fatal_hard_exit_reviewed(90009004, msg, __FILE__, __LINE__, __FUNCTION__);
+        } catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009004, "gpu_gravity_tree_copy_suns_to_host rollback fence failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        return 0;
+    }
     return 1;
 }
 

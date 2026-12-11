@@ -9,14 +9,24 @@
  * signature as n entries of MPI_Type_contiguous(elem_size, MPI_BYTE)).
  *
  * Larger dense power-of-2 calls (> 4 MiB), sparse calls (> 64 KiB with any
- * zero-count rank), and > INT_MAX-byte calls use byte-chunked point-to-point /
- * broadcast paths over MPI_BYTE: single-contributor and <= 4-contributor
- * MPI_Bcast, log2(P)-step in-place MPI_Sendrecv recursive doubling for
- * power-of-2 communicators with contiguous prefix-sum layouts, and a
- * zero-scratch ring fallback for arbitrary communicators or non-contiguous
- * layouts. This avoids Cray MPICH 9.1.0's MPI_Allgatherv regressions on
- * zero-count/large exchanges while matching optimal O(log P) latency and full
- * NIC bandwidth, with transparent 1 GiB chunking past INT_MAX bytes. */
+ * zero-count rank), and > INT_MAX-byte calls use:
+ *  - For dense or sparse MPI_COMM_WORLD calls (> 4 MiB, <= 512 MiB) on power-of-2
+ *    total rank counts with uniform multi-node power-of-2 node counts and
+ *    contiguous prefix-sum layouts on Linux, a striped hierarchical node-shared
+ *    route (gizmo_mpi_allgatherv_hier_shm in mpi_util.cc): eagerly reserved anonymous Linux memfd + mmap gather
+ *    verified across peers via fstat(dev, ino, size), striped log2(N_nodes)
+ *    inter-node recursive doubling across all local ranks/NICs, and local
+ *    memcpy out. Retains up to one 512 MiB shared-memory mapping per node until
+ *    gizmo_mpi_allgatherv_hier_finalize() at shutdown, or releases it earlier when
+ *    headroom admission fails or cooldown falls back to flat recursive doubling.
+ *  - Otherwise, byte-chunked point-to-point / broadcast paths over MPI_BYTE:
+ *    single-contributor and <= 4-contributor MPI_Bcast, log2(P)-step in-place
+ *    MPI_Sendrecv recursive doubling for power-of-2 communicators with
+ *    contiguous prefix-sum layouts, and a zero-scratch ring fallback for
+ *    arbitrary communicators or non-contiguous layouts. This avoids Cray MPICH
+ *    9.1.0's MPI_Allgatherv regressions on zero-count/large exchanges while
+ *    matching optimal O(log P) latency and full NIC bandwidth, with transparent
+ *    1 GiB chunking past INT_MAX bytes. */
 
 #ifndef MPI_ALLGATHERV_CHUNKED_H
 #define MPI_ALLGATHERV_CHUNKED_H
@@ -34,9 +44,27 @@
  * core/gizmo_fatal.cc:128-146 (never touch MPI again after an MPI error). */
 [[noreturn]] void gizmo_fatal_fast_exit(int code, const char *reason_static);
 
-static constexpr uint64_t GIZMO_ALLGATHERV_P2P_DENSE_BYTES  = 4ULL * 1024ULL * 1024ULL;
-static constexpr uint64_t GIZMO_ALLGATHERV_P2P_SPARSE_BYTES = 64ULL * 1024ULL;
-static constexpr uint64_t GIZMO_ALLGATHERV_P2P_CHUNK_BYTES  = 1ULL << 30; /* 1 GiB <= INT_MAX */
+/* Striped hierarchical node-shared recursive doubling for large contiguous MPI_COMM_WORLD
+ * Allgatherv calls (defined in system/mpi_util.cc; avoids 8x intra-node duplicate NIC traffic
+ * while striping inter-node transfers across all ppn ranks to saturate all node NICs).
+ * Returns 1 if completed collectively, 0 if caller should run flat P2P recursive doubling. */
+int gizmo_mpi_allgatherv_hier_shm(const void *sendbuf,
+                                  void *recvbuf,
+                                  const uint64_t *prefix_bytes,
+                                  int ntask,
+                                  int my_rank,
+                                  MPI_Comm comm);
+/* Release any retained hierarchical shared-memory window before large non-SHM
+ * allocations or fallbacks. COLLECTIVE across all ranks on every participating
+ * node (enters a node barrier after munmap whenever a mapping is held; no-op
+ * with zero barrier when no mapping is retained). */
+void gizmo_mpi_allgatherv_hier_release_retained(void);
+void gizmo_mpi_allgatherv_hier_finalize(void);
+
+static constexpr uint64_t GIZMO_ALLGATHERV_P2P_DENSE_BYTES    = 4ULL * 1024ULL * 1024ULL;
+static constexpr uint64_t GIZMO_ALLGATHERV_P2P_SPARSE_BYTES   = 64ULL * 1024ULL;
+static constexpr uint64_t GIZMO_ALLGATHERV_P2P_CHUNK_BYTES    = 1ULL << 30; /* 1 GiB <= INT_MAX */
+static constexpr uint64_t GIZMO_ALLGATHERV_HIER_SHM_MAX_BYTES = 512ULL * 1024ULL * 1024ULL;
 
 static inline void gizmo_mpi_allgatherv_ensure_elem_type(MPI_Datatype *elem_type, size_t elem_size)
 {
@@ -153,6 +181,10 @@ static inline void gizmo_mpi_allgatherv_typed(const void *sendbuf,
     if(total_elems == 0) {return;}
 
     const uint64_t total_bytes = (total_elems > UINT64_MAX / elem_u64) ? UINT64_MAX : (total_elems * elem_u64);
+    /* Rank-uniform oversized MPI_COMM_WORLD gather (> 512 MiB): release any retained
+     * node-shared mapping synchronously BEFORE route selection or touching recvbuf. */
+    if(comm == MPI_COMM_WORLD && total_bytes > GIZMO_ALLGATHERV_HIER_SHM_MAX_BYTES)
+        gizmo_mpi_allgatherv_hier_release_retained();
     const int is_pow2 = ((ntask & (ntask - 1)) == 0);
     /* Routing depends strictly on recvcounts[] and ntask, which MPI requires all ranks to agree on.
      * Dense non-power-of-2 calls within INT_MAX stay on native MPI_Allgatherv to avoid O(P) ring fallback. */
@@ -259,17 +291,22 @@ static inline void gizmo_mpi_allgatherv_typed(const void *sendbuf,
         return;
     }
 
-    /* Point-to-point / broadcast path: seed own slice into recvbuf so in-place and out-of-place share logic. */
-    if(!in_place && recvcounts[my_rank] > 0)
-    {
-        const uint64_t my_bytes = (uint64_t) recvcounts[my_rank] * elem_u64;
-        char *my_dst = (char *) recvbuf + (size_t) ((uint64_t) recvdispls[my_rank] * elem_u64);
-        memmove(my_dst, sendbuf, (size_t) my_bytes);
-    }
+    /* Seed own slice into recvbuf ONLY once a flat/broadcast/ring route is chosen (NOT
+     * before hierarchical SHM admission, which may release an old mapping first and copies
+     * directly from sendbuf on out-of-place gathers without faulting recvbuf early). */
+    auto seed_own_slice = [&]() {
+        if(!in_place && recvcounts[my_rank] > 0)
+        {
+            const uint64_t my_bytes = (uint64_t) recvcounts[my_rank] * elem_u64;
+            char *my_dst = (char *) recvbuf + (size_t) ((uint64_t) recvdispls[my_rank] * elem_u64);
+            memmove(my_dst, sendbuf, (size_t) my_bytes);
+        }
+    };
 
     /* Single-contributor fast path: one byte-chunked MPI_Bcast avoids all ring/doubling hops. */
     if(nonzero_ranks == 1)
     {
+        seed_own_slice();
         const uint64_t r_bytes = (uint64_t) recvcounts[only_rank] * elem_u64;
         char *dst = (char *) recvbuf + (size_t) ((uint64_t) recvdispls[only_rank] * elem_u64);
         gizmo_mpi_bcast_bytes(dst, r_bytes, only_rank, comm);
@@ -321,6 +358,13 @@ static inline void gizmo_mpi_allgatherv_typed(const void *sendbuf,
             for(int r = 0; r < ntask; r++)
                 prefix_bytes[r + 1] = prefix_bytes[r] + (uint64_t) recvcounts[r] * elem_u64;
 
+            if(gizmo_mpi_allgatherv_hier_shm(sendbuf, recvbuf, prefix_bytes, ntask, my_rank, comm))
+            {
+                free(heap_prefix);
+                return;
+            }
+
+            seed_own_slice();
             for(unsigned int mask = 1U; mask < (unsigned int) ntask; mask <<= 1)
             {
                 const int peer = (int) ((unsigned int) my_rank ^ mask);
@@ -340,9 +384,15 @@ static inline void gizmo_mpi_allgatherv_typed(const void *sendbuf,
             return;
         }
         free(heap_prefix);
+        /* If prefix allocation failed or layout fell back out of recursive doubling on
+         * MPI_COMM_WORLD, release any retained shared-memory mapping collectively before
+         * the broadcast/ring fallback begins touching destination receive pages. */
+        if(comm == MPI_COMM_WORLD)
+            gizmo_mpi_allgatherv_hier_release_retained();
     }
 
     /* Few-contributor sparse fallback: bounded broadcasts beat P-1 ring hops on large non-pow2 comms. */
+    seed_own_slice();
     if(nonzero_ranks <= 4)
     {
         for(int r = 0; r < ntask; r++)

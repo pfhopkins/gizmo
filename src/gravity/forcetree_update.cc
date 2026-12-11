@@ -427,9 +427,8 @@ static int  g_kick_top_shadow_base = -1;
 static unsigned int g_kick_top_valid_gen = 0;
 static unsigned int g_kick_top_flag_gen = 0;
 
-static int kick_top_shadow_prepare(void)
+static int kick_top_shadow_prepare_for_gen(long gen)
 {
-    const long gen = force_treebuild_generation();
     const int base = All.TreeNodeIndexBase;
     if(g_kick_top_shadow_gen == gen && g_kick_top_shadow_n == NTopnodes && g_kick_top_shadow_base == base) {return 1;}
     const size_t need = (size_t)(NTopnodes > 0 ? NTopnodes : 0);
@@ -462,10 +461,18 @@ static int kick_top_shadow_prepare(void)
     return 1;
 }
 
+static int kick_top_shadow_prepare(void)
+{
+    return kick_top_shadow_prepare_for_gen(force_treebuild_generation());
+}
+
 }  /* temporarily close anonymous namespace for external treebuild hook */
 void force_kick_top_shadow_on_treebuild(void)
 {
-    if(!kick_top_shadow_prepare()) {return;}
+    /* Called immediately BEFORE treebuild's collective pre-publish stop poll and
+     * g_force_treebuild_generation++ so any host OOM here drains before publishing
+     * the new generation or topology validity. */
+    if(!kick_top_shadow_prepare_for_gen(force_treebuild_generation() + 1L)) {return;}
     /* Populate the top-tree topology shadow in parallel while Nodes[] are hot in host DRAM at
      * treebuild time so the first force_finish_kick_nodes() does not pay cold per-node fetches. */
     const int ntop = g_kick_top_shadow_n;
@@ -566,18 +573,76 @@ static unsigned char *g_pending_topnode_placed = NULL; /* [NTopnodes]: 1 if a pa
 static int   g_pending_topnode_n     = 0;
 static int   g_pending_topnode_cap   = 0;
 static int   g_pending_stamp         = 1;
+static constexpr int MB_INLINE_NTASK_MAX = 8192;
+static int   g_mb_gather_inline[2 * MB_INLINE_NTASK_MAX];
+static int   g_mb_counts_inline[MB_INLINE_NTASK_MAX];
+static int   g_mb_offsets_inline[MB_INLINE_NTASK_MAX];
+static int  *g_mb_gather_heap  = NULL;
+static int  *g_mb_counts_heap  = NULL;
+static int  *g_mb_offsets_heap = NULL;
+static int   g_mb_heap_cap     = 0;
+static int   g_mb_heap_ready_all = 0;
+
+static int pending_mb_buffers_ensure(int **gather_out, int **counts_out, int **offsets_out)
+{
+    if(NTask <= MB_INLINE_NTASK_MAX) {
+        *gather_out = g_mb_gather_inline;
+        *counts_out = g_mb_counts_inline;
+        *offsets_out = g_mb_offsets_inline;
+        return 1;
+    }
+    if(g_mb_heap_cap >= NTask && g_mb_gather_heap && g_mb_counts_heap && g_mb_offsets_heap) {
+        *gather_out = g_mb_gather_heap;
+        *counts_out = g_mb_counts_heap;
+        *offsets_out = g_mb_offsets_heap;
+        return 1;
+    }
+    int *ng = (int *) calloc((size_t)NTask * 2ULL, sizeof(int));
+    int *nc = (int *) calloc((size_t)NTask, sizeof(int));
+    int *no = (int *) calloc((size_t)NTask, sizeof(int));
+    if(!ng || !nc || !no) {
+        free(ng); free(nc); free(no);
+        return 0;
+    }
+    free(g_mb_gather_heap); free(g_mb_counts_heap); free(g_mb_offsets_heap);
+    g_mb_gather_heap = ng;
+    g_mb_counts_heap = nc;
+    g_mb_offsets_heap = no;
+    g_mb_heap_cap = NTask;
+    *gather_out = g_mb_gather_heap;
+    *counts_out = g_mb_counts_heap;
+    *offsets_out = g_mb_offsets_heap;
+    return 1;
+}
 
 static void pending_topnodes_ensure(void)
 {
-    if(g_pending_topnode_cap == NTopnodes && g_pending_topnode_list) {return;}
+    if(g_pending_topnode_cap == NTopnodes &&
+       g_pending_topnode_list && g_pending_topnode_stamp &&
+       g_pending_topnode_cover && g_pending_topnode_placed) {return;}
     free(g_pending_topnode_list); free(g_pending_topnode_stamp); free(g_pending_topnode_cover); free(g_pending_topnode_placed);
-    g_pending_topnode_cap   = NTopnodes;
-    g_pending_topnode_list  = (int *) calloc((size_t)(NTopnodes > 0 ? NTopnodes : 1), sizeof(int));
-    g_pending_topnode_stamp = (int *) calloc((size_t)(NTopnodes > 0 ? NTopnodes : 1), sizeof(int));
-    g_pending_topnode_cover = (MyFloat *) calloc((size_t)(NTopnodes > 0 ? NTopnodes : 1), sizeof(MyFloat));
-    g_pending_topnode_placed = (unsigned char *) calloc((size_t)(NTopnodes > 0 ? NTopnodes : 1), sizeof(unsigned char));
-    g_pending_topnode_n = 0;
-    g_pending_stamp = 1;
+    g_pending_topnode_list   = NULL;
+    g_pending_topnode_stamp  = NULL;
+    g_pending_topnode_cover  = NULL;
+    g_pending_topnode_placed = NULL;
+    g_pending_topnode_cap    = 0;
+    g_pending_topnode_n      = 0;
+    g_pending_stamp          = 1;
+    const size_t n_alloc = (size_t)(NTopnodes > 0 ? NTopnodes : 1);
+    int *n_list = (int *) calloc(n_alloc, sizeof(int));
+    int *n_stamp = (int *) calloc(n_alloc, sizeof(int));
+    MyFloat *n_cover = (MyFloat *) calloc(n_alloc, sizeof(MyFloat));
+    unsigned char *n_placed = (unsigned char *) calloc(n_alloc, sizeof(unsigned char));
+    if(!n_list || !n_stamp || !n_cover || !n_placed) {
+        free(n_list); free(n_stamp); free(n_cover); free(n_placed);
+        gizmo_request_controlled_stop(7717, "pending_topnodes_ensure: host allocation failed", __FILE__, __LINE__, __FUNCTION__);
+        return;
+    }
+    g_pending_topnode_cap    = NTopnodes;
+    g_pending_topnode_list   = n_list;
+    g_pending_topnode_stamp  = n_stamp;
+    g_pending_topnode_cover  = n_cover;
+    g_pending_topnode_placed = n_placed;
 }
 
 void gravity_clear_pending_motion_bounds(void)
@@ -601,6 +666,7 @@ static inline void raise_node_motion_bound(int no, MyFloat vmax)
  * locally as well, so this rank's own walks see it before the exchange. */
 static inline void list_pending_topnode(int no)
 {
+    if(!g_pending_topnode_list || !g_pending_topnode_stamp || !g_pending_topnode_cover || !g_pending_topnode_placed) {return;}
     const int t = no - All.TreeNodeIndexBase;
     if(t >= 0 && t < g_pending_topnode_cap && g_pending_topnode_stamp[t] != g_pending_stamp)
     {
@@ -694,7 +760,7 @@ void gravity_note_set_positions(const int *idx, int n)
                 top_leaf_listed = 1;
                 pending_topnodes_ensure(); list_pending_topnode(no);
                 const int t = no - All.TreeNodeIndexBase;
-                if(t >= 0 && t < g_pending_topnode_cap) {g_pending_topnode_placed[t] = 1;}
+                if(g_pending_topnode_placed && t >= 0 && t < g_pending_topnode_cap) {g_pending_topnode_placed[t] = 1;}
             }
             const double need = node_length_to_hold(no, i);
             if(Nodes[no].len >= need) {continue;}
@@ -704,7 +770,7 @@ void gravity_note_set_positions(const int *idx, int n)
             {
                 pending_topnodes_ensure(); list_pending_topnode(no);
                 const int t = no - All.TreeNodeIndexBase;
-                if(t >= 0 && t < g_pending_topnode_cap && g_pending_topnode_cover[t] < Nodes[no].len) {g_pending_topnode_cover[t] = Nodes[no].len;}
+                if(g_pending_topnode_cover && t >= 0 && t < g_pending_topnode_cap && g_pending_topnode_cover[t] < Nodes[no].len) {g_pending_topnode_cover[t] = Nodes[no].len;}
             }
         }
     }
@@ -719,12 +785,46 @@ void gravity_note_radius_growth_rates(const int *idx, int n)
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
     if(n <= 0 || !idx || !Father || !Nodes || !Extnodes) {return;}
     pending_topnodes_ensure();
+#ifdef _OPENMP
+    if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n)) {
+        int bad_rate = 0;
+        #pragma omp parallel for schedule(static) reduction(|:bad_rate)
+        for(int k = 0; k < n; k++)
+        {
+            const int i = idx[k];
+            if(i < 0 || i >= NumPart || i >= All.TreeParticleSlots) {continue;}
+            if(P[i].Mass <= 0 || !particle_radius_drifts_with_divergence_P(i, P)) {continue;}
+            const double rate = particle_radius_growth_rate(i, P);
+            if(!std::isfinite(rate)) {bad_rate |= 1; continue;}
+            for(int no = Father[i]; no >= 0; no = Nodes[no].u.d.father)
+            {
+                /* Any thread that raises a node continues up its ancestor chain before the OMP barrier,
+                 * so a thread observing divVmax >= rate can break safely and still preserve the ancestor invariant. */
+                if(!atomic_max_double(&Extnodes[no].divVmax, rate)) {break;}
+                if(Nodes[no].u.d.bitflags & (1 << BITFLAG_TOPLEVEL))
+                {
+                    #pragma omp critical(PendingTopnodeRadiusGrowth)
+                    {
+                        list_pending_topnode(no);
+                    }
+                }
+            }
+        }
+        if(bad_rate) {
+            gizmo_request_controlled_stop(7741, "a particle has a non-finite radius growth rate, so its tree node bound cannot be updated",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
+        return;
+    }
+#endif
+    int bad_rate = 0;
     for(int k = 0; k < n; k++)
     {
         const int i = idx[k];
         if(i < 0 || i >= NumPart || i >= All.TreeParticleSlots) {continue;}
         if(P[i].Mass <= 0 || !particle_radius_drifts_with_divergence_P(i, P)) {continue;}
         const MyFloat rate = (MyFloat) particle_radius_growth_rate(i, P);
+        if(!std::isfinite((double) rate)) {bad_rate |= 1; continue;}
         for(int no = Father[i]; no >= 0; no = Nodes[no].u.d.father)
         {
             /* A node already bounding the rate has ancestors that do too. */
@@ -732,6 +832,10 @@ void gravity_note_radius_growth_rates(const int *idx, int n)
             Extnodes[no].divVmax = rate;
             if(Nodes[no].u.d.bitflags & (1 << BITFLAG_TOPLEVEL)) {list_pending_topnode(no);}
         }
+    }
+    if(bad_rate) {
+        gizmo_request_controlled_stop(7741, "a particle has a non-finite radius growth rate, so its tree node bound cannot be updated",
+                                      __FILE__, __LINE__, __FUNCTION__);
     }
 #else
     (void) idx; (void) n;   /* without dilation the rate changes only with the divergence, which force_update_hmax folds */
@@ -741,20 +845,86 @@ void gravity_note_radius_growth_rates(const int *idx, int n)
 void gravity_flush_pending_motion_bounds(void)
 {
     /* Every rank enters, with or without pending nodes of its own. */
-    pending_topnodes_ensure();
-    int *counts = (int *) mymalloc("mb_counts", sizeof(int) * NTask);
-    int n_local = g_pending_topnode_n;
-    MPI_Allgather(&n_local, 1, MPI_INT, counts, 1, MPI_INT, MPI_COMM_WORLD);
-    int total = 0;
-    for(int ta = 0; ta < NTask; ta++) {total += counts[ta];}
-    if(total > 0)
-    {
-        struct NodeBound {int node; int placed; MyFloat vmax; MyFloat cover; /* gravity_note_set_positions */
+    if(!gizmo_controlled_stop_local_reason()) {pending_topnodes_ensure();}
+    int *gathered = NULL, *counts = NULL, *offsets = NULL;
+    if(NTask <= MB_INLINE_NTASK_MAX) {
+        gathered = g_mb_gather_inline;
+        counts = g_mb_counts_inline;
+        offsets = g_mb_offsets_inline;
+    } else if(g_mb_heap_ready_all) {
+        gathered = g_mb_gather_heap;
+        counts = g_mb_counts_heap;
+        offsets = g_mb_offsets_heap;
+    } else {
+        /* Above MB_INLINE_NTASK_MAX ranks, reserve per-rank gather/count/offset buffers once collectively
+         * so any host allocation failure drains cleanly through controlled stop before MPI_Allgather. */
+        int buf_fail_local = (!pending_mb_buffers_ensure(&gathered, &counts, &offsets)) ? 1 : 0;
+        int buf_fail_any = 0;
+        MPI_Allreduce(&buf_fail_local, &buf_fail_any, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if(buf_fail_any) {
+            if(buf_fail_local) {
+                gizmo_request_controlled_stop(7717,
+                    "gravity_flush_pending_motion_bounds: host count-buffer allocation failed",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+            gravity_clear_pending_motion_bounds();
+            gizmo_exit_bad_stop_if_requested("kicks:after_motion_bounds");
+            return;
+        }
+        g_mb_heap_ready_all = 1;
+    }
+    struct NodeBound {int node; int placed; MyFloat vmax; MyFloat cover; /* gravity_note_set_positions */
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
-            MyFloat divVmax;   /* gravity_note_radius_growth_rates */
+        MyFloat divVmax;   /* gravity_note_radius_growth_rates */
 #endif
-        };
-        int *offsets = (int *) mymalloc("mb_offsets", sizeof(int) * NTask);
+    };
+    int n_local = g_pending_topnode_n;
+    const int local_stop = (gizmo_controlled_stop_local_reason() != NULL) ? 1 : 0;
+    /* Compute this rank's Base-arena receive capacity (in NodeBound records) after reserving
+     * mb_loc and 2 block slots, and piggyback both the controlled-stop bit and receive capacity
+     * into the single existing MPI_Allgather so non-empty flushes pay zero extra collectives. */
+    const size_t min_blk = gizmo_mymalloc_rounded_size(1);
+    const size_t loc_bytes = gizmo_mymalloc_rounded_size((size_t)(n_local > 0 ? n_local : 1) * sizeof(struct NodeBound));
+    int my_all_cap = 0;
+    if(gizmo_alloc_fits_this_rank(loc_bytes, 2) && FreeBytes > loc_bytes) {
+        const size_t rem = FreeBytes - loc_bytes;
+        const size_t rem_aligned = rem - (rem % min_blk);
+        if(rem_aligned >= min_blk) {
+            const size_t max_rec = rem_aligned / sizeof(struct NodeBound);
+            my_all_cap = (max_rec > (size_t)INT_MAX) ? INT_MAX : (int)max_rec;
+        }
+    }
+    int msg[2] = { local_stop ? -(n_local + 1) : n_local, my_all_cap };
+    MPI_Allgather(msg, 2, MPI_INT, gathered, 2, MPI_INT, MPI_COMM_WORLD);
+    long long total_ll = 0;
+    int any_stop = 0;
+    int min_all_cap = INT_MAX;
+    for(int ta = 0; ta < NTask; ta++) {
+        int c = gathered[2 * ta];
+        const int cap = gathered[2 * ta + 1];
+        if(c < 0) {any_stop = 1; c = -c - 1;}
+        counts[ta] = c;
+        total_ll += (long long) c;
+        if(cap < min_all_cap) {min_all_cap = cap;}
+    }
+    if(any_stop) {
+        gravity_clear_pending_motion_bounds();
+        gizmo_exit_bad_stop_if_requested("kicks:after_motion_bounds");
+        return;
+    }
+    if(total_ll > 0)
+    {
+        if(total_ll > (long long)min_all_cap) {
+            if(total_ll > (long long)my_all_cap) {
+                gizmo_request_controlled_stop(7717,
+                    "gravity_flush_pending_motion_bounds: insufficient Base arena for motion-bounds exchange",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+            gravity_clear_pending_motion_bounds();
+            gizmo_exit_bad_stop_if_requested("kicks:after_motion_bounds");
+            return;
+        }
+        const int total = (int)total_ll;
         struct NodeBound *loc = (struct NodeBound *) mymalloc("mb_loc", (size_t)(n_local > 0 ? n_local : 1) * sizeof(struct NodeBound));
         struct NodeBound *all = (struct NodeBound *) mymalloc("mb_all", (size_t)total * sizeof(struct NodeBound));
         for(int k = 0; k < n_local; k++)
@@ -794,9 +964,8 @@ void gravity_flush_pending_motion_bounds(void)
                 no = Nodes[no].u.d.father;
             }
         }
-        myfree(all); myfree(loc); myfree(offsets);
+        myfree(all); myfree(loc);
     }
-    myfree(counts);
     gravity_clear_pending_motion_bounds();
 }
 

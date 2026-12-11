@@ -2366,7 +2366,10 @@ struct NlrModeATeamPairKernel {
  * none, the Mode-A pair kernels 17-20 % faster on two FIRE problems).  The team width chosen below came out the
  * same with and without the bound in every loop checked on MI250X (the backend reported 1024 lanes unbounded and
  * 64 bounded, both at or above every target, for accumulators from 1 to 760 bytes), so there the compiled code
- * changed and the order of no sum did.  The price is occupancy: a kernel that did not spill can use more
+ * changed and the order of no sum did.  Note that for `run_mode_a` SYMMETRIC dispatches on HIP
+ * (64-lane wavefronts), `nlr_mode_a_team_width` below may select a narrower team width (16 or 32)
+ * from the CSR's mean row degree to pack 2-4 rows per wavefront (changing reduction order within
+ * floating-point associativity), while iterative Mode-A dispatches retain the fixed target width.  The price is occupancy: a kernel that did not spill can use more
  * registers than it needs (the sink swallow kernel goes from 111 to 152 vector registers, occupancy 4 -> 1 on
  * MI250X; measured on a STARFORGE run with 761 sinks, its device time was unchanged).  CUDA keeps the unbounded
  * launch: on GB200 the bound removed no spill and gave no measured gain. */
@@ -2443,11 +2446,21 @@ static int nlr_mode_a_packed_rows_per_wg(const NlrModeAPackedTeamPairKernel<Spec
         return 1;
     }
     const int target_rows = nlr_mode_a_team_max_lanes / team_width;
-    static const int resolved = [&]() {
+    /* Cache occupancy check per power-of-2 width (8, 16, 32) so per-dispatch width changes never reuse a stale rpw. */
+    int slot = -1;
+    if(team_width == 8)       {slot = 0;}
+    else if(team_width == 16) {slot = 1;}
+    else if(team_width == 32) {slot = 2;}
+    if(slot < 0) {
         const int hw = gizmo_gpu_bounded_team_vec_size_max<nlr_mode_a_team_max_lanes>(probe, team_width);
         return (hw >= target_rows) ? target_rows : 1;
-    }();
-    return resolved;
+    }
+    static int cached[3] = {0, 0, 0};
+    if(cached[slot] == 0) {
+        const int hw = gizmo_gpu_bounded_team_vec_size_max<nlr_mode_a_team_max_lanes>(probe, team_width);
+        cached[slot] = (hw >= target_rows) ? target_rows : 1;
+    }
+    return cached[slot];
 }
 #else
 template <typename F> static inline int nlr_mode_a_team_size_max(const F& f) {return gizmo_gpu_team_size_max(f);}
@@ -2457,50 +2470,61 @@ template <typename F> static inline void nlr_mode_a_team_launch(const char *tag,
 
 /* Lanes per row for a TeamRowReduce Spec, or 1 to select the flat kernel.
  *
- * Keyed only on structural properties -- execution space, the Spec's assignment
- * policy, its search_mode, and sizeof(AccumData). No caller name appears here,
- * so every ONEWAY loop gets the one-way width and every SYMMETRIC loop the
- * symmetric one with no per-loop work, which is the whole point of resolving it
- * in one place.
+ * Keyed on structural properties -- execution space, the Spec's assignment
+ * policy, its search_mode, and sizeof(AccumData) -- plus optional mean row degree
+ * (total_pairs / num_active) for HIP run_mode_a SYMMETRIC wavefront packing. No
+ * caller name appears here, so width selection stays resolved in one place.
  *
  * The Kokkos bound is applied last and is a LEGALITY clamp: it reports the
  * largest team the backend can launch for this functor, and does not shrink as
  * the reduction value grows. The accumulator size is handled separately, and
  * deliberately bluntly, by the fat-accumulator cap. */
 template <typename Spec, typename Functor>
-static int nlr_mode_a_team_width(const Functor& f)
+static int nlr_mode_a_team_width(const Functor& f, int num_active = 0, int64_t total_pairs = -1)
 {
     if constexpr (gizmo_gpu_default_space_is_host()) {
         return 1;
     } else if constexpr (nlr_mode_a_pair_policy<Spec>() == ModeAPairAssignment::RowSerial) {
         return 1;
     } else {
-        /* Every input is fixed by the Spec and the kernel type, so this resolves
-         * once per (Spec, kernel) rather than once per dispatch: the occupancy
-         * query behind it is not worth repeating, and the answer cannot change
-         * within a run. */
-        static const int resolved = [&]() {
-            int target;
-            if(NUMDIMS < 3) {
-                target = NLR_TEAM_WIDTH_LOWDIM;
-            } else {
-                target = (Spec::search_mode == MODE_B_SEARCH_ONEWAY)
-                         ? NLR_TEAM_WIDTH_ONEWAY : NLR_TEAM_WIDTH_SYMMETRIC;
-                if(sizeof(typename Spec::AccumData) > NLR_TEAM_FAT_ACCUM_BYTES) {
-                    target = NLR_TEAM_WIDTH_FAT_ACCUM;
+        /* Cache the hardware legality clamp once per (Spec, kernel). When the caller
+         * supplies CSR counts (run_mode_a on HIP), narrow SYMMETRIC team widths by mean
+         * row degree so moderate-degree loops pack 2-4 rows per 64-lane wavefront while
+         * high-degree SPH/Wendland loops and iterative Mode-A dispatches keep width 64. */
+        static const int hw_max = nlr_mode_a_team_size_max(f);
+        if(hw_max <= 0) { return 1; }
+        int target;
+        if(NUMDIMS < 3) {
+            target = NLR_TEAM_WIDTH_LOWDIM;
+        } else {
+            target = (Spec::search_mode == MODE_B_SEARCH_ONEWAY)
+                     ? NLR_TEAM_WIDTH_ONEWAY : NLR_TEAM_WIDTH_SYMMETRIC;
+            if(sizeof(typename Spec::AccumData) > NLR_TEAM_FAT_ACCUM_BYTES) {
+                target = NLR_TEAM_WIDTH_FAT_ACCUM;
+            }
+#if defined(KOKKOS_ENABLE_HIP)
+            /* Multi-row wavefront packing is HIP-only (64-lane wavefronts; CUDA keeps full 32-lane
+             * warps without packing). Narrow SYMMETRIC team width by mean row degree so 2-4 rows
+             * pack per wavefront instead of leaving >50% of lanes idle:
+             *   - avg_deg <= 18 and small accum (<= 64 B):                width 16 (4 rows/wf)
+             *   - avg_deg <= 36 (e.g. 3D MFM hydro degree ~28-32):        width 32 (2 rows/wf)
+             *   - avg_deg >  36 (high-degree SPH / Wendland):             full width 64. */
+            else if(Spec::search_mode != MODE_B_SEARCH_ONEWAY && target > 32 && num_active > 0 && total_pairs >= 0) {
+                const int64_t avg_deg = total_pairs / num_active;
+                if(avg_deg <= 18 && sizeof(typename Spec::AccumData) <= 64) {
+                    target = 16;
+                } else if(avg_deg <= 36) {
+                    target = 32;
                 }
             }
-            /* A non-positive answer means the backend reports NO launchable
-             * team size for this functor, not "no limit" -- fall back to the
-             * flat kernel rather than launching at the full target. */
-            const int hw = nlr_mode_a_team_size_max(f);
-            if(hw <= 0)       { return 1; }
-            if(hw < target)   { target = hw; }
-            int w = 1;
-            while((w << 1) <= target) { w <<= 1; }
-            return w;
-        }();
-        return resolved;
+#else
+            (void)num_active; (void)total_pairs;
+#endif
+        }
+        if(hw_max < target) { target = hw_max; }
+        int w = 1;
+        while((w << 1) <= target) { w <<= 1; }
+        return w;
     }
 }
 
@@ -2749,16 +2773,15 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
     int64_t *offsets      = gnl.offsets;
     int     *neighbors    = gnl.neighbors;
 
-    /* Team width is a property of the Spec and the kernel type, not of a chunk,
-     * so it is resolved once here rather than per chunk -- the occupancy query
-     * behind it is not something to repeat inside the loop. */
+    /* Team width depends on the Spec, kernel legality clamp, and this dispatch's
+     * mean row degree (resolved once here rather than per chunk). */
     using TeamKernel = NlrModeATeamPairKernel<Spec, DeviceCtx>;
     int team_width = 1;
     int probe_exc = 0;
     if constexpr (nlr_mode_a_pair_policy<Spec>() == ModeAPairAssignment::TeamRowReduce) {
         try {
             TeamKernel probe{ctx, d_actives, d_accums, offsets, neighbors, nullptr, nullptr, 0, cs};
-            team_width = nlr_mode_a_team_width<Spec>(probe);
+            team_width = nlr_mode_a_team_width<Spec>(probe, N, gnl.total_pairs);
         } catch(const std::exception &) {
             probe_exc = 1;
             gizmo_request_controlled_stop(7711, "run_mode_a: team_width occupancy query failed",
@@ -2787,10 +2810,9 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
              * per active particle, which then walks its whole CSR row in sequence.
              * The team form gives one team per active particle whose lanes stride
              * the row together and combine through Spec::merge_accum. Which one runs
-             * is decided by nlr_mode_a_team_width from structural properties only;
-             * width 1 selects the flat form, and does so through if constexpr, so a
-             * width-1 Spec compiles to exactly the kernel it compiled to before
-             * teams existed rather than to a one-lane imitation of a team. */
+             * is decided by nlr_mode_a_team_width (structural properties, plus mean row
+             * degree on HIP for SYMMETRIC wavefront packing); width 1 selects the flat
+             * form via if constexpr, so a width-1 Spec compiles to the flat kernel. */
             {
                 const double t_pair_kernel_start = my_second();
                 const struct GxMotionTargetSet motion_targets = gx_motion_target_view();
