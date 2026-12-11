@@ -2387,7 +2387,9 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
     } else if(du_net < 0) {
         while(du_net_upper * du_net_lower > 0 && bracket_iter < MAXITER) {
             const double x_prev = x_upper, u_prev = u_upper, f_prev = du_net_upper;
-            u_upper *= u_step_fac;
+            /* When MinGasTemp == 0 allows a cell to sit at u_old == 0, multiplying by
+               u_step_fac stays at 0; seed the first uphill probe from -du_net > 0. */
+            u_upper = (u_upper > 0.0) ? (u_upper * u_step_fac) : DMAX(-du_net, MIN_REAL_NUMBER);
             x_upper = u_upper - u_old;
             u_upper = u_from_x(x_upper);
             du_net_upper = x_residual(x_upper);

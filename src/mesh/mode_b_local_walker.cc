@@ -6,7 +6,7 @@
  * mode_b_drift_and_filter_candidates reduces it to the exact set.
  *
  * SYMMETRIC tree walk prunes internal nodes by the per-type hmax bands
- * (Extnodes[no].hmax_per_type via mode_b_node_symmetric_radius); ONEWAY
+ * (Extnodes[no].hmax_per_type via mode_b_predict_node_bounds); ONEWAY
  * prunes by h_q alone.
  *
  * The three public tree walks (mode_b_local_neighbor_walk / _walk_and_export /
@@ -312,7 +312,7 @@ const ModeBTopleafMap &mode_b_topleaf_map_current(void)
  * (after_condition_unthreaded.h:74-81).
  *
  * SYMMETRIC internal-node pruning uses the per-type hmax bands
- * (mode_b_node_symmetric_radius); ONEWAY prunes by h_q alone. A remote top
+ * (mode_b_predict_node_bounds); ONEWAY prunes by h_q alone. A remote top
  * leaf is opened on this rank's copy of its owner's bands, which
  * force_update_hmax exchanges; the shipped query is answered with the owner's
  * own bands. */

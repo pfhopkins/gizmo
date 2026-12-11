@@ -8,7 +8,7 @@
  * sink_feed wants max(KernelRadius, ForceSoftening); etc.).  This file is the
  * single canonical implementation of that decision.
  *
- * The corresponding NODE-level Mode B tree-prune (mode_b_node_symmetric_radius
+ * The corresponding NODE-level Mode B tree-prune (mode_b_predict_node_bounds
  * in mesh/mode_b_local_walker.cc) does NOT use this helper; it reads the
  * conservative-upper-bound Extnodes[no].hmax_per_type[t] bands directly, which
  * are seeded via force_hmax_per_type_particle_radius() in gravity/forcetree.cc

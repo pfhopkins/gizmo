@@ -246,8 +246,9 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread)
      *   0. Count exact per-leaf members in parallel (read-only walk, zero allocation) so batches
      *      stay strictly bounded even under extreme inhomogeneous collapse.
      *   1. Normal leaves (nm <= kMaxBatchMembers) are packed into exact batches with total members
-     *      <= kMaxBatchMembers: Phase 1 builds 8 sorted octants per leaf and collects (t, u) pairs,
-     *      Phase 2 evaluates all (t, u) pairs in parallel with O(1) per-octant culling.
+     *      <= kMaxBatchMembers: Phase 1 builds 8 sorted octants per leaf in parallel; Phase 2 streams
+     *      (t, u) candidate pairs in chunks of at most kMaxWorkItems (~10 MB) and evaluates each chunk
+     *      in parallel with O(1) per-octant culling.
      *   2. Any single oversized leaf (nm > kMaxBatchMembers) is streamed in <= kMaxBatchMembers
      *      member chunks, evaluated in parallel per chunk, and merged in double precision per u_leaf
      *      before emitting identical SourceReachEntry bounds. */
