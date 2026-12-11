@@ -2228,14 +2228,15 @@ struct GpuGravPacketWalk {
         [[maybe_unused]] gpu_grav_member_sums_t sums;     /* used only when the sums are held in registers */
         const int have_member = (t < q_eff);
         /* The lanes that EVALUATE a member are not the lanes that traverse.  In the flavour whose team
-         * evaluates, every thread walks and, once the chunk is full, every thread also evaluates, the
-         * team being divided into one group of `lanes` threads per member, so a single target's
-         * records are spread over the team instead of queuing on one thread while the rest wait at
-         * the barrier.  Otherwise lanes == 1: one thread per member. */
+         * evaluates, every thread walks and, once the chunk is full, every thread also evaluates,
+         * striping `q_eff` consecutive lanes across the same record (`member = t % q_eff`,
+         * `sub_lane = t / q_eff`) so lanes evaluating the same record share cache lines and control
+         * flow (with wavefront/warp broadcast when `q_eff <= warp_size`), while `sub_lane == 0` stays
+         * on threads `0..q_eff-1` for commit.  Otherwise lanes == 1: one thread per member. */
         const int lanes    = (Policy::team_evaluates && q_eff > 0) ? (team.team_size() / q_eff) : 1;
         const int serves   = (q_eff > 0 && t < lanes * q_eff) ? 1 : 0;
-        const int member   = serves ? (t / lanes) : 0;   /* which member this thread evaluates for */
-        const int sub_lane = serves ? (t % lanes) : 0;
+        const int member   = serves ? (t % q_eff) : 0;   /* which member this thread evaluates for */
+        const int sub_lane = serves ? (t / q_eff) : 0;   /* record-group index within each member */
         if(have_member) {
             if constexpr (shares_member_state) {   /* published, for every lane working on this member */
                 gpu_grav_member_inputs_t *member_inputs = (gpu_grav_member_inputs_t *) (scratch + plan.member_inputs);
@@ -2352,9 +2353,15 @@ struct GpuGravPacketWalk {
                        initialisation, the pair and optional sums added during a pass, and each pass's
                        core store -- came before one of its barriers */
                     gpu_grav_member_sums_t *lane_sums = (gpu_grav_member_sums_t *) (scratch + plan.lane_sums);
-                    if(serves && sub_lane == 0) {
-                        const int ptype = ((const gpu_grav_member_inputs_t *) (scratch + plan.member_inputs))[member].open.ptype;
-                        for(int j = 1; j < lanes; j++) {gpu_grav_member_sums_combine(lane_sums[t], lane_sums[t + j], ptype);}
+                    const int ptype = serves ? ((const gpu_grav_member_inputs_t *) (scratch + plan.member_inputs))[member].open.ptype : 0;
+                    /* Adjacent-pair ascending fold so every combine(left, right) has all lanes in
+                     * left < all lanes in right (exact left-most tie-breaking matching register path). */
+                    for(int stride = 1; stride < lanes; stride <<= 1) {
+                        const int span = stride << 1;
+                        if(serves && (sub_lane & (span - 1)) == 0 && (sub_lane + stride) < lanes) {
+                            gpu_grav_member_sums_combine(lane_sums[t], lane_sums[t + stride * q_eff], ptype);
+                        }
+                        team.team_barrier();
                     }
                 } else {
                     /* All walk scratch (including ctr, read above) is dead once every thread passes

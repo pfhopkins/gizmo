@@ -927,7 +927,7 @@ extern "C" int gpu_set_soa_foreign_leaf_tag(int abs_idx, int new_tag)
  * ========================================================================= */
 extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_t recv_bytes,
                                            const struct let_install_block *blocks_host, int nblocks, integertime ti_build,
-                                           int full_bytes, int leaf_bytes, int foreign_id_cap,
+                                           struct let_wire_kind_sizes kind_sizes, int foreign_id_cap,
                                            int *foreign_remote_id_host, int foreign_remote_id_cap)
 {
     if(nblocks <= 0) {return -1;}
@@ -1050,7 +1050,7 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
                     mirror_put_imported_node(&m, abs_idx, &rec, tree_base, max_nodes);
                 }
             }
-            off += (kind == LET_WIRE_KIND_FULL) ? full_bytes : leaf_bytes;   /* the planner admitted only these two kinds */
+            off += (kind >= 0 && kind < LET_WIRE_KIND_COUNT) ? kind_sizes.bytes[kind] : 0;   /* planner validated kind in [1, LET_WIRE_KIND_COUNT) */
         });
         if(failed) {Kokkos::atomic_min(bad, (long long) team.league_rank());}
     });

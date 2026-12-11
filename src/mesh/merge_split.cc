@@ -2144,6 +2144,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
     if(Grains_promoted) identity_changed = 1;
 #endif
 
+    const int orig_numpart = NumPart;
     int do_loop_check = 0;
     if(Gas_split>0)
     {
@@ -2168,6 +2169,12 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
         do_loop_check = 1;
     }
 #endif
+    /* Defensive superset invariant: if newly split/appended slots extended NumPart,
+     * ensure both levels of WakeupDirty cover them before any swaps run. */
+    if(WakeupDirty && WakeupDirtyValid && NumPart > orig_numpart)
+    {
+        for(int k_new = orig_numpart; k_new < NumPart; k_new++) {wakeup_sidecar_mark(k_new);}
+    }
     if(NumPart <= N_gas) {do_loop_check=0;}
     if(N_gas <= 0) {do_loop_check=0;}
 
@@ -2189,6 +2196,13 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
                 psave = P[i]; /* otherwise, save the old pointer */
                 P[i] = P[j]; /* now set the pointer equal to this new P[j] */
                 P[j] = psave; /* now set the P[j] equal to the old, saved pointer */
+                if(WakeupDirty && WakeupDirtyValid) {
+                    const unsigned char wi = WakeupDirty[i], wj = WakeupDirty[j];
+                    WakeupDirty[i] = wj;
+                    WakeupDirty[j] = wi;
+                    if(wj) {wakeup_sidecar_mark_block_host(i >> WAKEUP_DIRTY_BLOCK_SHIFT);}
+                    if(wi) {wakeup_sidecar_mark_block_host(j >> WAKEUP_DIRTY_BLOCK_SHIFT);}
+                }
                 /* so we've swapped the two P[i] and P[j] */
                 gascellsave = CellP[i];
                 CellP[i] = CellP[j];
@@ -2242,6 +2256,11 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
 
                 P[i] = P[ngas_local - 1];
                 CellP[i] = CellP[ngas_local - 1];
+                if(WakeupDirty && WakeupDirtyValid) {
+                    const unsigned char w_gas = WakeupDirty[ngas_local - 1];
+                    WakeupDirty[i] = w_gas;
+                    if(w_gas) {wakeup_sidecar_mark_block_host(i >> WAKEUP_DIRTY_BLOCK_SHIFT);}
+                }
                 if(repair_walk_links) {tree_batch.swap(i, ngas_local - 1);}
                 else {force_tree_swap_attachment_slots(i, ngas_local-1);}
                 /* swap with properties of last gas particle (i-- below will force a check of this so its ok) */
@@ -2252,6 +2271,14 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
 #endif
 
                 P[ngas_local - 1] = P[numpart_local - 1]; /* redirect the final gas pointer to go to the final particle (BH) */
+                if(WakeupDirty && WakeupDirtyValid) {
+                    const unsigned char w_end = WakeupDirty[numpart_local - 1];
+                    WakeupDirty[ngas_local - 1] = w_end;
+                    WakeupDirty[numpart_local - 1] = 0;
+                    if(w_end && (ngas_local - 1) != (numpart_local - 1)) {
+                        wakeup_sidecar_mark_block_host((ngas_local - 1) >> WAKEUP_DIRTY_BLOCK_SHIFT);
+                    }
+                }
                 if(repair_walk_links) {tree_batch.swap(ngas_local - 1, numpart_local - 1); tree_batch.remove(numpart_local - 1);}
                 else {force_tree_swap_attachment_slots(ngas_local - 1, numpart_local-1);}
                 ngas_local--; /* shorten the total N_gas count */
@@ -2263,6 +2290,14 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
                 P[i] = P[numpart_local - 1]; /* re-directs pointer for this particle to pointer at final particle -- so we
                                         swap the two; note that ordering -does not- matter among the non-fluid/gas cells
                                         so its fine if this mixes up the list ordering of different particle types */
+                if(WakeupDirty && WakeupDirtyValid) {
+                    const unsigned char w_end = WakeupDirty[numpart_local - 1];
+                    WakeupDirty[i] = w_end;
+                    WakeupDirty[numpart_local - 1] = 0;
+                    if(w_end && i != (numpart_local - 1)) {
+                        wakeup_sidecar_mark_block_host(i >> WAKEUP_DIRTY_BLOCK_SHIFT);
+                    }
+                }
                 if(repair_walk_links) {tree_batch.swap(i, numpart_local - 1); tree_batch.remove(numpart_local - 1);}
                 else {force_tree_swap_attachment_slots(i, numpart_local - 1);}
             }
@@ -2312,7 +2347,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
        reduced count is what is tested, so every rank reaches the same decision and none of them is
        left walking a tree the others rebuilt. */
     if(flag_sum && !repair_walk_links) {TreeReconstructFlag = 1;}
-    wakeup_sidecar_invalidate();   /* particle indices compacted/reordered → rebuild WakeupDirty from P[] next scan */
+    wakeup_sidecar_shrink_numpart_host(orig_numpart, NumPart);
 }
 
 

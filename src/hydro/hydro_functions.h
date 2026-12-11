@@ -25,6 +25,7 @@
 #include "../eos/cosmic_ray_fluid/cosmic_ray_functions.h"
 #endif
 
+#include "../core/wakeup_sidecar.h"
 #include "hydro_pair_types.h"
 #include "compute_finitevol_faces_functions.h"
 /* Pair-core adapters may perform the same wakeup atomics as the outer pair
@@ -108,7 +109,7 @@ void hydro_accumulate_neighbor(
     int j, double dt_hydrostep_i,
     struct particle_data *P, struct gas_cell_data *CellP,
     int *TimeBinActive_arr, int *NeedToWakeup_flag,
-    unsigned char *WakeupDirty_arr, int substep_mode, double *substep_vsig,
+    const WakeupDirtyDeviceView &WakeupDirty_view, int substep_mode, double *substep_vsig,
     const struct hydro_row_precomp &precomp,
     struct transport_substep_pair_geom *substep_geom = nullptr)
 {
@@ -414,7 +415,7 @@ void hydro_accumulate_neighbor(
                                          face_vel_i, face_vel_j, face_area_dot_vel,
                                          mdot_estimated, face_velocity_jump, Riemann_vec, Riemann_out, Fluxes, out,
                                          substep_first_no_riemann ? HYDRO_PAIR_SUBSTEP_LATER : substep_mode,
-                                         TimeBinActive_arr, NeedToWakeup_flag, WakeupDirty_arr);
+                                         TimeBinActive_arr, NeedToWakeup_flag, WakeupDirty_view);
     }
     if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST && substep_vsig) {*substep_vsig = kernel.vsig;}
     if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST && substep_geom) {
@@ -694,7 +695,7 @@ void hydro_accumulate_neighbor(
             int wakeup_val = wakeup_flag_from_timebin(local.TimeBin);
             HYDRO_ATOMIC_MAX(&P[j].wakeup, wakeup_val);
             if(NeedToWakeup_flag) HYDRO_ATOMIC_STORE(NeedToWakeup_flag, 1);
-            if(WakeupDirty_arr) { WakeupDirty_arr[j] = 1; }   /* dirty-sidecar mark (byte store; race-benign) */
+            wakeup_sidecar_mark_device(WakeupDirty_view, j);
         }
     }
 

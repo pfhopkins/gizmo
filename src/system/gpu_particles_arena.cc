@@ -1010,6 +1010,11 @@ extern "C" void gizmo_gpu_place_shared(void *p, size_t nbytes, int placement, co
     }
 }
 
+extern "C" void gizmo_gpu_place_shared_device(void *p, size_t nbytes, const char *what)
+{
+    gizmo_gpu_place_shared(p, nbytes, PARTICLE_STORAGE_PLACEMENT_DEVICE, what);
+}
+
 /* Device blocks of a call's lifetime are reused instead of returned.  Each allocation and release costs host time on a GPU --
  * the runtime call, and for Kokkos a copy of the block's header to the device and a wait for it -- tens of times per step on
  * the steps whose device work is small (measured on Grace-Blackwell: ~9.5 ms of a 300 ms step).  A released block of up to
@@ -1127,7 +1132,11 @@ extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
         }
         /* a class-size block under one label, so kept bytes are never booked to whichever caller first used the size */
         void *p = device_alloc_plain(device_cache_class_bytes(c), "gpu_device_cache");
-        if(!p) {gizmo_gpu_device_cache_drain(); p = device_alloc_plain(device_cache_class_bytes(c), "gpu_device_cache");}
+        if(!p) {
+            (void) hydro_substep_dev_pool_trim_if_idle();
+            gizmo_gpu_device_cache_drain();
+            p = device_alloc_plain(device_cache_class_bytes(c), "gpu_device_cache");
+        }
         if(p) {
             std::lock_guard<std::mutex> guard(g_device_cache_mutex);
             try {g_device_cache_issued[p] = c;}
@@ -1140,7 +1149,11 @@ extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
         return p;
     }
     void *p = device_alloc_plain(nbytes, label);
-    if(!p && nbytes > 0) {gizmo_gpu_device_cache_drain(); p = device_alloc_plain(nbytes, label);}
+    if(!p && nbytes > 0) {
+        (void) hydro_substep_dev_pool_trim_if_idle();
+        gizmo_gpu_device_cache_drain();
+        p = device_alloc_plain(nbytes, label);
+    }
     /* this address may once have held a class-size block released without this function: it is not one now */
     if(p) {std::lock_guard<std::mutex> guard(g_device_cache_mutex); g_device_cache_issued.erase(p);}
     return p;

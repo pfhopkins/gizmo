@@ -200,9 +200,11 @@ int force_tree_remembered_foreign_slots(void) {return (int) ((remembered_foreign
 int force_treebuild_gravity(void)
 {
 #ifdef TRANSPORT_SUBCYCLE
-    /* Release idle retained transport HBM pool before any full gravity tree build (including
-     * in-call repair rebuilds) so the tree allocator gets full device headroom. */
-    hydro_substep_dev_pool_trim();
+    /* Headroom-gated trim: reclaim idle retained transport HBM pool only when free HBM is
+     * tight relative to expected tree-build + Morton-sort device demand, keeping pools and
+     * the 256 MiB device cache warm on normal steps without pushing managed tree pages out. */
+    const size_t tree_need_b = ((size_t)(NumPart > 0 ? NumPart : 0) * 160ULL) + (256ULL << 20);
+    (void) gizmo_device_has_room(tree_need_b, 0.5);
 #endif
     building_gravity_tree = 1;
     const int status = force_treebuild(NumPart, NULL);

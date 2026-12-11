@@ -50,8 +50,9 @@ void gpu_mirror_publish_imported_node(struct gpu_gravity_tree_soa_t *m, int no, 
 /* The LET install's decode-and-store pass on the device (GPU_TREE_PASSES_ON_DEVICE): -1 = every block installed, >= 0 = the lowest
    failing block, -2 = not taken (no device copy; nothing written). */
 struct let_install_block;
+struct let_wire_kind_sizes;
 long long gpu_let_install_blocks(const unsigned char *recv_buf, size_t recv_bytes, const struct let_install_block *blocks, int nblocks,
-                                 integertime ti_build, int full_bytes, int leaf_bytes, int foreign_id_cap,
+                                 integertime ti_build, struct let_wire_kind_sizes kind_sizes, int foreign_id_cap,
                                  int *foreign_remote_id_host, int foreign_remote_id_cap);
 
 /* Mirror a single AoS field write into the corresponding SoA

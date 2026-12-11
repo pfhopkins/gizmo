@@ -53,10 +53,6 @@ const int *gpu_topology_build_topleaf_count(void);   /* [NTopleaves]     */
 /* [npart] -- the top-leaf each particle was bucketed under.  That is the leaf its position falls in,
  * except for a particle kept under the leaf it hung from in the standing tree (see below). */
 const int *gpu_topology_build_particle_topleaf(void);
-/* Bulk D2H copy of particle_topleaf[0..npart) when the current full-tree GPU topology build
- * populated it (g_bfs_num_levels > 0 && mp == NULL && npart matches). Returns 1 on success,
- * 0 if unavailable so caller falls back to walking Father[] through tl_lookup. */
-int gpu_topology_build_copy_particle_topleaf(int *dst_host, int npart);
 /* Zero-copy host pointer to particle_topleaf[0..npart) on CPU-only Kokkos builds; NULL on GPU builds. */
 const int *gpu_topology_build_particle_topleaf_host_ptr(int npart);
 

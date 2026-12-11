@@ -232,8 +232,11 @@ extern int GlobFlag;
 extern char DumpFlag;
 extern int NeedToWakeupParticles;
 extern int NeedToWakeupParticles_local;
-extern unsigned char *WakeupDirty;   /*!< process_wake_ups superset index (UVM, MaxPart): when WakeupDirtyValid, set for every i<NumPart with P[i].wakeup!=0 (false positives allowed). P[i].wakeup stays authoritative. */
-extern int WakeupDirtyValid;         /*!< 0 => WakeupDirty stale (index remap / init); next process_wake_ups rebuilds from P[]. */
+extern unsigned char *WakeupDirty;      /*!< process_wake_ups superset index (UVM, MaxPart): when WakeupDirtyValid, set for every i<NumPart with P[i].wakeup!=0 (false positives allowed). P[i].wakeup stays authoritative. */
+extern unsigned int  *WakeupDirtyBlock; /*!< coarse 4096-particle block bitmap over WakeupDirty (UVM, ceil(MaxPart/4096)): nonzero iff any particle in the block may have WakeupDirty[i]!=0. */
+extern int           *WakeupDirtyBlockQueue; /*!< compact queue of dirty block IDs (UVM, 2+WakeupDirtyBlockQueueCap ints: [0]=count, [1]=overflow, [2..]=block IDs); sized to ceil(MaxPart/4096) so every block fits without overflow. */
+extern int            WakeupDirtyBlockQueueCap; /*!< allocated block-ID capacity of WakeupDirtyBlockQueue (= ceil(MaxPart/4096)). */
+extern int WakeupDirtyValid;            /*!< 0 => WakeupDirty/WakeupDirtyBlock/Queue stale (index remap / init); next process_wake_ups rebuilds from P[]. */
 
 extern int NumPart;		/*!< number of particles on the LOCAL processor */
 extern int N_gas;		/*!< number of gas particles on the LOCAL processor  */
