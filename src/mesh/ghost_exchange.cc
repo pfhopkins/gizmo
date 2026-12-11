@@ -117,8 +117,93 @@ static int *ghost_wb_send_disp = NULL;      /* [NTask] displacement for what eac
    the value-refresh fast path ONLY on an epoch match — a live pool from some
    OTHER import could pass the count checks by coincidence while the CSR still
    indexes the old slot layout. */
+typedef struct {
+    int *ht;
+    uint32_t ht_mask;
+    int *sorted;
+    int n_sorted;
+    int built;
+    int failed;
+} ghost_send_set_t;
+
+static constexpr int GHOST_SEND_HT_MAX_PROBE = 64;
+static constexpr size_t GHOST_SEND_SET_MAX_BYTES = 32ULL * 1024ULL * 1024ULL;
+
+static void ghost_send_set_free(ghost_send_set_t *s)
+{
+    if(s->ht)     { free(s->ht);     s->ht = NULL; }
+    if(s->sorted) { free(s->sorted); s->sorted = NULL; }
+    s->ht_mask = 0u;
+    s->n_sorted = 0;
+    s->built = 0;
+    s->failed = 0;
+}
+
+static void ghost_send_set_build(ghost_send_set_t *s, const int *send_idx, int n_send)
+{
+    ghost_send_set_free(s);
+    s->built = 1;
+    if(!send_idx || n_send <= 0) {return;}
+    size_t ht_sz = 16;
+    int ht_fits = 1;
+    while(ht_sz < (size_t) n_send * 2ULL) {
+        if(ht_sz > (GHOST_SEND_SET_MAX_BYTES / sizeof(int)) / 2ULL) {
+            ht_fits = 0;
+            break;
+        }
+        ht_sz <<= 1;
+    }
+    if(ht_fits && ht_sz * sizeof(int) <= GHOST_SEND_SET_MAX_BYTES) {
+        int *ht = (int *) malloc(ht_sz * sizeof(int));
+        if(ht) {
+            for(size_t k = 0; k < ht_sz; k++) {ht[k] = -1;}
+            const uint32_t mask = (uint32_t) (ht_sz - 1);
+            int probe_exceeded = 0;
+            for(int q = 0; q < n_send; q++) {
+                const int v = send_idx[q];
+                if(v < 0) {continue;}
+                uint32_t h = gizmo_hash_slot_u32(v) & mask;
+                int probes = 0;
+                while(ht[h] != -1) {
+                    if(ht[h] == v) {break;}
+                    if(++probes >= GHOST_SEND_HT_MAX_PROBE) {probe_exceeded = 1; break;}
+                    h = (h + 1u) & mask;
+                }
+                if(probe_exceeded) {break;}
+                ht[h] = v;
+            }
+            if(!probe_exceeded) {
+                s->ht = ht;
+                s->ht_mask = mask;
+                return;
+            }
+            free(ht);
+        }
+    }
+    /* Hash exceeded cap, failed allocation, or exceeded probe limit: fall back to
+     * an independently capped sorted unique array (handles up to GHOST_SEND_SET_MAX_BYTES / 4 entries). */
+    if((size_t) n_send * sizeof(int) > GHOST_SEND_SET_MAX_BYTES) {
+        s->failed = 1;
+        return;
+    }
+    int *sorted = (int *) malloc((size_t) n_send * sizeof(int));
+    if(!sorted) {
+        s->failed = 1;
+        return;
+    }
+    int n_u = 0;
+    for(int q = 0; q < n_send; q++) {
+        if(send_idx[q] >= 0) {sorted[n_u++] = send_idx[q];}
+    }
+    std::sort(sorted, sorted + n_u);
+    n_u = (int) (std::unique(sorted, sorted + n_u) - sorted);
+    s->sorted = sorted;
+    s->n_sorted = n_u;
+}
+
 static int *ghost_send_home_idx = NULL;     /* [ghost_send_home_count] exported local indices, send order */
 static int  ghost_send_home_count = 0;      /* == total_send at last import */
+static ghost_send_set_t ghost_send_home_set = {NULL, 0u, NULL, 0, 0, 0}; /* lazy O(n_exported) membership set for compact HBM transport */
 static unsigned long long g_ghost_provenance_epoch = 0; /* import counter (see above) */
 
 /* Persistent supply-pool cache for the request-driven ghost exchange.  Within
@@ -2071,6 +2156,7 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
     /* Preserve send-side provenance for ghost_refresh_values() (take ownership
        of send_home_idx; the free() below then no-ops on NULL). */
     if(ghost_send_home_idx) free(ghost_send_home_idx);
+    ghost_send_set_free(&ghost_send_home_set);
     ghost_send_home_idx   = send_home_idx;
     ghost_send_home_count = total_send;
     send_home_idx         = NULL;
@@ -2179,6 +2265,7 @@ void ghost_exchange_cleanup(void)
     if(ghost_wb_send_count)  { free(ghost_wb_send_count);  ghost_wb_send_count = NULL; }
     if(ghost_wb_send_disp)   { free(ghost_wb_send_disp);   ghost_wb_send_disp = NULL; }
     if(ghost_send_home_idx)  { free(ghost_send_home_idx);  ghost_send_home_idx = NULL; }
+    ghost_send_set_free(&ghost_send_home_set);
     ghost_send_home_count = 0;
     /* g_ghost_provenance_epoch is a monotonic stamp — NOT reset here. */
 }
@@ -2192,7 +2279,8 @@ void ghost_exchange_cleanup(void)
 static struct {
     int parked, num_local, num_gas_live, num_ghosts, send_home_count;
     int *home_rank, *home_index, *recv_count, *recv_disp, *send_count, *send_disp, *send_home_idx;
-} g_parked_pool = {0, 0, 0, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+    ghost_send_set_t send_home_set;
+} g_parked_pool = {0, 0, 0, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, {NULL, 0u, NULL, 0, 0, 0}};
 
 int ghost_pool_park(void)
 {
@@ -2207,9 +2295,11 @@ int ghost_pool_park(void)
     g_parked_pool.recv_count = ghost_wb_recv_count;    g_parked_pool.recv_disp = ghost_wb_recv_disp;
     g_parked_pool.send_count = ghost_wb_send_count;    g_parked_pool.send_disp = ghost_wb_send_disp;
     g_parked_pool.send_home_idx = ghost_send_home_idx;
+    g_parked_pool.send_home_set = ghost_send_home_set;
     ghost_home_rank_map = ghost_home_index_map = NULL;
     ghost_wb_recv_count = ghost_wb_recv_disp = ghost_wb_send_count = ghost_wb_send_disp = NULL;
     ghost_send_home_idx = NULL; ghost_send_home_count = 0;
+    ghost_send_home_set = {NULL, 0u, NULL, 0, 0, 0};
     NumPart = NumPart_before_ghost; N_gas = N_gas_before_ghost;
     NumGhostParticles = 0; NumPart_before_ghost = -1; g_ghost_pool_current_ti = -1;
     return 1;
@@ -2226,6 +2316,8 @@ int ghost_pool_restore(void)
     ghost_wb_recv_count = g_parked_pool.recv_count;    ghost_wb_recv_disp = g_parked_pool.recv_disp;
     ghost_wb_send_count = g_parked_pool.send_count;    ghost_wb_send_disp = g_parked_pool.send_disp;
     ghost_send_home_idx = g_parked_pool.send_home_idx; ghost_send_home_count = g_parked_pool.send_home_count;
+    ghost_send_home_set = g_parked_pool.send_home_set;
+    g_parked_pool.send_home_set = {NULL, 0u, NULL, 0, 0, 0};
     g_parked_pool.parked = 0;
     g_ghost_provenance_epoch++;   /* a new pool as far as anything keyed on imports is concerned */
     g_ghost_pool_current_ti = -1; /* values unspecified until refreshed */
@@ -2239,6 +2331,7 @@ void ghost_pool_discard_parked(void)
     free(g_parked_pool.recv_count); free(g_parked_pool.recv_disp);
     free(g_parked_pool.send_count); free(g_parked_pool.send_disp);
     free(g_parked_pool.send_home_idx);
+    ghost_send_set_free(&g_parked_pool.send_home_set);
     g_parked_pool.parked = 0;
 }
 
@@ -3018,6 +3111,37 @@ const int *ghost_get_send_home_idx(int *count_out)
     }
     if(count_out) {*count_out = ghost_send_home_count;}
     return ghost_send_home_idx;
+}
+int ghost_send_home_lookup_status(int max_cold_send)
+{
+    if(NumPart_before_ghost < 0 || ghost_send_home_count <= 0 || ghost_send_home_idx == NULL) {return 0;}
+    if(!ghost_send_home_set.built) {
+        if(max_cold_send > 0 && ghost_send_home_count > max_cold_send) {return -1;}
+        ghost_send_set_build(&ghost_send_home_set, ghost_send_home_idx, ghost_send_home_count);
+    }
+    if(ghost_send_home_set.failed) {return -1;}
+    if(ghost_send_home_set.ht != NULL || ghost_send_home_set.n_sorted > 0) {return 1;}
+    return 0;
+}
+int ghost_send_home_contains(int idx)
+{
+    if(idx < 0 || NumPart_before_ghost < 0) {return 0;}
+    if(ghost_send_home_set.ht != NULL) {
+        const int *ht = ghost_send_home_set.ht;
+        const uint32_t mask = ghost_send_home_set.ht_mask;
+        uint32_t h = gizmo_hash_slot_u32(idx) & mask;
+        for(int p = 0; p < GHOST_SEND_HT_MAX_PROBE && ht[h] != -1; p++) {
+            if(ht[h] == idx) {return 1;}
+            h = (h + 1u) & mask;
+        }
+        return 0;
+    }
+    if(ghost_send_home_set.sorted != NULL && ghost_send_home_set.n_sorted > 0) {
+        return std::binary_search(ghost_send_home_set.sorted,
+                                  ghost_send_home_set.sorted + ghost_send_home_set.n_sorted,
+                                  idx) ? 1 : 0;
+    }
+    return 0;
 }
 int ghost_get_epoch_high_water(void)
 {

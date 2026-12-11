@@ -946,12 +946,18 @@ extern "C" int gizmo_particle_storage_device_reads_in_place(void)
    run that never exhausts memory pays nothing. The label is forwarded exactly as given, including
    absent: the memory ledger buckets allocations by label prefix, so inventing one here would move a
    call site into a different bucket. */
+extern "C" void gizmo_gpu_device_cache_drain(void);
+static int device_cache_drain_any(void);
+
 extern "C" void *gizmo_gpu_alloc_shared(size_t nbytes, const char *label)
 {
     try { return label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(label, nbytes)
                        : Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(nbytes); }
     catch(const std::exception &) {
-        if(particle_staging_pool_trim_if_idle())
+        int trimmed = particle_staging_pool_trim_if_idle();
+        trimmed |= hydro_substep_dev_pool_trim_if_idle();
+        trimmed |= device_cache_drain_any();
+        if(trimmed)
         {
             try { return label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(label, nbytes)
                                : Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(nbytes); }
@@ -1042,7 +1048,10 @@ static void *device_alloc_plain(size_t nbytes, const char *label)
     try { return label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_DEVICE_SPACE>(label, nbytes)
                        : Kokkos::kokkos_malloc<GIZMO_KOKKOS_DEVICE_SPACE>(nbytes); }
     catch(const std::exception &) {
-        if(particle_staging_pool_trim_if_idle())
+        int trimmed = particle_staging_pool_trim_if_idle();
+        trimmed |= hydro_substep_dev_pool_trim_if_idle();
+        trimmed |= device_cache_drain_any();
+        if(trimmed)
         {
             try { return label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_DEVICE_SPACE>(label, nbytes)
                                : Kokkos::kokkos_malloc<GIZMO_KOKKOS_DEVICE_SPACE>(nbytes); }
@@ -1052,14 +1061,16 @@ static void *device_alloc_plain(size_t nbytes, const char *label)
     }
 }
 
-/* Every kept block back to the device (an allocation it refused, and teardown). */
-extern "C" void gizmo_gpu_device_cache_drain(void)
+/* Drain every kept block back to the device; returns 1 if any cached block was freed. */
+static int device_cache_drain_any(void)
 {
 #ifdef DEVICE_CACHE_ENABLED
+    int drained = 0;
     std::vector<void *> local_kept[DEVICE_CACHE_CLASSES];
     {
         std::lock_guard<std::mutex> guard(g_device_cache_mutex);
         for(int c = 0; c < DEVICE_CACHE_CLASSES; c++) {
+            if(!g_device_cache_kept[c].empty()) {drained = 1;}
             for(void *p : g_device_cache_kept[c]) {g_device_cache_issued.erase(p);}
             local_kept[c].swap(g_device_cache_kept[c]);
         }
@@ -1068,7 +1079,16 @@ extern "C" void gizmo_gpu_device_cache_drain(void)
     for(int c = 0; c < DEVICE_CACHE_CLASSES; c++) {
         for(void *p : local_kept[c]) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(p);}
     }
+    return drained;
+#else
+    return 0;
 #endif
+}
+
+/* Every kept block back to the device (an allocation it refused, and teardown). */
+extern "C" void gizmo_gpu_device_cache_drain(void)
+{
+    (void) device_cache_drain_any();
 }
 
 /* Before Kokkos::finalize: nothing kept may outlive it, and later releases pass straight through. */

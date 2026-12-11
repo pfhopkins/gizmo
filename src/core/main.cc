@@ -23,6 +23,7 @@
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../system/mpi_allgatherv_chunked.h"
 /* Kokkos lifecycle wrappers declared in proto.h, defined in cooling/cooling.cc */
 
 static unsigned long long ExecutableFNV1a64 = 0; /*!< 64-bit FNV-1a hash of the running executable (0 if it could not be read) */
@@ -260,6 +261,7 @@ int main(int argc, char **argv)
 
   mg_free_kept_amg_hierarchy(0);  /* the MG solver's kept AMG hierarchy, if any */
   gizmo_kokkos_finalize();  /* must come before MPI_Finalize */
+  gizmo_mpi_allgatherv_hier_finalize();
   MPI_Finalize();		/* clean up & finalize MPI */
 
   return badstop_exit;

@@ -20,6 +20,7 @@
 #include "../mesh/gpu_neighbor_list.h" /* gizmo_mark_kernel_radius_dirty_range */
 #include "../gravity/gpu_peano_walk.h"
 #include "../mesh/source_reach_map.h"   /* off from here to the next tree build */
+#include "../system/mpi_allgatherv_chunked.h" /* gizmo_mpi_allgatherv_hier_release_retained */
 
 
 /*! Announce that the local particle array was re-indexed: particles were
@@ -722,18 +723,23 @@ int domain_segments_per_rank_for_particles(long long total_particles, int *lower
  *  the routine-driven decompositions of the main loop set it, while startup, restart and group finding order every time. */
 void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_mergesplit_key, int allow_peano_order_cadence)
 {
-    if(ghost_require_no_live_pool_for_layout_change("domain_Decomposition")) {return;}
+    (void) ghost_require_no_live_pool_for_layout_change("domain_Decomposition");
+#ifdef TRANSPORT_SUBCYCLE
+    hydro_substep_dev_pool_trim();   /* return retained transport HBM pool before precondition poll / decomposition allocations */
+#endif
+    gizmo_exit_bad_stop_if_requested("domain:precondition");
     source_reach_map_invalidate();   /* the top-leaf layout is about to change */
-    /* The kept neighbour indexes will not be read again before the layout changes, so
-     * their memory is returned now, before this decomposition's own allocations and
-     * the tree allocation at its end. */
-    gpu_step_sidx_invalidate_full();
+    gizmo_mpi_allgatherv_hier_release_retained(); /* release retained hierarchical SHM window before decomposition allocations */
     int i, ret, retsum; size_t bytes, all_bytes; double t0, t1;
     
     /* call first -before- a merge-split, to be sure particles are in the correct order in the tree */
     // TO: we don't have to call this before merge_and_split particles()
     // Actually we shouldn't because there are tree-walks in merge_and_split_particles().
     //rearrange_particle_sequence();
+    /* Release kept neighbour indexes before merge_and_split_particles (whose msplit query builds
+     * its own temporary index with cached_idx=NULL) and before decomposition allocations; done
+     * prior to cpu_charge(CPU_DOMAIN) so teardown time stays accounted inside CPU_DOMAIN. */
+    gpu_step_sidx_invalidate_full();
     /* Close the measure_time chain BEFORE this bracket's own t0. The
      * cpu_chain_sync at the end of the bracket advances the clock to its
      * t1, so without this the interval preceding t0 is charged to nobody. */
@@ -742,7 +748,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     double t_drift_start = my_second(), t_mergesplit=0, t_rearrange=0, t_drift_loop=0, t_treefree=0, t_boxwrap=0, t_barrier=0;
     if((All.Ti_Current > All.TimeBegin)&&(do_particle_mergesplit_key==1))
     {
-        merge_and_split_particles(); /* do the particle split/merge operations: only do this on tree-building super-steps */
+        merge_and_split_particles();
     }
     t_mergesplit = timediff(t_drift_start, my_second());
     double t_tmp = my_second();
@@ -1042,9 +1048,13 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     same step. */
 void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_key)
 {
-    if(ghost_require_no_live_pool_for_layout_change("domain_Decomposition_light")) {return;}
+    (void) ghost_require_no_live_pool_for_layout_change("domain_Decomposition_light");
+#ifdef TRANSPORT_SUBCYCLE
+    hydro_substep_dev_pool_trim();   /* return retained transport HBM pool before precondition poll / decomposition allocations */
+#endif
+    gizmo_exit_bad_stop_if_requested("domain:precondition");
     source_reach_map_invalidate();   /* the top-leaf layout is about to change */
-    gpu_step_sidx_invalidate_full();   /* as in domain_Decomposition: released before any allocation here */
+    gizmo_mpi_allgatherv_hier_release_retained(); /* release retained hierarchical SHM window before decomposition allocations */
     int i; size_t bytes; double t0, t1;
 
     /* fall back to full decomposition if persistent state is not available, or if
@@ -1053,6 +1063,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     LightRepartitionCount++;
     DomainCallsSincePeanoOrder++; /* a repartition exchanges particles, so it decays the ordering just as a full decomposition does */
 
+    gpu_step_sidx_invalidate_full();   /* released before msplit / rearrange / repartition allocations; charged to CPU_DOMAIN */
     /* Close the measure_time chain BEFORE this bracket's own t0. The
      * cpu_chain_sync at the end of the bracket advances the clock to its
      * t1, so without this the interval preceding t0 is charged to nobody. */
@@ -1061,7 +1072,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     double t_light_start = my_second(), t_light_mergesplit=0, t_light_rearrange=0, t_light_drift=0, t_light_boxwrap=0, t_light_barrier=0;
     if((All.Ti_Current > All.TimeBegin) && (do_particle_mergesplit_key == 1))
     {
-        merge_and_split_particles(); /* do the particle split/merge operations */
+        merge_and_split_particles();
     }
     t_light_mergesplit = timediff(t_light_start, my_second());
     double t_tmp_light = my_second();
@@ -6510,4 +6521,46 @@ void mysort_domain(void *b, size_t n, size_t s)
 #else
   parallel_sort_phdata_domain(arr, n);
 #endif
+}
+
+/* Collect this rank's owned top-leaf indices in ascending order into out[0..cap),
+ * using DomainStartList/DomainEndList segments when available and falling back to
+ * a full DomainTask scan otherwise. If out == NULL, counts owned top-leaves without
+ * writing so callers can size buffers to O(n_owned). */
+int domain_collect_owned_topleaves(int *out, int cap)
+{
+  if(NTopleaves <= 0 || !DomainTask) {return 0;}
+  const int limit = out ? cap : NTopleaves;
+  if(limit <= 0) {return 0;}
+  int count = 0;
+  if(DomainStartList && DomainEndList && All.DomainSegmentsPerRank > 0)
+  {
+    const int segs = All.DomainSegmentsPerRank;
+    for(int m = 0; m < segs && count < limit; m++)
+    {
+      const int s0 = DomainStartList[ThisTask * segs + m];
+      const int s1 = DomainEndList[ThisTask * segs + m];
+      for(int t = s0; t <= s1 && count < limit; t++)
+      {
+        if(t >= 0 && t < NTopleaves && DomainTask[t] == ThisTask)
+        {
+          if(out) {out[count] = t;}
+          count++;
+        }
+      }
+    }
+    if(out && segs > 1 && count > 1) {std::sort(out, out + count);}
+  }
+  else
+  {
+    for(int t = 0; t < NTopleaves && count < limit; t++)
+    {
+      if(DomainTask[t] == ThisTask)
+      {
+        if(out) {out[count] = t;}
+        count++;
+      }
+    }
+  }
+  return count;
 }

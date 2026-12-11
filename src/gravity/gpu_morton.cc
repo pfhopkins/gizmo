@@ -18,6 +18,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <exception>
+#include <string>
 
 #include <Kokkos_Core.hpp>
 #include <Kokkos_Sort.hpp>
@@ -97,6 +99,11 @@ extern "C" int gpu_morton_compute_global_keys(int npart)
     return 0;
 }
 
+static const std::string g_lbl_morton_gather("morton_sort_gather");
+static const std::string g_lbl_morton_scatter("morton_sort_scatter");
+static const std::string g_lbl_morton_fence("morton_sort_fence");
+static const std::string g_lbl_morton_recover("morton_sort_recover");
+
 extern "C" int gpu_morton_sort_indices(int count, int *indices_inout)
 {
     if(count <= 1) {return 0;}
@@ -111,39 +118,83 @@ extern "C" int gpu_morton_sort_indices(int count, int *indices_inout)
 
     using ExSpace  = Kokkos::DefaultExecutionSpace;
     using MemSpace = ExSpace::memory_space;
+    using UM       = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
 
-    /* Device-local scratch: gather (key, value) pairs and sort. */
-    Kokkos::View<Morton128*, MemSpace> keys_work("morton_sort_keys", count);
-    Kokkos::View<int*,       MemSpace> vals_work("morton_sort_vals", count);
+    /* Device-local scratch via gizmo_gpu_alloc_device (returns NULL on OOM rather than throwing)
+     * so scratch stays alive across any recovery fence before returning failure to the tree-build reduction. */
+    Morton128 *keys_buf = (Morton128 *) gizmo_gpu_alloc_device((size_t) count * sizeof(Morton128), "morton_sort_keys");
+    int       *vals_buf = keys_buf ? (int *) gizmo_gpu_alloc_device((size_t) count * sizeof(int), "morton_sort_vals") : NULL;
+    if(!keys_buf || !vals_buf) {
+        gizmo_gpu_free_device_unfenced(vals_buf);
+        gizmo_gpu_free_device_unfenced(keys_buf);
+        printf("gpu_morton_sort_indices: scratch alloc failed (count=%d)\n", count);
+        return 1;
+    }
+
+    ExSpace ex;
+    Kokkos::View<Morton128*, MemSpace, UM> keys_work(keys_buf, count);
+    Kokkos::View<int*,       MemSpace, UM> vals_work(vals_buf, count);
 
     int              keys_cap = g_morton_keys_cap;
     const Morton128 *keys_src = g_morton_keys;
-    Kokkos::parallel_for("morton_sort_gather", count, KOKKOS_LAMBDA(int j) {
-        int idx = indices_inout[j];
-        Morton128 k;
-        if(idx >= 0 && idx < keys_cap) {
-            k = keys_src[idx];
-        } else {
-            k.hi = 0; k.lo = 0;
+    int sort_ok = 1;
+    try {
+        Kokkos::parallel_for(g_lbl_morton_gather, Kokkos::RangePolicy<ExSpace>(ex, 0, count), KOKKOS_LAMBDA(int j) {
+            int idx = indices_inout[j];
+            Morton128 k;
+            if(idx >= 0 && idx < keys_cap) {
+                k = keys_src[idx];
+            } else {
+                k.hi = 0; k.lo = 0;
+            }
+            keys_work(j) = k;
+            vals_work(j) = idx;
+        });
+        ex.fence(g_lbl_morton_fence);
+        if(gizmo_gpu_check_last_error("morton_sort_gather", count) != 0) {sort_ok = 0;}
+
+        if(sort_ok) {
+            /* Comparator overload of sort_by_key: lexicographic on (hi, lo).
+             * Falls back from radix to merge-sort on the CUDA backend (still
+             * deterministic + stable). */
+            Kokkos::Experimental::sort_by_key(ex, keys_work, vals_work, Morton128Less{});
+            ex.fence(g_lbl_morton_fence);
+
+            Kokkos::parallel_for(g_lbl_morton_scatter, Kokkos::RangePolicy<ExSpace>(ex, 0, count), KOKKOS_LAMBDA(int j) {
+                indices_inout[j] = vals_work(j);
+            });
+            ex.fence(g_lbl_morton_fence);
+            if(gizmo_gpu_check_last_error("morton_sort_scatter", count) != 0) {sort_ok = 0;}
         }
-        keys_work(j) = k;
-        vals_work(j) = idx;
-    });
-    Kokkos::fence();
-    gizmo_gpu_check_last_error("morton_sort_gather", count);
+    } catch(const std::exception &e) {
+        printf("gpu_morton_sort_indices: sort failed (count=%d): %s\n", count, e.what());
+        sort_ok = 0;
+        try {
+            ex.fence(g_lbl_morton_recover);
+        } catch(const std::exception &re) {
+            char fmsg[256];
+            snprintf(fmsg, sizeof(fmsg), "gpu_morton_sort_indices: recovery fence failed: %s", re.what());
+            gizmo_fatal_hard_exit_reviewed(90009004, fmsg, __FILE__, __LINE__, __FUNCTION__);
+        } catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009004, "gpu_morton_sort_indices: recovery fence failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        (void) gizmo_gpu_check_last_error("morton_sort_indices", count);
+    } catch(...) {
+        printf("gpu_morton_sort_indices: sort failed (count=%d)\n", count);
+        sort_ok = 0;
+        try {
+            ex.fence(g_lbl_morton_recover);
+        } catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009004, "gpu_morton_sort_indices: recovery fence failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        (void) gizmo_gpu_check_last_error("morton_sort_indices", count);
+    }
 
-    /* Comparator overload of sort_by_key: lexicographic on (hi, lo).
-     * Falls back from radix to merge-sort on the CUDA backend (still
-     * deterministic + stable). */
-    Kokkos::Experimental::sort_by_key(ExSpace(), keys_work, vals_work, Morton128Less{});
-    Kokkos::fence();
-
-    Kokkos::parallel_for("morton_sort_scatter", count, KOKKOS_LAMBDA(int j) {
-        indices_inout[j] = vals_work(j);
-    });
-    Kokkos::fence();
-    gizmo_gpu_check_last_error("morton_sort_scatter", count);
-    return 0;
+    gizmo_gpu_free_device_unfenced(vals_buf);
+    gizmo_gpu_free_device_unfenced(keys_buf);
+    return sort_ok ? 0 : 1;
 }
 
 extern "C" const struct Morton128 *gpu_morton_keys(void)

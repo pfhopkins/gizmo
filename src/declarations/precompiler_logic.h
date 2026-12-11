@@ -356,6 +356,14 @@
 #endif
 #endif
 
+/* Own-mesh dust returns eroded mass and its momentum to the gas. */
+#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH) && defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (8|16|32|64))
+#define CBE_DUST_PHASE_TRANSFER
+#if (GRAIN_EVOLUTION & (8|16)) && !defined(GRAIN_BACKREACTION)
+#define GRAIN_BACKREACTION
+#endif
+#endif
+
 #if defined(GRAIN_COLLISIONS) && !(defined(CBE_INTEGRATOR_DUST) && ((CBE_INTEGRATOR_PARTICLETYPES & 8) != 0))
 #define DM_SIDM 8 /* use the SIDM module to handle scattering of otherwise-collisionless particles against each other -- set to Particle Type=3 here */
 #endif
@@ -758,8 +766,10 @@
    the HII_region tests do exactly that. SINGLE_STAR_FB_RAD defines it above, so what that flag
    produces is unchanged. */
 #ifdef SINGLE_STAR_RT_DEFAULTS
+#ifndef CBE_INTEGRATOR_RADIATION
 #define RT_M1
 #define RT_COMOVING
+#endif
 #ifndef OUTPUT_RT_RAD_FLUX
 #define OUTPUT_RT_RAD_FLUX
 #if !defined(SINGLE_STAR_AND_SSP_HYBRID_MODEL)
@@ -1329,7 +1339,8 @@
 #endif
 
 #ifdef RT_SOURCE_INJECTION
-#if (defined(GALSF) || defined(CBE_INTEGRATOR_RAD_OWN_MESH)) && !defined(RT_INJECT_PHOTONS_DISCRETELY)
+/* The packet-only Iliev test 1 uses the full-step continuous source update. */
+#if (defined(GALSF) || (defined(CBE_INTEGRATOR_RAD_OWN_MESH) && (!defined(RT_ILIEV_TEST1) || defined(CBE_INTEGRATOR_ON_GAS_MESH)))) && !defined(RT_INJECT_PHOTONS_DISCRETELY)
 #define RT_INJECT_PHOTONS_DISCRETELY // modules will not work correctly with differential timestepping with point sources without discrete injection
 #endif
 #if defined(RT_INJECT_PHOTONS_DISCRETELY) && defined(RT_RAD_PRESSURE_FORCES) && (defined(RT_ENABLE_R15_GRADIENTFIX) || defined(GALSF)) && !defined(CBE_INTEGRATOR_RADIATION)

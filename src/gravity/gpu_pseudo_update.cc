@@ -41,7 +41,6 @@
 
 extern "C" int gpu_force_flag_localnodes(void)
 {
-    GIZMO_GPU_ENSURE_ALL_FRESH();
     if(NTopleaves <= 0) {return 0;}
 
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
@@ -81,14 +80,17 @@ extern "C" int gpu_force_flag_localnodes(void)
      * marks BITFLAG_TOPLEVEL on every topleaf, TOPLEVEL|INTERNAL_TOPLEVEL on every strict
      * ancestor, and BITFLAG_DEPENDS_ON_LOCAL_ELEMENT on local topleaves and their ancestors,
      * with zero temporary staging allocations or host-to-device index copies. */
-    std::string fence_label;
-    try { fence_label = "gpu_force_flag_localnodes"; }
-    catch(...) {
+    std::string fence_label, recover_label;
+    try {
+        fence_label = "gpu_force_flag_localnodes";
+        recover_label = "gpu_force_flag_localnodes_recover";
+    } catch(...) {
         printf("gpu_force_flag_localnodes: fence label alloc failed\n");
         return 1;
     }
     int launch_ok = 1;
     try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
         Kokkos::parallel_for("flag_localnodes",
                              Kokkos::RangePolicy<ExSp>(ex, 0, n_leaves),
                              KOKKOS_LAMBDA(int i) {
@@ -115,15 +117,29 @@ extern "C" int gpu_force_flag_localnodes(void)
         launch_ok = 0;
     }
     /* Always drain before inspecting the error sentinel or reading bitflags_soa on the host;
-     * a failed fence leaves completion unknown and exits fail-fast per gizmo_fatal.h. */
+     * on a recoverable first-fence exception, attempt the pre-allocated recovery fence and return 1
+     * so forcetree.cc drains at the collective stop poll; hard-exit only if recovery itself fails. */
+    int fence_ok = 1;
     try {
         ex.fence(fence_label);
     } catch(const std::exception &e) {
-        char msg[256];
-        snprintf(msg, sizeof(msg), "gpu_force_flag_localnodes fence failed: %s", e.what());
-        gizmo_fatal_hard_exit_reviewed(90009005, msg, __FILE__, __LINE__, __FUNCTION__);
+        printf("gpu_force_flag_localnodes: fence failed: %s\n", e.what());
+        fence_ok = 0;
     } catch(...) {
-        gizmo_fatal_hard_exit_reviewed(90009005, "gpu_force_flag_localnodes fence failed", __FILE__, __LINE__, __FUNCTION__);
+        printf("gpu_force_flag_localnodes: fence failed\n");
+        fence_ok = 0;
+    }
+    if(!fence_ok) {
+        try {
+            ex.fence(recover_label);
+        } catch(const std::exception &re) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "gpu_force_flag_localnodes recovery fence failed: %s", re.what());
+            gizmo_fatal_hard_exit_reviewed(90009005, msg, __FILE__, __LINE__, __FUNCTION__);
+        } catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009005, "gpu_force_flag_localnodes recovery fence failed", __FILE__, __LINE__, __FUNCTION__);
+        }
+        return 1;
     }
     if(!launch_ok) {
         (void) gizmo_gpu_check_last_error("gpu_force_flag_localnodes", n_leaves);
@@ -298,7 +314,6 @@ static KOKKOS_INLINE_FUNCTION void tree_mirror_put_moments(struct gpu_gravity_tr
 
 extern "C" int gpu_scatter_pseudo_to_soa(void)
 {
-    GIZMO_GPU_ENSURE_ALL_FRESH();
     if(NTopleaves <= 0 || NTask <= 1) {return 0;}
 
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
@@ -715,7 +730,6 @@ static double topnode_resum_node_aos_(int no_abs,
 
 extern "C" int gpu_topnode_moment_resum(void)
 {
-    GIZMO_GPU_ENSURE_ALL_FRESH();
     if(NTopnodes <= 0) {return 0;}
 
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();

@@ -696,7 +696,7 @@ void star_formation_parent_routine(void)
         SfEvalResult res{};
         res.flag = 1;
         res.sm = prev_sm;
-        CellP[idx].Sfr = 0;
+        if(CellP[idx].Sfr != 0) {CellP[idx].Sfr = 0;}
         res.dtime = get_particle_timestep_in_physical(idx, P);
 
         if(CellP[idx].Density * All.cf_a3inv >= All.PhysDensThresh) {res.flag = 0;}

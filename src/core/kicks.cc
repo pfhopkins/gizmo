@@ -339,7 +339,7 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
     const volatile int is_rad_packet = CBE_INTEGRATOR_RAD_DOES_TYPE(P[i].Type);
     if(is_rad_packet) {
         if(TimeBinActive[P[i].TimeBin]) {
-            const double dt_phys = (tend-tstart) * unit_integertime_in_physical(i, P);
+            /* Packet transport and material exchange advance together after the force calculation. */
             double redshift = 1.0;
             if(All.ComovingIntegrationOn) {
                 const double a_old = All.TimeBegin * exp(tstart*All.Timebase_interval);
@@ -348,23 +348,12 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
             }
             double E_tot=0, M_tot[3]={0,0,0};
             for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {
-                double row[9];
-                for(int km=0;km<9;km++) row[km] = P[i].CBE_Rad_moments[kf][kb][km]
-                    + dt_phys*P[i].CBE_Rad_moments_dt[kf][kb][km];
-                cbe_rad_repair_row(row);
                 for(int km=0;km<9;km++) {
-                    row[km] *= redshift;
-                    P[i].CBE_Rad_moments[kf][kb][km] = row[km];
-                    P[i].CBE_Rad_moments_pred[kf][kb][km] = row[km];
+                    P[i].CBE_Rad_moments[kf][kb][km] *= redshift;
+                    P[i].CBE_Rad_moments_pred[kf][kb][km] = P[i].CBE_Rad_moments[kf][kb][km];
                 }
-                E_tot += row[0];
-                for(int kd=0;kd<3;kd++) M_tot[kd] += row[1+kd];
-#ifdef RT_INFRARED
-                if(kf == RT_FREQ_BIN_INFRARED) {
-                    P[i].CBE_Rad_IR_S[kb] += dt_phys*P[i].CBE_Rad_IR_S_dt[kb];
-                    P[i].CBE_Rad_IR_S_pred[kb] = P[i].CBE_Rad_IR_S[kb];
-                }
-#endif
+                E_tot += P[i].CBE_Rad_moments[kf][kb][0];
+                for(int kd=0;kd<3;kd++) M_tot[kd] += P[i].CBE_Rad_moments[kf][kb][1+kd];
             }
 #ifdef FREEZE_HYDRO
             for(int kd=0;kd<3;kd++) {

@@ -3,8 +3,11 @@
 import platform
 import shlex
 import subprocess
+from http.client import HTTPException
+from socket import getdefaulttimeout, setdefaulttimeout
 from os import system, environ, path, chdir, cpu_count, remove, makedirs
-from urllib.error import HTTPError, URLError
+from urllib.error import URLError
+from urllib.parse import urlsplit
 from urllib.request import urlretrieve
 from shutil import move, rmtree, copyfile
 from glob import glob
@@ -158,6 +161,31 @@ def build_gizmo_for_test(test_name: str, num_openmp_threads: int = 0, extra_conf
     system(f"chmod +x test/{test_name}/GIZMO")
 
 
+_refusing_servers = set()
+
+
+def _download(url: str, dest: str):
+    """Download url to dest, with a 30 s timeout. A server that refuses or does not answer is not
+    asked again in this run: servers block addresses that keep trying."""
+    server = urlsplit(url).netloc
+    if server in _refusing_servers:
+        raise URLError(f"{server} already refused a request in this run")
+    partial = dest + ".part"  # an interrupted download must not look like a finished one
+    previous_timeout = getdefaulttimeout()
+    setdefaulttimeout(30)
+    try:
+        urlretrieve(url, partial)
+    except (OSError, HTTPException) as err:  # includes HTTPError and URLError
+        if getattr(err, "code", None) not in (404, 410):
+            _refusing_servers.add(server)
+        if path.isfile(partial):
+            remove(partial)
+        raise URLError(f"{url}: {err}") from err
+    finally:
+        setdefaulttimeout(previous_timeout)
+    move(partial, dest)
+
+
 def download_test_files(test_name: str, params_name: str = None):
     """Downloads the ICs and parameter files for a test of a given name"""
 
@@ -191,11 +219,11 @@ def download_test_files(test_name: str, params_name: str = None):
         if dest_dir:
             makedirs(dest_dir, exist_ok=True)
         try:
-            urlretrieve(website_path + remote, f)
-        except (HTTPError, URLError):
+            _download(website_path + remote, f)
+        except URLError:
             try:
-                urlretrieve(website_path2 + remote, f)
-            except (HTTPError, URLError):
+                _download(website_path2 + remote, f)
+            except URLError:
                 print(f"Could not find {remote} at {website_path} or {website_path2}")
 
     if not path.isfile(icfile):
@@ -426,7 +454,7 @@ def get_cooling_tables(test_directory="."):
     if not (path.isdir(spcool_dir) or path.islink(spcool_dir)):
         url = "https://users.flatironinstitute.org/~mgrudic/gizmo_tests/spcool_tables.tgz"
         tarball = f"{test_directory}/spcool_tables.tgz"
-        urlretrieve(url, tarball)
+        _download(url, tarball)
         # Remove the tarball by its full path, not a bare name relative to whatever the
         # caller's working directory happens to be, and only once tar has succeeded: a
         # truncated download would otherwise leave a partial spcool_tables/ that the
