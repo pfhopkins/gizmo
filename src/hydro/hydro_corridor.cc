@@ -219,15 +219,18 @@ static inline void corridor_import_cell_fields(struct gas_cell_data &c, Visit &&
     visit(c.Eta_ShearViscosity);
     visit(c.Zeta_BulkViscosity);
 #endif
-#ifdef RT_SOLVER_EXPLICIT
+#if defined(RT_SOLVER_EXPLICIT) || (defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0))
     visit(c.Rad_E_gamma_Pred);
-    visit(c.Rad_Kappa);
-#ifdef RT_EVOLVE_FLUX
-    visit(c.Rad_Flux_Pred);
 #endif
-#if defined(RT_COMPGRAD_ET_IN_NGB_LOOP) || (defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR))
+#if (defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0) && defined(RT_COMPGRAD_ET_IN_NGB_LOOP)) || \
+    (defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR))
     visit(c.ET);
 #endif
+#if defined(RT_EVOLVE_FLUX) && (defined(RT_SOLVER_EXPLICIT) || (defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0) && defined(RT_M1_SECONDORDER)))
+    visit(c.Rad_Flux_Pred);
+#endif
+#ifdef RT_SOLVER_EXPLICIT
+    visit(c.Rad_Kappa);
 #ifdef RT_FLUXLIMITER
     visit(c.Rad_Flux_Limiter);
 #endif
@@ -291,7 +294,7 @@ static void corridor_import_unpack(int index, const char *src)
 #ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
     P[index].AGS_KernelRadius = 0;
 #endif
-#if defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY) && !defined(FREEZE_HYDRO)
+#ifdef DILATION_FOR_STELLAR_KINEMATICS_ONLY
     P[index].vel_of_nearest_special = {};
 #endif
     P[index].wakeup = 0;

@@ -258,21 +258,18 @@ void calculate_and_assign_conduction_and_viscosity_coefficients(int i, struct pa
     cs_therm = cell[i].thermal_soundspeed();
 #endif
     const Vec3<double> vel_pred = cell[i].VelPred;
+    Vec3<double> bfield_val{};
 #ifdef MAGNETIC
-    const Vec3<double> bfield = cell[i].Bfield();
-    const Vec3<double> *bfield_ptr = &bfield;
-#else
-    const Vec3<double> *bfield_ptr = NULL;
+    bfield_val = cell[i].Bfield();
 #endif
+    Vec3<MyDouble> grad_u_val{};
 #ifdef DOGRAD_INTERNAL_ENERGY
-    const Vec3<MyDouble> *grad_u_ptr = &cell[i].Gradients.InternalEnergy;
-#else
-    const Vec3<MyDouble> *grad_u_ptr = NULL;
+    grad_u_val = cell[i].Gradients.InternalEnergy;
 #endif
     double kappa_c = 0.0, eta_v = 0.0, zeta_v = 0.0;
     compute_conduction_and_viscosity_coeffs_impl(
         cell[i].Density, cell[i].InternalEnergyPred, ion_frac, cs, cs_therm,
-        pp[i].Get_Particle_Size(), vel_pred, bfield_ptr, grad_u_ptr, cell[i].Gradients.Velocity,
+        pp[i].Get_Particle_Size(), vel_pred, bfield_val, grad_u_val, cell[i].Gradients.Velocity,
         &kappa_c, &eta_v, &zeta_v);
 #ifdef CONDUCTION
     cell[i].Kappa_Conduction = kappa_c;

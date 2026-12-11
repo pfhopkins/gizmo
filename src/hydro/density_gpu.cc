@@ -2300,12 +2300,8 @@ int hydro_substep_dev_cache_pack_ghosts_device(const int *d_slots, char *d_buf, 
 {
 #ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
     if(!hydro_substep_dev_cache_can_pack_ghosts_device()) {return 0;}
-    if(rb != TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE_BYTES) {
-        if(n == 0) {return 0;}
-        gizmo_request_controlled_stop(7718, "hydro_substep_dev_cache_pack_ghosts_device: wire record size mismatch",
-                                      __FILE__, __LINE__, __FUNCTION__);
-        return -1;
-    }
+    /* Probe or call for a non-matching record layout declines cleanly to host-staged packing. */
+    if(rb != TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE_BYTES) {return 0;}
     if(n == 0) {return 1;} /* probe: ready */
     if(!d_slots || !d_buf || n < 0) {return 0;}
     Kokkos::DefaultExecutionSpace exec;

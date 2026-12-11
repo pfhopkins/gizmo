@@ -791,8 +791,8 @@ extern "C" int hydro_substep_dev_pool_trim_if_idle(void);
 extern "C" int nlr_mode_a_hbm_mirror_trim_if_idle(void);
 extern "C" int transport_substep_kick_pool_trim_if_idle(void);
 extern "C" int transport_substep_geom_pool_trim_if_idle(void);
-extern "C" int gradients_dev_pool_trim_if_idle(void);
-extern "C" int hydro_final_dev_pool_trim_if_idle(void);
+extern "C" int  gradients_dev_pool_trim_if_idle(void);
+extern "C" void gradients_dev_pool_release_all(void);
 void transport_substep_geom_pool_release_all(void);
 /* SSOT CPU-OpenMP vs GPU-compact-HBM active-set cutoff for transport subcycling. */
 static inline int hydro_substep_use_host_omp(int n_rows, int64_t n_pairs)

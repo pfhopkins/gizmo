@@ -1207,8 +1207,8 @@ void set_eos_pressure_impl(int i, struct particle_data *pp, struct gas_cell_data
  * ========================================================================== */
 static KOKKOS_INLINE_FUNCTION void compute_conduction_and_viscosity_coeffs_impl(
     double density, double u_int, double ion_frac, double cs_eff, double cs_therm, double particle_size,
-    const Vec3<double>& vel_pred, const Vec3<double>* bfield_ptr,
-    const Vec3<MyDouble>* grad_u_ptr, const Mat3<MyDouble>& grad_v,
+    const Vec3<double>& vel_pred, const Vec3<double>& bfield_val,
+    const Vec3<MyDouble>& grad_u_val, const Mat3<MyDouble>& grad_v,
     double *kappa_cond_out, double *eta_visc_out, double *zeta_visc_out)
 {
 #if defined(CONDUCTION) || defined(VISCOSITY)
@@ -1218,7 +1218,7 @@ static KOKKOS_INLINE_FUNCTION void compute_conduction_and_viscosity_coeffs_impl(
     const double rho = density * All.cf_a3inv;
     double vf_lim = cs_eff;
 #ifdef MAGNETIC
-    Vec3<double> bhat = (bfield_ptr != NULL) ? (*bfield_ptr) : Vec3<double>{};
+    Vec3<double> bhat = bfield_val;
     double bmag = 0.0, double_dot_dv = 0.0;
     bmag = bhat.norm_sq();
     if(bmag > 0) { bmag = sqrt(bmag); bhat /= bmag; }
@@ -1233,9 +1233,9 @@ static KOKKOS_INLINE_FUNCTION void compute_conduction_and_viscosity_coeffs_impl(
     kappa_c *= ion_frac * (u_int * u_int * sqrt(u_int));
     double electron_free_path = All.ElectronFreePathFactor * u_int * u_int / rho;
     double du_conduction = 0.0;
-    if(grad_u_ptr != NULL) {
-        for(k = 0; k < 3; k++) { du_conduction += (*grad_u_ptr)[k] * (*grad_u_ptr)[k]; }
-    }
+#ifdef DOGRAD_INTERNAL_ENERGY
+    for(k = 0; k < 3; k++) { du_conduction += grad_u_val[k] * grad_u_val[k]; }
+#endif
     double temp_scale_length = u_int / sqrt(du_conduction) * All.cf_atime;
     kappa_c /= (1. + (4.2 + 1. / (3. * DMAX(beta_i, MIN_REAL_NUMBER))) * electron_free_path / temp_scale_length);
 #ifdef DIFFUSION_OPTIMIZERS
@@ -1281,7 +1281,7 @@ static KOKKOS_INLINE_FUNCTION void compute_conduction_and_viscosity_coeffs_impl(
 #endif
 #endif
     (void)density; (void)u_int; (void)ion_frac; (void)cs_eff; (void)cs_therm; (void)particle_size;
-    (void)vel_pred; (void)bfield_ptr; (void)grad_u_ptr; (void)grad_v;
+    (void)vel_pred; (void)bfield_val; (void)grad_u_val; (void)grad_v;
     (void)kappa_cond_out; (void)eta_visc_out; (void)zeta_visc_out;
 }
 

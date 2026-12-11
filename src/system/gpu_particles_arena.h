@@ -153,10 +153,6 @@ int  hydro_substep_dev_pool_trim_if_idle(void);
 int  nlr_mode_a_hbm_mirror_trim_if_idle(void);
 int  transport_substep_kick_pool_trim_if_idle(void);
 int  transport_substep_geom_pool_trim_if_idle(void);
-int  gradients_dev_pool_trim_if_idle(void);
-void gradients_dev_pool_release_all(void);
-int  hydro_final_dev_pool_trim_if_idle(void);
-void hydro_final_dev_pool_release_all(void);
 
 /* Release the persistent pinned particle-staging pool before Kokkos::finalize(). */
 void particle_staging_pool_release(void);

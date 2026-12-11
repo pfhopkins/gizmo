@@ -2717,6 +2717,7 @@ struct GhostStridePlan {
     int   *d_recv_flat[16] = {nullptr};
     size_t d_recv_flat_cap[16] = {0};
     std::vector<MPI_Request> reqs;
+    std::vector<MPI_Status>  statuses;
 };
 static GhostStridePlan g_stride_plan;
 static constexpr size_t GIZMO_STRIDE_PLAN_PINNED_CAP_BYTES = 64ULL * 1024ULL * 1024ULL;
@@ -2946,6 +2947,7 @@ void ghost_refresh_stride_plan_release_all(void)
         gx_stride_flat_release_class(c);
     }
     std::vector<MPI_Request>().swap(g_stride_plan.reqs);
+    std::vector<MPI_Status>().swap(g_stride_plan.statuses);
 }
 
 int ghost_refresh_stride_plan_build(const int *slot_stride, int slot_stride_len,
@@ -3084,6 +3086,7 @@ int ghost_refresh_stride_plan_build(const int *slot_stride, int slot_stride_len,
                         local_ok = 0;
                     } else {
                         g_stride_plan.reqs.resize(2 * peers.size() + 1);
+                        g_stride_plan.statuses.resize(2 * peers.size() + 1);
                     }
                 }
             }
@@ -3131,7 +3134,10 @@ int ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int ma
     const int *sslots = g_stride_plan.send_slots.data();
     const int *rslots = g_stride_plan.recv_slots.data();
     MPI_Request *reqs = g_stride_plan.reqs.data();
+    MPI_Status *statuses = g_stride_plan.statuses.data();
     int n_req = 0;
+    int n_recv_req = 0;
+    bool local_aborted = (gizmo_controlled_stop_local_reason() != NULL);
 
     /* Lazily flatten slot indices for class c_idx once per plan (charging actual retained
      * capacity across all 16 classes against GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES, reclaiming any
@@ -3204,9 +3210,9 @@ int ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int ma
         /* Optional portable GPU-direct MPI path (send and recv are independently negotiable per rank
          * because wire bytes are bit-identical between GPU-direct and host-staged peers). */
         const bool gpu_mpi_on = (gizmo_mpi_gpu_direct_enabled() != 0);
-        bool use_dev_send = (gpu_mpi_on && rec->pack_device != nullptr && tot_send > 0
+        bool use_dev_send = (!local_aborted && gpu_mpi_on && rec->pack_device != nullptr && tot_send > 0
                              && rec->pack_device(nullptr, nullptr, 0, rb) != 0);
-        bool use_dev_recv = (gpu_mpi_on && rec->unpack_device != nullptr && tot_recv > 0
+        bool use_dev_recv = (!local_aborted && gpu_mpi_on && rec->unpack_device != nullptr && tot_recv > 0
                              && rec->unpack_device(nullptr, nullptr, 0, rb, nullptr, -1) != 0);
         if((use_dev_send || use_dev_recv)
            && !gx_stride_ensure_dev_flat(c_idx, sflat, tot_send, rflat, tot_recv)) {
@@ -3224,18 +3230,18 @@ int ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int ma
             use_dev_recv = false;
         }
 
-        bool dev_pack_failed = false;
         if(use_dev_send) {
             /* Device pack runs on the default stream right after the previous GPU kick and fences
              * ONCE so both d_send_buf is ready for GPU-aware MPI_Isend AND any prior async
              * unpack_device reading d_recv_buf has completed before MPI_Irecv posts below.
              * Return convention: 1 = packed in d_send_buf, 0 = decline (use host pack),
-             * <0 = device pack/warn failure (controlled stop already requested; send zeroed
-             * host placeholders to drain the P2P exchange without deadlock). */
+             * <0 = device pack/warn failure (controlled stop already requested; send 0-byte
+             * abort messages so peers detect the failure via MPI_Get_count and never unpack
+             * invalid data). */
             const int pack_rc = rec->pack_device(g_stride_plan.d_send_flat[c_idx], g_stride_plan.d_send_buf, tot_send, rb);
             if(pack_rc < 0) {
                 use_dev_send = false;
-                dev_pack_failed = true;
+                local_aborted = true;
             } else if(pack_rc == 0) {
                 use_dev_send = false;
             }
@@ -3256,30 +3262,39 @@ int ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int ma
                           g_stride_plan.peers[(size_t)p].peer, tag, MPI_COMM_WORLD, &reqs[n_req++]);
             }
         }
-        /* 2. Host-pack fallback if !use_dev_send, then post all sends (d_send_buf or host sbuf) */
+        n_recv_req = n_req;
+        /* 2. Host-pack fallback if !use_dev_send, then post all sends (0 bytes on local_aborted) */
         if(tot_send > 0) {
-            if(dev_pack_failed) {
-                memset(sbuf, 0, (size_t)tot_send * rb);
-            } else if(!use_dev_send) {
+            if(!local_aborted && !use_dev_send) {
                 if(rec->prepare_host_pack) {rec->prepare_host_pack();}
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, tot_send))
 #endif
                 for(int k = 0; k < tot_send; k++) {rec->pack(sflat[k], sbuf + (size_t)k * rb);}
             }
-            char *const send_mpi_buf = use_dev_send ? g_stride_plan.d_send_buf : sbuf;
+            char *const send_mpi_buf = (!local_aborted && use_dev_send) ? g_stride_plan.d_send_buf : sbuf;
             for(int p = 0; p < n_peers; p++) {
                 const int ns = soff[(size_t)p + 1] - soff[(size_t)p];
                 if(ns > 0) {
-                    const int nbytes = (int)((size_t)ns * rb);
+                    const int nbytes = local_aborted ? 0 : (int)((size_t)ns * rb);
                     MPI_Isend(send_mpi_buf + (size_t)soff[(size_t)p] * rb, nbytes, MPI_BYTE,
                               g_stride_plan.peers[(size_t)p].peer, tag, MPI_COMM_WORLD, &reqs[n_req++]);
                 }
             }
         }
-        /* 3. Complete pure P2P exchange and device-direct or host unpack */
-        if(n_req > 0) {MPI_Waitall(n_req, reqs, MPI_STATUSES_IGNORE);}
-        if(dev_pack_failed) {
+        /* 3. Complete pure P2P exchange, detect any 0-byte peer abort before unpacking */
+        if(n_req > 0) {MPI_Waitall(n_req, reqs, statuses);}
+        bool peer_aborted = false;
+        for(int r = 0; r < n_recv_req; r++) {
+            int got_bytes = 0;
+            MPI_Get_count(&statuses[r], MPI_BYTE, &got_bytes);
+            if(got_bytes == 0) {peer_aborted = true;}
+        }
+        if(local_aborted || peer_aborted) {
+            if(peer_aborted && gizmo_controlled_stop_local_reason() == NULL) {
+                gizmo_request_controlled_stop(90009004, "ghost_refresh_values_compact_stride: peer aborted transport exchange",
+                                              __FILE__, __LINE__, __FUNCTION__);
+            }
             return 1;
         }
         if(use_dev_recv) {
@@ -3314,10 +3329,11 @@ int ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int ma
                 r_off_b += (size_t)nbytes;
             }
         }
+        n_recv_req = n_req;
         int tot_send = 0;
         for(int p = 0; p < n_peers; p++) {tot_send += g_stride_plan.peers[(size_t)p].send_end[c_idx];}
         if(tot_send > 0) {
-            if(rec->prepare_host_pack) {rec->prepare_host_pack();}
+            if(!local_aborted && rec->prepare_host_pack) {rec->prepare_host_pack();}
             size_t s_off_b = 0;
             for(int p = 0; p < n_peers; p++) {
                 const GhostStridePeer &pe = g_stride_plan.peers[(size_t)p];
@@ -3325,16 +3341,31 @@ int ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int ma
                 if(ns <= 0) {continue;}
                 char *dst_p = sbuf + s_off_b;
                 const int *src_idx = sslots + pe.send_base;
+                if(!local_aborted) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(ns >= 256)
 #endif
-                for(int k = 0; k < ns; k++) {rec->pack(src_idx[k], dst_p + (size_t)k * rb);}
-                const int nbytes = (int)((size_t)ns * rb);
+                    for(int k = 0; k < ns; k++) {rec->pack(src_idx[k], dst_p + (size_t)k * rb);}
+                }
+                const int nbytes = local_aborted ? 0 : (int)((size_t)ns * rb);
                 MPI_Isend(dst_p, nbytes, MPI_BYTE, pe.peer, tag, MPI_COMM_WORLD, &reqs[n_req++]);
-                s_off_b += (size_t)nbytes;
+                s_off_b += (size_t)ns * rb;
             }
         }
-        if(n_req > 0) {MPI_Waitall(n_req, reqs, MPI_STATUSES_IGNORE);}
+        if(n_req > 0) {MPI_Waitall(n_req, reqs, statuses);}
+        bool peer_aborted = false;
+        for(int r = 0; r < n_recv_req; r++) {
+            int got_bytes = 0;
+            MPI_Get_count(&statuses[r], MPI_BYTE, &got_bytes);
+            if(got_bytes == 0) {peer_aborted = true;}
+        }
+        if(local_aborted || peer_aborted) {
+            if(peer_aborted && gizmo_controlled_stop_local_reason() == NULL) {
+                gizmo_request_controlled_stop(90009004, "ghost_refresh_values_compact_stride: peer aborted transport exchange",
+                                              __FILE__, __LINE__, __FUNCTION__);
+            }
+            return 1;
+        }
         if(rec->unpack_batch) {
             int tot_recv_fb = 0;
             for(int p = 0; p < n_peers; p++) {tot_recv_fb += g_stride_plan.peers[(size_t)p].recv_end[c_idx];}
