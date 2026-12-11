@@ -833,6 +833,28 @@ int hydro_substep_dev_cache_is_cells_active(void)
 #endif
 }
 
+/* Shared pre-acquire hint matching hydro_substep_dev_cache_acquire()'s exact first-compact
+ * admission rule: returns 1 when this rank will not take first-compact HBM (host backend,
+ * host-OpenMP small-step dispatch, or single-substep sparse step without resident pools
+ * when cell levels cannot later raise Transport_Subcycle_N). */
+int hydro_substep_dev_cache_needs_full_ghosts_early(int n_rows_all, int64_t n_pairs_all, int n_slots, int n_sub_known)
+{
+    if(gizmo_gpu_default_space_is_host() != 0) {return 1;}
+    if(n_rows_all <= 0) {return 0;}
+    if(hydro_substep_use_host_omp(n_rows_all, n_pairs_all)) {return 1;}
+#if defined(TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM) && !defined(TRANSPORT_SUBCYCLE_CELL_LEVELS)
+    if(n_sub_known <= 1 && n_slots > 0) {
+        const bool pool_ready = (g_substep_dev_cells != nullptr && g_substep_dev_cells_cap >= n_slots
+                                 && g_substep_dev_geom_cells != nullptr && g_substep_dev_geom_cap >= n_slots);
+        const bool amortizes_alloc = (n_rows_all >= 2048 && (long long)n_rows_all * 4LL >= (long long)n_slots);
+        if(!pool_ready && !amortizes_alloc) {return 1;}
+    }
+#else
+    (void)n_slots; (void)n_sub_known;
+#endif
+    return 0;
+}
+
 void hydro_substep_dev_cache_get_kick_views(int *n_csr_rows_out, int **dev_active_out,
                                             void **dev_out_out, int *dev_out_rows_out,
                                             void **dev_cells_out, int *dev_cells_slots_out,
@@ -2517,6 +2539,11 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
 }
 #else
 extern "C" int hydro_substep_dev_pool_trim_if_idle(void) {return 0;}
+int hydro_substep_dev_cache_needs_full_ghosts_early(int n_rows_all, int64_t n_pairs_all, int n_slots, int n_sub_known)
+{
+    (void)n_rows_all; (void)n_pairs_all; (void)n_slots; (void)n_sub_known;
+    return 1;
+}
 #endif /* TRANSPORT_SUBCYCLE */
 
 static int g_hydro_eval_last_call_had_wakeup = 1;

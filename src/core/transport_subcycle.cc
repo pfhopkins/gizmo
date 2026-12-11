@@ -40,6 +40,7 @@ extern void hydro_substep_dev_cache_prepack_row(int, int, const struct particle_
 extern void hydro_substep_dev_cache_mark_cpu_kicked(int, int);
 extern void hydro_substep_dev_cache_release(void);
 extern int  hydro_substep_dev_cache_is_cells_active(void);
+extern int  hydro_substep_dev_cache_needs_full_ghosts_early(int, int64_t, int, int);
 extern void hydro_substep_dev_cache_set_direct_ghost_recv(int);
 extern int  hydro_substep_dev_cache_unpack_ghosts_direct(const int *, const char *, int, size_t);
 extern int  hydro_substep_dev_cache_flush_ghosts_to_host(struct gas_cell_data *, int, int);
@@ -382,9 +383,9 @@ static int transport_subcycle_reuse_kept_topology(void)
     const int local_elig_changed = (eligibility != g_kept_topology.eligibility_epoch || local_pruned) ? 1 : 0;
 #ifdef TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE
     const int local_has_inactive = (gizmo_sym_num_active < g_kept_topology.num_gas_local) ? 1 : 0;
-    const int local_need_full = (hydro_substep_default_space_is_host() != 0
-                                 || (gizmo_sym_num_active > 0
-                                     && hydro_substep_use_host_omp(gizmo_sym_num_active, gizmo_sym_neighbor_list.total_pairs))) ? 1 : 0;
+    const int n_slots_est = IMAX(NumPart, ghost_get_num_local() + ghost_get_num_ghosts());
+    const int local_need_full = hydro_substep_dev_cache_needs_full_ghosts_early(
+        gizmo_sym_num_active, gizmo_sym_neighbor_list.total_pairs, n_slots_est, All.Transport_Subcycle_N);
     int flags_in[4] = {ok ? 0 : 1, local_elig_changed, local_has_inactive, local_need_full};
     int flags_out[4] = {0, 0, 0, 0};
     MPI_Allreduce(flags_in, flags_out, 4, MPI_INT, MPI_MAX, MPI_COMM_WORLD);

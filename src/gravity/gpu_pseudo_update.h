@@ -48,7 +48,8 @@ void gpu_mirror_publish_imported_batch(struct gpu_gravity_tree_soa_t *m, int no_
                                        const struct LETNodeWire *recs, int n);
 void gpu_mirror_publish_imported_node(struct gpu_gravity_tree_soa_t *m, int no, const struct LETNodeWire *rec);
 /* The LET install's decode-and-store pass on the device (GPU_TREE_PASSES_ON_DEVICE): -1 = every block installed, >= 0 = the lowest
-   failing block, -2 = not taken (no device copy; nothing written). */
+   failing block, -2 = not taken (no device copy; nothing written), -3 = device failure (controlled stop requested; slots may be
+   partially written, caller must not fall back to host install). */
 struct let_install_block;
 struct let_wire_kind_sizes;
 long long gpu_let_install_blocks(const unsigned char *recv_buf, size_t recv_bytes, const struct let_install_block *blocks, int nblocks,

@@ -90,12 +90,7 @@ extern "C" int gpu_force_flag_localnodes(void)
     }
     int launch_ok = 1;
     try {
-        try { GIZMO_GPU_ENSURE_ALL_FRESH(); }
-    catch(...) {
-        gizmo_request_controlled_stop(7712, "gpu_let_install_blocks: All-mirror sync failed",
-                                      __FILE__, __LINE__, __FUNCTION__);
-        return -3;
-    }
+        GIZMO_GPU_ENSURE_ALL_FRESH();
         Kokkos::parallel_for("flag_localnodes",
                              Kokkos::RangePolicy<ExSp>(ex, 0, n_leaves),
                              KOKKOS_LAMBDA(int i) {
@@ -909,16 +904,20 @@ extern "C" int gpu_set_soa_foreign_leaf_tag(int abs_idx, int new_tag)
  * resolves their links with the shared rule and stores them -- node, extnode, foreign-leaf identity, mirror -- exactly as
  * the host install's sink does.  Every record has its own slot, so the result does not depend on the order.
  * Returns -1 when every block installed, else the lowest failing block (the host then re-decodes it to name the record),
- * or -2 when the device copy could not be had (nothing has been written; the caller installs on the host).
+ * -2 when the device copy could not be had (nothing has been written; the caller installs on the host), or
+ * -3 on device failure (controlled stop requested; slots may be partially written, caller must not fall back to host install).
  * ========================================================================= */
+static const std::string g_let_install_recover_lbl("let_install_err_recover");
+
 extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_t recv_bytes,
                                            const struct let_install_block *blocks_host, int nblocks, integertime ti_build,
                                            struct let_wire_kind_sizes kind_sizes, int foreign_id_cap,
                                            int *foreign_remote_id_host, int foreign_remote_id_cap)
 {
     if(nblocks <= 0) {return -1;}
-    try { GIZMO_GPU_ENSURE_ALL_FRESH(); }
-    catch(...) {
+    try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+    } catch(...) {
         gizmo_request_controlled_stop(7712, "gpu_let_install_blocks: All-mirror sync failed",
                                       __FILE__, __LINE__, __FUNCTION__);
         return -3;
@@ -927,10 +926,6 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
     if(gizmo_gpu_default_space_is_host()) {return -2;}
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
     if(!soa) {return -2;}
-    /* Non-throwing: a device that cannot hold one more receive-buffer-sized block sends the install to the host. */
-    unsigned char *buf_dev = (unsigned char *) gizmo_gpu_alloc_device(recv_bytes > 0 ? recv_bytes : 1, "let_install_recv");
-    struct let_install_block *blk_dev = (struct let_install_block *) gizmo_gpu_alloc_device((size_t) nblocks * sizeof(struct let_install_block), "let_install_blocks");
-    long long *bad_dev = (long long *) gizmo_gpu_alloc_device(sizeof(long long), "let_install_bad");
     const int track_rid = (foreign_remote_id_host != NULL && foreign_remote_id_cap > 0);
     /* Stage only this round's installed nodes' remote_ids (O(round_nodes) D2H, zero H2D upload of
      * foreign_remote_id_host) and scatter into foreign_remote_id_host after a clean fence so earlier
@@ -953,27 +948,46 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
         }
         catch(const std::bad_alloc &)
         {
-            gizmo_gpu_free_device(buf_dev); gizmo_gpu_free_device(blk_dev); gizmo_gpu_free_device(bad_dev);
             return -2;
         }
     }
     const int stage_rid = (track_rid && rid_total_nodes > 0) ? 1 : 0;
-    int    *f_rid_dev   = stage_rid ? (int *)    gizmo_gpu_alloc_device(rid_total_nodes * sizeof(int), "let_install_rid") : NULL;
-    size_t *rid_off_dev = stage_rid ? (size_t *) gizmo_gpu_alloc_device((size_t) nblocks * sizeof(size_t), "let_install_rid_off") : NULL;
-    if(!buf_dev || !blk_dev || !bad_dev || (stage_rid && (!f_rid_dev || !rid_off_dev)))
-    {
-        gizmo_gpu_free_device(buf_dev); gizmo_gpu_free_device(blk_dev); gizmo_gpu_free_device(bad_dev);
-        gizmo_gpu_free_device(f_rid_dev); gizmo_gpu_free_device(rid_off_dev);
-        return -2;
-    }
+    unsigned char *buf_dev = NULL;
+    struct let_install_block *blk_dev = NULL;
+    long long *bad_dev = NULL;
+    int    *f_rid_dev   = NULL;
+    size_t *rid_off_dev = NULL;
+    auto free_dev_bufs_unfenced = [&]() {
+        auto take_free = [](auto *&p) {
+            if(p) { auto *q = p; p = NULL; gizmo_gpu_free_device_unfenced(q); }
+        };
+        take_free(rid_off_dev);
+        take_free(f_rid_dev);
+        take_free(buf_dev);
+        take_free(blk_dev);
+        take_free(bad_dev);
+    };
     long long bad_host = 0;
     try
     {
+        /* Non-throwing decline: a device that cannot hold one more receive-buffer-sized block sends the install to the host. */
+        buf_dev = (unsigned char *) gizmo_gpu_alloc_device(recv_bytes > 0 ? recv_bytes : 1, "let_install_recv");
+        blk_dev = (struct let_install_block *) gizmo_gpu_alloc_device((size_t) nblocks * sizeof(struct let_install_block), "let_install_blocks");
+        bad_dev = (long long *) gizmo_gpu_alloc_device(sizeof(long long), "let_install_bad");
+        if(stage_rid)
+        {
+            f_rid_dev   = (int *)    gizmo_gpu_alloc_device(rid_total_nodes * sizeof(int), "let_install_rid");
+            rid_off_dev = (size_t *) gizmo_gpu_alloc_device((size_t) nblocks * sizeof(size_t), "let_install_rid_off");
+        }
+        if(!buf_dev || !blk_dev || !bad_dev || (stage_rid && (!f_rid_dev || !rid_off_dev)))
+        {
+            free_dev_bufs_unfenced();
+            return -2;
+        }
         if(!gizmo_gpu_copy_to_device_staged(buf_dev, recv_buf, recv_bytes))   /* the receive buffer is pageable and 1-2 GB: staged */
         {
-            gizmo_gpu_free_device_unfenced(buf_dev); gizmo_gpu_free_device_unfenced(blk_dev); gizmo_gpu_free_device_unfenced(bad_dev);
-            gizmo_gpu_free_device_unfenced(f_rid_dev); gizmo_gpu_free_device_unfenced(rid_off_dev);
-            return -2;
+            free_dev_bufs_unfenced();
+            return (gizmo_controlled_stop_local_reason() != NULL) ? -3 : -2;
         }
         Kokkos::View<struct let_install_block *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> bto(blk_dev, (size_t) nblocks);
         Kokkos::View<const struct let_install_block *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> bfrom(blocks_host, (size_t) nblocks);
@@ -1049,11 +1063,7 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
         Kokkos::fence();
         if(gizmo_gpu_check_last_error("let_install_blocks", nblocks) != 0)
         {
-            gizmo_gpu_free_device_unfenced(rid_off_dev);
-            gizmo_gpu_free_device_unfenced(f_rid_dev);
-            gizmo_gpu_free_device_unfenced(buf_dev);
-            gizmo_gpu_free_device_unfenced(blk_dev);
-            gizmo_gpu_free_device_unfenced(bad_dev);
+            free_dev_bufs_unfenced();
             return -3;
         }
         {
@@ -1084,7 +1094,7 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
     }
     catch(...)
     {
-        try { Kokkos::fence("let_install_err_recover"); }
+        try { Kokkos::fence(g_let_install_recover_lbl); }
         catch(const std::exception &e) {
             char fmsg[256];
             snprintf(fmsg, sizeof(fmsg), "gpu_let_install_blocks: recovery fence failed: %s", e.what());
@@ -1093,19 +1103,11 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
             gizmo_fatal_hard_exit_reviewed(7712, "gpu_let_install_blocks: recovery fence failed",
                                            __FILE__, __LINE__, __FUNCTION__);
         }
-        gizmo_gpu_free_device_unfenced(rid_off_dev);
-        gizmo_gpu_free_device_unfenced(f_rid_dev);
-        gizmo_gpu_free_device_unfenced(buf_dev);
-        gizmo_gpu_free_device_unfenced(blk_dev);
-        gizmo_gpu_free_device_unfenced(bad_dev);
+        free_dev_bufs_unfenced();
         gizmo_request_controlled_stop(7712, "gpu_let_install_blocks: device copy/launch/fence failed",
                                       __FILE__, __LINE__, __FUNCTION__);
         return -3;
     }
-    gizmo_gpu_free_device_unfenced(rid_off_dev);
-    gizmo_gpu_free_device_unfenced(f_rid_dev);
-    gizmo_gpu_free_device_unfenced(buf_dev);
-    gizmo_gpu_free_device_unfenced(blk_dev);
-    gizmo_gpu_free_device_unfenced(bad_dev);
+    free_dev_bufs_unfenced();
     return (bad_host < (long long) nblocks) ? bad_host : -1;
 }
