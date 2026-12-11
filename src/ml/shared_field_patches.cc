@@ -31,21 +31,25 @@
 
 namespace {
 
-constexpr int    ML_SFP_MIN_POP      = 24;      /* minimum active stars in a 0.20*h cube to patch */
+constexpr int    ML_SFP_MIN_POP      = 24;      /* minimum active targets in a cube to patch */
 constexpr int    ML_SFP_N_FIT        = 8;       /* walked fit anchors per patch (8 * 9 = 72 eqs for 34 params) */
 constexpr int    ML_SFP_N_HOLD       = 2;       /* walked holdout anchors per patch for OOD verification */
 constexpr int    ML_SFP_N_ANCH       = ML_SFP_N_FIT + ML_SFP_N_HOLD;
 constexpr int    ML_SFP_N_PARAMS     = 34;      /* degree 1..4 scalar-potential monomials in 3D */
-constexpr double ML_SFP_PATCH_FRAC   = 0.20;    /* cube width = 0.20 * h_soft (Codex r19 verified sweet spot) */
+constexpr int    ML_SFP_MAX_LEVELS   = 8;       /* hierarchical cube widths: 0.20 * 2^L * h_soft (L=0..7 -> 0.20h..25.6h) */
+constexpr double ML_SFP_PATCH_FRAC   = 0.20;    /* base L=0 cube width = 0.20 * h_soft (Codex r19 verified sweet spot) */
 constexpr double ML_SFP_ACC_TOL      = 0.005;   /* holdout max |da| / a_rms */
 constexpr double ML_SFP_TID_TOL      = 0.020;   /* holdout max ||dT||_F / T_rms */
 constexpr double ML_SFP_COND_MAX     = 1.0e5;   /* max SVD condition number of 72x34 design matrix */
+constexpr double ML_SFP_THROTTLE_EMA = 0.40;    /* throttle L>=1 on a rank if EMA acceptance falls below 40% */
 
 struct PatchEntry
 {
     int anchors[ML_SFP_N_ANCH];   /* [0..7] = fit anchors, [8..9] = holdout anchors */
     std::vector<int> skipped;     /* N_pop - 10 interior targets masked during primary walk */
-    double dx_scale;              /* cube width (0.20 * h_soft) */
+    double dx_scale;              /* cube width (0.20 * 2^level * h_soft) */
+    int level;                    /* coarsening level 0..ML_SFP_MAX_LEVELS-1 */
+    int ptype;                    /* particle type 1..4 */
 };
 
 struct Monomial3D { int i, j, k; };
@@ -88,6 +92,7 @@ static inline bool sfp_key_same(const SfpKeyIdx &a, const SfpKeyIdx &b)
 }
 
 static std::vector<SfpKeyIdx>  g_keys;
+static std::vector<SfpKeyIdx>  g_leftover;
 static std::vector<PatchEntry> g_patches;
 static std::vector<int>        g_synthesized_indices;
 static long long g_stat_elig_walks    = 0;
@@ -106,9 +111,32 @@ static long long g_stat_rej_jerk      = 0;
 static long long g_stat_rej_acc       = 0;
 static long long g_stat_rej_tid       = 0;
 static long long g_stat_jerk_guard    = 0;
+static long long g_stat_lvl_acc[ML_SFP_MAX_LEVELS] = {0};
+static long long g_stat_lvl_rej[ML_SFP_MAX_LEVELS] = {0};
+static double    g_ema_acc[6][ML_SFP_MAX_LEVELS];
+static long long g_ema_seen[6][ML_SFP_MAX_LEVELS] = {{0}};
+static bool      g_ema_init = false;
+static long long g_sel_calls = 0;
 static double    g_time_sel           = 0.0;
 static double    g_time_fit           = 0.0;
 static double    g_time_fb            = 0.0;
+
+static inline int64_t sfp_floor_div2(int64_t v)
+{
+    return (v >= 0) ? (v >> 1) : ((v - 1) / 2);
+}
+
+static void init_ema(void)
+{
+    if(g_ema_init) {return;}
+    for(int t = 0; t < 6; t++) {
+        for(int l = 0; l < ML_SFP_MAX_LEVELS; l++) {
+            g_ema_acc[t][l] = 1.0;
+            g_ema_seen[t][l] = 0;
+        }
+    }
+    g_ema_init = true;
+}
 
 static inline Vec3<double> sfp_min_image(const Vec3<double> &a, const Vec3<double> &b)
 {
@@ -258,8 +286,10 @@ static bool solve_spd_jacobi(const double ATA_in[ML_SFP_N_PARAMS][ML_SFP_N_PARAM
 void ml_sfp_select_and_mask(unsigned char *processed_flag)
 {
     init_monomials();
+    init_ema();
     g_patches.clear();
     g_synthesized_indices.clear();
+    g_sel_calls++;
 
     const int n_act = (int)ActiveParticleList.size();
     if(n_act < ML_SFP_MIN_POP) {return;}
@@ -301,66 +331,105 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
         return;
     }
 
-    std::sort(g_keys.begin(), g_keys.end(), sfp_key_less);
-
+    /* Hierarchical multi-scale coarsening cascade: L=0 (0.20*h) -> L=7 (25.6*h).
+     * Fine dense cores patch at L=0; sparser smooth galactic/halo fields coalesce at coarser L,
+     * with rank-local per-(ptype, L) EMA throttling so non-smooth coarse levels never waste fallbacks. */
     std::vector<unsigned char> is_anch;
     std::vector<double> min_d2;
-    int run_start = 0;
-    while(run_start < n_elig) {
-        int run_end = run_start + 1;
-        while(run_end < n_elig && sfp_key_same(g_keys[run_start], g_keys[run_end])) {run_end++;}
-        const int np = run_end - run_start;
-        if(np < ML_SFP_MIN_POP) {
-            g_stat_unpatched += (long long)np;
-            run_start = run_end;
-            continue;
-        }
+    bool probe_used[6][ML_SFP_MAX_LEVELS] = {{false}};
+    const bool probe_step = ((g_sel_calls & 63) == 0);
 
-        /* Choose anchor 0 closest to patch centroid, then 9 farthest-spaced anchors (8 fit + 2 holdout). */
-        const Vec3<double> ref = P[g_keys[run_start].pidx].Pos;
-        Vec3<double> dsum{0.0, 0.0, 0.0};
-        for(int k = 0; k < np; k++) {dsum += sfp_min_image(P[g_keys[run_start + k].pidx].Pos, ref);}
-        const Vec3<double> cen = ref + dsum * (1.0 / (double)np);
+    for(int lvl = 0; lvl < ML_SFP_MAX_LEVELS && (int)g_keys.size() >= ML_SFP_MIN_POP; lvl++) {
+        std::sort(g_keys.begin(), g_keys.end(), sfp_key_less);
+        g_leftover.clear();
+        const int n_cur = (int)g_keys.size();
 
-        int best0 = 0;
-        double d0_min = 1.0e300;
-        for(int k = 0; k < np; k++) {
-            const double d2 = sfp_min_image(P[g_keys[run_start + k].pidx].Pos, cen).norm_sq();
-            if(d2 < d0_min) {d0_min = d2; best0 = k;}
-        }
+        int run_start = 0;
+        while(run_start < n_cur) {
+            int run_end = run_start + 1;
+            while(run_end < n_cur && sfp_key_same(g_keys[run_start], g_keys[run_end])) {run_end++;}
+            const int np = run_end - run_start;
+            if(np < ML_SFP_MIN_POP) {
+                if(lvl + 1 < ML_SFP_MAX_LEVELS) {
+                    for(int k = run_start; k < run_end; k++) {
+                        SfpKeyIdx e = g_keys[k];
+                        e.ix = sfp_floor_div2(e.ix);
+                        e.iy = sfp_floor_div2(e.iy);
+                        e.iz = sfp_floor_div2(e.iz);
+                        e.dx *= 2.0;
+                        g_leftover.push_back(e);
+                    }
+                } else {
+                    g_stat_unpatched += (long long)np;
+                }
+                run_start = run_end;
+                continue;
+            }
 
-        PatchEntry pe;
-        pe.dx_scale = g_keys[run_start].dx;
-        is_anch.assign(np, 0);
-        min_d2.assign(np, 1.0e300);
-        is_anch[best0] = 1;
-        pe.anchors[0] = g_keys[run_start + best0].pidx;
+            const int ptype = (g_keys[run_start].tag >> 17) & 0x7;
+            if(lvl >= 1 && ptype >= 0 && ptype < 6 &&
+               g_ema_seen[ptype][lvl] >= 12 && g_ema_acc[ptype][lvl] < ML_SFP_THROTTLE_EMA) {
+                if(!probe_step || probe_used[ptype][lvl]) {
+                    /* Throttled coarse level on this rank: skip patching and do not promote coarser. */
+                    g_stat_unpatched += (long long)np;
+                    run_start = run_end;
+                    continue;
+                }
+                probe_used[ptype][lvl] = true;
+            }
 
-        for(int a = 1; a < ML_SFP_N_ANCH; a++) {
-            const Vec3<double> &pa = P[pe.anchors[a - 1]].Pos;
-            int best_k = -1;
-            double best_d2 = -1.0;
+            /* Choose anchor 0 closest to patch centroid, then 9 farthest-spaced anchors (8 fit + 2 holdout). */
+            const Vec3<double> ref = P[g_keys[run_start].pidx].Pos;
+            Vec3<double> dsum{0.0, 0.0, 0.0};
+            for(int k = 0; k < np; k++) {dsum += sfp_min_image(P[g_keys[run_start + k].pidx].Pos, ref);}
+            const Vec3<double> cen = ref + dsum * (1.0 / (double)np);
+
+            int best0 = 0;
+            double d0_min = 1.0e300;
             for(int k = 0; k < np; k++) {
-                if(is_anch[k]) {continue;}
-                const double d2 = sfp_min_image(P[g_keys[run_start + k].pidx].Pos, pa).norm_sq();
-                if(d2 < min_d2[k]) {min_d2[k] = d2;}
-                if(min_d2[k] > best_d2) {best_d2 = min_d2[k]; best_k = k;}
+                const double d2 = sfp_min_image(P[g_keys[run_start + k].pidx].Pos, cen).norm_sq();
+                if(d2 < d0_min) {d0_min = d2; best0 = k;}
             }
-            if(best_k < 0) {break;}
-            is_anch[best_k] = 1;
-            pe.anchors[a] = g_keys[run_start + best_k].pidx;
-        }
 
-        pe.skipped.reserve(np - ML_SFP_N_ANCH);
-        for(int k = 0; k < np; k++) {
-            if(!is_anch[k]) {
-                const int pidx = g_keys[run_start + k].pidx;
-                pe.skipped.push_back(pidx);
-                processed_flag[pidx] = 1; /* skip in primary GPU/CPU walk */
+            PatchEntry pe;
+            pe.dx_scale = g_keys[run_start].dx;
+            pe.level = lvl;
+            pe.ptype = ptype;
+            is_anch.assign(np, 0);
+            min_d2.assign(np, 1.0e300);
+            is_anch[best0] = 1;
+            pe.anchors[0] = g_keys[run_start + best0].pidx;
+
+            for(int a = 1; a < ML_SFP_N_ANCH; a++) {
+                const Vec3<double> &pa = P[pe.anchors[a - 1]].Pos;
+                int best_k = -1;
+                double best_d2 = -1.0;
+                for(int k = 0; k < np; k++) {
+                    if(is_anch[k]) {continue;}
+                    const double d2 = sfp_min_image(P[g_keys[run_start + k].pidx].Pos, pa).norm_sq();
+                    if(d2 < min_d2[k]) {min_d2[k] = d2;}
+                    if(min_d2[k] > best_d2) {best_d2 = min_d2[k]; best_k = k;}
+                }
+                if(best_k < 0) {break;}
+                is_anch[best_k] = 1;
+                pe.anchors[a] = g_keys[run_start + best_k].pidx;
             }
+
+            pe.skipped.reserve(np - ML_SFP_N_ANCH);
+            for(int k = 0; k < np; k++) {
+                if(!is_anch[k]) {
+                    const int pidx = g_keys[run_start + k].pidx;
+                    pe.skipped.push_back(pidx);
+                    processed_flag[pidx] = 1; /* skip in primary GPU/CPU walk */
+                }
+            }
+            g_patches.push_back(std::move(pe));
+            run_start = run_end;
         }
-        g_patches.push_back(std::move(pe));
-        run_start = run_end;
+        g_keys.swap(g_leftover);
+    }
+    if(!g_keys.empty()) {
+        g_stat_unpatched += (long long)g_keys.size();
     }
     g_time_sel += timediff(t0, my_second());
 }
@@ -377,6 +446,7 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
     int n_fallback = 0;
     long long s_tot = 0, s_acc = 0, s_rej = 0, s_saved = 0, s_anch = 0, s_fallb = 0;
     long long r_nan = 0, r_sink = 0, r_svd = 0, r_phi = 0, r_jerk = 0, r_acc = 0, r_tid = 0, r_jguard = 0;
+    std::vector<unsigned char> patch_accepted(n_patches, 0);
 
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 1) if(n_patches >= 4) \
@@ -656,6 +726,7 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
         }
 
         /* ACCEPTED! Synthesize (GravAccel, tidal_tensorps, Potential, GravJerk, SinkDist) for all interior targets. */
+        patch_accepted[p] = 1;
         s_acc++;
         s_saved += (long long)pe.skipped.size();
         for(int idx : pe.skipped) {
@@ -734,6 +805,18 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
         }
 #endif
     }
+    for(int p = 0; p < n_patches; p++) {
+        const int lvl = g_patches[p].level;
+        const int pt  = g_patches[p].ptype;
+        const bool acc = (patch_accepted[p] != 0);
+        if(lvl >= 0 && lvl < ML_SFP_MAX_LEVELS) {
+            if(acc) {g_stat_lvl_acc[lvl]++;} else {g_stat_lvl_rej[lvl]++;}
+            if(pt >= 0 && pt < 6) {
+                g_ema_seen[pt][lvl]++;
+                g_ema_acc[pt][lvl] = 0.90 * g_ema_acc[pt][lvl] + 0.10 * (acc ? 1.0 : 0.0);
+            }
+        }
+    }
     g_stat_patches_tot   += s_tot;
     g_stat_patches_acc   += s_acc;
     g_stat_patches_rej   += s_rej;
@@ -760,15 +843,19 @@ void ml_sfp_record_fallback_time(double dt_sec)
 
 static void ml_sfp_print_summary(void)
 {
-    long long loc[16] = {
+    long long loc[16 + 2 * ML_SFP_MAX_LEVELS] = {
         g_stat_patches_tot, g_stat_patches_acc, g_stat_patches_rej,
         g_stat_walks_saved, g_stat_walks_anchors, g_stat_walks_fallb,
         g_stat_elig_walks, g_stat_unpatched,
         g_stat_rej_nan, g_stat_rej_sink, g_stat_rej_svd, g_stat_rej_phi,
         g_stat_rej_jerk, g_stat_rej_acc, g_stat_rej_tid, g_stat_jerk_guard
     };
-    long long glob[16] = {0};
-    MPI_Reduce(loc, glob, 16, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+    for(int l = 0; l < ML_SFP_MAX_LEVELS; l++) {
+        loc[16 + l] = g_stat_lvl_acc[l];
+        loc[16 + ML_SFP_MAX_LEVELS + l] = g_stat_lvl_rej[l];
+    }
+    long long glob[16 + 2 * ML_SFP_MAX_LEVELS] = {0};
+    MPI_Reduce(loc, glob, 16 + 2 * ML_SFP_MAX_LEVELS, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
     double tloc[3] = {g_time_sel, g_time_fit, g_time_fb};
     double tmax[3] = {0.0, 0.0, 0.0};
     MPI_Reduce(tloc, tmax, 3, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
@@ -779,6 +866,13 @@ static void ml_sfp_print_summary(void)
                glob[8], glob[9], glob[10], glob[11], glob[12], glob[13], glob[14],
                glob[6], glob[7], glob[4], glob[3], glob[5],
                tmax[0], tmax[1], tmax[2]);
+        if(glob[0] > 0) {
+            printf("ML_SHARED_FIELD_PATCHES levels(acc/rej):");
+            for(int l = 0; l < ML_SFP_MAX_LEVELS; l++) {
+                printf(" L%d=%lld/%lld", l, glob[16 + l], glob[16 + ML_SFP_MAX_LEVELS + l]);
+            }
+            printf("\n");
+        }
         fflush(stdout);
     }
 }
