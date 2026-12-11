@@ -35,8 +35,13 @@
 #include "../core/proto.h"
 #include "../system/eigen_symmetric.h"
 #include "../system/gpu_particles_arena.h"
+#include "../declarations/gpu_dispatch_templates.h"
 #include "../mesh/kernel.h"                   /* MUST precede gradients_loop.h
                                                 * — kernel.h has no include guards */
+#include "../eos/eos_functions.h"
+#ifdef RADTRANSFER
+#include "../radiation/rt_functions.h"
+#endif
 #include "../mesh/neighbor_loop_runner.h"
 #include "../mesh/neighbor_list.h"            /* gizmo_sym_* — still maintained for hydro_force */
 #include "hydro_corridor.h"                   /* mode + external_csr accessors */
@@ -122,31 +127,7 @@ int GasGrad_isactive(int i, struct particle_data *pp, struct gas_cell_data *cell
 void local_slopelimiter(double *grad, double valmax, double valmin, double alim, double h,
                         double shoot_tol, int pos_preserve, double d_max, double val_cen)
 {
-    Vec3<double>& g = *reinterpret_cast<Vec3<double>*>(grad);
-    double d_abs = g.norm_sq();
-    if(d_abs > 0) {
-        d_abs = sqrt(d_abs); double cfac = 1 / (alim * h * d_abs);
-        double fabs_max = fabs(valmax), fabs_min = fabs(valmin), abs_max = fabs_max, abs_min = fabs_min, f_corr_overshoot;
-        if(abs_max < abs_min) { abs_max = fabs_min; abs_min = fabs_max; }
-        f_corr_overshoot = DMIN(abs_min + shoot_tol * abs_max, abs_max);
-        cfac *= f_corr_overshoot;
-        if(pos_preserve == 1) {
-#ifdef GENERAL_RELATIVITY
-            /* GR: positivity over a fraction SLOPE_LIMITER_POSITIVITY_RANGE_FAC (default 0.5, as in Lupi 2023) of the maximum
-               neighbour distance d_max (Newtonian builds use the full d_max). fmin is at most half the smallest neighbour value (valmin is a
-               difference from val_cen). Over the full d_max the pressure step over-limits smooth stratified profiles: a TOV star develops an
-               inward density wave (outer layers drain, the core contracts); at 0.5 the wave is only slowed (outer shell at 0.7 of its initial
-               density after t=20), while at 0.25 the poorly resolved surface of a low-resolution TOV star launches a noise front that crosses
-               the star in ~7 t_dyn. The pairwise face limiter of reconstruct_face_states keeps the face states positive. */
-            d_max *= SLOPE_LIMITER_POSITIVITY_RANGE_FAC;
-#endif
-            double fmin = DMIN(val_cen, DMAX(0, DMAX(MIN_REAL_NUMBER * val_cen,
-                                                    DMIN(0.5 * (val_cen + valmin),
-                                                         val_cen - f_corr_overshoot))));
-            cfac = DMIN(((val_cen - fmin) / d_max) / d_abs, cfac);
-        }
-        if(cfac < 1) { g *= cfac; }
-    }
+    local_slopelimiter_3_impl(grad, valmax, valmin, alim, h, shoot_tol, pos_preserve, d_max, val_cen);
 }
 
 #ifdef SOLID_OWN_VELOCITY_GRADIENT
@@ -174,11 +155,8 @@ static void solid_neighbour_velocity_gradient(const struct temporary_data_topass
 
 void construct_gradient(Vec3<MyDouble>& grad, int i)
 {
-    if(SHOULD_I_USE_SPH_GRADIENTS(CellP[i].ConditionNumber)) {
-        if(CellP[i].Density > 0) { grad *= P[i].DrkernNgbFactor / CellP[i].Density; }
-    } else {
-        grad = CellP[i].NV_T.matvec(grad);
-    }
+    construct_gradient_impl(grad, CellP[i].ConditionNumber, CellP[i].Density,
+                            P[i].DrkernNgbFactor, CellP[i].NV_T);
 }
 
 /* ============================================================================
@@ -187,27 +165,9 @@ void construct_gradient(Vec3<MyDouble>& grad, int i)
  * ========================================================================== */
 
 /* The slope-limiter settings of cell i (max_distance: the farthest neighbour in its kernel). */
-struct gradient_slope_limiter_settings { double a_limiter, h_lim, stol, stol_diffusion, d_max; };
 static struct gradient_slope_limiter_settings gradient_slope_limiter_settings_for(int i, double max_distance)
 {
-    struct gradient_slope_limiter_settings s;
-    s.stol = 0.0;
-    s.stol_diffusion = 0.1;
-    s.d_max = DMAX(P[i].KernelRadius, max_distance);
-    s.h_lim = s.d_max;
-    s.a_limiter = 0.25;
-    if(CellP[i].ConditionNumber > 100)
-        s.a_limiter = DMIN(0.5, 0.25 + 0.25 * (CellP[i].ConditionNumber - 100) / 100);
-#if defined(SELFGRAVITY_OFF) && (!defined(MAGNETIC) && !defined(GALSF))
-    s.h_lim = P[i].KernelRadius; s.stol = 0.1;
-#endif
-#if (SLOPE_LIMITER_TOLERANCE == 2)
-    s.h_lim = P[i].KernelRadius; s.a_limiter *= 0.5; s.stol = 0.125;
-#endif
-#if (SLOPE_LIMITER_TOLERANCE == 0)
-    s.a_limiter *= 2.0; s.stol = 0.0;
-#endif
-    return s;
+    return gradient_slope_limiter_settings_for_vals(P[i].KernelRadius, CellP[i].ConditionNumber, max_distance);
 }
 
 /* Zero cell i's transported-field gradients before a pass sums into them. */
@@ -684,6 +644,629 @@ void GradientsIterSpec::apply_active_writeback(const neighbor_loop_args& args,
 
 #endif /* MHD_CONSTRAINED_GRADIENT */
 
+/* ============================================================================
+ * Campaign 14 Wave 2 (W2-B): GPU-resident gradients pipeline.
+ *
+ * Dual-backend portability:
+ *   - Discrete GPUs (`gizmo_particle_storage_device_reads_in_place() == 0`,
+ *     e.g. Frontier MI250X): ZERO GPU XNACK reads/writes to host-preferred
+ *     P/CellP. Uses 2x32 MiB double-buffered pinned H2D gather into HBM
+ *     GradCompactIn -> HBM device writeback + MHD-CG + finalize -> 2x32 MiB
+ *     double-buffered pinned D2H scatter from HBM GradCompactOut.
+ *   - Coherent/unified GPUs (`device_reads_in_place() == 1`, e.g. Horizon
+ *     GB200 / Vista GH200): zero-copy in-place GPU reads/writes directly on
+ *     canonical P_canon / CellP_canon (never the read-only HBM mirror).
+ *   - CPU OpenMP (`gizmo_gpu_default_space_is_host() == 1`) or tiny-N steps
+ *     (`< GIZMO_CORRIDOR_GPU_MIN_ACTIVE`): untouched host path.
+ * ========================================================================== */
+#if GIZMO_GRADIENTS_GPU_PIPELINE
+
+static constexpr int    GIZMO_CORRIDOR_GPU_MIN_ACTIVE = 4096;
+static constexpr size_t GIZMO_GRAD_DEV_POOL_MAX_BYTES = (size_t)3ULL << 30; /* 3 GiB cap */
+
+struct GradCompactIn {
+    MyFloat Mass;
+    MyFloat KernelRadius;
+    MyFloat DrkernNgbFactor;
+    double  ParticleSize;
+    MyDouble Density;
+    MyDouble Pressure;
+    MyDouble ConditionNumber;
+    SymmetricTensor2<MyDouble> NV_T;
+    Vec3<MyDouble> VelPred;
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
+    MyFloat NumNgb;
+#endif
+#if defined(DOGRAD_INTERNAL_ENERGY) || defined(CONDUCTION_SPITZER) || defined(VISCOSITY_BRAGINSKII)
+    MyDouble InternalEnergyPred;
+#endif
+#if defined(DOGRAD_SOUNDSPEED) || defined(CONDUCTION_SPITZER) || defined(VISCOSITY_BRAGINSKII)
+    double cs_eff;
+#endif
+#if defined(CONDUCTION_SPITZER) || defined(VISCOSITY_BRAGINSKII)
+    double cs_therm;
+    double ion_frac;
+#endif
+#ifdef MAGNETIC
+    Vec3<MyDouble> BPred;
+    MyDouble divB;
+#endif
+#if defined(TURB_DIFF_METALS) && !defined(TURB_DIFF_METALS_LOWORDER)
+    MyFloat Metallicity[NUM_METAL_SPECIES];
+#endif
+#ifdef RADTRANSFER
+    MyFloat Rad_E_gamma_Pred[N_RT_FREQ_BINS];
+#if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
+    MyFloat Rad_Flux_Pred[N_RT_FREQ_BINS][3];
+#endif
+#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && !defined(RT_OTVET)
+    SymmetricTensor2<MyFloat> ET[N_RT_FREQ_BINS];
+#endif
+#ifdef RT_CHEM_PHOTOION
+    MyFloat HI;
+#if defined(RT_CHEM_PHOTOION_HE) && defined(RT_PHOTOION_MULTIFREQUENCY)
+    MyFloat HeI;
+    MyFloat HeII;
+#endif
+#endif
+#if defined(RT_HARD_XRAY) || defined(RT_SOFT_XRAY) || defined(RT_PHOTOELECTRIC) || defined(RT_NUV) || defined(RT_OPTICAL_NIR) || defined(RT_LYMAN_WERNER) || defined(RT_INFRARED)
+    double Zfac;
+    double kappa_HHe;
+#endif
+#ifdef RT_INFRARED
+    double Dust_Temperature;
+    double Radiation_Temperature;
+    double zmetals;
+    double x_elec;
+    double Tgas_pred;
+    double k_mol_scale;
+#ifdef COOLING
+    double ir_x_H0;
+    double ir_x_Hp;
+#endif
+#endif
+#endif /* RADTRANSFER */
+};
+
+struct GradCompactOut {
+    decltype(CellP[0].Gradients) Gradients;
+#ifdef MHD_CONSTRAINED_GRADIENT
+    Vec3<MyFloat> Face_Area;
+    int FlagForConstrainedGradients;
+#endif
+#if defined(TURB_DRIVING) || defined(OUTPUT_VORTICITY)
+    Vec3<MyFloat> Vorticity;
+#endif
+#if (SINGLE_STAR_SINK_FORMATION & 4)
+    MyFloat Density_Relative_Maximum_in_Kernel;
+#endif
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
+    MyFloat AGS_zeta;
+#endif
+#ifdef CONDUCTION
+    MyFloat Kappa_Conduction;
+#endif
+#ifdef VISCOSITY
+    MyFloat Eta_ShearViscosity;
+    MyFloat Zeta_BulkViscosity;
+#endif
+#ifdef TURB_DIFFUSION
+    MyFloat TD_DiffCoeff;
+#endif
+#ifdef RADTRANSFER
+    MyFloat Rad_Kappa[N_RT_FREQ_BINS];
+#if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+    MyFloat Rad_Flux_Limiter[N_RT_FREQ_BINS];
+#endif
+#ifdef RT_INFRARED
+    MyFloat Dust_Temperature;
+    MyFloat Radiation_Temperature;
+#endif
+#endif
+};
+
+#ifdef MHD_CONSTRAINED_GRADIENT
+struct GradCgSync {
+    int            FlagForConstrainedGradients;
+    Vec3<MyDouble> GradB[3];
+#ifdef MHD_CONSTRAINED_GRADIENT_MIDPOINT
+    Vec3<MyDouble> GradPhi;
+#endif
+};
+#endif
+
+static_assert(std::is_trivially_copyable<GradCompactIn>::value,  "GradCompactIn must be trivially copyable");
+static_assert(std::is_trivially_copyable<GradCompactOut>::value, "GradCompactOut must be trivially copyable");
+
+struct GradDevPool {
+    struct temporary_data_topass *d_passer  = nullptr;
+    GradCompactIn                *d_in      = nullptr;
+    GradCompactOut               *d_out     = nullptr;
+#ifdef MHD_CONSTRAINED_GRADIENT
+    GradCgSync                   *d_cg_sync = nullptr;
+    size_t cap_cg_sync = 0;
+#endif
+    int                          *d_act     = nullptr;
+    size_t cap_passer = 0;
+    size_t cap_in     = 0;
+    size_t cap_out    = 0;
+    size_t cap_act    = 0;
+    int    in_use     = 0;
+};
+
+static GradDevPool g_grad_dev_pool;
+
+static void grad_dev_pool_free_all_locked(void)
+{
+    if(g_grad_dev_pool.d_passer) { gizmo_gpu_free_device(g_grad_dev_pool.d_passer); g_grad_dev_pool.d_passer = nullptr; }
+    if(g_grad_dev_pool.d_in)     { gizmo_gpu_free_device(g_grad_dev_pool.d_in);     g_grad_dev_pool.d_in     = nullptr; }
+    if(g_grad_dev_pool.d_out)    { gizmo_gpu_free_device(g_grad_dev_pool.d_out);    g_grad_dev_pool.d_out    = nullptr; }
+#ifdef MHD_CONSTRAINED_GRADIENT
+    if(g_grad_dev_pool.d_cg_sync){ gizmo_gpu_free_device(g_grad_dev_pool.d_cg_sync);g_grad_dev_pool.d_cg_sync= nullptr; }
+    g_grad_dev_pool.cap_cg_sync = 0;
+#endif
+    if(g_grad_dev_pool.d_act)    { gizmo_gpu_free_device(g_grad_dev_pool.d_act);    g_grad_dev_pool.d_act    = nullptr; }
+    g_grad_dev_pool.cap_passer = 0;
+    g_grad_dev_pool.cap_in     = 0;
+    g_grad_dev_pool.cap_out    = 0;
+    g_grad_dev_pool.cap_act    = 0;
+}
+
+extern "C" int gradients_dev_pool_trim_if_idle(void)
+{
+    if(g_grad_dev_pool.in_use > 0) { return 0; }
+    const int had_any = (g_grad_dev_pool.d_passer != nullptr
+                      || g_grad_dev_pool.d_in != nullptr
+                      || g_grad_dev_pool.d_out != nullptr
+#ifdef MHD_CONSTRAINED_GRADIENT
+                      || g_grad_dev_pool.d_cg_sync != nullptr
+#endif
+                      || g_grad_dev_pool.d_act != nullptr) ? 1 : 0;
+    if(had_any) {
+        Kokkos::fence("grad_dev_pool_trim");
+        grad_dev_pool_free_all_locked();
+    }
+    return had_any;
+}
+
+extern "C" void gradients_dev_pool_release_all(void)
+{
+    g_grad_dev_pool.in_use = 0;
+    grad_dev_pool_free_all_locked();
+}
+
+struct GradDevPoolLease {
+    bool held = false;
+    GradDevPoolLease() = default;
+    ~GradDevPoolLease() {
+        if(held) {
+            g_grad_dev_pool.in_use--;
+            held = false;
+        }
+    }
+    GradDevPoolLease(const GradDevPoolLease &) = delete;
+    GradDevPoolLease &operator=(const GradDevPoolLease &) = delete;
+};
+
+static bool grad_dev_pool_acquire(int n_act, bool in_place, size_t d_accums_est, GradDevPoolLease &lease)
+{
+    if(n_act <= 0) { return false; }
+    const size_t need_passer = (size_t)n_act * sizeof(struct temporary_data_topass);
+    const size_t need_in     = in_place ? 0 : (size_t)n_act * sizeof(GradCompactIn);
+    const size_t need_out    = in_place ? 0 : (size_t)n_act * sizeof(GradCompactOut);
+#ifdef MHD_CONSTRAINED_GRADIENT
+    const size_t need_cg     = (!in_place && NUMBER_OF_GRADIENT_ITERATIONS > 1) ? (size_t)n_act * sizeof(GradCgSync) : 0;
+#else
+    const size_t need_cg     = 0;
+#endif
+    const size_t need_act    = in_place ? (size_t)n_act * sizeof(int) : 0;
+
+    const size_t total_need  = need_passer + need_in + need_out + need_cg + need_act;
+    if(total_need > GIZMO_GRAD_DEV_POOL_MAX_BYTES) { return false; }
+
+    size_t grow_delta = 0;
+    if(need_passer > g_grad_dev_pool.cap_passer) { grow_delta += need_passer; }
+    if(need_in     > g_grad_dev_pool.cap_in)     { grow_delta += need_in; }
+    if(need_out    > g_grad_dev_pool.cap_out)    { grow_delta += need_out; }
+#ifdef MHD_CONSTRAINED_GRADIENT
+    if(need_cg     > g_grad_dev_pool.cap_cg_sync){ grow_delta += need_cg; }
+#endif
+    if(need_act    > g_grad_dev_pool.cap_act)    { grow_delta += need_act; }
+
+    if(!gizmo_device_has_room(grow_delta + d_accums_est, 0.55)) {
+        return false;
+    }
+
+    auto ensure_buf = [&](void **ptr, size_t *cap, size_t need, const char *tag) -> bool {
+        if(need == 0 || (*ptr != nullptr && *cap >= need)) { return true; }
+        if(*ptr != nullptr) {
+            Kokkos::fence("grad_dev_pool_grow");
+            gizmo_gpu_free_device(*ptr);
+            *ptr = nullptr;
+            *cap = 0;
+        }
+        void *p = gizmo_gpu_alloc_device(need, tag);
+        if(p == nullptr) { return false; }
+        *ptr = p;
+        *cap = need;
+        return true;
+    };
+
+    if(!ensure_buf((void **)&g_grad_dev_pool.d_passer, &g_grad_dev_pool.cap_passer, need_passer, "grad_dev_passer")
+    || !ensure_buf((void **)&g_grad_dev_pool.d_in,     &g_grad_dev_pool.cap_in,     need_in,     "grad_dev_in")
+    || !ensure_buf((void **)&g_grad_dev_pool.d_out,    &g_grad_dev_pool.cap_out,    need_out,    "grad_dev_out")
+#ifdef MHD_CONSTRAINED_GRADIENT
+    || !ensure_buf((void **)&g_grad_dev_pool.d_cg_sync,&g_grad_dev_pool.cap_cg_sync,need_cg,     "grad_dev_cg_sync")
+#endif
+    || !ensure_buf((void **)&g_grad_dev_pool.d_act,    &g_grad_dev_pool.cap_act,    need_act,    "grad_dev_act")) {
+        grad_dev_pool_free_all_locked();
+        return false;
+    }
+
+    g_grad_dev_pool.in_use++;
+    lease.held = true;
+    return true;
+}
+
+template <typename T, typename PackFn>
+static int grad_stream_h2d_gather(T *d_dst, const int *active_list, int n_act, PackFn &&pack_fn)
+{
+    if(n_act <= 0) { return 0; }
+    void *pin_slots[2] = {nullptr, nullptr};
+    size_t slot_bytes = 0;
+    if(!gizmo_gpu_copy_staging_get_slots(&pin_slots[0], &pin_slots[1], &slot_bytes) || slot_bytes < sizeof(T)) {
+        return -1;
+    }
+    const size_t tile_max_sz = slot_bytes / sizeof(T);
+    const int tile_max = (tile_max_sz > (size_t)INT_MAX) ? INT_MAX : (int)tile_max_sz;
+    Kokkos::DefaultExecutionSpace exec;
+    GizmoGpuEvent ev[2];
+    const int have_ev = (ev[0].create() == 0 && ev[1].create() == 0) ? 1 : 0;
+    if(!have_ev) { ev[0].destroy(); ev[1].destroy(); }
+    int ev_ok[2] = {0, 0};
+    int in_flight[2] = {0, 0};
+    int err = 0;
+    int slot = 0;
+
+    for(int off = 0; off < n_act && !err; off += tile_max) {
+        const int cnt = (n_act - off < tile_max) ? (n_act - off) : tile_max;
+        if(in_flight[slot]) {
+            if(ev_ok[slot]) {
+                if(ev[slot].synchronize() != 0) { err = 1; break; }
+            } else {
+                try { exec.fence("grad_h2d_wait"); } catch(const std::exception &) { err = 1; break; }
+            }
+            in_flight[slot] = 0;
+            ev_ok[slot] = 0;
+        }
+        T *h_buf = (T *)pin_slots[slot];
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, cnt))
+#endif
+        for(int k = 0; k < cnt; k++) {
+            pack_fn(active_list[off + k], h_buf[k]);
+        }
+        const size_t copy_bytes = (size_t)cnt * sizeof(T);
+        try {
+            Kokkos::View<char *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
+                d_v((char *)(d_dst + off), copy_bytes);
+            Kokkos::View<const char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
+                h_v((const char *)h_buf, copy_bytes);
+            Kokkos::deep_copy(exec, d_v, h_v);
+        } catch(const std::exception &) {
+            err = 1;
+            break;
+        }
+        ev_ok[slot] = (have_ev && ev[slot].record(exec) == 0) ? 1 : 0;
+        if(!ev_ok[slot]) {
+            try { exec.fence("grad_h2d_rec_fb"); } catch(const std::exception &) { err = 1; break; }
+        }
+        in_flight[slot] = 1;
+        slot ^= 1;
+    }
+    if(have_ev) {
+        for(int s = 0; s < 2; s++) {
+            if(!err && in_flight[s] && ev_ok[s] && ev[s].synchronize() != 0) { err = 1; }
+        }
+        ev[0].destroy(); ev[1].destroy();
+    } else if(!err && (in_flight[0] || in_flight[1])) {
+        try { exec.fence("grad_h2d_done"); } catch(const std::exception &) { err = 1; }
+    }
+    if(err) {
+        try { exec.fence("grad_h2d_err"); }
+        catch(const std::exception &e) {
+            char fmsg[256];
+            snprintf(fmsg, sizeof(fmsg), "grad_stream_h2d_gather: recovery fence failed: %s", e.what());
+            gizmo_fatal_hard_exit_reviewed(7711, fmsg, __FILE__, __LINE__, __FUNCTION__);
+        }
+        gizmo_request_controlled_stop(7711, "grad_stream_h2d_gather: H2D transfer failed", __FILE__, __LINE__, __FUNCTION__);
+        return -1;
+    }
+    return 0;
+}
+
+template <typename T, typename UnpackFn>
+static int grad_stream_d2h_scatter(const T *d_src, const int *active_list, int n_act, UnpackFn &&unpack_fn)
+{
+    if(n_act <= 0) { return 0; }
+    void *pin_slots[2] = {nullptr, nullptr};
+    size_t slot_bytes = 0;
+    if(!gizmo_gpu_copy_staging_get_slots(&pin_slots[0], &pin_slots[1], &slot_bytes) || slot_bytes < sizeof(T)) {
+        return -1;
+    }
+    const size_t tile_max_sz = slot_bytes / sizeof(T);
+    const int tile_max = (tile_max_sz > (size_t)INT_MAX) ? INT_MAX : (int)tile_max_sz;
+    Kokkos::DefaultExecutionSpace exec;
+    GizmoGpuEvent ev[2];
+    const int have_ev = (ev[0].create() == 0 && ev[1].create() == 0) ? 1 : 0;
+    if(!have_ev) { ev[0].destroy(); ev[1].destroy(); }
+    int ev_ok[2] = {0, 0};
+    int in_flight[2] = {0, 0};
+    int err = 0;
+
+    auto launch_tile = [&](int off, int cnt, int slot) {
+        const size_t copy_bytes = (size_t)cnt * sizeof(T);
+        try {
+            Kokkos::View<char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
+                h_v((char *)pin_slots[slot], copy_bytes);
+            Kokkos::View<const char *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
+                d_v((const char *)(d_src + off), copy_bytes);
+            Kokkos::deep_copy(exec, h_v, d_v);
+        } catch(const std::exception &) {
+            err = 1;
+            return;
+        }
+        ev_ok[slot] = (have_ev && ev[slot].record(exec) == 0) ? 1 : 0;
+        if(!ev_ok[slot]) {
+            try { exec.fence("grad_d2h_rec_fb"); } catch(const std::exception &) { err = 1; return; }
+        }
+        in_flight[slot] = 1;
+    };
+
+    const int first_cnt = (n_act < tile_max) ? n_act : tile_max;
+    launch_tile(0, first_cnt, 0);
+    int slot = 0;
+    for(int off = 0; off < n_act && !err; off += tile_max) {
+        const int cnt = (n_act - off < tile_max) ? (n_act - off) : tile_max;
+        const int next_off = off + cnt;
+        const int next_slot = slot ^ 1;
+        if(next_off < n_act) {
+            const int next_cnt = (n_act - next_off < tile_max) ? (n_act - next_off) : tile_max;
+            launch_tile(next_off, next_cnt, next_slot);
+        }
+        if(err) { break; }
+        if(in_flight[slot]) {
+            if(ev_ok[slot]) {
+                if(ev[slot].synchronize() != 0) { err = 1; break; }
+            } else {
+                try { exec.fence("grad_d2h_wait"); } catch(const std::exception &) { err = 1; break; }
+            }
+            in_flight[slot] = 0;
+            ev_ok[slot] = 0;
+        }
+        const T *h_buf = (const T *)pin_slots[slot];
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, cnt))
+#endif
+        for(int k = 0; k < cnt; k++) {
+            unpack_fn(active_list[off + k], h_buf[k]);
+        }
+        slot = next_slot;
+    }
+    if(have_ev) {
+        for(int s = 0; s < 2; s++) {
+            if(!err && in_flight[s] && ev_ok[s] && ev[s].synchronize() != 0) { err = 1; }
+        }
+        ev[0].destroy(); ev[1].destroy();
+    } else if(!err && (in_flight[0] || in_flight[1])) {
+        try { exec.fence("grad_d2h_done"); } catch(const std::exception &) { err = 1; }
+    }
+    if(err) {
+        try { exec.fence("grad_d2h_err"); }
+        catch(const std::exception &e) {
+            char fmsg[256];
+            snprintf(fmsg, sizeof(fmsg), "grad_stream_d2h_scatter: recovery fence failed: %s", e.what());
+            gizmo_fatal_hard_exit_reviewed(7711, fmsg, __FILE__, __LINE__, __FUNCTION__);
+        }
+        gizmo_request_controlled_stop(7711, "grad_stream_d2h_scatter: D2H transfer failed", __FILE__, __LINE__, __FUNCTION__);
+        return -1;
+    }
+    return 0;
+}
+
+bool GradientsSpec::device_writeback_enabled(const neighbor_loop_args& args, int num_active)
+{
+    const Aux *aux = nlr_aux<GradientsSpec>(args);
+    return (aux != nullptr && aux->use_gpu_writeback != 0 && aux->d_passer != nullptr
+            && num_active > 0 && num_active == aux->gpu_num_active);
+}
+
+void GradientsSpec::apply_active_writeback_device(const neighbor_loop_args& args,
+                                                  const int *d_active_chunk,
+                                                  int chunk_offset,
+                                                  int chunk_count,
+                                                  const AccumData *d_accums,
+                                                  struct particle_data *P_canon,
+                                                  struct gas_cell_data *CellP_canon)
+{
+    const Aux *aux = nlr_aux<GradientsSpec>(args);
+    if(aux == nullptr || chunk_count <= 0) { return; }
+    struct temporary_data_topass *d_passer = aux->d_passer;
+    const GradCompactIn  *d_in  = (const GradCompactIn *)aux->d_grad_in;
+    GradCompactOut       *d_out = (GradCompactOut *)aux->d_grad_out;
+    const int in_place = aux->gpu_in_place;
+    const int grad_iter = aux->grad_iter;
+
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    Kokkos::parallel_for("grad_dev_wb", chunk_count, KOKKOS_LAMBDA(const int kk) {
+        const int aa = chunk_offset + kk;
+        const int i  = d_active_chunk[kk];
+        const struct GasGraddata_out_ &out = d_accums[kk];
+        struct temporary_data_topass &pass = d_passer[aa];
+
+#ifdef MHD_CONSTRAINED_GRADIENT
+        if(grad_iter > 0) {
+            pass.FaceDotB += out.FaceDotB;
+#ifdef MHD_CONSTRAINED_GRADIENT_MIDPOINT
+            for(int k = 0; k < 3; k++) { pass.PhiGrad[k] += out.Gradients[k].Phi; }
+#endif
+            return;
+        }
+        pass.FaceDotB += out.FaceDotB;
+#ifdef MHD_CONSTRAINED_GRADIENT_MIDPOINT
+        for(int k = 0; k < 3; k++) { pass.PhiGrad[k] += out.Gradients[k].Phi; }
+#endif
+#else
+        (void)grad_iter;
+#endif
+
+        auto &G = in_place ? CellP_canon[i].Gradients : d_out[aa].Gradients;
+        if(out.MaxDistance > pass.MaxDistance) { pass.MaxDistance = out.MaxDistance; }
+
+        if(out.Maxima.Density  > pass.Maxima.Density)  { pass.Maxima.Density  = out.Maxima.Density; }
+        if(out.Minima.Density  < pass.Minima.Density)  { pass.Minima.Density  = out.Minima.Density; }
+        if(out.Maxima.Pressure > pass.Maxima.Pressure) { pass.Maxima.Pressure = out.Maxima.Pressure; }
+        if(out.Minima.Pressure < pass.Minima.Pressure) { pass.Minima.Pressure = out.Minima.Pressure; }
+        for(int k = 0; k < 3; k++) {
+            G.Density[k]  += out.Gradients[k].Density;
+            G.Pressure[k] += out.Gradients[k].Pressure;
+        }
+#ifdef DOGRAD_INTERNAL_ENERGY
+        if(out.Maxima.InternalEnergy > pass.Maxima.InternalEnergy) { pass.Maxima.InternalEnergy = out.Maxima.InternalEnergy; }
+        if(out.Minima.InternalEnergy < pass.Minima.InternalEnergy) { pass.Minima.InternalEnergy = out.Minima.InternalEnergy; }
+        for(int k = 0; k < 3; k++) { G.InternalEnergy[k] += out.Gradients[k].InternalEnergy; }
+#endif
+#ifdef DOGRAD_SOUNDSPEED
+        if(out.Maxima.SoundSpeed > pass.Maxima.SoundSpeed) { pass.Maxima.SoundSpeed = out.Maxima.SoundSpeed; }
+        if(out.Minima.SoundSpeed < pass.Minima.SoundSpeed) { pass.Minima.SoundSpeed = out.Minima.SoundSpeed; }
+        for(int k = 0; k < 3; k++) { G.SoundSpeed[k] += out.Gradients[k].SoundSpeed; }
+#endif
+        for(int j = 0; j < 3; j++) {
+            if(out.Maxima.Velocity[j] > pass.Maxima.Velocity[j]) { pass.Maxima.Velocity[j] = out.Maxima.Velocity[j]; }
+            if(out.Minima.Velocity[j] < pass.Minima.Velocity[j]) { pass.Minima.Velocity[j] = out.Minima.Velocity[j]; }
+            for(int k = 0; k < 3; k++) { G.Velocity[j][k] += out.Gradients[k].Velocity[j]; }
+        }
+#ifdef MAGNETIC
+#ifdef MHD_CONSTRAINED_GRADIENT
+        Vec3<MyFloat> &fa = in_place ? CellP_canon[i].Face_Area : d_out[aa].Face_Area;
+        for(int j = 0; j < 3; j++) {
+            fa[j] += out.Face_Area[j];
+            for(int k = 0; k < 3; k++) {
+                pass.BGrad[j][k]      += out.Gradients[k].B[j];
+                pass.FaceCrossX[j][k] += out.FaceCrossX[j][k];
+            }
+        }
+#endif
+        for(int j = 0; j < 3; j++) {
+            if(out.Maxima.B[j] > pass.Maxima.B[j]) { pass.Maxima.B[j] = out.Maxima.B[j]; }
+            if(out.Minima.B[j] < pass.Minima.B[j]) { pass.Minima.B[j] = out.Minima.B[j]; }
+#ifndef MHD_CONSTRAINED_GRADIENT
+            for(int k = 0; k < 3; k++) { G.B[j][k] += out.Gradients[k].B[j]; }
+#endif
+        }
+#ifdef DIVBCLEANING_DEDNER
+        if(out.Maxima.Phi > pass.Maxima.Phi) { pass.Maxima.Phi = out.Maxima.Phi; }
+        if(out.Minima.Phi < pass.Minima.Phi) { pass.Minima.Phi = out.Minima.Phi; }
+#ifndef MHD_CONSTRAINED_GRADIENT_MIDPOINT
+        for(int k = 0; k < 3; k++) { G.Phi[k] += out.Gradients[k].Phi; }
+#endif
+#endif
+#endif /* MAGNETIC */
+#if defined(TURB_DIFF_METALS) && !defined(TURB_DIFF_METALS_LOWORDER)
+        for(int j = 0; j < NUM_METAL_SPECIES; j++) {
+            if(out.Maxima.Metallicity[j] > pass.Maxima.Metallicity[j]) { pass.Maxima.Metallicity[j] = out.Maxima.Metallicity[j]; }
+            if(out.Minima.Metallicity[j] < pass.Minima.Metallicity[j]) { pass.Minima.Metallicity[j] = out.Minima.Metallicity[j]; }
+            for(int k = 0; k < 3; k++) { G.Metallicity[j][k] += out.Gradients[k].Metallicity[j]; }
+        }
+#endif
+#ifdef COSMIC_RAY_FLUID
+        for(int j = 0; j < N_CR_PARTICLE_BINS; j++) {
+#ifdef GRADIENT_TRANSPORT_FIELDS_SLOPE_LIMITED
+            if(out.Maxima.CosmicRayPressure[j] > pass.Maxima.CosmicRayPressure[j]) { pass.Maxima.CosmicRayPressure[j] = out.Maxima.CosmicRayPressure[j]; }
+            if(out.Minima.CosmicRayPressure[j] < pass.Minima.CosmicRayPressure[j]) { pass.Minima.CosmicRayPressure[j] = out.Minima.CosmicRayPressure[j]; }
+#endif
+            for(int k = 0; k < 3; k++) { G.CosmicRayPressure[j][k] += out.Gradients[k].CosmicRayPressure[j]; }
+        }
+#endif
+#ifdef RT_COMPGRAD_EDDINGTON_TENSOR
+        for(int j = 0; j < N_RT_FREQ_BINS; j++) {
+#ifdef GRADIENT_TRANSPORT_FIELDS_SLOPE_LIMITED
+            if(out.Maxima.Rad_E_gamma[j] > pass.Maxima.Rad_E_gamma[j]) { pass.Maxima.Rad_E_gamma[j] = out.Maxima.Rad_E_gamma[j]; }
+            if(out.Minima.Rad_E_gamma[j] < pass.Minima.Rad_E_gamma[j]) { pass.Minima.Rad_E_gamma[j] = out.Minima.Rad_E_gamma[j]; }
+#endif
+            for(int k = 0; k < 3; k++) { pass.Gradients_Rad_E_gamma[j][k] += out.Gradients[k].Rad_E_gamma[j]; }
+#if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
+            for(int k_d = 0; k_d < 3; k_d++) {
+                if(out.Maxima.Rad_Flux[j][k_d] > pass.Maxima.Rad_Flux[j][k_d]) { pass.Maxima.Rad_Flux[j][k_d] = out.Maxima.Rad_Flux[j][k_d]; }
+                if(out.Minima.Rad_Flux[j][k_d] < pass.Minima.Rad_Flux[j][k_d]) { pass.Minima.Rad_Flux[j][k_d] = out.Minima.Rad_Flux[j][k_d]; }
+                for(int k = 0; k < 3; k++) { G.Rad_Flux_Grad[j][k_d][k] += out.Gradients[k].Rad_Flux[j][k_d]; }
+            }
+#endif
+        }
+#ifdef RT_COMPGRAD_ET_IN_NGB_LOOP
+        const SymmetricTensor2<MyDouble> &nv_t_i = in_place ? CellP_canon[i].NV_T : d_in[aa].NV_T;
+        for(int k_freq = 0; k_freq < N_RT_FREQ_BINS; k_freq++) {
+            for(int k_xyz = 0; k_xyz < 3; k_xyz++) {
+                for(int j_xyz = 0; j_xyz < 3; j_xyz++) {
+                    for(int i_xyz = 0; i_xyz < 3; i_xyz++) {
+                        G.Rad_E_gamma_ET[k_freq][k_xyz] +=
+                            nv_t_i[j_xyz][i_xyz] * out.Gradients[i_xyz].Rad_E_gamma_ET[k_freq][k_xyz][j_xyz];
+                    }
+                }
+            }
+        }
+#endif
+#endif
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
+        if(in_place) { P_canon[i].AGS_zeta += out.AGS_zeta; }
+        else         { d_out[aa].AGS_zeta  += out.AGS_zeta; }
+#else
+        (void)P_canon;
+#endif
+        (void)d_in; (void)i;
+    });
+}
+
+#ifdef MHD_CONSTRAINED_GRADIENT
+bool GradientsIterSpec::device_writeback_enabled(const neighbor_loop_args& args, int num_active)
+{
+    const Aux *aux = nlr_aux<GradientsIterSpec>(args);
+    return (aux != nullptr && aux->use_gpu_writeback != 0 && aux->d_passer != nullptr
+            && num_active > 0 && num_active == aux->gpu_num_active);
+}
+
+void GradientsIterSpec::apply_active_writeback_device(const neighbor_loop_args& args,
+                                                      const int *d_active_chunk,
+                                                      int chunk_offset,
+                                                      int chunk_count,
+                                                      const AccumData *d_accums,
+                                                      struct particle_data * /*P_canon*/,
+                                                      struct gas_cell_data * /*CellP_canon*/)
+{
+    const Aux *aux = nlr_aux<GradientsIterSpec>(args);
+    if(aux == nullptr || chunk_count <= 0) { return; }
+    struct temporary_data_topass *d_passer = aux->d_passer;
+    (void)d_active_chunk;
+
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    Kokkos::parallel_for("grad_iter_dev_wb", chunk_count, KOKKOS_LAMBDA(const int kk) {
+        const int aa = chunk_offset + kk;
+        const struct GasGraddata_out_iter_ &out = d_accums[kk];
+        d_passer[aa].FaceDotB += out.FaceDotB;
+#ifdef MHD_CONSTRAINED_GRADIENT_MIDPOINT
+        for(int k = 0; k < 3; k++) { d_passer[aa].PhiGrad[k] += out.PhiGrad[k]; }
+#endif
+    });
+}
+#endif /* MHD_CONSTRAINED_GRADIENT */
+
+#else /* !GIZMO_GRADIENTS_GPU_PIPELINE */
+
+extern "C" int  gradients_dev_pool_trim_if_idle(void) { return 0; }
+extern "C" void gradients_dev_pool_release_all(void) {}
+
+#endif /* GIZMO_GRADIENTS_GPU_PIPELINE */
+
 #ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
 /* ============================================================================
  * The transported-fields-only gradient pass of the transport sub-steps.
@@ -873,6 +1456,900 @@ static void mhd_cg_iter_ghost_unpack(int index, const char *src)
 }
 #endif /* MHD_CONSTRAINED_GRADIENT */
 
+#if GIZMO_GRADIENTS_GPU_PIPELINE
+static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_csr_init,
+                                             int n_act, bool in_place,
+                                             GradDevPoolLease & /*lease*/,
+                                             const std::vector<int> &zero_mass_gas)
+{
+    struct temporary_data_topass *d_passer = g_grad_dev_pool.d_passer;
+    GradCompactIn                *d_in     = g_grad_dev_pool.d_in;
+    GradCompactOut               *d_out    = g_grad_dev_pool.d_out;
+#ifdef MHD_CONSTRAINED_GRADIENT
+    GradCgSync                   *d_cg_sync = g_grad_dev_pool.d_cg_sync;
+#endif
+    int                          *d_act    = g_grad_dev_pool.d_act;
+    const int *act_host = corridor_csr_init->active_indices;
+
+    struct particle_data *P_canon = P;
+    struct gas_cell_data *CellP_canon = CellP;
+    if(in_place) {
+        gpu_particles_arena_acquire(NumPart, P, CellP);
+        if(gpu_particles_arena_P() != nullptr)     { P_canon     = gpu_particles_arena_P(); }
+        if(gpu_particles_arena_CellP() != nullptr) { CellP_canon = gpu_particles_arena_CellP(); }
+        try {
+            Kokkos::DefaultExecutionSpace exec;
+            Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v(d_act, (size_t)n_act);
+            Kokkos::View<const int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v(act_host, (size_t)n_act);
+            Kokkos::deep_copy(exec, d_v, h_v);
+            exec.fence("grad_act_h2d");
+        } catch(const std::exception &) {
+            gizmo_request_controlled_stop(7711, "hydro_gradient_calc_gpu_pipeline: d_act H2D failed", __FILE__, __LINE__, __FUNCTION__);
+        }
+    } else {
+        auto pack_in = [](int i, GradCompactIn &in) {
+            in.Mass            = P[i].Mass;
+            in.KernelRadius    = P[i].KernelRadius;
+            in.DrkernNgbFactor = P[i].DrkernNgbFactor;
+            in.ParticleSize    = P[i].Get_Particle_Size();
+            in.Density         = CellP[i].Density;
+            in.Pressure        = CellP[i].Pressure;
+            in.ConditionNumber = CellP[i].ConditionNumber;
+            in.NV_T            = CellP[i].NV_T;
+            in.VelPred         = CellP[i].VelPred;
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
+            in.NumNgb          = P[i].NumNgb;
+#endif
+#if defined(DOGRAD_INTERNAL_ENERGY) || defined(CONDUCTION_SPITZER) || defined(VISCOSITY_BRAGINSKII)
+            in.InternalEnergyPred = CellP[i].InternalEnergyPred;
+#endif
+#if defined(DOGRAD_SOUNDSPEED) || defined(CONDUCTION_SPITZER) || defined(VISCOSITY_BRAGINSKII)
+            in.cs_eff = CellP[i].effective_soundspeed();
+#endif
+#if defined(CONDUCTION_SPITZER) || defined(VISCOSITY_BRAGINSKII)
+            in.cs_therm = CellP[i].thermal_soundspeed();
+            in.ion_frac = 1.0;
+#ifdef COOLING
+            in.ion_frac = CellP[i].Ne / (1. + 2. * yhelium(i, P));
+#endif
+#endif
+#ifdef MAGNETIC
+            in.BPred = CellP[i].BPred;
+            in.divB  = CellP[i].divB;
+#endif
+#if defined(TURB_DIFF_METALS) && !defined(TURB_DIFF_METALS_LOWORDER)
+            for(int k = 0; k < NUM_METAL_SPECIES; k++) { in.Metallicity[k] = P[i].Metallicity[k]; }
+#endif
+#ifdef RADTRANSFER
+            for(int k = 0; k < N_RT_FREQ_BINS; k++) {
+                in.Rad_E_gamma_Pred[k] = CellP[i].Rad_E_gamma_Pred[k];
+#if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
+                for(int kd = 0; kd < 3; kd++) { in.Rad_Flux_Pred[k][kd] = CellP[i].Rad_Flux_Pred[k][kd]; }
+#endif
+#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && !defined(RT_OTVET)
+                in.ET[k] = CellP[i].ET[k];
+#endif
+            }
+#ifdef RT_CHEM_PHOTOION
+            in.HI = CellP[i].HI;
+#if defined(RT_CHEM_PHOTOION_HE) && defined(RT_PHOTOION_MULTIFREQUENCY)
+            in.HeI  = CellP[i].HeI;
+            in.HeII = CellP[i].HeII;
+#endif
+#endif
+#if defined(RT_HARD_XRAY) || defined(RT_SOFT_XRAY) || defined(RT_PHOTOELECTRIC) || defined(RT_NUV) || defined(RT_OPTICAL_NIR) || defined(RT_LYMAN_WERNER) || defined(RT_INFRARED)
+            in.Zfac = 1.0;
+#ifdef METALS
+            in.Zfac = P[i].Metallicity[0] / All.SolarAbundances[0];
+#endif
+            in.kappa_HHe = 0.35;
+#if defined(COOLING) && !defined(CHIMES)
+            in.kappa_HHe = 0.02 + 0.35 * CellP[i].Ne;
+#endif
+#endif
+#ifdef RT_INFRARED
+            in.Dust_Temperature      = CellP[i].Dust_Temperature;
+            in.Radiation_Temperature = CellP[i].Radiation_Temperature;
+            in.zmetals = 0.014;
+#ifdef METALS
+            in.zmetals = P[i].Metallicity[0];
+#endif
+            in.x_elec = 1.0;
+#if defined(COOLING) && !defined(CHIMES)
+            in.x_elec = CellP[i].Ne;
+#endif
+            in.Tgas_pred = CellP[i].gas_temperature_at_u(CellP[i].InternalEnergyPred);
+            in.k_mol_scale = 0.1;
+#ifdef COOL_MOLECFRAC_NONEQM
+            in.k_mol_scale = CellP[i].MolecularMassFraction;
+#endif
+#ifdef COOLING
+#ifdef RT_CHEM_PHOTOION
+            in.ir_x_H0 = CellP[i].HI;
+            in.ir_x_Hp = CellP[i].HII;
+#else
+            {
+                double u_in = CellP[i].InternalEnergy, rho_in = CellP[i].Density * All.cf_a3inv;
+                double mu = 1, ne = 1, nHI = 0, nHII = 0;
+                (void) ThermalProperties(u_in, rho_in, i, &mu, &ne, &nHI, &nHII, P, CellP);
+                in.ir_x_H0 = nHI;
+                in.ir_x_Hp = nHII;
+            }
+#endif
+#endif
+#endif /* RT_INFRARED */
+#endif /* RADTRANSFER */
+        };
+        (void) grad_stream_h2d_gather(d_in, act_host, n_act, pack_in);
+    }
+
+    /* Zero d_passer[0..n_act) + output gradients on GPU (matches host zeroing verbatim:
+     * preserves Gradients.B under MHD_CONSTRAINED_GRADIENT and Gradients.Phi under
+     * MHD_CONSTRAINED_GRADIENT_MIDPOINT before grad_iter == 0!). */
+    if(gizmo_controlled_stop_local_reason() == NULL) {
+        const int ip = in_place ? 1 : 0;
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+        try {
+            Kokkos::parallel_for("grad_gpu_zero_init", n_act, KOKKOS_LAMBDA(const int aa) {
+                char *pb = (char *)(&d_passer[aa]);
+                for(size_t b = 0; b < sizeof(struct temporary_data_topass); b++) { pb[b] = 0; }
+                if(!ip) {
+                    char *ob = (char *)(&d_out[aa]);
+                    for(size_t b = 0; b < sizeof(GradCompactOut); b++) { ob[b] = 0; }
+                } else {
+                    const int i = d_act[aa];
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
+                    P_canon[i].AGS_zeta = 0;
+#endif
+                    CellP_canon[i].Gradients.Density  = {};
+                    CellP_canon[i].Gradients.Pressure = {};
+                    CellP_canon[i].Gradients.Velocity = {};
+#ifdef DOGRAD_INTERNAL_ENERGY
+                    CellP_canon[i].Gradients.InternalEnergy = {};
+#endif
+#ifdef COSMIC_RAY_FLUID
+                    for(int k2 = 0; k2 < N_CR_PARTICLE_BINS; k2++) { CellP_canon[i].Gradients.CosmicRayPressure[k2] = {}; }
+#endif
+#ifdef RT_COMPGRAD_EDDINGTON_TENSOR
+                    for(int k2 = 0; k2 < N_RT_FREQ_BINS; k2++) { CellP_canon[i].Gradients.Rad_E_gamma_ET[k2] = {}; }
+#endif
+#if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
+                    for(int k2 = 0; k2 < N_RT_FREQ_BINS; k2++) {
+                        for(int k3 = 0; k3 < 3; k3++) { CellP_canon[i].Gradients.Rad_E_gamma_Grad[k2][k3] = 0; }
+                        for(int k4 = 0; k4 < 3; k4++) for(int k5 = 0; k5 < 3; k5++) { CellP_canon[i].Gradients.Rad_Flux_Grad[k2][k4][k5] = 0; }
+                    }
+#endif
+#ifdef DOGRAD_SOUNDSPEED
+                    CellP_canon[i].Gradients.SoundSpeed = {};
+#endif
+#ifdef MAGNETIC
+#ifndef MHD_CONSTRAINED_GRADIENT
+                    CellP_canon[i].Gradients.B = {};
+#else
+                    CellP_canon[i].Face_Area = {};
+#endif
+#if defined(DIVBCLEANING_DEDNER) && !defined(MHD_CONSTRAINED_GRADIENT_MIDPOINT)
+                    CellP_canon[i].Gradients.Phi = {};
+#endif
+#endif
+#if defined(TURB_DIFF_METALS) && !defined(TURB_DIFF_METALS_LOWORDER)
+                    for(int k2 = 0; k2 < NUM_METAL_SPECIES; k2++) { CellP_canon[i].Gradients.Metallicity[k2] = {}; }
+#endif
+                    (void)P_canon;
+                }
+            });
+            Kokkos::fence("grad_gpu_zero_init");
+        } catch(const std::exception &) {
+            gizmo_request_controlled_stop(7711, "hydro_gradient_calc_gpu_pipeline: zero kernel failed", __FILE__, __LINE__, __FUNCTION__);
+        }
+    }
+
+    /* Handle any omitted active gas cells with Mass <= 0 (typically 0 cells) on host for 100% parity. */
+    std::vector<struct temporary_data_topass> zero_mass_passer;
+    if(!zero_mass_gas.empty()) {
+        zero_mass_passer.resize(zero_mass_gas.size());
+        memset(zero_mass_passer.data(), 0, zero_mass_passer.size() * sizeof(struct temporary_data_topass));
+        for(size_t z = 0; z < zero_mass_gas.size(); z++) {
+            const int i = zero_mass_gas[z];
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
+            P[i].AGS_zeta = 0;
+#endif
+            CellP[i].Gradients.Density  = {};
+            CellP[i].Gradients.Pressure = {};
+            CellP[i].Gradients.Velocity = {};
+#ifdef DOGRAD_INTERNAL_ENERGY
+            CellP[i].Gradients.InternalEnergy = {};
+#endif
+            gradient_transport_zero(i);
+#ifdef DOGRAD_SOUNDSPEED
+            CellP[i].Gradients.SoundSpeed = {};
+#endif
+#ifdef MAGNETIC
+#ifndef MHD_CONSTRAINED_GRADIENT
+            CellP[i].Gradients.B = {};
+#else
+            CellP[i].Face_Area = {};
+#endif
+#if defined(DIVBCLEANING_DEDNER) && !defined(MHD_CONSTRAINED_GRADIENT_MIDPOINT)
+            CellP[i].Gradients.Phi = {};
+#endif
+#endif
+#if defined(TURB_DIFF_METALS) && !defined(TURB_DIFF_METALS_LOWORDER)
+            for(int k2 = 0; k2 < NUM_METAL_SPECIES; k2++) { CellP[i].Gradients.Metallicity[k2] = {}; }
+#endif
+        }
+    }
+
+    GradientsAux aux = {};
+    aux.passer            = nullptr;
+    aux.grad_iter         = 0;
+    aux.d_passer          = d_passer;
+    aux.d_grad_in         = in_place ? nullptr : (void *)d_in;
+    aux.d_grad_out        = in_place ? nullptr : (void *)d_out;
+    aux.use_gpu_writeback = 1;
+    aux.gpu_in_place      = in_place ? 1 : 0;
+    aux.gpu_num_active    = n_act;
+
+    for(int grad_iter = 0; grad_iter < NUMBER_OF_GRADIENT_ITERATIONS; grad_iter++) {
+        aux.grad_iter = grad_iter;
+
+        if(grad_iter > 0 && gizmo_controlled_stop_local_reason() == NULL) {
+#ifdef MHD_CONSTRAINED_GRADIENT
+            GIZMO_GPU_ENSURE_ALL_FRESH();
+            try {
+                Kokkos::parallel_for("grad_gpu_zero_iter", n_act, KOKKOS_LAMBDA(const int aa) {
+                    d_passer[aa].FaceDotB = 0;
+#ifdef MHD_CONSTRAINED_GRADIENT_MIDPOINT
+                    d_passer[aa].PhiGrad = {};
+#endif
+                });
+                Kokkos::fence("grad_gpu_zero_iter");
+            } catch(const std::exception &) {
+                gizmo_request_controlled_stop(7711, "hydro_gradient_calc_gpu_pipeline: zero_iter kernel failed", __FILE__, __LINE__, __FUNCTION__);
+            }
+#endif
+        }
+
+        neighbor_loop_args args = nlr_default_args();
+        args.aux = &aux;
+        const nlr_external_csr *corridor_csr = gizmo_hydro_corridor_external_csr();
+        if(corridor_csr != nullptr) {
+            args.active_list       = corridor_csr->active_indices;
+            args.num_active        = corridor_csr->num_active;
+            args.external_csr      = corridor_csr;
+            args.dispatch_override = NlrForceMode::A;
+        } else {
+            args.active_list       = gizmo_sym_active_indices;
+            args.num_active        = gizmo_sym_num_active;
+            args.dispatch_override = NlrForceMode::A;
+        }
+        if(args.num_active != n_act || gizmo_controlled_stop_local_reason() != NULL) {
+            aux.use_gpu_writeback = 0;
+        }
+
+#ifdef MHD_CONSTRAINED_GRADIENT
+        if(grad_iter > 0) {
+            run_neighbor_loop<GradientsIterSpec>(args);
+        } else
+#endif
+        {
+            run_neighbor_loop<GradientsSpec>(args);
+        }
+
+#ifdef MHD_CONSTRAINED_GRADIENT
+        if(gizmo_controlled_stop_local_reason() == NULL) {
+            const int ip = in_place ? 1 : 0;
+            const int need_cg_sync = (!in_place && (grad_iter + 1 < NUMBER_OF_GRADIENT_ITERATIONS)) ? 1 : 0;
+            GIZMO_GPU_ENSURE_ALL_FRESH();
+            try {
+                Kokkos::parallel_for("grad_gpu_mhd_cg", n_act, KOKKOS_LAMBDA(const int aa) {
+                    const int i = ip ? d_act[aa] : 0;
+                    const double mass_i = ip ? (double)P_canon[i].Mass : (double)d_in[aa].Mass;
+                    const double h_i    = ip ? (double)P_canon[i].KernelRadius : (double)d_in[aa].KernelRadius;
+                    const double drk_i  = ip ? (double)P_canon[i].DrkernNgbFactor : (double)d_in[aa].DrkernNgbFactor;
+                    const double psize  = ip ? P_canon[i].Get_Particle_Size() : d_in[aa].ParticleSize;
+                    const double rho_i  = ip ? (double)CellP_canon[i].Density : (double)d_in[aa].Density;
+                    const double P_i    = ip ? (double)CellP_canon[i].Pressure : (double)d_in[aa].Pressure;
+                    const double cnum_i = ip ? (double)CellP_canon[i].ConditionNumber : (double)d_in[aa].ConditionNumber;
+                    const SymmetricTensor2<MyDouble> &nv_t_i = ip ? CellP_canon[i].NV_T : d_in[aa].NV_T;
+                    const Vec3<MyDouble> BPred_i = ip ? CellP_canon[i].BPred : d_in[aa].BPred;
+                    const double divB_i = ip ? (double)CellP_canon[i].divB : (double)d_in[aa].divB;
+                    const Vec3<MyFloat> Face_Area_i = ip ? CellP_canon[i].Face_Area : d_out[aa].Face_Area;
+                    const struct temporary_data_topass &pass = d_passer[aa];
+
+                    int flag_cg = 1;
+                    Mat3<MyDouble> gB;
+                    for(int k = 0; k < 3; k++) {
+                        for(int k1 = 0; k1 < 3; k1++) { gB[k][k1] = pass.BGrad[k][k1]; }
+                    }
+                    for(int k = 0; k < 3; k++) { construct_gradient_impl(gB[k], cnum_i, rho_i, drk_i, nv_t_i); }
+
+                    const double v_tmp = mass_i / rho_i;
+                    const double tmp_d = sqrt(1.0e-37 + (2. * All.cf_atime * P_i * v_tmp * v_tmp) + BPred_i.norm_sq());
+                    const double tmp   = 3.0e3 * fabs(divB_i) * h_i / tmp_d;
+                    const double alim  = 1. + DMIN(1., tmp * tmp);
+                    const Vec3<double> Bfield_i = (mass_i > 0) ? (BPred_i * (rho_i / mass_i)) : Vec3<double>{};
+#if (MHD_CONSTRAINED_GRADIENT <= 1)
+                    {
+                        double dbmax = 0, dbgrad = 0;
+                        const double dh = 0.25 * h_i;
+                        for(int k = 0; k < 3; k++) {
+                            const double b0 = Bfield_i[k];
+                            const double dd = 2. * fabs(b0) * DMIN(fabs(pass.Minima.B[k]), fabs(pass.Maxima.B[k]));
+                            dbmax = DMIN(fabs(dbmax + dd), fabs(dbmax - dd));
+                            for(int k1 = 0; k1 < 3; k1++) {
+                                dbgrad += 2. * dh * fabs(b0 * gB[k][k1]);
+                            }
+                        }
+                        dbmax = (dbgrad > 0) ? dbmax / dbgrad : MAX_REAL_NUMBER;
+                        for(int k1 = 0; k1 < 3; k1++) {
+                            const double d_abs = gB[k1].norm_sq();
+                            if(d_abs > 0) {
+                                double cfac = 1.0 / (0.25 * h_i * sqrt(d_abs));
+                                cfac *= DMIN(fabs(pass.Maxima.B[k1]), fabs(pass.Minima.B[k1]));
+                                const double c_eff = DMIN(cfac, DMAX(cfac / alim, dbmax));
+                                if(c_eff < 1.0) { gB[k1] *= c_eff; }
+                            } else {
+                                gB[k1] = {};
+                            }
+                        }
+                    }
+#endif
+                    double area = fabs(Face_Area_i[0]) + fabs(Face_Area_i[1]) + fabs(Face_Area_i[2]);
+                    area /= Get_Particle_Expected_Area(h_i);
+                    if(area > 0.5)                          { flag_cg = 0; }
+                    if(cnum_i > 1000.)                      { flag_cg = 0; }
+                    if(SHOULD_I_USE_SPH_GRADIENTS(cnum_i))  { flag_cg = 0; }
+
+                    if(flag_cg == 1) {
+                        int do_cg_correction = 1;
+#ifdef MHD_MODIFIED_GRADIENT
+                        do_cg_correction = All.Flag_SkipMGSolve;
+#endif
+                        if(do_cg_correction) {
+                            double GB0[3][3];
+                            double fsum = 0.0, dmag = 0.0;
+                            for(int k = 0; k < 3; k++) {
+                                const double glm = Bfield_i[k] / psize;
+                                dmag += glm * glm;
+                                for(int k1 = 0; k1 < 3; k1++) {
+                                    GB0[k][k1] = gB[k][k1];
+                                    dmag += GB0[k][k1] * GB0[k][k1];
+                                    fsum += pass.FaceCrossX[k][k1] * pass.FaceCrossX[k][k1];
+                                }
+                            }
+                            if((fsum <= 0) || (dmag <= 0)) {
+                                flag_cg = 0;
+                            } else {
+                                dmag = 2.0 * sqrt(dmag);
+                                fsum = -1.0 / fsum;
+                                for(int j_gloop = 0; j_gloop < 5; j_gloop++) {
+                                    double asum = pass.FaceDotB;
+                                    for(int k = 0; k < 3; k++) {
+                                        for(int k1 = 0; k1 < 3; k1++) {
+                                            asum += gB[k][k1] * pass.FaceCrossX[k][k1];
+                                        }
+                                    }
+                                    const double prefac = 1.0 * asum * fsum;
+                                    double ecorr[3][3];
+                                    double cmag = 0.0;
+                                    for(int k = 0; k < 3; k++) {
+                                        for(int k1 = 0; k1 < 3; k1++) {
+                                            ecorr[k][k1] = prefac * pass.FaceCrossX[k][k1];
+                                            const double glm = (gB[k][k1] + ecorr[k][k1]) - GB0[k][k1];
+                                            cmag += glm * glm;
+                                        }
+                                    }
+                                    cmag = sqrt(cmag);
+                                    double nnorm = 1.0;
+                                    if(cmag > dmag) { nnorm *= dmag / cmag; }
+                                    for(int k = 0; k < 3; k++) {
+                                        for(int k1 = 0; k1 < 3; k1++) {
+                                            gB[k][k1] = GB0[k][k1] + nnorm * (gB[k][k1] + ecorr[k][k1] - GB0[k][k1]);
+                                        }
+#if (MHD_CONSTRAINED_GRADIENT <= 1)
+                                        local_slopelimiter_impl(gB[k], pass.Maxima.B[k], pass.Minima.B[k],
+                                                                0.25, h_i, 0.25, 0, 0, 0);
+#endif
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+#ifdef MHD_CONSTRAINED_GRADIENT_MIDPOINT
+                    Vec3<MyDouble> gPhi = pass.PhiGrad;
+                    {
+                        double a_limiter = 0.25;
+                        if(cnum_i > 100) { a_limiter = DMIN(0.5, 0.25 + 0.25 * (cnum_i - 100) / 100); }
+                        construct_gradient_impl(gPhi, cnum_i, rho_i, drk_i, nv_t_i);
+                        local_slopelimiter_impl(gPhi, pass.Maxima.Phi, pass.Minima.Phi, a_limiter, h_i, 0.0, 0, 0, 0);
+                    }
+#endif
+                    if(ip) {
+                        CellP_canon[i].FlagForConstrainedGradients = flag_cg;
+                        CellP_canon[i].Gradients.B = gB;
+#ifdef MHD_CONSTRAINED_GRADIENT_MIDPOINT
+                        CellP_canon[i].Gradients.Phi = gPhi;
+#endif
+                    } else {
+                        d_out[aa].FlagForConstrainedGradients = flag_cg;
+                        d_out[aa].Gradients.B = gB;
+#ifdef MHD_CONSTRAINED_GRADIENT_MIDPOINT
+                        d_out[aa].Gradients.Phi = gPhi;
+#endif
+                        if(need_cg_sync) {
+                            d_cg_sync[aa].FlagForConstrainedGradients = flag_cg;
+                            for(int k = 0; k < 3; k++) { d_cg_sync[aa].GradB[k] = gB[k]; }
+#ifdef MHD_CONSTRAINED_GRADIENT_MIDPOINT
+                            d_cg_sync[aa].GradPhi = gPhi;
+#endif
+                        }
+                    }
+                });
+                Kokkos::fence("grad_gpu_mhd_cg");
+            } catch(const std::exception &) {
+                gizmo_request_controlled_stop(7711, "hydro_gradient_calc_gpu_pipeline: MHD-CG kernel failed", __FILE__, __LINE__, __FUNCTION__);
+            }
+
+            if(need_cg_sync && gizmo_controlled_stop_local_reason() == NULL) {
+                auto unpack_cg = [](int i, const GradCgSync &s) {
+                    CellP[i].FlagForConstrainedGradients = s.FlagForConstrainedGradients;
+                    for(int k = 0; k < 3; k++) { CellP[i].Gradients.B[k] = s.GradB[k]; }
+#ifdef MHD_CONSTRAINED_GRADIENT_MIDPOINT
+                    CellP[i].Gradients.Phi = s.GradPhi;
+#endif
+                };
+                (void) grad_stream_d2h_scatter(d_cg_sync, act_host, n_act, unpack_cg);
+                gpu_particles_arena_invalidate();
+            }
+
+            for(size_t z = 0; z < zero_mass_gas.size(); z++) {
+                const int i = zero_mass_gas[z];
+                CellP[i].FlagForConstrainedGradients = 0;
+                CellP[i].Gradients.B = {};
+#ifdef MHD_CONSTRAINED_GRADIENT_MIDPOINT
+                CellP[i].Gradients.Phi = {};
+#endif
+            }
+        }
+
+        if(grad_iter + 1 < NUMBER_OF_GRADIENT_ITERATIONS && NTask > 1) {
+            static const struct ghost_compact_record mhd_cg_rec = {
+                sizeof(struct mhd_cg_iter_ghost_payload),
+                mhd_cg_iter_ghost_pack,
+                mhd_cg_iter_ghost_unpack
+            };
+            gizmo_hydro_corridor_refresh_ghost_values_compact_active_gas("mhd_cg_iter", &mhd_cg_rec);
+        }
+#endif /* MHD_CONSTRAINED_GRADIENT */
+    } /* end grad_iter loop */
+
+    /* Post-iter Finalize GPU Kernel (construct_gradient + conduction/viscosity +
+     * slope limiters + turb_diff + RT kappas & flux limiters) in 1,600 GB/s HBM
+     * (Frontier) or zero-copy in-place (Horizon/Vista). */
+    if(gizmo_controlled_stop_local_reason() == NULL) {
+        const int ip = in_place ? 1 : 0;
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+        try {
+            Kokkos::parallel_for("grad_gpu_finalize", n_act, KOKKOS_LAMBDA(const int aa) {
+                const int i = ip ? d_act[aa] : 0;
+                const double mass_i = ip ? (double)P_canon[i].Mass : (double)d_in[aa].Mass;
+                const double h_i    = ip ? (double)P_canon[i].KernelRadius : (double)d_in[aa].KernelRadius;
+                const double drk_i  = ip ? (double)P_canon[i].DrkernNgbFactor : (double)d_in[aa].DrkernNgbFactor;
+                const double psize  = ip ? P_canon[i].Get_Particle_Size() : d_in[aa].ParticleSize;
+                const double rho_i  = ip ? (double)CellP_canon[i].Density : (double)d_in[aa].Density;
+                const double P_i    = ip ? (double)CellP_canon[i].Pressure : (double)d_in[aa].Pressure;
+                const double cnum_i = ip ? (double)CellP_canon[i].ConditionNumber : (double)d_in[aa].ConditionNumber;
+                const SymmetricTensor2<MyDouble> &nv_t_i = ip ? CellP_canon[i].NV_T : d_in[aa].NV_T;
+                const Vec3<double> vel_pred_i = ip ? Vec3<double>(CellP_canon[i].VelPred) : Vec3<double>(d_in[aa].VelPred);
+
+                struct temporary_data_topass &pass = d_passer[aa];
+                auto &G = ip ? CellP_canon[i].Gradients : d_out[aa].Gradients;
+
+                construct_gradient_impl(G.Density, cnum_i, rho_i, drk_i, nv_t_i);
+                construct_gradient_impl(G.Pressure, cnum_i, rho_i, drk_i, nv_t_i);
+                for(int k = 0; k < 3; k++) { construct_gradient_impl(G.Velocity[k], cnum_i, rho_i, drk_i, nv_t_i); }
+#ifdef DOGRAD_INTERNAL_ENERGY
+                construct_gradient_impl(G.InternalEnergy, cnum_i, rho_i, drk_i, nv_t_i);
+#endif
+#ifdef DOGRAD_SOUNDSPEED
+                construct_gradient_impl(G.SoundSpeed, cnum_i, rho_i, drk_i, nv_t_i);
+#endif
+#ifdef MAGNETIC
+#ifndef MHD_CONSTRAINED_GRADIENT
+                for(int k = 0; k < 3; k++) { construct_gradient_impl(G.B[k], cnum_i, rho_i, drk_i, nv_t_i); }
+#endif
+#if defined(DIVBCLEANING_DEDNER) && !defined(MHD_CONSTRAINED_GRADIENT_MIDPOINT)
+                construct_gradient_impl(G.Phi, cnum_i, rho_i, drk_i, nv_t_i);
+#endif
+#endif
+#if defined(TURB_DIFF_METALS) && !defined(TURB_DIFF_METALS_LOWORDER)
+                for(int k = 0; k < NUM_METAL_SPECIES; k++) { construct_gradient_impl(G.Metallicity[k], cnum_i, rho_i, drk_i, nv_t_i); }
+#endif
+
+#if defined(TURB_DRIVING) || defined(OUTPUT_VORTICITY)
+                if(ip) { CellP_canon[i].Vorticity = G.Velocity.curl(); }
+                else   { d_out[aa].Vorticity      = G.Velocity.curl(); }
+#endif
+
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
+                {
+                    const double numngb_i = ip ? (double)P_canon[i].NumNgb : (double)d_in[aa].NumNgb;
+                    const double ngb_eff = pow(numngb_i, NUMDIMS);
+                    int softening_is_free = (h_i > All.ForceSoftening[0]);
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) && defined(ADAPTIVE_GRAVSOFT_MAX_SOFT_HARD_LIMIT)
+                    if(h_i >= ADAPTIVE_GRAVSOFT_MAX_SOFT_HARD_LIMIT / All.cf_atime) { softening_is_free = 0; }
+#endif
+                    MyFloat &ags_z = ip ? P_canon[i].AGS_zeta : d_out[aa].AGS_zeta;
+                    if((fabs(ngb_eff - All.DesNumNgb) / All.DesNumNgb < 0.05)
+                       && (h_i > 1.001 * All.MinKernelRadius)
+                       && (h_i < 0.999 * All.MaxKernelRadius) && softening_is_free) {
+                        const double ndenNGB = ngb_eff / (VOLUME_NORM_COEFF_FOR_NDIMS * pow(h_i, NUMDIMS));
+                        ags_z *= mass_i * h_i / (NUMDIMS * ndenNGB) * drk_i;
+                    } else {
+                        ags_z = 0;
+                    }
+                }
+#endif
+
+                /* Conduction & viscosity coefficients (before slope-limiting, matching host order). */
+                double kappa_c = 0.0, eta_v = 0.0, zeta_v = 0.0;
+#if defined(CONDUCTION) || defined(VISCOSITY)
+                {
+                    double u_int = 0.0, ion_frac = 1.0, cs_eff = 0.0, cs_therm = 0.0;
+#if (defined(CONDUCTION_SPITZER) || defined(VISCOSITY_BRAGINSKII))
+                    u_int    = ip ? (double)CellP_canon[i].InternalEnergyPred : (double)d_in[aa].InternalEnergyPred;
+                    cs_eff   = ip ? CellP_canon[i].effective_soundspeed() : d_in[aa].cs_eff;
+                    cs_therm = ip ? CellP_canon[i].thermal_soundspeed() : d_in[aa].cs_therm;
+#ifdef COOLING
+                    ion_frac = ip ? (CellP_canon[i].Ne / (1. + 2. * yhelium(i, P_canon))) : d_in[aa].ion_frac;
+#endif
+#endif
+#ifdef MAGNETIC
+                    const Vec3<MyDouble> BPred_cv = ip ? CellP_canon[i].BPred : d_in[aa].BPred;
+                    const Vec3<double> bfield_cv = (mass_i > 0) ? (BPred_cv * (rho_i / mass_i)) : Vec3<double>{};
+                    const Vec3<double> *bfield_ptr = &bfield_cv;
+#else
+                    const Vec3<double> *bfield_ptr = NULL;
+#endif
+#ifdef DOGRAD_INTERNAL_ENERGY
+                    const Vec3<MyDouble> *grad_u_ptr = &G.InternalEnergy;
+#else
+                    const Vec3<MyDouble> *grad_u_ptr = NULL;
+#endif
+                    compute_conduction_and_viscosity_coeffs_impl(
+                        rho_i, u_int, ion_frac, cs_eff, cs_therm, psize,
+                        vel_pred_i, bfield_ptr, grad_u_ptr, G.Velocity,
+                        &kappa_c, &eta_v, &zeta_v);
+                }
+#endif
+
+                /* Slope limiter block */
+                const struct gradient_slope_limiter_settings limiter =
+                    gradient_slope_limiter_settings_for_vals(h_i, cnum_i, pass.MaxDistance);
+                {
+                    const double stol = limiter.stol, stol_diffusion = limiter.stol_diffusion;
+                    const double h_lim = limiter.h_lim, d_max = limiter.d_max, a_limiter = limiter.a_limiter;
+                    double stol_tmp = stol;
+                    (void)stol_diffusion; (void)stol_tmp;
+
+#if (SINGLE_STAR_SINK_FORMATION & 4)
+                    if(ip) { CellP_canon[i].Density_Relative_Maximum_in_Kernel = pass.Maxima.Density; }
+                    else   { d_out[aa].Density_Relative_Maximum_in_Kernel      = pass.Maxima.Density; }
+#endif
+                    local_slopelimiter_impl(G.Density, pass.Maxima.Density, pass.Minima.Density,
+                                            a_limiter, h_lim, 0.0, 1, d_max, rho_i);
+                    int pressure_is_positive_definite = 1;
+#if defined(EOS_TILLOTSON) || defined(EOS_ANEOS)
+                    pressure_is_positive_definite = 0;
+#endif
+                    local_slopelimiter_impl(G.Pressure, pass.Maxima.Pressure, pass.Minima.Pressure,
+                                            a_limiter, h_lim, stol, pressure_is_positive_definite, d_max, P_i);
+                    stol_tmp = stol;
+#if defined(VISCOSITY)
+                    stol_tmp = DMAX(stol, stol_diffusion);
+#endif
+                    for(int k1 = 0; k1 < 3; k1++) {
+                        local_slopelimiter_impl(G.Velocity[k1], pass.Maxima.Velocity[k1], pass.Minima.Velocity[k1],
+                                                a_limiter, h_lim, stol_tmp, 0, 0, 0);
+                    }
+#ifdef DOGRAD_INTERNAL_ENERGY
+                    stol_tmp = stol;
+#if defined(CONDUCTION)
+                    stol_tmp = DMAX(stol, stol_diffusion);
+#endif
+                    const double u_pred_i = ip ? (double)CellP_canon[i].InternalEnergyPred : (double)d_in[aa].InternalEnergyPred;
+                    local_slopelimiter_impl(G.InternalEnergy, pass.Maxima.InternalEnergy, pass.Minima.InternalEnergy,
+                                            a_limiter, h_lim, stol_tmp, 1, d_max, u_pred_i);
+#endif
+#ifdef DOGRAD_SOUNDSPEED
+                    const double cs_lim_i = ip ? CellP_canon[i].effective_soundspeed() : d_in[aa].cs_eff;
+                    local_slopelimiter_impl(G.SoundSpeed, pass.Maxima.SoundSpeed, pass.Minima.SoundSpeed,
+                                            a_limiter, h_lim, stol, 1, d_max, cs_lim_i);
+#endif
+#if defined(TURB_DIFF_METALS) && !defined(TURB_DIFF_METALS_LOWORDER)
+                    for(int k1 = 0; k1 < NUM_METAL_SPECIES; k1++) {
+                        const double z_val = ip ? (double)P_canon[i].Metallicity[k1] : (double)d_in[aa].Metallicity[k1];
+                        local_slopelimiter_impl(G.Metallicity[k1], pass.Maxima.Metallicity[k1], pass.Minima.Metallicity[k1],
+                                                a_limiter, h_lim, DMAX(stol, stol_diffusion), 1, d_max, z_val);
+                    }
+#endif
+#ifdef MAGNETIC
+#ifndef MHD_CONSTRAINED_GRADIENT
+                    {
+                        const Vec3<MyDouble> BPred_i = ip ? CellP_canon[i].BPred : d_in[aa].BPred;
+                        const double divB_i = ip ? (double)CellP_canon[i].divB : (double)d_in[aa].divB;
+                        const double v_tmp = mass_i / rho_i;
+                        const double tmp_d = sqrt(1.0e-37 + (2. * All.cf_atime * P_i * v_tmp * v_tmp) + BPred_i.norm_sq());
+                        const double q = fabs(divB_i) * h_i / tmp_d;
+                        double alim2 = a_limiter * (1. + q * q);
+                        if(alim2 > 0.5) { alim2 = 0.5; }
+                        for(int k1 = 0; k1 < 3; k1++) {
+                            local_slopelimiter_impl(G.B[k1], pass.Maxima.B[k1], pass.Minima.B[k1],
+                                                    alim2, h_lim, stol, 0, 0, 0);
+                        }
+                    }
+#endif
+#if defined(DIVBCLEANING_DEDNER) && !defined(MHD_CONSTRAINED_GRADIENT_MIDPOINT)
+                    local_slopelimiter_impl(G.Phi, pass.Maxima.Phi, pass.Minima.Phi,
+                                            a_limiter, h_lim, stol, 0, 0, 0);
+#endif
+#endif
+                }
+
+#ifdef TURB_DIFFUSION
+                double td_diff = 0.0;
+                compute_turb_diff_coeffs_impl(rho_i, psize, vel_pred_i, G.Velocity,
+                                              &td_diff, &kappa_c, &eta_v, &zeta_v);
+                if(ip) { CellP_canon[i].TD_DiffCoeff = td_diff; }
+                else   { d_out[aa].TD_DiffCoeff      = td_diff; }
+#endif
+#ifdef CONDUCTION
+                if(ip) { CellP_canon[i].Kappa_Conduction = kappa_c; }
+                else   { d_out[aa].Kappa_Conduction      = kappa_c; }
+#endif
+#ifdef VISCOSITY
+                if(ip) {
+                    CellP_canon[i].Eta_ShearViscosity = eta_v;
+                    CellP_canon[i].Zeta_BulkViscosity = zeta_v;
+                } else {
+                    d_out[aa].Eta_ShearViscosity = eta_v;
+                    d_out[aa].Zeta_BulkViscosity = zeta_v;
+                }
+#endif
+
+                /* Transport finalize (CR + RT gradients, opacities, flux limiters, slope limiters) */
+#ifdef COSMIC_RAY_FLUID
+                for(int k = 0; k < N_CR_PARTICLE_BINS; k++) { construct_gradient_impl(G.CosmicRayPressure[k], cnum_i, rho_i, drk_i, nv_t_i); }
+#endif
+#ifdef RT_COMPGRAD_EDDINGTON_TENSOR
+                for(int k = 0; k < N_RT_FREQ_BINS; k++) { construct_gradient_impl(pass.Gradients_Rad_E_gamma[k], cnum_i, rho_i, drk_i, nv_t_i); }
+#if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
+                for(int k_f = 0; k_f < N_RT_FREQ_BINS; k_f++) {
+                    for(int k_d = 0; k_d < 3; k_d++) { construct_gradient_3_impl(G.Rad_Flux_Grad[k_f][k_d], cnum_i, rho_i, drk_i, nv_t_i); }
+                }
+#endif
+#endif
+
+#ifdef RADTRANSFER
+                if(ip) {
+                    rt_update_kappas_for_cell(i, 1, P_canon, CellP_canon);
+                } else {
+                    const GradCompactIn &in = d_in[aa];
+                    MyFloat *rk = d_out[aa].Rad_Kappa;
+#ifdef RT_CHEM_PHOTOION
+                    {
+                        const double nH_over_Density = HYDROGEN_MASSFRAC / PROTONMASS_CGS * UNIT_MASS_IN_CGS;
+                        const double hi_term = in.HI + MIN_REAL_NUMBER;
+#if defined(RT_CHEM_PHOTOION_HE) && defined(RT_PHOTOION_MULTIFREQUENCY)
+                        const double hei_term = in.HeI + MIN_REAL_NUMBER;
+                        const double heii_term = in.HeII + MIN_REAL_NUMBER;
+                        rk[RT_FREQ_BIN_H0]  = nH_over_Density * (hi_term * All.rt_ion_sigma_HI[RT_FREQ_BIN_H0]  + hei_term * All.rt_ion_sigma_HeI[RT_FREQ_BIN_H0]  + heii_term * All.rt_ion_sigma_HeII[RT_FREQ_BIN_H0]);
+                        rk[RT_FREQ_BIN_He0] = nH_over_Density * (hi_term * All.rt_ion_sigma_HI[RT_FREQ_BIN_He0] + hei_term * All.rt_ion_sigma_HeI[RT_FREQ_BIN_He0] + heii_term * All.rt_ion_sigma_HeII[RT_FREQ_BIN_He0]);
+                        rk[RT_FREQ_BIN_He1] = nH_over_Density * (hi_term * All.rt_ion_sigma_HI[RT_FREQ_BIN_He1] + hei_term * All.rt_ion_sigma_HeI[RT_FREQ_BIN_He1] + heii_term * All.rt_ion_sigma_HeII[RT_FREQ_BIN_He1]);
+                        rk[RT_FREQ_BIN_He2] = nH_over_Density * (hi_term * All.rt_ion_sigma_HI[RT_FREQ_BIN_He2] + hei_term * All.rt_ion_sigma_HeI[RT_FREQ_BIN_He2] + heii_term * All.rt_ion_sigma_HeII[RT_FREQ_BIN_He2]);
+#else
+                        rk[RT_FREQ_BIN_H0]  = nH_over_Density * hi_term * All.rt_ion_sigma_HI[RT_FREQ_BIN_H0];
+#endif
+                    }
+#endif
+#if defined(RT_HARD_XRAY) || defined(RT_SOFT_XRAY) || defined(RT_PHOTOELECTRIC) || defined(RT_NUV) || defined(RT_OPTICAL_NIR) || defined(RT_LYMAN_WERNER) || defined(RT_INFRARED)
+                    const double fac = UNIT_SURFDEN_IN_CGS;
+                    const double Zfac = in.Zfac;
+                    const double kappa_HHe = in.kappa_HHe;
+#ifdef RT_HARD_XRAY
+                    rk[RT_FREQ_BIN_HARD_XRAY] = (0.53 + 0.27 * Zfac) * fac;
+#endif
+#ifdef RT_SOFT_XRAY
+                    rk[RT_FREQ_BIN_SOFT_XRAY] = (127. + 50.0 * Zfac) * fac;
+#endif
+                    double fdust_vs_solar = 1.0;
+#ifdef RT_INFRARED
+                    {
+                        double T_dust_em = in.Dust_Temperature;
+                        double Trad = in.Radiation_Temperature;
+                        const double T_min = get_min_allowed_dustIRrad_temperature();
+                        if(isnan(T_dust_em)) { T_dust_em = 1.e4; }
+                        if(T_dust_em <= T_min) { T_dust_em = T_min; }
+                        if(Trad <= T_min)      { Trad = T_min; }
+                        d_out[aa].Dust_Temperature      = T_dust_em;
+                        d_out[aa].Radiation_Temperature = Trad;
+                        fdust_vs_solar = rt_ir_fdust_vs_solar_pure(T_dust_em);
+                        struct rt_ir_gas_cell_state st;
+                        st.Zfac = Zfac;
+                        st.zmetals = in.zmetals;
+                        st.x_elec = in.x_elec;
+                        st.f_neutral_approx = DMAX(0., 1. - in.x_elec);
+                        st.Tgas = 1. + in.Tgas_pred;
+                        st.sqrt_Tgas = sqrt(st.Tgas);
+                        st.rho_cgs = rho_i * All.cf_a3inv * UNIT_DENSITY_IN_CGS;
+                        st.k_electron_T_denom = 1. + 2.7e11 * st.rho_cgs / (st.Tgas * st.Tgas);
+                        st.k_mol_scale = in.k_mol_scale;
+#ifdef COOLING
+                        const double x_Hp = in.ir_x_Hp, x_H0 = in.ir_x_H0;
+                        const double tgas_13k = st.Tgas * (1.0 / 1.3e4), tgas_13k2 = tgas_13k * tgas_13k;
+                        st.x_Hminus = 4.e-10 * st.Tgas * st.x_elec * x_H0 / ((1. + x_Hp * 300. + st.x_elec * 1000. * tgas_13k2 / (1. + tgas_13k2) + 4.e-17) * (1. + st.Tgas * (1.0 / 3.e4)));
+                        const double phi_hm = DMIN(st.Tgas * (1.0 / 5040.), 2.), sqrt_phi_hm = sqrt(phi_hm);
+                        st.hminus_ff_poly = 0.6 - 2.5 * sqrt_phi_hm + 2.5 * phi_hm + 2.7 * phi_hm * sqrt_phi_hm;
+#else
+                        st.hminus_prefac = 1.1e-25 * sqrt((st.zmetals + 1.e-5) * st.rho_cgs) * pow(st.Tgas, 7.7);
+#endif
+                        struct rt_ir_trad_gas_cache tc;
+                        tc.Trad_eval = -1.0;
+                        tc.have_k_electron = 0;
+                        tc.k_electron = 0.0;
+                        double kd_tot = 0, kd_abs = 0, kg_tot = 0, kg_abs = 0;
+                        rt_kappa_adaptive_IR_from_cache(T_dust_em, Trad, fdust_vs_solar, 1, 1, st, &tc,
+                                                        &kd_tot, &kd_abs, &kg_tot, &kg_abs);
+                        rk[RT_FREQ_BIN_INFRARED] = kd_tot + kg_tot;
+                    }
+#endif
+#if defined(RT_PHOTOELECTRIC) || defined(RT_LYMAN_WERNER) || defined(RT_NUV) || defined(RT_OPTICAL_NIR)
+                    {
+                        const double z_dust = Zfac * fdust_vs_solar;
+#ifdef RT_PHOTOELECTRIC
+                        rk[RT_FREQ_BIN_PHOTOELECTRIC] = DMAX(kappa_HHe, 720. * DMAX(1.e-4, z_dust)) * fac;
+#endif
+#ifdef RT_LYMAN_WERNER
+                        rk[RT_FREQ_BIN_LYMAN_WERNER]  = DMAX(kappa_HHe, 900. * z_dust) * fac;
+#endif
+#ifdef RT_NUV
+                        rk[RT_FREQ_BIN_NUV]           = DMAX(kappa_HHe, 480. * z_dust) * fac;
+#endif
+#ifdef RT_OPTICAL_NIR
+                        rk[RT_FREQ_BIN_OPTICAL_NIR]   = DMAX(kappa_HHe, 180. * z_dust) * fac;
+#endif
+                    }
+#else
+                    (void)kappa_HHe; (void)fac; (void)Zfac; (void)fdust_vs_solar;
+#endif
+#endif
+                }
+                for(int k_freq = 0; k_freq < N_RT_FREQ_BINS; k_freq++) {
+#if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+                    double lambda = 1.0;
+                    const double rad_e_pred = ip ? (double)CellP_canon[i].Rad_E_gamma_Pred[k_freq] : (double)d_in[aa].Rad_E_gamma_Pred[k_freq];
+                    const double rad_kappa  = ip ? (double)CellP_canon[i].Rad_Kappa[k_freq] : (double)d_out[aa].Rad_Kappa[k_freq];
+                    if(rad_e_pred > 0) {
+                        double R_ET = G.Rad_E_gamma_ET[k_freq].norm()
+                                      / (MIN_REAL_NUMBER + rad_e_pred * rho_i / (MIN_REAL_NUMBER + mass_i));
+                        R_ET = 3. * DMAX(R_ET, 1.e-6 / psize)
+                                / (1.e-55 + All.cf_atime * rad_kappa * (rho_i * All.cf_a3inv));
+                        lambda = DMIN(1., DMAX(3. * (2. + R_ET) / (6. + 3. * R_ET + R_ET * R_ET), MIN_REAL_NUMBER));
+#ifdef RT_OTVET
+                        double chi = DMAX(1. / 3., DMIN(1., (3. + 4. * lambda * lambda) / (5. + 2. * sqrt(4. - 3. * lambda * lambda))));
+                        double chifac_iso = 3. * (1. - chi) / 2., chifac_ot = (3. * chi - 1.) / 2.;
+                        G.Rad_E_gamma_ET[k_freq] = chifac_ot * G.Rad_E_gamma_ET[k_freq] + (chifac_iso / 3.) * pass.Gradients_Rad_E_gamma[k_freq];
+#endif
+                    }
+                    if(ip) { CellP_canon[i].Rad_Flux_Limiter[k_freq] = lambda; }
+                    else   { d_out[aa].Rad_Flux_Limiter[k_freq]      = lambda; }
+#endif
+#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && !defined(RT_OTVET)
+                    {
+                        Vec3<MyDouble> g{pass.Gradients_Rad_E_gamma[k_freq][0],
+                                         pass.Gradients_Rad_E_gamma[k_freq][1],
+                                         pass.Gradients_Rad_E_gamma[k_freq][2]};
+                        const SymmetricTensor2<MyFloat> &et_k = ip ? CellP_canon[i].ET[k_freq] : d_in[aa].ET[k_freq];
+                        G.Rad_E_gamma_ET[k_freq] = et_k.matvec(g);
+                    }
+#endif
+                }
+#endif /* RADTRANSFER */
+
+#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && !defined(RT_EVOLVE_FLUX)
+                for(int k1 = 0; k1 < N_RT_FREQ_BINS; k1++) {
+                    const double rad_e_pred = ip ? (double)CellP_canon[i].Rad_E_gamma_Pred[k1] : (double)d_in[aa].Rad_E_gamma_Pred[k1];
+                    const double val_cen_rt = rad_e_pred * rho_i / mass_i;
+                    local_slopelimiter_impl(G.Rad_E_gamma_ET[k1], pass.Maxima.Rad_E_gamma[k1], pass.Minima.Rad_E_gamma[k1],
+                                            limiter.a_limiter, limiter.h_lim, limiter.stol, 1, limiter.d_max, val_cen_rt);
+                    local_slopelimiter_impl(pass.Gradients_Rad_E_gamma[k1], pass.Maxima.Rad_E_gamma[k1], pass.Minima.Rad_E_gamma[k1],
+                                            limiter.a_limiter, limiter.h_lim, DMAX(limiter.stol, limiter.stol_diffusion), 1, limiter.d_max, val_cen_rt);
+                }
+#endif
+#if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
+                {
+                    const double V_i_inv_rt = rho_i / mass_i;
+                    for(int k1 = 0; k1 < N_RT_FREQ_BINS; k1++) {
+                        const double rad_e_pred = ip ? (double)CellP_canon[i].Rad_E_gamma_Pred[k1] : (double)d_in[aa].Rad_E_gamma_Pred[k1];
+                        const double val_cen_e = rad_e_pred * V_i_inv_rt;
+                        local_slopelimiter_impl(pass.Gradients_Rad_E_gamma[k1], pass.Maxima.Rad_E_gamma[k1], pass.Minima.Rad_E_gamma[k1],
+                                                limiter.a_limiter, limiter.h_lim, limiter.stol, 1, limiter.d_max, val_cen_e);
+                        for(int k = 0; k < 3; k++) { G.Rad_E_gamma_Grad[k1][k] = pass.Gradients_Rad_E_gamma[k1][k]; }
+                        for(int k_d = 0; k_d < 3; k_d++) {
+                            const double rad_f_pred = ip ? (double)CellP_canon[i].Rad_Flux_Pred[k1][k_d] : (double)d_in[aa].Rad_Flux_Pred[k1][k_d];
+                            const double val_cen_f = rad_f_pred * V_i_inv_rt;
+                            local_slopelimiter_3_impl(G.Rad_Flux_Grad[k1][k_d], pass.Maxima.Rad_Flux[k1][k_d], pass.Minima.Rad_Flux[k1][k_d],
+                                                      limiter.a_limiter, limiter.h_lim, limiter.stol, 0, limiter.d_max, val_cen_f);
+                        }
+                    }
+                }
+#endif
+                (void)P_canon; (void)d_in; (void)d_out;
+            });
+            Kokkos::fence("grad_gpu_finalize");
+        } catch(const std::exception &) {
+            gizmo_request_controlled_stop(7711, "hydro_gradient_calc_gpu_pipeline: finalize kernel failed", __FILE__, __LINE__, __FUNCTION__);
+        }
+
+        if(!in_place && gizmo_controlled_stop_local_reason() == NULL) {
+            auto unpack_out = [](int i, const GradCompactOut &out) {
+                CellP[i].Gradients = out.Gradients;
+#ifdef MHD_CONSTRAINED_GRADIENT
+                CellP[i].Face_Area                   = out.Face_Area;
+                CellP[i].FlagForConstrainedGradients = out.FlagForConstrainedGradients;
+#endif
+#if defined(TURB_DRIVING) || defined(OUTPUT_VORTICITY)
+                CellP[i].Vorticity = out.Vorticity;
+#endif
+#if (SINGLE_STAR_SINK_FORMATION & 4)
+                CellP[i].Density_Relative_Maximum_in_Kernel = out.Density_Relative_Maximum_in_Kernel;
+#endif
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
+                P[i].AGS_zeta = out.AGS_zeta;
+#endif
+#ifdef CONDUCTION
+                CellP[i].Kappa_Conduction = out.Kappa_Conduction;
+#endif
+#ifdef VISCOSITY
+                CellP[i].Eta_ShearViscosity = out.Eta_ShearViscosity;
+                CellP[i].Zeta_BulkViscosity = out.Zeta_BulkViscosity;
+#endif
+#ifdef TURB_DIFFUSION
+                CellP[i].TD_DiffCoeff = out.TD_DiffCoeff;
+#endif
+#ifdef RADTRANSFER
+                for(int k = 0; k < N_RT_FREQ_BINS; k++) {
+                    CellP[i].Rad_Kappa[k] = out.Rad_Kappa[k];
+#if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+                    CellP[i].Rad_Flux_Limiter[k] = out.Rad_Flux_Limiter[k];
+#endif
+                }
+#ifdef RT_INFRARED
+                CellP[i].Dust_Temperature      = out.Dust_Temperature;
+                CellP[i].Radiation_Temperature = out.Radiation_Temperature;
+#endif
+#endif
+            };
+            (void) grad_stream_d2h_scatter(d_out, act_host, n_act, unpack_out);
+            gpu_particles_arena_invalidate();
+        }
+    }
+
+    /* Finalize any omitted Mass<=0 active gas cells on host (usually 0 cells). */
+    for(size_t z = 0; z < zero_mass_gas.size(); z++) {
+        const int i = zero_mass_gas[z];
+        calculate_and_assign_conduction_and_viscosity_coefficients(i, P, CellP);
+#ifdef TURB_DIFFUSION
+        calculate_and_assign_turbulent_diffusion_coefficients(i, P, CellP);
+#endif
+        const struct gradient_slope_limiter_settings limiter = gradient_slope_limiter_settings_for(i, 0.0);
+        gradient_transport_finalize(i, zero_mass_passer[z], limiter);
+    }
+}
+#endif /* GIZMO_GRADIENTS_GPU_PIPELINE */
+
 void hydro_gradient_calc(void)
 {
     cpu_charge(CPU_DENSMISC, measure_time());
@@ -927,6 +2404,40 @@ void hydro_gradient_calc(void)
         fflush(stdout);
         endrun(7315);
     }
+
+#if GIZMO_GRADIENTS_GPU_PIPELINE
+    if(corridor_built_csr
+       && !gizmo_gpu_default_space_is_host()
+       && !gizmo_hydro_corridor_mg_step()) {
+        const nlr_external_csr *corridor_csr_init = gizmo_hydro_corridor_external_csr();
+        if(corridor_csr_init != nullptr
+           && corridor_csr_init->num_active >= GIZMO_CORRIDOR_GPU_MIN_ACTIVE) {
+            const int n_act = corridor_csr_init->num_active;
+            const bool in_place = (gizmo_particle_storage_device_reads_in_place() != 0);
+            bool staging_ok = in_place;
+            if(!in_place) {
+                void *s0 = nullptr, *s1 = nullptr;
+                size_t sb = 0;
+                staging_ok = (gizmo_gpu_copy_staging_get_slots(&s0, &s1, &sb) != 0
+                              && sb >= sizeof(GradCompactIn) && sb >= sizeof(GradCompactOut));
+            }
+            const size_t d_accums_est = (size_t)n_act * sizeof(struct GasGraddata_out_);
+            GradDevPoolLease lease;
+            if(staging_ok && grad_dev_pool_acquire(n_act, in_place, d_accums_est, lease)) {
+                std::vector<int> zero_mass_gas;
+                for(int idx = 0; idx < n_active_list; idx++) {
+                    const int i = ActiveParticleList[idx];
+                    if(P[i].Type == 0 && !(P[i].Mass > 0)) { zero_mass_gas.push_back(i); }
+                }
+                hydro_gradient_calc_gpu_pipeline(corridor_csr_init, n_act, in_place, lease, zero_mass_gas);
+                double t1 = my_second();
+                cpu_chain_sync(t1);
+                (void)t0; (void)t1;
+                return;
+            }
+        }
+    }
+#endif
 
 #if defined(CBE_INTEGRATOR_ON_GAS_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
 #ifdef _OPENMP
@@ -1028,7 +2539,7 @@ void hydro_gradient_calc(void)
     gpu_particles_arena_invalidate();
 
     /* (5) MHD-CG outer loop. */
-    GradientsAux aux;
+    GradientsAux aux = {};
     aux.passer    = passer_base;
     aux.grad_iter = 0;
 

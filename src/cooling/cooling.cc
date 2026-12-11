@@ -4581,6 +4581,7 @@ void gizmo_kokkos_finalize(void)
     nlr_mode_d_packet_workspace_release();
     nlr_mode_a_staging_release();
     nlr_mode_a_hbm_mirror_release();
+    gradients_dev_pool_release_all();
     hydro_force_device_ctx_pool_release();
     gx_top_leaf_map_release();
     gx_motion_target_release();

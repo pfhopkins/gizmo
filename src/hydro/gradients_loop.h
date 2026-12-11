@@ -57,6 +57,31 @@
 #define NUMBER_OF_GRADIENT_ITERATIONS 1
 #endif
 
+/* Compile-time eligibility for the GPU-resident gradients pipeline (W2-B):
+ * keeps writeback, MHD-CG iterations, slope-limiting, conduction/viscosity/
+ * turb-diff coefficients, and RT opacity updates on the GPU (Compact HBM on
+ * discrete GPUs with device_reads_in_place()==0; zero-copy in-place on
+ * coherent GPUs with device_reads_in_place()==1). Excludes only genuinely
+ * host-only optional modules so every excluded config runs the untouched
+ * host path with zero overhead. */
+#if !defined(KERNEL_CRK_FACES) && !defined(MHD_NON_IDEAL) && !defined(TURB_DIFF_DYNAMIC) \
+ && !(defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES)) \
+ && !defined(HYDRO_SPH) && !defined(GENERAL_RELATIVITY) && !defined(MHD_BATTERY_MECHANISMS) \
+ && !defined(CBE_INTEGRATOR_ON_GAS_MESH) && !defined(SOLID_OWN_VELOCITY_GRADIENT) \
+ && !defined(EOS_ELASTIC) && !defined(RT_OPACITY_FROM_EXPLICIT_GRAINS) \
+ && !defined(GALSF_ISMDUSTCHEM_MODEL) && !defined(NUCLEAR_NETWORK_NEUTRINOS) \
+ && !defined(RT_FREEFREE) && !defined(GALSF_FB_FIRE_RT_LONGRANGE) \
+ && !defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION) \
+ && !defined(SPH_TP12_ARTIFICIAL_RESISTIVITY) \
+ && !defined(DO_DENSITY_AROUND_NONGAS_PARTICLES) \
+ && !(defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION == 6)) \
+ && !defined(RT_GENERIC_USER_FREQ) \
+ && !(defined(RADTRANSFER) && !defined(RT_INFRARED) && defined(COOL_LOW_TEMPERATURES) && !defined(SINGLE_STAR_SINK_DYNAMICS))
+#define GIZMO_GRADIENTS_GPU_PIPELINE 1
+#else
+#define GIZMO_GRADIENTS_GPU_PIPELINE 0
+#endif
+
 /* Host-side narrow predicate (defined in gradients_loop.cc; referenced by
  * cellcorrections_loop.h via extern forward-decl). */
 int GasGrad_isactive(int i, struct particle_data *pp, struct gas_cell_data *cell);
@@ -160,6 +185,14 @@ struct GradientsAux
 {
     struct temporary_data_topass *passer;    /* sized N_gas (host) */
     int                            grad_iter;
+#if GIZMO_GRADIENTS_GPU_PIPELINE
+    struct temporary_data_topass *d_passer;  /* device-resident [0..gpu_num_active), nullptr on host path */
+    void                         *d_grad_in; /* GradCompactIn* when !gpu_in_place, nullptr otherwise */
+    void                         *d_grad_out;/* GradCompactOut* when !gpu_in_place, nullptr otherwise */
+    int                           use_gpu_writeback;
+    int                           gpu_in_place;
+    int                           gpu_num_active;
+#endif
 };
 
 /* DeviceContext extension: ferries grad_iter from host (args.aux->grad_iter)
@@ -501,6 +534,16 @@ struct GradientsSpec
     static void apply_active_writeback(const neighbor_loop_args& args,
                                         int active_slot, int i,
                                         const AccumData& accum);
+#if GIZMO_GRADIENTS_GPU_PIPELINE
+    static bool device_writeback_enabled(const neighbor_loop_args& args, int num_active);
+    static void apply_active_writeback_device(const neighbor_loop_args& args,
+                                              const int *d_active_chunk,
+                                              int chunk_offset,
+                                              int chunk_count,
+                                              const AccumData *d_accums,
+                                              struct particle_data *P_canon,
+                                              struct gas_cell_data *CellP_canon);
+#endif
 
     /* Peer-rank accum merge (Mode B remote). Body in gradients_loop.cc:
      * additive for Gradients[k].*, MAX/MIN for Maxima/Minima, MAX for
@@ -951,6 +994,16 @@ struct GradientsIterSpec
     /* Slim writeback / merge (own bodies, gradients_loop.cc). */
     static void apply_active_writeback(const neighbor_loop_args& args, int active_slot, int i,
                                         const AccumData& accum);
+#if GIZMO_GRADIENTS_GPU_PIPELINE
+    static bool device_writeback_enabled(const neighbor_loop_args& args, int num_active);
+    static void apply_active_writeback_device(const neighbor_loop_args& args,
+                                              const int *d_active_chunk,
+                                              int chunk_offset,
+                                              int chunk_count,
+                                              const AccumData *d_accums,
+                                              struct particle_data *P_canon,
+                                              struct gas_cell_data *CellP_canon);
+#endif
     /* Peer-rank accum merge (Mode B remote): additive, matching GradientsSpec's
      * MERGE_ADD(FaceDotB) + MERGE_ADD(Gradients[k].Phi). */
     KOKKOS_INLINE_FUNCTION

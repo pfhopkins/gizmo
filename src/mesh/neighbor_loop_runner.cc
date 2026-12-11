@@ -2763,11 +2763,21 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
     ActiveData *d_actives = (ActiveData *) nlr_active_stage_alloc_bytes((size_t)K * sizeof(ActiveData), "modea_active_data");
     AccumData  *d_accums  = NULL;
     AccumData  *h_accums  = NULL;
+    bool use_device_writeback = false;
     bool accum_in_device_hbm = false;
     bool accum_streamed_hbm  = false;
     void *stream_pin_slots[2] = {nullptr, nullptr};
     size_t stream_pin_slot_bytes = 0;
-    if(d_actives != NULL
+    if constexpr (nlr_spec_has_device_writeback_v<Spec>) {
+        static_assert(nlr_spec_writeback_writes_only_own_particle_v<Spec>,
+                      "Spec::apply_active_writeback_device requires writeback_writes_only_own_particle = true");
+        if(!gizmo_gpu_default_space_is_host() && Spec::device_writeback_enabled(args, N)) {
+            use_device_writeback = true;
+        }
+    }
+    if(d_actives != NULL && use_device_writeback) {
+        d_accums = (AccumData *) gizmo_gpu_alloc_device(accum_bytes, "modea_accum_data");
+    } else if(d_actives != NULL
        && !gizmo_gpu_default_space_is_host()
        && !gizmo_particle_storage_device_reads_in_place()) {
         if(accum_bytes <= NLR_MODE_A_PINNED_ACCUM_CAP_BYTES) {
@@ -2797,7 +2807,7 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
             }
         }
     }
-    if(d_actives != NULL && !accum_in_device_hbm && !accum_streamed_hbm) {
+    if(d_actives != NULL && !use_device_writeback && !accum_in_device_hbm && !accum_streamed_hbm) {
         d_accums = (AccumData *) nlr_shared_alloc_bytes(accum_bytes, "modea_accum_data");
         h_accums = d_accums;
     }
@@ -2807,14 +2817,20 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
                 d_actives = (ActiveData *) nlr_active_stage_alloc_bytes((size_t)K * sizeof(ActiveData), "modea_active_data");
             }
             if(d_actives != NULL && d_accums == NULL) {
-                d_accums = (AccumData *) nlr_shared_alloc_bytes(accum_bytes, "modea_accum_data");
-                h_accums = d_accums;
+                if(use_device_writeback) {
+                    d_accums = (AccumData *) gizmo_gpu_alloc_device(accum_bytes, "modea_accum_data");
+                } else {
+                    d_accums = (AccumData *) nlr_shared_alloc_bytes(accum_bytes, "modea_accum_data");
+                    h_accums = d_accums;
+                }
             }
         }
     }
     if(d_actives == NULL || d_accums == NULL) {
         if(d_accums) {
-            if(accum_in_device_hbm) {
+            if(use_device_writeback) {
+                gizmo_gpu_free_device_unfenced(d_accums);
+            } else if(accum_in_device_hbm) {
                 gizmo_gpu_free_device_unfenced(d_accums);
                 nlr_modea_release_pinned_accum(h_accums);
             } else if(accum_streamed_hbm) {
@@ -2857,7 +2873,9 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
      * obtained and return — this function issues no MPI, so the request drains
      * at the caller's next phase poll. The guard releases the hook's buffers. */
     if(ctx.populate_failed) {
-        if(accum_in_device_hbm) {
+        if(use_device_writeback) {
+            gizmo_gpu_free_device_unfenced(d_accums);
+        } else if(accum_in_device_hbm) {
             gizmo_gpu_free_device_unfenced(d_accums);
             nlr_modea_release_pinned_accum(h_accums);
         } else if(accum_streamed_hbm) {
@@ -3162,6 +3180,31 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
         if(launch_exc || gizmo_controlled_stop_local_reason() != NULL) {
             break;
         }
+        /* Optional device-direct writeback: Spec consumes d_accums directly in
+         * Device HBM (zero D2H) and writes either its own HBM buffers or canonical
+         * P_gpu/CellP_gpu. Fences before the next chunk reuses d_accums or cleanup
+         * frees d_accums unfenced. */
+        if constexpr (nlr_spec_has_device_writeback_v<Spec>) {
+            if(use_device_writeback) {
+                int dwb_err = 0;
+                try {
+                    Spec::apply_active_writeback_device(args, d_active_idx + c0, c0, n, d_accums, P_gpu, CellP_gpu);
+                    Kokkos::fence("modea_dev_wb");
+                } catch(const std::exception &) {
+                    dwb_err = 1;
+                    try { Kokkos::fence("modea_dev_wb_err"); }
+                    catch(const std::exception &e) {
+                        char fmsg[256];
+                        snprintf(fmsg, sizeof(fmsg), "run_mode_a: device writeback recovery fence failed: %s", e.what());
+                        gizmo_fatal_hard_exit_reviewed(7711, fmsg, __FILE__, __LINE__, __FUNCTION__);
+                    }
+                    gizmo_request_controlled_stop(7711, "run_mode_a: device writeback kernel failed",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                }
+                if(dwb_err) {break;}
+                continue;
+            }
+        }
         /* On discrete GPUs, DMA d_accums -> pinned host staging once per chunk before
          * OpenMP writeback (or double-buffered 32 MiB D2H tiles overlapped with writeback
          * for large unchunkable active sets); on coherent UVM / host-only, h_accums aliases d_accums. */
@@ -3273,7 +3316,9 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
 
     /* Cleanup. Both pair kernel and optional accum DMA have already fenced on the
      * default execution space, so d_accums / d_actives release unfenced. */
-    if(accum_in_device_hbm) {
+    if(use_device_writeback) {
+        gizmo_gpu_free_device_unfenced(d_accums);
+    } else if(accum_in_device_hbm) {
         gizmo_gpu_free_device_unfenced(d_accums);
         nlr_modea_release_pinned_accum(h_accums);
     } else if(accum_streamed_hbm) {

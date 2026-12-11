@@ -905,5 +905,105 @@ void gradient_accumulate_neighbor_transport(const struct Quantities_for_Transpor
 }
 #endif
 
+/* ============================================================================
+ * Device-callable gradient construction and slope-limiting helpers (SSOT
+ * shared by host gradients_loop.cc wrappers and GPU gradient-finalize kernels).
+ * ========================================================================== */
+struct gradient_slope_limiter_settings {
+    double a_limiter, h_lim, stol, stol_diffusion, d_max;
+};
+
+static KOKKOS_INLINE_FUNCTION struct gradient_slope_limiter_settings
+gradient_slope_limiter_settings_for_vals(double kernel_radius, double condition_number, double max_distance)
+{
+    struct gradient_slope_limiter_settings s;
+    s.stol = 0.0;
+    s.stol_diffusion = 0.1;
+    s.d_max = DMAX(kernel_radius, max_distance);
+    s.h_lim = s.d_max;
+    s.a_limiter = 0.25;
+    if(condition_number > 100) {
+        s.a_limiter = DMIN(0.5, 0.25 + 0.25 * (condition_number - 100) / 100);
+    }
+#if defined(SELFGRAVITY_OFF) && (!defined(MAGNETIC) && !defined(GALSF))
+    s.h_lim = kernel_radius; s.stol = 0.1;
+#endif
+#if (SLOPE_LIMITER_TOLERANCE == 2)
+    s.h_lim = kernel_radius; s.a_limiter *= 0.5; s.stol = 0.125;
+#endif
+#if (SLOPE_LIMITER_TOLERANCE == 0)
+    s.a_limiter *= 2.0; s.stol = 0.0;
+#endif
+    return s;
+}
+
+template <typename T>
+static KOKKOS_INLINE_FUNCTION void
+local_slopelimiter_3_impl(T grad[3], double valmax, double valmin, double alim, double h,
+                          double shoot_tol, int pos_preserve, double d_max, double val_cen)
+{
+    double d_abs = (double)grad[0] * (double)grad[0]
+                 + (double)grad[1] * (double)grad[1]
+                 + (double)grad[2] * (double)grad[2];
+    if(d_abs > 0) {
+        d_abs = sqrt(d_abs);
+        double cfac = 1.0 / (alim * h * d_abs);
+        double fabs_max = fabs(valmax), fabs_min = fabs(valmin);
+        double abs_max = fabs_max, abs_min = fabs_min;
+        if(abs_max < abs_min) { abs_max = fabs_min; abs_min = fabs_max; }
+        double f_corr_overshoot = DMIN(abs_min + shoot_tol * abs_max, abs_max);
+        cfac *= f_corr_overshoot;
+        if(pos_preserve == 1) {
+#ifdef GENERAL_RELATIVITY
+            d_max *= SLOPE_LIMITER_POSITIVITY_RANGE_FAC;
+#endif
+            double fmin = DMIN(val_cen, DMAX(0.0, DMAX(MIN_REAL_NUMBER * val_cen,
+                                                       DMIN(0.5 * (val_cen + valmin),
+                                                            val_cen - f_corr_overshoot))));
+            cfac = DMIN(((val_cen - fmin) / d_max) / d_abs, cfac);
+        }
+        if(cfac < 1.0) {
+            grad[0] = (T)((double)grad[0] * cfac);
+            grad[1] = (T)((double)grad[1] * cfac);
+            grad[2] = (T)((double)grad[2] * cfac);
+        }
+    }
+}
+
+template <typename T>
+static KOKKOS_INLINE_FUNCTION void
+local_slopelimiter_impl(Vec3<T>& g, double valmax, double valmin, double alim, double h,
+                        double shoot_tol, int pos_preserve, double d_max, double val_cen)
+{
+    local_slopelimiter_3_impl(&g[0], valmax, valmin, alim, h, shoot_tol, pos_preserve, d_max, val_cen);
+}
+
+template <typename T>
+static KOKKOS_INLINE_FUNCTION void
+construct_gradient_impl(Vec3<T>& grad, double condition_number, double density,
+                        double drkern_ngb_factor, const SymmetricTensor2<MyDouble>& nv_t)
+{
+    if(SHOULD_I_USE_SPH_GRADIENTS(condition_number)) {
+        if(density > 0) { grad *= (T)(drkern_ngb_factor / density); }
+    } else {
+        Vec3<MyDouble> v{(MyDouble)grad[0], (MyDouble)grad[1], (MyDouble)grad[2]};
+        v = nv_t.matvec(v);
+        grad[0] = (T)v[0];
+        grad[1] = (T)v[1];
+        grad[2] = (T)v[2];
+    }
+}
+
+static KOKKOS_INLINE_FUNCTION void
+construct_gradient_3_impl(MyFloat grad[3], double condition_number, double density,
+                          double drkern_ngb_factor, const SymmetricTensor2<MyDouble>& nv_t)
+{
+    Vec3<MyDouble> v{(MyDouble)grad[0], (MyDouble)grad[1], (MyDouble)grad[2]};
+    construct_gradient_impl(v, condition_number, density, drkern_ngb_factor, nv_t);
+    grad[0] = (MyFloat)v[0];
+    grad[1] = (MyFloat)v[1];
+    grad[2] = (MyFloat)v[2];
+}
+
 
 #endif /* GRADIENT_FUNCTIONS_H */

@@ -249,74 +249,40 @@ void calculate_and_assign_nonideal_mhd_coefficients(int i, struct particle_data 
 void calculate_and_assign_conduction_and_viscosity_coefficients(int i, struct particle_data *pp, struct gas_cell_data *cell)
 {
 #if defined(CONDUCTION) || defined(VISCOSITY)
-    
+    double ion_frac = 1.0, cs = 0.0, cs_therm = 0.0;
 #if (defined(CONDUCTION_SPITZER) || defined(VISCOSITY_BRAGINSKII))
-    double ion_frac, beta_i; int k; k=0; ion_frac=1; beta_i=1.e20; double rho=cell[i].Density*All.cf_a3inv, u_int=cell[i].InternalEnergyPred;
 #if defined(COOLING) /* get the ionized fraction. NOTE we CANNOT call 'ThermalProperties' or functions like 'Get_Ionized_Fraction' here in gradients.c, as we have not done self-shielding steps yet and most modules will yield unphysical answers! */
-    ion_frac = cell[i].Ne / (1. + 2.*yhelium(i, pp)); /* quick estimator. this is actually what we need for conduction since its the free electrons conducting, and we want number relative to fully-ionized gas */
+    ion_frac = cell[i].Ne / (1. + 2. * yhelium(i, pp));
 #endif
-    double vf_lim,cs,cs_therm; cs=cell[i].effective_soundspeed(); cs_therm=cell[i].thermal_soundspeed(); vf_lim = cs;
+    cs = cell[i].effective_soundspeed();
+    cs_therm = cell[i].thermal_soundspeed();
+#endif
+    const Vec3<double> vel_pred = cell[i].VelPred;
 #ifdef MAGNETIC
-    Vec3<double> bhat = cell[i].Bfield(); double bmag=0,double_dot_dv=0;
-    bmag=bhat.norm_sq(); if(bmag>0) {bmag = sqrt(bmag); bhat/=bmag;}
-    beta_i = bmag*bmag  * All.cf_a3inv / (All.cf_atime * rho * cs_therm * cs_therm);
-    vf_lim *= DMIN(1.e4 , sqrt(1.+beta_i));
+    const Vec3<double> bfield = cell[i].Bfield();
+    const Vec3<double> *bfield_ptr = &bfield;
+#else
+    const Vec3<double> *bfield_ptr = NULL;
 #endif
+#ifdef DOGRAD_INTERNAL_ENERGY
+    const Vec3<MyDouble> *grad_u_ptr = &cell[i].Gradients.InternalEnergy;
+#else
+    const Vec3<MyDouble> *grad_u_ptr = NULL;
 #endif
-    
+    double kappa_c = 0.0, eta_v = 0.0, zeta_v = 0.0;
+    compute_conduction_and_viscosity_coeffs_impl(
+        cell[i].Density, cell[i].InternalEnergyPred, ion_frac, cs, cs_therm,
+        pp[i].Get_Particle_Size(), vel_pred, bfield_ptr, grad_u_ptr, cell[i].Gradients.Velocity,
+        &kappa_c, &eta_v, &zeta_v);
 #ifdef CONDUCTION
-    cell[i].Kappa_Conduction = All.ConductionCoeff;
-#ifdef CONDUCTION_SPITZER
-    /* calculate the thermal conductivities: use the Spitzer formula */
-    cell[i].Kappa_Conduction *= ion_frac * (u_int * u_int * sqrt(u_int));
-    /* account for saturation (when the mean free path of electrons is large): estimate whether we're in that limit with the gradients */
-    double electron_free_path = All.ElectronFreePathFactor * u_int * u_int / rho;
-    double du_conduction=0; for(k=0;k<3;k++) {du_conduction += cell[i].Gradients.InternalEnergy[k] * cell[i].Gradients.InternalEnergy[k];}
-    double temp_scale_length = u_int / sqrt(du_conduction) * All.cf_atime;
-    /* also the Whistler instability limits the heat flux at high-beta; Komarov et al., arXiv:1711.11462 (2017) */
-    cell[i].Kappa_Conduction /= (1 + (4.2 + 1./(3.*DMAX(beta_i, MIN_REAL_NUMBER))) * electron_free_path / temp_scale_length); /* should be in physical units. beta_i=0 (no field) with a flat internal energy would otherwise give inf*0 */
-#ifdef DIFFUSION_OPTIMIZERS
-    cell[i].Kappa_Conduction = DMIN(cell[i].Kappa_Conduction , 42.85 * rho * vf_lim * DMIN(20.*pp[i].Get_Particle_Size()*All.cf_atime , temp_scale_length));
+    cell[i].Kappa_Conduction = kappa_c;
 #endif
-#endif
-#endif
-    
 #ifdef VISCOSITY
-    cell[i].Eta_ShearViscosity = All.ShearViscosityCoeff; cell[i].Zeta_BulkViscosity = All.BulkViscosityCoeff;
-#ifdef VISCOSITY_BRAGINSKII
-    /* calculate the viscosity coefficients: use the Braginskii shear tensor formulation expanded to first order */
-    cell[i].Eta_ShearViscosity *= ion_frac * (u_int * u_int * sqrt(u_int)); cell[i].Zeta_BulkViscosity = 0;
-    /* again need to account for possible saturation (when the mean free path of ions is large): estimate whether we're in that limit with the gradients */
-    double ion_free_path = All.ElectronFreePathFactor * u_int * u_int / rho; double dv_magnitude=0, v_magnitude=1.0e-33; /* seeded nonzero: an IC exactly at rest leaves both
-        sums zero and the ratio below is 0/0, which makes the velocity scale length NaN and poisons the timestep */
-    /* need an estimate of the internal energy gradient scale length, which we get by d(P/rho) = P/rho * (dP/P - drho/rho) */
-    for(k=0;k<3;k++) {int k1;
-        for(k1=0;k1<3;k1++) {
-            dv_magnitude += cell[i].Gradients.Velocity[k][k1]*cell[i].Gradients.Velocity[k][k1];
-#ifdef MAGNETIC
-            double_dot_dv += cell[i].Gradients.Velocity[k][k1] * bhat[k]*bhat[k1] * All.cf_a2inv; // physical units
+    cell[i].Eta_ShearViscosity = eta_v;
+    cell[i].Zeta_BulkViscosity = zeta_v;
 #endif
-        }
-        v_magnitude += cell[i].VelPred[k]*cell[i].VelPred[k];
-    }
-    double vel_scale_length = sqrt( v_magnitude / dv_magnitude ) * All.cf_atime;
-    /* also limit to saturation magnitude ~ signal_speed / lambda_MFP^2 */
-    cell[i].Eta_ShearViscosity /= (1 + 4.2 * ion_free_path / vel_scale_length); /* should be in physical units */
-#ifdef MAGNETIC
-    // following Jono Squire's notes, the mirror and firehose instabilities limit pressure anisotropies [which scale as the viscous term inside the gradient: nu_braginskii*(bhat.bhat:grad.v)] to >-2*P_magnetic and <1*P_magnetic
-    double P_effective_visc = cell[i].Eta_ShearViscosity * double_dot_dv;
-    double P_magnetic = 0.5 * (bmag*All.cf_a2inv) * (bmag*All.cf_a2inv);
-    if(P_effective_visc < -2.*P_magnetic) {cell[i].Eta_ShearViscosity = 2.*P_magnetic / fabs(double_dot_dv);}
-    if(P_effective_visc > P_magnetic) {cell[i].Eta_ShearViscosity = P_magnetic / fabs(double_dot_dv);}
-#endif
-#ifdef DIFFUSION_OPTIMIZERS
-    double eta_sat = rho * vf_lim * ion_free_path / (1 + 4.2 * ion_free_path / vel_scale_length); /* a dynamic viscosity (density x speed x length): rho v lambda when collisional, rho v L / 4.2 when saturated */
-    if(eta_sat <= 0) {cell[i].Eta_ShearViscosity=0;}
-    if(cell[i].Eta_ShearViscosity>0) {cell[i].Eta_ShearViscosity = 1. / (1./cell[i].Eta_ShearViscosity + 1./eta_sat);} // again, all physical units //
-#endif
-#endif
-#endif
-    
+#else
+    (void)i; (void)pp; (void)cell;
 #endif
 }
 
@@ -324,6 +290,35 @@ void calculate_and_assign_conduction_and_viscosity_coefficients(int i, struct pa
 #ifdef TURB_DIFFUSION
 void calculate_and_assign_turbulent_diffusion_coefficients(int i, struct particle_data *pp, struct gas_cell_data *cell)
 {
+#ifndef TURB_DIFF_DYNAMIC
+    double td_diff = 0.0;
+#ifdef CONDUCTION
+    double kappa_c = cell[i].Kappa_Conduction;
+    double *kappa_ptr = &kappa_c;
+#else
+    double *kappa_ptr = NULL;
+#endif
+#ifdef VISCOSITY
+    double eta_v = cell[i].Eta_ShearViscosity;
+    double zeta_v = cell[i].Zeta_BulkViscosity;
+    double *eta_ptr = &eta_v;
+    double *zeta_ptr = &zeta_v;
+#else
+    double *eta_ptr = NULL;
+    double *zeta_ptr = NULL;
+#endif
+    const Vec3<double> vel_pred = cell[i].VelPred;
+    compute_turb_diff_coeffs_impl(cell[i].Density, pp[i].Get_Particle_Size(), vel_pred,
+                                  cell[i].Gradients.Velocity, &td_diff, kappa_ptr, eta_ptr, zeta_ptr);
+    cell[i].TD_DiffCoeff = td_diff;
+#ifdef TURB_DIFF_ENERGY
+    cell[i].Kappa_Conduction = kappa_c;
+#endif
+#ifdef TURB_DIFF_VELOCITY
+    cell[i].Eta_ShearViscosity = eta_v;
+    cell[i].Zeta_BulkViscosity = zeta_v;
+#endif
+#else
     /* estimate local turbulent diffusion coefficient from velocity gradients using Smagorinsky mixing model:
      we do this after slope-limiting to prevent the estimated velocity gradients from being unphysically large */
     double h_turb = pp[i].Get_Particle_Size() * All.cf_atime; // physical
@@ -350,7 +345,6 @@ void calculate_and_assign_turbulent_diffusion_coefficients(int i, struct particl
         // slope-limit and convert to physical units //
         double shearfac_max = 0.5 * sqrt(cell[i].VelPred[0]*cell[i].VelPred[0]+cell[i].VelPred[1]*cell[i].VelPred[1]+cell[i].VelPred[2]*cell[i].VelPred[2]) / h_turb;
         shear_factor = DMIN(shear_factor , shearfac_max * All.cf_atime) * All.cf_a2inv; // physical
-#ifdef TURB_DIFF_DYNAMIC
         int u, v; double trace = 0;
         shearfac_max = 0.5 * sqrt(cell[i].Velocity_bar[0] * cell[i].Velocity_bar[0] + cell[i].Velocity_bar[1] * cell[i].Velocity_bar[1]+cell[i].Velocity_bar[2] * cell[i].Velocity_bar[2]) * All.cf_atime / h_turb;
         for (u = 0; u < 3; u++) {
@@ -365,7 +359,6 @@ void calculate_and_assign_turbulent_diffusion_coefficients(int i, struct particl
             for (v = 0; v < 3; v++) {cell[i].MagShear_bar += cell[i].VelShear_bar[u][v] * cell[i].VelShear_bar[u][v];}}
         cell[i].MagShear = sqrt(2.0) * shear_factor / All.cf_a2inv; // Don't want this physical
         cell[i].MagShear_bar = DMIN(sqrt(2.0 * cell[i].MagShear_bar), shearfac_max); turb_prefactor /= 0.25;
-#endif
         // ok, combine to get the diffusion coefficient //
         cell[i].TD_DiffCoeff = turb_prefactor * shear_factor; // physical
     } else {
@@ -384,6 +377,7 @@ void calculate_and_assign_turbulent_diffusion_coefficients(int i, struct particl
     cell[i].Eta_ShearViscosity += All.ShearViscosityCoeff * cell[i].TD_DiffCoeff * cell[i].Density * All.cf_a3inv; // physical
     cell[i].Zeta_BulkViscosity += All.BulkViscosityCoeff * cell[i].TD_DiffCoeff * cell[i].Density * All.cf_a3inv; // physical
 #endif
+#endif /* !TURB_DIFF_DYNAMIC */
 }
 #endif
 
