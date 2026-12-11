@@ -203,6 +203,7 @@ void gpu_leaf_mirror_release(void);            /* the tree is freed: the mirror 
 void nlr_mode_d_packet_workspace_release(void); /* the tree is freed (or the run ends): the packet walk's workspace, whose top-level order it
                                                    held, goes too, with the device storage Mode D calls gave back */
 void nlr_mode_d_packet_tree_rebuilt(void);       /* a tree is being built: the packet walk's top-level order is no longer known */
+void nlr_mode_a_hbm_mirror_release(void);        /* hydro-corridor / shutdown cleanup: release corridor-scoped Mode-A HBM gas mirror */
 
 /* Build GPU-accelerated CSR neighbor list.
    If cached_idx is non-NULL and valid, reuses its tiles+BVH.
@@ -271,10 +272,12 @@ void gpu_ngb_list_free(gpu_neighbor_list_t *gnl);
    try_heap the host copy may go on the plain heap so it can outlive the working pool (collective; see the
    definition).  The search produces the list in device memory; with keep_device non-null that list is
    moved there (whatever keep_device held is freed first), so device consumers can read it without another
-   upload; with keep_device null it is freed. */
+   upload; with keep_device null it is freed.  When copy_host_neighbors is 0 (and keep_device != NULL with
+   try_heap == 0), only out->offsets is populated on the host and out->neighbors is left NULL, skipping the
+   large pageable D2H neighbor copy for device-only corridor consumers. */
 void gpu_build_symmetric_neighbor_list(struct particle_data *P_host, int num_total, int *active_indices, int num_active,
                                        neighbor_list_t *out, double search_radius_factor, int try_heap,
-                                       gpu_neighbor_list_t *keep_device);
+                                       gpu_neighbor_list_t *keep_device, int copy_host_neighbors = 1);
 /* The device-resident twin of gizmo_sym_neighbor_list: the same rows and pairs, built and freed with it. */
 extern gpu_neighbor_list_t gizmo_sym_neighbor_list_device;
 

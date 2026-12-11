@@ -111,7 +111,8 @@ void hydro_accumulate_neighbor(
     int *TimeBinActive_arr, int *NeedToWakeup_flag,
     const WakeupDirtyDeviceView &WakeupDirty_view, int substep_mode, double *substep_vsig,
     const struct hydro_row_precomp &precomp,
-    struct transport_substep_pair_geom *substep_geom = nullptr)
+    struct transport_substep_pair_geom *substep_geom = nullptr,
+    struct particle_data *P_write = nullptr)
 {
     int k;
     if(substep_mode == HYDRO_PAIR_SUBSTEP_WAKEUP_ONLY && (!TimeBinActive_arr || TimeBinActive_arr[P[j].TimeBin])) return;
@@ -415,7 +416,7 @@ void hydro_accumulate_neighbor(
                                          face_vel_i, face_vel_j, face_area_dot_vel,
                                          mdot_estimated, face_velocity_jump, Riemann_vec, Riemann_out, Fluxes, out,
                                          substep_first_no_riemann ? HYDRO_PAIR_SUBSTEP_LATER : substep_mode,
-                                         TimeBinActive_arr, NeedToWakeup_flag, WakeupDirty_view);
+                                         TimeBinActive_arr, NeedToWakeup_flag, WakeupDirty_view, P_write);
     }
     if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST && substep_vsig) {*substep_vsig = kernel.vsig;}
     if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST && substep_geom) {
@@ -693,7 +694,8 @@ void hydro_accumulate_neighbor(
     {
         if(vsig_timestep > WAKEUP * CellP[j].MaxSignalVel) {
             int wakeup_val = wakeup_flag_from_timebin(local.TimeBin);
-            HYDRO_ATOMIC_MAX(&P[j].wakeup, wakeup_val);
+            struct particle_data *P_wakeup = (P_write != nullptr) ? P_write : P;
+            HYDRO_ATOMIC_MAX(&P_wakeup[j].wakeup, wakeup_val);
             if(NeedToWakeup_flag) HYDRO_ATOMIC_STORE(NeedToWakeup_flag, 1);
             wakeup_sidecar_mark_device(WakeupDirty_view, j);
         }

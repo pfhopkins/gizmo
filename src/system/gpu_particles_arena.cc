@@ -938,6 +938,21 @@ extern "C" int gizmo_particle_storage_device_reads_in_place(void)
     return (p_on_device && cellp_on_device) ? 1 : 0;
 }
 
+extern "C" int gizmo_particle_storage_is_host_resident(void)
+{
+    if(gizmo_gpu_default_space_is_host()) {return 0;}
+#if defined(KOKKOS_ENABLE_CUDA) && defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
+    return 1;
+#else
+    /* Require confirmed HOST placement on both active particle arrays so small HIP runs
+     * (whose placement is PARTICLE_STORAGE_PLACEMENT_NONE) or device-preferred runs do
+     * not incur unnecessary host-to-HBM mirror copies. */
+    const int p_on_host = (P != NULL) && (particle_storage_placement_of(P) == PARTICLE_STORAGE_PLACEMENT_HOST);
+    const int cellp_on_host = !CellP || (particle_storage_placement_of(CellP) == PARTICLE_STORAGE_PLACEMENT_HOST);
+    return (p_on_host && cellp_on_host) ? 1 : 0;
+#endif
+}
+
 /* Non-throwing allocation for the GPU transients, one entry point per memory space. Kokkos throws
    when it cannot serve a request, and an exception leaving a dispatcher takes the rank down where it
    stands, before the phase boundary that drains a controlled stop -- so one rank dies and the others
@@ -956,6 +971,7 @@ extern "C" void *gizmo_gpu_alloc_shared(size_t nbytes, const char *label)
     catch(const std::exception &) {
         int trimmed = particle_staging_pool_trim_if_idle();
         trimmed |= hydro_substep_dev_pool_trim_if_idle();
+        trimmed |= nlr_mode_a_hbm_mirror_trim_if_idle();
         trimmed |= device_cache_drain_any();
         if(trimmed)
         {
@@ -1055,6 +1071,7 @@ static void *device_alloc_plain(size_t nbytes, const char *label)
     catch(const std::exception &) {
         int trimmed = particle_staging_pool_trim_if_idle();
         trimmed |= hydro_substep_dev_pool_trim_if_idle();
+        trimmed |= nlr_mode_a_hbm_mirror_trim_if_idle();
         trimmed |= device_cache_drain_any();
         if(trimmed)
         {
@@ -1134,6 +1151,7 @@ extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
         void *p = device_alloc_plain(device_cache_class_bytes(c), "gpu_device_cache");
         if(!p) {
             (void) hydro_substep_dev_pool_trim_if_idle();
+            (void) nlr_mode_a_hbm_mirror_trim_if_idle();
             gizmo_gpu_device_cache_drain();
             p = device_alloc_plain(device_cache_class_bytes(c), "gpu_device_cache");
         }
@@ -1151,6 +1169,7 @@ extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
     void *p = device_alloc_plain(nbytes, label);
     if(!p && nbytes > 0) {
         (void) hydro_substep_dev_pool_trim_if_idle();
+        (void) nlr_mode_a_hbm_mirror_trim_if_idle();
         gizmo_gpu_device_cache_drain();
         p = device_alloc_plain(nbytes, label);
     }

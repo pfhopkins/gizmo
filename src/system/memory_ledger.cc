@@ -144,9 +144,12 @@ int gizmo_device_has_room(size_t bytes, double fraction)
     if(!gizmo_gpu_device_memory(&free_bytes, &total_bytes)) {return 1;}
     free_bytes += gizmo_gpu_device_cache_bytes();   /* kept for reuse, returned on demand */
     if((double) bytes <= fraction * (double) free_bytes) {return 1;}
-    /* Reclaim any idle retained transport-substep HBM pool before declining so preflight
-     * callers (Mode D, cooling, neighbor list, treebuild) never fall back due to idle pools. */
-    if(hydro_substep_dev_pool_trim_if_idle()) {
+    /* Reclaim any idle retained transport-substep or Mode-A HBM mirror pools before
+     * declining so preflight callers (Mode D, cooling, neighbor list, treebuild) never
+     * fall back due to idle pools. */
+    int trimmed = hydro_substep_dev_pool_trim_if_idle();
+    trimmed |= nlr_mode_a_hbm_mirror_trim_if_idle();
+    if(trimmed) {
         free_bytes = 0; total_bytes = 0;
         if(!gizmo_gpu_device_memory(&free_bytes, &total_bytes)) {return 1;}
         free_bytes += gizmo_gpu_device_cache_bytes();
