@@ -895,11 +895,12 @@ int split_particle_i(int i, int n_particles_split, double r_near)
 #endif
 
     // need to assign new particle a unique ID:
-    // new method: preserve the original "ID" field, but assign a unique -child- ID: this is unique up to ~32 *GENERATIONS* of repeated splitting!
-    P[j].ID_child_number = P[i].ID_child_number + (MyIDType)(1 << ((int)P[i].ID_generation)); // particle 'i' retains its child number; this ensures uniqueness
-    P[i].ID_generation = P[i].ID_generation + 1;
-    if(P[i].ID_generation > 30) {P[i].ID_generation=0;} // roll over at 32 generations (unlikely to ever reach this)
-    P[j].ID_generation = P[i].ID_generation; // ok, all set!
+    // new method: preserve the original "ID" field, but assign a unique -child- ID: see gizmo_assign_child_identity
+    { // particle 'i' retains its child number; the new one gets a number unique within this ID (gizmo_assign_child_identity)
+        const int id_state = gizmo_assign_child_identity(P[i], P[j]);
+        if(id_state == 1) {PRINT_WARNING("ID %llu: child numbers used up, the new cell got one from the top-bit range", (unsigned long long) P[i].ID);}
+        if(id_state == 2) {endrun(8889);} // 2^24 children of one particle
+    }
 
     /* assign masses to both particles (so they sum correctly), but first record some numbers in case we need them below */
     double mass_before_split = 0, density_before_split = 0, volume_before_split = 0; mass_before_split = P[i].Mass; // save for use below

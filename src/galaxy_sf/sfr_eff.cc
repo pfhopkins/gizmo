@@ -516,10 +516,11 @@ void star_formation_parent_routine(void)
                         if(NextInTimeBin[i] >= 0) {PrevInTimeBin[NextInTimeBin[i]] = i_star;}
                         NextInTimeBin[i] = i_star;
                         if(LastInTimeBin[P[i].TimeBin] == i) {LastInTimeBin[P[i].TimeBin] = i_star;}
-                        P[i_star].ID_child_number = P[i].ID_child_number + (MyIDType)(1 << ((int)P[i].ID_generation)); // particle 'i' retains its child number; this ensures uniqueness
-                        P[i].ID_generation = P[i].ID_generation + 1;
-                        if(P[i].ID_generation > 30) {P[i].ID_generation=0;} // roll over at 32 generations (unlikely to ever reach this)
-                        P[i_star].ID_generation = P[i].ID_generation; // ok, all set!
+                        { // particle 'i' retains its child number; the new one gets a number unique within this ID (gizmo_assign_child_identity)
+                            const int id_state = gizmo_assign_child_identity(P[i], P[i_star]);
+                            if(id_state == 1) {PRINT_WARNING("ID %llu: child numbers used up, the new star got one from the top-bit range", (unsigned long long) P[i].ID);}
+                            if(id_state == 2) {endrun(8889);} // 2^24 children of one particle
+                        }
                         P[i_star].Mass = mass_of_star; /* i_star = NumPart+stars_spawned (>= MaxPartGas); no CellP[i_star] write — CellP[] is sized All.MaxPartGas */
                         P[i].Mass -= P[i_star].Mass; CellP[i].Mass = P[i].Mass; /* i is still gas here */
                         if(P[i].Mass<0) {P[i].Mass=0;} CellP[i].Mass = P[i].Mass;
