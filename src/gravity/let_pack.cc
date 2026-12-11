@@ -5192,6 +5192,9 @@ static int let_patch_emit_particle_wire(int p_idx, const struct DriftKickTableVi
 #else
         src.mass = motion.mass_;
 #endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+        src.dustmass = treecol_pixels_dust_mass(p_idx, motion.mass_, P, CellP);
+#endif
     }
     struct LETNodeWire w;
     let_emit_particle_leaf_from_src(p_idx, &src, LET_WIRE_EXIT, &w);
