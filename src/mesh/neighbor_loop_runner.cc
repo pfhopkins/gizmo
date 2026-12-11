@@ -2961,7 +2961,14 @@ nlr_external_csr_mismatch(const nlr_external_csr *ec, const int *rows, int n,
     if(!ec->query_radii)                              {*code = 7302; return "null query_radii";}
     if(!ec->offsets)                                  {*code = 7303; return "null offsets";}
     if(ec->total_pairs < 0)                           {*code = 7304; return "negative total_pairs";}
-    if(ec->total_pairs > 0 && !ec->neighbors)         {*code = 7305; return "null neighbors with total_pairs>0";}
+    const bool has_valid_dev =
+        (ec->device != nullptr &&
+         ec->device->num_active == ec->num_active &&
+         ec->device->total_pairs == ec->total_pairs &&
+         ec->device->offsets != nullptr &&
+         ec->device->d_active != nullptr &&
+         (ec->device->total_pairs == 0 || ec->device->neighbors != nullptr));
+    if(ec->total_pairs > 0 && !ec->neighbors && !has_valid_dev) {*code = 7305; return "null neighbors with total_pairs>0";}
     if(n > 0 && ec->offsets[0] != 0)                  {*code = 7306; return "offsets[0]!=0";}
     if(n > 0 && ec->offsets[n] != ec->total_pairs)    {*code = 7307; return "offsets[N]!=total_pairs";}
     int first_bad_row = n;
@@ -3020,11 +3027,19 @@ nlr_stage_external_csr_into_gnl(const nlr_external_csr *ext,
     memcpy(gnl->d_active, ext->active_indices,   act_bytes);
 
     if(pairs > 0) {
-        Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
-            h_n(ext->neighbors, (size_t)pairs);
         Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
             d_n(gnl->neighbors, (size_t)pairs);
-        Kokkos::deep_copy(d_n, h_n);
+        if(ext->neighbors != nullptr) {
+            Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
+                h_n(ext->neighbors, (size_t)pairs);
+            Kokkos::deep_copy(d_n, h_n);
+        } else if(ext->device != nullptr && ext->device->neighbors != nullptr && ext->device->total_pairs >= pairs) {
+            Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
+                src_d(ext->device->neighbors, (size_t)pairs);
+            Kokkos::deep_copy(d_n, src_d);
+        } else {
+            return false;
+        }
     }
     return true;
 }

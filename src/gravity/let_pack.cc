@@ -372,19 +372,19 @@ static double let_node_len_over_tree_lifetime(int no, double len)
 }
 
 
-/* Temporary EMIT-time encoding for a "last child of a level" sibling whose continuation index
- * is not yet known (it ships later in walk order).  The last child stores
- * LET_EDGE_SENTINEL_ENCODE(sender_continuation); once the topleaf subtree is fully emitted,
- * let_relabel_subtree() resolves every encoded value to a WIRE index (via the per-subtree
- * sender->wire map, which includes synthesized particle leaves) or LET_WIRE_EXIT.  These encoded
- * values never reach the receiver -- the installed wire graph carries only wire indices and
- * LET_WIRE_EXIT.  Encoding is valid for non-negative sender indices only (negative GADGET
- * terminators map straight to LET_WIRE_EXIT at the encode sites).
+/* Temporary EMIT-time encoding for the last child of an internal node whose parent's sibling
+ * wire index is not yet known until recursion returns.  The last child stores
+ * LET_EDGE_SENTINEL_ENCODE(parent_wire_idx); once the topleaf subtree is fully emitted,
+ * let_relabel_subtree() resolves every encoded value in a single O(N) forward pass (since
+ * parent_wire_idx < child_wire_idx strictly holds) to a final WIRE index or LET_WIRE_EXIT.
+ * Top-level children under a topleaf map straight to LET_WIRE_EXIT.  These encoded values
+ * never reach the receiver -- the installed wire graph carries only wire indices and
+ * LET_WIRE_EXIT.  Encoding is valid for non-negative wire indices only.
  */
 #define LET_EDGE_SENTINEL_BASE         (-1000000)
 #define LET_EDGE_SENTINEL_ENCODE(orig) (LET_EDGE_SENTINEL_BASE - (orig))
-/* `<=` (not `<`): ENCODE(0) == BASE must be detected as encoded.  The encode sites only ever
- * pass a NON-NEGATIVE orig (negative GADGET terminators are mapped straight to LET_WIRE_EXIT),
+/* `<=` (not `<`): ENCODE(0) == BASE must be detected as encoded.  The encode site only ever
+ * passes a NON-NEGATIVE parent wire index (top-level exits map straight to LET_WIRE_EXIT),
  * so every real encoded value is <= BASE; LET_WIRE_EXIT (-2) is far above BASE, no collision. */
 #define LET_EDGE_SENTINEL_IS_ENCODED(v)  ((v) <= LET_EDGE_SENTINEL_BASE)
 #define LET_EDGE_SENTINEL_DECODE(v)      (LET_EDGE_SENTINEL_BASE - (v))
@@ -981,8 +981,6 @@ struct LETPackContext {
     int                 scratch_cap;
     /* the kind byte of each record of the destination being encoded */
     unsigned char *wire_kinds;   size_t wire_kinds_cap;
-    /* reusable per-worker sender->wire relabel scratch (grown to largest subtree, released after packs) */
-    struct let_kw *relabel_map;  int relabel_map_cap;
     /* storage this pack released when it finished (reported to the memory ledger after its growth) */
     long long wire_released_bytes;
     /* single-particle leaves this pack sent plain-compact, RT-compact, compact, and in full */
@@ -1457,13 +1455,10 @@ static void let_emit_particle_leaf_from_src(int p_idx, const moment_particle_src
 
     memset(w, 0, sizeof(struct LETNodeWire));
 
-    w->remote_id = -1 - p_idx;  /* Negative encoding: this wire stands for a PARTICLE, so RELABEL
-                                  * keys it by that particle's index (-1 - rid) and a sibling
-                                  * continuation naming the particle resolves to this wire.  Real
-                                  * internal nodes carry their own index instead.  What the wire IS
+    w->remote_id = -1 - p_idx;  /* Negative encoding records the source particle index for diagnostics;
+                                  * real internal nodes carry their own node index.  What the wire IS
                                   * -- leaf, aggregate, truncated -- is carried by leaf_tag alone;
-                                  * the receiver does not reconstruct sender indices and never
-                                  * branches on this sign. */
+                                  * neither pack-side relabeling nor receiver install branches on this sign. */
 
     /* Point a moment_node_ref at the wire's payload storage and run the shared
      * add_particle + finalize (zero == the memset above for a fresh leaf). */
@@ -2100,12 +2095,10 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
         (*buf)[my_idx].node.u.d.nextnode = first_child_wire_idx;
         if(last_child_wire_idx >= 0)
         {
-            /* Last child's sibling is the level's continuation, resolved to a wire index by
-             * RELABEL.  A negative sender terminator (GADGET "end of walk") is a true subtree
-             * exit -> LET_WIRE_EXIT directly (the encoding is only valid for non-negative
-             * indices: ENCODE(-1) would alias above BASE and escape IS_ENCODED). */
-            (*buf)[last_child_wire_idx].node.u.d.sibling =
-                (sib_terminator < 0) ? LET_WIRE_EXIT : LET_EDGE_SENTINEL_ENCODE(sib_terminator);
+            /* Last child's sibling is this node's own continuation, resolved in one O(N) forward
+             * pass by let_relabel_subtree() once our parent sets (*buf)[my_idx].node.u.d.sibling.
+             * Because my_idx >= 0 was emitted before every descendant, parent_w < w strictly holds. */
+            (*buf)[last_child_wire_idx].node.u.d.sibling = LET_EDGE_SENTINEL_ENCODE(my_idx);
         }
     }
     else
@@ -2122,118 +2115,35 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
  * Wire-space terminator resolution (pack side).
  *
  * EMIT links consecutive shipped children by their wire index directly; the
- * only deferred links are the "last child of a level" sibling terminators,
- * emitted as LET_EDGE_SENTINEL_ENCODE(sender_continuation) because the
- * continuation's wire index is not known yet.  Once a topleaf subtree is fully
- * emitted, RELABEL resolves every encoded terminator to a WIRE index (via a
- * per-subtree sender->wire map that INCLUDES synthesized particle leaves, keyed
- * by particle index) or the single LET_WIRE_EXIT sentinel.  The receiver then
- * never reconstructs sender topology: install rebases wire -> slot_base+wire and
- * maps LET_WIRE_EXIT -> the local topleaf's continuation.
+ * only deferred links are the "last child of an internal node" sibling
+ * terminators, emitted as LET_EDGE_SENTINEL_ENCODE(parent_wire_idx) because the
+ * parent's own sibling is assigned after its recursion returns.  Top-level
+ * children under a topleaf end directly at LET_WIRE_EXIT.  Since every parent
+ * is emitted strictly before its descendants (lo_w <= parent_w < w), a single
+ * O(N) forward pass resolves every encoded sibling directly to its final wire
+ * index or LET_WIRE_EXIT without sorting or searching a sender->wire map.
  * ---------------------------------------------------------------------- */
-struct let_kw { int key; int wire; };
-
-static constexpr int LET_RELABEL_MAX_CAP = (int) (
-    ((size_t) INT_MAX < (SIZE_MAX / sizeof(struct let_kw)))
-        ? (size_t) INT_MAX
-        : (SIZE_MAX / sizeof(struct let_kw))
-);
-
-static struct let_kw *ensure_relabel_map(struct LETPackContext *pk, int needed)
+static void let_relabel_subtree(struct LETNodeWire *buf, int lo_w, int hi_w)
 {
-    if(needed <= 0) {return pk->relabel_map;}
-    if(needed <= pk->relabel_map_cap) {return pk->relabel_map;}
-    if(needed > LET_RELABEL_MAX_CAP) {pk->pack_oom = 1; return NULL;}
-    size_t new_cap = (pk->relabel_map_cap <= 0) ? 1024u : (size_t) pk->relabel_map_cap;
-    while(new_cap < (size_t) needed)
-    {
-        if(new_cap > (size_t) LET_RELABEL_MAX_CAP / 2u) {new_cap = (size_t) needed; break;}
-        new_cap *= 2u;
-    }
-    if(new_cap > (size_t) LET_RELABEL_MAX_CAP) {new_cap = (size_t) LET_RELABEL_MAX_CAP;}
-    struct let_kw *nb = (struct let_kw *) realloc(pk->relabel_map, new_cap * sizeof(struct let_kw));
-    if(!nb)
-    {
-        if(let_realloc_fail_should_print(pk))
-            printf("LET pack: relabel map realloc failed (cap=%zu, total=%g MB)\n",
-                   new_cap, (double) new_cap * sizeof(struct let_kw) / (1024.0 * 1024.0));
-        pk->wire_failed_bytes += (long long)(new_cap - (size_t) pk->relabel_map_cap) * (long long) sizeof(struct let_kw);
-        pk->pack_oom = 1;
-        return NULL;
-    }
-    pk->wire_grow_bytes += (long long)(new_cap - (size_t) pk->relabel_map_cap) * (long long) sizeof(struct let_kw);
-    pk->relabel_map = nb;
-    pk->relabel_map_cap = (int) new_cap;
-    return nb;
-}
-
-/* Resolve a sender continuation index `x` to a subtree-local wire index or
- * LET_WIRE_EXIT, mirroring the pack walk's skip of unshipped pseudo/foreign
- * nodes.  A missing in-subtree internal/particle continuation is a hard error
- * (loud + graceful stop): silently skipping it is exactly the class of graph
- * truncation this rewrite removes.  map is sorted by key over [lo_w,hi_w). */
-static int let_resolve_continuation(int x, int topleaf_term,
-                                    const struct let_kw *map, int map_n, int lo_w, int hi_w)
-{
-    int bound = (hi_w - lo_w) + NTopleaves + 16, guard = 0;
-    while(++guard < bound)
-    {
-        if(x < 0 || x == topleaf_term) return LET_WIRE_EXIT;          /* the true subtree exit */
-        const struct let_kw *it = std::lower_bound(map, map + map_n, x,
-            [](const struct let_kw &e, int key) { return e.key < key; });
-        if(it != map + map_n && it->key == x) return it->wire;        /* shipped -> wire (incl synth leaf) */
-        /* x is a non-shipped continuation; classify by EXPLICIT range (this is topology-repair
-         * code -- an unclassifiable positive index must abort, never index Nodes[] blindly). */
-        if(x >= 0 && x < All.TreeParticleSlots)
-        {
-            printf("LET pack FATAL: particle %d referenced as a sibling continuation but not shipped "
-                   "and not the subtree terminator (rank %d).\n", x, ThisTask); fflush(stdout); endrun(90000072);
-            return LET_WIRE_EXIT;
-        }
-        else if(x >= All.TreeNodeIndexBase && x < All.TreeNodeIndexBase + MaxNodes)
-        {
-            printf("LET pack FATAL: in-subtree internal node %d not shipped but referenced as a "
-                   "sibling continuation (rank %d).\n", x, ThisTask); fflush(stdout); endrun(90000071);
-            return LET_WIRE_EXIT;
-        }
-        else if(x >= All.TreeNodeIndexBase + MaxNodes && x < All.TreeNodeIndexBase + MaxNodes + MaxForeignNodes)
-            x = Nodes[x].u.d.sibling;                                 /* foreign: skip as the walk does */
-        else if(x >= All.TreeNodeIndexBase + MaxNodes + MaxForeignNodes)
-            x = Nextnode[All.TreeParticleSlots + (x - All.TreeNodeIndexBase - MaxNodes - MaxForeignNodes)];             /* pseudo: skip as the walk does */
-        else
-        {
-            printf("LET pack FATAL: unclassifiable continuation index %d (rank %d).\n",
-                   x, ThisTask); fflush(stdout); endrun(90000076);
-            return LET_WIRE_EXIT;
-        }
-    }
-    printf("LET pack FATAL: resolve_continuation guard exceeded (rank %d).\n", ThisTask);
-    fflush(stdout); endrun(90000073);
-    return LET_WIRE_EXIT;
-}
-
-/* RELABEL a just-emitted topleaf subtree [lo_w,hi_w): build the sender->wire map
- * and resolve every encoded sibling terminator to a wire index / LET_WIRE_EXIT.
- * map_scratch is caller-owned, sized >= (hi_w-lo_w). */
-static void let_relabel_subtree(struct LETNodeWire *buf, int lo_w, int hi_w,
-                                int topleaf_term, struct let_kw *map_scratch)
-{
-    int n = hi_w - lo_w;
-    for(int i = 0; i < n; i++)
-    {
-        int rid = buf[lo_w + i].remote_id;
-        map_scratch[i].key  = (rid < 0) ? (-1 - rid) : rid;   /* synth leaf -> particle index; node -> node index */
-        map_scratch[i].wire = lo_w + i;
-    }
-    std::sort(map_scratch, map_scratch + n, [](const struct let_kw &a, const struct let_kw &b) {
-        return a.key < b.key;
-    });
     for(int w = lo_w; w < hi_w; w++)
     {
-        int sib = buf[w].node.u.d.sibling;
+        const int sib = buf[w].node.u.d.sibling;
         if(LET_EDGE_SENTINEL_IS_ENCODED(sib))
-            buf[w].node.u.d.sibling =
-                let_resolve_continuation(LET_EDGE_SENTINEL_DECODE(sib), topleaf_term, map_scratch, n, lo_w, hi_w);
+        {
+            const int parent_w = LET_EDGE_SENTINEL_DECODE(sib);
+            if(parent_w < lo_w || parent_w >= w)
+            {
+                printf("LET pack FATAL: invalid relabel parent wire index %d for w=%d in [%d,%d) (rank %d).\n",
+                       parent_w, w, lo_w, hi_w, ThisTask);
+                fflush(stdout);
+                endrun(90000073);
+                buf[w].node.u.d.sibling = LET_WIRE_EXIT;
+            }
+            else
+            {
+                buf[w].node.u.d.sibling = buf[parent_w].node.u.d.sibling;
+            }
+        }
         /* nextnode is never encoded: it is either a plain first-child wire index or LET_WIRE_EXIT. */
     }
 }
@@ -2590,22 +2500,16 @@ static int let_pack_topleaves(struct LETPackContext *pk, const int *own_topleave
             }
             child = next_child;
         }
-        /* Last top-level child: continuation = sib_term (= topleaf.sibling), resolved to a wire
-         * index / LET_WIRE_EXIT by RELABEL.  Negative terminator -> LET_WIRE_EXIT directly. */
+        /* Last top-level child exits the topleaf subtree directly. */
         if(last_child_wire_idx >= 0)
-            (*out_buf)[last_child_wire_idx].node.u.d.sibling =
-                (sib_term < 0) ? LET_WIRE_EXIT : LET_EDGE_SENTINEL_ENCODE(sib_term);
+            (*out_buf)[last_child_wire_idx].node.u.d.sibling = LET_WIRE_EXIT;
 
         /* Emit subtree header if this topleaf shipped any nodes */
         int subtree_count = count - wire_offset_before;
         if(subtree_count > 0)
         {
-            /* RELABEL: the subtree is fully emitted, so resolve every encoded sibling
-             * terminator to a wire index (incl. synth-leaf particles) or LET_WIRE_EXIT.
-             * After this, the wire graph is self-contained: install only rebases indices. */
-            struct let_kw *map_scratch = ensure_relabel_map(pk, subtree_count);
-            if(!map_scratch) {goto pack_oom_bail;}
-            let_relabel_subtree(*out_buf, wire_offset_before, count, sib_term, map_scratch);
+            /* RELABEL: resolve every encoded last-child sibling terminator in one O(N) forward pass. */
+            let_relabel_subtree(*out_buf, wire_offset_before, count);
 
             grow_hdr_buf(pk, out_hdr_buf, hdr_count + 1, out_hdr_capacity);
             if(pk->pack_oom) goto pack_oom_bail;   /* realloc failed: ship nothing for R */
@@ -4090,16 +3994,14 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         for(int r = 0; r < NTask; r++) {g_last_send_count[(size_t) r] = send_count[r];}
     }
     }
-    /* The full records, relabel scratch, and encoder's buffers are needed only while packing. */
+    /* The full records and encoder's buffers are needed only while packing. */
     for(int t = 0; t < g_pack_ctx_n; t++)
     {
         struct LETPackContext *pk = &g_pack_ctx[t];
         pk->wire_released_bytes += (long long) pk->scratch_cap * (long long) sizeof(struct LETNodeWire)
-                                 + (long long) pk->wire_kinds_cap
-                                 + (long long) pk->relabel_map_cap * (long long) sizeof(struct let_kw);
+                                 + (long long) pk->wire_kinds_cap;
         free(pk->scratch);      pk->scratch = NULL;      pk->scratch_cap = 0;
         free(pk->wire_kinds);   pk->wire_kinds = NULL;   pk->wire_kinds_cap = 0;
-        free(pk->relabel_map);  pk->relabel_map = NULL;  pk->relabel_map_cap = 0;
     }
 
     /* Combine what the packs reported.  The count is a total; the reported malformed node is the

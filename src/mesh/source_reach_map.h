@@ -33,9 +33,11 @@
 void source_reach_map_build(int usable);
 /* At the start of a tree build: until rebuilt, symmetric exports use the node bound. */
 void source_reach_map_invalidate(void);
-/* At the start of a symmetric discovery: build the map now if the gate wants it, it is not built, and no time has passed
- * since the last tree build.  Collective; the condition is rank-uniform. */
-void source_reach_map_build_if_due(void);
+/* At the start of a symmetric discovery: build the map now if the gate or predictive query-volume
+ * model expects it to repay its build cost, it is not built, and no time has passed since the last
+ * tree build.  qmax_now is the rank-uniform maximum per-rank query count for the upcoming discovery
+ * (or < 0 on a cold-probe retry).  Collective; the condition is rank-uniform. */
+void source_reach_map_build_if_due(long long qmax_now = -1);
 /* The gate's measurements ride the final receiver vote of a corridor discovery (MPI_MIN over SOURCE_REACH_GATE_NVOTE long longs, times in microseconds):
  * fill before it with this discovery's own time, apply after it.  Rank-uniform decisions. */
 enum {SOURCE_REACH_GATE_NVOTE = 6, SOURCE_REACH_GATE_STOPPED = 4};

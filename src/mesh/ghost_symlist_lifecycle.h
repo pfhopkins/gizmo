@@ -247,7 +247,8 @@ static inline void gizmo_hydro_density_import_ghosts_fresh_no_drift(double safet
    So on Mode B the ghost exchange + CSR build are pure dead work — skipped
    here; only the active-index list is built. */
 static inline void gizmo_gradients_prep_symlist(double safety, double search_fac, bool is_mode_b, int keep_for_substeps,
-                                                gpu_neighbor_list_t *keep_device)   /* the list's device copy, for device consumers; or NULL */
+                                                gpu_neighbor_list_t *keep_device,   /* the list's device copy, for device consumers; or NULL */
+                                                int copy_host_neighbors = 1)
 {
     /* active-index allocation (persists across gradients + hydro; used by the
        request-driven Mode B walkers as their active list) */
@@ -307,7 +308,7 @@ static inline void gizmo_gradients_prep_symlist(double safety, double search_fac
     /* build the symmetric CSR list (max(h_i,h_j) search radius) */
     double t_sym = my_second();
     gpu_build_symmetric_neighbor_list(P, NumPart, gizmo_sym_active_indices, gizmo_sym_num_active, &gizmo_sym_neighbor_list, search_fac,
-                                      keep_for_substeps, keep_device);
+                                      keep_for_substeps, keep_device, copy_host_neighbors);
     if(ThisTask == 0) {PRINT_STATUS("Symmetric neighbor list: %d active, %lld pairs (%.4f s)",
                                     gizmo_sym_num_active, (long long)gizmo_sym_neighbor_list.total_pairs, timediff(t_sym, my_second()));}
 }
@@ -320,7 +321,8 @@ static inline void gizmo_gradients_prep_symlist(double safety, double search_fac
    when no rank had active gas in prep — no work in either direction. The
    size-1 backstop symlist from prep stays valid for the (no-op) kernels. */
 static inline void gizmo_gradients_refresh_symlist(double safety, double search_fac, bool is_mode_b, int keep_for_substeps,
-                                                   gpu_neighbor_list_t *keep_device)   /* as for gizmo_gradients_prep_symlist */
+                                                   gpu_neighbor_list_t *keep_device,   /* as for gizmo_gradients_prep_symlist */
+                                                   int copy_host_neighbors = 1)
 {
     if(!gizmo_sym_any_active_global) return;
     if(is_mode_b) {
@@ -335,7 +337,7 @@ static inline void gizmo_gradients_refresh_symlist(double safety, double search_
         gizmo_hydro_corridor_import_gas_ghosts(safety); /* active gas, or all gas on an MG step */
         cpu_charge_child(CPU_GHOSTIMPORT_SYMM, timediff(t_gi_symm, my_second()));
         gpu_build_symmetric_neighbor_list(P, NumPart, gizmo_sym_active_indices, gizmo_sym_num_active, &gizmo_sym_neighbor_list, search_fac,
-                                          keep_for_substeps, keep_device);
+                                          keep_for_substeps, keep_device, copy_host_neighbors);
         if(ThisTask == 0) {PRINT_STATUS("Ghost refresh + CSR rebuild after gradients: %lld pairs (%.4f s)",
                                         (long long)gizmo_sym_neighbor_list.total_pairs, timediff(t_refresh, my_second()));}
     }

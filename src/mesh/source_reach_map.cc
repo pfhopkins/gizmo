@@ -55,18 +55,24 @@ struct TopTreeWalkNode {
 int g_valid = 0;
 /* Demand gate.  Every decision is rank-uniform (taken from vote results); only the local timings differ per rank. */
 int g_wanted = 0;                 /* the map is to be built */
-integertime g_tree_ti = -1;       /* time of the last tree build or moment refresh; -1 once a due build was tried */
+integertime g_tree_ti = -1;       /* time of the last tree build or moment refresh; -1 if unavailable */
 int g_tree_usable = 0;            /* that build's usable flag */
+int g_tree_tried = 0;             /* 1 once a map build was attempted for the current tree or moment refresh */
 double g_t_tree0 = -1, g_t_lastbuild_end = -1;   /* local wall clock: start of the current tree build, start of the last map build call */
 double g_tb_local = 0, g_b_local = -1;           /* local: last tree build time; map build time summed over the last mapped tree (-1: never built) */
+double g_tb_all = -1.0;           /* slowest rank's last tree build time (-1: not yet observed in a vote) */
 double g_E_tree = 0;              /* corridor imbalance (slowest - fastest rank) summed over the current tree so far */
 double g_Q_tree = 0;              /* largest per-rank query count summed over those discoveries */
+double g_Q_first_tree = 0;        /* largest per-rank query count of the current tree's first counted discovery */
+double g_Q_tree_mult = 1.0;       /* observed ratio of full-tree query volume to first-discovery volume (clamped [1, 16]) */
 int g_map_this_tree = 0;          /* the current tree has a map */
 double g_E_off_last = 0;          /* that sum over the last tree, or tree part, without a map */
 double g_Q_off_last = 0;          /* its summed query volume */
-double g_E_failed = -1.0;          /* the unmapped imbalance at which a map build last failed (-1: never failed) */
-double g_R_mapped_last = 0.0;      /* residual imbalance rate per query (s/query) observed on the last dropped mapped tree */
-int g_dropped_once = 0;            /* nonzero once a map was dropped as unprofitable or failed to build */
+double g_rate_off_reliable = 0.0; /* unmapped imbalance rate per query (s/query) learned from substantial unmapped work */
+double g_E_failed = -1.0;         /* the unmapped imbalance watermark at which a map build last failed (-1: never failed) */
+double g_E_last_attempt = 0.0;    /* unmapped imbalance (observed or predicted) that triggered the last build attempt */
+double g_R_mapped_last = 0.0;     /* residual imbalance rate per query (s/query) observed on the last dropped mapped tree */
+int g_dropped_once = 0;           /* nonzero once a map was dropped as unprofitable or failed to build */
 double g_B_all = -1;              /* the map's build cost, slowest rank (-1: never built) */
 double g_e_fresh = -1;            /* corridor imbalance of the first discovery on the current map (-1: none yet) */
 double g_q_fresh = 0;             /* that discovery's largest per-rank query count */
@@ -638,6 +644,33 @@ void release_all(void)
     g_map = nullptr;
 }
 
+/* Before the map has ever been built, estimate its build cost as a fraction of the full
+ * treebuild + LET exchange time (g_tb_local / g_tb_all). Using 1.0 * tb dramatically overestimates
+ * map build cost (e.g. ~1.16 s vs actual ~0.07 s on nuclear zooms), stalling activation for dozens
+ * of steps; once built once, g_b_local / g_B_all hold the exact measured cost and g_R_mapped_last
+ * gates reactivation on estimated savings exceeding g_B_all. */
+static constexpr double SOURCE_REACH_COLD_COST_TB_FRAC = 0.25;
+/* Minimum query volume for an unmapped tree/call to calibrate g_rate_off_reliable without
+ * fixed-jitter pollution on tiny-query steps. */
+static constexpr double SOURCE_REACH_RATE_MIN_Q_FLOOR = 10000.0;
+static constexpr double SOURCE_REACH_RATE_MIN_Q = 100000.0;
+
+inline void update_rate_off_reliable(double e_unmapped, double q_unmapped, int censored)
+{
+    if(!(q_unmapped >= SOURCE_REACH_RATE_MIN_Q_FLOOR) || !(e_unmapped > 0.0)) {return;}
+    const double cost_ref = (g_B_all >= 0.0) ? g_B_all
+                          : ((g_tb_all >= 0.0) ? (SOURCE_REACH_COLD_COST_TB_FRAC * g_tb_all) : 0.0);
+    if(!censored) {
+        if((cost_ref > 0.0 && e_unmapped > 0.5 * cost_ref) || q_unmapped >= SOURCE_REACH_RATE_MIN_Q) {
+            g_rate_off_reliable = e_unmapped / q_unmapped;
+        }
+    } else if(g_rate_off_reliable <= 0.0 && q_unmapped >= SOURCE_REACH_RATE_MIN_Q) {
+        /* Conservative lower bound from a stopped cold walk on a large call so subsequent
+         * large trees can predictively build without waiting for another unmapped stall. */
+        g_rate_off_reliable = e_unmapped / q_unmapped;
+    }
+}
+
 /* A build that did not complete, from the vote all ranks agree on: 1 = not possible on this tree (a partial tree, members
  * behind the current time), retried at the next tree; 0 = it failed doing the work (allocation, a reach that cannot be
  * bounded, an exchange too large, or a configuration where it can never work): its time is charged as the map's cost and
@@ -645,10 +678,12 @@ void release_all(void)
 void build_failed(int vote, double t_call)
 {
     g_tree_ti = -1;   /* not repeated before the next tree */
+    g_tree_tried = 1;
     if(vote == 0 && g_wanted) {
         const double t_failed = MPI_Wtime() - t_call;
         g_b_local = g_map_this_tree ? g_b_local + t_failed : t_failed;   /* every attempt of this tree, as for a successful build */
-        g_wanted = 0; g_dropped_once = 1; g_E_failed = g_E_off_last;
+        g_wanted = 0; g_dropped_once = 1;
+        g_E_failed = DMAX(g_E_failed, DMAX(g_E_off_last, g_E_last_attempt));
         if(ThisTask == 0) {printf("source-reach map: off (its build failed)\n"); fflush(stdout);}
     }
     release_all();
@@ -657,51 +692,13 @@ void build_failed(int vote, double t_call)
 /* A time in microseconds for the gate's 64-bit vote. */
 inline long long vote_us(double t) {return (t > 0) ? (long long) (t * 1.0e6) : 0;}
 
-} /* namespace */
-
-/* a tree build starts here, or the tree is freed: only a completed build or moment refresh re-arms the build at a discovery */
-void source_reach_map_invalidate(void) {g_valid = 0; g_tree_ti = -1; g_t_tree0 = MPI_Wtime();}
-
-
-void source_reach_map_build(int usable)
+/* Collective actual build of the source-reach map for the current tree (called lazily from
+ * source_reach_map_build_if_due once a symmetric discovery justifies the build cost). */
+void source_reach_map_build_now(int usable)
 {
     g_valid = 0;
     g_now_ti = -1;
     const double t_call = MPI_Wtime();
-    if(g_t_tree0 > g_t_lastbuild_end) {   /* a new tree (not a moment refresh): close the last tree's account */
-        g_tb_local = t_call - g_t_tree0;
-        if(g_map_this_tree) {
-            /* saved = the imbalance the same query volume had without the map, at the unmapped rate per query,
-             * minus what it had with it. Normalizing by query volume (not raw discovery count) prevents a single
-             * large-step outlier from hallucinating savings across many small-query discoveries on later trees.
-             * When turning the map off, retain its observed residual mapped rate (g_R_mapped_last = g_E_tree / g_Q_tree)
-             * ONLY if expected_off > g_B_all: a tiny-query mapped tail with expected_off <= g_B_all could not have
-             * repaid the build even with zero residual imbalance, and its tiny g_Q_tree turns fixed jitter into an
-             * inflated s/query rate that would lock the map off on subsequent large-query trees (e.g. FIF). When
-             * expected_off > g_B_all and saved still <= g_B_all, the map genuinely failed to reduce imbalance at
-             * scale, so recording g_R_mapped_last stops ON/OFF oscillation while still allowing reactivation if a
-             * larger or more imbalanced tree produces (g_E_tree - g_R_mapped_last * g_Q_tree) > cost. */
-            const double rate_off = (g_Q_off_last > 0.0) ? (g_E_off_last / g_Q_off_last) : 0.0;
-            const double expected_off = (g_Q_tree > 0.0) ? (rate_off * g_Q_tree) : 0.0;
-            const double saved = expected_off - g_E_tree;
-            /* the map did not save more than it cost: drop it.  A no-map rate that is only a lower bound (a stopped cold call)
-               skips this decision once -- the first mapped tree, which carries the build at the first timestep assignment -- and
-               is then used as it stands; a wrong drop is corrected by the next unmapped tree, which measures the true rate */
-            const int skip_once = g_off_censored; g_off_censored = 0;
-            if(!(saved > g_B_all) && !skip_once) {
-                g_wanted = 0; g_dropped_once = 1;
-                if(expected_off > g_B_all && g_Q_tree > 0.0) {
-                    g_R_mapped_last = g_E_tree / g_Q_tree;
-                }
-                if(ThisTask == 0) {printf("source-reach map: off (saved %g s, cost %g s per tree)\n", saved, g_B_all); fflush(stdout);}
-            }
-        } else {g_E_off_last = g_E_tree; g_Q_off_last = g_Q_tree; g_off_censored = g_cur_censored;}
-        g_cur_censored = 0;
-        g_E_tree = 0; g_Q_tree = 0; g_map_this_tree = 0;
-    }
-    g_t_lastbuild_end = t_call;   /* this tree's account is open: a later call before the next tree build is a moment refresh */
-    g_tree_ti = All.Ti_Current; g_tree_usable = usable;
-    if(!g_wanted) {release_all(); return;}   /* nothing built (rank-uniform) */
     /* each vote: 2 = go on, 1 = not possible on this tree, 0 = failed (build_failed); MPI_MIN takes the worst */
     int ok = (usable && NTopleaves > 0 && All.TreeNodeIndexBase > 0 && Nodes != NULL && Nextnode != NULL) ? 2 : 1;
     if(NTask <= 1) {ok = 0;}   /* no other rank to route to */
@@ -858,25 +855,111 @@ void source_reach_map_build(int usable)
     g_map_this_tree = 1;
 }
 
-void source_reach_map_build_if_due(void)
+} /* namespace */
+
+/* a tree build starts here, or the tree is freed: only a completed build or moment refresh re-arms the build at a discovery */
+void source_reach_map_invalidate(void) {g_valid = 0; g_tree_ti = -1; g_tree_tried = 0; g_t_tree0 = MPI_Wtime();}
+
+
+void source_reach_map_build(int usable)
 {
-    if(!g_wanted || g_valid || g_tree_ti != All.Ti_Current) {return;}   /* rank-uniform */
-    g_E_off_last = g_E_tree; g_Q_off_last = g_Q_tree; g_E_tree = 0; g_Q_tree = 0;   /* the tree so far ran without a map */
-    g_off_censored = g_cur_censored; g_cur_censored = 0;
-    source_reach_map_build(g_tree_usable);
-    g_tree_ti = -1;   /* tried once for this tree: a failed build is not repeated before the next one */
+    g_valid = 0;
+    g_now_ti = -1;
+    const double t_call = MPI_Wtime();
+    if(g_t_tree0 > g_t_lastbuild_end) {   /* a new tree (not a moment refresh): close the last tree's account */
+        g_tb_local = t_call - g_t_tree0;
+        if(g_map_this_tree) {
+            /* saved = the imbalance the same query volume had without the map, at the unmapped rate per query,
+             * minus what it had with it. Normalizing by query volume (not raw discovery count) prevents a single
+             * large-step outlier from hallucinating savings across many small-query discoveries on later trees.
+             * When turning the map off, retain its observed residual mapped rate (g_R_mapped_last = g_E_tree / g_Q_tree)
+             * ONLY if expected_off > g_B_all: a tiny-query mapped tail with expected_off <= g_B_all could not have
+             * repaid the build even with zero residual imbalance, and its tiny g_Q_tree turns fixed jitter into an
+             * inflated s/query rate that would lock the map off on subsequent large-query trees. When
+             * expected_off > g_B_all and saved still <= g_B_all, the map genuinely failed to reduce imbalance at
+             * scale, so recording g_R_mapped_last stops ON/OFF oscillation while still allowing reactivation if a
+             * larger or more imbalanced tree produces (g_E_tree - g_R_mapped_last * g_Q_tree) > cost. */
+            const double rate_off = (g_rate_off_reliable > 0.0)
+                ? g_rate_off_reliable
+                : ((g_Q_off_last > 0.0) ? (g_E_off_last / g_Q_off_last) : 0.0);
+            const double expected_off = (g_Q_tree > 0.0) ? (rate_off * g_Q_tree) : 0.0;
+            const double saved = expected_off - g_E_tree;
+            /* the map did not save more than it cost: drop it.  A no-map rate that is only a lower bound (a stopped cold call)
+               skips this decision once -- the first mapped tree, which carries the build at the first timestep assignment -- and
+               is then used as it stands; a wrong drop is corrected by the next unmapped tree, which measures the true rate */
+            const int skip_once = g_off_censored; g_off_censored = 0;
+            if(!(saved > g_B_all) && !skip_once) {
+                g_wanted = 0; g_dropped_once = 1;
+                if(expected_off > g_B_all && g_Q_tree > 0.0) {
+                    g_R_mapped_last = g_E_tree / g_Q_tree;
+                }
+                if(ThisTask == 0) {printf("source-reach map: off (saved %g s, cost %g s per tree)\n", saved, g_B_all); fflush(stdout);}
+            }
+        } else {
+            g_E_off_last = g_E_tree; g_Q_off_last = g_Q_tree; g_off_censored = g_cur_censored;
+            update_rate_off_reliable(g_E_tree, g_Q_tree, g_cur_censored);
+        }
+        if(g_Q_first_tree > 0.0 && g_Q_tree >= g_Q_first_tree) {
+            g_Q_tree_mult = DMIN(DMAX(g_Q_tree / g_Q_first_tree, 1.0), 16.0);
+        }
+        g_cur_censored = 0;
+        g_E_tree = 0; g_Q_tree = 0; g_Q_first_tree = 0; g_map_this_tree = 0;
+    }
+    g_t_lastbuild_end = t_call;   /* this tree's account is open: a later call before the next tree build is a moment refresh */
+    g_tree_ti = All.Ti_Current; g_tree_usable = usable; g_tree_tried = 0;
+    /* Defer actual map construction to source_reach_map_build_if_due(qmax_now) so small-query
+     * trees never pay an eager build cost before a qualifying symmetric discovery arrives. */
+    release_all();
 }
 
-/* Before the map has ever been built, estimate its build cost as a fraction of the full
- * treebuild + LET exchange time (g_tb_local / tb). Using 1.0 * tb dramatically overestimates
- * map build cost (e.g. ~1.16 s vs actual ~0.07 s on FIF), stalling activation for dozens of
- * steps; once built once, g_b_local / g_B_all hold the exact measured cost and g_R_mapped_last
- * gates reactivation on estimated savings exceeding g_B_all. */
-static constexpr double SOURCE_REACH_COLD_COST_TB_FRAC = 0.25;
+void source_reach_map_build_if_due(long long qmax_now)
+{
+    if(g_valid || g_tree_tried || g_tree_ti != All.Ti_Current || !g_tree_usable) {return;}   /* rank-uniform */
+    int should_build = 0;
+    double attempt_E = g_E_tree;
+    const double est_cost = (g_B_all >= 0.0) ? g_B_all
+                          : ((g_tb_all >= 0.0) ? (SOURCE_REACH_COLD_COST_TB_FRAC * g_tb_all) : -1.0);
+    if(qmax_now >= 0 && est_cost >= 0.0 && g_rate_off_reliable > 0.0) {
+        /* Predictive query-volume gate: when g_wanted is already set, scale qmax_now by the
+         * previous tree's observed total/first query ratio so multi-discovery medium trees
+         * still build while tiny-query steps stay skipped; when g_wanted is off, require this
+         * discovery alone to repay est_cost. Skip without setting g_tree_tried so a larger call
+         * later on the same step can still build. */
+        const double q_eff = g_wanted ? ((double) qmax_now * g_Q_tree_mult) : (double) qmax_now;
+        const double pred_off = g_rate_off_reliable * q_eff;
+        const double pred_saved = (g_rate_off_reliable - g_R_mapped_last) * q_eff;
+        if(pred_saved > est_cost && pred_off > g_E_failed) {
+            should_build = 1;
+            attempt_E = DMAX(g_E_tree, pred_off);
+            if(!g_wanted) {
+                g_wanted = 1;
+                if(ThisTask == 0) {
+                    printf("source-reach map: on (predictive Qmax=%lld, est saved %g s > cost %g s)\n",
+                           qmax_now, pred_saved, est_cost);
+                    fflush(stdout);
+                }
+            }
+        }
+    } else if(g_wanted) {
+        should_build = 1;
+        attempt_E = DMAX(g_E_tree, g_E_off_last);
+    }
+    if(!should_build) {return;}
+    g_E_last_attempt = attempt_E;
+    if(!g_map_this_tree) {
+        if(g_Q_tree > 0.0) {
+            g_E_off_last = g_E_tree; g_Q_off_last = g_Q_tree; g_off_censored = g_cur_censored;
+            update_rate_off_reliable(g_E_tree, g_Q_tree, g_cur_censored);
+        }
+        g_E_tree = 0; g_Q_tree = 0; g_Q_first_tree = 0; g_cur_censored = 0;
+    }
+    g_tree_tried = 1;   /* tried once for this tree/refresh: a failed build is not repeated before the next one */
+    source_reach_map_build_now(g_tree_usable);
+}
 
 double source_reach_map_cold_budget(void)
 {
-    if(g_valid || g_tree_ti != All.Ti_Current || g_dropped_once) {return -1.0;}
+    if(g_valid || g_tree_tried || g_tree_ti != All.Ti_Current || !g_tree_usable || g_dropped_once) {return -1.0;}
     return (g_b_local >= 0) ? g_b_local : (SOURCE_REACH_COLD_COST_TB_FRAC * g_tb_local);
 }
 
@@ -894,13 +977,20 @@ void source_reach_map_gate_apply(const long long *a, int symmetric)
 {
     if(!symmetric) {return;}
     const double tmax = -a[0] * 1.0e-6, tmin = a[1] * 1.0e-6, tb = -a[2] * 1.0e-6;
+    g_tb_all = tb;
     g_B_all = (a[3] > 0) ? -1.0 : -a[3] * 1.0e-6;
-    g_E_tree += DMAX(tmax - tmin, 0.0); g_Q_tree += DMAX((double) (-a[5]), 0.0);
+    const double e = DMAX(tmax - tmin, 0.0);
+    const double q = DMAX((double) (-a[5]), 0.0);
+    /* Keep mapped-tree accounting pure: if a mid-tree moment refresh dropped the map and a small
+     * discovery chose to run unmapped, do not charge its unmapped imbalance to the mapped account. */
+    if(!g_map_this_tree || g_valid) {
+        g_E_tree += e;
+        g_Q_tree += q;
+        if(g_Q_first_tree <= 0.0 && q > 0.0) {g_Q_first_tree = q;}
+    }
     if(g_map_this_tree && g_valid) {
         /* a map decays on a long-lived tree (members past what it allowed for fall back to the node bound); once the imbalance it has
            let back exceeds what a tree build and a map build cost, the tree is rebuilt, and the map with it (rank-uniform) */
-        const double e = DMAX(tmax - tmin, 0.0);
-        const double q = (double) (-a[5]);
         if(g_e_fresh < 0) {g_e_fresh = e; g_q_fresh = q;}
         /* what a fresh map lets through at this call's size: the first call's imbalance, scaled up with the query count */
         const double allowed = g_e_fresh * DMAX(1.0, q / DMAX(1.0, g_q_fresh));
@@ -913,6 +1003,9 @@ void source_reach_map_gate_apply(const long long *a, int symmetric)
         }
     }
     if(a[SOURCE_REACH_GATE_STOPPED] < 0) {g_cur_censored = 1;}
+    if(!g_map_this_tree && !g_cur_censored && g_Q_tree > 0.0) {
+        update_rate_off_reliable(g_E_tree, g_Q_tree, 0);
+    }
     if(a[SOURCE_REACH_GATE_STOPPED] < 0 && !g_wanted && !g_map_this_tree) {
         g_wanted = 1;
         if(ThisTask == 0) {printf("source-reach map: on (cold receiver walk stopped after the map's cost)\n"); fflush(stdout);}

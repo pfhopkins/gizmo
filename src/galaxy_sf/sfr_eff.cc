@@ -428,65 +428,100 @@ void star_formation_parent_routine(void)
         return cell_flag;
     };
 
+    struct SfEligible {
+        int    idx;
+        double dtime;
+        double sm;
+    };
+
     const size_t n_active_init = ActiveParticleList.size();
-    std::vector<int> sf_eligible;
+    std::vector<std::vector<SfEligible>> thr_elig;
     bool used_parallel_prefilter = false;
     bool allow_parallel_prefilter = true;
 #if defined(GALSF_SUBGRID_WINDS)
     if(All.ComovingIntegrationOn == 0) {allow_parallel_prefilter = false;}
 #endif
+    int prefilter_oom = 0;
     if(allow_parallel_prefilter && n_active_init >= 4096 &&
        gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long)n_active_init))
     {
         const int n_thr = gizmo_host_thread_count();
         if(n_thr > 1)
         {
-            used_parallel_prefilter = true;
-            std::vector<std::vector<int>> thr_elig((size_t)n_thr);
-            const int *active_ptr = ActiveParticleList.data();
+            bool bucket_ready = true;
+            try {
+                thr_elig.resize((size_t)n_thr);
+            } catch(const std::bad_alloc &) {
+                thr_elig.clear();
+                bucket_ready = false;
+            }
+            if(bucket_ready)
+            {
+                used_parallel_prefilter = true;
+                const int *active_ptr = ActiveParticleList.data();
 #ifdef _OPENMP
 #pragma omp parallel num_threads(n_thr)
 #endif
-            {
+                {
 #ifdef _OPENMP
-                const int tid = omp_get_thread_num();
+                    const int tid = omp_get_thread_num();
 #else
-                const int tid = 0;
+                    const int tid = 0;
 #endif
-                auto &my_elig = thr_elig[(size_t)tid];
+                    auto &my_elig = thr_elig[(size_t)tid];
+                    bool local_oom = false;
 #ifdef _OPENMP
 #pragma omp for schedule(static)
 #endif
-                for(size_t idx = 0; idx < n_active_init; idx++)
-                {
-                    const int p_i = active_ptr[idx];
-                    if((P[p_i].Type == 0) && (P[p_i].Mass > 0))
+                    for(size_t idx = 0; idx < n_active_init; idx++)
                     {
-                        double ldtime = 0.0;
-                        const int lflag = prefilter_gas_cell(p_i, ldtime);
-                        if((lflag == 0) && (ldtime > 0)) {my_elig.push_back(p_i);}
+                        const int p_i = active_ptr[idx];
+                        if((P[p_i].Type == 0) && (P[p_i].Mass > 0))
+                        {
+                            double ldtime = 0.0;
+                            const int lflag = prefilter_gas_cell(p_i, ldtime);
+                            if((lflag == 0) && (ldtime > 0))
+                            {
+                                const double lsm = get_starformation_rate(p_i, 0) * ldtime;
+#if defined(GALSF_SUBGRID_WINDS)
+                                const bool keep_cell = true;
+#else
+                                /* Keep any nonzero or NaN rate (NaN != 0.0 is true); exact 0.0 cells
+                                 * contribute zero to sum_sm, TimeBinSfr, enrichment, and spawn probability. */
+                                const bool keep_cell = (lsm != 0.0);
+#endif
+                                if(keep_cell && !local_oom)
+                                {
+                                    try {
+                                        my_elig.push_back(SfEligible{p_i, ldtime, lsm});
+                                    } catch(const std::bad_alloc &) {
+                                        local_oom = true;
+#ifdef _OPENMP
+#pragma omp atomic write
+#endif
+                                        prefilter_oom = 1;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-            }
-            size_t total_elig = 0;
-            for(int t = 0; t < n_thr; t++) {total_elig += thr_elig[(size_t)t].size();}
-            sf_eligible.reserve(total_elig);
-            for(int t = 0; t < n_thr; t++)
-            {
-                sf_eligible.insert(sf_eligible.end(), thr_elig[(size_t)t].begin(), thr_elig[(size_t)t].end());
+                if(prefilter_oom)
+                {
+                    gizmo_request_controlled_stop(8889, "star_formation_parent_routine: parallel prefilter out of memory",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                }
             }
         }
     }
 
-    const size_t n_sf_loop = used_parallel_prefilter ? sf_eligible.size() : n_active_init;
-    for(size_t sf_idx = 0; sf_idx < n_sf_loop; sf_idx++)
-    {
-        i = used_parallel_prefilter ? sf_eligible[sf_idx] : ActiveParticleList[sf_idx];
+    auto process_sf_cell = [&](int cell_i, bool from_parallel, double pre_dtime, double pre_sm) {
+        i = cell_i;
         if((P[i].Type == 0)&&(P[i].Mass>0))
         {
-            if(used_parallel_prefilter)
+            if(from_parallel)
             {
-                dtime = get_particle_timestep_in_physical(i, P);
+                dtime = pre_dtime;
                 flag = 0;
             }
             else
@@ -497,7 +532,7 @@ void star_formation_parent_routine(void)
             if((flag == 0)&&(dtime>0))        /* active star formation (upon start-up, we need to protect against dt==0) */
             {
                 /* Alright, now we consider the actual gas-to-star particle conversion and associated steps */
-                sm = get_starformation_rate(i, 0) * dtime; // expected stellar mass formed this timestep (this also updates entropies for the effective equation-of-state model) //
+                sm = from_parallel ? pre_sm : (get_starformation_rate(i, 0) * dtime); // expected stellar mass formed this timestep (this also updates entropies for the effective equation-of-state model) //
                 p = sm / P[i].Mass;
                 double pfac = 1.-exp(-p);
                 if(p<0.1) {pfac=p*(1.-0.5*p*(1.-p/3.));} // avoids this accidentally setting to 0 if p is small, from floating-point errors
@@ -611,14 +646,14 @@ void star_formation_parent_routine(void)
                              * when it declines to spawn. */
                             PRINT_WARNING("On Task=%d we skip spawning a star at index %d: the standing tree has only %d particle slots. It can form after the next tree rebuild.",ThisTask, i_star, All.TreeParticleSlots);
                             fflush(stdout);
-                            continue;
+                            return;
                         }
                         if(i_star >= All.MaxPart)
                         {
                             PRINT_WARNING("On Task=%d with NumPart=%d we try to spawn %d particles. Sorry, no space left...(All.MaxPart=%d)",ThisTask, NumPart, stars_spawned, All.MaxPart);
                             fflush(stdout);
                             endrun(8888);
-                            continue; /* no space to spawn: soft-stop and skip this particle's spawn (no OOB P[i_star] write / push_back / timebin mutation). The ActiveParticleList loop has no in-body collective, so continue can't desync the post-loop Allreduces; drains at the next poll. */
+                            return; /* no space to spawn: soft-stop and skip this particle's spawn (no OOB P[i_star] write / push_back / timebin mutation). The ActiveParticleList loop has no in-body collective, so skipping can't desync the post-loop Allreduces; drains at the next poll. */
                         }
                         P[i_star] = P[i]; // copy the entire structure to the new particle, needed to initialize
                         wakeup_sidecar_mark(i_star);   /* whole-struct copy inherits P[i].wakeup into the new star slot */
@@ -794,6 +829,27 @@ void star_formation_parent_routine(void)
 #endif
             
         } /* End of If Type = 0 */
+    };
+
+    if(used_parallel_prefilter)
+    {
+        if(!prefilter_oom)
+        {
+            for(const auto &bucket : thr_elig)
+            {
+                for(const SfEligible &e : bucket)
+                {
+                    process_sf_cell(e.idx, true, e.dtime, e.sm);
+                }
+            }
+        }
+    }
+    else
+    {
+        for(size_t sf_idx = 0; sf_idx < n_active_init; sf_idx++)
+        {
+            process_sf_cell(ActiveParticleList[sf_idx], false, 0.0, 0.0);
+        }
     } /* end of main loop over active particles, huzzah! */
     
     

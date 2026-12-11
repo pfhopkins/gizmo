@@ -214,7 +214,12 @@ void gizmo_hydro_corridor_begin(void)
 #ifdef TRANSPORT_SUBCYCLE
     g_corridor_keep_for_substeps = transport_subcycle_keep_wanted();
 #endif
-    gizmo_gradients_prep_symlist(gsl_safety, gsl_safety, false, g_corridor_keep_for_substeps, &gizmo_sym_neighbor_list_device);
+    const int need_host_neighbors = (g_corridor_keep_for_substeps != 0)
+#ifdef MHD_MODIFIED_GRADIENT
+        || g_mg_step
+#endif
+        ;
+    gizmo_gradients_prep_symlist(gsl_safety, gsl_safety, false, g_corridor_keep_for_substeps, &gizmo_sym_neighbor_list_device, need_host_neighbors);
 
     /* Publish the corridor's view ONLY when the runner's caller-owned-pool
      * contract can be satisfied: at NTask>1 that requires a LIVE ghost pool
@@ -337,7 +342,12 @@ static void corridor_refresh(const char *stage, bool values_current, const struc
     const double gsl_safety = gizmo_ghost_safety_factor();
     /* Only a list that was admitted to the heap at prep tries again (the same answer, once per step). */
     g_corridor_keep_for_substeps = gizmo_sym_neighbor_list.on_heap;
-    gizmo_gradients_refresh_symlist(gsl_safety, gsl_safety, false, g_corridor_keep_for_substeps, &gizmo_sym_neighbor_list_device);
+    const int need_host_neighbors = (g_corridor_keep_for_substeps != 0)
+#ifdef MHD_MODIFIED_GRADIENT
+        || g_mg_step
+#endif
+        ;
+    gizmo_gradients_refresh_symlist(gsl_safety, gsl_safety, false, g_corridor_keep_for_substeps, &gizmo_sym_neighbor_list_device, need_host_neighbors);
 
     /* Republish. The active set is frozen across the corridor span, so
      * active_indices/num_active are pointer-stable; only the CSR arrays

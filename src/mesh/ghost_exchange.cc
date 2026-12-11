@@ -1366,13 +1366,17 @@ static void gx_walk_export_discover(
      * fewer pairs than the caller asked for -- which is why a safety factor
      * above 1 previously had to fall back to broadcast. */
     const double walker_j_reach_scale = spec->j_radius_scale * spec->safety_factor;
-    /* (a) tree availability — collective all-or-none (a rank-local skip would deadlock the
-     * envelope Alltoallv below / the caller's compare Allreduce). */
-    int ok_local = (All.TreeNodeIndexBase > 0 && Nodes != NULL && Nextnode != NULL) ? 1 : 0;
-    int ok_all = 0;
-    MPI_Allreduce(&ok_local, &ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-    if(!ok_all) { if(res) res->status = GX_WALK_EXPORT_UNAVAILABLE; return; }
-    if(search_mode != NGB_SEARCH_ONEWAY) {source_reach_map_build_if_due();}   /* collective; rank-uniform condition */
+    /* (a) tree availability + rank-uniform max local query count (for predictive
+     * source-reach map gating) in a single collective MPI_MIN vote. */
+    long long avail_vote[2] = {
+        (All.TreeNodeIndexBase > 0 && Nodes != NULL && Nextnode != NULL) ? 1LL : 0LL,
+        -(long long)(n_local_queries > 0 ? n_local_queries : 0)
+    };
+    long long avail_all[2] = {0LL, 0LL};
+    MPI_Allreduce(avail_vote, avail_all, 2, MPI_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
+    if(!avail_all[0]) { if(res) res->status = GX_WALK_EXPORT_UNAVAILABLE; return; }
+    const long long qmax_now = -avail_all[1];
+    if(search_mode != NGB_SEARCH_ONEWAY) {source_reach_map_build_if_due(qmax_now);}   /* collective; rank-uniform condition */
     const double gate_t0 = MPI_Wtime();   /* this discovery's own time, from the common start the vote above gives */
 
     /* (b) SENDER: build per-peer envelope lists (export is a byproduct of the walk).
@@ -1651,7 +1655,7 @@ static void gx_walk_export_discover(
         /* some rank stopped its cold walk: every rank drops its partial send set, the map is built now, and the discovery is
            redone once (the probe is off on the retry: a map exists, or its build was tried for this tree) */
         if(receiver_ok) {gx_send_set_abandon(send_set);}
-        source_reach_map_build_if_due();
+        source_reach_map_build_if_due(-1);
         gx_walk_export_discover(spec, local_queries, n_local_queries, num_pool, supply_mask, search_mode, send_set, res);
         return;
     }
