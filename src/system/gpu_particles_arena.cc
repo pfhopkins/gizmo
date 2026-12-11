@@ -942,14 +942,15 @@ extern "C" int gizmo_particle_storage_is_host_resident(void)
 {
     if(gizmo_gpu_default_space_is_host()) {return 0;}
 #if defined(KOKKOS_ENABLE_CUDA) && defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
+    /* High-bandwidth coherent host-to-GPU interconnect (e.g. NVLink-C2C ~400 GB/s):
+     * streaming the full 3 KB P+CellP gas slice into HBM amortizes in ~10 ms vs 2.2-3.9x
+     * pair-kernel speedup. On discrete GPUs over ~20 GB/s/GCD Infinity Fabric/PCIe,
+     * copying full P+CellP 3x/corridor (~4.5 s) breaks even with the pair-kernel win
+     * (-4.09 s, Frontier 8N job 6155889), so full-struct mirroring stays gated to
+     * coherent system-memory storage. */
     return 1;
 #else
-    /* Require confirmed HOST placement on both active particle arrays so small HIP runs
-     * (whose placement is PARTICLE_STORAGE_PLACEMENT_NONE) or device-preferred runs do
-     * not incur unnecessary host-to-HBM mirror copies. */
-    const int p_on_host = (P != NULL) && (particle_storage_placement_of(P) == PARTICLE_STORAGE_PLACEMENT_HOST);
-    const int cellp_on_host = !CellP || (particle_storage_placement_of(CellP) == PARTICLE_STORAGE_PLACEMENT_HOST);
-    return (p_on_host && cellp_on_host) ? 1 : 0;
+    return 0;
 #endif
 }
 
