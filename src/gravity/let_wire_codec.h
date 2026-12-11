@@ -275,6 +275,67 @@ KOKKOS_INLINE_FUNCTION size_t let_wire_record_bytes(int kind)
     return s.n;
 }
 
+/* Byte offsets of record-level link and tag fields within each encoded wire kind, derived from
+ * let_wire_fields() so direct-to-compact packing stays in lockstep with the codec under every
+ * compile-time payload configuration.  A field omitted by a given kind records offset -1. */
+struct let_wire_field_offsets {
+    int record_bytes[LET_WIRE_KIND_COUNT];
+    int sibling_off[LET_WIRE_KIND_COUNT];
+    int nextnode_off[LET_WIRE_KIND_COUNT];
+    int leaf_tag_off[LET_WIRE_KIND_COUNT];
+};
+
+struct let_wire_offset_finder {
+    size_t off;
+    const void *sib_ptr, *next_ptr, *tag_ptr;
+    int sib_off, next_off, tag_off;
+    template <class T> KOKKOS_INLINE_FUNCTION void field(const T &x)
+    {
+        if((const void *) &x == sib_ptr)       {sib_off  = (int) off;}
+        else if((const void *) &x == next_ptr) {next_off = (int) off;}
+        else if((const void *) &x == tag_ptr)  {tag_off  = (int) off;}
+        off += sizeof(T);
+    }
+};
+
+KOKKOS_INLINE_FUNCTION struct let_wire_field_offsets let_wire_compute_field_offsets(void)
+{
+    struct let_wire_field_offsets out = {};
+    struct LETNodeWire dummy;
+    memset(&dummy, 0, sizeof(dummy));
+    for(int k = 0; k < LET_WIRE_KIND_COUNT; k++)
+    {
+        out.record_bytes[k] = 0;
+        out.sibling_off[k]  = -1;
+        out.nextnode_off[k] = -1;
+        out.leaf_tag_off[k] = -1;
+    }
+    const int kinds[4] = {LET_WIRE_KIND_FULL, LET_WIRE_KIND_LEAF, LET_WIRE_KIND_LEAF_PLAIN, LET_WIRE_KIND_LEAF_RT};
+    for(int i = 0; i < 4; i++)
+    {
+        const int k = kinds[i];
+        let_wire_offset_finder f = {0, &dummy.node.u.d.sibling, &dummy.node.u.d.nextnode, &dummy.leaf_tag, -1, -1, -1};
+        let_wire_fields(f, dummy, k);
+        out.record_bytes[k] = (int) f.off;
+        out.sibling_off[k]  = f.sib_off;
+        out.nextnode_off[k] = f.next_off;
+        out.leaf_tag_off[k] = f.tag_off;
+    }
+    return out;
+}
+
+KOKKOS_INLINE_FUNCTION void let_wire_patch_int(unsigned char *rec_pay, int field_off, int val)
+{
+    if(field_off >= 0) {memcpy(rec_pay + field_off, &val, sizeof(int));}
+}
+
+KOKKOS_INLINE_FUNCTION int let_wire_read_int(const unsigned char *rec_pay, int field_off)
+{
+    int val = LET_WIRE_EXIT;
+    if(field_off >= 0) {memcpy(&val, rec_pay + field_off, sizeof(int));}
+    return val;
+}
+
 /* Decode one record into the form it is installed in: the whole record zeroed, padding included,
  * then the sent fields read back, then the values that are not sent (a leaf's build time is ti_build, the
  * receiver's current time).  Returns 0 on an unknown kind or a record that runs past the end of its stream. */

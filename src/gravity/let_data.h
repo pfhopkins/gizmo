@@ -357,19 +357,19 @@ void let_compute_local_payload(struct LETPerRankPayload *out);
 int  let_exchange_payloads(const struct LETPerRankPayload *local,
                            struct LETPerRankPayload *all_ranks /* sized NTask */);
 
-/*! Pack the local subtree of nodes essential for rank R into a LETNodeWire
- *  array.  Walks Nodes_base[] from the root, including each node n the shared
+/*! Pack the local subtree of nodes essential for rank R into a compact wire
+ *  buffer.  Walks Nodes_base[] from the root, including each node n the shared
  *  opening predicate would OPEN for R's cover (let_node_essential_for_rank).
  *  Ships nothing to a receiver with no local cover (all_ranks[R].has_cover==0).
  *  own_topleaves[0..n_own_topleaves) lists this rank's top leaves that have
  *  a subtree to pack, in ascending order; it does not depend on R, so the caller builds it once
- *  per exchange.  Returns the number of nodes packed; *out grown as needed. */
+ *  per exchange.  Returns the number of nodes packed; out_cb grown as needed. */
 struct LETPackContext;   /* the packing scratch, private to let_pack.cc */
+struct LETCompactBuf;    /* the compact wire buffer, private to let_pack.cc */
 int  let_pack_for_rank(struct LETPackContext *pk, int R,
                        const struct LETPerRankPayload *all_ranks,
                        const int *own_topleaves, int n_own_topleaves,
-                       struct LETNodeWire **out_buf,
-                       int *out_capacity,
+                       struct LETCompactBuf *out_cb,
                        struct LETSubtreeHeader **out_hdr_buf,
                        int *out_hdr_capacity,
                        int *out_hdr_count);
