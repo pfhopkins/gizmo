@@ -345,14 +345,54 @@ struct ghost_send_set {
 };
 static struct ghost_send_set g_send_set = {NULL, 0, 0, NULL, NULL, 0, NULL, 0, 0, -1, -1, 0, NULL, 0};
 
-/* Sort the finished peer's run into pool order and clear its marks. */
+/* Sort the finished peer's run into pool order and clear its marks.
+ * When a peer exports a dense fraction of the supply pool (>= 1/16 of num_pool)
+ * and host threading is worthwhile, scan the live marker in parallel via
+ * GizmoOrderedSelection to materialize the exact same ascending pool-index run
+ * in O(num_pool / nthreads) without a serial O(n log n) sort, then clear the
+ * marker in parallel. Sparse and tiny-N peers stay strictly O(n log n) + O(n)
+ * so we never touch the full marker array on small steps. */
 static void gx_send_set_finish_peer(struct ghost_send_set *s)
 {
     if(s->peer < 0) {return;}
     int *run = s->slots + s->start[s->peer];
     const int n = s->count[s->peer];
-    std::sort(run, run + n);
-    for(int k = 0; k < n; k++) {s->mark[run[k]] = 0;}
+    if(n <= 0) {
+        s->peer = -1;
+        return;
+    }
+    int used_dense_scan = 0;
+    if(s->num_pool > 0 && n >= s->num_pool / 16 &&
+       gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)s->num_pool)) {
+        try {
+            const unsigned char *mark = s->mark;
+            auto is_marked = [mark](long p) { return mark[p] != 0; };
+            GizmoOrderedSelection sel;
+            const long n_marked = sel.count((long)s->num_pool, HOST_THREAD_BOOKKEEPING, is_marked);
+            if(n_marked == (long)n) {
+                sel.fill(is_marked, [run](long p, long out) {
+                    run[out] = (int)p;
+                    return false;
+                });
+                unsigned char *mark_mut = s->mark;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+                for(int p = 0; p < s->num_pool; p++) {mark_mut[p] = 0;}
+                used_dense_scan = 1;
+            }
+        } catch(const std::bad_alloc &) {
+            used_dense_scan = 0;
+        }
+    }
+    if(!used_dense_scan) {
+        std::sort(run, run + n);
+        unsigned char *mark_mut = s->mark;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n))
+#endif
+        for(int k = 0; k < n; k++) {mark_mut[run[k]] = 0;}
+    }
     s->marks_outstanding -= n;
     s->peer = -1;
 }

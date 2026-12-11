@@ -671,15 +671,9 @@ void hydro_substep_dev_cache_release(void)
     g_substep_dev_csr_active = 0;
 }
 
-extern "C" void gizmo_gpu_device_cache_drain(void);
-
 void hydro_substep_dev_pool_trim(void)
 {
-    if(hydro_substep_dev_pool_trim_if_idle()) {
-        /* Immediately return any <= 32 MiB trimmed blocks from the generic device cache
-         * back to the runtime so subsequent tree/shared allocations see the reclaimed HBM. */
-        gizmo_gpu_device_cache_drain();
-    }
+    (void) hydro_substep_dev_pool_trim_if_idle();
 }
 
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
@@ -2969,7 +2963,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
             auto eval_wakeup_row = KOKKOS_LAMBDA(int aa,
                                                  const int64_t *offsets, const int *neighbors, const int *active,
                                                  struct particle_data *kp, struct gas_cell_data *kc,
-                                                 int *kTimeBinActive, int *kNeedWakeup, unsigned char *kWakeupDirty,
+                                                 int *kTimeBinActive, int *kNeedWakeup, const WakeupDirtyDeviceView &kWakeupDirty,
                                                  const struct transport_level_rows &klevels) {
                 const int ii = active[aa];
                 if(!(kp[ii].Mass > 0) || !(kc[ii].Density > 0)) {return;}
@@ -3076,7 +3070,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                         if(!wk_chunk[k]) {continue;}
                         int local_nw = 0;
                         eval_wakeup_row(base + k, csr_offsets_host, csr_neighbors_host, active_indices_host,
-                                        P_host, CellP_host, TimeBinActive, &local_nw, WakeupDirty, klevels);
+                                        P_host, CellP_host, TimeBinActive, &local_nw, wakeup_sidecar_device_view(), klevels);
                         if(local_nw) {need_wakeup_host |= 1;}
                     }
                     base += cnt;
@@ -3094,7 +3088,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 for(int w = 0; w < n_wake; w++) {
                     int local_nw = 0;
                     eval_wakeup_row(wk_ptr[w], csr_offsets_host, csr_neighbors_host, active_indices_host,
-                                    P_host, CellP_host, TimeBinActive, &local_nw, WakeupDirty, klevels);
+                                    P_host, CellP_host, TimeBinActive, &local_nw, wakeup_sidecar_device_view(), klevels);
                     if(local_nw) {need_wakeup_host |= 1;}
                 }
                 if(need_wakeup_host) {NeedToWakeupParticles_local = 1;}
@@ -3133,7 +3127,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 const int     *neighbors = g_substep_dev_neighbors;
                 const int     *active    = g_substep_dev_active;
                 const int     *wk_rows   = d_wk_rows;
-                unsigned char *kWakeupDirty = WakeupDirty;
+                const WakeupDirtyDeviceView kWakeupDirty = wakeup_sidecar_device_view();
                 const struct transport_level_rows klevels = levels;
                 int wk_launch_ok = 1;
                 try {
@@ -3514,7 +3508,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
         struct transport_substep_pair_geom *kgeom = substep_geom;
         const int64_t kgeom_pairs = substep_geom_pairs;
         const struct transport_level_rows klevels = levels;
-        unsigned char *kWakeupDirty = WakeupDirty;   /* global UVM sidecar base; kernel marks WakeupDirty[j] on wakeup */
+        const WakeupDirtyDeviceView kWakeupDirty = wakeup_sidecar_device_view();   /* global UVM sidecar; kernel marks on wakeup */
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
         double *ismdc = d_ismdc;
         const int ismdc_n = n_ismdc;

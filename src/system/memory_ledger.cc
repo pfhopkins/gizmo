@@ -12,6 +12,7 @@
 #include <limits.h>
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../core/wakeup_sidecar.h"
 #include "../gravity/gpu_topology_build.h"   /* the optional device memory reported by the preflight */
 
 /* Size of the working memory pool when the run's particle count cannot be read up front, which
@@ -266,7 +267,7 @@ static void report_memory_ledger_impl(const char *when, int always)
     double node_resident_mb = 0.0;
     if(GizmoNodeRankOfTask == 0)
     {
-        static double last_base = -1.0, last_mid = -1.0, last_let = -1.0, last_shm = -1.0;
+        static double last_base = -1.0, last_mid = -1.0, last_let = -1.0;
         double base_m = node_base_highwater_mb;
         double mid_m  = (gizmo_kokkos_mem_available()
                          ? node_kok_hw / (1024.0 * 1024.0)
@@ -275,11 +276,9 @@ static void report_memory_ledger_impl(const char *when, int always)
                                     + node_family_bytes[GIZMO_MEM_STL_TIMEBIN]
                                     + node_family_bytes[GIZMO_MEM_PINNED_HOST]) / (1024.0 * 1024.0));
         double let_m  = node_let[0] / (1024.0 * 1024.0);
-        double shm_m  = (double)node_family_bytes[GIZMO_MEM_SHARED_HOST] / (1024.0 * 1024.0);
         grew_local = (last_base < 0.0) || (base_m > 1.1 * last_base)
-                     || (mid_m > 1.1 * last_mid) || (let_m > 1.1 * last_let)
-                     || (shm_m > 1.1 * last_shm);
-        last_base = base_m; last_mid = mid_m; last_let = let_m; last_shm = shm_m;
+                     || (mid_m > 1.1 * last_mid) || (let_m > 1.1 * last_let);
+        last_base = base_m; last_mid = mid_m; last_let = let_m;
         node_resident_mb = node_vm[1] / 1024.0;
     }
 
@@ -326,7 +325,7 @@ static void report_memory_ledger_impl(const char *when, int always)
         int n = 0;
         n += snprintf(buf + n, (n < (int) sizeof(buf)) ? sizeof(buf) - n : 0,
                       "MEMORY LEDGER [%s] busiest of %d nodes (task=%d, %d ranks/node, physical %s)\n"
-                      "  pools: base %.0f res / %.0f hw | SoA %.0f | tree %.0f | timebin %.0f | pinned %.0f | shared %.0f |"
+                      "  pools: base %.0f res / %.0f hw | SoA %.0f | tree %.0f | timebin %.0f | pinned %.0f |"
                       " LET-wire hw %.0f (cur %.0f, fail %.0f) | sub-step list kept hw %.0f (cur %.0f, last refused %.0f)\n",
                       when, GizmoNodeCount, ThisTask, GizmoRanksThisNode, node_phys,
                       node_base_reserved_mb, node_base_highwater_mb,
@@ -334,7 +333,6 @@ static void report_memory_ledger_impl(const char *when, int always)
                       node_family_bytes[GIZMO_MEM_TREE_NODES] / (1024.0 * 1024.0),
                       node_family_bytes[GIZMO_MEM_STL_TIMEBIN] / (1024.0 * 1024.0),
                       node_family_bytes[GIZMO_MEM_PINNED_HOST] / (1024.0 * 1024.0),
-                      node_family_bytes[GIZMO_MEM_SHARED_HOST] / (1024.0 * 1024.0),
                       node_let[0] / (1024.0 * 1024.0), node_let[1] / (1024.0 * 1024.0), node_let[2] / (1024.0 * 1024.0),
                       node_let[3] / (1024.0 * 1024.0), node_let[4] / (1024.0 * 1024.0), node_let[5] / (1024.0 * 1024.0));
         /* Tree-node breakdown: split the "Tree nodes" total into local vs foreign-LET vs
@@ -722,6 +720,8 @@ int gizmo_memory_preflight(void)
     long long particles_per_rank =
                          (long long) All.MaxPart    * (long long) sizeof(struct particle_data)   /* P */
                        + (long long) All.MaxPart    * (long long) sizeof(unsigned char)          /* WakeupDirty */
+                       + (long long) wakeup_sidecar_block_count(All.MaxPart) * (long long) sizeof(unsigned int) /* WakeupDirtyBlock */
+                       + (long long)(2 + wakeup_sidecar_block_count(All.MaxPart)) * (long long) sizeof(int)     /* WakeupDirtyBlockQueue */
                        + (long long) All.MaxPartGas * (long long) sizeof(struct gas_cell_data)   /* CellP */
                        + 3LL * (long long) All.MaxPart * (long long) sizeof(int)                 /* STL timebin lists */
                        + (long long) All.MaxPart    * (long long) sizeof(unsigned char)          /* ProcessedFlag (host, outside the Base arena) */
