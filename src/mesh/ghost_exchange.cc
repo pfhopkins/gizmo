@@ -2613,7 +2613,6 @@ static int ghost_refresh_values_with(const struct ghost_compact_record *rec,
     };
     int flags_global[6] = {0, 0, 0, 0, 0, 0};
     MPI_Allreduce(flags_local, flags_global, 6, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-    if(flags_global[0]) {return (rc != GHOST_REFRESH_OK) ? rc : GHOST_REFRESH_FAIL_ON_PEER;}
     if(flags_global[5]) {
         if(gizmo_controlled_stop_local_reason() == NULL) {
             gizmo_request_controlled_stop(90009004, "ghost_refresh_values_with: peer aborted host pack prep",
@@ -2621,6 +2620,7 @@ static int ghost_refresh_values_with(const struct ghost_compact_record *rec,
         }
         return GHOST_REFRESH_OK;
     }
+    if(flags_global[0]) {return (rc != GHOST_REFRESH_OK) ? rc : GHOST_REFRESH_FAIL_ON_PEER;}
 
     /* Agreed single-round compact refresh: globally uniform rec != NULL, globally uniform
        pred vs !pred, and every rank fits all staging buffers inside half of FreeBytes. */
@@ -2789,6 +2789,9 @@ static int gx_stride_fence_device_safe(int &fenced)
             gizmo_fatal_hard_exit_reviewed(90009003, "gx_stride_fence_device_safe: recovery fence failed",
                                            __FILE__, __LINE__, __FUNCTION__);
         }
+        /* Recovery fence succeeded, so the device is drained and freeing old buffers is safe;
+         * still record a controlled stop and return 0 so callers abort any new device allocation. */
+        fenced = 1;
         gizmo_request_controlled_stop(90009001, "gx_stride_fence_device_safe: device fence failed",
                                       __FILE__, __LINE__, __FUNCTION__);
         return 0;
@@ -2797,30 +2800,32 @@ static int gx_stride_fence_device_safe(int &fenced)
 
 static int gx_stride_free_dev_buf(char *&buf, size_t &cap, int &fenced)
 {
+    int clean = 1;
     if(buf) {
-        if(!gx_stride_fence_device_safe(fenced)) {return 0;}
+        clean = gx_stride_fence_device_safe(fenced);
         gizmo_gpu_free_device_unfenced(buf);
         buf = nullptr; cap = 0;
     }
-    return 1;
+    return clean;
 }
 
 static int gx_stride_free_dev_flat_class(int c, int &fenced)
 {
+    int clean = 1;
     g_stride_plan.dev_flat_built[c] = 0;
     if(g_stride_plan.d_send_flat[c]) {
-        if(!gx_stride_fence_device_safe(fenced)) {return 0;}
+        clean &= gx_stride_fence_device_safe(fenced);
         gizmo_gpu_free_device_unfenced(g_stride_plan.d_send_flat[c]);
         g_stride_plan.d_send_flat[c] = nullptr;
         g_stride_plan.d_send_flat_cap[c] = 0;
     }
     if(g_stride_plan.d_recv_flat[c]) {
-        if(!gx_stride_fence_device_safe(fenced)) {return 0;}
+        clean &= gx_stride_fence_device_safe(fenced);
         gizmo_gpu_free_device_unfenced(g_stride_plan.d_recv_flat[c]);
         g_stride_plan.d_recv_flat[c] = nullptr;
         g_stride_plan.d_recv_flat_cap[c] = 0;
     }
-    return 1;
+    return clean;
 }
 
 static int gx_stride_ensure_dev_buf(char *&buf, size_t &cap, size_t need, const char *label)
@@ -3281,6 +3286,11 @@ int ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int ma
            && !gx_stride_ensure_dev_buf(g_stride_plan.d_send_buf, g_stride_plan.d_send_cap,
                                         (size_t)tot_send * rb, "gx_stride_dev_sbuf")) {
             use_dev_send = false;
+        }
+        if(gizmo_controlled_stop_local_reason() != NULL) {
+            local_aborted = true;
+            use_dev_send = false;
+            use_dev_recv = false;
         }
         if(use_dev_recv
            && !gx_stride_ensure_dev_buf(g_stride_plan.d_recv_buf, g_stride_plan.d_recv_cap,
