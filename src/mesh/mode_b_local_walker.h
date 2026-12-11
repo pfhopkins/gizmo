@@ -169,7 +169,7 @@ void mode_b_walk_from_start_nodes(const double pos[3],
 
 /* Targeted-export eligibility gate RETIRED. Every Mode-B loop now
  * routes via targeted export: the sender's SYMMETRIC node prune uses the cross-rank
- * PER-TYPE band (mode_b_predict_node_bounds), which dominates every radius_policy
+ * PER-TYPE band (mode_b_node_symmetric_radius), which dominates every radius_policy
  * (allvars.h invariant; seed capped at MaxKernelRadius, kernel/AGS radii <=
  * MaxKernelRadius by construction, FS seeded uncapped) and is cross-rank-fresh (S2
  * DomainNODE exchange + force_update_hmax post-density exchange). The historical

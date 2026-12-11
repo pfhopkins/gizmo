@@ -203,9 +203,6 @@ static int dm_InitCoolMemory_impl(void)
                      "dm cooling tables: could not allocate %s (%.1f MB)", \
                      #name, (double)_dm_bytes / (1024.0 * 1024.0)); \
             gizmo_request_controlled_stop(7717, _msg, __FILE__, __LINE__, __FUNCTION__); \
-        } else { \
-            /* Small read-mostly tables read heavily by device cooling kernels. */ \
-            gizmo_gpu_place_shared_device(DMCoolTables.name, _dm_bytes, #name); \
         } \
     } while(0)
     DMCOOLMEM(BetaH0);
@@ -215,6 +212,17 @@ static int dm_InitCoolMemory_impl(void)
     DMCOOLMEM(Betaff);
     #undef DMCOOLMEM
     return all_tables_obtained;
+}
+
+static void dm_place_cooling_tables_on_device(void)
+{
+    /* Place small read-mostly DM cooling tables in device HBM after host population completes. */
+    const size_t _dm_bytes = (size_t)(NCOOLTAB_DM + 1) * sizeof(double);
+    gizmo_gpu_place_shared_device(DMCoolTables.BetaH0,      _dm_bytes, "DMCoolTables.BetaH0");
+    gizmo_gpu_place_shared_device(DMCoolTables.AlphaHp,     _dm_bytes, "DMCoolTables.AlphaHp");
+    gizmo_gpu_place_shared_device(DMCoolTables.AlphaHpRate, _dm_bytes, "DMCoolTables.AlphaHpRate");
+    gizmo_gpu_place_shared_device(DMCoolTables.GammaeH0,    _dm_bytes, "DMCoolTables.GammaeH0");
+    gizmo_gpu_place_shared_device(DMCoolTables.Betaff,      _dm_bytes, "DMCoolTables.Betaff");
 }
 
 static void dm_MakeCoolingTable_impl(void)
@@ -244,7 +252,7 @@ static void dm_MakeCoolingTable_impl(void)
     }
 }
 
-void InitCool_dm(void) { if(dm_InitCoolMemory_impl()) { dm_MakeCoolingTable_impl(); } }
+void InitCool_dm(void) { if(dm_InitCoolMemory_impl()) { dm_MakeCoolingTable_impl(); dm_place_cooling_tables_on_device(); } }
 #endif /* HYDRO_MULTIFLUID_DM_COOLING */
 
 #if defined(CHIMES)
@@ -3164,9 +3172,6 @@ int InitCoolMemory(void)
                      "InitCoolMemory: could not allocate cooling table %s (%.1f MB)", \
                      #name, (double) _bytes / (1024.0 * 1024.0)); \
             gizmo_request_controlled_stop(7717, _msg, __FILE__, __LINE__, __FUNCTION__); \
-        } else { \
-            /* Small read-mostly tables (~714 KB total) read heavily by device cooling kernels. */ \
-            gizmo_gpu_place_shared_device(name, _bytes, #name); \
         } \
     } while(0)
     COOLMEM(CoolTables.BetaH0,    double, NCOOLTAB + 1);
@@ -3595,6 +3600,28 @@ void InitCool(void)
 #ifdef COOL_METAL_LINES_BY_SPECIES
     LoadMultiSpeciesTables();
 #endif
+    /* Place small read-mostly cooling tables (~714 KB total) in device HBM after host
+       population completes so device cooling kernels avoid host-fabric fetches. */
+    {
+        const size_t tab_bytes = (size_t)(NCOOLTAB + 1) * sizeof(double);
+        gizmo_gpu_place_shared_device(CoolTables.BetaH0,    tab_bytes, "CoolTables.BetaH0");
+        gizmo_gpu_place_shared_device(CoolTables.BetaHep,   tab_bytes, "CoolTables.BetaHep");
+        gizmo_gpu_place_shared_device(CoolTables.AlphaHp,   tab_bytes, "CoolTables.AlphaHp");
+        gizmo_gpu_place_shared_device(CoolTables.AlphaHep,  tab_bytes, "CoolTables.AlphaHep");
+        gizmo_gpu_place_shared_device(CoolTables.Alphad,    tab_bytes, "CoolTables.Alphad");
+        gizmo_gpu_place_shared_device(CoolTables.AlphaHepp, tab_bytes, "CoolTables.AlphaHepp");
+        gizmo_gpu_place_shared_device(CoolTables.GammaeH0,  tab_bytes, "CoolTables.GammaeH0");
+        gizmo_gpu_place_shared_device(CoolTables.GammaeHe0, tab_bytes, "CoolTables.GammaeHe0");
+        gizmo_gpu_place_shared_device(CoolTables.GammaeHep, tab_bytes, "CoolTables.GammaeHep");
+        gizmo_gpu_place_shared_device(CoolTables.Betaff,    tab_bytes, "CoolTables.Betaff");
+#ifdef COOL_METAL_LINES_BY_SPECIES
+        const size_t sp_bytes = (size_t)NUM_LIVE_SPECIES_FOR_COOLTABLES * 41u * 176u * sizeof(float);
+        gizmo_gpu_place_shared_device(CoolTables.SpCoolTable0, sp_bytes, "CoolTables.SpCoolTable0");
+        if(All.ComovingIntegrationOn && CoolTables.SpCoolTable1) {
+            gizmo_gpu_place_shared_device(CoolTables.SpCoolTable1, sp_bytes, "CoolTables.SpCoolTable1");
+        }
+#endif
+    }
     /* Cooling tables are allocated via Kokkos SharedSpace (__managed__ / UVM),
        so they are automatically accessible from device. No explicit
        #pragma omp target enter data needed (and the CoolTables #define aliases

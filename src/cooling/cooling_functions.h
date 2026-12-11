@@ -243,6 +243,7 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
 #endif
 #endif
 
+    int converged = 0;
     do
     {
         niter++;
@@ -343,13 +344,13 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
         necgs = n_elec * nHcgs;
 
         double dneTHhold = DMAX(n_elec*0.01 , nenew_tolmin);
-        if(fabs(n_elec - neold) < dneTHhold) break;
+        if(fabs(n_elec - neold) < dneTHhold) { converged = 1; break; }
 
         if(niter > (MAXITER - 10)) {printf("n_elec= %g/%g/%g yh=%g nHcgs=%g niter=%d\n", n_elec,neold,nenew, yHe, nHcgs, niter);}
     }
     while(niter < MAXITER);
 
-    if(niter >= MAXITER) {printf("failed to converge in find_abundances_and_rates(): logT_input=%g  rho_input=%g  ne_input=%g target=%d ID=%ld shieldfac=%g cooling_return=%d", logT_input, rho_input, ne_input, target, (long)(long long)target, shieldfac, return_cooling_mode); endrun(13);}
+    if(!converged) {printf("failed to converge in find_abundances_and_rates(): logT_input=%g  rho_input=%g  ne_input=%g n_elec=%g neold=%g niter=%d target=%d ID=%ld shieldfac=%g cooling_return=%d\n", logT_input, rho_input, ne_input, n_elec, neold, niter, target, (long)(long long)target, shieldfac, return_cooling_mode); endrun(13);}
 
     *nH0_guess=nH0; *nHe0_guess=nHe0; *nHp_guess=nHp; *nHep_guess=nHep; *nHepp_guess=nHepp; *ne_guess=n_elec;
     const double gJH0_rad = sqrt(shieldfac) * (tables->cooling->gJH0 / 2.29e-10);

@@ -68,9 +68,7 @@ int  source_reach_map_query_leaf(const double pos[3]);
 /* Verdict on exporting query (pos, h_q) to remote top leaf `leaf` (node `leaf_node`), for a loop with neighbour types
  * `type_mask` and j-side reach scale j_reach_scale: 1 export, 0 no member of the leaf can pair with it, -1 no verdict
  * (the caller keeps the node bound).  Thread-safe. */
-/* Caller supplies `leaf_len_now`: the leaf's cube side length predicted current at All.Ti_Current
- * (since read-only Mode-B walks do not mutate Nodes[leaf_node].len). */
-int  source_reach_map_verdict(int query_leaf, int leaf, int leaf_node, double leaf_len_now, const double pos[3], double h_q,
+int  source_reach_map_verdict(int query_leaf, int leaf, int leaf_node, const double pos[3], double h_q,
                               unsigned int type_mask, double j_reach_scale);
 
 /* Post-density update (force_update_hmax): particle i now has reach `reach` and grows at `growth_rate` (0 if its radius does
