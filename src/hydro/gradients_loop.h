@@ -149,6 +149,10 @@ struct GradientsNeighborData
     int                   j;
     struct particle_data *P;
     struct gas_cell_data *CellP;
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    int *touched_list, *touched_count; /* as in GradientsDeviceContext */
+    int touched_cap, n_gas_local;
+#endif
 };
 
 /* Aux carries the legacy `GasGradDataPasser` base pointer + the current
@@ -169,6 +173,10 @@ struct GradientsAux
 struct GradientsDeviceContext : NeighborLoopDeviceContextBase
 {
     int grad_iter;
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    int *touched_list, *touched_count; /* the local cells whose pair count left zero in this pass (gradients_loop.cc) */
+    int touched_cap, n_gas_local;
+#endif
 };
 
 /* ============================================================================
@@ -177,8 +185,12 @@ struct GradientsDeviceContext : NeighborLoopDeviceContextBase
 struct GradientsSpec
 {
     static constexpr const char *loop_name = "gradients";
-    static constexpr bool writeback_writes_only_own_particle = true;   /* writes its own P[i]/CellP[i] fields, passer[i] and its own accumulator only */
+    static constexpr bool writeback_writes_only_own_particle = true;   /* the writeback writes its own P[i]/CellP[i] fields, passer[i] and its own accumulator only (and, with the metal pair count, appends i to the touched list, atomically) */
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::EpsilonAtomic; /* one j-side write: CellP[j].MetalExchangeNumPairs (integer atomic_fetch_add; the first one also appends j to the touched list, whose order has no effect) */
+#else
     static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::BitwiseReadonly; /* i-side AccumData only (delegates to gradient_accumulate_neighbor: out-> + local kernel scratch); no j-write, no atomics -> threaded eval bit-identical */
+#endif
 
     /* Symmetric gas-gas topology (matches gizmo_sym_neighbor_list + the
      * legacy gradient_evaluate_gpu CSR consumer). */
@@ -187,14 +199,23 @@ struct GradientsSpec
     static constexpr mode_b_radius_policy_t  radius_policy      = MODE_B_RADIUS_DEFAULT;
 
     /* Pure i-side accumulate (writes via apply_active_writeback into host
-     * CellP[i].Gradients / GasGradDataPasser[i]). No ghost-writeback. */
+     * CellP[i].Gradients / GasGradDataPasser[i]). Ghost-writeback: see below. */
     static constexpr WritePattern   write_pattern              = WritePattern::ActiveReduceOnly;
     static constexpr SidxCacheKind  sidx_cache_kind            = SidxCacheKind::GasOnly;
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    /* the pair count of the metal exchange is written to the neighbour: Mode A returns the ghosts' counts to their
+     * home ranks (bundle in gradients_loop.cc); the hydro force loop's ghost refresh then carries the totals back */
+    static constexpr bool           uses_ghost_writeback       = true;
+    static constexpr bool           uses_ghost_write_detector  = true;
+    static void ghost_writeback_begin     (const struct neighbor_loop_args&, const struct NeighborLoopPlan&);
+    static void ghost_writeback_end       (const struct neighbor_loop_args&, const struct NeighborLoopPlan&);
+#else
     static constexpr bool           uses_ghost_writeback       = false;
     static constexpr bool           uses_ghost_write_detector  = false;
-    static constexpr bool           mode_a_hbm_ro_mirror       = true;
+    static constexpr bool           mode_a_hbm_ro_mirror       = true; /* not with the pair count: the kernel then writes neighbours */
+#endif
 
-#ifndef MHD_CONSTRAINED_GRADIENT
+#if !defined(MHD_CONSTRAINED_GRADIENT) && !defined(METALS_EXACT_PAIRWISE_EXCHANGE) /* with the pair count the kernel writes neighbours, which the audit below does not cover */
     /* run_mode_a may chunk this Spec's per-active staging. Audited safe: the
      * pair kernel reads only primitive GQuant fields; apply_active_writeback
      * writes only OUTPUT gradients (CellP[i].Gradients.*) + the separate
@@ -411,6 +432,9 @@ struct GradientsSpec
                                        const ActiveData& /*active*/)
     {
         NeighborData nb{j, ctx.P, ctx.CellP};
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+        nb.touched_list = ctx.touched_list; nb.touched_count = ctx.touched_count; nb.touched_cap = ctx.touched_cap; nb.n_gas_local = ctx.n_gas_local;
+#endif
         return nb;
     }
 
@@ -428,6 +452,9 @@ struct GradientsSpec
 #if defined(HYDRO_MULTIFLUID)
         if (!same_lagrangian_fluid_id(active.FluidType, neighbor.P[neighbor.j].FluidType)) return;
 #endif
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+        const int n_pairs_before = accum.MetalExchangeNumPairs;
+#endif
         struct kernel_GasGrad kernel;
         kernel.h_i = active.local.KernelRadius;
         gradient_accumulate_neighbor(
@@ -436,6 +463,14 @@ struct GradientsSpec
             active.sph_gradients_flag_i, active.V_i,
             active.hinv, active.hinv3, active.hinv4, active.kernel_mode_i,
             neighbor.P, neighbor.CellP);
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+        /* both cells of the pair: an upper bound on the metal exchange evaluations touching each. The first count of a local cell records it. */
+        if(accum.MetalExchangeNumPairs != n_pairs_before && Kokkos::atomic_fetch_add(&neighbor.CellP[neighbor.j].MetalExchangeNumPairs, 1) == 0
+           && neighbor.j < neighbor.n_gas_local && neighbor.touched_count) {
+            const int slot = Kokkos::atomic_fetch_add(neighbor.touched_count, 1);
+            if(slot < neighbor.touched_cap) {neighbor.touched_list[slot] = neighbor.j;}
+        }
+#endif
 #if defined(CBE_INTEGRATOR_ON_GAS_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
         const int j = neighbor.j;
         if(kernel.r > 0 && kernel.r < kernel.h_i && kernel.wk_i != 0
@@ -619,6 +654,9 @@ struct GradientsSpec
 #endif
 
         MERGE_MAX(MaxDistance);
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+        MERGE_ADD(MetalExchangeNumPairs);
+#endif
 
 #if defined(CBE_INTEGRATOR_ON_GAS_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
         for(int ka = 0; ka < 3; ka++)

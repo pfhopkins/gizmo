@@ -280,6 +280,9 @@ extern struct gas_cell_data
 #if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))
     MyFloat Dyield[NUM_METAL_SPECIES];
 #endif
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    int MetalExchangeNumPairs; /*!< pair evaluations that can touch this cell in this hydro pass, counted in the gradient pass: divides the cell's holding in the debit bound */
+#endif
     
 #ifdef HYDRO_SPH
     MyDouble DrkernHydroSumFactor;   /* for 'traditional' SPH, we need the SPH hydro-element volume estimator */
@@ -648,6 +651,9 @@ extern struct gas_cell_data
 #endif
 
     /* ---- member functions for derived quantities ---- */
+#if defined(METALS_EXACT_PAIRWISE_EXCHANGE) && defined(HYDRO_MESHLESS_FINITE_VOLUME)
+    GIZMO_GPU_FUNCTION inline double mass_of_metals() const {return DMAX(MassTrue + dMass, 0.01*MassTrue);} /*!< the metal mass of a cell is Metallicity times this: its mass once the pending exchange is in, as the limiter in do_the_kick leaves it */
+#endif
     GIZMO_GPU_FUNCTION inline double nHcgs() const {return HYDROGEN_MASSFRAC * Density * All.cf_a3inv * UNIT_DENSITY_IN_CGS / PROTONMASS_CGS;} /*!< hydrogen number density in cgs */
 #ifdef EOS_ELASTIC
     GIZMO_GPU_FUNCTION inline double strength_fraction() const { /*!< the strength fraction of the predicted state, as the forces see it (1 without thermal softening) */
