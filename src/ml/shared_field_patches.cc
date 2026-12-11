@@ -13,6 +13,7 @@
 #include <unordered_map>
 #include <algorithm>
 
+#include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "../mesh/kernel.h"
@@ -111,7 +112,7 @@ static inline bool is_sfp_eligible(int i)
 #ifdef COUNT_MASS_IN_GRAVTREE
     return false;
 #endif
-#if defined(RT_USE_TREECOL_FOR_NH) || defined(SINK_SEED_FROM_LOCALGAS_TOTALMENCCRITERIA) || \
+#if defined(RT_USE_TREECOL_FOR_NH) || \
     defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) || defined(SPECIAL_POINT_MOTION) || \
     (defined(SINGLE_STAR_TIMESTEPPING) && (SINGLE_STAR_TIMESTEPPING > 0))
     return false;
@@ -673,19 +674,7 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
     return n_fallback;
 }
 
-/* Called after gravtree.cc's post-walk finalization loop: ensures synthesized targets never
- * extrapolate with a zero GravJerk on a later ADAPTIVE_TREEFORCE_UPDATE step. */
-void ml_sfp_post_finalize(void)
-{
-#ifdef ADAPTIVE_TREEFORCE_UPDATE
-    for(int idx : g_synthesized_indices) {
-        P[idx].time_since_last_treeforce = 1.0e30;
-    }
-    g_synthesized_indices.clear();
-#endif
-}
-
-void ml_sfp_finalize(void)
+static void ml_sfp_print_summary(void)
 {
     long long loc[6] = {g_stat_patches_tot, g_stat_patches_acc, g_stat_patches_rej,
                         g_stat_walks_saved, g_stat_walks_anchors, g_stat_walks_fallb};
@@ -697,6 +686,29 @@ void ml_sfp_finalize(void)
                glob[0], glob[1], glob[2], glob[3], glob[4], glob[5]);
         fflush(stdout);
     }
+}
+
+/* Called after gravtree.cc's post-walk finalization loop: ensures synthesized targets never
+ * extrapolate with a zero GravJerk on a later ADAPTIVE_TREEFORCE_UPDATE step, and emits
+ * periodic cumulative telemetry so wall-killed HPC runs always report patch statistics. */
+void ml_sfp_post_finalize(void)
+{
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+    for(int idx : g_synthesized_indices) {
+        P[idx].time_since_last_treeforce = 1.0e30;
+    }
+    g_synthesized_indices.clear();
+#endif
+    static long long g_sfp_post_calls = 0;
+    g_sfp_post_calls++;
+    if(g_sfp_post_calls == 1 || (g_sfp_post_calls % 250) == 0) {
+        ml_sfp_print_summary();
+    }
+}
+
+void ml_sfp_finalize(void)
+{
+    ml_sfp_print_summary();
 }
 
 #else /* !COMPUTE_TIDAL_TENSOR_IN_GRAVTREE */
