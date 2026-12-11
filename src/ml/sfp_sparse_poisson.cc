@@ -61,7 +61,7 @@ constexpr double SPP_MIN_EIG_3D    = 0.05;  /* 3D directional support floor (rej
 constexpr double SPP_MAX_PHI_REL   = 0.05;  /* holdout Potential consistency tolerance */
 constexpr double SPP_OCT_CLUMP_FAC = 10.0;  /* all-source octree sub-node overdensity veto */
 constexpr double SPP_THROTTLE_EMA  = 0.45;  /* promote low-acceptance sparse levels upward on rank */
-#if defined(GPU_TREE_PASSES_ON_DEVICE)
+#if defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE
 constexpr int    SPP_MIN_RANK_CAND = 2048;  /* skip latency-bound tiny GPU steps where fallback doubles launch cost */
 #else
 constexpr int    SPP_MIN_RANK_CAND = SPP_MIN_POP;
@@ -420,6 +420,7 @@ static const double SPP_ERR_EDGES[SPP_N_ERR_BINS - 1] = {0.01, 0.02, 0.05, 0.10,
 struct SppPending
 {
     bool active = false;
+    bool ran_select = false;
     long long cand = 0, tot = 0, acc = 0, rej = 0;
     long long pre_vox = 0, pre_3d = 0, pre_oct = 0;
     long long saved = 0, anch = 0, fallb = 0;
@@ -586,6 +587,7 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
         g_pend.t_sel = timediff(t0, my_second());
         return;
     }
+    g_pend.ran_select = true;
 
     struct CubeRun { size_t s, e; int ptype; };
     struct CubeOut {
@@ -595,8 +597,9 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
     };
     std::vector<CubeRun> runs;
     std::vector<CubeOut> outs;
-    bool probe_used[6][SPP_N_LEVELS] = {{false}};
+    std::vector<CubeRun> throttled[6];
     const bool probe_step = (((g_sel_calls + 1) & 63) == 0);
+    const long long probe_epoch = (g_sel_calls + 1) >> 6;
 
     for(int lvl = 0; lvl < SPP_N_LEVELS && (int)g_keys.size() >= SPP_MIN_POP; lvl++) {
         if(lvl > 0) {
@@ -620,6 +623,7 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
         std::sort(g_keys.begin(), g_keys.end(), spp_key_less);
         g_left.clear();
         runs.clear();
+        for(int pt = 0; pt < 6; pt++) {throttled[pt].clear();}
         const size_t nk = g_keys.size();
         size_t s = 0;
         while(s < nk) {
@@ -634,16 +638,27 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
             const int ptype = (g_keys[s].tag >> 17) & 0x7;
             if(ptype >= 0 && ptype < 6 &&
                g_ema_seen[ptype][lvl] >= 16 && g_ema_acc[ptype][lvl] < SPP_THROTTLE_EMA) {
-                if(!probe_step || probe_used[ptype][lvl]) {
-                    /* Low-acceptance level on this rank: promote particles upward to coarser smooth scale. */
-                    for(size_t j = s; j < e; j++) {g_left.push_back(g_keys[j]);}
-                    s = e;
-                    continue;
-                }
-                probe_used[ptype][lvl] = true;
+                throttled[ptype].push_back(CubeRun{s, e, ptype});
+                s = e;
+                continue;
             }
             runs.push_back(CubeRun{s, e, ptype});
             s = e;
+        }
+        /* Rotate the single recovery probe across throttled cubes so low-coordinate hostile cubes
+         * cannot permanently pin a throttled level; promote all other throttled cubes upward. */
+        for(int pt = 0; pt < 6; pt++) {
+            const size_t nt = throttled[pt].size();
+            if(nt == 0) {continue;}
+            const size_t probe_idx = probe_step ? (size_t)(probe_epoch % (long long)nt) : nt;
+            for(size_t ti = 0; ti < nt; ti++) {
+                const CubeRun &tr = throttled[pt][ti];
+                if(ti == probe_idx) {
+                    runs.push_back(tr);
+                } else {
+                    for(size_t j = tr.s; j < tr.e; j++) {g_left.push_back(g_keys[j]);}
+                }
+            }
         }
 
         const int n_runs = (int)runs.size();
@@ -1190,7 +1205,7 @@ void ml_sfp_sparse_post_finalize(void)
     g_calls++;
     long long loc_c[2] = {0, 0};
     if(g_pend.active) {
-        g_sel_calls++;
+        if(g_pend.ran_select) {g_sel_calls++;}
         loc_c[0] = g_pend.cand;
         loc_c[1] = g_pend.cand - g_pend.saved;
         g_stat_cand     += g_pend.cand;
