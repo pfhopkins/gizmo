@@ -12,6 +12,9 @@
 #ifdef ML_LOCAL_ISLANDS
 #include "../ml/local_islands.h"
 #endif
+#ifdef ML_DEEP_ORBIT
+#include "../ml/deep_orbit.h"
+#endif
 #include "../core/wakeup_sidecar.h"
 #include "../mesh/kernel.h"
 #if defined(DM_SIDM)
@@ -63,6 +66,9 @@ void find_timesteps(void)
 
 #ifdef ML_LOCAL_ISLANDS
     ml_local_islands_prepare_step(dt_displacement);
+#endif
+#ifdef ML_DEEP_ORBIT
+    ml_deep_orbit_prepare_step();
 #endif
 
 #ifdef DIVBCLEANING_DEDNER
@@ -215,6 +221,16 @@ void find_timesteps(void)
             if(isl_bin > 0 && isl_bin < TIMEBINS && TimeBinActive[isl_bin])
             {
                 bin = isl_bin;
+                ti_step = GET_INTEGERTIME_FROM_TIMEBIN(bin);
+            }
+        }
+#endif
+#ifdef ML_DEEP_ORBIT
+        {
+            const int do_bin = ml_deep_orbit_maybe_promote_bin(i, bin);
+            if(do_bin > 0 && do_bin < TIMEBINS && TimeBinActive[do_bin])
+            {
+                bin = do_bin;
                 ti_step = GET_INTEGERTIME_FROM_TIMEBIN(bin);
             }
         }

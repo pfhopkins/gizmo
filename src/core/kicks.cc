@@ -11,6 +11,9 @@
 #ifdef ML_LOCAL_ISLANDS
 #include "../ml/local_islands.h"
 #endif
+#ifdef ML_DEEP_ORBIT
+#include "../ml/deep_orbit.h"
+#endif
 #include "timestep_functions.h" /* apply_special_boundary_conditions_P */
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
 #include "../eos/cosmic_ray_fluid/cosmic_ray_functions.h"
@@ -682,6 +685,13 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
         if(ml_local_islands_is_member_active(i))
         {
             dp += (P[i].ML_IslandExtAccel - P[i].GravAccel) * (mass_pred * dt_gravkick);
+        }
+#endif
+#ifdef ML_DEEP_ORBIT
+        if((mode == 0 && ml_deep_orbit_is_opening_member(i)) ||
+           (mode == 1 && ml_deep_orbit_is_closing_member(i)))
+        {
+            dp -= P[i].GravAccel * (mass_pred * dt_gravkick);
         }
 #endif
 #ifdef HERMITE_INTEGRATION

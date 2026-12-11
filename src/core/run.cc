@@ -24,6 +24,9 @@
 #ifdef ML_LOCAL_ISLANDS
 #include "../ml/local_islands.h"
 #endif
+#ifdef ML_DEEP_ORBIT
+#include "../ml/deep_orbit.h"
+#endif
 
 
 /*! \file run.c
@@ -360,6 +363,9 @@ void run(void)
 #ifdef ML_LOCAL_ISLANDS
         ml_local_islands_open_windows();
 #endif
+#ifdef ML_DEEP_ORBIT
+        ml_deep_orbit_open_windows();
+#endif
         /* The kept neighbour index follows the kicked velocities before anything drifts on them. Every
            velocity change since the last kick -- the second half-kick and the end-of-step writers (winds,
            cooling back-reaction, sink drag) -- was to these same synchronous particles. */
@@ -390,6 +396,9 @@ void run(void)
 #endif
 #ifdef ML_LOCAL_ISLANDS
         ml_local_islands_close_due_windows();
+#endif
+#ifdef ML_DEEP_ORBIT
+        ml_deep_orbit_close_due_windows();
 #endif
         cpu_charge(CPU_DRIFT, measure_time());
         {   /* new sync point: the gas SIDX is kept across the drift (every walk
@@ -464,6 +473,9 @@ void run(void)
          * are exactly the ones the reused tree was standing on, only the tree itself is fresher. */
         if(domain_cadence_reached || DomainReconstructFlag)
         {
+#ifdef ML_DEEP_ORBIT
+            ml_deep_orbit_before_domain_decomp();
+#endif
             /* Under lazy-drift mode, move_particles only drifted ActiveParticleList;
              * non-active particles are still at their previous Ti_current. Domain
              * decomposition redistributes particles based on P[].Pos, and the
@@ -483,6 +495,9 @@ void run(void)
 #endif
             {domain_Decomposition(0, 0, 1, 1);}  /* full decomposition needed */
             domain_arm_step_prepay(0);
+#ifdef ML_DEEP_ORBIT
+            ml_deep_orbit_after_domain_decomp();
+#endif
             /* Cleared here rather than inside the decomposition, because the request is made to
                this loop: group finding raises it and then runs decompositions of its own, which
                would otherwise consume it and leave the tree storage it later frees unclaimed. */

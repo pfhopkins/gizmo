@@ -1338,6 +1338,12 @@ GPU_OBJS += ml/sfp_sparse_poisson.o
 INCL     += ml/sfp_sparse_poisson.h
 endif
 
+# multi-center on-the-fly learned potential deep-rung orbit accelerator (ML_DEEP_ORBIT)
+ifneq (,$(filter ML_DEEP_ORBIT,$(CONFIGVARS)))
+GPU_OBJS += ml/deep_orbit.o
+INCL     += ml/deep_orbit.h
+endif
+
 # history-based subhalo finder (SUBFIND_HBT): host driver, Kokkos kernels of the unbinding in a device object
 ifeq (SUBFIND_HBT,$(findstring SUBFIND_HBT,$(CONFIGVARS)))
 INCL     += structure/hbt/hbt_key.h
@@ -1562,6 +1568,8 @@ ml/local_islands.o: ml/local_islands.cc $(INCL) $(CONFIG) compile_time_info.cc
 ml/shared_field_patches.o: ml/shared_field_patches.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 ml/sfp_sparse_poisson.o: ml/sfp_sparse_poisson.cc $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+ml/deep_orbit.o: ml/deep_orbit.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 structure/hbt/hbt_kokkos.o: structure/hbt/hbt_kokkos.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
