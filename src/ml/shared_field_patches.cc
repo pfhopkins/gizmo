@@ -17,6 +17,7 @@
 
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
+#include "../gravity/gravity_box_distance.h"
 #include "../core/proto.h"
 #include "../mesh/kernel.h"
 #if defined(PMGRID) && defined(PM_PLACEHIGHRESREGION)
@@ -37,7 +38,7 @@ constexpr int    ML_SFP_N_HOLD       = 2;       /* walked holdout anchors per pa
 constexpr int    ML_SFP_N_ANCH       = ML_SFP_N_FIT + ML_SFP_N_HOLD;
 constexpr int    ML_SFP_N_PARAMS     = 34;      /* degree 1..4 scalar-potential monomials in 3D */
 constexpr int    ML_SFP_MAX_LEVELS   = 2;       /* hierarchical cube widths: L=0 (0.20*h) and L=1 (0.40*h), both strictly inside softening core */
-constexpr double ML_SFP_PATCH_FRAC   = 0.20;    /* base L=0 cube width = 0.20 * h_soft (Codex r19 verified sweet spot) */
+constexpr double ML_SFP_PATCH_FRAC   = 0.20;    /* base L=0 cube width = 0.20 * h_soft (deep inside softening core) */
 constexpr double ML_SFP_ACC_TOL      = 0.005;   /* holdout max |da| / a_rms */
 constexpr double ML_SFP_TID_TOL      = 0.020;   /* holdout max ||dT||_F / T_rms */
 constexpr double ML_SFP_COND_MAX     = 1.0e5;   /* max SVD condition number of 72x34 design matrix */
@@ -121,6 +122,22 @@ static double    g_time_sel           = 0.0;
 static double    g_time_fit           = 0.0;
 static double    g_time_fb            = 0.0;
 
+struct SfpPendingAttempt
+{
+    bool      active = false;
+    long long elig = 0, unpatched = 0;
+    long long tot = 0, acc = 0, rej = 0, saved = 0, anch = 0, fallb = 0;
+    long long r_nan = 0, r_sink = 0, r_svd = 0, r_phi = 0, r_jerk = 0, r_acc = 0, r_tid = 0, r_jguard = 0;
+    long long lvl_acc[ML_SFP_MAX_LEVELS] = {0};
+    long long lvl_rej[ML_SFP_MAX_LEVELS] = {0};
+    double    ema_acc_next[6][ML_SFP_MAX_LEVELS] = {{0}};
+    long long ema_seen_next[6][ML_SFP_MAX_LEVELS] = {{0}};
+    bool      has_ema_next = false;
+    double    t_sel = 0.0, t_fit = 0.0, t_fb = 0.0;
+};
+
+static SfpPendingAttempt g_pending;
+
 static inline int64_t sfp_floor_div2(int64_t v)
 {
     return (v >= 0) ? (v >> 1) : ((v - 1) / 2);
@@ -143,9 +160,14 @@ static inline Vec3<double> sfp_min_image(const Vec3<double> &a, const Vec3<doubl
     double dx = a[0] - b[0];
     double dy = a[1] - b[1];
     double dz = a[2] - b[2];
-#ifdef BOX_PERIODIC
-    NEAREST_XYZ(dx, dy, dz, -1);
-#endif
+    gravity_box_nearest_image(dx, dy, dz, -1);
+    return Vec3<double>{dx, dy, dz};
+}
+
+static inline Vec3<double> sfp_wrap_vec(const Vec3<double> &v)
+{
+    double dx = v[0], dy = v[1], dz = v[2];
+    gravity_box_nearest_image(dx, dy, dz, -1);
     return Vec3<double>{dx, dy, dz};
 }
 
@@ -162,6 +184,11 @@ static inline bool is_sfp_eligible(int i)
 #endif
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
     if(t == 3) {return false;}
+#endif
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    /* Type-4 walks also publish acc_of_nearest_special, StellarDilationCharAccel, and
+     * StellarDilationBoundWeight consumed later in gravtree.cc; do not bypass Type 4 here. */
+    if(t == 4) {return false;}
 #endif
 #ifdef COUNT_MASS_IN_GRAVTREE
     return false;
@@ -289,11 +316,16 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
     init_ema();
     g_patches.clear();
     g_synthesized_indices.clear();
-    g_sel_calls++;
+    g_pending = SfpPendingAttempt{};
+
+    /* Skip Step 0 (initial geometric-opening force pass before GravAccel is populated):
+     * avoids sorting full-box Step-0 active sets and prevents Step-0 rejections from poisoning L1 EMA. */
+    if(All.NumCurrentTiStep == 0) {return;}
 
     const int n_act = (int)ActiveParticleList.size();
     if(n_act < ML_SFP_MIN_POP) {return;}
 
+    g_pending.active = true;
     const double t0 = my_second();
     static constexpr double kPow2Quarter[4] = {
         1.0, 1.1892071150027210667, 1.4142135623730950488, 1.6817928305074290861
@@ -324,20 +356,19 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
     }
 
     const int n_elig = (int)g_keys.size();
-    g_stat_elig_walks += (long long)n_elig;
+    g_pending.elig = (long long)n_elig;
     if(n_elig < ML_SFP_MIN_POP) {
-        g_stat_unpatched += (long long)n_elig;
-        g_time_sel += timediff(t0, my_second());
+        g_pending.unpatched = (long long)n_elig;
+        g_pending.t_sel = timediff(t0, my_second());
         return;
     }
 
-    /* Hierarchical multi-scale coarsening cascade: L=0 (0.20*h) -> L=7 (25.6*h).
-     * Fine dense cores patch at L=0; sparser smooth galactic/halo fields coalesce at coarser L,
-     * with rank-local per-(ptype, L) EMA throttling so non-smooth coarse levels never waste fallbacks. */
+    /* Hierarchical multi-scale coarsening cascade: L=0 (0.20*h) -> L=1 (0.40*h), strictly inside
+     * the softening core, with rank-local per-(ptype, L) EMA throttling on L>=1. */
     std::vector<unsigned char> is_anch;
     std::vector<double> min_d2;
     bool probe_used[6][ML_SFP_MAX_LEVELS] = {{false}};
-    const bool probe_step = ((g_sel_calls & 63) == 0);
+    const bool probe_step = (((g_sel_calls + 1) & 63) == 0);
 
     for(int lvl = 0; lvl < ML_SFP_MAX_LEVELS && (int)g_keys.size() >= ML_SFP_MIN_POP; lvl++) {
         std::sort(g_keys.begin(), g_keys.end(), sfp_key_less);
@@ -360,7 +391,7 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
                         g_leftover.push_back(e);
                     }
                 } else {
-                    g_stat_unpatched += (long long)np;
+                    g_pending.unpatched += (long long)np;
                 }
                 run_start = run_end;
                 continue;
@@ -371,7 +402,7 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
                g_ema_seen[ptype][lvl] >= 12 && g_ema_acc[ptype][lvl] < ML_SFP_THROTTLE_EMA) {
                 if(!probe_step || probe_used[ptype][lvl]) {
                     /* Throttled coarse level on this rank: skip patching and do not promote coarser. */
-                    g_stat_unpatched += (long long)np;
+                    g_pending.unpatched += (long long)np;
                     run_start = run_end;
                     continue;
                 }
@@ -429,9 +460,9 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
         g_keys.swap(g_leftover);
     }
     if(!g_keys.empty()) {
-        g_stat_unpatched += (long long)g_keys.size();
+        g_pending.unpatched += (long long)g_keys.size();
     }
-    g_time_sel += timediff(t0, my_second());
+    g_pending.t_sel = timediff(t0, my_second());
 }
 
 /* Called right after the primary Ewald_iter == 0 walk finishes, BEFORE All.G / PM / analytic finalization.
@@ -484,7 +515,7 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
 
 #ifdef SINK_CALC_DISTANCES
         /* Min_xyz_to_Sink = x_SINK - x_i (see forcetree.cc:3540, gravtree_force_kernel.h:1415),
-         * so for x_i = x_0 + dx_rel, Min_xyz_to_Sink(i) = xyz_sink0 - dx_rel. */
+         * so for x_i = x_0 + dx_rel, Min_xyz_to_Sink(i) = gravity_wrap(xyz_sink0 - dx_rel). */
         const double d_sink0 = P[i0].Min_Distance_to_Sink;
         const Vec3<double> xyz_sink0 = P[i0].Min_xyz_to_Sink;
         const bool has_any_sink = (d_sink0 < 0.5 * MAX_REAL_NUMBER && std::isfinite(d_sink0));
@@ -493,8 +524,8 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
             for(int a = 1; sink_ok && a < ML_SFP_N_ANCH; a++) {
                 const int idx = pe.anchors[a];
                 if(!(P[idx].Min_Distance_to_Sink > 5.0 * scale)) {sink_ok = false; break;}
-                const Vec3<double> pred_xyz = xyz_sink0 - sfp_min_image(P[idx].Pos, x0);
-                if((P[idx].Min_xyz_to_Sink - pred_xyz).norm() > 0.01 * d_sink0) {sink_ok = false; break;}
+                const Vec3<double> pred_xyz = sfp_wrap_vec(xyz_sink0 - sfp_min_image(P[idx].Pos, x0));
+                if(sfp_wrap_vec(P[idx].Min_xyz_to_Sink - pred_xyz).norm() > 0.01 * d_sink0) {sink_ok = false; break;}
             }
             if(!sink_ok) {rej_reason = 2;}
         }
@@ -545,7 +576,9 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
             if(!solve_spd_jacobi(ATA, ATb, coef, cond)) {rej_reason = 3;}
         }
 
-        /* Verify against the 2 independent holdout anchors (acceleration, tidal tensor, and potential/jerk if enabled)! */
+        /* Verify against the 2 independent holdout anchors (evaluate phi/acc/tid independently
+         * so overlapping failure counters never mask concurrent failures). */
+        unsigned int holdout_fail_mask = 0u; /* bit0=phi, bit1=jerk, bit2=acc, bit3=tid */
 #ifdef EVALPOTENTIAL
         double phi0 = 0.0;
         if(rej_reason == 0) {
@@ -565,7 +598,7 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
             }
             phi0 = phi0_sum / (double)ML_SFP_N_FIT;
             const double phi_rms = sqrt(std::max(phi_rms2 / (double)ML_SFP_N_FIT, 1.0e-30));
-            for(int h_k = ML_SFP_N_FIT; rej_reason == 0 && h_k < ML_SFP_N_ANCH; h_k++) {
+            for(int h_k = ML_SFP_N_FIT; h_k < ML_SFP_N_ANCH; h_k++) {
                 const int idx = pe.anchors[h_k];
                 const Vec3<double> u = sfp_min_image(P[idx].Pos, x0) * inv_scale;
                 double Pval[ML_SFP_N_PARAMS], G[3][ML_SFP_N_PARAMS], H[6][ML_SFP_N_PARAMS];
@@ -577,7 +610,7 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
                 const double phi_self = P[idx].Mass * kernel_gravity(0.0, hinv, hinv*hinv*hinv, -1);
                 const double phi_pred = (phi0 - scale * psi) - phi_self;
                 const double ep = fabs(phi_pred - P[idx].Potential) / phi_rms;
-                if(!std::isfinite(ep) || ep > ML_SFP_ACC_TOL) {rej_reason = 4;}
+                if(!std::isfinite(ep) || ep > ML_SFP_ACC_TOL) {holdout_fail_mask |= 1u; break;}
             }
         }
 #endif
@@ -663,14 +696,13 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
             }
             jerk_ok = jok;
 #if !defined(ADAPTIVE_TREEFORCE_UPDATE)
-            /* Without ATFU, GravJerk is only consumed by Hermite (already excluded) or diagnostics;
-             * if ADAPTIVE_TREEFORCE_UPDATE is off and nothing else guards it, reject on bad jerk. */
-            if(!jerk_ok) {rej_reason = 5;}
+            if(!jerk_ok) {holdout_fail_mask |= 2u;}
 #endif
         }
 #endif
         if(rej_reason == 0) {
             double max_ea = 0.0, max_eT = 0.0;
+            bool bad_a = false, bad_T = false;
             for(int h_k = ML_SFP_N_FIT; h_k < ML_SFP_N_ANCH; h_k++) {
                 const int idx = pe.anchors[h_k];
                 const Vec3<double> u = sfp_min_image(P[idx].Pos, x0) * inv_scale;
@@ -691,8 +723,7 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
                 const double day = ap[1] - P[idx].GravAccel[1];
                 const double daz = ap[2] - P[idx].GravAccel[2];
                 const double ea = sqrt(dax*dax + day*day + daz*daz) / a_rms;
-                if(!std::isfinite(ea)) {rej_reason = 6; break;}
-                if(ea > max_ea) {max_ea = ea;}
+                if(!std::isfinite(ea)) {bad_a = true;} else if(ea > max_ea) {max_ea = ea;}
 
                 const double dt00 = hp[0]*inv_scale - T_self - P[idx].tidal_tensorps[0][0];
                 const double dt11 = hp[1]*inv_scale - T_self - P[idx].tidal_tensorps[1][1];
@@ -701,13 +732,11 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
                 const double dt02 = hp[4]*inv_scale - P[idx].tidal_tensorps[0][2];
                 const double dt12 = hp[5]*inv_scale - P[idx].tidal_tensorps[1][2];
                 const double eT = sqrt(dt00*dt00 + dt11*dt11 + dt22*dt22 + 2.0*(dt01*dt01 + dt02*dt02 + dt12*dt12)) / T_rms;
-                if(!std::isfinite(eT)) {rej_reason = 7; break;}
-                if(eT > max_eT) {max_eT = eT;}
+                if(!std::isfinite(eT)) {bad_T = true;} else if(eT > max_eT) {max_eT = eT;}
             }
-            if(rej_reason == 0) {
-                if(!(max_ea <= ML_SFP_ACC_TOL)) {rej_reason = 6;}
-                else if(!(max_eT <= ML_SFP_TID_TOL)) {rej_reason = 7;}
-            }
+            if(bad_a || !(max_ea <= ML_SFP_ACC_TOL)) {holdout_fail_mask |= 4u;}
+            if(bad_T || !(max_eT <= ML_SFP_TID_TOL)) {holdout_fail_mask |= 8u;}
+            if(holdout_fail_mask != 0u) {rej_reason = 4;}
         }
 
         if(rej_reason != 0) {
@@ -715,10 +744,12 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
             if(rej_reason == 1)      {r_nan++;}
             else if(rej_reason == 2) {r_sink++;}
             else if(rej_reason == 3) {r_svd++;}
-            else if(rej_reason == 4) {r_phi++;}
-            else if(rej_reason == 5) {r_jerk++;}
-            else if(rej_reason == 6) {r_acc++;}
-            else                     {r_tid++;}
+            else {
+                if(holdout_fail_mask & 1u) {r_phi++;}
+                if(holdout_fail_mask & 2u) {r_jerk++;}
+                if(holdout_fail_mask & 4u) {r_acc++;}
+                if(holdout_fail_mask & 8u) {r_tid++;}
+            }
             for(int idx : pe.skipped) {processed_flag[idx] = 0;}
             n_fallback += (int)pe.skipped.size();
             s_fallb += (long long)pe.skipped.size();
@@ -784,7 +815,7 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
 #endif
 #ifdef SINK_CALC_DISTANCES
             if(has_any_sink) {
-                const Vec3<double> dxyz = xyz_sink0 - dx_rel;
+                const Vec3<double> dxyz = sfp_wrap_vec(xyz_sink0 - dx_rel);
                 P[idx].Min_xyz_to_Sink = dxyz;
                 P[idx].Min_Distance_to_Sink = dxyz.norm();
             } else {
@@ -805,40 +836,49 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
         }
 #endif
     }
+    /* Stage attempt-local EMA & telemetry updates in g_pending; committed only in ml_sfp_post_finalize()
+     * once the import-completeness block accepts the pass (LET retries cleanly discard abandoned attempts). */
+    for(int t = 0; t < 6; t++) {
+        for(int l = 0; l < ML_SFP_MAX_LEVELS; l++) {
+            g_pending.ema_acc_next[t][l] = g_ema_acc[t][l];
+            g_pending.ema_seen_next[t][l] = g_ema_seen[t][l];
+        }
+    }
     for(int p = 0; p < n_patches; p++) {
         const int lvl = g_patches[p].level;
         const int pt  = g_patches[p].ptype;
         const bool acc = (patch_accepted[p] != 0);
         if(lvl >= 0 && lvl < ML_SFP_MAX_LEVELS) {
-            if(acc) {g_stat_lvl_acc[lvl]++;} else {g_stat_lvl_rej[lvl]++;}
+            if(acc) {g_pending.lvl_acc[lvl]++;} else {g_pending.lvl_rej[lvl]++;}
             if(pt >= 0 && pt < 6) {
-                g_ema_seen[pt][lvl]++;
-                g_ema_acc[pt][lvl] = 0.90 * g_ema_acc[pt][lvl] + 0.10 * (acc ? 1.0 : 0.0);
+                g_pending.ema_seen_next[pt][lvl]++;
+                g_pending.ema_acc_next[pt][lvl] = 0.90 * g_pending.ema_acc_next[pt][lvl] + 0.10 * (acc ? 1.0 : 0.0);
             }
         }
     }
-    g_stat_patches_tot   += s_tot;
-    g_stat_patches_acc   += s_acc;
-    g_stat_patches_rej   += s_rej;
-    g_stat_walks_saved   += s_saved;
-    g_stat_walks_anchors += s_anch;
-    g_stat_walks_fallb   += s_fallb;
-    g_stat_rej_nan       += r_nan;
-    g_stat_rej_sink      += r_sink;
-    g_stat_rej_svd       += r_svd;
-    g_stat_rej_phi       += r_phi;
-    g_stat_rej_jerk      += r_jerk;
-    g_stat_rej_acc       += r_acc;
-    g_stat_rej_tid       += r_tid;
-    g_stat_jerk_guard    += r_jguard;
+    g_pending.has_ema_next = true;
+    g_pending.tot      = s_tot;
+    g_pending.acc      = s_acc;
+    g_pending.rej      = s_rej;
+    g_pending.saved    = s_saved;
+    g_pending.anch     = s_anch;
+    g_pending.fallb    = s_fallb;
+    g_pending.r_nan    = r_nan;
+    g_pending.r_sink   = r_sink;
+    g_pending.r_svd    = r_svd;
+    g_pending.r_phi    = r_phi;
+    g_pending.r_jerk   = r_jerk;
+    g_pending.r_acc    = r_acc;
+    g_pending.r_tid    = r_tid;
+    g_pending.r_jguard = r_jguard;
     g_patches.clear();
-    g_time_fit += timediff(t0, my_second());
+    g_pending.t_fit = timediff(t0, my_second());
     return n_fallback;
 }
 
 void ml_sfp_record_fallback_time(double dt_sec)
 {
-    g_time_fb += dt_sec;
+    g_pending.t_fb += dt_sec;
 }
 
 static void ml_sfp_print_summary(void)
@@ -882,6 +922,41 @@ static void ml_sfp_print_summary(void)
  * periodic cumulative telemetry so wall-killed HPC runs always report patch statistics. */
 void ml_sfp_post_finalize(void)
 {
+    if(g_pending.active) {
+        g_sel_calls++;
+        g_stat_elig_walks    += g_pending.elig;
+        g_stat_unpatched     += g_pending.unpatched;
+        g_stat_patches_tot   += g_pending.tot;
+        g_stat_patches_acc   += g_pending.acc;
+        g_stat_patches_rej   += g_pending.rej;
+        g_stat_walks_saved   += g_pending.saved;
+        g_stat_walks_anchors += g_pending.anch;
+        g_stat_walks_fallb   += g_pending.fallb;
+        g_stat_rej_nan       += g_pending.r_nan;
+        g_stat_rej_sink      += g_pending.r_sink;
+        g_stat_rej_svd       += g_pending.r_svd;
+        g_stat_rej_phi       += g_pending.r_phi;
+        g_stat_rej_jerk      += g_pending.r_jerk;
+        g_stat_rej_acc       += g_pending.r_acc;
+        g_stat_rej_tid       += g_pending.r_tid;
+        g_stat_jerk_guard    += g_pending.r_jguard;
+        for(int l = 0; l < ML_SFP_MAX_LEVELS; l++) {
+            g_stat_lvl_acc[l] += g_pending.lvl_acc[l];
+            g_stat_lvl_rej[l] += g_pending.lvl_rej[l];
+        }
+        if(g_pending.has_ema_next) {
+            for(int t = 0; t < 6; t++) {
+                for(int l = 0; l < ML_SFP_MAX_LEVELS; l++) {
+                    g_ema_acc[t][l] = g_pending.ema_acc_next[t][l];
+                    g_ema_seen[t][l] = g_pending.ema_seen_next[t][l];
+                }
+            }
+        }
+        g_time_sel += g_pending.t_sel;
+        g_time_fit += g_pending.t_fit;
+        g_time_fb  += g_pending.t_fb;
+        g_pending = SfpPendingAttempt{};
+    }
 #ifdef ADAPTIVE_TREEFORCE_UPDATE
     for(int idx : g_synthesized_indices) {
         P[idx].time_since_last_treeforce = 1.0e30;
