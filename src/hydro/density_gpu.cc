@@ -671,15 +671,9 @@ void hydro_substep_dev_cache_release(void)
     g_substep_dev_csr_active = 0;
 }
 
-extern "C" void gizmo_gpu_device_cache_drain(void);
-
 void hydro_substep_dev_pool_trim(void)
 {
-    if(hydro_substep_dev_pool_trim_if_idle()) {
-        /* Immediately return any <= 32 MiB trimmed blocks from the generic device cache
-         * back to the runtime so subsequent tree/shared allocations see the reclaimed HBM. */
-        gizmo_gpu_device_cache_drain();
-    }
+    (void) hydro_substep_dev_pool_trim_if_idle();
 }
 
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM

@@ -1127,7 +1127,11 @@ extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
         }
         /* a class-size block under one label, so kept bytes are never booked to whichever caller first used the size */
         void *p = device_alloc_plain(device_cache_class_bytes(c), "gpu_device_cache");
-        if(!p) {gizmo_gpu_device_cache_drain(); p = device_alloc_plain(device_cache_class_bytes(c), "gpu_device_cache");}
+        if(!p) {
+            (void) hydro_substep_dev_pool_trim_if_idle();
+            gizmo_gpu_device_cache_drain();
+            p = device_alloc_plain(device_cache_class_bytes(c), "gpu_device_cache");
+        }
         if(p) {
             std::lock_guard<std::mutex> guard(g_device_cache_mutex);
             try {g_device_cache_issued[p] = c;}
@@ -1140,7 +1144,11 @@ extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
         return p;
     }
     void *p = device_alloc_plain(nbytes, label);
-    if(!p && nbytes > 0) {gizmo_gpu_device_cache_drain(); p = device_alloc_plain(nbytes, label);}
+    if(!p && nbytes > 0) {
+        (void) hydro_substep_dev_pool_trim_if_idle();
+        gizmo_gpu_device_cache_drain();
+        p = device_alloc_plain(nbytes, label);
+    }
     /* this address may once have held a class-size block released without this function: it is not one now */
     if(p) {std::lock_guard<std::mutex> guard(g_device_cache_mutex); g_device_cache_issued.erase(p);}
     return p;

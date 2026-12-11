@@ -577,57 +577,6 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
     return 1;
 }
 
-extern "C" int gpu_gravity_tree_suns_prefers_host_snapshot(void)
-{
-    if(gizmo_gpu_default_space_is_host()) {return 0;}
-#if GPU_TREE_STORAGE_PLACEMENT == GRAV_TREE_PLACEMENT_HOST
-    return 0;
-#else
-    return 1;
-#endif
-}
-
-extern "C" int gpu_gravity_tree_copy_suns_to_host(int *dst_host, int n_nodes)
-{
-    if(!dst_host || n_nodes <= 0) {return 0;}
-    if(!soa_.suns_backup || soa_capacity_ < n_nodes) {return 0;}
-    /* Pre-construct fence labels before submitting the D2H copy so no std::string allocation
-     * can throw after work is enqueued. */
-    std::string fence_label, rollback_label;
-    try {
-        fence_label.assign("gpu_gravity_tree_copy_suns_to_host");
-        rollback_label.assign("gpu_gravity_tree_copy_suns_to_host_rollback");
-    } catch(...) {
-        return 0;
-    }
-    const size_t n_ints = (size_t) n_nodes * 8;
-    Kokkos::DefaultExecutionSpace ex;
-    int copy_ok = 1;
-    try {
-        Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hv(dst_host, n_ints);
-        Kokkos::View<const int *, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dv(soa_.suns_backup, n_ints);
-        Kokkos::deep_copy(ex, hv, dv);
-        ex.fence(fence_label);
-    } catch(...) {
-        copy_ok = 0;
-    }
-    if(!copy_ok) {
-        /* Drain ex before caller may free or reuse dst_host; fail-fast if recovery fence throws. */
-        try {
-            ex.fence(rollback_label);
-        } catch(const std::exception &e) {
-            char msg[256];
-            snprintf(msg, sizeof(msg), "gpu_gravity_tree_copy_suns_to_host rollback fence failed: %s", e.what());
-            gizmo_fatal_hard_exit_reviewed(90009004, msg, __FILE__, __LINE__, __FUNCTION__);
-        } catch(...) {
-            gizmo_fatal_hard_exit_reviewed(90009004, "gpu_gravity_tree_copy_suns_to_host rollback fence failed",
-                                           __FILE__, __LINE__, __FUNCTION__);
-        }
-        return 0;
-    }
-    return 1;
-}
-
 extern "C" void gpu_gravity_tree_release(void)
 {
     free_arrays_();   /* invalidates the drift stamp (SSOT inside free_arrays_) */

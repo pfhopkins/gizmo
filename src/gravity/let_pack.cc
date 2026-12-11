@@ -65,7 +65,7 @@
 #include "forcetree.h"          /* force_tree_grow_foreign_storage */
 #include "gpu_topology_finalize.h"       /* gpu_tree_alloc_bytes / gpu_tree_free_bytes */
 #include "gpu_gravity_tree.h"            /* suns_backup: the tree's own direct-child slots; the node mirror's foreign capacity */
-#include "gpu_topology_build.h"          /* gpu_topology_build_copy_particle_topleaf */
+#include "gpu_topology_build.h"          /* gpu_topology_build_particle_topleaf_host_ptr */
 
 static void let_collect_owned_topleaves(std::vector<int> &out)
 {
@@ -334,27 +334,6 @@ static double *g_lp_val = NULL;   /* oa, soft, disp per particle */
 static int     g_lp_cap = 0;
 static int     g_let_cover_oom = 0;
 
-/* Admit whole-array device->host snapshots (particle_topleaf and suns_backup) only when
- * global active work can amortize the bulk transfer: initial setup build (Step 0 before first
- * sync point) or full/large-active-fraction steps. Sparse gravity-walk repairs reached from
- * gravtree.cc with a handful of active targets keep the existing ancestry lookup and direct
- * child-slot reads with zero whole-array D2H copies. GlobNumForceUpdate is identical on all ranks. */
-static inline int let_bulk_dev_snapshot_admitted(void)
-{
-    if(All.NumCurrentTiStep == 0 && GlobNumForceUpdate == 0) {return 1;}
-    if(All.TotNumPart <= 0) {return 0;}
-    const long long min_active = (All.TotNumPart / 16 > 1024LL) ? (All.TotNumPart / 16) : 1024LL;
-    return (GlobNumForceUpdate >= min_active) ? 1 : 0;
-}
-
-static inline int let_local_dev_snapshot_admitted(int n_local)
-{
-    if(All.NumCurrentTiStep == 0 && GlobNumForceUpdate == 0) {return 1;}
-    if(n_local <= 0 || !let_bulk_dev_snapshot_admitted()) {return 0;}
-    const long long local_min = ((long long) n_local / 16 > 1024LL) ? ((long long) n_local / 16) : 1024LL;
-    return ((long long) ActiveParticleList.size() >= local_min) ? 1 : 0;
-}
-
 static void let_payload_targets(struct LETPerRankPayload *out)
 {
     g_let_cover_oom = 0;
@@ -390,15 +369,10 @@ static void let_payload_targets(struct LETPerRankPayload *out)
 #endif
 
     /* Fast path: read the topology build's particle->topleaf table directly on CPU Kokkos
-     * builds (zero copy) or via one bulk D2H DMA on GPU builds when active work amortizes
-     * the transfer, verifying Father[] ancestry against DomainNodeIndex[pre_tl]. */
+     * builds (zero copy); GPU builds use the Father[] -> tl_lookup path directly without a
+     * whole-array pageable D2H copy + fence. */
     int *tl_lookup = NULL;
     const int *fast_pt_src = (n > 0) ? gpu_topology_build_particle_topleaf_host_ptr(n) : NULL;
-    if(!fast_pt_src && n > 0 && let_local_dev_snapshot_admitted(n)
-       && gpu_topology_build_copy_particle_topleaf(g_lp_tl, n))
-    {
-        fast_pt_src = g_lp_tl;
-    }
     const int have_fast_pt = (fast_pt_src != NULL) ? 1 : 0;
     if(!have_fast_pt)
     {
@@ -1519,8 +1493,6 @@ struct LETBucketCache {
     int                         pool_used;
 };
 static struct LETBucketCache g_let_bucket_cache = {NULL, NULL, 0, 0, 0};
-static std::vector<int> g_let_suns_host;
-static int g_let_suns_host_nodes = 0;
 #endif
 
 #if TREE_LEAF_BUCKET_SIZE > 1
@@ -1563,17 +1535,9 @@ static int let_bucket_members(int no, int head, int sib_terminator,
 {
     const int psoa = no - All.TreeNodeIndexBase;
     if(psoa < 0 || psoa >= Numnodestree) {return 0;}
-    const int *suns = NULL;
-    if(g_let_suns_host_nodes >= Numnodestree && !g_let_suns_host.empty())
-    {
-        suns = g_let_suns_host.data() + (long) psoa * 8;
-    }
-    else
-    {
-        struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
-        if(!soa || !soa->suns_backup) {return 0;}
-        suns = soa->suns_backup + (long) psoa * 8;
-    }
+    struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
+    if(!soa || !soa->suns_backup) {return 0;}
+    const int *suns = soa->suns_backup + (long) psoa * 8;
 
     int slot = -1;
     for(int k = 0; k < 8; k++) {if(suns[k] == head) {slot = k; break;}}
@@ -4297,11 +4261,6 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
      * grouped) that the pack now uses: per-topleaf refines min_dist selectivity while
      * this all-local scalar cover keeps completeness. The shared cell predicate
      * (conservative + walk-consistent) + the self-sizing foreign arena keep it safe. */
-    /* Release any retained hierarchical shared-memory window before mandatory per-particle
-     * cover and scratch growth in let_compute_local_payload() (collective; no-op with zero
-     * barrier when no mapping is retained). */
-    gizmo_mpi_allgatherv_hier_release_retained();
-
     struct LETPerRankPayload my_payload;
     let_compute_local_payload(&my_payload);
 
@@ -4343,7 +4302,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     /* Prepare cluster-cover and drift-orphan receive tables + unbucketable-particle check +
      * send-metadata arena preflight, and validate all four in ONE collective MPI_Allreduce before
      * running the cluster/orphan Allgatherv collectives. */
-    int total_clusters = 0, total_orphans = 0, any_rank_wants_suns = 0;
+    int total_clusters = 0, total_orphans = 0;
     {
         int clus_fail_local = 0, orph_fail_local = 0;
         if(g_cluster_off_cap < NTask + 1) {
@@ -4416,35 +4375,14 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
             + gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(int));
         const int meta_ok = gizmo_alloc_fits_this_rank(meta_bytes, 7) ? 1 : 0;
 
-        long long suns_want_local = 0;
-#if TREE_LEAF_BUCKET_SIZE > 1
-        if(let_local_dev_snapshot_admitted(NumPart)
-           && gpu_gravity_tree_suns_prefers_host_snapshot()
-           && gpu_topology_build_had_multi_particle_leaves()
-           && Numnodestree > 0
-           && (size_t) Numnodestree <= ((128ULL << 20) / (8 * sizeof(int)))
-           && domain_collect_owned_topleaves(NULL, 0) >= 16)
-        {
-            int n_cov_est = 0;
-            for(int r = 0; r < NTask; r++) {
-                if(r != ThisTask && all_payloads[r].has_cover) {
-                    if(++n_cov_est >= 2) {suns_want_local = 1; break;}
-                }
-            }
-        }
-#endif
-
-        long long prep_local[5] = {
+        long long prep_local[4] = {
             (long long) clus_fail_local,
             (long long) orph_fail_local,
             g_let_unbucketable,
-            meta_ok ? 0LL : 1LL,
-            suns_want_local
+            meta_ok ? 0LL : 1LL
         };
-        long long prep_all[5] = {0, 0, 0, 0, 0};
-        MPI_Allreduce(prep_local, prep_all, 5, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
-        any_rank_wants_suns = (prep_all[4] > 0) ? 1 : 0;
-        (void) any_rank_wants_suns;
+        long long prep_all[4] = {0, 0, 0, 0};
+        MPI_Allreduce(prep_local, prep_all, 4, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
         if(prep_all[0] == 2 || prep_all[1] == 2) { myfree(all_payloads); return LET_UNPACK_INTERNAL; }
         if(prep_all[0] > 0 || prep_all[1] > 0) { myfree(all_payloads); return LET_COVER_OOM; }
         if(prep_all[2] > 0)
@@ -4504,10 +4442,6 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
                                    sizeof(struct LETOrphanRecord), MPI_COMM_WORLD);
         myfree(rc);
     }
-    /* Release any retained hierarchical shared-memory gather mapping synchronously after the
-     * cover gathers finish (including empty-cover steps where pseudodata retained a mapping)
-     * so mandatory LET pack and foreign-tree allocations get full node RAM. */
-    gizmo_mpi_allgatherv_hier_release_retained();
     unsigned char **send_per_rank = (unsigned char **) mymalloc("LET_send_perrank", NTask * sizeof(unsigned char *));
     unsigned char **send_kinds_per_rank = (unsigned char **) mymalloc("LET_send_kinds", NTask * sizeof(unsigned char *));
     size_t *send_payload_bytes = (size_t *) mymalloc("LET_send_paybytes", NTask * sizeof(size_t));
@@ -4632,41 +4566,6 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         }
 #endif
     }
-#if TREE_LEAF_BUCKET_SIZE > 1
-    /* Bulk D2H snapshot of soa->suns_backup into host DRAM once per pack on GPU builds when
-     * at least one rank wants the snapshot (multi-particle leaves + non-trivial exchange work,
-     * pre-reduced in prep_all[4] above) and node physical/cgroup headroom admits it. Bypassed
-     * completely (zero copy, zero reductions) on CPU builds and GPU steps with no snapshot demand. */
-    g_let_suns_host_nodes = 0;
-    if(any_rank_wants_suns)
-    {
-        const bool want_suns_host = (!g_let_pack_oom && n_workers > 0
-                                     && let_local_dev_snapshot_admitted(NumPart)
-                                     && gpu_gravity_tree_suns_prefers_host_snapshot()
-                                     && gpu_topology_build_had_multi_particle_leaves()
-                                     && n_cover_dest >= 2 && (int) own_topleaves.size() >= 16
-                                     && Numnodestree > 0
-                                     && (size_t) Numnodestree <= ((128ULL << 20) / (8 * sizeof(int))));
-        const size_t suns_need_bytes = want_suns_host ? ((size_t) Numnodestree * 8 * sizeof(int)) : 0;
-        const int suns_host_admitted = gizmo_node_phys_and_cgroup_headroom_admits((long long) suns_need_bytes);
-        if(want_suns_host && suns_host_admitted)
-        {
-            try {
-                const size_t need_ints = (size_t) Numnodestree * 8;
-                g_let_suns_host.clear();
-                g_let_suns_host.resize(need_ints);
-                if(gpu_gravity_tree_copy_suns_to_host(g_let_suns_host.data(), Numnodestree))
-                    {g_let_suns_host_nodes = Numnodestree;}
-                else
-                    {std::vector<int>().swap(g_let_suns_host);}
-            } catch(const std::bad_alloc &) {
-                std::vector<int>().swap(g_let_suns_host);
-                g_let_suns_host_nodes = 0;
-            }
-        }
-    }
-#endif
-
     if(g_let_pack_oom || n_workers <= 0)
     {
         /* Leaf-list OOM or no scratch to pack into.  The send counts are already zero, so this rank ships nothing
@@ -4897,8 +4796,6 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
 
     /* Release temporary pack-lifetime caches in strict LIFO order before let_exchange_nodes(). */
 #if TREE_LEAF_BUCKET_SIZE > 1
-    std::vector<int>().swap(g_let_suns_host);
-    g_let_suns_host_nodes = 0;
     if(bucket_cache_alloc)
     {
         myfree(g_let_bucket_cache.pool);

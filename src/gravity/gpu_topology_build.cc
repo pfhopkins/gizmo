@@ -1619,36 +1619,6 @@ extern "C" const int *gpu_topology_build_particle_topleaf_host_ptr(int npart)
     return g_particle_topleaf;
 }
 
-extern "C" int gpu_topology_build_copy_particle_topleaf(int *dst_host, int npart)
-{
-    if(!dst_host || npart <= 0) {return 0;}
-    if(g_bfs_num_levels <= 0 || g_topleaf_data_full_npart != npart || !g_particle_topleaf) {return 0;}
-    /* Pre-construct fence labels before submitting the D2H copy so no std::string allocation
-     * can throw after work is enqueued. */
-    std::string fence_label, rollback_label;
-    try {
-        fence_label.assign("gpu_topology_copy_particle_topleaf");
-        rollback_label.assign("gpu_topology_copy_particle_topleaf_rollback");
-    } catch(...) {
-        return 0;
-    }
-    Kokkos::DefaultExecutionSpace ex;
-    int copy_ok = 1;
-    try {
-        Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hv(dst_host, (size_t) npart);
-        Kokkos::View<const int *, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dv(g_particle_topleaf, (size_t) npart);
-        Kokkos::deep_copy(ex, hv, dv);
-        ex.fence(fence_label);
-    } catch(...) {
-        copy_ok = 0;
-    }
-    if(!copy_ok) {
-        topo_drain_or_abort(ex, rollback_label, "gpu_topology_build_copy_particle_topleaf");
-        return 0;
-    }
-    return 1;
-}
-
 /* The two passes below finish a multi-particle leaf, and both divide a leaf across threads rather
  * than giving one thread the whole leaf.  That division is the point: a leaf may hold anything from
  * two particles to several thousand, and walking a long one in a single thread while its neighbours

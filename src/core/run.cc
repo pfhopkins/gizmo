@@ -100,7 +100,6 @@ int gizmo_poll_controlled_stop(void) { gizmo_collect_controlled_stop(); return g
 {
     mg_free_kept_amg_hierarchy(0);
     gizmo_kokkos_finalize();  /* must precede MPI_Finalize */
-    gizmo_mpi_allgatherv_hier_finalize();
     int mpi_init = 0, mpi_fin = 0;
     MPI_Initialized(&mpi_init);
     MPI_Finalized(&mpi_fin);
@@ -458,9 +457,6 @@ void run(void)
         }
         else if(TreeReconstructFlag)
         {
-#ifdef TRANSPORT_SUBCYCLE
-            hydro_substep_dev_pool_trim();   /* return retained transport HBM pool before tree rebuild */
-#endif
             /* Rebuild the tree, keeping the decomposition in place.  The build itself is left to
              * gravity_tree() below, which is where every build happens and which readies the
              * softenings the build reads.  The full drift is not required for the tree: it lets the
