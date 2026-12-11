@@ -36,7 +36,7 @@ constexpr int    ML_SFP_N_FIT        = 8;       /* walked fit anchors per patch 
 constexpr int    ML_SFP_N_HOLD       = 2;       /* walked holdout anchors per patch for OOD verification */
 constexpr int    ML_SFP_N_ANCH       = ML_SFP_N_FIT + ML_SFP_N_HOLD;
 constexpr int    ML_SFP_N_PARAMS     = 34;      /* degree 1..4 scalar-potential monomials in 3D */
-constexpr int    ML_SFP_MAX_LEVELS   = 8;       /* hierarchical cube widths: 0.20 * 2^L * h_soft (L=0..7 -> 0.20h..25.6h) */
+constexpr int    ML_SFP_MAX_LEVELS   = 2;       /* hierarchical cube widths: L=0 (0.20*h) and L=1 (0.40*h), both strictly inside softening core */
 constexpr double ML_SFP_PATCH_FRAC   = 0.20;    /* base L=0 cube width = 0.20 * h_soft (Codex r19 verified sweet spot) */
 constexpr double ML_SFP_ACC_TOL      = 0.005;   /* holdout max |da| / a_rms */
 constexpr double ML_SFP_TID_TOL      = 0.020;   /* holdout max ||dT||_F / T_rms */
