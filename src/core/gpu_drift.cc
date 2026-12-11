@@ -33,6 +33,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <stdint.h>
 #include <vector>
 #ifdef _OPENMP
 #include <omp.h>
@@ -61,19 +62,6 @@ static double *drift_kick_table_dev_ = NULL;
    is safe for cooling is safe for it. */
 static const int GPU_DRIFT_BATCH_SIZE = 32768;
 
-/* Drift idx[0..n_idx) to time1 on the host, the way the callers did before this
-   entry existed. Threaded because all four bulk sites already threaded their loops
-   and routing through here must not quietly serialise them; the body acts on one
-   particle with no pair coupling and no random draws, so the indices being distinct
-   is the whole of the argument. */
-static void drift_particles_host_(const int *idx, int n_idx, integertime time1)
-{
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 256) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_idx))
-#endif
-    for(int k = 0; k < n_idx; k++) {drift_particle(idx[k], time1);}
-}
-
 /* The status every exit below reports. A controlled stop is first-set-wins and is
    never cleared, so a request raised anywhere in this call -- a trapped or failed
    kernel consumed by gizmo_gpu_check_last_error, a staging buffer or table mirror
@@ -85,6 +73,222 @@ static void drift_particles_host_(const int *idx, int n_idx, integertime time1)
 static int drift_batch_status_(void)
 {
     return (gizmo_controlled_stop_local_reason() != NULL) ? 1 : 0;
+}
+
+#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY && \
+    (defined(RADTRANSFER) || defined(COSMIC_RAY_FLUID) || defined(GENERAL_RELATIVITY) || \
+     defined(EOS_ELASTIC) || defined(MHD_NON_IDEAL_EVOLVED_FLUX))
+#define GIZMO_DRIFT_USE_HBM_SLABS 1
+#else
+#define GIZMO_DRIFT_USE_HBM_SLABS 0
+#endif
+
+#if GIZMO_DRIFT_USE_HBM_SLABS
+/* Chunked HBM slab streaming for heavy multi-field drift bodies under system-memory particle
+ * storage (131k slots = ~380 MB transient HBM, allocated via gizmo_gpu_alloc_device and released
+ * on return). Lightweight physics builds (e.g. FIRE-3 hydro/MHD, REG:60-76) touch only a small
+ * fraction of P/CellP and are faster in-place over coherent C2C (~24-45 ns/part vs ~69 ns/part
+ * full-struct HBM copy); multi-field physics (RT/CR/GR/elastic/non-ideal MHD, REG:142) touch broad
+ * swaths of CellP and stall over strided C2C (~129 ns/part), where coalesced 16-byte HBM streaming
+ * is ~1.7-2x faster. Dispatch is purely structural (physics flags + >=50% slab occupancy). */
+static const int DRIFT_HBM_SLAB_N = 131072;
+static const int DRIFT_HBM_MIN_N  = 65536;
+
+struct alignas(16) DriftHbmCopy16 { uint64_t a, b; };
+
+template <typename T>
+struct DriftHbmStreamCopyFunctor {
+    T       *dst;
+    const T *src;
+    KOKKOS_INLINE_FUNCTION void operator()(const size_t i) const { dst[i] = src[i]; }
+};
+
+static inline void drift_stream_copy_hbm_(void *dst, const void *src, size_t nbytes)
+{
+    if(nbytes == 0) {return;}
+    const uintptr_t align_mask =
+        (reinterpret_cast<uintptr_t>(dst) |
+         reinterpret_cast<uintptr_t>(src) |
+         static_cast<uintptr_t>(nbytes));
+    if((align_mask & 15u) == 0u) {
+        Kokkos::parallel_for("drift_hbm_copy16",
+            Kokkos::RangePolicy<size_t>(0, nbytes >> 4),
+            DriftHbmStreamCopyFunctor<DriftHbmCopy16>{
+                static_cast<DriftHbmCopy16 *>(dst),
+                static_cast<const DriftHbmCopy16 *>(src)});
+    } else if((align_mask & 7u) == 0u) {
+        Kokkos::parallel_for("drift_hbm_copy8",
+            Kokkos::RangePolicy<size_t>(0, nbytes >> 3),
+            DriftHbmStreamCopyFunctor<uint64_t>{
+                static_cast<uint64_t *>(dst),
+                static_cast<const uint64_t *>(src)});
+    } else {
+        Kokkos::parallel_for("drift_hbm_copy1",
+            Kokkos::RangePolicy<size_t>(0, nbytes),
+            DriftHbmStreamCopyFunctor<unsigned char>{
+                static_cast<unsigned char *>(dst),
+                static_cast<const unsigned char *>(src)});
+    }
+}
+
+/* Unified HBM-streamed slab drift under system-memory particle storage:
+ * Given compacted `needs_data[0..n_need)` (distinct particle indices needing a drift), if
+ * n_need >= DRIFT_HBM_MIN_N and n_need covers at least 50% of [min_i, max_i], partition into
+ * contiguous DRIFT_HBM_SLAB_N slabs, stream P[lo..hi) into transient HBM via coalesced 16-byte
+ * loads, detect the exact highest gas slot in each slab so DM/star slabs transfer zero CellP bytes
+ * (while still covering grain-promoted gas at i >= N_gas), run unchanged drift_particle_impl in
+ * HBM, and stream back with full error checking. Returns 1 if handled, 0 to fall back in-place. */
+static int drift_particles_hbm_slabs_(const int *needs_data, int n_need,
+                                      integertime time1,
+                                      const struct DriftKickTableView &tables,
+                                      const struct EosTableView &eos_tables)
+{
+    if(gizmo_gpu_default_space_is_host() || n_need < DRIFT_HBM_MIN_N) {return 0;}
+    int min_i = needs_data[0], max_i = needs_data[0];
+    for(int k = 1; k < n_need; k++) {
+        const int idx = needs_data[k];
+        if(idx < min_i) {min_i = idx;}
+        if(idx > max_i) {max_i = idx;}
+    }
+    const long long span = (long long) max_i - (long long) min_i + 1LL;
+    if(span <= 0 || (long long) n_need * 2LL < span) {return 0;}   /* sparse: stay in-place O(n_need) */
+
+    const int slab_n = (span < (long long) DRIFT_HBM_SLAB_N) ? (int) span : DRIFT_HBM_SLAB_N;
+    const int n_slabs = (int) ((span + (long long) slab_n - 1LL) / (long long) slab_n);
+    /* Callers supply distinct particle indices, so span == n_need guarantees [min_i, max_i] is
+     * completely full and every slab can use the contiguous path without building local_idx. */
+    const int contiguous_span = (span == (long long) n_need) ? 1 : 0;
+    std::vector<int> slab_counts;
+    std::vector<int> slab_offs;
+    std::vector<int> local_idx;
+    int max_sparse_k = 0;
+    if(!contiguous_span) {
+        try {
+            slab_counts.assign((size_t) n_slabs, 0);
+            slab_offs.assign((size_t) n_slabs + 1u, 0);
+            for(int k = 0; k < n_need; k++) {slab_counts[(size_t) ((needs_data[k] - min_i) / slab_n)]++;}
+            for(int s = 0; s < n_slabs; s++) {slab_offs[(size_t) s + 1u] = slab_offs[(size_t) s] + slab_counts[(size_t) s];}
+            local_idx.resize((size_t) n_need);
+            std::vector<int> cur = slab_offs;
+            for(int k = 0; k < n_need; k++) {
+                const int i = needs_data[k];
+                const int s = (i - min_i) / slab_n;
+                local_idx[(size_t) cur[(size_t) s]++] = i - (min_i + s * slab_n);
+            }
+        } catch(const std::bad_alloc &) {
+            return 0;
+        }
+        for(int s = 0; s < n_slabs; s++) {
+            const int lo = min_i + s * slab_n;
+            const int cnt = ((max_i + 1) - lo < slab_n) ? ((max_i + 1) - lo) : slab_n;
+            if(slab_counts[(size_t) s] < cnt && slab_counts[(size_t) s] > max_sparse_k) {
+                max_sparse_k = slab_counts[(size_t) s];
+            }
+        }
+    }
+    const int has_gas_storage = (All.MaxPartGas > 0 && CellP != NULL) ? 1 : 0;
+    struct particle_data *slab_p = (struct particle_data *) gizmo_gpu_alloc_device(
+        (size_t) slab_n * sizeof(struct particle_data), "drift_hbm_P");
+    if(!slab_p) {return 0;}
+    struct gas_cell_data *slab_c = NULL;
+    if(has_gas_storage) {
+        slab_c = (struct gas_cell_data *) gizmo_gpu_alloc_device(
+            (size_t) slab_n * sizeof(struct gas_cell_data), "drift_hbm_CellP");
+        if(!slab_c) {gizmo_gpu_free_device(slab_p); return 0;}
+    }
+    int *idx_dev = NULL;
+    if(max_sparse_k > 0) {
+        idx_dev = (int *) gizmo_gpu_alloc_device((size_t) max_sparse_k * sizeof(int), "drift_hbm_idx");
+        if(!idx_dev) {
+            if(slab_c) {gizmo_gpu_free_device(slab_c);}
+            gizmo_gpu_free_device(slab_p);
+            return 0;
+        }
+    }
+
+    const double dc0 = DomainCorner[0], dc1 = DomainCorner[1], dc2 = DomainCorner[2], dlen = DomainLen;
+    int any_outside = 0;
+    for(int s = 0; s < n_slabs; s++) {
+        const int lo = min_i + s * slab_n;
+        const int cnt = ((max_i + 1) - lo < slab_n) ? ((max_i + 1) - lo) : slab_n;
+        const int nk = contiguous_span ? cnt : slab_counts[(size_t) s];
+        if(nk <= 0) {continue;}
+        drift_stream_copy_hbm_(slab_p, P + lo, (size_t) cnt * sizeof(struct particle_data));
+
+        /* Find the highest Type == 0 slot inside this slab so DM/star slabs skip CellP traffic
+         * and never fault demand-zeroed tail CellP pages, while still covering promoted gas. */
+        int gas_cnt = 0;
+        if(has_gas_storage && lo < All.MaxPartGas) {
+            const int gas_cap = ((All.MaxPartGas - lo) < cnt) ? (All.MaxPartGas - lo) : cnt;
+            struct particle_data *kp_scan = slab_p;
+            int max_gas_j = -1;
+            Kokkos::parallel_reduce("drift_hbm_max_gas", Kokkos::RangePolicy<int>(0, gas_cap),
+                KOKKOS_LAMBDA(int j, int &lmax) {
+                    if(kp_scan[j].Type == 0 && j > lmax) {lmax = j;}
+                }, Kokkos::Max<int>(max_gas_j));
+            if(max_gas_j >= 0) {
+                gas_cnt = max_gas_j + 1;
+                drift_stream_copy_hbm_(slab_c, CellP + lo, (size_t) gas_cnt * sizeof(struct gas_cell_data));
+            }
+        }
+
+        struct particle_data *kp = slab_p;
+        struct gas_cell_data *kc = (gas_cnt > 0) ? slab_c : NULL;
+        const int base_lo = lo;
+        int n_outside = 0;
+        if(nk == cnt) {
+            n_outside = gizmo_gpu_kernel_launch_count("drift_particles_hbm_slab", cnt,
+                KOKKOS_LAMBDA(int j, int &out_cnt) {
+                    drift_particle_impl(j, time1, kp, kc, &tables, &eos_tables, base_lo + j);
+                    if(position_outside_domain_extent(kp[j].Pos[0], kp[j].Pos[1], kp[j].Pos[2], dc0, dc1, dc2, dlen)) {
+                        out_cnt++;
+                    }
+                }, lo);
+        } else {
+            Kokkos::View<const int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v(
+                local_idx.data() + slab_offs[(size_t) s], (size_t) nk);
+            Kokkos::View<int *, Kokkos::DefaultExecutionSpace::memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v(
+                idx_dev, (size_t) nk);
+            Kokkos::deep_copy(d_v, h_v);
+            const int *kidx = idx_dev;
+            n_outside = gizmo_gpu_kernel_launch_count("drift_particles_hbm_idx_slab", nk,
+                KOKKOS_LAMBDA(int k, int &out_cnt) {
+                    const int j = kidx[k];
+                    drift_particle_impl(j, time1, kp, kc, &tables, &eos_tables, base_lo + j);
+                    if(position_outside_domain_extent(kp[j].Pos[0], kp[j].Pos[1], kp[j].Pos[2], dc0, dc1, dc2, dlen)) {
+                        out_cnt++;
+                    }
+                }, slab_offs[(size_t) s]);
+        }
+        if(drift_batch_status_() != 0) {break;}
+        if(n_outside > 0) {any_outside = 1;}
+        drift_stream_copy_hbm_(P + lo, slab_p, (size_t) cnt * sizeof(struct particle_data));
+        if(gas_cnt > 0) {
+            drift_stream_copy_hbm_(CellP + lo, slab_c, (size_t) gas_cnt * sizeof(struct gas_cell_data));
+        }
+    }
+    Kokkos::fence("drift_particles_hbm_done");
+    gizmo_gpu_check_last_error("drift_particles_hbm_copyback", n_need, 0);
+    if(any_outside) {DomainExtentOutgrownLocal = 1;}
+    if(idx_dev) {gizmo_gpu_free_device(idx_dev);}
+    if(slab_c) {gizmo_gpu_free_device(slab_c);}
+    gizmo_gpu_free_device(slab_p);
+    gpu_particles_arena_invalidate();
+    return 1;
+}
+#endif
+
+/* Drift idx[0..n_idx) to time1 on the host, the way the callers did before this
+   entry existed. Threaded because all four bulk sites already threaded their loops
+   and routing through here must not quietly serialise them; the body acts on one
+   particle with no pair coupling and no random draws, so the indices being distinct
+   is the whole of the argument. */
+static void drift_particles_host_(const int *idx, int n_idx, integertime time1)
+{
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 256) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_idx))
+#endif
+    for(int k = 0; k < n_idx; k++) {drift_particle(idx[k], time1);}
 }
 
 /* A null idx means the contiguous range [0, n_idx), which is what the full-drift
@@ -170,6 +374,11 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
     if(Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace,
                                   GIZMO_KOKKOS_SHARED_SPACE>::accessible)
     {
+#if GIZMO_DRIFT_USE_HBM_SLABS
+        if(drift_particles_hbm_slabs_(needs_drift.data(), n_need, time1, tables, eos_tables)) {
+            return drift_batch_status_();
+        }
+#endif
         int *idx_dev = (int *) gizmo_gpu_alloc_shared_cached((size_t)n_need * sizeof(int), "drift_inplace_idx");
         if(!idx_dev) {   /* no shared memory for the index list: the particles still
                             have to be drifted, so the host loop takes them. */

@@ -250,7 +250,8 @@ void read_ic(char *fname)
         gizmo_exit_bad_stop_if_requested("read_ic:alloc");   /* drains particle-storage + CommBuffer OOM, before any P/CellP/CommBuffer use */
 
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_TAG_ANCHOR
-        {int i_rf; for(i_rf = 0; i_rf < All.MaxPart; i_rf++) {P[i_rf].Refinement_Flag = 0;}} /* zero the refinement tag across the whole allocated range before reads, so a particle whose IC lacks the RefinementFlag dataset defaults to untagged rather than garbage; the block read below overwrites with the true tag where present */
+        /* P[] is zero-initialized by allocate_memory() (MAP_ANONYMOUS or memset), so
+         * Refinement_Flag already starts at 0 without faulting unused MaxPart pages. */
 #endif
     }
 

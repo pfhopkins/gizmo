@@ -8355,10 +8355,46 @@ static void nlr_mode_d_iteration_begin(NlrIterDriver<Spec>& drv)
     for(int sg = 0; sg < drv.args.num_subgroups; sg++) {
         const int m = drv.active_set_size[sg], base = drv.call_slot_base[sg];
         const int *act_idx = drv.args.subgroups[sg].active_indices;
-        for(int k = 0; k < m; k++) {live_host[(size_t) (base + k)] = base + k;}
+        bool sorted = true;
         if(m > 1 && act_idx) {
-            bool sorted = true;
             for(int k = 1; k < m; k++) {if(act_idx[k] < act_idx[k - 1]) {sorted = false; break;}}
+        }
+        bool filled = false;
+        /* For dense unsorted active sets, replace O(m log m) serial indirect std::sort with
+         * O(NumPart) parallel inverse-index scatter + ordered compaction (bit-identical permutation).
+         * Validate bounds and detect duplicates atomically, falling back to std::sort if violated. */
+        if(!sorted && m >= 65536 && NumPart > 0 && (long long) m * 8LL >= (long long) NumPart) {
+            try {
+                std::vector<int> inv((size_t) NumPart);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) NumPart))
+#endif
+                for(int i = 0; i < NumPart; i++) {inv[(size_t) i] = -1;}
+                int bad_idx = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(|:bad_idx) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) m))
+#endif
+                for(int k = 0; k < m; k++) {
+                    const int p_i = act_idx[k];
+                    if(p_i < 0 || p_i >= NumPart) {bad_idx |= 1; continue;}
+                    if(__atomic_exchange_n(&inv[(size_t) p_i], base + k, __ATOMIC_RELAXED) != -1) {bad_idx |= 1;}
+                }
+                if(!bad_idx) {
+                    GizmoOrderedSelection sel_inv;
+                    auto present = [&](long i) -> bool { return inv[(size_t) i] >= 0; };
+                    const long n_kept = sel_inv.count((long) NumPart, HOST_THREAD_BOOKKEEPING, present);
+                    if(n_kept == (long) m) {
+                        int *dst = live_host.data() + base;
+                        sel_inv.fill(present, [&](long i, long slot) -> int { dst[slot] = inv[(size_t) i]; return 0; });
+                        filled = true;
+                    }
+                }
+            } catch(const std::bad_alloc &) {
+                filled = false;
+            }
+        }
+        if(!filled) {
+            for(int k = 0; k < m; k++) {live_host[(size_t) (base + k)] = base + k;}
             if(!sorted) {
                 std::sort(live_host.begin() + base, live_host.begin() + base + m,
                           [act_idx, base](int a, int b) {return act_idx[a - base] < act_idx[b - base];});

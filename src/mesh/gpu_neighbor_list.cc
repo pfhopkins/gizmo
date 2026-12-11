@@ -1811,6 +1811,32 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
     if(!seg->valid || seg->rebuild_needed || seg->owned_epoch_when_built != g_sidx_owned_epoch || n <= 0 || !idx_host) {return;}
     const int source_base = seg->source_base, source_end = seg->source_base + seg->source_count;
     const int type_bitmask = idx->cache_tbm;
+    /* When a large fraction of the segment is kicked at once, building and flushing hundreds of
+     * MB of per-particle raise records costs more than marking the index for rebuild on next use.
+     * Preserve the exact non-finite velocity check (with all three pool-eligibility gates) so
+     * controlled stop 7740 behaves identically without allocating or copying SidxRaiseRecords. */
+    if(seg->source_count > 0 && n >= seg->source_count / 4) {
+        int fault = 0;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) reduction(|:fault) if(n >= 1024)
+#endif
+        for(int k = 0; k < n; k++) {
+            const int j = idx_host[k];
+            if(j < source_base || j >= source_end) {continue;}
+            const int type = (int) P[j].Type;
+            if(type < 0 || type >= TILE_NUM_PTYPES || !((1 << type) & type_bitmask)) {continue;}
+            if(!sfc_pool_member(&P[j], type_bitmask)) {continue;}
+            double u_min[3], u_max[3], rho = 0.0;
+            if(sfc_member_motion_range(j, P, CellP, u_min, u_max, &rho)) {fault |= 1;}
+        }
+        seg->rebuild_needed = 1;
+        sidx_clear_pending_motion();
+        if(fault) {
+            gizmo_request_controlled_stop(7740, "a particle kept in the neighbour index has a velocity that is not finite, "
+                                          "so no search can bound where it is", __FILE__, __LINE__, __FUNCTION__);
+        }
+        return;
+    }
     if(!g_step_sidx_pending_motion) {
         g_step_sidx_pending_motion = new (std::nothrow) std::vector<SidxRaiseRecord>();
         if(!g_step_sidx_pending_motion) {seg->rebuild_needed = 1; return;}

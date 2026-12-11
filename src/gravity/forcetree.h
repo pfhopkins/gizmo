@@ -137,6 +137,9 @@ void gravity_note_set_positions(const int *idx, int n);
 void gravity_flush_pending_motion_bounds(void);
 /* A rebuild sets every bound afresh, so whatever was pending is void. */
 void gravity_clear_pending_motion_bounds(void);
+/* Record the full-drift wall time spent immediately before a tree-only rebuild so the adaptive
+ * stale-tree trigger prices rebuilds against their true total cost. */
+void gravity_note_pre_treebuild_drift_time(double dt_sec);
 int force_create_empty_nodes(int no, int topnode, int bits, peano1D x, peano1D y, peano1D z, int *nodecount, int *nextfree);
 int  force_exchange_pseudodata(void);          /* returns complete() status: nonzero = unmatched or stopped part-way (caller skips dependent pseudo-update) */
 void force_exchange_pseudodata_issue(void);    /* split for non-blocking overlap with LET */

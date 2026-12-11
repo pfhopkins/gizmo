@@ -419,9 +419,11 @@ void run(void)
              * decomposition redistributes particles based on P[].Pos, and the
              * subsequent fresh SIDX build (post-invalidate_full) populates
              * compact_xyzh from P[].Pos — both require all-particles-at-time1.
-             * Force a full eager drift before either decomp variant fires.
-             * In eager mode this is a no-op (g_last_full_drift_Ti cache hit). */
+             * Force a full eager drift before either decomp variant fires and
+             * charge it to CPU_DRIFT rather than sweeping it into CPU_DOMAIN. */
+            cpu_charge(CPU_MISC, measure_time());
             gizmo_full_drift_to(All.Ti_Current);
+            cpu_charge(CPU_DRIFT, measure_time());
             domain_arm_step_prepay(1);   /* these also cost the step they are made for (domain.cc) */
 #ifdef DOMAIN_LIGHTWEIGHT_REPARTITION
             /* Which of the two the step gets is a domain question.  This once keyed on
@@ -444,11 +446,16 @@ void run(void)
         {
             /* Rebuild the tree, keeping the decomposition in place.  The build itself is left to
              * gravity_tree() below, which is where every build happens and which readies the
-             * softenings the build reads.  The full drift is not required for the tree: it lets the
-             * rebuilt tree be marked current for device-side gravity consumers, which otherwise
-             * fall back to the host.  Domain steps do their own full drift before decomposing, and
-             * get their active list from reconstruct_timebins(), so neither call belongs above. */
+             * softenings the build reads.  A full drift is required so every particle stands at
+             * All.Ti_Current before the tree is built and marked current for device-side gravity
+             * consumers.  Charge the drift to CPU_DRIFT and pass its wall time to gravtree so the
+             * adaptive stale-tree trigger prices tree-only rebuilds accurately. */
+            cpu_charge(CPU_MISC, measure_time());
+            const double t_pre_tb_drift0 = my_second();
             gizmo_full_drift_to(All.Ti_Current);
+            const double t_pre_tb_drift = timediff(t_pre_tb_drift0, my_second());
+            cpu_charge(CPU_DRIFT, measure_time());
+            gravity_note_pre_treebuild_drift_time(t_pre_tb_drift);
             make_list_of_active_particles();
             gravity_clear_pending_motion_bounds();
             reconstructed_tree = 1;

@@ -463,19 +463,80 @@ void gravity_note_radius_growth_rates(const int *idx, int n)
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
     if(n <= 0 || !idx || !Father || !Nodes || !Extnodes) {return;}
     pending_topnodes_ensure();
+    const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
+    const int threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n);
+    if(threaded)
+    {
+#ifdef _OPENMP
+        const int max_thr = omp_get_max_threads();
+        const int chunk = gizmo_omp_particle_chunk((long long) n);
+#else
+        const int max_thr = 1;
+#endif
+        std::vector<std::vector<int>> thr_raised((size_t) (max_thr > 0 ? max_thr : 1));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, chunk)
+#endif
+        for(int k = 0; k < n; k++)
+        {
+            const int i = idx[k];
+            if(i < 0 || i >= NumPart || i >= All.TreeParticleSlots) {continue;}
+            if(P[i].Mass <= 0 || !particle_radius_drifts_with_divergence_P(i, P)) {continue;}
+            const double rate = (double) (MyFloat) particle_radius_growth_rate(i, P);
+#ifdef _OPENMP
+            const int tid = omp_get_thread_num();
+#else
+            const int tid = 0;
+#endif
+            int no = (hv && i < hv->tree_slots) ? hv->father[i] : Father[i];
+            while(no >= 0)
+            {
+                /* Fast host-DRAM early-out: divVmax is monotonically non-decreasing between
+                 * treebuilds and ModeBHostNode.divVmax never exceeds Extnodes[no].divVmax. */
+                if(hv)
+                {
+                    const int off = no - hv->tree_base;
+                    if(off >= 0 && off < hv->num_nodes && hv->nodes[off].divVmax >= rate) {break;}
+                }
+                if(!atomic_max_double(&Extnodes[no].divVmax, rate)) {break;}
+                thr_raised[(size_t) tid].push_back(no);
+                no = (hv && no >= hv->tree_base && no - hv->tree_base < hv->num_nodes)
+                         ? hv->nodes[no - hv->tree_base].father
+                         : Nodes[no].u.d.father;
+            }
+        }
+        for(const auto &v : thr_raised)
+        {
+            for(int no : v)
+            {
+                mode_b_host_tree_sync_node(no);
+                if(Nodes[no].u.d.bitflags & (1 << BITFLAG_TOPLEVEL)) {list_pending_topnode(no);}
+            }
+        }
+        return;
+    }
     for(int k = 0; k < n; k++)
     {
         const int i = idx[k];
         if(i < 0 || i >= NumPart || i >= All.TreeParticleSlots) {continue;}
         if(P[i].Mass <= 0 || !particle_radius_drifts_with_divergence_P(i, P)) {continue;}
         const MyFloat rate = (MyFloat) particle_radius_growth_rate(i, P);
-        for(int no = Father[i]; no >= 0; no = Nodes[no].u.d.father)
+        int no = (hv && i < hv->tree_slots) ? hv->father[i] : Father[i];
+        while(no >= 0)
         {
+            if(hv)
+            {
+                const int off = no - hv->tree_base;
+                if(off >= 0 && off < hv->num_nodes && hv->nodes[off].divVmax >= (double) rate) {break;}
+            }
             /* A node already bounding the rate has ancestors that do too. */
             if(Extnodes[no].divVmax >= rate) {break;}
             Extnodes[no].divVmax = rate;
             mode_b_host_tree_sync_node(no);
             if(Nodes[no].u.d.bitflags & (1 << BITFLAG_TOPLEVEL)) {list_pending_topnode(no);}
+            no = (hv && no >= hv->tree_base && no - hv->tree_base < hv->num_nodes)
+                     ? hv->nodes[no - hv->tree_base].father
+                     : Nodes[no].u.d.father;
         }
     }
 #else

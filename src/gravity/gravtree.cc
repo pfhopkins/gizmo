@@ -245,6 +245,12 @@ void hermite_ghost_table_release(void)
 }
 #endif
 
+static double g_grav_last_pre_tb_drift_s = 0.0;
+void gravity_note_pre_treebuild_drift_time(double dt_sec)
+{
+    if(dt_sec > 0.0) {g_grav_last_pre_tb_drift_s = dt_sec;}
+}
+
 void gravity_tree(void)
 {
     /* initialize variables */
@@ -620,7 +626,7 @@ gravity_walk_attempt:
             shortfall_local,
             grav_vote_us(pass_walk_s),
             grav_vote_us(t_fresh_local),
-            grav_vote_us(g_grav_last_tb_local)
+            grav_vote_us(g_grav_last_tb_local + g_grav_last_pre_tb_drift_s)
         };
         long long max_all[4] = {0, 0, 0, 0};
         MPI_Allreduce(max_local, max_all, 4, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);

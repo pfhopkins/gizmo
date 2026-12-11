@@ -617,7 +617,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
      * t1, so without this the interval preceding t0 is charged to nobody. */
     cpu_charge(CPU_DOMAIN, measure_time());
     const double child0_drift = CPU_ChildCharged;
-    double t_drift_start = my_second(), t_mergesplit=0, t_rearrange=0, t_drift_loop=0, t_treefree=0, t_boxwrap=0, t_barrier=0;
+    double t_drift_start = my_second(), t_mergesplit=0, t_rearrange=0, t_drift_loop=0, t_treefree=0, t_resize=0, t_boxwrap=0, t_barrier=0;
     if((All.Ti_Current > All.TimeBegin)&&(do_particle_mergesplit_key==1))
     {
         merge_and_split_particles(); /* do the particle split/merge operations: only do this on tree-building super-steps */
@@ -660,7 +660,9 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
 
     /* The one point in a step where the particle capacity may be raised or lowered freely: the tree
      * is down, no ghosts are imported, and the active list has not been rebuilt. */
+    t_tmp = my_second();
     if(resize_particle_storage(domain_target_particle_capacity()) == 0) {
+        t_resize = timediff(t_tmp, my_second());
         ghost_reset_epoch_high_water();   /* the window this decision consumed ends here */
         /* Refused splits are answered only if the capacity now in force could actually take them,
          * under the very predicate that refused them.  A capacity that did not move answers
@@ -703,8 +705,8 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     cpu_charge(CPU_DOMAIN, t_drift_total);
     cpu_chain_sync(t_drift_end);
     if(ThisTask == 0) {
-        printf("  domain_Decomp drift breakdown: mergesplit=%.4f rearrange=%.4f drift_loop=%.4f treefree=%.4f boxwrap=%.4f barrier=%.4f total=%.4f\n",
-               t_mergesplit, t_rearrange, t_drift_loop, t_treefree, t_boxwrap, t_barrier, t_drift_total);
+        printf("  domain_Decomp drift breakdown: mergesplit=%.4f rearrange=%.4f drift_loop=%.4f treefree=%.4f resize=%.4f boxwrap=%.4f barrier=%.4f total=%.4f\n",
+               t_mergesplit, t_rearrange, t_drift_loop, t_treefree, t_resize, t_boxwrap, t_barrier, t_drift_total);
     }
     
     TreeReconstructFlag = 1;	/* ensures that new tree will be constructed */
@@ -1223,12 +1225,13 @@ static bool keep_owners_rank_worse(const keep_owners_rank &a, const keep_owners_
 
 /* A lightweight repartition re-splits the segments and deals every one of them out again, so nearly every particle changes
  * rank even when the balance has barely moved.  This keeps the segments the particles already sit on, with their current
- * owners, and swaps whole segments between ranks only until no balanced quantity -- work, particle count, active gas work, gas
- * cell count, and each balanced timebin's gravity and hydro cost -- is held more heavily by any rank than in the fresh
- * assignment just made (within roundoff), with both memory bounds respected.  A swap keeps every rank's segment count, which
- * the domain code relies on.  If that balance is not reached within a bounded search, or the result breaks a memory bound,
- * the fresh assignment stands unchanged.  Every rank runs this on the same globally reduced costs with the same deterministic
- * draws, so all reach the same answer, as the fresh assignment does.  Returns 1 if the kept assignment was installed. */
+ * owners, and swaps whole segments between ranks until no balanced quantity -- work, particle count, active gas work, gas
+ * cell count, and each balanced timebin's gravity and hydro cost -- exceeds 1.01x the fresh assignment's objective
+ * (1% relative tolerance against the fresh assignment, never compounding across steps), with both memory bounds strictly
+ * respected.  A swap keeps every rank's segment count, which the domain code relies on.  If that balance is not reached
+ * within a bounded search, or the result breaks a memory bound, the fresh assignment stands unchanged.  Every rank runs
+ * this on the same globally reduced costs with the same deterministic draws, so all reach the same answer, as the fresh
+ * assignment does.  Returns 1 if the kept assignment was installed. */
 static int domain_light_keep_owners(int multipledomains, const int *prev_start, const int *prev_end, const int *prev_owner,
                                     const char *log_label)
 {
@@ -1315,8 +1318,10 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
     const int max_attempts = 200000;   /* bounds the search; a search that runs out leaves the fresh assignment */
 
     /* Swap a segment off the rank holding the worst excess for one that holds less of that quantity, keeping a swap only if
-     * it lowers the worst excess; stop as soon as every bound is met. */
-    for(int attempt = 0; excess > 1.0 && q_worst >= 0 && attempt < max_attempts; attempt++) {
+     * it lowers the worst excess; stop once every balanced quantity is within 1% of the fresh assignment's objective
+     * (memory caps remain strictly enforced below and in domain_check_memory_bound). */
+    static constexpr double DOMAIN_KEEP_OWNERS_EXCESS_TOL = 1.01;
+    for(int attempt = 0; excess > DOMAIN_KEEP_OWNERS_EXCESS_TOL && q_worst >= 0 && attempt < max_attempts; attempt++) {
         const int t1 = t_worst;
         const int s1 = segments_of[(size_t) t1 * multipledomains + draw(multipledomains)];
         const int t2 = draw(NTask);
@@ -1354,7 +1359,7 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
     }
 
     int installed = 0;
-    if(excess <= 1.0)
+    if(excess <= DOMAIN_KEEP_OWNERS_EXCESS_TOL)
     {
         /* install it, each rank's segments at t*multipledomains .. +multipledomains-1 as the domain code expects; if it breaks a
            memory bound, the fresh assignment comes back with everything the memory check recorded about it */
@@ -1395,8 +1400,9 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
  * lightweight repartition whose prior cuts no longer meet the balance), assign each fresh
  * segment initially to the rank currently holding the largest byte volume of its particles,
  * balance segment counts to multipledomains per rank deterministically, and hand the seeded
- * layout to domain_light_keep_owners so the exact balance bounds and memory caps of the
- * fresh assignment are preserved while reducing unnecessary cross-rank particle migration. */
+ * layout to domain_light_keep_owners so the fresh assignment's balance bounds (within the
+ * 1% retention tolerance) and strict memory caps are respected while reducing unnecessary
+ * cross-rank particle migration. */
 static int domain_keep_owners_on_fresh_cuts(int multipledomains, const char *log_label)
 {
     if(NTask <= 1 || multipledomains <= 0 || NTopleaves <= 0) {return 0;}
