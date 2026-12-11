@@ -4743,6 +4743,7 @@ static constexpr size_t GIZMO_KICK_PINNED_RETAIN_CAP_BYTES = 128ULL * 1024ULL * 
 static constexpr size_t GIZMO_KICK_HOST_RETAIN_CAP_BYTES   = 256ULL * 1024ULL * 1024ULL;
 static const std::string g_tsub_kick_err_recover_lbl("tsub_kick_err_recover");
 static const std::string g_tsub_kick_release_lbl("transport_substep_kick_release");
+static const std::string g_tsub_kick_flush_lbl("transport_substep_kick_hbm_flush");
 static const std::string g_tsub_kick_compact_kernel_lbl("transport_substep_kick_compact_kernel");
 
 static void transport_substep_kick_release_fence_checked(const char *site)
@@ -4932,11 +4933,18 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
             } catch(const std::exception &) {
                 pre_copy_err = 1;
             }
-            try { exec.fence("transport_substep_kick_hbm_flush"); }
-            catch(const std::exception &e) {
-                char fmsg[256];
-                snprintf(fmsg, sizeof(fmsg), "transport_substep_kick_hbm_flush: pre-flush fence failed: %s", e.what());
-                gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+            try { exec.fence(g_tsub_kick_flush_lbl); }
+            catch(...) {
+                pre_copy_err = 1;
+                try { exec.fence(g_tsub_kick_err_recover_lbl); }
+                catch(const std::exception &re) {
+                    char fmsg[256];
+                    snprintf(fmsg, sizeof(fmsg), "transport_substep_kick_hbm_flush: pre-flush recovery fence failed: %s", re.what());
+                    gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+                } catch(...) {
+                    gizmo_fatal_hard_exit_reviewed(90009003, "transport_substep_kick_hbm_flush: pre-flush recovery fence failed",
+                                                   __FILE__, __LINE__, __FUNCTION__);
+                }
             }
             did_fence = 1;
             g_kick_host_dyn_h2d_inflight = 0;
@@ -5056,11 +5064,18 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
                 } catch(const std::exception &) {
                     fb_d2h_err = 1;
                 }
-                try { exec.fence("transport_substep_kick_hbm_flush"); }
-                catch(const std::exception &e) {
-                    char fmsg[256];
-                    snprintf(fmsg, sizeof(fmsg), "transport_substep_kick_hbm_flush: fallback D2H fence failed: %s", e.what());
-                    gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+                try { exec.fence(g_tsub_kick_flush_lbl); }
+                catch(...) {
+                    fb_d2h_err = 1;
+                    try { exec.fence(g_tsub_kick_err_recover_lbl); }
+                    catch(const std::exception &re) {
+                        char fmsg[256];
+                        snprintf(fmsg, sizeof(fmsg), "transport_substep_kick_hbm_flush: fallback D2H recovery fence failed: %s", re.what());
+                        gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+                    } catch(...) {
+                        gizmo_fatal_hard_exit_reviewed(90009003, "transport_substep_kick_hbm_flush: fallback D2H recovery fence failed",
+                                                       __FILE__, __LINE__, __FUNCTION__);
+                    }
                 }
                 did_fence = 1;
                 g_kick_host_dyn_h2d_inflight = 0;
@@ -5564,7 +5579,7 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
         gizmo_request_controlled_stop(7717,
             "transport_substep_kick_hbm_run: All-mirror synchronization failed",
             __FILE__, __LINE__, __FUNCTION__);
-        transport_substep_kick_hbm_flush_and_release(P_host, CellP_host);
+        transport_substep_kick_hbm_device_release(/*already_fenced=*/1);
         return 1;
     }
     int csr_rows = 0, out_rows = 0, cells_slots = 0, cells_active = 0;

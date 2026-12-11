@@ -260,7 +260,19 @@ static int topo_acquire_(int npart, const struct unbind_data *mp, const char *si
      * leaves an identity (safe) build, never a stale subset map from a prior
      * build that gpu_topology_emit_bfs could consume. */
     g_slot_map_active = 0;
-    GIZMO_GPU_ENSURE_ALL_FRESH();
+    try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+    } catch(const std::exception &e) {
+        printf("gpu_topology_build: All-mirror sync failed in topo_acquire_: %s\n", e.what());
+        Kokkos::DefaultExecutionSpace ex;
+        topo_drain_or_abort(ex, g_topo_counters_recover_lbl, "topo_acquire_all_sync");
+        return 2;
+    } catch(...) {
+        printf("gpu_topology_build: All-mirror sync failed in topo_acquire_\n");
+        Kokkos::DefaultExecutionSpace ex;
+        topo_drain_or_abort(ex, g_topo_counters_recover_lbl, "topo_acquire_all_sync");
+        return 2;
+    }
 
     /* Acquire dependencies. When called from gpu_topology_build_data_path(),
      * force_treebuild_single() just acquired the peano-walk mirrors 24 lines earlier
@@ -1036,8 +1048,20 @@ extern "C" void gpu_topology_invalidate_bfs_levels(void)
 extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_out)
 {
     g_bfs_num_levels = 0;
-    GIZMO_GPU_ENSURE_ALL_FRESH();
     if(new_node_count_out) {*new_node_count_out = start_node_index;}
+    try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+    } catch(const std::exception &e) {
+        printf("gpu_topology_emit_bfs: All-mirror sync failed: %s\n", e.what());
+        Kokkos::DefaultExecutionSpace ex;
+        topo_drain_or_abort(ex, g_topo_counters_recover_lbl, "topo_bfs_all_sync");
+        return 3;
+    } catch(...) {
+        printf("gpu_topology_emit_bfs: All-mirror sync failed\n");
+        Kokkos::DefaultExecutionSpace ex;
+        topo_drain_or_abort(ex, g_topo_counters_recover_lbl, "topo_bfs_all_sync");
+        return 3;
+    }
 
     /* Dependencies. */
     int             *sidx = (int *) gpu_topology_build_sorted_idx();  /* writable for collocation reshuffle */
