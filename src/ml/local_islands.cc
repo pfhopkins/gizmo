@@ -1824,13 +1824,15 @@ void ml_local_islands_prepare_step(double dt_disp)
         for(int k = 0; k < g_isl.n_islands; k++) {
             LocalIslandDesc &d = g_isl.islands[k];
             if(d.active && All.Ti_Current < d.ti_close) {any_active = 1; continue;}
+            if(!d.active && d.n_members == 0) {continue;}
             std::vector<int> &loc_idx = isl_loc_idx[k];
 
             /* Helper to retire an island cleanly and clear member tags so dormant/desynced islands never linger. */
             auto retire_island = [&]() {
+                const bool had_members = (d.n_members > 0) || !loc_idx.empty();
                 d.active = 0; d.closed = 0; d.n_members = 0;
                 for(int i : loc_idx) {P[i].ML_IslandID = 0; P[i].ML_IslandGen = 0;}
-                invalidate_local_index_cache();
+                if(had_members) {invalidate_local_index_cache();}
             };
 
             /* Check global member count AND verify tagged members are active/synchronized on this step.
