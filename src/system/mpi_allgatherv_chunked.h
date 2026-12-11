@@ -259,17 +259,20 @@ static inline void gizmo_mpi_allgatherv_typed(const void *sendbuf,
         return;
     }
 
-    /* Point-to-point / broadcast path: seed own slice into recvbuf so in-place and out-of-place share logic. */
-    if(!in_place && recvcounts[my_rank] > 0)
-    {
-        const uint64_t my_bytes = (uint64_t) recvcounts[my_rank] * elem_u64;
-        char *my_dst = (char *) recvbuf + (size_t) ((uint64_t) recvdispls[my_rank] * elem_u64);
-        memmove(my_dst, sendbuf, (size_t) my_bytes);
-    }
+    /* Seed own slice into recvbuf for the chosen flat/broadcast/ring route. */
+    auto seed_own_slice = [&]() {
+        if(!in_place && recvcounts[my_rank] > 0)
+        {
+            const uint64_t my_bytes = (uint64_t) recvcounts[my_rank] * elem_u64;
+            char *my_dst = (char *) recvbuf + (size_t) ((uint64_t) recvdispls[my_rank] * elem_u64);
+            memmove(my_dst, sendbuf, (size_t) my_bytes);
+        }
+    };
 
     /* Single-contributor fast path: one byte-chunked MPI_Bcast avoids all ring/doubling hops. */
     if(nonzero_ranks == 1)
     {
+        seed_own_slice();
         const uint64_t r_bytes = (uint64_t) recvcounts[only_rank] * elem_u64;
         char *dst = (char *) recvbuf + (size_t) ((uint64_t) recvdispls[only_rank] * elem_u64);
         gizmo_mpi_bcast_bytes(dst, r_bytes, only_rank, comm);
@@ -321,6 +324,7 @@ static inline void gizmo_mpi_allgatherv_typed(const void *sendbuf,
             for(int r = 0; r < ntask; r++)
                 prefix_bytes[r + 1] = prefix_bytes[r] + (uint64_t) recvcounts[r] * elem_u64;
 
+            seed_own_slice();
             for(unsigned int mask = 1U; mask < (unsigned int) ntask; mask <<= 1)
             {
                 const int peer = (int) ((unsigned int) my_rank ^ mask);
@@ -343,6 +347,7 @@ static inline void gizmo_mpi_allgatherv_typed(const void *sendbuf,
     }
 
     /* Few-contributor sparse fallback: bounded broadcasts beat P-1 ring hops on large non-pow2 comms. */
+    seed_own_slice();
     if(nonzero_ranks <= 4)
     {
         for(int r = 0; r < ntask; r++)

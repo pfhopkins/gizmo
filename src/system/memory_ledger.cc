@@ -12,6 +12,7 @@
 #include <limits.h>
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../core/wakeup_sidecar.h"
 #include "../gravity/gpu_topology_build.h"   /* the optional device memory reported by the preflight */
 
 /* Size of the working memory pool when the run's particle count cannot be read up front, which
@@ -107,10 +108,9 @@ void gizmo_kept_list_note_refused(long long bytes) {g_kept_list_refused = bytes;
    always bounds it, and a strict-commit node (vm.overcommit_memory = 2) refuses on the commit
    figure alone. Elsewhere CommitLimit is advisory and Committed_AS routinely exceeds it. A node
    whose memory cannot be read answers no. */
-int gizmo_node_headroom_admits(long long bytes_this_rank)
+/* Rank-local physical + strict-overcommit headroom check against an already-summed node_bytes. */
+int gizmo_node_physical_headroom_ok(long long node_bytes)
 {
-    long long node_bytes = 0;
-    MPI_Allreduce(&bytes_this_rank, &node_bytes, 1, MPI_LONG_LONG, MPI_SUM, GizmoNodeComm);
     long long avail_kb = 0, commit_headroom_kb = 0;
     int ok = report_node_memory_headroom(&avail_kb, &commit_headroom_kb);
     if(ok) {
@@ -122,6 +122,14 @@ int gizmo_node_headroom_admits(long long bytes_this_rank)
         if(strict_commit == 2 && commit_headroom_kb < headroom_kb) {headroom_kb = commit_headroom_kb;}
         ok = ok && (headroom_kb > 0) && (4 * node_bytes <= 1024LL * headroom_kb);
     }
+    return ok;
+}
+
+int gizmo_node_headroom_admits(long long bytes_this_rank)
+{
+    long long node_bytes = 0;
+    MPI_Allreduce(&bytes_this_rank, &node_bytes, 1, MPI_LONG_LONG, MPI_SUM, GizmoNodeComm);
+    int ok = gizmo_node_physical_headroom_ok(node_bytes);
     int all_ok = 0;
     MPI_Allreduce(&ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
     return all_ok;
@@ -135,7 +143,42 @@ int gizmo_device_has_room(size_t bytes, double fraction)
     size_t free_bytes = 0, total_bytes = 0;
     if(!gizmo_gpu_device_memory(&free_bytes, &total_bytes)) {return 1;}
     free_bytes += gizmo_gpu_device_cache_bytes();   /* kept for reuse, returned on demand */
-    return (double) bytes <= fraction * (double) free_bytes;
+    if((double) bytes <= fraction * (double) free_bytes) {return 1;}
+    /* Reclaim any idle retained transport-substep or Mode-A HBM mirror pools before
+     * declining so preflight callers (Mode D, cooling, neighbor list, treebuild) never
+     * fall back due to idle pools. */
+    int trimmed = hydro_substep_dev_pool_trim_if_idle();
+    trimmed |= nlr_mode_a_hbm_mirror_trim_if_idle();
+    trimmed |= transport_substep_kick_pool_trim_if_idle();
+    trimmed |= transport_substep_geom_pool_trim_if_idle();
+    if(trimmed) {
+        free_bytes = 0; total_bytes = 0;
+        if(!gizmo_gpu_device_memory(&free_bytes, &total_bytes)) {return 1;}
+        free_bytes += gizmo_gpu_device_cache_bytes();
+        return (double) bytes <= fraction * (double) free_bytes;
+    }
+    return 0;
+}
+
+/* Non-trimming headroom query for speculative foreign-node growth during a synchronized
+   grow barrier: checks BOTH device free HBM (without evicting idle transport/corridor pools)
+   AND node-level host physical/strict-overcommit RAM scaled by ranks on this node so
+   concurrent grows on a node cannot induce host or device OOM. */
+int gizmo_tree_speculative_grow_fits(size_t host_bytes, size_t dev_bytes)
+{
+    if(dev_bytes > 0) {
+        size_t free_bytes = 0, total_bytes = 0;
+        if(gizmo_gpu_device_memory(&free_bytes, &total_bytes)) {
+            if((double) dev_bytes > 0.50 * (double) free_bytes) {return 0;}
+        }
+    }
+    if(host_bytes > 0) {
+        const long long n_ranks_node = (GizmoRanksThisNode > 0) ? (long long) GizmoRanksThisNode : 1LL;
+        if(host_bytes > (size_t)(LLONG_MAX / n_ranks_node)) {return 0;}
+        const long long node_bytes = (long long) host_bytes * n_ranks_node;
+        if(!gizmo_node_physical_headroom_ok(node_bytes)) {return 0;}
+    }
+    return 1;
 }
 
 /* Per-process virtual and resident size from /proc/self/status (Linux; 0 elsewhere).
@@ -343,7 +386,7 @@ static void report_memory_ledger_impl(const char *when, int always)
            where the reserved-vs-touched gap shows up. */
         if(node_vm[0] > 0 || node_vm[1] > 0)
             n += snprintf(buf + n, (n < (int) sizeof(buf)) ? sizeof(buf) - n : 0,
-                          "  commit: virtual %.0f | resident %.0f | Committed_AS %.0f of %.0f physical\n",
+                          "  commit: virtual %.0f | summed-rank-RSS %.0f (shared pages counted per mapping rank) | Committed_AS %.0f of %.0f physical\n",
                           node_vm[0] / 1024.0, node_vm[1] / 1024.0, committed_kb / 1024.0, mem_total_kb / 1024.0);
         /* Kokkos observed is a SUPERSET of the pools above and is never summed with them; the
            residual against them is neighbour/ghost/scratch plus Kokkos internal caching. */
@@ -703,6 +746,8 @@ int gizmo_memory_preflight(void)
     long long particles_per_rank =
                          (long long) All.MaxPart    * (long long) sizeof(struct particle_data)   /* P */
                        + (long long) All.MaxPart    * (long long) sizeof(unsigned char)          /* WakeupDirty */
+                       + (long long) wakeup_sidecar_block_count(All.MaxPart) * (long long) sizeof(unsigned int) /* WakeupDirtyBlock */
+                       + (long long)(2 + wakeup_sidecar_block_count(All.MaxPart)) * (long long) sizeof(int)     /* WakeupDirtyBlockQueue */
                        + (long long) All.MaxPartGas * (long long) sizeof(struct gas_cell_data)   /* CellP */
                        + 3LL * (long long) All.MaxPart * (long long) sizeof(int)                 /* STL timebin lists */
                        + (long long) All.MaxPart    * (long long) sizeof(unsigned char)          /* ProcessedFlag (host, outside the Base arena) */

@@ -211,9 +211,12 @@ double target_mass_renormalization_factor_for_mergesplit(int i, int split_key)
         dt_to_ramp_refinement = 1.e-6; // testing [for specific time chosen, hard-coded but change as needed]
         double minimum_refinement_mass_in_solar = 0.003; // aims at 0.01 effective
         
-        double mcrit_0=1.*(4000.), T_eff = 1.23 * (5./3.-1.) * U_TO_TEMP_UNITS * CellP[i].InternalEnergyPred, nH_cgs = CellP[i].Density*All.cf_a3inv*UNIT_DENSITY_IN_NHCGS, MJ = 9.e6 * pow( 1 + T_eff/1.e4, 1.5) / sqrt(1.e-12 + nH_cgs);
+        double mcrit_0=1.*(4000.), m_ref_mJ = 0.003;
+#if !(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES>=2)
+        double T_eff = 1.23 * (5./3.-1.) * U_TO_TEMP_UNITS * CellP[i].InternalEnergyPred, nH_cgs = CellP[i].Density*All.cf_a3inv*UNIT_DENSITY_IN_NHCGS, MJ = 9.e6 * pow( 1 + T_eff/1.e4, 1.5) / sqrt(1.e-12 + nH_cgs);
         if(All.ComovingIntegrationOn) {MJ *= pow(1. + (100.*COSMIC_BARYON_DENSITY_CGS) / (CellP[i].Density*All.cf_a3inv*UNIT_DENSITY_IN_CGS), 3);}
-        double m_ref_mJ = 0.001 * MJ;
+        m_ref_mJ = 0.001 * MJ;
+#endif
         int j; double r2=0,r2min=MAX_REAL_NUMBER;
         for(j=0;j<SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM;j++)
         {
@@ -223,6 +226,8 @@ double target_mass_renormalization_factor_for_mergesplit(int i, int split_key)
         r2 = r2min; // want minimum distance to nearest refinement center
         
         double rbh = sqrt(r2) * UNIT_LENGTH_IN_PC/1000.;
+        double r_pc = rbh*1000., r0, f0=1;
+#if !(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES>=2)
         if(rbh > 1.e-10 && isfinite(rbh) && rbh < 1.e10)
         {
             double mc=1.e10, m_r1=DMIN(mcrit_0, 7.e3), m_r2=10.*m_r1, m_r3=10.*m_r2, r1=1., r2=10., r3=20.;
@@ -230,15 +235,12 @@ double target_mass_renormalization_factor_for_mergesplit(int i, int split_key)
             {if(rbh<r3) {mc=m_r2*exp(log(m_r3/m_r2)*log(rbh/r2)/log(r3/r2));} else {mc=m_r3*pow(rbh/r3,3);}}}
             m_ref_mJ = DMIN(m_ref_mJ , mc);
         }
-        double r_pc = rbh*1000.,r0, f0=1, target_slope=1.2;
+        double target_slope=1.2;
         double slope=0; slope = target_slope * (1. - exp(-(All.Time - All.TimeBegin) / dt_to_ramp_refinement)); // gradually ramp up refinement from snapshot
 
         double t_00 = All.TimeBegin;
 #if(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES>=1)
         t_00 = 0.1843705; // testing [for specific time chosen, hard-coded but change as needed]
-#endif
-#if(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES>=3)
-        t_00 = -0.2; // want this to be negative so skip the ramp step for these runs
 #endif
         double dtau = (All.Time - t_00) / dt_to_ramp_refinement, dtdelay=0.1, tfinal=1.;
         if(dtau < dtdelay) {slope=0;} else {slope=target_slope * (1. - exp(- ((dtau-dtdelay) / (tfinal - dtdelay)) ));} // alt model
@@ -251,11 +253,16 @@ double target_mass_renormalization_factor_for_mergesplit(int i, int split_key)
         r0=10.; if(r_pc<r0) {f0 *= pow(r_pc/r0,slope);}
         if(dtau < 6.*dtdelay) {slope*=0;} else if(dtau < 7.*dtdelay) {slope*=(dtau-6.*dtdelay)/dtdelay;}
         r0=1.; if(r_pc<r0) {f0 *= pow(r_pc/r0,slope);}
+#else
+        (void)dt_to_ramp_refinement;
+#endif
         
 #if (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES>=2) /* simpler refinement for even smaller-scale simulations */
         mcrit_0 = m_ref_mJ = 0.003; minimum_refinement_mass_in_solar = 4.e-8; f0 = 1; // 'baseline' resolution & maximum resolution target
+#if !(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES>=3)
         r0 = 0.01; if(r_pc < r0) {f0 *= pow(r_pc/r0 , 2);} // simple additional refinement criterion vs radius interior to inner radius
         f0 = DMAX(pow(r_pc / r0, 4) , 1.e-4); // alternate, steeper falloff
+#endif
 #if (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES>=3)
 #if (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES>=4)
         mcrit_0 = m_ref_mJ = 0.009; f0 = 1; r0 = 0.3; if(r_pc > r0) {f0 *= pow(r_pc/r0 , 1.5);}
@@ -2137,6 +2144,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
     if(Grains_promoted) identity_changed = 1;
 #endif
 
+    const int orig_numpart = NumPart;
     int do_loop_check = 0;
     if(Gas_split>0)
     {
@@ -2161,6 +2169,12 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
         do_loop_check = 1;
     }
 #endif
+    /* Defensive superset invariant: if newly split/appended slots extended NumPart,
+     * ensure both levels of WakeupDirty cover them before any swaps run. */
+    if(WakeupDirty && WakeupDirtyValid && NumPart > orig_numpart)
+    {
+        for(int k_new = orig_numpart; k_new < NumPart; k_new++) {wakeup_sidecar_mark(k_new);}
+    }
     if(NumPart <= N_gas) {do_loop_check=0;}
     if(N_gas <= 0) {do_loop_check=0;}
 
@@ -2182,6 +2196,13 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
                 psave = P[i]; /* otherwise, save the old pointer */
                 P[i] = P[j]; /* now set the pointer equal to this new P[j] */
                 P[j] = psave; /* now set the P[j] equal to the old, saved pointer */
+                if(WakeupDirty && WakeupDirtyValid) {
+                    const unsigned char wi = WakeupDirty[i], wj = WakeupDirty[j];
+                    WakeupDirty[i] = wj;
+                    WakeupDirty[j] = wi;
+                    if(wj) {wakeup_sidecar_mark_block_host(i >> WAKEUP_DIRTY_BLOCK_SHIFT);}
+                    if(wi) {wakeup_sidecar_mark_block_host(j >> WAKEUP_DIRTY_BLOCK_SHIFT);}
+                }
                 /* so we've swapped the two P[i] and P[j] */
                 gascellsave = CellP[i];
                 CellP[i] = CellP[j];
@@ -2235,6 +2256,11 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
 
                 P[i] = P[ngas_local - 1];
                 CellP[i] = CellP[ngas_local - 1];
+                if(WakeupDirty && WakeupDirtyValid) {
+                    const unsigned char w_gas = WakeupDirty[ngas_local - 1];
+                    WakeupDirty[i] = w_gas;
+                    if(w_gas) {wakeup_sidecar_mark_block_host(i >> WAKEUP_DIRTY_BLOCK_SHIFT);}
+                }
                 if(repair_walk_links) {tree_batch.swap(i, ngas_local - 1);}
                 else {force_tree_swap_attachment_slots(i, ngas_local-1);}
                 /* swap with properties of last gas particle (i-- below will force a check of this so its ok) */
@@ -2245,6 +2271,14 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
 #endif
 
                 P[ngas_local - 1] = P[numpart_local - 1]; /* redirect the final gas pointer to go to the final particle (BH) */
+                if(WakeupDirty && WakeupDirtyValid) {
+                    const unsigned char w_end = WakeupDirty[numpart_local - 1];
+                    WakeupDirty[ngas_local - 1] = w_end;
+                    WakeupDirty[numpart_local - 1] = 0;
+                    if(w_end && (ngas_local - 1) != (numpart_local - 1)) {
+                        wakeup_sidecar_mark_block_host((ngas_local - 1) >> WAKEUP_DIRTY_BLOCK_SHIFT);
+                    }
+                }
                 if(repair_walk_links) {tree_batch.swap(ngas_local - 1, numpart_local - 1); tree_batch.remove(numpart_local - 1);}
                 else {force_tree_swap_attachment_slots(ngas_local - 1, numpart_local-1);}
                 ngas_local--; /* shorten the total N_gas count */
@@ -2256,6 +2290,14 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
                 P[i] = P[numpart_local - 1]; /* re-directs pointer for this particle to pointer at final particle -- so we
                                         swap the two; note that ordering -does not- matter among the non-fluid/gas cells
                                         so its fine if this mixes up the list ordering of different particle types */
+                if(WakeupDirty && WakeupDirtyValid) {
+                    const unsigned char w_end = WakeupDirty[numpart_local - 1];
+                    WakeupDirty[i] = w_end;
+                    WakeupDirty[numpart_local - 1] = 0;
+                    if(w_end && i != (numpart_local - 1)) {
+                        wakeup_sidecar_mark_block_host(i >> WAKEUP_DIRTY_BLOCK_SHIFT);
+                    }
+                }
                 if(repair_walk_links) {tree_batch.swap(i, numpart_local - 1); tree_batch.remove(numpart_local - 1);}
                 else {force_tree_swap_attachment_slots(i, numpart_local - 1);}
             }
@@ -2305,7 +2347,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
        reduced count is what is tested, so every rank reaches the same decision and none of them is
        left walking a tree the others rebuilt. */
     if(flag_sum && !repair_walk_links) {TreeReconstructFlag = 1;}
-    wakeup_sidecar_invalidate();   /* particle indices compacted/reordered → rebuild WakeupDirty from P[] next scan */
+    wakeup_sidecar_shrink_numpart_host(orig_numpart, NumPart);
 }
 
 

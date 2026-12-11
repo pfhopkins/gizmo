@@ -725,18 +725,19 @@ int domain_segments_per_rank_for_particles(long long total_particles, int *lower
  *  the routine-driven decompositions of the main loop set it, while startup, restart and group finding order every time. */
 void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_mergesplit_key, int allow_peano_order_cadence)
 {
-    if(ghost_require_no_live_pool_for_layout_change("domain_Decomposition")) {return;}
+    (void) ghost_require_no_live_pool_for_layout_change("domain_Decomposition");
+    gizmo_exit_bad_stop_if_requested("domain:precondition");
     source_reach_map_invalidate();   /* the top-leaf layout is about to change */
-    /* The kept neighbour indexes will not be read again before the layout changes, so
-     * their memory is returned now, before this decomposition's own allocations and
-     * the tree allocation at its end. */
-    gpu_step_sidx_invalidate_full();
     int i, ret, retsum; size_t bytes, all_bytes; double t0, t1;
     
     /* call first -before- a merge-split, to be sure particles are in the correct order in the tree */
     // TO: we don't have to call this before merge_and_split particles()
     // Actually we shouldn't because there are tree-walks in merge_and_split_particles().
     //rearrange_particle_sequence();
+    /* Release kept neighbour indexes before merge_and_split_particles (whose msplit query builds
+     * its own temporary index with cached_idx=NULL) and before decomposition allocations; done
+     * prior to cpu_charge(CPU_DOMAIN) so teardown time stays accounted inside CPU_DOMAIN. */
+    gpu_step_sidx_invalidate_full();
     /* Close the measure_time chain BEFORE this bracket's own t0. The
      * cpu_chain_sync at the end of the bracket advances the clock to its
      * t1, so without this the interval preceding t0 is charged to nobody. */
@@ -745,7 +746,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     double t_drift_start = my_second(), t_mergesplit=0, t_rearrange=0, t_drift_loop=0, t_treefree=0, t_boxwrap=0, t_barrier=0;
     if((All.Ti_Current > All.TimeBegin)&&(do_particle_mergesplit_key==1))
     {
-        merge_and_split_particles(); /* do the particle split/merge operations: only do this on tree-building super-steps */
+        merge_and_split_particles();
     }
     t_mergesplit = timediff(t_drift_start, my_second());
     double t_tmp = my_second();
@@ -1045,17 +1046,18 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     same step. */
 void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_key)
 {
-    if(ghost_require_no_live_pool_for_layout_change("domain_Decomposition_light")) {return;}
-    source_reach_map_invalidate();   /* the top-leaf layout is about to change */
-    gpu_step_sidx_invalidate_full();   /* as in domain_Decomposition: released before any allocation here */
-    int i; size_t bytes; double t0, t1;
-
     /* fall back to full decomposition if persistent state is not available, or if
-       too many consecutive lightweight repartitions have occurred (top tree may be stale) */
+       too many consecutive lightweight repartitions have occurred (top tree may be stale);
+       checked before the precondition poll so fallback does not run domain:precondition twice */
     if(!PersistentKey || !domain_allocated_flag || LightRepartitionCount >= MAX_LIGHT_REPARTITIONS) {domain_Decomposition(UseAllTimeBins, 0, do_particle_mergesplit_key, 1); return;}
+    (void) ghost_require_no_live_pool_for_layout_change("domain_Decomposition_light");
+    gizmo_exit_bad_stop_if_requested("domain:precondition");
+    source_reach_map_invalidate();   /* the top-leaf layout is about to change */
+    int i; size_t bytes; double t0, t1;
     LightRepartitionCount++;
     DomainCallsSincePeanoOrder++; /* a repartition exchanges particles, so it decays the ordering just as a full decomposition does */
 
+    gpu_step_sidx_invalidate_full();   /* released before msplit / rearrange / repartition allocations; charged to CPU_DOMAIN */
     /* Close the measure_time chain BEFORE this bracket's own t0. The
      * cpu_chain_sync at the end of the bracket advances the clock to its
      * t1, so without this the interval preceding t0 is charged to nobody. */
@@ -1064,7 +1066,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     double t_light_start = my_second(), t_light_mergesplit=0, t_light_rearrange=0, t_light_drift=0, t_light_boxwrap=0, t_light_barrier=0;
     if((All.Ti_Current > All.TimeBegin) && (do_particle_mergesplit_key == 1))
     {
-        merge_and_split_particles(); /* do the particle split/merge operations */
+        merge_and_split_particles();
     }
     t_light_mergesplit = timediff(t_light_start, my_second());
     double t_tmp_light = my_second();
@@ -1633,27 +1635,82 @@ static int domain_seed_owners_from_prefs(int multipledomains, const std::vector<
             if(seg_heavy[(size_t) a] != seg_heavy[(size_t) b]) {return seg_heavy[(size_t) a] > seg_heavy[(size_t) b];}
             return a < b;
         });
-        std::vector<int> open_tasks;
-        open_tasks.reserve((size_t) NTask);
-        for(int t = 0; t < NTask; t++) {if(per_task[(size_t) t] < multipledomains) {open_tasks.push_back(t);}}
-        const size_t max_window = 64;
+        /* Maintain O(log NTask) min-queues of open ranks by overall max normalized load
+         * AND by each active balanced quantity so overflow segments at high NTask (e.g.
+         * 1024 ranks) always inspect the globally least-loaded open ranks instead of a
+         * blind 64-rank slice. Purely deterministic and rank-uniform. */
+        std::vector<double> task_score((size_t) NTask, 0.0);
+        std::set<std::pair<double, int>> open_by_score;
+        std::vector<std::set<std::pair<double, int>>> open_by_qty((size_t) n_quantities);
+        auto compute_task_score = [&](int t) -> double {
+            const double *hrow = &t_held[(size_t) t * (size_t) n_quantities];
+            double sc = 0.0;
+            for(int q = 0; q < n_quantities; q++)
+            {
+                if(inv_lim[(size_t) q] <= 0.0) {continue;}
+                const double v = hrow[q] * inv_lim[(size_t) q];
+                if(v > sc) {sc = v;}
+            }
+            return sc;
+        };
+        for(int t = 0; t < NTask; t++)
+        {
+            if(per_task[(size_t) t] < multipledomains)
+            {
+                const double sc = compute_task_score(t);
+                task_score[(size_t) t] = sc;
+                open_by_score.emplace(sc, t);
+                const double *hrow = &t_held[(size_t) t * (size_t) n_quantities];
+                for(int q = 0; q < n_quantities; q++)
+                {
+                    if(inv_lim[(size_t) q] > 0.0) {open_by_qty[(size_t) q].emplace(hrow[q], t);}
+                }
+            }
+        }
+        constexpr int K_PROBE_QTY   = 32;
+        constexpr int K_PROBE_SCORE = 32;
+        int cand_tasks[K_PROBE_QTY + K_PROBE_SCORE];
         for(size_t oi = 0; oi < overflow.size(); oi++)
         {
             const int s = overflow[oi];
-            const size_t n_open = open_tasks.size();
-            if(n_open == 0) {return 0;}
+            if(open_by_score.empty()) {return 0;}
             const double *srow = &seg[(size_t) s * (size_t) n_quantities];
             const double sl = srow[1];
             const double sg = srow[3];
-            const size_t n_probe = (n_open < max_window) ? n_open : max_window;
-            const size_t start_idx = (oi * 17ULL) % n_open;
-            int best_fit = -1, best_any = -1;
-            size_t best_fit_pos = 0, best_any_pos = 0;
-            double score_fit = 1.0e30, score_any = 1.0e30;
-            for(size_t k = 0; k < n_probe; k++)
+            int q_dom = -1;
+            double v_dom = -1.0;
+            for(int q = 0; q < n_quantities; q++)
             {
-                const size_t pos = (start_idx + k) % n_open;
-                const int t = open_tasks[pos];
+                if(inv_lim[(size_t) q] <= 0.0) {continue;}
+                const double v = srow[q] * inv_lim[(size_t) q];
+                if(v > v_dom) {v_dom = v; q_dom = q;}
+            }
+            int n_cand = 0;
+            if(q_dom >= 0)
+            {
+                int taken = 0;
+                for(const auto &kv : open_by_qty[(size_t) q_dom])
+                {
+                    cand_tasks[n_cand++] = kv.second;
+                    if(++taken >= K_PROBE_QTY) {break;}
+                }
+            }
+            {
+                int taken = 0;
+                for(const auto &kv : open_by_score)
+                {
+                    const int t = kv.second;
+                    int dup = 0;
+                    for(int i = 0; i < n_cand; i++) {if(cand_tasks[i] == t) {dup = 1; break;}}
+                    if(!dup) {cand_tasks[n_cand++] = t;}
+                    if(++taken >= K_PROBE_SCORE) {break;}
+                }
+            }
+            int best_fit = -1, best_any = -1;
+            double score_fit = 1.0e30, score_any = 1.0e30;
+            for(int ci = 0; ci < n_cand; ci++)
+            {
+                const int t = cand_tasks[ci];
                 const double *hrow = &t_held[(size_t) t * (size_t) n_quantities];
                 double sc = 0.0;
                 for(int q = 0; q < n_quantities; q++)
@@ -1665,23 +1722,32 @@ static int domain_seed_owners_from_prefs(int multipledomains, const std::vector<
                 const int fits = (hrow[1] + sl <= cap_particles && hrow[3] + sg <= cap_gas) ? 1 : 0;
                 if(fits && (best_fit < 0 || sc < score_fit || (sc == score_fit && t < best_fit)))
                 {
-                    best_fit = t; best_fit_pos = pos; score_fit = sc;
+                    best_fit = t; score_fit = sc;
                 }
                 if(best_any < 0 || sc < score_any || (sc == score_any && t < best_any))
                 {
-                    best_any = t; best_any_pos = pos; score_any = sc;
+                    best_any = t; score_any = sc;
                 }
             }
             const int chosen = (best_fit >= 0) ? best_fit : best_any;
-            const size_t chosen_pos = (best_fit >= 0) ? best_fit_pos : best_any_pos;
+            open_by_score.erase(std::make_pair(task_score[(size_t) chosen], chosen));
+            double *hrow = &t_held[(size_t) chosen * (size_t) n_quantities];
+            for(int q = 0; q < n_quantities; q++)
+            {
+                if(inv_lim[(size_t) q] > 0.0) {open_by_qty[(size_t) q].erase(std::make_pair(hrow[q], chosen));}
+            }
             out_owner[(size_t) s] = chosen;
             per_task[(size_t) chosen]++;
-            double *hrow = &t_held[(size_t) chosen * (size_t) n_quantities];
             for(int q = 0; q < n_quantities; q++) {hrow[q] += srow[q];}
-            if(per_task[(size_t) chosen] >= multipledomains)
+            if(per_task[(size_t) chosen] < multipledomains)
             {
-                open_tasks[chosen_pos] = open_tasks.back();
-                open_tasks.pop_back();
+                const double sc = compute_task_score(chosen);
+                task_score[(size_t) chosen] = sc;
+                open_by_score.emplace(sc, chosen);
+                for(int q = 0; q < n_quantities; q++)
+                {
+                    if(inv_lim[(size_t) q] > 0.0) {open_by_qty[(size_t) q].emplace(hrow[q], chosen);}
+                }
             }
         }
     }
@@ -2062,6 +2128,120 @@ static int domain_targeted_keep_owners_solve(int multipledomains,
         if(!ranked.empty()) {excess = ranked.begin()->excess; q_worst = ranked.begin()->quantity; t_worst = ranked.begin()->task;}
         else {excess = 0.0; q_worst = -1; t_worst = -1;}
         swaps++;
+    }
+
+    /* Resident-seeded top-0 swap polish fallback: if the narrow steepest-descent loop above
+     * stalled on multi-rank plateaus with excess > 1.0, run a deterministic top-0 swap polish
+     * starting from the already-mostly-resident `owner` map and stopping the instant every
+     * quantity on every rank satisfies `excess <= 1.0`. Preserves exact bounds (1.02 floor)
+     * and both strict memory caps while avoiding 70-95% fallback shuffles. */
+    if(excess > 1.0 && NTask > 1 && n_segments > multipledomains)
+    {
+        unsigned long long rng_state = 0x9e3779b97f4a7c15ULL ^ (unsigned long long) n_segments
+                                       ^ ((unsigned long long) NTask << 17);
+        auto next_rand = [&]() -> unsigned long long {
+            unsigned long long z = (rng_state += 0x9e3779b97f4a7c15ULL);
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+            return z ^ (z >> 31);
+        };
+        const long long max_polish_iters = ((long long) n_segments * 64LL < 131072LL)
+                                         ? ((long long) n_segments * 64LL) : 131072LL;
+        const long long max_polish_stale = ((long long) n_segments * 16LL < 16384LL)
+                                         ? ((long long) n_segments * 16LL) : 16384LL;
+        long long stale = 0;
+        for(long long iter = 0; iter < max_polish_iters && excess > 1.0 && stale < max_polish_stale; iter++)
+        {
+            stale++;
+            const int t1 = t_worst;
+            const int qw = q_worst;
+            if(t1 < 0 || qw < 0) {break;}
+            const int *t1_segs = &segments_of[(size_t) t1 * (size_t) multipledomains];
+            const int s1 = t1_segs[(int) (next_rand() % (unsigned long long) multipledomains)];
+            int s2 = -1, t2 = -1;
+            if((iter & 1LL) == 0LL)
+            {
+                /* Targeted half: pick from one of the 16 lowest-loaded ranks on qw. */
+                const auto &sq = ensure_by_qty(qw);
+                const int pick_k = (int) (next_rand() % (unsigned long long) ((NTask < 16) ? NTask : 16));
+                int idx = 0;
+                for(const auto &kv : sq)
+                {
+                    if(kv.second == t1) {continue;}
+                    if(idx == pick_k) {t2 = kv.second; break;}
+                    idx++;
+                }
+                if(t2 >= 0)
+                {
+                    const int *t2_segs = &segments_of[(size_t) t2 * (size_t) multipledomains];
+                    s2 = t2_segs[(int) (next_rand() % (unsigned long long) multipledomains)];
+                }
+            }
+            if(t2 < 0 || s2 < 0)
+            {
+                s2 = (int) (next_rand() % (unsigned long long) n_segments);
+                t2 = owner[(size_t) s2];
+            }
+            if(t1 == t2) {continue;}
+
+            const double *s1_vec = &seg[(size_t) s1 * (size_t) n_quantities];
+            const double *s2_vec = &seg[(size_t) s2 * (size_t) n_quantities];
+            const double *h1 = &held[(size_t) t1 * (size_t) n_quantities];
+            const double *h2 = &held[(size_t) t2 * (size_t) n_quantities];
+            const double l1 = h1[1] + (s2_vec[1] - s1_vec[1]), g1 = h1[3] + (s2_vec[3] - s1_vec[3]);
+            const double l2 = h2[1] + (s1_vec[1] - s2_vec[1]), g2 = h2[3] + (s1_vec[3] - s2_vec[3]);
+            if(l1 > cap_particles || g1 > cap_gas || l2 > cap_particles || g2 > cap_gas) {continue;}
+
+            double r1 = 0.0, r2 = 0.0;
+            int q1 = -1, q2 = -1;
+            for(int q = 0; q < n_quantities; q++)
+            {
+                if(bound[(size_t) q] <= 0.0) {continue;}
+                const double d = s2_vec[q] - s1_vec[q];
+                const double v1 = (h1[q] + d - roundoff[(size_t) q]) / bound[(size_t) q];
+                const double v2 = (h2[q] - d - roundoff[(size_t) q]) / bound[(size_t) q];
+                if(v1 > r1) {r1 = v1; q1 = q;}
+                if(v2 > r2) {r2 = v2; q2 = q;}
+            }
+            const double old_r1 = rank_excess[(size_t) t1];
+            const double old_r2 = rank_excess[(size_t) t2];
+            const double new_mx = (r1 > r2) ? r1 : r2;
+            const double old_mx = (old_r1 > old_r2) ? old_r1 : old_r2;
+            const int accept = (new_mx < old_mx * (1.0 - 1.0e-12))
+                || (new_mx <= old_mx && (r1 + r2) < (old_r1 + old_r2) - 1.0e-12);
+            if(!accept) {continue;}
+
+            double *h1w = &held[(size_t) t1 * (size_t) n_quantities];
+            double *h2w = &held[(size_t) t2 * (size_t) n_quantities];
+            for(int q = 0; q < n_quantities; q++)
+            {
+                const double d = s2_vec[q] - s1_vec[q];
+                if(d == 0.0) {continue;}
+                auto &sq = by_qty[(size_t) q];
+                const int tracked = !sq.empty();
+                if(tracked)
+                {
+                    sq.erase(std::make_pair(h1w[q], t1));
+                    sq.erase(std::make_pair(h2w[q], t2));
+                }
+                h1w[q] += d; h2w[q] -= d;
+                if(tracked)
+                {
+                    sq.emplace(h1w[q], t1);
+                    sq.emplace(h2w[q], t2);
+                }
+            }
+            const int k1 = slot[(size_t) s1], k2 = slot[(size_t) s2];
+            segments_of[(size_t) t1 * (size_t) multipledomains + (size_t) k1] = s2;
+            segments_of[(size_t) t2 * (size_t) multipledomains + (size_t) k2] = s1;
+            slot[(size_t) s2] = k1; slot[(size_t) s1] = k2;
+            owner[(size_t) s1] = t2; owner[(size_t) s2] = t1;
+            set_rank_excess(t1, r1, q1);
+            set_rank_excess(t2, r2, q2);
+            if(!ranked.empty()) {excess = ranked.begin()->excess; q_worst = ranked.begin()->quantity; t_worst = ranked.begin()->task;}
+            else {excess = 0.0; q_worst = -1; t_worst = -1;}
+            stale = 0;
+        }
     }
 
     if(excess <= 1.0)
@@ -2650,8 +2830,23 @@ void domain_allocate(void)
    * every rank runs over the same globally-shared counts, and this bound decides where that
    * refinement stops (domain_insertnode and the tree-import/merge paths all test against it).  A
    * rank-dependent bound would let ranks build DIFFERENT top trees, and every particle's destination
-   * is read off that tree. */
-  MaxTopNodes = (int) (All.TopNodeAllocFactor * All.MaxPartAssignable + 1);
+   * is read off that tree. Floor against the rank-uniform top-leaf refinement target so high-rank
+   * runs do not hit repeated "Can't combine trees due to lack of storage" retries. */
+  long long max_top = (long long) (All.TopNodeAllocFactor * All.MaxPartAssignable + 1);
+  if(NTask >= 16 && All.MaxPartAssignable > 0)
+  {
+      double leaves_per_rank = domain_toptree_refinement_scale() * (double) All.DomainSegmentsPerRank;
+      const double min_leaves_per_rank = domain_min_toptree_leaves_per_rank();
+      if(leaves_per_rank < min_leaves_per_rank) {leaves_per_rank = min_leaves_per_rank;}
+      const double target_top_leaves = leaves_per_rank * (double) NTask;
+      long long leaf_floor = (long long) ceil(2.5 * (8.0 / 7.0) * target_top_leaves) + 8LL;
+      const long long cap_floor = (long long) All.MaxPartAssignable * 2LL;
+      if(leaf_floor > cap_floor) {leaf_floor = cap_floor;}
+      if(leaf_floor > (long long) INT_MAX) {leaf_floor = (long long) INT_MAX;}
+      if(leaf_floor > max_top) {max_top = leaf_floor;}
+  }
+  if(max_top > (long long) INT_MAX) {max_top = (long long) INT_MAX;}
+  MaxTopNodes = (int) max_top;
 
   DomainStartList = (int *) mymalloc("DomainStartList", bytes = (NTask * All.DomainSegmentsPerRank * sizeof(int)));
   all_bytes += bytes;
@@ -4272,25 +4467,86 @@ static struct domain_segments_data
  *domainAssign;
 
 
-/* One balance queue: the tasks that can still take a segment, ordered by their current total of one balanced quantity, lowest
-   first; among equal totals the task that reached its total earliest comes first (stamp = order of insertion).  A sorted set
-   rather than a list re-sorted by walking it: assigning a segment re-files one task in O(log NTask), where the walk passed every
-   task already loaded -- quadratic in the rank count over a decomposition. */
+/* One balance queue: flat indexed binary min-heap of tasks that can still take a segment,
+   ordered by (value, stamp) lowest first — bit-exact equivalent of std::set<balance_queue_entry>
+   with zero per-mutation heap allocations and contiguous L1-resident storage. */
 struct balance_queue_entry
 {
   double value;
   long long stamp;
   int task;
 };
-struct balance_queue_order
+static inline bool balance_queue_less(const balance_queue_entry &a, const balance_queue_entry &b)
 {
-  bool operator()(const balance_queue_entry &a, const balance_queue_entry &b) const
+  if(a.value != b.value) {return a.value < b.value;}
+  return a.stamp < b.stamp;
+}
+struct DomainBalanceHeap
+{
+  std::vector<balance_queue_entry> heap;
+  std::vector<int> pos;
+  void init_zero(int ntask)
   {
-    if(a.value != b.value) {return a.value < b.value;}
-    return a.stamp < b.stamp;
+    heap.resize((size_t)ntask);
+    pos.resize((size_t)ntask);
+    for(int ta = 0; ta < ntask; ta++) {
+      heap[(size_t)ta] = {0.0, (long long)ta, ta};
+      pos[(size_t)ta] = ta;
+    }
+  }
+  inline void swap_idx(int i, int j)
+  {
+    balance_queue_entry tmp = heap[(size_t)i];
+    heap[(size_t)i] = heap[(size_t)j];
+    heap[(size_t)j] = tmp;
+    pos[(size_t)heap[(size_t)i].task] = i;
+    pos[(size_t)heap[(size_t)j].task] = j;
+  }
+  inline void sift_up(int i)
+  {
+    while(i > 0) {
+      int p = (i - 1) >> 1;
+      if(!balance_queue_less(heap[(size_t)i], heap[(size_t)p])) {break;}
+      swap_idx(i, p);
+      i = p;
+    }
+  }
+  inline void sift_down(int i)
+  {
+    const int n = (int)heap.size();
+    for(;;) {
+      int l = (i << 1) + 1;
+      if(l >= n) {break;}
+      int best = (l + 1 < n && balance_queue_less(heap[(size_t)(l + 1)], heap[(size_t)l])) ? (l + 1) : l;
+      if(!balance_queue_less(heap[(size_t)best], heap[(size_t)i])) {break;}
+      swap_idx(i, best);
+      i = best;
+    }
+  }
+  inline void update_or_erase(int task, double new_val, long long new_stamp, bool keep)
+  {
+    int idx = pos[(size_t)task];
+    if(idx < 0) {return;}
+    if(keep) {
+      heap[(size_t)idx].value = new_val;
+      heap[(size_t)idx].stamp = new_stamp;
+      sift_up(idx);
+      sift_down(pos[(size_t)task]);
+    } else {
+      int last = (int)heap.size() - 1;
+      if(idx != last) {
+        heap[(size_t)idx] = heap[(size_t)last];
+        pos[(size_t)heap[(size_t)idx].task] = idx;
+      }
+      heap.pop_back();
+      pos[(size_t)task] = -1;
+      if(idx < (int)heap.size()) {
+        sift_up(idx);
+        sift_down(pos[(size_t)heap[(size_t)idx].task]);
+      }
+    }
   }
 };
-typedef std::set<balance_queue_entry, balance_queue_order> balance_queue;
 
 struct tasklist_data
 {
@@ -4433,33 +4689,35 @@ void domain_assign_load_or_work_balanced(int mode, int multipledomains)
 
   qsort(domainAssign, multipledomains * NTask, sizeof(struct domain_segments_data), domain_sort_load);
 
-  /* initialize queues (4 queues: work, load, active gas, gas memory), every task at zero in task order */
-  std::vector<balance_queue> queues(N_DOMAINDECOMP_QUEUES);
-  std::vector<std::vector<balance_queue_entry>> queue_entry(N_DOMAINDECOMP_QUEUES, std::vector<balance_queue_entry>(NTask));
-  long long queue_stamp = 0;
-  for(ta = 0; ta < NTask; ta++)
-    {
-      for(q = 0; q < N_DOMAINDECOMP_QUEUES; q++)
-        {
-          queue_entry[q][ta].value = 0; queue_entry[q][ta].stamp = queue_stamp; queue_entry[q][ta].task = ta;
-          queues[q].insert(queues[q].end(), queue_entry[q][ta]);
-        }
-      queue_stamp++;
-    }
+  /* initialize queues (4 flat indexed min-heaps: work, load, active gas, gas memory), every task at zero in task order */
+  std::vector<DomainBalanceHeap> queues(N_DOMAINDECOMP_QUEUES);
+  for(q = 0; q < N_DOMAINDECOMP_QUEUES; q++) {queues[q].init_zero(NTask);}
+  long long queue_stamp = (long long)NTask;
 
-  /* The task a segment goes to from one queue: its least-loaded task, or under the memory cap the first one in queue order the
-     segment fits on (the least-loaded one when none fits, accepting the overload rather than stopping).  A queue holds only
-     tasks with room for another segment.  Only that memory-cap search walks the queue; the ordinary pick is its first entry. */
+  /* The task a segment goes to from one queue: its least-loaded task (heap[0]), or under the memory cap the
+     minimum-(value,stamp) live task the segment fits on (returning heap[0] when none fits, accepting overload
+     rather than stopping). Comparing keys before reading tasklist avoids unnecessary cache misses on the rare
+     cap-bound fallback while preserving exact std::set traversal order. */
   auto queue_target = [&](int qq, int seg) -> int {
-      balance_queue::const_iterator it = queues[qq].begin();
-      int chosen = it->task;
+      const auto &h = queues[qq].heap;
+      const int chosen = h[0].task;
       if(mode == 1 && (tasklist[chosen].load + domainAssign[seg].load > max_load_per_task || tasklist[chosen].load_gas + domainAssign[seg].load_gas > max_gasload_per_task))
         {
-          for(++it; it != queues[qq].end(); ++it)
+          const int sz = (int)h.size();
+          int best_t = -1;
+          balance_queue_entry best_e = {0.0, 0, -1};
+          for(int idx = 1; idx < sz; idx++)
             {
-              const int t = it->task;
-              if(tasklist[t].load + domainAssign[seg].load <= max_load_per_task && tasklist[t].load_gas + domainAssign[seg].load_gas <= max_gasload_per_task) {return t;}
+              const balance_queue_entry &e = h[(size_t)idx];
+              if(best_t >= 0 && !balance_queue_less(e, best_e)) {continue;}
+              const int t = e.task;
+              if(tasklist[t].load + domainAssign[seg].load <= max_load_per_task && tasklist[t].load_gas + domainAssign[seg].load_gas <= max_gasload_per_task)
+                {
+                  best_t = t;
+                  best_e = e;
+                }
             }
+          if(best_t >= 0) {return best_t;}
         }
       return chosen;
   };
@@ -4549,9 +4807,7 @@ void domain_assign_load_or_work_balanced(int mode, int multipledomains)
 	      value = 0;
 	      break;
 	    }
-	  queues[q].erase(queue_entry[q][target]);
-	  queue_entry[q][target].value = value; queue_entry[q][target].stamp = queue_stamp;
-	  if(tasklist[target].count < multipledomains) {queues[q].insert(queue_entry[q][target]);}
+	  queues[q].update_or_erase(target, value, queue_stamp, tasklist[target].count < multipledomains);
 	}
       queue_stamp++;
     }
@@ -4656,15 +4912,63 @@ void domain_assign_load_or_work_balanced(int mode, int multipledomains)
       };
       std::vector<double> task_share(NTask);
       for(int t = 0; t < NTask; t++) {task_share[t] = share_after(t, -1, -1);}
-      /* every task's score, largest first, ties to the lower task number; a swap re-files its two tasks rather than re-ranking all */
-      struct score_order {bool operator()(const std::pair<double,int> &a, const std::pair<double,int> &b) const {return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);}};
-      std::set<std::pair<double,int>, score_order> score_rank;
-      for(int t = 0; t < NTask; t++) {score_rank.insert(std::make_pair(task_share[t], t));}
+      /* Flat indexed binary max-heap of task scores (largest first, ties to lower task number):
+         in-place O(log NTask) updates per swap with zero allocations and O(1) exact top-3 extraction. */
+      auto score_better = [](const std::pair<double, int> &a, const std::pair<double, int> &b) -> bool {
+          return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+      };
+      std::vector<std::pair<double, int>> score_heap((size_t)NTask);
+      std::vector<int> score_pos((size_t)NTask);
+      for(int t = 0; t < NTask; t++) {score_heap[(size_t)t] = std::make_pair(task_share[t], t); score_pos[(size_t)t] = t;}
+      auto score_swap = [&](int i, int j) {
+          std::pair<double, int> tmp = score_heap[(size_t)i];
+          score_heap[(size_t)i] = score_heap[(size_t)j];
+          score_heap[(size_t)j] = tmp;
+          score_pos[(size_t)score_heap[(size_t)i].second] = i;
+          score_pos[(size_t)score_heap[(size_t)j].second] = j;
+      };
+      auto score_sift_up = [&](int i) {
+          while(i > 0) {
+              int p = (i - 1) >> 1;
+              if(!score_better(score_heap[(size_t)i], score_heap[(size_t)p])) {break;}
+              score_swap(i, p);
+              i = p;
+          }
+      };
+      auto score_sift_down = [&](int i) {
+          const int n = (int)score_heap.size();
+          for(;;) {
+              int l = (i << 1) + 1;
+              if(l >= n) {break;}
+              int best = (l + 1 < n && score_better(score_heap[(size_t)(l + 1)], score_heap[(size_t)l])) ? (l + 1) : l;
+              if(!score_better(score_heap[(size_t)best], score_heap[(size_t)i])) {break;}
+              score_swap(i, best);
+              i = best;
+          }
+      };
+      for(int i = (NTask >> 1) - 1; i >= 0; i--) {score_sift_down(i);}
+      auto score_update = [&](int t, double val) {
+          int idx = score_pos[(size_t)t];
+          score_heap[(size_t)idx].first = val;
+          score_sift_up(idx);
+          score_sift_down(score_pos[(size_t)t]);
+      };
       int top[3] = {-1, -1, -1};   /* the three tasks holding the largest scores, largest first */
       auto rank_top = [&]() {
           top[0] = top[1] = top[2] = -1;
-          int m = 0;
-          for(auto it = score_rank.begin(); it != score_rank.end() && m < 3; ++it, ++m) {top[m] = it->second;}
+          const int sz = (int)score_heap.size();
+          if(sz < 1) {return;}
+          top[0] = score_heap[0].second;
+          if(sz < 2) {return;}
+          const int i1 = (sz >= 3 && score_better(score_heap[2], score_heap[1])) ? 2 : 1;
+          top[1] = score_heap[(size_t)i1].second;
+          if(sz < 3) {return;}
+          int best_idx = 3 - i1;
+          const int c1 = (i1 << 1) + 1;
+          const int c2 = c1 + 1;
+          if(c1 < sz && score_better(score_heap[(size_t)c1], score_heap[(size_t)best_idx])) {best_idx = c1;}
+          if(c2 < sz && score_better(score_heap[(size_t)c2], score_heap[(size_t)best_idx])) {best_idx = c2;}
+          top[2] = score_heap[(size_t)best_idx].second;
       };
       rank_top();
       double current_imbalance = task_share[top[0]];
@@ -4720,10 +5024,10 @@ void domain_assign_load_or_work_balanced(int mode, int multipledomains)
               task_segs[task_off[t2] + p2] = s1; seg_pos[s1] = p2;
               domainAssign[s1].task = t2;
               domainAssign[s2].task = t1;
-              score_rank.erase(std::make_pair(task_share[t1], t1)); score_rank.erase(std::make_pair(task_share[t2], t2));
               task_share[t1] = share_after(t1, -1, -1);
               task_share[t2] = share_after(t2, -1, -1);
-              score_rank.insert(std::make_pair(task_share[t1], t1)); score_rank.insert(std::make_pair(task_share[t2], t2));
+              score_update(t1, task_share[t1]);
+              score_update(t2, task_share[t2]);
               rank_top();
               current_imbalance = task_share[top[0]];
               nswaps_accepted++;
@@ -6096,7 +6400,7 @@ void domain_sumCost_ex(int skip_walk_toptree)
     MPI_Allreduce(local_domainWorkGas, domainWorkGas, NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
     if(NTopleaves <= INT_MAX / 2)
     {
-      MPI_Allreduce(MPI_IN_PLACE, local_count_pair, 2 * NTopleaves, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+      gizmo_mpi_allreduce_sum_hier_int_inplace(local_count_pair, 2 * NTopleaves);
       memcpy(domainCount,    local_domainCount,    (size_t) NTopleaves * sizeof(int));
       memcpy(domainCountGas, local_domainCountGas, (size_t) NTopleaves * sizeof(int));
     }
@@ -6519,4 +6823,46 @@ void mysort_domain(void *b, size_t n, size_t s)
 #else
   parallel_sort_phdata_domain(arr, n);
 #endif
+}
+
+/* Collect this rank's owned top-leaf indices in ascending order into out[0..cap),
+ * using DomainStartList/DomainEndList segments when available and falling back to
+ * a full DomainTask scan otherwise. If out == NULL, counts owned top-leaves without
+ * writing so callers can size buffers to O(n_owned). */
+int domain_collect_owned_topleaves(int *out, int cap)
+{
+  if(NTopleaves <= 0 || !DomainTask) {return 0;}
+  const int limit = out ? cap : NTopleaves;
+  if(limit <= 0) {return 0;}
+  int count = 0;
+  if(DomainStartList && DomainEndList && All.DomainSegmentsPerRank > 0)
+  {
+    const int segs = All.DomainSegmentsPerRank;
+    for(int m = 0; m < segs && count < limit; m++)
+    {
+      const int s0 = DomainStartList[ThisTask * segs + m];
+      const int s1 = DomainEndList[ThisTask * segs + m];
+      for(int t = s0; t <= s1 && count < limit; t++)
+      {
+        if(t >= 0 && t < NTopleaves && DomainTask[t] == ThisTask)
+        {
+          if(out) {out[count] = t;}
+          count++;
+        }
+      }
+    }
+    if(out && segs > 1 && count > 1) {std::sort(out, out + count);}
+  }
+  else
+  {
+    for(int t = 0; t < NTopleaves && count < limit; t++)
+    {
+      if(DomainTask[t] == ThisTask)
+      {
+        if(out) {out[count] = t;}
+        count++;
+      }
+    }
+  }
+  return count;
 }

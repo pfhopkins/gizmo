@@ -48,6 +48,7 @@ double mpi_report_comittable_memory(long long BaseMem, int verbose);
 int report_node_memory_headroom(long long *avail_kb, long long *commit_headroom_kb);
 int gizmo_node_headroom_admits(long long bytes_this_rank);
 int gizmo_device_has_room(size_t bytes, double fraction);
+int gizmo_tree_speculative_grow_fits(size_t host_bytes, size_t dev_bytes);
 void gizmo_kept_list_grow(long long delta_bytes);
 void gizmo_kept_list_note_refused(long long bytes);
 long long report_comittable_memory(long long *MemTotal,
@@ -493,9 +494,12 @@ void particle_receive_staging_init(void);   /* allocates the staging buffer wher
 int getNodeCount(void);
 void gizmo_node_comm_init(void);
 extern MPI_Comm GizmoNodeComm;
+extern MPI_Comm GizmoNodeLeaderComm;
 extern int GizmoNodeRankOfTask;
 extern int GizmoRanksThisNode;
 extern int GizmoNodeCount;
+extern int GizmoHierCommEnabled;
+void gizmo_mpi_allreduce_sum_hier_int_inplace(int *buf, int count);
 /* Allocation families the memory ledger tracks outside the central Base arena.
    Each family updates its byte counter at its own allocation seam. */
 enum {
@@ -690,6 +694,8 @@ extern "C" const char *gizmo_kokkos_mem_unknown_space_name(void);  /* first unre
    host-compiled TUs including this header gain no dependency on <Kokkos_Core.hpp>; the space each one
    names is fixed by which function is called.  Zero cost when the allocation succeeds. */
 extern "C" void *gizmo_gpu_alloc_shared(size_t nbytes, const char *label);   /* SharedSpace/UVM: host- and device-readable */
+extern "C" void  gizmo_gpu_place_shared(void *p, size_t nbytes, int placement, const char *what); /* preferred-location + other-side-accessed hint for managed buffers (0=none, 1=host, 2=device) */
+extern "C" void  gizmo_gpu_place_shared_device(void *p, size_t nbytes, const char *what);         /* device-preferred + host-mapped hint for managed buffers */
 extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label);   /* device-only memory */
 extern "C" void *gizmo_gpu_alloc_host(size_t nbytes, const char *label);     /* host memory obtained through Kokkos */
 extern "C" void *gizmo_gpu_alloc_pinned_host(size_t nbytes, const char *label);   /* page-locked host memory: device copies and MPI run at full speed from it */
@@ -699,6 +705,8 @@ extern "C" void  gizmo_gpu_free_device_unfenced(void *ptr);                     
 extern "C" void  gizmo_gpu_fence_device(void);                                                  /* unconditional device-wide Kokkos::fence() for host TUs */
 extern "C" void  gizmo_gpu_copy_to_device(void *dst_device, const void *src_host, size_t nbytes); /* blocking bulk copies between */
 extern "C" int   gizmo_gpu_copy_to_device_staged(void *dst_device, const void *src_host, size_t nbytes); /* returns 1 on success, 0 on transfer/sync failure (with controlled stop requested); stages large pageable copies through persistent page-locked slots */
+struct gizmo_gpu_copy_region { void *dst_device; const void *src_host; size_t nbytes; };
+extern "C" int   gizmo_gpu_copy_to_device_staged_batch(const struct gizmo_gpu_copy_region *regions, int n_regions); /* batches multiple separate H2D device targets through the 2-slot pinned staging ring behind one trailing fence */
 extern "C" int   gizmo_gpu_copy_from_device_staged(void *dst_host, const void *src_device, size_t nbytes); /* returns 1 on success, 0 on transfer/sync failure; stages large pageable D2H copies through persistent page-locked slots */
 extern "C" int   gizmo_gpu_copy_staging_get_slots(void **slot0_out, void **slot1_out, size_t *slot_bytes_out); /* returns 1 + two 32 MiB pinned staging slots if available (0 on host/OOM) */
 extern "C" void  gizmo_gpu_device_cache_drain(void);     /* returns the device blocks kept for reuse */
@@ -710,6 +718,7 @@ extern "C" void  gizmo_gpu_copy_to_host(void *dst_host, const void *src_device, 
    through host staging (MPI_Sendrecv_into_particle_storage, the ghost transport).  0 on HIP and host builds. */
 extern "C" int gizmo_particle_storage_needs_staged_mpi_receive(void);
 extern "C" int gizmo_particle_storage_device_reads_in_place(void);   /* 1 if device kernels can work on scattered particle records in place (coherent memory or device-preferred storage) */
+extern "C" int gizmo_particle_storage_is_host_resident(void);        /* 1 when particle storage is CUDA coherent system memory (GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) on a GPU build */
 /* Tree-array byte breakdown at the current allocation (forcetree.cc provider; zeros when
    no tree is allocated). Foreign "used" is the since-start high-water of Numforeignnodes
    (current-at-print is misleading: force_treeallocate resets it before a stop ledger).
@@ -773,7 +782,24 @@ void gpu_drift_workspace_release(void);
 void gpu_force_update_release(void);
 void domain_sumcost_release(void);
 void hydro_substep_host_cache_release(void);
+void hydro_substep_dev_pool_trim(void);
+extern "C" int hydro_substep_dev_pool_trim_if_idle(void);
+extern "C" int nlr_mode_a_hbm_mirror_trim_if_idle(void);
+extern "C" int transport_substep_kick_pool_trim_if_idle(void);
+extern "C" int transport_substep_geom_pool_trim_if_idle(void);
+void transport_substep_geom_pool_release_all(void);
+/* SSOT CPU-OpenMP vs GPU-compact-HBM active-set cutoff for transport subcycling. */
+static inline int hydro_substep_use_host_omp(int n_rows, int64_t n_pairs)
+{
+#if defined(GALSF_ISMDUSTCHEM_MODEL)
+    (void)n_rows; (void)n_pairs;
+    return 0;
+#else
+    return (n_rows > 0 && n_rows < 2048 && n_pairs < 262144) ? 1 : 0;
+#endif
+}
 void nlr_mode_a_staging_release(void);
+void nlr_mode_a_hbm_mirror_release(void);
 void hydro_force_device_ctx_pool_release(void);
 void put_symbol(double t0, double t1, char c);
 void write_cpu_log(void);
@@ -979,6 +1005,7 @@ void let_foreign_leaf_id_release(void);
 #endif
 int domain_topleaf_of_key(peanokey key);                /* top leaf of TopNodes holding key */
 int domain_topleaf_of_position(const double pos[3]);   /* top leaf whose key range holds pos */
+int domain_collect_owned_topleaves(int *out, int cap); /* sorted local owned top-leaf indices */
 peanokey domain_peano_key(int i);                     /* Peano key of particle i: the ONLY host route from a position to a key */
 peanokey peano_hilbert_key(peano1D x, peano1D y, peano1D z, int bits);
 peanokey peano_and_morton_key(peano1D x, peano1D y, peano1D z, int bits, peanokey *morton);
@@ -1006,7 +1033,19 @@ void ghost_exchange_cleanup(void);
  * do not infer liveness from ghost_get_num_ghosts()==0, which also holds for a live
  * zero-ghost pool. */
 int ghost_pool_is_live(void);
+static inline uint32_t gizmo_hash_slot_u32(int x)
+{
+    uint32_t u = (uint32_t) x;
+    u ^= u >> 16;
+    u *= 0x7feb352du;
+    u ^= u >> 15;
+    u *= 0x846ca68bu;
+    u ^= u >> 16;
+    return u;
+}
 const int *ghost_get_send_home_idx(int *count_out);
+int ghost_send_home_lookup_status(int max_cold_send);
+int ghost_send_home_contains(int idx);
 /* Local particles may be added, removed or reordered only while no ghost pool is live: imported ghosts
  * occupy the slots just past the local particles.  Every function that changes the local layout calls
  * this first and returns at once when it returns 1, having requested a controlled stop that names `who`.
@@ -1052,6 +1091,7 @@ struct ghost_compact_record {
     int (*unpack_batch)(const int *slots, const char *buf, int n, size_t rb); /* optional batch unpack; returns 1 if handled directly */
 };
 int ghost_refresh_values_compact(const struct ghost_compact_record *rec);
+int ghost_refresh_values_compact_restore(const struct ghost_compact_record *rec);
 typedef int (*ghost_slot_predicate_fn)(int slot, const void *ctx);
 /* Filtered compact refresh: exchanges only slots where pred(slot, ctx) != 0.
    Caller MUST guarantee pred evaluates identically on sender's home slot and

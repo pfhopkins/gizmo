@@ -35,6 +35,7 @@
 #ifdef ML_SHARED_FIELD_PATCHES
 #include "../ml/shared_field_patches.h"
 #endif
+#include "../system/mpi_allgatherv_chunked.h"
 /* Kokkos lifecycle wrappers declared in proto.h, defined in cooling/cooling.cc */
 
 static unsigned long long ExecutableFNV1a64 = 0; /*!< 64-bit FNV-1a hash of the running executable (0 if it could not be read) */

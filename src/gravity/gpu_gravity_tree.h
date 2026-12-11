@@ -199,7 +199,9 @@ void gpu_gravity_tree_retire(void);
 /* Accessors. Returns NULL pointers / 0 capacity when not held or stale. */
 struct gpu_gravity_tree_soa_t *gpu_gravity_tree_soa(void);
 int gpu_gravity_tree_capacity(void);
+int gpu_gravity_tree_foreign_leaf_cap(void);
 int gpu_gravity_tree_valid(void);
+size_t gpu_gravity_tree_slab_bytes_for(int n, int foreign_cap);
 /* The mirror slot of tree node `no`, or -1 when the mirror has none.  The node index range
  * (MaxNodes + AllocatedForeignNodes) can be larger than the mirror, so every host write into
  * the mirror is bounded by the mirror's own capacity through this one test. */

@@ -117,8 +117,93 @@ static int *ghost_wb_send_disp = NULL;      /* [NTask] displacement for what eac
    the value-refresh fast path ONLY on an epoch match — a live pool from some
    OTHER import could pass the count checks by coincidence while the CSR still
    indexes the old slot layout. */
+typedef struct {
+    int *ht;
+    uint32_t ht_mask;
+    int *sorted;
+    int n_sorted;
+    int built;
+    int failed;
+} ghost_send_set_t;
+
+static constexpr int GHOST_SEND_HT_MAX_PROBE = 64;
+static constexpr size_t GHOST_SEND_SET_MAX_BYTES = 32ULL * 1024ULL * 1024ULL;
+
+static void ghost_send_set_free(ghost_send_set_t *s)
+{
+    if(s->ht)     { free(s->ht);     s->ht = NULL; }
+    if(s->sorted) { free(s->sorted); s->sorted = NULL; }
+    s->ht_mask = 0u;
+    s->n_sorted = 0;
+    s->built = 0;
+    s->failed = 0;
+}
+
+static void ghost_send_set_build(ghost_send_set_t *s, const int *send_idx, int n_send)
+{
+    ghost_send_set_free(s);
+    s->built = 1;
+    if(!send_idx || n_send <= 0) {return;}
+    size_t ht_sz = 16;
+    int ht_fits = 1;
+    while(ht_sz < (size_t) n_send * 2ULL) {
+        if(ht_sz > (GHOST_SEND_SET_MAX_BYTES / sizeof(int)) / 2ULL) {
+            ht_fits = 0;
+            break;
+        }
+        ht_sz <<= 1;
+    }
+    if(ht_fits && ht_sz * sizeof(int) <= GHOST_SEND_SET_MAX_BYTES) {
+        int *ht = (int *) malloc(ht_sz * sizeof(int));
+        if(ht) {
+            for(size_t k = 0; k < ht_sz; k++) {ht[k] = -1;}
+            const uint32_t mask = (uint32_t) (ht_sz - 1);
+            int probe_exceeded = 0;
+            for(int q = 0; q < n_send; q++) {
+                const int v = send_idx[q];
+                if(v < 0) {continue;}
+                uint32_t h = gizmo_hash_slot_u32(v) & mask;
+                int probes = 0;
+                while(ht[h] != -1) {
+                    if(ht[h] == v) {break;}
+                    if(++probes >= GHOST_SEND_HT_MAX_PROBE) {probe_exceeded = 1; break;}
+                    h = (h + 1u) & mask;
+                }
+                if(probe_exceeded) {break;}
+                ht[h] = v;
+            }
+            if(!probe_exceeded) {
+                s->ht = ht;
+                s->ht_mask = mask;
+                return;
+            }
+            free(ht);
+        }
+    }
+    /* Hash exceeded cap, failed allocation, or exceeded probe limit: fall back to
+     * an independently capped sorted unique array (handles up to GHOST_SEND_SET_MAX_BYTES / 4 entries). */
+    if((size_t) n_send * sizeof(int) > GHOST_SEND_SET_MAX_BYTES) {
+        s->failed = 1;
+        return;
+    }
+    int *sorted = (int *) malloc((size_t) n_send * sizeof(int));
+    if(!sorted) {
+        s->failed = 1;
+        return;
+    }
+    int n_u = 0;
+    for(int q = 0; q < n_send; q++) {
+        if(send_idx[q] >= 0) {sorted[n_u++] = send_idx[q];}
+    }
+    std::sort(sorted, sorted + n_u);
+    n_u = (int) (std::unique(sorted, sorted + n_u) - sorted);
+    s->sorted = sorted;
+    s->n_sorted = n_u;
+}
+
 static int *ghost_send_home_idx = NULL;     /* [ghost_send_home_count] exported local indices, send order */
 static int  ghost_send_home_count = 0;      /* == total_send at last import */
+static ghost_send_set_t ghost_send_home_set = {NULL, 0u, NULL, 0, 0, 0}; /* lazy O(n_exported) membership set for compact HBM transport */
 static unsigned long long g_ghost_provenance_epoch = 0; /* import counter (see above) */
 
 /* Persistent supply-pool cache for the request-driven ghost exchange.  Within
@@ -260,14 +345,54 @@ struct ghost_send_set {
 };
 static struct ghost_send_set g_send_set = {NULL, 0, 0, NULL, NULL, 0, NULL, 0, 0, -1, -1, 0, NULL, 0};
 
-/* Sort the finished peer's run into pool order and clear its marks. */
+/* Sort the finished peer's run into pool order and clear its marks.
+ * When a peer exports a dense fraction of the supply pool (>= 1/16 of num_pool)
+ * and host threading is worthwhile, scan the live marker in parallel via
+ * GizmoOrderedSelection to materialize the exact same ascending pool-index run
+ * in O(num_pool / nthreads) without a serial O(n log n) sort, then clear the
+ * marker in parallel. Sparse and tiny-N peers stay strictly O(n log n) + O(n)
+ * so we never touch the full marker array on small steps. */
 static void gx_send_set_finish_peer(struct ghost_send_set *s)
 {
     if(s->peer < 0) {return;}
     int *run = s->slots + s->start[s->peer];
     const int n = s->count[s->peer];
-    std::sort(run, run + n);
-    for(int k = 0; k < n; k++) {s->mark[run[k]] = 0;}
+    if(n <= 0) {
+        s->peer = -1;
+        return;
+    }
+    int used_dense_scan = 0;
+    if(s->num_pool > 0 && n >= s->num_pool / 16 &&
+       gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)s->num_pool)) {
+        try {
+            const unsigned char *mark = s->mark;
+            auto is_marked = [mark](long p) { return mark[p] != 0; };
+            GizmoOrderedSelection sel;
+            const long n_marked = sel.count((long)s->num_pool, HOST_THREAD_BOOKKEEPING, is_marked);
+            if(n_marked == (long)n) {
+                sel.fill(is_marked, [run](long p, long out) {
+                    run[out] = (int)p;
+                    return false;
+                });
+                unsigned char *mark_mut = s->mark;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+                for(int p = 0; p < s->num_pool; p++) {mark_mut[p] = 0;}
+                used_dense_scan = 1;
+            }
+        } catch(const std::bad_alloc &) {
+            used_dense_scan = 0;
+        }
+    }
+    if(!used_dense_scan) {
+        std::sort(run, run + n);
+        unsigned char *mark_mut = s->mark;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n))
+#endif
+        for(int k = 0; k < n; k++) {mark_mut[run[k]] = 0;}
+    }
     s->marks_outstanding -= n;
     s->peer = -1;
 }
@@ -1313,6 +1438,13 @@ static void gx_walk_export_discover(
      * Persistent thread-local scratch avoids 2*nthr*NTask (~14,336 at 1024 ranks) std::vector
      * heap alloc/free churn on every corridor call (including zero-query calls). */
     const ModeBTopleafMap &map = mode_b_topleaf_map_current();
+    SourceReachSplitPrep split_prep;
+    /* Gate O(NTopleaves) split prep on both an absolute floor and O(n_local_queries) scaling
+     * so small-active steps never scan the global top-leaf table. */
+    if(search_mode != NGB_SEARCH_ONEWAY && n_local_queries >= 4096 &&
+       (long long) n_local_queries * 2LL >= (long long) NTopleaves) {
+        source_reach_map_build_split_prep(split_prep, supply_mask, walker_j_reach_scale);
+    }
 #ifdef _OPENMP
     int nthr = omp_get_max_threads();
 #else
@@ -1321,6 +1453,7 @@ static void gx_walk_export_discover(
     if(nthr < 1) nthr = 1;
     static std::vector<std::vector<std::vector<struct gx_export_envelope_t>>> s_tsend;
     static std::vector<ModeBExportSink> s_tsink;
+    static std::vector<std::vector<int>> s_tleaves;
     static int s_tsend_ntask = 0;
     auto gx_clear_and_trim_sender_scratch = [&]() {
         size_t cap_bytes = 0;
@@ -1332,6 +1465,10 @@ static void gx_walk_export_discover(
             }
             s_tsink[(size_t)th].clear_all();
             cap_bytes += s_tsink[(size_t)th].touched_peers.capacity() * sizeof(int);
+            if((size_t)th < s_tleaves.size()) {
+                cap_bytes += s_tleaves[(size_t)th].capacity() * sizeof(int);
+                s_tleaves[(size_t)th].clear();
+            }
         }
         if(cap_bytes > 64ULL * 1024ULL * 1024ULL) {
             for(int th = 0; th < nthr; th++) {
@@ -1340,12 +1477,16 @@ static void gx_walk_export_discover(
                     std::vector<int>().swap(s_tsink[(size_t)th].nodes_per_peer[(size_t)t]);
                 }
                 std::vector<int>().swap(s_tsink[(size_t)th].touched_peers);
+                if((size_t)th < s_tleaves.size()) {
+                    std::vector<int>().swap(s_tleaves[(size_t)th]);
+                }
             }
         }
     };
     if((int)s_tsend.size() != nthr || s_tsend_ntask != NTask) {
         s_tsend.assign((size_t)nthr, std::vector<std::vector<struct gx_export_envelope_t>>((size_t)NTask));
         s_tsink.resize((size_t)nthr);
+        s_tleaves.resize((size_t)nthr);
         for(int th = 0; th < nthr; th++) {s_tsink[(size_t)th].ensure_size(NTask);}
         s_tsend_ntask = NTask;
     }
@@ -1370,9 +1511,15 @@ static void gx_walk_export_discover(
 #endif
             ModeBExportSink &sink = tsink[(size_t)tid];
             sink.clear_all();
-            mode_b_walk_and_export(local_queries[qi].pos, local_queries[qi].h,
-                                   supply_mask, search_mode, spec->radius_policy,
-                                   /*cand_out=*/NULL, map, sink, walker_j_reach_scale);
+            if(split_prep.valid) {
+                mode_b_walk_and_export_split(local_queries[qi].pos, local_queries[qi].h,
+                                             supply_mask, search_mode, spec->radius_policy,
+                                             map, split_prep, s_tleaves[(size_t)tid], sink, walker_j_reach_scale);
+            } else {
+                mode_b_walk_and_export(local_queries[qi].pos, local_queries[qi].h,
+                                       supply_mask, search_mode, spec->radius_policy,
+                                       /*cand_out=*/NULL, map, sink, walker_j_reach_scale);
+            }
             for(int t : sink.sorted_touched_peers()) {
                 if(t == ThisTask) continue;
                 long nn = (long)sink.nodes_per_peer[t].size();
@@ -2071,6 +2218,7 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
     /* Preserve send-side provenance for ghost_refresh_values() (take ownership
        of send_home_idx; the free() below then no-ops on NULL). */
     if(ghost_send_home_idx) free(ghost_send_home_idx);
+    ghost_send_set_free(&ghost_send_home_set);
     ghost_send_home_idx   = send_home_idx;
     ghost_send_home_count = total_send;
     send_home_idx         = NULL;
@@ -2179,6 +2327,7 @@ void ghost_exchange_cleanup(void)
     if(ghost_wb_send_count)  { free(ghost_wb_send_count);  ghost_wb_send_count = NULL; }
     if(ghost_wb_send_disp)   { free(ghost_wb_send_disp);   ghost_wb_send_disp = NULL; }
     if(ghost_send_home_idx)  { free(ghost_send_home_idx);  ghost_send_home_idx = NULL; }
+    ghost_send_set_free(&ghost_send_home_set);
     ghost_send_home_count = 0;
     /* g_ghost_provenance_epoch is a monotonic stamp — NOT reset here. */
 }
@@ -2192,7 +2341,8 @@ void ghost_exchange_cleanup(void)
 static struct {
     int parked, num_local, num_gas_live, num_ghosts, send_home_count;
     int *home_rank, *home_index, *recv_count, *recv_disp, *send_count, *send_disp, *send_home_idx;
-} g_parked_pool = {0, 0, 0, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+    ghost_send_set_t send_home_set;
+} g_parked_pool = {0, 0, 0, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, {NULL, 0u, NULL, 0, 0, 0}};
 
 int ghost_pool_park(void)
 {
@@ -2207,9 +2357,11 @@ int ghost_pool_park(void)
     g_parked_pool.recv_count = ghost_wb_recv_count;    g_parked_pool.recv_disp = ghost_wb_recv_disp;
     g_parked_pool.send_count = ghost_wb_send_count;    g_parked_pool.send_disp = ghost_wb_send_disp;
     g_parked_pool.send_home_idx = ghost_send_home_idx;
+    g_parked_pool.send_home_set = ghost_send_home_set;
     ghost_home_rank_map = ghost_home_index_map = NULL;
     ghost_wb_recv_count = ghost_wb_recv_disp = ghost_wb_send_count = ghost_wb_send_disp = NULL;
     ghost_send_home_idx = NULL; ghost_send_home_count = 0;
+    ghost_send_home_set = {NULL, 0u, NULL, 0, 0, 0};
     NumPart = NumPart_before_ghost; N_gas = N_gas_before_ghost;
     NumGhostParticles = 0; NumPart_before_ghost = -1; g_ghost_pool_current_ti = -1;
     return 1;
@@ -2226,6 +2378,8 @@ int ghost_pool_restore(void)
     ghost_wb_recv_count = g_parked_pool.recv_count;    ghost_wb_recv_disp = g_parked_pool.recv_disp;
     ghost_wb_send_count = g_parked_pool.send_count;    ghost_wb_send_disp = g_parked_pool.send_disp;
     ghost_send_home_idx = g_parked_pool.send_home_idx; ghost_send_home_count = g_parked_pool.send_home_count;
+    ghost_send_home_set = g_parked_pool.send_home_set;
+    g_parked_pool.send_home_set = {NULL, 0u, NULL, 0, 0, 0};
     g_parked_pool.parked = 0;
     g_ghost_provenance_epoch++;   /* a new pool as far as anything keyed on imports is concerned */
     g_ghost_pool_current_ti = -1; /* values unspecified until refreshed */
@@ -2239,6 +2393,7 @@ void ghost_pool_discard_parked(void)
     free(g_parked_pool.recv_count); free(g_parked_pool.recv_disp);
     free(g_parked_pool.send_count); free(g_parked_pool.send_disp);
     free(g_parked_pool.send_home_idx);
+    ghost_send_set_free(&g_parked_pool.send_home_set);
     g_parked_pool.parked = 0;
 }
 
@@ -2258,7 +2413,8 @@ static inline void ghost_refresh_make_device_visible(int ghost_base, int ghost_c
 }
 
 static int ghost_refresh_values_with(const struct ghost_compact_record *rec,
-                                     ghost_slot_predicate_fn pred = NULL, const void *pred_ctx = NULL)
+                                     ghost_slot_predicate_fn pred = NULL, const void *pred_ctx = NULL,
+                                     int restore_mode = 0)
 {
     /* Fail-closed guards (production callers fall back to full cleanup+reimport).
        A non-NULL ghost_send_home_idx already implies an import happened with no
@@ -2277,9 +2433,17 @@ static int ghost_refresh_values_with(const struct ghost_compact_record *rec,
         if(NumPart != NumPart_before_ghost + NumGhostParticles ||
            recv_tot != (long long)NumGhostParticles ||
            send_tot != (long long)ghost_send_home_count) {rc = GHOST_REFRESH_FAIL_POOL_MUTATED;}
-        /* A compact record carries no positions or kernel radii: it may only refresh a pool
-           already current to this time, so nothing it leaves out can have moved. */
-        if(rec && g_ghost_pool_current_ti != All.Ti_Current) {rc = GHOST_REFRESH_FAIL_POOL_MUTATED;}
+        /* A compact record normally carries no positions or kernel radii: it may only refresh a
+           pool already current to this time, unless the caller explicitly uses restore_mode
+           (compact restore of a parked pool, carrying Pos/KernelRadius/Mass/Type/TimeBin/etc.)
+           which certifies/drifts send slots to All.Ti_Current below before the status collective. */
+        if(rec && !restore_mode && g_ghost_pool_current_ti != All.Ti_Current) {rc = GHOST_REFRESH_FAIL_POOL_MUTATED;}
+        if(restore_mode && (!rec || pred != NULL)) {rc = GHOST_REFRESH_FAIL_POOL_MUTATED;}
+    }
+    if(rc == GHOST_REFRESH_OK && restore_mode) {
+        if(gx_certify_send_list_current(ghost_send_home_idx, ghost_send_home_count, All.Ti_Current) != 0) {
+            rc = GHOST_REFRESH_FAIL_POOL_MUTATED;
+        }
     }
     /* Prepare compact-refresh send/recv metadata locally before the single unconditional
        status/capacity collective so that a single-round compact refresh agrees on validity,
@@ -2292,106 +2456,116 @@ static int ghost_refresh_values_with(const struct ghost_compact_record *rec,
     int fits_one_round = 0, has_data = 0;
     if(rc == GHOST_REFRESH_OK && rec != NULL) {
         if(pred != NULL) {
-            sub_send_count.assign((size_t)NTask, 0); sub_send_disp.assign((size_t)NTask, 0);
-            sub_recv_count.assign((size_t)NTask, 0); sub_recv_disp.assign((size_t)NTask, 0);
-            const long long filter_work = (long long)ghost_send_home_count + (long long)NumGhostParticles;
-            const int filter_work_i = (filter_work > (long long)INT_MAX) ? INT_MAX : (int)filter_work;
-            if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, filter_work_i)) {
-                int *sc_out = sub_send_count.data();
-                int *rc_out = sub_recv_count.data();
+            try {
+                sub_send_count.assign((size_t)NTask, 0); sub_send_disp.assign((size_t)NTask, 0);
+                sub_recv_count.assign((size_t)NTask, 0); sub_recv_disp.assign((size_t)NTask, 0);
+                const long long filter_work = (long long)ghost_send_home_count + (long long)NumGhostParticles;
+                const int filter_work_i = (filter_work > (long long)INT_MAX) ? INT_MAX : (int)filter_work;
+                if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, filter_work_i)) {
+                    int *sc_out = sub_send_count.data();
+                    int *rc_out = sub_recv_count.data();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 1)
 #endif
-                for(int t = 0; t < NTask; t++) {
-                    const int sc = ghost_wb_send_count[t], sd = ghost_wb_send_disp[t];
-                    int s_cnt = 0;
-                    for(int k = 0; k < sc; k++) {
-                        const int j = ghost_send_home_idx[sd + k];
-                        if(j >= 0 && pred(j, pred_ctx)) {s_cnt++;}
-                    }
-                    sc_out[t] = s_cnt;
-                    const int rc_t = ghost_wb_recv_count[t], rd = ghost_wb_recv_disp[t];
-                    int r_cnt = 0;
-                    for(int k = 0; k < rc_t; k++) {
-                        if(pred(NumPart_before_ghost + rd + k, pred_ctx)) {r_cnt++;}
-                    }
-                    rc_out[t] = r_cnt;
-                }
-                int send_sub_tot = 0, recv_sub_tot = 0;
-                for(int t = 0; t < NTask; t++) {
-                    sub_send_disp[(size_t)t] = send_sub_tot;
-                    send_sub_tot += sc_out[t];
-                    sub_recv_disp[(size_t)t] = recv_sub_tot;
-                    recv_sub_tot += rc_out[t];
-                }
-                sub_send_home_idx.resize((size_t)send_sub_tot);
-                sub_recv_target_slots.resize((size_t)recv_sub_tot);
-                int *s_idx_out = sub_send_home_idx.data();
-                int *r_slot_out = sub_recv_target_slots.data();
-                const int *sd_out = sub_send_disp.data();
-                const int *rd_out = sub_recv_disp.data();
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 1)
-#endif
-                for(int t = 0; t < NTask; t++) {
-                    if(sc_out[t] > 0) {
+                    for(int t = 0; t < NTask; t++) {
                         const int sc = ghost_wb_send_count[t], sd = ghost_wb_send_disp[t];
-                        int w = sd_out[t];
+                        int s_cnt = 0;
                         for(int k = 0; k < sc; k++) {
                             const int j = ghost_send_home_idx[sd + k];
-                            if(j >= 0 && pred(j, pred_ctx)) {s_idx_out[w++] = j;}
+                            if(j >= 0 && pred(j, pred_ctx)) {s_cnt++;}
+                        }
+                        sc_out[t] = s_cnt;
+                        const int rc_t = ghost_wb_recv_count[t], rd = ghost_wb_recv_disp[t];
+                        int r_cnt = 0;
+                        for(int k = 0; k < rc_t; k++) {
+                            if(pred(NumPart_before_ghost + rd + k, pred_ctx)) {r_cnt++;}
+                        }
+                        rc_out[t] = r_cnt;
+                    }
+                    int send_sub_tot = 0, recv_sub_tot = 0;
+                    for(int t = 0; t < NTask; t++) {
+                        sub_send_disp[(size_t)t] = send_sub_tot;
+                        send_sub_tot += sc_out[t];
+                        sub_recv_disp[(size_t)t] = recv_sub_tot;
+                        recv_sub_tot += rc_out[t];
+                    }
+                    sub_send_home_idx.resize((size_t)send_sub_tot);
+                    sub_recv_target_slots.resize((size_t)recv_sub_tot);
+                    int *s_idx_out = sub_send_home_idx.data();
+                    int *r_slot_out = sub_recv_target_slots.data();
+                    const int *sd_out = sub_send_disp.data();
+                    const int *rd_out = sub_recv_disp.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1)
+#endif
+                    for(int t = 0; t < NTask; t++) {
+                        if(sc_out[t] > 0) {
+                            const int sc = ghost_wb_send_count[t], sd = ghost_wb_send_disp[t];
+                            int w = sd_out[t];
+                            for(int k = 0; k < sc; k++) {
+                                const int j = ghost_send_home_idx[sd + k];
+                                if(j >= 0 && pred(j, pred_ctx)) {s_idx_out[w++] = j;}
+                            }
+                        }
+                        if(rc_out[t] > 0) {
+                            const int rc_t = ghost_wb_recv_count[t], rd = ghost_wb_recv_disp[t];
+                            int w = rd_out[t];
+                            for(int k = 0; k < rc_t; k++) {
+                                const int g_slot = NumPart_before_ghost + rd + k;
+                                if(pred(g_slot, pred_ctx)) {r_slot_out[w++] = g_slot;}
+                            }
                         }
                     }
-                    if(rc_out[t] > 0) {
+                    send_tot_eff = send_sub_tot;
+                    recv_tot_eff = recv_sub_tot;
+                } else {
+                    sub_send_home_idx.clear(); sub_recv_target_slots.clear();
+                    int send_sub_tot = 0, recv_sub_tot = 0;
+                    for(int t = 0; t < NTask; t++) {
+                        sub_send_disp[(size_t)t] = send_sub_tot;
+                        const int sc = ghost_wb_send_count[t], sd = ghost_wb_send_disp[t];
+                        for(int k = 0; k < sc; k++) {
+                            const int j = ghost_send_home_idx[sd + k];
+                            if(j >= 0 && pred(j, pred_ctx)) {sub_send_home_idx.push_back(j); sub_send_count[(size_t)t]++; send_sub_tot++;}
+                        }
+                        sub_recv_disp[(size_t)t] = recv_sub_tot;
                         const int rc_t = ghost_wb_recv_count[t], rd = ghost_wb_recv_disp[t];
-                        int w = rd_out[t];
                         for(int k = 0; k < rc_t; k++) {
                             const int g_slot = NumPart_before_ghost + rd + k;
-                            if(pred(g_slot, pred_ctx)) {r_slot_out[w++] = g_slot;}
+                            if(pred(g_slot, pred_ctx)) {sub_recv_target_slots.push_back(g_slot); sub_recv_count[(size_t)t]++; recv_sub_tot++;}
                         }
                     }
+                    send_tot_eff = send_sub_tot;
+                    recv_tot_eff = recv_sub_tot;
                 }
-                send_tot_eff = send_sub_tot;
-                recv_tot_eff = recv_sub_tot;
-            } else {
-                sub_send_home_idx.clear(); sub_recv_target_slots.clear();
-                int send_sub_tot = 0, recv_sub_tot = 0;
-                for(int t = 0; t < NTask; t++) {
-                    sub_send_disp[(size_t)t] = send_sub_tot;
-                    const int sc = ghost_wb_send_count[t], sd = ghost_wb_send_disp[t];
-                    for(int k = 0; k < sc; k++) {
-                        const int j = ghost_send_home_idx[sd + k];
-                        if(j >= 0 && pred(j, pred_ctx)) {sub_send_home_idx.push_back(j); sub_send_count[(size_t)t]++; send_sub_tot++;}
-                    }
-                    sub_recv_disp[(size_t)t] = recv_sub_tot;
-                    const int rc_t = ghost_wb_recv_count[t], rd = ghost_wb_recv_disp[t];
-                    for(int k = 0; k < rc_t; k++) {
-                        const int g_slot = NumPart_before_ghost + rd + k;
-                        if(pred(g_slot, pred_ctx)) {sub_recv_target_slots.push_back(g_slot); sub_recv_count[(size_t)t]++; recv_sub_tot++;}
-                    }
-                }
-                send_tot_eff = send_sub_tot;
-                recv_tot_eff = recv_sub_tot;
+            } catch(const std::bad_alloc &) {
+                /* Fold local OOM into the collective status reduction below so all ranks
+                   take the fail-closed rebuild fallback together without stranding peers. */
+                sub_send_home_idx.clear();
+                sub_recv_target_slots.clear();
+                rc = GHOST_REFRESH_FAIL_POOL_MUTATED;
             }
         } else {
             send_tot_eff = ghost_send_home_count;
             recv_tot_eff = NumGhostParticles;
         }
-        has_data = (send_tot_eff > 0 || recv_tot_eff > 0) ? 1 : 0;
-        const size_t rb = rec->bytes;
-        const size_t send_slots = (size_t)(send_tot_eff > 0 ? send_tot_eff : 1);
-        const size_t recv_slots = (size_t)(recv_tot_eff > 0 ? recv_tot_eff : 1);
-        const size_t max_sz = (size_t)-1;
-        /* Match gx_pack_and_forward_particle_exchange's exact staging blocks for rec != NULL:
-           5 per-peer int[NTask] arrays + send_rec + recv_rec (7 blocks). */
-        const size_t peer_bytes = 5 * gizmo_mymalloc_rounded_size((size_t)NTask * sizeof(int));
-        if(rb > 0 && send_slots <= max_sz / rb && recv_slots <= max_sz / rb) {
-            const size_t b_send = gizmo_mymalloc_rounded_size(send_slots * rb);
-            const size_t b_recv = gizmo_mymalloc_rounded_size(recv_slots * rb);
-            if(b_send <= max_sz - b_recv && b_send + b_recv <= max_sz - peer_bytes) {
-                const size_t need_bytes = b_send + b_recv + peer_bytes;
-                if(need_bytes <= FreeBytes / 2 && gizmo_alloc_fits_this_rank(need_bytes, 7)) {
-                    fits_one_round = 1;
+        if(rc == GHOST_REFRESH_OK) {
+            has_data = (send_tot_eff > 0 || recv_tot_eff > 0) ? 1 : 0;
+            const size_t rb = rec->bytes;
+            const size_t send_slots = (size_t)(send_tot_eff > 0 ? send_tot_eff : 1);
+            const size_t recv_slots = (size_t)(recv_tot_eff > 0 ? recv_tot_eff : 1);
+            const size_t max_sz = (size_t)-1;
+            /* Match gx_pack_and_forward_particle_exchange's exact staging blocks for rec != NULL:
+               5 per-peer int[NTask] arrays + send_rec + recv_rec (7 blocks). */
+            const size_t peer_bytes = 5 * gizmo_mymalloc_rounded_size((size_t)NTask * sizeof(int));
+            if(rb > 0 && send_slots <= max_sz / rb && recv_slots <= max_sz / rb) {
+                const size_t b_send = gizmo_mymalloc_rounded_size(send_slots * rb);
+                const size_t b_recv = gizmo_mymalloc_rounded_size(recv_slots * rb);
+                if(b_send <= max_sz - b_recv && b_send + b_recv <= max_sz - peer_bytes) {
+                    const size_t need_bytes = b_send + b_recv + peer_bytes;
+                    if(need_bytes <= FreeBytes / 2 && gizmo_alloc_fits_this_rank(need_bytes, 7)) {
+                        fits_one_round = 1;
+                    }
                 }
             }
         }
@@ -2416,6 +2590,7 @@ static int ghost_refresh_values_with(const struct ghost_compact_record *rec,
     const int uniform_filter = (flags_global[1] == 0) || (flags_global[4] == 0);
     if(flags_global[2] == 0 && uniform_filter) {
         if(flags_global[3] == 0) {
+            if(restore_mode) {g_ghost_pool_current_ti = All.Ti_Current;}
             ghost_refresh_make_device_visible(NumPart_before_ghost, NumGhostParticles);
             return GHOST_REFRESH_OK;
         }
@@ -2430,6 +2605,7 @@ static int ghost_refresh_values_with(const struct ghost_compact_record *rec,
             rec,
             use_filtered ? (sub_recv_target_slots.empty() ? NULL : sub_recv_target_slots.data()) : NULL,
             /*agreed_one_round=*/1);
+        if(restore_mode) {g_ghost_pool_current_ti = All.Ti_Current;}
         ghost_refresh_make_device_visible(NumPart_before_ghost, NumGhostParticles);
         return GHOST_REFRESH_OK;
     }
@@ -2468,6 +2644,10 @@ static int ghost_refresh_values_with(const struct ghost_compact_record *rec,
 }
 int ghost_refresh_values(void) {return ghost_refresh_values_with(NULL);}
 int ghost_refresh_values_compact(const struct ghost_compact_record *rec) {return ghost_refresh_values_with(rec);}
+int ghost_refresh_values_compact_restore(const struct ghost_compact_record *rec)
+{
+    return ghost_refresh_values_with(rec, NULL, NULL, /*restore_mode=*/1);
+}
 int ghost_refresh_values_compact_filtered(const struct ghost_compact_record *rec,
                                           ghost_slot_predicate_fn pred, const void *ctx)
 {
@@ -3018,6 +3198,37 @@ const int *ghost_get_send_home_idx(int *count_out)
     }
     if(count_out) {*count_out = ghost_send_home_count;}
     return ghost_send_home_idx;
+}
+int ghost_send_home_lookup_status(int max_cold_send)
+{
+    if(NumPart_before_ghost < 0 || ghost_send_home_count <= 0 || ghost_send_home_idx == NULL) {return 0;}
+    if(!ghost_send_home_set.built) {
+        if(max_cold_send > 0 && ghost_send_home_count > max_cold_send) {return -1;}
+        ghost_send_set_build(&ghost_send_home_set, ghost_send_home_idx, ghost_send_home_count);
+    }
+    if(ghost_send_home_set.failed) {return -1;}
+    if(ghost_send_home_set.ht != NULL || ghost_send_home_set.n_sorted > 0) {return 1;}
+    return 0;
+}
+int ghost_send_home_contains(int idx)
+{
+    if(idx < 0 || NumPart_before_ghost < 0) {return 0;}
+    if(ghost_send_home_set.ht != NULL) {
+        const int *ht = ghost_send_home_set.ht;
+        const uint32_t mask = ghost_send_home_set.ht_mask;
+        uint32_t h = gizmo_hash_slot_u32(idx) & mask;
+        for(int p = 0; p < GHOST_SEND_HT_MAX_PROBE && ht[h] != -1; p++) {
+            if(ht[h] == idx) {return 1;}
+            h = (h + 1u) & mask;
+        }
+        return 0;
+    }
+    if(ghost_send_home_set.sorted != NULL && ghost_send_home_set.n_sorted > 0) {
+        return std::binary_search(ghost_send_home_set.sorted,
+                                  ghost_send_home_set.sorted + ghost_send_home_set.n_sorted,
+                                  idx) ? 1 : 0;
+    }
+    return 0;
 }
 int ghost_get_epoch_high_water(void)
 {

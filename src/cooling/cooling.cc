@@ -194,14 +194,18 @@ static int dm_InitCoolMemory_impl(void)
     const size_t N = (size_t)(NCOOLTAB_DM + 1);
     int all_tables_obtained = 1;
     #define DMCOOLMEM(name) do { \
-        DMCoolTables.name = (double *) gizmo_gpu_alloc_shared(N * sizeof(double), #name); \
+        const size_t _dm_bytes = N * sizeof(double); \
+        DMCoolTables.name = (double *) gizmo_gpu_alloc_shared(_dm_bytes, #name); \
         if(!DMCoolTables.name) { \
             all_tables_obtained = 0; \
             char _msg[256]; \
             snprintf(_msg, sizeof(_msg), \
                      "dm cooling tables: could not allocate %s (%.1f MB)", \
-                     #name, (double)(N * sizeof(double)) / (1024.0 * 1024.0)); \
+                     #name, (double)_dm_bytes / (1024.0 * 1024.0)); \
             gizmo_request_controlled_stop(7717, _msg, __FILE__, __LINE__, __FUNCTION__); \
+        } else { \
+            /* Advise device-preferred placement before first touch so small read-mostly tables favor HBM. */ \
+            gizmo_gpu_place_shared_device(DMCoolTables.name, _dm_bytes, "DMCoolTables." #name); \
         } \
     } while(0)
     DMCOOLMEM(BetaH0);
@@ -2301,7 +2305,9 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
         cr_heat_cache.valid = 1;
     }
 #endif
+    double last_u_eval = -1.0;
     auto cooling_residual_u_du = [&](double u_trial, double du) { /* control the *relative* error on the *change* in u */
+        last_u_eval = u_trial;
 #ifdef RT_INFRARED
         cell[target].Dust_Temperature = Tdust_entry;
 #endif
@@ -2325,7 +2331,9 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
        share the exact same x_residual(x) and energy reconstruction so endpoint signs cannot
        diverge across a coordinate roundtrip. */
     const int solve_in_log = (du_net > 0);
-    const double x_min = solve_in_log ? ((u_old > u_min) ? log(u_min / u_old) : 0.0) : (u_min - u_old);
+    const double x_min = solve_in_log
+                         ? ((u_min > 0.0) ? ((u_old > u_min) ? log(u_min / u_old) : 0.0) : -700.0)
+                         : (u_min - u_old);
     auto u_from_x = [&](double x) {
         if(x <= x_min) { return u_min; }
         return DMAX(u_min, solve_in_log ? (u_old * exp(x)) : (u_old + x));
@@ -2338,35 +2346,81 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
     };
     double x_upper = 0.0, x_lower = 0.0;
 
-    /* bracketing */
+    /* Downhill-first bracketing carrying the tight near end of the bracket:
+       - For net cooling (du_net > 0), step down in x = ln(u/u_old) until bracketing
+         a root or hitting u_min with du_net(u_min) > 0 (clamped to temperature floor).
+       - For net heating (du_net < 0), step up in x = u - u_old, with a defensive
+         downhill fallback if a non-monotonic residual fails to bracket uphill. */
     double u_step_fac = 1.1;
     int bracket_iter = 0, skip_rootfind = 0;
-    while(du_net_upper * du_net_lower > 0 && bracket_iter<MAXITER){
-        if((u_lower <= u_min) && isfinite(u_lower) && isfinite(u_upper) && isfinite(du_net_lower) && isfinite(du_net_upper) && (du_net_lower > 0) && (du_net_upper > 0)){skip_rootfind = 1; break;} // will never find the root because bouncing off the lower limit
-        if(solve_in_log) {
-            const double log_step = log(u_step_fac);
-            x_upper += log_step;
-            u_upper = u_from_x(x_upper);
-            du_net_upper = x_residual(x_upper);
-            if(du_net*du_net_upper < 0){x_lower = 0.0; u_lower = u; du_net_lower = du_net; break;} // let u_upper and u_old be the brackets
-            x_lower = DMAX(x_lower - log_step, x_min);
-            u_lower = u_from_x(x_lower);
-            du_net_lower = x_residual(x_lower);
-            if(du_net*du_net_lower < 0){x_upper = 0.0; u_upper = u; du_net_upper = du_net; break;} // let u_lower and u_old be the brackets
+    if(du_net > 0) {
+        if(u_lower <= u_min) {
+            skip_rootfind = 1;
         } else {
-            u_upper *= u_step_fac;
+            int at_floor = 0;
+            while(du_net_upper * du_net_lower > 0 && bracket_iter < MAXITER) {
+                if((at_floor || u_lower <= u_min) && isfinite(u_lower) && isfinite(u_upper)
+                   && isfinite(du_net_lower) && isfinite(du_net_upper)
+                   && (du_net_lower > 0) && (du_net_upper > 0)) {
+                    skip_rootfind = 1;
+                    break;
+                }
+                const double x_prev = x_lower, u_prev = u_lower, f_prev = du_net_lower;
+                x_lower = DMAX(x_lower - log(u_step_fac), x_min);
+                at_floor = (x_lower <= x_min);
+                u_lower = u_from_x(x_lower);
+                du_net_lower = x_residual(x_lower);
+                if(du_net * du_net_lower <= 0 || !isfinite(du_net_lower)) {
+                    x_upper = x_prev; u_upper = u_prev; du_net_upper = f_prev;
+                    break;
+                }
+                if(at_floor && isfinite(u_lower) && isfinite(du_net_lower) && du_net_lower > 0) {
+                    x_upper = x_lower; u_upper = u_lower; du_net_upper = du_net_lower;
+                    skip_rootfind = 1;
+                    break;
+                }
+                x_upper = x_lower; u_upper = u_lower; du_net_upper = du_net_lower;
+                u_step_fac *= 1.1;
+                bracket_iter++;
+            }
+        }
+    } else if(du_net < 0) {
+        while(du_net_upper * du_net_lower > 0 && bracket_iter < MAXITER) {
+            const double x_prev = x_upper, u_prev = u_upper, f_prev = du_net_upper;
+            /* When MinGasTemp == 0 allows a cell to sit at u_old == 0, multiplying by
+               u_step_fac stays at 0; seed the first uphill probe from -du_net > 0. */
+            u_upper = (u_upper > 0.0) ? (u_upper * u_step_fac) : DMAX(-du_net, MIN_REAL_NUMBER);
             x_upper = u_upper - u_old;
             u_upper = u_from_x(x_upper);
             du_net_upper = x_residual(x_upper);
-            if(du_net*du_net_upper < 0){x_lower = 0.0; u_lower = u; du_net_lower = du_net; break;} // let u_upper and u_old be the brackets
-            u_lower = DMAX(u_lower/u_step_fac, u_min); // bound u_lower because we don't trust cooling function below this
-            x_lower = u_lower - u_old;
-            u_lower = u_from_x(x_lower);
-            du_net_lower = x_residual(x_lower);
-            if(du_net*du_net_lower < 0){x_upper = 0.0; u_upper = u; du_net_upper = du_net; break;} // let u_lower and u_old be the brackets
+            if(du_net * du_net_upper <= 0 || !isfinite(du_net_upper)) {
+                x_lower = x_prev; u_lower = u_prev; du_net_lower = f_prev;
+                break;
+            }
+            x_lower = x_upper; u_lower = u_upper; du_net_lower = du_net_upper;
+            u_step_fac *= 1.1;
+            bracket_iter++;
         }
-        u_step_fac *= 1.1;
-        bracket_iter++;
+        if((du_net_upper * du_net_lower > 0) && isfinite(du_net_upper)) {
+            /* Defensive downhill fallback for non-monotonic residuals. */
+            x_upper = 0.0; x_lower = 0.0; u_upper = u_lower = u_old;
+            du_net_upper = du_net_lower = du_net; u_step_fac = 1.1; bracket_iter = 0;
+            while(du_net_upper * du_net_lower > 0 && bracket_iter < MAXITER) {
+                if(u_lower <= u_min) {break;}
+                const double x_prev = x_lower, u_prev = u_lower, f_prev = du_net_lower;
+                u_lower = DMAX(u_lower / u_step_fac, u_min);
+                x_lower = u_lower - u_old;
+                u_lower = u_from_x(x_lower);
+                du_net_lower = x_residual(x_lower);
+                if(du_net * du_net_lower <= 0 || !isfinite(du_net_lower)) {
+                    x_upper = x_prev; u_upper = u_prev; du_net_upper = f_prev;
+                    break;
+                }
+                x_upper = x_lower; u_upper = u_lower; du_net_upper = du_net_lower;
+                u_step_fac *= 1.1;
+                bracket_iter++;
+            }
+        }
     }
     if(isfinite(du_net_upper) && fabs(du_net_upper) < MIN_REAL_NUMBER && isfinite(u_upper)) {u=u_upper;}
     else if(isfinite(du_net_lower) && fabs(du_net_lower) < MIN_REAL_NUMBER && isfinite(u_lower)) {u=u_lower;}
@@ -2384,7 +2438,7 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
             const double x_b = x_lower;
             const double f_a = du_net_upper;
             const double f_b = du_net_lower;
-            const double rel_tol_use = solve_in_log ? (1e-2 / DMAX(1.0, fabs(x_b))) : 1e-2;
+            const double rel_tol_use = solve_in_log ? (1e-2 / DMAX(1.0, DMAX(fabs(x_a), fabs(x_b)))) : 1e-2;
             const double x_min_log = (u_min > 0.0 && u_old > 0.0 && isfinite(u_min) && isfinite(u_old))
                                      ? (log(u_min) - log(u_old)) : DMIN(x_a, x_b);
             const double x_min_use = DMIN(DMIN(x_a, x_b), solve_in_log ? x_min_log : (u_min - u_old));
@@ -2414,6 +2468,19 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
         *ne_eval = ne_guess;
         continue;
     }
+#endif
+#if defined(RADTRANSFER) || defined(RT_INFRARED) || defined(OUTPUT_DUST_TEMPERATURE) || defined(OUTPUT_COOLRATE_DETAIL) || defined(OUTPUT_MOLECULAR_FRACTION)
+    /* Ensure RT/dust/diagnostic cooling side effects (Dust_Temperature, Radiation_Temperature_CoolingWeighted,
+       Lambda_RadiativeCooling_toRHDBins[], and optional cooling-rate/molecular diagnostics) correspond to
+       the exact returned energy u when Brent returns a non-latest endpoint or u was clamped to u_min.
+       Preserve *ne_eval so output-only diagnostic flags cannot alter the final chemistry seed. */
+    if(isfinite(u) && u != last_u_eval) {
+        const double ne_eval_saved = *ne_eval;
+        cooling_residual_u_du(u, u - u_old);
+        *ne_eval = ne_eval_saved;
+    }
+#endif
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
     break;
     } while(true);
 #endif
@@ -3097,6 +3164,9 @@ int InitCoolMemory(void)
                      "InitCoolMemory: could not allocate cooling table %s (%.1f MB)", \
                      #name, (double) _bytes / (1024.0 * 1024.0)); \
             gizmo_request_controlled_stop(7717, _msg, __FILE__, __LINE__, __FUNCTION__); \
+        } else { \
+            /* Advise device-preferred placement before first touch so small read-mostly tables (~714 KB) favor HBM. */ \
+            gizmo_gpu_place_shared_device(name, _bytes, #name); \
         } \
     } while(0)
     COOLMEM(CoolTables.BetaH0,    double, NCOOLTAB + 1);
@@ -4509,6 +4579,7 @@ void gizmo_kokkos_finalize(void)
     gx_mode_d_staging_release();
     nlr_mode_d_packet_workspace_release();
     nlr_mode_a_staging_release();
+    nlr_mode_a_hbm_mirror_release();
     hydro_force_device_ctx_pool_release();
     gx_top_leaf_map_release();
     gx_motion_target_release();
@@ -4527,6 +4598,7 @@ void gizmo_kokkos_finalize(void)
 #ifdef TRANSPORT_SUBCYCLE
     extern void transport_substep_kick_hbm_release_all(void);
     transport_substep_kick_hbm_release_all();
+    transport_substep_geom_pool_release_all();
     hydro_substep_host_cache_release();
 #endif
 #if defined(COOLING) && !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
@@ -4631,6 +4703,12 @@ struct PhysicsTablesView gizmo_physics_tables_view(void)
  * final active state back to P/CellP ONCE at the end of the step.
  * ============================================================================ */
 #ifdef TRANSPORT_SUBSTEP_KICK_COMPACT_HBM
+#if (defined(RT_M1) && !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) && !defined(RT_OTVET)) || defined(RT_OTVET)
+#define TSUB_KICK_TRACK_ET 1
+#else
+#define TSUB_KICK_TRACK_ET 0
+#endif
+
 struct transport_substep_kick_static {
     int cell_idx;
     int exp_slot; /* -1 if not exported to MPI ghosts; else [0, n_exp) slot in g_kick_dev_exp_buf */
@@ -4666,7 +4744,9 @@ struct transport_substep_kick_static {
 struct transport_substep_kick_dyn {
     MyFloat Rad_E_gamma[N_RT_FREQ_BINS];
     Vec3<MyFloat> Rad_Flux[N_RT_FREQ_BINS];
+#if TSUB_KICK_TRACK_ET
     SymmetricTensor2<MyFloat> ET[N_RT_FREQ_BINS];
+#endif
     MyFloat Rad_Kappa_IR;
     MyFloat Radiation_Temperature;
     MyFloat Dust_Temperature;
@@ -4677,6 +4757,17 @@ struct transport_substep_kick_dyn {
 #endif
     MyFloat Last_Dt_Rad_E_gamma[N_RT_FREQ_BINS];
     MyFloat Last_Dt_Rad_E_gamma_T_weighted_IR;
+};
+
+/* Device-only cross-substep IR opacity cache keyed on stored MyFloat temperatures
+ * (bit-exact skip of substep Call #1; initialized on device every prepare and never
+ * transferred over PCIe/IF on H2D prepare or D2H flush). */
+struct transport_substep_kick_ir_cache {
+    MyFloat cached_ir_tdust;
+    MyFloat cached_ir_trad;
+    double  cached_ir_ktot;
+    double  cached_ir_kd_abs;
+    double  cached_ir_kg_abs;
 };
 
 struct transport_substep_kick_ghost_export {
@@ -4690,8 +4781,12 @@ struct transport_substep_kick_ghost_export {
 
 static struct transport_substep_kick_static *g_kick_dev_static = nullptr;
 static struct transport_substep_kick_dyn    *g_kick_dev_dyn    = nullptr;
+static struct transport_substep_kick_ir_cache *g_kick_dev_ir_cache = nullptr;
 static struct transport_substep_kick_ghost_export *g_kick_dev_exp_buf = nullptr;
 static int *g_kick_dev_warn_flags = nullptr; /* [0]: NaN Rad_E_gamma count, [1]: large mom_fac count */
+static int g_kick_dev_rows_cap = 0;          /* allocated row capacity of static/dyn/ir_cache */
+static int g_kick_dev_exp_cap  = 0;          /* allocated export capacity of g_kick_dev_exp_buf */
+static int g_kick_pool_acquiring = 0;        /* pin during prepare() so OOM trims never free in-flight allocs */
 
 static struct transport_substep_kick_static *g_kick_host_static = nullptr;
 static int g_kick_host_static_cap = 0;
@@ -4702,12 +4797,31 @@ static struct transport_substep_kick_ghost_export *g_kick_host_exp_buf = nullptr
 static int g_kick_host_exp_cap    = 0;
 static int g_kick_host_exp_pinned = 0;
 static int *g_kick_host_warn_pin  = nullptr;
-static std::vector<int> g_kick_exp_stamp;
-static std::vector<int> g_kick_cell_to_exp;
-static int g_kick_exp_gen = 0;
+/* Per-kick O(n_exp)-sized open-addressed lookup table (with bounded-probe sorted fallback)
+ * mapping exported cell_idx -> export slot q_exp; send-list membership comes from the
+ * ghost-pool-owned O(n_exported) set built lazily on first compact-HBM transport use
+ * (preserved across park/restore, freed on cleanup) so non-HBM imports pay zero overhead
+ * and active-row probing stays strictly O(n_rows_all) with bounded worst-case probes. */
+static constexpr int KICK_HT_MAX_PROBE = 64;
+static std::vector<int> g_kick_exp_ht_key;
+static std::vector<int> g_kick_exp_ht_val;
+static uint32_t g_kick_exp_ht_mask = 0;
+static std::vector<std::pair<int, int>> g_kick_exp_sorted;
+static int g_kick_exp_use_sorted = 0;
+
+static void transport_substep_kick_exp_lookup_release(void)
+{
+    g_kick_exp_ht_mask = 0;
+    g_kick_exp_use_sorted = 0;
+    std::vector<int>().swap(g_kick_exp_ht_key);
+    std::vector<int>().swap(g_kick_exp_ht_val);
+    std::vector<std::pair<int, int>>().swap(g_kick_exp_sorted);
+}
 
 static std::vector<int> g_kick_export_rows;
 static std::vector<int> g_kick_cell_idx;
+static std::vector<int> g_kick_row_to_exp_slot;
+static std::vector<uint8_t> g_kick_is_exp_scratch;
 static int g_kick_hbm_active = 0;
 static int g_kick_hbm_rows   = 0;
 static int g_kick_hbm_exp_n  = 0;
@@ -4718,19 +4832,91 @@ static int g_kick_host_dyn_h2d_inflight = 0;
 
 static constexpr size_t GIZMO_KICK_PINNED_RETAIN_CAP_BYTES = 128ULL * 1024ULL * 1024ULL;
 static constexpr size_t GIZMO_KICK_HOST_RETAIN_CAP_BYTES   = 256ULL * 1024ULL * 1024ULL;
+static constexpr size_t GIZMO_KICK_DEV_RETAIN_CAP_BYTES    = 1536ULL * 1024ULL * 1024ULL;
+static const std::string g_tsub_kick_err_recover_lbl("tsub_kick_err_recover");
+static const std::string g_tsub_kick_release_lbl("transport_substep_kick_release");
+static const std::string g_tsub_kick_flush_lbl("transport_substep_kick_hbm_flush");
+static const std::string g_tsub_kick_compact_kernel_lbl("transport_substep_kick_compact_kernel");
+static const std::string g_tsub_kick_ir_init_lbl("transport_substep_kick_ir_init");
 
-void transport_substep_kick_hbm_release_all(void)
+static void transport_substep_kick_release_fence_checked(const char *site)
 {
-    if(g_kick_host_dyn_h2d_inflight || g_kick_dev_warn_flags || g_kick_dev_exp_buf
-       || g_kick_dev_dyn || g_kick_dev_static) {
-        Kokkos::fence("transport_substep_kick_release_all");
+    try {
+        Kokkos::fence(g_tsub_kick_release_lbl);
+    } catch(const std::exception &e) {
+        try {
+            Kokkos::fence(g_tsub_kick_err_recover_lbl);
+        } catch(const std::exception &re) {
+            char fmsg[256];
+            snprintf(fmsg, sizeof(fmsg), "%s: recovery fence failed: %s", site, re.what());
+            gizmo_fatal_hard_exit_reviewed(90009004, fmsg, __FILE__, __LINE__, __FUNCTION__);
+        } catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009004, "transport_substep_kick_release_fence_checked: recovery fence failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        char fmsg[256];
+        snprintf(fmsg, sizeof(fmsg), "%s: device fence failed: %s", site, e.what());
+        gizmo_request_controlled_stop(90009004, fmsg, __FILE__, __LINE__, __FUNCTION__);
+    } catch(...) {
+        try {
+            Kokkos::fence(g_tsub_kick_err_recover_lbl);
+        } catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009004, "transport_substep_kick_release_fence_checked: recovery fence failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        char fmsg[256];
+        snprintf(fmsg, sizeof(fmsg), "%s: device fence failed", site);
+        gizmo_request_controlled_stop(90009004, fmsg, __FILE__, __LINE__, __FUNCTION__);
+    }
+}
+
+static size_t transport_substep_kick_dev_pool_bytes(void)
+{
+    size_t b = 0;
+    if(g_kick_dev_static)     {b += (size_t)g_kick_dev_rows_cap * sizeof(struct transport_substep_kick_static);}
+    if(g_kick_dev_dyn)        {b += (size_t)g_kick_dev_rows_cap * sizeof(struct transport_substep_kick_dyn);}
+    if(g_kick_dev_ir_cache)   {b += (size_t)g_kick_dev_rows_cap * sizeof(struct transport_substep_kick_ir_cache);}
+    if(g_kick_dev_exp_buf)    {b += (size_t)g_kick_dev_exp_cap  * sizeof(struct transport_substep_kick_ghost_export);}
+    if(g_kick_dev_warn_flags) {b += 2 * sizeof(int);}
+    return b;
+}
+
+static void transport_substep_kick_dev_free_unfenced(void)
+{
+    if(g_kick_dev_warn_flags) {gizmo_gpu_free_device_unfenced(g_kick_dev_warn_flags); g_kick_dev_warn_flags = nullptr;}
+    if(g_kick_dev_exp_buf)    {gizmo_gpu_free_device_unfenced(g_kick_dev_exp_buf);    g_kick_dev_exp_buf = nullptr;}
+    if(g_kick_dev_ir_cache)   {gizmo_gpu_free_device_unfenced(g_kick_dev_ir_cache);   g_kick_dev_ir_cache = nullptr;}
+    if(g_kick_dev_dyn)        {gizmo_gpu_free_device_unfenced(g_kick_dev_dyn);        g_kick_dev_dyn = nullptr;}
+    if(g_kick_dev_static)     {gizmo_gpu_free_device_unfenced(g_kick_dev_static);     g_kick_dev_static = nullptr;}
+    g_kick_dev_rows_cap = 0;
+    g_kick_dev_exp_cap  = 0;
+}
+
+extern "C" int transport_substep_kick_pool_trim_if_idle(void)
+{
+    if(g_kick_hbm_active || g_kick_pool_acquiring) {return 0;}
+    if(!g_kick_dev_warn_flags && !g_kick_dev_exp_buf && !g_kick_dev_ir_cache
+       && !g_kick_dev_dyn && !g_kick_dev_static) {
+        return 0;
+    }
+    if(g_kick_host_dyn_h2d_inflight) {
+        transport_substep_kick_release_fence_checked("transport_substep_kick_pool_trim_if_idle");
         g_kick_host_dyn_h2d_inflight = 0;
         hydro_substep_dev_cache_note_stream_fenced();
     }
-    if(g_kick_dev_warn_flags) {gizmo_gpu_free_device_unfenced(g_kick_dev_warn_flags); g_kick_dev_warn_flags = nullptr;}
-    if(g_kick_dev_exp_buf)    {gizmo_gpu_free_device_unfenced(g_kick_dev_exp_buf);    g_kick_dev_exp_buf = nullptr;}
-    if(g_kick_dev_dyn)        {gizmo_gpu_free_device_unfenced(g_kick_dev_dyn);        g_kick_dev_dyn = nullptr;}
-    if(g_kick_dev_static)     {gizmo_gpu_free_device_unfenced(g_kick_dev_static);     g_kick_dev_static = nullptr;}
+    transport_substep_kick_dev_free_unfenced();
+    return 1;
+}
+
+void transport_substep_kick_hbm_release_all(void)
+{
+    if(g_kick_hbm_active || g_kick_host_dyn_h2d_inflight || g_kick_dev_warn_flags
+       || g_kick_dev_exp_buf || g_kick_dev_ir_cache || g_kick_dev_dyn || g_kick_dev_static) {
+        transport_substep_kick_release_fence_checked("transport_substep_kick_hbm_release_all");
+        g_kick_host_dyn_h2d_inflight = 0;
+        hydro_substep_dev_cache_note_stream_fenced();
+    }
+    transport_substep_kick_dev_free_unfenced();
     g_kick_hbm_active = 0; g_kick_hbm_rows = 0; g_kick_hbm_exp_n = 0; g_kick_host_exp_high_n = 0; g_kick_hbm_dirty = 0; g_kick_hbm_streamed = 0;
     hydro_substep_dev_cache_set_defer_out_dl(0);
     if(g_kick_host_static) {free(g_kick_host_static); g_kick_host_static = nullptr; g_kick_host_static_cap = 0;}
@@ -4745,34 +4931,33 @@ void transport_substep_kick_hbm_release_all(void)
         g_kick_host_exp_buf = nullptr; g_kick_host_exp_pinned = 0; g_kick_host_exp_cap = 0;
     }
     if(g_kick_host_warn_pin) {gizmo_gpu_free_pinned_host(g_kick_host_warn_pin); g_kick_host_warn_pin = nullptr;}
-    std::vector<int>().swap(g_kick_exp_stamp);
-    std::vector<int>().swap(g_kick_cell_to_exp);
-    g_kick_exp_gen = 0;
+    transport_substep_kick_exp_lookup_release();
     std::vector<int>().swap(g_kick_export_rows);
     std::vector<int>().swap(g_kick_cell_idx);
+    std::vector<int>().swap(g_kick_row_to_exp_slot);
+    std::vector<uint8_t>().swap(g_kick_is_exp_scratch);
 }
 
-static void transport_substep_kick_hbm_device_release(int already_fenced = 0)
+static void transport_substep_kick_hbm_device_release(int already_fenced = 0, int free_dev_pool = 0)
 {
-    if(!already_fenced && (g_kick_host_dyn_h2d_inflight || g_kick_dev_warn_flags || g_kick_dev_exp_buf
-       || g_kick_dev_dyn || g_kick_dev_static)) {
-        Kokkos::fence("transport_substep_kick_h2d_release");
+    const int need_free_dev = free_dev_pool || (transport_substep_kick_dev_pool_bytes() > GIZMO_KICK_DEV_RETAIN_CAP_BYTES);
+    const int has_dev_ptrs = (g_kick_dev_warn_flags || g_kick_dev_exp_buf || g_kick_dev_ir_cache
+                              || g_kick_dev_dyn || g_kick_dev_static) ? 1 : 0;
+    if(!already_fenced && (g_kick_hbm_active || g_kick_host_dyn_h2d_inflight || (need_free_dev && has_dev_ptrs))) {
+        transport_substep_kick_release_fence_checked("transport_substep_kick_hbm_device_release");
         g_kick_host_dyn_h2d_inflight = 0;
         hydro_substep_dev_cache_note_stream_fenced();
     } else if(already_fenced) {
         g_kick_host_dyn_h2d_inflight = 0;
     }
-    if(g_kick_dev_warn_flags) {gizmo_gpu_free_device_unfenced(g_kick_dev_warn_flags); g_kick_dev_warn_flags = nullptr;}
-    if(g_kick_dev_exp_buf)    {gizmo_gpu_free_device_unfenced(g_kick_dev_exp_buf);    g_kick_dev_exp_buf = nullptr;}
-    if(g_kick_dev_dyn)        {gizmo_gpu_free_device_unfenced(g_kick_dev_dyn);        g_kick_dev_dyn = nullptr;}
-    if(g_kick_dev_static)     {gizmo_gpu_free_device_unfenced(g_kick_dev_static);     g_kick_dev_static = nullptr;}
-    for(size_t q = 0; q < g_kick_export_rows.size(); q++) {
-        const int aa = g_kick_export_rows[q];
-        if(aa >= 0 && aa < (int)g_kick_cell_idx.size()) {
-            const int ci = g_kick_cell_idx[(size_t)aa];
-            if(ci >= 0 && ci < (int)g_kick_cell_to_exp.size()) {g_kick_cell_to_exp[(size_t)ci] = -1;}
-        }
+    if(need_free_dev) {
+        transport_substep_kick_dev_free_unfenced();
     }
+    g_kick_exp_ht_mask = 0;
+    g_kick_exp_use_sorted = 0;
+    g_kick_exp_ht_key.clear();
+    g_kick_exp_ht_val.clear();
+    g_kick_exp_sorted.clear();
     g_kick_hbm_active = 0;
     g_kick_hbm_rows   = 0;
     g_kick_hbm_exp_n  = 0;
@@ -4781,6 +4966,8 @@ static void transport_substep_kick_hbm_device_release(int already_fenced = 0)
     g_kick_hbm_streamed = 0;
     g_kick_export_rows.clear();
     g_kick_cell_idx.clear();
+    g_kick_row_to_exp_slot.clear();
+    g_kick_is_exp_scratch.clear();
     hydro_substep_dev_cache_set_defer_out_dl(0);
 
     const size_t st_b  = (size_t)g_kick_host_static_cap * sizeof(struct transport_substep_kick_static);
@@ -4799,8 +4986,18 @@ static void transport_substep_kick_hbm_device_release(int already_fenced = 0)
     }
     const size_t cur_dyn_b = (size_t)g_kick_host_dyn_cap * sizeof(struct transport_substep_kick_dyn);
     const size_t cur_exp_b = (size_t)g_kick_host_exp_cap * sizeof(struct transport_substep_kick_ghost_export);
-    if(st_b + cur_dyn_b + cur_exp_b > GIZMO_KICK_HOST_RETAIN_CAP_BYTES) {
+    const size_t lookup_b  = (g_kick_exp_ht_key.capacity() + g_kick_exp_ht_val.capacity()
+                              + g_kick_export_rows.capacity() + g_kick_cell_idx.capacity()
+                              + g_kick_row_to_exp_slot.capacity()) * sizeof(int)
+                             + g_kick_is_exp_scratch.capacity() * sizeof(uint8_t)
+                             + g_kick_exp_sorted.capacity() * sizeof(std::pair<int, int>);
+    if(st_b + cur_dyn_b + cur_exp_b + lookup_b > GIZMO_KICK_HOST_RETAIN_CAP_BYTES) {
         if(g_kick_host_static) {free(g_kick_host_static); g_kick_host_static = nullptr; g_kick_host_static_cap = 0;}
+        transport_substep_kick_exp_lookup_release();
+        std::vector<int>().swap(g_kick_export_rows);
+        std::vector<int>().swap(g_kick_cell_idx);
+        std::vector<int>().swap(g_kick_row_to_exp_slot);
+        std::vector<uint8_t>().swap(g_kick_is_exp_scratch);
         if(cur_dyn_b + cur_exp_b > GIZMO_KICK_HOST_RETAIN_CAP_BYTES) {
             transport_substep_kick_hbm_release_all();
         }
@@ -4833,12 +5030,19 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
                 const int i = cidx ? cidx[q] : g_kick_host_static[row_off + q].cell_idx;
                 if(i < 0) {continue;}
                 const struct transport_substep_kick_dyn &kd = src_dyn[q];
+#if !TSUB_KICK_TRACK_ET
+                const bool ran_kick = (get_particle_timestep_in_physical(i, P_host) > 0.0);
+#endif
                 for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
                     CellP_host[i].Rad_E_gamma[kf]      = kd.Rad_E_gamma[kf];
                     CellP_host[i].Rad_E_gamma_Pred[kf] = kd.Rad_E_gamma[kf];
                     CellP_host[i].Rad_Flux[kf]         = kd.Rad_Flux[kf];
                     CellP_host[i].Rad_Flux_Pred[kf]    = kd.Rad_Flux[kf];
+#if TSUB_KICK_TRACK_ET
                     CellP_host[i].ET[kf]               = kd.ET[kf];
+#else
+                    if(ran_kick) {CellP_host[i].ET[kf].set_isotropic(1. / 3.);}
+#endif
                     CellP_host[i].Dt_Rad_E_gamma[kf]   = kd.Last_Dt_Rad_E_gamma[kf];
                 }
                 CellP_host[i].Rad_Kappa[RT_FREQ_BIN_INFRARED] = kd.Rad_Kappa_IR;
@@ -4873,11 +5077,18 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
             } catch(const std::exception &) {
                 pre_copy_err = 1;
             }
-            try { exec.fence("transport_substep_kick_hbm_flush"); }
-            catch(const std::exception &e) {
-                char fmsg[256];
-                snprintf(fmsg, sizeof(fmsg), "transport_substep_kick_hbm_flush: pre-flush fence failed: %s", e.what());
-                gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+            try { exec.fence(g_tsub_kick_flush_lbl); }
+            catch(...) {
+                pre_copy_err = 1;
+                try { exec.fence(g_tsub_kick_err_recover_lbl); }
+                catch(const std::exception &re) {
+                    char fmsg[256];
+                    snprintf(fmsg, sizeof(fmsg), "transport_substep_kick_hbm_flush: pre-flush recovery fence failed: %s", re.what());
+                    gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+                } catch(...) {
+                    gizmo_fatal_hard_exit_reviewed(90009003, "transport_substep_kick_hbm_flush: pre-flush recovery fence failed",
+                                                   __FILE__, __LINE__, __FUNCTION__);
+                }
             }
             did_fence = 1;
             g_kick_host_dyn_h2d_inflight = 0;
@@ -4945,11 +5156,14 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
                 }
                 if(d2h_err) {
                     flush_ok = 0;
-                    try { exec.fence("tsub_kick_flush_err"); }
+                    try { exec.fence(g_tsub_kick_err_recover_lbl); }
                     catch(const std::exception &e) {
                         char fmsg[256];
                         snprintf(fmsg, sizeof(fmsg), "transport_substep_kick_hbm_flush: streamed D2H recovery fence failed: %s", e.what());
                         gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+                    } catch(...) {
+                        gizmo_fatal_hard_exit_reviewed(90009003, "transport_substep_kick_hbm_flush: streamed D2H recovery fence failed",
+                                                       __FILE__, __LINE__, __FUNCTION__);
                     }
                     gizmo_request_controlled_stop(7718, "transport_substep_kick_hbm_flush: streamed D2H failed; stopping after incomplete state scatter",
                                                   __FILE__, __LINE__, __FUNCTION__);
@@ -4994,11 +5208,18 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
                 } catch(const std::exception &) {
                     fb_d2h_err = 1;
                 }
-                try { exec.fence("transport_substep_kick_hbm_flush"); }
-                catch(const std::exception &e) {
-                    char fmsg[256];
-                    snprintf(fmsg, sizeof(fmsg), "transport_substep_kick_hbm_flush: fallback D2H fence failed: %s", e.what());
-                    gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+                try { exec.fence(g_tsub_kick_flush_lbl); }
+                catch(...) {
+                    fb_d2h_err = 1;
+                    try { exec.fence(g_tsub_kick_err_recover_lbl); }
+                    catch(const std::exception &re) {
+                        char fmsg[256];
+                        snprintf(fmsg, sizeof(fmsg), "transport_substep_kick_hbm_flush: fallback D2H recovery fence failed: %s", re.what());
+                        gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+                    } catch(...) {
+                        gizmo_fatal_hard_exit_reviewed(90009003, "transport_substep_kick_hbm_flush: fallback D2H recovery fence failed",
+                                                       __FILE__, __LINE__, __FUNCTION__);
+                    }
                 }
                 did_fence = 1;
                 g_kick_host_dyn_h2d_inflight = 0;
@@ -5037,7 +5258,7 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
 int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_cell_data *CellP_host,
                                        const int *active_indices, int n_rows_all)
 {
-    transport_substep_kick_hbm_device_release();
+    transport_substep_kick_hbm_device_release(/*already_fenced=*/0, /*free_dev_pool=*/0);
     if(gizmo_gpu_default_space_is_host() != 0 || n_rows_all < 2048 || active_indices == nullptr) {return 0;}
     int csr_rows = 0, out_rows = 0, cells_slots = 0, cells_active = 0;
     int *dev_active = nullptr;
@@ -5048,49 +5269,231 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
         return 0;
     }
 
+    struct KickAcqGuard {
+        int &flag;
+        explicit KickAcqGuard(int &f) : flag(f) { flag = 1; }
+        ~KickAcqGuard() { flag = 0; }
+    } kick_acq_guard(g_kick_pool_acquiring);
+
     const size_t st_bytes  = (size_t)n_rows_all * sizeof(struct transport_substep_kick_static);
     const size_t dyn_bytes = (size_t)n_rows_all * sizeof(struct transport_substep_kick_dyn);
+    const size_t ir_bytes  = (size_t)n_rows_all * sizeof(struct transport_substep_kick_ir_cache);
 
-    /* Identify the exact subset of active rows that appear in this rank's MPI ghost send list.
-     * Sorted by row index aa so any substep's prefix [0, n_act) maps to a contiguous prefix via upper_bound,
-     * and store each row's export slot directly in transport_substep_kick_static so the kick kernel writes
-     * boundary exports directly from registers without a second gather kernel. */
+    /* Identify the exact subset of active rows that appear in this rank's MPI ghost send list
+     * using the ghost-pool-owned O(n_exported) membership set built lazily on first compact-HBM
+     * transport use (preserved across park/restore, freed with the pool) so non-HBM imports pay
+     * zero overhead and kick prep only probes active rows. Per-kick lookup uses an O(n_exp)
+     * open-addressed table (with sorted fallback). Sorted by row index aa so any substep's
+     * prefix [0, n_act) maps to a contiguous prefix via upper_bound. */
     g_kick_export_rows.clear();
-    std::vector<int> row_to_exp_slot;
+    g_kick_exp_ht_mask = 0;
+    g_kick_exp_use_sorted = 0;
+    g_kick_exp_ht_key.clear();
+    g_kick_exp_ht_val.clear();
+    g_kick_exp_sorted.clear();
+    int has_exp_map = 0;
+
+    int send_status = 0;
+    int stamp_span = 0;
     if(NTask > 1) {
-        int n_send = 0;
-        const int *send_idx = ghost_get_send_home_idx(&n_send);
-        const int stamp_span = (N_gas > 0 && N_gas < cells_slots) ? N_gas : cells_slots;
-        if(send_idx != nullptr && n_send > 0 && stamp_span > 0) {
-            try {
-                if((int)g_kick_exp_stamp.size() < stamp_span) {g_kick_exp_stamp.assign((size_t)stamp_span, 0); g_kick_exp_gen = 0;}
-                if((int)g_kick_cell_to_exp.size() < stamp_span) {g_kick_cell_to_exp.resize((size_t)stamp_span, -1);}
-                if(g_kick_exp_gen == INT_MAX) {std::fill(g_kick_exp_stamp.begin(), g_kick_exp_stamp.end(), 0); g_kick_exp_gen = 0;}
-                const int gen = ++g_kick_exp_gen;
-                for(int q = 0; q < n_send; q++) {
-                    const int s = send_idx[q];
-                    if(s >= 0 && s < stamp_span) {g_kick_exp_stamp[(size_t)s] = gen;}
+        const int max_cold_send = (n_rows_all <= INT_MAX / 4) ? (n_rows_all * 4) : INT_MAX;
+        send_status = ghost_send_home_lookup_status(max_cold_send);
+        if(send_status < 0) {
+            return 0; /* cold send-list exceeds active-work cap, or table exceeded cap/OOM'd: decline HBM kick prep cleanly */
+        }
+        stamp_span = (N_gas > 0 && N_gas < cells_slots) ? N_gas : cells_slots;
+    }
+    const int check_exp = (NTask > 1 && send_status > 0 && stamp_span > 0) ? 1 : 0;
+
+    /* Fused pre-scan: populate compact g_kick_cell_idx (4 B/row), detect any operator-split
+     * cooling cell, and mark exported rows in one pass over active_indices. Evaluate is_exp
+     * BEFORE any kick-eligibility continue so the exported row set is identical to the
+     * separate scan (preserving invalid-export sentinel writes on rejected kick rows). */
+    int any_split = 0;
+    int q_exp_cnt = 0;
+    try {
+        g_kick_cell_idx.resize((size_t)n_rows_all);
+        if(check_exp) {g_kick_is_exp_scratch.resize((size_t)n_rows_all);}
+    } catch(const std::bad_alloc &) {
+        transport_substep_kick_hbm_device_release();
+        return 0;
+    }
+    int *cidx_ptr = g_kick_cell_idx.data();
+    uint8_t *is_exp_p = check_exp ? g_kick_is_exp_scratch.data() : nullptr;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(|:any_split) reduction(+:q_exp_cnt) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows_all))
+#endif
+    for(int aa = 0; aa < n_rows_all; aa++) {
+        const int i = active_indices[aa];
+        if(check_exp) {
+            const uint8_t e = (i >= 0 && i < stamp_span && ghost_send_home_contains(i)) ? (uint8_t)1 : (uint8_t)0;
+            is_exp_p[aa] = e;
+            q_exp_cnt += (int)e;
+        }
+        if(i < 0 || P_host[i].Type != 0 || !(P_host[i].Mass > 0)) {
+            cidx_ptr[aa] = -1;
+            continue;
+        }
+#ifdef COOLING
+        if(CellP_host[i].CoolingIsOperatorSplitThisTimestep != 0) {
+            any_split |= 1;
+            cidx_ptr[aa] = -1;
+            continue;
+        }
+#endif
+        cidx_ptr[aa] = i;
+    }
+    if(any_split) {
+        transport_substep_kick_hbm_device_release();
+        return 0;
+    }
+
+    if(check_exp && q_exp_cnt > 0) {
+        try {
+            g_kick_export_rows.resize((size_t)q_exp_cnt);
+            g_kick_row_to_exp_slot.resize((size_t)n_rows_all);
+            int *exp_rows_p = g_kick_export_rows.data();
+            int *r2e_p = g_kick_row_to_exp_slot.data();
+            constexpr int kChunk = 4096;
+            const int n_chunks = 1 + (n_rows_all - 1) / kChunk;
+            if(n_chunks > 1 && gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows_all)) {
+                std::vector<int> chunk_cnt((size_t)n_chunks, 0);
+                int *cc_p = chunk_cnt.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+                for(int c = 0; c < n_chunks; c++) {
+                    const int a0 = c * kChunk;
+                    const int rem = n_rows_all - a0;
+                    const int a1 = a0 + ((rem < kChunk) ? rem : kChunk);
+                    int cnt = 0;
+                    for(int aa = a0; aa < a1; aa++) {cnt += (int)is_exp_p[aa];}
+                    cc_p[c] = cnt;
                 }
-                row_to_exp_slot.assign((size_t)n_rows_all, -1);
-                int q_exp = 0;
-                for(int aa = 0; aa < n_rows_all; aa++) {
-                    const int i = active_indices[aa];
-                    if(i >= 0 && i < stamp_span && g_kick_exp_stamp[(size_t)i] == gen) {
-                        g_kick_export_rows.push_back(aa);
-                        g_kick_cell_to_exp[(size_t)i] = q_exp;
-                        row_to_exp_slot[aa] = q_exp++;
+                int pref = 0;
+                for(int c = 0; c < n_chunks; c++) {
+                    const int cnt = cc_p[c];
+                    cc_p[c] = pref;
+                    pref += cnt;
+                }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+                for(int c = 0; c < n_chunks; c++) {
+                    const int a0 = c * kChunk;
+                    const int rem = n_rows_all - a0;
+                    const int a1 = a0 + ((rem < kChunk) ? rem : kChunk);
+                    int w = cc_p[c];
+                    for(int aa = a0; aa < a1; aa++) {
+                        if(is_exp_p[aa]) {
+                            exp_rows_p[w] = aa;
+                            r2e_p[aa] = w++;
+                        } else {
+                            r2e_p[aa] = -1;
+                        }
                     }
                 }
-            } catch(const std::bad_alloc &) {
+            } else {
+                int w = 0;
+                for(int aa = 0; aa < n_rows_all; aa++) {
+                    if(is_exp_p[aa]) {
+                        exp_rows_p[w] = aa;
+                        r2e_p[aa] = w++;
+                    } else {
+                        r2e_p[aa] = -1;
+                    }
+                }
+            }
+            has_exp_map = 1;
+            const int q_exp = q_exp_cnt;
+            /* Enforce the host retention cap BEFORE allocating the power-of-two hash
+             * table (>= 16 B/row): prefer the hash table when it fits, fall back to
+             * the compact sorted representation (8 B/row) if that fits, and decline
+             * compact HBM kick preparation if neither fits. */
+            const size_t base_host_b =
+                (size_t)g_kick_host_static_cap * sizeof(struct transport_substep_kick_static)
+                + (size_t)g_kick_host_dyn_cap * sizeof(struct transport_substep_kick_dyn)
+                + (size_t)g_kick_host_exp_cap * sizeof(struct transport_substep_kick_ghost_export)
+                + (g_kick_export_rows.capacity() + g_kick_cell_idx.capacity()
+                   + g_kick_row_to_exp_slot.capacity()) * sizeof(int)
+                + g_kick_is_exp_scratch.capacity() * sizeof(uint8_t);
+            const size_t lookup_budget_b = (base_host_b < GIZMO_KICK_HOST_RETAIN_CAP_BYTES)
+                ? (GIZMO_KICK_HOST_RETAIN_CAP_BYTES - base_host_b) : 0;
+            const size_t sorted_bytes = (size_t)q_exp * sizeof(std::pair<int, int>);
+            size_t ht_sz = 16;
+            while(ht_sz < (size_t)q_exp * 2ULL && ht_sz <= (SIZE_MAX >> 1)) {ht_sz <<= 1;}
+            const bool ht_sz_ok = (ht_sz >= (size_t)q_exp * 2ULL)
+                               && (ht_sz <= (size_t)UINT32_MAX)
+                               && (ht_sz <= SIZE_MAX / (2ULL * sizeof(int)));
+            const size_t ht_bytes = ht_sz_ok ? (ht_sz * 2ULL * sizeof(int)) : SIZE_MAX;
+            int use_sorted_lookup = 0;
+            if(ht_bytes <= lookup_budget_b) {
+                std::vector<std::pair<int, int>>().swap(g_kick_exp_sorted);
+                g_kick_exp_ht_key.assign(ht_sz, -1);
+                g_kick_exp_ht_val.assign(ht_sz, -1);
+                const uint32_t mask = (uint32_t)(ht_sz - 1);
+                g_kick_exp_ht_mask = mask;
+                for(int q = 0; q < q_exp; q++) {
+                    const int ci = active_indices[g_kick_export_rows[(size_t)q]];
+                    uint32_t h = gizmo_hash_slot_u32(ci) & mask;
+                    int probes = 0;
+                    while(g_kick_exp_ht_key[h] != -1) {
+                        if(++probes >= KICK_HT_MAX_PROBE) {use_sorted_lookup = 1; break;}
+                        h = (h + 1u) & mask;
+                    }
+                    if(use_sorted_lookup) {break;}
+                    g_kick_exp_ht_key[h] = ci;
+                    g_kick_exp_ht_val[h] = q;
+                }
+            } else if(sorted_bytes <= lookup_budget_b) {
+                use_sorted_lookup = 1;
+            } else {
                 g_kick_export_rows.clear();
+                transport_substep_kick_exp_lookup_release();
                 return 0;
             }
+            if(use_sorted_lookup) {
+                transport_substep_kick_exp_lookup_release();
+                if(sorted_bytes > lookup_budget_b) {
+                    g_kick_export_rows.clear();
+                    return 0;
+                }
+                g_kick_exp_sorted.reserve((size_t)q_exp);
+                for(int q = 0; q < q_exp; q++) {
+                    g_kick_exp_sorted.push_back(std::make_pair(active_indices[g_kick_export_rows[(size_t)q]], q));
+                }
+                std::sort(g_kick_exp_sorted.begin(), g_kick_exp_sorted.end(),
+                          [](const std::pair<int, int> &a, const std::pair<int, int> &b) { return a.first < b.first; });
+                g_kick_exp_use_sorted = 1;
+            }
+        } catch(const std::bad_alloc &) {
+            g_kick_export_rows.clear();
+            transport_substep_kick_exp_lookup_release();
+            return 0;
         }
     }
     const int n_exp = (int)g_kick_export_rows.size();
     const size_t exp_buf_bytes  = (size_t)(n_exp > 0 ? n_exp : 1) * sizeof(struct transport_substep_kick_ghost_export);
-    if(!gizmo_device_has_room(st_bytes + dyn_bytes + exp_buf_bytes, 0.5)) {
+    const int need_row_alloc = (!g_kick_dev_static || !g_kick_dev_dyn || !g_kick_dev_ir_cache || g_kick_dev_rows_cap < n_rows_all) ? 1 : 0;
+    const int need_exp_alloc = (n_exp > 0 && (!g_kick_dev_exp_buf || g_kick_dev_exp_cap < n_exp)) ? 1 : 0;
+    const int need_warn_alloc = (!g_kick_dev_warn_flags) ? 1 : 0;
+    if(need_row_alloc && (g_kick_dev_static || g_kick_dev_dyn || g_kick_dev_ir_cache)) {
+        if(g_kick_dev_ir_cache) {gizmo_gpu_free_device_unfenced(g_kick_dev_ir_cache); g_kick_dev_ir_cache = nullptr;}
+        if(g_kick_dev_dyn)      {gizmo_gpu_free_device_unfenced(g_kick_dev_dyn);      g_kick_dev_dyn = nullptr;}
+        if(g_kick_dev_static)   {gizmo_gpu_free_device_unfenced(g_kick_dev_static);   g_kick_dev_static = nullptr;}
+        g_kick_dev_rows_cap = 0;
+    }
+    if(need_exp_alloc && g_kick_dev_exp_buf) {
+        gizmo_gpu_free_device_unfenced(g_kick_dev_exp_buf);
+        g_kick_dev_exp_buf = nullptr;
+        g_kick_dev_exp_cap = 0;
+    }
+    const size_t inc_dev_bytes = (need_row_alloc ? (st_bytes + dyn_bytes + ir_bytes) : 0)
+                               + (need_exp_alloc ? exp_buf_bytes : 0)
+                               + (need_warn_alloc ? 2 * sizeof(int) : 0);
+    if(inc_dev_bytes > 0 && !gizmo_device_has_room(inc_dev_bytes, 0.5)) {
         g_kick_export_rows.clear();
+        transport_substep_kick_exp_lookup_release();
         return 0;
     }
 
@@ -5112,47 +5515,25 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
         return 0;
     }
 
-    /* Fast pre-scan: populate compact g_kick_cell_idx (4 B/row) and detect any operator-split
-     * cooling cell BEFORE allocating device buffers or packing staging chunks. */
-    int any_split = 0;
-    try { g_kick_cell_idx.resize((size_t)n_rows_all); }
-    catch(const std::bad_alloc &) { transport_substep_kick_hbm_device_release(); return 0; }
-    int *cidx_ptr = g_kick_cell_idx.data();
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(|:any_split) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows_all))
-#endif
-    for(int aa = 0; aa < n_rows_all; aa++) {
-        const int i = active_indices[aa];
-        if(i < 0 || P_host[i].Type != 0 || !(P_host[i].Mass > 0)) {
-            cidx_ptr[aa] = -1;
-            continue;
-        }
-#ifdef COOLING
-        if(CellP_host[i].CoolingIsOperatorSplitThisTimestep != 0) {
-            any_split |= 1;
-            cidx_ptr[aa] = -1;
-            continue;
-        }
-#endif
-        cidx_ptr[aa] = i;
+    if(need_row_alloc) {
+        g_kick_dev_static   = (struct transport_substep_kick_static *)   gizmo_gpu_alloc_device(st_bytes,  "tsub_kick_dev_static");
+        g_kick_dev_dyn      = (struct transport_substep_kick_dyn *)      gizmo_gpu_alloc_device(dyn_bytes, "tsub_kick_dev_dyn");
+        g_kick_dev_ir_cache = (struct transport_substep_kick_ir_cache *) gizmo_gpu_alloc_device(ir_bytes,  "tsub_kick_dev_ir_cache");
+        g_kick_dev_rows_cap = (g_kick_dev_static && g_kick_dev_dyn && g_kick_dev_ir_cache) ? n_rows_all : 0;
     }
-    if(any_split) {
-        transport_substep_kick_hbm_device_release();
+    if(need_warn_alloc) {
+        g_kick_dev_warn_flags = (int *) gizmo_gpu_alloc_device(2 * sizeof(int), "tsub_kick_dev_warn");
+    }
+    if(need_exp_alloc) {
+        g_kick_dev_exp_buf = (struct transport_substep_kick_ghost_export *) gizmo_gpu_alloc_device(exp_buf_bytes, "tsub_kick_dev_exp_buf");
+        g_kick_dev_exp_cap = g_kick_dev_exp_buf ? n_exp : 0;
+    }
+    if(!g_kick_dev_static || !g_kick_dev_dyn || !g_kick_dev_ir_cache || !g_kick_dev_warn_flags || (n_exp > 0 && !g_kick_dev_exp_buf)) {
+        transport_substep_kick_hbm_device_release(/*already_fenced=*/0, /*free_dev_pool=*/1);
         return 0;
     }
 
-    g_kick_dev_static     = (struct transport_substep_kick_static *) gizmo_gpu_alloc_device(st_bytes, "tsub_kick_dev_static");
-    g_kick_dev_dyn        = (struct transport_substep_kick_dyn *)    gizmo_gpu_alloc_device(dyn_bytes, "tsub_kick_dev_dyn");
-    g_kick_dev_warn_flags = (int *) gizmo_gpu_alloc_device(2 * sizeof(int), "tsub_kick_dev_warn");
-    if(n_exp > 0) {
-        g_kick_dev_exp_buf  = (struct transport_substep_kick_ghost_export *) gizmo_gpu_alloc_device(exp_buf_bytes, "tsub_kick_dev_exp_buf");
-    }
-    if(!g_kick_dev_static || !g_kick_dev_dyn || !g_kick_dev_warn_flags || (n_exp > 0 && !g_kick_dev_exp_buf)) {
-        transport_substep_kick_hbm_device_release();
-        return 0;
-    }
-
-    const int *row_exp_ptr = row_to_exp_slot.empty() ? nullptr : row_to_exp_slot.data();
+    const int *row_exp_ptr = has_exp_map ? g_kick_row_to_exp_slot.data() : nullptr;
     auto pack_kick_range = [&](struct transport_substep_kick_static *dst_st,
                                struct transport_substep_kick_dyn *dst_dyn,
                                int row_off, int cnt) {
@@ -5218,7 +5599,9 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
 
                 kd.Rad_E_gamma[kf]         = CellP_host[i].Rad_E_gamma[kf];
                 kd.Rad_Flux[kf]            = CellP_host[i].Rad_Flux[kf];
+#if TSUB_KICK_TRACK_ET
                 kd.ET[kf]                  = CellP_host[i].ET[kf];
+#endif
                 kd.Last_Dt_Rad_E_gamma[kf] = CellP_host[i].Dt_Rad_E_gamma[kf];
 #if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
                 kd.Last_Dt_Rad_Flux[kf]    = CellP_host[i].Dt_Rad_Flux[kf];
@@ -5243,14 +5626,28 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
     };
 
     Kokkos::DefaultExecutionSpace exec;
+    g_kick_host_dyn_h2d_inflight = 1; /* mark async device init work in-flight so any later prepare failure fences before unpinning */
     try {
         Kokkos::deep_copy(exec, Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_kick_dev_warn_flags, 2), 0);
+        struct transport_substep_kick_ir_cache *kir_init = g_kick_dev_ir_cache;
+        Kokkos::parallel_for(g_tsub_kick_ir_init_lbl,
+            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, n_rows_all),
+            KOKKOS_LAMBDA(int aa) {
+                kir_init[aa].cached_ir_tdust  = (MyFloat)(-1.0);
+                kir_init[aa].cached_ir_trad   = (MyFloat)(-1.0);
+                kir_init[aa].cached_ir_ktot   = 0.0;
+                kir_init[aa].cached_ir_kd_abs = 0.0;
+                kir_init[aa].cached_ir_kg_abs = 0.0;
+            });
     } catch(const std::exception &) {
-        try { exec.fence("tsub_kick_prep_warn_err"); }
+        try { exec.fence(g_tsub_kick_err_recover_lbl); }
         catch(const std::exception &e) {
             char fmsg[256];
             snprintf(fmsg, sizeof(fmsg), "transport_substep_kick_hbm_prepare: warn-init recovery fence failed: %s", e.what());
             gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+        } catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009003, "transport_substep_kick_hbm_prepare: warn-init recovery fence failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
         }
         gizmo_request_controlled_stop(90009001, "transport_substep_kick_hbm_prepare: warn-flag initialization failed",
                                       __FILE__, __LINE__, __FUNCTION__);
@@ -5323,11 +5720,14 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
             catch(const std::exception &) { sync_err = 1; }
         }
         if(sync_err) {
-            try { exec.fence("tsub_kick_prep_err"); }
+            try { exec.fence(g_tsub_kick_err_recover_lbl); }
             catch(const std::exception &e) {
                 char fmsg[256];
                 snprintf(fmsg, sizeof(fmsg), "transport_substep_kick_hbm_prepare: streamed H2D recovery fence failed: %s", e.what());
                 gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+            } catch(...) {
+                gizmo_fatal_hard_exit_reviewed(90009003, "transport_substep_kick_hbm_prepare: streamed H2D recovery fence failed",
+                                               __FILE__, __LINE__, __FUNCTION__);
             }
             gizmo_request_controlled_stop(90009001, "transport_substep_kick_hbm_prepare: streamed H2D transfer failed",
                                           __FILE__, __LINE__, __FUNCTION__);
@@ -5371,11 +5771,14 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
             try {
                 Kokkos::deep_copy(exec, d_v, h_v);
             } catch(const std::exception &) {
-                try { exec.fence("tsub_kick_prep_pin_err"); }
+                try { exec.fence(g_tsub_kick_err_recover_lbl); }
                 catch(const std::exception &e) {
                     char fmsg[256];
                     snprintf(fmsg, sizeof(fmsg), "transport_substep_kick_hbm_prepare: pinned H2D recovery fence failed: %s", e.what());
                     gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+                } catch(...) {
+                    gizmo_fatal_hard_exit_reviewed(90009003, "transport_substep_kick_hbm_prepare: pinned H2D recovery fence failed",
+                                                   __FILE__, __LINE__, __FUNCTION__);
                 }
                 gizmo_request_controlled_stop(90009001, "transport_substep_kick_hbm_prepare: pinned H2D upload failed",
                                               __FILE__, __LINE__, __FUNCTION__);
@@ -5412,7 +5815,22 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
         transport_substep_kick_hbm_flush_and_release(P_host, CellP_host);
         return 1;
     }
-    GIZMO_GPU_ENSURE_ALL_FRESH();
+    try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+    } catch(...) {
+        try {
+            Kokkos::fence(g_tsub_kick_err_recover_lbl);
+        } catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009003,
+                "transport_substep_kick_hbm_run: All-mirror sync recovery fence failed",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+        gizmo_request_controlled_stop(7717,
+            "transport_substep_kick_hbm_run: All-mirror synchronization failed",
+            __FILE__, __LINE__, __FUNCTION__);
+        transport_substep_kick_hbm_device_release(/*already_fenced=*/1);
+        return 1;
+    }
     int csr_rows = 0, out_rows = 0, cells_slots = 0, cells_active = 0;
     int *dev_active = nullptr;
     void *dev_out_v = nullptr, *dev_cells_v = nullptr;
@@ -5433,6 +5851,7 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
     if(n_act > 0) {
         const struct transport_substep_kick_static *kstat = g_kick_dev_static;
         struct transport_substep_kick_dyn *kdyn = g_kick_dev_dyn;
+        struct transport_substep_kick_ir_cache *kir_arr = g_kick_dev_ir_cache;
         const struct transport_substep_out *kout = (const struct transport_substep_out *)dev_out_v;
         struct transport_substep_cell_compact *kcells = (struct transport_substep_cell_compact *)dev_cells_v;
         struct transport_substep_kick_ghost_export *kexp_buf = (n_exp_now > 0) ? g_kick_dev_exp_buf : nullptr;
@@ -5444,8 +5863,9 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
         const int kuse_levels = use_levels;
         const int k_update_cells = (!is_last_round) ? 1 : 0;
 
-        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 2>> kick_policy(0, n_act);
-        Kokkos::parallel_for("transport_substep_kick_compact_kernel", kick_policy, KOKKOS_LAMBDA(int aa) {
+        try {
+            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 2>> kick_policy(0, n_act);
+            Kokkos::parallel_for(g_tsub_kick_compact_kernel_lbl, kick_policy, KOKKOS_LAMBDA(int aa) {
             if(kwarn && Kokkos::atomic_load(&kwarn[0]) > 0) {return;}
             const struct transport_substep_kick_static &ks = kstat[aa];
             const int i = ks.cell_idx;
@@ -5455,6 +5875,7 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                 return;
             }
             struct transport_substep_kick_dyn &kd = kdyn[aa];
+            struct transport_substep_kick_ir_cache &kir = kir_arr[aa];
             const struct transport_substep_out &tout = kout[aa];
 
             double dt_e_arr[N_RT_FREQ_BINS];
@@ -5520,7 +5941,11 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                 if(td != ir_fdust_T) {ir_fdust_val = rt_ir_fdust_vs_solar_pure(td); ir_fdust_T = td;}
                 return ir_fdust_val;
             };
-            double ir_last_ktot = 0.0, ir_last_tdust = -1.0, ir_last_trad = -1.0;
+            double ir_last_ktot = 0.0, ir_last_kd_abs = 0.0, ir_last_kg_abs = 0.0, ir_last_tdust = -1.0, ir_last_trad = -1.0;
+#if !TSUB_KICK_TRACK_ET
+            SymmetricTensor2<MyFloat> ET_iso;
+            ET_iso.set_isotropic(1. / 3.);
+#endif
 
             for(int k_tmp = 0; k_tmp < N_RT_FREQ_BINS; k_tmp++) {
                 int kf = k_tmp;
@@ -5529,20 +5954,29 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                     else if(kf == N_RT_FREQ_BINS - 1) {kf = RT_FREQ_BIN_INFRARED;}
                 }
                 double a0_abs = 0.0;
-                double ir_ktot = 0.0, ir_kgas_abs = 0.0, ir_tdust_eval = 0.0, ir_trad_eval = 0.0;
+                double ir_ktot = 0.0, ir_kd_abs = 0.0, ir_kgas_abs = 0.0, ir_tdust_eval = 0.0, ir_trad_eval = 0.0;
                 if(kf == RT_FREQ_BIN_INFRARED) {
                     if(isnan(Tdust_cur)) {Tdust_cur = 1.e4;}
                     if(Tdust_cur <= T_min) {Tdust_cur = T_min;}
                     if(Trad_cur  <= T_min) {Trad_cur  = T_min;}
                     ir_tdust_eval = Tdust_cur;
                     ir_trad_eval  = Trad_cur;
-                    const double fd0 = eval_fdust_cached(ir_tdust_eval);
-                    double kd_tot = 0, kd_abs = 0, kg_tot = 0, kg_abs = 0;
-                    rt_kappa_adaptive_IR_from_cache(ir_tdust_eval, ir_trad_eval, fd0, 1, 1,
-                                                    ks.ir_gas_st, &ir_trad_tc, &kd_tot, &kd_abs, &kg_tot, &kg_abs);
-                    ir_ktot = kd_tot + kg_tot;
-                    ir_kgas_abs = kg_abs;
-                    const double k_abs = kd_abs + kg_abs;
+                    if(kir.cached_ir_tdust > (MyFloat)0.0
+                       && ir_tdust_eval == (double)kir.cached_ir_tdust
+                       && ir_trad_eval  == (double)kir.cached_ir_trad) {
+                        ir_ktot     = kir.cached_ir_ktot;
+                        ir_kd_abs   = kir.cached_ir_kd_abs;
+                        ir_kgas_abs = kir.cached_ir_kg_abs;
+                    } else {
+                        const double fd0 = eval_fdust_cached(ir_tdust_eval);
+                        double kd_tot = 0, kd_abs = 0, kg_tot = 0, kg_abs = 0;
+                        rt_kappa_adaptive_IR_from_cache(ir_tdust_eval, ir_trad_eval, fd0, 1, 1,
+                                                        ks.ir_gas_st, &ir_trad_tc, &kd_tot, &kd_abs, &kg_tot, &kg_abs);
+                        ir_ktot     = kd_tot + kg_tot;
+                        ir_kd_abs   = kd_abs;
+                        ir_kgas_abs = kg_abs;
+                    }
+                    const double k_abs = ir_kd_abs + ir_kgas_abs;
                     a0_abs = -((C_LIGHT_CODE_REDUCED) * (k_abs / (MIN_REAL_NUMBER + ir_ktot)) * (ir_ktot * ks.rho_phys));
                 } else {
                     bool handled_dust_band = false;
@@ -5581,7 +6015,11 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                 double dt_e_gamma_band = dt_e_arr[kf];
 #ifdef RT_COMOVING
                 {
+#if TSUB_KICK_TRACK_ET
                     const double ET_dotdot_GradVcom = kd.ET[kf].double_contract(ks.GradV);
+#else
+                    const double ET_dotdot_GradVcom = ET_iso.double_contract(ks.GradV);
+#endif
                     const double VolP_dotdot_GradV = e0 * ET_dotdot_GradVcom * All.cf_a2inv;
                     dt_e_gamma_band += (C_LIGHT_CODE_REDUCED / C_LIGHT_CODE) * (-VolP_dotdot_GradV);
                 }
@@ -5612,7 +6050,8 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                             double kd_tot = 0, kd_abs = 0, kg_tot = 0, kg_abs = 0;
                             rt_kappa_adaptive_IR_from_cache(ir_tdust_eval, ir_trad_eval, fd1, 1, 1,
                                                             ks.ir_gas_st, &ir_trad_tc, &kd_tot, &kd_abs, &kg_tot, &kg_abs);
-                            ir_ktot = kd_tot + kg_tot;
+                            ir_ktot     = kd_tot + kg_tot;
+                            ir_kd_abs   = kd_abs;
                             ir_kgas_abs = kg_abs;
                             const double k_abs = kd_abs + kg_abs;
                             a0_abs = -((C_LIGHT_CODE_REDUCED) * (k_abs / (MIN_REAL_NUMBER + ir_ktot)) * (ir_ktot * ks.rho_phys));
@@ -5624,18 +6063,21 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
 #endif
                     if(Tdust_cur < T_min) {Tdust_cur = T_min;}
                     const double Tdust_eff = Tdust_cur, Trad_eff = Trad_cur;
-                    double kappa_gas = ir_kgas_abs, kappa_total = ir_ktot;
+                    double kappa_gas = ir_kgas_abs, kappa_dust_abs = ir_kd_abs, kappa_total = ir_ktot;
                     if(Tdust_eff != ir_tdust_eval || Trad_eff != ir_trad_eval) {
                         const double fd2 = eval_fdust_cached(Tdust_eff);
                         double kd_tot = 0, kd_abs = 0, kg_tot = 0, kg_abs = 0;
                         rt_kappa_adaptive_IR_from_cache(Tdust_eff, Trad_eff, fd2, 1, 1,
                                                         ks.ir_gas_st, &ir_trad_tc, &kd_tot, &kd_abs, &kg_tot, &kg_abs);
                         kappa_gas = kg_abs;
+                        kappa_dust_abs = kd_abs;
                         kappa_total = kd_tot + kg_tot;
                     }
-                    ir_last_ktot  = kappa_total;
-                    ir_last_tdust = Tdust_eff;
-                    ir_last_trad  = Trad_eff;
+                    ir_last_ktot   = kappa_total;
+                    ir_last_kd_abs = kappa_dust_abs;
+                    ir_last_kg_abs = kappa_gas;
+                    ir_last_tdust  = Tdust_eff;
+                    ir_last_trad   = Trad_eff;
                     IRBand_opacity_fraction_from_gas_absorption = kappa_gas / (kappa_total + MIN_REAL_NUMBER);
                     total_de_dt = (E_abs_tot_toIR + (double)ks.Rad_Je[kf]) + dt_e_gamma_band;
                     if(Tdust_eff <= MAX_DUST_TEMP) {
@@ -5711,7 +6153,11 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                     Vec3<double> v_i = kd.Vel * (RSOL_CORRECTION_FACTOR_FOR_VELOCITY_TERMS / All.cf_atime);
                     const double kappa_band = (kf == RT_FREQ_BIN_INFRARED) ? kappa_ir_old : (double)ks.Rad_Kappa_static[kf];
                     const double teqm_inv = kappa_band * ks.rho_phys * C_LIGHT_CODE_REDUCED + MIN_REAL_NUMBER;
+#if TSUB_KICK_TRACK_ET
                     Vec3<double> vdh = E_rad_forflux * (v_i + kd.ET[kf].matvec(v_i));
+#else
+                    Vec3<double> vdh = E_rad_forflux * (v_i + ET_iso.matvec(v_i));
+#endif
                     double DeltaFluxEff[3] = {0., 0., 0.};
                     const double gfac = (ks.Mass / ks.rho_phys) * (C_LIGHT_CODE_REDUCED * C_LIGHT_CODE_REDUCED / teqm_inv) * All.cf_a3inv / All.cf_atime;
                     for(int k_dir = 0; k_dir < 3; k_dir++) {DeltaFluxEff[k_dir] -= gfac * ks.Grad_Rad_E_ET[kf][k_dir];}
@@ -5772,19 +6218,36 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
             }
 #endif
 
-            /* Final IR kappa refresh (reuses cached ir_last_ktot when temps match). */
+            /* Final IR kappa refresh (reuses cached ir_last_ktot when temps match) and persist across substeps. */
             {
                 if(isnan(Tdust_cur)) {Tdust_cur = 1.e4;}
                 if(Tdust_cur <= T_min) {Tdust_cur = T_min;}
                 if(Trad_cur  <= T_min) {Trad_cur  = T_min;}
+                double fin_ktot = 0.0, fin_kd_abs = 0.0, fin_kg_abs = 0.0;
                 if(Tdust_cur == ir_last_tdust && Trad_cur == ir_last_trad) {
-                    kd.Rad_Kappa_IR = (MyFloat)ir_last_ktot;
+                    fin_ktot   = ir_last_ktot;
+                    fin_kd_abs = ir_last_kd_abs;
+                    fin_kg_abs = ir_last_kg_abs;
                 } else {
                     const double fd_f = eval_fdust_cached(Tdust_cur);
                     double kd_tot = 0, kd_abs = 0, kg_tot = 0, kg_abs = 0;
                     rt_kappa_adaptive_IR_from_cache(Tdust_cur, Trad_cur, fd_f, 1, 1,
                                                     ks.ir_gas_st, &ir_trad_tc, &kd_tot, &kd_abs, &kg_tot, &kg_abs);
-                    kd.Rad_Kappa_IR = (MyFloat)(kd_tot + kg_tot);
+                    fin_ktot   = kd_tot + kg_tot;
+                    fin_kd_abs = kd_abs;
+                    fin_kg_abs = kg_abs;
+                }
+                kd.Rad_Kappa_IR = (MyFloat)fin_ktot;
+                const MyFloat td_stored = (MyFloat)Tdust_cur;
+                const MyFloat tr_stored = (MyFloat)Trad_cur;
+                if((double)td_stored == Tdust_cur && (double)tr_stored == Trad_cur) {
+                    kir.cached_ir_tdust  = td_stored;
+                    kir.cached_ir_trad   = tr_stored;
+                    kir.cached_ir_ktot   = fin_ktot;
+                    kir.cached_ir_kd_abs = fin_kd_abs;
+                    kir.cached_ir_kg_abs = fin_kg_abs;
+                } else {
+                    kir.cached_ir_tdust = (MyFloat)(-1.0);
                 }
             }
             kd.Dust_Temperature      = (MyFloat)Tdust_cur;
@@ -5812,7 +6275,7 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                     kd.ET[kf][2][2] += (MyFloat)chifac_iso_j;
                 }
             }
-#elif !defined(RT_OTVET)
+#elif !defined(RT_OTVET) && TSUB_KICK_TRACK_ET
             for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {kd.ET[kf].set_isotropic(1. / 3.);}
 #endif
 
@@ -5847,7 +6310,21 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                 edst.Radiation_Temperature = kd.Radiation_Temperature;
                 edst.Dust_Temperature      = kd.Dust_Temperature;
             }
-        });
+            });
+        } catch(...) {
+            try {
+                Kokkos::fence(g_tsub_kick_err_recover_lbl);
+            } catch(...) {
+                gizmo_fatal_hard_exit_reviewed(90009003,
+                    "transport_substep_kick_hbm_run: compact kick launch recovery fence failed",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+            gizmo_request_controlled_stop(7717,
+                "transport_substep_kick_hbm_run: compact kick kernel launch failed",
+                __FILE__, __LINE__, __FUNCTION__);
+            transport_substep_kick_hbm_device_release(1);
+            return 1;
+        }
         g_kick_hbm_dirty = 1;
     }
 
@@ -5893,11 +6370,14 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                 }
             } catch(const std::exception &) {
                 dl_err = 1;
-                try { exec.fence("transport_substep_kick_exp_dl_err"); }
+                try { exec.fence(g_tsub_kick_err_recover_lbl); }
                 catch(const std::exception &e) {
                     char fmsg[256];
                     snprintf(fmsg, sizeof(fmsg), "transport_substep_kick_hbm_run: export D2H recovery fence failed: %s", e.what());
                     gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+                } catch(...) {
+                    gizmo_fatal_hard_exit_reviewed(90009003, "transport_substep_kick_hbm_run: export D2H recovery fence failed",
+                                                   __FILE__, __LINE__, __FUNCTION__);
                 }
             }
         } else {
@@ -5909,11 +6389,14 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                 }
             } catch(const std::exception &) {
                 dl_err = 1;
-                try { Kokkos::fence("transport_substep_kick_exp_dl_err"); }
+                try { Kokkos::fence(g_tsub_kick_err_recover_lbl); }
                 catch(const std::exception &e) {
                     char fmsg[256];
                     snprintf(fmsg, sizeof(fmsg), "transport_substep_kick_hbm_run: fallback D2H recovery fence failed: %s", e.what());
                     gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+                } catch(...) {
+                    gizmo_fatal_hard_exit_reviewed(90009003, "transport_substep_kick_hbm_run: fallback D2H recovery fence failed",
+                                                   __FILE__, __LINE__, __FUNCTION__);
                 }
             }
         }
@@ -5936,7 +6419,7 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                      ThisTask, warn_h[0]);
             PRINT_WARNING("%s\n", msg);
             gizmo_request_controlled_stop(7718, msg, __FILE__, __LINE__, __FUNCTION__);
-            transport_substep_kick_hbm_device_release();
+            transport_substep_kick_hbm_device_release(/*already_fenced=*/1);
             return 1;
         }
         if(n_exp_now > g_kick_host_exp_high_n) {g_kick_host_exp_high_n = n_exp_now;}
@@ -5971,10 +6454,22 @@ int transport_substep_kick_hbm_try_pack_ghost(int index, char *dst, size_t rb)
         memset(dst, 0, rb);
         return 1;
     }
-    if(!g_kick_host_exp_buf || index < 0 || index >= (int)g_kick_cell_to_exp.size()) {
+    if(!g_kick_host_exp_buf || index < 0) {
         return 0;
     }
-    const int q = g_kick_cell_to_exp[(size_t)index];
+    int q = -1;
+    if(g_kick_exp_use_sorted) {
+        auto it = std::lower_bound(g_kick_exp_sorted.begin(), g_kick_exp_sorted.end(), index,
+                                   [](const std::pair<int, int> &kv, int key) { return kv.first < key; });
+        if(it != g_kick_exp_sorted.end() && it->first == index) {q = it->second;}
+    } else if(g_kick_exp_ht_mask != 0 && !g_kick_exp_ht_key.empty()) {
+        const uint32_t mask = g_kick_exp_ht_mask;
+        uint32_t h = gizmo_hash_slot_u32(index) & mask;
+        for(int p = 0; p < KICK_HT_MAX_PROBE && g_kick_exp_ht_key[h] != -1; p++) {
+            if(g_kick_exp_ht_key[h] == index) {q = g_kick_exp_ht_val[h]; break;}
+            h = (h + 1u) & mask;
+        }
+    }
     if(q < 0 || q >= g_kick_host_exp_high_n || g_kick_host_exp_buf[q].cell_idx != index) {
         return 0;
     }
@@ -5988,6 +6483,7 @@ int transport_substep_kick_hbm_try_pack_ghost(int index, char *dst, size_t rb)
 #endif
 }
 #else
+extern "C" int transport_substep_kick_pool_trim_if_idle(void) {return 0;}
 void transport_substep_kick_hbm_release_all(void) {}
 int  transport_substep_kick_hbm_is_active(void) {return 0;}
 int  transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, struct gas_cell_data *CellP_host) {(void)P_host; (void)CellP_host; return 1;}
@@ -5995,4 +6491,6 @@ int  transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas
 int  transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell_data *CellP_host, int n_act, double sub_frac, struct transport_level_rows levels_now, int use_levels, int is_last_round) {(void)P_host; (void)CellP_host; (void)n_act; (void)sub_frac; (void)levels_now; (void)use_levels; (void)is_last_round; return 0;}
 int  transport_substep_kick_hbm_try_pack_ghost(int index, char *dst, size_t rb) {(void)index; (void)dst; (void)rb; return 0;}
 #endif /* TRANSPORT_SUBSTEP_KICK_COMPACT_HBM */
+#else
+extern "C" int transport_substep_kick_pool_trim_if_idle(void) {return 0;}
 #endif /* TRANSPORT_SUBCYCLE */

@@ -214,7 +214,13 @@ void gizmo_hydro_corridor_begin(void)
 #ifdef TRANSPORT_SUBCYCLE
     g_corridor_keep_for_substeps = transport_subcycle_keep_wanted();
 #endif
-    gizmo_gradients_prep_symlist(gsl_safety, gsl_safety, false, g_corridor_keep_for_substeps, &gizmo_sym_neighbor_list_device);
+    /* Skip host neighbor D2H copy when only device consumers read the corridor CSR:
+     * keep host neighbors when subcycling retains the list or on MG steps (host MG
+     * solver reads gizmo_sym_neighbor_list.neighbors); gpu_build_symmetric_neighbor_list
+     * also forces host neighbors on host-only builds. */
+    const int need_host_neighbors = (g_corridor_keep_for_substeps || g_mg_step) ? 1 : 0;
+    gizmo_gradients_prep_symlist(gsl_safety, gsl_safety, false, g_corridor_keep_for_substeps,
+                                 &gizmo_sym_neighbor_list_device, need_host_neighbors);
 
     /* Publish the corridor's view ONLY when the runner's caller-owned-pool
      * contract can be satisfied: at NTask>1 that requires a LIVE ghost pool
@@ -280,15 +286,27 @@ bool gizmo_hydro_corridor_csr_arrays(const int **rows, int *n_rows, const int64_
     return true;
 }
 
-static void corridor_refresh(const char *stage, bool values_current, const struct ghost_compact_record *rec);
+static int corridor_active_gas_ghost_pred(int slot, const void *ctx)
+{
+    (void)ctx;
+    return (P[slot].Type == 0 && TimeBinActive[P[slot].TimeBin]) ? 1 : 0;
+}
 
-void gizmo_hydro_corridor_refresh_ghost_values(const char *stage) {corridor_refresh(stage, false, NULL);}
+static void corridor_refresh(const char *stage, bool values_current,
+                             const struct ghost_compact_record *rec,
+                             bool active_gas_only);
 
-void gizmo_hydro_corridor_refresh_ghost_values_compact(const char *stage, const struct ghost_compact_record *rec) {corridor_refresh(stage, false, rec);}
+void gizmo_hydro_corridor_refresh_ghost_values(const char *stage) {corridor_refresh(stage, false, NULL, false);}
 
-void gizmo_hydro_corridor_revalidate_ghost_pool(const char *stage) {corridor_refresh(stage, true, NULL);}
+void gizmo_hydro_corridor_refresh_ghost_values_compact(const char *stage, const struct ghost_compact_record *rec) {corridor_refresh(stage, false, rec, false);}
 
-static void corridor_refresh(const char *stage, bool values_current, const struct ghost_compact_record *rec)
+void gizmo_hydro_corridor_refresh_ghost_values_compact_active_gas(const char *stage, const struct ghost_compact_record *rec) {corridor_refresh(stage, false, rec, true);}
+
+void gizmo_hydro_corridor_revalidate_ghost_pool(const char *stage) {corridor_refresh(stage, true, NULL, false);}
+
+static void corridor_refresh(const char *stage, bool values_current,
+                             const struct ghost_compact_record *rec,
+                             bool active_gas_only)
 {
     /* No-op unless the corridor owns a published Mode-A view this step —
      * Mode B / fallback paths keep their own refresh semantics. At NTask==1
@@ -311,7 +329,14 @@ static void corridor_refresh(const char *stage, bool values_current, const struc
     MPI_Allreduce(MPI_IN_PLACE, &same_pool, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);   /* both paths are collective */
     if(same_pool && values_current) {return;}
     if(same_pool) {
-        int refresh_rc = rec ? ghost_refresh_values_compact(rec) : ghost_refresh_values();
+        int refresh_rc;
+        if(rec && active_gas_only && All.HighestActiveTimeBin < All.HighestOccupiedTimeBin) {
+            refresh_rc = ghost_refresh_values_compact_filtered(rec, corridor_active_gas_ghost_pred, NULL);
+        } else if(rec) {
+            refresh_rc = ghost_refresh_values_compact(rec);
+        } else {
+            refresh_rc = ghost_refresh_values();
+        }
         if(refresh_rc == GHOST_REFRESH_OK) {
             return;
         }
@@ -327,7 +352,9 @@ static void corridor_refresh(const char *stage, bool values_current, const struc
     const double gsl_safety = gizmo_ghost_safety_factor();
     /* Only a list that was admitted to the heap at prep tries again (the same answer, once per step). */
     g_corridor_keep_for_substeps = gizmo_sym_neighbor_list.on_heap;
-    gizmo_gradients_refresh_symlist(gsl_safety, gsl_safety, false, g_corridor_keep_for_substeps, &gizmo_sym_neighbor_list_device);
+    const int need_host_neighbors = (g_corridor_keep_for_substeps || g_mg_step) ? 1 : 0;
+    gizmo_gradients_refresh_symlist(gsl_safety, gsl_safety, false, g_corridor_keep_for_substeps,
+                                    &gizmo_sym_neighbor_list_device, need_host_neighbors);
 
     /* Republish. The active set is frozen across the corridor span, so
      * active_indices/num_active are pointer-stable; only the CSR arrays
@@ -344,6 +371,7 @@ static void corridor_refresh(const char *stage, bool values_current, const struc
 
 void gizmo_hydro_corridor_end(void)
 {
+    nlr_mode_a_hbm_mirror_release();
     g_corridor_mode      = GizmoHydroCorridorMode::UNSET;
     g_corridor_csr_valid = false;
     g_mg_step            = false;

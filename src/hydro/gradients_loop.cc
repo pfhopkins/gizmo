@@ -940,7 +940,7 @@ void hydro_gradient_calc(void)
                 CellP[i].Gradients_CBE_prev_rho[kb][kd] =
                     CellP[i].Gradients_CBE_basis_moments[kb][0][kd];
     }
-    gizmo_hydro_corridor_refresh_ghost_values_compact("cbe_prev_rho", &cbe_gas_gradient_ghost_record);
+    gizmo_hydro_corridor_refresh_ghost_values_compact_active_gas("cbe_prev_rho", &cbe_gas_gradient_ghost_record);
 #endif
 
     /* (2) Per-active gradient scratch — persistent capacity-managed buffer
@@ -1262,7 +1262,7 @@ void hydro_gradient_calc(void)
                     mhd_cg_iter_ghost_pack,
                     mhd_cg_iter_ghost_unpack
                 };
-                gizmo_hydro_corridor_refresh_ghost_values_compact("mhd_cg_iter", &mhd_cg_rec);
+                gizmo_hydro_corridor_refresh_ghost_values_compact_active_gas("mhd_cg_iter", &mhd_cg_rec);
             }
         }
 #endif
