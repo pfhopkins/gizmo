@@ -343,7 +343,15 @@ void GradientsSpec::apply_active_writeback(const neighbor_loop_args& args,
     Aux *aux = nlr_aux<GradientsSpec>(args);
     const int grad_iter = (aux != nullptr) ? aux->grad_iter : 0;
     struct temporary_data_topass *passer = (aux != nullptr) ? aux->passer : nullptr;
-    if(passer == nullptr) { return; } /* draining collective after rank-local GPU pipeline stop */
+    if(passer == nullptr) {
+        /* Defensive: should never be reached while healthy (GPU pipeline sets
+         * device_writeback_enabled, and run_mode_a returns early on a pending stop). */
+        if(gizmo_controlled_stop_local_reason() == NULL) {
+            gizmo_request_controlled_stop(7711, "GradientsSpec::apply_active_writeback: host writeback reached without passer",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
+        return;
+    }
     /* The legacy out2particle_GasGrad functions take a non-const out pointer
      * but only read it. const_cast to reuse legacy assignment macros. */
     struct GasGraddata_out_ *out = const_cast<struct GasGraddata_out_*>(&accum_in);
@@ -587,7 +595,14 @@ void GradientsIterSpec::apply_active_writeback(const neighbor_loop_args& args,
 {
     Aux *aux = nlr_aux<GradientsIterSpec>(args);
     struct temporary_data_topass *passer = (aux != nullptr) ? aux->passer : nullptr;
-    if(passer == nullptr) { return; } /* draining collective after rank-local GPU pipeline stop */
+    if(passer == nullptr) {
+        /* Defensive: should never be reached while healthy. */
+        if(gizmo_controlled_stop_local_reason() == NULL) {
+            gizmo_request_controlled_stop(7711, "GradientsIterSpec::apply_active_writeback: host writeback reached without passer",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
+        return;
+    }
     const struct GasGraddata_out_iter_ *out = &accum_in;   /* read-only: slim writeback never mutates accum */
 
     ASSIGN_ADD_PRESET(passer[i].FaceDotB, out->FaceDotB, 0);

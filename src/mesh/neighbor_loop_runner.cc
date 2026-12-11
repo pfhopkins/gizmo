@@ -2639,11 +2639,14 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
     using DeviceCtx    = typename Spec::DeviceContext;
 
     const int N = args.num_active;
-    if(N <= 0) {
+    if(N <= 0 || gizmo_controlled_stop_local_reason() != NULL) {
         /* Defensive: caller already early-outs in collective dispatch when
          * global_num_active == 0, but local-zero with global-positive is
          * legitimate (peer rank with no actives still must enter the
-         * collective in Mode B; Mode A has no collective work, just no-op). */
+         * collective in Mode B; Mode A has no collective work, just no-op).
+         * Likewise skip local GPU staging/launches when a controlled stop is
+         * already pending on this rank so the collective sequence around
+         * run_mode_a completes without re-entering a failed device. */
         return;
     }
 

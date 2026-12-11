@@ -1031,7 +1031,19 @@ static void gx_pack_and_forward_particle_exchange(const int *send_home_idx,
        to exchange, so the capacity collectives below are bypassed while reusing this
        single pack/Alltoallv/unpack implementation. */
     const size_t slot_bytes = rec ? rec->bytes : sizeof(struct particle_data) + sizeof(struct gas_cell_data);
-    if(rec && rec->prepare_host_pack) {rec->prepare_host_pack();}
+    if(rec && rec->prepare_host_pack) {
+        rec->prepare_host_pack();
+        int stop_local = (gizmo_controlled_stop_local_reason() != NULL) ? 1 : 0;
+        int stop_any = 0;
+        MPI_Allreduce(&stop_local, &stop_any, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if(stop_any) {
+            if(!stop_local) {
+                gizmo_request_controlled_stop(90009004, "gx_pack_and_forward_particle_exchange: peer aborted host pack prep",
+                                              __FILE__, __LINE__, __FUNCTION__);
+            }
+            return;
+        }
+    }
     /* Where the particle storage is CUDA managed memory, MPI does not write it directly: each round is received
        into host staging and copied in (gizmo_particle_storage_needs_staged_mpi_receive).  Elsewhere the round is
        received in place, as it always was. */
@@ -3229,6 +3241,11 @@ int ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int ma
                                         (size_t)tot_recv * rb, "gx_stride_dev_rbuf")) {
             use_dev_recv = false;
         }
+        if(gizmo_controlled_stop_local_reason() != NULL) {
+            local_aborted = true;
+            use_dev_send = false;
+            use_dev_recv = false;
+        }
 
         if(use_dev_send) {
             /* Device pack runs on the default stream right after the previous GPU kick and fences
@@ -3250,6 +3267,11 @@ int ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int ma
             /* Ensure any previous async unpack_device still reading d_recv_buf has finished before
              * MPI_Irecv writes into d_recv_buf (zero-cost no-op when pack_device just fenced). */
             (void)rec->unpack_device(nullptr, nullptr, -2, rb, nullptr, -1);
+            if(gizmo_controlled_stop_local_reason() != NULL) {
+                local_aborted = true;
+                use_dev_send = false;
+                use_dev_recv = false;
+            }
         }
 
         /* 1. Post all non-empty receives first (device d_recv_buf when use_dev_recv, else host rbuf) */
