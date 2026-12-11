@@ -81,7 +81,6 @@
  && !defined(GALSF_ISMDUSTCHEM_MODEL) \
  && !defined(GALSF_SUBGRID_WINDS) \
  && !defined(RT_RADPRESSURE_IN_HYDRO) \
- && !defined(RT_RAD_PRESSURE_OUTPUT) \
  && !defined(HYDRO_SPH) \
  && !defined(RT_EVOLVE_INTENSITIES) \
  && !defined(RT_OPACITY_FROM_EXPLICIT_GRAINS) \

@@ -526,6 +526,9 @@ struct HydroFinalIn {
 
 struct HydroFinalOut {
     Vec3<MyDouble> HydroAccel;
+#if defined(RT_RAD_PRESSURE_FORCES) && defined(RT_EVOLVE_FLUX) && defined(RT_RAD_PRESSURE_OUTPUT)
+    Vec3<MyDouble> Rad_Accel;
+#endif
     MyDouble       DtInternalEnergy;
     MyFloat        MaxSignalVel;
 #ifdef OUTPUT_SHOCK_MACH_NUMBER
@@ -862,6 +865,9 @@ void HydroForceSpec::apply_active_writeback_device(const neighbor_loop_args& arg
         const Vec3<double> vel_pred = in_place ? Vec3<double>(CellP_canon[i].VelPred) : Vec3<double>(d_in[aa].VelPred);
 
         Vec3<double> HydroAccel = acc.Acc;
+#if defined(RT_RAD_PRESSURE_FORCES) && defined(RT_EVOLVE_FLUX) && defined(RT_RAD_PRESSURE_OUTPUT)
+        Vec3<double> RadAccel   = {};
+#endif
         double DtInternalEnergy = acc.DtInternalEnergy;
         double MaxSignalVel     = DMAX((double)MIN_REAL_NUMBER, fmax((double)acc.MaxSignalVel, cs_eff));
 
@@ -1084,13 +1090,20 @@ void HydroForceSpec::apply_active_writeback_device(const neighbor_loop_args& arg
                     const double du_radwork = (C_LIGHT_CODE / C_LIGHT_CODE_REDUCED) * 2. * f_kappa_abs * work_band / mass_i;
                     DtInternalEnergy -= du_radwork;
                 }
+#ifdef RT_RAD_PRESSURE_OUTPUT
+                RadAccel = radacc;
+#else
                 HydroAccel += radacc;
+#endif
             }
 #endif /* RT_RAD_PRESSURE_FORCES && RT_EVOLVE_FLUX */
         }
 
         if(in_place) {
             CellP_canon[i].HydroAccel       = HydroAccel;
+#if defined(RT_RAD_PRESSURE_FORCES) && defined(RT_EVOLVE_FLUX) && defined(RT_RAD_PRESSURE_OUTPUT)
+            CellP_canon[i].Rad_Accel        = RadAccel;
+#endif
             CellP_canon[i].DtInternalEnergy = DtInternalEnergy;
             CellP_canon[i].MaxSignalVel     = (MyFloat)MaxSignalVel;
 #ifdef OUTPUT_SHOCK_MACH_NUMBER
@@ -1135,6 +1148,9 @@ void HydroForceSpec::apply_active_writeback_device(const neighbor_loop_args& arg
         } else {
             HydroFinalOut &o = d_out[aa];
             o.HydroAccel       = HydroAccel;
+#if defined(RT_RAD_PRESSURE_FORCES) && defined(RT_EVOLVE_FLUX) && defined(RT_RAD_PRESSURE_OUTPUT)
+            o.Rad_Accel        = RadAccel;
+#endif
             o.DtInternalEnergy = DtInternalEnergy;
             o.MaxSignalVel     = (MyFloat)MaxSignalVel;
 #ifdef OUTPUT_SHOCK_MACH_NUMBER
@@ -1635,6 +1651,9 @@ void hydro_force(void)
     if(ran_gpu_hydro_final && !hfinal_in_place && gizmo_controlled_stop_local_reason() == NULL) {
         auto unpack_hf_out = [](int i, const HydroFinalOut &o) {
             CellP[i].HydroAccel       = o.HydroAccel;
+#if defined(RT_RAD_PRESSURE_FORCES) && defined(RT_EVOLVE_FLUX) && defined(RT_RAD_PRESSURE_OUTPUT)
+            CellP[i].Rad_Accel        = o.Rad_Accel;
+#endif
             CellP[i].DtInternalEnergy = o.DtInternalEnergy;
             CellP[i].MaxSignalVel     = o.MaxSignalVel;
 #ifdef OUTPUT_SHOCK_MACH_NUMBER

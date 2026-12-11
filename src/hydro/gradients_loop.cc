@@ -743,6 +743,9 @@ struct GradCompactOut {
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
     MyFloat AGS_zeta;
 #endif
+#ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
+    Vec3<MyFloat> GradRho;
+#endif
 #ifdef CONDUCTION
     MyFloat Kappa_Conduction;
 #endif
@@ -1968,6 +1971,11 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                 for(int k = 0; k < NUM_METAL_SPECIES; k++) { construct_gradient_impl(G.Metallicity[k], cnum_i, rho_i, drk_i, nv_t_i); }
 #endif
 
+#ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
+                if(ip) { P_canon[i].GradRho = G.Density; }
+                else   { d_out[aa].GradRho  = G.Density; }
+#endif
+
 #if defined(TURB_DRIVING) || defined(OUTPUT_VORTICITY)
                 if(ip) { CellP_canon[i].Vorticity = G.Velocity.curl(); }
                 else   { d_out[aa].Vorticity      = G.Velocity.curl(); }
@@ -2308,6 +2316,9 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
 #endif
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
                 P[i].AGS_zeta = out.AGS_zeta;
+#endif
+#ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
+                P[i].GradRho = out.GradRho;
 #endif
 #ifdef CONDUCTION
                 CellP[i].Kappa_Conduction = out.Kappa_Conduction;
