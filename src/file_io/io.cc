@@ -109,6 +109,9 @@ void savepositions(int num)
 
     rearrange_particle_sequence();
     gizmo_exit_bad_stop_if_requested("io:after_rearrange"); /* a refused rearrange must not be followed by a write */
+#ifdef OUTPUT_MASS_METAL_ENERGY_LEDGER
+    ledger_output(); /* the ledger's only reduction */
+#endif
     All.NumForcesSinceLastTreeBuild = (long long) (1 + All.TreeRebuild_ActiveFraction * All.TotNumPart);    /* ensures that new tree will be constructed */
 
 

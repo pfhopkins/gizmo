@@ -44,8 +44,16 @@ static void byten(void *x, size_t n, int modus);
 #else
 #define RESTARTFILE_LAYOUT_VERSION 3u
 #endif
-enum {RESTART_ITEM_ALL, RESTART_ITEM_P, RESTART_ITEM_CELL, RESTART_ITEM_NODE, RESTART_ITEM_EXTNODE, RESTART_ITEM_TOPNODE, RESTART_ITEM_TIMEBINS, RESTART_ITEM_CHIMES_GAS, RESTART_ITEM_CHIMES_FLOAT, RESTART_ITEM_CHIMES_SPECIES, RESTART_ITEM_TURB_MODES, RESTART_N_ITEMS};
-static const char *restart_item_names[RESTART_N_ITEMS] = {"All", "P", "CellP", "tree node", "tree node extension", "top node", "timebin count", "Chimes gas state", "Chimes abundance", "Chimes species", "turbulent driving modes"};
+enum {RESTART_ITEM_ALL, RESTART_ITEM_P, RESTART_ITEM_CELL, RESTART_ITEM_NODE, RESTART_ITEM_EXTNODE, RESTART_ITEM_TOPNODE, RESTART_ITEM_TIMEBINS, RESTART_ITEM_CHIMES_GAS, RESTART_ITEM_CHIMES_FLOAT, RESTART_ITEM_CHIMES_SPECIES, RESTART_ITEM_TURB_MODES,
+#ifdef OUTPUT_MASS_METAL_ENERGY_LEDGER
+      RESTART_ITEM_LEDGER,
+#endif
+      RESTART_N_ITEMS};
+static const char *restart_item_names[RESTART_N_ITEMS] = {"All", "P", "CellP", "tree node", "tree node extension", "top node", "timebin count", "Chimes gas state", "Chimes abundance", "Chimes species", "turbulent driving modes",
+#ifdef OUTPUT_MASS_METAL_ENERGY_LEDGER
+      "ledger row table",
+#endif
+      };
 struct restart_layout_header {unsigned int magic, layout_version; unsigned long long n_tasks, item_size[RESTART_N_ITEMS];};
 
 static struct restart_layout_header restart_layout_header_of_this_run(void)
@@ -66,6 +74,9 @@ static struct restart_layout_header restart_layout_header_of_this_run(void)
 #endif
 #ifdef TURB_DRIVING
     hdr.item_size[RESTART_ITEM_TURB_MODES] = (unsigned long long) StNModes; /* set by init_turb from the parameters, before any restart read; the mode arrays are allocated at it */
+#endif
+#ifdef OUTPUT_MASS_METAL_ENERGY_LEDGER
+    hdr.item_size[RESTART_ITEM_LEDGER] = ledger_restart_io(NULL, 0);
 #endif
     return hdr;
 }
@@ -489,6 +500,9 @@ void restart(int modus)
 
 	  /* Particle data  */
 	  byten(&P[0], NumPart * sizeof(struct particle_data), modus);
+#ifdef OUTPUT_MASS_METAL_ENERGY_LEDGER
+	  ledger_restart_io(byten, modus); /* this rank's cumulative rows */
+#endif
 
 	  in(&N_gas, modus);
 	  if(N_gas > 0)
