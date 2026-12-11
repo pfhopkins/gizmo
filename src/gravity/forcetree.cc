@@ -4409,7 +4409,8 @@ void force_treeallocate(int maxnodes, int tree_particle_slots, int foreign_node_
        && retained.node_slots >= total_node_slots
        && (retained.node_slots <= 2LL * total_node_slots
            || (retained.node_slots <= 4LL * total_node_slots
-               && gizmo_tree_speculative_grow_fits((size_t)(retained.node_slots - total_node_slots) * sizeof(struct NODE), 0))))
+               && gizmo_tree_speculative_grow_fits((size_t)(retained.node_slots - total_node_slots) * (sizeof(struct NODE) + sizeof(struct extNODE)),
+                                                   (size_t)(retained.node_slots - total_node_slots) * (sizeof(struct NODE) + sizeof(struct extNODE))))))
     {
         Nodes_base    = retained.nodes_base;    retained.nodes_base    = NULL;
         Extnodes_base = retained.extnodes_base; retained.extnodes_base = NULL;
@@ -4540,7 +4541,8 @@ void force_treeallocate(int maxnodes, int tree_particle_slots, int foreign_node_
            && retained.foreign_slots >= foreign_slots
            && ((long long) retained.foreign_slots <= 2LL * (long long) foreign_slots
                || ((long long) retained.foreign_slots <= 4LL * (long long) foreign_slots
-                   && gizmo_tree_speculative_grow_fits((size_t)(retained.foreign_slots - foreign_slots) * (2ULL * sizeof(int) + 2ULL * sizeof(MyFloat)), 0))))
+                   && gizmo_tree_speculative_grow_fits((size_t)(retained.foreign_slots - foreign_slots) * (2ULL * sizeof(int) + 2ULL * sizeof(MyFloat)),
+                                                       (size_t)(retained.foreign_slots - foreign_slots) * (2ULL * sizeof(int) + 2ULL * sizeof(MyFloat))))))
         {
             ForeignLeafTag  = retained.foreign_tag;  retained.foreign_tag  = NULL;
             ForeignLeafType = retained.foreign_type; retained.foreign_type = NULL;
@@ -4837,6 +4839,9 @@ int force_tree_grow_foreign_storage(long long foreign_needed, int sync_grow_any)
             const long long geo_from_live = (long long) g_live_foreign_sidecar_slots + (long long) g_live_foreign_sidecar_slots / 4;
             if(geo_from_live > alloc_foreign_ll) {alloc_foreign_ll = geo_from_live;}
             if(alloc_foreign_ll > (long long) MaxForeignNodes) {alloc_foreign_ll = (long long) MaxForeignNodes;}
+            if(!spec_grow_fits_checked(local_slots + alloc_foreign_ll, alloc_foreign_ll)) {
+                alloc_foreign_ll = (long long) n_foreign_req;
+            }
         }
         if(alloc_foreign_ll < (long long) n_foreign_req) {alloc_foreign_ll = (long long) n_foreign_req;}
     }

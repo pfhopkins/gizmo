@@ -267,8 +267,6 @@ static double domain_assigned_objective = -1;      /*!< largest share of a balan
 static double domain_leaf_share_after_full = -1;   /*!< largest share of a balanced quantity in one refinable top leaf, after the last full decomposition */
 static double domain_largest_refinable_leaf_share(void);
 static void domain_light_free_work_arrays(void);
-static int domain_prev_owners_already_balanced(int multipledomains, const int *prev_start, const int *prev_end,
-                                               const int *prev_owner, const int *prev_leaf_owner);
 static int domain_light_keep_owners(int multipledomains, const int *prev_start, const int *prev_end, const int *prev_owner,
                                     const int *prev_leaf_owner, const int *fresh_start, const int *fresh_end);
 static int domain_full_keep_owners(int multipledomains, const int *fresh_start, const int *fresh_end);
