@@ -2304,7 +2304,7 @@ int hydro_substep_dev_cache_pack_ghosts_device(const int *d_slots, char *d_buf, 
         if(n == 0) {return 0;}
         gizmo_request_controlled_stop(7718, "hydro_substep_dev_cache_pack_ghosts_device: wire record size mismatch",
                                       __FILE__, __LINE__, __FUNCTION__);
-        return 1;
+        return -1;
     }
     if(n == 0) {return 1;} /* probe: ready */
     if(!d_slots || !d_buf || n < 0) {return 0;}
@@ -2356,7 +2356,7 @@ int hydro_substep_dev_cache_pack_ghosts_device(const int *d_slots, char *d_buf, 
         return -1;
     }
     hydro_substep_dev_cache_note_stream_fenced();
-    if(transport_substep_kick_hbm_check_warn_fenced() != 0) {
+    if(transport_substep_kick_hbm_check_warn_fenced() == 0) {
         return -1;
     }
     return 1;

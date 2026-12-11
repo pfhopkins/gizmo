@@ -1310,12 +1310,13 @@ static KOKKOS_INLINE_FUNCTION void compute_turb_diff_coeffs_impl(
         td_diff = turb_prefactor * shear_factor;
     }
     if(td_diff_out != NULL) { *td_diff_out = td_diff; }
+    const double td_diff_stored = (double)(MyFloat)td_diff;
 #ifdef TURB_DIFF_ENERGY
     if(kappa_cond_inout != NULL) {
 #if !defined(CONDUCTION_SPITZER)
         *kappa_cond_inout = 0.0;
 #endif
-        *kappa_cond_inout += All.ConductionCoeff * td_diff * density * All.cf_a3inv;
+        *kappa_cond_inout += All.ConductionCoeff * td_diff_stored * density * All.cf_a3inv;
     }
 #endif
 #ifdef TURB_DIFF_VELOCITY
@@ -1324,10 +1325,10 @@ static KOKKOS_INLINE_FUNCTION void compute_turb_diff_coeffs_impl(
         *eta_visc_inout = 0.0;
         *zeta_visc_inout = 0.0;
 #endif
-        *eta_visc_inout  += All.ShearViscosityCoeff * td_diff * density * All.cf_a3inv;
-        *zeta_visc_inout += All.BulkViscosityCoeff  * td_diff * density * All.cf_a3inv;
+        *eta_visc_inout  += All.ShearViscosityCoeff * td_diff_stored * density * All.cf_a3inv;
+        *zeta_visc_inout += All.BulkViscosityCoeff  * td_diff_stored * density * All.cf_a3inv;
     }
 #endif
-    (void)density; (void)kappa_cond_inout; (void)eta_visc_inout; (void)zeta_visc_inout;
+    (void)density; (void)td_diff_stored; (void)kappa_cond_inout; (void)eta_visc_inout; (void)zeta_visc_inout;
 }
 #endif

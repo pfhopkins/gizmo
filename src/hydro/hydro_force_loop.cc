@@ -675,6 +675,7 @@ static int hfinal_stream_h2d_gather(T *d_dst, const int *active_list, int n_act,
     void *pin_slots[2] = {nullptr, nullptr};
     size_t slot_bytes = 0;
     if(!gizmo_gpu_copy_staging_get_slots(&pin_slots[0], &pin_slots[1], &slot_bytes) || slot_bytes < sizeof(T)) {
+        gizmo_request_controlled_stop(7711, "hfinal_stream_h2d_gather: pinned copy staging unavailable", __FILE__, __LINE__, __FUNCTION__);
         return -1;
     }
     const size_t tile_max_sz = slot_bytes / sizeof(T);
@@ -752,6 +753,7 @@ static int hfinal_stream_d2h_scatter(const T *d_src, const int *active_list, int
     void *pin_slots[2] = {nullptr, nullptr};
     size_t slot_bytes = 0;
     if(!gizmo_gpu_copy_staging_get_slots(&pin_slots[0], &pin_slots[1], &slot_bytes) || slot_bytes < sizeof(T)) {
+        gizmo_request_controlled_stop(7711, "hfinal_stream_d2h_scatter: pinned copy staging unavailable", __FILE__, __LINE__, __FUNCTION__);
         return -1;
     }
     const size_t tile_max_sz = slot_bytes / sizeof(T);

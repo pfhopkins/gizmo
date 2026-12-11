@@ -6541,6 +6541,11 @@ void transport_substep_kick_hbm_copy_warn_async(void)
     g_kick_warn_async_pending = 1;
 }
 
+/* Check kick kernel status and accumulated warn flags after a stream fence.
+ * Returns 1 on clean kick / no error, 0 on device or D2H error (controlled
+ * stop already requested). Note: device warn flags accumulate across sub-steps
+ * (cleared only at prepare) and are always checked at flush, so a rank with
+ * tot_send == 0 on one ghost class still reports warnings deterministically. */
 int transport_substep_kick_hbm_check_warn_fenced(void)
 {
     if(!g_kick_hbm_active) {g_kick_warn_async_pending = 0; return 1;}
