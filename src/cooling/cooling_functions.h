@@ -311,7 +311,9 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
             nHe0 = yHe - (nHep + nHepp);
         }
 #endif
+#if !defined(__HIP_DEVICE_COMPILE__)
         if(!isfinite(n_elec)) {printf("target=%d niter=%d logT=%g n_elec/old=%g/%g nHp/nHep/nHepp=%g/%g/%g nHcgs=%g yHe=%g dt=%g shieldfac/local_gammamult=%g/%g aHp/aHep/aHepp=%g/%g/%g geH0/geHe0/geHep=%g/%g/%g gJH0ne/gJHe0ne/gJHepne=%g/%g/%g \n",target,niter,logT,n_elec,neold,nHp,nHep,nHepp,nHcgs,yHe,dt,shieldfac,local_gammamultiplier,aHp,aHep,aHepp,geH0,geHe0,geHep,gJH0ne,gJHe0ne,gJHepne);}
+#endif
 
         double error_old = fabs(n_elec - neold);
         neold = n_elec;
@@ -351,7 +353,7 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
            a nested s_or_b64 exec reconvergence pair; RegAllocGreedy/SplitKit can emit a VGPR
            reload/copy (converged/niter) between the inner and outer s_or_b64 exec so lanes that
            already broke out on iteration 1 skip the reload and read stale v4 -> false endrun(13).
-           The post-loop failure diagnostic at line 353 already reports n_elec, neold, and niter. */
+           The post-loop failure diagnostic below already reports n_elec, neold, and niter. */
         if(niter > (MAXITER - 10)) {printf("n_elec= %g/%g/%g yh=%g nHcgs=%g niter=%d\n", n_elec,neold,nenew, yHe, nHcgs, niter);}
 #endif
     }
@@ -519,6 +521,7 @@ double convert_u_to_temp_impl(double u, double rho, int target, double *ne_guess
     if(err_new < 0) {T_bracket_errneg = temp_guess;} else {T_bracket_errpos = temp_guess;}
     temp = prefac_fun * T_0;
 
+    int converged = 0;
     do
     {
         prefac_fun_old = prefac_fun;
@@ -542,7 +545,7 @@ double convert_u_to_temp_impl(double u, double rho, int target, double *ne_guess
             if(bracket_sign > 0) {T_bracket_max=T_bracket_errpos; T_bracket_min=T_bracket_errneg;} else {T_bracket_max=T_bracket_errneg; T_bracket_min=T_bracket_errpos;}
         }
 
-        if((fabs(prefac_fun-prefac_fun_old) < 1.e-4) && (fabs(temp_new-temp_old)/(temp_new+temp_old) < 1.e-4)) {break;}
+        if((fabs(prefac_fun-prefac_fun_old) < 1.e-4) && (fabs(temp_new-temp_old)/(temp_new+temp_old) < 1.e-4)) { converged = 1; break; }
         fac = (prefac_fun-prefac_fun_old)*T_0 / (temp_old-temp_old_old);
 
         if(fac > 1) {fac = 1;}
@@ -559,19 +562,22 @@ double convert_u_to_temp_impl(double u, double rho, int target, double *ne_guess
         }
         temp_old_old = temp_old;
         iter++;
+#if !defined(__HIP_DEVICE_COMPILE__)
+        /* Same AMD ROCm 7.0.2 (gfx90a) nested-exec hostcall printf guard as find_abundances_and_rates_impl(). */
         if(iter > (MAXITER - 10)) {printf("-> temp_next/new/old/oldold=%g/%g/%g/%g ne=%g mu=%g rho=%g iter=%d target=%d err_new/prev=%g/%g gamma_minus_1_mu_new/prev=%g/%g Brackets: Error_bracket_positive=%g Error_bracket_negative=%g T_bracket_Min/Max=%g/%g fac_for_SecantDT=%g \n", temp,temp_new,temp_old,temp_old_old,*ne_guess, (*mu_guess) ,rho,iter,target,err_new,err_old,prefac_fun,prefac_fun_old,T_bracket_errpos,T_bracket_errneg,T_bracket_min,T_bracket_max,fac);}
-    }
-    while(
-#if defined(RT_INFRARED)
-        (fabs(temp - temp_old) > 1e-3 * temp) && iter < MAXITER);
-#else
-          ((fabs(temp - temp_old) > 0.25 * temp) ||
-           ((fabs(temp - temp_old) > 0.1 * temp) && (temp > 20.)) ||
-           ((fabs(temp - temp_old) > 0.05 * temp) && (temp > 200.)) ||
-           ((fabs(temp - temp_old) > 0.01 * temp) && (temp > 200.) && (iter<100)) ||
-           ((fabs(temp - temp_old) > 1.0e-3 * temp) && (temp > 200.) && (iter<10))) && iter < MAXITER);
 #endif
-    if(iter >= MAXITER) {printf("failed to converge in convert_u_to_temp(): u_input= %g rho_input=%g n_elec_input=%g target=%d ID=%ld\n", u_input, rho_input, *ne_guess, target, (long)(long long)target); endrun(12);}
+#if defined(RT_INFRARED)
+        if(!(fabs(temp - temp_old) > 1e-3 * temp)) { converged = 1; break; }
+#else
+        if(!((fabs(temp - temp_old) > 0.25 * temp) ||
+             ((fabs(temp - temp_old) > 0.1 * temp) && (temp > 20.)) ||
+             ((fabs(temp - temp_old) > 0.05 * temp) && (temp > 200.)) ||
+             ((fabs(temp - temp_old) > 0.01 * temp) && (temp > 200.) && (iter<100)) ||
+             ((fabs(temp - temp_old) > 1.0e-3 * temp) && (temp > 200.) && (iter<10)))) { converged = 1; break; }
+#endif
+    }
+    while(iter < MAXITER);
+    if(!converged) {printf("failed to converge in convert_u_to_temp(): u_input= %g rho_input=%g n_elec_input=%g temp=%g temp_old=%g iter=%d target=%d ID=%ld\n", u_input, rho_input, *ne_guess, temp, temp_old, iter, target, (long)(long long)target); endrun(12);}
 
     if(temp<=0) temp=pow(10.0,tables->cooling->Tmin);
     if(log10(temp)<tables->cooling->Tmin) temp=pow(10.0,tables->cooling->Tmin);

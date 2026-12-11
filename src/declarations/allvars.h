@@ -1003,7 +1003,7 @@ extern struct extNODE
    * tree-walk (mesh/mode_b_local_walker.cc): rank-local bands prune the candidate
    * walk (returns only rank-local candidates, never descends pseudo/foreign
    * subtrees); the cross-rank bands bound the sender's targeted export of remote
-   * topleaves (mode_b_predict_node_bounds), replacing the broadcast path.
+   * topleaves (mode_b_node_symmetric_radius), replacing the broadcast path.
    * (Historically these were rank-local + broadcast-answered; the cross-rank
    * exchange + export routing were added to bound the non-gas SYMMETRIC loops --
    * correctness for those, since the gas-biased scalar hmax cannot cover their
