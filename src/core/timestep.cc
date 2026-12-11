@@ -30,6 +30,58 @@
 
 static double dt_displacement = 0;
 
+/* Shared step-to-bin + synchronization + timeline-end clamp logic (SSOT for both the
+ * parallel fused pass and the serial fallback in find_timesteps). */
+static inline void resolve_step_and_bin(int ii, integertime raw_step,
+                                        integertime *ti_out, int *bin_out,
+                                        int *hit_step_one, int *hit_timeline_end)
+{
+    integertime tmin = TIMEBASE;
+    while(tmin > raw_step) {tmin >>= 1;}
+    integertime ts = tmin;
+    int bin;
+    if(ts == 1) {
+        *hit_step_one |= 1;
+        bin = 0;
+    } else {
+        bin = get_timestep_bin(ts);
+    }
+    const int binold = P[ii].TimeBin;
+    if(bin > binold) {
+        while(TimeBinActive[bin] == 0 && bin > binold) {bin--;}
+        ts = GET_INTEGERTIME_FROM_TIMEBIN(bin);
+    }
+    if(All.Ti_Current >= TIMEBASE) {ts = 0; bin = 0;}
+    if((TIMEBASE - All.Ti_Current) < ts) {
+        *hit_timeline_end |= 1;
+        ts = TIMEBASE - All.Ti_Current;
+        tmin = TIMEBASE;
+        while(tmin > ts) {tmin >>= 1;}
+        ts = tmin;
+    }
+    *ti_out = ts;
+    *bin_out = bin;
+}
+
+#ifdef SINK_INTERACT_ON_GAS_TIMESTEP
+static inline void update_sink_gas_search_schedule(int idx)
+{
+    if(P[idx].Type != 5) {return;}
+    if(All.Ti_Current == 0) {
+        P[idx].dt_since_last_gas_search = get_physical_timestep_from_timebin(P[idx].TimeBin, idx, P);
+        P[idx].do_gas_search_this_timestep = 1;
+    } else {
+        P[idx].dt_since_last_gas_search += get_physical_timestep_from_timebin(P[idx].TimeBin, idx, P);
+        if(P[idx].dt_since_last_gas_search > 0.49 * get_physical_timestep_from_timebin(P[idx].Sink_TimeBinGasNeighbor, idx, P)) {
+            P[idx].do_gas_search_this_timestep = 1;
+        } else {P[idx].do_gas_search_this_timestep = 0;}
+    }
+#if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
+    if(P[idx].ProtoStellarStage == 6) {P[idx].do_gas_search_this_timestep = 1;}
+#endif
+}
+#endif
+
 
 /*! This function advances the system in momentum space, i.e. it does apply the 'kick' operation after the
  *  forces have been computed. Additionally, it assigns new timesteps to particles. At start-up, a
@@ -42,7 +94,6 @@ void find_timesteps(void)
 
     int i, bin, binold, prev, next;
     integertime ti_step, ti_step_old, ti_min, ti_stepmax, ti_max;
-    double aphys;
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
     int special_particle_active_with_this_index[SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM], j_specialpartical_counter=0;
     double xyz_local[SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM][3], xyz_global[SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM][3], special_particle_mass_local[SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM]={0}, special_particle_mass_global[SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM]={0};
@@ -92,17 +143,31 @@ void find_timesteps(void)
 #if defined(FORCE_EQUAL_TIMESTEPS) || defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
     ti_max = 0;
     ti_min = TIMEBASE;
+#if !defined(FORCE_EQUAL_TIMESTEPS) && defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
+    {
+        const long n_zoom = (long) ActiveParticleList.size();
+        const int *act_zoom = ActiveParticleList.data();
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) reduction(min:ti_min) reduction(max:ti_max) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_zoom))
+#endif
+        for(long kz = 0; kz < n_zoom; kz++)
+        {
+            const int iz = act_zoom[kz];
+            const integertime ts = (is_particle_a_special_zoom_target(iz) == 0) ? P[iz].dt_step : TIMEBASE;
+            if(ts < ti_min) {ti_min = ts;}
+            if(ts > ti_max) {ti_max = ts;}
+        }
+    }
+#else
     for (int i : ActiveParticleList)
     {
-#if defined(FORCE_EQUAL_TIMESTEPS)
         /* get_timestep freezes any dilation factor and returns the raw timeline step (already converted by 1/f). */
+        double aphys;
         ti_step = get_timestep(i, &aphys, 0);
-#elif defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
-        if(is_particle_a_special_zoom_target(i)==0) {ti_step = P[i].dt_step;} else {ti_step = TIMEBASE;} // set the source particle to have a timestep no more than 4 bins larger than the previous smallest active particle/cell bin timestep
-#endif
         if(ti_step < ti_min) {ti_min = ti_step;}
         if(ti_step > ti_max) {ti_max = ti_step;}
     }
+#endif
     if(ti_min > (dt_displacement / All.Timebase_interval)) {ti_min = (dt_displacement / All.Timebase_interval);}
 
     ti_step = TIMEBASE;
@@ -123,86 +188,98 @@ void find_timesteps(void)
 #endif
 
 
-    /* This step's work, before any timebin below changes.  Each record reads and writes only its own particle,
-       and nothing in the loop below writes a field a record reads, so when there are enough of them they all
-       come first, on all threads; otherwise each is made in the loop. */
-    const int records_threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) ActiveParticleList.size());
-    if(records_threaded)
+    /* Fuse domain_record_step_work + get_timestep + bin computation in a single OpenMP pass
+     * over ActiveParticleList, then apply the existing incremental timebin relinking so
+     * within-bin encounter order stays identical across thread counts. */
+    const long n_steps = (long) ActiveParticleList.size();
+    const int steps_threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_steps);
+    const int records_threaded = steps_threaded || gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) n_steps);
+    struct StepBinEntry { integertime ti; int bin; };
+    std::vector<StepBinEntry> step_bin_arr;
+    int any_past_timeline_end = 0;
+    int any_ti_step_one = 0;
+    bool use_fused_parallel = (steps_threaded != 0);
+    if(use_fused_parallel)
     {
-        const long n_act = (long) ActiveParticleList.size();
+        try {
+            step_bin_arr.resize((size_t)n_steps);
+        } catch(const std::bad_alloc &) {
+            /* Fall back rank-locally to the zero-alloc serial assignment path so MPI peers are never stranded. */
+            std::vector<StepBinEntry>().swap(step_bin_arr);
+            use_fused_parallel = false;
+        }
+    }
+    auto compute_raw_step = [&](int idx) -> integertime {
+#ifdef FORCE_EQUAL_TIMESTEPS
+        (void)idx;
+        return ti_min_glob;  /* note that the dilation factor is already applied to ti_min_glob above - re-applying here would double-count it */
+#else
+        double aphys_loc;
+        integertime ts_loc = get_timestep(idx, &aphys_loc, 0);
+#if defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
+        if(ts_loc < 0) {ts_loc = ti_min_glob;}
+        if(is_particle_a_special_zoom_target(idx)) {
+            if(ts_loc > ti_min_glob) {ts_loc = ti_min_glob;}
+            if(ts_loc > ti_max_glob) {ts_loc = ti_max_glob;}
+        }
+#endif
+        return ts_loc;
+#endif
+    };
+    if(use_fused_parallel)
+    {
+        const int *act = ActiveParticleList.data();
+#ifdef _OPENMP
+        const int step_chunk = gizmo_omp_particle_chunk((long long) n_steps);
+#pragma omp parallel for schedule(dynamic, step_chunk) reduction(|:any_past_timeline_end,any_ti_step_one)
+#endif
+        for(long k = 0; k < n_steps; k++)
+        {
+            const int ii = act[k];
+            domain_record_step_work(ii);
+            const integertime ts_k = compute_raw_step(ii);
+            integertime ts_final = 0;
+            int bin_final = 0;
+            resolve_step_and_bin(ii, ts_k, &ts_final, &bin_final, &any_ti_step_one, &any_past_timeline_end);
+            step_bin_arr[(size_t)k].ti = ts_final;
+            step_bin_arr[(size_t)k].bin = bin_final;
+        }
+        if(any_ti_step_one) {
+            (void)get_timestep_bin(1);
+        }
+        if(any_past_timeline_end) {
+            printf("we are beyond the end of the timeline (task=%d) -- clamping ti_step and requesting controlled stop\n", ThisTask); fflush(stdout);
+            endrun(90001005);
+        }
+    }
+    else if(records_threaded)
+    {
         const int *act = ActiveParticleList.data();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
-        for(long k = 0; k < n_act; k++) {domain_record_step_work(act[k]);}
+        for(long k = 0; k < n_steps; k++) {domain_record_step_work(act[k]);}
     }
 
-#ifndef FORCE_EQUAL_TIMESTEPS
-    /* Each particle's desired step depends only on that particle (a brand-new sink reads the lowest bin occupied at the last
-       sync point, fixed during this loop). So when there are enough active particles, every step is computed first, on all threads. */
-    const long n_steps = (long) ActiveParticleList.size();
-    const int steps_threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_steps);
-    std::vector<integertime> ti_desired;
-    std::vector<char> ti_desired_set;
-    if(steps_threaded)
-    {
-        ti_desired.resize(n_steps); ti_desired_set.assign(n_steps, 0);
-        const int *act = ActiveParticleList.data();
-#ifdef _OPENMP
-        const int step_chunk = gizmo_omp_particle_chunk((long long) n_steps);
-#pragma omp parallel for schedule(dynamic, step_chunk)
-#endif
-        for(long k = 0; k < n_steps; k++)
-        {
-            const int i = act[k];
-            double aphys_k;
-            ti_desired[k] = get_timestep(i, &aphys_k, 0);
-            ti_desired_set[k] = 1;
-        }
-    }
-#endif
-
-    /* Now assign new timesteps  */
-    for(long k_act = 0; k_act < (long) ActiveParticleList.size(); k_act++)
+    /* Now assign new timesteps (preserving exact incremental timebin chain order). */
+    for(long k_act = 0; k_act < n_steps; k_act++)
     {
         i = ActiveParticleList[k_act];
-        if(!records_threaded) {domain_record_step_work(i);}   /* this step's work, before the timebin below changes */
-#ifdef FORCE_EQUAL_TIMESTEPS
-        ti_step = ti_min_glob;  /* note that the dilation factor is already applied to ti_min_glob above - re-applying here would double-count it */
-#else
-        if(steps_threaded && ti_desired_set[k_act]) {ti_step = ti_desired[k_act];}
-        else {ti_step = get_timestep(i, &aphys, 0);}
-#endif
-        
-#if !defined(FORCE_EQUAL_TIMESTEPS) && defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
-        if(ti_step < 0) {ti_step = ti_min_glob;}
-        if(is_particle_a_special_zoom_target(i)) {
-            if(ti_step > ti_min_glob) {ti_step = ti_min_glob;}
-            if(ti_step > ti_max_glob) {ti_step = ti_max_glob;}
-        }
-        //if(ti_min_glob > 0) {if(is_particle_a_special_zoom_target(i)) {while(ti_step > ti_min_glob) {ti_step >>= 1;}}} // set this per the above loop to minimum threshold relative to previous steps
-#endif
-        /* make it a power 2 subdivision */
-        ti_min = TIMEBASE;
-        while(ti_min > ti_step) {ti_min >>= 1;}
-        ti_step = ti_min;
-        bin = get_timestep_bin(ti_step);
-        binold = P[i].TimeBin;
-        if(bin > binold)		/* timestep wants to increase */
-        {
-            while(TimeBinActive[bin] == 0 && bin > binold) {bin--;}	/* make sure the new step is synchronized */
-            ti_step = GET_INTEGERTIME_FROM_TIMEBIN(bin);
-        }
-        if(All.Ti_Current >= TIMEBASE) {ti_step = 0; bin = 0;} /* we here finish the last timestep. */
-
-        if((TIMEBASE - All.Ti_Current) < ti_step)	/* check that we don't run beyond the end */
-        {
-            printf("we are beyond the end of the timeline (task=%d) -- clamping ti_step and requesting controlled stop\n", ThisTask); fflush(stdout);	/* should not happen */
-            endrun(90001005);	/* graceful bad-stop; the clamp below keeps ti_step finite; drains at the find_timesteps poll (no per-particle collective) */
-            ti_step = TIMEBASE - All.Ti_Current;
-            ti_min = TIMEBASE;
-            while(ti_min > ti_step) {ti_min >>= 1;}
-            ti_step = ti_min;
+        if(use_fused_parallel) {
+            ti_step = step_bin_arr[(size_t)k_act].ti;
+            bin = step_bin_arr[(size_t)k_act].bin;
+            binold = P[i].TimeBin;
+        } else {
+            if(!records_threaded) {domain_record_step_work(i);}   /* this step's work, before the timebin below changes */
+            ti_step = compute_raw_step(i);
+            int hit_one = 0, hit_end = 0;
+            resolve_step_and_bin(i, ti_step, &ti_step, &bin, &hit_one, &hit_end);
+            binold = P[i].TimeBin;
+            if(hit_one) {(void)get_timestep_bin(1);}
+            if(hit_end) {
+                printf("we are beyond the end of the timeline (task=%d) -- clamping ti_step and requesting controlled stop\n", ThisTask); fflush(stdout);
+                endrun(90001005);
+            }
         }
 
         if(bin != binold)
@@ -259,20 +336,7 @@ void find_timesteps(void)
         P[i].Ti_begstep += ti_step_old;
         P[i].dt_step = ti_step;
 #ifdef SINK_INTERACT_ON_GAS_TIMESTEP
-        if(P[i].Type == 5){
-            if(All.Ti_Current == 0) { // first timestep
-                P[i].dt_since_last_gas_search = get_physical_timestep_from_timebin(P[i].TimeBin, i, P);
-                P[i].do_gas_search_this_timestep = 1;
-            } else {
-                P[i].dt_since_last_gas_search += get_physical_timestep_from_timebin(P[i].TimeBin, i, P);
-                if(P[i].dt_since_last_gas_search > 0.49 * get_physical_timestep_from_timebin(P[i].Sink_TimeBinGasNeighbor, i, P)){
-                    P[i].do_gas_search_this_timestep = 1;
-                } else {P[i].do_gas_search_this_timestep = 0;}
-            }
-#if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
-	    if(P[i].ProtoStellarStage == 6) {P[i].do_gas_search_this_timestep = 1;} // always do gas search if we're rapidly spawning in new gas shells
-#endif
-        }
+        update_sink_gas_search_schedule(i);
 #endif
         
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM

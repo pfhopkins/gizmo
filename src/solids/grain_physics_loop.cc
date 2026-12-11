@@ -86,7 +86,7 @@ void GrainBackrxSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
 GHOST_WRITEBACK_BUNDLE_BEGIN(grainbackrx)
     GHOST_WRITEBACK_PARTICLE_ADD_VEC3(Vel)
     GHOST_WRITEBACK_PARTICLE_ADD_VEC3(dp)
-#if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (32|64))
+#if defined(CBE_DUST_PHASE_TRANSFER) || (defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (32|64)))
     GHOST_WRITEBACK_PARTICLE_ADD(Mass)
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     GHOST_WRITEBACK_GAS_ADD(MassTrue)

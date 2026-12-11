@@ -1929,7 +1929,7 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
             break;
             
         case IO_RAD_FLUX:
-#if defined(OUTPUT_RT_RAD_FLUX) && defined(RT_EVOLVE_FLUX)
+#if defined(OUTPUT_RT_RAD_FLUX) && (defined(RT_EVOLVE_FLUX) || defined(CBE_INTEGRATOR_RADIATION))
             for(n = 0; n < pc; pindex++)
                 if(P[pindex].Type == type)
                 {
@@ -3365,7 +3365,7 @@ int blockpresent(enum iofields blocknr)
             break;
 
         case IO_RAD_FLUX:
-#if defined(OUTPUT_RT_RAD_FLUX) && defined(RT_EVOLVE_FLUX)
+#if defined(OUTPUT_RT_RAD_FLUX) && (defined(RT_EVOLVE_FLUX) || defined(CBE_INTEGRATOR_RADIATION))
             return 1;
 #endif
             break;
@@ -3396,7 +3396,7 @@ int blockpresent(enum iofields blocknr)
             break;
 
         case IO_GRAIN_COMPOSITION:
-#if defined(GRAIN_EVOLUTION) && defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+#if defined(GRAIN_EVOLUTION) && defined(CBE_INTEGRATOR_DUST)
             return 1;
 #endif
             break;

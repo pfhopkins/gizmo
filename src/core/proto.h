@@ -47,6 +47,7 @@ double particle_random_number(int i, uint64_t site_salt, uint64_t event, uint64_
 double mpi_report_comittable_memory(long long BaseMem, int verbose);
 int report_node_memory_headroom(long long *avail_kb, long long *commit_headroom_kb);
 int gizmo_node_headroom_admits(long long bytes_this_rank);
+int gizmo_node_phys_and_cgroup_headroom_admits(long long bytes_this_rank);
 int gizmo_device_has_room(size_t bytes, double fraction);
 void gizmo_kept_list_grow(long long delta_bytes);
 void gizmo_kept_list_note_refused(long long bytes);
@@ -506,6 +507,7 @@ enum {
   GIZMO_MEM_SINGLE_STARS,       /* stellar-evolution tables (galaxy_sf/) */
 #endif
   GIZMO_MEM_PINNED_HOST,        /* persistent page-locked host buffers (the staged host-to-device copy, Mode D's transfer staging) */
+  GIZMO_MEM_SHARED_HOST,        /* node-shared host mappings (e.g. hierarchical Allgatherv anonymous memfd buffer) */
   GIZMO_MEM_NFAMILY
 };
 void gizmo_mem_account_add(int family, long long delta_bytes);
@@ -702,6 +704,7 @@ extern "C" void  gizmo_gpu_free_device_unfenced(void *ptr);                     
 extern "C" void  gizmo_gpu_fence_device(void);                                                  /* unconditional device-wide Kokkos::fence() for host TUs */
 extern "C" void  gizmo_gpu_copy_to_device(void *dst_device, const void *src_host, size_t nbytes); /* blocking bulk copies between */
 extern "C" int   gizmo_gpu_copy_to_device_staged(void *dst_device, const void *src_host, size_t nbytes); /* returns 1 on success, 0 on transfer/sync failure (with controlled stop requested); stages large pageable copies through persistent page-locked slots */
+extern "C" int   gizmo_gpu_copy_from_device_staged(void *dst_host, const void *src_device, size_t nbytes); /* returns 1 on success, 0 on transfer/sync failure; stages large pageable D2H copies through persistent page-locked slots */
 extern "C" int   gizmo_gpu_copy_staging_get_slots(void **slot0_out, void **slot1_out, size_t *slot_bytes_out); /* returns 1 + two 32 MiB pinned staging slots if available (0 on host/OOM) */
 extern "C" void  gizmo_gpu_device_cache_drain(void);     /* returns the device blocks kept for reuse */
 extern "C" void  gizmo_gpu_device_cache_release(void);   /* the same at teardown, and later releases pass through */
@@ -775,6 +778,18 @@ void gpu_drift_workspace_release(void);
 void gpu_force_update_release(void);
 void domain_sumcost_release(void);
 void hydro_substep_host_cache_release(void);
+void hydro_substep_dev_pool_trim(void);
+extern "C" int hydro_substep_dev_pool_trim_if_idle(void);
+/* SSOT CPU-OpenMP vs GPU-compact-HBM active-set cutoff for transport subcycling. */
+static inline int hydro_substep_use_host_omp(int n_rows, int64_t n_pairs)
+{
+#if defined(GALSF_ISMDUSTCHEM_MODEL)
+    (void)n_rows; (void)n_pairs;
+    return 0;
+#else
+    return (n_rows > 0 && n_rows < 2048 && n_pairs < 262144) ? 1 : 0;
+#endif
+}
 void nlr_mode_a_staging_release(void);
 void hydro_force_device_ctx_pool_release(void);
 void put_symbol(double t0, double t1, char c);
@@ -981,6 +996,7 @@ void let_foreign_leaf_id_release(void);
 #endif
 int domain_topleaf_of_key(peanokey key);                /* top leaf of TopNodes holding key */
 int domain_topleaf_of_position(const double pos[3]);   /* top leaf whose key range holds pos */
+int domain_collect_owned_topleaves(int *out, int cap); /* sorted local owned top-leaf indices */
 peanokey domain_peano_key(int i);                     /* Peano key of particle i: the ONLY host route from a position to a key */
 peanokey peano_hilbert_key(peano1D x, peano1D y, peano1D z, int bits);
 peanokey peano_and_morton_key(peano1D x, peano1D y, peano1D z, int bits, peanokey *morton);
@@ -1008,7 +1024,19 @@ void ghost_exchange_cleanup(void);
  * do not infer liveness from ghost_get_num_ghosts()==0, which also holds for a live
  * zero-ghost pool. */
 int ghost_pool_is_live(void);
+static inline uint32_t gizmo_hash_slot_u32(int x)
+{
+    uint32_t u = (uint32_t) x;
+    u ^= u >> 16;
+    u *= 0x7feb352du;
+    u ^= u >> 15;
+    u *= 0x846ca68bu;
+    u ^= u >> 16;
+    return u;
+}
 const int *ghost_get_send_home_idx(int *count_out);
+int ghost_send_home_lookup_status(int max_cold_send);
+int ghost_send_home_contains(int idx);
 /* Local particles may be added, removed or reordered only while no ghost pool is live: imported ghosts
  * occupy the slots just past the local particles.  Every function that changes the local layout calls
  * this first and returns at once when it returns 1, having requested a controlled stop that names `who`.
@@ -1051,6 +1079,7 @@ struct ghost_compact_record {
     size_t bytes;                                   /* per ghost */
     void (*pack)(int index, char *dst);
     void (*unpack)(int index, const char *src);
+    int (*unpack_batch)(const int *slots, const char *buf, int n, size_t rb); /* optional batch unpack; returns 1 if handled directly */
 };
 int ghost_refresh_values_compact(const struct ghost_compact_record *rec);
 typedef int (*ghost_slot_predicate_fn)(int slot, const void *ctx);
