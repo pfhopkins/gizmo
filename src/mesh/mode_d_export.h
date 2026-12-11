@@ -165,12 +165,11 @@ struct ModeDExportPacketClient {
 };
 
 /* ---------------------------------------------------------------------------------------------------------------
- * The stable partition.  Items are sorted by an unsigned key below 2^key_bits, least significant bit first, one bit
- * per pass: each pass sends the items whose bit is clear to the front and the rest after them, both in their existing
- * order, so the result is ordered by key and, among equal keys, by the order the items arrived in.  The key range is
- * the caller's (a peer is below the task count), so the passes are known on the host and each pass's split point
- * stays on the device (`n_clear`, one int): nothing waits for the host.  A bit every key shares moves nothing.
- * `scan` holds n ints.  Returns whichever of the two buffers holds the result. */
+ * Stable LSD radix sort over an unsigned key below 2^key_bits, preserving arrival order among equal keys.
+ * Uses a 4-bit (16-bucket) tiled stable radix pass when key_bits >= 3 and its 16 * n_tiles histogram fits
+ * inside `scan[n]`, falling back to a 1-bit-per-pass radix sort otherwise (`n_clear`, one device int, is
+ * used only by the 1-bit fallback).  Nothing waits for the host.  `scan` holds n ints.  Returns whichever
+ * of the two buffers (`items` or `spare`) holds the sorted result. */
 template <class Item, class KeyFn>
 Item *mode_d_stable_radix(Item *items, Item *spare, int *scan, int n, KeyFn key, int key_bits, int *n_clear)
 {
@@ -180,7 +179,7 @@ Item *mode_d_stable_radix(Item *items, Item *spare, int *scan, int n, KeyFn key,
      * Cuts 10-bit (1024-rank) sorting from 10 full-n 1-bit passes (20 launches) to 3 passes
      * (9 launches) with 16x-64x smaller prefix scans and zero extra allocations. */
     const int tile_sz = (n >= 65536) ? 256 : 64;
-    const int n_tiles = (n + tile_sz - 1) / tile_sz;
+    const int n_tiles = 1 + (n - 1) / tile_sz;
     if(key_bits >= 3 && n >= 512 && n_tiles <= INT_MAX / 16 && 16 * n_tiles <= n) {
         const int n_hist = 16 * n_tiles;
         for(int shift = 0; shift < key_bits; shift += 4) {
@@ -190,8 +189,8 @@ Item *mode_d_stable_radix(Item *items, Item *spare, int *scan, int n, KeyFn key,
                 int cnt[16];
                 for(int d = 0; d < 16; d++) {cnt[d] = 0;}
                 const int lo = t * tile_sz;
-                int hi = lo + tile_sz;
-                if(hi > n) {hi = n;}
+                const int rem = n - lo;
+                const int hi = lo + ((rem < tile_sz) ? rem : tile_sz);
                 for(int i = lo; i < hi; i++) {
                     const unsigned int d = (key(src[i]) >> shift) & 15u;
                     cnt[d]++;
@@ -207,8 +206,8 @@ Item *mode_d_stable_radix(Item *items, Item *spare, int *scan, int n, KeyFn key,
                 int off[16];
                 for(int d = 0; d < 16; d++) {off[d] = scan[d * n_tiles + t];}
                 const int lo = t * tile_sz;
-                int hi = lo + tile_sz;
-                if(hi > n) {hi = n;}
+                const int rem = n - lo;
+                const int hi = lo + ((rem < tile_sz) ? rem : tile_sz);
                 for(int i = lo; i < hi; i++) {
                     const Item it = src[i];
                     const unsigned int d = (key(it) >> shift) & 15u;

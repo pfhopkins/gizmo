@@ -581,6 +581,7 @@ static void hydro_substep_cells_release(bool already_fenced = false, bool free_d
     }
     g_substep_host_dyn_inflight = 0;
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
+    g_substep_first_wakeup_live = 0;
     g_substep_first_wakeup_inflight = 0;
     hydro_substep_first_geom_release(false, already_fenced, drop_dev_pool, drop_wakeup_pool);
 #endif

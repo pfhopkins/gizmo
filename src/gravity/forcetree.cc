@@ -4407,7 +4407,9 @@ void force_treeallocate(int maxnodes, int tree_particle_slots, int foreign_node_
      * own. */
     if(retained.nodes_base && retained.extnodes_base
        && retained.node_slots >= total_node_slots
-       && retained.node_slots <= 4LL * total_node_slots)
+       && (retained.node_slots <= 2LL * total_node_slots
+           || (retained.node_slots <= 4LL * total_node_slots
+               && gizmo_tree_speculative_grow_fits((size_t)(retained.node_slots - total_node_slots) * sizeof(struct NODE), 0))))
     {
         Nodes_base    = retained.nodes_base;    retained.nodes_base    = NULL;
         Extnodes_base = retained.extnodes_base; retained.extnodes_base = NULL;
@@ -4536,7 +4538,9 @@ void force_treeallocate(int maxnodes, int tree_particle_slots, int foreign_node_
     {
         if(retained.foreign_tag && retained.foreign_type && retained.foreign_zeta && retained.foreign_soft
            && retained.foreign_slots >= foreign_slots
-           && (long long) retained.foreign_slots <= 4LL * (long long) foreign_slots)
+           && ((long long) retained.foreign_slots <= 2LL * (long long) foreign_slots
+               || ((long long) retained.foreign_slots <= 4LL * (long long) foreign_slots
+                   && gizmo_tree_speculative_grow_fits((size_t)(retained.foreign_slots - foreign_slots) * (2ULL * sizeof(int) + 2ULL * sizeof(MyFloat)), 0))))
         {
             ForeignLeafTag  = retained.foreign_tag;  retained.foreign_tag  = NULL;
             ForeignLeafType = retained.foreign_type; retained.foreign_type = NULL;
@@ -4736,7 +4740,7 @@ int force_tree_grow_foreign_storage(long long foreign_needed, int sync_grow_any)
 
     const long long local_slots = (long long) MaxNodes + 1LL;   /* the +1 sentinel travels with the local tree */
     const long long req_slots   = local_slots + (long long) n_foreign_req;
-    const int old_foreign = AllocatedForeignNodes;
+    int old_foreign = AllocatedForeignNodes;
     const long long keep_slots = local_slots + (long long) Numforeignnodes;
 
     auto try_enable_retained = [&](int min_foreign, int allow_fallback_to_old) -> int {
@@ -4782,9 +4786,20 @@ int force_tree_grow_foreign_storage(long long foreign_needed, int sync_grow_any)
     if(!already_fits_pref)
     {
         const int rc_fast = try_enable_retained(n_foreign_pref, 1);
-        if(rc_fast > 0) {already_fits_pref = 1;}
+        if(rc_fast > 0) {already_fits_pref = 1; old_foreign = AllocatedForeignNodes;}
         else if(rc_fast < 0) {return 1;}
     }
+
+    auto spec_grow_fits_checked = [&](long long slots_ll, long long foreign_ll) -> int {
+        const size_t host_aos = force_tree_grow_host_bytes_for(slots_ll, foreign_ll);
+        const size_t dev_soa  = gpu_gravity_tree_slab_bytes_for((int) slots_ll, (int) foreign_ll);
+        if(dev_soa == SIZE_MAX) {return 0;}
+        /* SharedSpace SoA + dirty sidecars (2 ints/slot) can be host-resident (including CPU
+         * builds where device queries are unavailable): charge both to host RAM headroom. */
+        const size_t dirty_b  = (size_t) slots_ll * (2ULL * sizeof(int));
+        if(host_aos > SIZE_MAX - dev_soa || host_aos + dev_soa > SIZE_MAX - dirty_b) {return 0;}
+        return gizmo_tree_speculative_grow_fits(host_aos + dev_soa + dirty_b, dev_soa);
+    };
 
     /* Synchronized piggyback grow: when another rank is ALREADY stalling the grow barrier for
      * a physical reallocation, ranks whose headroom has narrowed below 1.25x (hysteresis)
@@ -4802,9 +4817,7 @@ int force_tree_grow_foreign_storage(long long foreign_needed, int sync_grow_any)
         if(spec_ll > (long long) MaxForeignNodes) {spec_ll = (long long) MaxForeignNodes;}
         if(spec_ll <= (long long) AllocatedForeignNodes + 65536LL) {return 0;}
         const long long spec_slots = local_slots + spec_ll;
-        const size_t host_b = force_tree_grow_host_bytes_for(spec_slots, spec_ll);
-        const size_t dev_b  = gpu_gravity_tree_slab_bytes_for((int) spec_slots, (int) spec_ll);
-        if(dev_b == SIZE_MAX || !gizmo_tree_speculative_grow_fits(host_b, dev_b)) {return 0;}
+        if(!spec_grow_fits_checked(spec_slots, spec_ll)) {return 0;}
         speculative_only = 1;
         alloc_foreign_ll = spec_ll;
     }
@@ -4816,9 +4829,7 @@ int force_tree_grow_foreign_storage(long long foreign_needed, int sync_grow_any)
         long long target_135 = (long long) n_foreign_req + ((long long) n_foreign_req * 7LL) / 20LL;
         if((long long) n_foreign_pref > target_135) {target_135 = (long long) n_foreign_pref;}
         if(target_135 > (long long) MaxForeignNodes) {target_135 = (long long) MaxForeignNodes;}
-        const size_t host_135 = force_tree_grow_host_bytes_for(local_slots + target_135, target_135);
-        const size_t dev_135  = gpu_gravity_tree_slab_bytes_for((int)(local_slots + target_135), (int) target_135);
-        if(dev_135 != SIZE_MAX && gizmo_tree_speculative_grow_fits(host_135, dev_135)) {
+        if(spec_grow_fits_checked(local_slots + target_135, target_135)) {
             alloc_foreign_ll = target_135;
         } else {
             alloc_foreign_ll = (long long) n_foreign_req + (long long) n_foreign_req / 4;

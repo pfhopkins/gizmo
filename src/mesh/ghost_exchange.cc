@@ -1465,6 +1465,10 @@ static void gx_walk_export_discover(
             }
             s_tsink[(size_t)th].clear_all();
             cap_bytes += s_tsink[(size_t)th].touched_peers.capacity() * sizeof(int);
+            if((size_t)th < s_tleaves.size()) {
+                cap_bytes += s_tleaves[(size_t)th].capacity() * sizeof(int);
+                s_tleaves[(size_t)th].clear();
+            }
         }
         if(cap_bytes > 64ULL * 1024ULL * 1024ULL) {
             for(int th = 0; th < nthr; th++) {
@@ -1473,6 +1477,9 @@ static void gx_walk_export_discover(
                     std::vector<int>().swap(s_tsink[(size_t)th].nodes_per_peer[(size_t)t]);
                 }
                 std::vector<int>().swap(s_tsink[(size_t)th].touched_peers);
+                if((size_t)th < s_tleaves.size()) {
+                    std::vector<int>().swap(s_tleaves[(size_t)th]);
+                }
             }
         }
     };

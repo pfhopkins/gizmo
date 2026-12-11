@@ -5355,7 +5355,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
             int *exp_rows_p = g_kick_export_rows.data();
             int *r2e_p = g_kick_row_to_exp_slot.data();
             constexpr int kChunk = 4096;
-            const int n_chunks = (n_rows_all + kChunk - 1) / kChunk;
+            const int n_chunks = 1 + (n_rows_all - 1) / kChunk;
             if(n_chunks > 1 && gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows_all)) {
                 std::vector<int> chunk_cnt((size_t)n_chunks, 0);
                 int *cc_p = chunk_cnt.data();
@@ -5364,7 +5364,8 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
 #endif
                 for(int c = 0; c < n_chunks; c++) {
                     const int a0 = c * kChunk;
-                    const int a1 = (a0 + kChunk < n_rows_all) ? (a0 + kChunk) : n_rows_all;
+                    const int rem = n_rows_all - a0;
+                    const int a1 = a0 + ((rem < kChunk) ? rem : kChunk);
                     int cnt = 0;
                     for(int aa = a0; aa < a1; aa++) {cnt += (int)is_exp_p[aa];}
                     cc_p[c] = cnt;
@@ -5380,7 +5381,8 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
 #endif
                 for(int c = 0; c < n_chunks; c++) {
                     const int a0 = c * kChunk;
-                    const int a1 = (a0 + kChunk < n_rows_all) ? (a0 + kChunk) : n_rows_all;
+                    const int rem = n_rows_all - a0;
+                    const int a1 = a0 + ((rem < kChunk) ? rem : kChunk);
                     int w = cc_p[c];
                     for(int aa = a0; aa < a1; aa++) {
                         if(is_exp_p[aa]) {
