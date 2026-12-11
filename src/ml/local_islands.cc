@@ -73,6 +73,8 @@ int g_isl_tree_repair_needed = 0;
 std::vector<int> g_isl_open_dp_idx;
 std::vector<int> g_isl_close_dp_idx;
 std::vector<int> g_isl_carried_dp_idx;
+long long g_isl_carried_id_ep = -1;
+long long g_isl_carried_el_ep = -1;
 
 /* Invalidatable rank-local index cache for island members and Type-5 sinks,
  * keyed on GIZMO's centralized particle-layout stamp (ghost_exchange_topology_stamp)
@@ -1603,6 +1605,7 @@ void ml_local_islands_apply_frame_shift(const double delta[3])
 #ifdef BOX_PERIODIC
     const double boxL[3] = {boxSize_X, boxSize_Y, boxSize_Z};
 #endif
+    ensure_local_index_cache();
     for(int k = 0; k < g_isl.n_islands; k++) {
         for(int q = 0; q < 3; q++) {
             double p = g_isl.islands[k].com_pos[q] + delta[q];
@@ -1614,16 +1617,37 @@ void ml_local_islands_apply_frame_shift(const double delta[3])
 #endif
             g_isl.islands[k].com_pos[q] = p;
         }
+        const LocalIslandDesc &d = g_isl.islands[k];
+        for(int i : g_idx_cache.members[k]) {
+            if(i >= 0 && i < NumPart && P[i].ML_IslandID == d.island_id && P[i].ML_IslandGen == d.gen) {
+                for(int q = 0; q < 3; q++) {
+                    double p = P[i].ML_AnchorPos[q] + delta[q];
+#ifdef BOX_PERIODIC
+                    if(boxL[q] > 0.0) {
+                        p = fmod(p, boxL[q]);
+                        if(p < 0.0) {p += boxL[q];}
+                    }
+#endif
+                    P[i].ML_AnchorPos[q] = p;
+                }
+            }
+        }
     }
 }
 
 void ml_local_islands_rescale_timeline(void)
 {
+    ensure_local_index_cache();
     for(int k = 0; k < g_isl.n_islands; k++) {
         LocalIslandDesc &d = g_isl.islands[k];
         d.ti_open  /= 2;
         d.ti_close /= 2;
         if(d.group_timebin > 1) {d.group_timebin--;}
+        for(int i : g_idx_cache.members[k]) {
+            if(i >= 0 && i < NumPart && P[i].ML_IslandID == d.island_id && P[i].ML_IslandGen == d.gen) {
+                P[i].ML_AnchorTi /= 2;
+            }
+        }
     }
 }
 
@@ -2400,6 +2424,8 @@ void ml_local_islands_close_due_windows(void)
 
 void ml_local_islands_on_tree_step(int rebuilt_tree)
 {
+    long long id_ep = 0, el_ep = 0;
+    ghost_exchange_topology_stamp(&id_ep, &el_ep);
     if(rebuilt_tree) {
         /* Tree rebuild constructs node velocities directly from P[].Vel (bypassing force_update_tree),
          * so zero any island-written P[i].dp ledgers that were not yet consumed to prevent double-application. */
@@ -2409,7 +2435,20 @@ void ml_local_islands_on_tree_step(int rebuilt_tree)
             }
             v.clear();
         };
-        zero_list(g_isl_carried_dp_idx);
+        if(!g_isl_carried_dp_idx.empty()) {
+            if(id_ep == g_isl_carried_id_ep && el_ep == g_isl_carried_el_ep) {
+                zero_list(g_isl_carried_dp_idx);
+            } else {
+                /* Particle layout changed since previous close; clear via refreshed membership cache. */
+                g_isl_carried_dp_idx.clear();
+                ensure_local_index_cache();
+                for(int k = 0; k < g_isl.n_islands; k++) {
+                    for(int i : g_idx_cache.members[k]) {
+                        if(i >= 0 && i < NumPart) {P[i].dp = {};}
+                    }
+                }
+            }
+        }
         zero_list(g_isl_open_dp_idx);
         zero_list(g_isl_close_dp_idx);
     } else {
@@ -2417,6 +2456,8 @@ void ml_local_islands_on_tree_step(int rebuilt_tree)
          * (which includes g_isl_carried_dp_idx and g_isl_open_dp_idx), while g_isl_close_dp_idx
          * joins ActiveParticleList on this step and will be consumed on the next step. */
         g_isl_carried_dp_idx.swap(g_isl_close_dp_idx);
+        g_isl_carried_id_ep = id_ep;
+        g_isl_carried_el_ep = el_ep;
         g_isl_close_dp_idx.clear();
         g_isl_open_dp_idx.clear();
     }
