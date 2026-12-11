@@ -72,6 +72,7 @@
 #include "forcetree.h"
 #include "../core/timestep_functions.h"   /* dilation, for the motion bound */
 #include "gravtree_moment_kernel.h"
+#include "gravtree_treecol_pixels.h"
 #include "gravtree_moment_sources.h" /* shared host-only per-particle source-input physics gates (SSOT) */
 
 #ifdef RT_USE_GRAVTREE
@@ -366,6 +367,9 @@ struct mr_scratch_t {
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     Kokkos::View<MyGravFloat*,   MrScrSpace, MrUnmanaged> gasmass;
 #endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    Kokkos::View<MyGravFloat*,   MrScrSpace, MrUnmanaged> dustmass;
+#endif
 #ifdef RT_USE_GRAVTREE
     Kokkos::View<MyGravFloat*,   MrScrSpace, MrUnmanaged> stellar_lum;  /* [n * N_RT_FREQ_BINS] */
 #ifdef CHIMES_STELLAR_FLUXES
@@ -425,6 +429,9 @@ struct mr_rawpool_t {
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     MyGravFloat*       gasmass;
 #endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    MyGravFloat*       dustmass;
+#endif
 #ifdef RT_USE_GRAVTREE
     MyGravFloat*       stellar_lum;
 #ifdef CHIMES_STELLAR_FLUXES
@@ -479,6 +486,9 @@ static void mr_rawpool_free_(void)
     MRFREE(hmax);    MRFREE(vmax);    MRFREE(divVmax); MRFREE(maxsoft); MRFREE(bitflags);
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     MRFREE(gasmass);
+#endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    MRFREE(dustmass);
 #endif
 #ifdef RT_USE_GRAVTREE
     MRFREE(stellar_lum);
@@ -537,6 +547,9 @@ static int mr_rawpool_ensure_(int n, bool direct_soa)
         MRALLOC(hmax, n);    MRALLOC(vmax, n);    MRALLOC(divVmax, n); MRALLOC(maxsoft, n); MRALLOC(bitflags, n);
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
         MRALLOC(gasmass, n);
+#endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+        MRALLOC(dustmass, n);
 #endif
 #ifdef RT_USE_GRAVTREE
         MRALLOC(stellar_lum, (long)n * N_RT_FREQ_BINS);
@@ -597,6 +610,9 @@ static int mr_scratch_bind_(mr_scratch_t& scr, struct gpu_gravity_tree_soa_t *so
     MRBIND_SEL(bitflags, bitflags, n);
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     MRBIND_SEL(gasmass,  gasmass,  n);
+#endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    MRBIND_SEL(dustmass,  dustmass,  n);
 #endif
 #ifdef RT_USE_GRAVTREE
     MRBIND_SEL(stellar_lum, stellar_lum, (long)n * N_RT_FREQ_BINS);
@@ -663,6 +679,9 @@ static moment_node_ref<MyGravFloat> mr_ref_(const mr_scratch_t& scr, int k)
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     r.gasmass  = &scr.gasmass(k);
 #endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    r.dustmass  = &scr.dustmass(k);
+#endif
 #ifdef RT_USE_GRAVTREE
     r.stellar_lum = &scr.stellar_lum((long)k * N_RT_FREQ_BINS);
 #ifdef CHIMES_STELLAR_FLUXES
@@ -724,6 +743,9 @@ static moment_node_accum<MyGravFloat> mr_child_accum_(const mr_scratch_t& scr, i
     c.maxsoft = scr.maxsoft(curr);
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     c.gasmass = scr.gasmass(curr);
+#endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    c.dustmass = scr.dustmass(curr);
 #endif
 #ifdef RT_USE_GRAVTREE
     for(int b = 0; b < N_RT_FREQ_BINS; b++) {c.stellar_lum[b] = scr.stellar_lum((long)curr * N_RT_FREQ_BINS + b);}
@@ -960,6 +982,9 @@ extern "C" int gpu_moment_refresh(int active_root_node)
 #if defined(SINK_ALPHADISK_ACCRETION) && defined(RT_USE_TREECOL_FOR_NH)
         ps.sink_mass_reservoir = pa->Sink_Mass_Reservoir;
 #endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+        ps.dustmass = treecol_pixels_dust_mass(P_dev, CellP_dev, i);
+#endif
 #ifdef RT_USE_GRAVTREE
         for(int b = 0; b < N_RT_FREQ_BINS; b++) {ps.src_lum[b] = src_lum_[(long)i * N_RT_FREQ_BINS + b];}
 #ifdef CHIMES_STELLAR_FLUXES
@@ -1054,6 +1079,9 @@ extern "C" int gpu_moment_refresh(int active_root_node)
             cp(soa->bitflags,raw_.bitflags,(size_t)n);
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
             cp(soa->gasmass, raw_.gasmass, (size_t)n);
+#endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+            cp(soa->dustmass, raw_.dustmass, (size_t)n);
 #endif
 #ifdef RT_USE_GRAVTREE
             cp(soa->stellar_lum, raw_.stellar_lum, (size_t)n * N_RT_FREQ_BINS);
@@ -1204,6 +1232,9 @@ KOKKOS_INLINE_FUNCTION static void mr_writeback_node_(const struct gpu_gravity_t
     extnodes[k].divVmax  = (MyFloat) soa.divVmax[k];
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     nodes[k].gasmass     = (MyFloat) soa.gasmass[k];
+#endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    nodes[k].dustmass     = (MyFloat) soa.dustmass[k];
 #endif
 #ifdef RT_USE_GRAVTREE
     for(int b = 0; b < N_RT_FREQ_BINS; b++) {

@@ -1238,6 +1238,7 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
         case IO_HALL:
         case IO_SOFT:
         case IO_SHOCKMACHNUM:
+        case IO_TREECOL_DUST_COLUMN:
             break;
 
         case IO_HERMITE_POS:
@@ -1731,6 +1732,10 @@ int read_file(char *fname, int readTask, int lastTask)
             if(RestartFlag == 2 && blocknr == IO_HII) {continue;}
             if(RestartFlag == 2 && blocknr == IO_HeI) {continue;}
             if(RestartFlag == 2 && blocknr == IO_HeII) {continue;}
+#endif
+
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+            if(RestartFlag == 2 && blocknr == IO_TREECOL_DUST_COLUMN) {continue;} /* output only: the first gravity walk computes it */
 #endif
 
 #if defined(IO_MOLECFRAC_NOT_IN_ICFILE)

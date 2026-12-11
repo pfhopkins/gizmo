@@ -16,6 +16,7 @@
 #include "gravtree_moment_kernel.h"  /* shared node moment/payload construction physics (SSOT); plain primitives only here */
 #include "gravtree_moment_sources.h" /* shared per-particle RT/sink/CR source-input gates (SSOT) */
 #include "gravtree_ewald.h"          /* shared CPU/GPU Ewald image-correction trilinear interp (SSOT) */
+#include "gravtree_treecol_pixels.h"
 #include "pm_highres_region.h"       /* pmforce_is_particle_high_res SSOT (device-callable) */
 #include "let_data.h"   /* LET wire format + per-rank payload structs */
 #include "force_node_drift_sync.h"   /* tree_node_bring_current: the walks' lazy node drift */
@@ -1394,6 +1395,9 @@ struct DomainNODE
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
         MyFloat gasmass;
 #endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+        MyFloat dustmass;
+#endif
         MyFloat hmax;
         MyFloat hmax_per_type[6];   /* cross-rank per-type h band (mirror of Extnodes.hmax_per_type) */
         /* The owner's sidelength for this top-leaf.  Every rank builds the top tree to the same
@@ -1567,6 +1571,9 @@ static void force_exchange_pseudodata_post(int blocking, int already_preflighted
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
             dm.gasmass = Nodes[no].gasmass;
 #endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+            dm.dustmass = Nodes[no].dustmass;
+#endif
             dm.hmax = Extnodes[no].hmax;
             for(int t = 0; t < 6; t++) dm.hmax_per_type[t] = Extnodes[no].hmax_per_type[t];
             dm.len = Nodes[no].len;
@@ -1689,6 +1696,9 @@ int force_exchange_pseudodata_complete(void)
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
                 Nodes[no].gasmass = dm.gasmass;
 #endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+                Nodes[no].dustmass = dm.dustmass;
+#endif
                 Extnodes[no].hmax = dm.hmax;
                 for(int t = 0; t < 6; t++) Extnodes[no].hmax_per_type[t] = dm.hmax_per_type[t];
                 /* The receiver's own copy is the nominal cube, so the maximum is the owner's value;
@@ -1795,6 +1805,9 @@ void force_treeupdate_pseudos(int no)
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     MyFloat gasmass = 0;
 #endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    MyFloat dustmass = 0;
+#endif
 
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
     double cr_injection = 0;
@@ -1861,6 +1874,9 @@ void force_treeupdate_pseudos(int no)
             mass += (Nodes[p].u.d.mass);
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
             gasmass += Nodes[p].gasmass;
+#endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+            dustmass += Nodes[p].dustmass;
 #endif
             s += Nodes[p].u.d.mass * Nodes[p].u.d.s;
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
@@ -1988,6 +2004,9 @@ void force_treeupdate_pseudos(int no)
     Nodes[no].u.d.mass = mass;
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     Nodes[no].gasmass = gasmass;
+#endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    Nodes[no].dustmass = dustmass;
 #endif
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
     Nodes[no].cr_injection = cr_injection;
@@ -2466,6 +2485,9 @@ struct grav_walk_member_t {
 #ifdef RT_USE_TREECOL_FOR_NH
     double treecol_angular_bins[RT_USE_TREECOL_FOR_NH];
 #endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    double treecol_pixel_column[TREECOL_PIXELS_N];
+#endif
 #ifdef COUNT_MASS_IN_GRAVTREE
     MyFloat tree_mass;
 #endif
@@ -2703,6 +2725,9 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
 #ifdef RT_USE_TREECOL_FOR_NH
         {int k; for(k=0; k<RT_USE_TREECOL_FOR_NH; k++) {mem.treecol_angular_bins[k] = 0;}}
 #endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+        for(int k = 0; k < TREECOL_PIXELS_N; k++) {mem.treecol_pixel_column[k] = 0;}
+#endif
 #ifdef COUNT_MASS_IN_GRAVTREE
         mem.tree_mass = 0;
 #endif
@@ -2823,6 +2848,9 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                             * dark-matter/star particles. Nodes assign unconditionally below; only gas leaves
                             * (and the sink alpha-disk reservoir, where enabled) carry gas mass. */
 #endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+                double dustmass = 0;
+#endif
                 if(no < treeSlots) /* this is a particle, we will use it */
                 {
                     if(P[no].Ti_current != ti_Current) {endrun(90001051);}   /* accepted during traversal, which drifted it */
@@ -2869,6 +2897,9 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
 #if defined(SINK_ALPHADISK_ACCRETION) && defined(RT_USE_TREECOL_FOR_NH)
                     if(P[no].Type == 5) {gasmass = P[no].Sink_Mass_Reservoir;} // gas at the inner edge of a disk should not see a hole due to the sink
 #endif
+#endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+                    dustmass = treecol_pixels_dust_mass(P, CellP, no);
 #endif
 #ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
                     j_zeta_tidal_tensorps_prevstep=P[no].tidal_tensorps_prevstep;
@@ -3016,6 +3047,9 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
                     gasmass = nop->gasmass;
 #endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+                    dustmass = nop->dustmass;
+#endif
 #ifdef GRAVITY_SPHERICAL_SYMMETRY
                     r_source = grav_spherical_symmetry_r_from_center(nop->u.d.s[0],nop->u.d.s[1],nop->u.d.s[2],center[0],center[1],center[2]);
 #endif
@@ -3149,6 +3183,9 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
 #endif
 #ifdef RT_USE_TREECOL_FOR_NH
                     grav_treecol_accumulate(dr, r, fac_accel, gasmass, mass, angular_bin_size, mem.treecol_angular_bins);
+#endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+                    if(ptype == 0) {treecol_pixels_accumulate(mem.treecol_pixel_column, dr, r, DMAX(tgt.h, src.h_p), dustmass);}
 #endif
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
                     grav_cr_lebron_accumulate(ptype, r, soft, cr_injection, cr_active_gate, cr_t_max, tgt.pm, SubGrid_CosmicRayEnergyDensity);
@@ -3541,6 +3578,9 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
         P[target_m].GravAccel = out.core.acc;
 #ifdef RT_USE_TREECOL_FOR_NH
         int k; for(k=0; k < RT_USE_TREECOL_FOR_NH; k++) P[target_m].ColumnDensityBins[k] = mem.treecol_angular_bins[k];
+#endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+        if(P[target_m].Type == 0) {for(int kp = 0; kp < TREECOL_PIXELS_N; kp++) {CellP[target_m].TreeColDustColumn[kp] = (float) mem.treecol_pixel_column[kp];}}
 #endif
 #ifdef COUNT_MASS_IN_GRAVTREE
         P[target_m].TreeMass = mem.tree_mass;

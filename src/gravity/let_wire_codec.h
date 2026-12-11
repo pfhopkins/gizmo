@@ -99,6 +99,9 @@ KOKKOS_INLINE_FUNCTION void let_wire_fields(C &c, R &w, int kind)
 #if defined(GRAVTREE_CALCULATE_GAS_MASS_IN_NODE)
     c.field(w.node.gasmass);
 #endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    c.field(w.node.dustmass);
+#endif
 #ifdef RT_USE_GRAVTREE
     c.field(w.node.stellar_lum);
 #ifdef CHIMES_STELLAR_FLUXES

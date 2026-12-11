@@ -121,6 +121,9 @@ static void free_arrays_(bool invalidate_stamps = true)
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     queue_free(soa_.gasmass);
 #endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    queue_free(soa_.dustmass);
+#endif
 #ifdef RT_USE_GRAVTREE
     queue_free(soa_.stellar_lum);
 #ifdef CHIMES_STELLAR_FLUXES
@@ -256,6 +259,10 @@ static int alloc_arrays_(int n, int quiet = 0)
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     soa_.gasmass = (MyGravFloat *) tree_soa_alloc(n * sizeof(MyGravFloat));
     if(!soa_.gasmass) {SOA_ALLOC_FAIL("gpu_gravity_tree: gasmass alloc failed (%d)\n", n);}
+#endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    soa_.dustmass = (MyGravFloat *) tree_soa_alloc(n * sizeof(MyGravFloat));
+    if(!soa_.dustmass) {SOA_ALLOC_FAIL("gpu_gravity_tree: dustmass alloc failed (%d)\n", n);}
 #endif
 #ifdef RT_USE_GRAVTREE
     soa_.stellar_lum = (MyGravFloat *) tree_soa_alloc(n * N_RT_FREQ_BINS * sizeof(MyGravFloat));
@@ -491,6 +498,9 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
      * scatter overwrites for every slot it installs. */
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     GIZMO_SOA_COPY(gasmass, n_old);
+#endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    GIZMO_SOA_COPY(dustmass, n_old);
 #endif
 #ifdef RT_USE_GRAVTREE
     GIZMO_SOA_COPY(stellar_lum, (long) n_old * N_RT_FREQ_BINS);

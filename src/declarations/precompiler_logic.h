@@ -959,6 +959,17 @@
 
 
 
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS /* dust-weighted gas column per HEALPix direction (gravity/gravtree_treecol_pixels.h) */
+#if (GALSF_RESOLVEDISM_TREECOL_PIXELS != 12)
+#error "GALSF_RESOLVEDISM_TREECOL_PIXELS must be 12: more pixels need a device path that does not keep their sums in team scratch"
+#endif
+#if !defined(METALS)
+#error "GALSF_RESOLVEDISM_TREECOL_PIXELS weights the gas by its dust content: set METALS"
+#endif
+#define TREECOL_PIXELS_N GALSF_RESOLVEDISM_TREECOL_PIXELS
+#define TREECOL_PIXELS_NSIDE 1
+#endif
+
 #ifdef RT_USE_TREECOL_FOR_NH
 #if !defined(GRAVTREE_CALCULATE_GAS_MASS_IN_NODE)
 #define GRAVTREE_CALCULATE_GAS_MASS_IN_NODE

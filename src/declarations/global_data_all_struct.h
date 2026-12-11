@@ -238,6 +238,9 @@ struct global_data_all_processes
   double CPU_Sum[CPU_PARTS];    /*!< sums wallclock time/CPU consumption in whole run */
 
   /* tree code opening criterion */
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+  double TreeColShieldingLength; /*!< physical length [code units] beyond which gas adds nothing to the columns; 0 = no limit */
+#endif
   double ErrTolTheta;		/*!< Barnes-Hut tree opening angle */
   double ErrTolForceAcc;	/*!< parameter for relative opening criterion in tree walk */
 
