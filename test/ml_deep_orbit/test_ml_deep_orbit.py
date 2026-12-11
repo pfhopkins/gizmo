@@ -46,10 +46,14 @@ def _load_snap(path):
             ids = f[pt]["ParticleIDs"][:]
             order = np.argsort(ids)
             out[pt] = {
+                "id": ids[order],
                 "pos": f[pt]["Coordinates"][:][order].astype(np.float64),
                 "vel": f[pt]["Velocities"][:][order].astype(np.float64),
                 "m": f[pt]["Masses"][:][order].astype(np.float64),
             }
+        # Validate exact unique IC cohort ID sets (DM: 1..20000, Bulge: 20001..28000, Sat: 28001..28400)
+        assert np.array_equal(out["PartType1"]["id"], np.arange(1, 20001, dtype=np.uint64))
+        assert np.array_equal(out["PartType4"]["id"], np.arange(20001, 28401, dtype=np.uint64))
         return out
 
 
@@ -102,10 +106,19 @@ def test_ml_deep_orbit(num_mpi_ranks, num_omp_threads):
         assert_final_time(snap, TEST_NAME)
         steps_ml = _last_step_from_cpu(Path(snap).parent / "cpu.txt")
 
-        # Verify genuine deep-rung sync-point reduction (not a silent no-op!)
+        # Verify genuine deep-rung sync-point reduction AND multi-peak / S1 telemetry (not a silent no-op!)
         assert steps_ml <= steps_base / 3.0, (
             f"{flags}: sync-points {steps_ml} not reduced >=3x vs baseline {steps_base}"
         )
+        out_logs = sorted(TEST_DIR.glob(f"test_{TEST_NAME}*.out"), key=lambda p: p.stat().st_mtime)
+        log_txt = out_logs[-1].read_text() if out_logs else ""
+        m_do = re.search(r"ML_DEEP_ORBIT summary:\s+windows=(\d+)\s+avg_peaks=([\d.]+)", log_txt)
+        assert m_do is not None, f"{flags}: missing ML_DEEP_ORBIT summary in {out_logs[-1] if out_logs else 'none'}"
+        assert int(m_do.group(1)) >= 4, f"{flags}: too few windows ({m_do.group(1)})"
+        assert float(m_do.group(2)) >= 1.5, f"{flags}: failed multi-peak discovery (avg_peaks={m_do.group(2)})"
+        if "ML_SFP_SPARSE_POISSON" in flags:
+            m_s1 = re.search(r"ML_SFP_SPARSE_POISSON summary:.*saved=(\d+)", log_txt)
+            assert m_s1 is not None and int(m_s1.group(1)) > 0, f"{flags}: S1 saved 0 walks"
 
         # Verify synchronized snapshot physics
         m = _load_snap(snap)

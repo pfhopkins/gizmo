@@ -1119,12 +1119,13 @@ void ml_deep_orbit_open_windows(void)
                 best_pk = k;
             }
         }
-        /* Inside a fitted peak's domain (r <= 1.5*r_max), NEVER eject cusp-core particles into
-         * straight-line constant-a0 ballistic flight (which evaporates cores over ~30 tdyn!):
-         * always integrate in the best-matching conservative symplectic potential. */
-        if(best_pk >= 0) {
+        /* Inside a peak's inner cusp (r <= 0.25*r_max), Poisson shot noise can push best_rel above 0.35,
+         * so always keep core members in the conservative symplectic potential (never ballistic constant-a0).
+         * Outside the core (r > 0.25*r_max), require best_rel <= 0.65 so an undetected compact outer clump
+         * is not forced onto the host potential alone. */
+        if(best_pk >= 0 && (do_min_image(me.x0, g_peaks[best_pk].ctr).norm() <= 0.25 * g_peaks[best_pk].r_max || best_rel <= 0.65)) {
             me.peak_id = best_pk;
-        } else if(nearest_pk >= 0) {
+        } else if(nearest_pk >= 0 && nearest_r <= 0.25 * g_peaks[nearest_pk].r_max) {
             me.peak_id = nearest_pk;
         } else {
             me.peak_id = -1;
