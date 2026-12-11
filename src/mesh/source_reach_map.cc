@@ -76,6 +76,7 @@ std::vector<float> g_top_enclose;                        /* per top-level node: 
 std::vector<SourceReachEntry> g_recv;                   /* lists for this rank's leaves U, sorted by (U, T) */
 std::vector<float> g_covered;                            /* per particle slot: its radius at the build, rounded down; -1 = not a member then */
 std::vector<OwnLeaf> g_own;                              /* sorted by leaf */
+std::vector<int> g_leaf_to_own_slot;                     /* O(1) map leaf -> index in g_own (-1 if not owned) */
 const ModeBTopleafMap *g_map = nullptr;
 integertime g_now_ti = -1;
 double g_now_drift = 0.0;
@@ -111,6 +112,7 @@ inline double grown_radius(double h, double growth)
 
 inline int own_slot(int leaf)
 {
+    if(leaf >= 0 && leaf < (int) g_leaf_to_own_slot.size()) {return g_leaf_to_own_slot[(size_t) leaf];}
     int a = 0, b = (int) g_own.size();
     while(a < b) {const int m = (a + b) / 2; if(g_own[m].leaf < leaf) {a = m + 1;} else {b = m;}}
     return (a < (int) g_own.size() && g_own[a].leaf == leaf) ? a : -1;
@@ -269,6 +271,7 @@ void release_all(void)
     __atomic_store_n(&g_stale_count, 0, __ATOMIC_RELAXED);
     std::vector<SourceReachEntry>().swap(g_recv);
     std::vector<OwnLeaf>().swap(g_own);
+    std::vector<int>().swap(g_leaf_to_own_slot);
     std::vector<float>().swap(g_covered);
     std::vector<float>().swap(g_widen_allowed);
     std::vector<float>().swap(g_growth_allowed);
@@ -329,12 +332,19 @@ void build_now(int usable)
         g_growth_allowed.assign(NTopleaves, 0.0f);
         g_stale.assign(NTopleaves, 0);
         __atomic_store_n(&g_stale_count, 0, __ATOMIC_RELAXED);
-        g_covered.assign(All.TreeParticleSlots > 0 ? All.TreeParticleSlots : 0, -1.0f);
+        const int n_cov = (All.TreeParticleSlots > 0) ? All.TreeParticleSlots : 0;
+        g_covered.resize((size_t) n_cov);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(n_cov >= 8192)
+#endif
+        for(int i = 0; i < n_cov; i++) {g_covered[(size_t) i] = -1.0f;}
         g_own.clear();
+        g_leaf_to_own_slot.resize((size_t) NTopleaves);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(NTopleaves >= 4096)
 #endif
         for(int t = 0; t < NTopleaves; t++) {
+            g_leaf_to_own_slot[(size_t) t] = -1;
             const int no = DomainNodeIndex[t];
             /* top-leaf moment exchange syncs vmax/divVmax at build/refresh, force_update_hmax
                exchanges raised top-leaf divVmax before hydro, and vmax is not raised until
@@ -350,12 +360,18 @@ void build_now(int usable)
             g_widen_allowed[t]  = float_at_or_below(DMIN(raw_widen, max_widen));
             g_growth_allowed[t] = float_at_or_below(DMIN(raw_growth, SOURCE_REACH_MAX_GROWTH_ALLOWANCE));
         }
-        for(int t = 0; t < NTopleaves; t++) {
-            if(DomainTask[t] == ThisTask) {
+        {
+            const int n_own = domain_collect_owned_topleaves(NULL, 0);
+            std::vector<int> own_ids((size_t) n_own);
+            const int wrote = (n_own > 0) ? domain_collect_owned_topleaves(own_ids.data(), n_own) : 0;
+            g_own.reserve((size_t) wrote);
+            for(int s = 0; s < wrote; s++) {
+                const int t = own_ids[(size_t) s];
                 const int no = DomainNodeIndex[t];
                 OwnLeaf own; own.leaf = t; own.half_len = float_at_or_below(0.5 * (double) Nodes[no].len);
                 own.recv_first = own.recv_end = 0;
                 g_own.push_back(own);
+                g_leaf_to_own_slot[(size_t) t] = s;
             }
         }
         /* pruning sizes of the replicated top-level tree, from the leaves up (children sit above their father in Nodes) */
@@ -458,9 +474,8 @@ void build_now(int usable)
         bool bucketed = false;
         if(n_recv >= 4096 && n_own > 0 && NTopleaves > 0) {
             try {
-                /* O(N) bucket scatter by own-leaf slot + parallel per-leaf sort by t_leaf. */
-                std::vector<int> leaf_slot((size_t) NTopleaves, -1);
-                for(int s = 0; s < n_own; s++) {leaf_slot[g_own[s].leaf] = s;}
+                /* O(N) bucket scatter by own-leaf slot (reusing g_leaf_to_own_slot) + parallel per-leaf sort by t_leaf. */
+                const std::vector<int> &leaf_slot = g_leaf_to_own_slot;
                 std::vector<long long> bcnt((size_t) n_own, 0);
                 long long acc = 0;
                 std::vector<SourceReachEntry> sorted_recv;

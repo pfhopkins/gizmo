@@ -40,10 +40,14 @@ extern void hydro_substep_dev_cache_prepack_row(int, int, const struct particle_
 extern void hydro_substep_dev_cache_mark_cpu_kicked(int, int);
 extern void hydro_substep_dev_cache_release(void);
 extern int  hydro_substep_dev_cache_is_cells_active(void);
+extern void hydro_substep_dev_cache_set_direct_ghost_recv(int);
+extern int  hydro_substep_dev_cache_unpack_ghosts_direct(const int *, const char *, int, size_t);
+extern int  hydro_substep_dev_cache_flush_ghosts_to_host(struct gas_cell_data *, int, int);
 extern int  transport_substep_kick_hbm_is_active(void);
 extern int  transport_substep_kick_hbm_prepare(struct particle_data *, struct gas_cell_data *, const int *, int);
 extern int  transport_substep_kick_hbm_run(struct particle_data *, struct gas_cell_data *, int, double, struct transport_level_rows, int, int);
 extern int  transport_substep_kick_hbm_flush_and_release(struct particle_data *, struct gas_cell_data *);
+extern int  transport_substep_kick_hbm_try_pack_ghost(int, char *, size_t);
 
 #ifdef TRANSPORT_SUBCYCLE
 
@@ -146,28 +150,47 @@ static int transport_subcycle_reuse_kept_topology(void)
           && (NumPart == g_kept_topology.num_local) && (N_gas == g_kept_topology.num_gas_local) && !ghost_pool_is_live();
     int local_pruned = 0;
     if(ok) {   /* surviving active gas rows must be an exact subsequence of gizmo_sym_active_indices, with only Mass<=0 rows dropped */
-        int k = 0;
-        for(int ii : ActiveParticleList) {
-            if(P[ii].Type != 0 || P[ii].Mass <= 0) {continue;}
-            while(k < gizmo_sym_num_active && gizmo_sym_active_indices[k] != ii) {
+        const long n_act_list = (long)ActiveParticleList.size();
+        const int *act_data = ActiveParticleList.data();
+        int fast_matched = 0;
+        if(n_act_list == (long)gizmo_sym_num_active && gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_act_list)) {
+            /* Fast parallel check when every active particle is still present 1-to-1 in gizmo_sym_active_indices. */
+            int all_match = 1;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(&:all_match)
+#endif
+            for(long k = 0; k < n_act_list; k++) {
+                const int ii = act_data[k];
+                if(ii != gizmo_sym_active_indices[k] || P[ii].Type != 0 || P[ii].Mass <= 0) {all_match = 0;}
+            }
+            fast_matched = all_match;
+        }
+        if(!fast_matched) {
+            int k = 0;
+            for(long idx = 0; idx < n_act_list; idx++) {
+                const int ii = act_data[idx];
+                if(P[ii].Type != 0 || P[ii].Mass <= 0) {continue;}
+                while(k < gizmo_sym_num_active && gizmo_sym_active_indices[k] != ii) {
+                    const int skipped = gizmo_sym_active_indices[k];
+                    if(skipped < 0 || skipped >= NumPart || P[skipped].Type != 0 || P[skipped].Mass > 0) {ok = 0; break;}
+                    local_pruned = 1;
+                    k++;
+                }
+                if(!ok || k >= gizmo_sym_num_active) {ok = 0; break;}
+                k++;
+            }
+            while(ok && k < gizmo_sym_num_active) {
                 const int skipped = gizmo_sym_active_indices[k];
                 if(skipped < 0 || skipped >= NumPart || P[skipped].Type != 0 || P[skipped].Mass > 0) {ok = 0; break;}
                 local_pruned = 1;
                 k++;
             }
-            if(!ok || k >= gizmo_sym_num_active) {ok = 0; break;}
-            k++;
-        }
-        while(ok && k < gizmo_sym_num_active) {
-            const int skipped = gizmo_sym_active_indices[k];
-            if(skipped < 0 || skipped >= NumPart || P[skipped].Type != 0 || P[skipped].Mass > 0) {ok = 0; break;}
-            local_pruned = 1;
-            k++;
         }
     }
     int restored = 0;
     if(ok && g_kept_topology.parked) {restored = ghost_pool_restore(); ok = restored;}
-    int flags_in[2] = {ok ? 0 : 1, (eligibility != g_kept_topology.eligibility_epoch || local_pruned) ? 1 : 0};
+    const int local_elig_changed = (eligibility != g_kept_topology.eligibility_epoch || local_pruned) ? 1 : 0;
+    int flags_in[2] = {ok ? 0 : 1, local_elig_changed};
     int flags_out[2] = {0, 0};
     MPI_Allreduce(flags_in, flags_out, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     int all_ok = (flags_out[0] == 0);
@@ -179,45 +202,59 @@ static int transport_subcycle_reuse_kept_topology(void)
         return 0;
     }
     if(any_elig_changed) {
-        const int old_n_act = gizmo_sym_num_active;
-        const int64_t old_pairs = gizmo_sym_neighbor_list.total_pairs;
-        int new_n_act = 0;
-        int64_t new_pairs = 0;
-        int64_t *offsets = gizmo_sym_neighbor_list.offsets;
-        int *neighbors = gizmo_sym_neighbor_list.neighbors;
-        if(old_n_act > 0 && offsets && neighbors) {
-            for(int aa = 0; aa < old_n_act; aa++) {
-                const int i = gizmo_sym_active_indices[aa];
-                const int64_t q0 = offsets[aa], q1 = offsets[aa + 1];
-                if(i < 0 || i >= NumPart || P[i].Type != 0 || P[i].Mass <= 0) {continue;}
-                gizmo_sym_active_indices[new_n_act] = i;
-                offsets[new_n_act] = new_pairs;
-                for(int64_t q = q0; q < q1; q++) {
-                    const int j = neighbors[q];
-                    if(j >= 0 && j < NumPart && P[j].Type == 0 && P[j].Mass > 0) {
-                        neighbors[new_pairs++] = j;
-                    }
-                }
-                new_n_act++;
+        /* Only ranks that lost a local gas cell or hold a ghost slot whose refreshed owner became
+         * non-gas / Mass<=0 can have dead entries in gizmo_sym_*; unaffected ranks skip the full
+         * pair compaction scan in O(N_ghost) instead of O(total_pairs). */
+        int need_local_prune = local_elig_changed;
+        if(!need_local_prune && ghost_pool_is_live()) {
+            const int g0 = ghost_get_num_local();
+            const int g1 = g0 + ghost_get_num_ghosts();
+            for(int j = g0; j < g1; j++) {
+                if(P[j].Type != 0 || P[j].Mass <= 0) {need_local_prune = 1; break;}
             }
-            offsets[new_n_act] = new_pairs;
         }
-        /* Keep memory_ledger kept-list accounting exact against free_neighbor_list / gizmo_sym_neighbor_list_free */
-        if(gizmo_sym_neighbor_list.on_heap) {
-            const long long old_csr_bytes = (long long)((size_t)(old_n_act + 1) * sizeof(int64_t)
-                                            + (size_t)(old_pairs > 0 ? old_pairs : 1) * sizeof(int));
-            const long long new_csr_bytes = (long long)((size_t)(new_n_act + 1) * sizeof(int64_t)
-                                            + (size_t)(new_pairs > 0 ? new_pairs : 1) * sizeof(int));
-            if(new_csr_bytes != old_csr_bytes) {gizmo_kept_list_grow(new_csr_bytes - old_csr_bytes);}
+        int new_n_act = gizmo_sym_num_active;
+        if(need_local_prune) {
+            const int old_n_act = gizmo_sym_num_active;
+            const int64_t old_pairs = gizmo_sym_neighbor_list.total_pairs;
+            new_n_act = 0;
+            int64_t new_pairs = 0;
+            int64_t *offsets = gizmo_sym_neighbor_list.offsets;
+            int *neighbors = gizmo_sym_neighbor_list.neighbors;
+            if(old_n_act > 0 && offsets && neighbors) {
+                for(int aa = 0; aa < old_n_act; aa++) {
+                    const int i = gizmo_sym_active_indices[aa];
+                    const int64_t q0 = offsets[aa], q1 = offsets[aa + 1];
+                    if(i < 0 || i >= NumPart || P[i].Type != 0 || P[i].Mass <= 0) {continue;}
+                    gizmo_sym_active_indices[new_n_act] = i;
+                    offsets[new_n_act] = new_pairs;
+                    for(int64_t q = q0; q < q1; q++) {
+                        const int j = neighbors[q];
+                        if(j >= 0 && j < NumPart && P[j].Type == 0 && P[j].Mass > 0) {
+                            neighbors[new_pairs++] = j;
+                        }
+                    }
+                    new_n_act++;
+                }
+                offsets[new_n_act] = new_pairs;
+            }
+            /* Keep memory_ledger kept-list accounting exact against free_neighbor_list / gizmo_sym_neighbor_list_free */
+            if(gizmo_sym_neighbor_list.on_heap) {
+                const long long old_csr_bytes = (long long)((size_t)(old_n_act + 1) * sizeof(int64_t)
+                                                + (size_t)(old_pairs > 0 ? old_pairs : 1) * sizeof(int));
+                const long long new_csr_bytes = (long long)((size_t)(new_n_act + 1) * sizeof(int64_t)
+                                                + (size_t)(new_pairs > 0 ? new_pairs : 1) * sizeof(int));
+                if(new_csr_bytes != old_csr_bytes) {gizmo_kept_list_grow(new_csr_bytes - old_csr_bytes);}
+            }
+            if(gizmo_sym_active_indices_on_heap) {
+                const long long old_act_bytes = (long long)((size_t)(old_n_act > 0 ? old_n_act : 1) * sizeof(int));
+                const long long new_act_bytes = (long long)((size_t)(new_n_act > 0 ? new_n_act : 1) * sizeof(int));
+                if(new_act_bytes != old_act_bytes) {gizmo_kept_list_grow(new_act_bytes - old_act_bytes);}
+            }
+            gizmo_sym_num_active = new_n_act;
+            gizmo_sym_neighbor_list.num_active = new_n_act;
+            gizmo_sym_neighbor_list.total_pairs = new_pairs;
         }
-        if(gizmo_sym_active_indices_on_heap) {
-            const long long old_act_bytes = (long long)((size_t)(old_n_act > 0 ? old_n_act : 1) * sizeof(int));
-            const long long new_act_bytes = (long long)((size_t)(new_n_act > 0 ? new_n_act : 1) * sizeof(int));
-            if(new_act_bytes != old_act_bytes) {gizmo_kept_list_grow(new_act_bytes - old_act_bytes);}
-        }
-        gizmo_sym_num_active = new_n_act;
-        gizmo_sym_neighbor_list.num_active = new_n_act;
-        gizmo_sym_neighbor_list.total_pairs = new_pairs;
         int has_act = (new_n_act > 0) ? 1 : 0;
         MPI_Allreduce(&has_act, &gizmo_sym_any_active_global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     }
@@ -307,6 +344,8 @@ void transport_flux_initial_operations(int n_rows)
 }
 
 
+static int g_transport_substep_flush_failed = 0;
+
 #if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
 /* The gas-cell fields a sub-step's kick changes that a neighbour's pair evaluation reads:
    all the later sub-steps' ghost refresh has to carry. Everything else a pair reads is
@@ -374,14 +413,52 @@ static size_t transport_substep_ghost_record_bytes(void)
 }
 static void transport_substep_ghost_pack(int index, char *dst)
 {
-    if(P[index].Type != 0 || index >= N_gas) {memset(dst, 0, transport_substep_ghost_record_bytes()); return;}
+    const size_t rb = transport_substep_ghost_record_bytes();
+    if(P[index].Type != 0 || index >= N_gas) {memset(dst, 0, rb); return;}
+    if(transport_substep_kick_hbm_try_pack_ghost(index, dst, rb)) {return;}
+#ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
+    transport_substep_direct_ghost_pack_wire(dst, CellP[index].Rad_E_gamma_Pred,
+                                             CellP[index].Rad_Kappa[RT_FREQ_BIN_INFRARED],
+                                             CellP[index].Radiation_Temperature,
+                                             CellP[index].Rad_Flux_Pred);
+#else
     transport_substep_ghost_fields(CellP[index], [&](auto &field) {memcpy(dst, &field, sizeof(field)); dst += sizeof(field);});
+#endif
 }
 static void transport_substep_ghost_unpack(int index, const char *src)
 {
-    if(P[index].Type != 0) {return;}
+    if(g_transport_substep_flush_failed || P[index].Type != 0) {return;}
+#ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
+    transport_substep_direct_ghost_unpack_wire(src, CellP[index].Rad_E_gamma_Pred,
+                                               &CellP[index].Rad_Kappa[RT_FREQ_BIN_INFRARED],
+                                               &CellP[index].Radiation_Temperature,
+                                               CellP[index].Rad_Flux_Pred);
+#else
     transport_substep_ghost_fields(CellP[index], [&](auto &field) {memcpy(&field, src, sizeof(field)); src += sizeof(field);});
+#endif
 }
+#ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
+static int transport_substep_ghost_unpack_batch(const int *slots, const char *buf, int n, size_t rb)
+{
+    if(g_transport_substep_flush_failed) {return 1;}
+    if(n < 0) {
+        if(!hydro_substep_dev_cache_flush_ghosts_to_host(CellP, ghost_get_num_local(), ghost_get_num_ghosts())) {
+            /* Flush failed (controlled stop requested, cell cache released): latch failure and skip host unpack on this rank. */
+            g_transport_substep_flush_failed = 1;
+            return 1;
+        }
+        return 0;
+    }
+    if(hydro_substep_dev_cache_unpack_ghosts_direct(slots, buf, n, rb)) {return 1;}
+    /* Direct unpack declined: flush any device-resident ghost state back to CellP before host unpack runs. */
+    if(!hydro_substep_dev_cache_flush_ghosts_to_host(CellP, ghost_get_num_local(), ghost_get_num_ghosts())) {
+        /* Flush failed (controlled stop requested, cell cache released): latch failure and skip host unpack on this rank. */
+        g_transport_substep_flush_failed = 1;
+        return 1;
+    }
+    return 0;
+}
+#endif
 #endif
 
 #ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
@@ -453,7 +530,6 @@ static int g_substep_geom_active = 0;
 static struct transport_grad_pair_weight *g_substep_grad_weights = NULL;
 static int64_t g_substep_grad_weight_pairs = 0;
 static int g_substep_run_on_host = 0;
-static int g_transport_substep_flush_failed = 0;
 
 static void transport_substep_cache_release(void)
 {
@@ -512,23 +588,21 @@ static void transport_substep_vsig_acquire(void)
 
 /* Collective (every rank runs the same sub-steps). Acquires prefix-only pair
  * caches when eligible:
- *  1) g_substep_geom (64 B/pair) under HYDRO_PAIR_SUBSTEP_CACHED_GEOM, falling
- *     back collectively to g_substep_vsig under GALSF if any rank lacks room;
+ *  1) g_substep_geom (48 B/pair RT-only, 64 B/pair under COSMIC_RAY_FLUID) under
+ *     HYDRO_PAIR_SUBSTEP_CACHED_GEOM, falling back collectively to g_substep_vsig
+ *     under GALSF if any rank lacks room;
  *  2) g_substep_grad_weights (24 B/pair) under TRANSPORT_GRADIENTS_DIRECT_FASTPATH
  *     (optional acceleration; direct kernel computes weights on the fly if NULL). */
 static void transport_substep_cache_acquire(void)
 {
     transport_substep_cache_release();
-#if !defined(GALSF_ISMDUSTCHEM_MODEL)
-    /* Per-step rank-local host dispatch for tiny active sets: avoids ~30 tiny XNACK GPU
-     * launches + fences + SharedSpace allocs per step when CPU OpenMP evaluates in L2/L3 cache. */
+    /* Per-step rank-local host dispatch for small active sets: shares the SSOT predicate
+     * (hydro_substep_use_host_omp in proto.h, including dust-chemistry exclusion) with GPU
+     * compact HBM admission. Ranks above this cutoff with < 25% active cells use sparse
+     * compact HBM when the retained device pools are already resident, and fall back to
+     * standard GPU evaluation after a pool trim until a denser step repopulates the pools. */
     g_substep_run_on_host = (hydro_substep_default_space_is_host() == 0
-                             && gizmo_sym_num_active > 0
-                             && gizmo_sym_num_active < 256
-                             && gizmo_sym_neighbor_list.total_pairs < 16384) ? 1 : 0;
-#else
-    g_substep_run_on_host = 0;
-#endif
+                             && hydro_substep_use_host_omp(gizmo_sym_num_active, gizmo_sym_neighbor_list.total_pairs)) ? 1 : 0;
     long long total_later_rows = 0;
     const int n_rows_later = transport_substep_later_row_limit(&total_later_rows);
     const int64_t n_pairs_later = (n_rows_later > 0) ? gizmo_sym_neighbor_list.offsets[n_rows_later] : 0;
@@ -980,12 +1054,28 @@ static void transport_level_assign(void)
     }
     free(next_stride);
     /* Pre-allocate row-sort scratch non-throwingly BEFORE the k_min collective ONLY on ranks whose
-       local rows actually span >1 stride class, so single-class ranks allocate nothing and any OOM
-       on a multi-class rank agrees collectively to fall back cleanly to stride=1, round_step=1. */
+       local rows actually span >1 stride class, reusing persistent bounded (<=256 MiB) host buffers
+       so multi-class full steps avoid per-step mmap/munmap TLB shootdowns and zero-page faults. */
+    static struct TransportLevelSortScratch {
+        int *row = NULL;
+        int *act = NULL;
+        int64_t *off = NULL;
+        int *ngb = NULL;
+        size_t row_cap = 0;
+        size_t ngb_cap = 0;
+        void release(void) {
+            free(ngb); free(off); free(act); free(row);
+            ngb = NULL; off = NULL; act = NULL; row = NULL;
+            row_cap = 0; ngb_cap = 0;
+        }
+        ~TransportLevelSortScratch() { release(); }
+    } s_sort_scratch;
+    constexpr size_t kSortRetainMaxBytes = 256ULL * 1024ULL * 1024ULL;
     const int n_rows_now = gizmo_sym_num_active;
     const int64_t pairs_now = (n_rows_now > 0) ? gizmo_sym_neighbor_list.offsets[n_rows_now] : 0;
     int *sort_old_ngb = NULL, *sort_old_row = NULL, *sort_old_act = NULL;
     int64_t *sort_old_off = NULL;
+    int sort_ephemeral_row = 0, sort_ephemeral_ngb = 0;
     int sort_alloc_ok = 1;
     int k_min_local = sentinel;
     unsigned int class_mask = 0u;
@@ -1000,12 +1090,61 @@ static void transport_level_assign(void)
         }
         const int local_multi_class = ((class_mask & (class_mask - 1u)) != 0u) ? 1 : 0;
         if(local_multi_class && n_classes > 1 && n_rows_now > 0) {
-            sort_old_row = (int *)malloc((size_t)n_rows_now * sizeof(int));
-            sort_old_act = (int *)malloc((size_t)n_rows_now * sizeof(int));
-            sort_old_off = (int64_t *)malloc((size_t)(n_rows_now + 1) * sizeof(int64_t));
-            if(pairs_now > 0) {sort_old_ngb = (int *)malloc((size_t)pairs_now * sizeof(int));}
-            if(!sort_old_row || !sort_old_act || !sort_old_off || (pairs_now > 0 && !sort_old_ngb)) {
-                sort_alloc_ok = 0;
+            const size_t need_rows = (size_t)n_rows_now;
+            const size_t need_ngb  = (pairs_now > 0) ? (size_t)pairs_now : 0;
+            const size_t row_bytes = need_rows * (2 * sizeof(int) + sizeof(int64_t)) + sizeof(int64_t);
+            const size_t ngb_bytes = need_ngb * sizeof(int);
+            const size_t retained_ngb_bytes = s_sort_scratch.ngb_cap * sizeof(int);
+            if(need_rows <= s_sort_scratch.row_cap) {
+                sort_old_row = s_sort_scratch.row;
+                sort_old_act = s_sort_scratch.act;
+                sort_old_off = s_sort_scratch.off;
+            } else if(row_bytes + retained_ngb_bytes <= kSortRetainMaxBytes) {
+                free(s_sort_scratch.off); free(s_sort_scratch.act); free(s_sort_scratch.row);
+                s_sort_scratch.row = (int *)malloc(need_rows * sizeof(int));
+                s_sort_scratch.act = (int *)malloc(need_rows * sizeof(int));
+                s_sort_scratch.off = (int64_t *)malloc((need_rows + 1) * sizeof(int64_t));
+                if(s_sort_scratch.row && s_sort_scratch.act && s_sort_scratch.off) {
+                    s_sort_scratch.row_cap = need_rows;
+                    sort_old_row = s_sort_scratch.row;
+                    sort_old_act = s_sort_scratch.act;
+                    sort_old_off = s_sort_scratch.off;
+                } else {
+                    free(s_sort_scratch.off); free(s_sort_scratch.act); free(s_sort_scratch.row);
+                    s_sort_scratch.row = NULL; s_sort_scratch.act = NULL; s_sort_scratch.off = NULL;
+                    s_sort_scratch.row_cap = 0;
+                    sort_alloc_ok = 0;
+                }
+            } else {
+                sort_old_row = (int *)malloc(need_rows * sizeof(int));
+                sort_old_act = (int *)malloc(need_rows * sizeof(int));
+                sort_old_off = (int64_t *)malloc((need_rows + 1) * sizeof(int64_t));
+                sort_ephemeral_row = 1;
+                if(!sort_old_row || !sort_old_act || !sort_old_off) {sort_alloc_ok = 0;}
+            }
+            const size_t retained_row_bytes = (s_sort_scratch.row_cap > 0)
+                ? (s_sort_scratch.row_cap * (2 * sizeof(int) + sizeof(int64_t)) + sizeof(int64_t)) : 0;
+            if(sort_alloc_ok && need_ngb > 0) {
+                if(need_ngb <= s_sort_scratch.ngb_cap) {
+                    sort_old_ngb = s_sort_scratch.ngb;
+                } else if(retained_row_bytes + ngb_bytes <= kSortRetainMaxBytes) {
+                    free(s_sort_scratch.ngb);
+                    s_sort_scratch.ngb = (int *)malloc(ngb_bytes);
+                    if(s_sort_scratch.ngb) {
+                        s_sort_scratch.ngb_cap = need_ngb;
+                        sort_old_ngb = s_sort_scratch.ngb;
+                    } else {
+                        s_sort_scratch.ngb_cap = 0;
+                        sort_alloc_ok = 0;
+                    }
+                } else {
+                    sort_old_ngb = (int *)malloc(ngb_bytes);
+                    sort_ephemeral_ngb = 1;
+                    if(!sort_old_ngb) {sort_alloc_ok = 0;}
+                }
+            }
+            if(!sort_alloc_ok) {
+                s_sort_scratch.release();
             }
         }
     }
@@ -1044,7 +1183,8 @@ static void transport_level_assign(void)
         }
 #endif
     }
-    free(sort_old_ngb); free(sort_old_off); free(sort_old_act); free(sort_old_row);
+    if(sort_ephemeral_ngb) {free(sort_old_ngb);}
+    if(sort_ephemeral_row) {free(sort_old_off); free(sort_old_act); free(sort_old_row);}
 }
 #endif /* TRANSPORT_SUBCYCLE_CELL_LEVELS */
 #ifndef TRANSPORT_SUBCYCLE_CELL_LEVELS
@@ -1111,7 +1251,11 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     int refreshed = GHOST_REFRESH_OK;
     if(transport_sub > 0 && NTask > 1) {
 #if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
-        static struct ghost_compact_record transport_record = {transport_substep_ghost_record_bytes(), transport_substep_ghost_pack, transport_substep_ghost_unpack};
+#ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
+        static struct ghost_compact_record transport_record = {transport_substep_ghost_record_bytes(), transport_substep_ghost_pack, transport_substep_ghost_unpack, transport_substep_ghost_unpack_batch};
+#else
+        static struct ghost_compact_record transport_record = {transport_substep_ghost_record_bytes(), transport_substep_ghost_pack, transport_substep_ghost_unpack, NULL};
+#endif
         if(transport_record.bytes > 0) {
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
             if(g_level_ghost_strides_valid && ghost_provenance_epoch() == g_level_ghost_epoch) {
@@ -1121,13 +1265,16 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
                 if(ghost_refresh_stride_plan_run(&transport_record, c_max)) {
                     refreshed = GHOST_REFRESH_OK;
                 } else {
+                    if(!hydro_substep_dev_cache_flush_ghosts_to_host(CellP, ghost_get_num_local(), ghost_get_num_ghosts())) {g_transport_substep_flush_failed = 1;}
                     const struct transport_level_ghost_filter_ctx fctx = {s_prev, -1};
                     refreshed = ghost_refresh_values_compact_filtered(&transport_record, transport_level_ghost_filter, &fctx);
                 }
             } else {
+                if(!hydro_substep_dev_cache_flush_ghosts_to_host(CellP, ghost_get_num_local(), ghost_get_num_ghosts())) {g_transport_substep_flush_failed = 1;}
                 refreshed = ghost_refresh_values_compact(&transport_record);
             }
 #else
+            if(!hydro_substep_dev_cache_flush_ghosts_to_host(CellP, ghost_get_num_local(), ghost_get_num_ghosts())) {g_transport_substep_flush_failed = 1;}
             refreshed = ghost_refresh_values_compact(&transport_record);
 #endif
         }   /* nothing to carry: nothing to refresh */
@@ -1135,6 +1282,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
         refreshed = ghost_refresh_values();
 #endif
     }
+    if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
     if(refreshed != GHOST_REFRESH_OK) {
         cpu_charge(CPU_TRANSPORT_GHOST, measure_time());
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
@@ -1203,6 +1351,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
 #endif
     if(transport_sub > 0 && later_ok) {substep_mode = HYDRO_PAIR_SUBSTEP_LATER;}
     else if(transport_sub > 0) {
+        if(!hydro_substep_dev_cache_flush_ghosts_to_host(CellP, ghost_get_num_local(), ghost_get_num_ghosts())) {g_transport_substep_flush_failed = 1;}
         if(!transport_substep_kick_hbm_flush_and_release(P, CellP)) {g_transport_substep_flush_failed = 1;}
         hydro_substep_dev_cache_release();
     }
@@ -1223,6 +1372,8 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
              * sets defer_out_dl=1 so Dt_Rad_* stays in HBM across all sub-steps. */
             if(All.Transport_Subcycle_N >= 2 && g_substep_geom_active) {
                 transport_substep_kick_hbm_prepare(P, CellP, gizmo_sym_active_indices, n_rows_now);
+                hydro_substep_dev_cache_set_direct_ghost_recv((!g_substep_run_on_host && hydro_substep_dev_cache_is_cells_active()
+                                                               && transport_substep_kick_hbm_is_active()) ? 1 : 0);
             }
         }
         if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}

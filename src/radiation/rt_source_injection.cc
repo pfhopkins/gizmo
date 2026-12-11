@@ -71,6 +71,11 @@ void rt_source_injection_initial_operations_preloop(void)
 #endif
 
     for(int j : ActiveParticleList) {
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(CBE_INTEGRATOR_ON_GAS_MESH) && !defined(RT_INJECT_PHOTONS_DISCRETELY)
+        if(CBE_INTEGRATOR_RAD_DOES_TYPE(P[j].Type)) {
+            for(int k=0;k<N_RT_FREQ_BINS;k++) P[j].CBE_Rad_Je[k]=0;
+        }
+#endif
         if(P[j].Type==0) {
             double lum[N_RT_FREQ_BINS]; int k;
             for(k=0;k<N_RT_FREQ_BINS;k++) {CellP[j].Rad_Je[k]=0;} // need to zero -before- calling injection: continuous injection adds to it //

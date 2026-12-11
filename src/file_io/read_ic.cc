@@ -1701,9 +1701,9 @@ int read_file(char *fname, int readTask, int lastTask)
 #endif
 #if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
                    && blocknr != IO_GRAINSIZE
-#ifdef GRAIN_EVOLUTION
-                   && blocknr != IO_GRAIN_COMPOSITION
 #endif
+#if defined(CBE_INTEGRATOR_DUST) && defined(GRAIN_EVOLUTION)
+                   && blocknr != IO_GRAIN_COMPOSITION
 #endif
 #ifdef HYDRO_MULTIFLUID
                    && blocknr != IO_FLUIDTYPE

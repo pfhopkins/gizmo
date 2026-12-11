@@ -107,10 +107,9 @@ void gizmo_kept_list_note_refused(long long bytes) {g_kept_list_refused = bytes;
    always bounds it, and a strict-commit node (vm.overcommit_memory = 2) refuses on the commit
    figure alone. Elsewhere CommitLimit is advisory and Committed_AS routinely exceeds it. A node
    whose memory cannot be read answers no. */
-int gizmo_node_headroom_admits(long long bytes_this_rank)
+/* Rank-local physical + strict-overcommit headroom check against an already-summed node_bytes. */
+int gizmo_node_physical_headroom_ok(long long node_bytes)
 {
-    long long node_bytes = 0;
-    MPI_Allreduce(&bytes_this_rank, &node_bytes, 1, MPI_LONG_LONG, MPI_SUM, GizmoNodeComm);
     long long avail_kb = 0, commit_headroom_kb = 0;
     int ok = report_node_memory_headroom(&avail_kb, &commit_headroom_kb);
     if(ok) {
@@ -122,6 +121,14 @@ int gizmo_node_headroom_admits(long long bytes_this_rank)
         if(strict_commit == 2 && commit_headroom_kb < headroom_kb) {headroom_kb = commit_headroom_kb;}
         ok = ok && (headroom_kb > 0) && (4 * node_bytes <= 1024LL * headroom_kb);
     }
+    return ok;
+}
+
+int gizmo_node_headroom_admits(long long bytes_this_rank)
+{
+    long long node_bytes = 0;
+    MPI_Allreduce(&bytes_this_rank, &node_bytes, 1, MPI_LONG_LONG, MPI_SUM, GizmoNodeComm);
+    int ok = gizmo_node_physical_headroom_ok(node_bytes);
     int all_ok = 0;
     MPI_Allreduce(&ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
     return all_ok;
@@ -135,7 +142,16 @@ int gizmo_device_has_room(size_t bytes, double fraction)
     size_t free_bytes = 0, total_bytes = 0;
     if(!gizmo_gpu_device_memory(&free_bytes, &total_bytes)) {return 1;}
     free_bytes += gizmo_gpu_device_cache_bytes();   /* kept for reuse, returned on demand */
-    return (double) bytes <= fraction * (double) free_bytes;
+    if((double) bytes <= fraction * (double) free_bytes) {return 1;}
+    /* Reclaim any idle retained transport-substep HBM pool before declining so preflight
+     * callers (Mode D, cooling, neighbor list, treebuild) never fall back due to idle pools. */
+    if(hydro_substep_dev_pool_trim_if_idle()) {
+        free_bytes = 0; total_bytes = 0;
+        if(!gizmo_gpu_device_memory(&free_bytes, &total_bytes)) {return 1;}
+        free_bytes += gizmo_gpu_device_cache_bytes();
+        return (double) bytes <= fraction * (double) free_bytes;
+    }
+    return 0;
 }
 
 /* Per-process virtual and resident size from /proc/self/status (Linux; 0 elsewhere).
@@ -250,7 +266,7 @@ static void report_memory_ledger_impl(const char *when, int always)
     double node_resident_mb = 0.0;
     if(GizmoNodeRankOfTask == 0)
     {
-        static double last_base = -1.0, last_mid = -1.0, last_let = -1.0;
+        static double last_base = -1.0, last_mid = -1.0, last_let = -1.0, last_shm = -1.0;
         double base_m = node_base_highwater_mb;
         double mid_m  = (gizmo_kokkos_mem_available()
                          ? node_kok_hw / (1024.0 * 1024.0)
@@ -259,9 +275,11 @@ static void report_memory_ledger_impl(const char *when, int always)
                                     + node_family_bytes[GIZMO_MEM_STL_TIMEBIN]
                                     + node_family_bytes[GIZMO_MEM_PINNED_HOST]) / (1024.0 * 1024.0));
         double let_m  = node_let[0] / (1024.0 * 1024.0);
+        double shm_m  = (double)node_family_bytes[GIZMO_MEM_SHARED_HOST] / (1024.0 * 1024.0);
         grew_local = (last_base < 0.0) || (base_m > 1.1 * last_base)
-                     || (mid_m > 1.1 * last_mid) || (let_m > 1.1 * last_let);
-        last_base = base_m; last_mid = mid_m; last_let = let_m;
+                     || (mid_m > 1.1 * last_mid) || (let_m > 1.1 * last_let)
+                     || (shm_m > 1.1 * last_shm);
+        last_base = base_m; last_mid = mid_m; last_let = let_m; last_shm = shm_m;
         node_resident_mb = node_vm[1] / 1024.0;
     }
 
@@ -308,7 +326,7 @@ static void report_memory_ledger_impl(const char *when, int always)
         int n = 0;
         n += snprintf(buf + n, (n < (int) sizeof(buf)) ? sizeof(buf) - n : 0,
                       "MEMORY LEDGER [%s] busiest of %d nodes (task=%d, %d ranks/node, physical %s)\n"
-                      "  pools: base %.0f res / %.0f hw | SoA %.0f | tree %.0f | timebin %.0f | pinned %.0f |"
+                      "  pools: base %.0f res / %.0f hw | SoA %.0f | tree %.0f | timebin %.0f | pinned %.0f | shared %.0f |"
                       " LET-wire hw %.0f (cur %.0f, fail %.0f) | sub-step list kept hw %.0f (cur %.0f, last refused %.0f)\n",
                       when, GizmoNodeCount, ThisTask, GizmoRanksThisNode, node_phys,
                       node_base_reserved_mb, node_base_highwater_mb,
@@ -316,6 +334,7 @@ static void report_memory_ledger_impl(const char *when, int always)
                       node_family_bytes[GIZMO_MEM_TREE_NODES] / (1024.0 * 1024.0),
                       node_family_bytes[GIZMO_MEM_STL_TIMEBIN] / (1024.0 * 1024.0),
                       node_family_bytes[GIZMO_MEM_PINNED_HOST] / (1024.0 * 1024.0),
+                      node_family_bytes[GIZMO_MEM_SHARED_HOST] / (1024.0 * 1024.0),
                       node_let[0] / (1024.0 * 1024.0), node_let[1] / (1024.0 * 1024.0), node_let[2] / (1024.0 * 1024.0),
                       node_let[3] / (1024.0 * 1024.0), node_let[4] / (1024.0 * 1024.0), node_let[5] / (1024.0 * 1024.0));
 #if defined(GALSF_RESOLVEDISM_RECORDS) || defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
@@ -347,7 +366,7 @@ static void report_memory_ledger_impl(const char *when, int always)
            where the reserved-vs-touched gap shows up. */
         if(node_vm[0] > 0 || node_vm[1] > 0)
             n += snprintf(buf + n, (n < (int) sizeof(buf)) ? sizeof(buf) - n : 0,
-                          "  commit: virtual %.0f | resident %.0f | Committed_AS %.0f of %.0f physical\n",
+                          "  commit: virtual %.0f | summed-rank-RSS %.0f (shared pages counted per mapping rank) | Committed_AS %.0f of %.0f physical\n",
                           node_vm[0] / 1024.0, node_vm[1] / 1024.0, committed_kb / 1024.0, mem_total_kb / 1024.0);
         /* Kokkos observed is a SUPERSET of the pools above and is never summed with them; the
            residual against them is neighbour/ghost/scratch plus Kokkos internal caching. */

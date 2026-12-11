@@ -81,6 +81,11 @@ extern struct gas_cell_data
 #ifdef CBE_INTEGRATOR_RAD_OWN_MESH
     MyDouble CBE_Rad_ReturnEnergy;
     Vec3<MyDouble> CBE_Rad_ReturnMomentum;
+    MyDouble CBE_Rad_PacketExposure[N_RT_FREQ_BINS][4]; /* energy and three flux components */
+    int CBE_Rad_ReturnTouched;
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+    MyDouble CBE_Rad_PacketBridge[N_RT_FREQ_BINS][4]; /* packet contribution in a mixed-carrier build */
+#endif
 #endif
 
     float HydroWorkEstimate;        /*!< hydro work since the last domain decomposition: the per-step neighbour-count weight summed over active steps (an estimate, not a measurement); predictive like P[].GravWork */

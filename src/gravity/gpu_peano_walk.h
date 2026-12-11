@@ -50,8 +50,9 @@ void gpu_peano_walk_mark_domain_task_dirty(void);
 void gpu_peano_walk_mark_domain_idx_dirty(void);
 void gpu_peano_walk_mark_all_dirty(void);
 
-/* Current TopNodes host-mutation epoch (bumped on full decomp, domain park/restore, and restart read). */
+/* Current TopNodes and DomainTask host-mutation epochs. */
 uint64_t gpu_peano_walk_topnodes_epoch(void);
+uint64_t gpu_peano_walk_domain_task_epoch(void);
 
 /* Free device mirrors.  Idempotent. */
 void gpu_peano_walk_release(void);

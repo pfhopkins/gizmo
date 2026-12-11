@@ -171,6 +171,11 @@ extern ALIGN(32) struct particle_data
     Vec3<MyFloat> Grain_DeltaMomentum;
 #if defined(CBE_INTEGRATOR_DUST)
     MyFloat Grain_DeltaInternalEnergyDrag;
+#ifdef CBE_DUST_PHASE_TRANSFER
+    MyDouble Grain_PhaseMass;
+    Vec3<MyDouble> Grain_PhaseMomentum;
+    MyDouble Grain_PhaseKineticEnergy;
+#endif
 #endif
 #endif
 #if defined(DO_FLUID_DRAG_CALCULATION_WITHBFIELDS)
@@ -475,6 +480,9 @@ extern ALIGN(32) struct particle_data
     MyFloat CBE_Rad_moments[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
     MyFloat CBE_Rad_moments_pred[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
     MyFloat CBE_Rad_moments_dt[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
+#if !defined(CBE_INTEGRATOR_ON_GAS_MESH) && !defined(RT_INJECT_PHOTONS_DISCRETELY)
+    MyFloat CBE_Rad_Je[N_RT_FREQ_BINS]; /*!< isotropic source luminosity per frequency bin */
+#endif
 #ifdef RT_INFRARED
     MyFloat CBE_Rad_IR_S[CBE_INTEGRATOR_NBASIS];
     MyFloat CBE_Rad_IR_S_pred[CBE_INTEGRATOR_NBASIS];

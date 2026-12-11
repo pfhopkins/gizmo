@@ -239,7 +239,7 @@ void rt_source_injection_fill_local(int i,
     int active_check = rt_get_source_luminosity(i, 0, lum, P_host, CellP_host);
 
     double dt = 1.;
-#if defined(RT_INJECT_PHOTONS_DISCRETELY) || (defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(CBE_INTEGRATOR_ON_GAS_MESH))
+#ifdef RT_INJECT_PHOTONS_DISCRETELY
     dt = get_particle_feedback_timestep_in_physical(i, P_host);
 #ifdef SINK_INTERACT_ON_GAS_TIMESTEP
     if (P_host[i].Type == 5) { dt = P_host[i].dt_since_last_gas_search; }
@@ -338,7 +338,7 @@ static const ghost_writeback_callback callback={sizeof(Wire),snapshot_fn,delta_f
 }
 #endif
 
-#if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(CBE_INTEGRATOR_ON_GAS_MESH)
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(CBE_INTEGRATOR_ON_GAS_MESH) && defined(RT_INJECT_PHOTONS_DISCRETELY)
 namespace rt_source_packet_writeback_detail {
 struct State {MyFloat m[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9],mp[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
 #ifdef RT_INFRARED
@@ -366,9 +366,12 @@ static const ghost_writeback_callback callback={sizeof(Wire),snapshot,changed,pa
 
 GHOST_WRITEBACK_BUNDLE_BEGIN(rtsrcinjection)
 #if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(CBE_INTEGRATOR_ON_GAS_MESH)
+#ifdef RT_INJECT_PHOTONS_DISCRETELY
     &rt_source_packet_writeback_detail::callback,
+#else
+    GHOST_WRITEBACK_PARTICLE_ADD_ARRAY(CBE_Rad_Je, N_RT_FREQ_BINS)
 #endif
-#if !(defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(CBE_INTEGRATOR_ON_GAS_MESH))
+#else
 #if !defined(RT_INJECT_PHOTONS_DISCRETELY)
     GHOST_WRITEBACK_GAS_ADD_ARRAY(Rad_Je, N_RT_FREQ_BINS)
 #else

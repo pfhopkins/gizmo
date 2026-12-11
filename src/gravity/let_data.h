@@ -398,6 +398,8 @@ typedef enum {
     LET_OK = 0,
     LET_OVERFLOW_RETRYABLE,   /* receiver foreign arena too small; rebuild larger */
     LET_PACK_OOM,             /* send-buffer realloc failed; not retryable */
+    LET_COVER_OOM,            /* rank-local cover/exchange-table host heap OOM; already reported locally,
+                                 decided collectively so every rank carries it without printing wire-OOM */
     LET_ARENA_SHORT,          /* a round of transport buffers does not fit the Base arena; not
                                  retryable, and decided collectively, so every rank carries it.
                                  Separate from PACK_OOM because that one is a single rank's failed

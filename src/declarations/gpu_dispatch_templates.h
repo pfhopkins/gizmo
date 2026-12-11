@@ -135,6 +135,24 @@ inline int gizmo_gpu_bounded_team_size_max(const F& f)
     return (hw < MaxLanes) ? hw : MaxLanes;
 }
 
+template<int MaxLanes, typename F>
+inline void gizmo_gpu_bounded_team_vec_kernel_launch(const char *tag, int league, int team_size, int vec_len, F&& f)
+{
+    Kokkos::TeamPolicy<Kokkos::LaunchBounds<MaxLanes, 1> > policy(league, team_size, vec_len);
+    Kokkos::parallel_for(tag, policy, std::forward<F>(f));
+    Kokkos::fence();
+    gizmo_gpu_check_last_error(tag, league, -1);
+}
+
+template<int MaxLanes, typename F>
+inline int gizmo_gpu_bounded_team_vec_size_max(const F& f, int vec_len)
+{
+    Kokkos::TeamPolicy<Kokkos::LaunchBounds<MaxLanes, 1> > probe(1, 1, vec_len);
+    const int hw = probe.team_size_max(f, Kokkos::ParallelForTag());
+    const int cap = (vec_len > 0) ? (MaxLanes / vec_len) : MaxLanes;
+    return (hw < cap) ? hw : cap;
+}
+
 /* The same pair for a kernel whose teams ask for level-0 scratch.  The bound is asked of a probe
  * carrying the same scratch request as the launch, because that request is part of what limits the
  * team: a probe without it reports a team the launch cannot have.  (A policy constructed at an
