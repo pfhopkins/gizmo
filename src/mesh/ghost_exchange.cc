@@ -535,7 +535,8 @@ enum ghost_exchange_result {
     GHOST_EXCHANGE_COUNT_RANGE_EXCEEDED
 };
 
-static ghost_exchange_result ghost_exchange_request_driven_impl(const struct ghost_exchange_spec_t *spec);
+static ghost_exchange_result ghost_exchange_request_driven_impl(const struct ghost_exchange_spec_t *spec,
+                                                                const struct ghost_compact_record *import_rec = NULL);
 
 /* Every spec uses the walk-export routed producer (sender fine-tree export +
  * bounded receiver walk).  Kept as a named predicate because the two search
@@ -567,7 +568,8 @@ static inline int gx_walk_export_eligible(const struct ghost_exchange_spec_t *sp
     return spec != NULL;
 }
 
-static void ghost_exchange_impl(const struct ghost_exchange_spec_t *spec)
+static void ghost_exchange_impl(const struct ghost_exchange_spec_t *spec,
+                                const struct ghost_compact_record *import_rec = NULL)
 {
     /* Tiny-N corridor counter: increments on API entry, before any
      * dispatch. Mode B paths in run_neighbor_loop must NOT enter this
@@ -579,7 +581,7 @@ static void ghost_exchange_impl(const struct ghost_exchange_spec_t *spec)
      * mode: ONEWAY opens on the query's own radius, SYMMETRIC on the per-type
      * node band that bounds any radius policy.  Neither is a property of a
      * specific loop, so there is nothing here to key on. */
-    ghost_exchange_request_driven_impl(spec);
+    ghost_exchange_request_driven_impl(spec, import_rec);
 }
 
 /* Public entry for new-style callers that build their own spec literal at
@@ -1850,7 +1852,8 @@ static inline int gx_query_nonfinite(double v) {
     return (((b >> 52) & 0x7ffULL) == 0x7ffULL);
 }
 
-static ghost_exchange_result ghost_exchange_request_driven_impl(const struct ghost_exchange_spec_t *spec)
+static ghost_exchange_result ghost_exchange_request_driven_impl(const struct ghost_exchange_spec_t *spec,
+                                                                const struct ghost_compact_record *import_rec)
 {
     if(NTask <= 1) return GHOST_EXCHANGE_COMPLETED;
     const double safety_factor = spec->safety_factor;
@@ -2180,7 +2183,7 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
 
     /* === Step 6: pack and Alltoallv particles + cells, then home_idx === */
     gx_pack_and_forward_particle_exchange(send_home_idx, send_count, send_disp,
-                                          &P[NumPart], &CellP[NumPart], recv_count, recv_disp, NULL);
+                                          &P[NumPart], &CellP[NumPart], recv_count, recv_disp, import_rec);
 
     /* Update counts now so home_idx receive can land at &P[NumPart_before_ghost+...] */
     NumGhostParticles = total_recv;
@@ -2291,6 +2294,12 @@ void ghost_exchange_hydro(double safety_factor)
     struct ghost_exchange_spec_t sp = {GHOST_TYPE_0, GHOST_TYPE_0, NGB_SEARCH_SYMMETRIC, safety_factor, "hydro_symmetric", -1, NULL, NULL,
                                        MODE_B_RADIUS_LEGACY_KERNEL_ALLTYPES, 1.0};
     ghost_exchange_impl(&sp);
+}
+void ghost_exchange_hydro_compact(double safety_factor, const struct ghost_compact_record *import_rec)
+{
+    struct ghost_exchange_spec_t sp = {GHOST_TYPE_0, GHOST_TYPE_0, NGB_SEARCH_SYMMETRIC, safety_factor, "hydro_symmetric_compact", -1, NULL, NULL,
+                                       MODE_B_RADIUS_LEGACY_KERNEL_ALLTYPES, 1.0};
+    ghost_exchange_impl(&sp, import_rec);
 }
 void ghost_exchange_hydro_oneway(double safety_factor)
 {
