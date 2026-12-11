@@ -467,6 +467,7 @@ void drift_particle(int i, integertime time1)
 double Get_DtB_FaceArea_Limiter(int i, struct particle_data *pp, struct gas_cell_data *cell)
 {
 #ifdef HYDRO_SPH
+    (void)i; (void)pp; (void)cell;
     return 1;
 #else
     /* define some variables */

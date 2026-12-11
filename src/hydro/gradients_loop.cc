@@ -260,36 +260,28 @@ static void gradient_transport_finalize(int i, Passer &pass, const struct gradie
         MyFloat dummy_rad[1] = {0};
         Vec3<MyFloat> dummy_flux[1] = {};
         SymmetricTensor2<MyFloat> dummy_et[1] = {};
-        (void)dummy_rad; (void)dummy_flux; (void)dummy_et;
+        const MyFloat *rad_e_arg = dummy_rad;
+        const Vec3<MyFloat> *rad_flux_arg = dummy_flux;
+        const SymmetricTensor2<MyFloat> *et_arg = dummy_et;
+        const MyFloat *rad_kappa_arg = dummy_rad;
+        MyFloat *rad_flux_lim_arg = dummy_rad;
+#ifdef RADTRANSFER
+        rad_e_arg     = CellP[i].Rad_E_gamma_Pred;
+        rad_kappa_arg = CellP[i].Rad_Kappa;
+#if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+        rad_flux_lim_arg = CellP[i].Rad_Flux_Limiter;
+#endif
+#endif
+#if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
+        rad_flux_arg = CellP[i].Rad_Flux_Pred;
+#endif
+#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && !defined(RT_OTVET)
+        et_arg = CellP[i].ET;
+#endif
         gradient_transport_finalize_rt_impl(
             CellP[i].Gradients, pass, limiter,
             P[i].Mass, CellP[i].Density, P[i].Get_Particle_Size(),
-#ifdef RADTRANSFER
-            CellP[i].Rad_E_gamma_Pred,
-#else
-            dummy_rad,
-#endif
-#if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
-            CellP[i].Rad_Flux_Pred,
-#else
-            dummy_flux,
-#endif
-#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && !defined(RT_OTVET)
-            CellP[i].ET,
-#else
-            dummy_et,
-#endif
-#ifdef RADTRANSFER
-            CellP[i].Rad_Kappa,
-#else
-            dummy_rad,
-#endif
-#if defined(RADTRANSFER) && defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
-            CellP[i].Rad_Flux_Limiter
-#else
-            dummy_rad
-#endif
-        );
+            rad_e_arg, rad_flux_arg, et_arg, rad_kappa_arg, rad_flux_lim_arg);
     }
 
 #if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES)
@@ -351,6 +343,7 @@ void GradientsSpec::apply_active_writeback(const neighbor_loop_args& args,
     Aux *aux = nlr_aux<GradientsSpec>(args);
     const int grad_iter = (aux != nullptr) ? aux->grad_iter : 0;
     struct temporary_data_topass *passer = (aux != nullptr) ? aux->passer : nullptr;
+    if(passer == nullptr) { return; } /* draining collective after rank-local GPU pipeline stop */
     /* The legacy out2particle_GasGrad functions take a non-const out pointer
      * but only read it. const_cast to reuse legacy assignment macros. */
     struct GasGraddata_out_ *out = const_cast<struct GasGraddata_out_*>(&accum_in);
@@ -594,6 +587,7 @@ void GradientsIterSpec::apply_active_writeback(const neighbor_loop_args& args,
 {
     Aux *aux = nlr_aux<GradientsIterSpec>(args);
     struct temporary_data_topass *passer = (aux != nullptr) ? aux->passer : nullptr;
+    if(passer == nullptr) { return; } /* draining collective after rank-local GPU pipeline stop */
     const struct GasGraddata_out_iter_ *out = &accum_in;   /* read-only: slim writeback never mutates accum */
 
     ASSIGN_ADD_PRESET(passer[i].FaceDotB, out->FaceDotB, 0);
@@ -1704,8 +1698,11 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
             gizmo_request_controlled_stop(7712, "hydro_gradient_calc_gpu_pipeline: active gas count changed across iterations",
                                           __FILE__, __LINE__, __FUNCTION__);
         }
-        if(gizmo_controlled_stop_local_reason() != NULL) {
-            break;
+        /* Keep every rank entering the collective run_neighbor_loop and mhd_cg_iter
+         * ghost refresh in lockstep; disable device writeback on local failure so
+         * host writeback safely no-ops (passer == nullptr) until the global stop check. */
+        if(args.num_active != n_act || gizmo_controlled_stop_local_reason() != NULL) {
+            aux.use_gpu_writeback = 0;
         }
 
 #ifdef MHD_CONSTRAINED_GRADIENT
@@ -1887,7 +1884,7 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                     double u_pred_lim = 0.0, cs_lim_i = 0.0, divB_lim = 0.0;
                     Vec3<MyDouble> BPred_lim{};
                     MyFloat dummy_z[1] = {0};
-                    (void)dummy_z;
+                    const MyFloat *metals_arg = dummy_z;
 #ifdef DOGRAD_INTERNAL_ENERGY
                     u_pred_lim = ip ? (double)CellP_canon[i].InternalEnergyPred : (double)d_in[aa].InternalEnergyPred;
 #endif
@@ -1898,21 +1895,18 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                     BPred_lim = ip ? CellP_canon[i].BPred : d_in[aa].BPred;
                     divB_lim  = ip ? (double)CellP_canon[i].divB : (double)d_in[aa].divB;
 #endif
+#if defined(TURB_DIFF_METALS) && !defined(TURB_DIFF_METALS_LOWORDER)
+                    metals_arg = ip ? P_canon[i].Metallicity : d_in[aa].Metallicity;
+#endif
                     gradient_apply_core_slopelimiters_impl(
                         G, pass, limiter, mass_i, rho_i, P_i, u_pred_lim, cs_lim_i, h_i,
-                        divB_lim, BPred_lim,
-#if defined(TURB_DIFF_METALS) && !defined(TURB_DIFF_METALS_LOWORDER)
-                        ip ? P_canon[i].Metallicity : d_in[aa].Metallicity
-#else
-                        dummy_z
-#endif
-                    );
+                        divB_lim, BPred_lim, metals_arg);
                 }
 
 #ifdef TURB_DIFFUSION
-                /* Match host eos.cc field precision: base Spitzer/Braginskii values are stored
-                 * in MyFloat fields before calculate_and_assign_turbulent_diffusion_coefficients
-                 * reloads them and adds the turbulent contribution. */
+                /* Match host eos.cc field precision when MyFloat is single precision: base
+                 * Spitzer/Braginskii values are stored in MyFloat fields before the turbulent
+                 * contribution is added. */
                 kappa_c = (double)(MyFloat)kappa_c;
                 eta_v   = (double)(MyFloat)eta_v;
                 zeta_v  = (double)(MyFloat)zeta_v;
@@ -1997,35 +1991,27 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                     MyFloat dummy_rad[1] = {0};
                     Vec3<MyFloat> dummy_flux[1] = {};
                     SymmetricTensor2<MyFloat> dummy_et[1] = {};
-                    (void)dummy_rad; (void)dummy_flux; (void)dummy_et;
-                    gradient_transport_finalize_rt_impl(
-                        G, pass, limiter, mass_i, rho_i, psize,
+                    const MyFloat *rad_e_arg = dummy_rad;
+                    const Vec3<MyFloat> *rad_flux_arg = dummy_flux;
+                    const SymmetricTensor2<MyFloat> *et_arg = dummy_et;
+                    const MyFloat *rad_kappa_arg = dummy_rad;
+                    MyFloat *rad_flux_lim_arg = dummy_rad;
 #ifdef RADTRANSFER
-                        ip ? CellP_canon[i].Rad_E_gamma_Pred : d_in[aa].Rad_E_gamma_Pred,
-#else
-                        dummy_rad,
+                    rad_e_arg     = ip ? CellP_canon[i].Rad_E_gamma_Pred : d_in[aa].Rad_E_gamma_Pred;
+                    rad_kappa_arg = ip ? CellP_canon[i].Rad_Kappa : d_out[aa].Rad_Kappa;
+#if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+                    rad_flux_lim_arg = ip ? CellP_canon[i].Rad_Flux_Limiter : d_out[aa].Rad_Flux_Limiter;
+#endif
 #endif
 #if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
-                        ip ? CellP_canon[i].Rad_Flux_Pred : d_in[aa].Rad_Flux_Pred,
-#else
-                        dummy_flux,
+                    rad_flux_arg = ip ? CellP_canon[i].Rad_Flux_Pred : d_in[aa].Rad_Flux_Pred;
 #endif
 #if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && !defined(RT_OTVET)
-                        ip ? CellP_canon[i].ET : d_in[aa].ET,
-#else
-                        dummy_et,
+                    et_arg = ip ? CellP_canon[i].ET : d_in[aa].ET;
 #endif
-#ifdef RADTRANSFER
-                        ip ? CellP_canon[i].Rad_Kappa : d_out[aa].Rad_Kappa,
-#else
-                        dummy_rad,
-#endif
-#if defined(RADTRANSFER) && defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
-                        ip ? CellP_canon[i].Rad_Flux_Limiter : d_out[aa].Rad_Flux_Limiter
-#else
-                        dummy_rad
-#endif
-                    );
+                    gradient_transport_finalize_rt_impl(
+                        G, pass, limiter, mass_i, rho_i, psize,
+                        rad_e_arg, rad_flux_arg, et_arg, rad_kappa_arg, rad_flux_lim_arg);
                 }
                 (void)P_canon; (void)d_in; (void)d_out;
             });
@@ -2164,7 +2150,6 @@ void hydro_gradient_calc(void)
        && !gizmo_hydro_corridor_mg_step()) {
         const nlr_external_csr *corridor_csr_init = gizmo_hydro_corridor_external_csr();
         if(corridor_csr_init != nullptr
-           && corridor_csr_init->num_active > 0
            && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, corridor_csr_init->num_active)) {
             const int n_act = corridor_csr_init->num_active;
             const bool in_place = (gizmo_particle_storage_device_reads_in_place() != 0);
@@ -2629,7 +2614,7 @@ void hydro_gradient_calc(void)
             double u_pred_lim = 0.0, cs_lim_i = 0.0, divB_lim = 0.0;
             Vec3<MyDouble> BPred_lim{};
             MyFloat dummy_z[1] = {0};
-            (void)dummy_z;
+            const MyFloat *metals_arg = dummy_z;
 #ifdef DOGRAD_INTERNAL_ENERGY
             u_pred_lim = CellP[i].InternalEnergyPred;
 #endif
@@ -2640,16 +2625,13 @@ void hydro_gradient_calc(void)
             BPred_lim = CellP[i].BPred;
             divB_lim  = CellP[i].divB;
 #endif
+#if defined(TURB_DIFF_METALS) && !defined(TURB_DIFF_METALS_LOWORDER)
+            metals_arg = P[i].Metallicity;
+#endif
             gradient_apply_core_slopelimiters_impl(
                 CellP[i].Gradients, passer_base[i], limiter,
                 P[i].Mass, CellP[i].Density, CellP[i].Pressure, u_pred_lim, cs_lim_i,
-                P[i].KernelRadius, divB_lim, BPred_lim,
-#if defined(TURB_DIFF_METALS) && !defined(TURB_DIFF_METALS_LOWORDER)
-                P[i].Metallicity
-#else
-                dummy_z
-#endif
-            );
+                P[i].KernelRadius, divB_lim, BPred_lim, metals_arg);
         }
 
 #ifdef TURB_DIFFUSION

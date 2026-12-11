@@ -57,7 +57,7 @@
 #define NUMBER_OF_GRADIENT_ITERATIONS 1
 #endif
 
-/* Compile-time eligibility for the GPU-resident gradients pipeline (W2-B):
+/* Compile-time eligibility for the GPU-resident gradients pipeline:
  * keeps writeback, MHD-CG iterations, slope-limiting, conduction/viscosity/
  * turb-diff coefficients, and RT opacity updates on the GPU (Compact HBM on
  * discrete GPUs with device_reads_in_place()==0; zero-copy in-place on

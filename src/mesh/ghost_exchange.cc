@@ -3266,11 +3266,17 @@ int ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int ma
         /* 2. Host-pack fallback if !use_dev_send, then post all sends (0 bytes on local_aborted) */
         if(tot_send > 0) {
             if(!local_aborted && !use_dev_send) {
-                if(rec->prepare_host_pack) {rec->prepare_host_pack();}
+                if(rec->prepare_host_pack) {
+                    rec->prepare_host_pack();
+                    if(gizmo_controlled_stop_local_reason() != NULL) {local_aborted = true;}
+                }
+                if(!local_aborted) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, tot_send))
 #endif
-                for(int k = 0; k < tot_send; k++) {rec->pack(sflat[k], sbuf + (size_t)k * rb);}
+                    for(int k = 0; k < tot_send; k++) {rec->pack(sflat[k], sbuf + (size_t)k * rb);}
+                    if(gizmo_controlled_stop_local_reason() != NULL) {local_aborted = true;}
+                }
             }
             char *const send_mpi_buf = (!local_aborted && use_dev_send) ? g_stride_plan.d_send_buf : sbuf;
             for(int p = 0; p < n_peers; p++) {
@@ -3333,7 +3339,10 @@ int ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int ma
         int tot_send = 0;
         for(int p = 0; p < n_peers; p++) {tot_send += g_stride_plan.peers[(size_t)p].send_end[c_idx];}
         if(tot_send > 0) {
-            if(!local_aborted && rec->prepare_host_pack) {rec->prepare_host_pack();}
+            if(!local_aborted && rec->prepare_host_pack) {
+                rec->prepare_host_pack();
+                if(gizmo_controlled_stop_local_reason() != NULL) {local_aborted = true;}
+            }
             size_t s_off_b = 0;
             for(int p = 0; p < n_peers; p++) {
                 const GhostStridePeer &pe = g_stride_plan.peers[(size_t)p];
@@ -3346,6 +3355,7 @@ int ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int ma
 #pragma omp parallel for schedule(static) if(ns >= 256)
 #endif
                     for(int k = 0; k < ns; k++) {rec->pack(src_idx[k], dst_p + (size_t)k * rb);}
+                    if(gizmo_controlled_stop_local_reason() != NULL) {local_aborted = true;}
                 }
                 const int nbytes = local_aborted ? 0 : (int)((size_t)ns * rb);
                 MPI_Isend(dst_p, nbytes, MPI_BYTE, pe.peer, tag, MPI_COMM_WORLD, &reqs[n_req++]);
