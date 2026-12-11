@@ -60,6 +60,12 @@ constexpr double SPP_MAX_UNTRIM    = 0.35;  /* untrimmed per-anchor holdout outl
 constexpr double SPP_MIN_EIG_3D    = 0.05;  /* 3D directional support floor (rejects planar disks) */
 constexpr double SPP_MAX_PHI_REL   = 0.05;  /* holdout Potential consistency tolerance */
 constexpr double SPP_OCT_CLUMP_FAC = 10.0;  /* all-source octree sub-node overdensity veto */
+constexpr double SPP_THROTTLE_EMA  = 0.45;  /* promote low-acceptance sparse levels upward on rank */
+#if defined(GPU_TREE_PASSES_ON_DEVICE)
+constexpr int    SPP_MIN_RANK_CAND = 2048;  /* skip latency-bound tiny GPU steps where fallback doubles launch cost */
+#else
+constexpr int    SPP_MIN_RANK_CAND = SPP_MIN_POP;
+#endif
 
 struct Mono3D { int i, j, k, deg; };
 static Mono3D g_monos[SPP_N_PARAMS];
@@ -106,12 +112,14 @@ static inline double spp_particle_h(int i)
     return h;
 }
 
+#ifdef SINK_CALC_DISTANCES
 static inline Vec3<double> spp_wrap_vec(const Vec3<double> &v)
 {
     double dx = v[0], dy = v[1], dz = v[2];
     gravity_box_nearest_image(dx, dy, dz, -1);
     return Vec3<double>{dx, dy, dz};
 }
+#endif
 
 /* Codex r23/r24 P0 fix: All-source Barnes-Hut octree clump pre-gate.
  * Walks GIZMO's already-built Nodes[] tree (active + inactive local particles, all species,
@@ -228,6 +236,7 @@ struct SppPatchEntry
     Vec3<double> ctr;
     double dx;
     int level;
+    int ptype;
 };
 
 /* Evaluate psi(u), +grad_u(psi) [3], and +Hess_u(psi) [6: xx,yy,zz,xy,xz,yz].
@@ -404,7 +413,9 @@ static std::vector<SppPatchEntry> g_patches;
 static std::vector<int>           g_synth_indices;
 
 constexpr int SPP_N_ERR_BINS = 8;
+#if SPP_SHADOW_ONLY
 static const double SPP_ERR_EDGES[SPP_N_ERR_BINS - 1] = {0.01, 0.02, 0.05, 0.10, 0.15, 0.25, 0.50};
+#endif
 
 struct SppPending
 {
@@ -415,6 +426,9 @@ struct SppPending
     long long r_nan = 0, r_fit = 0, r_med = 0, r_gen = 0, r_bias = 0, r_coh = 0, r_var = 0, r_untrim = 0, r_phi = 0, r_tid = 0, r_sink = 0;
     long long lvl_acc[SPP_N_LEVELS] = {0};
     long long lvl_rej[SPP_N_LEVELS] = {0};
+    double    ema_acc_next[6][SPP_N_LEVELS] = {{0}};
+    long long ema_seen_next[6][SPP_N_LEVELS] = {{0}};
+    bool      has_ema_next = false;
     long long sh_cnt = 0;
     long long sh_bins[SPP_N_ERR_BINS] = {0};
     double    sh_max = 0.0;
@@ -422,6 +436,22 @@ struct SppPending
 };
 
 static SppPending g_pend;
+static double    g_ema_acc[6][SPP_N_LEVELS];
+static long long g_ema_seen[6][SPP_N_LEVELS] = {{0}};
+static bool      g_ema_ready = false;
+static long long g_sel_calls = 0;
+
+static void init_spp_ema(void)
+{
+    if(g_ema_ready) {return;}
+    for(int t = 0; t < 6; t++) {
+        for(int l = 0; l < SPP_N_LEVELS; l++) {
+            g_ema_acc[t][l] = 1.0;
+            g_ema_seen[t][l] = 0;
+        }
+    }
+    g_ema_ready = true;
+}
 static long long g_calls = 0;
 static long long g_stat_cand = 0, g_stat_tot = 0, g_stat_acc = 0, g_stat_rej = 0;
 static long long g_stat_pre_vox = 0, g_stat_pre_3d = 0, g_stat_pre_oct = 0;
@@ -500,6 +530,7 @@ static void print_spp_summary(void)
 void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *processed_flag)
 {
     init_monos();
+    init_spp_ema();
     g_patches.clear();
     g_synth_indices.clear();
     g_pend = SppPending{};
@@ -513,7 +544,7 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
     print_startup_banner_once("ACTIVE (Ridge-Phi_3, K=24+8, octree+8x8x8 pre-gate, levels 2h..512h)");
 
     if(All.NumCurrentTiStep == 0) {return;}
-    if((int)candidates.size() < SPP_MIN_POP) {return;}
+    if((int)candidates.size() < SPP_MIN_RANK_CAND) {return;}
 
     g_pend.active = true;
     const double t0 = my_second();
@@ -551,12 +582,22 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
     }
 
     g_pend.cand = (long long)g_keys.size();
-    if((int)g_keys.size() < SPP_MIN_POP) {
+    if((int)g_keys.size() < SPP_MIN_RANK_CAND) {
         g_pend.t_sel = timediff(t0, my_second());
         return;
     }
 
-    std::vector<unsigned char> is_anch;
+    struct CubeRun { size_t s, e; int ptype; };
+    struct CubeOut {
+        bool accepted = false;
+        bool rej_vox = false, rej_3d = false, rej_oct = false;
+        SppPatchEntry pe;
+    };
+    std::vector<CubeRun> runs;
+    std::vector<CubeOut> outs;
+    bool probe_used[6][SPP_N_LEVELS] = {{false}};
+    const bool probe_step = (((g_sel_calls + 1) & 63) == 0);
+
     for(int lvl = 0; lvl < SPP_N_LEVELS && (int)g_keys.size() >= SPP_MIN_POP; lvl++) {
         if(lvl > 0) {
             size_t write = 0;
@@ -578,6 +619,7 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
 
         std::sort(g_keys.begin(), g_keys.end(), spp_key_less);
         g_left.clear();
+        runs.clear();
         const size_t nk = g_keys.size();
         size_t s = 0;
         while(s < nk) {
@@ -589,104 +631,134 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
                 s = e;
                 continue;
             }
-
-            const double dx = g_keys[s].dx;
-            const double inv_half = 2.0 / dx;
-            const Vec3<double> ctr{
-                ((double)g_keys[s].ix + 0.5) * dx,
-                ((double)g_keys[s].iy + 0.5) * dx,
-                ((double)g_keys[s].iz + 0.5) * dx
-            };
-
-            /* Pre-gate 1: Dual-shifted 8x8x8 sub-voxel spike + 3D directional support + active mass */
-            int c8[512] = {0};
-            int c9[729] = {0};
-            double u_mean[3] = {0.0, 0.0, 0.0};
-            double u_cov[3][3] = {{0.0}};
-            double m_active_cube = 0.0;
-            for(size_t j = s; j < e; j++) {
-                const int pi = g_keys[j].pidx;
-                m_active_cube += (double)P[pi].Mass;
-                const Vec3<double> u = spp_min_image(P[pi].Pos, ctr) * inv_half;
-                u_mean[0] += u[0]; u_mean[1] += u[1]; u_mean[2] += u[2];
-                int gx = std::max(0, std::min(7, (int)((u[0] + 1.0) * 4.0)));
-                int gy = std::max(0, std::min(7, (int)((u[1] + 1.0) * 4.0)));
-                int gz = std::max(0, std::min(7, (int)((u[2] + 1.0) * 4.0)));
-                c8[(gx << 6) | (gy << 3) | gz]++;
-                int sx = std::max(0, std::min(8, (int)((u[0] + 1.0) * 4.0 + 0.5)));
-                int sy = std::max(0, std::min(8, (int)((u[1] + 1.0) * 4.0 + 0.5)));
-                int sz = std::max(0, std::min(8, (int)((u[2] + 1.0) * 4.0 + 0.5)));
-                c9[sx * 81 + sy * 9 + sz]++;
+            const int ptype = (g_keys[s].tag >> 17) & 0x7;
+            if(ptype >= 0 && ptype < 6 &&
+               g_ema_seen[ptype][lvl] >= 16 && g_ema_acc[ptype][lvl] < SPP_THROTTLE_EMA) {
+                if(!probe_step || probe_used[ptype][lvl]) {
+                    /* Low-acceptance level on this rank: promote particles upward to coarser smooth scale. */
+                    for(size_t j = s; j < e; j++) {g_left.push_back(g_keys[j]);}
+                    s = e;
+                    continue;
+                }
+                probe_used[ptype][lvl] = true;
             }
-            u_mean[0] /= n_pop; u_mean[1] /= n_pop; u_mean[2] /= n_pop;
-            for(size_t j = s; j < e; j++) {
-                const Vec3<double> u = spp_min_image(P[g_keys[j].pidx].Pos, ctr) * inv_half;
-                double du[3] = {u[0] - u_mean[0], u[1] - u_mean[1], u[2] - u_mean[2]};
+            runs.push_back(CubeRun{s, e, ptype});
+            s = e;
+        }
+
+        const int n_runs = (int)runs.size();
+        if(n_runs > 0) {
+            outs.clear();
+            outs.resize(n_runs);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 4) if(n_runs >= 8)
+#endif
+            for(int ri = 0; ri < n_runs; ri++) {
+                const size_t rs = runs[ri].s;
+                const size_t re = runs[ri].e;
+                const int n_pop = (int)(re - rs);
+                const double dx = g_keys[rs].dx;
+                const double inv_half = 2.0 / dx;
+                const Vec3<double> ctr{
+                    ((double)g_keys[rs].ix + 0.5) * dx,
+                    ((double)g_keys[rs].iy + 0.5) * dx,
+                    ((double)g_keys[rs].iz + 0.5) * dx
+                };
+
+                int c8[512] = {0};
+                int c9[729] = {0};
+                double u_mean[3] = {0.0, 0.0, 0.0};
+                double u_cov[3][3] = {{0.0}};
+                double m_active_cube = 0.0;
+                for(size_t j = rs; j < re; j++) {
+                    const int pi = g_keys[j].pidx;
+                    m_active_cube += (double)P[pi].Mass;
+                    const Vec3<double> u = spp_min_image(P[pi].Pos, ctr) * inv_half;
+                    u_mean[0] += u[0]; u_mean[1] += u[1]; u_mean[2] += u[2];
+                    int gx = std::max(0, std::min(7, (int)((u[0] + 1.0) * 4.0)));
+                    int gy = std::max(0, std::min(7, (int)((u[1] + 1.0) * 4.0)));
+                    int gz = std::max(0, std::min(7, (int)((u[2] + 1.0) * 4.0)));
+                    c8[(gx << 6) | (gy << 3) | gz]++;
+                    int sx = std::max(0, std::min(8, (int)((u[0] + 1.0) * 4.0 + 0.5)));
+                    int sy = std::max(0, std::min(8, (int)((u[1] + 1.0) * 4.0 + 0.5)));
+                    int sz = std::max(0, std::min(8, (int)((u[2] + 1.0) * 4.0 + 0.5)));
+                    c9[sx * 81 + sy * 9 + sz]++;
+                }
+                u_mean[0] /= n_pop; u_mean[1] /= n_pop; u_mean[2] /= n_pop;
+                for(size_t j = rs; j < re; j++) {
+                    const Vec3<double> u = spp_min_image(P[g_keys[j].pidx].Pos, ctr) * inv_half;
+                    double du[3] = {u[0] - u_mean[0], u[1] - u_mean[1], u[2] - u_mean[2]};
+                    for(int a = 0; a < 3; a++)
+                        for(int b = 0; b < 3; b++)
+                            u_cov[a][b] += du[a] * du[b];
+                }
                 for(int a = 0; a < 3; a++)
                     for(int b = 0; b < 3; b++)
-                        u_cov[a][b] += du[a] * du[b];
-            }
-            for(int a = 0; a < 3; a++)
-                for(int b = 0; b < 3; b++)
-                    u_cov[a][b] /= n_pop;
+                        u_cov[a][b] /= n_pop;
 
-            int max_sub = 0;
-            for(int q = 0; q < 512; q++) {if(c8[q] > max_sub) max_sub = c8[q];}
-            for(int q = 0; q < 729; q++) {if(c9[q] > max_sub) max_sub = c9[q];}
-            const double mean_c = (double)n_pop / 512.0;
-            const double thresh_sub = std::max(6.0, mean_c + 4.5 * sqrt(std::max(mean_c, 0.25)) + 0.5 * mean_c);
-            const double eig_ratio = min_over_max_eig_3x3(u_cov);
-            const double m_mean = m_active_cube / n_pop;
+                int max_sub = 0;
+                for(int q = 0; q < 512; q++) {if(c8[q] > max_sub) max_sub = c8[q];}
+                for(int q = 0; q < 729; q++) {if(c9[q] > max_sub) max_sub = c9[q];}
+                const double mean_c = (double)n_pop / 512.0;
+                const double thresh_sub = std::max(6.0, mean_c + 4.5 * sqrt(std::max(mean_c, 0.25)) + 0.5 * mean_c);
+                const double eig_ratio = min_over_max_eig_3x3(u_cov);
+                const double m_mean = m_active_cube / n_pop;
 
-            bool rej_vox = (max_sub > thresh_sub);
-            bool rej_3d  = (eig_ratio < SPP_MIN_EIG_3D);
-            /* Pre-gate 2 (Codex r23 P0): All-source Barnes-Hut octree clump check (active + inactive + foreign LET). */
-            bool rej_oct = (!rej_vox && !rej_3d) ? octree_has_compact_clump(ctr, dx, m_active_cube, m_mean) : false;
+                const bool rej_vox = (max_sub > thresh_sub);
+                const bool rej_3d  = (eig_ratio < SPP_MIN_EIG_3D);
+                const bool rej_oct = (!rej_vox && !rej_3d) ? octree_has_compact_clump(ctr, dx, m_active_cube, m_mean) : false;
 
-            if(rej_vox || rej_3d || rej_oct) {
-                if(rej_vox) {g_pend.pre_vox++;}
-                if(rej_3d)  {g_pend.pre_3d++;}
-                if(rej_oct) {g_pend.pre_oct++;}
-                s = e;
-                continue;
-            }
-
-            /* Deterministic strided selection of 24 fit + 8 holdout anchors */
-            SppPatchEntry pe;
-            pe.ctr   = ctr;
-            pe.dx    = dx;
-            pe.level = lvl;
-            is_anch.assign(n_pop, 0);
-            int nf = 0, nh = 0;
-            for(int k = 0; k < SPP_N_ANCH; k++) {
-                int loc = (int)(((long long)k * n_pop + n_pop / 2) / SPP_N_ANCH);
-                if(loc >= n_pop) {loc = n_pop - 1;}
-                while(is_anch[loc]) {loc = (loc + 1) % n_pop;}
-                is_anch[loc] = 1;
-                const int pidx = g_keys[s + loc].pidx;
-                if((k % 4) == 3 && nh < SPP_N_HOLD) {
-                    pe.hold_anch[nh++] = pidx;
-                } else if(nf < SPP_N_FIT) {
-                    pe.fit_anch[nf++] = pidx;
+                CubeOut &co = outs[ri];
+                if(rej_vox || rej_3d || rej_oct) {
+                    co.rej_vox = rej_vox;
+                    co.rej_3d  = rej_3d;
+                    co.rej_oct = rej_oct;
+                    continue;
                 }
-            }
-            if(nf != SPP_N_FIT || nh != SPP_N_HOLD) {
-                s = e;
-                continue;
+
+                SppPatchEntry pe;
+                pe.ctr   = ctr;
+                pe.dx    = dx;
+                pe.level = lvl;
+                pe.ptype = runs[ri].ptype;
+                std::vector<unsigned char> is_anch(n_pop, 0);
+                int nf = 0, nh = 0;
+                for(int k = 0; k < SPP_N_ANCH; k++) {
+                    int loc = (int)(((long long)k * n_pop + n_pop / 2) / SPP_N_ANCH);
+                    if(loc >= n_pop) {loc = n_pop - 1;}
+                    while(is_anch[loc]) {loc = (loc + 1) % n_pop;}
+                    is_anch[loc] = 1;
+                    const int pidx = g_keys[rs + loc].pidx;
+                    if((k % 4) == 3 && nh < SPP_N_HOLD) {
+                        pe.hold_anch[nh++] = pidx;
+                    } else if(nf < SPP_N_FIT) {
+                        pe.fit_anch[nf++] = pidx;
+                    }
+                }
+                if(nf != SPP_N_FIT || nh != SPP_N_HOLD) {continue;}
+
+                pe.skipped.reserve(n_pop - SPP_N_ANCH);
+                for(int loc = 0; loc < n_pop; loc++) {
+                    if(!is_anch[loc]) {pe.skipped.push_back(g_keys[rs + loc].pidx);}
+                }
+                co.accepted = true;
+                co.pe = std::move(pe);
             }
 
-            pe.skipped.reserve(n_pop - SPP_N_ANCH);
-            for(int loc = 0; loc < n_pop; loc++) {
-                if(!is_anch[loc]) {
-                    const int pidx = g_keys[s + loc].pidx;
-                    pe.skipped.push_back(pidx);
+            /* Serial deterministic commit into g_patches and processed_flag */
+            for(int ri = 0; ri < n_runs; ri++) {
+                CubeOut &co = outs[ri];
+                if(!co.accepted) {
+                    if(co.rej_vox) {g_pend.pre_vox++;}
+                    if(co.rej_3d)  {g_pend.pre_3d++;}
+                    if(co.rej_oct) {g_pend.pre_oct++;}
+                    continue;
+                }
 #if !SPP_SHADOW_ONLY
-                    processed_flag[pidx] = 1; /* suppress during primary walk (LIVE only) */
+                for(int pidx : co.pe.skipped) {processed_flag[pidx] = 1;}
 #endif
-                }
+                g_patches.push_back(std::move(co.pe));
             }
-            g_patches.push_back(std::move(pe));
-            s = e;
         }
         g_keys.swap(g_left);
     }
@@ -1067,12 +1139,25 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
 #endif /* SPP_SHADOW_ONLY */
     }
 
-    for(int p = 0; p < n_patches; p++) {
-        const int l = g_patches[p].level;
-        if(l >= 0 && l < SPP_N_LEVELS) {
-            if(patch_acc[p]) {g_pend.lvl_acc[l]++;} else {g_pend.lvl_rej[l]++;}
+    for(int t = 0; t < 6; t++) {
+        for(int l = 0; l < SPP_N_LEVELS; l++) {
+            g_pend.ema_acc_next[t][l] = g_ema_acc[t][l];
+            g_pend.ema_seen_next[t][l] = g_ema_seen[t][l];
         }
     }
+    for(int p = 0; p < n_patches; p++) {
+        const int l = g_patches[p].level;
+        const int pt = g_patches[p].ptype;
+        const bool acc = (patch_acc[p] != 0);
+        if(l >= 0 && l < SPP_N_LEVELS) {
+            if(acc) {g_pend.lvl_acc[l]++;} else {g_pend.lvl_rej[l]++;}
+            if(pt >= 0 && pt < 6) {
+                g_pend.ema_seen_next[pt][l]++;
+                g_pend.ema_acc_next[pt][l] = 0.90 * g_pend.ema_acc_next[pt][l] + 0.10 * (acc ? 1.0 : 0.0);
+            }
+        }
+    }
+    g_pend.has_ema_next = true;
     g_pend.tot      = s_tot;
     g_pend.acc      = s_acc;
     g_pend.rej      = s_rej;
@@ -1105,6 +1190,7 @@ void ml_sfp_sparse_post_finalize(void)
     g_calls++;
     long long loc_c[2] = {0, 0};
     if(g_pend.active) {
+        g_sel_calls++;
         loc_c[0] = g_pend.cand;
         loc_c[1] = g_pend.cand - g_pend.saved;
         g_stat_cand     += g_pend.cand;
@@ -1131,6 +1217,14 @@ void ml_sfp_sparse_post_finalize(void)
         for(int l = 0; l < SPP_N_LEVELS; l++) {
             g_stat_lvl_acc[l] += g_pend.lvl_acc[l];
             g_stat_lvl_rej[l] += g_pend.lvl_rej[l];
+        }
+        if(g_pend.has_ema_next) {
+            for(int t = 0; t < 6; t++) {
+                for(int l = 0; l < SPP_N_LEVELS; l++) {
+                    g_ema_acc[t][l] = g_pend.ema_acc_next[t][l];
+                    g_ema_seen[t][l] = g_pend.ema_seen_next[t][l];
+                }
+            }
         }
 #if SPP_SHADOW_ONLY
         g_stat_sh_cnt += g_pend.sh_cnt;

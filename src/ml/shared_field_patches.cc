@@ -170,12 +170,14 @@ static inline Vec3<double> sfp_min_image(const Vec3<double> &a, const Vec3<doubl
     return Vec3<double>{dx, dy, dz};
 }
 
+#ifdef SINK_CALC_DISTANCES
 static inline Vec3<double> sfp_wrap_vec(const Vec3<double> &v)
 {
     double dx = v[0], dy = v[1], dz = v[2];
     gravity_box_nearest_image(dx, dy, dz, -1);
     return Vec3<double>{dx, dy, dz};
 }
+#endif
 
 static inline bool is_sfp_eligible(int i)
 {
