@@ -712,7 +712,7 @@ extern "C" void  gizmo_gpu_copy_to_host(void *dst_host, const void *src_device, 
    through host staging (MPI_Sendrecv_into_particle_storage, the ghost transport).  0 on HIP and host builds. */
 extern "C" int gizmo_particle_storage_needs_staged_mpi_receive(void);
 extern "C" int gizmo_particle_storage_device_reads_in_place(void);   /* 1 if device kernels can work on scattered particle records in place (coherent memory or device-preferred storage) */
-extern "C" int gizmo_particle_storage_is_host_resident(void);        /* 1 if particle storage is confirmed host-resident (CUDA system memory or confirmed HOST placement) on a GPU build */
+extern "C" int gizmo_particle_storage_is_host_resident(void);        /* 1 when particle storage is CUDA coherent system memory (GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) on a GPU build */
 /* Tree-array byte breakdown at the current allocation (forcetree.cc provider; zeros when
    no tree is allocated). Foreign "used" is the since-start high-water of Numforeignnodes
    (current-at-print is misleading: force_treeallocate resets it before a stop ledger).

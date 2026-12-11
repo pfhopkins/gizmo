@@ -265,7 +265,7 @@ static inline int domain_tiny_rule_allows_split(long long count) {return (g_doma
 #endif
 static double domain_assigned_objective = -1;      /*!< largest share of a balanced quantity any task holds after the last work-balanced assignment, -1 if none */
 static double domain_leaf_share_after_full = -1;   /*!< largest share of a balanced quantity in one refinable top leaf, after the last full decomposition */
-static double domain_largest_refinable_leaf_share(double *largest_any_out = NULL);
+static double domain_largest_refinable_leaf_share(void);
 static void domain_light_free_work_arrays(void);
 static int domain_light_keep_owners(int multipledomains, const int *prev_start, const int *prev_end, const int *prev_owner,
                                     const int *prev_leaf_owner, const int *fresh_start, const int *fresh_end);
@@ -1271,34 +1271,6 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     int light_snap_all = 0;
     MPI_Allreduce(&light_snap_ok, &light_snap_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
     if(!light_snap_all) {release_light_snaps();}
-
-    /* Early pre-check: if a single refinable top leaf already dominates all leaves and
-     * violates both the share and growth thresholds (at >4x fair share), a lightweight
-     * repartition cannot split it — bail straight to full decomposition without wasting
-     * domain_findSplit + domain_assign_load_or_work_balanced. Every input is rank-uniform. */
-    if(!UseAllParticles && domain_leaf_share_after_full >= 0.0)
-    {
-        double largest_any_leaf = 0.0;
-        const double pre_leaf_share = domain_largest_refinable_leaf_share(&largest_any_leaf);
-        if(pre_leaf_share > LIGHT_REPARTITION_LEAF_SHARE_LIMIT / NTask
-           && pre_leaf_share > LIGHT_REPARTITION_LEAF_SHARE_GROWTH * domain_leaf_share_after_full
-           && pre_leaf_share >= 0.99 * largest_any_leaf)
-        {
-            release_light_snaps();
-            domain_free_aux_cost_arrays();
-            if(ThisTask == 0) {
-                printf("Domain: one top leaf holds %g of a balanced quantity (fair share %g, %g after the last full decomposition), which a lightweight repartition cannot split. Rebuilding the top tree with a full decomposition.\n",
-                       pre_leaf_share, 1.0 / NTask, domain_leaf_share_after_full);
-            }
-            g_domain_particle_leaf_valid = 0;
-            g_local_leaf_counts_valid = 0;
-            domain_trim_sumcost_retained(/*allow_leaf_free=*/1);
-            domain_light_free_work_arrays();
-            Key = NULL;
-            domain_Decomposition(UseAllTimeBins, 0, 0, 1);
-            return;
-        }
-    }
 
     /* re-split and re-assign */
     domain_findSplit_work_balanced(multipledomains * NTask, NTopleaves);
@@ -2815,36 +2787,33 @@ static void domain_light_free_work_arrays(void)
    each balanced timebin) held by one top leaf that cost-driven refinement could still split, i.e. one holding more than
    DOMAIN_COST_REFINE_MIN_COUNT particles. No assignment of whole leaves can give any task less than this. Reads the
    per-leaf totals domain_sumCost has reduced across ranks, so every rank gets the same answer. */
-static double domain_largest_refinable_leaf_share(double *largest_any_out)
+static double domain_largest_refinable_leaf_share(void)
 {
     double tot_work = 0, tot_count = 0, tot_workgas = 0, tot_countgas = 0;
     for(int l = 0; l < NTopleaves; l++) {tot_work += domainWork[l]; tot_count += domainCount[l]; tot_workgas += domainWorkGas[l]; tot_countgas += domainCountGas[l];}
-    double largest = 0, largest_any = 0;
+    double largest = 0;
     for(int l = 0; l < NTopleaves; l++)
     {
-        double lf = 0;
+        if(domainCount[l] <= DOMAIN_COST_REFINE_MIN_COUNT) {continue;}
         double f;
-        f = (tot_work > 0) ? domainWork[l] / tot_work : 0; if(f > lf) {lf = f;}
-        f = (tot_count > 0) ? domainCount[l] / tot_count : 0; if(f > lf) {lf = f;}
-        f = (tot_workgas > 0) ? domainWorkGas[l] / tot_workgas : 0; if(f > lf) {lf = f;}
-        f = (tot_countgas > 0) ? domainCountGas[l] / tot_countgas : 0; if(f > lf) {lf = f;}
+        f = (tot_work > 0) ? domainWork[l] / tot_work : 0; if(f > largest) {largest = f;}
+        f = (tot_count > 0) ? domainCount[l] / tot_count : 0; if(f > largest) {largest = f;}
+        f = (tot_workgas > 0) ? domainWorkGas[l] / tot_workgas : 0; if(f > largest) {largest = f;}
+        f = (tot_countgas > 0) ? domainCountGas[l] / tot_countgas : 0; if(f > largest) {largest = f;}
 #if (DOMAIN_TIMEBINS == 1)
         for(int k = 0; k < NumTimeBinsToBeBalanced; k++)   /* each balanced timebin's per-leaf costs are already normalized to its total */
         {
-            if(domainBinGravCost[k * NTopleaves + l] > lf) {lf = domainBinGravCost[k * NTopleaves + l];}
-            if(domainBinHydroCost[k * NTopleaves + l] > lf) {lf = domainBinHydroCost[k * NTopleaves + l];}
+            if(domainBinGravCost[k * NTopleaves + l] > largest) {largest = domainBinGravCost[k * NTopleaves + l];}
+            if(domainBinHydroCost[k * NTopleaves + l] > largest) {largest = domainBinHydroCost[k * NTopleaves + l];}
         }
 #endif
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
         if(domainWorkSubcycle != NULL && SubcycleWorkTotal > 0.0)
         {
-            if(domainWorkSubcycle[l] > lf) {lf = domainWorkSubcycle[l];}
+            if(domainWorkSubcycle[l] > largest) {largest = domainWorkSubcycle[l];}
         }
 #endif
-        if(lf > largest_any) {largest_any = lf;}
-        if(domainCount[l] > DOMAIN_COST_REFINE_MIN_COUNT && lf > largest) {largest = lf;}
     }
-    if(largest_any_out != NULL) {*largest_any_out = largest_any;}
     return largest;
 }
 

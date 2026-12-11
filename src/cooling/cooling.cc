@@ -5566,6 +5566,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
     };
 
     Kokkos::DefaultExecutionSpace exec;
+    g_kick_host_dyn_h2d_inflight = 1; /* mark async device init work in-flight so any later prepare failure fences before unpinning */
     try {
         Kokkos::deep_copy(exec, Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_kick_dev_warn_flags, 2), 0);
         struct transport_substep_kick_ir_cache *kir_init = g_kick_dev_ir_cache;

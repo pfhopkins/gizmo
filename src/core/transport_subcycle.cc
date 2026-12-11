@@ -40,6 +40,7 @@ extern void hydro_substep_dev_cache_prepack_row(int, int, const struct particle_
 extern void hydro_substep_dev_cache_mark_cpu_kicked(int, int);
 extern void hydro_substep_dev_cache_release(void);
 extern int  hydro_substep_dev_cache_is_cells_active(void);
+extern int  hydro_substep_dev_cache_first_pool_ready(int);
 extern void hydro_substep_dev_cache_set_direct_ghost_recv(int);
 extern int  hydro_substep_dev_cache_unpack_ghosts_direct(const int *, const char *, int, size_t);
 extern int  hydro_substep_dev_cache_flush_ghosts_to_host(struct gas_cell_data *, int, int);
@@ -382,28 +383,42 @@ static int transport_subcycle_reuse_kept_topology(void)
     const int local_elig_changed = (eligibility != g_kept_topology.eligibility_epoch || local_pruned) ? 1 : 0;
 #ifdef TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE
     const int local_has_inactive = (gizmo_sym_num_active < g_kept_topology.num_gas_local) ? 1 : 0;
-    int flags_in[3] = {ok ? 0 : 1, local_elig_changed, local_has_inactive};
-    int flags_out[3] = {0, 0, 0};
-    MPI_Allreduce(flags_in, flags_out, 3, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    const int n_slots_est = IMAX(NumPart, ghost_get_num_local() + ghost_get_num_ghosts());
+    const int sparse_no_pool = (gizmo_sym_num_active > 0 && n_slots_est > 0
+                                && (long long)gizmo_sym_num_active * 4LL < (long long)n_slots_est
+                                && All.Transport_Subcycle_N <= 1
+                                && !hydro_substep_dev_cache_first_pool_ready(n_slots_est)) ? 1 : 0;
+    const int local_need_full = (hydro_substep_default_space_is_host() != 0
+                                 || (gizmo_sym_num_active > 0
+                                     && hydro_substep_use_host_omp(gizmo_sym_num_active, gizmo_sym_neighbor_list.total_pairs))
+                                 || sparse_no_pool) ? 1 : 0;
+    int flags_in[4] = {ok ? 0 : 1, local_elig_changed, local_has_inactive, local_need_full};
+    int flags_out[4] = {0, 0, 0, 0};
+    MPI_Allreduce(flags_in, flags_out, 4, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     int all_ok = (flags_out[0] == 0);
     const int any_elig_changed = flags_out[1];
     const int any_has_inactive = flags_out[2];
+    const int any_need_full    = flags_out[3];
     if(all_ok && g_kept_topology.parked) {
-        static struct ghost_compact_record restore_t1 = {
-            transport_restore_tier1_bytes(), transport_restore_tier1_pack, transport_restore_tier1_unpack, NULL
-        };
-        if(ghost_refresh_values_compact_restore(&restore_t1) != GHOST_REFRESH_OK) {
-            all_ok = 0;
+        if(any_need_full) {
+            if(ghost_refresh_values() != GHOST_REFRESH_OK) {all_ok = 0;}
         } else {
-            if(any_has_inactive) {
-                static struct ghost_compact_record restore_t2 = {
-                    transport_restore_tier2_bytes(), transport_restore_tier2_pack, transport_restore_tier2_unpack, NULL
-                };
-                if(ghost_refresh_values_compact_filtered(&restore_t2, transport_restore_inactive_filter, NULL) != GHOST_REFRESH_OK) {
-                    all_ok = 0;
+            static struct ghost_compact_record restore_t1 = {
+                transport_restore_tier1_bytes(), transport_restore_tier1_pack, transport_restore_tier1_unpack, NULL
+            };
+            if(ghost_refresh_values_compact_restore(&restore_t1) != GHOST_REFRESH_OK) {
+                all_ok = 0;
+            } else {
+                if(any_has_inactive) {
+                    static struct ghost_compact_record restore_t2 = {
+                        transport_restore_tier2_bytes(), transport_restore_tier2_pack, transport_restore_tier2_unpack, NULL
+                    };
+                    if(ghost_refresh_values_compact_filtered(&restore_t2, transport_restore_inactive_filter, NULL) != GHOST_REFRESH_OK) {
+                        all_ok = 0;
+                    }
                 }
+                if(all_ok) {g_substep_ghosts_compact_only = 1;}
             }
-            if(all_ok) {g_substep_ghosts_compact_only = 1;}
         }
     }
 #else
@@ -757,7 +772,7 @@ static int g_substep_run_on_host = 0;
 
 extern "C" int transport_substep_geom_pool_trim_if_idle(void)
 {
-    if(g_substep_geom_active || g_substep_geom_pool_acquiring) {return 0;}
+    if(g_substep_geom_pool_acquiring || (g_substep_geom_active && g_substep_geom == g_substep_geom_dev_pool)) {return 0;}
     if(!g_substep_geom_dev_pool) {return 0;}
     gizmo_gpu_free_device_unfenced(g_substep_geom_dev_pool);
     g_substep_geom_dev_pool = NULL;

@@ -3728,14 +3728,16 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
         const int n_win = (n_steps_win + win_step - 1) / win_step;
         std::vector<MPI_Request> win_reqs[2];
         std::vector<int> win_peers[2];
-        if(p2p_ok_local && req_count > 0)
+        if(p2p_ok_local && n_win > 0)
         {
             /* Pre-reserve both double-buffered window vectors BEFORE the p2p_ok_all
              * collective so posting MPI_Irecv/MPI_Isend cannot throw std::bad_alloc. */
             const size_t per_win_req_cap = (size_t) req_count;
             try {
-                win_reqs[0].reserve(per_win_req_cap);
-                win_reqs[1].reserve(per_win_req_cap);
+                if(per_win_req_cap > 0) {
+                    win_reqs[0].reserve(per_win_req_cap);
+                    win_reqs[1].reserve(per_win_req_cap);
+                }
                 win_peers[0].reserve((size_t) win_step);
                 win_peers[1].reserve((size_t) win_step);
             } catch(const std::bad_alloc &) {p2p_ok_local = 0;}
@@ -3809,11 +3811,26 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
             struct LETSubtreeHeader *flat_hdr_recv = (struct LETSubtreeHeader *) mymalloc("LET_flat_hdr_recv",
                 (size_t) hr_off * hdr_sz + 1);
 
-            /* Windowed double-buffered XOR direct-P2P exchange: throttle concurrent
-             * Slingshot-11 requests from 6*(NTask-1) (~6138 at 1024 ranks) down to
-             * <=384/rank AND overlap host OpenMP stream planning + decode of window w
-             * with NIC transfers of window w+1 (zero extra memory since flat_recv and
-             * slot_prefix[peer] are already disjoint per peer). */
+            /* On the windowed P2P path, lay out recv_offsets and recv_hdr_offsets in XOR
+             * step order (s = round_s0 .. round_s1 - 1) so every window w occupies ONE
+             * contiguous byte slice of flat_recv completely disjoint from window w+1's
+             * in-flight MPI_Irecv destinations, and GPU install uploads each byte once. */
+            int p2p_r_off = 0, p2p_hr_off = 0;
+            for(int s = round_s0; s < round_s1; s++)
+            {
+                const int peer = ThisTask ^ s;
+                if(peer >= NTask || peer == ThisTask) continue;
+                recv_offsets[peer]     = p2p_r_off;
+                recv_hdr_offsets[peer] = p2p_hr_off;
+                p2p_r_off  += round_recv_units[peer];
+                p2p_hr_off += round_recv_hdr_counts[peer];
+            }
+
+            /* Windowed double-buffered XOR direct-P2P exchange: up to 2 windows are live
+             * concurrently (<= 128 peers -> <= 768 unchunked requests/rank, plus any extra
+             * chunked requests for payloads > GIZMO_ALLTOALLV_P2P_CHUNK_BYTES, down from
+             * ~6,138 at 1024 ranks), overlapping host/GPU decode of window w with NIC
+             * transfers of window w+1 into disjoint XOR-ordered slices of flat_recv. */
             auto post_chunked_vec = [&](std::vector<MPI_Request> &reqs, int is_send, const void *sptr, void *rptr, uint64_t nbytes, int peer, int tag) {
                 uint64_t off = 0;
                 while(off < nbytes)
@@ -3841,7 +3858,10 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
                 {
                     const int peer = ThisTask ^ s;
                     if(peer >= NTask || peer == ThisTask) continue;
-                    peers.push_back(peer);
+                    if(round_recv_units[peer] > 0 || round_recv_hdr_counts[peer] > 0)
+                    {
+                        peers.push_back(peer);
+                    }
                     if(round_recv_units[peer] > 0)
                     {
                         unsigned char *dst = flat_recv + (size_t) recv_offsets[peer] * unit_sz;
@@ -4265,7 +4285,7 @@ static let_exchange_status_t let_unpack_and_install_peers(
     /* Pass 1: validate sender metadata for this peer subset (or all ranks when peers==NULL),
      * plan each nonempty sender's stream into blocks in parallel, and install into disjoint
      * foreign slots (AoS + SoA mirror). */
-    size_t recv_units_total = 0;
+    size_t recv_units_min = SIZE_MAX, recv_units_max = 0;
     const int count_iter = peers ? n_peers : NTask;
     {
         struct let_active_sender {
@@ -4295,7 +4315,10 @@ static let_exchange_status_t let_unpack_and_install_peers(
                 const struct LETSubtreeHeader *hdrs = recv_hdr_buf + my_hoff;
                 unit_off += (size_t) runits;
                 hdr_scan += hcount;
-                if(my_uoff + (size_t) runits > recv_units_total) {recv_units_total = my_uoff + (size_t) runits;}
+                if(runits > 0) {
+                    if(my_uoff < recv_units_min) {recv_units_min = my_uoff;}
+                    if(my_uoff + (size_t) runits > recv_units_max) {recv_units_max = my_uoff + (size_t) runits;}
+                }
                 if(rcount == 0)
                 {
                     if(runits != 0 || hcount != 0)
@@ -4417,22 +4440,28 @@ static let_exchange_status_t let_unpack_and_install_peers(
 #if defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE
                 /* On the device where the tree passes run there: flatten planned blocks as offsets into the
                  * receive buffer, which the device copies once for the pass and frees after it. */
-                if(total_blocks <= (long long) INT_MAX)
+                if(total_blocks <= (long long) INT_MAX && recv_units_min < recv_units_max)
                 {
                     try
                     {
+                        /* On the windowed P2P path, recv_offsets is laid out in XOR step order so
+                         * [recv_units_min, recv_units_max) is the exact contiguous slice owned by
+                         * this completed window — never touching any in-flight next-window MPI_Irecv
+                         * region and uploading each received byte exactly once. */
+                        const unsigned char *win_buf = recv_buf + recv_units_min * LET_WIRE_UNIT_BYTES;
+                        const size_t win_bytes = (recv_units_max - recv_units_min) * LET_WIRE_UNIT_BYTES;
                         std::vector<struct let_install_block> dev_blocks;
                         dev_blocks.reserve((size_t) total_blocks);
                         for(int a = 0; a < n_active; a++)
                         {
                             for(const struct let_decode_block &b : sender_blocks[(size_t) a])
                             {
-                                dev_blocks.push_back({(long long)(b.kinds - recv_buf), (long long)(b.payload - recv_buf), (long long)(b.end - recv_buf),
+                                dev_blocks.push_back({(long long)(b.kinds - win_buf), (long long)(b.payload - win_buf), (long long)(b.end - win_buf),
                                                       b.sender, b.rcount, b.j0, b.j1, b.slot_base, b.lo, b.hi, b.exit_to});
                             }
                         }
                         const struct let_wire_kind_sizes kind_sizes = let_wire_build_kind_sizes();
-                        bad = gpu_let_install_blocks(recv_buf, recv_units_total * LET_WIRE_UNIT_BYTES, dev_blocks.data(), (int) dev_blocks.size(),
+                        bad = gpu_let_install_blocks(win_buf, win_bytes, dev_blocks.data(), (int) dev_blocks.size(),
                                                      (integertime) All.Ti_Current, kind_sizes,
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
                                                      ForeignLeafIDCap,

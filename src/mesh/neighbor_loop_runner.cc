@@ -2242,23 +2242,27 @@ static size_t                g_nlr_hbm_mirror_cap_p  = 0;
 static size_t                g_nlr_hbm_mirror_cap_c  = 0;
 static int                   g_nlr_hbm_mirror_in_use = 0;
 
-struct alignas(16) NlrHbmCopy16 { uint64_t a, b; };
-
-template <typename T>
+template <size_t ChunkBytes>
 struct NlrHbmStreamCopyFunctor {
-    T       *dst;
-    const T *src;
-    KOKKOS_INLINE_FUNCTION void operator()(const size_t i) const { dst[i] = src[i]; }
+    unsigned char       *dst;
+    const unsigned char *src;
+    KOKKOS_INLINE_FUNCTION void operator()(const size_t i) const
+    {
+        unsigned char tmp[ChunkBytes];
+        memcpy(tmp, src + i * ChunkBytes, ChunkBytes);
+        memcpy(dst + i * ChunkBytes, tmp, ChunkBytes);
+    }
 };
 
-/* Stream live slices directly on the default execution space via coalesced 16-byte
- * device loads/stores so both coherent host-memory GPUs (NVLink-C2C) and discrete
- * GPUs with host-preferred managed particle storage (XGMI / Infinity Fabric) saturate
- * interconnect bandwidth while staying stream-ordered before the pair kernel with zero
- * host fences. */
+/* Stream live slices directly on the default execution space via 16-byte object-representation
+ * copies (valid byte-pointer memcpy, no unrelated-type aliasing) so coherent host-memory GPUs
+ * (CUDA system memory / NVLink-C2C) saturate interconnect bandwidth while staying stream-ordered
+ * before the pair kernel with zero host fences. */
 static inline void nlr_stream_copy_hbm(void *dst, const void *src, size_t nbytes)
 {
     if(nbytes == 0) {return;}
+    unsigned char *dst_b = static_cast<unsigned char *>(dst);
+    const unsigned char *src_b = static_cast<const unsigned char *>(src);
     const uintptr_t align_mask =
         (reinterpret_cast<uintptr_t>(dst) |
          reinterpret_cast<uintptr_t>(src) |
@@ -2266,21 +2270,15 @@ static inline void nlr_stream_copy_hbm(void *dst, const void *src, size_t nbytes
     if((align_mask & 15u) == 0u) {
         Kokkos::parallel_for("nlr_hbm_mirror_copy16",
             Kokkos::RangePolicy<size_t>(0, nbytes >> 4),
-            NlrHbmStreamCopyFunctor<NlrHbmCopy16>{
-                static_cast<NlrHbmCopy16 *>(dst),
-                static_cast<const NlrHbmCopy16 *>(src)});
+            NlrHbmStreamCopyFunctor<16>{dst_b, src_b});
     } else if((align_mask & 7u) == 0u) {
         Kokkos::parallel_for("nlr_hbm_mirror_copy8",
             Kokkos::RangePolicy<size_t>(0, nbytes >> 3),
-            NlrHbmStreamCopyFunctor<uint64_t>{
-                static_cast<uint64_t *>(dst),
-                static_cast<const uint64_t *>(src)});
+            NlrHbmStreamCopyFunctor<8>{dst_b, src_b});
     } else {
         Kokkos::parallel_for("nlr_hbm_mirror_copy1",
             Kokkos::RangePolicy<size_t>(0, nbytes),
-            NlrHbmStreamCopyFunctor<unsigned char>{
-                static_cast<unsigned char *>(dst),
-                static_cast<const unsigned char *>(src)});
+            NlrHbmStreamCopyFunctor<1>{dst_b, src_b});
     }
 }
 
@@ -2878,8 +2876,8 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
     int64_t *offsets      = gnl.offsets;
     int     *neighbors    = gnl.neighbors;
 
-    /* Optional HBM read-only gas mirror when P/CellP are confirmed host-resident on a
-     * GPU build (CUDA system memory or confirmed HOST-preferred managed placement):
+    /* Optional HBM read-only gas mirror when P/CellP live in CUDA coherent system
+     * memory (GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY, e.g. Grace-Blackwell NVLink-C2C):
      * streams live local gas [0, n_local_gas) and imported ghost [num_local, num_total)
      * slices into device HBM via Kokkos-portable 16-byte coalesced device copy when
      * active density and pair reuse amortize the copy. Inside a hydro corridor, the
@@ -2913,6 +2911,7 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
         }
     };
     NlrModeAHbmGasMirrorGuard _nlr_hbm_mirror_guard(ctx, P_gpu, CellP_gpu);
+    int mirror_exc = 0;
     if constexpr (nlr_spec_mode_a_hbm_ro_mirror_v<Spec>) {
         constexpr int       NLR_HBM_MIRROR_MIN_ACTIVE = 16384;
         constexpr long long NLR_HBM_MIRROR_MAX_COPY_RATIO = 8;
@@ -2942,80 +2941,98 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
                     ((n_ghost > 0 || args.num_total <= All.MaxPartGas) &&
                      ((long long)(num_local - n_local_gas) * 10LL <= n_gas_copy));
                 int hole_hit = 0;
-                if(!copy_contiguous) {
-                    const int lo = n_local_gas, hi = num_local, ntot = args.num_total;
-                    int act_hit = 0, ngb_hit = 0;
-                    Kokkos::parallel_reduce("nlr_hbm_check_act", Kokkos::RangePolicy<>(0, N),
-                        KOKKOS_LAMBDA(const int a, int &bad) {
-                            const int idx = d_active_idx[a];
-                            if(idx < 0 || idx >= ntot || (idx >= lo && idx < hi)) {bad = 1;}
-                        }, Kokkos::Max<int>(act_hit));
-                    if(act_hit <= 0 && gnl.total_pairs > 0) {
-                        Kokkos::parallel_reduce("nlr_hbm_check_ngb", Kokkos::RangePolicy<int64_t>(0, gnl.total_pairs),
-                            KOKKOS_LAMBDA(const int64_t nn, int &bad) {
-                                const int idx = neighbors[nn];
+                try {
+                    if(!copy_contiguous) {
+                        const int lo = n_local_gas, hi = num_local, ntot = args.num_total;
+                        int act_hit = 0, ngb_hit = 0;
+                        Kokkos::parallel_reduce("nlr_hbm_check_act", Kokkos::RangePolicy<>(0, N),
+                            KOKKOS_LAMBDA(const int a, int &bad) {
+                                const int idx = d_active_idx[a];
                                 if(idx < 0 || idx >= ntot || (idx >= lo && idx < hi)) {bad = 1;}
-                            }, Kokkos::Max<int>(ngb_hit));
+                            }, Kokkos::Max<int>(act_hit));
+                        if(act_hit <= 0 && gnl.total_pairs > 0) {
+                            Kokkos::parallel_reduce("nlr_hbm_check_ngb", Kokkos::RangePolicy<int64_t>(0, gnl.total_pairs),
+                                KOKKOS_LAMBDA(const int64_t nn, int &bad) {
+                                    const int idx = neighbors[nn];
+                                    if(idx < 0 || idx >= ntot || (idx >= lo && idx < hi)) {bad = 1;}
+                                }, Kokkos::Max<int>(ngb_hit));
+                        }
+                        /* Kokkos::Max<int> initializes the reducer to INT_MIN, so no-hit reads <= 0. */
+                        hole_hit = (act_hit > 0 || ngb_hit > 0) ? 1 : 0;
                     }
-                    /* Kokkos::Max<int> initializes the reducer to INT_MIN, so no-hit reads <= 0. */
-                    hole_hit = (act_hit > 0 || ngb_hit > 0) ? 1 : 0;
-                }
-                if(!hole_hit) {
-                    struct particle_data *p_dev = nullptr;
-                    struct gas_cell_data *c_dev = nullptr;
-                    bool own_here = false;
-                    if(reuse_cached) {
-                        p_dev = g_nlr_hbm_mirror_p;
-                        c_dev = g_nlr_hbm_mirror_c;
-                    } else {
-                        if(g_nlr_hbm_mirror_p != nullptr || g_nlr_hbm_mirror_c != nullptr) {
-                            (void) nlr_mode_a_hbm_mirror_trim_if_idle();
-                        }
-                        /* All staging, CSR, tree, and DeviceContext buffers for this call are
-                         * already live; allow up to 75% of remaining free device HBM. */
-                        if(gizmo_device_has_room(need_bytes, 0.75)) {
-                            p_dev = (struct particle_data *) gizmo_gpu_alloc_device(bytes_p, "nlr_modea_p_hbm");
-                            c_dev = p_dev ? (struct gas_cell_data *) gizmo_gpu_alloc_device(bytes_c, "nlr_modea_cellp_hbm") : nullptr;
-                            if(p_dev != nullptr && c_dev != nullptr) {
-                                if(in_corridor && g_nlr_hbm_mirror_in_use == 0) {
-                                    g_nlr_hbm_mirror_p     = p_dev;
-                                    g_nlr_hbm_mirror_c     = c_dev;
-                                    g_nlr_hbm_mirror_cap_p = bytes_p;
-                                    g_nlr_hbm_mirror_cap_c = bytes_c;
-                                } else {
-                                    own_here = true;
-                                }
-                            } else {
-                                if(c_dev) {gizmo_gpu_free_device(c_dev); c_dev = nullptr;}
-                                if(p_dev) {gizmo_gpu_free_device(p_dev); p_dev = nullptr;}
-                            }
-                        }
-                    }
-                    if(p_dev != nullptr && c_dev != nullptr) {
-                        if(!own_here) {
-                            g_nlr_hbm_mirror_in_use++;
-                            _nlr_hbm_mirror_guard.pinned_use = true;
-                        }
-                        _nlr_hbm_mirror_guard.d_P_hbm     = p_dev;
-                        _nlr_hbm_mirror_guard.d_CellP_hbm = c_dev;
-                        _nlr_hbm_mirror_guard.owns_alloc  = own_here;
-                        if(copy_contiguous) {
-                            nlr_stream_copy_hbm(p_dev, P_gpu, bytes_p);
-                            nlr_stream_copy_hbm(c_dev, CellP_gpu, bytes_c);
+                    if(!hole_hit) {
+                        struct particle_data *p_dev = nullptr;
+                        struct gas_cell_data *c_dev = nullptr;
+                        bool own_here = false;
+                        if(reuse_cached) {
+                            p_dev = g_nlr_hbm_mirror_p;
+                            c_dev = g_nlr_hbm_mirror_c;
                         } else {
-                            if(n_local_gas > 0) {
-                                nlr_stream_copy_hbm(p_dev, P_gpu, (size_t)n_local_gas * sizeof(struct particle_data));
-                                nlr_stream_copy_hbm(c_dev, CellP_gpu, (size_t)n_local_gas * sizeof(struct gas_cell_data));
+                            if(g_nlr_hbm_mirror_p != nullptr || g_nlr_hbm_mirror_c != nullptr) {
+                                (void) nlr_mode_a_hbm_mirror_trim_if_idle();
                             }
-                            if(n_ghost > 0) {
-                                nlr_stream_copy_hbm(p_dev + num_local, P_gpu + num_local, (size_t)n_ghost * sizeof(struct particle_data));
-                                nlr_stream_copy_hbm(c_dev + num_local, CellP_gpu + num_local, (size_t)n_ghost * sizeof(struct gas_cell_data));
+                            /* All staging, CSR, tree, and DeviceContext buffers for this call are
+                             * already live; allow up to 75% of remaining free device HBM. */
+                            if(gizmo_device_has_room(need_bytes, 0.75)) {
+                                p_dev = (struct particle_data *) gizmo_gpu_alloc_device(bytes_p, "nlr_modea_p_hbm");
+                                c_dev = p_dev ? (struct gas_cell_data *) gizmo_gpu_alloc_device(bytes_c, "nlr_modea_cellp_hbm") : nullptr;
+                                if(p_dev != nullptr && c_dev != nullptr) {
+                                    if(in_corridor && g_nlr_hbm_mirror_in_use == 0) {
+                                        g_nlr_hbm_mirror_p     = p_dev;
+                                        g_nlr_hbm_mirror_c     = c_dev;
+                                        g_nlr_hbm_mirror_cap_p = bytes_p;
+                                        g_nlr_hbm_mirror_cap_c = bytes_c;
+                                    } else {
+                                        own_here = true;
+                                    }
+                                } else {
+                                    if(c_dev) {gizmo_gpu_free_device(c_dev); c_dev = nullptr;}
+                                    if(p_dev) {gizmo_gpu_free_device(p_dev); p_dev = nullptr;}
+                                }
                             }
                         }
-                        ctx.P       = p_dev;
-                        ctx.CellP   = c_dev;
-                        ctx.P_write = P_gpu;
+                        if(p_dev != nullptr && c_dev != nullptr) {
+                            if(!own_here) {
+                                g_nlr_hbm_mirror_in_use++;
+                                _nlr_hbm_mirror_guard.pinned_use = true;
+                            }
+                            _nlr_hbm_mirror_guard.d_P_hbm     = p_dev;
+                            _nlr_hbm_mirror_guard.d_CellP_hbm = c_dev;
+                            _nlr_hbm_mirror_guard.owns_alloc  = own_here;
+                            if(copy_contiguous) {
+                                nlr_stream_copy_hbm(p_dev, P_gpu, bytes_p);
+                                nlr_stream_copy_hbm(c_dev, CellP_gpu, bytes_c);
+                            } else {
+                                if(n_local_gas > 0) {
+                                    nlr_stream_copy_hbm(p_dev, P_gpu, (size_t)n_local_gas * sizeof(struct particle_data));
+                                    nlr_stream_copy_hbm(c_dev, CellP_gpu, (size_t)n_local_gas * sizeof(struct gas_cell_data));
+                                }
+                                if(n_ghost > 0) {
+                                    nlr_stream_copy_hbm(p_dev + num_local, P_gpu + num_local, (size_t)n_ghost * sizeof(struct particle_data));
+                                    nlr_stream_copy_hbm(c_dev + num_local, CellP_gpu + num_local, (size_t)n_ghost * sizeof(struct gas_cell_data));
+                                }
+                            }
+                            ctx.P       = p_dev;
+                            ctx.CellP   = c_dev;
+                            ctx.P_write = P_gpu;
+                        }
                     }
+                } catch(...) {
+                    mirror_exc = 1;
+                    try { Kokkos::fence("run_mode_a_mirror_err"); }
+                    catch(const std::exception &e) {
+                        char fmsg[256];
+                        snprintf(fmsg, sizeof(fmsg), "run_mode_a: HBM mirror recovery fence failed: %s", e.what());
+                        gizmo_fatal_hard_exit_reviewed(7711, fmsg, __FILE__, __LINE__, __FUNCTION__);
+                    } catch(...) {
+                        gizmo_fatal_hard_exit_reviewed(7711, "run_mode_a: HBM mirror recovery fence failed",
+                                                       __FILE__, __LINE__, __FUNCTION__);
+                    }
+                    ctx.P       = P_gpu;
+                    ctx.CellP   = CellP_gpu;
+                    ctx.P_write = P_gpu;
+                    gizmo_request_controlled_stop(7711, "run_mode_a: HBM mirror validation/copy failed",
+                                                  __FILE__, __LINE__, __FUNCTION__);
                 }
             }
         }
@@ -3025,15 +3042,17 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
      * mean row degree (resolved once here rather than per chunk). */
     using TeamKernel = NlrModeATeamPairKernel<Spec, DeviceCtx>;
     int team_width = 1;
-    int probe_exc = 0;
+    int probe_exc = mirror_exc;
     if constexpr (nlr_mode_a_pair_policy<Spec>() == ModeAPairAssignment::TeamRowReduce) {
-        try {
-            TeamKernel probe{ctx, d_actives, d_accums, offsets, neighbors, nullptr, nullptr, 0, cs};
-            team_width = nlr_mode_a_team_width<Spec>(probe, N, gnl.total_pairs);
-        } catch(const std::exception &) {
-            probe_exc = 1;
-            gizmo_request_controlled_stop(7711, "run_mode_a: team_width occupancy query failed",
-                                          __FILE__, __LINE__, __FUNCTION__);
+        if(!probe_exc) {
+            try {
+                TeamKernel probe{ctx, d_actives, d_accums, offsets, neighbors, nullptr, nullptr, 0, cs};
+                team_width = nlr_mode_a_team_width<Spec>(probe, N, gnl.total_pairs);
+            } catch(const std::exception &) {
+                probe_exc = 1;
+                gizmo_request_controlled_stop(7711, "run_mode_a: team_width occupancy query failed",
+                                              __FILE__, __LINE__, __FUNCTION__);
+            }
         }
     }
 
