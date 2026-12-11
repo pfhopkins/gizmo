@@ -38,6 +38,9 @@ constexpr int    DO_MAX_SAMPLES     = 8192;
 constexpr int    DO_MIN_PEAK_SAMPS  = 16;
 constexpr int    DO_MIN_JUMP_BINS   = 2;     /* >= 4x step jump */
 constexpr int    DO_MAX_JUMP_BINS   = 4;     /* <= 16x step jump */
+constexpr int    DO_MIN_DEEP_PARTS  = 4;     /* minimum deep-rung particles to open a window */
+constexpr int    DO_SHELL_SUPP_TGT  = 256;   /* supplement fit samples from bin==best_b when n_deep < this */
+constexpr double DO_PEAK_REL_MAX    = 0.35;  /* unified relative acceleration residual threshold */
 constexpr double DO_MAX_DEEP_FRAC   = 0.18;  /* promote up to 18% deepest collisionless particles */
 constexpr double DO_SMOOTH_REG      = 1.0e-2;
 
@@ -148,6 +151,7 @@ struct SampleRec
     double vel[3];
     double acc[3];
     double anorm;
+    int    is_deep; /* 1 = effective_bin < best_b (eligible seed); 0 = active bin==best_b shell sample */
 };
 
 struct LearnedPeak
@@ -189,12 +193,6 @@ struct LearnedPeak
             inv_r * dx[1] + a0[1] + T0[1][0]*dx[0] + T0[1][1]*dx[1] + T0[1][2]*dx[2],
             inv_r * dx[2] + a0[2] + T0[2][0]*dx[0] + T0[2][1]*dx[1] + T0[2][2]*dx[2]
         };
-    }
-
-    Vec3<double> eval_accel(const Vec3<double> &pos, double t_rel) const
-    {
-        const Vec3<double> c_now = ctr + v_ctr * t_rel + a0 * (0.5 * t_rel * t_rel);
-        return eval_accel_at_ctr(pos, c_now);
     }
 };
 
@@ -387,7 +385,7 @@ static bool fit_peak_potential(const std::vector<SampleRec> &samps,
     }
     std::sort(rels.begin(), rels.end());
     pk.med_rel_res = rels[N / 2];
-    pk.valid = (pk.med_rel_res <= 0.35) ? 1 : 0;
+    pk.valid = (pk.med_rel_res <= DO_PEAK_REL_MAX) ? 1 : 0;
     return (pk.valid != 0);
 }
 
@@ -437,11 +435,34 @@ static bool                       g_closing_this_step = false;
 static bool                       g_closing_use_key_lookup = false;
 static std::vector<unsigned char> g_closing_mask;
 static std::vector<int>           g_closing_native_bin;
+static std::vector<int>           g_closing_pidx;
 static std::vector<ClosingKeyBin> g_closing_kb_loc;
 static std::vector<ClosingKeyBin> g_closing_kb_glob;
 
+/* Cached global eligible collisionless count (refreshed only on globally-synced full-active steps or init) */
+static long long                  g_cached_tot_coll = -1;
+
 /* Snapshot temporary state */
 static std::vector<SnapSavedEntry> g_snap_saved;
+
+static inline void clear_idx_to_slot_sparse(void)
+{
+    const int n_sz = (int)g_idx_to_slot.size();
+    for(const auto &me : g_members) {
+        if(me.pidx >= 0 && me.pidx < n_sz) {g_idx_to_slot[me.pidx] = -1;}
+    }
+}
+
+static inline void clear_closing_sparse(void)
+{
+    const int nm = (int)g_closing_mask.size();
+    const int nb = (int)g_closing_native_bin.size();
+    for(int idx : g_closing_pidx) {
+        if(idx >= 0 && idx < nm) {g_closing_mask[idx] = 0;}
+        if(idx >= 0 && idx < nb) {g_closing_native_bin[idx] = 0;}
+    }
+    g_closing_pidx.clear();
+}
 
 static long long g_stat_windows = 0;
 static long long g_stat_early_closes = 0;
@@ -523,7 +544,7 @@ static void discover_peaks_rank0(const std::vector<SampleRec> &all_samps, std::v
     for(int pk_try = 0; pk_try < DO_MAX_PEAKS; pk_try++) {
         int seed = -1;
         for(int idx : order) {
-            if(claimed[idx]) {continue;}
+            if(claimed[idx] || !all_samps[idx].is_deep) {continue;}
             const Vec3<double> sp{all_samps[idx].pos[0], all_samps[idx].pos[1], all_samps[idx].pos[2]};
             bool inside_prev_core = false;
             for(const auto &prev : peaks_out) {
@@ -652,18 +673,24 @@ static void discover_peaks_rank0(const std::vector<SampleRec> &all_samps, std::v
 
         LearnedPeak pk;
         if(fit_peak_potential(all_samps, pk_idx, ctr, v_ctr, a_com, r_min, r_max, pk)) {
-            int n_claimed_now = 0;
+            std::vector<int> claimed_now;
+            claimed_now.reserve(pk_idx.size());
+            int n_deep_in_pk = 0;
+            int n_deep_claimed = 0;
             for(int id : pk_idx) {
                 const SampleRec &sr = all_samps[id];
+                if(sr.is_deep) {n_deep_in_pk++;}
                 const Vec3<double> ap = pk.eval_accel_at_ctr(Vec3<double>{sr.pos[0], sr.pos[1], sr.pos[2]}, pk.ctr);
                 const double rx = ap[0] - sr.acc[0], ry = ap[1] - sr.acc[1], rz = ap[2] - sr.acc[2];
                 const double rel = sqrt(rx*rx + ry*ry + rz*rz) / std::max(sr.anorm, 1.0e-30);
-                if(rel <= 0.30) {
-                    claimed[id] = 1;
-                    n_claimed_now++;
+                if(rel <= DO_PEAK_REL_MAX) {
+                    claimed_now.push_back(id);
+                    if(sr.is_deep) {n_deep_claimed++;}
                 }
             }
-            if(n_claimed_now >= DO_MIN_PEAK_SAMPS) {
+            const int min_deep_req = std::max(DO_MIN_DEEP_PARTS, (n_deep_in_pk + 1) / 2);
+            if((int)claimed_now.size() >= DO_MIN_PEAK_SAMPS && n_deep_in_pk >= DO_MIN_DEEP_PARTS && n_deep_claimed >= min_deep_req) {
+                for(int id : claimed_now) {claimed[id] = 1;}
                 peaks_out.push_back(pk);
             } else {
                 claimed[seed] = 1;
@@ -683,13 +710,46 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
     g_closing_this_step = false;
     g_closing_use_key_lookup = false;
     g_opening_this_step = false;
+    struct ClosingCleanupGuard {
+        bool active;
+        ~ClosingCleanupGuard() {
+            if(active) {
+                clear_closing_sparse();
+                g_closing_kb_loc.clear();
+                g_closing_kb_glob.clear();
+            }
+        }
+    } closing_guard{had_close};
     if(g_window_open) {return;}
     if(All.NumCurrentTiStep < 2) {return;}
 
     const double t0 = my_second();
-    /* 0. O(TIMEBINS) fast-path skip for gas-dominated runs (isodisk, fire2ics, FIF):
-     * if no window just closed and gas already occupies the deepest bin (or within DO_MIN_JUMP_BINS),
-     * return immediately without scanning NumPart! */
+
+    /* Cap window horizon by dt_displacement and PM_Ti_endstep (under PMGRID) so PM kicks are never lost */
+    integertime ti_horizon = TIMEBASE - All.Ti_Current;
+    if(dt_displacement > 0.0 && All.Timebase_interval > 0.0) {
+        const double dti_disp = dt_displacement / All.Timebase_interval;
+        if(dti_disp < (double)ti_horizon) {ti_horizon = (integertime)dti_disp;}
+    }
+#ifdef PMGRID
+    if(All.PM_Ti_endstep > All.Ti_Current) {
+        const integertime dti_pm = All.PM_Ti_endstep - All.Ti_Current;
+        if(dti_pm < ti_horizon) {ti_horizon = dti_pm;}
+    }
+#endif
+
+    int max_act_b = 0;
+    for(int b = 1; b < TIMEBINS; b++) {
+        if(TimeBinActive[b]) {max_act_b = b;}
+    }
+    if(max_act_b <= DO_MIN_JUMP_BINS) {
+        g_time_fit += timediff(t0, my_second());
+        return;
+    }
+
+    /* 0. O(TIMEBINS) fast-path skip: if no window just closed and no active candidate bin b can
+     * possibly exist (gas occupies deepest bins, TimeBinActive[b] is false, ti_horizon is too short,
+     * or fewer than DO_MIN_DEEP_PARTS non-gas particles lie below b), return immediately! */
     if(!had_close) {
         long long loc_fast[2 * TIMEBINS];
         for(int b = 0; b < TIMEBINS; b++) {
@@ -703,7 +763,22 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
             if(glob_fast[b] > 0 && b < min_all) {min_all = b;}
             if(glob_fast[TIMEBINS + b] > 0 && b < min_gas) {min_gas = b;}
         }
-        if(min_all >= TIMEBINS || (min_gas < TIMEBINS && min_gas - min_all < DO_MIN_JUMP_BINS)) {
+        bool any_cand = false;
+        if(min_all < TIMEBINS && (min_gas >= TIMEBINS || min_gas - min_all >= DO_MIN_JUMP_BINS)) {
+            long long cum_ng = 0;
+            const int b_hi = std::min(max_act_b, std::min(min_gas, min_all + DO_MAX_JUMP_BINS));
+            for(int b = min_all; b <= b_hi; b++) {
+                const integertime cand_step = GET_INTEGERTIME_FROM_TIMEBIN(b);
+                if(cand_step > ti_horizon) {break;}
+                if(b - min_all >= DO_MIN_JUMP_BINS && TimeBinActive[b] && cum_ng >= DO_MIN_DEEP_PARTS) {
+                    any_cand = true;
+                    break;
+                }
+                const long long ng_b = glob_fast[b] - glob_fast[TIMEBINS + b];
+                if(ng_b > 0) {cum_ng += ng_b;}
+            }
+        }
+        if(!any_cand) {
             g_time_fit += timediff(t0, my_second());
             return;
         }
@@ -727,89 +802,136 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
         return P[i].TimeBin;
     };
 
-    /* 1. Global rung census (collisionless vs gas/sinks) */
-    long long loc_coll[TIMEBINS] = {0}, loc_other[TIMEBINS] = {0};
-    for(int i = 0; i < NumPart; i++) {
+    /* 1. O(N_active) rung census over ActiveParticleList (exact for all bins <= max_act_b because
+     * every particle with TimeBin <= max_act_b, including all closing members at g_b_cut, is active).
+     * Total eligible collisionless count tot_coll is refreshed only on rank-symmetric full-active
+     * top-level steps (or first entry), preventing both MPI deadlock and tiny-step O(NumPart) scans. */
+    if(g_cached_tot_coll < 0 || All.HighestActiveTimeBin == All.HighestOccupiedTimeBin) {
+        long long loc_tot = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(+:loc_tot)
+#endif
+        for(int i = 0; i < NumPart; i++) {
+            if(P[i].Mass <= 0.0) {continue;}
+            const int b = P[i].TimeBin;
+            if(b <= 0 || b >= TIMEBINS) {continue;}
+            if(do_is_eligible(i)) {loc_tot++;}
+        }
+        MPI_Allreduce(&loc_tot, &g_cached_tot_coll, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    }
+    const long long tot_coll = g_cached_tot_coll;
+    if(tot_coll < 256) {g_time_fit += timediff(t0, my_second()); return;}
+
+    long long loc_census[2 * TIMEBINS] = {0};
+    const int n_act = (int)ActiveParticleList.size();
+    for(int ii = 0; ii < n_act; ii++) {
+        const int i = ActiveParticleList[ii];
         if(P[i].Mass <= 0.0) {continue;}
         const int b = effective_bin(i);
         if(b <= 0 || b >= TIMEBINS) {continue;}
-        if(do_is_eligible(i)) {loc_coll[b]++;}
-        else {loc_other[b]++;}
+        if(do_is_eligible(i)) {loc_census[b]++;}
+        else {loc_census[TIMEBINS + b]++;}
     }
-    long long glob_coll[TIMEBINS] = {0}, glob_other[TIMEBINS] = {0};
-    MPI_Allreduce(loc_coll,  glob_coll,  TIMEBINS, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(loc_other, glob_other, TIMEBINS, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    long long glob_census[2 * TIMEBINS] = {0};
+    MPI_Allreduce(loc_census, glob_census, 2 * TIMEBINS, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    const long long *glob_coll  = glob_census;
+    const long long *glob_other = glob_census + TIMEBINS;
 
     int min_coll = TIMEBINS, min_other = TIMEBINS;
-    long long tot_coll = 0;
-    for(int b = 1; b < TIMEBINS; b++) {
-        tot_coll += glob_coll[b];
+    for(int b = 1; b <= max_act_b; b++) {
         if(glob_coll[b] > 0 && b < min_coll) {min_coll = b;}
         if(glob_other[b] > 0 && b < min_other) {min_other = b;}
     }
-    if(min_coll >= TIMEBINS || tot_coll < 256) {g_time_fit += timediff(t0, my_second()); return;}
-
-    /* Cap window horizon by dt_displacement and PM_Ti_endstep (under PMGRID) so PM kicks are never lost */
-    integertime ti_horizon = TIMEBASE - All.Ti_Current;
-    if(dt_displacement > 0.0 && All.Timebase_interval > 0.0) {
-        const double dti_disp = dt_displacement / All.Timebase_interval;
-        if(dti_disp < (double)ti_horizon) {ti_horizon = (integertime)dti_disp;}
-    }
-#ifdef PMGRID
-    if(All.PM_Ti_endstep > All.Ti_Current) {
-        const integertime dti_pm = All.PM_Ti_endstep - All.Ti_Current;
-        if(dti_pm < ti_horizon) {ti_horizon = dti_pm;}
-    }
-#endif
+    if(min_coll > max_act_b) {g_time_fit += timediff(t0, my_second()); return;}
 
     int best_b = 0;
     long long cum = 0;
-    for(int b = min_coll; b < TIMEBINS; b++) {
+    for(int b = min_coll; b <= max_act_b; b++) {
         if(b > min_other) {break;}
         const integertime cand_step = GET_INTEGERTIME_FROM_TIMEBIN(b);
         if(cand_step > ti_horizon) {break;}
         if(b - min_coll >= DO_MIN_JUMP_BINS && b - min_coll <= DO_MAX_JUMP_BINS &&
-           TimeBinActive[b] && cum >= 32 && (double)cum <= DO_MAX_DEEP_FRAC * (double)tot_coll) {
+           TimeBinActive[b] && cum >= DO_MIN_DEEP_PARTS && (double)cum <= DO_MAX_DEEP_FRAC * (double)tot_coll) {
             best_b = b;
         }
         cum += glob_coll[b];
     }
     if(best_b <= 0) {g_time_fit += timediff(t0, my_second()); return;}
 
-    /* 2. Collect local deep-rung eligible particles (effective_bin < best_b) for rank-proportional sampling */
+    /* 2. Collect local deep-rung eligible particles (effective_bin < best_b) and, when deep count
+     * is modest (< DO_SHELL_SUPP_TGT), also active bin==best_b shell particles to stabilize the fit. */
     std::vector<int> deep_idx;
-    const int n_act = (int)ActiveParticleList.size();
+    std::vector<int> shell_idx;
     for(int ii = 0; ii < n_act; ii++) {
         const int i = ActiveParticleList[ii];
         if(!TimeBinActive[P[i].TimeBin]) {continue;}
-        if(effective_bin(i) >= best_b) {continue;}
+        const int eb = effective_bin(i);
+        if(eb > best_b) {continue;}
         if(!do_is_eligible(i)) {continue;}
-        deep_idx.push_back(i);
+        if(eb < best_b) {deep_idx.push_back(i);}
+        else {shell_idx.push_back(i);}
     }
 
     /* 3. Rank-proportional sample quota -> Gatherv to rank 0 -> fit once on rank 0 -> Bcast <= 16 peaks! */
-    long long n_loc = (long long)deep_idx.size();
-    long long n_glob = 0;
-    MPI_Allreduce(&n_loc, &n_glob, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-    if(n_glob < DO_MIN_PEAK_SAMPS) {g_time_fit += timediff(t0, my_second()); return;}
+    long long n_loc_pair[2] = {(long long)deep_idx.size(), (long long)shell_idx.size()};
+    long long n_glob_pair[2] = {0, 0};
+    MPI_Allreduce(n_loc_pair, n_glob_pair, 2, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    const long long n_loc = n_loc_pair[0], n_glob = n_glob_pair[0];
+    const long long n_shell_loc = n_loc_pair[1], n_shell_glob = n_glob_pair[1];
+    if(n_glob < DO_MIN_DEEP_PARTS || (n_glob + n_shell_glob) < DO_MIN_PEAK_SAMPS) {
+        g_time_fit += timediff(t0, my_second());
+        return;
+    }
 
     std::vector<SampleRec> loc_samps;
     if(n_loc > 0) {
         int quota = (int)(((long long)DO_MAX_SAMPLES * n_loc + n_glob - 1) / n_glob);
         if(quota < 1) {quota = 1;}
         const int take = (int)std::min(n_loc, (long long)quota);
-        loc_samps.reserve(take);
+        loc_samps.reserve(take + 64);
         for(int k = 0; k < take; k++) {
             const int m = (int)(((long long)k * n_loc) / take);
             const int i = deep_idx[m];
-            SampleRec sr;
+            SampleRec sr{};
             for(int d = 0; d < 3; d++) {
                 sr.pos[d] = P[i].Pos[d];
                 sr.vel[d] = P[i].Vel[d];
                 sr.acc[d] = P[i].GravAccel[d];
             }
             sr.anorm = P[i].GravAccel.norm();
+            sr.is_deep = 1;
             if(std::isfinite(sr.anorm) && sr.anorm > 0.0) {loc_samps.push_back(sr);}
+        }
+    }
+    if(n_glob < DO_SHELL_SUPP_TGT && n_shell_loc > 0 && n_shell_glob > 0) {
+        const long long need_glob = std::min((long long)DO_SHELL_SUPP_TGT - n_glob, n_shell_glob);
+        int squota = (int)((need_glob * n_shell_loc + n_shell_glob - 1) / n_shell_glob);
+        if(squota < 1) {squota = 1;}
+        const int stake = (int)std::min(n_shell_loc, (long long)squota);
+        /* Pick the highest-acceleration bin==best_b shell particles (closest to the deep cores) */
+        std::vector<std::pair<double, int>> shell_an;
+        shell_an.reserve(n_shell_loc);
+        for(int i : shell_idx) {
+            const double an = P[i].GravAccel.norm();
+            if(std::isfinite(an) && an > 0.0) {shell_an.push_back({an, i});}
+        }
+        const int n_valid_sh = (int)shell_an.size();
+        const int take_sh = std::min(stake, n_valid_sh);
+        if(take_sh > 0 && take_sh < n_valid_sh) {
+            std::nth_element(shell_an.begin(), shell_an.begin() + take_sh, shell_an.end(),
+                             [](const auto &a, const auto &b){ return a.first > b.first; });
+        }
+        for(int k = 0; k < take_sh; k++) {
+            const int i = shell_an[k].second;
+            SampleRec sr{};
+            for(int d = 0; d < 3; d++) {
+                sr.pos[d] = P[i].Pos[d];
+                sr.vel[d] = P[i].Vel[d];
+                sr.acc[d] = P[i].GravAccel[d];
+            }
+            sr.anorm = shell_an[k].first;
+            sr.is_deep = 0;
+            loc_samps.push_back(sr);
         }
     }
 
@@ -871,9 +993,10 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
     const integertime final_ti_step = GET_INTEGERTIME_FROM_TIMEBIN(best_b);
     if(final_ti_step > ti_horizon) {g_time_fit += timediff(t0, my_second()); return;}
 
+    clear_idx_to_slot_sparse();
     g_members.clear();
     g_members.reserve(deep_idx.size() + 256);
-    g_idx_to_slot.assign(NumPart, -1);
+    if((int)g_idx_to_slot.size() < NumPart) {g_idx_to_slot.resize(NumPart, -1);}
 
     g_b_cut = best_b;
     g_ti_open = All.Ti_Current;
@@ -889,6 +1012,7 @@ int ml_deep_orbit_maybe_promote_bin(int i, int native_bin)
 {
     if(!g_opening_this_step) {return 0;}
     if(native_bin <= 0 || native_bin >= g_b_cut) {return 0;}
+    if(g_b_cut - native_bin > DO_MAX_JUMP_BINS) {return 0;}
     if(!do_is_eligible(i)) {return 0;}
     if(i < 0 || i >= (int)g_idx_to_slot.size()) {return 0;}
 
@@ -898,8 +1022,7 @@ int ml_deep_orbit_maybe_promote_bin(int i, int native_bin)
         me.key = make_pkey(i);
         me.native_bin = native_bin;
         me.peak_id = -1;
-        /* Clamp db to [1, DO_MAX_JUMP_BINS+2] to prevent shift overflow on abrupt dt drops */
-        const int db = std::min(std::max(1, g_b_cut - native_bin), DO_MAX_JUMP_BINS + 2);
+        const int db = g_b_cut - native_bin;
         me.n_sub = std::max(16, 2 * (1 << db));
         me.x0 = P[i].Pos;
         me.v0 = P[i].Vel;
@@ -952,10 +1075,10 @@ void ml_deep_orbit_open_windows(void)
     const int n_mem = (int)g_members.size();
     const double dt_drift = get_drift_factor_undilated(g_ti_open, g_ti_close);
     if(!(dt_drift > 0.0)) {
+        clear_idx_to_slot_sparse();
         g_opening_this_step = false;
         g_window_open = false;
         g_members.clear();
-        g_idx_to_slot.clear();
         return;
     }
 
@@ -976,12 +1099,9 @@ void ml_deep_orbit_open_windows(void)
 
         int best_pk = -1;
         double best_rel = 1.0e300;
-        int nearest_pk = -1;
-        double nearest_r = 1.0e300;
         for(int k = 0; k < (int)g_peaks.size(); k++) {
             const double r = do_min_image(me.x0, g_peaks[k].ctr).norm();
             if(r > 1.5 * g_peaks[k].r_max) {continue;}
-            if(r < nearest_r) {nearest_r = r; nearest_pk = k;}
             const Vec3<double> ap = g_peaks[k].eval_accel_at_ctr(me.x0, g_peaks[k].ctr);
             const double rel = (ap - me.a0_exact).norm() / anorm;
             if(rel < best_rel) {
@@ -989,10 +1109,8 @@ void ml_deep_orbit_open_windows(void)
                 best_pk = k;
             }
         }
-        if(best_pk >= 0) {
+        if(best_pk >= 0 && best_rel <= DO_PEAK_REL_MAX) {
             me.peak_id = best_pk;
-        } else if(nearest_pk >= 0) {
-            me.peak_id = nearest_pk;
         } else {
             me.peak_id = -1;
             loc_strag++;
@@ -1024,8 +1142,10 @@ void ml_deep_orbit_close_due_windows(void)
     if(All.Ti_Current < g_ti_close) {return;}
 
     const int n_mem = (int)g_members.size();
-    g_closing_mask.assign(NumPart, 0);
-    g_closing_native_bin.assign(NumPart, 0);
+    clear_closing_sparse();
+    if((int)g_closing_mask.size() < NumPart) {g_closing_mask.resize(NumPart, 0);}
+    if((int)g_closing_native_bin.size() < NumPart) {g_closing_native_bin.resize(NumPart, 0);}
+    g_closing_pidx.resize(n_mem);
     g_closing_kb_loc.resize(n_mem);
     g_carried_dp_idx.resize(n_mem);
 
@@ -1040,6 +1160,7 @@ void ml_deep_orbit_close_due_windows(void)
 #endif
         g_closing_mask[i] = 1;
         g_closing_native_bin[i] = me.native_bin;
+        g_closing_pidx[m] = i;
         g_closing_kb_loc[m] = ClosingKeyBin{me.key, me.native_bin};
         g_carried_dp_idx[m] = i;
     }
@@ -1048,8 +1169,8 @@ void ml_deep_orbit_close_due_windows(void)
     g_closing_this_step = true;
     g_closing_use_key_lookup = false;
     g_window_open = false;
+    clear_idx_to_slot_sparse();
     g_members.clear();
-    g_idx_to_slot.clear();
     gpu_particles_arena_invalidate();
 }
 
@@ -1095,8 +1216,8 @@ void ml_deep_orbit_before_domain_decomp(void)
     }
     g_stat_early_closes++;
     g_window_open = false;
+    clear_idx_to_slot_sparse();
     g_members.clear();
-    g_idx_to_slot.clear();
     g_carried_dp_idx.clear();
     gpu_particles_arena_invalidate();
 }
@@ -1138,7 +1259,8 @@ void ml_deep_orbit_snapshot_begin(void)
               [](const auto &a, const auto &b){ return a.first < b.first; });
 
     g_snap_saved.reserve(g_members.size());
-    g_idx_to_slot.assign(NumPart, -1);
+    clear_idx_to_slot_sparse();
+    if((int)g_idx_to_slot.size() < NumPart) {g_idx_to_slot.resize(NumPart, -1);}
 
     for(int i = 0; i < NumPart; i++) {
         if(!do_is_eligible(i)) {continue;}
@@ -1182,7 +1304,7 @@ void ml_deep_orbit_finalize(void)
     MPI_Reduce(loc, glob, 5, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
     double tloc[2] = {g_time_fit, g_time_sub}, tmax[2] = {0.0, 0.0};
     MPI_Reduce(tloc, tmax, 2, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
-    if(ThisTask == 0 && glob[0] > 0) {
+    if(ThisTask == 0) {
         printf("ML_DEEP_ORBIT summary: windows=%lld avg_peaks=%.2f promoted_parts=%lld stragglers=%lld early_close=%lld maxrank_s(fit=%.2f sub=%.2f)\n",
                g_stat_windows, (double)g_stat_peaks_fit / std::max(g_stat_windows, 1LL),
                glob[1], glob[3], g_stat_early_closes, tmax[0], tmax[1]);
