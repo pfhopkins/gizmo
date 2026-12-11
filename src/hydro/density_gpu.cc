@@ -833,21 +833,35 @@ int hydro_substep_dev_cache_is_cells_active(void)
 #endif
 }
 
-/* Shared pre-acquire hint matching hydro_substep_dev_cache_acquire()'s exact first-compact
- * admission rule: returns 1 when this rank will not take first-compact HBM (host backend,
- * host-OpenMP small-step dispatch, or single-substep sparse step without resident pools
- * when cell levels cannot later raise Transport_Subcycle_N). */
+#ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
+static inline bool hydro_substep_first_geom_pool_ready(int n_slots)
+{
+    return (g_substep_dev_geom_cells != nullptr && g_substep_dev_geom_cap >= n_slots);
+}
+static inline bool hydro_substep_first_amortizes_alloc_rule(int n_rows_all, int n_slots)
+{
+    return (n_slots > 0 && n_rows_all >= 2048 && (long long)n_rows_all * 4LL >= (long long)n_slots);
+}
+#endif
+
+/* Conservative pre-acquire hint sharing hydro_substep_dev_cache_acquire()'s pool and
+ * allocation predicates: returns 1 when this rank will not take first-compact HBM
+ * (host backend, host-OpenMP small-step dispatch, or non-cell-level sparse step without
+ * resident pools and without enough later-substep work to amortize fresh allocation). */
 int hydro_substep_dev_cache_needs_full_ghosts_early(int n_rows_all, int64_t n_pairs_all, int n_slots, int n_sub_known)
 {
     if(gizmo_gpu_default_space_is_host() != 0) {return 1;}
     if(n_rows_all <= 0) {return 0;}
     if(hydro_substep_use_host_omp(n_rows_all, n_pairs_all)) {return 1;}
 #if defined(TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM) && !defined(TRANSPORT_SUBCYCLE_CELL_LEVELS)
-    if(n_sub_known <= 1 && n_slots > 0) {
-        const bool pool_ready = (g_substep_dev_cells != nullptr && g_substep_dev_cells_cap >= n_slots
-                                 && g_substep_dev_geom_cells != nullptr && g_substep_dev_geom_cap >= n_slots);
-        const bool amortizes_alloc = (n_rows_all >= 2048 && (long long)n_rows_all * 4LL >= (long long)n_slots);
-        if(!pool_ready && !amortizes_alloc) {return 1;}
+    if(n_slots > 0) {
+        const bool cells_ready = (g_substep_dev_cells != nullptr && g_substep_dev_cells_cap >= n_slots);
+        const bool pool_ready  = (cells_ready && hydro_substep_first_geom_pool_ready(n_slots));
+        const bool amortizes_alloc = hydro_substep_first_amortizes_alloc_rule(n_rows_all, n_slots);
+        const long long later_rows = (n_sub_known > 1) ? (long long)n_rows_all * (long long)(n_sub_known - 1) : 0LL;
+        const bool later_may_amortize = (n_rows_all >= 2048 && later_rows > 0
+                                         && (cells_ready || later_rows * 2LL >= (long long)n_slots));
+        if(!pool_ready && !amortizes_alloc && !later_may_amortize) {return 1;}
     }
 #else
     (void)n_slots; (void)n_sub_known;
@@ -1041,10 +1055,9 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
      * an O(N_gas) full pack. When want_later_compact is true, later sub-steps already
      * amortize dense packing so sub-step 0 packs both compact + geom once up front and
      * enables HBM kicks. */
-    const bool geom_pool_ready = (g_substep_dev_geom_cells != nullptr && g_substep_dev_geom_cap >= n_slots);
+    const bool geom_pool_ready = hydro_substep_first_geom_pool_ready(n_slots);
     const bool pool_ready_for_first = (cells_pool_ready && geom_pool_ready);
-    const bool first_amortizes_alloc = (n_slots > 0 && n_rows_all >= 2048
-                                        && (long long)n_rows_all * 4LL >= (long long)n_slots);
+    const bool first_amortizes_alloc = hydro_substep_first_amortizes_alloc_rule(n_rows_all, n_slots);
     const bool first_amortizes_pack  = (n_slots > 0 && n_rows_all >= 2048
                                         && (long long)n_rows_all * 4LL >= (long long)n_gas_slots);
     const bool can_alloc_geom = geom_pool_ready || first_amortizes_alloc || want_later_compact;
@@ -2539,11 +2552,6 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
 }
 #else
 extern "C" int hydro_substep_dev_pool_trim_if_idle(void) {return 0;}
-int hydro_substep_dev_cache_needs_full_ghosts_early(int n_rows_all, int64_t n_pairs_all, int n_slots, int n_sub_known)
-{
-    (void)n_rows_all; (void)n_pairs_all; (void)n_slots; (void)n_sub_known;
-    return 1;
-}
 #endif /* TRANSPORT_SUBCYCLE */
 
 static int g_hydro_eval_last_call_had_wakeup = 1;

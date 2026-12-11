@@ -3981,10 +3981,14 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
                                       hdr_sz, MPI_COMM_WORLD);
 
             /* Install this window's senders while their buffers are still alive on the mymalloc stack.
-             * Each lands at its prefix slot, so the result does not depend on which window carried it. */
-            let_exchange_status_t st = let_unpack_and_install(flat_recv, round_recv_records, round_recv_units,
-                                    flat_hdr_recv, round_recv_hdr_counts, hr_off, slot_prefix);
-            if(st != LET_OK) unpack_status = st;
+             * Each lands at its prefix slot, so the result does not depend on which window carried it.
+             * Retain the first unpack failure while still finishing the remaining collective exchanges. */
+            if(unpack_status == LET_OK)
+            {
+                let_exchange_status_t st = let_unpack_and_install(flat_recv, round_recv_records, round_recv_units,
+                                        flat_hdr_recv, round_recv_hdr_counts, hr_off, slot_prefix);
+                if(st != LET_OK) unpack_status = st;
+            }
 
             myfree(flat_hdr_recv);
             myfree(flat_hdr_send);

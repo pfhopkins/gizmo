@@ -970,14 +970,20 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
     long long bad_host = 0;
     try
     {
-        /* Non-throwing decline: a device that cannot hold one more receive-buffer-sized block sends the install to the host. */
+        /* Non-throwing decline: a device that cannot hold one more receive-buffer-sized block sends the install to the host.
+         * If an internal pool trim recorded a controlled stop during allocation, abort with -3 instead of falling back. */
         buf_dev = (unsigned char *) gizmo_gpu_alloc_device(recv_bytes > 0 ? recv_bytes : 1, "let_install_recv");
+        if(gizmo_controlled_stop_local_reason() != NULL) {free_dev_bufs_unfenced(); return -3;}
         blk_dev = (struct let_install_block *) gizmo_gpu_alloc_device((size_t) nblocks * sizeof(struct let_install_block), "let_install_blocks");
+        if(gizmo_controlled_stop_local_reason() != NULL) {free_dev_bufs_unfenced(); return -3;}
         bad_dev = (long long *) gizmo_gpu_alloc_device(sizeof(long long), "let_install_bad");
+        if(gizmo_controlled_stop_local_reason() != NULL) {free_dev_bufs_unfenced(); return -3;}
         if(stage_rid)
         {
-            f_rid_dev   = (int *)    gizmo_gpu_alloc_device(rid_total_nodes * sizeof(int), "let_install_rid");
+            f_rid_dev = (int *) gizmo_gpu_alloc_device(rid_total_nodes * sizeof(int), "let_install_rid");
+            if(gizmo_controlled_stop_local_reason() != NULL) {free_dev_bufs_unfenced(); return -3;}
             rid_off_dev = (size_t *) gizmo_gpu_alloc_device((size_t) nblocks * sizeof(size_t), "let_install_rid_off");
+            if(gizmo_controlled_stop_local_reason() != NULL) {free_dev_bufs_unfenced(); return -3;}
         }
         if(!buf_dev || !blk_dev || !bad_dev || (stage_rid && (!f_rid_dev || !rid_off_dev)))
         {
@@ -987,7 +993,7 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
         if(!gizmo_gpu_copy_to_device_staged(buf_dev, recv_buf, recv_bytes))   /* the receive buffer is pageable and 1-2 GB: staged */
         {
             free_dev_bufs_unfenced();
-            return (gizmo_controlled_stop_local_reason() != NULL) ? -3 : -2;
+            return -3; /* fail_staged already requested a controlled stop */
         }
         Kokkos::View<struct let_install_block *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> bto(blk_dev, (size_t) nblocks);
         Kokkos::View<const struct let_install_block *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> bfrom(blocks_host, (size_t) nblocks);
