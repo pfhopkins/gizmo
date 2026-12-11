@@ -55,6 +55,103 @@ KOKKOS_INLINE_FUNCTION void let_leaf_derived_fields(V &v, R &w, integertime ti_b
 #endif
 #endif
 }
+/* Additional fields derived from a single-particle leaf's already-transmitted fields when it carries
+ * no RT/CHIMES/CR/feedback payload and has canonical softening/nextnode/DM/gas defaults.  Applied after
+ * let_leaf_derived_fields() so w.node.u.d.s is already populated before DM_SCALARFIELD_SCREENING reads it.
+ * Keeping leaf_ags_zeta on the wire when adaptive gas/all softening is compiled lets every gas cell with
+ * nonzero AGS_zeta qualify for LET_WIRE_KIND_LEAF_PLAIN instead of falling back to LET_WIRE_KIND_LEAF. */
+template <class V, class R>
+KOKKOS_INLINE_FUNCTION void let_leaf_plain_extra_fields(V &v, R &w)
+{
+    v.apply(w.node.u.d.nextnode, (int) LET_WIRE_EXIT);
+    v.apply(w.node.maxsoft, w.leaf_force_softening);
+#if !defined(ADAPTIVE_GRAVSOFT_FORGAS) && !defined(ADAPTIVE_GRAVSOFT_FORALL)
+    v.apply(w.leaf_ags_zeta, (MyFloat) 0);
+#endif
+#if defined(GRAVTREE_CALCULATE_GAS_MASS_IN_NODE)
+    v.apply(w.node.gasmass, (w.leaf_type == 0) ? w.node.u.d.mass : (MyFloat) 0);
+#endif
+#ifdef RT_USE_GRAVTREE
+    for(int b = 0; b < N_RT_FREQ_BINS; b++) {v.apply(w.node.stellar_lum[b], (MyFloat) 0);}
+#ifdef CHIMES_STELLAR_FLUXES
+    for(int b = 0; b < CHIMES_LOCAL_UV_NBINS; b++)
+    {
+        v.apply(w.node.chimes_stellar_lum_G0[b],  (double) 0.0);
+        v.apply(w.node.chimes_stellar_lum_ion[b], (double) 0.0);
+    }
+#endif
+#endif
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+    v.apply(w.node.rt_source_lum_s, w.node.center);
+    v.apply(w.extnode.rt_source_lum_vs, Vec3<MyFloat>{(MyFloat) 0, (MyFloat) 0, (MyFloat) 0});
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    v.apply(w.node.cr_injection, (MyFloat) 0);
+#endif
+#if defined(SINK_CALC_DISTANCES) && defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+    v.apply(w.node.MaxFeedbackVel, (MyFloat) 0);
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+    v.apply(w.node.mass_dm, (w.leaf_type != 0) ? w.node.u.d.mass : (MyFloat) 0);
+    v.apply(w.node.s_dm,    (w.leaf_type != 0) ? w.node.u.d.s    : w.node.center);
+    v.apply(w.extnode.vs_dm, (w.leaf_type != 0) ? w.extnode.vs   : Vec3<MyFloat>{(MyFloat) 0, (MyFloat) 0, (MyFloat) 0});
+#endif
+}
+/* Additional fields derived for an emitting RT single-particle leaf (LET_WIRE_KIND_LEAF_RT): carries
+ * stellar_lum (+ CHIMES if enabled) and transmits raw particle velocity `raw_v` in the extnode.vs wire
+ * slot so both rt_source_lum_vs = (l_tot * raw_v) / l_tot and extnode.vs = (m * raw_v) / m reconstruct
+ * bit-for-bit identically to moment_finalize(). Applied after let_leaf_derived_fields() so w.node.u.d.s
+ * is already populated before DM_SCALARFIELD_SCREENING reads it. */
+template <class V, class R>
+KOKKOS_INLINE_FUNCTION void let_leaf_rt_derived_fields(V &v, R &w, const Vec3<MyFloat> &raw_v)
+{
+    v.apply(w.node.u.d.nextnode, (int) LET_WIRE_EXIT);
+    v.apply(w.node.maxsoft, w.leaf_force_softening);
+#if !defined(ADAPTIVE_GRAVSOFT_FORGAS) && !defined(ADAPTIVE_GRAVSOFT_FORALL)
+    v.apply(w.leaf_ags_zeta, (MyFloat) 0);
+#endif
+#if defined(GRAVTREE_CALCULATE_GAS_MASS_IN_NODE)
+    v.apply(w.node.gasmass, (w.leaf_type == 0) ? w.node.u.d.mass : (MyFloat) 0);
+#endif
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+    {
+        double l_tot = 0.0;
+        for(int b = 0; b < N_RT_FREQ_BINS; b++) {l_tot += (double) w.node.stellar_lum[b];}
+        Vec3<MyFloat> rt_s_val  = w.node.center;
+        Vec3<MyFloat> rt_vs_val = {(MyFloat) 0, (MyFloat) 0, (MyFloat) 0};
+        if(l_tot > 0.0)
+        {
+            const MyFloat l_acc = (MyFloat) l_tot;
+            rt_s_val  = Vec3<MyFloat>{(MyFloat)(l_tot * (double) w.node.center[0]),
+                                      (MyFloat)(l_tot * (double) w.node.center[1]),
+                                      (MyFloat)(l_tot * (double) w.node.center[2])} / l_acc;
+            rt_vs_val = Vec3<MyFloat>{(MyFloat)(l_tot * (double) raw_v[0]),
+                                      (MyFloat)(l_tot * (double) raw_v[1]),
+                                      (MyFloat)(l_tot * (double) raw_v[2])} / l_acc;
+        }
+        v.apply(w.node.rt_source_lum_s, rt_s_val);
+        v.apply(w.extnode.rt_source_lum_vs, rt_vs_val);
+    }
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    v.apply(w.node.cr_injection, (MyFloat) 0);
+#endif
+#if defined(SINK_CALC_DISTANCES) && defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+    v.apply(w.node.MaxFeedbackVel, (MyFloat) 0);
+#endif
+    const MyFloat m = w.node.u.d.mass;
+    const Vec3<MyFloat> vs_val = (m > 0)
+        ? (Vec3<MyFloat>{(MyFloat)((double) m * (double) raw_v[0]),
+                         (MyFloat)((double) m * (double) raw_v[1]),
+                         (MyFloat)((double) m * (double) raw_v[2])} / m)
+        : Vec3<MyFloat>{(MyFloat) 0, (MyFloat) 0, (MyFloat) 0};
+    v.apply(w.extnode.vs, vs_val);
+#ifdef DM_SCALARFIELD_SCREENING
+    v.apply(w.node.mass_dm,  (w.leaf_type != 0) ? m : (MyFloat) 0);
+    v.apply(w.node.s_dm,     (w.leaf_type != 0) ? w.node.u.d.s : w.node.center);
+    v.apply(w.extnode.vs_dm, (w.leaf_type != 0) ? vs_val : Vec3<MyFloat>{(MyFloat) 0, (MyFloat) 0, (MyFloat) 0});
+#endif
+}
 struct let_leaf_assign {
     template <class T> KOKKOS_INLINE_FUNCTION void apply(T &field, const T &value) {field = value;}
 };
@@ -63,7 +160,11 @@ struct let_leaf_matches {
     template <class T> KOKKOS_INLINE_FUNCTION void apply(const T &field, const T &value) {if(memcmp(&field, &value, sizeof(T)) != 0) {ok = 0;}}
 };
 
-enum {LET_WIRE_KIND_FULL = 1, LET_WIRE_KIND_LEAF = 2};
+enum {LET_WIRE_KIND_FULL = 1, LET_WIRE_KIND_LEAF = 2, LET_WIRE_KIND_LEAF_PLAIN = 3, LET_WIRE_KIND_LEAF_RT = 4, LET_WIRE_KIND_COUNT = 5};
+
+struct let_wire_kind_sizes {
+    int bytes[LET_WIRE_KIND_COUNT];
+};
 
 struct let_wire_writer {
     unsigned char *p;
@@ -87,34 +188,42 @@ struct let_wire_reader {
 template <class C, class R>
 KOKKOS_INLINE_FUNCTION void let_wire_fields(C &c, R &w, int kind)
 {
-    const int full = (kind == LET_WIRE_KIND_FULL);
+    const int full    = (kind == LET_WIRE_KIND_FULL);
+    const int plain   = (kind == LET_WIRE_KIND_LEAF_PLAIN);
+    const int compact = (kind == LET_WIRE_KIND_LEAF_PLAIN || kind == LET_WIRE_KIND_LEAF_RT);
     c.field(w.node.center);
     if(full) {c.field(w.node.len); c.field(w.node.u.d.s);}
     c.field(w.node.u.d.mass);
     if(full) {c.field(w.node.u.d.bitflags);}
     c.field(w.node.u.d.sibling);
-    c.field(w.node.u.d.nextnode);
+    if(!compact) {c.field(w.node.u.d.nextnode);}
     if(full) {c.field(w.node.Ti_current); c.field(w.node.N_part);}
-    c.field(w.node.maxsoft);
+    if(!compact) {c.field(w.node.maxsoft);}
 #if defined(GRAVTREE_CALCULATE_GAS_MASS_IN_NODE)
-    c.field(w.node.gasmass);
+    if(!compact) {c.field(w.node.gasmass);}
 #endif
 #ifdef RT_USE_GRAVTREE
-    c.field(w.node.stellar_lum);
+    if(!plain) {c.field(w.node.stellar_lum);}
 #ifdef CHIMES_STELLAR_FLUXES
-    c.field(w.node.chimes_stellar_lum_G0);
-    c.field(w.node.chimes_stellar_lum_ion);
+    if(!plain)
+    {
+        c.field(w.node.chimes_stellar_lum_G0);
+        c.field(w.node.chimes_stellar_lum_ion);
+    }
 #endif
 #endif
 #ifdef RT_SEPARATELY_TRACK_LUMPOS
-    c.field(w.node.rt_source_lum_s);
-    c.field(w.extnode.rt_source_lum_vs);
+    if(!compact)
+    {
+        c.field(w.node.rt_source_lum_s);
+        c.field(w.extnode.rt_source_lum_vs);
+    }
 #endif
 #ifdef SINK_PHOTONMOMENTUM
     if(full) {c.field(w.node.sink_lum); c.field(w.node.sink_lum_grad);}
 #endif
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
-    c.field(w.node.cr_injection);
+    if(!compact) {c.field(w.node.cr_injection);}
 #endif
 #ifdef SINK_CALC_DISTANCES
     if(full) {c.field(w.node.sink_mass); c.field(w.node.sink_pos);}
@@ -128,22 +237,29 @@ KOKKOS_INLINE_FUNCTION void let_wire_fields(C &c, R &w, int kind)
     if(full) {c.field(w.node.N_SINK);}
 #endif
 #if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
-    c.field(w.node.MaxFeedbackVel);
+    if(!compact) {c.field(w.node.MaxFeedbackVel);}
 #endif
 #endif
 #ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
     c.field(w.node.tidal_tensorps_prevstep);
 #endif
 #ifdef DM_SCALARFIELD_SCREENING
-    c.field(w.node.s_dm);
-    c.field(w.node.mass_dm);
-    c.field(w.extnode.vs_dm);
+    if(!compact)
+    {
+        c.field(w.node.s_dm);
+        c.field(w.node.mass_dm);
+        c.field(w.extnode.vs_dm);
+    }
 #endif
     c.field(w.extnode.vs);
     c.field(w.extnode.vmax);
     if(full) {c.field(w.leaf_tag); c.field(w.remote_id);}
     c.field(w.leaf_type);
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(ADAPTIVE_GRAVSOFT_FORALL)
     c.field(w.leaf_ags_zeta);
+#else
+    if(!compact) {c.field(w.leaf_ags_zeta);}
+#endif
     c.field(w.leaf_force_softening);
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
     c.field(w.leaf_id);
@@ -170,14 +286,15 @@ KOKKOS_INLINE_FUNCTION size_t let_wire_record_bytes(int kind)
     return s.n;
 }
 
-/* Exact byte offsets of node.u.d.sibling and node.u.d.nextnode inside a compact LEAF wire record,
- * derived from let_wire_fields() so all #ifdef payload layouts stay single-source-of-truth. */
-KOKKOS_INLINE_FUNCTION void let_wire_leaf_link_offsets(size_t *sib_off, size_t *next_off)
+/* Exact byte offsets of node.u.d.sibling and node.u.d.nextnode inside any wire record kind,
+ * derived from let_wire_fields() so all #ifdef payload layouts stay single-source-of-truth.
+ * Kinds that omit nextnode (LEAF_PLAIN, LEAF_RT) return next_off = (size_t)-1. */
+KOKKOS_INLINE_FUNCTION void let_wire_kind_link_offsets(int kind, size_t *sib_off, size_t *next_off)
 {
     struct LETNodeWire dummy;
     memset(&dummy, 0, sizeof(dummy));
     let_wire_link_offset_finder f = {&dummy.node.u.d.sibling, &dummy.node.u.d.nextnode, 0, (size_t) -1, (size_t) -1};
-    let_wire_fields(f, dummy, LET_WIRE_KIND_LEAF);
+    let_wire_fields(f, dummy, kind);
     *sib_off  = f.sib_off;
     *next_off = f.next_off;
 }
@@ -188,17 +305,29 @@ KOKKOS_INLINE_FUNCTION void let_wire_leaf_link_offsets(size_t *sib_off, size_t *
 KOKKOS_INLINE_FUNCTION int let_wire_decode(int kind, let_wire_reader &rd, struct LETNodeWire *w, integertime ti_build)
 {
     memset(w, 0, sizeof(*w));
-    if(kind != LET_WIRE_KIND_FULL && kind != LET_WIRE_KIND_LEAF) {return 0;}
+    if(kind != LET_WIRE_KIND_FULL && kind != LET_WIRE_KIND_LEAF &&
+       kind != LET_WIRE_KIND_LEAF_PLAIN && kind != LET_WIRE_KIND_LEAF_RT) {return 0;}
     let_wire_fields(rd, *w, kind);
     if(rd.bad) {return 0;}
     /* Not sent, because no reader of an imported node uses them: father (an imported node has no
      * father here); the momentum gathered since a kick and the kick time (read only behind the
      * kicked bit, which no shipped record carries); the kernel-length and divergence bounds (drifted,
      * read by nothing); Flag.  FULL records carry the sender's remote_id so targeted shortfall
-     * patching can request missing children in place; compact LEAF records leave remote_id = -1
+     * patching can request missing children in place; compact leaf kinds leave remote_id = -1
      * and restore derived leaf fields here. */
     w->node.u.d.father = -1;
-    if(kind == LET_WIRE_KIND_LEAF) {w->remote_id = -1; let_leaf_assign set; let_leaf_derived_fields(set, *w, ti_build);}
+    if(kind == LET_WIRE_KIND_LEAF || kind == LET_WIRE_KIND_LEAF_PLAIN || kind == LET_WIRE_KIND_LEAF_RT)
+    {
+        w->remote_id = -1;
+        let_leaf_assign set;
+        let_leaf_derived_fields(set, *w, ti_build);
+        if(kind == LET_WIRE_KIND_LEAF_PLAIN) {let_leaf_plain_extra_fields(set, *w);}
+        else if(kind == LET_WIRE_KIND_LEAF_RT)
+        {
+            const Vec3<MyFloat> raw_v = w->extnode.vs;
+            let_leaf_rt_derived_fields(set, *w, raw_v);
+        }
+    }
     return 1;
 }
 

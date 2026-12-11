@@ -20,7 +20,6 @@
 #include "../mesh/gpu_neighbor_list.h" /* gizmo_mark_kernel_radius_dirty_range */
 #include "../gravity/gpu_peano_walk.h"
 #include "../mesh/source_reach_map.h"   /* off from here to the next tree build */
-#include "../system/mpi_allgatherv_chunked.h" /* gizmo_mpi_allgatherv_hier_release_retained */
 
 
 /*! Announce that the local particle array was re-indexed: particles were
@@ -724,12 +723,8 @@ int domain_segments_per_rank_for_particles(long long total_particles, int *lower
 void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_mergesplit_key, int allow_peano_order_cadence)
 {
     (void) ghost_require_no_live_pool_for_layout_change("domain_Decomposition");
-#ifdef TRANSPORT_SUBCYCLE
-    hydro_substep_dev_pool_trim();   /* return retained transport HBM pool before precondition poll / decomposition allocations */
-#endif
     gizmo_exit_bad_stop_if_requested("domain:precondition");
     source_reach_map_invalidate();   /* the top-leaf layout is about to change */
-    gizmo_mpi_allgatherv_hier_release_retained(); /* release retained hierarchical SHM window before decomposition allocations */
     int i, ret, retsum; size_t bytes, all_bytes; double t0, t1;
     
     /* call first -before- a merge-split, to be sure particles are in the correct order in the tree */
@@ -1048,18 +1043,14 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     same step. */
 void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_key)
 {
+    /* fall back to full decomposition if persistent state is not available, or if
+       too many consecutive lightweight repartitions have occurred (top tree may be stale);
+       checked before the precondition poll so fallback does not run domain:precondition twice */
+    if(!PersistentKey || !domain_allocated_flag || LightRepartitionCount >= MAX_LIGHT_REPARTITIONS) {domain_Decomposition(UseAllTimeBins, 0, do_particle_mergesplit_key, 1); return;}
     (void) ghost_require_no_live_pool_for_layout_change("domain_Decomposition_light");
-#ifdef TRANSPORT_SUBCYCLE
-    hydro_substep_dev_pool_trim();   /* return retained transport HBM pool before precondition poll / decomposition allocations */
-#endif
     gizmo_exit_bad_stop_if_requested("domain:precondition");
     source_reach_map_invalidate();   /* the top-leaf layout is about to change */
-    gizmo_mpi_allgatherv_hier_release_retained(); /* release retained hierarchical SHM window before decomposition allocations */
     int i; size_t bytes; double t0, t1;
-
-    /* fall back to full decomposition if persistent state is not available, or if
-       too many consecutive lightweight repartitions have occurred (top tree may be stale) */
-    if(!PersistentKey || !domain_allocated_flag || LightRepartitionCount >= MAX_LIGHT_REPARTITIONS) {domain_Decomposition(UseAllTimeBins, 0, do_particle_mergesplit_key, 1); return;}
     LightRepartitionCount++;
     DomainCallsSincePeanoOrder++; /* a repartition exchanges particles, so it decays the ordering just as a full decomposition does */
 

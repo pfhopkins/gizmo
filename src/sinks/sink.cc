@@ -39,15 +39,46 @@ void sink_accretion(void)
 {
     if(All.TimeStep == 0.) return; /* no evolution */
     PRINT_STATUS("Sink operations begin...");
-    /* D1/S-SYNC defense-in-depth: force ghost reset at pipeline entry so each
-     * sink GPU loop's import/cleanup cycle re-imports fresh ghosts from home,
-     * ensuring writeback-resolved values (SwallowTime after env, SwallowID
-     * after feed) propagate back to ghost copies before the next loop reads. */
-    if(ghost_get_num_ghosts() > 0) { ghost_exchange_cleanup(); }
-#if defined(SINK_GRAVCAPTURE_NONGAS)
-    long i; for(i = 0; i < NumPart; i++) {P[i].SwallowID = 0;} /* zero out accretion */ // This zero-out loop is effectively performed in density.c now, only on -gas- particles that are actually going to be looked at this timestep, to reduce overhead when only a few particles are active. But it still needs to be done for non-gas particles.
-#endif
+    /* D1/S-SYNC defense-in-depth: force ghost reset at pipeline entry on every
+     * step (no-op when no pool is live) so each sink GPU loop's import/cleanup
+     * cycle re-imports fresh ghosts from home and downstream layout-changing
+     * callers never see a live pool. */
+    ghost_exchange_cleanup();
     sink_start();              /* allocates and cleans SinkTempInfo struct */
+
+    int any_active_sink_local = (N_active_loc_Sink > 0) ? 1 : 0;
+    int any_active_sink_global = 0;
+    MPI_Allreduce(&any_active_sink_local, &any_active_sink_global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if(!any_active_sink_global)
+    {
+        /* No rank has an active sink this step: keep active-bin summary totals
+         * zeroed as sink_final_operations() does, skip the O(NumPart) SwallowID
+         * clears and the four empty sink neighbor loops, and run sink_end() so
+         * FdSinks reporting stays identical. */
+        for(int bin = 0; bin < TIMEBINS; bin++)
+        {
+            if(TimeBinActive[bin])
+            {
+                TimeBin_Sink_mass[bin] = 0;
+                TimeBin_Sink_dynamicalmass[bin] = 0;
+                TimeBin_Sink_Mdot[bin] = 0;
+                TimeBin_Sink_Medd[bin] = 0;
+            }
+        }
+        sink_end();
+        PRINT_STATUS(" ..closing sink operations");
+        return;
+    }
+
+#if defined(SINK_GRAVCAPTURE_NONGAS)
+    {
+        const long n_part = (long) NumPart;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) n_part))
+#endif
+        for(long i = 0; i < n_part; i++) {P[i].SwallowID = 0;} /* zero out accretion */ // This zero-out loop is effectively performed in density.c now, only on -gas- particles that are actually going to be looked at this timestep, to reduce overhead when only a few particles are active. But it still needs to be done for non-gas particles.
+    }
+#endif
 
     /* this is the PRE-PASS loop.*/
     sink_environment_loop();    /* populates SinkTempInfo based on surrounding gas (sink_environment.c).
@@ -80,7 +111,13 @@ void sink_accretion(void)
     sink_end();            /* frees SinkTempInfo; cleans up */
     PRINT_STATUS(" ..closing sink operations");
 #if defined(SINK_GRAVCAPTURE_NONGAS)
-    for(i = 0; i < NumPart; i++) {P[i].SwallowID = 0;} /* re-zero accretion */
+    {
+        const long n_part = (long) NumPart;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) n_part))
+#endif
+        for(long i = 0; i < n_part; i++) {P[i].SwallowID = 0;} /* re-zero accretion */
+    }
 #endif
 }
 

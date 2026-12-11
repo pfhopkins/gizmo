@@ -106,7 +106,7 @@ void AgsDensitySpec::populate_device_context(const neighbor_loop_args& /*args*/,
      * wakeup write. Accumulates across all iters; cleanup_device_context
      * propagates to NeedToWakeupParticles_local once at runner exit. */
     ctx.need_wakeup_uvm = NULL;
-    ctx.wakeup_dirty_base = WakeupDirty;   /* global UVM sidecar base; kernel marks WakeupDirty[j] on wakeup */
+    ctx.wakeup_dirty = wakeup_sidecar_device_view();   /* global UVM sidecar; kernel marks on wakeup */
     int *nw = (int *) gizmo_gpu_alloc_shared(sizeof(int), NULL);
     if(!nw) {
         ctx.populate_failed = 1;

@@ -1200,7 +1200,7 @@ int rt_get_donation_target_bin(int bin)
 
 #ifdef RT_INFRARED
 struct dust_dE_cooling_context {
-    double dt;
+    double ir_abs_prefac;
     double lambda_to_dErad;
     double dust_absorption_nonIR;
     double fac_emission;
@@ -1222,7 +1222,7 @@ struct dust_dE_cooling_context dust_dE_cooling_make_context(int i, double Tgas, 
 #ifdef TRANSPORT_SUBCYCLE_COOLING
     dt *= All.Transport_Subcycle_dt_fraction; /* cooling is called N times per hydro step, each with dt/N — projections here must match */
 #endif
-    ctx.dt = dt;
+    ctx.ir_abs_prefac = C_LIGHT_CODE_REDUCED * cell[i].Density * All.cf_a3inv * dt;
     double nHcgs = HYDROGEN_MASSFRAC * UNIT_DENSITY_IN_CGS * cell[i].Density * All.cf_a3inv / PROTONMASS_CGS;
     ctx.lambda_to_dErad = (C_LIGHT_CODE_REDUCED/C_LIGHT_CODE) * nHcgs * nHcgs * (dt*UNIT_TIME_IN_CGS) / (cell[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_CGS) / (UNIT_SPECEGY_IN_CGS) * cell[i].Mass; /* need to account for RSOL factors in emission/absorption rates */
 
@@ -1275,7 +1275,8 @@ double dust_dE_cooling_with_context(int i, double Tgas, double Tdust, double* Td
     double de_IR_gas = ctx.de_IR_gas; // net emission by gas
 
     double kappa_dust_emission = rt_kappa_dust_abs_with_fdust(Tdust, Tdust, ctx.Zfac, fdust_ratio);
-    double dust_emission = ctx.fac_emission*kappa_dust_emission*pow(Tdust,4); // *total* dust emission
+    const double tdust2 = Tdust * Tdust;
+    double dust_emission = ctx.fac_emission * kappa_dust_emission * (tdust2 * tdust2); // *total* dust emission
 
     double T_IR_0 = ctx.T_IR_0;
     double Tmax = DMAX(DMAX(Tgas, Tdust),T_IR_0), Tmin = DMIN(DMIN(Tgas,Tdust), T_IR_0);
@@ -1288,7 +1289,7 @@ double dust_dE_cooling_with_context(int i, double Tgas, double Tdust, double* Td
     cell[i].Radiation_Temperature_CoolingWeighted = T_IR_final; // set whether or not dust is present: radiation-gas interactions (Compton, Kramers) also set the radiation temperature
 #endif
     double dust_absorption = ctx.dust_absorption_nonIR;
-    dust_absorption += e_IR_final * C_LIGHT_CODE_REDUCED * rt_kappa_dust_abs_with_fdust(Tdust, T_IR_final, ctx.Zfac, fdust_ratio) * cell[i].Density*All.cf_a3inv * ctx.dt;
+    dust_absorption += e_IR_final * rt_kappa_dust_abs_with_fdust(Tdust, T_IR_final, ctx.Zfac, fdust_ratio) * ctx.ir_abs_prefac;
     double result = LambdaDust * ctx.lambda_to_dErad + dust_absorption - dust_emission;
 
     double Tdust_fixed1_tmp = Tgas + (dust_absorption - dust_emission)/(alpha_gd*ctx.lambda_to_dErad + MIN_REAL_NUMBER); // the MIN_REAL_NUMBER in the denominator guards against a zero denominator
