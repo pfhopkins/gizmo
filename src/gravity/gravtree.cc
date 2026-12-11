@@ -18,6 +18,7 @@
 #include "../mesh/kernel.h"
 #include "../declarations/gpu_rng.h"
 #include "./analytic_gravity.h"
+#include "../ml/shared_field_patches.h"
 #include "gpu_topology_finalize.h"   /* gpu_tree_alloc_bytes: the Hermite ghost table is SharedSpace */
 #include <vector>
 #include <algorithm>
@@ -448,6 +449,9 @@ gravity_walk_attempt:
     {
         NextParticle = 0;	/* begin with this index */
         for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {ProcessedFlag[ActiveParticleList[ii]] = 0;}
+#ifdef ML_SHARED_FIELD_PATCHES
+        if(Ewald_iter == 0) {ml_sfp_select_and_mask(ProcessedFlag);}
+#endif
         BufferCollisionFlag = 0; /* set to zero before operations begin */
 
         /* Speculative GPU pre-pass: walks the local tree on GPU for each
@@ -543,6 +547,40 @@ gravity_walk_attempt:
         }
         while(ndone < NTask);
         gravity_walk_workspace_free();
+#ifdef ML_SHARED_FIELD_PATCHES
+        if(Ewald_iter == 0)
+        {
+            const int sfp_fallback = ml_sfp_fit_and_fill(ProcessedFlag);
+            if(sfp_fallback > 0)
+            {
+                tstart = my_second();
+                int fb_host_candidates = 0;
+                gpu_gravtree_walk_primary(&fb_host_candidates);
+                tend = my_second(); timetree1 += timediff(tstart, tend);
+                gravity_walk_workspace_allocate(fb_host_candidates);
+                NextParticle = 0;
+                BufferFullFlag = 0; Nexport = 0;
+                tstart = my_second();
+#ifdef _OPENMP
+#pragma omp parallel
+#endif
+                {
+#ifdef _OPENMP
+                    int mainthreadid = omp_get_thread_num();
+#else
+                    int mainthreadid = 0;
+#endif
+                    gravity_primary_loop(&mainthreadid);
+                }
+                tend = my_second(); timetree1 += timediff(tstart, tend);
+                if(Nexport > 0) {
+                    gizmo_request_controlled_stop(914040, "gravtree(sfp_fallback): LET did not cover some targets' gravity", __FILE__, __LINE__, __FUNCTION__);
+                }
+                gravity_walk_workspace_free();
+            }
+            gizmo_exit_bad_stop_if_requested("gravtree:sfp_fallback");
+        }
+#endif
     } /* Ewald_iter */
 
     /* Resolve this pass's import completeness.  Every rank left the loop above only once all of
@@ -915,6 +953,9 @@ gravity_walk_attempt:
 #endif
 
     } /* end of loop over active particles*/
+#ifdef ML_SHARED_FIELD_PATCHES
+    ml_sfp_post_finalize();
+#endif
 
     /* Arena mirror-update is a no-op under UVM-canonical (arena_P
      * aliases host P[]); the post-loop above already wrote canonical state. */

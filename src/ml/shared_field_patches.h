@@ -1,0 +1,23 @@
+/* Shared Softened-Field Spatial Patches (ML_SHARED_FIELD_PATCHES).
+ *
+ * Rank-local, zero-particle_data-overhead gravity tree-walk accelerator for
+ * dense collisionless regions (e.g. star clusters, galactic nuclei, cusps).
+ *
+ * Groups active collisionless targets (Types 1..4) on each rank into Eulerian
+ * cubes of width 0.20 * h_soft, walks 8 fit + 2 holdout anchors via GIZMO's
+ * exact unchanged GPU/CPU gravity tree walk, fits a 34-parameter curl-free
+ * quartic scalar potential Phi_4(x) to (GravAccel, TidalTensor) with exact
+ * self-tidal / self-potential corrections, verifies accuracy on the 2 holdout
+ * anchors (falling back cleanly to exact walks on any rejected patch), and
+ * synthesizes (GravAccel, TidalTensor, Potential) for all remaining patch
+ * members with zero timestep, feedback-clock, or FOF changes.
+ */
+#ifndef GIZMO_ML_SHARED_FIELD_PATCHES_H
+#define GIZMO_ML_SHARED_FIELD_PATCHES_H
+
+void ml_sfp_select_and_mask(unsigned char *processed_flag);
+int  ml_sfp_fit_and_fill(unsigned char *processed_flag);
+void ml_sfp_post_finalize(void);
+void ml_sfp_finalize(void);
+
+#endif /* GIZMO_ML_SHARED_FIELD_PATCHES_H */

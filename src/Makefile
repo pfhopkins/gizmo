@@ -1326,6 +1326,12 @@ GPU_OBJS += ml/local_islands.o
 INCL     += ml/local_islands.h
 endif
 
+# shared softened-field spatial patches (ML_SHARED_FIELD_PATCHES): rank-local gravity walk accelerator
+ifneq (,$(filter ML_SHARED_FIELD_PATCHES,$(CONFIGVARS)))
+GPU_OBJS += ml/shared_field_patches.o
+INCL     += ml/shared_field_patches.h
+endif
+
 # history-based subhalo finder (SUBFIND_HBT): host driver, Kokkos kernels of the unbinding in a device object
 ifeq (SUBFIND_HBT,$(findstring SUBFIND_HBT,$(CONFIGVARS)))
 INCL     += structure/hbt/hbt_key.h
@@ -1546,6 +1552,8 @@ system/timing_breakdown.o: system/timing_breakdown.cc $(INCL) $(CONFIG) compile_
 ml/smooth_orbit.o: ml/smooth_orbit.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 ml/local_islands.o: ml/local_islands.cc $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+ml/shared_field_patches.o: ml/shared_field_patches.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 structure/hbt/hbt_kokkos.o: structure/hbt/hbt_kokkos.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
