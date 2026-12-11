@@ -27,7 +27,7 @@
 #ifdef ML_SHARED_FIELD_PATCHES
 
 #include "shared_field_patches.h"
-#ifdef ML_SFP_SPARSE_POISSON
+#if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
 #include "sfp_sparse_poisson.h"
 #endif
 
@@ -99,7 +99,7 @@ static std::vector<SfpKeyIdx>  g_keys;
 static std::vector<SfpKeyIdx>  g_leftover;
 static std::vector<PatchEntry> g_patches;
 static std::vector<int>        g_synthesized_indices;
-#ifdef ML_SFP_SPARSE_POISSON
+#if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
 static std::vector<int>        g_sp_candidates;
 #endif
 static long long g_stat_elig_walks    = 0;
@@ -322,7 +322,7 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
     init_ema();
     g_patches.clear();
     g_synthesized_indices.clear();
-#ifdef ML_SFP_SPARSE_POISSON
+#if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
     g_sp_candidates.clear();
 #endif
     g_pending = SfpPendingAttempt{};
@@ -330,7 +330,7 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
     /* Skip Step 0 (initial geometric-opening force pass before GravAccel is populated):
      * avoids sorting full-box Step-0 active sets and prevents Step-0 rejections from poisoning L1 EMA. */
     if(All.NumCurrentTiStep == 0) {
-#ifdef ML_SFP_SPARSE_POISSON
+#if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
         ml_sfp_sparse_select(g_sp_candidates, processed_flag);
 #endif
         return;
@@ -338,7 +338,7 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
 
     const int n_act = (int)ActiveParticleList.size();
     if(n_act < ML_SFP_MIN_POP) {
-#ifdef ML_SFP_SPARSE_POISSON
+#if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
         ml_sfp_sparse_select(g_sp_candidates, processed_flag);
 #endif
         return;
@@ -357,6 +357,10 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
         if(processed_flag[i]) {continue;}
         if(!is_sfp_eligible(i)) {continue;}
         if(!gravity_treewalk_candidate_prewalk(i, ii)) {continue;}
+#if defined(ADAPTIVE_TREEFORCE_UPDATE) && (defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW))
+        /* Forced-refresh guard before BOTH L0 and S1 so jerk-zeroed targets always get a fresh walk. */
+        if(P[i].time_since_last_treeforce > 1.0e20) {continue;}
+#endif
         const double h = particle_h_soft(i);
         if(!(h > 0.0) || !std::isfinite(h)) {continue;}
         const int qh = (int)floor(4.0 * log2(h));
@@ -411,7 +415,7 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
                     }
                 } else {
                     g_pending.unpatched += (long long)np;
-#ifdef ML_SFP_SPARSE_POISSON
+#if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
                     for(int k = run_start; k < run_end; k++) {g_sp_candidates.push_back(g_keys[k].pidx);}
 #endif
                 }
@@ -483,12 +487,12 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
     }
     if(!g_keys.empty()) {
         g_pending.unpatched += (long long)g_keys.size();
-#ifdef ML_SFP_SPARSE_POISSON
+#if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
         for(const auto &k : g_keys) {g_sp_candidates.push_back(k.pidx);}
 #endif
     }
     g_pending.t_sel = timediff(t0, my_second());
-#ifdef ML_SFP_SPARSE_POISSON
+#if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
     ml_sfp_sparse_select(g_sp_candidates, processed_flag);
 #endif
 }
@@ -500,7 +504,7 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
 {
     const int n_patches = (int)g_patches.size();
     if(n_patches == 0) {
-#ifdef ML_SFP_SPARSE_POISSON
+#if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
         return ml_sfp_sparse_fit_and_fill(processed_flag);
 #else
         return 0;
@@ -907,7 +911,7 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
     g_pending.r_jguard = r_jguard;
     g_patches.clear();
     g_pending.t_fit = timediff(t0, my_second());
-#ifdef ML_SFP_SPARSE_POISSON
+#if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
     n_fallback += ml_sfp_sparse_fit_and_fill(processed_flag);
 #endif
     return n_fallback;
@@ -1005,7 +1009,7 @@ void ml_sfp_post_finalize(void)
     if(g_sfp_post_calls == 1 || (g_sfp_post_calls % 250) == 0) {
         ml_sfp_print_summary();
     }
-#ifdef ML_SFP_SPARSE_POISSON
+#if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
     ml_sfp_sparse_post_finalize();
 #endif
 }
@@ -1013,7 +1017,7 @@ void ml_sfp_post_finalize(void)
 void ml_sfp_finalize(void)
 {
     ml_sfp_print_summary();
-#ifdef ML_SFP_SPARSE_POISSON
+#if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
     ml_sfp_sparse_finalize();
 #endif
 }
