@@ -51,9 +51,9 @@
 #include "../mesh/kernel.h"
 #include "gravtree_force_kernel.h"  /* shared CPU/GPU accepted-source contribution physics (SSOT) */
 #include "gravtree_ewald.h"         /* shared CPU/GPU Ewald image-correction trilinear interp (SSOT) */
-#include "gravtree_treecol_pixels.h"
 #include "gravtree_moment_kernel.h" /* the node-motion arithmetic the drift runs, for predicting a node on read */
 #include "pm_highres_region.h"      /* pmforce_is_particle_high_res SSOT (device-callable) */
+#include "gravtree_treecol_pixels.h"
 /* gravtree_moment_sources.h (the SSOT source-input fill helper) is included further
  * below, AFTER the device-callable source cores, so that in this DEVICE_TU the helper
  * binds its RT/sink/CR calls to the inline device bodies rather than the proto.h host
@@ -1313,7 +1313,7 @@ gpu_grav_evaluate_leaf(const gpu_grav_walk_ctx_t &ctx, int no, const gpu_grav_me
 #endif
 #endif
 #ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
-    pl.dustmass = treecol_pixels_dust_mass(P_dev, ctx.CellP_dev, no);
+    pl.dustmass = (in.open.ptype == 0) ? treecol_pixels_dust_mass(no, motion.mass, P_dev, ctx.CellP_dev) : 0;
 #endif
 #ifdef RT_USE_GRAVTREE
     /* Load leaf luminosity only for valid gas targets (mirrors forcetree.cc; the RT

@@ -1271,7 +1271,7 @@ static void let_fill_particle_src(int p_idx, moment_particle_src<MyFloat> *src_o
     src.sink_mass_reservoir = (double) pa->Sink_Mass_Reservoir;
 #endif
 #ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
-    src.dustmass = treecol_pixels_dust_mass(P, CellP, p_idx);
+    src.dustmass = treecol_pixels_dust_mass(p_idx, pa->Mass, P, CellP);
 #endif
 #if defined(SPECIAL_POINT_MOTION)
     src.acc_prevstep[0] = (double) pa->Acc_Total_PrevStep[0];

@@ -2899,7 +2899,7 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
 #endif
 #endif
 #ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
-                    dustmass = treecol_pixels_dust_mass(P, CellP, no);
+                    if(ptype == 0) {dustmass = treecol_pixels_dust_mass(no, P[no].Mass, P, CellP);}
 #endif
 #ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
                     j_zeta_tidal_tensorps_prevstep=P[no].tidal_tensorps_prevstep;

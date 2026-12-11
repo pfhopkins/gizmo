@@ -72,12 +72,12 @@
 #include "forcetree.h"
 #include "../core/timestep_functions.h"   /* dilation, for the motion bound */
 #include "gravtree_moment_kernel.h"
-#include "gravtree_treecol_pixels.h"
 #include "gravtree_moment_sources.h" /* shared host-only per-particle source-input physics gates (SSOT) */
 
 #ifdef RT_USE_GRAVTREE
 #include "../radiation/rt_functions.h"
 #endif
+#include "gravtree_treecol_pixels.h"
 
 
 /* ------------------------------------------------------------------ */
@@ -983,7 +983,7 @@ extern "C" int gpu_moment_refresh(int active_root_node)
         ps.sink_mass_reservoir = pa->Sink_Mass_Reservoir;
 #endif
 #ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
-        ps.dustmass = treecol_pixels_dust_mass(P_dev, CellP_dev, i);
+        ps.dustmass = treecol_pixels_dust_mass(i, pa->Mass, P_dev, CellP_dev);
 #endif
 #ifdef RT_USE_GRAVTREE
         for(int b = 0; b < N_RT_FREQ_BINS; b++) {ps.src_lum[b] = src_lum_[(long)i * N_RT_FREQ_BINS + b];}

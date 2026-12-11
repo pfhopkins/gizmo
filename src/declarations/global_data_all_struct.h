@@ -239,7 +239,7 @@ struct global_data_all_processes
 
   /* tree code opening criterion */
 #ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
-  double TreeColShieldingLength; /*!< physical length [code units] beyond which gas adds nothing to the columns; 0 = no limit */
+  double TreeColShieldingLength; /*!< physical length [code units] beyond which gas adds nothing to the columns; 0 = as far as the tree walk reaches */
 #endif
   double ErrTolTheta;		/*!< Barnes-Hut tree opening angle */
   double ErrTolForceAcc;	/*!< parameter for relative opening criterion in tree walk */
