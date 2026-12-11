@@ -3,8 +3,9 @@
  * Zero bytes added to particle_data. Eliminates deep-rung tiny-step global sync-points
  * by promoting deep-rung collisionless particles (Type 1..4, native_bin < B_cut) to B_cut,
  * sub-integrating them privately via symplectic KDK in on-the-fly multi-center learned
- * radial-spline + tide potentials Phi_{theta,c}(r - x_c), and drifting continuously via
- * GIZMO's native chord-velocity drift. */
+ * radial-spline + traceless-tide potentials Phi_{theta,c}(r - x_c), publishing chord
+ * momentum deltas to P[i].dp for native tree-moment drift, and restoring exact (x, v)
+ * for scheduled snapshots and window closes. */
 #include <mpi.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,14 +32,46 @@ namespace {
 
 constexpr int    DO_MAX_PEAKS       = 16;
 constexpr int    DO_N_KNOTS         = 16;
-constexpr int    DO_N_PARAMS        = DO_N_KNOTS + 5; /* 16 radial knots + traceless sym T0[5] (a0 fixed to peak bulk median!) */
+constexpr int    DO_N_PARAMS        = DO_N_KNOTS + 5; /* 16 radial knots + traceless sym T0[5] (a0 anchored to outer shell) */
 constexpr int    DO_N_IRLS          = 6;
 constexpr int    DO_MAX_SAMPLES     = 8192;
-constexpr int    DO_MIN_PEAK_SAMPS  = 12;
+constexpr int    DO_MIN_PEAK_SAMPS  = 16;
 constexpr int    DO_MIN_JUMP_BINS   = 2;     /* >= 4x step jump */
-constexpr int    DO_MAX_JUMP_BINS   = 4;     /* <= 16x step jump (safe K=2..4 per Claude+Codex) */
+constexpr int    DO_MAX_JUMP_BINS   = 4;     /* <= 16x step jump */
 constexpr double DO_MAX_DEEP_FRAC   = 0.18;  /* promote up to 18% deepest collisionless particles */
 constexpr double DO_SMOOTH_REG      = 1.0e-2;
+
+struct ParticleKey
+{
+    MyIDType id;
+    MyIDType child;
+    unsigned int gen;
+    bool operator<(const ParticleKey &o) const {
+        if(id != o.id) return id < o.id;
+        if(child != o.child) return child < o.child;
+        return gen < o.gen;
+    }
+    bool operator==(const ParticleKey &o) const {
+        return id == o.id && child == o.child && gen == o.gen;
+    }
+};
+
+static inline ParticleKey make_pkey(int i)
+{
+    ParticleKey k;
+    k.id = P[i].ID;
+#ifdef PARTICLE_ID_CHILD_NUMBER
+    k.child = P[i].ID_child_number;
+#else
+    k.child = 0;
+#endif
+#ifdef PARTICLE_ID_GENERATION
+    k.gen = (unsigned int)P[i].ID_generation;
+#else
+    k.gen = 0;
+#endif
+    return k;
+}
 
 static inline Vec3<double> do_min_image(const Vec3<double> &a, const Vec3<double> &b)
 {
@@ -54,6 +87,9 @@ static inline bool do_is_eligible(int i)
     if(P[i].Mass <= 0.0) {return false;}
     const int t = P[i].Type;
     if(t < 1 || t > 4) {return false;}
+#ifdef DM_SIDM
+    if(t == 1) {return false;}
+#endif
 #ifdef GRAIN_FLUID
     if(t == 3) {return false;}
 #endif
@@ -63,12 +99,12 @@ static inline bool do_is_eligible(int i)
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
     if(is_particle_a_special_zoom_target(i)) {return false;}
 #endif
-#if defined(STELLAR_DILATION_LOCAL_FRAME) || defined(USE_TIMESTEP_DILATION_FOR_ZOOMS)
+#if defined(STELLAR_DILATION_LOCAL_FRAME) || defined(USE_TIMESTEP_DILATION_FOR_ZOOMS) || defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY)
     if(t == 4) {return false;}
 #endif
 #ifdef GALSF
-    /* Exclude young (<50 Myr) feedback-clock stars */
-    if(t == 4) {
+    /* Exclude young (<50 Myr) feedback-clock stars (Type 4; and Type 2/3 in non-comoving disk/bulge runs if feedback-active) */
+    if(t == 4 || (!All.ComovingIntegrationOn && (t == 2 || t == 3))) {
         const double age_gyr = evaluate_stellar_age_Gyr(i);
         if(age_gyr < 0.05) {return false;}
     }
@@ -125,7 +161,7 @@ struct LearnedPeak
     double g_knots[DO_N_KNOTS];
     double r_min, r_max;
     double med_rel_res;
-    bool   valid;
+    int    valid;
 
     Vec3<double> eval_accel_at_ctr(const Vec3<double> &pos, const Vec3<double> &c_now) const
     {
@@ -171,7 +207,7 @@ static bool fit_peak_potential(const std::vector<SampleRec> &samps,
                                LearnedPeak &pk)
 {
     const int N = (int)idx_list.size();
-    if(N < DO_MIN_PEAK_SAMPS || !(r_max > r_min * 1.5)) {pk.valid = false; return false;}
+    if(N < DO_MIN_PEAK_SAMPS || !(r_max > r_min * 1.5)) {pk.valid = 0; return false;}
     pk.ctr   = ctr;
     pk.v_ctr = v_ctr;
     pk.a0    = a_com;
@@ -185,7 +221,13 @@ static bool fit_peak_potential(const std::vector<SampleRec> &samps,
 
     std::vector<double> w(N, 1.0);
     std::vector<double> an_arr(N);
-    for(int n = 0; n < N; n++) {an_arr[n] = samps[idx_list[n]].anorm;}
+    double sum_r2 = 0.0;
+    for(int n = 0; n < N; n++) {
+        const SampleRec &sr = samps[idx_list[n]];
+        an_arr[n] = sr.anorm;
+        const Vec3<double> d0 = do_min_image(Vec3<double>{sr.pos[0], sr.pos[1], sr.pos[2]}, ctr);
+        sum_r2 += d0[0]*d0[0] + d0[1]*d0[1] + d0[2]*d0[2];
+    }
     std::sort(an_arr.begin(), an_arr.end());
     const double a_scale = an_arr[N / 2] + 1.0e-30;
 
@@ -198,8 +240,8 @@ static bool fit_peak_potential(const std::vector<SampleRec> &samps,
                 R[ids[a] * DO_N_PARAMS + ids[b]] += DO_SMOOTH_REG * vals[a] * vals[b];
     }
     for(int m = 0; m < DO_N_KNOTS; m++) {R[m * DO_N_PARAMS + m] += 1.0e-6;}
-    /* Strong scale-aware ridge on traceless T0 so shot noise never creates fake tidal shear */
-    const double t_reg = 0.5 * (double)N * r_max * r_max;
+    /* Modest noise-scaled ridge on traceless T0 (5% of data trace) so real tides are preserved */
+    const double t_reg = std::max(0.05 * sum_r2, 1.0e-6 * r_max * r_max);
     for(int m = DO_N_KNOTS; m < DO_N_PARAMS; m++) {R[m * DO_N_PARAMS + m] += t_reg;}
 
     double c[DO_N_PARAMS] = {0.0};
@@ -218,26 +260,42 @@ static bool fit_peak_potential(const std::vector<SampleRec> &samps,
             const double inv_r = 1.0 / r_safe;
             const double rh[3] = {dx[0] * inv_r, dx[1] * inv_r, dx[2] * inv_r};
 
-            double lr = log(r_safe);
-            if(lr < lr0) lr = lr0;
-            if(lr > lr1) lr = lr1;
-            const double frac = (lr - lr0) / (lr1 - lr0) * (DO_N_KNOTS - 1);
-            int k0 = (int)floor(frac);
-            if(k0 < 0) k0 = 0;
-            if(k0 >= DO_N_KNOTS - 1) k0 = DO_N_KNOTS - 2;
-            const double t = (lr - pk.log_r[k0]) / (pk.log_r[k0 + 1] - pk.log_r[k0]);
+            /* Match eval_accel_at_ctr() basis identically for r <= r_knots[0] (harmonic continuation)
+             * and r >= r_knots[last] (1/r^2 Keplerian continuation) — eliminates inner fit/rollout bias! */
+            int k0 = 0, k1 = 1;
+            double b0 = 0.0, b1 = 0.0;
+            if(r <= pk.r_knots[0]) {
+                k0 = 0; k1 = 1;
+                b0 = r / std::max(pk.r_knots[0], 1.0e-12);
+                b1 = 0.0;
+            } else if(r >= pk.r_knots[DO_N_KNOTS - 1]) {
+                k0 = DO_N_KNOTS - 2; k1 = DO_N_KNOTS - 1;
+                const double rr = pk.r_knots[DO_N_KNOTS - 1] / r_safe;
+                b0 = 0.0;
+                b1 = rr * rr;
+            } else {
+                const double lr = log(r_safe);
+                const double frac = (lr - lr0) / (lr1 - lr0) * (DO_N_KNOTS - 1);
+                k0 = (int)floor(frac);
+                if(k0 < 0) k0 = 0;
+                if(k0 >= DO_N_KNOTS - 1) k0 = DO_N_KNOTS - 2;
+                k1 = k0 + 1;
+                const double t = (lr - pk.log_r[k0]) / (pk.log_r[k1] - pk.log_r[k0]);
+                b0 = 1.0 - t;
+                b1 = t;
+            }
             const double wk = w[n];
 
-            /* Fit (acc - a_com) with 16 radial knots + traceless symmetric T0[5]: (Txx, Tyy, Txy, Txz, Tyz) */
+            /* Fit (acc - pk.a0) with 16 radial knots + traceless symmetric T0[5]: (Txx, Tyy, Txy, Txz, Tyz) */
             int cols[3][6] = {
-                {k0, k0 + 1, DO_N_KNOTS + 0, DO_N_KNOTS + 2, DO_N_KNOTS + 3, -1},
-                {k0, k0 + 1, DO_N_KNOTS + 1, DO_N_KNOTS + 2, DO_N_KNOTS + 4, -1},
-                {k0, k0 + 1, DO_N_KNOTS + 0, DO_N_KNOTS + 1, DO_N_KNOTS + 3, DO_N_KNOTS + 4}
+                {k0, k1, DO_N_KNOTS + 0, DO_N_KNOTS + 2, DO_N_KNOTS + 3, -1},
+                {k0, k1, DO_N_KNOTS + 1, DO_N_KNOTS + 2, DO_N_KNOTS + 4, -1},
+                {k0, k1, DO_N_KNOTS + 0, DO_N_KNOTS + 1, DO_N_KNOTS + 3, DO_N_KNOTS + 4}
             };
             double vals[3][6] = {
-                {-(1.0 - t) * rh[0], -t * rh[0],  dx[0],  dx[1], dx[2], 0.0},
-                {-(1.0 - t) * rh[1], -t * rh[1],  dx[1],  dx[0], dx[2], 0.0},
-                {-(1.0 - t) * rh[2], -t * rh[2], -dx[2], -dx[2], dx[0], dx[1]}
+                {-b0 * rh[0], -b1 * rh[0],  dx[0],  dx[1], dx[2], 0.0},
+                {-b0 * rh[1], -b1 * rh[1],  dx[1],  dx[0], dx[2], 0.0},
+                {-b0 * rh[2], -b1 * rh[2], -dx[2], -dx[2], dx[0], dx[1]}
             };
             const int nlen[3] = {5, 5, 6};
             for(int d = 0; d < 3; d++) {
@@ -252,7 +310,7 @@ static bool fit_peak_potential(const std::vector<SampleRec> &samps,
                 }
             }
         }
-        if(!solve_spd_cholesky_do(ATA, ATy, c, DO_N_PARAMS)) {pk.valid = false; return false;}
+        if(!solve_spd_cholesky_do(ATA, ATy, c, DO_N_PARAMS)) {pk.valid = 0; return false;}
         if(iter == DO_N_IRLS) {break;}
 
         for(int k = 0; k < DO_N_KNOTS; k++) {pk.g_knots[k] = std::max(0.0, c[k]);}
@@ -264,8 +322,7 @@ static bool fit_peak_potential(const std::vector<SampleRec> &samps,
         pk.T0[1][2] = pk.T0[2][1] = c[DO_N_KNOTS + 4];
 
         /* On iter 1 & 3, refine peak center pk.ctr using inner-half dipole residual:
-         * a_true - a_pred = -k * (ctr - ctr_true)  =>  ctr_new = ctr + 0.5 * median(a_true - a_pred) / median(g/r).
-         * Keeps pk.a0 anchored to the outer shell (zero center-jitter -> fake-a0 feedback)! */
+         * a_true - a_pred = -k * (ctr - ctr_true)  =>  ctr_new = ctr + 0.5 * median(a_true - a_pred) / median(g/r). */
         if(iter == 1 || iter == 3) {
             std::vector<double> rx_v, ry_v, rz_v, k_v;
             rx_v.reserve(N); ry_v.reserve(N); rz_v.reserve(N); k_v.reserve(N);
@@ -275,7 +332,7 @@ static bool fit_peak_potential(const std::vector<SampleRec> &samps,
                 const Vec3<double> p{sr.pos[0], sr.pos[1], sr.pos[2]};
                 const double r = do_min_image(p, pk.ctr).norm();
                 if(r > r_inner) {continue;}
-                const Vec3<double> ap = pk.eval_accel(p, 0.0);
+                const Vec3<double> ap = pk.eval_accel_at_ctr(p, pk.ctr);
                 rx_v.push_back(sr.acc[0] - ap[0]);
                 ry_v.push_back(sr.acc[1] - ap[1]);
                 rz_v.push_back(sr.acc[2] - ap[2]);
@@ -301,7 +358,7 @@ static bool fit_peak_potential(const std::vector<SampleRec> &samps,
         std::vector<double> rn(N), rn_s(N);
         for(int n = 0; n < N; n++) {
             const SampleRec &sr = samps[idx_list[n]];
-            const Vec3<double> ap = pk.eval_accel(Vec3<double>{sr.pos[0], sr.pos[1], sr.pos[2]}, 0.0);
+            const Vec3<double> ap = pk.eval_accel_at_ctr(Vec3<double>{sr.pos[0], sr.pos[1], sr.pos[2]}, pk.ctr);
             const double rx = ap[0] - sr.acc[0], ry = ap[1] - sr.acc[1], rz = ap[2] - sr.acc[2];
             rn[n] = sqrt(rx*rx + ry*ry + rz*rz);
             rn_s[n] = rn[n];
@@ -324,47 +381,67 @@ static bool fit_peak_potential(const std::vector<SampleRec> &samps,
     std::vector<double> rels(N);
     for(int n = 0; n < N; n++) {
         const SampleRec &sr = samps[idx_list[n]];
-        const Vec3<double> ap = pk.eval_accel(Vec3<double>{sr.pos[0], sr.pos[1], sr.pos[2]}, 0.0);
+        const Vec3<double> ap = pk.eval_accel_at_ctr(Vec3<double>{sr.pos[0], sr.pos[1], sr.pos[2]}, pk.ctr);
         const double rx = ap[0] - sr.acc[0], ry = ap[1] - sr.acc[1], rz = ap[2] - sr.acc[2];
         rels[n] = sqrt(rx*rx + ry*ry + rz*rz) / std::max(sr.anorm, 1.0e-30);
     }
     std::sort(rels.begin(), rels.end());
     pk.med_rel_res = rels[N / 2];
-    pk.valid = (pk.med_rel_res <= 0.35);
-    return pk.valid;
+    pk.valid = (pk.med_rel_res <= 0.35) ? 1 : 0;
+    return (pk.valid != 0);
 }
 
 struct MemberEntry
 {
     int          pidx;
-    MyIDType     id;
+    ParticleKey  key;
     int          native_bin;
     int          peak_id;   /* -1 = smooth straggler */
     int          n_sub;
     Vec3<double> x0;
     Vec3<double> v0;
     Vec3<double> a0_exact;
+    Vec3<double> x_end;
     Vec3<double> v_end;
 };
 
-static bool                      g_window_open = false;
-static bool                      g_opening_this_step = false;
-static int                       g_b_cut = 0;
-static integertime               g_ti_open = 0;
-static integertime               g_ti_close = 0;
-static std::vector<LearnedPeak>  g_peaks;
-static std::vector<MemberEntry>  g_members;
-static std::vector<int>          g_idx_to_slot; /* size NumPart during open/flight, -1 if not promoted */
+struct ClosingKeyBin
+{
+    ParticleKey key;
+    int         native_bin;
+};
 
-/* Closing-step mode-1 kick suppression state */
-static bool                      g_closing_this_step = false;
-static bool                      g_closing_use_id_lookup = false;
+struct SnapSavedEntry
+{
+    int          pidx;
+    Vec3<double> pos;
+    Vec3<double> vel;
+};
+
+static bool                       g_window_open = false;
+static bool                       g_opening_this_step = false;
+static int                        g_b_cut = 0;
+static integertime                g_ti_open = 0;
+static integertime                g_ti_close = 0;
+static std::vector<LearnedPeak>   g_peaks;
+static std::vector<MemberEntry>   g_members;
+static std::vector<int>           g_idx_to_slot;
+
+/* Carried P[i].dp indices for tree-rebuild deduplication (stamped with topology stamp) */
+static std::vector<int>           g_carried_dp_idx;
+static long long                  g_carried_dp_decomps = -1;
+static long long                  g_carried_dp_rearranges = -1;
+
+/* Closing-step mode-1 kick suppression state (full 3-tuple ParticleKey) */
+static bool                       g_closing_this_step = false;
+static bool                       g_closing_use_key_lookup = false;
 static std::vector<unsigned char> g_closing_mask;
-static std::vector<int>          g_closing_native_bin;
-static std::vector<MyIDType>     g_closing_ids_loc;
-static std::vector<MyIDType>     g_closing_ids_glob;
-static std::vector<std::pair<MyIDType, int>> g_closing_id_bin_loc;
-static std::vector<std::pair<MyIDType, int>> g_closing_id_bin_glob;
+static std::vector<int>           g_closing_native_bin;
+static std::vector<ClosingKeyBin> g_closing_kb_loc;
+static std::vector<ClosingKeyBin> g_closing_kb_glob;
+
+/* Snapshot temporary state */
+static std::vector<SnapSavedEntry> g_snap_saved;
 
 static long long g_stat_windows = 0;
 static long long g_stat_early_closes = 0;
@@ -374,186 +451,74 @@ static long long g_stat_stragglers = 0;
 static double    g_time_fit = 0.0;
 static double    g_time_sub = 0.0;
 
-static void sub_integrate_member(const MemberEntry &me, double dt_drift, double dt_kick,
-                                 Vec3<double> &x_out, Vec3<double> &v_out)
+/* Symplectic KDK sub-integration across [ti_a, ti_b] using undilated drift/kick factors.
+ * Under ComovingIntegrationOn, evaluates native per-substep drift/kick integrals over actual
+ * substep integer ticks so the a(t) factor between kick and drift is exact. */
+static void sub_integrate_member_ticks(const MemberEntry &me, integertime ti_a, integertime ti_b,
+                                       Vec3<double> &x_out, Vec3<double> &v_out)
 {
     Vec3<double> x = me.x0;
     Vec3<double> v = me.v0;
+    if(ti_b <= ti_a) {x_out = x; v_out = v; return;}
+
     if(me.peak_id >= 0 && me.peak_id < (int)g_peaks.size()) {
         const LearnedPeak &pk = g_peaks[me.peak_id];
         const int n_sub = me.n_sub;
-        const double dt_s_d = dt_drift / (double)n_sub;
-        const double dt_s_k = dt_kick  / (double)n_sub;
-        /* Evolve peak center (c_now, vc_now) with the exact same comoving-safe KDK
-         * (dt_s_k for velocity, dt_s_d for position) so ComovingIntegrationOn==1 is 100% exact! */
         Vec3<double> c_now = pk.ctr;
         Vec3<double> vc_now = pk.v_ctr;
         Vec3<double> a = pk.eval_accel_at_ctr(x, c_now);
-        for(int s = 0; s < n_sub; s++) {
-            v += a * (0.5 * dt_s_k);
-            x += v * dt_s_d;
-            vc_now += pk.a0 * (0.5 * dt_s_k);
-            c_now  += vc_now * dt_s_d;
-            vc_now += pk.a0 * (0.5 * dt_s_k);
-            a = pk.eval_accel_at_ctr(x, c_now);
-            v += a * (0.5 * dt_s_k);
+        if(All.ComovingIntegrationOn) {
+            const integertime dti_tot = ti_b - ti_a;
+            for(int s = 0; s < n_sub; s++) {
+                const integertime t0 = ti_a + (dti_tot * (integertime)s) / (integertime)n_sub;
+                const integertime t1 = ti_a + (dti_tot * (integertime)(s + 1)) / (integertime)n_sub;
+                const integertime tm = t0 + (t1 - t0) / 2;
+                const double dk0 = get_gravkick_factor(t0, tm, -1, 0);
+                const double dd  = get_drift_factor_undilated(t0, t1);
+                const double dk1 = get_gravkick_factor(tm, t1, -1, 0);
+                v += a * dk0;
+                x += v * dd;
+                vc_now += pk.a0 * dk0;
+                c_now  += vc_now * dd;
+                vc_now += pk.a0 * dk1;
+                a = pk.eval_accel_at_ctr(x, c_now);
+                v += a * dk1;
+            }
+        } else {
+            const double dt_s_d = get_drift_factor_undilated(ti_a, ti_b) / (double)n_sub;
+            const double dt_s_k = get_gravkick_factor(ti_a, ti_b, -1, 0) / (double)n_sub;
+            for(int s = 0; s < n_sub; s++) {
+                v += a * (0.5 * dt_s_k);
+                x += v * dt_s_d;
+                vc_now += pk.a0 * (0.5 * dt_s_k);
+                c_now  += vc_now * dt_s_d;
+                vc_now += pk.a0 * (0.5 * dt_s_k);
+                a = pk.eval_accel_at_ctr(x, c_now);
+                v += a * (0.5 * dt_s_k);
+            }
         }
     } else {
-        v += me.a0_exact * (0.5 * dt_kick);
-        x += v * dt_drift;
-        v += me.a0_exact * (0.5 * dt_kick);
+        const double dd = get_drift_factor_undilated(ti_a, ti_b);
+        const double dk = get_gravkick_factor(ti_a, ti_b, -1, 0);
+        v += me.a0_exact * (0.5 * dk);
+        x += v * dd;
+        v += me.a0_exact * (0.5 * dk);
     }
     x_out = x;
     v_out = v;
 }
 
-} /* anonymous namespace */
-
-void ml_deep_orbit_prepare_step(void)
+static void discover_peaks_rank0(const std::vector<SampleRec> &all_samps, std::vector<LearnedPeak> &peaks_out)
 {
-    /* Snapshot closing state from the just-finished close_due_windows() so we count
-     * closing members at their true native_bin (enabling back-to-back windows with 0 gap steps!),
-     * then clear the closing-kick flags for the upcoming step. */
-    const bool had_close = g_closing_this_step;
-    const bool close_used_ids = g_closing_use_id_lookup;
-    g_closing_this_step = false;
-    g_closing_use_id_lookup = false;
-    g_opening_this_step = false;
-    if(g_window_open) {return;}
-    if(All.NumCurrentTiStep < 2) {return;}
-
-    auto effective_bin = [&](int i) -> int {
-        if(had_close) {
-            if(!close_used_ids) {
-                if(i >= 0 && i < (int)g_closing_native_bin.size() && g_closing_native_bin[i] > 0) {
-                    return g_closing_native_bin[i];
-                }
-            } else {
-                auto it = std::lower_bound(g_closing_id_bin_glob.begin(), g_closing_id_bin_glob.end(),
-                                           std::make_pair(P[i].ID, 0),
-                                           [](const auto &a, const auto &b){ return a.first < b.first; });
-                if(it != g_closing_id_bin_glob.end() && it->first == P[i].ID && it->second > 0) {
-                    return it->second;
-                }
-            }
-        }
-        return P[i].TimeBin;
-    };
-
-    const double t0 = my_second();
-    /* 0. O(TIMEBINS) fast-path skip for gas-dominated runs (isodisk, fire2ics, FIF):
-     * if no window just closed and gas already occupies the deepest bin (or within DO_MIN_JUMP_BINS),
-     * return immediately without scanning NumPart! */
-    if(!had_close) {
-        long long loc_fast[2 * TIMEBINS];
-        for(int b = 0; b < TIMEBINS; b++) {
-            loc_fast[b]            = TimeBinCount[b];
-            loc_fast[TIMEBINS + b] = TimeBinCountGas[b];
-        }
-        long long glob_fast[2 * TIMEBINS];
-        MPI_Allreduce(loc_fast, glob_fast, 2 * TIMEBINS, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-        int min_all = TIMEBINS, min_gas = TIMEBINS;
-        for(int b = 1; b < TIMEBINS; b++) {
-            if(glob_fast[b] > 0 && b < min_all) {min_all = b;}
-            if(glob_fast[TIMEBINS + b] > 0 && b < min_gas) {min_gas = b;}
-        }
-        if(min_all >= TIMEBINS || (min_gas < TIMEBINS && min_gas - min_all < DO_MIN_JUMP_BINS)) {
-            return;
-        }
-    }
-
-    /* 1. Global rung census (collisionless vs gas/sinks) */
-    long long loc_coll[TIMEBINS] = {0}, loc_other[TIMEBINS] = {0};
-    for(int i = 0; i < NumPart; i++) {
-        if(P[i].Mass <= 0.0) {continue;}
-        const int b = effective_bin(i);
-        if(b <= 0 || b >= TIMEBINS) {continue;}
-        if(do_is_eligible(i)) {loc_coll[b]++;}
-        else {loc_other[b]++;}
-    }
-    long long glob_coll[TIMEBINS] = {0}, glob_other[TIMEBINS] = {0};
-    MPI_Allreduce(loc_coll,  glob_coll,  TIMEBINS, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(loc_other, glob_other, TIMEBINS, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-
-    int min_coll = TIMEBINS, min_other = TIMEBINS;
-    long long tot_coll = 0;
-    for(int b = 1; b < TIMEBINS; b++) {
-        tot_coll += glob_coll[b];
-        if(glob_coll[b] > 0 && b < min_coll) {min_coll = b;}
-        if(glob_other[b] > 0 && b < min_other) {min_other = b;}
-    }
-    if(min_coll >= TIMEBINS || tot_coll < 256) {return;}
-
-    /* Pick highest active cut bin B_cut <= min_other with 2..4 bins of jump and <=18% deep particles */
-    int best_b = 0;
-    long long cum = 0;
-    for(int b = min_coll; b < TIMEBINS; b++) {
-        if(b > min_other) {break;}
-        if(b - min_coll >= DO_MIN_JUMP_BINS && b - min_coll <= DO_MAX_JUMP_BINS &&
-           TimeBinActive[b] && cum >= 32 && (double)cum <= DO_MAX_DEEP_FRAC * (double)tot_coll) {
-            best_b = b;
-        }
-        cum += glob_coll[b];
-    }
-    if(best_b <= 0) {return;}
-
-    const integertime ti_step = GET_INTEGERTIME_FROM_TIMEBIN(best_b);
-    if(All.Ti_Current + ti_step > TIMEBASE) {return;}
-
-    /* 2. Collect local deep-rung eligible particles (effective_bin < best_b) for sampling */
-    std::vector<int> deep_idx;
-    const int n_act = (int)ActiveParticleList.size();
-    for(int ii = 0; ii < n_act; ii++) {
-        const int i = ActiveParticleList[ii];
-        if(!TimeBinActive[P[i].TimeBin]) {continue;}
-        if(effective_bin(i) >= best_b) {continue;}
-        if(!do_is_eligible(i)) {continue;}
-        deep_idx.push_back(i);
-    }
-
-    /* 3. Gather stratified samples of deep-rung particles across all ranks for peak discovery & fitting */
-    const int n_loc = (int)deep_idx.size();
-    int max_loc_samps = std::max(1, DO_MAX_SAMPLES / std::max(NTask, 1));
-    std::vector<SampleRec> loc_samps;
-    if(n_loc > 0) {
-        const int take = std::min(n_loc, max_loc_samps);
-        loc_samps.reserve(take);
-        for(int k = 0; k < take; k++) {
-            const int m = (int)(((long long)k * n_loc) / take);
-            const int i = deep_idx[m];
-            SampleRec sr;
-            for(int d = 0; d < 3; d++) {
-                sr.pos[d] = P[i].Pos[d];
-                sr.vel[d] = P[i].Vel[d];
-                sr.acc[d] = P[i].GravAccel[d];
-            }
-            sr.anorm = P[i].GravAccel.norm();
-            if(std::isfinite(sr.anorm) && sr.anorm > 0.0) {loc_samps.push_back(sr);}
-        }
-    }
-
-    int loc_bytes = (int)(loc_samps.size() * sizeof(SampleRec));
-    std::vector<int> recv_bytes(NTask, 0), displs(NTask, 0);
-    MPI_Allgather(&loc_bytes, 1, MPI_INT, recv_bytes.data(), 1, MPI_INT, MPI_COMM_WORLD);
-    int tot_bytes = 0;
-    for(int r = 0; r < NTask; r++) {displs[r] = tot_bytes; tot_bytes += recv_bytes[r];}
-    const int n_tot_samps = tot_bytes / (int)sizeof(SampleRec);
+    peaks_out.clear();
+    const int n_tot_samps = (int)all_samps.size();
     if(n_tot_samps < DO_MIN_PEAK_SAMPS) {return;}
 
-    std::vector<SampleRec> all_samps(n_tot_samps);
-    MPI_Allgatherv(loc_samps.data(), loc_bytes, MPI_BYTE,
-                   all_samps.data(), recv_bytes.data(), displs.data(), MPI_BYTE, MPI_COMM_WORLD);
-
-    /* 4. Iterative residual-driven multi-peak discovery (no vir <= 2.2 check!).
-     * Only samples explained within rel_res <= 0.30 are claimed by a peak, so compact
-     * satellites, star clusters, and secondary merging galaxies remain unclaimed and are
-     * automatically discovered and fitted on subsequent iterations! */
     std::vector<int> order(n_tot_samps);
     for(int i = 0; i < n_tot_samps; i++) {order[i] = i;}
     std::sort(order.begin(), order.end(), [&](int a, int b) {return all_samps[a].anorm > all_samps[b].anorm;});
 
     std::vector<unsigned char> claimed(n_tot_samps, 0);
-    g_peaks.clear();
 
     for(int pk_try = 0; pk_try < DO_MAX_PEAKS; pk_try++) {
         int seed = -1;
@@ -561,11 +526,9 @@ void ml_deep_orbit_prepare_step(void)
             if(claimed[idx]) {continue;}
             const Vec3<double> sp{all_samps[idx].pos[0], all_samps[idx].pos[1], all_samps[idx].pos[2]};
             bool inside_prev_core = false;
-            for(const auto &prev : g_peaks) {
+            for(const auto &prev : peaks_out) {
                 const double d_pk = do_min_image(sp, prev.ctr).norm();
                 if(d_pk <= prev.r_max) {
-                    /* Only allow a nested secondary peak (e.g. satellite inside halo) if it has
-                     * >= DO_MIN_PEAK_SAMPS unclaimed neighbors within 0.15 * d_pk! */
                     const double r_iso = 0.15 * d_pk;
                     int n_nb = 0;
                     for(int j = 0; j < n_tot_samps; j++) {
@@ -599,13 +562,11 @@ void ml_deep_orbit_prepare_step(void)
         double r_core = std::max(dists[std::min((int)dists.size() - 1, 23)], 1.0e-6);
 
         double r_cap_pre = 1.0e300;
-        for(const auto &prev : g_peaks) {
+        for(const auto &prev : peaks_out) {
             const double d_pk = do_min_image(ctr, prev.ctr).norm();
             if(0.45 * d_pk < r_cap_pre) {r_cap_pre = 0.45 * d_pk;}
         }
 
-        /* Refine peak center via 5 iterations of shrinking-sphere coordinate-wise median
-         * bounded by r_cap_pre so secondary peaks never get pulled into primary peaks */
         double r_sh = std::min(3.0 * r_core, r_cap_pre);
         for(int it = 0; it < 5; it++) {
             std::vector<double> sx, sy, sz;
@@ -617,7 +578,7 @@ void ml_deep_orbit_prepare_step(void)
                     sx.push_back(d[0]); sy.push_back(d[1]); sz.push_back(d[2]);
                 }
             }
-            if((int)sx.size() < 16) {break;}
+            if((int)sx.size() < DO_MIN_PEAK_SAMPS) {break;}
             std::sort(sx.begin(), sx.end());
             std::sort(sy.begin(), sy.end());
             std::sort(sz.begin(), sz.end());
@@ -627,7 +588,7 @@ void ml_deep_orbit_prepare_step(void)
         }
 
         double r_cap = 1.0e300;
-        for(const auto &prev : g_peaks) {
+        for(const auto &prev : peaks_out) {
             const double d_pk = do_min_image(ctr, prev.ctr).norm();
             if(0.45 * d_pk < r_cap) {r_cap = 0.45 * d_pk;}
         }
@@ -644,9 +605,6 @@ void ml_deep_orbit_prepare_step(void)
         }
         std::sort(cands.begin(), cands.end());
         int n_take = (int)cands.size();
-        /* Detect true outer boundary of this peak so we NEVER swallow a distant satellite/galaxy:
-         * (a) 8-particle radial void (immune to 1-2 stray halo particles bridging a gap), OR
-         * (b) acceleration uptick (median |a| rises > 2x above running minimum -> hit another dense peak!). */
         double a_min_run = 1.0e300;
         for(int k = 32; k < (int)cands.size(); k++) {
             if(cands[k].first > 2.0 * std::max(cands[k - 8].first, 1.0e-6) && cands[k].first > 3.0 * r_core) {
@@ -677,7 +635,6 @@ void ml_deep_orbit_prepare_step(void)
             vx.push_back(all_samps[id].vel[0]);
             vy.push_back(all_samps[id].vel[1]);
             vz.push_back(all_samps[id].vel[2]);
-            /* Outer half of peak has minimal dipole sensitivity to center jitter */
             if(k >= n_take / 2) {
                 ax.push_back(all_samps[id].acc[0]);
                 ay.push_back(all_samps[id].acc[1]);
@@ -698,7 +655,7 @@ void ml_deep_orbit_prepare_step(void)
             int n_claimed_now = 0;
             for(int id : pk_idx) {
                 const SampleRec &sr = all_samps[id];
-                const Vec3<double> ap = pk.eval_accel(Vec3<double>{sr.pos[0], sr.pos[1], sr.pos[2]}, 0.0);
+                const Vec3<double> ap = pk.eval_accel_at_ctr(Vec3<double>{sr.pos[0], sr.pos[1], sr.pos[2]}, pk.ctr);
                 const double rx = ap[0] - sr.acc[0], ry = ap[1] - sr.acc[1], rz = ap[2] - sr.acc[2];
                 const double rel = sqrt(rx*rx + ry*ry + rz*rz) / std::max(sr.anorm, 1.0e-30);
                 if(rel <= 0.30) {
@@ -707,7 +664,7 @@ void ml_deep_orbit_prepare_step(void)
                 }
             }
             if(n_claimed_now >= DO_MIN_PEAK_SAMPS) {
-                g_peaks.push_back(pk);
+                peaks_out.push_back(pk);
             } else {
                 claimed[seed] = 1;
             }
@@ -715,12 +672,171 @@ void ml_deep_orbit_prepare_step(void)
             for(int k = 0; k < std::min(n_take, DO_MIN_PEAK_SAMPS); k++) {claimed[cands[k].second] = 1;}
         }
     }
+}
 
-    if(g_peaks.empty()) {return;}
+} /* anonymous namespace */
 
-    /* Pairwise peak encounter-time OOD guard: if two dense peaks are approaching/colliding
-     * on a timescale tau_enc = d_jk / (v_rel + eps) comparable to the window duration dt_win,
-     * shrink best_b so dt_win <= 0.25 * min_tau_enc (or refuse the window during violent pericenter!). */
+void ml_deep_orbit_prepare_step(double dt_displacement)
+{
+    const bool had_close = g_closing_this_step;
+    const bool close_used_keys = g_closing_use_key_lookup;
+    g_closing_this_step = false;
+    g_closing_use_key_lookup = false;
+    g_opening_this_step = false;
+    if(g_window_open) {return;}
+    if(All.NumCurrentTiStep < 2) {return;}
+
+    const double t0 = my_second();
+    /* 0. O(TIMEBINS) fast-path skip for gas-dominated runs (isodisk, fire2ics, FIF):
+     * if no window just closed and gas already occupies the deepest bin (or within DO_MIN_JUMP_BINS),
+     * return immediately without scanning NumPart! */
+    if(!had_close) {
+        long long loc_fast[2 * TIMEBINS];
+        for(int b = 0; b < TIMEBINS; b++) {
+            loc_fast[b]            = TimeBinCount[b];
+            loc_fast[TIMEBINS + b] = TimeBinCountGas[b];
+        }
+        long long glob_fast[2 * TIMEBINS];
+        MPI_Allreduce(loc_fast, glob_fast, 2 * TIMEBINS, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        int min_all = TIMEBINS, min_gas = TIMEBINS;
+        for(int b = 1; b < TIMEBINS; b++) {
+            if(glob_fast[b] > 0 && b < min_all) {min_all = b;}
+            if(glob_fast[TIMEBINS + b] > 0 && b < min_gas) {min_gas = b;}
+        }
+        if(min_all >= TIMEBINS || (min_gas < TIMEBINS && min_gas - min_all < DO_MIN_JUMP_BINS)) {
+            g_time_fit += timediff(t0, my_second());
+            return;
+        }
+    }
+
+    auto effective_bin = [&](int i) -> int {
+        if(had_close) {
+            if(!close_used_keys) {
+                if(i >= 0 && i < (int)g_closing_native_bin.size() && g_closing_native_bin[i] > 0) {
+                    return g_closing_native_bin[i];
+                }
+            } else if(do_is_eligible(i)) {
+                const ParticleKey pk = make_pkey(i);
+                auto it = std::lower_bound(g_closing_kb_glob.begin(), g_closing_kb_glob.end(), pk,
+                                           [](const ClosingKeyBin &a, const ParticleKey &k){ return a.key < k; });
+                if(it != g_closing_kb_glob.end() && it->key == pk && it->native_bin > 0) {
+                    return it->native_bin;
+                }
+            }
+        }
+        return P[i].TimeBin;
+    };
+
+    /* 1. Global rung census (collisionless vs gas/sinks) */
+    long long loc_coll[TIMEBINS] = {0}, loc_other[TIMEBINS] = {0};
+    for(int i = 0; i < NumPart; i++) {
+        if(P[i].Mass <= 0.0) {continue;}
+        const int b = effective_bin(i);
+        if(b <= 0 || b >= TIMEBINS) {continue;}
+        if(do_is_eligible(i)) {loc_coll[b]++;}
+        else {loc_other[b]++;}
+    }
+    long long glob_coll[TIMEBINS] = {0}, glob_other[TIMEBINS] = {0};
+    MPI_Allreduce(loc_coll,  glob_coll,  TIMEBINS, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(loc_other, glob_other, TIMEBINS, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+
+    int min_coll = TIMEBINS, min_other = TIMEBINS;
+    long long tot_coll = 0;
+    for(int b = 1; b < TIMEBINS; b++) {
+        tot_coll += glob_coll[b];
+        if(glob_coll[b] > 0 && b < min_coll) {min_coll = b;}
+        if(glob_other[b] > 0 && b < min_other) {min_other = b;}
+    }
+    if(min_coll >= TIMEBINS || tot_coll < 256) {g_time_fit += timediff(t0, my_second()); return;}
+
+    /* Cap window horizon by dt_displacement and PM_Ti_endstep (under PMGRID) so PM kicks are never lost */
+    integertime ti_horizon = TIMEBASE - All.Ti_Current;
+    if(dt_displacement > 0.0 && All.Timebase_interval > 0.0) {
+        const double dti_disp = dt_displacement / All.Timebase_interval;
+        if(dti_disp < (double)ti_horizon) {ti_horizon = (integertime)dti_disp;}
+    }
+#ifdef PMGRID
+    if(All.PM_Ti_endstep > All.Ti_Current) {
+        const integertime dti_pm = All.PM_Ti_endstep - All.Ti_Current;
+        if(dti_pm < ti_horizon) {ti_horizon = dti_pm;}
+    }
+#endif
+
+    int best_b = 0;
+    long long cum = 0;
+    for(int b = min_coll; b < TIMEBINS; b++) {
+        if(b > min_other) {break;}
+        const integertime cand_step = GET_INTEGERTIME_FROM_TIMEBIN(b);
+        if(cand_step > ti_horizon) {break;}
+        if(b - min_coll >= DO_MIN_JUMP_BINS && b - min_coll <= DO_MAX_JUMP_BINS &&
+           TimeBinActive[b] && cum >= 32 && (double)cum <= DO_MAX_DEEP_FRAC * (double)tot_coll) {
+            best_b = b;
+        }
+        cum += glob_coll[b];
+    }
+    if(best_b <= 0) {g_time_fit += timediff(t0, my_second()); return;}
+
+    /* 2. Collect local deep-rung eligible particles (effective_bin < best_b) for rank-proportional sampling */
+    std::vector<int> deep_idx;
+    const int n_act = (int)ActiveParticleList.size();
+    for(int ii = 0; ii < n_act; ii++) {
+        const int i = ActiveParticleList[ii];
+        if(!TimeBinActive[P[i].TimeBin]) {continue;}
+        if(effective_bin(i) >= best_b) {continue;}
+        if(!do_is_eligible(i)) {continue;}
+        deep_idx.push_back(i);
+    }
+
+    /* 3. Rank-proportional sample quota -> Gatherv to rank 0 -> fit once on rank 0 -> Bcast <= 16 peaks! */
+    long long n_loc = (long long)deep_idx.size();
+    long long n_glob = 0;
+    MPI_Allreduce(&n_loc, &n_glob, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    if(n_glob < DO_MIN_PEAK_SAMPS) {g_time_fit += timediff(t0, my_second()); return;}
+
+    std::vector<SampleRec> loc_samps;
+    if(n_loc > 0) {
+        int quota = (int)(((long long)DO_MAX_SAMPLES * n_loc + n_glob - 1) / n_glob);
+        if(quota < 1) {quota = 1;}
+        const int take = (int)std::min(n_loc, (long long)quota);
+        loc_samps.reserve(take);
+        for(int k = 0; k < take; k++) {
+            const int m = (int)(((long long)k * n_loc) / take);
+            const int i = deep_idx[m];
+            SampleRec sr;
+            for(int d = 0; d < 3; d++) {
+                sr.pos[d] = P[i].Pos[d];
+                sr.vel[d] = P[i].Vel[d];
+                sr.acc[d] = P[i].GravAccel[d];
+            }
+            sr.anorm = P[i].GravAccel.norm();
+            if(std::isfinite(sr.anorm) && sr.anorm > 0.0) {loc_samps.push_back(sr);}
+        }
+    }
+
+    int loc_bytes = (int)(loc_samps.size() * sizeof(SampleRec));
+    std::vector<int> recv_bytes(NTask, 0), displs(NTask, 0);
+    MPI_Gather(&loc_bytes, 1, MPI_INT, recv_bytes.data(), 1, MPI_INT, 0, MPI_COMM_WORLD);
+    std::vector<SampleRec> all_samps;
+    if(ThisTask == 0) {
+        int tot_bytes = 0;
+        for(int r = 0; r < NTask; r++) {displs[r] = tot_bytes; tot_bytes += recv_bytes[r];}
+        all_samps.resize(tot_bytes / (int)sizeof(SampleRec));
+    }
+    MPI_Gatherv(loc_samps.data(), loc_bytes, MPI_BYTE,
+                all_samps.data(), recv_bytes.data(), displs.data(), MPI_BYTE, 0, MPI_COMM_WORLD);
+
+    g_peaks.clear();
+    int n_peaks = 0;
+    if(ThisTask == 0) {
+        discover_peaks_rank0(all_samps, g_peaks);
+        n_peaks = (int)g_peaks.size();
+    }
+    MPI_Bcast(&n_peaks, 1, MPI_INT, 0, MPI_COMM_WORLD);
+    if(n_peaks <= 0) {g_time_fit += timediff(t0, my_second()); return;}
+    if(ThisTask != 0) {g_peaks.resize(n_peaks);}
+    MPI_Bcast(g_peaks.data(), n_peaks * (int)sizeof(LearnedPeak), MPI_BYTE, 0, MPI_COMM_WORLD);
+
+    /* Pairwise peak encounter-time OOD guard using rank-independent undilated clock */
     if(g_peaks.size() >= 2) {
         double min_tau_enc = 1.0e300;
         for(size_t j = 0; j < g_peaks.size(); j++) {
@@ -737,19 +853,24 @@ void ml_deep_orbit_prepare_step(void)
         }
         while(best_b - min_coll >= DO_MIN_JUMP_BINS) {
             const integertime cand_step = GET_INTEGERTIME_FROM_TIMEBIN(best_b);
-            const double dt_win = get_drift_factor(All.Ti_Current, All.Ti_Current + cand_step, 0, 0);
+            const double dt_win = get_drift_factor_undilated(All.Ti_Current, All.Ti_Current + cand_step);
             if(dt_win <= 0.25 * min_tau_enc) {break;}
             best_b--;
             while(best_b - min_coll >= DO_MIN_JUMP_BINS && !TimeBinActive[best_b]) {best_b--;}
         }
-        if(best_b - min_coll < DO_MIN_JUMP_BINS || !TimeBinActive[best_b]) {return;}
+        if(best_b - min_coll < DO_MIN_JUMP_BINS || !TimeBinActive[best_b]) {
+            g_time_fit += timediff(t0, my_second());
+            return;
+        }
         const integertime final_step = GET_INTEGERTIME_FROM_TIMEBIN(best_b);
-        if(All.Ti_Current + final_step > TIMEBASE) {return;}
-        const double dt_win_chk = get_drift_factor(All.Ti_Current, All.Ti_Current + final_step, 0, 0);
-        if(dt_win_chk > 0.25 * min_tau_enc) {return;}
+        if(final_step > ti_horizon) {g_time_fit += timediff(t0, my_second()); return;}
+        const double dt_win_chk = get_drift_factor_undilated(All.Ti_Current, All.Ti_Current + final_step);
+        if(dt_win_chk > 0.25 * min_tau_enc) {g_time_fit += timediff(t0, my_second()); return;}
     }
 
     const integertime final_ti_step = GET_INTEGERTIME_FROM_TIMEBIN(best_b);
+    if(final_ti_step > ti_horizon) {g_time_fit += timediff(t0, my_second()); return;}
+
     g_members.clear();
     g_members.reserve(deep_idx.size() + 256);
     g_idx_to_slot.assign(NumPart, -1);
@@ -774,14 +895,16 @@ int ml_deep_orbit_maybe_promote_bin(int i, int native_bin)
     if(g_idx_to_slot[i] < 0) {
         MemberEntry me;
         me.pidx = i;
-        me.id = P[i].ID;
+        me.key = make_pkey(i);
         me.native_bin = native_bin;
         me.peak_id = -1;
-        const int db = std::max(1, g_b_cut - native_bin);
+        /* Clamp db to [1, DO_MAX_JUMP_BINS+2] to prevent shift overflow on abrupt dt drops */
+        const int db = std::min(std::max(1, g_b_cut - native_bin), DO_MAX_JUMP_BINS + 2);
         me.n_sub = std::max(16, 2 * (1 << db));
         me.x0 = P[i].Pos;
         me.v0 = P[i].Vel;
         me.a0_exact = P[i].GravAccel;
+        me.x_end = P[i].Pos;
         me.v_end = P[i].Vel;
         g_idx_to_slot[i] = (int)g_members.size();
         g_members.push_back(me);
@@ -799,11 +922,27 @@ bool ml_deep_orbit_is_opening_member(int i)
 bool ml_deep_orbit_is_closing_member(int i)
 {
     if(!g_closing_this_step) {return false;}
-    if(!g_closing_use_id_lookup) {
+    if(!g_closing_use_key_lookup) {
         if(i < 0 || i >= (int)g_closing_mask.size()) {return false;}
         return (g_closing_mask[i] != 0);
     }
-    return std::binary_search(g_closing_ids_glob.begin(), g_closing_ids_glob.end(), P[i].ID);
+    if(!do_is_eligible(i)) {return false;}
+    const ParticleKey pk = make_pkey(i);
+    auto it = std::lower_bound(g_closing_kb_glob.begin(), g_closing_kb_glob.end(), pk,
+                               [](const ClosingKeyBin &a, const ParticleKey &k){ return a.key < k; });
+    return (it != g_closing_kb_glob.end() && it->key == pk);
+}
+
+bool ml_deep_orbit_is_window_open(void)
+{
+    return g_window_open;
+}
+
+bool ml_deep_orbit_is_inflight_member(int i)
+{
+    if(!g_window_open) {return false;}
+    if(i < 0 || i >= (int)g_idx_to_slot.size()) {return false;}
+    return (g_idx_to_slot[i] >= 0);
 }
 
 void ml_deep_orbit_open_windows(void)
@@ -811,9 +950,8 @@ void ml_deep_orbit_open_windows(void)
     if(!g_opening_this_step) {return;}
     const double t0 = my_second();
     const int n_mem = (int)g_members.size();
-    const double dt_drift = get_drift_factor(g_ti_open, g_ti_close, 0, 0);
-    const double dt_kick  = get_gravkick_factor(g_ti_open, g_ti_close, 0, 0);
-    if(!(dt_drift > 0.0) || !(dt_kick > 0.0)) {
+    const double dt_drift = get_drift_factor_undilated(g_ti_open, g_ti_close);
+    if(!(dt_drift > 0.0)) {
         g_opening_this_step = false;
         g_window_open = false;
         g_members.clear();
@@ -823,9 +961,8 @@ void ml_deep_orbit_open_windows(void)
 
     g_stat_promoted_parts += (long long)n_mem;
     long long loc_strag = 0;
+    g_carried_dp_idx.resize(n_mem);
 
-    /* Assign each promoted particle to the peak minimizing |a_exact - a_peak(x,0)|,
-     * then run private symplectic KDK sub-integration across [ti_open, ti_close]. */
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) reduction(+:loc_strag)
 #endif
@@ -845,15 +982,13 @@ void ml_deep_orbit_open_windows(void)
             const double r = do_min_image(me.x0, g_peaks[k].ctr).norm();
             if(r > 1.5 * g_peaks[k].r_max) {continue;}
             if(r < nearest_r) {nearest_r = r; nearest_pk = k;}
-            const Vec3<double> ap = g_peaks[k].eval_accel(me.x0, 0.0);
+            const Vec3<double> ap = g_peaks[k].eval_accel_at_ctr(me.x0, g_peaks[k].ctr);
             const double rel = (ap - me.a0_exact).norm() / anorm;
             if(rel < best_rel) {
                 best_rel = rel;
                 best_pk = k;
             }
         }
-        /* Never eject cusp-core particles into straight-line constant-a ballistic flight:
-         * if inside a valid peak's domain, always use the conservative symplectic potential! */
         if(best_pk >= 0) {
             me.peak_id = best_pk;
         } else if(nearest_pk >= 0) {
@@ -864,14 +999,19 @@ void ml_deep_orbit_open_windows(void)
         }
 
         Vec3<double> x_end, v_end;
-        sub_integrate_member(me, dt_drift, dt_kick, x_end, v_end);
+        sub_integrate_member_ticks(me, g_ti_open, g_ti_close, x_end, v_end);
+        me.x_end = x_end;
         me.v_end = v_end;
 
-        /* Chord velocity so GIZMO's native drift + force_update_tree moves Pos & tree CoMs smoothly to x_end */
+        /* Publish chord momentum delta to P[i].dp so force_update_tree() drifts tree CoMs coherently */
         const Vec3<double> dx_tot = do_min_image(x_end, me.x0);
-        P[i].Vel = dx_tot * (1.0 / dt_drift);
+        const Vec3<double> v_chord = dx_tot * (1.0 / dt_drift);
+        P[i].dp += (v_chord - P[i].Vel) * P[i].Mass;
+        P[i].Vel = v_chord;
+        g_carried_dp_idx[m] = i;
     }
 
+    ghost_exchange_topology_stamp(&g_carried_dp_decomps, &g_carried_dp_rearranges);
     g_stat_stragglers += loc_strag;
     g_opening_this_step = false;
     gpu_particles_arena_invalidate();
@@ -886,37 +1026,54 @@ void ml_deep_orbit_close_due_windows(void)
     const int n_mem = (int)g_members.size();
     g_closing_mask.assign(NumPart, 0);
     g_closing_native_bin.assign(NumPart, 0);
-    g_closing_ids_loc.resize(n_mem);
-    g_closing_id_bin_loc.resize(n_mem);
+    g_closing_kb_loc.resize(n_mem);
+    g_carried_dp_idx.resize(n_mem);
 
     for(int m = 0; m < n_mem; m++) {
         const MemberEntry &me = g_members[m];
         const int i = me.pidx;
-        /* Restore exact symplectic KDK final velocity; mode-1 half-kick is suppressed via g_closing_this_step */
+        /* Publish closing velocity restore into P[i].dp for reused-tree coherence */
+        P[i].dp += (me.v_end - P[i].Vel) * P[i].Mass;
         P[i].Vel = me.v_end;
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+        P[i].time_since_last_treeforce = 1.0e30;
+#endif
         g_closing_mask[i] = 1;
         g_closing_native_bin[i] = me.native_bin;
-        g_closing_ids_loc[m] = me.id;
-        g_closing_id_bin_loc[m] = {me.id, me.native_bin};
+        g_closing_kb_loc[m] = ClosingKeyBin{me.key, me.native_bin};
+        g_carried_dp_idx[m] = i;
     }
 
+    ghost_exchange_topology_stamp(&g_carried_dp_decomps, &g_carried_dp_rearranges);
     g_closing_this_step = true;
-    g_closing_use_id_lookup = false;
+    g_closing_use_key_lookup = false;
     g_window_open = false;
     g_members.clear();
     g_idx_to_slot.clear();
     gpu_particles_arena_invalidate();
 }
 
+void ml_deep_orbit_on_tree_step(int tree_rebuilt)
+{
+    if(g_carried_dp_idx.empty()) {return;}
+    long long d_now = -1, r_now = -1;
+    ghost_exchange_topology_stamp(&d_now, &r_now);
+    if(tree_rebuilt && d_now == g_carried_dp_decomps && r_now == g_carried_dp_rearranges) {
+        for(int i : g_carried_dp_idx) {
+            if(i >= 0 && i < NumPart) {P[i].dp = Vec3<double>{0.0, 0.0, 0.0};}
+        }
+    }
+    g_carried_dp_idx.clear();
+}
+
 void ml_deep_orbit_before_domain_decomp(void)
 {
     if(!g_window_open) {return;}
-    /* Mid-flight domain decomposition (All.Ti_Current < g_ti_close): cleanly sub-integrate
-     * members to All.Ti_Current and close the window before P[] is migrated/reordered! */
-    const double dt_drift = get_drift_factor(g_ti_open, All.Ti_Current, 0, 0);
-    const double dt_kick  = get_gravkick_factor(g_ti_open, All.Ti_Current, 0, 0);
+    /* Called AFTER gizmo_full_drift_to(All.Ti_Current) and BEFORE domain_Decomposition():
+     * P[i].Ti_current is already All.Ti_Current (zero double-drift!). Evaluate exact (x, v)
+     * at All.Ti_Current and zero dt_step so the remaining step never applies a wrong kick. */
     const int n_mem = (int)g_members.size();
-    if(dt_drift > 0.0 && dt_kick > 0.0) {
+    if(All.Ti_Current > g_ti_open) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
@@ -924,48 +1081,98 @@ void ml_deep_orbit_before_domain_decomp(void)
             const MemberEntry &me = g_members[m];
             const int i = me.pidx;
             Vec3<double> x_now, v_now;
-            sub_integrate_member(me, dt_drift, dt_kick, x_now, v_now);
+            sub_integrate_member_ticks(me, g_ti_open, All.Ti_Current, x_now, v_now);
             P[i].Pos = x_now;
             P[i].Vel = v_now;
+            P[i].Ti_current = All.Ti_Current;
+            P[i].Ti_begstep = All.Ti_Current;
+            P[i].dt_step = 0;
+            P[i].dp = Vec3<double>{0.0, 0.0, 0.0};
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+            P[i].time_since_last_treeforce = 1.0e30;
+#endif
         }
     }
     g_stat_early_closes++;
     g_window_open = false;
     g_members.clear();
     g_idx_to_slot.clear();
+    g_carried_dp_idx.clear();
     gpu_particles_arena_invalidate();
 }
 
 void ml_deep_orbit_after_domain_decomp(void)
 {
     if(!g_closing_this_step) {return;}
-    /* P[] was just migrated/reordered across MPI ranks; gather closing IDs so
-     * ml_deep_orbit_is_closing_member(i) remains 100% accurate during mode-1 kick! */
-    int loc_n = (int)g_closing_ids_loc.size();
+    int loc_n = (int)g_closing_kb_loc.size();
     std::vector<int> counts(NTask, 0), displs(NTask, 0);
     MPI_Allgather(&loc_n, 1, MPI_INT, counts.data(), 1, MPI_INT, MPI_COMM_WORLD);
-    int tot_n = 0;
-    for(int r = 0; r < NTask; r++) {displs[r] = tot_n; tot_n += counts[r];}
-    g_closing_ids_glob.resize(tot_n);
-    std::vector<int> bcounts(NTask), bdispls(NTask);
-    for(int r = 0; r < NTask; r++) {
-        bcounts[r] = counts[r] * (int)sizeof(MyIDType);
-        bdispls[r] = displs[r] * (int)sizeof(MyIDType);
-    }
-    MPI_Allgatherv(g_closing_ids_loc.data(), loc_n * (int)sizeof(MyIDType), MPI_BYTE,
-                   g_closing_ids_glob.data(), bcounts.data(), bdispls.data(), MPI_BYTE, MPI_COMM_WORLD);
-    std::sort(g_closing_ids_glob.begin(), g_closing_ids_glob.end());
+    long long tot_n = 0;
+    for(int r = 0; r < NTask; r++) {displs[r] = (int)tot_n; tot_n += counts[r];}
+    g_closing_kb_glob.resize((size_t)tot_n);
 
-    g_closing_id_bin_glob.resize(tot_n);
-    for(int r = 0; r < NTask; r++) {
-        bcounts[r] = counts[r] * (int)sizeof(std::pair<MyIDType, int>);
-        bdispls[r] = displs[r] * (int)sizeof(std::pair<MyIDType, int>);
+    MPI_Datatype mpi_kb;
+    MPI_Type_contiguous((int)sizeof(ClosingKeyBin), MPI_BYTE, &mpi_kb);
+    MPI_Type_commit(&mpi_kb);
+    MPI_Allgatherv(g_closing_kb_loc.data(), loc_n, mpi_kb,
+                   g_closing_kb_glob.data(), counts.data(), displs.data(), mpi_kb, MPI_COMM_WORLD);
+    MPI_Type_free(&mpi_kb);
+
+    std::sort(g_closing_kb_glob.begin(), g_closing_kb_glob.end(),
+              [](const ClosingKeyBin &a, const ClosingKeyBin &b){ return a.key < b.key; });
+    g_closing_use_key_lookup = true;
+}
+
+void ml_deep_orbit_snapshot_begin(void)
+{
+    g_snap_saved.clear();
+    if(!g_window_open || g_members.empty()) {return;}
+
+    /* Match by full 3-tuple ParticleKey (immune to io.cc:113 rearrange_particle_sequence!)
+     * and refresh me.pidx in case P[] was reordered. */
+    std::vector<std::pair<ParticleKey, int>> key_to_slot(g_members.size());
+    for(size_t m = 0; m < g_members.size(); m++) {
+        key_to_slot[m] = {g_members[m].key, (int)m};
     }
-    MPI_Allgatherv(g_closing_id_bin_loc.data(), loc_n * (int)sizeof(std::pair<MyIDType, int>), MPI_BYTE,
-                   g_closing_id_bin_glob.data(), bcounts.data(), bdispls.data(), MPI_BYTE, MPI_COMM_WORLD);
-    std::sort(g_closing_id_bin_glob.begin(), g_closing_id_bin_glob.end(),
+    std::sort(key_to_slot.begin(), key_to_slot.end(),
               [](const auto &a, const auto &b){ return a.first < b.first; });
-    g_closing_use_id_lookup = true;
+
+    g_snap_saved.reserve(g_members.size());
+    g_idx_to_slot.assign(NumPart, -1);
+
+    for(int i = 0; i < NumPart; i++) {
+        if(!do_is_eligible(i)) {continue;}
+        const ParticleKey pk = make_pkey(i);
+        auto it = std::lower_bound(key_to_slot.begin(), key_to_slot.end(), pk,
+                                   [](const auto &a, const ParticleKey &k){ return a.first < k; });
+        if(it == key_to_slot.end() || !(it->first == pk)) {continue;}
+        const int slot = it->second;
+        MemberEntry &me = g_members[slot];
+        me.pidx = i;
+        g_idx_to_slot[i] = slot;
+
+        g_snap_saved.push_back(SnapSavedEntry{i, P[i].Pos, P[i].Vel});
+        if(All.Ti_Current >= g_ti_close) {
+            P[i].Pos = me.x_end;
+            P[i].Vel = me.v_end;
+        } else {
+            Vec3<double> x_now, v_now;
+            sub_integrate_member_ticks(me, g_ti_open, All.Ti_Current, x_now, v_now);
+            P[i].Pos = x_now;
+            P[i].Vel = v_now;
+        }
+    }
+}
+
+void ml_deep_orbit_snapshot_end(void)
+{
+    for(const auto &sv : g_snap_saved) {
+        if(sv.pidx >= 0 && sv.pidx < NumPart) {
+            P[sv.pidx].Pos = sv.pos;
+            P[sv.pidx].Vel = sv.vel;
+        }
+    }
+    g_snap_saved.clear();
 }
 
 void ml_deep_orbit_finalize(void)
@@ -985,14 +1192,19 @@ void ml_deep_orbit_finalize(void)
 
 #else
 
-void ml_deep_orbit_prepare_step(void) {}
+void ml_deep_orbit_prepare_step(double) {}
 int  ml_deep_orbit_maybe_promote_bin(int, int) { return 0; }
 bool ml_deep_orbit_is_opening_member(int) { return false; }
 bool ml_deep_orbit_is_closing_member(int) { return false; }
+bool ml_deep_orbit_is_window_open(void) { return false; }
+bool ml_deep_orbit_is_inflight_member(int) { return false; }
 void ml_deep_orbit_open_windows(void) {}
 void ml_deep_orbit_close_due_windows(void) {}
+void ml_deep_orbit_on_tree_step(int) {}
 void ml_deep_orbit_before_domain_decomp(void) {}
 void ml_deep_orbit_after_domain_decomp(void) {}
+void ml_deep_orbit_snapshot_begin(void) {}
+void ml_deep_orbit_snapshot_end(void) {}
 void ml_deep_orbit_finalize(void) {}
 
 #endif /* ML_DEEP_ORBIT */

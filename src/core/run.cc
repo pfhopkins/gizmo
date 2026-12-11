@@ -466,6 +466,9 @@ void run(void)
         if(ml_local_islands_consume_tree_repair_flag()) {TreeReconstructFlag = 1;}
         ml_local_islands_on_tree_step((domain_cadence_reached || DomainReconstructFlag || TreeReconstructFlag) ? 1 : 0);
 #endif
+#ifdef ML_DEEP_ORBIT
+        ml_deep_orbit_on_tree_step((domain_cadence_reached || DomainReconstructFlag || TreeReconstructFlag) ? 1 : 0);
+#endif
         /* A decomposition always brings a new tree with it, but a new tree does not need a
          * decomposition: redistributing particles between tasks is a cost and balance question,
          * while how long a tree may be reused is an accuracy one.  The tree the rebuild below
@@ -473,9 +476,6 @@ void run(void)
          * are exactly the ones the reused tree was standing on, only the tree itself is fresher. */
         if(domain_cadence_reached || DomainReconstructFlag)
         {
-#ifdef ML_DEEP_ORBIT
-            ml_deep_orbit_before_domain_decomp();
-#endif
             /* Under lazy-drift mode, move_particles only drifted ActiveParticleList;
              * non-active particles are still at their previous Ti_current. Domain
              * decomposition redistributes particles based on P[].Pos, and the
@@ -484,6 +484,9 @@ void run(void)
              * Force a full eager drift before either decomp variant fires.
              * In eager mode this is a no-op (g_last_full_drift_Ti cache hit). */
             gizmo_full_drift_to(All.Ti_Current);
+#ifdef ML_DEEP_ORBIT
+            ml_deep_orbit_before_domain_decomp();
+#endif
             domain_arm_step_prepay(1);   /* these also cost the step they are made for (domain.cc) */
 #ifdef DOMAIN_LIGHTWEIGHT_REPARTITION
             /* Which of the two the step gets is a domain question.  This once keyed on
@@ -673,7 +676,11 @@ void run(void)
         if(ThisTask == 0)
         {
             /* is it time to write one of the regularly space restart-files? */
-            if((CPUThisRun - All.TimeLastRestartFile) >= All.CpuTimeBetRestartFile)
+            if((CPUThisRun - All.TimeLastRestartFile) >= All.CpuTimeBetRestartFile
+#ifdef ML_DEEP_ORBIT
+               && !ml_deep_orbit_is_window_open()
+#endif
+               )
             {
                 All.TimeLastRestartFile = CPUThisRun;
                 stopflag = 3;

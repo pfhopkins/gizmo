@@ -68,7 +68,7 @@ void find_timesteps(void)
     ml_local_islands_prepare_step(dt_displacement);
 #endif
 #ifdef ML_DEEP_ORBIT
-    ml_deep_orbit_prepare_step();
+    ml_deep_orbit_prepare_step(dt_displacement);
 #endif
 
 #ifdef DIVBCLEANING_DEDNER
@@ -1828,6 +1828,13 @@ void process_wake_ups(void)
 	    /* Never split an open collisionless island's shared timestep via an AGS wakeup;
 	     * the island closes coherently at ti_close and re-enters native scheduling cleanly. */
 	    if(P[i].Type != 0 && ml_local_islands_is_member_active(i)) {
+		P[i].wakeup = 0;
+		if(WakeupDirty) {WakeupDirty[i] = 0;}
+		continue;
+	    }
+#endif
+#ifdef ML_DEEP_ORBIT
+	    if(P[i].Type != 0 && ml_deep_orbit_is_inflight_member(i)) {
 		P[i].wakeup = 0;
 		if(WakeupDirty) {WakeupDirty[i] = 0;}
 		continue;
