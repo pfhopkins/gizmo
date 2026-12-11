@@ -43,12 +43,15 @@ extern int  hydro_substep_dev_cache_is_cells_active(void);
 extern int  hydro_substep_dev_cache_needs_full_ghosts_early(int, int64_t, int, int);
 extern void hydro_substep_dev_cache_set_direct_ghost_recv(int);
 extern int  hydro_substep_dev_cache_unpack_ghosts_direct(const int *, const char *, int, size_t);
+extern int  hydro_substep_dev_cache_pack_ghosts_device(const int *, char *, int, size_t);
+extern int  hydro_substep_dev_cache_unpack_ghosts_device(const int *, const char *, int, size_t, const int *, int);
 extern int  hydro_substep_dev_cache_flush_ghosts_to_host(struct gas_cell_data *, int, int);
 extern int  transport_substep_kick_hbm_is_active(void);
 extern int  transport_substep_kick_hbm_prepare(struct particle_data *, struct gas_cell_data *, const int *, int);
 extern int  transport_substep_kick_hbm_run(struct particle_data *, struct gas_cell_data *, int, double, struct transport_level_rows, int, int);
 extern int  transport_substep_kick_hbm_flush_and_release(struct particle_data *, struct gas_cell_data *);
 extern int  transport_substep_kick_hbm_try_pack_ghost(int, char *, size_t);
+extern void transport_substep_kick_hbm_ensure_host_export(void);
 
 #ifdef TRANSPORT_SUBCYCLE
 
@@ -686,6 +689,17 @@ static int transport_substep_ghost_unpack_batch(const int *slots, const char *bu
         return 1;
     }
     return 0;
+}
+static int transport_substep_ghost_pack_device(const int *d_slots, char *d_buf, int n, size_t rb)
+{
+    if(g_transport_substep_flush_failed) {return 0;}
+    return hydro_substep_dev_cache_pack_ghosts_device(d_slots, d_buf, n, rb);
+}
+static int transport_substep_ghost_unpack_device(const int *d_slots, const char *d_buf, int n,
+                                                 size_t rb, const int *h_slots, int class_id)
+{
+    if(g_transport_substep_flush_failed) {return (n == 0) ? 0 : 1;}
+    return hydro_substep_dev_cache_unpack_ghosts_device(d_slots, d_buf, n, rb, h_slots, class_id);
 }
 #endif
 #endif
@@ -1561,9 +1575,25 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     if(transport_sub > 0 && NTask > 1) {
 #if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
 #ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
-        static struct ghost_compact_record transport_record = {transport_substep_ghost_record_bytes(), transport_substep_ghost_pack, transport_substep_ghost_unpack, transport_substep_ghost_unpack_batch};
+        static struct ghost_compact_record transport_record = {
+            transport_substep_ghost_record_bytes(),
+            transport_substep_ghost_pack,
+            transport_substep_ghost_unpack,
+            transport_substep_ghost_unpack_batch,
+            transport_substep_kick_hbm_ensure_host_export,
+            transport_substep_ghost_pack_device,
+            transport_substep_ghost_unpack_device
+        };
 #else
-        static struct ghost_compact_record transport_record = {transport_substep_ghost_record_bytes(), transport_substep_ghost_pack, transport_substep_ghost_unpack, NULL};
+        static struct ghost_compact_record transport_record = {
+            transport_substep_ghost_record_bytes(),
+            transport_substep_ghost_pack,
+            transport_substep_ghost_unpack,
+            NULL,
+            transport_substep_kick_hbm_ensure_host_export,
+            NULL,
+            NULL
+        };
 #endif
         if(transport_record.bytes > 0) {
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS

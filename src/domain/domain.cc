@@ -6394,30 +6394,15 @@ void domain_sumCost_ex(int skip_walk_toptree)
   {
 #if (DOMAIN_TIMEBINS == 1)
     /* domainWork[] will be computed from the reduced per-timebin arrays below; only domainWorkGas[] needs reduction here. */
-    MPI_Allreduce(local_domainWorkGas, domainWorkGas, NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
-    if(NTopleaves <= INT_MAX / 2)
-    {
-      gizmo_mpi_allreduce_sum_hier_int_inplace(local_count_pair, 2 * NTopleaves);
-      memcpy(domainCount,    local_domainCount,    (size_t) NTopleaves * sizeof(int));
-      memcpy(domainCountGas, local_domainCountGas, (size_t) NTopleaves * sizeof(int));
-    }
-    else
-    {
-      MPI_Allreduce(local_domainCount,    domainCount,    NTopleaves, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-      MPI_Allreduce(local_domainCountGas, domainCountGas, NTopleaves, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-    }
-    /* Single combined Allreduce over contiguous [domainBinGravCost | domainBinHydroCost]. */
-    if((long long) 2 * (long long) ntb * (long long) NTopleaves <= (long long) INT_MAX)
-    {
-      MPI_Allreduce(MPI_IN_PLACE, g_bin_cost_buf, 2 * ntb * NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
-    }
-    else
-    {
-      MPI_Allreduce(MPI_IN_PLACE, domainBinGravCost,  ntb * NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
-      MPI_Allreduce(MPI_IN_PLACE, domainBinHydroCost, ntb * NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
-    }
+    memcpy(domainWorkGas, local_domainWorkGas, (size_t) NTopleaves * sizeof(float));
+    gizmo_mpi_allreduce_sum_hier_float_inplace(domainWorkGas, (size_t) NTopleaves);
+    gizmo_mpi_allreduce_sum_hier_int_inplace(local_count_pair, 2 * (size_t) NTopleaves);
+    memcpy(domainCount,    local_domainCount,    (size_t) NTopleaves * sizeof(int));
+    memcpy(domainCountGas, local_domainCountGas, (size_t) NTopleaves * sizeof(int));
+    /* Single combined node-hierarchical Allreduce over contiguous [domainBinGravCost | domainBinHydroCost]. */
+    gizmo_mpi_allreduce_sum_hier_float_inplace(g_bin_cost_buf, 2 * (size_t) ntb * (size_t) NTopleaves);
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-    MPI_Allreduce(MPI_IN_PLACE, domainWorkSubcycle, NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
+    gizmo_mpi_allreduce_sum_hier_float_inplace(domainWorkSubcycle, (size_t) NTopleaves);
 #endif
     /* Suffix sum from finest listed bin (ntb-1) to coarsest (0), scale by per-bin normalization,
      * and derive composite domainWork[no] = sum_k(grav + hydro) + subcycle. */
@@ -6448,8 +6433,8 @@ void domain_sumCost_ex(int skip_walk_toptree)
     if(fuse_subcycle_allreduce)
     {
       memcpy(local_work_pair + 2 * ntl, domainWorkSubcycle, (size_t) NTopleaves * sizeof(float));
-      MPI_Allreduce(MPI_IN_PLACE, local_work_pair,  3 * NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
-      MPI_Allreduce(MPI_IN_PLACE, local_count_pair, 2 * NTopleaves, MPI_INT,   MPI_SUM, MPI_COMM_WORLD);
+      gizmo_mpi_allreduce_sum_hier_float_inplace(local_work_pair,  3 * (size_t) NTopleaves);
+      gizmo_mpi_allreduce_sum_hier_int_inplace(local_count_pair,   2 * (size_t) NTopleaves);
       memcpy(domainWork,         local_domainWork,          (size_t) NTopleaves * sizeof(float));
       memcpy(domainWorkGas,      local_domainWorkGas,       (size_t) NTopleaves * sizeof(float));
       memcpy(domainWorkSubcycle, local_work_pair + 2 * ntl, (size_t) NTopleaves * sizeof(float));
@@ -6458,26 +6443,18 @@ void domain_sumCost_ex(int skip_walk_toptree)
     }
     else
 #endif
-    if(NTopleaves <= INT_MAX / 2)
     {
-      MPI_Allreduce(MPI_IN_PLACE, local_work_pair,  2 * NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
-      MPI_Allreduce(MPI_IN_PLACE, local_count_pair, 2 * NTopleaves, MPI_INT,   MPI_SUM, MPI_COMM_WORLD);
+      gizmo_mpi_allreduce_sum_hier_float_inplace(local_work_pair,  2 * (size_t) NTopleaves);
+      gizmo_mpi_allreduce_sum_hier_int_inplace(local_count_pair,   2 * (size_t) NTopleaves);
       memcpy(domainWork,     local_domainWork,     (size_t) NTopleaves * sizeof(float));
       memcpy(domainWorkGas,  local_domainWorkGas,  (size_t) NTopleaves * sizeof(float));
       memcpy(domainCount,    local_domainCount,    (size_t) NTopleaves * sizeof(int));
       memcpy(domainCountGas, local_domainCountGas, (size_t) NTopleaves * sizeof(int));
     }
-    else
-    {
-      MPI_Allreduce(local_domainWork,     domainWork,     NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
-      MPI_Allreduce(local_domainWorkGas,  domainWorkGas,  NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
-      MPI_Allreduce(local_domainCount,    domainCount,    NTopleaves, MPI_INT,   MPI_SUM, MPI_COMM_WORLD);
-      MPI_Allreduce(local_domainCountGas, domainCountGas, NTopleaves, MPI_INT,   MPI_SUM, MPI_COMM_WORLD);
-    }
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
     if(!fuse_subcycle_allreduce)
     {
-      MPI_Allreduce(MPI_IN_PLACE, domainWorkSubcycle, NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
+      gizmo_mpi_allreduce_sum_hier_float_inplace(domainWorkSubcycle, (size_t) NTopleaves);
     }
 #endif
 #endif
