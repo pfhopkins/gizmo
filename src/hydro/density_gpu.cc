@@ -833,17 +833,6 @@ int hydro_substep_dev_cache_is_cells_active(void)
 #endif
 }
 
-int hydro_substep_dev_cache_first_pool_ready(int n_slots)
-{
-#ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
-    return (g_substep_dev_cells != nullptr && g_substep_dev_cells_cap >= n_slots
-            && g_substep_dev_geom_cells != nullptr && g_substep_dev_geom_cap >= n_slots) ? 1 : 0;
-#else
-    (void)n_slots;
-    return 0;
-#endif
-}
-
 void hydro_substep_dev_cache_get_kick_views(int *n_csr_rows_out, int **dev_active_out,
                                             void **dev_out_out, int *dev_out_rows_out,
                                             void **dev_cells_out, int *dev_cells_slots_out,
@@ -2528,7 +2517,6 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
 }
 #else
 extern "C" int hydro_substep_dev_pool_trim_if_idle(void) {return 0;}
-int hydro_substep_dev_cache_first_pool_ready(int n_slots) {(void)n_slots; return 0;}
 #endif /* TRANSPORT_SUBCYCLE */
 
 static int g_hydro_eval_last_call_had_wakeup = 1;

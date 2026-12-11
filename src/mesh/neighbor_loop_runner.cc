@@ -2248,9 +2248,16 @@ struct NlrHbmStreamCopyFunctor {
     const unsigned char *src;
     KOKKOS_INLINE_FUNCTION void operator()(const size_t i) const
     {
-        unsigned char tmp[ChunkBytes];
-        memcpy(tmp, src + i * ChunkBytes, ChunkBytes);
-        memcpy(dst + i * ChunkBytes, tmp, ChunkBytes);
+        alignas(ChunkBytes) unsigned char tmp[ChunkBytes];
+#if defined(__GNUC__) || defined(__clang__) || defined(__CUDACC__) || defined(__HIP__)
+        const void *s = __builtin_assume_aligned(src + i * ChunkBytes, ChunkBytes);
+        void       *d = __builtin_assume_aligned(dst + i * ChunkBytes, ChunkBytes);
+#else
+        const void *s = src + i * ChunkBytes;
+        void       *d = dst + i * ChunkBytes;
+#endif
+        memcpy(tmp, s, ChunkBytes);
+        memcpy(d, tmp, ChunkBytes);
     }
 };
 
@@ -3027,6 +3034,17 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
                     } catch(...) {
                         gizmo_fatal_hard_exit_reviewed(7711, "run_mode_a: HBM mirror recovery fence failed",
                                                        __FILE__, __LINE__, __FUNCTION__);
+                    }
+                    if(_nlr_hbm_mirror_guard.owns_alloc) {
+                        if(_nlr_hbm_mirror_guard.d_CellP_hbm) {
+                            gizmo_gpu_free_device_unfenced(_nlr_hbm_mirror_guard.d_CellP_hbm);
+                            _nlr_hbm_mirror_guard.d_CellP_hbm = nullptr;
+                        }
+                        if(_nlr_hbm_mirror_guard.d_P_hbm) {
+                            gizmo_gpu_free_device_unfenced(_nlr_hbm_mirror_guard.d_P_hbm);
+                            _nlr_hbm_mirror_guard.d_P_hbm = nullptr;
+                        }
+                        _nlr_hbm_mirror_guard.owns_alloc = false;
                     }
                     ctx.P       = P_gpu;
                     ctx.CellP   = CellP_gpu;

@@ -3673,8 +3673,8 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
 
         /* Prefer zero-flat_send / zero-flat_hdr_send direct P2P exchange (three tags:
          * TAG_LET_KINDS + TAG_LET_PAY + TAG_LET_HDR) directly from per-rank send buffers into
-         * flat_recv and flat_hdr_recv in a single MPI_Waitall, avoiding both flat_send buffers,
-         * O(total_send) memcpy, and a separate blocking header Alltoallv. */
+         * flat_recv and flat_hdr_recv with one MPI_Waitall per window, avoiding both flat_send
+         * buffers, O(total_send) memcpy, and a separate blocking header Alltoallv. */
         auto chunk_reqs = [](uint64_t nbytes) -> uint64_t {
             return (nbytes == 0) ? 0ULL : ((nbytes + GIZMO_ALLTOALLV_P2P_CHUNK_BYTES - 1ULL) / GIZMO_ALLTOALLV_P2P_CHUNK_BYTES);
         };
@@ -3858,7 +3858,7 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
                 {
                     const int peer = ThisTask ^ s;
                     if(peer >= NTask || peer == ThisTask) continue;
-                    if(round_recv_units[peer] > 0 || round_recv_hdr_counts[peer] > 0)
+                    if(round_recv_units[peer] > 0 || round_recv_hdr_counts[peer] > 0 || round_recv_records[peer] != 0)
                     {
                         peers.push_back(peer);
                     }
@@ -4475,7 +4475,12 @@ static let_exchange_status_t let_unpack_and_install_peers(
                     {
                         bad = -2;   /* fall back to host install */
                     }
+                    catch(...)
+                    {
+                        return LET_UNPACK_INTERNAL;
+                    }
                 }
+                if(bad == -3) {return LET_UNPACK_INTERNAL;}
 #endif
                 if(bad == -2)   /* the host install: no device pass asked for, or none could be had */
                 {
