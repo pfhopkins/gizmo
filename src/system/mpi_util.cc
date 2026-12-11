@@ -56,7 +56,7 @@ void gizmo_node_comm_init(void)
 
     int local_gpu_mpi = 0;
     if(gizmo_gpu_is_host_backend() == 0) {
-#if defined(CRAY_MPICH_VERSION) || defined(MPICH_NAME)
+#if defined(CRAY_MPICH_VERSION)
         const char *env = getenv("MPICH_GPU_SUPPORT_ENABLED");
         if(env && env[0] == '1' && env[1] == '\0') {local_gpu_mpi = 1;}
 #elif defined(MPIX_CUDA_AWARE_SUPPORT) && MPIX_CUDA_AWARE_SUPPORT

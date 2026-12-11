@@ -217,6 +217,35 @@ struct rt_ir_trad_gas_cache {
 };
 
 static KOKKOS_INLINE_FUNCTION
+void rt_ir_gas_cell_state_init_vals(double Zfac, double zmetals, double x_elec,
+                                    double Tgas_pred, double density_code, double k_mol_scale,
+                                    double x_H0, double x_Hp,
+                                    struct rt_ir_gas_cell_state *st)
+{
+    const double f_neutral_approx = DMAX(0., 1. - x_elec);
+    const double Tgas = 1. + Tgas_pred;
+    const double rho_cgs = density_code * All.cf_a3inv * UNIT_DENSITY_IN_CGS;
+    st->Zfac = Zfac;
+    st->zmetals = zmetals;
+    st->x_elec = x_elec;
+    st->f_neutral_approx = f_neutral_approx;
+    st->Tgas = Tgas;
+    st->sqrt_Tgas = sqrt(Tgas);
+    st->rho_cgs = rho_cgs;
+    st->k_electron_T_denom = 1. + 2.7e11 * rho_cgs / (Tgas * Tgas);
+    st->k_mol_scale = k_mol_scale;
+#ifdef COOLING
+    const double tgas_13k = Tgas * (1.0 / 1.3e4), tgas_13k2 = tgas_13k * tgas_13k;
+    st->x_Hminus = 4.e-10 * Tgas * x_elec * x_H0 / ((1. + x_Hp * 300. + x_elec * 1000. * tgas_13k2 / (1. + tgas_13k2) + 4.e-17) * (1. + Tgas * (1.0 / 3.e4)));
+    const double phi_hm = DMIN(Tgas * (1.0 / 5040.), 2.), sqrt_phi_hm = sqrt(phi_hm);
+    st->hminus_ff_poly = 0.6 - 2.5 * sqrt_phi_hm + 2.5 * phi_hm + 2.7 * phi_hm * sqrt_phi_hm;
+#else
+    (void)x_H0; (void)x_Hp;
+    st->hminus_prefac = 1.1e-25 * sqrt((zmetals + 1.e-5) * rho_cgs) * pow(Tgas, 7.7);
+#endif
+}
+
+static KOKKOS_INLINE_FUNCTION
 void rt_ir_gas_cell_state_init(int i, struct particle_data *pp, struct gas_cell_data *cell,
                                struct rt_ir_gas_cell_state *st)
 {
@@ -228,37 +257,22 @@ void rt_ir_gas_cell_state_init(int i, struct particle_data *pp, struct gas_cell_
 #if defined(COOLING) && !defined(CHIMES)
     x_elec = cell[i].Ne;
 #endif
-    const double f_neutral_approx = DMAX(0., 1. - x_elec);
-    const double Tgas = 1. + cell[i].gas_temperature_at_u(cell[i].InternalEnergyPred);
-    const double rho_cgs = cell[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_CGS;
-    st->Zfac = Zfac;
-    st->zmetals = zmetals;
-    st->x_elec = x_elec;
-    st->f_neutral_approx = f_neutral_approx;
-    st->Tgas = Tgas;
-    st->sqrt_Tgas = sqrt(Tgas);
-    st->rho_cgs = rho_cgs;
-    st->k_electron_T_denom = 1. + 2.7e11 * rho_cgs / (Tgas * Tgas);
+    const double Tgas_pred = cell[i].gas_temperature_at_u(cell[i].InternalEnergyPred);
     double k_mol_scale = 0.1;
 #if defined(COOL_MOLECFRAC_NONEQM)
     k_mol_scale = cell[i].MolecularMassFraction;
 #endif
-    st->k_mol_scale = k_mol_scale;
+    double x_H0 = 0.0, x_Hp = 0.0;
 #ifdef COOLING
 #ifdef RT_CHEM_PHOTOION
-    const double x_Hp = cell[i].HII, x_H0 = cell[i].HI;
+    x_Hp = cell[i].HII; x_H0 = cell[i].HI;
 #else
     double u_in = cell[i].InternalEnergy, rho_in = cell[i].Density * All.cf_a3inv, mu = 1, ne = 1, nHI = 0, nHII = 0;
     (void) ThermalProperties(u_in, rho_in, i, &mu, &ne, &nHI, &nHII, pp, cell);
-    const double x_Hp = nHII, x_H0 = nHI;
+    x_Hp = nHII; x_H0 = nHI;
 #endif
-    const double tgas_13k = Tgas * (1.0 / 1.3e4), tgas_13k2 = tgas_13k * tgas_13k;
-    st->x_Hminus = 4.e-10 * Tgas * x_elec * x_H0 / ((1. + x_Hp * 300. + x_elec * 1000. * tgas_13k2 / (1. + tgas_13k2) + 4.e-17) * (1. + Tgas * (1.0 / 3.e4)));
-    const double phi_hm = DMIN(Tgas * (1.0 / 5040.), 2.), sqrt_phi_hm = sqrt(phi_hm);
-    st->hminus_ff_poly = 0.6 - 2.5 * sqrt_phi_hm + 2.5 * phi_hm + 2.7 * phi_hm * sqrt_phi_hm;
-#else
-    st->hminus_prefac = 1.1e-25 * sqrt((zmetals + 1.e-5) * rho_cgs) * pow(Tgas, 7.7);
 #endif
+    rt_ir_gas_cell_state_init_vals(Zfac, zmetals, x_elec, Tgas_pred, cell[i].Density, k_mol_scale, x_H0, x_Hp, st);
 }
 
 static KOKKOS_INLINE_FUNCTION

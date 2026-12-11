@@ -867,6 +867,11 @@ static bool grad_dev_pool_acquire(int n_act, bool in_place, size_t d_accums_est,
     const size_t total_need  = need_passer + need_in + need_out + need_cg + need_act;
     if(total_need > GIZMO_GRAD_DEV_POOL_MAX_BYTES) { return false; }
 
+    /* Hold the lease BEFORE computing grow_delta and querying gizmo_device_has_room()
+     * so memory pressure trimming cannot evict our own retained pool mid-preflight. */
+    g_grad_dev_pool.in_use++;
+    lease.held = true;
+
     size_t grow_delta = 0;
     if(need_passer > g_grad_dev_pool.cap_passer) { grow_delta += need_passer; }
     if(need_in     > g_grad_dev_pool.cap_in)     { grow_delta += need_in; }
@@ -877,6 +882,8 @@ static bool grad_dev_pool_acquire(int n_act, bool in_place, size_t d_accums_est,
     if(need_act    > g_grad_dev_pool.cap_act)    { grow_delta += need_act; }
 
     if(!gizmo_device_has_room(grow_delta + d_accums_est, 0.55)) {
+        g_grad_dev_pool.in_use--;
+        lease.held = false;
         return false;
     }
 
@@ -903,11 +910,11 @@ static bool grad_dev_pool_acquire(int n_act, bool in_place, size_t d_accums_est,
 #endif
     || !ensure_buf((void **)&g_grad_dev_pool.d_act,    &g_grad_dev_pool.cap_act,    need_act,    "grad_dev_act")) {
         grad_dev_pool_free_all_locked();
+        g_grad_dev_pool.in_use--;
+        lease.held = false;
         return false;
     }
 
-    g_grad_dev_pool.in_use++;
-    lease.held = true;
     return true;
 }
 
@@ -2185,24 +2192,13 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                         d_out[aa].Radiation_Temperature = Trad;
                         fdust_vs_solar = rt_ir_fdust_vs_solar_pure(T_dust_em);
                         struct rt_ir_gas_cell_state st;
-                        st.Zfac = Zfac;
-                        st.zmetals = in.zmetals;
-                        st.x_elec = in.x_elec;
-                        st.f_neutral_approx = DMAX(0., 1. - in.x_elec);
-                        st.Tgas = 1. + in.Tgas_pred;
-                        st.sqrt_Tgas = sqrt(st.Tgas);
-                        st.rho_cgs = rho_i * All.cf_a3inv * UNIT_DENSITY_IN_CGS;
-                        st.k_electron_T_denom = 1. + 2.7e11 * st.rho_cgs / (st.Tgas * st.Tgas);
-                        st.k_mol_scale = in.k_mol_scale;
 #ifdef COOLING
-                        const double x_Hp = in.ir_x_Hp, x_H0 = in.ir_x_H0;
-                        const double tgas_13k = st.Tgas * (1.0 / 1.3e4), tgas_13k2 = tgas_13k * tgas_13k;
-                        st.x_Hminus = 4.e-10 * st.Tgas * st.x_elec * x_H0 / ((1. + x_Hp * 300. + st.x_elec * 1000. * tgas_13k2 / (1. + tgas_13k2) + 4.e-17) * (1. + st.Tgas * (1.0 / 3.e4)));
-                        const double phi_hm = DMIN(st.Tgas * (1.0 / 5040.), 2.), sqrt_phi_hm = sqrt(phi_hm);
-                        st.hminus_ff_poly = 0.6 - 2.5 * sqrt_phi_hm + 2.5 * phi_hm + 2.7 * phi_hm * sqrt_phi_hm;
+                        const double x_H0 = in.ir_x_H0, x_Hp = in.ir_x_Hp;
 #else
-                        st.hminus_prefac = 1.1e-25 * sqrt((st.zmetals + 1.e-5) * st.rho_cgs) * pow(st.Tgas, 7.7);
+                        const double x_H0 = 0.0, x_Hp = 0.0;
 #endif
+                        rt_ir_gas_cell_state_init_vals(Zfac, in.zmetals, in.x_elec, in.Tgas_pred,
+                                                       rho_i, in.k_mol_scale, x_H0, x_Hp, &st);
                         struct rt_ir_trad_gas_cache tc;
                         tc.Trad_eval = -1.0;
                         tc.have_k_electron = 0;
@@ -2351,6 +2347,15 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
     /* Finalize any omitted Mass<=0 active gas cells on host (usually 0 cells). */
     for(size_t z = 0; z < zero_mass_gas.size(); z++) {
         const int i = zero_mass_gas[z];
+#ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
+        P[i].GradRho = CellP[i].Gradients.Density;
+#endif
+#if defined(TURB_DRIVING) || defined(OUTPUT_VORTICITY)
+        CellP[i].Vorticity = CellP[i].Gradients.Velocity.curl();
+#endif
+#if (SINGLE_STAR_SINK_FORMATION & 4)
+        CellP[i].Density_Relative_Maximum_in_Kernel = zero_mass_passer[z].Maxima.Density;
+#endif
         calculate_and_assign_conduction_and_viscosity_coefficients(i, P, CellP);
 #ifdef TURB_DIFFUSION
         calculate_and_assign_turbulent_diffusion_coefficients(i, P, CellP);

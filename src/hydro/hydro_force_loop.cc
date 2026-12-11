@@ -629,10 +629,19 @@ static bool hfinal_dev_pool_acquire(int n_act, bool in_place, size_t d_accums_es
     const size_t need_out = (size_t)n_act * sizeof(HydroFinalOut);
     if(need_in + need_out > GIZMO_HFINAL_DEV_POOL_MAX_BYTES) { return false; }
 
+    /* Hold the lease BEFORE computing grow_delta and querying gizmo_device_has_room()
+     * so memory pressure trimming cannot evict our own retained pool mid-preflight. */
+    g_hfinal_dev_pool.in_use++;
+    lease.held = true;
+
     size_t grow_delta = 0;
     if(need_in  > g_hfinal_dev_pool.cap_in)  { grow_delta += need_in; }
     if(need_out > g_hfinal_dev_pool.cap_out) { grow_delta += need_out; }
-    if(!gizmo_device_has_room(grow_delta + d_accums_est, 0.55)) { return false; }
+    if(!gizmo_device_has_room(grow_delta + d_accums_est, 0.55)) {
+        g_hfinal_dev_pool.in_use--;
+        lease.held = false;
+        return false;
+    }
 
     auto ensure_buf = [&](void **ptr, size_t *cap, size_t need, const char *tag) -> bool {
         if(need == 0 || (*ptr != nullptr && *cap >= need)) { return true; }
@@ -652,10 +661,10 @@ static bool hfinal_dev_pool_acquire(int n_act, bool in_place, size_t d_accums_es
     if(!ensure_buf((void **)&g_hfinal_dev_pool.d_in,  &g_hfinal_dev_pool.cap_in,  need_in,  "hfinal_dev_in")
     || !ensure_buf((void **)&g_hfinal_dev_pool.d_out, &g_hfinal_dev_pool.cap_out, need_out, "hfinal_dev_out")) {
         hfinal_dev_pool_free_all_locked();
+        g_hfinal_dev_pool.in_use--;
+        lease.held = false;
         return false;
     }
-    g_hfinal_dev_pool.in_use++;
-    lease.held = true;
     return true;
 }
 
@@ -1003,24 +1012,13 @@ void HydroForceSpec::apply_active_writeback_device(const neighbor_loop_args& arg
                             if(Trad <= T_min)      { Trad = T_min; }
                             const double fdust = rt_ir_fdust_vs_solar_pure(T_dust_em);
                             struct rt_ir_gas_cell_state st;
-                            st.Zfac = in.Zfac;
-                            st.zmetals = in.zmetals;
-                            st.x_elec = in.x_elec;
-                            st.f_neutral_approx = DMAX(0., 1. - in.x_elec);
-                            st.Tgas = 1. + in.Tgas_pred;
-                            st.sqrt_Tgas = sqrt(st.Tgas);
-                            st.rho_cgs = rho_i * All.cf_a3inv * UNIT_DENSITY_IN_CGS;
-                            st.k_electron_T_denom = 1. + 2.7e11 * st.rho_cgs / (st.Tgas * st.Tgas);
-                            st.k_mol_scale = in.k_mol_scale;
 #ifdef COOLING
-                            const double x_Hp = in.ir_x_Hp, x_H0 = in.ir_x_H0;
-                            const double tgas_13k = st.Tgas * (1.0 / 1.3e4), tgas_13k2 = tgas_13k * tgas_13k;
-                            st.x_Hminus = 4.e-10 * st.Tgas * st.x_elec * x_H0 / ((1. + x_Hp * 300. + st.x_elec * 1000. * tgas_13k2 / (1. + tgas_13k2) + 4.e-17) * (1. + st.Tgas * (1.0 / 3.e4)));
-                            const double phi_hm = DMIN(st.Tgas * (1.0 / 5040.), 2.), sqrt_phi_hm = sqrt(phi_hm);
-                            st.hminus_ff_poly = 0.6 - 2.5 * sqrt_phi_hm + 2.5 * phi_hm + 2.7 * phi_hm * sqrt_phi_hm;
+                            const double x_H0 = in.ir_x_H0, x_Hp = in.ir_x_Hp;
 #else
-                            st.hminus_prefac = 1.1e-25 * sqrt((st.zmetals + 1.e-5) * st.rho_cgs) * pow(st.Tgas, 7.7);
+                            const double x_H0 = 0.0, x_Hp = 0.0;
 #endif
+                            rt_ir_gas_cell_state_init_vals(in.Zfac, in.zmetals, in.x_elec, in.Tgas_pred,
+                                                           rho_i, in.k_mol_scale, x_H0, x_Hp, &st);
                             struct rt_ir_trad_gas_cache tc;
                             tc.Trad_eval = -1.0;
                             tc.have_k_electron = 0;

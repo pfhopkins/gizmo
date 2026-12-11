@@ -2353,10 +2353,12 @@ int hydro_substep_dev_cache_pack_ghosts_device(const int *d_slots, char *d_buf, 
         hydro_substep_dev_cache_note_stream_fenced();
         gizmo_request_controlled_stop(90009001, "hydro_substep_dev_cache_pack_ghosts_device: device pack or fence failed",
                                       __FILE__, __LINE__, __FUNCTION__);
-        return 1;
+        return -1;
     }
     hydro_substep_dev_cache_note_stream_fenced();
-    (void)transport_substep_kick_hbm_check_warn_fenced();
+    if(transport_substep_kick_hbm_check_warn_fenced() != 0) {
+        return -1;
+    }
     return 1;
 #else
     (void)d_slots; (void)d_buf; (void)n; (void)rb;

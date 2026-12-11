@@ -3224,11 +3224,19 @@ int ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int ma
             use_dev_recv = false;
         }
 
+        bool dev_pack_failed = false;
         if(use_dev_send) {
             /* Device pack runs on the default stream right after the previous GPU kick and fences
              * ONCE so both d_send_buf is ready for GPU-aware MPI_Isend AND any prior async
-             * unpack_device reading d_recv_buf has completed before MPI_Irecv posts below. */
-            if(!rec->pack_device(g_stride_plan.d_send_flat[c_idx], g_stride_plan.d_send_buf, tot_send, rb)) {
+             * unpack_device reading d_recv_buf has completed before MPI_Irecv posts below.
+             * Return convention: 1 = packed in d_send_buf, 0 = decline (use host pack),
+             * <0 = device pack/warn failure (controlled stop already requested; send zeroed
+             * host placeholders to drain the P2P exchange without deadlock). */
+            const int pack_rc = rec->pack_device(g_stride_plan.d_send_flat[c_idx], g_stride_plan.d_send_buf, tot_send, rb);
+            if(pack_rc < 0) {
+                use_dev_send = false;
+                dev_pack_failed = true;
+            } else if(pack_rc == 0) {
                 use_dev_send = false;
             }
         }
@@ -3250,7 +3258,9 @@ int ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int ma
         }
         /* 2. Host-pack fallback if !use_dev_send, then post all sends (d_send_buf or host sbuf) */
         if(tot_send > 0) {
-            if(!use_dev_send) {
+            if(dev_pack_failed) {
+                memset(sbuf, 0, (size_t)tot_send * rb);
+            } else if(!use_dev_send) {
                 if(rec->prepare_host_pack) {rec->prepare_host_pack();}
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, tot_send))
@@ -3269,13 +3279,19 @@ int ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int ma
         }
         /* 3. Complete pure P2P exchange and device-direct or host unpack */
         if(n_req > 0) {MPI_Waitall(n_req, reqs, MPI_STATUSES_IGNORE);}
+        if(dev_pack_failed) {
+            return 1;
+        }
         if(use_dev_recv) {
             if(rec->unpack_device(g_stride_plan.d_recv_flat[c_idx], g_stride_plan.d_recv_buf,
                                   tot_recv, rb, rflat, c_idx)) {
                 return 1;
             }
-            /* Device unpack declined after MPI_Waitall landed into d_recv_buf: stage D2H to host rbuf. */
-            gizmo_gpu_copy_to_host(rbuf, g_stride_plan.d_recv_buf, (size_t)tot_recv * rb);
+            /* Device unpack declined after MPI_Waitall landed into d_recv_buf: stage D2H to host rbuf
+             * through the non-throwing recovery helper so a device error never escapes the exchange. */
+            if(!gizmo_gpu_copy_from_device_staged(rbuf, g_stride_plan.d_recv_buf, (size_t)tot_recv * rb)) {
+                return 1;
+            }
         }
         if(rec->unpack_batch && rec->unpack_batch(rflat, rbuf, tot_recv, rb)) {
             return 1;
