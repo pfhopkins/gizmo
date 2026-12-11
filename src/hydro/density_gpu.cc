@@ -456,7 +456,7 @@ static void hydro_substep_first_geom_release(bool keep_row_wakeup = false, bool 
 
 static constexpr size_t GIZMO_SUBSTEP_PINNED_RETAIN_CAP_BYTES = 128ULL * 1024ULL * 1024ULL;
 static constexpr size_t GIZMO_SUBSTEP_HOST_RETAIN_CAP_BYTES   = 256ULL * 1024ULL * 1024ULL;
-static constexpr size_t GIZMO_SUBSTEP_DEV_POOL_CAP_BYTES      = 640ULL * 1024ULL * 1024ULL;
+static constexpr size_t GIZMO_SUBSTEP_DEV_POOL_CAP_BYTES      = 1024ULL * 1024ULL * 1024ULL;
 
 static void hydro_substep_host_buffers_free(void)
 {
@@ -1003,21 +1003,18 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
     /* Stage 2 (rank-local, amortized O(n_gas_slots) gate): Compact HBM cell snapshot + pinned sparse-delta
      * staging + pinned output buffer. The initial pack only touches gas + ghosts (N_gas + num_ghosts),
      * not dark matter or stars, so gate against n_gas_slots instead of total NumPart-sized n_slots. */
-    /* Gate full-slot dense compact allocation/packing on distinct later-row coverage (>= 25%
-     * of gas+ghost slots) as well as cumulative multi-round work, so sparse steps with many
-     * sub-steps never trigger fresh O(N_gas) allocation or dense packing (they still use the
-     * O(n_touched) sparse compact path whenever the retained pool is already present). */
+    /* Gate full-slot dense compact allocation/packing on cumulative multi-round later work
+     * (total_later_rows >= 0.5 * span, with n_rows_later >= 2048 so tiny-N steps never touch
+     * device pools): a 30-substep step with 5-20% active gas cells does 1.5-6x N_gas row
+     * evaluations and amortizes the one-time O(N_gas) dense pack many times over. */
     const int n_gas_slots_raw = N_gas + ((num_ghosts > 0) ? num_ghosts : 0);
     const int n_gas_slots = (n_gas_slots_raw > 0 && n_gas_slots_raw < n_slots) ? n_gas_slots_raw : n_slots;
     const bool cells_pool_ready = (g_substep_dev_cells != nullptr && g_substep_dev_cells_cap >= n_slots);
-    /* Gate fresh O(n_slots) HBM allocation on the actual allocation span n_slots (4*n_rows >= n_slots
-     * and >= 2048 active rows, never truncating small counts to 0); once the pool is already resident
-     * at >= n_slots, dense packing touches only gas+ghost slots (n_gas_slots). */
+    /* Gate fresh O(n_slots) HBM allocation on the actual allocation span n_slots; once the pool
+     * is already resident at >= n_slots, dense packing touches only gas+ghost slots (n_gas_slots). */
     const bool later_amortizes_alloc = (n_slots > 0 && n_rows_later >= 2048
-                                        && (long long)n_rows_later * 4LL >= (long long)n_slots
                                         && total_later_rows * 2LL >= (long long)n_slots);
     const bool later_amortizes_pack  = (n_slots > 0 && n_rows_later >= 2048
-                                        && (long long)n_rows_later * 4LL >= (long long)n_gas_slots
                                         && total_later_rows * 2LL >= (long long)n_gas_slots);
     const bool want_later_compact = cells_pool_ready ? later_amortizes_pack : later_amortizes_alloc;
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
@@ -1026,14 +1023,15 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
      * sparse steps only enter first-compact when both compact and geometry pools are
      * already retained (zero fresh O(n_slots) HBM allocation) and never fall through to
      * an O(N_gas) full pack. When want_later_compact is true, later sub-steps already
-     * amortize dense packing so sub-step 0 packs once up front and enables HBM kicks. */
+     * amortize dense packing so sub-step 0 packs both compact + geom once up front and
+     * enables HBM kicks. */
     const bool geom_pool_ready = (g_substep_dev_geom_cells != nullptr && g_substep_dev_geom_cap >= n_slots);
     const bool pool_ready_for_first = (cells_pool_ready && geom_pool_ready);
     const bool first_amortizes_alloc = (n_slots > 0 && n_rows_all >= 2048
                                         && (long long)n_rows_all * 4LL >= (long long)n_slots);
     const bool first_amortizes_pack  = (n_slots > 0 && n_rows_all >= 2048
                                         && (long long)n_rows_all * 4LL >= (long long)n_gas_slots);
-    const bool can_alloc_geom = geom_pool_ready || first_amortizes_alloc;
+    const bool can_alloc_geom = geom_pool_ready || first_amortizes_alloc || want_later_compact;
     const bool first_amortizes_dense = pool_ready_for_first ? first_amortizes_pack : first_amortizes_alloc;
     const bool first_is_sparse = (!want_later_compact && !first_amortizes_dense);
     const int first_sparse_only = first_is_sparse ? 1 : 0;
@@ -1075,7 +1073,15 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
     if(!reuse_cells) {
         const int padded = (n_slots <= INT_MAX - (n_slots >> 4) - 256) ? (n_slots + (n_slots >> 4) + 256) : n_slots;
         const size_t padded_b = (size_t)padded * sizeof(struct transport_substep_cell_compact);
-        if(padded_b <= GIZMO_SUBSTEP_DEV_POOL_CAP_BYTES
+#ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
+        const size_t geom_reserve_b =
+            (g_substep_dev_geom_cells != nullptr && g_substep_dev_geom_cap >= n_slots)
+                ? ((size_t)g_substep_dev_geom_cap * sizeof(struct transport_substep_cell_geom))
+                : (want_first_compact ? ((size_t)n_slots * sizeof(struct transport_substep_cell_geom)) : 0);
+#else
+        const size_t geom_reserve_b = 0;
+#endif
+        if(padded_b + geom_reserve_b <= GIZMO_SUBSTEP_DEV_POOL_CAP_BYTES
            && gizmo_device_has_room(padded_b + dyn_bytes + out_bytes, 0.5)) {
             cells_alloc_cap = padded;
         }
