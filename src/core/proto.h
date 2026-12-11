@@ -779,6 +779,9 @@ void hydro_substep_host_cache_release(void);
 void hydro_substep_dev_pool_trim(void);
 extern "C" int hydro_substep_dev_pool_trim_if_idle(void);
 extern "C" int nlr_mode_a_hbm_mirror_trim_if_idle(void);
+extern "C" int transport_substep_kick_pool_trim_if_idle(void);
+extern "C" int transport_substep_geom_pool_trim_if_idle(void);
+void transport_substep_geom_pool_release_all(void);
 /* SSOT CPU-OpenMP vs GPU-compact-HBM active-set cutoff for transport subcycling. */
 static inline int hydro_substep_use_host_omp(int n_rows, int64_t n_pairs)
 {
@@ -1082,6 +1085,7 @@ struct ghost_compact_record {
     int (*unpack_batch)(const int *slots, const char *buf, int n, size_t rb); /* optional batch unpack; returns 1 if handled directly */
 };
 int ghost_refresh_values_compact(const struct ghost_compact_record *rec);
+int ghost_refresh_values_compact_restore(const struct ghost_compact_record *rec);
 typedef int (*ghost_slot_predicate_fn)(int slot, const void *ctx);
 /* Filtered compact refresh: exchanges only slots where pred(slot, ctx) != 0.
    Caller MUST guarantee pred evaluates identically on sender's home slot and

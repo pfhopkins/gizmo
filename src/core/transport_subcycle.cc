@@ -89,6 +89,196 @@ static struct {
     long long identity_epoch, eligibility_epoch;
 } g_kept_topology = {0, 0, 0, 0, 0, 0};
 
+static int g_substep_ghosts_compact_only = 0;
+
+#if defined(TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM) && \
+    !defined(TRANSPORT_SUBCYCLE_COOLING) && \
+    !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && \
+    !defined(GENERAL_RELATIVITY) && \
+    !defined(HYDRO_MESHLESS_FINITE_VOLUME) && \
+    !defined(HYDRO_SPH) && \
+    !defined(EOS_ANEOS) && \
+    !defined(EOS_TILLOTSON) && \
+    !defined(EOS_HELMHOLTZ) && \
+    !defined(MHD_MODIFIED_GRADIENT) && \
+    !defined(MHD_NON_IDEAL) && \
+    !defined(KERNEL_CRK_FACES) && \
+    !defined(COSMIC_RAY_FLUID) && \
+    !defined(CBE_INTEGRATOR_RADIATION) && \
+    !defined(SHEARING_BOX) && \
+    !defined(TURB_DIFF_DYNAMIC)
+#define TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE 1
+
+/* Two-tier compact ghost restore for transport_subcycle_reuse_kept_topology():
+ * Tier 1 (~320 B/ghost vs ~3,008 B/ghost full P+CellP) refreshes every field read by
+ * topology pruning, pack_substep_cell_full/geom, and compact HBM substep kernels,
+ * always carrying real P.{Type,Mass,TimeBin} even for non-gas slots so Tier 2's
+ * sender/receiver filter matches identically.
+ * Tier 2 (filtered strictly to inactive gas ghosts, skipped altogether on all-active
+ * steps) supplies the remaining hydro/MHD/EOS/gradient fields read by eval_wakeup_row
+ * under HYDRO_PAIR_SUBSTEP_WAKEUP_ONLY. Any fallback to non-compact evaluation calls
+ * transport_substep_ensure_full_ghosts_if_needed() to refresh full ghosts first. */
+template <typename Visit>
+static inline void transport_restore_tier1_p_fields(struct particle_data &p, Visit &&visit)
+{
+    visit(p.Type);
+    visit(p.Mass);
+    visit(p.TimeBin);
+    visit(p.Pos);
+    visit(p.KernelRadius);
+    visit(p.dt_step);
+#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
+    visit(p.TimestepDilationFactor);
+#endif
+#ifdef SINK_WIND_SPAWN
+    visit(p.ID);
+#endif
+#ifdef HYDRO_MULTIFLUID
+    visit(p.FluidType);
+#endif
+}
+
+template <typename Visit>
+static inline void transport_restore_tier1_cell_fields(struct gas_cell_data &c, Visit &&visit)
+{
+    visit(c.Density);
+    visit(c.VelPred);
+    visit(c.NV_T);
+    visit(c.ConditionNumber);
+#ifdef MHD_CONSTRAINED_GRADIENT
+    visit(c.FlagForConstrainedGradients);
+#endif
+#ifdef GALSF_SUBGRID_WINDS
+    visit(c.DelayTime);
+#endif
+    visit(c.Rad_E_gamma_Pred);
+    visit(c.Rad_Flux_Pred);
+    visit(c.Rad_Kappa);
+#ifdef RT_FLUXLIMITER
+    visit(c.Rad_Flux_Limiter);
+#endif
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+    visit(c.ET);
+#endif
+#ifdef RT_INFRARED
+    visit(c.Radiation_Temperature);
+#endif
+}
+
+static size_t transport_restore_tier1_p_bytes(void)
+{
+    static struct particle_data probe_p;
+    size_t b = 0;
+    transport_restore_tier1_p_fields(probe_p, [&](auto &f) { b += sizeof(f); });
+    return b;
+}
+
+static size_t transport_restore_tier1_cell_bytes(void)
+{
+    static struct gas_cell_data probe_c;
+    size_t b = 0;
+    transport_restore_tier1_cell_fields(probe_c, [&](auto &f) { b += sizeof(f); });
+    return b;
+}
+
+static size_t transport_restore_tier1_bytes(void)
+{
+    return transport_restore_tier1_p_bytes() + transport_restore_tier1_cell_bytes();
+}
+
+static void transport_restore_tier1_pack(int index, char *dst)
+{
+    transport_restore_tier1_p_fields(P[index], [&](auto &f) { memcpy(dst, &f, sizeof(f)); dst += sizeof(f); });
+    if(P[index].Type != 0 || index >= N_gas) {
+        memset(dst, 0, transport_restore_tier1_cell_bytes());
+        return;
+    }
+    transport_restore_tier1_cell_fields(CellP[index], [&](auto &f) { memcpy(dst, &f, sizeof(f)); dst += sizeof(f); });
+}
+
+static void transport_restore_tier1_unpack(int index, const char *src)
+{
+    transport_restore_tier1_p_fields(P[index], [&](auto &f) { memcpy(&f, src, sizeof(f)); src += sizeof(f); });
+    P[index].Ti_current = All.Ti_Current;
+    if(P[index].Type != 0) {return;}
+    transport_restore_tier1_cell_fields(CellP[index], [&](auto &f) { memcpy(&f, src, sizeof(f)); src += sizeof(f); });
+}
+
+template <typename Visit>
+static inline void transport_restore_tier2_fields(struct particle_data &p, struct gas_cell_data &c, Visit &&visit)
+{
+    visit(p.NumNgb);
+    visit(c.Mass);
+    visit(c.Pressure);
+    visit(c.InternalEnergyPred);
+    visit(c.MaxSignalVel);
+    visit(c.FaceClosureError);
+    visit(c.Temperature);
+    visit(c.Gamma);
+    visit(c.MeanMolecularWeight);
+#ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
+    visit(c.u_anchor);
+#endif
+#ifdef EOS_GENERAL
+    visit(c.SoundSpeed);
+#endif
+#ifdef COOL_MOLECFRAC_NONEQM
+    visit(c.MolecularMassFraction);
+    visit(c.Ne);
+#endif
+    visit(c.Gradients.Density);
+    visit(c.Gradients.Pressure);
+    visit(c.Gradients.Velocity);
+#ifdef DOGRAD_SOUNDSPEED
+    visit(c.Gradients.SoundSpeed);
+#endif
+#ifdef DOGRAD_INTERNAL_ENERGY
+    visit(c.Gradients.InternalEnergy);
+#endif
+#ifdef MAGNETIC
+    visit(c.BPred);
+    visit(c.Gradients.B);
+#ifdef DIVBCLEANING_DEDNER
+    visit(c.PhiPred);
+    visit(c.Gradients.Phi);
+#endif
+#endif
+}
+
+static size_t transport_restore_tier2_bytes(void)
+{
+    static struct particle_data probe_p;
+    static struct gas_cell_data probe_c;
+    size_t b = 0;
+    transport_restore_tier2_fields(probe_p, probe_c, [&](auto &f) { b += sizeof(f); });
+    return b;
+}
+
+static void transport_restore_tier2_pack(int index, char *dst)
+{
+    if(P[index].Type != 0 || index >= N_gas) {
+        memset(dst, 0, transport_restore_tier2_bytes());
+        return;
+    }
+    transport_restore_tier2_fields(P[index], CellP[index], [&](auto &f) { memcpy(dst, &f, sizeof(f)); dst += sizeof(f); });
+}
+
+static void transport_restore_tier2_unpack(int index, const char *src)
+{
+    if(P[index].Type != 0) {return;}
+    transport_restore_tier2_fields(P[index], CellP[index], [&](auto &f) { memcpy(&f, src, sizeof(f)); src += sizeof(f); });
+}
+
+static int transport_restore_inactive_filter(int slot, const void *vctx)
+{
+    (void)vctx;
+    if(slot < 0 || slot >= NumPart || P[slot].Type != 0) {return 0;}
+    const int tb = P[slot].TimeBin;
+    if(tb < 0 || tb >= TIMEBINS) {return 0;}
+    return !TimeBinActive[tb] ? 1 : 0;
+}
+#endif /* TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE */
+
 int transport_subcycle_keep_wanted(void)
 {
 #if defined(BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE) || (defined(PARTICLE_EXCISION) && defined(GENERAL_RELATIVITY))
@@ -190,13 +380,42 @@ static int transport_subcycle_reuse_kept_topology(void)
     int restored = 0;
     if(ok && g_kept_topology.parked) {restored = ghost_pool_restore(); ok = restored;}
     const int local_elig_changed = (eligibility != g_kept_topology.eligibility_epoch || local_pruned) ? 1 : 0;
+#ifdef TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE
+    const int local_has_inactive = (gizmo_sym_num_active < g_kept_topology.num_gas_local) ? 1 : 0;
+    int flags_in[3] = {ok ? 0 : 1, local_elig_changed, local_has_inactive};
+    int flags_out[3] = {0, 0, 0};
+    MPI_Allreduce(flags_in, flags_out, 3, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    int all_ok = (flags_out[0] == 0);
+    const int any_elig_changed = flags_out[1];
+    const int any_has_inactive = flags_out[2];
+    if(all_ok && g_kept_topology.parked) {
+        static struct ghost_compact_record restore_t1 = {
+            transport_restore_tier1_bytes(), transport_restore_tier1_pack, transport_restore_tier1_unpack, NULL
+        };
+        if(ghost_refresh_values_compact_restore(&restore_t1) != GHOST_REFRESH_OK) {
+            all_ok = 0;
+        } else {
+            if(any_has_inactive) {
+                static struct ghost_compact_record restore_t2 = {
+                    transport_restore_tier2_bytes(), transport_restore_tier2_pack, transport_restore_tier2_unpack, NULL
+                };
+                if(ghost_refresh_values_compact_filtered(&restore_t2, transport_restore_inactive_filter, NULL) != GHOST_REFRESH_OK) {
+                    all_ok = 0;
+                }
+            }
+            if(all_ok) {g_substep_ghosts_compact_only = 1;}
+        }
+    }
+#else
     int flags_in[2] = {ok ? 0 : 1, local_elig_changed};
     int flags_out[2] = {0, 0};
     MPI_Allreduce(flags_in, flags_out, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     int all_ok = (flags_out[0] == 0);
     const int any_elig_changed = flags_out[1];
     if(all_ok && g_kept_topology.parked && ghost_refresh_values() != GHOST_REFRESH_OK) {all_ok = 0;}   /* collective outcome */
+#endif
     if(!all_ok) {
+        g_substep_ghosts_compact_only = 0;
         if(restored) {ghost_exchange_cleanup();} else {ghost_pool_discard_parked();}
         gizmo_sym_neighbor_list_free();
         return 0;
@@ -271,6 +490,7 @@ static void transport_level_assign(void);   /* per-cell sub-step levels: below *
 void transport_subcycle_prepare_topology(void)
 {
     cpu_charge(CPU_MISC, measure_time());
+    g_substep_ghosts_compact_only = 0;
     if(!transport_subcycle_reuse_kept_topology())
     {
         const double gsl_safety = gizmo_ghost_safety_factor();
@@ -525,11 +745,40 @@ static void transport_gradient_ghost_unpack(int index, const char *src)
    kernel references these buffers when release() runs. */
 static double *g_substep_vsig = NULL;
 static struct transport_substep_pair_geom *g_substep_geom = NULL;
+static struct transport_substep_pair_geom *g_substep_geom_dev_pool = NULL;
+static int64_t g_substep_geom_dev_cap = 0;
+static int g_substep_geom_pool_acquiring = 0;
+static constexpr size_t GIZMO_SUBSTEP_GEOM_DEV_RETAIN_CAP_BYTES = 2048ULL * 1024ULL * 1024ULL;
 static int64_t g_substep_geom_pairs = 0;
 static int g_substep_geom_active = 0;
 static struct transport_grad_pair_weight *g_substep_grad_weights = NULL;
 static int64_t g_substep_grad_weight_pairs = 0;
 static int g_substep_run_on_host = 0;
+
+extern "C" int transport_substep_geom_pool_trim_if_idle(void)
+{
+    if(g_substep_geom_active || g_substep_geom_pool_acquiring) {return 0;}
+    if(!g_substep_geom_dev_pool) {return 0;}
+    gizmo_gpu_free_device_unfenced(g_substep_geom_dev_pool);
+    g_substep_geom_dev_pool = NULL;
+    g_substep_geom_dev_cap = 0;
+    return 1;
+}
+
+void transport_substep_geom_pool_release_all(void)
+{
+    if(g_substep_geom_dev_pool) {
+        gizmo_gpu_fence_device();
+        gizmo_gpu_free_device_unfenced(g_substep_geom_dev_pool);
+        g_substep_geom_dev_pool = NULL;
+        g_substep_geom_dev_cap = 0;
+    }
+    if(!g_substep_run_on_host) {
+        g_substep_geom = NULL;
+        g_substep_geom_active = 0;
+        g_substep_geom_pairs = 0;
+    }
+}
 
 static void transport_substep_cache_release(void)
 {
@@ -540,11 +789,17 @@ static void transport_substep_cache_release(void)
         if(g_substep_geom) {free(g_substep_geom); g_substep_geom = NULL;}
         if(g_substep_vsig) {free(g_substep_vsig); g_substep_vsig = NULL;}
     } else {
-        if(g_substep_grad_weights || g_substep_geom || g_substep_vsig) {
+        if(g_substep_grad_weights || (g_substep_geom_active && g_substep_geom) || g_substep_vsig) {
             gizmo_gpu_fence_device();
         }
         if(g_substep_grad_weights) {gizmo_gpu_free_device_unfenced(g_substep_grad_weights); g_substep_grad_weights = NULL;}
-        if(g_substep_geom) {gizmo_gpu_free_device_unfenced(g_substep_geom); g_substep_geom = NULL;}
+        g_substep_geom = NULL;
+        if(g_substep_geom_dev_pool &&
+           (size_t)g_substep_geom_dev_cap * sizeof(struct transport_substep_pair_geom) > GIZMO_SUBSTEP_GEOM_DEV_RETAIN_CAP_BYTES) {
+            gizmo_gpu_free_device_unfenced(g_substep_geom_dev_pool);
+            g_substep_geom_dev_pool = NULL;
+            g_substep_geom_dev_cap = 0;
+        }
         if(g_substep_vsig) {gizmo_gpu_free_device_unfenced(g_substep_vsig); g_substep_vsig = NULL;}
     }
     g_substep_grad_weight_pairs = 0;
@@ -633,6 +888,11 @@ static void transport_substep_cache_acquire(void)
     if(All.Transport_Subcycle_N > 1) {
 #ifdef HYDRO_PAIR_SUBSTEP_CACHED_GEOM
     {
+        struct GeomAcqGuard {
+            int &flag;
+            explicit GeomAcqGuard(int &f) : flag(f) { flag = 1; }
+            ~GeomAcqGuard() { flag = 0; }
+        } geom_acq_guard(g_substep_geom_pool_acquiring);
         const size_t max_pairs_geom = max_sz / sizeof(struct transport_substep_pair_geom);
         int overflow = (staging_overflow || n_pairs_later < 0 || (size_t)n_pairs_later > max_pairs_geom) ? 1 : 0;
         const size_t nbytes = overflow ? 0 : ((size_t)n_pairs_later * sizeof(struct transport_substep_pair_geom));
@@ -645,10 +905,26 @@ static void transport_substep_cache_acquire(void)
             } else if(g_substep_run_on_host) {
                 g_substep_geom = (struct transport_substep_pair_geom *) malloc(nbytes);
                 got = (g_substep_geom != NULL) ? 1 : 0;
-            } else if(gizmo_device_has_room(nbytes + substep_staging, 0.5)) {
-                g_substep_geom = (struct transport_substep_pair_geom *)
-                    gizmo_gpu_alloc_device(nbytes, "transport_substep_geom");
-                got = (g_substep_geom != NULL) ? 1 : 0;
+            } else if(g_substep_geom_dev_pool && g_substep_geom_dev_cap >= n_pairs_later) {
+                if(gizmo_device_has_room(substep_staging, 0.5)) {
+                    g_substep_geom = g_substep_geom_dev_pool;
+                    got = 1;
+                }
+            } else {
+                if(g_substep_geom_dev_pool) {
+                    gizmo_gpu_free_device_unfenced(g_substep_geom_dev_pool);
+                    g_substep_geom_dev_pool = NULL;
+                    g_substep_geom_dev_cap = 0;
+                }
+                if(gizmo_device_has_room(nbytes + substep_staging, 0.5)) {
+                    g_substep_geom_dev_pool = (struct transport_substep_pair_geom *)
+                        gizmo_gpu_alloc_device(nbytes, "transport_substep_geom");
+                    if(g_substep_geom_dev_pool) {
+                        g_substep_geom_dev_cap = n_pairs_later;
+                        g_substep_geom = g_substep_geom_dev_pool;
+                        got = 1;
+                    }
+                }
             }
         }
         int all_got = 0;
@@ -658,10 +934,15 @@ static void transport_substep_cache_acquire(void)
             g_substep_geom_active = 1;
             prior_cache_bytes = g_substep_run_on_host ? 0 : nbytes;
         } else {
-            if(g_substep_geom) {
-                if(g_substep_run_on_host) {free(g_substep_geom);}
-                else                      {gizmo_gpu_free_device(g_substep_geom);}
+            if(g_substep_run_on_host) {
+                if(g_substep_geom) {free(g_substep_geom); g_substep_geom = NULL;}
+            } else {
                 g_substep_geom = NULL;
+                if(g_substep_geom_dev_pool) {
+                    gizmo_gpu_free_device_unfenced(g_substep_geom_dev_pool);
+                    g_substep_geom_dev_pool = NULL;
+                    g_substep_geom_dev_cap = 0;
+                }
             }
             static int geom_reported = 0;
             if(!geom_reported && !got) {
@@ -740,6 +1021,7 @@ static void transport_substep_cache_acquire(void)
    order (the list is rebuilt from gizmo_sym_active_indices), so per-cell levels stay valid. */
 static void transport_substep_rebuild_topology(void)
 {
+    g_substep_ghosts_compact_only = 0;
     /* Flush any GPU-resident HBM kick state into P/CellP BEFORE re-importing ghosts,
      * and poll collectively so a flush failure stops cleanly before exporting partial state. */
     if(!transport_substep_kick_hbm_flush_and_release(P, CellP)) {g_transport_substep_flush_failed = 1;}
@@ -748,6 +1030,24 @@ static void transport_substep_rebuild_topology(void)
     gizmo_gradients_refresh_symlist(gsl_safety, gsl_safety, false, 0, NULL);
     transport_substep_cache_release();   /* the rebuilt list indexes different pairs */
     cpu_charge(CPU_TRANSPORT_TOPO, measure_time());   /* a rebuilt topology, not a refresh */
+}
+
+/* Collective safety net when transport_subcycle_reuse_kept_topology() used two-tier compact
+ * ghost restore: if any rank takes a non-compact path (host dispatch, geom fallback, or
+ * declined pack_first), refresh full ghost values before hydro_evaluate_gpu() executes.
+ * Returns 1 if a full topology rebuild was required (caller must drop cached/direct flags). */
+static int transport_substep_ensure_full_ghosts_if_needed(int need_full_local)
+{
+    if(NTask <= 1 || !g_substep_ghosts_compact_only) {return 0;}
+    int any_need = 0;
+    MPI_Allreduce(&need_full_local, &any_need, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if(!any_need) {return 0;}
+    g_substep_ghosts_compact_only = 0;
+    if(ghost_refresh_values() != GHOST_REFRESH_OK) {
+        transport_substep_rebuild_topology();
+        return 1;
+    }
+    return 0;
 }
 
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
@@ -1340,7 +1640,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     }
     cpu_charge(CPU_TRANSPORT_GHOST, measure_time());
 #endif
-    const int64_t csr_pairs_now = (n_rows_now == gizmo_sym_num_active)
+    int64_t csr_pairs_now = (n_rows_now == gizmo_sym_num_active)
         ? gizmo_sym_neighbor_list.total_pairs
         : gizmo_sym_neighbor_list.offsets[n_rows_now];
 #ifdef HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN
@@ -1377,6 +1677,18 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
             }
         }
         if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
+    }
+    if(transport_sub == 0 && g_substep_ghosts_compact_only) {
+        const int need_full_local = (g_substep_run_on_host
+                                     || (All.Transport_Subcycle_N > 1 && !g_substep_geom_active)
+                                     || (n_rows_now > 0 && !direct_substep_out)) ? 1 : 0;
+        if(transport_substep_ensure_full_ghosts_if_needed(need_full_local)) {
+            direct_substep_out = 0;
+            later_ok = 0;
+            csr_pairs_now = (n_rows_now == gizmo_sym_num_active)
+                ? gizmo_sym_neighbor_list.total_pairs
+                : gizmo_sym_neighbor_list.offsets[n_rows_now];
+        }
     }
     if(!g_transport_substep_flush_failed && !direct_substep_out) {
         transport_flux_initial_operations(n_rows_now);
@@ -1694,4 +2006,7 @@ void transport_subcycle_kick(int transport_sub)
 }
 
 
+#else
+extern "C" int transport_substep_geom_pool_trim_if_idle(void) {return 0;}
+void transport_substep_geom_pool_release_all(void) {}
 #endif // TRANSPORT_SUBCYCLE

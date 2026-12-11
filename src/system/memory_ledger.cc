@@ -149,6 +149,8 @@ int gizmo_device_has_room(size_t bytes, double fraction)
      * fall back due to idle pools. */
     int trimmed = hydro_substep_dev_pool_trim_if_idle();
     trimmed |= nlr_mode_a_hbm_mirror_trim_if_idle();
+    trimmed |= transport_substep_kick_pool_trim_if_idle();
+    trimmed |= transport_substep_geom_pool_trim_if_idle();
     if(trimmed) {
         free_bytes = 0; total_bytes = 0;
         if(!gizmo_gpu_device_memory(&free_bytes, &total_bytes)) {return 1;}
