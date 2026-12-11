@@ -2449,106 +2449,116 @@ static int ghost_refresh_values_with(const struct ghost_compact_record *rec,
     int fits_one_round = 0, has_data = 0;
     if(rc == GHOST_REFRESH_OK && rec != NULL) {
         if(pred != NULL) {
-            sub_send_count.assign((size_t)NTask, 0); sub_send_disp.assign((size_t)NTask, 0);
-            sub_recv_count.assign((size_t)NTask, 0); sub_recv_disp.assign((size_t)NTask, 0);
-            const long long filter_work = (long long)ghost_send_home_count + (long long)NumGhostParticles;
-            const int filter_work_i = (filter_work > (long long)INT_MAX) ? INT_MAX : (int)filter_work;
-            if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, filter_work_i)) {
-                int *sc_out = sub_send_count.data();
-                int *rc_out = sub_recv_count.data();
+            try {
+                sub_send_count.assign((size_t)NTask, 0); sub_send_disp.assign((size_t)NTask, 0);
+                sub_recv_count.assign((size_t)NTask, 0); sub_recv_disp.assign((size_t)NTask, 0);
+                const long long filter_work = (long long)ghost_send_home_count + (long long)NumGhostParticles;
+                const int filter_work_i = (filter_work > (long long)INT_MAX) ? INT_MAX : (int)filter_work;
+                if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, filter_work_i)) {
+                    int *sc_out = sub_send_count.data();
+                    int *rc_out = sub_recv_count.data();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 1)
 #endif
-                for(int t = 0; t < NTask; t++) {
-                    const int sc = ghost_wb_send_count[t], sd = ghost_wb_send_disp[t];
-                    int s_cnt = 0;
-                    for(int k = 0; k < sc; k++) {
-                        const int j = ghost_send_home_idx[sd + k];
-                        if(j >= 0 && pred(j, pred_ctx)) {s_cnt++;}
-                    }
-                    sc_out[t] = s_cnt;
-                    const int rc_t = ghost_wb_recv_count[t], rd = ghost_wb_recv_disp[t];
-                    int r_cnt = 0;
-                    for(int k = 0; k < rc_t; k++) {
-                        if(pred(NumPart_before_ghost + rd + k, pred_ctx)) {r_cnt++;}
-                    }
-                    rc_out[t] = r_cnt;
-                }
-                int send_sub_tot = 0, recv_sub_tot = 0;
-                for(int t = 0; t < NTask; t++) {
-                    sub_send_disp[(size_t)t] = send_sub_tot;
-                    send_sub_tot += sc_out[t];
-                    sub_recv_disp[(size_t)t] = recv_sub_tot;
-                    recv_sub_tot += rc_out[t];
-                }
-                sub_send_home_idx.resize((size_t)send_sub_tot);
-                sub_recv_target_slots.resize((size_t)recv_sub_tot);
-                int *s_idx_out = sub_send_home_idx.data();
-                int *r_slot_out = sub_recv_target_slots.data();
-                const int *sd_out = sub_send_disp.data();
-                const int *rd_out = sub_recv_disp.data();
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 1)
-#endif
-                for(int t = 0; t < NTask; t++) {
-                    if(sc_out[t] > 0) {
+                    for(int t = 0; t < NTask; t++) {
                         const int sc = ghost_wb_send_count[t], sd = ghost_wb_send_disp[t];
-                        int w = sd_out[t];
+                        int s_cnt = 0;
                         for(int k = 0; k < sc; k++) {
                             const int j = ghost_send_home_idx[sd + k];
-                            if(j >= 0 && pred(j, pred_ctx)) {s_idx_out[w++] = j;}
+                            if(j >= 0 && pred(j, pred_ctx)) {s_cnt++;}
+                        }
+                        sc_out[t] = s_cnt;
+                        const int rc_t = ghost_wb_recv_count[t], rd = ghost_wb_recv_disp[t];
+                        int r_cnt = 0;
+                        for(int k = 0; k < rc_t; k++) {
+                            if(pred(NumPart_before_ghost + rd + k, pred_ctx)) {r_cnt++;}
+                        }
+                        rc_out[t] = r_cnt;
+                    }
+                    int send_sub_tot = 0, recv_sub_tot = 0;
+                    for(int t = 0; t < NTask; t++) {
+                        sub_send_disp[(size_t)t] = send_sub_tot;
+                        send_sub_tot += sc_out[t];
+                        sub_recv_disp[(size_t)t] = recv_sub_tot;
+                        recv_sub_tot += rc_out[t];
+                    }
+                    sub_send_home_idx.resize((size_t)send_sub_tot);
+                    sub_recv_target_slots.resize((size_t)recv_sub_tot);
+                    int *s_idx_out = sub_send_home_idx.data();
+                    int *r_slot_out = sub_recv_target_slots.data();
+                    const int *sd_out = sub_send_disp.data();
+                    const int *rd_out = sub_recv_disp.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1)
+#endif
+                    for(int t = 0; t < NTask; t++) {
+                        if(sc_out[t] > 0) {
+                            const int sc = ghost_wb_send_count[t], sd = ghost_wb_send_disp[t];
+                            int w = sd_out[t];
+                            for(int k = 0; k < sc; k++) {
+                                const int j = ghost_send_home_idx[sd + k];
+                                if(j >= 0 && pred(j, pred_ctx)) {s_idx_out[w++] = j;}
+                            }
+                        }
+                        if(rc_out[t] > 0) {
+                            const int rc_t = ghost_wb_recv_count[t], rd = ghost_wb_recv_disp[t];
+                            int w = rd_out[t];
+                            for(int k = 0; k < rc_t; k++) {
+                                const int g_slot = NumPart_before_ghost + rd + k;
+                                if(pred(g_slot, pred_ctx)) {r_slot_out[w++] = g_slot;}
+                            }
                         }
                     }
-                    if(rc_out[t] > 0) {
+                    send_tot_eff = send_sub_tot;
+                    recv_tot_eff = recv_sub_tot;
+                } else {
+                    sub_send_home_idx.clear(); sub_recv_target_slots.clear();
+                    int send_sub_tot = 0, recv_sub_tot = 0;
+                    for(int t = 0; t < NTask; t++) {
+                        sub_send_disp[(size_t)t] = send_sub_tot;
+                        const int sc = ghost_wb_send_count[t], sd = ghost_wb_send_disp[t];
+                        for(int k = 0; k < sc; k++) {
+                            const int j = ghost_send_home_idx[sd + k];
+                            if(j >= 0 && pred(j, pred_ctx)) {sub_send_home_idx.push_back(j); sub_send_count[(size_t)t]++; send_sub_tot++;}
+                        }
+                        sub_recv_disp[(size_t)t] = recv_sub_tot;
                         const int rc_t = ghost_wb_recv_count[t], rd = ghost_wb_recv_disp[t];
-                        int w = rd_out[t];
                         for(int k = 0; k < rc_t; k++) {
                             const int g_slot = NumPart_before_ghost + rd + k;
-                            if(pred(g_slot, pred_ctx)) {r_slot_out[w++] = g_slot;}
+                            if(pred(g_slot, pred_ctx)) {sub_recv_target_slots.push_back(g_slot); sub_recv_count[(size_t)t]++; recv_sub_tot++;}
                         }
                     }
+                    send_tot_eff = send_sub_tot;
+                    recv_tot_eff = recv_sub_tot;
                 }
-                send_tot_eff = send_sub_tot;
-                recv_tot_eff = recv_sub_tot;
-            } else {
-                sub_send_home_idx.clear(); sub_recv_target_slots.clear();
-                int send_sub_tot = 0, recv_sub_tot = 0;
-                for(int t = 0; t < NTask; t++) {
-                    sub_send_disp[(size_t)t] = send_sub_tot;
-                    const int sc = ghost_wb_send_count[t], sd = ghost_wb_send_disp[t];
-                    for(int k = 0; k < sc; k++) {
-                        const int j = ghost_send_home_idx[sd + k];
-                        if(j >= 0 && pred(j, pred_ctx)) {sub_send_home_idx.push_back(j); sub_send_count[(size_t)t]++; send_sub_tot++;}
-                    }
-                    sub_recv_disp[(size_t)t] = recv_sub_tot;
-                    const int rc_t = ghost_wb_recv_count[t], rd = ghost_wb_recv_disp[t];
-                    for(int k = 0; k < rc_t; k++) {
-                        const int g_slot = NumPart_before_ghost + rd + k;
-                        if(pred(g_slot, pred_ctx)) {sub_recv_target_slots.push_back(g_slot); sub_recv_count[(size_t)t]++; recv_sub_tot++;}
-                    }
-                }
-                send_tot_eff = send_sub_tot;
-                recv_tot_eff = recv_sub_tot;
+            } catch(const std::bad_alloc &) {
+                /* Fold local OOM into the collective status reduction below so all ranks
+                   take the fail-closed rebuild fallback together without stranding peers. */
+                sub_send_home_idx.clear();
+                sub_recv_target_slots.clear();
+                rc = GHOST_REFRESH_FAIL_POOL_MUTATED;
             }
         } else {
             send_tot_eff = ghost_send_home_count;
             recv_tot_eff = NumGhostParticles;
         }
-        has_data = (send_tot_eff > 0 || recv_tot_eff > 0) ? 1 : 0;
-        const size_t rb = rec->bytes;
-        const size_t send_slots = (size_t)(send_tot_eff > 0 ? send_tot_eff : 1);
-        const size_t recv_slots = (size_t)(recv_tot_eff > 0 ? recv_tot_eff : 1);
-        const size_t max_sz = (size_t)-1;
-        /* Match gx_pack_and_forward_particle_exchange's exact staging blocks for rec != NULL:
-           5 per-peer int[NTask] arrays + send_rec + recv_rec (7 blocks). */
-        const size_t peer_bytes = 5 * gizmo_mymalloc_rounded_size((size_t)NTask * sizeof(int));
-        if(rb > 0 && send_slots <= max_sz / rb && recv_slots <= max_sz / rb) {
-            const size_t b_send = gizmo_mymalloc_rounded_size(send_slots * rb);
-            const size_t b_recv = gizmo_mymalloc_rounded_size(recv_slots * rb);
-            if(b_send <= max_sz - b_recv && b_send + b_recv <= max_sz - peer_bytes) {
-                const size_t need_bytes = b_send + b_recv + peer_bytes;
-                if(need_bytes <= FreeBytes / 2 && gizmo_alloc_fits_this_rank(need_bytes, 7)) {
-                    fits_one_round = 1;
+        if(rc == GHOST_REFRESH_OK) {
+            has_data = (send_tot_eff > 0 || recv_tot_eff > 0) ? 1 : 0;
+            const size_t rb = rec->bytes;
+            const size_t send_slots = (size_t)(send_tot_eff > 0 ? send_tot_eff : 1);
+            const size_t recv_slots = (size_t)(recv_tot_eff > 0 ? recv_tot_eff : 1);
+            const size_t max_sz = (size_t)-1;
+            /* Match gx_pack_and_forward_particle_exchange's exact staging blocks for rec != NULL:
+               5 per-peer int[NTask] arrays + send_rec + recv_rec (7 blocks). */
+            const size_t peer_bytes = 5 * gizmo_mymalloc_rounded_size((size_t)NTask * sizeof(int));
+            if(rb > 0 && send_slots <= max_sz / rb && recv_slots <= max_sz / rb) {
+                const size_t b_send = gizmo_mymalloc_rounded_size(send_slots * rb);
+                const size_t b_recv = gizmo_mymalloc_rounded_size(recv_slots * rb);
+                if(b_send <= max_sz - b_recv && b_send + b_recv <= max_sz - peer_bytes) {
+                    const size_t need_bytes = b_send + b_recv + peer_bytes;
+                    if(need_bytes <= FreeBytes / 2 && gizmo_alloc_fits_this_rank(need_bytes, 7)) {
+                        fits_one_round = 1;
+                    }
                 }
             }
         }

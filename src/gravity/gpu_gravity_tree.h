@@ -157,13 +157,6 @@ struct gpu_gravity_tree_soa_t {
     Vec3<MyGravFloat> *s_dm;
     Vec3<MyGravFloat> *vs_dm;         /* from Extnodes */
 #endif
-    /* Contiguous slab ownership (carried inside the struct so transactional
-     * old_soa/new_soa value swaps in gpu_gravity_tree_grow_foreign always stay
-     * consistent on both commit and rollback; nextnode_aux stays borrowed). */
-    void              *node_slab;
-    size_t             node_slab_bytes;
-    void              *foreign_slab;
-    size_t             foreign_slab_bytes;
 };
 
 /* Acquire SoA mirror sized for at least min_nodes.  Simplified to

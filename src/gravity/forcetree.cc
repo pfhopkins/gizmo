@@ -938,7 +938,7 @@ let_build_attempt:
             }
             else if(remembered_foreign_slots > 0 && foreign_needed * 2LL < remembered_foreign_slots)
             {
-                if(++remembered_foreign_low_streak >= 8)
+                if(++remembered_foreign_low_streak >= 32)
                 {
                     remembered_foreign_slots = (remembered_foreign_slots + foreign_needed) / 2;
                     remembered_foreign_low_streak = 0;
@@ -4787,17 +4787,17 @@ int force_tree_grow_foreign_storage(long long foreign_needed, int sync_grow_any)
     }
 
     /* Synchronized piggyback grow: when another rank is ALREADY stalling the grow barrier for
-     * a physical reallocation, ranks whose headroom has narrowed below ~1.167x (hysteresis)
-     * proactively grow to 1.5x in parallel during the same barrier, subject to a strict
+     * a physical reallocation, ranks whose headroom has narrowed below 1.25x (hysteresis)
+     * proactively grow to ~1.35x in parallel during the same barrier, subject to a strict
      * non-trimming host+device memory headroom check. Any failure silently preserves existing storage. */
     int speculative_only = 0;
     long long alloc_foreign_ll = 0;
     if(already_fits_pref)
     {
         if(!sync_grow_any) {return 0;}
-        const long long tight_thresh = foreign_needed + foreign_needed / 6;   /* ~1.167x hysteresis */
+        const long long tight_thresh = foreign_needed + foreign_needed / 4;          /* 1.25x hysteresis */
         if((long long) AllocatedForeignNodes >= tight_thresh) {return 0;}
-        long long spec_ll = foreign_needed + foreign_needed / 2;              /* 1.5x target */
+        long long spec_ll = foreign_needed + (foreign_needed * 7LL) / 20LL;          /* 1.35x target */
         if((long long) n_foreign_pref > spec_ll) {spec_ll = (long long) n_foreign_pref;}
         if(spec_ll > (long long) MaxForeignNodes) {spec_ll = (long long) MaxForeignNodes;}
         if(spec_ll <= (long long) AllocatedForeignNodes + 65536LL) {return 0;}
@@ -4810,16 +4810,16 @@ int force_tree_grow_foreign_storage(long long foreign_needed, int sync_grow_any)
     }
     else
     {
-        /* Slow path: physically grow foreign storage with 1.5x (if ample headroom) or 1.25x
+        /* Slow path: physically grow foreign storage with ~1.35x (if ample headroom) or 1.25x
          * geometric headroom, clamped to MaxForeignNodes; falls back cleanly to retained buffers
          * (if they fit foreign_needed) or exact foreign_needed. */
-        long long target_150 = (long long) n_foreign_req + (long long) n_foreign_req / 2;
-        if((long long) n_foreign_pref > target_150) {target_150 = (long long) n_foreign_pref;}
-        if(target_150 > (long long) MaxForeignNodes) {target_150 = (long long) MaxForeignNodes;}
-        const size_t host_150 = force_tree_grow_host_bytes_for(local_slots + target_150, target_150);
-        const size_t dev_150  = gpu_gravity_tree_slab_bytes_for((int)(local_slots + target_150), (int) target_150);
-        if(dev_150 != SIZE_MAX && gizmo_tree_speculative_grow_fits(host_150, dev_150)) {
-            alloc_foreign_ll = target_150;
+        long long target_135 = (long long) n_foreign_req + ((long long) n_foreign_req * 7LL) / 20LL;
+        if((long long) n_foreign_pref > target_135) {target_135 = (long long) n_foreign_pref;}
+        if(target_135 > (long long) MaxForeignNodes) {target_135 = (long long) MaxForeignNodes;}
+        const size_t host_135 = force_tree_grow_host_bytes_for(local_slots + target_135, target_135);
+        const size_t dev_135  = gpu_gravity_tree_slab_bytes_for((int)(local_slots + target_135), (int) target_135);
+        if(dev_135 != SIZE_MAX && gizmo_tree_speculative_grow_fits(host_135, dev_135)) {
+            alloc_foreign_ll = target_135;
         } else {
             alloc_foreign_ll = (long long) n_foreign_req + (long long) n_foreign_req / 4;
             if((long long) n_foreign_pref > alloc_foreign_ll) {alloc_foreign_ll = (long long) n_foreign_pref;}
