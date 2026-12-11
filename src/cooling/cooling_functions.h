@@ -346,7 +346,14 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
         double dneTHhold = DMAX(n_elec*0.01 , nenew_tolmin);
         if(fabs(n_elec - neold) < dneTHhold) { converged = 1; break; }
 
+#if !defined(__HIP_DEVICE_COMPILE__)
+        /* On AMD ROCm 7.0.2 (Clang 20, gfx90a), a divergent in-loop hostcall printf here creates
+           a nested s_or_b64 exec reconvergence pair; RegAllocGreedy/SplitKit can emit a VGPR
+           reload/copy (converged/niter) between the inner and outer s_or_b64 exec so lanes that
+           already broke out on iteration 1 skip the reload and read stale v4 -> false endrun(13).
+           The post-loop failure diagnostic at line 353 already reports n_elec, neold, and niter. */
         if(niter > (MAXITER - 10)) {printf("n_elec= %g/%g/%g yh=%g nHcgs=%g niter=%d\n", n_elec,neold,nenew, yHe, nHcgs, niter);}
+#endif
     }
     while(niter < MAXITER);
 
