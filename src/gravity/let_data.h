@@ -416,48 +416,22 @@ extern long long Numforeignnodes_highwater;
 
 /*! MPI exchange + local install in one scope, in two passes.  The first
  *  Alltoalls per-rank record counts, encoded sizes (in stream units) and header
- *  counts; the second Alltoallvs the encoded streams and LETSubtreeHeader bytes;
- *  then directly calls
- *  let_unpack_and_install on the received buffers before freeing all
- *  scratch in strict LIFO order.  Inlining the install keeps mymalloc
- *  stack discipline correct -- earlier draft returned flat_recv /
- *  flat_hdr_recv to the caller, leaving them mid-stack and triggering
- *  "not the last allocated block" aborts when intermediates were freed.
+ *  counts; the second streams encoded buffers and LETSubtreeHeaders directly
+ *  from per-rank send buffers via non-blocking P2P (MPI_Irecv/MPI_Isend) into
+ *  window-bounded receive buffers, plans each sender's decode blocks as its
+ *  receive completes, and installs all planned blocks for the window before
+ *  freeing receive scratch in strict LIFO order.
  *
- *  the second pass runs in windows over the peer offsets rather than as one exchange of
- *  everything, because the flattened send and receive buffers live in the Base
- *  arena, which is a fixed reservation and on a large run cannot hold a whole
- *  exchange at once.  Each window is sized from the arena's own remaining space,
- *  so a run with room still exchanges in a single window. */
+ *  The second pass runs in windows over the XOR peer schedule so the receive
+ *  buffers always fit in the Base arena; with room, the whole exchange runs in
+ *  a single window.  Each sender occupies fixed prefix slots independent of
+ *  exchange window or arrival order. */
 let_exchange_status_t let_exchange_nodes(unsigned char **send_buf_per_rank,
                         const int *send_count_per_rank,
                         const int *send_units_per_rank,
                         struct LETSubtreeHeader **send_hdr_per_rank,
                         const int *send_hdr_count_per_rank,
                         long long *foreign_needed_out);
-
-/*! Decode the received streams and install the foreign nodes into Nodes_base[] / Extnodes_base[] /
- *  SoA at slots [TreeNodeIndexBase+MaxNodes, TreeNodeIndexBase+MaxNodes+Numforeignnodes): rebase each
- *  wire-local sibling/nextnode to slot_base+wire, map LET_WIRE_EXIT to the owning
- *  topleaf's continuation, redirect each affected local topleaf's u.d.nextnode to
- *  the corresponding foreign subtree root.  Returns LET_OK on success.
- *
- *  foreign_slot_prefix[r] is where sender r's nodes start, as a prefix sum over the
- *  whole receive vector.  A sender therefore occupies the same slots whichever
- *  exchange window carried it, which is what lets the walk -- and so the order the
- *  gravity sum accumulates in -- stay independent of the exchange schedule.
- *
- *  Capacity is checked against the complete receive vector by the caller, before
- *  the first window installs anything; the per-sender bound in here is the
- *  backstop.  On overflow the return is RETRYABLE and force_treebuild ratchets the
- *  arena and rebuilds -- all overflow messaging is owned by that loop. */
-let_exchange_status_t let_unpack_and_install(const unsigned char *recv_buf,
-                            const int *recv_count_per_rank,
-                            const int *recv_units_per_rank,
-                            const struct LETSubtreeHeader *recv_hdr_buf,
-                            const int *recv_hdr_count_per_rank,
-                            int recv_hdr_count_total,
-                            const int *foreign_slot_prefix);
 
 /*! Top-level LET exchange.  Called from gravity_tree() after the local tree
  *  is built and force_exchange_pseudodata() has run.  Composes the four

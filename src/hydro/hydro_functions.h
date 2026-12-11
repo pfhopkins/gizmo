@@ -75,7 +75,8 @@ void hydro_accumulate_neighbor(
     struct particle_data *P, struct gas_cell_data *CellP,
     int *TimeBinActive_arr, int *NeedToWakeup_flag,
     const WakeupDirtyDeviceView &WakeupDirty_view,
-    int substep_mode, double *substep_vsig)
+    int substep_mode, double *substep_vsig,
+    struct particle_data *P_write = nullptr)
 {
     int k;
     if(P[j].Mass <= 0) return;
@@ -595,7 +596,8 @@ void hydro_accumulate_neighbor(
     {
         if(vsig_timestep > WAKEUP * CellP[j].MaxSignalVel) {
             int wakeup_val = wakeup_flag_from_timebin(local.TimeBin);
-            HYDRO_ATOMIC_MAX(&P[j].wakeup, wakeup_val);
+            struct particle_data *P_wakeup = (P_write != nullptr) ? P_write : P;
+            HYDRO_ATOMIC_MAX(&P_wakeup[j].wakeup, wakeup_val);
             if(NeedToWakeup_flag) HYDRO_ATOMIC_STORE(NeedToWakeup_flag, 1);
             wakeup_sidecar_mark_device(WakeupDirty_view, j);
         }

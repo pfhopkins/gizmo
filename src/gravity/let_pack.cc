@@ -18,9 +18,9 @@
  *           subtree is fully emitted, let_relabel_subtree() resolves every sibling
  *           continuation to a WIRE index or the single LET_WIRE_EXIT sentinel, so
  *           the shipped graph is self-contained (no sender indices in topology).
- *      4. let_exchange_nodes          -- encode each destination's records compactly (the wire codec);
- *                                        MPI_Alltoall counts + MPI_Alltoallv encoded streams
- *      5. let_unpack_and_install      -- decode each record into its NODE+extNODE foreign slot
+ *      4. let_exchange_nodes          -- MPI_Alltoall counts + zero-copy non-blocking P2P
+ *                                        encoded streams + overlapped per-sender stream planning
+ *      5. let_install_planned_blocks  -- decode each planned block into its NODE+extNODE foreign slot
  *           range [TreeNodeIndexBase+MaxNodes, TreeNodeIndexBase+MaxNodes+Numforeignnodes); rebase each
  *           wire index to slot_base+wire; map LET_WIRE_EXIT to the local topleaf's
  *           continuation; redirect each affected local topleaf's u.d.nextnode at the
@@ -52,6 +52,7 @@
 #include "../core/proto.h"
 #include "../system/gpu_particles_arena.h"  /* gpu_particles_arena_invalidate */
 #include "../system/mpi_alltoallv_typed.h"   /* int-overflow-safe MPI_Alltoallv wrapper */
+#include "../system/tags.h"                  /* TAG_LET_UNITS, TAG_LET_HDRS */
 #include "let_data.h"
 #include "let_wire_codec.h"   /* the record encoding, shared with the device install */
 #include "../core/timestep_functions.h"   /* dilation, for the motion bound */
@@ -2922,6 +2923,32 @@ extern "C" int let_pack_for_rank(struct LETPackContext *pk, int R,
  * keep the unpack call inside this scope, so all temporaries can be
  * released in strict reverse-alloc order before returning.
  * ---------------------------------------------------------------------- */
+/* A run of one sender's records and where its payload starts, so that decoding it needs nothing from any
+ * other block. */
+struct let_decode_block {
+    const unsigned char *kinds;     /* the sender's kind bytes, indexed by record */
+    const unsigned char *payload;   /* this block's first record */
+    const unsigned char *end;       /* end of the sender's stream */
+    int sender, rcount, j0, j1, slot_base;   /* rcount: the sender's record count */
+    /* The subtree this block's records belong to: their links must stay in wire records [lo, hi), and an exit link
+     * becomes exit_to, the subtree's local topleaf continuation.  A block no usable header covers has lo = 0,
+     * hi = rcount and exit_to = LET_WIRE_EXIT: its exits are left as they arrive. */
+    int lo, hi, exit_to;
+};
+
+static let_exchange_status_t let_plan_one_sender(
+    int r, const unsigned char *stream, int rcount, int runits,
+    const struct LETSubtreeHeader *hdrs, int hcount,
+    const int *foreign_slot_prefix,
+    std::vector<struct let_decode_block> &blocks_out);
+static let_exchange_status_t let_install_planned_blocks(
+    const unsigned char *recv_buf, size_t recv_units_total,
+    const int *recv_count_per_rank,
+    const struct LETSubtreeHeader *recv_hdr_buf,
+    const int *recv_hdr_count_per_rank,
+    const int *foreign_slot_prefix,
+    const std::vector<struct let_decode_block> &blocks);
+
 extern "C" let_exchange_status_t let_exchange_nodes(unsigned char **send_buf_per_rank,
                                    const int *send_count_per_rank,
                                    const int *send_units_per_rank,
@@ -3072,13 +3099,13 @@ extern "C" let_exchange_status_t let_exchange_nodes(unsigned char **send_buf_per
     if(round_budget > (long long) INT_MAX * (long long) unit_sz) round_budget = (long long) INT_MAX * (long long) unit_sz;
     if(round_budget < 1) round_budget = 1;
 
-    /* Bytes this rank trades at one step, both directions, nodes and headers. */
+    /* Receive-side arena bytes at one step (nodes + headers); sends stream
+     * directly from send_buf_per_rank / send_hdr_per_rank via non-blocking P2P
+     * with no flat_send / flat_hdr_send copy or arena allocation. */
     auto step_bytes = [&](int step) -> long long {
         int peer = ThisTask ^ step;
         if(peer >= NTask || peer == ThisTask) return 0;
-        return (long long) send_units_int[peer] * (long long) unit_sz
-             + (long long) recv_units_int[peer] * (long long) unit_sz
-             + (long long) send_hdr_counts[peer] * (long long) hdr_sz
+        return (long long) recv_units_int[peer] * (long long) unit_sz
              + (long long) recv_hdr_counts[peer] * (long long) hdr_sz;
     };
 
@@ -3093,21 +3120,14 @@ extern "C" let_exchange_status_t let_exchange_nodes(unsigned char **send_buf_per
         if(b > largest_pair_bytes) largest_pair_bytes = b;
     }
 
-    /* Allocate offsets for both exchanges (in stream units for the encoded streams and in headers
-     * for the headers, NOT bytes), then flat_send / flat_recv for both data streams. All
-     * temporaries are freed in strict reverse order at the end of this function.
-     *
-     * Element units (instead of MPI_BYTE) are required for scaling: MPI_Alltoallv's count/displ
-     * arguments are int*, so byte-based counts overflow once a round's payload exceeds 2.1 GB
-     * (fire_m11i at 12.4M particles on 2 ranks already passed that).  Counting in LET_WIRE_UNIT_BYTES
-     * units moves the limit to ~137 GB per round and direction, and the round budget above keeps
-     * every round inside it. */
-    int *send_offsets     = (int *) mymalloc("LET_send_offsets",     NTask * sizeof(int));
-    int *recv_offsets     = (int *) mymalloc("LET_recv_offsets",     NTask * sizeof(int));
-    int *send_hdr_offsets = (int *) mymalloc("LET_send_hdr_offsets", NTask * sizeof(int));
-    int *recv_hdr_offsets = (int *) mymalloc("LET_recv_hdr_offsets", NTask * sizeof(int));
-    int *round_send_units     = (int *) mymalloc("LET_round_send_units",     NTask * sizeof(int));
-    int *round_recv_units     = (int *) mymalloc("LET_round_recv_units",     NTask * sizeof(int));
+    /* Allocate receive offsets (in stream units for the encoded streams and in headers
+     * for the headers, NOT bytes) and per-round count arrays. Sends stream directly from
+     * send_buf_per_rank / send_hdr_per_rank without flattened send copies. All temporaries
+     * are freed in strict reverse order at the end of this function. */
+    int *recv_offsets          = (int *) mymalloc("LET_recv_offsets",          NTask * sizeof(int));
+    int *recv_hdr_offsets      = (int *) mymalloc("LET_recv_hdr_offsets",      NTask * sizeof(int));
+    int *round_send_units      = (int *) mymalloc("LET_round_send_units",      NTask * sizeof(int));
+    int *round_recv_units      = (int *) mymalloc("LET_round_recv_units",      NTask * sizeof(int));
     int *round_send_hdr_counts = (int *) mymalloc("LET_round_send_hdr_counts", NTask * sizeof(int));
     int *round_recv_hdr_counts = (int *) mymalloc("LET_round_recv_hdr_counts", NTask * sizeof(int));
     int *round_recv_records    = (int *) mymalloc("LET_round_recv_records",    NTask * sizeof(int));
@@ -3116,6 +3136,13 @@ extern "C" let_exchange_status_t let_exchange_nodes(unsigned char **send_buf_per
     int step = 1;   /* next step of the exchange pattern; the same on every rank */
     int rounds_done = 0;
     long long largest_round_bytes = 0;
+
+    MPI_Datatype let_unit_type = MPI_DATATYPE_NULL;
+    MPI_Datatype let_hdr_type  = MPI_DATATYPE_NULL;
+    MPI_Type_contiguous((int) unit_sz, MPI_BYTE, &let_unit_type);
+    MPI_Type_commit(&let_unit_type);
+    MPI_Type_contiguous((int) hdr_sz, MPI_BYTE, &let_hdr_type);
+    MPI_Type_commit(&let_hdr_type);
 
     while(step < n_steps)
     {
@@ -3161,49 +3188,32 @@ extern "C" let_exchange_status_t let_exchange_nodes(unsigned char **send_buf_per
         }
         step += steps_this_round;
 
-        int s_off = 0, r_off = 0, hs_off = 0, hr_off = 0;
+        int r_off = 0, hr_off = 0;
         for(int r = 0; r < NTask; r++)
         {
-            send_offsets[r]     = s_off;
             recv_offsets[r]     = r_off;
-            send_hdr_offsets[r] = hs_off;
             recv_hdr_offsets[r] = hr_off;
-            s_off  += round_send_units[r];
             r_off  += round_recv_units[r];
-            hs_off += round_send_hdr_counts[r];
             hr_off += round_recv_hdr_counts[r];
         }
 
-        /* Both directions have to fit in this rank's remaining arena, and a rank cannot answer that
-         * for itself alone: if any rank is short, they all stop together, here, before a byte is
-         * allocated.  Going ahead would hit the allocator's hard out-of-memory floor instead, which
-         * is not a stop this run could report or recover from.  This is NOT the retryable case --
-         * ratcheting the foreign arena neither shrinks these buffers nor enlarges the Base arena,
-         * so retrying would simply arrive back here. */
-        /* Ask the same question the allocator will ask, in the same units: the four buffers are
-         * taken one after another, so what has to hold is that their rounded sizes sum to no more
-         * than what is free.  Testing against anything stricter would refuse rounds the arena can
-         * actually serve, and turn runs that work today into stops. */
-        long long round_bytes = (long long) gizmo_mymalloc_rounded_size((size_t) s_off  * unit_sz + 1)
-                              + (long long) gizmo_mymalloc_rounded_size((size_t) r_off  * unit_sz + 1)
-                              + (long long) gizmo_mymalloc_rounded_size((size_t) hs_off * hdr_sz + 1)
+        /* Both receive buffers must fit in this rank's remaining arena, checked collectively
+         * before allocating so any rank short on space stops cleanly with the rest. */
+        long long round_bytes = (long long) gizmo_mymalloc_rounded_size((size_t) r_off  * unit_sz + 1)
                               + (long long) gizmo_mymalloc_rounded_size((size_t) hr_off * hdr_sz + 1);
         long long arena_room  = (long long) FreeBytes;
         rounds_done++;
         if(round_bytes > largest_round_bytes) largest_round_bytes = round_bytes;
-        /* Ask the allocator itself, so the four blocks are tested for the block table as well as
+        /* Ask the allocator itself, so the two receive blocks are tested for the block table as well as
          * for bytes: a request can fit by size and still exhaust the table, which lands on the same
          * hard floor this check exists to keep the run away from. */
-        int short_local = gizmo_alloc_fits_this_rank((size_t) round_bytes, 4) ? 0 : 1;
+        int short_local = gizmo_alloc_fits_this_rank((size_t) round_bytes, 2) ? 0 : 1;
         int short_any   = 0;
         MPI_Allreduce(&short_local, &short_any, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
         if(short_any)
         {
             if(short_local)
             {
-                /* Two different shortages reach here: not enough bytes free, or no room left in the
-                 * arena's fixed table of live blocks.  Say which, because raising the arena size
-                 * answers the first and does nothing at all for the second. */
                 if(round_bytes > arena_room)
                 {
                     printf("LET exchange: rank %d needs %g MB for one round of transport buffers but has "
@@ -3214,7 +3224,7 @@ extern "C" let_exchange_status_t let_exchange_nodes(unsigned char **send_buf_per
                 }
                 else
                 {
-                    printf("LET exchange: rank %d cannot take the 4 transport buffers for one round: the "
+                    printf("LET exchange: rank %d cannot take the 2 transport buffers for one round: the "
                            "arena has %g MB free, so this is not a shortage of memory but of its table of "
                            "live blocks. Something above is holding an unusual number of allocations. "
                            "Stopping.\n",
@@ -3226,105 +3236,147 @@ extern "C" let_exchange_status_t let_exchange_nodes(unsigned char **send_buf_per
             break;
         }
 
-        unsigned char *flat_send = (unsigned char *) mymalloc("LET_flat_send", (size_t) s_off * unit_sz + 1);
         unsigned char *flat_recv = (unsigned char *) mymalloc("LET_flat_recv", (size_t) r_off * unit_sz + 1);
-        struct LETSubtreeHeader *flat_hdr_send = (struct LETSubtreeHeader *) mymalloc("LET_flat_hdr_send",
-            (size_t) hs_off * hdr_sz + 1);
         struct LETSubtreeHeader *flat_hdr_recv = (struct LETSubtreeHeader *) mymalloc("LET_flat_hdr_recv",
             (size_t) hr_off * hdr_sz + 1);
 
-        /* Concatenate this window's per-rank send buffers. Large windows are split into 4 MiB chunks
-         * across OpenMP threads using an O(NTask) chunk-prefix table (with serial fallback on bad_alloc)
-         * so even a small number of heavy destinations saturate host memory bandwidth. */
+        /* Zero-copy non-blocking P2P exchange: post Irecvs directly into flat_recv /
+         * flat_hdr_recv and Isends directly from send_buf_per_rank / send_hdr_per_rank.
+         * As each sender's stream+header pair completes in MPI_Waitsome, immediately plan
+         * its decode blocks on the host while slower peers are still in flight, then run
+         * one single batched GPU/host install for the entire window. Any decode/validation
+         * error is latched while draining all posted requests and later rounds so collectives
+         * never desynchronize. */
+        std::vector<MPI_Request> recv_reqs;
+        std::vector<int>         recv_req_peer;
+        std::vector<int>         recv_req_bit;   /* 1 = units, 2 = hdrs */
+        std::vector<MPI_Request> send_reqs;
+        std::vector<int>         need_mask((size_t) NTask, 0);
+        std::vector<int>         done_mask((size_t) NTask, 0);
+        std::vector<std::vector<struct let_decode_block>> peer_blocks((size_t) NTask);
+        recv_reqs.reserve((size_t) NTask * 2u);
+        recv_req_peer.reserve((size_t) NTask * 2u);
+        recv_req_bit.reserve((size_t) NTask * 2u);
+        send_reqs.reserve((size_t) NTask * 2u);
+
+        for(int r = 0; r < NTask; r++)
         {
-            int did_parallel_wire = 0;
-#ifdef _OPENMP
-            const size_t total_send_bytes = (size_t) s_off * unit_sz;
-            constexpr size_t FLAT_COPY_CHUNK = (size_t) 4u << 20;
-            if(total_send_bytes >= ((size_t) 2u << 20) && omp_get_max_threads() > 1)
+            if(round_recv_units[r] > 0)
             {
-                try
-                {
-                    std::vector<size_t> chunk_off((size_t) NTask + 1, 0);
-                    for(int r = 0; r < NTask; r++)
-                    {
-                        size_t nc = 0;
-                        if(round_send_units[r] > 0 && send_buf_per_rank[r])
-                        {
-                            const size_t nbytes = (size_t) round_send_units[r] * unit_sz;
-                            nc = (nbytes + FLAT_COPY_CHUNK - 1) / FLAT_COPY_CHUNK;
-                        }
-                        chunk_off[(size_t) r + 1] = chunk_off[(size_t) r] + nc;
-                    }
-                    const long long total_chunks = (long long) chunk_off[(size_t) NTask];
-                    if(total_chunks > 1)
-                    {
-#pragma omp parallel for schedule(dynamic, 1)
-                        for(long long c = 0; c < total_chunks; c++)
-                        {
-                            const size_t cu = (size_t) c;
-                            auto it = std::upper_bound(chunk_off.begin() + 1, chunk_off.end(), cu);
-                            const int r = (int) (it - chunk_off.begin()) - 1;
-                            const size_t local_c = cu - chunk_off[(size_t) r];
-                            const size_t nbytes = (size_t) round_send_units[r] * unit_sz;
-                            const size_t off = local_c * FLAT_COPY_CHUNK;
-                            const size_t len = (nbytes - off > FLAT_COPY_CHUNK) ? FLAT_COPY_CHUNK : (nbytes - off);
-                            memcpy(flat_send + (size_t) send_offsets[r] * unit_sz + off,
-                                   send_buf_per_rank[r] + off, len);
-                        }
-                        did_parallel_wire = 1;
-                    }
-                }
-                catch(const std::bad_alloc &)
-                {
-                    did_parallel_wire = 0;
-                }
+                MPI_Request req = MPI_REQUEST_NULL;
+                MPI_Irecv(flat_recv + (size_t) recv_offsets[r] * unit_sz, round_recv_units[r],
+                          let_unit_type, r, TAG_LET_UNITS, MPI_COMM_WORLD, &req);
+                recv_reqs.push_back(req);
+                recv_req_peer.push_back(r);
+                recv_req_bit.push_back(1);
+                need_mask[(size_t) r] |= 1;
             }
-#endif
-            if(!did_parallel_wire)
+            if(round_recv_hdr_counts[r] > 0)
             {
-                for(int r = 0; r < NTask; r++)
-                {
-                    if(round_send_units[r] > 0 && send_buf_per_rank[r])
-                    {
-                        memcpy(flat_send + (size_t) send_offsets[r] * unit_sz, send_buf_per_rank[r],
-                               (size_t) round_send_units[r] * unit_sz);
-                    }
-                }
+                MPI_Request req = MPI_REQUEST_NULL;
+                MPI_Irecv(flat_hdr_recv + (size_t) recv_hdr_offsets[r], round_recv_hdr_counts[r],
+                          let_hdr_type, r, TAG_LET_HDRS, MPI_COMM_WORLD, &req);
+                recv_reqs.push_back(req);
+                recv_req_peer.push_back(r);
+                recv_req_bit.push_back(2);
+                need_mask[(size_t) r] |= 2;
             }
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 1) if(hs_off >= 4096)
-#endif
-            for(int r = 0; r < NTask; r++)
+        }
+        for(int r = 0; r < NTask; r++)
+        {
+            if(round_send_units[r] > 0 && send_buf_per_rank[r])
             {
-                if(round_send_hdr_counts[r] > 0 && send_hdr_per_rank[r])
+                MPI_Request req = MPI_REQUEST_NULL;
+                MPI_Isend(send_buf_per_rank[r], round_send_units[r],
+                          let_unit_type, r, TAG_LET_UNITS, MPI_COMM_WORLD, &req);
+                send_reqs.push_back(req);
+            }
+            if(round_send_hdr_counts[r] > 0 && send_hdr_per_rank[r])
+            {
+                MPI_Request req = MPI_REQUEST_NULL;
+                MPI_Isend(send_hdr_per_rank[r], round_send_hdr_counts[r],
+                          let_hdr_type, r, TAG_LET_HDRS, MPI_COMM_WORLD, &req);
+                send_reqs.push_back(req);
+            }
+        }
+
+        let_exchange_status_t round_status = LET_OK;
+        /* Check any sender with no posted recv requests (catches malformed rcount>0 with 0 units/hdrs). */
+        for(int r = 0; r < NTask; r++)
+        {
+            if(need_mask[(size_t) r] != 0) {continue;}
+            if(round_recv_records[r] != 0 || round_recv_units[r] != 0 || round_recv_hdr_counts[r] != 0)
+            {
+                if(round_status == LET_OK && unpack_status == LET_OK)
                 {
-                    memcpy(flat_hdr_send + send_hdr_offsets[r], send_hdr_per_rank[r],
-                           (size_t) round_send_hdr_counts[r] * hdr_sz);
+                    const unsigned char *stream = flat_recv + (size_t) recv_offsets[r] * unit_sz;
+                    const struct LETSubtreeHeader *hdrs = flat_hdr_recv + (size_t) recv_hdr_offsets[r];
+                    round_status = let_plan_one_sender(r, stream, round_recv_records[r], round_recv_units[r],
+                                                       hdrs, round_recv_hdr_counts[r], slot_prefix, peer_blocks[(size_t) r]);
                 }
             }
         }
 
-        /* MPI exchanges (parallel for nodes + headers). Counts and displacements
-         * are in element units, not bytes -- see system/mpi_alltoallv_typed.h. */
-        gizmo_mpi_alltoallv_typed(flat_send,     round_send_units,     send_offsets,
-                                  flat_recv,     round_recv_units,     recv_offsets,
-                                  unit_sz, MPI_COMM_WORLD);
-        gizmo_mpi_alltoallv_typed(flat_hdr_send, round_send_hdr_counts, send_hdr_offsets,
-                                  flat_hdr_recv, round_recv_hdr_counts, recv_hdr_offsets,
-                                  hdr_sz, MPI_COMM_WORLD);
+        int pending = (int) recv_reqs.size();
+        if(pending > 0)
+        {
+            std::vector<int> done_idx((size_t) pending);
+            while(pending > 0)
+            {
+                int outcount = 0;
+                MPI_Waitsome((int) recv_reqs.size(), recv_reqs.data(), &outcount, done_idx.data(), MPI_STATUSES_IGNORE);
+                if(outcount <= 0 || outcount == MPI_UNDEFINED) {break;}
+                pending -= outcount;
+                for(int k = 0; k < outcount; k++)
+                {
+                    const int idx = done_idx[(size_t) k];
+                    const int r   = recv_req_peer[(size_t) idx];
+                    done_mask[(size_t) r] |= recv_req_bit[(size_t) idx];
+                    if((done_mask[(size_t) r] & need_mask[(size_t) r]) == need_mask[(size_t) r])
+                    {
+                        if(round_status == LET_OK && unpack_status == LET_OK)
+                        {
+                            const unsigned char *stream = flat_recv + (size_t) recv_offsets[r] * unit_sz;
+                            const struct LETSubtreeHeader *hdrs = flat_hdr_recv + (size_t) recv_hdr_offsets[r];
+                            round_status = let_plan_one_sender(r, stream, round_recv_records[r], round_recv_units[r],
+                                                               hdrs, round_recv_hdr_counts[r], slot_prefix, peer_blocks[(size_t) r]);
+                        }
+                    }
+                }
+            }
+        }
 
-        /* Install this window's senders while their buffers are still alive on the mymalloc stack.
-         * Each lands at its prefix slot, so the result does not depend on which window carried it. */
-        let_exchange_status_t st = let_unpack_and_install(flat_recv, round_recv_records, round_recv_units,
-                                flat_hdr_recv, round_recv_hdr_counts, hr_off, slot_prefix);
-        if(st != LET_OK) unpack_status = st;
+        if(!send_reqs.empty())
+        {
+            MPI_Waitall((int) send_reqs.size(), send_reqs.data(), MPI_STATUSES_IGNORE);
+        }
+
+        if(round_status != LET_OK)
+        {
+            if(unpack_status == LET_OK) {unpack_status = round_status;}
+        }
+        else if(unpack_status == LET_OK)
+        {
+            size_t total_blocks = 0;
+            for(int r = 0; r < NTask; r++) {total_blocks += peer_blocks[(size_t) r].size();}
+            std::vector<struct let_decode_block> blocks;
+            blocks.reserve(total_blocks);
+            for(int r = 0; r < NTask; r++)
+            {
+                blocks.insert(blocks.end(), peer_blocks[(size_t) r].begin(), peer_blocks[(size_t) r].end());
+            }
+            let_exchange_status_t st = let_install_planned_blocks(
+                flat_recv, (size_t) r_off, round_recv_records, flat_hdr_recv,
+                round_recv_hdr_counts, slot_prefix, blocks);
+            if(st != LET_OK) {unpack_status = st;}
+        }
 
         myfree(flat_hdr_recv);
-        myfree(flat_hdr_send);
         myfree(flat_recv);
-        myfree(flat_send);
     }
+
+    MPI_Type_free(&let_hdr_type);
+    MPI_Type_free(&let_unit_type);
 
     /* Report how the exchange was split, once per distinct round count.  The figures are reduced
      * over ranks because the interesting ones belong to whichever rank is under most pressure, and
@@ -3383,9 +3435,7 @@ extern "C" let_exchange_status_t let_exchange_nodes(unsigned char **send_buf_per
     myfree(round_recv_units);
     myfree(round_send_units);
     myfree(recv_hdr_offsets);
-    myfree(send_hdr_offsets);
     myfree(recv_offsets);
-    myfree(send_offsets);
     myfree(slot_prefix);
     myfree(recv_hdr_counts);
     myfree(send_hdr_counts);
@@ -3418,19 +3468,6 @@ extern "C" let_exchange_status_t let_exchange_nodes(unsigned char **send_buf_per
  * ---------------------------------------------------------------------- */
 /* Records one parallel decode task takes at a time. */
 #define LET_DECODE_BLOCK_RECORDS 4096
-
-/* A run of one sender's records and where its payload starts, so that decoding it needs nothing from any
- * other block. */
-struct let_decode_block {
-    const unsigned char *kinds;     /* the sender's kind bytes, indexed by record */
-    const unsigned char *payload;   /* this block's first record */
-    const unsigned char *end;       /* end of the sender's stream */
-    int sender, rcount, j0, j1, slot_base;   /* rcount: the sender's record count */
-    /* The subtree this block's records belong to: their links must stay in wire records [lo, hi), and an exit link
-     * becomes exit_to, the subtree's local topleaf continuation.  A block no usable header covers has lo = 0,
-     * hi = rcount and exit_to = LET_WIRE_EXIT: its exits are left as they arrive. */
-    int lo, hi, exit_to;
-};
 
 /* Where a subtree header lands on this rank: its local topleaf, and that topleaf's continuation, to which the
  * subtree's exit links resolve.  Returns 0 for a header that does not describe a usable subtree: its records are
@@ -3576,152 +3613,116 @@ struct let_install_sink {
 };
 
 
-extern "C" let_exchange_status_t let_unpack_and_install(const unsigned char *recv_buf,
-                                       const int *recv_count_per_rank,
-                                       const int *recv_units_per_rank,
-                                       const struct LETSubtreeHeader *recv_hdr_buf,
-                                       const int *recv_hdr_count_per_rank,
-                                       int recv_hdr_count_total,
-                                       const int *foreign_slot_prefix)
+static let_exchange_status_t let_plan_one_sender(
+    int r, const unsigned char *stream, int rcount, int runits,
+    const struct LETSubtreeHeader *hdrs, int hcount,
+    const int *foreign_slot_prefix,
+    std::vector<struct let_decode_block> &blocks_out)
 {
-    /* Pass 1: check every sender's stream and cut it into blocks (one byte per record, in order), then
-     * decode all blocks of all senders in parallel -- each record decoded, its links checked against its subtree
-     * and resolved, stored and mirrored in one visit.  The stream is its record count of kind bytes, then
-     * the records, then zero padding to the end of its last unit; anything else -- an unknown kind, a
-     * record running past the stream, unexplained bytes at its end -- is a malformed exchange, which every
-     * rank then stops on together through the status. */
-    std::vector<struct let_decode_block> blocks;
-    size_t recv_units_total = 0;   /* the receive buffer's extent, in stream units */
+    if(rcount == 0)
     {
-        size_t unit_off = 0;  /* running offset into recv_buf, in stream units (per-sender) */
-        int hdr_scan = 0;     /* running offset into recv_hdr_buf (per-sender) */
-        for(int r = 0; r < NTask; r++)
+        if(runits != 0 || hcount != 0)
         {
-            const int rcount = recv_count_per_rank[r], runits = recv_units_per_rank[r], hcount = recv_hdr_count_per_rank[r];
-            if(hcount < 0 || hcount > recv_hdr_count_total - hdr_scan)
-            {
-                printf("LET install: rank %d sent %d subtree headers but only %d of the %d received remain, on rank %d; stopping.\n",
-                       r, hcount, recv_hdr_count_total - hdr_scan, recv_hdr_count_total, ThisTask);
-                fflush(stdout);
-                return LET_UNPACK_INTERNAL;
-            }
-            const unsigned char *stream = recv_buf + unit_off * LET_WIRE_UNIT_BYTES;
-            const struct LETSubtreeHeader *hdrs = recv_hdr_buf + hdr_scan;
-            unit_off += (size_t) runits;
-            hdr_scan += hcount;
-            if(rcount == 0)
-            {
-                /* nothing from this sender -- which must then also mean no stream and no headers */
-                if(runits != 0 || hcount != 0)
-                {
-                    printf("LET install: rank %d sent no records but %d units and %d headers to rank %d; stopping.\n",
-                           r, runits, hcount, ThisTask);
-                    fflush(stdout);
-                    return LET_UNPACK_INTERNAL;
-                }
-                continue;
-            }
-            /* This sender's slots come from the prefix over the receive counts, not from how many
-             * senders happen to have been installed already, so a sender occupies the same slots no
-             * matter which exchange round carried it.  The storage was checked against that same
-             * complete receive vector (and grown to it if short), so the last sender's slots end at or
-             * before the end of the storage and this can only fail if the two disagree -- an internal
-             * inconsistency, not a shortfall a larger tree would fix.  Say so and stop, rather than
-             * rebuilding three times to the same size. */
-            if((long long) foreign_slot_prefix[r] + (long long) rcount > (long long) AllocatedForeignNodes)
-            {
-                printf("LET install FATAL: sender %d needs foreign slots up to %lld but only %d are allocated (rank %d).\n",
-                       r, (long long) foreign_slot_prefix[r] + (long long) rcount, AllocatedForeignNodes, ThisTask);
-                fflush(stdout);
-                return LET_UNPACK_INTERNAL;
-            }
-            const int slot_base = All.TreeNodeIndexBase + MaxNodes + foreign_slot_prefix[r];
-            if(!let_wire_plan_stream(stream, rcount, runits, slot_base, r, hdrs, hcount, blocks))
-            {
-                printf("LET install: the stream from rank %d (%d records in %d units, %d subtree headers) is malformed or "
-                       "its headers overlap, on rank %d; stopping.\n", r, rcount, runits, hcount, ThisTask);
-                fflush(stdout);
-                return LET_UNPACK_INTERNAL;
-            }
-        }
-        recv_units_total = unit_off;
-        if(hdr_scan != recv_hdr_count_total)
-        {
-            printf("LET install: %d subtree headers received but the senders' counts add to %d, on rank %d; stopping.\n",
-                   recv_hdr_count_total, hdr_scan, ThisTask);
+            printf("LET install: rank %d sent no records but %d units and %d headers to rank %d; stopping.\n",
+                   r, runits, hcount, ThisTask);
             fflush(stdout);
             return LET_UNPACK_INTERNAL;
         }
-        /* Every record is mirrored as it is decoded, so the mirror must hold every slot of the import: the build
-         * acquired it and the exchange grew it to the foreign storage, so a shortfall here is internal. */
-        struct gpu_gravity_tree_soa_t *mirror = gpu_gravity_tree_soa();
-        if(!blocks.empty() && (!mirror || !mirror->center || !mirror->foreign_leaf_tag
-                               || (long long) gpu_gravity_tree_capacity() < (long long) MaxNodes + AllocatedForeignNodes
-                               || mirror->foreign_leaf_cap < AllocatedForeignNodes))
-        {
-            printf("LET install: rank %d has no device mirror for its %d foreign slots (mirror %s, %d slots for %d local + foreign, "
-                   "identity mirror %d); stopping.\n", ThisTask, AllocatedForeignNodes, (mirror && mirror->center) ? "present" : "absent",
-                   gpu_gravity_tree_capacity(), MaxNodes + AllocatedForeignNodes, (mirror && mirror->foreign_leaf_tag) ? mirror->foreign_leaf_cap : 0);
-            fflush(stdout);
-            return LET_UNPACK_INTERNAL;
-        }
-        long long bad = -2;
+        return LET_OK;
+    }
+    /* This sender's slots come from the prefix over the receive counts, not from arrival or
+     * round order. The storage was checked against that same complete receive vector (and grown
+     * to it if short), so a shortfall here is an internal inconsistency rather than a retryable
+     * index-range overflow. */
+    if((long long) foreign_slot_prefix[r] + (long long) rcount > (long long) AllocatedForeignNodes)
+    {
+        printf("LET install FATAL: sender %d needs foreign slots up to %lld but only %d are allocated (rank %d).\n",
+               r, (long long) foreign_slot_prefix[r] + (long long) rcount, AllocatedForeignNodes, ThisTask);
+        fflush(stdout);
+        return LET_UNPACK_INTERNAL;
+    }
+    const int slot_base = All.TreeNodeIndexBase + MaxNodes + foreign_slot_prefix[r];
+    if(!let_wire_plan_stream(stream, rcount, runits, slot_base, r, hdrs, hcount, blocks_out))
+    {
+        printf("LET install: the stream from rank %d (%d records in %d units, %d subtree headers) is malformed or "
+               "its headers overlap, on rank %d; stopping.\n", r, rcount, runits, hcount, ThisTask);
+        fflush(stdout);
+        return LET_UNPACK_INTERNAL;
+    }
+    return LET_OK;
+}
+
+static let_exchange_status_t let_install_planned_blocks(
+    const unsigned char *recv_buf, size_t recv_units_total,
+    const int *recv_count_per_rank,
+    const struct LETSubtreeHeader *recv_hdr_buf,
+    const int *recv_hdr_count_per_rank,
+    const int *foreign_slot_prefix,
+    const std::vector<struct let_decode_block> &blocks)
+{
+    struct gpu_gravity_tree_soa_t *mirror = gpu_gravity_tree_soa();
+    if(!blocks.empty() && (!mirror || !mirror->center || !mirror->foreign_leaf_tag
+                           || (long long) gpu_gravity_tree_capacity() < (long long) MaxNodes + AllocatedForeignNodes
+                           || mirror->foreign_leaf_cap < AllocatedForeignNodes))
+    {
+        printf("LET install: rank %d has no device mirror for its %d foreign slots (mirror %s, %d slots for %d local + foreign, "
+               "identity mirror %d); stopping.\n", ThisTask, AllocatedForeignNodes, (mirror && mirror->center) ? "present" : "absent",
+               gpu_gravity_tree_capacity(), MaxNodes + AllocatedForeignNodes, (mirror && mirror->foreign_leaf_tag) ? mirror->foreign_leaf_cap : 0);
+        fflush(stdout);
+        return LET_UNPACK_INTERNAL;
+    }
+    long long bad = -2;
 #if defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE
-        /* On the device where the tree passes run there: the planned blocks as offsets into the receive buffer, which the
-           device copies once for the pass (its extent: the received units) and frees after it. */
-        if(!blocks.empty())
+    if(!blocks.empty())
+    {
+        std::vector<struct let_install_block> dev_blocks(blocks.size());
+        for(size_t k = 0; k < blocks.size(); k++)
         {
-            std::vector<struct let_install_block> dev_blocks(blocks.size());
-            for(size_t k = 0; k < blocks.size(); k++)
-            {
-                const struct let_decode_block &b = blocks[k];
-                dev_blocks[k] = {(long long)(b.kinds - recv_buf), (long long)(b.payload - recv_buf), (long long)(b.end - recv_buf),
-                                 b.sender, b.rcount, b.j0, b.j1, b.slot_base, b.lo, b.hi, b.exit_to};
-            }
-            struct let_wire_kind_sizes kind_sizes = {{0, 0, 0, 0, 0}};
-            kind_sizes.bytes[LET_WIRE_KIND_FULL]       = (int) let_wire_record_bytes(LET_WIRE_KIND_FULL);
-            kind_sizes.bytes[LET_WIRE_KIND_LEAF]       = (int) let_wire_record_bytes(LET_WIRE_KIND_LEAF);
-            kind_sizes.bytes[LET_WIRE_KIND_LEAF_PLAIN] = (int) let_wire_record_bytes(LET_WIRE_KIND_LEAF_PLAIN);
-            kind_sizes.bytes[LET_WIRE_KIND_LEAF_RT]    = (int) let_wire_record_bytes(LET_WIRE_KIND_LEAF_RT);
-            bad = gpu_let_install_blocks(recv_buf, recv_units_total * LET_WIRE_UNIT_BYTES, dev_blocks.data(), (int) dev_blocks.size(),
-                                         (integertime) All.Ti_Current, kind_sizes,
+            const struct let_decode_block &b = blocks[k];
+            dev_blocks[k] = {(long long)(b.kinds - recv_buf), (long long)(b.payload - recv_buf), (long long)(b.end - recv_buf),
+                             b.sender, b.rcount, b.j0, b.j1, b.slot_base, b.lo, b.hi, b.exit_to};
+        }
+        struct let_wire_kind_sizes kind_sizes = {{0, 0, 0, 0, 0}};
+        kind_sizes.bytes[LET_WIRE_KIND_FULL]       = (int) let_wire_record_bytes(LET_WIRE_KIND_FULL);
+        kind_sizes.bytes[LET_WIRE_KIND_LEAF]       = (int) let_wire_record_bytes(LET_WIRE_KIND_LEAF);
+        kind_sizes.bytes[LET_WIRE_KIND_LEAF_PLAIN] = (int) let_wire_record_bytes(LET_WIRE_KIND_LEAF_PLAIN);
+        kind_sizes.bytes[LET_WIRE_KIND_LEAF_RT]    = (int) let_wire_record_bytes(LET_WIRE_KIND_LEAF_RT);
+        bad = gpu_let_install_blocks(recv_buf, recv_units_total * LET_WIRE_UNIT_BYTES, dev_blocks.data(), (int) dev_blocks.size(),
+                                     (integertime) All.Ti_Current, kind_sizes,
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
-                                         ForeignLeafIDCap);
+                                     ForeignLeafIDCap);
 #else
-                                         0);
+                                     0);
 #endif
-        }
+    }
 #endif
-        if(bad == -2)   /* the host install: no device pass asked for, or none could be had */
-        {
-            let_install_sink sink = {mirror};
-            bad = let_wire_decode_blocks(blocks, sink);
-        }
-        if(bad >= 0)
-        {
-            const struct let_decode_block &b = blocks[(size_t) bad];
-            let_discard_sink discard;
-            int j = -1, sib = LET_WIRE_EXIT, next = LET_WIRE_EXIT;
-            let_wire_decode_block(b, discard, &j, &sib, &next);
-            if(sib == LET_WIRE_EXIT && next == LET_WIRE_EXIT)
-                printf("LET install: record %d from rank %d could not be decoded on rank %d; stopping.\n", j, b.sender, ThisTask);
-            else
-                printf("LET install: record %d from rank %d links outside its subtree's records %d..%d of %d (sibling %d, "
-                       "nextnode %d; %d marks an exit) on rank %d; stopping.\n", j, b.sender, b.lo, b.hi - 1, b.rcount, sib, next,
-                       LET_WIRE_EXIT, ThisTask);
-            fflush(stdout);
-            return LET_UNPACK_INTERNAL;
-        }
+    if(bad == -2)
+    {
+        let_install_sink sink = {mirror};
+        bad = let_wire_decode_blocks(blocks, sink);
+    }
+    if(bad >= 0)
+    {
+        const struct let_decode_block &b = blocks[(size_t) bad];
+        let_discard_sink discard;
+        int j = -1, sib = LET_WIRE_EXIT, next = LET_WIRE_EXIT;
+        let_wire_decode_block(b, discard, &j, &sib, &next);
+        if(sib == LET_WIRE_EXIT && next == LET_WIRE_EXIT)
+            printf("LET install: record %d from rank %d could not be decoded on rank %d; stopping.\n", j, b.sender, ThisTask);
+        else
+            printf("LET install: record %d from rank %d links outside its subtree's records %d..%d of %d (sibling %d, "
+                   "nextnode %d; %d marks an exit) on rank %d; stopping.\n", j, b.sender, b.lo, b.hi - 1, b.rcount, sib, next,
+                   LET_WIRE_EXIT, ThisTask);
+        fflush(stdout);
+        return LET_UNPACK_INTERNAL;
     }
 
-    /* Pass 2, sender by sender, now that every record is in, linked and mirrored: point each subtree's local
-     * topleaf at the subtree's root (AoS + SoA). */
-    int hdr_off  = 0;     /* running offset into recv_hdr_buf (per-sender) */
+    int hdr_off = 0;
     for(int r = 0; r < NTask; r++)
     {
         const int rcount = recv_count_per_rank[r];
         const int hcount = recv_hdr_count_per_rank[r];
-        if(rcount == 0) {continue;}   /* and then no headers either, checked above */
+        if(rcount == 0) {continue;}
         const int slot_base = All.TreeNodeIndexBase + MaxNodes + foreign_slot_prefix[r];
         for(int hh = 0; hh < hcount; hh++)
         {
@@ -3734,9 +3735,8 @@ extern "C" let_exchange_status_t let_unpack_and_install(const unsigned char *rec
 
         Numforeignnodes += rcount;
         if((long long) Numforeignnodes > Numforeignnodes_highwater) {Numforeignnodes_highwater = Numforeignnodes;}
-        hdr_off  += hcount;
+        hdr_off += hcount;
     }
-
     return LET_OK;
 }
 
@@ -4128,10 +4128,10 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     /* Released only after every pack's growth is in, so the peak the ledger keeps includes the scratch. */
     for(int t = 0; t < g_pack_ctx_n; t++) {if(g_pack_ctx[t].wire_released_bytes > 0) {gizmo_let_wire_grow(-g_pack_ctx[t].wire_released_bytes);}}
 
-    /* Exchange + install (let_exchange_nodes inlines let_unpack_and_install
-     * to keep mymalloc LIFO discipline correct). Runs on ALL ranks even after a
-     * local pack OOM (failed ranks carry zero send counts) so the Alltoallv stays
-     * matched; the nonzero status drains via the caller after this returns. */
+    /* Exchange + install (let_exchange_nodes inlines per-sender planning and
+     * batched install to keep mymalloc LIFO discipline correct). Runs on ALL ranks
+     * even after a local pack OOM (failed ranks carry zero send counts) so the
+     * exchange stays matched; the nonzero status drains via the caller after return. */
     /* Every rank has now packed, so the malformed-singleton counts are final.  Reduced here rather
      * than earlier: the only writer is pack_recurse, which runs in the loop above, and a check that
      * precedes its writer reads zero forever. */

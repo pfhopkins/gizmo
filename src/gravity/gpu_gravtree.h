@@ -97,6 +97,10 @@ int  gpu_gravtree_packet_failure_reasons(void);
  * number of successfully walked targets. */
 int gpu_ewald_walk_primary(void);
 
+/* Invalidate the GPU gravity walk's compact source-emitter index cache after
+ * an in-place particle type conversion (called from force_tree_note_type_presence). */
+void gpu_grav_invalidate_source_emitters(void);
+
 #ifdef __cplusplus
 }
 

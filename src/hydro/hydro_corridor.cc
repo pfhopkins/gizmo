@@ -354,6 +354,7 @@ static void corridor_refresh(const char *stage, bool values_current, const struc
 
 void gizmo_hydro_corridor_end(void)
 {
+    nlr_mode_a_hbm_mirror_release();
     g_corridor_mode      = GizmoHydroCorridorMode::UNSET;
     g_corridor_csr_valid = false;
     g_mg_step            = false;

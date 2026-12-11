@@ -125,3 +125,7 @@
 #define TAG_MODE_D_QUERY_SEGMENT     (TAG_MODE_B_BASE + 5)
 #define TAG_MODE_D_REPLY_SEGMENT     (TAG_MODE_B_BASE + 6)
 
+/* LET non-blocking P2P exchange tags (distinct from Mode B/D and SUBFIND). */
+#define TAG_LET_UNITS                310
+#define TAG_LET_HDRS                 311
+

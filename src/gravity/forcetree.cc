@@ -26,6 +26,7 @@
 #include "../structure/subfind/subfind.h"
 #endif
 #include "gpu_gravity_tree.h"
+#include "gpu_gravtree.h"
 #include "gpu_peano_walk.h"
 #include "gpu_topology_build.h"
 #include "gpu_topology_finalize.h"
@@ -1824,6 +1825,7 @@ void force_tree_note_type_presence(int particle)
     /* The device leaf mirror holds every slot's type, so it is told whether or not a standing tree needs its node
      * bits -- bounded by the tree's slots, not NumPart: a spawned child is inserted before NumPart counts it. */
     if(particle >= 0 && particle < All.TreeParticleSlots) {gizmo_mark_type_dirty(particle);}
+    gpu_grav_invalidate_source_emitters();
     if(particle >= 0 && particle < NumPart && P[particle].Type != 0) {gpu_sidx_notify_member_lost(particle);}
     else {gpu_sidx_notify_owned_changed();}
     if(!force_tree_is_allocated() || particle < 0 || particle >= All.TreeParticleSlots) {return;}

@@ -205,6 +205,7 @@ void nlr_mode_d_packet_workspace_release(void); /* the tree is freed (or the run
 void nlr_mode_d_packet_tree_rebuilt(void);       /* a tree is being built: the packet walk's top-level order is no longer known */
 void nlr_mode_b_sym_step_cache_invalidate(void); /* O(1) epoch bump invalidating the cross-call Mode-B symmetric neighbor cache */
 void nlr_mode_b_sym_step_cache_release(void);    /* shutdown cleanup: release host buffers owned by the Mode-B symmetric neighbor cache */
+void nlr_mode_a_hbm_mirror_release(void);        /* hydro-corridor / shutdown cleanup: release corridor-scoped Mode-A HBM gas mirror */
 
 /* Build GPU-accelerated CSR neighbor list.
    If cached_idx is non-NULL and valid, reuses its tiles+BVH.

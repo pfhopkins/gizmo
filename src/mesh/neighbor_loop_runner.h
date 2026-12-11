@@ -354,6 +354,7 @@ enum class ModeBEvalOMP : int {
 struct NeighborLoopDeviceContextBase {
     struct particle_data *P;
     struct gas_cell_data *CellP;
+    struct particle_data *P_write = nullptr;   /* canonical live P when P/CellP point to a read-only HBM mirror */
     int                   num_total;
 
     /* Set by a Spec's populate_device_context when it could not obtain one of
@@ -529,6 +530,22 @@ struct nlr_spec_modeb_envelope_iter_cache<
 template <typename Spec>
 inline constexpr bool nlr_spec_modeb_envelope_iter_cache_v =
     nlr_spec_modeb_envelope_iter_cache<Spec>::value;
+
+/* Opt-in Mode-A read-only HBM gas mirror: when true and particle storage lives
+ * in host system memory (GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY=1), run_mode_a
+ * may stage the live gas slices of P[] and CellP[] into device HBM for the
+ * duration of the pair kernel while keeping ctx.P_write bound to canonical P[]
+ * for any side-channel particle writes (e.g. wakeup). */
+template <typename Spec, typename = void>
+struct nlr_spec_mode_a_hbm_ro_mirror : std::false_type {};
+
+template <typename Spec>
+struct nlr_spec_mode_a_hbm_ro_mirror<
+    Spec, std::enable_if_t<Spec::mode_a_hbm_ro_mirror>> : std::true_type {};
+
+template <typename Spec>
+inline constexpr bool nlr_spec_mode_a_hbm_ro_mirror_v =
+    nlr_spec_mode_a_hbm_ro_mirror<Spec>::value;
 
 template <typename Spec>
 constexpr ModeBEvalOMP nlr_spec_modeb_eval_omp() {

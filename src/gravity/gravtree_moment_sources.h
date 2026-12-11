@@ -75,6 +75,38 @@ struct gravtree_source_inputs_t {
 #define GRAVTREE_FILL_SINK_LUM_BOL(mdot,mass,p,P) sink_lum_bol((mdot),(mass),(p))
 #endif
 
+/* Conservative candidate-type predicate: whether particle type `ptype` can
+ * ever produce a nonzero gravity-tree source payload under the active
+ * compile-time modules. Mirrors the exact type gates in rt_functions.h,
+ * cosmic_ray_functions.h, and gravtree_fill_particle_source_inputs() below so
+ * the device compact emitter cache skips non-emitting types without dropping
+ * any real source. */
+GRAVTREE_FILL_DECOR bool
+gravtree_particle_type_can_emit(int ptype, int comoving_on)
+{
+    if(ptype < 0 || ptype >= 6) {return false;}
+#ifdef RT_USE_GRAVTREE
+    if((1 << ptype) & (RT_SOURCES)) {
+        if(ptype >= 4) {return true;}
+#if defined(RADTRANSFER) || defined(NUCLEAR_NETWORK_NEUTRINOS)
+        if(ptype == 0) {return true;}
+#endif
+#ifdef GALSF
+        if(is_galsf_stellar_candidate_type(ptype, comoving_on)) {return true;}
+#endif
+    }
+#else
+    (void) comoving_on;
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+    if(ptype == 5) {return true;}
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    if(ptype == 4 || ptype == 5) {return true;}
+#endif
+    return false;
+}
+
 /* Fill *out using the EXACT gates the live gravity precomputes use.  Only the
  * cheap validity scalars are initialised unconditionally; array payloads are
  * written only inside an active section, and the caller mirrors that by using

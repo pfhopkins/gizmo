@@ -515,6 +515,13 @@ static void grav_leaf_pack_release_(void)
     return g_grav_leaf_pack;
 }
 
+static long long g_grav_emitter_epoch = 0;
+
+extern "C" void gpu_grav_invalidate_source_emitters(void)
+{
+    g_grav_emitter_epoch++;
+}
+
 #if defined(RT_USE_GRAVTREE) || defined(SINK_PHOTONMOMENTUM) || defined(COSMIC_RAY_SUBGRID_LEBRON)
 static int g_grav_src_cap = 0;
 #ifdef RT_USE_GRAVTREE
@@ -551,8 +558,49 @@ static inline void grav_src_free_(void *p)
 #endif
 }
 
+static int  *g_grav_emitter_idx        = NULL;
+static int   g_grav_emitter_cap        = 0;
+static int   g_grav_emitter_n          = 0;
+static int  *g_grav_emitter_count_dev  = NULL;
+static bool  g_grav_emitter_valid      = false;
+static long  g_grav_emitter_tree_gen   = -1;
+static long  g_grav_emitter_skip_gen   = -1;
+static int   g_grav_emitter_npart      = -1;
+static int   g_grav_emitter_ngas       = -1;
+static long long g_grav_emitter_epoch_seen = -1;
+
+static void grav_emitter_cache_release_(void)
+{
+    if(g_grav_emitter_idx) {grav_dev_free_(g_grav_emitter_idx); g_grav_emitter_idx = NULL;}
+    if(g_grav_emitter_count_dev) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_grav_emitter_count_dev); g_grav_emitter_count_dev = NULL;}
+    g_grav_emitter_cap = 0;
+    g_grav_emitter_n = 0;
+    g_grav_emitter_valid = false;
+    g_grav_emitter_tree_gen = -1;
+    g_grav_emitter_skip_gen = -1;
+    g_grav_emitter_npart = -1;
+    g_grav_emitter_ngas = -1;
+    g_grav_emitter_epoch_seen = -1;
+}
+
+static bool grav_emitter_cache_ensure_(int want_cap)
+{
+    if(want_cap < 4096) {want_cap = 4096;}
+    if(!g_grav_emitter_count_dev) {
+        g_grav_emitter_count_dev = (int *) gizmo_gpu_alloc_shared(sizeof(int), "grav_emitter_count");
+        if(!g_grav_emitter_count_dev) {return false;}
+    }
+    if(g_grav_emitter_cap >= want_cap && g_grav_emitter_idx != NULL) {return true;}
+    if(g_grav_emitter_idx) {grav_dev_free_(g_grav_emitter_idx); g_grav_emitter_idx = NULL; g_grav_emitter_cap = 0;}
+    g_grav_emitter_idx = (int *) grav_dev_alloc_((size_t) want_cap * sizeof(int));
+    if(!g_grav_emitter_idx) {return false;}
+    g_grav_emitter_cap = want_cap;
+    return true;
+}
+
 static void grav_source_buffers_release_(void)
 {
+    grav_emitter_cache_release_();
 #ifdef RT_USE_GRAVTREE
 #ifdef CHIMES_STELLAR_FLUXES
     if(g_grav_src_lum_ion) {grav_src_free_(g_grav_src_lum_ion); g_grav_src_lum_ion = NULL;}
@@ -594,6 +642,7 @@ static int grav_source_buffers_acquire_(int npart)
     if(!g_grav_cr_inject) {grav_source_buffers_release_(); return 913211;}
 #endif
     g_grav_src_cap = npart;
+    g_grav_emitter_valid = false;
     return 0;
 }
 #endif /* RT_USE_GRAVTREE || SINK_PHOTONMOMENTUM || COSMIC_RAY_SUBGRID_LEBRON */
@@ -3855,6 +3904,62 @@ static int gpu_grav_answer_node_claims(integertime ti, const char *walk)
     return 1;
 }
 
+#if defined(GRAVTREE_SOURCE_LAZY_SUPPORTED) && (defined(RT_USE_GRAVTREE) || defined(SINK_PHOTONMOMENTUM) || defined(COSMIC_RAY_SUBGRID_LEBRON))
+/* Single per-particle source-fill helper shared by gpu_grav_fill_source_inputs_device()
+ * and the primary walk's fused / compact source fill below. */
+KOKKOS_INLINE_FUNCTION static void grav_fill_one_source_(
+    int p, struct particle_data *P_dev, struct gas_cell_data *CellP_dev,
+    MyFloat *d_src_lum, double *d_src_lum_G0, double *d_src_lum_ion,
+    MyFloat *d_bh_lum, Vec3<MyFloat> *d_bh_angle, MyFloat *d_cr_inject)
+{
+    struct gravtree_source_inputs_t in;
+    gravtree_fill_particle_source_inputs(p, P_dev, CellP_dev, &in);
+#ifdef RT_USE_GRAVTREE
+    const long base_rt = (long) p * N_RT_FREQ_BINS;
+    if(in.rt_active) {
+        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {d_src_lum[base_rt + kf] = in.src_lum[kf];}
+#ifdef CHIMES_STELLAR_FLUXES
+        const long base_ch = (long) p * CHIMES_LOCAL_UV_NBINS;
+        for(int kf = 0; kf < CHIMES_LOCAL_UV_NBINS; kf++) {
+            d_src_lum_G0[base_ch + kf]  = in.src_lum_G0[kf];
+            d_src_lum_ion[base_ch + kf] = in.src_lum_ion[kf];
+        }
+#endif
+    } else {
+        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {d_src_lum[base_rt + kf] = (MyFloat) 0;}
+#ifdef CHIMES_STELLAR_FLUXES
+        const long base_ch = (long) p * CHIMES_LOCAL_UV_NBINS;
+        for(int kf = 0; kf < CHIMES_LOCAL_UV_NBINS; kf++) {
+            d_src_lum_G0[base_ch + kf]  = 0.0;
+            d_src_lum_ion[base_ch + kf] = 0.0;
+        }
+#endif
+    }
+#else
+    (void) d_src_lum;
+#endif
+#ifndef CHIMES_STELLAR_FLUXES
+    (void) d_src_lum_G0; (void) d_src_lum_ion;
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+    if(in.bh_active) {
+        d_bh_lum[p]   = in.bh_lum;
+        d_bh_angle[p] = in.bh_angle;
+    } else {
+        d_bh_lum[p]   = (MyFloat) 0;
+        d_bh_angle[p] = Vec3<MyFloat>{(MyFloat) 0, (MyFloat) 0, (MyFloat) 0};
+    }
+#else
+    (void) d_bh_lum; (void) d_bh_angle;
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    d_cr_inject[p] = in.cr_inject;
+#else
+    (void) d_cr_inject;
+#endif
+}
+#endif
+
 /* Shared device-side fill of per-particle RT/sink/CR gravity-tree source inputs.
  * Used by both gpu_gravtree_walk_primary() and gpu_moment_refresh() so source-input
  * physics runs on the GPU without duplicating the GRAVTREE_SOURCE_DEVICE_TU headers. */
@@ -3866,57 +3971,11 @@ int gpu_grav_fill_source_inputs_device(int N, struct particle_data *P_dev, struc
     if(N <= 0) {return 0;}
     GIZMO_GPU_ENSURE_ALL_FRESH();
     Kokkos::parallel_for("grav_fill_sources", Kokkos::RangePolicy<>(0, N), KOKKOS_LAMBDA(const int p) {
-        struct gravtree_source_inputs_t in;
-        gravtree_fill_particle_source_inputs(p, P_dev, CellP_dev, &in);
-#ifdef RT_USE_GRAVTREE
-        const long base_rt = (long) p * N_RT_FREQ_BINS;
-        if(in.rt_active) {
-            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {d_src_lum[base_rt + kf] = in.src_lum[kf];}
-#ifdef CHIMES_STELLAR_FLUXES
-            const long base_ch = (long) p * CHIMES_LOCAL_UV_NBINS;
-            for(int kf = 0; kf < CHIMES_LOCAL_UV_NBINS; kf++) {
-                d_src_lum_G0[base_ch + kf]  = in.src_lum_G0[kf];
-                d_src_lum_ion[base_ch + kf] = in.src_lum_ion[kf];
-            }
-#endif
-        } else {
-            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {d_src_lum[base_rt + kf] = (MyFloat) 0;}
-#ifdef CHIMES_STELLAR_FLUXES
-            const long base_ch = (long) p * CHIMES_LOCAL_UV_NBINS;
-            for(int kf = 0; kf < CHIMES_LOCAL_UV_NBINS; kf++) {
-                d_src_lum_G0[base_ch + kf]  = 0.0;
-                d_src_lum_ion[base_ch + kf] = 0.0;
-            }
-#endif
-        }
-#endif
-#ifdef SINK_PHOTONMOMENTUM
-        if(in.bh_active) {
-            d_bh_lum[p]   = in.bh_lum;
-            d_bh_angle[p] = in.bh_angle;
-        } else {
-            d_bh_lum[p]   = (MyFloat) 0;
-            d_bh_angle[p] = Vec3<MyFloat>{(MyFloat) 0, (MyFloat) 0, (MyFloat) 0};
-        }
-#endif
-#ifdef COSMIC_RAY_SUBGRID_LEBRON
-        d_cr_inject[p] = in.cr_inject;
-#endif
+        grav_fill_one_source_(p, P_dev, CellP_dev, d_src_lum, d_src_lum_G0, d_src_lum_ion,
+                              d_bh_lum, d_bh_angle, d_cr_inject);
     });
     Kokkos::fence("grav_fill_sources");
     gizmo_gpu_check_last_error("grav_fill_sources", N);
-#ifndef RT_USE_GRAVTREE
-    (void) d_src_lum;
-#endif
-#ifndef CHIMES_STELLAR_FLUXES
-    (void) d_src_lum_G0; (void) d_src_lum_ion;
-#endif
-#ifndef SINK_PHOTONMOMENTUM
-    (void) d_bh_lum; (void) d_bh_angle;
-#endif
-#ifndef COSMIC_RAY_SUBGRID_LEBRON
-    (void) d_cr_inject;
-#endif
     return 0;
 #else
     (void) N; (void) P_dev; (void) CellP_dev;
@@ -3928,8 +3987,9 @@ int gpu_grav_fill_source_inputs_device(int N, struct particle_data *P_dev, struc
 
 /* Primary-walk-only fused device fill: populates the 64-byte HBM pre-drifted leaf cache
  * (d_leaf_pack) and, when eager device source inputs are active, the RT/sink/CR dense
- * arrays in a single pass over P_dev[0..N-1]. Keeps gpu_grav_fill_source_inputs_device()
- * untouched as the source-input-only ABI used by gpu_moment_refresh.cc. */
+ * arrays in a single pass over P_dev[0..N-1] (or over the cached compact emitter list
+ * when d_leaf_pack is inactive). Keeps gpu_grav_fill_source_inputs_device() untouched
+ * as the source-input-only ABI used by gpu_moment_refresh.cc. */
 static void gpu_grav_fill_walk_sources_and_leaf_pack_(
     int N, struct particle_data *P_dev, struct gas_cell_data *CellP_dev,
     integertime ti_curr, const struct DriftKickTableView &tables,
@@ -3944,6 +4004,37 @@ static void gpu_grav_fill_walk_sources_and_leaf_pack_(
     if(N <= 0 || (!d_leaf_pack && !fill_sources)) {return;}
     GIZMO_GPU_ENSURE_ALL_FRESH();
 #if defined(GRAVTREE_SOURCE_LAZY_SUPPORTED) && (defined(RT_USE_GRAVTREE) || defined(SINK_PHOTONMOMENTUM) || defined(COSMIC_RAY_SUBGRID_LEBRON))
+    const long tree_gen = force_treebuild_generation();
+    const bool use_emitter_cache = !gizmo_gpu_default_space_is_host() && (N >= 8192) && (g_grav_emitter_skip_gen != tree_gen);
+    const bool emitter_hit =
+        use_emitter_cache
+        && g_grav_emitter_valid
+        && g_grav_emitter_tree_gen == tree_gen
+        && g_grav_emitter_npart == N
+        && g_grav_emitter_ngas == N_gas
+        && g_grav_emitter_epoch_seen == g_grav_emitter_epoch;
+
+    if(fill_sources && !d_leaf_pack && emitter_hit) {
+        if(g_grav_emitter_n > 0) {
+            const int *d_eidx = g_grav_emitter_idx;
+            Kokkos::parallel_for("grav_fill_sources_compact", Kokkos::RangePolicy<>(0, g_grav_emitter_n), KOKKOS_LAMBDA(const int k) {
+                grav_fill_one_source_(d_eidx[k], P_dev, CellP_dev, d_src_lum, d_src_lum_G0, d_src_lum_ion,
+                                      d_bh_lum, d_bh_angle, d_cr_inject);
+            });
+            Kokkos::fence("grav_fill_sources_compact");
+            gizmo_gpu_check_last_error("grav_fill_sources_compact", g_grav_emitter_n);
+        }
+        return;
+    }
+
+    const bool record_emitters = fill_sources && use_emitter_cache && !emitter_hit
+                                 && grav_emitter_cache_ensure_((g_grav_emitter_cap > N / 16) ? g_grav_emitter_cap : (N / 16));
+    int *d_eidx = record_emitters ? g_grav_emitter_idx : NULL;
+    int *d_ecnt = record_emitters ? g_grav_emitter_count_dev : NULL;
+    const int ecap = record_emitters ? g_grav_emitter_cap : 0;
+    const int comoving_on = All.ComovingIntegrationOn;
+    if(record_emitters) {*d_ecnt = 0;}
+
     if(fill_sources && d_leaf_pack) {
         Kokkos::parallel_for("grav_fill_sources_and_leaves", Kokkos::RangePolicy<>(0, N), KOKKOS_LAMBDA(const int p) {
             gpu_grav_leaf_pack_fill_one(p, P_dev, CellP_dev, ti_curr, tables,
@@ -3951,50 +4042,47 @@ static void gpu_grav_fill_walk_sources_and_leaf_pack_(
                                         hermite_state,
 #endif
                                         d_leaf_pack);
-            struct gravtree_source_inputs_t in;
-            gravtree_fill_particle_source_inputs(p, P_dev, CellP_dev, &in);
-#ifdef RT_USE_GRAVTREE
-            const long base_rt = (long) p * N_RT_FREQ_BINS;
-            if(in.rt_active) {
-                for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {d_src_lum[base_rt + kf] = in.src_lum[kf];}
-#ifdef CHIMES_STELLAR_FLUXES
-                const long base_ch = (long) p * CHIMES_LOCAL_UV_NBINS;
-                for(int kf = 0; kf < CHIMES_LOCAL_UV_NBINS; kf++) {
-                    d_src_lum_G0[base_ch + kf]  = in.src_lum_G0[kf];
-                    d_src_lum_ion[base_ch + kf] = in.src_lum_ion[kf];
-                }
-#endif
-            } else {
-                for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {d_src_lum[base_rt + kf] = (MyFloat) 0;}
-#ifdef CHIMES_STELLAR_FLUXES
-                const long base_ch = (long) p * CHIMES_LOCAL_UV_NBINS;
-                for(int kf = 0; kf < CHIMES_LOCAL_UV_NBINS; kf++) {
-                    d_src_lum_G0[base_ch + kf]  = 0.0;
-                    d_src_lum_ion[base_ch + kf] = 0.0;
-                }
-#endif
+            grav_fill_one_source_(p, P_dev, CellP_dev, d_src_lum, d_src_lum_G0, d_src_lum_ion,
+                                  d_bh_lum, d_bh_angle, d_cr_inject);
+            if(d_eidx && gravtree_particle_type_can_emit((int) P_dev[p].Type, comoving_on)) {
+                const int slot = Kokkos::atomic_fetch_add(d_ecnt, 1);
+                if(slot < ecap) {d_eidx[slot] = p;}
             }
-#endif
-#ifdef SINK_PHOTONMOMENTUM
-            if(in.bh_active) {
-                d_bh_lum[p]   = in.bh_lum;
-                d_bh_angle[p] = in.bh_angle;
-            } else {
-                d_bh_lum[p]   = (MyFloat) 0;
-                d_bh_angle[p] = Vec3<MyFloat>{(MyFloat) 0, (MyFloat) 0, (MyFloat) 0};
-            }
-#endif
-#ifdef COSMIC_RAY_SUBGRID_LEBRON
-            d_cr_inject[p] = in.cr_inject;
-#endif
         });
         Kokkos::fence("grav_fill_sources_and_leaves");
         gizmo_gpu_check_last_error("grav_fill_sources_and_leaves", N);
-        return;
+    } else if(fill_sources) {
+        Kokkos::parallel_for("grav_fill_sources_full", Kokkos::RangePolicy<>(0, N), KOKKOS_LAMBDA(const int p) {
+            grav_fill_one_source_(p, P_dev, CellP_dev, d_src_lum, d_src_lum_G0, d_src_lum_ion,
+                                  d_bh_lum, d_bh_angle, d_cr_inject);
+            if(d_eidx && gravtree_particle_type_can_emit((int) P_dev[p].Type, comoving_on)) {
+                const int slot = Kokkos::atomic_fetch_add(d_ecnt, 1);
+                if(slot < ecap) {d_eidx[slot] = p;}
+            }
+        });
+        Kokkos::fence("grav_fill_sources_full");
+        gizmo_gpu_check_last_error("grav_fill_sources_full", N);
     }
     if(fill_sources) {
-        (void) gpu_grav_fill_source_inputs_device(N, P_dev, CellP_dev, d_src_lum, d_src_lum_G0,
-                                                  d_src_lum_ion, d_bh_lum, d_bh_angle, d_cr_inject);
+        if(record_emitters) {
+            const int n_emit = *d_ecnt;
+            if(n_emit <= ecap && n_emit <= N / 2) {
+                g_grav_emitter_n          = n_emit;
+                g_grav_emitter_tree_gen   = tree_gen;
+                g_grav_emitter_npart      = N;
+                g_grav_emitter_ngas       = N_gas;
+                g_grav_emitter_epoch_seen = g_grav_emitter_epoch;
+                g_grav_emitter_valid      = true;
+            } else if(n_emit > N / 2) {
+                g_grav_emitter_valid    = false;
+                g_grav_emitter_skip_gen = tree_gen;
+            } else {
+                g_grav_emitter_valid = false;
+                int next_cap = n_emit + n_emit / 4 + 1024;
+                if(next_cap > N / 2) {next_cap = N / 2;}
+                (void) grav_emitter_cache_ensure_(next_cap);
+            }
+        }
         return;
     }
 #else

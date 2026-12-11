@@ -3369,6 +3369,7 @@ void gizmo_kokkos_finalize(void)
     gx_mode_d_staging_release();
     nlr_mode_d_packet_workspace_release();
     nlr_mode_b_sym_step_cache_release();
+    nlr_mode_a_hbm_mirror_release();
     gx_top_leaf_map_release();
     gx_motion_target_release();
     force_tree_release_retained();
