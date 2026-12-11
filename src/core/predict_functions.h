@@ -187,3 +187,37 @@ struct box_wrap_x_folds box_wrap_position_to_primary_image(Vec3<MyDouble> &pos)
 #endif
     return folds;
 }
+
+#ifdef MAGNETIC
+/* Pure value-taking face-area closure limiter for DtB/DtPhi (SSOT shared by
+ * host core/predict.cc::Get_DtB_FaceArea_Limiter and device fused hydro_final). */
+static KOKKOS_INLINE_FUNCTION
+double Get_DtB_FaceArea_Limiter_vals(double dt_entr, double mass, double density,
+                                     double pressure, double kernel_radius,
+                                     const Vec3<double>& BPred, const Vec3<double>& DtB,
+                                     const Vec3<double>& Face_Area)
+{
+#ifdef HYDRO_SPH
+    (void)dt_entr; (void)mass; (void)density; (void)pressure; (void)kernel_radius;
+    (void)BPred; (void)DtB; (void)Face_Area;
+    return 1.0;
+#else
+    Vec3<double> dB = DtB * (dt_entr / All.cf_atime);
+    double dBmag = dB.norm(), Bmag = BPred.norm();
+    double P_BV_units = sqrt(2. * pressure * All.cf_a3inv) * mass / density / All.cf_a2inv;
+    double Bmag_max = DMAX(Bmag, DMIN(P_BV_units, 10. * Bmag));
+    double area_sum = fabs(Face_Area[0]) + fabs(Face_Area[1]) + fabs(Face_Area[2]);
+    double area_norm = Get_Particle_Expected_Area(kernel_radius * All.cf_atime);
+    if(area_norm > 0) {
+        const double area_norm_min_threshold = 0.001;
+        const double area_norm_weight = 200.0;
+        if(area_sum / area_norm > area_norm_min_threshold) {
+            double tol = (All.CourantFac / 0.2) * DMAX(0.01, area_norm / (area_norm_weight * area_sum));
+            tol *= Bmag_max;
+            if(dBmag > tol) { return tol / dBmag; }
+        }
+    }
+    return 1.0;
+#endif
+}
+#endif /* MAGNETIC */

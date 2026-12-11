@@ -152,6 +152,7 @@ int gizmo_device_has_room(size_t bytes, double fraction)
     trimmed |= transport_substep_kick_pool_trim_if_idle();
     trimmed |= transport_substep_geom_pool_trim_if_idle();
     trimmed |= gradients_dev_pool_trim_if_idle();
+    trimmed |= hydro_final_dev_pool_trim_if_idle();
     if(trimmed) {
         free_bytes = 0; total_bytes = 0;
         if(!gizmo_gpu_device_memory(&free_bytes, &total_bytes)) {return 1;}

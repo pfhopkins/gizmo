@@ -64,6 +64,48 @@
  * accessors; misordered includes must compile-fail loudly, not silently
  * resolve to host-only `inline`. Same convention as neighbor_loop_runner.h. */
 
+/* Compile-time eligibility for Campaign 14 Wave 2 (W2-C) GPU-fused
+ * HydroForceSpec writeback + hydro_final_operations_and_cleanup().
+ * Compact HBM on discrete GPUs (device_reads_in_place()==0, zero XNACK) and
+ * zero-copy in-place on coherent GPUs (device_reads_in_place()==1). Excludes
+ * optional host-only / post-reverse-comm branches cleanly. */
+#if !defined(HYDRO_MESHLESS_FINITE_VOLUME) \
+ && !defined(BOX_BND_PARTICLES) \
+ && !defined(EOS_ELASTIC) \
+ && !defined(CHIMES_TURB_DIFF_IONS) \
+ && !defined(GENERAL_RELATIVITY) \
+ && !defined(MHD_BATTERY_MECHANISMS) \
+ && !defined(CBE_INTEGRATOR_ON_GAS_MESH) \
+ && !defined(COSMIC_RAY_FLUID) \
+ && !defined(COSMIC_RAY_SUBGRID_LEBRON) \
+ && !defined(GALSF_ISMDUSTCHEM_MODEL) \
+ && !defined(GALSF_SUBGRID_WINDS) \
+ && !defined(RT_RADPRESSURE_IN_HYDRO) \
+ && !defined(RT_RAD_PRESSURE_OUTPUT) \
+ && !defined(HYDRO_SPH) \
+ && !defined(RT_EVOLVE_INTENSITIES) \
+ && !defined(RT_OPACITY_FROM_EXPLICIT_GRAINS) \
+ && !defined(NUCLEAR_NETWORK_NEUTRINOS) \
+ && !defined(RT_FREEFREE) \
+ && !defined(GALSF_FB_FIRE_RT_LONGRANGE) \
+ && !(defined(RADTRANSFER) && !defined(RT_INFRARED) && defined(COOL_LOW_TEMPERATURES) && !defined(SINGLE_STAR_SINK_DYNAMICS)) \
+ && !defined(RT_GENERIC_USER_FREQ) \
+ && !(defined(TWO_TEMPERATURE_PLASMA) && (TWO_TEMPERATURE_PLASMA & 4) && defined(CONDUCTION))
+#define GIZMO_HYDRO_FINAL_GPU_FUSED 1
+#else
+#define GIZMO_HYDRO_FINAL_GPU_FUSED 0
+#endif
+
+struct HydroForceAux
+{
+    void  *d_hfinal_in;
+    void  *d_hfinal_out;
+    double fac_mu;
+    int    use_gpu_writeback;
+    int    gpu_in_place;
+    int    gpu_num_active;
+};
+
 /* ============================================================================
  * Per-pair physics types.
  * ========================================================================== */
@@ -181,6 +223,7 @@ struct HydroForceSpec
     using ActiveData    = HydroForceActiveData;
     using AccumData     = struct hydro_data_out;
     using NeighborData  = HydroForceNeighborData;
+    using Aux           = HydroForceAux;
 
     using ScatterData    = NoScatter;
     using IdentityFields = NoIdentity;
@@ -569,6 +612,16 @@ struct HydroForceSpec
     static void apply_active_writeback(const neighbor_loop_args& args,
                                         int active_slot, int i,
                                         const AccumData& accum);
+#if GIZMO_HYDRO_FINAL_GPU_FUSED
+    static bool device_writeback_enabled(const neighbor_loop_args& args, int num_active);
+    static void apply_active_writeback_device(const neighbor_loop_args& args,
+                                              const int *d_active_chunk,
+                                              int chunk_offset,
+                                              int chunk_count,
+                                              const AccumData *d_accums,
+                                              struct particle_data *P_canon,
+                                              struct gas_cell_data *CellP_canon);
+#endif
 
     /* Peer-rank accum merge (Mode B remote). Body in hydro_force_loop.cc:
      * additive for most fields, MAX for MaxSignalVel + MaxShockMachNumber +
