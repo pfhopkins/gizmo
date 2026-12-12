@@ -17,6 +17,7 @@
 #include <vector>
 #include <Kokkos_Core.hpp>
 
+#include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
 #include "../declarations/gpu_dispatch_templates.h"
 #include "ml_engine.h"
@@ -107,14 +108,13 @@ void ml_mlp_sample_grad(const double *w, const MLForceSample &s, double huber_de
         d2h1[i] = -2.0 * t * dt;
     }
 
-    double h2[ML_MLP_H2], dh2[ML_MLP_H2], d2h2[ML_MLP_H2];
+    double dh2[ML_MLP_H2], d2h2[ML_MLP_H2];
     for(int j = 0; j < ML_MLP_H2; j++) {
         double z = b2[j];
         const double *row = W2 + j * ML_MLP_H1;
         for(int i = 0; i < ML_MLP_H1; i++) {z += row[i] * h1[i];}
         const double t = tanh(z);
         const double dt = 1.0 - t * t;
-        h2[j]   = t;
         dh2[j]  = dt;
         d2h2[j] = -2.0 * t * dt;
     }
@@ -234,35 +234,36 @@ void ml_engine_init(void)
 
 void ml_engine_finalize(void)
 {
-    if(!g_inited) {return;}
-    if(g_train_space) {g_train_space->fence();}
-    if(g_event_created) {g_train_event.destroy(); g_event_created = false;}
-    delete g_train_space;
-    g_train_space = nullptr;
+    if(g_inited) {
+        if(g_train_space) {g_train_space->fence();}
+        if(g_event_created) {g_train_event.destroy(); g_event_created = false;}
+        delete g_train_space;
+        g_train_space = nullptr;
 
-    /* Release ALL Kokkos views BEFORE gizmo_kokkos_finalize()! */
-    g_dev_models         = Kokkos::View<MLNeuralPotential*[2], ExecSpace>();
-    g_dev_samples        = Kokkos::View<MLForceSample*, ExecSpace>();
-    g_dev_grad           = Kokkos::View<double*, ExecSpace>();
-    g_dev_adam_m         = Kokkos::View<double*[ML_MLP_NPARAMS], ExecSpace>();
-    g_dev_adam_v         = Kokkos::View<double*[ML_MLP_NPARAMS], ExecSpace>();
-    g_dev_adam_t         = Kokkos::View<int*, ExecSpace>();
-    g_shared_holdout     = Kokkos::View<double*, Kokkos::SharedSpace>();
-    g_host_models_mirror = Kokkos::View<MLNeuralPotential*, Kokkos::HostSpace>();
-    g_host_samples_stage = Kokkos::View<MLForceSample*, Kokkos::HostSpace>();
-    g_host_init_stage    = Kokkos::View<MLNeuralPotential, Kokkos::HostSpace>();
-    g_inited = false;
+        /* Release ALL Kokkos views BEFORE gizmo_kokkos_finalize()! */
+        g_dev_models         = Kokkos::View<MLNeuralPotential*[2], ExecSpace>();
+        g_dev_samples        = Kokkos::View<MLForceSample*, ExecSpace>();
+        g_dev_grad           = Kokkos::View<double*, ExecSpace>();
+        g_dev_adam_m         = Kokkos::View<double*[ML_MLP_NPARAMS], ExecSpace>();
+        g_dev_adam_v         = Kokkos::View<double*[ML_MLP_NPARAMS], ExecSpace>();
+        g_dev_adam_t         = Kokkos::View<int*, ExecSpace>();
+        g_shared_holdout     = Kokkos::View<double*, Kokkos::SharedSpace>();
+        g_host_models_mirror = Kokkos::View<MLNeuralPotential*, Kokkos::HostSpace>();
+        g_host_samples_stage = Kokkos::View<MLForceSample*, Kokkos::HostSpace>();
+        g_host_init_stage    = Kokkos::View<MLNeuralPotential, Kokkos::HostSpace>();
+        g_inited = false;
+    }
 
-    if(g_stat_jobs_submitted > 0) {
-        long long loc[5] = {g_stat_jobs_submitted, g_stat_jobs_skipped_busy,
-                            g_stat_published, g_stat_rejected_holdout, g_stat_adam_steps};
-        long long glob[5] = {0, 0, 0, 0, 0};
-        MPI_Reduce(loc, glob, 5, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
-        if(ThisTask == 0) {
-            printf("ML_ENGINE summary: async_jobs=%lld busy_skips=%lld published=%lld rejected=%lld adam_steps=%lld\n",
-                   glob[0], glob[1], glob[2], glob[3], glob[4]);
-            fflush(stdout);
-        }
+    /* Collective across ALL ranks: rank 0 may have initialized/submitted jobs while
+     * non-root ranks never called ml_engine_init() (prevents MPI_Reduce deadlock). */
+    long long loc[5] = {g_stat_jobs_submitted, g_stat_jobs_skipped_busy,
+                        g_stat_published, g_stat_rejected_holdout, g_stat_adam_steps};
+    long long glob[5] = {0, 0, 0, 0, 0};
+    MPI_Reduce(loc, glob, 5, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+    if(ThisTask == 0 && glob[0] > 0) {
+        printf("ML_ENGINE summary: async_jobs=%lld busy_skips=%lld published=%lld rejected=%lld adam_steps=%lld\n",
+               glob[0], glob[1], glob[2], glob[3], glob[4]);
+        fflush(stdout);
     }
 }
 

@@ -78,14 +78,13 @@ struct MLNeuralPotential
             dh1[i] = 1.0 - t * t;
         }
 
-        double h2[ML_MLP_H2], dh2[ML_MLP_H2];
+        double dh2[ML_MLP_H2];
         double out = b3;
         for(int j = 0; j < ML_MLP_H2; j++) {
             double z = b2[j];
             const double *row = W2 + j * ML_MLP_H1;
             for(int i = 0; i < ML_MLP_H1; i++) {z += row[i] * h1[i];}
             const double t = tanh(z);
-            h2[j]  = t;
             dh2[j] = 1.0 - t * t;
             out += W3[j] * t;
         }
@@ -130,7 +129,7 @@ struct MLNeuralPotential
             d2h1[i] = -2.0 * t * dt;
         }
 
-        double h2[ML_MLP_H2], dh2[ML_MLP_H2], d2h2[ML_MLP_H2];
+        double dh2[ML_MLP_H2], d2h2[ML_MLP_H2];
         double dz2[ML_MLP_H2][3];
         double out = b3;
         for(int j = 0; j < ML_MLP_H2; j++) {
@@ -147,7 +146,6 @@ struct MLNeuralPotential
             }
             const double t = tanh(z);
             const double dt = 1.0 - t * t;
-            h2[j]   = t;
             dh2[j]  = dt;
             d2h2[j] = -2.0 * t * dt;
             dz2[j][0] = g0; dz2[j][1] = g1; dz2[j][2] = g2;
