@@ -1755,7 +1755,7 @@ gpu_grav_evaluate_leaf(const gpu_grav_walk_ctx_t &ctx, int no, const gpu_grav_me
 #endif
 #endif
 #ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
-    pl.dustmass = (in.open.ptype == 0) ? treecol_pixels_dust_mass(no, motion.mass, P_dev, ctx.CellP_dev) : 0;
+    pl.dustmass = (in.open.ptype == 0) ? treecol_pixels_dust_mass(no, src.mass, P_dev, ctx.CellP_dev) : 0;
 #endif
 #ifdef RT_USE_GRAVTREE
     /* Load leaf luminosity only for valid gas targets (mirrors forcetree.cc; the RT
