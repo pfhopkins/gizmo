@@ -5128,6 +5128,12 @@ void domain_assign_load_or_work_balanced(int mode, int multipledomains)
           }
       }
 
+      /* Single-source-of-truth per-quantity normalized score used by both flat and struct-backed paths. */
+      auto score_qty = [&](int q, double v, double &best) {
+          if(quantity_floor[q] >= 1) {return;}
+          const double score = (v / (quantity_total[q] + 1.0e-30) - quantity_floor[q]) / (1 - quantity_floor[q]);
+          if(score > best) {best = score;}
+      };
       /* largest score task t would carry if segment s_out were replaced by segment s_in (s_in < 0: as it stands) */
       auto share_after = [&](int t, int s_out, int s_in) -> double {
           double result = 0;
@@ -5138,32 +5144,19 @@ void domain_assign_load_or_work_balanced(int mode, int multipledomains)
               {
                   const double *so = &seg_q[(size_t) s_out * (size_t) n_quantities];
                   const double *si = &seg_q[(size_t) s_in  * (size_t) n_quantities];
-                  for(int q = 0; q < n_quantities; q++)
-                  {
-                      if(quantity_floor[q] >= 1) {continue;}
-                      double v = tq[q] + (si[q] - so[q]);
-                      double score = (v / (quantity_total[q] + 1.0e-30) - quantity_floor[q]) / (1 - quantity_floor[q]);
-                      if(score > result) {result = score;}
-                  }
+                  for(int q = 0; q < n_quantities; q++) {score_qty(q, tq[q] + (si[q] - so[q]), result);}
               }
               else
               {
-                  for(int q = 0; q < n_quantities; q++)
-                  {
-                      if(quantity_floor[q] >= 1) {continue;}
-                      double score = (tq[q] / (quantity_total[q] + 1.0e-30) - quantity_floor[q]) / (1 - quantity_floor[q]);
-                      if(score > result) {result = score;}
-                  }
+                  for(int q = 0; q < n_quantities; q++) {score_qty(q, tq[q], result);}
               }
           }
           else
           {
               for(int q = 0; q < n_quantities; q++)
               {
-                  if(quantity_floor[q] >= 1) {continue;}
-                  double v = (s_in >= 0) ? task_value(t, q) + (segment_value(s_in, q) - segment_value(s_out, q)) : task_value(t, q);
-                  double score = (v / (quantity_total[q] + 1.0e-30) - quantity_floor[q]) / (1 - quantity_floor[q]);
-                  if(score > result) {result = score;}
+                  const double v = (s_in >= 0) ? task_value(t, q) + (segment_value(s_in, q) - segment_value(s_out, q)) : task_value(t, q);
+                  score_qty(q, v, result);
               }
           }
           return result;

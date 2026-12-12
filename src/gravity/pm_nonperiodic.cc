@@ -924,6 +924,27 @@ static void pm_nonperiodic_pack_interleaved(fftw_real *dst_interleaved, int stri
   for(long f = 0; f < n; f++) {dst_interleaved[(size_t)f * (size_t)stride + (size_t)slot] = src[f];}
 }
 
+/*! Single-source-of-truth 4-point force stencil evaluator (preserves exact fftw_real difference before double scaling). */
+static inline fftw_real pm_nonperiodic_stencil_force4(fftw_real pm1, fftw_real pp1,
+                                                      fftw_real pm2, fftw_real pp2, double fac)
+{
+  return (fftw_real) (fac * ((4.0 / 3.0) * (pm1 - pp1) - (1.0 / 6.0) * (pm2 - pp2)));
+}
+
+/*! Single-source-of-truth 2nd-order diagonal tidal stencil evaluator (preserves exact fftw_real sum before double subtraction). */
+static inline fftw_real pm_nonperiodic_stencil_tidal_diag(fftw_real pm1, fftw_real pp1,
+                                                          fftw_real p0, double diag_prefac)
+{
+  return (fftw_real) (diag_prefac * (pm1 + pp1 - 2.0 * p0));
+}
+
+/*! Single-source-of-truth 2nd-order mixed tidal stencil evaluator (preserves exact left-to-right fftw_real sum/diff order). */
+static inline fftw_real pm_nonperiodic_stencil_tidal_offdiag(fftw_real pmm, fftw_real ppp,
+                                                             fftw_real pmp, fftw_real ppm, double offdiag_prefac)
+{
+  return (fftw_real) (offdiag_prefac * (pmm + ppp - pmp - ppm));
+}
+
 /*! 4-point finite-difference force stencil for dimension `dim` reading `pot_grid` into `out_grid`. */
 static void pm_nonperiodic_diff_force(int dim, const fftw_real *pot_grid, fftw_real *out_grid, double fac)
 {
@@ -947,8 +968,8 @@ static void pm_nonperiodic_diff_force(int dim, const fftw_real *pot_grid, fftw_r
             const size_t base_yll = (size_t) (GRID / 2) * (x + (y - 2) * nslab_x);
             const size_t base_yrr = (size_t) (GRID / 2) * (x + (y + 2) * nslab_x);
             for(long z = 2; z < GRID / 2 - 2; z++)
-              out_grid[base_y + z] = fac * ((4.0 / 3.0) * (pot_grid[base_yl + z] - pot_grid[base_yr + z]) -
-                                            (1.0 / 6.0) * (pot_grid[base_yll + z] - pot_grid[base_yrr + z]));
+              out_grid[base_y + z] = pm_nonperiodic_stencil_force4(pot_grid[base_yl + z], pot_grid[base_yr + z],
+                                                                   pot_grid[base_yll + z], pot_grid[base_yrr + z], fac);
           }
         else if(dim == 1)
           {
@@ -958,15 +979,15 @@ static void pm_nonperiodic_diff_force(int dim, const fftw_real *pot_grid, fftw_r
             const size_t base_yll = (size_t) GRID2 * ((size_t) GRID * x + (y - 2));
             const size_t base_yrr = (size_t) GRID2 * ((size_t) GRID * x + (y + 2));
             for(long z = 2; z < GRID / 2 - 2; z++)
-              out_grid[base_y + z] = fac * ((4.0 / 3.0) * (pot_grid[base_yl + z] - pot_grid[base_yr + z]) -
-                                            (1.0 / 6.0) * (pot_grid[base_yll + z] - pot_grid[base_yrr + z]));
+              out_grid[base_y + z] = pm_nonperiodic_stencil_force4(pot_grid[base_yl + z], pot_grid[base_yr + z],
+                                                                   pot_grid[base_yll + z], pot_grid[base_yrr + z], fac);
           }
         else
           {
             const size_t base_y = (size_t) GRID2 * ((size_t) GRID * x + y);
             for(long z = 2; z < GRID / 2 - 2; z++)
-              out_grid[base_y + z] = fac * ((4.0 / 3.0) * (pot_grid[base_y + z - 1] - pot_grid[base_y + z + 1]) -
-                                            (1.0 / 6.0) * (pot_grid[base_y + z - 2] - pot_grid[base_y + z + 2]));
+              out_grid[base_y + z] = pm_nonperiodic_stencil_force4(pot_grid[base_y + z - 1], pot_grid[base_y + z + 1],
+                                                                   pot_grid[base_y + z - 2], pot_grid[base_y + z + 2], fac);
           }
       }
 }
@@ -995,7 +1016,8 @@ static void pm_nonperiodic_diff_tidal(int dim, const fftw_real *pot_grid, fftw_r
             const size_t base_yl = (size_t) (GRID / 2) * (x + yl * nslab_x);
             const size_t base_yr = (size_t) (GRID / 2) * (x + yr * nslab_x);
             for(long z = 2; z < GRID / 2 - 2; z++)
-              out_grid[base_y + z] = diag_prefac * (pot_grid[base_yl + z] + pot_grid[base_yr + z] - 2.0 * pot_grid[base_y + z]);
+              out_grid[base_y + z] = pm_nonperiodic_stencil_tidal_diag(pot_grid[base_yl + z], pot_grid[base_yr + z],
+                                                                       pot_grid[base_y + z], diag_prefac);
           }
         else if(dim == 1)
           {
@@ -1003,11 +1025,12 @@ static void pm_nonperiodic_diff_tidal(int dim, const fftw_real *pot_grid, fftw_r
               {
                 const long zl = z - 1, zr = z + 1;
                 out_grid[(size_t) nslab_x * (y + z * (GRID / 2)) + x] =
-                  offdiag_prefac *
-                  (pot_grid[(size_t) nslab_x * (yl + zl * (GRID / 2)) + x] +
-                   pot_grid[(size_t) nslab_x * (yr + zr * (GRID / 2)) + x] -
-                   pot_grid[(size_t) nslab_x * (yl + zr * (GRID / 2)) + x] -
-                   pot_grid[(size_t) nslab_x * (yr + zl * (GRID / 2)) + x]);
+                  pm_nonperiodic_stencil_tidal_offdiag(
+                    pot_grid[(size_t) nslab_x * (yl + zl * (GRID / 2)) + x],
+                    pot_grid[(size_t) nslab_x * (yr + zr * (GRID / 2)) + x],
+                    pot_grid[(size_t) nslab_x * (yl + zr * (GRID / 2)) + x],
+                    pot_grid[(size_t) nslab_x * (yr + zl * (GRID / 2)) + x],
+                    offdiag_prefac);
               }
           }
         else if(dim == 2)
@@ -1019,9 +1042,9 @@ static void pm_nonperiodic_diff_tidal(int dim, const fftw_real *pot_grid, fftw_r
               {
                 const long zl = z - 1, zr = z + 1;
                 out_grid[base_y + z] =
-                  offdiag_prefac *
-                  (pot_grid[base_yl + zl] + pot_grid[base_yr + zr] -
-                   pot_grid[base_yl + zr] - pot_grid[base_yr + zl]);
+                  pm_nonperiodic_stencil_tidal_offdiag(pot_grid[base_yl + zl], pot_grid[base_yr + zr],
+                                                       pot_grid[base_yl + zr], pot_grid[base_yr + zl],
+                                                       offdiag_prefac);
               }
           }
         else if(dim == 3)
@@ -1030,7 +1053,8 @@ static void pm_nonperiodic_diff_tidal(int dim, const fftw_real *pot_grid, fftw_r
             const size_t base_yl = (size_t) GRID2 * ((size_t) GRID * x + yl);
             const size_t base_yr = (size_t) GRID2 * ((size_t) GRID * x + yr);
             for(long z = 2; z < GRID / 2 - 2; z++)
-              out_grid[base_y + z] = diag_prefac * (pot_grid[base_yl + z] + pot_grid[base_yr + z] - 2.0 * pot_grid[base_y + z]);
+              out_grid[base_y + z] = pm_nonperiodic_stencil_tidal_diag(pot_grid[base_yl + z], pot_grid[base_yr + z],
+                                                                       pot_grid[base_y + z], diag_prefac);
           }
         else if(dim == 4)
           {
@@ -1041,16 +1065,17 @@ static void pm_nonperiodic_diff_tidal(int dim, const fftw_real *pot_grid, fftw_r
               {
                 const long zl = z - 1, zr = z + 1;
                 out_grid[base_y + z] =
-                  offdiag_prefac *
-                  (pot_grid[base_yl + zl] + pot_grid[base_yr + zr] -
-                   pot_grid[base_yl + zr] - pot_grid[base_yr + zl]);
+                  pm_nonperiodic_stencil_tidal_offdiag(pot_grid[base_yl + zl], pot_grid[base_yr + zr],
+                                                       pot_grid[base_yl + zr], pot_grid[base_yr + zl],
+                                                       offdiag_prefac);
               }
           }
         else if(dim == 5)
           {
             const size_t base_y = (size_t) GRID2 * ((size_t) GRID * x + y);
             for(long z = 2; z < GRID / 2 - 2; z++)
-              out_grid[base_y + z] = diag_prefac * (pot_grid[base_y + z - 1] + pot_grid[base_y + z + 1] - 2.0 * pot_grid[base_y + z]);
+              out_grid[base_y + z] = pm_nonperiodic_stencil_tidal_diag(pot_grid[base_y + z - 1], pot_grid[base_y + z + 1],
+                                                                       pot_grid[base_y + z], diag_prefac);
           }
       }
 }
@@ -1104,29 +1129,25 @@ static inline void pm_nonperiodic_eval_point_multi(enum PmNonperiodicEvalMode mo
   int off = 0;
   if(mode == PM_NP_EVAL_FORCE3 || mode == PM_NP_EVAL_FUSED9)
     {
-      out[0] = (fftw_real) (fac * ((4.0 / 3.0) * (pot(-1, y, z) - pot(1, y, z)) -
-                                   (1.0 / 6.0) * (pot(-2, y, z) - pot(2, y, z))));
-      out[1] = (fftw_real) (fac * ((4.0 / 3.0) * (pot(0, y - 1, z) - pot(0, y + 1, z)) -
-                                   (1.0 / 6.0) * (pot(0, y - 2, z) - pot(0, y + 2, z))));
-      out[2] = (fftw_real) (fac * ((4.0 / 3.0) * (pot(0, y, z - 1) - pot(0, y, z + 1)) -
-                                   (1.0 / 6.0) * (pot(0, y, z - 2) - pot(0, y, z + 2))));
+      out[0] = pm_nonperiodic_stencil_force4(pot(-1, y, z), pot(1, y, z), pot(-2, y, z), pot(2, y, z), fac);
+      out[1] = pm_nonperiodic_stencil_force4(pot(0, y - 1, z), pot(0, y + 1, z), pot(0, y - 2, z), pot(0, y + 2, z), fac);
+      out[2] = pm_nonperiodic_stencil_force4(pot(0, y, z - 1), pot(0, y, z + 1), pot(0, y, z - 2), pot(0, y, z + 2), fac);
       off = 3;
     }
   if(mode == PM_NP_EVAL_TIDAL6 || mode == PM_NP_EVAL_FUSED9)
     {
       const fftw_real p0 = pot(0, y, z);
-      out[off + 0] = (fftw_real) (diag_prefac * (pot(-1, y, z) + pot(1, y, z) - 2.0 * p0));
-      /* Matches pm_nonperiodic_diff_tidal(1) in Az layout (y_Az = orig_y, z_Az = orig_x):
-       * pot(y-1, x-1) + pot(y+1, x+1) - pot(y-1, x+1) - pot(y+1, x-1). */
-      out[off + 1] = (fftw_real) (offdiag_prefac * (pot(-1, y - 1, z) + pot(1, y + 1, z) -
-                                                    pot(1, y - 1, z) - pot(-1, y + 1, z)));
+      out[off + 0] = pm_nonperiodic_stencil_tidal_diag(pot(-1, y, z), pot(1, y, z), p0, diag_prefac);
+      /* Matches pm_nonperiodic_diff_tidal(1) in Az layout (y_Az = orig_y, z_Az = orig_x). */
+      out[off + 1] = pm_nonperiodic_stencil_tidal_offdiag(pot(-1, y - 1, z), pot(1, y + 1, z),
+                                                          pot(1, y - 1, z), pot(-1, y + 1, z), offdiag_prefac);
       /* Matches pm_nonperiodic_diff_tidal(2) in A layout (y_A = orig_x, z_A = orig_z). */
-      out[off + 2] = (fftw_real) (offdiag_prefac * (pot(-1, y, z - 1) + pot(1, y, z + 1) -
-                                                    pot(-1, y, z + 1) - pot(1, y, z - 1)));
-      out[off + 3] = (fftw_real) (diag_prefac * (pot(0, y - 1, z) + pot(0, y + 1, z) - 2.0 * p0));
-      out[off + 4] = (fftw_real) (offdiag_prefac * (pot(0, y - 1, z - 1) + pot(0, y + 1, z + 1) -
-                                                    pot(0, y - 1, z + 1) - pot(0, y + 1, z - 1)));
-      out[off + 5] = (fftw_real) (diag_prefac * (pot(0, y, z - 1) + pot(0, y, z + 1) - 2.0 * p0));
+      out[off + 2] = pm_nonperiodic_stencil_tidal_offdiag(pot(-1, y, z - 1), pot(1, y, z + 1),
+                                                          pot(-1, y, z + 1), pot(1, y, z - 1), offdiag_prefac);
+      out[off + 3] = pm_nonperiodic_stencil_tidal_diag(pot(0, y - 1, z), pot(0, y + 1, z), p0, diag_prefac);
+      out[off + 4] = pm_nonperiodic_stencil_tidal_offdiag(pot(0, y - 1, z - 1), pot(0, y + 1, z + 1),
+                                                          pot(0, y - 1, z + 1), pot(0, y + 1, z - 1), offdiag_prefac);
+      out[off + 5] = pm_nonperiodic_stencil_tidal_diag(pot(0, y, z - 1), pot(0, y, z + 1), p0, diag_prefac);
     }
 }
 
