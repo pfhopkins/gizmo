@@ -43,7 +43,7 @@ namespace {
 
 constexpr int    FB_MAX_GROUP_N    = 16;
 constexpr int    FB_MAX_EXT_SINKS  = 8;     /* nearest external sinks evolved analytically for exact tides */
-constexpr int    FB_MAX_GROUPS     = 64;
+constexpr int    FB_MAX_GROUPS     = 1024;  /* supports full STARFORGE GMCs with hundreds of hard binaries */
 constexpr int    FB_MAX_KNOTS      = 16;
 constexpr int    FB_MIN_JUMP_BINS  = 2;     /* >= 4x sync-point reduction */
 constexpr int    FB_MAX_JUMP_BINS  = 14;    /* bounded safely by FB_MAX_SUBSTEPS & FB_EXT_HORIZON */
@@ -570,6 +570,12 @@ static inline void clear_closing_sparse(void)
     g_closing_pidx.clear();
 }
 
+static inline int fb_sink_scan_start(void)
+{
+    /* Type-5 sinks live at i >= N_gas unless Stars_converted > 0 (in-place conversion pending rearrange). */
+    return (Stars_converted == 0 && N_gas > 0 && N_gas <= NumPart) ? N_gas : 0;
+}
+
 static inline long long fb_current_identity_epoch(void)
 {
     long long id_ep = -1, elig_ep = -1;
@@ -596,7 +602,7 @@ static void fb_revalidate_if_needed(void)
         g_members.clear();
         if((int)g_idx_to_slot.size() < NumPart) {g_idx_to_slot.resize(NumPart, -1);}
 
-        for(int i = 0; i < NumPart; i++) {
+        for(int i = fb_sink_scan_start(); i < NumPart; i++) {
             if(P[i].Type != 5 || P[i].Mass <= 0.0) {continue;}
             const FBKey k = fb_make_key(i);
             auto it = std::lower_bound(refs.begin(), refs.end(), k,
@@ -625,7 +631,7 @@ static void fb_revalidate_if_needed(void)
         clear_closing_sparse();
         if((int)g_closing_mask.size() < NumPart) {g_closing_mask.resize(NumPart, 0);}
         if((int)g_closing_native_bin.size() < NumPart) {g_closing_native_bin.resize(NumPart, 0);}
-        for(int i = 0; i < NumPart; i++) {
+        for(int i = fb_sink_scan_start(); i < NumPart; i++) {
             if(P[i].Type != 5) {continue;}
             const FBKey k = fb_make_key(i);
             auto it = std::lower_bound(g_closing_kb_loc.begin(), g_closing_kb_loc.end(), k,
@@ -645,7 +651,7 @@ static void fb_zero_dp_by_keys(const std::vector<FBKey> &keys)
     if(keys.empty()) {return;}
     std::vector<FBKey> sk = keys;
     std::sort(sk.begin(), sk.end());
-    for(int i = 0; i < NumPart; i++) {
+    for(int i = fb_sink_scan_start(); i < NumPart; i++) {
         if(P[i].Type != 5) {continue;}
         const FBKey k = fb_make_key(i);
         if(std::binary_search(sk.begin(), sk.end(), k)) {
@@ -768,7 +774,7 @@ void ml_fewbody_prepare_step(double dt_displacement)
     /* 2. Gather ALL Type-5 sinks on the system (typically 3..1000 sinks -> < 100 KB!) to rank 0
      * so connected-component discovery sees EVERY potential non-member perturber as well! */
     std::vector<SinkRec> loc_recs;
-    for(int i = 0; i < NumPart; i++) {
+    for(int i = fb_sink_scan_start(); i < NumPart; i++) {
         if(P[i].Type != 5 || P[i].Mass <= 0.0) {continue;}
         SinkRec sr{};
         sr.key = fb_make_key(i);
@@ -1161,7 +1167,7 @@ void ml_fewbody_open_windows(void)
     const int n_loc = (int)g_members.size();
     std::vector<OpenMemberRec> loc_om;
     loc_om.reserve(n_loc + 16);
-    for(int i = 0; i < NumPart; i++) {
+    for(int i = fb_sink_scan_start(); i < NumPart; i++) {
         if(P[i].Type != 5 || P[i].Mass <= 0.0) {continue;}
         const int slot = (i < (int)g_idx_to_slot.size()) ? g_idx_to_slot[i] : -1;
         OpenMemberRec r{};
@@ -1270,11 +1276,15 @@ void ml_fewbody_open_windows(void)
             }
         }
         g_solved_groups.resize(g_n_planned_groups);
+        int n_fail = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic) reduction(+:substeps_win,n_fail)
+#endif
         for(int g = 0; g < g_n_planned_groups; g++) {
             auto &vec = by_grp[g];
             std::sort(vec.begin(), vec.end(), [](const OpenMemberRec &a, const OpenMemberRec &b){ return a.mem_idx < b.mem_idx; });
             const int N = (int)vec.size();
-            if(N < 2 || N > FB_MAX_GROUP_N) {all_ok = 0; break;}
+            if(N < 2 || N > FB_MAX_GROUP_N) {n_fail++; continue;}
             Vec3<double> x0[FB_MAX_GROUP_N], v0[FB_MAX_GROUP_N];
             Vec3<double> a_tree[FB_MAX_GROUP_N], j_tree[FB_MAX_GROUP_N];
             Vec3<double> a_int[FB_MAX_GROUP_N], j_int[FB_MAX_GROUP_N];
@@ -1349,11 +1359,12 @@ void ml_fewbody_open_windows(void)
 
             if(!integrate_group_hermite(N, x0, v0, mass, h_soft, a_bg_com, j_bg_com,
                                         n_ext, ext, dt_drift, g_solved_groups[g])) {
-                all_ok = 0;
-                break;
+                n_fail++;
+                continue;
             }
             substeps_win += g_solved_groups[g].n_substeps;
         }
+        if(n_fail > 0) {all_ok = 0;}
     }
 
     MPI_Bcast(&all_ok, 1, MPI_INT, 0, MPI_COMM_WORLD);
@@ -1551,7 +1562,7 @@ void ml_fewbody_snapshot_begin(void)
     if((int)g_idx_to_slot.size() < NumPart) {g_idx_to_slot.resize(NumPart, -1);}
     g_snap_saved.reserve(g_members.size());
 
-    for(int i = 0; i < NumPart; i++) {
+    for(int i = fb_sink_scan_start(); i < NumPart; i++) {
         if(P[i].Type != 5 || P[i].Mass <= 0.0) {continue;}
         const FBKey k = fb_make_key(i);
         auto it = std::lower_bound(key_to_slot.begin(), key_to_slot.end(), k,
