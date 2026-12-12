@@ -135,6 +135,9 @@ KOKKOS_INLINE_FUNCTION double stbl_interp3d(const StellarTablesView &T, const fl
     return vsum / wsum;
 }
 
+/* 10^x of a log table value; dead (-99) or NaN gives 0 */
+KOKKOS_INLINE_FUNCTION double stbl_unlog(double x) {return (x > -90.0) ? pow(10.0, x) : 0.0;}
+
 /* nearest-corner remnant type */
 KOKKOS_INLINE_FUNCTION int stbl_remnant_type(const StellarTablesView &T, double logM, double logZ)
 {

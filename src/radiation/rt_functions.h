@@ -2580,6 +2580,7 @@ double rt_update_driftkick_and_ir_kappa(int i, double dt_entr, struct particle_d
 #include "../galaxy_sf/stellar_evolution_functions.h"
 #include "../sinks/sink_functions.h"
 #include "../core/predict_functions.h"
+#include "../galaxy_sf/stellar_evolution_tables.h"
 
 #define SET_ACTIVE_RT_CHECK() if(mode<0) {return 1;} else {active_check=1;}
 
@@ -2732,6 +2733,48 @@ KOKKOS_INLINE_FUNCTION int rt_get_lum_band_stellarpopulation(int i, int mode, do
 {
     if(!is_galsf_stellar_candidate_type(pp[i].Type, All.ComovingIntegrationOn)) {return 0;} // only star-type particles act in this subroutine //
     if(pp[i].Mass <= 0 || !isfinite(pp[i].Mass)) {return 0;} // (P[].Mass is SSOT for particle mass; CellP[].Mass is gas-only and uninitialized for stars)
+#ifdef GALSF_RESOLVEDISM /* single stars: band luminosities from the stellar tables at the drawn mass, birth metallicity and age (pfhopkins/gizmo#69) */
+    {
+        if(pp[i].StarIdx <= 0) {return 0;} // no record: no source
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+        const StellarTablesView T = All.StellarTablesDev;
+#else
+        const StellarTablesView T = stellar_tables_host_view();
+#endif
+        const int s = pp[i].StarIdx - 1; int active_check = 0;
+        const double logM = log10(All.SingleStarRecDev.M_drawn[s]), logZ = log10(All.SingleStarRecDev.Z_birth[s]);
+        const double t_ms = evaluate_time_since_t_initial_in_Gyr_core(pp[i].StellarAge) * 1.e9 - stbl_interp2d(T, T.t_PMS, logM, logZ); // table age [yr]: since the start of the main sequence
+        if(!(t_ms > 0) || t_ms >= stbl_interp2d(T, T.lifetime_yr, logM, logZ)) {return 0;} // dark before the main sequence and after death
+        const double log_age = log10(t_ms);
+#define STAR_TABLE_LUM(col) (stbl_unlog(stbl_interp3d(T, T.col, logM, logZ, log_age)) / UNIT_LUM_IN_CGS) /* table [erg/s] to code units; the caller applies the reduced speed of light */
+#ifdef RT_INFRARED
+        lum[RT_FREQ_BIN_INFRARED] = 0; // no direct infrared
+#endif
+#ifdef RT_OPTICAL_NIR
+        SET_ACTIVE_RT_CHECK(); lum[RT_FREQ_BIN_OPTICAL_NIR] = STAR_TABLE_LUM(log_L_OPT_NIR); // table: 0.4-3.4 eV
+#endif
+#ifdef RT_NUV
+        SET_ACTIVE_RT_CHECK(); lum[RT_FREQ_BIN_NUV] = STAR_TABLE_LUM(log_L_NUV); // table: 3.4-8 eV
+#endif
+#ifdef RT_PHOTOELECTRIC
+        SET_ACTIVE_RT_CHECK(); lum[RT_FREQ_BIN_PHOTOELECTRIC] = STAR_TABLE_LUM(log_L_FUV_M1); // 8-13.6 eV
+#endif
+#ifdef RT_LYMAN_WERNER
+        SET_ACTIVE_RT_CHECK(); lum[RT_FREQ_BIN_LYMAN_WERNER] = STAR_TABLE_LUM(log_L_LW); // 11.2-13.6 eV, inside the photoelectric band
+#endif
+#ifdef RT_CHEM_PHOTOION
+        SET_ACTIVE_RT_CHECK();
+#ifdef RT_PHOTOION_MULTIFREQUENCY
+        lum[RT_FREQ_BIN_H0] = STAR_TABLE_LUM(log_L_ion_H0); lum[RT_FREQ_BIN_He0] = STAR_TABLE_LUM(log_L_ion_He0); // 13.6-24.6, 24.6-54.4 eV
+        lum[RT_FREQ_BIN_He1] = STAR_TABLE_LUM(log_L_ion_He1); lum[RT_FREQ_BIN_He2] = STAR_TABLE_LUM(log_L_ion_He2); // 54.4-70 eV, above 70 eV
+#else
+        lum[RT_FREQ_BIN_H0] = STAR_TABLE_LUM(log_Q_ion) * All.rt_nu_eff_eV[RT_FREQ_BIN_H0] * ELECTRONVOLT_IN_ERGS; // one band: the table's photon rate [1/s] at the bin's mean photon energy, since the chemistry counts photons
+#endif
+#endif
+#undef STAR_TABLE_LUM
+        return active_check;
+    }
+#endif
     int active_check = 0; // default to inactive //
 #if defined(GALSF) /* basically none of these modules make sense without the GALSF module active */
     double star_age = evaluate_stellar_age_Gyr_core(i, pp), m_sol = pp[i].Mass * UNIT_MASS_IN_SOLAR; // (P[].Mass is SSOT for stellar mass; CellP[].Mass is zero for Type 4)
