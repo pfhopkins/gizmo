@@ -36,7 +36,22 @@
 
 static constexpr uint64_t GIZMO_ALLGATHERV_P2P_DENSE_BYTES  = 4ULL * 1024ULL * 1024ULL;
 static constexpr uint64_t GIZMO_ALLGATHERV_P2P_SPARSE_BYTES = 64ULL * 1024ULL;
+static constexpr uint64_t GIZMO_ALLGATHERV_HIER_MIN_BYTES   = 512ULL * 1024ULL;
 static constexpr uint64_t GIZMO_ALLGATHERV_P2P_CHUNK_BYTES  = 1ULL << 30; /* 1 GiB <= INT_MAX */
+
+/* Defined in system/mpi_util.cc: attempts a 2-level node-hierarchical Allgatherv
+ * (intra-node Gatherv -> inter-node Allgatherv on GizmoNodeLeaderComm -> intra-node Bcast)
+ * for large contiguous MPI_COMM_WORLD exchanges when nodes own contiguous world-rank blocks.
+ * Returns 1 if handled, 0 to fall through to the flat communicator path. */
+int gizmo_mpi_allgatherv_hier_world_try(const void *sendbuf,
+                                        void       *recvbuf,
+                                        const int  *recvcounts,
+                                        const int  *recvdispls,
+                                        size_t      elem_size,
+                                        MPI_Comm    comm,
+                                        uint64_t    total_elems,
+                                        uint64_t    total_bytes,
+                                        int         nonzero_ranks);
 
 static inline void gizmo_mpi_allgatherv_ensure_elem_type(MPI_Datatype *elem_type, size_t elem_size)
 {
@@ -153,6 +168,12 @@ static inline void gizmo_mpi_allgatherv_typed(const void *sendbuf,
     if(total_elems == 0) {return;}
 
     const uint64_t total_bytes = (total_elems > UINT64_MAX / elem_u64) ? UINT64_MAX : (total_elems * elem_u64);
+    if(comm == MPI_COMM_WORLD && nonzero_ranks > 1 && total_bytes >= GIZMO_ALLGATHERV_HIER_MIN_BYTES
+       && gizmo_mpi_allgatherv_hier_world_try(sendbuf, recvbuf, recvcounts, recvdispls,
+                                              elem_size, comm, total_elems, total_bytes, nonzero_ranks))
+    {
+        return;
+    }
     const int is_pow2 = ((ntask & (ntask - 1)) == 0);
     /* Routing depends strictly on recvcounts[] and ntask, which MPI requires all ranks to agree on.
      * Dense non-power-of-2 calls within INT_MAX stay on native MPI_Allgatherv to avoid O(P) ring fallback. */

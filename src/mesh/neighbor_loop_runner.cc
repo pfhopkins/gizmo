@@ -7749,15 +7749,18 @@ static void nlr_mode_d_iteration_begin(NlrIterDriver<Spec>& drv)
     IterScratch *scratch = (IterScratch *) L.iter_slot_scratch;
     int *live0 = L.iter_live[0];
     int *live1 = L.iter_live[1];
-    std::vector<unsigned char> sg_unsorted((size_t) drv.args.num_subgroups, 0);
+    auto subgroup_is_unsorted = [](const int *act_idx, int m) -> bool {
+        if(m <= 1 || !act_idx) {return false;}
+        for(int k = 1; k < m; k++) {
+            if(act_idx[k] < act_idx[k - 1]) {return true;}
+        }
+        return false;
+    };
     bool any_unsorted = false;
     for(int sg = 0; sg < drv.args.num_subgroups; sg++) {
-        const int m = drv.active_set_size[sg];
-        const int *act_idx = drv.args.subgroups[sg].active_indices;
-        if(m > 1 && act_idx) {
-            for(int k = 1; k < m; k++) {
-                if(act_idx[k] < act_idx[k - 1]) {sg_unsorted[(size_t) sg] = 1; any_unsorted = true; break;}
-            }
+        if(subgroup_is_unsorted(drv.args.subgroups[sg].active_indices, drv.active_set_size[sg])) {
+            any_unsorted = true;
+            break;
         }
     }
     if(!any_unsorted) {
@@ -7772,15 +7775,28 @@ static void nlr_mode_d_iteration_begin(NlrIterDriver<Spec>& drv)
     Kokkos::parallel_for("nlr_mode_d_iteration_begin", Kokkos::RangePolicy<>(exec, 0, n),
                          KOKKOS_LAMBDA(int k) {scratch[k] = IterScratch{}; live0[k] = k;});
     const int dev_sort_min = nlr_mode_d_min_actives_per_rank();
-    int any_dev_sorted = 0;
-    int any_host_copied = 0;
+    /* exec wrote live0[0..n) in the seed kernel above; fence exec before any copy_space
+     * write into live0 to avoid a cross-stream race on HIP/CUDA. Every exec fence goes
+     * through fence_exec_checked so an asynchronous device sort error cannot escape
+     * uncaught on one rank. */
+    int exec_dirty = 1;
+    auto fence_exec_checked = [&](const char *label) {
+        try {
+            exec.fence(label);
+            exec_dirty = 0;
+        } catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009004,
+                "nlr_mode_d_iteration_begin: device live-slot sort fence failed",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+    };
     std::vector<int> live_host_buf;
     for(int sg = 0; sg < drv.args.num_subgroups; sg++) {
-        if(!sg_unsorted[(size_t) sg]) {continue;}
         const int m = drv.active_set_size[sg], base = drv.call_slot_base[sg];
         const int *act_idx = drv.args.subgroups[sg].active_indices;
+        if(!subgroup_is_unsorted(act_idx, m)) {continue;}
         int sorted_ok = 0;
-        if(m >= dev_sort_min && live1 != nullptr) {
+        if(m >= dev_sort_min && live1 != nullptr && drv.radii_uvm[sg] != nullptr) {
             try {
                 const int *slot_idx_dev = L.iter_slot_index + base;
                 int *key_scratch = live1 + base;
@@ -7789,19 +7805,12 @@ static void nlr_mode_d_iteration_begin(NlrIterDriver<Spec>& drv)
                 Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> key_sub(key_scratch, (size_t) m);
                 Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> live_sub(live0 + base, (size_t) m);
                 Kokkos::Experimental::sort_by_key(exec, key_sub, live_sub);
-                any_dev_sorted = 1;
+                exec_dirty = 1;
                 sorted_ok = 1;
             } catch(...) {
                 /* L.iter_live[0..1] remain live for the duration of the Mode D lease; fence
-                 * before restoring live0 or falling back to host sort. A failed recovery fence
-                 * leaves live0 in an unknown asynchronous state -> reviewed fatal hard exit. */
-                try {
-                    exec.fence("mode_d_live_sort_recover");
-                } catch(...) {
-                    gizmo_fatal_hard_exit_reviewed(90009004,
-                        "nlr_mode_d_iteration_begin: device sort recovery fence failed",
-                        __FILE__, __LINE__, __FUNCTION__);
-                }
+                 * before restoring live0 or falling back to host sort. */
+                fence_exec_checked("mode_d_live_sort_recover");
                 sorted_ok = 0;
             }
         }
@@ -7812,10 +7821,9 @@ static void nlr_mode_d_iteration_begin(NlrIterDriver<Spec>& drv)
                 for(int k = 0; k < m; k++) {live_host_buf[(size_t) k] = base + k;}
                 std::sort(live_host_buf.begin(), live_host_buf.end(),
                           [act_idx, base](int a, int b) {return act_idx[a - base] < act_idx[b - base];});
-                if(any_dev_sorted) {exec.fence("mode_d_live_sort_pre_host_copy"); any_dev_sorted = 0;}
+                if(exec_dirty) {fence_exec_checked("mode_d_live_seed_pre_host_copy");}
                 mode_d_copy_async_to_device(copy_space, live0 + base, live_host_buf.data(), (size_t) m * sizeof(int));
                 copy_space.fence("mode_d_iter_begin_host_sort");
-                any_host_copied = 1;
                 host_ok = 1;
             } catch(const std::bad_alloc &) {
                 host_ok = 0;
@@ -7823,11 +7831,11 @@ static void nlr_mode_d_iteration_begin(NlrIterDriver<Spec>& drv)
             if(!host_ok) {
                 Kokkos::parallel_for("nlr_mode_d_live_identity", Kokkos::RangePolicy<>(exec, 0, m),
                                      KOKKOS_LAMBDA(int k) {live0[base + k] = base + k;});
+                exec_dirty = 1;
             }
         }
     }
-    if(any_dev_sorted) {exec.fence("mode_d_live_sort_done");}
-    (void) any_host_copied;
+    if(exec_dirty) {fence_exec_checked("mode_d_live_sort_done");}
 }
 
 /* The end of a call's device iteration: at its last iteration, or where its remainder goes on to Mode B.  Every slot's

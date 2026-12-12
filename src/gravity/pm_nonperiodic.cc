@@ -3224,7 +3224,6 @@ void mysort_pmnonperiodic(void *b, size_t n, size_t s, int (*cmp) (const void *,
           PmRadixItem *buf1 = buf0 ? (PmRadixItem *) malloc(n * sizeof(PmRadixItem)) : NULL;
           if(buf0 && buf1)
             {
-
               uint64_t max_key = 0;
               int neg_key = 0;
 #ifdef _OPENMP
