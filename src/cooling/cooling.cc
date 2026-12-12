@@ -984,6 +984,9 @@ void cooling_parent_routine(void)
             for(size_t k = b0; k < b1; k++) {
                 const int i = act_ptr[k];
                 if(P[i].Type != 0 || P[i].Mass <= 0) {continue;}
+#if !defined(CHIMES) && !defined(COOL_GRACKLE) && !defined(TRANSPORT_SUBCYCLE_COOLING)
+                CellP[i].CoolWorkIters = 0;
+#endif
 #ifdef EOS_TYPES_DEFAULTGAS_AND_SOLIDS
                 if(eos_branch_of(CellP[i].CompositionType) != EOS_BRANCH_NONE) {continue;}
 #endif
@@ -1017,6 +1020,9 @@ void cooling_parent_routine(void)
         for (int i : ActiveParticleList)
         {
             if(P[i].Type != 0 || P[i].Mass <= 0) {continue;}
+#if !defined(CHIMES) && !defined(COOL_GRACKLE) && !defined(TRANSPORT_SUBCYCLE_COOLING)
+            CellP[i].CoolWorkIters = 0;
+#endif
 #ifdef EOS_TYPES_DEFAULTGAS_AND_SOLIDS
             if(eos_branch_of(CellP[i].CompositionType) != EOS_BRANCH_NONE) {continue;} /* a solid material of a gas+solid build is not gas: no gas cooling or chemistry (its hydro work is applied in the kick) */
 #endif
@@ -2264,6 +2270,7 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
 #ifdef RT_INFRARED
     const double Tdust_entry = cell[target].Dust_Temperature; /* the dust solve starts from the stored dust temperature and writes its answer back: each trial energy starts it from the start-of-step value, not from the previous trial's */
 #endif
+    int rootfind_evals = 0;
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
     do {
 #endif
@@ -2507,7 +2514,7 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
         continue;
     }
 #endif
-    int rootfind_evals = cool_evals; /* snapshot rootfind-only evaluations (exclude post-solve consistency re-eval below) */
+    rootfind_evals = cool_evals; /* snapshot rootfind-only evaluations (exclude post-solve consistency re-eval below) */
 #if defined(RADTRANSFER) || defined(RT_INFRARED) || defined(OUTPUT_DUST_TEMPERATURE) || defined(OUTPUT_COOLRATE_DETAIL) || defined(OUTPUT_MOLECULAR_FRACTION)
     /* Ensure RT/dust/diagnostic cooling side effects (Dust_Temperature, Radiation_Temperature_CoolingWeighted,
        Lambda_RadiativeCooling_toRHDBins[], and optional cooling-rate/molecular diagnostics) correspond to
@@ -2524,11 +2531,11 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
     } while(true);
 #endif
     if(target >= 0) {
+        const unsigned char clamped_evals = (unsigned char)((rootfind_evals > 255) ? 255 : rootfind_evals);
 #if defined(TRANSPORT_SUBCYCLE_COOLING)
-        const int tot_evals = (int)cell[target].CoolWorkIters + rootfind_evals;
-        cell[target].CoolWorkIters = (unsigned char)((tot_evals > 255) ? 255 : tot_evals);
+        if(clamped_evals > cell[target].CoolWorkIters) {cell[target].CoolWorkIters = clamped_evals;}
 #else
-        cell[target].CoolWorkIters = (unsigned char)((rootfind_evals > 255) ? 255 : rootfind_evals);
+        cell[target].CoolWorkIters = clamped_evals;
 #endif
     }
 
@@ -5327,7 +5334,7 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
             } else if(warn_h[0] > 0) {
                 char msg[256];
                 snprintf(msg, sizeof(msg),
-                         "transport_substep_kick_hbm: Task=%d encountered %d non-finite post-kick Rad_E_gamma cell-substep events; stopping before publishing corrupt state",
+                         "transport_substep_kick_hbm: Task=%d encountered %d non-finite post-kick Rad_E_gamma or invalid kick-row events; stopping before publishing corrupt state",
                          ThisTask, warn_h[0]);
                 PRINT_WARNING("%s\n", msg);
                 gizmo_request_controlled_stop(7718, msg, __FILE__, __LINE__, __FUNCTION__);
@@ -5436,7 +5443,7 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
                 flush_ok = 0;
                 char msg[256];
                 snprintf(msg, sizeof(msg),
-                         "transport_substep_kick_hbm: Task=%d encountered %d non-finite post-kick Rad_E_gamma cell-substep events; stopping before publishing corrupt state",
+                         "transport_substep_kick_hbm: Task=%d encountered %d non-finite post-kick Rad_E_gamma or invalid kick-row events; stopping before publishing corrupt state",
                          ThisTask, warn_h[0]);
                 PRINT_WARNING("%s\n", msg);
                 gizmo_request_controlled_stop(7718, msg, __FILE__, __LINE__, __FUNCTION__);
@@ -5464,9 +5471,7 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
                     struct transport_substep_kick_dyn *h_dyn = (struct transport_substep_kick_dyn *) chunk_mem;
                     for(int off = 0; off < n_rows; off += fb_chunk_max) {
                         const int cnt = (n_rows - off < fb_chunk_max) ? (n_rows - off) : fb_chunk_max;
-                        try {
-                            gizmo_gpu_copy_to_host(h_dyn, g_kick_dev_dyn + off, (size_t)cnt * dyn_sz);
-                        } catch(const std::exception &) {
+                        if(!gizmo_gpu_copy_from_device_staged(h_dyn, g_kick_dev_dyn + off, (size_t)cnt * dyn_sz)) {
                             fb_d2h_err = 1;
                             break;
                         }
@@ -5545,6 +5550,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
      * BEFORE any kick-eligibility continue so the exported row set is identical to the
      * separate scan (preserving invalid-export sentinel writes on rejected kick rows). */
     int any_split = 0;
+    int any_oob = 0;
     int q_exp_cnt = 0;
     try {
         g_kick_cell_idx.resize((size_t)n_rows_all);
@@ -5556,7 +5562,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
     int *cidx_ptr = g_kick_cell_idx.data();
     uint8_t *is_exp_p = check_exp ? g_kick_is_exp_scratch.data() : nullptr;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(|:any_split) reduction(+:q_exp_cnt) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows_all))
+#pragma omp parallel for schedule(static) reduction(|:any_split,any_oob) reduction(+:q_exp_cnt) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows_all))
 #endif
     for(int aa = 0; aa < n_rows_all; aa++) {
         const int i = active_indices[aa];
@@ -5569,6 +5575,11 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
             cidx_ptr[aa] = -1;
             continue;
         }
+        if(i >= cells_slots) {
+            any_oob |= 1;
+            cidx_ptr[aa] = -1;
+            continue;
+        }
 #ifdef COOLING
         if(CellP_host[i].CoolingIsOperatorSplitThisTimestep != 0) {
             any_split |= 1;
@@ -5578,7 +5589,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
 #endif
         cidx_ptr[aa] = i;
     }
-    if(any_split) {
+    if(any_split || any_oob) {
         transport_substep_kick_hbm_device_release();
         return 0;
     }
