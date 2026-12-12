@@ -134,7 +134,8 @@ static inline void gizmo_request_filtered_ghost_import(const char *caller_name,
         (const double (*)[3]) qpos,
         (const double *) qh,
         radius_policy,
-        j_radius_scale
+        j_radius_scale,
+        NULL
     };
 
     double t1 = my_second();

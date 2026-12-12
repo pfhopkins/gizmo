@@ -423,6 +423,9 @@ extern "C" void gpu_force_update_tree(void)
         /* Keep the compact host-DRAM Mode-B tree view coherent with drifted len/Ti_current and
          * raised vmax directly on the device (avoiding stale-Ti_current retroactive over-widening,
          * serial host C2C reads, and permanent overflow invalidation). */
+        if(flags_dev[4] || flags_dev[3] > 0) {
+            mode_b_host_tree_note_bound_change();
+        }
         if(mode_b_host_tree_view_if_ready() != NULL) {
             if(flags_dev[4]) {
                 mode_b_host_tree_refresh_nodes_from_device();

@@ -846,6 +846,15 @@ static int gx_drift_distinct_to_time(integertime t_now)
 static int gx_certify_send_list_current(const int *home_idx, int n_slots, integertime t_now)
 {
     if(!home_idx || n_slots <= 0) {return 0;}
+    int any_behind = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(|:any_behind) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n_slots))
+#endif
+    for(int k = 0; k < n_slots; k++) {
+        const int j = home_idx[k];
+        if(j >= 0 && j < NumPart && P[j].Ti_current != t_now) {any_behind = 1;}
+    }
+    if(!any_behind) {return 0;}
     if(gx_drift_distinct_begin() != 0 || gx_drift_distinct_add(home_idx, n_slots, t_now) != 0) {return 1;}
     return gx_drift_distinct_to_time(t_now);
 }
@@ -991,13 +1000,18 @@ static void gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                                                   struct particle_data *dst_P,
                                                   struct gas_cell_data *dst_CellP,
                                                   const int *recv_count, const int *recv_disp,
-                                                  const struct ghost_compact_record *rec)
+                                                  const struct ghost_compact_record *rec,
+                                                  int *recv_home_idx_out = NULL)
 {
-    /* rec, when given, carries only a compact record per slot (a value refresh of a few
-       fields of gas cells): packed by rec->pack, always received into staging and
-       unpacked into the ghost slots by rec->unpack. Otherwise each slot is the whole
-       particle and cell. */
-    const size_t slot_bytes = rec ? rec->bytes : sizeof(struct particle_data) + sizeof(struct gas_cell_data);
+    /* rec, when given, carries only a compact record per slot (either a value
+       refresh or a compact initial import): packed by rec->pack, always received
+       into staging and unpacked into the ghost slots by rec->unpack. When
+       recv_home_idx_out is also provided, each wire slot prefixes the sender's
+       int home_idx so particles, cells, and home indices travel in a single
+       Alltoallv. Otherwise each slot is the whole particle and cell. */
+    const int piggyback_home = (rec != NULL && recv_home_idx_out != NULL) ? 1 : 0;
+    const size_t rec_wire_bytes = rec ? (rec->bytes + (piggyback_home ? sizeof(int) : 0)) : 0;
+    const size_t slot_bytes = rec ? rec_wire_bytes : sizeof(struct particle_data) + sizeof(struct gas_cell_data);
     /* Where the particle storage is CUDA managed memory, MPI does not write it directly: each round is received
        into host staging and copied in (gizmo_particle_storage_needs_staged_mpi_receive).  Elsewhere the round is
        received in place, as it always was. */
@@ -1053,14 +1067,14 @@ static void gx_pack_and_forward_particle_exchange(const int *send_home_idx,
             first_recv_round += (recv_count[t] < slots_per_peer) ? recv_count[t] : slots_per_peer;
         }
         const size_t first_slots = (size_t) (first_round > 0 ? first_round : 1);
-        staging_bytes = rec ? gizmo_mymalloc_rounded_size(first_slots * rec->bytes)
+        staging_bytes = rec ? gizmo_mymalloc_rounded_size(first_slots * rec_wire_bytes)
                             : gizmo_mymalloc_rounded_size(first_slots * sizeof(struct particle_data))
                               + gizmo_mymalloc_rounded_size(first_slots * sizeof(struct gas_cell_data));
         /* the per-peer count and offset arrays (four, five when staged) are taken before the round's buffers */
         staging_bytes += (size_t) (4 + (recv_staged ? 1 : 0)) * gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(int));
         if(recv_staged) {
             const size_t first_recv_slots = (size_t) (first_recv_round > 0 ? first_recv_round : 1);
-            if(rec) {staging_bytes += gizmo_mymalloc_rounded_size(first_recv_slots * rec->bytes);}
+            if(rec) {staging_bytes += gizmo_mymalloc_rounded_size(first_recv_slots * rec_wire_bytes);}
             else {staging_bytes += gizmo_mymalloc_rounded_size(first_recv_slots * sizeof(struct particle_data));}
             if(recv_cellp) {staging_bytes += gizmo_mymalloc_rounded_size(first_recv_slots * sizeof(struct gas_cell_data));}
         }
@@ -1110,7 +1124,7 @@ static void gx_pack_and_forward_particle_exchange(const int *send_home_idx,
        has grown by a quarter since the last word -- the same gating the tree's own
        transport report uses, so a run that never needs a second round says this once
        and a run growing toward one shows it coming. */
-    if(ThisTask == 0 && !rec)   /* compact refreshes are a small fraction of an import's load: not reported */
+    if(ThisTask == 0 && (!rec || piggyback_home))   /* compact refreshes are a small fraction of an import's load: not reported */
     {
         static int last_rounds_reported = -1;
         static long long last_heaviest_reported = 0;
@@ -1156,7 +1170,8 @@ static void gx_pack_and_forward_particle_exchange(const int *send_home_idx,
 
         const size_t staging_slots = (size_t) (staged > 0 ? staged : 1);
         if(rec) {
-            const size_t rb = rec->bytes;
+            const size_t rb = rec_wire_bytes;
+            const size_t pay_off = piggyback_home ? sizeof(int) : 0;
             char *send_rec = (char *) mymalloc("gx_fwd_sR", staging_slots * rb);
 #ifdef _OPENMP
 #pragma omp parallel if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, staged))
@@ -1172,8 +1187,9 @@ static void gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                 {
                     const int j = home[k];
                     char *dst = send_rec + (size_t) (round_send_disp[t] + k) * rb;
-                    if(j < 0) {memset(dst, 0, rb); continue;}   /* an unclaimed slot, as in the whole-slot path */
-                    rec->pack(j, dst);
+                    if(piggyback_home) {memcpy(dst, &j, sizeof(int));}
+                    if(j < 0) {memset(dst + pay_off, 0, rec->bytes); continue;}   /* an unclaimed slot, as in the whole-slot path */
+                    rec->pack(j, dst + pay_off);
                 }
             }
             int staged_total = 0;
@@ -1192,7 +1208,11 @@ static void gx_pack_and_forward_particle_exchange(const int *send_home_idx,
 #pragma omp for schedule(static) nowait
 #endif
                 for(int k = 0; k < round_recv_count[t]; k++)
-                    {rec->unpack(slot_base + round_recv_disp[t] + k, recv_rec + (size_t) (staged_disp[t] + k) * rb);}
+                {
+                    const char *src = recv_rec + (size_t) (staged_disp[t] + k) * rb;
+                    if(piggyback_home) {memcpy(&recv_home_idx_out[round_recv_disp[t] + k], src, sizeof(int));}
+                    rec->unpack(slot_base + round_recv_disp[t] + k, src + pay_off);
+                }
             }
             myfree(recv_rec);
             myfree(send_rec);
@@ -1387,13 +1407,17 @@ static void gx_walk_export_discover(
      * sendbuf (using per-(thread,peer) displacements).  The routed SET is
      * unchanged (order-independent bitmap); only per-peer envelope ORDER differs (D6: FP-reorder only). */
     const ModeBTopleafMap &map = mode_b_topleaf_map_current();
-    SourceReachSplitPrep split_prep;
-    /* Gate O(NTopleaves) split prep on both an absolute floor and O(n_local_queries) scaling
-     * so small-active steps never scan the global top-leaf table. */
-    if(search_mode != NGB_SEARCH_ONEWAY && n_local_queries >= 4096 &&
-       (long long) n_local_queries * 2LL >= (long long) NTopleaves) {
-        source_reach_map_build_split_prep(split_prep, supply_mask, walker_j_reach_scale);
+    static const SourceReachSplitPrep kEmptySplitPrep{};
+    const SourceReachSplitPrep *split_prep_ptr = &kEmptySplitPrep;
+    /* Persistent epoch-cached split prep: only pay O(NTopleaves) build when queries scale
+     * with NTopleaves (strict O(N_active) on tiny steps), while reusing an already-cached
+     * prep in O(1) for medium-N calls within the same tree/time/bound epoch. */
+    if(search_mode != NGB_SEARCH_ONEWAY &&
+       (2LL * (long long)n_local_queries >= (long long)NTopleaves ||
+        (n_local_queries >= 256 && source_reach_map_split_prep_is_cached(supply_mask, walker_j_reach_scale)))) {
+        split_prep_ptr = &source_reach_map_get_split_prep(supply_mask, walker_j_reach_scale);
     }
+    const SourceReachSplitPrep &split_prep = *split_prep_ptr;
 #ifdef _OPENMP
     int nthr = omp_get_max_threads();
 #else
@@ -1481,27 +1505,32 @@ static void gx_walk_export_discover(
         tot_r += rc[t];
     }
     if(tot_s > INT_MAX || tot_r > INT_MAX) env_range_ok = 0;
-    {
-        int range_ok_all = 0;
-        MPI_Allreduce(&env_range_ok, &range_ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-        if(!range_ok_all) {
-            if(ThisTask == 0) {
-                printf("ERROR: walk-export envelope counts exceed int MPI transport range (caller=%s)\n",
-                       spec->caller_name ? spec->caller_name : "?");
-                fflush(stdout);
-            }
-            free(sc); free(sd); free(rc); free(rd);
-            if(res) res->status = GX_WALK_EXPORT_UNAVAILABLE;
-            return;
+    /* Allocate sendbuf/recv only when local counts fit int MPI range, then agree BOTH
+     * range validity and buffer allocation in one collective MPI_Allreduce before Alltoallv. */
+    struct gx_export_envelope_t *sendbuf = env_range_ok
+        ? (struct gx_export_envelope_t *) malloc((size_t)(tot_s > 0 ? tot_s : 1) * sizeof(struct gx_export_envelope_t))
+        : NULL;
+    struct gx_export_envelope_t *recv = env_range_ok
+        ? (struct gx_export_envelope_t *) malloc((size_t)(tot_r > 0 ? tot_r : 1) * sizeof(struct gx_export_envelope_t))
+        : NULL;
+    int post_a2a_ok[2] = {env_range_ok, (env_range_ok && sendbuf && recv) ? 1 : 0};
+    int post_a2a_all[2] = {0, 0};
+    MPI_Allreduce(post_a2a_ok, post_a2a_all, 2, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    if(!post_a2a_all[0]) {
+        if(ThisTask == 0) {
+            printf("ERROR: walk-export envelope counts exceed int MPI transport range (caller=%s)\n",
+                   spec->caller_name ? spec->caller_name : "?");
+            fflush(stdout);
         }
+        free(sendbuf); free(recv); free(sc); free(sd); free(rc); free(rd);
+        if(res) res->status = GX_WALK_EXPORT_UNAVAILABLE;
+        return;
     }
-    struct gx_export_envelope_t *sendbuf = (struct gx_export_envelope_t *) malloc((size_t)(tot_s > 0 ? tot_s : 1) * sizeof(struct gx_export_envelope_t));
-    struct gx_export_envelope_t *recv    = (struct gx_export_envelope_t *) malloc((size_t)(tot_r > 0 ? tot_r : 1) * sizeof(struct gx_export_envelope_t));
-    /* buffer alloc — collective before the Alltoallv (a NULL recv would fault the collective). */
-    int buf_ok_local = (sendbuf && recv) ? 1 : 0, buf_ok_all = 0;
-    MPI_Allreduce(&buf_ok_local, &buf_ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-    if(!buf_ok_all) { free(sendbuf); free(recv); free(sc); free(sd); free(rc); free(rd);
-                      if(res) res->status = GX_WALK_EXPORT_ALLOC_FAIL; return; }
+    if(!post_a2a_all[1]) {
+        free(sendbuf); free(recv); free(sc); free(sd); free(rc); free(rd);
+        if(res) res->status = GX_WALK_EXPORT_ALLOC_FAIL;
+        return;
+    }
     if(tot_s > 0) {
         std::vector<long> tdisp((size_t)nthr * (size_t)NTask, 0);
         for(int t = 0; t < NTask; t++) {
@@ -1593,32 +1622,67 @@ static void gx_walk_export_discover(
     const double probe_t0 = GX_PROBE_CLOCK();
     int probe_stopped = 0;
     if(receiver_ok && !receiver_done_on_device) {
-        std::vector<std::vector<int>> per_recv_cands((size_t)(tot_r > 0 ? tot_r : 0));
-        const int recv_chunk = gizmo_omp_particle_chunk(tot_r);
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, recv_chunk) if(tot_r > 1)
-#endif
-        for(long k = 0; k < tot_r; k++) {
-            if(probe_budget > 0) {
-                if(__atomic_load_n(&probe_stopped, __ATOMIC_RELAXED)) {continue;}
-                if((k & 63) == 0 && GX_PROBE_CLOCK() - probe_t0 > probe_budget) {__atomic_store_n(&probe_stopped, 1, __ATOMIC_RELAXED); continue;}
-            }
-            const struct gx_export_envelope_t *e = &recv[k];
-            std::vector<int> &cvk = per_recv_cands[k];
-            cvk.clear();
-            mode_b_walk_from_start_nodes(e->pos, e->h, supply_mask, search_mode,
-                                         spec->radius_policy, e->nodes, e->n_nodes,
-                                         cvk, walker_j_reach_scale);
+        struct RecvRowRef { int tid; size_t off; int len; };
+        std::vector<RecvRowRef> recv_refs;
+        std::vector<std::vector<int>> tcands((size_t)nthr);
+        int recv_alloc_fail = 0;
+        try {
+            recv_refs.assign((size_t)(tot_r > 0 ? tot_r : 0), RecvRowRef{0, 0, 0});
+        } catch(const std::bad_alloc &) {
+            recv_alloc_fail = 1;
         }
-        /* One row per envelope that found candidates, pointing into its own candidate
-         * list, in ascending peer order (preserving exact peer-ascending, envelope-ascending
+        if(recv_alloc_fail) {
+            receiver_ok = 0;
+        } else {
+            const int recv_chunk = gizmo_omp_particle_chunk(tot_r);
+#ifdef _OPENMP
+#pragma omp parallel if(tot_r > 1)
+#endif
+            {
+#ifdef _OPENMP
+                const int tid = omp_get_thread_num();
+#else
+                const int tid = 0;
+#endif
+                std::vector<int> &flat = tcands[(size_t)tid];
+                std::vector<int> scratch;
+                scratch.reserve(64);
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, recv_chunk)
+#endif
+                for(long k = 0; k < tot_r; k++) {
+                    if(__atomic_load_n(&recv_alloc_fail, __ATOMIC_RELAXED)) {continue;}
+                    if(probe_budget > 0) {
+                        if(__atomic_load_n(&probe_stopped, __ATOMIC_RELAXED)) {continue;}
+                        if((k & 63) == 0 && GX_PROBE_CLOCK() - probe_t0 > probe_budget) {__atomic_store_n(&probe_stopped, 1, __ATOMIC_RELAXED); continue;}
+                    }
+                    const struct gx_export_envelope_t *e = &recv[k];
+                    scratch.clear();
+                    try {
+                        mode_b_walk_from_start_nodes(e->pos, e->h, supply_mask, search_mode,
+                                                     spec->radius_policy, e->nodes, e->n_nodes,
+                                                     scratch, walker_j_reach_scale);
+                        const int cnt = (int)scratch.size();
+                        if(cnt > 0) {
+                            const size_t off = flat.size();
+                            flat.insert(flat.end(), scratch.begin(), scratch.end());
+                            recv_refs[(size_t)k] = RecvRowRef{tid, off, cnt};
+                        }
+                    } catch(const std::bad_alloc &) {
+                        __atomic_store_n(&recv_alloc_fail, 1, __ATOMIC_RELAXED);
+                    }
+                }
+            }
+            if(recv_alloc_fail || probe_stopped) {receiver_ok = 0;}   /* abandoned below; the vote tells every rank to redo the discovery */
+        }
+        /* One row per envelope that found candidates, pointing into its thread's flat
+         * buffer, in ascending peer order (preserving exact peer-ascending, envelope-ascending
          * order via GizmoOrderedSelection over [0, tot_r)). */
-        if(probe_stopped) {receiver_ok = 0;}   /* abandoned below; the vote tells every rank to redo the discovery */
         std::vector<struct gx_candidate_row> rows;
         if(receiver_ok && tot_r > 0) try {
             auto keep_row = [&](long k) -> bool {
                 const int peer = envelope_peer[(size_t)k];
-                return peer >= 0 && peer != ThisTask && !per_recv_cands[(size_t)k].empty();
+                return peer >= 0 && peer != ThisTask && recv_refs[(size_t)k].len > 0;
             };
             GizmoOrderedSelection row_sel;
             const long n_rows = row_sel.count(tot_r, HOST_THREAD_BOOKKEEPING, keep_row);
@@ -1626,8 +1690,8 @@ static void gx_walk_export_discover(
             if(n_rows > 0) {
                 struct gx_candidate_row *dst_rows = rows.data();
                 row_sel.fill(keep_row, [&](long k, long slot) -> int {
-                    std::vector<int> &cvk = per_recv_cands[(size_t)k];
-                    dst_rows[slot] = {&recv[k], envelope_peer[(size_t)k], cvk.data(), (int)cvk.size()};
+                    const RecvRowRef &rr = recv_refs[(size_t)k];
+                    dst_rows[slot] = {&recv[k], envelope_peer[(size_t)k], tcands[(size_t)rr.tid].data() + rr.off, rr.len};
                     return 0;
                 });
             }
@@ -2016,17 +2080,26 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
     }
     send_set->slots = NULL;
     send_set->capacity = send_set->used = 0;
+    int any_behind = 0;
+    const integertime ti_now_cert = All.Ti_Current;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)total_send))
+#pragma omp parallel for schedule(static) reduction(|:any_behind) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)total_send))
 #endif
-    for(int off = 0; off < total_send; off++) {send_home_idx[off] = h_pool[send_home_idx[off]];}
-    /* Advance the exported particles before copying them, so nothing goes on the
-     * wire behind the time its receiver will read it at. */
-    const int send_list_current = gx_certify_send_list_current(send_home_idx, total_send, All.Ti_Current);
+    for(int off = 0; off < total_send; off++) {
+        const int j = h_pool[send_home_idx[off]];
+        send_home_idx[off] = j;
+        if(j >= 0 && j < NumPart && P[j].Ti_current != ti_now_cert) {any_behind = 1;}
+    }
+    /* Advance any exported particle still behind the current time (normally none
+     * after gx_send_set_accept_rows, skipping the serial certify scan). */
+    const int send_list_current = any_behind ? gx_certify_send_list_current(send_home_idx, total_send, ti_now_cert) : 0;
 
-    /* === Step 6: pack and Alltoallv particles + cells, then home_idx === */
+    /* === Step 6: pack and Alltoallv particles + cells (+ piggybacked home_idx when compact) === */
+    const struct ghost_compact_record *import_rec = (spec->import_rec && spec->import_rec->bytes > 0) ? spec->import_rec : NULL;
+    int *recv_home_idx = (int *) malloc((total_recv > 0 ? total_recv : 1) * sizeof(int));
     gx_pack_and_forward_particle_exchange(send_home_idx, send_count, send_disp,
-                                          &P[NumPart], &CellP[NumPart], recv_count, recv_disp, NULL);
+                                          &P[NumPart], &CellP[NumPart], recv_count, recv_disp,
+                                          import_rec, import_rec ? recv_home_idx : NULL);
 
     /* Update counts now so home_idx receive can land at &P[NumPart_before_ghost+...] */
     NumGhostParticles = total_recv;
@@ -2037,11 +2110,12 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
        that time -- but only if that advance actually happened. */
     if(send_list_current == 0) {g_ghost_pool_current_ti = All.Ti_Current;}
 
-    /* Home-index exchange + provenance maps. */
-    int *recv_home_idx = (int *) malloc((total_recv > 0 ? total_recv : 1) * sizeof(int));
-    gizmo_mpi_alltoallv_typed(send_home_idx, send_count, send_disp,
-                              recv_home_idx, recv_count, recv_disp,
-                              sizeof(int), MPI_COMM_WORLD);
+    /* Home-index exchange (skipped when already piggybacked inside compact import_rec) + provenance maps. */
+    if(!import_rec) {
+        gizmo_mpi_alltoallv_typed(send_home_idx, send_count, send_disp,
+                                  recv_home_idx, recv_count, recv_disp,
+                                  sizeof(int), MPI_COMM_WORLD);
+    }
     ghost_home_rank_map = (int *) malloc((total_recv > 0 ? total_recv : 1) * sizeof(int));
     ghost_home_index_map = recv_home_idx;
 #ifdef _OPENMP
@@ -2131,7 +2205,7 @@ void ghost_exchange(double safety_factor)
      * exchanged cross-rank on the nodes the export walk descends, so it bounds
      * this reach per type. */
     struct ghost_exchange_spec_t sp = {GHOST_TYPE_ALL, GHOST_TYPE_ALL, NGB_SEARCH_SYMMETRIC, safety_factor, "all_types", -1, NULL, NULL,
-                                       MODE_B_RADIUS_LEGACY_KERNEL_ALLTYPES, 1.0};
+                                       MODE_B_RADIUS_LEGACY_KERNEL_ALLTYPES, 1.0, NULL};
     ghost_exchange_impl(&sp);
 }
 void ghost_exchange_hydro(double safety_factor)
@@ -2139,14 +2213,14 @@ void ghost_exchange_hydro(double safety_factor)
     /* Gas-only supply at the legacy all-types kernel radius, which the per-type
      * node band is built from, so the band bounds this spec's reach. */
     struct ghost_exchange_spec_t sp = {GHOST_TYPE_0, GHOST_TYPE_0, NGB_SEARCH_SYMMETRIC, safety_factor, "hydro_symmetric", -1, NULL, NULL,
-                                       MODE_B_RADIUS_LEGACY_KERNEL_ALLTYPES, 1.0};
+                                       MODE_B_RADIUS_LEGACY_KERNEL_ALLTYPES, 1.0, NULL};
     ghost_exchange_impl(&sp);
 }
 void ghost_exchange_hydro_oneway(double safety_factor)
 {
     /* ONEWAY opens on the query's own radius; the supply side bounds nothing here. */
     struct ghost_exchange_spec_t sp = {GHOST_TYPE_0, GHOST_TYPE_0, NGB_SEARCH_ONEWAY, safety_factor, "hydro_oneway", -1, NULL, NULL,
-                                       MODE_B_RADIUS_LEGACY_KERNEL_ALLTYPES, 1.0};
+                                       MODE_B_RADIUS_LEGACY_KERNEL_ALLTYPES, 1.0, NULL};
     ghost_exchange_impl(&sp);
 }
 
@@ -2273,9 +2347,11 @@ static int ghost_refresh_values_with(const struct ghost_compact_record *rec)
         if(NumPart != NumPart_before_ghost + NumGhostParticles ||
            recv_tot != (long long)NumGhostParticles ||
            send_tot != (long long)ghost_send_home_count) {rc = GHOST_REFRESH_FAIL_POOL_MUTATED;}
-        /* A compact record carries no positions or kernel radii: it may only refresh a pool
-           already current to this time, so nothing it leaves out can have moved. */
-        if(rec && g_ghost_pool_current_ti != All.Ti_Current) {rc = GHOST_REFRESH_FAIL_POOL_MUTATED;}
+        /* A partial compact record carries no positions or kernel radii: it may only refresh
+           a pool already current to this time, so nothing it leaves out can have moved.
+           A full compact import record (carries_geometry != 0) zeroes and populates every
+           needed slot field including geometry, so it may restore an uninitialized parked pool. */
+        if(rec && !rec->carries_geometry && g_ghost_pool_current_ti != All.Ti_Current) {rc = GHOST_REFRESH_FAIL_POOL_MUTATED;}
     }
     /* The transport below is collective, and so is the caller's fallback (a
        cleanup + re-import): every rank refreshes or none does. */

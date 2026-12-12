@@ -3369,6 +3369,7 @@ void gizmo_kokkos_finalize(void)
     transport_subcycle_gpu_release();
 #endif
     gpu_kicks_release();
+    density_hbm_gas_mirror_release();
     gx_top_leaf_map_release();
     gx_motion_target_release();
     force_tree_release_retained();

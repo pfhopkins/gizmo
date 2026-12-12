@@ -3531,10 +3531,10 @@ void gx_motion_target_mark_host(int j)
 void gx_motion_target_set_armed(int armed) {g_motion_targets_armed = armed;}
 int  gx_motion_target_armed(void) {return g_motion_targets_armed;}
 
-void gx_motion_target_consume(void)
+void gx_motion_target_consume(int need_device_fence)
 {
     if(!g_motion_targets.counter || !g_motion_targets.list) {return;}
-    Kokkos::fence();   /* the markers may be device kernels */
+    if(need_device_fence) {Kokkos::fence();}   /* skip unnecessary GPU fence on host-only Mode B */
     const int claimed = *g_motion_targets.counter;
     const int n = (claimed < g_motion_targets.capacity) ? claimed : g_motion_targets.capacity;
     if(n > 0) {gizmo_motion_bound_raise(g_motion_targets.list, n);}
@@ -3560,7 +3560,7 @@ void gizmo_motion_bound_raise(const int *idx, int n)
     gpu_step_sidx_raise_motion(idx, n);
 }
 
-void gx_touched_set_drift_and_mark(integertime time1)
+void gx_touched_set_drift_and_mark_ex(integertime time1, void (*post_drift_cb)(const int *, int, void *), void *cb_ctx)
 {
     if(!g_touched_set.counter || !g_touched_set.list) {return;}
 
@@ -3569,57 +3569,37 @@ void gx_touched_set_drift_and_mark(integertime time1)
      * count reads as whatever was there when the launch returned. */
     Kokkos::fence();
 
-    /* The cursor counts every claim, including any the list had no room for, so
-     * it is what the append attempted rather than what the list holds.  The two
-     * agree unless the generation stamp and the list disagree about how many
-     * owned slots there are, which the ensure makes impossible -- but the
-     * consequence of trusting the cursor if they ever did is a read past the
-     * allocation, here, several kernel launches before the anomaly that records
-     * the overflow is ever looked at.  So the allocation bounds the read, and the
-     * anomaly stays the thing that reports it. */
     g_touched_consumed_this_epoch = 1;   /* the fence above has waited for this epoch's claims */
     const int claimed = *g_touched_set.counter;
     const int n = (claimed < g_touched_set.capacity) ? claimed : g_touched_set.capacity;
-    /* First claims for THIS pass. Reported separately from the pass and call
-       counts so a reduction factor is read rather than inferred from a quotient
-       whose denominator has to be guessed. */
     if(n <= 0) {return;}
 
-    /* Which of these are actually behind is drift_particles_batch's question and
-     * it already answers it -- deciding it here as well would be a second place
-     * owning the same test.  So it is asked to hand its compaction back, in
-     * place: the recorded list becomes the advanced list, and `n_drifted` is how
-     * much of it is live.  The status it returns says only that a controlled stop
-     * is pending somewhere, so nothing branches on it. */
     int n_drifted = 0;
     (void) drift_particles_batch(g_touched_set.list, n, time1,
                                  g_touched_set.list, &n_drifted);
 
-    /* drift_particle rescales KernelRadius, so a particle it ADVANCED owes a
-     * dirty mark -- and only those.  Marking everything the walk recorded would
-     * mark the already-current majority too: measured on a mixed-timebin vehicle,
-     * only 19.3% of recorded particles were behind, so that is several times the
-     * cache invalidation the work actually justifies, and it can push the dirty
-     * tracker over its promote-to-all threshold for nothing. */
-    if(n_drifted > 0) {gizmo_mark_kernel_radius_dirty_indices(g_touched_set.list, n_drifted);}
+    if(n_drifted > 0) {
+        gizmo_mark_kernel_radius_dirty_indices(g_touched_set.list, n_drifted);
+        if(post_drift_cb) {post_drift_cb(g_touched_set.list, n_drifted, cb_ctx);}
+    }
 
 #if BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE
-    /* A drift through an outflow face removes the particle (its Mass becomes 0), so the mass verdicts the
-     * recording walk left for the particles just advanced may no longer hold: they are retired, and the next
-     * visit reads Mass again.  Without such faces a drift cannot change whether a mass is positive. */
     if(n_drifted > 0 && g_touched_set.mass_verdict) {
         unsigned int *verdict = g_touched_set.mass_verdict;
         const int *advanced = g_touched_set.list;
         const int capacity = g_touched_set.capacity;
         Kokkos::parallel_for("touched_mass_verdict_retire", Kokkos::RangePolicy<>(0, n_drifted),
                              KOKKOS_LAMBDA(int k) {const int j = advanced[k]; if(j >= 0 && j < capacity) {verdict[j] = 0u;}});
-        /* Finished before anything else runs: the next pass may walk on the host, which would
-         * otherwise rewrite the list this kernel reads. */
         Kokkos::fence();
     }
 #endif
 
     *g_touched_set.counter = 0;
+}
+
+void gx_touched_set_drift_and_mark(integertime time1)
+{
+    gx_touched_set_drift_and_mark_ex(time1, nullptr, nullptr);
 }
 
 

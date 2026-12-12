@@ -702,6 +702,46 @@ struct nlr_spec_writes_neighbour_motion<Spec, std::void_t<decltype(Spec::writes_
 template <typename Spec>
 constexpr bool nlr_spec_writes_neighbour_motion_v = nlr_spec_writes_neighbour_motion<Spec>::value;
 
+/* Optional Spec::marks_motion_targets_inline: when true alongside
+ * writes_neighbour_motion, pair_kernel calls gx_motion_target_mark itself only
+ * on neighbours whose velocity actually changed, so the runner skips blind
+ * pre-kernel marking of every candidate. */
+template <typename Spec, typename = void>
+struct nlr_spec_marks_motion_targets_inline : std::false_type {};
+template <typename Spec>
+struct nlr_spec_marks_motion_targets_inline<Spec, std::void_t<decltype(Spec::marks_motion_targets_inline)>>
+    : std::integral_constant<bool, Spec::marks_motion_targets_inline> {};
+template <typename Spec>
+constexpr bool nlr_spec_marks_motion_targets_inline_v = nlr_spec_marks_motion_targets_inline<Spec>::value;
+
+/* Optional Mode-D device-mirror lifecycle hooks on Spec (e.g. DensitySpec's
+ * compact HBM gas neighbor cache): prepare once when Mode D enters, scatter-
+ * patch after every nlr_record_and_drift batch, and clear on Mode D -> Mode B
+ * mid-call handover. */
+template <typename Spec, typename = void>
+struct nlr_spec_has_mode_d_prepare : std::false_type {};
+template <typename Spec>
+struct nlr_spec_has_mode_d_prepare<Spec, std::void_t<decltype(Spec::mode_d_prepare(
+    std::declval<typename Spec::DeviceContext&>(), std::declval<int>()))>> : std::true_type {};
+template <typename Spec>
+constexpr bool nlr_spec_has_mode_d_prepare_v = nlr_spec_has_mode_d_prepare<Spec>::value;
+
+template <typename Spec, typename = void>
+struct nlr_spec_has_mode_d_on_drifted : std::false_type {};
+template <typename Spec>
+struct nlr_spec_has_mode_d_on_drifted<Spec, std::void_t<decltype(Spec::mode_d_on_drifted(
+    std::declval<const typename Spec::DeviceContext&>(), std::declval<const int*>(), std::declval<int>()))>> : std::true_type {};
+template <typename Spec>
+constexpr bool nlr_spec_has_mode_d_on_drifted_v = nlr_spec_has_mode_d_on_drifted<Spec>::value;
+
+template <typename Spec, typename = void>
+struct nlr_spec_has_mode_d_release : std::false_type {};
+template <typename Spec>
+struct nlr_spec_has_mode_d_release<Spec, std::void_t<decltype(Spec::mode_d_release(
+    std::declval<typename Spec::DeviceContext&>()))>> : std::true_type {};
+template <typename Spec>
+constexpr bool nlr_spec_has_mode_d_release_v = nlr_spec_has_mode_d_release<Spec>::value;
+
 /* Whether the pair kernel never takes a neighbour's mass to zero or below.  A fused
  * device walk tests a candidate's type, position and mass; type and position come
  * from the leaf mirror, which is exact for every loop because no pair kernel writes
@@ -2331,12 +2371,10 @@ struct NlrQueryEnvelope {
      * reply merge sums them). n_nodes==0 = broadcast query (full local walk on
      * the receiver: uncovered-policy loops). */
     int        n_nodes;
-    /* Call-scoped subgroup slot for receiver-side iterative envelope caching
-     * (>= 0 only for single-chunk queries of Specs that opt into
-     * modeb_envelope_iter_cache; -1 otherwise). Reuses the former 4-byte wire
-     * padding slot so sizeof(NlrQueryEnvelope) and streaming round boundaries
-     * stay unchanged. */
-    int        cache_slot;
+    /* Receiver-side cache key slot (>= 0 for cached queries; -1 otherwise).
+     * 64-bit so (particle_or_subgroup_slot << 12) | chunk_idx supports up to
+     * 4096 chunks per peer without truncating large particle indices. */
+    int64_t    cache_slot;
     int        NodeList[NODELISTLENGTH];
     ActiveData active;
 };

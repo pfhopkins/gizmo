@@ -27,6 +27,7 @@
 
 #include "../mesh/neighbor_loop_runner.h"
 #include "../mesh/mode_b_local_walker.h"      /* MODE_B_SEARCH_*, MODE_B_RADIUS_* */
+#include "../mesh/gpu_neighbor_list.h"        /* GxMotionTargetSet, gx_motion_target_mark */
 #include "../mesh/ghost_exchange_functions.h" /* gx_pair_accept_wrap_and_test */
 #include "sink_functions.h"                /* sink_vesc_gpu, sink_check_boundedness_gpu, sink_fb_angleweight_localcoupling_gpu */
 #if defined(COSMIC_RAY_FLUID) && defined(SINK_COSMIC_RAYS)
@@ -213,7 +214,8 @@ struct SinkSwkActiveState {
  *
  * Trivially copyable. Mirrors SinkFeedDeviceContext exactly. */
 struct SinkSwkDeviceContext : NeighborLoopDeviceContextBase {
-    const SinkSwallowLocalIn *per_active_local;   /* UVM, [num_active] */
+    const SinkSwallowLocalIn *per_active_local;   /* UVM (Mode A) or host_locals alias (Mode B), [num_active] */
+    struct GxMotionTargetSet  motion_targets;     /* opened by runner's NlrMotionTargetScope before populate */
 };
 
 /* ============================================================================
@@ -238,7 +240,7 @@ struct SinkSwkDeviceContext : NeighborLoopDeviceContextBase {
  * ========================================================================== */
 
 KOKKOS_INLINE_FUNCTION
-static void sink_swk_pair_kernel(const SinkSwkActiveState& active,
+static bool sink_swk_pair_kernel(const SinkSwkActiveState& active,
                                   const SinkSwkCallScalars& scalars,
                                   struct particle_data& neighbor_particle,
                                   struct gas_cell_data* neighbor_cell,
@@ -247,10 +249,10 @@ static void sink_swk_pair_kernel(const SinkSwkActiveState& active,
     const SinkSwallowLocalIn& local      = active.local;
     const double              h_i        = (double)local.KernelRadius;
 
-    if(neighbor_particle.Mass <= 0) return;
+    if(neighbor_particle.Mass <= 0) return false;
 #ifdef HYDRO_MULTIFLUID_DM
     /* skip dark-fluid gas: not coupled to baryonic sinks via accretion or feedback. */
-    if(neighbor_particle.Type == 0 && neighbor_particle.FluidType == FLUID_DM) return;
+    if(neighbor_particle.Type == 0 && neighbor_particle.FluidType == FLUID_DM) return false;
 #endif
 
     /* dpos / r2 with periodic wrap (mirrors sink_swallow_and_kick_gpu.cc:291-293). */
@@ -594,9 +596,8 @@ static void sink_swk_pair_kernel(const SinkSwkActiveState& active,
 
     /* delta j-writes atomically. Mirrors legacy
      * sink_swallow_and_kick_functions.h:399-439. */
-    if(Mass_j != Mass_j_0 ||
-       Vel_j[0] != Vel_j_0[0] || Vel_j[1] != Vel_j_0[1] || Vel_j[2] != Vel_j_0[2] ||
-       InternalEnergy_j != InternalEnergy_j_0) {
+    const bool vel_changed = (Vel_j[0] != Vel_j_0[0] || Vel_j[1] != Vel_j_0[1] || Vel_j[2] != Vel_j_0[2]);
+    if(Mass_j != Mass_j_0 || vel_changed || InternalEnergy_j != InternalEnergy_j_0) {
         if(Mass_j > 0) {
             double dmass = Mass_j - Mass_j_0;
             double current_mass = (double)Kokkos::atomic_load(&neighbor_particle.Mass);
@@ -628,6 +629,7 @@ static void sink_swk_pair_kernel(const SinkSwkActiveState& active,
             Kokkos::atomic_add(&neighbor_cell->InternalEnergyPred, (MyDouble)dIE);
         }
     }
+    return vel_changed;
 }
 
 /* ============================================================================
@@ -640,7 +642,7 @@ struct SinkSwkSpec {
      * ==================================================================== */
 
     static constexpr const char *loop_name = "sink_swk";
-    static constexpr int          modeb_omp_work_per_active = 16; /* sink neighborhoods are large; count each active as 16 units of neighbour work */
+    static constexpr int          modeb_omp_work_per_active = 64; /* symmetric all-types sink walks touch ~10^3-10^4 candidates/sink */
     static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::EpsilonAtomic; /* a cell is drained only by the one sink whose ID it carries in SwallowID, so the read-then-add on its mass has a single writer; the kicks to unswallowed neighbours are order-independent atomics */
 
     static constexpr int                     search_mode        = MODE_B_SEARCH_SYMMETRIC;
@@ -672,8 +674,10 @@ struct SinkSwkSpec {
     /* NeighborData carries non-const pointers — sink_swk pair body does
      * many j-side atomic writes. */
     struct NeighborData {
+        int j;
         struct particle_data *neighbor_particle;
         struct gas_cell_data *neighbor_cell;
+        struct GxMotionTargetSet motion_targets;
     };
 
     struct Aux {
@@ -683,7 +687,8 @@ struct SinkSwkSpec {
 
     static constexpr bool uses_ghost_write_detector = true;
     static constexpr bool uses_ghost_writeback      = true;
-    static constexpr bool writes_neighbour_motion = true;   /* a swallowing sink kicks the cells it drains */
+    static constexpr bool writes_neighbour_motion     = true;   /* a swallowing sink kicks the cells it drains */
+    static constexpr bool marks_motion_targets_inline = true;   /* pair_kernel marks only neighbours whose velocity actually changed */
 
     /* ghost_write_detector_begin/end: runner default (loop_name = "sink_swk"). */
     static void ghost_writeback_begin      (const struct neighbor_loop_args&,
@@ -766,8 +771,10 @@ struct SinkSwkSpec {
                                        const ActiveData& /*active*/)
     {
         NeighborData neighbor;
+        neighbor.j                 = j;
         neighbor.neighbor_particle = &dctx.P[j];
         neighbor.neighbor_cell     = (dctx.CellP && dctx.P[j].Type == 0) ? &dctx.CellP[j] : nullptr;
+        neighbor.motion_targets    = dctx.motion_targets;
         return neighbor;
     }
 
@@ -782,8 +789,10 @@ struct SinkSwkSpec {
         if(!gx_pair_accept_wrap_and_test(active.pos[0] - (double)pj.Pos[0], active.pos[1] - (double)pj.Pos[1],
                                          active.pos[2] - (double)pj.Pos[2], active.h_search,
                                          nlr_particle_symmetric_radius(pj, radius_policy), NGB_SEARCH_SYMMETRIC)) {return;}
-        sink_swk_pair_kernel(active, cs, *neighbor.neighbor_particle,
-                              neighbor.neighbor_cell, accum);
+        if(sink_swk_pair_kernel(active, cs, *neighbor.neighbor_particle,
+                                neighbor.neighbor_cell, accum)) {
+            gx_motion_target_mark(neighbor.motion_targets, neighbor.j);
+        }
     }
 
     static void apply_active_writeback(const neighbor_loop_args& args,

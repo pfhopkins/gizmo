@@ -241,6 +241,15 @@ struct gpu_neighbor_list_t;
 bool gizmo_hydro_corridor_csr_arrays(const int **rows, int *n_rows, const int64_t **offsets, const int **neighbors,
                                      const struct gpu_neighbor_list_t **device);
 
+/* Compact typed ghost import / refresh records for the gas hydro corridor.
+ * Both share the same SSOT field visitor: import_record zeroes each ghost slot
+ * before unpacking so no stale bytes survive on initial import; refresh_record
+ * unpacks in place for value-only refreshes (e.g. parked-pool restore). Both
+ * return nullptr when an uncovered physics module is compiled, causing callers
+ * to fall back to the full P + CellP transfer. */
+const struct ghost_compact_record *gizmo_hydro_corridor_import_record(void);
+const struct ghost_compact_record *gizmo_hydro_corridor_refresh_record(void);
+
 /* Tear down the corridor at the end of hydro work for this step. Resets
  * the mode to UNSET so any unexpected read between steps is detectable.
  * Also clears the corridor's file-static external_csr view (does NOT

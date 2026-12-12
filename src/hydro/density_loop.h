@@ -206,8 +206,14 @@ struct DensityIterScratch {
      * IterScratch instead. density_finalize_post_runner writes
      * CellP[i].ConditionNumber at the end, from the converged
      * accum.NV_T re-inversion. */
-    double   condition_number_current;
-    bool     cn_initialized;
+    double        condition_number_current;
+    bool          cn_initialized;
+    /* Converged NV_T upper-triangle inverse + FaceClosureError persisted from
+     * after_iter_body so density_finalize_post_runner avoids a second 3x3
+     * matrix inversion and conditioning loop per gas cell. */
+    MyFloat       final_NV_T_inv[6];
+    MyFloat       final_face_closure_error;
+    unsigned char final_nv_t_valid;
 };
 
 /* ============================================================================
@@ -243,14 +249,47 @@ struct DensityActiveState {
 #endif
 };
 
+/* Compact HBM gas neighbor cache for Mode-D GPU density walks: holds the exact
+ * fields read by DensitySpec::pair_kernel on gas neighbor j in ~64-72 B instead
+ * of scattered 1.1 KB P[j] + 1.8-3.6 KB CellP[j] AoS reads over NVLink-C2C / HBM. */
+#if (defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)) \
+    && !defined(DO_FLUID_ALTSPECIES_DRAG_CALCULATION) \
+    && !defined(SPHAV_CD10_VISCOSITY_SWITCH) \
+    && !defined(HYDRO_SPH) \
+    && !defined(HYDRO_MULTIFLUID) \
+    && !defined(KERNEL_SURFACE_VOLCORR_MATERIAL_AWARE) \
+    && !(defined(GENERAL_RELATIVITY) && (GR_METRIC > 0)) \
+    && !(defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION == 5) || (HYDRO_FIX_MESH_MOTION == 6)))
+#define GIZMO_DENSITY_MODE_D_HBM_MIRROR 1
+#endif
+
+struct DensityHbmGasMirror {
+    double Pos[3];
+    double Mass;
+    double VelPred[3];
+#ifdef SINGLE_STAR_TIMESTEPPING
+    double part_size;
+#endif
+    short int     timebin_eff;
+    unsigned char delay_pos;
+    unsigned char is_gas;
+};
+
+struct DensityDeviceContext : NeighborLoopDeviceContextBase {
+    const DensityHbmGasMirror *gas_mirror;
+    int                        gas_mirror_n;
+};
+
+void density_hbm_gas_mirror_release(void);
+
 /* NeighborData — j-side per-pair sidecar. Density has NO j-side writes
  * (verified §E inventory + design §1f static_assert), so NeighborData
- * is read-only pointers to the j-side P / CellP. neighbor_index is carried
- * only for diagnostics/assertions, not as an extra pair_kernel argument. */
+ * is read-only pointers to the j-side P / CellP (or compact HBM mirror). */
 struct DensityNeighborData {
-    struct particle_data *neighbor_particle;
-    struct gas_cell_data *neighbor_cell;     /* nullptr for non-gas / when no CellP */
-    int                   neighbor_index;    /* j; diagnostic / assertions */
+    struct particle_data       *neighbor_particle;
+    struct gas_cell_data       *neighbor_cell;     /* nullptr for non-gas / when no CellP */
+    const DensityHbmGasMirror  *gas_mirror;        /* non-null on Mode-D compact HBM path */
+    int                         neighbor_index;    /* j; diagnostic / assertions */
 };
 
 /* ============================================================================
@@ -336,7 +375,7 @@ struct DensitySpec {
      * AGS extends with need_wakeup_uvm; density's pure i-side accumulation
      * means
      * no per-call device-side scratch is needed. */
-    using DeviceContext = NeighborLoopDeviceContextBase;
+    using DeviceContext = DensityDeviceContext;
     /* ScatterData: required by runner contract. Density has no j-side
      * scatter (uses_ghost_writeback=false, pure i-side accumulation),
      * so NoScatter — the runner's empty marker type. */
@@ -347,17 +386,21 @@ struct DensitySpec {
      * header lines 1272-1282) copies the converged AccumData into
      * per_active_final_accum[active_slot]. density_finalize_post_runner
      * consumes it for final P[]/CellP[] work. Host-only — std::vector OK. */
+    struct FinalNvtCache {
+        MyFloat       nv_t_inv[6];
+        MyFloat       cond_num;
+        MyFloat       face_closure;
+        unsigned char valid;
+    };
+
     struct Aux {
         /* Converged AccumData per active, copied at the post-iter-loop
          * apply_active_writeback (FINAL-only). */
-        std::vector<AccumData> per_active_final_accum;
-        /* Converged radius per active, copied in after_iter at the
-         * Converged return paths. Needed by density_finalize_post_runner
-         * to write P[i].KernelRadius; the runner does not surface
-         * radii_uvm to the caller, and after_iter can be invoked more than
-         * once per active so a converged value written there would not be
-         * single-valued. */
-        std::vector<double>    per_active_final_h;
+        std::vector<AccumData>     per_active_final_accum;
+        /* Converged radius per active. */
+        std::vector<double>        per_active_final_h;
+        /* Converged NV_T inverse + CN + FaceClosureError persisted from after_iter. */
+        std::vector<FinalNvtCache> per_active_final_nvt;
     };
 
     /* J-side write invariant. */
@@ -371,6 +414,12 @@ struct DensitySpec {
     static bool        is_active(int particle_index) { return density_isactive(particle_index) != 0; }
     static double      search_radius(const neighbor_loop_args& args, int active_slot, int i);
     static CallScalars populate_call_scalars(const neighbor_loop_args& args);
+
+    static void populate_device_context(const neighbor_loop_args& args, DeviceContext& ctx);
+    static void cleanup_device_context (const neighbor_loop_args& args, DeviceContext& ctx);
+    static void mode_d_prepare         (DeviceContext& ctx, int n_active_total);
+    static void mode_d_on_drifted      (const DeviceContext& ctx, const int *drifted_idx, int n_drifted);
+    static void mode_d_release         (DeviceContext& ctx) { ctx.gas_mirror = nullptr; ctx.gas_mirror_n = 0; }
 
     static void apply_active_writeback(const neighbor_loop_args& args,
                                        int active_slot, int i,
@@ -570,12 +619,15 @@ struct DensitySpec {
          * cannot be deferred to finalize; the nudge must fire mid-iter. Tinv
          * is kept in scope specifically so the face-leak computation can run. */
         double ConditionNumber = 0.0;
+        double dimensional_NV_T_normalizer = 1.0;
+        double Tinv[3][3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}};
 #if !defined(HYDRO_KERNEL_SURFACE_VOLCORR)
         double face_closure_error_local = 0.0;  /* gas-only; feeds only the neighbour-number nudge below, which the surface correction replaces */
 #endif
         if (P[i].Type == 0) {
+            scratch.final_nv_t_valid = 0;
             const double V_i = VOLUME_NORM_COEFF_FOR_NDIMS * pow(h, (double)NUMDIMS) / (NumNgb_eff > 0 ? NumNgb_eff : 1.0);
-            const double dimensional_NV_T_normalizer = pow(h, (double)(2 - NUMDIMS));
+            dimensional_NV_T_normalizer = pow(h, (double)(2 - NUMDIMS));
             double NV_T_local[3][3];
             for (int k1 = 0; k1 < 3; ++k1) {
                 for (int k2 = 0; k2 < 3; ++k2) {
@@ -585,7 +637,6 @@ struct DensitySpec {
             const double ConditionNumber_threshold = 10.0 * CONDITION_NUMBER_DANGER;
             const double trace_initial = NV_T_local[0][0] + NV_T_local[1][1] + NV_T_local[2][2];
             double conditioning_term_to_add = 1.05 * (trace_initial / NUMDIMS) / ConditionNumber_threshold;
-            double Tinv[3][3];
             while (true) {
                 ConditionNumber = matrix_invert_ndims(NV_T_local, Tinv);
                 if (ConditionNumber < ConditionNumber_threshold) break;
@@ -957,6 +1008,18 @@ struct DensitySpec {
         scratch.converged = true;
         if (P[i].Type == 0) {
             scratch.condition_number_current = ConditionNumber;
+            scratch.final_NV_T_inv[0] = (MyFloat)(Tinv[0][0] / dimensional_NV_T_normalizer);
+            scratch.final_NV_T_inv[1] = (MyFloat)(Tinv[0][1] / dimensional_NV_T_normalizer);
+            scratch.final_NV_T_inv[2] = (MyFloat)(Tinv[0][2] / dimensional_NV_T_normalizer);
+            scratch.final_NV_T_inv[3] = (MyFloat)(Tinv[1][1] / dimensional_NV_T_normalizer);
+            scratch.final_NV_T_inv[4] = (MyFloat)(Tinv[1][2] / dimensional_NV_T_normalizer);
+            scratch.final_NV_T_inv[5] = (MyFloat)(Tinv[2][2] / dimensional_NV_T_normalizer);
+#if !defined(HYDRO_KERNEL_SURFACE_VOLCORR)
+            scratch.final_face_closure_error = (MyFloat)face_closure_error_local;
+#else
+            scratch.final_face_closure_error = 0;
+#endif
+            scratch.final_nv_t_valid = 1;
         }
         /* Final radius travels to finalize through the single-valued
          * apply_active_writeback_iterative channel. */
@@ -1115,10 +1178,21 @@ struct DensitySpec {
      * local gas capacity here; doing so silently drops cross-rank gas
      * neighbors. */
     KOKKOS_INLINE_FUNCTION
-    static NeighborData load_neighbor(const NeighborLoopDeviceContextBase& ctx,
+    static NeighborData load_neighbor(const DensityDeviceContext& ctx,
                                       int j, const IdentitySidecar& id,
                                       const ActiveData& active) {
         NeighborData n{};
+#ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
+        if(ctx.gas_mirror && j >= 0 && j < ctx.gas_mirror_n) {
+            n.gas_mirror        = &ctx.gas_mirror[j];
+            n.neighbor_particle = nullptr;
+            n.neighbor_cell     = nullptr;
+            n.neighbor_index    = j;
+            (void)id; (void)active;
+            return n;
+        }
+#endif
+        n.gas_mirror        = nullptr;
         n.neighbor_particle = &ctx.P[j];
         n.neighbor_cell     = (ctx.CellP && ctx.P[j].Type == 0)
                               ? &ctx.CellP[j] : nullptr;
@@ -1127,24 +1201,107 @@ struct DensitySpec {
         return n;
     }
 
-    /* pair_kernel — literal port of density_accumulate_neighbor +
-     * density_evaluate_extra_physics_gas (density_functions.h:104-249).
-     * Every legacy `#ifdef` branch ports verbatim per §5 + the no-#error
-     * rule (feedback_port_all_branches_no_error_endstate.md).
-     *
-     * Signature matches runner contract: 4 args (no `int j` — see
-     * mesh/neighbor_loop_runner.cc:854/1825/3147). Index j is encoded
-     * in neighbor.neighbor_particle/neighbor_cell pointers.
-     *
-     * j is always gas (neighbor_type_mask = (1u << 0)); the runner's
-     * load_neighbor populates neighbor_cell for every j the runner
-     * dispatches. Keep the legacy `local->Type == 0` gate around SPHAV_CD10 /
-     * TURB_DRIVING / NV_T blocks exactly as-is. */
     KOKKOS_INLINE_FUNCTION
     static void pair_kernel(const ActiveData& i_active,
                             const NeighborData& neighbor,
                             AccumData& accum, NoScatter& /*scatter*/,
                             const CallScalars& cs) {
+#ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
+        if(neighbor.gas_mirror != nullptr) {
+            const DensityHbmGasMirror &gm = *neighbor.gas_mirror;
+            if(!gm.is_gas) return;
+#ifdef GALSF_SUBGRID_WINDS
+            if(gm.delay_pos) { if (i_active.DelayTime <= 0) return; }
+#endif
+            const double mass_j = gm.Mass;
+            if(mass_j <= 0) return;
+
+            Vec3<double> dp;
+            dp[0] = (double)i_active.pos[0] - gm.Pos[0];
+            dp[1] = (double)i_active.pos[1] - gm.Pos[1];
+            dp[2] = (double)i_active.pos[2] - gm.Pos[2];
+            nearest_xyz(dp);
+            const double r2 = dp.norm_sq();
+            const double h  = (double)i_active.h_search;
+            if(r2 >= h * h) return;
+
+            const double r = sqrt(r2);
+            double hinv, hinv3, hinv4;
+            kernel_hinv(h, &hinv, &hinv3, &hinv4);
+            const double u = r * hinv;
+            double wk, dwk;
+            kernel_main(u, hinv3, hinv4, &wk, &dwk, 0);
+            const double mj_wk = mass_j * wk;
+
+            accum.Ngb += wk;
+            accum.Rho += mj_wk;
+#if defined(RT_SOURCE_INJECTION)
+  #if defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION)
+            if (cs.time_step == 0 || i_active.Type != 5)
+  #endif
+            if ((1 << i_active.Type) & (RT_SOURCES)) {
+                accum.KernelSum_Around_RT_Source += 1.0 - u * u;
+            }
+#endif
+            accum.DrkernNgb += -(NUMDIMS * hinv * wk + u * dwk);
+
+            if(r > 0) {
+                if(i_active.Type == 0) {
+                    accum.NV_T += wk * outer_product(dp);
+                    accum.NV_T_face_weights[0] += wk * dp[0];
+                    accum.NV_T_face_weights[1] += wk * dp[1];
+                    accum.NV_T_face_weights[2] += wk * dp[2];
+#ifdef HYDRO_PARTITION_UNITY_IMPROVE_FD
+                    accum.GradH_numer[0] += (dwk / r) * dp[0];
+                    accum.GradH_numer[1] += (dwk / r) * dp[1];
+                    accum.GradH_numer[2] += (dwk / r) * dp[2];
+                    accum.GradH_denom    += u * dwk;
+#endif
+                }
+                Vec3<double> dv;
+                dv[0] = (double)i_active.Vel[0] - gm.VelPred[0];
+                dv[1] = (double)i_active.Vel[1] - gm.VelPred[1];
+                dv[2] = (double)i_active.Vel[2] - gm.VelPred[2];
+                {
+                    Vec3<MyDouble> pos_i_md = {i_active.pos[0], i_active.pos[1], i_active.pos[2]};
+                    Vec3<MyDouble> pos_j_md = {(MyDouble)gm.Pos[0], (MyDouble)gm.Pos[1], (MyDouble)gm.Pos[2]};
+                    NGB_SHEARBOX_BOUNDARY_VELCORR_(pos_i_md, pos_j_md, dv, 1);
+                }
+                accum.Particle_DivVel -= dwk * (dp[0]*dv[0] + dp[1]*dv[1] + dp[2]*dv[2]) / r;
+                const double mj_dwk_r = mass_j * dwk / r;
+                if(i_active.Type != 0) {
+#if defined(SINK_PARTICLES)
+                    if(i_active.Type == 5) {
+                        const short int TimeBin_j = gm.timebin_eff;
+                        if(accum.Sink_TimeBinGasNeighbor > TimeBin_j) {
+                            accum.Sink_TimeBinGasNeighbor = TimeBin_j;
+                        }
+  #if defined(SINGLE_STAR_TIMESTEPPING)
+                        double dr_eff_wtd = gm.part_size;
+                        dr_eff_wtd = sqrt(dr_eff_wtd * dr_eff_wtd + r * r);
+                        if(dr_eff_wtd < accum.Sink_dr_to_NearestGasNeighbor) {
+                            accum.Sink_dr_to_NearestGasNeighbor = dr_eff_wtd;
+                        }
+  #endif
+                    }
+#endif
+                } else {
+#if defined(TURB_DRIVING)
+                    accum.GasVel[0] += mj_wk * ((double)i_active.Vel[0] - dv[0]);
+                    accum.GasVel[1] += mj_wk * ((double)i_active.Vel[1] - dv[1]);
+                    accum.GasVel[2] += mj_wk * ((double)i_active.Vel[2] - dv[2]);
+#endif
+                }
+#ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
+                accum.GradRho[0] += mj_dwk_r * dp[0];
+                accum.GradRho[1] += mj_dwk_r * dp[1];
+                accum.GradRho[2] += mj_dwk_r * dp[2];
+#endif
+                (void)mj_dwk_r;
+            }
+            return;
+        }
+#endif
 
         struct particle_data       &Pj    = *neighbor.neighbor_particle;
         struct gas_cell_data * const CellPj = neighbor.neighbor_cell;

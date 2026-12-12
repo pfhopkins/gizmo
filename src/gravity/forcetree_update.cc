@@ -101,6 +101,7 @@ void force_update_tree(void)
         DomainList = NULL;
         PRINT_STATUS(" ..Tree has been updated dynamically");
     }
+    mode_b_host_tree_note_bound_change();
 
 }
 
@@ -372,6 +373,65 @@ void gravity_note_motion_bound(const int *idx, int n)
 {
     if(n <= 0 || !idx || !Father || !Nodes || !Extnodes) {return;}
     pending_topnodes_ensure();
+    const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
+    if(hv && hv->nodes && hv->father)
+    {
+        /* Fast host-DRAM filter: every incremental writer of Extnodes[].vmax is
+         * monotonically non-decreasing and full resets rebuild hv, so
+         * hv->nodes[no - tb].vmax <= Extnodes[no].vmax always holds. Any particle
+         * whose parent node in host DRAM already bounds its speed needs zero HBM
+         * reads over NVLink-C2C. */
+        const int tb = hv->tree_base;
+        const int nn = hv->num_nodes;
+        const int ts = hv->tree_slots;
+        const int limit = (NumPart < All.TreeParticleSlots) ? NumPart : All.TreeParticleSlots;
+        const int safe_lim = (limit < ts) ? limit : ts;
+#ifdef _OPENMP
+        if(n >= 256 && gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n))
+        {
+            const int nthr = omp_get_max_threads();
+            std::vector<std::vector<int>> per_t((size_t)nthr);
+#pragma omp parallel num_threads(nthr)
+            {
+                const int tid = omp_get_thread_num();
+                std::vector<int> &mine = per_t[(size_t)tid];
+#pragma omp for schedule(static)
+                for(int k = 0; k < n; k++)
+                {
+                    const int i = idx[k];
+                    if(i < 0 || i >= safe_lim) {continue;}
+                    const int no = hv->father[i];
+                    const int off = no - tb;
+                    if(off >= 0 && off < nn)
+                    {
+                        const MyFloat vmax = (MyFloat) particle_motion_speed_bound(i, P, CellP);
+                        if(hv->nodes[off].vmax >= (double)vmax) {continue;}
+                    }
+                    mine.push_back(i);
+                }
+            }
+            for(int t = 0; t < nthr; t++)
+            {
+                for(int i : per_t[(size_t)t]) {raise_chain_motion_bound(i, 1);}
+            }
+            return;
+        }
+#endif
+        for(int k = 0; k < n; k++)
+        {
+            const int i = idx[k];
+            if(i < 0 || i >= safe_lim) {continue;}
+            const int no = hv->father[i];
+            const int off = no - tb;
+            if(off >= 0 && off < nn)
+            {
+                const MyFloat vmax = (MyFloat) particle_motion_speed_bound(i, P, CellP);
+                if(hv->nodes[off].vmax >= (double)vmax) {continue;}
+            }
+            raise_chain_motion_bound(i, 1);
+        }
+        return;
+    }
     for(int k = 0; k < n; k++)
     {
         const int i = idx[k];
@@ -1229,6 +1289,7 @@ void force_update_hmax(void)
   myfree(counts);
   if(on_device) {gpu_force_update_hmax_release();} else {myfree(DomainList);}
 
+  mode_b_host_tree_note_bound_change();
   force_bump_hmax_refresh_generation();   /* ancestor boxes re-drifted + per-type bands re-seeded */
   cpu_charge(CPU_TREEHMAXUPDATE, measure_time());
 }

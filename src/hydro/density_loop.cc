@@ -244,14 +244,159 @@ void DensitySpec::apply_active_writeback(const neighbor_loop_args& args,
  * downstream state. Density currently does not need it — finalize
  * re-computes ConditionNumber from accum.NV_T inversion.
  * ==================================================================== */
+#ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
+namespace {
+DensityHbmGasMirror *g_density_hbm_gas = nullptr;
+int                  g_density_hbm_gas_cap = 0;
+
+KOKKOS_INLINE_FUNCTION
+static void density_pack_gas_mirror_slot(DensityHbmGasMirror &gm,
+                                         const struct particle_data &p,
+                                         const struct gas_cell_data &c)
+{
+    gm.is_gas = (p.Type == 0) ? (unsigned char)1 : (unsigned char)0;
+    if(!gm.is_gas) {
+        gm.Mass = 0.0;
+        gm.delay_pos = 0;
+        gm.timebin_eff = TIMEBINS;
+#ifdef SINGLE_STAR_TIMESTEPPING
+        gm.part_size = 0.0;
+#endif
+        return;
+    }
+    gm.Pos[0] = (double)p.Pos[0];
+    gm.Pos[1] = (double)p.Pos[1];
+    gm.Pos[2] = (double)p.Pos[2];
+    gm.Mass   = (double)p.Mass;
+    gm.VelPred[0] = (double)c.VelPred[0];
+    gm.VelPred[1] = (double)c.VelPred[1];
+    gm.VelPred[2] = (double)c.VelPred[2];
+#ifdef GALSF_SUBGRID_WINDS
+    gm.delay_pos = (c.DelayTime > 0) ? (unsigned char)1 : (unsigned char)0;
+#else
+    gm.delay_pos = 0;
+#endif
+#ifdef SINK_PARTICLES
+    {
+        short int tb = p.TimeBin;
+        if(tb < 0) { tb = -tb - 1; }
+        const integertime dt_j = p.integertime_step();
+        if(dt_j > 0) {
+            while(tb > 1 && GET_INTEGERTIME_FROM_TIMEBIN(tb) > dt_j) { tb--; }
+        }
+        gm.timebin_eff = tb;
+    }
+#else
+    gm.timebin_eff = 0;
+#endif
+#ifdef SINGLE_STAR_TIMESTEPPING
+    gm.part_size = p.Get_Particle_Size();
+#endif
+}
+} /* anonymous namespace */
+#endif
+
+void density_hbm_gas_mirror_release(void)
+{
+#ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
+    if(g_density_hbm_gas) {
+        Kokkos::fence();
+        Kokkos::kokkos_free<Kokkos::DefaultExecutionSpace::memory_space>(g_density_hbm_gas);
+        g_density_hbm_gas = nullptr;
+        g_density_hbm_gas_cap = 0;
+    }
+#endif
+}
+
+void DensitySpec::populate_device_context(const neighbor_loop_args& /*args*/, DeviceContext& ctx)
+{
+    ctx.gas_mirror   = nullptr;
+    ctx.gas_mirror_n = 0;
+}
+
+void DensitySpec::cleanup_device_context(const neighbor_loop_args& /*args*/, DeviceContext& ctx)
+{
+    ctx.gas_mirror   = nullptr;
+    ctx.gas_mirror_n = 0;
+}
+
+void DensitySpec::mode_d_prepare(DeviceContext& ctx, int n_active_total)
+{
+    ctx.gas_mirror   = nullptr;
+    ctx.gas_mirror_n = 0;
+#ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
+    const int ngas = N_gas;
+    /* Enforce O(N_active) scaling: only populate the N_gas mirror when the active
+     * set is at least 1/8 of local gas (N_gas <= 8 * n_active). */
+    if(ctx.host_only || !ctx.P || !ctx.CellP || ngas <= 0 ||
+       (long long)n_active_total * 8LL < (long long)ngas)
+    {
+        return;
+    }
+    if(ngas > g_density_hbm_gas_cap) {
+        if(g_density_hbm_gas) {
+            Kokkos::fence();
+            Kokkos::kokkos_free<Kokkos::DefaultExecutionSpace::memory_space>(g_density_hbm_gas);
+            g_density_hbm_gas = nullptr;
+            g_density_hbm_gas_cap = 0;
+        }
+        g_density_hbm_gas = (DensityHbmGasMirror *)
+            Kokkos::kokkos_malloc<Kokkos::DefaultExecutionSpace::memory_space>(
+                "density_hbm_gas_mirror", (size_t)ngas * sizeof(DensityHbmGasMirror));
+        if(!g_density_hbm_gas) {return;}
+        g_density_hbm_gas_cap = ngas;
+    }
+    DensityHbmGasMirror *dst = g_density_hbm_gas;
+    const struct particle_data *p_src = ctx.P;
+    const struct gas_cell_data *c_src = ctx.CellP;
+    Kokkos::parallel_for("density_hbm_gas_mirror_build", Kokkos::RangePolicy<>(0, ngas),
+        KOKKOS_LAMBDA(int j) {
+            density_pack_gas_mirror_slot(dst[j], p_src[j], c_src[j]);
+        });
+    Kokkos::fence();
+    ctx.gas_mirror   = g_density_hbm_gas;
+    ctx.gas_mirror_n = ngas;
+#else
+    (void)n_active_total;
+#endif
+}
+
+void DensitySpec::mode_d_on_drifted(const DeviceContext& ctx, const int *drifted_idx, int n_drifted)
+{
+#ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
+    if(!ctx.gas_mirror || ctx.gas_mirror_n <= 0 || !drifted_idx || n_drifted <= 0 || !ctx.P || !ctx.CellP) {return;}
+    DensityHbmGasMirror *dst = g_density_hbm_gas;
+    const int ngas = ctx.gas_mirror_n;
+    const struct particle_data *p_src = ctx.P;
+    const struct gas_cell_data *c_src = ctx.CellP;
+    Kokkos::parallel_for("density_hbm_gas_mirror_patch", Kokkos::RangePolicy<>(0, n_drifted),
+        KOKKOS_LAMBDA(int k) {
+            const int j = drifted_idx[k];
+            if(j >= 0 && j < ngas) {
+                density_pack_gas_mirror_slot(dst[j], p_src[j], c_src[j]);
+            }
+        });
+    Kokkos::fence();
+#else
+    (void)ctx; (void)drifted_idx; (void)n_drifted;
+#endif
+}
+
 void DensitySpec::apply_active_writeback_iterative(const neighbor_loop_args& args,
                                                     int active_slot, int /*i*/,
                                                     const AccumData& accum,
                                                     double final_h,
-                                                    const IterScratch& /*scratch*/) {
+                                                    const IterScratch& scratch) {
     auto* aux = static_cast<Aux*>(args.aux);
     aux->per_active_final_accum[active_slot] = accum;
     aux->per_active_final_h[active_slot]     = final_h;
+    FinalNvtCache &nc = aux->per_active_final_nvt[active_slot];
+    nc.valid = scratch.final_nv_t_valid;
+    if(nc.valid) {
+        for(int k = 0; k < 6; k++) {nc.nv_t_inv[k] = scratch.final_NV_T_inv[k];}
+        nc.cond_num     = (MyFloat)scratch.condition_number_current;
+        nc.face_closure = scratch.final_face_closure_error;
+    }
 }
 
 
@@ -445,73 +590,102 @@ void density_finalize_post_runner(const std::vector<int>& active_list_concat,
          * ConditionNumber from the converged accum. Recompute from final
          * Aux rather than relying on after_iter's scratch values. ---- */
         if (P[i].Type == 0) {
-            const double V_i = VOLUME_NORM_COEFF_FOR_NDIMS * pow(h, (double)NUMDIMS) / (NumNgb_eff > 0 ? NumNgb_eff : 1.0);
-            const double dimensional_NV_T_normalizer = pow(h, (double)(2 - NUMDIMS));
-            double NV_T_local[3][3];
-            for (int k1 = 0; k1 < 3; ++k1) {
-                for (int k2 = 0; k2 < 3; ++k2) {
-                    NV_T_local[k1][k2] = (double)accum.NV_T[k1][k2] / dimensional_NV_T_normalizer;
-                }
-            }
-            const double trace_raw_NV_T = (double)accum.NV_T[0][0] + (double)accum.NV_T[1][1] + (double)accum.NV_T[2][2];
-            const double dx_i = sqrt(V_i * trace_raw_NV_T);
-
-            const double ConditionNumber_threshold = 10.0 * CONDITION_NUMBER_DANGER;
-            const double trace_initial = NV_T_local[0][0] + NV_T_local[1][1] + NV_T_local[2][2];
-            double conditioning_term_to_add = 1.05 * (trace_initial / NUMDIMS) / ConditionNumber_threshold;
-            double Tinv[3][3];
-            double ConditionNumber = 0;
-            while (true) {
-                ConditionNumber = matrix_invert_ndims(NV_T_local, Tinv);
-                if (ConditionNumber < ConditionNumber_threshold) break;
-                for (int k1 = 0; k1 < NUMDIMS; ++k1) {
-                    NV_T_local[k1][k1] += conditioning_term_to_add;
-                }
-                conditioning_term_to_add *= 1.2;
-            }
-            /* Write back inverted matrix (legacy line 292): upper triangle only. */
-            for (int k1 = 0; k1 < 3; ++k1) {
-                for (int k2 = k1; k2 < 3; ++k2) {
-                    CellP[i].NV_T[k1][k2] = (MyFloat)(Tinv[k1][k2] / dimensional_NV_T_normalizer);
-                }
-            }
-            CellP[i].ConditionNumber = (MyFloat)ConditionNumber;
-
-            /* FaceClosureError final compute (legacy line 296-303). */
-            double face_in[3] = { (double)accum.NV_T_face_weights[0],
-                                  (double)accum.NV_T_face_weights[1],
-                                  (double)accum.NV_T_face_weights[2] };
-            double NV_T_inverted_full[3][3];
-            for (int k1 = 0; k1 < 3; ++k1) {
-                for (int k2 = 0; k2 < 3; ++k2) {
-                    NV_T_inverted_full[k1][k2] = Tinv[k1][k2] / dimensional_NV_T_normalizer;
-                }
-            }
-            double face_out[3] = {0, 0, 0};
-            for (int k1 = 0; k1 < 3; ++k1) {
-                for (int k2 = 0; k2 < 3; ++k2) {
-                    face_out[k1] += 2.0 * V_i * NV_T_inverted_full[k1][k2] * face_in[k2];
-                }
-            }
-            double dimless_face_leak = 0;
-            for (int k1 = 0; k1 < 3; ++k1) dimless_face_leak += fabs(face_out[k1]) / (double)NUMDIMS;
+            const DensitySpec::FinalNvtCache &nc = aux.per_active_final_nvt[slot];
+            if (nc.valid) {
+                /* Reuse converged NV_T inverse, ConditionNumber, and FaceClosureError
+                 * computed in after_iter_body — avoids a second 3x3 inversion loop. */
+                CellP[i].NV_T[0][0] = nc.nv_t_inv[0];
+                CellP[i].NV_T[0][1] = nc.nv_t_inv[1];
+                CellP[i].NV_T[0][2] = nc.nv_t_inv[2];
+                CellP[i].NV_T[1][1] = nc.nv_t_inv[3];
+                CellP[i].NV_T[1][2] = nc.nv_t_inv[4];
+                CellP[i].NV_T[2][2] = nc.nv_t_inv[5];
+                CellP[i].ConditionNumber = nc.cond_num;
 #ifdef HYDRO_KERNEL_SURFACE_VOLCORR
-            double closure_asymm = 0;
-            for (int k1 = 0; k1 < 3; ++k1) closure_asymm += face_in[k1] * face_in[k1];
-            const double particle_inverse_volume = NumNgb_eff / (VOLUME_NORM_COEFF_FOR_NDIMS * pow(h, (double)NUMDIMS));
-            closure_asymm = sqrt(closure_asymm) / (h * particle_inverse_volume);
-            double surface_volume_factor = DMIN(DMAX(KERNEL_SURFACE_VOLCORR_OFFSET + KERNEL_SURFACE_VOLCORR_SLOPE * closure_asymm, KERNEL_SURFACE_VOLCORR_FLOOR), 1.0);
+                double face_in[3] = { (double)accum.NV_T_face_weights[0],
+                                      (double)accum.NV_T_face_weights[1],
+                                      (double)accum.NV_T_face_weights[2] };
+                double closure_asymm = 0;
+                for (int k1 = 0; k1 < 3; ++k1) closure_asymm += face_in[k1] * face_in[k1];
+                const double particle_inverse_volume = NumNgb_eff / (VOLUME_NORM_COEFF_FOR_NDIMS * pow(h, (double)NUMDIMS));
+                closure_asymm = sqrt(closure_asymm) / (h * particle_inverse_volume);
+                double surface_volume_factor = DMIN(DMAX(KERNEL_SURFACE_VOLCORR_OFFSET + KERNEL_SURFACE_VOLCORR_SLOPE * closure_asymm, KERNEL_SURFACE_VOLCORR_FLOOR), 1.0);
 #ifdef KERNEL_SURFACE_VOLCORR_MATERIAL_AWARE
-            if (accum.KernelVolume_Foreign > 0 && accum.KernelVolume > 0) { /* another material fills part of the kernel: an interface, not empty space */
-                /* less its largest single contribution: one stray cell of another material (debris off a free surface) is not an interface */
-                const double foreign_share = ((double)accum.KernelVolume_Foreign - (double)accum.KernelVolume_ForeignMax) / (double)accum.KernelVolume;
-                surface_volume_factor = 1.0 - DMAX(0.0, 1.0 - foreign_share / KERNEL_SURFACE_VOLCORR_FOREIGN_SHARE_OFF) * (1.0 - surface_volume_factor);
-            }
+                if (accum.KernelVolume_Foreign > 0 && accum.KernelVolume > 0) {
+                    const double foreign_share = ((double)accum.KernelVolume_Foreign - (double)accum.KernelVolume_ForeignMax) / (double)accum.KernelVolume;
+                    surface_volume_factor = 1.0 - DMAX(0.0, 1.0 - foreign_share / KERNEL_SURFACE_VOLCORR_FOREIGN_SHARE_OFF) * (1.0 - surface_volume_factor);
+                }
 #endif
-            CellP[i].FaceClosureError = (MyFloat)surface_volume_factor;
+                CellP[i].FaceClosureError = (MyFloat)surface_volume_factor;
 #else
-            CellP[i].FaceClosureError = (MyFloat)(dimless_face_leak / (2.0 * (double)NUMDIMS * pow(dx_i, (double)(NUMDIMS - 1))));
+                CellP[i].FaceClosureError = nc.face_closure;
 #endif
+            } else {
+                const double V_i = VOLUME_NORM_COEFF_FOR_NDIMS * pow(h, (double)NUMDIMS) / (NumNgb_eff > 0 ? NumNgb_eff : 1.0);
+                const double dimensional_NV_T_normalizer = pow(h, (double)(2 - NUMDIMS));
+                double NV_T_local[3][3];
+                for (int k1 = 0; k1 < 3; ++k1) {
+                    for (int k2 = 0; k2 < 3; ++k2) {
+                        NV_T_local[k1][k2] = (double)accum.NV_T[k1][k2] / dimensional_NV_T_normalizer;
+                    }
+                }
+                const double trace_raw_NV_T = (double)accum.NV_T[0][0] + (double)accum.NV_T[1][1] + (double)accum.NV_T[2][2];
+                const double dx_i = sqrt(V_i * trace_raw_NV_T);
+
+                const double ConditionNumber_threshold = 10.0 * CONDITION_NUMBER_DANGER;
+                const double trace_initial = NV_T_local[0][0] + NV_T_local[1][1] + NV_T_local[2][2];
+                double conditioning_term_to_add = 1.05 * (trace_initial / NUMDIMS) / ConditionNumber_threshold;
+                double Tinv[3][3];
+                double ConditionNumber = 0;
+                while (true) {
+                    ConditionNumber = matrix_invert_ndims(NV_T_local, Tinv);
+                    if (ConditionNumber < ConditionNumber_threshold) break;
+                    for (int k1 = 0; k1 < NUMDIMS; ++k1) {
+                        NV_T_local[k1][k1] += conditioning_term_to_add;
+                    }
+                    conditioning_term_to_add *= 1.2;
+                }
+                for (int k1 = 0; k1 < 3; ++k1) {
+                    for (int k2 = k1; k2 < 3; ++k2) {
+                        CellP[i].NV_T[k1][k2] = (MyFloat)(Tinv[k1][k2] / dimensional_NV_T_normalizer);
+                    }
+                }
+                CellP[i].ConditionNumber = (MyFloat)ConditionNumber;
+
+                double face_in[3] = { (double)accum.NV_T_face_weights[0],
+                                      (double)accum.NV_T_face_weights[1],
+                                      (double)accum.NV_T_face_weights[2] };
+                double NV_T_inverted_full[3][3];
+                for (int k1 = 0; k1 < 3; ++k1) {
+                    for (int k2 = 0; k2 < 3; ++k2) {
+                        NV_T_inverted_full[k1][k2] = Tinv[k1][k2] / dimensional_NV_T_normalizer;
+                    }
+                }
+                double face_out[3] = {0, 0, 0};
+                for (int k1 = 0; k1 < 3; ++k1) {
+                    for (int k2 = 0; k2 < 3; ++k2) {
+                        face_out[k1] += 2.0 * V_i * NV_T_inverted_full[k1][k2] * face_in[k2];
+                    }
+                }
+                double dimless_face_leak = 0;
+                for (int k1 = 0; k1 < 3; ++k1) dimless_face_leak += fabs(face_out[k1]) / (double)NUMDIMS;
+#ifdef HYDRO_KERNEL_SURFACE_VOLCORR
+                double closure_asymm = 0;
+                for (int k1 = 0; k1 < 3; ++k1) closure_asymm += face_in[k1] * face_in[k1];
+                const double particle_inverse_volume = NumNgb_eff / (VOLUME_NORM_COEFF_FOR_NDIMS * pow(h, (double)NUMDIMS));
+                closure_asymm = sqrt(closure_asymm) / (h * particle_inverse_volume);
+                double surface_volume_factor = DMIN(DMAX(KERNEL_SURFACE_VOLCORR_OFFSET + KERNEL_SURFACE_VOLCORR_SLOPE * closure_asymm, KERNEL_SURFACE_VOLCORR_FLOOR), 1.0);
+#ifdef KERNEL_SURFACE_VOLCORR_MATERIAL_AWARE
+                if (accum.KernelVolume_Foreign > 0 && accum.KernelVolume > 0) {
+                    const double foreign_share = ((double)accum.KernelVolume_Foreign - (double)accum.KernelVolume_ForeignMax) / (double)accum.KernelVolume;
+                    surface_volume_factor = 1.0 - DMAX(0.0, 1.0 - foreign_share / KERNEL_SURFACE_VOLCORR_FOREIGN_SHARE_OFF) * (1.0 - surface_volume_factor);
+                }
+#endif
+                CellP[i].FaceClosureError = (MyFloat)surface_volume_factor;
+#else
+                CellP[i].FaceClosureError = (MyFloat)(dimless_face_leak / (2.0 * (double)NUMDIMS * pow(dx_i, (double)(NUMDIMS - 1))));
+#endif
+            }
         }
 
         /* ---- (4) Legacy post-loop "real final operations" block
@@ -846,6 +1020,7 @@ void density(void)
     DensitySpec::Aux aux;
     aux.per_active_final_accum.resize(active_list_concat.size());
     aux.per_active_final_h    .resize(active_list_concat.size());
+    aux.per_active_final_nvt  .resize(active_list_concat.size());
 
     /* (4) Single gas-only subgroup (design §1b). */
     std::vector<NlrSubgroup> subgroups = density_build_subgroups(

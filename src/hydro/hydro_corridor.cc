@@ -110,9 +110,296 @@ static void drift_local_gas_to_current_time(void)
     }
 }
 
+/* Compile-time typed compact ghost import / refresh record for the gas hydro
+ * corridor. Carries every P[j] and CellP[j] field read by symmetric neighbor
+ * list construction, gradients, hydro_force, and transport_subcycle while
+ * omitting dead collisionless/sink/Hermite/stellar/accumulator/unpredicted
+ * fields. Uncovered exotic physics modules fall back cleanly to nullptr (full
+ * P + CellP transfer). */
+#if !defined(TURB_DIFF_DYNAMIC) && !defined(MHD_MODIFIED_GRADIENT) \
+    && !defined(HYDRO_VOLUME_CORRECTIONS) \
+    && !(defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES) && (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES >= 4)) \
+    && !defined(EOS_ELASTIC) && !defined(SOLID_OWN_VELOCITY_GRADIENT) \
+    && !defined(GENERAL_RELATIVITY) && !defined(KERNEL_CRK_FACES) \
+    && !defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION) \
+    && !defined(HYDRO_SPH) && !defined(CBE_INTEGRATOR) \
+    && !defined(GALSF_ISMDUSTCHEM_MODEL) && !defined(CHIMES) && !defined(COOL_GRACKLE) \
+    && !defined(EOS_TILLOTSON) && !defined(EOS_ANEOS) && !defined(EOS_HELMHOLTZ) \
+    && !defined(EOS_DAMAGE_POROSITY) && !defined(MHD_BATTERY_MECHANISMS) \
+    && !defined(TWO_TEMPERATURE_PLASMA) && !defined(NUCLEAR_NETWORK) \
+    && !defined(GRAIN_EVOLUTION) && !defined(RT_EVOLVE_INTENSITIES) \
+    && !defined(HYDRO_PRESSURE_SPH) && !defined(HYDRO_EXPLICITLY_INTEGRATE_VOLUME) \
+    && !defined(TURB_DIFF_VELOCITY) && !defined(SPECIAL_POINT_MOTION)
+#define GIZMO_HYDRO_CORRIDOR_COMPACT_IMPORT 1
+template <bool IncludeTransportGrads, typename Visit>
+static inline void hydro_corridor_import_fields(struct particle_data &p, struct gas_cell_data &c, Visit &&visit)
+{
+    /* Particle-side fields read during symmetric CSR build and hydro/transport loops */
+    visit(p.Type);
+    visit(p.TimeBin);
+#ifdef HYDRO_MULTIFLUID
+    visit(p.FluidType);
+#endif
+    visit(p.ID);
+    visit(p.Ti_begstep);
+    visit(p.Ti_current);
+#if defined(USE_TIMESTEP_DILATION_FOR_ZOOMS)
+    visit(p.TimestepDilationFactor);
+#endif
+    visit(p.Pos);
+    visit(p.Mass);
+    visit(p.Vel);
+    visit(p.Particle_DivVel);
+    visit(p.GravAccel);
+#ifdef METALS
+    visit(p.Metallicity);
+#endif
+    visit(p.KernelRadius);
+    visit(p.NumNgb);
+    visit(p.DrkernNgbFactor);
+    visit(p.wakeup);
+
+    /* Gas-cell primitive, geometric, thermodynamic, and transport fields */
+    visit(c.Mass);
+    visit(c.Density);
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+    visit(c.MassTrue);
+    visit(c.ParticleVel);
+#endif
+    visit(c.Pressure);
+    visit(c.InternalEnergy);
+    visit(c.InternalEnergyPred);
+    visit(c.VelPred);
+#ifdef HYDRO_PARTITION_UNITY_IMPROVE_FD
+    visit(c.GradH_numer);
+    visit(c.GradH_denom);
+#endif
+#ifdef MAGNETIC
+    visit(c.BPred);
+    visit(c.B);
+    visit(c.divB);
+#ifdef DIVBCLEANING_DEDNER
+    visit(c.PhiPred);
+    visit(c.Phi);
+#endif
+#ifdef MHD_CONSTRAINED_GRADIENT
+    visit(c.FlagForConstrainedGradients);
+    visit(c.Gradients.B);
+#ifdef DIVBCLEANING_DEDNER
+    visit(c.Gradients.Phi);
+#endif
+#endif
+#if defined(SPH_TP12_ARTIFICIAL_RESISTIVITY)
+    visit(c.Balpha);
+#endif
+#endif
+#ifdef COSMIC_RAY_FLUID
+    visit(c.CosmicRayEnergy);
+    visit(c.CosmicRayEnergyPred);
+    visit(c.CosmicRayDiffusionCoeff);
+    visit(c.CosmicRayFluxPred);
+#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
+    visit(c.CosmicRayAlfvenEnergyPred);
+#endif
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+    visit(c.CosmicRay_Number_in_Bin);
+    visit(c.Flux_Number_to_Energy_Correction_Factor);
+#endif
+    if constexpr (IncludeTransportGrads) {
+        visit(c.Gradients.CosmicRayPressure);
+    }
+#endif
+    visit(c.NV_T);
+    visit(c.NV_T_face_weights);
+    visit(c.ConditionNumber);
+    visit(c.FaceClosureError);
+    visit(c.MaxSignalVel);
+    visit(c.recent_refinement_flag);
+#if defined(COOLING) || (defined(RADTRANSFER) && defined(RT_CHEM_PHOTOION))
+    visit(c.Ne);
+    visit(c.HI);
+#endif
+#if (defined(COOLING) && defined(EXTERNAL_CHEMISTRY_REPORTS_SPECIES) && !defined(RT_CHEM_PHOTOION)) || (defined(RADTRANSFER) && defined(RT_CHEM_PHOTOION))
+    visit(c.HII);
+#endif
+#if defined(COOLING) && defined(EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS)
+    visit(c.u_anchor);
+#endif
+#ifdef GALSF_SUBGRID_WINDS
+    visit(c.DelayTime);
+#endif
+#ifdef TURB_DIFFUSION
+    visit(c.TD_DiffCoeff);
+#endif
+#if defined(SPHAV_CD10_VISCOSITY_SWITCH)
+    visit(c.NV_DivVel);
+    visit(c.alpha);
+#endif
+#ifdef CONDUCTION
+    visit(c.Kappa_Conduction);
+#endif
+#if defined(OUTPUT_MOLECULAR_FRACTION) || defined(COOL_MOLECFRAC_NONEQM) || defined(EXTERNAL_CHEMISTRY_REPORTS_H2)
+    visit(c.MolecularMassFraction);
+#if defined(COOL_MOLECFRAC_NONEQM)
+    visit(c.MolecularMassFraction_perNeutralH);
+#endif
+#endif
+#ifdef MHD_NON_IDEAL
+    visit(c.Eta_MHD_OhmicResistivity_Coeff);
+    visit(c.Eta_MHD_HallEffect_Coeff);
+    visit(c.Eta_MHD_AmbiPolarDiffusion_Coeff);
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+    visit(c.NonIdealMHDFluxPred);
+#endif
+#endif
+#ifdef VISCOSITY
+    visit(c.Eta_ShearViscosity);
+    visit(c.Zeta_BulkViscosity);
+#endif
+#ifdef RADTRANSFER
+    visit(c.ET);
+    visit(c.Rad_Kappa);
+    visit(c.Rad_E_gamma_Pred);
+#ifdef RT_EVOLVE_FLUX
+    visit(c.Rad_Flux_Pred);
+#endif
+#ifdef RT_FLUXLIMITER
+    visit(c.Rad_Flux_Limiter);
+#endif
+#ifdef RT_OPACITY_FROM_EXPLICIT_GRAINS
+    visit(c.Interpolated_Opacity);
+    visit(c.InterpolatedGeometricDustCrossSection);
+#endif
+#ifdef RT_INFRARED
+    visit(c.Radiation_Temperature);
+    visit(c.Dust_Temperature);
+#endif
+#if defined(RT_CHEM_PHOTOION) && defined(RT_CHEM_PHOTOION_HE)
+    visit(c.HeI);
+    visit(c.HeII);
+    visit(c.HeIII);
+#endif
+    if constexpr (IncludeTransportGrads) {
+#ifdef RT_COMPGRAD_EDDINGTON_TENSOR
+        visit(c.Gradients.Rad_E_gamma_ET);
+#endif
+#if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
+        visit(c.Gradients.Rad_E_gamma_Grad);
+        visit(c.Gradients.Rad_Flux_Grad);
+#endif
+    }
+#endif
+#if defined(RT_USE_GRAVTREE_SAVE_RAD_ENERGY) && !defined(RADTRANSFER)
+    visit(c.Rad_E_gamma);
+#endif
+#if defined(RT_USE_GRAVTREE_SAVE_RAD_FLUX) && !defined(RT_EVOLVE_FLUX)
+    visit(c.Rad_Flux);
+#endif
+#ifdef TRANSPORT_SUBCYCLE
+    visit(c.Transport_Dt_Subcycle);
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    visit(c.SubGrid_CosmicRayEnergyDensity);
+#endif
+    visit(c.Temperature);
+    visit(c.Gamma);
+    visit(c.MeanMolecularWeight);
+#ifdef EOS_GENERAL
+    visit(c.SoundSpeed);
+#ifdef EOS_CARRIES_YE
+    visit(c.Ye);
+#endif
+#ifdef EOS_CARRIES_ABAR
+    visit(c.Abar);
+#endif
+#endif
+}
+
+template <bool IncludeTransportGrads>
+static size_t hydro_corridor_record_bytes(void)
+{
+    static struct particle_data probe_p;
+    static struct gas_cell_data probe_c;
+    size_t bytes = 0;
+    hydro_corridor_import_fields<IncludeTransportGrads>(probe_p, probe_c, [&](auto &field) {bytes += sizeof(field);});
+    return bytes;
+}
+
+template <bool IncludeTransportGrads>
+static void hydro_corridor_pack(int index, char *dst)
+{
+    if(index < 0 || index >= N_gas || P[index].Type != 0) {
+        memset(dst, 0, hydro_corridor_record_bytes<IncludeTransportGrads>());
+        return;
+    }
+    hydro_corridor_import_fields<IncludeTransportGrads>(P[index], CellP[index], [&](auto &field) {
+        memcpy(dst, &field, sizeof(field));
+        dst += sizeof(field);
+    });
+}
+
+static void hydro_corridor_import_unpack(int index, const char *src)
+{
+    memset(&P[index], 0, sizeof(struct particle_data));
+    if(All.TotN_gas > 0) {memset(&CellP[index], 0, sizeof(struct gas_cell_data));}
+    hydro_corridor_import_fields<false>(P[index], CellP[index], [&](auto &field) {
+        memcpy(&field, src, sizeof(field));
+        src += sizeof(field);
+    });
+}
+
+static void hydro_corridor_refresh_unpack(int index, const char *src)
+{
+    memset(&P[index], 0, sizeof(struct particle_data));
+    if(All.TotN_gas > 0) {memset(&CellP[index], 0, sizeof(struct gas_cell_data));}
+    hydro_corridor_import_fields<true>(P[index], CellP[index], [&](auto &field) {
+        memcpy(&field, src, sizeof(field));
+        src += sizeof(field);
+    });
+}
+#endif
+
+const struct ghost_compact_record *gizmo_hydro_corridor_import_record(void)
+{
+#ifdef GIZMO_HYDRO_CORRIDOR_COMPACT_IMPORT
+    if(All.TotN_gas <= 0) {return nullptr;}
+    static const struct ghost_compact_record rec = {
+        hydro_corridor_record_bytes<false>(),
+        hydro_corridor_pack<false>,
+        hydro_corridor_import_unpack,
+        1
+    };
+    return (rec.bytes > 0) ? &rec : nullptr;
+#else
+    return nullptr;
+#endif
+}
+
+const struct ghost_compact_record *gizmo_hydro_corridor_refresh_record(void)
+{
+#ifdef GIZMO_HYDRO_CORRIDOR_COMPACT_IMPORT
+    if(All.TotN_gas <= 0) {return nullptr;}
+    static const struct ghost_compact_record rec = {
+        hydro_corridor_record_bytes<true>(),
+        hydro_corridor_pack<true>,
+        hydro_corridor_refresh_unpack,
+        1
+    };
+    return (rec.bytes > 0) ? &rec : nullptr;
+#else
+    return nullptr;
+#endif
+}
+
 void gizmo_hydro_corridor_import_gas_ghosts(double safety)
 {
-    if(!g_mg_needs_all_gas) {ghost_exchange_hydro(safety); return;}
+    const struct ghost_compact_record *import_rec = gizmo_hydro_corridor_import_record();
+    if(!g_mg_needs_all_gas) {
+        struct ghost_exchange_spec_t sp = {GHOST_TYPE_0, GHOST_TYPE_0, NGB_SEARCH_SYMMETRIC, safety, "hydro_symmetric",
+                                           -1, NULL, NULL, MODE_B_RADIUS_LEGACY_KERNEL_ALLTYPES, 1.0, import_rec};
+        ghost_exchange_run(&sp);
+        return;
+    }
     drift_local_gas_to_current_time();
     std::vector<double> query_pos, query_h;
     query_pos.reserve(3 * (size_t)N_gas); query_h.reserve((size_t)N_gas);
@@ -124,7 +411,7 @@ void gizmo_hydro_corridor_import_gas_ghosts(double safety)
     /* Same supply and reach as ghost_exchange_hydro; only the query set widens. */
     struct ghost_exchange_spec_t sp = {GHOST_TYPE_0, GHOST_TYPE_0, NGB_SEARCH_SYMMETRIC, safety, "hydro_symmetric_all_gas",
                                        (int)query_h.size(), (const double (*)[3]) query_pos.data(), query_h.data(),
-                                       MODE_B_RADIUS_LEGACY_KERNEL_ALLTYPES, 1.0};
+                                       MODE_B_RADIUS_LEGACY_KERNEL_ALLTYPES, 1.0, import_rec};
     ghost_exchange_run(&sp);
 }
 

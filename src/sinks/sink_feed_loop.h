@@ -513,7 +513,7 @@ struct SinkFeedSpec {
      * ==================================================================== */
 
     static constexpr const char *loop_name = "sink_feed";
-    static constexpr int          modeb_omp_work_per_active = 16; /* sink neighborhoods are large; count each active as 16 units of neighbour work */
+    static constexpr int          modeb_omp_work_per_active = 64; /* symmetric all-types sink walks touch ~10^3-10^4 candidates/sink */
     static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::EpsilonAtomic; /* the claim commits by atomic_max, so contending claims resolve to the largest sink ID whatever order they arrive in; the sink-sink branch still tests the SwallowID it read at entry, so a claim already committed by a smaller sink can cause a larger one to decline -- accepted, at the level of which of two eligible sinks wins a merger this step; the other j-writes are order-independent atomics */
 #if defined(SINK_SWALLOWGAS) && !defined(SINK_GRAVCAPTURE_GAS)
     /* One lane walks a sink's whole row: in this configuration the pair body
@@ -657,11 +657,18 @@ struct SinkFeedSpec {
         neighbor.neighbor_particle = &dctx.P[j];
         neighbor.neighbor_cell     = (dctx.CellP && dctx.P[j].Type == 0) ? &dctx.CellP[j] : nullptr;
 #ifdef SINGLE_STAR_MERGE_AWAY_CLOSE_BINARIES
-        /* Absent when the table could not be staged: the run is already stopping,
-         * and no star is a merge candidate without it. Read defensively because
-         * the multi-rank responder walk reaches here for peers' queries even on a
-         * rank that has no actives of its own. */
+        /* On host-only Mode B, avoid O(NumPart) UVM allocation + scan: evaluate
+         * the predicate directly on the rare Type==5 candidates. On device paths,
+         * read the pre-staged UVM table. */
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+        if(dctx.host_only) {
+            neighbor.binary_merge_eligible = (dctx.P[j].Type == 5 && is_star_eligible_for_binary_merge_away(j)) ? (unsigned char)1 : (unsigned char)0;
+        } else {
+            neighbor.binary_merge_eligible = dctx.binary_merge_eligible ? dctx.binary_merge_eligible[j] : (unsigned char)0;
+        }
+#else
         neighbor.binary_merge_eligible = dctx.binary_merge_eligible ? dctx.binary_merge_eligible[j] : (unsigned char)0;
+#endif
 #endif
         return neighbor;
     }

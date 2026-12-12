@@ -445,6 +445,7 @@ long long gx_touched_set_refused_epochs(void);
 long long gx_touched_set_retire_faults(void);
 struct GxTouchedSet gx_touched_set_view(void);
 void gx_touched_set_drift_and_mark(integertime time1);
+void gx_touched_set_drift_and_mark_ex(integertime time1, void (*post_drift_cb)(const int *, int, void *), void *cb_ctx);
 /* Released once at shutdown, before Kokkos is finalized. Not on the tree or
    domain epoch: the storage is persistent by design. */
 void gx_touched_set_release(void);
@@ -514,7 +515,7 @@ int  gx_motion_target_ensure(int local_particle_slots);
 void gx_motion_target_begin_call(void);
 struct GxMotionTargetSet gx_motion_target_view(void);
 void gx_motion_target_mark_host(int j);
-void gx_motion_target_consume(void);
+void gx_motion_target_consume(int need_device_fence = 1);
 void gx_motion_target_set_armed(int armed);
 int  gx_motion_target_armed(void);
 void gx_motion_target_release(void);

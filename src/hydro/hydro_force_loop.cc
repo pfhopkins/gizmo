@@ -514,7 +514,8 @@ void hydro_force(void)
         static const struct ghost_compact_record pre_hydro_rec = {
             pre_hydro_force_ghost_record_bytes(),
             pre_hydro_force_ghost_pack,
-            pre_hydro_force_ghost_unpack
+            pre_hydro_force_ghost_unpack,
+            0
         };
         gizmo_hydro_corridor_refresh_ghost_values_compact("pre_hydro_force", &pre_hydro_rec);
     }

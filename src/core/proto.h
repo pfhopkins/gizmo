@@ -1048,8 +1048,10 @@ struct ghost_compact_record {
     size_t bytes;                                   /* per ghost */
     void (*pack)(int index, char *dst);
     void (*unpack)(int index, const char *src);
+    int carries_geometry;                           /* 1 = full import record (zeros slot + carries Pos/KernelRadius/etc.) */
 };
 int ghost_refresh_values_compact(const struct ghost_compact_record *rec);
+void density_hbm_gas_mirror_release(void);
 /* Set the live ghost pool aside (NumPart back to local, provenance held privately), restore it
  * (same slot layout, new provenance epoch, values to be refreshed by the caller), or drop it.
  * Restore is local and returns 0 when the layout it needs is not there; callers decide

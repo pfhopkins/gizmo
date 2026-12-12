@@ -50,8 +50,10 @@ void source_reach_map_gate_apply(const long long *vote_all, int symmetric);
 /* Bring the map to the current time; outside parallel regions, before a walk that uses it. */
 void source_reach_map_prepare(void);
 
-/* The query's own top leaf for the map: the leaf of this rank whose cube at the build holds pos, or -1 (no verdict). */
+/* The query's own top leaf for the map: the leaf of this rank whose cube at the build holds pos, or -1 (no verdict).
+ * The _with_dist variant also outputs max(|pos_k - center_k|_wrap) for O(1) interior-leaf culling. */
 int  source_reach_map_query_leaf(const double pos[3]);
+int  source_reach_map_query_leaf_with_dist(const double pos[3], double *max_s_out);
 /* Verdict on exporting query (pos, h_q) to remote top leaf `leaf` (node `leaf_node`), for a loop with neighbour types
  * `type_mask` and j-side reach scale j_reach_scale: 1 export, 0 no member of the leaf can pair with it, -1 no verdict
  * (the caller keeps the node bound).  Thread-safe. */
@@ -78,6 +80,9 @@ struct SourceReachSplitPrep {
     double j_reach_scale = 1.0;
     std::vector<SourceReachRemoteLeafPrep> remote;
     std::vector<int> fallback_leaves;
+    /* Per-owned-leaf exact conservative L_inf distance from the leaf's center to the nearest
+     * remote top leaf's live widened box (0 when BOX_SHEARING > 1 or overlapping). */
+    std::vector<double> own_d_center_to_remote_inf;
 };
 
 /* Upper bound on linear per-query j-side work (received entries + stale fallback leaves) in the
@@ -87,6 +92,9 @@ static constexpr long long SOURCE_REACH_SPLIT_MAX_LINEAR_WORK = 64;
 /* Populate `prep` for the upcoming symmetric export discovery (sets prep.valid = 0 if the map
  * is inactive, j_reach_scale exceeds the map's cover, or allocation fails). */
 void source_reach_map_build_split_prep(SourceReachSplitPrep &prep, unsigned int type_mask, double j_reach_scale);
+/* Epoch-cached persistent split prep for the current tree, time, stale mask, and live tree bounds. */
+int source_reach_map_split_prep_is_cached(unsigned int type_mask, double j_reach_scale);
+const SourceReachSplitPrep &source_reach_map_get_split_prep(unsigned int type_mask, double j_reach_scale);
 /* Append every remote top leaf that passes BOTH the map's j-side member test (or fallback list)
  * AND the leaf's live symmetric node bound to `out_leaves`.  Thread-safe. */
 void source_reach_map_collect_j_side(const SourceReachSplitPrep &prep, int query_leaf, const double pos[3],

@@ -127,7 +127,12 @@ static int transport_subcycle_reuse_kept_topology(void)
     if(ok && g_kept_topology.parked) {restored = ghost_pool_restore(); ok = restored;}
     int all_ok = 0;
     MPI_Allreduce(&ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-    if(all_ok && g_kept_topology.parked && ghost_refresh_values() != GHOST_REFRESH_OK) {all_ok = 0;}   /* collective outcome */
+    if(all_ok && g_kept_topology.parked) {
+        const struct ghost_compact_record *rec = gizmo_hydro_corridor_refresh_record();
+        int rrc = (rec && rec->bytes > 0) ? ghost_refresh_values_compact(rec) : (GHOST_REFRESH_OK + 1);
+        if(rrc != GHOST_REFRESH_OK) {rrc = ghost_refresh_values();}
+        if(rrc != GHOST_REFRESH_OK) {all_ok = 0;}   /* collective outcome */
+    }
     if(!all_ok) {
         if(restored) {ghost_exchange_cleanup();} else {ghost_pool_discard_parked();}
         gizmo_sym_neighbor_list_free();
@@ -169,18 +174,16 @@ void transport_subcycle_prepare_topology(void)
  * (direct assignment of reduced rates + work/streaming-loss restoration). */
 
 
-#if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
-/* The gas-cell fields a sub-step's kick changes that a neighbour's pair evaluation reads:
-   all the later sub-steps' ghost refresh has to carry. Everything else a pair reads is
-   fixed for the step. (With cooling inside the sub-steps the thermal and chemical state
-   changes too, and the whole cells are refreshed.) A change to what the pair functions
-   read from a neighbour must be made here as well: e.g. the neighbour's Eddington tensor
-   ET, read by the M1 flux only without RT_ENHANCED_NUMERICAL_DIFFUSION (always defined in
-   rt_diffusion_explicit_functions.h), so never carried for the flux; it is carried only for
-   the gradient refresh with FLD/OTVET (RT_COMPGRAD_ET_IN_NGB_LOOP), which differences it. With the
-   gradient refresh (TRANSPORT_SUBCYCLE_REFRESH_GRADIENTS) the fields it recomputes are sent
-   after it instead (transport_gradient_ghost_fields), so this record carries what that
-   refresh reads of the neighbours. */
+#if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)) \
+    || (!defined(CHIMES) && !defined(COOL_GRACKLE) && !defined(EOS_ANEOS) && !defined(EOS_TILLOTSON) \
+        && !defined(EOS_ELASTIC) && !defined(EOS_HELMHOLTZ) && !defined(EOS_DAMAGE_POROSITY) \
+        && !defined(GALSF_ISMDUSTCHEM_MODEL) && !defined(TWO_TEMPERATURE_PLASMA) \
+        && !defined(NUCLEAR_NETWORK) && !defined(GRAIN_EVOLUTION))
+#define GIZMO_TRANSPORT_SUBSTEP_COMPACT_REFRESH 1
+/* The gas-cell fields a sub-step's kick (and, when TRANSPORT_SUBCYCLE_COOLING is
+   active, its in-substep cooling/EOS solve) changes that a neighbour's pair
+   evaluation reads. Everything else a pair reads (positions, masses, geometry,
+   MHD fields, particle metadata) is fixed for the step. */
 template <typename Visit>
 static inline void transport_substep_ghost_fields(struct gas_cell_data &c, Visit &&visit)
 {
@@ -209,6 +212,70 @@ static inline void transport_substep_ghost_fields(struct gas_cell_data &c, Visit
 #endif
 #if defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && defined(RT_COMPGRAD_ET_IN_NGB_LOOP)
     visit(c.ET);   /* the kick's Eddington tensors: the gradient refresh differences the neighbours' ET-weighted energies */
+#endif
+#endif
+#if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
+    /* Thermal + ionization state updated by in-substep cooling/EOS */
+    visit(c.InternalEnergy);
+    visit(c.InternalEnergyPred);
+    visit(c.Pressure);
+    visit(c.Temperature);
+    visit(c.Gamma);
+    visit(c.MeanMolecularWeight);
+    visit(c.Ne);
+    visit(c.HI);
+#if defined(EXTERNAL_CHEMISTRY_REPORTS_SPECIES) || (defined(RADTRANSFER) && defined(RT_CHEM_PHOTOION))
+    visit(c.HII);
+#endif
+#if defined(RADTRANSFER) && defined(RT_CHEM_PHOTOION) && defined(RT_CHEM_PHOTOION_HE)
+    visit(c.HeI);
+    visit(c.HeII);
+    visit(c.HeIII);
+#endif
+#ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
+    visit(c.u_anchor);
+#endif
+#ifdef EOS_GENERAL
+    visit(c.SoundSpeed);
+#ifdef EOS_CARRIES_YE
+    visit(c.Ye);
+#endif
+#ifdef EOS_CARRIES_ABAR
+    visit(c.Abar);
+#endif
+#endif
+#if defined(OUTPUT_MOLECULAR_FRACTION) || defined(COOL_MOLECFRAC_NONEQM) || defined(EXTERNAL_CHEMISTRY_REPORTS_H2)
+    visit(c.MolecularMassFraction);
+#if defined(COOL_MOLECFRAC_NONEQM)
+    visit(c.MolecularMassFraction_perNeutralH);
+#endif
+#endif
+#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES)
+    visit(c.CosmicRayDiffusionCoeff);
+#endif
+#if defined(RADTRANSFER)
+#if !defined(RT_SOLVER_EXPLICIT) || defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS)
+    visit(c.Rad_Kappa);
+#ifdef RT_INFRARED
+    visit(c.Radiation_Temperature);
+    visit(c.Dust_Temperature);
+#endif
+#endif
+#ifdef RT_FLUXLIMITER
+    visit(c.Rad_Flux_Limiter);
+#endif
+#endif
+#ifdef CONDUCTION
+    visit(c.Kappa_Conduction);
+#endif
+#ifdef VISCOSITY
+    visit(c.Eta_ShearViscosity);
+    visit(c.Zeta_BulkViscosity);
+#endif
+#ifdef MHD_NON_IDEAL
+    visit(c.Eta_MHD_OhmicResistivity_Coeff);
+    visit(c.Eta_MHD_HallEffect_Coeff);
+    visit(c.Eta_MHD_AmbiPolarDiffusion_Coeff);
 #endif
 #endif
     (void)c; (void)visit;
@@ -459,7 +526,7 @@ static void transport_level_assign(void)
         own_step[aa] = transport_level_own_step(i, hydro_dt[aa]);
         CellP[i].Transport_Dt_Subcycle = own_step[aa];
     }
-    static struct ghost_compact_record tdt_record = {transport_level_tdt_bytes(), transport_level_tdt_pack, transport_level_tdt_unpack};
+    static struct ghost_compact_record tdt_record = {transport_level_tdt_bytes(), transport_level_tdt_pack, transport_level_tdt_unpack, 0};
     transport_level_ghost_send(&tdt_record);
     transport_level_fit_slots(&ghost_begin, &ghost_end);
 
@@ -491,7 +558,7 @@ static void transport_level_assign(void)
     }
 
     /* 2:1 smoothing: a row's stride at most twice the smallest stride among its active neighbours, to convergence */
-    static struct ghost_compact_record stride_record = {sizeof(int), transport_level_stride_pack, transport_level_stride_unpack};
+    static struct ghost_compact_record stride_record = {sizeof(int), transport_level_stride_pack, transport_level_stride_unpack, 0};
     int strides_ok = transport_level_ghost_send(&stride_record), converged = 0;
     for(int pass = 0; pass < 32 && strides_ok; pass++) {
         int changed = 0;
@@ -562,8 +629,8 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     if(transport_sub == 0) {cpu_charge(CPU_TRANSPORT_FLUX1, measure_time());}   /* the pair signal-speed store the later sub-steps read */
     int refreshed = GHOST_REFRESH_OK;
     if(transport_sub > 0 && NTask > 1) {
-#if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
-        static struct ghost_compact_record transport_record = {transport_substep_ghost_record_bytes(), transport_substep_ghost_pack, transport_substep_ghost_unpack};
+#ifdef GIZMO_TRANSPORT_SUBSTEP_COMPACT_REFRESH
+        static struct ghost_compact_record transport_record = {transport_substep_ghost_record_bytes(), transport_substep_ghost_pack, transport_substep_ghost_unpack, 0};
         if(transport_record.bytes > 0) {refreshed = ghost_refresh_values_compact(&transport_record);}   /* nothing to carry: nothing to refresh */
 #else
         refreshed = ghost_refresh_values();
@@ -582,7 +649,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     if(transport_subcycle_last_round(transport_sub)) {hydro_transport_gradients_release();}
     cpu_charge((transport_sub == 0) ? CPU_TRANSPORT_FLUX1 : CPU_TRANSPORT_FLUXN, measure_time());   /* part of the sub-step's flux evaluation */
     if(NTask > 1 && gizmo_sym_any_active_global) {   /* the same on every rank: the refresh is collective */
-        static struct ghost_compact_record gradient_record = {transport_gradient_ghost_record_bytes(), transport_gradient_ghost_pack, transport_gradient_ghost_unpack};
+        static struct ghost_compact_record gradient_record = {transport_gradient_ghost_record_bytes(), transport_gradient_ghost_pack, transport_gradient_ghost_unpack, 0};
         if(gradient_record.bytes > 0 && ghost_refresh_values_compact(&gradient_record) != GHOST_REFRESH_OK) {
             cpu_charge(CPU_TRANSPORT_GHOST, measure_time());
             transport_substep_rebuild_topology();   /* re-imports whole cells, refreshed gradients with them */

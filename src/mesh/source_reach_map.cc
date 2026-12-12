@@ -92,6 +92,20 @@ std::vector<OwnLeaf> g_own;                              /* sorted by leaf */
 const ModeBTopleafMap *g_map = nullptr;
 integertime g_now_ti = -1;
 double g_now_drift = 0.0;
+uint64_t g_build_gen = 1;
+uint64_t g_stale_epoch = 1;
+
+struct SplitPrepCache {
+    SourceReachSplitPrep prep;
+    uint64_t build_gen = 0;
+    uint64_t stale_epoch = 0;
+    uint64_t bound_epoch = 0;
+    integertime ti_now = -1;
+    unsigned int type_mask = 0;
+    double j_reach_scale = -1.0;
+    int valid = 0;
+};
+SplitPrepCache g_split_prep_cache;
 
 /* Room the lists leave for a member's radius to rise other than by drift (the density update sets a new one at the time of the
  * build): a member is listed as if its radius were this factor larger, so a rise within it keeps the map valid.  Larger lists
@@ -875,6 +889,8 @@ void source_reach_map_build_now(int usable)
         }
     }
     g_valid = 1;
+    g_build_gen++;
+    g_split_prep_cache.valid = 0;
     g_E_failed = -1.0;
     g_e_fresh = -1; g_E_decay = 0;
     const double t_work = MPI_Wtime() - t_call;
@@ -889,7 +905,7 @@ void source_reach_map_build_now(int usable)
 } /* namespace */
 
 /* a tree build starts here, or the tree is freed: only a completed build or moment refresh re-arms the build at a discovery */
-void source_reach_map_invalidate(void) {g_valid = 0; g_tree_ti = -1; g_tree_tried = 0; g_t_tree0 = MPI_Wtime();}
+void source_reach_map_invalidate(void) {g_valid = 0; g_build_gen++; g_split_prep_cache.valid = 0; g_tree_ti = -1; g_tree_tried = 0; g_t_tree0 = MPI_Wtime();}
 
 
 void source_reach_map_build(int usable)
@@ -1058,7 +1074,7 @@ void source_reach_map_prepare(void)
     g_now_ti = All.Ti_Current;
 }
 
-int source_reach_map_query_leaf(const double pos[3])
+int source_reach_map_query_leaf_with_dist(const double pos[3], double *max_s_out)
 {
     if(!g_valid) {return -1;}
     const int leaf = domain_topleaf_of_position(pos);
@@ -1081,7 +1097,18 @@ int source_reach_map_query_leaf(const double pos[3])
     double s[3];
     gx_extended_wrapped_separation(cx - pos[0], cy - pos[1], cz - pos[2], hw, &s[0], &s[1], &s[2]);
     if(!(s[0] <= hw && s[1] <= hw && s[2] <= hw)) {return -1;}
+    if(max_s_out) {
+        double ms = s[0];
+        if(s[1] > ms) {ms = s[1];}
+        if(s[2] > ms) {ms = s[2];}
+        *max_s_out = ms;
+    }
     return slot;
+}
+
+int source_reach_map_query_leaf(const double pos[3])
+{
+    return source_reach_map_query_leaf_with_dist(pos, nullptr);
 }
 
 int source_reach_map_verdict(int query_leaf, int leaf, int leaf_node, const double pos[3], double h_q,
@@ -1130,6 +1157,7 @@ void source_reach_map_build_split_prep(SourceReachSplitPrep &prep, unsigned int 
 {
     prep.valid = 0;
     prep.fallback_leaves.clear();
+    prep.own_d_center_to_remote_inf.clear();
     source_reach_map_prepare();
     if(!g_valid || g_now_ti != All.Ti_Current || !(j_reach_scale <= g_scale_max) || NTopleaves <= 0) {return;}
     if((int) g_stale.size() < NTopleaves || (int) g_widen_allowed.size() < NTopleaves || (int) g_growth_allowed.size() < NTopleaves) {return;}
@@ -1143,36 +1171,179 @@ void source_reach_map_build_split_prep(SourceReachSplitPrep &prep, unsigned int 
     prep.j_reach_scale = j_reach_scale;
     const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
     const integertime ti_now = All.Ti_Current;
-    integertime last_ti = ti_now;
-    double last_dt_w = 0.0;
-    for(int leaf = 0; leaf < NTopleaves; leaf++) {
-        SourceReachRemoteLeafPrep &rp = prep.remote[(size_t) leaf];
-        if(DomainTask[leaf] == ThisTask) {
-            rp.node_h = 0.0;
-            rp.fallback = 0;
-            continue;
-        }
-        const int leaf_node = DomainNodeIndex[leaf];
-        double leaf_len = 0.0, leaf_vmax = 0.0, leaf_divvmax = 0.0;
-        mode_b_predict_topleaf_bounds(leaf_node, hv, ti_now, type_mask, j_reach_scale,
-                                      &last_ti, &last_dt_w,
-                                      rp.center, &leaf_len, &rp.node_h, &leaf_vmax, &leaf_divvmax);
-        rp.half_len = 0.5 * leaf_len;
-        rp.widen = TREE_NODE_WIDENING_DELTA(leaf_vmax, g_now_drift);
-        rp.growth = leaf_divvmax * g_now_drift;
-        const unsigned char fb = (g_stale[leaf] || !(rp.widen <= (double) g_widen_allowed[leaf]) ||
-                                  !(rp.growth <= (double) g_growth_allowed[leaf])) ? (unsigned char) 1 : (unsigned char) 0;
-        rp.fallback = fb;
-        if(fb) {
-            if((long long) prep.fallback_leaves.size() >= SOURCE_REACH_SPLIT_MAX_LINEAR_WORK) {
-                prep.remote.clear();
-                prep.fallback_leaves.clear();
-                return;
+    const int ntopleaves = NTopleaves;
+    long long fb_count = 0;
+#ifdef _OPENMP
+#pragma omp parallel reduction(+:fb_count) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)ntopleaves))
+#endif
+    {
+        integertime last_ti = ti_now;
+        double last_dt_w = 0.0;
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+        for(int leaf = 0; leaf < ntopleaves; leaf++) {
+            SourceReachRemoteLeafPrep &rp = prep.remote[(size_t) leaf];
+            if(DomainTask[leaf] == ThisTask) {
+                rp.node_h = 0.0;
+                rp.fallback = 0;
+                continue;
             }
-            try {prep.fallback_leaves.push_back(leaf);} catch(const std::bad_alloc &) {prep.valid = 0; return;}
+            const int leaf_node = DomainNodeIndex[leaf];
+            double leaf_len = 0.0, leaf_vmax = 0.0, leaf_divvmax = 0.0;
+            mode_b_predict_topleaf_bounds(leaf_node, hv, ti_now, type_mask, j_reach_scale,
+                                          &last_ti, &last_dt_w,
+                                          rp.center, &leaf_len, &rp.node_h, &leaf_vmax, &leaf_divvmax);
+            rp.half_len = 0.5 * leaf_len;
+            rp.widen = TREE_NODE_WIDENING_DELTA(leaf_vmax, g_now_drift);
+            rp.growth = leaf_divvmax * g_now_drift;
+            const unsigned char fb = (g_stale[leaf] || !(rp.widen <= (double) g_widen_allowed[leaf]) ||
+                                      !(rp.growth <= (double) g_growth_allowed[leaf])) ? (unsigned char) 1 : (unsigned char) 0;
+            rp.fallback = fb;
+            if(fb) {fb_count++;}
         }
     }
+    if(fb_count >= SOURCE_REACH_SPLIT_MAX_LINEAR_WORK) {
+        prep.remote.clear();
+        prep.fallback_leaves.clear();
+        return;
+    }
+    if(fb_count > 0) {
+        try {
+            prep.fallback_leaves.reserve((size_t) fb_count);
+            for(int leaf = 0; leaf < ntopleaves; leaf++) {
+                if(prep.remote[(size_t) leaf].fallback) {prep.fallback_leaves.push_back(leaf);}
+            }
+        } catch(const std::bad_alloc &) {
+            prep.remote.clear();
+            prep.fallback_leaves.clear();
+            return;
+        }
+    }
+
+    /* Compute exact per-owned-leaf conservative L_inf distance from each owned leaf's center
+     * to the nearest remote top leaf's live widened box using the replicated top-level tree
+     * snapshot g_top_walk. Disabled under BOX_SHEARING > 1 where periodic x-wrap shifts y. */
+#if !(defined(BOX_SHEARING) && (BOX_SHEARING > 1))
+    const int n_top = (int) g_top_walk.size();
+    const int n_own = (int) g_own.size();
+    if(n_top > 0 && n_own > 0) {
+        try {
+            prep.own_d_center_to_remote_inf.assign((size_t) n_own, 0.0);
+        } catch(const std::bad_alloc &) {
+            prep.own_d_center_to_remote_inf.clear();
+        }
+        if((int) prep.own_d_center_to_remote_inf.size() == n_own) {
+            double max_extra_half = 0.0;
+            for(int idx = 0; idx < n_top; idx++) {
+                const TopTreeWalkNode &tw = g_top_walk[(size_t) idx];
+                if(tw.leaf < 0 || DomainTask[tw.leaf] == ThisTask) {continue;}
+                const SourceReachRemoteLeafPrep &rp = prep.remote[(size_t) tw.leaf];
+                double shift = 0.0;
+                for(int k = 0; k < 3; k++) {
+                    const double dc = fabs(rp.center[k] - tw.center[k]);
+                    if(dc > shift) {shift = dc;}
+                }
+                const double ex = (rp.half_len - (double) tw.half_len) + shift;
+                if(ex > max_extra_half) {max_extra_half = ex;}
+            }
+            const double eps_base = 1.0e-9 * DMAX((double) All.BoxSize, 1.0);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 32) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n_own * 16LL))
+#endif
+            for(int slot = 0; slot < n_own; slot++) {
+                const int leaf_node = DomainNodeIndex[g_own[(size_t) slot].leaf];
+                double c_U[3];
+                if(hv && leaf_node >= hv->tree_base && leaf_node - hv->tree_base < hv->num_nodes) {
+                    const ModeBHostNode &hn = hv->nodes[leaf_node - hv->tree_base];
+                    c_U[0] = hn.center[0]; c_U[1] = hn.center[1]; c_U[2] = hn.center[2];
+                } else {
+                    const struct NODE *nop = &Nodes[leaf_node];
+                    c_U[0] = (double) nop->center[0]; c_U[1] = (double) nop->center[1]; c_U[2] = (double) nop->center[2];
+                }
+                double best = INFINITY;
+                int idx = 0;
+                while(idx >= 0 && idx < n_top) {
+                    const TopTreeWalkNode &tw = g_top_walk[(size_t) idx];
+                    if(tw.leaf >= 0) {
+                        if(DomainTask[tw.leaf] != ThisTask) {
+                            const SourceReachRemoteLeafPrep &rp = prep.remote[(size_t) tw.leaf];
+                            double s[3];
+                            gx_extended_wrapped_separation(rp.center[0] - c_U[0], rp.center[1] - c_U[1], rp.center[2] - c_U[2],
+                                                           rp.half_len, &s[0], &s[1], &s[2]);
+                            double d = 0.0;
+                            for(int k = 0; k < 3; k++) {
+                                const double g = s[k] - rp.half_len;
+                                if(g > d) {d = g;}
+                            }
+                            if(d < best) {
+                                best = d;
+                                if(best <= 0.0) {break;}
+                            }
+                        }
+                        idx = tw.sib_rel;
+                    } else {
+                        const double h = (double) tw.half_enclose + max_extra_half;
+                        double s[3];
+                        gx_extended_wrapped_separation(tw.center[0] - c_U[0], tw.center[1] - c_U[1], tw.center[2] - c_U[2],
+                                                       h, &s[0], &s[1], &s[2]);
+                        double lb = 0.0;
+                        for(int k = 0; k < 3; k++) {
+                            const double g = s[k] - h;
+                            if(g > lb) {lb = g;}
+                        }
+                        idx = (lb < best) ? tw.next_rel : tw.sib_rel;
+                    }
+                }
+                if(!std::isfinite(best) || best <= 0.0) {
+                    prep.own_d_center_to_remote_inf[(size_t) slot] = 0.0;
+                } else {
+                    const double eps = eps_base + 1.0e-12 * best;
+                    prep.own_d_center_to_remote_inf[(size_t) slot] = (best > eps) ? (best - eps) : 0.0;
+                }
+            }
+        }
+    }
+#endif
     prep.valid = 1;
+}
+
+int source_reach_map_split_prep_is_cached(unsigned int type_mask, double j_reach_scale)
+{
+    if(!g_valid || !g_split_prep_cache.valid) {return 0;}
+    const uint64_t stale_now = __atomic_load_n(&g_stale_epoch, __ATOMIC_ACQUIRE);
+    const uint64_t bound_now = mode_b_host_tree_bound_epoch();
+    return (g_split_prep_cache.build_gen == g_build_gen &&
+            g_split_prep_cache.stale_epoch == stale_now &&
+            g_split_prep_cache.bound_epoch == bound_now &&
+            g_split_prep_cache.ti_now == All.Ti_Current &&
+            g_split_prep_cache.type_mask == type_mask &&
+            g_split_prep_cache.j_reach_scale == j_reach_scale) ? 1 : 0;
+}
+
+const SourceReachSplitPrep &source_reach_map_get_split_prep(unsigned int type_mask, double j_reach_scale)
+{
+    const uint64_t stale_now = __atomic_load_n(&g_stale_epoch, __ATOMIC_ACQUIRE);
+    const uint64_t bound_now = mode_b_host_tree_bound_epoch();
+    if(g_split_prep_cache.valid &&
+       g_split_prep_cache.build_gen == g_build_gen &&
+       g_split_prep_cache.stale_epoch == stale_now &&
+       g_split_prep_cache.bound_epoch == bound_now &&
+       g_split_prep_cache.ti_now == All.Ti_Current &&
+       g_split_prep_cache.type_mask == type_mask &&
+       g_split_prep_cache.j_reach_scale == j_reach_scale)
+    {
+        return g_split_prep_cache.prep;
+    }
+    source_reach_map_build_split_prep(g_split_prep_cache.prep, type_mask, j_reach_scale);
+    g_split_prep_cache.build_gen     = g_build_gen;
+    g_split_prep_cache.stale_epoch   = __atomic_load_n(&g_stale_epoch, __ATOMIC_ACQUIRE);
+    g_split_prep_cache.bound_epoch   = mode_b_host_tree_bound_epoch();
+    g_split_prep_cache.ti_now        = All.Ti_Current;
+    g_split_prep_cache.type_mask     = type_mask;
+    g_split_prep_cache.j_reach_scale = j_reach_scale;
+    g_split_prep_cache.valid         = g_split_prep_cache.prep.valid;
+    return g_split_prep_cache.prep;
 }
 
 long long source_reach_map_own_recv_count(int query_leaf)
@@ -1216,7 +1387,11 @@ void source_reach_map_collect_j_side(const SourceReachSplitPrep &prep, int query
 int source_reach_map_mark_stale(int leaf)
 {
     if(leaf < 0 || leaf >= (int) g_stale.size()) {return 0;}
-    return (__atomic_exchange_n(&g_stale[leaf], (unsigned char) 1, __ATOMIC_RELAXED) == 0) ? 1 : 0;
+    if(__atomic_exchange_n(&g_stale[leaf], (unsigned char) 1, __ATOMIC_RELAXED) == 0) {
+        __atomic_add_fetch(&g_stale_epoch, (uint64_t) 1, __ATOMIC_RELEASE);
+        return 1;
+    }
+    return 0;
 }
 
 int source_reach_map_is_stale(int leaf)

@@ -28,6 +28,8 @@
 #define GHOST_TYPE_5     (1u << 5)
 #define GHOST_TYPE_ALL   ((1u << 6) - 1u)
 
+struct ghost_compact_record;
+
 struct ghost_exchange_spec_t {
     /* Legacy: filters ActiveParticleList in tile-overlap impl AND in the
      * request-driven impl when n_queries < 0. New explicit-query callers
@@ -73,6 +75,9 @@ struct ghost_exchange_spec_t {
      * — no LEGACY fallback is allowed in runner-driven paths. */
     mode_b_radius_policy_t  radius_policy;
     double                  j_radius_scale;
+
+    /* Optional compact typed wire record for initial import (NULL = full P + CellP). */
+    const struct ghost_compact_record *import_rec;
 
 };
 

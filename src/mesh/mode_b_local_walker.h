@@ -179,6 +179,11 @@ void mode_b_host_tree_refresh_nodes_from_device(void);
 void mode_b_host_tree_swap_father(int a, int b);
 void mode_b_host_tree_on_insert(int iparent, int ichild, int next_after_parent,
                                 int father, int ptype, double htmp, double new_hmax);
+/* Monotonic epoch advanced whenever any standing-tree bound (len, vmax, divVmax,
+ * hmax_per_type, ti_current, or topology) mutates — regardless of whether the host
+ * tree mirror is active — so split-prep caches never serve stale live node bounds. */
+uint64_t mode_b_host_tree_bound_epoch(void);
+void     mode_b_host_tree_note_bound_change(void);
 
 /* Read-only top-leaf geometry and canonical symmetric node-bound prediction at `ti_now`.
  * Uses the host tree snapshot `hv` when available and falls back to live Nodes[]/Extnodes[],
@@ -323,5 +328,14 @@ void mode_b_filter_candidates_post_drift(const double pos[3],
                                          mode_b_radius_policy_t radius_policy,
                                          double j_reach_scale,
                                          std::vector<int>& cands);
+
+size_t mode_b_filter_candidates_post_drift_slice(const double pos[3],
+                                                 double h_q,
+                                                 unsigned int type_mask,
+                                                 int search_mode,
+                                                 mode_b_radius_policy_t radius_policy,
+                                                 double j_reach_scale,
+                                                 int *cands,
+                                                 size_t n);
 
 #endif /* MODE_B_LOCAL_WALKER_H */

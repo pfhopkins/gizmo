@@ -1086,7 +1086,8 @@ void hydro_gradient_calc(void)
                 static const struct ghost_compact_record cg_rec = {
                     mhd_cg_iter_ghost_record_bytes(),
                     mhd_cg_iter_ghost_pack,
-                    mhd_cg_iter_ghost_unpack
+                    mhd_cg_iter_ghost_unpack,
+                    0
                 };
                 gizmo_hydro_corridor_refresh_ghost_values_compact("mhd_cg_iter", &cg_rec);
             }

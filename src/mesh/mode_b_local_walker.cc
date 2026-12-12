@@ -376,8 +376,14 @@ struct ModeBHostTreeState {
     ModeBHostTreeView view{};
     long generation = -1;
     int valid = 0;
+    uint64_t bound_epoch = 1;
 };
 ModeBHostTreeState g_host_tree;
+
+static inline void host_tree_bump_bound_epoch(void)
+{
+    __atomic_add_fetch(&g_host_tree.bound_epoch, (uint64_t)1, __ATOMIC_RELEASE);
+}
 
 inline void host_tree_fill_node_from_canonical(ModeBHostNode &dst, int no)
 {
@@ -401,12 +407,14 @@ inline void host_tree_fill_node_from_canonical(ModeBHostNode &dst, int no)
 
 void mode_b_host_tree_invalidate(void)
 {
+    host_tree_bump_bound_epoch();
     nlr_mode_b_sym_step_cache_invalidate();
     g_host_tree.valid = 0;
 }
 
 void mode_b_host_tree_free(void)
 {
+    host_tree_bump_bound_epoch();
     nlr_mode_b_sym_step_cache_invalidate();
     g_host_tree.valid = 0;
     g_host_tree.generation = -1;
@@ -422,6 +430,7 @@ void mode_b_host_tree_free(void)
 
 void mode_b_host_tree_build(void)
 {
+    host_tree_bump_bound_epoch();
     nlr_mode_b_sym_step_cache_invalidate();
     if(!gpu_tree_node_arrays_on_device()) {return;}
     if(!force_tree_is_allocated() || !Nodes_base || !Extnodes_base || !Nextnode || !Father ||
@@ -560,6 +569,7 @@ int mode_b_host_tree_mutable_view_if_ready(ModeBHostTreeMutableView *out)
 
 void mode_b_host_tree_swap_father(int a, int b)
 {
+    host_tree_bump_bound_epoch();
     nlr_mode_b_sym_step_cache_invalidate();
     if(!g_host_tree.valid || !g_host_tree.m_father || a == b) {return;}
     if(a < 0 || a >= g_host_tree.view.tree_slots || b < 0 || b >= g_host_tree.view.tree_slots) {
@@ -573,6 +583,7 @@ void mode_b_host_tree_swap_father(int a, int b)
 
 void mode_b_host_tree_sync_node(int no)
 {
+    host_tree_bump_bound_epoch();
     nlr_mode_b_sym_step_cache_invalidate();
     if(!g_host_tree.valid || !g_host_tree.m_nodes || !Nodes || !Extnodes) {return;}
     const int off = no - g_host_tree.view.tree_base;
@@ -582,6 +593,7 @@ void mode_b_host_tree_sync_node(int no)
 
 void mode_b_host_tree_sync_nodes(const int *nodes, int n)
 {
+    host_tree_bump_bound_epoch();
     nlr_mode_b_sym_step_cache_invalidate();
     if(!g_host_tree.valid || !g_host_tree.m_nodes || !nodes || n <= 0 || !Nodes || !Extnodes) {return;}
     const int base = g_host_tree.view.tree_base;
@@ -597,6 +609,7 @@ void mode_b_host_tree_sync_nodes(const int *nodes, int n)
 
 void mode_b_host_tree_sync_nodes_from_device(const int *node_list_dev, int n)
 {
+    host_tree_bump_bound_epoch();
     nlr_mode_b_sym_step_cache_invalidate();
     if(mode_b_host_tree_view_if_ready() == nullptr || !node_list_dev || n <= 0) {return;}
     if(gpu_mode_b_host_tree_sync_nodes_device(g_host_tree.m_nodes, node_list_dev, n,
@@ -608,6 +621,7 @@ void mode_b_host_tree_sync_nodes_from_device(const int *node_list_dev, int n)
 
 void mode_b_host_tree_refresh_nodes_from_device(void)
 {
+    host_tree_bump_bound_epoch();
     nlr_mode_b_sym_step_cache_invalidate();
     if(mode_b_host_tree_view_if_ready() == nullptr) {return;}
     if(gpu_mode_b_host_tree_refresh_all_nodes(g_host_tree.m_nodes, g_host_tree.view.num_nodes) != 0)
@@ -619,6 +633,7 @@ void mode_b_host_tree_refresh_nodes_from_device(void)
 void mode_b_host_tree_on_insert(int iparent, int ichild, int next_after_parent,
                                 int father, int ptype, double htmp, double new_hmax)
 {
+    host_tree_bump_bound_epoch();
     nlr_mode_b_sym_step_cache_invalidate();
     if(!g_host_tree.valid || !g_host_tree.m_nodes || !g_host_tree.m_nextnode || !g_host_tree.m_father) {return;}
     if(iparent < 0 || iparent >= g_host_tree.view.tree_slots ||
@@ -636,6 +651,16 @@ void mode_b_host_tree_on_insert(int iparent, int ichild, int next_after_parent,
         if(new_hmax > hn.hmax) {hn.hmax = new_hmax;}
         if(ptype >= 0 && ptype < 6 && htmp > hn.hmax_per_type[ptype]) {hn.hmax_per_type[ptype] = htmp;}
     }
+}
+
+uint64_t mode_b_host_tree_bound_epoch(void)
+{
+    return __atomic_load_n(&g_host_tree.bound_epoch, __ATOMIC_ACQUIRE);
+}
+
+void mode_b_host_tree_note_bound_change(void)
+{
+    host_tree_bump_bound_epoch();
 }
 
 /* Build the topleaf reverse map from the DomainNodeIndex SSOT (never from a
@@ -985,17 +1010,29 @@ void mode_b_walk_and_export_split(const double pos[3],
                                /*cand_out=*/nullptr, topleaf_map, sink, j_reach_scale);
         return;
     }
-    const int reach_map_leaf = source_reach_map_query_leaf(pos);
+    double max_s = 0.0;
+    const int reach_map_leaf = source_reach_map_query_leaf_with_dist(pos, &max_s);
+    const long long own_recv_n = (reach_map_leaf >= 0) ? source_reach_map_own_recv_count(reach_map_leaf) : 0;
     if(reach_map_leaf < 0 ||
-       source_reach_map_own_recv_count(reach_map_leaf) + (long long) split_prep.fallback_leaves.size() > SOURCE_REACH_SPLIT_MAX_LINEAR_WORK)
+       own_recv_n + (long long) split_prep.fallback_leaves.size() > SOURCE_REACH_SPLIT_MAX_LINEAR_WORK)
     {
         mode_b_walk_and_export(pos, h_q, type_mask, search_mode, radius_policy,
                                /*cand_out=*/nullptr, topleaf_map, sink, j_reach_scale);
         return;
     }
+    const bool oneway_clear =
+        ((size_t) reach_map_leaf < split_prep.own_d_center_to_remote_inf.size()) &&
+        (h_q + max_s < split_prep.own_d_center_to_remote_inf[(size_t) reach_map_leaf]);
+    if(oneway_clear && own_recv_n == 0 && split_prep.fallback_leaves.empty()) {
+        return;   /* O(1) strictly interior query with zero j-side remote entries */
+    }
     leaf_scratch.clear();
-    mode_b_walk_oneway_remote_leaves(pos, h_q, topleaf_map, leaf_scratch);
-    source_reach_map_collect_j_side(split_prep, reach_map_leaf, pos, leaf_scratch);
+    if(!oneway_clear) {
+        mode_b_walk_oneway_remote_leaves(pos, h_q, topleaf_map, leaf_scratch);
+    }
+    if(own_recv_n > 0 || !split_prep.fallback_leaves.empty()) {
+        source_reach_map_collect_j_side(split_prep, reach_map_leaf, pos, leaf_scratch);
+    }
     if(leaf_scratch.size() > 1)
     {
         std::sort(leaf_scratch.begin(), leaf_scratch.end());
@@ -1066,16 +1103,16 @@ int mode_b_oneway_node_overlaps_query(const double pos[3], double h_q, int node_
 
 /* Read-only post-drift candidate filter: keeps exactly those candidates satisfying
  * (pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale) in walk order. */
-void mode_b_filter_candidates_post_drift(const double pos[3],
-                                         double h_q,
-                                         unsigned int type_mask,
-                                         int search_mode,
-                                         mode_b_radius_policy_t radius_policy,
-                                         double j_reach_scale,
-                                         std::vector<int>& cands)
+size_t mode_b_filter_candidates_post_drift_slice(const double pos[3],
+                                                 double h_q,
+                                                 unsigned int type_mask,
+                                                 int search_mode,
+                                                 mode_b_radius_policy_t radius_policy,
+                                                 double j_reach_scale,
+                                                 int *cands,
+                                                 size_t n)
 {
-    const size_t n = cands.size();
-    if(n == 0) return;
+    if(n == 0 || !cands) return 0;
 #ifdef _OPENMP
     if(!omp_in_parallel() && n >= 8192 &&
        gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n)) {
@@ -1109,11 +1146,10 @@ void mode_b_filter_candidates_post_drift(const double pos[3],
 #pragma omp parallel for schedule(static) num_threads(nthr) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n_kept))
                 for(int t = 0; t < nthr; t++) {
                     const std::vector<int>& v = per_t[(size_t)t];
-                    if(!v.empty()) memcpy(cands.data() + off[(size_t)t], v.data(), v.size() * sizeof(int));
+                    if(!v.empty()) memcpy(cands + off[(size_t)t], v.data(), v.size() * sizeof(int));
                 }
             }
-            cands.resize(n_kept);
-            return;
+            return n_kept;
         }
     }
 #endif
@@ -1122,6 +1158,19 @@ void mode_b_filter_candidates_post_drift(const double pos[3],
         const int j = cands[k];
         if(particle_passes(j, pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale)) {cands[n_kept++] = j;}
     }
+    return n_kept;
+}
+
+void mode_b_filter_candidates_post_drift(const double pos[3],
+                                         double h_q,
+                                         unsigned int type_mask,
+                                         int search_mode,
+                                         mode_b_radius_policy_t radius_policy,
+                                         double j_reach_scale,
+                                         std::vector<int>& cands)
+{
+    const size_t n_kept = mode_b_filter_candidates_post_drift_slice(
+        pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale, cands.data(), cands.size());
     cands.resize(n_kept);
 }
 
