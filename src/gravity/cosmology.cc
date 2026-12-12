@@ -127,7 +127,9 @@ void fwa_init(void)
 		      printf("Wrong syntax in file `%s', line %d\n", All.TabulatedCosmologyFile, count);
 		      fflush(stdout);
 		    }
-		  endrun(0);
+		  fclose(fd);
+		  endrun(11833);
+		  return;
 		}
 	      a = atof(buf1); /* column is scale factor */
 	      if(a == 0.0 && count == 1) count--; /* w(0) present in file, so fill the first element ! */
@@ -151,7 +153,8 @@ void fwa_init(void)
 	      printf("File `%s' contains to many datapoints, increase ANZ_W_A_IN !\n", All.TabulatedCosmologyFile);
 	      fflush(stdout);
 	    }
-	  endrun(0);
+	  endrun(11834);
+	  return;
 	}
       if(count <= 2)
 	{
@@ -160,7 +163,8 @@ void fwa_init(void)
 	      printf("File `%s' has to less Data Points (%d) !\n", All.TabulatedCosmologyFile, count);
 	      fflush(stdout);
 	    }
-	  endrun(0);
+	  endrun(11835);
+	  return;
 	}
 
       if(atab[0] < 0.)		/* We still have to extrapolate w to a = 0 (w[0]) */
@@ -275,7 +279,8 @@ void fwa_init(void)
 	  printf("\nFile `%s' not found !\n", All.TabulatedCosmologyFile);
 	  fflush(stdout);
 	}
-      endrun(0);
+      endrun(11836);
+      return;
     }
 
   if(ThisTask == 0)

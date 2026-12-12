@@ -905,5 +905,458 @@ void gradient_accumulate_neighbor_transport(const struct Quantities_for_Transpor
 }
 #endif
 
+/* ============================================================================
+ * Device-callable gradient construction and slope-limiting helpers (SSOT
+ * shared by host gradients_loop.cc wrappers and GPU gradient-finalize kernels).
+ * ========================================================================== */
+struct gradient_slope_limiter_settings {
+    double a_limiter, h_lim, stol, stol_diffusion, d_max;
+};
+
+static KOKKOS_INLINE_FUNCTION struct gradient_slope_limiter_settings
+gradient_slope_limiter_settings_for_vals(double kernel_radius, double condition_number, double max_distance)
+{
+    struct gradient_slope_limiter_settings s;
+    s.stol = 0.0;
+    s.stol_diffusion = 0.1;
+    s.d_max = DMAX(kernel_radius, max_distance);
+    s.h_lim = s.d_max;
+    s.a_limiter = 0.25;
+    if(condition_number > 100) {
+        s.a_limiter = DMIN(0.5, 0.25 + 0.25 * (condition_number - 100) / 100);
+    }
+#if defined(SELFGRAVITY_OFF) && (!defined(MAGNETIC) && !defined(GALSF))
+    s.h_lim = kernel_radius; s.stol = 0.1;
+#endif
+#if (SLOPE_LIMITER_TOLERANCE == 2)
+    s.h_lim = kernel_radius; s.a_limiter *= 0.5; s.stol = 0.125;
+#endif
+#if (SLOPE_LIMITER_TOLERANCE == 0)
+    s.a_limiter *= 2.0; s.stol = 0.0;
+#endif
+    return s;
+}
+
+template <typename T>
+static KOKKOS_INLINE_FUNCTION void
+local_slopelimiter_3_impl(T grad[3], double valmax, double valmin, double alim, double h,
+                          double shoot_tol, int pos_preserve, double d_max, double val_cen)
+{
+    double d_abs = (double)grad[0] * (double)grad[0]
+                 + (double)grad[1] * (double)grad[1]
+                 + (double)grad[2] * (double)grad[2];
+    if(d_abs > 0) {
+        d_abs = sqrt(d_abs);
+        double cfac = 1.0 / (alim * h * d_abs);
+        double fabs_max = fabs(valmax), fabs_min = fabs(valmin);
+        double abs_max = fabs_max, abs_min = fabs_min;
+        if(abs_max < abs_min) { abs_max = fabs_min; abs_min = fabs_max; }
+        double f_corr_overshoot = DMIN(abs_min + shoot_tol * abs_max, abs_max);
+        cfac *= f_corr_overshoot;
+        if(pos_preserve == 1) {
+#ifdef GENERAL_RELATIVITY
+            d_max *= SLOPE_LIMITER_POSITIVITY_RANGE_FAC;
+#endif
+            double fmin = DMIN(val_cen, DMAX(0.0, DMAX(MIN_REAL_NUMBER * val_cen,
+                                                       DMIN(0.5 * (val_cen + valmin),
+                                                            val_cen - f_corr_overshoot))));
+            cfac = DMIN(((val_cen - fmin) / d_max) / d_abs, cfac);
+        }
+        if(cfac < 1.0) {
+            grad[0] = (T)((double)grad[0] * cfac);
+            grad[1] = (T)((double)grad[1] * cfac);
+            grad[2] = (T)((double)grad[2] * cfac);
+        }
+    }
+}
+
+template <typename T>
+static KOKKOS_INLINE_FUNCTION void
+local_slopelimiter_impl(Vec3<T>& g, double valmax, double valmin, double alim, double h,
+                        double shoot_tol, int pos_preserve, double d_max, double val_cen)
+{
+    local_slopelimiter_3_impl(&g[0], valmax, valmin, alim, h, shoot_tol, pos_preserve, d_max, val_cen);
+}
+
+template <typename T>
+static KOKKOS_INLINE_FUNCTION void
+construct_gradient_impl(Vec3<T>& grad, double condition_number, double density,
+                        double drkern_ngb_factor, const SymmetricTensor2<MyDouble>& nv_t)
+{
+    if(SHOULD_I_USE_SPH_GRADIENTS(condition_number)) {
+        if(density > 0) { grad *= (T)(drkern_ngb_factor / density); }
+    } else {
+        Vec3<MyDouble> v{(MyDouble)grad[0], (MyDouble)grad[1], (MyDouble)grad[2]};
+        v = nv_t.matvec(v);
+        grad[0] = (T)v[0];
+        grad[1] = (T)v[1];
+        grad[2] = (T)v[2];
+    }
+}
+
+static KOKKOS_INLINE_FUNCTION void
+construct_gradient_3_impl(MyFloat grad[3], double condition_number, double density,
+                          double drkern_ngb_factor, const SymmetricTensor2<MyDouble>& nv_t)
+{
+    Vec3<MyDouble> v{(MyDouble)grad[0], (MyDouble)grad[1], (MyDouble)grad[2]};
+    construct_gradient_impl(v, condition_number, density, drkern_ngb_factor, nv_t);
+    grad[0] = (MyFloat)v[0];
+    grad[1] = (MyFloat)v[1];
+    grad[2] = (MyFloat)v[2];
+}
+
+#ifdef MHD_CONSTRAINED_GRADIENT
+/* Single-source-of-truth per-cell MHD constrained-gradient correction and midpoint Phi
+ * gradient step, shared by the host and GPU paths in gradients_loop.cc. */
+template <class Passer>
+static KOKKOS_INLINE_FUNCTION void
+gradient_mhd_cg_apply_cell_impl(double mass_i, double h_i, double drk_i, double psize,
+                                double rho_i, double P_i, double cnum_i,
+                                const SymmetricTensor2<MyDouble>& nv_t_i,
+                                const Vec3<MyDouble>& BPred_i, double divB_i,
+                                const Vec3<MyFloat>& Face_Area_i,
+                                const Passer& pass,
+                                Mat3<MyDouble>& gB_out,
+                                Vec3<MyDouble>& gPhi_out,
+                                int& flag_cg_out)
+{
+    int flag_cg = 1;
+    Mat3<MyDouble> gB;
+    for(int k = 0; k < 3; k++) {
+        for(int k1 = 0; k1 < 3; k1++) { gB[k][k1] = pass.BGrad[k][k1]; }
+    }
+    for(int k = 0; k < 3; k++) { construct_gradient_impl(gB[k], cnum_i, rho_i, drk_i, nv_t_i); }
+
+    const double v_tmp = mass_i / rho_i;
+    const double tmp_d = sqrt(1.0e-37 + (2. * All.cf_atime * P_i * v_tmp * v_tmp) + BPred_i.norm_sq());
+    const double tmp   = 3.0e3 * fabs(divB_i) * h_i / tmp_d;
+    const double alim  = 1. + DMIN(1., tmp * tmp);
+    const Vec3<double> Bfield_i = (mass_i > 0) ? (BPred_i * (rho_i / mass_i)) : Vec3<double>{};
+#if (MHD_CONSTRAINED_GRADIENT <= 1)
+    {
+        double dbmax = 0, dbgrad = 0;
+        const double dh = 0.25 * h_i;
+        for(int k = 0; k < 3; k++) {
+            const double b0 = Bfield_i[k];
+            const double dd = 2. * fabs(b0) * DMIN(fabs(pass.Minima.B[k]), fabs(pass.Maxima.B[k]));
+            dbmax = DMIN(fabs(dbmax + dd), fabs(dbmax - dd));
+            for(int k1 = 0; k1 < 3; k1++) {
+                dbgrad += 2. * dh * fabs(b0 * gB[k][k1]);
+            }
+        }
+        dbmax = (dbgrad > 0) ? dbmax / dbgrad : MAX_REAL_NUMBER; /* no field-gradient term (e.g. B=0): only the ordinary slope limit below applies */
+        for(int k1 = 0; k1 < 3; k1++) {
+            const double d_abs = gB[k1].norm_sq();
+            if(d_abs > 0) {
+                double cfac = 1.0 / (0.25 * h_i * sqrt(d_abs));
+                cfac *= DMIN(fabs(pass.Maxima.B[k1]), fabs(pass.Minima.B[k1]));
+                const double c_eff = DMIN(cfac, DMAX(cfac / alim, dbmax));
+                if(c_eff < 1.0) { gB[k1] *= c_eff; }
+            } else {
+                gB[k1] = {};
+            }
+        }
+    }
+#endif
+    /* Particle area closure check */
+    double area = fabs(Face_Area_i[0]) + fabs(Face_Area_i[1]) + fabs(Face_Area_i[2]);
+    area /= Get_Particle_Expected_Area(h_i);
+    if(area > 0.5)                          { flag_cg = 0; }
+    if(cnum_i > 1000.)                      { flag_cg = 0; }
+    if(SHOULD_I_USE_SPH_GRADIENTS(cnum_i))  { flag_cg = 0; }
+
+    if(flag_cg == 1) {
+        int do_cg_correction = 1;
+#ifdef MHD_MODIFIED_GRADIENT
+        do_cg_correction = All.Flag_SkipMGSolve;
+#endif
+        if(do_cg_correction) {
+            double GB0[3][3];
+            double fsum = 0.0, dmag = 0.0;
+            for(int k = 0; k < 3; k++) {
+                const double glm = Bfield_i[k] / psize;
+                dmag += glm * glm;
+                for(int k1 = 0; k1 < 3; k1++) {
+                    GB0[k][k1] = gB[k][k1];
+                    dmag += GB0[k][k1] * GB0[k][k1];
+                    fsum += pass.FaceCrossX[k][k1] * pass.FaceCrossX[k][k1];
+                }
+            }
+            if((fsum <= 0) || (dmag <= 0)) {
+                flag_cg = 0;
+            } else {
+                dmag = 2.0 * sqrt(dmag);
+                fsum = -1.0 / fsum;
+                for(int j_gloop = 0; j_gloop < 5; j_gloop++) {
+                    double asum = pass.FaceDotB;
+                    for(int k = 0; k < 3; k++) {
+                        for(int k1 = 0; k1 < 3; k1++) {
+                            asum += gB[k][k1] * pass.FaceCrossX[k][k1];
+                        }
+                    }
+                    const double prefac = 1.0 * asum * fsum;
+                    double ecorr[3][3];
+                    double cmag = 0.0;
+                    for(int k = 0; k < 3; k++) {
+                        for(int k1 = 0; k1 < 3; k1++) {
+                            ecorr[k][k1] = prefac * pass.FaceCrossX[k][k1];
+                            const double glm = (gB[k][k1] + ecorr[k][k1]) - GB0[k][k1];
+                            cmag += glm * glm;
+                        }
+                    }
+                    cmag = sqrt(cmag);
+                    double nnorm = 1.0;
+                    if(cmag > dmag) { nnorm *= dmag / cmag; }
+                    for(int k = 0; k < 3; k++) {
+                        for(int k1 = 0; k1 < 3; k1++) {
+                            gB[k][k1] = GB0[k][k1] + nnorm * (gB[k][k1] + ecorr[k][k1] - GB0[k][k1]);
+                        }
+#if (MHD_CONSTRAINED_GRADIENT <= 1)
+                        local_slopelimiter_impl(gB[k], pass.Maxima.B[k], pass.Minima.B[k],
+                                                0.25, h_i, 0.25, 0, 0, 0);
+#endif
+                    }
+                }
+            }
+        }
+    }
+
+    flag_cg_out = flag_cg;
+    gB_out = gB;
+#ifdef MHD_CONSTRAINED_GRADIENT_MIDPOINT
+    {
+        Vec3<MyDouble> gPhi = pass.PhiGrad;
+        double a_limiter = 0.25;
+        if(cnum_i > 100) { a_limiter = DMIN(0.5, 0.25 + 0.25 * (cnum_i - 100) / 100); }
+        construct_gradient_impl(gPhi, cnum_i, rho_i, drk_i, nv_t_i);
+        local_slopelimiter_impl(gPhi, pass.Maxima.Phi, pass.Minima.Phi, a_limiter, h_i, 0.0, 0, 0, 0);
+        gPhi_out = gPhi;
+    }
+#else
+    (void)gPhi_out;
+#endif
+    (void)alim;
+}
+#endif /* MHD_CONSTRAINED_GRADIENT */
+
+/* Single-source-of-truth construction of core hydro/MHD/metal gradients from raw accumulators. */
+template <class GradStruct>
+static KOKKOS_INLINE_FUNCTION void
+gradient_construct_core_grads_impl(GradStruct& G, double cnum_i, double rho_i,
+                                   double drk_i, const SymmetricTensor2<MyDouble>& nv_t_i)
+{
+    construct_gradient_impl(G.Density, cnum_i, rho_i, drk_i, nv_t_i);
+    construct_gradient_impl(G.Pressure, cnum_i, rho_i, drk_i, nv_t_i);
+    for(int k = 0; k < 3; k++) { construct_gradient_impl(G.Velocity[k], cnum_i, rho_i, drk_i, nv_t_i); }
+#ifdef DOGRAD_INTERNAL_ENERGY
+    construct_gradient_impl(G.InternalEnergy, cnum_i, rho_i, drk_i, nv_t_i);
+#endif
+#ifdef DOGRAD_SOUNDSPEED
+    construct_gradient_impl(G.SoundSpeed, cnum_i, rho_i, drk_i, nv_t_i);
+#endif
+#ifdef MAGNETIC
+#ifndef MHD_CONSTRAINED_GRADIENT
+    for(int k = 0; k < 3; k++) { construct_gradient_impl(G.B[k], cnum_i, rho_i, drk_i, nv_t_i); }
+#endif
+#if defined(DIVBCLEANING_DEDNER) && !defined(MHD_CONSTRAINED_GRADIENT_MIDPOINT)
+    construct_gradient_impl(G.Phi, cnum_i, rho_i, drk_i, nv_t_i);
+#endif
+#endif
+#if defined(TURB_DIFF_METALS) && !defined(TURB_DIFF_METALS_LOWORDER)
+    for(int k = 0; k < NUM_METAL_SPECIES; k++) { construct_gradient_impl(G.Metallicity[k], cnum_i, rho_i, drk_i, nv_t_i); }
+#endif
+}
+
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
+static KOKKOS_INLINE_FUNCTION void
+gradient_finalize_ags_zeta_impl(MyFloat& ags_z, double numngb_i, double h_i, double mass_i, double drk_i)
+{
+    const double ngb_eff = pow(numngb_i, NUMDIMS);
+    int softening_is_free = (h_i > All.ForceSoftening[0]);
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) && defined(ADAPTIVE_GRAVSOFT_MAX_SOFT_HARD_LIMIT)
+    if(h_i >= ADAPTIVE_GRAVSOFT_MAX_SOFT_HARD_LIMIT / All.cf_atime) { softening_is_free = 0; }
+#endif
+    if((fabs(ngb_eff - All.DesNumNgb) / All.DesNumNgb < 0.05)
+       && (h_i > 1.001 * All.MinKernelRadius)
+       && (h_i < 0.999 * All.MaxKernelRadius) && softening_is_free) {
+        const double ndenNGB = ngb_eff / (VOLUME_NORM_COEFF_FOR_NDIMS * pow(h_i, NUMDIMS));
+        ags_z *= mass_i * h_i / (NUMDIMS * ndenNGB) * drk_i;
+    } else {
+        ags_z = 0;
+    }
+}
+#endif
+
+/* Single-source-of-truth core hydro/MHD/metal slope limiters shared by host and GPU finalize. */
+template <class GradStruct, class Passer, class MetalArr>
+static KOKKOS_INLINE_FUNCTION void
+gradient_apply_core_slopelimiters_impl(GradStruct& G, const Passer& pass,
+                                       const struct gradient_slope_limiter_settings& limiter,
+                                       double mass_i, double rho_i, double P_i,
+                                       double u_pred_i, double cs_eff_i, double h_i,
+                                       double divB_i, const Vec3<MyDouble>& BPred_i,
+                                       const MetalArr& metals_i)
+{
+    const double stol = limiter.stol, stol_diffusion = limiter.stol_diffusion;
+    const double h_lim = limiter.h_lim, d_max = limiter.d_max, a_limiter = limiter.a_limiter;
+    double stol_tmp = stol;
+    (void)stol_diffusion; (void)stol_tmp; (void)mass_i; (void)u_pred_i; (void)cs_eff_i; (void)h_i;
+    (void)divB_i; (void)BPred_i; (void)metals_i;
+
+    local_slopelimiter_impl(G.Density, pass.Maxima.Density, pass.Minima.Density,
+                            a_limiter, h_lim, 0.0, 1, d_max, rho_i);
+    int pressure_is_positive_definite = 1;
+#if defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS)
+    pressure_is_positive_definite = 0;
+#endif
+    local_slopelimiter_impl(G.Pressure, pass.Maxima.Pressure, pass.Minima.Pressure,
+                            a_limiter, h_lim, stol, pressure_is_positive_definite, d_max, P_i);
+    stol_tmp = stol;
+#if defined(VISCOSITY)
+    stol_tmp = DMAX(stol, stol_diffusion);
+#endif
+    for(int k1 = 0; k1 < 3; k1++) {
+        local_slopelimiter_impl(G.Velocity[k1], pass.Maxima.Velocity[k1], pass.Minima.Velocity[k1],
+                                a_limiter, h_lim, stol_tmp, 0, 0, 0);
+    }
+#ifdef DOGRAD_INTERNAL_ENERGY
+    stol_tmp = stol;
+#if defined(CONDUCTION)
+    stol_tmp = DMAX(stol, stol_diffusion);
+#endif
+    local_slopelimiter_impl(G.InternalEnergy, pass.Maxima.InternalEnergy, pass.Minima.InternalEnergy,
+                            a_limiter, h_lim, stol_tmp, 1, d_max, u_pred_i);
+#endif
+#ifdef DOGRAD_SOUNDSPEED
+    local_slopelimiter_impl(G.SoundSpeed, pass.Maxima.SoundSpeed, pass.Minima.SoundSpeed,
+                            a_limiter, h_lim, stol, 1, d_max, cs_eff_i);
+#endif
+#if defined(TURB_DIFF_METALS) && !defined(TURB_DIFF_METALS_LOWORDER)
+    for(int k1 = 0; k1 < NUM_METAL_SPECIES; k1++) {
+        local_slopelimiter_impl(G.Metallicity[k1], pass.Maxima.Metallicity[k1], pass.Minima.Metallicity[k1],
+                                a_limiter, h_lim, DMAX(stol, stol_diffusion), 1, d_max, (double)metals_i[k1]);
+    }
+#endif
+#ifdef MAGNETIC
+#ifndef MHD_CONSTRAINED_GRADIENT
+    {
+        const double v_tmp = mass_i / rho_i;
+        const double tmp_d = sqrt(1.0e-37 + (2. * All.cf_atime * P_i * v_tmp * v_tmp) + BPred_i.norm_sq());
+        const double q = fabs(divB_i) * h_i / tmp_d;
+        double alim2 = a_limiter * (1. + q * q);
+        if(alim2 > 0.5) { alim2 = 0.5; }
+        stol_tmp = stol;
+#ifdef MHD_NON_IDEAL
+        stol_tmp = DMAX(stol, stol_diffusion);
+#endif
+        for(int k1 = 0; k1 < 3; k1++) {
+            local_slopelimiter_impl(G.B[k1], pass.Maxima.B[k1], pass.Minima.B[k1],
+                                    alim2, h_lim, stol_tmp, 0, 0, 0);
+        }
+    }
+#endif
+#if defined(DIVBCLEANING_DEDNER) && !defined(MHD_CONSTRAINED_GRADIENT_MIDPOINT)
+    local_slopelimiter_impl(G.Phi, pass.Maxima.Phi, pass.Minima.Phi,
+                            a_limiter, h_lim, stol, 0, 0, 0);
+#endif
+#endif
+}
+
+/* Single-source-of-truth transport gradient construction (CR + RT). */
+template <class GradStruct, class Passer>
+static KOKKOS_INLINE_FUNCTION void
+gradient_transport_construct_grads_impl(GradStruct& G, Passer& pass,
+                                        double cnum_i, double rho_i, double drk_i,
+                                        const SymmetricTensor2<MyDouble>& nv_t_i)
+{
+#ifdef COSMIC_RAY_FLUID
+    for(int k = 0; k < N_CR_PARTICLE_BINS; k++) { construct_gradient_impl(G.CosmicRayPressure[k], cnum_i, rho_i, drk_i, nv_t_i); }
+#endif
+#ifdef RT_COMPGRAD_EDDINGTON_TENSOR
+    for(int k = 0; k < N_RT_FREQ_BINS; k++) { construct_gradient_impl(pass.Gradients_Rad_E_gamma[k], cnum_i, rho_i, drk_i, nv_t_i); }
+#if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
+    for(int k_f = 0; k_f < N_RT_FREQ_BINS; k_f++) {
+        for(int k_d = 0; k_d < 3; k_d++) { construct_gradient_3_impl(G.Rad_Flux_Grad[k_f][k_d], cnum_i, rho_i, drk_i, nv_t_i); }
+    }
+#endif
+#endif
+    (void)G; (void)pass; (void)cnum_i; (void)rho_i; (void)drk_i; (void)nv_t_i;
+}
+
+/* Single-source-of-truth RT flux-limiter, Eddington-tensor gradient, and radiation slope-limiter
+ * finalization (called after Rad_Kappa has been updated). Shared by host and GPU finalize. */
+template <class GradStruct, class Passer, class RadEArr, class RadFluxArr, class ETArr, class KappaArr, class FluxLimArr>
+static KOKKOS_INLINE_FUNCTION void
+gradient_transport_finalize_rt_impl(GradStruct& G, Passer& pass,
+                                    const struct gradient_slope_limiter_settings& limiter,
+                                    double mass_i, double rho_i, double psize,
+                                    const RadEArr& rad_e_pred,
+                                    const RadFluxArr& rad_flux_pred,
+                                    const ETArr& et_arr,
+                                    const KappaArr& rad_kappa,
+                                    FluxLimArr& rad_flux_lim)
+{
+#ifdef RADTRANSFER
+    for(int k_freq = 0; k_freq < N_RT_FREQ_BINS; k_freq++) {
+#if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+        double lambda = 1.0;
+        const double e_pred = (double)rad_e_pred[k_freq];
+        if(e_pred > 0) {
+            double R_ET = G.Rad_E_gamma_ET[k_freq].norm()
+                          / (MIN_REAL_NUMBER + e_pred * rho_i / (MIN_REAL_NUMBER + mass_i));
+            R_ET = 3. * DMAX(R_ET, 1.e-6 / psize)
+                    / (1.e-55 + All.cf_atime * (double)rad_kappa[k_freq] * (rho_i * All.cf_a3inv));
+            lambda = DMIN(1., DMAX(3. * (2. + R_ET) / (6. + 3. * R_ET + R_ET * R_ET), MIN_REAL_NUMBER));
+#ifdef RT_OTVET
+            double chi = DMAX(1. / 3., DMIN(1., (3. + 4. * lambda * lambda)
+                          / (5. + 2. * sqrt(4. - 3. * lambda * lambda))));
+            double chifac_iso = 3. * (1. - chi) / 2., chifac_ot = (3. * chi - 1.) / 2.;
+            G.Rad_E_gamma_ET[k_freq] =
+                chifac_ot * G.Rad_E_gamma_ET[k_freq]
+              + (chifac_iso / 3.) * pass.Gradients_Rad_E_gamma[k_freq];
+#endif
+        }
+        rad_flux_lim[k_freq] = lambda;
+#endif
+#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && !defined(RT_OTVET)
+        {
+            Vec3<MyDouble> g{pass.Gradients_Rad_E_gamma[k_freq][0],
+                             pass.Gradients_Rad_E_gamma[k_freq][1],
+                             pass.Gradients_Rad_E_gamma[k_freq][2]};
+            G.Rad_E_gamma_ET[k_freq] = et_arr[k_freq].matvec(g);
+        }
+#endif
+    }
+#endif /* RADTRANSFER */
+
+#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && !defined(RT_EVOLVE_FLUX)
+    for(int k1 = 0; k1 < N_RT_FREQ_BINS; k1++) {
+        const double val_cen_rt = (double)rad_e_pred[k1] * rho_i / mass_i;
+        local_slopelimiter_impl(G.Rad_E_gamma_ET[k1], pass.Maxima.Rad_E_gamma[k1], pass.Minima.Rad_E_gamma[k1],
+                                limiter.a_limiter, limiter.h_lim, limiter.stol, 1, limiter.d_max, val_cen_rt);
+        local_slopelimiter_impl(pass.Gradients_Rad_E_gamma[k1], pass.Maxima.Rad_E_gamma[k1], pass.Minima.Rad_E_gamma[k1],
+                                limiter.a_limiter, limiter.h_lim, DMAX(limiter.stol, limiter.stol_diffusion), 1, limiter.d_max, val_cen_rt);
+    }
+#endif
+#if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
+    {
+        const double V_i_inv_rt = rho_i / mass_i;
+        for(int k1 = 0; k1 < N_RT_FREQ_BINS; k1++) {
+            const double val_cen_e = (double)rad_e_pred[k1] * V_i_inv_rt;
+            local_slopelimiter_impl(pass.Gradients_Rad_E_gamma[k1], pass.Maxima.Rad_E_gamma[k1], pass.Minima.Rad_E_gamma[k1],
+                                    limiter.a_limiter, limiter.h_lim, limiter.stol, 1, limiter.d_max, val_cen_e);
+            for(int k = 0; k < 3; k++) { G.Rad_E_gamma_Grad[k1][k] = pass.Gradients_Rad_E_gamma[k1][k]; }
+            for(int k_d = 0; k_d < 3; k_d++) {
+                const double val_cen_f = (double)rad_flux_pred[k1][k_d] * V_i_inv_rt;
+                local_slopelimiter_3_impl(G.Rad_Flux_Grad[k1][k_d], pass.Maxima.Rad_Flux[k1][k_d], pass.Minima.Rad_Flux[k1][k_d],
+                                          limiter.a_limiter, limiter.h_lim, limiter.stol, 0, limiter.d_max, val_cen_f);
+            }
+        }
+    }
+#endif
+    (void)G; (void)pass; (void)limiter; (void)mass_i; (void)rho_i; (void)psize;
+    (void)rad_e_pred; (void)rad_flux_pred; (void)et_arr; (void)rad_kappa; (void)rad_flux_lim;
+}
+
 
 #endif /* GRADIENT_FUNCTIONS_H */

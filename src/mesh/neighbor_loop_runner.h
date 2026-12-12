@@ -817,6 +817,41 @@ struct nlr_spec_writeback_writes_only_own_particle<Spec, std::void_t<decltype(Sp
 template <typename Spec>
 constexpr bool nlr_spec_writeback_writes_only_own_particle_v = nlr_spec_writeback_writes_only_own_particle<Spec>::value;
 
+/* Optional Spec device-direct writeback hook for Mode A:
+ *
+ *   static bool device_writeback_enabled(const neighbor_loop_args& args, int num_active);
+ *   static void apply_active_writeback_device(const neighbor_loop_args& args,
+ *                                             const int *d_active_chunk,
+ *                                             int chunk_offset,
+ *                                             int chunk_count,
+ *                                             const AccumData *d_accums,
+ *                                             struct particle_data *P_canon,
+ *                                             struct gas_cell_data *CellP_canon);
+ *
+ * When a Spec supplies both hooks and device_writeback_enabled(args, N) returns
+ * true on a GPU backend, run_mode_a keeps d_accums in Device HBM (no host/pinned
+ * accum mirror and no D2H streaming), invokes apply_active_writeback_device() on
+ * each chunk with canonical P_canon/CellP_canon (never a read-only HBM mirror),
+ * and fences before d_accums is reused or freed. Requires
+ * writeback_writes_only_own_particle = true. */
+template <typename Spec, typename = void>
+struct nlr_spec_has_device_writeback : std::false_type {};
+template <typename Spec>
+struct nlr_spec_has_device_writeback<
+    Spec,
+    std::void_t<
+        decltype(Spec::device_writeback_enabled(
+            std::declval<const neighbor_loop_args&>(), 0)),
+        decltype(Spec::apply_active_writeback_device(
+            std::declval<const neighbor_loop_args&>(),
+            std::declval<const int *>(), 0, 0,
+            std::declval<const typename Spec::AccumData *>(),
+            std::declval<struct particle_data *>(),
+            std::declval<struct gas_cell_data *>()))>>
+    : std::true_type {};
+template <typename Spec>
+constexpr bool nlr_spec_has_device_writeback_v = nlr_spec_has_device_writeback<Spec>::value;
+
 /* RAII cleanup guard for the runner's DeviceContext. Construct one right
  * after Spec::populate_device_context returns; destruction at function exit
  * (any path) conditionally invokes Spec::cleanup_device_context if the Spec

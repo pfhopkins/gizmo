@@ -217,6 +217,35 @@ struct rt_ir_trad_gas_cache {
 };
 
 static KOKKOS_INLINE_FUNCTION
+void rt_ir_gas_cell_state_init_vals(double Zfac, double zmetals, double x_elec,
+                                    double Tgas_pred, double density_code, double k_mol_scale,
+                                    double x_H0, double x_Hp,
+                                    struct rt_ir_gas_cell_state *st)
+{
+    const double f_neutral_approx = DMAX(0., 1. - x_elec);
+    const double Tgas = 1. + Tgas_pred;
+    const double rho_cgs = density_code * All.cf_a3inv * UNIT_DENSITY_IN_CGS;
+    st->Zfac = Zfac;
+    st->zmetals = zmetals;
+    st->x_elec = x_elec;
+    st->f_neutral_approx = f_neutral_approx;
+    st->Tgas = Tgas;
+    st->sqrt_Tgas = sqrt(Tgas);
+    st->rho_cgs = rho_cgs;
+    st->k_electron_T_denom = 1. + 2.7e11 * rho_cgs / (Tgas * Tgas);
+    st->k_mol_scale = k_mol_scale;
+#ifdef COOLING
+    const double tgas_13k = Tgas * (1.0 / 1.3e4), tgas_13k2 = tgas_13k * tgas_13k;
+    st->x_Hminus = 4.e-10 * Tgas * x_elec * x_H0 / ((1. + x_Hp * 300. + x_elec * 1000. * tgas_13k2 / (1. + tgas_13k2) + 4.e-17) * (1. + Tgas * (1.0 / 3.e4)));
+    const double phi_hm = DMIN(Tgas * (1.0 / 5040.), 2.), sqrt_phi_hm = sqrt(phi_hm);
+    st->hminus_ff_poly = 0.6 - 2.5 * sqrt_phi_hm + 2.5 * phi_hm + 2.7 * phi_hm * sqrt_phi_hm;
+#else
+    (void)x_H0; (void)x_Hp;
+    st->hminus_prefac = 1.1e-25 * sqrt((zmetals + 1.e-5) * rho_cgs) * pow(Tgas, 7.7);
+#endif
+}
+
+static KOKKOS_INLINE_FUNCTION
 void rt_ir_gas_cell_state_init(int i, struct particle_data *pp, struct gas_cell_data *cell,
                                struct rt_ir_gas_cell_state *st)
 {
@@ -228,37 +257,22 @@ void rt_ir_gas_cell_state_init(int i, struct particle_data *pp, struct gas_cell_
 #if defined(COOLING) && !defined(CHIMES)
     x_elec = cell[i].Ne;
 #endif
-    const double f_neutral_approx = DMAX(0., 1. - x_elec);
-    const double Tgas = 1. + cell[i].gas_temperature_at_u(cell[i].InternalEnergyPred);
-    const double rho_cgs = cell[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_CGS;
-    st->Zfac = Zfac;
-    st->zmetals = zmetals;
-    st->x_elec = x_elec;
-    st->f_neutral_approx = f_neutral_approx;
-    st->Tgas = Tgas;
-    st->sqrt_Tgas = sqrt(Tgas);
-    st->rho_cgs = rho_cgs;
-    st->k_electron_T_denom = 1. + 2.7e11 * rho_cgs / (Tgas * Tgas);
+    const double Tgas_pred = cell[i].gas_temperature_at_u(cell[i].InternalEnergyPred);
     double k_mol_scale = 0.1;
 #if defined(COOL_MOLECFRAC_NONEQM)
     k_mol_scale = cell[i].MolecularMassFraction;
 #endif
-    st->k_mol_scale = k_mol_scale;
+    double x_H0 = 0.0, x_Hp = 0.0;
 #ifdef COOLING
 #ifdef RT_CHEM_PHOTOION
-    const double x_Hp = cell[i].HII, x_H0 = cell[i].HI;
+    x_Hp = cell[i].HII; x_H0 = cell[i].HI;
 #else
     double u_in = cell[i].InternalEnergy, rho_in = cell[i].Density * All.cf_a3inv, mu = 1, ne = 1, nHI = 0, nHII = 0;
     (void) ThermalProperties(u_in, rho_in, i, &mu, &ne, &nHI, &nHII, pp, cell);
-    const double x_Hp = nHII, x_H0 = nHI;
+    x_Hp = nHII; x_H0 = nHI;
 #endif
-    const double tgas_13k = Tgas * (1.0 / 1.3e4), tgas_13k2 = tgas_13k * tgas_13k;
-    st->x_Hminus = 4.e-10 * Tgas * x_elec * x_H0 / ((1. + x_Hp * 300. + x_elec * 1000. * tgas_13k2 / (1. + tgas_13k2) + 4.e-17) * (1. + Tgas * (1.0 / 3.e4)));
-    const double phi_hm = DMIN(Tgas * (1.0 / 5040.), 2.), sqrt_phi_hm = sqrt(phi_hm);
-    st->hminus_ff_poly = 0.6 - 2.5 * sqrt_phi_hm + 2.5 * phi_hm + 2.7 * phi_hm * sqrt_phi_hm;
-#else
-    st->hminus_prefac = 1.1e-25 * sqrt((zmetals + 1.e-5) * rho_cgs) * pow(Tgas, 7.7);
 #endif
+    rt_ir_gas_cell_state_init_vals(Zfac, zmetals, x_elec, Tgas_pred, cell[i].Density, k_mol_scale, x_H0, x_Hp, st);
 }
 
 static KOKKOS_INLINE_FUNCTION
@@ -964,6 +978,69 @@ double rt_kappa(int i, int k_freq, struct particle_data *pp, struct gas_cell_dat
     return 0;
 }
 
+/* Value-taking SSOT update of standard Rad_Kappa bands (photoion, X-ray, dust UV/opt/LW/PE,
+ * and optional precomputed IR band). Leaves any uncomputed frequency bins untouched. Shared
+ * by rt_update_kappas_for_cell() and device gradient-finalize kernels. */
+#if defined(RADTRANSFER) && !(defined(RT_OPACITY_FROM_EXPLICIT_GRAINS) || defined(GALSF_ISMDUSTCHEM_MODEL) || defined(NUCLEAR_NETWORK_NEUTRINOS) || defined(RT_FREEFREE) || defined(GALSF_FB_FIRE_RT_LONGRANGE))
+static KOKKOS_INLINE_FUNCTION
+void rt_update_kappas_vals_impl(int update_gas_and_ir_bands,
+                                double hi_val, double hei_val, double heii_val,
+                                double Zfac, double kappa_HHe, double fdust_vs_solar,
+                                double ir_kappa_val, MyFloat *rad_kappa)
+{
+    if(update_gas_and_ir_bands) {
+#ifdef RT_CHEM_PHOTOION
+        const double nH_over_Density = HYDROGEN_MASSFRAC / PROTONMASS_CGS * UNIT_MASS_IN_CGS;
+        const double hi_term = hi_val + MIN_REAL_NUMBER;
+#if defined(RT_CHEM_PHOTOION_HE) && defined(RT_PHOTOION_MULTIFREQUENCY)
+        const double hei_term = hei_val + MIN_REAL_NUMBER;
+        const double heii_term = heii_val + MIN_REAL_NUMBER;
+        rad_kappa[RT_FREQ_BIN_H0]  = nH_over_Density * (hi_term * All.rt_ion_sigma_HI[RT_FREQ_BIN_H0]  + hei_term * All.rt_ion_sigma_HeI[RT_FREQ_BIN_H0]  + heii_term * All.rt_ion_sigma_HeII[RT_FREQ_BIN_H0]);
+        rad_kappa[RT_FREQ_BIN_He0] = nH_over_Density * (hi_term * All.rt_ion_sigma_HI[RT_FREQ_BIN_He0] + hei_term * All.rt_ion_sigma_HeI[RT_FREQ_BIN_He0] + heii_term * All.rt_ion_sigma_HeII[RT_FREQ_BIN_He0]);
+        rad_kappa[RT_FREQ_BIN_He1] = nH_over_Density * (hi_term * All.rt_ion_sigma_HI[RT_FREQ_BIN_He1] + hei_term * All.rt_ion_sigma_HeI[RT_FREQ_BIN_He1] + heii_term * All.rt_ion_sigma_HeII[RT_FREQ_BIN_He1]);
+        rad_kappa[RT_FREQ_BIN_He2] = nH_over_Density * (hi_term * All.rt_ion_sigma_HI[RT_FREQ_BIN_He2] + hei_term * All.rt_ion_sigma_HeI[RT_FREQ_BIN_He2] + heii_term * All.rt_ion_sigma_HeII[RT_FREQ_BIN_He2]);
+#else
+        rad_kappa[RT_FREQ_BIN_H0]  = nH_over_Density * hi_term * All.rt_ion_sigma_HI[RT_FREQ_BIN_H0];
+#endif
+#endif
+    }
+#if defined(RT_HARD_XRAY) || defined(RT_SOFT_XRAY) || defined(RT_PHOTOELECTRIC) || defined(RT_NUV) || defined(RT_OPTICAL_NIR) || defined(RT_LYMAN_WERNER) || defined(RT_INFRARED)
+    const double fac = UNIT_SURFDEN_IN_CGS;
+    if(update_gas_and_ir_bands) {
+#ifdef RT_HARD_XRAY
+        rad_kappa[RT_FREQ_BIN_HARD_XRAY] = (0.53 + 0.27 * Zfac) * fac;
+#endif
+#ifdef RT_SOFT_XRAY
+        rad_kappa[RT_FREQ_BIN_SOFT_XRAY] = (127. + 50.0 * Zfac) * fac;
+#endif
+#ifdef RT_INFRARED
+        rad_kappa[RT_FREQ_BIN_INFRARED]  = ir_kappa_val;
+#endif
+    }
+#if defined(RT_PHOTOELECTRIC) || defined(RT_LYMAN_WERNER) || defined(RT_NUV) || defined(RT_OPTICAL_NIR)
+    {
+        const double z_dust = Zfac * fdust_vs_solar;
+#ifdef RT_PHOTOELECTRIC
+        rad_kappa[RT_FREQ_BIN_PHOTOELECTRIC] = DMAX(kappa_HHe, 720. * DMAX(1.e-4, z_dust)) * fac;
+#endif
+#ifdef RT_LYMAN_WERNER
+        rad_kappa[RT_FREQ_BIN_LYMAN_WERNER]  = DMAX(kappa_HHe, 900. * z_dust) * fac;
+#endif
+#ifdef RT_NUV
+        rad_kappa[RT_FREQ_BIN_NUV]           = DMAX(kappa_HHe, 480. * z_dust) * fac;
+#endif
+#ifdef RT_OPTICAL_NIR
+        rad_kappa[RT_FREQ_BIN_OPTICAL_NIR]   = DMAX(kappa_HHe, 180. * z_dust) * fac;
+#endif
+    }
+#else
+    (void)kappa_HHe; (void)fac; (void)Zfac; (void)fdust_vs_solar;
+#endif
+#endif
+    (void)hi_val; (void)hei_val; (void)heii_val; (void)Zfac; (void)kappa_HHe; (void)fdust_vs_solar; (void)ir_kappa_val; (void)rad_kappa;
+}
+#endif
+
 /* Update all Rad_Kappa[0..N_RT_FREQ_BINS-1] for gas cell i in a single pass.
  * Shares Zfac, kappa_HHe, and return_dust_to_metals_ratio_vs_solar() across all
  * dust bands (1 call instead of up to 7), and when update_gas_and_ir_bands == 0
@@ -980,25 +1057,16 @@ void rt_update_kappas_for_cell(int i, int update_gas_and_ir_bands, struct partic
         cell[i].Rad_Kappa[k_freq] = rt_kappa(i, k_freq, pp, cell);
     }
 #else
-    if(update_gas_and_ir_bands) {
+    double hi_val = 0.0, hei_val = 0.0, heii_val = 0.0;
 #ifdef RT_CHEM_PHOTOION
-        const double nH_over_Density = HYDROGEN_MASSFRAC / PROTONMASS_CGS * UNIT_MASS_IN_CGS;
-        const double hi_term = cell[i].HI + MIN_REAL_NUMBER;
+    hi_val = cell[i].HI;
 #if defined(RT_CHEM_PHOTOION_HE) && defined(RT_PHOTOION_MULTIFREQUENCY)
-        const double hei_term = cell[i].HeI + MIN_REAL_NUMBER;
-        const double heii_term = cell[i].HeII + MIN_REAL_NUMBER;
-        cell[i].Rad_Kappa[RT_FREQ_BIN_H0]  = nH_over_Density * (hi_term * All.rt_ion_sigma_HI[RT_FREQ_BIN_H0]  + hei_term * All.rt_ion_sigma_HeI[RT_FREQ_BIN_H0]  + heii_term * All.rt_ion_sigma_HeII[RT_FREQ_BIN_H0]);
-        cell[i].Rad_Kappa[RT_FREQ_BIN_He0] = nH_over_Density * (hi_term * All.rt_ion_sigma_HI[RT_FREQ_BIN_He0] + hei_term * All.rt_ion_sigma_HeI[RT_FREQ_BIN_He0] + heii_term * All.rt_ion_sigma_HeII[RT_FREQ_BIN_He0]);
-        cell[i].Rad_Kappa[RT_FREQ_BIN_He1] = nH_over_Density * (hi_term * All.rt_ion_sigma_HI[RT_FREQ_BIN_He1] + hei_term * All.rt_ion_sigma_HeI[RT_FREQ_BIN_He1] + heii_term * All.rt_ion_sigma_HeII[RT_FREQ_BIN_He1]);
-        cell[i].Rad_Kappa[RT_FREQ_BIN_He2] = nH_over_Density * (hi_term * All.rt_ion_sigma_HI[RT_FREQ_BIN_He2] + hei_term * All.rt_ion_sigma_HeI[RT_FREQ_BIN_He2] + heii_term * All.rt_ion_sigma_HeII[RT_FREQ_BIN_He2]);
-#else
-        cell[i].Rad_Kappa[RT_FREQ_BIN_H0]  = nH_over_Density * hi_term * All.rt_ion_sigma_HI[RT_FREQ_BIN_H0];
+    hei_val = cell[i].HeI;
+    heii_val = cell[i].HeII;
 #endif
 #endif
-    }
+    double Zfac = 1.0, kappa_HHe = 0.35, fdust_vs_solar = 1.0, ir_kappa_val = 0.0;
 #if defined(RT_HARD_XRAY) || defined(RT_SOFT_XRAY) || defined(RT_PHOTOELECTRIC) || defined(RT_NUV) || defined(RT_OPTICAL_NIR) || defined(RT_LYMAN_WERNER) || defined(RT_INFRARED)
-    const double fac = UNIT_SURFDEN_IN_CGS;
-    double Zfac = 1.0, kappa_HHe = 0.35;
     const int is_gas_cell = (i >= 0) && (pp[i].Type == 0);
     (void)is_gas_cell;
 #ifdef METALS
@@ -1007,37 +1075,18 @@ void rt_update_kappas_for_cell(int i, int update_gas_and_ir_bands, struct partic
 #if defined(COOLING) && !defined(CHIMES)
     if(is_gas_cell) {kappa_HHe = 0.02 + 0.35 * cell[i].Ne;}
 #endif
-    if(update_gas_and_ir_bands) {
-#ifdef RT_HARD_XRAY
-        cell[i].Rad_Kappa[RT_FREQ_BIN_HARD_XRAY] = (0.53 + 0.27 * Zfac) * fac;
-#endif
-#ifdef RT_SOFT_XRAY
-        cell[i].Rad_Kappa[RT_FREQ_BIN_SOFT_XRAY] = (127. + 50.0 * Zfac) * fac;
-#endif
 #ifdef RT_INFRARED
-        cell[i].Rad_Kappa[RT_FREQ_BIN_INFRARED] = rt_kappa(i, RT_FREQ_BIN_INFRARED, pp, cell);
-#endif
+    if(update_gas_and_ir_bands) {
+        ir_kappa_val = rt_kappa(i, RT_FREQ_BIN_INFRARED, pp, cell);
     }
+#endif
 #if defined(RT_PHOTOELECTRIC) || defined(RT_LYMAN_WERNER) || defined(RT_NUV) || defined(RT_OPTICAL_NIR)
-    {
-        const double z_dust = Zfac * return_dust_to_metals_ratio_vs_solar(i, 0, pp, cell);
-#ifdef RT_PHOTOELECTRIC
-        cell[i].Rad_Kappa[RT_FREQ_BIN_PHOTOELECTRIC] = DMAX(kappa_HHe, 720. * DMAX(1.e-4, z_dust)) * fac;
-#endif
-#ifdef RT_LYMAN_WERNER
-        cell[i].Rad_Kappa[RT_FREQ_BIN_LYMAN_WERNER] = DMAX(kappa_HHe, 900. * z_dust) * fac;
-#endif
-#ifdef RT_NUV
-        cell[i].Rad_Kappa[RT_FREQ_BIN_NUV] = DMAX(kappa_HHe, 480. * z_dust) * fac;
-#endif
-#ifdef RT_OPTICAL_NIR
-        cell[i].Rad_Kappa[RT_FREQ_BIN_OPTICAL_NIR] = DMAX(kappa_HHe, 180. * z_dust) * fac;
-#endif
-    }
-#else
-    (void)kappa_HHe; (void)fac; (void)Zfac;
+    fdust_vs_solar = return_dust_to_metals_ratio_vs_solar(i, 0, pp, cell);
 #endif
 #endif
+    rt_update_kappas_vals_impl(update_gas_and_ir_bands, hi_val, hei_val, heii_val,
+                               Zfac, kappa_HHe, fdust_vs_solar, ir_kappa_val,
+                               cell[i].Rad_Kappa);
 #if defined(RT_GENERIC_USER_FREQ)
     if(update_gas_and_ir_bands) {
         cell[i].Rad_Kappa[RT_FREQ_BIN_GENERIC_USER_FREQ] = rt_kappa(i, RT_FREQ_BIN_GENERIC_USER_FREQ, pp, cell);

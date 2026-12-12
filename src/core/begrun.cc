@@ -152,6 +152,7 @@ void begrun(void)
 #ifdef GR_TABULATED_COSMOLOGY
 #ifdef GR_TABULATED_COSMOLOGY_W
   fwa_init();
+  if(gizmo_poll_controlled_stop()) {return;}
 #endif
 #endif
 

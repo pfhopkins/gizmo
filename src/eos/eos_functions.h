@@ -1198,3 +1198,137 @@ void set_eos_pressure_impl(int i, struct particle_data *pp, struct gas_cell_data
 
     cell[i].Pressure = press;
 }
+
+/* ==========================================================================
+ * Pure value-taking conduction, viscosity, and turbulent-diffusion helpers
+ * (SSOT shared by host eos.cc wrappers and device gradient-finalize kernels).
+ * Declared `static KOKKOS_INLINE_FUNCTION` so eos.cc's non-inline pass does
+ * not emit duplicate external symbols across GPU TUs.
+ * ========================================================================== */
+static KOKKOS_INLINE_FUNCTION void compute_conduction_and_viscosity_coeffs_impl(
+    double density, double u_int, double ion_frac, double cs_eff, double cs_therm, double particle_size,
+    const Vec3<double>& vel_pred, const Vec3<double>& bfield_val,
+    const Vec3<MyDouble>& grad_u_val, const Mat3<MyDouble>& grad_v,
+    double *kappa_cond_out, double *eta_visc_out, double *zeta_visc_out)
+{
+#if defined(CONDUCTION) || defined(VISCOSITY)
+#if (defined(CONDUCTION_SPITZER) || defined(VISCOSITY_BRAGINSKII))
+    int k = 0;
+    double beta_i = 1.e20;
+    const double rho = density * All.cf_a3inv;
+    double vf_lim = cs_eff;
+#ifdef MAGNETIC
+    Vec3<double> bhat = bfield_val;
+    double bmag = 0.0, double_dot_dv = 0.0;
+    bmag = bhat.norm_sq();
+    if(bmag > 0) { bmag = sqrt(bmag); bhat /= bmag; }
+    beta_i = bmag * bmag * All.cf_a3inv / (All.cf_atime * rho * cs_therm * cs_therm);
+    vf_lim *= DMIN(1.e4, sqrt(1. + beta_i));
+#endif
+#endif
+
+#ifdef CONDUCTION
+    double kappa_c = All.ConductionCoeff;
+#ifdef CONDUCTION_SPITZER
+    kappa_c *= ion_frac * (u_int * u_int * sqrt(u_int));
+    double electron_free_path = All.ElectronFreePathFactor * u_int * u_int / rho;
+    double du_conduction = 0.0;
+#ifdef DOGRAD_INTERNAL_ENERGY
+    for(k = 0; k < 3; k++) { du_conduction += grad_u_val[k] * grad_u_val[k]; }
+#endif
+    double temp_scale_length = u_int / sqrt(du_conduction) * All.cf_atime;
+    kappa_c /= (1. + (4.2 + 1. / (3. * DMAX(beta_i, MIN_REAL_NUMBER))) * electron_free_path / temp_scale_length);
+#ifdef DIFFUSION_OPTIMIZERS
+    kappa_c = DMIN(kappa_c, 42.85 * rho * vf_lim * DMIN(20. * particle_size * All.cf_atime, temp_scale_length));
+#endif
+#endif
+    if(kappa_cond_out != NULL) { *kappa_cond_out = kappa_c; }
+#endif
+
+#ifdef VISCOSITY
+    double eta_v = All.ShearViscosityCoeff;
+    double zeta_v = All.BulkViscosityCoeff;
+#ifdef VISCOSITY_BRAGINSKII
+    eta_v *= ion_frac * (u_int * u_int * sqrt(u_int));
+    zeta_v = 0.0;
+    double ion_free_path = All.ElectronFreePathFactor * u_int * u_int / rho;
+    double dv_magnitude = 0.0, v_magnitude = 1.0e-33;
+    for(k = 0; k < 3; k++) {
+        for(int k1 = 0; k1 < 3; k1++) {
+            dv_magnitude += grad_v[k][k1] * grad_v[k][k1];
+#ifdef MAGNETIC
+            double_dot_dv += grad_v[k][k1] * bhat[k] * bhat[k1] * All.cf_a2inv;
+#endif
+        }
+        v_magnitude += vel_pred[k] * vel_pred[k];
+    }
+    double vel_scale_length = sqrt(v_magnitude / dv_magnitude) * All.cf_atime;
+    eta_v /= (1. + 4.2 * ion_free_path / vel_scale_length);
+#ifdef MAGNETIC
+    double P_effective_visc = eta_v * double_dot_dv;
+    double P_magnetic = 0.5 * (bmag * All.cf_a2inv) * (bmag * All.cf_a2inv);
+    if(P_effective_visc < -2. * P_magnetic) { eta_v = 2. * P_magnetic / fabs(double_dot_dv); }
+    if(P_effective_visc > P_magnetic)       { eta_v = P_magnetic / fabs(double_dot_dv); }
+#endif
+#ifdef DIFFUSION_OPTIMIZERS
+    double eta_sat = rho * vf_lim * ion_free_path / (1. + 4.2 * ion_free_path / vel_scale_length);
+    if(eta_sat <= 0) { eta_v = 0.0; }
+    if(eta_v > 0)    { eta_v = 1. / (1. / eta_v + 1. / eta_sat); }
+#endif
+#endif
+    if(eta_visc_out != NULL)  { *eta_visc_out  = eta_v; }
+    if(zeta_visc_out != NULL) { *zeta_visc_out = zeta_v; }
+#endif
+#endif
+    (void)density; (void)u_int; (void)ion_frac; (void)cs_eff; (void)cs_therm; (void)particle_size;
+    (void)vel_pred; (void)bfield_val; (void)grad_u_val; (void)grad_v;
+    (void)kappa_cond_out; (void)eta_visc_out; (void)zeta_visc_out;
+}
+
+#if defined(TURB_DIFFUSION) && !defined(TURB_DIFF_DYNAMIC)
+static KOKKOS_INLINE_FUNCTION void compute_turb_diff_coeffs_impl(
+    double density, double particle_size, const Vec3<double>& vel_pred, const Mat3<MyDouble>& grad_v,
+    double *td_diff_out, double *kappa_cond_inout, double *eta_visc_inout, double *zeta_visc_inout)
+{
+    double td_diff = 0.0;
+    const double h_turb = particle_size * All.cf_atime;
+    if(h_turb > 0) {
+        const double C_Smagorinsky_Lilly = 0.15;
+        double turb_prefactor = 0.25 * All.TurbDiffusion_Coefficient * C_Smagorinsky_Lilly * C_Smagorinsky_Lilly * sqrt(2.0);
+        turb_prefactor *= h_turb * h_turb;
+        double shear_factor = sqrt((1. / 2.) * ((grad_v[1][0] + grad_v[0][1]) * (grad_v[1][0] + grad_v[0][1]) +
+                                                (grad_v[2][0] + grad_v[0][2]) * (grad_v[2][0] + grad_v[0][2]) +
+                                                (grad_v[2][1] + grad_v[1][2]) * (grad_v[2][1] + grad_v[1][2])) +
+                                   (2. / 3.) * ((grad_v[0][0] * grad_v[0][0] +
+                                                 grad_v[1][1] * grad_v[1][1] +
+                                                 grad_v[2][2] * grad_v[2][2]) -
+                                                (grad_v[1][1] * grad_v[2][2] +
+                                                 grad_v[0][0] * grad_v[1][1] +
+                                                 grad_v[0][0] * grad_v[2][2])));
+        double shearfac_max = 0.5 * sqrt(vel_pred[0] * vel_pred[0] + vel_pred[1] * vel_pred[1] + vel_pred[2] * vel_pred[2]) / h_turb;
+        shear_factor = DMIN(shear_factor, shearfac_max * All.cf_atime) * All.cf_a2inv;
+        td_diff = turb_prefactor * shear_factor;
+    }
+    if(td_diff_out != NULL) { *td_diff_out = td_diff; }
+    const double td_diff_stored = (double)(MyFloat)td_diff;
+#ifdef TURB_DIFF_ENERGY
+    if(kappa_cond_inout != NULL) {
+#if !defined(CONDUCTION_SPITZER)
+        *kappa_cond_inout = 0.0;
+#endif
+        *kappa_cond_inout += All.ConductionCoeff * td_diff_stored * density * All.cf_a3inv;
+    }
+#endif
+#ifdef TURB_DIFF_VELOCITY
+    if(eta_visc_inout != NULL && zeta_visc_inout != NULL) {
+#if !defined(VISCOSITY_BRAGINSKII)
+        *eta_visc_inout = 0.0;
+        *zeta_visc_inout = 0.0;
+#endif
+        *eta_visc_inout  += All.ShearViscosityCoeff * td_diff_stored * density * All.cf_a3inv;
+        *zeta_visc_inout += All.BulkViscosityCoeff  * td_diff_stored * density * All.cf_a3inv;
+    }
+#endif
+    (void)density; (void)td_diff_stored; (void)kappa_cond_inout; (void)eta_visc_inout; (void)zeta_visc_inout;
+}
+#endif

@@ -924,6 +924,27 @@ static void pm_nonperiodic_pack_interleaved(fftw_real *dst_interleaved, int stri
   for(long f = 0; f < n; f++) {dst_interleaved[(size_t)f * (size_t)stride + (size_t)slot] = src[f];}
 }
 
+/*! Single-source-of-truth 4-point force stencil evaluator (preserves exact fftw_real difference before double scaling). */
+static inline fftw_real pm_nonperiodic_stencil_force4(fftw_real pm1, fftw_real pp1,
+                                                      fftw_real pm2, fftw_real pp2, double fac)
+{
+  return (fftw_real) (fac * ((4.0 / 3.0) * (pm1 - pp1) - (1.0 / 6.0) * (pm2 - pp2)));
+}
+
+/*! Single-source-of-truth 2nd-order diagonal tidal stencil evaluator (preserves exact fftw_real sum before double subtraction). */
+static inline fftw_real pm_nonperiodic_stencil_tidal_diag(fftw_real pm1, fftw_real pp1,
+                                                          fftw_real p0, double diag_prefac)
+{
+  return (fftw_real) (diag_prefac * (pm1 + pp1 - 2.0 * p0));
+}
+
+/*! Single-source-of-truth 2nd-order mixed tidal stencil evaluator (preserves exact left-to-right fftw_real sum/diff order). */
+static inline fftw_real pm_nonperiodic_stencil_tidal_offdiag(fftw_real pmm, fftw_real ppp,
+                                                             fftw_real pmp, fftw_real ppm, double offdiag_prefac)
+{
+  return (fftw_real) (offdiag_prefac * (pmm + ppp - pmp - ppm));
+}
+
 /*! 4-point finite-difference force stencil for dimension `dim` reading `pot_grid` into `out_grid`. */
 static void pm_nonperiodic_diff_force(int dim, const fftw_real *pot_grid, fftw_real *out_grid, double fac)
 {
@@ -947,8 +968,8 @@ static void pm_nonperiodic_diff_force(int dim, const fftw_real *pot_grid, fftw_r
             const size_t base_yll = (size_t) (GRID / 2) * (x + (y - 2) * nslab_x);
             const size_t base_yrr = (size_t) (GRID / 2) * (x + (y + 2) * nslab_x);
             for(long z = 2; z < GRID / 2 - 2; z++)
-              out_grid[base_y + z] = fac * ((4.0 / 3.0) * (pot_grid[base_yl + z] - pot_grid[base_yr + z]) -
-                                            (1.0 / 6.0) * (pot_grid[base_yll + z] - pot_grid[base_yrr + z]));
+              out_grid[base_y + z] = pm_nonperiodic_stencil_force4(pot_grid[base_yl + z], pot_grid[base_yr + z],
+                                                                   pot_grid[base_yll + z], pot_grid[base_yrr + z], fac);
           }
         else if(dim == 1)
           {
@@ -958,15 +979,15 @@ static void pm_nonperiodic_diff_force(int dim, const fftw_real *pot_grid, fftw_r
             const size_t base_yll = (size_t) GRID2 * ((size_t) GRID * x + (y - 2));
             const size_t base_yrr = (size_t) GRID2 * ((size_t) GRID * x + (y + 2));
             for(long z = 2; z < GRID / 2 - 2; z++)
-              out_grid[base_y + z] = fac * ((4.0 / 3.0) * (pot_grid[base_yl + z] - pot_grid[base_yr + z]) -
-                                            (1.0 / 6.0) * (pot_grid[base_yll + z] - pot_grid[base_yrr + z]));
+              out_grid[base_y + z] = pm_nonperiodic_stencil_force4(pot_grid[base_yl + z], pot_grid[base_yr + z],
+                                                                   pot_grid[base_yll + z], pot_grid[base_yrr + z], fac);
           }
         else
           {
             const size_t base_y = (size_t) GRID2 * ((size_t) GRID * x + y);
             for(long z = 2; z < GRID / 2 - 2; z++)
-              out_grid[base_y + z] = fac * ((4.0 / 3.0) * (pot_grid[base_y + z - 1] - pot_grid[base_y + z + 1]) -
-                                            (1.0 / 6.0) * (pot_grid[base_y + z - 2] - pot_grid[base_y + z + 2]));
+              out_grid[base_y + z] = pm_nonperiodic_stencil_force4(pot_grid[base_y + z - 1], pot_grid[base_y + z + 1],
+                                                                   pot_grid[base_y + z - 2], pot_grid[base_y + z + 2], fac);
           }
       }
 }
@@ -995,7 +1016,8 @@ static void pm_nonperiodic_diff_tidal(int dim, const fftw_real *pot_grid, fftw_r
             const size_t base_yl = (size_t) (GRID / 2) * (x + yl * nslab_x);
             const size_t base_yr = (size_t) (GRID / 2) * (x + yr * nslab_x);
             for(long z = 2; z < GRID / 2 - 2; z++)
-              out_grid[base_y + z] = diag_prefac * (pot_grid[base_yl + z] + pot_grid[base_yr + z] - 2.0 * pot_grid[base_y + z]);
+              out_grid[base_y + z] = pm_nonperiodic_stencil_tidal_diag(pot_grid[base_yl + z], pot_grid[base_yr + z],
+                                                                       pot_grid[base_y + z], diag_prefac);
           }
         else if(dim == 1)
           {
@@ -1003,11 +1025,12 @@ static void pm_nonperiodic_diff_tidal(int dim, const fftw_real *pot_grid, fftw_r
               {
                 const long zl = z - 1, zr = z + 1;
                 out_grid[(size_t) nslab_x * (y + z * (GRID / 2)) + x] =
-                  offdiag_prefac *
-                  (pot_grid[(size_t) nslab_x * (yl + zl * (GRID / 2)) + x] +
-                   pot_grid[(size_t) nslab_x * (yr + zr * (GRID / 2)) + x] -
-                   pot_grid[(size_t) nslab_x * (yl + zr * (GRID / 2)) + x] -
-                   pot_grid[(size_t) nslab_x * (yr + zl * (GRID / 2)) + x]);
+                  pm_nonperiodic_stencil_tidal_offdiag(
+                    pot_grid[(size_t) nslab_x * (yl + zl * (GRID / 2)) + x],
+                    pot_grid[(size_t) nslab_x * (yr + zr * (GRID / 2)) + x],
+                    pot_grid[(size_t) nslab_x * (yl + zr * (GRID / 2)) + x],
+                    pot_grid[(size_t) nslab_x * (yr + zl * (GRID / 2)) + x],
+                    offdiag_prefac);
               }
           }
         else if(dim == 2)
@@ -1019,9 +1042,9 @@ static void pm_nonperiodic_diff_tidal(int dim, const fftw_real *pot_grid, fftw_r
               {
                 const long zl = z - 1, zr = z + 1;
                 out_grid[base_y + z] =
-                  offdiag_prefac *
-                  (pot_grid[base_yl + zl] + pot_grid[base_yr + zr] -
-                   pot_grid[base_yl + zr] - pot_grid[base_yr + zl]);
+                  pm_nonperiodic_stencil_tidal_offdiag(pot_grid[base_yl + zl], pot_grid[base_yr + zr],
+                                                       pot_grid[base_yl + zr], pot_grid[base_yr + zl],
+                                                       offdiag_prefac);
               }
           }
         else if(dim == 3)
@@ -1030,7 +1053,8 @@ static void pm_nonperiodic_diff_tidal(int dim, const fftw_real *pot_grid, fftw_r
             const size_t base_yl = (size_t) GRID2 * ((size_t) GRID * x + yl);
             const size_t base_yr = (size_t) GRID2 * ((size_t) GRID * x + yr);
             for(long z = 2; z < GRID / 2 - 2; z++)
-              out_grid[base_y + z] = diag_prefac * (pot_grid[base_yl + z] + pot_grid[base_yr + z] - 2.0 * pot_grid[base_y + z]);
+              out_grid[base_y + z] = pm_nonperiodic_stencil_tidal_diag(pot_grid[base_yl + z], pot_grid[base_yr + z],
+                                                                       pot_grid[base_y + z], diag_prefac);
           }
         else if(dim == 4)
           {
@@ -1041,20 +1065,404 @@ static void pm_nonperiodic_diff_tidal(int dim, const fftw_real *pot_grid, fftw_r
               {
                 const long zl = z - 1, zr = z + 1;
                 out_grid[base_y + z] =
-                  offdiag_prefac *
-                  (pot_grid[base_yl + zl] + pot_grid[base_yr + zr] -
-                   pot_grid[base_yl + zr] - pot_grid[base_yr + zl]);
+                  pm_nonperiodic_stencil_tidal_offdiag(pot_grid[base_yl + zl], pot_grid[base_yr + zr],
+                                                       pot_grid[base_yl + zr], pot_grid[base_yr + zl],
+                                                       offdiag_prefac);
               }
           }
         else if(dim == 5)
           {
             const size_t base_y = (size_t) GRID2 * ((size_t) GRID * x + y);
             for(long z = 2; z < GRID / 2 - 2; z++)
-              out_grid[base_y + z] = diag_prefac * (pot_grid[base_y + z - 1] + pot_grid[base_y + z + 1] - 2.0 * pot_grid[base_y + z]);
+              out_grid[base_y + z] = pm_nonperiodic_stencil_tidal_diag(pot_grid[base_y + z - 1], pot_grid[base_y + z + 1],
+                                                                       pot_grid[base_y + z], diag_prefac);
           }
       }
 }
 #endif
+
+/*! Shared +/-2-slab x-halo eligibility helper (single source of truth for both senders and receivers).
+ *  Every finite-difference stencil reads/writes [2, GRID/2 - 2)^3, so only ranks owning slabs below GRID/2
+ *  need halo slabs in [0, GRID/2) for offsets {-2, -1, +nslab_x, +nslab_x+1} (slots 0..3). */
+static inline int pm_nonperiodic_task_wants_halo_slab(int t, int slot, int *glob_slab_out)
+{
+  if(t < 0 || t >= NTask || slabs_per_task[t] <= 0 || first_slab_of_task[t] >= GRID / 2) {return 0;}
+  int gs = -1;
+  if(slot == 0)      {gs = (int) first_slab_of_task[t] - 2;}
+  else if(slot == 1) {gs = (int) first_slab_of_task[t] - 1;}
+  else if(slot == 2) {gs = (int) (first_slab_of_task[t] + slabs_per_task[t]);}
+  else if(slot == 3) {gs = (int) (first_slab_of_task[t] + slabs_per_task[t] + 1);}
+  if(gs < 0 || gs >= GRID / 2) {return 0;}
+  if(glob_slab_out) {*glob_slab_out = gs;}
+  return 1;
+}
+
+enum PmNonperiodicEvalMode {
+  PM_NP_EVAL_FORCE3 = 0,
+  PM_NP_EVAL_TIDAL6 = 1,
+  PM_NP_EVAL_FUSED9 = 2
+};
+
+/*! Evaluate 3 force, 6 tidal, or all 9 fused derivative components at one interior point
+ *  (gx = slabstart_x + lx, y, z) in [2, GRID/2 - 2)^3 directly from untransposed `pot_grid` + 4 x-halo slabs,
+ *  preserving exact legacy finite-difference operand order (bit-for-bit identical to transposed passes). */
+static inline void pm_nonperiodic_eval_point_multi(enum PmNonperiodicEvalMode mode,
+                                                   const fftw_real *pot_grid,
+                                                   const fftw_real *const halo[4],
+                                                   long lx, long y, long z,
+                                                   double fac, double diag_prefac, double offdiag_prefac,
+                                                   fftw_real *out)
+{
+  const size_t half = (size_t) (GRID / 2);
+  /* Return fftw_real (matching pot_grid[] element type) so initial sums/differences execute in
+   * fftw_real before promotion to double prefactors, matching pm_nonperiodic_diff_{force,tidal} bit-for-bit. */
+  auto pot = [&](int dx, long yy, long zz) -> fftw_real {
+    const long lxn = lx + dx;
+    if(lxn >= 0 && lxn < (long) nslab_x)
+      {
+        return pot_grid[(size_t) GRID2 * ((size_t) GRID * (size_t) lxn + (size_t) yy) + (size_t) zz];
+      }
+    const int hslot = (lxn == -2) ? 0 : (lxn == -1) ? 1 : (lxn == (long) nslab_x) ? 2 : 3;
+    return halo[hslot][(size_t) yy * half + (size_t) zz];
+  };
+
+  int off = 0;
+  if(mode == PM_NP_EVAL_FORCE3 || mode == PM_NP_EVAL_FUSED9)
+    {
+      out[0] = pm_nonperiodic_stencil_force4(pot(-1, y, z), pot(1, y, z), pot(-2, y, z), pot(2, y, z), fac);
+      out[1] = pm_nonperiodic_stencil_force4(pot(0, y - 1, z), pot(0, y + 1, z), pot(0, y - 2, z), pot(0, y + 2, z), fac);
+      out[2] = pm_nonperiodic_stencil_force4(pot(0, y, z - 1), pot(0, y, z + 1), pot(0, y, z - 2), pot(0, y, z + 2), fac);
+      off = 3;
+    }
+  if(mode == PM_NP_EVAL_TIDAL6 || mode == PM_NP_EVAL_FUSED9)
+    {
+      const fftw_real p0 = pot(0, y, z);
+      out[off + 0] = pm_nonperiodic_stencil_tidal_diag(pot(-1, y, z), pot(1, y, z), p0, diag_prefac);
+      /* Matches pm_nonperiodic_diff_tidal(1) in Az layout (y_Az = orig_y, z_Az = orig_x). */
+      out[off + 1] = pm_nonperiodic_stencil_tidal_offdiag(pot(-1, y - 1, z), pot(1, y + 1, z),
+                                                          pot(1, y - 1, z), pot(-1, y + 1, z), offdiag_prefac);
+      /* Matches pm_nonperiodic_diff_tidal(2) in A layout (y_A = orig_x, z_A = orig_z). */
+      out[off + 2] = pm_nonperiodic_stencil_tidal_offdiag(pot(-1, y, z - 1), pot(1, y, z + 1),
+                                                          pot(-1, y, z + 1), pot(1, y, z - 1), offdiag_prefac);
+      out[off + 3] = pm_nonperiodic_stencil_tidal_diag(pot(0, y - 1, z), pot(0, y + 1, z), p0, diag_prefac);
+      out[off + 4] = pm_nonperiodic_stencil_tidal_offdiag(pot(0, y - 1, z - 1), pot(0, y + 1, z + 1),
+                                                          pot(0, y - 1, z + 1), pot(0, y + 1, z - 1), offdiag_prefac);
+      out[off + 5] = pm_nonperiodic_stencil_tidal_diag(pot(0, y, z - 1), pot(0, y, z + 1), p0, diag_prefac);
+    }
+}
+
+static constexpr size_t PM_NONPERIODIC_BATCHED_CAP_BYTES = 256ULL * 1024ULL * 1024ULL;
+
+/*! Collective +/-2-slab x-halo exchange + single-pass sparse stencil evaluation + single batched
+ *  multi-component P2P gather directly into `*recv_multi_out` (caller frees with `free()`).
+ *  Leaves `pot_grid` (`rhogrid`) completely unmodified (eliminating all 3D transposes and grid copies).
+ *  Returns 1 on collective success (all ranks), 0 on collective fallback to legacy transpose+gather. */
+static int pm_nonperiodic_halo_eval_and_gather(enum PmNonperiodicEvalMode mode,
+                                               const fftw_real *pot_grid,
+                                               double fac, double diag_prefac, double offdiag_prefac,
+                                               long num_field_points,
+                                               const struct pm_nonperiodic_p2p_plan *pl,
+                                               const large_array_offset *localfield_globalindex,
+                                               const int *localfield_count,
+                                               const int *localfield_offset,
+                                               const int *localfield_recv,
+                                               fftw_real **recv_multi_out)
+{
+  *recv_multi_out = NULL;
+  const int stride = (mode == PM_NP_EVAL_FUSED9) ? 9 : ((mode == PM_NP_EVAL_TIDAL6) ? 6 : 3);
+  const size_t elem_bytes = (size_t) stride * sizeof(fftw_real);
+
+  /* Single-rank fast path: zero MPI halo exchange or Alltoallv needed. */
+  if(NTask == 1)
+    {
+      if(num_field_points < 0) {return 0;}
+      const size_t recv_bytes = (size_t) num_field_points * elem_bytes;
+      if(recv_bytes > PM_NONPERIODIC_BATCHED_CAP_BYTES) {return 0;}
+      int out_of_stencil = 0;
+      const int chk_thr = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) num_field_points);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(|: out_of_stencil) if(chk_thr)
+#endif
+      for(long k = 0; k < num_field_points; k++)
+        {
+          const large_array_offset off = localfield_globalindex[k];
+          const long z = (long) (off % (large_array_offset) GRID2);
+          const large_array_offset tmp = off / (large_array_offset) GRID2;
+          const long y = (long) (tmp % (large_array_offset) GRID);
+          const long x = (long) (tmp / (large_array_offset) GRID);
+          if(x < 2 || x >= GRID / 2 - 2 || y < 2 || y >= GRID / 2 - 2 || z < 2 || z >= GRID / 2 - 2)
+            {out_of_stencil = 1;}
+        }
+      if(out_of_stencil) {return 0;}
+      fftw_real *recv_multi = NULL;
+      if(num_field_points > 0)
+        {
+          recv_multi = (fftw_real *) malloc(recv_bytes);
+          if(!recv_multi) {return 0;}
+          const fftw_real *null_halo[4] = {NULL, NULL, NULL, NULL};
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(chk_thr)
+#endif
+          for(long k = 0; k < num_field_points; k++)
+            {
+              const large_array_offset off = localfield_globalindex[k];
+              const long z = (long) (off % (large_array_offset) GRID2);
+              const large_array_offset tmp = off / (large_array_offset) GRID2;
+              const long y = (long) (tmp % (large_array_offset) GRID);
+              const long x = (long) (tmp / (large_array_offset) GRID);
+              pm_nonperiodic_eval_point_multi(mode, pot_grid, null_halo, x, y, z,
+                                              fac, diag_prefac, offdiag_prefac,
+                                              recv_multi + (size_t) k * (size_t) stride);
+            }
+        }
+      *recv_multi_out = recv_multi;
+      return 1;
+    }
+
+  const size_t half = (size_t) (GRID / 2);
+  const uint64_t half_slab_elems_u64 = (uint64_t) half * (uint64_t) half;
+  const uint64_t half_slab_bytes_u64 = half_slab_elems_u64 * (uint64_t) sizeof(fftw_real);
+
+  int ok = (pl && pl->active && num_field_points >= 0 && num_field_points <= INT_MAX
+            && half_slab_bytes_u64 > 0ULL && half_slab_bytes_u64 <= (uint64_t) INT_MAX) ? 1 : 0;
+
+  /* Verify every requested cell lies strictly inside the [2, GRID/2 - 2)^3 stencil domain so
+   * outputs are bit-for-bit identical to the legacy transpose+stencil path (no stale-cell divergence). */
+  if(ok && pl->total_recv > 0)
+    {
+      int out_of_stencil = 0;
+      const int chk_thr = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) pl->total_recv);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(|: out_of_stencil) if(chk_thr)
+#endif
+      for(int k = 0; k < pl->total_recv; k++)
+        {
+          const large_array_offset off = pl->import_slab_off[k];
+          const long z = (long) (off % (large_array_offset) GRID2);
+          const large_array_offset tmp = off / (large_array_offset) GRID2;
+          const long y = (long) (tmp % (large_array_offset) GRID);
+          const long lx = (long) (tmp / (large_array_offset) GRID);
+          const long gx = (long) slabstart_x + lx;
+          if(lx < 0 || lx >= (long) nslab_x || gx < 2 || gx >= GRID / 2 - 2
+             || y < 2 || y >= GRID / 2 - 2 || z < 2 || z >= GRID / 2 - 2)
+            {out_of_stencil = 1;}
+        }
+      if(out_of_stencil) {ok = 0;}
+    }
+
+  /* Count exact halo recvs and unique owned half-slabs needed by peer tasks using the shared eligibility helper. */
+  int n_recv_slots = 0;
+  int recv_slot_owner[4] = {-1, -1, -1, -1};
+  int n_send_msgs = 0;
+  std::vector<int> owned_slab_slot;
+  int n_owned_packed = 0;
+  const int own_hi = ((int) (slabstart_x + nslab_x) < GRID / 2) ? (int) (slabstart_x + nslab_x) : (GRID / 2);
+  const int own_cnt = (nslab_x > 0 && slabstart_x < GRID / 2) ? (own_hi - (int) slabstart_x) : 0;
+
+  if(ok)
+    {
+      for(int slot = 0; slot < 4; slot++)
+        {
+          int gs = -1;
+          if(pm_nonperiodic_task_wants_halo_slab(ThisTask, slot, &gs))
+            {
+              const int owner = slab_to_task[gs];
+              if(owner < 0 || owner >= NTask || owner == ThisTask) {ok = 0; break;}
+              recv_slot_owner[slot] = owner;
+              n_recv_slots++;
+            }
+        }
+    }
+  if(ok && own_cnt > 0)
+    {
+      try
+        {
+          owned_slab_slot.assign((size_t) own_cnt, -1);
+          for(int t = 0; t < NTask; t++)
+            {
+              if(t == ThisTask) {continue;}
+              for(int slot = 0; slot < 4; slot++)
+                {
+                  int gs = -1;
+                  if(pm_nonperiodic_task_wants_halo_slab(t, slot, &gs) && gs >= slabstart_x && gs < own_hi)
+                    {
+                      const int lx = gs - (int) slabstart_x;
+                      if(owned_slab_slot[(size_t) lx] < 0) {owned_slab_slot[(size_t) lx] = n_owned_packed++;}
+                      n_send_msgs++;
+                    }
+                }
+            }
+        }
+      catch(const std::bad_alloc &) {ok = 0;}
+    }
+
+  /* Size batched Alltoallv requests for stride * sizeof(fftw_real) and check total byte budget before collective admit. */
+  uint64_t need_reqs = 0;
+  if(ok)
+    {
+      need_reqs = gizmo_mpi_alltoallv_p2p_req_count(localfield_recv, localfield_count, elem_bytes, MPI_COMM_WORLD);
+      if(need_reqs == UINT64_MAX || need_reqs > (uint64_t) INT_MAX) {ok = 0;}
+    }
+
+  const uint64_t halo_bytes = ((uint64_t) n_recv_slots + (uint64_t) n_owned_packed) * half_slab_bytes_u64;
+  const uint64_t send_bytes = (ok && pl->total_recv > 0) ? ((uint64_t) pl->total_recv * (uint64_t) elem_bytes) : 0ULL;
+  const uint64_t recv_bytes = (ok && num_field_points > 0) ? ((uint64_t) num_field_points * (uint64_t) elem_bytes) : 0ULL;
+  if(ok)
+    {
+      if(halo_bytes > PM_NONPERIODIC_BATCHED_CAP_BYTES
+         || send_bytes > PM_NONPERIODIC_BATCHED_CAP_BYTES - halo_bytes
+         || recv_bytes > PM_NONPERIODIC_BATCHED_CAP_BYTES - halo_bytes - send_bytes)
+        {ok = 0;}
+    }
+
+  fftw_real *halo_recv_buf = NULL;
+  fftw_real *halo_send_buf = NULL;
+  fftw_real *send_multi = NULL;
+  fftw_real *recv_multi = NULL;
+  MPI_Request *halo_reqs = NULL;
+  MPI_Request *extra_reqs = NULL;
+  size_t extra_reqs_cap = 0;
+
+  if(ok)
+    {
+      const size_t total_halo_reqs = (size_t) n_recv_slots + (size_t) n_send_msgs;
+      if(n_recv_slots > 0)
+        {
+          halo_recv_buf = (fftw_real *) malloc((size_t) n_recv_slots * (size_t) half_slab_bytes_u64);
+          if(!halo_recv_buf) {ok = 0;}
+        }
+      if(ok && n_owned_packed > 0)
+        {
+          halo_send_buf = (fftw_real *) malloc((size_t) n_owned_packed * (size_t) half_slab_bytes_u64);
+          if(!halo_send_buf) {ok = 0;}
+        }
+      if(ok && total_halo_reqs > 0)
+        {
+          halo_reqs = (MPI_Request *) malloc(total_halo_reqs * sizeof(MPI_Request));
+          if(!halo_reqs) {ok = 0;}
+        }
+      if(ok && send_bytes > 0)
+        {
+          send_multi = (fftw_real *) malloc((size_t) send_bytes);
+          if(!send_multi) {ok = 0;}
+        }
+      if(ok && recv_bytes > 0)
+        {
+          recv_multi = (fftw_real *) malloc((size_t) recv_bytes);
+          if(!recv_multi) {ok = 0;}
+        }
+      if(ok && need_reqs > 2048ULL && need_reqs > pl->reqs_cap)
+        {
+          extra_reqs = (MPI_Request *) malloc((size_t) need_reqs * sizeof(MPI_Request));
+          if(!extra_reqs) {ok = 0;}
+          else {extra_reqs_cap = (size_t) need_reqs;}
+        }
+    }
+
+  int all_ok = 0;
+  MPI_Allreduce(&ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  if(!all_ok)
+    {
+      free(extra_reqs);
+      free(recv_multi);
+      free(send_multi);
+      free(halo_reqs);
+      free(halo_send_buf);
+      free(halo_recv_buf);
+      return 0;
+    }
+
+  /* Pack each unique owned half-slab requested by any peer once into contiguous (GRID/2)x(GRID/2) storage. */
+  const size_t half_slab_elems = (size_t) half_slab_elems_u64;
+  const int half_slab_bytes_int = (int) half_slab_bytes_u64;
+  if(n_owned_packed > 0)
+    {
+      const int pack_thr = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) n_owned_packed * (long long) half_slab_elems);
+      for(int lx = 0; lx < own_cnt; lx++)
+        {
+          const int pslot = owned_slab_slot[(size_t) lx];
+          if(pslot < 0) {continue;}
+          fftw_real *dst = halo_send_buf + (size_t) pslot * half_slab_elems;
+          const fftw_real *src_slab = pot_grid + (size_t) lx * (size_t) GRID * (size_t) GRID2;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(pack_thr)
+#endif
+          for(size_t y = 0; y < half; y++)
+            {
+              memcpy(dst + y * half, src_slab + y * (size_t) GRID2, half * sizeof(fftw_real));
+            }
+        }
+    }
+
+  /* Post non-blocking halo recvs and sends, then wait once. */
+  const fftw_real *halo_ptr[4] = {NULL, NULL, NULL, NULL};
+  int nreq = 0;
+  int ridx = 0;
+  for(int slot = 0; slot < 4; slot++)
+    {
+      if(recv_slot_owner[slot] >= 0)
+        {
+          fftw_real *rbuf = halo_recv_buf + (size_t) (ridx++) * half_slab_elems;
+          halo_ptr[slot] = rbuf;
+          MPI_Irecv(rbuf, half_slab_bytes_int, MPI_BYTE, recv_slot_owner[slot],
+                    TAG_NONPERIOD_HALO_BASE + slot, MPI_COMM_WORLD, &halo_reqs[nreq++]);
+        }
+    }
+  if(n_send_msgs > 0)
+    {
+      for(int t = 0; t < NTask; t++)
+        {
+          if(t == ThisTask) {continue;}
+          for(int slot = 0; slot < 4; slot++)
+            {
+              int gs = -1;
+              if(pm_nonperiodic_task_wants_halo_slab(t, slot, &gs) && gs >= slabstart_x && gs < own_hi)
+                {
+                  const int pslot = owned_slab_slot[(size_t) (gs - (int) slabstart_x)];
+                  const fftw_real *sbuf = halo_send_buf + (size_t) pslot * half_slab_elems;
+                  MPI_Isend((void *) sbuf, half_slab_bytes_int, MPI_BYTE, t,
+                            TAG_NONPERIOD_HALO_BASE + slot, MPI_COMM_WORLD, &halo_reqs[nreq++]);
+                }
+            }
+        }
+    }
+  if(nreq > 0) {MPI_Waitall(nreq, halo_reqs, MPI_STATUSES_IGNORE);}
+  free(halo_reqs);
+  free(halo_send_buf);
+
+  /* Single-pass OpenMP sparse stencil evaluation directly into send_multi. */
+  if(pl->total_recv > 0)
+    {
+      const int eval_thr = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) pl->total_recv * (long long) stride);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(eval_thr)
+#endif
+      for(int k = 0; k < pl->total_recv; k++)
+        {
+          const large_array_offset off = pl->import_slab_off[k];
+          const long z = (long) (off % (large_array_offset) GRID2);
+          const large_array_offset tmp = off / (large_array_offset) GRID2;
+          const long y = (long) (tmp % (large_array_offset) GRID);
+          const long lx = (long) (tmp / (large_array_offset) GRID);
+          pm_nonperiodic_eval_point_multi(mode, pot_grid, halo_ptr, lx, y, z,
+                                          fac, diag_prefac, offdiag_prefac,
+                                          send_multi + (size_t) k * (size_t) stride);
+        }
+    }
+  free(halo_recv_buf);
+
+  /* Single batched stride-component P2P Alltoallv gather directly into recv_multi. */
+  MPI_Request *use_reqs = extra_reqs ? extra_reqs : pl->reqs;
+  const size_t use_reqs_cap = extra_reqs ? extra_reqs_cap : pl->reqs_cap;
+  gizmo_mpi_alltoallv_p2p_with_reqs(send_multi, localfield_recv, pl->recv_displs,
+                                    recv_multi, localfield_count, localfield_offset,
+                                    elem_bytes, MPI_COMM_WORLD, use_reqs, use_reqs_cap);
+
+  free(extra_reqs);
+  free(send_multi);
+  *recv_multi_out = recv_multi;
+  return 1;
+}
 
 /*! CIC mass assignment of particles in `part[0..num_on_grid)` (8 consecutive entries per particle;
  *  `mysort_pmnonperiodic` sorts `part_sortindex`, leaving `part[]` in particle order). */
@@ -1184,58 +1592,67 @@ static void pm_nonperiodic_eval_tidal_diff_from_potential(int grnr, int phase, d
   const double diag_prefac = -2.0 * grid_inv_size * fac;
   const double offdiag_prefac = -0.5 * fac * grid_inv_size;
 
-  fftw_real *fused_tid = pm_nonperiodic_alloc_fused_readout(num_field_points, 6);
+  fftw_real *fused_tid = NULL;
+  const int halo_tid_ok = pm_nonperiodic_halo_eval_and_gather(
+      PM_NP_EVAL_TIDAL6, rhogrid, fac, diag_prefac, offdiag_prefac,
+      num_field_points, p2p_plan, localfield_globalindex,
+      localfield_count, localfield_offset, localfield_recv, &fused_tid);
 
-  for(int di = 0; di < 6; di++)
+  if(!halo_tid_ok)
     {
-      const int dim = dim_order[di];
-      if(dim == 2)
-        pm_nonperiodic_transposeA(rhogrid, tidal_workspace);
-      if(dim == 1)
+      fused_tid = pm_nonperiodic_alloc_fused_readout(num_field_points, 6);
+
+      for(int di = 0; di < 6; di++)
         {
-          pm_nonperiodic_transposeB(rhogrid, tidal_workspace);
-          pm_nonperiodic_transposeAz(rhogrid, tidal_workspace);
-        }
+          const int dim = dim_order[di];
+          if(dim == 2)
+            pm_nonperiodic_transposeA(rhogrid, tidal_workspace);
+          if(dim == 1)
+            {
+              pm_nonperiodic_transposeB(rhogrid, tidal_workspace);
+              pm_nonperiodic_transposeAz(rhogrid, tidal_workspace);
+            }
 
-      pm_nonperiodic_diff_tidal(dim, rhogrid, forcegrid, diag_prefac, offdiag_prefac);
+          pm_nonperiodic_diff_tidal(dim, rhogrid, forcegrid, diag_prefac, offdiag_prefac);
 
-      if((dim == 0) || (dim == 2))
-        pm_nonperiodic_transposeB(forcegrid, tidal_workspace);
-      if(dim == 1)
-        pm_nonperiodic_transposeBz(forcegrid, tidal_workspace);
+          if((dim == 0) || (dim == 2))
+            pm_nonperiodic_transposeB(forcegrid, tidal_workspace);
+          if(dim == 1)
+            pm_nonperiodic_transposeBz(forcegrid, tidal_workspace);
 
-      pm_nonperiodic_gather_field(p2p_plan, forcegrid, localfield_data,
-                                  localfield_globalindex, localfield_count, localfield_offset, localfield_recv);
+          pm_nonperiodic_gather_field(p2p_plan, forcegrid, localfield_data,
+                                      localfield_globalindex, localfield_count, localfield_offset, localfield_recv);
 
-      if(fused_tid)
-        {
-          pm_nonperiodic_pack_interleaved(fused_tid, 6, dim, localfield_data, num_field_points);
-        }
-      else
-        {
+          if(fused_tid)
+            {
+              pm_nonperiodic_pack_interleaved(fused_tid, 6, dim, localfield_data, num_field_points);
+            }
+          else
+            {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(readout_threaded)
 #endif
-          for(long p = 0; p < npart_grid; p++)
-            {
-              const long k = 8 * p;
-              const int i = (part[k].partindex >> 3);
+              for(long p = 0; p < npart_grid; p++)
+                {
+                  const long k = 8 * p;
+                  const int i = (part[k].partindex >> 3);
 #ifdef DM_SCALARFIELD_SCREENING
-              if(phase == 1 && P[i].Type == 0) {continue;}
+                  if(phase == 1 && P[i].Type == 0) {continue;}
 #endif
 #ifdef PM_PLACEHIGHRESREGION
-              if(grnr == 1 && !pmforce_is_particle_high_res(P[i].Type, P[i].Pos)) {continue;}
+                  if(grnr == 1 && !pmforce_is_particle_high_res(P[i].Type, P[i].Pos)) {continue;}
 #endif
-              const double acc_dim = pm_nonperiodic_cic_readout_entry(k, i, grnr, to_slab_fac, localfield_data);
-              switch(dim)
-                {
-                case 0: P[i].tidal_tensorpsPM[0][0] += acc_dim; break;
-                case 1: P[i].tidal_tensorpsPM[0][1] += acc_dim; break;
-                case 2: P[i].tidal_tensorpsPM[0][2] += acc_dim; break;
-                case 3: P[i].tidal_tensorpsPM[1][1] += acc_dim; break;
-                case 4: P[i].tidal_tensorpsPM[1][2] += acc_dim; break;
-                case 5: P[i].tidal_tensorpsPM[2][2] += acc_dim; break;
-                default: break;
+                  const double acc_dim = pm_nonperiodic_cic_readout_entry(k, i, grnr, to_slab_fac, localfield_data);
+                  switch(dim)
+                    {
+                    case 0: P[i].tidal_tensorpsPM[0][0] += acc_dim; break;
+                    case 1: P[i].tidal_tensorpsPM[0][1] += acc_dim; break;
+                    case 2: P[i].tidal_tensorpsPM[0][2] += acc_dim; break;
+                    case 3: P[i].tidal_tensorpsPM[1][1] += acc_dim; break;
+                    case 4: P[i].tidal_tensorpsPM[1][2] += acc_dim; break;
+                    case 5: P[i].tidal_tensorpsPM[2][2] += acc_dim; break;
+                    default: break;
+                    }
                 }
             }
         }
@@ -2081,91 +2498,100 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
 	    const double diag_prefac = -2.0 * grid_inv_size * fac;
 	    const double offdiag_prefac = -0.5 * fac * grid_inv_size;
 
-	    fftw_real *fused9 = pm_nonperiodic_alloc_fused_readout(num_field_points, 9);
+	    fftw_real *fused9 = NULL;
+	    const int halo_batched_ok = pm_nonperiodic_halo_eval_and_gather(
+	        PM_NP_EVAL_FUSED9, rhogrid, fac, diag_prefac, offdiag_prefac,
+	        num_field_points, &p2p_plan, localfield_globalindex,
+	        localfield_count, localfield_offset, localfield_recv, &fused9);
 
-	    auto store_or_readout = [&](int slot, int is_tidal, int comp) {
-	      if(fused9)
-	        {
-	          pm_nonperiodic_pack_interleaved(fused9, 9, slot, localfield_data, num_field_points);
-	          return;
-	        }
+	    if(!halo_batched_ok)
+	      {
+	        fused9 = pm_nonperiodic_alloc_fused_readout(num_field_points, 9);
+
+	        auto store_or_readout = [&](int slot, int is_tidal, int comp) {
+	          if(fused9)
+	            {
+	              pm_nonperiodic_pack_interleaved(fused9, 9, slot, localfield_data, num_field_points);
+	              return;
+	            }
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(readout_threaded)
 #endif
-	      for(long p = 0; p < npart_grid; p++)
-	        {
-	          const long k = 8 * p;
-	          const int pid = (part[k].partindex >> 3);
-#ifdef PM_PLACEHIGHRESREGION
-	          if(grnr == 1 && !pmforce_is_particle_high_res(P[pid].Type, P[pid].Pos)) {continue;}
-#endif
-	          const double val = pm_nonperiodic_cic_readout_entry(k, pid, grnr, to_slab_fac, localfield_data);
-	          if(!is_tidal) {P[pid].GravPM[comp] += val;}
-	          else
+	          for(long p = 0; p < npart_grid; p++)
 	            {
-	              switch(comp)
+	              const long k = 8 * p;
+	              const int pid = (part[k].partindex >> 3);
+#ifdef PM_PLACEHIGHRESREGION
+	              if(grnr == 1 && !pmforce_is_particle_high_res(P[pid].Type, P[pid].Pos)) {continue;}
+#endif
+	              const double val = pm_nonperiodic_cic_readout_entry(k, pid, grnr, to_slab_fac, localfield_data);
+	              if(!is_tidal) {P[pid].GravPM[comp] += val;}
+	              else
 	                {
-	                case 0: P[pid].tidal_tensorpsPM[0][0] += val; break;
-	                case 1: P[pid].tidal_tensorpsPM[0][1] += val; break;
-	                case 2: P[pid].tidal_tensorpsPM[0][2] += val; break;
-	                case 3: P[pid].tidal_tensorpsPM[1][1] += val; break;
-	                case 4: P[pid].tidal_tensorpsPM[1][2] += val; break;
-	                case 5: P[pid].tidal_tensorpsPM[2][2] += val; break;
-	                default: break;
+	                  switch(comp)
+	                    {
+	                    case 0: P[pid].tidal_tensorpsPM[0][0] += val; break;
+	                    case 1: P[pid].tidal_tensorpsPM[0][1] += val; break;
+	                    case 2: P[pid].tidal_tensorpsPM[0][2] += val; break;
+	                    case 3: P[pid].tidal_tensorpsPM[1][1] += val; break;
+	                    case 4: P[pid].tidal_tensorpsPM[1][2] += val; break;
+	                    case 5: P[pid].tidal_tensorpsPM[2][2] += val; break;
+	                    default: break;
+	                    }
 	                }
 	            }
-	        }
-	    };
+	        };
 
-	    pm_nonperiodic_copy_grid(tidal_workspace, rhogrid, maxfftsize);
+	        pm_nonperiodic_copy_grid(tidal_workspace, rhogrid, maxfftsize);
 
-	    /* Untransposed forces (dim=2, 1) */
-	    for(int dim = 2; dim >= 1; dim--)
-	      {
-	        pm_nonperiodic_diff_force(dim, rhogrid, forcegrid, fac);
+	        /* Untransposed forces (dim=2, 1) */
+	        for(int dim = 2; dim >= 1; dim--)
+	          {
+	            pm_nonperiodic_diff_force(dim, rhogrid, forcegrid, fac);
+	            pm_nonperiodic_gather_field(&p2p_plan, forcegrid, localfield_data,
+	                                        localfield_globalindex, localfield_count, localfield_offset, localfield_recv);
+	            store_or_readout(dim, 0, dim);
+	          }
+	        /* Untransposed tidal components (dim=5, 4, 3) */
+	        const int unt_tid[3] = {5, 4, 3};
+	        for(int ti = 0; ti < 3; ti++)
+	          {
+	            const int td = unt_tid[ti];
+	            pm_nonperiodic_diff_tidal(td, rhogrid, forcegrid, diag_prefac, offdiag_prefac);
+	            pm_nonperiodic_gather_field(&p2p_plan, forcegrid, localfield_data,
+	                                        localfield_globalindex, localfield_count, localfield_offset, localfield_recv);
+	            store_or_readout(3 + td, 1, td);
+	          }
+
+	        /* Az-transposed tidal component (dim=1: xy); rhogrid is overwritten and then dead scratch */
+	        pm_nonperiodic_transposeAz(rhogrid, forcegrid);
+	        pm_nonperiodic_diff_tidal(1, rhogrid, forcegrid, diag_prefac, offdiag_prefac);
+	        pm_nonperiodic_transposeBz(forcegrid, rhogrid);
 	        pm_nonperiodic_gather_field(&p2p_plan, forcegrid, localfield_data,
 	                                    localfield_globalindex, localfield_count, localfield_offset, localfield_recv);
-	        store_or_readout(dim, 0, dim);
-	      }
-	    /* Untransposed tidal components (dim=5, 4, 3) */
-	    const int unt_tid[3] = {5, 4, 3};
-	    for(int ti = 0; ti < 3; ti++)
-	      {
-	        const int td = unt_tid[ti];
-	        pm_nonperiodic_diff_tidal(td, rhogrid, forcegrid, diag_prefac, offdiag_prefac);
-	        pm_nonperiodic_gather_field(&p2p_plan, forcegrid, localfield_data,
-	                                    localfield_globalindex, localfield_count, localfield_offset, localfield_recv);
-	        store_or_readout(3 + td, 1, td);
-	      }
+	        store_or_readout(3 + 1, 1, 1);
 
-	    /* Az-transposed tidal component (dim=1: xy); rhogrid is overwritten and then dead scratch */
-	    pm_nonperiodic_transposeAz(rhogrid, forcegrid);
-	    pm_nonperiodic_diff_tidal(1, rhogrid, forcegrid, diag_prefac, offdiag_prefac);
-	    pm_nonperiodic_transposeBz(forcegrid, rhogrid);
-	    pm_nonperiodic_gather_field(&p2p_plan, forcegrid, localfield_data,
-	                                localfield_globalindex, localfield_count, localfield_offset, localfield_recv);
-	    store_or_readout(3 + 1, 1, 1);
+	        /* Single transposeA of potential in tidal_workspace; rhogrid serves as dead scratch for transposeB */
+	        pm_nonperiodic_transposeA(tidal_workspace, forcegrid);
 
-	    /* Single transposeA of potential in tidal_workspace; rhogrid serves as dead scratch for transposeB */
-	    pm_nonperiodic_transposeA(tidal_workspace, forcegrid);
-
-	    /* A-transposed force dim=0 (x) */
-	    pm_nonperiodic_diff_force(0, tidal_workspace, forcegrid, fac);
-	    pm_nonperiodic_transposeB(forcegrid, rhogrid);
-	    pm_nonperiodic_gather_field(&p2p_plan, forcegrid, localfield_data,
-	                                localfield_globalindex, localfield_count, localfield_offset, localfield_recv);
-	    store_or_readout(0, 0, 0);
-
-	    /* A-transposed tidal dim=2 (xz) and dim=0 (xx) */
-	    const int tr_tid[2] = {2, 0};
-	    for(int ti = 0; ti < 2; ti++)
-	      {
-	        const int td = tr_tid[ti];
-	        pm_nonperiodic_diff_tidal(td, tidal_workspace, forcegrid, diag_prefac, offdiag_prefac);
+	        /* A-transposed force dim=0 (x) */
+	        pm_nonperiodic_diff_force(0, tidal_workspace, forcegrid, fac);
 	        pm_nonperiodic_transposeB(forcegrid, rhogrid);
 	        pm_nonperiodic_gather_field(&p2p_plan, forcegrid, localfield_data,
 	                                    localfield_globalindex, localfield_count, localfield_offset, localfield_recv);
-	        store_or_readout(3 + td, 1, td);
+	        store_or_readout(0, 0, 0);
+
+	        /* A-transposed tidal dim=2 (xz) and dim=0 (xx) */
+	        const int tr_tid[2] = {2, 0};
+	        for(int ti = 0; ti < 2; ti++)
+	          {
+	            const int td = tr_tid[ti];
+	            pm_nonperiodic_diff_tidal(td, tidal_workspace, forcegrid, diag_prefac, offdiag_prefac);
+	            pm_nonperiodic_transposeB(forcegrid, rhogrid);
+	            pm_nonperiodic_gather_field(&p2p_plan, forcegrid, localfield_data,
+	                                        localfield_globalindex, localfield_count, localfield_offset, localfield_recv);
+	            store_or_readout(3 + td, 1, td);
+	          }
 	      }
 
 	    /* Single fused interleaved CIC readout for all 3 force + 6 tidal components */
@@ -2201,52 +2627,68 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
 	else
 #endif
 	  {
-	    fftw_real *fused3 = pm_nonperiodic_alloc_fused_readout(num_field_points, 3);
+	    fftw_real *fused3 = NULL;
+	    const int halo_batched_f3 = pm_nonperiodic_halo_eval_and_gather(
+	        PM_NP_EVAL_FORCE3, rhogrid, fac, 0.0, 0.0,
+	        num_field_points, &p2p_plan, localfield_globalindex,
+	        localfield_count, localfield_offset, localfield_recv, &fused3);
 
-	    for(int dim = 2; dim >= 0; dim--)	/* Calculate each component of the force. */
+	    if(halo_batched_f3)
 	      {
-	        if(dim == 0)
-	          {
 #if defined(COMPUTE_TIDAL_TENSOR_IN_GRAVTREE) && !defined(DM_SCALARFIELD_SCREENING)
-	            pm_nonperiodic_copy_grid(tidal_workspace, rhogrid, maxfftsize);
+	        /* rhogrid was never transposed or overwritten: potential remains valid directly! */
+	        pm_nonperiodic_potential_valid_grnr = grnr;
 #endif
-	            pm_nonperiodic_transposeA(rhogrid, forcegrid);
-	          }
+	      }
+	    else
+	      {
+	        fused3 = pm_nonperiodic_alloc_fused_readout(num_field_points, 3);
 
-	        pm_nonperiodic_diff_force(dim, rhogrid, forcegrid, fac);
-
-	        if(dim == 0)
+	        for(int dim = 2; dim >= 0; dim--)	/* Calculate each component of the force. */
 	          {
-	            pm_nonperiodic_transposeB(forcegrid, rhogrid);
+	            if(dim == 0)
+	              {
 #if defined(COMPUTE_TIDAL_TENSOR_IN_GRAVTREE) && !defined(DM_SCALARFIELD_SCREENING)
-	            pm_nonperiodic_copy_grid(rhogrid, tidal_workspace, maxfftsize);
-	            pm_nonperiodic_potential_valid_grnr = grnr;
+	                pm_nonperiodic_copy_grid(tidal_workspace, rhogrid, maxfftsize);
 #endif
-	          }
+	                pm_nonperiodic_transposeA(rhogrid, forcegrid);
+	              }
 
-	        pm_nonperiodic_gather_field(&p2p_plan, forcegrid, localfield_data,
-	                                    localfield_globalindex, localfield_count, localfield_offset, localfield_recv);
+	            pm_nonperiodic_diff_force(dim, rhogrid, forcegrid, fac);
 
-	        if(fused3)
-	          {
-	            pm_nonperiodic_pack_interleaved(fused3, 3, dim, localfield_data, num_field_points);
-	          }
-	        else
-	          {
+	            if(dim == 0)
+	              {
+	                pm_nonperiodic_transposeB(forcegrid, rhogrid);
+#if defined(COMPUTE_TIDAL_TENSOR_IN_GRAVTREE) && !defined(DM_SCALARFIELD_SCREENING)
+	                pm_nonperiodic_copy_grid(rhogrid, tidal_workspace, maxfftsize);
+	                pm_nonperiodic_potential_valid_grnr = grnr;
+#endif
+	              }
+
+	            pm_nonperiodic_gather_field(&p2p_plan, forcegrid, localfield_data,
+	                                        localfield_globalindex, localfield_count, localfield_offset, localfield_recv);
+
+	            if(fused3)
+	              {
+	                pm_nonperiodic_pack_interleaved(fused3, 3, dim, localfield_data, num_field_points);
+	              }
+	            else
+	              {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(readout_threaded)
 #endif
-	            for(long p = 0; p < npart_grid; p++)
-	              {
-	                const long k = 8 * p;
-	                const int pid = (part[k].partindex >> 3);
+	                for(long p = 0; p < npart_grid; p++)
+	                  {
+	                    const long k = 8 * p;
+	                    const int pid = (part[k].partindex >> 3);
 #ifdef DM_SCALARFIELD_SCREENING
-	                if(phase == 1 && P[pid].Type == 0) {continue;}
+	                    if(phase == 1 && P[pid].Type == 0) {continue;}
 #endif
 #ifdef PM_PLACEHIGHRESREGION
-	                if(grnr == 1 && !pmforce_is_particle_high_res(P[pid].Type, P[pid].Pos)) {continue;}
+	                    if(grnr == 1 && !pmforce_is_particle_high_res(P[pid].Type, P[pid].Pos)) {continue;}
 #endif
-	                P[pid].GravPM[dim] += pm_nonperiodic_cic_readout_entry(k, pid, grnr, to_slab_fac, localfield_data);
+	                    P[pid].GravPM[dim] += pm_nonperiodic_cic_readout_entry(k, pid, grnr, to_slab_fac, localfield_data);
+	                  }
 	              }
 	          }
 	      }
@@ -2751,8 +3193,123 @@ static void msort_pmnonperiodic_with_tmp(int *b, size_t n, int *t, int depth)
   memcpy(b, t, (n - n2) * sizeof(int));
 }
 
+/* Note: `cmp` is always `pm_nonperiodic_compare_sortindex` (ordering by `part[idx].globalindex`),
+ * matching `msort_pmnonperiodic_with_tmp` above. Both radix and merge paths preserve stable order. */
 void mysort_pmnonperiodic(void *b, size_t n, size_t s, int (*cmp) (const void *, const void *))
 {
+  (void) cmp;
+  int *arr = (int *) b;
+  if(n <= 1) {return;}
+
+  /* Parallel 8-bit stable LSD radix sort over non-negative part[idx].globalindex keys:
+   * O(N) linear time across all OpenMP threads with zero serial top merge and bounded scratch
+   * (<= 512 MiB; falls back cleanly to merge sort on negative key, cap exceed, or OOM). */
+  if(s == sizeof(int) && n >= 4096)
+    {
+      struct PmRadixItem { uint64_t key; int idx; };
+      static constexpr size_t PM_RADIX_CAP_BYTES = 512ULL * 1024ULL * 1024ULL;
+      int nblk = 1;
+      const int threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n);
+#ifdef _OPENMP
+      if(threaded) {nblk = omp_get_max_threads();}
+#endif
+      if(nblk < 1) {nblk = 1;}
+      if(nblk > PM_NONPERIODIC_MAX_BLOCKS) {nblk = PM_NONPERIODIC_MAX_BLOCKS;}
+      const size_t hist_bytes = (size_t) nblk * 256ULL * sizeof(size_t);
+      const size_t item_budget = (PM_RADIX_CAP_BYTES > hist_bytes) ? (PM_RADIX_CAP_BYTES - hist_bytes) : 0ULL;
+      const size_t max_items = item_budget / (2ULL * sizeof(PmRadixItem));
+      if(n <= max_items)
+        {
+          PmRadixItem *buf0 = (PmRadixItem *) malloc(n * sizeof(PmRadixItem));
+          PmRadixItem *buf1 = buf0 ? (PmRadixItem *) malloc(n * sizeof(PmRadixItem)) : NULL;
+          if(buf0 && buf1)
+            {
+              uint64_t max_key = 0;
+              int neg_key = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(max: max_key) reduction(|: neg_key) num_threads(nblk) if(threaded && nblk > 1)
+#endif
+              for(size_t k = 0; k < n; k++)
+                {
+                  const int id = arr[k];
+                  const long long gk = (long long) part[id].globalindex;
+                  if(gk < 0) {neg_key = 1;}
+                  const uint64_t uk = (uint64_t) gk;
+                  buf0[k].key = uk;
+                  buf0[k].idx = id;
+                  if(uk > max_key) {max_key = uk;}
+                }
+
+              if(!neg_key)
+                {
+                  size_t *hist = (size_t *) malloc((size_t) nblk * 256ULL * sizeof(size_t));
+                  if(hist)
+                    {
+                      PmRadixItem *src = buf0, *dst = buf1;
+                      for(unsigned shift = 0; shift < 64 && (max_key >> shift) != 0ULL; shift += 8)
+                        {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static, 1) num_threads(nblk) if(threaded && nblk > 1)
+#endif
+                          for(int blk = 0; blk < nblk; blk++)
+                            {
+                              size_t *h = hist + (size_t) blk * 256ULL;
+                              memset(h, 0, 256ULL * sizeof(size_t));
+                              const size_t lo = n * (size_t) blk / (size_t) nblk;
+                              const size_t hi = n * (size_t) (blk + 1) / (size_t) nblk;
+                              for(size_t k = lo; k < hi; k++)
+                                {
+                                  h[(src[k].key >> shift) & 0xFFULL]++;
+                                }
+                            }
+
+                          /* Stable exclusive prefix sum in (bucket, block) order. */
+                          size_t running = 0;
+                          for(size_t bkt = 0; bkt < 256ULL; bkt++)
+                            {
+                              for(int blk = 0; blk < nblk; blk++)
+                                {
+                                  size_t &cell = hist[(size_t) blk * 256ULL + bkt];
+                                  const size_t c = cell;
+                                  cell = running;
+                                  running += c;
+                                }
+                            }
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static, 1) num_threads(nblk) if(threaded && nblk > 1)
+#endif
+                          for(int blk = 0; blk < nblk; blk++)
+                            {
+                              size_t *h = hist + (size_t) blk * 256ULL;
+                              const size_t lo = n * (size_t) blk / (size_t) nblk;
+                              const size_t hi = n * (size_t) (blk + 1) / (size_t) nblk;
+                              for(size_t k = lo; k < hi; k++)
+                                {
+                                  const unsigned bkt = (unsigned) ((src[k].key >> shift) & 0xFFULL);
+                                  dst[h[bkt]++] = src[k];
+                                }
+                            }
+                          PmRadixItem *sw = src; src = dst; dst = sw;
+                        }
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(nblk) if(threaded && nblk > 1)
+#endif
+                      for(size_t k = 0; k < n; k++) {arr[k] = src[k].idx;}
+
+                      free(hist);
+                      free(buf1);
+                      free(buf0);
+                      return;
+                    }
+                }
+            }
+          free(buf1);
+          free(buf0);
+        }
+    }
+
   const size_t size = n * s;
 
   int *tmp = (int *) mymalloc("int *tmp", size);

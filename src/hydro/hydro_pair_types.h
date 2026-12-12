@@ -290,6 +290,17 @@ static constexpr size_t TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE_BYTES =
     + sizeof(MyFloat)
     + sizeof(Vec3<MyFloat>) * N_RT_FREQ_BINS;
 
+/* Packed POD wire record matching transport_substep_direct_ghost_pack_wire/unpack_wire byte-for-byte
+ * for coalesced GPU-direct pack/unpack kernels (no padding because every field has MyFloat alignment). */
+struct transport_substep_direct_ghost_wire_rec {
+    MyFloat Rad_E_gamma_Pred[N_RT_FREQ_BINS];
+    MyFloat Rad_Kappa_IR;
+    MyFloat Radiation_Temperature;
+    Vec3<MyFloat> Rad_Flux_Pred[N_RT_FREQ_BINS];
+};
+static_assert(sizeof(struct transport_substep_direct_ghost_wire_rec) == TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE_BYTES,
+              "transport_substep_direct_ghost_wire_rec must match wire byte layout with zero padding");
+
 static inline void transport_substep_direct_ghost_pack_wire(
     char *dst,
     const MyFloat rad_e[N_RT_FREQ_BINS],

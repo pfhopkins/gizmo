@@ -99,7 +99,7 @@ bool gizmo_hydro_corridor_mg_needs_all_gas(void);
  * every local gas cell when gizmo_hydro_corridor_mg_needs_all_gas(). Every corridor
  * import goes through here, the fail-closed re-import included, so a re-import can
  * never shrink the MG graph. Requires no ghosts materialized (callers clean up first). */
-void gizmo_hydro_corridor_import_gas_ghosts(double safety);
+void gizmo_hydro_corridor_import_gas_ghosts(double safety, int allow_compact = 0);
 
 /* Read the current corridor mode. Returns UNSET when called outside the
  * corridor span (before decide_mode or after end). */

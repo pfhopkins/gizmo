@@ -499,7 +499,10 @@ extern int GizmoNodeRankOfTask;
 extern int GizmoRanksThisNode;
 extern int GizmoNodeCount;
 extern int GizmoHierCommEnabled;
-void gizmo_mpi_allreduce_sum_hier_int_inplace(int *buf, int count);
+extern int GizmoMpiGpuDirectEnabled;
+void gizmo_mpi_allreduce_sum_hier_int_inplace(int *buf, size_t count);
+void gizmo_mpi_allreduce_sum_hier_float_inplace(float *buf, size_t count);
+int  gizmo_mpi_gpu_direct_enabled(void);
 /* Allocation families the memory ledger tracks outside the central Base arena.
    Each family updates its byte counter at its own allocation seam. */
 enum {
@@ -703,6 +706,7 @@ extern "C" void  gizmo_gpu_free_pinned_host(void *ptr);                         
 extern "C" void  gizmo_gpu_free_device(void *ptr);                                              /* releases gizmo_gpu_alloc_device memory */
 extern "C" void  gizmo_gpu_free_device_unfenced(void *ptr);                                     /* same when caller just executed Kokkos::fence() */
 extern "C" void  gizmo_gpu_fence_device(void);                                                  /* unconditional device-wide Kokkos::fence() for host TUs */
+extern "C" int   gizmo_gpu_is_host_backend(void);                                               /* 1 when Kokkos DefaultExecutionSpace is host (OpenMP/Serial), 0 on discrete GPU (HIP/CUDA) */
 extern "C" void  gizmo_gpu_copy_to_device(void *dst_device, const void *src_host, size_t nbytes); /* blocking bulk copies between */
 extern "C" int   gizmo_gpu_copy_to_device_staged(void *dst_device, const void *src_host, size_t nbytes); /* returns 1 on success, 0 on transfer/sync failure (with controlled stop requested); stages large pageable copies through persistent page-locked slots */
 struct gizmo_gpu_copy_region { void *dst_device; const void *src_host; size_t nbytes; };
@@ -787,6 +791,8 @@ extern "C" int hydro_substep_dev_pool_trim_if_idle(void);
 extern "C" int nlr_mode_a_hbm_mirror_trim_if_idle(void);
 extern "C" int transport_substep_kick_pool_trim_if_idle(void);
 extern "C" int transport_substep_geom_pool_trim_if_idle(void);
+extern "C" int  gradients_dev_pool_trim_if_idle(void);
+extern "C" void gradients_dev_pool_release_all(void);
 void transport_substep_geom_pool_release_all(void);
 /* SSOT CPU-OpenMP vs GPU-compact-HBM active-set cutoff for transport subcycling. */
 static inline int hydro_substep_use_host_omp(int n_rows, int64_t n_pairs)
@@ -1023,8 +1029,10 @@ integertime gizmo_full_drift_ti(void);
 #ifdef __cplusplus
 }
 #endif
+struct ghost_compact_record;
 void ghost_exchange(double safety_factor);
 void ghost_exchange_hydro(double safety_factor);
+void ghost_exchange_hydro_compact(double safety_factor, const struct ghost_compact_record *import_rec);
 void ghost_exchange_hydro_oneway(double safety_factor);
 struct ghost_exchange_spec_t;
 extern "C" void ghost_exchange_run(const struct ghost_exchange_spec_t *spec);
@@ -1089,6 +1097,16 @@ struct ghost_compact_record {
     void (*pack)(int index, char *dst);
     void (*unpack)(int index, const char *src);
     int (*unpack_batch)(const int *slots, const char *buf, int n, size_t rb); /* optional batch unpack; returns 1 if handled directly */
+    /* Optional GPU-direct MPI callbacks (active only when gizmo_mpi_gpu_direct_enabled() != 0).
+     *  - prepare_host_pack(): invoked outside OpenMP before any host-pack fallback so deferred GPU exports materialize safely.
+     *  - pack_device(d_slots, d_buf, n, rb): probe with (NULL, NULL, 0, rb); actual call packs n slots into device d_buf,
+     *    fences once before returning 1 so d_buf is ready for GPU-aware MPI_Isend (or returns 0 to fall back to host pack).
+     *  - unpack_device(d_slots, d_buf, n, rb, h_slots, class_id): probe with (NULL, NULL, 0, rb, NULL, -1); drain prior async
+     *    device unpack before MPI_Irecv with (NULL, NULL, -2, rb, NULL, -1); actual call scatters n records from device d_buf
+     *    asynchronously on Kokkos::DefaultExecutionSpace and returns 1 (or 0 to D2H-copy d_buf->rbuf and fall back). */
+    void (*prepare_host_pack)(void);
+    int (*pack_device)(const int *d_slots, char *d_buf, int n, size_t rb);
+    int (*unpack_device)(const int *d_slots, const char *d_buf, int n, size_t rb, const int *h_slots, int class_id);
 };
 int ghost_refresh_values_compact(const struct ghost_compact_record *rec);
 int ghost_refresh_values_compact_restore(const struct ghost_compact_record *rec);
@@ -1104,6 +1122,7 @@ int ghost_refresh_values_compact_filtered(const struct ghost_compact_record *rec
    per-substep MPI_Allreduce or NTask scans. */
 int  ghost_refresh_stride_plan_build(const int *slot_stride, int slot_stride_len, int n_classes, size_t max_rec_bytes);
 int  ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int max_class);
+int  ghost_refresh_stride_plan_gpu_direct_ready(void);
 void ghost_refresh_stride_plan_clear(void);
 void ghost_refresh_stride_plan_release_all(void);
 int  hydro_evaluate_gpu_last_call_had_wakeup(void);
