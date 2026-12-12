@@ -5479,6 +5479,8 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                 const int *exp_rows_data = g_kick_export_rows.data();
                 const int ht_threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, q_exp);
                 if(ht_threaded) {
+                    /* Keys ci are unique across g_kick_export_rows[]; probe-overflow fallback to
+                     * sorted lookup depends on thread scheduling only for lookup structure, never results. */
                     int ht_overflow = 0;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)

@@ -243,10 +243,9 @@ void DensitySpec::apply_active_writeback(const neighbor_loop_args& args,
  * invoked more than once for the same active, so a converged quantity
  * written from it is not well defined.
  *
- * IterScratch passed for forward-compat: future Specs might persist
- * (e.g.) ConditionNumber from the final iter through scratch into
- * downstream state. Density currently does not need it — finalize
- * re-computes ConditionNumber from accum.NV_T inversion.
+ * IterScratch hands off the converged NV_T inverse, ConditionNumber, and
+ * FaceClosureError from after_iter_body into Aux (when optional
+ * per_active_final_nvt storage was admitted) so finalize avoids re-inverting.
  * ==================================================================== */
 void DensitySpec::apply_active_writeback_iterative(const neighbor_loop_args& args,
                                                     int active_slot, int /*i*/,
@@ -255,11 +254,10 @@ void DensitySpec::apply_active_writeback_iterative(const neighbor_loop_args& arg
                                                     const IterScratch& scratch) {
     auto* aux = static_cast<Aux*>(args.aux);
     aux->per_active_final_accum[active_slot] = accum;
-    if(active_slot >= 0 && (size_t)active_slot < aux->per_active_final_nvt.size()) {
-        aux->per_active_final_nvt[active_slot].valid = 0;
-    }
     aux->per_active_final_h[active_slot]     = final_h;
-    aux->per_active_final_nvt[active_slot]   = scratch.nvt_cache;
+    if(active_slot >= 0 && (size_t)active_slot < aux->per_active_final_nvt.size()) {
+        aux->per_active_final_nvt[active_slot] = scratch.nvt_cache;
+    }
 }
 
 
@@ -468,8 +466,9 @@ void density_finalize_post_runner(const std::vector<int>& active_list_concat,
          * Reuses the exact converged result from after_iter_body when cached
          * (new_h == h and conditioned); falls back to the shared helper otherwise. ---- */
         if (P[i].Type == 0) {
-            const DensityNvtCache &nc = aux.per_active_final_nvt[slot];
-            if (nc.valid) {
+            const bool has_nvt_cache = ((size_t)slot < aux.per_active_final_nvt.size()) && (aux.per_active_final_nvt[slot].valid != 0);
+            if (has_nvt_cache) {
+                const DensityNvtCache &nc = aux.per_active_final_nvt[slot];
                 CellP[i].NV_T[0][0] = nc.inv_upper[0];
                 CellP[i].NV_T[0][1] = nc.inv_upper[1];
                 CellP[i].NV_T[0][2] = nc.inv_upper[2];
@@ -863,7 +862,12 @@ void density(void)
     DensitySpec::Aux &aux = s_aux;
     aux.per_active_final_accum.resize(active_list_concat.size());
     aux.per_active_final_h    .resize(active_list_concat.size());
-    aux.per_active_final_nvt  .resize(active_list_concat.size());
+    /* Optional NV_T cache: swallow bad_alloc locally so one rank never throws before collective runner entry. */
+    try {
+        aux.per_active_final_nvt.assign(active_list_concat.size(), DensityNvtCache{});
+    } catch(const std::bad_alloc &) {
+        std::vector<DensityNvtCache>().swap(aux.per_active_final_nvt);
+    }
 
     /* (4) Single gas-only subgroup (design §1b). */
     std::vector<NlrSubgroup> subgroups = density_build_subgroups(

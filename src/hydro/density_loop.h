@@ -711,8 +711,10 @@ struct DensitySpec {
                 return IterResult{IterStatus::Converged, h};
             }
         }
-        auto stash_nvt_cache = [&](double final_h) {
-            if (P[i].Type == 0 && nvt_conditioned && stop_code == 0 && final_h == h) {
+        /* Runner contract ignores new_h_search on IterStatus::Converged (radii[slot] stays h_search_current == h,
+         * as relied on by ags_density_loop.h:809,831), so finalize always normalizes with this exact h. */
+        auto stash_nvt_cache = [&]() {
+            if (P[i].Type == 0 && nvt_conditioned && stop_code == 0) {
                 scratch.nvt_cache.valid = 1;
                 scratch.nvt_cache.inv_upper[0] = (MyFloat)Tinv_scaled[0][0];
                 scratch.nvt_cache.inv_upper[1] = (MyFloat)Tinv_scaled[0][1];
@@ -930,7 +932,7 @@ struct DensitySpec {
                 if ((double)(scratch.right - scratch.left) < 1.0e-3 * (double)scratch.left) {
                     scratch.converged = true;
                     scratch.condition_number_current = ConditionNumber;
-                    stash_nvt_cache((double)new_h);
+                    stash_nvt_cache();
                     /* Final radius travels to finalize through the single-valued
                      * apply_active_writeback_iterative channel. */
                     return IterResult{IterStatus::Converged, (double)new_h};
@@ -1044,7 +1046,7 @@ struct DensitySpec {
         if (P[i].Type == 0) {
             scratch.condition_number_current = ConditionNumber;
         }
-        stash_nvt_cache((double)new_h);
+        stash_nvt_cache();
         /* Final radius travels to finalize through the single-valued
          * apply_active_writeback_iterative channel. */
         return IterResult{IterStatus::Converged, (double)new_h};
@@ -1409,7 +1411,7 @@ struct DensitySpec {
             {
                 Vec3<MyDouble> pos_i_md;
                 pos_i_md[0] = i_active.pos[0]; pos_i_md[1] = i_active.pos[1]; pos_i_md[2] = i_active.pos[2];
-                NGB_SHEARBOX_BOUNDARY_VELCORR_(pos_i_md, Pj.Pos, dv, 1);
+                NGB_SHEARBOX_BOUNDARY_VELCORR_(pos_i_md, neighbor.pos_j, dv, 1);
             }
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION==5)||(HYDRO_FIX_MESH_MOTION==6))
             accum.ParticleVel[0] += mj_wk * ((double)i_active.Vel[0] - dv[0]);

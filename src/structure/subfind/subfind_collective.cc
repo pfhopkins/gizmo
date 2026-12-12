@@ -936,7 +936,7 @@ void subfind_col_find_candidates(int totgrouplen)
         endrun(11837);
     }
     gizmo_exit_bad_stop_if_requested("subfind:find_candidates");
-    
+
     t1 = my_second();
     if(ThisTask == 0)
         printf("establishing of rank order took %g sec  (p=%d, grouplen=%d) presently allocated %g MB\n",
