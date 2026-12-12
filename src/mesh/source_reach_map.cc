@@ -7,6 +7,7 @@
 #include <vector>
 #include <new>
 #include <algorithm>
+#include <atomic>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -859,6 +860,68 @@ void source_reach_map_build_split_prep(SourceReachSplitPrep &prep, unsigned int 
     }
     prep.type_mask = type_mask;
     prep.j_reach_scale = j_reach_scale;
+#ifdef _OPENMP
+    const int threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) NTopleaves);
+    int nblk = threaded ? omp_get_max_threads() : 1;
+    if(nblk < 1) {nblk = 1;}
+    if(nblk > 128) {nblk = 128;}
+    if(threaded && nblk > 1) {
+        std::atomic<long long> fb_total(0);
+        int blk_fb_cnt[128] = {0};
+        int blk_fb[128][SOURCE_REACH_SPLIT_MAX_LINEAR_WORK];
+        #pragma omp parallel for schedule(static, 1) num_threads(nblk)
+        for(int blk = 0; blk < nblk; blk++) {
+            const int lo = (int)((long long) NTopleaves * blk / nblk);
+            const int hi = (int)((long long) NTopleaves * (blk + 1) / nblk);
+            int local_cnt = 0;
+            for(int leaf = lo; leaf < hi; leaf++) {
+                if(fb_total.load(std::memory_order_relaxed) > SOURCE_REACH_SPLIT_MAX_LINEAR_WORK) {break;}
+                SourceReachRemoteLeafPrep &rp = prep.remote[(size_t) leaf];
+                if(DomainTask[leaf] == ThisTask) {
+                    rp.node_h = 0.0;
+                    rp.fallback = 0;
+                    continue;
+                }
+                const int leaf_node = DomainNodeIndex[leaf];
+                double leaf_vmax = 0.0, leaf_divvmax = 0.0;
+                mode_b_snapshot_topleaf_bounds(leaf_node, type_mask, j_reach_scale,
+                                               rp.center, &rp.half_len, &rp.node_h, &leaf_vmax, &leaf_divvmax);
+                rp.widen = TREE_NODE_WIDENING_DELTA(leaf_vmax, g_now_drift);
+                rp.growth = leaf_divvmax * g_now_drift;
+                const unsigned char fb = (g_stale[leaf] || !(rp.widen <= (double) g_widen_allowed[leaf]) ||
+                                          !(rp.growth <= (double) g_growth_allowed[leaf])) ? (unsigned char) 1 : (unsigned char) 0;
+                rp.fallback = fb;
+                if(fb) {
+                    const long long tot = fb_total.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if(tot > SOURCE_REACH_SPLIT_MAX_LINEAR_WORK) {break;}
+                    if(local_cnt < SOURCE_REACH_SPLIT_MAX_LINEAR_WORK) {blk_fb[blk][local_cnt++] = leaf;}
+                }
+            }
+            blk_fb_cnt[blk] = local_cnt;
+        }
+        const long long final_fb = fb_total.load(std::memory_order_relaxed);
+        if(final_fb > SOURCE_REACH_SPLIT_MAX_LINEAR_WORK) {
+            prep.remote.clear();
+            prep.fallback_leaves.clear();
+            return;
+        }
+        try {
+            prep.fallback_leaves.reserve((size_t) final_fb);
+            for(int blk = 0; blk < nblk; blk++) {
+                for(int j = 0; j < blk_fb_cnt[blk]; j++) {
+                    prep.fallback_leaves.push_back(blk_fb[blk][j]);
+                }
+            }
+        } catch(const std::bad_alloc &) {
+            prep.remote.clear();
+            prep.fallback_leaves.clear();
+            prep.valid = 0;
+            return;
+        }
+        prep.valid = 1;
+        return;
+    }
+#endif
     for(int leaf = 0; leaf < NTopleaves; leaf++) {
         SourceReachRemoteLeafPrep &rp = prep.remote[(size_t) leaf];
         if(DomainTask[leaf] == ThisTask) {
@@ -881,7 +944,7 @@ void source_reach_map_build_split_prep(SourceReachSplitPrep &prep, unsigned int 
                 prep.fallback_leaves.clear();
                 return;
             }
-            try {prep.fallback_leaves.push_back(leaf);} catch(const std::bad_alloc &) {prep.valid = 0; return;}
+            try {prep.fallback_leaves.push_back(leaf);} catch(const std::bad_alloc &) {prep.remote.clear(); prep.fallback_leaves.clear(); prep.valid = 0; return;}
         }
     }
     prep.valid = 1;

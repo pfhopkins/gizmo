@@ -103,7 +103,18 @@ int gizmo_poll_controlled_stop(void) { gizmo_collect_controlled_stop(); return g
     int mpi_init = 0, mpi_fin = 0;
     MPI_Initialized(&mpi_init);
     MPI_Finalized(&mpi_fin);
-    if(mpi_init && !mpi_fin) { MPI_Finalize(); }
+    if(mpi_init && !mpi_fin)
+    {
+        if(gizmo_poll_controlled_stop() != 0 || gizmo_controlled_stop_local_reason() != NULL)
+        {
+            if(status == 0) { status = 1; }
+        }
+        MPI_Finalize();
+    }
+    else if(status == 0 && (gizmo_controlled_stop_code() != 0 || gizmo_controlled_stop_local_reason() != NULL))
+    {
+        status = 1;
+    }
     exit(status);
 }
 
@@ -436,7 +447,13 @@ void run(void)
              * compact_xyzh from P[].Pos — both require all-particles-at-time1.
              * Force a full eager drift before either decomp variant fires.
              * In eager mode this is a no-op (g_last_full_drift_Ti cache hit). */
-            gizmo_full_drift_to(All.Ti_Current);
+            {
+                const double t_drift_start = my_second();
+                const double child0_drift = CPU_ChildCharged;
+                gizmo_full_drift_to(All.Ti_Current);
+                cpu_charge_child(CPU_DRIFT,
+                                 cpu_minus_children(timediff(t_drift_start, my_second()), child0_drift));
+            }
             domain_arm_step_prepay(1);   /* these also cost the step they are made for (domain.cc) */
 #ifdef DOMAIN_LIGHTWEIGHT_REPARTITION
             /* Which of the two the step gets is a domain question.  This once keyed on
@@ -463,7 +480,13 @@ void run(void)
              * rebuilt tree be marked current for device-side gravity consumers, which otherwise
              * fall back to the host.  Domain steps do their own full drift before decomposing, and
              * get their active list from reconstruct_timebins(), so neither call belongs above. */
-            gizmo_full_drift_to(All.Ti_Current);
+            {
+                const double t_drift_start = my_second();
+                const double child0_drift = CPU_ChildCharged;
+                gizmo_full_drift_to(All.Ti_Current);
+                cpu_charge_child(CPU_DRIFT,
+                                 cpu_minus_children(timediff(t_drift_start, my_second()), child0_drift));
+            }
             make_list_of_active_particles();
             gravity_clear_pending_motion_bounds();
             reconstructed_tree = 1;

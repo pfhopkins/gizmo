@@ -130,4 +130,5 @@
 #define TAG_LET_PAY                  323      /*!< let_pack.cc: direct P2P LET padded record payload bytes into flat_recv */
 #define TAG_LET_HDR                  324      /*!< let_pack.cc: direct P2P LET subtree header structs into flat_hdr_recv */
 #define TAG_PSEUDO_RD                325      /*!< forcetree.cc: non-blocking stepped recursive-doubling pseudodata Allgatherv */
+#define TAG_NONPERIOD_HALO_BASE      326      /*!< pm_nonperiodic.cc: +/-2-slab x-halo P2P exchange (uses 4 tags: 326..329) */
 

@@ -4561,14 +4561,44 @@ int gizmo_gpu_device_memory(size_t *free_bytes, size_t *total_bytes)
     return 0;
 #endif
 }
+static const std::string g_gizmo_kokkos_finalize_lbl("gizmo_kokkos_finalize");
+static const std::string g_gizmo_kokkos_finalize_recover_lbl("gizmo_kokkos_finalize_recover");
+
 void gizmo_kokkos_finalize(void)
 {
     /* Idempotent: safe even if an early exit reaches here before init or twice. */
     if(!Kokkos::is_initialized() || Kokkos::is_finalized()) { return; }
 
     /* Drain all in-flight asynchronous device work before releasing any events,
-       execution-space instances, or raw Kokkos/CUDA allocations. */
-    Kokkos::fence("gizmo_kokkos_finalize");
+       execution-space instances, or raw Kokkos/CUDA allocations. Wrap with the
+       reviewed retry/recovery-fence pattern so a recoverable device fault still
+       releases persistent buffers and reaches MPI_Finalize() cleanly. */
+    try {
+        Kokkos::fence(g_gizmo_kokkos_finalize_lbl);
+    } catch(const std::exception &e) {
+        try {
+            Kokkos::fence(g_gizmo_kokkos_finalize_recover_lbl);
+        } catch(const std::exception &re) {
+            char fmsg[256];
+            snprintf(fmsg, sizeof(fmsg), "gizmo_kokkos_finalize: recovery fence failed: %s", re.what());
+            gizmo_fatal_hard_exit_reviewed(90009005, fmsg, __FILE__, __LINE__, __FUNCTION__);
+        } catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009005, "gizmo_kokkos_finalize: recovery fence failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        char fmsg[256];
+        snprintf(fmsg, sizeof(fmsg), "gizmo_kokkos_finalize: device fence failed: %s", e.what());
+        gizmo_request_controlled_stop(90009005, fmsg, __FILE__, __LINE__, __FUNCTION__);
+    } catch(...) {
+        try {
+            Kokkos::fence(g_gizmo_kokkos_finalize_recover_lbl);
+        } catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009005, "gizmo_kokkos_finalize: recovery fence failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        gizmo_request_controlled_stop(90009005, "gizmo_kokkos_finalize: device fence failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+    }
 
     /* Persistent device-side state is handed back before Kokkos is torn down;
        finalizing with allocations still tracked is what this ordering avoids.

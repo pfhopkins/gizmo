@@ -261,7 +261,7 @@ int main(int argc, char **argv)
 
   mg_free_kept_amg_hierarchy(0);  /* the MG solver's kept AMG hierarchy, if any */
   gizmo_kokkos_finalize();  /* must come before MPI_Finalize */
-  if(gizmo_controlled_stop_code() != 0 || gizmo_controlled_stop_local_reason() != NULL) {badstop_exit = 1;}
+  if(gizmo_poll_controlled_stop() != 0 || gizmo_controlled_stop_local_reason() != NULL) {badstop_exit = 1;}
   MPI_Finalize();		/* clean up & finalize MPI */
 
   return badstop_exit;
