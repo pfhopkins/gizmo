@@ -867,7 +867,7 @@ int gpu_gravaccel_set_zeros(const int *active_list, int n_active);
 int gpu_gravaccel_special_nuclear_zoom(const int *active_list, int n_active);
 int gizmo_gpu_filter_active_sinks(const int *active_list, int n_active, int **sinks_out, int *n_sinks_out);
 int gizmo_gpu_find_nearest_gas(double px, double py, double pz, int n_gas, int *best_j_out);
-int gpu_pm_kick_run(int n_part, double dt_gravkick);
+int gpu_pm_kick_run(int n_part, double dt_gravkick, int mode);
 void gpu_kicks_release(void);
 void x86_fix(void) ;
 

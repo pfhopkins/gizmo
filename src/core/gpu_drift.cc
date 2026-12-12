@@ -810,11 +810,11 @@ int gpu_kicks_run(const int *active_list, int n_active, int mode)
 }
 
 #ifdef PMGRID
-int gpu_pm_kick_run(int n_part, double dt_gravkick)
+int gpu_pm_kick_run(int n_part, double dt_gravkick, int mode)
 {
 #if (defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) || \
     defined(CBE_INTEGRATOR_ON_GAS_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH) || defined(STELLAR_DILATION_LOCAL_FRAME)
-    (void)n_part; (void)dt_gravkick;
+    (void)n_part; (void)dt_gravkick; (void)mode;
     return 0;
 #else
     if(!gizmo_gpu_offload_takes(GPU_OFFLOAD_DRIFT, n_part)) {return 0;}
@@ -823,7 +823,13 @@ int gpu_pm_kick_run(int n_part, double dt_gravkick)
     if(!Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_SHARED_SPACE>::accessible) {return 0;}
 
     struct particle_data *kp = P;
+    struct gas_cell_data *kc = CellP;
+    KickTimeBinActiveCopy ktb = {};
+    for(int b = 0; b < TIMEBINS; b++) {ktb.active[b] = TimeBinActive[b];}
+    (void)kc; (void)ktb;
     const double kdt = dt_gravkick;
+    const int kmode = mode;
+    (void)kmode;
     Kokkos::parallel_for(
         "gpu_pm_kick",
         Kokkos::RangePolicy<int>(0, n_part),
@@ -831,6 +837,9 @@ int gpu_pm_kick_run(int n_part, double dt_gravkick)
             if(kp[i].Mass > 0) {
                 const Vec3<double> dvel = kp[i].GravPM * kdt;
                 kp[i].Vel += dvel;
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION >= 5)
+                if((kp[i].Type == 0) && ((kmode == 0) || !ktb.active[kp[i].TimeBin])) {kc[i].ParticleVel += dvel;}
+#endif
                 kp[i].dp += dvel * kp[i].Mass;
             }
         });
@@ -840,9 +849,9 @@ int gpu_pm_kick_run(int n_part, double dt_gravkick)
 #endif
 }
 #else
-int gpu_pm_kick_run(int n_part, double dt_gravkick)
+int gpu_pm_kick_run(int n_part, double dt_gravkick, int mode)
 {
-    (void)n_part; (void)dt_gravkick;
+    (void)n_part; (void)dt_gravkick; (void)mode;
     return 0;
 }
 #endif
