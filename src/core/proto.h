@@ -816,6 +816,9 @@ void write_cpu_log(void);
 int get_timestep_bin(integertime ti_step);
 void find_particles_and_save_them(int num);
 void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurrent, int mode, bool regular_closing_kick = false);
+int gpu_kicks_run(const int *active_list, int n_active, int mode);
+int gpu_pm_kick_run(int n_part, double dt_gravkick);
+void gpu_kicks_release(void);
 void x86_fix(void) ;
 
 void *mymalloc_fullinfo(const char *varname, size_t n, const char *func, const char *file, int linenr);

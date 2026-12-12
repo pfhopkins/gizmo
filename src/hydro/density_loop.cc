@@ -260,6 +260,145 @@ void DensitySpec::apply_active_writeback_iterative(const neighbor_loop_args& arg
     }
 }
 
+#ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
+namespace {
+DensityHbmGasMirror *g_density_hbm_gas = nullptr;
+int                  g_density_hbm_gas_cap = 0;
+
+KOKKOS_INLINE_FUNCTION
+static void density_pack_gas_mirror_slot(DensityHbmGasMirror &gm,
+                                         const struct particle_data &p,
+                                         const struct gas_cell_data &c)
+{
+    gm.is_gas = (p.Type == 0) ? (unsigned char)1 : (unsigned char)0;
+    if(!gm.is_gas) {
+        gm.Mass = 0.0;
+        gm.delay_pos = 0;
+        gm.timebin_eff = TIMEBINS;
+#ifdef SINGLE_STAR_TIMESTEPPING
+        gm.part_size = 0.0;
+#endif
+        return;
+    }
+    gm.Pos[0] = (double)p.Pos[0];
+    gm.Pos[1] = (double)p.Pos[1];
+    gm.Pos[2] = (double)p.Pos[2];
+    gm.Mass   = (double)p.Mass;
+    gm.VelPred[0] = (double)c.VelPred[0];
+    gm.VelPred[1] = (double)c.VelPred[1];
+    gm.VelPred[2] = (double)c.VelPred[2];
+#ifdef GALSF_SUBGRID_WINDS
+    gm.delay_pos = (c.DelayTime > 0) ? (unsigned char)1 : (unsigned char)0;
+#else
+    gm.delay_pos = 0;
+#endif
+#ifdef SINK_PARTICLES
+    {
+        short int tb = p.TimeBin;
+        if(tb < 0) { tb = -tb - 1; }
+        const integertime dt_j = p.integertime_step();
+        if(dt_j > 0) {
+            while(tb > 1 && GET_INTEGERTIME_FROM_TIMEBIN(tb) > dt_j) { tb--; }
+        }
+        gm.timebin_eff = tb;
+    }
+#else
+    gm.timebin_eff = 0;
+#endif
+#ifdef SINGLE_STAR_TIMESTEPPING
+    gm.part_size = p.Get_Particle_Size();
+#endif
+}
+} /* anonymous namespace */
+#endif
+
+void density_hbm_gas_mirror_release(void)
+{
+#ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
+    if(g_density_hbm_gas) {
+        Kokkos::fence();
+        gizmo_gpu_free_device(g_density_hbm_gas);
+        g_density_hbm_gas = nullptr;
+        g_density_hbm_gas_cap = 0;
+    }
+#endif
+}
+
+void DensitySpec::populate_device_context(const neighbor_loop_args& /*args*/, DeviceContext& ctx)
+{
+    ctx.gas_mirror   = nullptr;
+    ctx.gas_mirror_n = 0;
+}
+
+void DensitySpec::cleanup_device_context(const neighbor_loop_args& /*args*/, DeviceContext& ctx)
+{
+    ctx.gas_mirror   = nullptr;
+    ctx.gas_mirror_n = 0;
+}
+
+void DensitySpec::mode_d_prepare(DeviceContext& ctx, int n_active_total)
+{
+    ctx.gas_mirror   = nullptr;
+    ctx.gas_mirror_n = 0;
+#ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
+    const int ngas = N_gas;
+    /* Enforce O(N_active) scaling: only populate the N_gas mirror when the active
+     * set is at least 1/8 of local gas (N_gas <= 8 * n_active). */
+    if(ctx.host_only || !ctx.P || !ctx.CellP || ngas <= 0 ||
+       (long long)n_active_total * 8LL < (long long)ngas)
+    {
+        return;
+    }
+    if(ngas > g_density_hbm_gas_cap) {
+        if(g_density_hbm_gas) {
+            Kokkos::fence();
+            gizmo_gpu_free_device(g_density_hbm_gas);
+            g_density_hbm_gas = nullptr;
+            g_density_hbm_gas_cap = 0;
+        }
+        const size_t need_bytes = (size_t)ngas * sizeof(DensityHbmGasMirror);
+        if(!gizmo_device_has_room(need_bytes, 0.5)) {return;}
+        g_density_hbm_gas = (DensityHbmGasMirror *)
+            gizmo_gpu_alloc_device(need_bytes, "density_hbm_gas_mirror");
+        if(!g_density_hbm_gas) {return;}
+        g_density_hbm_gas_cap = ngas;
+    }
+    DensityHbmGasMirror *dst = g_density_hbm_gas;
+    const struct particle_data *p_src = ctx.P;
+    const struct gas_cell_data *c_src = ctx.CellP;
+    Kokkos::parallel_for("density_hbm_gas_mirror_build", Kokkos::RangePolicy<>(0, ngas),
+        KOKKOS_LAMBDA(int j) {
+            density_pack_gas_mirror_slot(dst[j], p_src[j], c_src[j]);
+        });
+    Kokkos::fence();
+    ctx.gas_mirror   = g_density_hbm_gas;
+    ctx.gas_mirror_n = ngas;
+#else
+    (void)n_active_total;
+#endif
+}
+
+void DensitySpec::mode_d_on_drifted(const DeviceContext& ctx, const int *drifted_idx, int n_drifted)
+{
+#ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
+    if(!ctx.gas_mirror || ctx.gas_mirror_n <= 0 || !drifted_idx || n_drifted <= 0 || !ctx.P || !ctx.CellP) {return;}
+    DensityHbmGasMirror *dst = g_density_hbm_gas;
+    const int ngas = ctx.gas_mirror_n;
+    const struct particle_data *p_src = ctx.P;
+    const struct gas_cell_data *c_src = ctx.CellP;
+    Kokkos::parallel_for("density_hbm_gas_mirror_patch", Kokkos::RangePolicy<>(0, n_drifted),
+        KOKKOS_LAMBDA(int k) {
+            const int j = drifted_idx[k];
+            if(j >= 0 && j < ngas) {
+                density_pack_gas_mirror_slot(dst[j], p_src[j], c_src[j]);
+            }
+        });
+    Kokkos::fence();
+#else
+    (void)ctx; (void)drifted_idx; (void)n_drifted;
+#endif
+}
+
 
 /* ====================================================================
  * after_iter — bisection convergence + radius update.

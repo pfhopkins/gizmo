@@ -92,12 +92,12 @@ void drift_extra_physics_P(int i, integertime tstart, integertime tend, double d
 KOKKOS_INLINE_FUNCTION
 void drift_particle_impl(int i, integertime time1, struct particle_data *pp,
                          struct gas_cell_data *cell, const struct DriftKickTableView *tables,
-                         const struct EosTableView *eos_tables)
+                         const struct EosTableView *eos_tables, int diag_idx = -1)
 {
     int j __attribute__((unused)); double dt_drift; integertime time0 = pp[i].Ti_current;
     if(time1 < time0)
     {
-        PRINT_WARNING("no prediction into past allowed: i=%d time0=%lld time1=%lld", i, (long long)time0, (long long)time1);
+        PRINT_WARNING("no prediction into past allowed: i=%d time0=%lld time1=%lld", (diag_idx >= 0 ? diag_idx : i), (long long)time0, (long long)time1);
         endrun(90001004);
         return;   /* graceful: skip the drift; bad-stop drains at the next phase poll */
     }

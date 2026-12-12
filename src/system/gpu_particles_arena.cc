@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <Kokkos_Core.hpp>
@@ -806,7 +807,8 @@ static void particle_storage_apply_placement(void *p, size_t nbytes, size_t part
  *  device reads and writes the records in place, while host loops find them in their own memory; the first attribute alone would
  *  also admit a software-managed path, which this storage is not meant for. Every other shared-space buffer is unchanged. Asked for
  *  on a GPU without both, the storage is refused by name rather than served from managed memory. */
-static void *system_particle_buffers[4] = {};
+struct SystemParticleBuffer { void *ptr; size_t bytes; };
+static SystemParticleBuffer system_particle_buffers[4] = {};
 
 /* The two device attributes the storage needs: access to pageable memory at all, and access through the host page tables (the
    hardware path over the coherent link, not a software-managed one); each is 1 or 0, -1 when it could not be read. */
@@ -844,17 +846,29 @@ static void *system_particle_alloc(size_t nbytes)
         return NULL;
     }
     const size_t page = (size_t) sysconf(_SC_PAGESIZE), rounded = ((nbytes + page - 1) / page) * page;
-    void *p = aligned_alloc(page, rounded);
-    if(!p) {return NULL;}
-    if(cuda_memory_advise(p, rounded, cudaMemAdviseSetPreferredLocation, cudaCpuDeviceId) != cudaSuccess) {free(p); return NULL;}
-    for(auto &slot : system_particle_buffers) {if(!slot) {slot = p; return p;}}
-    free(p);   /* more live particle arrays than the table holds: refuse rather than lose track of how to free one */
+    /* Demand-zeroed anonymous mapping: guarantees every page starts zero without faulting
+     * tens of GB of unused upper MaxPart headroom; live slots are first-touched on the rank's
+     * own core by IC read and resize_migrate_uvm memcpy, preserving NUMA locality. Note that
+     * physical commit is deferred to first touch, so over-subscribed MaxPart headroom can only
+     * fail via OS OOM if live particle growth actually touches beyond available RAM. */
+    void *p = mmap(NULL, rounded, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if(p == MAP_FAILED) {return NULL;}
+    if(cuda_memory_advise(p, rounded, cudaMemAdviseSetPreferredLocation, cudaCpuDeviceId) != cudaSuccess) {munmap(p, rounded); return NULL;}
+    for(auto &slot : system_particle_buffers) {if(!slot.ptr) {slot.ptr = p; slot.bytes = rounded; return p;}}
+    munmap(p, rounded);   /* more live particle arrays than the table holds: refuse rather than lose track of how to free one */
     return NULL;
 }
 
 static int system_particle_release(void *ptr)
 {
-    for(auto &slot : system_particle_buffers) {if(slot == ptr) {slot = NULL; free(ptr); return 1;}}
+    for(auto &slot : system_particle_buffers) {
+        if(slot.ptr == ptr) {
+            const size_t nbytes = slot.bytes;
+            slot.ptr = NULL; slot.bytes = 0;
+            munmap(ptr, nbytes);
+            return 1;
+        }
+    }
     return 0;
 }
 #endif
@@ -868,7 +882,6 @@ extern "C" void *gpu_particles_uvm_alloc(size_t nbytes, const char *label, size_
         void *sp = system_particle_alloc(nbytes);
         if(sp)
         {
-            memset(sp, 0, nbytes);   /* first touch on the host, so the pages start in system memory */
             particle_storage_placement_record(sp, PARTICLE_STORAGE_PLACEMENT_NONE);
             static int reported = 0;
             if(!reported && ThisTask == 0)

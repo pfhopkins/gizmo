@@ -791,9 +791,17 @@ void calculate_non_standard_physics(void)
        Restore the original code-units value before each sub-step so the CGS conversion isn't applied twice. */
     {
 #ifndef COOLING_OPERATOR_SPLIT
-        for(int idx : ActiveParticleList) {
-            if(P[idx].Type == 0 && P[idx].Mass > 0)
-                CellP[idx].Dt_Transport_Subcycle_Saved = CellP[idx].DtInternalEnergy;
+        {
+            const int n_act_cool = (int)ActiveParticleList.size();
+            const int *act_cool = ActiveParticleList.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act_cool))
+#endif
+            for(int _a = 0; _a < n_act_cool; _a++) {
+                const int idx = act_cool[_a];
+                if(P[idx].Type == 0 && P[idx].Mass > 0)
+                    CellP[idx].Dt_Transport_Subcycle_Saved = CellP[idx].DtInternalEnergy;
+            }
         }
 #endif
 #if defined(RT_CHEM_PHOTOION) && defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0)
@@ -801,9 +809,17 @@ void calculate_non_standard_physics(void)
 #endif
         cooling_parent_routine();
 #ifndef COOLING_OPERATOR_SPLIT
-        for(int idx : ActiveParticleList) {
-            if(P[idx].Type == 0 && P[idx].Mass > 0)
-                CellP[idx].DtInternalEnergy = CellP[idx].Dt_Transport_Subcycle_Saved;
+        {
+            const int n_act_cool = (int)ActiveParticleList.size();
+            const int *act_cool = ActiveParticleList.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act_cool))
+#endif
+            for(int _a = 0; _a < n_act_cool; _a++) {
+                const int idx = act_cool[_a];
+                if(P[idx].Type == 0 && P[idx].Mass > 0)
+                    CellP[idx].DtInternalEnergy = CellP[idx].Dt_Transport_Subcycle_Saved;
+            }
         }
 #endif
     }

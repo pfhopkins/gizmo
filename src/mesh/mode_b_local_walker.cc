@@ -440,6 +440,18 @@ void mode_b_walk_and_export(const double pos[3],
                      cand_out, &topleaf_map, &sink);
 }
 
+static uint64_t g_mode_b_tree_bound_epoch = 1;
+
+uint64_t mode_b_tree_bound_epoch(void)
+{
+    return __atomic_load_n(&g_mode_b_tree_bound_epoch, __ATOMIC_ACQUIRE);
+}
+
+void mode_b_tree_note_bound_change(void)
+{
+    __atomic_add_fetch(&g_mode_b_tree_bound_epoch, (uint64_t)1, __ATOMIC_RELEASE);
+}
+
 void mode_b_snapshot_topleaf_bounds(int leaf_node,
                                     unsigned int type_mask,
                                     double j_reach_scale,

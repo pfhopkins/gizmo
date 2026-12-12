@@ -4636,6 +4636,7 @@ int gizmo_gpu_device_memory(size_t *free_bytes, size_t *total_bytes)
 static const std::string g_gizmo_kokkos_finalize_lbl("gizmo_kokkos_finalize");
 static const std::string g_gizmo_kokkos_finalize_recover_lbl("gizmo_kokkos_finalize_recover");
 
+extern void density_hbm_gas_mirror_release(void);
 void gizmo_kokkos_finalize(void)
 {
     /* Idempotent: safe even if an early exit reaches here before init or twice. */
@@ -4683,6 +4684,8 @@ void gizmo_kokkos_finalize(void)
     nlr_mode_d_packet_workspace_release();
     nlr_mode_a_staging_release();
     nlr_mode_a_hbm_mirror_release();
+    gpu_kicks_release();
+    density_hbm_gas_mirror_release();
     gradients_dev_pool_release_all();
     hydro_force_device_ctx_pool_release();
     gx_top_leaf_map_release();

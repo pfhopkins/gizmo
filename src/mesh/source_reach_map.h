@@ -93,6 +93,8 @@ struct SourceReachSplitPrep {
 static constexpr long long SOURCE_REACH_SPLIT_MAX_LINEAR_WORK = 64;
 
 void source_reach_map_build_split_prep(SourceReachSplitPrep &prep, unsigned int type_mask, double j_reach_scale);
+int source_reach_map_split_prep_is_cached(unsigned int type_mask, double j_reach_scale);
+const SourceReachSplitPrep &source_reach_map_get_split_prep(unsigned int type_mask, double j_reach_scale);
 void source_reach_map_collect_j_side(const SourceReachSplitPrep &prep, int query_leaf, const double pos[3],
                                      std::vector<int> &out_leaves);
 long long source_reach_map_own_recv_count(int query_leaf);

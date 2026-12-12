@@ -375,15 +375,49 @@ struct DensityActiveState {
 #endif
 };
 
+/* Compact HBM gas neighbor cache for Mode-D GPU density walks: holds the exact
+ * fields read by DensitySpec::pair_kernel on gas neighbor j in ~64-72 B instead
+ * of scattered 1.1 KB P[j] + 1.8-3.6 KB CellP[j] AoS reads over NVLink-C2C / HBM. */
+#if (defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)) \
+    && !defined(DO_FLUID_ALTSPECIES_DRAG_CALCULATION) \
+    && !defined(CBE_INTEGRATOR_DUST) \
+    && !defined(SPHAV_CD10_VISCOSITY_SWITCH) \
+    && !defined(HYDRO_SPH) \
+    && !defined(HYDRO_MULTIFLUID) \
+    && !defined(KERNEL_SURFACE_VOLCORR_MATERIAL_AWARE) \
+    && !(defined(GENERAL_RELATIVITY) && (GR_METRIC > 0)) \
+    && !(defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION == 5) || (HYDRO_FIX_MESH_MOTION == 6)))
+#define GIZMO_DENSITY_MODE_D_HBM_MIRROR 1
+#endif
+
+struct DensityHbmGasMirror {
+    double Pos[3];
+    double Mass;
+    double VelPred[3];
+#ifdef SINGLE_STAR_TIMESTEPPING
+    double part_size;
+#endif
+    short int     timebin_eff;
+    unsigned char delay_pos;
+    unsigned char is_gas;
+};
+
+struct DensityDeviceContext : NeighborLoopDeviceContextBase {
+    const DensityHbmGasMirror *gas_mirror;
+    int                        gas_mirror_n;
+};
+
+void density_hbm_gas_mirror_release(void);
+
 /* NeighborData — j-side per-pair sidecar. Density has NO j-side writes
  * (verified §E inventory + design §1f static_assert), so NeighborData
- * is read-only pointers to the j-side P / CellP. neighbor_index is carried
- * only for diagnostics/assertions, not as an extra pair_kernel argument. */
+ * is read-only pointers to the j-side P / CellP (or compact HBM mirror). */
 struct DensityNeighborData {
-    struct particle_data *neighbor_particle;
-    struct gas_cell_data *neighbor_cell;     /* nullptr for non-gas / when no CellP */
-    Vec3<MyDouble>        pos_j;             /* from HBM leaf mirror on Mode D, or ctx.P[j].Pos */
-    int                   neighbor_index;    /* j; diagnostic / assertions */
+    struct particle_data       *neighbor_particle;
+    struct gas_cell_data       *neighbor_cell;     /* nullptr for non-gas / when no CellP */
+    const DensityHbmGasMirror  *gas_mirror;        /* non-null on Mode-D compact HBM path */
+    Vec3<MyDouble>              pos_j;             /* from HBM leaf mirror on Mode D, or ctx.P[j].Pos */
+    int                         neighbor_index;    /* j; diagnostic / assertions */
 };
 
 /* ============================================================================
@@ -466,7 +500,7 @@ struct DensitySpec {
      * AGS extends with need_wakeup_uvm; density's pure i-side accumulation
      * means
      * no per-call device-side scratch is needed. */
-    using DeviceContext = NeighborLoopDeviceContextBase;
+    using DeviceContext = DensityDeviceContext;
     /* ScatterData: required by runner contract. Density has no j-side
      * scatter (uses_ghost_writeback=false, pure i-side accumulation),
      * so NoScatter — the runner's empty marker type. */
@@ -1200,17 +1234,31 @@ struct DensitySpec {
         return a;
     }
 
-    /* load_neighbor — route ctx.P[j] / ctx.CellP[j] pointers.
-     *
-     * Density requests gas-only neighbors. Imported gas ghosts carry valid
-     * CellP state in the runner's active P/CellP view, so do not guard by
-     * local gas capacity here; doing so silently drops cross-rank gas
-     * neighbors. */
+    /* Mode-D compact HBM gas neighbor mirror lifecycle hooks. */
+    static void populate_device_context(const neighbor_loop_args& args, DeviceContext& ctx);
+    static void cleanup_device_context(const neighbor_loop_args& args, DeviceContext& ctx);
+    static void mode_d_prepare(DeviceContext& ctx, int n_active_total);
+    static void mode_d_on_drifted(const DeviceContext& ctx, const int *drifted_idx, int n_drifted);
+    static void mode_d_release(DeviceContext& ctx) { ctx.gas_mirror = nullptr; ctx.gas_mirror_n = 0; }
+
+    /* load_neighbor — route ctx.P[j] / ctx.CellP[j] pointers (or compact HBM gas mirror). */
     KOKKOS_INLINE_FUNCTION
-    static NeighborData load_neighbor(const NeighborLoopDeviceContextBase& ctx,
+    static NeighborData load_neighbor(const DeviceContext& ctx,
                                       int j, const IdentitySidecar& id,
                                       const ActiveData& active) {
         NeighborData n{};
+#ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
+        if(ctx.gas_mirror && j >= 0 && j < ctx.gas_mirror_n) {
+            const DensityHbmGasMirror &gm = ctx.gas_mirror[j];
+            n.gas_mirror     = &gm;
+            n.pos_j[0]       = (MyDouble)gm.Pos[0];
+            n.pos_j[1]       = (MyDouble)gm.Pos[1];
+            n.pos_j[2]       = (MyDouble)gm.Pos[2];
+            n.neighbor_index = j;
+            (void)id; (void)active;
+            return n;
+        }
+#endif
         n.neighbor_particle = &ctx.P[j];
         n.neighbor_cell     = (ctx.CellP && ctx.P[j].Type == 0)
                               ? &ctx.CellP[j] : nullptr;
@@ -1221,14 +1269,23 @@ struct DensitySpec {
     }
 
     /* Mode-D leaf-mirror overload: reuses the HBM-resident pos and type already loaded by
-     * NlrModeDReduceLeaf::visit, avoiding redundant xGMI reads of P[j].Type and P[j].Pos. */
+     * NlrModeDReduceLeaf::visit, and routes to DensityHbmGasMirror when armed. */
     KOKKOS_INLINE_FUNCTION
-    static NeighborData load_neighbor_from_mirror(const NeighborLoopDeviceContextBase& ctx,
+    static NeighborData load_neighbor_from_mirror(const DeviceContext& ctx,
                                                   int j, const IdentitySidecar& id,
                                                   const ActiveData& active,
                                                   const Vec3<MyDouble>& mirror_pos,
                                                   unsigned char mirror_type) {
         NeighborData n{};
+#ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
+        if(ctx.gas_mirror && j >= 0 && j < ctx.gas_mirror_n) {
+            n.gas_mirror     = &ctx.gas_mirror[j];
+            n.pos_j          = mirror_pos;
+            n.neighbor_index = j;
+            (void)id; (void)active; (void)mirror_type;
+            return n;
+        }
+#endif
         n.neighbor_particle = &ctx.P[j];
         n.neighbor_cell     = (ctx.CellP && mirror_type == 0)
                               ? &ctx.CellP[j] : nullptr;
@@ -1256,22 +1313,33 @@ struct DensitySpec {
                             const NeighborData& neighbor,
                             AccumData& accum, NoScatter& /*scatter*/,
                             const CallScalars& cs) {
-
-        struct particle_data       &Pj    = *neighbor.neighbor_particle;
-        struct gas_cell_data * const CellPj = neighbor.neighbor_cell;
-        /* j is always gas under neighbor_type_mask = (1u<<0); CellPj is
-         * non-null for every j the runner walks. The early-return below
-         * is a defensive sanity check, valid ONLY while neighbor_type_mask
-         * stays gas-only. If a future contributor widens the j-mask, this
-         * early return would silently drop non-gas neighbors instead of
-         * processing them — rewrite the body to handle non-gas j first,
-         * THEN drop the gate. */
-        if (CellPj == nullptr) return;
-
-#ifdef GALSF_SUBGRID_WINDS
-        if (CellPj->DelayTime > 0) { if (i_active.DelayTime <= 0) return; }
+#ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
+        const DensityHbmGasMirror * const gm = neighbor.gas_mirror;
 #endif
-        if (Pj.Mass <= 0) return;
+        struct particle_data       * const Pj_ptr = neighbor.neighbor_particle;
+        struct gas_cell_data       * const CellPj = neighbor.neighbor_cell;
+        /* j is always gas under neighbor_type_mask = (1u<<0). When the compact HBM gas
+         * mirror is armed (only in configs without extra j-side physics fields), read j
+         * fields from gm; otherwise read directly from Pj_ptr / CellPj through the same
+         * single-source-of-truth pair body. */
+        double mass_j;
+#ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
+        if (gm != nullptr) {
+            if (!gm->is_gas) return;
+#ifdef GALSF_SUBGRID_WINDS
+            if (gm->delay_pos && i_active.DelayTime <= 0) return;
+#endif
+            mass_j = gm->Mass;
+        } else
+#endif
+        {
+            if (CellPj == nullptr) return;
+#ifdef GALSF_SUBGRID_WINDS
+            if (CellPj->DelayTime > 0) { if (i_active.DelayTime <= 0) return; }
+#endif
+            mass_j = (double)Pj_ptr->Mass;
+        }
+        if (mass_j <= 0) return;
 
         /* Position delta with periodic wrap (legacy line 195-197). Uses cached HBM leaf-mirror pos on Mode D. */
         Vec3<double> dp;
@@ -1285,7 +1353,7 @@ struct DensitySpec {
         if (r2 >= h2) return;
 #if defined(GENERAL_RELATIVITY) && (GR_METRIC>0)
         {Vec3<double> pos_i = {(double)i_active.pos[0], (double)i_active.pos[1], (double)i_active.pos[2]};
-         if(gr_pair_crosses_excised_hole(pos_i, h, dp, (double)Pj.KernelRadius)) return;} /* a black hole lies between i and j */
+         if(gr_pair_crosses_excised_hole(pos_i, h, dp, (double)Pj_ptr->KernelRadius)) return;} /* a black hole lies between i and j */
 #endif
 
         /* Kernel evaluation (legacy line 200-204). */
@@ -1295,13 +1363,12 @@ struct DensitySpec {
         const double u = r * hinv;
         double wk, dwk;
         kernel_main(u, hinv3, hinv4, &wk, &dwk, 0);
-        const double mass_j = (double)Pj.Mass;
-        const double mj_wk  = mass_j * wk;
+        const double mj_wk = mass_j * wk;
 
 #ifdef DO_FLUID_ALTSPECIES_DRAG_CALCULATION
         int is_valid_fordrag = IS_PARTICLE_DRAGVALID(i_active.Type, i_active.FluidType);
 #ifdef HYDRO_MULTIFLUID
-        is_valid_fordrag = (is_valid_fordrag && neighbor.neighbor_particle->FluidType == FLUID_DEFAULT);
+        is_valid_fordrag = (is_valid_fordrag && Pj_ptr->FluidType == FLUID_DEFAULT);
 #endif
         if (is_valid_fordrag) {
             /* Cross-fluid ambient gas sampling for cross-fluid sources. */
@@ -1342,7 +1409,7 @@ struct DensitySpec {
         }
 #endif
 #ifdef HYDRO_MULTIFLUID
-        if (!same_lagrangian_fluid_id(i_active.FluidType, neighbor.neighbor_particle->FluidType)) return;
+        if (!same_lagrangian_fluid_id(i_active.FluidType, Pj_ptr->FluidType)) return;
 #endif
 
         /* Always-on accumulators (legacy line 206-217). */
@@ -1386,7 +1453,7 @@ struct DensitySpec {
                 accum.NV_T_face_weights[2] += wk * dp[2];
 #ifdef KERNEL_SURFACE_VOLCORR_MATERIAL_AWARE
                 {
-                    const double h_j = DMIN((double)Pj.KernelRadius, h); /* capped at i's own: one sparse cell (debris off a free surface) counts no more than a neighbour of i's spacing */
+                    const double h_j = DMIN((double)Pj_ptr->KernelRadius, h); /* capped at i's own: one sparse cell (debris off a free surface) counts no more than a neighbour of i's spacing */
                     double vol_j = h_j; for (int kd = 1; kd < NUMDIMS; ++kd) vol_j *= h_j;
                     accum.KernelVolume += wk * vol_j;
                     if (CellPj->CompositionType != i_active.CompositionType) {
@@ -1402,11 +1469,20 @@ struct DensitySpec {
                 accum.GradH_denom    += u * dwk;
 #endif
             }
-            /* Velocity delta (legacy line 240). j is always gas; CellP[j].VelPred valid. */
+            /* Velocity delta (legacy line 240). j is always gas. */
             Vec3<double> dv;
-            dv[0] = (double)i_active.Vel[0] - (double)CellPj->VelPred[0];
-            dv[1] = (double)i_active.Vel[1] - (double)CellPj->VelPred[1];
-            dv[2] = (double)i_active.Vel[2] - (double)CellPj->VelPred[2];
+#ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
+            if (gm != nullptr) {
+                dv[0] = (double)i_active.Vel[0] - gm->VelPred[0];
+                dv[1] = (double)i_active.Vel[1] - gm->VelPred[1];
+                dv[2] = (double)i_active.Vel[2] - gm->VelPred[2];
+            } else
+#endif
+            {
+                dv[0] = (double)i_active.Vel[0] - (double)CellPj->VelPred[0];
+                dv[1] = (double)i_active.Vel[1] - (double)CellPj->VelPred[1];
+                dv[2] = (double)i_active.Vel[2] - (double)CellPj->VelPred[2];
+            }
             /* SHEARBOX boundary velocity correction (no-op when not defined). */
             {
                 Vec3<MyDouble> pos_i_md;
@@ -1423,31 +1499,43 @@ struct DensitySpec {
             /* ============ density_evaluate_extra_physics_gas (inlined) ===========
              * Legacy at density_functions.h:103-179. Same `local->Type` gating
              * (Type!=0 vs Type==0) wraps the per-type physics. */
-            const double mj_dwk_r = mass_j * dwk / r;
-
             if (i_active.Type != 0) {
 #if defined(SINK_PARTICLES)
                 if (i_active.Type == 5) {
                     /* Read-only MIN reductions; the j-side SwallowID/SwallowTime/Sink_Ngb_Flag
                      * writes from the CPU path are sink_swk/sink_feed responsibilities,
                      * NOT density. */
-                    short int TimeBin_j = Pj.TimeBin;
-                    if (TimeBin_j < 0) { TimeBin_j = -TimeBin_j - 1; }
-                    /* A step truncated by a wake-up is shorter than its bin, so the bin over-reports how
-                     * long this neighbour runs and a sink stepping on it outruns its gas; unlike gas, a
-                     * sink cannot be woken to recover. Floor at the bin the actual step fits, stopping at
-                     * 1: bin 0 has zero length and reads as 'no neighbour', which would disable the limiter. */
+                    short int TimeBin_j;
+#ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
+                    if (gm != nullptr) {
+                        TimeBin_j = gm->timebin_eff;
+                    } else
+#endif
                     {
-                        const integertime dt_j = Pj.integertime_step();
+                        TimeBin_j = Pj_ptr->TimeBin;
+                        if (TimeBin_j < 0) { TimeBin_j = -TimeBin_j - 1; }
+                        /* A step truncated by a wake-up is shorter than its bin, so the bin over-reports how
+                         * long this neighbour runs and a sink stepping on it outruns its gas; unlike gas, a
+                         * sink cannot be woken to recover. Floor at the bin the actual step fits, stopping at
+                         * 1: bin 0 has zero length and reads as 'no neighbour', which would disable the limiter. */
+                        const integertime dt_j = Pj_ptr->integertime_step();
                         if (dt_j > 0) { while (TimeBin_j > 1 && GET_INTEGERTIME_FROM_TIMEBIN(TimeBin_j) > dt_j) { TimeBin_j--; } }
                     }
                     if (accum.Sink_TimeBinGasNeighbor > TimeBin_j) {
                         accum.Sink_TimeBinGasNeighbor = TimeBin_j;
                     }
   #if defined(SINGLE_STAR_TIMESTEPPING)
-                    double dr_eff_wtd = Pj.Get_Particle_Size();
+                    double dr_eff_wtd;
+#ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
+                    if (gm != nullptr) {
+                        dr_eff_wtd = gm->part_size;
+                    } else
+#endif
+                    {
+                        dr_eff_wtd = Pj_ptr->Get_Particle_Size();
+                    }
                     dr_eff_wtd = sqrt(dr_eff_wtd * dr_eff_wtd + r * r);
-                    if ((dr_eff_wtd < accum.Sink_dr_to_NearestGasNeighbor) && (Pj.Mass > 0)) {
+                    if (dr_eff_wtd < accum.Sink_dr_to_NearestGasNeighbor) {
                         accum.Sink_dr_to_NearestGasNeighbor = dr_eff_wtd;
                     }
   #endif
@@ -1464,9 +1552,9 @@ struct DensitySpec {
                  * (load_active applied cf_a2inv to GravAccel component only).
                  * Per-pair, subtract the j-side analogue inline. */
                 {
-                    const double gax_j = cs.common.cf_a2inv * (double)Pj.GravAccel[0] + (double)CellPj->HydroAccel[0];
-                    const double gay_j = cs.common.cf_a2inv * (double)Pj.GravAccel[1] + (double)CellPj->HydroAccel[1];
-                    const double gaz_j = cs.common.cf_a2inv * (double)Pj.GravAccel[2] + (double)CellPj->HydroAccel[2];
+                    const double gax_j = cs.common.cf_a2inv * (double)Pj_ptr->GravAccel[0] + (double)CellPj->HydroAccel[0];
+                    const double gay_j = cs.common.cf_a2inv * (double)Pj_ptr->GravAccel[1] + (double)CellPj->HydroAccel[1];
+                    const double gaz_j = cs.common.cf_a2inv * (double)Pj_ptr->GravAccel[2] + (double)CellPj->HydroAccel[2];
                     const double a0 = (double)i_active.Accel[0] - gax_j;
                     const double a1 = (double)i_active.Accel[1] - gay_j;
                     const double a2 = (double)i_active.Accel[2] - gaz_j;
@@ -1494,11 +1582,13 @@ struct DensitySpec {
             }
 
 #ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
+            const double mj_dwk_r = mass_j * dwk / r;
             accum.GradRho[0] += mj_dwk_r * dp[0];
             accum.GradRho[1] += mj_dwk_r * dp[1];
             accum.GradRho[2] += mj_dwk_r * dp[2];
 #endif
         } /* end r > 0 */
+        (void)cs;
     }
 };
 

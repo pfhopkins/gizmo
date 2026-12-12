@@ -2506,7 +2506,7 @@ void hydro_gradient_calc(void)
     const int *active_list_data = ActiveParticleList.data();
 #ifdef _OPENMP
     const int grad_chunk = gizmo_omp_particle_chunk((long long) n_active_total);
-#pragma omp parallel for schedule(dynamic, grad_chunk)
+#pragma omp parallel for schedule(dynamic, grad_chunk) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_active_total))
 #endif
     for(int aa = 0; aa < n_active_total; aa++) {
         int i = active_list_data[aa];

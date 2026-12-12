@@ -153,6 +153,12 @@ void mode_b_walk_and_export(const double pos[3],
 
 struct SourceReachSplitPrep;
 
+/* Monotonic epoch advanced whenever any standing-tree bound (len, vmax, divVmax,
+ * hmax_per_type, ti_current, or topology) mutates so split-prep caches never
+ * serve stale live node bounds. */
+uint64_t mode_b_tree_bound_epoch(void);
+void     mode_b_tree_note_bound_change(void);
+
 /* Bring remote top leaf `leaf_node` current at All.Ti_Current and snapshot its live geometry
  * and per-type symmetric reach bound for split symmetric export discovery. */
 void mode_b_snapshot_topleaf_bounds(int leaf_node,

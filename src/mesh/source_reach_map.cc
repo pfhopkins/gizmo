@@ -81,6 +81,20 @@ std::vector<int> g_leaf_to_own_slot;                     /* O(1) map leaf -> ind
 const ModeBTopleafMap *g_map = nullptr;
 integertime g_now_ti = -1;
 double g_now_drift = 0.0;
+uint64_t g_build_gen = 1;
+uint64_t g_stale_epoch = 1;
+
+struct SplitPrepCache {
+    SourceReachSplitPrep prep;
+    uint64_t build_gen = 0;
+    uint64_t stale_epoch = 0;
+    uint64_t bound_epoch = 0;
+    integertime ti_now = -1;
+    unsigned int type_mask = 0;
+    double j_reach_scale = -1.0;
+    int valid = 0;
+};
+SplitPrepCache g_split_prep_cache;
 
 /* Room the lists leave for a member's radius to rise other than by drift (the density update sets a new one at the time of the
  * build): a member is listed as if its radius were this factor larger, so a rise within it keeps the map valid.  Larger lists
@@ -609,6 +623,8 @@ void build_now(int usable)
         g_off_vol_censored = g_cur_vol_censored; g_cur_vol_censored = 0;
     }
     g_valid = 1;
+    g_build_gen++;
+    g_split_prep_cache.valid = 0;
     g_build_hmax_gen = force_hmax_refresh_generation();
     g_e_fresh = -1; g_E_decay = 0;
     const double t_build = MPI_Wtime() - t_call;
@@ -620,7 +636,7 @@ void build_now(int usable)
 } /* namespace */
 
 /* a tree build starts here, or the tree is freed: only a completed build or moment refresh re-arms the deferred build */
-void source_reach_map_invalidate(void) {g_valid = 0; g_tree_ti = -1; g_t_tree0 = MPI_Wtime();}
+void source_reach_map_invalidate(void) {g_valid = 0; g_build_gen++; g_split_prep_cache.valid = 0; g_tree_ti = -1; g_t_tree0 = MPI_Wtime();}
 
 
 void source_reach_map_build(int usable)
@@ -719,6 +735,8 @@ void source_reach_map_drop(void)
     /* Drop any cached map and disarm deferred builds at All.Ti_Current without altering
      * the open tree's timing/gate account (e.g. after Hermite corrector rewrites P[i].Pos). */
     release_all();
+    g_build_gen++;
+    g_split_prep_cache.valid = 0;
     g_tree_ti = -1;
 }
 
@@ -939,6 +957,42 @@ void source_reach_map_build_split_prep(SourceReachSplitPrep &prep, unsigned int 
     prep.valid = 1;
 }
 
+int source_reach_map_split_prep_is_cached(unsigned int type_mask, double j_reach_scale)
+{
+    if(!g_valid || !g_split_prep_cache.valid) {return 0;}
+    return (g_split_prep_cache.build_gen == g_build_gen &&
+            g_split_prep_cache.stale_epoch == __atomic_load_n(&g_stale_epoch, __ATOMIC_ACQUIRE) &&
+            g_split_prep_cache.bound_epoch == mode_b_tree_bound_epoch() &&
+            g_split_prep_cache.ti_now == All.Ti_Current &&
+            g_split_prep_cache.type_mask == type_mask &&
+            g_split_prep_cache.j_reach_scale == j_reach_scale) ? 1 : 0;
+}
+
+const SourceReachSplitPrep &source_reach_map_get_split_prep(unsigned int type_mask, double j_reach_scale)
+{
+    const uint64_t se = __atomic_load_n(&g_stale_epoch, __ATOMIC_ACQUIRE);
+    const uint64_t be = mode_b_tree_bound_epoch();
+    if(g_valid && g_split_prep_cache.valid &&
+       g_split_prep_cache.build_gen == g_build_gen &&
+       g_split_prep_cache.stale_epoch == se &&
+       g_split_prep_cache.bound_epoch == be &&
+       g_split_prep_cache.ti_now == All.Ti_Current &&
+       g_split_prep_cache.type_mask == type_mask &&
+       g_split_prep_cache.j_reach_scale == j_reach_scale)
+    {
+        return g_split_prep_cache.prep;
+    }
+    source_reach_map_build_split_prep(g_split_prep_cache.prep, type_mask, j_reach_scale);
+    g_split_prep_cache.build_gen     = g_build_gen;
+    g_split_prep_cache.stale_epoch   = __atomic_load_n(&g_stale_epoch, __ATOMIC_ACQUIRE);
+    g_split_prep_cache.bound_epoch   = mode_b_tree_bound_epoch();
+    g_split_prep_cache.ti_now        = All.Ti_Current;
+    g_split_prep_cache.type_mask     = type_mask;
+    g_split_prep_cache.j_reach_scale = j_reach_scale;
+    g_split_prep_cache.valid         = g_split_prep_cache.prep.valid;
+    return g_split_prep_cache.prep;
+}
+
 long long source_reach_map_own_recv_count(int query_leaf)
 {
     if(query_leaf < 0 || query_leaf >= (int) g_own.size()) {return 0;}
@@ -979,6 +1033,7 @@ int source_reach_map_mark_stale(int leaf)
     if(leaf < 0 || leaf >= (int) g_stale.size()) {return 0;}
     if(__atomic_exchange_n(&g_stale[leaf], (unsigned char) 1, __ATOMIC_RELAXED) == 0) {
         __atomic_fetch_add(&g_stale_count, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&g_stale_epoch, (uint64_t) 1, __ATOMIC_RELEASE);
         return 1;
     }
     return 0;
