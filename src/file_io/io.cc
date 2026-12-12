@@ -1536,6 +1536,12 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 #endif
             break;
 
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)
+        case IO_SINGLE_STAR_EVENT_BITS:
+            for(n = 0; n < pc; pindex++)
+                if(P[pindex].Type == type) {struct single_star_record r; single_star_record_get(P[pindex].StarIdx, &r); *ip_int++ = (int) r.event_bits; n++;}
+            break;
+#endif
         case IO_STAGE_PROTOSTAR:
 #ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
             for(n = 0; n < pc; pindex++)
@@ -1563,9 +1569,6 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
         case IO_SINGLE_STAR_BIRTH_Z:
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
         case IO_SINGLE_STAR_BIRTH_DENSITY:
-#ifdef GALSF_FB_MECHANICAL
-        case IO_SINGLE_STAR_EVENT_BITS:
-#endif
 #endif
             for(n = 0; n < pc; pindex++)
                 if(P[pindex].Type == type)
@@ -1574,9 +1577,6 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
                     double v = (blocknr == IO_SINGLE_STAR_DRAWN_MASS) ? r.M_drawn : r.Z_birth;
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
                     if(blocknr == IO_SINGLE_STAR_BIRTH_DENSITY) {v = r.rho_birth;}
-#ifdef GALSF_FB_MECHANICAL
-                    if(blocknr == IO_SINGLE_STAR_EVENT_BITS) {v = r.event_bits;}
-#endif
 #endif
                     *fp++ = (MyOutputFloat) v;
                     n++;
@@ -2347,6 +2347,9 @@ int get_bytes_per_blockelement(enum iofields blocknr, int mode)
         case IO_STAGE_PROTOSTAR:
         case IO_SPAWNED_EJECTA_ORIGIN:
         case IO_FLUIDTYPE:
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)
+        case IO_SINGLE_STAR_EVENT_BITS:
+#endif
             bytes_per_blockelement = sizeof(int);
             break;
 
@@ -2421,9 +2424,6 @@ int get_bytes_per_blockelement(enum iofields blocknr, int mode)
         case IO_SINGLE_STAR_BIRTH_Z:
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
         case IO_SINGLE_STAR_BIRTH_DENSITY:
-#ifdef GALSF_FB_MECHANICAL
-        case IO_SINGLE_STAR_EVENT_BITS:
-#endif
 #endif
 #endif
         case IO_LUM_SINGLESTAR:
@@ -2727,6 +2727,9 @@ int get_datatype_in_block(enum iofields blocknr)
         case IO_STAGE_PROTOSTAR:
         case IO_SPAWNED_EJECTA_ORIGIN:
         case IO_FLUIDTYPE:
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)
+        case IO_SINGLE_STAR_EVENT_BITS:
+#endif
             typekey = 0;		/* native int */
             break;
 

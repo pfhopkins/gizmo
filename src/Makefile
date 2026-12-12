@@ -1341,7 +1341,7 @@ ifeq (GALSF_RESOLVEDISM_STELLAR_TABLES,$(findstring GALSF_RESOLVEDISM_STELLAR_TA
 GPU_OBJS += galaxy_sf/stellar_evolution_tables.o
 OBJS     += galaxy_sf/stellar_tables_check.o
 INCL     += galaxy_sf/stellar_evolution_tables.h galaxy_sf/stellar_tables_view.h galaxy_sf/stella_tables_check.h
-ifeq (GALSF_FB_MECHANICAL,$(findstring GALSF_FB_MECHANICAL,$(CONFIGVARS)))
+ifneq (,$(filter GALSF_FB_MECHANICAL,$(CONFIGVARS)))
 OBJS     += galaxy_sf/single_star_feedback.o
 endif
 endif

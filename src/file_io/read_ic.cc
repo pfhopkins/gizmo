@@ -666,7 +666,7 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
             break;
 #ifdef GALSF_FB_MECHANICAL
         case IO_SINGLE_STAR_EVENT_BITS: /* fills an existing record; absent = alive */
-            for(n = 0; n < pc; n++) {double v = *fp++; if(P[offset + n].StarIdx > 0) {SingleStars.event_bits[single_star_slot(P[offset + n].StarIdx)] = (v == 1 || v == 2) ? (uint8_t) v : 0;}}
+            for(n = 0; n < pc; n++) {int v = *ip_int++; if(P[offset + n].StarIdx > 0) {SingleStars.event_bits[single_star_slot(P[offset + n].StarIdx)] = (v == 1 || v == 2) ? (uint8_t) v : 0;}}
             break;
 #endif
 #endif

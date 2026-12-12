@@ -99,9 +99,8 @@ void particle2in_addFB_fromstars(struct addFB_evaluate_data_in_ *in, int i, int 
 double mechanical_fb_calculate_eventrates(int i, double dt)
 {
 #if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM) && defined(GALSF_FB_MECHANICAL)
-    if(P[i].StarIdx > 0) {return single_star_eventrates(i, dt);} /* IMF-sampled single star: stellar-evolution tables */
-    P[i].SNe_ThisTimeStep = 0; return 0; /* a star without a record is no feedback source in a single-star build */
-#endif
+    return (P[i].StarIdx > 0) ? single_star_eventrates(i, dt) : 0; /* single stars by the tables; a star without a record is no source */
+#else
 #if defined(GALSF_FB_MECHANICAL) && defined(GALSF_FB_FIRE_STELLAREVOLUTION) // FIRE-specific stellar population version: separate calculation for SNe, stellar mass loss, R-process injection //
     double SNe_rate = mechanical_fb_calculate_eventrates_SNe(i,dt);
     mechanical_fb_calculate_eventrates_Winds(i,dt);
@@ -146,6 +145,7 @@ double mechanical_fb_calculate_eventrates(int i, double dt)
 #endif
 
     return 0;
+#endif
 }
 
 
