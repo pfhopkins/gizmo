@@ -769,7 +769,7 @@ void hydro_force(void)
             pre_hydro_force_ghost_pack,
             pre_hydro_force_ghost_unpack
         };
-        gizmo_hydro_corridor_refresh_ghost_values_compact("pre_hydro_force", &pre_hydro_rec);
+        gizmo_hydro_corridor_refresh_ghost_values_compact_active_gas("pre_hydro_force", &pre_hydro_rec);
     }
 #else
     gizmo_hydro_corridor_refresh_ghost_values("pre_hydro_force");
