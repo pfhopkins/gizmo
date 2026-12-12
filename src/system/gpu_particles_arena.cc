@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <Kokkos_Core.hpp>
@@ -806,7 +807,8 @@ static void particle_storage_apply_placement(void *p, size_t nbytes, size_t part
  *  device reads and writes the records in place, while host loops find them in their own memory; the first attribute alone would
  *  also admit a software-managed path, which this storage is not meant for. Every other shared-space buffer is unchanged. Asked for
  *  on a GPU without both, the storage is refused by name rather than served from managed memory. */
-static void *system_particle_buffers[4] = {};
+struct SystemParticleBuffer { void *ptr; size_t bytes; };
+static SystemParticleBuffer system_particle_buffers[4] = {};
 
 /* The two device attributes the storage needs: access to pageable memory at all, and access through the host page tables (the
    hardware path over the coherent link, not a software-managed one); each is 1 or 0, -1 when it could not be read. */
@@ -844,17 +846,29 @@ static void *system_particle_alloc(size_t nbytes)
         return NULL;
     }
     const size_t page = (size_t) sysconf(_SC_PAGESIZE), rounded = ((nbytes + page - 1) / page) * page;
-    void *p = aligned_alloc(page, rounded);
-    if(!p) {return NULL;}
-    if(cuda_memory_advise(p, rounded, cudaMemAdviseSetPreferredLocation, cudaCpuDeviceId) != cudaSuccess) {free(p); return NULL;}
-    for(auto &slot : system_particle_buffers) {if(!slot) {slot = p; return p;}}
-    free(p);   /* more live particle arrays than the table holds: refuse rather than lose track of how to free one */
+    /* Demand-zeroed anonymous mapping: guarantees every page starts zero without faulting
+     * tens of GB of unused upper MaxPart headroom; live slots are first-touched on the rank's
+     * own core by IC read and resize_migrate_uvm memcpy, preserving NUMA locality. Note that
+     * physical commit is deferred to first touch, so over-subscribed MaxPart headroom can only
+     * fail via OS OOM if live particle growth actually touches beyond available RAM. */
+    void *p = mmap(NULL, rounded, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if(p == MAP_FAILED) {return NULL;}
+    if(cuda_memory_advise(p, rounded, cudaMemAdviseSetPreferredLocation, cudaCpuDeviceId) != cudaSuccess) {munmap(p, rounded); return NULL;}
+    for(auto &slot : system_particle_buffers) {if(!slot.ptr) {slot.ptr = p; slot.bytes = rounded; return p;}}
+    munmap(p, rounded);   /* more live particle arrays than the table holds: refuse rather than lose track of how to free one */
     return NULL;
 }
 
 static int system_particle_release(void *ptr)
 {
-    for(auto &slot : system_particle_buffers) {if(slot == ptr) {slot = NULL; free(ptr); return 1;}}
+    for(auto &slot : system_particle_buffers) {
+        if(slot.ptr == ptr) {
+            const size_t nbytes = slot.bytes;
+            slot.ptr = NULL; slot.bytes = 0;
+            munmap(ptr, nbytes);
+            return 1;
+        }
+    }
     return 0;
 }
 #endif
@@ -868,7 +882,6 @@ extern "C" void *gpu_particles_uvm_alloc(size_t nbytes, const char *label, size_
         void *sp = system_particle_alloc(nbytes);
         if(sp)
         {
-            memset(sp, 0, nbytes);   /* first touch on the host, so the pages start in system memory */
             particle_storage_placement_record(sp, PARTICLE_STORAGE_PLACEMENT_NONE);
             static int reported = 0;
             if(!reported && ThisTask == 0)
@@ -1088,6 +1101,11 @@ static void *device_alloc_plain(size_t nbytes, const char *label)
     }
 }
 
+extern "C" void gizmo_gpu_free_shared(void *ptr)
+{
+    if(ptr) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ptr);}
+}
+
 /* Drain every kept block back to the device; returns 1 if any cached block was freed. */
 static int device_cache_drain_any(void)
 {
@@ -1235,6 +1253,7 @@ static void gizmo_gpu_free_device_impl(void *ptr, int do_fence)
 extern "C" void gizmo_gpu_free_device(void *ptr) {gizmo_gpu_free_device_impl(ptr, 1);}
 extern "C" void gizmo_gpu_free_device_unfenced(void *ptr) {gizmo_gpu_free_device_impl(ptr, 0);}
 extern "C" void gizmo_gpu_fence_device(void) {Kokkos::fence("gizmo_gpu_fence_device");}
+extern "C" int  gizmo_gpu_is_host_backend(void) {return gizmo_gpu_default_space_is_host() ? 1 : 0;}
 
 /* Host->device copy ordered on Kokkos::DefaultExecutionSpace (not across unrelated
    non-default streams). Callers using separate execution-space instances must fence
@@ -1395,6 +1414,126 @@ extern "C" int gizmo_gpu_copy_to_device_staged(void *dst_device, const void *src
     try { exec.fence("gizmo_gpu_copy_to_device_staged"); }
     catch(const std::exception &) {
         return fail_staged("gizmo_gpu_copy_to_device_staged: final fence failed", &exec);
+    }
+    return 1;
+}
+
+extern "C" int gizmo_gpu_copy_to_device_staged_batch(const struct gizmo_gpu_copy_region *regions, int n_regions)
+{
+    if(!regions || n_regions <= 0) {return 1;}
+    size_t total_bytes = 0;
+    for(int r = 0; r < n_regions; r++) {
+        if(regions[r].nbytes == 0) {continue;}
+        if(regions[r].nbytes > SIZE_MAX - total_bytes) {total_bytes = SIZE_MAX; break;}
+        total_bytes += regions[r].nbytes;
+    }
+    if(total_bytes == 0) {return 1;}
+    /* Small-size bypass: avoid triggering the first 64 MiB pinned staging allocation
+     * on tiny steps, and fall back cleanly on host-only / staging-OOM builds. */
+    if(total_bytes < COPY_STAGING_MIN_BYTES || !gizmo_gpu_copy_staging_ensure()) {
+        for(int r = 0; r < n_regions; r++) {
+            if(regions[r].nbytes == 0) {continue;}
+            if(!gizmo_gpu_copy_to_device_staged(regions[r].dst_device, regions[r].src_host, regions[r].nbytes)) {
+                return 0;
+            }
+        }
+        return 1;
+    }
+    Kokkos::DefaultExecutionSpace exec;
+    auto fail_batch = [&](const char *msg) -> int {
+        try {
+            exec.fence("gizmo_gpu_copy_to_device_staged_batch_err");
+        } catch(const std::exception &e) {
+            char fmsg[256];
+            snprintf(fmsg, sizeof(fmsg), "%s (recovery fence failed: %s)", msg, e.what());
+            gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+        }
+        if(g_copy_staging_ev_ready) {
+            g_copy_staging_ev[0].destroy();
+            g_copy_staging_ev[1].destroy();
+            g_copy_staging_ev_ready = 0;
+        }
+        gizmo_request_controlled_stop(90009001, msg, __FILE__, __LINE__, __FUNCTION__);
+        return 0;
+    };
+    int slot = 0;
+    size_t slot_used = 0;
+    int in_flight[2] = {0, 0};
+    int ev_ok[2] = {0, 0};
+    auto retire_slot = [&]() -> int {
+        if(slot_used == 0) {return 1;}
+        ev_ok[slot] = (g_copy_staging_ev_ready && g_copy_staging_ev[slot].record(exec) == 0) ? 1 : 0;
+        if(!ev_ok[slot]) {
+            try { exec.fence("gizmo_gpu_copy_to_device_staged_batch"); }
+            catch(const std::exception &) {
+                return fail_batch("gizmo_gpu_copy_to_device_staged_batch: fallback fence failed");
+            }
+        }
+        in_flight[slot] = ev_ok[slot];
+        slot ^= 1;
+        slot_used = 0;
+        return 1;
+    };
+    auto acquire_slot = [&]() -> int {
+        if(!in_flight[slot]) {return 1;}
+        if(ev_ok[slot]) {
+            if(g_copy_staging_ev[slot].synchronize() != 0) {
+                return fail_batch("gizmo_gpu_copy_to_device_staged_batch: event synchronize failed");
+            }
+        } else {
+            try { exec.fence("gizmo_gpu_copy_to_device_staged_batch"); }
+            catch(const std::exception &) {
+                return fail_batch("gizmo_gpu_copy_to_device_staged_batch: fence failed");
+            }
+        }
+        in_flight[slot] = 0;
+        ev_ok[slot] = 0;
+        return 1;
+    };
+    constexpr size_t kAlign = 64;
+    for(int r = 0; r < n_regions; r++) {
+        const size_t rbytes = regions[r].nbytes;
+        if(rbytes == 0) {continue;}
+        char *const dst_base = (char *) regions[r].dst_device;
+        const char *const src_base = (const char *) regions[r].src_host;
+        for(size_t off = 0; off < rbytes; ) {
+            const size_t aligned_used = (slot_used + (kAlign - 1)) & ~(kAlign - 1);
+            if(aligned_used >= g_copy_staging_slot_bytes) {
+                if(!retire_slot()) {return 0;}
+            } else {
+                slot_used = aligned_used;
+            }
+            if(slot_used == 0 && !acquire_slot()) {return 0;}
+            const size_t avail = g_copy_staging_slot_bytes - slot_used;
+            const size_t rem = rbytes - off;
+            const size_t n = (rem < avail) ? rem : avail;
+            char *const dst_s = (char *) g_copy_staging[slot] + slot_used;
+            const long npieces = (long) ((n + COPY_STAGING_PIECE_BYTES - 1) / COPY_STAGING_PIECE_BYTES);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(npieces > 1)
+#endif
+            for(long q = 0; q < npieces; q++) {
+                const size_t a = (size_t) q * COPY_STAGING_PIECE_BYTES;
+                const size_t m = (n - a < COPY_STAGING_PIECE_BYTES) ? n - a : COPY_STAGING_PIECE_BYTES;
+                memcpy(dst_s + a, src_base + off + a, m);
+            }
+            try {
+                Kokkos::deep_copy(exec,
+                                  Kokkos::View<char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(dst_base + off, n),
+                                  Kokkos::View<const char*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(dst_s, n));
+            } catch(const std::exception &) {
+                return fail_batch("gizmo_gpu_copy_to_device_staged_batch: staged H2D copy failed");
+            }
+            slot_used += n;
+            off += n;
+            if(slot_used >= g_copy_staging_slot_bytes) {
+                if(!retire_slot()) {return 0;}
+            }
+        }
+    }
+    try { exec.fence("gizmo_gpu_copy_to_device_staged_batch"); }
+    catch(const std::exception &) {
+        return fail_batch("gizmo_gpu_copy_to_device_staged_batch: final fence failed");
     }
     return 1;
 }

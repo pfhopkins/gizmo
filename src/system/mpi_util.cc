@@ -10,6 +10,11 @@
  */
 
 #include <mpi.h>
+#if defined(OPEN_MPI) && defined(__has_include)
+#if __has_include(<mpi-ext.h>)
+#include <mpi-ext.h>
+#endif
+#endif
 #include <string.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -22,10 +27,13 @@
    it. MPI_COMM_WORLD is split once by shared-memory node and the result is kept for
    the run, so anything that needs node-scoped grouping (node count, per-node memory
    aggregation) uses the same single communicator rather than re-splitting. */
-MPI_Comm GizmoNodeComm      = MPI_COMM_NULL;
+MPI_Comm GizmoNodeComm       = MPI_COMM_NULL;
+MPI_Comm GizmoNodeLeaderComm = MPI_COMM_NULL;
 int      GizmoNodeRankOfTask = 0;   /* this task's rank within its node */
 int      GizmoRanksThisNode  = 1;   /* MPI tasks sharing this node */
 int      GizmoNodeCount      = 1;   /* number of distinct shared-memory nodes */
+int      GizmoHierCommEnabled = 0;  /* communicator-wide: >1 nodes AND >1 rank on at least one node */
+int      GizmoMpiGpuDirectEnabled = 0; /* communicator-wide: discrete GPU backend + verified GPU-aware MPI runtime */
 
 /** Build the persistent node-local communicator and its derived counts. The first
     (initializing) call is COLLECTIVE over MPI_COMM_WORLD -- it does an Allreduce to
@@ -40,6 +48,89 @@ void gizmo_node_comm_init(void)
     MPI_Comm_size(GizmoNodeComm, &GizmoRanksThisNode);
     int is_node_lead = (GizmoNodeRankOfTask == 0) ? 1 : 0;
     MPI_Allreduce(&is_node_lead, &GizmoNodeCount, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Comm_split(MPI_COMM_WORLD, is_node_lead ? 0 : MPI_UNDEFINED, ThisTask, &GizmoNodeLeaderComm);
+    if(GizmoNodeLeaderComm != MPI_COMM_NULL) {
+        gizmo_mpi_set_failfast_errhandler(GizmoNodeLeaderComm);
+    }
+    GizmoHierCommEnabled = (GizmoNodeCount > 1 && NTask > GizmoNodeCount) ? 1 : 0;
+
+    int local_gpu_mpi = 0;
+    if(gizmo_gpu_is_host_backend() == 0) {
+#if defined(CRAY_MPICH_VERSION)
+        const char *env = getenv("MPICH_GPU_SUPPORT_ENABLED");
+        if(env && env[0] == '1' && env[1] == '\0') {local_gpu_mpi = 1;}
+#elif defined(MPIX_CUDA_AWARE_SUPPORT) && MPIX_CUDA_AWARE_SUPPORT
+        if(MPIX_Query_cuda_support() == 1) {local_gpu_mpi = 1;}
+#endif
+    }
+    MPI_Allreduce(&local_gpu_mpi, &GizmoMpiGpuDirectEnabled, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+}
+
+int gizmo_mpi_gpu_direct_enabled(void)
+{
+    return GizmoMpiGpuDirectEnabled;
+}
+
+/** Node-hierarchical in-place MPI_SUM allreduce for int arrays (zero scratch, bit-exact
+    integer sum, communicator-wide gate safe on heterogeneous node layouts including
+    singleton nodes, size_t-chunked <= INT_MAX). Falls back cleanly to flat MPI_Allreduce
+    for small buffers or single-node / 1-rank-per-node runs. */
+void gizmo_mpi_allreduce_sum_hier_int_inplace(int *buf, size_t count)
+{
+    if(count == 0) {return;}
+    const size_t max_chunk = (size_t)INT_MAX;
+    if(!GizmoHierCommEnabled || GizmoNodeComm == MPI_COMM_NULL || count < 16384u) {
+        for(size_t off = 0; off < count; ) {
+            const size_t rem = count - off;
+            const int chunk = (int)((rem > max_chunk) ? max_chunk : rem);
+            MPI_Allreduce(MPI_IN_PLACE, buf + off, chunk, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+            off += (size_t)chunk;
+        }
+        return;
+    }
+    for(size_t off = 0; off < count; ) {
+        const size_t rem = count - off;
+        const int chunk = (int)((rem > max_chunk) ? max_chunk : rem);
+        if(GizmoNodeRankOfTask == 0) {
+            MPI_Reduce(MPI_IN_PLACE, buf + off, chunk, MPI_INT, MPI_SUM, 0, GizmoNodeComm);
+            MPI_Allreduce(MPI_IN_PLACE, buf + off, chunk, MPI_INT, MPI_SUM, GizmoNodeLeaderComm);
+        } else {
+            MPI_Reduce(buf + off, NULL, chunk, MPI_INT, MPI_SUM, 0, GizmoNodeComm);
+        }
+        MPI_Bcast(buf + off, chunk, MPI_INT, 0, GizmoNodeComm);
+        off += (size_t)chunk;
+    }
+}
+
+/** Node-hierarchical in-place MPI_SUM allreduce for float arrays (zero scratch,
+    communicator-wide gate safe on heterogeneous node layouts including singleton nodes,
+    size_t-chunked <= INT_MAX). Cuts inter-node collective traffic by RanksPerNode x
+    for large multi-node float reductions such as domain_sumCost_ex. */
+void gizmo_mpi_allreduce_sum_hier_float_inplace(float *buf, size_t count)
+{
+    if(count == 0) {return;}
+    const size_t max_chunk = (size_t)INT_MAX;
+    if(!GizmoHierCommEnabled || GizmoNodeComm == MPI_COMM_NULL || count < 16384u) {
+        for(size_t off = 0; off < count; ) {
+            const size_t rem = count - off;
+            const int chunk = (int)((rem > max_chunk) ? max_chunk : rem);
+            MPI_Allreduce(MPI_IN_PLACE, buf + off, chunk, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
+            off += (size_t)chunk;
+        }
+        return;
+    }
+    for(size_t off = 0; off < count; ) {
+        const size_t rem = count - off;
+        const int chunk = (int)((rem > max_chunk) ? max_chunk : rem);
+        if(GizmoNodeRankOfTask == 0) {
+            MPI_Reduce(MPI_IN_PLACE, buf + off, chunk, MPI_FLOAT, MPI_SUM, 0, GizmoNodeComm);
+            MPI_Allreduce(MPI_IN_PLACE, buf + off, chunk, MPI_FLOAT, MPI_SUM, GizmoNodeLeaderComm);
+        } else {
+            MPI_Reduce(buf + off, NULL, chunk, MPI_FLOAT, MPI_SUM, 0, GizmoNodeComm);
+        }
+        MPI_Bcast(buf + off, chunk, MPI_FLOAT, 0, GizmoNodeComm);
+        off += (size_t)chunk;
+    }
 }
 
 /** Number of unique -nodes- (shared memory machine structures), not MPI tasks, on
