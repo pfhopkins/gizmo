@@ -2292,6 +2292,11 @@ void read_parameter_file(char *fname)
         strcap[nt] = sizeof(All.StellarTablesFile);
         id[nt++] = STRING;
 #endif
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+        strcpy(tag[nt], "PhotoionMaxSearchRadius");
+        addr[nt] = &All.PhotoionMaxSearchRadius;
+        id[nt++] = REAL;
+#endif
 
 #ifdef NUCLEAR_NETWORK
         strcpy(tag[nt], "NuclearNetworkDataFile");
@@ -3497,6 +3502,9 @@ void read_parameter_file(char *fname)
 #endif
 #ifdef GALSF_FB_FIRE_RT_LOCALRP
                 if(strcmp("WindMomentumLoading",tag[i])==0) {*((double *)addr[i])=1; printf("Tag %s (%s) not set in parameter file: defaulting to standard stellar-evolution-defaults (=%g) \n",tag[i],alternate_tag[i],All.RP_Local_Momentum_Renormalization); continue;}
+#endif
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+                if(strcmp("PhotoionMaxSearchRadius",tag[i])==0) {*((double *)addr[i])=0.05; printf("Tag %s not set in parameter file: defaulting to %g physical kpc \n",tag[i],All.PhotoionMaxSearchRadius); continue;}
 #endif
 #ifdef GALSF_FB_FIRE_RT_HIIHEATING
                 if(strcmp("HIIRegion_fLum_Coupled",tag[i])==0) {*((double *)addr[i])=1; printf("Tag %s (%s) not set in parameter file: defaulting to standard stellar-evolution-defaults (=%g) \n",tag[i],alternate_tag[i],All.HIIRegion_fLum_Coupled); continue;}

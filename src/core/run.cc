@@ -767,6 +767,9 @@ void calculate_non_standard_physics(void)
 #endif
     gizmo_exit_bad_stop_if_requested("run:after_rt_nonflux"); cpu_charge(CPU_RTNONFLUXOPS, measure_time());
 #endif // RADTRANSFER block
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+    photoionization_per_direction(); cpu_charge(CPU_HIIHEATING, measure_time()); /* fronts of the single stars active on this step */
+#endif
 
 #ifdef TRANSPORT_SUBCYCLE
     /* Build the topology the subcycle consumes (active list + gas ghost pool +
