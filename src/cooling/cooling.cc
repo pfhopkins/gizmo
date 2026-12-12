@@ -984,14 +984,21 @@ void cooling_parent_routine(void)
             for(size_t k = b0; k < b1; k++) {
                 const int i = act_ptr[k];
                 if(P[i].Type != 0 || P[i].Mass <= 0) {continue;}
-#if !defined(CHIMES) && !defined(COOL_GRACKLE) && !defined(TRANSPORT_SUBCYCLE_COOLING)
-                CellP[i].CoolWorkIters = 0;
-#endif
 #ifdef EOS_TYPES_DEFAULTGAS_AND_SOLIDS
-                if(eos_branch_of(CellP[i].CompositionType) != EOS_BRANCH_NONE) {continue;}
+                if(eos_branch_of(CellP[i].CompositionType) != EOS_BRANCH_NONE) {
+#if !defined(CHIMES) && !defined(COOL_GRACKLE) && !defined(TRANSPORT_SUBCYCLE_COOLING)
+                    CellP[i].CoolWorkIters = 0;
+#endif
+                    continue;
+                }
 #endif
 #ifdef GALSF_EFFECTIVE_EQS
-                if((CellP[i].Density*All.cf_a3inv > All.PhysDensThresh) && ((All.ComovingIntegrationOn==0) || (CellP[i].Density>=All.OverDensThresh))) {continue;}
+                if((CellP[i].Density*All.cf_a3inv > All.PhysDensThresh) && ((All.ComovingIntegrationOn==0) || (CellP[i].Density>=All.OverDensThresh))) {
+#if !defined(CHIMES) && !defined(COOL_GRACKLE) && !defined(TRANSPORT_SUBCYCLE_COOLING)
+                    CellP[i].CoolWorkIters = 0;
+#endif
+                    continue;
+                }
 #endif
                 ci_ptr[b0 + w++] = i;
             }
@@ -1020,17 +1027,25 @@ void cooling_parent_routine(void)
         for (int i : ActiveParticleList)
         {
             if(P[i].Type != 0 || P[i].Mass <= 0) {continue;}
-#if !defined(CHIMES) && !defined(COOL_GRACKLE) && !defined(TRANSPORT_SUBCYCLE_COOLING)
-            CellP[i].CoolWorkIters = 0;
-#endif
 #ifdef EOS_TYPES_DEFAULTGAS_AND_SOLIDS
-            if(eos_branch_of(CellP[i].CompositionType) != EOS_BRANCH_NONE) {continue;} /* a solid material of a gas+solid build is not gas: no gas cooling or chemistry (its hydro work is applied in the kick) */
+            if(eos_branch_of(CellP[i].CompositionType) != EOS_BRANCH_NONE) {
+#if !defined(CHIMES) && !defined(COOL_GRACKLE) && !defined(TRANSPORT_SUBCYCLE_COOLING)
+                CellP[i].CoolWorkIters = 0;
+#endif
+                continue;} /* a solid material of a gas+solid build is not gas: no gas cooling or chemistry (its hydro work is applied in the kick) */
 #endif
 #ifdef GALSF_EFFECTIVE_EQS
-            if((CellP[i].Density*All.cf_a3inv > All.PhysDensThresh) && ((All.ComovingIntegrationOn==0) || (CellP[i].Density>=All.OverDensThresh))) {continue;} /* no cooling for effective-eos star-forming particles */
+            if((CellP[i].Density*All.cf_a3inv > All.PhysDensThresh) && ((All.ComovingIntegrationOn==0) || (CellP[i].Density>=All.OverDensThresh))) {
+#if !defined(CHIMES) && !defined(COOL_GRACKLE) && !defined(TRANSPORT_SUBCYCLE_COOLING)
+                CellP[i].CoolWorkIters = 0;
+#endif
+                continue;} /* no cooling for effective-eos star-forming particles */
 #endif
 #ifdef GALSF_FB_TURNOFF_COOLING
             if(CellP[i].DelayTimeCoolingSNe > 0) { /* no cooling for particles marked in delayed cooling */
+#if !defined(CHIMES) && !defined(COOL_GRACKLE) && !defined(TRANSPORT_SUBCYCLE_COOLING)
+                CellP[i].CoolWorkIters = 0;
+#endif
 #if defined(RT_INFRARED) && !defined(COOLING_OPERATOR_SPLIT)
                 CellP[i].InternalEnergy += CellP[i].InternalEnergy_FromIR_Pending; CellP[i].InternalEnergyPred += CellP[i].InternalEnergy_FromIR_Pending; CellP[i].InternalEnergy_FromIR_Pending = 0; set_eos_pressure(i, P, CellP); /* with cooling off there is nothing to balance the absorbed IR against: heat the gas directly */
 #endif
@@ -2271,6 +2286,37 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
     const double Tdust_entry = cell[target].Dust_Temperature; /* the dust solve starts from the stored dust temperature and writes its answer back: each trial energy starts it from the start-of-step value, not from the previous trial's */
 #endif
     int rootfind_evals = 0;
+    CoolingCRHeatCache cr_heat_cache = {};
+    if(target >= 0) {
+        cr_heat_cache.cell_valid = 1;
+        cr_heat_cache.T_cmb_radeff = get_background_radiation_temperature_for_emission_corrections(target, cell);
+        cr_heat_cache.local_gammamultiplier = return_local_gammamultiplier(target, cell);
+#if defined(COOL_LOW_TEMPERATURES)
+        cr_heat_cache.column_cgs = evaluate_NH_from_GradRho(cell[target].Gradients.Density, pp[target].KernelRadius, cell[target].Density, pp[target].NumNgb, 1, target, pp) * UNIT_SURFDEN_IN_CGS;
+        cr_heat_cache.gradv_norm_kms_pc = cell[target].velocity_gradient_norm() * UNIT_VEL_IN_KMS / UNIT_LENGTH_IN_PC;
+#endif
+#if defined(RT_INFRARED)
+        cr_heat_cache.surface_density_fromcenter = 0.5 * (cell[target].Density * All.cf_a3inv) * (pp[target].Get_Particle_Size() * All.cf_atime);
+        rt_ir_gas_cell_state_init(target, pp, cell, &cr_heat_cache.ir_gas_st);
+#if defined(COOL_LOW_TEMPERATURES)
+        cr_heat_cache.dust_dE_inv = dust_dE_cooling_make_cell_invariants(target, pp, cell);
+#endif
+#endif
+#if defined(RT_CHEM_PHOTOION)
+        cooling_rt_photoion_band_sums(target, cell,
+                                      &cr_heat_cache.rt_ion_sums[0],
+                                      &cr_heat_cache.rt_ion_sums[1],
+                                      &cr_heat_cache.rt_ion_sums[2],
+                                      &cr_heat_cache.neb_ion_local,
+                                      cr_heat_cache.rt_ion_n_gamma);
+#endif
+    }
+#if (defined(COSMIC_RAY_FLUID) || defined(COSMIC_RAY_SUBGRID_LEBRON)) && (N_CR_PARTICLE_BINS > 2) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
+    if(target >= 0) {
+        CR_gas_heating_precompute(target, nHcgs, pp, cell, &cr_heat_cache.had_sum, &cr_heat_cache.coul_sum);
+        cr_heat_cache.valid = 1;
+    }
+#endif
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
     do {
 #endif
@@ -2316,37 +2362,6 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
 #else
     const double hydro_du_to_e_2T = f_e_2T * hydro_du_2T;
 #endif
-#endif
-    CoolingCRHeatCache cr_heat_cache = {};
-    if(target >= 0) {
-        cr_heat_cache.cell_valid = 1;
-        cr_heat_cache.T_cmb_radeff = get_background_radiation_temperature_for_emission_corrections(target, cell);
-        cr_heat_cache.local_gammamultiplier = return_local_gammamultiplier(target, cell);
-#if defined(COOL_LOW_TEMPERATURES)
-        cr_heat_cache.column_cgs = evaluate_NH_from_GradRho(cell[target].Gradients.Density, pp[target].KernelRadius, cell[target].Density, pp[target].NumNgb, 1, target, pp) * UNIT_SURFDEN_IN_CGS;
-        cr_heat_cache.gradv_norm_kms_pc = cell[target].velocity_gradient_norm() * UNIT_VEL_IN_KMS / UNIT_LENGTH_IN_PC;
-#endif
-#if defined(RT_INFRARED)
-        cr_heat_cache.surface_density_fromcenter = 0.5 * (cell[target].Density * All.cf_a3inv) * (pp[target].Get_Particle_Size() * All.cf_atime);
-        rt_ir_gas_cell_state_init(target, pp, cell, &cr_heat_cache.ir_gas_st);
-#if defined(COOL_LOW_TEMPERATURES)
-        cr_heat_cache.dust_dE_inv = dust_dE_cooling_make_cell_invariants(target, pp, cell);
-#endif
-#endif
-#if defined(RT_CHEM_PHOTOION)
-        cooling_rt_photoion_band_sums(target, cell,
-                                      &cr_heat_cache.rt_ion_sums[0],
-                                      &cr_heat_cache.rt_ion_sums[1],
-                                      &cr_heat_cache.rt_ion_sums[2],
-                                      &cr_heat_cache.neb_ion_local,
-                                      cr_heat_cache.rt_ion_n_gamma);
-#endif
-    }
-#if (defined(COSMIC_RAY_FLUID) || defined(COSMIC_RAY_SUBGRID_LEBRON)) && (N_CR_PARTICLE_BINS > 2) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
-    if(target >= 0) {
-        CR_gas_heating_precompute(target, nHcgs, pp, cell, &cr_heat_cache.had_sum, &cr_heat_cache.coul_sum);
-        cr_heat_cache.valid = 1;
-    }
 #endif
     double last_u_eval = -1.0;
     int cool_evals = 0;
@@ -2505,6 +2520,7 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
         } else {u = u_min;}
     }
 
+    rootfind_evals += cool_evals; /* accumulate rootfind-only evaluations across retry attempts (exclude consistency re-eval below) */
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
     if(shock_debit.energy > 0. && u <= u_min) {
         // Retry without payment before committing the floor-limited thermal state.
@@ -2514,7 +2530,6 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
         continue;
     }
 #endif
-    rootfind_evals = cool_evals; /* snapshot rootfind-only evaluations (exclude post-solve consistency re-eval below) */
 #if defined(RADTRANSFER) || defined(RT_INFRARED) || defined(OUTPUT_DUST_TEMPERATURE) || defined(OUTPUT_COOLRATE_DETAIL) || defined(OUTPUT_MOLECULAR_FRACTION)
     /* Ensure RT/dust/diagnostic cooling side effects (Dust_Temperature, Radiation_Temperature_CoolingWeighted,
        Lambda_RadiativeCooling_toRHDBins[], and optional cooling-rate/molecular diagnostics) correspond to
@@ -5404,7 +5419,8 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
         } else {
             /* Non-streamed fallback: drain stream, check warn flags, then read back g_kick_dev_dyn
              * in bounded (<= 8 MiB) chunks using the pageable host chunk buffer pre-allocated in
-             * prepare (avoiding any full-n_rows host allocation after device ownership). */
+             * prepare via gizmo_gpu_copy_from_device_staged() (bounded direct D2H with checked
+             * recovery fencing when pinned staging is unavailable, avoiding any full-n_rows alloc). */
             Kokkos::DefaultExecutionSpace exec;
             int pre_copy_err = 0;
             try {
@@ -5551,6 +5567,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
      * separate scan (preserving invalid-export sentinel writes on rejected kick rows). */
     int any_split = 0;
     int any_oob = 0;
+    int any_bad_idx = 0;
     int q_exp_cnt = 0;
     try {
         g_kick_cell_idx.resize((size_t)n_rows_all);
@@ -5562,7 +5579,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
     int *cidx_ptr = g_kick_cell_idx.data();
     uint8_t *is_exp_p = check_exp ? g_kick_is_exp_scratch.data() : nullptr;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(|:any_split,any_oob) reduction(+:q_exp_cnt) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows_all))
+#pragma omp parallel for schedule(static) reduction(|:any_split,any_oob,any_bad_idx) reduction(+:q_exp_cnt) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows_all))
 #endif
     for(int aa = 0; aa < n_rows_all; aa++) {
         const int i = active_indices[aa];
@@ -5571,7 +5588,21 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
             is_exp_p[aa] = e;
             q_exp_cnt += (int)e;
         }
-        if(i < 0 || P_host[i].Type != 0 || !(P_host[i].Mass > 0)) {
+        if(i < 0) {
+            cidx_ptr[aa] = -1;
+            continue;
+        }
+        if(i >= NumPart) {
+            any_bad_idx |= 1;
+            cidx_ptr[aa] = -1;
+            continue;
+        }
+        if(P_host[i].Type != 0 || !(P_host[i].Mass > 0)) {
+            cidx_ptr[aa] = -1;
+            continue;
+        }
+        if(i >= N_gas) {
+            any_bad_idx |= 1;
             cidx_ptr[aa] = -1;
             continue;
         }
@@ -5588,6 +5619,12 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
         }
 #endif
         cidx_ptr[aa] = i;
+    }
+    if(any_bad_idx) {
+        gizmo_request_controlled_stop(7718, "transport_substep_kick_hbm_prepare: out-of-range active particle index",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        transport_substep_kick_hbm_device_release();
+        return 0;
     }
     if(any_split || any_oob) {
         transport_substep_kick_hbm_device_release();
