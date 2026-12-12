@@ -3641,6 +3641,9 @@ void read_parameter_file(char *fname)
 #ifdef GALSF_FB_FIRE_AGE_TRACERS_CUSTOM
         errorFlag += read_agetracerlist(All.AgeTracerListFilename);
 #endif
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+        if(!(All.PhotoionMaxSearchRadius > 0)) {printf("ERROR. PhotoionMaxSearchRadius must be positive (physical kpc): it is the limit of every source's search sphere.\n"); errorFlag = 1;}
+#endif
 
         if(All.OutputListOn && errorFlag == 0) {errorFlag += read_outputlist(All.OutputListFilename);} else {All.OutputListLength = 0;}
     }

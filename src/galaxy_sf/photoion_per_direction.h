@@ -40,7 +40,7 @@ static int pi_healpix_pixel(double x, double y, double z)
     return (z > 0) ? (int)(2 * ir * (ir - 1) + ip) : (int)(12 - 2 * ir * (ir + 1) + ip);
 }
 
-/* cell j seen from source s: radius, pixel, bill alpha_B n_e n_H V [1/s]; 0 outside the search sphere */
+/* cell j seen from source s: radius, pixel, bill alpha_B X_H^2 rho m / m_p^2 [1/s] (hydrogen fully ionised at the constant HYDROGEN_MASSFRAC, no helium electrons); 0 outside the search sphere */
 KOKKOS_INLINE_FUNCTION
 static int pi_cell(const PiSourceIn& s, const struct particle_data& Pj, const struct gas_cell_data *Cj, const PiCallScalars& cs, double *r, int *pix, double *bill)
 {
@@ -58,7 +58,7 @@ static int pi_cell(const PiSourceIn& s, const struct particle_data& Pj, const st
     *bill = cs.bill_fac * (double)Cj->Density * (double)Pj.Mass;
     return (*bill > 0);
 }
-KOKKOS_INLINE_FUNCTION static long long pi_sat_add(long long a, long long b) {long long c = a + b; return (c > PI_BIN_MAX) ? PI_BIN_MAX : c;}
+KOKKOS_INLINE_FUNCTION static long long pi_sat_add(long long a, long long b) {return (a >= PI_BIN_MAX - b) ? PI_BIN_MAX : a + b;} /* a, b in [0, PI_BIN_MAX]: no overflow */
 struct PiHistSpec {
     static constexpr const char *loop_name = "photoion_per_direction_histogram";
     static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::BitwiseReadonly; /* reads the cells, writes only its own sums */
@@ -67,7 +67,7 @@ struct PiHistSpec {
     static constexpr mode_b_radius_policy_t radius_policy      = MODE_B_RADIUS_DEFAULT;
     static constexpr WritePattern  write_pattern   = WritePattern::ActiveReduceOnly;
     static constexpr SidxCacheKind sidx_cache_kind = SidxCacheKind::GasOnly;
-    static constexpr bool needs_live_neighbours = true, keeps_neighbour_mass_positive = true; /* evaluated where the cell lives */
+    static constexpr bool needs_live_neighbours = true; /* only to be evaluated where the cell lives (its current density); the kernel changes no state */
     static constexpr bool uses_ghost_writeback = false, uses_ghost_write_detector = false;
     using CallScalars = PiCallScalars; using ActiveData = PiActiveState; using NeighborData = PiNeighborData; using DeviceContext = PiDeviceContext;
     using AccumData = PiHistOut; using ScatterData = NoScatter; using IdentityFields = NoIdentity; using IterControl = NotIterative;
@@ -83,8 +83,7 @@ struct PiHistSpec {
     KOKKOS_INLINE_FUNCTION
     static ActiveData load_active(const DeviceContext& dctx, int active_slot, int i, double h_search, const CallScalars&) {
         ActiveData a{};
-        if(dctx.per_active_local != nullptr) {a.src = dctx.per_active_local[active_slot];}
-        else {for(int k = 0; k < 3; k++) {a.src.Pos[k] = (double)dctx.P[i].Pos[k];} a.src.R = h_search;}
+        if(dctx.per_active_local != nullptr) {a.src = dctx.per_active_local[active_slot];} /* not staged: R = 0, no cell is seen */
         a.pos = a.src.Pos; a.h_search = a.src.R;
         return a;
     }
