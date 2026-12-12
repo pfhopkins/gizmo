@@ -449,107 +449,87 @@ static void fill_basis_gh_scratch(const double u[3], const SfpMonosPOD &monos,
     }
 }
 
-/* Team-parallel symmetric 34x34 cyclic Jacobi eigensolver operating in team scratch memory. */
+/* Team-parallel in-place 34x34 Cholesky (A = L L^T) solver in team scratch memory.
+ * Uses only 2*N = 68 team barriers (vs 17,952 for cyclic Jacobi) and zero V[34][34] matrix. */
 template <class TeamMemberT, class ScratchMat>
 KOKKOS_INLINE_FUNCTION
-static bool solve_spd_jacobi_team(const TeamMemberT &team,
-                                  ScratchMat &A, ScratchMat &V,
-                                  const double *ATb,
-                                  double *rot_scr,
-                                  double *y_scr,
-                                  double *coef_out)
+static bool solve_spd_cholesky_team(const TeamMemberT &team,
+                                    ScratchMat &A,
+                                    const double *ATb,
+                                    double *rot_scr,
+                                    double *y_scr,
+                                    double *coef_out)
 {
     constexpr int N = ML_SFP_N_PARAMS;
-    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, N), [&](const int i) {
-        for(int j = 0; j < N; j++) {V(i, j) = (i == j) ? 1.0 : 0.0;}
+    Kokkos::single(Kokkos::PerTeam(team), [&]() {
+        rot_scr[0] = 0.0;      /* d_max */
+        rot_scr[1] = 1.0e300;  /* d_min */
+        rot_scr[2] = 1.0;      /* ok */
     });
     team.team_barrier();
 
-    for(int sweep = 0; sweep < 16; sweep++) {
-        Kokkos::single(Kokkos::PerTeam(team), [&]() {rot_scr[3] = 0.0;});
-        team.team_barrier();
-        for(int p = 0; p < N - 1; p++) {
-            for(int q = p + 1; q < N; q++) {
-                Kokkos::single(Kokkos::PerTeam(team), [&]() {
-                    const double apq = A(p, q);
-                    const double aabs = fabs(apq);
-                    if(aabs > rot_scr[3]) {rot_scr[3] = aabs;}
-                    if(aabs <= 1.0e-15 * (fabs(A(p, p)) + fabs(A(q, q)))) {
-                        rot_scr[2] = 1.0;
-                    } else {
-                        const double tau = (A(q, q) - A(p, p)) / (2.0 * apq);
-                        const double t = (tau >= 0.0) ? (1.0 / (tau + sqrt(1.0 + tau*tau)))
-                                                      : (-1.0 / (-tau + sqrt(1.0 + tau*tau)));
-                        const double c = 1.0 / sqrt(1.0 + t*t);
-                        const double s = t * c;
-                        A(p, p) -= t * apq;
-                        A(q, q) += t * apq;
-                        A(p, q) = A(q, p) = 0.0;
-                        rot_scr[0] = c;
-                        rot_scr[1] = s;
-                        rot_scr[2] = 0.0;
-                    }
-                });
-                team.team_barrier();
-                const int do_rot = (rot_scr[2] < 0.5) ? 1 : 0;
-                if(do_rot) {
-                    const double c = rot_scr[0];
-                    const double s = rot_scr[1];
-                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, N), [&](const int r) {
-                        if(r != p && r != q) {
-                            const double arp = A(r, p), arq = A(r, q);
-                            A(r, p) = A(p, r) = c * arp - s * arq;
-                            A(r, q) = A(q, r) = s * arp + c * arq;
-                        }
-                        const double vrp = V(r, p), vrq = V(r, q);
-                        V(r, p) = c * vrp - s * vrq;
-                        V(r, q) = s * vrp + c * vrq;
-                    });
-                }
-                team.team_barrier();
+    for(int k = 0; k < N; k++) {
+        Kokkos::single(Kokkos::PerTeam(team), [&]() {
+            double s = A(k, k);
+            for(int j = 0; j < k; j++) {s -= A(k, j) * A(k, j);}
+            if(!(s > 1.0e-30) || !isfinite(s)) {
+                rot_scr[2] = 0.0;
+            } else {
+                const double lkk = sqrt(s);
+                A(k, k) = lkk;
+                if(lkk > rot_scr[0]) {rot_scr[0] = lkk;}
+                if(lkk < rot_scr[1]) {rot_scr[1] = lkk;}
             }
-        }
-        const double sweep_off = rot_scr[3];
+        });
         team.team_barrier();
-        if(sweep_off <= 1.0e-14) {break;}
+        if(rot_scr[2] < 0.5) {return false;}
+
+        const double inv_lkk = 1.0 / A(k, k);
+        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, k + 1, N), [&](const int i) {
+            double s = A(i, k);
+            for(int j = 0; j < k; j++) {s -= A(i, j) * A(k, j);}
+            A(i, k) = s * inv_lkk;
+        });
+        team.team_barrier();
     }
 
     Kokkos::single(Kokkos::PerTeam(team), [&]() {
-        double lam_max = 0.0, lam_min = 1.0e300;
-        bool ok = true;
-        for(int i = 0; i < N; i++) {
-            const double d = A(i, i);
-            if(!isfinite(d)) {ok = false; break;}
-            if(d > lam_max) {lam_max = d;}
-            if(d < lam_min) {lam_min = d;}
-        }
-        if(ok && (!(lam_max > 1.0e-30) || !(lam_min > 0.0))) {ok = false;}
+        /* Conservative Frobenius-norm condition bound (Codex P0-2):
+         * cond_2(L) = sqrt(cond_2(A)) <= ||L||_F * ||L^{-1}||_F.
+         * Compute ||L||_F^2 and ||L^{-1}||_F^2 directly without extra matrix storage
+         * (solving L x = e_j one column at a time in y_scr). */
+        bool ok = (rot_scr[0] > 1.0e-15) && (rot_scr[1] > 0.0);
         if(ok) {
-            const double cond = sqrt(lam_max / lam_min);
-            if(!isfinite(cond) || cond >= ML_SFP_COND_MAX) {ok = false;}
+            double norm_L2 = 0.0, norm_Linv2 = 0.0;
+            for(int i = 0; i < N; i++) {
+                for(int j = 0; j <= i; j++) {norm_L2 += A(i, j) * A(i, j);}
+            }
+            for(int col = 0; col < N; col++) {
+                y_scr[col] = 1.0 / A(col, col);
+                norm_Linv2 += y_scr[col] * y_scr[col];
+                for(int i = col + 1; i < N; i++) {
+                    double s = 0.0;
+                    for(int j = col; j < i; j++) {s -= A(i, j) * y_scr[j];}
+                    y_scr[i] = s / A(i, i);
+                    norm_Linv2 += y_scr[i] * y_scr[i];
+                }
+            }
+            const double cond_upper = sqrt(norm_L2 * norm_Linv2);
+            if(!isfinite(cond_upper) || cond_upper >= ML_SFP_COND_MAX) {ok = false;}
         }
-        rot_scr[2] = ok ? 1.0 : 0.0;
-    });
-    team.team_barrier();
-    if(rot_scr[2] < 0.5) {return false;}
-
-    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, N), [&](const int k) {
-        double dot = 0.0;
-        for(int i = 0; i < N; i++) {dot += V(i, k) * ATb[i];}
-        y_scr[k] = dot / A(k, k);
-    });
-    team.team_barrier();
-
-    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, N), [&](const int i) {
-        double s = 0.0;
-        for(int k = 0; k < N; k++) {s += V(i, k) * y_scr[k];}
-        coef_out[i] = s;
-    });
-    team.team_barrier();
-
-    Kokkos::single(Kokkos::PerTeam(team), [&]() {
-        bool ok = true;
-        for(int i = 0; i < N; i++) {if(!isfinite(coef_out[i])) {ok = false; break;}}
+        if(ok) {
+            for(int i = 0; i < N; i++) {
+                double s = ATb[i];
+                for(int j = 0; j < i; j++) {s -= A(i, j) * y_scr[j];}
+                y_scr[i] = s / A(i, i);
+            }
+            for(int i = N - 1; i >= 0; i--) {
+                double s = y_scr[i];
+                for(int j = i + 1; j < N; j++) {s -= A(j, i) * coef_out[j];}
+                coef_out[i] = s / A(i, i);
+                if(!isfinite(coef_out[i])) {ok = false; break;}
+            }
+        }
         rot_scr[2] = ok ? 1.0 : 0.0;
     });
     team.team_barrier();
@@ -586,6 +566,55 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
 
     g_pending.active = true;
     const double t0 = my_second();
+
+    /* Early O(1) sparse-regime skip BEFORE the O(n_act) key-build loop when Type-0 gas is
+     * compile-time ineligible (e.g. ADAPTIVE_GRAVSOFT_FORGAS / FIRE_BHS) and L0 has produced
+     * 0 patches across >= 16 consecutive large steps without a population surge. */
+#if defined(SINK_SEED_FROM_LOCALGAS_TOTALMENCCRITERIA) || \
+    defined(RT_USE_TREECOL_FOR_NH) || \
+    defined(SINK_COMPTON_HEATING) || \
+    defined(COSMIC_RAY_SUBGRID_LEBRON) || \
+    defined(CHIMES_STELLAR_FLUXES) || \
+    defined(RT_USE_GRAVTREE) || \
+    defined(RT_LEBRON) || \
+    defined(RT_OTVET) || \
+    defined(GALSF_FB_FIRE_RT_LONGRANGE) || \
+    defined(RT_USE_GRAVTREE_SAVE_RAD_ENERGY) || \
+    defined(RT_USE_GRAVTREE_SAVE_RAD_FLUX) || \
+    defined(GALSF_FB_RPWIND_FROMSTARS) || \
+    defined(SINGLE_STAR_SINK_DYNAMICS) || \
+    defined(ADAPTIVE_GRAVSOFT_FORGAS)
+    if(g_consec_zero_patch_steps >= 16 && ((g_sel_calls + 1) & 15) != 0 &&
+       (g_last_zero_elig <= 0 || n_act <= 2 * g_last_zero_elig)) {
+#if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
+#if defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE
+        constexpr int kSpMinCand = 4096;
+#else
+        constexpr int kSpMinCand = 64;
+#endif
+        if(n_act >= kSpMinCand) {
+            for(int ii = 0; ii < n_act; ii++) {
+                const int i = ActiveParticleList[ii];
+                if(processed_flag[i] || P[i].Type == 0) {continue;}
+                if(!is_sfp_eligible(i)) {continue;}
+                if(!gravity_treewalk_candidate_prewalk(i, ii)) {continue;}
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+                if(P[i].time_since_last_treeforce > 1.0e20) {continue;}
+#endif
+                const double h = particle_h_soft(i);
+                if(!(h > 0.0) || !std::isfinite(h)) {continue;}
+                g_sp_candidates.push_back(i);
+            }
+        }
+#endif
+        g_pending.t_sel = timediff(t0, my_second());
+#if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
+        ml_sfp_sparse_select(g_sp_candidates, processed_flag);
+#endif
+        return;
+    }
+#endif
+
     static constexpr double kPow2Quarter[4] = {
         1.0, 1.1892071150027210667, 1.4142135623730950488, 1.6817928305074290861
     };
@@ -881,14 +910,13 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
                                     SfpExecSpace::scratch_memory_space,
                                     Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
     constexpr int VEC_SCR_N = 64 + 2 * ML_SFP_N_PARAMS + 4 + 9 * ML_SFP_N_PARAMS;
-    const size_t shmem_bytes = 2 * ScratchMat::shmem_size() + ScratchBuf::shmem_size(VEC_SCR_N);
+    const size_t shmem_bytes = ScratchMat::shmem_size() + ScratchBuf::shmem_size(VEC_SCR_N);
     TeamPolicy policy(exec, n_patches, Kokkos::AUTO);
     policy.set_scratch_size(0, Kokkos::PerTeam(shmem_bytes));
 
     Kokkos::parallel_for("ml_sfp_team_fit_and_synth", policy, KOKKOS_LAMBDA(const TeamMember &team) {
         const int p = team.league_rank();
         ScratchMat ATA(team.team_scratch(0));
-        ScratchMat V(team.team_scratch(0));
         ScratchBuf vec(team.team_scratch(0), VEC_SCR_N);
         double *shared  = vec.data();
         double *ATb_scr = shared + 64;
@@ -993,9 +1021,9 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
             });
             team.team_barrier();
 
-            const bool jac_ok = solve_spd_jacobi_team(team, ATA, V, ATb_scr, rot_scr, y_scr, shared);
+            const bool chol_ok = solve_spd_cholesky_team(team, ATA, ATb_scr, rot_scr, y_scr, shared);
             Kokkos::single(Kokkos::PerTeam(team), [&]() {
-                if(!jac_ok) {shared[63] = 3.0;}
+                if(!chol_ok) {shared[63] = 3.0;}
             });
             team.team_barrier();
         }

@@ -1262,19 +1262,19 @@ void ml_deep_orbit_open_windows(void)
 
 #if defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC)
         const int wx =
-#if defined(BOX_REFLECTING_X) || defined(BOX_OUTFLOW_X)
+#if defined(BOX_REFLECT_X) || defined(BOX_OUTFLOW_X)
             0;
 #else
             1;
 #endif
         const int wy =
-#if defined(BOX_REFLECTING_Y) || defined(BOX_OUTFLOW_Y)
+#if defined(BOX_REFLECT_Y) || defined(BOX_OUTFLOW_Y)
             0;
 #else
             1;
 #endif
         const int wz =
-#if defined(BOX_REFLECTING_Z) || defined(BOX_OUTFLOW_Z)
+#if defined(BOX_REFLECT_Z) || defined(BOX_OUTFLOW_Z)
             0;
 #else
             1;
@@ -1286,17 +1286,69 @@ void ml_deep_orbit_open_windows(void)
 #endif
 
 #ifdef ML_NEURAL_POTENTIAL
-        /* Poll any asynchronously trained neural potential and submit fresh samples for peak 0
-         * onto the non-blocking idle-GPU stream (zero stall on the simulation critical path!). */
+        /* Poll any asynchronously trained 3D residual neural potential and validate it
+         * on peak-0 members (both full-peak RMS and inner-cusp band r < 0.25*r_max).
+         * Pin the exact validated model copy (active_neural_pk0) BEFORE submitting any
+         * new async training job so host gate and device integration always use the
+         * identical generation (Codex P0-1). */
         ml_engine_poll_and_publish();
         MLNeuralPotential active_neural_pk0{};
-        const bool use_neural_pk0 = (n_peaks > 0) && ml_engine_get_active_model_host(0, active_neural_pk0) &&
-                                    (active_neural_pk0.valid != 0) &&
-                                    (do_min_image(Vec3<double>{active_neural_pk0.ctr[0], active_neural_pk0.ctr[1], active_neural_pk0.ctr[2]},
-                                                  g_peaks[0].ctr).norm() < 0.25 * g_peaks[0].r_max);
+        bool cand_neural_pk0 = (n_peaks > 0) && ml_engine_get_active_model_host(0, active_neural_pk0) &&
+                               (active_neural_pk0.valid != 0) &&
+                               (do_min_image(Vec3<double>{active_neural_pk0.ctr[0], active_neural_pk0.ctr[1], active_neural_pk0.ctr[2]},
+                                             g_peaks[0].ctr).norm() < 0.25 * g_peaks[0].r_max);
+        std::vector<int> pk0_slots;
+        if(n_peaks > 0 && n_mem >= 32) {
+            pk0_slots.reserve(n_mem);
+            for(int m = 0; m < n_mem; m++) {
+                if(g_members[m].peak_id == 0) {pk0_slots.push_back(m);}
+            }
+        }
+        bool use_neural_pk0 = false;
+        if(cand_neural_pk0 && (int)pk0_slots.size() >= 32) {
+            const LearnedPeak &pk0 = g_peaks[0];
+            const double r_in_cut2 = (0.25 * pk0.r_max) * (0.25 * pk0.r_max);
+            double err2_spl = 0.0, err2_hyb = 0.0;
+            double err2_spl_in = 0.0, err2_hyb_in = 0.0;
+            int n_chk = 0, n_chk_in = 0;
+            const int n_p0 = (int)pk0_slots.size();
+            const int stride_chk = std::max(1, n_p0 / 256);
+            for(int idx0 = 0; idx0 < n_p0 && n_chk < 256; idx0 += stride_chk) {
+                const int i = g_members[pk0_slots[idx0]].pidx;
+                double asx = 0.0, asy = 0.0, asz = 0.0;
+                pk0.eval_accel_dev(P[i].Pos[0], P[i].Pos[1], P[i].Pos[2],
+                                   pk0.ctr[0], pk0.ctr[1], pk0.ctr[2],
+                                   wx, wy, wz, bx, by, bz, asx, asy, asz);
+                double dax = 0.0, day = 0.0, daz = 0.0;
+                active_neural_pk0.eval_accel_dev(P[i].Pos[0], P[i].Pos[1], P[i].Pos[2],
+                                                 pk0.ctr[0], pk0.ctr[1], pk0.ctr[2],
+                                                 wx, wy, wz, bx, by, bz, dax, day, daz);
+                const double ex_s = P[i].GravAccel[0] - asx;
+                const double ey_s = P[i].GravAccel[1] - asy;
+                const double ez_s = P[i].GravAccel[2] - asz;
+                const double ex_h = ex_s - dax;
+                const double ey_h = ey_s - day;
+                const double ez_h = ez_s - daz;
+                const double e2s = ex_s*ex_s + ey_s*ey_s + ez_s*ez_s;
+                const double e2h = ex_h*ex_h + ey_h*ey_h + ez_h*ez_h;
+                err2_spl += e2s;
+                err2_hyb += e2h;
+                n_chk++;
+                const Vec3<double> dx = do_min_image(P[i].Pos, pk0.ctr);
+                if(dx.norm2() < r_in_cut2) {
+                    err2_spl_in += e2s;
+                    err2_hyb_in += e2h;
+                    n_chk_in++;
+                }
+            }
+            const bool inner_ok = (n_chk_in < 4) || (err2_hyb_in <= 1.02 * err2_spl_in);
+            if(n_chk >= 16 && std::isfinite(err2_hyb) && err2_hyb < 0.98 * err2_spl && inner_ok) {
+                use_neural_pk0 = true;
+            }
+        }
         static long long g_neural_win_count = 0;
         g_neural_win_count++;
-        const double ctr_drift = use_neural_pk0
+        const double ctr_drift = cand_neural_pk0
             ? do_min_image(Vec3<double>{active_neural_pk0.ctr[0], active_neural_pk0.ctr[1], active_neural_pk0.ctr[2]},
                            g_peaks[0].ctr).norm()
             : 1.0e30;
@@ -1304,32 +1356,47 @@ void ml_deep_orbit_open_windows(void)
             (active_neural_pk0.holdout_rel_err > 0.12) ||
             (ctr_drift > 0.05 * g_peaks[0].r_max) ||
             ((g_neural_win_count & 15) == 0);
-        if(n_peaks > 0 && n_mem >= 32 && need_neural_train) {
+        if(n_peaks > 0 && (int)pk0_slots.size() >= 32 && need_neural_train) {
             const LearnedPeak &pk0 = g_peaks[0];
             std::vector<MLForceSample> sbuf;
-            sbuf.reserve(std::min(n_mem, 512));
-            const int stride = std::max(1, n_mem / 512);
+            const int n_p0 = (int)pk0_slots.size();
+            sbuf.reserve(std::min(n_p0, 512));
+            const int stride = std::max(1, n_p0 / 512);
             const double inv_r = 1.0 / std::max(pk0.r_max, 1.0e-30);
-            const double inv_a = 1.0 / std::max(pk0.a_scale, 1.0e-30);
-            for(int m = 0; m < n_mem && (int)sbuf.size() < 512; m += stride) {
-                if(g_members[m].peak_id != 0) {continue;}
-                const int i = g_members[m].pidx;
+            double res_rms2 = 0.0;
+            for(int idx0 = 0; idx0 < n_p0 && (int)sbuf.size() < 512; idx0 += stride) {
+                const int i = g_members[pk0_slots[idx0]].pidx;
                 const Vec3<double> dx = do_min_image(P[i].Pos, pk0.ctr);
-                const Vec3<double> da = P[i].GravAccel - pk0.a0;
+                double asx = 0.0, asy = 0.0, asz = 0.0;
+                pk0.eval_accel_dev(P[i].Pos[0], P[i].Pos[1], P[i].Pos[2],
+                                   pk0.ctr[0], pk0.ctr[1], pk0.ctr[2],
+                                   wx, wy, wz, bx, by, bz, asx, asy, asz);
+                const double rx = P[i].GravAccel[0] - asx;
+                const double ry = P[i].GravAccel[1] - asy;
+                const double rz = P[i].GravAccel[2] - asz;
+                res_rms2 += rx*rx + ry*ry + rz*rz;
                 MLForceSample fs;
                 fs.u[0] = dx[0] * inv_r; fs.u[1] = dx[1] * inv_r; fs.u[2] = dx[2] * inv_r;
-                fs.a_target[0] = da[0] * inv_a; fs.a_target[1] = da[1] * inv_a; fs.a_target[2] = da[2] * inv_a;
+                fs.a_target[0] = rx; fs.a_target[1] = ry; fs.a_target[2] = rz;
                 fs.weight = 1.0;
                 sbuf.push_back(fs);
             }
             if((int)sbuf.size() >= 32) {
+                const double res_scale = std::max(std::sqrt(res_rms2 / (double)sbuf.size()),
+                                                  0.02 * std::max(pk0.a_scale, 1.0e-30));
+                const double inv_res = 1.0 / res_scale;
+                for(auto &fs : sbuf) {
+                    fs.a_target[0] *= inv_res;
+                    fs.a_target[1] *= inv_res;
+                    fs.a_target[2] *= inv_res;
+                }
                 const double c0[3] = {pk0.ctr[0], pk0.ctr[1], pk0.ctr[2]};
                 const double vc0[3] = {pk0.v_ctr[0], pk0.v_ctr[1], pk0.v_ctr[2]};
-                const double a0v[3] = {pk0.a0[0], pk0.a0[1], pk0.a0[2]};
+                const double zero_a0[3] = {0.0, 0.0, 0.0};
                 ml_engine_submit_async_train(0, sbuf.data(), (int)sbuf.size(),
-                                             c0, vc0, a0v, pk0.r_max, pk0.a_scale,
-                                             /*n_adam_steps=*/60, /*lr=*/0.015, /*holdout_tol=*/0.20,
-                                             /*warm_start=*/use_neural_pk0);
+                                             c0, vc0, zero_a0, pk0.r_max, res_scale,
+                                             /*n_adam_steps=*/60, /*lr=*/0.012, /*holdout_tol=*/0.75,
+                                             /*warm_start=*/cand_neural_pk0);
             }
         }
 #endif
@@ -1358,12 +1425,14 @@ void ml_deep_orbit_open_windows(void)
                     double cx = pk.ctr[0], cy = pk.ctr[1], cz = pk.ctr[2];
                     double vcx = pk.v_ctr[0], vcy = pk.v_ctr[1], vcz = pk.v_ctr[2];
                     double ax = 0.0, ay = 0.0, az = 0.0;
+                    pk.eval_accel_dev(x, y, z, cx, cy, cz, wx, wy, wz, bx, by, bz, ax, ay, az);
 #ifdef ML_NEURAL_POTENTIAL
                     const bool use_nn = (pk_id == 0 && use_neural_pk0);
-                    if(use_nn) {active_neural_pk0.eval_accel_dev(x, y, z, cx, cy, cz, wx, wy, wz, bx, by, bz, ax, ay, az);}
-                    else {pk.eval_accel_dev(x, y, z, cx, cy, cz, wx, wy, wz, bx, by, bz, ax, ay, az);}
-#else
-                    pk.eval_accel_dev(x, y, z, cx, cy, cz, wx, wy, wz, bx, by, bz, ax, ay, az);
+                    if(use_nn) {
+                        double dax = 0.0, day = 0.0, daz = 0.0;
+                        active_neural_pk0.eval_accel_dev(x, y, z, cx, cy, cz, wx, wy, wz, bx, by, bz, dax, day, daz);
+                        ax += dax; ay += day; az += daz;
+                    }
 #endif
                     for(int s = 0; s < ns; s++) {
                         const double dk0 = sched_loc[ti][s][0];
@@ -1374,11 +1443,13 @@ void ml_deep_orbit_open_windows(void)
                         vcx += pk.a0[0] * dk0; vcy += pk.a0[1] * dk0; vcz += pk.a0[2] * dk0;
                         cx  += vcx * dd;       cy  += vcy * dd;       cz  += vcz * dd;
                         vcx += pk.a0[0] * dk1; vcy += pk.a0[1] * dk1; vcz += pk.a0[2] * dk1;
-#ifdef ML_NEURAL_POTENTIAL
-                        if(use_nn) {active_neural_pk0.eval_accel_dev(x, y, z, cx, cy, cz, wx, wy, wz, bx, by, bz, ax, ay, az);}
-                        else {pk.eval_accel_dev(x, y, z, cx, cy, cz, wx, wy, wz, bx, by, bz, ax, ay, az);}
-#else
                         pk.eval_accel_dev(x, y, z, cx, cy, cz, wx, wy, wz, bx, by, bz, ax, ay, az);
+#ifdef ML_NEURAL_POTENTIAL
+                        if(use_nn) {
+                            double dax = 0.0, day = 0.0, daz = 0.0;
+                            active_neural_pk0.eval_accel_dev(x, y, z, cx, cy, cz, wx, wy, wz, bx, by, bz, dax, day, daz);
+                            ax += dax; ay += day; az += daz;
+                        }
 #endif
                         vx += ax * dk1; vy += ay * dk1; vz += az * dk1;
                     }
@@ -1427,9 +1498,55 @@ void ml_deep_orbit_open_windows(void)
             auto d_meta  = g_do_dev_meta;
             auto d_out   = g_do_dev_out;
 #ifdef ML_NEURAL_POTENTIAL
-            int active_nn_buf = 0;
-            auto d_nn_models = ml_engine_get_active_models_device(active_nn_buf);
-            const int use_nn_dev = use_neural_pk0 ? 1 : 0;
+            if(use_neural_pk0) {
+                /* Pass the exact pinned active_neural_pk0 copy that cleared the RMS gate (Codex P0-1). */
+                const MLNeuralPotential pinned_nn = active_neural_pk0;
+                Kokkos::parallel_for("ml_deep_orbit_sub_integrate_hybrid",
+                    Kokkos::RangePolicy<DOExecSpace>(0, n_mem),
+                    KOKKOS_LAMBDA(const int m) {
+                        double x = d_in(m, 0), y = d_in(m, 1), z = d_in(m, 2);
+                        double vx = d_in(m, 3), vy = d_in(m, 4), vz = d_in(m, 5);
+                        const int pk_id = d_meta(m, 0);
+                        const int ti    = d_meta(m, 1);
+                        const int ns    = d_meta(m, 2);
+                        if(pk_id >= 0 && pk_id < n_peaks) {
+                            const LearnedPeak pk = d_peaks(pk_id);
+                            double cx = pk.ctr[0], cy = pk.ctr[1], cz = pk.ctr[2];
+                            double vcx = pk.v_ctr[0], vcy = pk.v_ctr[1], vcz = pk.v_ctr[2];
+                            double ax = 0.0, ay = 0.0, az = 0.0;
+                            pk.eval_accel_dev(x, y, z, cx, cy, cz, wx, wy, wz, bx, by, bz, ax, ay, az);
+                            if(pk_id == 0) {
+                                double dax = 0.0, day = 0.0, daz = 0.0;
+                                pinned_nn.eval_accel_dev(x, y, z, cx, cy, cz, wx, wy, wz, bx, by, bz, dax, day, daz);
+                                ax += dax; ay += day; az += daz;
+                            }
+                            for(int s = 0; s < ns; s++) {
+                                const double dk0 = d_sched(ti, s, 0);
+                                const double dd  = d_sched(ti, s, 1);
+                                const double dk1 = d_sched(ti, s, 2);
+                                vx += ax * dk0; vy += ay * dk0; vz += az * dk0;
+                                x  += vx * dd;  y  += vy * dd;  z  += vz * dd;
+                                vcx += pk.a0[0] * dk0; vcy += pk.a0[1] * dk0; vcz += pk.a0[2] * dk0;
+                                cx  += vcx * dd;       cy  += vcy * dd;       cz  += vcz * dd;
+                                vcx += pk.a0[0] * dk1; vcy += pk.a0[1] * dk1; vcz += pk.a0[2] * dk1;
+                                pk.eval_accel_dev(x, y, z, cx, cy, cz, wx, wy, wz, bx, by, bz, ax, ay, az);
+                                if(pk_id == 0) {
+                                    double dax = 0.0, day = 0.0, daz = 0.0;
+                                    pinned_nn.eval_accel_dev(x, y, z, cx, cy, cz, wx, wy, wz, bx, by, bz, dax, day, daz);
+                                    ax += dax; ay += day; az += daz;
+                                }
+                                vx += ax * dk1; vy += ay * dk1; vz += az * dk1;
+                            }
+                        } else {
+                            const double ax = d_in(m, 6), ay = d_in(m, 7), az = d_in(m, 8);
+                            vx += ax * (0.5 * dk_tot); vy += ay * (0.5 * dk_tot); vz += az * (0.5 * dk_tot);
+                            x  += vx * dd_tot;         y  += vy * dd_tot;         z  += vz * dd_tot;
+                            vx += ax * (0.5 * dk_tot); vy += ay * (0.5 * dk_tot); vz += az * (0.5 * dk_tot);
+                        }
+                        d_out(m, 0) = x;  d_out(m, 1) = y;  d_out(m, 2) = z;
+                        d_out(m, 3) = vx; d_out(m, 4) = vy; d_out(m, 5) = vz;
+                    });
+            } else
 #endif
             Kokkos::parallel_for("ml_deep_orbit_sub_integrate",
                 Kokkos::RangePolicy<DOExecSpace>(0, n_mem),
@@ -1444,13 +1561,7 @@ void ml_deep_orbit_open_windows(void)
                         double cx = pk.ctr[0], cy = pk.ctr[1], cz = pk.ctr[2];
                         double vcx = pk.v_ctr[0], vcy = pk.v_ctr[1], vcz = pk.v_ctr[2];
                         double ax = 0.0, ay = 0.0, az = 0.0;
-#ifdef ML_NEURAL_POTENTIAL
-                        const int use_nn = (pk_id == 0 && use_nn_dev) ? 1 : 0;
-                        if(use_nn) {d_nn_models(0).eval_accel_dev(x, y, z, cx, cy, cz, wx, wy, wz, bx, by, bz, ax, ay, az);}
-                        else {pk.eval_accel_dev(x, y, z, cx, cy, cz, wx, wy, wz, bx, by, bz, ax, ay, az);}
-#else
                         pk.eval_accel_dev(x, y, z, cx, cy, cz, wx, wy, wz, bx, by, bz, ax, ay, az);
-#endif
                         for(int s = 0; s < ns; s++) {
                             const double dk0 = d_sched(ti, s, 0);
                             const double dd  = d_sched(ti, s, 1);
@@ -1460,12 +1571,7 @@ void ml_deep_orbit_open_windows(void)
                             vcx += pk.a0[0] * dk0; vcy += pk.a0[1] * dk0; vcz += pk.a0[2] * dk0;
                             cx  += vcx * dd;       cy  += vcy * dd;       cz  += vcz * dd;
                             vcx += pk.a0[0] * dk1; vcy += pk.a0[1] * dk1; vcz += pk.a0[2] * dk1;
-#ifdef ML_NEURAL_POTENTIAL
-                            if(use_nn) {d_nn_models(0).eval_accel_dev(x, y, z, cx, cy, cz, wx, wy, wz, bx, by, bz, ax, ay, az);}
-                            else {pk.eval_accel_dev(x, y, z, cx, cy, cz, wx, wy, wz, bx, by, bz, ax, ay, az);}
-#else
                             pk.eval_accel_dev(x, y, z, cx, cy, cz, wx, wy, wz, bx, by, bz, ax, ay, az);
-#endif
                             vx += ax * dk1; vy += ay * dk1; vz += az * dk1;
                         }
                     } else {

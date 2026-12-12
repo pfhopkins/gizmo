@@ -606,7 +606,7 @@ struct SppPending
 {
     bool active = false;
     bool ran_select = false;
-    long long cand = 0, tot = 0, acc = 0, rej = 0;
+    long long raw_cand = 0, cand = 0, tot = 0, acc = 0, rej = 0;
     long long pre_vox = 0, pre_3d = 0, pre_oct = 0;
     long long oct_dev = 0, oct_host = 0;
     long long saved = 0, anch = 0, fallb = 0;
@@ -641,6 +641,8 @@ static void init_spp_ema(void)
 }
 
 static long long g_calls = 0;
+static int g_low_yield_giant_steps = 0;
+static long long g_giant_skip_calls = 0;
 static long long g_stat_cand = 0, g_stat_tot = 0, g_stat_acc = 0, g_stat_rej = 0;
 static long long g_stat_pre_vox = 0, g_stat_pre_3d = 0, g_stat_pre_oct = 0;
 static long long g_stat_oct_dev = 0, g_stat_oct_host = 0;
@@ -754,9 +756,18 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
     if(!use_dev_octree) {return;}
 #endif
     const int min_rank_cand = use_dev_octree ? SPP_MIN_RANK_CAND_DEV : SPP_MIN_RANK_CAND_HOST;
-    if((int)candidates.size() < min_rank_cand) {return;}
+    const long long raw_cand = (long long)candidates.size();
+    if(raw_cand < min_rank_cand) {return;}
+    /* Adaptive low-yield giant-step throttle (Codex P1-2: same raw_cand population at entry & update):
+     * on large steps (>= 65,536 raw candidates/rank) where S1's walk savings are < 5% across >= 8
+     * consecutive giant steps, skip the host O(N log N) multi-level sort on 15/16 giant steps. */
+    if(raw_cand >= 65536 && g_low_yield_giant_steps >= 8) {
+        g_giant_skip_calls++;
+        if((g_giant_skip_calls & 15) != 0) {return;}
+    }
 
     g_pend.active = true;
+    g_pend.raw_cand = raw_cand;
     const double t0 = my_second();
     static constexpr double kPow2Quarter[4] = {
         1.0, 1.1892071150027210667, 1.4142135623730950488, 1.6817928305074290861
@@ -1743,7 +1754,13 @@ void ml_sfp_sparse_post_finalize(void)
     g_calls++;
     long long loc_c[2] = {0, 0};
     if(g_pend.active) {
-        if(g_pend.ran_select) {g_sel_calls++;}
+        if(g_pend.ran_select) {
+            g_sel_calls++;
+            if(g_pend.raw_cand >= 65536) {
+                if(g_pend.saved * 20 < g_pend.raw_cand) {g_low_yield_giant_steps++;}
+                else {g_low_yield_giant_steps = 0;}
+            }
+        }
         loc_c[0] = g_pend.cand;
         loc_c[1] = g_pend.cand - g_pend.saved;
         g_stat_cand     += g_pend.cand;
