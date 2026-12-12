@@ -514,42 +514,31 @@ double dust_dEdt_with_context(int i, double T, double Tdust, double dust_absorpt
 
 #ifdef COOLING
 /* Shared bracketed + secant/bisection equilibrium dust temperature solver.
- * Single source of truth for rt_eqm_dust_temp() (general path),
- * rt_eqm_dust_temp_from_context_pure() (unbounded compact HBM kick), and
- * rt_eqm_dust_temp_from_context_pure_fast() (bounded first-pass compact kick).
- * When Bounded==true, runs at most max_iters bracket+secant steps with no
- * PRINT_WARNING and reports convergence in *converged_out so slow cells can
- * be compacted into a dedicated full-solver pass with bit-identical results. */
-template <bool Bounded, typename EvalFn>
+ * Single source of truth for both rt_eqm_dust_temp() (general path) and
+ * rt_eqm_dust_temp_from_context_pure() (zero P/CellP reads, compact HBM kick). */
+template <typename EvalFn>
 static KOKKOS_INLINE_FUNCTION
-double rt_eqm_dust_temp_solve_impl_core(int i_id, double T, double Tdust_guess, double dEdt_guess,
-                                        int max_iters, bool *converged_out, EvalFn &&eval_dEdt)
+double rt_eqm_dust_temp_solve_impl(int i_id, double T, double Tdust_guess, double dEdt_guess, EvalFn &&eval_dEdt)
 {
     const double Tmax = MAX_DUST_TEMP;
-    const int iter_lim = (Bounded && max_iters < MAXITER) ? max_iters : MAXITER;
     double T_old, T_lower = 0, T_upper = MAX_REAL_NUMBER, T_secant, Tdust = Tdust_guess;
     double dEdt = dEdt_guess, dEdt_upper = 0, dEdt_lower = 0, fac, scalefac;
     int n_iter = 0;
 
-    if(dEdt == 0) {if(Bounded) {*converged_out = true;} return Tdust_guess;}
+    if(dEdt == 0) {return Tdust_guess;}
     if(dEdt < 0)
     {
         scalefac = 0.9;
         const double Tdust_floor = 2.73 / All.cf_atime; // CMB temperature floor
         T_upper = DMIN(Tmax, Tdust); dEdt_upper = dEdt_guess;
-        while(dEdt < 0 && Tdust > Tdust_floor && n_iter < iter_lim) {
+        while(dEdt < 0 && Tdust > Tdust_floor && n_iter < MAXITER) {
             Tdust *= scalefac; Tdust = DMAX(Tdust, Tdust_floor);
             dEdt = eval_dEdt(Tdust);
-            if(dEdt == 0) {if(Bounded) {*converged_out = true;} return Tdust;}
+            if(dEdt == 0) {return Tdust;}
             scalefac *= 0.9;
             n_iter++;
         }
         if(dEdt < 0) {
-            if(Bounded) {
-                if(n_iter >= iter_lim && Tdust > Tdust_floor) {*converged_out = false; return Tdust_guess;}
-                *converged_out = true;
-                return DMAX(Tdust, Tdust_floor);
-            }
             if(n_iter >= MAXITER) {PRINT_WARNING("Dust temperature bracketing (cooling side) failed to converge: ID=%lld iter=%d T=%g Tdust=%g Tfloor=%g dEdt=%g.\n", (long long)i_id, n_iter, T, Tdust, Tdust_floor, dEdt);}
             return DMAX(Tdust, Tdust_floor);
         }
@@ -557,24 +546,18 @@ double rt_eqm_dust_temp_solve_impl_core(int i_id, double T, double Tdust_guess, 
     } else {
         T_lower = Tdust; dEdt_lower = dEdt_guess;
         scalefac = 1.1;
-        while(dEdt > 0 && Tdust < Tmax && n_iter < iter_lim) {
+        while(dEdt > 0 && Tdust < Tmax && n_iter < MAXITER) {
             Tdust *= scalefac; Tdust = DMIN(Tdust, Tmax);
             dEdt = eval_dEdt(Tdust);
-            if(dEdt == 0) {if(Bounded) {*converged_out = true;} return Tdust;}
+            if(dEdt == 0) {return Tdust;}
             scalefac *= 1.1;
             n_iter++;
         }
-        if(Bounded) {
-            if(n_iter >= iter_lim && dEdt > 0 && Tdust < Tmax) {*converged_out = false; return Tdust_guess;}
-            if(Tdust >= Tmax && dEdt > 0) {*converged_out = true; return Tmax;}
-        } else {
-            if(n_iter >= MAXITER && dEdt > 0) {PRINT_WARNING("Dust temperature bracketing (heating side) failed to converge: ID=%lld iter=%d T=%g Tdust=%g dEdt=%g.\n", (long long)i_id, n_iter, T, Tdust, dEdt); return DMIN(Tdust, Tmax);}
-        }
+        if(n_iter >= MAXITER && dEdt > 0) {PRINT_WARNING("Dust temperature bracketing (heating side) failed to converge: ID=%lld iter=%d T=%g Tdust=%g dEdt=%g.\n", (long long)i_id, n_iter, T, Tdust, dEdt); return DMIN(Tdust, Tmax);}
         T_upper = Tdust; dEdt_upper = dEdt;
     }
-    if(T_upper == Tmax && dEdt_upper > 0) {if(Bounded) {*converged_out = true;} return Tmax;}
-    if(T_lower >= Tmax) {if(Bounded) {*converged_out = true;} return Tmax;}
-    if(Bounded && n_iter >= iter_lim) {*converged_out = false; return Tdust_guess;}
+    if(T_upper == Tmax && dEdt_upper > 0) {return Tmax;}
+    if(T_lower >= Tmax) {return Tmax;}
 
     /* secant-method Tdust iteration (a Brent-style bracketed rootfind here was
        tested but became unreliable in hyper-zoom-in runs with dust near max
@@ -600,32 +583,13 @@ double rt_eqm_dust_temp_solve_impl_core(int i_id, double T, double Tdust_guess, 
         }
         if(dEdt > 0) {T_lower = Tdust;} else {T_upper = Tdust;}
         n_iter++;
-        if(Bounded) {
-            if(!(fabs(dT_dustgas - (T - Tdust)) > 1.e-3 * fabs(T - Tdust))) {
-                *converged_out = true;
-                return Tdust;
-            }
-            if(n_iter >= iter_lim) {
-                *converged_out = false;
-                return Tdust_guess;
-            }
-        } else {
-            if(n_iter > MAXITER - 10) {
-                PRINT_WARNING("Warning: Dust temperature iteration converging slowly: ID=%lld iter=%d T=%g Tdust=%g Tdust_guess=%g T_upper=%g T_lower=%g dEdt=%g fac=%g.\n", (long long)i_id, n_iter, T, Tdust, Tdust_guess, T_upper, T_lower, dEdt, fac);
-                if(n_iter > MAXITER) {break;}
-            }
+        if(n_iter > MAXITER - 10) {
+            PRINT_WARNING("Warning: Dust temperature iteration converging slowly: ID=%lld iter=%d T=%g Tdust=%g Tdust_guess=%g T_upper=%g T_lower=%g dEdt=%g fac=%g.\n", (long long)i_id, n_iter, T, Tdust, Tdust_guess, T_upper, T_lower, dEdt, fac);
+            if(n_iter > MAXITER) {break;}
         }
     } while(fabs(dT_dustgas - (T - Tdust)) > 1.e-3 * fabs(T - Tdust));
-    (void)dEdt_lower; (void)i_id;
-    if(Bounded) {*converged_out = true;}
+    (void)dEdt_lower;
     return Tdust;
-}
-
-template <typename EvalFn>
-static KOKKOS_INLINE_FUNCTION
-double rt_eqm_dust_temp_solve_impl(int i_id, double T, double Tdust_guess, double dEdt_guess, EvalFn &&eval_dEdt)
-{
-    return rt_eqm_dust_temp_solve_impl_core<false>(i_id, T, Tdust_guess, dEdt_guess, MAXITER, nullptr, eval_dEdt);
 }
 #endif /* COOLING */
 
@@ -673,24 +637,6 @@ double rt_eqm_dust_temp_from_context_pure(int i_id, double T, double dust_absorp
     const double fdustmet_init = rt_ir_fdust_vs_solar_pure(Tdust_guess);
     const double dEdt_guess = dust_dEdt_from_context_pure(T, Tdust_guess, dust_absorption_rate, fdustmet_init, dedt_ctx);
     return rt_eqm_dust_temp_solve_impl(i_id, T, Tdust_guess, dEdt_guess, [&](double td) {
-        return dust_dEdt_from_context_pure(T, td, dust_absorption_rate, fdustmet_init, dedt_ctx);
-    });
-}
-
-/* Bounded fast-path variant for split GPU kick kernels: executes up to max_iters
- * identical bracket+secant steps with zero PRINT_WARNING; if not converged, sets
- * *converged_out = false so a compacted slow-cell kernel restarts the exact full
- * solver from the same Tdust_prev (bit-identical to rt_eqm_dust_temp_from_context_pure). */
-static KOKKOS_INLINE_FUNCTION
-double rt_eqm_dust_temp_from_context_pure_fast(int i_id, double T, double dust_absorption_rate,
-                                               double Tdust_prev, const struct dust_dEdt_context &dedt_ctx,
-                                               int max_iters, bool *converged_out)
-{
-    const double Tdust_guess = DMIN(DMAX(Tdust_prev, 1.), MAX_DUST_TEMP);
-    if(T == 0) {*converged_out = true; return Tdust_guess;}
-    const double fdustmet_init = rt_ir_fdust_vs_solar_pure(Tdust_guess);
-    const double dEdt_guess = dust_dEdt_from_context_pure(T, Tdust_guess, dust_absorption_rate, fdustmet_init, dedt_ctx);
-    return rt_eqm_dust_temp_solve_impl_core<true>(i_id, T, Tdust_guess, dEdt_guess, max_iters, converged_out, [&](double td) {
         return dust_dEdt_from_context_pure(T, td, dust_absorption_rate, fdustmet_init, dedt_ctx);
     });
 }

@@ -3786,37 +3786,33 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
             auto cached_body = KOKKOS_LAMBDA(int aa) {
                 const int ii = active[aa];
                 const struct transport_substep_cell_compact &ci = cells[ii];
-                const bool valid_i = (ci.Mass > 0 && ci.Density > 0);
-                const double V_i = valid_i ? ((double)ci.Mass / (double)ci.Density) : 0.0;
+                struct transport_substep_local local;
+                local.Mass = ci.Mass;
+                const bool valid_i = (local.Mass > 0 && ci.Density > 0);
+                const double V_i = valid_i ? ((double)local.Mass / (double)ci.Density) : 0.0;
                 const double V_i_phys = V_i * k_inv_a3inv;
-                const double inv_V_i_phys = valid_i ? (All.cf_a3inv * (double)ci.Density / (double)ci.Mass) : 0.0;
-                struct transport_substep_compact_local_view local = {
-                    ci.Mass,
-                    ci.dt_phys * (double)transport_level_span_of_row(klevels, aa),
-#if defined(RT_SOLVER_EXPLICIT) && defined(SHEARING_BOX)
-                    ci.Pos,
+                const double inv_V_i_phys = valid_i ? (All.cf_a3inv * (double)ci.Density / (double)local.Mass) : 0.0;
+                local.dt_hydrostep_i = ci.dt_phys * (double)transport_level_span_of_row(klevels, aa);
+#ifdef SHEARING_BOX
+                local.Pos = ci.Pos;
 #endif
-#ifdef RT_SOLVER_EXPLICIT
-                    ci.VelPred,
-#if defined(SINK_WIND_SPAWN)
-                    ci.ConditionNumber,
+                local.Vel = ci.VelPred;
+#ifdef SINK_WIND_SPAWN
+                local.ConditionNumber = ci.ConditionNumber;
 #endif
-                    ci.Rad_E_gamma_Pred,
-                    {},
-#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
-                    ci.ET,
-#endif
-                    ci.Rad_Flux_Pred,
-#ifdef RT_INFRARED
-                    ci.Radiation_Temperature,
-#endif
-#endif
-                };
                 const double rho_i_phys = (double)ci.Density * All.cf_a3inv;
                 for(int k = 0; k < N_RT_FREQ_BINS; k++) {
+                    local.Rad_E_gamma[k] = ci.Rad_E_gamma_Pred[k];
                     local.RT_DiffusionCoeff[k] = ci.flux_limiter(k) * C_LIGHT_CODE_REDUCED
                         / (1.e-45 + ci.Rad_Kappa[k] * rho_i_phys);
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+                    local.ET[k] = ci.ET[k];
+#endif
+                    local.Rad_Flux[k] = ci.Rad_Flux_Pred[k];
                 }
+#ifdef RT_INFRARED
+                local.Radiation_Temperature = ci.Radiation_Temperature;
+#endif
                 struct transport_substep_out tout = {};
                 if(valid_i) {
 #if (NUMDIMS == 3)
@@ -3853,7 +3849,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                  * runs next on the same stream and owns the fence + device error check. */
                 try {
 #ifdef __HIPCC__
-                    Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 4>> cached_pol(0, num_active);
+                    Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 2>> cached_pol(0, num_active);
                     Kokkos::parallel_for(g_substep_cached_kernel_lbl, cached_pol, cached_body);
 #else
                     Kokkos::parallel_for(g_substep_cached_kernel_lbl, num_active, cached_body);
@@ -3865,7 +3861,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
             }
             try {
 #ifdef __HIPCC__
-                Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 4>> cached_pol(0, num_active);
+                Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 2>> cached_pol(0, num_active);
                 Kokkos::parallel_for(g_substep_cached_kernel_lbl, cached_pol, cached_body);
 #else
                 Kokkos::parallel_for(g_substep_cached_kernel_lbl, num_active, cached_body);

@@ -745,37 +745,6 @@ struct transport_substep_local {
 
 /* transport_substep_out and transport_substep_cell_compact are defined in hydro_pair_types.h */
 
-#ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
-#if defined(COSMIC_RAY_FLUID) || !defined(RT_EVOLVE_FLUX) || defined(RT_M1_SECONDORDER)
-#error "transport_substep_compact_local_view requires explicit first-order M1 RT without COSMIC_RAY_FLUID"
-#endif
-/* Zero-copy L1-cached view of cells[ii] for hydro_substep_cached_compact_kernel:
- * avoids holding 240+ B of ci.Rad_E_gamma_Pred / ci.Rad_Flux_Pred / ci.VelPred live in
- * VGPRs across the entire neighbor loop while staying 100% bit-exact FP64. */
-struct transport_substep_compact_local_view {
-    const MyDouble &Mass;
-    double dt_hydrostep_i;
-#if defined(RT_SOLVER_EXPLICIT) && defined(SHEARING_BOX)
-    const Vec3<MyDouble> &Pos;
-#endif
-#ifdef RT_SOLVER_EXPLICIT
-    const Vec3<MyDouble> &Vel;
-#if defined(SINK_WIND_SPAWN)
-    const MyDouble &ConditionNumber;
-#endif
-    const MyDouble (&Rad_E_gamma)[N_RT_FREQ_BINS];
-    MyDouble RT_DiffusionCoeff[N_RT_FREQ_BINS];
-#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
-    const SymmetricTensor2<MyDouble> (&ET)[N_RT_FREQ_BINS];
-#endif
-    const Vec3<MyDouble> (&Rad_Flux)[N_RT_FREQ_BINS];
-#ifdef RT_INFRARED
-    const MyDouble &Radiation_Temperature;
-#endif
-#endif
-};
-#endif
-
 KOKKOS_INLINE_FUNCTION
 double transport_substep_cell_dt_phys(int j, struct particle_data *P)
 {
@@ -792,12 +761,10 @@ double transport_substep_cell_dt_phys(int j, struct transport_substep_cell_compa
 /* Cached-geometry later transport sub-step pair evaluation: replays the frozen
  * face geometry and Riemann signal speed from sub-step 0 without recomputing
  * separation vectors, kernels, finite-volume faces, or Riemann/HLL setup. */
-template <typename LocalT = struct transport_substep_local,
-          typename ParticleT = struct particle_data,
-          typename CellT = struct gas_cell_data>
+template <typename ParticleT = struct particle_data, typename CellT = struct gas_cell_data>
 KOKKOS_INLINE_FUNCTION
 void hydro_accumulate_neighbor_substep_cached(
-    const LocalT &local,
+    const struct transport_substep_local &local,
     struct transport_substep_out &out,
     int j, double V_i, double V_i_phys, double inv_V_i_phys,
     double inv_a3inv, double inv_atime, double Particle_Size_i,
