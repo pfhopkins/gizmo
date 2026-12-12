@@ -18,7 +18,9 @@
 #endif
 #if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)
 #define GALSF_RESOLVEDISM_RECORD_FEEDBACK_FIELDS(X) \
-    X(uint8_t, event_bits, "single_star_event_state; 0 = alive")
+    X(uint8_t, event_bits, "single_star_event_state; 0 = alive") \
+    X(double, M_at_SN_trigger, "particle mass at a supernova whose ejecta have not left yet [code]; 0 = none") \
+    X(uint16_t, no_deposit_count, "steps on which that supernova found no gas")
 enum single_star_event_state {SINGLE_STAR_EVENT_SN_DONE = 1, SINGLE_STAR_EVENT_AGB_DONE = 2}; /* also the kind of the death in single_star_events.txt */
 #else
 #define GALSF_RESOLVEDISM_RECORD_FEEDBACK_FIELDS(X)
