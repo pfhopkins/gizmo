@@ -1494,9 +1494,7 @@ static int  pseudo_segments_pending = 0;
  * per hop on dedicated TAG_PSEUDO_RD) so the 50-230 MB DomainNODE exchange overlaps
  * let_run_exchange() cleanly while avoiding Cray MPICH MPI_Iallgatherv issues. */
 static int          pseudo_rd_active = 0;
-static int          pseudo_rd_hier = 0;
 static unsigned int pseudo_rd_mask = 0;
-static unsigned int pseudo_rd_end_mask = 0;
 static uint64_t     pseudo_rd_total_bytes = 0;
 static int          pseudo_rd_nreqs = 0;
 static MPI_Request  pseudo_rd_reqs[2] = {MPI_REQUEST_NULL, MPI_REQUEST_NULL};
@@ -1548,7 +1546,7 @@ void force_exchange_pseudodata_progress(void)
             pseudo_rd_nreqs = 0;
         }
         pseudo_rd_mask <<= 1;
-        if(pseudo_rd_mask < pseudo_rd_end_mask)
+        if(pseudo_rd_mask < (unsigned int) NTask)
         {
             pseudo_rd_post_hop(pseudo_rd_mask);
             if(pseudo_rd_nreqs > 0) {return;}
@@ -1614,9 +1612,6 @@ static void force_exchange_pseudodata_post(int blocking, int already_preflighted
     const int segments = All.DomainSegmentsPerRank;
     pseudo_segments_pending = segments;
     pseudo_request_pending = MPI_REQUEST_NULL;
-    pseudo_rd_active = 0;
-    pseudo_rd_hier = 0;
-    pseudo_rd_end_mask = 0;
 
     const int total_leaves = (already_preflighted && pseudo_preflight_leaves >= 0)
         ? pseudo_preflight_leaves : force_exchange_pseudodata_total_leaves(segments);
@@ -1731,25 +1726,11 @@ static void force_exchange_pseudodata_post(int blocking, int already_preflighted
        && total_bytes <= GIZMO_ALLGATHERV_P2P_CHUNK_BYTES)
     {
         /* Non-blocking stepped recursive-doubling: post hop 0 immediately so
-         * force_exchange_pseudodata_progress() overlaps hops across let_run_exchange().
-         * On uniform power-of-2 contiguous nodes, all ranks complete intra-node hops
-         * (mask < GizmoRanksThisNode), then ONLY node leaders execute inter-node hops
-         * (cutting Slingshot/IB DomainNODE traffic by RanksPerNode x during LET) followed
-         * by one shared-memory intra-node broadcast in force_exchange_pseudodata_complete(). */
+         * force_exchange_pseudodata_progress() overlaps hops across let_run_exchange(). */
         pseudo_rd_active      = 1;
         pseudo_rd_mask        = 1U;
         pseudo_rd_total_bytes = total_bytes;
         pseudo_rd_nreqs       = 0;
-        if(GizmoHierUniformPow2NodeSize && GizmoNodeComm != MPI_COMM_NULL)
-        {
-            pseudo_rd_hier     = 1;
-            pseudo_rd_end_mask = (GizmoNodeRankOfTask == 0) ? (unsigned int) NTask : (unsigned int) GizmoRanksThisNode;
-        }
-        else
-        {
-            pseudo_rd_hier     = 0;
-            pseudo_rd_end_mask = (unsigned int) NTask;
-        }
         pseudo_rd_post_hop(1U);
         if(pseudo_rd_nreqs == 0) {force_exchange_pseudodata_progress();}
     }
@@ -1798,7 +1779,7 @@ int force_exchange_pseudodata_complete(void)
             pseudo_rd_nreqs = 0;
         }
         pseudo_rd_mask <<= 1;
-        if(pseudo_rd_mask < pseudo_rd_end_mask)
+        if(pseudo_rd_mask < (unsigned int) NTask)
         {
             pseudo_rd_post_hop(pseudo_rd_mask);
         }
@@ -1806,11 +1787,6 @@ int force_exchange_pseudodata_complete(void)
         {
             pseudo_rd_active = 0;
         }
-    }
-    if(pseudo_rd_hier)
-    {
-        gizmo_mpi_bcast_bytes((char *) DomainMoment, pseudo_rd_total_bytes, 0, GizmoNodeComm);
-        pseudo_rd_hier = 0;
     }
     if(pseudo_request_pending != MPI_REQUEST_NULL)
     {

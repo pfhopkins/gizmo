@@ -21,7 +21,6 @@
 #include <stdio.h>
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
-#include "mpi_allgatherv_chunked.h"
 
 
 /* Persistent node-local (shared-memory) communicator and the counts derived from
@@ -34,12 +33,7 @@ int      GizmoNodeRankOfTask = 0;   /* this task's rank within its node */
 int      GizmoRanksThisNode  = 1;   /* MPI tasks sharing this node */
 int      GizmoNodeCount      = 1;   /* number of distinct shared-memory nodes */
 int      GizmoHierCommEnabled = 0;  /* communicator-wide: >1 nodes AND >1 rank on at least one node */
-int      GizmoHierContiguousNodes = 0;     /* communicator-wide: GizmoHierCommEnabled && every node owns contiguous MPI_COMM_WORLD ranks */
-int      GizmoHierUniformPow2NodeSize = 0; /* communicator-wide: GizmoHierContiguousNodes && uniform pow2 RanksThisNode>=2 && pow2 NodeCount>=2 */
-int      GizmoMyNodeId       = 0;   /* this node's index in [0, GizmoNodeCount) */
 int      GizmoMpiGpuDirectEnabled = 0; /* communicator-wide: discrete GPU backend + verified GPU-aware MPI runtime */
-static int *GizmoNodeFirstRank = NULL; /* length GizmoNodeCount when GizmoHierContiguousNodes */
-static int *GizmoNodeSize      = NULL; /* length GizmoNodeCount when GizmoHierContiguousNodes */
 
 /** Build the persistent node-local communicator and its derived counts. The first
     (initializing) call is COLLECTIVE over MPI_COMM_WORLD -- it does an Allreduce to
@@ -48,80 +42,17 @@ static int *GizmoNodeSize      = NULL; /* length GizmoNodeCount when GizmoHierCo
 void gizmo_node_comm_init(void)
 {
     if(GizmoNodeComm != MPI_COMM_NULL) {return;}
-    int world_rank = 0, world_size = 1;
-    MPI_Comm_rank(MPI_COMM_WORLD, &world_rank);
-    MPI_Comm_size(MPI_COMM_WORLD, &world_size);
-    MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, world_rank, MPI_INFO_NULL, &GizmoNodeComm);
+    MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL, &GizmoNodeComm);
     gizmo_mpi_set_failfast_errhandler(GizmoNodeComm);  /* fail-fast, not MPI's default wedge-prone abort */
     MPI_Comm_rank(GizmoNodeComm, &GizmoNodeRankOfTask);
     MPI_Comm_size(GizmoNodeComm, &GizmoRanksThisNode);
     int is_node_lead = (GizmoNodeRankOfTask == 0) ? 1 : 0;
     MPI_Allreduce(&is_node_lead, &GizmoNodeCount, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Comm_split(MPI_COMM_WORLD, is_node_lead ? 0 : MPI_UNDEFINED, world_rank, &GizmoNodeLeaderComm);
+    MPI_Comm_split(MPI_COMM_WORLD, is_node_lead ? 0 : MPI_UNDEFINED, ThisTask, &GizmoNodeLeaderComm);
     if(GizmoNodeLeaderComm != MPI_COMM_NULL) {
         gizmo_mpi_set_failfast_errhandler(GizmoNodeLeaderComm);
     }
-    GizmoHierCommEnabled = (GizmoNodeCount > 1 && world_size > GizmoNodeCount) ? 1 : 0;
-
-    int my_node_id = 0;
-    if(GizmoNodeRankOfTask == 0 && GizmoNodeLeaderComm != MPI_COMM_NULL) {
-        MPI_Comm_rank(GizmoNodeLeaderComm, &my_node_id);
-    }
-    MPI_Bcast(&my_node_id, 1, MPI_INT, 0, GizmoNodeComm);
-    GizmoMyNodeId = my_node_id;
-
-    GizmoHierContiguousNodes = 0;
-    GizmoHierUniformPow2NodeSize = 0;
-    if(GizmoHierCommEnabled) {
-        int node_first = world_rank;
-        MPI_Bcast(&node_first, 1, MPI_INT, 0, GizmoNodeComm);
-        int local_ok = (world_rank == node_first + GizmoNodeRankOfTask) ? 1 : 0;
-        int *first_arr = (int *) malloc((size_t) GizmoNodeCount * sizeof(int));
-        int *size_arr  = (int *) malloc((size_t) GizmoNodeCount * sizeof(int));
-        int alloc_ok_local = (first_arr != NULL && size_arr != NULL) ? 1 : 0;
-        int alloc_ok_all = 0;
-        MPI_Allreduce(&alloc_ok_local, &alloc_ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-        if(alloc_ok_all) {
-            if(GizmoNodeRankOfTask == 0) {
-                MPI_Allgather(&node_first, 1, MPI_INT, first_arr, 1, MPI_INT, GizmoNodeLeaderComm);
-                MPI_Allgather(&GizmoRanksThisNode, 1, MPI_INT, size_arr, 1, MPI_INT, GizmoNodeLeaderComm);
-            }
-            MPI_Bcast(first_arr, GizmoNodeCount, MPI_INT, 0, GizmoNodeComm);
-            MPI_Bcast(size_arr, GizmoNodeCount, MPI_INT, 0, GizmoNodeComm);
-            if(first_arr[0] != 0) {local_ok = 0;}
-            for(int k = 0; k < GizmoNodeCount && local_ok; k++) {
-                const int expected_next = (k + 1 < GizmoNodeCount) ? first_arr[k + 1] : world_size;
-                if(size_arr[k] <= 0 || first_arr[k] + size_arr[k] != expected_next) {local_ok = 0;}
-            }
-            if(GizmoMyNodeId < 0 || GizmoMyNodeId >= GizmoNodeCount
-               || first_arr[GizmoMyNodeId] != node_first
-               || size_arr[GizmoMyNodeId] != GizmoRanksThisNode) {
-                local_ok = 0;
-            }
-        } else {
-            local_ok = 0;
-        }
-        int all_ok = 0;
-        MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-        if(all_ok) {
-            GizmoNodeFirstRank = first_arr;
-            GizmoNodeSize = size_arr;
-            GizmoHierContiguousNodes = 1;
-            int uniform = 1;
-            const int r0 = size_arr[0];
-            if(r0 < 2 || (r0 & (r0 - 1)) != 0
-               || GizmoNodeCount < 2 || (GizmoNodeCount & (GizmoNodeCount - 1)) != 0) {
-                uniform = 0;
-            }
-            for(int k = 1; k < GizmoNodeCount && uniform; k++) {
-                if(size_arr[k] != r0) {uniform = 0;}
-            }
-            GizmoHierUniformPow2NodeSize = uniform;
-        } else {
-            free(first_arr);
-            free(size_arr);
-        }
-    }
+    GizmoHierCommEnabled = (GizmoNodeCount > 1 && NTask > GizmoNodeCount) ? 1 : 0;
 
     int local_gpu_mpi = 0;
     if(gizmo_gpu_is_host_backend() == 0) {
@@ -138,175 +69,6 @@ void gizmo_node_comm_init(void)
 int gizmo_mpi_gpu_direct_enabled(void)
 {
     return GizmoMpiGpuDirectEnabled;
-}
-
-/** 2-level node-hierarchical Allgatherv on MPI_COMM_WORLD: intra-node MPI_Gatherv into the
-    node leader's recvbuf slice, inter-node gizmo_mpi_allgatherv_typed on GizmoNodeLeaderComm
-    (cutting inter-node traffic by RanksPerNode x with zero intra-node NIC contention), and
-    intra-node byte-chunked MPI_Bcast. Bit-exact and zero extra payload buffer; returns 0 to
-    fall back to the flat communicator path whenever topology/layout prerequisites are not met. */
-int gizmo_mpi_allgatherv_hier_world_try(const void *sendbuf,
-                                        void       *recvbuf,
-                                        const int  *recvcounts,
-                                        const int  *recvdispls,
-                                        size_t      elem_size,
-                                        MPI_Comm    comm,
-                                        uint64_t    total_elems,
-                                        uint64_t    total_bytes,
-                                        int         nonzero_ranks)
-{
-    if(comm != MPI_COMM_WORLD || !GizmoHierContiguousNodes || GizmoNodeComm == MPI_COMM_NULL
-       || GizmoNodeFirstRank == NULL || GizmoNodeSize == NULL) {
-        return 0;
-    }
-    if(nonzero_ranks <= 1 || total_bytes < GIZMO_ALLGATHERV_HIER_MIN_BYTES
-       || total_bytes == UINT64_MAX || total_elems > (uint64_t) INT_MAX) {
-        return 0;
-    }
-
-    const int nnodes = GizmoNodeCount;
-    const int nlocal = GizmoRanksThisNode;
-    int stack_node[2048];
-    int stack_local[512];
-    int *heap_buf = NULL;
-    int *node_counts = NULL, *node_displs = NULL;
-    int *local_bcounts = NULL, *local_bdispls = NULL;
-    int can_local = 1;
-    if(nnodes <= 1024 && nlocal <= 256) {
-        node_counts   = stack_node;
-        node_displs   = stack_node + nnodes;
-        local_bcounts = stack_local;
-        local_bdispls = stack_local + nlocal;
-    } else {
-        const size_t need_ints = 2u * (size_t) nnodes + 2u * (size_t) nlocal;
-        heap_buf = (int *) malloc(need_ints * sizeof(int));
-        if(heap_buf != NULL) {
-            node_counts   = heap_buf;
-            node_displs   = heap_buf + nnodes;
-            local_bcounts = node_displs + nnodes;
-            local_bdispls = local_bcounts + nlocal;
-        } else {
-            can_local = 0;
-        }
-    }
-
-    const uint64_t elem_u64 = (uint64_t) elem_size;
-    uint64_t my_node_off_bytes = 0;
-    uint64_t my_node_total_bytes = 0;
-    int node_any_zero = 0;
-    int node_nonzero = 0;
-    if(can_local) {
-        uint64_t run_elems = 0;
-        for(int k = 0; k < nnodes && can_local; k++) {
-            const int first = GizmoNodeFirstRank[k];
-            const int nsz   = GizmoNodeSize[k];
-            const uint64_t node_start_elems = run_elems;
-            uint64_t node_elems = 0;
-            for(int lr = 0; lr < nsz; lr++) {
-                const int r = first + lr;
-                const int rc_r = recvcounts[r];
-                if(rc_r > 0 && (uint64_t) recvdispls[r] != run_elems) {
-                    can_local = 0;
-                    break;
-                }
-                node_elems += (uint64_t) rc_r;
-                run_elems += (uint64_t) rc_r;
-            }
-            if(!can_local) {break;}
-            if(node_elems == 0) {node_any_zero = 1;} else {node_nonzero++;}
-            if(node_elems > (uint64_t) INT_MAX || node_start_elems > (uint64_t) INT_MAX) {
-                can_local = 0;
-                break;
-            }
-            const uint64_t node_bytes = (node_elems > UINT64_MAX / elem_u64) ? UINT64_MAX : (node_elems * elem_u64);
-            if(node_bytes > (uint64_t) INT_MAX) {
-                can_local = 0;
-                break;
-            }
-            node_counts[k] = (int) node_elems;
-            node_displs[k] = (int) node_start_elems;
-            if(k == GizmoMyNodeId) {
-                my_node_off_bytes   = node_start_elems * elem_u64;
-                my_node_total_bytes = node_bytes;
-            }
-        }
-        if(can_local && run_elems != total_elems) {can_local = 0;}
-        /* Do not downgrade a power-of-2 flat recursive-doubling exchange into a linear
-         * O(nnodes) ring on an uneven non-power-of-2 node count. */
-        if(can_local) {
-            int world_size = 0;
-            MPI_Comm_size(MPI_COMM_WORLD, &world_size);
-            const int world_is_pow2 = (world_size > 1 && (world_size & (world_size - 1)) == 0);
-            if(world_is_pow2 && gizmo_mpi_allgatherv_flat_uses_ring(nnodes, node_any_zero, node_nonzero, total_bytes)) {
-                can_local = 0;
-            }
-        }
-    }
-
-    int can_all = 0;
-    int rc = MPI_Allreduce(&can_local, &can_all, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-    if(rc != MPI_SUCCESS) {
-        gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_world_try: eligibility MPI_Allreduce failed");
-    }
-    if(!can_all) {
-        free(heap_buf);
-        return 0;
-    }
-
-    static const char dummy_byte = 0;
-    const int in_place = (sendbuf == MPI_IN_PLACE);
-    const int my_first = GizmoNodeFirstRank[GizmoMyNodeId];
-    const int my_world_rank = my_first + GizmoNodeRankOfTask;
-
-    /* Stage 1: intra-node gather into leader's contiguous node slice inside recvbuf. */
-    if(my_node_total_bytes > 0) {
-        int b_off = 0;
-        for(int lr = 0; lr < nlocal; lr++) {
-            const int bc = (int) ((uint64_t) recvcounts[my_first + lr] * elem_u64);
-            local_bcounts[lr] = bc;
-            local_bdispls[lr] = b_off;
-            b_off += bc;
-        }
-        const int my_bytes = local_bcounts[GizmoNodeRankOfTask];
-        if(GizmoNodeRankOfTask == 0) {
-            char *node_dst = (char *) recvbuf + (size_t) my_node_off_bytes;
-            if(in_place) {
-                rc = MPI_Gatherv(MPI_IN_PLACE, 0, MPI_DATATYPE_NULL,
-                                 node_dst, local_bcounts, local_bdispls,
-                                 MPI_BYTE, 0, GizmoNodeComm);
-            } else {
-                const void *sb = (my_bytes > 0) ? sendbuf : &dummy_byte;
-                rc = MPI_Gatherv((void *) sb, my_bytes, MPI_BYTE,
-                                 node_dst, local_bcounts, local_bdispls,
-                                 MPI_BYTE, 0, GizmoNodeComm);
-            }
-        } else {
-            const void *sb = &dummy_byte;
-            if(my_bytes > 0) {
-                sb = in_place
-                         ? (const void *) ((const char *) recvbuf + (size_t) ((uint64_t) recvdispls[my_world_rank] * elem_u64))
-                         : sendbuf;
-            }
-            rc = MPI_Gatherv((void *) sb, my_bytes, MPI_BYTE,
-                             NULL, NULL, NULL,
-                             MPI_BYTE, 0, GizmoNodeComm);
-        }
-        if(rc != MPI_SUCCESS) {
-            gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_hier_world_try: intra-node MPI_Gatherv failed");
-        }
-    }
-
-    /* Stage 2: inter-node Allgatherv across node leaders only (comm != MPI_COMM_WORLD). */
-    if(GizmoNodeRankOfTask == 0) {
-        gizmo_mpi_allgatherv_typed(MPI_IN_PLACE, 0, recvbuf,
-                                   node_counts, node_displs,
-                                   elem_size, GizmoNodeLeaderComm);
-    }
-
-    /* Stage 3: intra-node shared-memory broadcast of the complete gathered buffer. */
-    gizmo_mpi_bcast_bytes((char *) recvbuf, total_bytes, 0, GizmoNodeComm);
-    free(heap_buf);
-    return 1;
 }
 
 /** Node-hierarchical in-place MPI_SUM allreduce for int arrays (zero scratch, bit-exact
