@@ -1,7 +1,7 @@
-#ifndef GIZMO_ML_FEWBODY_MULTIPLES_H
-#define GIZMO_ML_FEWBODY_MULTIPLES_H
+#ifndef GIZMO_GRAVITY_FEWBODY_MULTIPLES_H
+#define GIZMO_GRAVITY_FEWBODY_MULTIPLES_H
 
-#ifdef ML_FEWBODY_MULTIPLES
+#ifdef GRAVITY_FEWBODY_MULTIPLES
 
 /* Called at the start of find_timesteps() before individual particle bins are assigned. */
 void ml_fewbody_prepare_step(double dt_displacement);
@@ -18,6 +18,9 @@ bool ml_fewbody_is_closing_member(int i);
 
 /* True when a member is in-flight OR closing (excludes whole multiple from native Hermite predictor/corrector). */
 bool ml_fewbody_is_hermite_excluded(int i);
+
+/* Device-readable sorted list of Hermite-excluded Type-5 IDs (closes host/device Hermite parity P0-1). */
+void ml_fewbody_get_excluded_ids_device(const MyIDType **ids_out, int *n_out);
 
 /* True if any few-body window is currently in flight (defers periodic restarts & guards wakeups). */
 bool ml_fewbody_is_window_open(void);
@@ -63,6 +66,6 @@ void ml_fewbody_snapshot_end(void);
 /* Called at end of run in main.cc to print telemetry. */
 void ml_fewbody_finalize(void);
 
-#endif /* ML_FEWBODY_MULTIPLES */
+#endif /* GRAVITY_FEWBODY_MULTIPLES */
 
-#endif /* GIZMO_ML_FEWBODY_MULTIPLES_H */
+#endif /* GIZMO_GRAVITY_FEWBODY_MULTIPLES_H */

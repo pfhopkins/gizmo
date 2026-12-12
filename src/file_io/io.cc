@@ -12,8 +12,8 @@
 #ifdef ML_DEEP_ORBIT
 #include "../ml/deep_orbit.h"
 #endif
-#ifdef ML_FEWBODY_MULTIPLES
-#include "../ml/fewbody_multiples.h"
+#ifdef GRAVITY_FEWBODY_MULTIPLES
+#include "../gravity/fewbody_multiples.h"
 #endif
 #include "../mesh/kernel.h"
 #include "../core/timestep_functions.h"   /* the Hermite predicted state written by IO_HERMITE_SYNC */
@@ -211,7 +211,7 @@ void savepositions(int num)
 #ifdef ML_DEEP_ORBIT
         ml_deep_orbit_snapshot_begin();
 #endif
-#ifdef ML_FEWBODY_MULTIPLES
+#ifdef GRAVITY_FEWBODY_MULTIPLES
         ml_fewbody_snapshot_begin();
 #endif
         for(gr = 0; gr < ngroups; gr++)
@@ -225,7 +225,7 @@ void savepositions(int num)
              * the next turn, in place of the closing MPI_Barrier. */
             gizmo_exit_bad_stop_if_requested("io:write_file_turn");
         }
-#ifdef ML_FEWBODY_MULTIPLES
+#ifdef GRAVITY_FEWBODY_MULTIPLES
         ml_fewbody_snapshot_end();
 #endif
 #ifdef ML_DEEP_ORBIT

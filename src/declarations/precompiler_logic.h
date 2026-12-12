@@ -990,6 +990,27 @@
 #endif
 #endif
 
+/* Optional convenience wrapper for N-body surrogate/ML acceleration modules (all remain individually selectable).
+ * Mirrored in src/Makefile CONFIGVARS object selection. GRAVITY_FEWBODY_MULTIPLES remains opt-in. */
+#ifdef ML_NBODY_ACCELERATION
+#ifndef ML_SHARED_FIELD_PATCHES
+#define ML_SHARED_FIELD_PATCHES
+#endif
+#ifndef ML_SFP_SPARSE_POISSON
+#define ML_SFP_SPARSE_POISSON
+#endif
+#ifndef ML_DEEP_ORBIT
+#define ML_DEEP_ORBIT
+#endif
+#endif
+
+/* Deterministic 4th-order Hermite few-body multiples sub-integrator (opt-in; requires Type-5 Hermite bit 32). */
+#ifdef GRAVITY_FEWBODY_MULTIPLES
+#if !defined(HERMITE_INTEGRATION) || !((HERMITE_INTEGRATION) & 32)
+#error "GRAVITY_FEWBODY_MULTIPLES requires HERMITE_INTEGRATION with the Type-5 sink bit (32) enabled"
+#endif
+#endif
+
 
 /* MHD_BATTERY_MECHANISMS: in-situ EMF generation. Bitfield, see Template_Config.sh.
    bit 0 (=1) Biermann, bit 1 (=2) radiative-ionization, bit 2 (=4) dust TVA, bit 3 (=8) dust-explicit. */

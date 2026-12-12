@@ -1,4 +1,4 @@
-"""Self-contained pytest suite for ML_FEWBODY_MULTIPLES (0-byte STARFORGE few-body integrator).
+"""Self-contained pytest suite for GRAVITY_FEWBODY_MULTIPLES (0-byte STARFORGE few-body integrator).
 
 Covers:
   1. Hierarchical triple (50 outer / ~4400 inner orbits, 4 MPI ranks) — exact conservation
@@ -54,11 +54,11 @@ def _kepler_rel(m_tot, a_pc, e, rng):
 
 def _parse_telemetry(stdout_text):
     m = re.search(
-        r"ML_FEWBODY_MULTIPLES summary: windows=(\d+) avg_groups=([0-9.]+) "
+        r"GRAVITY_FEWBODY_MULTIPLES summary: windows=(\d+) avg_groups=([0-9.]+) "
         r"promoted_sinks=(\d+) substeps=(\d+) early_close=(\d+)",
         stdout_text,
     )
-    assert m is not None, f"Missing ML_FEWBODY_MULTIPLES summary in stdout:\n{stdout_text[-1000:]}"
+    assert m is not None, f"Missing GRAVITY_FEWBODY_MULTIPLES summary in stdout:\n{stdout_text[-1000:]}"
     return {
         "windows": int(m.group(1)),
         "avg_groups": float(m.group(2)),
@@ -92,8 +92,8 @@ def gizmo_ml_fewbody_bin(tmp_path_factory):
     cfg_sub = os.path.join(REPO_ROOT, "src", "Config.sh")
     with open(cfg_src, "r") as f:
         txt = f.read()
-    if "ML_FEWBODY_MULTIPLES" not in txt:
-        txt = txt.rstrip("\n") + "\nML_FEWBODY_MULTIPLES\n"
+    if "GRAVITY_FEWBODY_MULTIPLES" not in txt:
+        txt = txt.rstrip("\n") + "\nGRAVITY_FEWBODY_MULTIPLES\n"
     for dst in (cfg_root, cfg_sub):
         with open(dst, "w") as f:
             f.write(txt)

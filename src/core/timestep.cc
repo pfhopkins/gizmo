@@ -15,8 +15,8 @@
 #ifdef ML_DEEP_ORBIT
 #include "../ml/deep_orbit.h"
 #endif
-#ifdef ML_FEWBODY_MULTIPLES
-#include "../ml/fewbody_multiples.h"
+#ifdef GRAVITY_FEWBODY_MULTIPLES
+#include "../gravity/fewbody_multiples.h"
 #endif
 #include "../core/wakeup_sidecar.h"
 #include "../mesh/kernel.h"
@@ -118,7 +118,7 @@ void find_timesteps(void)
 #ifdef ML_DEEP_ORBIT
     ml_deep_orbit_prepare_step(dt_displacement);
 #endif
-#ifdef ML_FEWBODY_MULTIPLES
+#ifdef GRAVITY_FEWBODY_MULTIPLES
     ml_fewbody_prepare_step(dt_displacement);
 #endif
 
@@ -311,7 +311,7 @@ void find_timesteps(void)
                 }
             }
 #endif
-#ifdef ML_FEWBODY_MULTIPLES
+#ifdef GRAVITY_FEWBODY_MULTIPLES
             {
                 const int fb_bin = ml_fewbody_maybe_promote_bin(i, bin);
                 if(fb_bin > 0 && fb_bin < TIMEBINS && TimeBinActive[fb_bin])
@@ -1921,7 +1921,7 @@ void process_wake_ups(void)
 		return;
 	    }
 #endif
-#ifdef ML_FEWBODY_MULTIPLES
+#ifdef GRAVITY_FEWBODY_MULTIPLES
 	    if(P[idx_p].Type == 5 && ml_fewbody_is_inflight_member(idx_p)) {
 		P[idx_p].wakeup = 0;
 		if(WakeupDirty) {WakeupDirty[idx_p] = 0;}

@@ -16,8 +16,8 @@
 #if (SINGLE_STAR_TIMESTEPPING > 0)
 #include "../gravity/binary_functions.h"   /* binary_relative_speed_bound, for the motion bound below */
 #endif
-#ifdef ML_FEWBODY_MULTIPLES
-#include "../ml/fewbody_multiples.h"
+#ifdef GRAVITY_FEWBODY_MULTIPLES
+#include "../gravity/fewbody_multiples.h"
 #endif
 
 KOKKOS_INLINE_FUNCTION
@@ -434,7 +434,7 @@ int eligible_for_hermite(int i, struct particle_data *pp)
 #if (SINGLE_STAR_TIMESTEPPING > 0)
     if(pp[i].SuperTimestepFlag >= 2) {return 0;}
 #endif
-#if defined(ML_FEWBODY_MULTIPLES) && !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+#if defined(GRAVITY_FEWBODY_MULTIPLES) && !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
     if(ml_fewbody_is_hermite_excluded(i)) {return 0;}
 #endif
     return 1;
@@ -449,7 +449,25 @@ struct HermiteWalkState
     integertime    ti_current;        /* All.Ti_Current at the walk */
     unsigned long long active_bins;   /* bit b set iff TimeBinActive[b] (TIMEBINS is 60) */
     int            hermite_only;      /* HermiteOnlyFlag: 0 on an ordinary leapfrog pass, 1 predictor, 2 corrector */
+#ifdef GRAVITY_FEWBODY_MULTIPLES
+    const MyIDType *fb_excl_ids;      /* sorted device-readable array of Hermite-excluded Type-5 IDs (P0-1) */
+    int             fb_excl_n;        /* number of entries in fb_excl_ids (0 when no window open/closing) */
+#endif
 };
+
+#ifdef GRAVITY_FEWBODY_MULTIPLES
+KOKKOS_INLINE_FUNCTION int hermite_fewbody_id_excluded(const MyIDType *ids, int n, MyIDType id)
+{
+    int lo = 0, hi = n - 1;
+    while(lo <= hi)
+    {
+        const int mid = lo + ((hi - lo) >> 1);
+        if(ids[mid] == id) {return 1;}
+        if(ids[mid] < id) {lo = mid + 1;} else {hi = mid - 1;}
+    }
+    return 0;
+}
+#endif
 
 static_assert(TIMEBINS <= 64, "HermiteWalkState carries the active timebins as a 64-bit mask");
 
@@ -497,6 +515,9 @@ static inline struct HermiteWalkState hermite_walk_state_snapshot(void)
     hw.hermite_only = HermiteOnlyFlag;
     hw.active_bins = 0;
     for(int bin = 0; bin < TIMEBINS; bin++) {if(TimeBinActive[bin]) {hw.active_bins |= (1ULL << bin);}}
+#ifdef GRAVITY_FEWBODY_MULTIPLES
+    ml_fewbody_get_excluded_ids_device(&hw.fb_excl_ids, &hw.fb_excl_n);
+#endif
     return hw;
 }
 
@@ -529,6 +550,9 @@ int hermite_source_needs_prediction(int no, struct particle_data *pp, struct Her
     if(hw.active_bins & (1ULL << pp[no].TimeBin)) {return 0;}
     if(hw.ti_current < pp[no].Ti_begstep) {return 0;}
     if(hw.ti_current - pp[no].Ti_begstep > pp[no].integertime_step()) {return 0;}
+#ifdef GRAVITY_FEWBODY_MULTIPLES
+    if(hw.fb_excl_n > 0 && hermite_fewbody_id_excluded(hw.fb_excl_ids, hw.fb_excl_n, pp[no].ID)) {return 0;}
+#endif
     return eligible_for_hermite(no, pp);
 }
 

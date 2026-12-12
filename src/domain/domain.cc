@@ -10,8 +10,8 @@
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
-#ifdef ML_FEWBODY_MULTIPLES
-#include "../ml/fewbody_multiples.h"
+#ifdef GRAVITY_FEWBODY_MULTIPLES
+#include "../gravity/fewbody_multiples.h"
 #endif
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
 #include "../core/transport_subcycle.h"
@@ -6903,7 +6903,7 @@ void domain_apply_random_shift(void)
         }
 #endif
     }
-#ifdef ML_FEWBODY_MULTIPLES
+#ifdef GRAVITY_FEWBODY_MULTIPLES
     ml_fewbody_apply_frame_shift(delta);
 #endif
 

@@ -1314,28 +1314,28 @@ endif
 # cpu.txt timing breakdown (OUTPUT_TIMING_BREAKDOWN): Kokkos Tools callbacks and device events; empty without the flag
 GPU_OBJS += system/timing_breakdown.o
 
-# shared softened-field spatial patches (ML_SHARED_FIELD_PATCHES): rank-local gravity walk accelerator
-ifneq (,$(filter ML_SHARED_FIELD_PATCHES,$(CONFIGVARS)))
+# shared softened-field spatial patches (ML_SHARED_FIELD_PATCHES or ML_NBODY_ACCELERATION): gravity walk accelerator
+ifneq (,$(filter ML_SHARED_FIELD_PATCHES ML_NBODY_ACCELERATION,$(CONFIGVARS)))
 GPU_OBJS += ml/shared_field_patches.o
 INCL     += ml/shared_field_patches.h
 endif
 
-# opt-in sparse Poisson-aware smooth field patches (live ML_SFP_SPARSE_POISSON or read-only ML_SFP_SPARSE_SHADOW; unified SSOT)
-ifneq (,$(filter ML_SFP_SPARSE_POISSON ML_SFP_SPARSE_SHADOW,$(CONFIGVARS)))
+# sparse Poisson-aware smooth field patches (ML_SFP_SPARSE_POISSON, ML_SFP_SPARSE_SHADOW, or ML_NBODY_ACCELERATION)
+ifneq (,$(filter ML_SFP_SPARSE_POISSON ML_SFP_SPARSE_SHADOW ML_NBODY_ACCELERATION,$(CONFIGVARS)))
 GPU_OBJS += ml/sfp_sparse_poisson.o
 INCL     += ml/sfp_sparse_poisson.h
 endif
 
-# multi-center on-the-fly learned potential deep-rung orbit accelerator (ML_DEEP_ORBIT)
-ifneq (,$(filter ML_DEEP_ORBIT,$(CONFIGVARS)))
+# multi-center deep-rung orbit sub-integrator (ML_DEEP_ORBIT or ML_NBODY_ACCELERATION)
+ifneq (,$(filter ML_DEEP_ORBIT ML_NBODY_ACCELERATION,$(CONFIGVARS)))
 GPU_OBJS += ml/deep_orbit.o
 INCL     += ml/deep_orbit.h
 endif
 
-# 0-byte single-owner private few-body multiple integrator for STARFORGE Type-5 sinks (ML_FEWBODY_MULTIPLES)
-ifneq (,$(filter ML_FEWBODY_MULTIPLES,$(CONFIGVARS)))
-GPU_OBJS += ml/fewbody_multiples.o
-INCL     += ml/fewbody_multiples.h
+# 0-byte deterministic 4th-order Hermite few-body multiples sub-integrator (GRAVITY_FEWBODY_MULTIPLES)
+ifneq (,$(filter GRAVITY_FEWBODY_MULTIPLES,$(CONFIGVARS)))
+GPU_OBJS += gravity/fewbody_multiples.o
+INCL     += gravity/fewbody_multiples.h
 endif
 
 # history-based subhalo finder (SUBFIND_HBT): host driver, Kokkos kernels of the unbinding in a device object
@@ -1561,7 +1561,7 @@ ml/sfp_sparse_poisson.o: ml/sfp_sparse_poisson.cc $(INCL) $(CONFIG) compile_time
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 ml/deep_orbit.o: ml/deep_orbit.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
-ml/fewbody_multiples.o: ml/fewbody_multiples.cc $(INCL) $(CONFIG) compile_time_info.cc
+gravity/fewbody_multiples.o: gravity/fewbody_multiples.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 structure/hbt/hbt_kokkos.o: structure/hbt/hbt_kokkos.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@

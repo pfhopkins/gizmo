@@ -22,8 +22,8 @@
 #ifdef ML_DEEP_ORBIT
 #include "../ml/deep_orbit.h"
 #endif
-#ifdef ML_FEWBODY_MULTIPLES
-#include "../ml/fewbody_multiples.h"
+#ifdef GRAVITY_FEWBODY_MULTIPLES
+#include "../gravity/fewbody_multiples.h"
 #endif
 
 
@@ -284,8 +284,8 @@ void run(void)
 #ifdef ML_DEEP_ORBIT
             ml_deep_orbit_before_domain_decomp(); /* ensure no open ML_DEEP_ORBIT window is written to final restart */
 #endif
-#ifdef ML_FEWBODY_MULTIPLES
-            ml_fewbody_force_close_now(); /* ensure no open ML_FEWBODY_MULTIPLES window is written to final restart */
+#ifdef GRAVITY_FEWBODY_MULTIPLES
+            ml_fewbody_force_close_now(); /* ensure no open GRAVITY_FEWBODY_MULTIPLES window is written to final restart */
 #endif
 #if defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)
             rearrange_particle_sequence(); /* fold the last step's promoted grains into the gas block, so the restart carries their cells */
@@ -356,7 +356,7 @@ void run(void)
 #ifdef ML_DEEP_ORBIT
         ml_deep_orbit_open_windows();
 #endif
-#ifdef ML_FEWBODY_MULTIPLES
+#ifdef GRAVITY_FEWBODY_MULTIPLES
         ml_fewbody_open_windows();
 #endif
         /* The kept neighbour index follows the kicked velocities before anything drifts on them. Every
@@ -387,7 +387,7 @@ void run(void)
 #ifdef ML_DEEP_ORBIT
         ml_deep_orbit_close_due_windows();
 #endif
-#ifdef ML_FEWBODY_MULTIPLES
+#ifdef GRAVITY_FEWBODY_MULTIPLES
         ml_fewbody_close_due_windows();
 #endif
         cpu_charge(CPU_DRIFT, measure_time());
@@ -453,7 +453,7 @@ void run(void)
 #ifdef ML_DEEP_ORBIT
         ml_deep_orbit_on_tree_step((domain_cadence_reached || DomainReconstructFlag || TreeReconstructFlag) ? 1 : 0);
 #endif
-#ifdef ML_FEWBODY_MULTIPLES
+#ifdef GRAVITY_FEWBODY_MULTIPLES
         ml_fewbody_on_tree_step((domain_cadence_reached || DomainReconstructFlag || TreeReconstructFlag) ? 1 : 0);
 #endif
         /* A decomposition always brings a new tree with it, but a new tree does not need a
@@ -480,7 +480,7 @@ void run(void)
 #ifdef ML_DEEP_ORBIT
             ml_deep_orbit_before_domain_decomp();
 #endif
-#ifdef ML_FEWBODY_MULTIPLES
+#ifdef GRAVITY_FEWBODY_MULTIPLES
             ml_fewbody_before_domain_decomp();
 #endif
             domain_arm_step_prepay(1);   /* these also cost the step they are made for (domain.cc) */
@@ -497,7 +497,7 @@ void run(void)
 #ifdef ML_DEEP_ORBIT
             ml_deep_orbit_after_domain_decomp();
 #endif
-#ifdef ML_FEWBODY_MULTIPLES
+#ifdef GRAVITY_FEWBODY_MULTIPLES
             ml_fewbody_after_domain_decomp();
 #endif
             /* Cleared here rather than inside the decomposition, because the request is made to
@@ -617,7 +617,7 @@ void run(void)
 
         calculate_non_standard_physics();	/* source terms are here treated in a strang-split fashion (sinks, cooling, FoF, RT subcycle) */
 
-#ifdef ML_FEWBODY_MULTIPLES
+#ifdef GRAVITY_FEWBODY_MULTIPLES
         ml_fewbody_before_hermite_step();
 #endif
 #ifdef HERMITE_INTEGRATION // we do a prediction step using the saved "old" pos, accel and jerk from the beginning of the timestep. Then we recompute accel and jerk and do the correction
@@ -636,7 +636,7 @@ void run(void)
 #ifdef ML_DEEP_ORBIT
            && !ml_deep_orbit_is_window_open()
 #endif
-#ifdef ML_FEWBODY_MULTIPLES
+#ifdef GRAVITY_FEWBODY_MULTIPLES
            && !ml_fewbody_is_window_open()
 #endif
            )
@@ -695,7 +695,7 @@ void run(void)
 #ifdef ML_DEEP_ORBIT
                && !ml_deep_orbit_is_window_open()
 #endif
-#ifdef ML_FEWBODY_MULTIPLES
+#ifdef GRAVITY_FEWBODY_MULTIPLES
                && !ml_fewbody_is_window_open()
 #endif
                )

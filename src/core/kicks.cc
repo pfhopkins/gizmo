@@ -8,8 +8,8 @@
 #ifdef ML_DEEP_ORBIT
 #include "../ml/deep_orbit.h"
 #endif
-#ifdef ML_FEWBODY_MULTIPLES
-#include "../ml/fewbody_multiples.h"
+#ifdef GRAVITY_FEWBODY_MULTIPLES
+#include "../gravity/fewbody_multiples.h"
 #endif
 #include "timestep_functions.h" /* apply_special_boundary_conditions_P */
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
@@ -668,7 +668,7 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
             dp -= P[i].GravAccel * (mass_pred * dt_gravkick);
         }
 #endif
-#ifdef ML_FEWBODY_MULTIPLES
+#ifdef GRAVITY_FEWBODY_MULTIPLES
         if((mode == 0 && ml_fewbody_is_opening_member(i)) ||
            (mode == 1 && ml_fewbody_is_closing_member(i)))
         {

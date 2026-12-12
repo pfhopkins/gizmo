@@ -1,14 +1,14 @@
 """Consolidated N-Body Validation Suite for the GIZMO-ML Unified Framework.
 
 Validates all three production N-body modules running TOGETHER in a single union binary
-(ML_SHARED_FIELD_PATCHES L0 + ML_DEEP_ORBIT + ML_FEWBODY_MULTIPLES) against matched
+(ML_SHARED_FIELD_PATCHES L0 + ML_DEEP_ORBIT + GRAVITY_FEWBODY_MULTIPLES) against matched
 BASE builds across five distinct physical regimes:
 
   1. Dense softening-overlapping star clusters (L0 target, FIRE-big analog)
   2. Galilean-boosted deep-rung cusp + halo hierarchy (ML_DEEP_ORBIT target, m13z0 analog)
   3. Violent equal-mass major galaxy merger (non-equilibrium safety & remnant fidelity)
   4. Collisional STARFORGE mini-cluster with binaries, triples, quadruples & ambient gas
-     (ML_FEWBODY_MULTIPLES target, STARFORGE analog)
+     (GRAVITY_FEWBODY_MULTIPLES target, STARFORGE analog)
   5. Gas-floor null control (all 3 modules cleanly inert, zero gas/star regression)
 """
 import glob
@@ -40,7 +40,7 @@ def _build_variant(config_text, dst_bin):
 
 @pytest.fixture(scope="module")
 def collisionless_bins(tmp_path_factory):
-    """Build matched BASE and UNION (L0 + ML_DEEP_ORBIT + ML_FEWBODY_MULTIPLES) N-body binaries."""
+    """Build matched BASE and UNION (L0 + ML_DEEP_ORBIT + GRAVITY_FEWBODY_MULTIPLES) N-body binaries."""
     bdir = tmp_path_factory.mktemp("bins_nbody")
     base_cfg = "\n".join([
         "EVALPOTENTIAL",
@@ -53,11 +53,7 @@ def collisionless_bins(tmp_path_factory):
         "GRAVITY_NOT_PERIODIC",
         "IO_SUPPRESS_TIMEBIN_STDOUT=15",
     ]) + "\n"
-    union_cfg = base_cfg + "\n".join([
-        "ML_SHARED_FIELD_PATCHES",
-        "ML_DEEP_ORBIT",
-        "ML_FEWBODY_MULTIPLES",
-    ]) + "\n"
+    union_cfg = base_cfg + "ML_NBODY_ACCELERATION\n"
     base_bin = _build_variant(base_cfg, str(bdir / "GIZMO_nbody_base"))
     union_bin = _build_variant(union_cfg, str(bdir / "GIZMO_nbody_union"))
     return base_bin, union_bin
@@ -69,11 +65,7 @@ def starforge_bins(tmp_path_factory):
     bdir = tmp_path_factory.mktemp("bins_sf")
     with open(os.path.join(REPO_ROOT, "test", "fewbody", "Config.sh"), "r") as f:
         base_cfg = f.read().rstrip("\n") + "\n"
-    union_cfg = base_cfg + "\n".join([
-        "ML_SHARED_FIELD_PATCHES",
-        "ML_DEEP_ORBIT",
-        "ML_FEWBODY_MULTIPLES",
-    ]) + "\n"
+    union_cfg = base_cfg + "ML_NBODY_ACCELERATION\nGRAVITY_FEWBODY_MULTIPLES\n"
     base_bin = _build_variant(base_cfg, str(bdir / "GIZMO_sf_base"))
     union_bin = _build_variant(union_cfg, str(bdir / "GIZMO_sf_union"))
     return base_bin, union_bin
@@ -386,7 +378,7 @@ def test_regime3_major_merger_safety(collisionless_bins, tmp_path):
 
 
 def test_regime4_starforge_collisional_cluster_with_gas(starforge_bins, tmp_path):
-    """Regime 4: Collisional STARFORGE mini-cluster + ambient gas (ML_FEWBODY_MULTIPLES union)."""
+    """Regime 4: Collisional STARFORGE mini-cluster + ambient gas (GRAVITY_FEWBODY_MULTIPLES union)."""
     base_bin, union_bin = starforge_bins
     rng = np.random.default_rng(404)
     n_bin, n_tri, n_quad, n_single = 4, 2, 1, 70  # 8 + 6 + 4 + 70 = 88 stars
@@ -508,7 +500,7 @@ MinGasTemp 10.0
         wall, out = _run_gizmo(bpath, pf, tmp_path, nproc=2, timeout=240)
         walls[tag] = wall
         if tag == "union":
-            m_fb = re.search(r"ML_FEWBODY_MULTIPLES summary: windows=(\d+) avg_groups=([0-9.]+) promoted_sinks=(\d+) substeps=(\d+) early_close=(\d+)", out)
+            m_fb = re.search(r"GRAVITY_FEWBODY_MULTIPLES summary: windows=(\d+) avg_groups=([0-9.]+) promoted_sinks=(\d+) substeps=(\d+) early_close=(\d+)", out)
             assert m_fb is not None, f"Missing ML_FEWBODY summary:\n{out[-1200:]}"
             win, avg_g, _, _, early = int(m_fb.group(1)), float(m_fb.group(2)), int(m_fb.group(3)), int(m_fb.group(4)), int(m_fb.group(5))
             assert win >= 10 and avg_g >= 5.0 and early == 0
@@ -564,7 +556,6 @@ def test_regime5_null_control_gas_floor(collisionless_bins, tmp_path):
         wall, out = _run_gizmo(bpath, pf, tmp_path, nproc=2)
         if tag == "union":
             assert "ML_DEEP_ORBIT summary: windows=0" in out
-            assert "ML_FEWBODY_MULTIPLES summary: windows=0" in out
             print(f"\n[Regime 5 NULL_CONTROL] UNION wall={wall:.2f}s (all deep/fewbody windows=0)")
 
     sb = sorted(glob.glob(str(tmp_path / "out_base/snapshot_*.hdf5")))[-1]

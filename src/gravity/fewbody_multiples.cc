@@ -1,4 +1,4 @@
-/* 0-Byte Single-Owner Private Few-Body Multiple Integrator (ML_FEWBODY_MULTIPLES).
+/* 0-Byte Deterministic Private Few-Body Multiple Integrator (GRAVITY_FEWBODY_MULTIPLES).
  *
  * Accelerates STARFORGE Type-5 collisional sink multiples (N = 2..16: hard binaries,
  * hierarchical triples, quadruples, compact mini-clusters) under HERMITE_INTEGRATION.
@@ -25,6 +25,7 @@
 #include <math.h>
 #include <vector>
 #include <algorithm>
+#include <Kokkos_Core.hpp>
 
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
@@ -35,7 +36,7 @@
 #include "../core/proto.h"
 #include "../core/timestep_functions.h"
 
-#ifdef ML_FEWBODY_MULTIPLES
+#ifdef GRAVITY_FEWBODY_MULTIPLES
 
 #include "fewbody_multiples.h"
 
@@ -96,10 +97,27 @@ static inline Vec3<double> fb_min_image(const Vec3<double> &a, const Vec3<double
 static inline Vec3<double> fb_wrap_pos(const Vec3<double> &p)
 {
     Vec3<double> out = p;
-#ifdef BOX_PERIODIC
+#if defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC)
     const double L[3] = {boxSize_X, boxSize_Y, boxSize_Z};
+    const int wrap_d[3] = {
+#if defined(BOX_REFLECTING_X) || defined(BOX_OUTFLOW_X)
+        0,
+#else
+        1,
+#endif
+#if defined(BOX_REFLECTING_Y) || defined(BOX_OUTFLOW_Y)
+        0,
+#else
+        1,
+#endif
+#if defined(BOX_REFLECTING_Z) || defined(BOX_OUTFLOW_Z)
+        0
+#else
+        1
+#endif
+    };
     for(int d = 0; d < 3; d++) {
-        if(L[d] > 0.0) {
+        if(wrap_d[d] && L[d] > 0.0) {
             while(out[d] < 0.0)  {out[d] += L[d];}
             while(out[d] >= L[d]) {out[d] -= L[d];}
         }
@@ -641,6 +659,32 @@ static std::vector<ClosingKB>    g_closing_kb_glob;
 
 static std::vector<SnapSaved>    g_snap_saved;
 
+/* Device-readable sorted list of Hermite-excluded Type-5 IDs (closes host/device parity P0-1). */
+static Kokkos::View<MyIDType*, Kokkos::SharedSpace> g_dev_excl_ids;
+static int                                          g_dev_excl_n = 0;
+
+static void fb_publish_excluded_ids_device(void)
+{
+    std::vector<MyIDType> ids;
+    if(g_inflight) {
+        for(const auto &ep : g_endpoints) {
+            for(int k = 0; k < ep.n_mem; k++) {ids.push_back(ep.keys[k].id);}
+        }
+    }
+    if(g_closing_this_step) {
+        const auto &src = g_closing_use_key_lookup ? g_closing_kb_glob : g_closing_kb_loc;
+        for(const auto &ck : src) {ids.push_back(ck.key.id);}
+    }
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    const int n = (int)ids.size();
+    if(n > (int)g_dev_excl_ids.extent(0)) {
+        g_dev_excl_ids = Kokkos::View<MyIDType*, Kokkos::SharedSpace>("fb_dev_excl_ids", std::max(n, 64));
+    }
+    for(int i = 0; i < n; i++) {g_dev_excl_ids(i) = ids[i];}
+    g_dev_excl_n = n;
+}
+
 /* Telemetry */
 static long long g_stat_windows = 0;
 static long long g_stat_groups_tot = 0;
@@ -826,7 +870,7 @@ void ml_fewbody_prepare_step(double dt_displacement)
 
     struct ClosingCleanup {
         bool run;
-        ~ClosingCleanup() {if(run) {clear_closing_sparse();}}
+        ~ClosingCleanup() {if(run) {clear_closing_sparse(); fb_publish_excluded_ids_device();}}
     } cleanup_guard{had_close};
 
     if(g_window_open) {return;}
@@ -1277,6 +1321,17 @@ bool ml_fewbody_is_hermite_excluded(int i)
     return false;
 }
 
+void ml_fewbody_get_excluded_ids_device(const MyIDType **ids_out, int *n_out)
+{
+    if(g_dev_excl_n > 0 && g_dev_excl_ids.data() != nullptr) {
+        *ids_out = g_dev_excl_ids.data();
+        *n_out   = g_dev_excl_n;
+    } else {
+        *ids_out = nullptr;
+        *n_out   = 0;
+    }
+}
+
 bool ml_fewbody_is_window_open(void)
 {
     return g_window_open;
@@ -1577,7 +1632,7 @@ void ml_fewbody_open_windows(void)
         /* Post-promotion solve failure (key mismatch, exceeded FB_MAX_SUBSTEPS, energy/work gate, or NaN):
          * request a clean collective controlled stop rather than leaving promoted sinks un-integrated
          * with suppressed opening kicks (Codex P0-1 / Claude P0-3 / Blind Spot #2). */
-        gizmo_request_controlled_stop(1, "ML_FEWBODY_MULTIPLES: committed group solve failed key/energy/substep gate",
+        gizmo_request_controlled_stop(1, "GRAVITY_FEWBODY_MULTIPLES: committed group solve failed key/energy/substep gate",
                                       __FILE__, __LINE__, __func__);
         clear_idx_to_slot_sparse();
         g_opening_this_step = false;
@@ -1642,6 +1697,7 @@ void ml_fewbody_open_windows(void)
     g_members_identity_epoch = fb_current_identity_epoch();
     g_opening_this_step = false;
     g_inflight = true;
+    fb_publish_excluded_ids_device();
     g_stat_windows++;
     g_stat_groups_tot += g_n_planned_groups;
     g_stat_members_tot += n_loc;
@@ -1700,6 +1756,7 @@ void ml_fewbody_close_due_windows(void)
     g_members.clear();
     g_endpoints.clear();
     g_owned_groups.clear();
+    fb_publish_excluded_ids_device();
     gpu_particles_arena_invalidate();
 }
 
@@ -1710,7 +1767,7 @@ void ml_fewbody_force_close_now(void)
     const double t_rel = get_drift_factor_undilated(g_ti_open, All.Ti_Current);
     std::vector<GroupState> states;
     if(!fb_eval_all_groups_at_time_collective(t_rel, states)) {
-        gizmo_request_controlled_stop(1, "ML_FEWBODY_MULTIPLES: force_close collective replay failed",
+        gizmo_request_controlled_stop(1, "GRAVITY_FEWBODY_MULTIPLES: force_close collective replay failed",
                                       __FILE__, __LINE__, __func__);
         clear_idx_to_slot_sparse();
         g_window_open = false;
@@ -1764,6 +1821,7 @@ void ml_fewbody_force_close_now(void)
     g_members.clear();
     g_endpoints.clear();
     g_owned_groups.clear();
+    fb_publish_excluded_ids_device();
     gpu_particles_arena_invalidate();
 }
 
@@ -1869,6 +1927,7 @@ void ml_fewbody_after_domain_decomp(void)
     std::sort(g_closing_kb_glob.begin(), g_closing_kb_glob.end(),
               [](const ClosingKB &a, const ClosingKB &b){ return a.key < b.key; });
     g_closing_use_key_lookup = true;
+    fb_publish_excluded_ids_device();
 }
 
 void ml_fewbody_snapshot_begin(void)
@@ -1881,7 +1940,7 @@ void ml_fewbody_snapshot_begin(void)
     const double t_rel = get_drift_factor_undilated(g_ti_open, All.Ti_Current);
     std::vector<GroupState> states;
     if(!fb_eval_all_groups_at_time_collective(t_rel, states)) {
-        gizmo_request_controlled_stop(1, "ML_FEWBODY_MULTIPLES: snapshot collective replay failed",
+        gizmo_request_controlled_stop(1, "GRAVITY_FEWBODY_MULTIPLES: snapshot collective replay failed",
                                       __FILE__, __LINE__, __func__);
         return;
     }
@@ -1927,13 +1986,15 @@ void ml_fewbody_snapshot_end(void)
 
 void ml_fewbody_finalize(void)
 {
+    g_dev_excl_ids = Kokkos::View<MyIDType*, Kokkos::SharedSpace>();
+    g_dev_excl_n = 0;
     long long loc[2] = {g_stat_members_tot, g_stat_substeps_tot};
     long long glob[2] = {0, 0};
     MPI_Reduce(loc, glob, 2, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
     double tloc[2] = {g_time_prep, g_time_solve}, tmax[2] = {0.0, 0.0};
     MPI_Reduce(tloc, tmax, 2, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
     if(ThisTask == 0) {
-        printf("ML_FEWBODY_MULTIPLES summary: windows=%lld avg_groups=%.2f promoted_sinks=%lld substeps=%lld early_close=%lld maxrank_s(prep=%.2f solve=%.2f)\n",
+        printf("GRAVITY_FEWBODY_MULTIPLES summary: windows=%lld avg_groups=%.2f promoted_sinks=%lld substeps=%lld early_close=%lld maxrank_s(prep=%.2f solve=%.2f)\n",
                g_stat_windows, (double)g_stat_groups_tot / std::max(g_stat_windows, 1LL),
                glob[0], glob[1], g_stat_early_closes, tmax[0], tmax[1]);
         fflush(stdout);
@@ -1947,6 +2008,7 @@ int  ml_fewbody_maybe_promote_bin(int, int) { return 0; }
 bool ml_fewbody_is_opening_member(int) { return false; }
 bool ml_fewbody_is_closing_member(int) { return false; }
 bool ml_fewbody_is_hermite_excluded(int) { return false; }
+void ml_fewbody_get_excluded_ids_device(const MyIDType **ids_out, int *n_out) { *ids_out = nullptr; *n_out = 0; }
 bool ml_fewbody_is_window_open(void) { return false; }
 bool ml_fewbody_is_inflight_member(int) { return false; }
 void ml_fewbody_open_windows(void) {}
@@ -1961,4 +2023,4 @@ void ml_fewbody_snapshot_begin(void) {}
 void ml_fewbody_snapshot_end(void) {}
 void ml_fewbody_finalize(void) {}
 
-#endif /* ML_FEWBODY_MULTIPLES */
+#endif /* GRAVITY_FEWBODY_MULTIPLES */
