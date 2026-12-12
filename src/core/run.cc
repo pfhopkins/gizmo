@@ -770,6 +770,11 @@ void calculate_non_standard_physics(void)
     transport_subcycle_prepare_topology();
     gizmo_exit_bad_stop_if_requested("run:transport_subcycle_setup");
     cpu_charge(CPU_TRANSPORT_SYNC, measure_time());
+#if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING) && !defined(CHIMES) && !defined(COOL_GRACKLE)
+    for(int idx : ActiveParticleList) {
+        if(P[idx].Type == 0 && P[idx].Mass > 0) {CellP[idx].CoolWorkIters = 0;}
+    }
+#endif
     for(int transport_sub = 0; transport_sub < All.Transport_Subcycle_N; transport_sub += transport_subcycle_round_step()) {
     /* --- recompute transport fluxes every sub-step and apply kick --- */
     transport_subcycle_exchange_fluxes(transport_sub);

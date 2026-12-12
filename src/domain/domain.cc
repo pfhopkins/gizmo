@@ -3110,11 +3110,11 @@ static double domain_gas_work_weight(int i)
     }
 #endif
 #if defined(COOLING) && !defined(CHIMES) && !defined(COOL_GRACKLE)
-    /* Up-weight stiff radiative/IR cooling cells (high solver eval count) with a bounded factor
-     * so concentrated dense cooling clumps spread across ranks instead of stalling cooling barriers. */
-    if(CellP[i].CoolWorkIters > 8) {
-        const int excess = (CellP[i].CoolWorkIters > 33) ? 25 : ((int)CellP[i].CoolWorkIters - 8);
-        weight *= (1.0 + 0.12 * (double)excess);
+    /* Add bounded cooling-stiffness work for dense/stiff radiative-cooling cells (without scaling
+     * NumNgb^3 hydro work or perturbing ordinary quiescent cells <= 12 rootfind evals). */
+    if(CellP[i].CoolWorkIters > 12) {
+        const int excess = (CellP[i].CoolWorkIters > 36) ? 24 : ((int)CellP[i].CoolWorkIters - 12);
+        weight += 0.25 * (double)excess;
     }
 #endif
     return weight;

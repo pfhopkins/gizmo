@@ -570,6 +570,9 @@ struct CoolingCompactIn {
     MyFloat c_t_dust;
     MyFloat c_t_rad_cw;
 #endif
+#if defined(TRANSPORT_SUBCYCLE_COOLING) && !defined(CHIMES) && !defined(COOL_GRACKLE)
+    unsigned char c_cool_iters;
+#endif
 };
 
 struct CoolingCompactOut {
@@ -854,6 +857,9 @@ static void cooling_compact_pack_host(CoolingCompactIn *dst, const int *idx, int
         r.c_t_rad    = ci.Radiation_Temperature;
         r.c_t_dust   = ci.Dust_Temperature;
         r.c_t_rad_cw = ci.Radiation_Temperature_CoolingWeighted;
+#endif
+#if defined(TRANSPORT_SUBCYCLE_COOLING) && !defined(CHIMES) && !defined(COOL_GRACKLE)
+        r.c_cool_iters = ci.CoolWorkIters;
 #endif
     }
 }
@@ -1308,7 +1314,11 @@ void cooling_parent_routine(void)
                         kc[j].Radiation_Temperature_CoolingWeighted = r.c_t_rad_cw;
 #endif
 #if !defined(CHIMES) && !defined(COOL_GRACKLE)
+#if defined(TRANSPORT_SUBCYCLE_COOLING)
+                        kc[j].CoolWorkIters = r.c_cool_iters;
+#else
                         kc[j].CoolWorkIters = 0;
+#endif
 #endif
                     });
                 } catch(const std::exception &e) {
@@ -1738,6 +1748,9 @@ void cooling_parent_routine(void)
 COOLING_SOLVE_FUNCTION
 void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cell_data *cell)
 {
+#if !defined(CHIMES) && !defined(COOL_GRACKLE) && !defined(TRANSPORT_SUBCYCLE_COOLING)
+    cell[i].CoolWorkIters = 0;
+#endif
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
     cell[i].CRShockCoolingPayment = 0.;
 #endif
@@ -2494,6 +2507,7 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
         continue;
     }
 #endif
+    int rootfind_evals = cool_evals; /* snapshot rootfind-only evaluations (exclude post-solve consistency re-eval below) */
 #if defined(RADTRANSFER) || defined(RT_INFRARED) || defined(OUTPUT_DUST_TEMPERATURE) || defined(OUTPUT_COOLRATE_DETAIL) || defined(OUTPUT_MOLECULAR_FRACTION)
     /* Ensure RT/dust/diagnostic cooling side effects (Dust_Temperature, Radiation_Temperature_CoolingWeighted,
        Lambda_RadiativeCooling_toRHDBins[], and optional cooling-rate/molecular diagnostics) correspond to
@@ -2510,7 +2524,12 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
     } while(true);
 #endif
     if(target >= 0) {
-        cell[target].CoolWorkIters = (unsigned char)((cool_evals > 255) ? 255 : cool_evals);
+#if defined(TRANSPORT_SUBCYCLE_COOLING)
+        const int tot_evals = (int)cell[target].CoolWorkIters + rootfind_evals;
+        cell[target].CoolWorkIters = (unsigned char)((tot_evals > 255) ? 255 : tot_evals);
+#else
+        cell[target].CoolWorkIters = (unsigned char)((rootfind_evals > 255) ? 255 : rootfind_evals);
+#endif
     }
 
     double specific_energy_codeunits_toreturn = u / UNIT_SPECEGY_IN_CGS;    /* in internal units */
@@ -4984,6 +5003,8 @@ static int g_kick_host_dyn_pinned = 0;
 static struct transport_substep_kick_ghost_export *g_kick_host_exp_buf = nullptr;
 static int g_kick_host_exp_cap    = 0;
 static int g_kick_host_exp_pinned = 0;
+static void *g_kick_host_chunk_buf = nullptr;
+static size_t g_kick_host_chunk_cap_bytes = 0;
 static int *g_kick_host_warn_pin  = nullptr;
 /* Per-kick O(n_exp)-sized open-addressed lookup table (with bounded-probe sorted fallback)
  * mapping exported cell_idx -> export slot q_exp; send-list membership comes from the
@@ -5127,6 +5148,7 @@ void transport_substep_kick_hbm_release_all(void)
         else                       {free(g_kick_host_exp_buf);}
         g_kick_host_exp_buf = nullptr; g_kick_host_exp_pinned = 0; g_kick_host_exp_cap = 0;
     }
+    if(g_kick_host_chunk_buf) {free(g_kick_host_chunk_buf); g_kick_host_chunk_buf = nullptr; g_kick_host_chunk_cap_bytes = 0;}
     if(g_kick_host_warn_pin) {gizmo_gpu_free_pinned_host(g_kick_host_warn_pin); g_kick_host_warn_pin = nullptr;}
     transport_substep_kick_exp_lookup_release();
     std::vector<int>().swap(g_kick_export_rows);
@@ -5192,8 +5214,9 @@ static void transport_substep_kick_hbm_device_release(int already_fenced = 0, in
                               + g_kick_row_to_exp_slot.capacity()) * sizeof(int)
                              + g_kick_is_exp_scratch.capacity() * sizeof(uint8_t)
                              + g_kick_exp_sorted.capacity() * sizeof(std::pair<int, int>);
-    if(st_b + cur_dyn_b + cur_exp_b + lookup_b > GIZMO_KICK_HOST_RETAIN_CAP_BYTES) {
+    if(st_b + cur_dyn_b + cur_exp_b + g_kick_host_chunk_cap_bytes + lookup_b > GIZMO_KICK_HOST_RETAIN_CAP_BYTES) {
         if(g_kick_host_static) {free(g_kick_host_static); g_kick_host_static = nullptr; g_kick_host_static_cap = 0;}
+        if(g_kick_host_chunk_buf) {free(g_kick_host_chunk_buf); g_kick_host_chunk_buf = nullptr; g_kick_host_chunk_cap_bytes = 0;}
         transport_substep_kick_exp_lookup_release();
         std::vector<int>().swap(g_kick_export_rows);
         std::vector<int>().swap(g_kick_cell_idx);
@@ -5372,83 +5395,94 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
                 if(have_ev) {ev[0].destroy(); ev[1].destroy();}
             }
         } else {
-            /* Fallback when streaming staging is unavailable or prepare used host_dyn directly:
-             * use g_kick_host_dyn if present, else allocate a temporary host buffer so modified
-             * device state is never silently dropped. */
-            struct transport_substep_kick_dyn *tmp_dyn = nullptr;
-            struct transport_substep_kick_dyn *dst_dyn = g_kick_host_dyn;
-            int dst_pinned = g_kick_host_dyn_pinned;
-            if(dst_dyn == nullptr) {
-                tmp_dyn = (struct transport_substep_kick_dyn *) malloc((size_t)n_rows * dyn_sz);
-                dst_dyn = tmp_dyn;
-                dst_pinned = 0;
+            /* Non-streamed fallback: drain stream, check warn flags, then read back g_kick_dev_dyn
+             * in bounded (<= 8 MiB) chunks using the pageable host chunk buffer pre-allocated in
+             * prepare (avoiding any full-n_rows host allocation after device ownership). */
+            Kokkos::DefaultExecutionSpace exec;
+            int pre_copy_err = 0;
+            try {
+                if(g_kick_dev_warn_flags) {
+                    Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hw_v(warn_h, 2);
+                    Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dw_v(g_kick_dev_warn_flags, 2);
+                    Kokkos::deep_copy(exec, hw_v, dw_v);
+                }
+            } catch(const std::exception &) {
+                pre_copy_err = 1;
             }
-            if(dst_dyn == nullptr) {
+            try { exec.fence(g_tsub_kick_flush_lbl); }
+            catch(...) {
+                pre_copy_err = 1;
+                try { exec.fence(g_tsub_kick_err_recover_lbl); }
+                catch(const std::exception &re) {
+                    char fmsg[256];
+                    snprintf(fmsg, sizeof(fmsg), "transport_substep_kick_hbm_flush: fallback recovery fence failed: %s", re.what());
+                    gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+                } catch(...) {
+                    gizmo_fatal_hard_exit_reviewed(90009003, "transport_substep_kick_hbm_flush: fallback recovery fence failed",
+                                                   __FILE__, __LINE__, __FUNCTION__);
+                }
+            }
+            did_fence = 1;
+            g_kick_host_dyn_h2d_inflight = 0;
+            hydro_substep_dev_cache_note_stream_fenced();
+            const int ferr = gizmo_gpu_check_last_error("transport_substep_kick_hbm_flush", n_rows, -1);
+            if(pre_copy_err || ferr) {
                 flush_ok = 0;
-                gizmo_request_controlled_stop(7718, "transport_substep_kick_hbm_flush: host fallback alloc failed; cannot write back device state",
-                                              __FILE__, __LINE__, __FUNCTION__);
+                if(!ferr) {
+                    gizmo_request_controlled_stop(7718, "transport_substep_kick_hbm_flush: fallback warn-flag D2H failed; withholding state scatter",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                }
+            } else if(warn_h[0] > 0) {
+                flush_ok = 0;
+                char msg[256];
+                snprintf(msg, sizeof(msg),
+                         "transport_substep_kick_hbm: Task=%d encountered %d non-finite post-kick Rad_E_gamma cell-substep events; stopping before publishing corrupt state",
+                         ThisTask, warn_h[0]);
+                PRINT_WARNING("%s\n", msg);
+                gizmo_request_controlled_stop(7718, msg, __FILE__, __LINE__, __FUNCTION__);
             } else {
-                int fb_d2h_err = 0;
-                Kokkos::DefaultExecutionSpace exec;
-                try {
-                    if(dst_pinned) {
-                        Kokkos::View<struct transport_substep_kick_dyn *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v(dst_dyn, (size_t)n_rows);
-                        Kokkos::View<const struct transport_substep_kick_dyn *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v(g_kick_dev_dyn, (size_t)n_rows);
-                        Kokkos::deep_copy(exec, h_v, d_v);
-                        if(g_kick_dev_warn_flags) {
-                            Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hw_v(warn_h, 2);
-                            Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dw_v(g_kick_dev_warn_flags, 2);
-                            Kokkos::deep_copy(exec, hw_v, dw_v);
-                        }
-                    } else {
-                        gizmo_gpu_copy_to_host(dst_dyn, g_kick_dev_dyn, (size_t)n_rows * dyn_sz);
-                        if(g_kick_dev_warn_flags) {
-                            gizmo_gpu_copy_to_host(warn_h, g_kick_dev_warn_flags, 2 * sizeof(int));
-                        }
-                    }
-                } catch(const std::exception &) {
-                    fb_d2h_err = 1;
+                if(warn_h[1] > 0) {
+                    PRINT_WARNING("transport_substep_kick_hbm: Task=%d encountered %d extreme radiation momentum back-reaction cell-substep events (mom_fac <= 0 or > 2).\n", ThisTask, warn_h[1]);
                 }
-                try { exec.fence(g_tsub_kick_flush_lbl); }
-                catch(...) {
-                    fb_d2h_err = 1;
-                    try { exec.fence(g_tsub_kick_err_recover_lbl); }
-                    catch(const std::exception &re) {
-                        char fmsg[256];
-                        snprintf(fmsg, sizeof(fmsg), "transport_substep_kick_hbm_flush: fallback D2H recovery fence failed: %s", re.what());
-                        gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
-                    } catch(...) {
-                        gizmo_fatal_hard_exit_reviewed(90009003, "transport_substep_kick_hbm_flush: fallback D2H recovery fence failed",
-                                                       __FILE__, __LINE__, __FUNCTION__);
-                    }
+                void *tmp_chunk = nullptr;
+                void *chunk_mem = g_kick_host_chunk_buf;
+                size_t chunk_cap_b = g_kick_host_chunk_cap_bytes;
+                if(chunk_mem == nullptr || chunk_cap_b < dyn_sz) {
+                    const size_t full_b = (size_t)n_rows * dyn_sz;
+                    const size_t want_b = (full_b < GIZMO_KICK_RAW_CHUNK_CAP_BYTES) ? full_b : GIZMO_KICK_RAW_CHUNK_CAP_BYTES;
+                    const size_t alloc_b = (want_b > dyn_sz) ? want_b : dyn_sz;
+                    tmp_chunk = malloc(alloc_b);
+                    if(tmp_chunk) {chunk_mem = tmp_chunk; chunk_cap_b = alloc_b;}
                 }
-                did_fence = 1;
-                g_kick_host_dyn_h2d_inflight = 0;
-                hydro_substep_dev_cache_note_stream_fenced();
-                const int ferr = gizmo_gpu_check_last_error("transport_substep_kick_hbm_flush", n_rows, -1);
-                if(fb_d2h_err || ferr) {
+                if(chunk_mem == nullptr || chunk_cap_b < dyn_sz) {
                     flush_ok = 0;
-                    if(!ferr) {
-                        gizmo_request_controlled_stop(7718, "transport_substep_kick_hbm_flush: fallback D2H failed; withholding state scatter",
+                    gizmo_request_controlled_stop(7718, "transport_substep_kick_hbm_flush: bounded fallback chunk alloc failed; cannot write back device state",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                } else {
+                    const int fb_chunk_max = (int)(chunk_cap_b / dyn_sz);
+                    int fb_d2h_err = 0;
+                    struct transport_substep_kick_dyn *h_dyn = (struct transport_substep_kick_dyn *) chunk_mem;
+                    for(int off = 0; off < n_rows; off += fb_chunk_max) {
+                        const int cnt = (n_rows - off < fb_chunk_max) ? (n_rows - off) : fb_chunk_max;
+                        try {
+                            gizmo_gpu_copy_to_host(h_dyn, g_kick_dev_dyn + off, (size_t)cnt * dyn_sz);
+                        } catch(const std::exception &) {
+                            fb_d2h_err = 1;
+                            break;
+                        }
+                        if(gizmo_gpu_check_last_error("tsub_kick_flush_fb_chunk", cnt, off)) {
+                            fb_d2h_err = 1;
+                            break;
+                        }
+                        unpack_kick_dyn_range(h_dyn, off, cnt);
+                    }
+                    if(fb_d2h_err) {
+                        flush_ok = 0;
+                        gizmo_request_controlled_stop(7718, "transport_substep_kick_hbm_flush: fallback chunked D2H failed; stopping after incomplete state scatter",
                                                       __FILE__, __LINE__, __FUNCTION__);
                     }
-                } else {
-                    if(warn_h[0] > 0) {
-                        flush_ok = 0;
-                        char msg[256];
-                        snprintf(msg, sizeof(msg),
-                                 "transport_substep_kick_hbm: Task=%d encountered %d non-finite post-kick Rad_E_gamma cell-substep events; stopping before publishing corrupt state",
-                                 ThisTask, warn_h[0]);
-                        PRINT_WARNING("%s\n", msg);
-                        gizmo_request_controlled_stop(7718, msg, __FILE__, __LINE__, __FUNCTION__);
-                    } else {
-                        if(warn_h[1] > 0) {
-                            PRINT_WARNING("transport_substep_kick_hbm: Task=%d encountered %d extreme radiation momentum back-reaction cell-substep events (mom_fac <= 0 or > 2).\n", ThisTask, warn_h[1]);
-                        }
-                        unpack_kick_dyn_range(dst_dyn, 0, n_rows);
-                    }
                 }
-                if(tmp_dyn) {free(tmp_dyn);}
+                if(tmp_chunk) {free(tmp_chunk);}
             }
         }
     }
@@ -5925,6 +5959,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
         struct transport_substep_kick_static *kstat = g_kick_dev_static + row_off;
         struct transport_substep_kick_dyn *kdyn = g_kick_dev_dyn + row_off;
         struct transport_substep_kick_ir_cache *kir = g_kick_dev_ir_cache + row_off;
+        int *kwarn = g_kick_dev_warn_flags;
         const int kcells_slots = cells_slots;
         try {
             Kokkos::parallel_for(g_tsub_kick_init_gpu_lbl,
@@ -5940,7 +5975,14 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                     struct transport_substep_kick_dyn    &kd = kdyn[q];
                     ks.exp_slot = r.exp_slot;
                     const int i = r.cell_idx;
-                    if(i < 0 || i >= kcells_slots || !(kcells[i].Mass > 0.0)) {
+                    if(i < 0) {
+                        ks.cell_idx = -1;
+                        return;
+                    }
+                    if(i >= kcells_slots || !(kcells[i].Mass > 0.0)) {
+                        /* Host admitted row i >= 0 into g_kick_cell_idx, so device must not silently
+                         * skip initializing kd: trip kwarn[0] so flush withholds scatter cleanly. */
+                        if(kwarn) {Kokkos::atomic_inc(&kwarn[0]);}
                         ks.cell_idx = -1;
                         return;
                     }
@@ -6046,11 +6088,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
         } catch(const std::exception &) {
             return 1;
         }
-#if defined(__CUDACC__)
-        if(cudaPeekAtLastError() != cudaSuccess) {return 1;}
-#elif defined(__HIPCC__)
-        if(hipPeekAtLastError() != hipSuccess) {return 1;}
-#endif
+        if(GizmoGpuEvent::error_pending()) {return 1;}
         return 0;
     };
 
@@ -6125,11 +6163,18 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
         g_kick_host_dyn_h2d_inflight = 1;
     } else {
         g_kick_hbm_streamed = 0;
-        struct transport_substep_kick_raw_in *h_raw = (struct transport_substep_kick_raw_in *) malloc(raw_chunk_bytes);
-        if(!h_raw) {
+        const size_t dyn_sz_fb = sizeof(struct transport_substep_kick_dyn);
+        const size_t min_host_chunk_b = (raw_chunk_bytes > dyn_sz_fb) ? raw_chunk_bytes : dyn_sz_fb;
+        if(!g_kick_host_chunk_buf || g_kick_host_chunk_cap_bytes < min_host_chunk_b) {
+            if(g_kick_host_chunk_buf) {free(g_kick_host_chunk_buf); g_kick_host_chunk_buf = nullptr; g_kick_host_chunk_cap_bytes = 0;}
+            g_kick_host_chunk_buf = malloc(min_host_chunk_b);
+            g_kick_host_chunk_cap_bytes = g_kick_host_chunk_buf ? min_host_chunk_b : 0;
+        }
+        if(!g_kick_host_chunk_buf) {
             transport_substep_kick_hbm_device_release(0);
             return 0;
         }
+        struct transport_substep_kick_raw_in *h_raw = (struct transport_substep_kick_raw_in *) g_kick_host_chunk_buf;
         int fb_err = 0;
         for(int off = 0; off < n_rows_all; off += chunk_max) {
             const int cnt = (n_rows_all - off < chunk_max) ? (n_rows_all - off) : chunk_max;
@@ -6145,7 +6190,6 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
             try { exec.fence("tsub_kick_prep_fb_chunk"); }
             catch(const std::exception &) { fb_err = 1; break; }
         }
-        free(h_raw);
         if(fb_err) {
             try { exec.fence(g_tsub_kick_err_recover_lbl); }
             catch(const std::exception &e) {

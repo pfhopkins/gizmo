@@ -503,6 +503,11 @@ void restart(int modus)
 		}
 	      /* fluid-cell data  */
 	      byten(&CellP[0], N_gas * sizeof(struct gas_cell_data), modus);
+#ifdef COOLING
+	      if(modus > 0) {
+		for(int i_cw = 0; i_cw < N_gas; i_cw++) {CellP[i_cw].CoolWorkIters = 0;}
+	      }
+#endif
 
 #ifdef CHIMES 
 	      gasAbundancesBuf = (ChimesFloat *) malloc(N_gas * ChimesGlobalVars.totalNumberOfSpecies * sizeof(ChimesFloat));

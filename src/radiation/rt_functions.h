@@ -549,14 +549,19 @@ double rt_eqm_dust_temp_solve_impl(int i_id, double T, double Tdust_guess, doubl
     int n_iter = 0;
 
     if(dEdt == 0) {return Tdust_guess;}
+    if(dEdt < 0 && Tdust > Tmax) {
+        Tdust = Tmax;
+        dEdt = eval_dEdt(Tdust);
+        if(dEdt >= 0) {return Tmax;}
+    }
     const int bracket_cooling = (dEdt < 0) ? 1 : 0;
     if(bracket_cooling)
     {
         scalefac = 0.9;
         const double Tdust_floor = 2.73 / All.cf_atime; // CMB temperature floor
-        T_upper = DMIN(Tmax, Tdust); dEdt_upper = dEdt_guess;
+        T_upper = Tdust; dEdt_upper = dEdt;
         while(dEdt < 0 && Tdust > Tdust_floor && n_iter < MAXITER) {
-            T_upper = DMIN(Tmax, Tdust); dEdt_upper = dEdt; /* carry previous point along as near end of bracket */
+            T_upper = Tdust; dEdt_upper = dEdt; /* carry previous point along as near end of bracket */
             Tdust *= scalefac; Tdust = DMAX(Tdust, Tdust_floor);
             dEdt = eval_dEdt(Tdust);
             if(dEdt == 0) {return Tdust;}
@@ -899,6 +904,70 @@ void rt_ir_clamp_cell_temps(int i, struct gas_cell_data *cell, double *tdust_out
 #endif
 
 #if defined(RADTRANSFER) || defined(RT_USE_GRAVTREE)
+/* Value-taking SSOT kappa and absorption-fraction helpers for fixed bands
+ * (photoion H0/He0/He1/He2 and hard/soft X-ray), shared by rt_kappa(),
+ * rt_absorb_frac_albedo(), rt_update_kappas_vals_impl(), and GPU kick-init. */
+#if defined(RADTRANSFER) && !(defined(RT_OPACITY_FROM_EXPLICIT_GRAINS) || defined(GALSF_ISMDUSTCHEM_MODEL) || defined(NUCLEAR_NETWORK_NEUTRINOS) || defined(RT_FREEFREE) || defined(GALSF_FB_FIRE_RT_LONGRANGE))
+static KOKKOS_INLINE_FUNCTION
+double rt_fixed_band_kappa_vals(int kf, double hi_val, double hei_val, double heii_val, double Zfac)
+{
+#ifdef RT_CHEM_PHOTOION
+    const double nH_over_Density = HYDROGEN_MASSFRAC / PROTONMASS_CGS * UNIT_MASS_IN_CGS;
+#if defined(RT_CHEM_PHOTOION_HE) && defined(RT_PHOTOION_MULTIFREQUENCY)
+    if(kf == RT_FREQ_BIN_H0 || kf == RT_FREQ_BIN_He0 || kf == RT_FREQ_BIN_He1 || kf == RT_FREQ_BIN_He2) {
+        double kappa = nH_over_Density * (hi_val + MIN_REAL_NUMBER) * All.rt_ion_sigma_HI[kf];
+        kappa += nH_over_Density * ((hei_val + MIN_REAL_NUMBER) * All.rt_ion_sigma_HeI[kf] + (heii_val + MIN_REAL_NUMBER) * All.rt_ion_sigma_HeII[kf]);
+        return kappa;
+    }
+#else
+    if(kf == RT_FREQ_BIN_H0) {
+        return nH_over_Density * (hi_val + MIN_REAL_NUMBER) * All.rt_ion_sigma_HI[kf];
+    }
+#endif
+#endif
+    const double fac = UNIT_SURFDEN_IN_CGS;
+#ifdef RT_HARD_XRAY
+    if(kf == RT_FREQ_BIN_HARD_XRAY) {return (0.53 + 0.27 * Zfac) * fac;}
+#endif
+#ifdef RT_SOFT_XRAY
+    if(kf == RT_FREQ_BIN_SOFT_XRAY) {return (127. + 50.0 * Zfac) * fac;}
+#endif
+    (void)kf; (void)hi_val; (void)hei_val; (void)heii_val; (void)Zfac; (void)fac;
+    return 0.0;
+}
+
+static KOKKOS_INLINE_FUNCTION
+double rt_fixed_band_absorb_frac_vals(int kf, double kappa)
+{
+#ifdef RT_CHEM_PHOTOION
+    if(kf == RT_FREQ_BIN_H0) {return 1. - 1.e-6;}
+#if defined(RT_CHEM_PHOTOION_HE) && defined(RT_PHOTOION_MULTIFREQUENCY)
+    if(kf == RT_FREQ_BIN_He0 || kf == RT_FREQ_BIN_He1 || kf == RT_FREQ_BIN_He2) {return 1. - 1.e-6;}
+#endif
+#endif
+#if defined(RT_HARD_XRAY) || defined(RT_SOFT_XRAY)
+    const double fac = UNIT_SURFDEN_IN_CGS;
+#ifdef RT_HARD_XRAY
+    if(kf == RT_FREQ_BIN_HARD_XRAY) {return 1. - 0.5 * (0. + DMIN(1., 0.35 * fac / kappa));}
+#endif
+#ifdef RT_SOFT_XRAY
+    if(kf == RT_FREQ_BIN_SOFT_XRAY) {return 1. - 0.5 * (0. + DMIN(1., 0.35 * fac / kappa));}
+#endif
+#endif
+    (void)kf; (void)kappa;
+    return 0.5;
+}
+
+static KOKKOS_INLINE_FUNCTION
+double rt_fixed_band_absorption_rate_vals(int kf, double hi_val, double hei_val, double heii_val,
+                                          double Zfac, double rho_phys)
+{
+    const double kappa = rt_fixed_band_kappa_vals(kf, hi_val, hei_val, heii_val, Zfac);
+    const double abs_frac = rt_fixed_band_absorb_frac_vals(kf, kappa);
+    return (C_LIGHT_CODE_REDUCED) * abs_frac * (kappa * rho_phys);
+}
+#endif
+
 KOKKOS_INLINE_FUNCTION
 double rt_kappa(int i, int k_freq, struct particle_data *pp, struct gas_cell_data *cell)
 {
@@ -912,6 +981,15 @@ double rt_kappa(int i, int k_freq, struct particle_data *pp, struct gas_cell_dat
 
 #ifdef RT_CHEM_PHOTOION
     /* opacity to ionizing radiation for Petkova & Springel bands. note cooling.c or rt_update_chemistry is where ionization is actually calculated */
+#if defined(RADTRANSFER) && !(defined(RT_OPACITY_FROM_EXPLICIT_GRAINS) || defined(GALSF_ISMDUSTCHEM_MODEL) || defined(NUCLEAR_NETWORK_NEUTRINOS) || defined(RT_FREEFREE) || defined(GALSF_FB_FIRE_RT_LONGRANGE))
+#if defined(RT_CHEM_PHOTOION_HE) && defined(RT_PHOTOION_MULTIFREQUENCY)
+    if(k_freq==RT_FREQ_BIN_H0 || k_freq==RT_FREQ_BIN_He0 || k_freq==RT_FREQ_BIN_He1 || k_freq==RT_FREQ_BIN_He2) {
+        return rt_fixed_band_kappa_vals(k_freq, cell[i].HI, cell[i].HeI, cell[i].HeII, 1.0);
+    }
+#else
+    if(k_freq==RT_FREQ_BIN_H0) {return rt_fixed_band_kappa_vals(k_freq, cell[i].HI, 0.0, 0.0, 1.0);}
+#endif
+#else
     double nH_over_Density = HYDROGEN_MASSFRAC / PROTONMASS_CGS * UNIT_MASS_IN_CGS;
     double kappa = nH_over_Density * (cell[i].HI + MIN_REAL_NUMBER) * All.rt_ion_sigma_HI[k_freq]; // note this is designed for specific applications: does not include dust, or free-free, or free-electron scattering contributions here, all of which can be important.
 #if defined(RT_CHEM_PHOTOION_HE) && defined(RT_PHOTOION_MULTIFREQUENCY)
@@ -921,6 +999,7 @@ double rt_kappa(int i, int k_freq, struct particle_data *pp, struct gas_cell_dat
     if(k_freq==RT_FREQ_BIN_He2)  {return kappa;}
 #endif
     if(k_freq==RT_FREQ_BIN_H0)  {return kappa;}
+#endif
 #endif
 
 #if defined(RT_HARD_XRAY) || defined(RT_SOFT_XRAY) || defined(RT_PHOTOELECTRIC) || defined (GALSF_FB_FIRE_RT_LONGRANGE) || defined(RT_NUV) || defined(RT_OPTICAL_NIR) || defined(RT_LYMAN_WERNER) || defined(RT_INFRARED) || defined(RT_FREEFREE)
@@ -955,11 +1034,19 @@ double rt_kappa(int i, int k_freq, struct particle_data *pp, struct gas_cell_dat
 #endif
 #ifdef RT_HARD_XRAY
     /* opacity comes from H+He (Thompson) + metal ions. expressions here for metal ions come from integrating over the standard Morrison & McCammmon 1983 metal cross-sections for a standard slope gamma in the band */
+#if defined(RADTRANSFER) && !(defined(RT_OPACITY_FROM_EXPLICIT_GRAINS) || defined(GALSF_ISMDUSTCHEM_MODEL) || defined(NUCLEAR_NETWORK_NEUTRINOS) || defined(RT_FREEFREE) || defined(GALSF_FB_FIRE_RT_LONGRANGE))
+    if(k_freq==RT_FREQ_BIN_HARD_XRAY) {return rt_fixed_band_kappa_vals(k_freq, 0.0, 0.0, 0.0, Zfac);}
+#else
     if(k_freq==RT_FREQ_BIN_HARD_XRAY) {return (0.53 + 0.27*Zfac) * fac;}
+#endif
 #endif
 #ifdef RT_SOFT_XRAY
     /* opacity comes from H+He (Thompson) + metal ions. expressions here for metal ions come from integrating over the standard Morrison & McCammmon 1983 metal cross-sections for a standard slope gamma in the band */
+#if defined(RADTRANSFER) && !(defined(RT_OPACITY_FROM_EXPLICIT_GRAINS) || defined(GALSF_ISMDUSTCHEM_MODEL) || defined(NUCLEAR_NETWORK_NEUTRINOS) || defined(RT_FREEFREE) || defined(GALSF_FB_FIRE_RT_LONGRANGE))
+    if(k_freq==RT_FREQ_BIN_SOFT_XRAY) {return rt_fixed_band_kappa_vals(k_freq, 0.0, 0.0, 0.0, Zfac);}
+#else
     if(k_freq==RT_FREQ_BIN_SOFT_XRAY) {return (127. + 50.0*Zfac) * fac;}
+#endif
 #endif
 #if defined(GALSF_FB_FIRE_RT_LONGRANGE) || defined(RT_PHOTOELECTRIC) || defined(RT_LYMAN_WERNER) || defined(RT_NUV) || defined(RT_OPTICAL_NIR)
     double dust_to_metals_vs_standard = return_dust_to_metals_ratio_vs_solar(i,0, pp, cell); // many of the dust opacities below will need this as the dimensionless dust-to-metals ratio normalized to the canonical Solar value of ~1/2
@@ -1013,64 +1100,7 @@ double rt_kappa(int i, int k_freq, struct particle_data *pp, struct gas_cell_dat
     return 0;
 }
 
-/* Value-taking SSOT kappa + absorption rate for non-dust/non-IR fixed bands
- * (photoion H0/He0/He1/He2 and hard/soft X-ray), shared by rt_update_kappas_vals_impl()
- * and GPU transport-substep kick-init kernels. Matches rt_kappa() and rt_absorb_frac_albedo()
- * bit-for-bit across every band reachable under this guard. */
 #if defined(RADTRANSFER) && !(defined(RT_OPACITY_FROM_EXPLICIT_GRAINS) || defined(GALSF_ISMDUSTCHEM_MODEL) || defined(NUCLEAR_NETWORK_NEUTRINOS) || defined(RT_FREEFREE) || defined(GALSF_FB_FIRE_RT_LONGRANGE))
-static KOKKOS_INLINE_FUNCTION
-double rt_fixed_band_kappa_vals(int kf, double hi_val, double hei_val, double heii_val, double Zfac)
-{
-#ifdef RT_CHEM_PHOTOION
-    const double nH_over_Density = HYDROGEN_MASSFRAC / PROTONMASS_CGS * UNIT_MASS_IN_CGS;
-    const double hi_term = hi_val + MIN_REAL_NUMBER;
-#if defined(RT_CHEM_PHOTOION_HE) && defined(RT_PHOTOION_MULTIFREQUENCY)
-    if(kf == RT_FREQ_BIN_H0 || kf == RT_FREQ_BIN_He0 || kf == RT_FREQ_BIN_He1 || kf == RT_FREQ_BIN_He2) {
-        const double hei_term = hei_val + MIN_REAL_NUMBER;
-        const double heii_term = heii_val + MIN_REAL_NUMBER;
-        return nH_over_Density * (hi_term * All.rt_ion_sigma_HI[kf] + hei_term * All.rt_ion_sigma_HeI[kf] + heii_term * All.rt_ion_sigma_HeII[kf]);
-    }
-#else
-    if(kf == RT_FREQ_BIN_H0) {
-        return nH_over_Density * hi_term * All.rt_ion_sigma_HI[kf];
-    }
-#endif
-#endif
-    const double fac = UNIT_SURFDEN_IN_CGS;
-#ifdef RT_HARD_XRAY
-    if(kf == RT_FREQ_BIN_HARD_XRAY) {return (0.53 + 0.27 * Zfac) * fac;}
-#endif
-#ifdef RT_SOFT_XRAY
-    if(kf == RT_FREQ_BIN_SOFT_XRAY) {return (127. + 50.0 * Zfac) * fac;}
-#endif
-    (void)kf; (void)hi_val; (void)hei_val; (void)heii_val; (void)Zfac; (void)fac;
-    return 0.0;
-}
-
-static KOKKOS_INLINE_FUNCTION
-double rt_fixed_band_absorption_rate_vals(int kf, double hi_val, double hei_val, double heii_val,
-                                          double Zfac, double rho_phys)
-{
-    const double kappa = rt_fixed_band_kappa_vals(kf, hi_val, hei_val, heii_val, Zfac);
-    double abs_frac = 0.5;
-#ifdef RT_CHEM_PHOTOION
-    if(kf == RT_FREQ_BIN_H0) {abs_frac = 1. - 1.e-6;}
-#if defined(RT_CHEM_PHOTOION_HE) && defined(RT_PHOTOION_MULTIFREQUENCY)
-    if(kf == RT_FREQ_BIN_He0 || kf == RT_FREQ_BIN_He1 || kf == RT_FREQ_BIN_He2) {abs_frac = 1. - 1.e-6;}
-#endif
-#endif
-#if defined(RT_HARD_XRAY) || defined(RT_SOFT_XRAY)
-    const double fac = UNIT_SURFDEN_IN_CGS;
-#ifdef RT_HARD_XRAY
-    if(kf == RT_FREQ_BIN_HARD_XRAY) {abs_frac = 1. - 0.5 * (0. + DMIN(1., 0.35 * fac / kappa));}
-#endif
-#ifdef RT_SOFT_XRAY
-    if(kf == RT_FREQ_BIN_SOFT_XRAY) {abs_frac = 1. - 0.5 * (0. + DMIN(1., 0.35 * fac / kappa));}
-#endif
-#endif
-    return (C_LIGHT_CODE_REDUCED) * abs_frac * (kappa * rho_phys);
-}
-
 static KOKKOS_INLINE_FUNCTION
 void rt_update_kappas_vals_impl(int update_gas_and_ir_bands,
                                 double hi_val, double hei_val, double heii_val,
