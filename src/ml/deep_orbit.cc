@@ -164,6 +164,7 @@ struct LearnedPeak
     double r_knots[DO_N_KNOTS];
     double g_knots[DO_N_KNOTS];
     double r_min, r_max;
+    double inner_gamma; /* fitted inner radial force slope in [0, 1]: 0=r^-1 cusp, 1=harmonic core */
     double med_rel_res;
     int    valid;
 
@@ -174,7 +175,8 @@ struct LearnedPeak
         const double r_safe = std::max(r, 1.0e-12);
         double g = 0.0;
         if(r <= r_knots[0]) {
-            g = g_knots[0] * (r / std::max(r_knots[0], 1.0e-12));
+            const double u = r_safe / std::max(r_knots[0], 1.0e-12);
+            g = g_knots[0] * pow(u, inner_gamma);
         } else if(r >= r_knots[DO_N_KNOTS - 1]) {
             const double rr = r_knots[DO_N_KNOTS - 1] / r_safe;
             g = g_knots[DO_N_KNOTS - 1] * rr * rr;
@@ -211,6 +213,7 @@ static bool fit_peak_potential(const std::vector<SampleRec> &samps,
     pk.a0    = a_com;
     pk.r_min = r_min;
     pk.r_max = r_max;
+    pk.inner_gamma = 1.0;
     const double lr0 = log(r_min), lr1 = log(r_max);
     for(int k = 0; k < DO_N_KNOTS; k++) {
         pk.log_r[k] = lr0 + (lr1 - lr0) * ((double)k / (DO_N_KNOTS - 1));
@@ -369,6 +372,13 @@ static bool fit_peak_potential(const std::vector<SampleRec> &samps,
     }
 
     for(int k = 0; k < DO_N_KNOTS; k++) {pk.g_knots[k] = std::max(0.0, c[k]);}
+    /* Fit inner radial force slope gamma in [0, 1] from inner two knots (0=Hernquist r^-1 cusp, 1=Plummer core; P0-1) */
+    double ig = 1.0;
+    if(pk.g_knots[0] > 0.0 && pk.g_knots[1] > 0.0 && pk.log_r[1] > pk.log_r[0]) {
+        ig = (log(pk.g_knots[1]) - log(pk.g_knots[0])) / (pk.log_r[1] - pk.log_r[0]);
+        ig = std::max(0.0, std::min(1.0, ig));
+    }
+    pk.inner_gamma = ig;
     pk.T0[0][0] = c[DO_N_KNOTS + 0];
     pk.T0[1][1] = c[DO_N_KNOTS + 1];
     pk.T0[2][2] = -(c[DO_N_KNOTS + 0] + c[DO_N_KNOTS + 1]);
@@ -1023,18 +1033,38 @@ int ml_deep_orbit_maybe_promote_bin(int i, int native_bin)
     if(!do_is_eligible(i)) {return 0;}
     if(i < 0 || i >= (int)g_idx_to_slot.size()) {return 0;}
 
+    /* Pre-promotion per-member admission (closes Claude P0-2 / Codex P0-2):
+     * assign best peak and verify instantaneous acceleration residual BEFORE promoting bin.
+     * Particles with no acceptable peak stay on native KDK (zero frozen-acceleration stragglers!). */
+    const Vec3<double> x0 = P[i].Pos;
+    const Vec3<double> a0 = P[i].GravAccel;
+    const double anorm = std::max(a0.norm(), 1.0e-30);
+    int best_pk = -1;
+    double best_rel = 1.0e300;
+    for(int k = 0; k < (int)g_peaks.size(); k++) {
+        const double r = do_min_image(x0, g_peaks[k].ctr).norm();
+        if(r > 1.5 * g_peaks[k].r_max) {continue;}
+        const Vec3<double> ap = g_peaks[k].eval_accel_at_ctr(x0, g_peaks[k].ctr);
+        const double rel = (ap - a0).norm() / anorm;
+        if(rel < best_rel) {
+            best_rel = rel;
+            best_pk = k;
+        }
+    }
+    if(best_pk < 0 || best_rel > DO_PEAK_REL_MAX) {return 0;}
+
     if(g_idx_to_slot[i] < 0) {
         MemberEntry me;
         me.pidx = i;
         me.key = make_pkey(i);
         me.native_bin = native_bin;
-        me.peak_id = -1;
+        me.peak_id = best_pk;
         const int db = g_b_cut - native_bin;
         me.n_sub = std::max(16, 2 * (1 << db));
-        me.x0 = P[i].Pos;
+        me.x0 = x0;
         me.v0 = P[i].Vel;
-        me.a0_exact = P[i].GravAccel;
-        me.x_end = P[i].Pos;
+        me.a0_exact = a0;
+        me.x_end = x0;
         me.v_end = P[i].Vel;
         g_idx_to_slot[i] = (int)g_members.size();
         g_members.push_back(me);
@@ -1102,35 +1132,7 @@ void ml_deep_orbit_open_windows(void)
         me.x0 = P[i].Pos;
         me.v0 = P[i].Vel;
         me.a0_exact = P[i].GravAccel;
-        const double anorm = std::max(me.a0_exact.norm(), 1.0e-30);
-
-        int best_pk = -1;
-        double best_rel = 1.0e300;
-        int nearest_pk = -1;
-        double nearest_r = 1.0e300;
-        for(int k = 0; k < (int)g_peaks.size(); k++) {
-            const double r = do_min_image(me.x0, g_peaks[k].ctr).norm();
-            if(r > 1.5 * g_peaks[k].r_max) {continue;}
-            if(r < nearest_r) {nearest_r = r; nearest_pk = k;}
-            const Vec3<double> ap = g_peaks[k].eval_accel_at_ctr(me.x0, g_peaks[k].ctr);
-            const double rel = (ap - me.a0_exact).norm() / anorm;
-            if(rel < best_rel) {
-                best_rel = rel;
-                best_pk = k;
-            }
-        }
-        /* Inside a peak's inner cusp (r <= 0.25*r_max), Poisson shot noise can push best_rel above 0.35,
-         * so always keep core members in the conservative symplectic potential (never ballistic constant-a0).
-         * Outside the core (r > 0.25*r_max), require best_rel <= 0.65 so an undetected compact outer clump
-         * is not forced onto the host potential alone. */
-        if(best_pk >= 0 && (do_min_image(me.x0, g_peaks[best_pk].ctr).norm() <= 0.25 * g_peaks[best_pk].r_max || best_rel <= 0.65)) {
-            me.peak_id = best_pk;
-        } else if(nearest_pk >= 0 && nearest_r <= 0.25 * g_peaks[nearest_pk].r_max) {
-            me.peak_id = nearest_pk;
-        } else {
-            me.peak_id = -1;
-            loc_strag++;
-        }
+        if(me.peak_id < 0 || me.peak_id >= (int)g_peaks.size()) {loc_strag++;}
 
         Vec3<double> x_end, v_end;
         sub_integrate_member_ticks(me, g_ti_open, g_ti_close, x_end, v_end);

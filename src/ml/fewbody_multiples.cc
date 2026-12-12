@@ -96,12 +96,12 @@ static inline Vec3<double> fb_min_image(const Vec3<double> &a, const Vec3<double
 static inline Vec3<double> fb_wrap_pos(const Vec3<double> &p)
 {
     Vec3<double> out = p;
-#ifdef PERIODIC
-    if(All.BoxSize > 0.0) {
-        const double L = All.BoxSize;
-        for(int d = 0; d < 3; d++) {
-            while(out[d] < 0.0) {out[d] += L;}
-            while(out[d] >= L)  {out[d] -= L;}
+#ifdef BOX_PERIODIC
+    const double L[3] = {boxSize_X, boxSize_Y, boxSize_Z};
+    for(int d = 0; d < 3; d++) {
+        if(L[d] > 0.0) {
+            while(out[d] < 0.0)  {out[d] += L[d];}
+            while(out[d] >= L[d]) {out[d] -= L[d];}
         }
     }
 #endif
@@ -346,17 +346,40 @@ static bool integrate_group_hermite(int N,
     int next_knot = 1;
     const double knot_dt = dt_tot / (double)FB_MAX_KNOTS;
 
+    auto eval_internal_energy = [&](const Vec3<double> *px, const Vec3<double> *pv) -> double {
+        double ke = 0.0, pe = 0.0;
+        const double G = All.G;
+        for(int i = 0; i < N; i++) {
+            ke += 0.5 * mass[i] * pv[i].norm_sq();
+            for(int j = i + 1; j < N; j++) {
+                const double r = fb_min_image(px[j], px[i]).norm();
+                if(!(r > 0.0)) {continue;}
+                if(r < h_soft && h_soft > 0.0) {
+                    const double h_inv = 1.0 / h_soft;
+                    pe += G * mass[i] * mass[j] * kernel_gravity(r * h_inv, h_inv, h_inv*h_inv*h_inv, -1);
+                } else {
+                    pe -= G * mass[i] * mass[j] / r;
+                }
+            }
+        }
+        return ke + pe;
+    };
+
+    const double E_int_0 = eval_internal_energy(x, v);
+    double W_ext_tot = 0.0;
+
     double t = 0.0;
     int n_steps = 0;
     while(t < dt_tot && n_steps < FB_MAX_SUBSTEPS) {
         double dt = fb_compute_substep(N, x, v, mass, h_soft);
         if(!(dt > 0.0) || !std::isfinite(dt)) {return false;}
-        if(n_steps >= FB_MAX_SUBSTEPS - 1024) {
-            const double dt_floor = (dt_tot - t) / (double)(FB_MAX_SUBSTEPS - n_steps);
-            if(dt < dt_floor) {dt = dt_floor;}
-        }
         if(t + dt > dt_tot) {dt = dt_tot - t;}
         if(dt <= 0.0) {break;}
+
+        /* External force at start of substep for trapezoid work ledger W_ext (Claude P0-3) */
+        Vec3<double> a_ext_0[FB_MAX_GROUP_N], j_ext_tmp[FB_MAX_GROUP_N];
+        for(int i = 0; i < N; i++) {a_ext_0[i] = a_bg_com + j_bg_com * t; j_ext_tmp[i] = Vec3<double>{0,0,0};}
+        fb_eval_ext_sinks_aj(N, x, v, h_soft, n_ext, ext, t, a_ext_0, j_ext_tmp);
 
         const double dt2 = dt * dt;
         const double dt3 = dt2 * dt;
@@ -365,7 +388,7 @@ static bool integrate_group_hermite(int N,
             xp[i] = x[i] + v[i] * dt + a[i] * (0.5 * dt2) + j[i] * (dt3 / 6.0);
             vp[i] = v[i] + a[i] * dt + j[i] * (0.5 * dt2);
         }
-        /* Evaluate + Correct (2 iterations = PECEC for time-symmetry & ~1e-9 energy stability) */
+        /* Evaluate + Correct (2 PECEC iterations) */
         const double t_next = t + dt;
         for(int it = 0; it < 2; it++) {
             eval_tot(t_next, xp, vp, a1, j1);
@@ -375,7 +398,13 @@ static bool integrate_group_hermite(int N,
             }
         }
         eval_tot(t_next, xp, vp, a, j);
+
+        /* External force at end of substep -> trapezoid external work dW = 0.5*dt * sum m_i (a_ext0.v0 + a_ext1.v1) */
+        Vec3<double> a_ext_1[FB_MAX_GROUP_N];
+        for(int i = 0; i < N; i++) {a_ext_1[i] = a_bg_com + j_bg_com * t_next; j_ext_tmp[i] = Vec3<double>{0,0,0};}
+        fb_eval_ext_sinks_aj(N, xp, vp, h_soft, n_ext, ext, t_next, a_ext_1, j_ext_tmp);
         for(int i = 0; i < N; i++) {
+            W_ext_tot += 0.5 * dt * mass[i] * (dot(a_ext_0[i], v[i]) + dot(a_ext_1[i], vp[i]));
             x[i] = xp[i];
             v[i] = vp[i];
             if(!std::isfinite(x[i][0]) || !std::isfinite(v[i][0])) {return false;}
@@ -391,7 +420,14 @@ static bool integrate_group_hermite(int N,
         }
     }
 
-    if(t < dt_tot * (1.0 - 1.0e-12)) {return false;} /* exceeded FB_MAX_SUBSTEPS -> refuse cleanly */
+    if(t < dt_tot * (1.0 - 1.0e-12)) {return false;} /* exceeded FB_MAX_SUBSTEPS -> refuse cleanly (no dt floor!) */
+
+    /* End-of-window energy/work conservation gate (Claude P0-3) */
+    const double E_int_1 = eval_internal_energy(x, v);
+    const double E_scale = std::max({fabs(E_int_0), fabs(E_int_1), 1.0e-30});
+    if(!std::isfinite(E_int_1) || fabs((E_int_1 - E_int_0) - W_ext_tot) > 1.0e-3 * E_scale) {
+        return false;
+    }
 
     out.knots[out.n_knots].t_rel = dt_tot;
     for(int i = 0; i < N; i++) {
@@ -407,17 +443,17 @@ static bool integrate_group_hermite(int N,
 }
 
 /* Evaluate exact physical (x, v) at t_target in [0, grp.dt_tot] by advancing from nearest earlier knot */
-static void eval_group_at_time(const SolvedGroup &grp, double t_target,
+static bool eval_group_at_time(const SolvedGroup &grp, double t_target,
                                Vec3<double> *x_out, Vec3<double> *v_out)
 {
     const int N = grp.n_mem;
     if(t_target <= 0.0 || grp.n_knots <= 0) {
         for(int i = 0; i < N; i++) {x_out[i] = grp.knots[0].pos[i]; v_out[i] = grp.knots[0].vel[i];}
-        return;
+        return true;
     }
     if(t_target >= grp.dt_tot) {
         for(int i = 0; i < N; i++) {x_out[i] = grp.x_end[i]; v_out[i] = grp.v_end[i];}
-        return;
+        return true;
     }
     int k0 = 0;
     for(int k = 0; k < grp.n_knots; k++) {
@@ -442,7 +478,7 @@ static void eval_group_at_time(const SolvedGroup &grp, double t_target,
     };
     eval_tot(t, x, v, a, j);
     int steps = 0;
-    while(t < t_target && steps < 25000) {
+    while(t < t_target && steps < FB_MAX_SUBSTEPS) {
         double dt = fb_compute_substep(N, x, v, grp.mass, grp.h_soft);
         if(!(dt > 0.0)) {break;}
         if(t + dt > t_target) {dt = t_target - t;}
@@ -465,6 +501,7 @@ static void eval_group_at_time(const SolvedGroup &grp, double t_target,
         steps++;
     }
     for(int i = 0; i < N; i++) {x_out[i] = x[i]; v_out[i] = v[i];}
+    return (t >= t_target * (1.0 - 1.0e-12));
 }
 
 struct SinkRec
@@ -573,7 +610,11 @@ static inline void clear_closing_sparse(void)
 static inline int fb_sink_scan_start(void)
 {
     /* Type-5 sinks live at i >= N_gas unless Stars_converted > 0 (in-place conversion pending rearrange). */
+#ifdef GALSF
     return (Stars_converted == 0 && N_gas > 0 && N_gas <= NumPart) ? N_gas : 0;
+#else
+    return (N_gas > 0 && N_gas <= NumPart) ? N_gas : 0;
+#endif
 }
 
 static inline long long fb_current_identity_epoch(void)
@@ -1333,9 +1374,11 @@ void ml_fewbody_open_windows(void)
                     ext_cands.push_back({grp_com[g2].mass / (r * r * r), grp_com[g2]});
                 }
             }
-            std::sort(ext_cands.begin(), ext_cands.end(),
-                      [](const auto &a, const auto &b){ return a.first > b.first; });
             const int n_ext = std::min((int)ext_cands.size(), FB_MAX_EXT_SINKS);
+            if(n_ext > 0) {
+                std::partial_sort(ext_cands.begin(), ext_cands.begin() + n_ext, ext_cands.end(),
+                                  [](const auto &a, const auto &b){ return a.first > b.first; });
+            }
             ExtSinkState ext[FB_MAX_EXT_SINKS];
             for(int p = 0; p < n_ext; p++) {ext[p] = ext_cands[p].second;}
 
@@ -1369,9 +1412,11 @@ void ml_fewbody_open_windows(void)
 
     MPI_Bcast(&all_ok, 1, MPI_INT, 0, MPI_COMM_WORLD);
     if(!all_ok) {
-        /* Should never trigger because prepare_step pre-caps dt_win by FB_SOFT_SUBSTEPS and
-         * open_windows allows up to FB_MAX_SUBSTEPS. If a pathological NaN/non-finite state ever
-         * occurs, do NOT apply a giant dt_win kick; leave velocities untouched and close cleanly. */
+        /* Post-promotion solve failure (exceeded FB_MAX_SUBSTEPS, energy/work gate, or NaN):
+         * request a clean collective controlled stop rather than leaving promoted sinks un-integrated
+         * with suppressed opening kicks (Codex P0-1 / Claude P0-3). */
+        gizmo_request_controlled_stop(1, "ML_FEWBODY_MULTIPLES: committed group solve failed energy/substep gate",
+                                      __FILE__, __LINE__, __func__);
         clear_idx_to_slot_sparse();
         g_opening_this_step = false;
         g_window_open = false;
@@ -1454,6 +1499,7 @@ void ml_fewbody_close_due_windows(void)
         P[i].OldVel = me.v_end;
         P[i].Hermite_OldAcc = Vec3<double>{0.0, 0.0, 0.0};
         P[i].OldJerk = Vec3<double>{0.0, 0.0, 0.0};
+        P[i].Ti_begstep = All.Ti_Current; /* GPU device parity: dt_grav == 0 on close step (Claude P0-4) */
 #endif
 #ifdef ADAPTIVE_TREEFORCE_UPDATE
         P[i].time_since_last_treeforce = 1.0e30;
@@ -1479,9 +1525,105 @@ void ml_fewbody_close_due_windows(void)
     gpu_particles_arena_invalidate();
 }
 
+void ml_fewbody_force_close_now(void)
+{
+    if(!g_window_open) {return;}
+    fb_revalidate_if_needed();
+    const double t_rel = get_drift_factor_undilated(g_ti_open, All.Ti_Current);
+    const int ng = (int)g_solved_groups.size();
+    std::vector<std::vector<Vec3<double>>> gx(ng, std::vector<Vec3<double>>(FB_MAX_GROUP_N));
+    std::vector<std::vector<Vec3<double>>> gv(ng, std::vector<Vec3<double>>(FB_MAX_GROUP_N));
+    for(int g = 0; g < ng; g++) {
+        eval_group_at_time(g_solved_groups[g], t_rel, gx[g].data(), gv[g].data());
+    }
+    const int n_mem = (int)g_members.size();
+    clear_closing_sparse();
+    if((int)g_closing_mask.size() < NumPart) {g_closing_mask.resize(NumPart, 0);}
+    if((int)g_closing_native_bin.size() < NumPart) {g_closing_native_bin.resize(NumPart, 0);}
+    g_closing_pidx.resize(n_mem);
+    g_closing_kb_loc.resize(n_mem);
+    g_close_dp_keys.resize(n_mem);
+    for(int m = 0; m < n_mem; m++) {
+        const LocalMember &me = g_members[m];
+        const int i = me.pidx;
+        const Vec3<double> x_w = fb_wrap_pos(gx[me.grp_id][me.mem_in_grp]);
+        const Vec3<double> v_w = gv[me.grp_id][me.mem_in_grp];
+        P[i].Pos = x_w;
+        P[i].dp += (v_w - P[i].Vel) * P[i].Mass;
+        P[i].Vel = v_w;
+        P[i].Ti_current = All.Ti_Current;
+        P[i].Ti_begstep = All.Ti_Current;
+#ifdef HERMITE_INTEGRATION
+        P[i].OldPos = x_w;
+        P[i].OldVel = v_w;
+        P[i].Hermite_OldAcc = Vec3<double>{0.0, 0.0, 0.0};
+        P[i].OldJerk = Vec3<double>{0.0, 0.0, 0.0};
+#endif
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+        P[i].time_since_last_treeforce = 1.0e30;
+#endif
+        g_closing_mask[i] = 1;
+        g_closing_native_bin[i] = me.native_bin;
+        g_closing_pidx[m] = i;
+        g_closing_kb_loc[m] = ClosingKB{me.key, me.native_bin};
+        g_close_dp_keys[m] = me.key;
+    }
+    if(n_mem > 0) {gizmo_mark_position_dirty_indices(g_closing_pidx.data(), n_mem);}
+    g_closing_identity_epoch = fb_current_identity_epoch();
+    g_closing_this_step = true;
+    g_closing_use_key_lookup = false;
+    g_window_open = false;
+    g_inflight = false;
+    g_stat_early_closes++;
+    clear_idx_to_slot_sparse();
+    g_members.clear();
+    g_solved_groups.clear();
+    gpu_particles_arena_invalidate();
+}
+
+void ml_fewbody_apply_frame_shift(const double delta[3])
+{
+    if(!g_window_open) {return;}
+    const Vec3<double> sh{delta[0], delta[1], delta[2]};
+    for(auto &sg : g_solved_groups) {
+        for(int k = 0; k < sg.n_mem; k++) {
+            sg.x0[k]    = fb_wrap_pos(sg.x0[k] + sh);
+            sg.x_end[k] = fb_wrap_pos(sg.x_end[k] + sh);
+        }
+        for(int kn = 0; kn < sg.n_knots; kn++) {
+            for(int k = 0; k < sg.n_mem; k++) {
+                sg.knots[kn].pos[k] = fb_wrap_pos(sg.knots[kn].pos[k] + sh);
+            }
+        }
+        for(int p = 0; p < sg.n_ext_sinks; p++) {
+            sg.ext_sinks[p].pos0 = fb_wrap_pos(sg.ext_sinks[p].pos0 + sh);
+        }
+    }
+    for(auto &me : g_members) {
+        me.x0    = fb_wrap_pos(me.x0 + sh);
+        me.x_end = fb_wrap_pos(me.x_end + sh);
+    }
+}
+
 void ml_fewbody_before_hermite_step(void)
 {
     fb_revalidate_if_needed();
+    if(!g_window_open || g_solved_groups.empty()) {return;}
+    /* Mid-window sink mutation guard (Codex P0-4 / Claude P1-1): if any member's mass changed
+     * (accretion or swallowing), trigger a collective early close at All.Ti_Current. */
+    int loc_mut = 0;
+    for(const auto &me : g_members) {
+        const double m0 = g_solved_groups[me.grp_id].mass[me.mem_in_grp];
+        if(me.pidx < 0 || me.pidx >= NumPart || fabs(P[me.pidx].Mass - m0) > 1.0e-12 * std::max(m0, 1.0e-30)) {
+            loc_mut = 1;
+            break;
+        }
+    }
+    int glob_mut = 0;
+    MPI_Allreduce(&loc_mut, &glob_mut, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if(glob_mut) {
+        ml_fewbody_force_close_now();
+    }
 }
 
 void ml_fewbody_on_tree_step(int tree_rebuilt)
@@ -1617,6 +1759,8 @@ bool ml_fewbody_is_inflight_member(int) { return false; }
 void ml_fewbody_open_windows(void) {}
 void ml_fewbody_close_due_windows(void) {}
 void ml_fewbody_before_hermite_step(void) {}
+void ml_fewbody_apply_frame_shift(const double[3]) {}
+void ml_fewbody_force_close_now(void) {}
 void ml_fewbody_on_tree_step(int) {}
 void ml_fewbody_before_domain_decomp(void) {}
 void ml_fewbody_after_domain_decomp(void) {}

@@ -299,6 +299,12 @@ void run(void)
         {
             if(ThisTask == 0) {printf("\nFinal time=%g reached. Simulation ends.\n", All.TimeMax);}
             gizmo_full_drift_to(All.Ti_Current); /* lazy-drift sync: restart + final snapshot need all-particle predicted state */
+#ifdef ML_DEEP_ORBIT
+            ml_deep_orbit_before_domain_decomp(); /* ensure no open ML_DEEP_ORBIT window is written to final restart */
+#endif
+#ifdef ML_FEWBODY_MULTIPLES
+            ml_fewbody_force_close_now(); /* ensure no open ML_FEWBODY_MULTIPLES window is written to final restart */
+#endif
 #if defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)
             rearrange_particle_sequence(); /* fold the last step's promoted grains into the gas block, so the restart carries their cells */
 #endif
@@ -663,6 +669,9 @@ void run(void)
         /* Check whether we need to interrupt the run */
         int stopflag = 0;
         if(ThisTask == 0
+#ifdef ML_DEEP_ORBIT
+           && !ml_deep_orbit_is_window_open()
+#endif
 #ifdef ML_FEWBODY_MULTIPLES
            && !ml_fewbody_is_window_open()
 #endif

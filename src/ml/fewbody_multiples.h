@@ -35,8 +35,15 @@ void ml_fewbody_open_windows(void);
 void ml_fewbody_close_due_windows(void);
 
 /* Called right before do_hermite_prediction() in run.cc to revalidate particle indices if
- * calculate_non_standard_physics() (e.g. SINK_WIND_SPAWN / merge_split) rearranged P[]. */
+ * calculate_non_standard_physics() (e.g. SINK_WIND_SPAWN / merge_split) rearranged P[],
+ * and to force-close any window whose member mass mutated mid-window. */
 void ml_fewbody_before_hermite_step(void);
+
+/* Translate cached window coordinates on periodic box-randomization frame shifts (domain.cc). */
+void ml_fewbody_apply_frame_shift(const double delta[3]);
+
+/* Force-close any open window at All.Ti_Current (used before final-time restart or mid-window mutation). */
+void ml_fewbody_force_close_now(void);
 
 /* Called on every tree step in run.cc to clear unconsumed carried P[i].dp on tree rebuilds. */
 void ml_fewbody_on_tree_step(int tree_rebuilt);

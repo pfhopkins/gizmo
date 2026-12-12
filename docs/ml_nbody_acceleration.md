@@ -1,0 +1,60 @@
+# GIZMO-ML N-Body Acceleration Modules — User Guide & Hardening Status
+
+This document describes the three production-track, **0-byte** (`sizeof(particle_data)` unchanged) on-the-fly N-body acceleration modules on branch `gizmo-ml`, their compile-time `Config.sh` flags, exact physics contracts, known limitations, GPU execution status, and validation suites.
+
+> **Status:** Experimental N-body acceleration modules. Keep individual flags explicit — do **not** treat them as a black-box universal speedup. Each module targets a distinct physical regime and has explicit eligibility and accuracy contracts documented below.
+
+---
+
+## 1. Quick-Reference Matrix
+
+| `Config.sh` Flag | Target Regime | Eligible Types | Bytes Added to `particle_data` | Prerequisites | Host vs GPU Execution |
+|---|---|---|---|---|---|
+| `ML_SHARED_FIELD_PATCHES` (`L0`) | Dense softening-overlapping clusters (`d_nn << h_soft`, `>=24` active same-type particles in a `0.20*h_soft` cube) | Collisionless `1..4` (excludes Type `0` gas & Type `5` sinks) | `0 B` | `COMPUTE_TIDAL_TENSOR_IN_GRAVTREE` (enabled by `OUTPUT_TIDAL_TENSOR`, `ADAPTIVE_TREEFORCE_UPDATE`, etc.) | Selection + 34×34 Jacobi fit on host OpenMP (`~0.05%` total on FIRE-big); anchor & fallback walks on GPU |
+| `ML_DEEP_ORBIT` | Deep-rung collisionless hierarchies (bulge/cusp/nucleus stars `>=2` bins below the gas/halo floor, `<=18%` of collisionless particles) | Collisionless `1..4` (excludes Type `0`, Type `5`, young `<50 Myr` stars under `GALSF`) | `0 B` | None (mutually exclusive with `ML_LOCAL_ISLANDS` / `ML_SMOOTH_ORBIT`) | Rank-0 sample fit (`<=8,192` samples) + host OpenMP KDK member sub-integration (Kokkos device offload planned for large promoted cohorts) |
+| `ML_FEWBODY_MULTIPLES` | Collisional hard binaries, hierarchical triples, quadruples, compact `N = 2..16` multiples | Type `5` sinks under `HERMITE_INTEGRATION` (`ComovingIntegrationOn == 0`) | `0 B` | `HERMITE_INTEGRATION` (tested with `SINGLE_STAR_STARFORGE_DEFAULTS` + `IO_HERMITE_SYNC`) | Rank-0 OpenMP over groups (distributed per-rank group ownership planned for `N_sinks >= 10k`) |
+
+**Opt-in / Diagnostic & Legacy Prototypes:**
+- `ML_SFP_SPARSE_POISSON` / `ML_SFP_SPARSE_SHADOW`: Opt-in sparse Poisson-aware spatial patches (`d_nn > h_soft`, octree clump veto, 24+8 Huber fit). Off by default on GPU because host octree selection breaks even on latency-bound runs (`m13z0_adiab`).
+- `ML_SMOOTH_ORBIT` & `ML_LOCAL_ISLANDS`: Earlier prototypes (add `particle_data` bytes and restart fields). Kept for reference/comparison; mutually exclusive with `ML_DEEP_ORBIT`.
+
+---
+
+## 2. Physics Contracts & Known Limitations
+
+### 2.1 `ML_SHARED_FIELD_PATCHES` (`L0`)
+- **What it does:** Partitions active eligible collisionless particles into rank-local cubes of width `0.20 * h_soft`. Cubes with `>=24` active particles walk `10` farthest-point exact anchors through the native gravity tree, fit a 34-parameter curl-free quartic potential (`Phi`, `a`, tidal tensor `T`, and Galilean-invariant `GravJerk` when enabled), validate on `2` exact holdout anchors, and synthesize forces for interior particles. Any failed patch falls back to the exact native walk.
+- **Proven production regime:** Dense softening-overlapping star clusters (`FIRE-big` 291.8M particles on Horizon GB200: `1.48×` `tree+gravity`, `1.54×` `treeimbal`, `1.25×` total, `97.9%` acceptance, `PartType4` tails at `~1.3×` baseline GPU noise).
+- **Where it does NOT fire:** Sparse collisionless systems (`d_nn >> h_soft`, e.g. `m13z0_adiab`, `fire2ics`) and gas (`PartType == 0`, excluded because adaptive gas softening has `~32` neighbors per `h`, so `24` cells cannot fit in a `0.20*h` cube, and gas walks carry side outputs such as sink approach/feedback clocks).
+
+### 2.2 `ML_DEEP_ORBIT`
+- **What it does:** Detects when a minority (`<=18%`) of collisionless particles sit `>=2` timebins below the minimum gas/sink/halo bin (`B_cut <= min_other`, jump `2..4` bins). Gathers up to `8,192` samples to rank 0, fits up to `16` multi-center 16-knot radial-spline + traceless-tide potentials `Phi_c(r - x_c(t))` (with fitted inner power-law slope `gamma in [0, 1]` to handle both `r^-1` Hernquist cusps and harmonic Plummer cores), pre-validates every candidate member's instantaneous acceleration residual **before** bin promotion (particles failing the residual bound stay on native KDK — zero frozen-acceleration stragglers), privately KDK-sub-integrates promoted members across `[ti_open, ti_close]`, publishes chord velocities + `P[i].dp`, and restores exact `(x_end, v_end)` at close and snapshots.
+- **Proven production regime:** Deep-rung cosmological/galactic nuclei (`m13z0_adiab` 31.5M particles on Horizon GB200: `26.5×` on `bin<=42` gravity, `6.04×` fewer global sync-points, `2.63×` total gravity, `1.86×` total / `1.88×` ex-IO, `+0.073%` stellar `dKE/KE`).
+- **Known limitations:**
+  - **Bars / triaxial rotating potentials:** The fitted quadrupole tide is uniform and fixed in the lab frame over a window (`<=16` local steps). Secular bar torque exchange and resonant trapping over 20–50 bar rotations are not yet validated; do not use for precision secular bar-evolution studies without testing against native KDK.
+  - **Discrete 2-body relaxation / SMBH loss-cone refilling:** By design, smooth-potential sub-integration suppresses discrete N-body shot noise. Do **not** use `ML_DEEP_ORBIT` to measure collisional 2-body relaxation, core collapse, or SMBH binary loss-cone refilling.
+  - **Narrow timestep distributions / gas-floor dominated runs:** Cleanly inert (`windows = 0`) when `min_other - min_coll < 2`.
+
+### 2.3 `ML_FEWBODY_MULTIPLES`
+- **What it does:** Groups deep-rung Type-5 sinks (`native_bin < B_cut <= min_other`) via pairwise + hierarchical CoM-binding connected components of size `N = 2..16` (up to `1,024` simultaneous groups). Integrates each multiple once on rank 0 (OpenMP parallel across groups) with an adaptive 4th-order Hermite PECEC integrator using exact GIZMO softened pair forces + top-8 moving external sinks / other-group CoMs + mass-weighted COM smooth background. Enforces an end-of-window internal-energy / external-work conservation gate (`|ΔE_int - W_ext| / |E_int| < 1e-3`), persists seamlessly across `domain_Decomposition` and periodic box-randomization frame shifts (`BOX_PERIODIC`), triggers an early close on mid-window sink mass mutations, keeps GPU and host Hermite source prediction consistent, and serves exact synchronized `(x(t), v(t))` to `IO_HERMITE_SYNC`.
+- **Proven production regime:** Hard collisional binaries, hierarchical triples, quadruples, and compact multiples (`132×` on `test/fewbody/test_triple.py` with `|dE/E| = 7.9e-5` and `57×` tighter `|dL/L|`; `48.6×` on a 500-star collisional Plummer cluster; `12.8×` sync-point collapse / `3.33×` steady-state rate on Horizon GB200 23.79M-gas + 721-binary STARFORGE GMC).
+- **Known limitations:**
+  - **Non-cosmological only:** Inert when `All.ComovingIntegrationOn != 0`.
+  - **Components with `N > 16`:** Skipped cleanly (requires a dedicated regularized chain or GPU direct-summation cluster integrator).
+  - **Gas-floor coupling in STARFORGE:** Does not modify gas timestep limiters (`SINGLE_STAR_FB_TIMESTEPLIMIT` / outflow Courant). Note that during a window, in-flight sinks drift on their chord velocity `v_chord`, so gas within a few binary separations sees chord-drifted sink positions/velocities until close.
+  - **SMBH binary hardening in a live stellar cusp:** Type-4 stars are not admitted into Type-5 few-body groups, so discrete star–BBH slingshot encounters require a hybrid encounter-region solver.
+
+---
+
+## 3. Restart, Snapshot & Diagnostic Contracts
+- **Restarts:** Periodic, stop-file, wall-limit, and final-time `restart(0)` calls are all gated or force-closed so no open `ML_DEEP_ORBIT` or `ML_FEWBODY_MULTIPLES` window is ever written into a restart file.
+- **Snapshots:** Both `ML_DEEP_ORBIT` and `ML_FEWBODY_MULTIPLES` hook `io.cc` (`snapshot_begin` / `snapshot_end`) to write exact physical `(x(t), v(t))` (compatible with `IO_HERMITE_SYNC`) without adding permanent HDF5 fields.
+- **End-of-run telemetry:** Each active module prints a single-line summary at finalize (`windows`, `promoted`, `stragglers`, `early_close`, `patches`, `walks_saved`, max-rank host seconds).
+
+---
+
+## 4. Validation & Regression Suites
+Run locally with `pytest`:
+- `pytest -v test/ml_deep_orbit/test_ml_deep_orbit.py` — `ML_DEEP_ORBIT` multi-peak cusp/core/S1/ID checks.
+- `pytest -v test/ml_fewbody_multiples/test_ml_fewbody_multiples.py` — hierarchical triple (4 MPI ranks, Kozai-Lidov), multiphysics gas + triple, and 100-star collisional mini-cluster.
+- `pytest -v test/ml_nbody_validation/test_ml_nbody_validation.py` — consolidated 5-regime validation with all three modules compiled together in a single union binary (dense softened clusters, Galilean-boosted core, major galaxy merger, STARFORGE cluster + gas, and gas-floor null control).

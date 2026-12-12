@@ -13,6 +13,9 @@
 #ifdef ML_LOCAL_ISLANDS
 #include "../ml/local_islands.h"
 #endif
+#ifdef ML_FEWBODY_MULTIPLES
+#include "../ml/fewbody_multiples.h"
+#endif
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
 #include "../core/transport_subcycle.h"
 #endif
@@ -6908,6 +6911,9 @@ void domain_apply_random_shift(void)
     }
 #ifdef ML_LOCAL_ISLANDS
     ml_local_islands_apply_frame_shift(delta);
+#endif
+#ifdef ML_FEWBODY_MULTIPLES
+    ml_fewbody_apply_frame_shift(delta);
 #endif
 
     /* keep the accumulated offset in [0,box) so it cannot grow without bound over a long run;
