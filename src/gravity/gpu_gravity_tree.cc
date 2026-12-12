@@ -362,6 +362,9 @@ extern "C" size_t gpu_gravity_tree_slab_bytes_for(int n, int foreign_cap)
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     per_node += sizeof(MyGravFloat);
 #endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    per_node += sizeof(MyGravFloat); /* dustmass */
+#endif
 #ifdef RT_USE_GRAVTREE
     per_node += (size_t) N_RT_FREQ_BINS * sizeof(MyGravFloat);
 #ifdef CHIMES_STELLAR_FLUXES
