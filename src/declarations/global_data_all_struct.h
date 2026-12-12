@@ -39,8 +39,13 @@
  * it allows the introduction of new global variables in a simple way. The only thing to do is to introduce
  * them into this structure.
  */
+#include "../galaxy_sf/stellar_tables_view.h" /* struct StellarTablesView */
 struct global_data_all_processes
 {
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+  struct StellarTablesView StellarTablesDev; /*!< the stellar-evolution tables where kernels of the default execution space read them (galaxy_sf/stellar_evolution_tables.cc); kept across a restart (core/begrun.cc) */
+  char StellarTablesFile[256]; /*!< stella-tables main table (scripts/get_stella_tables.sh); the wind table is read from the same directory */
+#endif
   long long TotNumPart;		/*!<  total particle numbers (global value) */
   long long TotN_gas;		/*!<  total gas particle number (global value) */
 

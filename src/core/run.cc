@@ -99,6 +99,9 @@ int gizmo_poll_controlled_stop(void) { gizmo_collect_controlled_stop(); return g
 [[noreturn]] void gizmo_clean_exit(int status)
 {
     mg_free_kept_amg_hierarchy(0);
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+    stellar_evolution_tables_free(); /* device copies and the node-shared window, before Kokkos and MPI end */
+#endif
     gizmo_kokkos_finalize();  /* must precede MPI_Finalize */
     if(status == 0 && (gizmo_controlled_stop_code() != 0 || gizmo_controlled_stop_local_reason() != NULL))
     {

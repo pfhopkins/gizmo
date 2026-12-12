@@ -260,6 +260,9 @@ int main(int argc, char **argv)
   int badstop_exit = (gizmo_controlled_stop_code() != 0) ? 1 : 0;
 
   mg_free_kept_amg_hierarchy(0);  /* the MG solver's kept AMG hierarchy, if any */
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+  stellar_evolution_tables_free(); /* device copies and the node-shared window, before Kokkos and MPI end */
+#endif
   gizmo_kokkos_finalize();  /* must come before MPI_Finalize */
   if(gizmo_poll_controlled_stop() != 0 || gizmo_controlled_stop_local_reason() != NULL) {badstop_exit = 1;}
   MPI_Finalize();		/* clean up & finalize MPI */
