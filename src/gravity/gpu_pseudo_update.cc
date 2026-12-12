@@ -947,6 +947,7 @@ struct LetDevRingSlot {
     int                       host_bad_pinned  = 0;
 
     int                       in_flight        = 0;
+    int                       sync_borrowed    = 0;
     long long                 nblocks_launched = 0;
 };
 
@@ -968,7 +969,11 @@ static void *let_ring_alloc_host(size_t bytes, const char *label, int *is_pinned
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
     try {
         void *p = Kokkos::kokkos_malloc<GIZMO_KOKKOS_PINNED_HOST_SPACE>(label, bytes);
-        if(p) {*is_pinned = 1; return p;}
+        if(p) {
+            *is_pinned = 1;
+            gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, (long long) bytes);
+            return p;
+        }
     } catch(...) {}
 #else
     (void) label;
@@ -976,15 +981,17 @@ static void *let_ring_alloc_host(size_t bytes, const char *label, int *is_pinned
     return malloc(bytes);
 }
 
-static void let_ring_free_host(void *p, int is_pinned)
+static void let_ring_free_host(void *p, size_t bytes, int is_pinned)
 {
     if(!p) {return;}
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
     if(is_pinned) {
+        if(bytes > 0) {gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, -(long long) bytes);}
         Kokkos::kokkos_free<GIZMO_KOKKOS_PINNED_HOST_SPACE>(p);
         return;
     }
 #else
+    (void) bytes;
     (void) is_pinned;
 #endif
     free(p);
@@ -995,10 +1002,11 @@ static void let_ring_free_slot_bufs_unfenced(LetDevRingSlot &s)
     if(s.dev_wire) {gizmo_gpu_free_device_unfenced(s.dev_wire); s.dev_wire = nullptr; s.dev_wire_cap = 0;}
     if(s.dev_blk)  {gizmo_gpu_free_device_unfenced(s.dev_blk);  s.dev_blk  = nullptr; s.dev_blk_cap  = 0;}
     if(s.dev_bad)  {gizmo_gpu_free_device_unfenced(s.dev_bad);  s.dev_bad  = nullptr;}
-    if(s.host_wire) {let_ring_free_host(s.host_wire, s.host_wire_pinned); s.host_wire = nullptr; s.host_wire_cap = 0; s.host_wire_pinned = 0;}
-    if(s.host_blk)  {let_ring_free_host(s.host_blk,  s.host_blk_pinned);  s.host_blk  = nullptr; s.host_blk_cap  = 0; s.host_blk_pinned  = 0;}
-    if(s.host_bad)  {let_ring_free_host(s.host_bad,  s.host_bad_pinned);  s.host_bad  = nullptr; s.host_bad_pinned = 0;}
+    if(s.host_wire) {let_ring_free_host(s.host_wire, s.host_wire_cap, s.host_wire_pinned); s.host_wire = nullptr; s.host_wire_cap = 0; s.host_wire_pinned = 0;}
+    if(s.host_blk)  {let_ring_free_host(s.host_blk,  s.host_blk_cap * sizeof(struct let_install_block), s.host_blk_pinned);  s.host_blk  = nullptr; s.host_blk_cap  = 0; s.host_blk_pinned  = 0;}
+    if(s.host_bad)  {let_ring_free_host(s.host_bad,  sizeof(long long), s.host_bad_pinned);  s.host_bad  = nullptr; s.host_bad_pinned = 0;}
     s.in_flight = 0;
+    s.sync_borrowed = 0;
     s.nblocks_launched = 0;
 }
 
@@ -1147,7 +1155,7 @@ static int let_ring_ensure_slot(int idx, size_t wire_bytes, size_t nblocks, int 
                 nh = (unsigned char *) let_ring_alloc_host(grow_hw, "let_ring_host_wire", &pin);
             }
             if(!nh) {return 0;}
-            if(s.host_wire) {let_ring_free_host(s.host_wire, s.host_wire_pinned);}
+            if(s.host_wire) {let_ring_free_host(s.host_wire, s.host_wire_cap, s.host_wire_pinned);}
             s.host_wire = nh;
             s.host_wire_cap = grow_hw;
             s.host_wire_pinned = pin;
@@ -1161,7 +1169,7 @@ static int let_ring_ensure_slot(int idx, size_t wire_bytes, size_t nblocks, int 
                 nhb = (struct let_install_block *) let_ring_alloc_host(grow_hb * sizeof(struct let_install_block), "let_ring_host_blk", &pin);
             }
             if(!nhb) {return 0;}
-            if(s.host_blk) {let_ring_free_host(s.host_blk, s.host_blk_pinned);}
+            if(s.host_blk) {let_ring_free_host(s.host_blk, s.host_blk_cap * sizeof(struct let_install_block), s.host_blk_pinned);}
             s.host_blk = nhb;
             s.host_blk_cap = grow_hb;
             s.host_blk_pinned = pin;
@@ -1189,7 +1197,8 @@ extern "C" int gpu_let_install_soa_finish(void)
 extern "C" int gpu_let_install_ring_trim_if_idle(void)
 {
     if(g_let_ring.acquiring || g_let_ring.any_in_flight ||
-       g_let_ring.slot[0].in_flight || g_let_ring.slot[1].in_flight) {
+       g_let_ring.slot[0].in_flight || g_let_ring.slot[1].in_flight ||
+       g_let_ring.slot[0].sync_borrowed || g_let_ring.slot[1].sync_borrowed) {
         return 0;
     }
     const bool any_alloc =
@@ -1478,6 +1487,14 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
     int    *f_rid_dev   = NULL;
     size_t *rid_off_dev = NULL;
     int using_ring_slot0 = 0;
+    struct SyncBorrowGuard {
+        int &flag;
+        int active;
+        explicit SyncBorrowGuard(int &f) : flag(f), active(0) {}
+        void engage(void) {flag = 1; active = 1;}
+        void release(void) {if(active) {flag = 0; active = 0;}}
+        ~SyncBorrowGuard() {release();}
+    } slot0_borrow_guard(g_let_ring.slot[0].sync_borrowed);
     auto free_dev_bufs_unfenced = [&]() {
         auto take_free = [](auto *&p) {
             if(p) { auto *q = p; p = NULL; gizmo_gpu_free_device_unfenced(q); }
@@ -1490,17 +1507,22 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
             take_free(bad_dev);
         } else {
             buf_dev = NULL; blk_dev = NULL; bad_dev = NULL;
+            slot0_borrow_guard.release();
+            using_ring_slot0 = 0;
         }
     };
     long long bad_host = 0;
     try
     {
         /* Reuse persistent ring slot 0 for synchronous device installs <= 32 MiB to eliminate
-         * per-window device malloc/free churn across 16 XOR windows on GPU_TREE_PASSES_ON_DEVICE=1. */
-        if(!g_let_ring.slot[0].in_flight && recv_bytes <= GIZMO_LET_RING_SLOT_WIRE_CAP) {
+         * per-window device malloc/free churn across 16 XOR windows on GPU_TREE_PASSES_ON_DEVICE=1.
+         * Hold slot0_borrow_guard across all subsequent staging allocations, copies, kernel, fence,
+         * and cleanup so an OOM retry cannot trim slot 0 out from under live pointers. */
+        if(!g_let_ring.slot[0].in_flight && !g_let_ring.slot[0].sync_borrowed && recv_bytes <= GIZMO_LET_RING_SLOT_WIRE_CAP) {
             const int rc_r0 = let_ring_ensure_slot(0, recv_bytes > 0 ? recv_bytes : 1, (size_t) nblocks, /*need_host_stage=*/0);
             if(rc_r0 == -3) {return -3;}
             if(rc_r0 == 1) {
+                slot0_borrow_guard.engage();
                 buf_dev = g_let_ring.slot[0].dev_wire;
                 blk_dev = g_let_ring.slot[0].dev_blk;
                 bad_dev = g_let_ring.slot[0].dev_bad;

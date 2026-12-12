@@ -4174,7 +4174,7 @@ static int let_wire_plan_stream(const unsigned char *stream, int rcount, int run
         for(int j0 = pos; j0 < end; j0 += LET_DECODE_BLOCK_RECORDS)
         {
             const int j1 = (end - j0 > LET_DECODE_BLOCK_RECORDS) ? j0 + LET_DECODE_BLOCK_RECORDS : end;
-            blocks.push_back({stream, stream + off, stream + span, sender, rcount, j0, j1, slot_base, lo, hi, exit_to});
+            const size_t blk_start = off;
             for(int j = j0; j < j1; j++)
             {
                 const int k = (int) stream[j];
@@ -4182,6 +4182,7 @@ static int let_wire_plan_stream(const unsigned char *stream, int rcount, int run
                 if(sz == 0 || sz > span - off) {return 0;}
                 off += sz;
             }
+            blocks.push_back({stream, stream + blk_start, stream + off, sender, rcount, j0, j1, slot_base, lo, hi, exit_to});
         }
         pos = end;
         return 1;
