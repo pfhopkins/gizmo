@@ -2385,12 +2385,13 @@ void hydro_gradient_calc(void)
         const nlr_external_csr *corridor_csr = gizmo_hydro_corridor_external_csr();
         if(!passer_base) {
             /* Host scratch OOM on this rank (controlled stop 7711 already requested):
-             * pass an empty active list so the runner allocates zero scratch and never
-             * throws before participating in downstream collective phases. */
+             * pass an empty active list while preserving corridor_csr ownership so
+             * Mode A skips ghost teardown/re-import and allocates zero scratch, and
+             * Mode B drains cleanly on its dispatch reduction. */
             args.active_list  = nullptr;
             args.num_active   = 0;
-            args.external_csr = nullptr;
-            if(corridor_mode == GizmoHydroCorridorMode::MODE_A) {
+            args.external_csr = corridor_csr;
+            if(corridor_csr != nullptr || corridor_mode == GizmoHydroCorridorMode::MODE_A) {
                 args.dispatch_override = NlrForceMode::A;
             } else if(corridor_mode == GizmoHydroCorridorMode::MODE_B) {
                 args.dispatch_override = NlrForceMode::B;
@@ -2429,8 +2430,8 @@ void hydro_gradient_calc(void)
             const nlr_external_csr *cbe_csr = gizmo_hydro_corridor_external_csr();
             if(cbe_csr != nullptr) {
                 args.external_csr = cbe_csr;
-                args.active_list = cbe_csr->active_indices;
-                args.num_active = cbe_csr->num_active;
+                args.active_list  = passer_base ? cbe_csr->active_indices : nullptr;
+                args.num_active   = passer_base ? cbe_csr->num_active : 0;
                 args.dispatch_override = NlrForceMode::A;
             }
             run_neighbor_loop<CbeGasGradLimitSpec>(args);

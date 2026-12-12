@@ -4272,12 +4272,17 @@ void run_neighbor_loop(const neighbor_loop_args& args_in)
         selected_mode = nlr_select_mode<Spec>(sum_act, max_act);
         select_mode_b = (selected_mode == NlrMode::B);
     } else if(force_b) {
-        /* Forced Mode B skipped the dispatch Allreduce; the globally-zero-active
-         * return below still needs the global count, so it is done here. */
-        const long long local_act_64 = args.num_active;
-        long long sum_act = 0;
-        MPI_Allreduce(&local_act_64, &sum_act, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-        global_num_active = sum_act;
+        /* Forced Mode B skipped the dispatch Allreduce; piggyback pending controlled-stop
+         * status onto the global active-count reduction so all ranks bail out cleanly
+         * before allocating any Mode B scratch if any rank already recorded a stop. */
+        const long long local_b[2] = {
+            (long long)args.num_active,
+            (gizmo_controlled_stop_local_reason() != NULL) ? 1LL : 0LL
+        };
+        long long sum_b[2] = {0, 0};
+        MPI_Allreduce(local_b, sum_b, 2, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        if(sum_b[1] > 0) {return;}
+        global_num_active = sum_b[0];
     }
     /* Globally-zero-active call: do NO neighbor work. global_num_active is the
      * dispatch Allreduce of active particles (set on the threshold + force-B
