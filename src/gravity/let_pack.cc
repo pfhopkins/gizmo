@@ -3996,8 +3996,10 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
              * Retain the first unpack failure while still finishing the remaining collective exchanges. */
             if(unpack_status == LET_OK)
             {
-                let_exchange_status_t st = let_unpack_and_install(flat_recv, round_recv_records, round_recv_units,
-                                        flat_hdr_recv, round_recv_hdr_counts, hr_off, slot_prefix);
+                let_exchange_status_t st = let_unpack_and_install_peers(
+                    flat_recv, round_recv_records, round_recv_units, NULL,
+                    flat_hdr_recv, round_recv_hdr_counts, NULL, hr_off,
+                    slot_prefix, NULL, 0);
                 if(st != LET_OK) unpack_status = st;
             }
 
@@ -4117,7 +4119,7 @@ extern "C" let_exchange_status_t let_exchange_nodes(unsigned char **send_buf_per
 struct let_decode_block {
     const unsigned char *kinds;     /* the sender's kind bytes, indexed by record */
     const unsigned char *payload;   /* this block's first record */
-    const unsigned char *end;       /* end of the sender's stream */
+    const unsigned char *end;       /* exclusive end of this block's payload (set by let_wire_plan_stream) */
     int sender, rcount, j0, j1, slot_base;   /* rcount: the sender's record count */
     /* The subtree this block's records belong to: their links must stay in wire records [lo, hi), and an exit link
      * becomes exit_to, the subtree's local topleaf continuation.  A block no usable header covers has lo = 0,
@@ -4157,7 +4159,7 @@ static int let_wire_plan_stream(const unsigned char *stream, int rcount, int run
         for(int j0 = pos; j0 < end; j0 += LET_DECODE_BLOCK_RECORDS)
         {
             const int j1 = (end - j0 > LET_DECODE_BLOCK_RECORDS) ? j0 + LET_DECODE_BLOCK_RECORDS : end;
-            blocks.push_back({stream, stream + off, stream + span, sender, rcount, j0, j1, slot_base, lo, hi, exit_to});
+            const size_t blk_start = off;
             for(int j = j0; j < j1; j++)
             {
                 const int k = (int) stream[j];
@@ -4165,6 +4167,7 @@ static int let_wire_plan_stream(const unsigned char *stream, int rcount, int run
                 if(sz == 0 || sz > span - off) {return 0;}
                 off += sz;
             }
+            blocks.push_back({stream, stream + blk_start, stream + off, sender, rcount, j0, j1, slot_base, lo, hi, exit_to});
         }
         pos = end;
         return 1;
@@ -5301,6 +5304,15 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     /* Worst-status wins: a send-buffer malloc failure (g_let_pack_oom) is not
      * fixable by a larger foreign arena, so it outranks a retryable overflow. */
     if(g_let_pack_oom) return LET_PACK_OOM;
+#if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
+    /* On discrete-HBM builds (HIP), host OpenMP decoded foreign nodes into shared SoA pages;
+     * bulk-migrate only the newly populated foreign SoA range to GPU HBM now so treewalk hits
+     * HBM instead of faulting across xGMI page-by-page (~20% faster treewalk + treeimbal). */
+    if(exch_status == LET_OK && Numforeignnodes > 0) {
+        gpu_gravity_tree_prefetch_foreign_soa(0, Numforeignnodes);
+        if(gizmo_controlled_stop_local_reason() != NULL) {exch_status = LET_UNPACK_INTERNAL;}
+    }
+#endif
     return exch_status;
 }
 
@@ -5898,12 +5910,20 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
         Numforeignnodes += rwc;
         if((long long) Numforeignnodes > Numforeignnodes_highwater) {Numforeignnodes_highwater = Numforeignnodes;}
     }
+#if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
+    if(w_rtot > 0 && Numforeignnodes >= w_rtot) {
+        gpu_gravity_tree_prefetch_foreign_soa(Numforeignnodes - w_rtot, w_rtot);
+    }
+#endif
 
     long long patch_local[2] = {(long long) w_rtot, (long long) h_rtot};
     long long patch_global[2] = {0, 0};
     MPI_Allreduce(patch_local, patch_global, 2, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
     if(nodes_added_global_out) {*nodes_added_global_out = patch_global[0];}
     if(roots_patched_global_out) {*roots_patched_global_out = patch_global[1];}
+#if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
+    gizmo_exit_bad_stop_if_requested("let_patch_shortfalls:prefetch");
+#endif
     return 1;
 }
 
