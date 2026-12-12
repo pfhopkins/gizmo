@@ -19,6 +19,7 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag);
 int  ml_sfp_fit_and_fill(unsigned char *processed_flag);
 void ml_sfp_record_fallback_time(double dt_sec);
 void ml_sfp_post_finalize(void);
+void ml_sfp_release_device_pools(void);
 void ml_sfp_finalize(void);
 
 #endif /* GIZMO_ML_SHARED_FIELD_PATCHES_H */

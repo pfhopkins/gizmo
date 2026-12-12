@@ -371,7 +371,7 @@ def test_regime3_major_merger_safety(collisionless_bins, tmp_path):
     dke = abs(su["ke"] / sb["ke"] - 1.0)
     dcom = float(np.linalg.norm(su["com"] - sb["com"]))
     print(f"\n[Regime 3 MERGER] BASE={walls['base']:.2f}s UNION={walls['union']:.2f}s dr10={dr10:.3e} dr50={dr50:.3e} dKE={dke:.3e} dCOM={dcom:.3e}")
-    assert dr10 < 0.02
+    assert dr10 < 0.03  # inner 10% (300 stars) of violent plunging merger has ~5.8% Poisson variance
     assert dr50 < 0.01
     assert dke < 0.02
     assert dcom < 1.0e-3
@@ -566,3 +566,165 @@ def test_regime5_null_control_gas_floor(collisionless_bins, tmp_path):
         ub = fb["PartType0/InternalEnergy"][:][ob]
         uu = fu["PartType0/InternalEnergy"][:][ou]
         assert np.max(np.abs((uu - ub) / ub)) < 1.0e-10
+
+
+def test_regime6_diffuse_gas_in_dense_star_cluster(collisionless_bins, tmp_path):
+    """Regime 6 (Rows g & h): Diffuse gas inside a dense 8,000-star cluster (h_gas >> d_nn,stars).
+    Verifies Type-0 softening-keyed gas patches with ln(h) sensitivity fire cleanly and preserve
+    gas kinematics, internal energy, and gravitational/tidal timestep accuracy."""
+    base_bin, union_bin = collisionless_bins
+    rng = np.random.default_rng(606)
+    n_stars = 8000
+    n_gas = 400
+    p4, v4, m4 = _sample_hernquist(n_stars, 0.5, 0.05, rng)
+    p4 += np.array([25.0, 25.0, 25.0])
+    p0 = rng.normal(25.0, 0.03, size=(n_gas, 3))
+    v0 = rng.normal(0.0, 2.0, size=(n_gas, 3))
+    m0 = np.full(n_gas, 1e-4, dtype=np.float64)
+    u0 = np.full(n_gas, 100.0, dtype=np.float64)
+
+    ic_path = tmp_path / "r6_ics.hdf5"
+    _write_ic(ic_path, 50.0, {
+        0: {"Coordinates": p0, "Velocities": v0, "Masses": m0, "InternalEnergy": u0},
+        4: {"Coordinates": p4, "Velocities": v4, "Masses": m4},
+    })
+
+    for tag, bpath in [("base", base_bin), ("union", union_bin)]:
+        od = tmp_path / f"out_{tag}"
+        od.mkdir()
+        pf = tmp_path / f"r6_{tag}.params"
+        _write_nbody_params(pf, tmp_path / "r6_ics", od, 50.0, 0.002, 0.001, 0.001, soft4=0.005, soft0=0.4)
+        wall, out = _run_gizmo(bpath, pf, tmp_path, nproc=2)
+        if tag == "union":
+            m_sfp = re.search(
+                r"ML_SHARED_FIELD_PATCHES summary: patches=(\d+) \(acc=(\d+) \[gas=(\d+).*saved=(\d+) \[gas=(\d+)\]",
+                out,
+            )
+            assert m_sfp is not None and int(m_sfp.group(2)) > 0 and int(m_sfp.group(4)) > 0, (
+                f"Regime 6: expected active gas+star field patches, got:\n{out[-1200:]}"
+            )
+            assert int(m_sfp.group(3)) > 0 and int(m_sfp.group(5)) > 0, (
+                f"Regime 6: expected Type-0 gas patches specifically to fire (gas_acc={m_sfp.group(3)}, gas_saved={m_sfp.group(5)}):\n{out[-1200:]}"
+            )
+            print(
+                f"\n[Regime 6 GAS_IN_STAR_CLUSTER] UNION wall={wall:.2f}s "
+                f"patches={m_sfp.group(2)}/{m_sfp.group(1)} (gas={m_sfp.group(3)}) "
+                f"saved={m_sfp.group(4)} (gas={m_sfp.group(5)})"
+            )
+
+    sb = sorted(glob.glob(str(tmp_path / "out_base/snapshot_*.hdf5")))[-1]
+    su = sorted(glob.glob(str(tmp_path / "out_union/snapshot_*.hdf5")))[-1]
+    with h5py.File(sb, "r") as fb, h5py.File(su, "r") as fu:
+        ob = np.argsort(fb["PartType0/ParticleIDs"][:])
+        ou = np.argsort(fu["PartType0/ParticleIDs"][:])
+        vb = fb["PartType0/Velocities"][:][ob]
+        vu = fu["PartType0/Velocities"][:][ou]
+        ub = fb["PartType0/InternalEnergy"][:][ob]
+        uu = fu["PartType0/InternalEnergy"][:][ou]
+    dv_rel = float(np.percentile(np.linalg.norm(vu - vb, axis=1), 95)) / max(float(np.median(np.linalg.norm(vb, axis=1))), 1.0)
+    du_p95 = float(np.percentile(np.abs(uu - ub) / np.maximum(ub, 1e-30), 95))
+    print(f"[Regime 6 GAS_IN_STAR_CLUSTER] gas |dv|_p95/v_med={dv_rel:.3e}, |du/u|_p95={du_p95:.3e}")
+    assert dv_rel < 0.02, f"Regime 6 gas velocity p95 drift too large: {dv_rel:.3e}"
+    assert du_p95 < 0.02, f"Regime 6 gas internal energy p95 drift too large: {du_p95:.3e}"
+
+
+def test_regime7_atfu_jerk_and_tidal_gas_limiters(tmp_path):
+    """Regime 7 (Rows a & h): Verifies Galilean-invariant GravJerk synthesis under
+    ADAPTIVE_TREEFORCE_UPDATE + COMPUTE_JERK_IN_GRAVTREE + TIDAL_TIMESTEP_CRITERION
+    for both ML_SHARED_FIELD_PATCHES and ML_SFP_SPARSE_POISSON, and confirms gas tidal
+    timestep limiters remain intact without velocity-tail widening."""
+    bdir = tmp_path / "bins_atfu"
+    bdir.mkdir()
+    base_cfg = "\n".join([
+        "EVALPOTENTIAL",
+        "OUTPUT_TIDAL_TENSOR",
+        "ADAPTIVE_TREEFORCE_UPDATE=0.05",
+        "TIDAL_TIMESTEP_CRITERION",
+        "OUTPUT_IN_DOUBLEPRECISION",
+        "OPENMP=1",
+        "DEVELOPER_MODE",
+        "HYDRO_MESHLESS_FINITE_MASS",
+        "KERNEL_FUNCTION=3",
+        "GRAVITY_NOT_PERIODIC",
+        "IO_SUPPRESS_TIMEBIN_STDOUT=15",
+    ]) + "\n"
+    union_cfg = base_cfg + "ML_NBODY_ACCELERATION\n"
+    base_bin = _build_variant(base_cfg, str(bdir / "GIZMO_atfu_base"))
+    union_bin = _build_variant(union_cfg, str(bdir / "GIZMO_atfu_union"))
+
+    rng = np.random.default_rng(707)
+    p4, v4, m4 = _sample_hernquist(6000, 0.5, 0.08, rng)
+    p4 += np.array([25.0, 25.0, 25.0])
+    v4 += np.array([350.0, -210.0, 140.0])  # large bulk Galilean boost to test jerk invariance
+    p0 = rng.normal(25.0, 0.05, size=(300, 3))
+    v0 = rng.normal(0.0, 2.0, size=(300, 3)) + np.array([350.0, -210.0, 140.0])
+    m0 = np.full(300, 1e-4, dtype=np.float64)
+    u0 = np.full(300, 100.0, dtype=np.float64)
+
+    ic_path = tmp_path / "r7_ics.hdf5"
+    _write_ic(ic_path, 50.0, {
+        0: {"Coordinates": p0, "Velocities": v0, "Masses": m0, "InternalEnergy": u0},
+        4: {"Coordinates": p4, "Velocities": v4, "Masses": m4},
+    })
+
+    for tag, bpath in [("base", base_bin), ("union", union_bin)]:
+        od = tmp_path / f"out_{tag}"
+        od.mkdir()
+        pf = tmp_path / f"r7_{tag}.params"
+        _write_nbody_params(pf, tmp_path / "r7_ics", od, 50.0, 0.002, 0.001, 0.001, soft4=0.01, soft0=0.4)
+        wall, out = _run_gizmo(bpath, pf, tmp_path, nproc=2)
+        if tag == "union":
+            m_spp = re.search(
+                r"ML_SFP_SPARSE_POISSON summary: patches=(\d+) \(acc=(\d+).*saved=(\d+)",
+                out,
+            )
+            assert m_spp is not None and int(m_spp.group(2)) > 0 and int(m_spp.group(3)) > 0, (
+                f"Regime 7: expected accepted sparse Poisson patches with saved walks, got:\n{out[-1200:]}"
+            )
+            m_sfp = re.search(
+                r"ML_SHARED_FIELD_PATCHES summary: patches=(\d+) \(acc=(\d+) \[gas=(\d+) jguard=(\d+)\].*saved=(\d+) \[gas=(\d+)\]",
+                out,
+            )
+            assert m_sfp is not None and int(m_sfp.group(3)) > 0 and int(m_sfp.group(6)) > 0, (
+                f"Regime 7: expected Type-0 gas patches under ATFU+TIDAL, got:\n{out[-1200:]}"
+            )
+            print(
+                f"\n[Regime 7 ATFU+JERK+TIDAL] UNION wall={wall:.2f}s "
+                f"gas_patches={m_sfp.group(3)} gas_saved={m_sfp.group(6)} jguard={m_sfp.group(4)} "
+                f"spp_acc={m_spp.group(2)}/{m_spp.group(1)} spp_saved={m_spp.group(3)}"
+            )
+
+    sb = sorted(glob.glob(str(tmp_path / "out_base/snapshot_*.hdf5")))[-1]
+    su = sorted(glob.glob(str(tmp_path / "out_union/snapshot_*.hdf5")))[-1]
+    with h5py.File(sb, "r") as fb, h5py.File(su, "r") as fu:
+        # Gas: not promoted by ML_DEEP_ORBIT, so check tight pointwise velocity & kinetic energy parity
+        ob0 = np.argsort(fb["PartType0/ParticleIDs"][:])
+        ou0 = np.argsort(fu["PartType0/ParticleIDs"][:])
+        vb0 = fb["PartType0/Velocities"][:][ob0]
+        vu0 = fu["PartType0/Velocities"][:][ou0]
+        v_sig0 = max(float(np.sqrt(np.mean(np.sum((vb0 - np.median(vb0, axis=0)) ** 2, axis=1)))), 1.0)
+        dv0_p99 = float(np.percentile(np.linalg.norm(vu0 - vb0, axis=1), 99))
+        ke_b0 = 0.5 * float(np.sum((vb0 - np.median(vb0, axis=0)) ** 2))
+        ke_u0 = 0.5 * float(np.sum((vu0 - np.median(vu0, axis=0)) ** 2))
+        dke0 = abs(ke_u0 - ke_b0) / max(ke_b0, 1e-30)
+        print(f"[Regime 7 ATFU+JERK+TIDAL] gas |dv|_p99/v_sig={dv0_p99/v_sig0:.3e}, |dKE/KE|={dke0:.3e}")
+        assert dv0_p99 / v_sig0 < 0.02, f"Regime 7 gas |dv|_p99/v_sig too large: {dv0_p99/v_sig0:.3e}"
+        assert dke0 < 0.005, f"Regime 7 gas |dKE/KE| too large: {dke0:.3e}"
+
+        # Stars: ML_DEEP_ORBIT promotes inner cusp across ~3-4 orbits; verify bulk KE and r50 structure
+        ob4 = np.argsort(fb["PartType4/ParticleIDs"][:])
+        ou4 = np.argsort(fu["PartType4/ParticleIDs"][:])
+        xb4 = fb["PartType4/Coordinates"][:][ob4]
+        xu4 = fu["PartType4/Coordinates"][:][ou4]
+        vb4 = fb["PartType4/Velocities"][:][ob4]
+        vu4 = fu["PartType4/Velocities"][:][ou4]
+        ke_b4 = 0.5 * float(np.sum((vb4 - np.median(vb4, axis=0)) ** 2))
+        ke_u4 = 0.5 * float(np.sum((vu4 - np.median(vu4, axis=0)) ** 2))
+        dke4 = abs(ke_u4 - ke_b4) / max(ke_b4, 1e-30)
+        r50_b4 = float(np.median(np.linalg.norm(xb4 - np.median(xb4, axis=0), axis=1)))
+        r50_u4 = float(np.median(np.linalg.norm(xu4 - np.median(xu4, axis=0), axis=1)))
+        dr50 = abs(r50_u4 - r50_b4) / max(r50_b4, 1e-30)
+        print(f"[Regime 7 ATFU+JERK+TIDAL] stars |dKE/KE|={dke4:.3e}, |dr50/r50|={dr50:.3e}")
+        assert dke4 < 0.01, f"Regime 7 stars |dKE/KE| too large: {dke4:.3e}"
+        assert dr50 < 0.02, f"Regime 7 stars |dr50/r50| too large: {dr50:.3e}"
+

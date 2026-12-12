@@ -49,7 +49,8 @@ void ml_deep_orbit_after_domain_decomp(void);
 void ml_deep_orbit_snapshot_begin(void);
 void ml_deep_orbit_snapshot_end(void);
 
-/* Called at end of run in main.cc to print telemetry. */
+/* Called at end of run in main.cc to print telemetry (and release device pools). */
+void ml_deep_orbit_release_device_pools(void);
 void ml_deep_orbit_finalize(void);
 
 #endif /* ML_DEEP_ORBIT */

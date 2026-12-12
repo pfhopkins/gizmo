@@ -4656,6 +4656,30 @@ void gizmo_kokkos_finalize(void)
     hermite_ghost_table_release();
     let_foreign_leaf_id_release();
 #endif
+#if defined(ML_SHARED_FIELD_PATCHES) || defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW) || defined(ML_DEEP_ORBIT) || defined(ML_NEURAL_POTENTIAL) || defined(ML_NBODY_ACCELERATION)
+    {
+        extern void ml_engine_finalize(void);
+        ml_engine_finalize();
+    }
+#endif
+#ifdef ML_SHARED_FIELD_PATCHES
+    {
+        extern void ml_sfp_release_device_pools(void);
+        ml_sfp_release_device_pools();
+    }
+#endif
+#if defined(ML_SHARED_FIELD_PATCHES) && (defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW))
+    {
+        extern void ml_sfp_sparse_release_device_pools(void);
+        ml_sfp_sparse_release_device_pools();
+    }
+#endif
+#ifdef ML_DEEP_ORBIT
+    {
+        extern void ml_deep_orbit_release_device_pools(void);
+        ml_deep_orbit_release_device_pools();
+    }
+#endif
     Kokkos::finalize();
 }
 /* Best-effort drain of in-flight device work. Used by the reviewed hard-abort

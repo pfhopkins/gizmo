@@ -1,8 +1,10 @@
 /* Shared Softened-Field Spatial Patches (ML_SHARED_FIELD_PATCHES).
  *
  * Rank-local, zero-particle_data-overhead gravity tree-walk accelerator.
- * Requires COMPUTE_TIDAL_TENSOR_IN_GRAVTREE for the 8+2 anchor quartic
- * scalar-potential fit (compiles as a clean no-op when unavailable). */
+ * Runs the 34-parameter curl-free quartic potential solve, holdout validation,
+ * Galilean-invariant jerk fit, and interior target synthesis on Kokkos::DefaultExecutionSpace
+ * using persistent bounded device pools and Kokkos::TeamPolicy with team scratch memory.
+ * Requires COMPUTE_TIDAL_TENSOR_IN_GRAVTREE (compiles as a clean no-op when unavailable). */
 #include <mpi.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,15 +13,19 @@
 #include <math.h>
 #include <vector>
 #include <algorithm>
+#include <type_traits>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
+
+#include <Kokkos_Core.hpp>
 
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
 #include "../gravity/gravity_box_distance.h"
 #include "../core/proto.h"
 #include "../mesh/kernel.h"
+#include "../system/gpu_particles_arena.h"
 #if defined(PMGRID) && defined(PM_PLACEHIGHRESREGION)
 #include "../gravity/pm_highres_region.h"
 #endif
@@ -35,12 +41,15 @@
 
 namespace {
 
+using SfpExecSpace = Kokkos::DefaultExecutionSpace;
+using SfpMemSpace  = SfpExecSpace::memory_space;
+
 constexpr int    ML_SFP_MIN_POP      = 24;      /* minimum active targets in a cube to patch */
 constexpr int    ML_SFP_N_FIT        = 8;       /* walked fit anchors per patch (8 * 9 = 72 eqs for 34 params) */
 constexpr int    ML_SFP_N_HOLD       = 2;       /* walked holdout anchors per patch for OOD verification */
 constexpr int    ML_SFP_N_ANCH       = ML_SFP_N_FIT + ML_SFP_N_HOLD;
 constexpr int    ML_SFP_N_PARAMS     = 34;      /* degree 1..4 scalar-potential monomials in 3D */
-constexpr int    ML_SFP_MAX_LEVELS   = 1;       /* L=0 (0.20*h_soft) only; L>=1 (0.40*h..25.6*h) empirically rejected (32% at L1, 0% at L2..L7) */
+constexpr int    ML_SFP_MAX_LEVELS   = 1;       /* L=0 (0.20*h_soft) only; L>=1 empirically rejected */
 constexpr double ML_SFP_PATCH_FRAC   = 0.20;    /* base L=0 cube width = 0.20 * h_soft (deep inside softening core) */
 constexpr double ML_SFP_ACC_TOL      = 0.005;   /* holdout max |da| / a_rms */
 constexpr double ML_SFP_TID_TOL      = 0.020;   /* holdout max ||dT||_F / T_rms */
@@ -53,11 +62,17 @@ struct PatchEntry
     std::vector<int> skipped;     /* N_pop - 10 interior targets masked during primary walk */
     double dx_scale;              /* cube width (0.20 * 2^level * h_soft) */
     int level;                    /* coarsening level 0..ML_SFP_MAX_LEVELS-1 */
-    int ptype;                    /* particle type 1..4 */
+    int ptype;                    /* particle type 0..4 */
 };
 
-struct Monomial3D { int i, j, k; };
-static Monomial3D g_monos[ML_SFP_N_PARAMS];
+struct SfpMonosPOD
+{
+    int i[ML_SFP_N_PARAMS];
+    int j[ML_SFP_N_PARAMS];
+    int k[ML_SFP_N_PARAMS];
+};
+
+static SfpMonosPOD g_monos;
 static bool g_monos_init = false;
 
 static void init_monomials(void)
@@ -67,12 +82,118 @@ static void init_monomials(void)
     for(int d = 1; d <= 4; d++) {
         for(int i = d; i >= 0; i--) {
             for(int j = d - i; j >= 0; j--) {
-                g_monos[col++] = {i, j, d - i - j};
+                g_monos.i[col] = i;
+                g_monos.j[col] = j;
+                g_monos.k[col] = d - i - j;
+                col++;
             }
         }
     }
     g_monos_init = true;
 }
+
+/* POD records for persistent Kokkos device pools (zero per-step allocations) */
+struct SfpPatchMeta
+{
+    double x0[3];
+    double scale;
+    double inv_scale;
+    double t_lnh_min;
+    double t_lnh_max;
+    int    ptype;
+    int    skip_off;
+    int    skip_cnt;
+};
+
+struct SfpAnchorRec
+{
+    double pos[3];
+    double vel[3];
+    double acc[3];
+    double tid[6];       /* xx, yy, zz, xy, xz, yz */
+    double h_soft;
+    double T_self;
+    double phi;
+    double phi_self;
+    double jerk[3];
+    double d_sink;
+    double xyz_sink[3];
+};
+
+struct SfpTargetIn
+{
+    double pos[3];
+    double vel[3];
+    double h_soft;
+    double T_self;
+    double phi_self;
+};
+
+struct SfpTargetOut
+{
+    double acc[3];
+    double tid[6];
+    double phi;
+    double jerk[3];
+    double d_sink;
+    double xyz_sink[3];
+};
+
+struct SfpPatchRes
+{
+    int          accepted;
+    int          rej_reason;        /* 0=ok, 1=nan, 2=sink, 3=svd, 4=holdout */
+    unsigned int holdout_fail_mask; /* bit0=phi, bit1=jerk, bit2=acc, bit3=tid */
+    int          jerk_ok;
+};
+
+/* Persistent bounded device pools freed in ml_sfp_finalize() before gizmo_kokkos_finalize() */
+struct SfpDevicePools
+{
+    int cap_patches = 0;
+    int cap_targets = 0;
+    Kokkos::View<SfpPatchMeta*, SfpMemSpace> d_meta;
+    Kokkos::View<SfpAnchorRec*, SfpMemSpace> d_anch;
+    Kokkos::View<SfpPatchRes*,  SfpMemSpace> d_res;
+    Kokkos::View<SfpTargetIn*,  SfpMemSpace> d_tin;
+    Kokkos::View<SfpTargetOut*, SfpMemSpace> d_tout;
+
+    Kokkos::View<SfpPatchMeta*, SfpMemSpace>::host_mirror_type h_meta;
+    Kokkos::View<SfpAnchorRec*, SfpMemSpace>::host_mirror_type h_anch;
+    Kokkos::View<SfpPatchRes*,  SfpMemSpace>::host_mirror_type h_res;
+    Kokkos::View<SfpTargetIn*,  SfpMemSpace>::host_mirror_type h_tin;
+    Kokkos::View<SfpTargetOut*, SfpMemSpace>::host_mirror_type h_tout;
+
+    void ensure(int np, int nt)
+    {
+        if(np > cap_patches) {
+            cap_patches = std::max(np, std::max(64, cap_patches + cap_patches / 2));
+            d_meta = Kokkos::View<SfpPatchMeta*, SfpMemSpace>("ml_sfp_meta", cap_patches);
+            d_anch = Kokkos::View<SfpAnchorRec*, SfpMemSpace>("ml_sfp_anch", cap_patches * ML_SFP_N_ANCH);
+            d_res  = Kokkos::View<SfpPatchRes*,  SfpMemSpace>("ml_sfp_res",  cap_patches);
+            h_meta = Kokkos::create_mirror_view(d_meta);
+            h_anch = Kokkos::create_mirror_view(d_anch);
+            h_res  = Kokkos::create_mirror_view(d_res);
+        }
+        if(nt > cap_targets) {
+            cap_targets = std::max(nt, std::max(1024, cap_targets + cap_targets / 2));
+            d_tin  = Kokkos::View<SfpTargetIn*,  SfpMemSpace>("ml_sfp_tin",  cap_targets);
+            d_tout = Kokkos::View<SfpTargetOut*, SfpMemSpace>("ml_sfp_tout", cap_targets);
+            h_tin  = Kokkos::create_mirror_view(d_tin);
+            h_tout = Kokkos::create_mirror_view(d_tout);
+        }
+    }
+
+    void release(void)
+    {
+        d_meta = {}; d_anch = {}; d_res = {}; d_tin = {}; d_tout = {};
+        h_meta = {}; h_anch = {}; h_res = {}; h_tin = {}; h_tout = {};
+        cap_patches = 0;
+        cap_targets = 0;
+    }
+};
+
+static SfpDevicePools g_pools;
 
 struct SfpKeyIdx
 {
@@ -87,7 +208,8 @@ static inline bool sfp_key_less(const SfpKeyIdx &a, const SfpKeyIdx &b)
     if(a.tag != b.tag) {return a.tag < b.tag;}
     if(a.ix  != b.ix)  {return a.ix  < b.ix;}
     if(a.iy  != b.iy)  {return a.iy  < b.iy;}
-    return a.iz < b.iz;
+    if(a.iz  != b.iz)  {return a.iz  < b.iz;}
+    return a.pidx < b.pidx;
 }
 
 static inline bool sfp_key_same(const SfpKeyIdx &a, const SfpKeyIdx &b)
@@ -110,6 +232,8 @@ static long long g_stat_patches_rej   = 0;
 static long long g_stat_walks_saved   = 0;
 static long long g_stat_walks_anchors = 0;
 static long long g_stat_walks_fallb   = 0;
+static long long g_stat_gas_acc       = 0;
+static long long g_stat_gas_saved     = 0;
 static long long g_stat_rej_nan       = 0;
 static long long g_stat_rej_sink      = 0;
 static long long g_stat_rej_svd       = 0;
@@ -133,6 +257,7 @@ struct SfpPendingAttempt
     bool      active = false;
     long long elig = 0, unpatched = 0;
     long long tot = 0, acc = 0, rej = 0, saved = 0, anch = 0, fallb = 0;
+    long long gas_acc = 0, gas_saved = 0;
     long long r_nan = 0, r_sink = 0, r_svd = 0, r_phi = 0, r_jerk = 0, r_acc = 0, r_tid = 0, r_jguard = 0;
     long long lvl_acc[ML_SFP_MAX_LEVELS] = {0};
     long long lvl_rej[ML_SFP_MAX_LEVELS] = {0};
@@ -170,20 +295,64 @@ static inline Vec3<double> sfp_min_image(const Vec3<double> &a, const Vec3<doubl
     return Vec3<double>{dx, dy, dz};
 }
 
-#ifdef SINK_CALC_DISTANCES
-static inline Vec3<double> sfp_wrap_vec(const Vec3<double> &v)
+KOKKOS_INLINE_FUNCTION
+static void sfp_wrap_3d_dev(double &dx, double &dy, double &dz,
+                            double box_x, double box_y, double box_z, int is_periodic)
 {
-    double dx = v[0], dy = v[1], dz = v[2];
-    gravity_box_nearest_image(dx, dy, dz, -1);
-    return Vec3<double>{dx, dy, dz};
+    if(is_periodic) {
+        if(box_x > 0.0) {const double hx = 0.5 * box_x; if(dx > hx) {dx -= box_x;} else if(dx < -hx) {dx += box_x;}}
+        if(box_y > 0.0) {const double hy = 0.5 * box_y; if(dy > hy) {dy -= box_y;} else if(dy < -hy) {dy += box_y;}}
+        if(box_z > 0.0) {const double hz = 0.5 * box_z; if(dz > hz) {dz -= box_z;} else if(dz < -hz) {dz += box_z;}}
+    }
 }
+
+KOKKOS_INLINE_FUNCTION
+static void sfp_min_image_dev(const double a[3], const double b[3],
+                              double box_x, double box_y, double box_z, int is_periodic, double out[3])
+{
+    out[0] = a[0] - b[0];
+    out[1] = a[1] - b[1];
+    out[2] = a[2] - b[2];
+    sfp_wrap_3d_dev(out[0], out[1], out[2], box_x, box_y, box_z, is_periodic);
+}
+
+static inline bool is_sfp_gas_eligible(int i)
+{
+    /* Per-output contract audited against gpu_grav_member_optional_sums_t (gpu_gravtree.cc:549-583)
+     * and gravtree_force_kernel.h:1221 (on-the-spot RT_LEBRON):
+     * Gas (Type == 0) is eligible ONLY when no gas-only non-gravitational tree-walk payload flags
+     * (including RT_USE_GRAVTREE / RT_LEBRON) and no AGS_zeta adaptive gas softening are active.
+     * Sources remain 100% type-blind (gas anchors walk all stars, DM, gas, and sinks). */
+#if defined(SINK_SEED_FROM_LOCALGAS_TOTALMENCCRITERIA) || \
+    defined(RT_USE_TREECOL_FOR_NH) || \
+    defined(SINK_COMPTON_HEATING) || \
+    defined(COSMIC_RAY_SUBGRID_LEBRON) || \
+    defined(CHIMES_STELLAR_FLUXES) || \
+    defined(RT_USE_GRAVTREE) || \
+    defined(RT_LEBRON) || \
+    defined(RT_OTVET) || \
+    defined(GALSF_FB_FIRE_RT_LONGRANGE) || \
+    defined(RT_USE_GRAVTREE_SAVE_RAD_ENERGY) || \
+    defined(RT_USE_GRAVTREE_SAVE_RAD_FLUX) || \
+    defined(GALSF_FB_RPWIND_FROMSTARS) || \
+    defined(SINGLE_STAR_SINK_DYNAMICS) || \
+    defined(ADAPTIVE_GRAVSOFT_FORGAS)
+    (void)i;
+    return false;
+#else
+    return (P[i].Type == 0 && P[i].Mass > 0.0);
 #endif
+}
 
 static inline bool is_sfp_eligible(int i)
 {
     if(P[i].Mass <= 0.0) {return false;}
     const int t = P[i].Type;
-    if(t < 1 || t > 4) {return false;} /* collisionless non-sink particles only */
+    if(t == 0) {
+        if(!is_sfp_gas_eligible(i)) {return false;}
+    } else if(t < 1 || t > 4) {
+        return false; /* exclude Type-5 sinks */
+    }
 #ifdef HERMITE_INTEGRATION
     if(eligible_for_hermite(i, P)) {return false;}
 #endif
@@ -194,8 +363,6 @@ static inline bool is_sfp_eligible(int i)
     if(t == 3) {return false;}
 #endif
 #ifdef STELLAR_DILATION_LOCAL_FRAME
-    /* Type-4 walks also publish acc_of_nearest_special, StellarDilationCharAccel, and
-     * StellarDilationBoundWeight consumed later in gravtree.cc; do not bypass Type 4 here. */
     if(t == 4) {return false;}
 #endif
 #ifdef COUNT_MASS_IN_GRAVTREE
@@ -203,7 +370,7 @@ static inline bool is_sfp_eligible(int i)
 #endif
 #if defined(RT_USE_TREECOL_FOR_NH) || \
     defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) || defined(SPECIAL_POINT_MOTION) || \
-    (defined(SINGLE_STAR_TIMESTEPPING) && (SINGLE_STAR_TIMESTEPPING > 0))
+    defined(SINGLE_STAR_TIMESTEPPING) || defined(BOX_SHEARING)
     return false;
 #endif
     return true;
@@ -213,20 +380,27 @@ static inline double particle_h_soft(int i)
 {
     double h = ForceSoftening_KernelRadius(i);
     if(!(h > 0.0)) {h = All.ForceSoftening[P[i].Type];}
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS)
+    if(P[i].Type == 0 && h < All.ForceSoftening[0]) {h = All.ForceSoftening[0];}
+#endif
+#if defined(ADAPTIVE_GRAVSOFT_FORALL)
+    if(h < All.ForceSoftening[P[i].Type]) {h = All.ForceSoftening[P[i].Type];}
+#endif
     return h;
 }
 
-/* Evaluate psi(u), grad_u(psi) [3], and Hess_u(psi) [6: xx,yy,zz,xy,xz,yz] basis vectors for a single u. */
-static inline void eval_basis_point(const Vec3<double> &u,
-                                    double Pval[ML_SFP_N_PARAMS],
-                                    double G[3][ML_SFP_N_PARAMS],
-                                    double H[6][ML_SFP_N_PARAMS])
+KOKKOS_INLINE_FUNCTION
+static void eval_basis_point_dev(const double u[3],
+                                 const SfpMonosPOD &monos,
+                                 double Pval[ML_SFP_N_PARAMS],
+                                 double G[3][ML_SFP_N_PARAMS],
+                                 double H[6][ML_SFP_N_PARAMS])
 {
-    double px[5] = {1.0, u[0], u[0]*u[0], u[0]*u[0]*u[0], u[0]*u[0]*u[0]*u[0]};
-    double py[5] = {1.0, u[1], u[1]*u[1], u[1]*u[1]*u[1], u[1]*u[1]*u[1]*u[1]};
-    double pz[5] = {1.0, u[2], u[2]*u[2], u[2]*u[2]*u[2], u[2]*u[2]*u[2]*u[2]};
+    const double px[5] = {1.0, u[0], u[0]*u[0], u[0]*u[0]*u[0], u[0]*u[0]*u[0]*u[0]};
+    const double py[5] = {1.0, u[1], u[1]*u[1], u[1]*u[1]*u[1], u[1]*u[1]*u[1]*u[1]};
+    const double pz[5] = {1.0, u[2], u[2]*u[2], u[2]*u[2]*u[2], u[2]*u[2]*u[2]*u[2]};
     for(int c = 0; c < ML_SFP_N_PARAMS; c++) {
-        const int i = g_monos[c].i, j = g_monos[c].j, k = g_monos[c].k;
+        const int i = monos.i[c], j = monos.j[c], k = monos.k[c];
         Pval[c] = px[i] * py[j] * pz[k];
         G[0][c] = (i >= 1) ? ((double)i * px[i-1] * py[j] * pz[k]) : 0.0;
         G[1][c] = (j >= 1) ? ((double)j * px[i] * py[j-1] * pz[k]) : 0.0;
@@ -240,47 +414,44 @@ static inline void eval_basis_point(const Vec3<double> &u,
     }
 }
 
-/* Symmetric 34x34 Jacobi eigensolver for rank-revealing normal-equations solve.
- * Computes exact condition number sqrt(lam_max / lam_min) and pseudoinverse solution. */
-static bool solve_spd_jacobi(const double ATA_in[ML_SFP_N_PARAMS][ML_SFP_N_PARAMS],
-                             const double ATb[ML_SFP_N_PARAMS],
-                             double coef[ML_SFP_N_PARAMS],
-                             double &cond_out)
+/* Device-callable symmetric 34x34 cyclic Jacobi eigensolver operating on team scratch memory. */
+template <class ScratchMat>
+KOKKOS_INLINE_FUNCTION
+static bool solve_spd_jacobi_dev(ScratchMat &A, ScratchMat &V,
+                                 const double ATb[ML_SFP_N_PARAMS],
+                                 double coef[ML_SFP_N_PARAMS])
 {
     constexpr int N = ML_SFP_N_PARAMS;
-    double A[N][N], V[N][N];
     for(int i = 0; i < N; i++) {
         for(int j = 0; j < N; j++) {
-            A[i][j] = ATA_in[i][j];
-            V[i][j] = (i == j) ? 1.0 : 0.0;
+            V(i, j) = (i == j) ? 1.0 : 0.0;
         }
     }
-    /* Cyclic Jacobi sweeps (converges to machine precision in <= 12 sweeps for 34x34). */
     for(int sweep = 0; sweep < 16; sweep++) {
         double off_max = 0.0;
         for(int p = 0; p < N - 1; p++) {
             for(int q = p + 1; q < N; q++) {
-                const double apq = A[p][q];
+                const double apq = A(p, q);
                 const double aabs = fabs(apq);
                 if(aabs > off_max) {off_max = aabs;}
-                if(aabs <= 1.0e-15 * (fabs(A[p][p]) + fabs(A[q][q]))) {continue;}
-                const double tau = (A[q][q] - A[p][p]) / (2.0 * apq);
+                if(aabs <= 1.0e-15 * (fabs(A(p, p)) + fabs(A(q, q)))) {continue;}
+                const double tau = (A(q, q) - A(p, p)) / (2.0 * apq);
                 const double t = (tau >= 0.0) ? (1.0 / (tau + sqrt(1.0 + tau*tau)))
                                               : (-1.0 / (-tau + sqrt(1.0 + tau*tau)));
                 const double c = 1.0 / sqrt(1.0 + t*t);
                 const double s = t * c;
-                A[p][p] -= t * apq;
-                A[q][q] += t * apq;
-                A[p][q] = A[q][p] = 0.0;
+                A(p, p) -= t * apq;
+                A(q, q) += t * apq;
+                A(p, q) = A(q, p) = 0.0;
                 for(int r = 0; r < N; r++) {
                     if(r != p && r != q) {
-                        const double arp = A[r][p], arq = A[r][q];
-                        A[r][p] = A[p][r] = c * arp - s * arq;
-                        A[r][q] = A[q][r] = s * arp + c * arq;
+                        const double arp = A(r, p), arq = A(r, q);
+                        A(r, p) = A(p, r) = c * arp - s * arq;
+                        A(r, q) = A(q, r) = s * arp + c * arq;
                     }
-                    const double vrp = V[r][p], vrq = V[r][q];
-                    V[r][p] = c * vrp - s * vrq;
-                    V[r][q] = s * vrp + c * vrq;
+                    const double vrp = V(r, p), vrq = V(r, q);
+                    V(r, p) = c * vrp - s * vrq;
+                    V(r, q) = s * vrp + c * vrq;
                 }
             }
         }
@@ -289,25 +460,25 @@ static bool solve_spd_jacobi(const double ATA_in[ML_SFP_N_PARAMS][ML_SFP_N_PARAM
 
     double lam_max = 0.0, lam_min = 1.0e300;
     for(int i = 0; i < N; i++) {
-        if(!std::isfinite(A[i][i])) {return false;}
-        if(A[i][i] > lam_max) {lam_max = A[i][i];}
-        if(A[i][i] < lam_min) {lam_min = A[i][i];}
+        const double d = A(i, i);
+        if(!isfinite(d)) {return false;}
+        if(d > lam_max) {lam_max = d;}
+        if(d < lam_min) {lam_min = d;}
     }
-    if(!(lam_max > 1.0e-30) || !(lam_min > 0.0)) {cond_out = 1.0e30; return false;}
-    cond_out = sqrt(lam_max / lam_min);
-    if(!std::isfinite(cond_out) || cond_out >= ML_SFP_COND_MAX) {return false;}
+    if(!(lam_max > 1.0e-30) || !(lam_min > 0.0)) {return false;}
+    const double cond = sqrt(lam_max / lam_min);
+    if(!isfinite(cond) || cond >= ML_SFP_COND_MAX) {return false;}
 
-    /* coef = V * diag(1 / lam) * V^T * ATb */
     double y[N];
     for(int k = 0; k < N; k++) {
         double dot = 0.0;
-        for(int i = 0; i < N; i++) {dot += V[i][k] * ATb[i];}
-        y[k] = dot / A[k][k];
+        for(int i = 0; i < N; i++) {dot += V(i, k) * ATb[i];}
+        y[k] = dot / A(k, k);
     }
     for(int i = 0; i < N; i++) {
         double s = 0.0;
-        for(int k = 0; k < N; k++) {s += V[i][k] * y[k];}
-        if(!std::isfinite(s)) {return false;}
+        for(int k = 0; k < N; k++) {s += V(i, k) * y[k];}
+        if(!isfinite(s)) {return false;}
         coef[i] = s;
     }
     return true;
@@ -315,9 +486,6 @@ static bool solve_spd_jacobi(const double ATA_in[ML_SFP_N_PARAMS][ML_SFP_N_PARAM
 
 } // anonymous namespace
 
-/* Called at the start of Ewald_iter == 0 in gravity_tree(), right after ProcessedFlag is zeroed.
- * Groups eligible active collisionless targets on this rank into 0.20*h cubes, leaves 8+2 anchors
- * unmasked for GIZMO's exact unchanged GPU/CPU walk, and masks interior targets with ProcessedFlag=1. */
 void ml_sfp_select_and_mask(unsigned char *processed_flag)
 {
     init_monomials();
@@ -329,8 +497,6 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
 #endif
     g_pending = SfpPendingAttempt{};
 
-    /* Skip Step 0 (initial geometric-opening force pass before GravAccel is populated):
-     * avoids sorting full-box Step-0 active sets and prevents Step-0 rejections from poisoning L1 EMA. */
     if(All.NumCurrentTiStep == 0) {
 #if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
         ml_sfp_sparse_select(g_sp_candidates, processed_flag);
@@ -352,7 +518,6 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
         1.0, 1.1892071150027210667, 1.4142135623730950488, 1.6817928305074290861
     };
 
-    /* Flat zero-allocation key extraction (avoids unordered_map & per-bucket vector heap thrashing). */
     g_keys.clear();
     for(int ii = 0; ii < n_act; ii++) {
         const int i = ActiveParticleList[ii];
@@ -360,7 +525,6 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
         if(!is_sfp_eligible(i)) {continue;}
         if(!gravity_treewalk_candidate_prewalk(i, ii)) {continue;}
 #ifdef ADAPTIVE_TREEFORCE_UPDATE
-        /* Forced-refresh invariant for L0 and S1: a jerk-zeroed target always gets a fresh walk. */
         if(P[i].time_since_last_treeforce > 1.0e20) {continue;}
 #endif
         const double h = particle_h_soft(i);
@@ -388,8 +552,6 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
         return;
     }
 
-    /* Hierarchical multi-scale coarsening cascade: L=0 (0.20*h) -> L=1 (0.40*h), strictly inside
-     * the softening core, with rank-local per-(ptype, L) EMA throttling on L>=1. */
     std::vector<unsigned char> is_anch;
     std::vector<double> min_d2;
     bool probe_used[6][ML_SFP_MAX_LEVELS] = {{false}};
@@ -418,7 +580,9 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
                 } else {
                     g_pending.unpatched += (long long)np;
 #if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
-                    for(int k = run_start; k < run_end; k++) {g_sp_candidates.push_back(g_keys[k].pidx);}
+                    for(int k = run_start; k < run_end; k++) {
+                        if(P[g_keys[k].pidx].Type != 0) {g_sp_candidates.push_back(g_keys[k].pidx);}
+                    }
 #endif
                 }
                 run_start = run_end;
@@ -429,7 +593,6 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
             if(lvl >= 1 && ptype >= 0 && ptype < 6 &&
                g_ema_seen[ptype][lvl] >= 12 && g_ema_acc[ptype][lvl] < ML_SFP_THROTTLE_EMA) {
                 if(!probe_step || probe_used[ptype][lvl]) {
-                    /* Throttled coarse level on this rank: skip patching and do not promote coarser. */
                     g_pending.unpatched += (long long)np;
                     run_start = run_end;
                     continue;
@@ -437,7 +600,6 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
                 probe_used[ptype][lvl] = true;
             }
 
-            /* Choose anchor 0 closest to patch centroid, then 9 farthest-spaced anchors (8 fit + 2 holdout). */
             const Vec3<double> ref = P[g_keys[run_start].pidx].Pos;
             Vec3<double> dsum{0.0, 0.0, 0.0};
             for(int k = 0; k < np; k++) {dsum += sfp_min_image(P[g_keys[run_start + k].pidx].Pos, ref);}
@@ -479,7 +641,7 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
                 if(!is_anch[k]) {
                     const int pidx = g_keys[run_start + k].pidx;
                     pe.skipped.push_back(pidx);
-                    processed_flag[pidx] = 1; /* skip in primary GPU/CPU walk */
+                    processed_flag[pidx] = 1;
                 }
             }
             g_patches.push_back(std::move(pe));
@@ -490,7 +652,9 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
     if(!g_keys.empty()) {
         g_pending.unpatched += (long long)g_keys.size();
 #if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
-        for(const auto &k : g_keys) {g_sp_candidates.push_back(k.pidx);}
+        for(const auto &k : g_keys) {
+            if(P[k.pidx].Type != 0) {g_sp_candidates.push_back(k.pidx);}
+        }
 #endif
     }
     g_pending.t_sel = timediff(t0, my_second());
@@ -499,9 +663,6 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
 #endif
 }
 
-/* Called right after the primary Ewald_iter == 0 walk finishes, BEFORE All.G / PM / analytic finalization.
- * Fits Phi_4(x) to the 8 walked fit anchors, checks the 2 holdout anchors, fills accepted interior targets,
- * and unmasks rejected interior targets (returning n_fallback so gravity_tree() walks only the rejected ones). */
 int ml_sfp_fit_and_fill(unsigned char *processed_flag)
 {
     const int n_patches = (int)g_patches.size();
@@ -514,388 +675,589 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
     }
 
     const double t0 = my_second();
-    int n_fallback = 0;
-    long long s_tot = 0, s_acc = 0, s_rej = 0, s_saved = 0, s_anch = 0, s_fallb = 0;
-    long long r_nan = 0, r_sink = 0, r_svd = 0, r_phi = 0, r_jerk = 0, r_acc = 0, r_tid = 0, r_jguard = 0;
-    std::vector<unsigned char> patch_accepted(n_patches, 0);
+    int total_targets = 0;
+    for(int p = 0; p < n_patches; p++) {total_targets += (int)g_patches[p].skipped.size();}
+    g_pools.ensure(n_patches, std::max(total_targets, 1));
 
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 1) if(n_patches >= 4) \
-    reduction(+:n_fallback,s_tot,s_acc,s_rej,s_saved,s_anch,s_fallb,r_nan,r_sink,r_svd,r_phi,r_jerk,r_acc,r_tid,r_jguard)
-#endif
+    /* Pack patch metadata, walked anchors, and interior targets into persistent mirror views */
+    int t_cursor = 0;
     for(int p = 0; p < n_patches; p++) {
         const PatchEntry &pe = g_patches[p];
-        s_tot++;
-        s_anch += ML_SFP_N_ANCH;
-
         const int i0 = pe.anchors[0];
-        const Vec3<double> x0 = P[i0].Pos;
-        const double scale = pe.dx_scale;
-        const double inv_scale = 1.0 / scale;
+        SfpPatchMeta &pm = g_pools.h_meta(p);
+        pm.x0[0] = P[i0].Pos[0]; pm.x0[1] = P[i0].Pos[1]; pm.x0[2] = P[i0].Pos[2];
+        pm.scale = pe.dx_scale;
+        pm.inv_scale = 1.0 / pe.dx_scale;
+        pm.ptype = pe.ptype;
+        pm.skip_off = t_cursor;
+        pm.skip_cnt = (int)pe.skipped.size();
 
-        double ATA[ML_SFP_N_PARAMS][ML_SFP_N_PARAMS];
-        double ATb[ML_SFP_N_PARAMS];
-        memset(ATA, 0, sizeof(ATA));
-        memset(ATb, 0, sizeof(ATb));
-
-        double a_rms2 = 0.0, T_rms2 = 0.0;
-        int rej_reason = 0; /* 0=ok, 1=nan, 2=sink, 3=svd, 4=phi, 5=jerk, 6=acc, 7=tid */
         for(int a = 0; a < ML_SFP_N_ANCH; a++) {
             const int idx = pe.anchors[a];
-            const double an2 = P[idx].GravAccel.norm_sq();
-            const double t00 = P[idx].tidal_tensorps[0][0], t11 = P[idx].tidal_tensorps[1][1], t22 = P[idx].tidal_tensorps[2][2];
-            const double t01 = P[idx].tidal_tensorps[0][1], t02 = P[idx].tidal_tensorps[0][2], t12 = P[idx].tidal_tensorps[1][2];
-            const double tn2 = t00*t00 + t11*t11 + t22*t22 + 2.0*(t01*t01 + t02*t02 + t12*t12);
-            if(!std::isfinite(an2) || !std::isfinite(tn2)) {rej_reason = 1; break;}
-            a_rms2 += an2;
-            T_rms2 += tn2;
-        }
-        const double a_rms = sqrt(std::max(a_rms2 / (double)ML_SFP_N_ANCH, 1.0e-30));
-        const double T_rms = sqrt(std::max(T_rms2 / (double)ML_SFP_N_ANCH, 1.0e-30));
-
-#ifdef SINK_CALC_DISTANCES
-        /* Min_xyz_to_Sink = x_SINK - x_i (see forcetree.cc:3540, gravtree_force_kernel.h:1415),
-         * so for x_i = x_0 + dx_rel, Min_xyz_to_Sink(i) = gravity_wrap(xyz_sink0 - dx_rel). */
-        const double d_sink0 = P[i0].Min_Distance_to_Sink;
-        const Vec3<double> xyz_sink0 = P[i0].Min_xyz_to_Sink;
-        const bool has_any_sink = (d_sink0 < 0.5 * MAX_REAL_NUMBER && std::isfinite(d_sink0));
-        if(rej_reason == 0 && has_any_sink) {
-            bool sink_ok = (d_sink0 > 5.0 * scale);
-            for(int a = 1; sink_ok && a < ML_SFP_N_ANCH; a++) {
-                const int idx = pe.anchors[a];
-                if(!(P[idx].Min_Distance_to_Sink > 5.0 * scale)) {sink_ok = false; break;}
-                const Vec3<double> pred_xyz = sfp_wrap_vec(xyz_sink0 - sfp_min_image(P[idx].Pos, x0));
-                if(sfp_wrap_vec(P[idx].Min_xyz_to_Sink - pred_xyz).norm() > 0.01 * d_sink0) {sink_ok = false; break;}
-            }
-            if(!sink_ok) {rej_reason = 2;}
-        }
-#endif
-
-        double coef[ML_SFP_N_PARAMS], cond = 1.0e30;
-        if(rej_reason == 0) {
-            for(int a = 0; a < ML_SFP_N_FIT; a++) {
-                const int idx = pe.anchors[a];
-                const Vec3<double> u = sfp_min_image(P[idx].Pos, x0) * inv_scale;
-                double Pval[ML_SFP_N_PARAMS], G[3][ML_SFP_N_PARAMS], H[6][ML_SFP_N_PARAMS];
-                eval_basis_point(u, Pval, G, H);
-
-                const double h_a = particle_h_soft(idx);
-                const double hinv = 1.0 / h_a;
-                const double T_self = -P[idx].Mass * kernel_gravity(0.0, hinv, hinv*hinv*hinv, 1);
-
-                const double acc_rhs[3] = {P[idx].GravAccel[0], P[idx].GravAccel[1], P[idx].GravAccel[2]};
-                const double tid_rhs[6] = {
-                    0.5 * scale * (P[idx].tidal_tensorps[0][0] + T_self),
-                    0.5 * scale * (P[idx].tidal_tensorps[1][1] + T_self),
-                    0.5 * scale * (P[idx].tidal_tensorps[2][2] + T_self),
-                    0.5 * scale *  P[idx].tidal_tensorps[0][1],
-                    0.5 * scale *  P[idx].tidal_tensorps[0][2],
-                    0.5 * scale *  P[idx].tidal_tensorps[1][2]
-                };
-
-                for(int r = 0; r < 3; r++) {
-                    for(int c1 = 0; c1 < ML_SFP_N_PARAMS; c1++) {
-                        const double g1 = G[r][c1];
-                        if(g1 == 0.0) {continue;}
-                        ATb[c1] += g1 * acc_rhs[r];
-                        for(int c2 = c1; c2 < ML_SFP_N_PARAMS; c2++) {ATA[c1][c2] += g1 * G[r][c2];}
-                    }
-                }
-                for(int r = 0; r < 6; r++) {
-                    for(int c1 = 0; c1 < ML_SFP_N_PARAMS; c1++) {
-                        const double h1 = 0.5 * H[r][c1];
-                        if(h1 == 0.0) {continue;}
-                        ATb[c1] += h1 * tid_rhs[r];
-                        for(int c2 = c1; c2 < ML_SFP_N_PARAMS; c2++) {ATA[c1][c2] += h1 * (0.5 * H[r][c2]);}
-                    }
-                }
-            }
-            for(int c1 = 0; c1 < ML_SFP_N_PARAMS; c1++) {
-                for(int c2 = 0; c2 < c1; c2++) {ATA[c1][c2] = ATA[c2][c1];}
-            }
-            if(!solve_spd_jacobi(ATA, ATb, coef, cond)) {rej_reason = 3;}
-        }
-
-        /* Verify against the 2 independent holdout anchors (evaluate phi/acc/tid independently
-         * so overlapping failure counters never mask concurrent failures). */
-        unsigned int holdout_fail_mask = 0u; /* bit0=phi, bit1=jerk, bit2=acc, bit3=tid */
+            SfpAnchorRec &ar = g_pools.h_anch(p * ML_SFP_N_ANCH + a);
+            ar.pos[0] = P[idx].Pos[0]; ar.pos[1] = P[idx].Pos[1]; ar.pos[2] = P[idx].Pos[2];
+            ar.vel[0] = P[idx].Vel[0]; ar.vel[1] = P[idx].Vel[1]; ar.vel[2] = P[idx].Vel[2];
+            ar.acc[0] = P[idx].GravAccel[0]; ar.acc[1] = P[idx].GravAccel[1]; ar.acc[2] = P[idx].GravAccel[2];
+            ar.tid[0] = P[idx].tidal_tensorps[0][0]; ar.tid[1] = P[idx].tidal_tensorps[1][1]; ar.tid[2] = P[idx].tidal_tensorps[2][2];
+            ar.tid[3] = P[idx].tidal_tensorps[0][1]; ar.tid[4] = P[idx].tidal_tensorps[0][2]; ar.tid[5] = P[idx].tidal_tensorps[1][2];
+            const double h_a = particle_h_soft(idx);
+            const double hinv = 1.0 / h_a;
+            ar.h_soft   = h_a;
+            ar.T_self   = -P[idx].Mass * kernel_gravity(0.0, hinv, hinv*hinv*hinv, 1);
 #ifdef EVALPOTENTIAL
-        double phi0 = 0.0;
-        if(rej_reason == 0) {
-            double phi0_sum = 0.0, phi_rms2 = 0.0;
-            for(int a = 0; a < ML_SFP_N_FIT; a++) {
-                const int idx = pe.anchors[a];
-                const Vec3<double> u = sfp_min_image(P[idx].Pos, x0) * inv_scale;
-                double Pval[ML_SFP_N_PARAMS], G[3][ML_SFP_N_PARAMS], H[6][ML_SFP_N_PARAMS];
-                eval_basis_point(u, Pval, G, H);
-                double psi = 0.0;
-                for(int c = 0; c < ML_SFP_N_PARAMS; c++) {psi += Pval[c] * coef[c];}
-                const double h_a = particle_h_soft(idx);
-                const double hinv = 1.0 / h_a;
-                const double phi_self = P[idx].Mass * kernel_gravity(0.0, hinv, hinv*hinv*hinv, -1);
-                phi0_sum += (P[idx].Potential + phi_self) + scale * psi;
-                phi_rms2 += P[idx].Potential * P[idx].Potential;
-            }
-            phi0 = phi0_sum / (double)ML_SFP_N_FIT;
-            const double phi_rms = sqrt(std::max(phi_rms2 / (double)ML_SFP_N_FIT, 1.0e-30));
-            for(int h_k = ML_SFP_N_FIT; h_k < ML_SFP_N_ANCH; h_k++) {
-                const int idx = pe.anchors[h_k];
-                const Vec3<double> u = sfp_min_image(P[idx].Pos, x0) * inv_scale;
-                double Pval[ML_SFP_N_PARAMS], G[3][ML_SFP_N_PARAMS], H[6][ML_SFP_N_PARAMS];
-                eval_basis_point(u, Pval, G, H);
-                double psi = 0.0;
-                for(int c = 0; c < ML_SFP_N_PARAMS; c++) {psi += Pval[c] * coef[c];}
-                const double h_a = particle_h_soft(idx);
-                const double hinv = 1.0 / h_a;
-                const double phi_self = P[idx].Mass * kernel_gravity(0.0, hinv, hinv*hinv*hinv, -1);
-                const double phi_pred = (phi0 - scale * psi) - phi_self;
-                const double ep = fabs(phi_pred - P[idx].Potential) / phi_rms;
-                if(!std::isfinite(ep) || ep > ML_SFP_ACC_TOL) {holdout_fail_mask |= 1u; break;}
-            }
-        }
+            ar.phi      = P[idx].Potential;
+            ar.phi_self = P[idx].Mass * kernel_gravity(0.0, hinv, hinv*hinv*hinv, -1);
+#else
+            ar.phi = 0.0; ar.phi_self = 0.0;
 #endif
 #ifdef COMPUTE_JERK_IN_GRAVTREE
-        /* Galilean-invariant comoving jerk fit: subtract patch mean velocity v_bar so large bulk
-         * cosmological/galactic velocities cancel identically before fitting linear j_eul_comov(u).
-         * If only the jerk holdout fails while (GravAccel, TidalTensor, Potential) pass, we still
-         * accept the patch and flag synthesized targets via time_since_last_treeforce=1e30 so ATFU
-         * never extrapolates from a noisy jerk on the next step. */
-        double j_coef[3][4] = {{0}};
-        Vec3<double> v_bar{0.0, 0.0, 0.0};
-        bool jerk_ok = false;
-        if(rej_reason == 0) {
-            for(int a = 0; a < ML_SFP_N_FIT; a++) {v_bar += P[pe.anchors[a]].Vel;}
-            v_bar *= (1.0 / (double)ML_SFP_N_FIT);
-
-            double AJ[4][4] = {{0}}, rhsJ[3][4] = {{0}};
-            double j_rms2 = 0.0;
-            for(int a = 0; a < ML_SFP_N_ANCH; a++) {j_rms2 += P[pe.anchors[a]].GravJerk.norm_sq();}
-            const double j_rms = sqrt(std::max(j_rms2 / (double)ML_SFP_N_ANCH, 1.0e-30));
-            for(int a = 0; a < ML_SFP_N_FIT; a++) {
-                const int idx = pe.anchors[a];
-                const Vec3<double> u = sfp_min_image(P[idx].Pos, x0) * inv_scale;
-                const double b4[4] = {1.0, u[0], u[1], u[2]};
-                const Vec3<double> dv = P[idx].Vel - v_bar;
-                const double Tv[3] = {
-                    P[idx].tidal_tensorps[0][0]*dv[0] + P[idx].tidal_tensorps[0][1]*dv[1] + P[idx].tidal_tensorps[0][2]*dv[2],
-                    P[idx].tidal_tensorps[0][1]*dv[0] + P[idx].tidal_tensorps[1][1]*dv[1] + P[idx].tidal_tensorps[1][2]*dv[2],
-                    P[idx].tidal_tensorps[0][2]*dv[0] + P[idx].tidal_tensorps[1][2]*dv[1] + P[idx].tidal_tensorps[2][2]*dv[2]
-                };
-                for(int r = 0; r < 4; r++) {
-                    for(int c = 0; c < 4; c++) {AJ[r][c] += b4[r] * b4[c];}
-                    for(int q = 0; q < 3; q++) {rhsJ[q][r] += b4[r] * (P[idx].GravJerk[q] - Tv[q]);}
-                }
-            }
-            for(int r = 0; r < 4; r++) {AJ[r][r] += 1.0e-10;}
-            double M4[4][7];
-            for(int r = 0; r < 4; r++) {
-                for(int c = 0; c < 4; c++) {M4[r][c] = AJ[r][c];}
-                for(int q = 0; q < 3; q++) {M4[r][4 + q] = rhsJ[q][r];}
-            }
-            bool jok = true;
-            for(int col = 0; col < 4 && jok; col++) {
-                int piv = col;
-                for(int r = col + 1; r < 4; r++) {if(fabs(M4[r][col]) > fabs(M4[piv][col])) {piv = r;}}
-                if(!(fabs(M4[piv][col]) > 1.0e-30)) {jok = false; break;}
-                if(piv != col) {for(int c = col; c < 7; c++) {std::swap(M4[col][c], M4[piv][c]);}}
-                const double invp = 1.0 / M4[col][col];
-                for(int r = col + 1; r < 4; r++) {
-                    const double f = M4[r][col] * invp;
-                    for(int c = col + 1; c < 7; c++) {M4[r][c] -= f * M4[col][c];}
-                }
-            }
-            if(jok) {
-                for(int r = 3; r >= 0; r--) {
-                    for(int q = 0; q < 3; q++) {
-                        double s = M4[r][4 + q];
-                        for(int c = r + 1; c < 4; c++) {s -= M4[r][c] * j_coef[q][c];}
-                        j_coef[q][r] = s / M4[r][r];
-                        if(!std::isfinite(j_coef[q][r])) {jok = false;}
-                    }
-                }
-            }
-            if(jok && j_rms > 1.0e-20) {
-                for(int h_k = ML_SFP_N_FIT; jok && h_k < ML_SFP_N_ANCH; h_k++) {
-                    const int idx = pe.anchors[h_k];
-                    const Vec3<double> u = sfp_min_image(P[idx].Pos, x0) * inv_scale;
-                    const Vec3<double> dv = P[idx].Vel - v_bar;
-                    const double Tv[3] = {
-                        P[idx].tidal_tensorps[0][0]*dv[0] + P[idx].tidal_tensorps[0][1]*dv[1] + P[idx].tidal_tensorps[0][2]*dv[2],
-                        P[idx].tidal_tensorps[0][1]*dv[0] + P[idx].tidal_tensorps[1][1]*dv[1] + P[idx].tidal_tensorps[1][2]*dv[2],
-                        P[idx].tidal_tensorps[0][2]*dv[0] + P[idx].tidal_tensorps[1][2]*dv[1] + P[idx].tidal_tensorps[2][2]*dv[2]
-                    };
-                    double dj2 = 0.0;
-                    for(int q = 0; q < 3; q++) {
-                        const double jp = j_coef[q][0] + j_coef[q][1]*u[0] + j_coef[q][2]*u[1] + j_coef[q][3]*u[2] + Tv[q];
-                        const double d = jp - P[idx].GravJerk[q];
-                        dj2 += d * d;
-                    }
-                    const double ej = sqrt(dj2) / j_rms;
-                    if(!std::isfinite(ej) || ej > 0.05) {jok = false;}
-                }
-            }
-            jerk_ok = jok;
-#if !defined(ADAPTIVE_TREEFORCE_UPDATE)
-            if(!jerk_ok) {holdout_fail_mask |= 2u;}
+            ar.jerk[0] = P[idx].GravJerk[0]; ar.jerk[1] = P[idx].GravJerk[1]; ar.jerk[2] = P[idx].GravJerk[2];
+#else
+            ar.jerk[0] = ar.jerk[1] = ar.jerk[2] = 0.0;
+#endif
+#ifdef SINK_CALC_DISTANCES
+            ar.d_sink = P[idx].Min_Distance_to_Sink;
+            ar.xyz_sink[0] = P[idx].Min_xyz_to_Sink[0]; ar.xyz_sink[1] = P[idx].Min_xyz_to_Sink[1]; ar.xyz_sink[2] = P[idx].Min_xyz_to_Sink[2];
+#else
+            ar.d_sink = MAX_REAL_NUMBER;
+            ar.xyz_sink[0] = ar.xyz_sink[1] = ar.xyz_sink[2] = 0.0;
 #endif
         }
+
+        double t_lnh_min = 1.0e300, t_lnh_max = -1.0e300;
+        for(int k = 0; k < pm.skip_cnt; k++) {
+            const int idx = pe.skipped[k];
+            SfpTargetIn &ti = g_pools.h_tin(t_cursor + k);
+            ti.pos[0] = P[idx].Pos[0]; ti.pos[1] = P[idx].Pos[1]; ti.pos[2] = P[idx].Pos[2];
+            ti.vel[0] = P[idx].Vel[0]; ti.vel[1] = P[idx].Vel[1]; ti.vel[2] = P[idx].Vel[2];
+            const double h_t = particle_h_soft(idx);
+            const double hinv = 1.0 / h_t;
+            ti.h_soft   = h_t;
+            const double lnh = log(std::max(h_t, 1.0e-30));
+            if(lnh < t_lnh_min) {t_lnh_min = lnh;}
+            if(lnh > t_lnh_max) {t_lnh_max = lnh;}
+            ti.T_self   = -P[idx].Mass * kernel_gravity(0.0, hinv, hinv*hinv*hinv, 1);
+#ifdef EVALPOTENTIAL
+            ti.phi_self = P[idx].Mass * kernel_gravity(0.0, hinv, hinv*hinv*hinv, -1);
+#else
+            ti.phi_self = 0.0;
 #endif
-        if(rej_reason == 0) {
-            double max_ea = 0.0, max_eT = 0.0;
-            bool bad_a = false, bad_T = false;
-            for(int h_k = ML_SFP_N_FIT; h_k < ML_SFP_N_ANCH; h_k++) {
-                const int idx = pe.anchors[h_k];
-                const Vec3<double> u = sfp_min_image(P[idx].Pos, x0) * inv_scale;
+        }
+        pm.t_lnh_min = t_lnh_min;
+        pm.t_lnh_max = t_lnh_max;
+        t_cursor += pm.skip_cnt;
+    }
+
+    auto sub_d_meta = Kokkos::subview(g_pools.d_meta, std::make_pair(0, n_patches));
+    auto sub_h_meta = Kokkos::subview(g_pools.h_meta, std::make_pair(0, n_patches));
+    auto sub_d_anch = Kokkos::subview(g_pools.d_anch, std::make_pair(0, n_patches * ML_SFP_N_ANCH));
+    auto sub_h_anch = Kokkos::subview(g_pools.h_anch, std::make_pair(0, n_patches * ML_SFP_N_ANCH));
+    auto sub_d_res  = Kokkos::subview(g_pools.d_res,  std::make_pair(0, n_patches));
+    auto sub_h_res  = Kokkos::subview(g_pools.h_res,  std::make_pair(0, n_patches));
+    auto sub_d_tin  = Kokkos::subview(g_pools.d_tin,  std::make_pair(0, std::max(total_targets, 1)));
+    auto sub_h_tin  = Kokkos::subview(g_pools.h_tin,  std::make_pair(0, std::max(total_targets, 1)));
+    auto sub_d_tout = Kokkos::subview(g_pools.d_tout, std::make_pair(0, std::max(total_targets, 1)));
+    auto sub_h_tout = Kokkos::subview(g_pools.h_tout, std::make_pair(0, std::max(total_targets, 1)));
+
+    SfpExecSpace exec;
+    Kokkos::deep_copy(exec, sub_d_meta, sub_h_meta);
+    Kokkos::deep_copy(exec, sub_d_anch, sub_h_anch);
+    if(total_targets > 0) {Kokkos::deep_copy(exec, sub_d_tin, sub_h_tin);}
+
+    const SfpMonosPOD monos = g_monos;
+#if defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC)
+    const double box_x = boxSize_X, box_y = boxSize_Y, box_z = boxSize_Z;
+    const int is_periodic = 1;
+#else
+    const double box_x = 0.0, box_y = 0.0, box_z = 0.0;
+    const int is_periodic = 0;
+#endif
+
+    using TeamPolicy = Kokkos::TeamPolicy<SfpExecSpace>;
+    using TeamMember = TeamPolicy::member_type;
+    using ScratchMat = Kokkos::View<double[ML_SFP_N_PARAMS][ML_SFP_N_PARAMS],
+                                    SfpExecSpace::scratch_memory_space,
+                                    Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+    using ScratchVec = Kokkos::View<double[64],
+                                    SfpExecSpace::scratch_memory_space,
+                                    Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+    const size_t shmem_bytes = 2 * ScratchMat::shmem_size() + ScratchVec::shmem_size();
+    TeamPolicy policy(exec, n_patches, Kokkos::AUTO);
+    policy.set_scratch_size(0, Kokkos::PerTeam(shmem_bytes));
+
+    Kokkos::parallel_for("ml_sfp_team_fit_and_synth", policy, KOKKOS_LAMBDA(const TeamMember &team) {
+        const int p = team.league_rank();
+        ScratchMat ATA(team.team_scratch(0));
+        ScratchMat V(team.team_scratch(0));
+        ScratchVec shared(team.team_scratch(0)); /* [0..33]=coef, [34..36]=da_dlnh, [37]=lnh_bar, [38]=phi0,
+                                                  * [39..50]=j_coef[3][4], [51..53]=v_bar, [54]=d_sink0,
+                                                  * [55..57]=xyz_sink0, [58]=has_any_sink, [59]=accepted, [60]=jerk_ok */
+
+        const SfpPatchMeta pm = sub_d_meta(p);
+        const int a_off = p * ML_SFP_N_ANCH;
+
+        Kokkos::single(Kokkos::PerTeam(team), [&]() {
+            double ATb[ML_SFP_N_PARAMS];
+            for(int i = 0; i < ML_SFP_N_PARAMS; i++) {
+                ATb[i] = 0.0;
+                for(int j = 0; j < ML_SFP_N_PARAMS; j++) {ATA(i, j) = 0.0;}
+            }
+
+            double a_rms2 = 0.0, T_rms2 = 0.0;
+            int rej_reason = 0;
+            for(int a = 0; a < ML_SFP_N_ANCH; a++) {
+                const SfpAnchorRec &ar = sub_d_anch(a_off + a);
+                const double an2 = ar.acc[0]*ar.acc[0] + ar.acc[1]*ar.acc[1] + ar.acc[2]*ar.acc[2];
+                const double tn2 = ar.tid[0]*ar.tid[0] + ar.tid[1]*ar.tid[1] + ar.tid[2]*ar.tid[2]
+                                 + 2.0*(ar.tid[3]*ar.tid[3] + ar.tid[4]*ar.tid[4] + ar.tid[5]*ar.tid[5]);
+                if(!isfinite(an2) || !isfinite(tn2)) {rej_reason = 1; break;}
+                a_rms2 += an2;
+                T_rms2 += tn2;
+            }
+            const double a_rms = sqrt(fmax(a_rms2 / (double)ML_SFP_N_ANCH, 1.0e-30));
+            const double T_rms = sqrt(fmax(T_rms2 / (double)ML_SFP_N_ANCH, 1.0e-30));
+
+            const double d_sink0 = sub_d_anch(a_off).d_sink;
+            const double xyz_sink0[3] = {sub_d_anch(a_off).xyz_sink[0], sub_d_anch(a_off).xyz_sink[1], sub_d_anch(a_off).xyz_sink[2]};
+            int has_any_sink = 0;
+#ifdef SINK_CALC_DISTANCES
+            has_any_sink = (d_sink0 < 0.5 * MAX_REAL_NUMBER && isfinite(d_sink0)) ? 1 : 0;
+            if(rej_reason == 0 && has_any_sink) {
+                bool sink_ok = (d_sink0 > 5.0 * pm.scale);
+                for(int a = 1; sink_ok && a < ML_SFP_N_ANCH; a++) {
+                    const SfpAnchorRec &ar = sub_d_anch(a_off + a);
+                    if(!(ar.d_sink > 5.0 * pm.scale)) {sink_ok = false; break;}
+                    double drel[3];
+                    sfp_min_image_dev(ar.pos, pm.x0, box_x, box_y, box_z, is_periodic, drel);
+                    double px = xyz_sink0[0] - drel[0], py = xyz_sink0[1] - drel[1], pz = xyz_sink0[2] - drel[2];
+                    sfp_wrap_3d_dev(px, py, pz, box_x, box_y, box_z, is_periodic);
+                    double ex = ar.xyz_sink[0] - px, ey = ar.xyz_sink[1] - py, ez = ar.xyz_sink[2] - pz;
+                    sfp_wrap_3d_dev(ex, ey, ez, box_x, box_y, box_z, is_periodic);
+                    if(sqrt(ex*ex + ey*ey + ez*ez) > 0.01 * d_sink0) {sink_ok = false; break;}
+                }
+                if(!sink_ok) {rej_reason = 2;}
+            }
+#endif
+
+            double coef[ML_SFP_N_PARAMS];
+            for(int c = 0; c < ML_SFP_N_PARAMS; c++) {coef[c] = 0.0;}
+            if(rej_reason == 0) {
+                for(int a = 0; a < ML_SFP_N_FIT; a++) {
+                    const SfpAnchorRec &ar = sub_d_anch(a_off + a);
+                    double drel[3];
+                    sfp_min_image_dev(ar.pos, pm.x0, box_x, box_y, box_z, is_periodic, drel);
+                    const double u[3] = {drel[0]*pm.inv_scale, drel[1]*pm.inv_scale, drel[2]*pm.inv_scale};
+                    double Pval[ML_SFP_N_PARAMS], G[3][ML_SFP_N_PARAMS], H[6][ML_SFP_N_PARAMS];
+                    eval_basis_point_dev(u, monos, Pval, G, H);
+
+                    const double tid_rhs[6] = {
+                        0.5 * pm.scale * (ar.tid[0] + ar.T_self),
+                        0.5 * pm.scale * (ar.tid[1] + ar.T_self),
+                        0.5 * pm.scale * (ar.tid[2] + ar.T_self),
+                        0.5 * pm.scale *  ar.tid[3],
+                        0.5 * pm.scale *  ar.tid[4],
+                        0.5 * pm.scale *  ar.tid[5]
+                    };
+                    for(int r = 0; r < 3; r++) {
+                        for(int c1 = 0; c1 < ML_SFP_N_PARAMS; c1++) {
+                            const double g1 = G[r][c1];
+                            if(g1 == 0.0) {continue;}
+                            ATb[c1] += g1 * ar.acc[r];
+                            for(int c2 = c1; c2 < ML_SFP_N_PARAMS; c2++) {ATA(c1, c2) += g1 * G[r][c2];}
+                        }
+                    }
+                    for(int r = 0; r < 6; r++) {
+                        for(int c1 = 0; c1 < ML_SFP_N_PARAMS; c1++) {
+                            const double h1 = 0.5 * H[r][c1];
+                            if(h1 == 0.0) {continue;}
+                            ATb[c1] += h1 * tid_rhs[r];
+                            for(int c2 = c1; c2 < ML_SFP_N_PARAMS; c2++) {ATA(c1, c2) += h1 * (0.5 * H[r][c2]);}
+                        }
+                    }
+                }
+                for(int c1 = 0; c1 < ML_SFP_N_PARAMS; c1++) {
+                    for(int c2 = 0; c2 < c1; c2++) {ATA(c1, c2) = ATA(c2, c1);}
+                }
+                if(!solve_spd_jacobi_dev(ATA, V, ATb, coef)) {rej_reason = 3;}
+            }
+
+            /* Row (g): Type-0 gas linear da/d(ln h) across quarter-octave softening bin */
+            double lnh_bar = 0.0;
+            double da_dlnh[3] = {0.0, 0.0, 0.0};
+            if(rej_reason == 0 && pm.ptype == 0) {
+                double lnh_a[ML_SFP_N_FIT];
+                double lnh_min = 1.0e300, lnh_max = -1.0e300;
+                for(int a = 0; a < ML_SFP_N_FIT; a++) {
+                    lnh_a[a] = log(fmax(sub_d_anch(a_off + a).h_soft, 1.0e-30));
+                    if(lnh_a[a] < lnh_min) {lnh_min = lnh_a[a];}
+                    if(lnh_a[a] > lnh_max) {lnh_max = lnh_a[a];}
+                    lnh_bar += lnh_a[a];
+                }
+                lnh_bar *= (1.0 / (double)ML_SFP_N_FIT);
+                double var_lnh = 0.0;
+                for(int a = 0; a < ML_SFP_N_FIT; a++) {
+                    const double dl = lnh_a[a] - lnh_bar;
+                    var_lnh += dl * dl;
+                }
+                if(var_lnh > 1.0e-6) {
+                    /* Require all interior targets to lie within the fitted anchor softening range (no extrapolation). */
+                    if(pm.skip_cnt > 0 && (pm.t_lnh_min < lnh_min - 1.0e-9 || pm.t_lnh_max > lnh_max + 1.0e-9)) {
+                        rej_reason = 4;
+                    }
+                    for(int a = 0; rej_reason == 0 && a < ML_SFP_N_FIT; a++) {
+                        const SfpAnchorRec &ar = sub_d_anch(a_off + a);
+                        double drel[3];
+                        sfp_min_image_dev(ar.pos, pm.x0, box_x, box_y, box_z, is_periodic, drel);
+                        const double u[3] = {drel[0]*pm.inv_scale, drel[1]*pm.inv_scale, drel[2]*pm.inv_scale};
+                        double Pval[ML_SFP_N_PARAMS], G[3][ML_SFP_N_PARAMS], H[6][ML_SFP_N_PARAMS];
+                        eval_basis_point_dev(u, monos, Pval, G, H);
+                        double ap[3] = {0.0, 0.0, 0.0};
+                        for(int c = 0; c < ML_SFP_N_PARAMS; c++) {
+                            const double w = coef[c];
+                            ap[0] += G[0][c] * w; ap[1] += G[1][c] * w; ap[2] += G[2][c] * w;
+                        }
+                        const double dl = lnh_a[a] - lnh_bar;
+                        for(int q = 0; q < 3; q++) {da_dlnh[q] += dl * (ar.acc[q] - ap[q]);}
+                    }
+                    const double inv_v = 1.0 / (var_lnh + 1.0e-4);
+                    for(int q = 0; q < 3; q++) {da_dlnh[q] *= inv_v;}
+                }
+            }
+
+            unsigned int holdout_fail_mask = 0u;
+            double phi0 = 0.0;
+#ifdef EVALPOTENTIAL
+            if(rej_reason == 0) {
+                double phi0_sum = 0.0, phi_rms2 = 0.0;
+                for(int a = 0; a < ML_SFP_N_FIT; a++) {
+                    const SfpAnchorRec &ar = sub_d_anch(a_off + a);
+                    double drel[3];
+                    sfp_min_image_dev(ar.pos, pm.x0, box_x, box_y, box_z, is_periodic, drel);
+                    const double u[3] = {drel[0]*pm.inv_scale, drel[1]*pm.inv_scale, drel[2]*pm.inv_scale};
+                    double Pval[ML_SFP_N_PARAMS], G[3][ML_SFP_N_PARAMS], H[6][ML_SFP_N_PARAMS];
+                    eval_basis_point_dev(u, monos, Pval, G, H);
+                    double psi = 0.0;
+                    for(int c = 0; c < ML_SFP_N_PARAMS; c++) {psi += Pval[c] * coef[c];}
+                    phi0_sum += (ar.phi + ar.phi_self) + pm.scale * psi;
+                    phi_rms2 += ar.phi * ar.phi;
+                }
+                phi0 = phi0_sum / (double)ML_SFP_N_FIT;
+                const double phi_rms = sqrt(fmax(phi_rms2 / (double)ML_SFP_N_FIT, 1.0e-30));
+                for(int h_k = ML_SFP_N_FIT; h_k < ML_SFP_N_ANCH; h_k++) {
+                    const SfpAnchorRec &ar = sub_d_anch(a_off + h_k);
+                    double drel[3];
+                    sfp_min_image_dev(ar.pos, pm.x0, box_x, box_y, box_z, is_periodic, drel);
+                    const double u[3] = {drel[0]*pm.inv_scale, drel[1]*pm.inv_scale, drel[2]*pm.inv_scale};
+                    double Pval[ML_SFP_N_PARAMS], G[3][ML_SFP_N_PARAMS], H[6][ML_SFP_N_PARAMS];
+                    eval_basis_point_dev(u, monos, Pval, G, H);
+                    double psi = 0.0;
+                    for(int c = 0; c < ML_SFP_N_PARAMS; c++) {psi += Pval[c] * coef[c];}
+                    const double phi_pred = (phi0 - pm.scale * psi) - ar.phi_self;
+                    const double ep = fabs(phi_pred - ar.phi) / phi_rms;
+                    if(!isfinite(ep) || ep > ML_SFP_ACC_TOL) {holdout_fail_mask |= 1u; break;}
+                }
+            }
+#endif
+
+            double j_coef[3][4] = {{0}};
+            double v_bar[3] = {0.0, 0.0, 0.0};
+            int jerk_ok = 0;
+#ifdef COMPUTE_JERK_IN_GRAVTREE
+            if(rej_reason == 0) {
+                for(int a = 0; a < ML_SFP_N_FIT; a++) {
+                    const SfpAnchorRec &ar = sub_d_anch(a_off + a);
+                    v_bar[0] += ar.vel[0]; v_bar[1] += ar.vel[1]; v_bar[2] += ar.vel[2];
+                }
+                v_bar[0] *= (1.0 / (double)ML_SFP_N_FIT);
+                v_bar[1] *= (1.0 / (double)ML_SFP_N_FIT);
+                v_bar[2] *= (1.0 / (double)ML_SFP_N_FIT);
+
+                double AJ[4][4] = {{0}}, rhsJ[3][4] = {{0}};
+                double j_rms2 = 0.0;
+                for(int a = 0; a < ML_SFP_N_ANCH; a++) {
+                    const SfpAnchorRec &ar = sub_d_anch(a_off + a);
+                    j_rms2 += ar.jerk[0]*ar.jerk[0] + ar.jerk[1]*ar.jerk[1] + ar.jerk[2]*ar.jerk[2];
+                }
+                const double j_rms = sqrt(fmax(j_rms2 / (double)ML_SFP_N_ANCH, 1.0e-30));
+                for(int a = 0; a < ML_SFP_N_FIT; a++) {
+                    const SfpAnchorRec &ar = sub_d_anch(a_off + a);
+                    double drel[3];
+                    sfp_min_image_dev(ar.pos, pm.x0, box_x, box_y, box_z, is_periodic, drel);
+                    const double b4[4] = {1.0, drel[0]*pm.inv_scale, drel[1]*pm.inv_scale, drel[2]*pm.inv_scale};
+                    const double dv[3] = {ar.vel[0] - v_bar[0], ar.vel[1] - v_bar[1], ar.vel[2] - v_bar[2]};
+                    const double Tv[3] = {
+                        ar.tid[0]*dv[0] + ar.tid[3]*dv[1] + ar.tid[4]*dv[2],
+                        ar.tid[3]*dv[0] + ar.tid[1]*dv[1] + ar.tid[5]*dv[2],
+                        ar.tid[4]*dv[0] + ar.tid[5]*dv[1] + ar.tid[2]*dv[2]
+                    };
+                    for(int r = 0; r < 4; r++) {
+                        for(int c = 0; c < 4; c++) {AJ[r][c] += b4[r] * b4[c];}
+                        for(int q = 0; q < 3; q++) {rhsJ[q][r] += b4[r] * (ar.jerk[q] - Tv[q]);}
+                    }
+                }
+                for(int r = 0; r < 4; r++) {AJ[r][r] += 1.0e-10;}
+                double M4[4][7];
+                for(int r = 0; r < 4; r++) {
+                    for(int c = 0; c < 4; c++) {M4[r][c] = AJ[r][c];}
+                    for(int q = 0; q < 3; q++) {M4[r][4 + q] = rhsJ[q][r];}
+                }
+                bool jok = true;
+                for(int col = 0; col < 4 && jok; col++) {
+                    int piv = col;
+                    for(int r = col + 1; r < 4; r++) {if(fabs(M4[r][col]) > fabs(M4[piv][col])) {piv = r;}}
+                    if(!(fabs(M4[piv][col]) > 1.0e-30)) {jok = false; break;}
+                    if(piv != col) {
+                        for(int c = col; c < 7; c++) {double tmp = M4[col][c]; M4[col][c] = M4[piv][c]; M4[piv][c] = tmp;}
+                    }
+                    const double invp = 1.0 / M4[col][col];
+                    for(int r = col + 1; r < 4; r++) {
+                        const double f = M4[r][col] * invp;
+                        for(int c = col + 1; c < 7; c++) {M4[r][c] -= f * M4[col][c];}
+                    }
+                }
+                if(jok) {
+                    for(int r = 3; r >= 0; r--) {
+                        for(int q = 0; q < 3; q++) {
+                            double s = M4[r][4 + q];
+                            for(int c = r + 1; c < 4; c++) {s -= M4[r][c] * j_coef[q][c];}
+                            j_coef[q][r] = s / M4[r][r];
+                            if(!isfinite(j_coef[q][r])) {jok = false;}
+                        }
+                    }
+                }
+                if(jok && j_rms > 1.0e-20) {
+                    for(int h_k = ML_SFP_N_FIT; jok && h_k < ML_SFP_N_ANCH; h_k++) {
+                        const SfpAnchorRec &ar = sub_d_anch(a_off + h_k);
+                        double drel[3];
+                        sfp_min_image_dev(ar.pos, pm.x0, box_x, box_y, box_z, is_periodic, drel);
+                        const double u[3] = {drel[0]*pm.inv_scale, drel[1]*pm.inv_scale, drel[2]*pm.inv_scale};
+                        const double dv[3] = {ar.vel[0] - v_bar[0], ar.vel[1] - v_bar[1], ar.vel[2] - v_bar[2]};
+                        const double Tv[3] = {
+                            ar.tid[0]*dv[0] + ar.tid[3]*dv[1] + ar.tid[4]*dv[2],
+                            ar.tid[3]*dv[0] + ar.tid[1]*dv[1] + ar.tid[5]*dv[2],
+                            ar.tid[4]*dv[0] + ar.tid[5]*dv[1] + ar.tid[2]*dv[2]
+                        };
+                        double dj2 = 0.0;
+                        for(int q = 0; q < 3; q++) {
+                            const double jp = j_coef[q][0] + j_coef[q][1]*u[0] + j_coef[q][2]*u[1] + j_coef[q][3]*u[2] + Tv[q];
+                            const double d = jp - ar.jerk[q];
+                            dj2 += d * d;
+                        }
+                        const double ej = sqrt(dj2) / j_rms;
+                        if(!isfinite(ej) || ej > 0.05) {jok = false;}
+                    }
+                }
+                jerk_ok = jok ? 1 : 0;
+#if !defined(ADAPTIVE_TREEFORCE_UPDATE)
+                if(!jerk_ok) {holdout_fail_mask |= 2u;}
+#endif
+            }
+#endif
+
+            if(rej_reason == 0) {
+                double max_ea = 0.0, max_eT = 0.0;
+                bool bad_a = false, bad_T = false;
+                for(int h_k = ML_SFP_N_FIT; h_k < ML_SFP_N_ANCH; h_k++) {
+                    const SfpAnchorRec &ar = sub_d_anch(a_off + h_k);
+                    double drel[3];
+                    sfp_min_image_dev(ar.pos, pm.x0, box_x, box_y, box_z, is_periodic, drel);
+                    const double u[3] = {drel[0]*pm.inv_scale, drel[1]*pm.inv_scale, drel[2]*pm.inv_scale};
+                    double Pval[ML_SFP_N_PARAMS], G[3][ML_SFP_N_PARAMS], H[6][ML_SFP_N_PARAMS];
+                    eval_basis_point_dev(u, monos, Pval, G, H);
+
+                    double ap[3] = {0.0, 0.0, 0.0}, hp[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+                    for(int c = 0; c < ML_SFP_N_PARAMS; c++) {
+                        const double w = coef[c];
+                        ap[0] += G[0][c] * w; ap[1] += G[1][c] * w; ap[2] += G[2][c] * w;
+                        for(int r = 0; r < 6; r++) {hp[r] += H[r][c] * w;}
+                    }
+                    if(pm.ptype == 0) {
+                        const double dl = log(fmax(ar.h_soft, 1.0e-30)) - lnh_bar;
+                        ap[0] += da_dlnh[0] * dl; ap[1] += da_dlnh[1] * dl; ap[2] += da_dlnh[2] * dl;
+                    }
+                    const double dax = ap[0] - ar.acc[0], day = ap[1] - ar.acc[1], daz = ap[2] - ar.acc[2];
+                    const double ea = sqrt(dax*dax + day*day + daz*daz) / a_rms;
+                    if(!isfinite(ea)) {bad_a = true;} else if(ea > max_ea) {max_ea = ea;}
+
+                    const double dt00 = hp[0]*pm.inv_scale - ar.T_self - ar.tid[0];
+                    const double dt11 = hp[1]*pm.inv_scale - ar.T_self - ar.tid[1];
+                    const double dt22 = hp[2]*pm.inv_scale - ar.T_self - ar.tid[2];
+                    const double dt01 = hp[3]*pm.inv_scale - ar.tid[3];
+                    const double dt02 = hp[4]*pm.inv_scale - ar.tid[4];
+                    const double dt12 = hp[5]*pm.inv_scale - ar.tid[5];
+                    const double eT = sqrt(dt00*dt00 + dt11*dt11 + dt22*dt22 + 2.0*(dt01*dt01 + dt02*dt02 + dt12*dt12)) / T_rms;
+                    if(!isfinite(eT)) {bad_T = true;} else if(eT > max_eT) {max_eT = eT;}
+                }
+                if(bad_a || !(max_ea <= ML_SFP_ACC_TOL)) {holdout_fail_mask |= 4u;}
+                if(bad_T || !(max_eT <= ML_SFP_TID_TOL)) {holdout_fail_mask |= 8u;}
+                if(holdout_fail_mask != 0u) {rej_reason = 4;}
+            }
+
+            SfpPatchRes pr;
+            pr.accepted = (rej_reason == 0) ? 1 : 0;
+            pr.rej_reason = rej_reason;
+            pr.holdout_fail_mask = holdout_fail_mask;
+            pr.jerk_ok = jerk_ok;
+            sub_d_res(p) = pr;
+
+            for(int c = 0; c < ML_SFP_N_PARAMS; c++) {shared(c) = coef[c];}
+            shared(34) = da_dlnh[0]; shared(35) = da_dlnh[1]; shared(36) = da_dlnh[2];
+            shared(37) = lnh_bar;
+            shared(38) = phi0;
+            for(int q = 0; q < 3; q++) {
+                for(int r = 0; r < 4; r++) {shared(39 + q * 4 + r) = j_coef[q][r];}
+            }
+            shared(51) = v_bar[0]; shared(52) = v_bar[1]; shared(53) = v_bar[2];
+            shared(54) = d_sink0;
+            shared(55) = xyz_sink0[0]; shared(56) = xyz_sink0[1]; shared(57) = xyz_sink0[2];
+            shared(58) = (double)has_any_sink;
+            shared(59) = (double)pr.accepted;
+            shared(60) = (double)jerk_ok;
+        });
+
+        team.team_barrier();
+        volatile int accepted_gate = (shared(59) > 0.5) ? 1 : 0;
+        if(accepted_gate) {
+            volatile int jerk_ok_i = (shared(60) > 0.5) ? 1 : 0;
+            volatile int has_sink_i = (shared(58) > 0.5) ? 1 : 0;
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, pm.skip_cnt), [&](const int k) {
+                const SfpTargetIn &ti = sub_d_tin(pm.skip_off + k);
+                double drel[3];
+                sfp_min_image_dev(ti.pos, pm.x0, box_x, box_y, box_z, is_periodic, drel);
+                const double u[3] = {drel[0]*pm.inv_scale, drel[1]*pm.inv_scale, drel[2]*pm.inv_scale};
                 double Pval[ML_SFP_N_PARAMS], G[3][ML_SFP_N_PARAMS], H[6][ML_SFP_N_PARAMS];
-                eval_basis_point(u, Pval, G, H);
+                eval_basis_point_dev(u, monos, Pval, G, H);
 
                 double ap[3] = {0.0, 0.0, 0.0}, hp[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+                double psi = 0.0;
                 for(int c = 0; c < ML_SFP_N_PARAMS; c++) {
-                    const double w = coef[c];
+                    const double w = shared(c);
+                    psi += Pval[c] * w;
                     ap[0] += G[0][c] * w; ap[1] += G[1][c] * w; ap[2] += G[2][c] * w;
                     for(int r = 0; r < 6; r++) {hp[r] += H[r][c] * w;}
                 }
-                const double h_a = particle_h_soft(idx);
-                const double hinv = 1.0 / h_a;
-                const double T_self = -P[idx].Mass * kernel_gravity(0.0, hinv, hinv*hinv*hinv, 1);
-
-                const double dax = ap[0] - P[idx].GravAccel[0];
-                const double day = ap[1] - P[idx].GravAccel[1];
-                const double daz = ap[2] - P[idx].GravAccel[2];
-                const double ea = sqrt(dax*dax + day*day + daz*daz) / a_rms;
-                if(!std::isfinite(ea)) {bad_a = true;} else if(ea > max_ea) {max_ea = ea;}
-
-                const double dt00 = hp[0]*inv_scale - T_self - P[idx].tidal_tensorps[0][0];
-                const double dt11 = hp[1]*inv_scale - T_self - P[idx].tidal_tensorps[1][1];
-                const double dt22 = hp[2]*inv_scale - T_self - P[idx].tidal_tensorps[2][2];
-                const double dt01 = hp[3]*inv_scale - P[idx].tidal_tensorps[0][1];
-                const double dt02 = hp[4]*inv_scale - P[idx].tidal_tensorps[0][2];
-                const double dt12 = hp[5]*inv_scale - P[idx].tidal_tensorps[1][2];
-                const double eT = sqrt(dt00*dt00 + dt11*dt11 + dt22*dt22 + 2.0*(dt01*dt01 + dt02*dt02 + dt12*dt12)) / T_rms;
-                if(!std::isfinite(eT)) {bad_T = true;} else if(eT > max_eT) {max_eT = eT;}
-            }
-            if(bad_a || !(max_ea <= ML_SFP_ACC_TOL)) {holdout_fail_mask |= 4u;}
-            if(bad_T || !(max_eT <= ML_SFP_TID_TOL)) {holdout_fail_mask |= 8u;}
-            if(holdout_fail_mask != 0u) {rej_reason = 4;}
+                if(pm.ptype == 0) {
+                    const double dl = log(fmax(ti.h_soft, 1.0e-30)) - shared(37);
+                    ap[0] += shared(34) * dl; ap[1] += shared(35) * dl; ap[2] += shared(36) * dl;
+                }
+                SfpTargetOut to;
+                to.acc[0] = ap[0]; to.acc[1] = ap[1]; to.acc[2] = ap[2];
+                to.tid[0] = hp[0] * pm.inv_scale - ti.T_self;
+                to.tid[1] = hp[1] * pm.inv_scale - ti.T_self;
+                to.tid[2] = hp[2] * pm.inv_scale - ti.T_self;
+                to.tid[3] = hp[3] * pm.inv_scale;
+                to.tid[4] = hp[4] * pm.inv_scale;
+                to.tid[5] = hp[5] * pm.inv_scale;
+                to.phi    = (shared(38) - pm.scale * psi) - ti.phi_self;
+                if(jerk_ok_i) {
+                    const double dv[3] = {ti.vel[0] - shared(51), ti.vel[1] - shared(52), ti.vel[2] - shared(53)};
+                    const double Tv[3] = {
+                        to.tid[0]*dv[0] + to.tid[3]*dv[1] + to.tid[4]*dv[2],
+                        to.tid[3]*dv[0] + to.tid[1]*dv[1] + to.tid[5]*dv[2],
+                        to.tid[4]*dv[0] + to.tid[5]*dv[1] + to.tid[2]*dv[2]
+                    };
+                    for(int q = 0; q < 3; q++) {
+                        to.jerk[q] = shared(39 + q*4 + 0) + shared(39 + q*4 + 1)*u[0]
+                                   + shared(39 + q*4 + 2)*u[1] + shared(39 + q*4 + 3)*u[2] + Tv[q];
+                    }
+                } else {
+                    to.jerk[0] = to.jerk[1] = to.jerk[2] = 0.0;
+                }
+                if(has_sink_i) {
+                    double dx = shared(55) - drel[0], dy = shared(56) - drel[1], dz = shared(57) - drel[2];
+                    sfp_wrap_3d_dev(dx, dy, dz, box_x, box_y, box_z, is_periodic);
+                    to.xyz_sink[0] = dx; to.xyz_sink[1] = dy; to.xyz_sink[2] = dz;
+                    to.d_sink = sqrt(dx*dx + dy*dy + dz*dz);
+                } else {
+                    to.xyz_sink[0] = shared(55); to.xyz_sink[1] = shared(56); to.xyz_sink[2] = shared(57);
+                    to.d_sink = shared(54);
+                }
+                sub_d_tout(pm.skip_off + k) = to;
+            });
         }
+    });
 
-        if(rej_reason != 0) {
-            s_rej++;
-            if(rej_reason == 1)      {r_nan++;}
-            else if(rej_reason == 2) {r_sink++;}
-            else if(rej_reason == 3) {r_svd++;}
-            else {
-                if(holdout_fail_mask & 1u) {r_phi++;}
-                if(holdout_fail_mask & 2u) {r_jerk++;}
-                if(holdout_fail_mask & 4u) {r_acc++;}
-                if(holdout_fail_mask & 8u) {r_tid++;}
-            }
-            for(int idx : pe.skipped) {processed_flag[idx] = 0;}
-            n_fallback += (int)pe.skipped.size();
-            s_fallb += (long long)pe.skipped.size();
-            continue;
-        }
+    Kokkos::deep_copy(exec, sub_h_res, sub_d_res);
+    if(total_targets > 0) {Kokkos::deep_copy(exec, sub_h_tout, sub_d_tout);}
+    exec.fence();
 
-        /* ACCEPTED! Synthesize (GravAccel, tidal_tensorps, Potential, GravJerk, SinkDist) for all interior targets. */
-        patch_accepted[p] = 1;
-        s_acc++;
-        s_saved += (long long)pe.skipped.size();
-        for(int idx : pe.skipped) {
-            const Vec3<double> dx_rel = sfp_min_image(P[idx].Pos, x0);
-            const Vec3<double> u = dx_rel * inv_scale;
-            double Pval[ML_SFP_N_PARAMS], G[3][ML_SFP_N_PARAMS], H[6][ML_SFP_N_PARAMS];
-            eval_basis_point(u, Pval, G, H);
+    int n_fallback = 0;
+    long long s_tot = n_patches, s_acc = 0, s_rej = 0, s_saved = 0, s_anch = (long long)n_patches * ML_SFP_N_ANCH, s_fallb = 0;
+    long long s_gas_acc = 0, s_gas_saved = 0;
+    long long r_nan = 0, r_sink = 0, r_svd = 0, r_phi = 0, r_jerk = 0, r_acc = 0, r_tid = 0, r_jguard = 0;
 
-            double ap[3] = {0.0, 0.0, 0.0}, hp[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-            double psi = 0.0;
-            for(int c = 0; c < ML_SFP_N_PARAMS; c++) {
-                const double w = coef[c];
-                psi += Pval[c] * w;
-                ap[0] += G[0][c] * w; ap[1] += G[1][c] * w; ap[2] += G[2][c] * w;
-                for(int r = 0; r < 6; r++) {hp[r] += H[r][c] * w;}
-            }
-            const double h_t = particle_h_soft(idx);
-            const double hinv = 1.0 / h_t;
-            const double T_self = -P[idx].Mass * kernel_gravity(0.0, hinv, hinv*hinv*hinv, 1);
-
-            const double t00 = hp[0] * inv_scale - T_self;
-            const double t11 = hp[1] * inv_scale - T_self;
-            const double t22 = hp[2] * inv_scale - T_self;
-            const double t01 = hp[3] * inv_scale;
-            const double t02 = hp[4] * inv_scale;
-            const double t12 = hp[5] * inv_scale;
-
-            P[idx].GravAccel = Vec3<double>{ap[0], ap[1], ap[2]};
-            P[idx].tidal_tensorps[0][0] = t00;
-            P[idx].tidal_tensorps[1][1] = t11;
-            P[idx].tidal_tensorps[2][2] = t22;
-            P[idx].tidal_tensorps[0][1] = P[idx].tidal_tensorps[1][0] = t01;
-            P[idx].tidal_tensorps[0][2] = P[idx].tidal_tensorps[2][0] = t02;
-            P[idx].tidal_tensorps[1][2] = P[idx].tidal_tensorps[2][1] = t12;
-#ifdef EVALPOTENTIAL
-            const double phi_self = P[idx].Mass * kernel_gravity(0.0, hinv, hinv*hinv*hinv, -1);
-            P[idx].Potential = (phi0 - scale * psi) - phi_self;
-#endif
-#ifdef COMPUTE_JERK_IN_GRAVTREE
-            if(jerk_ok) {
-                const Vec3<double> dv = P[idx].Vel - v_bar;
-                const double Tv[3] = {
-                    t00*dv[0] + t01*dv[1] + t02*dv[2],
-                    t01*dv[0] + t11*dv[1] + t12*dv[2],
-                    t02*dv[0] + t12*dv[1] + t22*dv[2]
-                };
-                P[idx].GravJerk = Vec3<double>{
-                    j_coef[0][0] + j_coef[0][1]*u[0] + j_coef[0][2]*u[1] + j_coef[0][3]*u[2] + Tv[0],
-                    j_coef[1][0] + j_coef[1][1]*u[0] + j_coef[1][2]*u[1] + j_coef[1][3]*u[2] + Tv[1],
-                    j_coef[2][0] + j_coef[2][1]*u[0] + j_coef[2][2]*u[1] + j_coef[2][3]*u[2] + Tv[2]
-                };
-            } else {
-                P[idx].GravJerk = Vec3<double>{0.0, 0.0, 0.0};
-            }
-#endif
-#ifdef SINK_CALC_DISTANCES
-            if(has_any_sink) {
-                const Vec3<double> dxyz = sfp_wrap_vec(xyz_sink0 - dx_rel);
-                P[idx].Min_xyz_to_Sink = dxyz;
-                P[idx].Min_Distance_to_Sink = dxyz.norm();
-            } else {
-                P[idx].Min_xyz_to_Sink = xyz_sink0;
-                P[idx].Min_Distance_to_Sink = d_sink0;
-            }
-#endif
-        }
-#if defined(COMPUTE_JERK_IN_GRAVTREE) && defined(ADAPTIVE_TREEFORCE_UPDATE)
-        if(!jerk_ok) {
-            r_jguard++;
-#ifdef _OPENMP
-#pragma omp critical(ml_sfp_synth_guard)
-#endif
-            {
-                g_synthesized_indices.insert(g_synthesized_indices.end(), pe.skipped.begin(), pe.skipped.end());
-            }
-        }
-#endif
-    }
-    /* Stage attempt-local EMA & telemetry updates in g_pending; committed only in ml_sfp_post_finalize()
-     * once the import-completeness block accepts the pass (LET retries cleanly discard abandoned attempts). */
     for(int t = 0; t < 6; t++) {
         for(int l = 0; l < ML_SFP_MAX_LEVELS; l++) {
             g_pending.ema_acc_next[t][l] = g_ema_acc[t][l];
             g_pending.ema_seen_next[t][l] = g_ema_seen[t][l];
         }
     }
+
     for(int p = 0; p < n_patches; p++) {
-        const int lvl = g_patches[p].level;
-        const int pt  = g_patches[p].ptype;
-        const bool acc = (patch_accepted[p] != 0);
-        if(lvl >= 0 && lvl < ML_SFP_MAX_LEVELS) {
-            if(acc) {g_pending.lvl_acc[lvl]++;} else {g_pending.lvl_rej[lvl]++;}
-            if(pt >= 0 && pt < 6) {
-                g_pending.ema_seen_next[pt][lvl]++;
-                g_pending.ema_acc_next[pt][lvl] = 0.90 * g_pending.ema_acc_next[pt][lvl] + 0.10 * (acc ? 1.0 : 0.0);
+        const PatchEntry &pe = g_patches[p];
+        const SfpPatchRes &pr = g_pools.h_res(p);
+        const SfpPatchMeta &pm = g_pools.h_meta(p);
+        const bool acc = (pr.accepted != 0);
+
+        if(pe.level >= 0 && pe.level < ML_SFP_MAX_LEVELS) {
+            if(acc) {g_pending.lvl_acc[pe.level]++;} else {g_pending.lvl_rej[pe.level]++;}
+            if(pe.ptype >= 0 && pe.ptype < 6) {
+                g_pending.ema_seen_next[pe.ptype][pe.level]++;
+                g_pending.ema_acc_next[pe.ptype][pe.level] =
+                    0.90 * g_pending.ema_acc_next[pe.ptype][pe.level] + 0.10 * (acc ? 1.0 : 0.0);
             }
         }
+
+        if(!acc) {
+            s_rej++;
+            if(pr.rej_reason == 1)      {r_nan++;}
+            else if(pr.rej_reason == 2) {r_sink++;}
+            else if(pr.rej_reason == 3) {r_svd++;}
+            else {
+                if(pr.holdout_fail_mask & 1u) {r_phi++;}
+                if(pr.holdout_fail_mask & 2u) {r_jerk++;}
+                if(pr.holdout_fail_mask & 4u) {r_acc++;}
+                if(pr.holdout_fail_mask & 8u) {r_tid++;}
+            }
+            for(int idx : pe.skipped) {processed_flag[idx] = 0;}
+            n_fallback += pm.skip_cnt;
+            s_fallb += (long long)pm.skip_cnt;
+            continue;
+        }
+
+        s_acc++;
+        s_saved += (long long)pm.skip_cnt;
+        if(pe.ptype == 0) {s_gas_acc++; s_gas_saved += (long long)pm.skip_cnt;}
+
+        for(int k = 0; k < pm.skip_cnt; k++) {
+            const int idx = pe.skipped[k];
+            const SfpTargetOut &to = g_pools.h_tout(pm.skip_off + k);
+            P[idx].GravAccel = Vec3<double>{to.acc[0], to.acc[1], to.acc[2]};
+            P[idx].tidal_tensorps[0][0] = to.tid[0];
+            P[idx].tidal_tensorps[1][1] = to.tid[1];
+            P[idx].tidal_tensorps[2][2] = to.tid[2];
+            P[idx].tidal_tensorps[0][1] = P[idx].tidal_tensorps[1][0] = to.tid[3];
+            P[idx].tidal_tensorps[0][2] = P[idx].tidal_tensorps[2][0] = to.tid[4];
+            P[idx].tidal_tensorps[1][2] = P[idx].tidal_tensorps[2][1] = to.tid[5];
+#ifdef EVALPOTENTIAL
+            P[idx].Potential = to.phi;
+#endif
+#ifdef COMPUTE_JERK_IN_GRAVTREE
+            P[idx].GravJerk = Vec3<double>{to.jerk[0], to.jerk[1], to.jerk[2]};
+#endif
+#ifdef SINK_CALC_DISTANCES
+            P[idx].Min_xyz_to_Sink = Vec3<double>{to.xyz_sink[0], to.xyz_sink[1], to.xyz_sink[2]};
+            P[idx].Min_Distance_to_Sink = to.d_sink;
+#endif
+        }
+#if defined(COMPUTE_JERK_IN_GRAVTREE) && defined(ADAPTIVE_TREEFORCE_UPDATE)
+        if(!pr.jerk_ok) {
+            r_jguard++;
+            g_synthesized_indices.insert(g_synthesized_indices.end(), pe.skipped.begin(), pe.skipped.end());
+        }
+#endif
     }
+
     g_pending.has_ema_next = true;
     g_pending.tot      = s_tot;
     g_pending.acc      = s_acc;
@@ -903,6 +1265,8 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
     g_pending.saved    = s_saved;
     g_pending.anch     = s_anch;
     g_pending.fallb    = s_fallb;
+    g_pending.gas_acc  = s_gas_acc;
+    g_pending.gas_saved= s_gas_saved;
     g_pending.r_nan    = r_nan;
     g_pending.r_sink   = r_sink;
     g_pending.r_svd    = r_svd;
@@ -912,6 +1276,7 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
     g_pending.r_tid    = r_tid;
     g_pending.r_jguard = r_jguard;
     g_patches.clear();
+    if(s_saved > 0) {gpu_particles_arena_invalidate();}
     g_pending.t_fit = timediff(t0, my_second());
 #if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
     n_fallback += ml_sfp_sparse_fit_and_fill(processed_flag);
@@ -926,33 +1291,34 @@ void ml_sfp_record_fallback_time(double dt_sec)
 
 static void ml_sfp_print_summary(void)
 {
-    long long loc[16 + 2 * ML_SFP_MAX_LEVELS] = {
+    long long loc[18 + 2 * ML_SFP_MAX_LEVELS] = {
         g_stat_patches_tot, g_stat_patches_acc, g_stat_patches_rej,
         g_stat_walks_saved, g_stat_walks_anchors, g_stat_walks_fallb,
         g_stat_elig_walks, g_stat_unpatched,
         g_stat_rej_nan, g_stat_rej_sink, g_stat_rej_svd, g_stat_rej_phi,
-        g_stat_rej_jerk, g_stat_rej_acc, g_stat_rej_tid, g_stat_jerk_guard
+        g_stat_rej_jerk, g_stat_rej_acc, g_stat_rej_tid, g_stat_jerk_guard,
+        g_stat_gas_acc, g_stat_gas_saved
     };
     for(int l = 0; l < ML_SFP_MAX_LEVELS; l++) {
-        loc[16 + l] = g_stat_lvl_acc[l];
-        loc[16 + ML_SFP_MAX_LEVELS + l] = g_stat_lvl_rej[l];
+        loc[18 + l] = g_stat_lvl_acc[l];
+        loc[18 + ML_SFP_MAX_LEVELS + l] = g_stat_lvl_rej[l];
     }
-    long long glob[16 + 2 * ML_SFP_MAX_LEVELS] = {0};
-    MPI_Reduce(loc, glob, 16 + 2 * ML_SFP_MAX_LEVELS, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+    long long glob[18 + 2 * ML_SFP_MAX_LEVELS] = {0};
+    MPI_Reduce(loc, glob, 18 + 2 * ML_SFP_MAX_LEVELS, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
     double tloc[3] = {g_time_sel, g_time_fit, g_time_fb};
     double tmax[3] = {0.0, 0.0, 0.0};
     MPI_Reduce(tloc, tmax, 3, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
     if(ThisTask == 0 && (glob[0] > 0 || glob[6] > 0)) {
-        printf("ML_SHARED_FIELD_PATCHES summary: patches=%lld (acc=%lld [jguard=%lld] rej=%lld [nan=%lld sink=%lld svd=%lld phi=%lld jerk=%lld acc=%lld tid=%lld]) "
-               "walks(elig=%lld unpatch=%lld anch=%lld saved=%lld fallb=%lld) maxrank_s(sel=%.2f fit=%.2f fb=%.2f)\n",
-               glob[0], glob[1], glob[15], glob[2],
+        printf("ML_SHARED_FIELD_PATCHES summary: patches=%lld (acc=%lld [gas=%lld jguard=%lld] rej=%lld [nan=%lld sink=%lld svd=%lld phi=%lld jerk=%lld acc=%lld tid=%lld]) "
+               "walks(elig=%lld unpatch=%lld anch=%lld saved=%lld [gas=%lld] fallb=%lld) maxrank_s(sel=%.2f fit=%.2f fb=%.2f)\n",
+               glob[0], glob[1], glob[16], glob[15], glob[2],
                glob[8], glob[9], glob[10], glob[11], glob[12], glob[13], glob[14],
-               glob[6], glob[7], glob[4], glob[3], glob[5],
+               glob[6], glob[7], glob[4], glob[3], glob[17], glob[5],
                tmax[0], tmax[1], tmax[2]);
         if(glob[0] > 0) {
             printf("ML_SHARED_FIELD_PATCHES levels(acc/rej):");
             for(int l = 0; l < ML_SFP_MAX_LEVELS; l++) {
-                printf(" L%d=%lld/%lld", l, glob[16 + l], glob[16 + ML_SFP_MAX_LEVELS + l]);
+                printf(" L%d=%lld/%lld", l, glob[18 + l], glob[18 + ML_SFP_MAX_LEVELS + l]);
             }
             printf("\n");
         }
@@ -960,9 +1326,6 @@ static void ml_sfp_print_summary(void)
     }
 }
 
-/* Called after gravtree.cc's post-walk finalization loop: ensures synthesized targets never
- * extrapolate with a zero GravJerk on a later ADAPTIVE_TREEFORCE_UPDATE step, and emits
- * periodic cumulative telemetry so wall-killed HPC runs always report patch statistics. */
 void ml_sfp_post_finalize(void)
 {
     if(g_pending.active) {
@@ -975,6 +1338,8 @@ void ml_sfp_post_finalize(void)
         g_stat_walks_saved   += g_pending.saved;
         g_stat_walks_anchors += g_pending.anch;
         g_stat_walks_fallb   += g_pending.fallb;
+        g_stat_gas_acc       += g_pending.gas_acc;
+        g_stat_gas_saved     += g_pending.gas_saved;
         g_stat_rej_nan       += g_pending.r_nan;
         g_stat_rej_sink      += g_pending.r_sink;
         g_stat_rej_svd       += g_pending.r_svd;
@@ -1016,9 +1381,15 @@ void ml_sfp_post_finalize(void)
 #endif
 }
 
+void ml_sfp_release_device_pools(void)
+{
+    g_pools.release();
+}
+
 void ml_sfp_finalize(void)
 {
     ml_sfp_print_summary();
+    ml_sfp_release_device_pools();
 #if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
     ml_sfp_sparse_finalize();
 #endif
@@ -1030,6 +1401,7 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag) { (void)processed_fla
 int  ml_sfp_fit_and_fill(unsigned char *processed_flag)    { (void)processed_flag; return 0; }
 void ml_sfp_record_fallback_time(double dt_sec)            { (void)dt_sec; }
 void ml_sfp_post_finalize(void) {}
+void ml_sfp_release_device_pools(void) {}
 void ml_sfp_finalize(void)
 {
     if(ThisTask == 0) {

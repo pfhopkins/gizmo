@@ -1653,7 +1653,7 @@ void ml_deep_orbit_snapshot_end(void)
     g_snap_saved.clear();
 }
 
-void ml_deep_orbit_finalize(void)
+void ml_deep_orbit_release_device_pools(void)
 {
     g_do_dev_peaks = Kokkos::View<LearnedPeak*, DOExecSpace>();
     g_do_h_peaks   = Kokkos::View<LearnedPeak*, DOExecSpace>::host_mirror_type();
@@ -1667,6 +1667,11 @@ void ml_deep_orbit_finalize(void)
     g_do_h_out     = Kokkos::View<double*[6], DOExecSpace>::host_mirror_type();
     g_do_sched_inited = false;
     g_do_dev_cap = 0;
+}
+
+void ml_deep_orbit_finalize(void)
+{
+    ml_deep_orbit_release_device_pools();
 
     long long loc[5] = {g_stat_windows, g_stat_promoted_parts, g_stat_peaks_fit, g_stat_stragglers, g_stat_early_closes};
     long long glob[5] = {0, 0, 0, 0, 0};
@@ -1696,6 +1701,7 @@ void ml_deep_orbit_before_domain_decomp(void) {}
 void ml_deep_orbit_after_domain_decomp(void) {}
 void ml_deep_orbit_snapshot_begin(void) {}
 void ml_deep_orbit_snapshot_end(void) {}
+void ml_deep_orbit_release_device_pools(void) {}
 void ml_deep_orbit_finalize(void) {}
 
 #endif /* ML_DEEP_ORBIT */
