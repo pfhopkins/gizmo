@@ -860,6 +860,25 @@ void source_reach_map_build_split_prep(SourceReachSplitPrep &prep, unsigned int 
     }
     prep.type_mask = type_mask;
     prep.j_reach_scale = j_reach_scale;
+    /* Single-source-of-truth per-leaf snapshot and fallback eligibility predicate. */
+    auto eval_leaf = [&](int leaf) -> unsigned char {
+        SourceReachRemoteLeafPrep &rp = prep.remote[(size_t) leaf];
+        if(DomainTask[leaf] == ThisTask) {
+            rp.node_h = 0.0;
+            rp.fallback = 0;
+            return (unsigned char) 0;
+        }
+        const int leaf_node = DomainNodeIndex[leaf];
+        double leaf_vmax = 0.0, leaf_divvmax = 0.0;
+        mode_b_snapshot_topleaf_bounds(leaf_node, type_mask, j_reach_scale,
+                                       rp.center, &rp.half_len, &rp.node_h, &leaf_vmax, &leaf_divvmax);
+        rp.widen = TREE_NODE_WIDENING_DELTA(leaf_vmax, g_now_drift);
+        rp.growth = leaf_divvmax * g_now_drift;
+        const unsigned char fb = (g_stale[leaf] || !(rp.widen <= (double) g_widen_allowed[leaf]) ||
+                                  !(rp.growth <= (double) g_growth_allowed[leaf])) ? (unsigned char) 1 : (unsigned char) 0;
+        rp.fallback = fb;
+        return fb;
+    };
 #ifdef _OPENMP
     const int threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) NTopleaves);
     int nblk = threaded ? omp_get_max_threads() : 1;
@@ -876,22 +895,7 @@ void source_reach_map_build_split_prep(SourceReachSplitPrep &prep, unsigned int 
             int local_cnt = 0;
             for(int leaf = lo; leaf < hi; leaf++) {
                 if(fb_total.load(std::memory_order_relaxed) > SOURCE_REACH_SPLIT_MAX_LINEAR_WORK) {break;}
-                SourceReachRemoteLeafPrep &rp = prep.remote[(size_t) leaf];
-                if(DomainTask[leaf] == ThisTask) {
-                    rp.node_h = 0.0;
-                    rp.fallback = 0;
-                    continue;
-                }
-                const int leaf_node = DomainNodeIndex[leaf];
-                double leaf_vmax = 0.0, leaf_divvmax = 0.0;
-                mode_b_snapshot_topleaf_bounds(leaf_node, type_mask, j_reach_scale,
-                                               rp.center, &rp.half_len, &rp.node_h, &leaf_vmax, &leaf_divvmax);
-                rp.widen = TREE_NODE_WIDENING_DELTA(leaf_vmax, g_now_drift);
-                rp.growth = leaf_divvmax * g_now_drift;
-                const unsigned char fb = (g_stale[leaf] || !(rp.widen <= (double) g_widen_allowed[leaf]) ||
-                                          !(rp.growth <= (double) g_growth_allowed[leaf])) ? (unsigned char) 1 : (unsigned char) 0;
-                rp.fallback = fb;
-                if(fb) {
+                if(eval_leaf(leaf)) {
                     const long long tot = fb_total.fetch_add(1, std::memory_order_relaxed) + 1;
                     if(tot > SOURCE_REACH_SPLIT_MAX_LINEAR_WORK) {break;}
                     if(local_cnt < SOURCE_REACH_SPLIT_MAX_LINEAR_WORK) {blk_fb[blk][local_cnt++] = leaf;}
@@ -923,22 +927,7 @@ void source_reach_map_build_split_prep(SourceReachSplitPrep &prep, unsigned int 
     }
 #endif
     for(int leaf = 0; leaf < NTopleaves; leaf++) {
-        SourceReachRemoteLeafPrep &rp = prep.remote[(size_t) leaf];
-        if(DomainTask[leaf] == ThisTask) {
-            rp.node_h = 0.0;
-            rp.fallback = 0;
-            continue;
-        }
-        const int leaf_node = DomainNodeIndex[leaf];
-        double leaf_vmax = 0.0, leaf_divvmax = 0.0;
-        mode_b_snapshot_topleaf_bounds(leaf_node, type_mask, j_reach_scale,
-                                       rp.center, &rp.half_len, &rp.node_h, &leaf_vmax, &leaf_divvmax);
-        rp.widen = TREE_NODE_WIDENING_DELTA(leaf_vmax, g_now_drift);
-        rp.growth = leaf_divvmax * g_now_drift;
-        const unsigned char fb = (g_stale[leaf] || !(rp.widen <= (double) g_widen_allowed[leaf]) ||
-                                  !(rp.growth <= (double) g_growth_allowed[leaf])) ? (unsigned char) 1 : (unsigned char) 0;
-        rp.fallback = fb;
-        if(fb) {
+        if(eval_leaf(leaf)) {
             if((long long) prep.fallback_leaves.size() >= SOURCE_REACH_SPLIT_MAX_LINEAR_WORK) {
                 prep.remote.clear();
                 prep.fallback_leaves.clear();

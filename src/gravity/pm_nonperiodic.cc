@@ -1089,14 +1089,16 @@ static inline void pm_nonperiodic_eval_point_multi(enum PmNonperiodicEvalMode mo
                                                    fftw_real *out)
 {
   const size_t half = (size_t) (GRID / 2);
-  auto pot = [&](int dx, long yy, long zz) -> double {
+  /* Return fftw_real (matching pot_grid[] element type) so initial sums/differences execute in
+   * fftw_real before promotion to double prefactors, matching pm_nonperiodic_diff_{force,tidal} bit-for-bit. */
+  auto pot = [&](int dx, long yy, long zz) -> fftw_real {
     const long lxn = lx + dx;
     if(lxn >= 0 && lxn < (long) nslab_x)
       {
-        return (double) pot_grid[(size_t) GRID2 * ((size_t) GRID * (size_t) lxn + (size_t) yy) + (size_t) zz];
+        return pot_grid[(size_t) GRID2 * ((size_t) GRID * (size_t) lxn + (size_t) yy) + (size_t) zz];
       }
     const int hslot = (lxn == -2) ? 0 : (lxn == -1) ? 1 : (lxn == (long) nslab_x) ? 2 : 3;
-    return (double) halo[hslot][(size_t) yy * half + (size_t) zz];
+    return halo[hslot][(size_t) yy * half + (size_t) zz];
   };
 
   int off = 0;
@@ -1112,7 +1114,7 @@ static inline void pm_nonperiodic_eval_point_multi(enum PmNonperiodicEvalMode mo
     }
   if(mode == PM_NP_EVAL_TIDAL6 || mode == PM_NP_EVAL_FUSED9)
     {
-      const double p0 = pot(0, y, z);
+      const fftw_real p0 = pot(0, y, z);
       out[off + 0] = (fftw_real) (diag_prefac * (pot(-1, y, z) + pot(1, y, z) - 2.0 * p0));
       /* Matches pm_nonperiodic_diff_tidal(1) in Az layout (y_Az = orig_y, z_Az = orig_x):
        * pot(y-1, x-1) + pot(y+1, x+1) - pot(y-1, x+1) - pot(y+1, x-1). */
@@ -1570,91 +1572,66 @@ static void pm_nonperiodic_eval_tidal_diff_from_potential(int grnr, int phase, d
   const double offdiag_prefac = -0.5 * fac * grid_inv_size;
 
   fftw_real *fused_tid = NULL;
-  if(pm_nonperiodic_halo_eval_and_gather(PM_NP_EVAL_TIDAL6, rhogrid, fac, diag_prefac, offdiag_prefac,
-                                         num_field_points, p2p_plan, localfield_globalindex,
-                                         localfield_count, localfield_offset, localfield_recv, &fused_tid))
+  const int halo_tid_ok = pm_nonperiodic_halo_eval_and_gather(
+      PM_NP_EVAL_TIDAL6, rhogrid, fac, diag_prefac, offdiag_prefac,
+      num_field_points, p2p_plan, localfield_globalindex,
+      localfield_count, localfield_offset, localfield_recv, &fused_tid);
+
+  if(!halo_tid_ok)
     {
-      if(fused_tid)
+      fused_tid = pm_nonperiodic_alloc_fused_readout(num_field_points, 6);
+
+      for(int di = 0; di < 6; di++)
         {
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(readout_threaded)
-#endif
-          for(long p = 0; p < npart_grid; p++)
+          const int dim = dim_order[di];
+          if(dim == 2)
+            pm_nonperiodic_transposeA(rhogrid, tidal_workspace);
+          if(dim == 1)
             {
-              const long k = 8 * p;
-              const int i = (part[k].partindex >> 3);
-#ifdef DM_SCALARFIELD_SCREENING
-              if(phase == 1 && P[i].Type == 0) {continue;}
-#endif
-#ifdef PM_PLACEHIGHRESREGION
-              if(grnr == 1 && !pmforce_is_particle_high_res(P[i].Type, P[i].Pos)) {continue;}
-#endif
-              double tval[6];
-              pm_nonperiodic_cic_readout_interleaved<6>(k, i, grnr, to_slab_fac, fused_tid, tval);
-              P[i].tidal_tensorpsPM[0][0] += tval[0];
-              P[i].tidal_tensorpsPM[0][1] += tval[1];
-              P[i].tidal_tensorpsPM[0][2] += tval[2];
-              P[i].tidal_tensorpsPM[1][1] += tval[3];
-              P[i].tidal_tensorpsPM[1][2] += tval[4];
-              P[i].tidal_tensorpsPM[2][2] += tval[5];
+              pm_nonperiodic_transposeB(rhogrid, tidal_workspace);
+              pm_nonperiodic_transposeAz(rhogrid, tidal_workspace);
             }
-          free(fused_tid);
-        }
-      return;
-    }
 
-  fused_tid = pm_nonperiodic_alloc_fused_readout(num_field_points, 6);
+          pm_nonperiodic_diff_tidal(dim, rhogrid, forcegrid, diag_prefac, offdiag_prefac);
 
-  for(int di = 0; di < 6; di++)
-    {
-      const int dim = dim_order[di];
-      if(dim == 2)
-        pm_nonperiodic_transposeA(rhogrid, tidal_workspace);
-      if(dim == 1)
-        {
-          pm_nonperiodic_transposeB(rhogrid, tidal_workspace);
-          pm_nonperiodic_transposeAz(rhogrid, tidal_workspace);
-        }
+          if((dim == 0) || (dim == 2))
+            pm_nonperiodic_transposeB(forcegrid, tidal_workspace);
+          if(dim == 1)
+            pm_nonperiodic_transposeBz(forcegrid, tidal_workspace);
 
-      pm_nonperiodic_diff_tidal(dim, rhogrid, forcegrid, diag_prefac, offdiag_prefac);
+          pm_nonperiodic_gather_field(p2p_plan, forcegrid, localfield_data,
+                                      localfield_globalindex, localfield_count, localfield_offset, localfield_recv);
 
-      if((dim == 0) || (dim == 2))
-        pm_nonperiodic_transposeB(forcegrid, tidal_workspace);
-      if(dim == 1)
-        pm_nonperiodic_transposeBz(forcegrid, tidal_workspace);
-
-      pm_nonperiodic_gather_field(p2p_plan, forcegrid, localfield_data,
-                                  localfield_globalindex, localfield_count, localfield_offset, localfield_recv);
-
-      if(fused_tid)
-        {
-          pm_nonperiodic_pack_interleaved(fused_tid, 6, dim, localfield_data, num_field_points);
-        }
-      else
-        {
+          if(fused_tid)
+            {
+              pm_nonperiodic_pack_interleaved(fused_tid, 6, dim, localfield_data, num_field_points);
+            }
+          else
+            {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(readout_threaded)
 #endif
-          for(long p = 0; p < npart_grid; p++)
-            {
-              const long k = 8 * p;
-              const int i = (part[k].partindex >> 3);
+              for(long p = 0; p < npart_grid; p++)
+                {
+                  const long k = 8 * p;
+                  const int i = (part[k].partindex >> 3);
 #ifdef DM_SCALARFIELD_SCREENING
-              if(phase == 1 && P[i].Type == 0) {continue;}
+                  if(phase == 1 && P[i].Type == 0) {continue;}
 #endif
 #ifdef PM_PLACEHIGHRESREGION
-              if(grnr == 1 && !pmforce_is_particle_high_res(P[i].Type, P[i].Pos)) {continue;}
+                  if(grnr == 1 && !pmforce_is_particle_high_res(P[i].Type, P[i].Pos)) {continue;}
 #endif
-              const double acc_dim = pm_nonperiodic_cic_readout_entry(k, i, grnr, to_slab_fac, localfield_data);
-              switch(dim)
-                {
-                case 0: P[i].tidal_tensorpsPM[0][0] += acc_dim; break;
-                case 1: P[i].tidal_tensorpsPM[0][1] += acc_dim; break;
-                case 2: P[i].tidal_tensorpsPM[0][2] += acc_dim; break;
-                case 3: P[i].tidal_tensorpsPM[1][1] += acc_dim; break;
-                case 4: P[i].tidal_tensorpsPM[1][2] += acc_dim; break;
-                case 5: P[i].tidal_tensorpsPM[2][2] += acc_dim; break;
-                default: break;
+                  const double acc_dim = pm_nonperiodic_cic_readout_entry(k, i, grnr, to_slab_fac, localfield_data);
+                  switch(dim)
+                    {
+                    case 0: P[i].tidal_tensorpsPM[0][0] += acc_dim; break;
+                    case 1: P[i].tidal_tensorpsPM[0][1] += acc_dim; break;
+                    case 2: P[i].tidal_tensorpsPM[0][2] += acc_dim; break;
+                    case 3: P[i].tidal_tensorpsPM[1][1] += acc_dim; break;
+                    case 4: P[i].tidal_tensorpsPM[1][2] += acc_dim; break;
+                    case 5: P[i].tidal_tensorpsPM[2][2] += acc_dim; break;
+                    default: break;
+                    }
                 }
             }
         }
@@ -3195,6 +3172,8 @@ static void msort_pmnonperiodic_with_tmp(int *b, size_t n, int *t, int depth)
   memcpy(b, t, (n - n2) * sizeof(int));
 }
 
+/* Note: `cmp` is always `pm_nonperiodic_compare_sortindex` (ordering by `part[idx].globalindex`),
+ * matching `msort_pmnonperiodic_with_tmp` above. Both radix and merge paths preserve stable order. */
 void mysort_pmnonperiodic(void *b, size_t n, size_t s, int (*cmp) (const void *, const void *))
 {
   (void) cmp;

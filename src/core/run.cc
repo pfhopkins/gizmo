@@ -100,21 +100,14 @@ int gizmo_poll_controlled_stop(void) { gizmo_collect_controlled_stop(); return g
 {
     mg_free_kept_amg_hierarchy(0);
     gizmo_kokkos_finalize();  /* must precede MPI_Finalize */
-    int mpi_init = 0, mpi_fin = 0;
-    MPI_Initialized(&mpi_init);
-    MPI_Finalized(&mpi_fin);
-    if(mpi_init && !mpi_fin)
-    {
-        if(gizmo_poll_controlled_stop() != 0 || gizmo_controlled_stop_local_reason() != NULL)
-        {
-            if(status == 0) { status = 1; }
-        }
-        MPI_Finalize();
-    }
-    else if(status == 0 && (gizmo_controlled_stop_code() != 0 || gizmo_controlled_stop_local_reason() != NULL))
+    if(status == 0 && (gizmo_controlled_stop_code() != 0 || gizmo_controlled_stop_local_reason() != NULL))
     {
         status = 1;
     }
+    int mpi_init = 0, mpi_fin = 0;
+    MPI_Initialized(&mpi_init);
+    MPI_Finalized(&mpi_fin);
+    if(mpi_init && !mpi_fin) { MPI_Finalize(); }
     exit(status);
 }
 

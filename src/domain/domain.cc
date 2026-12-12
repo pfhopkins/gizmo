@@ -5075,19 +5075,36 @@ void domain_assign_load_or_work_balanced(int mode, int multipledomains)
           return 0;
 #endif
       };
-      /* Flat contiguous [n_segments x n_quantities] and [NTask x n_quantities] views eliminate
-       * switch dispatch and struct-stride misses inside the 25,600-iteration swap loop (bit-exact). */
-      std::vector<double> seg_q((size_t) n_segments * (size_t) n_quantities);
-      std::vector<double> task_q((size_t) NTask * (size_t) n_quantities);
-      for(int s = 0; s < n_segments; s++)
+      /* Optional flat contiguous [n_segments x n_quantities] and [NTask x n_quantities] views
+       * eliminate switch dispatch and struct-stride misses inside the swap loop (bit-exact with
+       * segment_value/task_value; falls back locally to struct-backed scoring on std::bad_alloc so
+       * allocation pressure never terminates a rank). */
+      std::vector<double> seg_q;
+      std::vector<double> task_q;
+      bool use_flat_q = true;
+      try
       {
-          double *sq = &seg_q[(size_t) s * (size_t) n_quantities];
-          for(int q = 0; q < n_quantities; q++) {sq[q] = segment_value(s, q);}
+          seg_q.resize((size_t) n_segments * (size_t) n_quantities);
+          task_q.resize((size_t) NTask * (size_t) n_quantities);
       }
-      for(int t = 0; t < NTask; t++)
+      catch(const std::bad_alloc &)
       {
-          double *tq = &task_q[(size_t) t * (size_t) n_quantities];
-          for(int q = 0; q < n_quantities; q++) {tq[q] = task_value(t, q);}
+          use_flat_q = false;
+          std::vector<double>().swap(seg_q);
+          std::vector<double>().swap(task_q);
+      }
+      if(use_flat_q)
+      {
+          for(int s = 0; s < n_segments; s++)
+          {
+              double *sq = &seg_q[(size_t) s * (size_t) n_quantities];
+              for(int q = 0; q < n_quantities; q++) {sq[q] = segment_value(s, q);}
+          }
+          for(int t = 0; t < NTask; t++)
+          {
+              double *tq = &task_q[(size_t) t * (size_t) n_quantities];
+              for(int q = 0; q < n_quantities; q++) {tq[q] = task_value(t, q);}
+          }
       }
 
       std::vector<double> quantity_total(n_quantities), quantity_floor(n_quantities, 1.0 / NTask);
@@ -5100,24 +5117,43 @@ void domain_assign_load_or_work_balanced(int mode, int multipledomains)
 #endif
       for(int s = 0; s < n_segments; s++)
       {
-          const double *sq = &seg_q[(size_t) s * (size_t) n_quantities];
-          for(int q = 0; q < n_quantities; q++) {double f = sq[q] / (quantity_total[q] + 1.0e-30); if(f > quantity_floor[q]) {quantity_floor[q] = f;}}
+          if(use_flat_q)
+          {
+              const double *sq = &seg_q[(size_t) s * (size_t) n_quantities];
+              for(int q = 0; q < n_quantities; q++) {double f = sq[q] / (quantity_total[q] + 1.0e-30); if(f > quantity_floor[q]) {quantity_floor[q] = f;}}
+          }
+          else
+          {
+              for(int q = 0; q < n_quantities; q++) {double f = segment_value(s, q) / (quantity_total[q] + 1.0e-30); if(f > quantity_floor[q]) {quantity_floor[q] = f;}}
+          }
       }
 
       /* largest score task t would carry if segment s_out were replaced by segment s_in (s_in < 0: as it stands) */
       auto share_after = [&](int t, int s_out, int s_in) -> double {
           double result = 0;
-          const double *tq = &task_q[(size_t) t * (size_t) n_quantities];
-          if(s_in >= 0)
+          if(use_flat_q)
           {
-              const double *so = &seg_q[(size_t) s_out * (size_t) n_quantities];
-              const double *si = &seg_q[(size_t) s_in  * (size_t) n_quantities];
-              for(int q = 0; q < n_quantities; q++)
+              const double *tq = &task_q[(size_t) t * (size_t) n_quantities];
+              if(s_in >= 0)
               {
-                  if(quantity_floor[q] >= 1) {continue;}
-                  double v = tq[q] + (si[q] - so[q]);
-                  double score = (v / (quantity_total[q] + 1.0e-30) - quantity_floor[q]) / (1 - quantity_floor[q]);
-                  if(score > result) {result = score;}
+                  const double *so = &seg_q[(size_t) s_out * (size_t) n_quantities];
+                  const double *si = &seg_q[(size_t) s_in  * (size_t) n_quantities];
+                  for(int q = 0; q < n_quantities; q++)
+                  {
+                      if(quantity_floor[q] >= 1) {continue;}
+                      double v = tq[q] + (si[q] - so[q]);
+                      double score = (v / (quantity_total[q] + 1.0e-30) - quantity_floor[q]) / (1 - quantity_floor[q]);
+                      if(score > result) {result = score;}
+                  }
+              }
+              else
+              {
+                  for(int q = 0; q < n_quantities; q++)
+                  {
+                      if(quantity_floor[q] >= 1) {continue;}
+                      double score = (tq[q] / (quantity_total[q] + 1.0e-30) - quantity_floor[q]) / (1 - quantity_floor[q]);
+                      if(score > result) {result = score;}
+                  }
               }
           }
           else
@@ -5125,7 +5161,8 @@ void domain_assign_load_or_work_balanced(int mode, int multipledomains)
               for(int q = 0; q < n_quantities; q++)
               {
                   if(quantity_floor[q] >= 1) {continue;}
-                  double score = (tq[q] / (quantity_total[q] + 1.0e-30) - quantity_floor[q]) / (1 - quantity_floor[q]);
+                  double v = (s_in >= 0) ? task_value(t, q) + (segment_value(s_in, q) - segment_value(s_out, q)) : task_value(t, q);
+                  double score = (v / (quantity_total[q] + 1.0e-30) - quantity_floor[q]) / (1 - quantity_floor[q]);
                   if(score > result) {result = score;}
               }
           }
@@ -5240,7 +5277,9 @@ void domain_assign_load_or_work_balanced(int mode, int multipledomains)
               tasklist[t1].work_subcycle += domainAssign[s2].work_subcycle - domainAssign[s1].work_subcycle;
               tasklist[t2].work_subcycle += domainAssign[s1].work_subcycle - domainAssign[s2].work_subcycle;
 #endif
+              if(use_flat_q)
               {
+                  /* Keep flat task_q cache synchronized with tasklist[] above (same quantity ordering as segment_value/task_value). */
                   double *tq1 = &task_q[(size_t) t1 * (size_t) n_quantities];
                   double *tq2 = &task_q[(size_t) t2 * (size_t) n_quantities];
                   const double *sq1 = &seg_q[(size_t) s1 * (size_t) n_quantities];
