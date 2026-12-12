@@ -1728,14 +1728,16 @@ static int domain_seed_owners_from_prefs(int multipledomains, const std::vector<
                     sift_down(i);
                 }
             }
-            /* Read-only top-k extraction in exact ascending (key, task) order via a 64-entry stack frontier. */
+            /* Read-only top-k extraction in exact ascending (key, task) order via a fixed stack frontier. */
             inline int top_k(int k_max, int *out) const {
                 if(sz <= 0 || k_max <= 0) {return 0;}
-                int f_idx[64];
+                constexpr int MAX_TOP_K = 64;
+                int lim = (k_max < sz) ? k_max : sz;
+                if(lim > MAX_TOP_K) {lim = MAX_TOP_K;}
+                int f_idx[MAX_TOP_K + 1];
                 int f_sz = 1;
                 f_idx[0] = 0;
                 int n_out = 0;
-                const int lim = (k_max < sz) ? k_max : sz;
                 auto f_push = [&](int hi) {
                     int fi = f_sz++;
                     while(fi > 0) {
@@ -1763,9 +1765,11 @@ static int domain_seed_owners_from_prefs(int multipledomains, const std::vector<
                         f_idx[fi] = last_hi;
                     }
                     out[n_out++] = heap[(size_t) best_hi];
-                    const int cl = (best_hi << 1) + 1;
-                    if(cl < sz) {f_push(cl);}
-                    if(cl + 1 < sz) {f_push(cl + 1);}
+                    if(n_out < lim) {
+                        const int cl = (best_hi << 1) + 1;
+                        if(cl < sz) {f_push(cl);}
+                        if(cl + 1 < sz) {f_push(cl + 1);}
+                    }
                 }
                 return n_out;
             }
@@ -2766,14 +2770,15 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                 for(int s = 0; s < n_segments; s++) {if(cand1_owner[(size_t) s] != prev_owner[s]) {moved_segs++;}}
                 if(moved_segs * 20 > n_segments * 3) {run_cand2 = 1;}
             }
-            /* Candidate 2 (fresh split seeded from prev_leaf_owner) and Candidate 3 (exact rank-ID
-             * bijection of fresh baseline) touch completely disjoint mutable state and zero MPI;
-             * run them concurrently on 2 OpenMP sections whenever run_cand2 is active. */
+            /* Build Candidate 2's segment table first with full OpenMP width, then run the two
+             * independent serial solvers — Candidate 2 (fresh split seeded from prev_leaf_owner)
+             * and Candidate 3 (exact rank-ID bijection) — concurrently on 2 OpenMP threads. */
             if(run_cand2)
             {
+                domain_keep_owners_fill_seg_table(n_segments, fresh_start, fresh_end, n_quantities, base_quantities, has_subcycle, seg_tbl);
                 int c2_alloc_bad = 0, c3_alloc_bad = 0;
 #ifdef _OPENMP
-#pragma omp parallel sections if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_segments))
+#pragma omp parallel sections num_threads(2) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_segments))
 #endif
                 {
 #ifdef _OPENMP
@@ -2782,7 +2787,6 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                     {
                         try
                         {
-                            domain_keep_owners_fill_seg_table(n_segments, fresh_start, fresh_end, n_quantities, base_quantities, has_subcycle, seg_tbl);
                             pref_owner.assign((size_t) n_segments, -1);
                             pref_bytes.assign((size_t) n_segments, 0.0);
                             std::vector<double> rank_acc((size_t) NTask, 0.0);
@@ -2825,13 +2829,11 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                                     for(int leaf = fresh_start[s]; leaf <= fresh_end[s]; leaf++) {cand2_map[(size_t) leaf] = t;}
                                 }
                             }
-                            std::vector<double>().swap(seg_tbl);
                         }
                         catch(const std::bad_alloc &)
                         {
                             c2_alloc_bad = 1;
                             cand2_map.clear();
-                            std::vector<double>().swap(seg_tbl);
                         }
                     }
 #ifdef _OPENMP
@@ -2881,6 +2883,7 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                         }
                     }
                 }
+                std::vector<double>().swap(seg_tbl);
                 if(c2_alloc_bad || c3_alloc_bad) {alloc_ok = 0;}
             }
         }

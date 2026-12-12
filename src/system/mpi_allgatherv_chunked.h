@@ -34,12 +34,14 @@
  * core/gizmo_fatal.cc:128-146 (never touch MPI again after an MPI error). */
 [[noreturn]] void gizmo_fatal_fast_exit(int code, const char *reason_static);
 
-/* Node-lane communicators initialized once at startup by gizmo_node_comm_init() (system/mpi_util.cc). */
+/* Node-lane communicators initialized once at startup by gizmo_node_comm_init() (system/mpi_util.cc),
+ * and collective node host-memory headroom admission check (system/memory_ledger.cc). */
 extern MPI_Comm GizmoNodeComm;
 extern MPI_Comm GizmoNodeLaneComm;
 extern int GizmoUniformNodeSize;
 extern int GizmoNodeCount;
 extern int GizmoNodeStripeAllgatherOk;
+int gizmo_node_headroom_admits(long long bytes_this_rank);
 
 static constexpr uint64_t GIZMO_ALLGATHERV_P2P_DENSE_BYTES  = 4ULL * 1024ULL * 1024ULL;
 static constexpr uint64_t GIZMO_ALLGATHERV_P2P_SPARSE_BYTES = 64ULL * 1024ULL;
@@ -334,13 +336,14 @@ static inline void gizmo_mpi_allgatherv_typed(const void *sendbuf,
 
             seed_own_slice();
 
-            /* Multi-NIC K-lane byte-striped hierarchical recursive doubling on MPI_COMM_WORLD:
+            /* Multi-NIC K-lane byte-striped hierarchical recursive doubling on MPI_COMM_WORLD
+             * (host-accessible recvbuf only):
              * Phase 1 gathers each node's K local ranks over GizmoNodeComm (log2 K SHM hops),
              * Phase 2 runs log2(N_nodes) recursive doubling on GizmoNodeLaneComm where each lane
              * moves only 1/K of every node's block (cutting off-node network traffic by Kx while
              * engaging all node NICs concurrently), and Phase 3 stitches the K stripes across
-             * GizmoNodeComm into recvbuf. Falls back cleanly to flat RD on non-uniform layouts
-             * or scratch allocation failure. */
+             * GizmoNodeComm into recvbuf. Gated collectively by gizmo_node_headroom_admits()
+             * before malloc to prevent Linux overcommit OOM-kills, falling back cleanly to flat RD. */
             if(comm == MPI_COMM_WORLD && GizmoNodeStripeAllgatherOk
                && total_bytes >= GIZMO_ALLGATHERV_STRIPE_MIN_BYTES
                && GizmoNodeComm != MPI_COMM_NULL && GizmoNodeLaneComm != MPI_COMM_NULL
@@ -359,6 +362,11 @@ static inline void gizmo_mpi_allgatherv_typed(const void *sendbuf,
                     max_lane_bytes += (nlen + (uint64_t) K - 1ULL) / (uint64_t) K;
                 }
 
+                const int headroom_ok = (max_lane_bytes > 0 && max_lane_bytes <= (uint64_t)(LLONG_MAX / 2))
+                                            ? gizmo_node_headroom_admits((long long)(2ULL * max_lane_bytes))
+                                            : 0;
+                if(headroom_ok)
+                {
                 uint64_t stack_lane_prefix[2049];
                 uint64_t *heap_lane_prefix = NULL;
                 uint64_t *lane_prefix = NULL;
@@ -368,7 +376,7 @@ static inline void gizmo_mpi_allgatherv_typed(const void *sendbuf,
                     lane_prefix = heap_lane_prefix;
                 }
 
-                char *lane_buf = (max_lane_bytes > 0 && lane_prefix != NULL) ? (char *) malloc((size_t) max_lane_bytes) : NULL;
+                char *lane_buf = (lane_prefix != NULL) ? (char *) malloc((size_t) max_lane_bytes) : NULL;
                 char *peer_buf = (lane_buf != NULL) ? (char *) malloc((size_t) max_lane_bytes) : NULL;
                 int stripe_ok_local = (lane_prefix != NULL && lane_buf != NULL && peer_buf != NULL) ? 1 : 0;
                 int stripe_ok_all = 0;
@@ -482,6 +490,7 @@ static inline void gizmo_mpi_allgatherv_typed(const void *sendbuf,
                 free(peer_buf);
                 free(lane_buf);
                 free(heap_lane_prefix);
+                }
             }
 
             for(unsigned int mask = 1U; mask < (unsigned int) ntask; mask <<= 1)

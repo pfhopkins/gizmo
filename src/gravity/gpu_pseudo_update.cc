@@ -998,12 +998,20 @@ static int let_ring_wait_slot(int idx)
     if(!s.in_flight) {return 0;}
     long long bad_val = s.nblocks_launched;
     try {
-        if(g_let_ring.exec[idx]) {g_let_ring.exec[idx]->fence(g_let_ring_fence_lbl);}
-        else {Kokkos::fence(g_let_ring_fence_lbl);}
-        if(s.dev_bad) {
-            Kokkos::View<long long, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_bad(&bad_val);
-            Kokkos::View<const long long, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_bad(s.dev_bad);
-            Kokkos::deep_copy(h_bad, d_bad);
+        if(g_let_ring.exec[idx]) {
+            if(s.dev_bad) {
+                Kokkos::View<long long, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_bad(&bad_val);
+                Kokkos::View<const long long, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_bad(s.dev_bad);
+                Kokkos::deep_copy(*g_let_ring.exec[idx], h_bad, d_bad);
+            }
+            g_let_ring.exec[idx]->fence(g_let_ring_fence_lbl);
+        } else {
+            Kokkos::fence(g_let_ring_fence_lbl);
+            if(s.dev_bad) {
+                Kokkos::View<long long, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_bad(&bad_val);
+                Kokkos::View<const long long, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_bad(s.dev_bad);
+                Kokkos::deep_copy(h_bad, d_bad);
+            }
         }
     } catch(const std::exception &e) {
         try { Kokkos::fence(g_let_ring_recover_lbl); }

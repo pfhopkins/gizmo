@@ -345,9 +345,11 @@ KOKKOS_INLINE_FUNCTION int let_wire_link_record(struct LETNodeWire &rec, int lo,
     return 1;
 }
 
-/* One planned block of a received stream, as offsets into the receive buffer (the form the device install takes): the sender's
- * kind bytes, this block's first record, and the exclusive end of this block's payload; records [j0, j1) of the sender's
- * rcount; their slots start at slot_base; their links stay in [lo, hi) and an exit becomes exit_to. */
+/* One planned block of a received stream, as offsets into the receive buffer (the form the device install takes):
+ * kinds_off is the sender's kind-array base for gpu_let_install_blocks() (which indexes kinds[j0 + q]) and already
+ * includes j0 for gpu_let_install_soa_enqueue() (which indexes kinds[q]); payload_off is this block's first record,
+ * and end_off is the exclusive end of this block's payload; records [j0, j1) of the sender's rcount; their slots
+ * start at slot_base; their links stay in [lo, hi) and an exit becomes exit_to. */
 struct let_install_block {
     long long kinds_off, payload_off, end_off;
     int sender, rcount, j0, j1, slot_base, lo, hi, exit_to;
