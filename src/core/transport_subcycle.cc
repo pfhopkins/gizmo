@@ -42,6 +42,9 @@ extern void hydro_substep_dev_cache_release(void);
 extern int  hydro_substep_dev_cache_is_cells_active(void);
 extern int  hydro_substep_dev_cache_needs_full_ghosts_early(int, int64_t, int, int);
 extern void hydro_substep_dev_cache_set_direct_ghost_recv(int);
+#ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
+extern int  hydro_substep_dev_cache_can_pack_ghosts_device(void);
+#endif
 extern int  hydro_substep_dev_cache_unpack_ghosts_direct(const int *, const char *, int, size_t);
 extern int  hydro_substep_dev_cache_pack_ghosts_device(const int *, char *, int, size_t);
 extern int  hydro_substep_dev_cache_unpack_ghosts_device(const int *, const char *, int, size_t, const int *, int);
@@ -1782,8 +1785,15 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
              * sets defer_out_dl=1 so Dt_Rad_* stays in HBM across all sub-steps. */
             if(All.Transport_Subcycle_N >= 2 && g_substep_geom_active) {
                 transport_substep_kick_hbm_prepare(P, CellP, gizmo_sym_active_indices, n_rows_now);
-                hydro_substep_dev_cache_set_direct_ghost_recv((!g_substep_run_on_host && hydro_substep_dev_cache_is_cells_active()
-                                                               && transport_substep_kick_hbm_is_active()) ? 1 : 0);
+                const int enable_direct_gh = (!g_substep_run_on_host && hydro_substep_dev_cache_is_cells_active()
+                                              && transport_substep_kick_hbm_is_active()) ? 1 : 0;
+                hydro_substep_dev_cache_set_direct_ghost_recv(enable_direct_gh);
+#ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
+                if(enable_direct_gh && ghost_refresh_stride_plan_gpu_direct_ready()
+                   && hydro_substep_dev_cache_can_pack_ghosts_device()) {
+                    ghost_refresh_stride_plan_preupload_device();
+                }
+#endif
             }
         }
         if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}

@@ -3075,53 +3075,64 @@ static int gx_stride_build_host_flat_class(int c_idx)
     return 0;
 }
 
-static void gx_stride_preupload_all_dev_flat(void)
+void ghost_refresh_stride_plan_preupload_device(void)
 {
     if(!g_stride_plan.valid || g_stride_plan.peers.empty() || gizmo_mpi_gpu_direct_enabled() == 0) {return;}
+    if(gizmo_controlled_stop_local_reason() != NULL) {return;}
     const int n_cls = g_stride_plan.n_classes;
     const int n_peers = (int)g_stride_plan.peers.size();
     if(n_cls <= 0 || n_cls > 16) {return;}
 
     /* Eagerly flatten all stride classes on host and batch-upload their device slot maps
      * in ONE gizmo_gpu_copy_to_device_staged_batch() call, eliminating per-class lazy upload
-     * fences during mid-substep ghost exchanges. Strictly honors GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES
-     * and gizmo_device_has_room; any overflow falls back cleanly to lazy gx_stride_ensure_dev_flat(). */
+     * fences during mid-substep ghost exchanges. Invoked only after compact GPU-direct
+     * transport admission so host-only/non-compact steps pay zero device allocation or H2D sync.
+     * Strictly accounts all 16 classes against GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES and
+     * gizmo_device_has_room; any overflow falls back cleanly to lazy gx_stride_ensure_dev_flat(). */
     for(int c = 0; c < n_cls; c++) {
         (void)gx_stride_build_host_flat_class(c);
     }
-    size_t need_tot_bytes = 0, add_dev_bytes = 0;
+    auto compute_budget = [&](size_t &proj_total_out, size_t &add_dev_out, int &n_ready_out) {
+        size_t proj = gx_stride_dev_flat_total_cap_bytes();
+        size_t add  = 0;
+        int n_ready = 0;
+        for(int c = 0; c < n_cls; c++) {
+            if(!g_stride_plan.flat_built[c] || g_stride_plan.dev_flat_built[c]) {continue;}
+            const size_t ns = (size_t)g_stride_plan.send_peer_off[c][(size_t)n_peers];
+            const size_t nr = (size_t)g_stride_plan.recv_peer_off[c][(size_t)n_peers];
+            const size_t sb = ns * sizeof(int), rb = nr * sizeof(int);
+            const size_t cur_sb = g_stride_plan.d_send_flat_cap[c] * sizeof(int);
+            const size_t cur_rb = g_stride_plan.d_recv_flat_cap[c] * sizeof(int);
+            if(ns > g_stride_plan.d_send_flat_cap[c]) {proj = proj - cur_sb + sb; add += sb;}
+            if(nr > g_stride_plan.d_recv_flat_cap[c]) {proj = proj - cur_rb + rb; add += rb;}
+            n_ready++;
+        }
+        proj_total_out = proj;
+        add_dev_out    = add;
+        n_ready_out    = n_ready;
+    };
+    size_t proj_tot_bytes = 0, add_dev_bytes = 0;
     int n_ready_cls = 0;
-    for(int c = 0; c < n_cls; c++) {
-        if(!g_stride_plan.flat_built[c]) {continue;}
-        const size_t ns = (size_t)g_stride_plan.send_peer_off[c][(size_t)n_peers];
-        const size_t nr = (size_t)g_stride_plan.recv_peer_off[c][(size_t)n_peers];
-        const size_t sb = ns * sizeof(int), rb = nr * sizeof(int);
-        const size_t eff_s = (ns > g_stride_plan.d_send_flat_cap[c]) ? sb : (g_stride_plan.d_send_flat_cap[c] * sizeof(int));
-        const size_t eff_r = (nr > g_stride_plan.d_recv_flat_cap[c]) ? rb : (g_stride_plan.d_recv_flat_cap[c] * sizeof(int));
-        need_tot_bytes += eff_s + eff_r;
-        if(ns > g_stride_plan.d_send_flat_cap[c]) {add_dev_bytes += sb;}
-        if(nr > g_stride_plan.d_recv_flat_cap[c]) {add_dev_bytes += rb;}
-        n_ready_cls++;
-    }
+    compute_budget(proj_tot_bytes, add_dev_bytes, n_ready_cls);
     if(n_ready_cls == 0) {return;}
     int fenced = 0;
-    size_t unused_cap_bytes = 0;
-    for(int c = n_cls; c < 16; c++) {
-        unused_cap_bytes += (g_stride_plan.d_send_flat_cap[c] + g_stride_plan.d_recv_flat_cap[c]) * sizeof(int);
-    }
-    if(need_tot_bytes + unused_cap_bytes > GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES) {
-        for(int c = n_cls; c < 16; c++) {
-            if(!gx_stride_free_dev_flat_class(c, fenced)) {return;}
+    if(proj_tot_bytes > GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES) {
+        /* Reclaim retained device maps from any out-of-range or unbuilt class before declining. */
+        for(int c = 0; c < 16; c++) {
+            if(c >= n_cls || !g_stride_plan.flat_built[c]) {
+                if(!gx_stride_free_dev_flat_class(c, fenced)) {return;}
+            }
         }
+        compute_budget(proj_tot_bytes, add_dev_bytes, n_ready_cls);
     }
-    if(need_tot_bytes > GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES) {return;}
+    if(proj_tot_bytes > GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES) {return;}
     if(add_dev_bytes > 0 && !gizmo_device_has_room(add_dev_bytes, 0.5)) {return;}
 
     struct gizmo_gpu_copy_region regs[32];
     int nreg = 0;
     int uploaded_cls[16] = {0};
     for(int c = 0; c < n_cls; c++) {
-        if(!g_stride_plan.flat_built[c]) {continue;}
+        if(!g_stride_plan.flat_built[c] || g_stride_plan.dev_flat_built[c]) {continue;}
         const size_t ns = (size_t)g_stride_plan.send_peer_off[c][(size_t)n_peers];
         const size_t nr = (size_t)g_stride_plan.recv_peer_off[c][(size_t)n_peers];
         if(ns > g_stride_plan.d_send_flat_cap[c]) {
@@ -3313,7 +3324,6 @@ int ghost_refresh_stride_plan_build(const int *slot_stride, int slot_stride_len,
     g_stride_plan.epoch = g_ghost_provenance_epoch;
     g_stride_plan.max_rec_bytes = max_rec_bytes;
     g_stride_plan.seq = 0;
-    gx_stride_preupload_all_dev_flat();
     return 1;
 }
 

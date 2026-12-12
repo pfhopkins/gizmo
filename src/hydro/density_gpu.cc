@@ -950,8 +950,9 @@ extern "C" int hydro_substep_dev_pool_trim_if_idle(void)
 void hydro_substep_host_cache_release(void)
 {
     hydro_substep_dev_cache_release();
+    /* hydro_substep_dev_cache_release() already fenced if g_substep_dev_csr_active != 0;
+     * any retained CSR buffers remaining here are already idle and safe to free unfenced. */
     if(g_substep_dev_offsets || g_substep_dev_neighbors || g_substep_dev_active) {
-        hydro_substep_release_fence_checked(g_substep_dev_cache_release_lbl, "hydro_substep_host_cache_release");
         hydro_substep_dev_csr_free_unfenced();
     }
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
@@ -1138,17 +1139,39 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
 #endif
         return false;
     };
+    auto csr_inc_bytes = [](int want_rows, int64_t want_pairs) -> size_t {
+        size_t b = 0;
+        if(!g_substep_dev_offsets || !g_substep_dev_active || g_substep_dev_csr_rows_cap < want_rows) {
+            b += (size_t)(want_rows + 1) * sizeof(int64_t) + (size_t)want_rows * sizeof(int);
+        }
+        if(!g_substep_dev_neighbors || g_substep_dev_csr_pairs_cap < want_pairs) {
+            b += (size_t)((want_pairs > 0) ? want_pairs : 1) * sizeof(int);
+        }
+        return b;
+    };
+    auto has_room_for_csr = [&](int want_rows, int64_t want_pairs, double frac) -> bool {
+        size_t inc_b = csr_inc_bytes(want_rows, want_pairs);
+        if(inc_b == 0 || gizmo_device_has_room(inc_b, frac)) {return true;}
+#ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
+        bool have_pool = (g_substep_dev_cells != nullptr);
+#ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
+        have_pool = have_pool || (g_substep_dev_geom_cells != nullptr)
+                              || (!g_substep_first_wakeup_live && hydro_substep_first_has_wakeup_dev_pool());
+#endif
+        if(have_pool && hydro_substep_drop_idle_pool_checked("hydro_substep_acquire_trim_pool")) {
+            /* Trim also releases idle retained CSR arrays, so recompute incremental bytes post-trim. */
+            inc_b = csr_inc_bytes(want_rows, want_pairs);
+            return (inc_b == 0 || gizmo_device_has_room(inc_b, frac) != 0);
+        }
+#endif
+        return false;
+    };
     /* prior_cache_bytes are already allocated on device and reflected in live free HBM;
      * check only the incremental CSR allocation against available device headroom. */
     (void)prior_cache_bytes;
     if(n_rows_all > 0) {
-        const size_t all_off_b = (size_t)(n_rows_all + 1) * sizeof(int64_t);
-        const size_t all_ngb_b = (size_t)((n_pairs_all > 0) ? n_pairs_all : 1) * sizeof(int);
-        const size_t all_act_b = (size_t)n_rows_all * sizeof(int);
         const bool worth_full_csr = (n_rows_later > 0) || !hydro_substep_use_host_omp(n_rows_all, n_pairs_all);
-        const size_t inc_all_b = ((!g_substep_dev_offsets || !g_substep_dev_active || g_substep_dev_csr_rows_cap < n_rows_all) ? (all_off_b + all_act_b) : 0)
-                               + ((!g_substep_dev_neighbors || g_substep_dev_csr_pairs_cap < n_pairs_all) ? all_ngb_b : 0);
-        if(worth_full_csr && (inc_all_b == 0 || has_room_or_trim_pool(inc_all_b, 0.5))) {
+        if(worth_full_csr && has_room_for_csr(n_rows_all, n_pairs_all, 0.5)) {
             csr_rows  = n_rows_all;
             csr_pairs = n_pairs_all;
         }
@@ -1162,8 +1185,8 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
     /* Reuse retained CSR device pool when capacity already suffices (eliminating per-step
      * hipMalloc/hipFree round-trips). Separate capacity checks for row vs pair arrays allow
      * independent grow-only retention capped at GIZMO_SUBSTEP_CSR_RETAIN_CAP_BYTES. */
-    const bool need_rows_alloc  = (!g_substep_dev_offsets || !g_substep_dev_active || g_substep_dev_csr_rows_cap < csr_rows);
-    const bool need_pairs_alloc = (!g_substep_dev_neighbors || g_substep_dev_csr_pairs_cap < csr_pairs);
+    bool need_rows_alloc  = (!g_substep_dev_offsets || !g_substep_dev_active || g_substep_dev_csr_rows_cap < csr_rows);
+    bool need_pairs_alloc = (!g_substep_dev_neighbors || g_substep_dev_csr_pairs_cap < csr_pairs);
     if(need_rows_alloc || need_pairs_alloc) {
         /* Previous hydro_substep_dev_cache_release() already fenced if CSR was active;
          * release any undersized arrays before checking headroom so their bytes count as free. */
@@ -1179,8 +1202,8 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
         int alloc_rows_cap = csr_rows;
         int64_t alloc_pairs_cap = (csr_pairs > 0) ? csr_pairs : 1;
         if(need_rows_alloc) {
-            const int grow_r = csr_rows + (csr_rows >> 3);
-            if(grow_r > csr_rows) {alloc_rows_cap = grow_r;}
+            const int64_t grow_r = (int64_t)csr_rows + ((int64_t)csr_rows >> 3);
+            if(grow_r > csr_rows && grow_r <= (int64_t)INT_MAX) {alloc_rows_cap = (int)grow_r;}
         }
         if(need_pairs_alloc && csr_pairs > 0) {
             const int64_t grow_p = csr_pairs + (csr_pairs >> 3);
@@ -1200,19 +1223,20 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
             alloc_act_b = act_bytes;
             alloc_ngb_b = ngb_bytes;
         }
-        size_t inc_bytes = (need_rows_alloc ? (alloc_off_b + alloc_act_b) : 0)
-                         + (need_pairs_alloc ? alloc_ngb_b : 0);
-        if(!has_room_or_trim_pool(inc_bytes, 0.5)) {
+        if(!has_room_for_csr(alloc_rows_cap, alloc_pairs_cap, 0.5)) {
             /* Retry with exact non-overallocated size if headroom tipped over device room. */
             alloc_rows_cap  = csr_rows;
             alloc_pairs_cap = (csr_pairs > 0) ? csr_pairs : 1;
             alloc_off_b = off_bytes;
             alloc_act_b = act_bytes;
             alloc_ngb_b = ngb_bytes;
-            inc_bytes = (need_rows_alloc ? (alloc_off_b + alloc_act_b) : 0)
-                      + (need_pairs_alloc ? alloc_ngb_b : 0);
-            if(!has_room_or_trim_pool(inc_bytes, 0.5)) {return;}
+            if(!has_room_for_csr(alloc_rows_cap, alloc_pairs_cap, 0.5)) {return;}
         }
+        /* Recompute exact byte sizes in case has_room_for_csr() trimmed an idle retained array. */
+        need_rows_alloc  = (!g_substep_dev_offsets || !g_substep_dev_active || g_substep_dev_csr_rows_cap < csr_rows);
+        need_pairs_alloc = (!g_substep_dev_neighbors || g_substep_dev_csr_pairs_cap < csr_pairs);
+        if(!need_rows_alloc) {alloc_rows_cap = csr_rows; alloc_off_b = off_bytes; alloc_act_b = act_bytes;}
+        if(!need_pairs_alloc) {alloc_pairs_cap = (csr_pairs > 0) ? csr_pairs : 1; alloc_ngb_b = ngb_bytes;}
         for(int attempt = 0; attempt < 2; attempt++) {
             const bool cur_need_rows  = (!g_substep_dev_offsets || !g_substep_dev_active || g_substep_dev_csr_rows_cap < csr_rows);
             const bool cur_need_pairs = (!g_substep_dev_neighbors || g_substep_dev_csr_pairs_cap < csr_pairs);

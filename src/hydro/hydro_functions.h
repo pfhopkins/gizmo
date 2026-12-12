@@ -746,6 +746,9 @@ struct transport_substep_local {
 /* transport_substep_out and transport_substep_cell_compact are defined in hydro_pair_types.h */
 
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
+#if defined(COSMIC_RAY_FLUID) || !defined(RT_EVOLVE_FLUX) || defined(RT_M1_SECONDORDER)
+#error "transport_substep_compact_local_view requires explicit first-order M1 RT without COSMIC_RAY_FLUID"
+#endif
 /* Zero-copy L1-cached view of cells[ii] for hydro_substep_cached_compact_kernel:
  * avoids holding 240+ B of ci.Rad_E_gamma_Pred / ci.Rad_Flux_Pred / ci.VelPred live in
  * VGPRs across the entire neighbor loop while staying 100% bit-exact FP64. */
