@@ -114,6 +114,49 @@ int main(int argc, char **argv)
         return 4;
     }
 
+    /* 4. Verify persistent candidate warm-start across rejected 60-step windows (exact deep_orbit pattern):
+     * even when warm_start=false is passed before first publish, Adam accumulates across chunks and publishes! */
+    bool slot1_pub = false;
+    int slot1_chunks = 0;
+    MLNeuralPotential model_s1{};
+    for(int c = 1; c <= 10 && !slot1_pub; c++) {
+        bool sub_ok = ml_engine_submit_async_train(1, samps.data(), N, ctr, vctr, a0, 1.0, 1.0,
+                                                   /*n_adam_steps=*/60, /*lr=*/0.015, /*holdout_tol=*/0.15,
+                                                   /*warm_start=*/false);
+        if(!sub_ok) {
+            fprintf(stderr, "FAIL: slot 1 submit returned false\n");
+            ml_engine_finalize(); Kokkos::finalize(); MPI_Finalize(); return 5;
+        }
+        ml_engine_wait_for_train();
+        slot1_chunks = c;
+        slot1_pub = ml_engine_get_active_model_host(1, model_s1);
+    }
+    printf("PERSIST_CAND published=%d chunks=%d holdout_rel_err=%.4f\n",
+           slot1_pub ? 1 : 0, slot1_chunks, model_s1.holdout_rel_err);
+    if(!slot1_pub || slot1_chunks < 2 || !(model_s1.holdout_rel_err <= 0.15)) {
+        fprintf(stderr, "FAIL: persistent candidate warm-start failed to resume & publish across chunks\n");
+        ml_engine_finalize();
+        Kokkos::finalize();
+        MPI_Finalize();
+        return 5;
+    }
+    /* Verify per-slot device isolation: publishing slot 1 must leave slot 0 at gen=2 on device! */
+    {
+        int abuf = -1;
+        auto dev_pub = ml_engine_get_active_models_device(abuf);
+        auto h_pub = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), dev_pub);
+        printf("DEV_SLOTS slot0_gen=%d slot1_gen=%d\n", h_pub(0).generation, h_pub(1).generation);
+        if(h_pub(0).generation != 2 || h_pub(1).generation != 1) {
+            fprintf(stderr, "FAIL: cross-slot device interference (slot0=%d, slot1=%d)\n",
+                    h_pub(0).generation, h_pub(1).generation);
+            dev_pub = {}; h_pub = {};
+            ml_engine_finalize();
+            Kokkos::finalize();
+            MPI_Finalize();
+            return 6;
+        }
+    }
+
     ml_engine_finalize();
     Kokkos::finalize();
     MPI_Finalize();
@@ -158,4 +201,5 @@ def test_ml_engine_autodiff_and_async_training(tmp_path):
     assert "AUTODIFF" in r_run.stdout
     assert "TRAIN valid=1 gen=1" in r_run.stdout
     assert "WARM_START valid=1 gen=2" in r_run.stdout
-    assert "ML_ENGINE summary: async_jobs=2 busy_skips=0 published=2 rejected=0 adam_steps=1200" in r_run.stdout
+    assert "PERSIST_CAND published=1" in r_run.stdout
+    assert "published=3" in r_run.stdout

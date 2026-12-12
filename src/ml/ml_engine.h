@@ -215,8 +215,10 @@ struct MLForceSample
     double weight;      /* sample weight */
 };
 
-/* Engine lifecycle (call ml_engine_finalize() before gizmo_kokkos_finalize() in main.cc) */
+/* Engine lifecycle (call ml_engine_finalize() before gizmo_kokkos_finalize() in main.cc;
+ * ml_engine_release_device_pools() is non-collective for gizmo_kokkos_finalize()) */
 void ml_engine_init(void);
+void ml_engine_release_device_pools(void);
 void ml_engine_finalize(void);
 
 /* Submit an asynchronous on-device training job for slot_id (0..ML_ENGINE_MAX_SLOTS-1).

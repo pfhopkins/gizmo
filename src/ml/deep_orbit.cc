@@ -1294,7 +1294,17 @@ void ml_deep_orbit_open_windows(void)
                                     (active_neural_pk0.valid != 0) &&
                                     (do_min_image(Vec3<double>{active_neural_pk0.ctr[0], active_neural_pk0.ctr[1], active_neural_pk0.ctr[2]},
                                                   g_peaks[0].ctr).norm() < 0.25 * g_peaks[0].r_max);
-        if(n_peaks > 0 && n_mem >= 32) {
+        static long long g_neural_win_count = 0;
+        g_neural_win_count++;
+        const double ctr_drift = use_neural_pk0
+            ? do_min_image(Vec3<double>{active_neural_pk0.ctr[0], active_neural_pk0.ctr[1], active_neural_pk0.ctr[2]},
+                           g_peaks[0].ctr).norm()
+            : 1.0e30;
+        const bool need_neural_train = (!use_neural_pk0) ||
+            (active_neural_pk0.holdout_rel_err > 0.12) ||
+            (ctr_drift > 0.05 * g_peaks[0].r_max) ||
+            ((g_neural_win_count & 15) == 0);
+        if(n_peaks > 0 && n_mem >= 32 && need_neural_train) {
             const LearnedPeak &pk0 = g_peaks[0];
             std::vector<MLForceSample> sbuf;
             sbuf.reserve(std::min(n_mem, 512));

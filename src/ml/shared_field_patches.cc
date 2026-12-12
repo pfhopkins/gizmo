@@ -248,6 +248,8 @@ static double    g_ema_acc[6][ML_SFP_MAX_LEVELS];
 static long long g_ema_seen[6][ML_SFP_MAX_LEVELS] = {{0}};
 static bool      g_ema_init = false;
 static long long g_sel_calls = 0;
+static long long g_consec_zero_patch_steps = 0;
+static int       g_last_zero_elig = 0;
 static double    g_time_sel           = 0.0;
 static double    g_time_fit           = 0.0;
 static double    g_time_fb            = 0.0;
@@ -389,99 +391,169 @@ static inline double particle_h_soft(int i)
     return h;
 }
 
+/* On-the-fly monomial evaluation at a single point u: evaluates psi(u), grad_u(psi)[3],
+ * and Hess_u(psi)[6] directly against coef[34] using only 15 stack doubles (120 B) —
+ * eliminates the 2,720 B Pval/G/H thread-local stack arrays that caused 6.1 KB CUDA frames! */
 KOKKOS_INLINE_FUNCTION
-static void eval_basis_point_dev(const double u[3],
-                                 const SfpMonosPOD &monos,
-                                 double Pval[ML_SFP_N_PARAMS],
-                                 double G[3][ML_SFP_N_PARAMS],
-                                 double H[6][ML_SFP_N_PARAMS])
+static void eval_poly_and_derivs_dev(const double u[3],
+                                     const SfpMonosPOD &monos,
+                                     const double *coef,
+                                     double &psi_out,
+                                     double ap_out[3],
+                                     double hp_out[6])
+{
+    const double px[5] = {1.0, u[0], u[0]*u[0], u[0]*u[0]*u[0], u[0]*u[0]*u[0]*u[0]};
+    const double py[5] = {1.0, u[1], u[1]*u[1], u[1]*u[1]*u[1], u[1]*u[1]*u[1]*u[1]};
+    const double pz[5] = {1.0, u[2], u[2]*u[2], u[2]*u[2]*u[2], u[2]*u[2]*u[2]*u[2]};
+    double psi = 0.0;
+    double a0 = 0.0, a1 = 0.0, a2 = 0.0;
+    double h0 = 0.0, h1 = 0.0, h2 = 0.0, h3 = 0.0, h4 = 0.0, h5 = 0.0;
+    for(int c = 0; c < ML_SFP_N_PARAMS; c++) {
+        const double w = coef[c];
+        const int i = monos.i[c], j = monos.j[c], k = monos.k[c];
+        psi += w * (px[i] * py[j] * pz[k]);
+        if(i >= 1) {a0 += w * ((double)i * px[i-1] * py[j] * pz[k]);}
+        if(j >= 1) {a1 += w * ((double)j * px[i] * py[j-1] * pz[k]);}
+        if(k >= 1) {a2 += w * ((double)k * px[i] * py[j] * pz[k-1]);}
+        if(i >= 2) {h0 += w * ((double)(i*(i-1)) * px[i-2] * py[j] * pz[k]);}
+        if(j >= 2) {h1 += w * ((double)(j*(j-1)) * px[i] * py[j-2] * pz[k]);}
+        if(k >= 2) {h2 += w * ((double)(k*(k-1)) * px[i] * py[j] * pz[k-2]);}
+        if(i >= 1 && j >= 1) {h3 += w * ((double)(i*j) * px[i-1] * py[j-1] * pz[k]);}
+        if(i >= 1 && k >= 1) {h4 += w * ((double)(i*k) * px[i-1] * py[j] * pz[k-1]);}
+        if(j >= 1 && k >= 1) {h5 += w * ((double)(j*k) * px[i] * py[j-1] * pz[k-1]);}
+    }
+    psi_out = psi;
+    ap_out[0] = a0; ap_out[1] = a1; ap_out[2] = a2;
+    hp_out[0] = h0; hp_out[1] = h1; hp_out[2] = h2;
+    hp_out[3] = h3; hp_out[4] = h4; hp_out[5] = h5;
+}
+
+KOKKOS_INLINE_FUNCTION
+static void fill_basis_gh_scratch(const double u[3], const SfpMonosPOD &monos,
+                                  double *G_scr, double *H_scr)
 {
     const double px[5] = {1.0, u[0], u[0]*u[0], u[0]*u[0]*u[0], u[0]*u[0]*u[0]*u[0]};
     const double py[5] = {1.0, u[1], u[1]*u[1], u[1]*u[1]*u[1], u[1]*u[1]*u[1]*u[1]};
     const double pz[5] = {1.0, u[2], u[2]*u[2], u[2]*u[2]*u[2], u[2]*u[2]*u[2]*u[2]};
     for(int c = 0; c < ML_SFP_N_PARAMS; c++) {
         const int i = monos.i[c], j = monos.j[c], k = monos.k[c];
-        Pval[c] = px[i] * py[j] * pz[k];
-        G[0][c] = (i >= 1) ? ((double)i * px[i-1] * py[j] * pz[k]) : 0.0;
-        G[1][c] = (j >= 1) ? ((double)j * px[i] * py[j-1] * pz[k]) : 0.0;
-        G[2][c] = (k >= 1) ? ((double)k * px[i] * py[j] * pz[k-1]) : 0.0;
-        H[0][c] = (i >= 2) ? ((double)(i*(i-1)) * px[i-2] * py[j] * pz[k]) : 0.0;
-        H[1][c] = (j >= 2) ? ((double)(j*(j-1)) * px[i] * py[j-2] * pz[k]) : 0.0;
-        H[2][c] = (k >= 2) ? ((double)(k*(k-1)) * px[i] * py[j] * pz[k-2]) : 0.0;
-        H[3][c] = (i >= 1 && j >= 1) ? ((double)(i*j) * px[i-1] * py[j-1] * pz[k]) : 0.0;
-        H[4][c] = (i >= 1 && k >= 1) ? ((double)(i*k) * px[i-1] * py[j] * pz[k-1]) : 0.0;
-        H[5][c] = (j >= 1 && k >= 1) ? ((double)(j*k) * px[i] * py[j-1] * pz[k-1]) : 0.0;
+        G_scr[0 * ML_SFP_N_PARAMS + c] = (i >= 1) ? ((double)i * px[i-1] * py[j] * pz[k]) : 0.0;
+        G_scr[1 * ML_SFP_N_PARAMS + c] = (j >= 1) ? ((double)j * px[i] * py[j-1] * pz[k]) : 0.0;
+        G_scr[2 * ML_SFP_N_PARAMS + c] = (k >= 1) ? ((double)k * px[i] * py[j] * pz[k-1]) : 0.0;
+        H_scr[0 * ML_SFP_N_PARAMS + c] = (i >= 2) ? ((double)(i*(i-1)) * px[i-2] * py[j] * pz[k]) : 0.0;
+        H_scr[1 * ML_SFP_N_PARAMS + c] = (j >= 2) ? ((double)(j*(j-1)) * px[i] * py[j-2] * pz[k]) : 0.0;
+        H_scr[2 * ML_SFP_N_PARAMS + c] = (k >= 2) ? ((double)(k*(k-1)) * px[i] * py[j] * pz[k-2]) : 0.0;
+        H_scr[3 * ML_SFP_N_PARAMS + c] = (i >= 1 && j >= 1) ? ((double)(i*j) * px[i-1] * py[j-1] * pz[k]) : 0.0;
+        H_scr[4 * ML_SFP_N_PARAMS + c] = (i >= 1 && k >= 1) ? ((double)(i*k) * px[i-1] * py[j] * pz[k-1]) : 0.0;
+        H_scr[5 * ML_SFP_N_PARAMS + c] = (j >= 1 && k >= 1) ? ((double)(j*k) * px[i] * py[j-1] * pz[k-1]) : 0.0;
     }
 }
 
-/* Device-callable symmetric 34x34 cyclic Jacobi eigensolver operating on team scratch memory. */
-template <class ScratchMat>
+/* Team-parallel symmetric 34x34 cyclic Jacobi eigensolver operating in team scratch memory. */
+template <class TeamMemberT, class ScratchMat>
 KOKKOS_INLINE_FUNCTION
-static bool solve_spd_jacobi_dev(ScratchMat &A, ScratchMat &V,
-                                 const double ATb[ML_SFP_N_PARAMS],
-                                 double coef[ML_SFP_N_PARAMS])
+static bool solve_spd_jacobi_team(const TeamMemberT &team,
+                                  ScratchMat &A, ScratchMat &V,
+                                  const double *ATb,
+                                  double *rot_scr,
+                                  double *y_scr,
+                                  double *coef_out)
 {
     constexpr int N = ML_SFP_N_PARAMS;
-    for(int i = 0; i < N; i++) {
-        for(int j = 0; j < N; j++) {
-            V(i, j) = (i == j) ? 1.0 : 0.0;
-        }
-    }
+    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, N), [&](const int i) {
+        for(int j = 0; j < N; j++) {V(i, j) = (i == j) ? 1.0 : 0.0;}
+    });
+    team.team_barrier();
+
     for(int sweep = 0; sweep < 16; sweep++) {
-        double off_max = 0.0;
+        Kokkos::single(Kokkos::PerTeam(team), [&]() {rot_scr[3] = 0.0;});
+        team.team_barrier();
         for(int p = 0; p < N - 1; p++) {
             for(int q = p + 1; q < N; q++) {
-                const double apq = A(p, q);
-                const double aabs = fabs(apq);
-                if(aabs > off_max) {off_max = aabs;}
-                if(aabs <= 1.0e-15 * (fabs(A(p, p)) + fabs(A(q, q)))) {continue;}
-                const double tau = (A(q, q) - A(p, p)) / (2.0 * apq);
-                const double t = (tau >= 0.0) ? (1.0 / (tau + sqrt(1.0 + tau*tau)))
-                                              : (-1.0 / (-tau + sqrt(1.0 + tau*tau)));
-                const double c = 1.0 / sqrt(1.0 + t*t);
-                const double s = t * c;
-                A(p, p) -= t * apq;
-                A(q, q) += t * apq;
-                A(p, q) = A(q, p) = 0.0;
-                for(int r = 0; r < N; r++) {
-                    if(r != p && r != q) {
-                        const double arp = A(r, p), arq = A(r, q);
-                        A(r, p) = A(p, r) = c * arp - s * arq;
-                        A(r, q) = A(q, r) = s * arp + c * arq;
+                Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                    const double apq = A(p, q);
+                    const double aabs = fabs(apq);
+                    if(aabs > rot_scr[3]) {rot_scr[3] = aabs;}
+                    if(aabs <= 1.0e-15 * (fabs(A(p, p)) + fabs(A(q, q)))) {
+                        rot_scr[2] = 1.0;
+                    } else {
+                        const double tau = (A(q, q) - A(p, p)) / (2.0 * apq);
+                        const double t = (tau >= 0.0) ? (1.0 / (tau + sqrt(1.0 + tau*tau)))
+                                                      : (-1.0 / (-tau + sqrt(1.0 + tau*tau)));
+                        const double c = 1.0 / sqrt(1.0 + t*t);
+                        const double s = t * c;
+                        A(p, p) -= t * apq;
+                        A(q, q) += t * apq;
+                        A(p, q) = A(q, p) = 0.0;
+                        rot_scr[0] = c;
+                        rot_scr[1] = s;
+                        rot_scr[2] = 0.0;
                     }
-                    const double vrp = V(r, p), vrq = V(r, q);
-                    V(r, p) = c * vrp - s * vrq;
-                    V(r, q) = s * vrp + c * vrq;
+                });
+                team.team_barrier();
+                const int do_rot = (rot_scr[2] < 0.5) ? 1 : 0;
+                if(do_rot) {
+                    const double c = rot_scr[0];
+                    const double s = rot_scr[1];
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, N), [&](const int r) {
+                        if(r != p && r != q) {
+                            const double arp = A(r, p), arq = A(r, q);
+                            A(r, p) = A(p, r) = c * arp - s * arq;
+                            A(r, q) = A(q, r) = s * arp + c * arq;
+                        }
+                        const double vrp = V(r, p), vrq = V(r, q);
+                        V(r, p) = c * vrp - s * vrq;
+                        V(r, q) = s * vrp + c * vrq;
+                    });
                 }
+                team.team_barrier();
             }
         }
-        if(off_max <= 1.0e-14) {break;}
+        const double sweep_off = rot_scr[3];
+        team.team_barrier();
+        if(sweep_off <= 1.0e-14) {break;}
     }
 
-    double lam_max = 0.0, lam_min = 1.0e300;
-    for(int i = 0; i < N; i++) {
-        const double d = A(i, i);
-        if(!isfinite(d)) {return false;}
-        if(d > lam_max) {lam_max = d;}
-        if(d < lam_min) {lam_min = d;}
-    }
-    if(!(lam_max > 1.0e-30) || !(lam_min > 0.0)) {return false;}
-    const double cond = sqrt(lam_max / lam_min);
-    if(!isfinite(cond) || cond >= ML_SFP_COND_MAX) {return false;}
+    Kokkos::single(Kokkos::PerTeam(team), [&]() {
+        double lam_max = 0.0, lam_min = 1.0e300;
+        bool ok = true;
+        for(int i = 0; i < N; i++) {
+            const double d = A(i, i);
+            if(!isfinite(d)) {ok = false; break;}
+            if(d > lam_max) {lam_max = d;}
+            if(d < lam_min) {lam_min = d;}
+        }
+        if(ok && (!(lam_max > 1.0e-30) || !(lam_min > 0.0))) {ok = false;}
+        if(ok) {
+            const double cond = sqrt(lam_max / lam_min);
+            if(!isfinite(cond) || cond >= ML_SFP_COND_MAX) {ok = false;}
+        }
+        rot_scr[2] = ok ? 1.0 : 0.0;
+    });
+    team.team_barrier();
+    if(rot_scr[2] < 0.5) {return false;}
 
-    double y[N];
-    for(int k = 0; k < N; k++) {
+    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, N), [&](const int k) {
         double dot = 0.0;
         for(int i = 0; i < N; i++) {dot += V(i, k) * ATb[i];}
-        y[k] = dot / A(k, k);
-    }
-    for(int i = 0; i < N; i++) {
+        y_scr[k] = dot / A(k, k);
+    });
+    team.team_barrier();
+
+    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, N), [&](const int i) {
         double s = 0.0;
-        for(int k = 0; k < N; k++) {s += V(i, k) * y[k];}
-        if(!isfinite(s)) {return false;}
-        coef[i] = s;
-    }
-    return true;
+        for(int k = 0; k < N; k++) {s += V(i, k) * y_scr[k];}
+        coef_out[i] = s;
+    });
+    team.team_barrier();
+
+    Kokkos::single(Kokkos::PerTeam(team), [&]() {
+        bool ok = true;
+        for(int i = 0; i < N; i++) {if(!isfinite(coef_out[i])) {ok = false; break;}}
+        rot_scr[2] = ok ? 1.0 : 0.0;
+    });
+    team.team_barrier();
+    return (rot_scr[2] > 0.5);
 }
 
 } // anonymous namespace
@@ -519,6 +591,7 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
     };
 
     g_keys.clear();
+    bool has_gas = false;
     for(int ii = 0; ii < n_act; ii++) {
         const int i = ActiveParticleList[ii];
         if(processed_flag[i]) {continue;}
@@ -529,6 +602,7 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
 #endif
         const double h = particle_h_soft(i);
         if(!(h > 0.0) || !std::isfinite(h)) {continue;}
+        if(P[i].Type == 0) {has_gas = true;}
         const int qh = (int)floor(4.0 * log2(h));
         const double dx = ML_SFP_PATCH_FRAC * ldexp(kPow2Quarter[qh & 3], qh >> 2);
         const double inv_dx = 1.0 / dx;
@@ -549,6 +623,24 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
     if(n_elig < ML_SFP_MIN_POP) {
         g_pending.unpatched = (long long)n_elig;
         g_pending.t_sel = timediff(t0, my_second());
+        return;
+    }
+
+    /* Adaptive sparse-regime skip: if L0 produced 0 patches across >=16 consecutive qualifying
+     * large collisionless steps and the eligible population hasn't surged materially, skip L0's
+     * O(N log N) sort on 15/16 steps. Never skip when eligible Type-0 gas cells are present. */
+    if(has_gas || (g_last_zero_elig > 0 && n_elig > 2 * g_last_zero_elig)) {g_consec_zero_patch_steps = 0;}
+    if(!has_gas && g_consec_zero_patch_steps >= 16 && ((g_sel_calls + 1) & 15) != 0) {
+        g_pending.unpatched = (long long)n_elig;
+#if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
+        for(const auto &k : g_keys) {
+            if(P[k.pidx].Type != 0) {g_sp_candidates.push_back(k.pidx);}
+        }
+#endif
+        g_pending.t_sel = timediff(t0, my_second());
+#if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
+        ml_sfp_sparse_select(g_sp_candidates, processed_flag);
+#endif
         return;
     }
 
@@ -656,6 +748,13 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
             if(P[k.pidx].Type != 0) {g_sp_candidates.push_back(k.pidx);}
         }
 #endif
+    }
+    if(g_patches.empty()) {
+        if(!has_gas && n_elig >= 2048) {g_consec_zero_patch_steps++; g_last_zero_elig = n_elig;}
+        else {g_consec_zero_patch_steps = 0; g_last_zero_elig = 0;}
+    } else {
+        g_consec_zero_patch_steps = 0;
+        g_last_zero_elig = 0;
     }
     g_pending.t_sel = timediff(t0, my_second());
 #if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
@@ -778,10 +877,11 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
     using ScratchMat = Kokkos::View<double[ML_SFP_N_PARAMS][ML_SFP_N_PARAMS],
                                     SfpExecSpace::scratch_memory_space,
                                     Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-    using ScratchVec = Kokkos::View<double[64],
+    using ScratchBuf = Kokkos::View<double*,
                                     SfpExecSpace::scratch_memory_space,
                                     Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-    const size_t shmem_bytes = 2 * ScratchMat::shmem_size() + ScratchVec::shmem_size();
+    constexpr int VEC_SCR_N = 64 + 2 * ML_SFP_N_PARAMS + 4 + 9 * ML_SFP_N_PARAMS;
+    const size_t shmem_bytes = 2 * ScratchMat::shmem_size() + ScratchBuf::shmem_size(VEC_SCR_N);
     TeamPolicy policy(exec, n_patches, Kokkos::AUTO);
     policy.set_scratch_size(0, Kokkos::PerTeam(shmem_bytes));
 
@@ -789,20 +889,25 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
         const int p = team.league_rank();
         ScratchMat ATA(team.team_scratch(0));
         ScratchMat V(team.team_scratch(0));
-        ScratchVec shared(team.team_scratch(0)); /* [0..33]=coef, [34..36]=da_dlnh, [37]=lnh_bar, [38]=phi0,
-                                                  * [39..50]=j_coef[3][4], [51..53]=v_bar, [54]=d_sink0,
-                                                  * [55..57]=xyz_sink0, [58]=has_any_sink, [59]=accepted, [60]=jerk_ok */
+        ScratchBuf vec(team.team_scratch(0), VEC_SCR_N);
+        double *shared  = vec.data();
+        double *ATb_scr = shared + 64;
+        double *y_scr   = ATb_scr + ML_SFP_N_PARAMS;
+        double *rot_scr = y_scr + ML_SFP_N_PARAMS;
+        double *G_scr   = rot_scr + 4;
+        double *H_scr   = G_scr + 3 * ML_SFP_N_PARAMS;
 
         const SfpPatchMeta pm = sub_d_meta(p);
         const int a_off = p * ML_SFP_N_ANCH;
 
-        Kokkos::single(Kokkos::PerTeam(team), [&]() {
-            double ATb[ML_SFP_N_PARAMS];
-            for(int i = 0; i < ML_SFP_N_PARAMS; i++) {
-                ATb[i] = 0.0;
-                for(int j = 0; j < ML_SFP_N_PARAMS; j++) {ATA(i, j) = 0.0;}
-            }
+        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ML_SFP_N_PARAMS), [&](const int i) {
+            ATb_scr[i] = 0.0;
+            shared[i] = 0.0;
+            for(int j = 0; j < ML_SFP_N_PARAMS; j++) {ATA(i, j) = 0.0;}
+        });
+        team.team_barrier();
 
+        Kokkos::single(Kokkos::PerTeam(team), [&]() {
             double a_rms2 = 0.0, T_rms2 = 0.0;
             int rej_reason = 0;
             for(int a = 0; a < ML_SFP_N_ANCH; a++) {
@@ -814,8 +919,8 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
                 a_rms2 += an2;
                 T_rms2 += tn2;
             }
-            const double a_rms = sqrt(fmax(a_rms2 / (double)ML_SFP_N_ANCH, 1.0e-30));
-            const double T_rms = sqrt(fmax(T_rms2 / (double)ML_SFP_N_ANCH, 1.0e-30));
+            shared[61] = sqrt(fmax(a_rms2 / (double)ML_SFP_N_ANCH, 1.0e-30));
+            shared[62] = sqrt(fmax(T_rms2 / (double)ML_SFP_N_ANCH, 1.0e-30));
 
             const double d_sink0 = sub_d_anch(a_off).d_sink;
             const double xyz_sink0[3] = {sub_d_anch(a_off).xyz_sink[0], sub_d_anch(a_off).xyz_sink[1], sub_d_anch(a_off).xyz_sink[2]};
@@ -838,48 +943,67 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
                 if(!sink_ok) {rej_reason = 2;}
             }
 #endif
+            shared[54] = d_sink0;
+            shared[55] = xyz_sink0[0]; shared[56] = xyz_sink0[1]; shared[57] = xyz_sink0[2];
+            shared[58] = (double)has_any_sink;
+            shared[63] = (double)rej_reason;
+        });
+        team.team_barrier();
 
-            double coef[ML_SFP_N_PARAMS];
-            for(int c = 0; c < ML_SFP_N_PARAMS; c++) {coef[c] = 0.0;}
-            if(rej_reason == 0) {
-                for(int a = 0; a < ML_SFP_N_FIT; a++) {
-                    const SfpAnchorRec &ar = sub_d_anch(a_off + a);
+        if(shared[63] < 0.5) {
+            for(int a = 0; a < ML_SFP_N_FIT; a++) {
+                const SfpAnchorRec ar = sub_d_anch(a_off + a);
+                Kokkos::single(Kokkos::PerTeam(team), [&]() {
                     double drel[3];
                     sfp_min_image_dev(ar.pos, pm.x0, box_x, box_y, box_z, is_periodic, drel);
                     const double u[3] = {drel[0]*pm.inv_scale, drel[1]*pm.inv_scale, drel[2]*pm.inv_scale};
-                    double Pval[ML_SFP_N_PARAMS], G[3][ML_SFP_N_PARAMS], H[6][ML_SFP_N_PARAMS];
-                    eval_basis_point_dev(u, monos, Pval, G, H);
-
-                    const double tid_rhs[6] = {
-                        0.5 * pm.scale * (ar.tid[0] + ar.T_self),
-                        0.5 * pm.scale * (ar.tid[1] + ar.T_self),
-                        0.5 * pm.scale * (ar.tid[2] + ar.T_self),
-                        0.5 * pm.scale *  ar.tid[3],
-                        0.5 * pm.scale *  ar.tid[4],
-                        0.5 * pm.scale *  ar.tid[5]
-                    };
+                    fill_basis_gh_scratch(u, monos, G_scr, H_scr);
+                });
+                team.team_barrier();
+                const double tid_rhs[6] = {
+                    0.5 * pm.scale * (ar.tid[0] + ar.T_self),
+                    0.5 * pm.scale * (ar.tid[1] + ar.T_self),
+                    0.5 * pm.scale * (ar.tid[2] + ar.T_self),
+                    0.5 * pm.scale *  ar.tid[3],
+                    0.5 * pm.scale *  ar.tid[4],
+                    0.5 * pm.scale *  ar.tid[5]
+                };
+                Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ML_SFP_N_PARAMS), [&](const int c1) {
                     for(int r = 0; r < 3; r++) {
-                        for(int c1 = 0; c1 < ML_SFP_N_PARAMS; c1++) {
-                            const double g1 = G[r][c1];
-                            if(g1 == 0.0) {continue;}
-                            ATb[c1] += g1 * ar.acc[r];
-                            for(int c2 = c1; c2 < ML_SFP_N_PARAMS; c2++) {ATA(c1, c2) += g1 * G[r][c2];}
+                        const double g1 = G_scr[r * ML_SFP_N_PARAMS + c1];
+                        if(g1 == 0.0) {continue;}
+                        ATb_scr[c1] += g1 * ar.acc[r];
+                        for(int c2 = c1; c2 < ML_SFP_N_PARAMS; c2++) {
+                            ATA(c1, c2) += g1 * G_scr[r * ML_SFP_N_PARAMS + c2];
                         }
                     }
                     for(int r = 0; r < 6; r++) {
-                        for(int c1 = 0; c1 < ML_SFP_N_PARAMS; c1++) {
-                            const double h1 = 0.5 * H[r][c1];
-                            if(h1 == 0.0) {continue;}
-                            ATb[c1] += h1 * tid_rhs[r];
-                            for(int c2 = c1; c2 < ML_SFP_N_PARAMS; c2++) {ATA(c1, c2) += h1 * (0.5 * H[r][c2]);}
+                        const double h1 = 0.5 * H_scr[r * ML_SFP_N_PARAMS + c1];
+                        if(h1 == 0.0) {continue;}
+                        ATb_scr[c1] += h1 * tid_rhs[r];
+                        for(int c2 = c1; c2 < ML_SFP_N_PARAMS; c2++) {
+                            ATA(c1, c2) += h1 * (0.5 * H_scr[r * ML_SFP_N_PARAMS + c2]);
                         }
                     }
-                }
-                for(int c1 = 0; c1 < ML_SFP_N_PARAMS; c1++) {
-                    for(int c2 = 0; c2 < c1; c2++) {ATA(c1, c2) = ATA(c2, c1);}
-                }
-                if(!solve_spd_jacobi_dev(ATA, V, ATb, coef)) {rej_reason = 3;}
+                });
+                team.team_barrier();
             }
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ML_SFP_N_PARAMS), [&](const int c1) {
+                for(int c2 = 0; c2 < c1; c2++) {ATA(c1, c2) = ATA(c2, c1);}
+            });
+            team.team_barrier();
+
+            const bool jac_ok = solve_spd_jacobi_team(team, ATA, V, ATb_scr, rot_scr, y_scr, shared);
+            Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                if(!jac_ok) {shared[63] = 3.0;}
+            });
+            team.team_barrier();
+        }
+
+        Kokkos::single(Kokkos::PerTeam(team), [&]() {
+            int rej_reason = (int)(shared[63] + 0.5);
+            const double a_rms = shared[61];
+            const double T_rms = shared[62];
 
             /* Row (g): Type-0 gas linear da/d(ln h) across quarter-octave softening bin */
             double lnh_bar = 0.0;
@@ -909,13 +1033,8 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
                         double drel[3];
                         sfp_min_image_dev(ar.pos, pm.x0, box_x, box_y, box_z, is_periodic, drel);
                         const double u[3] = {drel[0]*pm.inv_scale, drel[1]*pm.inv_scale, drel[2]*pm.inv_scale};
-                        double Pval[ML_SFP_N_PARAMS], G[3][ML_SFP_N_PARAMS], H[6][ML_SFP_N_PARAMS];
-                        eval_basis_point_dev(u, monos, Pval, G, H);
-                        double ap[3] = {0.0, 0.0, 0.0};
-                        for(int c = 0; c < ML_SFP_N_PARAMS; c++) {
-                            const double w = coef[c];
-                            ap[0] += G[0][c] * w; ap[1] += G[1][c] * w; ap[2] += G[2][c] * w;
-                        }
+                        double psi_t = 0.0, ap[3], hp_t[6];
+                        eval_poly_and_derivs_dev(u, monos, shared, psi_t, ap, hp_t);
                         const double dl = lnh_a[a] - lnh_bar;
                         for(int q = 0; q < 3; q++) {da_dlnh[q] += dl * (ar.acc[q] - ap[q]);}
                     }
@@ -934,10 +1053,8 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
                     double drel[3];
                     sfp_min_image_dev(ar.pos, pm.x0, box_x, box_y, box_z, is_periodic, drel);
                     const double u[3] = {drel[0]*pm.inv_scale, drel[1]*pm.inv_scale, drel[2]*pm.inv_scale};
-                    double Pval[ML_SFP_N_PARAMS], G[3][ML_SFP_N_PARAMS], H[6][ML_SFP_N_PARAMS];
-                    eval_basis_point_dev(u, monos, Pval, G, H);
-                    double psi = 0.0;
-                    for(int c = 0; c < ML_SFP_N_PARAMS; c++) {psi += Pval[c] * coef[c];}
+                    double psi = 0.0, ap_t[3], hp_t[6];
+                    eval_poly_and_derivs_dev(u, monos, shared, psi, ap_t, hp_t);
                     phi0_sum += (ar.phi + ar.phi_self) + pm.scale * psi;
                     phi_rms2 += ar.phi * ar.phi;
                 }
@@ -948,10 +1065,8 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
                     double drel[3];
                     sfp_min_image_dev(ar.pos, pm.x0, box_x, box_y, box_z, is_periodic, drel);
                     const double u[3] = {drel[0]*pm.inv_scale, drel[1]*pm.inv_scale, drel[2]*pm.inv_scale};
-                    double Pval[ML_SFP_N_PARAMS], G[3][ML_SFP_N_PARAMS], H[6][ML_SFP_N_PARAMS];
-                    eval_basis_point_dev(u, monos, Pval, G, H);
-                    double psi = 0.0;
-                    for(int c = 0; c < ML_SFP_N_PARAMS; c++) {psi += Pval[c] * coef[c];}
+                    double psi = 0.0, ap_t[3], hp_t[6];
+                    eval_poly_and_derivs_dev(u, monos, shared, psi, ap_t, hp_t);
                     const double phi_pred = (phi0 - pm.scale * psi) - ar.phi_self;
                     const double ep = fabs(phi_pred - ar.phi) / phi_rms;
                     if(!isfinite(ep) || ep > ML_SFP_ACC_TOL) {holdout_fail_mask |= 1u; break;}
@@ -1062,15 +1177,8 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
                     double drel[3];
                     sfp_min_image_dev(ar.pos, pm.x0, box_x, box_y, box_z, is_periodic, drel);
                     const double u[3] = {drel[0]*pm.inv_scale, drel[1]*pm.inv_scale, drel[2]*pm.inv_scale};
-                    double Pval[ML_SFP_N_PARAMS], G[3][ML_SFP_N_PARAMS], H[6][ML_SFP_N_PARAMS];
-                    eval_basis_point_dev(u, monos, Pval, G, H);
-
-                    double ap[3] = {0.0, 0.0, 0.0}, hp[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-                    for(int c = 0; c < ML_SFP_N_PARAMS; c++) {
-                        const double w = coef[c];
-                        ap[0] += G[0][c] * w; ap[1] += G[1][c] * w; ap[2] += G[2][c] * w;
-                        for(int r = 0; r < 6; r++) {hp[r] += H[r][c] * w;}
-                    }
+                    double psi_t = 0.0, ap[3], hp[6];
+                    eval_poly_and_derivs_dev(u, monos, shared, psi_t, ap, hp);
                     if(pm.ptype == 0) {
                         const double dl = log(fmax(ar.h_soft, 1.0e-30)) - lnh_bar;
                         ap[0] += da_dlnh[0] * dl; ap[1] += da_dlnh[1] * dl; ap[2] += da_dlnh[2] * dl;
@@ -1100,45 +1208,32 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
             pr.jerk_ok = jerk_ok;
             sub_d_res(p) = pr;
 
-            for(int c = 0; c < ML_SFP_N_PARAMS; c++) {shared(c) = coef[c];}
-            shared(34) = da_dlnh[0]; shared(35) = da_dlnh[1]; shared(36) = da_dlnh[2];
-            shared(37) = lnh_bar;
-            shared(38) = phi0;
+            shared[34] = da_dlnh[0]; shared[35] = da_dlnh[1]; shared[36] = da_dlnh[2];
+            shared[37] = lnh_bar;
+            shared[38] = phi0;
             for(int q = 0; q < 3; q++) {
-                for(int r = 0; r < 4; r++) {shared(39 + q * 4 + r) = j_coef[q][r];}
+                for(int r = 0; r < 4; r++) {shared[39 + q * 4 + r] = j_coef[q][r];}
             }
-            shared(51) = v_bar[0]; shared(52) = v_bar[1]; shared(53) = v_bar[2];
-            shared(54) = d_sink0;
-            shared(55) = xyz_sink0[0]; shared(56) = xyz_sink0[1]; shared(57) = xyz_sink0[2];
-            shared(58) = (double)has_any_sink;
-            shared(59) = (double)pr.accepted;
-            shared(60) = (double)jerk_ok;
+            shared[51] = v_bar[0]; shared[52] = v_bar[1]; shared[53] = v_bar[2];
+            shared[59] = (double)pr.accepted;
+            shared[60] = (double)jerk_ok;
         });
 
         team.team_barrier();
-        volatile int accepted_gate = (shared(59) > 0.5) ? 1 : 0;
+        volatile int accepted_gate = (shared[59] > 0.5) ? 1 : 0;
         if(accepted_gate) {
-            volatile int jerk_ok_i = (shared(60) > 0.5) ? 1 : 0;
-            volatile int has_sink_i = (shared(58) > 0.5) ? 1 : 0;
+            volatile int jerk_ok_i = (shared[60] > 0.5) ? 1 : 0;
+            volatile int has_sink_i = (shared[58] > 0.5) ? 1 : 0;
             Kokkos::parallel_for(Kokkos::TeamThreadRange(team, pm.skip_cnt), [&](const int k) {
                 const SfpTargetIn &ti = sub_d_tin(pm.skip_off + k);
                 double drel[3];
                 sfp_min_image_dev(ti.pos, pm.x0, box_x, box_y, box_z, is_periodic, drel);
                 const double u[3] = {drel[0]*pm.inv_scale, drel[1]*pm.inv_scale, drel[2]*pm.inv_scale};
-                double Pval[ML_SFP_N_PARAMS], G[3][ML_SFP_N_PARAMS], H[6][ML_SFP_N_PARAMS];
-                eval_basis_point_dev(u, monos, Pval, G, H);
-
-                double ap[3] = {0.0, 0.0, 0.0}, hp[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-                double psi = 0.0;
-                for(int c = 0; c < ML_SFP_N_PARAMS; c++) {
-                    const double w = shared(c);
-                    psi += Pval[c] * w;
-                    ap[0] += G[0][c] * w; ap[1] += G[1][c] * w; ap[2] += G[2][c] * w;
-                    for(int r = 0; r < 6; r++) {hp[r] += H[r][c] * w;}
-                }
+                double psi = 0.0, ap[3], hp[6];
+                eval_poly_and_derivs_dev(u, monos, shared, psi, ap, hp);
                 if(pm.ptype == 0) {
-                    const double dl = log(fmax(ti.h_soft, 1.0e-30)) - shared(37);
-                    ap[0] += shared(34) * dl; ap[1] += shared(35) * dl; ap[2] += shared(36) * dl;
+                    const double dl = log(fmax(ti.h_soft, 1.0e-30)) - shared[37];
+                    ap[0] += shared[34] * dl; ap[1] += shared[35] * dl; ap[2] += shared[36] * dl;
                 }
                 SfpTargetOut to;
                 to.acc[0] = ap[0]; to.acc[1] = ap[1]; to.acc[2] = ap[2];
@@ -1148,29 +1243,29 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
                 to.tid[3] = hp[3] * pm.inv_scale;
                 to.tid[4] = hp[4] * pm.inv_scale;
                 to.tid[5] = hp[5] * pm.inv_scale;
-                to.phi    = (shared(38) - pm.scale * psi) - ti.phi_self;
+                to.phi    = (shared[38] - pm.scale * psi) - ti.phi_self;
                 if(jerk_ok_i) {
-                    const double dv[3] = {ti.vel[0] - shared(51), ti.vel[1] - shared(52), ti.vel[2] - shared(53)};
+                    const double dv[3] = {ti.vel[0] - shared[51], ti.vel[1] - shared[52], ti.vel[2] - shared[53]};
                     const double Tv[3] = {
                         to.tid[0]*dv[0] + to.tid[3]*dv[1] + to.tid[4]*dv[2],
                         to.tid[3]*dv[0] + to.tid[1]*dv[1] + to.tid[5]*dv[2],
                         to.tid[4]*dv[0] + to.tid[5]*dv[1] + to.tid[2]*dv[2]
                     };
                     for(int q = 0; q < 3; q++) {
-                        to.jerk[q] = shared(39 + q*4 + 0) + shared(39 + q*4 + 1)*u[0]
-                                   + shared(39 + q*4 + 2)*u[1] + shared(39 + q*4 + 3)*u[2] + Tv[q];
+                        to.jerk[q] = shared[39 + q*4 + 0] + shared[39 + q*4 + 1]*u[0]
+                                   + shared[39 + q*4 + 2]*u[1] + shared[39 + q*4 + 3]*u[2] + Tv[q];
                     }
                 } else {
                     to.jerk[0] = to.jerk[1] = to.jerk[2] = 0.0;
                 }
                 if(has_sink_i) {
-                    double dx = shared(55) - drel[0], dy = shared(56) - drel[1], dz = shared(57) - drel[2];
+                    double dx = shared[55] - drel[0], dy = shared[56] - drel[1], dz = shared[57] - drel[2];
                     sfp_wrap_3d_dev(dx, dy, dz, box_x, box_y, box_z, is_periodic);
                     to.xyz_sink[0] = dx; to.xyz_sink[1] = dy; to.xyz_sink[2] = dz;
                     to.d_sink = sqrt(dx*dx + dy*dy + dz*dz);
                 } else {
-                    to.xyz_sink[0] = shared(55); to.xyz_sink[1] = shared(56); to.xyz_sink[2] = shared(57);
-                    to.d_sink = shared(54);
+                    to.xyz_sink[0] = shared[55]; to.xyz_sink[1] = shared[56]; to.xyz_sink[2] = shared[57];
+                    to.d_sink = shared[54];
                 }
                 sub_d_tout(pm.skip_off + k) = to;
             });

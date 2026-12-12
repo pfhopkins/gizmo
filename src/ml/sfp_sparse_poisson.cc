@@ -404,28 +404,40 @@ struct SppPatchEntry
     int ptype;
 };
 
+/* On-the-fly degree 1..3 potential evaluation: uses only 12 stack doubles (96 B),
+ * eliminating the Pv[19]/G[3][19]/H[6][19] thread-local stack arrays (1.5 KB each) that
+ * caused 6.2 KB CUDA stack frames and local-memory spills. */
 KOKKOS_INLINE_FUNCTION
-static void eval_basis_point_sp_dev(const double u[3], const SppMonosPOD &monos,
-                                    double Pval[SPP_N_PARAMS],
-                                    double G[3][SPP_N_PARAMS],
-                                    double H[6][SPP_N_PARAMS])
+static void eval_poly_and_derivs_sp_dev(const double u[3], const SppMonosPOD &monos,
+                                        const double *coef,
+                                        double &psi_out,
+                                        double ap_out[3],
+                                        double hp_out[6])
 {
     const double px[4] = {1.0, u[0], u[0] * u[0], u[0] * u[0] * u[0]};
     const double py[4] = {1.0, u[1], u[1] * u[1], u[1] * u[1] * u[1]};
     const double pz[4] = {1.0, u[2], u[2] * u[2], u[2] * u[2] * u[2]};
+    double psi = 0.0;
+    double a0 = 0.0, a1 = 0.0, a2 = 0.0;
+    double h0 = 0.0, h1 = 0.0, h2 = 0.0, h3 = 0.0, h4 = 0.0, h5 = 0.0;
     for(int m = 0; m < SPP_N_PARAMS; m++) {
+        const double cm = coef[m];
         const int i = monos.i[m], j = monos.j[m], k = monos.k[m];
-        Pval[m] = px[i] * py[j] * pz[k];
-        G[0][m] = (i >= 1) ? ((double)i * px[i - 1] * py[j] * pz[k]) : 0.0;
-        G[1][m] = (j >= 1) ? ((double)j * px[i] * py[j - 1] * pz[k]) : 0.0;
-        G[2][m] = (k >= 1) ? ((double)k * px[i] * py[j] * pz[k - 1]) : 0.0;
-        H[0][m] = (i >= 2) ? ((double)(i * (i - 1)) * px[i - 2] * py[j] * pz[k]) : 0.0;
-        H[1][m] = (j >= 2) ? ((double)(j * (j - 1)) * px[i] * py[j - 2] * pz[k]) : 0.0;
-        H[2][m] = (k >= 2) ? ((double)(k * (k - 1)) * px[i] * py[j] * pz[k - 2]) : 0.0;
-        H[3][m] = (i >= 1 && j >= 1) ? ((double)(i * j) * px[i - 1] * py[j - 1] * pz[k]) : 0.0;
-        H[4][m] = (i >= 1 && k >= 1) ? ((double)(i * k) * px[i - 1] * py[j] * pz[k - 1]) : 0.0;
-        H[5][m] = (j >= 1 && k >= 1) ? ((double)(j * k) * px[i] * py[j - 1] * pz[k - 1]) : 0.0;
+        psi += cm * (px[i] * py[j] * pz[k]);
+        if(i >= 1) {a0 += cm * ((double)i * px[i - 1] * py[j] * pz[k]);}
+        if(j >= 1) {a1 += cm * ((double)j * px[i] * py[j - 1] * pz[k]);}
+        if(k >= 1) {a2 += cm * ((double)k * px[i] * py[j] * pz[k - 1]);}
+        if(i >= 2) {h0 += cm * ((double)(i * (i - 1)) * px[i - 2] * py[j] * pz[k]);}
+        if(j >= 2) {h1 += cm * ((double)(j * (j - 1)) * px[i] * py[j - 2] * pz[k]);}
+        if(k >= 2) {h2 += cm * ((double)(k * (k - 1)) * px[i] * py[j] * pz[k - 2]);}
+        if(i >= 1 && j >= 1) {h3 += cm * ((double)(i * j) * px[i - 1] * py[j - 1] * pz[k]);}
+        if(i >= 1 && k >= 1) {h4 += cm * ((double)(i * k) * px[i - 1] * py[j] * pz[k - 1]);}
+        if(j >= 1 && k >= 1) {h5 += cm * ((double)(j * k) * px[i] * py[j - 1] * pz[k - 1]);}
     }
+    psi_out = psi;
+    ap_out[0] = a0; ap_out[1] = a1; ap_out[2] = a2;
+    hp_out[0] = h0; hp_out[1] = h1; hp_out[2] = h2;
+    hp_out[3] = h3; hp_out[4] = h4; hp_out[5] = h5;
 }
 
 KOKKOS_INLINE_FUNCTION
@@ -736,6 +748,11 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
          soa->mass != nullptr && soa->sibling != nullptr && soa->nextnode != nullptr &&
          soa->N_part != nullptr && soa->nextnode_aux != nullptr && soa->bitflags != nullptr &&
          soa_cap >= foreign_end_slot && local_end_slot > 0 && All.TreeNodeIndexBase > 0);
+#if defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE
+    /* Device-only policy on GPU builds: never fall back to slow host UVM octree walks
+     * on reused-tree steps where the GPU tree mirror is not yet drifted to All.Ti_Current. */
+    if(!use_dev_octree) {return;}
+#endif
     const int min_rank_cand = use_dev_octree ? SPP_MIN_RANK_CAND_DEV : SPP_MIN_RANK_CAND_HOST;
     if((int)candidates.size() < min_rank_cand) {return;}
 
@@ -1249,25 +1266,20 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
                 double rn_f[SPP_N_FIT], rn_h[SPP_N_HOLD], pn_h[SPP_N_HOLD];
                 double pred_h[SPP_N_HOLD][3], res_h[SPP_N_HOLD][3];
                 double a_bar[3] = {0.0, 0.0, 0.0};
-                double G[3][SPP_N_PARAMS];
 
                 for(int k = 0; k < SPP_N_FIT; k++) {
-                    eval_grad_only_sp_dev(u_fit[k], monos, G);
-                    double p0 = 0.0, p1 = 0.0, p2 = 0.0;
-                    for(int m = 0; m < SPP_N_PARAMS; m++) {
-                        p0 += G[0][m]*coef[m]; p1 += G[1][m]*coef[m]; p2 += G[2][m]*coef[m];
-                    }
-                    const double rx = p0 - a_fit[k][0], ry = p1 - a_fit[k][1], rz = p2 - a_fit[k][2];
+                    double psi_t = 0.0, ap_t[3], hp_t[6];
+                    eval_poly_and_derivs_sp_dev(u_fit[k], monos, coef, psi_t, ap_t, hp_t);
+                    const double rx = ap_t[0] - a_fit[k][0], ry = ap_t[1] - a_fit[k][1], rz = ap_t[2] - a_fit[k][2];
                     rn_f[k] = sqrt(rx*rx + ry*ry + rz*rz);
                 }
                 for(int k = 0; k < SPP_N_HOLD; k++) {
-                    eval_grad_only_sp_dev(u_hold[k], monos, G);
+                    double psi_t = 0.0, ap_t[3], hp_t[6];
+                    eval_poly_and_derivs_sp_dev(u_hold[k], monos, coef, psi_t, ap_t, hp_t);
                     for(int d = 0; d < 3; d++) {
-                        double s = 0.0;
-                        for(int m = 0; m < SPP_N_PARAMS; m++) {s += G[d][m] * coef[m];}
-                        pred_h[k][d] = s;
-                        a_bar[d] += s / SPP_N_HOLD;
-                        res_h[k][d] = s - a_hold[k][d];
+                        pred_h[k][d] = ap_t[d];
+                        a_bar[d] += ap_t[d] / SPP_N_HOLD;
+                        res_h[k][d] = ap_t[d] - a_hold[k][d];
                     }
                     pn_h[k] = sqrt(pred_h[k][0]*pred_h[k][0] + pred_h[k][1]*pred_h[k][1] + pred_h[k][2]*pred_h[k][2]);
                     rn_h[k] = sqrt(res_h[k][0]*res_h[k][0] + res_h[k][1]*res_h[k][1] + res_h[k][2]*res_h[k][2]);
@@ -1338,19 +1350,16 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
                 bool p_phi = true;
 #ifdef EVALPOTENTIAL
                 double phi0_arr[SPP_N_FIT], phi_abs[SPP_N_HOLD], phi_err[SPP_N_HOLD];
-                double Pv[SPP_N_PARAMS], Gtmp[3][SPP_N_PARAMS], Htmp[6][SPP_N_PARAMS];
                 for(int k = 0; k < SPP_N_FIT; k++) {
-                    eval_basis_point_sp_dev(u_fit[k], monos, Pv, Gtmp, Htmp);
-                    double psi = 0.0;
-                    for(int m = 0; m < SPP_N_PARAMS; m++) {psi += Pv[m] * coef[m];}
+                    double psi = 0.0, ap_t[3], hp_t[6];
+                    eval_poly_and_derivs_sp_dev(u_fit[k], monos, coef, psi, ap_t, hp_t);
                     phi0_arr[k] = sub_d_anch(a_off + k).phi + pm.half_dx * psi;
                 }
                 spp_sort_small(phi0_arr, SPP_N_FIT);
                 phi0 = 0.5 * (phi0_arr[SPP_N_FIT / 2 - 1] + phi0_arr[SPP_N_FIT / 2]);
                 for(int k = 0; k < SPP_N_HOLD; k++) {
-                    eval_basis_point_sp_dev(u_hold[k], monos, Pv, Gtmp, Htmp);
-                    double psi = 0.0;
-                    for(int m = 0; m < SPP_N_PARAMS; m++) {psi += Pv[m] * coef[m];}
+                    double psi = 0.0, ap_t[3], hp_t[6];
+                    eval_poly_and_derivs_sp_dev(u_hold[k], monos, coef, psi, ap_t, hp_t);
                     const double pred_phi = phi0 - pm.half_dx * psi;
                     const double true_phi = sub_d_anch(a_off + SPP_N_FIT + k).phi;
                     phi_err[k] = fabs(pred_phi - true_phi);
@@ -1365,14 +1374,10 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
                 bool p_tid = true;
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
                 double t_anch_n[SPP_N_HOLD], t_pred_n[SPP_N_HOLD];
-                double Pv_t[SPP_N_PARAMS], G_t[3][SPP_N_PARAMS], H_t[6][SPP_N_PARAMS];
                 for(int k = 0; k < SPP_N_HOLD; k++) {
                     const SppAnchorRec &ar = sub_d_anch(a_off + SPP_N_FIT + k);
-                    eval_basis_point_sp_dev(u_hold[k], monos, Pv_t, G_t, H_t);
-                    double hp[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-                    for(int m = 0; m < SPP_N_PARAMS; m++)
-                        for(int r = 0; r < 6; r++)
-                            hp[r] += H_t[r][m] * coef[m];
+                    double psi_t = 0.0, ap_t[3], hp[6];
+                    eval_poly_and_derivs_sp_dev(u_hold[k], monos, coef, psi_t, ap_t, hp);
                     t_pred_n[k] = sqrt(hp[0]*hp[0] + hp[1]*hp[1] + hp[2]*hp[2] +
                                        2.0*(hp[3]*hp[3] + hp[4]*hp[4] + hp[5]*hp[5])) * pm.inv_half;
                     t_anch_n[k] = sqrt(ar.tid[0]*ar.tid[0] + ar.tid[1]*ar.tid[1] + ar.tid[2]*ar.tid[2] +
@@ -1499,12 +1504,8 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
                         const SppAnchorRec &ar = sub_d_anch(a_off + SPP_N_FIT + h);
                         const double dv[3] = {ar.vel[0] - v_bar[0], ar.vel[1] - v_bar[1], ar.vel[2] - v_bar[2]};
                         /* Score holdout using the EXACT SAME fitted tidal tensor H_pred that target synthesis uses. */
-                        double Pv_j[SPP_N_PARAMS], G_j[3][SPP_N_PARAMS], H_j[6][SPP_N_PARAMS];
-                        eval_basis_point_sp_dev(u_hold[h], monos, Pv_j, G_j, H_j);
-                        double hp_j[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-                        for(int m = 0; m < SPP_N_PARAMS; m++)
-                            for(int r = 0; r < 6; r++)
-                                hp_j[r] += H_j[r][m] * coef[m];
+                        double psi_j = 0.0, ap_j[3], hp_j[6];
+                        eval_poly_and_derivs_sp_dev(u_hold[h], monos, coef, psi_j, ap_j, hp_j);
                         const double th[6] = {
                             hp_j[0]*pm.inv_half, hp_j[1]*pm.inv_half, hp_j[2]*pm.inv_half,
                             hp_j[3]*pm.inv_half, hp_j[4]*pm.inv_half, hp_j[5]*pm.inv_half
@@ -1564,13 +1565,8 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
                 SppTargetOut to{};
 #if SPP_SHADOW_ONLY
                 if(ti.processed) {
-                    double G[3][SPP_N_PARAMS];
-                    eval_grad_only_sp_dev(u, monos, G);
-                    double ap[3] = {0.0, 0.0, 0.0};
-                    for(int m = 0; m < SPP_N_PARAMS; m++) {
-                        const double cm = sh[m];
-                        ap[0] += G[0][m]*cm; ap[1] += G[1][m]*cm; ap[2] += G[2][m]*cm;
-                    }
+                    double psi_t = 0.0, ap[3], hp_t[6];
+                    eval_poly_and_derivs_sp_dev(u, monos, sh, psi_t, ap, hp_t);
                     const double ax = ti.acc_true[0], ay = ti.acc_true[1], az = ti.acc_true[2];
                     const double an = fmax(sqrt(ax*ax + ay*ay + az*az), 1.0e-30);
                     to.sh_err = sqrt((ap[0]-ax)*(ap[0]-ax) + (ap[1]-ay)*(ap[1]-ay) + (ap[2]-az)*(ap[2]-az)) / an;
@@ -1578,15 +1574,8 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
                     to.sh_err = -1.0;
                 }
 #else
-                double Pv[SPP_N_PARAMS], G[3][SPP_N_PARAMS], H[6][SPP_N_PARAMS];
-                eval_basis_point_sp_dev(u, monos, Pv, G, H);
-                double psi = 0.0, ap[3] = {0.0, 0.0, 0.0}, hp[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-                for(int m = 0; m < SPP_N_PARAMS; m++) {
-                    const double cm = sh[m];
-                    psi += Pv[m] * cm;
-                    ap[0] += G[0][m]*cm; ap[1] += G[1][m]*cm; ap[2] += G[2][m]*cm;
-                    for(int r = 0; r < 6; r++) {hp[r] += H[r][m] * cm;}
-                }
+                double psi = 0.0, ap[3], hp[6];
+                eval_poly_and_derivs_sp_dev(u, monos, sh, psi, ap, hp);
                 to.acc[0] = ap[0]; to.acc[1] = ap[1]; to.acc[2] = ap[2];
                 for(int r = 0; r < 6; r++) {to.tid[r] = hp[r] * pm.inv_half;}
                 to.phi = sh[19] - pm.half_dx * psi;
