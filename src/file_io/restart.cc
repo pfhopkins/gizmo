@@ -503,13 +503,6 @@ void restart(int modus)
 		}
 	      /* fluid-cell data  */
 	      byten(&CellP[0], N_gas * sizeof(struct gas_cell_data), modus);
-#if defined(COOLING) && !defined(CHIMES) && !defined(COOL_GRACKLE)
-	      /* Zero CoolWorkIters on restart load so older binary restarts whose alignment
-	       * padding occupied this byte never import garbage solver counts into domain weights. */
-	      if(modus > 0) {
-		for(int i_cw = 0; i_cw < N_gas; i_cw++) {CellP[i_cw].CoolWorkIters = 0;}
-	      }
-#endif
 
 #ifdef CHIMES 
 	      gasAbundancesBuf = (ChimesFloat *) malloc(N_gas * ChimesGlobalVars.totalNumberOfSpecies * sizeof(ChimesFloat));

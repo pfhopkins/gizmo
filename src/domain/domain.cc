@@ -3109,14 +3109,6 @@ static double domain_gas_work_weight(int i)
         if(n_need > 1) {weight *= (1.0 + 0.5 * (double)(n_need - 1));}
     }
 #endif
-#if defined(COOLING) && !defined(CHIMES) && !defined(COOL_GRACKLE)
-    /* Add bounded cooling-stiffness work for dense/stiff radiative-cooling cells (without scaling
-     * NumNgb^3 hydro work or perturbing ordinary quiescent cells <= 12 rootfind evals). */
-    if(CellP[i].CoolWorkIters > 12) {
-        const int excess = (CellP[i].CoolWorkIters > 36) ? 24 : ((int)CellP[i].CoolWorkIters - 12);
-        weight += 0.25 * (double)excess;
-    }
-#endif
     return weight;
 }
 

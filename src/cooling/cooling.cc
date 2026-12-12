@@ -570,9 +570,6 @@ struct CoolingCompactIn {
     MyFloat c_t_dust;
     MyFloat c_t_rad_cw;
 #endif
-#if defined(TRANSPORT_SUBCYCLE_COOLING) && !defined(CHIMES) && !defined(COOL_GRACKLE)
-    unsigned char c_cool_iters;
-#endif
 };
 
 struct CoolingCompactOut {
@@ -629,9 +626,6 @@ struct CoolingCompactOut {
     MyFloat c_t_rad;
     MyFloat c_t_dust;
     MyFloat c_t_rad_cw;
-#endif
-#if !defined(CHIMES) && !defined(COOL_GRACKLE)
-    unsigned char c_cool_iters;
 #endif
 };
 
@@ -858,9 +852,6 @@ static void cooling_compact_pack_host(CoolingCompactIn *dst, const int *idx, int
         r.c_t_dust   = ci.Dust_Temperature;
         r.c_t_rad_cw = ci.Radiation_Temperature_CoolingWeighted;
 #endif
-#if defined(TRANSPORT_SUBCYCLE_COOLING) && !defined(CHIMES) && !defined(COOL_GRACKLE)
-        r.c_cool_iters = ci.CoolWorkIters;
-#endif
     }
 }
 
@@ -937,9 +928,6 @@ static void cooling_compact_unpack_host(const CoolingCompactOut *src, const int 
         ci.Dust_Temperature                      = r.c_t_dust;
         ci.Radiation_Temperature_CoolingWeighted = r.c_t_rad_cw;
 #endif
-#if !defined(CHIMES) && !defined(COOL_GRACKLE)
-        ci.CoolWorkIters = r.c_cool_iters;
-#endif
     }
 }
 #endif /* COOLING_COMPACT_STAGING_SUPPORTED */
@@ -985,20 +973,10 @@ void cooling_parent_routine(void)
                 const int i = act_ptr[k];
                 if(P[i].Type != 0 || P[i].Mass <= 0) {continue;}
 #ifdef EOS_TYPES_DEFAULTGAS_AND_SOLIDS
-                if(eos_branch_of(CellP[i].CompositionType) != EOS_BRANCH_NONE) {
-#if !defined(CHIMES) && !defined(COOL_GRACKLE) && !defined(TRANSPORT_SUBCYCLE_COOLING)
-                    CellP[i].CoolWorkIters = 0;
-#endif
-                    continue;
-                }
+                if(eos_branch_of(CellP[i].CompositionType) != EOS_BRANCH_NONE) {continue;}
 #endif
 #ifdef GALSF_EFFECTIVE_EQS
-                if((CellP[i].Density*All.cf_a3inv > All.PhysDensThresh) && ((All.ComovingIntegrationOn==0) || (CellP[i].Density>=All.OverDensThresh))) {
-#if !defined(CHIMES) && !defined(COOL_GRACKLE) && !defined(TRANSPORT_SUBCYCLE_COOLING)
-                    CellP[i].CoolWorkIters = 0;
-#endif
-                    continue;
-                }
+                if((CellP[i].Density*All.cf_a3inv > All.PhysDensThresh) && ((All.ComovingIntegrationOn==0) || (CellP[i].Density>=All.OverDensThresh))) {continue;}
 #endif
                 ci_ptr[b0 + w++] = i;
             }
@@ -1028,24 +1006,13 @@ void cooling_parent_routine(void)
         {
             if(P[i].Type != 0 || P[i].Mass <= 0) {continue;}
 #ifdef EOS_TYPES_DEFAULTGAS_AND_SOLIDS
-            if(eos_branch_of(CellP[i].CompositionType) != EOS_BRANCH_NONE) {
-#if !defined(CHIMES) && !defined(COOL_GRACKLE) && !defined(TRANSPORT_SUBCYCLE_COOLING)
-                CellP[i].CoolWorkIters = 0;
-#endif
-                continue;} /* a solid material of a gas+solid build is not gas: no gas cooling or chemistry (its hydro work is applied in the kick) */
+            if(eos_branch_of(CellP[i].CompositionType) != EOS_BRANCH_NONE) {continue;} /* a solid material of a gas+solid build is not gas: no gas cooling or chemistry (its hydro work is applied in the kick) */
 #endif
 #ifdef GALSF_EFFECTIVE_EQS
-            if((CellP[i].Density*All.cf_a3inv > All.PhysDensThresh) && ((All.ComovingIntegrationOn==0) || (CellP[i].Density>=All.OverDensThresh))) {
-#if !defined(CHIMES) && !defined(COOL_GRACKLE) && !defined(TRANSPORT_SUBCYCLE_COOLING)
-                CellP[i].CoolWorkIters = 0;
-#endif
-                continue;} /* no cooling for effective-eos star-forming particles */
+            if((CellP[i].Density*All.cf_a3inv > All.PhysDensThresh) && ((All.ComovingIntegrationOn==0) || (CellP[i].Density>=All.OverDensThresh))) {continue;} /* no cooling for effective-eos star-forming particles */
 #endif
 #ifdef GALSF_FB_TURNOFF_COOLING
             if(CellP[i].DelayTimeCoolingSNe > 0) { /* no cooling for particles marked in delayed cooling */
-#if !defined(CHIMES) && !defined(COOL_GRACKLE) && !defined(TRANSPORT_SUBCYCLE_COOLING)
-                CellP[i].CoolWorkIters = 0;
-#endif
 #if defined(RT_INFRARED) && !defined(COOLING_OPERATOR_SPLIT)
                 CellP[i].InternalEnergy += CellP[i].InternalEnergy_FromIR_Pending; CellP[i].InternalEnergyPred += CellP[i].InternalEnergy_FromIR_Pending; CellP[i].InternalEnergy_FromIR_Pending = 0; set_eos_pressure(i, P, CellP); /* with cooling off there is nothing to balance the absorbed IR against: heat the gas directly */
 #endif
@@ -1334,13 +1301,6 @@ void cooling_parent_routine(void)
                         kc[j].Dust_Temperature                      = r.c_t_dust;
                         kc[j].Radiation_Temperature_CoolingWeighted = r.c_t_rad_cw;
 #endif
-#if !defined(CHIMES) && !defined(COOL_GRACKLE)
-#if defined(TRANSPORT_SUBCYCLE_COOLING)
-                        kc[j].CoolWorkIters = r.c_cool_iters;
-#else
-                        kc[j].CoolWorkIters = 0;
-#endif
-#endif
                     });
                 } catch(const std::exception &e) {
                     if(failed_tag_out) {*failed_tag_out = "cool_compact_unpack";}
@@ -1424,9 +1384,6 @@ void cooling_parent_routine(void)
                         r.c_t_rad    = kc[j].Radiation_Temperature;
                         r.c_t_dust   = kc[j].Dust_Temperature;
                         r.c_t_rad_cw = kc[j].Radiation_Temperature_CoolingWeighted;
-#endif
-#if !defined(CHIMES) && !defined(COOL_GRACKLE)
-                        r.c_cool_iters = kc[j].CoolWorkIters;
 #endif
                     });
                 } catch(const std::exception &e) {
@@ -1769,9 +1726,6 @@ void cooling_parent_routine(void)
 COOLING_SOLVE_FUNCTION
 void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cell_data *cell)
 {
-#if !defined(CHIMES) && !defined(COOL_GRACKLE) && !defined(TRANSPORT_SUBCYCLE_COOLING)
-    cell[i].CoolWorkIters = 0;
-#endif
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
     cell[i].CRShockCoolingPayment = 0.;
 #endif
@@ -2285,7 +2239,6 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
 #ifdef RT_INFRARED
     const double Tdust_entry = cell[target].Dust_Temperature; /* the dust solve starts from the stored dust temperature and writes its answer back: each trial energy starts it from the start-of-step value, not from the previous trial's */
 #endif
-    int rootfind_evals = 0;
     CoolingCRHeatCache cr_heat_cache = {};
     if(target >= 0) {
         cr_heat_cache.cell_valid = 1;
@@ -2364,9 +2317,7 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
 #endif
 #endif
     double last_u_eval = -1.0;
-    int cool_evals = 0;
     auto cooling_residual_u_du = [&](double u_trial, double du) { /* control the *relative* error on the *change* in u */
-        cool_evals++;
         last_u_eval = u_trial;
 #ifdef RT_INFRARED
         cell[target].Dust_Temperature = Tdust_entry;
@@ -2520,7 +2471,6 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
         } else {u = u_min;}
     }
 
-    rootfind_evals += cool_evals; /* accumulate rootfind-only evaluations across retry attempts (exclude consistency re-eval below) */
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
     if(shock_debit.energy > 0. && u <= u_min) {
         // Retry without payment before committing the floor-limited thermal state.
@@ -2544,18 +2494,6 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
     break;
     } while(true);
-#endif
-#if !defined(COOL_GRACKLE)
-    if(target >= 0) {
-        const unsigned char clamped_evals = (unsigned char)((rootfind_evals > 255) ? 255 : rootfind_evals);
-#if defined(TRANSPORT_SUBCYCLE_COOLING)
-        if(clamped_evals > cell[target].CoolWorkIters) {cell[target].CoolWorkIters = clamped_evals;}
-#else
-        cell[target].CoolWorkIters = clamped_evals;
-#endif
-    }
-#else
-    (void)rootfind_evals;
 #endif
 
     double specific_energy_codeunits_toreturn = u / UNIT_SPECEGY_IN_CGS;    /* in internal units */
