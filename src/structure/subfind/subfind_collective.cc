@@ -239,7 +239,6 @@ void subfind_process_group_collectively(int num)
     candidates = (struct cand_dat *)mymalloc("candidates", max_candidates * sizeof(struct cand_dat));
     count_cand = 0;
     subfind_col_find_candidates(totgrouplen1);
-    gizmo_exit_bad_stop_if_requested("subfind:find_candidates");
     
     /* establish total number of candidates */
     MPI_Allreduce(&count_cand, &totcand, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
@@ -931,19 +930,17 @@ void subfind_col_find_candidates(int totgrouplen)
                 MPI_Send(&i, 1, MPI_INT, i, TAG_POLLING_DONE, MPI_COMM_WORLD);
         }
     }
-    MPI_Barrier(MPI_COMM_WORLD);
+    if(((int) rank) != totgrouplen)
+    {
+        printf("mismatch\n");
+        endrun(11837);
+    }
+    gizmo_exit_bad_stop_if_requested("subfind:find_candidates");
     
     t1 = my_second();
     if(ThisTask == 0)
         printf("establishing of rank order took %g sec  (p=%d, grouplen=%d) presently allocated %g MB\n",
                timediff(t0, t1), (int) rank, totgrouplen, AllocatedBytes / (1024.0 * 1024.0));
-    
-    if(((int) rank) != totgrouplen)
-    {
-        printf("mismatch\n");
-        endrun(11837);
-        return;
-    }
     
 }
 

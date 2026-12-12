@@ -5474,17 +5474,48 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                 g_kick_exp_ht_val.assign(ht_sz, -1);
                 const uint32_t mask = (uint32_t)(ht_sz - 1);
                 g_kick_exp_ht_mask = mask;
-                for(int q = 0; q < q_exp; q++) {
-                    const int ci = active_indices[g_kick_export_rows[(size_t)q]];
-                    uint32_t h = gizmo_hash_slot_u32(ci) & mask;
-                    int probes = 0;
-                    while(g_kick_exp_ht_key[h] != -1) {
-                        if(++probes >= KICK_HT_MAX_PROBE) {use_sorted_lookup = 1; break;}
-                        h = (h + 1u) & mask;
+                int *ht_key_p = g_kick_exp_ht_key.data();
+                int *ht_val_p = g_kick_exp_ht_val.data();
+                const int *exp_rows_data = g_kick_export_rows.data();
+                const int ht_threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, q_exp);
+                if(ht_threaded) {
+                    int ht_overflow = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+                    for(int q = 0; q < q_exp; q++) {
+                        if(__atomic_load_n(&ht_overflow, __ATOMIC_RELAXED)) {continue;}
+                        const int ci = active_indices[exp_rows_data[q]];
+                        uint32_t h = gizmo_hash_slot_u32(ci) & mask;
+                        int probes = 0;
+                        for(;;) {
+                            int expected = -1;
+                            if(__atomic_compare_exchange_n(&ht_key_p[h], &expected, ci, /*weak=*/false,
+                                                           __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                                ht_val_p[h] = q;
+                                break;
+                            }
+                            if(++probes >= KICK_HT_MAX_PROBE) {
+                                __atomic_store_n(&ht_overflow, 1, __ATOMIC_RELAXED);
+                                break;
+                            }
+                            h = (h + 1u) & mask;
+                        }
                     }
-                    if(use_sorted_lookup) {break;}
-                    g_kick_exp_ht_key[h] = ci;
-                    g_kick_exp_ht_val[h] = q;
+                    if(ht_overflow) {use_sorted_lookup = 1;}
+                } else {
+                    for(int q = 0; q < q_exp; q++) {
+                        const int ci = active_indices[exp_rows_data[q]];
+                        uint32_t h = gizmo_hash_slot_u32(ci) & mask;
+                        int probes = 0;
+                        while(ht_key_p[h] != -1) {
+                            if(++probes >= KICK_HT_MAX_PROBE) {use_sorted_lookup = 1; break;}
+                            h = (h + 1u) & mask;
+                        }
+                        if(use_sorted_lookup) {break;}
+                        ht_key_p[h] = ci;
+                        ht_val_p[h] = q;
+                    }
                 }
             } else if(sorted_bytes <= lookup_budget_b) {
                 use_sorted_lookup = 1;

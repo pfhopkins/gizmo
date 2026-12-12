@@ -3208,20 +3208,22 @@ void mysort_pmnonperiodic(void *b, size_t n, size_t s, int (*cmp) (const void *,
     {
       struct PmRadixItem { uint64_t key; int idx; };
       static constexpr size_t PM_RADIX_CAP_BYTES = 512ULL * 1024ULL * 1024ULL;
-      const size_t max_items = PM_RADIX_CAP_BYTES / (2ULL * sizeof(PmRadixItem));
+      int nblk = 1;
+      const int threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n);
+#ifdef _OPENMP
+      if(threaded) {nblk = omp_get_max_threads();}
+#endif
+      if(nblk < 1) {nblk = 1;}
+      if(nblk > PM_NONPERIODIC_MAX_BLOCKS) {nblk = PM_NONPERIODIC_MAX_BLOCKS;}
+      const size_t hist_bytes = (size_t) nblk * 256ULL * sizeof(size_t);
+      const size_t item_budget = (PM_RADIX_CAP_BYTES > hist_bytes) ? (PM_RADIX_CAP_BYTES - hist_bytes) : 0ULL;
+      const size_t max_items = item_budget / (2ULL * sizeof(PmRadixItem));
       if(n <= max_items)
         {
           PmRadixItem *buf0 = (PmRadixItem *) malloc(n * sizeof(PmRadixItem));
           PmRadixItem *buf1 = buf0 ? (PmRadixItem *) malloc(n * sizeof(PmRadixItem)) : NULL;
           if(buf0 && buf1)
             {
-              int nblk = 1;
-              const int threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n);
-#ifdef _OPENMP
-              if(threaded) {nblk = omp_get_max_threads();}
-#endif
-              if(nblk < 1) {nblk = 1;}
-              if(nblk > PM_NONPERIODIC_MAX_BLOCKS) {nblk = PM_NONPERIODIC_MAX_BLOCKS;}
 
               uint64_t max_key = 0;
               int neg_key = 0;

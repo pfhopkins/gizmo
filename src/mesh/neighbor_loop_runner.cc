@@ -32,6 +32,7 @@
 #include <type_traits>
 #include <utility>                                   /* std::declval for SFINAE hook detection */
 #include <Kokkos_Core.hpp>
+#include <Kokkos_Sort.hpp>
 
 #include "../declarations/gpu_all_mirror.h"          /* per-TU AllDeviceMirror + device-pass `All` redirect; include before allvars.h */
 #include "../declarations/allvars.h"
@@ -5271,6 +5272,22 @@ static inline void nlr_mode_d_launch(bool device_only, const char *tag, int n, F
     nlr_walk_for_sources(tag, n, std::forward<F>(body));
 }
 
+template <typename Spec, typename = void>
+struct nlr_spec_has_load_neighbor_from_mirror : std::false_type {};
+template <typename Spec>
+struct nlr_spec_has_load_neighbor_from_mirror<
+    Spec,
+    std::void_t<decltype(Spec::load_neighbor_from_mirror(
+        std::declval<const typename Spec::DeviceContext&>(),
+        std::declval<int>(),
+        std::declval<const IdentitySidecar&>(),
+        std::declval<const typename Spec::ActiveData&>(),
+        std::declval<const Vec3<MyDouble>&>(),
+        std::declval<unsigned char>()))>> : std::true_type {};
+template <typename Spec>
+inline constexpr bool nlr_spec_has_load_neighbor_from_mirror_v =
+    nlr_spec_has_load_neighbor_from_mirror<Spec>::value;
+
 /* What happens when the walk reaches a particle this rank owns.
  *
  * The traversal decides which indices are reachable and which are ghosts; this
@@ -5323,7 +5340,13 @@ struct NlrModeDReduceLeaf {
         if(!gx_candidate_has_mass(mass_verdicts, use_mass_verdict, ctx->P, j)) {return;}
         if constexpr (nlr_spec_writes_neighbour_motion_v<Spec>) {gx_motion_target_mark(motion_targets, j);}
         IdentitySidecar id{};
-        typename Spec::NeighborData nb = Spec::load_neighbor(*ctx, j, id, *active);
+        typename Spec::NeighborData nb = [&]() {
+            if constexpr (ReadsLeafMirror && nlr_spec_has_load_neighbor_from_mirror_v<Spec>) {
+                return Spec::load_neighbor_from_mirror(*ctx, j, id, *active, leaf_mirror.pos[j], leaf_mirror.type[j]);
+            } else {
+                return Spec::load_neighbor(*ctx, j, id, *active);
+            }
+        }();
         Spec::pair_kernel(*active, nb, *accum, *scatter, *cs);
     }
 };
@@ -7716,54 +7739,39 @@ static void nlr_mode_d_iteration_begin(NlrIterDriver<Spec>& drv)
         mode_d_copy_async_to_device(copy_space, L.iter_slot_radius + base, drv.radii_uvm[sg], (size_t) m * sizeof(double));
         any_copied = 1;
     }
-    /* Zero per-slot scratch on device and seed L.iter_live[0] in ascending particle-index
-     * (= Peano-Hilbert spatial) order per subgroup so adjacent GPU lanes share tree paths
-     * and L1/L2 cache lines across all Mode D iterations (which compact in order). Each
-     * slot still writes to its original call-slot index in L.iter_slot_accum/radius/scratch. */
+    /* Zero per-slot scratch and seed L.iter_live[0] in ascending particle-index (= Peano-Hilbert
+     * spatial) order per subgroup directly on device via Kokkos::Experimental::sort_by_key so
+     * adjacent GPU lanes share tree paths and L1/L2 cache lines without host std::sort or H2D copy.
+     * Each slot still writes to its original call-slot index in L.iter_slot_accum/radius/scratch. */
+    if(any_copied) {copy_space.fence("mode_d_iter_begin_inputs");}
     using IterScratch = typename Spec::IterScratch;
     IterScratch *scratch = (IterScratch *) L.iter_slot_scratch;
     int *live0 = L.iter_live[0];
-    bool all_sorted = true;
-    for(int sg = 0; sg < drv.args.num_subgroups && all_sorted; sg++) {
-        const int m = drv.active_set_size[sg];
-        const int *act_idx = drv.args.subgroups[sg].active_indices;
-        if(m > 1 && act_idx) {
-            for(int k = 1; k < m; k++) {if(act_idx[k] < act_idx[k - 1]) {all_sorted = false; break;}}
-        }
-    }
-    if(all_sorted) {
-        Kokkos::parallel_for("nlr_mode_d_iteration_begin", Kokkos::RangePolicy<>(0, n),
-                             KOKKOS_LAMBDA(int k) {scratch[k] = IterScratch{}; live0[k] = k;});
-        if(any_copied) {copy_space.fence("mode_d_iter_begin_inputs");}
-    } else {
-        Kokkos::parallel_for("nlr_mode_d_iteration_begin", Kokkos::RangePolicy<>(0, n),
-                             KOKKOS_LAMBDA(int k) {scratch[k] = IterScratch{};});
-        int live_seeded_on_host = 0;
+    Kokkos::parallel_for("nlr_mode_d_iteration_begin", Kokkos::RangePolicy<>(0, n),
+                         KOKKOS_LAMBDA(int k) {scratch[k] = IterScratch{}; live0[k] = k;});
+    const Kokkos::DefaultExecutionSpace exec{};
+    for(int sg = 0; sg < drv.args.num_subgroups; sg++) {
+        const int m = drv.active_set_size[sg], base = drv.call_slot_base[sg];
+        if(m <= 1) {continue;}
+        int sorted_ok = 0;
         try {
-            std::vector<int> live_host((size_t) n);
-            for(int k = 0; k < n; k++) {live_host[(size_t) k] = k;}
-            for(int sg = 0; sg < drv.args.num_subgroups; sg++) {
-                const int m = drv.active_set_size[sg], base = drv.call_slot_base[sg];
-                const int *act_idx = drv.args.subgroups[sg].active_indices;
-                if(m > 1 && act_idx) {
-                    bool sorted = true;
-                    for(int k = 1; k < m; k++) {if(act_idx[k] < act_idx[k - 1]) {sorted = false; break;}}
-                    if(!sorted) {
-                        std::sort(live_host.begin() + base, live_host.begin() + base + m,
-                                  [act_idx, base](int a, int b) {return act_idx[a - base] < act_idx[b - base];});
-                    }
-                }
-            }
-            mode_d_copy_async_to_device(copy_space, L.iter_live[0], live_host.data(), (size_t) n * sizeof(int));
-            copy_space.fence("mode_d_iter_begin_inputs");
-            live_seeded_on_host = 1;
-        } catch(const std::bad_alloc &) {
-            live_seeded_on_host = 0;
+            Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE> key_copy(
+                Kokkos::view_alloc(exec, Kokkos::WithoutInitializing, "mode_d_live_sort_keys"), (size_t) m);
+            const int *slot_idx_dev = L.iter_slot_index + base;
+            Kokkos::parallel_for("mode_d_live_sort_key_copy", Kokkos::RangePolicy<>(exec, 0, m),
+                                 KOKKOS_LAMBDA(int k) {key_copy(k) = slot_idx_dev[k];});
+            Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> live_sub(live0 + base, (size_t) m);
+            Kokkos::Experimental::sort_by_key(exec, key_copy, live_sub);
+            exec.fence("mode_d_live_sort_done");
+            sorted_ok = 1;
+        } catch(...) {
+            /* Drain before key_copy unwinds and restore identity slot order for this subgroup. */
+            try { exec.fence("mode_d_live_sort_recover"); } catch(...) {}
+            sorted_ok = 0;
         }
-        if(!live_seeded_on_host) {
-            Kokkos::parallel_for("nlr_mode_d_live_identity", Kokkos::RangePolicy<>(0, n),
-                                 KOKKOS_LAMBDA(int k) {live0[k] = k;});
-            if(any_copied) {copy_space.fence("mode_d_iter_begin_inputs");}
+        if(!sorted_ok) {
+            Kokkos::parallel_for("nlr_mode_d_live_identity", Kokkos::RangePolicy<>(exec, 0, m),
+                                 KOKKOS_LAMBDA(int k) {live0[base + k] = base + k;});
         }
     }
 }
