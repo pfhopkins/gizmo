@@ -1,0 +1,577 @@
+"""Consolidated N-Body Validation Suite for the GIZMO-ML Unified Framework.
+
+Validates all three production N-body modules running TOGETHER in a single union binary
+(ML_SHARED_FIELD_PATCHES L0 + ML_DEEP_ORBIT + ML_FEWBODY_MULTIPLES) against matched
+BASE builds across five distinct physical regimes:
+
+  1. Dense softening-overlapping star clusters (L0 target, FIRE-big analog)
+  2. Galilean-boosted deep-rung cusp + halo hierarchy (ML_DEEP_ORBIT target, m13z0 analog)
+  3. Violent equal-mass major galaxy merger (non-equilibrium safety & remnant fidelity)
+  4. Collisional STARFORGE mini-cluster with binaries, triples, quadruples & ambient gas
+     (ML_FEWBODY_MULTIPLES target, STARFORGE analog)
+  5. Gas-floor null control (all 3 modules cleanly inert, zero gas/star regression)
+"""
+import glob
+import os
+import re
+import shutil
+import subprocess
+import time
+
+import h5py
+import numpy as np
+import pytest
+
+G_ASTRO = 4.30091727003628e-3  # pc (km/s)^2 / Msun (for STARFORGE test)
+AU_PER_PC = 206264.80624709636
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+BUILD_CLEAN = "/Users/phopkins/.claude/bin/build_clean.sh"
+
+
+def _build_variant(config_text, dst_bin):
+    for p in (os.path.join(REPO_ROOT, "Config.sh"), os.path.join(REPO_ROOT, "src", "Config.sh")):
+        with open(p, "w") as f:
+            f.write(config_text)
+    res = subprocess.run([BUILD_CLEAN, "-j4"], cwd=REPO_ROOT, capture_output=True, text=True)
+    assert res.returncode == 0, f"Build failed:\n{res.stdout[-2000:]}\n{res.stderr[-2000:]}"
+    shutil.copy2(os.path.join(REPO_ROOT, "src", "GIZMO"), dst_bin)
+    return dst_bin
+
+
+@pytest.fixture(scope="module")
+def collisionless_bins(tmp_path_factory):
+    """Build matched BASE and UNION (L0 + ML_DEEP_ORBIT + ML_FEWBODY_MULTIPLES) N-body binaries."""
+    bdir = tmp_path_factory.mktemp("bins_nbody")
+    base_cfg = "\n".join([
+        "EVALPOTENTIAL",
+        "OUTPUT_TIDAL_TENSOR",
+        "OUTPUT_IN_DOUBLEPRECISION",
+        "OPENMP=1",
+        "DEVELOPER_MODE",
+        "HYDRO_MESHLESS_FINITE_MASS",
+        "KERNEL_FUNCTION=3",
+        "GRAVITY_NOT_PERIODIC",
+        "IO_SUPPRESS_TIMEBIN_STDOUT=15",
+    ]) + "\n"
+    union_cfg = base_cfg + "\n".join([
+        "ML_SHARED_FIELD_PATCHES",
+        "ML_DEEP_ORBIT",
+        "ML_FEWBODY_MULTIPLES",
+    ]) + "\n"
+    base_bin = _build_variant(base_cfg, str(bdir / "GIZMO_nbody_base"))
+    union_bin = _build_variant(union_cfg, str(bdir / "GIZMO_nbody_union"))
+    return base_bin, union_bin
+
+
+@pytest.fixture(scope="module")
+def starforge_bins(tmp_path_factory):
+    """Build matched BASE and UNION STARFORGE (HERMITE_INTEGRATION + IO_HERMITE_SYNC) binaries."""
+    bdir = tmp_path_factory.mktemp("bins_sf")
+    with open(os.path.join(REPO_ROOT, "test", "fewbody", "Config.sh"), "r") as f:
+        base_cfg = f.read().rstrip("\n") + "\n"
+    union_cfg = base_cfg + "\n".join([
+        "ML_SHARED_FIELD_PATCHES",
+        "ML_DEEP_ORBIT",
+        "ML_FEWBODY_MULTIPLES",
+    ]) + "\n"
+    base_bin = _build_variant(base_cfg, str(bdir / "GIZMO_sf_base"))
+    union_bin = _build_variant(union_cfg, str(bdir / "GIZMO_sf_union"))
+    return base_bin, union_bin
+
+
+def _sample_hernquist(n, m_tot, a, rng, G=43007.1):
+    """Sample isotropic Hernquist sphere (kpc, 1e10 Msun, km/s units)."""
+    u = rng.uniform(0.002, 0.96, size=n)
+    r = a * np.sqrt(u) / (1.0 - np.sqrt(u))
+    ct = rng.uniform(-1.0, 1.0, size=n)
+    st = np.sqrt(1.0 - ct ** 2)
+    ph = rng.uniform(0.0, 2.0 * np.pi, size=n)
+    pos = np.column_stack([r * st * np.cos(ph), r * st * np.sin(ph), r * ct])
+    # Exact Hernquist isotropic velocity dispersion proxy (virialized)
+    v_circ = np.sqrt(G * m_tot * r / (r + a) ** 2)
+    sigma = np.sqrt(G * m_tot / (12.0 * a) * (
+        12.0 * r * (r + a) ** 3 / a ** 4 * np.log((r + a) / r)
+        - r / (r + a) * (25.0 + 52.0 * r / a + 42.0 * (r / a) ** 2 + 12.0 * (r / a) ** 3)
+    ))
+    sigma = np.where(np.isfinite(sigma) & (sigma > 0.0), sigma, 0.5 * v_circ)
+    vel = rng.normal(0.0, 1.0, size=(n, 3)) * sigma[:, None]
+    mass = np.full(n, m_tot / n, dtype=np.float64)
+    return pos, vel, mass
+
+
+def _write_ic(path, box, parts_by_type):
+    n_arr = [0] * 6
+    for pt, d in parts_by_type.items():
+        n_arr[pt] = len(d["Masses"])
+    with h5py.File(path, "w") as f:
+        h = f.create_group("Header")
+        h.attrs["NumPart_ThisFile"] = n_arr
+        h.attrs["NumPart_Total"] = n_arr
+        h.attrs["NumPart_Total_HighWord"] = [0] * 6
+        h.attrs["MassTable"] = [0.0] * 6
+        h.attrs["BoxSize"] = box
+        h.attrs["Time"] = 0.0
+        h.attrs["Redshift"] = 0.0
+        h.attrs["NumFilesPerSnapshot"] = 1
+        pid = 1
+        for pt in sorted(parts_by_type.keys()):
+            d = parts_by_type[pt]
+            n = len(d["Masses"])
+            g = f.create_group(f"PartType{pt}")
+            g.create_dataset("Coordinates", data=np.asarray(d["Coordinates"], dtype=np.float64))
+            g.create_dataset("Velocities", data=np.asarray(d["Velocities"], dtype=np.float64))
+            g.create_dataset("Masses", data=np.asarray(d["Masses"], dtype=np.float64))
+            g.create_dataset("ParticleIDs", data=np.arange(pid, pid + n, dtype=np.uint32))
+            pid += n
+            for k, v in d.items():
+                if k not in ("Coordinates", "Velocities", "Masses"):
+                    g.create_dataset(k, data=np.asarray(v, dtype=np.float64))
+
+
+def _write_nbody_params(path, ic_base, out_dir, box, tmax, tbet, max_dt, soft4=0.05, soft1=0.2, soft0=0.1,
+                        err_int=0.02, unit_l=3.085678e21, unit_m=1.989e43, unit_v=1e5):
+    path.write_text(f"""InitCondFile {ic_base}
+OutputDir {out_dir}
+TimeMax {tmax}
+TimeBetSnapshot {tbet}
+TimeOfFirstSnapshot 0
+TimeBegin 0
+TimeBetStatistics {tbet}
+BoxSize {box}
+MaxSizeTimestep {max_dt}
+MinSizeTimestep 1e-10
+ErrTolIntAccuracy {err_int}
+ErrTolTheta 0.5
+ErrTolForceAcc 0.0025
+CourantFac 0.4
+MaxRMSDisplacementFac 0.125
+TreeDomainUpdateFrequency 0.1
+DesNumNgb 32
+MaxNumNgbDeviation 1
+PartAllocFactor 2.5
+ResubmitOn 0
+ResubmitCommand none
+UnitLength_in_cm {unit_l}
+UnitMass_in_g {unit_m}
+UnitVelocity_in_cm_per_s {unit_v}
+Softening_Type0 {soft0}
+Softening_Type1 {soft1}
+Softening_Type2 {soft1}
+Softening_Type3 {soft1}
+Softening_Type4 {soft4}
+Softening_Type5 1e-7
+Softening_Type0_MaxPhysLimit {soft0}
+Softening_Type1_MaxPhysLimit {soft1}
+Softening_Type2_MaxPhysLimit {soft1}
+Softening_Type3_MaxPhysLimit {soft1}
+Softening_Type4_MaxPhysLimit {soft4}
+Softening_Type5_MaxPhysLimit 1e-7
+InitGasTemp 1000.0
+MinGasTemp 10.0
+""")
+
+
+def _run_gizmo(bin_path, pfile, cwd, nproc=2, timeout=180):
+    t0 = time.monotonic()
+    res = subprocess.run(
+        ["mpirun", "-np", str(nproc), bin_path, str(pfile)],
+        cwd=str(cwd), capture_output=True, text=True, timeout=timeout,
+    )
+    wall = time.monotonic() - t0
+    assert res.returncode == 0, f"GIZMO failed (rc={res.returncode}):\n{res.stderr[-2000:]}"
+    return wall, res.stdout
+
+
+def _nbody_stats(snap_path, ptype):
+    with h5py.File(snap_path, "r") as f:
+        g = f[f"PartType{ptype}"]
+        o = np.argsort(g["ParticleIDs"][:])
+        pos = g["Coordinates"][:][o]
+        vel = g["Velocities"][:][o]
+        m = g["Masses"][:][o]
+        pot = g["Potential"][:][o] if "Potential" in g else np.zeros(len(m))
+    com = np.sum(m[:, None] * pos, axis=0) / np.sum(m)
+    vcom = np.sum(m[:, None] * vel, axis=0) / np.sum(m)
+    r = np.linalg.norm(pos - com, axis=1)
+    ke = 0.5 * np.sum(m * np.sum((vel - vcom) ** 2, axis=1))
+    pe = 0.5 * np.sum(m * pot)
+    return {
+        "pos": pos, "vel": vel, "m": m, "com": com, "vcom": vcom,
+        "r10": float(np.percentile(r, 10)),
+        "r50": float(np.percentile(r, 50)),
+        "ke": float(ke), "pe": float(pe), "etot": float(ke + pe),
+    }
+
+
+def _kepler_rel(m_tot, a_pc, e, rng):
+    M = rng.uniform(0.0, 2.0 * np.pi)
+    E = M
+    for _ in range(12):
+        E -= (E - e * np.sin(E) - M) / (1.0 - e * np.cos(E))
+    cosf = (np.cos(E) - e) / (1.0 - e * np.cos(E))
+    sinf = np.sqrt(1.0 - e * e) * np.sin(E) / (1.0 - e * np.cos(E))
+    p = a_pc * (1.0 - e * e)
+    r = p / (1.0 + e * cosf)
+    r_pf = np.array([r * cosf, r * sinf, 0.0])
+    v_pf = np.sqrt(G_ASTRO * m_tot / p) * np.array([-sinf, e + cosf, 0.0])
+    u1, u2, u3 = rng.random(3)
+    q = np.array([
+        np.sqrt(1.0 - u1) * np.sin(2.0 * np.pi * u2),
+        np.sqrt(1.0 - u1) * np.cos(2.0 * np.pi * u2),
+        np.sqrt(u1) * np.sin(2.0 * np.pi * u3),
+        np.sqrt(u1) * np.cos(2.0 * np.pi * u3),
+    ])
+    x, y, z, w = q
+    R = np.array([
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
+        [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
+        [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
+    ])
+    return R @ r_pf, R @ v_pf
+
+
+def test_regime1_dense_softened_clusters_L0(collisionless_bins, tmp_path):
+    """Regime 1: Dense softening-overlapping star clusters (ML_SHARED_FIELD_PATCHES L0 target)."""
+    base_bin, union_bin = collisionless_bins
+    rng = np.random.default_rng(101)
+    # 8 dense clusters of 1000 stars each (r_core = 0.008 << h_soft = 0.15) orbiting a smooth halo
+    p4_list, v4_list, m4_list = [], [], []
+    for k in range(8):
+        ang = 2.0 * np.pi * k / 8.0
+        rc = 2.5
+        c_pos = np.array([rc * np.cos(ang), rc * np.sin(ang), 0.3 * np.sin(2 * ang)])
+        c_vel = np.array([-80.0 * np.sin(ang), 80.0 * np.cos(ang), 0.0])
+        pc, vc, mc = _sample_hernquist(1000, 0.02, 0.008, rng)
+        p4_list.append(pc + c_pos)
+        v4_list.append(vc + c_vel)
+        m4_list.append(mc)
+    p1, v1, m1 = _sample_hernquist(2000, 5.0, 3.0, rng)
+    p4 = np.vstack(p4_list) + 50.0
+    v4 = np.vstack(v4_list)
+    m4 = np.concatenate(m4_list)
+    p1 = p1 + 50.0
+
+    ic = tmp_path / "r1_ics.hdf5"
+    _write_ic(ic, 100.0, {
+        1: {"Coordinates": p1, "Velocities": v1, "Masses": m1},
+        4: {"Coordinates": p4, "Velocities": v4, "Masses": m4},
+    })
+
+    for tag, bpath in [("base", base_bin), ("union", union_bin)]:
+        od = tmp_path / f"out_{tag}"
+        od.mkdir()
+        pf = tmp_path / f"r1_{tag}.params"
+        _write_nbody_params(pf, tmp_path / "r1_ics", od, 100.0, 0.02, 0.01, 0.002, soft4=0.15, soft1=0.5)
+        wall, out = _run_gizmo(bpath, pf, tmp_path, nproc=2)
+        if tag == "union":
+            m_sfp = re.search(r"ML_SHARED_FIELD_PATCHES summary: patches=\d+ \(acc=(\d+) .*? rej=(\d+) .*?saved=(\d+)", out)
+            assert m_sfp is not None, f"Missing SFP summary:\n{out[-1200:]}"
+            acc, rej, saved = map(int, m_sfp.groups())
+            assert acc > 0 and saved >= 2500, f"L0 did not fire meaningfully: acc={acc} rej={rej} saved={saved}"
+            assert acc / max(acc + rej, 1) >= 0.80, f"Low L0 acceptance: {acc}/{acc+rej}"
+            print(f"\n[Regime 1 L0] wall={wall:.2f}s acc={acc} rej={rej} ({100*acc/(acc+rej):.1f}%) walks_saved={saved}")
+
+    sb = _nbody_stats(sorted(glob.glob(str(tmp_path / "out_base/snapshot_*.hdf5")))[-1], 4)
+    su = _nbody_stats(sorted(glob.glob(str(tmp_path / "out_union/snapshot_*.hdf5")))[-1], 4)
+    dr50 = abs(su["r50"] / sb["r50"] - 1.0)
+    dke = abs(su["ke"] / sb["ke"] - 1.0)
+    dv_p99 = float(np.percentile(np.linalg.norm(su["vel"] - sb["vel"], axis=1), 99))
+    print(f"[Regime 1 L0] P4 dr50={dr50:.3e} dKE/KE={dke:.3e} |dv|p99={dv_p99:.3e}")
+    assert dr50 < 2.0e-3
+    assert dke < 2.0e-3
+
+
+def _sample_plummer_exact(n, m_tot, a, rng, G=43007.1):
+    """Exact self-consistent equilibrium Plummer DF: f(q) ~ q^2 (1 - q^2)^(7/2)."""
+    u = rng.uniform(0.002, 0.96, size=n)
+    r = a / np.sqrt(u ** (-2.0 / 3.0) - 1.0)
+    ct = rng.uniform(-1.0, 1.0, size=n)
+    st = np.sqrt(1.0 - ct ** 2)
+    ph = rng.uniform(0.0, 2.0 * np.pi, size=n)
+    pos = np.column_stack([r * st * np.cos(ph), r * st * np.sin(ph), r * ct])
+    v_esc = np.sqrt(2.0 * G * m_tot / np.sqrt(r ** 2 + a ** 2))
+    q_arr = np.empty(n)
+    for k in range(n):
+        while True:
+            q = rng.random()
+            if rng.random() * 0.1 < q * q * (1.0 - q * q) ** 3.5:
+                q_arr[k] = q
+                break
+    vmag = q_arr * v_esc
+    ctv = rng.uniform(-1.0, 1.0, size=n)
+    stv = np.sqrt(1.0 - ctv ** 2)
+    phv = rng.uniform(0.0, 2.0 * np.pi, size=n)
+    vel = np.column_stack([vmag * stv * np.cos(phv), vmag * stv * np.sin(phv), vmag * ctv])
+    mass = np.full(n, m_tot / n, dtype=np.float64)
+    return pos, vel, mass
+
+
+def test_regime2_deep_rung_cusp_boosted_deep_orbit(collisionless_bins, tmp_path):
+    """Regime 2: Galilean-boosted equilibrium deep-rung Plummer core + halo (ML_DEEP_ORBIT target)."""
+    base_bin, union_bin = collisionless_bins
+    rng = np.random.default_rng(202)
+    boost = np.array([45.0, -30.0, 20.0])
+    # Self-consistent equilibrium inner stellar core (10% of total -> deep bins) + extended DM halo
+    # t_dyn(core) ~ 2.2e-4, TimeMax=0.002 (~9 t_dyn << t_relax ~ 20 t_dyn) so BASE is collisionless!
+    p4, v4, m4 = _sample_plummer_exact(1500, 0.5, 0.10, rng)
+    p1, v1, m1 = _sample_plummer_exact(13500, 5.0, 4.0, rng)
+    ic = tmp_path / "r2_ics.hdf5"
+    _write_ic(ic, 200.0, {
+        1: {"Coordinates": p1 + 100.0, "Velocities": v1 + boost, "Masses": m1},
+        4: {"Coordinates": p4 + 100.0, "Velocities": v4 + boost, "Masses": m4},
+    })
+
+    walls, syncs = {}, {}
+    for tag, bpath in [("base", base_bin), ("union", union_bin)]:
+        od = tmp_path / f"out_{tag}"
+        od.mkdir()
+        pf = tmp_path / f"r2_{tag}.params"
+        _write_nbody_params(pf, tmp_path / "r2_ics", od, 200.0, 0.002, 0.0005, 0.0005, soft4=0.02, soft1=0.25, err_int=0.02)
+        wall, out = _run_gizmo(bpath, pf, tmp_path, nproc=2)
+        walls[tag] = wall
+        syncs[tag] = len(re.findall(r"Sync-Point", out))
+        if tag == "union":
+            m_do = re.search(r"ML_DEEP_ORBIT summary: windows=(\d+) avg_peaks=[0-9.]+ promoted_parts=(\d+) stragglers=(\d+) early_close=(\d+)", out)
+            assert m_do is not None, f"Missing ML_DEEP_ORBIT summary:\n{out[-1200:]}"
+            win, prom, strag, early = map(int, m_do.groups())
+            assert win >= 5 and prom >= 1000, f"ML_DEEP_ORBIT barely triggered: win={win} prom={prom}"
+            assert early == 0
+            print(f"\n[Regime 2 DEEP_ORBIT] BASE={walls['base']:.2f}s UNION={wall:.2f}s ({walls['base']/wall:.2f}x) win={win} prom={prom} strag={strag} ({100*strag/max(prom,1):.2f}%)")
+
+    sb = _nbody_stats(sorted(glob.glob(str(tmp_path / "out_base/snapshot_*.hdf5")))[-1], 4)
+    su = _nbody_stats(sorted(glob.glob(str(tmp_path / "out_union/snapshot_*.hdf5")))[-1], 4)
+    dr10 = abs(su["r10"] / sb["r10"] - 1.0)
+    dr50 = abs(su["r50"] / sb["r50"] - 1.0)
+    dke = abs(su["ke"] / sb["ke"] - 1.0)
+    print(f"[Regime 2 DEEP_ORBIT] P4 dr10={dr10:.3e} dr50={dr50:.3e} dKE/KE={dke:.3e}")
+    assert dr10 < 0.03
+    assert dr50 < 0.02
+    assert dke < 0.02
+
+
+def test_regime3_major_merger_safety(collisionless_bins, tmp_path):
+    """Regime 3: Equal-mass plunging major galaxy merger (non-equilibrium safety)."""
+    base_bin, union_bin = collisionless_bins
+    rng = np.random.default_rng(303)
+    pa, va, ma = _sample_hernquist(1500, 2.0, 0.5, rng)
+    pb, vb, mb = _sample_hernquist(1500, 2.0, 0.5, rng)
+    sep = np.array([1.2, 0.3, 0.0])
+    vrel = np.array([-60.0, 15.0, 0.0])
+    p4 = np.vstack([pa - sep, pb + sep]) + 50.0
+    v4 = np.vstack([va - vrel, vb + vrel])
+    m4 = np.concatenate([ma, mb])
+    ic = tmp_path / "r3_ics.hdf5"
+    _write_ic(ic, 100.0, {4: {"Coordinates": p4, "Velocities": v4, "Masses": m4}})
+
+    walls = {}
+    for tag, bpath in [("base", base_bin), ("union", union_bin)]:
+        od = tmp_path / f"out_{tag}"
+        od.mkdir()
+        pf = tmp_path / f"r3_{tag}.params"
+        _write_nbody_params(pf, tmp_path / "r3_ics", od, 100.0, 0.04, 0.02, 0.002, soft4=0.05)
+        wall, _ = _run_gizmo(bpath, pf, tmp_path, nproc=2)
+        walls[tag] = wall
+
+    sb = _nbody_stats(sorted(glob.glob(str(tmp_path / "out_base/snapshot_*.hdf5")))[-1], 4)
+    su = _nbody_stats(sorted(glob.glob(str(tmp_path / "out_union/snapshot_*.hdf5")))[-1], 4)
+    dr10 = abs(su["r10"] / sb["r10"] - 1.0)
+    dr50 = abs(su["r50"] / sb["r50"] - 1.0)
+    dke = abs(su["ke"] / sb["ke"] - 1.0)
+    dcom = float(np.linalg.norm(su["com"] - sb["com"]))
+    print(f"\n[Regime 3 MERGER] BASE={walls['base']:.2f}s UNION={walls['union']:.2f}s dr10={dr10:.3e} dr50={dr50:.3e} dKE={dke:.3e} dCOM={dcom:.3e}")
+    assert dr10 < 0.02
+    assert dr50 < 0.01
+    assert dke < 0.02
+    assert dcom < 1.0e-3
+
+
+def test_regime4_starforge_collisional_cluster_with_gas(starforge_bins, tmp_path):
+    """Regime 4: Collisional STARFORGE mini-cluster + ambient gas (ML_FEWBODY_MULTIPLES union)."""
+    base_bin, union_bin = starforge_bins
+    rng = np.random.default_rng(404)
+    n_bin, n_tri, n_quad, n_single = 4, 2, 1, 70  # 8 + 6 + 4 + 70 = 88 stars
+    n_sys = n_bin + n_tri + n_quad + n_single
+    a_p = 0.2
+    u = rng.uniform(0.02, 0.95, size=n_sys)
+    r = a_p / np.sqrt(u ** (-2.0 / 3.0) - 1.0)
+    ct = rng.uniform(-1.0, 1.0, size=n_sys); st = np.sqrt(1.0 - ct ** 2); ph = rng.uniform(0.0, 2.0 * np.pi, size=n_sys)
+    spos = np.column_stack([r * st * np.cos(ph), r * st * np.sin(ph), r * ct])
+    vesc = np.sqrt(2.0 * G_ASTRO * 90.0 / np.sqrt(r ** 2 + a_p ** 2))
+    svel = rng.normal(0.0, 0.25, size=(n_sys, 3)) * vesc[:, None]
+
+    pos_l, vel_l, m_l, pairs = [], [], [], []
+    idx = 0
+    for _ in range(n_bin):
+        m1, m2 = rng.uniform(0.6, 1.5, size=2)
+        dr, dv = _kepler_rel(m1 + m2, rng.uniform(3.0, 8.0) / AU_PER_PC, 0.25, rng)
+        xc, vc = spos[idx], svel[idx]; idx += 1
+        i0 = len(m_l)
+        pos_l.extend([xc - (m2 / (m1 + m2)) * dr, xc + (m1 / (m1 + m2)) * dr])
+        vel_l.extend([vc - (m2 / (m1 + m2)) * dv, vc + (m1 / (m1 + m2)) * dv])
+        m_l.extend([m1, m2]); pairs.append((i0, i0 + 1))
+    for _ in range(n_tri):
+        m1, m2, m3 = rng.uniform(0.6, 1.3, size=3)
+        dr_i, dv_i = _kepler_rel(m1 + m2, 5.0 / AU_PER_PC, 0.2, rng)
+        dr_o, dv_o = _kepler_rel(m1 + m2 + m3, 100.0 / AU_PER_PC, 0.2, rng)
+        xc, vc = spos[idx], svel[idx]; idx += 1
+        m12 = m1 + m2; mt = m12 + m3
+        x12, v12 = xc - (m3 / mt) * dr_o, vc - (m3 / mt) * dv_o
+        i0 = len(m_l)
+        pos_l.extend([x12 - (m2 / m12) * dr_i, x12 + (m1 / m12) * dr_i, xc + (m12 / mt) * dr_o])
+        vel_l.extend([v12 - (m2 / m12) * dv_i, v12 + (m1 / m12) * dv_i, vc + (m12 / mt) * dv_o])
+        m_l.extend([m1, m2, m3]); pairs.append((i0, i0 + 1))
+    for _ in range(n_quad):
+        m1, m2, m3, m4 = rng.uniform(0.6, 1.2, size=4)
+        dr1, dv1 = _kepler_rel(m1 + m2, 6.0 / AU_PER_PC, 0.2, rng)
+        dr2, dv2 = _kepler_rel(m3 + m4, 6.0 / AU_PER_PC, 0.2, rng)
+        dro, dvo = _kepler_rel(m1 + m2 + m3 + m4, 150.0 / AU_PER_PC, 0.2, rng)
+        xc, vc = spos[idx], svel[idx]; idx += 1
+        m12, m34 = m1 + m2, m3 + m4; mt = m12 + m34
+        x12, v12 = xc - (m34 / mt) * dro, vc - (m34 / mt) * dvo
+        x34, v34 = xc + (m12 / mt) * dro, vc + (m12 / mt) * dvo
+        i0 = len(m_l)
+        pos_l.extend([x12 - (m2 / m12) * dr1, x12 + (m1 / m12) * dr1,
+                      x34 - (m4 / m34) * dr2, x34 + (m3 / m34) * dr2])
+        vel_l.extend([v12 - (m2 / m12) * dv1, v12 + (m1 / m12) * dv1,
+                      v34 - (m4 / m34) * dv2, v34 + (m3 / m34) * dv2])
+        m_l.extend([m1, m2, m3, m4]); pairs.extend([(i0, i0 + 1), (i0 + 2, i0 + 3)])
+    for _ in range(n_single):
+        pos_l.append(spos[idx]); vel_l.append(svel[idx]); m_l.append(rng.uniform(0.4, 1.4)); idx += 1
+
+    pos5 = np.array(pos_l); vel5 = np.array(vel_l); mass5 = np.array(m_l)
+    pos5 -= np.sum(mass5[:, None] * pos5, axis=0) / np.sum(mass5)
+    vel5 -= np.sum(mass5[:, None] * vel5, axis=0) / np.sum(mass5)
+    pos5 += 5.0
+
+    # Add 500 ambient gas cells in a smooth surrounding shell r in [1.0, 3.0] pc
+    ngas = 500
+    rg = rng.uniform(1.0 ** 3, 3.0 ** 3, size=ngas) ** (1.0 / 3.0)
+    cg = rng.uniform(-1.0, 1.0, size=ngas); sg = np.sqrt(1.0 - cg ** 2); pg = rng.uniform(0.0, 2.0 * np.pi, size=ngas)
+    pos0 = 5.0 + np.column_stack([rg * sg * np.cos(pg), rg * sg * np.sin(pg), rg * cg])
+    vel0 = rng.normal(0.0, 0.2, size=(ngas, 3))
+    mass0 = np.full(ngas, 2.0 / ngas)
+    u0 = np.full(ngas, 0.2)
+
+    ic = tmp_path / "r4_ics.hdf5"
+    _write_ic(ic, 10.0, {
+        0: {"Coordinates": pos0, "Velocities": vel0, "Masses": mass0, "InternalEnergy": u0},
+        5: {"Coordinates": pos5, "Velocities": vel5, "Masses": mass5, "StellarFormationTime": np.full(len(mass5), -1.0)},
+    })
+
+    walls = {}
+    for tag, bpath in [("base", base_bin), ("union", union_bin)]:
+        od = tmp_path / f"out_{tag}"
+        od.mkdir()
+        pf = tmp_path / f"r4_{tag}.params"
+        pf.write_text(f"""InitCondFile {tmp_path / 'r4_ics'}
+OutputDir {od}
+TimeMax 0.0015
+TimeBetSnapshot 0.0005
+TimeOfFirstSnapshot 0
+TimeBegin 0
+TimeBetStatistics 0.0005
+BoxSize 10.0
+MaxSizeTimestep 0.00025
+MinSizeTimestep 1e-14
+ErrTolIntAccuracy 0.005
+ErrTolTheta 0.5
+ErrTolForceAcc 0.0025
+CourantFac 0.4
+MaxRMSDisplacementFac 0.125
+TreeDomainUpdateFrequency 0.1
+DesNumNgb 32
+MaxNumNgbDeviation 1
+PartAllocFactor 2.5
+ResubmitOn 0
+ResubmitCommand none
+UnitLength_in_cm 3.085678e+18
+UnitMass_in_g 1.989e+33
+UnitVelocity_in_cm_per_s 100000
+Softening_Type0 1e-3
+Softening_Type1 1e-7
+Softening_Type2 1e-7
+Softening_Type3 1e-7
+Softening_Type4 1e-7
+Softening_Type5 1e-7
+Softening_Type0_MaxPhysLimit 1e-3
+Softening_Type1_MaxPhysLimit 1e-7
+Softening_Type2_MaxPhysLimit 1e-7
+Softening_Type3_MaxPhysLimit 1e-7
+Softening_Type4_MaxPhysLimit 1e-7
+Softening_Type5_MaxPhysLimit 1e-7
+CritPhysDensity 1e13
+CpuTimeBetRestartFile 300
+SinkMaxAccretionRadius 1e-6
+InitGasTemp 100.0
+MinGasTemp 10.0
+""")
+        wall, out = _run_gizmo(bpath, pf, tmp_path, nproc=2, timeout=240)
+        walls[tag] = wall
+        if tag == "union":
+            m_fb = re.search(r"ML_FEWBODY_MULTIPLES summary: windows=(\d+) avg_groups=([0-9.]+) promoted_sinks=(\d+) substeps=(\d+) early_close=(\d+)", out)
+            assert m_fb is not None, f"Missing ML_FEWBODY summary:\n{out[-1200:]}"
+            win, avg_g, _, _, early = int(m_fb.group(1)), float(m_fb.group(2)), int(m_fb.group(3)), int(m_fb.group(4)), int(m_fb.group(5))
+            assert win >= 10 and avg_g >= 5.0 and early == 0
+            print(f"\n[Regime 4 STARFORGE] BASE={walls['base']:.2f}s UNION={wall:.2f}s ({walls['base']/wall:.1f}x) win={win} avg_groups={avg_g:.2f}")
+
+    assert walls["base"] / walls["union"] >= 4.0, f"Expected >=4x speedup, got {walls['base']/walls['union']:.2f}x"
+    sb = sorted(glob.glob(str(tmp_path / "out_base/snapshot_*.hdf5")))[-1]
+    su = sorted(glob.glob(str(tmp_path / "out_union/snapshot_*.hdf5")))[-1]
+    with h5py.File(sb, "r") as fb, h5py.File(su, "r") as fu:
+        mg_b = fb["PartType0/Masses"][:].sum()
+        mg_u = fu["PartType0/Masses"][:].sum()
+        assert abs(mg_u - mg_b) / mg_b < 1e-12
+        ob = np.argsort(fb["PartType5/ParticleIDs"][:])
+        ou = np.argsort(fu["PartType5/ParticleIDs"][:])
+        pb, vb, mb = fb["PartType5/HermiteSyncCoordinates"][:][ob], fb["PartType5/HermiteSyncVelocities"][:][ob], fb["PartType5/Masses"][:][ob]
+        pu, vu, mu = fu["PartType5/HermiteSyncCoordinates"][:][ou], fu["PartType5/HermiteSyncVelocities"][:][ou], fu["PartType5/Masses"][:][ou]
+
+        def _pair_a(p, v, m, i, j):
+            dr = p[j] - p[i]; dv = v[j] - v[i]; gm = G_ASTRO * (m[i] + m[j])
+            eps = 0.5 * np.dot(dv, dv) - gm / np.linalg.norm(dr)
+            return -gm / (2.0 * eps) if eps < 0 else np.nan
+
+        ab = np.array([_pair_a(pb, vb, mb, i, j) for i, j in pairs])
+        au = np.array([_pair_a(pu, vu, mu, i, j) for i, j in pairs])
+        assert np.all(np.isfinite(au))
+        assert np.median(np.abs(au / ab - 1.0)) < 5.0e-4
+
+
+def test_regime5_null_control_gas_floor(collisionless_bins, tmp_path):
+    """Regime 5: Gas-dominated uniform sphere on shared timestep — all 3 ML modules cleanly inert."""
+    base_bin, union_bin = collisionless_bins
+    rng = np.random.default_rng(505)
+    ngas = 1500
+    r = rng.uniform(0.05 ** 3, 2.0 ** 3, size=ngas) ** (1.0 / 3.0)
+    ct = rng.uniform(-1.0, 1.0, size=ngas); st = np.sqrt(1.0 - ct ** 2); ph = rng.uniform(0.0, 2.0 * np.pi, size=ngas)
+    p0 = 25.0 + np.column_stack([r * st * np.cos(ph), r * st * np.sin(ph), r * ct])
+    v0 = rng.normal(0.0, 5.0, size=(ngas, 3))
+    m0 = np.full(ngas, 1.0 / ngas)
+    u0 = np.full(ngas, 100.0)
+    p4, v4, m4 = _sample_hernquist(400, 0.2, 1.5, rng)
+
+    ic = tmp_path / "r5_ics.hdf5"
+    _write_ic(ic, 50.0, {
+        0: {"Coordinates": p0, "Velocities": v0, "Masses": m0, "InternalEnergy": u0},
+        4: {"Coordinates": p4 + 25.0, "Velocities": v4, "Masses": m4},
+    })
+
+    for tag, bpath in [("base", base_bin), ("union", union_bin)]:
+        od = tmp_path / f"out_{tag}"
+        od.mkdir()
+        pf = tmp_path / f"r5_{tag}.params"
+        _write_nbody_params(pf, tmp_path / "r5_ics", od, 50.0, 0.01, 0.005, 0.002, soft4=0.1, soft0=0.1)
+        wall, out = _run_gizmo(bpath, pf, tmp_path, nproc=2)
+        if tag == "union":
+            assert "ML_DEEP_ORBIT summary: windows=0" in out
+            assert "ML_FEWBODY_MULTIPLES summary: windows=0" in out
+            print(f"\n[Regime 5 NULL_CONTROL] UNION wall={wall:.2f}s (all deep/fewbody windows=0)")
+
+    sb = sorted(glob.glob(str(tmp_path / "out_base/snapshot_*.hdf5")))[-1]
+    su = sorted(glob.glob(str(tmp_path / "out_union/snapshot_*.hdf5")))[-1]
+    with h5py.File(sb, "r") as fb, h5py.File(su, "r") as fu:
+        ob = np.argsort(fb["PartType0/ParticleIDs"][:])
+        ou = np.argsort(fu["PartType0/ParticleIDs"][:])
+        ub = fb["PartType0/InternalEnergy"][:][ob]
+        uu = fu["PartType0/InternalEnergy"][:][ou]
+        assert np.max(np.abs((uu - ub) / ub)) < 1.0e-10
