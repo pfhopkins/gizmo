@@ -452,6 +452,18 @@ struct AgsDensitySpec {
         if(!((1 << t) & (ADAPTIVE_GRAVSOFT_FORALL))) { return 0; }
 #endif
 
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+        const volatile int is_rad_packet = CBE_INTEGRATOR_RAD_DOES_TYPE(t);
+        if(is_rad_packet) { return CBE_INTEGRATOR_RADIATION_PARTICLETYPES; }
+#endif
+#ifdef CBE_INTEGRATOR_OWN_MESH
+        const volatile int is_massive_cbe = CBE_INTEGRATOR_MASSIVE_DOES_TYPE(t);
+        if(is_massive_cbe) { return (1 << t); }
+#endif
+#if defined(CBE_INTEGRATOR) && defined(DM_SIDM)
+        if((1 << t) & (DM_SIDM)) { return DM_SIDM; }
+#endif
+
 #ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
         if(!((1 << t) & (ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION))) {
             return ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION;
@@ -474,12 +486,8 @@ struct AgsDensitySpec {
         }
 #endif
 
-#ifdef DM_SIDM
+#if !defined(CBE_INTEGRATOR) && defined(DM_SIDM)
         if((1 << t) & (DM_SIDM)) { return DM_SIDM; }
-#endif
-#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
-        const volatile int is_rad_packet = CBE_INTEGRATOR_RAD_DOES_TYPE(t);
-        if(is_rad_packet) { return CBE_INTEGRATOR_RADIATION_PARTICLETYPES; }
 #endif
 
 #ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
