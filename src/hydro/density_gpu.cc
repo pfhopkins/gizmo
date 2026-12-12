@@ -135,7 +135,7 @@ static std::string g_substep_release_recover_lbl;
 static size_t hydro_substep_dev_csr_pool_bytes(void)
 {
     size_t b = 0;
-    if(g_substep_dev_offsets)   {b += (size_t)(g_substep_dev_csr_rows_cap + 1) * sizeof(int64_t);}
+    if(g_substep_dev_offsets)   {b += ((size_t)g_substep_dev_csr_rows_cap + 1u) * sizeof(int64_t);}
     if(g_substep_dev_neighbors) {b += (size_t)((g_substep_dev_csr_pairs_cap > 0) ? g_substep_dev_csr_pairs_cap : 1) * sizeof(int);}
     if(g_substep_dev_active)    {b += (size_t)g_substep_dev_csr_rows_cap * sizeof(int);}
     return b;
@@ -950,9 +950,8 @@ extern "C" int hydro_substep_dev_pool_trim_if_idle(void)
 void hydro_substep_host_cache_release(void)
 {
     hydro_substep_dev_cache_release();
-    /* hydro_substep_dev_cache_release() already fenced if g_substep_dev_csr_active != 0;
-     * any retained CSR buffers remaining here are already idle and safe to free unfenced. */
     if(g_substep_dev_offsets || g_substep_dev_neighbors || g_substep_dev_active) {
+        hydro_substep_release_fence_checked(g_substep_dev_cache_release_lbl, "hydro_substep_host_cache_release");
         hydro_substep_dev_csr_free_unfenced();
     }
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
@@ -1142,7 +1141,7 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
     auto csr_inc_bytes = [](int want_rows, int64_t want_pairs) -> size_t {
         size_t b = 0;
         if(!g_substep_dev_offsets || !g_substep_dev_active || g_substep_dev_csr_rows_cap < want_rows) {
-            b += (size_t)(want_rows + 1) * sizeof(int64_t) + (size_t)want_rows * sizeof(int);
+            b += ((size_t)want_rows + 1u) * sizeof(int64_t) + (size_t)want_rows * sizeof(int);
         }
         if(!g_substep_dev_neighbors || g_substep_dev_csr_pairs_cap < want_pairs) {
             b += (size_t)((want_pairs > 0) ? want_pairs : 1) * sizeof(int);
@@ -1178,7 +1177,7 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
     }
     if(csr_rows <= 0) {return;}
 
-    const size_t off_bytes = (size_t)(csr_rows + 1) * sizeof(int64_t);
+    const size_t off_bytes = ((size_t)csr_rows + 1u) * sizeof(int64_t);
     const size_t ngb_bytes = (size_t)((csr_pairs > 0) ? csr_pairs : 1) * sizeof(int);
     const size_t act_bytes = (size_t)csr_rows * sizeof(int);
 
@@ -1209,7 +1208,7 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
             const int64_t grow_p = csr_pairs + (csr_pairs >> 3);
             if(grow_p > csr_pairs) {alloc_pairs_cap = grow_p;}
         }
-        size_t alloc_off_b = (size_t)(alloc_rows_cap + 1) * sizeof(int64_t);
+        size_t alloc_off_b = ((size_t)alloc_rows_cap + 1u) * sizeof(int64_t);
         size_t alloc_act_b = (size_t)alloc_rows_cap * sizeof(int);
         size_t alloc_ngb_b = (size_t)alloc_pairs_cap * sizeof(int);
         /* Do not push the retained pool over GIZMO_SUBSTEP_CSR_RETAIN_CAP_BYTES via headroom alone. */

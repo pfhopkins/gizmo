@@ -2383,7 +2383,19 @@ void hydro_gradient_calc(void)
         args.aux = &aux;
 
         const nlr_external_csr *corridor_csr = gizmo_hydro_corridor_external_csr();
-        if(corridor_csr != nullptr) {
+        if(!passer_base) {
+            /* Host scratch OOM on this rank (controlled stop 7711 already requested):
+             * pass an empty active list so the runner allocates zero scratch and never
+             * throws before participating in downstream collective phases. */
+            args.active_list  = nullptr;
+            args.num_active   = 0;
+            args.external_csr = nullptr;
+            if(corridor_mode == GizmoHydroCorridorMode::MODE_A) {
+                args.dispatch_override = NlrForceMode::A;
+            } else if(corridor_mode == GizmoHydroCorridorMode::MODE_B) {
+                args.dispatch_override = NlrForceMode::B;
+            }
+        } else if(corridor_csr != nullptr) {
             args.active_list       = corridor_csr->active_indices;
             args.num_active        = corridor_csr->num_active;
             args.external_csr      = corridor_csr;
