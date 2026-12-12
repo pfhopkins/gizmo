@@ -355,6 +355,53 @@ extern "C" size_t gpu_gravity_tree_bytes_per_node(void)
          + sizeof(integertime);                  /* node_ti  */
 }
 
+extern "C" size_t gpu_gravity_tree_slab_bytes_for(int n, int foreign_cap)
+{
+    if(n <= 0 || foreign_cap < 0) {return SIZE_MAX;}
+    size_t per_node = gpu_gravity_tree_bytes_per_node();
+#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
+    per_node += sizeof(MyGravFloat);
+#endif
+#ifdef RT_USE_GRAVTREE
+    per_node += (size_t) N_RT_FREQ_BINS * sizeof(MyGravFloat);
+#ifdef CHIMES_STELLAR_FLUXES
+    per_node += 2ULL * (size_t) CHIMES_LOCAL_UV_NBINS * sizeof(double);
+#endif
+#endif
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+    per_node += 2ULL * sizeof(Vec3<MyGravFloat>);
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+    per_node += sizeof(MyGravFloat) + sizeof(Vec3<MyGravFloat>);
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    per_node += sizeof(MyGravFloat);
+#endif
+#ifdef SINK_CALC_DISTANCES
+    per_node += sizeof(MyGravFloat) + sizeof(Vec3<MyGravFloat>);
+#if defined(SINK_NODE_MOTION_TRACKED)
+    per_node += sizeof(Vec3<MyGravFloat>) + sizeof(int);
+#endif
+#if defined(SPECIAL_POINT_MOTION)
+    per_node += sizeof(Vec3<MyGravFloat>);
+#endif
+#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+    per_node += sizeof(MyGravFloat);
+#endif
+#endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+    per_node += 6ULL * sizeof(MyGravFloat);
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+    per_node += sizeof(MyGravFloat) + 2ULL * sizeof(Vec3<MyGravFloat>);
+#endif
+    const size_t per_foreign = 2ULL * sizeof(int) + 2ULL * sizeof(MyFloat);
+    if((size_t) n > SIZE_MAX / per_node) {return SIZE_MAX;}
+    const size_t nb = (size_t) n * per_node;
+    if((size_t) foreign_cap > (SIZE_MAX - nb) / per_foreign) {return SIZE_MAX;}
+    return nb + (size_t) foreign_cap * per_foreign;
+}
+
 /* seed_node_ / seed_dirty_ / dirty_[] / mark_dirty / dirty_count_
  * are all gone.  The GPU build pipeline (gpu_nextnode_backup_suns ->
  * gpu_topology_emit_bfs -> gpu_topology_finalize_father ->
@@ -661,6 +708,7 @@ extern "C" void gpu_gravity_tree_alias_nextnode(int *Nextnode_host, int n)
 
 extern "C" struct gpu_gravity_tree_soa_t *gpu_gravity_tree_soa(void) {return soa_valid_ ? &soa_ : NULL;}
 extern "C" int gpu_gravity_tree_capacity(void)                       {return soa_capacity_;}
+extern "C" int gpu_gravity_tree_foreign_leaf_cap(void)               {return soa_.foreign_leaf_cap;}
 extern "C" int gpu_gravity_tree_valid(void)                          {return soa_valid_;}
 extern "C" int gpu_gravity_tree_mirror_slot(int no)
 {
@@ -684,13 +732,24 @@ extern "C" void gpu_nextnode_backup_suns(int n)
      * inside gpu_nextnode_thread would see soa_capacity_ < MaxNodes+1, call
      * free_arrays_(), and destroy the suns_backup we store below — corrupting
      * the nextnode kernel's input on the first treebuild. */
-    int cap = (MaxNodes > 0) ? MaxNodes + 1 : n;
+    int local_cap = (MaxNodes > 0) ? MaxNodes + 1 : n;
+    int cap = local_cap;
     /* Include whatever foreign-node storage exists: what force_treeallocate reserved.  An import
      * larger than that is counted, and the mirror extended to fit it, only once the tree is built. */
     if(AllocatedForeignNodes > 0) {cap += AllocatedForeignNodes;}
     if(soa_capacity_ < cap || !soa_.suns_backup || soa_.foreign_leaf_cap < AllocatedForeignNodes) {
         free_arrays_();
-        if(!alloc_arrays_(cap)) {endrun(913401); soa_capacity_ = 0; soa_valid_ = 0; return;}  /* soft bad-stop: leave SoA invalid before the suns_backup seed reads NULL; drains at next poll */
+        int ok = alloc_arrays_(cap, /*quiet=*/(AllocatedForeignNodes > 0) ? 1 : 0);
+        if(!ok && AllocatedForeignNodes > 0) {
+            /* Optional pre-reserved foreign slots must never turn a clean build into a
+             * controlled stop: free any partial allocations, drop to local-only mirror now,
+             * and let let_exchange grow on demand. */
+            free_arrays_();
+            AllocatedForeignNodes = 0;
+            cap = local_cap;
+            ok = alloc_arrays_(cap, 0);
+        }
+        if(!ok) {free_arrays_(); endrun(913401); soa_capacity_ = 0; soa_valid_ = 0; return;}  /* soft bad-stop: leave SoA invalid before the suns_backup seed reads NULL; drains at next poll */
         soa_capacity_ = cap;
     }
     soa_valid_ = 1;   /* SoA is populated end-to-end by the build kernels;

@@ -2259,7 +2259,8 @@ void read_fof(int num)
 		{
 		  if(ThisTask == 0)
 		    printf("number of files in group catalogues needs to match MPI-Tasks\n");
-		  endrun(0);
+		  fclose(fd);
+		  endrun(11832); goto fof_readback_turn_drain;
 		}
 
 	      if(ThisTask == 0)

@@ -3193,7 +3193,7 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
             if(x.r != r || failed) {continue;}
             for(int w = 0; w < x.n; w++)
             {
-                struct LETNodeWire rec = x.buf[w];
+                struct LETNodeWire &rec = x.buf[w];
                 if(rec.node.u.d.nextnode >= 0) {rec.node.u.d.nextnode += base;}
                 if(rec.node.u.d.sibling  >= 0) {rec.node.u.d.sibling  += base;}
                 pk->scratch[base + w] = rec;
@@ -3399,10 +3399,13 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
      * returns, since a rank that left on its own would strand the others in a later collective. */
     long long foreign_needed = (long long) Numforeignnodes + (long long) total_recv;
     if(foreign_needed_out) *foreign_needed_out = foreign_needed;
-    int foreign_short_local = (foreign_needed > (long long) MaxForeignNodes) ? 1 : 0;
-    int foreign_short_any   = 0;
-    MPI_Allreduce(&foreign_short_local, &foreign_short_any, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-    if(foreign_short_any)
+    int foreign_vote_local[2] = {
+        (foreign_needed > (long long) MaxForeignNodes) ? 1 : 0,
+        force_tree_foreign_needs_physical_grow(foreign_needed)
+    };
+    int foreign_vote_any[2] = {0, 0};
+    MPI_Allreduce(foreign_vote_local, foreign_vote_any, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if(foreign_vote_any[0])
     {
         myfree(recv_hdr_counts); myfree(send_hdr_counts);
         myfree(recv_units_int);  myfree(send_units_int);
@@ -3415,9 +3418,10 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
      * tree cannot hold the import must not begin installing into it.  Unlike the ceiling this is
      * not retryable: the ceiling can be raised, node memory cannot, so it joins the hard-failure
      * statuses the caller already drains. */
-    /* force_tree_grow_foreign_storage reserves geometric + patch headroom when it fits and
-     * falls back silently to exact foreign_needed under memory pressure. */
-    int grow_failed_local = (force_tree_grow_foreign_storage(foreign_needed) != 0) ? 1 : 0;
+    /* force_tree_grow_foreign_storage reserves geometric + patch headroom when it fits,
+     * proactively piggybacks tight ranks when foreign_vote_any[1] is set (0 extra barriers),
+     * and falls back silently to exact foreign_needed under memory pressure. */
+    int grow_failed_local = (force_tree_grow_foreign_storage(foreign_needed, foreign_vote_any[1]) != 0) ? 1 : 0;
     if(!grow_failed_local && AllocatedForeignNodes > 0)
     {
         /* Every foreign slot with storage must have its leaf identity on both sides before anything is installed: the

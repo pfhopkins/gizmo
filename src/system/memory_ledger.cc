@@ -151,6 +151,7 @@ int gizmo_device_has_room(size_t bytes, double fraction)
     trimmed |= nlr_mode_a_hbm_mirror_trim_if_idle();
     trimmed |= transport_substep_kick_pool_trim_if_idle();
     trimmed |= transport_substep_geom_pool_trim_if_idle();
+    trimmed |= gradients_dev_pool_trim_if_idle();
     if(trimmed) {
         free_bytes = 0; total_bytes = 0;
         if(!gizmo_gpu_device_memory(&free_bytes, &total_bytes)) {return 1;}
@@ -158,6 +159,27 @@ int gizmo_device_has_room(size_t bytes, double fraction)
         return (double) bytes <= fraction * (double) free_bytes;
     }
     return 0;
+}
+
+/* Non-trimming headroom query for speculative foreign-node growth during a synchronized
+   grow barrier: checks BOTH device free HBM (without evicting idle transport/corridor pools)
+   AND node-level host physical/strict-overcommit RAM scaled by ranks on this node so
+   concurrent grows on a node cannot induce host or device OOM. */
+int gizmo_tree_speculative_grow_fits(size_t host_bytes, size_t dev_bytes)
+{
+    if(dev_bytes > 0) {
+        size_t free_bytes = 0, total_bytes = 0;
+        if(gizmo_gpu_device_memory(&free_bytes, &total_bytes)) {
+            if((double) dev_bytes > 0.50 * (double) free_bytes) {return 0;}
+        }
+    }
+    if(host_bytes > 0) {
+        const long long n_ranks_node = (GizmoRanksThisNode > 0) ? (long long) GizmoRanksThisNode : 1LL;
+        if(host_bytes > (size_t)(LLONG_MAX / n_ranks_node)) {return 0;}
+        const long long node_bytes = (long long) host_bytes * n_ranks_node;
+        if(!gizmo_node_physical_headroom_ok(node_bytes)) {return 0;}
+    }
+    return 1;
 }
 
 /* Per-process virtual and resident size from /proc/self/status (Linux; 0 elsewhere).
@@ -340,6 +362,10 @@ static void report_memory_ledger_impl(const char *when, int always)
                       node_family_bytes[GIZMO_MEM_PINNED_HOST] / (1024.0 * 1024.0),
                       node_let[0] / (1024.0 * 1024.0), node_let[1] / (1024.0 * 1024.0), node_let[2] / (1024.0 * 1024.0),
                       node_let[3] / (1024.0 * 1024.0), node_let[4] / (1024.0 * 1024.0), node_let[5] / (1024.0 * 1024.0));
+#if defined(GALSF_RESOLVEDISM_RECORDS) || defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
+        n += snprintf(buf + n, (n < (int) sizeof(buf)) ? sizeof(buf) - n : 0, "  single stars: %.3f\n",
+                      node_family_bytes[GIZMO_MEM_SINGLE_STARS] / (1024.0 * 1024.0));
+#endif
         /* Tree-node breakdown: split the "Tree nodes" total into local vs foreign-LET vs
            Father/Nextnode aux, and report the foreign storage that exists vs the since-start
            used high-water (rank-max). "used" is NOT current-at-print: force_treeallocate resets

@@ -784,6 +784,13 @@ enum iofields
   IO_DAMAGE_POROSITY_ACTVCRACKS,  /* Grady-Kipp active-crack radius */
   IO_DAMAGE_POROSITY_FLAWSPERMASS, /* tensile flaws per unit mass of the element's body */
   IO_FLUIDTYPE,
+#ifdef GALSF_RESOLVEDISM
+  IO_SINGLE_STAR_DRAWN_MASS,      /* single stars: drawn IMF mass [Msun] */
+  IO_SINGLE_STAR_BIRTH_Z,         /* single stars: total metallicity at birth */
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+  IO_SINGLE_STAR_BIRTH_DENSITY,   /* single stars: gas density of the parent cell at birth */
+#endif
+#endif
   IO_SPAWNED_EJECTA_ORIGIN,
   IO_LASTENTRY			/* This should be kept - it signals the end of the list */
 };

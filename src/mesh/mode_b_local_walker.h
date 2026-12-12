@@ -151,6 +151,40 @@ void mode_b_walk_and_export(const double pos[3],
                             ModeBExportSink& sink,
                             double j_reach_scale = 1.0);
 
+struct SourceReachSplitPrep;
+
+/* Monotonic epoch advanced whenever any standing-tree bound (len, vmax, divVmax,
+ * hmax_per_type, ti_current, or topology) mutates so split-prep caches never
+ * serve stale live node bounds. */
+uint64_t mode_b_tree_bound_epoch(void);
+void     mode_b_tree_note_bound_change(void);
+
+/* Bring remote top leaf `leaf_node` current at All.Ti_Current and snapshot its live geometry
+ * and per-type symmetric reach bound for split symmetric export discovery. */
+void mode_b_snapshot_topleaf_bounds(int leaf_node,
+                                    unsigned int type_mask,
+                                    double j_reach_scale,
+                                    double center_out[3],
+                                    double *half_len_out,
+                                    double *node_h_out,
+                                    double *vmax_out,
+                                    double *divvmax_out);
+
+/* Split symmetric pure-export walk: replaces wide symmetric top-tree traversal with a narrow
+ * ONEWAY h_q top-tree walk plus a direct scan over the query's SourceReachEntry list (gated by
+ * live canonical node bounds), falling back to mode_b_walk_and_export() when outside linear work
+ * bounds or when source_reach_map_query_leaf() returns -1. */
+void mode_b_walk_and_export_split(const double pos[3],
+                                  double h_q,
+                                  unsigned int type_mask,
+                                  int search_mode,
+                                  mode_b_radius_policy_t radius_policy,
+                                  const ModeBTopleafMap& topleaf_map,
+                                  const SourceReachSplitPrep& split_prep,
+                                  std::vector<int>& leaf_scratch,
+                                  ModeBExportSink& sink,
+                                  double j_reach_scale = 1.0);
+
 /* RECEIVER walk (legacy mode==1): for each exported start-node in
  * node_list[0..n_nodes) (a DomainNodeIndex, -1 terminates early), resume the
  * walk from that node's children and stop when the walk re-enters the

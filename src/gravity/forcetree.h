@@ -248,7 +248,8 @@ int    force_tree_is_allocated(void);   /* nonzero while tree storage is held */
  *  at zero because the count is not knowable when the tree is allocated.  Call once per tree
  *  build, before the first foreign node is installed; a rank importing nothing passes 0 and
  *  does nothing.  Leaves the tree untouched and returns nonzero if the memory is not there. */
-int    force_tree_grow_foreign_storage(long long foreign_needed);
+int    force_tree_foreign_needs_physical_grow(long long foreign_needed);
+int    force_tree_grow_foreign_storage(long long foreign_needed, int sync_grow_any = 0);
 
 /*! Can a particle created at this index be carried by the tree that is standing right now?
  *  Father[] and Nextnode[]'s particle segment span All.TreeParticleSlots entries and are NOT resized

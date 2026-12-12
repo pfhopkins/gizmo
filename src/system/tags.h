@@ -111,6 +111,7 @@
 
 #define TAG_MPI_GENERIC_COM_BUFFER_A 103
 #define TAG_MPI_GENERIC_COM_BUFFER_B 104
+#define TAG_SINGLESTAR_DATA         106      /*!< domain_exchange, SUBFIND redistribution: single-star records sent with their particles */
 #define TAG_IC_STATUS               105      /*!< read_ic: participant-only (readTask..lastTask) bad-stop status reconcile, no MPI_COMM_WORLD */
 
 /* Mode B tiny-N P2P transport — reserved tag block, distinct from all
@@ -130,4 +131,5 @@
 #define TAG_LET_PAY                  323      /*!< let_pack.cc: direct P2P LET padded record payload bytes into flat_recv */
 #define TAG_LET_HDR                  324      /*!< let_pack.cc: direct P2P LET subtree header structs into flat_hdr_recv */
 #define TAG_PSEUDO_RD                325      /*!< forcetree.cc: non-blocking stepped recursive-doubling pseudodata Allgatherv */
+#define TAG_NONPERIOD_HALO_BASE      326      /*!< pm_nonperiodic.cc: +/-2-slab x-halo P2P exchange (uses 4 tags: 326..329) */
 

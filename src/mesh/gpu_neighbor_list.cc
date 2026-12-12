@@ -2057,6 +2057,14 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
         }
     };
 
+    /* When >=25% of the kept segment moves in a single kick batch, rebuilding the index
+     * on the next query is cheaper than staging and raising per-member motion bounds;
+     * still validate finiteness so controlled stop 7740 is never skipped. */
+    if(seg->source_count >= 16384 && (long long) n_valid * 4LL >= (long long) seg->source_count) {
+        validate_and_rebuild();
+        return;
+    }
+
     if(!g_step_sidx_pending_motion) {
         g_step_sidx_pending_motion = new (std::nothrow) std::vector<SidxRaiseRecord>();
         if(!g_step_sidx_pending_motion) {validate_and_rebuild(); return;}
@@ -4170,7 +4178,9 @@ void gizmo_motion_bound_raise(const int *idx, int n)
     gpu_step_sidx_raise_motion(idx, n);
 }
 
-void gx_touched_set_drift_and_mark(integertime time1)
+void gx_touched_set_drift_and_mark(integertime time1,
+                                   void (*on_drifted)(const int *, int, void *),
+                                   void *on_drifted_ctx)
 {
     if(!g_touched_set.counter || !g_touched_set.list) {return;}
 
@@ -4211,7 +4221,10 @@ void gx_touched_set_drift_and_mark(integertime time1)
      * only 19.3% of recorded particles were behind, so that is several times the
      * cache invalidation the work actually justifies, and it can push the dirty
      * tracker over its promote-to-all threshold for nothing. */
-    if(n_drifted > 0) {gizmo_mark_kernel_radius_dirty_indices(g_touched_set.list, n_drifted);}
+    if(n_drifted > 0) {
+        gizmo_mark_kernel_radius_dirty_indices(g_touched_set.list, n_drifted);
+        if(on_drifted) {on_drifted(g_touched_set.list, n_drifted, on_drifted_ctx);}
+    }
 
 #if BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE
     /* A drift through an outflow face removes the particle (its Mass becomes 0), so the mass verdicts the

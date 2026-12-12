@@ -223,6 +223,9 @@ void DensitySpec::apply_active_writeback(const neighbor_loop_args& args,
                                           const AccumData& accum) {
     auto* aux = static_cast<Aux*>(args.aux);
     aux->per_active_final_accum[active_slot] = accum;
+    if(active_slot >= 0 && (size_t)active_slot < aux->per_active_final_nvt.size()) {
+        aux->per_active_final_nvt[active_slot].valid = 0;
+    }
 }
 
 /* ====================================================================
@@ -240,19 +243,160 @@ void DensitySpec::apply_active_writeback(const neighbor_loop_args& args,
  * invoked more than once for the same active, so a converged quantity
  * written from it is not well defined.
  *
- * IterScratch passed for forward-compat: future Specs might persist
- * (e.g.) ConditionNumber from the final iter through scratch into
- * downstream state. Density currently does not need it — finalize
- * re-computes ConditionNumber from accum.NV_T inversion.
+ * IterScratch hands off the converged NV_T inverse, ConditionNumber, and
+ * FaceClosureError from after_iter_body into Aux (when optional
+ * per_active_final_nvt storage was admitted) so finalize avoids re-inverting.
  * ==================================================================== */
 void DensitySpec::apply_active_writeback_iterative(const neighbor_loop_args& args,
                                                     int active_slot, int /*i*/,
                                                     const AccumData& accum,
                                                     double final_h,
-                                                    const IterScratch& /*scratch*/) {
+                                                    const IterScratch& scratch) {
     auto* aux = static_cast<Aux*>(args.aux);
     aux->per_active_final_accum[active_slot] = accum;
     aux->per_active_final_h[active_slot]     = final_h;
+    if(active_slot >= 0 && (size_t)active_slot < aux->per_active_final_nvt.size()) {
+        aux->per_active_final_nvt[active_slot] = scratch.nvt_cache;
+    }
+}
+
+#ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
+namespace {
+DensityHbmGasMirror *g_density_hbm_gas = nullptr;
+int                  g_density_hbm_gas_cap = 0;
+
+KOKKOS_INLINE_FUNCTION
+static void density_pack_gas_mirror_slot(DensityHbmGasMirror &gm,
+                                         const struct particle_data &p,
+                                         const struct gas_cell_data &c)
+{
+    gm.is_gas = (p.Type == 0) ? (unsigned char)1 : (unsigned char)0;
+    if(!gm.is_gas) {
+        gm.Mass = 0.0;
+        gm.delay_pos = 0;
+        gm.timebin_eff = TIMEBINS;
+#ifdef SINGLE_STAR_TIMESTEPPING
+        gm.part_size = 0.0;
+#endif
+        return;
+    }
+    gm.Pos[0] = (double)p.Pos[0];
+    gm.Pos[1] = (double)p.Pos[1];
+    gm.Pos[2] = (double)p.Pos[2];
+    gm.Mass   = (double)p.Mass;
+    gm.VelPred[0] = (double)c.VelPred[0];
+    gm.VelPred[1] = (double)c.VelPred[1];
+    gm.VelPred[2] = (double)c.VelPred[2];
+#ifdef GALSF_SUBGRID_WINDS
+    gm.delay_pos = (c.DelayTime > 0) ? (unsigned char)1 : (unsigned char)0;
+#else
+    gm.delay_pos = 0;
+#endif
+#ifdef SINK_PARTICLES
+    {
+        short int tb = p.TimeBin;
+        if(tb < 0) { tb = -tb - 1; }
+        const integertime dt_j = p.integertime_step();
+        if(dt_j > 0) {
+            while(tb > 1 && GET_INTEGERTIME_FROM_TIMEBIN(tb) > dt_j) { tb--; }
+        }
+        gm.timebin_eff = tb;
+    }
+#else
+    gm.timebin_eff = 0;
+#endif
+#ifdef SINGLE_STAR_TIMESTEPPING
+    gm.part_size = p.Get_Particle_Size();
+#endif
+}
+} /* anonymous namespace */
+#endif
+
+void density_hbm_gas_mirror_release(void)
+{
+#ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
+    if(g_density_hbm_gas) {
+        Kokkos::fence();
+        gizmo_gpu_free_device(g_density_hbm_gas);
+        g_density_hbm_gas = nullptr;
+        g_density_hbm_gas_cap = 0;
+    }
+#endif
+}
+
+void DensitySpec::populate_device_context(const neighbor_loop_args& /*args*/, DeviceContext& ctx)
+{
+    ctx.gas_mirror   = nullptr;
+    ctx.gas_mirror_n = 0;
+}
+
+void DensitySpec::cleanup_device_context(const neighbor_loop_args& /*args*/, DeviceContext& ctx)
+{
+    ctx.gas_mirror   = nullptr;
+    ctx.gas_mirror_n = 0;
+}
+
+void DensitySpec::mode_d_prepare(DeviceContext& ctx, int n_active_total)
+{
+    ctx.gas_mirror   = nullptr;
+    ctx.gas_mirror_n = 0;
+#ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
+    const int ngas = N_gas;
+    /* Enforce O(N_active) scaling: only populate the N_gas mirror when the active
+     * set is at least 1/8 of local gas (N_gas <= 8 * n_active). */
+    if(ctx.host_only || !ctx.P || !ctx.CellP || ngas <= 0 ||
+       (long long)n_active_total * 8LL < (long long)ngas)
+    {
+        return;
+    }
+    if(ngas > g_density_hbm_gas_cap) {
+        if(g_density_hbm_gas) {
+            Kokkos::fence();
+            gizmo_gpu_free_device(g_density_hbm_gas);
+            g_density_hbm_gas = nullptr;
+            g_density_hbm_gas_cap = 0;
+        }
+        const size_t need_bytes = (size_t)ngas * sizeof(DensityHbmGasMirror);
+        if(!gizmo_device_has_room(need_bytes, 0.5)) {return;}
+        g_density_hbm_gas = (DensityHbmGasMirror *)
+            gizmo_gpu_alloc_device(need_bytes, "density_hbm_gas_mirror");
+        if(!g_density_hbm_gas) {return;}
+        g_density_hbm_gas_cap = ngas;
+    }
+    DensityHbmGasMirror *dst = g_density_hbm_gas;
+    const struct particle_data *p_src = ctx.P;
+    const struct gas_cell_data *c_src = ctx.CellP;
+    Kokkos::parallel_for("density_hbm_gas_mirror_build", Kokkos::RangePolicy<>(0, ngas),
+        KOKKOS_LAMBDA(int j) {
+            density_pack_gas_mirror_slot(dst[j], p_src[j], c_src[j]);
+        });
+    Kokkos::fence();
+    ctx.gas_mirror   = g_density_hbm_gas;
+    ctx.gas_mirror_n = ngas;
+#else
+    (void)n_active_total;
+#endif
+}
+
+void DensitySpec::mode_d_on_drifted(const DeviceContext& ctx, const int *drifted_idx, int n_drifted)
+{
+#ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
+    if(!ctx.gas_mirror || ctx.gas_mirror_n <= 0 || !drifted_idx || n_drifted <= 0 || !ctx.P || !ctx.CellP) {return;}
+    DensityHbmGasMirror *dst = g_density_hbm_gas;
+    const int ngas = ctx.gas_mirror_n;
+    const struct particle_data *p_src = ctx.P;
+    const struct gas_cell_data *c_src = ctx.CellP;
+    Kokkos::parallel_for("density_hbm_gas_mirror_patch", Kokkos::RangePolicy<>(0, n_drifted),
+        KOKKOS_LAMBDA(int k) {
+            const int j = drifted_idx[k];
+            if(j >= 0 && j < ngas) {
+                density_pack_gas_mirror_slot(dst[j], p_src[j], c_src[j]);
+            }
+        });
+    Kokkos::fence();
+#else
+    (void)ctx; (void)drifted_idx; (void)n_drifted;
+#endif
 }
 
 
@@ -310,44 +454,7 @@ IterResult DensitySpec::after_iter(const AfterIterContext<DensitySpec>& ctx,
  * Degenerate empty-active-gas cases are guarded locally where normalization
  * would otherwise divide by zero.
  * ==================================================================== */
-static inline double density_pow_ndims(double x)
-{
-#if (NUMDIMS == 3)
-    return x * x * x;
-#elif (NUMDIMS == 2)
-    return x * x;
-#elif (NUMDIMS == 1)
-    return x;
-#else
-    return pow(x, (double) NUMDIMS);
-#endif
-}
-
-static inline double density_pow_2_minus_ndims(double x)
-{
-#if (NUMDIMS == 3)
-    return 1.0 / x;
-#elif (NUMDIMS == 2)
-    return 1.0;
-#elif (NUMDIMS == 1)
-    return x;
-#else
-    return pow(x, (double) (2 - NUMDIMS));
-#endif
-}
-
-static inline double density_pow_ndims_minus_1(double x)
-{
-#if (NUMDIMS == 3)
-    return x * x;
-#elif (NUMDIMS == 2)
-    return x;
-#elif (NUMDIMS == 1)
-    return 1.0;
-#else
-    return pow(x, (double) (NUMDIMS - 1));
-#endif
-}
+/* density_pow_* helpers now live in hydro/density_loop.h (KOKKOS_INLINE_FUNCTION SSOT). */
 
 void density_finalize_post_runner(const std::vector<int>& active_list_concat,
                                   DensitySpec::Aux& aux,
@@ -495,78 +602,51 @@ void density_finalize_post_runner(const std::vector<int>& active_list_concat,
 
         /* ---- (3) Persistent NV_T inversion + FaceClosureError + CN
          * (gas-i only; mirrors legacy density.cc:271-304 final state).
-         * Computes and writes the persistent CellP[i].NV_T, FaceClosureError,
-         * ConditionNumber from the converged accum. Recompute from final
-         * Aux rather than relying on after_iter's scratch values. ---- */
+         * Reuses the exact converged result from after_iter_body when cached
+         * (new_h == h and conditioned); falls back to the shared helper otherwise. ---- */
         if (P[i].Type == 0) {
-            const double V_i = VOLUME_NORM_COEFF_FOR_NDIMS * h_ndims / (NumNgb_eff > 0 ? NumNgb_eff : 1.0);
-            const double dimensional_NV_T_normalizer = density_pow_2_minus_ndims(h);
-            double NV_T_local[3][3];
-            for (int k1 = 0; k1 < 3; ++k1) {
-                for (int k2 = 0; k2 < 3; ++k2) {
-                    NV_T_local[k1][k2] = (double)accum.NV_T[k1][k2] / dimensional_NV_T_normalizer;
+            const bool has_nvt_cache = ((size_t)slot < aux.per_active_final_nvt.size()) && (aux.per_active_final_nvt[slot].valid != 0);
+            if (has_nvt_cache) {
+                const DensityNvtCache &nc = aux.per_active_final_nvt[slot];
+                CellP[i].NV_T[0][0] = nc.inv_upper[0];
+                CellP[i].NV_T[0][1] = nc.inv_upper[1];
+                CellP[i].NV_T[0][2] = nc.inv_upper[2];
+                CellP[i].NV_T[1][1] = nc.inv_upper[3];
+                CellP[i].NV_T[1][2] = nc.inv_upper[4];
+                CellP[i].NV_T[2][2] = nc.inv_upper[5];
+                CellP[i].ConditionNumber = nc.cond_num;
+#if !defined(HYDRO_KERNEL_SURFACE_VOLCORR)
+                CellP[i].FaceClosureError = nc.face_closure_error;
+#endif
+            } else {
+                double Tinv_scaled[3][3] = {};
+                double ConditionNumber = 0.0;
+                double face_closure_val = 0.0;
+                double trace_initial = 0.0;
+                if (!density_compute_nvt_and_closure(h, NumNgb_eff, accum.NV_T, accum.NV_T_face_weights,
+                                                     Tinv_scaled, &ConditionNumber, &face_closure_val, &trace_initial)) {
+                    static std::atomic<int> finalize_nvt_printed{0};
+                    if(finalize_nvt_printed.exchange(1, std::memory_order_relaxed) == 0) {
+                        printf("density_finalize_post_runner: NV_T conditioning failed (trace=%g task=%d i=%d)\n",
+                               trace_initial, ThisTask, i);
+                        fflush(stdout);
+                    }
+                    gizmo_request_controlled_stop(90001057, "density NV_T conditioning failed", __FILE__, __LINE__, __FUNCTION__);
                 }
-            }
-            const double trace_raw_NV_T = (double)accum.NV_T[0][0] + (double)accum.NV_T[1][1] + (double)accum.NV_T[2][2];
-            const double dx_i = sqrt(V_i * trace_raw_NV_T);
-
-            const double ConditionNumber_threshold = 10.0 * CONDITION_NUMBER_DANGER;
-            const double trace_initial = NV_T_local[0][0] + NV_T_local[1][1] + NV_T_local[2][2];
-            double conditioning_term_to_add = 1.05 * (trace_initial / NUMDIMS) / ConditionNumber_threshold;
-            double Tinv[3][3] = {};
-            double ConditionNumber = 0;
-            int conditioned = 0;
-            for (int cond_iter = 0; cond_iter < 200; ++cond_iter) {
-                ConditionNumber = matrix_invert_ndims(NV_T_local, Tinv);
-                if (isfinite(ConditionNumber) && ConditionNumber < ConditionNumber_threshold) { conditioned = 1; break; }
-                if (!(conditioning_term_to_add > 0) || !isfinite(conditioning_term_to_add)) break;
-                for (int k1 = 0; k1 < NUMDIMS; ++k1) {
-                    NV_T_local[k1][k1] += conditioning_term_to_add;
+                for (int k1 = 0; k1 < 3; ++k1) {
+                    for (int k2 = k1; k2 < 3; ++k2) {
+                        CellP[i].NV_T[k1][k2] = (MyFloat)Tinv_scaled[k1][k2];
+                    }
                 }
-                conditioning_term_to_add *= 1.2;
+                CellP[i].ConditionNumber = (MyFloat)ConditionNumber;
+#if !defined(HYDRO_KERNEL_SURFACE_VOLCORR)
+                CellP[i].FaceClosureError = (MyFloat)face_closure_val;
+#endif
             }
-            if (!conditioned) {
-                ConditionNumber = matrix_invert_ndims(NV_T_local, Tinv);
-                if (isfinite(ConditionNumber) && ConditionNumber < ConditionNumber_threshold) { conditioned = 1; }
-            }
-            if (!conditioned) {
-                for (int k1 = 0; k1 < 3; ++k1) { for (int k2 = 0; k2 < 3; ++k2) { Tinv[k1][k2] = 0.0; } }
-                ConditionNumber = ConditionNumber_threshold;
-                static std::atomic<int> finalize_nvt_printed{0};
-                if(finalize_nvt_printed.exchange(1, std::memory_order_relaxed) == 0) {
-                    printf("density_finalize_post_runner: NV_T conditioning failed (trace=%g task=%d i=%d)\n",
-                           trace_initial, ThisTask, i);
-                    fflush(stdout);
-                }
-                gizmo_request_controlled_stop(90001057, "density NV_T conditioning failed", __FILE__, __LINE__, __FUNCTION__);
-            }
-            /* Write back inverted matrix (legacy line 292): upper triangle only. */
-            for (int k1 = 0; k1 < 3; ++k1) {
-                for (int k2 = k1; k2 < 3; ++k2) {
-                    CellP[i].NV_T[k1][k2] = (MyFloat)(Tinv[k1][k2] / dimensional_NV_T_normalizer);
-                }
-            }
-            CellP[i].ConditionNumber = (MyFloat)ConditionNumber;
-
-            /* FaceClosureError final compute (legacy line 296-303). */
-            double face_in[3] = { (double)accum.NV_T_face_weights[0],
-                                  (double)accum.NV_T_face_weights[1],
-                                  (double)accum.NV_T_face_weights[2] };
-            double NV_T_inverted_full[3][3];
-            for (int k1 = 0; k1 < 3; ++k1) {
-                for (int k2 = 0; k2 < 3; ++k2) {
-                    NV_T_inverted_full[k1][k2] = Tinv[k1][k2] / dimensional_NV_T_normalizer;
-                }
-            }
-            double face_out[3] = {0, 0, 0};
-            for (int k1 = 0; k1 < 3; ++k1) {
-                for (int k2 = 0; k2 < 3; ++k2) {
-                    face_out[k1] += 2.0 * V_i * NV_T_inverted_full[k1][k2] * face_in[k2];
-                }
-            }
-            double dimless_face_leak = 0;
-            for (int k1 = 0; k1 < 3; ++k1) dimless_face_leak += fabs(face_out[k1]) / (double)NUMDIMS;
 #ifdef HYDRO_KERNEL_SURFACE_VOLCORR
+            const double face_in[3] = { (double)accum.NV_T_face_weights[0],
+                                        (double)accum.NV_T_face_weights[1],
+                                        (double)accum.NV_T_face_weights[2] };
             double closure_asymm = 0;
             for (int k1 = 0; k1 < 3; ++k1) closure_asymm += face_in[k1] * face_in[k1];
             const double particle_inverse_volume = NumNgb_eff / (VOLUME_NORM_COEFF_FOR_NDIMS * h_ndims);
@@ -580,8 +660,6 @@ void density_finalize_post_runner(const std::vector<int>& active_list_concat,
             }
 #endif
             CellP[i].FaceClosureError = (MyFloat)surface_volume_factor;
-#else
-            CellP[i].FaceClosureError = (MyFloat)(dimless_face_leak / (2.0 * (double)NUMDIMS * density_pow_ndims_minus_1(dx_i)));
 #endif
         }
 
@@ -923,6 +1001,12 @@ void density(void)
     DensitySpec::Aux &aux = s_aux;
     aux.per_active_final_accum.resize(active_list_concat.size());
     aux.per_active_final_h    .resize(active_list_concat.size());
+    /* Optional NV_T cache: swallow bad_alloc locally so one rank never throws before collective runner entry. */
+    try {
+        aux.per_active_final_nvt.assign(active_list_concat.size(), DensityNvtCache{});
+    } catch(const std::bad_alloc &) {
+        std::vector<DensityNvtCache>().swap(aux.per_active_final_nvt);
+    }
 
     /* (4) Single gas-only subgroup (design §1b). */
     std::vector<NlrSubgroup> subgroups = density_build_subgroups(
@@ -953,9 +1037,11 @@ void density(void)
     }
     /* Trim retained Aux capacity if an abnormally huge step exceeded 320 MiB. */
     if (aux.per_active_final_accum.capacity() * sizeof(DensitySpec::AccumData)
-        + aux.per_active_final_h.capacity() * sizeof(double) > 320ULL * 1024ULL * 1024ULL) {
+        + aux.per_active_final_h.capacity() * sizeof(double)
+        + aux.per_active_final_nvt.capacity() * sizeof(DensityNvtCache) > 320ULL * 1024ULL * 1024ULL) {
         std::vector<DensitySpec::AccumData>().swap(aux.per_active_final_accum);
         std::vector<double>().swap(aux.per_active_final_h);
+        std::vector<DensityNvtCache>().swap(aux.per_active_final_nvt);
     }
     /* The finalize wrote each active's converged KernelRadius: a kept neighbour index takes the new
      * reaches before its next walk. */

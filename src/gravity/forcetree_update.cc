@@ -285,6 +285,7 @@ void force_update_tree(void)
         DomainList = NULL;
         PRINT_STATUS(" ..Tree has been updated dynamically");
     }
+    mode_b_tree_note_bound_change();
 
 }
 
@@ -677,24 +678,27 @@ static inline void list_pending_topnode(int no)
     }
 }
 
-static void raise_chain_motion_bound(int i, int stop_at_bounded)
+static int raise_chain_motion_bound(int i, int stop_at_bounded)
 {
     const MyFloat vmax = (MyFloat) particle_motion_speed_bound(i, P, CellP);
+    int raised = 0;
     for(int no = Father[i]; no >= 0; no = Nodes[no].u.d.father)
     {
         const int bounded = (Extnodes[no].vmax >= vmax);
         if(bounded && stop_at_bounded) {break;}
-        if(!bounded) {raise_node_motion_bound(no, vmax);}
+        if(!bounded) {raise_node_motion_bound(no, vmax); raised = 1;}
         /* An insertion lists its top-level nodes whether or not they were raised here, so other ranks'
          * copies never depend on how an earlier local raise was published. */
         if(Nodes[no].u.d.bitflags & (1 << BITFLAG_TOPLEVEL)) {list_pending_topnode(no);}
     }
+    return raised;
 }
 
 void gravity_note_motion_bound(const int *idx, int n)
 {
     if(n <= 0 || !idx || !Father || !Nodes || !Extnodes) {return;}
     pending_topnodes_ensure();
+    int any_changed = 0;
     for(int k = 0; k < n; k++)
     {
         const int i = idx[k];
@@ -702,8 +706,9 @@ void gravity_note_motion_bound(const int *idx, int n)
          * was raised at its insertion and is reachable here once its creator re-sequences it under
          * NumPart; nothing changes its velocity in between. */
         if(i < 0 || i >= NumPart || i >= All.TreeParticleSlots) {continue;}
-        raise_chain_motion_bound(i, 1);
+        if(raise_chain_motion_bound(i, 1)) {any_changed = 1;}
     }
+    if(any_changed) {mode_b_tree_note_bound_change();}
 }
 
 /* A particle force_add_element_to_tree has just linked into the standing tree.  Its slot may lie past
@@ -717,7 +722,7 @@ void gravity_note_inserted_motion_bound(int i)
      * once the type is final. */
     if(P[i].Type == 0 && i >= All.MaxPartGas) {return;}
     pending_topnodes_ensure();
-    raise_chain_motion_bound(i, 0);
+    if(raise_chain_motion_bound(i, 0)) {mode_b_tree_note_bound_change();}
 }
 
 /* A particle relocated discontinuously in a standing tree -- spawned beside its parent, or a sink re-centred on its accreted mass or
@@ -744,6 +749,7 @@ static double node_length_to_hold(int no, int i)
 void gravity_note_set_positions(const int *idx, int n)
 {
     if(n <= 0 || !idx || !force_tree_is_allocated() || !Father || !Nodes) {return;}
+    int any_changed = 0;
     for(int k = 0; k < n; k++)
     {
         const int i = idx[k];
@@ -766,6 +772,7 @@ void gravity_note_set_positions(const int *idx, int n)
             if(Nodes[no].len >= need) {continue;}
             Nodes[no].len = (MyFloat) (need * (1. + 1.e-6)); /* slack for roundoff */
             force_soa_raise_len(no, Nodes[no].len);
+            any_changed = 1;
             if(Nodes[no].u.d.bitflags & (1 << BITFLAG_TOPLEVEL))
             {
                 pending_topnodes_ensure(); list_pending_topnode(no);
@@ -774,6 +781,7 @@ void gravity_note_set_positions(const int *idx, int n)
             }
         }
     }
+    if(any_changed) {mode_b_tree_note_bound_change();}
 }
 
 /* A member's kernel length grows at particle_radius_growth_rate, which carries its dilation factor. That factor
@@ -787,8 +795,8 @@ void gravity_note_radius_growth_rates(const int *idx, int n)
     pending_topnodes_ensure();
 #ifdef _OPENMP
     if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n)) {
-        int bad_rate = 0;
-        #pragma omp parallel for schedule(static) reduction(|:bad_rate)
+        int bad_rate = 0, any_changed = 0;
+        #pragma omp parallel for schedule(static) reduction(|:bad_rate,any_changed)
         for(int k = 0; k < n; k++)
         {
             const int i = idx[k];
@@ -801,6 +809,7 @@ void gravity_note_radius_growth_rates(const int *idx, int n)
                 /* Any thread that raises a node continues up its ancestor chain before the OMP barrier,
                  * so a thread observing divVmax >= rate can break safely and still preserve the ancestor invariant. */
                 if(!atomic_max_double(&Extnodes[no].divVmax, rate)) {break;}
+                any_changed |= 1;
                 if(Nodes[no].u.d.bitflags & (1 << BITFLAG_TOPLEVEL))
                 {
                     #pragma omp critical(PendingTopnodeRadiusGrowth)
@@ -810,6 +819,7 @@ void gravity_note_radius_growth_rates(const int *idx, int n)
                 }
             }
         }
+        if(any_changed) {mode_b_tree_note_bound_change();}
         if(bad_rate) {
             gizmo_request_controlled_stop(7741, "a particle has a non-finite radius growth rate, so its tree node bound cannot be updated",
                                           __FILE__, __LINE__, __FUNCTION__);
@@ -817,7 +827,7 @@ void gravity_note_radius_growth_rates(const int *idx, int n)
         return;
     }
 #endif
-    int bad_rate = 0;
+    int bad_rate = 0, any_changed = 0;
     for(int k = 0; k < n; k++)
     {
         const int i = idx[k];
@@ -830,9 +840,11 @@ void gravity_note_radius_growth_rates(const int *idx, int n)
             /* A node already bounding the rate has ancestors that do too. */
             if(Extnodes[no].divVmax >= rate) {break;}
             Extnodes[no].divVmax = rate;
+            any_changed = 1;
             if(Nodes[no].u.d.bitflags & (1 << BITFLAG_TOPLEVEL)) {list_pending_topnode(no);}
         }
     }
+    if(any_changed) {mode_b_tree_note_bound_change();}
     if(bad_rate) {
         gizmo_request_controlled_stop(7741, "a particle has a non-finite radius growth rate, so its tree node bound cannot be updated",
                                       __FILE__, __LINE__, __FUNCTION__);
@@ -939,6 +951,7 @@ void gravity_flush_pending_motion_bounds(void)
         for(int ta = 1; ta < NTask; ta++) {offsets[ta] = offsets[ta - 1] + counts[ta - 1];}
         gizmo_mpi_allgatherv_typed(loc, n_local, all, counts, offsets, sizeof(struct NodeBound), MPI_COMM_WORLD);
         const ModeBTopleafMap &topleaf_map = mode_b_topleaf_map_current();
+        int any_changed = 0;
         for(int r = 0; r < total; r++)
         {
             int no = all[r].node;
@@ -948,22 +961,24 @@ void gravity_flush_pending_motion_bounds(void)
             /* a particle was placed in this top leaf (gravity_note_set_positions) */
             if(all[r].placed) {source_reach_map_mark_stale(topleaf_map.topleaf_of(no, All.TreeNodeIndexBase));}
             /* the same centre on every rank, so the length that holds the placed particle holds it in this copy too */
-            if(Nodes[no].len < all[r].cover) {Nodes[no].len = all[r].cover; force_soa_raise_len(no, Nodes[no].len);}
+            if(Nodes[no].len < all[r].cover) {Nodes[no].len = all[r].cover; force_soa_raise_len(no, Nodes[no].len); any_changed = 1;}
             const MyFloat vmax = all[r].vmax;
             while(no >= 0)
             {
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
                 const int vmax_bounded = (Extnodes[no].vmax >= vmax), divv_bounded = (Extnodes[no].divVmax >= all[r].divVmax);
                 if(vmax_bounded && divv_bounded) {break;}
-                if(!vmax_bounded) {raise_node_motion_bound(no, vmax);}
-                if(!divv_bounded) {Extnodes[no].divVmax = all[r].divVmax;}
+                if(!vmax_bounded) {raise_node_motion_bound(no, vmax); any_changed = 1;}
+                if(!divv_bounded) {Extnodes[no].divVmax = all[r].divVmax; any_changed = 1;}
 #else
                 if(Extnodes[no].vmax >= vmax) {break;}
                 raise_node_motion_bound(no, vmax);
+                any_changed = 1;
 #endif
                 no = Nodes[no].u.d.father;
             }
         }
+        if(any_changed) {mode_b_tree_note_bound_change();}
         myfree(all); myfree(loc);
     }
     gravity_clear_pending_motion_bounds();
@@ -1579,6 +1594,7 @@ void force_update_hmax(void)
   myfree(counts);
   if(on_device) {gpu_force_update_hmax_release();} else {myfree(DomainList);}
 
+  mode_b_tree_note_bound_change();
   force_bump_hmax_refresh_generation();   /* ancestor boxes re-drifted + per-type bands re-seeded */
   cpu_charge(CPU_TREEHMAXUPDATE, measure_time());
 }

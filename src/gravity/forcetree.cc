@@ -194,6 +194,7 @@ int force_tree_is_allocated(void) {return tree_allocated_flag;}
    reallocating the node arrays and copying the local tree into them.  Trees built for group finding (their
    decompositions pass UseAllTimeBins = 1) and the restart read neither update nor use it. */
 static long long remembered_foreign_slots = 0;
+static int       remembered_foreign_low_streak = 0;
 static int building_gravity_tree = 0;   /* set only for the duration of force_treebuild_gravity */
 static int node_arrays_foreign_slots = 0;   /* foreign slots the node arrays were allocated with (the sidecars can lack them) */
 int force_tree_remembered_foreign_slots(void) {return (int) ((remembered_foreign_slots < (long long) INT_MAX) ? remembered_foreign_slots : INT_MAX);}
@@ -918,12 +919,36 @@ let_build_attempt:
         gizmo_exit_bad_stop_if_requested("treebuild:before_publish");
         g_force_treebuild_generation++;   /* topology + Father[] + node structure changed: before the map build, which reads the top-leaf map cached per generation */
         source_reach_map_build(!not_whole_tree_any && pseudo_ok);   /* closes the prior tree's gate account and arms the deferred post-density build */
-        if(building_gravity_tree && !not_whole_tree_any && foreign_needed > remembered_foreign_slots)
+        if(building_gravity_tree && !not_whole_tree_any)
         {
-            /* An import that outgrew the reservation raises it by a quarter at least, so a demand creeping upward is grown
-               rarely instead of at every new high; a jump past that is taken as it stands, with no quarter on top. */
-            const long long by_quarter = (5 * remembered_foreign_slots + 3) / 4;
-            remembered_foreign_slots = (foreign_needed > by_quarter) ? foreign_needed : by_quarter;
+            /* Track actual foreign-node demand cleanly without overshooting the live
+             * allocation on a non-growing build (which previously triggered gratuitous
+             * host+SoA reallocations on the very next lightweight domain decomposition).
+             * Decay gently after sustained low demand so transient spikes aren't held forever. */
+            if(foreign_needed > remembered_foreign_slots)
+            {
+                const long long by_quarter = (5 * remembered_foreign_slots + 3) / 4;
+                long long next_rem = (foreign_needed > by_quarter) ? foreign_needed : by_quarter;
+                if(AllocatedForeignNodes > 0 && foreign_needed <= (long long) AllocatedForeignNodes
+                   && next_rem > (long long) AllocatedForeignNodes)
+                {
+                    next_rem = (long long) AllocatedForeignNodes;
+                }
+                remembered_foreign_slots = next_rem;
+                remembered_foreign_low_streak = 0;
+            }
+            else if(remembered_foreign_slots > 0 && foreign_needed * 2LL < remembered_foreign_slots)
+            {
+                if(++remembered_foreign_low_streak >= 32)
+                {
+                    remembered_foreign_slots = (remembered_foreign_slots + foreign_needed) / 2;
+                    remembered_foreign_low_streak = 0;
+                }
+            }
+            else
+            {
+                remembered_foreign_low_streak = 0;
+            }
         }
     }
 
@@ -4422,7 +4447,10 @@ void force_treeallocate(int maxnodes, int tree_particle_slots, int foreign_node_
      * own. */
     if(retained.nodes_base && retained.extnodes_base
        && retained.node_slots >= total_node_slots
-       && retained.node_slots <= 2LL * total_node_slots)
+       && (retained.node_slots <= 2LL * total_node_slots
+           || (retained.node_slots <= 4LL * total_node_slots
+               && gizmo_tree_speculative_grow_fits((size_t)(retained.node_slots - total_node_slots) * (sizeof(struct NODE) + sizeof(struct extNODE)),
+                                                   (size_t)(retained.node_slots - total_node_slots) * (sizeof(struct NODE) + sizeof(struct extNODE))))))
     {
         Nodes_base    = retained.nodes_base;    retained.nodes_base    = NULL;
         Extnodes_base = retained.extnodes_base; retained.extnodes_base = NULL;
@@ -4436,28 +4464,44 @@ void force_treeallocate(int maxnodes, int tree_particle_slots, int foreign_node_
         if(retained.extnodes_base) {gpu_tree_free_bytes(retained.extnodes_base); retained.extnodes_base = NULL;}
         if(retained.nodes_base)    {gpu_tree_free_bytes(retained.nodes_base);    retained.nodes_base    = NULL;}
         retained.node_slots = 0;
-        bytes = (size_t) total_node_slots * sizeof(struct NODE);
-        Nodes_base = (struct NODE *) gpu_tree_alloc_host_built_bytes(bytes, "tree_nodes");
+        /* Optional pre-reserved foreign slots must never turn a clean allocation into a
+         * controlled stop: if the foreign-padded allocation fails, retry local-only (0 foreign
+         * slots) and let force_tree_grow_foreign_storage size on demand after LET counting. */
+        for(int alloc_try = 0; alloc_try < 2; alloc_try++)
+        {
+            if(alloc_try == 1)
+            {
+                if(foreign_slots <= 0) {break;}
+                if(Nodes_base) {gpu_tree_free_bytes(Nodes_base); Nodes_base = NULL;}
+                foreign_slots = 0;
+                node_arrays_foreign_slots = 0;
+                total_node_slots = (long long) MaxNodes + 1LL;
+            }
+            bytes = (size_t) total_node_slots * sizeof(struct NODE);
+            Nodes_base = (struct NODE *) gpu_tree_alloc_host_built_bytes(bytes, "tree_nodes");
+            if(!Nodes_base) {continue;}
+            bytes = (size_t) total_node_slots * sizeof(struct extNODE);
+            Extnodes_base = (struct extNODE *) gpu_tree_alloc_host_built_bytes(bytes, "tree_extnodes");
+            if(Extnodes_base) {break;}
+        }
         if(!Nodes_base)
         {
             printf("failed to allocate %d tree-nodes (%g MB) in SharedSpace.\n",
-                   MaxNodes, bytes / (1024.0 * 1024.0));
+                   MaxNodes, ((double) total_node_slots * sizeof(struct NODE)) / (1024.0 * 1024.0));
             gizmo_request_controlled_stop(90000082, "force_treeallocate: tree Nodes UVM/SharedSpace OOM (add ranks/nodes or reduce tree/LET-foreign demand)", __FILE__, __LINE__, __FUNCTION__);
             abort_cleanup_retained();
             return;
         }
-        gizmo_mem_account_add(GIZMO_MEM_TREE_NODES, (long long) bytes);   /* Nodes_base */
-        bytes = (size_t) total_node_slots * sizeof(struct extNODE);
-        Extnodes_base = (struct extNODE *) gpu_tree_alloc_host_built_bytes(bytes, "tree_extnodes");
+        gizmo_mem_account_add(GIZMO_MEM_TREE_NODES, total_node_slots * (long long) sizeof(struct NODE));   /* Nodes_base */
         if(!Extnodes_base)
         {
             printf("failed to allocate %d tree-extnodes (%g MB) in SharedSpace.\n",
-                   MaxNodes, bytes / (1024.0 * 1024.0));
+                   MaxNodes, ((double) total_node_slots * sizeof(struct extNODE)) / (1024.0 * 1024.0));
             gizmo_request_controlled_stop(90000083, "force_treeallocate: tree Extnodes UVM/SharedSpace OOM (add ranks/nodes or reduce tree/LET-foreign demand)", __FILE__, __LINE__, __FUNCTION__);
             abort_cleanup_retained();
             return;
         }
-        gizmo_mem_account_add(GIZMO_MEM_TREE_NODES, (long long) bytes);   /* Extnodes_base */
+        gizmo_mem_account_add(GIZMO_MEM_TREE_NODES, total_node_slots * (long long) sizeof(struct extNODE));   /* Extnodes_base */
         g_live_node_slots = total_node_slots;
     }
     Nodes = Nodes_base - All.TreeNodeIndexBase;
@@ -4535,7 +4579,10 @@ void force_treeallocate(int maxnodes, int tree_particle_slots, int foreign_node_
     {
         if(retained.foreign_tag && retained.foreign_type && retained.foreign_zeta && retained.foreign_soft
            && retained.foreign_slots >= foreign_slots
-           && (long long) retained.foreign_slots <= 2LL * (long long) foreign_slots)
+           && ((long long) retained.foreign_slots <= 2LL * (long long) foreign_slots
+               || ((long long) retained.foreign_slots <= 4LL * (long long) foreign_slots
+                   && gizmo_tree_speculative_grow_fits((size_t)(retained.foreign_slots - foreign_slots) * (2ULL * sizeof(int) + 2ULL * sizeof(MyFloat)),
+                                                       (size_t)(retained.foreign_slots - foreign_slots) * (2ULL * sizeof(int) + 2ULL * sizeof(MyFloat))))))
         {
             ForeignLeafTag  = retained.foreign_tag;  retained.foreign_tag  = NULL;
             ForeignLeafType = retained.foreign_type; retained.foreign_type = NULL;
@@ -4543,12 +4590,35 @@ void force_treeallocate(int maxnodes, int tree_particle_slots, int foreign_node_
             ForeignLeafSoft = retained.foreign_soft; retained.foreign_soft = NULL;
             g_live_foreign_sidecar_slots = retained.foreign_slots;
             retained.foreign_slots = 0;
-            memset(ForeignLeafTag,  0, (size_t) foreign_slots * sizeof(int));
-            memset(ForeignLeafType, 0, (size_t) foreign_slots * sizeof(int));
-            memset(ForeignLeafZeta, 0, (size_t) foreign_slots * sizeof(MyFloat));
-            memset(ForeignLeafSoft, 0, (size_t) foreign_slots * sizeof(MyFloat));
+            /* Preserve already-allocated retained headroom when BOTH host node arrays and the
+             * retained GPU mirror already cover it, avoiding clamping alloc/used to 1.00 and
+             * triggering immediate re-enabling/realloc on the next build. Zero the full enabled
+             * range so no stale tags can ever be exposed. */
+            int enable_foreign = foreign_slots;
+            {
+                const int soa_cap_now = gpu_gravity_tree_capacity();
+                const int soa_fcap_now = gpu_gravity_tree_foreign_leaf_cap();
+                if(soa_cap_now > 0 && soa_fcap_now > 0) {
+                    const long long local_slots_now = (long long) MaxNodes + 1LL;
+                    long long host_cap = g_live_node_slots - local_slots_now;
+                    if(host_cap > (long long) g_live_foreign_sidecar_slots) {host_cap = (long long) g_live_foreign_sidecar_slots;}
+                    if(host_cap > (long long) MaxForeignNodes) {host_cap = (long long) MaxForeignNodes;}
+                    long long mirror_cap = (long long) soa_cap_now - local_slots_now;
+                    if(mirror_cap > (long long) soa_fcap_now) {mirror_cap = (long long) soa_fcap_now;}
+                    if(mirror_cap < host_cap) {host_cap = mirror_cap;}
+                    if(host_cap > (long long) enable_foreign) {enable_foreign = (int) host_cap;}
+                }
+            }
+            if(enable_foreign > 0)
+            {
+                memset(ForeignLeafTag,  0, (size_t) enable_foreign * sizeof(int));
+                memset(ForeignLeafType, 0, (size_t) enable_foreign * sizeof(int));
+                memset(ForeignLeafZeta, 0, (size_t) enable_foreign * sizeof(MyFloat));
+                memset(ForeignLeafSoft, 0, (size_t) enable_foreign * sizeof(MyFloat));
+            }
             gizmo_mem_account_add(GIZMO_MEM_TREE_NODES, (long long) g_live_foreign_sidecar_slots * (long long) (2 * sizeof(int) + 2 * sizeof(MyFloat)));
-            AllocatedForeignNodes = foreign_slots;
+            AllocatedForeignNodes = enable_foreign;
+            node_arrays_foreign_slots = enable_foreign;
         }
         else
         {
@@ -4666,7 +4736,30 @@ void force_treeallocate(int maxnodes, int tree_particle_slots, int foreign_node_
  *  Each array is replaced only once its successor is allocated and filled, so a failure here
  *  leaves the tree exactly as it was, with a status for the caller to reduce and report.
  *  Returns 0 on success, nonzero on failure. */
-int force_tree_grow_foreign_storage(long long foreign_needed)
+int force_tree_foreign_needs_physical_grow(long long foreign_needed)
+{
+    if(foreign_needed <= 0) {return 0;}
+    if(foreign_needed > (long long) MaxForeignNodes) {return 0;}
+    const long long local_slots = (long long) MaxNodes + 1LL;
+    const long long req_slots   = local_slots + foreign_needed;
+    const int host_fits = (g_live_node_slots >= req_slots
+                           && (long long) g_live_foreign_sidecar_slots >= foreign_needed
+                           && ForeignLeafTag && ForeignLeafType && ForeignLeafZeta && ForeignLeafSoft) ? 1 : 0;
+    const int mirror_cap = gpu_gravity_tree_capacity();
+    const int mirror_fcap = gpu_gravity_tree_foreign_leaf_cap();
+    const int mirror_fits = (!gpu_gravity_tree_valid())
+                            || ((long long) mirror_cap >= req_slots && (long long) mirror_fcap >= foreign_needed);
+    return (host_fits && mirror_fits) ? 0 : 1;
+}
+
+static size_t force_tree_grow_host_bytes_for(long long total_slots, long long foreign_slots)
+{
+    const size_t node_b = (size_t) total_slots * (sizeof(struct NODE) + sizeof(struct extNODE));
+    const size_t side_b = (size_t) foreign_slots * (2 * sizeof(int) + 2 * sizeof(MyFloat));
+    return node_b + side_b;
+}
+
+int force_tree_grow_foreign_storage(long long foreign_needed, int sync_grow_any)
 {
     if(foreign_needed <= 0) {return 0;}   /* nothing to add */
     if(foreign_needed > (long long) MaxForeignNodes)
@@ -4686,11 +4779,10 @@ int force_tree_grow_foreign_storage(long long foreign_needed)
     long long preferred_foreign_ll = foreign_needed + 16384LL;
     if(preferred_foreign_ll > (long long) MaxForeignNodes) {preferred_foreign_ll = (long long) MaxForeignNodes;}
     const int n_foreign_pref = (int) preferred_foreign_ll;
-    if(n_foreign_pref <= AllocatedForeignNodes) {return 0;}   /* already have full patch headroom */
 
     const long long local_slots = (long long) MaxNodes + 1LL;   /* the +1 sentinel travels with the local tree */
     const long long req_slots   = local_slots + (long long) n_foreign_req;
-    const int old_foreign = AllocatedForeignNodes;
+    int old_foreign = AllocatedForeignNodes;
     const long long keep_slots = local_slots + (long long) Numforeignnodes;
 
     auto try_enable_retained = [&](int min_foreign, int allow_fallback_to_old) -> int {
@@ -4731,23 +4823,68 @@ int force_tree_grow_foreign_storage(long long foreign_needed)
         return 1;
     };
 
-    /* Fast path: retained physical buffers already hold enough slots for the preferred capacity. */
+    /* Fast path: already have full patch headroom, OR retained physical buffers already hold enough. */
+    int already_fits_pref = (n_foreign_pref <= AllocatedForeignNodes) ? 1 : 0;
+    if(!already_fits_pref)
     {
         const int rc_fast = try_enable_retained(n_foreign_pref, 1);
-        if(rc_fast > 0) {return 0;}
-        if(rc_fast < 0) {return 1;}
+        if(rc_fast > 0) {already_fits_pref = 1; old_foreign = AllocatedForeignNodes;}
+        else if(rc_fast < 0) {return 1;}
     }
 
-    /* Slow path: physically grow foreign storage with 1.25x geometric headroom (and at least
-     * n_foreign_pref slots for targeted on-demand LET patches, clamped to MaxForeignNodes) so
-     * monotonically creeping LET sizes do not trigger per-build reallocations; falls back
-     * cleanly to retained buffers (if they already fit foreign_needed) or exact foreign_needed. */
-    long long alloc_foreign_ll = (long long) n_foreign_req + (long long) n_foreign_req / 4;
-    if((long long) n_foreign_pref > alloc_foreign_ll) {alloc_foreign_ll = (long long) n_foreign_pref;}
-    const long long geo_from_live = (long long) g_live_foreign_sidecar_slots + (long long) g_live_foreign_sidecar_slots / 4;
-    if(geo_from_live > alloc_foreign_ll) {alloc_foreign_ll = geo_from_live;}
-    if(alloc_foreign_ll > (long long) MaxForeignNodes) {alloc_foreign_ll = (long long) MaxForeignNodes;}
-    if(alloc_foreign_ll < (long long) n_foreign_req) {alloc_foreign_ll = (long long) n_foreign_req;}
+    auto spec_grow_fits_checked = [&](long long slots_ll, long long foreign_ll) -> int {
+        const size_t host_aos = force_tree_grow_host_bytes_for(slots_ll, foreign_ll);
+        const size_t dev_soa  = gpu_gravity_tree_slab_bytes_for((int) slots_ll, (int) foreign_ll);
+        if(dev_soa == SIZE_MAX) {return 0;}
+        /* SharedSpace SoA + dirty sidecars (2 ints/slot) can be host-resident (including CPU
+         * builds where device queries are unavailable): charge both to host RAM headroom. */
+        const size_t dirty_b  = (size_t) slots_ll * (2ULL * sizeof(int));
+        if(host_aos > SIZE_MAX - dev_soa || host_aos + dev_soa > SIZE_MAX - dirty_b) {return 0;}
+        return gizmo_tree_speculative_grow_fits(host_aos + dev_soa + dirty_b, dev_soa);
+    };
+
+    /* Synchronized piggyback grow: when another rank is ALREADY stalling the grow barrier for
+     * a physical reallocation, ranks whose headroom has narrowed below 1.25x (hysteresis)
+     * proactively grow to ~1.35x in parallel during the same barrier, subject to a strict
+     * non-trimming host+device memory headroom check. Any failure silently preserves existing storage. */
+    int speculative_only = 0;
+    long long alloc_foreign_ll = 0;
+    if(already_fits_pref)
+    {
+        if(!sync_grow_any) {return 0;}
+        const long long tight_thresh = foreign_needed + foreign_needed / 4;          /* 1.25x hysteresis */
+        if((long long) AllocatedForeignNodes >= tight_thresh) {return 0;}
+        long long spec_ll = foreign_needed + (foreign_needed * 7LL) / 20LL;          /* 1.35x target */
+        if((long long) n_foreign_pref > spec_ll) {spec_ll = (long long) n_foreign_pref;}
+        if(spec_ll > (long long) MaxForeignNodes) {spec_ll = (long long) MaxForeignNodes;}
+        if(spec_ll <= (long long) AllocatedForeignNodes + 65536LL) {return 0;}
+        const long long spec_slots = local_slots + spec_ll;
+        if(!spec_grow_fits_checked(spec_slots, spec_ll)) {return 0;}
+        speculative_only = 1;
+        alloc_foreign_ll = spec_ll;
+    }
+    else
+    {
+        /* Slow path: physically grow foreign storage with ~1.35x (if ample headroom) or 1.25x
+         * geometric headroom, clamped to MaxForeignNodes; falls back cleanly to retained buffers
+         * (if they fit foreign_needed) or exact foreign_needed. */
+        long long target_135 = (long long) n_foreign_req + ((long long) n_foreign_req * 7LL) / 20LL;
+        if((long long) n_foreign_pref > target_135) {target_135 = (long long) n_foreign_pref;}
+        if(target_135 > (long long) MaxForeignNodes) {target_135 = (long long) MaxForeignNodes;}
+        if(spec_grow_fits_checked(local_slots + target_135, target_135)) {
+            alloc_foreign_ll = target_135;
+        } else {
+            alloc_foreign_ll = (long long) n_foreign_req + (long long) n_foreign_req / 4;
+            if((long long) n_foreign_pref > alloc_foreign_ll) {alloc_foreign_ll = (long long) n_foreign_pref;}
+            const long long geo_from_live = (long long) g_live_foreign_sidecar_slots + (long long) g_live_foreign_sidecar_slots / 4;
+            if(geo_from_live > alloc_foreign_ll) {alloc_foreign_ll = geo_from_live;}
+            if(alloc_foreign_ll > (long long) MaxForeignNodes) {alloc_foreign_ll = (long long) MaxForeignNodes;}
+            if(!spec_grow_fits_checked(local_slots + alloc_foreign_ll, alloc_foreign_ll)) {
+                alloc_foreign_ll = (long long) n_foreign_req;
+            }
+        }
+        if(alloc_foreign_ll < (long long) n_foreign_req) {alloc_foreign_ll = (long long) n_foreign_req;}
+    }
 
     struct NODE    *new_nodes    = NULL;
     struct extNODE *new_extnodes = NULL;
@@ -4763,7 +4900,7 @@ int force_tree_grow_foreign_storage(long long foreign_needed)
     {
         if(attempt == 1)
         {
-            if(old_foreign >= n_foreign_req) {return 0;}   /* required import already fits; optional headroom skipped */
+            if(speculative_only || old_foreign >= n_foreign_req) {return 0;}   /* required import already fits; optional headroom skipped */
             /* Before allocating replacement arrays at the exact size, enable the required slots
              * inside the retained host buffers if they already have room (growing only the mirror). */
             const int rc_ret = try_enable_retained(n_foreign_req, 0);
@@ -4773,7 +4910,7 @@ int force_tree_grow_foreign_storage(long long foreign_needed)
             n_foreign = n_foreign_req;
             new_slots = local_slots + (long long) n_foreign;
         }
-        const int quiet_attempt = (n_foreign > n_foreign_req || old_foreign >= n_foreign_req) ? 1 : 0;
+        const int quiet_attempt = (speculative_only || n_foreign > n_foreign_req || old_foreign >= n_foreign_req) ? 1 : 0;
         new_nodes = (struct NODE *) gpu_tree_alloc_host_built_bytes((size_t) new_slots * sizeof(struct NODE), "tree_nodes");
         if(new_nodes) {memcpy(new_nodes, Nodes_base, (size_t) keep_slots * sizeof(struct NODE));}
         new_extnodes = (struct extNODE *) gpu_tree_alloc_host_built_bytes((size_t) new_slots * sizeof(struct extNODE), "tree_extnodes");

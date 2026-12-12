@@ -99,7 +99,7 @@ bool gizmo_hydro_corridor_mg_needs_all_gas(void);
  * every local gas cell when gizmo_hydro_corridor_mg_needs_all_gas(). Every corridor
  * import goes through here, the fail-closed re-import included, so a re-import can
  * never shrink the MG graph. Requires no ghosts materialized (callers clean up first). */
-void gizmo_hydro_corridor_import_gas_ghosts(double safety);
+void gizmo_hydro_corridor_import_gas_ghosts(double safety, int allow_compact = 0);
 
 /* Read the current corridor mode. Returns UNSET when called outside the
  * corridor span (before decide_mode or after end). */
@@ -180,6 +180,13 @@ void gizmo_hydro_corridor_refresh_ghost_values(const char *stage);
  * `rec` via ghost_refresh_values_compact(rec). Any guard failure or epoch
  * mismatch still fails closed to the full rebuild + republish path. */
 void gizmo_hydro_corridor_refresh_ghost_values_compact(const char *stage, const struct ghost_compact_record *rec);
+/* Active-gas-filtered compact variant for stages where only active gas cells were
+ * written since the last corridor sync (e.g. gradients / pre_hydro_force / mhd_cg_iter).
+ * On partial steps (All.HighestActiveTimeBin < All.HighestOccupiedTimeBin), exchanges
+ * only active gas slots (P[slot].Type == 0 && TimeBinActive[P[slot].TimeBin]), whose
+ * Type and TimeBin are invariant across the corridor span and identical on sender and
+ * receiver; on full steps, runs the unfiltered compact refresh with zero filter scan. */
+void gizmo_hydro_corridor_refresh_ghost_values_compact_active_gas(const char *stage, const struct ghost_compact_record *rec);
 
 /* For a call site where no owner field a later neighbour-side reader consumes
  * can have been written since the pool was packed: re-import (the FULL path

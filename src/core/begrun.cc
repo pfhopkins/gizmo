@@ -149,6 +149,7 @@ void begrun(void)
 #ifdef GR_TABULATED_COSMOLOGY
 #ifdef GR_TABULATED_COSMOLOGY_W
   fwa_init();
+  if(gizmo_poll_controlled_stop()) {return;}
 #endif
 #endif
 
@@ -296,6 +297,13 @@ void begrun(void)
     if(gizmo_poll_controlled_stop()) return; /* a network that failed to load stops the run here */
 #endif
 
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+    stellar_evolution_tables_init(); /* the installed tables are checked against their recorded hashes */
+    if(gizmo_poll_controlled_stop()) return;
+    stellar_evolution_tables_load();
+    if(gizmo_poll_controlled_stop()) return;
+#endif
+
 #ifdef TURB_DRIVING
     init_turb();
 #endif
@@ -333,6 +341,10 @@ void begrun(void)
       /* the restart file holds the previous run's table address, size and file name: keep the table loaded above */
       All.GR_MetricTable = all.GR_MetricTable; All.GR_MetricTableN = all.GR_MetricTableN; All.GR_MetricTableLog = all.GR_MetricTableLog;
       strcpy(All.GR_MetricTableFile, all.GR_MetricTableFile);
+#endif
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+      /* the restart file holds the previous run's addresses and file name: keep the tables loaded above */
+      All.StellarTablesDev = all.StellarTablesDev; strcpy(All.StellarTablesFile, all.StellarTablesFile);
 #endif
       /* P[].wakeup is serialized; the flag that gates process_wake_ups on it is not. Force one pass so the
          requests that came back are serviced, instead of resuming with the gate shut over them. */
@@ -2272,6 +2284,13 @@ void read_parameter_file(char *fname)
         strcpy(tag[nt], "GrackleDataFile");
         addr[nt] = All.GrackleDataFile;
         strcap[nt] = sizeof(All.GrackleDataFile);
+        id[nt++] = STRING;
+#endif
+
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+        strcpy(tag[nt], "StellarTablesFile");
+        addr[nt] = All.StellarTablesFile;
+        strcap[nt] = sizeof(All.StellarTablesFile);
         id[nt++] = STRING;
 #endif
 

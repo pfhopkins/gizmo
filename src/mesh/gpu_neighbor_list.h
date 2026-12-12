@@ -451,7 +451,9 @@ void gx_touched_set_retire(int owner);
 long long gx_touched_set_refused_epochs(void);
 long long gx_touched_set_retire_faults(void);
 struct GxTouchedSet gx_touched_set_view(void);
-void gx_touched_set_drift_and_mark(integertime time1);
+void gx_touched_set_drift_and_mark(integertime time1,
+                                   void (*on_drifted)(const int *, int, void *) = NULL,
+                                   void *on_drifted_ctx = NULL);
 /* Released once at shutdown, before Kokkos is finalized. Not on the tree or
    domain epoch: the storage is persistent by design. */
 void gx_touched_set_release(void);
