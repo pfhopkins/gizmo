@@ -2057,10 +2057,14 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
         }
     };
 
-    /* When >=25% of the kept segment moves in a single kick batch, rebuilding the index
-     * on the next query is cheaper than staging and raising per-member motion bounds;
-     * still validate finiteness so controlled stop 7740 is never skipped. */
-    if(seg->source_count >= 16384 && (long long) n_valid * 4LL >= (long long) seg->source_count) {
+    /* When a large fraction of the kept segment moves in a single kick batch, rebuilding
+     * the index on the next query is cheaper than staging and raising per-member motion
+     * bounds; still validate finiteness so controlled stop 7740 is never skipped.
+     * On coherent/in-place particle storage (e.g. GB200 NVLink-C2C), >=25% wins cleanly;
+     * on discrete-HBM host-preferred storage, a full rebuild streams all N positions over
+     * host interconnect, so require >=75% moved before discarding the kept index. */
+    const long long rebuild_num = gizmo_particle_storage_device_reads_in_place() ? 1LL : 3LL;
+    if(seg->source_count >= 16384 && (long long) n_valid * 4LL >= (long long) seg->source_count * rebuild_num) {
         validate_and_rebuild();
         return;
     }

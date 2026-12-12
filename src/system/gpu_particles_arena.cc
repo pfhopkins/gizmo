@@ -988,6 +988,7 @@ extern "C" void *gizmo_gpu_alloc_shared(size_t nbytes, const char *label)
         trimmed |= nlr_mode_a_hbm_mirror_trim_if_idle();
         trimmed |= transport_substep_kick_pool_trim_if_idle();
         trimmed |= transport_substep_geom_pool_trim_if_idle();
+        trimmed |= gpu_let_install_ring_trim_if_idle();
         trimmed |= device_cache_drain_any();
         if(trimmed)
         {
@@ -1090,6 +1091,7 @@ static void *device_alloc_plain(size_t nbytes, const char *label)
         trimmed |= nlr_mode_a_hbm_mirror_trim_if_idle();
         trimmed |= transport_substep_kick_pool_trim_if_idle();
         trimmed |= transport_substep_geom_pool_trim_if_idle();
+        trimmed |= gpu_let_install_ring_trim_if_idle();
         trimmed |= device_cache_drain_any();
         if(trimmed)
         {
@@ -1177,6 +1179,7 @@ extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
             (void) nlr_mode_a_hbm_mirror_trim_if_idle();
             (void) transport_substep_kick_pool_trim_if_idle();
             (void) transport_substep_geom_pool_trim_if_idle();
+            (void) gpu_let_install_ring_trim_if_idle();
             gizmo_gpu_device_cache_drain();
             p = device_alloc_plain(device_cache_class_bytes(c), "gpu_device_cache");
         }
@@ -1197,6 +1200,7 @@ extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
         (void) nlr_mode_a_hbm_mirror_trim_if_idle();
         (void) transport_substep_kick_pool_trim_if_idle();
         (void) transport_substep_geom_pool_trim_if_idle();
+        (void) gpu_let_install_ring_trim_if_idle();
         gizmo_gpu_device_cache_drain();
         p = device_alloc_plain(nbytes, label);
     }

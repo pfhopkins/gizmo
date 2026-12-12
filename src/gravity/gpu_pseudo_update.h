@@ -56,6 +56,23 @@ long long gpu_let_install_blocks(const unsigned char *recv_buf, size_t recv_byte
                                  integertime ti_build, struct let_wire_kind_sizes kind_sizes, int foreign_id_cap,
                                  int *foreign_remote_id_host, int foreign_remote_id_cap);
 
+/* Async SoA-only LET install for discrete-HBM builds (!GPU_TREE_PASSES_ON_DEVICE):
+ * packs blocks into a 2-slot pinned+device window ring (chunked at <= 32 MiB along block
+ * boundaries), issues async H2D + SoA-only decode/mirror kernel on dedicated streams so host
+ * CPU threads can concurrently decode host AoS with zero CPU->HBM xGMI writes.
+ * Returns 0 = enqueued cleanly, -2 = declined (nothing written; caller runs host SoA publish),
+ * -3 = device/decode failure (controlled stop requested; caller must not fall back). */
+int gpu_let_install_soa_enqueue(const unsigned char *win_buf, size_t win_bytes,
+                                const struct let_install_block *blocks, int nblocks,
+                                integertime ti_build, struct let_wire_kind_sizes kind_sizes);
+/* Drain any in-flight async SoA-only LET install slots (O(1) flag check when idle).
+ * Returns 0 on success, -3 on device/decode failure (controlled stop requested). */
+int gpu_let_install_soa_finish(void);
+/* Release persistent LET install ring buffers and Kokkos execution spaces before Kokkos::finalize(). */
+void gpu_let_install_ring_release(void);
+/* OOM reclaim hook: frees persistent ring buffers only when no slot is in flight or acquiring. */
+int gpu_let_install_ring_trim_if_idle(void);
+
 /* Mirror a single AoS field write into the corresponding SoA
  * slot.  Used by let_unpack_and_install to redirect a local topleaf's
  * nextnode at the foreign subtree root inside SoA, since the topleaf's SoA

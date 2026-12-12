@@ -4193,16 +4193,49 @@ static long long retained_pool_bytes(const struct retained_tree_pool_t *p)
 
 static void release_retained_pool_contents(struct retained_tree_pool_t *p)
 {
-    if(p->father)        {gpu_father_free(p->father);           p->father        = NULL;}
-    if(p->nextnode)      {gpu_tree_free_bytes(p->nextnode);     p->nextnode      = NULL;}
-    if(p->extnodes_base) {gpu_tree_free_bytes(p->extnodes_base);p->extnodes_base = NULL;}
-    if(p->nodes_base)    {gpu_tree_free_bytes(p->nodes_base);   p->nodes_base    = NULL;}
-    if(p->foreign_tag)   {gpu_tree_free_bytes(p->foreign_tag);  p->foreign_tag   = NULL;}
-    if(p->foreign_type)  {gpu_tree_free_bytes(p->foreign_type); p->foreign_type  = NULL;}
-    if(p->foreign_zeta)  {gpu_tree_free_bytes(p->foreign_zeta); p->foreign_zeta  = NULL;}
-    if(p->foreign_soft)  {gpu_tree_free_bytes(p->foreign_soft); p->foreign_soft  = NULL;}
+    if(p->father) {gpu_father_free(p->father); p->father = NULL;}
+    void *batch[7] = {
+        p->nextnode, p->extnodes_base, p->nodes_base,
+        p->foreign_tag, p->foreign_type, p->foreign_zeta, p->foreign_soft
+    };
+    p->nextnode = NULL; p->extnodes_base = NULL; p->nodes_base = NULL;
+    p->foreign_tag = NULL; p->foreign_type = NULL; p->foreign_zeta = NULL; p->foreign_soft = NULL;
+    gpu_tree_free_bytes_batch(batch, 7);
     p->node_slots = 0; p->nextnode_slots = 0; p->father_slots = 0; p->foreign_slots = 0;
     p->has_retained = 0;
+}
+
+static void tree_zero_foreign_sidecars_omp(int *tag, int *type, MyFloat *zeta, MyFloat *soft, size_t count)
+{
+    if(count == 0) {return;}
+    const size_t chunk = 65536;
+    const size_t nchunks = (count + chunk - 1) / chunk;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(count >= 65536)
+#endif
+    for(size_t ci = 0; ci < nchunks; ci++) {
+        const size_t lo = ci * chunk;
+        const size_t n = (lo + chunk < count) ? chunk : (count - lo);
+        if(tag)  {memset(tag  + lo, 0, n * sizeof(int));}
+        if(type) {memset(type + lo, 0, n * sizeof(int));}
+        if(zeta) {memset(zeta + lo, 0, n * sizeof(MyFloat));}
+        if(soft) {memset(soft + lo, 0, n * sizeof(MyFloat));}
+    }
+}
+
+static void tree_copy_bytes_omp(void *dst, const void *src, size_t nbytes)
+{
+    if(!dst || !src || nbytes == 0) {return;}
+    const size_t chunk = 1024ULL * 1024ULL;
+    const size_t nchunks = (nbytes + chunk - 1) / chunk;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(nbytes >= 4ULL * 1024ULL * 1024ULL)
+#endif
+    for(size_t ci = 0; ci < nchunks; ci++) {
+        const size_t lo = ci * chunk;
+        const size_t n = (lo + chunk < nbytes) ? chunk : (nbytes - lo);
+        memcpy((char *) dst + lo, (const char *) src + lo, n);
+    }
 }
 
 void force_tree_release_retained(void)
@@ -4421,8 +4454,12 @@ void force_treeallocate(int maxnodes, int tree_particle_slots, int foreign_node_
     }
     else
     {
-        if(retained.extnodes_base) {gpu_tree_free_bytes(retained.extnodes_base); retained.extnodes_base = NULL;}
-        if(retained.nodes_base)    {gpu_tree_free_bytes(retained.nodes_base);    retained.nodes_base    = NULL;}
+        {
+            void *ret_nodes[2] = {retained.extnodes_base, retained.nodes_base};
+            retained.extnodes_base = NULL;
+            retained.nodes_base    = NULL;
+            gpu_tree_free_bytes_batch(ret_nodes, 2);
+        }
         retained.node_slots = 0;
         /* Optional pre-reserved foreign slots must never turn a clean allocation into a
          * controlled stop: if the foreign-padded allocation fails, retry local-only (0 foreign
@@ -4582,10 +4619,11 @@ void force_treeallocate(int maxnodes, int tree_particle_slots, int foreign_node_
         }
         else
         {
-            if(retained.foreign_tag)  {gpu_tree_free_bytes(retained.foreign_tag);  retained.foreign_tag  = NULL;}
-            if(retained.foreign_type) {gpu_tree_free_bytes(retained.foreign_type); retained.foreign_type = NULL;}
-            if(retained.foreign_zeta) {gpu_tree_free_bytes(retained.foreign_zeta); retained.foreign_zeta = NULL;}
-            if(retained.foreign_soft) {gpu_tree_free_bytes(retained.foreign_soft); retained.foreign_soft = NULL;}
+            {
+                void *ret_f[4] = {retained.foreign_tag, retained.foreign_type, retained.foreign_zeta, retained.foreign_soft};
+                retained.foreign_tag = NULL; retained.foreign_type = NULL; retained.foreign_zeta = NULL; retained.foreign_soft = NULL;
+                gpu_tree_free_bytes_batch(ret_f, 4);
+            }
             retained.foreign_slots = 0;
             ForeignLeafTag  = (int *)     gpu_tree_alloc_host_built_bytes((size_t) foreign_slots * sizeof(int),     "tree_foreign_tag");
             ForeignLeafType = (int *)     gpu_tree_alloc_host_built_bytes((size_t) foreign_slots * sizeof(int),     "tree_foreign_type");
@@ -4593,10 +4631,7 @@ void force_treeallocate(int maxnodes, int tree_particle_slots, int foreign_node_
             ForeignLeafSoft = (MyFloat *) gpu_tree_alloc_host_built_bytes((size_t) foreign_slots * sizeof(MyFloat), "tree_foreign_soft");
             if(ForeignLeafTag && ForeignLeafType && ForeignLeafZeta && ForeignLeafSoft)
             {
-                memset(ForeignLeafTag,  0, (size_t) foreign_slots * sizeof(int));
-                memset(ForeignLeafType, 0, (size_t) foreign_slots * sizeof(int));
-                memset(ForeignLeafZeta, 0, (size_t) foreign_slots * sizeof(MyFloat));
-                memset(ForeignLeafSoft, 0, (size_t) foreign_slots * sizeof(MyFloat));
+                tree_zero_foreign_sidecars_omp(ForeignLeafTag, ForeignLeafType, ForeignLeafZeta, ForeignLeafSoft, (size_t) foreign_slots);
                 gizmo_mem_account_add(GIZMO_MEM_TREE_NODES, (long long) foreign_slots * (long long) (2 * sizeof(int) + 2 * sizeof(MyFloat)));
                 AllocatedForeignNodes = foreign_slots;
                 g_live_foreign_sidecar_slots = foreign_slots;
@@ -4606,10 +4641,9 @@ void force_treeallocate(int maxnodes, int tree_particle_slots, int foreign_node_
                 printf("force_treeallocate: rank %d could not allocate the foreign-leaf sidecars for %d reserved foreign slots; "
                        "this tree's import will be sized at the exchange instead.\n", ThisTask, foreign_slots);
                 fflush(stdout);
-                if(ForeignLeafTag)  {gpu_tree_free_bytes(ForeignLeafTag);  ForeignLeafTag  = NULL;}
-                if(ForeignLeafType) {gpu_tree_free_bytes(ForeignLeafType); ForeignLeafType = NULL;}
-                if(ForeignLeafZeta) {gpu_tree_free_bytes(ForeignLeafZeta); ForeignLeafZeta = NULL;}
-                if(ForeignLeafSoft) {gpu_tree_free_bytes(ForeignLeafSoft); ForeignLeafSoft = NULL;}
+                void *fail_f[4] = {ForeignLeafTag, ForeignLeafType, ForeignLeafZeta, ForeignLeafSoft};
+                ForeignLeafTag = NULL; ForeignLeafType = NULL; ForeignLeafZeta = NULL; ForeignLeafSoft = NULL;
+                gpu_tree_free_bytes_batch(fail_f, 4);
                 g_live_foreign_sidecar_slots = 0;
             }
         }
@@ -4774,10 +4808,8 @@ int force_tree_grow_foreign_storage(long long foreign_needed, int sync_grow_any)
         if(AllocatedForeignNodes > old_foreign)
         {
             const size_t extra = (size_t)(AllocatedForeignNodes - old_foreign);
-            memset(ForeignLeafTag  + old_foreign, 0, extra * sizeof(int));
-            memset(ForeignLeafType + old_foreign, 0, extra * sizeof(int));
-            memset(ForeignLeafZeta + old_foreign, 0, extra * sizeof(MyFloat));
-            memset(ForeignLeafSoft + old_foreign, 0, extra * sizeof(MyFloat));
+            tree_zero_foreign_sidecars_omp(ForeignLeafTag  + old_foreign, ForeignLeafType + old_foreign,
+                                           ForeignLeafZeta + old_foreign, ForeignLeafSoft + old_foreign, extra);
         }
         node_arrays_foreign_slots = AllocatedForeignNodes;
         return 1;
@@ -4872,9 +4904,9 @@ int force_tree_grow_foreign_storage(long long foreign_needed, int sync_grow_any)
         }
         const int quiet_attempt = (speculative_only || n_foreign > n_foreign_req || old_foreign >= n_foreign_req) ? 1 : 0;
         new_nodes = (struct NODE *) gpu_tree_alloc_host_built_bytes((size_t) new_slots * sizeof(struct NODE), "tree_nodes");
-        if(new_nodes) {memcpy(new_nodes, Nodes_base, (size_t) keep_slots * sizeof(struct NODE));}
+        if(new_nodes) {tree_copy_bytes_omp(new_nodes, Nodes_base, (size_t) keep_slots * sizeof(struct NODE));}
         new_extnodes = (struct extNODE *) gpu_tree_alloc_host_built_bytes((size_t) new_slots * sizeof(struct extNODE), "tree_extnodes");
-        if(new_extnodes) {memcpy(new_extnodes, Extnodes_base, (size_t) keep_slots * sizeof(struct extNODE));}
+        if(new_extnodes) {tree_copy_bytes_omp(new_extnodes, Extnodes_base, (size_t) keep_slots * sizeof(struct extNODE));}
         new_tag  = (int *)     gpu_tree_alloc_host_built_bytes((size_t) n_foreign * sizeof(int),     "tree_foreign_tag");
         new_type = (int *)     gpu_tree_alloc_host_built_bytes((size_t) n_foreign * sizeof(int),     "tree_foreign_type");
         new_zeta = (MyFloat *) gpu_tree_alloc_host_built_bytes((size_t) n_foreign * sizeof(MyFloat), "tree_foreign_zeta");
@@ -4889,12 +4921,9 @@ int force_tree_grow_foreign_storage(long long foreign_needed, int sync_grow_any)
         }
         if(!mirror_grown)
         {
-            if(new_soft)     {gpu_tree_free_bytes(new_soft);     new_soft = NULL;}
-            if(new_zeta)     {gpu_tree_free_bytes(new_zeta);     new_zeta = NULL;}
-            if(new_type)     {gpu_tree_free_bytes(new_type);     new_type = NULL;}
-            if(new_tag)      {gpu_tree_free_bytes(new_tag);      new_tag = NULL;}
-            if(new_extnodes) {gpu_tree_free_bytes(new_extnodes); new_extnodes = NULL;}
-            if(new_nodes)    {gpu_tree_free_bytes(new_nodes);    new_nodes = NULL;}
+            void *rb[6] = {new_soft, new_zeta, new_type, new_tag, new_extnodes, new_nodes};
+            new_soft = NULL; new_zeta = NULL; new_type = NULL; new_tag = NULL; new_extnodes = NULL; new_nodes = NULL;
+            gpu_tree_free_bytes_batch(rb, 6);
         }
     }
     if(!mirror_grown)
@@ -4910,18 +4939,13 @@ int force_tree_grow_foreign_storage(long long foreign_needed, int sync_grow_any)
         fflush(stdout);
         return 1;
     }
-    memset(new_tag,  0, (size_t) n_foreign * sizeof(int));
-    memset(new_type, 0, (size_t) n_foreign * sizeof(int));
-    memset(new_zeta, 0, (size_t) n_foreign * sizeof(MyFloat));
-    memset(new_soft, 0, (size_t) n_foreign * sizeof(MyFloat));
+    tree_zero_foreign_sidecars_omp(new_tag, new_type, new_zeta, new_soft, (size_t) n_foreign);
 
-    /* Everything is in hand: swap, then release what was superseded. */
-    gpu_tree_free_bytes(Nodes_base);
-    gpu_tree_free_bytes(Extnodes_base);
-    if(ForeignLeafTag)  {gpu_tree_free_bytes(ForeignLeafTag);}
-    if(ForeignLeafType) {gpu_tree_free_bytes(ForeignLeafType);}
-    if(ForeignLeafZeta) {gpu_tree_free_bytes(ForeignLeafZeta);}
-    if(ForeignLeafSoft) {gpu_tree_free_bytes(ForeignLeafSoft);}
+    /* Everything is in hand: swap, then release what was superseded behind ONE device sync. */
+    {
+        void *old_bufs[6] = {Nodes_base, Extnodes_base, ForeignLeafTag, ForeignLeafType, ForeignLeafZeta, ForeignLeafSoft};
+        gpu_tree_free_bytes_batch(old_bufs, 6);
+    }
     Nodes_base    = new_nodes;
     Extnodes_base = new_extnodes;
     Nodes    = Nodes_base    - All.TreeNodeIndexBase;
@@ -5058,14 +5082,12 @@ void force_treefree(void)
         gpu_leaf_mirror_release();   /* the device leaf mirror lives and dies with the tree */
         nlr_mode_d_packet_workspace_release();   /* so does the packet walk's workspace (its top-level order is this tree's) */
         gx_top_leaf_map_release();               /* and Mode D's top-leaf map */
-        if(Nextnode)      {gpu_tree_free_bytes(Nextnode);      Nextnode      = NULL;}
-        if(Extnodes_base) {gpu_tree_free_bytes(Extnodes_base); Extnodes_base = NULL;}
-        if(Nodes_base)    {gpu_tree_free_bytes(Nodes_base);    Nodes_base    = NULL;}
-        /* Free the foreign-leaf sidecar (SharedSpace, same allocator as the foreign-node arena). */
-        if(ForeignLeafTag)  {gpu_tree_free_bytes(ForeignLeafTag);  ForeignLeafTag  = NULL;}
-        if(ForeignLeafType) {gpu_tree_free_bytes(ForeignLeafType); ForeignLeafType = NULL;}
-        if(ForeignLeafZeta) {gpu_tree_free_bytes(ForeignLeafZeta); ForeignLeafZeta = NULL;}
-        if(ForeignLeafSoft) {gpu_tree_free_bytes(ForeignLeafSoft); ForeignLeafSoft = NULL;}
+        {
+            void *free_all[7] = {Nextnode, Extnodes_base, Nodes_base, ForeignLeafTag, ForeignLeafType, ForeignLeafZeta, ForeignLeafSoft};
+            Nextnode = NULL; Extnodes_base = NULL; Nodes_base = NULL;
+            ForeignLeafTag = NULL; ForeignLeafType = NULL; ForeignLeafZeta = NULL; ForeignLeafSoft = NULL;
+            gpu_tree_free_bytes_batch(free_all, 7);
+        }
         myfree(TopNodeNodeIndex);   /* LIFO: allocated right after DomainNodeIndex, so freed right before it */
         myfree(DomainNodeIndex);
         gizmo_mem_account_set(GIZMO_MEM_TREE_NODES, 0);   /* whole-family teardown */

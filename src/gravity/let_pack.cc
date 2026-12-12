@@ -3337,7 +3337,20 @@ static let_exchange_status_t let_unpack_and_install_peers(
     int recv_hdr_count_total,
     const int *foreign_slot_prefix,
     const int *peers,
-    int n_peers);
+    int n_peers,
+    int allow_async_soa = 0);
+
+struct LetSoaRingGuard {
+    let_exchange_status_t &st;
+    int done;
+    explicit LetSoaRingGuard(let_exchange_status_t &status_ref) : st(status_ref), done(0) {}
+    void finish(void) {
+        if(done) {return;}
+        done = 1;
+        if(gpu_let_install_soa_finish() != 0 && st == LET_OK) {st = LET_UNPACK_INTERNAL;}
+    }
+    ~LetSoaRingGuard() {finish();}
+};
 
 static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_per_rank,
                                    unsigned char **send_kinds_per_rank,
@@ -3902,35 +3915,40 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
                 }
             };
 
-            if(n_win > 0)
             {
-                post_window(0, win_reqs[0], win_peers[0]);
-            }
-            for(int w = 0; w < n_win; w++)
-            {
-                const int cur = w & 1;
-                const int nxt = (w + 1) & 1;
-                if(w + 1 < n_win)
+                LetSoaRingGuard soa_ring_guard(unpack_status);
+                if(n_win > 0)
                 {
-                    post_window(w + 1, win_reqs[nxt], win_peers[nxt]);
+                    post_window(0, win_reqs[0], win_peers[0]);
                 }
-                if(!win_reqs[cur].empty())
+                for(int w = 0; w < n_win; w++)
                 {
-                    const int rc = MPI_Waitall((int) win_reqs[cur].size(), win_reqs[cur].data(), MPI_STATUSES_IGNORE);
-                    if(rc != MPI_SUCCESS)
-                        gizmo_fatal_fast_exit(rc, "let_exchange_nodes: MPI_Waitall failed");
-                    win_reqs[cur].clear();
+                    const int cur = w & 1;
+                    const int nxt = (w + 1) & 1;
+                    if(w + 1 < n_win)
+                    {
+                        post_window(w + 1, win_reqs[nxt], win_peers[nxt]);
+                    }
+                    if(!win_reqs[cur].empty())
+                    {
+                        const int rc = MPI_Waitall((int) win_reqs[cur].size(), win_reqs[cur].data(), MPI_STATUSES_IGNORE);
+                        if(rc != MPI_SUCCESS)
+                            gizmo_fatal_fast_exit(rc, "let_exchange_nodes: MPI_Waitall failed");
+                        win_reqs[cur].clear();
+                    }
+                    force_exchange_pseudodata_progress();
+                    if(unpack_status == LET_OK && !win_peers[cur].empty())
+                    {
+                        let_exchange_status_t st = let_unpack_and_install_peers(
+                            flat_recv, round_recv_records, round_recv_units, recv_offsets,
+                            flat_hdr_recv, round_recv_hdr_counts, recv_hdr_offsets, hr_off,
+                            slot_prefix, win_peers[cur].data(), (int) win_peers[cur].size(),
+                            /*allow_async_soa=*/1);
+                        if(st != LET_OK) {unpack_status = st;}
+                    }
+                    force_exchange_pseudodata_progress();
                 }
-                force_exchange_pseudodata_progress();
-                if(unpack_status == LET_OK && !win_peers[cur].empty())
-                {
-                    let_exchange_status_t st = let_unpack_and_install_peers(
-                        flat_recv, round_recv_records, round_recv_units, recv_offsets,
-                        flat_hdr_recv, round_recv_hdr_counts, recv_hdr_offsets, hr_off,
-                        slot_prefix, win_peers[cur].data(), (int) win_peers[cur].size());
-                    if(st != LET_OK) {unpack_status = st;}
-                }
-                force_exchange_pseudodata_progress();
+                soa_ring_guard.finish();
             }
 
             myfree(flat_hdr_recv);
@@ -3987,11 +4005,17 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
             /* Install this window's senders while their buffers are still alive on the mymalloc stack.
              * Each lands at its prefix slot, so the result does not depend on which window carried it.
              * Retain the first unpack failure while still finishing the remaining collective exchanges. */
-            if(unpack_status == LET_OK)
             {
-                let_exchange_status_t st = let_unpack_and_install(flat_recv, round_recv_records, round_recv_units,
-                                        flat_hdr_recv, round_recv_hdr_counts, hr_off, slot_prefix);
-                if(st != LET_OK) unpack_status = st;
+                LetSoaRingGuard soa_ring_guard(unpack_status);
+                if(unpack_status == LET_OK)
+                {
+                    let_exchange_status_t st = let_unpack_and_install_peers(
+                        flat_recv, round_recv_records, round_recv_units, NULL,
+                        flat_hdr_recv, round_recv_hdr_counts, NULL, hr_off,
+                        slot_prefix, NULL, 0, /*allow_async_soa=*/1);
+                    if(st != LET_OK) unpack_status = st;
+                }
+                soa_ring_guard.finish();
             }
 
             myfree(flat_hdr_recv);
@@ -4288,7 +4312,8 @@ static let_exchange_status_t let_unpack_and_install_peers(
     int recv_hdr_count_total,
     const int *foreign_slot_prefix,
     const int *peers,
-    int n_peers)
+    int n_peers,
+    int allow_async_soa)
 {
     /* Pass 1: validate sender metadata for this peer subset (or all ranks when peers==NULL),
      * plan each nonempty sender's stream into blocks in parallel, and install into disjoint
@@ -4446,6 +4471,7 @@ static let_exchange_status_t let_unpack_and_install_peers(
                 }
                 long long bad = -2;
 #if defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE
+                (void) allow_async_soa;
                 /* On the device where the tree passes run there: flatten planned blocks as offsets into the
                  * receive buffer, which the device copies once for the pass and frees after it. */
                 if(total_blocks <= (long long) INT_MAX && recv_units_min < recv_units_max)
@@ -4489,10 +4515,51 @@ static let_exchange_status_t let_unpack_and_install_peers(
                     }
                 }
                 if(bad == -3) {return LET_UNPACK_INTERNAL;}
+#else
+                /* Discrete-HBM heterogeneous install: enqueue compact wire chunks onto the 2-slot
+                 * GPU SoA ring (writing HBM soa_* at full HBM bandwidth with zero host-AoS xGMI traffic),
+                 * then decode host-DDR4 AoS concurrently on CPU OpenMP threads with mirror=NULL. */
+                int gpu_soa_enqueued = 0;
+                if(allow_async_soa && total_blocks <= (long long) INT_MAX && recv_units_min < recv_units_max)
+                {
+                    try
+                    {
+                        const unsigned char *win_buf = recv_buf + recv_units_min * LET_WIRE_UNIT_BYTES;
+                        const size_t win_bytes = (recv_units_max - recv_units_min) * LET_WIRE_UNIT_BYTES;
+                        std::vector<struct let_install_block> dev_blocks;
+                        dev_blocks.reserve((size_t) total_blocks);
+                        for(int a = 0; a < n_active; a++)
+                        {
+                            for(const struct let_decode_block &b : sender_blocks[(size_t) a])
+                            {
+                                dev_blocks.push_back({(long long)(b.kinds - win_buf), (long long)(b.payload - win_buf), (long long)(b.end - win_buf),
+                                                      b.sender, b.rcount, b.j0, b.j1, b.slot_base, b.lo, b.hi, b.exit_to});
+                            }
+                        }
+                        const struct let_wire_kind_sizes kind_sizes = let_wire_build_kind_sizes();
+                        const int rc_soa = gpu_let_install_soa_enqueue(win_buf, win_bytes, dev_blocks.data(),
+                                                                       (int) dev_blocks.size(),
+                                                                       (integertime) All.Ti_Current, kind_sizes);
+                        if(rc_soa == -3) {return LET_UNPACK_INTERNAL;}
+                        if(rc_soa == 0)  {gpu_soa_enqueued = 1;}
+                    }
+                    catch(const std::bad_alloc &)
+                    {
+                        gpu_soa_enqueued = 0;
+                    }
+                    catch(...)
+                    {
+                        return LET_UNPACK_INTERNAL;
+                    }
+                }
 #endif
                 if(bad == -2)   /* the host install: no device pass asked for, or none could be had */
                 {
+#if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
+                    let_install_sink sink = {gpu_soa_enqueued ? NULL : mirror};
+#else
                     let_install_sink sink = {mirror};
+#endif
                     bad = let_wire_decode_blocks_sharded(sender_blocks, sender_block_off, total_blocks, sink);
                 }
                 if(bad >= 0)

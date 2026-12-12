@@ -4637,6 +4637,7 @@ static const std::string g_gizmo_kokkos_finalize_lbl("gizmo_kokkos_finalize");
 static const std::string g_gizmo_kokkos_finalize_recover_lbl("gizmo_kokkos_finalize_recover");
 
 extern void density_hbm_gas_mirror_release(void);
+extern "C" void gpu_let_install_ring_release(void);
 void gizmo_kokkos_finalize(void)
 {
     /* Idempotent: safe even if an early exit reaches here before init or twice. */
@@ -4694,6 +4695,7 @@ void gizmo_kokkos_finalize(void)
     gpu_node_dirty_release();
     gpu_gravtree_tables_release();
     force_tree_release_retained();
+    gpu_let_install_ring_release();
     gpu_gravity_tree_release();
     gpu_leaf_mirror_release();
     gpu_morton_release();

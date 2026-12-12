@@ -73,6 +73,7 @@ int   gpu_father_is_shared_ptr(const int *p);      /* 1 iff p is the single curr
 void *gpu_tree_alloc_bytes(size_t bytes, const char *label);  /* generic SharedSpace alloc; label names the buffer */
 void *gpu_tree_alloc_host_built_bytes(size_t bytes, const char *label);  /* as above, for Nodes / Extnodes / imported-leaf sidecars (placed per GPU_TREE_NODE_ARRAYS_PLACEMENT) */
 void  gpu_tree_free_bytes(void *p);        /* matching free */
+void  gpu_tree_free_bytes_batch(void *const *ptrs, int count); /* batch async host-prefetch + single sync + free */
 
 /*! Put a shared-space block into the state its release is cheapest from; call it
  *  immediately before releasing one.  gpu_tree_free_bytes and the gravity-tree mirror
