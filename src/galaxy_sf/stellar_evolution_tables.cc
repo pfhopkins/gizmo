@@ -102,9 +102,11 @@ static_assert(offsetof(struct StellarEvolutionTables, type_ia_yields) == offseto
 static std::vector<void *> stbl_device_copies;
 static long long stbl_device_bytes = 0, stbl_ledger_bytes = 0; /* device copies; all bytes booked in GIZMO_MEM_SINGLE_STARS */
 static int stbl_device_failed = 0; /* a device allocation failed: no further copies, the controlled stop follows */
-static void stbl_free_device_copies(void)
+static void stbl_free_device_copies(bool already_fenced = false)
 {
-    for(void *d : stbl_device_copies) {gizmo_gpu_free_device(d);} /* before Kokkos is finalised */
+    for(void *d : stbl_device_copies) {
+        if(already_fenced) {gizmo_gpu_free_device_unfenced(d);} else {gizmo_gpu_free_device(d);}
+    } /* before Kokkos is finalised */
     gizmo_mem_account_add(GIZMO_MEM_SINGLE_STARS, -stbl_device_bytes); stbl_ledger_bytes -= stbl_device_bytes;
     stbl_device_copies.clear(); stbl_device_bytes = 0;
 }
@@ -141,14 +143,12 @@ static void stellar_tables_device_build(void)
     d.surface_abundances = stbl_to_device(h.surface_abundances, n4d, "stbl_surface_abundances");
     d.elem_ej_wind_cumulative = stbl_to_device(h.elem_ej_wind_cumulative, n4d, "stbl_wind_cumulative");
     try {Kokkos::fence();}
-    catch(...) {printf("Stellar evolution tables: rank %d failed fencing device copies\n", ThisTask); fflush(stdout);
-        stbl_device_failed = 1; endrun(7803);}
-    if(stbl_device_failed) {stbl_free_device_copies(); return;} /* the view stays empty; the controlled stop is pending */
+    catch(...) {gizmo_fatal_fast_exit(7803, "stellar tables device fence failed (cannot safely free)");}
+    if(stbl_device_failed) {stbl_free_device_copies(true); return;} /* fenced above; view stays empty, controlled stop is pending */
     All.StellarTablesDev = d;
     if(ThisTask == 0) {printf("Stellar evolution tables: device copy %.0f MB per rank\n", stbl_device_bytes / 1e6);}
 }
 
-static MPI_Errhandler stbl_win_failfast_errhandler = MPI_ERRHANDLER_NULL;
 static void stbl_win_error_handler(MPI_Win *win, int *err, ...)
 {
     (void)win;
@@ -192,8 +192,12 @@ void stellar_evolution_tables_load(void)
     if(!node_bad) {
         MPI_Aint sz = 0; int du = 0; MPI_Win_set_errhandler(stbl_win, MPI_ERRORS_RETURN);
         if(MPI_Win_shared_query(stbl_win, 0, &sz, &du, &seg) != MPI_SUCCESS || !seg || sz < (MPI_Aint)(nfloat * sizeof(float))) {win_bad = 1;}
-        if(stbl_win_failfast_errhandler == MPI_ERRHANDLER_NULL) {MPI_Win_create_errhandler(stbl_win_error_handler, &stbl_win_failfast_errhandler);}
-        MPI_Win_set_errhandler(stbl_win, stbl_win_failfast_errhandler); /* fail-fast, not MPI's default wedge-prone abort */
+        MPI_Errhandler win_eh = MPI_ERRHANDLER_NULL;
+        if(MPI_Win_create_errhandler(stbl_win_error_handler, &win_eh) != MPI_SUCCESS ||
+           MPI_Win_set_errhandler(stbl_win, win_eh) != MPI_SUCCESS) {
+            gizmo_fatal_fast_exit(7804, "stellar tables MPI window errhandler setup failed");
+        }
+        MPI_Errhandler_free(&win_eh); /* window retains its own reference */
     }
     MPI_Allreduce(&win_bad, &any_bad, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     if(any_bad) {

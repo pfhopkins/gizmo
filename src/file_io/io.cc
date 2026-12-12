@@ -45,6 +45,13 @@ static int block_written_in_snapshot(enum iofields blocknr)
     if(blocknr == IO_NONIDEAL_FLUX && All.SnapFormat != 3) {return 0;} /* written to HDF5 snapshots only: legacy binary formats never carry it */
 #endif
     if(blocknr == IO_SPAWNED_EJECTA_ORIGIN && All.SnapFormat != 3) {return 0;}
+#ifdef GALSF_RESOLVEDISM
+    if(All.SnapFormat != 3 && (blocknr == IO_SINGLE_STAR_DRAWN_MASS || blocknr == IO_SINGLE_STAR_BIRTH_Z
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+       || blocknr == IO_SINGLE_STAR_BIRTH_DENSITY
+#endif
+       )) {return 0;}
+#endif
     return blockpresent(blocknr);
 }
 

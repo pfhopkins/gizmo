@@ -91,7 +91,8 @@ int single_star_record_new(const struct single_star_record *r)
 {
     if(single_star_n_free == 0) {
         const int next_cap = (SingleStars.capacity > 0) ? ((SingleStars.capacity <= INT_MAX / 2) ? 2 * SingleStars.capacity : INT_MAX) : 64;
-        if(next_cap <= SingleStars.capacity || !single_star_record_resize(next_cap)) {return 0;}
+        if(next_cap <= SingleStars.capacity) {endrun(7821); return 0;}
+        if(!single_star_record_resize(next_cap)) {return 0;}
     }
     int s = single_star_free_slots[--single_star_n_free];
     SingleStars.used[s] = 1; SingleStars.n_used++;
