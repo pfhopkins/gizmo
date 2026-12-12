@@ -4134,7 +4134,7 @@ extern "C" let_exchange_status_t let_exchange_nodes(unsigned char **send_buf_per
 struct let_decode_block {
     const unsigned char *kinds;     /* the sender's kind bytes, indexed by record */
     const unsigned char *payload;   /* this block's first record */
-    const unsigned char *end;       /* end of the sender's stream */
+    const unsigned char *end;       /* exclusive end of this block's payload (set by let_wire_plan_stream) */
     int sender, rcount, j0, j1, slot_base;   /* rcount: the sender's record count */
     /* The subtree this block's records belong to: their links must stay in wire records [lo, hi), and an exit link
      * becomes exit_to, the subtree's local topleaf continuation.  A block no usable header covers has lo = 0,
@@ -4562,6 +4562,16 @@ static let_exchange_status_t let_unpack_and_install_peers(
                     let_install_sink sink = {mirror};
 #endif
                     bad = let_wire_decode_blocks_sharded(sender_blocks, sender_block_off, total_blocks, sink);
+#if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
+                    /* Drain any in-flight GPU SoA install before Pass 2 writes local topleaf
+                     * soa->nextnode[] entries from the host, guaranteeing safety even on GPU
+                     * platforms without concurrentManagedAccess (while still overlapping the
+                     * GPU SoA decode with the full host AoS OpenMP decode above). */
+                    if(gpu_soa_enqueued && gpu_let_install_soa_finish() != 0)
+                    {
+                        return LET_UNPACK_INTERNAL;
+                    }
+#endif
                 }
                 if(bad >= 0)
                 {

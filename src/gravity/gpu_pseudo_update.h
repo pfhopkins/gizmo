@@ -70,7 +70,8 @@ int gpu_let_install_soa_enqueue(const unsigned char *win_buf, size_t win_bytes,
 int gpu_let_install_soa_finish(void);
 /* Release persistent LET install ring buffers and Kokkos execution spaces before Kokkos::finalize(). */
 void gpu_let_install_ring_release(void);
-/* OOM reclaim hook: frees persistent ring buffers only when no slot is in flight or acquiring. */
+/* OOM reclaim hook: frees persistent ring buffers only when no slot is in flight, acquiring,
+ * or synchronously borrowed by gpu_let_install_blocks(). */
 int gpu_let_install_ring_trim_if_idle(void);
 
 /* Mirror a single AoS field write into the corresponding SoA

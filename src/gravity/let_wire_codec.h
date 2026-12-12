@@ -346,8 +346,8 @@ KOKKOS_INLINE_FUNCTION int let_wire_link_record(struct LETNodeWire &rec, int lo,
 }
 
 /* One planned block of a received stream, as offsets into the receive buffer (the form the device install takes): the sender's
- * kind bytes, this block's first record and the end of the sender's stream; records [j0, j1) of the sender's rcount; their slots
- * start at slot_base; their links stay in [lo, hi) and an exit becomes exit_to. */
+ * kind bytes, this block's first record, and the exclusive end of this block's payload; records [j0, j1) of the sender's
+ * rcount; their slots start at slot_base; their links stay in [lo, hi) and an exit becomes exit_to. */
 struct let_install_block {
     long long kinds_off, payload_off, end_off;
     int sender, rcount, j0, j1, slot_base, lo, hi, exit_to;
