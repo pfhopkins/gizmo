@@ -492,6 +492,13 @@ void begrun(void)
         All.CritPhysDensity = all.CritPhysDensity;
         All.MaxSfrTimescale = all.MaxSfrTimescale;
         All.PhysDensThresh = all.PhysDensThresh; /* the code-unit threshold set_units_sfr() derives from CritPhysDensity */
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION
+        All.FacSfThreshMJ = all.FacSfThreshMJ;
+        All.SFCooldownFreeFallFraction = all.SFCooldownFreeFallFraction;
+#ifdef GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF
+        All.nHcutoffSF = all.nHcutoffSF;
+#endif
+#endif
 #endif
 #ifdef SPHAV_CD10_VISCOSITY_SWITCH
         All.ArtBulkViscConst = all.ArtBulkViscConst;
@@ -2624,6 +2631,29 @@ void read_parameter_file(char *fname)
       addr[nt] = &All.TempClouds;
       id[nt++] = REAL;
 #endif
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+      strcpy(tag[nt], "IMFSampleMinMass");
+      addr[nt] = &All.IMFSampleMinMass;
+      id[nt++] = REAL;
+
+      strcpy(tag[nt], "SingleStarsRNGRealisation");
+      addr[nt] = &All.SingleStarsRNGRealisation;
+      id[nt++] = INT;
+#endif
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION
+      strcpy(tag[nt], "FacSfThreshMJ");
+      addr[nt] = &All.FacSfThreshMJ;
+      id[nt++] = REAL;
+
+      strcpy(tag[nt], "SFCooldownFreeFallFraction");
+      addr[nt] = &All.SFCooldownFreeFallFraction;
+      id[nt++] = REAL;
+#endif
+#ifdef GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF
+      strcpy(tag[nt], "nHcutoffSF");
+      addr[nt] = &All.nHcutoffSF;
+      id[nt++] = REAL;
+#endif
 
 
 #ifdef GALSF_SUBGRID_WINDS
@@ -3517,6 +3547,10 @@ void read_parameter_file(char *fname)
 #endif
                 if(strcmp("CosmicRay_SNeFraction",tag[i])==0) {*((double *)addr[i])=0.1; printf("Tag %s (%s) not set in parameter file: defaulting to observationally-favored ~10 percent conversion to CRs (=%g) \n",tag[i],alternate_tag[i],All.CosmicRay_SNeFraction); continue;}
 #endif
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+                if(strcmp("SingleStarsRNGRealisation",tag[i])==0) {*((int *)addr[i])=0; printf("Tag %s not set in parameter file: defaulting to realisation 0\n",tag[i]); continue;}
+                if(strcmp("IMFSampleMinMass",tag[i])==0) {*((double *)addr[i])=0.08; printf("Tag %s not set in parameter file: defaulting to the full IMF (0.08 Msun)\n",tag[i]); continue;}
+#endif
 #if defined(SINGLE_STAR_STARFORGE_DEFAULTS)
                 if(strcmp("SfEffPerFreeFall",tag[i])==0) {*((double *)addr[i])=1; printf("Tag %s (%s) not set in parameter file: defaulting to scaling-default of unity (=%g) \n",tag[i],alternate_tag[i],All.MaxSfrTimescale); continue;}
                 if(strcmp("SinkAccretionFactor",tag[i])==0) {*((double *)addr[i])=1; printf("Tag %s (%s) not set in parameter file: defaulting to Hopkins and Quataert best-estimate (=%g) \n",tag[i],alternate_tag[i],All.SinkAccretionFactor); continue;}
@@ -3871,6 +3905,13 @@ void read_parameter_file(char *fname)
         if(ThisTask==0) {printf("TreeUpdateHostBelowActive must be >= 0 (0 = no count-based host routing, positive = rank-local force-update count below which the host tree update is used)\n");} endrun(1);
     }
     gizmo_gpu_offload_report();
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION
+    if(!(isfinite(All.FacSfThreshMJ) && All.FacSfThreshMJ > 0)) {if(ThisTask==0) {printf("FacSfThreshMJ must be finite and >0\n");} endrun(1);}
+    if(!(isfinite(All.SFCooldownFreeFallFraction) && All.SFCooldownFreeFallFraction >= 0)) {if(ThisTask==0) {printf("SFCooldownFreeFallFraction must be finite and >=0 (0 = no cool-down)\n");} endrun(1);}
+#ifdef GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF
+    if(!(isfinite(All.nHcutoffSF) && All.nHcutoffSF > 0)) {if(ThisTask==0) {printf("nHcutoffSF must be finite and >0 [cm^-3]\n");} endrun(1);}
+#endif
+#endif
     if((All.ErrTolForceAcc<=0)||(All.ErrTolForceAcc>=0.01))
     {
         if(ThisTask==0) {printf("ErrTolForceAcc must be >0 and <0.01 to ensure stability \n");} endrun(1);

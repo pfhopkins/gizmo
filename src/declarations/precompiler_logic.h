@@ -748,6 +748,23 @@
 #ifdef GALSF_SFR_CRITERION // flag for pure cross-compatibility [identical functionality, just ease-of-use for galaxy simulators here]
 #define SINGLE_STAR_SINK_FORMATION GALSF_SFR_CRITERION
 #endif
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION /* the single-star star-formation criterion (galaxy_sf/sfr_eff.cc): its own switch, so no sink-formation macro is defined in a single-star build */
+#ifndef GALSF_RESOLVEDISM_SAMPLE_IMF
+#error "GALSF_RESOLVEDISM_SF_CRITERION requires the gas collection (GALSF_RESOLVEDISM_SAMPLE_IMF)"
+#endif
+#if defined(GALSF_SFR_CRITERION) || defined(SINGLE_STAR_SINK_FORMATION)
+#error "GALSF_RESOLVEDISM_SF_CRITERION is the single-star criterion: do not also set GALSF_SFR_CRITERION (the galaxy/sink criteria)"
+#endif
+#if defined(GALSF_SFR_VIRIAL_SCALING) || defined(GALSF_SFR_VIRIAL_CRITERION_TIMEAVERAGED) || defined(GALSF_SFR_TIDAL_HILL_CRITERION)
+#error "GALSF_RESOLVEDISM_SF_CRITERION replaces the rate of the galaxy models: not with GALSF_SFR_VIRIAL_SCALING, GALSF_SFR_VIRIAL_CRITERION_TIMEAVERAGED or GALSF_SFR_TIDAL_HILL_CRITERION"
+#endif
+#endif
+#if defined(GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF) && !defined(GALSF_RESOLVEDISM_SF_CRITERION)
+#error "GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF requires the single-star criterion (GALSF_RESOLVEDISM_SF_CRITERION)"
+#endif
+#if defined(GALSF_RESOLVEDISM_SF_CONVERGING_FLOW_ONLY) && !defined(GALSF_RESOLVEDISM_SF_CRITERION)
+#error "GALSF_RESOLVEDISM_SF_CONVERGING_FLOW_ONLY requires the single-star criterion (GALSF_RESOLVEDISM_SF_CRITERION)"
+#endif
 
 
 /* set default modules for different cosmic ray transport settings/packages */
@@ -2282,6 +2299,24 @@
 #endif
 
 /* single stars (Stella): a compact record per IMF-sampled star (galaxy_sf/single_star_record.h) */
+#if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && (defined(GALSF_EFFECTIVE_EQS) || defined(GALSF_SUBGRID_WINDS))
+#error "GALSF_RESOLVEDISM_SAMPLE_IMF: incompatible with GALSF_EFFECTIVE_EQS and GALSF_SUBGRID_WINDS (star formation of an unresolved medium: its enrichment and wind kick would act on the cell that forms single stars)"
+#endif
+#if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && defined(SINK_PARTICLES)
+#error "GALSF_RESOLVEDISM_SAMPLE_IMF: not implemented yet together with SINK_PARTICLES (new stars collecting gas next to accreting sinks)"
+#endif
+#if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && defined(RADTRANSFER)
+#error "GALSF_RESOLVEDISM_SAMPLE_IMF: not implemented yet together with RADTRANSFER (no luminosities of single stars and no handling of the donors' radiation)"
+#endif
+#if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && (defined(BOX_SHEARING) || defined(CBE_INTEGRATOR_ON_GAS_MESH))
+#error "GALSF_RESOLVEDISM_SAMPLE_IMF: not implemented yet together with BOX_SHEARING (donors across the shearing boundary) and CBE_INTEGRATOR_ON_GAS_MESH (the donors' moments)"
+#endif
+#if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && defined(GENERAL_RELATIVITY)
+#error "GALSF_RESOLVEDISM_SAMPLE_IMF: not implemented yet together with GENERAL_RELATIVITY (the donors' conserved quantities)"
+#endif
+#if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && !defined(GALSF_RESOLVEDISM)
+#define GALSF_RESOLVEDISM /* the sampled stars carry their drawn mass in the single-star record */
+#endif
 #if defined(INPUT_READ_STELLA_STARS) && !defined(GALSF_RESOLVEDISM)
 #error "INPUT_READ_STELLA_STARS needs GALSF_RESOLVEDISM"
 #endif
