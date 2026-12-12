@@ -1314,6 +1314,12 @@ endif
 # cpu.txt timing breakdown (OUTPUT_TIMING_BREAKDOWN): Kokkos Tools callbacks and device events; empty without the flag
 GPU_OBJS += system/timing_breakdown.o
 
+# SSOT device-resident asynchronous Kokkos ML engine (shared by all ML_* modules)
+ifneq (,$(filter ML_SHARED_FIELD_PATCHES ML_SFP_SPARSE_POISSON ML_SFP_SPARSE_SHADOW ML_DEEP_ORBIT ML_NEURAL_POTENTIAL ML_NBODY_ACCELERATION,$(CONFIGVARS)))
+GPU_OBJS += ml/ml_engine.o
+INCL     += ml/ml_engine.h
+endif
+
 # shared softened-field spatial patches (ML_SHARED_FIELD_PATCHES or ML_NBODY_ACCELERATION): gravity walk accelerator
 ifneq (,$(filter ML_SHARED_FIELD_PATCHES ML_NBODY_ACCELERATION,$(CONFIGVARS)))
 GPU_OBJS += ml/shared_field_patches.o
@@ -1559,6 +1565,9 @@ ml/shared_field_patches.o: ml/shared_field_patches.cc $(INCL) $(CONFIG) compile_
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 ml/sfp_sparse_poisson.o: ml/sfp_sparse_poisson.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+ml/ml_engine.o: ml/ml_engine.cc $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+
 ml/deep_orbit.o: ml/deep_orbit.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 gravity/fewbody_multiples.o: gravity/fewbody_multiples.cc $(INCL) $(CONFIG) compile_time_info.cc
