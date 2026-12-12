@@ -60,8 +60,12 @@ static void stella_stars_check(void)
         if(P[i].StarIdx <= 0) {if(isnan(P[i].StellarAge)) {P[i].StellarAge = 0;} continue;}
         const double Zb = SingleStars.Z_birth[single_star_slot(P[i].StarIdx)];
         n[STARS]++;
-        if(!isfinite(P[i].StellarAge)) {n[BAD_AGE]++;} else if((float)P[i].StellarAge > (float)All.TimeBegin) {n[LATE_AGE]++;} /* as floats: the file may hold single precision */
-        else if(All.ComovingIntegrationOn && P[i].StellarAge <= 0) {n[LOW_A]++;} /* a formation scale factor; physical time 0 is legal */
+        if(!isfinite(P[i].StellarAge)) {n[BAD_AGE]++;}
+        else if((float)P[i].StellarAge > (float)All.TimeBegin) {n[LATE_AGE]++;} /* as floats: the file may hold single precision */
+        else {
+            if(P[i].StellarAge > All.TimeBegin) {P[i].StellarAge = All.TimeBegin;} /* clamp float-rounded overshoot so age is never negative */
+            if(All.ComovingIntegrationOn && P[i].StellarAge <= 0) {n[LOW_A]++;} /* a formation scale factor; physical time 0 is legal */
+        }
         if(!isfinite(Zb)) {n[BAD_Z]++;} else if(Zb < 0 || (Zb == 0 && RestartFlag == 0)) {n[LOW_Z]++;} /* a snapshot may hold a star born in metal-free gas */
         if(!isfinite(P[i].Mass) || P[i].Mass <= 0) {n[BAD_MASS]++;} /* a massless star would be taken for one still collecting its gas */
     }
@@ -1751,6 +1755,13 @@ int read_file(char *fname, int readTask, int lastTask)
 
 
             if(blocknr == IO_SPAWNED_EJECTA_ORIGIN && All.ICFormat != 3) {continue;}
+#ifdef GALSF_RESOLVEDISM
+            if(All.ICFormat != 3 && (blocknr == IO_SINGLE_STAR_DRAWN_MASS || blocknr == IO_SINGLE_STAR_BIRTH_Z
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+               || blocknr == IO_SINGLE_STAR_BIRTH_DENSITY
+#endif
+               )) {continue;}
+#endif
             if(RestartFlag == 0 && (blocknr == IO_GENERATION_ID || blocknr == IO_CHILD_ID)) {continue;}
 #if defined(NO_CHILD_IDS_IN_ICS) || defined(ASSIGN_NEW_IDS)
             if(blocknr == IO_GENERATION_ID || blocknr == IO_CHILD_ID) {continue;}

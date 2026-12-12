@@ -146,6 +146,24 @@ KOKKOS_INLINE_FUNCTION int stbl_remnant_type(const StellarTablesView &T, double 
     return T.remnant_type[STBL_IDX2(iz_near, im_near)];
 }
 
+/* Cumulative wind of one element of a grid star at log10(age): cum holds it at the N grid ages, stride values apart (all wind at the
+   grid ages after death); total = all wind of that element (elem_ej_wind_total). The age is clamped at the star's lifetime; between
+   the last grid age before death and death the rest leaves linearly in log age; from death on the value is total */
+KOKKOS_INLINE_FUNCTION double stbl_cum_wind_star(const float *cum, int stride, const double *log_age, int N, double lifetime_yr, double total, double log_age_q)
+{
+    double llt = (lifetime_yr > 0) ? log10(lifetime_yr) : log_age[N - 1];
+    if(lifetime_yr > 0 && log_age_q >= llt) {return total;}
+    double la = (log_age_q > llt) ? llt : log_age_q;
+    if(la > log_age[N - 1]) { /* the star dies after the last grid age */
+        const double cl = cum[(size_t)(N - 1) * stride]; return cl + (total - cl) * (la - log_age[N - 1]) / (llt - log_age[N - 1]);}
+    int ia; double fa;
+    stbl_idx_bsearch(log_age, N, la, &ia, &fa);
+    double c0 = cum[(size_t)ia * stride];
+    if(log_age[ia + 1] > llt && llt > log_age[ia]) /* the grid step in which the star dies */
+        return c0 + (total - c0) * (la > log_age[ia] ? (la - log_age[ia]) / (llt - log_age[ia]) : 0.0);
+    return c0 * (1 - fa) + cum[(size_t)(ia + 1) * stride] * fa;
+}
+
 #ifdef GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP
 /* GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP (off by default): the age lookups of wind
    speed, surface abundances and cumulative wind read each grid star at the same fraction of its own lifetime as the star.
@@ -234,48 +252,16 @@ KOKKOS_INLINE_FUNCTION double stbl_wind_cumulative(const StellarTablesView &T, d
     const int im_c[4] = {im, im+1, im, im+1};
     for(int c = 0; c < 4; c++) {
         const int inode_c = STBL_IDX2(iz_c[c], im_c[c]);
-        double lt_c = T.lifetime_yr[inode_c];
-        double la_c = stbl_corner_log_age(T, log_age, log_lt_star, iz_c[c], im_c[c]);
-        double llt_c = (lt_c > 0) ? log10(lt_c) : la_c;
-        if(lt_c > 0 && la_c >= llt_c && T.elem_ej_wind_total) {
-            corners[c] = T.elem_ej_wind_total[inode_c * STBL_NELEM + elem];
-            continue;
-        }
-        if(lt_c > 0 && la_c > llt_c) la_c = llt_c;
-        int ia; double fa;
-        stbl_idx_bsearch(T.log_age, STBL_NAGE, la_c, &ia, &fa);
-        double v0 = T.elem_ej_wind_cumulative[STBL_IDX4(iz_c[c], im_c[c], ia, elem)];
-        if(lt_c > 0 && T.elem_ej_wind_total && T.log_age[ia + 1] > llt_c && llt_c > T.log_age[ia]) {
-            double v_tot = T.elem_ej_wind_total[inode_c * STBL_NELEM + elem];
-            double f_ramp = (la_c - T.log_age[ia]) / (llt_c - T.log_age[ia]);
-            corners[c] = v0*(1-f_ramp) + v_tot*f_ramp;
-        } else {
-            double v1 = T.elem_ej_wind_cumulative[STBL_IDX4(iz_c[c], im_c[c], ia+1, elem)];
-            corners[c] = v0*(1-fa) + v1*fa;
-        }
+        const double la_c = stbl_corner_log_age(T, log_age, log_lt_star, iz_c[c], im_c[c]);
+        const float *cum_c = T.elem_ej_wind_cumulative + STBL_IDX4(iz_c[c], im_c[c], 0, elem);
+        const double total_c = T.elem_ej_wind_total ? T.elem_ej_wind_total[inode_c * STBL_NELEM + elem]
+                                                    : (double)cum_c[(size_t)(STBL_NAGE - 1) * STBL_NELEM];
+        corners[c] = stbl_cum_wind_star(cum_c, STBL_NELEM, T.log_age, STBL_NAGE, T.lifetime_yr[inode_c], total_c, la_c);
     }
     return (corners[0]*(1-fm) + corners[1]*fm)*(1-fz) + (corners[2]*(1-fm) + corners[3]*fm)*fz;
 }
 
 #else /* !GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP: every grid star read at the star's own age */
-
-/* Cumulative wind of one element of a grid star at log10(age): cum holds it at the N grid ages, stride values apart (all wind at the
-   grid ages after death); total = all wind of that element (elem_ej_wind_total). The age is clamped at the star's lifetime; between
-   the last grid age before death and death the rest leaves linearly in log age; from death on the value is total */
-KOKKOS_INLINE_FUNCTION double stbl_cum_wind_star(const float *cum, int stride, const double *log_age, int N, double lifetime_yr, double total, double log_age_q)
-{
-    double llt = (lifetime_yr > 0) ? log10(lifetime_yr) : log_age[N - 1];
-    if(lifetime_yr > 0 && log_age_q >= llt) {return total;}
-    double la = (log_age_q > llt) ? llt : log_age_q;
-    if(la > log_age[N - 1]) { /* the star dies after the last grid age */
-        const double cl = cum[(size_t)(N - 1) * stride]; return cl + (total - cl) * (la - log_age[N - 1]) / (llt - log_age[N - 1]);}
-    int ia; double fa;
-    stbl_idx_bsearch(log_age, N, la, &ia, &fa);
-    double c0 = cum[(size_t)ia * stride];
-    if(log_age[ia + 1] > llt && llt > log_age[ia]) /* the grid step in which the star dies */
-        return c0 + (total - c0) * (la > log_age[ia] ? (la - log_age[ia]) / (llt - log_age[ia]) : 0.0);
-    return c0 * (1 - fa) + cum[(size_t)(ia + 1) * stride] * fa;
-}
 
 /* Value of a grid star at log10(age) (v holds it at the N grid ages, stride values apart), the age clamped at the star's lifetime;
    from the last grid age before death on it is the value of that last grid age: the entries after death are zero, never mixed in */

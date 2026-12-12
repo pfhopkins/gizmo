@@ -13,6 +13,7 @@
 #include "../declarations/gpu_all_mirror.h"  /* before allvars.h (a Kokkos TU: the device copy below) */
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../core/gizmo_fatal.h"
 #include "stellar_evolution_tables.h"
 
 /* Single-star stellar-evolution tables (stella-tables, github.com/Ulli1991/stella-tables): lifetimes, tracks, band
@@ -112,12 +113,14 @@ template<typename T> static const T *stbl_to_device(const T *src, size_t n, cons
     if(!src || n == 0 || stbl_device_failed) {return NULL;}
     const size_t bytes = n * sizeof(T);
     void *d = NULL;
-    try {stbl_device_copies.reserve(stbl_device_copies.size() + 1); d = gizmo_gpu_alloc_device(bytes, label);} catch(const std::bad_alloc &) {} /* stops below, in step with the other ranks */
+    try {stbl_device_copies.reserve(stbl_device_copies.size() + 1); d = gizmo_gpu_alloc_device(bytes, label);} catch(...) {} /* stops below, in step with the other ranks */
     if(!d) {printf("Stellar evolution tables: rank %d has no memory for the device copy of %s (%zu bytes)\n", ThisTask, label, bytes); fflush(stdout);
         stbl_device_failed = 1; endrun(7803); return NULL;} /* host endrun only requests the stop: never copy to NULL */
-    gizmo_gpu_copy_to_device(d, src, bytes);
     stbl_device_copies.push_back(d); stbl_device_bytes += (long long) bytes;
     gizmo_mem_account_add(GIZMO_MEM_SINGLE_STARS, (long long) bytes); stbl_ledger_bytes += (long long) bytes;
+    try {gizmo_gpu_copy_to_device(d, src, bytes);}
+    catch(...) {printf("Stellar evolution tables: rank %d failed copying %s to device (%zu bytes)\n", ThisTask, label, bytes); fflush(stdout);
+        stbl_device_failed = 1; endrun(7803); return NULL;}
     return (const T *) d;
 }
 static void stellar_tables_device_build(void)
@@ -137,10 +140,19 @@ static void stellar_tables_device_build(void)
     for(size_t k = 0; k < sizeof(src3) / sizeof(src3[0]); k++) {*dst3[k] = stbl_to_device(*src3[k], n3d, "stbl_3d");}
     d.surface_abundances = stbl_to_device(h.surface_abundances, n4d, "stbl_surface_abundances");
     d.elem_ej_wind_cumulative = stbl_to_device(h.elem_ej_wind_cumulative, n4d, "stbl_wind_cumulative");
-    Kokkos::fence();
+    try {Kokkos::fence();}
+    catch(...) {printf("Stellar evolution tables: rank %d failed fencing device copies\n", ThisTask); fflush(stdout);
+        stbl_device_failed = 1; endrun(7803);}
     if(stbl_device_failed) {stbl_free_device_copies(); return;} /* the view stays empty; the controlled stop is pending */
     All.StellarTablesDev = d;
     if(ThisTask == 0) {printf("Stellar evolution tables: device copy %.0f MB per rank\n", stbl_device_bytes / 1e6);}
+}
+
+static MPI_Errhandler stbl_win_failfast_errhandler = MPI_ERRHANDLER_NULL;
+static void stbl_win_error_handler(MPI_Win *win, int *err, ...)
+{
+    (void)win;
+    gizmo_fatal_fast_exit(err ? *err : 1, "MPI window error in stellar tables (no cleanup)");
 }
 
 void stellar_evolution_tables_free(void)
@@ -180,7 +192,8 @@ void stellar_evolution_tables_load(void)
     if(!node_bad) {
         MPI_Aint sz = 0; int du = 0; MPI_Win_set_errhandler(stbl_win, MPI_ERRORS_RETURN);
         if(MPI_Win_shared_query(stbl_win, 0, &sz, &du, &seg) != MPI_SUCCESS || !seg || sz < (MPI_Aint)(nfloat * sizeof(float))) {win_bad = 1;}
-        MPI_Win_set_errhandler(stbl_win, MPI_ERRORS_ARE_FATAL); /* from here on a window error stops the run at once */
+        if(stbl_win_failfast_errhandler == MPI_ERRHANDLER_NULL) {MPI_Win_create_errhandler(stbl_win_error_handler, &stbl_win_failfast_errhandler);}
+        MPI_Win_set_errhandler(stbl_win, stbl_win_failfast_errhandler); /* fail-fast, not MPI's default wedge-prone abort */
     }
     MPI_Allreduce(&win_bad, &any_bad, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     if(any_bad) {
@@ -189,8 +202,8 @@ void stellar_evolution_tables_load(void)
         gizmo_request_controlled_stop(7804, "stellar evolution tables: the node-shared window could not be allocated", __FILE__, __LINE__, __FUNCTION__);
         return; /* a complete window is freed by stellar_evolution_tables_free */
     }
-    gizmo_mem_account_add(GIZMO_MEM_SINGLE_STARS, (long long) segsize + (long long) sizeof(StellarTbl)); /* the segment on its node's lead rank; the plain tables on every rank */
-    stbl_ledger_bytes += (long long) segsize + (long long) sizeof(StellarTbl);
+    gizmo_mem_account_add(GIZMO_MEM_SINGLE_STARS, (long long) segsize); /* the shared segment on its node's lead rank */
+    stbl_ledger_bytes += (long long) segsize;
     for(int k = 0; k < N3; k++) {*f3[k] = seg + k * n3d;}
     StellarTbl.surface_abundances = seg + N3 * n3d;
     StellarTbl.elem_ej_wind_cumulative = seg + N3 * n3d + n4d;
@@ -236,11 +249,8 @@ void stellar_evolution_tables_load(void)
     /* the shared segment: from world rank 0 to the other node leaders, in chunks below INT_MAX, written inside a passive epoch
        so MPI_Win_sync orders the leader's stores before the node barrier and the other ranks' loads after it */
     MPI_Win_lock_all(MPI_MODE_NOCHECK, stbl_win);
-    MPI_Comm leaders;
-    MPI_Comm_split(MPI_COMM_WORLD, (GizmoNodeRankOfTask == 0) ? 0 : MPI_UNDEFINED, ThisTask, &leaders);
-    if(leaders != MPI_COMM_NULL) {
-        for(size_t off = 0; off < nfloat; off += 100000000) {MPI_Bcast(seg + off, (int)DMIN(100000000, nfloat - off), MPI_FLOAT, 0, leaders);}
-        MPI_Comm_free(&leaders);
+    if(GizmoNodeLeaderComm != MPI_COMM_NULL) {
+        for(size_t off = 0; off < nfloat; off += 100000000) {MPI_Bcast(seg + off, (int)DMIN(100000000, nfloat - off), MPI_FLOAT, 0, GizmoNodeLeaderComm);}
     }
     MPI_Win_sync(stbl_win); MPI_Barrier(GizmoNodeComm); MPI_Win_sync(stbl_win);
     MPI_Win_unlock_all(stbl_win);

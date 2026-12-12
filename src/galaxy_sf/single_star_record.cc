@@ -2,6 +2,7 @@
    Author: Ulrich Steinwandel (uli@mpa-garching.mpg.de) */
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
 #include <new>
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
@@ -88,7 +89,10 @@ void single_star_record_rebuild_free_list(void)
 
 int single_star_record_new(const struct single_star_record *r)
 {
-    if(single_star_n_free == 0 && !single_star_record_resize((SingleStars.capacity > 0) ? 2 * SingleStars.capacity : 64)) {return 0;}
+    if(single_star_n_free == 0) {
+        const int next_cap = (SingleStars.capacity > 0) ? ((SingleStars.capacity <= INT_MAX / 2) ? 2 * SingleStars.capacity : INT_MAX) : 64;
+        if(next_cap <= SingleStars.capacity || !single_star_record_resize(next_cap)) {return 0;}
+    }
     int s = single_star_free_slots[--single_star_n_free];
     SingleStars.used[s] = 1; SingleStars.n_used++;
 #define SSR_SET(type, name, comment) SingleStars.name[s] = r->name;
