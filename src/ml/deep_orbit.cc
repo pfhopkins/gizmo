@@ -1335,7 +1335,7 @@ void ml_deep_orbit_open_windows(void)
                 err2_hyb += e2h;
                 n_chk++;
                 const Vec3<double> dx = do_min_image(P[i].Pos, pk0.ctr);
-                if(dx.norm2() < r_in_cut2) {
+                if(dx.norm_sq() < r_in_cut2) {
                     err2_spl_in += e2s;
                     err2_hyb_in += e2h;
                     n_chk_in++;
