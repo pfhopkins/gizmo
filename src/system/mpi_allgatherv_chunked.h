@@ -34,9 +34,17 @@
  * core/gizmo_fatal.cc:128-146 (never touch MPI again after an MPI error). */
 [[noreturn]] void gizmo_fatal_fast_exit(int code, const char *reason_static);
 
+/* Node-lane communicators initialized once at startup by gizmo_node_comm_init() (system/mpi_util.cc). */
+extern MPI_Comm GizmoNodeComm;
+extern MPI_Comm GizmoNodeLaneComm;
+extern int GizmoUniformNodeSize;
+extern int GizmoNodeCount;
+extern int GizmoNodeStripeAllgatherOk;
+
 static constexpr uint64_t GIZMO_ALLGATHERV_P2P_DENSE_BYTES  = 4ULL * 1024ULL * 1024ULL;
 static constexpr uint64_t GIZMO_ALLGATHERV_P2P_SPARSE_BYTES = 64ULL * 1024ULL;
 static constexpr uint64_t GIZMO_ALLGATHERV_P2P_CHUNK_BYTES  = 1ULL << 30; /* 1 GiB <= INT_MAX */
+static constexpr uint64_t GIZMO_ALLGATHERV_STRIPE_MIN_BYTES = 4ULL * 1024ULL * 1024ULL;
 
 static inline void gizmo_mpi_allgatherv_ensure_elem_type(MPI_Datatype *elem_type, size_t elem_size)
 {
@@ -325,6 +333,157 @@ static inline void gizmo_mpi_allgatherv_typed(const void *sendbuf,
                 prefix_bytes[r + 1] = prefix_bytes[r] + (uint64_t) recvcounts[r] * elem_u64;
 
             seed_own_slice();
+
+            /* Multi-NIC K-lane byte-striped hierarchical recursive doubling on MPI_COMM_WORLD:
+             * Phase 1 gathers each node's K local ranks over GizmoNodeComm (log2 K SHM hops),
+             * Phase 2 runs log2(N_nodes) recursive doubling on GizmoNodeLaneComm where each lane
+             * moves only 1/K of every node's block (cutting off-node network traffic by Kx while
+             * engaging all node NICs concurrently), and Phase 3 stitches the K stripes across
+             * GizmoNodeComm into recvbuf. Falls back cleanly to flat RD on non-uniform layouts
+             * or scratch allocation failure. */
+            if(comm == MPI_COMM_WORLD && GizmoNodeStripeAllgatherOk
+               && total_bytes >= GIZMO_ALLGATHERV_STRIPE_MIN_BYTES
+               && GizmoNodeComm != MPI_COMM_NULL && GizmoNodeLaneComm != MPI_COMM_NULL
+               && GizmoUniformNodeSize > 1 && GizmoNodeCount > 1
+               && ntask == GizmoNodeCount * GizmoUniformNodeSize)
+            {
+                const int K = GizmoUniformNodeSize;
+                const int N = GizmoNodeCount;
+                const int my_node = my_rank / K;
+                const int lane = my_rank % K;
+
+                uint64_t max_lane_bytes = 0;
+                for(int n = 0; n < N; n++)
+                {
+                    const uint64_t nlen = prefix_bytes[(n + 1) * K] - prefix_bytes[n * K];
+                    max_lane_bytes += (nlen + (uint64_t) K - 1ULL) / (uint64_t) K;
+                }
+
+                uint64_t stack_lane_prefix[2049];
+                uint64_t *heap_lane_prefix = NULL;
+                uint64_t *lane_prefix = NULL;
+                if(N <= 2048) {lane_prefix = stack_lane_prefix;}
+                else {
+                    heap_lane_prefix = (uint64_t *) malloc((size_t)(N + 1) * sizeof(uint64_t));
+                    lane_prefix = heap_lane_prefix;
+                }
+
+                char *lane_buf = (max_lane_bytes > 0 && lane_prefix != NULL) ? (char *) malloc((size_t) max_lane_bytes) : NULL;
+                char *peer_buf = (lane_buf != NULL) ? (char *) malloc((size_t) max_lane_bytes) : NULL;
+                int stripe_ok_local = (lane_prefix != NULL && lane_buf != NULL && peer_buf != NULL) ? 1 : 0;
+                int stripe_ok_all = 0;
+                if((rc = MPI_Allreduce(&stripe_ok_local, &stripe_ok_all, 1, MPI_INT, MPI_LAND, comm)) != MPI_SUCCESS)
+                    gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_typed: stripe alloc check failed");
+
+                if(stripe_ok_all)
+                {
+                    /* Phase 1: intra-node log2(K) gather into recvbuf[node_off[my_node]..node_end[my_node]). */
+                    const int node_base = my_node * K;
+                    for(unsigned int mask = 1U; mask < (unsigned int) K; mask <<= 1)
+                    {
+                        const int peer = (int)((unsigned int) lane ^ mask);
+                        const int my_lo = (int)((unsigned int) lane & ~(mask - 1U));
+                        const int my_hi = my_lo + (int) mask;
+                        const int peer_lo = (int)((unsigned int) peer & ~(mask - 1U));
+                        const int peer_hi = peer_lo + (int) mask;
+                        const uint64_t send_off = prefix_bytes[node_base + my_lo];
+                        const uint64_t send_len = prefix_bytes[node_base + my_hi] - send_off;
+                        const uint64_t recv_off = prefix_bytes[node_base + peer_lo];
+                        const uint64_t recv_len = prefix_bytes[node_base + peer_hi] - recv_off;
+                        const char *sptr = (send_len > 0) ? ((const char *) recvbuf + (size_t) send_off) : &dummy_byte;
+                        char *rptr = (recv_len > 0) ? ((char *) recvbuf + (size_t) recv_off) : NULL;
+                        gizmo_mpi_sendrecv_bytes(sptr, send_len, peer, rptr, recv_len, peer, TAG_ALLGATHERV_P2P, GizmoNodeComm);
+                    }
+
+                    /* Build this lane's per-node stripe prefix and seed my_node's stripe into lane_buf. */
+                    lane_prefix[0] = 0;
+                    for(int n = 0; n < N; n++)
+                    {
+                        const uint64_t nlen = prefix_bytes[(n + 1) * K] - prefix_bytes[n * K];
+                        const uint64_t q = nlen / (uint64_t) K;
+                        const uint64_t r = nlen % (uint64_t) K;
+                        const uint64_t slen = q + (((uint64_t) lane < r) ? 1ULL : 0ULL);
+                        lane_prefix[n + 1] = lane_prefix[n] + slen;
+                    }
+                    {
+                        const uint64_t my_noff = prefix_bytes[node_base];
+                        const uint64_t my_nlen = prefix_bytes[node_base + K] - my_noff;
+                        const uint64_t q = my_nlen / (uint64_t) K;
+                        const uint64_t r = my_nlen % (uint64_t) K;
+                        const uint64_t soff = (uint64_t) lane * q + (((uint64_t) lane < r) ? (uint64_t) lane : r);
+                        const uint64_t slen = q + (((uint64_t) lane < r) ? 1ULL : 0ULL);
+                        if(slen > 0)
+                        {
+                            memcpy(lane_buf + (size_t) lane_prefix[my_node],
+                                   (const char *) recvbuf + (size_t)(my_noff + soff), (size_t) slen);
+                        }
+                    }
+
+                    /* Phase 2: inter-node log2(N) recursive doubling on GizmoNodeLaneComm (1/K wire volume, all NICs active). */
+                    for(unsigned int mask = 1U; mask < (unsigned int) N; mask <<= 1)
+                    {
+                        const int peer = (int)((unsigned int) my_node ^ mask);
+                        const int my_lo = (int)((unsigned int) my_node & ~(mask - 1U));
+                        const int my_hi = my_lo + (int) mask;
+                        const int peer_lo = (int)((unsigned int) peer & ~(mask - 1U));
+                        const int peer_hi = peer_lo + (int) mask;
+                        const uint64_t send_off = lane_prefix[my_lo];
+                        const uint64_t send_len = lane_prefix[my_hi] - send_off;
+                        const uint64_t recv_off = lane_prefix[peer_lo];
+                        const uint64_t recv_len = lane_prefix[peer_hi] - recv_off;
+                        const char *sptr = (send_len > 0) ? (lane_buf + (size_t) send_off) : &dummy_byte;
+                        char *rptr = (recv_len > 0) ? (lane_buf + (size_t) recv_off) : NULL;
+                        gizmo_mpi_sendrecv_bytes(sptr, send_len, peer, rptr, recv_len, peer, TAG_ALLGATHERV_P2P, GizmoNodeLaneComm);
+                    }
+
+                    /* Phase 3: scatter own lane_buf and exchange remaining K-1 stripes over GizmoNodeComm. */
+                    auto scatter_lane_stripes = [&](int src_lane, const char *sbuf) {
+                        uint64_t off = 0;
+                        for(int n = 0; n < N; n++)
+                        {
+                            const uint64_t noff = prefix_bytes[n * K];
+                            const uint64_t nlen = prefix_bytes[(n + 1) * K] - noff;
+                            const uint64_t q = nlen / (uint64_t) K;
+                            const uint64_t r = nlen % (uint64_t) K;
+                            const uint64_t slen = q + (((uint64_t) src_lane < r) ? 1ULL : 0ULL);
+                            if(n != my_node && slen > 0)
+                            {
+                                const uint64_t soff = (uint64_t) src_lane * q + (((uint64_t) src_lane < r) ? (uint64_t) src_lane : r);
+                                memcpy((char *) recvbuf + (size_t)(noff + soff), sbuf + (size_t) off, (size_t) slen);
+                            }
+                            off += slen;
+                        }
+                    };
+
+                    scatter_lane_stripes(lane, lane_buf);
+                    const uint64_t my_lane_bytes = lane_prefix[N];
+                    for(int step = 1; step < K; step++)
+                    {
+                        const int dst = (lane + step) % K;
+                        const int src = (lane - step + K) % K;
+                        uint64_t src_lane_bytes = 0;
+                        for(int n = 0; n < N; n++)
+                        {
+                            const uint64_t nlen = prefix_bytes[(n + 1) * K] - prefix_bytes[n * K];
+                            src_lane_bytes += (nlen / (uint64_t) K) + (((uint64_t) src < (nlen % (uint64_t) K)) ? 1ULL : 0ULL);
+                        }
+                        const char *sptr = (my_lane_bytes > 0) ? lane_buf : &dummy_byte;
+                        char *rptr = (src_lane_bytes > 0) ? peer_buf : NULL;
+                        gizmo_mpi_sendrecv_bytes(sptr, my_lane_bytes, dst, rptr, src_lane_bytes, src, TAG_ALLGATHERV_P2P, GizmoNodeComm);
+                        scatter_lane_stripes(src, peer_buf);
+                    }
+
+                    free(peer_buf);
+                    free(lane_buf);
+                    free(heap_lane_prefix);
+                    free(heap_prefix);
+                    return;
+                }
+                free(peer_buf);
+                free(lane_buf);
+                free(heap_lane_prefix);
+            }
+
             for(unsigned int mask = 1U; mask < (unsigned int) ntask; mask <<= 1)
             {
                 const int peer = (int) ((unsigned int) my_rank ^ mask);

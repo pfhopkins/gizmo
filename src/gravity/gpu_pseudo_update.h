@@ -57,9 +57,10 @@ long long gpu_let_install_blocks(const unsigned char *recv_buf, size_t recv_byte
                                  int *foreign_remote_id_host, int foreign_remote_id_cap);
 
 /* Async SoA-only LET install for discrete-HBM builds (!GPU_TREE_PASSES_ON_DEVICE):
- * packs blocks into a 2-slot pinned+device window ring (chunked at <= 32 MiB along block
- * boundaries), issues async H2D + SoA-only decode/mirror kernel on dedicated streams so host
- * CPU threads can concurrently decode host AoS with zero CPU->HBM xGMI writes.
+ * uploads <= 64 MiB windows directly from cached host DDR4 (or chunks > 64 MiB windows
+ * along block boundaries across a 2-slot device ring), issues async H2D + SoA-only
+ * decode/mirror kernel on dedicated streams so host CPU threads can concurrently decode
+ * host AoS with zero CPU->HBM xGMI writes.
  * Returns 0 = enqueued cleanly, -2 = declined (nothing written; caller runs host SoA publish),
  * -3 = device/decode failure (controlled stop requested; caller must not fall back). */
 int gpu_let_install_soa_enqueue(const unsigned char *win_buf, size_t win_bytes,

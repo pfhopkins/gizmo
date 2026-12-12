@@ -4517,29 +4517,30 @@ static let_exchange_status_t let_unpack_and_install_peers(
                 }
                 if(bad == -3) {return LET_UNPACK_INTERNAL;}
 #else
-                /* Discrete-HBM heterogeneous install: enqueue compact wire chunks onto the 2-slot
-                 * GPU SoA ring (writing HBM soa_* at full HBM bandwidth with zero host-AoS xGMI traffic),
-                 * then decode host-DDR4 AoS concurrently on CPU OpenMP threads with mirror=NULL. */
+                /* Discrete-HBM heterogeneous install: enqueue compact wire window onto the GPU SoA
+                 * ring (writing HBM soa_* at full HBM bandwidth with zero host-AoS xGMI traffic and
+                 * zero pinned-host staging copies for <= 64 MiB windows), then decode host-DDR4 AoS
+                 * concurrently on CPU OpenMP threads with mirror=NULL. */
                 int gpu_soa_enqueued = 0;
+                std::vector<struct let_install_block> dev_blocks_soa;
                 if(allow_async_soa && total_blocks <= (long long) INT_MAX && recv_units_min < recv_units_max)
                 {
                     try
                     {
                         const unsigned char *win_buf = recv_buf + recv_units_min * LET_WIRE_UNIT_BYTES;
                         const size_t win_bytes = (recv_units_max - recv_units_min) * LET_WIRE_UNIT_BYTES;
-                        std::vector<struct let_install_block> dev_blocks;
-                        dev_blocks.reserve((size_t) total_blocks);
+                        dev_blocks_soa.reserve((size_t) total_blocks);
                         for(int a = 0; a < n_active; a++)
                         {
                             for(const struct let_decode_block &b : sender_blocks[(size_t) a])
                             {
-                                dev_blocks.push_back({(long long)(b.kinds - win_buf), (long long)(b.payload - win_buf), (long long)(b.end - win_buf),
-                                                      b.sender, b.rcount, b.j0, b.j1, b.slot_base, b.lo, b.hi, b.exit_to});
+                                dev_blocks_soa.push_back({(long long)(b.kinds + b.j0 - win_buf), (long long)(b.payload - win_buf), (long long)(b.end - win_buf),
+                                                          b.sender, b.rcount, b.j0, b.j1, b.slot_base, b.lo, b.hi, b.exit_to});
                             }
                         }
                         const struct let_wire_kind_sizes kind_sizes = let_wire_build_kind_sizes();
-                        const int rc_soa = gpu_let_install_soa_enqueue(win_buf, win_bytes, dev_blocks.data(),
-                                                                       (int) dev_blocks.size(),
+                        const int rc_soa = gpu_let_install_soa_enqueue(win_buf, win_bytes, dev_blocks_soa.data(),
+                                                                       (int) dev_blocks_soa.size(),
                                                                        (integertime) All.Ti_Current, kind_sizes);
                         if(rc_soa == -3) {return LET_UNPACK_INTERNAL;}
                         if(rc_soa == 0)  {gpu_soa_enqueued = 1;}
