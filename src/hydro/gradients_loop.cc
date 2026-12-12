@@ -2208,18 +2208,44 @@ void hydro_gradient_calc(void)
     gizmo_hydro_corridor_refresh_ghost_values_compact_active_gas("cbe_prev_rho", &cbe_gas_gradient_ghost_record);
 #endif
 
-    /* (2) Per-active gradient scratch — persistent capacity-managed buffer
-     * (grow-only). Transient scratch: every entry that is read is first zeroed
-     * by the per-active memset below, and non-active entries are never accessed
-     * (apply_active_writeback writes only passer[i] for the active home i; the
-     * finalize loops read only over ActiveParticleList). Reusing one grown-
-     * never-shrunk buffer is therefore bitwise-identical to a fresh per-call
-     * N_gas-sized vector, and drops the per-call O(N_gas) zero-init. */
-    static std::vector<struct temporary_data_topass> gas_grad_passer_storage;
-    if((size_t)N_gas > gas_grad_passer_storage.size()) {
-        gas_grad_passer_storage.resize(N_gas > 0 ? (size_t)N_gas : 1);
+    /* (2) Per-active gradient scratch — persistent capacity-managed raw buffer
+     * (grow-only, 1.25x headroom). Transient scratch: every entry that is read
+     * is first zeroed by the per-active memset below, and non-active entries are
+     * never accessed (apply_active_writeback writes only passer[i] for the active
+     * home i; the finalize loops read only over ActiveParticleList). Using a raw
+     * malloc'd holder instead of std::vector::resize avoids both copying dead
+     * scratch and faulting/zero-initializing O(N_gas) untouched pages when N_gas
+     * grows after a domain decomposition on a tiny-N step. */
+    static_assert(std::is_trivially_copyable<struct temporary_data_topass>::value,
+                  "temporary_data_topass must be trivially copyable for raw scratch storage");
+    struct GasGradPasserHolder {
+        struct temporary_data_topass *ptr = nullptr;
+        size_t cap = 0;
+        ~GasGradPasserHolder() { free(ptr); }
+    };
+    static GasGradPasserHolder gas_grad_passer_storage;
+    const size_t need_passer = (N_gas > 0) ? (size_t)N_gas : 1;
+    if(need_passer > gas_grad_passer_storage.cap) {
+        free(gas_grad_passer_storage.ptr);
+        gas_grad_passer_storage.ptr = nullptr;
+        gas_grad_passer_storage.cap = 0;
+        size_t alloc_cap = need_passer + (need_passer >> 2);
+        if(alloc_cap < need_passer || alloc_cap > SIZE_MAX / sizeof(struct temporary_data_topass)) {
+            alloc_cap = need_passer;
+        }
+        struct temporary_data_topass *p = (struct temporary_data_topass *)malloc(alloc_cap * sizeof(struct temporary_data_topass));
+        if(!p && alloc_cap > need_passer) {
+            alloc_cap = need_passer;
+            p = (struct temporary_data_topass *)malloc(alloc_cap * sizeof(struct temporary_data_topass));
+        }
+        if(!p) {
+            gizmo_fatal_hard_exit_reviewed(90009010, "hydro_gradient_calc: failed to allocate gas_grad_passer_storage",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        gas_grad_passer_storage.ptr = p;
+        gas_grad_passer_storage.cap = alloc_cap;
     }
-    struct temporary_data_topass *passer_base = gas_grad_passer_storage.data();
+    struct temporary_data_topass *passer_base = gas_grad_passer_storage.ptr;
 
     /* (3) Zero CellP[i].Gradients.*, P[i].AGS_zeta, passer[i], etc. on host
      * for every active gas particle. Mirrors hydro/gradients.cc:552-620
