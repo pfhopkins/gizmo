@@ -237,11 +237,9 @@ int gizmo_mpi_allgatherv_hier_world_try(const void *sendbuf,
             int world_size = 0;
             MPI_Comm_size(MPI_COMM_WORLD, &world_size);
             const int world_is_pow2 = (world_size > 1 && (world_size & (world_size - 1)) == 0);
-            const int nodes_is_pow2 = (nnodes > 1 && (nnodes & (nnodes - 1)) == 0);
-            const int leader_would_ring = !nodes_is_pow2 && node_nonzero > 4
-                                          && ((node_any_zero && total_bytes > GIZMO_ALLGATHERV_P2P_SPARSE_BYTES)
-                                              || (total_bytes > (uint64_t) INT_MAX));
-            if(world_is_pow2 && leader_would_ring) {can_local = 0;}
+            if(world_is_pow2 && gizmo_mpi_allgatherv_flat_uses_ring(nnodes, node_any_zero, node_nonzero, total_bytes)) {
+                can_local = 0;
+            }
         }
     }
 

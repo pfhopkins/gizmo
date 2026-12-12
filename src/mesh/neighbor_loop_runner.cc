@@ -7827,12 +7827,12 @@ static void nlr_mode_d_iteration_begin(NlrIterDriver<Spec>& drv)
             }
             if(host_ok) {
                 if(exec_dirty) {fence_exec_checked("mode_d_live_seed_pre_host_copy");}
-                mode_d_copy_async_to_device(copy_space, live0 + base, live_host_buf.data(), (size_t) m * sizeof(int));
                 try {
+                    mode_d_copy_async_to_device(copy_space, live0 + base, live_host_buf.data(), (size_t) m * sizeof(int));
                     copy_space.fence();
                 } catch(...) {
                     gizmo_fatal_hard_exit_reviewed(90009005,
-                        "nlr_mode_d_iteration_begin: host-sort copy_space fence failed",
+                        "nlr_mode_d_iteration_begin: host-sort copy/fence failed",
                         __FILE__, __LINE__, __FUNCTION__);
                 }
             } else {
