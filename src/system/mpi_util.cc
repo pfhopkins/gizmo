@@ -78,9 +78,9 @@ void gizmo_node_comm_init(void)
         int local_ok = (world_rank == node_first + GizmoNodeRankOfTask) ? 1 : 0;
         int *first_arr = (int *) malloc((size_t) GizmoNodeCount * sizeof(int));
         int *size_arr  = (int *) malloc((size_t) GizmoNodeCount * sizeof(int));
-        int alloc_ok_node = (first_arr != NULL && size_arr != NULL) ? 1 : 0;
+        int alloc_ok_local = (first_arr != NULL && size_arr != NULL) ? 1 : 0;
         int alloc_ok_all = 0;
-        MPI_Allreduce(&alloc_ok_node, &alloc_ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        MPI_Allreduce(&alloc_ok_local, &alloc_ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
         if(alloc_ok_all) {
             if(GizmoNodeRankOfTask == 0) {
                 MPI_Allgather(&node_first, 1, MPI_INT, first_arr, 1, MPI_INT, GizmoNodeLeaderComm);
@@ -193,6 +193,8 @@ int gizmo_mpi_allgatherv_hier_world_try(const void *sendbuf,
     const uint64_t elem_u64 = (uint64_t) elem_size;
     uint64_t my_node_off_bytes = 0;
     uint64_t my_node_total_bytes = 0;
+    int node_any_zero = 0;
+    int node_nonzero = 0;
     if(can_local) {
         uint64_t run_elems = 0;
         for(int k = 0; k < nnodes && can_local; k++) {
@@ -211,6 +213,7 @@ int gizmo_mpi_allgatherv_hier_world_try(const void *sendbuf,
                 run_elems += (uint64_t) rc_r;
             }
             if(!can_local) {break;}
+            if(node_elems == 0) {node_any_zero = 1;} else {node_nonzero++;}
             if(node_elems > (uint64_t) INT_MAX || node_start_elems > (uint64_t) INT_MAX) {
                 can_local = 0;
                 break;
@@ -228,6 +231,18 @@ int gizmo_mpi_allgatherv_hier_world_try(const void *sendbuf,
             }
         }
         if(can_local && run_elems != total_elems) {can_local = 0;}
+        /* Do not downgrade a power-of-2 flat recursive-doubling exchange into a linear
+         * O(nnodes) ring on an uneven non-power-of-2 node count. */
+        if(can_local) {
+            int world_size = 0;
+            MPI_Comm_size(MPI_COMM_WORLD, &world_size);
+            const int world_is_pow2 = (world_size > 1 && (world_size & (world_size - 1)) == 0);
+            const int nodes_is_pow2 = (nnodes > 1 && (nnodes & (nnodes - 1)) == 0);
+            const int leader_would_ring = !nodes_is_pow2 && node_nonzero > 4
+                                          && ((node_any_zero && total_bytes > GIZMO_ALLGATHERV_P2P_SPARSE_BYTES)
+                                              || (total_bytes > (uint64_t) INT_MAX));
+            if(world_is_pow2 && leader_would_ring) {can_local = 0;}
+        }
     }
 
     int can_all = 0;

@@ -7821,14 +7821,21 @@ static void nlr_mode_d_iteration_begin(NlrIterDriver<Spec>& drv)
                 for(int k = 0; k < m; k++) {live_host_buf[(size_t) k] = base + k;}
                 std::sort(live_host_buf.begin(), live_host_buf.end(),
                           [act_idx, base](int a, int b) {return act_idx[a - base] < act_idx[b - base];});
-                if(exec_dirty) {fence_exec_checked("mode_d_live_seed_pre_host_copy");}
-                mode_d_copy_async_to_device(copy_space, live0 + base, live_host_buf.data(), (size_t) m * sizeof(int));
-                copy_space.fence("mode_d_iter_begin_host_sort");
                 host_ok = 1;
             } catch(const std::bad_alloc &) {
                 host_ok = 0;
             }
-            if(!host_ok) {
+            if(host_ok) {
+                if(exec_dirty) {fence_exec_checked("mode_d_live_seed_pre_host_copy");}
+                mode_d_copy_async_to_device(copy_space, live0 + base, live_host_buf.data(), (size_t) m * sizeof(int));
+                try {
+                    copy_space.fence();
+                } catch(...) {
+                    gizmo_fatal_hard_exit_reviewed(90009005,
+                        "nlr_mode_d_iteration_begin: host-sort copy_space fence failed",
+                        __FILE__, __LINE__, __FUNCTION__);
+                }
+            } else {
                 Kokkos::parallel_for("nlr_mode_d_live_identity", Kokkos::RangePolicy<>(exec, 0, m),
                                      KOKKOS_LAMBDA(int k) {live0[base + k] = base + k;});
                 exec_dirty = 1;

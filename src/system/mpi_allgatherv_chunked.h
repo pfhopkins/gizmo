@@ -1,5 +1,12 @@
 /* mpi_allgatherv_chunked.h — overflow-safe wrapper around MPI_Allgatherv.
  *
+ * Multi-node contiguous MPI_COMM_WORLD calls >= 512 KiB with >1 contributors
+ * first attempt a 2-level node-hierarchical exchange (intra-node MPI_Gatherv ->
+ * inter-node gizmo_mpi_allgatherv_typed on GizmoNodeLeaderComm -> intra-node
+ * MPI_Bcast) via gizmo_mpi_allgatherv_hier_world_try(), cutting inter-node
+ * traffic by RanksPerNode x whenever GizmoHierContiguousNodes is active.
+ *
+ * Flat-communicator calls (including GizmoNodeLeaderComm) route as follows:
  * Small calls (<= 64 KiB), dense calls on non-power-of-2 communicators (within
  * INT_MAX bytes), and medium dense calls (<= 4 MiB) use a single native
  * MPI_Allgatherv with MPI_BYTE whenever byte counts and displacements fit in
@@ -175,7 +182,8 @@ static inline void gizmo_mpi_allgatherv_typed(const void *sendbuf,
         return;
     }
     const int is_pow2 = ((ntask & (ntask - 1)) == 0);
-    /* Routing depends strictly on recvcounts[] and ntask, which MPI requires all ranks to agree on.
+    /* Flat-path routing depends strictly on recvcounts[] and ntask, which MPI requires all ranks to agree on
+     * (after any communicator-wide hierarchical check in gizmo_mpi_allgatherv_hier_world_try).
      * Dense non-power-of-2 calls within INT_MAX stay on native MPI_Allgatherv to avoid O(P) ring fallback. */
     const int use_p2p = (ntask > 1) && ((any_zero && total_bytes > GIZMO_ALLGATHERV_P2P_SPARSE_BYTES)
                                         || (is_pow2 && total_bytes > GIZMO_ALLGATHERV_P2P_DENSE_BYTES)
