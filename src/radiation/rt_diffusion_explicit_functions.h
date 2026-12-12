@@ -60,16 +60,11 @@ void rt_diffusion_explicit_compute_pair_impl(
 #else
     Vec3<double> v_frame = (0.5 * inv_atime) * (VelPred_j + local.Vel);
 #endif
-#if defined(RT_INFRARED)
-    double Fluxes_Rad_E_gamma_T_weighted_IR = 0;
-#endif
-    double Fluxes_Rad_E_gamma[N_RT_FREQ_BINS];
 
 #if !defined(RT_EVOLVE_FLUX)
     /* diffusion-only (FLD-like) path */
     for(int k_freq=0; k_freq<N_RT_FREQ_BINS; k_freq++)
     {
-        Fluxes_Rad_E_gamma[k_freq] = 0;
         double kappa_ij = 0.5 * (local.RT_DiffusionCoeff[k_freq] + rt_diffusion_coefficient(j, k_freq, CellP));
         if(!((kappa_ij>0) && (local.Mass>0) && (P[j].Mass>0))) { continue; }
 
@@ -156,11 +151,11 @@ void rt_diffusion_explicit_compute_pair_impl(
             if(check_for_stability_sign < 0) { thold_hll_y *= 1.e-2; }
             if(fabs(cmag) > thold_hll_y) { cmag *= thold_hll_y / fabs(cmag); }
             cmag /= dt_hydrostep;
-            Fluxes_Rad_E_gamma[k_freq] += cmag;
+            out.Dt_Rad_E_gamma[k_freq] += cmag;
 #ifdef RT_INFRARED
             if(k_freq == RT_FREQ_BIN_INFRARED) {
-                if(cmag > 0) { Fluxes_Rad_E_gamma_T_weighted_IR = cmag / (MIN_REAL_NUMBER + CellP[j].Radiation_Temperature); }
-                else         { Fluxes_Rad_E_gamma_T_weighted_IR = cmag / (MIN_REAL_NUMBER + local.Radiation_Temperature); }
+                if(cmag > 0) { out.Dt_Rad_E_gamma_T_weighted_IR += cmag / (MIN_REAL_NUMBER + CellP[j].Radiation_Temperature); }
+                else         { out.Dt_Rad_E_gamma_T_weighted_IR += cmag / (MIN_REAL_NUMBER + local.Radiation_Temperature); }
             }
 #endif
         }
@@ -168,9 +163,6 @@ void rt_diffusion_explicit_compute_pair_impl(
 
 #else  /* RT_EVOLVE_FLUX: two advection-like equations for E and F */
 
-#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR) /* the flux update reads the face solve of the flux moment only when it does not take the pressure-tensor divergence from the gradients (RT_COMPGRAD_EDDINGTON_TENSOR, set for every explicit M1 build) */
-    Vec3<double> Fluxes_Rad_Flux[N_RT_FREQ_BINS];
-#endif
     if(!((local.Mass > 0) && (P[j].Mass > 0) && (dt_hydrostep > 0) && (Face_Area_Norm > 0))) { return; }
     double V_i_phys, V_j_phys, inv_V_i_phys, inv_V_j_phys, inv_dt, L_min, inv_L_min;
     if(pre != nullptr) {
@@ -206,10 +198,6 @@ void rt_diffusion_explicit_compute_pair_impl(
 #endif
     for(int k_freq=0; k_freq<N_RT_FREQ_BINS; k_freq++)
     {
-        Fluxes_Rad_E_gamma[k_freq] = 0;
-#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
-        Fluxes_Rad_Flux[k_freq] = {};
-#endif
         double scalar_i = local.Rad_E_gamma[k_freq] * inv_V_i_phys;
         double scalar_j = CellP[j].Rad_E_gamma_Pred[k_freq] * inv_V_j_phys;
 #ifdef RT_M1_SECONDORDER
@@ -380,11 +368,11 @@ void rt_diffusion_explicit_compute_pair_impl(
             }
             if(fabs(cmag) > thold_hll_z) { cmag = (cmag > 0) ? thold_hll_z : -thold_hll_z; }
             cmag *= inv_dt;
-            Fluxes_Rad_E_gamma[k_freq] += cmag;
+            out.Dt_Rad_E_gamma[k_freq] += cmag;
 #ifdef RT_INFRARED
             if(k_freq == RT_FREQ_BIN_INFRARED) {
-                if(cmag > 0) { Fluxes_Rad_E_gamma_T_weighted_IR = cmag / (MIN_REAL_NUMBER + CellP[j].Radiation_Temperature); }
-                else         { Fluxes_Rad_E_gamma_T_weighted_IR = cmag / (MIN_REAL_NUMBER + local.Radiation_Temperature); }
+                if(cmag > 0) { out.Dt_Rad_E_gamma_T_weighted_IR += cmag / (MIN_REAL_NUMBER + CellP[j].Radiation_Temperature); }
+                else         { out.Dt_Rad_E_gamma_T_weighted_IR += cmag / (MIN_REAL_NUMBER + local.Radiation_Temperature); }
             }
 #endif
         }
@@ -417,20 +405,13 @@ void rt_diffusion_explicit_compute_pair_impl(
                 double tij = DMIN(DMAX(DMIN(fabs(fii), fabs(fjj)), fabs(fii - fjj)), DMAX(fabs(fii), fabs(fjj)));
                 thold_hll_z = 0.25 * DMAX(thold_hll_z, 0.5 * tij);
                 if(fabs(cmag_flux[k]) > thold_hll_z) { cmag_flux[k] *= thold_hll_z / fabs(cmag_flux[k]); }
-                Fluxes_Rad_Flux[k_freq][k] += cmag_flux[k] / dt_hydrostep;
+                out.Dt_Rad_Flux[k_freq][k] += cmag_flux[k] / dt_hydrostep;
             }
         }
 #endif
     }
 #endif /* RT_EVOLVE_FLUX */
-
-    for(k=0; k<N_RT_FREQ_BINS; k++) { out.Dt_Rad_E_gamma[k] += Fluxes_Rad_E_gamma[k]; }
-#if defined(RT_INFRARED)
-    out.Dt_Rad_E_gamma_T_weighted_IR += Fluxes_Rad_E_gamma_T_weighted_IR;
-#endif
-#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
-    for(k=0; k<N_RT_FREQ_BINS; k++) { out.Dt_Rad_Flux[k] += Fluxes_Rad_Flux[k]; }
-#endif
+    (void)k;
 #else
     (void)local; (void)j; (void)P; (void)CellP; (void)VelPred_j; (void)ParticleVel_j;
     (void)kernel_ptr; (void)rinv; (void)Face_Area_Vec; (void)Face_Area_Norm;

@@ -2208,18 +2208,65 @@ void hydro_gradient_calc(void)
     gizmo_hydro_corridor_refresh_ghost_values_compact_active_gas("cbe_prev_rho", &cbe_gas_gradient_ghost_record);
 #endif
 
-    /* (2) Per-active gradient scratch — persistent capacity-managed buffer
-     * (grow-only). Transient scratch: every entry that is read is first zeroed
-     * by the per-active memset below, and non-active entries are never accessed
-     * (apply_active_writeback writes only passer[i] for the active home i; the
-     * finalize loops read only over ActiveParticleList). Reusing one grown-
-     * never-shrunk buffer is therefore bitwise-identical to a fresh per-call
-     * N_gas-sized vector, and drops the per-call O(N_gas) zero-init. */
-    static std::vector<struct temporary_data_topass> gas_grad_passer_storage;
-    if((size_t)N_gas > gas_grad_passer_storage.size()) {
-        gas_grad_passer_storage.resize(N_gas > 0 ? (size_t)N_gas : 1);
+    /* (2) Per-active gradient scratch — persistent capacity-managed raw buffer
+     * (grow-only up to GIZMO_GRAD_PASSER_RETAIN_CAP_BYTES with 1.25x headroom,
+     * transient RAII storage for larger requests). Transient scratch: every
+     * entry that is read is first zeroed by the per-active memset below, and
+     * non-active entries are never accessed (apply_active_writeback writes only
+     * passer[i] for the active home i; finalize reads only ActiveParticleList).
+     * Raw malloc avoids copying dead scratch and avoids faulting/zeroing
+     * O(N_gas) untouched pages when N_gas grows on a tiny-N step. On host OOM,
+     * record a collective-safe controlled stop and leave passer_base=nullptr so
+     * this rank still traverses the collective gradient communication path. */
+    static_assert(std::is_trivially_copyable<struct temporary_data_topass>::value,
+                  "temporary_data_topass must be trivially copyable for raw scratch storage");
+    static constexpr size_t GIZMO_GRAD_PASSER_RETAIN_CAP_BYTES = 512ULL * 1024ULL * 1024ULL;
+    struct GasGradPasserHolder {
+        struct temporary_data_topass *ptr = nullptr;
+        size_t cap = 0;
+        ~GasGradPasserHolder() { free(ptr); }
+    };
+    static GasGradPasserHolder gas_grad_passer_storage;
+    GasGradPasserHolder transient_passer;
+    const size_t elem_sz = sizeof(struct temporary_data_topass);
+    const size_t need_passer = (N_gas > 0) ? (size_t)N_gas : 1;
+    const size_t need_bytes = (need_passer <= SIZE_MAX / elem_sz) ? (need_passer * elem_sz) : SIZE_MAX;
+    struct temporary_data_topass *passer_base = nullptr;
+    if(need_bytes <= GIZMO_GRAD_PASSER_RETAIN_CAP_BYTES) {
+        if(need_passer > gas_grad_passer_storage.cap) {
+            free(gas_grad_passer_storage.ptr);
+            gas_grad_passer_storage.ptr = nullptr;
+            gas_grad_passer_storage.cap = 0;
+            size_t alloc_cap = need_passer + (need_passer >> 2);
+            const size_t max_ret_cap = GIZMO_GRAD_PASSER_RETAIN_CAP_BYTES / elem_sz;
+            if(alloc_cap < need_passer || alloc_cap > max_ret_cap) {alloc_cap = max_ret_cap;}
+            if(alloc_cap < need_passer) {alloc_cap = need_passer;}
+            struct temporary_data_topass *p = (struct temporary_data_topass *)malloc(alloc_cap * elem_sz);
+            if(!p && alloc_cap > need_passer) {
+                alloc_cap = need_passer;
+                p = (struct temporary_data_topass *)malloc(alloc_cap * elem_sz);
+            }
+            if(p) {
+                gas_grad_passer_storage.ptr = p;
+                gas_grad_passer_storage.cap = alloc_cap;
+            }
+        }
+        passer_base = gas_grad_passer_storage.ptr;
+    } else {
+        /* Over retention cap: release retained buffer first to maximize free RAM for transient alloc. */
+        free(gas_grad_passer_storage.ptr);
+        gas_grad_passer_storage.ptr = nullptr;
+        gas_grad_passer_storage.cap = 0;
+        if(need_bytes < SIZE_MAX) {
+            transient_passer.ptr = (struct temporary_data_topass *)malloc(need_bytes);
+            if(transient_passer.ptr) {transient_passer.cap = need_passer;}
+        }
+        passer_base = transient_passer.ptr;
     }
-    struct temporary_data_topass *passer_base = gas_grad_passer_storage.data();
+    if(!passer_base) {
+        gizmo_request_controlled_stop(7711, "hydro_gradient_calc: failed to allocate gas_grad_passer_storage",
+                                      __FILE__, __LINE__, __FUNCTION__);
+    }
 
     /* (3) Zero CellP[i].Gradients.*, P[i].AGS_zeta, passer[i], etc. on host
      * for every active gas particle. Mirrors hydro/gradients.cc:552-620
@@ -2234,7 +2281,7 @@ void hydro_gradient_calc(void)
         const int i = ActiveParticleList[idx];
         if(P[i].Type != 0) continue;
         int k2;
-        memset(&passer_base[i], 0, sizeof(struct temporary_data_topass));
+        if(passer_base) {memset(&passer_base[i], 0, sizeof(struct temporary_data_topass));}
 #ifdef HYDRO_SPH
 #ifdef MAGNETIC
         CellP[i].DtB = {};
@@ -2311,7 +2358,7 @@ void hydro_gradient_calc(void)
         aux.grad_iter = grad_iter;
 
         /* (5a) Zero per-iter passer fields (mirrors gradients.cc:637-646). */
-        if(grad_iter > 0) {
+        if(grad_iter > 0 && passer_base) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_active_list))
 #endif
@@ -2336,7 +2383,20 @@ void hydro_gradient_calc(void)
         args.aux = &aux;
 
         const nlr_external_csr *corridor_csr = gizmo_hydro_corridor_external_csr();
-        if(corridor_csr != nullptr) {
+        if(!passer_base) {
+            /* Host scratch OOM on this rank (controlled stop 7711 already requested):
+             * pass an empty active list while preserving corridor_csr ownership so
+             * Mode A skips ghost teardown/re-import and allocates zero scratch, and
+             * Mode B drains cleanly on its dispatch reduction. */
+            args.active_list  = nullptr;
+            args.num_active   = 0;
+            args.external_csr = corridor_csr;
+            if(corridor_csr != nullptr || corridor_mode == GizmoHydroCorridorMode::MODE_A) {
+                args.dispatch_override = NlrForceMode::A;
+            } else if(corridor_mode == GizmoHydroCorridorMode::MODE_B) {
+                args.dispatch_override = NlrForceMode::B;
+            }
+        } else if(corridor_csr != nullptr) {
             args.active_list       = corridor_csr->active_indices;
             args.num_active        = corridor_csr->num_active;
             args.external_csr      = corridor_csr;
@@ -2370,8 +2430,8 @@ void hydro_gradient_calc(void)
             const nlr_external_csr *cbe_csr = gizmo_hydro_corridor_external_csr();
             if(cbe_csr != nullptr) {
                 args.external_csr = cbe_csr;
-                args.active_list = cbe_csr->active_indices;
-                args.num_active = cbe_csr->num_active;
+                args.active_list  = passer_base ? cbe_csr->active_indices : nullptr;
+                args.num_active   = passer_base ? cbe_csr->num_active : 0;
                 args.dispatch_override = NlrForceMode::A;
             }
             run_neighbor_loop<CbeGasGradLimitSpec>(args);
@@ -2381,6 +2441,7 @@ void hydro_gradient_calc(void)
         /* (5d) Host between-iter MHD-CG block — verbatim from
          * hydro/gradients.cc:689-829. */
 #ifdef MHD_CONSTRAINED_GRADIENT
+        if(passer_base) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 64) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_active_list))
 #endif
@@ -2401,6 +2462,7 @@ void hydro_gradient_calc(void)
             CellP[i].Gradients.Phi = gPhi;
 #endif
             (void)gPhi;
+        }
         }
 #endif /* MHD_CONSTRAINED_GRADIENT */
 
@@ -2439,7 +2501,7 @@ void hydro_gradient_calc(void)
      * indexed for so OMP can partition. Body verbatim from
      * hydro/gradients.cc:851-1223 (with GasGradDataPasser[i] mechanically
      * rewritten as passer_base[i]). */
-    if(!nothing_to_do) {
+    if(!nothing_to_do && passer_base) {
     const int n_active_total = (int)ActiveParticleList.size();
     const int *active_list_data = ActiveParticleList.data();
 #ifdef _OPENMP

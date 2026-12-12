@@ -1125,6 +1125,7 @@ int ghost_refresh_values_compact_filtered(const struct ghost_compact_record *rec
    collective validation, then executed per sub-step as pure nearest-neighbor P2P with zero
    per-substep MPI_Allreduce or NTask scans. */
 int  ghost_refresh_stride_plan_build(const int *slot_stride, int slot_stride_len, int n_classes, size_t max_rec_bytes);
+void ghost_refresh_stride_plan_preupload_device(void);
 int  ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int max_class);
 int  ghost_refresh_stride_plan_gpu_direct_ready(void);
 void ghost_refresh_stride_plan_clear(void);
