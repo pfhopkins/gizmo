@@ -873,7 +873,7 @@ static int system_particle_release(void *ptr)
 }
 #endif
 
-extern "C" void *gpu_particles_uvm_alloc(size_t nbytes, const char *label, size_t particle_arena_bytes)
+extern "C" void *gpu_particles_uvm_alloc_zero_tail(size_t nbytes, size_t zero_from, const char *label, size_t particle_arena_bytes)
 {
     if(nbytes == 0) {return NULL;}
 #if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY && defined(KOKKOS_ENABLE_CUDA)
@@ -902,8 +902,29 @@ extern "C" void *gpu_particles_uvm_alloc(size_t nbytes, const char *label, size_
     void *p = NULL;
     try { p = Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(label ? label : "particle_soa_unlabeled", nbytes); }
     catch(const std::exception &) { return NULL; }
-    if(p) {particle_storage_apply_placement(p, nbytes, particle_arena_bytes); memset(p, 0, nbytes);}
+    if(p) {
+        particle_storage_apply_placement(p, nbytes, particle_arena_bytes);
+        const size_t zstart = (zero_from < nbytes) ? zero_from : nbytes;
+        const size_t zbytes = nbytes - zstart;
+        if(zbytes > 0) {
+            constexpr size_t kChunk = 2ULL * 1024ULL * 1024ULL;
+            const size_t nchunks = (zbytes + kChunk - 1ULL) / kChunk;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(zbytes >= 4ULL * 1024ULL * 1024ULL)
+#endif
+            for(size_t c = 0; c < nchunks; c++) {
+                const size_t off = c * kChunk;
+                const size_t len = (zbytes - off < kChunk) ? (zbytes - off) : kChunk;
+                memset((char *) p + zstart + off, 0, len);
+            }
+        }
+    }
     return p;
+}
+
+extern "C" void *gpu_particles_uvm_alloc(size_t nbytes, const char *label, size_t particle_arena_bytes)
+{
+    return gpu_particles_uvm_alloc_zero_tail(nbytes, 0, label, particle_arena_bytes);
 }
 
 /* Whether MPI must receive into the particle storage (P, CellP) through host staging rather than directly.
@@ -988,6 +1009,7 @@ extern "C" void *gizmo_gpu_alloc_shared(size_t nbytes, const char *label)
         trimmed |= nlr_mode_a_hbm_mirror_trim_if_idle();
         trimmed |= transport_substep_kick_pool_trim_if_idle();
         trimmed |= transport_substep_geom_pool_trim_if_idle();
+        trimmed |= gpu_let_install_ring_trim_if_idle();
         trimmed |= device_cache_drain_any();
         if(trimmed)
         {
@@ -1090,6 +1112,7 @@ static void *device_alloc_plain(size_t nbytes, const char *label)
         trimmed |= nlr_mode_a_hbm_mirror_trim_if_idle();
         trimmed |= transport_substep_kick_pool_trim_if_idle();
         trimmed |= transport_substep_geom_pool_trim_if_idle();
+        trimmed |= gpu_let_install_ring_trim_if_idle();
         trimmed |= device_cache_drain_any();
         if(trimmed)
         {
@@ -1177,6 +1200,7 @@ extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
             (void) nlr_mode_a_hbm_mirror_trim_if_idle();
             (void) transport_substep_kick_pool_trim_if_idle();
             (void) transport_substep_geom_pool_trim_if_idle();
+            (void) gpu_let_install_ring_trim_if_idle();
             gizmo_gpu_device_cache_drain();
             p = device_alloc_plain(device_cache_class_bytes(c), "gpu_device_cache");
         }
@@ -1197,6 +1221,7 @@ extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
         (void) nlr_mode_a_hbm_mirror_trim_if_idle();
         (void) transport_substep_kick_pool_trim_if_idle();
         (void) transport_substep_geom_pool_trim_if_idle();
+        (void) gpu_let_install_ring_trim_if_idle();
         gizmo_gpu_device_cache_drain();
         p = device_alloc_plain(nbytes, label);
     }
