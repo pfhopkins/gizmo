@@ -1293,10 +1293,13 @@ void ml_deep_orbit_open_windows(void)
          * identical generation (Codex P0-1). */
         ml_engine_poll_and_publish();
         MLNeuralPotential active_neural_pk0{};
-        bool cand_neural_pk0 = (n_peaks > 0) && ml_engine_get_active_model_host(0, active_neural_pk0) &&
-                               (active_neural_pk0.valid != 0) &&
-                               (do_min_image(Vec3<double>{active_neural_pk0.ctr[0], active_neural_pk0.ctr[1], active_neural_pk0.ctr[2]},
-                                             g_peaks[0].ctr).norm() < 0.25 * g_peaks[0].r_max);
+        const bool has_pub_pk0 = (n_peaks > 0) && ml_engine_get_active_model_host(0, active_neural_pk0) &&
+                                 (active_neural_pk0.valid != 0);
+        const double ctr_drift = has_pub_pk0
+            ? do_min_image(Vec3<double>{active_neural_pk0.ctr[0], active_neural_pk0.ctr[1], active_neural_pk0.ctr[2]},
+                           g_peaks[0].ctr).norm()
+            : 1.0e30;
+        const bool cand_neural_pk0 = has_pub_pk0 && (ctr_drift < 0.25 * g_peaks[0].r_max);
         std::vector<int> pk0_slots;
         if(n_peaks > 0 && n_mem >= 32) {
             pk0_slots.reserve(n_mem);
@@ -1347,15 +1350,34 @@ void ml_deep_orbit_open_windows(void)
             }
         }
         static long long g_neural_win_count = 0;
-        g_neural_win_count++;
-        const double ctr_drift = cand_neural_pk0
-            ? do_min_image(Vec3<double>{active_neural_pk0.ctr[0], active_neural_pk0.ctr[1], active_neural_pk0.ctr[2]},
-                           g_peaks[0].ctr).norm()
-            : 1.0e30;
-        const bool need_neural_train = (!use_neural_pk0) ||
-            (active_neural_pk0.holdout_rel_err > 0.12) ||
-            (ctr_drift > 0.05 * g_peaks[0].r_max) ||
-            ((g_neural_win_count & 15) == 0);
+        static long long g_neural_last_submit_win = -1000;
+        static int       g_neural_init_tries = 0;
+        static int       g_neural_out_of_range_streak = 0;
+        bool need_neural_train = false;
+        if(n_peaks > 0) {
+            g_neural_win_count++;
+            const double r_ref = has_pub_pk0
+                ? std::max(g_peaks[0].r_max, active_neural_pk0.r_scale)
+                : std::max(g_peaks[0].r_max, 1.0e-30);
+            const long long wins_since_submit = g_neural_win_count - g_neural_last_submit_win;
+            if(cand_neural_pk0) {
+                /* Residual MLP already valid & published: enforce >= 64-window cooldown even on
+                 * peak-0 center jitter across different active rung subsets, retraining only on
+                 * genuine drift (> 0.15*r_ref), spline beating NN, or periodic 256-window refresh. */
+                g_neural_out_of_range_streak = 0;
+                need_neural_train = (wins_since_submit >= 64) &&
+                                    ((ctr_drift > 0.15 * r_ref) || !use_neural_pk0 || (wins_since_submit >= 256));
+            } else if(has_pub_pk0) {
+                /* Published model exists, temporarily out of narrow-window r_max radius:
+                 * skip transient narrow-rung jitter, but adapt after sustained (>=16) drift/contraction. */
+                g_neural_out_of_range_streak++;
+                need_neural_train = (g_neural_out_of_range_streak >= 16) && (wins_since_submit >= 64);
+            } else {
+                /* Cold start: allow 2 immediate attempts, then back off to 1-in-32 windows. */
+                g_neural_out_of_range_streak = 0;
+                need_neural_train = (g_neural_init_tries < 2) || (wins_since_submit >= 32);
+            }
+        }
         if(n_peaks > 0 && (int)pk0_slots.size() >= 32 && need_neural_train) {
             const LearnedPeak &pk0 = g_peaks[0];
             std::vector<MLForceSample> sbuf;
@@ -1393,10 +1415,14 @@ void ml_deep_orbit_open_windows(void)
                 const double c0[3] = {pk0.ctr[0], pk0.ctr[1], pk0.ctr[2]};
                 const double vc0[3] = {pk0.v_ctr[0], pk0.v_ctr[1], pk0.v_ctr[2]};
                 const double zero_a0[3] = {0.0, 0.0, 0.0};
-                ml_engine_submit_async_train(0, sbuf.data(), (int)sbuf.size(),
-                                             c0, vc0, zero_a0, pk0.r_max, res_scale,
-                                             /*n_adam_steps=*/60, /*lr=*/0.012, /*holdout_tol=*/0.75,
-                                             /*warm_start=*/cand_neural_pk0);
+                const int n_steps_train = cand_neural_pk0 ? 30 : 60;
+                if(ml_engine_submit_async_train(0, sbuf.data(), (int)sbuf.size(),
+                                                c0, vc0, zero_a0, pk0.r_max, res_scale,
+                                                /*n_adam_steps=*/n_steps_train, /*lr=*/0.012, /*holdout_tol=*/0.75,
+                                                /*warm_start=*/cand_neural_pk0)) {
+                    g_neural_last_submit_win = g_neural_win_count;
+                    if(!has_pub_pk0) {g_neural_init_tries++;}
+                }
             }
         }
 #endif

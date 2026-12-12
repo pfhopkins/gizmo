@@ -641,8 +641,71 @@ static void init_spp_ema(void)
 }
 
 static long long g_calls = 0;
-static int g_low_yield_giant_steps = 0;
-static long long g_giant_skip_calls = 0;
+static double    g_yield_ema = 1.0;
+static long long g_yield_calls = 0;
+static long long g_low_yield_skip_calls = 0;
+
+template <typename T, typename Cmp>
+static void spp_parallel_sort(std::vector<T> &vec, Cmp cmp)
+{
+    const size_t n = vec.size();
+#ifdef _OPENMP
+    const int nthr = std::min(omp_get_max_threads(), 16);
+    if(n >= 32768 && nthr >= 2) {
+        std::vector<size_t> bounds(nthr + 1);
+        for(int t = 0; t <= nthr; t++) {bounds[t] = (n * (size_t)t) / (size_t)nthr;}
+#pragma omp parallel num_threads(nthr)
+        {
+            const int tid = omp_get_thread_num();
+            std::sort(vec.begin() + bounds[tid], vec.begin() + bounds[tid + 1], cmp);
+        }
+        std::vector<T> tmp(n);
+        std::vector<T> *src = &vec, *dst = &tmp;
+        int runs = nthr;
+        while(runs > 1) {
+            const int pairs = runs / 2;
+#pragma omp parallel for num_threads(std::min(pairs, nthr)) schedule(static)
+            for(int p = 0; p < pairs; p++) {
+                const size_t a = bounds[2 * p];
+                const size_t m = bounds[2 * p + 1];
+                const size_t b = bounds[2 * p + 2];
+                std::merge(src->begin() + a, src->begin() + m,
+                           src->begin() + m, src->begin() + b,
+                           dst->begin() + a, cmp);
+            }
+            if(runs & 1) {
+                const size_t a = bounds[runs - 1];
+                const size_t b = bounds[runs];
+                std::copy(src->begin() + a, src->begin() + b, dst->begin() + a);
+            }
+            std::vector<size_t> nb;
+            nb.reserve(pairs + (runs & 1) + 1);
+            for(int p = 0; p < pairs; p++) {nb.push_back(bounds[2 * p]);}
+            if(runs & 1) {nb.push_back(bounds[runs - 1]);}
+            nb.push_back(n);
+            bounds.swap(nb);
+            std::swap(src, dst);
+            runs = pairs + (runs & 1);
+        }
+        if(src != &vec) {vec.swap(tmp);}
+        return;
+    }
+#endif
+    std::sort(vec.begin(), vec.end(), cmp);
+}
+
+static bool spp_gpu_octree_ready(void)
+{
+    const struct gpu_gravity_tree_soa_t *soa =
+        (gpu_gravity_tree_valid() && gpu_gravity_tree_nodes_current_at(All.Ti_Current))
+            ? gpu_gravity_tree_soa() : nullptr;
+    const int soa_cap = gpu_gravity_tree_capacity();
+    const int foreign_end_slot = MaxNodes + AllocatedForeignNodes;
+    return (soa != nullptr && soa->center != nullptr && soa->len != nullptr &&
+            soa->mass != nullptr && soa->sibling != nullptr && soa->nextnode != nullptr &&
+            soa->N_part != nullptr && soa->nextnode_aux != nullptr && soa->bitflags != nullptr &&
+            soa_cap >= foreign_end_slot && Numnodestree > 0 && All.TreeNodeIndexBase > 0);
+}
 static long long g_stat_cand = 0, g_stat_tot = 0, g_stat_acc = 0, g_stat_rej = 0;
 static long long g_stat_pre_vox = 0, g_stat_pre_3d = 0, g_stat_pre_oct = 0;
 static long long g_stat_oct_dev = 0, g_stat_oct_host = 0;
@@ -719,7 +782,35 @@ static void print_spp_summary(void)
 
 } /* anonymous namespace */
 
-void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *processed_flag)
+bool ml_sfp_sparse_should_skip_step(int n_act_hint)
+{
+    g_patches.clear();
+    g_synth_indices.clear();
+    g_pend = SppPending{};
+#if defined(BOX_PERIODIC) && !defined(PMGRID) && defined(EVALPOTENTIAL)
+    return true;
+#endif
+#ifdef BOX_SHEARING
+    return true;
+#endif
+    if(All.NumCurrentTiStep == 0) {return true;}
+    const bool use_dev_octree = spp_gpu_octree_ready();
+#if defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE
+    if(!use_dev_octree) {return true;}
+    constexpr int kThrottleMinCand = SPP_MIN_RANK_CAND_DEV;
+#else
+    constexpr int kThrottleMinCand = 65536;
+#endif
+    const int min_rank_cand = use_dev_octree ? SPP_MIN_RANK_CAND_DEV : SPP_MIN_RANK_CAND_HOST;
+    if(n_act_hint < min_rank_cand) {return true;}
+    if(n_act_hint >= kThrottleMinCand && g_yield_calls >= 3 && g_yield_ema < 0.14) {
+        g_low_yield_skip_calls++;
+        if((g_low_yield_skip_calls & 31) != 0) {return true;}
+    }
+    return false;
+}
+
+void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *processed_flag, bool throttle_checked)
 {
     init_monos();
     init_spp_ema();
@@ -741,29 +832,34 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
     const struct gpu_gravity_tree_soa_t *soa =
         (gpu_gravity_tree_valid() && gpu_gravity_tree_nodes_current_at(All.Ti_Current))
             ? gpu_gravity_tree_soa() : nullptr;
-    const int soa_cap = gpu_gravity_tree_capacity();
     const int local_end_slot   = Numnodestree;
     const int foreign_beg_slot = MaxNodes;
     const int foreign_end_slot = MaxNodes + AllocatedForeignNodes;
-    const bool use_dev_octree =
-        (soa != nullptr && soa->center != nullptr && soa->len != nullptr &&
-         soa->mass != nullptr && soa->sibling != nullptr && soa->nextnode != nullptr &&
-         soa->N_part != nullptr && soa->nextnode_aux != nullptr && soa->bitflags != nullptr &&
-         soa_cap >= foreign_end_slot && local_end_slot > 0 && All.TreeNodeIndexBase > 0);
+    const bool use_dev_octree  = spp_gpu_octree_ready();
 #if defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE
     /* Device-only policy on GPU builds: never fall back to slow host UVM octree walks
      * on reused-tree steps where the GPU tree mirror is not yet drifted to All.Ti_Current. */
     if(!use_dev_octree) {return;}
+    constexpr int kThrottleMinCand = SPP_MIN_RANK_CAND_DEV;
+#else
+    constexpr int kThrottleMinCand = 65536;
 #endif
     const int min_rank_cand = use_dev_octree ? SPP_MIN_RANK_CAND_DEV : SPP_MIN_RANK_CAND_HOST;
     const long long raw_cand = (long long)candidates.size();
-    if(raw_cand < min_rank_cand) {return;}
-    /* Adaptive low-yield giant-step throttle (Codex P1-2: same raw_cand population at entry & update):
-     * on large steps (>= 65,536 raw candidates/rank) where S1's walk savings are < 5% across >= 8
-     * consecutive giant steps, skip the host O(N log N) multi-level sort on 15/16 giant steps. */
-    if(raw_cand >= 65536 && g_low_yield_giant_steps >= 8) {
-        g_giant_skip_calls++;
-        if((g_giant_skip_calls & 15) != 0) {return;}
+    if(raw_cand < min_rank_cand) {
+        /* Do not let a non-qualifying (e.g. gas-dominated) step consume the 1-in-32 probe slot. */
+        if(throttle_checked && g_yield_calls >= 3 && g_yield_ema < 0.14 && g_low_yield_skip_calls > 0) {
+            g_low_yield_skip_calls--;
+        }
+        return;
+    }
+    /* Adaptive low-yield throttle (Codex P1-2: same raw_cand population at entry & update):
+     * when S1's smoothed savings EMA drops below 14% across >= 3 qualifying steps,
+     * skip the host multi-level sort on 31/32 steps (never triggers on high-yield regimes
+     * like Regime 7 or FIRE-big hot ranks where savings are 45-65%). */
+    if(!throttle_checked && raw_cand >= kThrottleMinCand && g_yield_calls >= 3 && g_yield_ema < 0.14) {
+        g_low_yield_skip_calls++;
+        if((g_low_yield_skip_calls & 31) != 0) {return;}
     }
 
     g_pend.active = true;
@@ -774,32 +870,92 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
     };
 
     g_keys.clear();
-    g_keys.reserve(candidates.size());
-    for(int pidx : candidates) {
-        const double h = spp_particle_h(pidx);
-        if(!(h > 0.0)) {continue;}
-        int pm_reg = 0;
+    unsigned int present_types = 0;
+#ifdef _OPENMP
+    const int k_nthr = std::min(omp_get_max_threads(), 16);
+    if(candidates.size() >= 65536 && k_nthr >= 2) {
+        const size_t nc = candidates.size();
+        std::vector<std::vector<SppKeyIdx>> loc_k(k_nthr);
+        std::vector<unsigned int> loc_pm(k_nthr, 0);
+#pragma omp parallel num_threads(k_nthr)
+        {
+            const int tid = omp_get_thread_num();
+            const size_t beg = (nc * (size_t)tid) / (size_t)k_nthr;
+            const size_t end = (nc * (size_t)(tid + 1)) / (size_t)k_nthr;
+            auto &lk = loc_k[tid];
+            lk.reserve(end - beg);
+            unsigned int pm_mask = 0;
+            for(size_t ci = beg; ci < end; ci++) {
+                const int pidx = candidates[ci];
+                const double h = spp_particle_h(pidx);
+                if(!(h > 0.0)) {continue;}
+                int pm_reg = 0;
 #if defined(PMGRID) && defined(PM_PLACEHIGHRESREGION)
-        if(pmforce_is_particle_high_res(P[pidx].Type, P[pidx].Pos)) {pm_reg = 1;}
+                if(pmforce_is_particle_high_res(P[pidx].Type, P[pidx].Pos)) {pm_reg = 1;}
 #endif
-        const int qh = (int)floor(4.0 * log2(h) + 0.5);
-        const int q_shift = (qh >= 0) ? (qh >> 2) : -(((-qh) + 3) >> 2);
-        const double h_q = ldexp(kPow2Quarter[qh & 3], q_shift);
-        const double dx0 = SPP_BASE_MULT * h_q;
+                const int qh = (int)floor(4.0 * log2(h) + 0.5);
+                const int q_shift = (qh >= 0) ? (qh >> 2) : -(((-qh) + 3) >> 2);
+                const double h_q = ldexp(kPow2Quarter[qh & 3], q_shift);
+                const double dx0 = SPP_BASE_MULT * h_q;
 #ifdef PMGRID
-        if(dx0 > 0.25 * All.Asmth[pm_reg]) {continue;}
+                if(dx0 > 0.25 * All.Asmth[pm_reg]) {continue;}
 #endif
-        if(All.BoxSize > 0.0 && dx0 > 0.25 * All.BoxSize) {continue;}
+                if(All.BoxSize > 0.0 && dx0 > 0.25 * All.BoxSize) {continue;}
+                const int pt = P[pidx].Type;
+                if(pt >= 0 && pt < 6) {pm_mask |= (1u << pt);}
+                SppKeyIdx k;
+                k.pidx   = pidx;
+                k.pm_reg = pm_reg;
+                k.tag    = (((pt << 1) | pm_reg) << 16) | (qh & 0xFFFF);
+                k.dx     = dx0;
+                k.ix     = (int64_t)floor(P[pidx].Pos[0] / dx0);
+                k.iy     = (int64_t)floor(P[pidx].Pos[1] / dx0);
+                k.iz     = (int64_t)floor(P[pidx].Pos[2] / dx0);
+                lk.push_back(k);
+            }
+            loc_pm[tid] = pm_mask;
+        }
+        size_t tot_k = 0;
+        for(int t = 0; t < k_nthr; t++) {
+            tot_k += loc_k[t].size();
+            present_types |= loc_pm[t];
+        }
+        g_keys.reserve(tot_k);
+        for(int t = 0; t < k_nthr; t++) {
+            g_keys.insert(g_keys.end(), loc_k[t].begin(), loc_k[t].end());
+        }
+    } else
+#endif
+    {
+        g_keys.reserve(candidates.size());
+        for(int pidx : candidates) {
+            const double h = spp_particle_h(pidx);
+            if(!(h > 0.0)) {continue;}
+            int pm_reg = 0;
+#if defined(PMGRID) && defined(PM_PLACEHIGHRESREGION)
+            if(pmforce_is_particle_high_res(P[pidx].Type, P[pidx].Pos)) {pm_reg = 1;}
+#endif
+            const int qh = (int)floor(4.0 * log2(h) + 0.5);
+            const int q_shift = (qh >= 0) ? (qh >> 2) : -(((-qh) + 3) >> 2);
+            const double h_q = ldexp(kPow2Quarter[qh & 3], q_shift);
+            const double dx0 = SPP_BASE_MULT * h_q;
+#ifdef PMGRID
+            if(dx0 > 0.25 * All.Asmth[pm_reg]) {continue;}
+#endif
+            if(All.BoxSize > 0.0 && dx0 > 0.25 * All.BoxSize) {continue;}
+            const int pt = P[pidx].Type;
+            if(pt >= 0 && pt < 6) {present_types |= (1u << pt);}
 
-        SppKeyIdx k;
-        k.pidx   = pidx;
-        k.pm_reg = pm_reg;
-        k.tag    = (((P[pidx].Type << 1) | pm_reg) << 16) | (qh & 0xFFFF);
-        k.dx     = dx0;
-        k.ix     = (int64_t)floor(P[pidx].Pos[0] / dx0);
-        k.iy     = (int64_t)floor(P[pidx].Pos[1] / dx0);
-        k.iz     = (int64_t)floor(P[pidx].Pos[2] / dx0);
-        g_keys.push_back(k);
+            SppKeyIdx k;
+            k.pidx   = pidx;
+            k.pm_reg = pm_reg;
+            k.tag    = (((pt << 1) | pm_reg) << 16) | (qh & 0xFFFF);
+            k.dx     = dx0;
+            k.ix     = (int64_t)floor(P[pidx].Pos[0] / dx0);
+            k.iy     = (int64_t)floor(P[pidx].Pos[1] / dx0);
+            k.iz     = (int64_t)floor(P[pidx].Pos[2] / dx0);
+            g_keys.push_back(k);
+        }
     }
 
     g_pend.cand = (long long)g_keys.size();
@@ -810,8 +966,25 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
     g_pend.ran_select = true;
 
 #if defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC)
-    const double box_x = boxSize_X, box_y = boxSize_Y, box_z = boxSize_Z;
-    const int is_periodic = 1;
+    const double box_x =
+#if defined(BOX_REFLECT_X) || defined(BOX_OUTFLOW_X)
+        0.0;
+#else
+        boxSize_X;
+#endif
+    const double box_y =
+#if defined(BOX_REFLECT_Y) || defined(BOX_OUTFLOW_Y)
+        0.0;
+#else
+        boxSize_Y;
+#endif
+    const double box_z =
+#if defined(BOX_REFLECT_Z) || defined(BOX_OUTFLOW_Z)
+        0.0;
+#else
+        boxSize_Z;
+#endif
+    const int is_periodic = (box_x > 0.0 || box_y > 0.0 || box_z > 0.0) ? 1 : 0;
 #else
     const double box_x = 0.0, box_y = 0.0, box_z = 0.0;
     const int is_periodic = 0;
@@ -829,26 +1002,45 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
     const bool probe_step = (((g_sel_calls + 1) & 63) == 0);
     const long long probe_epoch = (g_sel_calls + 1) >> 6;
 
+    int key_lvl = 0;
     for(int lvl = 0; lvl < SPP_N_LEVELS && (int)g_keys.size() >= SPP_MIN_POP; lvl++) {
-        if(lvl > 0) {
+        /* Exact zero-approximation skip: on non-probe steps, if every particle type present
+         * in g_keys is already EMA-throttled at this level, every run would be pushed straight
+         * back into g_left — skip both coordinate re-binning and O(N log N) sorting. */
+        if(!probe_step && present_types != 0) {
+            bool all_throttled = true;
+            for(int pt = 0; pt < 6; pt++) {
+                if((present_types & (1u << pt)) &&
+                   !(g_ema_seen[pt][lvl] >= 16 && g_ema_acc[pt][lvl] < SPP_THROTTLE_EMA)) {
+                    all_throttled = false;
+                    break;
+                }
+            }
+            if(all_throttled) {continue;}
+        }
+
+        if(lvl > key_lvl) {
+            const double dx_scale = (double)(1 << (lvl - key_lvl));
             size_t write = 0;
             for(size_t j = 0; j < g_keys.size(); j++) {
                 SppKeyIdx k = g_keys[j];
-                k.dx *= 2.0;
+                k.dx *= dx_scale;
 #ifdef PMGRID
                 if(k.dx > 0.25 * All.Asmth[k.pm_reg]) {continue;}
 #endif
                 if(All.BoxSize > 0.0 && k.dx > 0.25 * All.BoxSize) {continue;}
-                k.ix = (int64_t)floor(P[k.pidx].Pos[0] / k.dx);
-                k.iy = (int64_t)floor(P[k.pidx].Pos[1] / k.dx);
-                k.iz = (int64_t)floor(P[k.pidx].Pos[2] / k.dx);
+                const double inv_dx = 1.0 / k.dx;
+                k.ix = (int64_t)floor(P[k.pidx].Pos[0] * inv_dx);
+                k.iy = (int64_t)floor(P[k.pidx].Pos[1] * inv_dx);
+                k.iz = (int64_t)floor(P[k.pidx].Pos[2] * inv_dx);
                 g_keys[write++] = k;
             }
             g_keys.resize(write);
+            key_lvl = lvl;
             if((int)g_keys.size() < SPP_MIN_POP) {break;}
         }
 
-        std::sort(g_keys.begin(), g_keys.end(), spp_key_less);
+        spp_parallel_sort(g_keys, spp_key_less);
         g_left.clear();
         runs.clear();
         for(int pt = 0; pt < 6; pt++) {throttled[pt].clear();}
@@ -1208,8 +1400,25 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
 
     const SppMonosPOD monos = g_monos;
 #if defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC)
-    const double box_x = boxSize_X, box_y = boxSize_Y, box_z = boxSize_Z;
-    const int is_periodic = 1;
+    const double box_x =
+#if defined(BOX_REFLECT_X) || defined(BOX_OUTFLOW_X)
+        0.0;
+#else
+        boxSize_X;
+#endif
+    const double box_y =
+#if defined(BOX_REFLECT_Y) || defined(BOX_OUTFLOW_Y)
+        0.0;
+#else
+        boxSize_Y;
+#endif
+    const double box_z =
+#if defined(BOX_REFLECT_Z) || defined(BOX_OUTFLOW_Z)
+        0.0;
+#else
+        boxSize_Z;
+#endif
+    const int is_periodic = (box_x > 0.0 || box_y > 0.0 || box_z > 0.0) ? 1 : 0;
 #else
     const double box_x = 0.0, box_y = 0.0, box_z = 0.0;
     const int is_periodic = 0;
@@ -1756,9 +1965,17 @@ void ml_sfp_sparse_post_finalize(void)
     if(g_pend.active) {
         if(g_pend.ran_select) {
             g_sel_calls++;
-            if(g_pend.raw_cand >= 65536) {
-                if(g_pend.saved * 20 < g_pend.raw_cand) {g_low_yield_giant_steps++;}
-                else {g_low_yield_giant_steps = 0;}
+#if defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE
+            constexpr int kThrottleMinCand = SPP_MIN_RANK_CAND_DEV;
+#else
+            constexpr int kThrottleMinCand = 65536;
+#endif
+            if(g_pend.raw_cand >= kThrottleMinCand) {
+                const double y = (g_pend.raw_cand > 0) ? ((double)g_pend.saved / (double)g_pend.raw_cand) : 0.0;
+                if(g_yield_calls == 0) {g_yield_ema = y;}
+                else if(y >= 0.25) {g_yield_ema = std::max(0.75 * g_yield_ema + 0.25 * y, y);}
+                else {g_yield_ema = 0.75 * g_yield_ema + 0.25 * y;}
+                g_yield_calls++;
             }
         }
         loc_c[0] = g_pend.cand;
@@ -1835,7 +2052,8 @@ void ml_sfp_sparse_finalize(void)
 
 #else
 
-void ml_sfp_sparse_select(const std::vector<int> &, unsigned char *) {}
+bool ml_sfp_sparse_should_skip_step(int) { return true; }
+void ml_sfp_sparse_select(const std::vector<int> &, unsigned char *, bool) {}
 int  ml_sfp_sparse_fit_and_fill(unsigned char *) { return 0; }
 void ml_sfp_sparse_post_finalize(void) {}
 void ml_sfp_sparse_release_device_pools(void) {}

@@ -22,7 +22,8 @@
 
 #include <vector>
 
-void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *processed_flag);
+bool ml_sfp_sparse_should_skip_step(int n_act_hint);
+void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *processed_flag, bool throttle_checked = false);
 int  ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag);
 void ml_sfp_sparse_post_finalize(void);
 void ml_sfp_sparse_release_device_pools(void);

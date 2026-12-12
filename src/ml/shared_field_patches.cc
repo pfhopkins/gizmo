@@ -249,7 +249,56 @@ static long long g_ema_seen[6][ML_SFP_MAX_LEVELS] = {{0}};
 static bool      g_ema_init = false;
 static long long g_sel_calls = 0;
 static long long g_consec_zero_patch_steps = 0;
-static int       g_last_zero_elig = 0;
+static int       g_max_zero_elig = 0;
+
+template <typename T, typename Cmp>
+static void sfp_parallel_sort(std::vector<T> &vec, Cmp cmp)
+{
+    const size_t n = vec.size();
+#ifdef _OPENMP
+    const int nthr = std::min(omp_get_max_threads(), 16);
+    if(n >= 32768 && nthr >= 2) {
+        std::vector<size_t> bounds(nthr + 1);
+        for(int t = 0; t <= nthr; t++) {bounds[t] = (n * (size_t)t) / (size_t)nthr;}
+#pragma omp parallel num_threads(nthr)
+        {
+            const int tid = omp_get_thread_num();
+            std::sort(vec.begin() + bounds[tid], vec.begin() + bounds[tid + 1], cmp);
+        }
+        std::vector<T> tmp(n);
+        std::vector<T> *src = &vec, *dst = &tmp;
+        int runs = nthr;
+        while(runs > 1) {
+            const int pairs = runs / 2;
+#pragma omp parallel for num_threads(std::min(pairs, nthr)) schedule(static)
+            for(int p = 0; p < pairs; p++) {
+                const size_t a = bounds[2 * p];
+                const size_t m = bounds[2 * p + 1];
+                const size_t b = bounds[2 * p + 2];
+                std::merge(src->begin() + a, src->begin() + m,
+                           src->begin() + m, src->begin() + b,
+                           dst->begin() + a, cmp);
+            }
+            if(runs & 1) {
+                const size_t a = bounds[runs - 1];
+                const size_t b = bounds[runs];
+                std::copy(src->begin() + a, src->begin() + b, dst->begin() + a);
+            }
+            std::vector<size_t> nb;
+            nb.reserve(pairs + (runs & 1) + 1);
+            for(int p = 0; p < pairs; p++) {nb.push_back(bounds[2 * p]);}
+            if(runs & 1) {nb.push_back(bounds[runs - 1]);}
+            nb.push_back(n);
+            bounds.swap(nb);
+            std::swap(src, dst);
+            runs = pairs + (runs & 1);
+        }
+        if(src != &vec) {vec.swap(tmp);}
+        return;
+    }
+#endif
+    std::sort(vec.begin(), vec.end(), cmp);
+}
 static double    g_time_sel           = 0.0;
 static double    g_time_fit           = 0.0;
 static double    g_time_fb            = 0.0;
@@ -567,9 +616,11 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
     g_pending.active = true;
     const double t0 = my_second();
 
+    const int skip_probe_mask = (g_consec_zero_patch_steps >= 16) ? 63 : 15;
+
     /* Early O(1) sparse-regime skip BEFORE the O(n_act) key-build loop when Type-0 gas is
      * compile-time ineligible (e.g. ADAPTIVE_GRAVSOFT_FORGAS / FIRE_BHS) and L0 has produced
-     * 0 patches across >= 16 consecutive large steps without a population surge. */
+     * 0 patches across >= 8 consecutive large steps without a population surge. */
 #if defined(SINK_SEED_FROM_LOCALGAS_TOTALMENCCRITERIA) || \
     defined(RT_USE_TREECOL_FOR_NH) || \
     defined(SINK_COMPTON_HEATING) || \
@@ -584,15 +635,11 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
     defined(GALSF_FB_RPWIND_FROMSTARS) || \
     defined(SINGLE_STAR_SINK_DYNAMICS) || \
     defined(ADAPTIVE_GRAVSOFT_FORGAS)
-    if(g_consec_zero_patch_steps >= 16 && ((g_sel_calls + 1) & 15) != 0 &&
-       (g_last_zero_elig <= 0 || n_act <= 2 * g_last_zero_elig)) {
+    if(g_consec_zero_patch_steps >= 8 && ((g_sel_calls + 1) & skip_probe_mask) != 0 &&
+       (g_max_zero_elig <= 0 || n_act <= 2 * g_max_zero_elig)) {
 #if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
-#if defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE
-        constexpr int kSpMinCand = 4096;
-#else
-        constexpr int kSpMinCand = 64;
-#endif
-        if(n_act >= kSpMinCand) {
+        const bool skip_s1 = ml_sfp_sparse_should_skip_step(n_act);
+        if(!skip_s1) {
             for(int ii = 0; ii < n_act; ii++) {
                 const int i = ActiveParticleList[ii];
                 if(processed_flag[i] || P[i].Type == 0) {continue;}
@@ -609,7 +656,7 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
 #endif
         g_pending.t_sel = timediff(t0, my_second());
 #if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
-        ml_sfp_sparse_select(g_sp_candidates, processed_flag);
+        if(!skip_s1) {ml_sfp_sparse_select(g_sp_candidates, processed_flag, /*throttle_checked=*/true);}
 #endif
         return;
     }
@@ -621,30 +668,83 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
 
     g_keys.clear();
     bool has_gas = false;
-    for(int ii = 0; ii < n_act; ii++) {
-        const int i = ActiveParticleList[ii];
-        if(processed_flag[i]) {continue;}
-        if(!is_sfp_eligible(i)) {continue;}
-        if(!gravity_treewalk_candidate_prewalk(i, ii)) {continue;}
+#ifdef _OPENMP
+    const int key_nthr = std::min(omp_get_max_threads(), 16);
+    if(n_act >= 65536 && key_nthr >= 2) {
+        std::vector<std::vector<SfpKeyIdx>> loc_keys(key_nthr);
+        std::vector<int> loc_gas(key_nthr, 0);
+#pragma omp parallel num_threads(key_nthr)
+        {
+            const int tid = omp_get_thread_num();
+            const int beg = (int)(((long long)n_act * tid) / key_nthr);
+            const int end = (int)(((long long)n_act * (tid + 1)) / key_nthr);
+            auto &lk = loc_keys[tid];
+            lk.reserve((size_t)(end - beg) / 2 + 64);
+            int lg = 0;
+            for(int ii = beg; ii < end; ii++) {
+                const int i = ActiveParticleList[ii];
+                if(processed_flag[i]) {continue;}
+                if(!is_sfp_eligible(i)) {continue;}
+                if(!gravity_treewalk_candidate_prewalk(i, ii)) {continue;}
 #ifdef ADAPTIVE_TREEFORCE_UPDATE
-        if(P[i].time_since_last_treeforce > 1.0e20) {continue;}
+                if(P[i].time_since_last_treeforce > 1.0e20) {continue;}
 #endif
-        const double h = particle_h_soft(i);
-        if(!(h > 0.0) || !std::isfinite(h)) {continue;}
-        if(P[i].Type == 0) {has_gas = true;}
-        const int qh = (int)floor(4.0 * log2(h));
-        const double dx = ML_SFP_PATCH_FRAC * ldexp(kPow2Quarter[qh & 3], qh >> 2);
-        const double inv_dx = 1.0 / dx;
-        const int64_t ix = (int64_t)floor(P[i].Pos[0] * inv_dx);
-        const int64_t iy = (int64_t)floor(P[i].Pos[1] * inv_dx);
-        const int64_t iz = (int64_t)floor(P[i].Pos[2] * inv_dx);
+                const double h = particle_h_soft(i);
+                if(!(h > 0.0) || !std::isfinite(h)) {continue;}
+                if(P[i].Type == 0) {lg = 1;}
+                const int qh = (int)floor(4.0 * log2(h));
+                const double dx = ML_SFP_PATCH_FRAC * ldexp(kPow2Quarter[qh & 3], qh >> 2);
+                const double inv_dx = 1.0 / dx;
+                const int64_t ix = (int64_t)floor(P[i].Pos[0] * inv_dx);
+                const int64_t iy = (int64_t)floor(P[i].Pos[1] * inv_dx);
+                const int64_t iz = (int64_t)floor(P[i].Pos[2] * inv_dx);
 #ifdef PM_PLACEHIGHRESREGION
-        const int pm_reg = pmforce_is_particle_high_res(P[i].Type, P[i].Pos) ? 1 : 0;
+                const int pm_reg = pmforce_is_particle_high_res(P[i].Type, P[i].Pos) ? 1 : 0;
 #else
-        const int pm_reg = 0;
+                const int pm_reg = 0;
 #endif
-        const int tag = (((P[i].Type << 1) | pm_reg) << 16) | ((qh + 32768) & 0xFFFF);
-        g_keys.push_back(SfpKeyIdx{ix, iy, iz, tag, i, dx});
+                const int tag = (((P[i].Type << 1) | pm_reg) << 16) | ((qh + 32768) & 0xFFFF);
+                lk.push_back(SfpKeyIdx{ix, iy, iz, tag, i, dx});
+            }
+            loc_gas[tid] = lg;
+        }
+        size_t tot_k = 0;
+        for(int t = 0; t < key_nthr; t++) {
+            tot_k += loc_keys[t].size();
+            if(loc_gas[t]) {has_gas = true;}
+        }
+        g_keys.reserve(tot_k);
+        for(int t = 0; t < key_nthr; t++) {
+            g_keys.insert(g_keys.end(), loc_keys[t].begin(), loc_keys[t].end());
+        }
+    } else
+#endif
+    {
+        for(int ii = 0; ii < n_act; ii++) {
+            const int i = ActiveParticleList[ii];
+            if(processed_flag[i]) {continue;}
+            if(!is_sfp_eligible(i)) {continue;}
+            if(!gravity_treewalk_candidate_prewalk(i, ii)) {continue;}
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+            if(P[i].time_since_last_treeforce > 1.0e20) {continue;}
+#endif
+            const double h = particle_h_soft(i);
+            if(!(h > 0.0) || !std::isfinite(h)) {continue;}
+            if(P[i].Type == 0) {has_gas = true;}
+            const int qh = (int)floor(4.0 * log2(h));
+            const double dx = ML_SFP_PATCH_FRAC * ldexp(kPow2Quarter[qh & 3], qh >> 2);
+            const double inv_dx = 1.0 / dx;
+            const int64_t ix = (int64_t)floor(P[i].Pos[0] * inv_dx);
+            const int64_t iy = (int64_t)floor(P[i].Pos[1] * inv_dx);
+            const int64_t iz = (int64_t)floor(P[i].Pos[2] * inv_dx);
+#ifdef PM_PLACEHIGHRESREGION
+            const int pm_reg = pmforce_is_particle_high_res(P[i].Type, P[i].Pos) ? 1 : 0;
+#else
+            const int pm_reg = 0;
+#endif
+            const int tag = (((P[i].Type << 1) | pm_reg) << 16) | ((qh + 32768) & 0xFFFF);
+            g_keys.push_back(SfpKeyIdx{ix, iy, iz, tag, i, dx});
+        }
     }
 
     const int n_elig = (int)g_keys.size();
@@ -655,20 +755,30 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
         return;
     }
 
-    /* Adaptive sparse-regime skip: if L0 produced 0 patches across >=16 consecutive qualifying
-     * large collisionless steps and the eligible population hasn't surged materially, skip L0's
-     * O(N log N) sort on 15/16 steps. Never skip when eligible Type-0 gas cells are present. */
-    if(has_gas || (g_last_zero_elig > 0 && n_elig > 2 * g_last_zero_elig)) {g_consec_zero_patch_steps = 0;}
-    if(!has_gas && g_consec_zero_patch_steps >= 16 && ((g_sel_calls + 1) & 15) != 0) {
+    /* Adaptive sparse-regime skip: if L0 produced 0 patches across >=8 consecutive qualifying
+     * large collisionless steps, skip L0's O(N log N) sort (15/16 then 63/64 after >=16 steps)
+     * whenever n_elig does not exceed 2*g_max_zero_elig. On a genuine population surge, probe
+     * that larger rung ONCE without wiping g_consec_zero_patch_steps so g_max_zero_elig ratchets
+     * upward cleanly if the larger rung is also sparse. Never skip when Type-0 gas is eligible. */
+    if(has_gas) {
+        g_consec_zero_patch_steps = 0;
+        g_max_zero_elig = 0;
+    }
+    const bool elig_surge = (g_max_zero_elig > 0 && n_elig > 2 * g_max_zero_elig);
+    if(!has_gas && !elig_surge && g_consec_zero_patch_steps >= 8 &&
+       ((g_sel_calls + 1) & skip_probe_mask) != 0) {
         g_pending.unpatched = (long long)n_elig;
 #if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
-        for(const auto &k : g_keys) {
-            if(P[k.pidx].Type != 0) {g_sp_candidates.push_back(k.pidx);}
+        const bool skip_s1 = ml_sfp_sparse_should_skip_step(n_elig);
+        if(!skip_s1) {
+            for(const auto &k : g_keys) {
+                if(P[k.pidx].Type != 0) {g_sp_candidates.push_back(k.pidx);}
+            }
         }
 #endif
         g_pending.t_sel = timediff(t0, my_second());
 #if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
-        ml_sfp_sparse_select(g_sp_candidates, processed_flag);
+        if(!skip_s1) {ml_sfp_sparse_select(g_sp_candidates, processed_flag, /*throttle_checked=*/true);}
 #endif
         return;
     }
@@ -679,7 +789,7 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
     const bool probe_step = (((g_sel_calls + 1) & 63) == 0);
 
     for(int lvl = 0; lvl < ML_SFP_MAX_LEVELS && (int)g_keys.size() >= ML_SFP_MIN_POP; lvl++) {
-        std::sort(g_keys.begin(), g_keys.end(), sfp_key_less);
+        sfp_parallel_sort(g_keys, sfp_key_less);
         g_leftover.clear();
         const int n_cur = (int)g_keys.size();
 
@@ -779,11 +889,18 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
 #endif
     }
     if(g_patches.empty()) {
-        if(!has_gas && n_elig >= 2048) {g_consec_zero_patch_steps++; g_last_zero_elig = n_elig;}
-        else {g_consec_zero_patch_steps = 0; g_last_zero_elig = 0;}
+        if(has_gas) {
+            g_consec_zero_patch_steps = 0;
+            g_max_zero_elig = 0;
+        } else if(n_elig >= 2048) {
+            g_consec_zero_patch_steps++;
+            if(n_elig > g_max_zero_elig) {g_max_zero_elig = n_elig;}
+        }
+        /* Small zero-patch steps (n_elig < 2048) leave g_consec_zero_patch_steps intact
+         * so alternating small/large rungs do not constantly wipe the sparse-regime streak. */
     } else {
         g_consec_zero_patch_steps = 0;
-        g_last_zero_elig = 0;
+        g_max_zero_elig = 0;
     }
     g_pending.t_sel = timediff(t0, my_second());
 #if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
@@ -894,8 +1011,25 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
 
     const SfpMonosPOD monos = g_monos;
 #if defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC)
-    const double box_x = boxSize_X, box_y = boxSize_Y, box_z = boxSize_Z;
-    const int is_periodic = 1;
+    const double box_x =
+#if defined(BOX_REFLECT_X) || defined(BOX_OUTFLOW_X)
+        0.0;
+#else
+        boxSize_X;
+#endif
+    const double box_y =
+#if defined(BOX_REFLECT_Y) || defined(BOX_OUTFLOW_Y)
+        0.0;
+#else
+        boxSize_Y;
+#endif
+    const double box_z =
+#if defined(BOX_REFLECT_Z) || defined(BOX_OUTFLOW_Z)
+        0.0;
+#else
+        boxSize_Z;
+#endif
+    const int is_periodic = (box_x > 0.0 || box_y > 0.0 || box_z > 0.0) ? 1 : 0;
 #else
     const double box_x = 0.0, box_y = 0.0, box_z = 0.0;
     const int is_periodic = 0;
