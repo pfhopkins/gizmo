@@ -93,6 +93,9 @@ extern struct gas_cell_data
 #ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
     unsigned char SpawnedEjectaOrigin; /*!< zero if unknown or ordinary, one for Type-4 ejecta, two for other spawned gas */
 #endif
+#ifdef COOLING
+    unsigned char CoolWorkIters;    /*!< cooling solver residual evaluations on last active step (clamped 0..255), fits existing alignment padding */
+#endif
 
 #ifdef HYDRO_EXPLICITLY_INTEGRATE_VOLUME
     MyDouble Density_ExplicitInt;   /*!< explicitly integrated volume/density variable to be used if integrating the SPH-like form of the continuity directly */

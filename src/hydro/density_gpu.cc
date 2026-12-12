@@ -1030,7 +1030,8 @@ int hydro_substep_dev_cache_needs_full_ghosts_early(int n_rows_all, int64_t n_pa
 void hydro_substep_dev_cache_get_kick_views(int *n_csr_rows_out, int **dev_active_out,
                                             void **dev_out_out, int *dev_out_rows_out,
                                             void **dev_cells_out, int *dev_cells_slots_out,
-                                            int *dev_cells_active_out)
+                                            int *dev_cells_active_out,
+                                            int *dev_cells_packed_out)
 {
     if(n_csr_rows_out)      {*n_csr_rows_out      = g_substep_dev_csr_active ? g_substep_dev_csr_rows : 0;}
     if(dev_active_out)      {*dev_active_out      = g_substep_dev_csr_active ? g_substep_dev_active : nullptr;}
@@ -1040,12 +1041,14 @@ void hydro_substep_dev_cache_get_kick_views(int *n_csr_rows_out, int **dev_activ
     if(dev_cells_out)       {*dev_cells_out       = g_substep_dev_cells_active ? (void *)g_substep_dev_cells : nullptr;}
     if(dev_cells_slots_out) {*dev_cells_slots_out = g_substep_dev_cells_active ? g_substep_dev_cells_slots : 0;}
     if(dev_cells_active_out){*dev_cells_active_out= g_substep_dev_cells_active ? 1 : 0;}
+    if(dev_cells_packed_out){*dev_cells_packed_out= (g_substep_dev_cells_active && g_substep_dev_cells_packed) ? 1 : 0;}
 #else
     if(dev_out_out)         {*dev_out_out         = nullptr;}
     if(dev_out_rows_out)    {*dev_out_rows_out    = 0;}
     if(dev_cells_out)       {*dev_cells_out       = nullptr;}
     if(dev_cells_slots_out) {*dev_cells_slots_out = 0;}
     if(dev_cells_active_out){*dev_cells_active_out= 0;}
+    if(dev_cells_packed_out){*dev_cells_packed_out= 0;}
 #endif
 }
 
