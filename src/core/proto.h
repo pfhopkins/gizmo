@@ -1242,6 +1242,11 @@ double return_probability_of_this_forming_sink_from_seed_model(int i);
 
 void particle2in_addFB_fromstars(struct addFB_evaluate_data_in_ *in, int i, int fb_loop_iteration);
 double mechanical_fb_calculate_eventrates(int i, double dt);
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM) && defined(GALSF_FB_MECHANICAL)
+double single_star_eventrates(int i, double dt);
+int single_star_events_pending_local(void);
+void single_star_events_flush(void);
+#endif
 double Z_for_stellar_evol(int i);
 #ifdef METALS
 void get_jet_yields(double *yields, int i);

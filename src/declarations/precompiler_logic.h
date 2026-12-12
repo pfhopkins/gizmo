@@ -2343,8 +2343,12 @@
 #endif
 /* not implemented yet (pfhopkins/gizmo#69): these give every Type-4 particle the rates of a stellar population; each check goes with the
    change that gives single stars their own source term */
-#if defined(GALSF_FB_MECHANICAL) || defined(GALSF_FB_THERMAL) || defined(GALSF_FB_FIRE_STELLAREVOLUTION)
-#error "GALSF_RESOLVEDISM: supernovae, winds and mass return of single stars are not implemented yet"
+#if defined(GALSF_FB_THERMAL) || defined(GALSF_FB_FIRE_STELLAREVOLUTION)
+#error "GALSF_RESOLVEDISM: single stars are no source of GALSF_FB_THERMAL or GALSF_FB_FIRE_STELLAREVOLUTION (feedback of stellar populations)"
+#endif
+/* with GALSF_FB_MECHANICAL the deaths of single stars are timed by the stellar tables (galaxy_sf/single_star_feedback.cc); no ejecta yet */
+#if defined(GALSF_FB_MECHANICAL) && !defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
+#error "GALSF_RESOLVEDISM: GALSF_FB_MECHANICAL for single stars needs GALSF_RESOLVEDISM_STELLAR_TABLES"
 #endif
 #if defined(GALSF_FB_FIRE_RT_LOCALRP) || defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_FB_FIRE_RT_LONGRANGE)
 #error "GALSF_RESOLVEDISM: local radiative feedback of single stars is not implemented yet"

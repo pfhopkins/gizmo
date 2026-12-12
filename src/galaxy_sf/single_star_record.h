@@ -16,10 +16,18 @@
 #else
 #define GALSF_RESOLVEDISM_RECORD_TABLE_FIELDS(X)
 #endif
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)
+#define GALSF_RESOLVEDISM_RECORD_FEEDBACK_FIELDS(X) \
+    X(uint8_t, event_bits, "single_star_event_bits; 0 = alive")
+enum single_star_event_bits {SINGLE_STAR_EVENT_SN_DONE = 1, SINGLE_STAR_EVENT_AGB_DONE = 2};
+#else
+#define GALSF_RESOLVEDISM_RECORD_FEEDBACK_FIELDS(X)
+#endif
 #define GALSF_RESOLVEDISM_RECORD_FIELDS(X) \
     X(double, M_drawn, "drawn IMF mass [Msun]: the evolution mass for the tables") \
     X(double, Z_birth, "total metallicity at birth (mass fraction)") \
-    GALSF_RESOLVEDISM_RECORD_TABLE_FIELDS(X)
+    GALSF_RESOLVEDISM_RECORD_TABLE_FIELDS(X) \
+    GALSF_RESOLVEDISM_RECORD_FEEDBACK_FIELDS(X)
 
 /* one record, as it travels between ranks */
 struct single_star_record {
