@@ -48,7 +48,7 @@ static void npart_in_file_from_binary_header(void) {for(int t = 0; t < 6; t++) {
 
 #ifdef GALSF_RESOLVEDISM
 /* the single stars (Type 4 with a record) as read: from initial conditions (RestartFlag 0, INPUT_READ_STELLA_STARS) or a snapshot
-   (RestartFlag 2). An absent birth metallicity, and in initial conditions an absent formation time, arrives as NaN, told apart from a
+   (RestartFlag 2). An absent birth metallicity or formation time arrives as NaN, told apart from a
    value of zero; the fill is per file, so in a multi-file set a star in a file without the dataset is caught. Type 4 without a positive SingleStarDrawnMass is no single star. */
 static long long stella_no_drawn_mass, stella_bad_drawn_mass; /* Type 4 particles read from a file without drawn masses (initial conditions); with one that is not finite or negative */
 static void stella_stars_check(void)
@@ -56,7 +56,8 @@ static void stella_stars_check(void)
     enum {NO_DRAWN, BAD_AGE, LATE_AGE, BAD_Z, LOW_Z, STARS, LOW_A, BAD_MASS, BAD_DRAWN, NCOUNT};
     long long n[NCOUNT] = {0}; n[NO_DRAWN] = stella_no_drawn_mass; n[BAD_DRAWN] = stella_bad_drawn_mass;
     for(int i = 0; i < NumPart; i++) {
-        if(P[i].Type != 4 || P[i].StarIdx <= 0) {continue;}
+        if(P[i].Type != 4) {continue;}
+        if(P[i].StarIdx <= 0) {if(isnan(P[i].StellarAge)) {P[i].StellarAge = 0;} continue;}
         const double Zb = SingleStars.Z_birth[single_star_slot(P[i].StarIdx)];
         n[STARS]++;
         if(!isfinite(P[i].StellarAge)) {n[BAD_AGE]++;} else if((float)P[i].StellarAge > (float)All.TimeBegin) {n[LATE_AGE]++;} /* as floats: the file may hold single precision */
@@ -650,7 +651,7 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
                 double v = *fp++;
                 if(blocknr == IO_SINGLE_STAR_DRAWN_MASS) {
                     if(P[offset + n].Type == 4 && !(isfinite(v) && v >= 0)) {stella_bad_drawn_mass++;}
-                    if(v > 0 && P[offset + n].StarIdx <= 0) {struct single_star_record r; memset(&r, 0, sizeof(r)); P[offset + n].StarIdx = single_star_record_new(&r);}
+                    if(isfinite(v) && v > 0 && P[offset + n].StarIdx <= 0) {struct single_star_record r; memset(&r, 0, sizeof(r)); P[offset + n].StarIdx = single_star_record_new(&r);}
                     if(P[offset + n].StarIdx > 0) {SingleStars.M_drawn[single_star_slot(P[offset + n].StarIdx)] = v;}
                 } else if(P[offset + n].StarIdx > 0) {SingleStars.Z_birth[single_star_slot(P[offset + n].StarIdx)] = v;}
             }
@@ -2106,7 +2107,7 @@ int read_file(char *fname, int readTask, int lastTask)
 #endif
 #ifdef GALSF_RESOLVEDISM
                                         if(type == 4 && RestartFlag == 0 && blocknr == IO_SINGLE_STAR_DRAWN_MASS) {stella_no_drawn_mass += pc;} /* zero: no single star */
-                                        if(type == 4 && ((RestartFlag == 0 && blocknr == IO_AGE) || ((RestartFlag == 0 || RestartFlag == 2) && blocknr == IO_SINGLE_STAR_BIRTH_Z))) /* absent: NaN = not in the file, told apart from a present zero */
+                                        if(type == 4 && (RestartFlag == 0 || RestartFlag == 2) && (blocknr == IO_AGE || blocknr == IO_SINGLE_STAR_BIRTH_Z)) /* absent: NaN = not in the file, told apart from a present zero */
                                         {
                                             if(get_input_float_bytes(blocknr) == sizeof(double)) {for(int n_one = 0; n_one < pc; n_one++) {((double *) CommBuffer)[n_one] = NAN;}}
                                             else {for(int n_one = 0; n_one < pc; n_one++) {((float *) CommBuffer)[n_one] = NAN;}}
