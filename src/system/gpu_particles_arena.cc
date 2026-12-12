@@ -1088,6 +1088,11 @@ static void *device_alloc_plain(size_t nbytes, const char *label)
     }
 }
 
+extern "C" void gizmo_gpu_free_shared(void *ptr)
+{
+    if(ptr) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ptr);}
+}
+
 /* Drain every kept block back to the device; returns 1 if any cached block was freed. */
 static int device_cache_drain_any(void)
 {

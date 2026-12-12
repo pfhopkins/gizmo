@@ -260,6 +260,9 @@ int main(int argc, char **argv)
   int badstop_exit = (gizmo_controlled_stop_code() != 0) ? 1 : 0;
 
   mg_free_kept_amg_hierarchy(0);  /* the MG solver's kept AMG hierarchy, if any */
+#ifdef GALSF_RESOLVEDISM_RECORDS
+  single_star_records_free_all(); /* Kokkos shared space: before Kokkos is finalised */
+#endif
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
   stellar_evolution_tables_free(); /* device copies and the node-shared window, before Kokkos and MPI end */
 #endif

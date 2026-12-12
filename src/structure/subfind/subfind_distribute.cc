@@ -19,6 +19,7 @@
 
 #include "../fof.h"
 #include "subfind.h"
+#include "../../galaxy_sf/single_star_record.h"
 
 
 void subfind_distribute_groups(void)
@@ -143,6 +144,9 @@ void subfind_distribute_particles(int mode)
   gizmo_exit_bad_stop_if_requested("subfind_distribute_particles:maxpart_preflight");
 
   partBuf = (struct particle_data *) mymalloc("partBuf", nexport * sizeof(struct particle_data));
+#ifdef GALSF_RESOLVEDISM_RECORDS
+  struct single_star_xfer ssx; single_star_xfer_init(ssx, NTask); /* star records follow their particles */
+#endif
 
   for(i = 0; i < NTask; i++)
     Send_count[i] = 0;
@@ -165,6 +169,9 @@ void subfind_distribute_particles(int mode)
 
       if(target != ThisTask)
 	{
+#ifdef GALSF_RESOLVEDISM_RECORDS
+	  single_star_xfer_detach(ssx, P[n], target);
+#endif
 	  partBuf[Send_offset[target] + Send_count[target]] = P[n];
 	  Send_count[target]++;
 
@@ -185,6 +192,9 @@ void subfind_distribute_particles(int mode)
 		       MPI_BYTE, target, TAG_PDATA, MPI_COMM_WORLD, MPI_STATUS_IGNORE, 0);
 	}
     }
+#ifdef GALSF_RESOLVEDISM_RECORDS
+  single_star_xfer_finish(ssx, P + NumPart, Recv_offset, Recv_count);
+#endif
   NumPart += nimport;
   wakeup_sidecar_invalidate();   /* particles redistributed → rebuild WakeupDirty from P[] next scan */
 
@@ -291,6 +301,9 @@ void subfind_exchange(void)
 
   partBuf = (struct particle_data *) mymalloc("partBuf", count_togo * sizeof(struct particle_data));
   gasBuf = (struct gas_cell_data *) mymalloc("gasBuf", count_togo_gas * sizeof(struct gas_cell_data));
+#ifdef GALSF_RESOLVEDISM_RECORDS
+  struct single_star_xfer ssx; single_star_xfer_init(ssx, NTask); /* star records follow their particles (stars are never gas) */
+#endif
 
   for(i = 0; i < NTask; i++)
     count[i] = count_gas[i] = 0;
@@ -310,6 +323,9 @@ void subfind_exchange(void)
 	    }
 	  else
 	    {
+#ifdef GALSF_RESOLVEDISM_RECORDS
+	      single_star_xfer_detach(ssx, P[n], target);
+#endif
 	      partBuf[offset[target] + count[target]] = P[n];
 	      count[target]++;
 	    }
@@ -389,6 +405,9 @@ void subfind_exchange(void)
 	}
     }
 
+#ifdef GALSF_RESOLVEDISM_RECORDS
+  single_star_xfer_finish(ssx, P, offset_recv, count_recv);
+#endif
   NumPart += count_get;
   wakeup_sidecar_invalidate();   /* particles redistributed → rebuild WakeupDirty from P[] next scan */
   if(NumPart > All.MaxPart)

@@ -14,6 +14,7 @@
 #include "../core/transport_subcycle.h"
 #endif
 #include "domain_key_functions.h"
+#include "../galaxy_sf/single_star_record.h"
 #include "../declarations/gpu_rng.h"
 #include "../core/wakeup_sidecar.h"
 #include "../system/gpu_particles_arena.h"
@@ -4006,6 +4007,9 @@ void domain_exchange(void)
   tempAbundanceArray = (ChimesFloat *) malloc(ChimesGlobalVars.totalNumberOfSpecies * sizeof(ChimesFloat));
 #endif
   keyBuf = (peanokey *) mymalloc("keyBuf", count_togo * sizeof(peanokey));
+#ifdef GALSF_RESOLVEDISM_RECORDS
+  struct single_star_xfer ssx; single_star_xfer_init(ssx, NTask); /* star records follow their particles */
+#endif
 
   for(i = 0; i < NTask; i++) {count[i] = count_gas[i] = 0;}
 
@@ -4123,6 +4127,12 @@ void domain_exchange(void)
               }
           }
 
+#ifdef GALSF_RESOLVEDISM_RECORDS
+          /* records travel with their stars, in the packed (= receive) order of each destination */
+          for(int r = 0; r < NTask; r++)
+            for(long b = offset[r]; b < offset[r] + count[r]; b++)
+              {single_star_xfer_detach(ssx, partBuf[b], r);}
+#endif
           /* Pass 3: minimal-copy parallel compaction of gas [0, old_N_gas) and non-gas [old_N_gas, old_NumPart). */
           if(count_togo_gas > 0 && new_N_gas > 0)
             {
@@ -4212,6 +4222,9 @@ void domain_exchange(void)
                     {
                       partBuf[offset[target] + count[target]] = P[n];
                       keyBuf[offset[target] + count[target]]  = Key[n];
+#ifdef GALSF_RESOLVEDISM_RECORDS
+                      single_star_xfer_detach(ssx, P[n], target);
+#endif
                       count[target]++;
                       P[n] = P[NumPart - 1];
                       Key[n] = Key[NumPart - 1];
@@ -4260,6 +4273,9 @@ void domain_exchange(void)
 	    {
 	      partBuf[offset[target] + count[target]] = P[n];
 	      keyBuf[offset[target] + count[target]] = Key[n];
+#ifdef GALSF_RESOLVEDISM_RECORDS
+	      single_star_xfer_detach(ssx, P[n], target);
+#endif
 	      count[target]++;
 	    }
 
@@ -4509,6 +4525,9 @@ void domain_exchange(void)
     }
 #endif 
 
+#ifdef GALSF_RESOLVEDISM_RECORDS
+  single_star_xfer_finish(ssx, P, offset_recv, count_recv); /* the star records, after the particles on either exchange path (non-blocking or the blocking fallback) */
+#endif
   NumPart += count_get;
   N_gas += count_get_gas;
   g_domain_particle_leaf_valid = 0;

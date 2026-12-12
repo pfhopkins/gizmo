@@ -12,6 +12,7 @@
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../galaxy_sf/single_star_record.h"
 #include "../domain/domain.h"
 #include "../gravity/let_data.h"
 #include "../gravity/gpu_peano_walk.h"
@@ -24,6 +25,14 @@ static ChimesFloat *gasAbundancesBuf;
 
 static void in(int *x, int modus);
 static void byten(void *x, size_t n, int modus);
+#ifdef GALSF_RESOLVEDISM_RECORDS
+/* read past n bytes there is no memory for: a controlled stop is pending, the rest of the file is still read in step with the other ranks */
+static void restart_skip(size_t n)
+{
+    char b[4096];
+    while(n > 0) {const size_t m = (n < sizeof(b)) ? n : sizeof(b); byten(b, m, 1); n -= m;}
+}
+#endif
 
 /* The header of every restart file. A restart file is a byte image, so only a run with the same rank count and the same
    size of every raw structure in it can read it. This compares that memory, never a source or binary identity, so a recompile
@@ -35,17 +44,30 @@ static void byten(void *x, size_t n, int modus);
 /* Keep the layout versions distinct and advance each one whose raw layout changes. */
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
 #ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
-#define RESTARTFILE_LAYOUT_VERSION 7u
+#define RESTARTFILE_LAYOUT_VERSION_BASE 7u
 #else
-#define RESTARTFILE_LAYOUT_VERSION 6u
+#define RESTARTFILE_LAYOUT_VERSION_BASE 6u
 #endif
 #elif defined(GALSF_FB_MECHANICAL_SNE_SPAWN)
-#define RESTARTFILE_LAYOUT_VERSION 5u
+#define RESTARTFILE_LAYOUT_VERSION_BASE 5u
 #else
-#define RESTARTFILE_LAYOUT_VERSION 3u
+#define RESTARTFILE_LAYOUT_VERSION_BASE 3u
 #endif
-enum {RESTART_ITEM_ALL, RESTART_ITEM_P, RESTART_ITEM_CELL, RESTART_ITEM_NODE, RESTART_ITEM_EXTNODE, RESTART_ITEM_TOPNODE, RESTART_ITEM_TIMEBINS, RESTART_ITEM_CHIMES_GAS, RESTART_ITEM_CHIMES_FLOAT, RESTART_ITEM_CHIMES_SPECIES, RESTART_ITEM_TURB_MODES, RESTART_N_ITEMS};
-static const char *restart_item_names[RESTART_N_ITEMS] = {"All", "P", "CellP", "tree node", "tree node extension", "top node", "timebin count", "Chimes gas state", "Chimes abundance", "Chimes species", "turbulent driving modes"};
+#ifdef GALSF_RESOLVEDISM_RECORDS
+#define RESTARTFILE_LAYOUT_VERSION (RESTARTFILE_LAYOUT_VERSION_BASE + 1000u) /* the same file plus the single-star records, whose item is in the header of such builds only */
+#else
+#define RESTARTFILE_LAYOUT_VERSION RESTARTFILE_LAYOUT_VERSION_BASE
+#endif
+enum {RESTART_ITEM_ALL, RESTART_ITEM_P, RESTART_ITEM_CELL, RESTART_ITEM_NODE, RESTART_ITEM_EXTNODE, RESTART_ITEM_TOPNODE, RESTART_ITEM_TIMEBINS, RESTART_ITEM_CHIMES_GAS, RESTART_ITEM_CHIMES_FLOAT, RESTART_ITEM_CHIMES_SPECIES, RESTART_ITEM_TURB_MODES,
+#ifdef GALSF_RESOLVEDISM_RECORDS
+    RESTART_ITEM_SINGLE_STAR,
+#endif
+    RESTART_N_ITEMS};
+static const char *restart_item_names[RESTART_N_ITEMS] = {"All", "P", "CellP", "tree node", "tree node extension", "top node", "timebin count", "Chimes gas state", "Chimes abundance", "Chimes species", "turbulent driving modes",
+#ifdef GALSF_RESOLVEDISM_RECORDS
+    "single-star record",
+#endif
+};
 struct restart_layout_header {unsigned int magic, layout_version; unsigned long long n_tasks, item_size[RESTART_N_ITEMS];};
 
 static struct restart_layout_header restart_layout_header_of_this_run(void)
@@ -66,6 +88,11 @@ static struct restart_layout_header restart_layout_header_of_this_run(void)
 #endif
 #ifdef TURB_DRIVING
     hdr.item_size[RESTART_ITEM_TURB_MODES] = (unsigned long long) StNModes; /* set by init_turb from the parameters, before any restart read; the mode arrays are allocated at it */
+#endif
+#ifdef GALSF_RESOLVEDISM_RECORDS
+#define SSR_BYTES(type, name, comment) + sizeof(type)
+    hdr.item_size[RESTART_ITEM_SINGLE_STAR] = 0 GALSF_RESOLVEDISM_RECORD_FIELDS(SSR_BYTES) + sizeof(uint8_t); /* bytes per record slot */
+#undef SSR_BYTES
 #endif
     return hdr;
 }
@@ -542,6 +569,20 @@ void restart(int modus)
 #endif
 	    }
 
+#ifdef GALSF_RESOLVEDISM_RECORDS
+	  { /* single-star records, slot by slot (P[].StarIdx above points into them) */
+	      int cap = SingleStars.capacity;
+	      in(&cap, modus);
+	      const int have = modus ? single_star_record_reset(cap) : 1;
+#define SSR_IO(type, name, comment) if(have) {byten(SingleStars.name, cap * sizeof(type), modus);} else {restart_skip(cap * sizeof(type));}
+	      if(cap > 0) {
+	          GALSF_RESOLVEDISM_RECORD_FIELDS(SSR_IO)
+	          SSR_IO(uint8_t, used, "")
+	      }
+#undef SSR_IO
+	      if(modus) {single_star_record_rebuild_free_list();}
+	  }
+#endif
 	  byten(&SelRnd, sizeof(SelRnd), modus);
 
 #ifdef TURB_DRIVING

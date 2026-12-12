@@ -2134,6 +2134,44 @@
 #define EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
 #endif
 
+/* single stars (Stella): a compact record per IMF-sampled star (galaxy_sf/single_star_record.h) */
+#if defined(INPUT_READ_STELLA_STARS) && !defined(GALSF_RESOLVEDISM)
+#error "INPUT_READ_STELLA_STARS needs GALSF_RESOLVEDISM"
+#endif
+#if defined(GALSF_RESOLVEDISM) && !defined(GALSF)
+#error "GALSF_RESOLVEDISM needs GALSF (the stars' formation times)"
+#endif
+#ifdef GALSF_RESOLVEDISM
+#define GALSF_RESOLVEDISM_RECORDS /* compact star records and P[i].StarIdx */
+/* cannot be combined: a second model decides what a Type-4 particle's mass stands for */
+#if defined(GALSF_SFR_IMF_SAMPLING) || defined(GALSF_SFR_IMF_VARIATION)
+#error "GALSF_RESOLVEDISM: incompatible with GALSF_SFR_IMF_SAMPLING and GALSF_SFR_IMF_VARIATION (star particles that stand for a population)"
+#endif
+#if defined(SINGLE_STAR_SINK_DYNAMICS) || defined(SINGLE_STAR_SINK_FORMATION)
+#error "GALSF_RESOLVEDISM: incompatible with STARFORGE single-star sinks (a second single-star model)"
+#endif
+#if defined(GALSF_MERGER_STARCLUSTER_PARTICLES)
+#error "GALSF_RESOLVEDISM: incompatible with GALSF_MERGER_STARCLUSTER_PARTICLES (merges star particles into clusters; a single star is never merged)"
+#endif
+/* not implemented yet: a seed taken from a star leaves the star's record behind */
+#if defined(SINK_SEED_FROM_FOF)
+#if (SINK_SEED_FROM_FOF == 1)
+#error "GALSF_RESOLVEDISM: SINK_SEED_FROM_FOF=1 (sinks seeded from star particles) is not implemented yet"
+#endif
+#endif
+/* not implemented yet (pfhopkins/gizmo#69): these give every Type-4 particle the rates of a stellar population; each check goes with the
+   change that gives single stars their own source term */
+#if defined(GALSF_FB_MECHANICAL) || defined(GALSF_FB_THERMAL) || defined(GALSF_FB_FIRE_STELLAREVOLUTION)
+#error "GALSF_RESOLVEDISM: supernovae, winds and mass return of single stars are not implemented yet"
+#endif
+#if defined(GALSF_FB_FIRE_RT_LOCALRP) || defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_FB_FIRE_RT_LONGRANGE)
+#error "GALSF_RESOLVEDISM: local radiative feedback of single stars is not implemented yet"
+#endif
+#if defined(RADTRANSFER) || defined(RT_USE_GRAVTREE)
+#error "GALSF_RESOLVEDISM: luminosities of single stars are not implemented yet"
+#endif
+#endif
+
 /* last, after every block that can switch on an equation of state (GRAIN_FLUID_PROMOTION turns on EOS_TILLOTSON above) */
 #if defined(HYDRO_KERNEL_SURFACE_VOLCORR) && (defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS))
 #define KERNEL_SURFACE_VOLCORR_MATERIAL_AWARE /* cells carry a CompositionType: the surface correction stands down at material interfaces (mesh/kernel.h) */

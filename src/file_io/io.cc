@@ -16,6 +16,7 @@
 /* get_ISMDustChemEvo_bin_mass is KOKKOS_INLINE_FUNCTION (Chunk 1, 2026-05-26). */
 #include "../solids/ism_dust_chemistry_functions.h"
 #endif
+#include "../galaxy_sf/single_star_record.h"
 
 /*! \file io.c
  *  \brief Output of a snapshot file to disk.
@@ -1547,6 +1548,26 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 #endif
             break;
 
+#ifdef GALSF_RESOLVEDISM
+        case IO_SINGLE_STAR_DRAWN_MASS:
+        case IO_SINGLE_STAR_BIRTH_Z:
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+        case IO_SINGLE_STAR_BIRTH_DENSITY:
+#endif
+            for(n = 0; n < pc; pindex++)
+                if(P[pindex].Type == type)
+                {
+                    struct single_star_record r; single_star_record_get(P[pindex].StarIdx, &r); /* zeros without a record */
+                    double v = (blocknr == IO_SINGLE_STAR_DRAWN_MASS) ? r.M_drawn : r.Z_birth;
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+                    if(blocknr == IO_SINGLE_STAR_BIRTH_DENSITY) {v = r.rho_birth;}
+#endif
+                    *fp++ = (MyOutputFloat) v;
+                    n++;
+                }
+            break;
+#endif
+
         case IO_LUM_SINGLESTAR:
 #ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
             for(n = 0; n < pc; pindex++)
@@ -2379,6 +2400,13 @@ int get_bytes_per_blockelement(enum iofields blocknr, int mode)
         case IO_R_PROTOSTAR:
         case IO_MASS_D_PROTOSTAR:
         case IO_ZAMS_MASS:
+#ifdef GALSF_RESOLVEDISM
+        case IO_SINGLE_STAR_DRAWN_MASS:
+        case IO_SINGLE_STAR_BIRTH_Z:
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+        case IO_SINGLE_STAR_BIRTH_DENSITY:
+#endif
+#endif
         case IO_LUM_SINGLESTAR:
         case IO_EOSTEMP:
 #ifdef TWO_TEMPERATURE_PLASMA
@@ -2805,6 +2833,13 @@ int get_values_per_blockelement(enum iofields blocknr)
         case IO_R_PROTOSTAR:
         case IO_MASS_D_PROTOSTAR:
         case IO_ZAMS_MASS:
+#ifdef GALSF_RESOLVEDISM
+        case IO_SINGLE_STAR_DRAWN_MASS:
+        case IO_SINGLE_STAR_BIRTH_Z:
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+        case IO_SINGLE_STAR_BIRTH_DENSITY:
+#endif
+#endif
         case IO_STAGE_PROTOSTAR:
         case IO_AGE_PROTOSTAR:
         case IO_LUM_SINGLESTAR:
@@ -3297,6 +3332,16 @@ long long get_particles_in_block(enum iofields blocknr, int *typelist, const lon
             for(i = 0; i < 6; i++) {if(i != 5) {typelist[i] = 0;}}
             return npart_in_file[5];
             break;
+#ifdef GALSF_RESOLVEDISM
+        case IO_SINGLE_STAR_DRAWN_MASS:
+        case IO_SINGLE_STAR_BIRTH_Z:
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+        case IO_SINGLE_STAR_BIRTH_DENSITY:
+#endif
+            for(i = 0; i < 6; i++) {if(i != 4) {typelist[i] = 0;}}
+            return nstars;
+            break;
+#endif
 
         case IO_LASTENTRY:
             endrun(216);   /* soft bad-stop: unreachable IO_LASTENTRY; return 0 (no particles in unknown block), drains at next poll */
@@ -3867,6 +3912,16 @@ int blockpresent(enum iofields blocknr)
 #endif
             break;
 
+#ifdef GALSF_RESOLVEDISM
+        case IO_SINGLE_STAR_DRAWN_MASS:
+        case IO_SINGLE_STAR_BIRTH_Z:
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+        case IO_SINGLE_STAR_BIRTH_DENSITY:
+#endif
+            return 1;
+            break;
+#endif
+
         case IO_LUM_SINGLESTAR:
 #ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
             return 1;
@@ -4385,6 +4440,19 @@ void get_Tab_IO_Label(enum iofields blocknr, char *label)
         case IO_ZAMS_MASS:
             strncpy(label, "PSMS", 4);
             break;
+#ifdef GALSF_RESOLVEDISM
+        case IO_SINGLE_STAR_DRAWN_MASS:
+            strncpy(label, "SSMD", 4);
+            break;
+        case IO_SINGLE_STAR_BIRTH_Z:
+            strncpy(label, "SSZB", 4);
+            break;
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+        case IO_SINGLE_STAR_BIRTH_DENSITY:
+            strncpy(label, "SSRB", 4);
+            break;
+#endif
+#endif
         case IO_LUM_SINGLESTAR:
             strncpy(label, "LUMS", 4);
             break;
@@ -4884,6 +4952,19 @@ void get_dataset_name(enum iofields blocknr, char *buf)
         case IO_AGE_PROTOSTAR:
             strcpy(buf, "ProtoStellarAge");
             break;
+#ifdef GALSF_RESOLVEDISM
+        case IO_SINGLE_STAR_DRAWN_MASS:
+            strcpy(buf, "SingleStarDrawnMass");
+            break;
+        case IO_SINGLE_STAR_BIRTH_Z:
+            strcpy(buf, "SingleStarBirthMetallicity");
+            break;
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+        case IO_SINGLE_STAR_BIRTH_DENSITY:
+            strcpy(buf, "SingleStarBirthDensity");
+            break;
+#endif
+#endif
         case IO_LUM_SINGLESTAR:
             strcpy(buf, "StarLuminosity_Solar");
             break;
