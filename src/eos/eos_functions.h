@@ -323,6 +323,23 @@ double return_dust_to_metals_ratio_vs_solar(int i, double T_dust_manual_override
     return 1;
 }
 
+/* Gas-dust collisional heat transfer coefficient (LambdaDust = coeff * (T - Tdust) in erg cm^3 s^-1).
+ * Shared by cooling/cooling.cc and radiation/rt_functions.h so device TUs resolve it in-TU without RDC. */
+GIZMO_GPU_FUNCTION static inline double gas_dust_heating_coeff_impl(int i, double T, double Tdust,
+                                                                    struct particle_data *pp,
+                                                                    struct gas_cell_data *cell)
+{
+    double Z_sol = 1;
+#ifdef METALS
+    if(i >= 0) {Z_sol = pp[i].Metallicity[0] / All.SolarAbundances[0];}
+#endif
+    double fdust = return_dust_to_metals_ratio_vs_solar(i, Tdust, pp, cell);
+#if !defined(GALSF_ISMDUSTCHEM_MODEL)
+    if(T > 3.e5) {double dx = (T - 3.e5) / 2.e5; fdust *= exp(-DMIN(dx * dx, 40.));}
+#endif
+    return 1.116e-32 * sqrt(T) * (1. - 0.8 * exp(-75. / T)) * Z_sol * fdust;
+}
+
 
 /* ========================================================================
  * Get_Gas_Ionized_Fraction — ionized fraction of gas
@@ -575,11 +592,37 @@ KOKKOS_INLINE_FUNCTION void eos_limit_record_inversion(const struct EosTableView
     }
 }
 #endif
+KOKKOS_INLINE_FUNCTION void eos_limit_record_view(const struct EosTableView *eos_tables, int composition_type,
+                                                  int counter, int energy_index, double energy)
+{
+    struct eos_limit_counts *block = eos_limit_block(eos_tables);
+    if(!block) {return;}
+    struct eos_limit_slot *slot = &block->slot[eos_limit_slot_of(composition_type)];
+    eos_limit_atomic_count(&slot->count[counter], 1);
+    if(energy_index >= 0) {eos_limit_atomic_energy(&slot->energy[energy_index], energy);}
+}
+
+KOKKOS_INLINE_FUNCTION void eos_limit_record_kick_catch_view(const struct EosTableView *eos_tables, int composition_type,
+                                                             double u_old, double u_new, double u_floor, double mass)
+{
+    int event = internal_energy_positivity_catch_event(u_old, u_new, u_floor);
+    double u_halved = (event & 1) ? 0.5 * u_old : u_new;
+    if(event & 1) {eos_limit_record_view(eos_tables, composition_type, EOS_LIMIT_KICK_HALVED, EOS_LIMIT_ENERGY_KICK_HALVED, (u_halved - u_new) * mass);}
+    if(event & 2) {eos_limit_record_view(eos_tables, composition_type, EOS_LIMIT_KICK_FLOOR, EOS_LIMIT_ENERGY_KICK_FLOOR, (u_floor - u_halved) * mass);}
+}
 #define EOS_LIMIT_COUNT(...) eos_limit_count(__VA_ARGS__)
 #define EOS_LIMIT_COUNT_CATCH(...) eos_limit_count_catch(__VA_ARGS__)
+#define EOS_LIMIT_RECORD_KICK_CATCH_VIEW(...) eos_limit_record_kick_catch_view(__VA_ARGS__)
+#define EOS_LIMIT_RECORD_KICK_MIN_ENERGY_VIEW(eos_tables, composition_type, u, mass) \
+    {if(All.MinEgySpec && (u) < All.MinEgySpec) {eos_limit_record_view((eos_tables), (composition_type), EOS_LIMIT_KICK_MIN_ENERGY, EOS_LIMIT_ENERGY_KICK_MIN_ENERGY, (All.MinEgySpec - (u)) * (mass));}}
+#define EOS_LIMIT_RECORD_KICK_RADIATION_FLOOR_VIEW(eos_tables, composition_type) \
+    eos_limit_record_view((eos_tables), (composition_type), EOS_LIMIT_RADIATION_FLOOR, -1, 0)
 #else
 #define EOS_LIMIT_COUNT(...)        /* builds without a solid or tabulated equation of state count nothing */
 #define EOS_LIMIT_COUNT_CATCH(...)
+#define EOS_LIMIT_RECORD_KICK_CATCH_VIEW(...)
+#define EOS_LIMIT_RECORD_KICK_MIN_ENERGY_VIEW(...)
+#define EOS_LIMIT_RECORD_KICK_RADIATION_FLOOR_VIEW(...)
 #endif
 
 /* Fill a view from the live tables.

@@ -18,8 +18,9 @@
 #include "../hydro/hydro_structs.h"
 #include "../hydro/compute_finitevol_faces_functions.h"
 #include "../hydro/hydro_pair_types.h"
-extern void hydro_evaluate_gpu(struct particle_data *, struct gas_cell_data *,
-                               int, int *, int, int64_t *, int *, int64_t, void *, int, double *, struct transport_level_rows);
+extern void transport_subcycle_evaluate_gpu(struct particle_data *, struct gas_cell_data *,
+                                            int, int *, int, int, int64_t *, int *, int64_t, int64_t,
+                                            int, double *, struct transport_level_rows);
 
 #ifdef TRANSPORT_SUBCYCLE
 
@@ -145,6 +146,7 @@ static void transport_level_assign(void);   /* per-cell sub-step levels: below *
 void transport_subcycle_prepare_topology(void)
 {
     cpu_charge(CPU_MISC, measure_time());
+    transport_subcycle_gpu_invalidate_topology();
     if(!transport_subcycle_reuse_kept_topology())
     {
         const double gsl_safety = gizmo_ghost_safety_factor();
@@ -163,45 +165,8 @@ void transport_subcycle_prepare_topology(void)
    headers) is retired. */
 
 
-/* ===== INITIAL OPERATIONS (zero rate arrays) ===== */
-/* n_rows: the cells updating at this sub-step are the first n_rows rows of the shared list (with per-cell levels;
-   otherwise every active gas cell) */
-void transport_flux_initial_operations(int n_rows)
-{
-    int k;
-#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-    for(int aa = 0; aa < n_rows; aa++) {
-        int i = gizmo_sym_active_indices[aa];
-#else
-    (void)n_rows;
-    for(int i : ActiveParticleList) {
-#endif
-        if(P[i].Type != 0 || P[i].Mass <= 0) continue;
-#if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_ENERGY)
-        for(k=0; k<N_RT_FREQ_BINS; k++) CellP[i].Dt_Rad_E_gamma[k] = 0;
-#endif
-#if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
-        for(k=0; k<N_RT_FREQ_BINS; k++) CellP[i].Dt_Rad_Flux[k] = {};
-#endif
-#if defined(RT_SOLVER_EXPLICIT) && defined(RT_INFRARED)
-        CellP[i].Dt_Rad_E_gamma_T_weighted_IR = 0;
-#endif
-#if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_INTENSITIES)
-        for(k=0; k<N_RT_FREQ_BINS; k++) {for(int k_dir=0; k_dir<N_RT_INTENSITY_BINS; k_dir++) {CellP[i].Dt_Rad_Intensity[k][k_dir] = 0;}}
-#endif
-#ifdef COSMIC_RAY_FLUID
-        for(k=0; k<N_CR_PARTICLE_BINS; k++) {
-            CellP[i].DtCosmicRayEnergy[k] = 0;
-#if defined(CRFLUID_EVOLVE_SPECTRUM)
-            CellP[i].DtCosmicRay_Number_in_Bin[k] = 0;
-#endif
-#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
-            for(int kAlf=0; kAlf<2; kAlf++) {CellP[i].DtCosmicRayAlfvenEnergy[k][kAlf] = 0;}
-#endif
-        }
-#endif
-    }
-}
+/* Transport rate zeroing is fused into transport_subcycle_evaluate_gpu()
+ * (direct assignment of reduced rates + work/streaming-loss restoration). */
 
 
 #if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
@@ -323,7 +288,7 @@ static void transport_substep_vsig_acquire(void)
     const size_t pairs = (size_t)(gizmo_sym_neighbor_list.total_pairs > 0 ? gizmo_sym_neighbor_list.total_pairs : 1);
     const size_t n_act = (size_t)(gizmo_sym_num_active > 0 ? gizmo_sym_num_active : 1);
     const size_t nbytes = pairs * sizeof(double);
-    const size_t substep_staging = pairs * sizeof(int) + (n_act + 1) * sizeof(int64_t) + n_act * (sizeof(int) + sizeof(struct hydro_data_out));
+    const size_t substep_staging = pairs * sizeof(int) + (n_act + 1) * sizeof(int64_t) + n_act * sizeof(int);
     if(gizmo_device_has_room(nbytes + substep_staging, 0.5)) {g_substep_vsig = (double *) gizmo_gpu_alloc_device(nbytes, "transport_substep_vsig");}
     int got = g_substep_vsig ? 1 : 0, all_got = 0;
     MPI_Allreduce(&got, &all_got, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
@@ -344,6 +309,7 @@ static void transport_substep_vsig_acquire(void)
 static void transport_substep_rebuild_topology(void)
 {
     const double gsl_safety = gizmo_ghost_safety_factor();
+    transport_subcycle_gpu_invalidate_topology();
     gizmo_gradients_refresh_symlist(gsl_safety, gsl_safety, false, 0, NULL);
     transport_substep_vsig_release();   /* the rebuilt list indexes different pairs */
     cpu_charge(CPU_TRANSPORT_TOPO, measure_time());   /* a rebuilt topology, not a refresh */
@@ -556,6 +522,7 @@ static void transport_level_assign(void)
     MPI_Allreduce(&k_min_local, &k_min, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
     g_level_round_step = k_min;
     transport_level_sort_rows(n_classes);
+    transport_subcycle_gpu_invalidate_topology();
 
     for(int aa = 0; aa < gizmo_sym_num_active; aa++) {g_level_slot_stride[gizmo_sym_active_indices[aa]] = 0;}   /* back to all zero */
     for(int g = ghost_begin; g < ghost_end && g < (int)g_level_slot_stride.size(); g++) {g_level_slot_stride[g] = 0;}
@@ -628,83 +595,34 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     if(!g_substep_vsig) {later_ok = 0;}
 #endif
     if(transport_sub > 0 && later_ok) {substep_mode = HYDRO_PAIR_SUBSTEP_LATER;}
-    transport_flux_initial_operations(n_rows_now);
     (void)n_rows_grad;
 
-    /* GPU/neighbor-list path: reuse the hydro GPU kernel with the symmetric CSR list.
-       The hydro kernel computes face geometry + RT fluxes (via rt_diffusion_explicit.h);
-       we scatter only the RT output fields and discard the hydro force outputs.
-       This eliminates the tree-walk + MPI exchange per subcycle step. */
+    /* GPU-resident direct-scatter path: reuses the persistent device CSR and writes
+       transport rates (plus work/streaming-loss restoration) directly into CellP[ii],
+       eliminating per-substep hydro_data_out staging, D2H copies, and serial host zero/scatter. */
     {
-        struct hydro_data_out *hydro_out = (struct hydro_data_out *) mymalloc("transport_hydro_out",
-            (n_rows_now > 0 ? n_rows_now : 1) * sizeof(struct hydro_data_out));
-
         if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {
             const int num_local = ghost_get_num_local();
-            for(int g = 0; g < ghost_get_num_ghosts(); g++) {P[num_local + g].wakeup = 0;}
+            const int n_ghosts  = ghost_get_num_ghosts();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n_ghosts))
+#endif
+            for(int g = 0; g < n_ghosts; g++) {P[num_local + g].wakeup = 0;}
             ghost_writeback_begin_bundle(transport_substep_ghost_writeback_bundle_ptr());
         }
         if(transport_sub == 0 || n_rows_now > 0) {   /* nothing to evaluate on a rank with no updating cell (no collectives inside) */
-            hydro_evaluate_gpu(P, CellP, NumPart,
-                               gizmo_sym_active_indices, n_rows_now,
-                               gizmo_sym_neighbor_list.offsets,
-                               gizmo_sym_neighbor_list.neighbors,
-                               (n_rows_now == gizmo_sym_num_active) ? gizmo_sym_neighbor_list.total_pairs : gizmo_sym_neighbor_list.offsets[n_rows_now],
-                               (void *)hydro_out, substep_mode, g_substep_vsig, levels_now);
+            const int64_t pairs_now = (n_rows_now == gizmo_sym_num_active)
+                ? gizmo_sym_neighbor_list.total_pairs
+                : gizmo_sym_neighbor_list.offsets[n_rows_now];
+            transport_subcycle_evaluate_gpu(P, CellP, NumPart,
+                                            gizmo_sym_active_indices, n_rows_now, gizmo_sym_num_active,
+                                            gizmo_sym_neighbor_list.offsets,
+                                            gizmo_sym_neighbor_list.neighbors,
+                                            pairs_now, gizmo_sym_neighbor_list.total_pairs,
+                                            substep_mode, g_substep_vsig, levels_now);
         }
         if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {ghost_writeback_end_bundle(transport_substep_ghost_writeback_bundle_ptr());}
-
-        /* Scatter only the transport (RT and cosmic-ray) rate outputs; discard the hydro forces */
-        for(int aa = 0; aa < n_rows_now; aa++) {
-            int ii = gizmo_sym_active_indices[aa];
-#if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_ENERGY)
-            for(int kf=0; kf<N_RT_FREQ_BINS; kf++)
-                CellP[ii].Dt_Rad_E_gamma[kf] += hydro_out[aa].Dt_Rad_E_gamma[kf];
-#endif
-#if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
-            for(int kf=0; kf<N_RT_FREQ_BINS; kf++)
-                CellP[ii].Dt_Rad_Flux[kf] += hydro_out[aa].Dt_Rad_Flux[kf];
-#endif
-#if defined(RT_SOLVER_EXPLICIT) && defined(RT_INFRARED)
-            CellP[ii].Dt_Rad_E_gamma_T_weighted_IR += hydro_out[aa].Dt_Rad_E_gamma_T_weighted_IR;
-#endif
-#if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_INTENSITIES)
-            for(int kf=0; kf<N_RT_FREQ_BINS; kf++) {for(int k_dir=0; k_dir<N_RT_INTENSITY_BINS; k_dir++) {CellP[ii].Dt_Rad_Intensity[kf][k_dir] += hydro_out[aa].Dt_Rad_Intensity[kf][k_dir];}}
-#endif
-#ifdef COSMIC_RAY_FLUID
-            for(int kb=0; kb<N_CR_PARTICLE_BINS; kb++) {
-                CellP[ii].DtCosmicRayEnergy[kb] += hydro_out[aa].DtCosmicRayEnergy[kb];
-#if defined(CRFLUID_EVOLVE_SPECTRUM)
-                CellP[ii].DtCosmicRay_Number_in_Bin[kb] += hydro_out[aa].DtCosmicRay_Number_in_Bin[kb];
-#endif
-#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
-                for(int kAlf=0; kAlf<2; kAlf++) {CellP[ii].DtCosmicRayAlfvenEnergy[kb][kAlf] += hydro_out[aa].DtCosmicRayAlfvenEnergy[kb][kAlf];}
-#endif
-#if !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && !defined(CRFLUID_EVOLVE_SPECTRUM)
-                CellP[ii].DtCosmicRayEnergy[kb] += CellP[ii].DtCosmicRayEnergy_StreamingLoss[kb]; /* hydro-pass streaming loss, held over the step like its gas-heating counterpart */
-#endif
-            }
-#endif
-        }
-
-        myfree(hydro_out);
     }
-
-    /* add back the radiation pressure work terms saved during the hydro pass.
-       The flux exchange zeroed Dt_Rad_E_gamma and recomputed only transport fluxes;
-       the work terms must be re-added so each sub-step's kick includes them. */
-#if defined(RT_RAD_PRESSURE_FORCES) && defined(RT_EVOLVE_ENERGY)
-#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-    for(int aa = 0; aa < n_rows_now; aa++) {
-        int i = gizmo_sym_active_indices[aa];
-#else
-    for(int i : ActiveParticleList) {
-#endif
-        if(P[i].Type != 0 || P[i].Mass <= 0) continue;
-        for(int kf=0; kf<N_RT_FREQ_BINS; kf++)
-            CellP[i].Dt_Rad_E_gamma[kf] += CellP[i].Dt_Rad_E_gamma_Work[kf];
-    }
-#endif
 
     if(transport_subcycle_last_round(transport_sub)) {transport_substep_vsig_release();}
     cpu_charge((transport_sub == 0) ? CPU_TRANSPORT_FLUX1 : CPU_TRANSPORT_FLUXN, measure_time());
@@ -723,8 +641,14 @@ void transport_subcycle_kick(int transport_sub)
     /* the cells updating at this sub-step (the first rows of the list), each over the sub-steps its update covers */
     const int n_act = transport_level_rows_at(transport_sub);
     const struct transport_level_rows levels_now = transport_level_rows_for(transport_sub);
+    if(gizmo_sym_active_indices && n_act > 0 &&
+       transport_subcycle_kick_gpu(gizmo_sym_active_indices, n_act, sub_frac, &levels_now, 1)) {
+        cpu_charge(CPU_TRANSPORT_KICK, measure_time());
+        return;
+    }
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act))
+    const int kick_chunk = gizmo_omp_particle_chunk((long long)n_act);
+#pragma omp parallel for schedule(dynamic, kick_chunk) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act))
 #endif
     for(int _a = 0; _a < n_act; _a++) {
         int i = gizmo_sym_active_indices[_a];
@@ -734,6 +658,12 @@ void transport_subcycle_kick(int transport_sub)
         if(sub_dt <= 0) continue;
 #else
     (void)transport_sub;
+    const struct transport_level_rows levels_now = {0, 1, {0}};
+    if(gizmo_sym_active_indices && gizmo_sym_num_active > 0 &&
+       transport_subcycle_kick_gpu(gizmo_sym_active_indices, gizmo_sym_num_active, sub_frac, &levels_now, 0)) {
+        cpu_charge(CPU_TRANSPORT_KICK, measure_time());
+        return;
+    }
     /* Per-i pure-local kernel: body writes only to P[i]/CellP[i]; the
      * mutating drift-kick helpers (rt_update_driftkick,
      * CosmicRay_Update_DriftKick) already have OMP exposure via
@@ -743,7 +673,8 @@ void transport_subcycle_kick(int transport_sub)
      * count, so tiny active sets do not pay to start the threads. */
     const int n_act = (int)ActiveParticleList.size();
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act))
+    const int kick_chunk = gizmo_omp_particle_chunk((long long)n_act);
+#pragma omp parallel for schedule(dynamic, kick_chunk) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act))
 #endif
     for(int _a = 0; _a < n_act; _a++) {
         int idx = ActiveParticleList[_a];

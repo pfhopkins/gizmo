@@ -26,7 +26,8 @@
 #ifdef SINK_PARTICLES
 
 #include "../mesh/neighbor_loop_runner.h"
-#include "../mesh/mode_b_local_walker.h"   /* MODE_B_SEARCH_*, MODE_B_RADIUS_* */
+#include "../mesh/mode_b_local_walker.h"      /* MODE_B_SEARCH_*, MODE_B_RADIUS_* */
+#include "../mesh/ghost_exchange_functions.h" /* gx_pair_accept_wrap_and_test */
 #include "sink_functions.h"                /* sink_vesc_gpu, sink_check_boundedness_gpu, sink_fb_angleweight_localcoupling_gpu */
 #if defined(COSMIC_RAY_FLUID) && defined(SINK_COSMIC_RAYS)
 #include "../eos/cosmic_ray_fluid/cosmic_ray_functions.h"
@@ -650,6 +651,9 @@ struct SinkSwkSpec {
      * include j-side KernelRadius for both gas and non-gas. */
     static constexpr mode_b_radius_policy_t  radius_policy      =
         MODE_B_RADIUS_GAS_KERNEL | MODE_B_RADIUS_NONGAS_KERNEL;
+    static constexpr bool                    mode_b_sym_step_cache_consumer = true;
+    static constexpr mode_b_radius_policy_t  mode_b_sym_step_cache_policy =
+        MODE_B_RADIUS_GAS_KERNEL | MODE_B_RADIUS_NONGAS_KERNEL | MODE_B_RADIUS_FORCE_SOFTENING;
 
     static constexpr WritePattern   write_pattern   = WritePattern::ActiveReduceOnly;
     static constexpr SidxCacheKind  sidx_cache_kind = SidxCacheKind::AllTypes;
@@ -774,6 +778,10 @@ struct SinkSwkSpec {
                              NoScatter& /*scatter*/,
                              const CallScalars& cs)
     {
+        const struct particle_data &pj = *neighbor.neighbor_particle;
+        if(!gx_pair_accept_wrap_and_test(active.pos[0] - (double)pj.Pos[0], active.pos[1] - (double)pj.Pos[1],
+                                         active.pos[2] - (double)pj.Pos[2], active.h_search,
+                                         nlr_particle_symmetric_radius(pj, radius_policy), NGB_SEARCH_SYMMETRIC)) {return;}
         sink_swk_pair_kernel(active, cs, *neighbor.neighbor_particle,
                               neighbor.neighbor_cell, accum);
     }

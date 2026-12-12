@@ -118,11 +118,15 @@ GIZMO_GPU_FUNCTION static inline void eos_limit_atomic_count(unsigned long long 
     __atomic_fetch_add(c, n, __ATOMIC_RELAXED);
 #endif
 }
-static inline void eos_limit_atomic_energy(double *e, double de) /* host only: the energies are added by the kick */
+GIZMO_GPU_FUNCTION static inline void eos_limit_atomic_energy(double *e, double de)
 {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    atomicAdd(e, de);
+#else
     double old_value, new_value;
     __atomic_load(e, &old_value, __ATOMIC_RELAXED);
     do {new_value = old_value + de;} while(!__atomic_compare_exchange(e, &old_value, &new_value, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+#endif
 }
 GIZMO_GPU_FUNCTION static inline void eos_limit_atomic_max(double *m, double x) /* x >= 0: non-negative doubles order as their bit patterns */
 {

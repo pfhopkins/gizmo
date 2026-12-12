@@ -48,6 +48,11 @@
 #include "../declarations/gpu_dispatch_templates.h"
 #include "../system/gpu_particles_arena.h"
 #include "drift_particle_functions.h"
+#include "kick_functions.h"
+#ifdef TRANSPORT_SUBCYCLE
+#include "../hydro/hydro_pair_types.h"
+#include "transport_subcycle.h"
+#endif
 
 /* Device-visible copy of the drift and gravkick tables for this translation unit.
    Per-TU because a device symbol cannot be shared across TUs without relocatable
@@ -472,3 +477,209 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
     particle_staging_release(&batch);
     return drift_batch_status_();
 }
+
+/* ======================================================================================== */
+/* ===== DEVICE KICKS (FIRST/SECOND HALF-STEP, PM LONG-RANGE, TRANSPORT SUBCYCLE) ========= */
+/* ======================================================================================== */
+
+static int *g_kick_active_dev = NULL;
+static int  g_kick_active_cap = 0;
+
+void gpu_kicks_release(void)
+{
+    if(g_kick_active_dev) {
+        gizmo_gpu_free_device(g_kick_active_dev);
+        g_kick_active_dev = NULL;
+    }
+    g_kick_active_cap = 0;
+}
+
+static int gpu_kicks_stage_indices_(const int *active_list, int n_active)
+{
+    if(n_active <= 0 || !active_list) {return 0;}
+    if(n_active > g_kick_active_cap) {
+        gpu_kicks_release();
+        g_kick_active_dev = (int *) gizmo_gpu_alloc_device((size_t)n_active * sizeof(int), "gpu_kick_active");
+        if(!g_kick_active_dev) {return 0;}
+        g_kick_active_cap = n_active;
+    }
+    Kokkos::View<const int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v(active_list, (size_t)n_active);
+    Kokkos::View<int *, Kokkos::DefaultExecutionSpace::memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v(g_kick_active_dev, (size_t)n_active);
+    Kokkos::deep_copy(d_v, h_v);
+    return 1;
+}
+
+struct KickTimeBinActiveCopy {
+    int active[TIMEBINS];
+};
+
+int gpu_kicks_run(const int *active_list, int n_active, int mode)
+{
+#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
+    /* On coherent system-memory GPUs, host OpenMP over local DRAM outperforms both
+     * strided C2C in-place kicks and full-struct HBM slab copies across FIRE/FIF. */
+    (void)active_list; (void)n_active; (void)mode;
+    return 0;
+#else
+    static const int GPU_KICK_MIN_N = 4096;
+    if(n_active < GPU_KICK_MIN_N) {return 0;}
+    if(gizmo_gpu_default_space_is_host()) {return 0;}
+    if(!gizmo_particle_storage_device_reads_in_place()) {return 0;}
+    if(!Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_SHARED_SPACE>::accessible) {return 0;}
+
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+
+    struct EosTableView eos_tables = eos_tables_view();
+    struct DriftKickTableView tables;
+    if(drift_kick_table_mirror_refresh(&drift_kick_table_dev_, &tables) != 0) {return 0;}
+
+    KickTimeBinActiveCopy ktb = {};
+    for(int b = 0; b < TIMEBINS; b++) {ktb.active[b] = TimeBinActive[b];}
+
+    const int *kidx = NULL;
+    if(active_list != NULL) {
+        if(!gpu_kicks_stage_indices_(active_list, n_active)) {return 0;}
+        kidx = g_kick_active_dev;
+    }
+
+    struct particle_data *kp = P;
+    struct gas_cell_data *kc = CellP;
+    const int kmode = mode;
+
+    Kokkos::parallel_for(
+        (kmode == 0) ? "gpu_kick_first_half" : "gpu_kick_second_half",
+        Kokkos::RangePolicy<int>(0, n_active),
+        KOKKOS_LAMBDA(int k) {
+            const int i = kidx ? kidx[k] : k;
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+            if(!(ktb.active[kp[i].TimeBin] || kp[i].Type == 0)) {return;}
+#endif
+            if(kp[i].Mass <= 0) {return;}
+            const integertime ti_step = kp[i].integertime_step();
+            const integertime tstart = (kmode == 0) ? kp[i].Ti_begstep : (kp[i].Ti_begstep + ti_step / 2);
+            const integertime tend   = (kmode == 0) ? (kp[i].Ti_begstep + ti_step / 2) : (kp[i].Ti_begstep + ti_step);
+            do_the_kick_impl(i, tstart, tend, kp[i].Ti_current, kmode, kp, kc, ktb.active, &tables, &eos_tables);
+            if(kmode != 0) {
+                set_predicted_quantities_for_extra_physics_impl(i, kp, kc, &eos_tables);
+            }
+        });
+    Kokkos::fence("gpu_kicks_done");
+    gizmo_gpu_check_last_error((kmode == 0) ? "gpu_kick_first_half" : "gpu_kick_second_half", n_active, 0);
+    return 1;
+#endif
+}
+
+#ifdef PMGRID
+int gpu_pm_kick_run(int n_part, double dt_gravkick)
+{
+#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
+    (void)n_part; (void)dt_gravkick;
+    return 0;
+#else
+    static const int GPU_PM_KICK_MIN_N = 16384;
+    if(n_part < GPU_PM_KICK_MIN_N) {return 0;}
+    if(gizmo_gpu_default_space_is_host()) {return 0;}
+    if(!gizmo_particle_storage_device_reads_in_place()) {return 0;}
+    if(!Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_SHARED_SPACE>::accessible) {return 0;}
+
+    struct particle_data *kp = P;
+    const double kdt = dt_gravkick;
+    Kokkos::parallel_for(
+        "gpu_pm_kick",
+        Kokkos::RangePolicy<int>(0, n_part),
+        KOKKOS_LAMBDA(int i) {
+            if(kp[i].Mass > 0) {
+                const Vec3<double> dvel = kp[i].GravPM * kdt;
+                kp[i].Vel += dvel;
+                kp[i].dp += dvel * kp[i].Mass;
+            }
+        });
+    Kokkos::fence("gpu_pm_kick_done");
+    gizmo_gpu_check_last_error("gpu_pm_kick", n_part, 0);
+    return 1;
+#endif
+}
+#else
+int gpu_pm_kick_run(int n_part, double dt_gravkick)
+{
+    (void)n_part; (void)dt_gravkick;
+    return 0;
+}
+#endif
+
+#ifdef TRANSPORT_SUBCYCLE
+int transport_subcycle_kick_gpu(const int *active_indices_host, int n_act, double sub_frac,
+                                const struct transport_level_rows *levels, int use_levels)
+{
+#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
+    (void)active_indices_host; (void)n_act; (void)sub_frac; (void)levels; (void)use_levels;
+    return 0;
+#else
+    static const int GPU_TSUB_KICK_MIN_N = 4096;
+    if(n_act < GPU_TSUB_KICK_MIN_N || !active_indices_host) {return 0;}
+    if(gizmo_gpu_default_space_is_host()) {return 0;}
+    if(!gizmo_particle_storage_device_reads_in_place()) {return 0;}
+    if(!Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_SHARED_SPACE>::accessible) {return 0;}
+
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    if(!gpu_kicks_stage_indices_(active_indices_host, n_act)) {return 0;}
+
+    const int *kidx = g_kick_active_dev;
+    struct particle_data *kp = P;
+    struct gas_cell_data *kc = CellP;
+    const double ksub_frac = sub_frac;
+    const struct transport_level_rows klevels = levels ? *levels : transport_level_rows{0, 1, {0}};
+    const int kuse_levels = use_levels;
+
+    Kokkos::parallel_for(
+        "gpu_transport_subcycle_kick",
+        Kokkos::RangePolicy<int>(0, n_act),
+        KOKKOS_LAMBDA(int aa) {
+            const int i = kidx[aa];
+            if(kp[i].Type != 0 || kp[i].Mass <= 0) {return;}
+            const int span = kuse_levels ? transport_level_span_of_row(klevels, aa) : 1;
+            const double sub_dt = get_particle_timestep_in_physical(i, kp) * ksub_frac;
+            if(sub_dt <= 0) {return;}
+
+#ifdef RADTRANSFER
+            rt_update_driftkick(i, sub_dt * span, 0, kp, kc);
+            rt_eddington_update_calculation(i, kp, kc);
+#if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
+            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {kc[i].Rad_Kappa[kf] = rt_kappa(i, kf, kp, kc);}
+#elif defined(RT_INFRARED)
+            kc[i].Rad_Kappa[RT_FREQ_BIN_INFRARED] = rt_kappa(i, RT_FREQ_BIN_INFRARED, kp, kc);
+#endif
+            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                kc[i].Rad_E_gamma_Pred[kf] = kc[i].Rad_E_gamma[kf];
+#ifdef RT_EVOLVE_FLUX
+                kc[i].Rad_Flux_Pred[kf] = kc[i].Rad_Flux[kf];
+#endif
+#ifdef RT_EVOLVE_INTENSITIES
+                for(int ka = 0; ka < N_RT_INTENSITY_BINS; ka++) {
+                    kc[i].Rad_Intensity_Pred[kf][ka] = kc[i].Rad_Intensity[kf][ka];
+                }
+#endif
+            }
+#endif
+
+#ifdef COSMIC_RAY_FLUID
+            for(int s_cov = 0; s_cov < span; s_cov++) {
+                CosmicRay_Update_DriftKick(i, sub_dt, 0, kp, kc);
+                for(int kb = 0; kb < N_CR_PARTICLE_BINS; kb++) {
+                    kc[i].CosmicRayEnergyPred[kb] = kc[i].CosmicRayEnergy[kb];
+                    kc[i].CosmicRayFluxPred[kb] = kc[i].CosmicRayFlux[kb];
+#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
+                    for(int kAlf = 0; kAlf < 2; kAlf++) {
+                        kc[i].CosmicRayAlfvenEnergyPred[kb][kAlf] = kc[i].CosmicRayAlfvenEnergy[kb][kAlf];
+                    }
+#endif
+                }
+            }
+#endif
+        });
+    Kokkos::fence("gpu_transport_subcycle_kick_done");
+    gizmo_gpu_check_last_error("gpu_transport_subcycle_kick", n_act, 0);
+    return 1;
+#endif
+}
+#endif

@@ -17,6 +17,13 @@ void transport_subcycle_exchange_fluxes(int transport_sub);  /* recompute the RT
 void transport_subcycle_kick(int transport_sub);
 void transport_subcycle_prepare_topology(void); /* build active list + ghost pool + shared CSR just before the subcycle loop (run.cc) */
 int transport_subcycle_round_step(void);        /* the sub-step loop advances by this (> 1 only with per-cell levels, where the skipped sub-steps update no cell on any rank) */
+void transport_subcycle_gpu_invalidate_topology(void);
+void transport_subcycle_gpu_release(void);
+const struct gpu_neighbor_list_t *transport_subcycle_gpu_device_csr_view(int n_rows, int64_t total_pairs,
+                                                                         struct gpu_neighbor_list_t *out);
+struct transport_level_rows;
+int transport_subcycle_kick_gpu(const int *active_indices_host, int n_act, double sub_frac,
+                                const struct transport_level_rows *levels, int use_levels);
 
 /* the number of sub-steps of length <= tdt that a step dt_hydro needs, at most n_cap (1 if tdt is unset or >= dt_hydro) */
 static inline int transport_subcycle_need(double dt_hydro, double tdt, int n_cap)

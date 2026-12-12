@@ -650,7 +650,7 @@ static void collect_candidates_pre_drift(const neighbor_loop_args& args,
                                   (double)args.P[i].Pos[1],
                                   (double)args.P[i].Pos[2]};
             mode_b_local_neighbor_walk(pos_arr, h_q, neighbor_type_mask,
-                                       Spec::search_mode, Spec::radius_policy,
+                                       Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
                                        cands, jscale);
         }
         return;
@@ -666,7 +666,7 @@ static void collect_candidates_pre_drift(const neighbor_loop_args& args,
                               (double)args.P[i].Pos[1],
                               (double)args.P[i].Pos[2]};
         mode_b_local_neighbor_walk(pos_arr, h_q, neighbor_type_mask,
-                                    Spec::search_mode, Spec::radius_policy,
+                                    Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
                                     cands, jscale);
     }
 }
@@ -729,12 +729,12 @@ static void collect_candidates_for_remote_queries(
             double pos_arr[3] = {(double)active.pos[0], (double)active.pos[1], (double)active.pos[2]};
             if(peer_nnodes[k] > 0) {
                 mode_b_walk_from_start_nodes(pos_arr, h_q, neighbor_type_mask,
-                                             Spec::search_mode, Spec::radius_policy,
+                                             Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
                                              &peer_nodelist_flat[(size_t)k * NODELISTLENGTH],
                                              peer_nnodes[k], cands, jscale);
             } else {
                 mode_b_local_neighbor_walk(pos_arr, h_q, neighbor_type_mask,
-                                            Spec::search_mode, Spec::radius_policy,
+                                            Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
                                             cands, jscale);
             }
         }
@@ -751,7 +751,7 @@ static void collect_candidates_for_remote_queries(
         if(peer_nnodes[k] > 0) {
             /* Targeted query: bounded resume from the exported start-nodes. */
             mode_b_walk_from_start_nodes(pos_arr, h_q, neighbor_type_mask,
-                                         Spec::search_mode, Spec::radius_policy,
+                                         Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
                                          &peer_nodelist_flat[(size_t)k * NODELISTLENGTH],
                                          peer_nnodes[k], cands, jscale);
         } else {
@@ -759,7 +759,7 @@ static void collect_candidates_for_remote_queries(
              * path (uncovered radius policy) — full local
              * walk from root (the prior broadcast behavior). */
             mode_b_local_neighbor_walk(pos_arr, h_q, neighbor_type_mask,
-                                        Spec::search_mode, Spec::radius_policy,
+                                        Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
                                         cands, jscale);
         }
     }
@@ -780,8 +780,12 @@ static void drift_and_filter_candidates(std::vector<std::vector<int>>& per_activ
                                         QueryAt query_at)
 {
     const double jscale = nlr_spec_symmetric_j_radius_scale<Spec>();
+    const mode_b_radius_policy_t rpol = nlr_spec_modeb_sym_step_cache_policy_v<Spec>;
     const size_t n_queries = per_active_cands.size();
     if(n_queries == 0) return;
+    size_t total_cands = 0;
+    for(size_t aa = 0; aa < n_queries; aa++) {total_cands += per_active_cands[aa].size();}
+    if(total_cands == 0) return;
     std::vector<double> queries(4 * n_queries);   /* pos[3], h_q per query */
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n_queries))
@@ -791,15 +795,19 @@ static void drift_and_filter_candidates(std::vector<std::vector<int>>& per_activ
         query_at((int)aa, &queries[4 * aa], queries[4 * aa + 3]);
     }
     if(mode_b_drift_distinct_candidates(per_active_cands) == 0) {
-        const int chunk = gizmo_omp_particle_chunk((long long)n_queries);
+        const int nthr = std::max(1, gizmo_host_thread_count());
+        const int chunk = (n_queries < (size_t)(4 * nthr)) ? 1 : gizmo_omp_particle_chunk((long long)n_queries);
+        const bool filter_omp = (n_queries >= 2) &&
+            (gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, (long long)n_queries) ||
+             gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)total_cands));
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, chunk) if(gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, (long long)n_queries))
+#pragma omp parallel for schedule(dynamic, chunk) if(filter_omp)
 #endif
         for(size_t aa = 0; aa < n_queries; aa++) {
             std::vector<int>& v = per_active_cands[aa];
             if(v.empty()) continue;
             mode_b_filter_candidates_post_drift(&queries[4 * aa], queries[4 * aa + 3], neighbor_type_mask,
-                                                Spec::search_mode, Spec::radius_policy, jscale, v);
+                                                Spec::search_mode, rpol, jscale, v);
         }
     } else {
         /* OOM fallback: drift + dirty-mark + filter atomically per query without partial state. */
@@ -807,7 +815,7 @@ static void drift_and_filter_candidates(std::vector<std::vector<int>>& per_activ
             std::vector<int>& v = per_active_cands[aa];
             if(v.empty()) continue;
             mode_b_drift_and_filter_candidates(&queries[4 * aa], queries[4 * aa + 3], neighbor_type_mask,
-                                               Spec::search_mode, Spec::radius_policy, jscale, v);
+                                               Spec::search_mode, rpol, jscale, v);
         }
     }
 }
@@ -1706,6 +1714,7 @@ struct NlrModeBSymStepCache {
     double                 jscale             = 0.0;
     std::vector<int>       active_indices;
     std::vector<int>       subgroup_slots;
+    std::vector<std::pair<int, int>> sorted_idx_slot;
     NlrModeBFixedIterCache cache;
 
     void invalidate() {
@@ -1718,21 +1727,59 @@ struct NlrModeBSymStepCache {
         epoch++;
         std::vector<int>().swap(active_indices);
         std::vector<int>().swap(subgroup_slots);
+        std::vector<std::pair<int, int>>().swap(sorted_idx_slot);
         cache.release();
     }
 
-    bool matches(integertime ti, int nloc, int nt, unsigned int tbm,
-                 mode_b_radius_policy_t rpol, double js,
-                 const int *alist, int n) const
+    bool matches_meta(integertime ti, int nloc, int nt, unsigned int tbm,
+                      mode_b_radius_policy_t rpol, double js) const
     {
-        if(!valid || ti_current != ti || num_local != nloc || ntask != nt ||
-           neighbor_type_mask != tbm || radius_policy != rpol || jscale != js ||
-           (int)active_indices.size() != n || cache.num_slots != n) {
-            return false;
+        return valid && ti_current == ti && num_local == nloc && ntask == nt &&
+               neighbor_type_mask == tbm && radius_policy == rpol && jscale == js &&
+               cache.num_slots == (int)active_indices.size();
+    }
+
+    /* Map consumer active_list[0..n) onto cached producer slots by particle index.
+     * Returns true iff step/topology metadata matches. On exact active-list match,
+     * leaves out_slots empty (caller uses subgroup_slots.data()) and sets *out_n_mapped = n.
+     * On subset/reordered match, fills out_slots[aa] with producer slot or -1 on miss;
+     * mapped slots still require bit-identical (pos, h_search) in iter_cache->is_hit(). */
+    bool project_slots(integertime ti, int nloc, int nt, unsigned int tbm,
+                       mode_b_radius_policy_t rpol, double js,
+                       const int *alist, int n,
+                       std::vector<int>& out_slots, int *out_n_mapped)
+    {
+        out_slots.clear();
+        if(out_n_mapped) {*out_n_mapped = 0;}
+        if(!matches_meta(ti, nloc, nt, tbm, rpol, js)) {return false;}
+        if(n == (int)active_indices.size() &&
+           (n == 0 || std::memcmp(active_indices.data(), alist, (size_t)n * sizeof(int)) == 0)) {
+            if(out_n_mapped) {*out_n_mapped = n;}
+            return true;
         }
-        if(n > 0 && std::memcmp(active_indices.data(), alist, (size_t)n * sizeof(int)) != 0) {
-            return false;
+        if(n <= 0 || !alist || active_indices.empty()) {return true;}
+        if(sorted_idx_slot.size() != active_indices.size()) {
+            sorted_idx_slot.resize(active_indices.size());
+            for(size_t s = 0; s < active_indices.size(); s++) {
+                sorted_idx_slot[s] = {active_indices[s], (int)s};
+            }
+            std::sort(sorted_idx_slot.begin(), sorted_idx_slot.end(),
+                      [](const std::pair<int, int>& a, const std::pair<int, int>& b) {
+                          return a.first < b.first;
+                      });
         }
+        out_slots.assign((size_t)n, -1);
+        int mapped = 0;
+        for(int aa = 0; aa < n; aa++) {
+            const int pidx = alist[aa];
+            auto it = std::lower_bound(sorted_idx_slot.begin(), sorted_idx_slot.end(), pidx,
+                                       [](const std::pair<int, int>& e, int key) {return e.first < key;});
+            if(it != sorted_idx_slot.end() && it->first == pidx) {
+                out_slots[(size_t)aa] = it->second;
+                mapped++;
+            }
+        }
+        if(out_n_mapped) {*out_n_mapped = mapped;}
         return true;
     }
 
@@ -1741,6 +1788,7 @@ struct NlrModeBSymStepCache {
                             const int *alist, int n)
     {
         valid = false;
+        sorted_idx_slot.clear();
         if(n <= 0 || !alist) {
             cache.release();
             return false;
@@ -1754,6 +1802,7 @@ struct NlrModeBSymStepCache {
         if(active_indices.capacity() < n_u || (active_indices.capacity() > n_u * 2u && active_indices.capacity() * sizeof(int) > (2u << 20))) {
             std::vector<int>().swap(active_indices);
             std::vector<int>().swap(subgroup_slots);
+            std::vector<std::pair<int, int>>().swap(sorted_idx_slot);
             active_indices.reserve(n_u);
             subgroup_slots.reserve(n_u);
         }
@@ -2026,7 +2075,7 @@ static void mode_b_remote_evaluate_into_buffer(
                     std::vector<int>* cand_ptr = &cand_self_tree[mi];
                     if(cand_ptr->capacity() == 0) cand_ptr->reserve(64);
                     mode_b_walk_and_export(pos_arr, h_q, neighbor_type_mask,
-                                            Spec::search_mode, Spec::radius_policy,
+                                            Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
                                             cand_ptr, topleaf_map, sink, jscale);
                     for(int p : sink.sorted_touched_peers()) {
                         if(p == rank) continue;
@@ -2074,7 +2123,7 @@ static void mode_b_remote_evaluate_into_buffer(
                     std::vector<int>* cand_ptr = &cand_self_tree[mi];
                     if(cand_ptr->capacity() == 0) cand_ptr->reserve(64);
                     mode_b_walk_and_export(pos_arr, h_q, neighbor_type_mask,
-                                            Spec::search_mode, Spec::radius_policy,
+                                            Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
                                             cand_ptr, topleaf_map, export_sink, jscale);
                     /* stage this active's per-peer exports into the CSR */
                     for(int p : export_sink.sorted_touched_peers()) {
@@ -2398,17 +2447,19 @@ static void mode_b_remote_evaluate_into_buffer(
                     constexpr bool kSymPeerCacheSpec =
                         nlr_spec_modeb_sym_step_cache_producer_v<Spec> ||
                         nlr_spec_modeb_sym_step_cache_consumer_v<Spec>;
-                    int env_cache_slot = -1;
-                    if(n_chunks == 1) {
+                    const bool sym_key_ok = kSymPeerCacheSpec &&
+                        args.active_list != nullptr &&
+                        args.active_list[aa] >= 0 &&
+                        args.active_list[aa] < (1 << 26) &&
+                        (n_chunks == 1 || ((from_cache || populate_cache) && n_chunks <= 16));
+                    int chunk_idx = 0;
+                    for(int c = 0; c < nn; c += NODELISTLENGTH, chunk_idx++) {
+                        int env_cache_slot = -1;
                         if(use_envelope && subgroup_slots != nullptr) {
-                            env_cache_slot = subgroup_slots[aa];
-                        } else if constexpr (kSymPeerCacheSpec) {
-                            if(args.active_list != nullptr) {
-                                env_cache_slot = args.active_list[aa];
-                            }
+                            if(n_chunks == 1) {env_cache_slot = subgroup_slots[aa];}
+                        } else if(sym_key_ok) {
+                            env_cache_slot = (args.active_list[aa] << 4) | chunk_idx;
                         }
-                    }
-                    for(int c = 0; c < nn; c += NODELISTLENGTH) {
                         Envelope env;
                         env.origin_slot = aa;
                         env.origin_rank = rank;
@@ -2675,12 +2726,15 @@ static void run_mode_b_remote_impl(const neighbor_loop_args& args, const double 
     /* Cross-call Mode-B symmetric neighborhood cache (opt-in per Spec). */
     constexpr bool kSymCacheProducer = nlr_spec_modeb_sym_step_cache_producer_v<Spec>;
     constexpr bool kSymCacheConsumer = nlr_spec_modeb_sym_step_cache_consumer_v<Spec>;
+    constexpr bool kSymCacheTopoInv  = nlr_spec_modeb_sym_step_cache_topology_invariant_v<Spec>;
+    constexpr mode_b_radius_policy_t kCachePolicy = nlr_spec_modeb_sym_step_cache_policy_v<Spec>;
     static_assert(!kSymCacheProducer ||
                   (Spec::search_mode == MODE_B_SEARCH_SYMMETRIC &&
                    Spec::write_pattern == WritePattern::ActiveReduceOnly &&
-                   nlr_spec_modeb_eval_omp<Spec>() == ModeBEvalOMP::BitwiseReadonly &&
-                   !Spec::uses_ghost_writeback),
-                  "mode_b_sym_step_cache_producer requires a symmetric BitwiseReadonly ActiveReduceOnly Spec without ghost writeback");
+                   (kSymCacheTopoInv ||
+                    (nlr_spec_modeb_eval_omp<Spec>() == ModeBEvalOMP::BitwiseReadonly &&
+                     !Spec::uses_ghost_writeback))),
+                  "mode_b_sym_step_cache_producer requires a symmetric ActiveReduceOnly Spec that is BitwiseReadonly (no writeback) or explicitly topology-invariant");
     static_assert(!kSymCacheConsumer || (Spec::search_mode == MODE_B_SEARCH_SYMMETRIC),
                   "mode_b_sym_step_cache_consumer requires MODE_B_SEARCH_SYMMETRIC");
 
@@ -2698,6 +2752,7 @@ static void run_mode_b_remote_impl(const neighbor_loop_args& args, const double 
     const unsigned int eff_tbm = nlr_effective_neighbor_type_mask(args, Spec::neighbor_type_mask);
     NlrModeBFixedIterCache *sym_cache_ptr = nullptr;
     const int *sym_slots_ptr = nullptr;
+    std::vector<int> sym_projected_slots;
     bool sym_populate = true;
     bool sym_producer_armed = false;
     uint64_t sym_start_epoch = 0;
@@ -2707,24 +2762,37 @@ static void run_mode_b_remote_impl(const neighbor_loop_args& args, const double 
     uint64_t sym_peer_start_epoch = 0;
 
     if constexpr (kSymCacheProducer || kSymCacheConsumer) {
-        if(args.active_call_slot == nullptr && NTask > 1) {
+        if(args.active_call_slot == nullptr) {
             const integertime cur_ti = All.Ti_Current;
             const int cur_nloc = ghost_get_num_local();
             const double cur_jscale = nlr_spec_symmetric_j_radius_scale<Spec>();
             if(N > 0 && args.active_list != nullptr) {
-                const bool matched = g_nlr_mode_b_sym_step_cache.matches(
-                    cur_ti, cur_nloc, NTask, eff_tbm, Spec::radius_policy, cur_jscale,
-                    args.active_list, N);
-                if constexpr (kSymCacheProducer) {
+                int n_mapped = 0;
+                const bool meta_matched = g_nlr_mode_b_sym_step_cache.project_slots(
+                    cur_ti, cur_nloc, NTask, eff_tbm, kCachePolicy, cur_jscale,
+                    args.active_list, N, sym_projected_slots, &n_mapped);
+                if constexpr (kSymCacheProducer && !kSymCacheConsumer) {
                     sym_start_epoch = g_nlr_mode_b_sym_step_cache.epoch;
-                    if(matched) {
-                        g_nlr_mode_b_sym_step_cache.valid = false;
+                    if(g_nlr_mode_b_sym_step_cache.reset_for_producer(
+                           cur_ti, cur_nloc, NTask, eff_tbm, kCachePolicy, cur_jscale,
+                           args.active_list, N)) {
                         sym_cache_ptr = &g_nlr_mode_b_sym_step_cache.cache;
                         sym_slots_ptr = g_nlr_mode_b_sym_step_cache.subgroup_slots.data();
                         sym_populate = true;
                         sym_producer_armed = true;
+                    }
+                } else if constexpr (kSymCacheProducer && kSymCacheConsumer) {
+                    sym_start_epoch = g_nlr_mode_b_sym_step_cache.epoch;
+                    if(meta_matched && n_mapped > 0) {
+                        g_nlr_mode_b_sym_step_cache.valid = false;
+                        sym_cache_ptr = &g_nlr_mode_b_sym_step_cache.cache;
+                        sym_slots_ptr = sym_projected_slots.empty()
+                            ? g_nlr_mode_b_sym_step_cache.subgroup_slots.data()
+                            : sym_projected_slots.data();
+                        sym_populate = true;
+                        sym_producer_armed = true;
                     } else if(g_nlr_mode_b_sym_step_cache.reset_for_producer(
-                                  cur_ti, cur_nloc, NTask, eff_tbm, Spec::radius_policy, cur_jscale,
+                                  cur_ti, cur_nloc, NTask, eff_tbm, kCachePolicy, cur_jscale,
                                   args.active_list, N)) {
                         sym_cache_ptr = &g_nlr_mode_b_sym_step_cache.cache;
                         sym_slots_ptr = g_nlr_mode_b_sym_step_cache.subgroup_slots.data();
@@ -2732,43 +2800,47 @@ static void run_mode_b_remote_impl(const neighbor_loop_args& args, const double 
                         sym_producer_armed = true;
                     }
                 } else {
-                    if(matched) {
+                    if(meta_matched && n_mapped > 0) {
                         sym_cache_ptr = &g_nlr_mode_b_sym_step_cache.cache;
-                        sym_slots_ptr = g_nlr_mode_b_sym_step_cache.subgroup_slots.data();
+                        sym_slots_ptr = sym_projected_slots.empty()
+                            ? g_nlr_mode_b_sym_step_cache.subgroup_slots.data()
+                            : sym_projected_slots.data();
                         sym_populate = false;
                     }
                 }
-            } else if constexpr (kSymCacheProducer) {
+            } else if constexpr (kSymCacheProducer && !kSymCacheConsumer) {
                 g_nlr_mode_b_sym_step_cache.invalidate();
             }
 
-            /* Independent receiver-side symmetric candidate cache: armed on every
-             * rank regardless of local N == 0 so idle ranks still reuse local
-             * candidate walks for incoming remote queries across the corridor. */
-            const bool peer_matched = g_nlr_mode_b_sym_peer_cache.matches(
-                cur_ti, cur_nloc, NTask, eff_tbm, Spec::radius_policy, cur_jscale);
-            if constexpr (kSymCacheProducer && !kSymCacheConsumer) {
-                sym_peer_start_epoch = g_nlr_mode_b_sym_peer_cache.epoch;
-                g_nlr_mode_b_sym_peer_cache.reset_for_producer(
-                    cur_ti, cur_nloc, NTask, eff_tbm, Spec::radius_policy, cur_jscale);
-                sym_peer_cache_ptr = &g_nlr_mode_b_sym_peer_cache.cache;
-                sym_peer_populate = true;
-                sym_peer_producer_armed = true;
-            } else if constexpr (kSymCacheProducer && kSymCacheConsumer) {
-                sym_peer_start_epoch = g_nlr_mode_b_sym_peer_cache.epoch;
-                if(peer_matched) {
-                    g_nlr_mode_b_sym_peer_cache.valid = false;
-                } else {
+            if(NTask > 1) {
+                /* Independent receiver-side symmetric candidate cache: armed on every
+                 * rank regardless of local N == 0 so idle ranks still reuse local
+                 * candidate walks for incoming remote queries across the corridor. */
+                const bool peer_matched = g_nlr_mode_b_sym_peer_cache.matches(
+                    cur_ti, cur_nloc, NTask, eff_tbm, kCachePolicy, cur_jscale);
+                if constexpr (kSymCacheProducer && !kSymCacheConsumer) {
+                    sym_peer_start_epoch = g_nlr_mode_b_sym_peer_cache.epoch;
                     g_nlr_mode_b_sym_peer_cache.reset_for_producer(
-                        cur_ti, cur_nloc, NTask, eff_tbm, Spec::radius_policy, cur_jscale);
-                }
-                sym_peer_cache_ptr = &g_nlr_mode_b_sym_peer_cache.cache;
-                sym_peer_populate = true;
-                sym_peer_producer_armed = true;
-            } else {
-                if(peer_matched) {
+                        cur_ti, cur_nloc, NTask, eff_tbm, kCachePolicy, cur_jscale);
                     sym_peer_cache_ptr = &g_nlr_mode_b_sym_peer_cache.cache;
-                    sym_peer_populate = false;
+                    sym_peer_populate = true;
+                    sym_peer_producer_armed = true;
+                } else if constexpr (kSymCacheProducer && kSymCacheConsumer) {
+                    sym_peer_start_epoch = g_nlr_mode_b_sym_peer_cache.epoch;
+                    if(peer_matched) {
+                        g_nlr_mode_b_sym_peer_cache.valid = false;
+                    } else {
+                        g_nlr_mode_b_sym_peer_cache.reset_for_producer(
+                            cur_ti, cur_nloc, NTask, eff_tbm, kCachePolicy, cur_jscale);
+                    }
+                    sym_peer_cache_ptr = &g_nlr_mode_b_sym_peer_cache.cache;
+                    sym_peer_populate = true;
+                    sym_peer_producer_armed = true;
+                } else {
+                    if(peer_matched) {
+                        sym_peer_cache_ptr = &g_nlr_mode_b_sym_peer_cache.cache;
+                        sym_peer_populate = false;
+                    }
                 }
             }
         }

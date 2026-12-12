@@ -976,6 +976,33 @@ template <typename Spec>
 constexpr bool nlr_spec_modeb_sym_step_cache_consumer_v =
     nlr_spec_modeb_sym_step_cache_consumer<Spec>::value;
 
+template <typename Spec, typename = void>
+struct nlr_spec_modeb_sym_step_cache_topology_invariant : std::false_type {};
+
+template <typename Spec>
+struct nlr_spec_modeb_sym_step_cache_topology_invariant<
+    Spec, std::void_t<decltype(Spec::mode_b_sym_step_cache_topology_invariant)>>
+    : std::integral_constant<bool, Spec::mode_b_sym_step_cache_topology_invariant> {};
+
+template <typename Spec>
+constexpr bool nlr_spec_modeb_sym_step_cache_topology_invariant_v =
+    nlr_spec_modeb_sym_step_cache_topology_invariant<Spec>::value;
+
+template <typename Spec, typename = void>
+struct nlr_spec_modeb_sym_step_cache_policy {
+    static constexpr mode_b_radius_policy_t value = Spec::radius_policy;
+};
+
+template <typename Spec>
+struct nlr_spec_modeb_sym_step_cache_policy<
+    Spec, std::void_t<decltype(Spec::mode_b_sym_step_cache_policy)>> {
+    static constexpr mode_b_radius_policy_t value = Spec::mode_b_sym_step_cache_policy;
+};
+
+template <typename Spec>
+constexpr mode_b_radius_policy_t nlr_spec_modeb_sym_step_cache_policy_v =
+    nlr_spec_modeb_sym_step_cache_policy<Spec>::value;
+
 /* Optional per-iteration active-filter hook for iterative multi-mode Specs
  * (e.g. MechFBSpec, where a superset of stars shares one CSR/cache across
  * 3-6 modes, but modes 0/2 only activate ~1% of stars).

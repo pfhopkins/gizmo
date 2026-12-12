@@ -40,6 +40,9 @@
 #include "../mesh/neighbor_loop_runner.h"
 #include "../mesh/neighbor_list.h"            /* gizmo_sym_* — still maintained for hydro_force */
 #include "hydro_corridor.h"                   /* mode + external_csr accessors */
+#ifdef TRANSPORT_SUBCYCLE
+#include "../core/transport_subcycle.h"
+#endif
 #include "compute_finitevol_faces_functions.h"
 #include "gradients_loop.h"
 #ifdef TURB_DIFF_DYNAMIC
@@ -628,7 +631,12 @@ void hydro_transport_gradients_refresh(int n_rows)
     }
 
     nlr_external_csr csr;
-    gizmo_sym_external_csr_view(&csr, g_transport_grad_query_radii, "transport sub-steps", nullptr, n_rows);
+    struct gpu_neighbor_list_t tsub_dev_csr = {};
+    const int64_t tsub_pairs_now = (n_rows > 0 && gizmo_sym_neighbor_list.offsets)
+        ? gizmo_sym_neighbor_list.offsets[n_rows] : 0;
+    const struct gpu_neighbor_list_t *tsub_dev_view =
+        transport_subcycle_gpu_device_csr_view(n_rows, tsub_pairs_now, &tsub_dev_csr);
+    gizmo_sym_external_csr_view(&csr, g_transport_grad_query_radii, "transport sub-steps", tsub_dev_view, n_rows);
     TransportGradientsAux aux;
     aux.passer = passer;
     neighbor_loop_args args = nlr_default_args();
@@ -1106,7 +1114,7 @@ void hydro_gradient_calc(void)
     const int *active_list_data = ActiveParticleList.data();
 #ifdef _OPENMP
     const int grad_chunk = gizmo_omp_particle_chunk((long long) n_active_total);
-#pragma omp parallel for schedule(dynamic, grad_chunk)
+#pragma omp parallel for schedule(dynamic, grad_chunk) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_active_total))
 #endif
     for(int aa = 0; aa < n_active_total; aa++) {
         int i = active_list_data[aa];

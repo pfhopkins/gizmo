@@ -78,6 +78,9 @@ GIZMO_GPU_FUNCTION double evaluate_NH_from_GradRho(const Vec3<MyFloat>& gradrho,
 KOKKOS_FUNCTION double gas_dust_heating_coeff(int i, double T, double Tdust, struct particle_data *pp, struct gas_cell_data *cell);
 #include "../radiation/rt_functions.h"
 #include "../core/proto.h"
+#ifdef TRANSPORT_SUBCYCLE
+#include "../core/transport_subcycle.h"  /* transport_subcycle_gpu_release at shutdown */
+#endif
 #include "../sidm/dm_fluid_functions.h"      /* set_dark_eos_pressure (called from set_eos_pressure_impl above; also pulled via eos_functions.h transitively but explicit is clearer) */
 #include "../sidm/dm_cooling_functions.h"    /* HYDRO_MULTIFLUID_DM_COOLING cooling chain + do_dark_cooling_for_particle (DMCoolTables defined above) */
 #include "./cooling.h"
@@ -2817,15 +2820,7 @@ static KOKKOS_INLINE_FUNCTION double molecfrac_rootfind_function(double fH2, dou
 /* Calculates the coefficient for gas-dust collisional heat transfer, such that LambdaDust = gas_dust_heating_coeff * (T-Tdust) in erg cm^3 s^-1. */
 KOKKOS_FUNCTION double gas_dust_heating_coeff(int i, double T, double Tdust, struct particle_data *pp, struct gas_cell_data *cell)
 {
-    double Z_sol=1;
-#ifdef METALS
-    if(i>=0) {Z_sol = pp[i].Metallicity[0]/All.SolarAbundances[0];}
-#endif
-    double fdust = return_dust_to_metals_ratio_vs_solar(i,Tdust, pp, cell); // accounting for dust destruction; we avoid calling the function for this because it can create a circular dependency
-#if !defined(GALSF_ISMDUSTCHEM_MODEL)
-    if(T>3.e5) {double dx=(T-3.e5)/2.e5; fdust *= exp(-DMIN(dx*dx,40.));} /* grains are sputtered in hot gas: without an explicit dust model, cut the coupling off above ~3e5 K. Here, not only in the gas cooling term, so the dust-temperature solves see the same coupling */
-#endif
-    return 1.116e-32 * sqrt(T)*(1.-0.8*exp(-75./T)) * Z_sol * fdust;  // Meijerink & Spaans 2005; Hollenbach & McKee 1979,1989. Assumes 10 Angstrom minimum grain size.
+    return gas_dust_heating_coeff_impl(i, T, Tdust, pp, cell);
 }
 
 /* Computes the normalized FUV flux in Habing units G0 
@@ -3370,6 +3365,10 @@ void gizmo_kokkos_finalize(void)
     nlr_mode_d_packet_workspace_release();
     nlr_mode_b_sym_step_cache_release();
     nlr_mode_a_hbm_mirror_release();
+#ifdef TRANSPORT_SUBCYCLE
+    transport_subcycle_gpu_release();
+#endif
+    gpu_kicks_release();
     gx_top_leaf_map_release();
     gx_motion_target_release();
     force_tree_release_retained();

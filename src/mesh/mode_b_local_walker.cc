@@ -1074,9 +1074,51 @@ void mode_b_filter_candidates_post_drift(const double pos[3],
                                          double j_reach_scale,
                                          std::vector<int>& cands)
 {
-    if(cands.empty()) return;
+    const size_t n = cands.size();
+    if(n == 0) return;
+#ifdef _OPENMP
+    if(!omp_in_parallel() && n >= 8192 &&
+       gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n)) {
+        const int nthr = std::max(1, gizmo_host_thread_count());
+        std::vector<std::vector<int>> per_t((size_t)nthr);
+        int oom = 0;
+#pragma omp parallel num_threads(nthr)
+        {
+            const int tid = omp_get_thread_num();
+            const size_t lo = (n * (size_t)tid) / (size_t)nthr;
+            const size_t hi = (n * (size_t)(tid + 1)) / (size_t)nthr;
+            std::vector<int> mine;
+            try {
+                mine.reserve((hi - lo) / 4 + 16);
+                for(size_t k = lo; k < hi; k++) {
+                    const int j = cands[k];
+                    if(particle_passes(j, pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale)) {
+                        mine.push_back(j);
+                    }
+                }
+            } catch(const std::bad_alloc &) {
+                __atomic_store_n(&oom, 1, __ATOMIC_RELAXED);
+            }
+            per_t[(size_t)tid].swap(mine);
+        }
+        if(!oom) {
+            std::vector<size_t> off((size_t)nthr + 1, 0);
+            for(int t = 0; t < nthr; t++) {off[(size_t)t + 1] = off[(size_t)t] + per_t[(size_t)t].size();}
+            const size_t n_kept = off[(size_t)nthr];
+            if(n_kept > 0) {
+#pragma omp parallel for schedule(static) num_threads(nthr) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n_kept))
+                for(int t = 0; t < nthr; t++) {
+                    const std::vector<int>& v = per_t[(size_t)t];
+                    if(!v.empty()) memcpy(cands.data() + off[(size_t)t], v.data(), v.size() * sizeof(int));
+                }
+            }
+            cands.resize(n_kept);
+            return;
+        }
+    }
+#endif
     size_t n_kept = 0;
-    for(size_t k = 0; k < cands.size(); k++) {
+    for(size_t k = 0; k < n; k++) {
         const int j = cands[k];
         if(particle_passes(j, pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale)) {cands[n_kept++] = j;}
     }
@@ -1095,12 +1137,24 @@ int mode_b_drift_distinct_candidates(const std::vector<std::vector<int>>& per_ac
     if(n_queries == 0) return 0;
     const int num_local = ghost_get_num_local();
     if(num_local <= 0) return 0;
+    size_t total_cands = 0;
+    for(size_t aa = 0; aa < n_queries; aa++) {total_cands += per_active_cands[aa].size();}
+    if(total_cands == 0) return 0;
     const integertime time1 = All.Ti_Current;
     std::vector<int> drifted;
     try {
 #ifdef _OPENMP
-        if(gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, (long long)n_queries)) {
+        const bool use_omp =
+            gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, (long long)n_queries) ||
+            gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)total_cands);
+        if(use_omp) {
             const int nthr = std::max(1, gizmo_host_thread_count());
+            const bool split_by_cand = (n_queries < (size_t)(2 * nthr)) && (total_cands >= 4096u);
+            std::vector<size_t> q_off;
+            if(split_by_cand) {
+                q_off.resize(n_queries + 1, 0);
+                for(size_t aa = 0; aa < n_queries; aa++) {q_off[aa + 1] = q_off[aa] + per_active_cands[aa].size();}
+            }
             const int chunk = gizmo_omp_particle_chunk((long long)n_queries);
             std::vector<std::vector<int>> per_t((size_t)nthr);
             std::vector<std::vector<int>> buckets((size_t)nthr);
@@ -1109,18 +1163,45 @@ int mode_b_drift_distinct_candidates(const std::vector<std::vector<int>>& per_ac
             {
                 const int tid = omp_get_thread_num();
                 std::vector<int> mine;
+                if(split_by_cand) {
+                    const size_t c_lo = (total_cands * (size_t)tid) / (size_t)nthr;
+                    const size_t c_hi = (total_cands * (size_t)(tid + 1)) / (size_t)nthr;
+                    if(c_lo < c_hi) {
+                        size_t aa = (size_t)(std::upper_bound(q_off.begin(), q_off.end(), c_lo) - q_off.begin()) - 1u;
+                        size_t pos_c = c_lo;
+                        while(pos_c < c_hi && aa < n_queries && !__atomic_load_n(&oom, __ATOMIC_RELAXED)) {
+                            const std::vector<int>& v = per_active_cands[aa];
+                            const size_t k_start = pos_c - q_off[aa];
+                            const size_t k_end = std::min(v.size(), c_hi - q_off[aa]);
+                            for(size_t k = k_start; k < k_end; k++) {
+                                const int j = v[k];
+                                if(j >= 0 && j < num_local && P[j].Ti_current != time1) {
+                                    try {
+                                        mine.push_back(j);
+                                    } catch(const std::bad_alloc &) {
+                                        __atomic_store_n(&oom, 1, __ATOMIC_RELAXED);
+                                        break;
+                                    }
+                                }
+                            }
+                            pos_c = q_off[aa] + k_end;
+                            aa++;
+                        }
+                    }
+                } else {
 #pragma omp for schedule(dynamic, chunk)
-                for(size_t aa = 0; aa < n_queries; aa++) {
-                    if(__atomic_load_n(&oom, __ATOMIC_RELAXED)) continue;
-                    const std::vector<int>& v = per_active_cands[aa];
-                    for(size_t k = 0; k < v.size(); k++) {
-                        const int j = v[k];
-                        if(j >= 0 && j < num_local && P[j].Ti_current != time1) {
-                            try {
-                                mine.push_back(j);
-                            } catch(const std::bad_alloc &) {
-                                __atomic_store_n(&oom, 1, __ATOMIC_RELAXED);
-                                break;
+                    for(size_t aa = 0; aa < n_queries; aa++) {
+                        if(__atomic_load_n(&oom, __ATOMIC_RELAXED)) continue;
+                        const std::vector<int>& v = per_active_cands[aa];
+                        for(size_t k = 0; k < v.size(); k++) {
+                            const int j = v[k];
+                            if(j >= 0 && j < num_local && P[j].Ti_current != time1) {
+                                try {
+                                    mine.push_back(j);
+                                } catch(const std::bad_alloc &) {
+                                    __atomic_store_n(&oom, 1, __ATOMIC_RELAXED);
+                                    break;
+                                }
                             }
                         }
                     }

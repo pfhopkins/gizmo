@@ -267,7 +267,7 @@ double dust_dEdt(int i, double T, double Tdust, double dust_absorption_rate, dou
     double fac_emission = 4.*5.67e-5/(UNIT_PRESSURE_IN_CGS*UNIT_VEL_IN_CGS)*cell[i].Density*All.cf_a3inv; // in code units
     double LambdaDust_fac = 0;
 #ifdef COOLING
-    if(T>0) {LambdaDust_fac = gas_dust_heating_coeff(i,T,Tdust, pp, cell) * nHcgs * nHcgs /(UNIT_PRESSURE_IN_CGS/UNIT_TIME_IN_CGS);}
+    if(T>0) {LambdaDust_fac = gas_dust_heating_coeff_impl(i,T,Tdust, pp, cell) * nHcgs * nHcgs /(UNIT_PRESSURE_IN_CGS/UNIT_TIME_IN_CGS);}
 #endif
     double kappa_emission = rt_kappa_adaptive_IR_band(i, Tdust, Tdust, 1, 1, pp, cell);
     double dust_emission = fac_emission * kappa_emission * pow(Tdust,4);
@@ -308,7 +308,7 @@ double rt_eqm_dust_temp(int i, double T, double dust_absorption_rate, struct par
     Tdust_guess = DMAX(Tdust_guess, sqrt(sqrt(dust_absorption_rate / (rho_c_arad_fac * (5.*UNIT_SURFDEN_IN_CGS) * Zfac)))); // account for how opacity tops out around 5 Z cm^2/g
 #ifdef COOLING // account for gas-dust coupling
     double nHcgs = HYDROGEN_MASSFRAC * UNIT_DENSITY_IN_CGS * cell[i].Density * All.cf_a3inv / PROTONMASS_CGS;    /* hydrogen number dens in cgs units */
-    double LambdaDust_fac = gas_dust_heating_coeff(i,T,Tdust_guess, pp, cell) * nHcgs * nHcgs /(UNIT_PRESSURE_IN_CGS/UNIT_TIME_IN_CGS);
+    double LambdaDust_fac = gas_dust_heating_coeff_impl(i,T,Tdust_guess, pp, cell) * nHcgs * nHcgs /(UNIT_PRESSURE_IN_CGS/UNIT_TIME_IN_CGS);
     double Tdust_coupled = T - rho_c_arad_fac * rt_kappa_adaptive_IR_band(i,T,T,1,0, pp, cell) * pow(T,4) / (LambdaDust_fac+MIN_REAL_NUMBER); // bound for the gas-dust coupled regime assuming T ~ Td
     Tdust_guess = DMAX(Tdust_coupled, Tdust_guess);
 #endif
@@ -806,7 +806,7 @@ double dust_dE_cooling_with_precomp(int i, double Tgas, double Tdust, double* Td
 {
     double alpha_gd = 0;
 #ifdef COOLING
-    alpha_gd = gas_dust_heating_coeff(i, Tgas, Tdust, pp, cell);
+    alpha_gd = gas_dust_heating_coeff_impl(i, Tgas, Tdust, pp, cell);
 #endif
     double LambdaDust = alpha_gd * (Tgas - Tdust);
     double de_IR_dust = LambdaDust * pre.lambda_to_dErad; // equates to *net* emission of radiation by dust (emission - absorption)
@@ -905,7 +905,7 @@ double rt_ir_lambdadust(int i, double T, struct particle_data *pp, struct gas_ce
     }
     double LambdaDust = 0;
 #ifdef COOLING
-    LambdaDust = gas_dust_heating_coeff(i,T,Tdust, pp, cell) * (T-Tdust);
+    LambdaDust = gas_dust_heating_coeff_impl(i,T,Tdust, pp, cell) * (T-Tdust);
 #endif
     cell[i].Lambda_RadiativeCooling_toRHDBins[RT_FREQ_BIN_INFRARED] += LambdaDust;
     cell[i].Dust_Temperature = Tdust;
