@@ -396,9 +396,6 @@ void mechanical_fb_calc_toplevel(void)
 #endif
         mechfb_run_iterative(nl_active, num_active,
                               LocalGasMechFBInfoTemp, N_gas);
-#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM)
-        single_star_feedback_finalize(nl_active, num_active); /* remnant = table, or the supernova stays pending */
-#endif
         myfree(nl_active);
     }
 

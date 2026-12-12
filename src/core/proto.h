@@ -1247,7 +1247,7 @@ double single_star_eventrates(int i, double dt);
 void single_star_events_open(void);
 void single_star_particle2in(struct addFB_evaluate_data_in_ *in, int i, int fb_loop_iteration);
 void single_star_feedback_prepare(const int *list, int n);
-void single_star_feedback_finalize(const int *list, int n);
+void single_star_feedback_finish(void);
 void single_star_deaths_reduce(const double *loc_diag, double *glob_diag);
 #endif
 double Z_for_stellar_evol(int i);

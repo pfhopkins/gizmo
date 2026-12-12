@@ -235,6 +235,14 @@ void stellar_evolution_tables_load(void)
         err |= stbl_read(f, "elem_ej_SN_mass", H5T_NATIVE_DOUBLE, StellarTbl.elem_ej_SN_mass, STBL_NZ, STBL_NM, STBL_NELEM);
         err |= stbl_read(f, "elem_ej_AGB_mass", H5T_NATIVE_DOUBLE, StellarTbl.elem_ej_AGB_mass, STBL_NZ, STBL_NM, STBL_NELEM);
         err |= stbl_read(f, "type_ia_yields", H5T_NATIVE_DOUBLE, StellarTbl.type_ia_yields, STBL_NZ, STBL_NELEM);
+#ifdef GALSF_RESOLVEDISM_SN_ENERGY_FROM_TABLES
+        static const char *en[7] = {NULL, "E_ECSN_erg", "E_CCSN_erg", "E_FSN_erg", "E_PPISN_erg", "E_PISN_erg", "E_DBH_erg"};
+        for(int k = 1; k < 7; k++) {
+            hid_t a = H5Aopen_name(f, en[k]); StellarTbl.sn_energy_erg[k] = -1;
+            if(a < 0 || H5Aread(a, H5T_NATIVE_DOUBLE, &StellarTbl.sn_energy_erg[k]) < 0 || !(StellarTbl.sn_energy_erg[k] >= 0)) {printf("ERROR: stellar evolution table: attribute '%s' missing or negative\n", en[k]); err = 1;}
+            if(a >= 0) {H5Aclose(a);}
+        }
+#endif
         H5Fclose(f);
         }
         hid_t w = H5Fopen(wind.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);

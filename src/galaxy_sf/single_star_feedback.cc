@@ -14,16 +14,20 @@
 /* Deaths of IMF-sampled single stars (single_star_record.h), timed by the stellar-evolution tables: a star dies at its first
  * step past pre-main-sequence time + table lifetime at its drawn mass and birth metallicity. The table remnant type gives the
  * class: white dwarf = AGB death, every other type = supernova (failed ones included). A supernova is a source of the mechanical
- * feedback loop (mode 0) with the table ejecta of its mass at death and 1e51 erg (0 for failed supernovae and direct collapse);
- * when the ejecta have left, the star is the table remnant, its state is set and one row goes to single_star_events.txt in the
- * same step. A supernova that found no gas stays pending. AGB deaths set the state and write the row, without ejecta yet. */
+ * feedback loop (mode 0) with the table ejecta of its mass before the loop and a nominal energy (1e51 erg, 0 for failed
+ * supernovae and direct collapse; GALSF_RESOLVEDISM_SN_ENERGY_FROM_TABLES: the table's value per class), all of it heat; what
+ * the loop leaves is the remnant. A supernova that deposited nothing stays pending and is counted. AGB deaths set the state,
+ * without ejecta yet. A star already past its death in the initial conditions is marked, without an event. Rows of
+ * single_star_events.txt are written at the end of the step. */
 
 #if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM) && defined(GALSF_FB_MECHANICAL)
 
-/* one death; the identity as in single_star_births.txt; x = M_ejecta, M_remnant [Msun], E [erg], M_Z_ejecta, mass residual [Msun], steps without deposit */
+/* one row; the identity as in single_star_births.txt; x = M_ejecta, M_remnant [Msun], E_nominal [erg], M_Z_ejecta, mass residual [Msun], steps without deposit */
 struct ssfb_row {double time, M_drawn, M_death, x[6]; unsigned long long id, child; int generation, kind, remnant_type;};
 static std::vector<ssfb_row> ssfb_rows;
-static int ssfb_stop = 0; /* this rank asks for a stop: 1 bad table value, 2 no memory for a row */
+static std::vector<int> ssfb_pending; /* this step's stars with a supernova that has not deposited yet */
+static int ssfb_stop = 0; /* this rank asks for a stop: 1 bad table value, 2 no memory for a row, 3 a remnant that is not the table's */
+static int ssfb_step_has_events = 0; /* some rank holds rows or a supernova this step (the same on all ranks) */
 static FILE *FdSingleStarEvents = NULL;
 
 /* rank 0, with the other log files */
@@ -33,14 +37,15 @@ void single_star_events_open(void)
     snprintf(buf, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s%s", All.OutputDir, "single_star_events.txt");
     if(!(FdSingleStarEvents = fopen(buf, (RestartFlag == 0) ? "w" : "a"))) {printf("error in opening file '%s'\n", buf); endrun(1);}
     fseek(FdSingleStarEvents, 0, SEEK_END);
-    if(ftell(FdSingleStarEvents) == 0) {fprintf(FdSingleStarEvents, "# time ID child generation kind(1=SN,2=AGB) remnant_type M_drawn[Msun] M_particle_at_death[Msun] M_ejecta[Msun] M_remnant[Msun] E[erg] M_Z_ejecta[Msun] mass_residual[Msun] no_deposit_steps\n"); fflush(FdSingleStarEvents);}
+    if(ftell(FdSingleStarEvents) == 0) {fprintf(FdSingleStarEvents, "# time ID child generation kind(1=SN,2=AGB,3=past death at start: no event,4=SN pending) remnant_type M_drawn[Msun] M_particle_at_death[Msun] M_ejecta[Msun] M_remnant[Msun] E_nominal[erg] M_Z_ejecta[Msun] mass_residual[Msun] no_deposit_steps\n"); fflush(FdSingleStarEvents);}
 }
 
-/* the row of star i's death (callers in a threaded loop hold the lock) */
-static void single_star_row(int i, int s, int remnant_type, double M_death, const double *x)
+/* stores a row of star i (callers in a threaded loop hold the lock); false, with a stop request, if it could not be stored */
+static bool single_star_row(int i, int s, int kind, int remnant_type, double M_death, const double *x)
 {
-    ssfb_row row = {All.Time, SingleStars.M_drawn[s], M_death, {x[0], x[1], x[2], x[3], x[4], x[5]}, (unsigned long long)P[i].ID, (unsigned long long)P[i].ID_child_number, (int)P[i].ID_generation, (int)SingleStars.event_bits[s], remnant_type};
-    try {ssfb_rows.push_back(row);} catch(const std::bad_alloc &) {ssfb_stop = 2;}
+    ssfb_row row = {All.Time, SingleStars.M_drawn[s], M_death, {x[0], x[1], x[2], x[3], x[4], x[5]}, (unsigned long long)P[i].ID, (unsigned long long)P[i].ID_child_number, (int)P[i].ID_generation, kind, remnant_type};
+    try {ssfb_rows.push_back(row);} catch(const std::bad_alloc &) {ssfb_stop = 2; return false;}
+    return true;
 }
 
 /* time since birth [yr], without the floor of evaluate_stellar_age_Gyr */
@@ -55,19 +60,23 @@ struct single_star_event {
     double y[STBL_NELEM];          /* element ejecta [Msun], sum = Mej */
 };
 
-/* the supernova of star i, from its record and the tables */
+/* the supernova of star i, from its record (the mass before the loop) and the tables */
 static void single_star_event_of(int i, struct single_star_event *ev)
 {
     const int s = single_star_slot(P[i].StarIdx);
     const double logM = log10(SingleStars.M_drawn[s]), logZ = log10(DMAX(SingleStars.Z_birth[s], 1e-10));
     ev->remnant_type = stellar_remnant_type(logM, logZ);
     ev->M_death = SingleStars.M_at_SN_trigger[s] * UNIT_MASS_IN_SOLAR;
+#ifdef GALSF_RESOLVEDISM_SN_ENERGY_FROM_TABLES
+    ev->E = StellarTbl.sn_energy_erg[ev->remnant_type];
+#else
     ev->E = (ev->remnant_type == REM_FSN || ev->remnant_type == REM_DBH) ? 0 : 1.e51;
+#endif
     ev->M_rem = stellar_death_ejecta(logM, logZ, ev->M_death, ev->y);
     ev->Mej = 0; for(int k = 0; k < STBL_NELEM; k++) {ev->Mej += ev->y[k];}
 }
 
-/* single-star branch of particle2in_addFB_fromstars: ejecta mass, speed and yields of the star's supernova */
+/* single-star branch of particle2in_addFB_fromstars: ejecta mass, the speed that carries the nominal energy, and yields */
 void single_star_particle2in(struct addFB_evaluate_data_in_ *in, int i, int fb_loop_iteration)
 {
     in->Msne = 0; in->SNe_v_ejecta = 0;
@@ -86,98 +95,116 @@ void single_star_particle2in(struct addFB_evaluate_data_in_ *in, int i, int fb_l
 #endif
 }
 
-/* single-star branch of mechanical_fb_calculate_eventrates (called from a threaded loop): the death of star i, if due */
+/* single-star branch of mechanical_fb_calculate_eventrates (called from a threaded loop): the death of star i, if due.
+   Returns the rate that makes one event of this step [1/(Msun Myr)], for the columns of MechFeedbackEvents.txt */
 double single_star_eventrates(int i, double dt)
 {
-    (void) dt;
     const int s = single_star_slot(P[i].StarIdx);
     if(SingleStars.event_bits[s]) {return 0;} /* dead */
-    if(SingleStars.M_at_SN_trigger[s] > 0) {P[i].SNe_ThisTimeStep = 1; return 1;} /* a supernova whose ejecta have not left yet */
     const double logM = log10(SingleStars.M_drawn[s]), logZ = log10(DMAX(SingleStars.Z_birth[s], 1e-10));
-    const double t_pms = stellar_t_PMS(logM, logZ), t_life = stellar_lifetime(logM, logZ);
-    if(!(t_life > 0) || !isfinite(t_pms + t_life)) { /* not a death */
-#ifdef _OPENMP
-#pragma omp critical(single_star_event_rows)
-#endif
-        {if(!ssfb_stop) {printf("single star ID=%llu child=%llu generation=%d (M_drawn=%g Msun, Z_birth=%g): table lifetime %g yr, pre-main sequence %g yr\n", (unsigned long long)P[i].ID, (unsigned long long)P[i].ID_child_number, (int)P[i].ID_generation, SingleStars.M_drawn[s], SingleStars.Z_birth[s], t_life, t_pms);}
-         ssfb_stop = 1;}
-        return 0;
-    }
-    if(single_star_age_yr(i) <= t_pms + t_life) {return 0;}
+    const double t_pms = stellar_t_PMS(logM, logZ), t_life = stellar_lifetime(logM, logZ), age = single_star_age_yr(i);
+    const int pending = (SingleStars.M_at_SN_trigger[s] > 0), bad = (!(t_life > 0) || !isfinite(t_pms + t_life));
+    if(!pending && !bad && age <= t_pms + t_life) {return 0;}
     const int remnant_type = stellar_remnant_type(logM, logZ);
-    if(remnant_type != REM_WD) {SingleStars.M_at_SN_trigger[s] = P[i].Mass; P[i].SNe_ThisTimeStep = 1; return 1;} /* supernova: a source this step */
-    SingleStars.event_bits[s] = SINGLE_STAR_EVENT_AGB_DONE;
     const double M = P[i].Mass * UNIT_MASS_IN_SOLAR, x[6] = {0, M, 0, 0, 0, 0};
+    double rate = 0;
 #ifdef _OPENMP
 #pragma omp critical(single_star_event_rows)
 #endif
-    single_star_row(i, s, remnant_type, M, x);
-    return 0;
+    {
+        if(pending) { /* a source again after trunk's counting: not a new event */
+            try {ssfb_pending.push_back(i);} catch(const std::bad_alloc &) {ssfb_stop = 2;}
+        } else if(bad) { /* not a death */
+            if(!ssfb_stop) {printf("single star ID=%llu child=%llu generation=%d (M_drawn=%g Msun, Z_birth=%g): table lifetime %g yr, pre-main sequence %g yr\n", (unsigned long long)P[i].ID, (unsigned long long)P[i].ID_child_number, (int)P[i].ID_generation, SingleStars.M_drawn[s], SingleStars.Z_birth[s], t_life, t_pms);}
+            ssfb_stop = 1;
+        } else if(RestartFlag == 0 && age - evaluate_time_since_t_initial_in_Gyr(All.TimeBegin) * 1.e9 > t_pms + t_life) {
+            /* past its death in the initial conditions: marked, no event (to keep such a star alive instead: no row, no state) */
+            if(single_star_row(i, s, SINGLE_STAR_EVENT_PAST_DEATH_AT_START, remnant_type, M, x)) {SingleStars.event_bits[s] = SINGLE_STAR_EVENT_PAST_DEATH_AT_START;}
+        } else if(remnant_type != REM_WD) { /* supernova: a source this step */
+            SingleStars.M_at_SN_trigger[s] = P[i].Mass; P[i].SNe_ThisTimeStep = 1; rate = 1. / (M * dt * UNIT_TIME_IN_MYR);
+        } else if(single_star_row(i, s, SINGLE_STAR_EVENT_AGB_DONE, remnant_type, M, x)) {SingleStars.event_bits[s] = SINGLE_STAR_EVENT_AGB_DONE;}
+    }
+    return rate;
 }
 
-/* collective, only on a step on which some rank holds rows: rank 0 writes them, in order of identity */
+/* collective, on a step with events: rank 0 writes the step's rows, in order of identity */
 static void single_star_events_flush(void)
 {
     int n = (int)(ssfb_rows.size() * sizeof(ssfb_row)), tot = 0;
-    std::vector<int> counts(NTask), displs(NTask);
-    MPI_Gather(&n, 1, MPI_INT, counts.data(), 1, MPI_INT, 0, MPI_COMM_WORLD);
+    int *counts = (int *) mymalloc("ssfb_counts", 2 * NTask * sizeof(int)), *displs = counts + NTask;
+    MPI_Gather(&n, 1, MPI_INT, counts, 1, MPI_INT, 0, MPI_COMM_WORLD);
     if(ThisTask == 0) {for(int t = 0; t < NTask; t++) {displs[t] = tot; tot += counts[t];}}
-    std::vector<ssfb_row> all(tot / sizeof(ssfb_row) + 1);
-    MPI_Gatherv(ssfb_rows.data(), n, MPI_BYTE, all.data(), counts.data(), displs.data(), MPI_BYTE, 0, MPI_COMM_WORLD);
+    ssfb_row *all = (ssfb_row *) mymalloc("ssfb_all_rows", tot + sizeof(ssfb_row));
+    MPI_Gatherv(ssfb_rows.data(), n, MPI_BYTE, all, counts, displs, MPI_BYTE, 0, MPI_COMM_WORLD);
     ssfb_rows.clear();
-    if(ThisTask != 0) {return;}
-    all.resize(tot / sizeof(ssfb_row));
-    std::sort(all.begin(), all.end(), [](const ssfb_row &a, const ssfb_row &b) {return (a.id != b.id) ? a.id < b.id : (a.child != b.child) ? a.child < b.child : a.generation < b.generation;});
-    for(const ssfb_row &x : all) {fprintf(FdSingleStarEvents, "%.16g %llu %llu %d %d %d %.17g %.17g %.17g %.17g %.6e %.17g %.6e %d\n", x.time, x.id, x.child, x.generation, x.kind, x.remnant_type, x.M_drawn, x.M_death, x.x[0], x.x[1], x.x[2], x.x[3], x.x[4], (int)x.x[5]);}
-    fflush(FdSingleStarEvents);
+    if(ThisTask == 0) {
+        std::sort(all, all + tot / sizeof(ssfb_row), [](const ssfb_row &a, const ssfb_row &b) {return (a.id != b.id) ? a.id < b.id : (a.child != b.child) ? a.child < b.child : (a.generation != b.generation) ? a.generation < b.generation : a.kind < b.kind;});
+        for(const ssfb_row *x = all; x < all + tot / sizeof(ssfb_row); x++) {fprintf(FdSingleStarEvents, "%.16g %llu %llu %d %d %d %.17g %.17g %.17g %.17g %.6e %.17g %.6e %d\n", x->time, x->id, x->child, x->generation, x->kind, x->remnant_type, x->M_drawn, x->M_death, x->x[0], x->x[1], x->x[2], x->x[3], x->x[4], (int)x->x[5]);}
+        fflush(FdSingleStarEvents);
+    }
+    myfree(all); myfree(counts);
 }
 
-/* the reduction of determine_where_SNe_occur (six log sums to rank 0), carrying the number of death rows and a stop request */
+/* the reduction of determine_where_SNe_occur (six log sums to rank 0), carrying whether the step has single-star events and a stop request */
 void single_star_deaths_reduce(const double *loc_diag, double *glob_diag)
 {
     double loc[8], glob[8];
     for(int k = 0; k < 6; k++) {loc[k] = loc_diag[k];}
-    loc[6] = (double) ssfb_rows.size(); loc[7] = (double) ssfb_stop;
+    for(int i : ssfb_pending) {P[i].SNe_ThisTimeStep = 1;}
+    loc[6] = (double) (ssfb_rows.size() + ssfb_pending.size()) + loc_diag[4]; loc[7] = (double) ssfb_stop;
+    ssfb_pending.clear();
     MPI_Allreduce(loc, glob, 8, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
     for(int k = 0; k < 6; k++) {glob_diag[k] = glob[k];}
-    if(glob[6] > 0) {single_star_events_flush();}
+    ssfb_step_has_events = (glob[6] > 0);
     if(glob[7] > 0) {
+        single_star_events_flush();
         if(ssfb_stop) {gizmo_request_controlled_stop(1, "single star: table lifetime not positive and finite, or no memory for a death row", __FILE__, __LINE__, __func__);}
         gizmo_exit_bad_stop_if_requested("single_star_deaths");
     }
 }
 
-static std::vector<double> ssfb_mass_before; /* masses of the step's sources before the loop */
-
-/* before the feedback loop */
+/* before the feedback loop: the mass the event is computed from */
 void single_star_feedback_prepare(const int *list, int n)
-{
-    ssfb_mass_before.resize(n > 0 ? n : 1);
-    for(int a = 0; a < n; a++) {ssfb_mass_before[a] = P[list[a]].Mass;}
-}
-
-/* after the feedback loop (collective): a supernova whose ejecta left is the table remnant; one that found no gas stays pending */
-void single_star_feedback_finalize(const int *list, int n)
 {
     for(int a = 0; a < n; a++) {
         const int i = list[a];
-        if(P[i].StarIdx <= 0 || P[i].SNe_ThisTimeStep <= 0) {continue;}
+        if(P[i].StarIdx > 0 && P[i].SNe_ThisTimeStep > 0) {SingleStars.M_at_SN_trigger[single_star_slot(P[i].StarIdx)] = P[i].Mass;}
+    }
+}
+
+/* end of the step (collective only on a step with events): a supernova whose ejecta left is done, what the loop left is the
+   remnant; one that deposited nothing stays pending; then the step's rows */
+void single_star_feedback_finish(void)
+{
+    if(!ssfb_step_has_events) {return;}
+    ssfb_step_has_events = 0;
+    for(int i : ActiveParticleList) {
+        if(P[i].Type != 4 || P[i].StarIdx <= 0 || P[i].SNe_ThisTimeStep <= 0) {continue;}
         const int s = single_star_slot(P[i].StarIdx);
+        if(!(SingleStars.M_at_SN_trigger[s] > 0)) {continue;}
         struct single_star_event ev; single_star_event_of(i, &ev);
-        if(ev.Mej > 0 && P[i].Mass >= ssfb_mass_before[a]) { /* nothing coupled: again on the next step */
+        const double M_now = P[i].Mass * UNIT_MASS_IN_SOLAR, removed = ev.M_death - M_now;
+        double z = 0; for(int k = ELEM_C; k < STBL_NELEM; k++) {z += ev.y[k];}
+        if(ev.Mej > 0 && removed <= 0) { /* nothing left the star: again on its next step */
             if(SingleStars.no_deposit_count[s] < UINT16_MAX) {SingleStars.no_deposit_count[s]++;}
+            const double x[6] = {ev.Mej, M_now, ev.E, z, 0, 1};
+            if(SingleStars.no_deposit_count[s] == 1) {single_star_row(i, s, 4, ev.remnant_type, ev.M_death, x);}
             continue;
         }
-        double z = 0; for(int k = ELEM_C; k < STBL_NELEM; k++) {z += ev.y[k];}
-        const double x[6] = {ev.Mej, ev.M_rem, (ev.Mej > 0) ? ev.E : 0., z, P[i].Mass * UNIT_MASS_IN_SOLAR - ev.M_rem, (double)SingleStars.no_deposit_count[s]};
-        P[i].Mass = ev.M_rem / UNIT_MASS_IN_SOLAR; /* exactly the table remnant (0: pair instability) */
+        if(fabs(M_now - ev.M_rem) > 1.e-10 * ev.M_death) { /* the loop did not leave the table remnant */
+            printf("single star ID=%llu child=%llu generation=%d: mass after its supernova %.17g Msun, table remnant %.17g Msun (mass before %.17g, table ejecta %.17g)\n", (unsigned long long)P[i].ID, (unsigned long long)P[i].ID_child_number, (int)P[i].ID_generation, M_now, ev.M_rem, ev.M_death, ev.Mej);
+            ssfb_stop = 3; continue;
+        }
+        const int gone = (ev.remnant_type == REM_PISN);
+        const double x[6] = {removed, gone ? 0 : M_now, (removed > 0) ? ev.E : 0., z, M_now - ev.M_rem, (double)SingleStars.no_deposit_count[s]};
+        if(!single_star_row(i, s, SINGLE_STAR_EVENT_SN_DONE, ev.remnant_type, ev.M_death, x)) {continue;} /* no row: the state stays, the run stops */
+        if(gone) {P[i].Mass = 0;} /* pair instability: nothing is left */
         SingleStars.event_bits[s] = SINGLE_STAR_EVENT_SN_DONE; SingleStars.M_at_SN_trigger[s] = 0; SingleStars.no_deposit_count[s] = 0;
         P[i].SNe_ThisTimeStep = 0;
-        single_star_row(i, s, ev.remnant_type, ev.M_death, x);
     }
-    int n_rows = (int) ssfb_rows.size(), n_any = 0;
-    MPI_Allreduce(&n_rows, &n_any, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-    if(n_any > 0) {single_star_events_flush();}
+    single_star_events_flush();
+    if(ssfb_stop) {gizmo_request_controlled_stop(1, "single star: a supernova did not leave the table remnant, or no memory for a death row", __FILE__, __LINE__, __func__);}
+    gizmo_exit_bad_stop_if_requested("single_star_feedback_finish");
 }
 
 #endif
