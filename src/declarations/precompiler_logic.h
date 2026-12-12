@@ -200,6 +200,120 @@
 #error "HYDRO_MULTIFLUID_DM_COOLING requires HYDRO_MULTIFLUID_DM and COOLING."
 #endif
 
+/* =========================================================================
+ * Continuum Vlasov (CBE_INTEGRATOR) convenience wrappers & defaults.
+ * All four wrappers take a positive basis count (=N_basis):
+ *   GRAIN_FLUID_VLASOV_ONDUSTGRID=N : Type 3 (bit 8) own-mesh dust Vlasov
+ *   GRAIN_FLUID_VLASOV_ONGASGRID=N  : Type 0 gas-mesh dust Vlasov
+ *   RT_MC_VLASOV=N                  : own-mesh photon packet Vlasov (default Type 2 = bit 4)
+ *   RT_VET_VLASOV=N                 : Type 0 gas-mesh radiation Vlasov
+ * ========================================================================= */
+#if defined(GRAIN_FLUID_VLASOV_ONDUSTGRID) && defined(GRAIN_FLUID_VLASOV_ONGASGRID)
+#error "GRAIN_FLUID_VLASOV_ONDUSTGRID and GRAIN_FLUID_VLASOV_ONGASGRID are mutually exclusive."
+#endif
+#if defined(GRAIN_FLUID_VLASOV_ONGASGRID) && defined(RT_MC_VLASOV) && !defined(RT_VET_VLASOV)
+#error "Mixing gas-mesh dust (GRAIN_FLUID_VLASOV_ONGASGRID) with packet-only RT (RT_MC_VLASOV) is not yet supported (add RT_VET_VLASOV for mixed RT, or use GRAIN_FLUID_VLASOV_ONDUSTGRID)."
+#endif
+
+#ifdef GRAIN_FLUID_VLASOV_ONDUSTGRID
+#if ((GRAIN_FLUID_VLASOV_ONDUSTGRID + 0) <= 0)
+#error "GRAIN_FLUID_VLASOV_ONDUSTGRID requires a positive integer basis count (e.g. GRAIN_FLUID_VLASOV_ONDUSTGRID=8)."
+#endif
+#ifndef CBE_INTEGRATOR
+#define CBE_INTEGRATOR (GRAIN_FLUID_VLASOV_ONDUSTGRID)
+#elif ((CBE_INTEGRATOR) != (GRAIN_FLUID_VLASOV_ONDUSTGRID))
+#error "GRAIN_FLUID_VLASOV_ONDUSTGRID and CBE_INTEGRATOR must specify the same basis count."
+#endif
+#ifndef GRAIN_FLUID
+#define GRAIN_FLUID
+#endif
+#ifndef CBE_INTEGRATOR_DUST
+#define CBE_INTEGRATOR_DUST
+#endif
+#endif
+
+#ifdef GRAIN_FLUID_VLASOV_ONGASGRID
+#if ((GRAIN_FLUID_VLASOV_ONGASGRID + 0) <= 0)
+#error "GRAIN_FLUID_VLASOV_ONGASGRID requires a positive integer basis count (e.g. GRAIN_FLUID_VLASOV_ONGASGRID=8)."
+#endif
+#ifndef CBE_INTEGRATOR
+#define CBE_INTEGRATOR (GRAIN_FLUID_VLASOV_ONGASGRID)
+#elif ((CBE_INTEGRATOR) != (GRAIN_FLUID_VLASOV_ONGASGRID))
+#error "GRAIN_FLUID_VLASOV_ONGASGRID and CBE_INTEGRATOR must specify the same basis count."
+#endif
+#ifndef GRAIN_FLUID
+#define GRAIN_FLUID
+#endif
+#ifndef CBE_INTEGRATOR_DUST
+#define CBE_INTEGRATOR_DUST
+#endif
+#ifndef CBE_INTEGRATOR_ON_GAS_MESH
+#define CBE_INTEGRATOR_ON_GAS_MESH
+#endif
+#endif
+
+#ifdef RT_MC_VLASOV
+#if ((RT_MC_VLASOV + 0) <= 0)
+#error "RT_MC_VLASOV requires a positive integer angular basis count per frequency band (e.g. RT_MC_VLASOV=4)."
+#endif
+#ifndef CBE_INTEGRATOR
+#define CBE_INTEGRATOR (RT_MC_VLASOV)
+#elif ((CBE_INTEGRATOR) != (RT_MC_VLASOV))
+#error "RT_MC_VLASOV and CBE_INTEGRATOR (or a dust Vlasov wrapper) must specify the same basis count."
+#endif
+#ifndef CBE_INTEGRATOR_RADIATION
+#define CBE_INTEGRATOR_RADIATION
+#endif
+#ifndef CBE_INTEGRATOR_RADIATION_PARTICLETYPES
+#define CBE_INTEGRATOR_RADIATION_PARTICLETYPES 4 /* default Type 2 (bit 1<<2) own-mesh photon packets; override with CBE_INTEGRATOR_RADIATION_PARTICLETYPES */
+#endif
+#endif
+
+#ifdef RT_VET_VLASOV
+#if ((RT_VET_VLASOV + 0) <= 0)
+#error "RT_VET_VLASOV requires a positive integer angular basis count per frequency band (e.g. RT_VET_VLASOV=4)."
+#endif
+#ifndef CBE_INTEGRATOR
+#define CBE_INTEGRATOR (RT_VET_VLASOV)
+#elif ((CBE_INTEGRATOR) != (RT_VET_VLASOV))
+#error "RT_VET_VLASOV and CBE_INTEGRATOR (or a dust Vlasov wrapper) must specify the same basis count."
+#endif
+#ifndef CBE_INTEGRATOR_RADIATION
+#define CBE_INTEGRATOR_RADIATION
+#endif
+#ifndef CBE_INTEGRATOR_ON_GAS_MESH
+#define CBE_INTEGRATOR_ON_GAS_MESH
+#endif
+#endif
+
+#if defined(GRAIN_FLUID_VLASOV_ONDUSTGRID) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+#error "GRAIN_FLUID_VLASOV_ONDUSTGRID cannot be combined with CBE_INTEGRATOR_ON_GAS_MESH (use GRAIN_FLUID_VLASOV_ONGASGRID instead)."
+#endif
+
+#ifdef GRAIN_FLUID_VLASOV_ONDUSTGRID
+#ifndef CBE_INTEGRATOR_PARTICLETYPES
+#define CBE_INTEGRATOR_PARTICLETYPES 8 /* Type 3 grains (matches GRAIN_PTYPES in global_data_all_struct.h) */
+#elif (((CBE_INTEGRATOR_PARTICLETYPES) & 8) == 0)
+#error "GRAIN_FLUID_VLASOV_ONDUSTGRID requires Type 3 (bit 8) in CBE_INTEGRATOR_PARTICLETYPES."
+#endif
+#elif defined(RT_MC_VLASOV) && !defined(CBE_INTEGRATOR_ON_GAS_MESH) && !defined(CBE_INTEGRATOR_PARTICLETYPES)
+#define CBE_INTEGRATOR_PARTICLETYPES 0 /* standalone packet RT: do not activate Type-1 massive CBE */
+#endif
+
+#if defined(RT_MC_VLASOV) && (((CBE_INTEGRATOR_RADIATION_PARTICLETYPES) <= 0) || (((CBE_INTEGRATOR_RADIATION_PARTICLETYPES) & ~62) != 0))
+#error "CBE_INTEGRATOR_RADIATION_PARTICLETYPES must be a non-empty bitmask of non-gas types 1..5 (bits 2, 4, 8, 16, 32)."
+#endif
+#if defined(RT_MC_VLASOV) && defined(CBE_INTEGRATOR_PARTICLETYPES) && ((((CBE_INTEGRATOR_PARTICLETYPES) & ~1) & (CBE_INTEGRATOR_RADIATION_PARTICLETYPES)) != 0)
+#error "CBE_INTEGRATOR_RADIATION_PARTICLETYPES cannot overlap non-gas massive types in CBE_INTEGRATOR_PARTICLETYPES when using RT_MC_VLASOV."
+#endif
+
+#if defined(CBE_INTEGRATOR_NO_SECONDMOMENT) && (defined(CBE_INTEGRATOR_SECONDMOMENT) || defined(CBE_INTEGRATOR_HEATFLUX) || defined(CBE_INTEGRATOR_DUST))
+#error "CBE_INTEGRATOR_NO_SECONDMOMENT cannot be combined with CBE_INTEGRATOR_SECONDMOMENT, CBE_INTEGRATOR_HEATFLUX, or CBE_INTEGRATOR_DUST."
+#endif
+#if defined(CBE_INTEGRATOR_NO_GRADIENTS) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
+#error "CBE_INTEGRATOR_NO_GRADIENTS cannot be combined with CBE_INTEGRATOR_WITHGRADIENTS."
+#endif
+
 #if defined(CBE_INTEGRATOR_ON_GAS_MESH) && !defined(CBE_INTEGRATOR)
 #error "CBE_INTEGRATOR_ON_GAS_MESH requires CBE_INTEGRATOR."
 #endif
@@ -224,9 +338,6 @@
 #if defined(CBE_INTEGRATOR_DUST) && (BOX_SPATIAL_DIMENSION == 1) && defined(GRAIN_LORENTZFORCE)
 #error "CBE dust Lorentz rotation requires at least two spatial dimensions."
 #endif
-#if defined(CBE_INTEGRATOR_DUST) && !defined(CBE_INTEGRATOR_SECONDMOMENT)
-#define CBE_INTEGRATOR_SECONDMOMENT
-#endif
 
 #if defined(CBE_INTEGRATOR)
 #ifndef CBE_INTEGRATOR_PARTICLETYPES
@@ -244,6 +355,9 @@
 #endif
 #if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && ((CBE_INTEGRATOR_RADIATION_PARTICLETYPES & 1) != 0)
 #error "CBE_INTEGRATOR_RADIATION_PARTICLETYPES cannot place Type 0 gas on the radiation packet mesh."
+#endif
+#if defined(GRAIN_FLUID_VLASOV_ONDUSTGRID) && defined(CBE_INTEGRATOR_RAD_OWN_MESH) && (((CBE_INTEGRATOR_RADIATION_PARTICLETYPES) & 8) != 0)
+#error "CBE_INTEGRATOR_RADIATION_PARTICLETYPES cannot overlap Type 3 (bit 8) reserved by GRAIN_FLUID_VLASOV_ONDUSTGRID (set a disjoint CBE_INTEGRATOR_RADIATION_PARTICLETYPES, e.g. 4)."
 #endif
 #ifdef CBE_INTEGRATOR_RAD_OWN_MESH
 #define CBE_INTEGRATOR_RAD_DOES_TYPE(t) (((CBE_INTEGRATOR_RADIATION_PARTICLETYPES) & (1 << (t))) != 0)
@@ -268,8 +382,28 @@
 #define AGS_FACE_CALCULATION_IS_ACTIVE
 #endif
 
+#if defined(GRAIN_COLLISIONS) && !(defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH) && ((CBE_INTEGRATOR_PARTICLETYPES & 8) != 0))
+#ifndef DM_SIDM
+#define DM_SIDM 8 /* use the SIDM module to handle scattering of otherwise-collisionless particles against each other -- set to Particle Type=3 here */
+#elif ((DM_SIDM) != 8)
+#error "GRAIN_COLLISIONS requires DM_SIDM=8 (cannot combine stochastic grain collisions with a different DM_SIDM bitmask)."
+#endif
+#endif
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && defined(DM_SIDM) && (((CBE_INTEGRATOR_RADIATION_PARTICLETYPES) & (DM_SIDM)) != 0)
+#error "CBE_INTEGRATOR_RADIATION_PARTICLETYPES cannot overlap DM_SIDM (including Type 3 = bit 8 from GRAIN_COLLISIONS)."
+#endif
+#if defined(CBE_INTEGRATOR_OWN_MESH) && defined(DM_SIDM) && ((((CBE_INTEGRATOR_PARTICLETYPES) & ~1) & (DM_SIDM)) != 0)
+#error "Massive own-mesh CBE types in CBE_INTEGRATOR_PARTICLETYPES cannot overlap DM_SIDM."
+#endif
+
 #if defined(CBE_INTEGRATOR)
-#define CBE_INTEGRATOR_NBASIS CBE_INTEGRATOR
+#define CBE_INTEGRATOR_NBASIS (CBE_INTEGRATOR)
+#if !defined(CBE_INTEGRATOR_NO_SECONDMOMENT) && !defined(CBE_INTEGRATOR_SECONDMOMENT)
+#define CBE_INTEGRATOR_SECONDMOMENT
+#endif
+#if !defined(CBE_INTEGRATOR_NO_GRADIENTS) && !defined(CBE_INTEGRATOR_WITHGRADIENTS)
+#define CBE_INTEGRATOR_WITHGRADIENTS
+#endif
 #if !defined(OUTPUT_POTENTIAL)
 #define OUTPUT_POTENTIAL
 #endif
@@ -299,24 +433,40 @@
 #endif
 #endif
 #if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(ADAPTIVE_GRAVSOFT_FORALL)
-/* Own-mesh photon packets need AGS kernel radii and faces even when self-gravity is off. */
-#if defined(CBE_INTEGRATOR_OWN_MESH) && !defined(SELFGRAVITY_OFF)
+/* Own-mesh photon packets need AGS kernel radii and faces even when self-gravity is off.
+ * Include any active massive own-mesh and DM_SIDM types in the derived bitmask so the
+ * shared AGS neighbor selector does not drop them when ADAPTIVE_GRAVSOFT_FORALL is defined. */
+#if defined(CBE_INTEGRATOR_OWN_MESH) && defined(DM_SIDM)
+#define ADAPTIVE_GRAVSOFT_FORALL (((CBE_INTEGRATOR_PARTICLETYPES) & ~1) | (CBE_INTEGRATOR_RADIATION_PARTICLETYPES) | (DM_SIDM))
+#elif defined(CBE_INTEGRATOR_OWN_MESH)
 #define ADAPTIVE_GRAVSOFT_FORALL (((CBE_INTEGRATOR_PARTICLETYPES) & ~1) | (CBE_INTEGRATOR_RADIATION_PARTICLETYPES))
+#elif defined(DM_SIDM)
+#define ADAPTIVE_GRAVSOFT_FORALL ((CBE_INTEGRATOR_RADIATION_PARTICLETYPES) | (DM_SIDM))
 #else
 #define ADAPTIVE_GRAVSOFT_FORALL (CBE_INTEGRATOR_RADIATION_PARTICLETYPES)
 #endif
 #elif defined(CBE_INTEGRATOR_OWN_MESH) && !defined(ADAPTIVE_GRAVSOFT_FORALL) && !defined(SELFGRAVITY_OFF)
+#ifdef DM_SIDM
+#define ADAPTIVE_GRAVSOFT_FORALL (((CBE_INTEGRATOR_PARTICLETYPES) & ~1) | (DM_SIDM))
+#else
 #define ADAPTIVE_GRAVSOFT_FORALL ((CBE_INTEGRATOR_PARTICLETYPES) & ~1)
+#endif
+#endif
+#if defined(ADAPTIVE_GRAVSOFT_FORALL) && defined(CBE_INTEGRATOR_RAD_OWN_MESH) && (((ADAPTIVE_GRAVSOFT_FORALL) & (CBE_INTEGRATOR_RADIATION_PARTICLETYPES)) != (CBE_INTEGRATOR_RADIATION_PARTICLETYPES))
+#error "Explicit ADAPTIVE_GRAVSOFT_FORALL must include all bits of CBE_INTEGRATOR_RADIATION_PARTICLETYPES (required for own-mesh radiation packet transport)."
+#endif
+#if defined(ADAPTIVE_GRAVSOFT_FORALL) && defined(CBE_INTEGRATOR_OWN_MESH) && (((ADAPTIVE_GRAVSOFT_FORALL) & ((CBE_INTEGRATOR_PARTICLETYPES) & ~1)) != ((CBE_INTEGRATOR_PARTICLETYPES) & ~1))
+#error "Explicit ADAPTIVE_GRAVSOFT_FORALL must include all non-gas bits of CBE_INTEGRATOR_PARTICLETYPES (required for own-mesh CBE transport)."
+#endif
+#if defined(ADAPTIVE_GRAVSOFT_FORALL) && defined(DM_SIDM) && (((ADAPTIVE_GRAVSOFT_FORALL) & (DM_SIDM)) != (DM_SIDM))
+#error "Explicit ADAPTIVE_GRAVSOFT_FORALL must include all bits of DM_SIDM (including Type 3 = bit 8 from GRAIN_COLLISIONS)."
 #endif
 /* define the moment number. base is the 10-moment scheme [norm, D-mom, symm
  * D(D+1)/2 stress]; CBE_INTEGRATOR_HEATFLUX appends a D-component contracted
  * third-moment (heat-flux) vector -> 13-moment in 3D. */
 /* heat flux is the third moment about the evolved second moment, and the
  * regularized 13-moment closure is built around a near-Maxwellian basis, so
- * HEATFLUX implies both SECONDMOMENT and RP_GAUSSIAN (split-normal closure). */
-#if defined(CBE_INTEGRATOR_HEATFLUX) && !defined(CBE_INTEGRATOR_SECONDMOMENT)
-#define CBE_INTEGRATOR_SECONDMOMENT
-#endif
+ * HEATFLUX implies RP_GAUSSIAN (split-normal closure; SECONDMOMENT is already on by default). */
 #if defined(CBE_INTEGRATOR_HEATFLUX) && !defined(CBE_INTEGRATOR_RP_GAUSSIAN)
 #define CBE_INTEGRATOR_RP_GAUSSIAN
 #endif
@@ -364,9 +514,6 @@
 #endif
 #endif
 
-#if defined(GRAIN_COLLISIONS) && !(defined(CBE_INTEGRATOR_DUST) && ((CBE_INTEGRATOR_PARTICLETYPES & 8) != 0))
-#define DM_SIDM 8 /* use the SIDM module to handle scattering of otherwise-collisionless particles against each other -- set to Particle Type=3 here */
-#endif
 #if defined(PIC_MHD)
 #define PIC_MHD_NEW_RSOL_METHOD /* prefer new method for dealing with RSOL, should make simulations easier if done correctly */
 #ifdef GRAIN_FLUID
@@ -2179,6 +2326,18 @@
 
 #if defined(GALSF_FB_MECHANICAL_SNE_SPAWN) && !(defined(GALSF) && defined(GALSF_FB_MECHANICAL) && defined(GALSF_FB_FIRE_STELLAREVOLUTION) && defined(SINK_PARTICLES) && defined(SINK_WIND_SPAWN))
 #error "GALSF_FB_MECHANICAL_SNE_SPAWN requires FIRE stellar evolution, mechanical feedback and sink wind spawning (e.g., FIRE_PHYSICS_DEFAULTS=3 with FIRE_BHS)."
+#endif
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && defined(SINK_PARTICLES) && (((CBE_INTEGRATOR_RADIATION_PARTICLETYPES) & 32) != 0)
+#error "CBE_INTEGRATOR_RADIATION_PARTICLETYPES cannot assign Type 5 (bit 32) when SINK_PARTICLES is enabled."
+#endif
+#if defined(CBE_INTEGRATOR_OWN_MESH) && defined(SINK_PARTICLES) && ((((CBE_INTEGRATOR_PARTICLETYPES) & ~1) & 32) != 0)
+#error "CBE_INTEGRATOR_PARTICLETYPES cannot assign Type 5 (bit 32) when SINK_PARTICLES is enabled."
+#endif
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && defined(GALSF) && (((CBE_INTEGRATOR_RADIATION_PARTICLETYPES) & 16) != 0)
+#error "CBE_INTEGRATOR_RADIATION_PARTICLETYPES cannot include Type 4 (bit 16, stars) with GALSF."
+#endif
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && defined(GALSF) && (((CBE_INTEGRATOR_RADIATION_PARTICLETYPES) & (4|8)) != 0) && !defined(GRAIN_FLUID) && !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) && !defined(FIRE_SUPERLAGRANGIAN_JEANS_REFINEMENT)
+#error "With GALSF (without GRAIN_FLUID), Types 2/3 are stellar feedback candidates in non-cosmological runs; set CBE_INTEGRATOR_RADIATION_PARTICLETYPES to a non-stellar type (e.g. 2 = Type 1)."
 #endif
 
 /* what the tabulated equations of state imply: the global parameter, cell and EOS structures depend on these, so every file must see them */

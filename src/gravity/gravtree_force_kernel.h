@@ -52,6 +52,18 @@ KOKKOS_INLINE_FUNCTION int gravtree_ags_kernel_shared_bitflag(int particle_type_
     if(!((1 << particle_type_primary) & (ADAPTIVE_GRAVSOFT_FORALL))) {return 0;} /* particle is NOT one of the designated 'adaptive' types */
 #endif
 
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+    const volatile int is_rad_packet = CBE_INTEGRATOR_RAD_DOES_TYPE(particle_type_primary);
+    if(is_rad_packet) {return CBE_INTEGRATOR_RADIATION_PARTICLETYPES;}
+#endif
+#ifdef CBE_INTEGRATOR_OWN_MESH
+    const volatile int is_massive_cbe = CBE_INTEGRATOR_MASSIVE_DOES_TYPE(particle_type_primary);
+    if(is_massive_cbe) {return (1 << particle_type_primary);}
+#endif
+#if defined(CBE_INTEGRATOR) && defined(DM_SIDM)
+    if((1 << particle_type_primary) & (DM_SIDM)) {return DM_SIDM;} /* SIDM particles see other SIDM particles, regardless of type/mass */
+#endif
+
 #ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
     if(!((1 << particle_type_primary) & (ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION))) {return ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION;} /* particle is NOT one of the designated 'adaptive' types */
 #endif
@@ -71,12 +83,8 @@ KOKKOS_INLINE_FUNCTION int gravtree_ags_kernel_shared_bitflag(int particle_type_
     }
 #endif
 
-#ifdef DM_SIDM
+#if !defined(CBE_INTEGRATOR) && defined(DM_SIDM)
     if((1 << particle_type_primary) & (DM_SIDM)) {return DM_SIDM;} /* SIDM particles see other SIDM particles, regardless of type/mass */
-#endif
-#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
-    const volatile int is_rad_packet = CBE_INTEGRATOR_RAD_DOES_TYPE(particle_type_primary);
-    if(is_rad_packet) {return CBE_INTEGRATOR_RADIATION_PARTICLETYPES;}
 #endif
 
 #ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
