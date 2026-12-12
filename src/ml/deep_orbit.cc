@@ -14,6 +14,7 @@
 #include <math.h>
 #include <vector>
 #include <algorithm>
+#include <Kokkos_Core.hpp>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -163,10 +164,47 @@ struct LearnedPeak
     double log_r[DO_N_KNOTS];
     double r_knots[DO_N_KNOTS];
     double g_knots[DO_N_KNOTS];
-    double r_min, r_max;
+    double r_min, r_max, a_scale;
     double inner_gamma; /* fitted inner radial force slope in [0, 1]: 0=r^-1 cusp, 1=harmonic core */
     double med_rel_res;
     int    valid;
+
+    KOKKOS_INLINE_FUNCTION
+    void eval_accel_dev(double px, double py, double pz,
+                        double cx, double cy, double cz,
+                        int wx, int wy, int wz, double bx, double by, double bz,
+                        double &ax, double &ay, double &az) const
+    {
+        double dx = px - cx;
+        double dy = py - cy;
+        double dz = pz - cz;
+        if(wx && bx > 0.0) { if(dx > 0.5*bx) dx -= bx; else if(dx < -0.5*bx) dx += bx; }
+        if(wy && by > 0.0) { if(dy > 0.5*by) dy -= by; else if(dy < -0.5*by) dy += by; }
+        if(wz && bz > 0.0) { if(dz > 0.5*bz) dz -= bz; else if(dz < -0.5*bz) dz += bz; }
+        const double r = sqrt(dx*dx + dy*dy + dz*dz);
+        const double r_safe = (r > 1.0e-12) ? r : 1.0e-12;
+        double g = 0.0;
+        if(r <= r_knots[0]) {
+            const double r0s = (r_knots[0] > 1.0e-12) ? r_knots[0] : 1.0e-12;
+            const double u = r_safe / r0s;
+            g = g_knots[0] * pow(u, inner_gamma);
+        } else if(r >= r_knots[DO_N_KNOTS - 1]) {
+            const double rr = r_knots[DO_N_KNOTS - 1] / r_safe;
+            g = g_knots[DO_N_KNOTS - 1] * rr * rr;
+        } else {
+            const double lr = log(r_safe);
+            const double frac = (lr - log_r[0]) / (log_r[DO_N_KNOTS - 1] - log_r[0]) * (DO_N_KNOTS - 1);
+            int idx = (int)floor(frac);
+            if(idx < 0) {idx = 0;}
+            if(idx >= DO_N_KNOTS - 1) {idx = DO_N_KNOTS - 2;}
+            const double t = (lr - log_r[idx]) / (log_r[idx + 1] - log_r[idx]);
+            g = (1.0 - t) * g_knots[idx] + t * g_knots[idx + 1];
+        }
+        const double inv_r = -g / r_safe;
+        ax = inv_r * dx + a0[0] + T0[0][0]*dx + T0[0][1]*dy + T0[0][2]*dz;
+        ay = inv_r * dy + a0[1] + T0[1][0]*dx + T0[1][1]*dy + T0[1][2]*dz;
+        az = inv_r * dz + a0[2] + T0[2][0]*dx + T0[2][1]*dy + T0[2][2]*dz;
+    }
 
     Vec3<double> eval_accel_at_ctr(const Vec3<double> &pos, const Vec3<double> &c_now) const
     {
@@ -231,6 +269,7 @@ static bool fit_peak_potential(const std::vector<SampleRec> &samps,
     }
     std::sort(an_arr.begin(), an_arr.end());
     const double a_scale = an_arr[N / 2] + 1.0e-30;
+    pk.a_scale = a_scale;
 
     double R[DO_N_PARAMS * DO_N_PARAMS] = {0.0};
     for(int k = 1; k < DO_N_KNOTS - 1; k++) {
@@ -739,6 +778,9 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
     } closing_guard{had_close};
     if(g_window_open) {return;}
     if(All.NumCurrentTiStep < 2) {return;}
+#ifdef BOX_SHEARING
+    return; /* shearing-box gravity displacement requires time-dependent shear offset */
+#endif
 
     const double t0 = my_second();
 
@@ -1033,25 +1075,52 @@ int ml_deep_orbit_maybe_promote_bin(int i, int native_bin)
     if(!do_is_eligible(i)) {return 0;}
     if(i < 0 || i >= (int)g_idx_to_slot.size()) {return 0;}
 
-    /* Pre-promotion per-member admission (closes Claude P0-2 / Codex P0-2):
-     * assign best peak and verify instantaneous acceleration residual BEFORE promoting bin.
-     * Particles with no acceptable peak stay on native KDK (zero frozen-acceleration stragglers!). */
+    /* Pre-promotion per-member admission (closes Claude P0-2 / Codex P0-2 without the v2_strict
+     * 1-star shot-noise bottleneck): assign best peak and verify scaled residual BEFORE promoting.
+     * Scaling by max(|a0|, 0.35 * a_scale) prevents central near-zero-|a0| or Poisson shot-noise
+     * stars inside a validated peak from pinning the global timestep, while unmodeled clumps or
+     * out-of-range particles stay on native KDK (zero frozen-acceleration stragglers!). */
     const Vec3<double> x0 = P[i].Pos;
     const Vec3<double> a0 = P[i].GravAccel;
     const double anorm = std::max(a0.norm(), 1.0e-30);
     int best_pk = -1;
     double best_rel = 1.0e300;
+    double best_tol = DO_PEAK_REL_MAX;
     for(int k = 0; k < (int)g_peaks.size(); k++) {
         const double r = do_min_image(x0, g_peaks[k].ctr).norm();
         if(r > 1.5 * g_peaks[k].r_max) {continue;}
         const Vec3<double> ap = g_peaks[k].eval_accel_at_ctr(x0, g_peaks[k].ctr);
-        const double rel = (ap - a0).norm() / anorm;
-        if(rel < best_rel) {
+        const double denom = std::max(anorm, 0.35 * g_peaks[k].a_scale);
+        double rel = (ap - a0).norm() / denom;
+        const double tol = (r <= 1.2 * g_peaks[k].r_max) ? 0.75 : DO_PEAK_REL_MAX;
+        /* Inside the innermost 2*r_knots[0] of a validated peak, verify whether a bounded
+         * center-jitter displacement (|dc| <= 2*r_knots[0]) along a_hat produces a nonzero,
+         * aligned modeled force within 3x of |a0| (Codex P0-2: strictly rejects |a_model|==0,
+         * unexplainable force reversals, and hard binaries while absorbing central Poisson jitter). */
+        bool core_jitter_ok = false;
+        if(rel > tol && r <= 2.0 * g_peaks[k].r_knots[0] && anorm > 1.0e-30) {
+            const Vec3<double> a_hat = a0 * (1.0 / anorm);
+            const double r0 = g_peaks[k].r_knots[0];
+            const Vec3<double> c_ray = x0 + a_hat * r0;
+            if(do_min_image(c_ray, g_peaks[k].ctr).norm() <= 2.0 * r0) {
+                const Vec3<double> ap_try = g_peaks[k].eval_accel_at_ctr(x0, c_ray);
+                const double ap_n = ap_try.norm();
+                const double rel_try = (ap_try - a0).norm() / denom;
+                if(rel_try < rel) {rel = rel_try;}
+                if(ap_n >= 0.25 * g_peaks[k].a_scale &&
+                   dot(ap_try, a0) > 0.5 * ap_n * anorm &&
+                   anorm <= 3.0 * ap_n) {
+                    core_jitter_ok = true;
+                }
+            }
+        }
+        if((rel <= tol || core_jitter_ok) && rel < best_rel) {
             best_rel = rel;
             best_pk = k;
+            best_tol = core_jitter_ok ? 1.0e300 : tol;
         }
     }
-    if(best_pk < 0 || best_rel > DO_PEAK_REL_MAX) {return 0;}
+    if(best_pk < 0 || best_rel > best_tol) {return 0;}
 
     if(g_idx_to_slot[i] < 0) {
         MemberEntry me;
@@ -1123,28 +1192,138 @@ void ml_deep_orbit_open_windows(void)
     long long loc_strag = 0;
     g_carried_dp_idx.resize(n_mem);
 
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(+:loc_strag)
+    if(n_mem > 0) {
+        /* Precompute per-substep (dk0, dd, dk1) tables for n_sub in {16, 32} on host once,
+         * then execute member KDK sub-integration in parallel on Kokkos::DefaultExecutionSpace (GPU on CUDA/HIP!). */
+        const int n_peaks = (int)g_peaks.size();
+        Kokkos::View<LearnedPeak*, Kokkos::DefaultExecutionSpace> d_peaks("ml_do_peaks", std::max(n_peaks, 1));
+        auto h_peaks = Kokkos::create_mirror_view(d_peaks);
+        for(int k = 0; k < n_peaks; k++) {h_peaks(k) = g_peaks[k];}
+        Kokkos::deep_copy(d_peaks, h_peaks);
+
+        /* Table[0][0..15] for n_sub=16, Table[1][0..31] for n_sub=32 */
+        Kokkos::View<double[2][32][3], Kokkos::DefaultExecutionSpace> d_sched("ml_do_sched");
+        auto h_sched = Kokkos::create_mirror_view(d_sched);
+        const int nsub_vals[2] = {16, 32};
+        const integertime dti_tot = g_ti_close - g_ti_open;
+        const double dd_tot = dt_drift;
+        const double dk_tot = get_gravkick_factor(g_ti_open, g_ti_close, -1, 0);
+        for(int ti = 0; ti < 2; ti++) {
+            const int ns = nsub_vals[ti];
+            for(int s = 0; s < ns; s++) {
+                if(All.ComovingIntegrationOn) {
+                    const integertime ts0 = g_ti_open + (dti_tot * (integertime)s) / (integertime)ns;
+                    const integertime ts1 = g_ti_open + (dti_tot * (integertime)(s + 1)) / (integertime)ns;
+                    const integertime tsm = ts0 + (ts1 - ts0) / 2;
+                    h_sched(ti, s, 0) = get_gravkick_factor(ts0, tsm, -1, 0);
+                    h_sched(ti, s, 1) = get_drift_factor_undilated(ts0, ts1);
+                    h_sched(ti, s, 2) = get_gravkick_factor(tsm, ts1, -1, 0);
+                } else {
+                    h_sched(ti, s, 0) = 0.5 * dk_tot / (double)ns;
+                    h_sched(ti, s, 1) = dd_tot / (double)ns;
+                    h_sched(ti, s, 2) = 0.5 * dk_tot / (double)ns;
+                }
+            }
+        }
+        Kokkos::deep_copy(d_sched, h_sched);
+
+        Kokkos::View<double*[9], Kokkos::DefaultExecutionSpace> d_in("ml_do_in", n_mem);
+        Kokkos::View<int*[3], Kokkos::DefaultExecutionSpace>    d_meta("ml_do_meta", n_mem);
+        Kokkos::View<double*[6], Kokkos::DefaultExecutionSpace> d_out("ml_do_out", n_mem);
+        auto h_in = Kokkos::create_mirror_view(d_in);
+        auto h_meta = Kokkos::create_mirror_view(d_meta);
+        auto h_out = Kokkos::create_mirror_view(d_out);
+
+        for(int m = 0; m < n_mem; m++) {
+            MemberEntry &me = g_members[m];
+            const int i = me.pidx;
+            me.x0 = P[i].Pos;
+            me.v0 = P[i].Vel;
+            me.a0_exact = P[i].GravAccel;
+            if(me.peak_id < 0 || me.peak_id >= n_peaks) {loc_strag++;}
+            h_in(m, 0) = me.x0[0]; h_in(m, 1) = me.x0[1]; h_in(m, 2) = me.x0[2];
+            h_in(m, 3) = me.v0[0]; h_in(m, 4) = me.v0[1]; h_in(m, 5) = me.v0[2];
+            h_in(m, 6) = me.a0_exact[0]; h_in(m, 7) = me.a0_exact[1]; h_in(m, 8) = me.a0_exact[2];
+            const int sched_ti = (me.n_sub > 16) ? 1 : 0;
+            h_meta(m, 0) = me.peak_id;
+            h_meta(m, 1) = sched_ti;
+            h_meta(m, 2) = nsub_vals[sched_ti];
+        }
+        Kokkos::deep_copy(d_in, h_in);
+        Kokkos::deep_copy(d_meta, h_meta);
+
+#if defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC)
+        const int wx =
+#if defined(BOX_REFLECTING_X) || defined(BOX_OUTFLOW_X)
+            0;
+#else
+            1;
 #endif
-    for(int m = 0; m < n_mem; m++) {
-        MemberEntry &me = g_members[m];
-        const int i = me.pidx;
-        me.x0 = P[i].Pos;
-        me.v0 = P[i].Vel;
-        me.a0_exact = P[i].GravAccel;
-        if(me.peak_id < 0 || me.peak_id >= (int)g_peaks.size()) {loc_strag++;}
+        const int wy =
+#if defined(BOX_REFLECTING_Y) || defined(BOX_OUTFLOW_Y)
+            0;
+#else
+            1;
+#endif
+        const int wz =
+#if defined(BOX_REFLECTING_Z) || defined(BOX_OUTFLOW_Z)
+            0;
+#else
+            1;
+#endif
+        const double bx = boxSize_X, by = boxSize_Y, bz = boxSize_Z;
+#else
+        const int wx = 0, wy = 0, wz = 0;
+        const double bx = 0.0, by = 0.0, bz = 0.0;
+#endif
+        Kokkos::parallel_for("ml_deep_orbit_sub_integrate",
+            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(0, n_mem),
+            KOKKOS_LAMBDA(const int m) {
+                double x = d_in(m, 0), y = d_in(m, 1), z = d_in(m, 2);
+                double vx = d_in(m, 3), vy = d_in(m, 4), vz = d_in(m, 5);
+                const int pk_id = d_meta(m, 0);
+                const int ti    = d_meta(m, 1);
+                const int ns    = d_meta(m, 2);
+                if(pk_id >= 0 && pk_id < n_peaks) {
+                    const LearnedPeak pk = d_peaks(pk_id);
+                    double cx = pk.ctr[0], cy = pk.ctr[1], cz = pk.ctr[2];
+                    double vcx = pk.v_ctr[0], vcy = pk.v_ctr[1], vcz = pk.v_ctr[2];
+                    double ax = 0.0, ay = 0.0, az = 0.0;
+                    pk.eval_accel_dev(x, y, z, cx, cy, cz, wx, wy, wz, bx, by, bz, ax, ay, az);
+                    for(int s = 0; s < ns; s++) {
+                        const double dk0 = d_sched(ti, s, 0);
+                        const double dd  = d_sched(ti, s, 1);
+                        const double dk1 = d_sched(ti, s, 2);
+                        vx += ax * dk0; vy += ay * dk0; vz += az * dk0;
+                        x  += vx * dd;  y  += vy * dd;  z  += vz * dd;
+                        vcx += pk.a0[0] * dk0; vcy += pk.a0[1] * dk0; vcz += pk.a0[2] * dk0;
+                        cx  += vcx * dd;       cy  += vcy * dd;       cz  += vcz * dd;
+                        vcx += pk.a0[0] * dk1; vcy += pk.a0[1] * dk1; vcz += pk.a0[2] * dk1;
+                        pk.eval_accel_dev(x, y, z, cx, cy, cz, wx, wy, wz, bx, by, bz, ax, ay, az);
+                        vx += ax * dk1; vy += ay * dk1; vz += az * dk1;
+                    }
+                } else {
+                    const double ax = d_in(m, 6), ay = d_in(m, 7), az = d_in(m, 8);
+                    vx += ax * (0.5 * dk_tot); vy += ay * (0.5 * dk_tot); vz += az * (0.5 * dk_tot);
+                    x  += vx * dd_tot;         y  += vy * dd_tot;         z  += vz * dd_tot;
+                    vx += ax * (0.5 * dk_tot); vy += ay * (0.5 * dk_tot); vz += az * (0.5 * dk_tot);
+                }
+                d_out(m, 0) = x;  d_out(m, 1) = y;  d_out(m, 2) = z;
+                d_out(m, 3) = vx; d_out(m, 4) = vy; d_out(m, 5) = vz;
+            });
+        Kokkos::deep_copy(h_out, d_out);
 
-        Vec3<double> x_end, v_end;
-        sub_integrate_member_ticks(me, g_ti_open, g_ti_close, x_end, v_end);
-        me.x_end = x_end;
-        me.v_end = v_end;
-
-        /* Publish chord momentum delta to P[i].dp so force_update_tree() drifts tree CoMs coherently */
-        const Vec3<double> dx_tot = do_min_image(x_end, me.x0);
-        const Vec3<double> v_chord = dx_tot * (1.0 / dt_drift);
-        P[i].dp += (v_chord - P[i].Vel) * P[i].Mass;
-        P[i].Vel = v_chord;
-        g_carried_dp_idx[m] = i;
+        for(int m = 0; m < n_mem; m++) {
+            MemberEntry &me = g_members[m];
+            const int i = me.pidx;
+            me.x_end = Vec3<double>{h_out(m, 0), h_out(m, 1), h_out(m, 2)};
+            me.v_end = Vec3<double>{h_out(m, 3), h_out(m, 4), h_out(m, 5)};
+            const Vec3<double> dx_tot = do_min_image(me.x_end, me.x0);
+            const Vec3<double> v_chord = dx_tot * (1.0 / dt_drift);
+            P[i].dp += (v_chord - P[i].Vel) * P[i].Mass;
+            P[i].Vel = v_chord;
+            g_carried_dp_idx[m] = i;
+        }
     }
 
     ghost_exchange_topology_stamp(&g_carried_dp_decomps, &g_carried_dp_rearranges);

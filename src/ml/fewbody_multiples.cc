@@ -275,6 +275,7 @@ struct KnotState
 
 struct SolvedGroup
 {
+    int          grp_id;
     int          n_mem;
     FBKey        keys[FB_MAX_GROUP_N];
     int          native_bin[FB_MAX_GROUP_N];
@@ -293,6 +294,29 @@ struct SolvedGroup
     ExtSinkState ext_sinks[FB_MAX_EXT_SINKS];
     int          n_substeps;
     int          ok;
+};
+
+/* Compact endpoint-only summary (~2.1 KB vs ~18.5 KB SolvedGroup) replicated across all ranks;
+ * heavy 17-knot SolvedGroup trajectories stay ONLY on the owning rank (grp_id % NTask == ThisTask). */
+struct GroupEndpoint
+{
+    int          grp_id;
+    int          n_mem;
+    FBKey        keys[FB_MAX_GROUP_N];
+    int          native_bin[FB_MAX_GROUP_N];
+    Vec3<double> x0[FB_MAX_GROUP_N];
+    Vec3<double> v0[FB_MAX_GROUP_N];
+    Vec3<double> x_end[FB_MAX_GROUP_N];
+    Vec3<double> v_end[FB_MAX_GROUP_N];
+    double       mass[FB_MAX_GROUP_N];
+};
+
+struct GroupState
+{
+    int          grp_id;
+    int          n_mem;
+    Vec3<double> pos[FB_MAX_GROUP_N];
+    Vec3<double> vel[FB_MAX_GROUP_N];
 };
 
 static bool integrate_group_hermite(int N,
@@ -371,9 +395,11 @@ static bool integrate_group_hermite(int N,
     double t = 0.0;
     int n_steps = 0;
     while(t < dt_tot && n_steps < FB_MAX_SUBSTEPS) {
-        double dt = fb_compute_substep(N, x, v, mass, h_soft);
-        if(!(dt > 0.0) || !std::isfinite(dt)) {return false;}
-        if(t + dt > dt_tot) {dt = dt_tot - t;}
+        const double dt_orig = fb_compute_substep(N, x, v, mass, h_soft);
+        if(!(dt_orig > 0.0) || !std::isfinite(dt_orig)) {return false;}
+        double dt = dt_orig;
+        bool clamped = false;
+        if(t + dt >= dt_tot) {dt = dt_tot - t; clamped = true;}
         if(dt <= 0.0) {break;}
 
         /* External force at start of substep for trapezoid work ledger W_ext (Claude P0-3) */
@@ -381,22 +407,39 @@ static bool integrate_group_hermite(int N,
         for(int i = 0; i < N; i++) {a_ext_0[i] = a_bg_com + j_bg_com * t; j_ext_tmp[i] = Vec3<double>{0,0,0};}
         fb_eval_ext_sinks_aj(N, x, v, h_soft, n_ext, ext, t, a_ext_0, j_ext_tmp);
 
-        const double dt2 = dt * dt;
-        const double dt3 = dt2 * dt;
-        /* Predict */
-        for(int i = 0; i < N; i++) {
-            xp[i] = x[i] + v[i] * dt + a[i] * (0.5 * dt2) + j[i] * (dt3 / 6.0);
-            vp[i] = v[i] + a[i] * dt + j[i] * (0.5 * dt2);
-        }
-        /* Evaluate + Correct (2 PECEC iterations) */
-        const double t_next = t + dt;
-        for(int it = 0; it < 2; it++) {
-            eval_tot(t_next, xp, vp, a1, j1);
+        auto do_pecec = [&](double dt_use) -> double {
+            const double dt2 = dt_use * dt_use;
+            const double dt3 = dt2 * dt_use;
+            /* Predict */
             for(int i = 0; i < N; i++) {
-                vp[i] = v[i] + (a[i] + a1[i]) * (0.5 * dt) + (j[i] - j1[i]) * (dt2 / 12.0);
-                xp[i] = x[i] + (v[i] + vp[i]) * (0.5 * dt) + (a[i] - a1[i]) * (dt2 / 12.0);
+                xp[i] = x[i] + v[i] * dt_use + a[i] * (0.5 * dt2) + j[i] * (dt3 / 6.0);
+                vp[i] = v[i] + a[i] * dt_use + j[i] * (0.5 * dt2);
+            }
+            /* Evaluate + Correct (2 PECEC iterations) */
+            const double tn = t + dt_use;
+            for(int it = 0; it < 2; it++) {
+                eval_tot(tn, xp, vp, a1, j1);
+                for(int i = 0; i < N; i++) {
+                    vp[i] = v[i] + (a[i] + a1[i]) * (0.5 * dt_use) + (j[i] - j1[i]) * (dt2 / 12.0);
+                    xp[i] = x[i] + (v[i] + vp[i]) * (0.5 * dt_use) + (a[i] - a1[i]) * (dt2 / 12.0);
+                }
+            }
+            return tn;
+        };
+
+        double t_next = do_pecec(dt);
+        /* 1-iteration time-symmetric substep refinement (Codex P1-2: refine even when clamped if a shorter step is needed) */
+        const double dt1 = fb_compute_substep(N, xp, vp, mass, h_soft);
+        if(dt1 > 0.0 && std::isfinite(dt1)) {
+            double dt_sym = 0.5 * (dt_orig + dt1);
+            if(t + dt_sym > dt_tot) {dt_sym = dt_tot - t;}
+            const bool need_refine = clamped ? (dt_sym < dt * (1.0 - 1.0e-9)) : (fabs(dt1 - dt_orig) > 0.10 * dt_orig);
+            if(need_refine && dt_sym > 0.0) {
+                dt = dt_sym;
+                t_next = do_pecec(dt);
             }
         }
+        if(!(t_next > t)) {return false;}
         eval_tot(t_next, xp, vp, a, j);
 
         /* External force at end of substep -> trapezoid external work dW = 0.5*dt * sum m_i (a_ext0.v0 + a_ext1.v1) */
@@ -479,22 +522,40 @@ static bool eval_group_at_time(const SolvedGroup &grp, double t_target,
     eval_tot(t, x, v, a, j);
     int steps = 0;
     while(t < t_target && steps < FB_MAX_SUBSTEPS) {
-        double dt = fb_compute_substep(N, x, v, grp.mass, grp.h_soft);
-        if(!(dt > 0.0)) {break;}
-        if(t + dt > t_target) {dt = t_target - t;}
-        const double dt2 = dt * dt, dt3 = dt2 * dt;
-        for(int i = 0; i < N; i++) {
-            xp[i] = x[i] + v[i] * dt + a[i] * (0.5 * dt2) + j[i] * (dt3 / 6.0);
-            vp[i] = v[i] + a[i] * dt + j[i] * (0.5 * dt2);
-        }
-        const double tn = t + dt;
-        for(int it = 0; it < 2; it++) {
-            eval_tot(tn, xp, vp, a1, j1);
+        const double dt_orig = fb_compute_substep(N, x, v, grp.mass, grp.h_soft);
+        if(!(dt_orig > 0.0) || !std::isfinite(dt_orig)) {return false;}
+        double dt = dt_orig;
+        bool clamped = false;
+        if(t + dt >= t_target) {dt = t_target - t; clamped = true;}
+        if(dt <= 0.0) {break;}
+        auto do_pecec = [&](double dt_use) -> double {
+            const double dt2 = dt_use * dt_use, dt3 = dt2 * dt_use;
             for(int i = 0; i < N; i++) {
-                vp[i] = v[i] + (a[i] + a1[i]) * (0.5 * dt) + (j[i] - j1[i]) * (dt2 / 12.0);
-                xp[i] = x[i] + (v[i] + vp[i]) * (0.5 * dt) + (a[i] - a1[i]) * (dt2 / 12.0);
+                xp[i] = x[i] + v[i] * dt_use + a[i] * (0.5 * dt2) + j[i] * (dt3 / 6.0);
+                vp[i] = v[i] + a[i] * dt_use + j[i] * (0.5 * dt2);
+            }
+            const double tn = t + dt_use;
+            for(int it = 0; it < 2; it++) {
+                eval_tot(tn, xp, vp, a1, j1);
+                for(int i = 0; i < N; i++) {
+                    vp[i] = v[i] + (a[i] + a1[i]) * (0.5 * dt_use) + (j[i] - j1[i]) * (dt2 / 12.0);
+                    xp[i] = x[i] + (v[i] + vp[i]) * (0.5 * dt_use) + (a[i] - a1[i]) * (dt2 / 12.0);
+                }
+            }
+            return tn;
+        };
+        double tn = do_pecec(dt);
+        const double dt1 = fb_compute_substep(N, xp, vp, grp.mass, grp.h_soft);
+        if(dt1 > 0.0 && std::isfinite(dt1)) {
+            double dt_sym = 0.5 * (dt_orig + dt1);
+            if(t + dt_sym > t_target) {dt_sym = t_target - t;}
+            const bool need_refine = clamped ? (dt_sym < dt * (1.0 - 1.0e-9)) : (fabs(dt1 - dt_orig) > 0.10 * dt_orig);
+            if(need_refine && dt_sym > 0.0) {
+                dt = dt_sym;
+                tn = do_pecec(dt);
             }
         }
+        if(!(tn > t)) {return false;}
         eval_tot(tn, xp, vp, a, j);
         for(int i = 0; i < N; i++) {x[i] = xp[i]; v[i] = vp[i];}
         t = tn;
@@ -556,11 +617,12 @@ static std::vector<int>          g_planned_grp_id;
 static std::vector<int>          g_planned_mem_idx;
 static int                       g_n_planned_groups = 0;
 
-/* Active local members & solved group trajectories */
-static std::vector<LocalMember>  g_members;
-static std::vector<int>          g_idx_to_slot;
-static std::vector<SolvedGroup>  g_solved_groups;
-static long long                 g_members_identity_epoch = -1;
+/* Active local members, compact replicated endpoints, and rank-owned solved group trajectories */
+static std::vector<LocalMember>   g_members;
+static std::vector<int>           g_idx_to_slot;
+static std::vector<GroupEndpoint> g_endpoints;    /* replicated on all ranks, indexed by grp_id */
+static std::vector<SolvedGroup>   g_owned_groups; /* ONLY groups owned by this rank: (grp_id % NTask) == ThisTask */
+static long long                  g_members_identity_epoch = -1;
 
 /* Carried P[i].dp keys for tree-rebuild deduplication (separate open vs close lists, keyed by identity_epoch) */
 static std::vector<FBKey>        g_open_dp_keys;
@@ -629,12 +691,12 @@ static inline long long fb_current_identity_epoch(void)
 static void fb_revalidate_if_needed(void)
 {
     const long long id_now = fb_current_identity_epoch();
-    if(g_window_open && !g_solved_groups.empty() && id_now != g_members_identity_epoch) {
+    if(g_window_open && !g_endpoints.empty() && id_now != g_members_identity_epoch) {
         struct KeyRef { FBKey key; int grp_id; int mem_idx; };
         std::vector<KeyRef> refs;
-        for(int g = 0; g < (int)g_solved_groups.size(); g++) {
-            for(int k = 0; k < g_solved_groups[g].n_mem; k++) {
-                refs.push_back(KeyRef{g_solved_groups[g].keys[k], g, k});
+        for(int g = 0; g < (int)g_endpoints.size(); g++) {
+            for(int k = 0; k < g_endpoints[g].n_mem; k++) {
+                refs.push_back(KeyRef{g_endpoints[g].keys[k], g, k});
             }
         }
         std::sort(refs.begin(), refs.end(), [](const KeyRef &a, const KeyRef &b){ return a.key < b.key; });
@@ -649,17 +711,17 @@ static void fb_revalidate_if_needed(void)
             auto it = std::lower_bound(refs.begin(), refs.end(), k,
                                        [](const KeyRef &a, const FBKey &b){ return a.key < b; });
             if(it == refs.end() || !(it->key == k)) {continue;}
-            const SolvedGroup &sg = g_solved_groups[it->grp_id];
+            const GroupEndpoint &ep = g_endpoints[it->grp_id];
             LocalMember lm;
             lm.pidx = i;
             lm.key = k;
-            lm.native_bin = sg.native_bin[it->mem_idx];
+            lm.native_bin = ep.native_bin[it->mem_idx];
             lm.grp_id = it->grp_id;
             lm.mem_in_grp = it->mem_idx;
-            lm.x0 = sg.x0[it->mem_idx];
-            lm.v0 = sg.v0[it->mem_idx];
-            lm.x_end = sg.x_end[it->mem_idx];
-            lm.v_end = sg.v_end[it->mem_idx];
+            lm.x0 = ep.x0[it->mem_idx];
+            lm.v0 = ep.v0[it->mem_idx];
+            lm.x_end = ep.x_end[it->mem_idx];
+            lm.v_end = ep.v_end[it->mem_idx];
             g_idx_to_slot[i] = (int)g_members.size();
             g_members.push_back(lm);
         }
@@ -685,6 +747,52 @@ static void fb_revalidate_if_needed(void)
         }
         g_closing_identity_epoch = id_now;
     }
+}
+
+static bool fb_eval_all_groups_at_time_collective(double t_rel, std::vector<GroupState> &states_out)
+{
+    const int ng = (int)g_endpoints.size();
+    states_out.assign(ng, GroupState{});
+    if(ng <= 0) {return true;}
+
+    const int n_own = (int)g_owned_groups.size();
+    std::vector<GroupState> loc_st(n_own);
+    int loc_fail = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic) reduction(+:loc_fail)
+#endif
+    for(int idx = 0; idx < n_own; idx++) {
+        const SolvedGroup &sg = g_owned_groups[idx];
+        loc_st[idx].grp_id = sg.grp_id;
+        loc_st[idx].n_mem  = sg.n_mem;
+        if(!eval_group_at_time(sg, t_rel, loc_st[idx].pos, loc_st[idx].vel)) {
+            loc_fail++;
+        }
+    }
+
+    int glob_fail = 0;
+    MPI_Allreduce(&loc_fail, &glob_fail, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+    if(glob_fail > 0) {return false;}
+
+    std::vector<int> counts(NTask, 0), displs(NTask, 0);
+    MPI_Allgather(&n_own, 1, MPI_INT, counts.data(), 1, MPI_INT, MPI_COMM_WORLD);
+    int tot = 0;
+    for(int r = 0; r < NTask; r++) {displs[r] = tot; tot += counts[r];}
+    std::vector<GroupState> all_st(tot);
+
+    MPI_Datatype mpi_gs;
+    MPI_Type_contiguous((int)sizeof(GroupState), MPI_BYTE, &mpi_gs);
+    MPI_Type_commit(&mpi_gs);
+    MPI_Allgatherv(loc_st.data(), n_own, mpi_gs,
+                   all_st.data(), counts.data(), displs.data(), mpi_gs, MPI_COMM_WORLD);
+    MPI_Type_free(&mpi_gs);
+
+    for(const auto &st : all_st) {
+        if(st.grp_id >= 0 && st.grp_id < ng) {
+            states_out[st.grp_id] = st;
+        }
+    }
+    return true;
 }
 
 static void fb_zero_dp_by_keys(const std::vector<FBKey> &keys)
@@ -1078,8 +1186,15 @@ void ml_fewbody_prepare_step(double dt_displacement)
     MPI_Bcast(plan.data(), n_plan, mpi_pi, 0, MPI_COMM_WORLD);
     MPI_Type_free(&mpi_pi);
 
-    /* Sort planned keys for O(log N) lookup inside find_timesteps() */
+    /* Sort planned keys for O(log N) lookup inside find_timesteps() and reject duplicate keys (Codex P1-3) */
     std::sort(plan.begin(), plan.end(), [](const PlanItem &a, const PlanItem &b){ return a.key < b.key; });
+    for(int k = 1; k < n_plan; k++) {
+        if(plan[k].key == plan[k - 1].key) {
+            g_n_planned_groups = 0;
+            g_time_prep += timediff(t0, my_second());
+            return;
+        }
+    }
     g_planned_keys.resize(n_plan);
     g_planned_grp_id.resize(n_plan);
     g_planned_mem_idx.resize(n_plan);
@@ -1266,25 +1381,50 @@ void ml_fewbody_open_windows(void)
 
     const int loc_om_n = (int)loc_om.size();
     std::vector<int> counts(NTask, 0), displs(NTask, 0);
-    MPI_Gather(&loc_om_n, 1, MPI_INT, counts.data(), 1, MPI_INT, 0, MPI_COMM_WORLD);
-    std::vector<OpenMemberRec> all_om;
-    if(ThisTask == 0) {
-        int tot = 0;
-        for(int r = 0; r < NTask; r++) {displs[r] = tot; tot += counts[r];}
-        all_om.resize(tot);
-    }
+    MPI_Allgather(&loc_om_n, 1, MPI_INT, counts.data(), 1, MPI_INT, MPI_COMM_WORLD);
+    int tot_om = 0;
+    for(int r = 0; r < NTask; r++) {displs[r] = tot_om; tot_om += counts[r];}
+    std::vector<OpenMemberRec> all_om(tot_om);
     MPI_Datatype mpi_om;
     MPI_Type_contiguous((int)sizeof(OpenMemberRec), MPI_BYTE, &mpi_om);
     MPI_Type_commit(&mpi_om);
-    MPI_Gatherv(loc_om.data(), loc_om_n, mpi_om,
-                all_om.data(), counts.data(), displs.data(), mpi_om, 0, MPI_COMM_WORLD);
+    MPI_Allgatherv(loc_om.data(), loc_om_n, mpi_om,
+                   all_om.data(), counts.data(), displs.data(), mpi_om, MPI_COMM_WORLD);
     MPI_Type_free(&mpi_om);
 
-    /* Single-owner exact adaptive 4th-order Hermite solve on rank 0 */
-    g_solved_groups.clear();
-    int all_ok = 1;
+    /* Exact planned-vs-committed (key, grp_id, mem_idx) equality check (Codex Blind Spot #2 & P1-3):
+     * every planned sink key must have been promoted into its exact planned group & slot. */
+    struct CommittedSlot { FBKey key; int grp_id; int mem_idx; };
+    std::vector<CommittedSlot> committed;
+    committed.reserve(g_planned_keys.size());
+    for(const auto &r : all_om) {
+        if(r.grp_id >= 0 && r.grp_id < g_n_planned_groups) {
+            committed.push_back(CommittedSlot{r.key, r.grp_id, r.mem_idx});
+        }
+    }
+    std::sort(committed.begin(), committed.end(),
+              [](const CommittedSlot &a, const CommittedSlot &b){ return a.key < b.key; });
+    bool key_match = (committed.size() == g_planned_keys.size());
+    if(key_match) {
+        for(size_t k = 0; k < committed.size(); k++) {
+            if(!(committed[k].key == g_planned_keys[k]) ||
+               committed[k].grp_id != g_planned_grp_id[k] ||
+               committed[k].mem_idx != g_planned_mem_idx[k]) {
+                key_match = false;
+                break;
+            }
+        }
+    }
+
+    /* Distributed exact adaptive 4th-order Hermite solve: each rank solves only groups
+     * with (g % NTask) == ThisTask and retains their 17-knot trajectories locally. */
+    g_endpoints.clear();
+    g_owned_groups.clear();
+    int n_fail = key_match ? 0 : 1;
     long long substeps_win = 0;
-    if(ThisTask == 0) {
+    std::vector<GroupEndpoint> loc_ep;
+
+    if(key_match) {
         std::vector<std::vector<OpenMemberRec>> by_grp(g_n_planned_groups);
         for(const auto &r : all_om) {
             if(r.grp_id >= 0 && r.grp_id < g_n_planned_groups) {
@@ -1316,16 +1456,26 @@ void ml_fewbody_open_windows(void)
                 grp_com[g2].h_soft = hs2;
             }
         }
-        g_solved_groups.resize(g_n_planned_groups);
-        int n_fail = 0;
+
+        std::vector<int> my_grps;
+        for(int g = 0; g < g_n_planned_groups; g++) {
+            if((g % NTask) == ThisTask) {my_grps.push_back(g);}
+        }
+        const int n_own = (int)my_grps.size();
+        g_owned_groups.resize(n_own);
+        loc_ep.resize(n_own);
+
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic) reduction(+:substeps_win,n_fail)
 #endif
-        for(int g = 0; g < g_n_planned_groups; g++) {
+        for(int idx = 0; idx < n_own; idx++) {
+            const int g = my_grps[idx];
             auto &vec = by_grp[g];
             std::sort(vec.begin(), vec.end(), [](const OpenMemberRec &a, const OpenMemberRec &b){ return a.mem_idx < b.mem_idx; });
             const int N = (int)vec.size();
             if(N < 2 || N > FB_MAX_GROUP_N) {n_fail++; continue;}
+            SolvedGroup &sg = g_owned_groups[idx];
+            sg.grp_id = g;
             Vec3<double> x0[FB_MAX_GROUP_N], v0[FB_MAX_GROUP_N];
             Vec3<double> a_tree[FB_MAX_GROUP_N], j_tree[FB_MAX_GROUP_N];
             Vec3<double> a_int[FB_MAX_GROUP_N], j_int[FB_MAX_GROUP_N];
@@ -1341,8 +1491,8 @@ void ml_fewbody_open_windows(void)
                 m_tot += mass[k];
                 x_com += x0[k] * mass[k];
                 if(vec[k].h_soft > h_soft) {h_soft = vec[k].h_soft;}
-                g_solved_groups[g].keys[k] = vec[k].key;
-                g_solved_groups[g].native_bin[k] = vec[k].native_bin;
+                sg.keys[k] = vec[k].key;
+                sg.native_bin[k] = vec[k].native_bin;
                 a_es[k] = Vec3<double>{0.0, 0.0, 0.0};
                 j_es[k] = Vec3<double>{0.0, 0.0, 0.0};
             }
@@ -1401,38 +1551,65 @@ void ml_fewbody_open_windows(void)
             if(j_bg_com.norm() < 1.0e-12 * j_int_scale) {j_bg_com = Vec3<double>{0.0, 0.0, 0.0};}
 
             if(!integrate_group_hermite(N, x0, v0, mass, h_soft, a_bg_com, j_bg_com,
-                                        n_ext, ext, dt_drift, g_solved_groups[g])) {
+                                        n_ext, ext, dt_drift, sg)) {
                 n_fail++;
                 continue;
             }
-            substeps_win += g_solved_groups[g].n_substeps;
+            GroupEndpoint &ep = loc_ep[idx];
+            ep.grp_id = g;
+            ep.n_mem  = N;
+            for(int k = 0; k < N; k++) {
+                ep.keys[k]       = sg.keys[k];
+                ep.native_bin[k] = sg.native_bin[k];
+                ep.x0[k]         = sg.x0[k];
+                ep.v0[k]         = sg.v0[k];
+                ep.x_end[k]      = sg.x_end[k];
+                ep.v_end[k]      = sg.v_end[k];
+                ep.mass[k]       = sg.mass[k];
+            }
+            substeps_win += sg.n_substeps;
         }
-        if(n_fail > 0) {all_ok = 0;}
     }
 
-    MPI_Bcast(&all_ok, 1, MPI_INT, 0, MPI_COMM_WORLD);
-    if(!all_ok) {
-        /* Post-promotion solve failure (exceeded FB_MAX_SUBSTEPS, energy/work gate, or NaN):
+    int glob_fail = 0;
+    MPI_Allreduce(&n_fail, &glob_fail, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+    if(glob_fail > 0) {
+        /* Post-promotion solve failure (key mismatch, exceeded FB_MAX_SUBSTEPS, energy/work gate, or NaN):
          * request a clean collective controlled stop rather than leaving promoted sinks un-integrated
-         * with suppressed opening kicks (Codex P0-1 / Claude P0-3). */
-        gizmo_request_controlled_stop(1, "ML_FEWBODY_MULTIPLES: committed group solve failed energy/substep gate",
+         * with suppressed opening kicks (Codex P0-1 / Claude P0-3 / Blind Spot #2). */
+        gizmo_request_controlled_stop(1, "ML_FEWBODY_MULTIPLES: committed group solve failed key/energy/substep gate",
                                       __FILE__, __LINE__, __func__);
         clear_idx_to_slot_sparse();
         g_opening_this_step = false;
         g_window_open = false;
         g_inflight = false;
         g_members.clear();
-        g_solved_groups.clear();
+        g_endpoints.clear();
+        g_owned_groups.clear();
         g_time_solve += timediff(t0, my_second());
         return;
     }
 
-    if(ThisTask != 0) {g_solved_groups.resize(g_n_planned_groups);}
-    MPI_Datatype mpi_sg;
-    MPI_Type_contiguous((int)sizeof(SolvedGroup), MPI_BYTE, &mpi_sg);
-    MPI_Type_commit(&mpi_sg);
-    MPI_Bcast(g_solved_groups.data(), g_n_planned_groups, mpi_sg, 0, MPI_COMM_WORLD);
-    MPI_Type_free(&mpi_sg);
+    /* Allgather compact GroupEndpoint (~2.1 KB/group) across all ranks */
+    const int n_loc_ep = (int)loc_ep.size();
+    std::vector<int> ep_counts(NTask, 0), ep_displs(NTask, 0);
+    MPI_Allgather(&n_loc_ep, 1, MPI_INT, ep_counts.data(), 1, MPI_INT, MPI_COMM_WORLD);
+    int tot_ep = 0;
+    for(int r = 0; r < NTask; r++) {ep_displs[r] = tot_ep; tot_ep += ep_counts[r];}
+    std::vector<GroupEndpoint> all_ep(tot_ep);
+    MPI_Datatype mpi_ep;
+    MPI_Type_contiguous((int)sizeof(GroupEndpoint), MPI_BYTE, &mpi_ep);
+    MPI_Type_commit(&mpi_ep);
+    MPI_Allgatherv(loc_ep.data(), n_loc_ep, mpi_ep,
+                   all_ep.data(), ep_counts.data(), ep_displs.data(), mpi_ep, MPI_COMM_WORLD);
+    MPI_Type_free(&mpi_ep);
+
+    g_endpoints.assign(g_n_planned_groups, GroupEndpoint{});
+    for(const auto &ep : all_ep) {
+        if(ep.grp_id >= 0 && ep.grp_id < g_n_planned_groups) {
+            g_endpoints[ep.grp_id] = ep;
+        }
+    }
 
     /* Apply chord velocities + P[i].dp to local members, and set OldPos/OldVel/OldAcc=0/OldJerk=0
      * so GPU device hermite_source_needs_prediction matches host chord-drifted state bit-for-bit (P0-1)! */
@@ -1440,15 +1617,15 @@ void ml_fewbody_open_windows(void)
     for(int m = 0; m < n_loc; m++) {
         LocalMember &me = g_members[m];
         const int i = me.pidx;
-        const SolvedGroup &sg = g_solved_groups[me.grp_id];
+        const GroupEndpoint &ep = g_endpoints[me.grp_id];
         /* Match by key inside group for safety */
         int k_idx = me.mem_in_grp;
-        if(k_idx < 0 || k_idx >= sg.n_mem || !(sg.keys[k_idx] == me.key)) {
-            for(int k = 0; k < sg.n_mem; k++) {if(sg.keys[k] == me.key) {k_idx = k; break;}}
+        if(k_idx < 0 || k_idx >= ep.n_mem || !(ep.keys[k_idx] == me.key)) {
+            for(int k = 0; k < ep.n_mem; k++) {if(ep.keys[k] == me.key) {k_idx = k; break;}}
             me.mem_in_grp = k_idx;
         }
-        me.x_end = sg.x_end[k_idx];
-        me.v_end = sg.v_end[k_idx];
+        me.x_end = ep.x_end[k_idx];
+        me.v_end = ep.v_end[k_idx];
         const Vec3<double> dx_tot = fb_min_image(me.x_end, me.x0);
         const Vec3<double> v_chord = dx_tot * (1.0 / dt_drift);
         P[i].dp += (v_chord - P[i].Vel) * P[i].Mass;
@@ -1521,7 +1698,8 @@ void ml_fewbody_close_due_windows(void)
     g_inflight = false;
     clear_idx_to_slot_sparse();
     g_members.clear();
-    g_solved_groups.clear();
+    g_endpoints.clear();
+    g_owned_groups.clear();
     gpu_particles_arena_invalidate();
 }
 
@@ -1530,12 +1708,19 @@ void ml_fewbody_force_close_now(void)
     if(!g_window_open) {return;}
     fb_revalidate_if_needed();
     const double t_rel = get_drift_factor_undilated(g_ti_open, All.Ti_Current);
-    const int ng = (int)g_solved_groups.size();
-    std::vector<std::vector<Vec3<double>>> gx(ng, std::vector<Vec3<double>>(FB_MAX_GROUP_N));
-    std::vector<std::vector<Vec3<double>>> gv(ng, std::vector<Vec3<double>>(FB_MAX_GROUP_N));
-    for(int g = 0; g < ng; g++) {
-        eval_group_at_time(g_solved_groups[g], t_rel, gx[g].data(), gv[g].data());
+    std::vector<GroupState> states;
+    if(!fb_eval_all_groups_at_time_collective(t_rel, states)) {
+        gizmo_request_controlled_stop(1, "ML_FEWBODY_MULTIPLES: force_close collective replay failed",
+                                      __FILE__, __LINE__, __func__);
+        clear_idx_to_slot_sparse();
+        g_window_open = false;
+        g_inflight = false;
+        g_members.clear();
+        g_endpoints.clear();
+        g_owned_groups.clear();
+        return;
     }
+
     const int n_mem = (int)g_members.size();
     clear_closing_sparse();
     if((int)g_closing_mask.size() < NumPart) {g_closing_mask.resize(NumPart, 0);}
@@ -1546,8 +1731,8 @@ void ml_fewbody_force_close_now(void)
     for(int m = 0; m < n_mem; m++) {
         const LocalMember &me = g_members[m];
         const int i = me.pidx;
-        const Vec3<double> x_w = fb_wrap_pos(gx[me.grp_id][me.mem_in_grp]);
-        const Vec3<double> v_w = gv[me.grp_id][me.mem_in_grp];
+        const Vec3<double> x_w = fb_wrap_pos(states[me.grp_id].pos[me.mem_in_grp]);
+        const Vec3<double> v_w = states[me.grp_id].vel[me.mem_in_grp];
         P[i].Pos = x_w;
         P[i].dp += (v_w - P[i].Vel) * P[i].Mass;
         P[i].Vel = v_w;
@@ -1577,7 +1762,8 @@ void ml_fewbody_force_close_now(void)
     g_stat_early_closes++;
     clear_idx_to_slot_sparse();
     g_members.clear();
-    g_solved_groups.clear();
+    g_endpoints.clear();
+    g_owned_groups.clear();
     gpu_particles_arena_invalidate();
 }
 
@@ -1585,7 +1771,13 @@ void ml_fewbody_apply_frame_shift(const double delta[3])
 {
     if(!g_window_open) {return;}
     const Vec3<double> sh{delta[0], delta[1], delta[2]};
-    for(auto &sg : g_solved_groups) {
+    for(auto &ep : g_endpoints) {
+        for(int k = 0; k < ep.n_mem; k++) {
+            ep.x0[k]    = fb_wrap_pos(ep.x0[k] + sh);
+            ep.x_end[k] = fb_wrap_pos(ep.x_end[k] + sh);
+        }
+    }
+    for(auto &sg : g_owned_groups) {
         for(int k = 0; k < sg.n_mem; k++) {
             sg.x0[k]    = fb_wrap_pos(sg.x0[k] + sh);
             sg.x_end[k] = fb_wrap_pos(sg.x_end[k] + sh);
@@ -1608,12 +1800,12 @@ void ml_fewbody_apply_frame_shift(const double delta[3])
 void ml_fewbody_before_hermite_step(void)
 {
     fb_revalidate_if_needed();
-    if(!g_window_open || g_solved_groups.empty()) {return;}
+    if(!g_window_open || g_endpoints.empty()) {return;}
     /* Mid-window sink mutation guard (Codex P0-4 / Claude P1-1): if any member's mass changed
      * (accretion or swallowing), trigger a collective early close at All.Ti_Current. */
     int loc_mut = 0;
     for(const auto &me : g_members) {
-        const double m0 = g_solved_groups[me.grp_id].mass[me.mem_in_grp];
+        const double m0 = g_endpoints[me.grp_id].mass[me.mem_in_grp];
         if(me.pidx < 0 || me.pidx >= NumPart || fabs(P[me.pidx].Mass - m0) > 1.0e-12 * std::max(m0, 1.0e-30)) {
             loc_mut = 1;
             break;
@@ -1683,16 +1875,17 @@ void ml_fewbody_snapshot_begin(void)
 {
     g_snap_saved.clear();
     fb_revalidate_if_needed();
-    if(!g_window_open || g_members.empty() || g_solved_groups.empty()) {return;}
+    /* Rank-symmetric guard BEFORE collective group evaluation */
+    if(!g_window_open || g_endpoints.empty()) {return;}
 
     const double t_rel = get_drift_factor_undilated(g_ti_open, All.Ti_Current);
-    /* Pre-evaluate every solved group at t_rel once */
-    const int ng = (int)g_solved_groups.size();
-    std::vector<std::vector<Vec3<double>>> gx(ng, std::vector<Vec3<double>>(FB_MAX_GROUP_N));
-    std::vector<std::vector<Vec3<double>>> gv(ng, std::vector<Vec3<double>>(FB_MAX_GROUP_N));
-    for(int g = 0; g < ng; g++) {
-        eval_group_at_time(g_solved_groups[g], t_rel, gx[g].data(), gv[g].data());
+    std::vector<GroupState> states;
+    if(!fb_eval_all_groups_at_time_collective(t_rel, states)) {
+        gizmo_request_controlled_stop(1, "ML_FEWBODY_MULTIPLES: snapshot collective replay failed",
+                                      __FILE__, __LINE__, __func__);
+        return;
     }
+    if(g_members.empty()) {return;}
 
     /* Match by full 3-tuple FBKey (immune to io.cc:113 rearrange_particle_sequence!) */
     std::vector<std::pair<FBKey, int>> key_to_slot(g_members.size());
@@ -1716,8 +1909,8 @@ void ml_fewbody_snapshot_begin(void)
         g_idx_to_slot[i] = slot;
 
         g_snap_saved.push_back(SnapSaved{i, P[i].Pos, P[i].Vel});
-        P[i].Pos = fb_wrap_pos(gx[me.grp_id][me.mem_in_grp]);
-        P[i].Vel = gv[me.grp_id][me.mem_in_grp];
+        P[i].Pos = fb_wrap_pos(states[me.grp_id].pos[me.mem_in_grp]);
+        P[i].Vel = states[me.grp_id].vel[me.mem_in_grp];
     }
 }
 
@@ -1734,15 +1927,15 @@ void ml_fewbody_snapshot_end(void)
 
 void ml_fewbody_finalize(void)
 {
-    long long loc[4] = {g_stat_members_tot, g_stat_early_closes, g_stat_windows, g_stat_groups_tot};
-    long long glob[4] = {0, 0, 0, 0};
-    MPI_Reduce(loc, glob, 4, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+    long long loc[2] = {g_stat_members_tot, g_stat_substeps_tot};
+    long long glob[2] = {0, 0};
+    MPI_Reduce(loc, glob, 2, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
     double tloc[2] = {g_time_prep, g_time_solve}, tmax[2] = {0.0, 0.0};
     MPI_Reduce(tloc, tmax, 2, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
     if(ThisTask == 0) {
         printf("ML_FEWBODY_MULTIPLES summary: windows=%lld avg_groups=%.2f promoted_sinks=%lld substeps=%lld early_close=%lld maxrank_s(prep=%.2f solve=%.2f)\n",
                g_stat_windows, (double)g_stat_groups_tot / std::max(g_stat_windows, 1LL),
-               glob[0], g_stat_substeps_tot, g_stat_early_closes, tmax[0], tmax[1]);
+               glob[0], glob[1], g_stat_early_closes, tmax[0], tmax[1]);
         fflush(stdout);
     }
 }
