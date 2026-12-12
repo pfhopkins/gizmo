@@ -19,12 +19,6 @@
 #include "../cooling/disk_betacool.h"
 #include "../cooling/planet_heating.h"
 #include "../solids/grain_promotion.h"
-#ifdef ML_SMOOTH_ORBIT
-#include "../ml/smooth_orbit.h"
-#endif
-#ifdef ML_LOCAL_ISLANDS
-#include "../ml/local_islands.h"
-#endif
 #ifdef ML_DEEP_ORBIT
 #include "../ml/deep_orbit.h"
 #endif
@@ -111,12 +105,6 @@ int gizmo_poll_controlled_stop(void) { gizmo_collect_controlled_stop(); return g
 [[noreturn]] void gizmo_clean_exit(int status)
 {
     mg_free_kept_amg_hierarchy(0);
-#ifdef ML_SMOOTH_ORBIT
-    ml_smooth_orbit_finalize();
-#endif
-#ifdef ML_LOCAL_ISLANDS
-    ml_local_islands_finalize();
-#endif
     gizmo_kokkos_finalize();  /* must precede MPI_Finalize */
     if(status == 0 && (gizmo_controlled_stop_code() != 0 || gizmo_controlled_stop_local_reason() != NULL))
     {
@@ -194,12 +182,6 @@ static void compute_transport_subcycle_count(void)
 void run(void)
 {
     cpu_charge(CPU_MISC, measure_time());
-#ifdef ML_SMOOTH_ORBIT
-    ml_smooth_orbit_init();
-#endif
-#ifdef ML_LOCAL_ISLANDS
-    ml_local_islands_init();
-#endif
 
     if(RestartFlag != 1)		/* need to compute forces at initial synchronization time, unless we restarted from restart files */
     {
@@ -371,12 +353,6 @@ void run(void)
         HermiteOnlyFlag = 0;
 #endif
         do_first_halfstep_kick();	/* half-step kick at beginning of timestep for synchronous particles */
-#ifdef ML_SMOOTH_ORBIT
-        ml_smooth_orbit_capture_anchors();
-#endif
-#ifdef ML_LOCAL_ISLANDS
-        ml_local_islands_open_windows();
-#endif
 #ifdef ML_DEEP_ORBIT
         ml_deep_orbit_open_windows();
 #endif
@@ -408,12 +384,6 @@ void run(void)
                                              * If needed, this function will also write an output file
                                              * at the desired time.
                                              */
-#ifdef ML_SMOOTH_ORBIT
-        ml_smooth_orbit_drift_stale_members();
-#endif
-#ifdef ML_LOCAL_ISLANDS
-        ml_local_islands_close_due_windows();
-#endif
 #ifdef ML_DEEP_ORBIT
         ml_deep_orbit_close_due_windows();
 #endif
@@ -479,12 +449,6 @@ void run(void)
          * rank derives the same answer.  The cost is that these runs give up reusing one
          * decomposition across several tree builds; the startup notice in begrun() says so. */
         if(TreeReconstructFlag || domain_cadence_reached) {DomainReconstructFlag = 1;}
-#endif
-#ifdef ML_LOCAL_ISLANDS
-        /* Same-domain-frame tree-only repair for closing islands that fell back from chord drift:
-         * rebuilds the tree on the existing domain frame without forcing a randomized domain decomp. */
-        if(ml_local_islands_consume_tree_repair_flag()) {TreeReconstructFlag = 1;}
-        ml_local_islands_on_tree_step((domain_cadence_reached || DomainReconstructFlag || TreeReconstructFlag) ? 1 : 0);
 #endif
 #ifdef ML_DEEP_ORBIT
         ml_deep_orbit_on_tree_step((domain_cadence_reached || DomainReconstructFlag || TreeReconstructFlag) ? 1 : 0);

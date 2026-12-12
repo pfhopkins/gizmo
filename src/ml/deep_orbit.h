@@ -3,9 +3,6 @@
 
 #ifdef ML_DEEP_ORBIT
 
-#if defined(ML_LOCAL_ISLANDS) || defined(ML_SMOOTH_ORBIT)
-#error "ML_DEEP_ORBIT cannot be combined with ML_LOCAL_ISLANDS or ML_SMOOTH_ORBIT (conflicting trajectory/kick ownership)."
-#endif
 
 /* Called at the start of find_timesteps() before individual particle bins are assigned. */
 void ml_deep_orbit_prepare_step(double dt_displacement);

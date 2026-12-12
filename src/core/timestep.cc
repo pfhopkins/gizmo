@@ -12,12 +12,6 @@
 #include "../declarations/allvars.h"
 #include "../declarations/multifluid_helpers.h"
 #include "../core/proto.h"
-#ifdef ML_SMOOTH_ORBIT
-#include "../ml/smooth_orbit.h"
-#endif
-#ifdef ML_LOCAL_ISLANDS
-#include "../ml/local_islands.h"
-#endif
 #ifdef ML_DEEP_ORBIT
 #include "../ml/deep_orbit.h"
 #endif
@@ -109,9 +103,6 @@ static inline void update_sink_gas_search_schedule(int idx)
 void find_timesteps(void)
 {
     cpu_charge(CPU_MISC, measure_time());
-#ifdef ML_SMOOTH_ORBIT
-    ml_smooth_orbit_prepare_step();
-#endif
 
     int i, bin, binold, prev, next;
     integertime ti_step, ti_step_old, ti_min, ti_stepmax, ti_max;
@@ -124,9 +115,6 @@ void find_timesteps(void)
     if(All.HighestActiveTimeBin == All.HighestOccupiedTimeBin || dt_displacement == 0)
         find_dt_displacement_constraint(All.cf_hubble_a * All.cf_atime * All.cf_atime);
 
-#ifdef ML_LOCAL_ISLANDS
-    ml_local_islands_prepare_step(dt_displacement);
-#endif
 #ifdef ML_DEEP_ORBIT
     ml_deep_orbit_prepare_step(dt_displacement);
 #endif
@@ -313,25 +301,6 @@ void find_timesteps(void)
             }
         }
         if(All.Ti_Current < TIMEBASE) {
-#ifdef ML_SMOOTH_ORBIT
-            if(P[i].ML_SmoothOrbitActive > 0 && ml_smooth_orbit_is_group_active()
-               && P[i].ML_CohortGen == ml_smooth_orbit_host_model_ptr()->cohort_gen)
-            {
-                bin = ml_smooth_orbit_get_group_timebin();
-                ti_step = GET_INTEGERTIME_FROM_TIMEBIN(bin);
-            }
-#endif
-#ifdef ML_LOCAL_ISLANDS
-            if(ml_local_islands_is_member_active(i))
-            {
-                const int isl_bin = ml_local_islands_get_timebin(P[i].ML_IslandID, P[i].ML_IslandGen);
-                if(isl_bin > 0 && isl_bin < TIMEBINS && TimeBinActive[isl_bin])
-                {
-                    bin = isl_bin;
-                    ti_step = GET_INTEGERTIME_FROM_TIMEBIN(bin);
-                }
-            }
-#endif
 #ifdef ML_DEEP_ORBIT
             {
                 const int do_bin = ml_deep_orbit_maybe_promote_bin(i, bin);
@@ -1944,15 +1913,6 @@ void process_wake_ups(void)
 	auto process_one_wakeup_candidate = [&](int idx_p) {
 #if !defined(AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE)
 	    if(P[idx_p].Type != 0) {return;} // only gas particles can be awakened
-#endif
-#ifdef ML_LOCAL_ISLANDS
-	    /* Never split an open collisionless island's shared timestep via an AGS wakeup;
-	     * the island closes coherently at ti_close and re-enters native scheduling cleanly. */
-	    if(P[idx_p].Type != 0 && ml_local_islands_is_member_active(idx_p)) {
-		P[idx_p].wakeup = 0;
-		if(WakeupDirty) {WakeupDirty[idx_p] = 0;}
-		return;
-	    }
 #endif
 #ifdef ML_DEEP_ORBIT
 	    if(P[idx_p].Type != 0 && ml_deep_orbit_is_inflight_member(idx_p)) {

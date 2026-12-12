@@ -513,9 +513,6 @@ extern "C" int drift_kick_table_mirror_refresh(double **storage, struct DriftKic
 
     *view = drift_kick_table_view(NULL, NULL, 0.0, 0.0, All.Timebase_interval,
                                   All.ComovingIntegrationOn ? 1 : 0);
-#ifdef ML_SMOOTH_ORBIT
-    view->ml_model = ml_smooth_orbit_device_model_ptr();
-#endif
     if(!view->comoving) {return 0;}   /* tables never built; the elapsed-time branch needs none of them */
 
     if(!*storage) {
@@ -533,9 +530,6 @@ extern "C" int drift_kick_table_mirror_refresh(double **storage, struct DriftKic
     *view = drift_kick_table_view(*storage, *storage + DRIFT_TABLE_LENGTH,
                                   DriftTable_logTimeBegin, DriftTable_logTimeMax,
                                   All.Timebase_interval, 1);
-#ifdef ML_SMOOTH_ORBIT
-    view->ml_model = ml_smooth_orbit_device_model_ptr();
-#endif
     return 0;
 }
 

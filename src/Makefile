@@ -1314,18 +1314,6 @@ endif
 # cpu.txt timing breakdown (OUTPUT_TIMING_BREAKDOWN): Kokkos Tools callbacks and device events; empty without the flag
 GPU_OBJS += system/timing_breakdown.o
 
-# on-the-fly smooth-potential orbit propagator (ML_SMOOTH_ORBIT): Kokkos-native model fit and device evaluator
-ifeq (ML_SMOOTH_ORBIT,$(findstring ML_SMOOTH_ORBIT,$(CONFIGVARS)))
-GPU_OBJS += ml/smooth_orbit.o
-INCL     += ml/smooth_orbit.h
-endif
-
-# multi-island local-clock orbit engine (ML_LOCAL_ISLANDS): Kokkos-native multi-substructure propagator
-ifneq (,$(filter ML_LOCAL_ISLANDS,$(CONFIGVARS)))
-GPU_OBJS += ml/local_islands.o
-INCL     += ml/local_islands.h
-endif
-
 # shared softened-field spatial patches (ML_SHARED_FIELD_PATCHES): rank-local gravity walk accelerator
 ifneq (,$(filter ML_SHARED_FIELD_PATCHES,$(CONFIGVARS)))
 GPU_OBJS += ml/shared_field_patches.o
@@ -1566,10 +1554,6 @@ system/gpu_particles_arena.o: system/gpu_particles_arena.cc $(INCL) $(CONFIG) co
 system/kokkos_mem_telemetry.o: system/kokkos_mem_telemetry.cc $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 system/timing_breakdown.o: system/timing_breakdown.cc $(INCL) $(CONFIG) compile_time_info.cc
-	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
-ml/smooth_orbit.o: ml/smooth_orbit.cc $(INCL) $(CONFIG) compile_time_info.cc
-	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
-ml/local_islands.o: ml/local_islands.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 ml/shared_field_patches.o: ml/shared_field_patches.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@

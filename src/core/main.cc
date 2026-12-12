@@ -23,12 +23,6 @@
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
-#ifdef ML_SMOOTH_ORBIT
-#include "../ml/smooth_orbit.h"
-#endif
-#ifdef ML_LOCAL_ISLANDS
-#include "../ml/local_islands.h"
-#endif
 #ifdef ML_DEEP_ORBIT
 #include "../ml/deep_orbit.h"
 #endif
@@ -275,12 +269,6 @@ int main(int argc, char **argv)
   int badstop_exit = (gizmo_controlled_stop_code() != 0) ? 1 : 0;
 
   mg_free_kept_amg_hierarchy(0);  /* the MG solver's kept AMG hierarchy, if any */
-#ifdef ML_SMOOTH_ORBIT
-  ml_smooth_orbit_finalize();
-#endif
-#ifdef ML_LOCAL_ISLANDS
-  ml_local_islands_finalize();
-#endif
 #ifdef ML_SHARED_FIELD_PATCHES
   ml_sfp_finalize();
 #endif

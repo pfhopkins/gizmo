@@ -9,9 +9,6 @@
 #include <sys/types.h>
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
-#ifdef ML_LOCAL_ISLANDS
-#include "../ml/local_islands.h"
-#endif
 #ifdef ML_DEEP_ORBIT
 #include "../ml/deep_orbit.h"
 #endif
@@ -211,9 +208,6 @@ void savepositions(int num)
         ngroups = All.NumFilesPerSnapshot / All.NumFilesWrittenInParallel;
         if((All.NumFilesPerSnapshot % All.NumFilesWrittenInParallel)) {ngroups++;}
 
-#ifdef ML_LOCAL_ISLANDS
-        ml_local_islands_snapshot_begin();
-#endif
 #ifdef ML_DEEP_ORBIT
         ml_deep_orbit_snapshot_begin();
 #endif
@@ -236,9 +230,6 @@ void savepositions(int num)
 #endif
 #ifdef ML_DEEP_ORBIT
         ml_deep_orbit_snapshot_end();
-#endif
-#ifdef ML_LOCAL_ISLANDS
-        ml_local_islands_snapshot_end();
 #endif
 
         myfree(CommBuffer);

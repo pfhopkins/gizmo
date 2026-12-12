@@ -16,9 +16,6 @@
 #if (SINGLE_STAR_TIMESTEPPING > 0)
 #include "../gravity/binary_functions.h"   /* binary_relative_speed_bound, for the motion bound below */
 #endif
-#ifdef ML_SMOOTH_ORBIT
-#include "../ml/smooth_orbit.h"
-#endif
 #ifdef ML_FEWBODY_MULTIPLES
 #include "../ml/fewbody_multiples.h"
 #endif
@@ -173,9 +170,6 @@ struct DriftKickTableView
     double logTimeMax;          /*!< log of the scale factor they end at */
     double timebase_interval;   /*!< code time per unit of integer time */
     int comoving;               /*!< nonzero if the tables are live and must be used */
-#ifdef ML_SMOOTH_ORBIT
-    const struct SmoothOrbitModel *ml_model; /*!< immutable smooth-potential model for promoted orbits */
-#endif
 };
 
 /* Assembles a view. Both the host entry points and the device-side mirror build
@@ -192,9 +186,6 @@ struct DriftKickTableView drift_kick_table_view(const double *drift, const doubl
     view.logTimeMax = logTimeMax;
     view.timebase_interval = timebase_interval;
     view.comoving = comoving;
-#ifdef ML_SMOOTH_ORBIT
-    view.ml_model = NULL;
-#endif
     return view;
 }
 
@@ -204,9 +195,6 @@ static inline struct DriftKickTableView drift_kick_table_view_host(void)
 {
     struct DriftKickTableView view = drift_kick_table_view(DriftTable, GravKickTable, DriftTable_logTimeBegin,
                                                            DriftTable_logTimeMax, All.Timebase_interval, All.ComovingIntegrationOn);
-#ifdef ML_SMOOTH_ORBIT
-    view.ml_model = ml_smooth_orbit_host_model_ptr();
-#endif
     return view;
 }
 
@@ -632,12 +620,6 @@ double particle_motion_speed_bound(int i, const struct particle_data *pp, const 
         bound += share * binary_relative_speed_bound(i, pp);
     }
 #endif
-#ifdef ML_SMOOTH_ORBIT
-    if(pp[i].ML_SmoothOrbitActive > 0 && (double)pp[i].ML_SpeedBound > bound)
-    {
-        bound = (double)pp[i].ML_SpeedBound;
-    }
-#endif
     const double dilation = timestep_dilation_factor(i, pp);   /* 1 unless zoom dilation is active */
     bound *= dilation;
 #ifdef DILATION_FOR_STELLAR_KINEMATICS_ONLY
@@ -717,12 +699,6 @@ struct particle_straight_motion particle_straight_line_motion(int i, const struc
     }
 #endif
     m.velocity = particle_drift_velocity(i, pp, cell);
-#ifdef ML_SMOOTH_ORBIT
-    if(pp[i].ML_SmoothOrbitActive > 0)
-    {
-        m.residual_speed = m.velocity.norm() + (double)pp[i].ML_SpeedBound;
-    }
-#endif
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION == 2) || (HYDRO_FIX_MESH_MOTION == 3))
     if(pp[i].Type == 0) {m.residual_speed = 2.0 * m.velocity.norm();}
 #endif
@@ -1173,23 +1149,6 @@ void particle_position_step(Motion &a, double dt_drift, Vec3<double> &fewbody_ki
        with its own velocity. */
 #if (SINGLE_STAR_TIMESTEPPING > 0)
     volatile int super_timestepped_sink = is_super_timestepped_sink(a.i, a.particles());
-#endif
-#ifdef ML_SMOOTH_ORBIT
-    volatile int ml_smooth_member = (a.stored().ML_SmoothOrbitActive > 0 && tables && tables->ml_model
-                                     && tables->ml_model->valid
-                                     && a.stored().ML_CohortGen == tables->ml_model->cohort_gen) ? 1 : 0;
-    if(ml_smooth_member)
-    {
-        Vec3<double> out_pos, out_vel;
-        ml_smooth_orbit_evaluate(a.stored().ML_AnchorPos, a.stored().ML_AnchorVel,
-                                 (long long)a.stored().ML_AnchorTi, (long long)ti_to,
-                                 tables->timebase_interval, tables->drift, tables->gravkick,
-                                 tables->logTimeBegin, tables->logTimeMax, tables->comoving,
-                                 DRIFT_TABLE_LENGTH, *(tables->ml_model), out_pos, out_vel);
-        a.pos() = out_pos;
-        a.vel() = out_vel;
-    }
-    else
 #endif
 #if (SINGLE_STAR_TIMESTEPPING > 0)
     if(super_timestepped_sink)

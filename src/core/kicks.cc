@@ -5,12 +5,6 @@
 #include <math.h>
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
-#ifdef ML_SMOOTH_ORBIT
-#include "../ml/smooth_orbit.h"
-#endif
-#ifdef ML_LOCAL_ISLANDS
-#include "../ml/local_islands.h"
-#endif
 #ifdef ML_DEEP_ORBIT
 #include "../ml/deep_orbit.h"
 #endif
@@ -121,12 +115,6 @@ void do_first_halfstep_kick(void)
 void do_second_halfstep_kick(void)
 {
     int i; integertime ti_step, tstart=0, tend=0;
-#ifdef ML_SMOOTH_ORBIT
-    ml_smooth_orbit_sync_group_momentum();
-#endif
-#ifdef ML_LOCAL_ISLANDS
-    ml_local_islands_refresh_ext_accel_before_kick2();
-#endif
 
 #if defined(CBE_INTEGRATOR_OWN_MESH)
     /* Palindromic operator split: kick1 is gravity->CBE; kick2 is CBE->gravity,
@@ -672,23 +660,6 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
         }
 #if (SINGLE_STAR_TIMESTEPPING > 0)  //if we're super-timestepping, the above accounts for the change in COM velocity. Now we do the internal binary velocity change
         if((P[i].Type == 5) && (P[i].SuperTimestepFlag>=2)) {dp += (P[i].COM_GravAccel - P[i].GravAccel) * (mass_pred * dt_gravkick);}
-#endif
-#ifdef ML_SMOOTH_ORBIT
-        if(P[i].ML_SmoothOrbitActive > 0 && ml_smooth_orbit_is_group_active())
-        {
-            const SmoothOrbitModel *ml_m = ml_smooth_orbit_host_model_ptr();
-            if(P[i].ML_CohortGen == ml_m->cohort_gen)
-            {
-                const Vec3<double> a_com{ml_m->center_acc[0], ml_m->center_acc[1], ml_m->center_acc[2]};
-                dp += (a_com - P[i].GravAccel) * (mass_pred * dt_gravkick);
-            }
-        }
-#endif
-#ifdef ML_LOCAL_ISLANDS
-        if(ml_local_islands_is_member_active(i))
-        {
-            dp += (P[i].ML_IslandExtAccel - P[i].GravAccel) * (mass_pred * dt_gravkick);
-        }
 #endif
 #ifdef ML_DEEP_ORBIT
         if((mode == 0 && ml_deep_orbit_is_opening_member(i)) ||

@@ -12,9 +12,6 @@
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
-#ifdef ML_LOCAL_ISLANDS
-#include "../ml/local_islands.h"
-#endif
 #include "../mesh/kernel.h"
 #include "../sidm/dm_cooling_tables.h"   /* InitCool_dm() declaration only; the full dm_fluid_functions.h chain belongs in GPU_OBJS TUs where Kokkos_Core.hpp is in-scope, not in host TUs like this one */
 #ifdef CBE_INTEGRATOR_RADIATION
@@ -379,11 +376,6 @@ void begrun(void)
       All.GravityHostWalkBelowActive = all.GravityHostWalkBelowActive;
       All.HostThreadMinCount = all.HostThreadMinCount;
       All.TreeUpdateHostBelowActive = all.TreeUpdateHostBelowActive;
-#ifdef ML_LOCAL_ISLANDS
-      All.ML_IslandDtCutFrac = all.ML_IslandDtCutFrac;
-      All.ML_IslandMaxResid = all.ML_IslandMaxResid;
-      All.ML_IslandWindowTdyn = all.ML_IslandWindowTdyn;
-#endif
       All.TreeUpdateFullSweep_ActiveFraction = all.TreeUpdateFullSweep_ActiveFraction;
       /* The rest of this block is the same kind of thing: how accurately or how often something is
        * computed, rather than what is being computed.  A physical coefficient is deliberately not
@@ -2180,19 +2172,6 @@ void read_parameter_file(char *fname)
         strcpy(tag[nt], "NeighborLoopModeBThresholdSum");
         addr[nt] = &All.NeighborLoopModeBThresholdSum;
         id[nt++] = INT;
-#ifdef ML_LOCAL_ISLANDS
-        strcpy(tag[nt], "ML_IslandDtCutFrac");
-        addr[nt] = &All.ML_IslandDtCutFrac;
-        id[nt++] = REAL;
-
-        strcpy(tag[nt], "ML_IslandMaxResid");
-        addr[nt] = &All.ML_IslandMaxResid;
-        id[nt++] = REAL;
-
-        strcpy(tag[nt], "ML_IslandWindowTdyn");
-        addr[nt] = &All.ML_IslandWindowTdyn;
-        id[nt++] = REAL;
-#endif
 
         strcpy(tag[nt], "NeighborLoopModeBThresholdMax");
         addr[nt] = &All.NeighborLoopModeBThresholdMax;
@@ -3369,11 +3348,6 @@ void read_parameter_file(char *fname)
                 }
                 if(strcmp("DesNumNgb",tag[i])==0) {*((double *)addr[i])=(0.5*(KERNEL_NMIN+KERNEL_NMAX)); printf("Tag %s (%s) not set in parameter file: you did not set a target effective neighbor number for the interaction kernel. Trying to set a reasonable guess of =%g based on the kernel specified, but PLEASE CHECK that this is intended and experiment with different values or set your own for safety. \n",tag[i],alternate_tag[i],All.DesNumNgb); continue;}
                 if(strcmp("NeighborLoopModeBThresholdSum",tag[i])==0) {*((int *)addr[i])=-1; continue;} /* unset -> each loop's built-in default */
-#ifdef ML_LOCAL_ISLANDS
-                if(strcmp("ML_IslandDtCutFrac",tag[i])==0) {*((double *)addr[i])=0.65; continue;}
-                if(strcmp("ML_IslandMaxResid",tag[i])==0) {*((double *)addr[i])=0.25; continue;}
-                if(strcmp("ML_IslandWindowTdyn",tag[i])==0) {*((double *)addr[i])=1.5; continue;}
-#endif
                 if(strcmp("NeighborLoopModeBThresholdMax",tag[i])==0) {*((int *)addr[i])=-1; continue;} /* unset -> each loop's built-in default */
                 if(strcmp("NeighborLoopModeDThresholdSum",tag[i])==0) {*((int *)addr[i])=-1; continue;} /* unset -> 0: Mode D wherever Mode B is not chosen */
                 if(strcmp("NeighborLoopModeDThresholdMax",tag[i])==0) {*((int *)addr[i])=-1; continue;}
@@ -3852,20 +3826,6 @@ void read_parameter_file(char *fname)
     {
         if(ThisTask==0) {printf("NeighborLoopModeBThresholdSum must be >= -1 (-1 = unset/use per-loop defaults, 0 = disable Mode B on adaptive paths, positive = threshold)\n");} endrun(1);
     }
-#ifdef ML_LOCAL_ISLANDS
-    if(!std::isfinite(All.ML_IslandDtCutFrac))
-    {
-        if(ThisTask==0) {printf("ML_IslandDtCutFrac must be finite (>0 scales dt_med, <0 scales |val|*MaxSizeTimestep, 0 selects all eligible collisionless particles)\n");} endrun(1);
-    }
-    if(!std::isfinite(All.ML_IslandMaxResid) || All.ML_IslandMaxResid <= 0.0)
-    {
-        if(ThisTask==0) {printf("ML_IslandMaxResid must be finite and > 0 (default 0.25)\n");} endrun(1);
-    }
-    if(!std::isfinite(All.ML_IslandWindowTdyn) || All.ML_IslandWindowTdyn <= 0.0)
-    {
-        if(ThisTask==0) {printf("ML_IslandWindowTdyn must be finite and > 0 (default 1.5)\n");} endrun(1);
-    }
-#endif
     if(All.NeighborLoopModeBThresholdMax < -1)
     {
         if(ThisTask==0) {printf("NeighborLoopModeBThresholdMax must be >= -1 (-1 = unset/use per-loop defaults, 0 = disable Mode B on adaptive paths, positive = threshold)\n");} endrun(1);
@@ -4133,9 +4093,6 @@ void readjust_timebase(double TimeMax_old, double TimeMax_new)
       StTPrev /= 2;
       StTUpdatedAt /= 2;
 #endif
-#ifdef ML_LOCAL_ISLANDS
-      ml_local_islands_rescale_timeline();
-#endif
       if(All.HighestActiveTimeBin > 0) {All.HighestActiveTimeBin--;} /* every occupied bin moves down by one below */
       if(All.HighestOccupiedTimeBin > 0) {All.HighestOccupiedTimeBin--;}
 
@@ -4144,9 +4101,6 @@ void readjust_timebase(double TimeMax_old, double TimeMax_new)
         P[i].Ti_begstep /= 2;
         P[i].Ti_current /= 2;
         P[i].dt_step /= 2;
-#if defined(ML_SMOOTH_ORBIT) || defined(ML_LOCAL_ISLANDS)
-        P[i].ML_AnchorTi /= 2;
-#endif
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
         if(P[i].Type == 0) {
             auto &crossing = CellP[i].CRShock;

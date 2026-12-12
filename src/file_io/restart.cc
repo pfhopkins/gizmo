@@ -12,12 +12,6 @@
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
-#ifdef ML_SMOOTH_ORBIT
-#include "../ml/smooth_orbit.h"
-#endif
-#ifdef ML_LOCAL_ISLANDS
-#include "../ml/local_islands.h"
-#endif
 #include "../domain/domain.h"
 #include "../gravity/let_data.h"
 #include "../gravity/gpu_peano_walk.h"
@@ -51,14 +45,8 @@ static void byten(void *x, size_t n, int modus);
 #define RESTARTFILE_LAYOUT_VERSION 3u
 #endif
 enum {RESTART_ITEM_ALL, RESTART_ITEM_P, RESTART_ITEM_CELL, RESTART_ITEM_NODE, RESTART_ITEM_EXTNODE, RESTART_ITEM_TOPNODE, RESTART_ITEM_TIMEBINS, RESTART_ITEM_CHIMES_GAS, RESTART_ITEM_CHIMES_FLOAT, RESTART_ITEM_CHIMES_SPECIES, RESTART_ITEM_TURB_MODES,
-#ifdef ML_LOCAL_ISLANDS
-      RESTART_ITEM_ML_ISLANDS,
-#endif
       RESTART_N_ITEMS};
 static const char *restart_item_names[RESTART_N_ITEMS] = {"All", "P", "CellP", "tree node", "tree node extension", "top node", "timebin count", "Chimes gas state", "Chimes abundance", "Chimes species", "turbulent driving modes"
-#ifdef ML_LOCAL_ISLANDS
-      , "ML_LOCAL_ISLANDS state"
-#endif
 };
 struct restart_layout_header {unsigned int magic, layout_version; unsigned long long n_tasks, item_size[RESTART_N_ITEMS];};
 
@@ -80,13 +68,6 @@ static struct restart_layout_header restart_layout_header_of_this_run(void)
 #endif
 #ifdef TURB_DRIVING
     hdr.item_size[RESTART_ITEM_TURB_MODES] = (unsigned long long) StNModes; /* set by init_turb from the parameters, before any restart read; the mode arrays are allocated at it */
-#endif
-#ifdef ML_LOCAL_ISLANDS
-    {
-        void *ml_ptr = NULL; size_t ml_bytes = 0;
-        ml_local_islands_restart_buffer(&ml_ptr, &ml_bytes);
-        hdr.item_size[RESTART_ITEM_ML_ISLANDS] = (unsigned long long) ml_bytes;
-    }
 #endif
     return hdr;
 }
@@ -346,20 +327,6 @@ void restart(int modus)
 	    {
 	      byten(&All, sizeof(struct global_data_all_processes), modus);
 	      if(ThisTask == 0 && modus > 0) {all_task0 = All;}
-#ifdef ML_SMOOTH_ORBIT
-	      void *ml_state_ptr = NULL;
-	      size_t ml_state_bytes = 0;
-	      ml_smooth_orbit_restart_buffer(&ml_state_ptr, &ml_state_bytes);
-	      if(ml_state_ptr && ml_state_bytes > 0) {byten(ml_state_ptr, ml_state_bytes, modus);}
-	      if(modus > 0) {ml_smooth_orbit_post_restart();}
-#endif
-#ifdef ML_LOCAL_ISLANDS
-	      void *isl_state_ptr = NULL;
-	      size_t isl_state_bytes = 0;
-	      ml_local_islands_restart_buffer(&isl_state_ptr, &isl_state_bytes);
-	      if(isl_state_ptr && isl_state_bytes > 0) {byten(isl_state_ptr, isl_state_bytes, modus);}
-	      if(modus > 0) {ml_local_islands_post_restart();}
-#endif
 	    }
 
 	  if(modus > 0 && groupTask == 0)	/* read -- required Bcast: must fire on every participant even on failure */
