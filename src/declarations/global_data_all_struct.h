@@ -475,6 +475,13 @@ struct global_data_all_processes
 #ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
   double IMFSampleMinMass;           /*!< lower end of the sampled IMF [Msun] (0.08 = full IMF) */
   int SingleStarsRNGRealisation;     /*!< folded into the keys of the IMF draws: another value gives another realisation */
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION
+  double FacSfThreshMJ;              /*!< SF only where the Jeans mass is below FacSfThreshMJ x DesNumNgb x cell mass */
+  double SFCooldownFreeFallFraction; /*!< after a draw the parent cell and the donors form no star for this fraction of their free-fall time */
+#endif
+#ifdef GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF
+  double nHcutoffSF;                 /*!< hydrogen number density [cm^-3] above which an eligible cell forms its star at once */
+#endif
 #endif
 
 #ifdef GALSF_EFFECTIVE_EQS
