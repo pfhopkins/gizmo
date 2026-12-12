@@ -2545,6 +2545,7 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
     break;
     } while(true);
 #endif
+#if !defined(COOL_GRACKLE)
     if(target >= 0) {
         const unsigned char clamped_evals = (unsigned char)((rootfind_evals > 255) ? 255 : rootfind_evals);
 #if defined(TRANSPORT_SUBCYCLE_COOLING)
@@ -2553,6 +2554,9 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
         cell[target].CoolWorkIters = clamped_evals;
 #endif
     }
+#else
+    (void)rootfind_evals;
+#endif
 
     double specific_energy_codeunits_toreturn = u / UNIT_SPECEGY_IN_CGS;    /* in internal units */
     /* solve the chemical state once at the converged energy, outside the iteration: this is the key
