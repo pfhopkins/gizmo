@@ -56,6 +56,12 @@ long long gpu_let_install_blocks(const unsigned char *recv_buf, size_t recv_byte
                                  integertime ti_build, struct let_wire_kind_sizes kind_sizes, int foreign_id_cap,
                                  int *foreign_remote_id_host, int foreign_remote_id_cap);
 
+/* Release persistent LET install slot buffers (used by gpu_let_install_blocks()) before Kokkos::finalize(). */
+void gpu_let_install_ring_release(void);
+/* OOM reclaim hook: frees persistent LET install slot buffers only when idle (not acquiring
+ * or synchronously borrowed by gpu_let_install_blocks()). */
+int gpu_let_install_ring_trim_if_idle(void);
+
 /* Mirror a single AoS field write into the corresponding SoA
  * slot.  Used by let_unpack_and_install to redirect a local topleaf's
  * nextnode at the foreign subtree root inside SoA, since the topleaf's SoA

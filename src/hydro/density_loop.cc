@@ -342,9 +342,13 @@ void DensitySpec::mode_d_prepare(DeviceContext& ctx, int n_active_total)
     ctx.gas_mirror_n = 0;
 #ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
     const int ngas = N_gas;
-    /* Enforce O(N_active) scaling: only populate the N_gas mirror when the active
-     * set is at least 1/8 of local gas (N_gas <= 8 * n_active). */
+    /* Only populate the N_gas HBM mirror when device kernels can read P/CellP in place
+     * (system-memory / coherent-APU / device-placed storage) AND the active set is at least
+     * 1/8 of local gas (O(N_active) scaling). On discrete-HBM host-preferred GPUs, a GPU
+     * pack kernel over all N_gas streams hundreds of MB across low-bandwidth host interconnect
+     * without speeding up the density pair kernel. */
     if(ctx.host_only || !ctx.P || !ctx.CellP || ngas <= 0 ||
+       !gizmo_particle_storage_device_reads_in_place() ||
        (long long)n_active_total * 8LL < (long long)ngas)
     {
         return;

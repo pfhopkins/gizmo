@@ -574,4 +574,17 @@ extern "C" void gpu_tree_free_bytes(void *p)
     if(p) {gizmo_gpu_prepare_shared_for_free(p); Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(p);}
 }
 
+extern "C" void gpu_tree_free_bytes_batch(void *const *ptrs, int count)
+{
+    if(!ptrs || count <= 0) {return;}
+    int any_prefetched = 0;
+    for(int k = 0; k < count; k++) {
+        if(ptrs[k]) {any_prefetched |= gizmo_gpu_prepare_shared_for_free_async(ptrs[k]);}
+    }
+    if(any_prefetched) {gizmo_gpu_prepare_shared_for_free_sync();}
+    for(int k = 0; k < count; k++) {
+        if(ptrs[k]) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ptrs[k]);}
+    }
+}
+
 
