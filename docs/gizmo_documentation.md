@@ -2627,6 +2627,7 @@ Flags governing the radiation pressure terms (photon momentum transfer to gas), 
 ## ----------------------------------------------------------------------------------------------------
 #RT_SELFGRAVITY_OFF                     # turn off gravity: if using an RT method that needs the gravity tree (FIRE, OTVET), use this -instead- of SELFGRAVITY_OFF to safely turn off gravitational forces
 #RT_USE_TREECOL_FOR_NH=6                # uses the TreeCol method to estimate effective optical depth using non-local information from the gravity tree; cite Clark, Glover & Klessen 2012 MNRAS 420 754. Value specifies the number of angular bins on the sky for ray-tracing column density.
+#GALSF_RESOLVEDISM_TREECOL_PIXELS=12   # column of dust-weighted gas around each gas cell in 12 HEALPix directions, updated whenever the cell's tree force is (snapshot field TreeColDustColumn, comoving code mass/length^2). parameter TreeColShieldingLength limits the distance (physical code length; 0 = as far as the tree walk reaches: with PMGRID that is about the short-range cutoff of the mesh, and a longer length has no effect). needs METALS and self-gravity
 #RT_INJECT_PHOTONS_DISCRETELY           # do photon injection in discrete packets, instead of sharing a continuous source function. works better with adaptive timestepping (default with GALSF)
 #RT_USE_GRAVTREE_SAVE_RAD_FLUX          # save radiative fluxes incident on each cell if using RHD methods that propagate fluxes through the gravity tree when these wouldn't be saved by default
 #RT_REPROCESS_INJECTED_PHOTONS          # re-process photon energy while doing the discrete injection operation conserving photon energy, put only the un-absorbed component of the current band into that band, putting the rest in its "donation" bin (ionizing->optical, all others->IR). This would happen anyway during the routine for resolved absorption, but this may more realistically handle situations where e.g. your dust destruction front is at totally unresolved scales and you don't want to spuriously ionize stuff on larger scales. Assume isotropic re-radiation, so inject only energy for the donated bin and not net flux/momentum. follows STARFORGE methods (Grudic+ arXiv:2010.11254) - cite this
@@ -2645,6 +2646,8 @@ Flags governing the radiation pressure terms (photon momentum transfer to gas), 
 **RT\_SELFGRAVITY\_OFF**: Turn off self-gravity without turning off RHD. If you are using an RT method that needs the gravity tree (e.g. LEBRON or OTVET), use this -instead- of `SELFGRAVITY_OFF` to safely turn off gravitational forces: otherwise the code will skip the gravity tree, and those methods will not work correctly.
 
 **RT\_USE\_TREECOL\_FOR\_NH**: Uses the TreeCol method to estimate effective optical depth using non-local information from the gravity tree; cite Clark, Glover & Klessen 2012 MNRAS 420 754. Value specifies the number of angular bins on the sky for ray-tracing column density.
+
+**GALSF\_RESOLVEDISM\_TREECOL\_PIXELS**: Sums, in the gravity walk, the column of gas weighted by its dust-to-gas ratio relative to solar around each gas cell in the 12 HEALPix base pixels (Clark, Glover & Klessen 2012 MNRAS 420 754). A tree node counts in the pixel of its mass centre; the cell's own gas is not in its column. Set the reach with `TreeColShieldingLength`. The value must be 12.
 
 **RT\_INJECT\_PHOTONS\_DISCRETELY**: Do photon injection in discrete packets, instead of sharing a continuous source function. This works better with adaptive timestepping, if timestep hierarchies are deep, because it can allow for arbitrary injection for non-gas cells (e.g. stars, black holes) which have arbitrary timestepping relative to the gas. As a result simulations of galaxies and stars (enabling `GALSF`) will automatically turn this option on by default.
 
@@ -3663,6 +3666,8 @@ Note that there are a variety of other grain parameters that can be enabled if t
     %-------------- Uniform background radiation field (RT_ISRF_BACKGROUND on)
     InterstellarRadiationFieldStrength   1.0    % ISRF normalization relative to the Solar-neighborhood (Draine) field (alt name ISRF; default 1)
     Redshift_RT_Background               0.0    % redshift of the CMB/UV background in non-cosmological runs (alt name z_background; default 0)
+    %-------------- Dust column per direction (GALSF_RESOLVEDISM_TREECOL_PIXELS on)
+    TreeColShieldingLength               0      % largest distance of the gas that counts, in physical code length (default 0: as far as the tree walk reaches)
     %-------------- Infrared radiation (RT_INFRARED on)
     InitRadiationTemp                    20     % initial IR radiation and dust temperature in K (alt name InitRadTemp; default 20)
     %-------------- Idealized ionizing sources (RT_CHEM_PHOTOION on, without GALSF)
@@ -4617,6 +4622,8 @@ When `CHIMES` is active, **ElectronAbundance** and **NeutralHydrogenAbundance** 
 **ChimesReducedAbundances**: [N,4]-array (only if `CHIMES_REDUCED_OUTPUT` is set, and only in the snapshots that do *not* get the full **ChimesAbundances** array): the abundances $n_{i}/n_{\rm H}$ of electrons, HI, H$_{2}$ and CO, in that order.
 
 **ChimesMu**: [N]-array (gas only): the mean molecular weight computed from the CHIMES abundances (dimensionless).
+
+**TreeColDustColumn**: [N, 12]-array (only included if `GALSF_RESOLVEDISM_TREECOL_PIXELS` is set; gas only): the dust-weighted gas column in each HEALPix base pixel (ring order), in comoving code mass/length$^{2}$.
 
 **ChimesColumnDensity**: [N]-array (only included if `CHIMES_NH_OUTPUT` is set; gas only): the hydrogen column density in cm$^{-2}$ used for shielding in the chemistry solver. It is the Sobolev-type gradient estimate scaled by the CHIMES `Shielding_length_factor` and by the hydrogen mass fraction $1-Z-Y$, so the non-equilibrium solve can be reproduced in post-processing.
 
