@@ -53,6 +53,7 @@ double single_star_random_number(int i, uint64_t site_salt, uint64_t event, uint
 double particle_random_number(int i, uint64_t site_salt, uint64_t event, uint64_t draw_index);
 double mpi_report_comittable_memory(long long BaseMem, int verbose);
 int report_node_memory_headroom(long long *avail_kb, long long *commit_headroom_kb);
+long long gizmo_cgroup_headroom_bytes(void);
 int gizmo_node_headroom_admits(long long bytes_this_rank);
 int gizmo_device_has_room(size_t bytes, double fraction);
 int gizmo_tree_speculative_grow_fits(size_t host_bytes, size_t dev_bytes);
@@ -502,10 +503,13 @@ int getNodeCount(void);
 void gizmo_node_comm_init(void);
 extern MPI_Comm GizmoNodeComm;
 extern MPI_Comm GizmoNodeLeaderComm;
+extern MPI_Comm GizmoNodeLaneComm;
 extern int GizmoNodeRankOfTask;
 extern int GizmoRanksThisNode;
 extern int GizmoNodeCount;
 extern int GizmoHierCommEnabled;
+extern int GizmoUniformNodeSize;
+extern int GizmoNodeStripeAllgatherOk;
 extern int GizmoMpiGpuDirectEnabled;
 void gizmo_mpi_allreduce_sum_hier_int_inplace(int *buf, size_t count);
 void gizmo_mpi_allreduce_sum_hier_float_inplace(float *buf, size_t count);
@@ -722,6 +726,7 @@ extern "C" void  gizmo_gpu_copy_to_device(void *dst_device, const void *src_host
 extern "C" int   gizmo_gpu_copy_to_device_staged(void *dst_device, const void *src_host, size_t nbytes); /* returns 1 on success, 0 on transfer/sync failure (with controlled stop requested); stages large pageable copies through persistent page-locked slots */
 struct gizmo_gpu_copy_region { void *dst_device; const void *src_host; size_t nbytes; };
 extern "C" int   gizmo_gpu_copy_to_device_staged_batch(const struct gizmo_gpu_copy_region *regions, int n_regions); /* batches multiple separate H2D device targets through the 2-slot pinned staging ring behind one trailing fence */
+extern "C" void  gpu_gravity_tree_prefetch_foreign_soa(int foreign_start, int n_foreign); /* bulk-migrates host-written foreign SoA slices to GPU HBM on HIP before treewalk */
 extern "C" int   gizmo_gpu_copy_from_device_staged(void *dst_host, const void *src_device, size_t nbytes); /* returns 1 on success, 0 on transfer/sync failure; stages large pageable D2H copies through persistent page-locked slots */
 extern "C" int   gizmo_gpu_copy_staging_get_slots(void **slot0_out, void **slot1_out, size_t *slot_bytes_out); /* returns 1 + two 32 MiB pinned staging slots if available (0 on host/OOM) */
 extern "C" void  gizmo_gpu_device_cache_drain(void);     /* returns the device blocks kept for reuse */
@@ -804,6 +809,7 @@ extern "C" int transport_substep_kick_pool_trim_if_idle(void);
 extern "C" int transport_substep_geom_pool_trim_if_idle(void);
 extern "C" int  gradients_dev_pool_trim_if_idle(void);
 extern "C" void gradients_dev_pool_release_all(void);
+extern "C" int  gpu_let_install_ring_trim_if_idle(void);
 void transport_substep_geom_pool_release_all(void);
 /* SSOT CPU-OpenMP vs GPU-compact-HBM active-set cutoff for transport subcycling. */
 static inline int hydro_substep_use_host_omp(int n_rows, int64_t n_pairs)
@@ -1137,6 +1143,12 @@ int ghost_refresh_values_compact_filtered(const struct ghost_compact_record *rec
 int  ghost_refresh_stride_plan_build(const int *slot_stride, int slot_stride_len, int n_classes, size_t max_rec_bytes);
 void ghost_refresh_stride_plan_preupload_device(void);
 int  ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int max_class);
+int  ghost_refresh_stride_plan_async_prepare_send(int max_class, size_t rb,
+                                                  const int **d_send_slots_out, char **d_send_buf_out,
+                                                  int *tot_send_out);
+int  ghost_refresh_stride_plan_begin_async(int max_class, size_t rb, int local_aborted);
+int  ghost_refresh_stride_plan_has_pending_async(void);
+int  ghost_refresh_stride_plan_finish_async(const struct ghost_compact_record *rec);
 int  ghost_refresh_stride_plan_gpu_direct_ready(void);
 void ghost_refresh_stride_plan_clear(void);
 void ghost_refresh_stride_plan_release_all(void);
