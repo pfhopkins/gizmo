@@ -921,8 +921,27 @@ extern "C" void gpu_gravity_tree_foreign_stage_abort(void)
     }
 }
 
+/* Persistent plain-host staging buffer for zero-XNACK topnode suns/geom seeding into HBM SoA. */
+static void *g_topnode_seed_host = NULL;
+static size_t g_topnode_seed_cap = 0;
+static constexpr size_t GIZMO_TOPNODE_SEED_RETAIN_CAP = 64ULL * 1024ULL * 1024ULL;
+
+extern "C" int gpu_tree_uses_staged_aos_writeback(void)
+{
+#if defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE
+    return 0;
+#else
+    return (gizmo_gpu_is_host_backend() == 0 && gizmo_gpu_memory_is_host_coherent() == 0) ? 1 : 0;
+#endif
+}
+
 extern "C" void gpu_gravity_tree_release(void)
 {
+    if(g_topnode_seed_host) {
+        free(g_topnode_seed_host);
+        g_topnode_seed_host = NULL;
+        g_topnode_seed_cap  = 0;
+    }
     if(g_foreign_stage_host) {
         free(g_foreign_stage_host);
         g_foreign_stage_host = NULL;
@@ -1050,11 +1069,66 @@ extern "C" void gpu_nextnode_backup_suns(int n)
     }
     soa_valid_ = 1;   /* SoA is populated end-to-end by the build kernels;
                        * no AoS-seed needed.  Keep valid so acquire() fast-paths. */
-    /* Seed the topnode range (centers / lengths / suns_backup)
-     * directly from UVM AoS into the SoA.  Nodes_base / Extnodes_base are
-     * SharedSpace; read/write happens inside the lambda.  emit_bfs
-     * reads soa->center / soa->len for the topnode range to compute new
-     * child centers — without this seed it would read garbage. */
+    /* Seed the topnode range (centers / lengths / suns_backup) into HBM SoA.
+     * On discrete non-coherent GPUs (!GPU_TREE_PASSES_ON_DEVICE), pack on host OpenMP
+     * from host-resident Nodes_base[0..n) and DMA H2D in one batch so the GPU never
+     * touches Nodes_base[] and triggers XNACK page migrations. */
+    if(gpu_tree_uses_staged_aos_writeback() && n >= 256 && Nodes_base) {
+        constexpr size_t kAlign = 256ULL;
+        auto align_up = [](size_t v) -> size_t { return (v + (kAlign - 1ULL)) & ~(kAlign - 1ULL); };
+        const size_t b_suns = (size_t)n * 8ULL * sizeof(int);
+        const size_t b_ctr  = (size_t)n * sizeof(Vec3<MyFloat>);
+        const size_t b_len  = (size_t)n * sizeof(MyFloat);
+        const size_t b_ti   = soa_.node_ti ? ((size_t)n * sizeof(integertime)) : 0ULL;
+        const size_t off_ctr = align_up(b_suns);
+        const size_t off_len = align_up(off_ctr + b_ctr);
+        const size_t off_ti  = align_up(off_len + b_len);
+        const size_t total   = align_up(off_ti + b_ti);
+        if(total > 0 && (total <= g_topnode_seed_cap || total <= 512ULL * 1024ULL * 1024ULL)) {
+            if(total > g_topnode_seed_cap || !g_topnode_seed_host) {
+                void *nb = malloc(total);
+                if(nb) {
+                    if(g_topnode_seed_host) {free(g_topnode_seed_host);}
+                    g_topnode_seed_host = nb;
+                    g_topnode_seed_cap  = total;
+                }
+            }
+            if(g_topnode_seed_host && g_topnode_seed_cap >= total) {
+                char *base = (char *)g_topnode_seed_host;
+                int           *h_suns = (int *)base;
+                Vec3<MyFloat> *h_ctr  = (Vec3<MyFloat> *)(base + off_ctr);
+                MyFloat       *h_len  = (MyFloat *)(base + off_len);
+                integertime   *h_ti   = soa_.node_ti ? (integertime *)(base + off_ti) : NULL;
+                const struct NODE *Nodes_h = Nodes_base;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n))
+#endif
+                for(int k = 0; k < n; k++) {
+                    for(int j = 0; j < 8; j++) {h_suns[(long)k * 8 + j] = Nodes_h[k].u.suns[j];}
+                    h_ctr[k] = Nodes_h[k].center;
+                    h_len[k] = Nodes_h[k].len;
+                    if(h_ti) {h_ti[k] = Nodes_h[k].Ti_current;}
+                }
+                struct gizmo_gpu_copy_region regs[4];
+                int nreg = 0;
+                regs[nreg++] = { (void *)soa_.suns_backup, (const void *)h_suns, b_suns };
+                regs[nreg++] = { (void *)soa_.center,      (const void *)h_ctr,  b_ctr  };
+                regs[nreg++] = { (void *)soa_.len,         (const void *)h_len,  b_len  };
+                if(h_ti && b_ti > 0) {
+                    regs[nreg++] = { (void *)soa_.node_ti, (const void *)h_ti,   b_ti   };
+                }
+                const int ok = gizmo_gpu_copy_to_device_staged_batch(regs, nreg);
+                if(g_topnode_seed_cap > GIZMO_TOPNODE_SEED_RETAIN_CAP && g_topnode_seed_host) {
+                    free(g_topnode_seed_host);
+                    g_topnode_seed_host = NULL;
+                    g_topnode_seed_cap  = 0;
+                }
+                if(ok) {return;}
+                /* Copy failure requested a controlled stop; do not touch Nodes_base from GPU. */
+                if(gizmo_controlled_stop_local_reason() != NULL) {return;}
+            }
+        }
+    }
     struct NODE             *Nodes_uvm   = Nodes_base;
     int                     *suns_soa    = soa_.suns_backup;
     Vec3<MyFloat>           *center_soa  = soa_.center;

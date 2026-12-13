@@ -89,7 +89,7 @@ static int nx_handle_exception(const char *stage, const char *detail)
 }
 
 
-extern "C" int gpu_nextnode_thread(void)
+extern "C" int gpu_nextnode_thread_ex(int writeback_aos)
 {
     if(Numnodestree <= 0) {return 0;}
 
@@ -190,6 +190,16 @@ extern "C" int gpu_nextnode_thread(void)
     }
     if(gizmo_gpu_check_last_error("nx_thread", n) != 0) {return 1;}
 
+    if(!writeback_aos) {return 0;}
+    return gpu_nextnode_writeback_aos(n);
+}
+
+extern "C" int gpu_nextnode_writeback_aos(int n)
+{
+    if(n <= 0) {return 0;}
+    struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
+    if(!soa || !soa->nextnode || !Nodes_base) {return 1;}
+    int *nextnode_soa = soa->nextnode;
     /* Nextnode[] aliases soa->nextnode_aux (same UVM buffer).
      * Internal-node Nodes[].u.d.nextnode writeback runs on the
      * device now that Nodes_base is UVM. */
@@ -207,6 +217,11 @@ extern "C" int gpu_nextnode_thread(void)
     if(gizmo_gpu_check_last_error("nx_writeback_aos", n) != 0) {return 1;}
 
     return 0;
+}
+
+extern "C" int gpu_nextnode_thread(void)
+{
+    return gpu_nextnode_thread_ex(1);
 }
 
 

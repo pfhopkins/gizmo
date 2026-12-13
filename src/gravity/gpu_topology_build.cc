@@ -579,6 +579,11 @@ extern "C" int gpu_topology_build_data_path(int npart, const struct unbind_data 
         const int *ret = g_retained_slots;
         const int  nret = g_retained_n;
         struct NODE *Nodes_uvm = Nodes;
+        struct gpu_gravity_tree_soa_t *soa_clamp = gpu_gravity_tree_soa();
+        const int use_soa_clamp = (soa_clamp && soa_clamp->center && soa_clamp->len
+                                   && gpu_gravity_tree_capacity() >= MaxNodes) ? 1 : 0;
+        const Vec3<MyFloat> *soa_c = use_soa_clamp ? soa_clamp->center : NULL;
+        const MyFloat       *soa_l = use_soa_clamp ? soa_clamp->len    : NULL;
         /* How far inside the face the clamped point has to land.  A key keeps the top 42 bits of the
          * mantissa (domain_key_functions.h), so one cell of key space is DomainLen * 2^-42 of
          * position, and a point merely a rounding step below the upper face still encodes into the
@@ -605,11 +610,13 @@ extern "C" int gpu_topology_build_data_path(int npart, const struct unbind_data 
                 if(Kokkos::atomic_fetch_add(&bad[1], 1) == 0) {bad[2] = leaf; bad[3] = nd;}
                 return;
             }
-            Vec3<double> sep = {(double)P_dev[i].Pos[0] - (double)Nodes_uvm[nd].center[0],
-                                (double)P_dev[i].Pos[1] - (double)Nodes_uvm[nd].center[1],
-                                (double)P_dev[i].Pos[2] - (double)Nodes_uvm[nd].center[2]};
+            const Vec3<MyFloat> nctr = use_soa_clamp ? soa_c[nd - tbase] : Nodes_uvm[nd].center;
+            const MyFloat       nlen = use_soa_clamp ? soa_l[nd - tbase] : Nodes_uvm[nd].len;
+            Vec3<double> sep = {(double)P_dev[i].Pos[0] - (double)nctr[0],
+                                (double)P_dev[i].Pos[1] - (double)nctr[1],
+                                (double)P_dev[i].Pos[2] - (double)nctr[2]};
             nearest_xyz(sep, -1);
-            double inner = 0.5 * (double)Nodes_uvm[nd].len - clamp_backoff;
+            double inner = 0.5 * (double)nlen - clamp_backoff;
             if(!(inner > 0.0)) {inner = 0.0;}   /* a leaf narrower than the margin: the centre is inside */
             /* Clamping each axis on its own sends every particle that lies outside ALL THREE faces
              * to the same interior corner (+-inner, +-inner, +-inner), so an arbitrary number of
@@ -650,9 +657,9 @@ extern "C" int gpu_topology_build_data_path(int npart, const struct unbind_data 
                 }
             }
             Morton128 m;
-            peanokey pkey = topo_key_of_position_((double)Nodes_uvm[nd].center[0] + sep[0],
-                                                  (double)Nodes_uvm[nd].center[1] + sep[1],
-                                                  (double)Nodes_uvm[nd].center[2] + sep[2],
+            peanokey pkey = topo_key_of_position_((double)nctr[0] + sep[0],
+                                                  (double)nctr[1] + sep[1],
+                                                  (double)nctr[2] + sep[2],
                                                   dc0, dc1, dc2, dlen, bits, &m);
             keys[i] = m;
                 if(gpu_topleaf_for_key(tn, pkey) != leaf) {Kokkos::atomic_fetch_add(&bad[0], 1);}
@@ -809,6 +816,10 @@ extern "C" int gpu_topology_prepare_retained_attachment(int npart, int topology_
     const int    tbase = All.TreeNodeIndexBase, maxn = MaxNodes;
     const int    use_standing_tree = (topology_valid && Father && Nodes_base) ? 1 : 0;
     struct NODE *Nodes_uvm = Nodes;
+    struct gpu_gravity_tree_soa_t *soa_prep = gpu_gravity_tree_soa();
+    const int use_soa_prep = (soa_prep && soa_prep->center && gpu_gravity_tree_valid()
+                              && gpu_gravity_tree_capacity() >= maxn) ? 1 : 0;
+    const Vec3<MyFloat> *soa_prep_c = use_soa_prep ? soa_prep->center : NULL;
     const int   *father    = Father;
 
     using ExSpace = Kokkos::DefaultExecutionSpace;
@@ -841,9 +852,10 @@ extern "C" int gpu_topology_prepare_retained_attachment(int npart, int topology_
         int f = father[i];
         if(f < tbase || f >= tbase + maxn) {Kokkos::atomic_fetch_add(&ctr[1], 1); return;}
         Morton128 mf;
-        peanokey fkey = topo_key_of_position_((double)Nodes_uvm[f].center[0],
-                                              (double)Nodes_uvm[f].center[1],
-                                              (double)Nodes_uvm[f].center[2],
+        const Vec3<MyFloat> fctr = use_soa_prep ? soa_prep_c[f - tbase] : Nodes_uvm[f].center;
+        peanokey fkey = topo_key_of_position_((double)fctr[0],
+                                              (double)fctr[1],
+                                              (double)fctr[2],
                                               dc0, dc1, dc2, dlen, bits, &mf);
         int retained = gpu_topleaf_for_key(tn, fkey);
         if(retained < 0 || retained >= ntl || dtask[retained] != me) {Kokkos::atomic_fetch_add(&ctr[1], 1); return;}
@@ -931,6 +943,7 @@ extern "C" int gpu_topology_grow_retained_paths(void)
     const int  tbase = All.TreeNodeIndexBase, maxn = MaxNodes;
     const int  ntl = NTopleaves;
     struct NODE *Nodes_uvm  = Nodes;
+    const int    write_aos_len = !gpu_tree_uses_staged_aos_writeback();
     const int   *father     = Father;
     int         *pt         = g_particle_topleaf;
     const Vec3<MyFloat> *soa_center = soa->center;
@@ -970,7 +983,7 @@ extern "C" int gpu_topology_grow_retained_paths(void)
                  * writes.  The maximum is already a no-op when the node is wide enough, and this path
                  * only runs for particles that crossed a top-leaf boundary. */
                 const MyFloat need = (MyFloat)(2.0 * reach);
-                Kokkos::atomic_max(&Nodes_uvm[no].len, need);
+                if(write_aos_len) {Kokkos::atomic_max(&Nodes_uvm[no].len, need);}
                 Kokkos::atomic_max(&soa_len[k], need);
                 if(no == leaf_node) {reached_leaf = 1; break;}
                 no = soa_father[k];

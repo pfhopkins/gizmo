@@ -1227,25 +1227,18 @@ extern "C" int gpu_refresh_hmax_per_type(int numnodestree)
     return 0;
 }
 
-extern "C" int gpu_refresh_hmax_per_type_soa(int numnodestree)
+extern "C" int gpu_refresh_hmax_per_type_soa_device_only(int numnodestree)
 {
     if(gizmo_gpu_default_space_is_host() || gizmo_gpu_memory_is_host_coherent()
        || !gizmo_particle_storage_device_reads_in_place() || numnodestree <= 0) {return 1;}
     try {GIZMO_GPU_ENSURE_ALL_FRESH();} catch(...) {return 1;}
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
-    if(!soa || !soa->father || !soa->hmax_per_type || !Father || !Extnodes_base
+    if(!soa || !soa->father || !soa->hmax_per_type || !Father
        || gpu_gravity_tree_capacity() < numnodestree || soa->hmax_per_type_cap < numnodestree) {
         return 1;
     }
     const int n_nodes = numnodestree;
     const size_t elems = (size_t) n_nodes * 6ULL;
-    const size_t bytes = elems * sizeof(MyFloat);
-    if(elems > g_hmax_per_type_host_cap || !g_hmax_per_type_host_buf) {
-        MyFloat *nb = (MyFloat *) realloc(g_hmax_per_type_host_buf, bytes);
-        if(!nb) {return 1;}
-        g_hmax_per_type_host_buf = nb;
-        g_hmax_per_type_host_cap = elems;
-    }
     const struct particle_data *Pp = P;
     const int *Fa = Father;
     const int *father_soa = soa->father;
@@ -1280,7 +1273,24 @@ extern "C" int gpu_refresh_hmax_per_type_soa(int numnodestree)
         return 1;
     }
     if(gizmo_gpu_check_last_error("gpu_hmax_per_type_soa_raise", nseed) != 0) {return 1;}
-    if(!gizmo_gpu_copy_from_device_staged(g_hmax_per_type_host_buf, hpt_soa, bytes)) {return 1;}
+    return 0;
+}
+
+extern "C" int gpu_refresh_hmax_per_type_soa(int numnodestree)
+{
+    if(!Extnodes_base) {return 1;}
+    if(gpu_refresh_hmax_per_type_soa_device_only(numnodestree) != 0) {return 1;}
+    struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
+    const int n_nodes = numnodestree;
+    const size_t elems = (size_t) n_nodes * 6ULL;
+    const size_t bytes = elems * sizeof(MyFloat);
+    if(elems > g_hmax_per_type_host_cap || !g_hmax_per_type_host_buf) {
+        MyFloat *nb = (MyFloat *) realloc(g_hmax_per_type_host_buf, bytes);
+        if(!nb) {return 1;}
+        g_hmax_per_type_host_buf = nb;
+        g_hmax_per_type_host_cap = elems;
+    }
+    if(!gizmo_gpu_copy_from_device_staged(g_hmax_per_type_host_buf, soa->hmax_per_type, bytes)) {return 1;}
     const MyFloat *src = g_hmax_per_type_host_buf;
     struct extNODE *Ex_base = Extnodes_base;
 #ifdef _OPENMP

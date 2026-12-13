@@ -719,25 +719,51 @@ let_build_attempt:
      * establishes the particle Father[] links this walks, and the pseudo-particle exchange further
      * down is what carries a grown top-leaf length to the other ranks, so it belongs between them. */
     if(!gizmo_controlled_stop_local_reason() && gpu_topology_grow_retained_paths() != 0) {endrun(90000090);}
-    /* GPU kernel resets the ephemeral fields for all
-     * nodes.  On the CPU path FUNR does this work inline; on the GPU path
-     * FUNR is retired so the kernel takes its place.  Replaces a
-     * host loop over Numnodestree -- the worst sparse-active scaling. */
-    if(!gizmo_controlled_stop_local_reason() && gpu_node_reset_ephemeral(Numnodestree) != 0) {endrun(90000067);}
-    if(!gizmo_controlled_stop_local_reason() && gpu_moment_refresh(-1) != 0) {endrun(90000068);}
-    if(!gizmo_controlled_stop_local_reason() && gpu_nextnode_thread() != 0) {endrun(90000069);}
-    /* Link each multi-particle leaf's members now that its successor is known. ⛔ Must run BEFORE the
-     * writeback and the tree export below: the export enumerates a leaf by following these links, so
-     * exporting an unlinked leaf would ship its first particle and silently omit the rest. */
-    if(!gizmo_controlled_stop_local_reason() && gpu_leaf_chain_materialize() != 0) {endrun(90000079);}
-    if(!gizmo_controlled_stop_local_reason() && gpu_topology_writeback_d_to_aos(Numnodestree) != 0) {endrun(90000070);}
-    /* Mode B: GPU moment refresh writes scalar hmax but not per-type bands;
-     * re-seed those host-side now. MUST run AFTER gpu_topology_writeback_d_to_aos
-     * because force_refresh_hmax_per_type_host's Step 3 propagation walks via
-     * Nodes[no].u.d.father, which is only valid post-writeback (the SoA→AoS
-     * writeback overwrites the union slot from the build-time u.suns layout). */
-    if(!gizmo_controlled_stop_local_reason()) {
-        force_refresh_hmax_per_type(Numnodestree, /*skip_internal_topnodes=*/1);
+    /* On discrete non-coherent GPUs (!GPU_TREE_PASSES_ON_DEVICE), keep Nodes_base/Extnodes_base
+     * host-resident throughout force_treebuild: skip per-stage GPU AoS writebacks and instead
+     * pack all NODE/extNODE fields on device in 65536-node HBM chunks + D2H DMA once at the end. */
+    const int staged_aos_wb = gpu_tree_uses_staged_aos_writeback();
+    if(staged_aos_wb) {
+        if(!gizmo_controlled_stop_local_reason() && gpu_moment_refresh_ex(-1, 0) != 0) {endrun(90000068);}
+        if(!gizmo_controlled_stop_local_reason() && gpu_nextnode_thread_ex(0) != 0) {endrun(90000069);}
+        if(!gizmo_controlled_stop_local_reason() && gpu_leaf_chain_materialize() != 0) {endrun(90000079);}
+        if(!gizmo_controlled_stop_local_reason()) {
+            const int hpt_ok = (gpu_refresh_hmax_per_type_soa_device_only(Numnodestree) == 0) ? 1 : 0;
+            if(gpu_tree_writeback_all_to_aos_staged(Numnodestree, hpt_ok) == 0) {
+                if(!hpt_ok) {force_refresh_hmax_per_type(Numnodestree, /*skip_internal_topnodes=*/1);}
+            } else if(!gizmo_controlled_stop_local_reason()) {
+                /* Staged D2H writeback declined (e.g. tight HBM): fall back cleanly to direct path. */
+                if(gpu_topology_writeback_to_aos(0, Numnodestree) != 0) {endrun(90000070);}
+                if(!gizmo_controlled_stop_local_reason() && gpu_node_reset_ephemeral(Numnodestree) != 0) {endrun(90000067);}
+                if(!gizmo_controlled_stop_local_reason()) {gpu_moment_writeback_to_aos(Numnodestree);}
+                if(!gizmo_controlled_stop_local_reason() && gpu_nextnode_writeback_aos(Numnodestree) != 0) {endrun(90000069);}
+                if(!gizmo_controlled_stop_local_reason() && gpu_topology_writeback_d_to_aos(Numnodestree) != 0) {endrun(90000070);}
+                if(!gizmo_controlled_stop_local_reason()) {
+                    force_refresh_hmax_per_type(Numnodestree, /*skip_internal_topnodes=*/1);
+                }
+            }
+        }
+    } else {
+        /* GPU kernel resets the ephemeral fields for all
+         * nodes.  On the CPU path FUNR does this work inline; on the GPU path
+         * FUNR is retired so the kernel takes its place.  Replaces a
+         * host loop over Numnodestree -- the worst sparse-active scaling. */
+        if(!gizmo_controlled_stop_local_reason() && gpu_node_reset_ephemeral(Numnodestree) != 0) {endrun(90000067);}
+        if(!gizmo_controlled_stop_local_reason() && gpu_moment_refresh(-1) != 0) {endrun(90000068);}
+        if(!gizmo_controlled_stop_local_reason() && gpu_nextnode_thread() != 0) {endrun(90000069);}
+        /* Link each multi-particle leaf's members now that its successor is known. ⛔ Must run BEFORE the
+         * writeback and the tree export below: the export enumerates a leaf by following these links, so
+         * exporting an unlinked leaf would ship its first particle and silently omit the rest. */
+        if(!gizmo_controlled_stop_local_reason() && gpu_leaf_chain_materialize() != 0) {endrun(90000079);}
+        if(!gizmo_controlled_stop_local_reason() && gpu_topology_writeback_d_to_aos(Numnodestree) != 0) {endrun(90000070);}
+        /* Mode B: GPU moment refresh writes scalar hmax but not per-type bands;
+         * re-seed those host-side now. MUST run AFTER gpu_topology_writeback_d_to_aos
+         * because force_refresh_hmax_per_type_host's Step 3 propagation walks via
+         * Nodes[no].u.d.father, which is only valid post-writeback (the SoA→AoS
+         * writeback overwrites the union slot from the build-time u.suns layout). */
+        if(!gizmo_controlled_stop_local_reason()) {
+            force_refresh_hmax_per_type(Numnodestree, /*skip_internal_topnodes=*/1);
+        }
     }
     /* set TOPLEVEL/INTERNAL_TOPLEVEL/DEPENDS bitflags in SoA
      * (and mirror to AoS for force_exchange_pseudodata / force_treeupdate_pseudos
@@ -1267,7 +1293,7 @@ int force_treebuild_single(int npart, struct unbind_data *mp)
          * u.suns is unused now that force_update_node_recursive is retired).
          * Must run before gpu_moment_refresh, whose mr_writeback_node_ reads
          * Nodes_base[k].len. */
-        if(gpu_topology_writeback_to_aos(topnode_end, numnodes) != 0)
+        if(!gpu_tree_uses_staged_aos_writeback() && gpu_topology_writeback_to_aos(topnode_end, numnodes) != 0)
         {
             printf("force_treebuild_single: rank %d could not write the built topology back to the node array.\n"
                    "That is not a shortage of tree nodes, so the build is not retried larger.\n", ThisTask);
