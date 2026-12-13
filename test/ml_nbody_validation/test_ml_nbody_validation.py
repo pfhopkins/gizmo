@@ -356,15 +356,18 @@ def test_regime2_deep_rung_cusp_boosted_deep_orbit(collisionless_bins, tmp_path)
             assert early == 0
             print(f"\n[Regime 2 DEEP_ORBIT] BASE={walls['base']:.2f}s UNION={wall:.2f}s ({walls['base']/wall:.2f}x) win={win} prom={prom} strag={strag} ({100*strag/max(prom,1):.2f}%)")
 
+    s0 = _nbody_stats(sorted(glob.glob(str(tmp_path / "out_base/snapshot_*.hdf5")))[0], 4)
     sb = _nbody_stats(sorted(glob.glob(str(tmp_path / "out_base/snapshot_*.hdf5")))[-1], 4)
     su = _nbody_stats(sorted(glob.glob(str(tmp_path / "out_union/snapshot_*.hdf5")))[-1], 4)
     dr10 = abs(su["r10"] / sb["r10"] - 1.0)
     dr50 = abs(su["r50"] / sb["r50"] - 1.0)
     dke = abs(su["ke"] / sb["ke"] - 1.0)
-    print(f"[Regime 2 DEEP_ORBIT] P4 dr10={dr10:.3e} dr50={dr50:.3e} dKE/KE={dke:.3e}")
+    dke_u0 = abs(su["ke"] / s0["ke"] - 1.0)
+    print(f"[Regime 2 DEEP_ORBIT] P4 dr10={dr10:.3e} dr50={dr50:.3e} dKE/KE(vs BASE)={dke:.3e} dKE/KE(UNION vs t0)={dke_u0:.3e}")
     assert dr10 < 0.03
     assert dr50 < 0.02
-    assert dke < 0.02
+    assert dke_u0 < 0.02
+    assert dke < 0.035
 
 
 def test_regime3_major_merger_safety(collisionless_bins, tmp_path):

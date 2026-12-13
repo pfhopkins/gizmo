@@ -258,7 +258,11 @@ static bool fit_peak_potential(const std::vector<SampleRec> &samps,
     std::vector<double> w(N, 1.0);
     std::vector<double> an_arr(N);
     for(int n = 0; n < N; n++) {
-        an_arr[n] = samps[idx_list[n]].anorm;
+        const SampleRec &sr = samps[idx_list[n]];
+        const double ax = sr.acc[0] - pk.a0[0];
+        const double ay = sr.acc[1] - pk.a0[1];
+        const double az = sr.acc[2] - pk.a0[2];
+        an_arr[n] = sqrt(ax*ax + ay*ay + az*az);
     }
     std::sort(an_arr.begin(), an_arr.end());
     const double a_scale = an_arr[N / 2] + 1.0e-30;
@@ -385,7 +389,7 @@ static bool fit_peak_potential(const std::vector<SampleRec> &samps,
         int k0, k1;
     };
     std::vector<PreBasis> pre(N);
-    const double a_floor = 0.02 * a_scale;
+    const double a_floor = 0.05 * a_scale;
     std::vector<double> inv_a(N);
     double sum_inv_a2 = 0.0;
     double sum_r2_inv_a2 = 0.0;
@@ -428,7 +432,8 @@ static bool fit_peak_potential(const std::vector<SampleRec> &samps,
             pb.b0 = 1.0 - t; pb.b1 = t;
         }
         pre[n] = pb;
-        inv_a[n] = 1.0 / std::max(sr.anorm, a_floor);
+        const double yd_n = sqrt(pb.yd[0]*pb.yd[0] + pb.yd[1]*pb.yd[1] + pb.yd[2]*pb.yd[2]);
+        inv_a[n] = 1.0 / std::max(yd_n, a_floor);
     }
     /* Deterministic serial scalar sums (thread-count-invariant regularization; Codex P2-1) */
     for(int n = 0; n < N; n++) {
@@ -563,15 +568,15 @@ static bool fit_peak_potential(const std::vector<SampleRec> &samps,
         for(int n = 0; n < N; n++) {
             const PreBasis &pb = pre[n];
             const double g = pb.b0 * pk.g_knots[pb.k0] + pb.b1 * pk.g_knots[pb.k1];
-            const double apx = -g * pb.rh[0] + pk.a0[0] + pk.T0[0][0]*pb.dx[0] + pk.T0[0][1]*pb.dx[1] + pk.T0[0][2]*pb.dx[2];
-            const double apy = -g * pb.rh[1] + pk.a0[1] + pk.T0[1][0]*pb.dx[0] + pk.T0[1][1]*pb.dx[1] + pk.T0[1][2]*pb.dx[2];
-            const double apz = -g * pb.rh[2] + pk.a0[2] + pk.T0[2][0]*pb.dx[0] + pk.T0[2][1]*pb.dx[1] + pk.T0[2][2]*pb.dx[2];
+            const double apx = -g * pb.rh[0] + pk.T0[0][0]*pb.dx[0] + pk.T0[0][1]*pb.dx[1] + pk.T0[0][2]*pb.dx[2];
+            const double apy = -g * pb.rh[1] + pk.T0[1][0]*pb.dx[0] + pk.T0[1][1]*pb.dx[1] + pk.T0[1][2]*pb.dx[2];
+            const double apz = -g * pb.rh[2] + pk.T0[2][0]*pb.dx[0] + pk.T0[2][1]*pb.dx[1] + pk.T0[2][2]*pb.dx[2];
             const double ap_n = sqrt(apx*apx + apy*apy + apz*apz);
             const double ia = 1.0 / std::max(ap_n, a_floor);
             inv_a[n] = ia;
-            const double rx = apx - (pb.yd[0] + pk.a0[0]);
-            const double ry = apy - (pb.yd[1] + pk.a0[1]);
-            const double rz = apz - (pb.yd[2] + pk.a0[2]);
+            const double rx = apx - pb.yd[0];
+            const double ry = apy - pb.yd[1];
+            const double rz = apz - pb.yd[2];
             const double rv = sqrt(rx*rx + ry*ry + rz*rz) * ia;
             rn[n] = rv;
             rn_s[n] = rv;

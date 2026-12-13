@@ -842,7 +842,8 @@ bool ml_engine_dispatch_idle_tasks(int phase_id)
     const bool is_cold_phase  = (phase_id != ML_IDLE_PHASE_EXPLICIT && phase_id >= 0 && phase_id < ML_IDLE_N_PHASES &&
                                  g_phase_dur_cnt[phase_id] < 4);
     const double avail_ms = has_dur_budget ? (0.60 * ml_phase_p25_ms(phase_id) - g_est_fixed_ms) : 1.0e9;
-    const int cold_cap = (phase_id == ML_IDLE_PHASE_TREEWAIT || phase_id == ML_IDLE_PHASE_TIMESTEP) ? 8 : 16;
+    const int cold_cap = (phase_id == ML_IDLE_PHASE_TREEWAIT) ? 12
+                       : ((phase_id == ML_IDLE_PHASE_TIMESTEP) ? 20 : 48);
 
     int pick_kind = -1;
     int pick_slot = -1;
@@ -856,7 +857,9 @@ bool ml_engine_dispatch_idle_tasks(int phase_id)
         const MlQueuedTask &qt = g_queued_tasks[s];
         const double eff_step_ms = g_est_step_ms * std::max(1.0, (double)qt.samples.size() / 256.0);
         if(has_dur_budget && avail_ms < eff_step_ms) {continue;}
-        const int cap = has_dur_budget ? std::min(phase_cap, std::max(1, (int)floor(avail_ms / eff_step_ms)))
+        const int min_chunk = (phase_id == ML_IDLE_PHASE_TREEWAIT) ? 12
+                            : ((phase_id == ML_IDLE_PHASE_TIMESTEP) ? 20 : 40);
+        const int cap = has_dur_budget ? std::min(phase_cap, std::max(min_chunk, (int)floor(avail_ms / eff_step_ms)))
                       : (is_cold_phase ? std::min(phase_cap, cold_cap) : phase_cap);
         const double sc = qt.priority * (1.0 + 0.1 * (double)qt.age_dispatches) / (1.0 + 0.05 * (double)qt.steps_done);
         if(sc > best_score) {best_score = sc; pick_kind = ML_MODEL_POTENTIAL_MLP; pick_slot = s; budget_cap = cap;}
@@ -867,7 +870,9 @@ bool ml_engine_dispatch_idle_tasks(int phase_id)
         const MlQueuedVecTask &qt = g_queued_vec_tasks[s];
         const double eff_step_ms = g_est_step_ms * 1.35 * std::max(1.0, (double)qt.samples.size() / 256.0);
         if(has_dur_budget && avail_ms < eff_step_ms) {continue;}
-        const int cap = has_dur_budget ? std::min(phase_cap, std::max(1, (int)floor(avail_ms / eff_step_ms)))
+        const int min_chunk = (phase_id == ML_IDLE_PHASE_TREEWAIT) ? 12
+                            : ((phase_id == ML_IDLE_PHASE_TIMESTEP) ? 20 : 40);
+        const int cap = has_dur_budget ? std::min(phase_cap, std::max(min_chunk, (int)floor(avail_ms / eff_step_ms)))
                       : (is_cold_phase ? std::min(phase_cap, cold_cap) : phase_cap);
         const double sc = qt.priority * (1.0 + 0.1 * (double)qt.age_dispatches) / (1.0 + 0.05 * (double)qt.steps_done);
         if(sc > best_score) {best_score = sc; pick_kind = ML_MODEL_VECTOR_MLP; pick_slot = s; budget_cap = cap;}
@@ -1010,7 +1015,10 @@ bool ml_engine_poll_and_publish(void)
         }
     }
     /* Stream-isolated GPU-event online cost calibration (Codex P1-1):
-     * consumes exact GizmoGpuEvent::elapsed_seconds() ONCE per completed job, immune to host work! */
+     * consumes exact GizmoGpuEvent::elapsed_seconds() ONCE per completed GPU job, immune to host work.
+     * Guarded to GPU backends so CPU/OpenMP runs (which have no secondary GPU stream and run ~20x
+     * slower per step) do not inflate GPU step-cost estimates and choke local idle dispatch. */
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
     if(!g_pending_cost_recorded && g_start_event_recorded && g_end_event_recorded && g_event_created &&
        g_pending_kind != ML_MODEL_HALO_SURROGATE && g_pending_n_steps >= 4) {
         g_pending_cost_recorded = true;
@@ -1026,6 +1034,7 @@ bool ml_engine_poll_and_publish(void)
             }
         }
     }
+#endif
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
     /* Avoid cross-stream WAR hazard (Codex P0-2 / P1-5): fail closed if primary-stream event
      * cannot be created/recorded, or if primary stream is still busy; defer publish without blocking. */
