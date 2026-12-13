@@ -41,6 +41,7 @@
 #if defined(ML_SHARED_FIELD_PATCHES) && defined(ML_SFP_SPARSE_POISSON) && defined(COMPUTE_TIDAL_TENSOR_IN_GRAVTREE)
 
 #include "ml_solvers.h"
+#include "ml_device_arena.h"
 #include "shared_field_patches.h"
 #include "sfp_sparse_poisson.h"
 
@@ -288,56 +289,51 @@ struct SppPatchRes
 
 struct SppDevicePools
 {
-    int cap_oct     = 0;
-    int cap_patches = 0;
-    int cap_targets = 0;
+    ml_arena::DeviceBuf1D<SppOctQuery>  b_oct_q;
+    ml_arena::DeviceBuf1D<uint8_t>      b_oct_v;
+    ml_arena::DeviceBuf1D<SppPatchMeta> b_meta;
+    ml_arena::DeviceBuf1D<SppAnchorRec> b_anch;
+    ml_arena::DeviceBuf1D<SppPatchRes>  b_res;
+    ml_arena::DeviceBuf1D<SppTargetIn>  b_tin;
+    ml_arena::DeviceBuf1D<SppTargetOut> b_tout;
 
-    Kokkos::View<SppOctQuery*, SppMemSpace> d_oct_q;
-    Kokkos::View<uint8_t*,     SppMemSpace> d_oct_v;
-    Kokkos::View<SppOctQuery*, SppMemSpace>::host_mirror_type h_oct_q;
-    Kokkos::View<uint8_t*,     SppMemSpace>::host_mirror_type h_oct_v;
+    ml_arena::DeviceBuf1D<SppOctQuery>::DevView   d_oct_q;
+    ml_arena::DeviceBuf1D<uint8_t>::DevView       d_oct_v;
+    ml_arena::DeviceBuf1D<SppOctQuery>::HostView  h_oct_q;
+    ml_arena::DeviceBuf1D<uint8_t>::HostView      h_oct_v;
 
-    Kokkos::View<SppPatchMeta*, SppMemSpace> d_meta;
-    Kokkos::View<SppAnchorRec*, SppMemSpace> d_anch;
-    Kokkos::View<SppPatchRes*,  SppMemSpace> d_res;
-    Kokkos::View<SppTargetIn*,  SppMemSpace> d_tin;
-    Kokkos::View<SppTargetOut*, SppMemSpace> d_tout;
+    ml_arena::DeviceBuf1D<SppPatchMeta>::DevView  d_meta;
+    ml_arena::DeviceBuf1D<SppAnchorRec>::DevView  d_anch;
+    ml_arena::DeviceBuf1D<SppPatchRes>::DevView   d_res;
+    ml_arena::DeviceBuf1D<SppTargetIn>::DevView   d_tin;
+    ml_arena::DeviceBuf1D<SppTargetOut>::DevView  d_tout;
 
-    Kokkos::View<SppPatchMeta*, SppMemSpace>::host_mirror_type h_meta;
-    Kokkos::View<SppAnchorRec*, SppMemSpace>::host_mirror_type h_anch;
-    Kokkos::View<SppPatchRes*,  SppMemSpace>::host_mirror_type h_res;
-    Kokkos::View<SppTargetIn*,  SppMemSpace>::host_mirror_type h_tin;
-    Kokkos::View<SppTargetOut*, SppMemSpace>::host_mirror_type h_tout;
+    ml_arena::DeviceBuf1D<SppPatchMeta>::HostView h_meta;
+    ml_arena::DeviceBuf1D<SppAnchorRec>::HostView h_anch;
+    ml_arena::DeviceBuf1D<SppPatchRes>::HostView  h_res;
+    ml_arena::DeviceBuf1D<SppTargetIn>::HostView  h_tin;
+    ml_arena::DeviceBuf1D<SppTargetOut>::HostView h_tout;
 
     void ensure_oct(int n)
     {
-        if(n > cap_oct) {
-            cap_oct = std::max(n, std::max(256, cap_oct + cap_oct / 2));
-            d_oct_q = Kokkos::View<SppOctQuery*, SppMemSpace>("ml_spp_oct_q", cap_oct);
-            d_oct_v = Kokkos::View<uint8_t*,     SppMemSpace>("ml_spp_oct_v", cap_oct);
-            h_oct_q = Kokkos::create_mirror_view(d_oct_q);
-            h_oct_v = Kokkos::create_mirror_view(d_oct_v);
-        }
+        b_oct_q.ensure(n, "ml_spp_oct_q", "ml_spp_h_oct_q", 256);
+        b_oct_v.ensure(n, "ml_spp_oct_v", "ml_spp_h_oct_v", 256);
+        d_oct_q = b_oct_q.d; h_oct_q = b_oct_q.h;
+        d_oct_v = b_oct_v.d; h_oct_v = b_oct_v.h;
     }
 
     void ensure_fit(int np, int nt)
     {
-        if(np > cap_patches) {
-            cap_patches = std::max(np, std::max(64, cap_patches + cap_patches / 2));
-            d_meta = Kokkos::View<SppPatchMeta*, SppMemSpace>("ml_spp_meta", cap_patches);
-            d_anch = Kokkos::View<SppAnchorRec*, SppMemSpace>("ml_spp_anch", cap_patches * SPP_N_ANCH);
-            d_res  = Kokkos::View<SppPatchRes*,  SppMemSpace>("ml_spp_res",  cap_patches);
-            h_meta = Kokkos::create_mirror_view(d_meta);
-            h_anch = Kokkos::create_mirror_view(d_anch);
-            h_res  = Kokkos::create_mirror_view(d_res);
-        }
-        if(nt > cap_targets) {
-            cap_targets = std::max(nt, std::max(1024, cap_targets + cap_targets / 2));
-            d_tin  = Kokkos::View<SppTargetIn*,  SppMemSpace>("ml_spp_tin",  cap_targets);
-            d_tout = Kokkos::View<SppTargetOut*, SppMemSpace>("ml_spp_tout", cap_targets);
-            h_tin  = Kokkos::create_mirror_view(d_tin);
-            h_tout = Kokkos::create_mirror_view(d_tout);
-        }
+        b_meta.ensure(np, "ml_spp_meta", "ml_spp_h_meta", 64);
+        b_anch.ensure(np * SPP_N_ANCH, "ml_spp_anch", "ml_spp_h_anch", 64 * SPP_N_ANCH);
+        b_res.ensure(np, "ml_spp_res", "ml_spp_h_res", 64);
+        b_tin.ensure(nt, "ml_spp_tin", "ml_spp_h_tin", 1024);
+        b_tout.ensure(nt, "ml_spp_tout", "ml_spp_h_tout", 1024);
+        d_meta = b_meta.d; h_meta = b_meta.h;
+        d_anch = b_anch.d; h_anch = b_anch.h;
+        d_res  = b_res.d;  h_res  = b_res.h;
+        d_tin  = b_tin.d;  h_tin  = b_tin.h;
+        d_tout = b_tout.d; h_tout = b_tout.h;
     }
 
     void release(void)
@@ -345,7 +341,8 @@ struct SppDevicePools
         d_oct_q = {}; d_oct_v = {}; h_oct_q = {}; h_oct_v = {};
         d_meta = {}; d_anch = {}; d_res = {}; d_tin = {}; d_tout = {};
         h_meta = {}; h_anch = {}; h_res = {}; h_tin = {}; h_tout = {};
-        cap_oct = cap_patches = cap_targets = 0;
+        b_oct_q.release(); b_oct_v.release();
+        b_meta.release(); b_anch.release(); b_res.release(); b_tin.release(); b_tout.release();
     }
 };
 

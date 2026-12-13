@@ -35,6 +35,7 @@
 #ifdef ML_SHARED_FIELD_PATCHES
 
 #include "ml_solvers.h"
+#include "ml_device_arena.h"
 #include "shared_field_patches.h"
 #if defined(ML_SFP_SPARSE_POISSON)
 #include "sfp_sparse_poisson.h"
@@ -151,49 +152,46 @@ struct SfpPatchRes
     int          jerk_ok;
 };
 
-/* Persistent bounded device pools freed in ml_sfp_finalize() before gizmo_kokkos_finalize() */
+/* Persistent bounded device pools backed by SSOT ml_arena::DeviceBuf1D (pinned host + LayoutRight) */
 struct SfpDevicePools
 {
-    int cap_patches = 0;
-    int cap_targets = 0;
-    Kokkos::View<SfpPatchMeta*, SfpMemSpace> d_meta;
-    Kokkos::View<SfpAnchorRec*, SfpMemSpace> d_anch;
-    Kokkos::View<SfpPatchRes*,  SfpMemSpace> d_res;
-    Kokkos::View<SfpTargetIn*,  SfpMemSpace> d_tin;
-    Kokkos::View<SfpTargetOut*, SfpMemSpace> d_tout;
+    ml_arena::DeviceBuf1D<SfpPatchMeta> b_meta;
+    ml_arena::DeviceBuf1D<SfpAnchorRec> b_anch;
+    ml_arena::DeviceBuf1D<SfpPatchRes>  b_res;
+    ml_arena::DeviceBuf1D<SfpTargetIn>  b_tin;
+    ml_arena::DeviceBuf1D<SfpTargetOut> b_tout;
 
-    Kokkos::View<SfpPatchMeta*, SfpMemSpace>::host_mirror_type h_meta;
-    Kokkos::View<SfpAnchorRec*, SfpMemSpace>::host_mirror_type h_anch;
-    Kokkos::View<SfpPatchRes*,  SfpMemSpace>::host_mirror_type h_res;
-    Kokkos::View<SfpTargetIn*,  SfpMemSpace>::host_mirror_type h_tin;
-    Kokkos::View<SfpTargetOut*, SfpMemSpace>::host_mirror_type h_tout;
+    ml_arena::DeviceBuf1D<SfpPatchMeta>::DevView  d_meta;
+    ml_arena::DeviceBuf1D<SfpAnchorRec>::DevView  d_anch;
+    ml_arena::DeviceBuf1D<SfpPatchRes>::DevView   d_res;
+    ml_arena::DeviceBuf1D<SfpTargetIn>::DevView   d_tin;
+    ml_arena::DeviceBuf1D<SfpTargetOut>::DevView  d_tout;
+
+    ml_arena::DeviceBuf1D<SfpPatchMeta>::HostView h_meta;
+    ml_arena::DeviceBuf1D<SfpAnchorRec>::HostView h_anch;
+    ml_arena::DeviceBuf1D<SfpPatchRes>::HostView  h_res;
+    ml_arena::DeviceBuf1D<SfpTargetIn>::HostView  h_tin;
+    ml_arena::DeviceBuf1D<SfpTargetOut>::HostView h_tout;
 
     void ensure(int np, int nt)
     {
-        if(np > cap_patches) {
-            cap_patches = std::max(np, std::max(64, cap_patches + cap_patches / 2));
-            d_meta = Kokkos::View<SfpPatchMeta*, SfpMemSpace>("ml_sfp_meta", cap_patches);
-            d_anch = Kokkos::View<SfpAnchorRec*, SfpMemSpace>("ml_sfp_anch", cap_patches * ML_SFP_N_ANCH);
-            d_res  = Kokkos::View<SfpPatchRes*,  SfpMemSpace>("ml_sfp_res",  cap_patches);
-            h_meta = Kokkos::create_mirror_view(d_meta);
-            h_anch = Kokkos::create_mirror_view(d_anch);
-            h_res  = Kokkos::create_mirror_view(d_res);
-        }
-        if(nt > cap_targets) {
-            cap_targets = std::max(nt, std::max(1024, cap_targets + cap_targets / 2));
-            d_tin  = Kokkos::View<SfpTargetIn*,  SfpMemSpace>("ml_sfp_tin",  cap_targets);
-            d_tout = Kokkos::View<SfpTargetOut*, SfpMemSpace>("ml_sfp_tout", cap_targets);
-            h_tin  = Kokkos::create_mirror_view(d_tin);
-            h_tout = Kokkos::create_mirror_view(d_tout);
-        }
+        b_meta.ensure(np, "ml_sfp_meta", "ml_sfp_h_meta", 64);
+        b_anch.ensure(np * ML_SFP_N_ANCH, "ml_sfp_anch", "ml_sfp_h_anch", 64 * ML_SFP_N_ANCH);
+        b_res.ensure(np, "ml_sfp_res", "ml_sfp_h_res", 64);
+        b_tin.ensure(nt, "ml_sfp_tin", "ml_sfp_h_tin", 1024);
+        b_tout.ensure(nt, "ml_sfp_tout", "ml_sfp_h_tout", 1024);
+        d_meta = b_meta.d; h_meta = b_meta.h;
+        d_anch = b_anch.d; h_anch = b_anch.h;
+        d_res  = b_res.d;  h_res  = b_res.h;
+        d_tin  = b_tin.d;  h_tin  = b_tin.h;
+        d_tout = b_tout.d; h_tout = b_tout.h;
     }
 
     void release(void)
     {
         d_meta = {}; d_anch = {}; d_res = {}; d_tin = {}; d_tout = {};
         h_meta = {}; h_anch = {}; h_res = {}; h_tin = {}; h_tout = {};
-        cap_patches = 0;
-        cap_targets = 0;
+        b_meta.release(); b_anch.release(); b_res.release(); b_tin.release(); b_tout.release();
     }
 };
 
