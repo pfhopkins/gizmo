@@ -7066,7 +7066,8 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                             lut[ci] = tag_hi | (uint64_t)(uint32_t)q;
                         }
                     });
-                g_kick_wire_lookup_ready = true;
+                exec.fence("tsub_kick_build_exp_lut");
+                g_kick_wire_lookup_ready = (gizmo_gpu_check_last_error("tsub_kick_build_exp_lut", n_exp, 0) == 0);
             } catch(...) {
                 g_kick_wire_lookup_ready = false;
             }

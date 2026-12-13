@@ -1465,7 +1465,6 @@ extern "C" int gpu_let_install_soa_begin(const unsigned char *recv_buf, size_t r
                 const struct let_install_block b = blk[team.league_rank()];
                 const unsigned char *kinds = buf + b.kinds_off;
                 const unsigned char *payload = buf + b.payload_off, *end = buf + b.end_off;
-                int failed = 0;
                 Kokkos::parallel_scan(Kokkos::TeamThreadRange(team, b.j1 - b.j0),
                     [&](const int q, long long &off, const bool final) {
                         const int j = b.j0 + q;
@@ -1475,7 +1474,7 @@ extern "C" int gpu_let_install_soa_begin(const unsigned char *recv_buf, size_t r
                             let_wire_reader rd = {payload + off, end, 0};
                             if(!let_wire_decode(kind, rd, &rec, ti_build)
                                || !let_wire_link_record(rec, b.lo, b.hi, b.exit_to, b.slot_base)) {
-                                failed = 1;
+                                Kokkos::atomic_min(bad, (long long) team.league_rank());
                             } else {
                                 const int abs_idx = b.slot_base + j;
                                 struct gpu_gravity_tree_soa_t m = mirror;
@@ -1484,7 +1483,6 @@ extern "C" int gpu_let_install_soa_begin(const unsigned char *recv_buf, size_t r
                         }
                         off += (kind >= 0 && kind < LET_WIRE_KIND_COUNT) ? kind_sizes.bytes[kind] : 0;
                     });
-                if(failed) {Kokkos::atomic_min(bad, (long long) team.league_rank());}
             });
         g_let_soa_async.active           = 1;
         g_let_soa_async.nblocks          = nblocks;
