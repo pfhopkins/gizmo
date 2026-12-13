@@ -46,9 +46,11 @@
 #include "../core/proto.h"
 #include "../core/timestep_functions.h"
 #include "../declarations/gpu_dispatch_templates.h"
+#include "../declarations/gpu_rng.h"
 #include "../system/gpu_particles_arena.h"
 #include "drift_particle_functions.h"
 #include "kick_functions.h"
+#include "../galaxy_sf/sfr_eval_core.h"
 
 /* Device-visible copy of the drift and gravkick tables for this translation unit.
    Per-TU because a device symbol cannot be shared across TUs without relocatable
@@ -722,7 +724,27 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
 static int *g_kick_active_dev = NULL;
 static int  g_kick_active_cap = 0;
 
-void gpu_kicks_release(void)
+static int           *g_sfr_filt_in_dev    = NULL;
+static int           *g_sfr_filt_out_dev   = NULL;
+static unsigned char *g_sfr_filt_flags_dev = NULL;
+static int           *g_sfr_filt_cnt_dev   = NULL;
+static int            g_sfr_filt_cap       = 0;
+static double                 *g_sfr_eval_stats_dev = NULL;
+static struct GpuSfrFormCand  *g_sfr_eval_cands_dev = NULL;
+static int                     g_sfr_eval_cands_cap = 0;
+
+static void gpu_sfr_filter_release_(void)
+{
+    if(g_sfr_eval_cands_dev) {gizmo_gpu_free_device(g_sfr_eval_cands_dev); g_sfr_eval_cands_dev = NULL; g_sfr_eval_cands_cap = 0;}
+    if(g_sfr_eval_stats_dev) {gizmo_gpu_free_device(g_sfr_eval_stats_dev); g_sfr_eval_stats_dev = NULL;}
+    if(g_sfr_filt_cnt_dev)   {gizmo_gpu_free_device(g_sfr_filt_cnt_dev);   g_sfr_filt_cnt_dev   = NULL;}
+    if(g_sfr_filt_flags_dev) {gizmo_gpu_free_device(g_sfr_filt_flags_dev); g_sfr_filt_flags_dev = NULL;}
+    if(g_sfr_filt_out_dev)   {gizmo_gpu_free_device(g_sfr_filt_out_dev);   g_sfr_filt_out_dev   = NULL;}
+    if(g_sfr_filt_in_dev)    {gizmo_gpu_free_device(g_sfr_filt_in_dev);    g_sfr_filt_in_dev    = NULL;}
+    g_sfr_filt_cap = 0;
+}
+
+static void gpu_kicks_free_active_dev_(void)
 {
     if(g_kick_active_dev) {
         gizmo_gpu_free_device(g_kick_active_dev);
@@ -731,12 +753,18 @@ void gpu_kicks_release(void)
     g_kick_active_cap = 0;
 }
 
+void gpu_kicks_release(void)
+{
+    gpu_kicks_free_active_dev_();
+    gpu_sfr_filter_release_();
+}
+
 static int gpu_kicks_stage_indices_(const Kokkos::DefaultExecutionSpace &exec,
                                     const int *active_list, int n_active)
 {
     if(n_active <= 0 || !active_list) {return 0;}
     if(n_active > g_kick_active_cap) {
-        gpu_kicks_release();
+        gpu_kicks_free_active_dev_();
         g_kick_active_dev = (int *) gizmo_gpu_alloc_device((size_t)n_active * sizeof(int), "gpu_kick_active");
         if(!g_kick_active_dev) {return 0;}
         g_kick_active_cap = n_active;
@@ -871,17 +899,45 @@ int gizmo_gpu_sfr_filter_active(const int *active_list, int n_active, int **cand
     if(gizmo_gpu_default_space_is_host()) {return 0;}
     if(gizmo_gpu_memory_is_host_coherent()) {return 0;}
     if(!gizmo_particle_storage_device_reads_in_place()) {return 0;}
-    if(!gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_active)) {return 0;}
+    if(n_active < 256 && !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_active)) {return 0;}
 
-    int *d_in = (int *) gizmo_gpu_alloc_device((size_t) n_active * sizeof(int), "sfr_filt_in");
-    int *d_out = d_in ? (int *) gizmo_gpu_alloc_device((size_t) n_active * sizeof(int), "sfr_filt_out") : NULL;
-    unsigned char *d_flags = d_out ? (unsigned char *) gizmo_gpu_alloc_device((size_t) n_active * sizeof(unsigned char), "sfr_filt_flags") : NULL;
-    int *d_count = d_flags ? (int *) gizmo_gpu_alloc_device(sizeof(int), "sfr_filt_cnt") : NULL;
-    if(!d_count) {
-        if(d_flags) {gizmo_gpu_free_device(d_flags);}
-        if(d_out)   {gizmo_gpu_free_device(d_out);}
-        if(d_in)    {gizmo_gpu_free_device(d_in);}
-        return 0;
+    static const int SFR_FILT_RETAIN_CAP = 2 * 1024 * 1024;
+    int transient = 0;
+    int *d_in = NULL;
+    int *d_out = NULL;
+    unsigned char *d_flags = NULL;
+    int *d_count = NULL;
+    if(n_active <= SFR_FILT_RETAIN_CAP) {
+        if(n_active > g_sfr_filt_cap || !g_sfr_filt_in_dev || !g_sfr_filt_out_dev || !g_sfr_filt_flags_dev || !g_sfr_filt_cnt_dev) {
+            gpu_sfr_filter_release_();
+            const int grow = (n_active + (n_active >> 3) <= SFR_FILT_RETAIN_CAP)
+                ? (n_active + (n_active >> 3)) : SFR_FILT_RETAIN_CAP;
+            g_sfr_filt_in_dev    = (int *) gizmo_gpu_alloc_device((size_t) grow * sizeof(int), "sfr_filt_in");
+            g_sfr_filt_out_dev   = g_sfr_filt_in_dev ? (int *) gizmo_gpu_alloc_device((size_t) grow * sizeof(int), "sfr_filt_out") : NULL;
+            g_sfr_filt_flags_dev = g_sfr_filt_out_dev ? (unsigned char *) gizmo_gpu_alloc_device((size_t) grow * sizeof(unsigned char), "sfr_filt_flags") : NULL;
+            g_sfr_filt_cnt_dev   = g_sfr_filt_flags_dev ? (int *) gizmo_gpu_alloc_device(sizeof(int), "sfr_filt_cnt") : NULL;
+            if(!g_sfr_filt_cnt_dev) {
+                gpu_sfr_filter_release_();
+                return 0;
+            }
+            g_sfr_filt_cap = grow;
+        }
+        d_in = g_sfr_filt_in_dev;
+        d_out = g_sfr_filt_out_dev;
+        d_flags = g_sfr_filt_flags_dev;
+        d_count = g_sfr_filt_cnt_dev;
+    } else {
+        transient = 1;
+        d_in = (int *) gizmo_gpu_alloc_device((size_t) n_active * sizeof(int), "sfr_filt_in");
+        d_out = d_in ? (int *) gizmo_gpu_alloc_device((size_t) n_active * sizeof(int), "sfr_filt_out") : NULL;
+        d_flags = d_out ? (unsigned char *) gizmo_gpu_alloc_device((size_t) n_active * sizeof(unsigned char), "sfr_filt_flags") : NULL;
+        d_count = d_flags ? (int *) gizmo_gpu_alloc_device(sizeof(int), "sfr_filt_cnt") : NULL;
+        if(!d_count) {
+            if(d_flags) {gizmo_gpu_free_device(d_flags);}
+            if(d_out)   {gizmo_gpu_free_device(d_out);}
+            if(d_in)    {gizmo_gpu_free_device(d_in);}
+            return 0;
+        }
     }
 
     const Kokkos::DefaultExecutionSpace exec;
@@ -949,10 +1005,12 @@ int gizmo_gpu_sfr_filter_active(const int *active_list, int n_active, int **cand
         ok = false;
     }
 
-    gizmo_gpu_free_device(d_count);
-    gizmo_gpu_free_device(d_flags);
-    gizmo_gpu_free_device(d_out);
-    gizmo_gpu_free_device(d_in);
+    if(transient) {
+        gizmo_gpu_free_device(d_count);
+        gizmo_gpu_free_device(d_flags);
+        gizmo_gpu_free_device(d_out);
+        gizmo_gpu_free_device(d_in);
+    }
 
     if(!ok) {
         free(h_cands);
@@ -963,6 +1021,235 @@ int gizmo_gpu_sfr_filter_active(const int *active_list, int n_active, int **cand
     return 1;
 #else
     (void)active_list; (void)n_active;
+    return 0;
+#endif
+}
+
+int gizmo_gpu_sfr_evaluate_active(const int *active_list, int n_active, unsigned int bits,
+                                  double *sum_sm_out, double *tb_sfr_out,
+                                  struct GpuSfrFormCand **cands_out, int *n_cands_out)
+{
+    if(sum_sm_out)  {*sum_sm_out = 0.0;}
+    if(cands_out)   {*cands_out  = NULL;}
+    if(n_cands_out) {*n_cands_out = 0;}
+#if defined(GIZMO_GPU_SFR_EVAL_SUPPORTED)
+    if(!active_list || n_active <= 0 || !sum_sm_out || !tb_sfr_out || !cands_out || !n_cands_out || !P || !CellP) {return 0;}
+    if(gizmo_gpu_default_space_is_host()) {return 0;}
+    if(gizmo_gpu_memory_is_host_coherent()) {return 0;}
+    if(!gizmo_particle_storage_device_reads_in_place()) {return 0;}
+    if(n_active < 256 && !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_active)) {return 0;}
+
+    static const int SFR_FILT_RETAIN_CAP = 2 * 1024 * 1024;
+    static const int SFR_EVAL_INIT_CAND_CAP = 4096;
+    int transient = 0;
+    int *d_in = NULL;
+    unsigned char *d_flags = NULL;
+    int *d_count = NULL;
+    if(n_active <= SFR_FILT_RETAIN_CAP) {
+        if(n_active > g_sfr_filt_cap || !g_sfr_filt_in_dev || !g_sfr_filt_out_dev || !g_sfr_filt_flags_dev || !g_sfr_filt_cnt_dev) {
+            gpu_sfr_filter_release_();
+            const int grow = (n_active + (n_active >> 3) <= SFR_FILT_RETAIN_CAP)
+                ? (n_active + (n_active >> 3)) : SFR_FILT_RETAIN_CAP;
+            g_sfr_filt_in_dev    = (int *) gizmo_gpu_alloc_device((size_t) grow * sizeof(int), "sfr_filt_in");
+            g_sfr_filt_out_dev   = g_sfr_filt_in_dev ? (int *) gizmo_gpu_alloc_device((size_t) grow * sizeof(int), "sfr_filt_out") : NULL;
+            g_sfr_filt_flags_dev = g_sfr_filt_out_dev ? (unsigned char *) gizmo_gpu_alloc_device((size_t) grow * sizeof(unsigned char), "sfr_filt_flags") : NULL;
+            g_sfr_filt_cnt_dev   = g_sfr_filt_flags_dev ? (int *) gizmo_gpu_alloc_device(sizeof(int), "sfr_filt_cnt") : NULL;
+            if(!g_sfr_filt_cnt_dev) {
+                gpu_sfr_filter_release_();
+                return 0;
+            }
+            g_sfr_filt_cap = grow;
+        }
+        d_in    = g_sfr_filt_in_dev;
+        d_flags = g_sfr_filt_flags_dev;
+        d_count = g_sfr_filt_cnt_dev;
+    } else {
+        transient = 1;
+        d_in    = (int *) gizmo_gpu_alloc_device((size_t) n_active * sizeof(int), "sfr_filt_in");
+        d_flags = d_in ? (unsigned char *) gizmo_gpu_alloc_device((size_t) n_active * sizeof(unsigned char), "sfr_filt_flags") : NULL;
+        d_count = d_flags ? (int *) gizmo_gpu_alloc_device(sizeof(int), "sfr_filt_cnt") : NULL;
+        if(!d_count) {
+            if(d_flags) {gizmo_gpu_free_device(d_flags);}
+            if(d_in)    {gizmo_gpu_free_device(d_in);}
+            return 0;
+        }
+    }
+    if(!g_sfr_eval_stats_dev) {
+        g_sfr_eval_stats_dev = (double *) gizmo_gpu_alloc_device((size_t)(1 + TIMEBINS) * sizeof(double), "sfr_eval_stats");
+    }
+    if(!g_sfr_eval_cands_dev || g_sfr_eval_cands_cap < SFR_EVAL_INIT_CAND_CAP) {
+        if(g_sfr_eval_cands_dev) {gizmo_gpu_free_device(g_sfr_eval_cands_dev); g_sfr_eval_cands_dev = NULL; g_sfr_eval_cands_cap = 0;}
+        g_sfr_eval_cands_dev = (struct GpuSfrFormCand *) gizmo_gpu_alloc_device((size_t) SFR_EVAL_INIT_CAND_CAP * sizeof(struct GpuSfrFormCand), "sfr_eval_cands");
+        if(g_sfr_eval_cands_dev) {g_sfr_eval_cands_cap = SFR_EVAL_INIT_CAND_CAP;}
+    }
+    if(!g_sfr_eval_stats_dev || !g_sfr_eval_cands_dev) {
+        if(transient) {
+            gizmo_gpu_free_device(d_count);
+            gizmo_gpu_free_device(d_flags);
+            gizmo_gpu_free_device(d_in);
+        }
+        return 0;
+    }
+
+    try { GIZMO_GPU_ENSURE_ALL_FRESH(); } catch(...) {
+        if(transient) {
+            gizmo_gpu_free_device(d_count);
+            gizmo_gpu_free_device(d_flags);
+            gizmo_gpu_free_device(d_in);
+        }
+        return 0;
+    }
+
+    const Kokkos::DefaultExecutionSpace exec;
+    struct particle_data *kp = P;
+    struct gas_cell_data *kc = CellP;
+    double *d_stats = g_sfr_eval_stats_dev;
+    struct GpuSfrFormCand *d_cands = g_sfr_eval_cands_dev;
+    const int cand_cap = g_sfr_eval_cands_cap;
+    const uint64_t ti_cur = (uint64_t) gizmo_host_all_ptr()->Ti_Current;
+    static constexpr uint64_t STAR_FORMATION_RNG_SALT = gizmo_loop_rng_salt("star_formation");
+
+    double h_stats[1 + TIMEBINS];
+    for(int q = 0; q < 1 + TIMEBINS; q++) {h_stats[q] = 0.0;}
+    int h_count = 0;
+    struct GpuSfrFormCand *h_cands = NULL;
+    bool ok = false;
+    bool mutated = false;
+    try {
+        Kokkos::deep_copy(exec,
+                          Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_in, (size_t) n_active),
+                          Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(active_list, (size_t) n_active));
+        Kokkos::deep_copy(exec,
+                          Kokkos::View<double*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_stats, (size_t)(1 + TIMEBINS)),
+                          0.0);
+        Kokkos::deep_copy(exec,
+                          Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_count, 1),
+                          0);
+        mutated = true;
+        Kokkos::parallel_for("gpu_sfr_evaluate_active", Kokkos::RangePolicy<>(exec, 0, n_active),
+                             KOKKOS_LAMBDA(const int k) {
+            const int idx = d_in[k];
+            unsigned char form = 0;
+            if((kp[idx].Type == 0) && (kp[idx].Mass > 0)) {
+                int flag = 1;
+                if(kc[idx].Sfr != 0) {kc[idx].Sfr = 0;}
+                const double dtime = get_particle_timestep_in_physical(idx, kp);
+                if(kc[idx].Density * All.cf_a3inv >= All.PhysDensThresh) {flag = 0;}
+                if(All.ComovingIntegrationOn && (kc[idx].Density < All.OverDensThresh)) {flag = 1;}
+#ifdef GALSF_FB_TURNOFF_COOLING
+                if(kc[idx].DelayTimeCoolingSNe > 0) {flag = 1; kc[idx].DelayTimeCoolingSNe -= dtime;}
+#endif
+                if((flag == 0) && (dtime > 0)) {
+                    const double sm = get_starformation_rate_gpu_core(idx, 0, kp, kc) * dtime;
+                    const double p_i = sm / kp[idx].Mass;
+                    const double pfac = (p_i < 0.1) ? (p_i * (1. - 0.5 * p_i * (1. - p_i / 3.))) : (1. - exp(-p_i));
+                    const double sm_added = kp[idx].Mass * pfac;
+                    const int n_gen = (bits == 0) ? 0 : (int)(kp[idx].ID >> (sizeof(MyIDType) * 8 - bits));
+                    const double mass_of_star = (n_gen >= GALSF_GENERATIONS - 1) ? kp[idx].Mass : (kp[idx].Mass / (GALSF_GENERATIONS - n_gen));
+                    const double sfr_val = sm / dtime * UNIT_MASS_IN_SOLAR / UNIT_TIME_IN_YR;
+                    kc[idx].Sfr = sfr_val;
+                    if(sm_added != 0.0) {Kokkos::atomic_add(&d_stats[0], sm_added);}
+                    const int tb = kp[idx].TimeBin;
+                    if(sfr_val != 0.0 && tb >= 0 && tb < TIMEBINS) {Kokkos::atomic_add(&d_stats[1 + tb], sfr_val);}
+                    const double prob_i = kp[idx].Mass / mass_of_star * pfac;
+                    if(prob_i > 0.0) {
+                        const double u = gizmo_gpu_rand_double(gizmo_rng_particle_event_key(kp[idx]),
+                                                               gizmo_rng_event_counter(STAR_FORMATION_RNG_SALT, ti_cur, 0));
+                        if(u < prob_i) {
+                            form = 1;
+                            const int pos = Kokkos::atomic_fetch_add(d_count, 1);
+                            if(pos < cand_cap) {
+                                d_cands[pos].order        = k;
+                                d_cands[pos].i            = idx;
+                                d_cands[pos].n_gen        = n_gen;
+                                d_cands[pos].mass_of_star = mass_of_star;
+                            }
+                        }
+                    }
+                }
+            }
+            d_flags[k] = form;
+        });
+        Kokkos::deep_copy(exec,
+                          Kokkos::View<double*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_stats, (size_t)(1 + TIMEBINS)),
+                          Kokkos::View<const double*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_stats, (size_t)(1 + TIMEBINS)));
+        Kokkos::deep_copy(exec,
+                          Kokkos::View<int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&h_count),
+                          Kokkos::View<const int, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_count));
+        exec.fence("gpu_sfr_eval_count");
+        if(!gizmo_gpu_check_last_error("gpu_sfr_evaluate_active", n_active, 0)
+           && h_count >= 0 && h_count <= n_active)
+        {
+            if(h_count == 0) {
+                ok = true;
+            } else {
+                h_cands = (struct GpuSfrFormCand *) malloc((size_t) h_count * sizeof(struct GpuSfrFormCand));
+                if(h_cands) {
+                    if(h_count <= cand_cap) {
+                        Kokkos::deep_copy(exec,
+                                          Kokkos::View<struct GpuSfrFormCand*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_cands, (size_t) h_count),
+                                          Kokkos::View<const struct GpuSfrFormCand*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_cands, (size_t) h_count));
+                        exec.fence("gpu_sfr_eval_cands_d2h");
+                        if(!gizmo_gpu_check_last_error("gpu_sfr_eval_cands_d2h", h_count, 0)) {ok = true;}
+                    } else {
+                        struct GpuSfrFormCand *d_big = (struct GpuSfrFormCand *) gizmo_gpu_alloc_device((size_t) h_count * sizeof(struct GpuSfrFormCand), "sfr_eval_cands_big");
+                        if(d_big) {
+                            Kokkos::deep_copy(exec,
+                                              Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_count, 1),
+                                              0);
+                            Kokkos::parallel_for("gpu_sfr_eval_gather_overflow", Kokkos::RangePolicy<>(exec, 0, n_active),
+                                                 KOKKOS_LAMBDA(const int k) {
+                                if(!d_flags[k]) {return;}
+                                const int idx = d_in[k];
+                                const int n_gen = (bits == 0) ? 0 : (int)(kp[idx].ID >> (sizeof(MyIDType) * 8 - bits));
+                                const double mass_of_star = (n_gen >= GALSF_GENERATIONS - 1) ? kp[idx].Mass : (kp[idx].Mass / (GALSF_GENERATIONS - n_gen));
+                                const int pos = Kokkos::atomic_fetch_add(d_count, 1);
+                                if(pos < h_count) {
+                                    d_big[pos].order        = k;
+                                    d_big[pos].i            = idx;
+                                    d_big[pos].n_gen        = n_gen;
+                                    d_big[pos].mass_of_star = mass_of_star;
+                                }
+                            });
+                            Kokkos::deep_copy(exec,
+                                              Kokkos::View<struct GpuSfrFormCand*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_cands, (size_t) h_count),
+                                              Kokkos::View<const struct GpuSfrFormCand*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_big, (size_t) h_count));
+                            exec.fence("gpu_sfr_eval_overflow_d2h");
+                            if(!gizmo_gpu_check_last_error("gpu_sfr_eval_overflow_d2h", h_count, 0)) {ok = true;}
+                            gizmo_gpu_free_device(d_big);
+                        }
+                    }
+                }
+            }
+        }
+    } catch(const std::exception &) {
+        try { exec.fence("gpu_sfr_eval_err"); }
+        catch(const std::exception &) {}
+        ok = false;
+    }
+
+    if(transient) {
+        gizmo_gpu_free_device(d_count);
+        gizmo_gpu_free_device(d_flags);
+        gizmo_gpu_free_device(d_in);
+    }
+
+    if(!ok) {
+        free(h_cands);
+        if(mutated) {
+            gizmo_request_controlled_stop(8890, "gizmo_gpu_sfr_evaluate_active: device evaluation failed after mutating cell SF state",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return 1; /* do not replay mutated state on host */
+        }
+        return 0;
+    }
+    *sum_sm_out = h_stats[0];
+    for(int b = 0; b < TIMEBINS; b++) {tb_sfr_out[b] += h_stats[1 + b];}
+    *cands_out   = h_cands;
+    *n_cands_out = h_count;
+    return 1;
+#else
+    (void)active_list; (void)n_active; (void)bits; (void)sum_sm_out; (void)tb_sfr_out;
     return 0;
 #endif
 }

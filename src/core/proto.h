@@ -1364,7 +1364,16 @@ void begrun(void);
 void check_omega(void);
 void compute_global_quantities_of_system(void);
 void star_formation_parent_routine(void);
+struct GpuSfrFormCand {
+    int    order;
+    int    i;
+    int    n_gen;
+    double mass_of_star;
+};
 int gizmo_gpu_sfr_filter_active(const int *active_list, int n_active, int **candidates_out, int *n_candidates_out);
+int gizmo_gpu_sfr_evaluate_active(const int *active_list, int n_active, unsigned int bits,
+                                  double *sum_sm_out, double *tb_sfr_out,
+                                  struct GpuSfrFormCand **cands_out, int *n_cands_out);
 #if defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)
 void grain_promotion_parent_routine(void);
 #endif
@@ -1610,6 +1619,10 @@ void chimes_compute_depletions(double nH, double T, int thread_id);
 void grackle_cache_species_state(int target);
 #endif
 void cooling_parent_routine(void);
+#if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
+void cooling_subcycle_begin(void);
+void cooling_subcycle_finish(void);
+#endif
 #ifdef NUCLEAR_NETWORK
 void nuclear_parent_routine(void);
 void InitNuclearNetwork(void);

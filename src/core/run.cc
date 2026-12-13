@@ -776,6 +776,9 @@ void calculate_non_standard_physics(void)
     transport_subcycle_prepare_topology();
     gizmo_exit_bad_stop_if_requested("run:transport_subcycle_setup");
     cpu_charge(CPU_TRANSPORT_SYNC, measure_time());
+#if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
+    cooling_subcycle_begin();
+#endif
     for(int transport_sub = 0; transport_sub < All.Transport_Subcycle_N; transport_sub += transport_subcycle_round_step()) {
     /* --- recompute transport fluxes every sub-step and apply kick --- */
     transport_subcycle_exchange_fluxes(transport_sub);
@@ -787,41 +790,13 @@ void calculate_non_standard_physics(void)
 #endif
 
 #if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
-    /* save DtInternalEnergy before cooling (it gets overwritten with CGS-converted value inside cooling).
-       Restore the original code-units value before each sub-step so the CGS conversion isn't applied twice. */
+    /* do_the_cooling_for_particle preserves each cell's code-units DtInternalEnergy across sub-steps
+       in a local register, avoiding per-substep host save/restore sweeps over ActiveParticleList. */
     {
-#ifndef COOLING_OPERATOR_SPLIT
-        {
-            const int n_act_cool = (int)ActiveParticleList.size();
-            const int *act_cool = ActiveParticleList.data();
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act_cool))
-#endif
-            for(int _a = 0; _a < n_act_cool; _a++) {
-                const int idx = act_cool[_a];
-                if(P[idx].Type == 0 && P[idx].Mass > 0)
-                    CellP[idx].Dt_Transport_Subcycle_Saved = CellP[idx].DtInternalEnergy;
-            }
-        }
-#endif
 #if defined(RT_CHEM_PHOTOION) && defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0)
         rt_update_chemistry(); /* grackle's tables do not evolve the ionization states: advance them with each sub-step's radiation, over that sub-step, before grackle cools with them */
 #endif
         cooling_parent_routine();
-#ifndef COOLING_OPERATOR_SPLIT
-        {
-            const int n_act_cool = (int)ActiveParticleList.size();
-            const int *act_cool = ActiveParticleList.data();
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act_cool))
-#endif
-            for(int _a = 0; _a < n_act_cool; _a++) {
-                const int idx = act_cool[_a];
-                if(P[idx].Type == 0 && P[idx].Mass > 0)
-                    CellP[idx].DtInternalEnergy = CellP[idx].Dt_Transport_Subcycle_Saved;
-            }
-        }
-#endif
     }
     gizmo_exit_bad_stop_if_requested("run:after_cooling_sfr"); cpu_charge(CPU_COOLINGSFR, measure_time());
 #endif
@@ -834,12 +809,9 @@ void calculate_non_standard_physics(void)
     gizmo_exit_bad_stop_if_requested("run:transport_subcycle_after_loop");
     cpu_charge(CPU_TRANSPORT_SYNC, measure_time());
 #endif
-#if defined(TRANSPORT_SUBCYCLE_COOLING) && !defined(COOLING_OPERATOR_SPLIT)
-    /* zero DtInternalEnergy after the subcycle loop — the hydro work has been fully applied across all sub-steps */
-    for(int idx : ActiveParticleList) {
-        if(P[idx].Type == 0 && P[idx].Mass > 0 && CellP[idx].CoolingIsOperatorSplitThisTimestep==0)
-            CellP[idx].DtInternalEnergy = 0;
-    }
+#if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
+    /* Zero DtInternalEnergy on GPU (when unsplit) and release cached per-step cooling active map. */
+    cooling_subcycle_finish();
 #endif
 #if defined(RT_CHEM_PHOTOION) && defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0) && defined(TRANSPORT_SUBCYCLE_COOLING) && defined(OUTPUT_ADDITIONAL_RUNINFO)
     if(Flag_FullStep) {rt_write_chemistry_stats();} /* after the sub-steps that advanced the ionization states */

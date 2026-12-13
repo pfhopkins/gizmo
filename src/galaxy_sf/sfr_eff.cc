@@ -20,6 +20,7 @@ static constexpr uint64_t SINK_SEED_MASS_RNG_SALT = gizmo_loop_rng_salt("sink_se
 #define GRAVTREE_SOURCE_HOST_OWNER_TU  /* expose the source-helper core bodies (host-inline) for the wrappers below */
 #include "stellar_evolution_functions.h"
 #undef GRAVTREE_SOURCE_HOST_OWNER_TU
+#include "sfr_eval_core.h"
 
 /*!
  *  routines for star formation in cosmological/galaxy/single-star/black hole simulations
@@ -190,6 +191,9 @@ double return_probability_of_this_forming_sink_from_seed_model(int i)
 /* Routine to actually determine the SFR assigned to an individual gas particle at each time. i is the index. mode is normal [0] or for snapshot output [1], where the latter is included to make sure certain flags dont give misleading outputs */
 double get_starformation_rate(int i, int mode)
 {
+#ifdef GIZMO_GPU_SFR_EVAL_SUPPORTED
+    return get_starformation_rate_gpu_core(i, mode, P, CellP);
+#else
     double rateOfSF,tsfr,y; y=0; int flag=1, j, k; /* flag to proceed to SFR calc */
     if(P[i].Mass <= 0 || CellP[i].Density <= 0) {flag=0;} /* zero-mass elements [for deletion] not eligible for SF */
 #ifdef GALSF_SUBGRID_WINDS
@@ -359,6 +363,7 @@ double get_starformation_rate(int i, int mode)
     rateOfSF *= 1.0e20; /* make sink formation guaranteed to happen, where it can, by setting rate super-high if non-zero */
 #endif
     return rateOfSF; /* finally, we have a SFR! */
+#endif /* !GIZMO_GPU_SFR_EVAL_SUPPORTED */
 }
 
 
@@ -721,10 +726,38 @@ void star_formation_parent_routine(void)
         return res;
     };
 
+    struct GpuSfrFormCand *gpu_eval_cands = NULL;
+    int gpu_eval_ncands = 0;
+    double gpu_eval_sum_sm = 0.0;
+    int gpu_eval_done = 0;
+#if defined(GIZMO_GPU_SFR_EVAL_SUPPORTED)
+    if(gizmo_gpu_sfr_evaluate_active(ActiveParticleList.data(), (int) ActiveParticleList.size(), bits,
+                                     &gpu_eval_sum_sm, TimeBinSfr, &gpu_eval_cands, &gpu_eval_ncands))
+    {
+        gpu_eval_done = 1;
+        sum_sm += gpu_eval_sum_sm;
+        if(gpu_eval_ncands > 0 && gpu_eval_cands != NULL)
+        {
+            if(gpu_eval_ncands > 1)
+            {
+                std::sort(gpu_eval_cands, gpu_eval_cands + gpu_eval_ncands,
+                          [](const GpuSfrFormCand &a, const GpuSfrFormCand &b) { return a.order < b.order; });
+            }
+            for(int c = 0; c < gpu_eval_ncands; c++)
+            {
+                (void) execute_star_formation(gpu_eval_cands[c].i, gpu_eval_cands[c].n_gen, gpu_eval_cands[c].mass_of_star);
+            }
+        }
+        free(gpu_eval_cands);
+    }
+#endif
+
     int *gpu_sf_cands = NULL;
     int gpu_sf_ncands = 0;
     const int *sf_list_data = ActiveParticleList.data();
     size_t sf_list_size = ActiveParticleList.size();
+    if(!gpu_eval_done)
+    {
 #if !defined(GALSF_SUBGRID_WINDS)
     if(gizmo_gpu_sfr_filter_active(ActiveParticleList.data(), (int) ActiveParticleList.size(), &gpu_sf_cands, &gpu_sf_ncands))
     {
@@ -842,6 +875,7 @@ void star_formation_parent_routine(void)
         }
     }
     free(gpu_sf_cands);
+    } /* end !gpu_eval_done */
     
     
     

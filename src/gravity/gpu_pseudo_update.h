@@ -56,18 +56,6 @@ long long gpu_let_install_blocks(const unsigned char *recv_buf, size_t recv_byte
                                  integertime ti_build, struct let_wire_kind_sizes kind_sizes, int foreign_id_cap,
                                  int *foreign_remote_id_host, int foreign_remote_id_cap);
 
-/* Split host-AoS + device-SoA LET install for discrete-HBM GPUs where Nodes[]/Extnodes[] live on host
- * and the tree SoA mirror lives in device HBM: begins an asynchronous GPU decode of the compact wire
- * buffer directly into the HBM SoA mirror (zero host->HBM IF writes) so the host can concurrently decode
- * AoS Nodes[]/Extnodes[]/ForeignLeaf* into host DRAM.
- * gpu_let_install_soa_begin returns 1 if launched (caller MUST call gpu_let_install_soa_finish),
- * 0 if declined cleanly before writing, or -3 on controlled-stop failure.
- * gpu_let_install_soa_finish returns -1 on success, >= 0 for the lowest failing block, or -3 on device error. */
-int       gpu_let_install_soa_begin(const unsigned char *recv_buf, size_t recv_bytes,
-                                    const struct let_install_block *blocks, int nblocks,
-                                    integertime ti_build, struct let_wire_kind_sizes kind_sizes);
-long long gpu_let_install_soa_finish(void);
-
 /* Wave 3 zero-H2D device LET install directly from a DeviceSpace receive buffer (d_recv_buf).
  * Host cuts blocks from tiny headers only (never touches received wire payload); GPU validates
  * all kind bytes, span alignment, and trailing zero padding, plans exact per-block byte offsets,
