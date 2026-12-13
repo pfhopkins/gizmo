@@ -723,9 +723,17 @@ def test_regime7_atfu_jerk_and_tidal_gas_limiters(tmp_path):
     sb = sorted(glob.glob(str(tmp_path / "out_base/snapshot_*.hdf5")))[-1]
     su = sorted(glob.glob(str(tmp_path / "out_union/snapshot_*.hdf5")))[-1]
     with h5py.File(sb, "r") as fb, h5py.File(su, "r") as fu:
-        # Gas: not promoted by ML_DEEP_ORBIT, so check tight pointwise velocity & kinetic energy parity
-        ob0 = np.argsort(fb["PartType0/ParticleIDs"][:])
-        ou0 = np.argsort(fu["PartType0/ParticleIDs"][:])
+        tb = float(fb["Header"].attrs["Time"])
+        tu = float(fu["Header"].attrs["Time"])
+        assert tb > 0.0 and abs(tu - tb) <= 1e-6 * max(tb, 1.0), (
+            f"Regime 7 mismatched snapshot times: base={tb} union={tu}"
+        )
+        # Gas: not promoted by ML_DEEP_ORBIT, so check tight pointwise velocity, KE, and TidalTensor parity
+        idb0 = fb["PartType0/ParticleIDs"][:]
+        idu0 = fu["PartType0/ParticleIDs"][:]
+        ob0 = np.argsort(idb0)
+        ou0 = np.argsort(idu0)
+        assert np.array_equal(idb0[ob0], idu0[ou0]), "Regime 7 PartType0 ParticleIDs mismatch"
         vb0 = fb["PartType0/Velocities"][:][ob0]
         vu0 = fu["PartType0/Velocities"][:][ou0]
         v_sig0 = max(float(np.sqrt(np.mean(np.sum((vb0 - np.median(vb0, axis=0)) ** 2, axis=1)))), 1.0)
@@ -733,13 +741,30 @@ def test_regime7_atfu_jerk_and_tidal_gas_limiters(tmp_path):
         ke_b0 = 0.5 * float(np.sum((vb0 - np.median(vb0, axis=0)) ** 2))
         ke_u0 = 0.5 * float(np.sum((vu0 - np.median(vu0, axis=0)) ** 2))
         dke0 = abs(ke_u0 - ke_b0) / max(ke_b0, 1e-30)
-        print(f"[Regime 7 ATFU+JERK+TIDAL] gas |dv|_p99/v_sig={dv0_p99/v_sig0:.3e}, |dKE/KE|={dke0:.3e}")
+
+        # Verify TidalTensor Frobenius-norm parity (feeds TIDAL_TIMESTEP_CRITERION)
+        tid_b0 = fb["PartType0/TidalTensor"][:][ob0].reshape(len(ob0), -1)
+        tid_u0 = fu["PartType0/TidalTensor"][:][ou0].reshape(len(ou0), -1)
+        tnorm_b0 = np.linalg.norm(tid_b0, axis=1)
+        tnorm_ref = max(float(np.median(tnorm_b0)), 1e-30)
+        dtid_rel = np.linalg.norm(tid_u0 - tid_b0, axis=1) / np.maximum(tnorm_b0, 0.1 * tnorm_ref)
+        dtid_med = float(np.median(dtid_rel))
+        dtid_p95 = float(np.percentile(dtid_rel, 95))
+        print(
+            f"[Regime 7 ATFU+JERK+TIDAL] gas |dv|_p99/v_sig={dv0_p99/v_sig0:.3e}, "
+            f"|dKE/KE|={dke0:.3e}, |dT|_med/T={dtid_med:.3e}, |dT|_p95/T={dtid_p95:.3e}"
+        )
         assert dv0_p99 / v_sig0 < 0.02, f"Regime 7 gas |dv|_p99/v_sig too large: {dv0_p99/v_sig0:.3e}"
         assert dke0 < 0.005, f"Regime 7 gas |dKE/KE| too large: {dke0:.3e}"
+        assert dtid_med < 0.05, f"Regime 7 gas TidalTensor median drift too large: {dtid_med:.3e}"
+        assert dtid_p95 < 0.25, f"Regime 7 gas TidalTensor p95 drift too large: {dtid_p95:.3e}"
 
         # Stars: ML_DEEP_ORBIT promotes inner cusp across ~3-4 orbits; verify bulk KE and r50 structure
-        ob4 = np.argsort(fb["PartType4/ParticleIDs"][:])
-        ou4 = np.argsort(fu["PartType4/ParticleIDs"][:])
+        idb4 = fb["PartType4/ParticleIDs"][:]
+        idu4 = fu["PartType4/ParticleIDs"][:]
+        ob4 = np.argsort(idb4)
+        ou4 = np.argsort(idu4)
+        assert np.array_equal(idb4[ob4], idu4[ou4]), "Regime 7 PartType4 ParticleIDs mismatch"
         xb4 = fb["PartType4/Coordinates"][:][ob4]
         xu4 = fu["PartType4/Coordinates"][:][ou4]
         vb4 = fb["PartType4/Velocities"][:][ob4]
@@ -753,6 +778,58 @@ def test_regime7_atfu_jerk_and_tidal_gas_limiters(tmp_path):
         print(f"[Regime 7 ATFU+JERK+TIDAL] stars |dKE/KE|={dke4:.3e}, |dr50/r50|={dr50:.3e}")
         assert dke4 < 0.01, f"Regime 7 stars |dKE/KE| too large: {dke4:.3e}"
         assert dr50 < 0.02, f"Regime 7 stars |dr50/r50| too large: {dr50:.3e}"
+
+
+def test_regime7b_fail_closed_refusal_ags_tidal_criterion(tmp_path):
+    """Regime 7b (Row h): Verifies fail-closed compile+runtime refusal of both
+    ML_SHARED_FIELD_PATCHES (L0) and ML_SFP_SPARSE_POISSON (S1) when
+    ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION is enabled (0 patches, 0 saved walks)."""
+    bdir = tmp_path / "bins_ags_tidal"
+    bdir.mkdir()
+    union_cfg = "\n".join([
+        "EVALPOTENTIAL",
+        "OUTPUT_TIDAL_TENSOR",
+        "ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION=17",
+        "OUTPUT_IN_DOUBLEPRECISION",
+        "OPENMP=1",
+        "DEVELOPER_MODE",
+        "HYDRO_MESHLESS_FINITE_MASS",
+        "KERNEL_FUNCTION=3",
+        "GRAVITY_NOT_PERIODIC",
+        "IO_SUPPRESS_TIMEBIN_STDOUT=15",
+        "ML_NBODY_ACCELERATION",
+        "ML_NEURAL_POTENTIAL",
+    ]) + "\n"
+    union_bin = _build_variant(union_cfg, str(bdir / "GIZMO_ags_tidal_union"))
+
+    rng = np.random.default_rng(708)
+    p4, v4, m4 = _sample_hernquist(2000, 0.5, 0.08, rng)
+    p4 += np.array([25.0, 25.0, 25.0])
+    p0 = rng.normal(25.0, 0.05, size=(200, 3))
+    v0 = rng.normal(0.0, 2.0, size=(200, 3))
+    m0 = np.full(200, 1e-4, dtype=np.float64)
+    u0 = np.full(200, 100.0, dtype=np.float64)
+
+    ic_path = tmp_path / "r7b_ics.hdf5"
+    _write_ic(ic_path, 50.0, {
+        0: {"Coordinates": p0, "Velocities": v0, "Masses": m0, "InternalEnergy": u0},
+        4: {"Coordinates": p4, "Velocities": v4, "Masses": m4},
+    })
+    od = tmp_path / "out_union"
+    od.mkdir()
+    pf = tmp_path / "r7b_union.params"
+    _write_nbody_params(pf, tmp_path / "r7b_ics", od, 50.0, 0.0005, 0.0005, 0.0005, soft4=0.01, soft0=0.4)
+    wall, out = _run_gizmo(union_bin, pf, tmp_path, nproc=2)
+    assert "Final time=" in out, f"Regime 7b did not finish cleanly:\n{out[-1200:]}"
+    # Both L0 and S1 print summaries iff (patches > 0 || elig/cand > 0); under
+    # ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION every particle must be refused fail-closed.
+    assert "ML_SHARED_FIELD_PATCHES summary:" not in out, (
+        f"Regime 7b expected L0 fail-closed refusal (0 eligible walks/patches), got:\n{out[-1200:]}"
+    )
+    assert "ML_SFP_SPARSE_POISSON summary:" not in out, (
+        f"Regime 7b expected S1 fail-closed refusal (0 candidate walks/patches), got:\n{out[-1200:]}"
+    )
+    print(f"\n[Regime 7b AGS_TIDAL_REFUSAL] wall={wall:.2f}s L0=refused(0 elig) S1=refused(0 cand)")
 
 
 def _sample_plummer(n, m_tot, a, rng, G=43007.1):
