@@ -23,7 +23,7 @@
 #include "../declarations/gpu_dispatch_templates.h"
 #include "ml_engine.h"
 
-#if defined(ML_SHARED_FIELD_PATCHES) || defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW) || defined(ML_DEEP_ORBIT) || defined(ML_NEURAL_POTENTIAL) || defined(ML_NBODY_ACCELERATION)
+#if defined(ML_SHARED_FIELD_PATCHES) || defined(ML_SFP_SPARSE_POISSON) || defined(ML_DEEP_ORBIT) || defined(ML_NEURAL_POTENTIAL) || defined(ML_NBODY_ACCELERATION)
 
 namespace {
 
@@ -36,7 +36,28 @@ static bool       g_inited = false;
 static ExecSpace *g_train_space = nullptr;
 static GizmoGpuEvent g_train_event;
 static bool       g_event_created = false;
+static GizmoGpuEvent g_primary_idle_event;
+static bool       g_primary_event_created = false;
 static bool       g_job_inflight = false;
+
+/* Bounded per-slot idle-GPU task queue (enqueued without launching GPU work; dispatched
+ * round-robin strictly during verified host-bound idle-GPU phases via ml_engine_dispatch_idle_tasks). */
+struct MlQueuedTask
+{
+    bool valid = false;
+    std::vector<MLForceSample> samples;
+    double ctr[3] = {0.0, 0.0, 0.0};
+    double v_ctr[3] = {0.0, 0.0, 0.0};
+    double a0[3] = {0.0, 0.0, 0.0};
+    double r_scale = 1.0;
+    double a_scale = 1.0;
+    int    n_adam_steps = 60;
+    double lr = 0.012;
+    double holdout_tol = 0.75;
+    bool   warm_start = false;
+};
+static MlQueuedTask g_queued_tasks[ML_ENGINE_MAX_SLOTS];
+static int          g_rr_cursor = 0;
 
 /* Pending job metadata for per-slot atomic double-buffered publication */
 static int        g_pending_slot = -1;
@@ -71,6 +92,8 @@ static long long g_stat_jobs_skipped_busy = 0;
 static long long g_stat_published = 0;
 static long long g_stat_rejected_holdout = 0;
 static long long g_stat_adam_steps = 0;
+static long long g_stat_idle_dispatches = 0;
+static long long g_stat_primary_busy_skips = 0;
 
 /* Deterministic Xavier initialization of a 3 -> 16 -> 16 -> 1 tanh MLP */
 static void ml_init_weights_xavier(MLNeuralPotential &m, uint64_t seed)
@@ -248,6 +271,8 @@ void ml_engine_release_device_pools(void)
     if(!g_inited) {return;}
     if(g_train_space) {g_train_space->fence();}
     if(g_event_created) {g_train_event.destroy(); g_event_created = false;}
+    if(g_primary_event_created) {g_primary_idle_event.destroy(); g_primary_event_created = false;}
+    for(int s = 0; s < ML_ENGINE_MAX_SLOTS; s++) {g_queued_tasks[s].valid = false; g_queued_tasks[s].samples.clear();}
     delete g_train_space;
     g_train_space = nullptr;
 
@@ -270,14 +295,94 @@ void ml_engine_finalize(void)
 
     /* Collective across ALL ranks: rank 0 may have initialized/submitted jobs while
      * non-root ranks never called ml_engine_init() (prevents MPI_Reduce deadlock). */
-    long long loc[5] = {g_stat_jobs_submitted, g_stat_jobs_skipped_busy,
-                        g_stat_published, g_stat_rejected_holdout, g_stat_adam_steps};
-    long long glob[5] = {0, 0, 0, 0, 0};
-    MPI_Reduce(loc, glob, 5, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+    long long loc[7] = {g_stat_jobs_submitted, g_stat_jobs_skipped_busy,
+                        g_stat_published, g_stat_rejected_holdout, g_stat_adam_steps,
+                        g_stat_idle_dispatches, g_stat_primary_busy_skips};
+    long long glob[7] = {0, 0, 0, 0, 0, 0, 0};
+    MPI_Reduce(loc, glob, 7, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
     if(ThisTask == 0 && glob[0] > 0) {
-        printf("ML_ENGINE summary: async_jobs=%lld busy_skips=%lld published=%lld rejected=%lld adam_steps=%lld\n",
-               glob[0], glob[1], glob[2], glob[3], glob[4]);
+        printf("ML_ENGINE summary: async_jobs=%lld idle_disp=%lld prim_busy=%lld busy_skips=%lld published=%lld rejected=%lld adam_steps=%lld\n",
+               glob[0], glob[5], glob[6], glob[1], glob[2], glob[3], glob[4]);
         fflush(stdout);
+    }
+}
+
+void ml_engine_enqueue_train_task(int slot_id,
+                                  const MLForceSample *h_samples, int n_samples,
+                                  const double ctr[3], const double v_ctr[3], const double a0[3],
+                                  double r_scale, double a_scale,
+                                  int n_adam_steps, double lr, double holdout_tol,
+                                  bool warm_start)
+{
+    if(slot_id < 0 || slot_id >= ML_ENGINE_MAX_SLOTS || !h_samples || n_samples < 16) {return;}
+    const int n_use = std::min(n_samples, ML_ENGINE_MAX_SAMPLES);
+    MlQueuedTask &qt = g_queued_tasks[slot_id];
+    qt.samples.assign(h_samples, h_samples + n_use);
+    for(int d = 0; d < 3; d++) {qt.ctr[d] = ctr[d]; qt.v_ctr[d] = v_ctr[d]; qt.a0[d] = a0[d];}
+    qt.r_scale = r_scale;
+    qt.a_scale = a_scale;
+    qt.n_adam_steps = n_adam_steps;
+    qt.lr = lr;
+    qt.holdout_tol = holdout_tol;
+    qt.warm_start = warm_start;
+    qt.valid = true;
+}
+
+bool ml_engine_dispatch_idle_tasks(int phase_id)
+{
+    (void)phase_id;
+    ml_engine_poll_and_publish();
+    if(g_job_inflight) {return false;}
+
+    /* Check if any slot has a pending task before touching GPU events */
+    int pick = -1;
+    for(int off = 0; off < ML_ENGINE_MAX_SLOTS; off++) {
+        const int s = (g_rr_cursor + off) % ML_ENGINE_MAX_SLOTS;
+        if(g_queued_tasks[s].valid) {pick = s; break;}
+    }
+    if(pick < 0) {return false;}
+    if(!g_inited) {ml_engine_init();}
+
+    /* Verify current primary GPU stream is idle (Codex v10 P1-1: fresh marker, fail closed on error). */
+    if(!g_primary_event_created) {
+        g_primary_event_created = (g_primary_idle_event.create() == 0);
+    }
+    if(g_primary_event_created) {
+        ExecSpace primary_exec;
+        if(g_primary_idle_event.record(primary_exec) != 0) {
+            g_stat_primary_busy_skips++;
+            return false;
+        }
+        const int st = g_primary_idle_event.query();
+        if(st != GIZMO_GPU_EVENT_COMPLETE) {
+            g_stat_primary_busy_skips++;
+            return false;
+        }
+    }
+
+    MlQueuedTask &qt = g_queued_tasks[pick];
+    qt.valid = false;
+    g_rr_cursor = (pick + 1) % ML_ENGINE_MAX_SLOTS;
+    const bool ok = ml_engine_submit_async_train(
+        pick, qt.samples.data(), (int)qt.samples.size(),
+        qt.ctr, qt.v_ctr, qt.a0, qt.r_scale, qt.a_scale,
+        qt.n_adam_steps, qt.lr, qt.holdout_tol, qt.warm_start);
+    if(ok) {g_stat_idle_dispatches++;}
+    return ok;
+}
+
+void ml_engine_install_broadcast_model(int slot_id, const MLNeuralPotential &model)
+{
+    if(slot_id < 0 || slot_id >= ML_ENGINE_MAX_SLOTS) {return;}
+    if(!g_inited) {ml_engine_init();}
+    g_host_models_mirror(slot_id) = model;
+    auto sub_pub  = Kokkos::subview(g_dev_published, slot_id);
+    auto sub_host = Kokkos::subview(g_host_models_mirror, slot_id);
+    if(g_train_space) {
+        Kokkos::deep_copy(*g_train_space, sub_pub, sub_host);
+        g_train_space->fence();
+    } else {
+        Kokkos::deep_copy(sub_pub, sub_host);
     }
 }
 
@@ -324,8 +429,14 @@ bool ml_engine_poll_and_publish(void)
         auto sub_dev  = Kokkos::subview(g_dev_models, slot, dst_buf);
         auto sub_pub  = Kokkos::subview(g_dev_published, slot);
         auto sub_host = Kokkos::subview(g_host_models_mirror, slot);
-        Kokkos::deep_copy(sub_pub, sub_dev);
-        Kokkos::deep_copy(sub_host, sub_dev);
+        if(g_train_space) {
+            Kokkos::deep_copy(*g_train_space, sub_pub, sub_dev);
+            Kokkos::deep_copy(*g_train_space, sub_host, sub_dev);
+            g_train_space->fence(); /* fences only the already-complete training stream, never primary! */
+        } else {
+            Kokkos::deep_copy(sub_pub, sub_dev);
+            Kokkos::deep_copy(sub_host, sub_dev);
+        }
         g_stat_published++;
         return true;
     }

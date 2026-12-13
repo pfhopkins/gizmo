@@ -23,8 +23,10 @@
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
 #include "../gravity/gravity_box_distance.h"
+#include "../gravity/forcetree.h"
 #include "../core/proto.h"
 #include "../mesh/kernel.h"
+#include "../gravity/gravtree_force_kernel.h"
 #include "../system/gpu_particles_arena.h"
 #if defined(PMGRID) && defined(PM_PLACEHIGHRESREGION)
 #include "../gravity/pm_highres_region.h"
@@ -32,8 +34,9 @@
 
 #ifdef ML_SHARED_FIELD_PATCHES
 
+#include "ml_solvers.h"
 #include "shared_field_patches.h"
-#if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
+#if defined(ML_SFP_SPARSE_POISSON)
 #include "sfp_sparse_poisson.h"
 #endif
 
@@ -221,7 +224,7 @@ static std::vector<SfpKeyIdx>  g_keys;
 static std::vector<SfpKeyIdx>  g_leftover;
 static std::vector<PatchEntry> g_patches;
 static std::vector<int>        g_synthesized_indices;
-#if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
+#if defined(ML_SFP_SPARSE_POISSON)
 static std::vector<int>        g_sp_candidates;
 #endif
 static long long g_stat_elig_walks    = 0;
@@ -250,55 +253,6 @@ static bool      g_ema_init = false;
 static long long g_sel_calls = 0;
 static long long g_consec_zero_patch_steps = 0;
 static int       g_max_zero_elig = 0;
-
-template <typename T, typename Cmp>
-static void sfp_parallel_sort(std::vector<T> &vec, Cmp cmp)
-{
-    const size_t n = vec.size();
-#ifdef _OPENMP
-    const int nthr = std::min(omp_get_max_threads(), 16);
-    if(n >= 32768 && nthr >= 2) {
-        std::vector<size_t> bounds(nthr + 1);
-        for(int t = 0; t <= nthr; t++) {bounds[t] = (n * (size_t)t) / (size_t)nthr;}
-#pragma omp parallel num_threads(nthr)
-        {
-            const int tid = omp_get_thread_num();
-            std::sort(vec.begin() + bounds[tid], vec.begin() + bounds[tid + 1], cmp);
-        }
-        std::vector<T> tmp(n);
-        std::vector<T> *src = &vec, *dst = &tmp;
-        int runs = nthr;
-        while(runs > 1) {
-            const int pairs = runs / 2;
-#pragma omp parallel for num_threads(std::min(pairs, nthr)) schedule(static)
-            for(int p = 0; p < pairs; p++) {
-                const size_t a = bounds[2 * p];
-                const size_t m = bounds[2 * p + 1];
-                const size_t b = bounds[2 * p + 2];
-                std::merge(src->begin() + a, src->begin() + m,
-                           src->begin() + m, src->begin() + b,
-                           dst->begin() + a, cmp);
-            }
-            if(runs & 1) {
-                const size_t a = bounds[runs - 1];
-                const size_t b = bounds[runs];
-                std::copy(src->begin() + a, src->begin() + b, dst->begin() + a);
-            }
-            std::vector<size_t> nb;
-            nb.reserve(pairs + (runs & 1) + 1);
-            for(int p = 0; p < pairs; p++) {nb.push_back(bounds[2 * p]);}
-            if(runs & 1) {nb.push_back(bounds[runs - 1]);}
-            nb.push_back(n);
-            bounds.swap(nb);
-            std::swap(src, dst);
-            runs = pairs + (runs & 1);
-        }
-        if(src != &vec) {vec.swap(tmp);}
-        return;
-    }
-#endif
-    std::sort(vec.begin(), vec.end(), cmp);
-}
 static double    g_time_sel           = 0.0;
 static double    g_time_fit           = 0.0;
 static double    g_time_fb            = 0.0;
@@ -346,83 +300,13 @@ static inline Vec3<double> sfp_min_image(const Vec3<double> &a, const Vec3<doubl
     return Vec3<double>{dx, dy, dz};
 }
 
-KOKKOS_INLINE_FUNCTION
-static void sfp_wrap_3d_dev(double &dx, double &dy, double &dz,
-                            double box_x, double box_y, double box_z, int is_periodic)
-{
-    if(is_periodic) {
-        if(box_x > 0.0) {const double hx = 0.5 * box_x; if(dx > hx) {dx -= box_x;} else if(dx < -hx) {dx += box_x;}}
-        if(box_y > 0.0) {const double hy = 0.5 * box_y; if(dy > hy) {dy -= box_y;} else if(dy < -hy) {dy += box_y;}}
-        if(box_z > 0.0) {const double hz = 0.5 * box_z; if(dz > hz) {dz -= box_z;} else if(dz < -hz) {dz += box_z;}}
-    }
-}
-
-KOKKOS_INLINE_FUNCTION
-static void sfp_min_image_dev(const double a[3], const double b[3],
-                              double box_x, double box_y, double box_z, int is_periodic, double out[3])
-{
-    out[0] = a[0] - b[0];
-    out[1] = a[1] - b[1];
-    out[2] = a[2] - b[2];
-    sfp_wrap_3d_dev(out[0], out[1], out[2], box_x, box_y, box_z, is_periodic);
-}
-
-static inline bool is_sfp_gas_eligible(int i)
-{
-    /* Per-output contract audited against gpu_grav_member_optional_sums_t (gpu_gravtree.cc:549-583)
-     * and gravtree_force_kernel.h:1221 (on-the-spot RT_LEBRON):
-     * Gas (Type == 0) is eligible ONLY when no gas-only non-gravitational tree-walk payload flags
-     * (including RT_USE_GRAVTREE / RT_LEBRON) and no AGS_zeta adaptive gas softening are active.
-     * Sources remain 100% type-blind (gas anchors walk all stars, DM, gas, and sinks). */
-#if defined(SINK_SEED_FROM_LOCALGAS_TOTALMENCCRITERIA) || \
-    defined(RT_USE_TREECOL_FOR_NH) || \
-    defined(SINK_COMPTON_HEATING) || \
-    defined(COSMIC_RAY_SUBGRID_LEBRON) || \
-    defined(CHIMES_STELLAR_FLUXES) || \
-    defined(RT_USE_GRAVTREE) || \
-    defined(RT_LEBRON) || \
-    defined(RT_OTVET) || \
-    defined(GALSF_FB_FIRE_RT_LONGRANGE) || \
-    defined(RT_USE_GRAVTREE_SAVE_RAD_ENERGY) || \
-    defined(RT_USE_GRAVTREE_SAVE_RAD_FLUX) || \
-    defined(GALSF_FB_RPWIND_FROMSTARS) || \
-    defined(SINGLE_STAR_SINK_DYNAMICS) || \
-    defined(ADAPTIVE_GRAVSOFT_FORGAS)
-    (void)i;
-    return false;
-#else
-    return (P[i].Type == 0 && P[i].Mass > 0.0);
-#endif
-}
-
 static inline bool is_sfp_eligible(int i)
 {
     if(P[i].Mass <= 0.0) {return false;}
     const int t = P[i].Type;
-    if(t == 0) {
-        if(!is_sfp_gas_eligible(i)) {return false;}
-    } else if(t < 1 || t > 4) {
-        return false; /* exclude Type-5 sinks */
-    }
+    if(!grav_patch_type_compile_eligible(t)) {return false;}
 #ifdef HERMITE_INTEGRATION
     if(eligible_for_hermite(i, P)) {return false;}
-#endif
-#ifdef SPECIAL_POINT_WEIGHTED_MOTION
-    if(t == SPECIAL_POINT_TYPE_FOR_NODE_DISTANCES) {return false;}
-#endif
-#ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
-    if(t == 3) {return false;}
-#endif
-#ifdef STELLAR_DILATION_LOCAL_FRAME
-    if(t == 4) {return false;}
-#endif
-#ifdef COUNT_MASS_IN_GRAVTREE
-    return false;
-#endif
-#if defined(RT_USE_TREECOL_FOR_NH) || \
-    defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) || defined(SPECIAL_POINT_MOTION) || \
-    defined(SINGLE_STAR_TIMESTEPPING) || defined(BOX_SHEARING)
-    return false;
 #endif
     return true;
 }
@@ -498,93 +382,6 @@ static void fill_basis_gh_scratch(const double u[3], const SfpMonosPOD &monos,
     }
 }
 
-/* Team-parallel in-place 34x34 Cholesky (A = L L^T) solver in team scratch memory.
- * Uses only 2*N = 68 team barriers (vs 17,952 for cyclic Jacobi) and zero V[34][34] matrix. */
-template <class TeamMemberT, class ScratchMat>
-KOKKOS_INLINE_FUNCTION
-static bool solve_spd_cholesky_team(const TeamMemberT &team,
-                                    ScratchMat &A,
-                                    const double *ATb,
-                                    double *rot_scr,
-                                    double *y_scr,
-                                    double *coef_out)
-{
-    constexpr int N = ML_SFP_N_PARAMS;
-    Kokkos::single(Kokkos::PerTeam(team), [&]() {
-        rot_scr[0] = 0.0;      /* d_max */
-        rot_scr[1] = 1.0e300;  /* d_min */
-        rot_scr[2] = 1.0;      /* ok */
-    });
-    team.team_barrier();
-
-    for(int k = 0; k < N; k++) {
-        Kokkos::single(Kokkos::PerTeam(team), [&]() {
-            double s = A(k, k);
-            for(int j = 0; j < k; j++) {s -= A(k, j) * A(k, j);}
-            if(!(s > 1.0e-30) || !isfinite(s)) {
-                rot_scr[2] = 0.0;
-            } else {
-                const double lkk = sqrt(s);
-                A(k, k) = lkk;
-                if(lkk > rot_scr[0]) {rot_scr[0] = lkk;}
-                if(lkk < rot_scr[1]) {rot_scr[1] = lkk;}
-            }
-        });
-        team.team_barrier();
-        if(rot_scr[2] < 0.5) {return false;}
-
-        const double inv_lkk = 1.0 / A(k, k);
-        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, k + 1, N), [&](const int i) {
-            double s = A(i, k);
-            for(int j = 0; j < k; j++) {s -= A(i, j) * A(k, j);}
-            A(i, k) = s * inv_lkk;
-        });
-        team.team_barrier();
-    }
-
-    Kokkos::single(Kokkos::PerTeam(team), [&]() {
-        /* Conservative Frobenius-norm condition bound (Codex P0-2):
-         * cond_2(L) = sqrt(cond_2(A)) <= ||L||_F * ||L^{-1}||_F.
-         * Compute ||L||_F^2 and ||L^{-1}||_F^2 directly without extra matrix storage
-         * (solving L x = e_j one column at a time in y_scr). */
-        bool ok = (rot_scr[0] > 1.0e-15) && (rot_scr[1] > 0.0);
-        if(ok) {
-            double norm_L2 = 0.0, norm_Linv2 = 0.0;
-            for(int i = 0; i < N; i++) {
-                for(int j = 0; j <= i; j++) {norm_L2 += A(i, j) * A(i, j);}
-            }
-            for(int col = 0; col < N; col++) {
-                y_scr[col] = 1.0 / A(col, col);
-                norm_Linv2 += y_scr[col] * y_scr[col];
-                for(int i = col + 1; i < N; i++) {
-                    double s = 0.0;
-                    for(int j = col; j < i; j++) {s -= A(i, j) * y_scr[j];}
-                    y_scr[i] = s / A(i, i);
-                    norm_Linv2 += y_scr[i] * y_scr[i];
-                }
-            }
-            const double cond_upper = sqrt(norm_L2 * norm_Linv2);
-            if(!isfinite(cond_upper) || cond_upper >= ML_SFP_COND_MAX) {ok = false;}
-        }
-        if(ok) {
-            for(int i = 0; i < N; i++) {
-                double s = ATb[i];
-                for(int j = 0; j < i; j++) {s -= A(i, j) * y_scr[j];}
-                y_scr[i] = s / A(i, i);
-            }
-            for(int i = N - 1; i >= 0; i--) {
-                double s = y_scr[i];
-                for(int j = i + 1; j < N; j++) {s -= A(j, i) * coef_out[j];}
-                coef_out[i] = s / A(i, i);
-                if(!isfinite(coef_out[i])) {ok = false; break;}
-            }
-        }
-        rot_scr[2] = ok ? 1.0 : 0.0;
-    });
-    team.team_barrier();
-    return (rot_scr[2] > 0.5);
-}
-
 } // anonymous namespace
 
 void ml_sfp_select_and_mask(unsigned char *processed_flag)
@@ -593,13 +390,13 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
     init_ema();
     g_patches.clear();
     g_synthesized_indices.clear();
-#if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
+#if defined(ML_SFP_SPARSE_POISSON)
     g_sp_candidates.clear();
 #endif
     g_pending = SfpPendingAttempt{};
 
     if(All.NumCurrentTiStep == 0) {
-#if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
+#if defined(ML_SFP_SPARSE_POISSON)
         ml_sfp_sparse_select(g_sp_candidates, processed_flag);
 #endif
         return;
@@ -607,7 +404,7 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
 
     const int n_act = (int)ActiveParticleList.size();
     if(n_act < ML_SFP_MIN_POP) {
-#if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
+#if defined(ML_SFP_SPARSE_POISSON)
         ml_sfp_sparse_select(g_sp_candidates, processed_flag);
 #endif
         return;
@@ -619,25 +416,12 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
     const int skip_probe_mask = (g_consec_zero_patch_steps >= 16) ? 63 : 15;
 
     /* Early O(1) sparse-regime skip BEFORE the O(n_act) key-build loop when Type-0 gas is
-     * compile-time ineligible (e.g. ADAPTIVE_GRAVSOFT_FORGAS / FIRE_BHS) and L0 has produced
+     * compile-time ineligible (SSOT grav_patch_gas_compile_eligible) and dense patches produced
      * 0 patches across >= 8 consecutive large steps without a population surge. */
-#if defined(SINK_SEED_FROM_LOCALGAS_TOTALMENCCRITERIA) || \
-    defined(RT_USE_TREECOL_FOR_NH) || \
-    defined(SINK_COMPTON_HEATING) || \
-    defined(COSMIC_RAY_SUBGRID_LEBRON) || \
-    defined(CHIMES_STELLAR_FLUXES) || \
-    defined(RT_USE_GRAVTREE) || \
-    defined(RT_LEBRON) || \
-    defined(RT_OTVET) || \
-    defined(GALSF_FB_FIRE_RT_LONGRANGE) || \
-    defined(RT_USE_GRAVTREE_SAVE_RAD_ENERGY) || \
-    defined(RT_USE_GRAVTREE_SAVE_RAD_FLUX) || \
-    defined(GALSF_FB_RPWIND_FROMSTARS) || \
-    defined(SINGLE_STAR_SINK_DYNAMICS) || \
-    defined(ADAPTIVE_GRAVSOFT_FORGAS)
-    if(g_consec_zero_patch_steps >= 8 && ((g_sel_calls + 1) & skip_probe_mask) != 0 &&
+    if(!grav_patch_gas_compile_eligible &&
+       g_consec_zero_patch_steps >= 8 && ((g_sel_calls + 1) & skip_probe_mask) != 0 &&
        (g_max_zero_elig <= 0 || n_act <= 2 * g_max_zero_elig)) {
-#if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
+#if defined(ML_SFP_SPARSE_POISSON)
         const bool skip_s1 = ml_sfp_sparse_should_skip_step(n_act);
         if(!skip_s1) {
             for(int ii = 0; ii < n_act; ii++) {
@@ -655,12 +439,11 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
         }
 #endif
         g_pending.t_sel = timediff(t0, my_second());
-#if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
+#if defined(ML_SFP_SPARSE_POISSON)
         if(!skip_s1) {ml_sfp_sparse_select(g_sp_candidates, processed_flag, /*throttle_checked=*/true);}
 #endif
         return;
     }
-#endif
 
     static constexpr double kPow2Quarter[4] = {
         1.0, 1.1892071150027210667, 1.4142135623730950488, 1.6817928305074290861
@@ -673,9 +456,8 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
     if(n_act >= 65536 && key_nthr >= 2) {
         std::vector<std::vector<SfpKeyIdx>> loc_keys(key_nthr);
         std::vector<int> loc_gas(key_nthr, 0);
-#pragma omp parallel num_threads(key_nthr)
-        {
-            const int tid = omp_get_thread_num();
+#pragma omp parallel for num_threads(key_nthr) schedule(static)
+        for(int tid = 0; tid < key_nthr; tid++) {
             const int beg = (int)(((long long)n_act * tid) / key_nthr);
             const int end = (int)(((long long)n_act * (tid + 1)) / key_nthr);
             auto &lk = loc_keys[tid];
@@ -768,7 +550,7 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
     if(!has_gas && !elig_surge && g_consec_zero_patch_steps >= 8 &&
        ((g_sel_calls + 1) & skip_probe_mask) != 0) {
         g_pending.unpatched = (long long)n_elig;
-#if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
+#if defined(ML_SFP_SPARSE_POISSON)
         const bool skip_s1 = ml_sfp_sparse_should_skip_step(n_elig);
         if(!skip_s1) {
             for(const auto &k : g_keys) {
@@ -777,7 +559,7 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
         }
 #endif
         g_pending.t_sel = timediff(t0, my_second());
-#if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
+#if defined(ML_SFP_SPARSE_POISSON)
         if(!skip_s1) {ml_sfp_sparse_select(g_sp_candidates, processed_flag, /*throttle_checked=*/true);}
 #endif
         return;
@@ -789,7 +571,7 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
     const bool probe_step = (((g_sel_calls + 1) & 63) == 0);
 
     for(int lvl = 0; lvl < ML_SFP_MAX_LEVELS && (int)g_keys.size() >= ML_SFP_MIN_POP; lvl++) {
-        sfp_parallel_sort(g_keys, sfp_key_less);
+        ml_parallel_sort(g_keys, sfp_key_less);
         g_leftover.clear();
         const int n_cur = (int)g_keys.size();
 
@@ -810,7 +592,7 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
                     }
                 } else {
                     g_pending.unpatched += (long long)np;
-#if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
+#if defined(ML_SFP_SPARSE_POISSON)
                     for(int k = run_start; k < run_end; k++) {
                         if(P[g_keys[k].pidx].Type != 0) {g_sp_candidates.push_back(g_keys[k].pidx);}
                     }
@@ -882,7 +664,7 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
     }
     if(!g_keys.empty()) {
         g_pending.unpatched += (long long)g_keys.size();
-#if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
+#if defined(ML_SFP_SPARSE_POISSON)
         for(const auto &k : g_keys) {
             if(P[k.pidx].Type != 0) {g_sp_candidates.push_back(k.pidx);}
         }
@@ -903,7 +685,7 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
         g_max_zero_elig = 0;
     }
     g_pending.t_sel = timediff(t0, my_second());
-#if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
+#if defined(ML_SFP_SPARSE_POISSON)
     ml_sfp_sparse_select(g_sp_candidates, processed_flag);
 #endif
 }
@@ -912,7 +694,7 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
 {
     const int n_patches = (int)g_patches.size();
     if(n_patches == 0) {
-#if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
+#if defined(ML_SFP_SPARSE_POISSON)
         return ml_sfp_sparse_fit_and_fill(processed_flag);
 #else
         return 0;
@@ -1010,30 +792,7 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
     if(total_targets > 0) {Kokkos::deep_copy(exec, sub_d_tin, sub_h_tin);}
 
     const SfpMonosPOD monos = g_monos;
-#if defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC)
-    const double box_x =
-#if defined(BOX_REFLECT_X) || defined(BOX_OUTFLOW_X)
-        0.0;
-#else
-        boxSize_X;
-#endif
-    const double box_y =
-#if defined(BOX_REFLECT_Y) || defined(BOX_OUTFLOW_Y)
-        0.0;
-#else
-        boxSize_Y;
-#endif
-    const double box_z =
-#if defined(BOX_REFLECT_Z) || defined(BOX_OUTFLOW_Z)
-        0.0;
-#else
-        boxSize_Z;
-#endif
-    const int is_periodic = (box_x > 0.0 || box_y > 0.0 || box_z > 0.0) ? 1 : 0;
-#else
-    const double box_x = 0.0, box_y = 0.0, box_z = 0.0;
-    const int is_periodic = 0;
-#endif
+    const MlBoxGeomPOD bgeom = ml_current_box_geom(boxSize_X, boxSize_Y, boxSize_Z);
 
     using TeamPolicy = Kokkos::TeamPolicy<SfpExecSpace>;
     using TeamMember = TeamPolicy::member_type;
@@ -1095,11 +854,11 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
                     const SfpAnchorRec &ar = sub_d_anch(a_off + a);
                     if(!(ar.d_sink > 5.0 * pm.scale)) {sink_ok = false; break;}
                     double drel[3];
-                    sfp_min_image_dev(ar.pos, pm.x0, box_x, box_y, box_z, is_periodic, drel);
+                    ml_min_image_dev(ar.pos, pm.x0, bgeom, drel);
                     double px = xyz_sink0[0] - drel[0], py = xyz_sink0[1] - drel[1], pz = xyz_sink0[2] - drel[2];
-                    sfp_wrap_3d_dev(px, py, pz, box_x, box_y, box_z, is_periodic);
+                    ml_wrap_3d_dev(px, py, pz, bgeom);
                     double ex = ar.xyz_sink[0] - px, ey = ar.xyz_sink[1] - py, ez = ar.xyz_sink[2] - pz;
-                    sfp_wrap_3d_dev(ex, ey, ez, box_x, box_y, box_z, is_periodic);
+                    ml_wrap_3d_dev(ex, ey, ez, bgeom);
                     if(sqrt(ex*ex + ey*ey + ez*ez) > 0.01 * d_sink0) {sink_ok = false; break;}
                 }
                 if(!sink_ok) {rej_reason = 2;}
@@ -1117,7 +876,7 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
                 const SfpAnchorRec ar = sub_d_anch(a_off + a);
                 Kokkos::single(Kokkos::PerTeam(team), [&]() {
                     double drel[3];
-                    sfp_min_image_dev(ar.pos, pm.x0, box_x, box_y, box_z, is_periodic, drel);
+                    ml_min_image_dev(ar.pos, pm.x0, bgeom, drel);
                     const double u[3] = {drel[0]*pm.inv_scale, drel[1]*pm.inv_scale, drel[2]*pm.inv_scale};
                     fill_basis_gh_scratch(u, monos, G_scr, H_scr);
                 });
@@ -1155,7 +914,7 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
             });
             team.team_barrier();
 
-            const bool chol_ok = solve_spd_cholesky_team(team, ATA, ATb_scr, rot_scr, y_scr, shared);
+            const bool chol_ok = ml_solve_spd_cholesky_team<ML_SFP_N_PARAMS>(team, ATA.data(), ATb_scr, rot_scr, y_scr, shared, ML_SFP_COND_MAX);
             Kokkos::single(Kokkos::PerTeam(team), [&]() {
                 if(!chol_ok) {shared[63] = 3.0;}
             });
@@ -1193,7 +952,7 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
                     for(int a = 0; rej_reason == 0 && a < ML_SFP_N_FIT; a++) {
                         const SfpAnchorRec &ar = sub_d_anch(a_off + a);
                         double drel[3];
-                        sfp_min_image_dev(ar.pos, pm.x0, box_x, box_y, box_z, is_periodic, drel);
+                        ml_min_image_dev(ar.pos, pm.x0, bgeom, drel);
                         const double u[3] = {drel[0]*pm.inv_scale, drel[1]*pm.inv_scale, drel[2]*pm.inv_scale};
                         double psi_t = 0.0, ap[3], hp_t[6];
                         eval_poly_and_derivs_dev(u, monos, shared, psi_t, ap, hp_t);
@@ -1213,7 +972,7 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
                 for(int a = 0; a < ML_SFP_N_FIT; a++) {
                     const SfpAnchorRec &ar = sub_d_anch(a_off + a);
                     double drel[3];
-                    sfp_min_image_dev(ar.pos, pm.x0, box_x, box_y, box_z, is_periodic, drel);
+                    ml_min_image_dev(ar.pos, pm.x0, bgeom, drel);
                     const double u[3] = {drel[0]*pm.inv_scale, drel[1]*pm.inv_scale, drel[2]*pm.inv_scale};
                     double psi = 0.0, ap_t[3], hp_t[6];
                     eval_poly_and_derivs_dev(u, monos, shared, psi, ap_t, hp_t);
@@ -1225,7 +984,7 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
                 for(int h_k = ML_SFP_N_FIT; h_k < ML_SFP_N_ANCH; h_k++) {
                     const SfpAnchorRec &ar = sub_d_anch(a_off + h_k);
                     double drel[3];
-                    sfp_min_image_dev(ar.pos, pm.x0, box_x, box_y, box_z, is_periodic, drel);
+                    ml_min_image_dev(ar.pos, pm.x0, bgeom, drel);
                     const double u[3] = {drel[0]*pm.inv_scale, drel[1]*pm.inv_scale, drel[2]*pm.inv_scale};
                     double psi = 0.0, ap_t[3], hp_t[6];
                     eval_poly_and_derivs_dev(u, monos, shared, psi, ap_t, hp_t);
@@ -1259,7 +1018,7 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
                 for(int a = 0; a < ML_SFP_N_FIT; a++) {
                     const SfpAnchorRec &ar = sub_d_anch(a_off + a);
                     double drel[3];
-                    sfp_min_image_dev(ar.pos, pm.x0, box_x, box_y, box_z, is_periodic, drel);
+                    ml_min_image_dev(ar.pos, pm.x0, bgeom, drel);
                     const double b4[4] = {1.0, drel[0]*pm.inv_scale, drel[1]*pm.inv_scale, drel[2]*pm.inv_scale};
                     const double dv[3] = {ar.vel[0] - v_bar[0], ar.vel[1] - v_bar[1], ar.vel[2] - v_bar[2]};
                     const double Tv[3] = {
@@ -1306,7 +1065,7 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
                     for(int h_k = ML_SFP_N_FIT; jok && h_k < ML_SFP_N_ANCH; h_k++) {
                         const SfpAnchorRec &ar = sub_d_anch(a_off + h_k);
                         double drel[3];
-                        sfp_min_image_dev(ar.pos, pm.x0, box_x, box_y, box_z, is_periodic, drel);
+                        ml_min_image_dev(ar.pos, pm.x0, bgeom, drel);
                         const double u[3] = {drel[0]*pm.inv_scale, drel[1]*pm.inv_scale, drel[2]*pm.inv_scale};
                         const double dv[3] = {ar.vel[0] - v_bar[0], ar.vel[1] - v_bar[1], ar.vel[2] - v_bar[2]};
                         const double Tv[3] = {
@@ -1337,7 +1096,7 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
                 for(int h_k = ML_SFP_N_FIT; h_k < ML_SFP_N_ANCH; h_k++) {
                     const SfpAnchorRec &ar = sub_d_anch(a_off + h_k);
                     double drel[3];
-                    sfp_min_image_dev(ar.pos, pm.x0, box_x, box_y, box_z, is_periodic, drel);
+                    ml_min_image_dev(ar.pos, pm.x0, bgeom, drel);
                     const double u[3] = {drel[0]*pm.inv_scale, drel[1]*pm.inv_scale, drel[2]*pm.inv_scale};
                     double psi_t = 0.0, ap[3], hp[6];
                     eval_poly_and_derivs_dev(u, monos, shared, psi_t, ap, hp);
@@ -1389,7 +1148,7 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
             Kokkos::parallel_for(Kokkos::TeamThreadRange(team, pm.skip_cnt), [&](const int k) {
                 const SfpTargetIn &ti = sub_d_tin(pm.skip_off + k);
                 double drel[3];
-                sfp_min_image_dev(ti.pos, pm.x0, box_x, box_y, box_z, is_periodic, drel);
+                ml_min_image_dev(ti.pos, pm.x0, bgeom, drel);
                 const double u[3] = {drel[0]*pm.inv_scale, drel[1]*pm.inv_scale, drel[2]*pm.inv_scale};
                 double psi = 0.0, ap[3], hp[6];
                 eval_poly_and_derivs_dev(u, monos, shared, psi, ap, hp);
@@ -1422,7 +1181,7 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
                 }
                 if(has_sink_i) {
                     double dx = shared[55] - drel[0], dy = shared[56] - drel[1], dz = shared[57] - drel[2];
-                    sfp_wrap_3d_dev(dx, dy, dz, box_x, box_y, box_z, is_periodic);
+                    ml_wrap_3d_dev(dx, dy, dz, bgeom);
                     to.xyz_sink[0] = dx; to.xyz_sink[1] = dy; to.xyz_sink[2] = dz;
                     to.d_sink = sqrt(dx*dx + dy*dy + dz*dz);
                 } else {
@@ -1535,7 +1294,7 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
     g_patches.clear();
     if(s_saved > 0) {gpu_particles_arena_invalidate();}
     g_pending.t_fit = timediff(t0, my_second());
-#if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
+#if defined(ML_SFP_SPARSE_POISSON)
     n_fallback += ml_sfp_sparse_fit_and_fill(processed_flag);
 #endif
     return n_fallback;
@@ -1633,7 +1392,7 @@ void ml_sfp_post_finalize(void)
     if(g_sfp_post_calls == 1 || (g_sfp_post_calls % 250) == 0) {
         ml_sfp_print_summary();
     }
-#if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
+#if defined(ML_SFP_SPARSE_POISSON)
     ml_sfp_sparse_post_finalize();
 #endif
 }
@@ -1647,7 +1406,7 @@ void ml_sfp_finalize(void)
 {
     ml_sfp_print_summary();
     ml_sfp_release_device_pools();
-#if defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW)
+#if defined(ML_SFP_SPARSE_POISSON)
     ml_sfp_sparse_finalize();
 #endif
 }

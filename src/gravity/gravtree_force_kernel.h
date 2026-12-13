@@ -679,6 +679,60 @@ static constexpr bool grav_pair_carries_tidal_tensor_and_jerk = true;
 static constexpr bool grav_pair_carries_tidal_tensor_and_jerk = false;
 #endif
 
+/* Single-Source-of-Truth (SSOT) capability trait for smooth gravitational field-patch
+ * surrogates (shared_field_patches / sfp_sparse_poisson). Defined beside grav_pair_optional_acc_t
+ * so any new non-gravitational tree-walk payload or adaptive-softening zeta rule is audited in one place. */
+#if defined(SINK_SEED_FROM_LOCALGAS_TOTALMENCCRITERIA) || \
+    defined(RT_USE_TREECOL_FOR_NH) || \
+    defined(SINK_COMPTON_HEATING) || \
+    defined(COSMIC_RAY_SUBGRID_LEBRON) || \
+    defined(CHIMES_STELLAR_FLUXES) || \
+    defined(RT_USE_GRAVTREE) || \
+    defined(RT_LEBRON) || \
+    defined(RT_OTVET) || \
+    defined(GALSF_FB_FIRE_RT_LONGRANGE) || \
+    defined(RT_USE_GRAVTREE_SAVE_RAD_ENERGY) || \
+    defined(RT_USE_GRAVTREE_SAVE_RAD_FLUX) || \
+    defined(GALSF_FB_RPWIND_FROMSTARS) || \
+    defined(SINGLE_STAR_SINK_DYNAMICS) || \
+    defined(ADAPTIVE_GRAVSOFT_FORGAS) || \
+    defined(COUNT_MASS_IN_GRAVTREE) || \
+    defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) || \
+    defined(SPECIAL_POINT_MOTION) || \
+    defined(SINGLE_STAR_TIMESTEPPING) || \
+    defined(BOX_SHEARING)
+static constexpr bool grav_patch_gas_compile_eligible = false;
+#else
+static constexpr bool grav_patch_gas_compile_eligible = true;
+#endif
+
+static inline bool grav_patch_type_compile_eligible(int ptype)
+{
+    /* All-species exclusions MUST run before the Type-0 branch (Codex v10 P0-1). */
+#if defined(COUNT_MASS_IN_GRAVTREE) || defined(RT_USE_TREECOL_FOR_NH) || \
+    defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) || defined(SPECIAL_POINT_MOTION) || \
+    defined(SINGLE_STAR_TIMESTEPPING) || defined(BOX_SHEARING)
+    (void)ptype;
+    return false;
+#endif
+    if(ptype == 0) {return grav_patch_gas_compile_eligible;}
+    if(ptype < 1 || ptype > 4) {return false;} /* exclude Type-5 sinks */
+#ifdef ADAPTIVE_GRAVSOFT_FORALL
+    /* Species carrying adaptive softening zeta terms require near/far split (consistent with FORGAS). */
+    if((1 << ptype) & (ADAPTIVE_GRAVSOFT_FORALL)) {return false;}
+#endif
+#ifdef SPECIAL_POINT_WEIGHTED_MOTION
+    if(ptype == SPECIAL_POINT_TYPE_FOR_NODE_DISTANCES) {return false;}
+#endif
+#ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
+    if(ptype == 3) {return false;}
+#endif
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    if(ptype == 4) {return false;}
+#endif
+    return true;
+}
+
 /* A walk that keeps both parts together (the CPU walk). */
 struct grav_pair_acc_t {
     grav_pair_core_acc_t core;

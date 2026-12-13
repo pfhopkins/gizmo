@@ -1315,9 +1315,9 @@ endif
 GPU_OBJS += system/timing_breakdown.o
 
 # SSOT device-resident asynchronous Kokkos ML engine (shared by all ML_* modules)
-ifneq (,$(filter ML_SHARED_FIELD_PATCHES ML_SFP_SPARSE_POISSON ML_SFP_SPARSE_SHADOW ML_DEEP_ORBIT ML_NEURAL_POTENTIAL ML_NBODY_ACCELERATION,$(CONFIGVARS)))
+ifneq (,$(filter ML_SHARED_FIELD_PATCHES ML_SFP_SPARSE_POISSON ML_DEEP_ORBIT ML_NEURAL_POTENTIAL ML_NBODY_ACCELERATION,$(CONFIGVARS)))
 GPU_OBJS += ml/ml_engine.o
-INCL     += ml/ml_engine.h
+INCL     += ml/ml_engine.h ml/ml_solvers.h
 endif
 
 # shared softened-field spatial patches (ML_SHARED_FIELD_PATCHES or ML_NBODY_ACCELERATION): gravity walk accelerator
@@ -1326,8 +1326,8 @@ GPU_OBJS += ml/shared_field_patches.o
 INCL     += ml/shared_field_patches.h
 endif
 
-# sparse Poisson-aware smooth field patches (ML_SFP_SPARSE_POISSON, ML_SFP_SPARSE_SHADOW, or ML_NBODY_ACCELERATION)
-ifneq (,$(filter ML_SFP_SPARSE_POISSON ML_SFP_SPARSE_SHADOW ML_NBODY_ACCELERATION,$(CONFIGVARS)))
+# sparse Poisson-aware smooth field patches (ML_SFP_SPARSE_POISSON or ML_NBODY_ACCELERATION)
+ifneq (,$(filter ML_SFP_SPARSE_POISSON ML_NBODY_ACCELERATION,$(CONFIGVARS)))
 GPU_OBJS += ml/sfp_sparse_poisson.o
 INCL     += ml/sfp_sparse_poisson.h
 endif

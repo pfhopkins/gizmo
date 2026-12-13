@@ -22,6 +22,9 @@
 #ifdef ML_DEEP_ORBIT
 #include "../ml/deep_orbit.h"
 #endif
+#ifdef ML_NEURAL_POTENTIAL
+#include "../ml/ml_engine.h"
+#endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
 #include "../gravity/fewbody_multiples.h"
 #endif
@@ -329,6 +332,9 @@ void run(void)
             const int n_woken = particles_woken_last(&woken);
             gizmo_mark_kernel_radius_dirty_indices(woken, n_woken);
         }
+#ifdef ML_NEURAL_POTENTIAL
+        ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_TIMESTEP);
+#endif
         int TreeReconstructFlag_local = TreeReconstructFlag;
         /* Auto-rebuild guardrail.  force_add_element_to_tree
          * insertions stale the LET / pseudo-particle moments shipped on
@@ -483,6 +489,9 @@ void run(void)
 #ifdef GRAVITY_FEWBODY_MULTIPLES
             ml_fewbody_before_domain_decomp();
 #endif
+#ifdef ML_NEURAL_POTENTIAL
+            ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_DOMAIN);
+#endif
             domain_arm_step_prepay(1);   /* these also cost the step they are made for (domain.cc) */
 #ifdef DOMAIN_LIGHTWEIGHT_REPARTITION
             /* Which of the two the step gets is a domain question.  This once keyed on
@@ -509,6 +518,9 @@ void run(void)
         }
         else if(TreeReconstructFlag)
         {
+#ifdef ML_NEURAL_POTENTIAL
+            ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_TREEBUILD);
+#endif
             /* Rebuild the tree, keeping the decomposition in place.  The build itself is left to
              * gravity_tree() below, which is where every build happens and which readies the
              * softenings the build reads.  The full drift is not required for the tree: it lets the

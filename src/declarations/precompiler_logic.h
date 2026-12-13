@@ -1004,6 +1004,14 @@
 #endif
 #endif
 
+/* Enforce parent-module dependencies for sub-flags (Codex Stage-0 P1-f). */
+#if defined(ML_SFP_SPARSE_POISSON) && !defined(ML_SHARED_FIELD_PATCHES)
+#error "ML_SFP_SPARSE_POISSON requires ML_SHARED_FIELD_PATCHES (or ML_NBODY_ACCELERATION)"
+#endif
+#if defined(ML_NEURAL_POTENTIAL) && !defined(ML_DEEP_ORBIT)
+#error "ML_NEURAL_POTENTIAL requires ML_DEEP_ORBIT (or ML_NBODY_ACCELERATION)"
+#endif
+
 /* Deterministic 4th-order Hermite few-body multiples sub-integrator (opt-in; requires Type-5 Hermite bit 32). */
 #ifdef GRAVITY_FEWBODY_MULTIPLES
 #if !defined(HERMITE_INTEGRATION) || !((HERMITE_INTEGRATION) & 32)

@@ -86,7 +86,7 @@ def _total_energy_momentum(snap_path):
 
 
 @pytest.fixture(scope="module")
-def gizmo_ml_fewbody_bin(tmp_path_factory):
+def gizmo_ml_fewbody_bin():
     cfg_src = os.path.join(REPO_ROOT, "test", "fewbody", "Config.sh")
     cfg_root = os.path.join(REPO_ROOT, "Config.sh")
     cfg_sub = os.path.join(REPO_ROOT, "src", "Config.sh")
@@ -99,10 +99,29 @@ def gizmo_ml_fewbody_bin(tmp_path_factory):
             f.write(txt)
     res = subprocess.run([BUILD_CLEAN, "-j4"], cwd=REPO_ROOT, capture_output=True, text=True)
     assert res.returncode == 0, f"Build failed:\n{res.stdout[-2000:]}\n{res.stderr[-2000:]}"
-    out_dir = tmp_path_factory.mktemp("bin_ml_fewbody")
-    bin_path = os.path.join(str(out_dir), "GIZMO_ml_fewbody")
+    out_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_run_tmp_bins")
+    shutil.rmtree(out_dir, ignore_errors=True)
+    os.makedirs(out_dir, exist_ok=True)
+    bin_path = os.path.join(out_dir, "GIZMO_ml_fewbody")
     shutil.copy2(os.path.join(REPO_ROOT, "src", "GIZMO"), bin_path)
-    return bin_path
+    try:
+        yield bin_path
+    finally:
+        shutil.rmtree(out_dir, ignore_errors=True)
+
+
+@pytest.fixture
+def tmp_path(request):
+    """Per-test working directory inside test/ml_fewbody_multiples/ (never /tmp)."""
+    from pathlib import Path
+    d = Path(__file__).resolve().parent / f"_run_tmp_{request.node.name}"
+    if d.exists():
+        shutil.rmtree(d)
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        yield d
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def test_hierarchical_triple_conservation(gizmo_ml_fewbody_bin, tmp_path):

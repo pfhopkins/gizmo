@@ -38,10 +38,27 @@ def _build_variant(config_text, dst_bin):
     return dst_bin
 
 
+@pytest.fixture
+def tmp_path(request):
+    """Per-test working directory inside test/ml_nbody_validation/ (never /tmp)."""
+    from pathlib import Path
+    d = Path(__file__).resolve().parent / f"_run_tmp_{request.node.name}"
+    if d.exists():
+        shutil.rmtree(d)
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        yield d
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 @pytest.fixture(scope="module")
-def collisionless_bins(tmp_path_factory):
-    """Build matched BASE and UNION (L0 + ML_DEEP_ORBIT + GRAVITY_FEWBODY_MULTIPLES) N-body binaries."""
-    bdir = tmp_path_factory.mktemp("bins_nbody")
+def collisionless_bins():
+    """Build matched BASE and UNION N-body binaries inside test/ml_nbody_validation/ (never /tmp)."""
+    from pathlib import Path
+    bdir = Path(__file__).resolve().parent / "_run_tmp_bins_nbody"
+    shutil.rmtree(bdir, ignore_errors=True)
+    bdir.mkdir(parents=True, exist_ok=True)
     base_cfg = "\n".join([
         "EVALPOTENTIAL",
         "OUTPUT_TIDAL_TENSOR",
@@ -53,22 +70,31 @@ def collisionless_bins(tmp_path_factory):
         "GRAVITY_NOT_PERIODIC",
         "IO_SUPPRESS_TIMEBIN_STDOUT=15",
     ]) + "\n"
-    union_cfg = base_cfg + "ML_NBODY_ACCELERATION\n"
+    union_cfg = base_cfg + "ML_NBODY_ACCELERATION\nML_NEURAL_POTENTIAL\n"
     base_bin = _build_variant(base_cfg, str(bdir / "GIZMO_nbody_base"))
     union_bin = _build_variant(union_cfg, str(bdir / "GIZMO_nbody_union"))
-    return base_bin, union_bin
+    try:
+        yield base_bin, union_bin
+    finally:
+        shutil.rmtree(bdir, ignore_errors=True)
 
 
 @pytest.fixture(scope="module")
-def starforge_bins(tmp_path_factory):
-    """Build matched BASE and UNION STARFORGE (HERMITE_INTEGRATION + IO_HERMITE_SYNC) binaries."""
-    bdir = tmp_path_factory.mktemp("bins_sf")
+def starforge_bins():
+    """Build matched BASE and UNION STARFORGE binaries inside test/ml_nbody_validation/ (never /tmp)."""
+    from pathlib import Path
+    bdir = Path(__file__).resolve().parent / "_run_tmp_bins_sf"
+    shutil.rmtree(bdir, ignore_errors=True)
+    bdir.mkdir(parents=True, exist_ok=True)
     with open(os.path.join(REPO_ROOT, "test", "fewbody", "Config.sh"), "r") as f:
         base_cfg = f.read().rstrip("\n") + "\n"
     union_cfg = base_cfg + "ML_NBODY_ACCELERATION\nGRAVITY_FEWBODY_MULTIPLES\n"
     base_bin = _build_variant(base_cfg, str(bdir / "GIZMO_sf_base"))
     union_bin = _build_variant(union_cfg, str(bdir / "GIZMO_sf_union"))
-    return base_bin, union_bin
+    try:
+        yield base_bin, union_bin
+    finally:
+        shutil.rmtree(bdir, ignore_errors=True)
 
 
 def _sample_hernquist(n, m_tot, a, rng, G=43007.1):
@@ -648,7 +674,7 @@ def test_regime7_atfu_jerk_and_tidal_gas_limiters(tmp_path):
         "GRAVITY_NOT_PERIODIC",
         "IO_SUPPRESS_TIMEBIN_STDOUT=15",
     ]) + "\n"
-    union_cfg = base_cfg + "ML_NBODY_ACCELERATION\n"
+    union_cfg = base_cfg + "ML_NBODY_ACCELERATION\nML_NEURAL_POTENTIAL\n"
     base_bin = _build_variant(base_cfg, str(bdir / "GIZMO_atfu_base"))
     union_bin = _build_variant(union_cfg, str(bdir / "GIZMO_atfu_union"))
 
@@ -727,4 +753,122 @@ def test_regime7_atfu_jerk_and_tidal_gas_limiters(tmp_path):
         print(f"[Regime 7 ATFU+JERK+TIDAL] stars |dKE/KE|={dke4:.3e}, |dr50/r50|={dr50:.3e}")
         assert dke4 < 0.01, f"Regime 7 stars |dKE/KE| too large: {dke4:.3e}"
         assert dr50 < 0.02, f"Regime 7 stars |dr50/r50| too large: {dr50:.3e}"
+
+
+def _sample_plummer(n, m_tot, a, rng, G=43007.1):
+    """Exact Aarseth (1974) collisionless Boltzmann equilibrium Plummer sphere."""
+    u = rng.uniform(0.001, 0.98, size=n)
+    r = a / np.sqrt(u ** (-2.0 / 3.0) - 1.0)
+    ct = rng.uniform(-1.0, 1.0, size=n)
+    st = np.sqrt(1.0 - ct ** 2)
+    ph = rng.uniform(0.0, 2.0 * np.pi, size=n)
+    pos = np.column_stack([r * st * np.cos(ph), r * st * np.sin(ph), r * ct])
+    # Exact rejection sampling of q = v / v_esc from g(q) = q^2 (1 - q^2)^{7/2}
+    q = np.empty(n, dtype=np.float64)
+    filled = 0
+    while filled < n:
+        need = n - filled
+        x = rng.uniform(0.0, 1.0, size=need * 4)
+        y = rng.uniform(0.0, 0.1, size=need * 4)
+        acc = x[y < (x ** 2) * ((1.0 - x ** 2) ** 3.5)]
+        take = min(need, len(acc))
+        q[filled:filled + take] = acc[:take]
+        filled += take
+    v_esc = np.sqrt(2.0 * G * m_tot / np.sqrt(r ** 2 + a ** 2))
+    vmag = q * v_esc
+    ctv = rng.uniform(-1.0, 1.0, size=n)
+    stv = np.sqrt(1.0 - ctv ** 2)
+    phv = rng.uniform(0.0, 2.0 * np.pi, size=n)
+    vel = np.column_stack([vmag * stv * np.cos(phv), vmag * stv * np.sin(phv), vmag * ctv])
+    mass = np.full(n, m_tot / n, dtype=np.float64)
+    return pos, vel, mass
+
+
+def test_regime8_idealized_deep_cusp_multi_orbit(collisionless_bins, tmp_path):
+    """Regime 8: Multi-orbit gravity-dominated deep-hierarchy Hernquist cusp with
+    ML_NBODY_ACCELERATION + ML_NEURAL_POTENTIAL on 2 MPI ranks (matched physical time & accuracy)."""
+    base_bin, union_bin = collisionless_bins
+    rng = np.random.default_rng(108)
+    x_c, v_c, m_c = _sample_hernquist(2000, 1.0, 0.05, rng)
+    x_h, v_h, m_h = _sample_hernquist(10000, 10.0, 5.0, rng)
+    ctr = np.array([100.0, 100.0, 100.0])
+    ic = tmp_path / "r8_ics.hdf5"
+    _write_ic(ic, 200.0, {
+        4: {"Coordinates": x_c + ctr, "Velocities": v_c, "Masses": m_c},
+        1: {"Coordinates": x_h + ctr, "Velocities": v_h, "Masses": m_h},
+    })
+
+    walls, outs = {}, {}
+    for tag, bpath in [("base", base_bin), ("union", union_bin)]:
+        od = tmp_path / f"out_{tag}"
+        od.mkdir()
+        pf = tmp_path / f"r8_{tag}.params"
+        _write_nbody_params(pf, tmp_path / "r8_ics", od, 200.0, 0.006, 0.003, 0.001,
+                            soft4=0.02, soft1=0.25, err_int=0.015)
+        wall, out = _run_gizmo(bpath, pf, tmp_path, nproc=2, timeout=240)
+        walls[tag] = wall
+        outs[tag] = out
+
+    m_do = re.search(r"ML_DEEP_ORBIT summary: windows=(\d+).*promoted_parts=(\d+) stragglers=(\d+)", outs["union"])
+    assert m_do is not None and int(m_do.group(1)) >= 10 and int(m_do.group(2)) > 0, (
+        f"ML_DEEP_ORBIT did not promote particles:\n{outs['union'][-1000:]}"
+    )
+    assert int(m_do.group(3)) == 0, f"Expected 0 stragglers, got {m_do.group(3)}"
+    speedup = walls["base"] / max(walls["union"], 1e-6)
+
+    sb = _nbody_stats(sorted(glob.glob(str(tmp_path / "out_base/snapshot_*.hdf5")))[-1], 4)
+    su = _nbody_stats(sorted(glob.glob(str(tmp_path / "out_union/snapshot_*.hdf5")))[-1], 4)
+    dr50 = abs(su["r50"] - sb["r50"]) / sb["r50"]
+    dke = abs(su["ke"] - sb["ke"]) / sb["ke"]
+    print(f"\n[Regime 8 MULTI_ORBIT_CUSP] BASE={walls['base']:.2f}s UNION={walls['union']:.2f}s "
+          f"({speedup:.2f}x) win={m_do.group(1)} prom={m_do.group(2)} strag={m_do.group(3)} "
+          f"dr50={dr50:.3e} dKE/KE={dke:.3e}")
+    assert speedup >= 2.5, f"Expected strong deep-cusp wall speedup, got {speedup:.2f}x"
+    assert dr50 < 0.03 and dke < 0.03, f"Accuracy degraded: dr50={dr50:.3e}, dKE={dke:.3e}"
+
+
+def test_regime9_nonaxisymmetric_triaxial_neural_potential(collisionless_bins, tmp_path):
+    """Regime 9: Live 2-rank non-axisymmetric triaxial core (b/a=0.80, c/a=0.70) verifying
+    MPI-consistent ML_NEURAL_POTENTIAL idle-GPU dispatch (idle_disp > 0), publication (pub > 0),
+    and triaxial energy/structure preservation."""
+    base_bin, union_bin = collisionless_bins
+    rng = np.random.default_rng(109)
+    x_c, v_c, m_c = _sample_hernquist(2500, 1.0, 0.12, rng)
+    # Mild 3D triaxial deformation (b/a = 0.80, c/a = 0.70) with tensor-virial velocity scaling
+    x_c[:, 1] *= 0.80
+    x_c[:, 2] *= 0.70
+    v_c[:, 1] *= 0.90
+    v_c[:, 2] *= 0.84
+    x_h, v_h, m_h = _sample_hernquist(8000, 10.0, 5.0, rng)
+    ctr = np.array([100.0, 100.0, 100.0])
+    ic = tmp_path / "r9_ics.hdf5"
+    _write_ic(ic, 200.0, {
+        4: {"Coordinates": x_c + ctr, "Velocities": v_c, "Masses": m_c},
+        1: {"Coordinates": x_h + ctr, "Velocities": v_h, "Masses": m_h},
+    })
+
+    walls, outs = {}, {}
+    for tag, bpath in [("base", base_bin), ("union", union_bin)]:
+        od = tmp_path / f"out_{tag}"
+        od.mkdir()
+        pf = tmp_path / f"r9_{tag}.params"
+        _write_nbody_params(pf, tmp_path / "r9_ics", od, 200.0, 0.006, 0.003, 0.001,
+                            soft4=0.04, soft1=0.3, err_int=0.015)
+        wall, out = _run_gizmo(bpath, pf, tmp_path, nproc=2, timeout=180)
+        walls[tag] = wall
+        outs[tag] = out
+
+    m_eng = re.search(r"ML_ENGINE summary: async_jobs=(\d+) idle_disp=(\d+).*published=(\d+)", outs["union"])
+    assert m_eng is not None and int(m_eng.group(2)) > 0 and int(m_eng.group(3)) > 0, (
+        f"Expected ML_ENGINE idle-GPU dispatch & publication on triaxial core:\n{outs['union'][-1200:]}"
+    )
+    sb = _nbody_stats(sorted(glob.glob(str(tmp_path / "out_base/snapshot_*.hdf5")))[-1], 4)
+    su = _nbody_stats(sorted(glob.glob(str(tmp_path / "out_union/snapshot_*.hdf5")))[-1], 4)
+    dr50 = abs(su["r50"] - sb["r50"]) / sb["r50"]
+    dke = abs(su["ke"] - sb["ke"]) / sb["ke"]
+    print(f"\n[Regime 9 TRIAXIAL_NEURAL] BASE={walls['base']:.2f}s UNION={walls['union']:.2f}s "
+          f"jobs={m_eng.group(1)} idle_disp={m_eng.group(2)} pub={m_eng.group(3)} "
+          f"dr50={dr50:.3e} dKE/KE={dke:.3e}")
+    assert dr50 < 0.03 and dke < 0.03, f"Triaxial accuracy degraded: dr50={dr50:.3e}, dKE={dke:.3e}"
+
 

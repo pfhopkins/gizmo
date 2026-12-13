@@ -1,21 +1,10 @@
-/* Sparse Poisson-Aware Smooth Field Patches (ML_SFP_SPARSE_POISSON / ML_SFP_SPARSE_SHADOW).
+/* Sparse Poisson-Aware Smooth Field Patches (ML_SFP_SPARSE_POISSON).
  *
- * Unified SSOT companion to L0 (ML_SHARED_FIELD_PATCHES, 0.20*h_soft) targeting
- * sparse d_nn >> h_soft collisionless regions where discrete N-body tidal
- * tensors have O(50%-350%) Poisson shot noise.
- *
- * Runs strictly AFTER L0 on L0-unpatched eligible targets (never touching L0
- * anchors or interiors). Uses Huber-IRLS curl-free Ridge-Phi_3 (19 params,
- * GravAccel-only, K_fit=24 + K_hold=8 = 32 anchors, N_min=64) with:
- *   - All-source Barnes-Hut octree clump pre-gate (Nodes[], active+inactive+foreign LET),
- *   - Dual-shifted 8x8x8 sub-voxel overdensity + 3D directional support pre-gate,
- *   - Empirical noise + spatial-coherence + untrimmed-outlier + Potential holdout gate.
- *
- * Selectable modes (compile-time):
- *   - ML_SHARED_FIELD_PATCHES alone:           L0 dense-cluster tier only (0.20*h_soft).
- *   - + ML_SFP_SPARSE_POISSON:                 Union of L0 + live sparse S1 tier (2h..512h).
- *   - + ML_SFP_SPARSE_SHADOW (without POISSON): L0 + read-only S1 shadow replay (exact same
- *     selection/fit/gates at raw primary-walk boundary, zero force modification).
+ * Companion tier to dense softening-overlapping patches (ML_SHARED_FIELD_PATCHES)
+ * targeting sparse d_nn > h_soft collisionless regions where discrete N-body tidal
+ * tensors have large Poisson shot noise. Uses Huber-IRLS curl-free Ridge-Phi_3
+ * (19 params, K_fit=24 + K_hold=8 = 32 anchors, N_min=64) in Kokkos::TeamPolicy
+ * with shared ml_solvers.h Cholesky and an all-source device octree clump veto.
  */
 #ifndef GIZMO_ML_SFP_SPARSE_POISSON_H
 #define GIZMO_ML_SFP_SPARSE_POISSON_H

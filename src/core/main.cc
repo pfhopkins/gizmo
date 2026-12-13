@@ -26,7 +26,7 @@
 #ifdef ML_DEEP_ORBIT
 #include "../ml/deep_orbit.h"
 #endif
-#if defined(ML_SHARED_FIELD_PATCHES) || defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW) || defined(ML_DEEP_ORBIT) || defined(ML_NEURAL_POTENTIAL) || defined(ML_NBODY_ACCELERATION)
+#if defined(ML_SHARED_FIELD_PATCHES) || defined(ML_SFP_SPARSE_POISSON) || defined(ML_DEEP_ORBIT) || defined(ML_NEURAL_POTENTIAL) || defined(ML_NBODY_ACCELERATION)
 #include "../ml/ml_engine.h"
 #endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
@@ -281,7 +281,7 @@ int main(int argc, char **argv)
 #ifdef GRAVITY_FEWBODY_MULTIPLES
   ml_fewbody_finalize();
 #endif
-#if defined(ML_SHARED_FIELD_PATCHES) || defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW) || defined(ML_DEEP_ORBIT) || defined(ML_NEURAL_POTENTIAL) || defined(ML_NBODY_ACCELERATION)
+#if defined(ML_SHARED_FIELD_PATCHES) || defined(ML_SFP_SPARSE_POISSON) || defined(ML_DEEP_ORBIT) || defined(ML_NEURAL_POTENTIAL) || defined(ML_NBODY_ACCELERATION)
   ml_engine_finalize();
 #endif
   gizmo_kokkos_finalize();  /* must come before MPI_Finalize */

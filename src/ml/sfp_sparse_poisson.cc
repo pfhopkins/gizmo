@@ -37,15 +37,12 @@
 #include "../gravity/pm_highres_region.h"
 #endif
 
-#if defined(ML_SHARED_FIELD_PATCHES) && (defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW))
+#if defined(ML_SHARED_FIELD_PATCHES) && defined(ML_SFP_SPARSE_POISSON)
 
+#include "ml_solvers.h"
 #include "sfp_sparse_poisson.h"
 
-#if defined(ML_SFP_SPARSE_POISSON)
 #define SPP_SHADOW_ONLY 0
-#else
-#define SPP_SHADOW_ONLY 1
-#endif
 
 namespace {
 
@@ -128,27 +125,6 @@ static inline Vec3<double> spp_min_image(const Vec3<double> &a, const Vec3<doubl
     double dz = a[2] - b[2];
     gravity_box_nearest_image(dx, dy, dz, -1);
     return Vec3<double>{dx, dy, dz};
-}
-
-KOKKOS_INLINE_FUNCTION
-static void spp_wrap_3d_dev(double &dx, double &dy, double &dz,
-                            double box_x, double box_y, double box_z, int is_periodic)
-{
-    if(is_periodic) {
-        if(box_x > 0.0) {const double hx = 0.5 * box_x; if(dx > hx) {dx -= box_x;} else if(dx < -hx) {dx += box_x;}}
-        if(box_y > 0.0) {const double hy = 0.5 * box_y; if(dy > hy) {dy -= box_y;} else if(dy < -hy) {dy += box_y;}}
-        if(box_z > 0.0) {const double hz = 0.5 * box_z; if(dz > hz) {dz -= box_z;} else if(dz < -hz) {dz += box_z;}}
-    }
-}
-
-KOKKOS_INLINE_FUNCTION
-static void spp_min_image_dev(const double a[3], const double b[3],
-                              double box_x, double box_y, double box_z, int is_periodic, double out[3])
-{
-    out[0] = a[0] - b[0];
-    out[1] = a[1] - b[1];
-    out[2] = a[2] - b[2];
-    spp_wrap_3d_dev(out[0], out[1], out[2], box_x, box_y, box_z, is_periodic);
 }
 
 KOKKOS_INLINE_FUNCTION
@@ -440,50 +416,6 @@ static void eval_poly_and_derivs_sp_dev(const double u[3], const SppMonosPOD &mo
     hp_out[3] = h3; hp_out[4] = h4; hp_out[5] = h5;
 }
 
-KOKKOS_INLINE_FUNCTION
-static void eval_grad_only_sp_dev(const double u[3], const SppMonosPOD &monos, double G[3][SPP_N_PARAMS])
-{
-    const double px[4] = {1.0, u[0], u[0] * u[0], u[0] * u[0] * u[0]};
-    const double py[4] = {1.0, u[1], u[1] * u[1], u[1] * u[1] * u[1]};
-    const double pz[4] = {1.0, u[2], u[2] * u[2], u[2] * u[2] * u[2]};
-    for(int m = 0; m < SPP_N_PARAMS; m++) {
-        const int i = monos.i[m], j = monos.j[m], k = monos.k[m];
-        G[0][m] = (i >= 1) ? ((double)i * px[i - 1] * py[j] * pz[k]) : 0.0;
-        G[1][m] = (j >= 1) ? ((double)j * px[i] * py[j - 1] * pz[k]) : 0.0;
-        G[2][m] = (k >= 1) ? ((double)k * px[i] * py[j] * pz[k - 1]) : 0.0;
-    }
-}
-
-KOKKOS_INLINE_FUNCTION
-static bool solve_spd_cholesky_dev(const double *A_in, const double *b, double *x, int n, double *L)
-{
-    for(int i = 0; i < n * n; i++) {L[i] = 0.0;}
-    for(int i = 0; i < n; i++) {
-        for(int j = 0; j <= i; j++) {
-            double s = A_in[i * n + j];
-            for(int k = 0; k < j; k++) {s -= L[i * n + k] * L[j * n + k];}
-            if(i == j) {
-                if(!(s > 1.0e-30)) {return false;}
-                L[i * n + j] = sqrt(s);
-            } else {
-                L[i * n + j] = s / L[j * n + j];
-            }
-        }
-    }
-    double y[SPP_N_PARAMS];
-    for(int i = 0; i < n; i++) {
-        double s = b[i];
-        for(int k = 0; k < i; k++) {s -= L[i * n + k] * y[k];}
-        y[i] = s / L[i * n + i];
-    }
-    for(int i = n - 1; i >= 0; i--) {
-        double s = y[i];
-        for(int k = i + 1; k < n; k++) {s -= L[k * n + i] * x[k];}
-        x[i] = s / L[i * n + i];
-    }
-    return true;
-}
-
 static double min_over_max_eig_3x3(const double C_in[3][3])
 {
     double A[3][3];
@@ -514,83 +446,6 @@ static double min_over_max_eig_3x3(const double C_in[3][3])
     double emx = std::max(A[0][0], std::max(A[1][1], A[2][2]));
     if(!(emx > 1.0e-30)) {return 0.0;}
     return std::max(0.0, emn) / emx;
-}
-
-KOKKOS_INLINE_FUNCTION
-static bool fit_phi3_huber_sp_dev(const double u_fit[SPP_N_FIT][3],
-                                  const double a_fit[SPP_N_FIT][3],
-                                  const SppMonosPOD &monos,
-                                  double *G_all, /* [SPP_N_FIT * 3 * SPP_N_PARAMS] */
-                                  double *ATA,   /* [SPP_N_PARAMS * SPP_N_PARAMS] */
-                                  double *Lmat,  /* [SPP_N_PARAMS * SPP_N_PARAMS] */
-                                  double c_out[SPP_N_PARAMS])
-{
-    double an_arr[SPP_N_FIT];
-    for(int k = 0; k < SPP_N_FIT; k++) {
-        double G[3][SPP_N_PARAMS];
-        eval_grad_only_sp_dev(u_fit[k], monos, G);
-        for(int d = 0; d < 3; d++) {
-            for(int m = 0; m < SPP_N_PARAMS; m++) {
-                G_all[(k * 3 + d) * SPP_N_PARAMS + m] = G[d][m];
-            }
-        }
-        an_arr[k] = sqrt(a_fit[k][0]*a_fit[k][0] + a_fit[k][1]*a_fit[k][1] + a_fit[k][2]*a_fit[k][2]);
-    }
-    spp_sort_small(an_arr, SPP_N_FIT);
-    const double a_scale = an_arr[SPP_N_FIT / 2] + 1.0e-30;
-
-    double w[SPP_N_FIT];
-    for(int k = 0; k < SPP_N_FIT; k++) {w[k] = 1.0;}
-    double ATy[SPP_N_PARAMS];
-
-    for(int iter = 0; iter <= SPP_N_IRLS; iter++) {
-        for(int i = 0; i < SPP_N_PARAMS * SPP_N_PARAMS; i++) {ATA[i] = 0.0;}
-        for(int m = 0; m < SPP_N_PARAMS; m++) {ATy[m] = 0.0;}
-        for(int k = 0; k < SPP_N_FIT; k++) {
-            const double wk = w[k];
-            for(int d = 0; d < 3; d++) {
-                const double yd = a_fit[k][d];
-                const double *grow = G_all + (k * 3 + d) * SPP_N_PARAMS;
-                for(int m = 0; m < SPP_N_PARAMS; m++) {
-                    const double gm = grow[m];
-                    if(gm == 0.0) {continue;}
-                    const double wgm = wk * gm;
-                    ATy[m] += wgm * yd;
-                    for(int n = 0; n <= m; n++) {
-                        ATA[m * SPP_N_PARAMS + n] += wgm * grow[n];
-                    }
-                }
-            }
-        }
-        for(int m = 0; m < SPP_N_PARAMS; m++) {
-            ATA[m * SPP_N_PARAMS + m] += (monos.deg[m] >= 3) ? SPP_RIDGE_HI : SPP_RIDGE_LO;
-            for(int n = m + 1; n < SPP_N_PARAMS; n++) {
-                ATA[m * SPP_N_PARAMS + n] = ATA[n * SPP_N_PARAMS + m];
-            }
-        }
-        if(!solve_spd_cholesky_dev(ATA, ATy, c_out, SPP_N_PARAMS, Lmat)) {return false;}
-        if(iter == SPP_N_IRLS) {break;}
-        double rn[SPP_N_FIT], rn_s[SPP_N_FIT];
-        for(int k = 0; k < SPP_N_FIT; k++) {
-            double p0 = 0.0, p1 = 0.0, p2 = 0.0;
-            const double *g0 = G_all + (k * 3 + 0) * SPP_N_PARAMS;
-            const double *g1 = G_all + (k * 3 + 1) * SPP_N_PARAMS;
-            const double *g2 = G_all + (k * 3 + 2) * SPP_N_PARAMS;
-            for(int m = 0; m < SPP_N_PARAMS; m++) {
-                const double cm = c_out[m];
-                p0 += g0[m] * cm; p1 += g1[m] * cm; p2 += g2[m] * cm;
-            }
-            const double rx = p0 - a_fit[k][0], ry = p1 - a_fit[k][1], rz = p2 - a_fit[k][2];
-            rn[k] = sqrt(rx*rx + ry*ry + rz*rz);
-            rn_s[k] = rn[k];
-        }
-        spp_sort_small(rn_s, SPP_N_FIT);
-        const double delta = fmax(1.345 * rn_s[SPP_N_FIT / 2], 1.0e-12 * a_scale);
-        for(int k = 0; k < SPP_N_FIT; k++) {
-            w[k] = (rn[k] <= delta) ? 1.0 : (delta / fmax(rn[k], 1.0e-30));
-        }
-    }
-    return true;
 }
 
 static std::vector<SppKeyIdx>     g_keys, g_left;
@@ -644,55 +499,6 @@ static long long g_calls = 0;
 static double    g_yield_ema = 1.0;
 static long long g_yield_calls = 0;
 static long long g_low_yield_skip_calls = 0;
-
-template <typename T, typename Cmp>
-static void spp_parallel_sort(std::vector<T> &vec, Cmp cmp)
-{
-    const size_t n = vec.size();
-#ifdef _OPENMP
-    const int nthr = std::min(omp_get_max_threads(), 16);
-    if(n >= 32768 && nthr >= 2) {
-        std::vector<size_t> bounds(nthr + 1);
-        for(int t = 0; t <= nthr; t++) {bounds[t] = (n * (size_t)t) / (size_t)nthr;}
-#pragma omp parallel num_threads(nthr)
-        {
-            const int tid = omp_get_thread_num();
-            std::sort(vec.begin() + bounds[tid], vec.begin() + bounds[tid + 1], cmp);
-        }
-        std::vector<T> tmp(n);
-        std::vector<T> *src = &vec, *dst = &tmp;
-        int runs = nthr;
-        while(runs > 1) {
-            const int pairs = runs / 2;
-#pragma omp parallel for num_threads(std::min(pairs, nthr)) schedule(static)
-            for(int p = 0; p < pairs; p++) {
-                const size_t a = bounds[2 * p];
-                const size_t m = bounds[2 * p + 1];
-                const size_t b = bounds[2 * p + 2];
-                std::merge(src->begin() + a, src->begin() + m,
-                           src->begin() + m, src->begin() + b,
-                           dst->begin() + a, cmp);
-            }
-            if(runs & 1) {
-                const size_t a = bounds[runs - 1];
-                const size_t b = bounds[runs];
-                std::copy(src->begin() + a, src->begin() + b, dst->begin() + a);
-            }
-            std::vector<size_t> nb;
-            nb.reserve(pairs + (runs & 1) + 1);
-            for(int p = 0; p < pairs; p++) {nb.push_back(bounds[2 * p]);}
-            if(runs & 1) {nb.push_back(bounds[runs - 1]);}
-            nb.push_back(n);
-            bounds.swap(nb);
-            std::swap(src, dst);
-            runs = pairs + (runs & 1);
-        }
-        if(src != &vec) {vec.swap(tmp);}
-        return;
-    }
-#endif
-    std::sort(vec.begin(), vec.end(), cmp);
-}
 
 static bool spp_gpu_octree_ready(void)
 {
@@ -877,9 +683,8 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
         const size_t nc = candidates.size();
         std::vector<std::vector<SppKeyIdx>> loc_k(k_nthr);
         std::vector<unsigned int> loc_pm(k_nthr, 0);
-#pragma omp parallel num_threads(k_nthr)
-        {
-            const int tid = omp_get_thread_num();
+#pragma omp parallel for num_threads(k_nthr) schedule(static)
+        for(int tid = 0; tid < k_nthr; tid++) {
             const size_t beg = (nc * (size_t)tid) / (size_t)k_nthr;
             const size_t end = (nc * (size_t)(tid + 1)) / (size_t)k_nthr;
             auto &lk = loc_k[tid];
@@ -965,30 +770,7 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
     }
     g_pend.ran_select = true;
 
-#if defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC)
-    const double box_x =
-#if defined(BOX_REFLECT_X) || defined(BOX_OUTFLOW_X)
-        0.0;
-#else
-        boxSize_X;
-#endif
-    const double box_y =
-#if defined(BOX_REFLECT_Y) || defined(BOX_OUTFLOW_Y)
-        0.0;
-#else
-        boxSize_Y;
-#endif
-    const double box_z =
-#if defined(BOX_REFLECT_Z) || defined(BOX_OUTFLOW_Z)
-        0.0;
-#else
-        boxSize_Z;
-#endif
-    const int is_periodic = (box_x > 0.0 || box_y > 0.0 || box_z > 0.0) ? 1 : 0;
-#else
-    const double box_x = 0.0, box_y = 0.0, box_z = 0.0;
-    const int is_periodic = 0;
-#endif
+    const MlBoxGeomPOD bgeom = ml_current_box_geom(boxSize_X, boxSize_Y, boxSize_Z);
 
     struct CubeRun { size_t s, e; int ptype; };
     struct CubeOut {
@@ -1040,7 +822,7 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
             if((int)g_keys.size() < SPP_MIN_POP) {break;}
         }
 
-        spp_parallel_sort(g_keys, spp_key_less);
+        ml_parallel_sort(g_keys, spp_key_less);
         g_left.clear();
         runs.clear();
         for(int pt = 0; pt < 6; pt++) {throttled[pt].clear();}
@@ -1210,7 +992,7 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
                         const double eff_hlen = 0.5 * nlen;
                         const double nc[3] = {(double)t_center[slot][0], (double)t_center[slot][1], (double)t_center[slot][2]};
                         double d[3];
-                        spp_min_image_dev(nc, q.ctr, box_x, box_y, box_z, is_periodic, d);
+                        ml_min_image_dev(nc, q.ctr, bgeom, d);
                         if(fabs(d[0]) > half_q + eff_hlen || fabs(d[1]) > half_q + eff_hlen || fabs(d[2]) > half_q + eff_hlen) {
                             no = t_sibling[slot];
                             continue;
@@ -1399,40 +1181,22 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
     if(total_targets > 0) {Kokkos::deep_copy(exec, sub_d_tin, sub_h_tin);}
 
     const SppMonosPOD monos = g_monos;
-#if defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC)
-    const double box_x =
-#if defined(BOX_REFLECT_X) || defined(BOX_OUTFLOW_X)
-        0.0;
-#else
-        boxSize_X;
-#endif
-    const double box_y =
-#if defined(BOX_REFLECT_Y) || defined(BOX_OUTFLOW_Y)
-        0.0;
-#else
-        boxSize_Y;
-#endif
-    const double box_z =
-#if defined(BOX_REFLECT_Z) || defined(BOX_OUTFLOW_Z)
-        0.0;
-#else
-        boxSize_Z;
-#endif
-    const int is_periodic = (box_x > 0.0 || box_y > 0.0 || box_z > 0.0) ? 1 : 0;
-#else
-    const double box_x = 0.0, box_y = 0.0, box_z = 0.0;
-    const int is_periodic = 0;
-#endif
+    const MlBoxGeomPOD bgeom = ml_current_box_geom(boxSize_X, boxSize_Y, boxSize_Z);
 
     using TeamPolicy = Kokkos::TeamPolicy<SppExecSpace>;
     using TeamMember = TeamPolicy::member_type;
     using ScratchBuf = Kokkos::View<double*, SppExecSpace::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-    /* Scratch layout:
-     *   [0 .. 1367]        G_all (24 * 3 * 19 = 1368)
-     *   [1368 .. 1728]     ATA   (19 * 19 = 361)
-     *   [1729 .. 2089]     Lmat  (19 * 19 = 361)
-     *   [2090 .. 2139]     shared broadcast (50 doubles: coef[19], phi0, j_coef[12], v_bar[3], x0_s[3], d_s0, xyz_s0[3], accepted, jerk_ok) */
-    constexpr int SCRATCH_N = SPP_N_FIT * 3 * SPP_N_PARAMS + 2 * SPP_N_PARAMS * SPP_N_PARAMS + 50;
+    /* Team scratch layout (2099 doubles = 16.8 KB, zero large thread-local stack arrays!):
+     *   G_all    [SPP_N_FIT * 3 * SPP_N_PARAMS = 1368]
+     *   ATA      [SPP_N_PARAMS * SPP_N_PARAMS  = 361]
+     *   sh       [64]  (0..18 coef, 19 phi0, 20..31 j_coef, 32..34 v_bar, 35..37 x0_s, 38 d_s0, 39..41 xyz_s0, 42 acc, 43 jok, 50 anch_ok, 51 a_scale, 52 fit_ok)
+     *   u_fit_s  [SPP_N_FIT * 3 = 72], a_fit_s  [SPP_N_FIT * 3 = 72]
+     *   u_hold_s [SPP_N_HOLD * 3 = 24], a_hold_s [SPP_N_HOLD * 3 = 24]
+     *   w_scr    [SPP_N_FIT = 24], ATy_scr [SPP_N_PARAMS = 19], y_scr [SPP_N_PARAMS = 19], rot_scr [4]
+     *   rn_scr   [SPP_N_FIT = 24], rn_s_scr [SPP_N_FIT = 24] */
+    constexpr int SCRATCH_N = SPP_N_FIT * 3 * SPP_N_PARAMS + SPP_N_PARAMS * SPP_N_PARAMS + 64
+                            + 2 * SPP_N_FIT * 3 + 2 * SPP_N_HOLD * 3
+                            + SPP_N_FIT + 2 * SPP_N_PARAMS + 4 + 2 * SPP_N_FIT;
     const size_t shmem_bytes = ScratchBuf::shmem_size(SCRATCH_N);
     TeamPolicy policy(exec, n_patches, Kokkos::AUTO);
     policy.set_scratch_size(0, Kokkos::PerTeam(shmem_bytes));
@@ -1440,78 +1204,176 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
     Kokkos::parallel_for("ml_spp_team_fit_and_synth", policy, KOKKOS_LAMBDA(const TeamMember &team) {
         const int p = team.league_rank();
         ScratchBuf scr(team.team_scratch(0), SCRATCH_N);
-        double *G_all = scr.data();
-        double *ATA   = G_all + SPP_N_FIT * 3 * SPP_N_PARAMS;
-        double *Lmat  = ATA + SPP_N_PARAMS * SPP_N_PARAMS;
-        double *sh    = Lmat + SPP_N_PARAMS * SPP_N_PARAMS;
+        double *G_all    = scr.data();
+        double *ATA      = G_all    + SPP_N_FIT * 3 * SPP_N_PARAMS;
+        double *sh       = ATA      + SPP_N_PARAMS * SPP_N_PARAMS;
+        double *u_fit_s  = sh       + 64;
+        double *a_fit_s  = u_fit_s  + SPP_N_FIT * 3;
+        double *u_hold_s = a_fit_s  + SPP_N_FIT * 3;
+        double *a_hold_s = u_hold_s + SPP_N_HOLD * 3;
+        double *w_scr    = a_hold_s + SPP_N_HOLD * 3;
+        double *ATy_scr  = w_scr    + SPP_N_FIT;
+        double *y_scr    = ATy_scr  + SPP_N_PARAMS;
+        double *rot_scr  = y_scr    + SPP_N_PARAMS;
+        double *rn_scr   = rot_scr  + 4;
+        double *rn_s_scr = rn_scr   + SPP_N_FIT;
 
         const SppPatchMeta pm = sub_d_meta(p);
         const int a_off = p * SPP_N_ANCH;
 
+        /* Stage 1: Load anchors into team scratch & compute initial median acceleration scale */
         Kokkos::single(Kokkos::PerTeam(team), [&]() {
-            SppPatchRes pr{};
             bool anchors_ok = true;
-            double u_fit[SPP_N_FIT][3], a_fit[SPP_N_FIT][3];
-            double u_hold[SPP_N_HOLD][3], a_hold[SPP_N_HOLD][3];
-
             for(int k = 0; k < SPP_N_FIT; k++) {
                 const SppAnchorRec &ar = sub_d_anch(a_off + k);
                 if(!ar.ok) {anchors_ok = false; break;}
                 double d[3];
-                spp_min_image_dev(ar.pos, pm.ctr, box_x, box_y, box_z, is_periodic, d);
-                u_fit[k][0] = d[0]*pm.inv_half; u_fit[k][1] = d[1]*pm.inv_half; u_fit[k][2] = d[2]*pm.inv_half;
-                a_fit[k][0] = ar.acc[0]; a_fit[k][1] = ar.acc[1]; a_fit[k][2] = ar.acc[2];
+                ml_min_image_dev(ar.pos, pm.ctr, bgeom, d);
+                u_fit_s[3*k + 0] = d[0]*pm.inv_half; u_fit_s[3*k + 1] = d[1]*pm.inv_half; u_fit_s[3*k + 2] = d[2]*pm.inv_half;
+                a_fit_s[3*k + 0] = ar.acc[0]; a_fit_s[3*k + 1] = ar.acc[1]; a_fit_s[3*k + 2] = ar.acc[2];
+                rn_s_scr[k] = sqrt(ar.acc[0]*ar.acc[0] + ar.acc[1]*ar.acc[1] + ar.acc[2]*ar.acc[2]);
+                w_scr[k] = 1.0;
             }
             if(anchors_ok) {
                 for(int k = 0; k < SPP_N_HOLD; k++) {
                     const SppAnchorRec &ar = sub_d_anch(a_off + SPP_N_FIT + k);
                     if(!ar.ok) {anchors_ok = false; break;}
                     double d[3];
-                    spp_min_image_dev(ar.pos, pm.ctr, box_x, box_y, box_z, is_periodic, d);
-                    u_hold[k][0] = d[0]*pm.inv_half; u_hold[k][1] = d[1]*pm.inv_half; u_hold[k][2] = d[2]*pm.inv_half;
-                    a_hold[k][0] = ar.acc[0]; a_hold[k][1] = ar.acc[1]; a_hold[k][2] = ar.acc[2];
+                    ml_min_image_dev(ar.pos, pm.ctr, bgeom, d);
+                    u_hold_s[3*k + 0] = d[0]*pm.inv_half; u_hold_s[3*k + 1] = d[1]*pm.inv_half; u_hold_s[3*k + 2] = d[2]*pm.inv_half;
+                    a_hold_s[3*k + 0] = ar.acc[0]; a_hold_s[3*k + 1] = ar.acc[1]; a_hold_s[3*k + 2] = ar.acc[2];
                 }
             }
+            if(anchors_ok) {
+                spp_sort_small(rn_s_scr, SPP_N_FIT);
+                sh[51] = rn_s_scr[SPP_N_FIT / 2] + 1.0e-30;
+            } else {
+                sh[51] = 1.0;
+            }
+            for(int m = 0; m < SPP_N_PARAMS; m++) {sh[m] = 0.0;}
+            sh[50] = anchors_ok ? 1.0 : 0.0;
+            sh[52] = anchors_ok ? 1.0 : 0.0;
+        });
+        team.team_barrier();
 
-            double coef[SPP_N_PARAMS];
-            for(int m = 0; m < SPP_N_PARAMS; m++) {coef[m] = 0.0;}
+        /* Stage 2: Team-parallel Huber-IRLS Ridge-Phi_3 solve using shared SSOT Cholesky */
+        if(sh[50] > 0.5) {
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, SPP_N_FIT), [&](const int k) {
+                const double ux = u_fit_s[3*k + 0], uy = u_fit_s[3*k + 1], uz = u_fit_s[3*k + 2];
+                const double px[4] = {1.0, ux, ux*ux, ux*ux*ux};
+                const double py[4] = {1.0, uy, uy*uy, uy*uy*uy};
+                const double pz[4] = {1.0, uz, uz*uz, uz*uz*uz};
+                for(int m = 0; m < SPP_N_PARAMS; m++) {
+                    const int i = monos.i[m], j = monos.j[m], l = monos.k[m];
+                    G_all[(k * 3 + 0) * SPP_N_PARAMS + m] = (i >= 1) ? ((double)i * px[i - 1] * py[j] * pz[l]) : 0.0;
+                    G_all[(k * 3 + 1) * SPP_N_PARAMS + m] = (j >= 1) ? ((double)j * px[i] * py[j - 1] * pz[l]) : 0.0;
+                    G_all[(k * 3 + 2) * SPP_N_PARAMS + m] = (l >= 1) ? ((double)l * px[i] * py[j] * pz[l - 1]) : 0.0;
+                }
+            });
+            team.team_barrier();
+
+            for(int iter = 0; iter <= SPP_N_IRLS; iter++) {
+                Kokkos::parallel_for(Kokkos::TeamThreadRange(team, SPP_N_PARAMS), [&](const int m) {
+                    double rhs = 0.0;
+                    for(int n = 0; n < SPP_N_PARAMS; n++) {ATA[m * SPP_N_PARAMS + n] = 0.0;}
+                    for(int k = 0; k < SPP_N_FIT; k++) {
+                        const double wk = w_scr[k];
+                        for(int d = 0; d < 3; d++) {
+                            const double *grow = G_all + (k * 3 + d) * SPP_N_PARAMS;
+                            const double gm = grow[m];
+                            if(gm == 0.0) {continue;}
+                            const double wgm = wk * gm;
+                            rhs += wgm * a_fit_s[3*k + d];
+                            for(int n = 0; n <= m; n++) {ATA[m * SPP_N_PARAMS + n] += wgm * grow[n];}
+                        }
+                    }
+                    ATA[m * SPP_N_PARAMS + m] += (monos.deg[m] >= 3) ? SPP_RIDGE_HI : SPP_RIDGE_LO;
+                    ATy_scr[m] = rhs;
+                });
+                team.team_barrier();
+                Kokkos::parallel_for(Kokkos::TeamThreadRange(team, SPP_N_PARAMS), [&](const int m) {
+                    for(int n = m + 1; n < SPP_N_PARAMS; n++) {ATA[m * SPP_N_PARAMS + n] = ATA[n * SPP_N_PARAMS + m];}
+                });
+                team.team_barrier();
+
+                const bool chol_ok = ml_solve_spd_cholesky_team<SPP_N_PARAMS>(
+                    team, ATA, ATy_scr, rot_scr, y_scr, sh, /*cond_max=*/0.0);
+                if(!chol_ok) {
+                    Kokkos::single(Kokkos::PerTeam(team), [&]() {sh[52] = 0.0;});
+                    team.team_barrier();
+                    break;
+                }
+                if(iter == SPP_N_IRLS) {break;}
+
+                Kokkos::parallel_for(Kokkos::TeamThreadRange(team, SPP_N_FIT), [&](const int k) {
+                    double p0 = 0.0, p1 = 0.0, p2 = 0.0;
+                    const double *g0 = G_all + (k * 3 + 0) * SPP_N_PARAMS;
+                    const double *g1 = G_all + (k * 3 + 1) * SPP_N_PARAMS;
+                    const double *g2 = G_all + (k * 3 + 2) * SPP_N_PARAMS;
+                    for(int m = 0; m < SPP_N_PARAMS; m++) {
+                        const double cm = sh[m];
+                        p0 += g0[m] * cm; p1 += g1[m] * cm; p2 += g2[m] * cm;
+                    }
+                    const double rx = p0 - a_fit_s[3*k + 0], ry = p1 - a_fit_s[3*k + 1], rz = p2 - a_fit_s[3*k + 2];
+                    const double rn = sqrt(rx*rx + ry*ry + rz*rz);
+                    rn_scr[k] = rn;
+                    rn_s_scr[k] = rn;
+                });
+                team.team_barrier();
+                Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                    spp_sort_small(rn_s_scr, SPP_N_FIT);
+                    const double delta = fmax(1.345 * rn_s_scr[SPP_N_FIT / 2], 1.0e-12 * sh[51]);
+                    for(int k = 0; k < SPP_N_FIT; k++) {
+                        w_scr[k] = (rn_scr[k] <= delta) ? 1.0 : (delta / fmax(rn_scr[k], 1.0e-30));
+                    }
+                });
+                team.team_barrier();
+            }
+        }
+
+        /* Stage 3: Holdout gates & jerk fit (reading directly from scratch memory) */
+        Kokkos::single(Kokkos::PerTeam(team), [&]() {
+            SppPatchRes pr{};
+            const bool anchors_ok = (sh[50] > 0.5);
+            const bool fit_ok     = (sh[52] > 0.5);
+            const double *coef = sh;
             double phi0 = 0.0;
             bool accepted = false;
 
             if(!anchors_ok) {
                 pr.r_nan = 1;
-            } else if(!fit_phi3_huber_sp_dev(u_fit, a_fit, monos, G_all, ATA, Lmat, coef)) {
+            } else if(!fit_ok) {
                 pr.r_fit = 1;
             } else {
-                double rn_f[SPP_N_FIT], rn_h[SPP_N_HOLD], pn_h[SPP_N_HOLD];
+                double rn_h[SPP_N_HOLD], pn_h[SPP_N_HOLD];
                 double pred_h[SPP_N_HOLD][3], res_h[SPP_N_HOLD][3];
                 double a_bar[3] = {0.0, 0.0, 0.0};
 
                 for(int k = 0; k < SPP_N_FIT; k++) {
                     double psi_t = 0.0, ap_t[3], hp_t[6];
-                    eval_poly_and_derivs_sp_dev(u_fit[k], monos, coef, psi_t, ap_t, hp_t);
-                    const double rx = ap_t[0] - a_fit[k][0], ry = ap_t[1] - a_fit[k][1], rz = ap_t[2] - a_fit[k][2];
-                    rn_f[k] = sqrt(rx*rx + ry*ry + rz*rz);
+                    eval_poly_and_derivs_sp_dev(&u_fit_s[3*k], monos, coef, psi_t, ap_t, hp_t);
+                    const double rx = ap_t[0] - a_fit_s[3*k + 0], ry = ap_t[1] - a_fit_s[3*k + 1], rz = ap_t[2] - a_fit_s[3*k + 2];
+                    rn_s_scr[k] = sqrt(rx*rx + ry*ry + rz*rz);
                 }
                 for(int k = 0; k < SPP_N_HOLD; k++) {
                     double psi_t = 0.0, ap_t[3], hp_t[6];
-                    eval_poly_and_derivs_sp_dev(u_hold[k], monos, coef, psi_t, ap_t, hp_t);
+                    eval_poly_and_derivs_sp_dev(&u_hold_s[3*k], monos, coef, psi_t, ap_t, hp_t);
                     for(int d = 0; d < 3; d++) {
                         pred_h[k][d] = ap_t[d];
                         a_bar[d] += ap_t[d] / SPP_N_HOLD;
-                        res_h[k][d] = ap_t[d] - a_hold[k][d];
+                        res_h[k][d] = ap_t[d] - a_hold_s[3*k + d];
                     }
                     pn_h[k] = sqrt(pred_h[k][0]*pred_h[k][0] + pred_h[k][1]*pred_h[k][1] + pred_h[k][2]*pred_h[k][2]);
                     rn_h[k] = sqrt(res_h[k][0]*res_h[k][0] + res_h[k][1]*res_h[k][1] + res_h[k][2]*res_h[k][2]);
                 }
-                spp_sort_small(rn_f, SPP_N_FIT);
+                spp_sort_small(rn_s_scr, SPP_N_FIT);
                 double rn_h_s[SPP_N_HOLD];
                 for(int k = 0; k < SPP_N_HOLD; k++) {rn_h_s[k] = rn_h[k];}
                 spp_sort_small(rn_h_s, SPP_N_HOLD);
                 spp_sort_small(pn_h, SPP_N_HOLD);
 
                 const double a_scale = fmax(pn_h[SPP_N_HOLD / 2], 1.0e-30);
-                const double rel_fit = rn_f[SPP_N_FIT / 2] / a_scale;
+                const double rel_fit = rn_s_scr[SPP_N_FIT / 2] / a_scale;
                 const double rel_med = rn_h_s[SPP_N_HOLD / 2] / a_scale;
                 const double rel_max = rn_h_s[SPP_N_HOLD - 1] / a_scale;
                 const double gen_ratio = rel_med / fmax(rel_fit, 1.0e-4);
@@ -1524,7 +1386,7 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
                 double ss_tot = 1.0e-30;
                 for(int k = 0; k < SPP_N_HOLD; k++) {
                     if(k == worst) {continue;}
-                    const double xrow[4] = {1.0, u_hold[k][0], u_hold[k][1], u_hold[k][2]};
+                    const double xrow[4] = {1.0, u_hold_s[3*k + 0], u_hold_s[3*k + 1], u_hold_s[3*k + 2]};
                     for(int d = 0; d < 3; d++) {
                         bias[d] += res_h[k][d] / Kt;
                         ss_tot += res_h[k][d] * res_h[k][d];
@@ -1543,14 +1405,14 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
                 for(int d = 0; d < 3; d++) {
                     double rhs[4] = {XTr[0][d], XTr[1][d], XTr[2][d], XTr[3][d]};
                     double sol[4] = {0.0};
-                    if(!solve_spd_cholesky_dev(XTX, rhs, sol, 4, L4)) {ok_coh = false; break;}
+                    if(!ml_solve_spd_cholesky_serial<4>(XTX, rhs, sol, L4)) {ok_coh = false; break;}
                     for(int a = 0; a < 4; a++) {coh_c[a][d] = sol[a];}
                 }
                 double ss_lin = 0.0;
                 if(ok_coh) {
                     for(int k = 0; k < SPP_N_HOLD; k++) {
                         if(k == worst) {continue;}
-                        const double xrow[4] = {1.0, u_hold[k][0], u_hold[k][1], u_hold[k][2]};
+                        const double xrow[4] = {1.0, u_hold_s[3*k + 0], u_hold_s[3*k + 1], u_hold_s[3*k + 2]};
                         for(int d = 0; d < 3; d++) {
                             double v = 0.0;
                             for(int a = 0; a < 4; a++) {v += xrow[a] * coh_c[a][d];}
@@ -1572,14 +1434,14 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
                 double phi0_arr[SPP_N_FIT], phi_abs[SPP_N_HOLD], phi_err[SPP_N_HOLD];
                 for(int k = 0; k < SPP_N_FIT; k++) {
                     double psi = 0.0, ap_t[3], hp_t[6];
-                    eval_poly_and_derivs_sp_dev(u_fit[k], monos, coef, psi, ap_t, hp_t);
+                    eval_poly_and_derivs_sp_dev(&u_fit_s[3*k], monos, coef, psi, ap_t, hp_t);
                     phi0_arr[k] = sub_d_anch(a_off + k).phi + pm.half_dx * psi;
                 }
                 spp_sort_small(phi0_arr, SPP_N_FIT);
                 phi0 = 0.5 * (phi0_arr[SPP_N_FIT / 2 - 1] + phi0_arr[SPP_N_FIT / 2]);
                 for(int k = 0; k < SPP_N_HOLD; k++) {
                     double psi = 0.0, ap_t[3], hp_t[6];
-                    eval_poly_and_derivs_sp_dev(u_hold[k], monos, coef, psi, ap_t, hp_t);
+                    eval_poly_and_derivs_sp_dev(&u_hold_s[3*k], monos, coef, psi, ap_t, hp_t);
                     const double pred_phi = phi0 - pm.half_dx * psi;
                     const double true_phi = sub_d_anch(a_off + SPP_N_FIT + k).phi;
                     phi_err[k] = fabs(pred_phi - true_phi);
@@ -1597,7 +1459,7 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
                 for(int k = 0; k < SPP_N_HOLD; k++) {
                     const SppAnchorRec &ar = sub_d_anch(a_off + SPP_N_FIT + k);
                     double psi_t = 0.0, ap_t[3], hp[6];
-                    eval_poly_and_derivs_sp_dev(u_hold[k], monos, coef, psi_t, ap_t, hp);
+                    eval_poly_and_derivs_sp_dev(&u_hold_s[3*k], monos, coef, psi_t, ap_t, hp);
                     t_pred_n[k] = sqrt(hp[0]*hp[0] + hp[1]*hp[1] + hp[2]*hp[2] +
                                        2.0*(hp[3]*hp[3] + hp[4]*hp[4] + hp[5]*hp[5])) * pm.inv_half;
                     t_anch_n[k] = sqrt(ar.tid[0]*ar.tid[0] + ar.tid[1]*ar.tid[1] + ar.tid[2]*ar.tid[2] +
@@ -1623,11 +1485,11 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
                         if(h_s != has_any_sink) {p_sink = false; break;}
                         if(has_any_sink) {
                             double drel[3];
-                            spp_min_image_dev(ar.pos, a0.pos, box_x, box_y, box_z, is_periodic, drel);
+                            ml_min_image_dev(ar.pos, a0.pos, bgeom, drel);
                             double px = a0.xyz_sink[0] - drel[0], py = a0.xyz_sink[1] - drel[1], pz = a0.xyz_sink[2] - drel[2];
-                            spp_wrap_3d_dev(px, py, pz, box_x, box_y, box_z, is_periodic);
+                            ml_wrap_3d_dev(px, py, pz, bgeom);
                             double ex = px - ar.xyz_sink[0], ey = py - ar.xyz_sink[1], ez = pz - ar.xyz_sink[2];
-                            spp_wrap_3d_dev(ex, ey, ez, box_x, box_y, box_z, is_periodic);
+                            ml_wrap_3d_dev(ex, ey, ez, bgeom);
                             if(sqrt(ex*ex + ey*ey + ez*ez) > 0.01 * a0.d_sink) {p_sink = false; break;}
                         }
                     }
@@ -1676,7 +1538,7 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
                 const double j_rms = sqrt(fmax(j_rms2 / (double)SPP_N_FIT, 1.0e-30));
                 for(int a = 0; a < SPP_N_FIT; a++) {
                     const SppAnchorRec &ar = sub_d_anch(a_off + a);
-                    const double b4[4] = {1.0, u_fit[a][0], u_fit[a][1], u_fit[a][2]};
+                    const double b4[4] = {1.0, u_fit_s[3*a + 0], u_fit_s[3*a + 1], u_fit_s[3*a + 2]};
                     const double dv[3] = {ar.vel[0] - v_bar[0], ar.vel[1] - v_bar[1], ar.vel[2] - v_bar[2]};
                     const double Tv[3] = {
                         ar.tid[0]*dv[0] + ar.tid[3]*dv[1] + ar.tid[4]*dv[2],
@@ -1725,7 +1587,7 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
                         const double dv[3] = {ar.vel[0] - v_bar[0], ar.vel[1] - v_bar[1], ar.vel[2] - v_bar[2]};
                         /* Score holdout using the EXACT SAME fitted tidal tensor H_pred that target synthesis uses. */
                         double psi_j = 0.0, ap_j[3], hp_j[6];
-                        eval_poly_and_derivs_sp_dev(u_hold[h], monos, coef, psi_j, ap_j, hp_j);
+                        eval_poly_and_derivs_sp_dev(&u_hold_s[3*h], monos, coef, psi_j, ap_j, hp_j);
                         const double th[6] = {
                             hp_j[0]*pm.inv_half, hp_j[1]*pm.inv_half, hp_j[2]*pm.inv_half,
                             hp_j[3]*pm.inv_half, hp_j[4]*pm.inv_half, hp_j[5]*pm.inv_half
@@ -1737,8 +1599,8 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
                         };
                         double dj2 = 0.0;
                         for(int q = 0; q < 3; q++) {
-                            const double jp = j_coef[q][0] + j_coef[q][1]*u_hold[h][0]
-                                            + j_coef[q][2]*u_hold[h][1] + j_coef[q][3]*u_hold[h][2] + Tv[q];
+                            const double jp = j_coef[q][0] + j_coef[q][1]*u_hold_s[3*h + 0]
+                                            + j_coef[q][2]*u_hold_s[3*h + 1] + j_coef[q][3]*u_hold_s[3*h + 2] + Tv[q];
                             const double d = jp - ar.jerk[q];
                             dj2 += d * d;
                         }
@@ -1758,7 +1620,7 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
             pr.jerk_ok = jerk_ok;
             sub_d_res(p) = pr;
 
-            for(int m = 0; m < SPP_N_PARAMS; m++) {sh[m] = coef[m];}
+            /* sh[0..SPP_N_PARAMS-1] already holds coef from ml_solve_spd_cholesky_team */
             sh[19] = phi0;
             for(int q = 0; q < 3; q++)
                 for(int r = 0; r < 4; r++)
@@ -1780,7 +1642,7 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
             Kokkos::parallel_for(Kokkos::TeamThreadRange(team, pm.skip_cnt), [&](const int k) {
                 const SppTargetIn &ti = sub_d_tin(pm.skip_off + k);
                 double d[3];
-                spp_min_image_dev(ti.pos, pm.ctr, box_x, box_y, box_z, is_periodic, d);
+                ml_min_image_dev(ti.pos, pm.ctr, bgeom, d);
                 const double u[3] = {d[0]*pm.inv_half, d[1]*pm.inv_half, d[2]*pm.inv_half};
                 SppTargetOut to{};
 #if SPP_SHADOW_ONLY
@@ -1815,9 +1677,9 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
                 }
                 if(sh[38] < 1.0e29) {
                     double drel[3];
-                    spp_min_image_dev(ti.pos, x0_s, box_x, box_y, box_z, is_periodic, drel);
+                    ml_min_image_dev(ti.pos, x0_s, bgeom, drel);
                     double dx = sh[39] - drel[0], dy = sh[40] - drel[1], dz = sh[41] - drel[2];
-                    spp_wrap_3d_dev(dx, dy, dz, box_x, box_y, box_z, is_periodic);
+                    ml_wrap_3d_dev(dx, dy, dz, bgeom);
                     to.xyz_sink[0] = dx; to.xyz_sink[1] = dy; to.xyz_sink[2] = dz;
                     to.d_sink = sqrt(dx*dx + dy*dy + dz*dz);
                 } else {

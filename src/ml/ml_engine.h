@@ -22,7 +22,7 @@
 #define KOKKOS_INLINE_FUNCTION inline
 #endif
 
-#if defined(ML_SHARED_FIELD_PATCHES) || defined(ML_SFP_SPARSE_POISSON) || defined(ML_SFP_SPARSE_SHADOW) || defined(ML_DEEP_ORBIT) || defined(ML_NEURAL_POTENTIAL) || defined(ML_NBODY_ACCELERATION)
+#if defined(ML_SHARED_FIELD_PATCHES) || defined(ML_SFP_SPARSE_POISSON) || defined(ML_DEEP_ORBIT) || defined(ML_NEURAL_POTENTIAL) || defined(ML_NBODY_ACCELERATION)
 
 constexpr int ML_MLP_IN      = 3;
 constexpr int ML_MLP_H1      = 16;
@@ -221,6 +221,33 @@ void ml_engine_init(void);
 void ml_engine_release_device_pools(void);
 void ml_engine_finalize(void);
 
+/* Host-bound idle-GPU phase IDs where queued ML training tasks may be safely dispatched
+ * onto the secondary stream without contending with foreground production GPU kernels. */
+enum MlIdlePhase : int {
+    ML_IDLE_PHASE_DOMAIN    = 0,
+    ML_IDLE_PHASE_TREEBUILD = 1,
+    ML_IDLE_PHASE_TIMESTEP  = 2,
+    ML_IDLE_PHASE_EXPLICIT  = 3
+};
+
+/* Enqueue a bounded training task for slot_id (0..ML_ENGINE_MAX_SLOTS-1) without launching
+ * any GPU kernel. Overwrites any older stale queued task for the same slot. */
+void ml_engine_enqueue_train_task(int slot_id,
+                                  const MLForceSample *h_samples, int n_samples,
+                                  const double ctr[3], const double v_ctr[3], const double a0[3],
+                                  double r_scale, double a_scale,
+                                  int n_adam_steps, double lr, double holdout_tol,
+                                  bool warm_start);
+
+/* Dispatch at most one queued training task onto the secondary stream if the training stream
+ * is free AND the primary GPU execution space is idle (verified via primary-stream event query).
+ * Safe to call at verified host-bound idle-GPU phases (domain decomp, treebuild, find_timesteps). */
+bool ml_engine_dispatch_idle_tasks(int phase_id);
+
+/* Install an MPI-broadcast published model into slot_id on non-owner ranks so every rank
+ * evaluates the exact same force operator for every peak. */
+void ml_engine_install_broadcast_model(int slot_id, const MLNeuralPotential &model);
+
 /* Submit an asynchronous on-device training job for slot_id (0..ML_ENGINE_MAX_SLOTS-1).
  * Copies n_samples into the engine-owned immutable device ring and enqueues n_adam_steps
  * of batched on-device Adam + on-device holdout evaluation on the non-blocking training stream.
@@ -233,7 +260,7 @@ bool ml_engine_submit_async_train(int slot_id,
                                   bool warm_start);
 
 /* Non-blocking poll of the async training stream: if complete and holdout passed, swaps the
- * double-buffered model slot atomically and returns true. Never fences or stalls! */
+ * double-buffered model slot atomically and returns true. Never fences the primary stream! */
 bool ml_engine_poll_and_publish(void);
 
 /* Blocking fence of the async training stream (used only in unit tests or explicit sync points). */
@@ -252,6 +279,7 @@ void ml_engine_self_test_autodiff(double &max_grad_err, double &max_hess_err);
 
 static inline void ml_engine_init(void) {}
 static inline void ml_engine_finalize(void) {}
+static inline bool ml_engine_dispatch_idle_tasks(int) {return false;}
 
 #endif /* any ML_* flag */
 
