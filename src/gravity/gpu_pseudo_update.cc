@@ -1096,17 +1096,16 @@ static int let_ring_ensure_slot(int idx, size_t wire_bytes, size_t nblocks)
 
 extern "C" int gpu_let_install_ring_trim_if_idle(void)
 {
-    int trimmed = gpu_let_leaf_cache_pool_trim_if_idle();
     if(g_let_ring.acquiring || g_let_ring.slot[0].sync_borrowed) {
-        return trimmed;
+        return 0;
     }
     const bool any_alloc =
         (g_let_ring.slot[0].dev_wire || g_let_ring.slot[0].dev_blk || g_let_ring.slot[0].dev_bad);
-    if(!any_alloc) {return trimmed;}
+    if(!any_alloc) {return 0;}
     try {
         Kokkos::DefaultExecutionSpace().fence(g_let_ring_fence_lbl);
     } catch(...) {
-        return trimmed;
+        return 0;
     }
     let_ring_free_slot_bufs_unfenced(g_let_ring.slot[0]);
     return 1;
@@ -1116,7 +1115,6 @@ extern "C" void gpu_let_install_ring_release(void)
 {
     g_let_ring.closed = 1;
     let_ring_free_slot_bufs_unfenced(g_let_ring.slot[0]);
-    (void) gpu_let_leaf_cache_pool_trim_if_idle();
 }
 
 extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_t recv_bytes,
