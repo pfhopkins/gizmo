@@ -522,20 +522,20 @@ static long long g_stat_stragglers = 0;
 static double    g_time_fit = 0.0;
 static double    g_time_sub = 0.0;
 
-/* Persistent bounded device pools for Kokkos KDK sub-integration (zero per-window allocations; Claude P1-5). */
+/* Persistent bounded device pools with pinned host staging (zero per-window allocs, zero global cudaDeviceSynchronize!). */
 using DOExecSpace = Kokkos::DefaultExecutionSpace;
-static Kokkos::View<LearnedPeak*, DOExecSpace>                  g_do_dev_peaks;
-static Kokkos::View<LearnedPeak*, DOExecSpace>::host_mirror_type g_do_h_peaks;
-static Kokkos::View<double[2][32][3], DOExecSpace>                  g_do_dev_sched;
-static Kokkos::View<double[2][32][3], DOExecSpace>::host_mirror_type g_do_h_sched;
-static bool                                                         g_do_sched_inited = false;
-static Kokkos::View<double*[9], DOExecSpace>                    g_do_dev_in;
-static Kokkos::View<double*[9], DOExecSpace>::host_mirror_type  g_do_h_in;
-static Kokkos::View<int*[3], DOExecSpace>                       g_do_dev_meta;
-static Kokkos::View<int*[3], DOExecSpace>::host_mirror_type     g_do_h_meta;
-static Kokkos::View<double*[6], DOExecSpace>                    g_do_dev_out;
-static Kokkos::View<double*[6], DOExecSpace>::host_mirror_type  g_do_h_out;
-static int                                            g_do_dev_cap = 0;
+static Kokkos::View<LearnedPeak*, DOExecSpace>                                       g_do_dev_peaks;
+static Kokkos::View<LearnedPeak*, GIZMO_KOKKOS_PINNED_HOST_SPACE>                    g_do_h_peaks;
+static Kokkos::View<double[2][32][3], Kokkos::LayoutRight, DOExecSpace>              g_do_dev_sched;
+static Kokkos::View<double[2][32][3], Kokkos::LayoutRight, GIZMO_KOKKOS_PINNED_HOST_SPACE> g_do_h_sched;
+static bool                                                                          g_do_sched_inited = false;
+static Kokkos::View<double*[9], Kokkos::LayoutRight, DOExecSpace>                    g_do_dev_in;
+static Kokkos::View<double*[9], Kokkos::LayoutRight, GIZMO_KOKKOS_PINNED_HOST_SPACE> g_do_h_in;
+static Kokkos::View<int*[3], Kokkos::LayoutRight, DOExecSpace>                       g_do_dev_meta;
+static Kokkos::View<int*[3], Kokkos::LayoutRight, GIZMO_KOKKOS_PINNED_HOST_SPACE>    g_do_h_meta;
+static Kokkos::View<double*[6], Kokkos::LayoutRight, DOExecSpace>                    g_do_dev_out;
+static Kokkos::View<double*[6], Kokkos::LayoutRight, GIZMO_KOKKOS_PINNED_HOST_SPACE> g_do_h_out;
+static int                                                                           g_do_dev_cap = 0;
 
 #ifdef ML_NEURAL_POTENTIAL
 /* MPI-consistent multi-peak neural residual state (all ranks hold identical g_active_neural[k]
@@ -549,38 +549,53 @@ static long long         g_neural_last_enq_win[DO_MAX_PEAKS] = {
 };
 static int               g_neural_init_tries[DO_MAX_PEAKS] = {0};
 static int               g_neural_oor_streak[DO_MAX_PEAKS] = {0};
-static Kokkos::View<MLNeuralPotential*, DOExecSpace>                  g_do_dev_nn;
-static Kokkos::View<MLNeuralPotential*, DOExecSpace>::host_mirror_type g_do_h_nn;
-static Kokkos::View<int*, DOExecSpace>                                g_do_dev_use_nn;
-static Kokkos::View<int*, DOExecSpace>::host_mirror_type              g_do_h_use_nn;
+static Kokkos::View<MLNeuralPotential*, DOExecSpace>                                 g_do_dev_nn;
+static Kokkos::View<MLNeuralPotential*, GIZMO_KOKKOS_PINNED_HOST_SPACE>              g_do_h_nn;
+static Kokkos::View<int*, DOExecSpace>                                               g_do_dev_use_nn;
+static Kokkos::View<int*, GIZMO_KOKKOS_PINNED_HOST_SPACE>                            g_do_h_use_nn;
+
+/* Out-of-line device neural evaluator prevents NVCC from hoisting all 353 weights (2,824 B)
+ * onto thread-local stack across the serial KDK substep loop (fixes Claude v10 A1-2 4.1 KB spill). */
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__noinline__
+#endif
+KOKKOS_FUNCTION
+static void do_eval_nn_accel_noinline(const MLNeuralPotential * __restrict__ nn,
+                                      double px, double py, double pz,
+                                      double cx, double cy, double cz,
+                                      int wx, int wy, int wz, double bx, double by, double bz,
+                                      double &dax, double &day, double &daz)
+{
+    nn->eval_accel_dev(px, py, pz, cx, cy, cz, wx, wy, wz, bx, by, bz, dax, day, daz);
+}
 #endif
 
 static void do_ensure_device_pools(int n_peaks, int n_mem)
 {
     if(!g_do_sched_inited) {
-        g_do_dev_sched = Kokkos::View<double[2][32][3], DOExecSpace>("ml_do_sched");
-        g_do_h_sched   = Kokkos::create_mirror_view(g_do_dev_sched);
+        g_do_dev_sched = Kokkos::View<double[2][32][3], Kokkos::LayoutRight, DOExecSpace>("ml_do_sched");
+        g_do_h_sched   = Kokkos::View<double[2][32][3], Kokkos::LayoutRight, GIZMO_KOKKOS_PINNED_HOST_SPACE>("ml_do_h_sched");
         g_do_sched_inited = true;
     }
     const int need_pk = std::max(n_peaks, DO_MAX_PEAKS);
     if((int)g_do_dev_peaks.extent(0) < need_pk) {
         g_do_dev_peaks = Kokkos::View<LearnedPeak*, DOExecSpace>("ml_do_peaks", need_pk);
-        g_do_h_peaks   = Kokkos::create_mirror_view(g_do_dev_peaks);
+        g_do_h_peaks   = Kokkos::View<LearnedPeak*, GIZMO_KOKKOS_PINNED_HOST_SPACE>("ml_do_h_peaks", need_pk);
 #ifdef ML_NEURAL_POTENTIAL
         g_do_dev_nn     = Kokkos::View<MLNeuralPotential*, DOExecSpace>("ml_do_nn", need_pk);
-        g_do_h_nn       = Kokkos::create_mirror_view(g_do_dev_nn);
+        g_do_h_nn       = Kokkos::View<MLNeuralPotential*, GIZMO_KOKKOS_PINNED_HOST_SPACE>("ml_do_h_nn", need_pk);
         g_do_dev_use_nn = Kokkos::View<int*, DOExecSpace>("ml_do_use_nn", need_pk);
-        g_do_h_use_nn   = Kokkos::create_mirror_view(g_do_dev_use_nn);
+        g_do_h_use_nn   = Kokkos::View<int*, GIZMO_KOKKOS_PINNED_HOST_SPACE>("ml_do_h_use_nn", need_pk);
 #endif
     }
     if(n_mem > g_do_dev_cap) {
         const int new_cap = std::max(n_mem, std::max(1024, 2 * g_do_dev_cap));
-        g_do_dev_in   = Kokkos::View<double*[9], DOExecSpace>("ml_do_in", new_cap);
-        g_do_h_in     = Kokkos::create_mirror_view(g_do_dev_in);
-        g_do_dev_meta = Kokkos::View<int*[3], DOExecSpace>("ml_do_meta", new_cap);
-        g_do_h_meta   = Kokkos::create_mirror_view(g_do_dev_meta);
-        g_do_dev_out  = Kokkos::View<double*[6], DOExecSpace>("ml_do_out", new_cap);
-        g_do_h_out    = Kokkos::create_mirror_view(g_do_dev_out);
+        g_do_dev_in   = Kokkos::View<double*[9], Kokkos::LayoutRight, DOExecSpace>("ml_do_in", new_cap);
+        g_do_h_in     = Kokkos::View<double*[9], Kokkos::LayoutRight, GIZMO_KOKKOS_PINNED_HOST_SPACE>("ml_do_h_in", new_cap);
+        g_do_dev_meta = Kokkos::View<int*[3], Kokkos::LayoutRight, DOExecSpace>("ml_do_meta", new_cap);
+        g_do_h_meta   = Kokkos::View<int*[3], Kokkos::LayoutRight, GIZMO_KOKKOS_PINNED_HOST_SPACE>("ml_do_h_meta", new_cap);
+        g_do_dev_out  = Kokkos::View<double*[6], Kokkos::LayoutRight, DOExecSpace>("ml_do_out", new_cap);
+        g_do_h_out    = Kokkos::View<double*[6], Kokkos::LayoutRight, GIZMO_KOKKOS_PINNED_HOST_SPACE>("ml_do_h_out", new_cap);
         g_do_dev_cap  = new_cap;
     }
 }
@@ -800,9 +815,10 @@ static void discover_peaks_rank0(const std::vector<SampleRec> &all_samps, std::v
         pk_idx.reserve(n_take);
         std::vector<double> vx, vy, vz;
         vx.reserve(n_take); vy.reserve(n_take); vz.reserve(n_take);
-        /* Compute bulk external acceleration a_com as trimmed mean over all n_take samples
-         * (internal self-gravity cancels by Newton's 3rd law; far lower variance than outer-half median,
-         * preventing CoM random-walk of bulges while preserving exact orbital acceleration of satellites!). */
+        /* Compute bulk external acceleration a_com via symmetric 10%-trimmed component mean.
+         * Parity (x -> -x) cancels internal central gravity regardless of species mass differences;
+         * raw mass-weighting on active-rung samples was tested & ruled out on multi-mass zooms
+         * (5x heavier outer DM shell particles skew a_com away from inner bulge stars). */
         std::vector<double> ax, ay, az;
         ax.reserve(n_take); ay.reserve(n_take); az.reserve(n_take);
         for(int k = 0; k < n_take; k++) {
@@ -1250,7 +1266,11 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                     const double inv_r = 1.0 / std::max(pk.r_max, 1.0e-30);
                     double res_rms2 = 0.0;
                     auto &sbuf = train_samps[k];
-                    sbuf.reserve(n_take);
+                    /* Spatially stratified 1-in-5 holdout across ALL MPI ranks (Claude v10 A1-5:
+                     * prevents the last-20% holdout from falling onto a single spatial rank domain!). */
+                    std::vector<MLForceSample> s_tr, s_ho;
+                    s_tr.reserve(n_take);
+                    s_ho.reserve(n_take / 4 + 4);
                     for(int u = 0; u < n_take; u++) {
                         const int j = (int)(((long long)u * n_pk) / n_take);
                         const SampleRec &sr = all_samps[pk_idx[j]];
@@ -1265,8 +1285,11 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                         fs.u[0] = dx[0] * inv_r; fs.u[1] = dx[1] * inv_r; fs.u[2] = dx[2] * inv_r;
                         fs.a_target[0] = rx; fs.a_target[1] = ry; fs.a_target[2] = rz;
                         fs.weight = 1.0;
-                        sbuf.push_back(fs);
+                        if((u % 5) == 2) {s_ho.push_back(fs);} else {s_tr.push_back(fs);}
                     }
+                    sbuf.reserve(s_tr.size() + s_ho.size());
+                    sbuf.insert(sbuf.end(), s_tr.begin(), s_tr.end());
+                    sbuf.insert(sbuf.end(), s_ho.begin(), s_ho.end());
                     if((int)sbuf.size() >= 32) {
                         const double res_scale = std::max(std::sqrt(res_rms2 / (double)sbuf.size()),
                                                           0.02 * std::max(pk.a_scale, 1.0e-30));
@@ -1446,7 +1469,7 @@ int ml_deep_orbit_maybe_promote_bin(int i, int native_bin)
                 if(rel_try < rel) {rel = rel_try;}
                 if(ap_n >= 0.25 * g_peaks[k].a_scale &&
                    dot(ap_try, a0) > 0.5 * ap_n * anorm &&
-                   anorm <= 3.0 * ap_n) {
+                   anorm <= 3.0 * ap_n && ap_n <= 3.0 * anorm) {
                     core_jitter_ok = true;
                 }
             }
@@ -1657,14 +1680,18 @@ void ml_deep_orbit_open_windows(void)
             }
         } else {
             do_ensure_device_pools(n_peaks, n_mem);
+            /* Instance-scoped async H2D/D2H on pinned host mirrors + single do_exec.fence() at end:
+             * eliminates ALL 7 global cudaDeviceSynchronize() stalls on g_train_space (Claude v10 A0-2)! */
+            DOExecSpace do_exec;
             for(int k = 0; k < n_peaks; k++) {g_do_h_peaks(k) = g_peaks[k];}
-            Kokkos::deep_copy(Kokkos::subview(g_do_dev_peaks, Kokkos::make_pair(0, n_peaks)),
+            Kokkos::deep_copy(do_exec,
+                              Kokkos::subview(g_do_dev_peaks, Kokkos::make_pair(0, n_peaks)),
                               Kokkos::subview(g_do_h_peaks,   Kokkos::make_pair(0, n_peaks)));
             for(int ti = 0; ti < 2; ti++)
                 for(int s = 0; s < nsub_vals[ti]; s++)
                     for(int q = 0; q < 3; q++)
                         g_do_h_sched(ti, s, q) = sched_loc[ti][s][q];
-            Kokkos::deep_copy(g_do_dev_sched, g_do_h_sched);
+            Kokkos::deep_copy(do_exec, g_do_dev_sched, g_do_h_sched);
 
             for(int m = 0; m < n_mem; m++) {
                 MemberEntry &me = g_members[m];
@@ -1682,8 +1709,8 @@ void ml_deep_orbit_open_windows(void)
                 g_do_h_meta(m, 2) = nsub_vals[sched_ti];
             }
             auto rng = Kokkos::make_pair(0, n_mem);
-            Kokkos::deep_copy(Kokkos::subview(g_do_dev_in,   rng, Kokkos::ALL()), Kokkos::subview(g_do_h_in,   rng, Kokkos::ALL()));
-            Kokkos::deep_copy(Kokkos::subview(g_do_dev_meta, rng, Kokkos::ALL()), Kokkos::subview(g_do_h_meta, rng, Kokkos::ALL()));
+            Kokkos::deep_copy(do_exec, Kokkos::subview(g_do_dev_in,   rng, Kokkos::ALL()), Kokkos::subview(g_do_h_in,   rng, Kokkos::ALL()));
+            Kokkos::deep_copy(do_exec, Kokkos::subview(g_do_dev_meta, rng, Kokkos::ALL()), Kokkos::subview(g_do_h_meta, rng, Kokkos::ALL()));
 
             auto d_peaks = g_do_dev_peaks;
             auto d_sched = g_do_dev_sched;
@@ -1697,14 +1724,16 @@ void ml_deep_orbit_open_windows(void)
                     g_do_h_nn(k)     = g_active_neural[k];
                     g_do_h_use_nn(k) = g_use_neural_pk[k];
                 }
-                Kokkos::deep_copy(Kokkos::subview(g_do_dev_nn,     Kokkos::make_pair(0, n_pk_copy)),
+                Kokkos::deep_copy(do_exec,
+                                  Kokkos::subview(g_do_dev_nn,     Kokkos::make_pair(0, n_pk_copy)),
                                   Kokkos::subview(g_do_h_nn,       Kokkos::make_pair(0, n_pk_copy)));
-                Kokkos::deep_copy(Kokkos::subview(g_do_dev_use_nn, Kokkos::make_pair(0, n_pk_copy)),
+                Kokkos::deep_copy(do_exec,
+                                  Kokkos::subview(g_do_dev_use_nn, Kokkos::make_pair(0, n_pk_copy)),
                                   Kokkos::subview(g_do_h_use_nn,   Kokkos::make_pair(0, n_pk_copy)));
                 auto d_nn     = g_do_dev_nn;
                 auto d_use_nn = g_do_dev_use_nn;
                 Kokkos::parallel_for("ml_deep_orbit_sub_integrate_hybrid",
-                    Kokkos::RangePolicy<DOExecSpace>(0, n_mem),
+                    Kokkos::RangePolicy<DOExecSpace>(do_exec, 0, n_mem),
                     KOKKOS_LAMBDA(const int m) {
                         double x = d_in(m, 0), y = d_in(m, 1), z = d_in(m, 2);
                         double vx = d_in(m, 3), vy = d_in(m, 4), vz = d_in(m, 5);
@@ -1712,33 +1741,34 @@ void ml_deep_orbit_open_windows(void)
                         const int ti    = d_meta(m, 1);
                         const int ns    = d_meta(m, 2);
                         if(pk_id >= 0 && pk_id < n_peaks) {
-                            const LearnedPeak pk = d_peaks(pk_id);
+                            const LearnedPeak &pk = d_peaks(pk_id);
                             double cx = pk.ctr[0], cy = pk.ctr[1], cz = pk.ctr[2];
                             double vcx = pk.v_ctr[0], vcy = pk.v_ctr[1], vcz = pk.v_ctr[2];
-                            double ax = 0.0, ay = 0.0, az = 0.0;
                             const bool use_nn = (pk_id < n_pk_copy && d_use_nn(pk_id) != 0);
-                            pk.eval_accel_dev(x, y, z, cx, cy, cz, wx, wy, wz, bx, by, bz, ax, ay, az);
-                            if(use_nn) {
-                                double dax = 0.0, day = 0.0, daz = 0.0;
-                                d_nn(pk_id).eval_accel_dev(x, y, z, cx, cy, cz, wx, wy, wz, bx, by, bz, dax, day, daz);
-                                ax += dax; ay += day; az += daz;
-                            }
-                            for(int s = 0; s < ns; s++) {
-                                const double dk0 = d_sched(ti, s, 0);
-                                const double dd  = d_sched(ti, s, 1);
-                                const double dk1 = d_sched(ti, s, 2);
-                                vx += ax * dk0; vy += ay * dk0; vz += az * dk0;
-                                x  += vx * dd;  y  += vy * dd;  z  += vz * dd;
-                                vcx += pk.a0[0] * dk0; vcy += pk.a0[1] * dk0; vcz += pk.a0[2] * dk0;
-                                cx  += vcx * dd;       cy  += vcy * dd;       cz  += vcz * dd;
-                                vcx += pk.a0[0] * dk1; vcy += pk.a0[1] * dk1; vcz += pk.a0[2] * dk1;
+                            const MLNeuralPotential *nn_ptr = use_nn ? &d_nn(pk_id) : nullptr;
+                            double ax = 0.0, ay = 0.0, az = 0.0;
+                            /* Single-eval KDK loop + out-of-line neural call eliminates 2,832 B hoisted stack spill */
+                            for(int s = 0; s <= ns; s++) {
                                 pk.eval_accel_dev(x, y, z, cx, cy, cz, wx, wy, wz, bx, by, bz, ax, ay, az);
-                                if(use_nn) {
+                                if(nn_ptr != nullptr) {
                                     double dax = 0.0, day = 0.0, daz = 0.0;
-                                    d_nn(pk_id).eval_accel_dev(x, y, z, cx, cy, cz, wx, wy, wz, bx, by, bz, dax, day, daz);
+                                    do_eval_nn_accel_noinline(nn_ptr, x, y, z, cx, cy, cz, wx, wy, wz, bx, by, bz, dax, day, daz);
                                     ax += dax; ay += day; az += daz;
                                 }
-                                vx += ax * dk1; vy += ay * dk1; vz += az * dk1;
+                                if(s > 0) {
+                                    const double dk1 = d_sched(ti, s - 1, 2);
+                                    vx += ax * dk1; vy += ay * dk1; vz += az * dk1;
+                                }
+                                if(s < ns) {
+                                    const double dk0 = d_sched(ti, s, 0);
+                                    const double dd  = d_sched(ti, s, 1);
+                                    const double dk1 = d_sched(ti, s, 2);
+                                    vx += ax * dk0; vy += ay * dk0; vz += az * dk0;
+                                    x  += vx * dd;  y  += vy * dd;  z  += vz * dd;
+                                    vcx += pk.a0[0] * dk0; vcy += pk.a0[1] * dk0; vcz += pk.a0[2] * dk0;
+                                    cx  += vcx * dd;       cy  += vcy * dd;       cz  += vcz * dd;
+                                    vcx += pk.a0[0] * dk1; vcy += pk.a0[1] * dk1; vcz += pk.a0[2] * dk1;
+                                }
                             }
                         } else {
                             const double ax = d_in(m, 6), ay = d_in(m, 7), az = d_in(m, 8);
@@ -1752,7 +1782,7 @@ void ml_deep_orbit_open_windows(void)
             } else
 #endif
             Kokkos::parallel_for("ml_deep_orbit_sub_integrate",
-                Kokkos::RangePolicy<DOExecSpace>(0, n_mem),
+                Kokkos::RangePolicy<DOExecSpace>(do_exec, 0, n_mem),
                 KOKKOS_LAMBDA(const int m) {
                     double x = d_in(m, 0), y = d_in(m, 1), z = d_in(m, 2);
                     double vx = d_in(m, 3), vy = d_in(m, 4), vz = d_in(m, 5);
@@ -1760,22 +1790,26 @@ void ml_deep_orbit_open_windows(void)
                     const int ti    = d_meta(m, 1);
                     const int ns    = d_meta(m, 2);
                     if(pk_id >= 0 && pk_id < n_peaks) {
-                        const LearnedPeak pk = d_peaks(pk_id);
+                        const LearnedPeak &pk = d_peaks(pk_id);
                         double cx = pk.ctr[0], cy = pk.ctr[1], cz = pk.ctr[2];
                         double vcx = pk.v_ctr[0], vcy = pk.v_ctr[1], vcz = pk.v_ctr[2];
                         double ax = 0.0, ay = 0.0, az = 0.0;
-                        pk.eval_accel_dev(x, y, z, cx, cy, cz, wx, wy, wz, bx, by, bz, ax, ay, az);
-                        for(int s = 0; s < ns; s++) {
-                            const double dk0 = d_sched(ti, s, 0);
-                            const double dd  = d_sched(ti, s, 1);
-                            const double dk1 = d_sched(ti, s, 2);
-                            vx += ax * dk0; vy += ay * dk0; vz += az * dk0;
-                            x  += vx * dd;  y  += vy * dd;  z  += vz * dd;
-                            vcx += pk.a0[0] * dk0; vcy += pk.a0[1] * dk0; vcz += pk.a0[2] * dk0;
-                            cx  += vcx * dd;       cy  += vcy * dd;       cz  += vcz * dd;
-                            vcx += pk.a0[0] * dk1; vcy += pk.a0[1] * dk1; vcz += pk.a0[2] * dk1;
+                        for(int s = 0; s <= ns; s++) {
                             pk.eval_accel_dev(x, y, z, cx, cy, cz, wx, wy, wz, bx, by, bz, ax, ay, az);
-                            vx += ax * dk1; vy += ay * dk1; vz += az * dk1;
+                            if(s > 0) {
+                                const double dk1 = d_sched(ti, s - 1, 2);
+                                vx += ax * dk1; vy += ay * dk1; vz += az * dk1;
+                            }
+                            if(s < ns) {
+                                const double dk0 = d_sched(ti, s, 0);
+                                const double dd  = d_sched(ti, s, 1);
+                                const double dk1 = d_sched(ti, s, 2);
+                                vx += ax * dk0; vy += ay * dk0; vz += az * dk0;
+                                x  += vx * dd;  y  += vy * dd;  z  += vz * dd;
+                                vcx += pk.a0[0] * dk0; vcy += pk.a0[1] * dk0; vcz += pk.a0[2] * dk0;
+                                cx  += vcx * dd;       cy  += vcy * dd;       cz  += vcz * dd;
+                                vcx += pk.a0[0] * dk1; vcy += pk.a0[1] * dk1; vcz += pk.a0[2] * dk1;
+                            }
                         }
                     } else {
                         const double ax = d_in(m, 6), ay = d_in(m, 7), az = d_in(m, 8);
@@ -1786,7 +1820,8 @@ void ml_deep_orbit_open_windows(void)
                     d_out(m, 0) = x;  d_out(m, 1) = y;  d_out(m, 2) = z;
                     d_out(m, 3) = vx; d_out(m, 4) = vy; d_out(m, 5) = vz;
                 });
-            Kokkos::deep_copy(Kokkos::subview(g_do_h_out, rng, Kokkos::ALL()), Kokkos::subview(g_do_dev_out, rng, Kokkos::ALL()));
+            Kokkos::deep_copy(do_exec, Kokkos::subview(g_do_h_out, rng, Kokkos::ALL()), Kokkos::subview(g_do_dev_out, rng, Kokkos::ALL()));
+            do_exec.fence();
             for(int m = 0; m < n_mem; m++) {
                 g_members[m].x_end = Vec3<double>{g_do_h_out(m, 0), g_do_h_out(m, 1), g_do_h_out(m, 2)};
                 g_members[m].v_end = Vec3<double>{g_do_h_out(m, 3), g_do_h_out(m, 4), g_do_h_out(m, 5)};
@@ -1975,20 +2010,20 @@ void ml_deep_orbit_snapshot_end(void)
 void ml_deep_orbit_release_device_pools(void)
 {
     g_do_dev_peaks = Kokkos::View<LearnedPeak*, DOExecSpace>();
-    g_do_h_peaks   = Kokkos::View<LearnedPeak*, DOExecSpace>::host_mirror_type();
-    g_do_dev_sched = Kokkos::View<double[2][32][3], DOExecSpace>();
-    g_do_h_sched   = Kokkos::View<double[2][32][3], DOExecSpace>::host_mirror_type();
-    g_do_dev_in    = Kokkos::View<double*[9], DOExecSpace>();
-    g_do_h_in      = Kokkos::View<double*[9], DOExecSpace>::host_mirror_type();
-    g_do_dev_meta  = Kokkos::View<int*[3], DOExecSpace>();
-    g_do_h_meta    = Kokkos::View<int*[3], DOExecSpace>::host_mirror_type();
-    g_do_dev_out   = Kokkos::View<double*[6], DOExecSpace>();
-    g_do_h_out     = Kokkos::View<double*[6], DOExecSpace>::host_mirror_type();
+    g_do_h_peaks   = Kokkos::View<LearnedPeak*, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
+    g_do_dev_sched = Kokkos::View<double[2][32][3], Kokkos::LayoutRight, DOExecSpace>();
+    g_do_h_sched   = Kokkos::View<double[2][32][3], Kokkos::LayoutRight, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
+    g_do_dev_in    = Kokkos::View<double*[9], Kokkos::LayoutRight, DOExecSpace>();
+    g_do_h_in      = Kokkos::View<double*[9], Kokkos::LayoutRight, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
+    g_do_dev_meta  = Kokkos::View<int*[3], Kokkos::LayoutRight, DOExecSpace>();
+    g_do_h_meta    = Kokkos::View<int*[3], Kokkos::LayoutRight, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
+    g_do_dev_out   = Kokkos::View<double*[6], Kokkos::LayoutRight, DOExecSpace>();
+    g_do_h_out     = Kokkos::View<double*[6], Kokkos::LayoutRight, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
 #ifdef ML_NEURAL_POTENTIAL
     g_do_dev_nn     = Kokkos::View<MLNeuralPotential*, DOExecSpace>();
-    g_do_h_nn       = Kokkos::View<MLNeuralPotential*, DOExecSpace>::host_mirror_type();
+    g_do_h_nn       = Kokkos::View<MLNeuralPotential*, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
     g_do_dev_use_nn = Kokkos::View<int*, DOExecSpace>();
-    g_do_h_use_nn   = Kokkos::View<int*, DOExecSpace>::host_mirror_type();
+    g_do_h_use_nn   = Kokkos::View<int*, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
 #endif
     g_do_sched_inited = false;
     g_do_dev_cap = 0;

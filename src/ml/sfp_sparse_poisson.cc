@@ -1054,12 +1054,34 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
                 pe.dx    = dx;
                 pe.level = lvl;
                 pe.ptype = runs[ri].ptype;
+                /* Spatially stratified anchor selection across 8 octants with parity-interleaved
+                 * 2-bit Morton code (Codex v10 P1-4 + Claude v11.1 P1-2): every octant receives
+                 * 3 fit + 1 holdout anchor, and all 4 slices {0,1,2,3} of gx, gy, gz are sampled
+                 * symmetrically by both fit and holdout anchors on a uniform distribution. */
+                std::vector<std::pair<int, int>> ord;
+                ord.reserve(n_pop);
+                const double inv_h_ord = 2.0 / dx;
+                for(int loc = 0; loc < n_pop; loc++) {
+                    const int pidx = g_keys[rs + loc].pidx;
+                    const Vec3<double> u = spp_min_image(P[pidx].Pos, pe.ctr) * inv_h_ord;
+                    const int gx = std::max(0, std::min(3, (int)((u[0] + 1.0) * 2.0)));
+                    const int gy = std::max(0, std::min(3, (int)((u[1] + 1.0) * 2.0)));
+                    const int gz = std::max(0, std::min(3, (int)((u[2] + 1.0) * 2.0)));
+                    const int oct = ((gx & 2) << 1) | (gy & 2) | (gz >> 1);
+                    const int b2 = (gx & 1) ^ (oct & 1);
+                    const int b1 = (gy & 1) ^ ((oct >> 2) & 1);
+                    const int b0 = (gz & 1) ^ b2 ^ b1 ^ ((oct >> 1) & 1);
+                    const int morton6 = (oct << 3) | (b2 << 2) | (b1 << 1) | b0;
+                    ord.push_back({morton6, loc});
+                }
+                std::sort(ord.begin(), ord.end());
                 std::vector<unsigned char> is_anch(n_pop, 0);
                 int nf = 0, nh = 0;
                 for(int k = 0; k < SPP_N_ANCH; k++) {
-                    int loc = (int)(((long long)k * n_pop + n_pop / 2) / SPP_N_ANCH);
-                    if(loc >= n_pop) {loc = n_pop - 1;}
-                    while(is_anch[loc]) {loc = (loc + 1) % n_pop;}
+                    int oi = (int)(((long long)k * n_pop + n_pop / 2) / SPP_N_ANCH);
+                    if(oi >= n_pop) {oi = n_pop - 1;}
+                    while(is_anch[ord[oi].second]) {oi = (oi + 1) % n_pop;}
+                    const int loc = ord[oi].second;
                     is_anch[loc] = 1;
                     const int pidx = g_keys[rs + loc].pidx;
                     if((k % 4) == 3 && nh < SPP_N_HOLD) {
@@ -1455,19 +1477,30 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
 
                 bool p_tid = true;
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
-                double t_anch_n[SPP_N_HOLD], t_pred_n[SPP_N_HOLD];
+                double t_anch_n[SPP_N_HOLD], t_pred_n[SPP_N_HOLD], t_err_n[SPP_N_HOLD];
                 for(int k = 0; k < SPP_N_HOLD; k++) {
                     const SppAnchorRec &ar = sub_d_anch(a_off + SPP_N_FIT + k);
                     double psi_t = 0.0, ap_t[3], hp[6];
                     eval_poly_and_derivs_sp_dev(&u_hold_s[3*k], monos, coef, psi_t, ap_t, hp);
-                    t_pred_n[k] = sqrt(hp[0]*hp[0] + hp[1]*hp[1] + hp[2]*hp[2] +
-                                       2.0*(hp[3]*hp[3] + hp[4]*hp[4] + hp[5]*hp[5])) * pm.inv_half;
+                    double tp[6];
+                    for(int q = 0; q < 6; q++) {tp[q] = hp[q] * pm.inv_half;}
+                    t_pred_n[k] = sqrt(tp[0]*tp[0] + tp[1]*tp[1] + tp[2]*tp[2] +
+                                       2.0*(tp[3]*tp[3] + tp[4]*tp[4] + tp[5]*tp[5]));
                     t_anch_n[k] = sqrt(ar.tid[0]*ar.tid[0] + ar.tid[1]*ar.tid[1] + ar.tid[2]*ar.tid[2] +
                                        2.0*(ar.tid[3]*ar.tid[3] + ar.tid[4]*ar.tid[4] + ar.tid[5]*ar.tid[5]));
+                    const double d0 = tp[0] - ar.tid[0], d1 = tp[1] - ar.tid[1], d2 = tp[2] - ar.tid[2];
+                    const double d3 = tp[3] - ar.tid[3], d4 = tp[4] - ar.tid[4], d5 = tp[5] - ar.tid[5];
+                    t_err_n[k] = sqrt(d0*d0 + d1*d1 + d2*d2 + 2.0*(d3*d3 + d4*d4 + d5*d5));
                 }
                 spp_sort_small(t_pred_n, SPP_N_HOLD);
                 spp_sort_small(t_anch_n, SPP_N_HOLD);
-                if(t_anch_n[SPP_N_HOLD / 2] > 1.0e-30 && t_pred_n[SPP_N_HOLD / 2] < 0.35 * t_anch_n[SPP_N_HOLD / 2]) {
+                spp_sort_small(t_err_n,  SPP_N_HOLD);
+                const double t_med = t_anch_n[SPP_N_HOLD / 2];
+                /* Two-sided norm + componentwise Frobenius holdout bound (Codex v10 P1-3) */
+                if(t_med > 1.0e-30 &&
+                   (t_pred_n[SPP_N_HOLD / 2] < 0.35 * t_med ||
+                    t_pred_n[SPP_N_HOLD / 2] > 2.50 * t_med ||
+                    t_err_n[SPP_N_HOLD / 2]  > 0.75 * t_med)) {
                     p_tid = false;
                 }
 #endif

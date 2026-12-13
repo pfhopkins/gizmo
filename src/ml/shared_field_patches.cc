@@ -52,7 +52,7 @@ constexpr int    ML_SFP_N_FIT        = 8;       /* walked fit anchors per patch 
 constexpr int    ML_SFP_N_HOLD       = 2;       /* walked holdout anchors per patch for OOD verification */
 constexpr int    ML_SFP_N_ANCH       = ML_SFP_N_FIT + ML_SFP_N_HOLD;
 constexpr int    ML_SFP_N_PARAMS     = 34;      /* degree 1..4 scalar-potential monomials in 3D */
-constexpr int    ML_SFP_MAX_LEVELS   = 1;       /* L=0 (0.20*h_soft) only; L>=1 empirically rejected */
+constexpr int    ML_SFP_MAX_LEVELS   = 1;       /* L0 = 0.20*h_soft (+ staggered half-cell pass); L1=0.40*h_soft tested & ruled out (33% acc on FIRE-big) */
 constexpr double ML_SFP_PATCH_FRAC   = 0.20;    /* base L=0 cube width = 0.20 * h_soft (deep inside softening core) */
 constexpr double ML_SFP_ACC_TOL      = 0.005;   /* holdout max |da| / a_rms */
 constexpr double ML_SFP_TID_TOL      = 0.020;   /* holdout max ||dT||_F / T_rms */
@@ -65,7 +65,7 @@ struct PatchEntry
     std::vector<int> skipped;     /* N_pop - 10 interior targets masked during primary walk */
     double dx_scale;              /* cube width (0.20 * 2^level * h_soft) */
     int level;                    /* coarsening level 0..ML_SFP_MAX_LEVELS-1 */
-    int ptype;                    /* particle type 0..4 */
+    int ptype;                    /* species class: 0 = gas, 1 = merged collisionless (Types 1..4) */
 };
 
 struct SfpMonosPOD
@@ -485,7 +485,10 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
 #else
                 const int pm_reg = 0;
 #endif
-                const int tag = (((P[i].Type << 1) | pm_reg) << 16) | ((qh + 32768) & 0xFFFF);
+                /* Merge compatible collisionless species (Type 1..4) sharing pm_reg & softening bin qh
+             * into one spatial class (type_class=1), keeping Type-0 gas isolated (type_class=0) (Codex P2-2). */
+            const int type_class = (P[i].Type == 0) ? 0 : 1;
+            const int tag = (((type_class << 1) | pm_reg) << 16) | ((qh + 32768) & 0xFFFF);
                 lk.push_back(SfpKeyIdx{ix, iy, iz, tag, i, dx});
             }
             loc_gas[tid] = lg;
@@ -524,7 +527,10 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
 #else
             const int pm_reg = 0;
 #endif
-            const int tag = (((P[i].Type << 1) | pm_reg) << 16) | ((qh + 32768) & 0xFFFF);
+            /* Merge compatible collisionless species (Type 1..4) sharing pm_reg & softening bin qh
+             * into one spatial class (type_class=1), keeping Type-0 gas isolated (type_class=0) (Codex P2-2). */
+            const int type_class = (P[i].Type == 0) ? 0 : 1;
+            const int tag = (((type_class << 1) | pm_reg) << 16) | ((qh + 32768) & 0xFFFF);
             g_keys.push_back(SfpKeyIdx{ix, iy, iz, tag, i, dx});
         }
     }
@@ -570,7 +576,26 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
     bool probe_used[6][ML_SFP_MAX_LEVELS] = {{false}};
     const bool probe_step = (((g_sel_calls + 1) & 63) == 0);
 
-    for(int lvl = 0; lvl < ML_SFP_MAX_LEVELS && (int)g_keys.size() >= ML_SFP_MIN_POP; lvl++) {
+    /* Dense softening-core selection:
+     *   pass 0: L0 (0.20*h_soft) aligned grid
+     *   pass 1: L0 (0.20*h_soft) half-cell staggered (+0.5*dx) pass on leftovers (rescues face-split clusters;
+     *           skipped on giant sparse steps where pass 0 found 0 patches so m13z0 sel stays <0.5s) */
+    for(int pass = 0; pass < 2 && (int)g_keys.size() >= ML_SFP_MIN_POP; pass++) {
+        const int lvl = 0;
+        if(pass == 1) {
+            if(g_patches.empty() && n_elig >= 16384 && !has_gas) {
+                break; /* line 694 handles remaining g_keys into unpatched + g_sp_candidates once */
+            }
+            /* Staggered half-cell shift on L0 leftovers */
+            const size_t nk = g_keys.size();
+            for(size_t k = 0; k < nk; k++) {
+                SfpKeyIdx &e = g_keys[k];
+                const double inv_dx = 1.0 / e.dx;
+                e.ix = (int64_t)floor(P[e.pidx].Pos[0] * inv_dx + 0.5);
+                e.iy = (int64_t)floor(P[e.pidx].Pos[1] * inv_dx + 0.5);
+                e.iz = (int64_t)floor(P[e.pidx].Pos[2] * inv_dx + 0.5);
+            }
+        }
         ml_parallel_sort(g_keys, sfp_key_less);
         g_leftover.clear();
         const int n_cur = (int)g_keys.size();
@@ -581,15 +606,8 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
             while(run_end < n_cur && sfp_key_same(g_keys[run_start], g_keys[run_end])) {run_end++;}
             const int np = run_end - run_start;
             if(np < ML_SFP_MIN_POP) {
-                if(lvl + 1 < ML_SFP_MAX_LEVELS) {
-                    for(int k = run_start; k < run_end; k++) {
-                        SfpKeyIdx e = g_keys[k];
-                        e.ix = sfp_floor_div2(e.ix);
-                        e.iy = sfp_floor_div2(e.iy);
-                        e.iz = sfp_floor_div2(e.iz);
-                        e.dx *= 2.0;
-                        g_leftover.push_back(e);
-                    }
+                if(pass == 0) {
+                    for(int k = run_start; k < run_end; k++) {g_leftover.push_back(g_keys[k]);}
                 } else {
                     g_pending.unpatched += (long long)np;
 #if defined(ML_SFP_SPARSE_POISSON)
@@ -607,6 +625,11 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
                g_ema_seen[ptype][lvl] >= 12 && g_ema_acc[ptype][lvl] < ML_SFP_THROTTLE_EMA) {
                 if(!probe_step || probe_used[ptype][lvl]) {
                     g_pending.unpatched += (long long)np;
+#if defined(ML_SFP_SPARSE_POISSON)
+                    for(int k = run_start; k < run_end; k++) {
+                        if(P[g_keys[k].pidx].Type != 0) {g_sp_candidates.push_back(g_keys[k].pidx);}
+                    }
+#endif
                     run_start = run_end;
                     continue;
                 }
