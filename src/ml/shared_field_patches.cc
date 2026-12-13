@@ -43,6 +43,10 @@
 
 #if defined(COMPUTE_TIDAL_TENSOR_IN_GRAVTREE)
 
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) && !defined(ADAPTIVE_GRAVSOFT_FORALL) && defined(PMGRID)
+extern float shortrange_table[GRAVTREE_SHORTRANGE_NTAB];
+#endif
+
 namespace {
 
 using SfpExecSpace = Kokkos::DefaultExecutionSpace;
@@ -324,9 +328,6 @@ static inline double particle_h_soft(int i)
 }
 
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) && !defined(ADAPTIVE_GRAVSOFT_FORALL)
-#ifdef PMGRID
-extern float shortrange_table[GRAVTREE_SHORTRANGE_NTAB];
-#endif
 /* Exact near-field gas-gas AGS_zeta pair correction walker (read-only, OpenMP-safe).
  * Uses the SSOT grav_ags_zeta_pair_corr() and grav_apply_foreign_leaf_identity() from
  * gravtree_force_kernel.h. Fails closed (returns false) if any potentially overlapping
@@ -622,10 +623,11 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
 
     const int skip_probe_mask = (g_consec_zero_patch_steps >= 16) ? 63 : 15;
 
-    /* Early O(1) sparse-regime skip BEFORE the O(n_act) key-build loop when Type-0 gas is
-     * compile-time ineligible (SSOT grav_patch_gas_compile_eligible) and dense patches produced
-     * 0 patches across >= 8 consecutive large steps without a population surge. */
-    if(!grav_patch_gas_compile_eligible &&
+    /* Early O(1) sparse-regime skip BEFORE the O(n_act) key-build loop when dense 0.20*h_soft
+     * Type-0 gas patching is inactive (gas compile-ineligible or ADAPTIVE_GRAVSOFT_FORGAS where
+     * h_soft = h_sml ~ d_nn routes to S1 instead of L0) and L0 produced 0 patches across >= 8
+     * consecutive large steps without a population surge. */
+    if((!grav_patch_gas_compile_eligible || grav_patch_gas_uses_ags_near_split) &&
        g_consec_zero_patch_steps >= 8 && ((g_sel_calls + 1) & skip_probe_mask) != 0 &&
        (g_max_zero_elig <= 0 || n_act <= 2 * g_max_zero_elig)) {
 #if defined(ML_SFP_SPARSE_POISSON)
@@ -680,7 +682,7 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
 #endif
                 const double h = particle_h_soft(i);
                 if(!(h > 0.0) || !std::isfinite(h)) {continue;}
-                if(P[i].Type == 0) {lg = 1;}
+                if(P[i].Type == 0 && !grav_patch_gas_uses_ags_near_split) {lg = 1;}
                 const int qh = (int)floor(4.0 * log2(h));
                 const double dx = ML_SFP_PATCH_FRAC * ldexp(kPow2Quarter[qh & 3], qh >> 2);
                 const double inv_dx = 1.0 / dx;
@@ -722,7 +724,7 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
 #endif
             const double h = particle_h_soft(i);
             if(!(h > 0.0) || !std::isfinite(h)) {continue;}
-            if(P[i].Type == 0) {has_gas = true;}
+            if(P[i].Type == 0 && !grav_patch_gas_uses_ags_near_split) {has_gas = true;}
             const int qh = (int)floor(4.0 * log2(h));
             const double dx = ML_SFP_PATCH_FRAC * ldexp(kPow2Quarter[qh & 3], qh >> 2);
             const double inv_dx = 1.0 / dx;

@@ -1525,17 +1525,23 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
                     spp_sort_small(t_err_n,  SPP_N_HOLD);
                     const double t_med = t_anch_n[SPP_N_HOLD / 2];
                     /* Two-sided norm sanity check always (including near-zero reference tides);
-                     * strict componentwise Frobenius holdout gate whenever live physics or jerk
-                     * consumes tidal_tensorps (Codex V12 P0 + P2). */
+                     * strict componentwise Frobenius holdout gate scoped to the exact particle
+                     * species whose live physics or jerk consumes tidal_tensorps (V12.1: unblocks
+                     * fire2ics collisionless S1 where GALSF_SFR_TIDAL_HILL_CRITERION is gas-only). */
                     if(t_med > 1.0e-30) {
-                        if(t_pred_n[SPP_N_HOLD / 2] < 0.35 * t_med ||
-                           t_pred_n[SPP_N_HOLD / 2] > 2.50 * t_med
-#if defined(TIDAL_TIMESTEP_CRITERION) || defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) || \
-    defined(COMPUTE_JERK_IN_GRAVTREE) || defined(GALSF_SFR_TIDAL_HILL_CRITERION) || \
-    defined(GALSF_MERGER_STARCLUSTER_PARTICLES)
-                           || t_err_n[SPP_N_HOLD / 2] > 0.75 * t_med
+                        bool strict_tid_gate = false;
+#if defined(TIDAL_TIMESTEP_CRITERION) || defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) || defined(COMPUTE_JERK_IN_GRAVTREE)
+                        strict_tid_gate = true;
 #endif
-                        ) {
+#if defined(GALSF_SFR_TIDAL_HILL_CRITERION)
+                        if(pm.ptype == 0) {strict_tid_gate = true;}
+#endif
+#if defined(GALSF_MERGER_STARCLUSTER_PARTICLES)
+                        if(pm.ptype == 4) {strict_tid_gate = true;}
+#endif
+                        if(t_pred_n[SPP_N_HOLD / 2] < 0.35 * t_med ||
+                           t_pred_n[SPP_N_HOLD / 2] > 2.50 * t_med ||
+                           (strict_tid_gate && t_err_n[SPP_N_HOLD / 2] > 0.75 * t_med)) {
                             p_tid = false;
                         }
                     } else if(t_pred_n[SPP_N_HOLD / 2] > 1.0e-12) {
