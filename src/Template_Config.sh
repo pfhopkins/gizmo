@@ -668,6 +668,7 @@
 #NO_CHILD_IDS_IN_ICS               # IC file does not have child IDs: do not read them (used for compatibility with snapshot restarts from old versions of the code)
 #KEEP_CHILD_IDS_IN_ICS             # a fresh start keeps the child numbers and generations of the IC file (absent HDF5 blocks give 0), so particles of one ID can be told apart; the start-up check of (ID, child number) then passes
 #CONVERT_OLD_CHILD_IDS             # once, when continuing restart files or a snapshot written by the old child-number rule (back to 0 after 31 children): repeated keys renamed, gas cells moved to the new ranges (not with SINK_WIND_SPAWN)
+#CHILD_IDS_REPEATS_WARN_ONLY       # initial conditions that repeat the identity of gas cells (or give inconsistent child numbers) only give a warning instead of stopping the run
 # --------------------
 # ----- Particle Merging/Splitting/Deletion/Boundaries
 #MAINTAIN_TREE_IN_REARRANGE        # don't rebuild the domains/tree every time a particle is spawned - salvage the existing one by redirecting pointers as needed. cite Grudic+ arXiv:2010.11254

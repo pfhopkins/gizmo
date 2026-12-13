@@ -244,7 +244,9 @@ void init(void)
 #ifdef NO_CHILD_IDS_IN_ICS
     if(RestartFlag != 1) {for(i = 0; i < NumPart; i++) {P[i].ID_child_number = 0; P[i].ID_generation = 0;}}
 #endif
+#ifdef CHILD_IDS_CAN_BE_MADE
     if(RestartFlag == 0 || RestartFlag == 2) {check_child_identities();} /* (ID, child number) unique; old-rule state converted if asked */
+#endif
 
     for(i = 0; i < NumPart; i++)	/*  start-up initialization */
     {
@@ -1804,11 +1806,34 @@ int compare_IDs(const void *a, const void *b)
     return 0;
 }
 
-/* (ID, child number) of all particles, sorted over all tasks as in test_id_uniqueness. A fresh start with repeated keys stops and names
-   them; a restart reports them. CONVERT_OLD_CHILD_IDS converts state written by the old rule (generation back to 0 above 30): every
-   repeat after the first (in type and formation-time order) gets a top-bit number, and gas cells whose first free bit is below 31 move
-   to bit 31, or to the top-bit range (63) if their ID already has a number >= 2^31 (gizmo_assign_child_identity) */
-struct child_id_rec {MyIDType id, child; double age; int type, task, index, rank, high;};
+#ifdef CHILD_IDS_CAN_BE_MADE
+/* Start-up check of the child identities (gizmo_assign_child_identity). Every start: (ID, child number, type) of all particles sorted
+   over all tasks (24 B per particle, as hbt_fof_check_keys); repeated keys are counted, and gas cells whose number lies outside their own
+   range (first free bit p < 63 and child >> p != 0: a cell the old rule rolled over, or a bad file) are counted. Only gas cells make
+   children, so a fresh start stops on repeats among gas cells and on cells outside their range (CHILD_IDS_REPEATS_WARN_ONLY: warn);
+   other repeats are reported. Cells rolled over to a number below 2^p cannot be seen. */
+struct child_id_key {MyIDType id, child; int type;};
+struct child_id_key_ends {child_id_key first, last; int n;};
+static int child_id_key_cmp(const void *a, const void *b)
+{
+    const child_id_key *x = (const child_id_key *) a, *y = (const child_id_key *) b;
+    if(x->id != y->id) {return (x->id < y->id) ? -1 : 1;}
+    if(x->child != y->child) {return (x->child < y->child) ? -1 : 1;}
+    return (x->type > y->type) - (x->type < y->type);
+}
+static inline int child_id_stamped(int i)
+{
+#ifdef SINK_WIND_SPAWN
+    if(P[i].ID == All.SpawnedWindCellID || P[i].ID == All.SpawnedWindCellID + 1) {return 1;} /* ID_generation holds the sink's ID */
+#endif
+    return 0;
+}
+#ifdef CONVERT_OLD_CHILD_IDS
+/* One-time conversion of state written by the old rule (generation back to 0 above 30): every repeat after the first gets a top-bit
+   number (order: type, formation time, then a hash of position and mass, so the choice does not follow the domain decomposition), and
+   gas cells whose first free bit is below 31 move to bit 31, or to the top-bit range (63) if their ID already has a number >= 2^31.
+   Top-bit numbers are a hash of the parent plus a counter: unique with probability only, and without a recoverable parent. */
+struct child_id_rec {MyIDType id, child; double age; uint64_t tie; int type, task, index, rank, high;};
 struct child_id_ends {MyIDType id0, c0, id1, c1; long long n1; int n, high0, high1;};
 static int child_id_cmp_key(const void *a, const void *b)
 {
@@ -1817,6 +1842,7 @@ static int child_id_cmp_key(const void *a, const void *b)
     if(x->child != y->child) {return (x->child < y->child) ? -1 : 1;}
     if(x->type != y->type) {return (x->type < y->type) ? -1 : 1;}
     if(x->age != y->age) {return (x->age < y->age) ? -1 : 1;}
+    if(x->tie != y->tie) {return (x->tie < y->tie) ? -1 : 1;}
     if(x->task != y->task) {return (x->task < y->task) ? -1 : 1;}
     return (x->index > y->index) - (x->index < y->index);
 }
@@ -1826,22 +1852,17 @@ static int child_id_cmp_origin(const void *a, const void *b)
     if(x->task != y->task) {return (x->task < y->task) ? -1 : 1;}
     return (x->index > y->index) - (x->index < y->index);
 }
-void check_child_identities(void)
+static void convert_old_child_identities(void)
 {
     const uint64_t high_bit = (uint64_t) 1 << 31;
-    int convert = 0;
-#ifdef CONVERT_OLD_CHILD_IDS
-    convert = (RestartFlag == 1 || RestartFlag == 2);
-#ifdef KEEP_CHILD_IDS_IN_ICS
-    if(RestartFlag == 0) {convert = 1;}
-#endif
-#endif
     child_id_rec *r = (child_id_rec *) mymalloc("child_id_rec", (NumPart > 0 ? NumPart : 1) * sizeof(child_id_rec));
     child_id_ends *e = (child_id_ends *) mymalloc("child_id_ends", NTask * sizeof(child_id_ends));
     for(int i = 0; i < NumPart; i++)
     {
+        uint64_t h = 0, b; for(int k = 0; k < 3; k++) {const double x = P[i].Pos[k]; memcpy(&b, &x, sizeof(b)); h = gizmo_rng_combine(h, b);}
+        double m = P[i].Mass; memcpy(&b, &m, sizeof(b));
         r[i].id = P[i].ID; r[i].child = P[i].ID_child_number; r[i].type = P[i].Type; r[i].task = ThisTask; r[i].index = i; r[i].rank = 0;
-        r[i].high = ((uint64_t) P[i].ID_child_number >= high_bit); r[i].age = 0;
+        r[i].high = ((uint64_t) P[i].ID_child_number >= high_bit); r[i].age = 0; r[i].tie = gizmo_rng_combine(h, b);
 #ifdef GALSF
         if(P[i].Type == 4) {r[i].age = P[i].StellarAge;}
 #endif
@@ -1862,7 +1883,7 @@ void check_child_identities(void)
         high0 |= (e[t].id0 == me.id0 && e[t].high0) || (e[t].id1 == me.id0 && e[t].high1);
         high1 |= (e[t].id0 == me.id1 && e[t].high0) || (e[t].id1 == me.id1 && e[t].high1);
     }
-    long long n[4] = {0, 0, 0, 0}, ntot[4]; /* repeated keys, renamed, moved to bit 31, moved to the top-bit range */
+    long long n[4] = {0, 0, 0, 0}, ntot[4]; /* renamed, moved to bit 31, moved to the top-bit range, ties left to the task order */
     for(int a = 0, b; a < NumPart; a = b)
     {
         int h = 0; for(b = a; b < NumPart && r[b].id == r[a].id; b++) {h |= r[b].high;}
@@ -1871,29 +1892,74 @@ void check_child_identities(void)
         {
             r[i].high = h;
             r[i].rank = (i > a && r[i].child == r[i - 1].child) ? r[i - 1].rank + 1 : ((i == 0 && r[i].child == me.c0) ? (int) before : 0);
-            if(r[i].rank > 0) {if(n[0] < 10) {printf("Task %d: repeated particle key: ID %llu child number %llu (type %d)\n", ThisTask, (unsigned long long) r[i].id, (unsigned long long) r[i].child, r[i].type);} n[0]++;}
+            if(i > a && r[i].child == r[i - 1].child && r[i].type == r[i - 1].type && r[i].age == r[i - 1].age && r[i].tie == r[i - 1].tie) {n[3]++;}
         }
     }
     parallel_sort(r, NumPart, sizeof(child_id_rec), child_id_cmp_origin);
-    for(int i = 0; i < NumPart && convert; i++)
+    for(int i = 0; i < NumPart; i++)
     {
+        if(child_id_stamped(i)) {continue;}
         if(r[i].rank > 0)
         {
             const uint64_t base = gizmo_rng_particle_identity((uint64_t) r[i].id, (uint64_t) r[i].child, 0) >> 1;
             P[i].ID_child_number = (MyIDType) (((uint64_t) 1 << 63) | ((base + ((uint64_t) 1 << 24) + (uint64_t) r[i].rank) & (((uint64_t) 1 << 63) - 1)));
-            P[i].ID_generation = 63; n[1]++;
+            P[i].ID_generation = 63; n[0]++;
         }
-        else if(P[i].Type == 0 && (((uint64_t) P[i].ID_generation) & 63) < 31) {P[i].ID_generation = r[i].high ? 63 : 31; n[r[i].high ? 3 : 2]++;}
+        else if(P[i].Type == 0 && (((uint64_t) P[i].ID_generation) & 63) < 31) {P[i].ID_generation = r[i].high ? 63 : 31; n[r[i].high ? 2 : 1]++;}
     }
     myfree(e); myfree(r);
     MPI_Allreduce(n, ntot, 4, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-    if(ThisTask == 0) {printf("Child IDs: %lld repeated (ID, child number) keys among %lld particles\n", ntot[0], (long long) All.TotNumPart);}
-    if(ThisTask == 0 && convert) {printf("Child IDs: converted from the old rule: %lld repeated keys renamed into the top-bit range, %lld gas cells moved to bit 31, %lld gas cells to the top-bit range (their ID has a number >= 2^31; their children get top-bit numbers from now on)\n", ntot[1], ntot[2], ntot[3]);}
-#if !defined(BOX_BND_PARTICLES) && !defined(SINK_WIND_SPAWN) /* both give particles one shared ID by design */
-    if(ntot[0] > 0 && RestartFlag == 0 && !convert)
+    if(ThisTask == 0) {printf("Child IDs: converted from the old rule: %lld repeated keys renamed into the top-bit range, %lld gas cells moved to bit 31, %lld gas cells to the top-bit range (their ID has a number >= 2^31; their children get top-bit numbers from now on); %lld ties decided by task order\n", ntot[0], ntot[1], ntot[2], ntot[3]);}
+    if(ThisTask == 0) {printf("WARNING: CONVERT_OLD_CHILD_IDS is on: it is meant for the first start from data of the old rule only; build without it for later starts\n");}
+}
+#endif
+void check_child_identities(void)
+{
+    int convert = 0;
+#ifdef CONVERT_OLD_CHILD_IDS
+    convert = (RestartFlag == 1 || RestartFlag == 2);
+#ifdef KEEP_CHILD_IDS_IN_ICS
+    if(RestartFlag == 0) {convert = 1;}
+#endif
+#endif
+    long long n[3] = {0, 0, 0}, ntot[3]; /* repeated keys, repeats among gas cells, gas cells outside their range */
+    for(int i = 0; i < NumPart; i++)
     {
-        if(ThisTask == 0) {printf("Child IDs: the initial conditions repeat particle IDs, so new child numbers would repeat too. Give every particle its own ID (or ASSIGN_NEW_IDS), or give the repeated ones child numbers in the file and use KEEP_CHILD_IDS_IN_ICS\n");}
+        const int p = (int) (((uint64_t) P[i].ID_generation) & 63);
+        if(P[i].Type == 0 && !child_id_stamped(i) && p < 63 && (((uint64_t) P[i].ID_child_number) >> p) != 0)
+            {if(n[2] < 10) {printf("Task %d: gas cell outside its range: ID %llu child number %llu generation %llu\n", ThisTask, (unsigned long long) P[i].ID, (unsigned long long) P[i].ID_child_number, (unsigned long long) P[i].ID_generation);} n[2]++;}
+    }
+    child_id_key *k = (child_id_key *) mymalloc("child_id_key", (NumPart > 0 ? NumPart : 1) * sizeof(child_id_key));
+    child_id_key_ends *e = (child_id_key_ends *) mymalloc("child_id_key_ends", NTask * sizeof(child_id_key_ends));
+    for(int i = 0; i < NumPart; i++) {k[i].id = P[i].ID; k[i].child = P[i].ID_child_number; k[i].type = P[i].Type;}
+    parallel_sort(k, NumPart, sizeof(child_id_key), child_id_key_cmp);
+    child_id_key_ends me; memset(&me, 0, sizeof(me)); me.n = NumPart;
+    if(NumPart > 0) {me.first = k[0]; me.last = k[NumPart - 1];}
+    MPI_Allgather(&me, sizeof(me), MPI_BYTE, e, sizeof(me), MPI_BYTE, MPI_COMM_WORLD);
+    child_id_key prev; int have_prev = 0; /* the last key of the nearest earlier task that has particles */
+    for(int t = ThisTask - 1; t >= 0 && NumPart > 0; t--) {if(e[t].n > 0) {prev = e[t].last; have_prev = 1; break;}}
+    for(int i = 0; i < NumPart; i++)
+    {
+        const child_id_key *q = (i > 0) ? &k[i - 1] : (have_prev ? &prev : NULL);
+        if(q && q->id == k[i].id && q->child == k[i].child)
+        {
+            if(n[0] < 10) {printf("Task %d: repeated particle key: ID %llu child number %llu (type %d)\n", ThisTask, (unsigned long long) k[i].id, (unsigned long long) k[i].child, k[i].type);}
+            n[0]++; n[1] += (q->type == 0 && k[i].type == 0);
+        }
+    }
+    myfree(e); myfree(k);
+    MPI_Allreduce(n, ntot, 3, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    if(ThisTask == 0) {printf("Child IDs: %lld repeated (ID, child number) keys among %lld particles, %lld of them among gas cells; %lld gas cells outside their range\n", ntot[0], (long long) All.TotNumPart, ntot[1], ntot[2]);}
+#ifdef CONVERT_OLD_CHILD_IDS
+    if(convert) {convert_old_child_identities(); return;}
+#endif
+#if !defined(CHILD_IDS_REPEATS_WARN_ONLY) && !defined(BOX_BND_PARTICLES) && !defined(SINK_WIND_SPAWN) /* the last two give particles one shared ID by design */
+    if((ntot[1] > 0 || ntot[2] > 0) && RestartFlag == 0 && !convert)
+    {
+        if(ThisTask == 0) {printf("Child IDs: the initial conditions repeat the identity of gas cells, or give a cell a child number outside its range, so new child numbers would repeat. Give every particle its own ID (or ASSIGN_NEW_IDS), or consistent child numbers with KEEP_CHILD_IDS_IN_ICS (CONVERT_OLD_CHILD_IDS converts them); CHILD_IDS_REPEATS_WARN_ONLY only warns\n");}
         endrun(8890);
     }
 #endif
+    if(ThisTask == 0 && (ntot[1] > 0 || ntot[2] > 0)) {printf("WARNING: child numbers of these gas cells can repeat\n");}
 }
+#endif

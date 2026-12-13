@@ -205,8 +205,9 @@ GIZMO_RNG_INLINE uint64_t gizmo_gpu_rand_poisson(uint64_t key, uint64_t counter,
    first free bit of this particle's number range (all numbers child + m 2^p are its own and its descendants'), the rest k counts
    the children made since p stopped at 31. The first 31 children get one bit each, as before (child + 2^p; generation p + 1).
    Later ones get the Elias-gamma code of k at bit p (1, 3, 3, 5 ... bits), 65535 per cell; each child's range starts above its
-   code. With no bit left the number comes from the top-bit range (hash of the parent plus k). Returns 0, 1 for a top-bit
-   number, 2 if the counter is full (nothing assigned). */
+   code. With no bit left the number comes from the top-bit range (hash of the parent plus k): distinct among the children of
+   one parent, but between two parents of one ID unique with probability only (about 2^-38 per pair with 2^24 children each), and
+   without a recoverable parent. Returns 0, 1 for a top-bit number, 2 if the counter is full (nothing assigned). */
 template <class P_t> inline int gizmo_assign_child_identity(P_t &parent, P_t &child)
 {
     const uint64_t c = (uint64_t) parent.ID_child_number, g = (uint64_t) parent.ID_generation;
@@ -229,7 +230,7 @@ template <class P_t> inline int gizmo_assign_child_identity(P_t &parent, P_t &ch
 }
 
 /* The parent of a child number: its number and its generation just before this birth. Returns 0 for an original particle
-   (child number 0) and for a top-bit number. Below 2^31 the parent is the number with its highest bit cleared, as before. */
+   (child number 0) and for a top-bit number (the group finder then cannot follow it through its parent). Below 2^31 the parent is the number with its highest bit cleared, as before. */
 GIZMO_RNG_INLINE int gizmo_child_identity_parent(uint64_t child, uint64_t *parent_child, uint64_t *parent_generation)
 {
     if(child == 0 || (child >> 63)) {return 0;}
