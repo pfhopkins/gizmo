@@ -306,12 +306,20 @@ void run(void)
 
 #ifdef ML_NEURAL_POTENTIAL
         /* Dispatch bounded idle-GPU training BEFORE host-bound find_timesteps() only on substantial
-         * steps (>= 1024 active particles) so tiny short-rung steps never overlap Hermite/gravity (Codex V11.1 P2). */
-        if(ActiveParticleList.size() >= 1024) {
+         * steps (>= 1024 active particles) so tiny short-rung steps never overlap Hermite/gravity (Codex V11.1 P2).
+         * Start the idle-window timer AFTER dispatch so dispatch/poll overhead is never counted as idle time. */
+        const bool ml_ts_win = (ActiveParticleList.size() >= 1024);
+        if(ml_ts_win) {
             ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_TIMESTEP);
+            ml_engine_idle_window_begin(ML_IDLE_PHASE_TIMESTEP);
         }
 #endif
         find_timesteps();		/* find-timesteps */
+#ifdef ML_NEURAL_POTENTIAL
+        if(ml_ts_win) {
+            ml_engine_idle_window_end(ML_IDLE_PHASE_TIMESTEP);
+        }
+#endif
 
         /* Controlled-stop check (Wave-CBE 2026-05-28). find_timesteps()
          * just ran gizmo_collect_controlled_stop() on every rank; if any
@@ -501,6 +509,7 @@ void run(void)
 #endif
 #ifdef ML_NEURAL_POTENTIAL
             ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_DOMAIN);
+            ml_engine_idle_window_begin(ML_IDLE_PHASE_DOMAIN);
 #endif
             domain_arm_step_prepay(1);   /* these also cost the step they are made for (domain.cc) */
 #ifdef DOMAIN_LIGHTWEIGHT_REPARTITION
@@ -513,6 +522,9 @@ void run(void)
 #endif
             {domain_Decomposition(0, 0, 1, 1);}  /* full decomposition needed */
             domain_arm_step_prepay(0);
+#ifdef ML_NEURAL_POTENTIAL
+            ml_engine_idle_window_end(ML_IDLE_PHASE_DOMAIN);
+#endif
 #ifdef ML_DEEP_ORBIT
             ml_deep_orbit_after_domain_decomp();
 #endif
@@ -528,9 +540,6 @@ void run(void)
         }
         else if(TreeReconstructFlag)
         {
-#ifdef ML_NEURAL_POTENTIAL
-            ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_TREEBUILD);
-#endif
             /* Rebuild the tree, keeping the decomposition in place.  The build itself is left to
              * gravity_tree() below, which is where every build happens and which readies the
              * softenings the build reads.  The full drift is not required for the tree: it lets the
@@ -544,7 +553,16 @@ void run(void)
                 cpu_charge_child(CPU_DRIFT,
                                  cpu_minus_children(timediff(t_drift_start, my_second()), child0_drift));
             }
+#ifdef ML_NEURAL_POTENTIAL
+            /* Dispatch and bracket AFTER gizmo_full_drift_to() so a GPU drift offload never
+             * collides with secondary-stream training or pollutes the idle-window timer. */
+            ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_TREEBUILD);
+            ml_engine_idle_window_begin(ML_IDLE_PHASE_TREEBUILD);
+#endif
             make_list_of_active_particles();
+#ifdef ML_NEURAL_POTENTIAL
+            ml_engine_idle_window_end(ML_IDLE_PHASE_TREEBUILD);
+#endif
             gravity_clear_pending_motion_bounds();
             reconstructed_tree = 1;
         }

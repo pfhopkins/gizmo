@@ -1,11 +1,15 @@
 """Unit & integration verification suite for the SSOT device-resident async Kokkos ML engine
 (src/ml/ml_engine.{h,cc}):
-  1. Exact analytic forward-mode derivatives (grad Phi and symmetric Hess Phi) vs central FD.
+  1. Exact analytic forward-mode derivatives (grad Phi and symmetric Hess Phi) + MLVectorMLP
+     reverse-mode parameter gradients (both ABS and REL Huber loss) vs central FD.
   2. Exact on-device reverse-mode batched Adam convergence on a 3D non-axisymmetric triaxial
      potential + double-buffered non-blocking publication + persistent candidate warm-start.
   3. Per-slot device isolation across multiple slots.
-  4. Multi-rank (2 MPI ranks) idle-GPU task queue dispatch (`ml_engine_enqueue_train_task` +
-     `ml_engine_dispatch_idle_tasks`), cross-rank broadcast install, and rank-asymmetric finalize.
+  4. General vector/flux MLP (6D -> 4D) async training, holdout gating, and eval_dev parity.
+  5. Relative-weighted Huber loss (ML_LOSS_HUBER_REL) vs absolute (ML_LOSS_HUBER_ABS) on a
+     multi-decade (100x) radial force dynamic range.
+  6. Priority + aging + conservative p25 duration-budgeted idle-GPU scheduler (tiny-window
+     refusal, high-priority-first dispatch without starvation) and rank-asymmetric finalize.
 """
 import os
 import shutil
@@ -66,11 +70,12 @@ int main(int argc, char **argv)
 
     int local_rc = 0;
     if(ThisTask == 0) {
-        /* 1. Verify exact analytic forward-mode grad and Hess vs central finite differences */
-        double g_err = 1.0, h_err = 1.0;
+        /* 1. Verify exact analytic forward-mode grad/Hess AND vector MLP param gradients vs FD */
+        double g_err = 1.0, h_err = 1.0, vg_err = 1.0;
         ml_engine_self_test_autodiff(g_err, h_err);
-        printf("AUTODIFF max_grad_err=%.3e max_hess_err=%.3e\n", g_err, h_err);
-        if(!(g_err < 1e-8) || !(h_err < 1e-7)) {
+        ml_engine_self_test_vector_autodiff(vg_err);
+        printf("AUTODIFF max_grad_err=%.3e max_hess_err=%.3e vec_param_err=%.3e\n", g_err, h_err, vg_err);
+        if(!(g_err < 1e-8) || !(h_err < 1e-7) || !(vg_err < 1e-8)) {
             fprintf(stderr, "FAIL: autodiff parity exceeded tolerance\n");
             local_rc = 1;
         }
@@ -124,28 +129,188 @@ int main(int argc, char **argv)
             printf("DEV_SLOTS slot0_gen=%d slot1_gen=%d\n", h_pub(0).generation, h_pub(1).generation);
             if(h_pub(0).generation != 2 || h_pub(1).generation != 1) {local_rc = 6;}
         }
-    }
 
-    /* 5. Multi-rank idle-GPU task queue dispatch + cross-rank broadcast install + asymmetric finalize */
-    MLNeuralPotential bcast_m{};
-    if(ThisTask == 0 && local_rc == 0) {
-        ml_engine_enqueue_train_task(2, samps.data(), N, ctr, vctr, a0, 1.0, 1.0,
-                                     /*n_adam_steps=*/600, /*lr=*/0.02, /*holdout_tol=*/0.10,
-                                     /*warm_start=*/false);
-        int n_disp = 0;
-        bool pub2 = false;
-        for(int q = 0; q < 16 && !pub2; q++) {
-            const int ph = (q == 0) ? ML_IDLE_PHASE_TREEWAIT : ML_IDLE_PHASE_DOMAIN;
-            if(ml_engine_dispatch_idle_tasks(ph)) {
+        /* 5. General vector/flux MLP (6D -> 4D) with non-identity normalization + eval_dev + shape-changing warm-start */
+        if(local_rc == 0) {
+            const int NV = 320;
+            const double xm[ML_VEC_MAX_IN] = {1.5, -0.5, 2.0, 0.25, -1.0, 0.75, 0.0, 0.0};
+            const double xs[ML_VEC_MAX_IN] = {2.0,  1.5, 0.8, 1.2,   2.5, 0.9,  1.0, 1.0};
+            const double ym[ML_VEC_MAX_OUT] = {10.0, -5.0, 2.0, 0.5};
+            const double ys[ML_VEC_MAX_OUT] = {3.0,   2.0, 4.0, 1.5};
+            auto raw_target = [&](const double xr[6], double yr[4]) {
+                double xh[6];
+                for(int d = 0; d < 6; d++) {xh[d] = (xr[d] - xm[d]) / xs[d];}
+                const double yh0 = sin(xh[0] + 0.5 * xh[1]) + 0.3 * xh[2] * xh[3];
+                const double yh1 = cos(xh[2] - 0.4 * xh[4]) - 0.25 * xh[0] * xh[5];
+                const double yh2 = 0.6 * xh[1] * xh[4] + 0.4 * tanh(xh[3] + xh[5]);
+                const double yh3 = 0.5 * (xh[0] - xh[2]) + 0.35 * xh[4] * xh[5];
+                yr[0] = ys[0] * yh0 + ym[0];
+                yr[1] = ys[1] * yh1 + ym[1];
+                yr[2] = ys[2] * yh2 + ym[2];
+                yr[3] = ys[3] * yh3 + ym[3];
+            };
+            std::vector<MLVectorSample> vsamps(NV);
+            for(int k = 0; k < NV; k++) {
+                double xr[6], yr[4];
+                for(int d = 0; d < 6; d++) {
+                    const double xh = 0.8 * rand_u();
+                    vsamps[k].x[d] = xh;
+                    xr[d] = xs[d] * xh + xm[d];
+                }
+                vsamps[k].x[6] = 0.0; vsamps[k].x[7] = 0.0;
+                raw_target(xr, yr);
+                for(int o = 0; o < 4; o++) {vsamps[k].y[o] = (yr[o] - ym[o]) / ys[o];}
+                vsamps[k].weight = 1.0;
+            }
+            bool ok = ml_engine_submit_async_vector_train(0, 6, 4, vsamps.data(), NV, xm, xs, ym, ys,
+                                                          /*n_adam_steps=*/600, /*lr=*/0.02, /*holdout_tol=*/0.15,
+                                                          /*warm_start=*/false, ML_LOSS_HUBER_REL);
+            ml_engine_wait_for_train();
+            MLVectorMLP vmod{};
+            bool valid = ok && ml_engine_get_active_vector_host(0, vmod);
+            /* Evaluate eval_dev() on 64 independent unseen raw-space test points */
+            double eval_num = 0.0, eval_den = 0.0;
+            for(int t = 0; t < 64; t++) {
+                double xr[6], yr[4], yp[4];
+                for(int d = 0; d < 6; d++) {xr[d] = xm[d] + xs[d] * (0.75 * rand_u());}
+                raw_target(xr, yr);
+                vmod.eval_dev(xr, yp);
+                double r2 = 0.0, y2 = 0.0;
+                for(int o = 0; o < 4; o++) {
+                    const double dr = (yp[o] - yr[o]) / ys[o];
+                    const double yn = (yr[o] - ym[o]) / ys[o];
+                    r2 += dr * dr; y2 += yn * yn;
+                }
+                eval_num += sqrt(r2); eval_den += sqrt(y2);
+            }
+            const double eval_dev_err = eval_num / std::max(eval_den, 1e-12);
+            /* Verify shape-changing warm_start=true on same vec_slot=0 resets cleanly */
+            std::vector<MLVectorSample> vs_small(64);
+            for(int k = 0; k < 64; k++) {
+                for(int d = 0; d < 4; d++) {vs_small[k].x[d] = 0.5 * rand_u();}
+                vs_small[k].y[0] = 0.6 * vs_small[k].x[0] - 0.2 * vs_small[k].x[1];
+                vs_small[k].y[1] = 0.4 * vs_small[k].x[2] + 0.3 * vs_small[k].x[3];
+                vs_small[k].weight = 1.0;
+            }
+            const double xm2[ML_VEC_MAX_IN] = {0}, xs2[ML_VEC_MAX_IN] = {1,1,1,1,1,1,1,1};
+            const double ym2[ML_VEC_MAX_OUT] = {0}, ys2[ML_VEC_MAX_OUT] = {1,1,1,1};
+            bool ok_sc = ml_engine_submit_async_vector_train(0, 4, 2, vs_small.data(), 64, xm2, xs2, ym2, ys2,
+                                                             /*n_adam_steps=*/120, /*lr=*/0.02, /*holdout_tol=*/0.20,
+                                                             /*warm_start=*/true, ML_LOSS_HUBER_ABS);
+            ml_engine_wait_for_train();
+            MLVectorMLP vmod2{};
+            bool valid_sc = ok_sc && ml_engine_get_active_vector_host(0, vmod2) && vmod2.d_in == 4 && vmod2.d_out == 2;
+            printf("VEC_TRAIN valid=%d gen=%d holdout_rel_err=%.4f eval_dev_err=%.4f shape_chg_ok=%d\n",
+                   valid ? 1 : 0, vmod.generation, vmod.holdout_rel_err, eval_dev_err, valid_sc ? 1 : 0);
+            if(!valid || vmod.generation != 1 || !(vmod.holdout_rel_err < 0.12) || !(eval_dev_err < 0.12) || !valid_sc) {local_rc = 7;}
+        }
+
+        /* 6. Multi-decade radial force dynamic range: ML_LOSS_HUBER_REL vs ML_LOSS_HUBER_ABS
+         * Trained on the SAME slot (identical Xavier seed) and scored on an independent held-out outer set. */
+        if(local_rc == 0) {
+            const int NM = 360, NT = 120;
+            std::vector<MLForceSample> msamps(NM), mtest(NT);
+            auto gen_radial = [&](MLForceSample &dst) {
+                const double log_r = log(0.12) + (log(1.5) - log(0.12)) * (0.5 * (rand_u() + 1.0));
+                const double r = exp(log_r);
+                double nx = rand_u(), ny = rand_u(), nz = rand_u();
+                const double nn = sqrt(nx*nx + ny*ny + nz*nz) + 1e-12;
+                nx /= nn; ny /= nn; nz /= nn;
+                const double ux = r * nx, uy = r * ny, uz = r * nz;
+                const double inv_s3 = 1.0 / pow(r*r + 0.09, 1.5);
+                dst.u[0] = ux; dst.u[1] = uy; dst.u[2] = uz;
+                dst.a_target[0] = -ux * inv_s3;
+                dst.a_target[1] = -uy * inv_s3;
+                dst.a_target[2] = -uz * inv_s3;
+                dst.weight = 1.0;
+            };
+            for(int k = 0; k < NM; k++) {gen_radial(msamps[k]);}
+            for(int k = 0; k < NT; k++) {gen_radial(mtest[k]);}
+            const double ctr_a[3] = {0.0, 0.0, 0.0};
+            const double ctr_b[3] = {100.0, 0.0, 0.0}; /* far center guarantees fresh identical Xavier init on slot 3 */
+            ml_engine_submit_async_train(3, msamps.data(), NM, ctr_a, vctr, a0, 1.0, 1.0,
+                                         /*n_adam_steps=*/900, /*lr=*/0.02, /*holdout_tol=*/0.99,
+                                         /*warm_start=*/false, ML_LOSS_HUBER_ABS);
+            ml_engine_wait_for_train();
+            MLNeuralPotential m_abs{}, m_rel{};
+            bool ok_a = ml_engine_get_active_model_host(3, m_abs);
+            ml_engine_submit_async_train(3, msamps.data(), NM, ctr_b, vctr, a0, 1.0, 1.0,
+                                         /*n_adam_steps=*/900, /*lr=*/0.02, /*holdout_tol=*/0.99,
+                                         /*warm_start=*/false, ML_LOSS_HUBER_REL);
+            ml_engine_wait_for_train();
+            bool ok_r = ml_engine_get_active_model_host(3, m_rel);
+            double outer_err_abs = 0.0, outer_err_rel = 0.0;
+            int n_out = 0;
+            for(int k = 0; k < NT; k++) {
+                const double r = sqrt(mtest[k].u[0]*mtest[k].u[0] + mtest[k].u[1]*mtest[k].u[1] + mtest[k].u[2]*mtest[k].u[2]);
+                if(r < 0.8) {continue;}
+                double p = 0.0, ga[3], gr[3];
+                m_abs.eval_phi_grad_u(mtest[k].u, p, ga);
+                m_rel.eval_phi_grad_u(mtest[k].u, p, gr);
+                const double amag = sqrt(mtest[k].a_target[0]*mtest[k].a_target[0] + mtest[k].a_target[1]*mtest[k].a_target[1] + mtest[k].a_target[2]*mtest[k].a_target[2]);
+                const double ea = sqrt(pow(-ga[0]-mtest[k].a_target[0],2)+pow(-ga[1]-mtest[k].a_target[1],2)+pow(-ga[2]-mtest[k].a_target[2],2)) / amag;
+                const double er = sqrt(pow(-gr[0]-mtest[k].a_target[0],2)+pow(-gr[1]-mtest[k].a_target[1],2)+pow(-gr[2]-mtest[k].a_target[2],2)) / amag;
+                outer_err_abs += ea;
+                outer_err_rel += er;
+                n_out++;
+            }
+            outer_err_abs /= std::max(1, n_out);
+            outer_err_rel /= std::max(1, n_out);
+            printf("LOSS_REL_VS_ABS ok_a=%d ok_r=%d outer_abs=%.4f outer_rel=%.4f\n",
+                   ok_a ? 1 : 0, ok_r ? 1 : 0, outer_err_abs, outer_err_rel);
+            if(!ok_a || !ok_r || !(outer_err_rel < outer_err_abs) || !(outer_err_rel < 0.25)) {local_rc = 8;}
+        }
+
+        /* 7. Priority + aging + conservative p25 duration-budgeted idle-GPU scheduler */
+        if(local_rc == 0) {
+            /* Record 5 tiny TIMESTEP windows (~0 ms) -> p25 budget must refuse dispatch */
+            for(int w = 0; w < 5; w++) {
+                ml_engine_idle_window_begin(ML_IDLE_PHASE_TIMESTEP);
+                ml_engine_idle_window_end(ML_IDLE_PHASE_TIMESTEP);
+            }
+            ml_engine_enqueue_train_task(2, samps.data(), N, ctr, vctr, a0, 1.0, 1.0,
+                                         /*n_adam_steps=*/50, /*lr=*/0.02, /*holdout_tol=*/0.99,
+                                         /*warm_start=*/false, ML_LOSS_HUBER_ABS, /*priority=*/0.5);
+            bool tiny_disp = ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_TIMESTEP);
+            printf("BUDGET_REFUSE tiny_disp=%d\n", tiny_disp ? 1 : 0);
+            if(tiny_disp) {local_rc = 9;}
+
+            /* Enqueue a higher-priority vector task with EQUAL step count (50); verify it runs on dispatch #1
+             * before the lower-priority potential task, and that both finish cleanly. */
+            const int NV2 = 64;
+            std::vector<MLVectorSample> vs2(NV2);
+            for(int k = 0; k < NV2; k++) {
+                vs2[k].x[0] = 0.5 * rand_u(); vs2[k].x[1] = 0.5 * rand_u();
+                vs2[k].y[0] = 0.5 * vs2[k].x[0] - 0.3 * vs2[k].x[1];
+                vs2[k].weight = 1.0;
+            }
+            const double xm[ML_VEC_MAX_IN] = {0}, xs[ML_VEC_MAX_IN] = {1,1,1,1,1,1,1,1};
+            const double ym[ML_VEC_MAX_OUT] = {0}, ys[ML_VEC_MAX_OUT] = {1,1,1,1};
+            ml_engine_enqueue_vector_task(1, 2, 1, vs2.data(), NV2, xm, xs, ym, ys,
+                                          /*n_adam_steps=*/50, /*lr=*/0.03, /*holdout_tol=*/0.25,
+                                          /*warm_start=*/false, ML_LOSS_HUBER_ABS, /*priority=*/4.0);
+            bool vec_done = false, pot_done = false;
+            int vec_done_step = -1, pot_done_step = -1;
+            int n_disp = 0;
+            for(int q = 1; q <= 16 && !(vec_done && pot_done); q++) {
+                if(!ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_EXPLICIT)) {break;}
                 n_disp++;
                 ml_engine_wait_for_train();
-                pub2 = ml_engine_get_active_model_host(2, bcast_m);
-            } else {
-                break;
+                MLVectorMLP vm{};
+                MLNeuralPotential pm{};
+                if(!vec_done && ml_engine_get_active_vector_host(1, vm)) {vec_done = true; vec_done_step = q;}
+                if(!pot_done && ml_engine_get_active_model_host(2, pm))  {pot_done = true; pot_done_step = q;}
             }
+            printf("IDLE_SCHED disp=%d vec_done=%d(@%d) pot_done=%d(@%d)\n",
+                   n_disp, vec_done ? 1 : 0, vec_done_step, pot_done ? 1 : 0, pot_done_step);
+            if(!vec_done || !pot_done || vec_done_step != 1 || pot_done_step != 2) {local_rc = 10;}
         }
-        printf("IDLE_QUEUE disp=%d pub2=%d err=%.4f\n", n_disp, pub2 ? 1 : 0, bcast_m.holdout_rel_err);
-        if(n_disp < 1 || !pub2) {local_rc = 7;}
+    }
+
+    /* 8. Cross-rank broadcast install + non-owner readback + rank-asymmetric finalize */
+    MLNeuralPotential bcast_m{};
+    if(ThisTask == 0 && local_rc == 0) {
+        if(!ml_engine_get_active_model_host(2, bcast_m)) {local_rc = 11;}
     }
     MPI_Bcast(&bcast_m, (int)sizeof(MLNeuralPotential), MPI_BYTE, 0, MPI_COMM_WORLD);
     if(ThisTask != 0) {
@@ -153,7 +318,7 @@ int main(int argc, char **argv)
         MLNeuralPotential chk{};
         bool ok_r = ml_engine_get_active_model_host(2, chk);
         if(!ok_r || chk.generation != bcast_m.generation || fabs(chk.holdout_rel_err - bcast_m.holdout_rel_err) > 1e-12) {
-            local_rc = 8;
+            local_rc = 12;
         } else {
             printf("RANK_SYNC rank=%d gen=%d ok=1\n", ThisTask, chk.generation);
         }
@@ -225,8 +390,12 @@ def test_ml_engine_autodiff_and_async_training():
         assert "TRAIN valid=1 gen=1" in r_run.stdout
         assert "WARM_START valid=1 gen=2" in r_run.stdout
         assert "PERSIST_CAND published=1" in r_run.stdout
-        assert "IDLE_QUEUE disp=" in r_run.stdout and "pub2=1" in r_run.stdout
+        assert "VEC_TRAIN valid=1 gen=1" in r_run.stdout and "shape_chg_ok=1" in r_run.stdout
+        assert "LOSS_REL_VS_ABS ok_a=1 ok_r=1" in r_run.stdout
+        assert "BUDGET_REFUSE tiny_disp=0" in r_run.stdout
+        assert "IDLE_SCHED disp=2 vec_done=1(@1) pot_done=1(@2)" in r_run.stdout
         assert "RANK_SYNC rank=1 gen=1 ok=1" in r_run.stdout
         assert "idle_disp=" in r_run.stdout and "idle_disp=0" not in r_run.stdout
+        assert "budget_skips=1" in r_run.stdout
     finally:
         shutil.rmtree(run_dir, ignore_errors=True)

@@ -40,8 +40,8 @@ static GizmoGpuEvent g_primary_idle_event;
 static bool       g_primary_event_created = false;
 static bool       g_job_inflight = false;
 
-/* Bounded per-slot idle-GPU task queue (enqueued without launching GPU work; dispatched
- * round-robin strictly during verified host-bound idle-GPU phases via ml_engine_dispatch_idle_tasks). */
+/* Bounded per-slot idle-GPU task queues (potential MLP + general vector MLP; dispatched by
+ * priority+aging score strictly during verified host-bound idle-GPU phases). */
 struct MlQueuedTask
 {
     bool valid = false;
@@ -53,22 +53,61 @@ struct MlQueuedTask
     double r_scale = 1.0;
     double a_scale = 1.0;
     int    n_adam_steps = 60;
+    int    steps_done = 0;
+    int    age_dispatches = 0;
     double lr = 0.012;
     double holdout_tol = 0.75;
+    int    loss_kind = ML_LOSS_HUBER_ABS;
+    double priority = 1.0;
     bool   warm_start = false;
     bool   orig_warm_start = false;
     bool   is_continuation = false;
 };
-static MlQueuedTask g_queued_tasks[ML_ENGINE_MAX_SLOTS];
-static int          g_rr_cursor = 0;
+struct MlQueuedVecTask
+{
+    bool valid = false;
+    uint64_t task_id = 0;
+    int    d_in = 3;
+    int    d_out = 3;
+    std::vector<MLVectorSample> samples;
+    double x_mean[ML_VEC_MAX_IN] = {0};
+    double x_scale[ML_VEC_MAX_IN] = {1,1,1,1,1,1,1,1};
+    double y_mean[ML_VEC_MAX_OUT] = {0};
+    double y_scale[ML_VEC_MAX_OUT] = {1,1,1,1};
+    int    n_adam_steps = 60;
+    int    steps_done = 0;
+    int    age_dispatches = 0;
+    double lr = 0.012;
+    double holdout_tol = 0.25;
+    int    loss_kind = ML_LOSS_HUBER_REL;
+    double priority = 1.0;
+    bool   warm_start = false;
+    bool   orig_warm_start = false;
+    bool   is_continuation = false;
+};
+static MlQueuedTask    g_queued_tasks[ML_ENGINE_MAX_SLOTS];
+static MlQueuedVecTask g_queued_vec_tasks[ML_ENGINE_MAX_VEC_SLOTS];
 static uint64_t     g_next_task_id = 1;
 static uint64_t     g_loaded_task_id = 0;
 static int          g_loaded_n_use = 0;
+static uint64_t     g_loaded_vec_task_id = 0;
+static int          g_loaded_vec_n_use = 0;
+
+/* Conservative per-phase idle-window duration estimator (8-sample rolling ring -> p25 lower quartile) */
+constexpr int ML_PHASE_HIST = 8;
+static double g_phase_t0[ML_IDLE_N_PHASES] = {0};
+static bool   g_phase_open[ML_IDLE_N_PHASES] = {false};
+static double g_phase_dur_ms[ML_IDLE_N_PHASES][ML_PHASE_HIST] = {{0}};
+static int    g_phase_dur_cnt[ML_IDLE_N_PHASES] = {0};
+static double g_est_fixed_ms = 0.25; /* conservative H2D + holdout/publish overhead */
+static double g_est_step_ms  = 0.15; /* conservative per-Adam-step cost on 16 SMs */
 
 /* Pending job metadata for per-slot atomic double-buffered publication */
+static int        g_pending_kind = ML_MODEL_POTENTIAL_MLP;
 static int        g_pending_slot = -1;
 static int        g_pending_buf  = 1;
 static int        g_active_buf[ML_ENGINE_MAX_SLOTS] = {0};
+static int        g_active_vec_buf[ML_ENGINE_MAX_VEC_SLOTS] = {0};
 static double     g_pending_holdout_tol = 0.25;
 static double     g_pending_ctr[3] = {0.0, 0.0, 0.0};
 static double     g_pending_rscale = 0.0;
@@ -82,6 +121,9 @@ static int        g_cand_buf[ML_ENGINE_MAX_SLOTS] = {0};
 static uint64_t   g_cand_task_id[ML_ENGINE_MAX_SLOTS] = {0};
 static double     g_cand_ctr[ML_ENGINE_MAX_SLOTS][3] = {{0}};
 static double     g_cand_rscale[ML_ENGINE_MAX_SLOTS] = {0};
+static int        g_vec_cand_initialized[ML_ENGINE_MAX_VEC_SLOTS] = {0};
+static int        g_vec_cand_buf[ML_ENGINE_MAX_VEC_SLOTS] = {0};
+static uint64_t   g_vec_cand_task_id[ML_ENGINE_MAX_VEC_SLOTS] = {0};
 
 constexpr int ML_ENG_N_TEAMS = 16; /* multi-SM sample-parallel teams for gradient reduction */
 
@@ -99,6 +141,19 @@ static Kokkos::View<MLNeuralPotential*, GIZMO_KOKKOS_PINNED_HOST_SPACE> g_host_m
 static Kokkos::View<MLForceSample*, GIZMO_KOKKOS_PINNED_HOST_SPACE>     g_host_samples_stage; /* pinned async H2D staging */
 static Kokkos::View<MLNeuralPotential, GIZMO_KOKKOS_PINNED_HOST_SPACE>  g_host_init_stage;    /* pinned async H2D staging */
 
+/* Lazy-allocated bounded pools for ML_MODEL_VECTOR_MLP (zero bytes on pure potential-only runs) */
+static bool g_vec_pools_inited = false;
+static Kokkos::View<MLVectorMLP*[2], ExecSpace>             g_dev_vec_models;
+static Kokkos::View<MLVectorMLP*, ExecSpace>                g_dev_vec_published;
+static Kokkos::View<MLVectorSample*, ExecSpace>             g_dev_vec_samples;
+static Kokkos::View<double*[ML_VEC_MAX_PARAMS], ExecSpace>  g_dev_vec_adam_m;
+static Kokkos::View<double*[ML_VEC_MAX_PARAMS], ExecSpace>  g_dev_vec_adam_v;
+static Kokkos::View<double*[ML_VEC_MAX_PARAMS], ExecSpace>  g_dev_vec_pgrad;
+static Kokkos::View<int*, ExecSpace>                        g_dev_vec_adam_t;
+static Kokkos::View<MLVectorMLP*, GIZMO_KOKKOS_PINNED_HOST_SPACE>    g_host_vec_mirror;
+static Kokkos::View<MLVectorSample*, GIZMO_KOKKOS_PINNED_HOST_SPACE> g_host_vec_samples_stage;
+static Kokkos::View<MLVectorMLP, GIZMO_KOKKOS_PINNED_HOST_SPACE>     g_host_vec_init_stage;
+
 /* Telemetry */
 static long long g_stat_jobs_submitted = 0;
 static long long g_stat_jobs_skipped_busy = 0;
@@ -107,6 +162,7 @@ static long long g_stat_rejected_holdout = 0;
 static long long g_stat_adam_steps = 0;
 static long long g_stat_idle_dispatches = 0;
 static long long g_stat_primary_busy_skips = 0;
+static long long g_stat_budget_skips = 0;
 
 /* Deterministic Xavier initialization of a 3 -> 16 -> 16 -> 1 tanh MLP */
 static void ml_init_weights_xavier(MLNeuralPotential &m, uint64_t seed)
@@ -131,12 +187,43 @@ static void ml_init_weights_xavier(MLNeuralPotential &m, uint64_t seed)
     m.holdout_rel_err = 1.0e30;
 }
 
+/* Deterministic Xavier initialization of a D_in -> 16 -> 16 -> D_out tanh vector MLP */
+static void ml_init_vec_weights_xavier(MLVectorMLP &m, int d_in, int d_out, uint64_t seed)
+{
+    auto next_u = [&seed]() -> double {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        return ((double)(seed & 0xFFFFFFFFULL) / 4294967296.0) * 2.0 - 1.0;
+    };
+    memset(&m, 0, sizeof(MLVectorMLP));
+    m.d_in  = std::max(1, std::min(d_in, ML_VEC_MAX_IN));
+    m.d_out = std::max(1, std::min(d_out, ML_VEC_MAX_OUT));
+    const double s1 = sqrt(6.0 / (double)(m.d_in + ML_VEC_H));
+    const double s2 = sqrt(6.0 / (double)(ML_VEC_H + ML_VEC_H));
+    const double s3 = sqrt(6.0 / (double)(ML_VEC_H + m.d_out));
+    double *W1 = m.w;
+    double *W2 = m.w + (ML_VEC_H * ML_VEC_MAX_IN) + ML_VEC_H;
+    double *W3 = W2 + (ML_VEC_H * ML_VEC_H) + ML_VEC_H;
+    for(int i = 0; i < ML_VEC_H; i++)
+        for(int d = 0; d < m.d_in; d++)
+            W1[i * ML_VEC_MAX_IN + d] = s1 * next_u();
+    for(int j = 0; j < ML_VEC_H * ML_VEC_H; j++) W2[j] = s2 * next_u();
+    for(int k = 0; k < m.d_out; k++)
+        for(int j = 0; j < ML_VEC_H; j++)
+            W3[k * ML_VEC_H + j] = s3 * next_u();
+    for(int d = 0; d < ML_VEC_MAX_IN; d++) {m.x_scale[d] = 1.0;}
+    for(int k = 0; k < ML_VEC_MAX_OUT; k++) {m.y_scale[k] = 1.0;}
+    m.valid = 0;
+    m.generation = 0;
+    m.holdout_rel_err = 1.0e30;
+}
+
 /* Exact analytic reverse-mode gradient of force loss w.r.t. all 353 MLP parameters for one sample.
- * Low-register formulation: stores only 5 x 16 = 80 doubles (h1, h2, q, c, back_h1) instead of
- * 11 x 16 = 176 doubles, recomputing dh = 1 - t^2 and d2h = -2*t*dh inline to cut spills sharply. */
+ * Supports both ML_LOSS_HUBER_ABS and ML_LOSS_HUBER_REL (relative-weighted by max(|a_target|, 0.1)). */
 KOKKOS_INLINE_FUNCTION
 void ml_mlp_sample_grad_atomic(const double *w, const MLForceSample &s, double huber_delta,
-                               double *grad_sh)
+                               int loss_kind, double *grad_sh)
 {
     const double *W1 = w;
     const double *b1 = w + 48;
@@ -171,12 +258,17 @@ void ml_mlp_sample_grad_atomic(const double *w, const MLForceSample &s, double h
         g_u[2] += s1i * W1[i * 3 + 2];
     }
 
-    const double r0 = (-g_u[0]) - s.a_target[0];
-    const double r1 = (-g_u[1]) - s.a_target[1];
-    const double r2 = (-g_u[2]) - s.a_target[2];
+    double inv_ref = 1.0;
+    if(loss_kind == ML_LOSS_HUBER_REL) {
+        const double anorm = sqrt(s.a_target[0]*s.a_target[0] + s.a_target[1]*s.a_target[1] + s.a_target[2]*s.a_target[2]);
+        inv_ref = 1.0 / ((anorm > 0.1) ? anorm : 0.1);
+    }
+    const double r0 = ((-g_u[0]) - s.a_target[0]) * inv_ref;
+    const double r1 = ((-g_u[1]) - s.a_target[1]) * inv_ref;
+    const double r2 = ((-g_u[2]) - s.a_target[2]) * inv_ref;
     const double rnorm = sqrt(r0 * r0 + r1 * r1 + r2 * r2);
     const double hfac = (rnorm > huber_delta && rnorm > 1.0e-30) ? (huber_delta / rnorm) : 1.0;
-    const double scale = s.weight * hfac;
+    const double scale = s.weight * hfac * inv_ref;
     const double e0 = -scale * r0, e1 = -scale * r1, e2 = -scale * r2;
 
     double c[ML_MLP_H1], back_h1[ML_MLP_H1];
@@ -223,6 +315,144 @@ void ml_mlp_sample_grad_atomic(const double *w, const MLForceSample &s, double h
     }
 }
 
+/* Exact analytic reverse-mode gradient for general D_in -> 16 -> 16 -> D_out MLVectorMLP.
+ * Per-thread locals: h1[16], h2[16], back_h1[16], r[4], e[4] (~56 doubles); team scratch is
+ * 2 * ML_VEC_MAX_PARAMS doubles (7,744 B). Verify register pressure via CUDA/HIP compiler reports. */
+KOKKOS_INLINE_FUNCTION
+void ml_vec_sample_grad_atomic(const double *w, int d_in, int d_out,
+                               const MLVectorSample &s, double huber_delta,
+                               int loss_kind, double *grad_sh)
+{
+    const int off_b1 = ML_VEC_H * ML_VEC_MAX_IN;
+    const int off_W2 = off_b1 + ML_VEC_H;
+    const int off_b2 = off_W2 + ML_VEC_H * ML_VEC_H;
+    const int off_W3 = off_b2 + ML_VEC_H;
+    const int off_b3 = off_W3 + ML_VEC_MAX_OUT * ML_VEC_H;
+
+    const double *W1 = w;
+    const double *b1 = w + off_b1;
+    const double *W2 = w + off_W2;
+    const double *b2 = w + off_b2;
+    const double *W3 = w + off_W3;
+    const double *b3 = w + off_b3;
+
+    double h1[ML_VEC_H], h2[ML_VEC_H];
+    for(int i = 0; i < ML_VEC_H; i++) {
+        double z = b1[i];
+        const double *row = W1 + i * ML_VEC_MAX_IN;
+        for(int d = 0; d < d_in; d++) {z += row[d] * s.x[d];}
+        h1[i] = tanh(z);
+    }
+    for(int j = 0; j < ML_VEC_H; j++) {
+        double z = b2[j];
+        const double *row = W2 + j * ML_VEC_H;
+        for(int i = 0; i < ML_VEC_H; i++) {z += row[i] * h1[i];}
+        h2[j] = tanh(z);
+    }
+    double r[ML_VEC_MAX_OUT];
+    double ynorm2 = 0.0;
+    for(int k = 0; k < d_out; k++) {
+        double out = b3[k];
+        const double *row = W3 + k * ML_VEC_H;
+        for(int j = 0; j < ML_VEC_H; j++) {out += row[j] * h2[j];}
+        r[k] = out - s.y[k];
+        ynorm2 += s.y[k] * s.y[k];
+    }
+    double inv_ref = 1.0;
+    if(loss_kind == ML_LOSS_HUBER_REL) {
+        const double yn = sqrt(ynorm2);
+        inv_ref = 1.0 / ((yn > 0.1) ? yn : 0.1);
+    }
+    double rnorm2 = 0.0;
+    for(int k = 0; k < d_out; k++) {r[k] *= inv_ref; rnorm2 += r[k] * r[k];}
+    const double rnorm = sqrt(rnorm2);
+    const double hfac = (rnorm > huber_delta && rnorm > 1.0e-30) ? (huber_delta / rnorm) : 1.0;
+    const double scale = s.weight * hfac * inv_ref;
+
+    double e[ML_VEC_MAX_OUT];
+    for(int k = 0; k < d_out; k++) {
+        e[k] = scale * r[k];
+        Kokkos::atomic_add(&grad_sh[off_b3 + k], e[k]);
+        for(int j = 0; j < ML_VEC_H; j++) {
+            Kokkos::atomic_add(&grad_sh[off_W3 + k * ML_VEC_H + j], e[k] * h2[j]);
+        }
+    }
+    double back_h1[ML_VEC_H];
+    for(int i = 0; i < ML_VEC_H; i++) {back_h1[i] = 0.0;}
+    for(int j = 0; j < ML_VEC_H; j++) {
+        double gj = 0.0;
+        for(int k = 0; k < d_out; k++) {gj += e[k] * W3[k * ML_VEC_H + j];}
+        const double dz2 = gj * (1.0 - h2[j] * h2[j]);
+        Kokkos::atomic_add(&grad_sh[off_b2 + j], dz2);
+        const double *row = W2 + j * ML_VEC_H;
+        for(int i = 0; i < ML_VEC_H; i++) {
+            Kokkos::atomic_add(&grad_sh[off_W2 + j * ML_VEC_H + i], dz2 * h1[i]);
+            back_h1[i] += dz2 * row[i];
+        }
+    }
+    for(int i = 0; i < ML_VEC_H; i++) {
+        const double dz1 = back_h1[i] * (1.0 - h1[i] * h1[i]);
+        Kokkos::atomic_add(&grad_sh[off_b1 + i], dz1);
+        for(int d = 0; d < d_in; d++) {
+            Kokkos::atomic_add(&grad_sh[i * ML_VEC_MAX_IN + d], dz1 * s.x[d]);
+        }
+    }
+}
+
+static void ml_engine_init_vec_pools(void)
+{
+    if(g_vec_pools_inited) {return;}
+    g_dev_vec_models         = Kokkos::View<MLVectorMLP*[2], ExecSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_eng_vec_models"), ML_ENGINE_MAX_VEC_SLOTS);
+    g_dev_vec_published      = Kokkos::View<MLVectorMLP*, ExecSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_eng_vec_published"), ML_ENGINE_MAX_VEC_SLOTS);
+    g_dev_vec_samples        = Kokkos::View<MLVectorSample*, ExecSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_eng_vec_samples"), ML_ENGINE_MAX_SAMPLES);
+    g_dev_vec_adam_m         = Kokkos::View<double*[ML_VEC_MAX_PARAMS], ExecSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_eng_vec_adam_m"), ML_ENGINE_MAX_VEC_SLOTS);
+    g_dev_vec_adam_v         = Kokkos::View<double*[ML_VEC_MAX_PARAMS], ExecSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_eng_vec_adam_v"), ML_ENGINE_MAX_VEC_SLOTS);
+    g_dev_vec_pgrad          = Kokkos::View<double*[ML_VEC_MAX_PARAMS], ExecSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_eng_vec_pgrad"), ML_ENG_N_TEAMS);
+    g_dev_vec_adam_t         = Kokkos::View<int*, ExecSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_eng_vec_adam_t"), ML_ENGINE_MAX_VEC_SLOTS);
+    g_host_vec_mirror        = Kokkos::View<MLVectorMLP*, GIZMO_KOKKOS_PINNED_HOST_SPACE>("ml_eng_vec_mirror", ML_ENGINE_MAX_VEC_SLOTS);
+    g_host_vec_samples_stage = Kokkos::View<MLVectorSample*, GIZMO_KOKKOS_PINNED_HOST_SPACE>("ml_eng_vec_samples_stage", ML_ENGINE_MAX_SAMPLES);
+    g_host_vec_init_stage    = Kokkos::View<MLVectorMLP, GIZMO_KOKKOS_PINNED_HOST_SPACE>("ml_eng_vec_init_stage");
+
+    auto h_vm  = Kokkos::create_mirror_view(g_dev_vec_models);
+    auto h_vp  = Kokkos::create_mirror_view(g_dev_vec_published);
+    for(int s = 0; s < ML_ENGINE_MAX_VEC_SLOTS; s++) {
+        ml_init_vec_weights_xavier(h_vm(s, 0), 3, 3, 0x517CC1B727220A95ULL + (uint64_t)s * 99991ULL);
+        h_vm(s, 1) = h_vm(s, 0);
+        h_vp(s) = h_vm(s, 0);
+        g_host_vec_mirror(s) = h_vm(s, 0);
+        g_active_vec_buf[s] = 0;
+        g_vec_cand_initialized[s] = 0;
+        g_vec_cand_buf[s] = 1;
+        g_vec_cand_task_id[s] = 0;
+    }
+    if(g_train_space) {
+        Kokkos::deep_copy(*g_train_space, g_dev_vec_models, h_vm);
+        Kokkos::deep_copy(*g_train_space, g_dev_vec_published, h_vp);
+        Kokkos::deep_copy(*g_train_space, g_dev_vec_adam_m, 0.0);
+        Kokkos::deep_copy(*g_train_space, g_dev_vec_adam_v, 0.0);
+        Kokkos::deep_copy(*g_train_space, g_dev_vec_adam_t, 0);
+        g_train_space->fence(); /* h_vm/h_vp are stack-local host mirrors; fence only *g_train_space */
+    } else {
+        Kokkos::deep_copy(g_dev_vec_models, h_vm);
+        Kokkos::deep_copy(g_dev_vec_published, h_vp);
+        Kokkos::deep_copy(g_dev_vec_adam_m, 0.0);
+        Kokkos::deep_copy(g_dev_vec_adam_v, 0.0);
+        Kokkos::deep_copy(g_dev_vec_adam_t, 0);
+    }
+    g_vec_pools_inited = true;
+}
+
+static double ml_phase_p25_ms(int phase_id)
+{
+    if(phase_id < 0 || phase_id >= ML_IDLE_N_PHASES) {return 0.0;}
+    const int n = std::min(g_phase_dur_cnt[phase_id], ML_PHASE_HIST);
+    if(n <= 0) {return 0.0;}
+    double tmp[ML_PHASE_HIST];
+    for(int i = 0; i < n; i++) {tmp[i] = g_phase_dur_ms[phase_id][i];}
+    std::sort(tmp, tmp + n);
+    return tmp[n / 4];
+}
+
 } /* anonymous namespace */
 
 void ml_engine_init(void)
@@ -241,14 +471,14 @@ void ml_engine_init(void)
     timing_breakdown_register_instance(*g_train_space);
     g_event_created = (g_train_event.create() == 0);
 
-    g_dev_models         = Kokkos::View<MLNeuralPotential*[2], ExecSpace>("ml_eng_models", ML_ENGINE_MAX_SLOTS);
-    g_dev_published      = Kokkos::View<MLNeuralPotential*, ExecSpace>("ml_eng_published", ML_ENGINE_MAX_SLOTS);
-    g_dev_samples        = Kokkos::View<MLForceSample*, ExecSpace>("ml_eng_samples", ML_ENGINE_MAX_SAMPLES);
-    g_dev_adam_m         = Kokkos::View<double*[ML_MLP_NPARAMS], ExecSpace>("ml_eng_adam_m", ML_ENGINE_MAX_SLOTS);
-    g_dev_adam_v         = Kokkos::View<double*[ML_MLP_NPARAMS], ExecSpace>("ml_eng_adam_v", ML_ENGINE_MAX_SLOTS);
-    g_dev_pgrad          = Kokkos::View<double*[ML_MLP_NPARAMS], ExecSpace>("ml_eng_pgrad", ML_ENG_N_TEAMS);
-    g_dev_adam_t         = Kokkos::View<int*, ExecSpace>("ml_eng_adam_t", ML_ENGINE_MAX_SLOTS);
-    g_dev_holdout        = Kokkos::View<double*, ExecSpace>("ml_eng_dev_holdout", 2);
+    g_dev_models         = Kokkos::View<MLNeuralPotential*[2], ExecSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_eng_models"), ML_ENGINE_MAX_SLOTS);
+    g_dev_published      = Kokkos::View<MLNeuralPotential*, ExecSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_eng_published"), ML_ENGINE_MAX_SLOTS);
+    g_dev_samples        = Kokkos::View<MLForceSample*, ExecSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_eng_samples"), ML_ENGINE_MAX_SAMPLES);
+    g_dev_adam_m         = Kokkos::View<double*[ML_MLP_NPARAMS], ExecSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_eng_adam_m"), ML_ENGINE_MAX_SLOTS);
+    g_dev_adam_v         = Kokkos::View<double*[ML_MLP_NPARAMS], ExecSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_eng_adam_v"), ML_ENGINE_MAX_SLOTS);
+    g_dev_pgrad          = Kokkos::View<double*[ML_MLP_NPARAMS], ExecSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_eng_pgrad"), ML_ENG_N_TEAMS);
+    g_dev_adam_t         = Kokkos::View<int*, ExecSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_eng_adam_t"), ML_ENGINE_MAX_SLOTS);
+    g_dev_holdout        = Kokkos::View<double*, ExecSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_eng_dev_holdout"), 2);
     g_host_holdout       = Kokkos::View<double*, GIZMO_KOKKOS_PINNED_HOST_SPACE>("ml_eng_host_holdout", 2);
     g_host_models_mirror = Kokkos::View<MLNeuralPotential*, GIZMO_KOKKOS_PINNED_HOST_SPACE>("ml_eng_host_mirror", ML_ENGINE_MAX_SLOTS);
     g_host_samples_stage = Kokkos::View<MLForceSample*, GIZMO_KOKKOS_PINNED_HOST_SPACE>("ml_eng_host_samples_stage", ML_ENGINE_MAX_SAMPLES);
@@ -268,14 +498,24 @@ void ml_engine_init(void)
         g_cand_ctr[s][0] = g_cand_ctr[s][1] = g_cand_ctr[s][2] = 0.0;
         g_cand_rscale[s] = 0.0;
     }
-    Kokkos::deep_copy(g_dev_models, h_models);
-    Kokkos::deep_copy(g_dev_published, h_pub);
-    Kokkos::deep_copy(g_dev_adam_m, 0.0);
-    Kokkos::deep_copy(g_dev_adam_v, 0.0);
-    Kokkos::deep_copy(g_dev_adam_t, 0);
     g_host_holdout(0) = 1.0e30;
     g_host_holdout(1) = 0.0;
-    Kokkos::deep_copy(g_dev_holdout, g_host_holdout);
+    if(g_train_space) {
+        Kokkos::deep_copy(*g_train_space, g_dev_models, h_models);
+        Kokkos::deep_copy(*g_train_space, g_dev_published, h_pub);
+        Kokkos::deep_copy(*g_train_space, g_dev_adam_m, 0.0);
+        Kokkos::deep_copy(*g_train_space, g_dev_adam_v, 0.0);
+        Kokkos::deep_copy(*g_train_space, g_dev_adam_t, 0);
+        Kokkos::deep_copy(*g_train_space, g_dev_holdout, g_host_holdout);
+        g_train_space->fence(); /* fences only secondary stream, never primary! */
+    } else {
+        Kokkos::deep_copy(g_dev_models, h_models);
+        Kokkos::deep_copy(g_dev_published, h_pub);
+        Kokkos::deep_copy(g_dev_adam_m, 0.0);
+        Kokkos::deep_copy(g_dev_adam_v, 0.0);
+        Kokkos::deep_copy(g_dev_adam_t, 0);
+        Kokkos::deep_copy(g_dev_holdout, g_host_holdout);
+    }
 
     g_pending_slot = -1;
     g_job_inflight = false;
@@ -290,8 +530,12 @@ void ml_engine_release_device_pools(void)
     if(g_event_created) {g_train_event.destroy(); g_event_created = false;}
     if(g_primary_event_created) {g_primary_idle_event.destroy(); g_primary_event_created = false;}
     for(int s = 0; s < ML_ENGINE_MAX_SLOTS; s++) {g_queued_tasks[s].valid = false; g_queued_tasks[s].task_id = 0; g_queued_tasks[s].samples.clear();}
+    for(int s = 0; s < ML_ENGINE_MAX_VEC_SLOTS; s++) {g_queued_vec_tasks[s].valid = false; g_queued_vec_tasks[s].task_id = 0; g_queued_vec_tasks[s].samples.clear();}
     g_loaded_task_id = 0;
     g_loaded_n_use = 0;
+    g_loaded_vec_task_id = 0;
+    g_loaded_vec_n_use = 0;
+    for(int p = 0; p < ML_IDLE_N_PHASES; p++) {g_phase_open[p] = false; g_phase_dur_cnt[p] = 0;}
     delete g_train_space;
     g_train_space = nullptr;
 
@@ -307,6 +551,19 @@ void ml_engine_release_device_pools(void)
     g_host_models_mirror = Kokkos::View<MLNeuralPotential*, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
     g_host_samples_stage = Kokkos::View<MLForceSample*, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
     g_host_init_stage    = Kokkos::View<MLNeuralPotential, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
+    if(g_vec_pools_inited) {
+        g_dev_vec_models         = Kokkos::View<MLVectorMLP*[2], ExecSpace>();
+        g_dev_vec_published      = Kokkos::View<MLVectorMLP*, ExecSpace>();
+        g_dev_vec_samples        = Kokkos::View<MLVectorSample*, ExecSpace>();
+        g_dev_vec_adam_m         = Kokkos::View<double*[ML_VEC_MAX_PARAMS], ExecSpace>();
+        g_dev_vec_adam_v         = Kokkos::View<double*[ML_VEC_MAX_PARAMS], ExecSpace>();
+        g_dev_vec_pgrad          = Kokkos::View<double*[ML_VEC_MAX_PARAMS], ExecSpace>();
+        g_dev_vec_adam_t         = Kokkos::View<int*, ExecSpace>();
+        g_host_vec_mirror        = Kokkos::View<MLVectorMLP*, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
+        g_host_vec_samples_stage = Kokkos::View<MLVectorSample*, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
+        g_host_vec_init_stage    = Kokkos::View<MLVectorMLP, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
+        g_vec_pools_inited = false;
+    }
     g_inited = false;
 }
 
@@ -316,15 +573,34 @@ void ml_engine_finalize(void)
 
     /* Collective across ALL ranks: rank 0 may have initialized/submitted jobs while
      * non-root ranks never called ml_engine_init() (prevents MPI_Reduce deadlock). */
-    long long loc[7] = {g_stat_jobs_submitted, g_stat_jobs_skipped_busy,
+    long long loc[8] = {g_stat_jobs_submitted, g_stat_jobs_skipped_busy,
                         g_stat_published, g_stat_rejected_holdout, g_stat_adam_steps,
-                        g_stat_idle_dispatches, g_stat_primary_busy_skips};
-    long long glob[7] = {0, 0, 0, 0, 0, 0, 0};
-    MPI_Reduce(loc, glob, 7, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+                        g_stat_idle_dispatches, g_stat_primary_busy_skips, g_stat_budget_skips};
+    long long glob[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    MPI_Reduce(loc, glob, 8, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
     if(ThisTask == 0 && glob[0] > 0) {
-        printf("ML_ENGINE summary: async_jobs=%lld idle_disp=%lld prim_busy=%lld busy_skips=%lld published=%lld rejected=%lld adam_steps=%lld\n",
-               glob[0], glob[5], glob[6], glob[1], glob[2], glob[3], glob[4]);
+        printf("ML_ENGINE summary: async_jobs=%lld idle_disp=%lld prim_busy=%lld budget_skips=%lld busy_skips=%lld published=%lld rejected=%lld adam_steps=%lld\n",
+               glob[0], glob[5], glob[6], glob[7], glob[1], glob[2], glob[3], glob[4]);
         fflush(stdout);
+    }
+}
+
+void ml_engine_idle_window_begin(int phase_id)
+{
+    if(phase_id < 0 || phase_id >= ML_IDLE_N_PHASES) {return;}
+    g_phase_t0[phase_id] = MPI_Wtime();
+    g_phase_open[phase_id] = true;
+}
+
+void ml_engine_idle_window_end(int phase_id)
+{
+    if(phase_id < 0 || phase_id >= ML_IDLE_N_PHASES || !g_phase_open[phase_id]) {return;}
+    const double dt_ms = std::max(0.0, (MPI_Wtime() - g_phase_t0[phase_id]) * 1000.0);
+    g_phase_open[phase_id] = false;
+    if(dt_ms >= 0.0 && std::isfinite(dt_ms)) {
+        const int idx = g_phase_dur_cnt[phase_id] % ML_PHASE_HIST;
+        g_phase_dur_ms[phase_id][idx] = dt_ms;
+        g_phase_dur_cnt[phase_id]++;
     }
 }
 
@@ -333,18 +609,54 @@ void ml_engine_enqueue_train_task(int slot_id,
                                   const double ctr[3], const double v_ctr[3], const double a0[3],
                                   double r_scale, double a_scale,
                                   int n_adam_steps, double lr, double holdout_tol,
-                                  bool warm_start)
+                                  bool warm_start, int loss_kind, double priority)
 {
-    if(slot_id < 0 || slot_id >= ML_ENGINE_MAX_SLOTS || !h_samples || n_samples < 16) {return;}
+    if(slot_id < 0 || slot_id >= ML_ENGINE_MAX_SLOTS || !h_samples || n_samples < 16 || n_adam_steps <= 0) {return;}
     const int n_use = std::min(n_samples, ML_ENGINE_MAX_SAMPLES);
     MlQueuedTask &qt = g_queued_tasks[slot_id];
+    const int preserved_age = qt.valid ? qt.age_dispatches : 0;
     qt.samples.assign(h_samples, h_samples + n_use);
     for(int d = 0; d < 3; d++) {qt.ctr[d] = ctr[d]; qt.v_ctr[d] = v_ctr[d]; qt.a0[d] = a0[d];}
     qt.r_scale = r_scale;
     qt.a_scale = a_scale;
     qt.n_adam_steps = n_adam_steps;
+    qt.steps_done = 0;
+    qt.age_dispatches = preserved_age;
     qt.lr = lr;
     qt.holdout_tol = holdout_tol;
+    qt.loss_kind = loss_kind;
+    qt.priority = (std::isfinite(priority) && priority > 0.0) ? priority : 1.0;
+    qt.warm_start = warm_start;
+    qt.orig_warm_start = warm_start;
+    qt.is_continuation = false;
+    qt.task_id = ++g_next_task_id;
+    qt.valid = true;
+}
+
+void ml_engine_enqueue_vector_task(int vec_slot, int d_in, int d_out,
+                                   const MLVectorSample *h_samples, int n_samples,
+                                   const double x_mean[ML_VEC_MAX_IN], const double x_scale[ML_VEC_MAX_IN],
+                                   const double y_mean[ML_VEC_MAX_OUT], const double y_scale[ML_VEC_MAX_OUT],
+                                   int n_adam_steps, double lr, double holdout_tol,
+                                   bool warm_start, int loss_kind, double priority)
+{
+    if(vec_slot < 0 || vec_slot >= ML_ENGINE_MAX_VEC_SLOTS || !h_samples || n_samples < 16 || n_adam_steps <= 0) {return;}
+    if(d_in < 1 || d_in > ML_VEC_MAX_IN || d_out < 1 || d_out > ML_VEC_MAX_OUT) {return;}
+    const int n_use = std::min(n_samples, ML_ENGINE_MAX_SAMPLES);
+    MlQueuedVecTask &qt = g_queued_vec_tasks[vec_slot];
+    const int preserved_age = qt.valid ? qt.age_dispatches : 0;
+    qt.d_in = d_in;
+    qt.d_out = d_out;
+    qt.samples.assign(h_samples, h_samples + n_use);
+    for(int d = 0; d < ML_VEC_MAX_IN; d++) {qt.x_mean[d] = x_mean ? x_mean[d] : 0.0; qt.x_scale[d] = (x_scale && x_scale[d] > 1.0e-30) ? x_scale[d] : 1.0;}
+    for(int k = 0; k < ML_VEC_MAX_OUT; k++) {qt.y_mean[k] = y_mean ? y_mean[k] : 0.0; qt.y_scale[k] = (y_scale && y_scale[k] > 1.0e-30) ? y_scale[k] : 1.0;}
+    qt.n_adam_steps = n_adam_steps;
+    qt.steps_done = 0;
+    qt.age_dispatches = preserved_age;
+    qt.lr = lr;
+    qt.holdout_tol = holdout_tol;
+    qt.loss_kind = loss_kind;
+    qt.priority = (std::isfinite(priority) && priority > 0.0) ? priority : 1.0;
     qt.warm_start = warm_start;
     qt.orig_warm_start = warm_start;
     qt.is_continuation = false;
@@ -357,24 +669,70 @@ static bool ml_engine_submit_async_train_impl(int slot_id,
                                               const double ctr[3], const double v_ctr[3], const double a0[3],
                                               double r_scale, double a_scale,
                                               int n_adam_steps, double lr, double holdout_tol,
-                                              bool warm_start, uint64_t task_id, bool is_final_chunk,
-                                              bool is_continuation, bool orig_warm_start);
+                                              bool warm_start, int loss_kind, uint64_t task_id,
+                                              bool is_final_chunk, bool is_continuation, bool orig_warm_start);
+
+static bool ml_engine_submit_async_vector_impl(int vec_slot, int d_in, int d_out,
+                                               const MLVectorSample *h_samples, int n_samples,
+                                               const double x_mean[ML_VEC_MAX_IN], const double x_scale[ML_VEC_MAX_IN],
+                                               const double y_mean[ML_VEC_MAX_OUT], const double y_scale[ML_VEC_MAX_OUT],
+                                               int n_adam_steps, double lr, double holdout_tol,
+                                               bool warm_start, int loss_kind, uint64_t task_id,
+                                               bool is_final_chunk, bool is_continuation, bool orig_warm_start);
 
 bool ml_engine_dispatch_idle_tasks(int phase_id)
 {
     ml_engine_poll_and_publish();
     if(g_job_inflight) {return false;}
 
-    /* Check if any slot has a pending task before touching GPU events */
-    int pick = -1;
-    for(int off = 0; off < ML_ENGINE_MAX_SLOTS; off++) {
-        const int s = (g_rr_cursor + off) % ML_ENGINE_MAX_SLOTS;
-        if(g_queued_tasks[s].valid) {pick = s; break;}
+    /* Priority + aging selection across ALL queued tasks (both potential MLP and vector MLP). */
+    int pick_kind = -1;
+    int pick_slot = -1;
+    double best_score = -1.0;
+    for(int s = 0; s < ML_ENGINE_MAX_SLOTS; s++) {
+        if(!g_queued_tasks[s].valid) {continue;}
+        const MlQueuedTask &qt = g_queued_tasks[s];
+        const double sc = qt.priority * (1.0 + 0.1 * (double)qt.age_dispatches) / (1.0 + 0.05 * (double)qt.steps_done);
+        if(sc > best_score) {best_score = sc; pick_kind = ML_MODEL_POTENTIAL_MLP; pick_slot = s;}
     }
-    if(pick < 0) {return false;}
-    if(!g_inited) {ml_engine_init();}
+    for(int s = 0; s < ML_ENGINE_MAX_VEC_SLOTS; s++) {
+        if(!g_queued_vec_tasks[s].valid) {continue;}
+        const MlQueuedVecTask &qt = g_queued_vec_tasks[s];
+        const double sc = qt.priority * (1.0 + 0.1 * (double)qt.age_dispatches) / (1.0 + 0.05 * (double)qt.steps_done);
+        if(sc > best_score) {best_score = sc; pick_kind = ML_MODEL_VECTOR_MLP; pick_slot = s;}
+    }
+    if(pick_slot < 0) {return false;}
 
-    /* Verify current primary GPU stream is idle (Codex v10 P1-1/P1-5: fail closed if event unavailable). */
+    /* Conservative lower-quantile (p25) duration budgeting (Codex P0-1 & P1-3):
+     * scale per-step estimate by model kind and batch size; check budget & primary-stream
+     * idleness BEFORE any cold pool allocation so skipped dispatches do zero GPU work. */
+    const int pick_nsamp = (pick_kind == ML_MODEL_POTENTIAL_MLP)
+                         ? (int)g_queued_tasks[pick_slot].samples.size()
+                         : (int)g_queued_vec_tasks[pick_slot].samples.size();
+    const double kind_mult  = (pick_kind == ML_MODEL_VECTOR_MLP) ? 1.35 : 1.0;
+    const double batch_mult = std::max(1.0, (double)pick_nsamp / 256.0);
+    const double eff_step_ms = g_est_step_ms * kind_mult * batch_mult;
+
+    const int phase_cap = (phase_id == ML_IDLE_PHASE_TREEWAIT) ? 12
+                        : ((phase_id == ML_IDLE_PHASE_TIMESTEP) ? 20 : 60);
+    int budget_cap = phase_cap;
+    if(phase_id != ML_IDLE_PHASE_EXPLICIT && phase_id >= 0 && phase_id < ML_IDLE_N_PHASES) {
+        if(g_phase_dur_cnt[phase_id] >= 4) {
+            const double p25_ms = ml_phase_p25_ms(phase_id);
+            const double avail_ms = 0.60 * p25_ms - g_est_fixed_ms;
+            if(avail_ms < eff_step_ms) {
+                g_stat_budget_skips++;
+                return false;
+            }
+            const int by_dur = std::max(1, (int)floor(avail_ms / eff_step_ms));
+            budget_cap = std::min(phase_cap, by_dur);
+        } else {
+            const int cold_cap = (phase_id == ML_IDLE_PHASE_TREEWAIT || phase_id == ML_IDLE_PHASE_TIMESTEP) ? 8 : 16;
+            budget_cap = std::min(phase_cap, cold_cap);
+        }
+    }
+
+    /* Verify current primary GPU stream is idle (fail closed if event unavailable on GPU builds). */
     if(!g_primary_event_created) {
         g_primary_event_created = (g_primary_idle_event.create() == 0);
     }
@@ -396,48 +754,67 @@ bool ml_engine_dispatch_idle_tasks(int phase_id)
             return false;
         }
     }
+    if(!g_inited) {ml_engine_init();}
 
-    /* Phase-aware bounded step quantum: shorter host phases (TREEWAIT/TIMESTEP) execute a small
-     * multi-SM quantum (<0.5 ms) and re-queue remaining steps; longer host phases
-     * (DOMAIN/TREEBUILD) run up to 60 steps (~1.0-1.5 ms on 16 SMs) without leaking into gravity. */
-    MlQueuedTask &qt = g_queued_tasks[pick];
-    const int phase_cap = (phase_id == ML_IDLE_PHASE_TREEWAIT) ? 12
-                        : ((phase_id == ML_IDLE_PHASE_TIMESTEP) ? 20 : 60);
-    const int run_steps = std::min(qt.n_adam_steps, phase_cap);
-    const int rem_steps = qt.n_adam_steps - run_steps;
-    const bool ok = ml_engine_submit_async_train_impl(
-        pick, qt.samples.data(), (int)qt.samples.size(),
-        qt.ctr, qt.v_ctr, qt.a0, qt.r_scale, qt.a_scale,
-        run_steps, qt.lr, qt.holdout_tol, qt.warm_start,
-        qt.task_id, (rem_steps == 0), qt.is_continuation, qt.orig_warm_start);
+    bool ok = false;
+    if(pick_kind == ML_MODEL_POTENTIAL_MLP) {
+        MlQueuedTask &qt = g_queued_tasks[pick_slot];
+        const int run_steps = std::max(1, std::min(qt.n_adam_steps, budget_cap));
+        const int rem_steps = qt.n_adam_steps - run_steps;
+        ok = ml_engine_submit_async_train_impl(
+            pick_slot, qt.samples.data(), (int)qt.samples.size(),
+            qt.ctr, qt.v_ctr, qt.a0, qt.r_scale, qt.a_scale,
+            run_steps, qt.lr, qt.holdout_tol, qt.warm_start, qt.loss_kind,
+            qt.task_id, (rem_steps == 0), qt.is_continuation, qt.orig_warm_start);
+        if(ok) {
+            qt.steps_done += run_steps;
+            qt.age_dispatches = 0;
+            if(rem_steps > 0) {
+                qt.n_adam_steps = rem_steps;
+                qt.warm_start = false;
+                qt.is_continuation = true;
+            } else {
+                qt.valid = false;
+                qt.is_continuation = false;
+            }
+        }
+    } else {
+        MlQueuedVecTask &qt = g_queued_vec_tasks[pick_slot];
+        const int run_steps = std::max(1, std::min(qt.n_adam_steps, budget_cap));
+        const int rem_steps = qt.n_adam_steps - run_steps;
+        ok = ml_engine_submit_async_vector_impl(
+            pick_slot, qt.d_in, qt.d_out, qt.samples.data(), (int)qt.samples.size(),
+            qt.x_mean, qt.x_scale, qt.y_mean, qt.y_scale,
+            run_steps, qt.lr, qt.holdout_tol, qt.warm_start, qt.loss_kind,
+            qt.task_id, (rem_steps == 0), qt.is_continuation, qt.orig_warm_start);
+        if(ok) {
+            qt.steps_done += run_steps;
+            qt.age_dispatches = 0;
+            if(rem_steps > 0) {
+                qt.n_adam_steps = rem_steps;
+                qt.warm_start = false;
+                qt.is_continuation = true;
+            } else {
+                qt.valid = false;
+                qt.is_continuation = false;
+            }
+        }
+    }
     if(ok) {
         g_stat_idle_dispatches++;
-        if(rem_steps > 0) {
-            qt.n_adam_steps = rem_steps;
-            qt.warm_start = false; /* continue from persistent candidate buf & Adam state */
-            qt.is_continuation = true;
-        } else {
-            qt.valid = false;
-            qt.is_continuation = false;
+        /* Age all waiting tasks so no lower-priority task can starve */
+        for(int s = 0; s < ML_ENGINE_MAX_SLOTS; s++) {
+            if(g_queued_tasks[s].valid && !(pick_kind == ML_MODEL_POTENTIAL_MLP && s == pick_slot)) {
+                g_queued_tasks[s].age_dispatches++;
+            }
         }
-        g_rr_cursor = (pick + 1) % ML_ENGINE_MAX_SLOTS;
+        for(int s = 0; s < ML_ENGINE_MAX_VEC_SLOTS; s++) {
+            if(g_queued_vec_tasks[s].valid && !(pick_kind == ML_MODEL_VECTOR_MLP && s == pick_slot)) {
+                g_queued_vec_tasks[s].age_dispatches++;
+            }
+        }
     }
     return ok;
-}
-
-void ml_engine_install_broadcast_model(int slot_id, const MLNeuralPotential &model)
-{
-    if(slot_id < 0 || slot_id >= ML_ENGINE_MAX_SLOTS) {return;}
-    if(!g_inited) {ml_engine_init();}
-    g_host_models_mirror(slot_id) = model;
-    auto sub_pub  = Kokkos::subview(g_dev_published, slot_id);
-    auto sub_host = Kokkos::subview(g_host_models_mirror, slot_id);
-    if(g_train_space) {
-        Kokkos::deep_copy(*g_train_space, sub_pub, sub_host);
-        g_train_space->fence();
-    } else {
-        Kokkos::deep_copy(sub_pub, sub_host);
-    }
 }
 
 bool ml_engine_poll_and_publish(void)
@@ -463,12 +840,77 @@ bool ml_engine_poll_and_publish(void)
             }
         }
     }
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    /* Avoid cross-stream WAR hazard (Codex P1-5): before overwriting g_dev_[vec_]published(slot)
+     * on a final passing chunk, confirm the primary GPU stream is idle; if busy, defer publish
+     * to the next poll without blocking. */
+    if(g_pending_final_chunk && g_host_holdout(1) > 0.5) {
+        if(!g_primary_event_created) {g_primary_event_created = (g_primary_idle_event.create() == 0);}
+        if(g_primary_event_created) {
+            ExecSpace primary_exec;
+            if(g_primary_idle_event.record(primary_exec) != 0 ||
+               g_primary_idle_event.query() != GIZMO_GPU_EVENT_COMPLETE) {
+                g_job_completed_sync = true; /* training already finished; retry publish next poll */
+                return false;
+            }
+        }
+    }
+#endif
     g_job_inflight = false;
     g_job_completed_sync = false;
+    const int kind = g_pending_kind;
     const int slot = g_pending_slot;
     const int dst_buf = g_pending_buf;
     const bool final_chunk = g_pending_final_chunk;
     g_pending_slot = -1;
+
+    if(kind == ML_MODEL_VECTOR_MLP) {
+        if(!final_chunk) {
+            const bool finite_inter = std::isfinite(g_host_holdout(0));
+            if(slot >= 0 && slot < ML_ENGINE_MAX_VEC_SLOTS && finite_inter) {
+                g_vec_cand_initialized[slot] = 1;
+                g_vec_cand_buf[slot] = dst_buf;
+                g_vec_cand_task_id[slot] = g_pending_task_id;
+            } else if(slot >= 0 && slot < ML_ENGINE_MAX_VEC_SLOTS) {
+                g_vec_cand_initialized[slot] = 0;
+                g_vec_cand_task_id[slot] = 0;
+                if(g_queued_vec_tasks[slot].valid && g_queued_vec_tasks[slot].task_id == g_pending_task_id) {
+                    g_queued_vec_tasks[slot].valid = false;
+                    g_queued_vec_tasks[slot].is_continuation = false;
+                }
+            }
+            return false;
+        }
+        const double hold_err = g_host_holdout(0);
+        const bool finite_err = std::isfinite(hold_err);
+        if(slot >= 0 && slot < ML_ENGINE_MAX_VEC_SLOTS && finite_err) {
+            g_vec_cand_initialized[slot] = 1;
+            g_vec_cand_buf[slot] = dst_buf;
+            g_vec_cand_task_id[slot] = g_pending_task_id;
+        } else if(slot >= 0 && slot < ML_ENGINE_MAX_VEC_SLOTS) {
+            g_vec_cand_initialized[slot] = 0;
+            g_vec_cand_task_id[slot] = 0;
+        }
+        const bool passed = (g_host_holdout(1) > 0.5 && finite_err && hold_err <= g_pending_holdout_tol);
+        if(passed && slot >= 0 && slot < ML_ENGINE_MAX_VEC_SLOTS && g_vec_pools_inited) {
+            g_active_vec_buf[slot] = dst_buf;
+            auto sub_dev  = Kokkos::subview(g_dev_vec_models, slot, dst_buf);
+            auto sub_pub  = Kokkos::subview(g_dev_vec_published, slot);
+            auto sub_host = Kokkos::subview(g_host_vec_mirror, slot);
+            if(g_train_space) {
+                Kokkos::deep_copy(*g_train_space, sub_pub, sub_dev);
+                Kokkos::deep_copy(*g_train_space, sub_host, sub_dev);
+                g_train_space->fence();
+            } else {
+                Kokkos::deep_copy(sub_pub, sub_dev);
+                Kokkos::deep_copy(sub_host, sub_dev);
+            }
+            g_stat_published++;
+            return true;
+        }
+        g_stat_rejected_holdout++;
+        return false;
+    }
 
     if(!final_chunk) {
         /* Intermediate chunk of a multi-quantum idle task: verify weights & Adam moments
@@ -542,11 +984,17 @@ bool ml_engine_submit_async_train(int slot_id,
                                   const double ctr[3], const double v_ctr[3], const double a0[3],
                                   double r_scale, double a_scale,
                                   int n_adam_steps, double lr, double holdout_tol,
-                                  bool warm_start)
+                                  bool warm_start, int loss_kind)
 {
-    /* Direct same-slot submit supersedes any pending queued task on this slot and
-     * refuses to inherit an in-progress queued task's partial candidate state (Codex V12.6 P1). */
-    if(slot_id >= 0 && slot_id < ML_ENGINE_MAX_SLOTS && g_queued_tasks[slot_id].valid) {
+    /* Validate inputs & confirm engine is not busy BEFORE superseding any queued continuation (Codex P1-4). */
+    if(slot_id < 0 || slot_id >= ML_ENGINE_MAX_SLOTS || !h_samples || n_samples < 16 || n_adam_steps <= 0) {return false;}
+    if(!g_inited) {ml_engine_init();}
+    ml_engine_poll_and_publish();
+    if(g_job_inflight) {
+        g_stat_jobs_skipped_busy++;
+        return false;
+    }
+    if(g_queued_tasks[slot_id].valid) {
         if(g_queued_tasks[slot_id].is_continuation &&
            g_cand_task_id[slot_id] == g_queued_tasks[slot_id].task_id) {
             g_cand_initialized[slot_id] = 0;
@@ -557,7 +1005,7 @@ bool ml_engine_submit_async_train(int slot_id,
     }
     return ml_engine_submit_async_train_impl(slot_id, h_samples, n_samples,
                                              ctr, v_ctr, a0, r_scale, a_scale,
-                                             n_adam_steps, lr, holdout_tol, warm_start,
+                                             n_adam_steps, lr, holdout_tol, warm_start, loss_kind,
                                              /*task_id=*/0ULL, /*is_final_chunk=*/true,
                                              /*is_continuation=*/false, /*orig_warm_start=*/warm_start);
 }
@@ -567,11 +1015,11 @@ static bool ml_engine_submit_async_train_impl(int slot_id,
                                               const double ctr[3], const double v_ctr[3], const double a0[3],
                                               double r_scale, double a_scale,
                                               int n_adam_steps, double lr, double holdout_tol,
-                                              bool warm_start, uint64_t task_id, bool is_final_chunk,
-                                              bool is_continuation, bool orig_warm_start)
+                                              bool warm_start, int loss_kind, uint64_t task_id,
+                                              bool is_final_chunk, bool is_continuation, bool orig_warm_start)
 {
     if(!g_inited) {ml_engine_init();}
-    if(slot_id < 0 || slot_id >= ML_ENGINE_MAX_SLOTS || !h_samples || n_samples < 16) {return false;}
+    if(slot_id < 0 || slot_id >= ML_ENGINE_MAX_SLOTS || !h_samples || n_samples < 16 || n_adam_steps <= 0) {return false;}
 
     ml_engine_poll_and_publish();
     if(g_job_inflight) {
@@ -586,6 +1034,7 @@ static bool ml_engine_submit_async_train_impl(int slot_id,
 
     const int src_buf = g_active_buf[slot_id];
     const int dst_buf = 1 - src_buf;
+    g_pending_kind = ML_MODEL_POTENTIAL_MLP;
     g_pending_slot = slot_id;
     g_pending_buf  = dst_buf;
     g_pending_holdout_tol = holdout_tol;
@@ -721,7 +1170,7 @@ static bool ml_engine_submit_async_train_impl(int slot_id,
             });
             team.team_barrier();
             Kokkos::parallel_for(Kokkos::TeamThreadRange(team, k_end - k_beg), [&](const int dk) {
-                ml_mlp_sample_grad_atomic(w_sh, d_samples(k_beg + dk), huber_delta, g_sh);
+                ml_mlp_sample_grad_atomic(w_sh, d_samples(k_beg + dk), huber_delta, loss_kind, g_sh);
             });
             team.team_barrier();
             Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ML_MLP_NPARAMS), [&](const int p) {
@@ -768,8 +1217,16 @@ static bool ml_engine_submit_async_train_impl(int slot_id,
                 const double a0_n = d_samples(k).a_target[0];
                 const double a1_n = d_samples(k).a_target[1];
                 const double a2_n = d_samples(k).a_target[2];
-                Kokkos::atomic_add(&h_sh(0), sqrt(r0*r0 + r1*r1 + r2*r2));
-                Kokkos::atomic_add(&h_sh(1), sqrt(a0_n*a0_n + a1_n*a1_n + a2_n*a2_n));
+                const double r_mag = sqrt(r0*r0 + r1*r1 + r2*r2);
+                const double a_mag = sqrt(a0_n*a0_n + a1_n*a1_n + a2_n*a2_n);
+                if(loss_kind == ML_LOSS_HUBER_REL) {
+                    const double ref = (a_mag > 0.1) ? a_mag : 0.1;
+                    Kokkos::atomic_add(&h_sh(0), r_mag / ref);
+                    Kokkos::atomic_add(&h_sh(1), 1.0);
+                } else {
+                    Kokkos::atomic_add(&h_sh(0), r_mag);
+                    Kokkos::atomic_add(&h_sh(1), a_mag);
+                }
             });
             team.team_barrier();
             Kokkos::single(Kokkos::PerTeam(team), [&]() {
@@ -820,11 +1277,330 @@ static bool ml_engine_submit_async_train_impl(int slot_id,
     return true;
 }
 
+bool ml_engine_submit_async_vector_train(int vec_slot, int d_in, int d_out,
+                                         const MLVectorSample *h_samples, int n_samples,
+                                         const double x_mean[ML_VEC_MAX_IN], const double x_scale[ML_VEC_MAX_IN],
+                                         const double y_mean[ML_VEC_MAX_OUT], const double y_scale[ML_VEC_MAX_OUT],
+                                         int n_adam_steps, double lr, double holdout_tol,
+                                         bool warm_start, int loss_kind)
+{
+    /* Validate inputs & confirm engine is not busy BEFORE superseding any queued continuation (Codex P1-4). */
+    if(vec_slot < 0 || vec_slot >= ML_ENGINE_MAX_VEC_SLOTS || !h_samples || n_samples < 16 || n_adam_steps <= 0) {return false;}
+    if(d_in < 1 || d_in > ML_VEC_MAX_IN || d_out < 1 || d_out > ML_VEC_MAX_OUT) {return false;}
+    if(!g_inited) {ml_engine_init();}
+    ml_engine_poll_and_publish();
+    if(g_job_inflight) {
+        g_stat_jobs_skipped_busy++;
+        return false;
+    }
+    if(g_queued_vec_tasks[vec_slot].valid) {
+        if(g_queued_vec_tasks[vec_slot].is_continuation &&
+           g_vec_cand_task_id[vec_slot] == g_queued_vec_tasks[vec_slot].task_id) {
+            g_vec_cand_initialized[vec_slot] = 0;
+            g_vec_cand_task_id[vec_slot] = 0;
+        }
+        g_queued_vec_tasks[vec_slot].valid = false;
+        g_queued_vec_tasks[vec_slot].is_continuation = false;
+    }
+    return ml_engine_submit_async_vector_impl(vec_slot, d_in, d_out, h_samples, n_samples,
+                                              x_mean, x_scale, y_mean, y_scale,
+                                              n_adam_steps, lr, holdout_tol, warm_start, loss_kind,
+                                              /*task_id=*/0ULL, /*is_final_chunk=*/true,
+                                              /*is_continuation=*/false, /*orig_warm_start=*/warm_start);
+}
+
+static bool ml_engine_submit_async_vector_impl(int vec_slot, int d_in, int d_out,
+                                               const MLVectorSample *h_samples, int n_samples,
+                                               const double x_mean[ML_VEC_MAX_IN], const double x_scale[ML_VEC_MAX_IN],
+                                               const double y_mean[ML_VEC_MAX_OUT], const double y_scale[ML_VEC_MAX_OUT],
+                                               int n_adam_steps, double lr, double holdout_tol,
+                                               bool warm_start, int loss_kind, uint64_t task_id,
+                                               bool is_final_chunk, bool is_continuation, bool orig_warm_start)
+{
+    if(!g_inited) {ml_engine_init();}
+    if(vec_slot < 0 || vec_slot >= ML_ENGINE_MAX_VEC_SLOTS || !h_samples || n_samples < 16 || n_adam_steps <= 0) {return false;}
+    if(d_in < 1 || d_in > ML_VEC_MAX_IN || d_out < 1 || d_out > ML_VEC_MAX_OUT) {return false;}
+
+    ml_engine_poll_and_publish();
+    if(g_job_inflight) {
+        g_stat_jobs_skipped_busy++;
+        return false;
+    }
+    ml_engine_init_vec_pools();
+
+    const int n_use = std::min(n_samples, ML_ENGINE_MAX_SAMPLES);
+    const int n_hold = std::max(4, n_use / 5);
+    const int n_train = n_use - n_hold;
+    if(n_train < 8) {return false;}
+
+    double xm[ML_VEC_MAX_IN], xs[ML_VEC_MAX_IN], ym[ML_VEC_MAX_OUT], ys[ML_VEC_MAX_OUT];
+    for(int d = 0; d < ML_VEC_MAX_IN; d++) {
+        xm[d] = x_mean ? x_mean[d] : 0.0;
+        xs[d] = (x_scale && x_scale[d] > 1.0e-30) ? x_scale[d] : 1.0;
+    }
+    for(int k = 0; k < ML_VEC_MAX_OUT; k++) {
+        ym[k] = y_mean ? y_mean[k] : 0.0;
+        ys[k] = (y_scale && y_scale[k] > 1.0e-30) ? y_scale[k] : 1.0;
+    }
+
+    const int src_buf = g_active_vec_buf[vec_slot];
+    const int dst_buf = 1 - src_buf;
+    g_pending_kind = ML_MODEL_VECTOR_MLP;
+    g_pending_slot = vec_slot;
+    g_pending_buf  = dst_buf;
+    g_pending_holdout_tol = holdout_tol;
+    g_pending_task_id = task_id;
+    g_pending_final_chunk = is_final_chunk;
+
+    /* Warm-start requires BOTH matching (d_in, d_out) AND matching normalization frame (Codex P1-3). */
+    bool norm_match = (g_host_vec_mirror(vec_slot).valid != 0 &&
+                       g_host_vec_mirror(vec_slot).d_in == d_in &&
+                       g_host_vec_mirror(vec_slot).d_out == d_out);
+    if(norm_match) {
+        for(int d = 0; d < d_in; d++) {
+            if(fabs(g_host_vec_mirror(vec_slot).x_mean[d] - xm[d]) > 1.0e-12 ||
+               fabs(g_host_vec_mirror(vec_slot).x_scale[d] - xs[d]) > 1.0e-12) {norm_match = false; break;}
+        }
+        for(int k = 0; k < d_out && norm_match; k++) {
+            if(fabs(g_host_vec_mirror(vec_slot).y_mean[k] - ym[k]) > 1.0e-12 ||
+               fabs(g_host_vec_mirror(vec_slot).y_scale[k] - ys[k]) > 1.0e-12) {norm_match = false; break;}
+        }
+    }
+    const bool shape_match_pub = norm_match;
+    bool continue_weights = false;
+    bool keep_adam = false;
+    int init_from_buf = dst_buf;
+    if(is_continuation) {
+        if(task_id != 0ULL && g_vec_cand_initialized[vec_slot] && g_vec_cand_task_id[vec_slot] == task_id) {
+            continue_weights = true;
+            keep_adam = true;
+            init_from_buf = g_vec_cand_buf[vec_slot];
+        } else if(orig_warm_start && shape_match_pub) {
+            continue_weights = true;
+            keep_adam = false;
+            init_from_buf = src_buf;
+        }
+    } else if(warm_start && shape_match_pub) {
+        continue_weights = true;
+        init_from_buf = src_buf;
+        keep_adam = (g_vec_cand_initialized[vec_slot] && g_vec_cand_buf[vec_slot] == src_buf);
+    }
+
+    if(task_id == 0ULL || task_id != g_loaded_vec_task_id || n_use != g_loaded_vec_n_use) {
+        memcpy(g_host_vec_samples_stage.data(), h_samples, (size_t)n_use * sizeof(MLVectorSample));
+        auto h_sub = Kokkos::subview(g_host_vec_samples_stage, Kokkos::make_pair(0, n_use));
+        auto d_sub = Kokkos::subview(g_dev_vec_samples, Kokkos::make_pair(0, n_use));
+        Kokkos::deep_copy(*g_train_space, d_sub, h_sub);
+        g_loaded_vec_task_id = task_id;
+        g_loaded_vec_n_use = n_use;
+    }
+
+    auto d_models  = g_dev_vec_models;
+    auto d_samples = g_dev_vec_samples;
+    auto d_m       = g_dev_vec_adam_m;
+    auto d_v       = g_dev_vec_adam_v;
+    auto d_pgrad   = g_dev_vec_pgrad;
+    auto d_t       = g_dev_vec_adam_t;
+    auto d_hold    = g_dev_holdout;
+
+    if(!continue_weights) {
+        MLVectorMLP &init_m = g_host_vec_init_stage();
+        ml_init_vec_weights_xavier(init_m, d_in, d_out, 0x517CC1B727220A95ULL + (uint64_t)(vec_slot + 1) * 2654435761ULL);
+        for(int d = 0; d < ML_VEC_MAX_IN; d++) {init_m.x_mean[d] = xm[d]; init_m.x_scale[d] = xs[d];}
+        for(int k = 0; k < ML_VEC_MAX_OUT; k++) {init_m.y_mean[k] = ym[k]; init_m.y_scale[k] = ys[k];}
+        Kokkos::deep_copy(*g_train_space, Kokkos::subview(d_models, vec_slot, dst_buf), g_host_vec_init_stage);
+    }
+
+    const double huber_delta = 1.0;
+    const double weight_decay = 1.0e-5;
+    const double beta1 = 0.9, beta2 = 0.999, eps = 1.0e-8;
+    const double inv_ntr = 1.0 / (double)n_train;
+    const int load_buf   = continue_weights ? init_from_buf : dst_buf;
+    const int reset_adam = keep_adam ? 0 : 1;
+
+    using ScratchBuf = Kokkos::View<double*, ExecSpace::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+    const int n_teams = std::max(1, std::min(ML_ENG_N_TEAMS, (n_train + 15) / 16));
+    const size_t grad_shmem = ScratchBuf::shmem_size(2 * ML_VEC_MAX_PARAMS);
+    TeamPolicy init_pol(*g_train_space, 1, Kokkos::AUTO);
+    Kokkos::parallel_for("ml_eng_vec_prep_slot", init_pol, KOKKOS_LAMBDA(const TeamMember &team) {
+        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ML_VEC_MAX_PARAMS), [&](const int p) {
+            if(load_buf != dst_buf) {d_models(vec_slot, dst_buf).w[p] = d_models(vec_slot, load_buf).w[p];}
+            if(reset_adam) {d_m(vec_slot, p) = 0.0; d_v(vec_slot, p) = 0.0;}
+        });
+        Kokkos::single(Kokkos::PerTeam(team), [&]() {
+            if(load_buf != dst_buf) {
+                d_models(vec_slot, dst_buf).generation = d_models(vec_slot, load_buf).generation;
+            }
+            if(reset_adam) {d_t(vec_slot) = 0;}
+            d_models(vec_slot, dst_buf).d_in = d_in;
+            d_models(vec_slot, dst_buf).d_out = d_out;
+            for(int d = 0; d < ML_VEC_MAX_IN; d++) {
+                d_models(vec_slot, dst_buf).x_mean[d] = xm[d];
+                d_models(vec_slot, dst_buf).x_scale[d] = xs[d];
+            }
+            for(int k = 0; k < ML_VEC_MAX_OUT; k++) {
+                d_models(vec_slot, dst_buf).y_mean[k] = ym[k];
+                d_models(vec_slot, dst_buf).y_scale[k] = ys[k];
+            }
+        });
+    });
+
+    TeamPolicy grad_pol(*g_train_space, n_teams, Kokkos::AUTO);
+    grad_pol.set_scratch_size(0, Kokkos::PerTeam(grad_shmem));
+    TeamPolicy upd_pol(*g_train_space, 1, Kokkos::AUTO);
+
+    for(int step = 0; step < n_adam_steps; step++) {
+        Kokkos::parallel_for("ml_eng_vec_grad_multism", grad_pol, KOKKOS_LAMBDA(const TeamMember &team) {
+            const int tid = team.league_rank();
+            const int k_beg = (n_train * tid) / n_teams;
+            const int k_end = (n_train * (tid + 1)) / n_teams;
+            ScratchBuf scr(team.team_scratch(0), 2 * ML_VEC_MAX_PARAMS);
+            double *w_sh = scr.data();
+            double *g_sh = w_sh + ML_VEC_MAX_PARAMS;
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ML_VEC_MAX_PARAMS), [&](const int p) {
+                w_sh[p] = d_models(vec_slot, dst_buf).w[p];
+                g_sh[p] = 0.0;
+            });
+            team.team_barrier();
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, k_end - k_beg), [&](const int dk) {
+                ml_vec_sample_grad_atomic(w_sh, d_in, d_out, d_samples(k_beg + dk), huber_delta, loss_kind, g_sh);
+            });
+            team.team_barrier();
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ML_VEC_MAX_PARAMS), [&](const int p) {
+                d_pgrad(tid, p) = g_sh[p];
+            });
+        });
+
+        Kokkos::parallel_for("ml_eng_vec_adam_reduce", upd_pol, KOKKOS_LAMBDA(const TeamMember &team) {
+            const int t_step = d_t(vec_slot) + 1;
+            const double inv_b1 = 1.0 / (1.0 - pow(beta1, (double)t_step));
+            const double inv_b2 = 1.0 / (1.0 - pow(beta2, (double)t_step));
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ML_VEC_MAX_PARAMS), [&](const int p) {
+                double g_sum = 0.0;
+                for(int tid = 0; tid < n_teams; tid++) {g_sum += d_pgrad(tid, p);}
+                double w_cur = d_models(vec_slot, dst_buf).w[p];
+                double g = g_sum * inv_ntr + weight_decay * w_cur;
+                if(g > 10.0) {g = 10.0;} else if(g < -10.0) {g = -10.0;}
+                const double m_new = beta1 * d_m(vec_slot, p) + (1.0 - beta1) * g;
+                const double v_new = beta2 * d_v(vec_slot, p) + (1.0 - beta2) * g * g;
+                d_m(vec_slot, p) = m_new;
+                d_v(vec_slot, p) = v_new;
+                d_models(vec_slot, dst_buf).w[p] = w_cur - lr * (m_new * inv_b1) / (sqrt(v_new * inv_b2) + eps);
+            });
+            team.team_barrier();
+            Kokkos::single(Kokkos::PerTeam(team), [&]() { d_t(vec_slot) = t_step; });
+        });
+    }
+
+    if(is_final_chunk) {
+        TeamPolicy hold_pol(*g_train_space, 1, Kokkos::AUTO);
+        hold_pol.set_scratch_size(0, Kokkos::PerTeam(ScratchBuf::shmem_size(2)));
+        Kokkos::parallel_for("ml_eng_vec_holdout", hold_pol, KOKKOS_LAMBDA(const TeamMember &team) {
+            ScratchBuf h_sh(team.team_scratch(0), 2);
+            Kokkos::single(Kokkos::PerTeam(team), [&]() { h_sh(0) = 0.0; h_sh(1) = 0.0; });
+            team.team_barrier();
+            const MLVectorMLP &m_ref = d_models(vec_slot, dst_buf);
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n_use - n_train), [&](const int hk) {
+                const int k = n_train + hk;
+                double y_pred[ML_VEC_MAX_OUT];
+                m_ref.eval_norm(d_samples(k).x, y_pred);
+                double r2 = 0.0, y2 = 0.0;
+                for(int o = 0; o < d_out; o++) {
+                    const double dr = y_pred[o] - d_samples(k).y[o];
+                    r2 += dr * dr;
+                    y2 += d_samples(k).y[o] * d_samples(k).y[o];
+                }
+                const double r_mag = sqrt(r2);
+                const double y_mag = sqrt(y2);
+                if(loss_kind == ML_LOSS_HUBER_REL) {
+                    const double ref = (y_mag > 0.1) ? y_mag : 0.1;
+                    Kokkos::atomic_add(&h_sh(0), r_mag / ref);
+                    Kokkos::atomic_add(&h_sh(1), 1.0);
+                } else {
+                    Kokkos::atomic_add(&h_sh(0), r_mag);
+                    Kokkos::atomic_add(&h_sh(1), y_mag);
+                }
+            });
+            team.team_barrier();
+            Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                const bool finite_sums = isfinite(h_sh(0)) && isfinite(h_sh(1));
+                const double rel_err = (!finite_sums) ? NAN
+                                     : ((h_sh(1) > 1.0e-30) ? (h_sh(0) / h_sh(1)) : 1.0e30);
+                const int ok = (isfinite(rel_err) && rel_err <= holdout_tol) ? 1 : 0;
+                d_models(vec_slot, dst_buf).holdout_rel_err = rel_err;
+                d_models(vec_slot, dst_buf).valid = ok;
+                if(ok) {d_models(vec_slot, dst_buf).generation += 1;}
+                d_hold(0) = rel_err;
+                d_hold(1) = ok ? 1.0 : 0.0;
+            });
+        });
+        Kokkos::deep_copy(*g_train_space, g_host_holdout, g_dev_holdout);
+    } else {
+        TeamPolicy fin_pol(*g_train_space, 1, Kokkos::AUTO);
+        Kokkos::parallel_for("ml_eng_vec_check_finite", fin_pol, KOKKOS_LAMBDA(const TeamMember &team) {
+            int nonfinite = 0;
+            Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, ML_VEC_MAX_PARAMS), [&](const int p, int &lbad) {
+                if(!isfinite(d_models(vec_slot, dst_buf).w[p]) ||
+                   !isfinite(d_m(vec_slot, p)) || !isfinite(d_v(vec_slot, p))) {
+                    lbad = 1;
+                }
+            }, nonfinite);
+            team.team_barrier();
+            Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                d_hold(0) = (nonfinite == 0) ? 0.0 : NAN;
+                d_hold(1) = 0.0;
+            });
+        });
+        Kokkos::deep_copy(*g_train_space, g_host_holdout, g_dev_holdout);
+    }
+
+    if(g_event_created && g_train_event.record(*g_train_space) == 0) {
+        g_job_completed_sync = false;
+    } else {
+        g_train_space->fence();
+        g_job_completed_sync = true;
+    }
+    g_job_inflight = true;
+    g_stat_jobs_submitted++;
+    g_stat_adam_steps += (long long)n_adam_steps;
+    return true;
+}
+
+void ml_engine_install_broadcast_model(int slot_id, const MLNeuralPotential &model)
+{
+    if(slot_id < 0 || slot_id >= ML_ENGINE_MAX_SLOTS) {return;}
+    if(!g_inited) {ml_engine_init();}
+    if(g_job_inflight && g_pending_kind == ML_MODEL_POTENTIAL_MLP && g_pending_slot == slot_id) {
+        if(g_train_space) {g_train_space->fence();}
+        ml_engine_poll_and_publish();
+    }
+    g_host_models_mirror(slot_id) = model;
+    auto sub_host = Kokkos::subview(g_host_models_mirror, slot_id);
+    auto sub_pub  = Kokkos::subview(g_dev_published, slot_id);
+    auto sub_dev  = Kokkos::subview(g_dev_models, slot_id, g_active_buf[slot_id]);
+    if(g_train_space) {
+        Kokkos::deep_copy(*g_train_space, sub_pub, sub_host);
+        Kokkos::deep_copy(*g_train_space, sub_dev, sub_host);
+        g_train_space->fence();
+    } else {
+        Kokkos::deep_copy(sub_pub, sub_host);
+        Kokkos::deep_copy(sub_dev, sub_host);
+    }
+}
+
 bool ml_engine_get_active_model_host(int slot_id, MLNeuralPotential &out)
 {
     if(!g_inited || slot_id < 0 || slot_id >= ML_ENGINE_MAX_SLOTS) {return false;}
     ml_engine_poll_and_publish();
     out = g_host_models_mirror(slot_id);
+    return (out.valid != 0);
+}
+
+bool ml_engine_get_active_vector_host(int vec_slot, MLVectorMLP &out)
+{
+    if(!g_inited || !g_vec_pools_inited || vec_slot < 0 || vec_slot >= ML_ENGINE_MAX_VEC_SLOTS) {return false;}
+    ml_engine_poll_and_publish();
+    out = g_host_vec_mirror(vec_slot);
     return (out.valid != 0);
 }
 
@@ -858,6 +1634,51 @@ void ml_engine_self_test_autodiff(double &max_grad_err, double &max_hess_err)
         for(int d2 = 0; d2 < 3; d2++) {
             const double H_fd = (gp[d2] - gm[d2]) / (2.0 * eps);
             max_hess_err = std::max(max_hess_err, fabs(H0[d][d2] - H_fd));
+        }
+    }
+}
+
+void ml_engine_self_test_vector_autodiff(double &max_param_grad_err)
+{
+    MLVectorMLP m{};
+    const int d_in = 6, d_out = 4;
+    ml_init_vec_weights_xavier(m, d_in, d_out, 0x0FEDCBA987654321ULL);
+    MLVectorSample s{};
+    const double x_vals[6] = {0.42, -0.31, 0.17, -0.63, 0.25, -0.14};
+    const double y_vals[4] = {0.55, -0.22, 0.08, -0.41};
+    for(int d = 0; d < d_in; d++) {s.x[d] = x_vals[d];}
+    for(int k = 0; k < d_out; k++) {s.y[k] = y_vals[k];}
+    s.weight = 1.3;
+    const double huber_delta = 1.0;
+
+    auto eval_loss = [&](const MLVectorMLP &mod, int lk) -> double {
+        double y_hat[ML_VEC_MAX_OUT];
+        mod.eval_norm(s.x, y_hat);
+        double ynorm2 = 0.0;
+        for(int k = 0; k < d_out; k++) {ynorm2 += s.y[k] * s.y[k];}
+        const double inv_ref = (lk == ML_LOSS_HUBER_REL) ? (1.0 / std::max(sqrt(ynorm2), 0.1)) : 1.0;
+        double r2 = 0.0;
+        for(int k = 0; k < d_out; k++) {
+            const double dr = (y_hat[k] - s.y[k]) * inv_ref;
+            r2 += dr * dr;
+        }
+        const double r = sqrt(r2);
+        const double hub = (r <= huber_delta) ? (0.5 * r * r) : (huber_delta * (r - 0.5 * huber_delta));
+        return s.weight * hub;
+    };
+
+    max_param_grad_err = 0.0;
+    const double eps = 1.0e-6;
+    for(int lk = ML_LOSS_HUBER_ABS; lk <= ML_LOSS_HUBER_REL; lk++) {
+        double grad_an[ML_VEC_MAX_PARAMS];
+        memset(grad_an, 0, sizeof(grad_an));
+        ml_vec_sample_grad_atomic(m.w, d_in, d_out, s, huber_delta, lk, grad_an);
+        for(int p = 0; p < ML_VEC_MAX_PARAMS; p++) {
+            MLVectorMLP mp = m, mm = m;
+            mp.w[p] += eps;
+            mm.w[p] -= eps;
+            const double g_fd = (eval_loss(mp, lk) - eval_loss(mm, lk)) / (2.0 * eps);
+            max_param_grad_err = std::max(max_param_grad_err, fabs(grad_an[p] - g_fd));
         }
     }
 }

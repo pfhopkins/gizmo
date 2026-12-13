@@ -657,13 +657,20 @@ gravity_walk_attempt:
             /* True idle-rank GPU harvesting: on multi-rank GPU builds, when this rank finishes
              * the final Ewald gravity pass on a substantial step and is about to block in MPI_Allreduce
              * waiting for slower ranks, dispatch a bounded (<=12-step) quantum on the secondary stream. */
-            if(ndone_flag && NTask > 1 && Ewald_iter == ewald_max && GlobNumForceUpdate >= 4096) {
+            const bool ml_tw_win = (ndone_flag && NTask > 1 && Ewald_iter == ewald_max && GlobNumForceUpdate >= 4096);
+            if(ml_tw_win) {
                 ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_TREEWAIT);
+                ml_engine_idle_window_begin(ML_IDLE_PHASE_TREEWAIT);
             }
 #endif
             tstart = my_second();
             MPI_Allreduce(&ndone_flag, &ndone, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD); /* call an allreduce to figure out if all tasks are also done here, otherwise we need to iterate */
             tend = my_second(); timewait2 += timediff(tstart, tend);
+#if defined(ML_NEURAL_POTENTIAL) && (defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP))
+            if(ml_tw_win) {
+                ml_engine_idle_window_end(ML_IDLE_PHASE_TREEWAIT);
+            }
+#endif
             gizmo_exit_bad_stop_if_requested("gravtree:tree_export_loop"); /* drain a buffer-too-small bad-stop here instead of retrying the export with zero progress */
         }
         while(ndone < NTask);

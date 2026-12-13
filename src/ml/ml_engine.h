@@ -31,8 +31,28 @@ constexpr int ML_MLP_NPARAMS = (ML_MLP_H1 * ML_MLP_IN) + ML_MLP_H1
                              + (ML_MLP_H2 * ML_MLP_H1) + ML_MLP_H2
                              + ML_MLP_H2 + 1; /* 48 + 16 + 256 + 16 + 16 + 1 = 353 */
 
-constexpr int ML_ENGINE_MAX_SLOTS   = 16;    /* up to 16 concurrent persistent neural potentials (e.g. peaks) */
-constexpr int ML_ENGINE_MAX_SAMPLES = 4096;  /* bounded immutable sample ring capacity per training job */
+constexpr int ML_ENGINE_MAX_SLOTS     = 16;   /* up to 16 concurrent persistent neural potentials (e.g. peaks) */
+constexpr int ML_ENGINE_MAX_VEC_SLOTS = 8;    /* up to 8 concurrent general vector/flux MLP slots (lazy-allocated) */
+constexpr int ML_ENGINE_MAX_SAMPLES   = 4096; /* bounded immutable sample ring capacity per training job */
+
+constexpr int ML_VEC_MAX_IN     = 8;
+constexpr int ML_VEC_MAX_OUT    = 4;
+constexpr int ML_VEC_H          = 16;
+constexpr int ML_VEC_MAX_PARAMS = (ML_VEC_H * ML_VEC_MAX_IN) + ML_VEC_H
+                                + (ML_VEC_H * ML_VEC_H) + ML_VEC_H
+                                + (ML_VEC_MAX_OUT * ML_VEC_H) + ML_VEC_MAX_OUT; /* 128+16+256+16+64+4 = 484 */
+
+/* Model architecture tag (zero device vtables: dispatched by enum inside KOKKOS_INLINE_FUNCTION) */
+enum MlModelKind : int {
+    ML_MODEL_POTENTIAL_MLP = 0, /* conservative scalar potential Phi(u) -> (Phi, -grad Phi, -hess Phi) */
+    ML_MODEL_VECTOR_MLP    = 1  /* general D_in -> 16 -> 16 -> D_out smooth tanh vector/flux regressor */
+};
+
+/* Pluggable per-sample loss normalization */
+enum MlLossKind : int {
+    ML_LOSS_HUBER_ABS = 0, /* absolute-scale Huber loss on (y_pred - y_target) */
+    ML_LOSS_HUBER_REL = 1  /* relative-weighted Huber loss normalized by max(|y_target|, 0.1) */
+};
 
 /* Compact device-callable conservative neural potential: 3 -> 16 -> 16 -> 1 smooth tanh MLP.
  * Parameterizes normalized potential Phi_hat(u) where u = (x - ctr) / r_scale.
@@ -207,12 +227,84 @@ struct MLNeuralPotential
     }
 };
 
-/* Immutable device sample record for async neural training */
+/* Immutable device sample record for async neural potential training */
 struct MLForceSample
 {
     double u[3];        /* normalized displacement (x - ctr) / r_scale */
     double a_target[3]; /* normalized target acceleration (a_exact - a0) / a_scale */
     double weight;      /* sample weight */
+};
+
+/* Compact device-callable general vector/flux MLP: D_in (<=8) -> 16 -> 16 -> D_out (<=4) tanh MLP.
+ * Parameterizes normalized y_hat(x_hat) where x_hat[d] = (x[d] - x_mean[d]) / x_scale[d]
+ * and y[k] = y_scale[k] * y_hat[k] + y_mean[k]. */
+struct MLVectorMLP
+{
+    double w[ML_VEC_MAX_PARAMS];
+    double x_mean[ML_VEC_MAX_IN];
+    double x_scale[ML_VEC_MAX_IN];
+    double y_mean[ML_VEC_MAX_OUT];
+    double y_scale[ML_VEC_MAX_OUT];
+    double holdout_rel_err;
+    int    d_in;
+    int    d_out;
+    int    valid;
+    int    generation;
+
+    KOKKOS_INLINE_FUNCTION
+    void eval_norm(const double *x_hat, double *y_hat) const
+    {
+        const double *W1 = w;
+        const double *b1 = w + (ML_VEC_H * ML_VEC_MAX_IN);
+        const double *W2 = b1 + ML_VEC_H;
+        const double *b2 = W2 + (ML_VEC_H * ML_VEC_H);
+        const double *W3 = b2 + ML_VEC_H;
+        const double *b3 = W3 + (ML_VEC_MAX_OUT * ML_VEC_H);
+
+        double h1[ML_VEC_H];
+        for(int i = 0; i < ML_VEC_H; i++) {
+            double z = b1[i];
+            const double *row = W1 + i * ML_VEC_MAX_IN;
+            for(int d = 0; d < d_in; d++) {z += row[d] * x_hat[d];}
+            h1[i] = tanh(z);
+        }
+        double h2[ML_VEC_H];
+        for(int j = 0; j < ML_VEC_H; j++) {
+            double z = b2[j];
+            const double *row = W2 + j * ML_VEC_H;
+            for(int i = 0; i < ML_VEC_H; i++) {z += row[i] * h1[i];}
+            h2[j] = tanh(z);
+        }
+        for(int k = 0; k < d_out; k++) {
+            double out = b3[k];
+            const double *row = W3 + k * ML_VEC_H;
+            for(int j = 0; j < ML_VEC_H; j++) {out += row[j] * h2[j];}
+            y_hat[k] = out;
+        }
+    }
+
+    KOKKOS_INLINE_FUNCTION
+    void eval_dev(const double *x, double *y) const
+    {
+        double x_hat[ML_VEC_MAX_IN];
+        for(int d = 0; d < d_in; d++) {
+            const double sc = (x_scale[d] > 1.0e-30) ? x_scale[d] : 1.0;
+            x_hat[d] = (x[d] - x_mean[d]) / sc;
+        }
+        double y_hat[ML_VEC_MAX_OUT];
+        eval_norm(x_hat, y_hat);
+        for(int k = 0; k < d_out; k++) {
+            y[k] = y_scale[k] * y_hat[k] + y_mean[k];
+        }
+    }
+};
+
+/* Immutable device sample record for general vector/flux MLP training */
+struct MLVectorSample
+{
+    double x[ML_VEC_MAX_IN];  /* normalized input features */
+    double y[ML_VEC_MAX_OUT]; /* normalized target outputs */
+    double weight;            /* sample weight */
 };
 
 /* Engine lifecycle (call ml_engine_finalize() before gizmo_kokkos_finalize() in main.cc;
@@ -228,37 +320,59 @@ enum MlIdlePhase : int {
     ML_IDLE_PHASE_TREEBUILD = 1,
     ML_IDLE_PHASE_TIMESTEP  = 2,
     ML_IDLE_PHASE_EXPLICIT  = 3,
-    ML_IDLE_PHASE_TREEWAIT  = 4
+    ML_IDLE_PHASE_TREEWAIT  = 4,
+    ML_IDLE_N_PHASES        = 5
 };
 
-/* Enqueue a bounded training task for slot_id (0..ML_ENGINE_MAX_SLOTS-1) without launching
- * any GPU kernel. Overwrites any older stale queued task for the same slot. */
+/* Host-only duration brackets around idle-GPU phases (pure host timestamps, zero GPU fence).
+ * Feeds the conservative lower-quantile (p25) idle-window duration estimator so training chunks
+ * are sized to complete within typical host-bound intervals without stalling foreground fences. */
+void ml_engine_idle_window_begin(int phase_id);
+void ml_engine_idle_window_end(int phase_id);
+
+/* Enqueue a bounded potential-MLP training task for slot_id (0..ML_ENGINE_MAX_SLOTS-1) without
+ * launching any GPU kernel. Overwrites any older stale queued task for the same slot. */
 void ml_engine_enqueue_train_task(int slot_id,
                                   const MLForceSample *h_samples, int n_samples,
                                   const double ctr[3], const double v_ctr[3], const double a0[3],
                                   double r_scale, double a_scale,
                                   int n_adam_steps, double lr, double holdout_tol,
-                                  bool warm_start);
+                                  bool warm_start,
+                                  int loss_kind = ML_LOSS_HUBER_ABS,
+                                  double priority = 1.0);
 
-/* Dispatch at most one queued training task onto the secondary stream if the training stream
- * is free AND the primary GPU execution space is idle (verified via primary-stream event query).
- * Safe to call at verified host-bound idle-GPU phases (domain decomp, treebuild, find_timesteps). */
+/* Enqueue a bounded general vector/flux MLP training task for vec_slot (0..ML_ENGINE_MAX_VEC_SLOTS-1). */
+void ml_engine_enqueue_vector_task(int vec_slot, int d_in, int d_out,
+                                   const MLVectorSample *h_samples, int n_samples,
+                                   const double x_mean[ML_VEC_MAX_IN], const double x_scale[ML_VEC_MAX_IN],
+                                   const double y_mean[ML_VEC_MAX_OUT], const double y_scale[ML_VEC_MAX_OUT],
+                                   int n_adam_steps, double lr, double holdout_tol,
+                                   bool warm_start,
+                                   int loss_kind = ML_LOSS_HUBER_REL,
+                                   double priority = 1.0);
+
+/* Dispatch at most one queued training task (highest priority+aging score across all model kinds)
+ * onto the secondary stream if the training stream is free, the primary GPU execution space is idle,
+ * and the phase's conservative duration budget covers fixed overhead + >=1 Adam step. */
 bool ml_engine_dispatch_idle_tasks(int phase_id);
 
-/* Install an MPI-broadcast published model into slot_id on non-owner ranks so every rank
- * evaluates the exact same force operator for every peak. */
-void ml_engine_install_broadcast_model(int slot_id, const MLNeuralPotential &model);
-
-/* Submit an asynchronous on-device training job for slot_id (0..ML_ENGINE_MAX_SLOTS-1).
- * Copies n_samples into the engine-owned immutable device ring and enqueues n_adam_steps
- * of batched on-device Adam + on-device holdout evaluation on the non-blocking training stream.
- * Returns true if enqueued, false if the training stream is currently busy (non-blocking!). */
+/* Submit an asynchronous on-device potential-MLP training job for slot_id (0..ML_ENGINE_MAX_SLOTS-1). */
 bool ml_engine_submit_async_train(int slot_id,
                                   const MLForceSample *h_samples, int n_samples,
                                   const double ctr[3], const double v_ctr[3], const double a0[3],
                                   double r_scale, double a_scale,
                                   int n_adam_steps, double lr, double holdout_tol,
-                                  bool warm_start);
+                                  bool warm_start,
+                                  int loss_kind = ML_LOSS_HUBER_ABS);
+
+/* Submit an asynchronous on-device general vector-MLP training job for vec_slot (0..ML_ENGINE_MAX_VEC_SLOTS-1). */
+bool ml_engine_submit_async_vector_train(int vec_slot, int d_in, int d_out,
+                                         const MLVectorSample *h_samples, int n_samples,
+                                         const double x_mean[ML_VEC_MAX_IN], const double x_scale[ML_VEC_MAX_IN],
+                                         const double y_mean[ML_VEC_MAX_OUT], const double y_scale[ML_VEC_MAX_OUT],
+                                         int n_adam_steps, double lr, double holdout_tol,
+                                         bool warm_start,
+                                         int loss_kind = ML_LOSS_HUBER_REL);
 
 /* Non-blocking poll of the async training stream: if complete and holdout passed, swaps the
  * double-buffered model slot atomically and returns true. Never fences the primary stream! */
@@ -267,19 +381,27 @@ bool ml_engine_poll_and_publish(void);
 /* Blocking fence of the async training stream (used only in unit tests or explicit sync points). */
 void ml_engine_wait_for_train(void);
 
+/* Install an externally synchronized (e.g. MPI_Bcast'd) published model into slot_id on both
+ * host mirror and device published view without blocking the primary stream. */
+void ml_engine_install_broadcast_model(int slot_id, const MLNeuralPotential &model);
+
 /* Read-only access to the currently published active model slot on host or device. */
 bool ml_engine_get_active_model_host(int slot_id, MLNeuralPotential &out);
+bool ml_engine_get_active_vector_host(int vec_slot, MLVectorMLP &out);
 #ifdef KOKKOS_CORE_HPP
 Kokkos::View<const MLNeuralPotential*, Kokkos::DefaultExecutionSpace> ml_engine_get_active_models_device(int &active_buf_out);
 #endif
 
-/* Standalone exact-gradient self-test (returns max finite-difference discrepancy in grad and Hess). */
+/* Standalone exact-gradient self-tests (return max finite-difference discrepancies). */
 void ml_engine_self_test_autodiff(double &max_grad_err, double &max_hess_err);
+void ml_engine_self_test_vector_autodiff(double &max_param_grad_err);
 
 #else
 
 static inline void ml_engine_init(void) {}
 static inline void ml_engine_finalize(void) {}
+static inline void ml_engine_idle_window_begin(int) {}
+static inline void ml_engine_idle_window_end(int) {}
 static inline bool ml_engine_dispatch_idle_tasks(int) {return false;}
 
 #endif /* any ML_* flag */
