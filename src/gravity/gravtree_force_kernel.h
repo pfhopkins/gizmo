@@ -235,6 +235,45 @@ int grav_apply_foreign_leaf_identity(int leaf_tag, int leaf_type, double leaf_ze
 }
 
 
+/* Single-Source-of-Truth (SSOT) adaptive-softening zeta pair acceleration correction
+ * (shared by grav_force_pair and ML_SHARED_FIELD_PATCHES AGS near/far split). */
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(ADAPTIVE_GRAVSOFT_FORALL)
+KOKKOS_INLINE_FUNCTION double
+grav_ags_zeta_pair_corr(double r, double pmass, double mass,
+                        int ptype, int ptype_sec,
+                        double h, double h_p,
+                        double zeta, double zeta_sec)
+{
+    double fac_corr = 0.0;
+    int add_ags_zeta_terms_primary = 1, add_ags_zeta_terms_secondary = 1;
+    const double u_p = (h_p > 0.0) ? (r / h_p) : 2.0;
+    if((r <= 0.0) || (pmass <= 0.0) || (mass <= 0.0) || (ptype_sec < 0)) {
+        add_ags_zeta_terms_primary = 0; add_ags_zeta_terms_secondary = 0;
+    }
+    if((zeta == 0.0) || (r >= h) || (h <= 0.0)) {add_ags_zeta_terms_primary = 0;}
+    if((zeta_sec == 0.0) || (u_p >= 1.0) || (h_p <= 0.0)) {add_ags_zeta_terms_secondary = 0;}
+    if(ptype_sec >= 0 && (ptype != 0 || ptype_sec != 0)) {
+#if defined(ADAPTIVE_GRAVSOFT_FORALL)
+        if(!((1 << ptype) & (ADAPTIVE_GRAVSOFT_FORALL)) || !((1 << ptype_sec) & (gravtree_ags_kernel_shared_bitflag(ptype)))) {add_ags_zeta_terms_primary = 0;}
+        if(!((1 << ptype_sec) & (ADAPTIVE_GRAVSOFT_FORALL)) || !((1 << ptype) & (gravtree_ags_kernel_shared_bitflag(ptype_sec)))) {add_ags_zeta_terms_secondary = 0;}
+#else
+        add_ags_zeta_terms_primary = 0; add_ags_zeta_terms_secondary = 0;
+#endif
+    }
+    if(add_ags_zeta_terms_primary) {
+        double dWdr, wp, h_own_inv = 1.0 / h, h_own3_inv = h_own_inv * h_own_inv * h_own_inv;
+        kernel_main(r * h_own_inv, h_own3_inv, h_own3_inv * h_own_inv, &wp, &dWdr, 1);
+        fac_corr += -(zeta / pmass) * dWdr / r;
+    }
+    if(add_ags_zeta_terms_secondary) {
+        double dWdr, wp, h_p_inv = 1.0 / h_p, h_p3_inv = h_p_inv * h_p_inv * h_p_inv;
+        kernel_main(u_p, h_p3_inv, h_p3_inv * h_p_inv, &wp, &dWdr, 1);
+        fac_corr += -(zeta_sec / pmass) * dWdr / r;
+    }
+    return isnan(fac_corr) ? 0.0 : fac_corr;
+}
+#endif
+
 /* zeta/zeta_sec (AGS-softening correction) and ags_bitflag_primary (symmetrize-by-
  * averaging) are passed unconditionally; callers supply 0 when the corresponding flag
  * is off, and the body consumes them only under the matching #if (no behavior change),
@@ -246,7 +285,7 @@ KOKKOS_INLINE_FUNCTION grav_force_pair_t grav_force_pair(
     )
 {
     grav_force_pair_t out;
-    double fac_accel, h_inv, h3_inv, h_p_inv, h_p3_inv, u, u_p;
+    double fac_accel, h_inv, h3_inv, u;
 #if defined(EVALPOTENTIAL) || defined(STELLAR_DILATION_LOCAL_FRAME)
     double fac_pot;
 #endif
@@ -254,6 +293,7 @@ KOKKOS_INLINE_FUNCTION grav_force_pair_t grav_force_pair(
     double fac_tidal, fac2_tidal;
 #endif
     (void) ptype; (void) ptype_sec; (void) pmass;
+    (void) zeta; (void) zeta_sec; (void) ags_bitflag_primary;
 
     /* now we compute the actual pair-wise gravity terms */
     if((r >= h) && (r >= h_p)) // can safely do a purely-Newtonian force (can be done by kernel-gravity as well, but no need to enter all the conditional statements below so just do it here for simplicity //
@@ -294,7 +334,7 @@ KOKKOS_INLINE_FUNCTION grav_force_pair_t grav_force_pair(
             if(symmetrize_by_averaging==0) {prefac_corr_p=2; prefac_corr_orig=0.;} // symmetrize instead with the old method of simply taking the larger of the pair. here only act if the softening of the particle whose force is being summed is greater than the target //
             if((symmetrize_by_averaging==1) || (h_p>h)) // condition to need to evaluate the alternate particle ('p' side)
             {
-                h_p_inv=1./h_p; h_p3_inv=h_p_inv*h_p_inv*h_p_inv; u_p=r*h_p_inv;
+                const double h_p_inv=1./h_p, h_p3_inv=h_p_inv*h_p_inv*h_p_inv, u_p=r*h_p_inv;
                 fac_accel = 0.5 * (prefac_corr_orig * fac_accel + prefac_corr_p * mass * kernel_gravity(u_p, h_p_inv, h_p3_inv, 1)); // average with neighbor
 #if defined(EVALPOTENTIAL) || defined(STELLAR_DILATION_LOCAL_FRAME)
                 fac_pot = 0.5 * (prefac_corr_orig * fac_pot + prefac_corr_p * mass * kernel_gravity(u_p, h_p_inv, h_p3_inv, -1)); // average with neighbor
@@ -307,35 +347,8 @@ KOKKOS_INLINE_FUNCTION grav_force_pair_t grav_force_pair(
 #endif // closes clause to symmetrize by averaging instead of taking the larger softening
 
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(ADAPTIVE_GRAVSOFT_FORALL)
-        double fac_corr = 0; int add_ags_zeta_terms_primary=1, add_ags_zeta_terms_secondary=1; u_p=r/h_p; // define the correction factor but also a clause to see if we should apply any 'correction' term at all
-        if((r<=0) || (pmass<=0) || (mass<=0) || (ptype_sec<0)) {add_ags_zeta_terms_primary=0; add_ags_zeta_terms_secondary=0;} // define conditions to add these terms at all (don't go forward if any of these conditions are met)
-        if((zeta == 0) || (r >= h) || (h <= 0)) {add_ags_zeta_terms_primary=0;} // other conditions that mean -dont- use the term for the ab side (the target's own kernel support)
-        if((zeta_sec == 0) || (u_p >= 1) || (h_p <= 0)) {add_ags_zeta_terms_secondary=0;} // other conditions that mean -dont- use the term for the ba side
-        // correction only applies to 'shared-kernel' particles: so this needs to check if these are the same particles for which the 'shared' kernel lengths are computed.
-        // ptype_sec>=0 guard: node sources carry ptype_sec=-1, for which both terms are already disabled above; the guard makes that explicit and avoids the legacy walk's `1<<(-1)` shift UB (result was discarded). Byte-identical to the legacy CPU/GPU walks.
-        if(ptype_sec >= 0 && (ptype != 0 || ptype_sec != 0)) {
-#if defined(ADAPTIVE_GRAVSOFT_FORALL)
-            if(!((1 << ptype) & (ADAPTIVE_GRAVSOFT_FORALL)) || !((1 << ptype_sec) & (gravtree_ags_kernel_shared_bitflag(ptype)))) {add_ags_zeta_terms_primary=0;} // primary must be a valid ags particle and 'see' secondary for ab side
-            if(!((1 << ptype_sec) & (ADAPTIVE_GRAVSOFT_FORALL)) || !((1 << ptype) & (gravtree_ags_kernel_shared_bitflag(ptype_sec)))) {add_ags_zeta_terms_secondary=0;} // secondary must be a valid ags particle and 'see' primary for ba side
-#else
-            add_ags_zeta_terms_primary=0; add_ags_zeta_terms_secondary=0; // primary and secondary must be gas for ab side or ba side
-#endif
-        }
-        if(add_ags_zeta_terms_primary) // ab side
-        {
-            /* zeta multiplies the gradient of the target's OWN kernel: it comes from how the target's softening h moves with
-               the positions, which its own neighbour constraint sets. u and h_inv above are the pair's force softening, which
-               is the larger of the two when the forces are symmetrized by taking the maximum. */
-            double dWdr, wp, h_own_inv=1./h, h_own3_inv=h_own_inv*h_own_inv*h_own_inv;
-            kernel_main(r*h_own_inv, h_own3_inv, h_own3_inv*h_own_inv, &wp, &dWdr, 1);
-            fac_corr += -(zeta/pmass) * dWdr / r; // go ahead and add the term
-        }
-        if(add_ags_zeta_terms_secondary) // ba side
-        {
-            double dWdr, wp; h_p_inv=1./h_p; h_p3_inv=h_p_inv*h_p_inv*h_p_inv; kernel_main(u_p, h_p3_inv, h_p3_inv*h_p_inv, &wp, &dWdr, 1);
-            fac_corr += -(zeta_sec/pmass) * dWdr / r; // go ahead and add the term
-        }
-        if(!isnan(fac_corr)) {fac_accel += fac_corr;}
+        const double fac_corr = grav_ags_zeta_pair_corr(r, pmass, mass, ptype, ptype_sec, h, h_p, zeta, zeta_sec);
+        fac_accel += fac_corr;
 #endif
     } // closes r < h (else) clause [where we need to deal with inside-the-softening factors]
 
@@ -695,15 +708,21 @@ static constexpr bool grav_pair_carries_tidal_tensor_and_jerk = false;
     defined(RT_USE_GRAVTREE_SAVE_RAD_FLUX) || \
     defined(GALSF_FB_RPWIND_FROMSTARS) || \
     defined(SINGLE_STAR_SINK_DYNAMICS) || \
-    defined(ADAPTIVE_GRAVSOFT_FORGAS) || \
+    defined(ADAPTIVE_GRAVSOFT_FORALL) || \
     defined(COUNT_MASS_IN_GRAVTREE) || \
     defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) || \
     defined(SPECIAL_POINT_MOTION) || \
     defined(SINGLE_STAR_TIMESTEPPING) || \
+    defined(GRAVITY_SPHERICAL_SYMMETRY) || \
     defined(BOX_SHEARING)
 static constexpr bool grav_patch_gas_compile_eligible = false;
+static constexpr bool grav_patch_gas_uses_ags_near_split = false;
+#elif defined(ADAPTIVE_GRAVSOFT_FORGAS)
+static constexpr bool grav_patch_gas_compile_eligible = true;
+static constexpr bool grav_patch_gas_uses_ags_near_split = true;
 #else
 static constexpr bool grav_patch_gas_compile_eligible = true;
+static constexpr bool grav_patch_gas_uses_ags_near_split = false;
 #endif
 
 static inline bool grav_patch_type_compile_eligible(int ptype)
@@ -711,7 +730,7 @@ static inline bool grav_patch_type_compile_eligible(int ptype)
     /* All-species exclusions MUST run before the Type-0 branch (Codex v10 P0-1). */
 #if defined(COUNT_MASS_IN_GRAVTREE) || defined(RT_USE_TREECOL_FOR_NH) || \
     defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) || defined(SPECIAL_POINT_MOTION) || \
-    defined(SINGLE_STAR_TIMESTEPPING) || defined(BOX_SHEARING)
+    defined(SINGLE_STAR_TIMESTEPPING) || defined(GRAVITY_SPHERICAL_SYMMETRY) || defined(BOX_SHEARING)
     (void)ptype;
     return false;
 #endif

@@ -106,6 +106,7 @@ struct SfpPatchMeta
     int    ptype;
     int    skip_off;
     int    skip_cnt;
+    int    ags_incomplete;
 };
 
 struct SfpAnchorRec
@@ -324,6 +325,207 @@ static inline double particle_h_soft(int i)
     return h;
 }
 
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) && !defined(ADAPTIVE_GRAVSOFT_FORALL)
+#ifdef PMGRID
+extern float shortrange_table[GRAVTREE_SHORTRANGE_NTAB];
+#endif
+/* Exact near-field gas-gas AGS_zeta pair correction walker (read-only, OpenMP-safe).
+ * Uses the SSOT grav_ags_zeta_pair_corr() and grav_apply_foreign_leaf_identity() from
+ * gravtree_force_kernel.h. Fails closed (returns false) if any potentially overlapping
+ * foreign subtree is truncated/unshippable or if a pseudo-particle is encountered so
+ * the caller falls back 100% cleanly to the native tree walk. */
+static bool sfp_eval_ags_gas_near_zeta_impl(int target_idx, double da_zeta[3], double dj_zeta[3])
+{
+    da_zeta[0] = da_zeta[1] = da_zeta[2] = 0.0;
+    dj_zeta[0] = dj_zeta[1] = dj_zeta[2] = 0.0;
+    if(!force_tree_is_allocated() || !Nodes || !Nextnode || !Extnodes || All.TreeNodeIndexBase <= 0) {return false;}
+#if !defined(NEIGHBORS_MUST_BE_COMPUTED_EXPLICITLY_IN_FORCETREE) && !defined(GRAVITY_HYBRID_OPENING_CRIT)
+    /* Under pure Barnes-Hut (ErrTolTheta > 0) without explicit overlap opening, native gravity
+     * can accept a multipole overlapping h_i/h_p with no pair zeta; fail closed to native walk. */
+    if(All.ErrTolTheta > 0.0) {return false;}
+#endif
+
+    const double pmass_i = P[target_idx].Mass;
+    if(!(pmass_i > 0.0)) {return true;}
+
+    double h_i = ForceSoftening_KernelRadius(target_idx);
+    double zeta_i = 0.0;
+    grav_target_select_soft_and_zeta(0, P[target_idx].AGS_zeta, h_i, zeta_i);
+    const Vec3<double> pos_i = P[target_idx].Pos;
+    const Vec3<double> vel_i = P[target_idx].Vel;
+
+#ifdef PMGRID
+#ifdef PM_PLACEHIGHRESREGION
+    Vec3<double> pos_pm = pos_i;
+    const int pm_hr = pmforce_is_particle_high_res(0, pos_pm) ? 1 : 0;
+    const double asmth = pm_hr ? All.Asmth[1] : All.Asmth[0];
+#else
+    const double asmth = All.Asmth[0];
+#endif
+    const double asmthfac = grav_pm_asmthfac(asmth);
+#endif
+
+    const int treeBase = All.TreeNodeIndexBase;
+    const int treeSlots = All.TreeParticleSlots;
+    const int localEnd = treeBase + Numnodestree;
+    const int foreignBeg = treeBase + MaxNodes;
+    const int foreignEnd = foreignBeg + AllocatedForeignNodes;
+    const integertime ti_cur = All.Ti_Current;
+
+    int no = treeBase;
+    while(no >= 0) {
+        if(no < treeBase) {
+            if(no >= treeSlots) {return false;}
+            if(no != target_idx && P[no].Type == 0 && P[no].Mass > 0.0) {
+                Vec3<double> pos_j = P[no].Pos;
+                if(P[no].Ti_current != ti_cur) {
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(BOX_REFLECT_X) || defined(BOX_REFLECT_Y) || defined(BOX_REFLECT_Z)
+                    return false; /* fail closed so MFV/reflecting-wall drift never diverges from native walk */
+#else
+                    const double dt_drift = get_drift_factor(P[no].Ti_current, ti_cur, no, 0);
+                    if(!std::isfinite(dt_drift)) {return false;}
+                    pos_j += P[no].Vel * dt_drift;
+#endif
+                }
+                double dx = pos_j[0] - pos_i[0];
+                double dy = pos_j[1] - pos_i[1];
+                double dz = pos_j[2] - pos_i[2];
+                gravity_box_nearest_image(dx, dy, dz, -1);
+                const double r2 = dx*dx + dy*dy + dz*dz;
+                if(r2 > 0.0) {
+                    /* Match native forcetree.cc:3069: consume source softening & AGS_zeta directly. */
+                    const double h_p = ForceSoftening_KernelRadius(no);
+                    const double zeta_sec = (double)P[no].AGS_zeta;
+                    const double h_max = (h_i > h_p) ? h_i : h_p;
+                    if(r2 < h_max * h_max) {
+                        const double r = sqrt(r2);
+                        double fac_corr = grav_ags_zeta_pair_corr(r, pmass_i, P[no].Mass, 0, 0, h_i, h_p, zeta_i, zeta_sec);
+                        if(fac_corr != 0.0) {
+#ifdef PMGRID
+                            const int tabindex = grav_pm_shortrange_tabindex(asmthfac, r);
+                            if(!grav_pm_shortrange_in_range(tabindex)) {fac_corr = 0.0;}
+                            else {fac_corr *= (double)shortrange_table[tabindex];}
+#endif
+                            da_zeta[0] += fac_corr * dx;
+                            da_zeta[1] += fac_corr * dy;
+                            da_zeta[2] += fac_corr * dz;
+#if defined(COMPUTE_JERK_IN_GRAVTREE) && defined(ADAPTIVE_TREEFORCE_UPDATE)
+                            dj_zeta[0] += fac_corr * (P[no].Vel[0] - vel_i[0]);
+                            dj_zeta[1] += fac_corr * (P[no].Vel[1] - vel_i[1]);
+                            dj_zeta[2] += fac_corr * (P[no].Vel[2] - vel_i[2]);
+#endif
+                        }
+                    }
+                }
+            }
+            no = Nextnode[no];
+            continue;
+        }
+
+        const bool in_local = (no < localEnd);
+        const bool in_foreign = (no >= foreignBeg && no < foreignEnd);
+        if(!in_local && !in_foreign) {
+            return false; /* pseudo-particle or out-of-range node: fail closed to native tree walk */
+        }
+
+        const struct NODE *nop = &Nodes[no];
+        if(nop->u.d.mass <= 0.0) {
+            no = nop->u.d.sibling;
+            continue;
+        }
+#if defined(GRAVTREE_CALCULATE_GAS_MASS_IN_NODE)
+        if(nop->gasmass <= 0.0) {
+            no = nop->u.d.sibling;
+            continue;
+        }
+#endif
+
+        int fl_tag = 0;
+        int fs = -1;
+        if(in_foreign) {
+            fs = no - foreignBeg;
+            if(!ForeignLeafTag || fs < 0 || fs >= AllocatedForeignNodes) {return false;}
+            fl_tag = ForeignLeafTag[fs];
+        }
+        const grav_node_kind_t node_kind = grav_classify_node(in_foreign ? 1 : 0, fl_tag, nop->u.d.nextnode, nop->u.d.bitflags);
+
+        if(node_kind == GRAV_NODE_FOREIGN_LEAF) {
+            int ptype_sec = -1;
+            double zeta_sec = 0.0, h_p = 0.0;
+            if(!ForeignLeafType || !ForeignLeafZeta || !ForeignLeafSoft) {return false;}
+            if(grav_apply_foreign_leaf_identity(fl_tag, ForeignLeafType[fs], (double)ForeignLeafZeta[fs], (double)ForeignLeafSoft[fs],
+                                                &ptype_sec, &zeta_sec, &h_p) && ptype_sec == 0) {
+                Vec3<double> pos_j = nop->u.d.s;
+                if(nop->Ti_current != ti_cur) {
+                    const double dt_drift = get_drift_factor(nop->Ti_current, ti_cur, no, 1);
+                    if(!std::isfinite(dt_drift)) {return false;}
+                    pos_j += Extnodes[no].vs * dt_drift;
+                }
+                double dx = pos_j[0] - pos_i[0];
+                double dy = pos_j[1] - pos_i[1];
+                double dz = pos_j[2] - pos_i[2];
+                gravity_box_nearest_image(dx, dy, dz, -1);
+                const double r2 = dx*dx + dy*dy + dz*dz;
+                const double h_max = (h_i > h_p) ? h_i : h_p;
+                if(r2 > 0.0 && r2 < h_max * h_max) {
+                    const double r = sqrt(r2);
+                    double fac_corr = grav_ags_zeta_pair_corr(r, pmass_i, nop->u.d.mass, 0, 0, h_i, h_p, zeta_i, zeta_sec);
+                    if(fac_corr != 0.0) {
+#ifdef PMGRID
+                        const int tabindex = grav_pm_shortrange_tabindex(asmthfac, r);
+                        if(!grav_pm_shortrange_in_range(tabindex)) {fac_corr = 0.0;}
+                        else {fac_corr *= (double)shortrange_table[tabindex];}
+#endif
+                        da_zeta[0] += fac_corr * dx;
+                        da_zeta[1] += fac_corr * dy;
+                        da_zeta[2] += fac_corr * dz;
+#if defined(COMPUTE_JERK_IN_GRAVTREE) && defined(ADAPTIVE_TREEFORCE_UPDATE)
+                        dj_zeta[0] += fac_corr * (Extnodes[no].vs[0] - vel_i[0]);
+                        dj_zeta[1] += fac_corr * (Extnodes[no].vs[1] - vel_i[1]);
+                        dj_zeta[2] += fac_corr * (Extnodes[no].vs[2] - vel_i[2]);
+#endif
+                    }
+                }
+            }
+            no = nop->u.d.sibling;
+            continue;
+        }
+
+        double h_node_max = (double)nop->maxsoft;
+        if((double)Extnodes[no].hmax > h_node_max) {h_node_max = (double)Extnodes[no].hmax;}
+        if((double)Extnodes[no].hmax_per_type[0] > h_node_max) {h_node_max = (double)Extnodes[no].hmax_per_type[0];}
+        if((double)All.ForceSoftening[0] > h_node_max) {h_node_max = (double)All.ForceSoftening[0];}
+        double pad_drift = 0.0;
+        if(nop->Ti_current != ti_cur) {
+            const double dt_drift = (All.ComovingIntegrationOn)
+                ? get_drift_factor(nop->Ti_current, ti_cur, 0, 0)
+                : ((double)(ti_cur - nop->Ti_current) * All.Timebase_interval);
+            if(!(dt_drift >= 0.0) || !std::isfinite(dt_drift)) {return false;}
+            pad_drift = (double)Extnodes[no].vmax * dt_drift;
+        }
+        const double r_search = ((h_i > h_node_max) ? h_i : h_node_max) + 0.5 * (double)nop->len + pad_drift;
+
+        double dx = (double)nop->center[0] - pos_i[0];
+        double dy = (double)nop->center[1] - pos_i[1];
+        double dz = (double)nop->center[2] - pos_i[2];
+        gravity_box_nearest_image(dx, dy, dz, -1);
+        if(fabs(dx) > r_search || fabs(dy) > r_search || fabs(dz) > r_search) {
+            no = nop->u.d.sibling;
+            continue;
+        }
+
+        if(node_kind == GRAV_NODE_FOREIGN_TRUNCATED || node_kind == GRAV_NODE_FOREIGN_UNSHIPPABLE) {
+            return false; /* overlapping truncated foreign subtree: fail closed */
+        }
+
+        no = nop->u.d.nextnode;
+    }
+
+    (void)vel_i;
+    return true;
+}
+#endif
+
 /* On-the-fly monomial evaluation at a single point u: evaluates psi(u), grad_u(psi)[3],
  * and Hess_u(psi)[6] directly against coef[34] using only 15 stack doubles (120 B) —
  * eliminates the 2,720 B Pval/G/H thread-local stack arrays that caused 6.1 KB CUDA frames! */
@@ -384,6 +586,13 @@ static void fill_basis_gh_scratch(const double u[3], const SfpMonosPOD &monos,
 
 } // anonymous namespace
 
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) && !defined(ADAPTIVE_GRAVSOFT_FORALL)
+bool ml_sfp_eval_ags_gas_near_zeta_host(int target_idx, double da_zeta[3], double dj_zeta[3])
+{
+    return sfp_eval_ags_gas_near_zeta_impl(target_idx, da_zeta, dj_zeta);
+}
+#endif
+
 void ml_sfp_select_and_mask(unsigned char *processed_flag)
 {
     init_monomials();
@@ -426,7 +635,7 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
         if(!skip_s1) {
             for(int ii = 0; ii < n_act; ii++) {
                 const int i = ActiveParticleList[ii];
-                if(processed_flag[i] || P[i].Type == 0) {continue;}
+                if(processed_flag[i] || (P[i].Type == 0 && !grav_patch_gas_uses_ags_near_split)) {continue;}
                 if(!is_sfp_eligible(i)) {continue;}
                 if(!gravity_treewalk_candidate_prewalk(i, ii)) {continue;}
 #ifdef ADAPTIVE_TREEFORCE_UPDATE
@@ -554,7 +763,7 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
         const bool skip_s1 = ml_sfp_sparse_should_skip_step(n_elig);
         if(!skip_s1) {
             for(const auto &k : g_keys) {
-                if(P[k.pidx].Type != 0) {g_sp_candidates.push_back(k.pidx);}
+                if(P[k.pidx].Type != 0 || grav_patch_gas_uses_ags_near_split) {g_sp_candidates.push_back(k.pidx);}
             }
         }
 #endif
@@ -580,6 +789,7 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
             int run_end = run_start + 1;
             while(run_end < n_cur && sfp_key_same(g_keys[run_start], g_keys[run_end])) {run_end++;}
             const int np = run_end - run_start;
+            const int ptype = (g_keys[run_start].tag >> 17) & 0x7;
             if(np < ML_SFP_MIN_POP) {
                 if(lvl + 1 < ML_SFP_MAX_LEVELS) {
                     for(int k = run_start; k < run_end; k++) {
@@ -594,7 +804,7 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
                     g_pending.unpatched += (long long)np;
 #if defined(ML_SFP_SPARSE_POISSON)
                     for(int k = run_start; k < run_end; k++) {
-                        if(P[g_keys[k].pidx].Type != 0) {g_sp_candidates.push_back(g_keys[k].pidx);}
+                        if(P[g_keys[k].pidx].Type != 0 || grav_patch_gas_uses_ags_near_split) {g_sp_candidates.push_back(g_keys[k].pidx);}
                     }
 #endif
                 }
@@ -602,7 +812,6 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
                 continue;
             }
 
-            const int ptype = (g_keys[run_start].tag >> 17) & 0x7;
             if(lvl >= 1 && ptype >= 0 && ptype < 6 &&
                g_ema_seen[ptype][lvl] >= 12 && g_ema_acc[ptype][lvl] < ML_SFP_THROTTLE_EMA) {
                 if(!probe_step || probe_used[ptype][lvl]) {
@@ -666,7 +875,7 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
         g_pending.unpatched += (long long)g_keys.size();
 #if defined(ML_SFP_SPARSE_POISSON)
         for(const auto &k : g_keys) {
-            if(P[k.pidx].Type != 0) {g_sp_candidates.push_back(k.pidx);}
+            if(P[k.pidx].Type != 0 || grav_patch_gas_uses_ags_near_split) {g_sp_candidates.push_back(k.pidx);}
         }
 #endif
     }
@@ -718,6 +927,7 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
         pm.ptype = pe.ptype;
         pm.skip_off = t_cursor;
         pm.skip_cnt = (int)pe.skipped.size();
+        pm.ags_incomplete = 0;
 
         for(int a = 0; a < ML_SFP_N_ANCH; a++) {
             const int idx = pe.anchors[a];
@@ -741,6 +951,19 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
             ar.jerk[0] = P[idx].GravJerk[0]; ar.jerk[1] = P[idx].GravJerk[1]; ar.jerk[2] = P[idx].GravJerk[2];
 #else
             ar.jerk[0] = ar.jerk[1] = ar.jerk[2] = 0.0;
+#endif
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) && !defined(ADAPTIVE_GRAVSOFT_FORALL)
+            if(grav_patch_gas_uses_ags_near_split && pe.ptype == 0 && !pm.ags_incomplete) {
+                double da_z[3], dj_z[3];
+                if(!ml_sfp_eval_ags_gas_near_zeta_host(idx, da_z, dj_z)) {
+                    pm.ags_incomplete = 1;
+                } else {
+                    ar.acc[0] -= da_z[0]; ar.acc[1] -= da_z[1]; ar.acc[2] -= da_z[2];
+#if defined(COMPUTE_JERK_IN_GRAVTREE) && defined(ADAPTIVE_TREEFORCE_UPDATE)
+                    ar.jerk[0] -= dj_z[0]; ar.jerk[1] -= dj_z[1]; ar.jerk[2] -= dj_z[2];
+#endif
+                }
+            }
 #endif
 #ifdef SINK_CALC_DISTANCES
             ar.d_sink = P[idx].Min_Distance_to_Sink;
@@ -830,7 +1053,7 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
 
         Kokkos::single(Kokkos::PerTeam(team), [&]() {
             double a_rms2 = 0.0, T_rms2 = 0.0;
-            int rej_reason = 0;
+            int rej_reason = pm.ags_incomplete ? 1 : 0;
             for(int a = 0; a < ML_SFP_N_ANCH; a++) {
                 const SfpAnchorRec &ar = sub_d_anch(a_off + a);
                 const double an2 = ar.acc[0]*ar.acc[0] + ar.acc[1]*ar.acc[1] + ar.acc[2]*ar.acc[2];
@@ -999,7 +1222,13 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
             double v_bar[3] = {0.0, 0.0, 0.0};
             int jerk_ok = 0;
 #ifdef COMPUTE_JERK_IN_GRAVTREE
-            if(rej_reason == 0) {
+            const bool jerk_active_species =
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+                true;
+#else
+                (pm.ptype > 0);
+#endif
+            if(rej_reason == 0 && jerk_active_species) {
                 for(int a = 0; a < ML_SFP_N_FIT; a++) {
                     const SfpAnchorRec &ar = sub_d_anch(a_off + a);
                     v_bar[0] += ar.vel[0]; v_bar[1] += ar.vel[1]; v_bar[2] += ar.vel[2];
@@ -1242,13 +1471,30 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
         }
 
         s_acc++;
-        s_saved += (long long)pm.skip_cnt;
-        if(pe.ptype == 0) {s_gas_acc++; s_gas_saved += (long long)pm.skip_cnt;}
-
+        int patch_saved = 0;
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) && !defined(ADAPTIVE_GRAVSOFT_FORALL)
+        const bool do_ags_restore = (grav_patch_gas_uses_ags_near_split && pe.ptype == 0);
+#else
+        const bool do_ags_restore = false;
+#endif
         for(int k = 0; k < pm.skip_cnt; k++) {
             const int idx = pe.skipped[k];
             const SfpTargetOut &to = g_pools.h_tout(pm.skip_off + k);
-            P[idx].GravAccel = Vec3<double>{to.acc[0], to.acc[1], to.acc[2]};
+            double da_z[3] = {0.0, 0.0, 0.0};
+            double dj_z[3] = {0.0, 0.0, 0.0};
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) && !defined(ADAPTIVE_GRAVSOFT_FORALL)
+            if(do_ags_restore) {
+                if(!ml_sfp_eval_ags_gas_near_zeta_host(idx, da_z, dj_z)) {
+                    processed_flag[idx] = 0;
+                    n_fallback++;
+                    s_fallb++;
+                    continue;
+                }
+            }
+#endif
+            (void)do_ags_restore;
+            (void)dj_z;
+            P[idx].GravAccel = Vec3<double>{to.acc[0] + da_z[0], to.acc[1] + da_z[1], to.acc[2] + da_z[2]};
             P[idx].tidal_tensorps[0][0] = to.tid[0];
             P[idx].tidal_tensorps[1][1] = to.tid[1];
             P[idx].tidal_tensorps[2][2] = to.tid[2];
@@ -1259,18 +1505,25 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
             P[idx].Potential = to.phi;
 #endif
 #ifdef COMPUTE_JERK_IN_GRAVTREE
+#if defined(ADAPTIVE_TREEFORCE_UPDATE)
+            P[idx].GravJerk = Vec3<double>{to.jerk[0] + dj_z[0], to.jerk[1] + dj_z[1], to.jerk[2] + dj_z[2]};
+#else
             P[idx].GravJerk = Vec3<double>{to.jerk[0], to.jerk[1], to.jerk[2]};
+#endif
 #endif
 #ifdef SINK_CALC_DISTANCES
             P[idx].Min_xyz_to_Sink = Vec3<double>{to.xyz_sink[0], to.xyz_sink[1], to.xyz_sink[2]};
             P[idx].Min_Distance_to_Sink = to.d_sink;
 #endif
-        }
 #if defined(COMPUTE_JERK_IN_GRAVTREE) && defined(ADAPTIVE_TREEFORCE_UPDATE)
-        if(!pr.jerk_ok) {
-            r_jguard++;
-            g_synthesized_indices.insert(g_synthesized_indices.end(), pe.skipped.begin(), pe.skipped.end());
+            if(!pr.jerk_ok) {g_synthesized_indices.push_back(idx);}
+#endif
+            patch_saved++;
         }
+        s_saved += (long long)patch_saved;
+        if(pe.ptype == 0) {s_gas_acc++; s_gas_saved += (long long)patch_saved;}
+#if defined(COMPUTE_JERK_IN_GRAVTREE) && defined(ADAPTIVE_TREEFORCE_UPDATE)
+        if(!pr.jerk_ok && patch_saved > 0) {r_jguard++;}
 #endif
     }
 

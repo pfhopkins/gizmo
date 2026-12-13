@@ -872,3 +872,108 @@ def test_regime9_nonaxisymmetric_triaxial_neural_potential(collisionless_bins, t
     assert dr50 < 0.03 and dke < 0.03, f"Triaxial accuracy degraded: dr50={dr50:.3e}, dKE={dke:.3e}"
 
 
+def test_regime10_adaptive_gas_softening_in_dense_star_cluster(tmp_path):
+    """Regime 10 (Row g): Diffuse adaptive-softening gas (ADAPTIVE_GRAVSOFT_FORGAS, h_gas >> soft0,
+    nonzero AGS_zeta) embedded in a dense 8,000-star cluster on 2 MPI ranks. Verifies that the
+    SSOT AGS near/far split accelerates Type-0 gas walks (gas_patches > 0, gas_saved > 0) while
+    preserving exact near-field AGS_zeta momentum/energy/velocity parity against native BASE."""
+    bdir = tmp_path / "bins_ags"
+    bdir.mkdir()
+    base_cfg = "\n".join([
+        "ADAPTIVE_GRAVSOFT_FORGAS",
+        "EVALPOTENTIAL",
+        "OUTPUT_TIDAL_TENSOR",
+        "OUTPUT_IN_DOUBLEPRECISION",
+        "OPENMP=1",
+        "DEVELOPER_MODE",
+        "HYDRO_MESHLESS_FINITE_MASS",
+        "KERNEL_FUNCTION=3",
+        "GRAVITY_NOT_PERIODIC",
+        "IO_SUPPRESS_TIMEBIN_STDOUT=15",
+    ]) + "\n"
+    union_cfg = base_cfg + "ML_NBODY_ACCELERATION\nML_NEURAL_POTENTIAL\n"
+    base_bin = _build_variant(base_cfg, str(bdir / "GIZMO_ags_base"))
+    union_bin = _build_variant(union_cfg, str(bdir / "GIZMO_ags_union"))
+
+    rng = np.random.default_rng(1010)
+    p4, v4, m4 = _sample_hernquist(8000, 0.5, 0.60, rng)
+    p4 += np.array([25.0, 25.0, 25.0])
+    p0 = rng.normal(25.0, 0.25, size=(1500, 3))
+    v0 = rng.normal(0.0, 2.0, size=(1500, 3))
+    m0 = np.full(1500, 1e-4, dtype=np.float64)
+    u0 = np.full(1500, 100.0, dtype=np.float64)
+
+    ic_path = tmp_path / "r10_ics.hdf5"
+    _write_ic(ic_path, 50.0, {
+        0: {"Coordinates": p0, "Velocities": v0, "Masses": m0, "InternalEnergy": u0},
+        4: {"Coordinates": p4, "Velocities": v4, "Masses": m4},
+    })
+
+    walls, outs = {}, {}
+    for tag, bpath in [("base", base_bin), ("union", union_bin)]:
+        od = tmp_path / f"out_{tag}"
+        od.mkdir()
+        pf = tmp_path / f"r10_{tag}.params"
+        _write_nbody_params(pf, tmp_path / "r10_ics", od, 50.0, 0.002, 0.001, 0.001,
+                            soft4=0.005, soft0=0.001)
+        wall, out = _run_gizmo(bpath, pf, tmp_path, nproc=2, timeout=180)
+        walls[tag] = wall
+        outs[tag] = out
+
+    m_spp_all = re.findall(
+        r"ML_SFP_SPARSE_POISSON summary: patches=(\d+) \(acc=(\d+) \[gas=(\d+)\].*saved=(\d+) \[gas=(\d+)\]",
+        outs["union"],
+    )
+    assert len(m_spp_all) > 0, f"Regime 10: missing ML_SFP_SPARSE_POISSON summary:\n{outs['union'][-1200:]}"
+    m_spp = m_spp_all[-1]
+    gas_acc_tot = int(m_spp[2])
+    gas_saved_tot = int(m_spp[4])
+    assert gas_acc_tot > 0 and gas_saved_tot > 0, (
+        f"Regime 10: expected accepted S1 Type-0 AGS gas patches and saved walks, got:\n{outs['union'][-1200:]}"
+    )
+
+    sb = sorted(glob.glob(str(tmp_path / "out_base/snapshot_*.hdf5")))[-1]
+    su = sorted(glob.glob(str(tmp_path / "out_union/snapshot_*.hdf5")))[-1]
+    with h5py.File(sb, "r") as fb, h5py.File(su, "r") as fu:
+        tb = float(fb["Header"].attrs["Time"])
+        tu = float(fu["Header"].attrs["Time"])
+        assert tb > 0.0 and abs(tu - tb) <= 1e-6 * max(tb, 1.0), f"Mismatched snapshot times: base={tb} union={tu}"
+        idb0 = fb["PartType0/ParticleIDs"][:]
+        idu0 = fu["PartType0/ParticleIDs"][:]
+        ob0 = np.argsort(idb0)
+        ou0 = np.argsort(idu0)
+        assert np.array_equal(idb0[ob0], idu0[ou0]), "Regime 10 PartType0 ParticleIDs mismatch between BASE and UNION"
+        vb0 = fb["PartType0/Velocities"][:][ob0]
+        vu0 = fu["PartType0/Velocities"][:][ou0]
+        ub0 = fb["PartType0/InternalEnergy"][:][ob0]
+        uu0 = fu["PartType0/InternalEnergy"][:][ou0]
+        mb0 = fb["PartType0/Masses"][:][ob0]
+        h_key = next((k for k in ("KernelMaxRadius", "SmoothingLength", "KernelRadius", "AGS-Softening") if k in fb["PartType0"]), None)
+        assert h_key is not None, f"No gas softening field found in PartType0 keys: {list(fb['PartType0'].keys())}"
+        h0 = fb[f"PartType0/{h_key}"][:][ob0]
+
+    h_med = float(np.median(h0))
+    assert h_med > 5.0 * 0.001, f"Expected adaptive h_gas >> soft0=0.001, got med={h_med:.4e}"
+    v_sig0 = max(float(np.sqrt(np.mean(np.sum((vb0 - np.median(vb0, axis=0)) ** 2, axis=1)))), 1.0)
+    dv0_med = float(np.median(np.linalg.norm(vu0 - vb0, axis=1)))
+    dv0_p95 = float(np.percentile(np.linalg.norm(vu0 - vb0, axis=1), 95))
+    du0_med = float(np.median(np.abs(uu0 - ub0) / np.maximum(ub0, 1e-30)))
+    utot_b = float(np.sum(mb0 * ub0))
+    utot_u = float(np.sum(mb0 * uu0))
+    dutot = abs(utot_u - utot_b) / max(utot_b, 1e-30)
+    ke_b0 = 0.5 * float(np.sum(mb0 * np.sum(vb0 ** 2, axis=1)))
+    ke_u0 = 0.5 * float(np.sum(mb0 * np.sum(vu0 ** 2, axis=1)))
+    dke0 = abs(ke_u0 - ke_b0) / max(ke_b0, 1e-30)
+    dp_gas = float(np.linalg.norm(np.sum(mb0[:, None] * (vu0 - vb0), axis=0))) / max(float(np.sum(mb0)) * v_sig0, 1e-30)
+    print(
+        f"\n[Regime 10 AGS_FORGAS] BASE={walls['base']:.2f}s UNION={walls['union']:.2f}s "
+        f"gas_patches={gas_acc_tot} gas_saved={gas_saved_tot} h_med={h_med:.4f} "
+        f"|dv|_med/v_sig={dv0_med/v_sig0:.3e} |dv|_p95/v_sig={dv0_p95/v_sig0:.3e} "
+        f"|du/u|_med={du0_med:.3e} |dUtot/Utot|={dutot:.3e} |dKE/KE|={dke0:.3e} |dP|/(Mv)={dp_gas:.3e}"
+    )
+    assert dv0_med / v_sig0 < 0.005, f"Regime 10 AGS gas |dv|_med/v_sig too large: {dv0_med/v_sig0:.3e}"
+    assert dv0_p95 / v_sig0 < 0.03, f"Regime 10 AGS gas |dv|_p95/v_sig too large: {dv0_p95/v_sig0:.3e}"
+    assert du0_med < 0.01, f"Regime 10 AGS gas |du/u|_med too large: {du0_med:.3e}"
+    assert dutot < 0.005, f"Regime 10 AGS gas |dUtot/Utot| too large: {dutot:.3e}"
+    assert dke0 < 0.005, f"Regime 10 AGS gas |dKE/KE| too large: {dke0:.3e}"
+    assert dp_gas < 0.005, f"Regime 10 AGS gas momentum drift too large: {dp_gas:.3e}"
