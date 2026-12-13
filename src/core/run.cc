@@ -1714,7 +1714,19 @@ void put_symbol(double t0, double t1, char c)
 void energy_statistics(void)
 {
 #ifdef OUTPUT_ADDITIONAL_RUNINFO
+#ifdef ML_DEEP_ORBIT
+  ml_deep_orbit_snapshot_begin();
+#endif
+#ifdef GRAVITY_FEWBODY_MULTIPLES
+  ml_fewbody_snapshot_begin();
+#endif
   compute_global_quantities_of_system();
+#ifdef GRAVITY_FEWBODY_MULTIPLES
+  ml_fewbody_snapshot_end();
+#endif
+#ifdef ML_DEEP_ORBIT
+  ml_deep_orbit_snapshot_end();
+#endif
 
   if(ThisTask == 0)
     {

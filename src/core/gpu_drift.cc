@@ -563,8 +563,10 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
 /* ===== DEVICE KICKS (FIRST/SECOND HALF-STEP AND PM LONG-RANGE) ========================== */
 /* ======================================================================================== */
 
-static int *g_kick_active_dev = NULL;
-static int  g_kick_active_cap = 0;
+static int     *g_kick_active_dev = NULL;
+static int      g_kick_active_cap = 0;
+static uint8_t *g_kick_skip_dev   = NULL;
+static int      g_kick_skip_cap   = 0;
 
 void gpu_kicks_release(void)
 {
@@ -573,6 +575,42 @@ void gpu_kicks_release(void)
         g_kick_active_dev = NULL;
     }
     g_kick_active_cap = 0;
+    if(g_kick_skip_dev) {
+        gizmo_gpu_free_device(g_kick_skip_dev);
+        g_kick_skip_dev = NULL;
+    }
+    g_kick_skip_cap = 0;
+}
+
+static int gpu_kicks_stage_skip_(const int *active_list, int n_active, int mode)
+{
+    if(n_active <= 0) {return 0;}
+    std::vector<uint8_t> h_skip((size_t)n_active, 0);
+    int any_skip = 0;
+    for(int k = 0; k < n_active; k++) {
+        const int i = active_list ? active_list[k] : k;
+        uint8_t s = 0;
+#ifdef ML_DEEP_ORBIT
+        if((mode == 0 && ml_deep_orbit_is_opening_member(i)) ||
+           (mode == 1 && ml_deep_orbit_is_closing_member(i))) {s = 1;}
+#endif
+#ifdef GRAVITY_FEWBODY_MULTIPLES
+        if((mode == 0 && ml_fewbody_is_opening_member(i)) ||
+           (mode == 1 && ml_fewbody_is_closing_member(i))) {s = 1;}
+#endif
+        if(s) {h_skip[k] = 1; any_skip = 1;}
+    }
+    if(!any_skip) {return 2;} /* none suppressed in this batch -> no device copy needed */
+    if(n_active > g_kick_skip_cap) {
+        if(g_kick_skip_dev) {gizmo_gpu_free_device(g_kick_skip_dev); g_kick_skip_dev = NULL; g_kick_skip_cap = 0;}
+        g_kick_skip_dev = (uint8_t *) gizmo_gpu_alloc_device((size_t)n_active * sizeof(uint8_t), "gpu_kick_skip");
+        if(!g_kick_skip_dev) {return 0;}
+        g_kick_skip_cap = n_active;
+    }
+    Kokkos::View<const uint8_t *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v(h_skip.data(), (size_t)n_active);
+    Kokkos::View<uint8_t *, Kokkos::DefaultExecutionSpace::memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v(g_kick_skip_dev, (size_t)n_active);
+    Kokkos::deep_copy(d_v, h_v);
+    return 1;
 }
 
 static int gpu_kicks_stage_indices_(const int *active_list, int n_active)
@@ -605,12 +643,6 @@ int gpu_kicks_run(const int *active_list, int n_active, int mode)
     return 0;
 #else
     if(!gizmo_gpu_offload_takes(GPU_OFFLOAD_DRIFT, n_active)) {return 0;}
-#ifdef ML_DEEP_ORBIT
-    if(ml_deep_orbit_has_kick_suppression(mode)) {return 0;}
-#endif
-#ifdef GRAVITY_FEWBODY_MULTIPLES
-    if(ml_fewbody_has_kick_suppression(mode)) {return 0;}
-#endif
     if(gizmo_gpu_default_space_is_host()) {return 0;}
     if(!gizmo_particle_storage_device_reads_in_place()) {return 0;}
     if(!Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_SHARED_SPACE>::accessible) {return 0;}
@@ -628,6 +660,19 @@ int gpu_kicks_run(const int *active_list, int n_active, int mode)
     if(active_list != NULL) {
         if(!gpu_kicks_stage_indices_(active_list, n_active)) {return 0;}
         kidx = g_kick_active_dev;
+    }
+    const uint8_t *kskip = NULL;
+    bool need_skip_stage = false;
+#ifdef ML_DEEP_ORBIT
+    if(ml_deep_orbit_has_kick_suppression(mode)) {need_skip_stage = true;}
+#endif
+#ifdef GRAVITY_FEWBODY_MULTIPLES
+    if(ml_fewbody_has_kick_suppression(mode)) {need_skip_stage = true;}
+#endif
+    if(need_skip_stage) {
+        const int sr = gpu_kicks_stage_skip_(active_list, n_active, mode);
+        if(sr == 0) {return 0;}
+        if(sr == 1) {kskip = g_kick_skip_dev;}
     }
 
     struct particle_data *kp = P;
@@ -647,7 +692,8 @@ int gpu_kicks_run(const int *active_list, int n_active, int mode)
             const integertime ti_step = kp[i].integertime_step();
             const integertime tstart = (kmode == 0) ? kp[i].Ti_begstep : (kp[i].Ti_begstep + ti_step / 2);
             const integertime tend   = (kmode == 0) ? (kp[i].Ti_begstep + ti_step / 2) : (kp[i].Ti_begstep + ti_step);
-            do_the_kick_impl(i, tstart, tend, kp[i].Ti_current, kmode, kp, kc, ktb.active, &tables, &eos_tables, kregular_closing);
+            const bool kskip_grav = kskip ? (kskip[k] != 0) : false;
+            do_the_kick_impl(i, tstart, tend, kp[i].Ti_current, kmode, kp, kc, ktb.active, &tables, &eos_tables, kregular_closing, kskip_grav);
             if(kmode != 0) {
                 set_predicted_quantities_for_extra_physics_impl(i, kp, kc, &eos_tables);
             }

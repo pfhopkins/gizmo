@@ -22,8 +22,16 @@ bool ml_fewbody_has_kick_suppression(int mode);
 /* True when a member is in-flight OR closing (excludes whole multiple from native Hermite predictor/corrector). */
 bool ml_fewbody_is_hermite_excluded(int i);
 
-/* Device-readable sorted list of Hermite-excluded Type-5 IDs (closes host/device Hermite parity P0-1). */
-void ml_fewbody_get_excluded_ids_device(const MyIDType **ids_out, int *n_out);
+/* Full particle identity tuple for device-readable Hermite exclusion (matches FBKey). */
+struct FewbodyExcludedKey
+{
+    MyIDType     id;
+    MyIDType     child;
+    unsigned int gen;
+};
+
+/* Device-readable sorted list of Hermite-excluded Type-5 full identity tuples. */
+void ml_fewbody_get_excluded_keys_device(const FewbodyExcludedKey **keys_out, int *n_out);
 
 /* True if any few-body window is currently in flight (defers periodic restarts & guards wakeups). */
 bool ml_fewbody_is_window_open(void);

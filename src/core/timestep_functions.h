@@ -450,20 +450,23 @@ struct HermiteWalkState
     unsigned long long active_bins;   /* bit b set iff TimeBinActive[b] (TIMEBINS is 60) */
     int            hermite_only;      /* HermiteOnlyFlag: 0 on an ordinary leapfrog pass, 1 predictor, 2 corrector */
 #ifdef GRAVITY_FEWBODY_MULTIPLES
-    const MyIDType *fb_excl_ids;      /* sorted device-readable array of Hermite-excluded Type-5 IDs (P0-1) */
-    int             fb_excl_n;        /* number of entries in fb_excl_ids (0 when no window open/closing) */
+    const FewbodyExcludedKey *fb_excl_keys; /* sorted device-readable array of Hermite-excluded Type-5 full identity tuples */
+    int                       fb_excl_n;    /* number of entries in fb_excl_keys (0 when no window open/closing) */
 #endif
 };
 
 #ifdef GRAVITY_FEWBODY_MULTIPLES
-KOKKOS_INLINE_FUNCTION int hermite_fewbody_id_excluded(const MyIDType *ids, int n, MyIDType id)
+KOKKOS_INLINE_FUNCTION int hermite_fewbody_key_excluded(const FewbodyExcludedKey *keys, int n,
+                                                        MyIDType id, MyIDType child, unsigned int gen)
 {
     int lo = 0, hi = n - 1;
     while(lo <= hi)
     {
         const int mid = lo + ((hi - lo) >> 1);
-        if(ids[mid] == id) {return 1;}
-        if(ids[mid] < id) {lo = mid + 1;} else {hi = mid - 1;}
+        const FewbodyExcludedKey &k = keys[mid];
+        if(k.id == id && k.child == child && k.gen == gen) {return 1;}
+        const bool less = (k.id != id) ? (k.id < id) : ((k.child != child) ? (k.child < child) : (k.gen < gen));
+        if(less) {lo = mid + 1;} else {hi = mid - 1;}
     }
     return 0;
 }
@@ -516,7 +519,7 @@ static inline struct HermiteWalkState hermite_walk_state_snapshot(void)
     hw.active_bins = 0;
     for(int bin = 0; bin < TIMEBINS; bin++) {if(TimeBinActive[bin]) {hw.active_bins |= (1ULL << bin);}}
 #ifdef GRAVITY_FEWBODY_MULTIPLES
-    ml_fewbody_get_excluded_ids_device(&hw.fb_excl_ids, &hw.fb_excl_n);
+    ml_fewbody_get_excluded_keys_device(&hw.fb_excl_keys, &hw.fb_excl_n);
 #endif
     return hw;
 }
@@ -551,7 +554,21 @@ int hermite_source_needs_prediction(int no, struct particle_data *pp, struct Her
     if(hw.ti_current < pp[no].Ti_begstep) {return 0;}
     if(hw.ti_current - pp[no].Ti_begstep > pp[no].integertime_step()) {return 0;}
 #ifdef GRAVITY_FEWBODY_MULTIPLES
-    if(hw.fb_excl_n > 0 && hermite_fewbody_id_excluded(hw.fb_excl_ids, hw.fb_excl_n, pp[no].ID)) {return 0;}
+    if(pp[no].Type == 5 && hw.fb_excl_n > 0) {
+        const MyIDType fb_child =
+#ifdef PARTICLE_ID_CHILD_NUMBER
+            pp[no].ID_child_number;
+#else
+            0;
+#endif
+        const unsigned int fb_gen =
+#ifdef PARTICLE_ID_GENERATION
+            (unsigned int)pp[no].ID_generation;
+#else
+            0u;
+#endif
+        if(hermite_fewbody_key_excluded(hw.fb_excl_keys, hw.fb_excl_n, pp[no].ID, fb_child, fb_gen)) {return 0;}
+    }
 #endif
     return eligible_for_hermite(no, pp);
 }

@@ -659,29 +659,31 @@ static std::vector<ClosingKB>    g_closing_kb_glob;
 
 static std::vector<SnapSaved>    g_snap_saved;
 
-/* Device-readable sorted list of Hermite-excluded Type-5 IDs (closes host/device parity P0-1). */
-static Kokkos::View<MyIDType*, Kokkos::SharedSpace> g_dev_excl_ids;
-static int                                          g_dev_excl_n = 0;
+/* Device-readable sorted list of Hermite-excluded Type-5 full identity tuples. */
+static Kokkos::View<FewbodyExcludedKey*, Kokkos::SharedSpace> g_dev_excl_keys;
+static int                                                    g_dev_excl_n = 0;
 
 static void fb_publish_excluded_ids_device(void)
 {
-    std::vector<MyIDType> ids;
+    std::vector<FBKey> keys;
     if(g_inflight) {
         for(const auto &ep : g_endpoints) {
-            for(int k = 0; k < ep.n_mem; k++) {ids.push_back(ep.keys[k].id);}
+            for(int k = 0; k < ep.n_mem; k++) {keys.push_back(ep.keys[k]);}
         }
     }
     if(g_closing_this_step) {
         const auto &src = g_closing_use_key_lookup ? g_closing_kb_glob : g_closing_kb_loc;
-        for(const auto &ck : src) {ids.push_back(ck.key.id);}
+        for(const auto &ck : src) {keys.push_back(ck.key);}
     }
-    std::sort(ids.begin(), ids.end());
-    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
-    const int n = (int)ids.size();
-    if(n > (int)g_dev_excl_ids.extent(0)) {
-        g_dev_excl_ids = Kokkos::View<MyIDType*, Kokkos::SharedSpace>("fb_dev_excl_ids", std::max(n, 64));
+    std::sort(keys.begin(), keys.end());
+    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+    const int n = (int)keys.size();
+    if(n > (int)g_dev_excl_keys.extent(0)) {
+        g_dev_excl_keys = Kokkos::View<FewbodyExcludedKey*, Kokkos::SharedSpace>("fb_dev_excl_keys", std::max(n, 64));
     }
-    for(int i = 0; i < n; i++) {g_dev_excl_ids(i) = ids[i];}
+    for(int i = 0; i < n; i++) {
+        g_dev_excl_keys(i) = FewbodyExcludedKey{keys[i].id, keys[i].child, keys[i].gen};
+    }
     g_dev_excl_n = n;
 }
 
@@ -1328,14 +1330,14 @@ bool ml_fewbody_is_hermite_excluded(int i)
     return false;
 }
 
-void ml_fewbody_get_excluded_ids_device(const MyIDType **ids_out, int *n_out)
+void ml_fewbody_get_excluded_keys_device(const FewbodyExcludedKey **keys_out, int *n_out)
 {
-    if(g_dev_excl_n > 0 && g_dev_excl_ids.data() != nullptr) {
-        *ids_out = g_dev_excl_ids.data();
-        *n_out   = g_dev_excl_n;
+    if(g_dev_excl_n > 0 && g_dev_excl_keys.data() != nullptr) {
+        *keys_out = g_dev_excl_keys.data();
+        *n_out    = g_dev_excl_n;
     } else {
-        *ids_out = nullptr;
-        *n_out   = 0;
+        *keys_out = nullptr;
+        *n_out    = 0;
     }
 }
 
@@ -1993,7 +1995,7 @@ void ml_fewbody_snapshot_end(void)
 
 void ml_fewbody_finalize(void)
 {
-    g_dev_excl_ids = Kokkos::View<MyIDType*, Kokkos::SharedSpace>();
+    g_dev_excl_keys = Kokkos::View<FewbodyExcludedKey*, Kokkos::SharedSpace>();
     g_dev_excl_n = 0;
     long long loc[2] = {g_stat_members_tot, g_stat_substeps_tot};
     long long glob[2] = {0, 0};
@@ -2016,7 +2018,7 @@ bool ml_fewbody_is_opening_member(int) { return false; }
 bool ml_fewbody_is_closing_member(int) { return false; }
 bool ml_fewbody_has_kick_suppression(int) { return false; }
 bool ml_fewbody_is_hermite_excluded(int) { return false; }
-void ml_fewbody_get_excluded_ids_device(const MyIDType **ids_out, int *n_out) { *ids_out = nullptr; *n_out = 0; }
+void ml_fewbody_get_excluded_keys_device(const FewbodyExcludedKey **keys_out, int *n_out) { *keys_out = nullptr; *n_out = 0; }
 bool ml_fewbody_is_window_open(void) { return false; }
 bool ml_fewbody_is_inflight_member(int) { return false; }
 void ml_fewbody_open_windows(void) {}

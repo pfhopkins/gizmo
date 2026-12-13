@@ -6,6 +6,12 @@
 
 #include "allvars.h"
 #include "../core/proto.h"
+#ifdef ML_DEEP_ORBIT
+#include "../ml/deep_orbit.h"
+#endif
+#ifdef GRAVITY_FEWBODY_MULTIPLES
+#include "../gravity/fewbody_multiples.h"
+#endif
 
 
 /*! This routine computes various global properties of the particle
@@ -52,7 +58,14 @@ void compute_global_quantities_of_system(void)
         dt_entr = dt_hydrokick = (All.Ti_Current - (P[i].Ti_begstep + dt_integerstep / 2)) * unit_integertime_in_physical(i, P);
         dt_gravkick = get_gravkick_factor((P[i].Ti_begstep + dt_integerstep / 2), All.Ti_Current, i, 0);
 
-        vel = P[i].Vel + P[i].GravAccel * dt_gravkick;
+        bool vel_already_at_current = false;
+#ifdef ML_DEEP_ORBIT
+        if(ml_deep_orbit_is_inflight_member(i) || ml_deep_orbit_is_closing_member(i)) {vel_already_at_current = true;}
+#endif
+#ifdef GRAVITY_FEWBODY_MULTIPLES
+        if(ml_fewbody_is_inflight_member(i) || ml_fewbody_is_closing_member(i)) {vel_already_at_current = true;}
+#endif
+        vel = vel_already_at_current ? P[i].Vel : (P[i].Vel + P[i].GravAccel * dt_gravkick);
         if(P[i].Type == 0) {vel += CellP[i].HydroAccel * (dt_hydrokick * All.cf_atime);} /* convert from physical to code vel */
         if(P[i].Type == 0) {entr = DMAX(0.1*CellP[i].InternalEnergy, CellP[i].InternalEnergy + CellP[i].DtInternalEnergy * dt_entr);}
 

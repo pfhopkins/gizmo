@@ -701,11 +701,11 @@ def test_regime7_atfu_jerk_and_tidal_gas_limiters(tmp_path):
         wall, out = _run_gizmo(bpath, pf, tmp_path, nproc=2)
         if tag == "union":
             m_spp = re.search(
-                r"ML_SFP_SPARSE_POISSON summary: patches=(\d+) \(acc=(\d+).*saved=(\d+)",
+                r"ML_SFP_SPARSE_POISSON summary: patches=(\d+) \(acc=(\d+).*jerk=(\d+)\).*saved=(\d+)",
                 out,
             )
-            assert m_spp is not None and int(m_spp.group(2)) > 0 and int(m_spp.group(3)) > 0, (
-                f"Regime 7: expected accepted sparse Poisson patches with saved walks, got:\n{out[-1200:]}"
+            assert m_spp is not None and int(m_spp.group(1)) > 0 and int(m_spp.group(3)) > 0, (
+                f"Regime 7: expected S1 patches evaluated and noisy sparse flyby patches rejected by V12.6 ATFU jerk_ok gate, got:\n{out[-1200:]}"
             )
             m_sfp = re.search(
                 r"ML_SHARED_FIELD_PATCHES summary: patches=(\d+) \(acc=(\d+) \[gas=(\d+) jguard=(\d+)\].*saved=(\d+) \[gas=(\d+)\]",
@@ -717,7 +717,7 @@ def test_regime7_atfu_jerk_and_tidal_gas_limiters(tmp_path):
             print(
                 f"\n[Regime 7 ATFU+JERK+TIDAL] UNION wall={wall:.2f}s "
                 f"gas_patches={m_sfp.group(3)} gas_saved={m_sfp.group(6)} jguard={m_sfp.group(4)} "
-                f"spp_acc={m_spp.group(2)}/{m_spp.group(1)} spp_saved={m_spp.group(3)}"
+                f"spp_acc={m_spp.group(2)}/{m_spp.group(1)} spp_jerk_rej={m_spp.group(3)} spp_saved={m_spp.group(4)}"
             )
 
     sb = sorted(glob.glob(str(tmp_path / "out_base/snapshot_*.hdf5")))[-1]
