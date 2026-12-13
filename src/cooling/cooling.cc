@@ -5238,6 +5238,7 @@ static int g_kick_exp_lookup_deferred = 0;
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
 static uint64_t *g_kick_wire_lookup = nullptr;
 static int g_kick_wire_lookup_cap = 0;
+static uint32_t g_kick_wire_lookup_gen = 0;
 static bool g_kick_wire_lookup_ready = false;
 static struct {
     const struct transport_substep_pair_geom *geom = nullptr;
@@ -5333,6 +5334,7 @@ static void transport_substep_kick_dev_free_unfenced(void)
     if(g_kick_wire_lookup) {gizmo_gpu_free_device_unfenced(g_kick_wire_lookup);}
     g_kick_wire_lookup = nullptr;
     g_kick_wire_lookup_cap = 0;
+    g_kick_wire_lookup_gen = 0;
 #endif
     if(g_kick_dev_row_to_exp_slot) {gizmo_gpu_free_device_unfenced(g_kick_dev_row_to_exp_slot); g_kick_dev_row_to_exp_slot = nullptr;}
     if(g_kick_dev_int_rows)        {gizmo_gpu_free_device_unfenced(g_kick_dev_int_rows);        g_kick_dev_int_rows = nullptr;}
@@ -7028,25 +7030,44 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
     }
 
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
-    if(g_kick_row_maps_valid && n_exp > 0 && n_int > 0 && ghost_refresh_stride_plan_gpu_direct_ready()) {
-        /* Lookup is only for halo packing. The flux pair loop still uses the
-         * same compact-cell addresses and arithmetic for both row slices. */
-        const size_t bytes = (size_t)n_exp * sizeof(uint64_t);
-        if(g_kick_wire_lookup_cap < n_exp && gizmo_device_has_room(bytes, 0.5)) {
-            if(g_kick_wire_lookup) {gizmo_gpu_free_device_unfenced(g_kick_wire_lookup);}
-            g_kick_wire_lookup = (uint64_t *)gizmo_gpu_alloc_device(bytes, "tsub_kick_wire_lookup");
-            g_kick_wire_lookup_cap = g_kick_wire_lookup ? n_exp : 0;
+    if(g_kick_row_maps_valid && n_exp > 0 && n_int > 0 && N_gas > 0 && ghost_refresh_stride_plan_gpu_direct_ready()) {
+        /* Direct O(1) generation-tagged cell_idx -> exp_slot LUT built on GPU (zero host sort,
+         * zero H2D upload, zero per-step memset, and O(1) lookup in tsub_pack_kicked_boundary). */
+        const int lut_need = N_gas;
+        bool need_zero = false;
+        if(g_kick_wire_lookup_cap < lut_need) {
+            const size_t bytes = (size_t)lut_need * sizeof(uint64_t);
+            if(gizmo_device_has_room(bytes, 0.5)) {
+                if(g_kick_wire_lookup) {gizmo_gpu_free_device_unfenced(g_kick_wire_lookup);}
+                g_kick_wire_lookup = (uint64_t *)gizmo_gpu_alloc_device(bytes, "tsub_kick_wire_lookup");
+                g_kick_wire_lookup_cap = g_kick_wire_lookup ? lut_need : 0;
+                g_kick_wire_lookup_gen = 0;
+                need_zero = (g_kick_wire_lookup != nullptr);
+            }
         }
-        if(g_kick_wire_lookup_cap >= n_exp) {
+        if(g_kick_wire_lookup && g_kick_wire_lookup_cap >= lut_need) {
+            if(++g_kick_wire_lookup_gen == 0u) {g_kick_wire_lookup_gen = 1u; need_zero = true;}
             try {
-                std::vector<uint64_t> lookup((size_t)n_exp);
-                for(int q = 0; q < n_exp; q++) {
-                    const int i = active_indices[g_kick_export_rows[q]];
-                    lookup[q] = ((uint64_t)(uint32_t)i << 32) | (uint32_t)q;
+                Kokkos::DefaultExecutionSpace exec;
+                uint64_t *lut = g_kick_wire_lookup;
+                if(need_zero) {
+                    using LutView = Kokkos::View<uint64_t *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+                    Kokkos::deep_copy(exec, LutView(lut, (size_t)g_kick_wire_lookup_cap), (uint64_t)0ULL);
                 }
-                std::sort(lookup.begin(), lookup.end());
-                g_kick_wire_lookup_ready = gizmo_gpu_copy_to_device_staged(g_kick_wire_lookup, lookup.data(), bytes);
-            } catch(const std::bad_alloc &) {
+                const int *exp_rows = g_kick_dev_exp_rows;
+                const struct transport_substep_kick_static *kstat_d = g_kick_dev_static;
+                const uint64_t tag_hi = ((uint64_t)g_kick_wire_lookup_gen) << 32;
+                const int lut_len = g_kick_wire_lookup_cap;
+                Kokkos::parallel_for("tsub_kick_build_exp_lut", Kokkos::RangePolicy<>(exec, 0, n_exp),
+                    KOKKOS_LAMBDA(int q) {
+                        const int row = exp_rows[q];
+                        const int ci = kstat_d[row].cell_idx;
+                        if(ci >= 0 && ci < lut_len) {
+                            lut[ci] = tag_hi | (uint64_t)(uint32_t)q;
+                        }
+                    });
+                g_kick_wire_lookup_ready = true;
+            } catch(...) {
                 g_kick_wire_lookup_ready = false;
             }
         }
@@ -7077,11 +7098,28 @@ static void transport_substep_kick_launch_slice(
     struct transport_substep_kick_ghost_export *kexp_buf,
     int k_exp_limit, int *kwarn,
     int kcells_slots, struct transport_level_rows klevels,
-    double ksub_frac, int kuse_levels, int k_update_cells)
+    double ksub_frac, int kuse_levels, int k_update_cells,
+    const struct transport_substep_kick_ghost_export *kpub_buf = nullptr,
+    int k_pub_count = 0)
 {
-    if(count <= 0) {return;}
-    Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 2>> kick_policy(space, 0, count);
+    const int n_pub = (kpub_buf != nullptr && k_pub_count > 0) ? k_pub_count : 0;
+    const int total_work = (count > 0 ? count : 0) + n_pub;
+    if(total_work <= 0) {return;}
+    Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 2>> kick_policy(space, 0, total_work);
     Kokkos::parallel_for(lbl, kick_policy, KOKKOS_LAMBDA(int q_idx) {
+            if(q_idx >= count) {
+                const struct transport_substep_kick_ghost_export &src = kpub_buf[q_idx - count];
+                if(src.cell_idx >= 0 && src.cell_idx < kcells_slots) {
+                    struct transport_substep_cell_compact &dst = kcells[src.cell_idx];
+                    for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                        dst.Rad_E_gamma_Pred[kf] = src.Rad_E_gamma_Pred[kf];
+                        dst.Rad_Flux_Pred[kf]    = src.Rad_Flux_Pred[kf];
+                    }
+                    dst.Rad_Kappa[RT_FREQ_BIN_INFRARED] = src.Rad_Kappa_IR;
+                    dst.Radiation_Temperature           = src.Radiation_Temperature;
+                }
+                return;
+            }
             if(kwarn && Kokkos::atomic_load(&kwarn[0]) > 0) {return;}
             const int aa = (d_row_map != nullptr) ? d_row_map[q_idx] : q_idx;
             const struct transport_substep_kick_static &ks = kstat[aa];
@@ -7591,20 +7629,18 @@ static void transport_substep_pack_kicked_boundary(const Kokkos::DefaultExecutio
     int n_exp_now, const struct transport_substep_cell_compact *cells, int cell_count)
 {
     if(count <= 0) {return;}
-    const int lookup_count = g_kick_hbm_exp_n;
-    const uint64_t *lookup = n_exp_now > 0 ? g_kick_wire_lookup : nullptr;
+    const int lut_len = g_kick_wire_lookup_cap;
+    const uint64_t *lut = n_exp_now > 0 ? g_kick_wire_lookup : nullptr;
+    const uint64_t gen = (uint64_t)g_kick_wire_lookup_gen;
     auto *wire = reinterpret_cast<struct transport_substep_direct_ghost_wire_rec *>(buf);
     Kokkos::parallel_for("tsub_pack_kicked_boundary", Kokkos::RangePolicy<>(exec, 0, count),
         KOKKOS_LAMBDA(int k) {
             const int slot = slots[k];
-            int lo = 0, hi = lookup ? lookup_count : 0;
-            while(lo < hi) {
-                const int mid = lo + (hi - lo) / 2;
-                if((int)(lookup[mid] >> 32) < slot) {lo = mid + 1;}
-                else {hi = mid;}
-            }
             int q = -1;
-            if(lookup && lo < lookup_count && (int)(lookup[lo] >> 32) == slot) {q = (uint32_t)lookup[lo];}
+            if(lut && slot >= 0 && slot < lut_len) {
+                const uint64_t tag = lut[slot];
+                if((tag >> 32) == gen) {q = (int)(uint32_t)tag;}
+            }
             auto &dst = wire[k];
             if(q >= 0 && q < n_exp_now && exports[q].cell_idx == slot) {
                 const auto &src = exports[q];
@@ -7627,24 +7663,6 @@ static void transport_substep_pack_kicked_boundary(const Kokkos::DefaultExecutio
             } else {
                 dst = {};
             }
-        });
-}
-
-static void transport_substep_publish_boundary(const Kokkos::DefaultExecutionSpace &exec, int count,
-    const struct transport_substep_kick_ghost_export *exports, struct transport_substep_cell_compact *cells)
-{
-    if(count <= 0) {return;}
-    Kokkos::parallel_for("tsub_publish_kicked_boundary", Kokkos::RangePolicy<>(exec, 0, count),
-        KOKKOS_LAMBDA(int q) {
-            const auto &src = exports[q];
-            if(src.cell_idx < 0) {return;}
-            auto &dst = cells[src.cell_idx];
-            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-                dst.Rad_E_gamma_Pred[kf] = src.Rad_E_gamma_Pred[kf];
-                dst.Rad_Flux_Pred[kf] = src.Rad_Flux_Pred[kf];
-            }
-            dst.Rad_Kappa[RT_FREQ_BIN_INFRARED] = src.Rad_Kappa_IR;
-            dst.Radiation_Temperature = src.Radiation_Temperature;
         });
 }
 #endif
@@ -7830,14 +7848,15 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                 if(defer_boundary_publish) {
                     hydro_substep_cached_launch_slice(exec, n_int_now, g_kick_dev_int_rows, levels_now,
                                                       pipeline.geom, pipeline.geom_pairs);
-                    transport_substep_publish_boundary(exec, n_exp_now, kexp_buf, kcells);
                 }
 #endif
                 transport_substep_kick_launch_slice(
                     exec, g_tsub_kick_int_kernel_lbl, n_int_now, g_kick_dev_int_rows,
                     kstat, kdyn, kir_arr, kout, kcells, nullptr, 0,
                     g_kick_dev_warn_flags,
-                    cells_slots, levels_now, sub_frac, use_levels, k_update_cells);
+                    cells_slots, levels_now, sub_frac, use_levels, k_update_cells,
+                    defer_boundary_publish ? kexp_buf : nullptr,
+                    defer_boundary_publish ? n_exp_now : 0);
             } catch(...) {
                 try { exec.fence(g_tsub_kick_err_recover_lbl); }
                 catch(...) {

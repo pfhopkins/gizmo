@@ -3815,6 +3815,8 @@ extern "C" void let_note_particle_slots_rearranged(void)
 /* Records one parallel decode task takes at a time. */
 #define LET_DECODE_BLOCK_RECORDS 4096
 
+static int g_let_any_host_soa_install = 0;
+
 static let_exchange_status_t let_unpack_and_install_peers(
     const unsigned char *recv_buf,
     const int *recv_count_per_rank,
@@ -4980,9 +4982,59 @@ static let_exchange_status_t let_unpack_and_install_peers(
                     }
                 }
                 if(bad == -3) {return LET_UNPACK_INTERNAL;}
+#else
+                /* Discrete-HBM split install (host AoS + device SoA): decode compact wire payload directly
+                 * into device-HBM SoA asynchronously on GPU while the host OpenMP threads decode only host
+                 * AoS Nodes[]/Extnodes[]/ForeignLeaf* in host DRAM (zero CPU->HBM IF writes). */
+                if(bad == -2 && mirror != NULL && !gpu_tree_node_arrays_on_device()
+                   && gizmo_gpu_is_host_backend() == 0 && !gizmo_gpu_memory_is_host_coherent()
+                   && total_blocks > 0 && total_blocks <= (long long) INT_MAX
+                   && recv_units_min < recv_units_max)
+                {
+                    int soa_rc = 0;
+                    try
+                    {
+                        const unsigned char *win_buf = recv_buf + recv_units_min * LET_WIRE_UNIT_BYTES;
+                        const size_t win_bytes = (recv_units_max - recv_units_min) * LET_WIRE_UNIT_BYTES;
+                        std::vector<struct let_install_block> dev_blocks;
+                        dev_blocks.reserve((size_t) total_blocks);
+                        for(int a = 0; a < n_active; a++)
+                        {
+                            for(const struct let_decode_block &b : sender_blocks[(size_t) a])
+                            {
+                                dev_blocks.push_back({(long long)(b.kinds - win_buf), (long long)(b.payload - win_buf), (long long)(b.end - win_buf),
+                                                      b.sender, b.rcount, b.j0, b.j1, b.slot_base, b.lo, b.hi, b.exit_to});
+                            }
+                        }
+                        const struct let_wire_kind_sizes kind_sizes = let_wire_build_kind_sizes();
+                        soa_rc = gpu_let_install_soa_begin(win_buf, win_bytes, dev_blocks.data(), (int) dev_blocks.size(),
+                                                           (integertime) All.Ti_Current, kind_sizes);
+                    }
+                    catch(const std::bad_alloc &)
+                    {
+                        soa_rc = 0;
+                    }
+                    catch(...)
+                    {
+                        return LET_UNPACK_INTERNAL;
+                    }
+                    if(soa_rc == -3) {return LET_UNPACK_INTERNAL;}
+                    if(soa_rc == 1)
+                    {
+                        let_install_sink aos_only_sink = {NULL};
+                        const long long host_bad = let_wire_decode_blocks_sharded(sender_blocks, sender_block_off, total_blocks, aos_only_sink);
+                        const long long soa_bad  = gpu_let_install_soa_finish();
+                        if(soa_bad == -3) {return LET_UNPACK_INTERNAL;}
+                        if(host_bad >= 0 && soa_bad >= 0) {bad = (host_bad < soa_bad) ? host_bad : soa_bad;}
+                        else if(host_bad >= 0)            {bad = host_bad;}
+                        else if(soa_bad >= 0)             {bad = soa_bad;}
+                        else                              {bad = -1;}
+                    }
+                }
 #endif
                 if(bad == -2)   /* the host install: no device pass asked for, or none could be had */
                 {
+                    if(mirror) {g_let_any_host_soa_install = 1;}
                     let_install_sink sink = {mirror};
                     bad = let_wire_decode_blocks_sharded(sender_blocks, sender_block_off, total_blocks, sink);
                 }
@@ -5113,6 +5165,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     const double t_phase_start = my_second();
 
     g_let_pack_oom = 0;   /* fresh status for this exchange */
+    g_let_any_host_soa_install = 0;
     g_let_export_slot_epoch = g_let_slot_rearrange_epoch;
 
     /* Reset foreign count -- fresh LET each tree-build cycle */
@@ -5896,7 +5949,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     g_let_phase_t[2] = timediff(t_phase_xchg, my_second());
     if(g_let_pack_oom) return LET_PACK_OOM;
 #if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
-    if(exch_status == LET_OK && Numforeignnodes > 0) {
+    if(exch_status == LET_OK && Numforeignnodes > 0 && g_let_any_host_soa_install) {
         gpu_gravity_tree_prefetch_foreign_soa(0, Numforeignnodes);
         if(gizmo_controlled_stop_local_reason() != NULL) {exch_status = LET_UNPACK_INTERNAL;}
     }

@@ -3738,9 +3738,10 @@ extern "C" int transport_subcycle_check_active_subseq_gpu(const int *act_data, i
                                                           const int *sym_act, int n_sym,
                                                           int *ok_out, int *pruned_out)
 {
+    const bool hbm_discrete = !gizmo_gpu_memory_is_host_coherent();
     if(gizmo_particle_storage_device_reads_in_place() == 0
        || gizmo_gpu_default_space_is_host() != 0
-       || !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act_list)
+       || !((hbm_discrete && n_act_list >= 256) || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act_list))
        || n_act_list <= 0 || !act_data || !ok_out || !pruned_out) {
         return 0;
     }
@@ -3851,6 +3852,38 @@ extern "C" int transport_subcycle_check_active_subseq_gpu(const int *act_data, i
     }
     *ok_out = ok_v;
     *pruned_out = pruned_v;
+    return 1;
+}
+
+extern "C" int transport_subcycle_check_ghosts_eligible_gpu(int ghost_base, int num_ghosts, int *need_prune_out)
+{
+    if(!need_prune_out || num_ghosts <= 0 || ghost_base < 0) {return 0;}
+    const bool hbm_discrete = !gizmo_gpu_memory_is_host_coherent();
+    if(gizmo_particle_storage_device_reads_in_place() == 0
+       || gizmo_gpu_default_space_is_host() != 0
+       || !((hbm_discrete && num_ghosts >= 256) || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, num_ghosts))) {
+        return 0;
+    }
+    const struct particle_data *P_d = P;
+    const int ntot = NumPart;
+    int any_bad = 0;
+    try {
+        Kokkos::parallel_reduce("tsub_check_ghost_elig", Kokkos::RangePolicy<>(0, num_ghosts),
+            KOKKOS_LAMBDA(const int k, int &l_bad) {
+                const int j = ghost_base + k;
+                if(j < 0 || j >= ntot || P_d[j].Type != 0 || P_d[j].Mass <= 0) {l_bad |= 1;}
+            }, Kokkos::BOr<int>(any_bad));
+        if(gizmo_gpu_check_last_error("tsub_check_ghost_elig", num_ghosts, 0)) {return 0;}
+    } catch(...) {
+        try { Kokkos::fence("tsub_check_ghost_elig_recover"); }
+        catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009003,
+                "transport_subcycle_check_ghosts_eligible_gpu: recovery fence failed",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+        return 0;
+    }
+    *need_prune_out = any_bad;
     return 1;
 }
 
@@ -4272,9 +4305,10 @@ int transport_level_gpu_begin(const int *active, const int64_t *offsets, const i
                               int rows, int64_t pairs, int slots)
 {
     hydro_substep_dev_cache_clear_uploaded_csr();
+    const bool hbm_discrete = !gizmo_gpu_memory_is_host_coherent();
     if(rows <= 0 || slots <= 0 || gizmo_gpu_default_space_is_host()
        || !gizmo_particle_storage_device_reads_in_place()
-       || !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, rows)) {return 0;}
+       || !((hbm_discrete && rows >= 256) || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, rows))) {return 0;}
 
     int sends = 0;
     const int *send_slots = ghost_get_send_home_idx(&sends);
@@ -4494,38 +4528,157 @@ int transport_level_gpu_init_strides(int n_sub, int sentinel, int sweeps)
     return 1;
 }
 
-int transport_level_gpu_export_strides(const int *slots, int *host_strides, bool all_rows)
+int transport_level_stride_pack_device(const int *d_slots, char *d_buf, int n, size_t rb)
+{
+    if(rb != sizeof(int)
+       || !g_transport_level_gpu_active
+       || !g_substep_level_stride
+       || g_level_device.slots <= 0
+       || gizmo_gpu_default_space_is_host() != 0) {
+        return 0;
+    }
+    if(!d_slots && !d_buf && n == 0) {return 1;}
+    if(n <= 0) {return 1;}
+    const uint64_t *strides = g_substep_level_stride;
+    const uint64_t stamp_hi = g_level_device.stamp >> 32;
+    const int span = g_level_device.slots;
+    int *dst_arr = reinterpret_cast<int *>(d_buf);
+    try {
+        Kokkos::DefaultExecutionSpace exec;
+        Kokkos::parallel_for("tsub_stride_pack_dev", Kokkos::RangePolicy<>(exec, 0, n),
+            KOKKOS_LAMBDA(const int k) {
+                const int s = d_slots[k];
+                const uint64_t tagged = (s >= 0 && s < span) ? strides[s] : 0ULL;
+                dst_arr[k] = ((tagged >> 32) == stamp_hi) ? (int)(uint32_t)tagged : 0;
+            });
+        exec.fence("tsub_stride_pack_dev_fence");
+        g_level_device.stride_pending = false;
+        ghost_plan_device_recv_fenced();
+        if(gizmo_gpu_check_last_error("tsub_stride_pack_dev", n, 0)) {return -1;}
+    } catch(...) {
+        try { Kokkos::fence("tsub_stride_pack_dev_recover"); }
+        catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009003,
+                "transport_level_stride_pack_device: recovery fence failed",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+        gizmo_request_controlled_stop(90009001, "transport_level_stride_pack_device: kernel failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return -1;
+    }
+    return 1;
+}
+
+int transport_level_stride_unpack_device(const int *d_slots, const char *d_buf, int n, size_t rb,
+                                         const int *h_slots, int /*class_id*/)
+{
+    if(rb != sizeof(int)
+       || !g_transport_level_gpu_active
+       || !g_substep_level_stride
+       || g_level_device.slots <= 0
+       || gizmo_gpu_default_space_is_host() != 0) {
+        return 0;
+    }
+    if(n == -2) {
+        if(g_level_device.stride_pending) {
+            hydro_substep_release_fence_checked("tsub_stride_unpack_drain", "transport_level_stride_unpack_device");
+            g_level_device.stride_pending = false;
+            ghost_plan_device_recv_fenced();
+        }
+        return 1;
+    }
+    if(!d_slots && !d_buf && n == 0) {return 1;}
+    if(n <= 0) {return 1;}
+    uint64_t *strides = g_substep_level_stride;
+    const uint64_t stamp = g_level_device.stamp;
+    const int span = g_level_device.slots;
+    const int *src_arr = reinterpret_cast<const int *>(d_buf);
+    try {
+        Kokkos::DefaultExecutionSpace exec;
+        Kokkos::parallel_for("tsub_stride_unpack_dev", Kokkos::RangePolicy<>(exec, 0, n),
+            KOKKOS_LAMBDA(const int k) {
+                const int s = d_slots[k];
+                if(s >= 0 && s < span) {strides[s] = stamp | (uint32_t)src_arr[k];}
+            });
+        g_level_device.stride_pending = true;
+        if(!h_slots) {
+            exec.fence("tsub_stride_unpack_dev_fence");
+            g_level_device.stride_pending = false;
+            ghost_plan_device_recv_fenced();
+        }
+        if(gizmo_gpu_check_last_error("tsub_stride_unpack_dev", n, 0)) {return 1;}
+    } catch(...) {
+        try { Kokkos::fence("tsub_stride_unpack_dev_recover"); }
+        catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009003,
+                "transport_level_stride_unpack_device: recovery fence failed",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+        gizmo_request_controlled_stop(90009001, "transport_level_stride_unpack_device: kernel failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return 1;
+    }
+    return 1;
+}
+
+int transport_level_gpu_export_strides(const int *slots, int *host_strides, bool all_rows, bool include_ghosts)
 {
     const int n = all_rows ? g_level_device.rows : g_level_device.sends;
-    if(n == 0) {return 1;}
+    const int ng = (all_rows && include_ghosts) ? g_level_device.ghosts : 0;
+    const int gb = g_level_device.ghost_base;
+    if(n == 0 && ng == 0) {return 1;}
     const int *d_slots = all_rows ? g_substep_dev_active : g_level_device.send_slots;
     int *out = all_rows ? g_level_device.next_stride : g_level_device.halo;
     int *host = g_level_device.host_result;
     const uint64_t *strides = g_substep_level_stride;
     const uint64_t stamp = g_level_device.stamp;
     const int span = g_level_device.slots;
-    try {
-        Kokkos::DefaultExecutionSpace exec;
-        Kokkos::parallel_for("tsub_level_gather_stride", Kokkos::RangePolicy<>(exec, 0, n),
-            KOKKOS_LAMBDA(int q) {
-                const int j = d_slots[q];
-                const uint64_t tagged = (j >= 0 && j < span) ? strides[j] : 0;
-                out[q] = (tagged >> 32) == (stamp >> 32) ? (uint32_t)tagged : 0;
-            });
-        using Host = Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-        using Device = Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-        Kokkos::deep_copy(exec, Host(host, (size_t)n), Device(out, (size_t)n));
-        exec.fence("tsub_level_publish_stride");
-        g_level_device.stride_pending = false;
-    } catch(...) {return transport_level_gpu_error("transport level stride export failed");}
-    /* Export provenance can repeat a sending slot once per peer. */
-    for(int q = 0; q < n; q++) {
-        if(slots[q] >= 0 && slots[q] < span) {host_strides[slots[q]] = host[q];}
+    using Host = Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+    using Device = Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+    if(n > 0) {
+        try {
+            Kokkos::DefaultExecutionSpace exec;
+            Kokkos::parallel_for("tsub_level_gather_stride", Kokkos::RangePolicy<>(exec, 0, n),
+                KOKKOS_LAMBDA(int q) {
+                    const int j = d_slots[q];
+                    const uint64_t tagged = (j >= 0 && j < span) ? strides[j] : 0;
+                    out[q] = (tagged >> 32) == (stamp >> 32) ? (uint32_t)tagged : 0;
+                });
+            Kokkos::deep_copy(exec, Host(host, (size_t)n), Device(out, (size_t)n));
+            exec.fence("tsub_level_publish_stride");
+            g_level_device.stride_pending = false;
+            ghost_plan_device_recv_fenced();
+        } catch(...) {return transport_level_gpu_error("transport level stride export failed");}
+        /* Export provenance can repeat a sending slot once per peer. */
+        for(int q = 0; q < n; q++) {
+            if(slots[q] >= 0 && slots[q] < span) {host_strides[slots[q]] = host[q];}
+        }
+    }
+    if(ng > 0) {
+        int *gh_out = g_level_device.halo;
+        try {
+            Kokkos::DefaultExecutionSpace exec;
+            Kokkos::parallel_for("tsub_level_gather_ghost_stride", Kokkos::RangePolicy<>(exec, 0, ng),
+                KOKKOS_LAMBDA(int q) {
+                    const int j = gb + q;
+                    const uint64_t tagged = (j >= 0 && j < span) ? strides[j] : 0;
+                    gh_out[q] = (tagged >> 32) == (stamp >> 32) ? (uint32_t)tagged : 0;
+                });
+            Kokkos::deep_copy(exec, Host(host, (size_t)ng), Device(gh_out, (size_t)ng));
+            exec.fence("tsub_level_publish_ghost_stride");
+            g_level_device.stride_pending = false;
+            ghost_plan_device_recv_fenced();
+        } catch(...) {return transport_level_gpu_error("transport level ghost stride export failed");}
+        for(int q = 0; q < ng; q++) {
+            const int j = gb + q;
+            if(j >= 0 && j < span) {host_strides[j] = host[q];}
+        }
     }
     return 1;
 }
 
-int transport_level_gpu_smooth(int *host_strides, const int *send_slots, int *changed)
+int transport_level_gpu_smooth(int *host_strides, const int *send_slots, int *changed,
+                               bool import_host_ghosts, bool export_host_sends)
 {
     const int rows = g_level_device.rows, ng = g_level_device.ghosts, gb = g_level_device.ghost_base;
     const int sends = g_level_device.sends;
@@ -4543,7 +4696,7 @@ int transport_level_gpu_smooth(int *host_strides, const int *send_slots, int *ch
     try {
         Kokkos::DefaultExecutionSpace exec;
         g_level_device.stride_pending = true;
-        if(ng > 0) {
+        if(import_host_ghosts && ng > 0) {
             memcpy(host, host_strides + gb, (size_t)ng * sizeof(int));
             Kokkos::deep_copy(exec, Device(halo, (size_t)ng), Host(host, (size_t)ng));
             Kokkos::parallel_for("tsub_level_import_stride", Kokkos::RangePolicy<>(exec, 0, ng),
@@ -4578,7 +4731,7 @@ int transport_level_gpu_smooth(int *host_strides, const int *send_slots, int *ch
                 });
             previous = current;
         }
-        if(sends > 0) {
+        if(export_host_sends && sends > 0) {
             Kokkos::parallel_for("tsub_level_gather_boundary_stride", Kokkos::RangePolicy<>(exec, 0, sends),
                 KOKKOS_LAMBDA(int q) {
                     const int j = d_send_slots[q];
@@ -4590,10 +4743,11 @@ int transport_level_gpu_smooth(int *host_strides, const int *send_slots, int *ch
         Kokkos::deep_copy(exec, Host(host, 1), Device(flags, 1));
         exec.fence("tsub_level_smooth_boundary");
         g_level_device.stride_pending = false;
+        ghost_plan_device_recv_fenced();
     } catch(...) {return transport_level_gpu_error("transport level stride smoothing failed");}
     if(gizmo_gpu_check_last_error("tsub_level_stride_min", rows)) {return 0;}
     *changed = (host[0] != 0);
-    if(*changed) {
+    if(export_host_sends && *changed) {
         for(int q = 0; q < sends; q++) {
             if(send_slots[q] >= 0 && send_slots[q] < span) {host_strides[send_slots[q]] = host[q + 1];}
         }

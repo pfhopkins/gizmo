@@ -13,6 +13,7 @@
 #include <cstring>
 #include <cmath>
 #include <cstdint>
+#include <atomic>
 #include <limits>
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
@@ -54,6 +55,7 @@ extern int  hydro_substep_dev_cache_unpack_ghosts_device(const int *, const char
 extern int  hydro_substep_dev_cache_flush_ghosts_to_host(struct gas_cell_data *, int, int);
 extern "C" void hydro_substep_zero_ghost_wakeup_gpu(int, int);
 extern "C" int  transport_subcycle_check_active_subseq_gpu(const int *, int, const int *, int, int *, int *);
+extern "C" int  transport_subcycle_check_ghosts_eligible_gpu(int, int, int *);
 #ifdef TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE
 extern int  transport_restore_tier1_pack_device(const int *, char *, int, size_t);
 extern int  transport_restore_tier1_unpack_device(const int *, const char *, int, size_t, const int *, int);
@@ -63,12 +65,14 @@ extern int  transport_restore_tier2_unpack_device(const int *, const char *, int
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
 extern int  transport_level_tdt_pack_device(const int *, char *, int, size_t);
 extern int  transport_level_tdt_unpack_device(const int *, const char *, int, size_t, const int *, int);
+extern int  transport_level_stride_pack_device(const int *, char *, int, size_t);
+extern int  transport_level_stride_unpack_device(const int *, const char *, int, size_t, const int *, int);
 extern int transport_level_gpu_begin(const int *, const int64_t *, const int *, int, int64_t, int);
 extern int transport_level_gpu_needs(int, int *);
 extern int transport_level_gpu_copy_steps(double *, double *);
 extern int transport_level_gpu_init_strides(int, int, int);
-extern int transport_level_gpu_export_strides(const int *, int *, bool);
-extern int transport_level_gpu_smooth(int *, const int *, int *);
+extern int transport_level_gpu_export_strides(const int *, int *, bool, bool);
+extern int transport_level_gpu_smooth(int *, const int *, int *, bool, bool);
 extern void transport_level_gpu_end(const int *, int64_t);
 #endif
 #if defined(TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE) || defined(TRANSPORT_SUBCYCLE_CELL_LEVELS)
@@ -357,9 +361,12 @@ static int transport_subcycle_reuse_kept_topology(void)
         int need_local_prune = local_elig_changed;
         if(!need_local_prune && ghost_pool_is_live()) {
             const int g0 = ghost_get_num_local();
-            const int g1 = g0 + ghost_get_num_ghosts();
-            for(int j = g0; j < g1; j++) {
-                if(P[j].Type != 0 || P[j].Mass <= 0) {need_local_prune = 1; break;}
+            const int ng_elig = ghost_get_num_ghosts();
+            if(!transport_subcycle_check_ghosts_eligible_gpu(g0, ng_elig, &need_local_prune)) {
+                const int g1 = g0 + ng_elig;
+                for(int j = g0; j < g1; j++) {
+                    if(P[j].Type != 0 || P[j].Mass <= 0) {need_local_prune = 1; break;}
+                }
             }
         }
         int new_n_act = gizmo_sym_num_active;
@@ -1240,6 +1247,15 @@ static void transport_level_tdt_unpack(int index, const char *src)
     if(P[index].Type != 0) {return;}
     memcpy(&CellP[index].Transport_Dt_Subcycle, src, transport_level_tdt_bytes());
 }
+static int g_level_gpu_active_host = 0;
+static std::atomic<int> g_level_host_ghosts_dirty{0};
+static void transport_level_stride_prepare_host_pack(void)
+{
+    if(g_level_gpu_active_host) {
+        const int *send_slots = ghost_get_send_home_idx(nullptr);
+        (void)transport_level_gpu_export_strides(send_slots, g_level_slot_stride.data(), false, false);
+    }
+}
 static void transport_level_stride_pack(int index, char *dst)
 {
     int k = (index >= 0 && index < (int)g_level_slot_stride.size()) ? g_level_slot_stride[index] : 0;
@@ -1248,7 +1264,10 @@ static void transport_level_stride_pack(int index, char *dst)
 static void transport_level_stride_unpack(int index, const char *src)
 {
     int k; memcpy(&k, src, sizeof(int));
-    if(index >= 0 && index < (int)g_level_slot_stride.size()) {g_level_slot_stride[index] = k;}
+    if(index >= 0 && index < (int)g_level_slot_stride.size()) {
+        g_level_slot_stride[index] = k;
+        g_level_host_ghosts_dirty.store(1, std::memory_order_relaxed);
+    }
 }
 
 /* Collective: send one record to the ghosts. Returns 0 if the pool had to be re-imported (whole cells: the
@@ -1403,10 +1422,10 @@ static void transport_level_assign(void)
     g_level_ghost_begin = ghost_get_num_local();
     g_level_ghost_end = g_level_ghost_begin + ghost_get_num_ghosts();
     const int *send_slots = ghost_get_send_home_idx(nullptr);
+    g_level_gpu_active_host = gpu_levels ? 1 : 0;
+    g_level_host_ghosts_dirty.store(0, std::memory_order_relaxed);
     if(gpu_levels) {
-        if(transport_level_gpu_init_strides(n_sub, sentinel, n_classes - 1)) {
-            (void)transport_level_gpu_export_strides(send_slots, g_level_slot_stride.data(), false);
-        }
+        (void)transport_level_gpu_init_strides(n_sub, sentinel, n_classes - 1);
     } else {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
@@ -1421,9 +1440,13 @@ static void transport_level_assign(void)
     /* 2:1 smoothing: a row's stride at most twice the smallest stride among its active neighbours, to convergence.
        Because the 2:1 contraction is monotone decreasing on powers of two, converging locally via race-free Jacobi
        sweeps before each MPI ghost round reaches the exact same unique greatest fixed point in fewer MPI rounds.
-       Non-throwing malloc falls back seamlessly to in-place Gauss-Seidel on this rank if memory is tight, keeping
-       every rank in lockstep on the collective below. */
-    static struct ghost_compact_record stride_record = {sizeof(int), transport_level_stride_pack, transport_level_stride_unpack};
+       When gpu_levels is active, stride_record packs/unpacks directly from g_substep_level_stride on GPU (with
+       prepare_host_pack exporting lazily only on host fallback), eliminating per-pass D2H/H2D round trips. */
+    static struct ghost_compact_record stride_record = {
+        sizeof(int), transport_level_stride_pack, transport_level_stride_unpack,
+        NULL, transport_level_stride_prepare_host_pack,
+        transport_level_stride_pack_device, transport_level_stride_unpack_device
+    };
     int strides_ok = transport_level_ghost_send(&stride_record), converged = 0;
     int *next_stride = (!gpu_levels && n_rows > 0) ? (int *)malloc((size_t)n_rows * sizeof(int)) : NULL;
     for(int pass = 0; pass < 32 && strides_ok; pass++) {
@@ -1435,7 +1458,8 @@ static void transport_level_assign(void)
         const int64_t *off_p = gizmo_sym_neighbor_list.offsets;
         const int *ngb_p = gizmo_sym_neighbor_list.neighbors;
         if(gpu_levels) {
-            (void)transport_level_gpu_smooth(stride_rw, send_slots, &changed);
+            const bool import_host_gh = (g_level_host_ghosts_dirty.exchange(0, std::memory_order_relaxed) != 0);
+            (void)transport_level_gpu_smooth(stride_rw, send_slots, &changed, import_host_gh, /*export_host_sends=*/false);
         } else if(next_stride != NULL) {
             for(int local_iter = 0; local_iter < 32; local_iter++) {
                 int local_changed = 0;
@@ -1483,6 +1507,7 @@ static void transport_level_assign(void)
         MPI_Allreduce(smooth_in, smooth_out, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
         if(smooth_out[1]) {
             free(next_stride);
+            g_level_gpu_active_host = 0;
             transport_level_gpu_end(nullptr, 0);
             transport_level_clear_strides();
             return;
@@ -1495,8 +1520,9 @@ static void transport_level_assign(void)
     int stride_download_ok = 1;
     if(gpu_levels && strides_ok && converged) {
         stride_download_ok = transport_level_gpu_export_strides(gizmo_sym_active_indices,
-                                                               g_level_slot_stride.data(), true);
+                                                               g_level_slot_stride.data(), true, true);
     }
+    g_level_gpu_active_host = 0;
     int sort_alloc_ok = stride_download_ok;
     int k_min_local = sentinel;
     const int n_rows_now = gizmo_sym_num_active;
