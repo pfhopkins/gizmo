@@ -1434,7 +1434,12 @@ static int gpu_offload_resolve(int site, int *origin)
         if(own >= 0) {if(origin) {*origin = GPU_OFFLOAD_FROM_OWN_CONTROL;} return own;}
     }
     const int anchor_set = All.*(rule.anchor);
-    if(site == GPU_OFFLOAD_DRIFT && anchor_set < 0 && P != NULL && !gizmo_particle_storage_device_reads_in_place()) {
+#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
+    const int drift_host_resident = 1;
+#else
+    const int drift_host_resident = (P != NULL && !gizmo_particle_storage_device_reads_in_place()) ? 1 : 0;
+#endif
+    if(site == GPU_OFFLOAD_DRIFT && anchor_set < 0 && drift_host_resident) {
         if(origin) {*origin = GPU_OFFLOAD_FROM_HOST_PLACEMENT_DEFAULT;}
         return INT_MAX;
     }
@@ -1510,7 +1515,7 @@ void gizmo_gpu_offload_report(void)
         const GpuOffloadRule &rule = gpu_offload_rules[site];
         char source[160];
         if(origin == GPU_OFFLOAD_FROM_OWN_CONTROL) {snprintf(source, sizeof(source), "set by %s", rule.own_name);}
-        else if(origin == GPU_OFFLOAD_FROM_HOST_PLACEMENT_DEFAULT) {snprintf(source, sizeof(source), "host OpenMP default on non-in-place particle storage; set %s or %s to override", rule.own_name, rule.anchor_name);}
+        else if(origin == GPU_OFFLOAD_FROM_HOST_PLACEMENT_DEFAULT) {snprintf(source, sizeof(source), "host OpenMP default on host-resident particle storage; set %s or %s to override", rule.own_name, rule.anchor_name);}
         else
         {
             char ratio[24] = "";   /* how the anchor is scaled to this count */
@@ -3414,6 +3419,7 @@ void read_parameter_file(char *fname)
 #if (!defined(GPU_TREE_NODE_ARRAYS_PLACEMENT) || (GPU_TREE_NODE_ARRAYS_PLACEMENT != 2)) && !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
                     if(gpu_force_update_backend_is_device()) {
                         *((int *)addr[i])=INT_MAX;
+                        g_tree_update_host_below_default_intmax = 1;
                         printf("Tag %s (%s) not set in parameter file: defaulting to host OpenMP (%d) on GPU builds with host-resident tree node arrays (set 0 for always-device or a positive rank-local element threshold to override). \n",tag[i],alternate_tag[i],All.TreeUpdateHostBelowActive);
                         continue;
                     }
@@ -3681,6 +3687,7 @@ void read_parameter_file(char *fname)
 
     /* now communicate the relevant parameters to the other processes */
     MPI_Bcast(&All, sizeof(struct global_data_all_processes), MPI_BYTE, 0, MPI_COMM_WORLD);
+    MPI_Bcast(&g_tree_update_host_below_default_intmax, 1, MPI_INT, 0, MPI_COMM_WORLD);
 #ifdef CHIMES
     if(ThisTask == 0)
     {
@@ -3900,7 +3907,7 @@ void read_parameter_file(char *fname)
     }
     if(All.GravityHostWalkMaxWork < 0)
     {
-        if(ThisTask==0) {printf("GravityHostWalkMaxWork must be >= 0 (0 = disabled, positive = work scale for host->device override at 4x per recorded element or 576x per rank)\n");} endrun(1);
+        if(ThisTask==0) {printf("GravityHostWalkMaxWork must be >= 0 (0 = disabled, positive = work scale for host->device override; discrete GPU: 4x/576x, coherent system memory: 1024x/1800x with >=64 actives)\n");} endrun(1);
     }
     if(All.HostThreadMinCount < -1)
     {
