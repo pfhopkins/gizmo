@@ -1828,7 +1828,7 @@ static inline int child_id_stamped(int i)
 #endif
     return 0;
 }
-#ifdef CONVERT_OLD_CHILD_IDS
+#if defined(CONVERT_OLD_CHILD_IDS) || (defined(KEEP_CHILD_IDS_IN_ICS) && !defined(BOX_BND_PARTICLES)) /* KEEP: ICs rewritten uniquely */
 /* One-time conversion of state written by the old rule (generation back to 0 above 30): every repeat after the first gets a top-bit
    number (order: type, formation time, then a hash of position and mass, so the choice does not follow the domain decomposition), and
    gas cells whose first free bit is below 31 move to bit 31, or to the top-bit range (63) if their ID already has a number >= 2^31.
@@ -1852,7 +1852,7 @@ static int child_id_cmp_origin(const void *a, const void *b)
     if(x->task != y->task) {return (x->task < y->task) ? -1 : 1;}
     return (x->index > y->index) - (x->index < y->index);
 }
-static void convert_old_child_identities(void)
+static void convert_old_child_identities(int from_ic)
 {
     const uint64_t high_bit = (uint64_t) 1 << 31;
     child_id_rec *r = (child_id_rec *) mymalloc("child_id_rec", (NumPart > 0 ? NumPart : 1) * sizeof(child_id_rec));
@@ -1909,6 +1909,7 @@ static void convert_old_child_identities(void)
     }
     myfree(e); myfree(r);
     MPI_Allreduce(n, ntot, 4, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    if(from_ic) {if(ThisTask == 0) {printf("Child IDs: initial conditions rewritten uniquely: %lld particles (%lld repeated keys renamed into the top-bit range, %lld gas cells moved to bit 31, %lld to the top-bit range); %lld ties decided by task order\n", ntot[0] + ntot[1] + ntot[2], ntot[0], ntot[1], ntot[2], ntot[3]); } return;}
     if(ThisTask == 0) {printf("Child IDs: converted from the old rule: %lld repeated keys renamed into the top-bit range, %lld gas cells moved to bit 31, %lld gas cells to the top-bit range (their ID has a number >= 2^31; their children get top-bit numbers from now on); %lld ties decided by task order\n", ntot[0], ntot[1], ntot[2], ntot[3]);}
     if(ThisTask == 0) {printf("WARNING: CONVERT_OLD_CHILD_IDS is on: it is meant for the first start from data of the old rule only; build without it for later starts\n");}
 }
@@ -1951,12 +1952,15 @@ void check_child_identities(void)
     MPI_Allreduce(n, ntot, 3, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
     if(ThisTask == 0) {printf("Child IDs: %lld repeated (ID, child number) keys among %lld particles, %lld of them among gas cells; %lld gas cells outside their range\n", ntot[0], (long long) All.TotNumPart, ntot[1], ntot[2]);}
 #ifdef CONVERT_OLD_CHILD_IDS
-    if(convert) {convert_old_child_identities(); return;}
+    if(convert) {convert_old_child_identities(0); return;}
+#endif
+#if defined(KEEP_CHILD_IDS_IN_ICS) && !defined(BOX_BND_PARTICLES)
+    if(RestartFlag == 0 && (ntot[1] > 0 || ntot[2] > 0)) {convert_old_child_identities(1); return;} /* IC numbers repeat or lie outside their range */
 #endif
 #if !defined(CHILD_IDS_REPEATS_WARN_ONLY) && !defined(BOX_BND_PARTICLES) && !defined(SINK_WIND_SPAWN) /* the last two give particles one shared ID by design */
     if((ntot[1] > 0 || ntot[2] > 0) && RestartFlag == 0 && !convert)
     {
-        if(ThisTask == 0) {printf("Child IDs: the initial conditions repeat the identity of gas cells, or give a cell a child number outside its range, so new child numbers would repeat. Give every particle its own ID (or ASSIGN_NEW_IDS), or consistent child numbers with KEEP_CHILD_IDS_IN_ICS (CONVERT_OLD_CHILD_IDS converts them); CHILD_IDS_REPEATS_WARN_ONLY only warns\n");}
+        if(ThisTask == 0) {printf("Child IDs: the initial conditions repeat the identity of gas cells, or give a cell a child number outside its range, so new child numbers would repeat. Give every particle its own ID (or ASSIGN_NEW_IDS), or KEEP_CHILD_IDS_IN_ICS (rewrites them uniquely); CHILD_IDS_REPEATS_WARN_ONLY only warns\n");}
         endrun(8890);
     }
 #endif
