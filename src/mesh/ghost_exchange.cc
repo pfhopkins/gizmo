@@ -263,6 +263,7 @@ struct ghost_local_tree_cache_t {
     int *j_to_pool;                /* [NumPart_when_built] malloc, j -> pool_pos or -1 */
     unsigned char *mark;           /* [num_pool] calloc, the send set's per-peer dedup marker;
                                       all zero between calls */
+    uint64_t build_seq;            /* monotonically increasing sequence for device j_to_pool caching */
 };
 /* Membership only: type mask + positive mass, so an entry stays valid as the
  * particles move.  The routed producer reads live positions for everything
@@ -276,7 +277,9 @@ static struct ghost_local_tree_cache_t g_glt_cache = {
     .pool = NULL,
     .j_to_pool = NULL,
     .mark = NULL,
+    .build_seq = 0,
 };
+static uint64_t g_glt_cache_seq_counter = 0;
 
 /* gx_policy_scaled_h — SSOT supply-side reach inside ghost_exchange.cc.
  *
@@ -310,6 +313,7 @@ static void glt_cache_free(void)
     g_glt_cache.identity_epoch_when_built = -1;
     g_glt_cache.eligible_type_mask_when_built = GHOST_TYPE_ALL;
     g_glt_cache.num_pool = 0;
+    g_glt_cache.build_seq = 0;
 }
 
 /* The send set: which local pool slots this rank sends to which peer.
@@ -2042,7 +2046,7 @@ static void gx_walk_export_discover(
                                         supply_mask, search_mode,
                                         spec->radius_policy, spec->j_radius_scale, spec->safety_factor,
                                         g_glt_cache.j_to_pool, g_glt_cache.NumPart_when_built,
-                                        num_pool, send_set);
+                                        num_pool, send_set, g_glt_cache.build_seq);
             if(device_outcome == GX_RECEIVER_COMPLETED) {
                 receiver_done_on_device = 1;
             } else if(device_outcome != GX_RECEIVER_DECLINED || send_set->used != 0 || send_set->peer >= 0) {
@@ -2430,6 +2434,7 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
         g_glt_cache.NumPart_when_built = NumPart;
         g_glt_cache.identity_epoch_when_built = g_supply_identity_epoch;
         g_glt_cache.eligible_type_mask_when_built = desired_pool_mask;
+        g_glt_cache.build_seq = ++g_glt_cache_seq_counter;
         g_glt_cache.valid = 1;
         }   /* end fill+install (skipped when the cache allocation failed) */
 

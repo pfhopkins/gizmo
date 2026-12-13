@@ -431,7 +431,8 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                             mode_b_radius_policy_t radius_policy,
                             double j_radius_scale, double safety_factor,
                             const int *j_to_pool, int npart_bound,
-                            int num_pool, struct ghost_send_set *send_set);
+                            int num_pool, struct ghost_send_set *send_set,
+                            uint64_t supply_cache_epoch = 0);
 
 /* The ghost supply pool (build_sfc_supply_pool's sfc_pool_member selection of P[0..num_total), in P[] order) and its
    reverse map, selected on the device where P[] lives, so the host reads no particle record for it.  Fills
