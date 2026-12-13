@@ -20,6 +20,7 @@
 #include "../mesh/mode_b_local_walker.h" /* top-leaf map */
 #include "../mesh/source_reach_map.h"   /* its members re-tested where the bands are raised */
 #include "../system/mpi_allgatherv_chunked.h"
+#include "../system/gpu_particles_arena.h"
 
 /* GPU replacement for force_update_tree. */
 extern "C" void gpu_force_update_tree(void);
@@ -100,6 +101,23 @@ static inline void host_atomic_add_fp(T *addr, T val)
             if(__atomic_compare_exchange_n(reinterpret_cast<uint32_t *>(addr), &old_bits, new_bits,
                                            true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {return;}
         }
+    }
+}
+
+template <typename T>
+static inline T host_atomic_load_fp(const T *addr)
+{
+    if constexpr (sizeof(T) == sizeof(uint64_t))
+    {
+        const uint64_t bits = __atomic_load_n(reinterpret_cast<const uint64_t *>(addr), __ATOMIC_RELAXED);
+        T v; memcpy(&v, &bits, sizeof(T));
+        return v;
+    }
+    else
+    {
+        const uint32_t bits = __atomic_load_n(reinterpret_cast<const uint32_t *>(addr), __ATOMIC_RELAXED);
+        T v; memcpy(&v, &bits, sizeof(T));
+        return v;
     }
 }
 
@@ -211,6 +229,31 @@ static void force_update_tree_local_host_omp(int domain_list_cap)
     if(hv) {
         try { thr_sync.resize((size_t) max_t); } catch(const std::bad_alloc &) { sync_oom = 1; }
     }
+    /* Wave 8A-2: On discrete HBM GPUs, gather per-active kick inputs (dp, vmax, etc.) on GPU
+     * and batch-publish kicked SoA (vmax, bitflags) via ONE GPU scatter after Phase 2 instead
+     * of millions of CPU XNACK reads/writes on HBM P[]/CellP[] and per-node HBM atomics. */
+    std::vector<struct ForceUpdateKickInput> kick_inputs;
+    int have_gpu_kicks = 0;
+    if(n_act >= 256 && gizmo_particle_storage_device_reads_in_place()
+       && !gizmo_gpu_is_host_backend() && !gizmo_gpu_memory_is_host_coherent()) {
+        try {
+            kick_inputs.resize((size_t) n_act);
+            have_gpu_kicks = gpu_force_update_gather_kick_inputs(ActiveParticleList.data(), n_act, kick_inputs.data());
+        } catch(const std::bad_alloc &) {
+            kick_inputs.clear();
+            have_gpu_kicks = 0;
+        }
+    }
+    const int batch_soa_kicks = (!gizmo_gpu_is_host_backend() && !gizmo_gpu_memory_is_host_coherent()
+                                 && gpu_gravity_tree_soa() != nullptr) ? 1 : 0;
+    std::vector<std::vector<struct ForceUpdateSoaKickPatch>> thr_soa_patches;
+    int soa_patch_oom = 0;
+    if(batch_soa_kicks) {
+        try { thr_soa_patches.resize((size_t) max_t); } catch(const std::bad_alloc &) { soa_patch_oom = 1; }
+    }
+    const int tree_base_soa = All.TreeNodeIndexBase;
+    const int soa_cap_snap  = gpu_gravity_tree_capacity();
+    const struct ForceUpdateKickInput *kick_in_ptr = have_gpu_kicks ? kick_inputs.data() : nullptr;
 #ifdef _OPENMP
 #pragma omp parallel if(threaded) num_threads(max_t)
 #endif
@@ -220,25 +263,53 @@ static void force_update_tree_local_host_omp(int domain_list_cap)
         if(threaded) {tid = omp_get_thread_num();}
 #endif
         std::vector<int> *loc_sync = (hv && !sync_oom && tid < (int) thr_sync.size()) ? &thr_sync[(size_t) tid] : nullptr;
+        std::vector<struct ForceUpdateSoaKickPatch> *loc_soa =
+            (batch_soa_kicks && !soa_patch_oom && tid < (int) thr_soa_patches.size()) ? &thr_soa_patches[(size_t) tid] : nullptr;
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, chunk)
 #endif
         for(int idx = 0; idx < n_act; idx++)
         {
             const int i = ActiveParticleList[idx];
-            Vec3<MyDouble> dp = P[i].dp;
-            P[i].dp = {};
+            Vec3<MyDouble> dp;
 #ifdef RT_SEPARATELY_TRACK_LUMPOS
             double lum[N_RT_FREQ_BINS];
-            Vec3<MyDouble> rt_source_lum_dp = rt_get_source_luminosity(i, -1, lum, P, CellP) ? dp : Vec3<MyDouble>{};
+            Vec3<MyDouble> rt_source_lum_dp;
 #endif
 #ifdef DM_SCALARFIELD_SCREENING
-            Vec3<MyDouble> dp_dm = (P[i].Type != 0) ? dp : Vec3<MyDouble>{};
+            Vec3<MyDouble> dp_dm;
 #endif
 #ifdef SINK_NODE_MOTION_TRACKED
-            Vec3<MyDouble> sink_dp = (P[i].Type == SPECIAL_POINT_TYPE_FOR_NODE_DISTANCES) ? dp : Vec3<MyDouble>{};
+            Vec3<MyDouble> sink_dp;
 #endif
-            const MyFloat vmax = (MyFloat) particle_motion_speed_bound(i, P, CellP);
+            MyFloat vmax;
+            if(kick_in_ptr) {
+                const struct ForceUpdateKickInput &ki = kick_in_ptr[idx];
+                dp = Vec3<MyDouble>{(MyDouble) ki.dp[0], (MyDouble) ki.dp[1], (MyDouble) ki.dp[2]};
+                vmax = (MyFloat) ki.vmax;
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+                rt_source_lum_dp = Vec3<MyDouble>{(MyDouble) ki.rt_source_lum_dp[0], (MyDouble) ki.rt_source_lum_dp[1], (MyDouble) ki.rt_source_lum_dp[2]};
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+                dp_dm = Vec3<MyDouble>{(MyDouble) ki.dp_dm[0], (MyDouble) ki.dp_dm[1], (MyDouble) ki.dp_dm[2]};
+#endif
+#ifdef SINK_NODE_MOTION_TRACKED
+                sink_dp = Vec3<MyDouble>{(MyDouble) ki.sink_dp[0], (MyDouble) ki.sink_dp[1], (MyDouble) ki.sink_dp[2]};
+#endif
+            } else {
+                dp = P[i].dp;
+                P[i].dp = {};
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+                rt_source_lum_dp = rt_get_source_luminosity(i, -1, lum, P, CellP) ? dp : Vec3<MyDouble>{};
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+                dp_dm = (P[i].Type != 0) ? dp : Vec3<MyDouble>{};
+#endif
+#ifdef SINK_NODE_MOTION_TRACKED
+                sink_dp = (P[i].Type == SPECIAL_POINT_TYPE_FOR_NODE_DISTANCES) ? dp : Vec3<MyDouble>{};
+#endif
+                vmax = (MyFloat) particle_motion_speed_bound(i, P, CellP);
+            }
             int no = father_host[i];
             while(no >= 0)
             {
@@ -252,12 +323,30 @@ static void force_update_tree_local_host_omp(int domain_list_cap)
 #ifdef SINK_NODE_MOTION_TRACKED
                 for(int k = 0; k < 3; k++) {host_atomic_add_fp(&Extnodes[no].sink_dp[k], sink_dp[k]);}
 #endif
-                const MyFloat node_vmax = host_atomic_max_fp(&Extnodes[no].vmax, vmax);
-                force_soa_mark_kick_atomic(no, node_vmax);
+                const MyFloat prev_vmax = host_atomic_load_fp(&Extnodes[no].vmax);
+                const MyFloat node_vmax = (vmax > prev_vmax) ? host_atomic_max_fp(&Extnodes[no].vmax, vmax) : prev_vmax;
                 unsigned int bf = __atomic_load_n(&Nodes[no].u.d.bitflags, __ATOMIC_RELAXED);
+                int kick_flipped = 0;
                 if((bf & (1u << BITFLAG_NODEHASBEENKICKED)) == 0u)
                 {
-                    bf = __atomic_fetch_or(&Nodes[no].u.d.bitflags, (1u << BITFLAG_NODEHASBEENKICKED), __ATOMIC_RELAXED);
+                    const unsigned int old_bf = __atomic_fetch_or(&Nodes[no].u.d.bitflags, (1u << BITFLAG_NODEHASBEENKICKED), __ATOMIC_RELAXED);
+                    bf = old_bf | (1u << BITFLAG_NODEHASBEENKICKED);
+                    if((old_bf & (1u << BITFLAG_NODEHASBEENKICKED)) == 0u) {kick_flipped = 1;}
+                }
+                if(loc_soa && !__atomic_load_n(&soa_patch_oom, __ATOMIC_RELAXED)) {
+                    if(kick_flipped || node_vmax > prev_vmax) {
+                        const int slot = no - tree_base_soa;
+                        if(slot >= 0 && slot < soa_cap_snap) {
+                            try {
+                                loc_soa->push_back(ForceUpdateSoaKickPatch{slot, (MyGravFloat) node_vmax, (1u << BITFLAG_NODEHASBEENKICKED)});
+                            } catch(const std::bad_alloc &) {
+                                __atomic_store_n(&soa_patch_oom, 1, __ATOMIC_RELAXED);
+                                force_soa_mark_kick_atomic(no, node_vmax);
+                            }
+                        }
+                    }
+                } else {
+                    force_soa_mark_kick_atomic(no, node_vmax);
                 }
                 __atomic_store_n(&Extnodes[no].Ti_lastkicked, ti_now, __ATOMIC_RELAXED);
                 if(loc_sync && !__atomic_load_n(&sync_oom, __ATOMIC_RELAXED)) {
@@ -280,6 +369,30 @@ static void force_update_tree_local_host_omp(int domain_list_cap)
                 }
                 const int off = no - hbase;
                 no = (hnodes && off >= 0 && off < hnum) ? hnodes[off].father : Nodes[no].u.d.father;
+            }
+        }
+    }
+    if(batch_soa_kicks) {
+        size_t tot_p = 0;
+        for(size_t t = 0; t < thr_soa_patches.size(); t++) {tot_p += thr_soa_patches[t].size();}
+        if(tot_p > 0) {
+            std::vector<struct ForceUpdateSoaKickPatch> flat_p;
+            int flat_ok = 0;
+            try {
+                flat_p.reserve(tot_p);
+                for(size_t t = 0; t < thr_soa_patches.size(); t++) {
+                    flat_p.insert(flat_p.end(), thr_soa_patches[t].begin(), thr_soa_patches[t].end());
+                }
+                flat_ok = gpu_force_update_publish_kicked_soa(flat_p.data(), (int) flat_p.size());
+            } catch(const std::bad_alloc &) {
+                flat_ok = 0;
+            }
+            if(!flat_ok) {
+                for(size_t t = 0; t < thr_soa_patches.size(); t++) {
+                    for(const auto &p : thr_soa_patches[t]) {
+                        force_soa_mark_kick_atomic(tree_base_soa + p.slot, (MyFloat) p.vmax);
+                    }
+                }
             }
         }
     }
@@ -904,7 +1017,15 @@ void gravity_note_retyped(int i)
     for(int no = Father[i]; no >= 0; no = Nodes[no].u.d.father)
     {
         int node_changed = 0;
-        if(Extnodes[no].hmax_per_type[type] < rad) {Extnodes[no].hmax_per_type[type] = rad; node_changed = 1;}
+        if(Extnodes[no].hmax_per_type[type] < rad) {
+            Extnodes[no].hmax_per_type[type] = rad;
+            struct gpu_gravity_tree_soa_t *soa_h = gpu_gravity_tree_soa();
+            const int kh = gpu_gravity_tree_mirror_slot(no);
+            if(soa_h && soa_h->hmax_per_type && kh >= 0 && kh < soa_h->hmax_per_type_cap) {
+                soa_h->hmax_per_type[(size_t)kh * 6ULL + (size_t)type] = rad;
+            }
+            node_changed = 1;
+        }
         if(scalar_eligible && Extnodes[no].hmax < scalar_rad) {Extnodes[no].hmax = scalar_rad; node_changed = 1;}
         if(node_changed) {mode_b_host_tree_sync_node(no); any_changed = 1;}
         if(!top_leaf_listed && (Nodes[no].u.d.bitflags & (1 << BITFLAG_TOPLEVEL)))
@@ -1186,7 +1307,15 @@ void gravity_flush_pending_motion_bounds(void)
                     if(Extnodes[no].hmax < all[r].hmax) {Extnodes[no].hmax = all[r].hmax; raised_hmax = 1;}
                     for(int b = 0; b < 6; b++)
                     {
-                        if(Extnodes[no].hmax_per_type[b] < all[r].hmax_per_type[b]) {Extnodes[no].hmax_per_type[b] = all[r].hmax_per_type[b]; raised_hmax = 1;}
+                        if(Extnodes[no].hmax_per_type[b] < all[r].hmax_per_type[b]) {
+                            Extnodes[no].hmax_per_type[b] = all[r].hmax_per_type[b];
+                            struct gpu_gravity_tree_soa_t *soa_h = gpu_gravity_tree_soa();
+                            const int kh = gpu_gravity_tree_mirror_slot(no);
+                            if(soa_h && soa_h->hmax_per_type && kh >= 0 && kh < soa_h->hmax_per_type_cap) {
+                                soa_h->hmax_per_type[(size_t)kh * 6ULL + (size_t)b] = all[r].hmax_per_type[b];
+                            }
+                            raised_hmax = 1;
+                        }
                     }
                     if(raised_hmax) {mode_b_host_tree_sync_node(no); any_changed = 1;}
                 }

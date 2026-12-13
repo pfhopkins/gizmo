@@ -1009,6 +1009,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
           TopNodes[i].Leaf = topNodes[i].Leaf;
       }
       gpu_peano_walk_mark_topnodes_dirty();
+      gpu_domain_topnodes_invalidate();
 
       myfree(topNodes);
       topNodes = NULL;
@@ -1237,6 +1238,8 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
 
     PRINT_STATUS("Domain decomposition (lightweight)...");
     t0 = my_second();
+    double t_dl_k0 = t0, t_dl_keys = 0, t_dl_costs = 0, t_dl_sum = 0, t_dl_split = 0, t_dl_exch = 0;
+    long long dl_togo_local = 0;
 
     /* logically retire force tree while retaining its SharedSpace buffers for the immediate
      * reallocation at the end of this repartition; keep domain structures (TopNodes, DomainTask) */
@@ -1273,6 +1276,8 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     topNodes = NULL;
 
     /* recompute per-particle costs */
+    t_dl_keys = timediff(t_dl_k0, my_second());
+    double t_dl_c0 = my_second();
     for(i = 0; i < 6; i++) {NtypeLocal[i] = 0;}
     particle_total_cost = (float *) mymalloc("particle_total_cost", NumPart * sizeof(float));
     particle_hydro_cost = (float *) mymalloc("particle_hydro_cost", NumPart * sizeof(float));
@@ -1300,7 +1305,11 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     domainCountGas = (int *) mymalloc("domainCountGas", NTopnodes * sizeof(int));
 
     /* recompute costs per top-tree leaf (TopNodes[k].Leaf & NTopleaves are unchanged in light decomp) */
+    t_dl_costs = timediff(t_dl_c0, my_second());
+    double t_dl_s0 = my_second();
     domain_sumCost_ex(/*skip_walk_toptree=*/1);
+    t_dl_sum = timediff(t_dl_s0, my_second());
+    double t_dl_p0 = my_second();
 
     /* free cost caches (LIFO: domainCountGas is on top, but we need them for the split below,
        so free cost arrays first since they sit below domainWork on the stack) */
@@ -1478,6 +1487,8 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     }
 
     /* flag particles that need to move and accumulate exact export bytes for domain_countToGo() */
+    t_dl_split = timediff(t_dl_p0, my_second());
+    double t_dl_e0 = my_second();
     domain_flagged_export_bytes = domain_flag_exports(/*grnr=*/-1);
     domain_flagged_bytes_valid = 1;
 
@@ -1505,6 +1516,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
         {
             int n; long long ng_out = 0, ng_in = 0, gas_out = 0, gas_in = 0;
             for(n = 0; n < NTask; n++) {ng_out += toGo[n]; ng_in += toGet[n]; gas_out += toGoGas[n]; gas_in += toGetGas[n];}
+            dl_togo_local += ng_out;
             if((long long)NumPart - ng_out + ng_in > All.MaxPart)    {endrun(90000015);}
             if((long long)N_gas   - gas_out + gas_in > All.MaxPartGas) {endrun(90000016);}
         }
@@ -1521,8 +1533,11 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     domain_dest_forget();
     gpu_domain_release();   /* the device scratch of this repartition */
 
+    t_dl_exch = timediff(t_dl_e0, my_second());
     t1 = my_second();
-    PRINT_STATUS(" ..lightweight domain repartition done. (took %g sec%s)", timediff(t0, t1), kept_owners ? "; segments kept with their owners" : "");
+    PRINT_STATUS(" ..lightweight domain repartition done. (took %g sec%s; keys=%.3f costs=%.3f sum=%.3f split=%.3f exch=%.3f toGo0=%lld/%d)",
+                 timediff(t0, t1), kept_owners ? "; segments kept with their owners" : "",
+                 t_dl_keys, t_dl_costs, t_dl_sum, t_dl_split, t_dl_exch, dl_togo_local, NumPart);
     cpu_charge(CPU_DOMAIN, measure_time());
 
     /* Key aliases PersistentKey (bound at entry) and is maintained in lockstep across
@@ -3336,6 +3351,7 @@ void domain_allocate_trick(void)
   DomainEndList = save_DomainEndList;
   DomainStartList = save_DomainStartList;
   gpu_peano_walk_mark_all_dirty();
+  gpu_domain_topnodes_invalidate();
   /* The count goes back with the arrays it sized; restoring one without the other is what would
    * corrupt them.  Only a count that was really parked: domain_free_trick leaves the saved value
    * alone when it finds nothing allocated, and installing that would zero the live count. */
@@ -6835,15 +6851,27 @@ void domain_sumCost_ex(int skip_walk_toptree)
     }
     if(compact_ok)
     {
-      #pragma omp parallel for schedule(static) num_threads(nth)
-      for(int p = 0; p < NumPart; p++)
-      {
+      int walked_on_gpu = 0;
 #ifdef SUBFIND
-        if(dp_skip(p)) {pleaf_out[p] = -1; continue;}
+      if(topNodes == NULL && GrNr < 0)
+#else
+      if(topNodes == NULL)
 #endif
-        const int leaf = domain_toptree_leaf(Key[p], topNodes);
-        pleaf_out[p] = leaf;
-        if(leaf >= 0 && leaf < NTopleaves) {__atomic_store_n(&leaf_touched[(size_t) leaf], (unsigned char) 1, __ATOMIC_RELAXED);}
+      {
+        walked_on_gpu = gpu_domain_walk_topleaves(Key, NumPart, NTopnodes, NTopleaves, pleaf_out, leaf_touched.data());
+      }
+      if(!walked_on_gpu)
+      {
+        #pragma omp parallel for schedule(static) num_threads(nth)
+        for(int p = 0; p < NumPart; p++)
+        {
+#ifdef SUBFIND
+          if(dp_skip(p)) {pleaf_out[p] = -1; continue;}
+#endif
+          const int leaf = domain_toptree_leaf(Key[p], topNodes);
+          pleaf_out[p] = leaf;
+          if(leaf >= 0 && leaf < NTopleaves) {__atomic_store_n(&leaf_touched[(size_t) leaf], (unsigned char) 1, __ATOMIC_RELAXED);}
+        }
       }
       int k_touched = 0;
       if(NTopleaves >= 32768)

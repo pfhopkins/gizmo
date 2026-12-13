@@ -341,6 +341,13 @@ extern "C" int gpu_scatter_pseudo_to_soa(void)
             for(int q = 0; q < nb; q++) {m->len[bk[q]] = Nodes_base[bk[q]].len;}
             if(m->node_ti) {for(int q = 0; q < nb; q++) {m->node_ti[bk[q]] = Nodes_base[bk[q]].Ti_current;}}
             for(int q = 0; q < nb; q++) {m->bitflags[bk[q]] = Nodes_base[bk[q]].u.d.bitflags;}
+            if(m->hmax_per_type) {
+                for(int q = 0; q < nb; q++) {
+                    if(bk[q] >= 0 && bk[q] < m->hmax_per_type_cap) {
+                        for(int t = 0; t < 6; t++) {m->hmax_per_type[(size_t)bk[q] * 6ULL + (size_t)t] = Extnodes_base[bk[q]].hmax_per_type[t];}
+                    }
+                }
+            }
             GIZMO_TREE_MIRROR_PUT_MOMENTS_WITH(for(int q = 0; q < nb; q++), bk[q], Nodes_base[bk[q]], Extnodes_base[bk[q]]);
             nb = 0;
         };
@@ -724,6 +731,9 @@ static double topnode_resum_node_aos_(int no_abs,
     const int no_k = no_abs - tree_base;
     soa->len[no_k]      = Nodes[no_abs].len;
     soa->bitflags[no_k] = Nodes[no_abs].u.d.bitflags;
+    if(soa->hmax_per_type && no_k >= 0 && no_k < soa->hmax_per_type_cap) {
+        for(int t = 0; t < 6; t++) {soa->hmax_per_type[(size_t)no_k * 6ULL + (size_t)t] = Extnodes[no_abs].hmax_per_type[t];}
+    }
     tree_mirror_put_moments(soa, no_k, Nodes[no_abs], Extnodes[no_abs]);
     return excess;
 }

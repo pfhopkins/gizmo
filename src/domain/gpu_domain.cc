@@ -58,11 +58,19 @@ using DdIdx64 = Kokkos::RangePolicy<DdExec, Kokkos::IndexType<int64_t>>;
 
 /* Grow-only device scratch, returned at the end of each decomposition (gpu_domain_release). */
 struct DdBuf {void *p = nullptr; size_t cap = 0;};
-static DdBuf g_bulk;    /* keys / records / export order */
+static DdBuf g_bulk;    /* records / export order */
+static DdBuf g_keys;    /* cached Peano keys from gpu_domain_peano_keys (reused by gpu_domain_walk_topleaves) */
 static DdBuf g_dest;    /* destination task of every particle */
 static DdBuf g_small;   /* per-destination counts, move lists */
 static DdBuf g_pack;    /* staged export records (non-direct sends) */
 static int   g_dest_n = -1;   /* particles g_dest describes; -1 when it describes none */
+static int   g_keys_n = -1;
+
+/* Persistent across lightweight repartitions; invalidated on full TopNodes rebuild and freed at shutdown. */
+struct GpuTopNodeWalk { int Daughter; int Leaf; };
+static DdBuf g_topwalk;
+static int   g_topwalk_valid = 0;
+static int   g_topwalk_ntop  = 0;
 
 static void dd_buf_free(DdBuf &b) {if(b.p) {gizmo_gpu_free_device(b.p);} b.p = nullptr; b.cap = 0;}
 
@@ -259,8 +267,9 @@ int gpu_domain_takes(long long n)
 
 int gpu_domain_peano_keys(peanokey *key_out, int n)
 {
+    g_keys_n = -1;
     if(!key_out || !gpu_domain_takes(n)) {return 0;}
-    peanokey *keys = (peanokey *) dd_buf_reserve(g_bulk, (size_t) n * sizeof(peanokey), "gpu_domain_bulk");
+    peanokey *keys = (peanokey *) dd_buf_reserve(g_keys, (size_t) n * sizeof(peanokey), "gpu_domain_keys");
     if(!keys) {return 0;}
     const struct particle_data *pp = P;
     const double c0 = DomainCorner[0], c1 = DomainCorner[1], c2 = DomainCorner[2], len = DomainLen;
@@ -270,7 +279,95 @@ int gpu_domain_peano_keys(peanokey *key_out, int n)
         Morton128 m;
         keys[i] = gpu_peano_and_morton_key(c[0], c[1], c[2], BITS_PER_DIMENSION, &m);
     }, n)) {return 0;}
-    return gizmo_gpu_copy_from_device_staged(key_out, keys, (size_t) n * sizeof(peanokey)) ? 1 : 0;
+    if(!gizmo_gpu_copy_from_device_staged(key_out, keys, (size_t) n * sizeof(peanokey))) {return 0;}
+    g_keys_n = n;
+    return 1;
+}
+
+void gpu_domain_topnodes_invalidate(void)
+{
+    g_topwalk_valid = 0;
+    g_topwalk_ntop  = 0;
+}
+
+int gpu_domain_walk_topleaves(const peanokey *keys_host, int n, int n_topnodes, int n_topleaves,
+                              int *pleaf_out, unsigned char *leaf_touched_out)
+{
+    if(n <= 0 || n_topnodes <= 0 || n_topleaves <= 0 || !pleaf_out || !leaf_touched_out) {return 0;}
+    if(!TopNodes || !gpu_domain_takes(n)) {return 0;}
+    /* Ensure compact TopNodes walk table is cached on device (0 H2D bytes on lightweight repartitions). */
+    if(!g_topwalk_valid || g_topwalk_ntop != n_topnodes || !g_topwalk.p) {
+        struct GpuTopNodeWalk *d_tw = (struct GpuTopNodeWalk *) dd_buf_reserve(
+            g_topwalk, (size_t) n_topnodes * sizeof(struct GpuTopNodeWalk), "gpu_domain_topwalk");
+        if(!d_tw) {return 0;}
+        std::vector<struct GpuTopNodeWalk> h_tw;
+        try {
+            h_tw.resize((size_t) n_topnodes);
+        } catch(const std::bad_alloc &) {
+            return 0;
+        }
+        for(int k = 0; k < n_topnodes; k++) {
+            h_tw[(size_t) k].Daughter = TopNodes[k].Daughter;
+            h_tw[(size_t) k].Leaf     = TopNodes[k].Leaf;
+        }
+        if(!gizmo_gpu_copy_to_device_staged(d_tw, h_tw.data(), (size_t) n_topnodes * sizeof(struct GpuTopNodeWalk))) {
+            return 0;
+        }
+        g_topwalk_valid = 1;
+        g_topwalk_ntop  = n_topnodes;
+    }
+    const peanokey *d_keys = NULL;
+    if(g_keys_n == n && g_keys.p) {
+        d_keys = (const peanokey *) g_keys.p;
+    } else {
+        if(!keys_host) {return 0;}
+        peanokey *dk = (peanokey *) dd_buf_reserve(g_keys, (size_t) n * sizeof(peanokey), "gpu_domain_keys");
+        if(!dk || !gizmo_gpu_copy_to_device_staged(dk, keys_host, (size_t) n * sizeof(peanokey))) {return 0;}
+        d_keys = dk;
+        g_keys_n = n;
+    }
+    const size_t pleaf_bytes   = (size_t) n * sizeof(int);
+    const size_t touch_off     = (pleaf_bytes + 15ULL) & ~15ULL;
+    const size_t touch_bytes   = (size_t) n_topleaves * sizeof(unsigned char);
+    const size_t total_bytes   = touch_off + touch_bytes;
+    char *d_out = (char *) dd_buf_reserve(g_bulk, total_bytes, "gpu_domain_bulk");
+    if(!d_out) {return 0;}
+    int *d_pleaf = (int *) d_out;
+    unsigned char *d_touched = (unsigned char *) (d_out + touch_off);
+    const struct GpuTopNodeWalk *tw = (const struct GpuTopNodeWalk *) g_topwalk.p;
+    const int ntl = n_topleaves;
+    try {
+        Kokkos::DefaultExecutionSpace ex;
+        Kokkos::deep_copy(ex,
+            Kokkos::View<unsigned char *, DdDev, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_touched, (size_t) ntl),
+            (unsigned char) 0);
+        Kokkos::parallel_for("gpu_domain_walk_topleaves",
+            Kokkos::RangePolicy<DdExec>(ex, 0, n),
+            KOKKOS_LAMBDA(const int p) {
+                const peanokey key = d_keys[p];
+                int no = 0;
+                peanokey mask = ((peanokey) 7) << (3 * (BITS_PER_DIMENSION - 1));
+                int shift = 3 * (BITS_PER_DIMENSION - 1);
+                while(tw[no].Daughter >= 0) {
+                    no = tw[no].Daughter + (int)((key & mask) >> shift);
+                    mask >>= 3;
+                    shift -= 3;
+                }
+                const int leaf = tw[no].Leaf;
+                d_pleaf[p] = leaf;
+                if(leaf >= 0 && leaf < ntl) {d_touched[leaf] = (unsigned char) 1;}
+            });
+        ex.fence("gpu_domain_walk_topleaves");
+    } catch(...) {
+        dd_recover();
+        return 0;
+    }
+    if(gizmo_gpu_check_last_error("gpu_domain_walk_topleaves", n) != 0) {return 0;}
+    if(!gizmo_gpu_copy_from_device_staged(pleaf_out, d_pleaf, pleaf_bytes)
+       || !gizmo_gpu_copy_from_device_staged(leaf_touched_out, d_touched, touch_bytes)) {
+        return 0;
+    }
+    return 1;
 }
 
 
@@ -586,6 +683,9 @@ void gpu_domain_free_send_buffers(struct particle_data *part_dev, struct gas_cel
 
 void gpu_domain_release_mpi_direct(void)
 {
+    dd_buf_free(g_topwalk);
+    g_topwalk_valid = 0;
+    g_topwalk_ntop  = 0;
     if(g_mpi_send_part) {gizmo_gpu_free_mpi_direct(g_mpi_send_part); g_mpi_send_part = nullptr; g_mpi_send_part_cap = 0;}
     if(g_mpi_send_gas)  {gizmo_gpu_free_mpi_direct(g_mpi_send_gas);  g_mpi_send_gas  = nullptr; g_mpi_send_gas_cap  = 0;}
     if(g_mpi_recv_part) {gizmo_gpu_free_mpi_direct(g_mpi_recv_part); g_mpi_recv_part = nullptr; g_mpi_recv_part_cap = 0;}
@@ -1048,8 +1148,10 @@ int gpu_domain_move_range(int dst_start, int src_start, int n)
 void gpu_domain_release(void)
 {
     dd_buf_free(g_bulk);
+    dd_buf_free(g_keys);
     dd_buf_free(g_dest);
     dd_buf_free(g_small);
     dd_buf_free(g_pack);
     g_dest_n = -1;
+    g_keys_n = -1;
 }

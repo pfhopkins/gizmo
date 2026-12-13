@@ -1089,6 +1089,10 @@ struct domain_particle_record;   /* domain/domain_cost_functions.h */
 int  gpu_domain_device_storage_active(void);                                          /* 1 if discrete GPU-accessible particle storage is active */
 int  gpu_domain_takes(long long n);                                                   /* 1 if the device data plane takes a pass over n particles */
 int  gpu_domain_peano_keys(peanokey *key_out, int n);                                 /* key_out[i] = domain_peano_key(i), i < n */
+void gpu_domain_topnodes_invalidate(void);                                            /* invalidate cached device TopNodes walk table */
+int  gpu_domain_walk_topleaves(const peanokey *keys_host, int n, int n_topnodes,
+                               int n_topleaves, int *pleaf_out,
+                               unsigned char *leaf_touched_out);                      /* GPU bit-exact domain_toptree_leaf walk */
 int  gpu_domain_extent_outgrown(int n, int *outgrown_out);                            /* any particle outside the current extent */
 int  gpu_domain_local_extent(int n, int grnr, double xmin_out[3], double xmax_out[3]);/* domain_findExtent's local min/max */
 int  gpu_domain_first_bad_type(int n, int *first_bad_out);                            /* smallest i with Type outside [0,5], else n */

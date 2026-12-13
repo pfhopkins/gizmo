@@ -272,6 +272,8 @@ static void force_refresh_hmax_per_type(int Numnodestree, int skip_internal_topn
 #if defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE
     (void)skip_internal_topnodes;
     if(gpu_refresh_hmax_per_type(Numnodestree) == 0) {return;}
+#else
+    if(gpu_refresh_hmax_per_type_soa(Numnodestree) == 0) {return;}
 #endif
     force_refresh_hmax_per_type_host(Numnodestree, skip_internal_topnodes);
 }
@@ -2465,6 +2467,13 @@ void force_treeupdate_pseudos(int no)
     
     Extnodes[no].hmax = hmax;
     for(int t = 0; t < 6; t++) Extnodes[no].hmax_per_type[t] = hmax_per_type[t];
+    {
+        struct gpu_gravity_tree_soa_t *soa_h = gpu_gravity_tree_soa();
+        const int kh = gpu_gravity_tree_mirror_slot(no);
+        if(soa_h && soa_h->hmax_per_type && kh >= 0 && kh < soa_h->hmax_per_type_cap) {
+            for(int t = 0; t < 6; t++) {soa_h->hmax_per_type[(size_t)kh * 6ULL + (size_t)t] = hmax_per_type[t];}
+        }
+    }
     Extnodes[no].vmax = vmax;
     Extnodes[no].divVmax = divVmax;
     Extnodes[no].Flag = GlobFlag;
@@ -2688,6 +2697,9 @@ void force_add_element_to_tree(int iparent, int ichild)
         const int k_soa = gpu_gravity_tree_mirror_slot(father);
         if(soa && k_soa >= 0) {
             if(soa->hmax) {soa->hmax[k_soa] = (MyGravFloat) new_hmax;}
+            if(soa->hmax_per_type && k_soa < soa->hmax_per_type_cap) {
+                for(int t = 0; t < 6; t++) {soa->hmax_per_type[(size_t)k_soa * 6ULL + (size_t)t] = Extnodes[father].hmax_per_type[t];}
+            }
             /* ⛔ node_ti is deliberately NOT written here. It must pair with the
                LENGTH it describes, and this site does not write soa->len: stamping a
                newer time onto an older length makes the walk widen by too little --

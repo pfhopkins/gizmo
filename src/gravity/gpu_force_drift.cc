@@ -91,6 +91,8 @@ struct gpu_node_mirror_ptrs_t {
     MyGravFloat       *hmax;
     MyGravFloat       *vmax;
     unsigned int      *bitflags;
+    MyFloat           *hmax_per_type;
+    int                hmax_per_type_cap;
 #ifdef RT_SEPARATELY_TRACK_LUMPOS
     Vec3<MyGravFloat> *rt_s;
     Vec3<MyGravFloat> *rt_vs;
@@ -110,6 +112,7 @@ static inline struct gpu_node_mirror_ptrs_t gpu_node_mirror_ptrs(struct gpu_grav
     struct gpu_node_mirror_ptrs_t m;
     m.len = soa->len; m.node_ti = soa->node_ti; m.s = soa->s; m.vs = soa->node_vs;
     m.hmax = soa->hmax; m.vmax = soa->vmax; m.bitflags = soa->bitflags;
+    m.hmax_per_type = soa->hmax_per_type; m.hmax_per_type_cap = soa->hmax_per_type_cap;
 #ifdef RT_SEPARATELY_TRACK_LUMPOS
     m.rt_s = soa->rt_source_lum_s; m.rt_vs = soa->rt_source_lum_vs;
 #endif
@@ -167,6 +170,9 @@ gpu_node_mirror_publish(const struct gpu_node_mirror_ptrs_t &m, int k, int no,
     /* a reach this large already covers any domain; held finite for a single-precision mirror */
     m.hmax[k] = (MyGravFloat)((Extnodes_uvm[no].hmax < 1.0e30) ? (double)Extnodes_uvm[no].hmax : 1.0e30);
     m.bitflags[k] = Nodes_uvm[no].u.d.bitflags;
+    if(m.hmax_per_type && k >= 0 && k < m.hmax_per_type_cap) {
+        for(int t = 0; t < 6; t++) {m.hmax_per_type[(size_t)k * 6ULL + (size_t)t] = Extnodes_uvm[no].hmax_per_type[t];}
+    }
 #ifdef RT_SEPARATELY_TRACK_LUMPOS
     m.rt_s[k]  = { (MyGravFloat)Nodes_uvm[no].rt_source_lum_s[0],
                      (MyGravFloat)Nodes_uvm[no].rt_source_lum_s[1],

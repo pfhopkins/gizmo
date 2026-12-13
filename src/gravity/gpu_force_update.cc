@@ -108,6 +108,8 @@ static char  *g_force_update_scratch     = NULL;
 static size_t g_force_update_scratch_cap = 0;
 static char  *g_finish_kick_dev_buf      = NULL;
 static size_t g_finish_kick_dev_cap      = 0;
+static MyFloat *g_hmax_per_type_host_buf = NULL;
+static size_t   g_hmax_per_type_host_cap = 0;
 static constexpr size_t GIZMO_FORCE_UPDATE_RETAIN_CAP = 32ULL * 1024ULL * 1024ULL;
 
 extern "C" void gpu_force_update_hmax_scratch_release(void);
@@ -131,6 +133,11 @@ void gpu_force_update_release(void)
         gizmo_gpu_free_device(g_finish_kick_dev_buf);
         g_finish_kick_dev_buf = NULL;
         g_finish_kick_dev_cap = 0;
+    }
+    if(g_hmax_per_type_host_buf) {
+        free(g_hmax_per_type_host_buf);
+        g_hmax_per_type_host_buf = NULL;
+        g_hmax_per_type_host_cap = 0;
     }
     gpu_force_update_hmax_scratch_release();
     (void) gpu_pm_pool_trim_if_idle();
@@ -276,6 +283,34 @@ gpu_atomic_raise_myfloat(MyFloat* addr, MyFloat val)
         memcpy(&old, &prev, sizeof(MyFloat));
     }
     return 0;
+}
+
+KOKKOS_INLINE_FUNCTION static int
+gpu_atomic_raise_mygravfloat(MyGravFloat *addr, MyGravFloat val)
+{
+    if constexpr (sizeof(MyGravFloat) == sizeof(uint64_t)) {
+        uint64_t val_bits, old_bits;
+        memcpy(&val_bits, &val, sizeof(MyGravFloat));
+        MyGravFloat old = *addr;
+        while(val > old) {
+            memcpy(&old_bits, &old, sizeof(MyGravFloat));
+            const uint64_t prev = Kokkos::atomic_compare_exchange(reinterpret_cast<uint64_t*>(addr), old_bits, val_bits);
+            if(prev == old_bits) {return 1;}
+            memcpy(&old, &prev, sizeof(MyGravFloat));
+        }
+        return 0;
+    } else {
+        uint32_t val_bits, old_bits;
+        memcpy(&val_bits, &val, sizeof(MyGravFloat));
+        MyGravFloat old = *addr;
+        while(val > old) {
+            memcpy(&old_bits, &old, sizeof(MyGravFloat));
+            const uint32_t prev = Kokkos::atomic_compare_exchange(reinterpret_cast<uint32_t*>(addr), old_bits, val_bits);
+            if(prev == old_bits) {return 1;}
+            memcpy(&old, &prev, sizeof(MyGravFloat));
+        }
+        return 0;
+    }
 }
 
 /* =========================================================================
@@ -1158,6 +1193,7 @@ extern "C" int gpu_refresh_hmax_per_type(int numnodestree)
     struct particle_data *Pp = gpu_particles_arena_P();
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
     const int *father_soa = (soa && soa->father && gpu_gravity_tree_capacity() >= numnodestree) ? soa->father : NULL;
+    MyFloat *hpt_soa = (soa && soa->hmax_per_type && soa->hmax_per_type_cap >= numnodestree) ? soa->hmax_per_type : NULL;
     if(!Pp || !Father || !Extnodes_base || (!father_soa && !Nodes_base)) {return 1;}
     struct NODE    *No = Nodes;
     struct extNODE *Ex = Extnodes;
@@ -1167,7 +1203,10 @@ extern "C" int gpu_refresh_hmax_per_type(int numnodestree)
     const int nseed = (NumPart < All.TreeParticleSlots) ? NumPart : All.TreeParticleSlots;
     const double max_kernel_radius = (double) All.MaxKernelRadius;
     Kokkos::parallel_for("gpu_hmax_per_type_zero", n_nodes, KOKKOS_LAMBDA(const int k) {
-        for(int t = 0; t < 6; t++) {Ex_base[k].hmax_per_type[t] = 0;}
+        for(int t = 0; t < 6; t++) {
+            Ex_base[k].hmax_per_type[t] = 0;
+            if(hpt_soa) {hpt_soa[(size_t)k * 6ULL + (size_t)t] = 0;}
+        }
     });
     Kokkos::fence();
     Kokkos::parallel_for("gpu_hmax_per_type_raise", Kokkos::RangePolicy<Kokkos::Schedule<Kokkos::Dynamic>>(0, nseed, Kokkos::ChunkSize(1)),
@@ -1179,12 +1218,251 @@ extern "C" int gpu_refresh_hmax_per_type(int numnodestree)
         const MyFloat h = (MyFloat) force_hmax_per_type_radius(Pp[i], max_kernel_radius);
         while(no >= base && no < base + n_nodes) {
             if(!gpu_atomic_raise_myfloat(&Ex[no].hmax_per_type[t], h)) {break;}
+            if(hpt_soa) {gpu_atomic_raise_myfloat(&hpt_soa[(size_t)(no - base) * 6ULL + (size_t)t], h);}
             no = father_soa ? father_soa[no - base] : No[no].u.d.father;
         }
     });
     Kokkos::fence();
     gizmo_gpu_check_last_error("gpu_hmax_per_type_raise", nseed);
     return 0;
+}
+
+extern "C" int gpu_refresh_hmax_per_type_soa(int numnodestree)
+{
+    if(gizmo_gpu_default_space_is_host() || gizmo_gpu_memory_is_host_coherent()
+       || !gizmo_particle_storage_device_reads_in_place() || numnodestree <= 0) {return 1;}
+    try {GIZMO_GPU_ENSURE_ALL_FRESH();} catch(...) {return 1;}
+    struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
+    if(!soa || !soa->father || !soa->hmax_per_type || !Father || !Extnodes_base
+       || gpu_gravity_tree_capacity() < numnodestree || soa->hmax_per_type_cap < numnodestree) {
+        return 1;
+    }
+    const int n_nodes = numnodestree;
+    const size_t elems = (size_t) n_nodes * 6ULL;
+    const size_t bytes = elems * sizeof(MyFloat);
+    if(elems > g_hmax_per_type_host_cap || !g_hmax_per_type_host_buf) {
+        MyFloat *nb = (MyFloat *) realloc(g_hmax_per_type_host_buf, bytes);
+        if(!nb) {return 1;}
+        g_hmax_per_type_host_buf = nb;
+        g_hmax_per_type_host_cap = elems;
+    }
+    const struct particle_data *Pp = P;
+    const int *Fa = Father;
+    const int *father_soa = soa->father;
+    MyFloat *hpt_soa = soa->hmax_per_type;
+    const int base = gizmo_host_all_ptr()->TreeNodeIndexBase;
+    const int nseed = (NumPart < gizmo_host_all_ptr()->TreeParticleSlots) ? NumPart : gizmo_host_all_ptr()->TreeParticleSlots;
+    const double max_kernel_radius = (double) gizmo_host_all_ptr()->MaxKernelRadius;
+    try {
+        Kokkos::DefaultExecutionSpace ex;
+        Kokkos::parallel_for("gpu_hmax_per_type_soa_zero",
+                             Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(ex, 0, elems),
+                             KOKKOS_LAMBDA(const size_t q) {
+            hpt_soa[q] = (MyFloat) 0;
+        });
+        Kokkos::parallel_for("gpu_hmax_per_type_soa_raise",
+                             Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(ex, 0, nseed),
+                             KOKKOS_LAMBDA(const int i) {
+            int no = Fa[i];
+            if(no < 0 || !(Pp[i].Mass > 0)) {return;}
+            volatile int t = (int) Pp[i].Type;
+            if(t < 0 || t >= 6) {return;}
+            const MyFloat h = (MyFloat) force_hmax_per_type_radius(Pp[i], max_kernel_radius);
+            while(no >= base && no < base + n_nodes) {
+                const int k = no - base;
+                if(!gpu_atomic_raise_myfloat(&hpt_soa[(size_t)k * 6ULL + (size_t)t], h)) {break;}
+                no = father_soa[k];
+            }
+        });
+        ex.fence("gpu_hmax_per_type_soa");
+    } catch(...) {
+        try {Kokkos::fence();} catch(...) {}
+        return 1;
+    }
+    if(gizmo_gpu_check_last_error("gpu_hmax_per_type_soa_raise", nseed) != 0) {return 1;}
+    if(!gizmo_gpu_copy_from_device_staged(g_hmax_per_type_host_buf, hpt_soa, bytes)) {return 1;}
+    const MyFloat *src = g_hmax_per_type_host_buf;
+    struct extNODE *Ex_base = Extnodes_base;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_nodes))
+#endif
+    for(int k = 0; k < n_nodes; k++) {
+        const size_t b = (size_t) k * 6ULL;
+        for(int t = 0; t < 6; t++) {Ex_base[k].hmax_per_type[t] = src[b + (size_t) t];}
+    }
+    return 0;
+}
+
+extern "C" int gpu_force_update_gather_kick_inputs(const int *active_list, int n_act,
+                                                   struct ForceUpdateKickInput *host_out)
+{
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+    /* rt_get_source_luminosity() is host-only; keep host path when enabled. */
+    (void) active_list; (void) n_act; (void) host_out;
+    return 0;
+#else
+    if(n_act < 256 || !active_list || !host_out) {return 0;}
+    if(!gizmo_particle_storage_device_reads_in_place()
+       || gizmo_gpu_default_space_is_host()
+       || gizmo_gpu_memory_is_host_coherent()) {
+        return 0;
+    }
+    try {GIZMO_GPU_ENSURE_ALL_FRESH();} catch(...) {return 0;}
+    const size_t idx_bytes = (size_t) n_act * sizeof(int);
+    const size_t out_off   = (idx_bytes + 15ULL) & ~15ULL;
+    const size_t out_bytes = (size_t) n_act * sizeof(struct ForceUpdateKickInput);
+    const size_t total_b   = out_off + out_bytes;
+    char *dev_buf = NULL;
+    bool transient = false;
+    if(total_b <= GIZMO_FORCE_UPDATE_RETAIN_CAP) {
+        if(!g_finish_kick_dev_buf || g_finish_kick_dev_cap < total_b) {
+            if(g_finish_kick_dev_buf) {
+                Kokkos::fence();
+                gizmo_gpu_free_device(g_finish_kick_dev_buf);
+                g_finish_kick_dev_buf = NULL;
+                g_finish_kick_dev_cap = 0;
+            }
+            if(!gizmo_device_has_room(total_b, 0.5)) {return 0;}
+            g_finish_kick_dev_buf = (char *) gizmo_gpu_alloc_device(total_b, "gpu_force_kick_gather");
+            if(!g_finish_kick_dev_buf) {return 0;}
+            g_finish_kick_dev_cap = total_b;
+        }
+        dev_buf = g_finish_kick_dev_buf;
+    } else {
+        if(!gizmo_device_has_room(total_b, 0.5)) {return 0;}
+        dev_buf = (char *) gizmo_gpu_alloc_device(total_b, "gpu_force_kick_gather");
+        if(!dev_buf) {return 0;}
+        transient = true;
+    }
+    auto cleanup = [&]() {
+        if(transient && dev_buf) {
+            try {Kokkos::fence();} catch(...) {}
+            gizmo_gpu_free_device(dev_buf);
+            dev_buf = NULL;
+        }
+    };
+    int *d_idx = (int *) dev_buf;
+    struct ForceUpdateKickInput *d_out = (struct ForceUpdateKickInput *) (dev_buf + out_off);
+    if(!gizmo_gpu_copy_to_device_staged(d_idx, active_list, idx_bytes)) {cleanup(); return 0;}
+    struct particle_data *pp = P;
+    const struct gas_cell_data *cp = CellP;
+    /* Pass 1: read-only gather (do NOT clear P[i].dp until D2H succeeds so any failure leaves P[] untouched). */
+    try {
+        Kokkos::DefaultExecutionSpace ex;
+        Kokkos::parallel_for("gpu_force_kick_gather",
+                             Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(ex, 0, n_act),
+                             KOKKOS_LAMBDA(const int ii) {
+            const int i = d_idx[ii];
+            struct ForceUpdateKickInput r;
+            const Vec3<MyDouble> dp = pp[i].dp;
+            r.dp[0] = (double) dp[0];
+            r.dp[1] = (double) dp[1];
+            r.dp[2] = (double) dp[2];
+            r.vmax  = (double) particle_motion_speed_bound(i, pp, cp);
+#ifdef DM_SCALARFIELD_SCREENING
+            const int non_gas = (pp[i].Type != 0) ? 1 : 0;
+            r.dp_dm[0] = non_gas ? r.dp[0] : 0.0;
+            r.dp_dm[1] = non_gas ? r.dp[1] : 0.0;
+            r.dp_dm[2] = non_gas ? r.dp[2] : 0.0;
+#endif
+#ifdef SINK_NODE_MOTION_TRACKED
+            const int is_sink = (pp[i].Type == SPECIAL_POINT_TYPE_FOR_NODE_DISTANCES) ? 1 : 0;
+            r.sink_dp[0] = is_sink ? r.dp[0] : 0.0;
+            r.sink_dp[1] = is_sink ? r.dp[1] : 0.0;
+            r.sink_dp[2] = is_sink ? r.dp[2] : 0.0;
+#endif
+            d_out[ii] = r;
+        });
+        ex.fence("gpu_force_kick_gather");
+    } catch(...) {
+        cleanup();
+        return 0;
+    }
+    if(gizmo_gpu_check_last_error("gpu_force_kick_gather", n_act) != 0) {cleanup(); return 0;}
+    if(!gizmo_gpu_copy_from_device_staged(host_out, d_out, out_bytes)) {cleanup(); return 0;}
+    /* Pass 2: D2H succeeded; now clear P[i].dp in HBM (ActiveParticleList is unique). */
+    try {
+        Kokkos::DefaultExecutionSpace ex;
+        Kokkos::parallel_for("gpu_force_kick_clear_dp",
+                             Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(ex, 0, n_act),
+                             KOKKOS_LAMBDA(const int ii) {
+            pp[d_idx[ii]].dp = {};
+        });
+        ex.fence("gpu_force_kick_clear_dp");
+    } catch(...) {
+        cleanup();
+        for(int ii = 0; ii < n_act; ii++) {P[active_list[ii]].dp = {};}
+        return 1;
+    }
+    if(gizmo_gpu_check_last_error("gpu_force_kick_clear_dp", n_act) != 0) {
+        for(int ii = 0; ii < n_act; ii++) {P[active_list[ii]].dp = {};}
+    }
+    cleanup();
+    return 1;
+#endif
+}
+
+extern "C" int gpu_force_update_publish_kicked_soa(const struct ForceUpdateSoaKickPatch *host_patches,
+                                                   int n_patches)
+{
+    if(n_patches <= 0) {return 1;}
+    if(!host_patches || gizmo_gpu_default_space_is_host()) {return 0;}
+    struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
+    if(!soa || !soa->vmax || !soa->bitflags) {return 0;}
+    const int cap = gpu_gravity_tree_capacity();
+    const size_t bytes = (size_t) n_patches * sizeof(struct ForceUpdateSoaKickPatch);
+    char *dev_buf = NULL;
+    bool transient = false;
+    if(bytes <= GIZMO_FORCE_UPDATE_RETAIN_CAP) {
+        if(!g_finish_kick_dev_buf || g_finish_kick_dev_cap < bytes) {
+            if(g_finish_kick_dev_buf) {
+                Kokkos::fence();
+                gizmo_gpu_free_device(g_finish_kick_dev_buf);
+                g_finish_kick_dev_buf = NULL;
+                g_finish_kick_dev_cap = 0;
+            }
+            if(!gizmo_device_has_room(bytes, 0.5)) {return 0;}
+            g_finish_kick_dev_buf = (char *) gizmo_gpu_alloc_device(bytes, "gpu_force_kick_soa_pub");
+            if(!g_finish_kick_dev_buf) {return 0;}
+            g_finish_kick_dev_cap = bytes;
+        }
+        dev_buf = g_finish_kick_dev_buf;
+    } else {
+        if(!gizmo_device_has_room(bytes, 0.5)) {return 0;}
+        dev_buf = (char *) gizmo_gpu_alloc_device(bytes, "gpu_force_kick_soa_pub");
+        if(!dev_buf) {return 0;}
+        transient = true;
+    }
+    auto cleanup = [&]() {
+        if(transient && dev_buf) {
+            try {Kokkos::fence();} catch(...) {}
+            gizmo_gpu_free_device(dev_buf);
+            dev_buf = NULL;
+        }
+    };
+    struct ForceUpdateSoaKickPatch *d_p = (struct ForceUpdateSoaKickPatch *) dev_buf;
+    if(!gizmo_gpu_copy_to_device_staged(d_p, host_patches, bytes)) {cleanup(); return 0;}
+    MyGravFloat *soa_vmax = soa->vmax;
+    unsigned int *soa_bf  = soa->bitflags;
+    try {
+        Kokkos::DefaultExecutionSpace ex;
+        Kokkos::parallel_for("gpu_force_kick_publish_soa",
+                             Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(ex, 0, n_patches),
+                             KOKKOS_LAMBDA(const int k) {
+            const struct ForceUpdateSoaKickPatch p = d_p[k];
+            if(p.slot >= 0 && p.slot < cap) {
+                gpu_atomic_raise_mygravfloat(&soa_vmax[p.slot], p.vmax);
+                if(p.bitflags) {Kokkos::atomic_fetch_or(&soa_bf[p.slot], p.bitflags);}
+            }
+        });
+        ex.fence("gpu_force_kick_publish_soa");
+    } catch(...) {
+        cleanup();
+        return 0;
+    }
+    const int ok = (gizmo_gpu_check_last_error("gpu_force_kick_publish_soa", n_patches) == 0) ? 1 : 0;
+    cleanup();
+    return ok;
 }
 
 int gpu_compute_all_force_softening(int mode)

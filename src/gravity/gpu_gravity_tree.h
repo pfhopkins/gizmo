@@ -137,6 +137,8 @@ struct gpu_gravity_tree_soa_t {
     MyGravFloat       *hmax;          /* Extnodes[].hmax — gas kernel extent */
     MyGravFloat       *vmax;          /* Extnodes[].vmax */
     MyGravFloat       *divVmax;       /* Extnodes[].divVmax */
+    MyFloat           *hmax_per_type; /* flat [hmax_per_type_cap * 6] local-node mirror of Extnodes[].hmax_per_type[6] */
+    int                hmax_per_type_cap; /* right-sized to MaxNodes+1 (local nodes only; 0 for foreign) */
     /* Per-node Ti_current, mirrored for the device.
      *
      * A ONEWAY device walk cannot take a lock, so it cannot drift a node it
@@ -324,6 +326,36 @@ int  gpu_force_update_hmax_local(struct gpu_hmax_reach_record *reach_records);
 int  gpu_force_update_hmax_available(void);   /* 1 when the local part runs on the device (GPU_TREE_PASSES_ON_DEVICE, not a host backend) */
 /* The per-type bands of a fresh tree on the device (force_refresh_hmax_per_type_host's result): 0 = done, 1 = not taken. */
 int  gpu_refresh_hmax_per_type(int numnodestree);
+/* Discrete-HBM SoA-first variant: raises per-type bands on GPU into soa->hmax_per_type (0 host XNACK
+ * reads of P[] and 0 GPU XNACK reads/writes of AoS), then copies compact bands D2H into Extnodes_base. */
+int  gpu_refresh_hmax_per_type_soa(int numnodestree);
+
+/* Wave 8A-2: Compact per-active kick inputs gathered on GPU from HBM P[]/CellP[] and cleared
+ * only AFTER D2H succeeds (preserving host fallback safety if staging fails). */
+struct ForceUpdateKickInput {
+    double dp[3];
+    double vmax;
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+    double rt_source_lum_dp[3];
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+    double dp_dm[3];
+#endif
+#ifdef SINK_NODE_MOTION_TRACKED
+    double sink_dp[3];
+#endif
+};
+
+struct ForceUpdateSoaKickPatch {
+    int          slot;
+    MyGravFloat  vmax;
+    unsigned int bitflags;
+};
+
+int gpu_force_update_gather_kick_inputs(const int *active_list, int n_act,
+                                        struct ForceUpdateKickInput *host_out);
+int gpu_force_update_publish_kicked_soa(const struct ForceUpdateSoaKickPatch *host_patches,
+                                        int n_patches);
 void gpu_force_update_hmax_release(void);
 void gpu_node_dirty_grow_to(int cap);   /* keep the set as large as the mirror when foreign storage grows */
 void gpu_node_dirty_release(void);

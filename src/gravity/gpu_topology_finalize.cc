@@ -765,6 +765,26 @@ static KOKKOS_INLINE_FUNCTION void gpu_mode_b_pack_one_node(struct ModeBHostNode
     dst.hmax       = (double) ex.hmax;
 }
 
+static KOKKOS_INLINE_FUNCTION void gpu_mode_b_pack_one_node_soa(struct ModeBHostNode &dst,
+                                                                const struct gpu_gravity_tree_soa_t &soa,
+                                                                int k)
+{
+    dst.center[0]  = (double) soa.center[k][0];
+    dst.center[1]  = (double) soa.center[k][1];
+    dst.center[2]  = (double) soa.center[k][2];
+    dst.len        = (double) soa.len[k];
+    dst.vmax       = (double) soa.vmax[k];
+    dst.ti_current = (long long) soa.node_ti[k];
+    dst.nextnode   = soa.nextnode[k];
+    dst.sibling    = soa.sibling[k];
+    dst.bitflags   = soa.bitflags[k];
+    dst.father     = soa.father[k];
+    dst.divVmax    = (double) soa.divVmax[k];
+    const size_t hb = (size_t) k * 6ULL;
+    for(int t = 0; t < 6; t++) {dst.hmax_per_type[t] = (double) soa.hmax_per_type[hb + (size_t) t];}
+    dst.hmax       = (double) soa.hmax[k];
+}
+
 extern "C" int gpu_mode_b_host_tree_pack(struct ModeBHostNode **nodes_out, int **nextnode_out, int **father_out,
                                          int num_nodes, int tree_slots, int ntopleaves, int n_part_copy)
 {
@@ -809,16 +829,35 @@ extern "C" int gpu_mode_b_host_tree_pack(struct ModeBHostNode **nodes_out, int *
     const int *src_next = Nextnode;
     const int *src_fath = Father;
     const int n_copy = (n_part_copy < 0) ? 0 : ((n_part_copy > tree_slots) ? tree_slots : n_part_copy);
+    struct gpu_gravity_tree_soa_t *soa_ptr = gpu_gravity_tree_soa();
+    const bool use_soa = (!gpu_tree_node_arrays_on_device()
+                          && soa_ptr && gpu_gravity_tree_valid()
+                          && num_nodes <= gpu_gravity_tree_capacity()
+                          && soa_ptr->center && soa_ptr->len && soa_ptr->vmax && soa_ptr->node_ti
+                          && soa_ptr->nextnode && soa_ptr->sibling && soa_ptr->bitflags
+                          && soa_ptr->father && soa_ptr->divVmax && soa_ptr->hmax
+                          && soa_ptr->hmax_per_type && num_nodes <= soa_ptr->hmax_per_type_cap);
+    const struct gpu_gravity_tree_soa_t soa_v = use_soa ? *soa_ptr : (struct gpu_gravity_tree_soa_t){0};
 
     try {
         Kokkos::DefaultExecutionSpace exec_space;
-        Kokkos::parallel_for("gpu_mode_b_pack_nodes",
-                             Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec_space, 0, num_nodes),
-                             KOKKOS_LAMBDA(const int k) {
-            ModeBHostNode dst;
-            gpu_mode_b_pack_one_node(dst, src_nodes[k], src_ext[k]);
-            dst_nodes[k] = dst;
-        });
+        if(use_soa) {
+            Kokkos::parallel_for("gpu_mode_b_pack_nodes_soa",
+                                 Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec_space, 0, num_nodes),
+                                 KOKKOS_LAMBDA(const int k) {
+                ModeBHostNode dst;
+                gpu_mode_b_pack_one_node_soa(dst, soa_v, k);
+                dst_nodes[k] = dst;
+            });
+        } else {
+            Kokkos::parallel_for("gpu_mode_b_pack_nodes",
+                                 Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec_space, 0, num_nodes),
+                                 KOKKOS_LAMBDA(const int k) {
+                ModeBHostNode dst;
+                gpu_mode_b_pack_one_node(dst, src_nodes[k], src_ext[k]);
+                dst_nodes[k] = dst;
+            });
+        }
 
         Kokkos::parallel_for("gpu_mode_b_pack_links",
                              Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::IndexType<size_t>>(exec_space, 0, need_next),
@@ -896,16 +935,35 @@ extern "C" int gpu_mode_b_host_tree_refresh_all_nodes(struct ModeBHostNode *dst_
 
     const struct NODE *src_nodes = Nodes_base;
     const struct extNODE *src_ext = Extnodes_base;
+    struct gpu_gravity_tree_soa_t *soa_ptr = gpu_gravity_tree_soa();
+    const bool use_soa = (!gpu_tree_node_arrays_on_device()
+                          && soa_ptr && gpu_gravity_tree_valid()
+                          && num_nodes <= gpu_gravity_tree_capacity()
+                          && soa_ptr->center && soa_ptr->len && soa_ptr->vmax && soa_ptr->node_ti
+                          && soa_ptr->nextnode && soa_ptr->sibling && soa_ptr->bitflags
+                          && soa_ptr->father && soa_ptr->divVmax && soa_ptr->hmax
+                          && soa_ptr->hmax_per_type && num_nodes <= soa_ptr->hmax_per_type_cap);
+    const struct gpu_gravity_tree_soa_t soa_v = use_soa ? *soa_ptr : (struct gpu_gravity_tree_soa_t){0};
 
     try {
         Kokkos::DefaultExecutionSpace exec_space;
-        Kokkos::parallel_for("gpu_mode_b_refresh_nodes",
-                             Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec_space, 0, num_nodes),
-                             KOKKOS_LAMBDA(const int k) {
-            ModeBHostNode dst;
-            gpu_mode_b_pack_one_node(dst, src_nodes[k], src_ext[k]);
-            dst_nodes[k] = dst;
-        });
+        if(use_soa) {
+            Kokkos::parallel_for("gpu_mode_b_refresh_nodes_soa",
+                                 Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec_space, 0, num_nodes),
+                                 KOKKOS_LAMBDA(const int k) {
+                ModeBHostNode dst;
+                gpu_mode_b_pack_one_node_soa(dst, soa_v, k);
+                dst_nodes[k] = dst;
+            });
+        } else {
+            Kokkos::parallel_for("gpu_mode_b_refresh_nodes",
+                                 Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec_space, 0, num_nodes),
+                                 KOKKOS_LAMBDA(const int k) {
+                ModeBHostNode dst;
+                gpu_mode_b_pack_one_node(dst, src_nodes[k], src_ext[k]);
+                dst_nodes[k] = dst;
+            });
+        }
         exec_space.fence();
     } catch(const std::exception &e) {
         (void) topo_finalize_handle_exception("gpu_mode_b_refresh_nodes", e.what());

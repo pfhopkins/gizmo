@@ -268,11 +268,13 @@ static int tree_soa_layout_(int n, int suns_cap, int foreign_cap,
     PLACE_WALK(vs_dm,   Vec3<MyGravFloat>, n);
 #endif
 
-    /* Slab B: Build/drift-only fields (suns_backup right-sized to MaxNodes+1). */
-    PLACE_BUILD(suns_backup, int,         (size_t) suns_cap * 8ULL);
-    PLACE_BUILD(father,      int,         n);
-    PLACE_BUILD(hmax,        MyGravFloat, n);
-    PLACE_BUILD(divVmax,     MyGravFloat, n);
+    /* Slab B: Build/drift-only fields (suns_backup & hmax_per_type right-sized to MaxNodes+1). */
+    PLACE_BUILD(suns_backup,   int,         (size_t) suns_cap * 8ULL);
+    PLACE_BUILD(father,        int,         n);
+    PLACE_BUILD(hmax,          MyGravFloat, n);
+    PLACE_BUILD(divVmax,       MyGravFloat, n);
+    PLACE_BUILD(hmax_per_type, MyFloat,     (size_t) suns_cap * 6ULL);
+    if(out_soa) {out_soa->hmax_per_type_cap = suns_cap;}
 
     /* Slab C: Foreign-leaf identity sidecars (sized to AllocatedForeignNodes). */
     if(out_soa) {out_soa->foreign_leaf_cap = foreign_cap;}
@@ -517,6 +519,7 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
         if(old_suns_cap > 0 && old_suns_cap < suns_copy) {suns_copy = old_suns_cap;}
         if(new_suns_cap < suns_copy) {suns_copy = new_suns_cap;}
         GIZMO_SOA_COPY(suns_backup, (long) suns_copy * 8);
+        GIZMO_SOA_COPY(hmax_per_type, (long) suns_copy * 6);
     }
     /* foreign_leaf_* are deliberately NOT copied: they describe the previous import, which the
      * scatter overwrites for every slot it installs. */
