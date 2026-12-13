@@ -809,13 +809,9 @@ extern "C" int gpu_topnode_moment_resum(void)
 /* write-combining bursts instead of interleaving 20+ disjoint streams   */
 /* per node.                                                             */
 /* ===================================================================== */
-extern "C" void gpu_mirror_publish_imported_batch(struct gpu_gravity_tree_soa_t *m, int no_first,
-                                                  const struct LETNodeWire *recs, int n)
+static inline void gpu_mirror_publish_imported_batch_at(struct gpu_gravity_tree_soa_t *m, long k0, int fs0,
+                                                        const struct LETNodeWire *recs, int n)
 {
-    if(!m || !recs || n <= 0) {return;}
-    const long k0 = (long)(no_first - All.TreeNodeIndexBase);
-    const int fs0 = no_first - (All.TreeNodeIndexBase + MaxNodes);
-
     for(int q = 0; q < n; q++) {m->center[k0 + q] = recs[q].node.center;}
     for(int q = 0; q < n; q++) {m->len[k0 + q]    = recs[q].node.len;}
     GIZMO_TREE_MIRROR_PUT_MOMENTS_WITH(for(int q = 0; q < n; q++), k0 + q, recs[q].node, recs[q].extnode);
@@ -828,6 +824,22 @@ extern "C" void gpu_mirror_publish_imported_batch(struct gpu_gravity_tree_soa_t 
     for(int q = 0; q < n; q++) {m->foreign_leaf_type[fs0 + q] = recs[q].leaf_type;}
     for(int q = 0; q < n; q++) {m->foreign_leaf_zeta[fs0 + q] = recs[q].leaf_ags_zeta;}
     for(int q = 0; q < n; q++) {m->foreign_leaf_soft[fs0 + q] = recs[q].leaf_force_softening;}
+}
+
+extern "C" void gpu_mirror_publish_imported_batch(struct gpu_gravity_tree_soa_t *m, int no_first,
+                                                  const struct LETNodeWire *recs, int n)
+{
+    if(!m || !recs || n <= 0) {return;}
+    const long k0 = (long)(no_first - All.TreeNodeIndexBase);
+    const int fs0 = no_first - (All.TreeNodeIndexBase + MaxNodes);
+    gpu_mirror_publish_imported_batch_at(m, k0, fs0, recs, n);
+}
+
+extern "C" void gpu_mirror_publish_imported_batch_staged(struct gpu_gravity_tree_soa_t *stage, int stage_idx0,
+                                                         const struct LETNodeWire *recs, int n)
+{
+    if(!stage || !recs || n <= 0 || stage_idx0 < 0) {return;}
+    gpu_mirror_publish_imported_batch_at(stage, (long) stage_idx0, stage_idx0, recs, n);
 }
 
 /* One imported node into its mirror slot (k = no - tree_base) and identity slot (no - (tree_base + max_nodes)); the host install
