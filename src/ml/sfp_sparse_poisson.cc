@@ -1520,18 +1520,32 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
                     const double d0 = tp[0] - ar.tid[0], d1 = tp[1] - ar.tid[1], d2 = tp[2] - ar.tid[2];
                     const double d3 = tp[3] - ar.tid[3], d4 = tp[4] - ar.tid[4], d5 = tp[5] - ar.tid[5];
                     t_err_n[k] = sqrt(d0*d0 + d1*d1 + d2*d2 + 2.0*(d3*d3 + d4*d4 + d5*d5));
+                    if(!isfinite(t_pred_n[k]) || !isfinite(t_anch_n[k]) || !isfinite(t_err_n[k])) {p_tid = false;}
                 }
-                spp_sort_small(t_pred_n, SPP_N_HOLD);
-                spp_sort_small(t_anch_n, SPP_N_HOLD);
-                spp_sort_small(t_err_n,  SPP_N_HOLD);
-                const double t_med = t_anch_n[SPP_N_HOLD / 2];
-                /* Two-sided norm + componentwise Frobenius holdout bound (Codex v10 P1-3) */
-                if(t_med > 1.0e-30 &&
-                   (t_pred_n[SPP_N_HOLD / 2] < 0.35 * t_med ||
-                    t_pred_n[SPP_N_HOLD / 2] > 2.50 * t_med ||
-                    t_err_n[SPP_N_HOLD / 2]  > 0.75 * t_med)) {
-                    p_tid = false;
+                if(p_tid) {
+                    spp_sort_small(t_pred_n, SPP_N_HOLD);
+                    spp_sort_small(t_anch_n, SPP_N_HOLD);
+                    spp_sort_small(t_err_n,  SPP_N_HOLD);
+                    const double t_med = t_anch_n[SPP_N_HOLD / 2];
+                    /* Two-sided norm sanity check always (including near-zero reference tides);
+                     * strict componentwise Frobenius holdout gate whenever live physics or jerk
+                     * consumes tidal_tensorps (Codex V12 P0 + P2). */
+                    if(t_med > 1.0e-30) {
+                        if(t_pred_n[SPP_N_HOLD / 2] < 0.35 * t_med ||
+                           t_pred_n[SPP_N_HOLD / 2] > 2.50 * t_med
+#if defined(TIDAL_TIMESTEP_CRITERION) || defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) || \
+    defined(COMPUTE_JERK_IN_GRAVTREE) || defined(GALSF_SFR_TIDAL_HILL_CRITERION) || \
+    defined(GALSF_MERGER_STARCLUSTER_PARTICLES)
+                           || t_err_n[SPP_N_HOLD / 2] > 0.75 * t_med
+#endif
+                        ) {
+                            p_tid = false;
+                        }
+                    } else if(t_pred_n[SPP_N_HOLD / 2] > 1.0e-12) {
+                        p_tid = false;
+                    }
                 }
+                (void)t_err_n;
 #endif
 
                 bool p_sink = true;

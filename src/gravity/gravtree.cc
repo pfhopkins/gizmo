@@ -19,6 +19,9 @@
 #include "../declarations/gpu_rng.h"
 #include "./analytic_gravity.h"
 #include "../ml/shared_field_patches.h"
+#ifdef ML_NEURAL_POTENTIAL
+#include "../ml/ml_engine.h"
+#endif
 #include "gpu_topology_finalize.h"   /* gpu_tree_alloc_bytes: the Hermite ghost table is SharedSpace */
 #include <vector>
 #include <algorithm>
@@ -579,6 +582,14 @@ gravity_walk_attempt:
             }
 #endif
             if(NextParticle >= (int)ActiveParticleList.size()) {ndone_flag = 1;} else {ndone_flag = 0;} /* figure out if we are done with the particular active set here */
+#if defined(ML_NEURAL_POTENTIAL) && (defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP))
+            /* True idle-rank GPU harvesting (V12): on multi-rank GPU builds, when this rank finishes
+             * the final Ewald gravity pass on a substantial step and is about to block in MPI_Allreduce
+             * waiting for slower ranks, dispatch a bounded (<=12-step) quantum on the secondary stream. */
+            if(ndone_flag && NTask > 1 && Ewald_iter == ewald_max && GlobNumForceUpdate >= 4096) {
+                ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_TREEWAIT);
+            }
+#endif
             tstart = my_second();
             MPI_Allreduce(&ndone_flag, &ndone, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD); /* call an allreduce to figure out if all tasks are also done here, otherwise we need to iterate */
             tend = my_second(); timewait2 += timediff(tstart, tend);

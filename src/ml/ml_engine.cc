@@ -84,7 +84,8 @@ static Kokkos::View<double*[ML_MLP_NPARAMS], ExecSpace> g_dev_adam_m;    /* [ML_
 static Kokkos::View<double*[ML_MLP_NPARAMS], ExecSpace> g_dev_adam_v;    /* [ML_ENGINE_MAX_SLOTS][ML_MLP_NPARAMS] */
 static Kokkos::View<double*[ML_MLP_NPARAMS], ExecSpace> g_dev_pgrad;     /* [ML_ENG_N_TEAMS][ML_MLP_NPARAMS] partial grads */
 static Kokkos::View<int*, ExecSpace>                  g_dev_adam_t;      /* [ML_ENGINE_MAX_SLOTS] */
-static Kokkos::View<double*, Kokkos::SharedSpace>     g_shared_holdout;  /* [2]: [0]=rel_err, [1]=pass_flag */
+static Kokkos::View<double*, ExecSpace>               g_dev_holdout;     /* [2]: [0]=rel_err, [1]=pass_flag (device) */
+static Kokkos::View<double*, GIZMO_KOKKOS_PINNED_HOST_SPACE> g_host_holdout; /* [2] pinned async D2H (zero UVM!) */
 static Kokkos::View<MLNeuralPotential*, GIZMO_KOKKOS_PINNED_HOST_SPACE> g_host_models_mirror; /* [ML_ENGINE_MAX_SLOTS] */
 static Kokkos::View<MLForceSample*, GIZMO_KOKKOS_PINNED_HOST_SPACE>     g_host_samples_stage; /* pinned async H2D staging */
 static Kokkos::View<MLNeuralPotential, GIZMO_KOKKOS_PINNED_HOST_SPACE>  g_host_init_stage;    /* pinned async H2D staging */
@@ -238,7 +239,8 @@ void ml_engine_init(void)
     g_dev_adam_v         = Kokkos::View<double*[ML_MLP_NPARAMS], ExecSpace>("ml_eng_adam_v", ML_ENGINE_MAX_SLOTS);
     g_dev_pgrad          = Kokkos::View<double*[ML_MLP_NPARAMS], ExecSpace>("ml_eng_pgrad", ML_ENG_N_TEAMS);
     g_dev_adam_t         = Kokkos::View<int*, ExecSpace>("ml_eng_adam_t", ML_ENGINE_MAX_SLOTS);
-    g_shared_holdout     = Kokkos::View<double*, Kokkos::SharedSpace>("ml_eng_holdout", 2);
+    g_dev_holdout        = Kokkos::View<double*, ExecSpace>("ml_eng_dev_holdout", 2);
+    g_host_holdout       = Kokkos::View<double*, GIZMO_KOKKOS_PINNED_HOST_SPACE>("ml_eng_host_holdout", 2);
     g_host_models_mirror = Kokkos::View<MLNeuralPotential*, GIZMO_KOKKOS_PINNED_HOST_SPACE>("ml_eng_host_mirror", ML_ENGINE_MAX_SLOTS);
     g_host_samples_stage = Kokkos::View<MLForceSample*, GIZMO_KOKKOS_PINNED_HOST_SPACE>("ml_eng_host_samples_stage", ML_ENGINE_MAX_SAMPLES);
     g_host_init_stage    = Kokkos::View<MLNeuralPotential, GIZMO_KOKKOS_PINNED_HOST_SPACE>("ml_eng_host_init_stage");
@@ -261,8 +263,9 @@ void ml_engine_init(void)
     Kokkos::deep_copy(g_dev_adam_m, 0.0);
     Kokkos::deep_copy(g_dev_adam_v, 0.0);
     Kokkos::deep_copy(g_dev_adam_t, 0);
-    g_shared_holdout(0) = 1.0e30;
-    g_shared_holdout(1) = 0.0;
+    g_host_holdout(0) = 1.0e30;
+    g_host_holdout(1) = 0.0;
+    Kokkos::deep_copy(g_dev_holdout, g_host_holdout);
 
     g_pending_slot = -1;
     g_job_inflight = false;
@@ -287,7 +290,8 @@ void ml_engine_release_device_pools(void)
     g_dev_adam_v         = Kokkos::View<double*[ML_MLP_NPARAMS], ExecSpace>();
     g_dev_pgrad          = Kokkos::View<double*[ML_MLP_NPARAMS], ExecSpace>();
     g_dev_adam_t         = Kokkos::View<int*, ExecSpace>();
-    g_shared_holdout     = Kokkos::View<double*, Kokkos::SharedSpace>();
+    g_dev_holdout        = Kokkos::View<double*, ExecSpace>();
+    g_host_holdout       = Kokkos::View<double*, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
     g_host_models_mirror = Kokkos::View<MLNeuralPotential*, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
     g_host_samples_stage = Kokkos::View<MLForceSample*, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
     g_host_init_stage    = Kokkos::View<MLNeuralPotential, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
@@ -370,11 +374,12 @@ bool ml_engine_dispatch_idle_tasks(int phase_id)
         }
     }
 
-    /* Phase-aware bounded step quantum: shorter host phases (TIMESTEP) execute a small
-     * multi-SM quantum (~0.3 ms) and re-queue remaining steps; longer host phases
+    /* Phase-aware bounded step quantum: shorter host phases (TREEWAIT/TIMESTEP) execute a small
+     * multi-SM quantum (<0.5 ms) and re-queue remaining steps; longer host phases
      * (DOMAIN/TREEBUILD) run up to 60 steps (~1.0-1.5 ms on 16 SMs) without leaking into gravity. */
     MlQueuedTask &qt = g_queued_tasks[pick];
-    const int phase_cap = (phase_id == ML_IDLE_PHASE_TIMESTEP) ? 20 : 60;
+    const int phase_cap = (phase_id == ML_IDLE_PHASE_TREEWAIT) ? 12
+                        : ((phase_id == ML_IDLE_PHASE_TIMESTEP) ? 20 : 60);
     const int run_steps = std::min(qt.n_adam_steps, phase_cap);
     const int rem_steps = qt.n_adam_steps - run_steps;
     const bool ok = ml_engine_submit_async_train(
@@ -438,7 +443,7 @@ bool ml_engine_poll_and_publish(void)
     const int dst_buf = g_pending_buf;
     g_pending_slot = -1;
 
-    const double hold_err = g_shared_holdout(0);
+    const double hold_err = g_host_holdout(0);
     const bool finite_err = std::isfinite(hold_err);
     if(slot >= 0 && slot < ML_ENGINE_MAX_SLOTS && finite_err) {
         /* Commit candidate metadata only after verified finite completion */
@@ -452,7 +457,7 @@ bool ml_engine_poll_and_publish(void)
         g_cand_initialized[slot] = 0;
     }
 
-    const bool passed = (g_shared_holdout(1) > 0.5 && finite_err && hold_err <= g_pending_holdout_tol);
+    const bool passed = (g_host_holdout(1) > 0.5 && finite_err && hold_err <= g_pending_holdout_tol);
     if(passed && slot >= 0 && slot < ML_ENGINE_MAX_SLOTS) {
         g_active_buf[slot] = dst_buf;
         auto sub_dev  = Kokkos::subview(g_dev_models, slot, dst_buf);
@@ -548,7 +553,7 @@ bool ml_engine_submit_async_train(int slot_id,
     auto d_v = g_dev_adam_v;
     auto d_pgrad = g_dev_pgrad;
     auto d_t = g_dev_adam_t;
-    auto s_hold = g_shared_holdout;
+    auto d_hold = g_dev_holdout;
 
     if(!continue_weights) {
         MLNeuralPotential &init_m = g_host_init_stage();
@@ -674,10 +679,12 @@ bool ml_engine_submit_async_train(int slot_id,
             d_models(slot_id, dst_buf).holdout_rel_err = rel_err;
             d_models(slot_id, dst_buf).valid = ok;
             if(ok) {d_models(slot_id, dst_buf).generation += 1;}
-            s_hold(0) = rel_err;
-            s_hold(1) = ok ? 1.0 : 0.0;
+            d_hold(0) = rel_err;
+            d_hold(1) = ok ? 1.0 : 0.0;
         });
     });
+    /* Async D2H to pinned host memory on the training stream before recording completion event (zero UVM). */
+    Kokkos::deep_copy(*g_train_space, g_host_holdout, g_dev_holdout);
 
     if(g_event_created && g_train_event.record(*g_train_space) == 0) {
         g_job_completed_sync = false;

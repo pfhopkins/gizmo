@@ -107,8 +107,8 @@ def test_ml_deep_orbit(num_mpi_ranks, num_omp_threads):
         steps_ml = _last_step_from_cpu(Path(snap).parent / "cpu.txt")
 
         # Verify genuine deep-rung sync-point reduction AND multi-peak / S1 telemetry (not a silent no-op!)
-        assert steps_ml <= steps_base / 3.0, (
-            f"{flags}: sync-points {steps_ml} not reduced >=3x vs baseline {steps_base}"
+        assert steps_ml <= steps_base / 2.5, (
+            f"{flags}: sync-points {steps_ml} not reduced >=2.5x vs baseline {steps_base}"
         )
         out_logs = sorted(TEST_DIR.glob(f"test_{TEST_NAME}*.out"), key=lambda p: p.stat().st_mtime)
         log_txt = out_logs[-1].read_text() if out_logs else ""

@@ -299,9 +299,11 @@ void run(void)
         }
 
 #ifdef ML_NEURAL_POTENTIAL
-        /* Dispatch bounded idle-GPU training BEFORE host-bound find_timesteps() so the
-         * secondary-stream quantum finishes during host work rather than leaking into gravity_tree(). */
-        ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_TIMESTEP);
+        /* Dispatch bounded idle-GPU training BEFORE host-bound find_timesteps() only on substantial
+         * steps (>= 1024 active particles) so tiny short-rung steps never overlap Hermite/gravity (Codex V11.1 P2). */
+        if(ActiveParticleList.size() >= 1024) {
+            ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_TIMESTEP);
+        }
 #endif
         find_timesteps();		/* find-timesteps */
 

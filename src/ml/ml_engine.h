@@ -227,7 +227,8 @@ enum MlIdlePhase : int {
     ML_IDLE_PHASE_DOMAIN    = 0,
     ML_IDLE_PHASE_TREEBUILD = 1,
     ML_IDLE_PHASE_TIMESTEP  = 2,
-    ML_IDLE_PHASE_EXPLICIT  = 3
+    ML_IDLE_PHASE_EXPLICIT  = 3,
+    ML_IDLE_PHASE_TREEWAIT  = 4
 };
 
 /* Enqueue a bounded training task for slot_id (0..ML_ENGINE_MAX_SLOTS-1) without launching
