@@ -3347,8 +3347,6 @@ struct GhostStridePlan {
     int    async_n_recv_req = 0;
     int    async_tot_recv = 0;
     int    async_local_aborted = 0;
-    int    async_stage_send_host = 0;
-    int    async_stage_recv_host = 0;
 };
 /* Shared retained pinned host & device wire staging buffers (capped at 64 MiB each; shared
  * across g_stride_plan and g_corridor_plan so pinned/HBM wire memory is never duplicated). */
@@ -3589,8 +3587,6 @@ static void gx_plan_clear_single(GhostStridePlan &plan, int &dev_fenced)
         plan.async_n_recv_req = 0;
         plan.async_tot_recv = 0;
         plan.async_local_aborted = 0;
-        plan.async_stage_send_host = 0;
-        plan.async_stage_recv_host = 0;
     }
     plan.valid = 0;
     plan.n_classes = 0;
@@ -4836,36 +4832,18 @@ int ghost_refresh_stride_plan_async_prepare_send(int max_class, size_t rb,
                         || !g_stride_plan.d_recv_flat[c_idx])) {
         return 0;
     }
-    /* Match gx_plan_run_impl's discrete-GPU small-message pinned-host staging threshold:
-     * small overlapped substep transfers (<= 128 KiB) pay lower latency via single batched
-     * pinned-host DMA + host MPI than Slingshot-11 GPU-direct per-peer registration, while
-     * keeping pack_device/unpack_device on GPU (zero host HBM faults). */
-    static constexpr size_t GX_ASYNC_HOST_STAGE_MAX_BYTES = 128ULL * 1024ULL;
-    const bool discrete_gpu = !gizmo_gpu_memory_is_host_coherent();
-    const bool stage_send_host = discrete_gpu && (g_plan_bufs.send_pinned != 0)
-                                 && (g_plan_bufs.send_buf != nullptr)
-                                 && (tot_send > 0)
-                                 && ((size_t)tot_send * rb <= GX_ASYNC_HOST_STAGE_MAX_BYTES)
-                                 && (g_plan_bufs.send_cap >= (size_t)tot_send * rb);
-    const bool stage_recv_host = discrete_gpu && (g_plan_bufs.recv_pinned != 0)
-                                 && (g_plan_bufs.recv_buf != nullptr)
-                                 && (tot_recv > 0)
-                                 && ((size_t)tot_recv * rb <= GX_ASYNC_HOST_STAGE_MAX_BYTES)
-                                 && (g_plan_bufs.recv_cap >= (size_t)tot_recv * rb);
-
     if(d_send_slots_out) {*d_send_slots_out = g_stride_plan.d_send_flat[c_idx];}
     if(d_send_buf_out)   {*d_send_buf_out   = g_plan_bufs.d_send_buf;}
     if(tot_send_out)     {*tot_send_out     = tot_send;}
 
     const auto &roff = g_stride_plan.recv_peer_off[c_idx];
     const int tag = 27400 + (int)(g_stride_plan.seq++ & 63u);
-    char *const mpi_recv_base = stage_recv_host ? g_plan_bufs.recv_buf : recv_buf;
     MPI_Request *reqs = g_stride_plan.reqs.data();
     int n_req = 0;
     for(int p = 0; p < n_peers; p++) {
         const int nr = roff[(size_t)p + 1] - roff[(size_t)p];
         if(nr > 0) {
-            MPI_Irecv(mpi_recv_base + (size_t)roff[(size_t)p] * rb, (int)((size_t)nr * rb), MPI_BYTE,
+            MPI_Irecv(recv_buf + (size_t)roff[(size_t)p] * rb, (int)((size_t)nr * rb), MPI_BYTE,
                       g_stride_plan.peers[(size_t)p].peer, tag, MPI_COMM_WORLD, &reqs[n_req++]);
         }
     }
@@ -4875,8 +4853,6 @@ int ghost_refresh_stride_plan_async_prepare_send(int max_class, size_t rb,
     g_stride_plan.async_recv_buf = recv_buf;
     g_stride_plan.async_tot_recv = tot_recv;
     g_stride_plan.async_n_recv_req = n_req;
-    g_stride_plan.async_stage_send_host = stage_send_host ? 1 : 0;
-    g_stride_plan.async_stage_recv_host = stage_recv_host ? 1 : 0;
     g_stride_plan.async_prepared = 1;
     return 1;
 }
@@ -4888,8 +4864,6 @@ int ghost_refresh_stride_plan_begin_async(int max_class, size_t rb, int local_ab
     const int c_idx = g_stride_plan.async_c_idx;
     const int tag = g_stride_plan.async_tag;
     const size_t record_bytes = g_stride_plan.async_rb;
-    const int stage_send_host = g_stride_plan.async_stage_send_host;
-    g_stride_plan.async_stage_send_host = 0;
     const int expected_class = IMAX(0, IMIN(max_class, g_stride_plan.n_classes - 1));
     if(expected_class != c_idx || rb != record_bytes) {
         gizmo_request_controlled_stop(90009004, "transport ghost send did not match preposted receives",
@@ -4902,28 +4876,17 @@ int ghost_refresh_stride_plan_begin_async(int max_class, size_t rb, int local_ab
     const int n_peers = (int)g_stride_plan.peers.size();
     const auto &soff = g_stride_plan.send_peer_off[c_idx];
     const int tot_send = soff[(size_t)n_peers];
-    if(!local_aborted && tot_send > 0 && stage_send_host) {
-        if(!gizmo_gpu_copy_from_device_staged(g_plan_bufs.send_buf, g_plan_bufs.d_send_buf,
-                                              (size_t)tot_send * record_bytes)) {
-            if(gizmo_controlled_stop_local_reason() == NULL) {
-                gizmo_request_controlled_stop(90009001, "ghost_refresh_stride_plan_begin_async: pinned D2H stage failed",
-                                              __FILE__, __LINE__, __FUNCTION__);
-            }
-            local_aborted = 1;
-        }
-    }
     MPI_Request *reqs = g_stride_plan.reqs.data();
     int n_req = g_stride_plan.async_n_recv_req;
     if(tot_send > 0) {
         static char abort_dummy_byte = 0;
-        char *const send_base = stage_send_host ? g_plan_bufs.send_buf : g_plan_bufs.d_send_buf;
         for(int p = 0; p < n_peers; p++) {
             const int ns = soff[(size_t)p + 1] - soff[(size_t)p];
             if(ns > 0) {
                 const int nbytes = local_aborted ? 0 : (int)((size_t)ns * record_bytes);
                 void *const send_ptr = local_aborted
                     ? (void *)&abort_dummy_byte
-                    : (void *)(send_base + (size_t)soff[(size_t)p] * record_bytes);
+                    : (void *)(g_plan_bufs.d_send_buf + (size_t)soff[(size_t)p] * record_bytes);
                 MPI_Isend(send_ptr, nbytes, MPI_BYTE,
                           g_stride_plan.peers[(size_t)p].peer, tag, MPI_COMM_WORLD, &reqs[n_req++]);
             }
@@ -4953,16 +4916,13 @@ int ghost_refresh_stride_plan_finish_async(const struct ghost_compact_record *re
     const int n_recv_req     = g_stride_plan.async_n_recv_req;
     const int tot_recv       = g_stride_plan.async_tot_recv;
     char *const recv_buf     = g_stride_plan.async_recv_buf;
-    const bool stage_recv_host = (g_stride_plan.async_stage_recv_host != 0);
     const bool local_aborted = (g_stride_plan.async_local_aborted != 0)
                             || (gizmo_controlled_stop_local_reason() != NULL);
-    g_stride_plan.async_pending         = 0;
-    g_stride_plan.async_n_req           = 0;
-    g_stride_plan.async_n_recv_req      = 0;
-    g_stride_plan.async_tot_recv        = 0;
-    g_stride_plan.async_local_aborted   = 0;
-    g_stride_plan.async_stage_send_host = 0;
-    g_stride_plan.async_stage_recv_host = 0;
+    g_stride_plan.async_pending       = 0;
+    g_stride_plan.async_n_req         = 0;
+    g_stride_plan.async_n_recv_req    = 0;
+    g_stride_plan.async_tot_recv      = 0;
+    g_stride_plan.async_local_aborted = 0;
 
     MPI_Request *reqs     = g_stride_plan.reqs.data();
     MPI_Status  *statuses = g_stride_plan.statuses.data();
@@ -4985,27 +4945,15 @@ int ghost_refresh_stride_plan_finish_async(const struct ghost_compact_record *re
     }
     if(!rec || tot_recv <= 0) {return 1;}
     const int *rflat = g_stride_plan.recv_flat[c_idx].data();
-    if(rec->unpack_device) {
-        bool dev_ready = true;
-        if(stage_recv_host) {
-            if(g_plan_bufs.last_device_recv == recv_buf) {
-                int fenced = 0;
-                if(!gx_stride_fence_device_safe(fenced)) {return 1;}
-            }
-            if(!gizmo_gpu_copy_to_device_staged(recv_buf, g_plan_bufs.recv_buf, (size_t)tot_recv * rb)) {
-                dev_ready = false;
-            }
-        }
-        if(dev_ready && rec->unpack_device(g_stride_plan.d_recv_flat[c_idx], recv_buf,
-                                           tot_recv, rb, rflat, c_idx)) {
-            g_plan_bufs.last_device_recv = recv_buf;
-            return 1;
-        }
+    if(rec->unpack_device
+       && rec->unpack_device(g_stride_plan.d_recv_flat[c_idx], recv_buf,
+                             tot_recv, rb, rflat, c_idx)) {
+        g_plan_bufs.last_device_recv = recv_buf;
+        return 1;
     }
-    /* Device unpack declined after MPI_Waitall: if data landed in d_recv_buf, stage D2H safely. */
+    /* Device unpack declined after MPI_Waitall landed into d_recv_buf: stage D2H safely. */
     char *rbuf = g_plan_bufs.recv_buf;
-    if(!stage_recv_host
-       && !gizmo_gpu_copy_from_device_staged(rbuf, recv_buf, (size_t)tot_recv * rb)) {
+    if(!gizmo_gpu_copy_from_device_staged(rbuf, recv_buf, (size_t)tot_recv * rb)) {
         return 1;
     }
     if(rec->unpack_batch && rec->unpack_batch(rflat, rbuf, tot_recv, rb)) {

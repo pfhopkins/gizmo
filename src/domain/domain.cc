@@ -4689,37 +4689,6 @@ void domain_exchange(void)
   const unsigned long long cap_min = s_exch_cap_min;
   if(!any_staged)
     {
-      /* On discrete-HBM GPUs (managed P[]/CellP[] without hardware host coherence, e.g. Frontier MI250X),
-       * stage non-blocking MPI receives into contiguous host buffers and stream them to HBM in one
-       * batched pinned H2D transfer, avoiding Cray MPICH GTL managed-pointer bounce/XNACK faults across
-       * hundreds of concurrent peer receives. Falls back cleanly to direct receive under host memory pressure. */
-      struct particle_data *recvPart = NULL;
-      struct gas_cell_data *recvGas  = NULL;
-      const long count_get_other = count_get - count_get_gas;
-      if(count_get > 0 && gizmo_particle_storage_device_reads_in_place() != 0
-         && gizmo_gpu_is_host_backend() == 0 && gizmo_gpu_memory_is_host_coherent() == 0)
-        {
-          const size_t recv_p_bytes = (size_t) count_get * sizeof(struct particle_data);
-          const size_t recv_g_bytes = (size_t) count_get_gas * sizeof(struct gas_cell_data);
-          const size_t recv_need = gizmo_mymalloc_rounded_size(recv_p_bytes)
-                                 + (count_get_gas > 0 ? gizmo_mymalloc_rounded_size(recv_g_bytes) : 0ULL);
-          if(recv_need <= FreeBytes / 2 && gizmo_alloc_fits_this_rank(recv_need, 2))
-            {
-              recvPart = (struct particle_data *) mymalloc("dom_recv_P", recv_p_bytes);
-              if(count_get_gas > 0)
-                {recvGas = (struct gas_cell_data *) mymalloc("dom_recv_C", recv_g_bytes);}
-            }
-        }
-      auto dst_p_gas = [&](int r) -> struct particle_data * {
-          return recvPart ? (recvPart + (offset_recv_gas[r] - offset_recv_gas[0])) : (P + offset_recv_gas[r]);
-      };
-      auto dst_c_gas = [&](int r) -> struct gas_cell_data * {
-          return recvGas ? (recvGas + (offset_recv_gas[r] - offset_recv_gas[0])) : (CellP + offset_recv_gas[r]);
-      };
-      auto dst_p_oth = [&](int r) -> struct particle_data * {
-          return recvPart ? (recvPart + count_get_gas + (offset_recv[r] - offset_recv[0])) : (P + offset_recv[r]);
-      };
-
       /* Bounded-window non-blocking peer exchange: symmetric shift windows overlap up to
        * shift_window partner transfers concurrently while preserving exact tag/peer matching. Any rare
        * single-pair message exceeding the agreed single-call byte cap falls back to chunked Sendrecv.
@@ -4770,10 +4739,10 @@ void domain_exchange(void)
           for(int sh = s0; sh < s1; sh++)
             {
               const int src = (ThisTask - sh + NTask) % NTask;
-              post_irecv(dst_p_gas(src),               (size_t) count_recv_gas[src] * sizeof(struct particle_data), src, TAG_PDATA_GAS);
-              post_irecv(dst_c_gas(src),               (size_t) count_recv_gas[src] * sizeof(struct gas_cell_data), src, TAG_GASDATA);
+              post_irecv(P + offset_recv_gas[src],     (size_t) count_recv_gas[src] * sizeof(struct particle_data), src, TAG_PDATA_GAS);
+              post_irecv(CellP + offset_recv_gas[src], (size_t) count_recv_gas[src] * sizeof(struct gas_cell_data), src, TAG_GASDATA);
               post_irecv(Key + offset_recv_gas[src],   (size_t) count_recv_gas[src] * sizeof(peanokey),             src, TAG_KEY_GAS);
-              post_irecv(dst_p_oth(src),               (size_t) count_recv[src]     * sizeof(struct particle_data), src, TAG_PDATA);
+              post_irecv(P + offset_recv[src],         (size_t) count_recv[src]     * sizeof(struct particle_data), src, TAG_PDATA);
               post_irecv(Key + offset_recv[src],       (size_t) count_recv[src]     * sizeof(peanokey),             src, TAG_KEY);
             }
           for(int sh = s0; sh < s1; sh++)
@@ -4803,12 +4772,12 @@ void domain_exchange(void)
                   const size_t rg_p = (size_t) count_recv_gas[target] * sizeof(struct particle_data);
                   if(sg_p > max_nb_bytes || rg_p > max_nb_bytes)
                     {MPI_Sizelimited_Sendrecv(sendPart + offset_gas[target], sg_p > max_nb_bytes ? sg_p : 0, MPI_BYTE, target, TAG_PDATA_GAS,
-                                              dst_p_gas(target),             rg_p > max_nb_bytes ? rg_p : 0, MPI_BYTE, target, TAG_PDATA_GAS, MPI_COMM_WORLD, MPI_STATUS_IGNORE);}
+                                              P + offset_recv_gas[target],   rg_p > max_nb_bytes ? rg_p : 0, MPI_BYTE, target, TAG_PDATA_GAS, MPI_COMM_WORLD, MPI_STATUS_IGNORE);}
                   const size_t sg_c = (size_t) count_gas[target] * sizeof(struct gas_cell_data);
                   const size_t rg_c = (size_t) count_recv_gas[target] * sizeof(struct gas_cell_data);
                   if(sg_c > max_nb_bytes || rg_c > max_nb_bytes)
-                    {MPI_Sizelimited_Sendrecv(sendGas + offset_gas[target],  sg_c > max_nb_bytes ? sg_c : 0, MPI_BYTE, target, TAG_GASDATA,
-                                              dst_c_gas(target),             rg_c > max_nb_bytes ? rg_c : 0, MPI_BYTE, target, TAG_GASDATA, MPI_COMM_WORLD, MPI_STATUS_IGNORE);}
+                    {MPI_Sizelimited_Sendrecv(sendGas + offset_gas[target],   sg_c > max_nb_bytes ? sg_c : 0, MPI_BYTE, target, TAG_GASDATA,
+                                              CellP + offset_recv_gas[target], rg_c > max_nb_bytes ? rg_c : 0, MPI_BYTE, target, TAG_GASDATA, MPI_COMM_WORLD, MPI_STATUS_IGNORE);}
                   const size_t sg_k = (size_t) count_gas[target] * sizeof(peanokey);
                   const size_t rg_k = (size_t) count_recv_gas[target] * sizeof(peanokey);
                   if(sg_k > max_nb_bytes || rg_k > max_nb_bytes)
@@ -4818,7 +4787,7 @@ void domain_exchange(void)
                   const size_t ro_p = (size_t) count_recv[target] * sizeof(struct particle_data);
                   if(so_p > max_nb_bytes || ro_p > max_nb_bytes)
                     {MPI_Sizelimited_Sendrecv(sendPart + offset[target], so_p > max_nb_bytes ? so_p : 0, MPI_BYTE, target, TAG_PDATA,
-                                              dst_p_oth(target),         ro_p > max_nb_bytes ? ro_p : 0, MPI_BYTE, target, TAG_PDATA, MPI_COMM_WORLD, MPI_STATUS_IGNORE);}
+                                              P + offset_recv[target],   ro_p > max_nb_bytes ? ro_p : 0, MPI_BYTE, target, TAG_PDATA, MPI_COMM_WORLD, MPI_STATUS_IGNORE);}
                   const size_t so_k = (size_t) count[target] * sizeof(peanokey);
                   const size_t ro_k = (size_t) count_recv[target] * sizeof(peanokey);
                   if(so_k > max_nb_bytes || ro_k > max_nb_bytes)
@@ -4827,35 +4796,6 @@ void domain_exchange(void)
                 }
             }
         }
-
-      if(recvPart)
-        {
-          struct gizmo_gpu_copy_region regs[3];
-          int nreg = 0;
-          if(count_get_gas > 0)
-            {
-              regs[nreg++] = {P + offset_recv_gas[0],     recvPart, (size_t) count_get_gas * sizeof(struct particle_data)};
-              regs[nreg++] = {CellP + offset_recv_gas[0], recvGas,  (size_t) count_get_gas * sizeof(struct gas_cell_data)};
-            }
-          if(count_get_other > 0)
-            {
-              regs[nreg++] = {P + offset_recv[0], recvPart + count_get_gas, (size_t) count_get_other * sizeof(struct particle_data)};
-            }
-          if(nreg > 0 && !gizmo_gpu_copy_to_device_staged_batch(regs, nreg))
-            {
-              if(gizmo_controlled_stop_local_reason() == NULL)
-                {
-                  gizmo_request_controlled_stop(90032003,
-                      "domain_exchange: batched H2D upload of received particles failed",
-                      __FILE__, __LINE__, __FUNCTION__);
-                }
-            }
-          if(recvGas) {myfree(recvGas);}
-          myfree(recvPart);
-        }
-      /* Drain any rank-local batched H2D failure collectively before publishing NumPart/N_gas
-       * or running single_star_xfer_finish() on received slots (entered uniformly by all ranks when !any_staged). */
-      gizmo_exit_bad_stop_if_requested("domain_exchange:recv_h2d");
     }
   else
 #endif
