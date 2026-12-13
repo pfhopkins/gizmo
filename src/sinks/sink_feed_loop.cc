@@ -120,52 +120,55 @@ void SinkFeedSpec::populate_device_context(const neighbor_loop_args& args,
     Aux *aux = nlr_aux<SinkFeedSpec>(args);
     const int N = args.num_active;
     if(N > 0) {
-        SinkFeedLocalIn *uvm = (SinkFeedLocalIn *)
-            gizmo_gpu_alloc_shared((size_t) N * sizeof(SinkFeedLocalIn), NULL);
-        if(!uvm) {
-            ctx.populate_failed = 1;
-            char msg[256];
-            snprintf(msg, sizeof(msg),
-                     "sink feedback: could not stage %d active sinks (%.1f MB); "
-                     "no accretion or feedback is applied",
-                     N, (double)((size_t) N * sizeof(SinkFeedLocalIn)) / (1024.0 * 1024.0));
-            gizmo_request_controlled_stop(7730, msg, __FILE__, __LINE__, __FUNCTION__);
-            return;
+        if(ctx.host_only) {
+            /* Mode B host path: read host_locals directly with zero UVM alloc/cudaFree. */
+            ctx.per_active_local = aux->host_locals;
+        } else {
+            SinkFeedLocalIn *uvm = (SinkFeedLocalIn *)
+                gizmo_gpu_alloc_shared((size_t) N * sizeof(SinkFeedLocalIn), NULL);
+            if(!uvm) {
+                ctx.populate_failed = 1;
+                char msg[256];
+                snprintf(msg, sizeof(msg),
+                         "sink feedback: could not stage %d active sinks (%.1f MB); "
+                         "no accretion or feedback is applied",
+                         N, (double)((size_t) N * sizeof(SinkFeedLocalIn)) / (1024.0 * 1024.0));
+                gizmo_request_controlled_stop(7730, msg, __FILE__, __LINE__, __FUNCTION__);
+                return;
+            }
+            std::memcpy(uvm, aux->host_locals, N * sizeof(SinkFeedLocalIn));
+            ctx.per_active_local = uvm;
         }
-        std::memcpy(uvm, aux->host_locals, N * sizeof(SinkFeedLocalIn));
-        ctx.per_active_local = uvm;
     }
 
 #ifdef SINGLE_STAR_MERGE_AWAY_CLOSE_BINARIES
-    /* binary_merge_eligible is sized ctx.num_total — same index space as
-     * ctx.P[j]. Covers local + imported-ghost slots (Mode-A ghost-import
-     * appends ghosts to global P[] BEFORE this hook runs). Gated
-     * INDEPENDENTLY of args.num_active: Mode-B-remote responder ranks
-     * with N==0 still walk this rank's local pool for peer queries and
-     * load_neighbor reads dctx.binary_merge_eligible[j]. The fill loop
-     * uses global P[j] (not ctx.P[j]) to remain consistent with
-     * is_star_eligible_for_binary_merge_away(j), which itself reads
-     * global P[j]. Mode-A post-import invariant (NumPart == ctx.num_total,
-     * P grown to include ghosts) guarantees safety. */
-    const int n_total = ctx.num_total;
-    if(n_total > 0) {
-        unsigned char *elig = (unsigned char *)
-            gizmo_gpu_alloc_shared((size_t) n_total * sizeof(unsigned char), NULL);
-        if(!elig) {
-            ctx.populate_failed = 1;
-            char msg[256];
-            snprintf(msg, sizeof(msg),
-                     "sink feedback: could not stage the binary-merge eligibility "
-                     "flags for %d particles (%.1f MB)",
-                     n_total, (double) n_total / (1024.0 * 1024.0));
-            gizmo_request_controlled_stop(7730, msg, __FILE__, __LINE__, __FUNCTION__);
-            return;
+    /* Host-only Mode B evaluates is_star_eligible_for_binary_merge_away(j) inline
+     * in load_neighbor for Type==5 candidates (O(N_sink_cands) instead of O(NumPart)).
+     * Device paths stage the eligibility byte array in parallel. */
+    if(!ctx.host_only) {
+        const int n_total = ctx.num_total;
+        if(n_total > 0) {
+            unsigned char *elig = (unsigned char *)
+                gizmo_gpu_alloc_shared((size_t) n_total * sizeof(unsigned char), NULL);
+            if(!elig) {
+                ctx.populate_failed = 1;
+                char msg[256];
+                snprintf(msg, sizeof(msg),
+                         "sink feedback: could not stage the binary-merge eligibility "
+                         "flags for %d particles (%.1f MB)",
+                         n_total, (double) n_total / (1024.0 * 1024.0));
+                gizmo_request_controlled_stop(7730, msg, __FILE__, __LINE__, __FUNCTION__);
+                return;
+            }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) n_total))
+#endif
+            for(int j = 0; j < n_total; j++) {
+                elig[j] = (P[j].Type == 5
+                           && is_star_eligible_for_binary_merge_away(j)) ? 1 : 0;
+            }
+            ctx.binary_merge_eligible = elig;
         }
-        for(int j = 0; j < n_total; j++) {
-            elig[j] = (P[j].Type == 5
-                       && is_star_eligible_for_binary_merge_away(j)) ? 1 : 0;
-        }
-        ctx.binary_merge_eligible = elig;
     }
 #endif
 }
@@ -173,12 +176,12 @@ void SinkFeedSpec::populate_device_context(const neighbor_loop_args& args,
 void SinkFeedSpec::cleanup_device_context(const neighbor_loop_args& /*args*/,
                                            DeviceContext& ctx)
 {
-    /* Free each pointer independently; null after free so a second
-     * cleanup (defensive — runner only invokes cleanup once per dispatch)
-     * would be a no-op. */
+    /* Free only device-staged allocations; host_only aliases aux->host_locals. */
     if(ctx.per_active_local) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(
-            const_cast<SinkFeedLocalIn *>(ctx.per_active_local));
+        if(!ctx.host_only) {
+            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(
+                const_cast<SinkFeedLocalIn *>(ctx.per_active_local));
+        }
         ctx.per_active_local = nullptr;
     }
 #ifdef SINGLE_STAR_MERGE_AWAY_CLOSE_BINARIES

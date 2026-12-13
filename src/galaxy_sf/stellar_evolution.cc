@@ -388,13 +388,18 @@ void particle2in_addFB_ageTracer(struct addFB_evaluate_data_in_ *in, int i)
 
 
 /* whether the SNe from a stellar population of this age are Ia (=1) or core-collapse (=0): matches the rates above */
-int SNe_are_type_Ia(double t_gyr)
+double SNe_core_collapse_max_age_Gyr()
 {
 #if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
-    return (t_gyr > 0.044) ? 1 : 0;
+    return 0.044;
 #else
-    return (t_gyr > 0.03753) ? 1 : 0;
+    return 0.03753;
 #endif
+}
+
+int SNe_are_type_Ia(double t_gyr)
+{
+    return t_gyr > SNe_core_collapse_max_age_Gyr();
 }
 
 
@@ -435,10 +440,9 @@ void particle2in_addFB_SNe(struct addFB_evaluate_data_in_ *in, int i)
 #ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
     if(P[i].Type == 4) {
         double frac_spawned = 0.5;
-        P[i].unspawned_wind_mass += frac_spawned * (in->Msne);
+        MyFloat &pending_mass = SNeIaFlag ? P[i].unspawned_snia_mass : P[i].unspawned_wind_mass;
+        pending_mass += frac_spawned * in->Msne;
         in->Msne *= 1.-frac_spawned;
-        double n_unspawned = P[i].unspawned_wind_mass / ((SINK_WIND_SPAWN)*target_mass_for_wind_spawning(i)); // number of spawned gas cells that can be made from the mass in the reservoir
-        if(n_unspawned> Max_Unspawned_MassUnits_fromSink) {Max_Unspawned_MassUnits_fromSink = n_unspawned;} // track the maximum integer number of elements this sink could spawn
     } // designate some fraction of the SNe ejecta for spawning new high-res cells, instead of coupling to pre-existing neighbor cells //
 #endif
 }
@@ -661,10 +665,6 @@ void update_stellarnumber_and_timedistribofstarformation(void)
 #ifdef METALS
 void get_jet_yields(double *yields, int i) {
     int k; for(k=0;k<NUM_METAL_SPECIES;k++) {yields[k]=P[i].Metallicity[k];} /* return surface abundances, to leading order */
-#if defined(GALSF_FB_MECHANICAL_SNE_SPAWN) && defined(GALSF_FB_FIRE_STELLAREVOLUTION)
-    double t_gyr=evaluate_stellar_age_Gyr(i); int SNeIaFlag = SNe_are_type_Ia(t_gyr);
-    if(P[i].Type==4) {double Msne; get_SNe_yields(yields,i,t_gyr,SNeIaFlag,&Msne);}
-#endif
 #ifdef STARFORGE_FEEDBACK_TRACERS
     for(k=0;k<NUM_STARFORGE_FEEDBACK_TRACERS;k++) {yields[STARFORGE_FEEDBACK_TRACER_OFFSET+k]=0;} yields[STARFORGE_FEEDBACK_TRACER_OFFSET+0]=1; // this is 'fully' jet material, so mark as such here, so it is noted for all wind routines [whichever form of the wind subroutine we actually use, otherwise it would only appear in the jet version]
 #endif

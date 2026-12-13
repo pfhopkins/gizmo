@@ -9,13 +9,21 @@
 #include <mpi.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
+#include <limits.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <Kokkos_Core.hpp>
 #include <exception>
+#include <string>
+#include <mutex>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 #if defined(KOKKOS_ENABLE_HIP)
-#include <hip/hip_runtime.h>   /* hipMemAdvise, for the particle-storage placement policy below */
+#include <hip/hip_runtime.h>   /* particle placement and non-pooled MPI wire allocations */
 #elif defined(KOKKOS_ENABLE_CUDA)
 #include <cuda_runtime.h>      /* cudaMemAdvise, for the particle-storage placement policy below */
 #endif
@@ -28,7 +36,9 @@
 #include "../declarations/lifecycle_counters.h"
 #include "../core/proto.h"
 #include "../core/timestep_functions.h"
+#include "../declarations/gpu_error_check.h"
 #include "gpu_particles_arena.h"
+#include "../declarations/gpu_dispatch_templates.h"
 #include "../mesh/gpu_neighbor_list.h"
 
 
@@ -79,6 +89,111 @@ extern "C" void gpu_particles_arena_refresh_from_host(int min_capacity,
 
 /* ---- compact staging buffers (see the contract in gpu_particles_arena.h) ---- */
 
+/* Persistent grow-only pinned staging pool: avoids per-call hipMalloc/hipFree/munmap
+ * churn and pageable DMA bounce copies across cooling and drift batches. Handed back
+ * before Kokkos::finalize() via particle_staging_pool_release(). */
+static struct ParticleStagingBatch g_stage_pool = {NULL, NULL, NULL, NULL, NULL, 0, 0, 0};
+static int g_stage_pool_in_use = 0;
+static int g_stage_pool_pinned = 0;
+/* Second pinned host-only staging slot for double-buffered async host/GPU pipelining
+ * (shares the primary batch's single device allocation -> zero extra GPU HBM). */
+static struct ParticleStagingBatch g_stage_host2 = {NULL, NULL, NULL, NULL, NULL, 0, 0, 0};
+static int g_stage_host2_in_use = 0;
+static int g_stage_host2_pinned = 0;
+
+static void *particle_staging_alloc_pinned_host(size_t nbytes, const char *label)
+{
+    try { return Kokkos::kokkos_malloc<GIZMO_KOKKOS_PINNED_HOST_SPACE>(label ? label : "particle_staging_pinned", nbytes); }
+    catch(const std::exception &) { return NULL; }
+}
+
+static void particle_staging_free_raw(struct ParticleStagingBatch *batch, int is_pinned)
+{
+    if(!batch) {return;}
+    if(is_pinned) {
+        if(batch->host_P)    {Kokkos::kokkos_free<GIZMO_KOKKOS_PINNED_HOST_SPACE>(batch->host_P);    batch->host_P    = NULL;}
+        if(batch->host_Cell) {Kokkos::kokkos_free<GIZMO_KOKKOS_PINNED_HOST_SPACE>(batch->host_Cell); batch->host_Cell = NULL;}
+    } else {
+        delete[] batch->host_P;    batch->host_P    = NULL;
+        delete[] batch->host_Cell; batch->host_Cell = NULL;
+    }
+    delete[] batch->index;     batch->index     = NULL;
+    if(batch->dev_P)    {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(batch->dev_P);    batch->dev_P    = NULL;}
+    if(batch->dev_Cell) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(batch->dev_Cell); batch->dev_Cell = NULL;}
+    batch->capacity = batch->count = batch->gas_count = 0;
+}
+
+static void particle_staging_free_host2(void)
+{
+    if(g_stage_host2_pinned) {
+        if(g_stage_host2.host_P)    {Kokkos::kokkos_free<GIZMO_KOKKOS_PINNED_HOST_SPACE>(g_stage_host2.host_P);    g_stage_host2.host_P    = NULL;}
+        if(g_stage_host2.host_Cell) {Kokkos::kokkos_free<GIZMO_KOKKOS_PINNED_HOST_SPACE>(g_stage_host2.host_Cell); g_stage_host2.host_Cell = NULL;}
+    } else {
+        delete[] g_stage_host2.host_P;    g_stage_host2.host_P    = NULL;
+        delete[] g_stage_host2.host_Cell; g_stage_host2.host_Cell = NULL;
+    }
+    delete[] g_stage_host2.index; g_stage_host2.index = NULL;
+    g_stage_host2.dev_P = NULL; g_stage_host2.dev_Cell = NULL;
+    g_stage_host2.capacity = g_stage_host2.count = g_stage_host2.gas_count = 0;
+    g_stage_host2_pinned = 0;
+}
+
+/* Reclaim the idle persistent staging pool under memory pressure. Returns 1 if
+ * resident storage was actually released, so callers can retry the failed alloc once. */
+extern "C" int particle_staging_pool_trim_if_idle(void)
+{
+    int trimmed = 0;
+    if(!g_stage_pool_in_use && (g_stage_pool.host_P || g_stage_pool.host_Cell
+                                || g_stage_pool.index || g_stage_pool.dev_P || g_stage_pool.dev_Cell))
+    {
+        particle_staging_free_raw(&g_stage_pool, g_stage_pool_pinned);
+        g_stage_pool_pinned = 0;
+        trimmed = 1;
+    }
+    if(!g_stage_host2_in_use && (g_stage_host2.host_P || g_stage_host2.host_Cell || g_stage_host2.index))
+    {
+        particle_staging_free_host2();
+        trimmed = 1;
+    }
+    return trimmed;
+}
+
+extern "C" void particle_staging_pool_release(void)
+{
+    particle_staging_free_host2();
+    g_stage_host2_in_use = 0;
+    particle_staging_free_raw(&g_stage_pool, g_stage_pool_pinned);
+    g_stage_pool_in_use = 0;
+    g_stage_pool_pinned = 0;
+}
+
+/* Explicit per-rank combined pinned-host retention budget covering BOTH the primary staging
+ * pool and the optional double-buffering partner. Enforced whenever the primary grows or either
+ * slot returns to the pool: evicts an idle partner first, and releases an idle primary if it
+ * alone exceeds the cap so heavy multi-physics configs do not park excess page-locked RAM. */
+static const size_t PARTICLE_STAGING_COMBINED_PINNED_RETAIN_BUDGET_BYTES = 800ULL * 1024ULL * 1024ULL;
+
+static void particle_staging_enforce_pinned_retain_budget(void)
+{
+    const size_t elem_bytes = sizeof(struct particle_data) + sizeof(struct gas_cell_data);
+    const size_t primary_bytes = (g_stage_pool_pinned && g_stage_pool.host_P)
+                               ? ((size_t)g_stage_pool.capacity * elem_bytes) : 0;
+    const size_t partner_bytes = (g_stage_host2_pinned && g_stage_host2.host_P)
+                               ? ((size_t)g_stage_host2.capacity * elem_bytes) : 0;
+    if(primary_bytes + partner_bytes > PARTICLE_STAGING_COMBINED_PINNED_RETAIN_BUDGET_BYTES)
+    {
+        if(!g_stage_host2_in_use && g_stage_host2.host_P)
+        {
+            particle_staging_free_host2();
+        }
+        if(!g_stage_pool_in_use && primary_bytes > PARTICLE_STAGING_COMBINED_PINNED_RETAIN_BUDGET_BYTES)
+        {
+            particle_staging_free_raw(&g_stage_pool, g_stage_pool_pinned);
+            g_stage_pool_pinned = 0;
+        }
+    }
+}
+
 extern "C" int particle_staging_acquire(struct ParticleStagingBatch *batch, int capacity)
 {
     GIZMO_TIMER_FUNCTION();
@@ -87,21 +202,72 @@ extern "C" int particle_staging_acquire(struct ParticleStagingBatch *batch, int 
        previous buffers. Requires the caller to have zero-initialised it once. */
     particle_staging_release(batch);
     if(capacity <= 0) {capacity = 1;}
-    /* new[] rather than malloc for the host side: particle_data is over-aligned (32
-       bytes, measured, against a max_align_t of 8) and only the C++ allocator honours
-       that; malloc'd storage faults on the aligned vector moves the compiler emits. */
+
+    /* Primary path: borrow from the persistent pinned pool (O(1) reuse when capacity fits). */
+    if(!g_stage_pool_in_use)
+    {
+        if(g_stage_pool.capacity >= capacity && g_stage_pool.host_P && g_stage_pool.host_Cell
+           && g_stage_pool.index && g_stage_pool.dev_P && g_stage_pool.dev_Cell)
+        {
+            g_stage_pool_in_use = 1;
+            *batch = g_stage_pool;
+            batch->count = batch->gas_count = 0;
+            return 1;
+        }
+        particle_staging_free_raw(&g_stage_pool, g_stage_pool_pinned);
+        g_stage_pool_pinned = 0;
+
+        struct ParticleStagingBatch fresh = {NULL, NULL, NULL, NULL, NULL, 0, 0, 0};
+        int pinned = 0;
+        fresh.host_P    = (struct particle_data *) particle_staging_alloc_pinned_host(
+                              (size_t)capacity * sizeof(struct particle_data), "particle_staging_hP");
+        fresh.host_Cell = (struct gas_cell_data *) particle_staging_alloc_pinned_host(
+                              (size_t)capacity * sizeof(struct gas_cell_data), "particle_staging_hCell");
+        if(fresh.host_P && fresh.host_Cell)
+        {
+            pinned = 1;
+        }
+        else
+        {
+            if(fresh.host_P)    {Kokkos::kokkos_free<GIZMO_KOKKOS_PINNED_HOST_SPACE>(fresh.host_P);    fresh.host_P    = NULL;}
+            if(fresh.host_Cell) {Kokkos::kokkos_free<GIZMO_KOKKOS_PINNED_HOST_SPACE>(fresh.host_Cell); fresh.host_Cell = NULL;}
+            try {
+                fresh.host_P    = new struct particle_data[(size_t)capacity];
+                fresh.host_Cell = new struct gas_cell_data[(size_t)capacity];
+            }
+            catch(const std::exception &) { particle_staging_free_raw(&fresh, 0); return 0; }
+        }
+        try { fresh.index = new int[(size_t)capacity]; }
+        catch(const std::exception &) { particle_staging_free_raw(&fresh, pinned); return 0; }
+        fresh.dev_P    = (struct particle_data *) gizmo_gpu_alloc_device(
+                             (size_t)capacity * sizeof(struct particle_data), "particle_staging_P");
+        fresh.dev_Cell = (struct gas_cell_data *) gizmo_gpu_alloc_device(
+                             (size_t)capacity * sizeof(struct gas_cell_data), "particle_staging_Cell");
+        if(!fresh.host_P || !fresh.host_Cell || !fresh.index || !fresh.dev_P || !fresh.dev_Cell)
+            { particle_staging_free_raw(&fresh, pinned); return 0; }
+        fresh.capacity = capacity;
+        g_stage_pool = fresh;
+        g_stage_pool_pinned = pinned;
+        g_stage_pool_in_use = 1;
+        particle_staging_enforce_pinned_retain_budget();
+        *batch = g_stage_pool;
+        batch->count = batch->gas_count = 0;
+        return 1;
+    }
+
+    /* Fallback path if a second batch is ever acquired while the pool is in use. */
     try {
         batch->host_P    = new struct particle_data[(size_t)capacity];
         batch->host_Cell = new struct gas_cell_data[(size_t)capacity];
         batch->index     = new int[(size_t)capacity];
     }
-    catch(const std::exception &) { particle_staging_release(batch); return 0; }
+    catch(const std::exception &) { particle_staging_free_raw(batch, 0); return 0; }
     batch->dev_P    = (struct particle_data *) gizmo_gpu_alloc_device(
                           (size_t)capacity * sizeof(struct particle_data), "particle_staging_P");
     batch->dev_Cell = (struct gas_cell_data *) gizmo_gpu_alloc_device(
                           (size_t)capacity * sizeof(struct gas_cell_data), "particle_staging_Cell");
     if(!batch->host_P || !batch->host_Cell || !batch->index || !batch->dev_P || !batch->dev_Cell)
-        { particle_staging_release(batch); return 0; }
+        { particle_staging_free_raw(batch, 0); return 0; }
     batch->capacity = capacity;
     return 1;
 }
@@ -109,31 +275,89 @@ extern "C" int particle_staging_acquire(struct ParticleStagingBatch *batch, int 
 extern "C" void particle_staging_release(struct ParticleStagingBatch *batch)
 {
     if(!batch) {return;}
-    delete[] batch->host_P;    batch->host_P    = NULL;
-    delete[] batch->host_Cell; batch->host_Cell = NULL;
-    delete[] batch->index;     batch->index     = NULL;
-    if(batch->dev_P)    {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(batch->dev_P);    batch->dev_P    = NULL;}
-    if(batch->dev_Cell) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(batch->dev_Cell); batch->dev_Cell = NULL;}
-    batch->capacity = batch->count = batch->gas_count = 0;
+    if(g_stage_pool_in_use && batch->dev_P && batch->dev_P == g_stage_pool.dev_P)
+    {
+        g_stage_pool_in_use = 0;
+        particle_staging_enforce_pinned_retain_budget();
+        batch->host_P = NULL; batch->host_Cell = NULL;
+        batch->dev_P  = NULL; batch->dev_Cell  = NULL;
+        batch->index  = NULL;
+        batch->capacity = batch->count = batch->gas_count = 0;
+        return;
+    }
+    particle_staging_free_raw(batch, 0);
 }
 
-using UmHostP = Kokkos::View<struct particle_data*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-using UmHostC = Kokkos::View<struct gas_cell_data*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-using UmDevP  = Kokkos::View<struct particle_data*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-using UmDevC  = Kokkos::View<struct gas_cell_data*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+using UmHostP   = Kokkos::View<struct particle_data*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+using UmHostC   = Kokkos::View<struct gas_cell_data*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+using UmPinnedP = Kokkos::View<struct particle_data*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+using UmPinnedC = Kokkos::View<struct gas_cell_data*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+using UmDevP    = Kokkos::View<struct particle_data*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+using UmDevC    = Kokkos::View<struct gas_cell_data*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
 
-extern "C" int particle_staging_gather(struct ParticleStagingBatch *batch, const int *idx, int n,
-                                       struct particle_data *pp, struct gas_cell_data *cell)
+static inline int particle_staging_host_is_pinned(const struct ParticleStagingBatch *batch)
+{
+    return (g_stage_pool_pinned && batch->host_P == g_stage_pool.host_P)
+        || (g_stage_host2_pinned && batch->host_P == g_stage_host2.host_P);
+}
+
+extern "C" int particle_staging_acquire_host_partner(const struct ParticleStagingBatch *primary,
+                                                     int capacity,
+                                                     struct ParticleStagingBatch *partner)
+{
+    if(!primary || !partner || capacity <= 0 || capacity > primary->capacity
+       || !primary->dev_P || !primary->dev_Cell) {return 0;}
+    if(!particle_staging_host_is_pinned(primary)) {return 0;}
+    if(g_stage_host2_in_use) {return 0;}
+    if(g_stage_host2.capacity < capacity || !g_stage_host2.host_P || !g_stage_host2.host_Cell || !g_stage_host2.index)
+    {
+        particle_staging_free_host2();
+        g_stage_host2.host_P = (struct particle_data *) particle_staging_alloc_pinned_host(
+                                   (size_t)capacity * sizeof(struct particle_data), "particle_staging_hP2");
+        g_stage_host2.host_Cell = (struct gas_cell_data *) particle_staging_alloc_pinned_host(
+                                   (size_t)capacity * sizeof(struct gas_cell_data), "particle_staging_hCell2");
+        if(!g_stage_host2.host_P || !g_stage_host2.host_Cell)
+        {
+            g_stage_host2_pinned = 1;   /* free any partial pinned allocation cleanly */
+            particle_staging_free_host2();
+            return 0;
+        }
+        g_stage_host2_pinned = 1;
+        try { g_stage_host2.index = new int[(size_t)capacity]; }
+        catch(const std::exception &) { particle_staging_free_host2(); return 0; }
+        g_stage_host2.capacity = capacity;
+    }
+    g_stage_host2_in_use = 1;
+    *partner = g_stage_host2;
+    partner->dev_P    = primary->dev_P;
+    partner->dev_Cell = primary->dev_Cell;
+    partner->capacity = capacity;
+    partner->count = partner->gas_count = 0;
+    return 1;
+}
+
+extern "C" void particle_staging_release_host_partner(struct ParticleStagingBatch *partner)
+{
+    if(!partner) {return;}
+    if(g_stage_host2_in_use && partner->host_P && partner->host_P == g_stage_host2.host_P)
+    {
+        g_stage_host2_in_use = 0;
+        particle_staging_enforce_pinned_retain_budget();
+    }
+    partner->host_P = NULL; partner->host_Cell = NULL;
+    partner->dev_P  = NULL; partner->dev_Cell  = NULL;
+    partner->index  = NULL;
+    partner->capacity = partner->count = partner->gas_count = 0;
+}
+
+extern "C" int particle_staging_pack_host(struct ParticleStagingBatch *batch, const int *idx, int n,
+                                          struct particle_data *pp, struct gas_cell_data *cell)
 {
     GIZMO_TIMER_FUNCTION();
     if(!batch) {return 0;}
     batch->count = batch->gas_count = 0;
     if(!idx || !pp || n <= 0) {return 0;}
     if(n > batch->capacity) {
-        /* Stage nothing. Staging a prefix and letting the caller keep driving its own
-           loops would feed the kernel slots that were never written, and scatter back
-           through index entries that were never written -- an out-of-bounds write into
-           the particle arrays, which can land before the controlled stop drains. */
         char msg[192];
         snprintf(msg, sizeof(msg),
                  "particle staging: asked to stage %d elements into %d slots",
@@ -142,22 +366,12 @@ extern "C" int particle_staging_gather(struct ParticleStagingBatch *batch, const
         return 0;
     }
 
-    /* Order the slots so the gas comes first. The physics touches a cell only for gas,
-       and CellP is not allocated beyond the gas particles, so this is what makes the
-       cell staging both correct and a contiguous copy. Reordering is free of
-       consequence here: the drift and cooling bodies act on one particle each, with no
-       pair coupling and no random draws. */
     int n_gas = 0, tail = n, k;
     for(k = 0; k < n; k++)
     {
         if(pp[idx[k]].Type == 0) {batch->index[n_gas++] = idx[k];}
         else                     {batch->index[--tail]  = idx[k];}
     }
-    /* CellP is null when the run has no gas at all, which is a legal configuration
-       (a pure N-body run allocates no gas cell storage). Nothing here needs it in that
-       case: the partition found no gas slots, and the drift body reaches a cell only
-       under its Type==0 guard. Gas with no CellP to read is a different thing -- an
-       inconsistency the caller cannot recover from -- so that one is refused. */
     if(n_gas > 0 && !cell) {
         gizmo_request_controlled_stop(7719, "particle staging: gas particles staged but CellP is null",
                                       __FILE__, __LINE__, __FUNCTION__);
@@ -176,22 +390,52 @@ extern "C" int particle_staging_gather(struct ParticleStagingBatch *batch, const
         batch->host_P[j] = pp[i];
         if(j < n_gas) {batch->host_Cell[j] = cell[i];}
     }
-
-    Kokkos::deep_copy(UmDevP(batch->dev_P, (size_t)n), UmHostP(batch->host_P, (size_t)n));
-    if(n_gas > 0) {Kokkos::deep_copy(UmDevC(batch->dev_Cell, (size_t)n_gas), UmHostC(batch->host_Cell, (size_t)n_gas));}
     return 1;
 }
 
-extern "C" void particle_staging_scatter(struct ParticleStagingBatch *batch,
-                                        struct particle_data *pp, struct gas_cell_data *cell)
+extern "C" int particle_staging_h2d_async(struct ParticleStagingBatch *batch)
+{
+    if(!batch || batch->count <= 0) {return 1;}
+    const int n = batch->count, n_gas = batch->gas_count;
+    const Kokkos::DefaultExecutionSpace exec;
+    try {
+        if(particle_staging_host_is_pinned(batch)) {
+            Kokkos::deep_copy(exec, UmDevP(batch->dev_P, (size_t)n), UmPinnedP(batch->host_P, (size_t)n));
+            if(n_gas > 0) {Kokkos::deep_copy(exec, UmDevC(batch->dev_Cell, (size_t)n_gas), UmPinnedC(batch->host_Cell, (size_t)n_gas));}
+        } else {
+            Kokkos::deep_copy(exec, UmDevP(batch->dev_P, (size_t)n), UmHostP(batch->host_P, (size_t)n));
+            if(n_gas > 0) {Kokkos::deep_copy(exec, UmDevC(batch->dev_Cell, (size_t)n_gas), UmHostC(batch->host_Cell, (size_t)n_gas));}
+        }
+        return 1;
+    }
+    catch(const std::exception &) { return 0; }
+}
+
+extern "C" int particle_staging_d2h_async(struct ParticleStagingBatch *batch)
+{
+    if(!batch || batch->count <= 0) {return 1;}
+    const int n = batch->count, n_gas = batch->gas_count;
+    const Kokkos::DefaultExecutionSpace exec;
+    try {
+        if(particle_staging_host_is_pinned(batch)) {
+            Kokkos::deep_copy(exec, UmPinnedP(batch->host_P, (size_t)n), UmDevP(batch->dev_P, (size_t)n));
+            if(n_gas > 0) {Kokkos::deep_copy(exec, UmPinnedC(batch->host_Cell, (size_t)n_gas), UmDevC(batch->dev_Cell, (size_t)n_gas));}
+        } else {
+            Kokkos::deep_copy(exec, UmHostP(batch->host_P, (size_t)n), UmDevP(batch->dev_P, (size_t)n));
+            if(n_gas > 0) {Kokkos::deep_copy(exec, UmHostC(batch->host_Cell, (size_t)n_gas), UmDevC(batch->dev_Cell, (size_t)n_gas));}
+        }
+        return 1;
+    }
+    catch(const std::exception &) { return 0; }
+}
+
+extern "C" void particle_staging_unpack_host(struct ParticleStagingBatch *batch,
+                                             struct particle_data *pp, struct gas_cell_data *cell)
 {
     GIZMO_TIMER_FUNCTION();
     if(!batch || !pp || batch->count <= 0) {return;}
     const int n = batch->count, n_gas = batch->gas_count;
-    if(n_gas > 0 && !cell) {return;}   /* gather refuses this state; never reached */
-
-    Kokkos::deep_copy(UmHostP(batch->host_P, (size_t)n), UmDevP(batch->dev_P, (size_t)n));
-    if(n_gas > 0) {Kokkos::deep_copy(UmHostC(batch->host_Cell, (size_t)n_gas), UmDevC(batch->dev_Cell, (size_t)n_gas));}
+    if(n_gas > 0 && !cell) {return;}
 
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
@@ -204,8 +448,78 @@ extern "C" void particle_staging_scatter(struct ParticleStagingBatch *batch,
     }
 }
 
+extern "C" int particle_staging_gather(struct ParticleStagingBatch *batch, const int *idx, int n,
+                                       struct particle_data *pp, struct gas_cell_data *cell)
+{
+    if(!particle_staging_pack_host(batch, idx, n, pp, cell)) {return 0;}
+    /* Construct fence label before queueing GPU work so label allocation cannot fail
+     * after a copy is already in flight. */
+    std::string fence_label;
+    try { fence_label = "stg_gather"; }
+    catch(const std::exception &e) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "particle staging gather label alloc failed: %s", e.what());
+        gizmo_request_controlled_stop(90009001, msg, __FILE__, __LINE__, __FUNCTION__);
+        batch->count = batch->gas_count = 0;
+        return 0;
+    }
+    const int copy_ok = particle_staging_h2d_async(batch);
+    /* Always drain the submitting execution space even if the second copy threw,
+     * so any already-enqueued particle copy completes before returning. If the
+     * fence itself fails, device completion is unknown -> fail-fast per gizmo_fatal.h
+     * rather than letting callers reuse/free buffers or run Kokkos::finalize(). */
+    try { Kokkos::DefaultExecutionSpace().fence(fence_label); }
+    catch(const std::exception &e) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "particle staging gather fence failed: %s", e.what());
+        gizmo_fatal_hard_exit_reviewed(90009003, msg, __FILE__, __LINE__, __FUNCTION__);
+    }
+    if(!copy_ok) {
+        gizmo_request_controlled_stop(90009001, "particle staging: host-to-device copy failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        batch->count = batch->gas_count = 0;
+        return 0;
+    }
+    return 1;
+}
+
+extern "C" int particle_staging_scatter(struct ParticleStagingBatch *batch,
+                                        struct particle_data *pp, struct gas_cell_data *cell)
+{
+    if(!batch || !pp || batch->count <= 0) {return 1;}
+    if(batch->gas_count > 0 && !cell) {return 0;}
+    std::string fence_label;
+    try { fence_label = "stg_scatter"; }
+    catch(const std::exception &e) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "particle staging scatter label alloc failed: %s", e.what());
+        gizmo_request_controlled_stop(90009001, msg, __FILE__, __LINE__, __FUNCTION__);
+        return 0;
+    }
+    const int copy_ok = particle_staging_d2h_async(batch);
+    /* Drain even on partial copy failure so completion is guaranteed before returning.
+     * Fence failure leaves completion unknown -> fail-fast per gizmo_fatal.h. */
+    try { Kokkos::DefaultExecutionSpace().fence(fence_label); }
+    catch(const std::exception &e) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "particle staging scatter fence failed: %s", e.what());
+        gizmo_fatal_hard_exit_reviewed(90009003, msg, __FILE__, __LINE__, __FUNCTION__);
+    }
+    if(!copy_ok) {
+        gizmo_request_controlled_stop(90009001, "particle staging: device-to-host copy failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return 0;
+    }
+    particle_staging_unpack_host(batch, pp, cell);
+    return 1;
+}
+
 /* See the header for why the storage is per-caller and why the refresh is
    unconditional. */
+#ifndef GPU_TREE_STORAGE_PLACEMENT
+#define GPU_TREE_STORAGE_PLACEMENT 0
+#endif
+
 extern "C" int drift_kick_table_mirror_refresh(double **storage, struct DriftKickTableView *view)
 {
     if(!storage || !view) {return 1;}
@@ -214,17 +528,46 @@ extern "C" int drift_kick_table_mirror_refresh(double **storage, struct DriftKic
                                   All.ComovingIntegrationOn ? 1 : 0);
     if(!view->comoving) {return 0;}   /* tables never built; the elapsed-time branch needs none of them */
 
+    const size_t bytes = 2u * (size_t) DRIFT_TABLE_LENGTH * sizeof(double);
+    int need_fill = 0;
     if(!*storage) {
-        *storage = (double *) gizmo_gpu_alloc_shared(2 * DRIFT_TABLE_LENGTH * sizeof(double), NULL);
+        *storage = (double *) gizmo_gpu_alloc_shared(bytes, NULL);
         if(!*storage) {
             gizmo_request_controlled_stop(929701, "drift/gravkick table mirror allocation failed",
                                           __FILE__, __LINE__, __FUNCTION__);
             return 1;
         }
+        gizmo_gpu_place_shared(*storage, bytes, GPU_TREE_STORAGE_PLACEMENT, "drift_kick_table");
+        need_fill = 1;
     }
-    for(int i = 0; i < DRIFT_TABLE_LENGTH; i++) {
-        (*storage)[i]                      = DriftTable[i];
-        (*storage)[DRIFT_TABLE_LENGTH + i] = GravKickTable[i];
+    /* DriftTable / GravKickTable are populated once in init_drift_table() and never change
+     * unless TimeBegin/TimeMax/Timebase_interval change; track up to 4 caller mirrors so
+     * distinct callers (gpu_gravtree / gpu_force_drift) avoid per-call host writes into
+     * device-preferred SharedSpace. */
+    struct DriftTableSlot { double *ptr; double log_beg, log_max, tb; };
+    static DriftTableSlot s_slots[4] = {};
+    int slot_idx = -1;
+    for(int k = 0; k < 4; k++) {
+        if(s_slots[k].ptr == *storage) { slot_idx = k; break; }
+    }
+    if(slot_idx < 0) {
+        for(int k = 0; k < 4; k++) {
+            if(s_slots[k].ptr == NULL) { slot_idx = k; break; }
+        }
+    }
+    if(need_fill || slot_idx < 0 ||
+       s_slots[slot_idx].ptr != *storage ||
+       s_slots[slot_idx].log_beg != DriftTable_logTimeBegin ||
+       s_slots[slot_idx].log_max != DriftTable_logTimeMax ||
+       s_slots[slot_idx].tb      != All.Timebase_interval)
+    {
+        for(int i = 0; i < DRIFT_TABLE_LENGTH; i++) {
+            (*storage)[i]                      = DriftTable[i];
+            (*storage)[DRIFT_TABLE_LENGTH + i] = GravKickTable[i];
+        }
+        if(slot_idx >= 0) {
+            s_slots[slot_idx] = DriftTableSlot{*storage, DriftTable_logTimeBegin, DriftTable_logTimeMax, All.Timebase_interval};
+        }
     }
     *view = drift_kick_table_view(*storage, *storage + DRIFT_TABLE_LENGTH,
                                   DriftTable_logTimeBegin, DriftTable_logTimeMax,
@@ -339,6 +682,28 @@ static int cuda_managed_memory_is_host_coherent(void)
 }
 #endif
 
+#if defined(KOKKOS_ENABLE_HIP)
+/*! Whether the host and HIP device share unified physical HBM as an integrated APU (MI300A, where
+ *  hipDeviceAttributeIntegrated == 1 and Kokkos_ARCH_AMD_GFX942_APU makes HIPSpace host-accessible)
+ *  rather than crossing a discrete host-device fabric (MI250X on Frontier, where hipDeviceAttributeIntegrated == 0
+ *  even when XNACK pageable access is enabled over 36 GB/s Infinity Fabric). */
+static int hip_memory_is_host_coherent_apu(void)
+{
+    static int coherent = -1;
+    if(coherent < 0) {
+        int integrated = 0, dev = 0;
+        if(Kokkos::SpaceAccessibility<Kokkos::HostSpace, Kokkos::HIPSpace>::accessible &&
+           hipGetDevice(&dev) == hipSuccess &&
+           hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, dev) == hipSuccess) {
+            coherent = integrated ? 1 : 0;
+        } else {
+            coherent = 0;
+        }
+    }
+    return coherent;
+}
+#endif
+
 static int particle_storage_placement(size_t particle_arena_bytes)
 {
 #if defined(GPU_PARTICLE_STORAGE_PLACEMENT)
@@ -354,6 +719,29 @@ static int particle_storage_placement(size_t particle_arena_bytes)
 #if defined(KOKKOS_ENABLE_CUDA)
     (void) particle_arena_bytes;
     return cuda_managed_memory_is_host_coherent() ? PARTICLE_STORAGE_PLACEMENT_NONE : PARTICLE_STORAGE_PLACEMENT_DEVICE;
+#elif defined(KOKKOS_ENABLE_HIP)
+    if(hip_memory_is_host_coherent_apu()) {return PARTICLE_STORAGE_PLACEMENT_NONE;}
+    if(GizmoRanksPerGpu > 0) {
+        int dev = 0, pageable = 0;
+        if(hipGetDevice(&dev) == hipSuccess
+           && hipDeviceGetAttribute(&pageable, hipDeviceAttributePageableMemoryAccess, dev) == hipSuccess
+           && pageable != 0)
+        {
+            size_t free_b = 0, total_b = 0;
+            if(hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b > 0) {
+                const size_t share_b = total_b / (size_t)GizmoRanksPerGpu;
+                if(particle_arena_bytes <= (size_t)(0.45 * (double)share_b)) {
+                    return PARTICLE_STORAGE_PLACEMENT_DEVICE;
+                }
+            } else {
+                (void)hipGetLastError();
+            }
+        } else {
+            (void)hipGetLastError();
+        }
+    }
+    return (particle_arena_bytes >= PARTICLE_STORAGE_HOST_PREFERRED_MIN_BYTES)
+             ? PARTICLE_STORAGE_PLACEMENT_HOST : PARTICLE_STORAGE_PLACEMENT_NONE;
 #else
     return (particle_arena_bytes >= PARTICLE_STORAGE_HOST_PREFERRED_MIN_BYTES)
              ? PARTICLE_STORAGE_PLACEMENT_HOST : PARTICLE_STORAGE_PLACEMENT_NONE;
@@ -388,9 +776,10 @@ static int managed_memory_advise(void *p, size_t nbytes, int placement, const ch
     const int on_device = (placement == PARTICLE_STORAGE_PLACEMENT_DEVICE);
 #if defined(KOKKOS_ENABLE_HIP)
     int dev = 0;
-    if(hipGetDevice(&dev) != hipSuccess) {return -1;}   /* nothing was asked of the driver */
+    if(hipGetDevice(&dev) != hipSuccess) { (void)hipGetLastError(); return -1; }   /* nothing was asked of the driver */
     hipError_t rc_pref = hipMemAdvise(p, nbytes, hipMemAdviseSetPreferredLocation, on_device ? dev : hipCpuDeviceId);
     hipError_t rc_acc  = hipMemAdvise(p, nbytes, hipMemAdviseSetAccessedBy, on_device ? hipCpuDeviceId : dev);
+    if(rc_pref != hipSuccess || rc_acc != hipSuccess) { (void)hipGetLastError(); }
     *pref_result = hipGetErrorString(rc_pref); *access_result = hipGetErrorString(rc_acc);
     return (rc_pref == hipSuccess && rc_acc == hipSuccess);
 #elif defined(KOKKOS_ENABLE_CUDA)
@@ -479,7 +868,8 @@ static void particle_storage_apply_placement(void *p, size_t nbytes, size_t part
  *  device reads and writes the records in place, while host loops find them in their own memory; the first attribute alone would
  *  also admit a software-managed path, which this storage is not meant for. Every other shared-space buffer is unchanged. Asked for
  *  on a GPU without both, the storage is refused by name rather than served from managed memory. */
-static void *system_particle_buffers[4] = {};
+struct SystemParticleBuffer { void *ptr; size_t bytes; };
+static SystemParticleBuffer system_particle_buffers[4] = {};
 
 /* The two device attributes the storage needs: access to pageable memory at all, and access through the host page tables (the
    hardware path over the coherent link, not a software-managed one); each is 1 or 0, -1 when it could not be read. */
@@ -517,22 +907,171 @@ static void *system_particle_alloc(size_t nbytes)
         return NULL;
     }
     const size_t page = (size_t) sysconf(_SC_PAGESIZE), rounded = ((nbytes + page - 1) / page) * page;
-    void *p = aligned_alloc(page, rounded);
-    if(!p) {return NULL;}
-    if(cuda_memory_advise(p, rounded, cudaMemAdviseSetPreferredLocation, cudaCpuDeviceId) != cudaSuccess) {free(p); return NULL;}
-    for(auto &slot : system_particle_buffers) {if(!slot) {slot = p; return p;}}
-    free(p);   /* more live particle arrays than the table holds: refuse rather than lose track of how to free one */
+    /* Demand-zeroed anonymous mapping: guarantees every page starts zero without faulting
+     * tens of GB of unused upper MaxPart headroom; live slots are first-touched on the rank's
+     * own core by IC read and resize_migrate_uvm memcpy, preserving NUMA locality. Note that
+     * physical commit is deferred to first touch, so over-subscribed MaxPart headroom can only
+     * fail via OS OOM if live particle growth actually touches beyond available RAM. */
+    void *p = mmap(NULL, rounded, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if(p == MAP_FAILED) {return NULL;}
+    if(cuda_memory_advise(p, rounded, cudaMemAdviseSetPreferredLocation, cudaCpuDeviceId) != cudaSuccess) {munmap(p, rounded); return NULL;}
+    for(auto &slot : system_particle_buffers) {if(!slot.ptr) {slot.ptr = p; slot.bytes = rounded; return p;}}
+    munmap(p, rounded);   /* more live particle arrays than the table holds: refuse rather than lose track of how to free one */
     return NULL;
 }
 
 static int system_particle_release(void *ptr)
 {
-    for(auto &slot : system_particle_buffers) {if(slot == ptr) {slot = NULL; free(ptr); return 1;}}
+    for(auto &slot : system_particle_buffers) {
+        if(slot.ptr == ptr) {
+            const size_t nbytes = slot.bytes;
+            slot.ptr = NULL; slot.bytes = 0;
+            munmap(ptr, nbytes);
+            return 1;
+        }
+    }
     return 0;
 }
 #endif
 
-extern "C" void *gpu_particles_uvm_alloc(size_t nbytes, const char *label, size_t particle_arena_bytes)
+static int gpu_particles_uvm_zero_bytes_device(void *dst, size_t nbytes)
+{
+    if(nbytes == 0) {return 1;}
+    if(!dst || gizmo_gpu_default_space_is_host() || gizmo_gpu_memory_is_host_coherent()) {return 0;}
+#if defined(KOKKOS_ENABLE_HIP)
+    int dev = 0;
+    if(hipGetDevice(&dev) != hipSuccess) {(void)hipGetLastError(); return 0;}
+    Kokkos::DefaultExecutionSpace exec;
+    hipStream_t stream = exec.hip_stream();
+    /* Batch-map pages to device HBM before hipMemsetAsync to avoid a KFD SVM page-fault storm. */
+    if(hipMemPrefetchAsync(dst, nbytes, dev, stream) != hipSuccess) {
+        (void)hipGetLastError();
+        if(hipStreamSynchronize(stream) != hipSuccess) {
+            gizmo_fatal_hard_exit_reviewed(90009011, "gpu_particles_uvm_zero: recovery sync failed after prefetch",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        return 0;
+    }
+    if(hipMemsetAsync(dst, 0, nbytes, stream) != hipSuccess) {
+        (void)hipGetLastError();
+        if(hipStreamSynchronize(stream) != hipSuccess) {
+            gizmo_fatal_hard_exit_reviewed(90009011, "gpu_particles_uvm_zero: recovery sync failed after memset",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        return 0;
+    }
+    if(hipStreamSynchronize(stream) != hipSuccess) {
+        gizmo_fatal_hard_exit_reviewed(90009011, "gpu_particles_uvm_zero: stream sync failed",
+                                       __FILE__, __LINE__, __FUNCTION__);
+    }
+    return 1;
+#else
+    if((((uintptr_t) dst) & (uintptr_t) 7u) != 0) {return 0;}
+    const int64_t nwords = (int64_t) (nbytes / sizeof(uint64_t));
+    const size_t  tail   = nbytes & (size_t) 7u;
+    unsigned char *db = (unsigned char *) dst;
+    unsigned char *dtail = db + (size_t) nwords * sizeof(uint64_t);
+    constexpr int64_t kMaxThreads = 16LL * 1024LL * 1024LL;
+    const int64_t nthreads = (nwords > 0) ? ((nwords < kMaxThreads) ? nwords : kMaxThreads) : 1;
+    try {
+        Kokkos::DefaultExecutionSpace exec;
+        Kokkos::parallel_for("gpu_particles_uvm_zero",
+                             Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::IndexType<int64_t>>(exec, 0, nthreads),
+                             KOKKOS_LAMBDA(const int64_t tid) {
+                                 const uint64_t z = 0ULL;
+                                 for(int64_t i = tid; i < nwords; i += nthreads) {
+                                     memcpy(db + (size_t) i * sizeof(uint64_t), &z, sizeof(uint64_t));
+                                 }
+                                 if(tid == 0 && tail > 0) {
+                                     for(size_t b = 0; b < tail; b++) {dtail[b] = 0;}
+                                 }
+                             });
+        exec.fence("gpu_particles_uvm_zero");
+    } catch(...) {
+        try { Kokkos::fence("gpu_particles_uvm_zero_err"); }
+        catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009011, "gpu_particles_uvm_zero: recovery fence failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        return 0;
+    }
+    return (gizmo_gpu_check_last_error("gpu_particles_uvm_zero", (int) (nthreads < INT_MAX ? nthreads : INT_MAX)) == 0) ? 1 : 0;
+#endif
+}
+
+extern "C" int gpu_particles_uvm_copy_bytes(void *dst, const void *src, size_t nbytes)
+{
+    if(nbytes == 0) {return 1;}
+    if(!dst || !src || nbytes < (4ULL * 1024ULL * 1024ULL)) {return 0;}
+    if(gizmo_gpu_default_space_is_host() || gizmo_gpu_memory_is_host_coherent()) {return 0;}
+    if(particle_storage_placement_of(dst) != PARTICLE_STORAGE_PLACEMENT_DEVICE
+       || particle_storage_placement_of(src) != PARTICLE_STORAGE_PLACEMENT_DEVICE) {return 0;}
+#if defined(KOKKOS_ENABLE_HIP)
+    int dev = 0;
+    if(hipGetDevice(&dev) != hipSuccess) {(void)hipGetLastError(); return 0;}
+    Kokkos::DefaultExecutionSpace exec;
+    hipStream_t stream = exec.hip_stream();
+    /* Batch-map destination pages to HBM in one driver call before HBM-to-HBM DMA copy (avoids
+     * both strict-aliasing UB and the KFD SVM per-page fault storm from first-touch kernels). */
+    if(hipMemPrefetchAsync(dst, nbytes, dev, stream) != hipSuccess) {
+        (void)hipGetLastError();
+        if(hipStreamSynchronize(stream) != hipSuccess) {
+            gizmo_fatal_hard_exit_reviewed(90009012, "gpu_particles_uvm_copy: recovery sync failed after prefetch",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        return 0;
+    }
+    if(hipMemcpyAsync(dst, src, nbytes, hipMemcpyDeviceToDevice, stream) != hipSuccess) {
+        (void)hipGetLastError();
+        if(hipStreamSynchronize(stream) != hipSuccess) {
+            gizmo_fatal_hard_exit_reviewed(90009012, "gpu_particles_uvm_copy: recovery sync failed after memcpy",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        return 0;
+    }
+    if(hipStreamSynchronize(stream) != hipSuccess) {
+        gizmo_fatal_hard_exit_reviewed(90009012, "gpu_particles_uvm_copy: stream sync failed",
+                                       __FILE__, __LINE__, __FUNCTION__);
+    }
+    return 1;
+#else
+    if(((((uintptr_t) dst) | ((uintptr_t) src)) & (uintptr_t) 7u) != 0) {return 0;}
+    const int64_t nwords = (int64_t) (nbytes / sizeof(uint64_t));
+    const size_t  tail   = nbytes & (size_t) 7u;
+    unsigned char *db = (unsigned char *) dst;
+    const unsigned char *sb = (const unsigned char *) src;
+    unsigned char *dtail = db + (size_t) nwords * sizeof(uint64_t);
+    const unsigned char *stail = sb + (size_t) nwords * sizeof(uint64_t);
+    constexpr int64_t kMaxThreads = 16LL * 1024LL * 1024LL;
+    const int64_t nthreads = (nwords > 0) ? ((nwords < kMaxThreads) ? nwords : kMaxThreads) : 1;
+    try {
+        Kokkos::DefaultExecutionSpace exec;
+        Kokkos::parallel_for("gpu_particles_uvm_copy",
+                             Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::IndexType<int64_t>>(exec, 0, nthreads),
+                             KOKKOS_LAMBDA(const int64_t tid) {
+                                 for(int64_t i = tid; i < nwords; i += nthreads) {
+                                     uint64_t tmp;
+                                     memcpy(&tmp, sb + (size_t) i * sizeof(uint64_t), sizeof(uint64_t));
+                                     memcpy(db + (size_t) i * sizeof(uint64_t), &tmp, sizeof(uint64_t));
+                                 }
+                                 if(tid == 0 && tail > 0) {
+                                     for(size_t b = 0; b < tail; b++) {dtail[b] = stail[b];}
+                                 }
+                             });
+        exec.fence("gpu_particles_uvm_copy");
+    } catch(...) {
+        try { Kokkos::fence("gpu_particles_uvm_copy_err"); }
+        catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009012, "gpu_particles_uvm_copy: recovery fence failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        return 0;
+    }
+    return (gizmo_gpu_check_last_error("gpu_particles_uvm_copy", (int) (nthreads < INT_MAX ? nthreads : INT_MAX)) == 0) ? 1 : 0;
+#endif
+}
+
+extern "C" void *gpu_particles_uvm_alloc_zero_tail(size_t nbytes, size_t zero_from, const char *label, size_t particle_arena_bytes)
 {
     GIZMO_TIMER_FUNCTION();
     if(nbytes == 0) {return NULL;}
@@ -542,7 +1081,6 @@ extern "C" void *gpu_particles_uvm_alloc(size_t nbytes, const char *label, size_
         void *sp = system_particle_alloc(nbytes);
         if(sp)
         {
-            memset(sp, 0, nbytes);   /* first touch on the host, so the pages start in system memory */
             particle_storage_placement_record(sp, PARTICLE_STORAGE_PLACEMENT_NONE);
             static int reported = 0;
             if(!reported && ThisTask == 0)
@@ -563,8 +1101,38 @@ extern "C" void *gpu_particles_uvm_alloc(size_t nbytes, const char *label, size_
     void *p = NULL;
     try { p = Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(label ? label : "particle_soa_unlabeled", nbytes); }
     catch(const std::exception &) { return NULL; }
-    if(p) {particle_storage_apply_placement(p, nbytes, particle_arena_bytes); memset(p, 0, nbytes);}
+    if(p) {
+        particle_storage_apply_placement(p, nbytes, particle_arena_bytes);
+        const size_t zstart = (zero_from < nbytes) ? zero_from : nbytes;
+        const size_t zbytes = nbytes - zstart;
+        if(zbytes > 0) {
+            /* Zero on device only for resize tails (zero_from > 0) whose live prefix is about to be
+             * copied HBM-to-HBM; initial Step-0 allocation (zero_from == 0) is immediately filled by
+             * host IC reads, so host-zeroing avoids extra cross-fabric faults during read_ic. */
+            const int zeroed_on_dev = (zero_from > 0
+                                       && particle_storage_placement_of(p) == PARTICLE_STORAGE_PLACEMENT_DEVICE
+                                       && zbytes >= (4ULL * 1024ULL * 1024ULL))
+                                      ? gpu_particles_uvm_zero_bytes_device((char *) p + zstart, zbytes) : 0;
+            if(!zeroed_on_dev) {
+                constexpr size_t kChunk = 2ULL * 1024ULL * 1024ULL;
+                const size_t nchunks = (zbytes + kChunk - 1ULL) / kChunk;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(zbytes >= 4ULL * 1024ULL * 1024ULL)
+#endif
+                for(size_t c = 0; c < nchunks; c++) {
+                    const size_t off = c * kChunk;
+                    const size_t len = (zbytes - off < kChunk) ? (zbytes - off) : kChunk;
+                    memset((char *) p + zstart + off, 0, len);
+                }
+            }
+        }
+    }
     return p;
+}
+
+extern "C" void *gpu_particles_uvm_alloc(size_t nbytes, const char *label, size_t particle_arena_bytes)
+{
+    return gpu_particles_uvm_alloc_zero_tail(nbytes, 0, label, particle_arena_bytes);
 }
 
 /* Whether MPI must receive into the particle storage (P, CellP) through host staging rather than directly.
@@ -591,18 +1159,41 @@ extern "C" int gizmo_particle_storage_needs_staged_mpi_receive(void)
  * (a PCIe-attached NVIDIA GPU, an MI250X) is reached across the fabric page by page instead, so a loop that needs
  * only a few fields of each record is cheaper staged through compact buffers.  Read from the placement the driver
  * accepted for the current P and CellP buffers, so a Config override, the size-based default and a refused hint are all seen. */
-extern "C" int gizmo_particle_storage_device_reads_in_place(void)
+extern "C" int gizmo_gpu_memory_is_host_coherent(void)
 {
 #if defined(KOKKOS_ENABLE_CUDA)
-    if(cuda_managed_memory_is_host_coherent()) {return 1;}
-#elif !defined(KOKKOS_ENABLE_HIP)
+    return cuda_managed_memory_is_host_coherent();
+#elif defined(KOKKOS_ENABLE_HIP)
+    return hip_memory_is_host_coherent_apu();
+#else
     return 1;
 #endif
+}
+
+extern "C" int gizmo_particle_storage_device_reads_in_place(void)
+{
+    if(gizmo_gpu_memory_is_host_coherent()) {return 1;}
     /* Both current arrays must be confirmed device-preferred (a run without gas has no CellP); anything partial or
        unknown counts as not, and the caller stages compactly. */
     const int p_on_device = (particle_storage_placement_of(P) == PARTICLE_STORAGE_PLACEMENT_DEVICE);
     const int cellp_on_device = !CellP || (particle_storage_placement_of(CellP) == PARTICLE_STORAGE_PLACEMENT_DEVICE);
     return (p_on_device && cellp_on_device) ? 1 : 0;
+}
+
+extern "C" int gizmo_particle_storage_is_host_resident(void)
+{
+    if(gizmo_gpu_default_space_is_host()) {return 0;}
+#if defined(KOKKOS_ENABLE_CUDA) && defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
+    /* High-bandwidth coherent host-to-GPU interconnect (e.g. NVLink-C2C ~400 GB/s):
+     * streaming the full 3 KB P+CellP gas slice into HBM amortizes in ~10 ms vs 2.2-3.9x
+     * pair-kernel speedup. On discrete GPUs over ~20 GB/s/GCD Infinity Fabric/PCIe,
+     * copying full P+CellP 3x/corridor (~4.5 s) breaks even with the pair-kernel win
+     * (-4.09 s, Frontier 8N job 6155889), so full-struct mirroring stays gated to
+     * coherent system-memory storage. */
+    return 1;
+#else
+    return 0;
+#endif
 }
 
 /* Non-throwing allocation for the GPU transients, one entry point per memory space. Kokkos throws
@@ -613,12 +1204,31 @@ extern "C" int gizmo_particle_storage_device_reads_in_place(void)
    run that never exhausts memory pays nothing. The label is forwarded exactly as given, including
    absent: the memory ledger buckets allocations by label prefix, so inventing one here would move a
    call site into a different bucket. */
+extern "C" void gizmo_gpu_device_cache_drain(void);
+static int device_cache_drain_any(void);
+static int mpi_direct_retired_trim(void);
+
 extern "C" void *gizmo_gpu_alloc_shared(size_t nbytes, const char *label)
 {
     GIZMO_TIMER_FUNCTION();
     try { return label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(label, nbytes)
                        : Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(nbytes); }
-    catch(const std::exception &) { return NULL; }
+    catch(const std::exception &) {
+        int trimmed = particle_staging_pool_trim_if_idle();
+        trimmed |= hydro_substep_dev_pool_trim_if_idle();
+        trimmed |= nlr_mode_a_hbm_mirror_trim_if_idle();
+        trimmed |= transport_substep_kick_pool_trim_if_idle();
+        trimmed |= transport_substep_geom_pool_trim_if_idle();
+        trimmed |= gpu_let_install_ring_trim_if_idle();
+        trimmed |= device_cache_drain_any();
+        if(trimmed)
+        {
+            try { return label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(label, nbytes)
+                               : Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(nbytes); }
+            catch(const std::exception &) {}
+        }
+        return NULL;
+    }
 }
 
 /*! Place a shared-space buffer that one side reads far more than the other.
@@ -664,25 +1274,677 @@ extern "C" void gizmo_gpu_place_shared(void *p, size_t nbytes, int placement, co
     }
 }
 
+extern "C" void gizmo_gpu_place_shared_device(void *p, size_t nbytes, const char *what)
+{
+    gizmo_gpu_place_shared(p, nbytes, PARTICLE_STORAGE_PLACEMENT_DEVICE, what);
+}
+
+/* Device blocks of a call's lifetime are reused instead of returned.  Each allocation and release costs host time on a GPU --
+ * the runtime call, and for Kokkos a copy of the block's header to the device and a wait for it -- tens of times per step on
+ * the steps whose device work is small (measured on Grace-Blackwell: ~9.5 ms of a 300 ms step).  A released block of up to
+ * DEVICE_CACHE_MAX_BLOCK is kept in a list for its size class (powers of two from DEVICE_CACHE_MIN_CLASS) while the kept
+ * total stays within DEVICE_CACHE_CAP, and the next request of that class takes it.  Larger blocks, and releases beyond the
+ * cap, go back to the device as before, so a step's memory rises by at most the cap.  The kept bytes are counted as free by
+ * gizmo_device_has_room (they come back on demand) and an allocation the device refuses first returns them and retries.
+ * A block is kept only after the device is idle, so its next user, on whatever queue, cannot overlap its last one.
+ * Builds with no device pass straight through (host memory is not held back). */
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+#define DEVICE_CACHE_ENABLED 1
+#endif
+#ifdef DEVICE_CACHE_ENABLED
+static const size_t DEVICE_CACHE_MIN_CLASS = (size_t) 64 << 10;
+static const size_t DEVICE_CACHE_MAX_BLOCK = (size_t) 32 << 20;
+static const size_t DEVICE_CACHE_CAP       = (size_t) 256 << 20;
+enum { DEVICE_CACHE_CLASSES = 10 };   /* 64 KB .. 32 MB */
+static std::mutex g_device_cache_mutex;
+static std::unordered_map<void *, int> g_device_cache_issued;   /* block -> size class, for blocks allocated at a class size */
+static std::vector<void *> g_device_cache_kept[DEVICE_CACHE_CLASSES];
+static size_t g_device_cache_kept_bytes = 0;
+static int    g_device_cache_closed = 0;   /* after the release at teardown: pass through */
+
+static int device_cache_class(size_t nbytes)
+{
+    if(nbytes == 0 || nbytes > DEVICE_CACHE_MAX_BLOCK) {return -1;}
+    int c = 0;
+    for(size_t s = DEVICE_CACHE_MIN_CLASS; s < nbytes; s <<= 1) {c++;}
+    return c;
+}
+static size_t device_cache_class_bytes(int c) {return DEVICE_CACHE_MIN_CLASS << c;}
+#endif
+
+static int trim_device_pools_if_idle(void)
+{
+    int trimmed = particle_staging_pool_trim_if_idle();
+    trimmed |= hydro_substep_dev_pool_trim_if_idle();
+    trimmed |= nlr_mode_a_hbm_mirror_trim_if_idle();
+    trimmed |= transport_substep_kick_pool_trim_if_idle();
+    trimmed |= transport_substep_geom_pool_trim_if_idle();
+    trimmed |= gpu_let_install_ring_trim_if_idle();
+    trimmed |= device_cache_drain_any();
+    return trimmed;
+}
+
+static void *device_alloc_plain(size_t nbytes, const char *label)
+{
+    auto allocate = [&]() -> void * {
+        try { return label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_DEVICE_SPACE>(label, nbytes)
+                           : Kokkos::kokkos_malloc<GIZMO_KOKKOS_DEVICE_SPACE>(nbytes); }
+        catch(const std::exception &) {return nullptr;}
+    };
+    void *ptr = allocate();
+    if(!ptr && nbytes > 0 && trim_device_pools_if_idle()) {ptr = allocate();}
+    /* Never hipFree MPI-exposed wire buffers mid-run: Cray GTL caches intra-node IPC
+     * mappings by (peer, VA), so recycling an MPI VA causes SDMA copy-engine faults.
+     * On genuine HBM exhaustion, return nullptr so callers fall back cleanly to host staging. */
+    return ptr;
+}
+
+extern "C" void gizmo_gpu_free_shared(void *ptr)
+{
+    if(ptr) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ptr);}
+}
+
+/* Drain every kept block back to the device; returns 1 if any cached block was freed. */
+static int device_cache_drain_any(void)
+{
+#ifdef DEVICE_CACHE_ENABLED
+    int drained = 0;
+    std::vector<void *> local_kept[DEVICE_CACHE_CLASSES];
+    {
+        std::lock_guard<std::mutex> guard(g_device_cache_mutex);
+        for(int c = 0; c < DEVICE_CACHE_CLASSES; c++) {
+            if(!g_device_cache_kept[c].empty()) {drained = 1;}
+            for(void *p : g_device_cache_kept[c]) {g_device_cache_issued.erase(p);}
+            local_kept[c].swap(g_device_cache_kept[c]);
+        }
+        g_device_cache_kept_bytes = 0;
+    }
+    for(int c = 0; c < DEVICE_CACHE_CLASSES; c++) {
+        for(void *p : local_kept[c]) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(p);}
+    }
+    return drained;
+#else
+    return 0;
+#endif
+}
+
+/* Every kept block back to the device (an allocation it refused, and teardown). */
+extern "C" void gizmo_gpu_device_cache_drain(void)
+{
+    (void) device_cache_drain_any();
+}
+
+/* Before Kokkos::finalize: nothing kept may outlive it, and later releases pass straight through. */
+extern "C" void gizmo_gpu_device_cache_release(void)
+{
+#ifdef DEVICE_CACHE_ENABLED
+    {std::lock_guard<std::mutex> guard(g_device_cache_mutex); g_device_cache_closed = 1;}
+    gizmo_gpu_device_cache_drain();
+#endif
+}
+
+/* Bytes kept for reuse: free in every sense but the device's own count. */
+extern "C" size_t gizmo_gpu_device_cache_bytes(void)
+{
+#ifdef DEVICE_CACHE_ENABLED
+    std::lock_guard<std::mutex> guard(g_device_cache_mutex);
+    return g_device_cache_kept_bytes;
+#else
+    return 0;
+#endif
+}
+
 extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
 {
     GIZMO_TIMER_FUNCTION();
-    try { return label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_DEVICE_SPACE>(label, nbytes)
-                       : Kokkos::kokkos_malloc<GIZMO_KOKKOS_DEVICE_SPACE>(nbytes); }
-    catch(const std::exception &) { return NULL; }
+#ifdef DEVICE_CACHE_ENABLED
+    const int c = device_cache_class(nbytes);
+    if(c >= 0) {
+        {
+            std::lock_guard<std::mutex> guard(g_device_cache_mutex);
+            if(!g_device_cache_closed && !g_device_cache_kept[c].empty()) {
+                void *p = g_device_cache_kept[c].back();
+                g_device_cache_kept[c].pop_back();
+                g_device_cache_kept_bytes -= device_cache_class_bytes(c);
+                auto it = g_device_cache_issued.find(p);
+                if(it != g_device_cache_issued.end()) { it->second = c; }
+                return p;
+            }
+        }
+        /* a class-size block under one label, so kept bytes are never booked to whichever caller first used the size */
+        void *p = device_alloc_plain(device_cache_class_bytes(c), "gpu_device_cache");
+        if(!p) {
+            (void) hydro_substep_dev_pool_trim_if_idle();
+            (void) nlr_mode_a_hbm_mirror_trim_if_idle();
+            (void) transport_substep_kick_pool_trim_if_idle();
+            (void) transport_substep_geom_pool_trim_if_idle();
+            (void) gpu_let_install_ring_trim_if_idle();
+            gizmo_gpu_device_cache_drain();
+            p = device_alloc_plain(device_cache_class_bytes(c), "gpu_device_cache");
+        }
+        if(p) {
+            std::lock_guard<std::mutex> guard(g_device_cache_mutex);
+            try {g_device_cache_issued[p] = c;}
+            catch(const std::bad_alloc &) {g_device_cache_issued.erase(p);}
+            return p;
+        }
+        /* Rounded class-size allocation failed even after draining the cache: retry at exact nbytes as non-cacheable. */
+        p = device_alloc_plain(nbytes, label);
+        if(p) {std::lock_guard<std::mutex> guard(g_device_cache_mutex); g_device_cache_issued.erase(p);}
+        return p;
+    }
+    void *p = device_alloc_plain(nbytes, label);
+    if(!p && nbytes > 0) {
+        (void) hydro_substep_dev_pool_trim_if_idle();
+        (void) nlr_mode_a_hbm_mirror_trim_if_idle();
+        (void) transport_substep_kick_pool_trim_if_idle();
+        (void) transport_substep_geom_pool_trim_if_idle();
+        (void) gpu_let_install_ring_trim_if_idle();
+        gizmo_gpu_device_cache_drain();
+        p = device_alloc_plain(nbytes, label);
+    }
+    /* this address may once have held a class-size block released without this function: it is not one now */
+    if(p) {std::lock_guard<std::mutex> guard(g_device_cache_mutex); g_device_cache_issued.erase(p);}
+    return p;
+#else
+    return device_alloc_plain(nbytes, label);
+#endif
 }
 
-extern "C" void gizmo_gpu_free_device(void *ptr)
+static void gizmo_gpu_free_device_impl(void *ptr, int do_fence)
 {
-    if(ptr) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(ptr);}
+    if(!ptr) {return;}
+#ifdef DEVICE_CACHE_ENABLED
+    int maybe_cache = 0;
+    {
+        std::lock_guard<std::mutex> guard(g_device_cache_mutex);
+        auto it = g_device_cache_issued.find(ptr);
+        if(it != g_device_cache_issued.end()) {
+            if(it->second < 0) { return; } /* already in cache: ignore duplicate free */
+            if(!g_device_cache_closed &&
+               g_device_cache_kept_bytes + device_cache_class_bytes(it->second) <= DEVICE_CACHE_CAP) {
+                maybe_cache = 1;
+            } else {
+                g_device_cache_issued.erase(it);
+            }
+        }
+    }
+    if(maybe_cache) {
+        if(do_fence) {Kokkos::fence("gizmo_gpu_free_device: keep the block for reuse");}   /* no queue may still use it */
+        std::lock_guard<std::mutex> guard(g_device_cache_mutex);
+        auto it = g_device_cache_issued.find(ptr);
+        if(it != g_device_cache_issued.end()) {
+            if(it->second < 0) { return; }
+            const int c = it->second;
+            const size_t blk_bytes = device_cache_class_bytes(c);
+            if(!g_device_cache_closed && g_device_cache_kept_bytes + blk_bytes <= DEVICE_CACHE_CAP) {
+                try {
+                    g_device_cache_kept[c].push_back(ptr);
+                    g_device_cache_kept_bytes += blk_bytes;
+                    it->second = ~c;
+                    return;
+                } catch(const std::bad_alloc &) {
+                    /* Host bookkeeping OOM: fall through and return the block directly to the device. */
+                }
+            }
+            g_device_cache_issued.erase(it);
+        }
+    }
+#else
+    (void) do_fence;
+#endif
+    Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(ptr);
 }
 
+extern "C" void gizmo_gpu_free_device(void *ptr) {gizmo_gpu_free_device_impl(ptr, 1);}
+extern "C" void gizmo_gpu_free_device_unfenced(void *ptr) {gizmo_gpu_free_device_impl(ptr, 0);}
+
+static std::mutex g_mpi_direct_mutex;
+static std::vector<void *> g_mpi_direct_retired;
+#ifdef KOKKOS_ENABLE_HIP
+struct MpiDirectAllocation {
+    size_t bytes;
+    std::string label;
+};
+static std::unordered_map<void *, MpiDirectAllocation> g_mpi_direct_allocations;
+
+static void mpi_direct_fence_before_hip_free(void)
+{
+    try {Kokkos::fence("gizmo_gpu_free_mpi_direct");}
+    catch(...) {
+        try {Kokkos::fence("gizmo_gpu_free_mpi_direct recovery");}
+        catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009003, "gizmo_gpu_free_mpi_direct: recovery fence failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        gizmo_request_controlled_stop(90009001, "gizmo_gpu_free_mpi_direct: device fence failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+    }
+}
+#endif
+
+extern "C" void *gizmo_gpu_alloc_mpi_direct(size_t nbytes, const char *label)
+{
+    if(nbytes == 0 || gizmo_gpu_default_space_is_host()) {return nullptr;}
+#ifdef KOKKOS_ENABLE_HIP
+    /* Cray GTL caches HIP IPC mappings by peer and VA. Keep wire storage outside the
+     * Kokkos hipMallocAsync pool, which can unmap and recycle those addresses. */
+    void *ptr = nullptr;
+    hipError_t status = hipMalloc(&ptr, nbytes);
+    if(status == hipErrorOutOfMemory) {
+        (void)hipGetLastError();
+        if(trim_device_pools_if_idle()) {status = hipMalloc(&ptr, nbytes);}
+    }
+    if(status != hipSuccess) {(void)hipGetLastError(); return nullptr;}
+    try {
+        std::lock_guard<std::mutex> guard(g_mpi_direct_mutex);
+        auto entry = g_mpi_direct_allocations.emplace(ptr, MpiDirectAllocation{nbytes, label ? label : ""});
+        /* Feed the same Tools callbacks as kokkos_malloc<HIPSpace>. */
+        try {
+            Kokkos::Tools::allocateData(Kokkos::Tools::make_space_handle(Kokkos::HIPSpace::name()),
+                                        entry.first->second.label, ptr, nbytes);
+        } catch(...) {
+            g_mpi_direct_allocations.erase(entry.first);
+            throw;
+        }
+    } catch(const std::bad_alloc &) {
+        /* This allocation has never been used by a kernel or exposed to MPI. */
+        mpi_direct_fence_before_hip_free();
+        (void)hipFree(ptr);
+        return nullptr;
+    }
+    return ptr;
+#else
+    return gizmo_gpu_alloc_device(nbytes, label);
+#endif
+}
+
+extern "C" void gizmo_gpu_free_mpi_direct(void *ptr)
+{
+    if(!ptr || gizmo_gpu_default_space_is_host()) {return;}
+#ifdef KOKKOS_ENABLE_HIP
+    mpi_direct_fence_before_hip_free();
+    std::lock_guard<std::mutex> guard(g_mpi_direct_mutex);
+    auto entry = g_mpi_direct_allocations.find(ptr);
+    if(entry == g_mpi_direct_allocations.end()) {return;}
+    if(hipFree(ptr) != hipSuccess) {
+        (void)hipGetLastError();
+        gizmo_request_controlled_stop(90009001, "gizmo_gpu_free_mpi_direct: hipFree failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return;
+    }
+    Kokkos::Tools::deallocateData(Kokkos::Tools::make_space_handle(Kokkos::HIPSpace::name()),
+                                  std::move(entry->second.label), ptr, entry->second.bytes);
+    g_mpi_direct_allocations.erase(entry);
+#else
+    gizmo_gpu_free_device(ptr);
+#endif
+}
+
+bool gizmo_gpu_grow_mpi_direct(char *&ptr, size_t &capacity, size_t need, const char *label)
+{
+    if(need <= capacity) {return true;}
+    /* Geometric growth headroom (1.25x) avoids repeated retirements on incremental size creep,
+     * falling back to exact-fit if the extra 25% would exceed available HBM headroom. */
+    size_t alloc_need = need;
+    if(capacity > 0) {
+        const size_t pad = capacity / 4;
+        const size_t geom = (capacity <= SIZE_MAX - pad) ? (capacity + pad) : need;
+        if(geom > need && gizmo_device_has_room(geom, 0.5)) {
+            alloc_need = geom;
+        }
+    }
+    char *fresh = (char *)gizmo_gpu_alloc_mpi_direct(alloc_need, label);
+    if(!fresh && alloc_need > need) {
+        alloc_need = need;
+        fresh = (char *)gizmo_gpu_alloc_mpi_direct(alloc_need, label);
+    }
+    if(!fresh) {return false;}
+    /* MPI may still cache the old address even though the exchange has drained. */
+    if(ptr) {
+        try {
+            std::lock_guard<std::mutex> guard(g_mpi_direct_mutex);
+            g_mpi_direct_retired.push_back(ptr);
+        } catch(const std::bad_alloc &) {
+            gizmo_gpu_free_mpi_direct(fresh);
+            return false;
+        }
+    }
+    ptr = fresh;
+    capacity = alloc_need;
+    return true;
+}
+
+static int mpi_direct_retired_trim(void)
+{
+    std::vector<void *> retired;
+    {
+        std::lock_guard<std::mutex> guard(g_mpi_direct_mutex);
+        retired.swap(g_mpi_direct_retired);
+    }
+    for(void *ptr : retired) {gizmo_gpu_free_mpi_direct(ptr);}
+    return !retired.empty();
+}
+
+void gizmo_gpu_mpi_direct_release(void)
+{
+    (void)mpi_direct_retired_trim();
+}
+
+extern "C" void gizmo_gpu_fence_device(void) {Kokkos::fence("gizmo_gpu_fence_device");}
+extern "C" int  gizmo_gpu_is_host_backend(void) {return gizmo_gpu_default_space_is_host() ? 1 : 0;}
+
+/* Host->device copy ordered on Kokkos::DefaultExecutionSpace (not across unrelated
+   non-default streams). Callers using separate execution-space instances must fence
+   those instances explicitly before reusing dst_device. */
 extern "C" void gizmo_gpu_copy_to_device(void *dst_device, const void *src_host, size_t nbytes)
 {
     GIZMO_TIMER_FUNCTION();
     if(nbytes == 0) {return;}
-    Kokkos::deep_copy(Kokkos::View<char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((char *) dst_device, nbytes),
+    Kokkos::DefaultExecutionSpace exec;
+    Kokkos::deep_copy(exec,
+                      Kokkos::View<char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((char *) dst_device, nbytes),
                       Kokkos::View<const char*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((const char *) src_host, nbytes));
+    exec.fence("gizmo_gpu_copy_to_device");
+}
+
+/* A large copy from PAGEABLE host memory to the device, through one small page-locked staging buffer in chunks.
+   One deep_copy of a gigabyte-sized pageable buffer stalls for seconds at random on Grace + Blackwell (the device LET
+   install, fire2ics on one node: 1.3-6.6 s on ~6% of exchanges for 1.2-2.2 GB, mean 0.1 s), and every rank then waits for
+   the one that stalled; staged in 64 MB chunks it did not stall once in 160 exchanges (max 0.19 s). Pinning the whole
+   buffer instead also removed the stalls, but holding gigabytes page-locked per rank slowed the next large managed
+   allocation 5-13x on a node short of host memory, so only the staging buffer is pinned: 64 MB per rank, allocated on
+   first use, kept (counted in the ledger's pinned-host family) and released by gizmo_gpu_copy_staging_release at teardown;
+   if it cannot be had it is not asked for again.
+   Each chunk's copy completes before the next chunk is written into the buffer (fenced on exec), so the buffer is
+   never refilled under a copy still reading it. Without the staging buffer (it could not be had) the plain copy runs. */
+/* Double-buffered 2 x 32 MiB persistent page-locked staging (same 64 MiB total pinned footprint
+   as the prior single 64 MiB buffer): overlaps OpenMP host copy/pack into slot (k+1)&1 with async
+   H2D/D2H DMA of slot k&1 via per-slot GizmoGpuEvents, avoiding intermediate exec.fence() stalls
+   and accelerating medium (1..64 MiB) pageable transfers as well. */
+static void  *g_copy_staging[2] = {NULL, NULL};
+static size_t g_copy_staging_slot_bytes = 0;
+static int    g_copy_staging_refused = 0;   /* the pinned allocation failed once: not asked for again */
+static GizmoGpuEvent g_copy_staging_ev[2];
+static int    g_copy_staging_ev_ready = 0;
+static const size_t COPY_STAGING_SLOT_BYTES  = (size_t) 32 << 20;
+static const size_t COPY_STAGING_MIN_BYTES   = (size_t)  1 << 20;
+static const size_t COPY_STAGING_PIECE_BYTES = (size_t)  1 << 20;
+
+static int gizmo_gpu_copy_staging_ensure(void)
+{
+    if(gizmo_gpu_default_space_is_host()) {return 0;}
+    if(g_copy_staging[0] && g_copy_staging[1]) {return 1;}
+    if(g_copy_staging_refused) {return 0;}
+    g_copy_staging[0] = gizmo_gpu_alloc_pinned_host(COPY_STAGING_SLOT_BYTES, "copy_to_device_staging_0");
+    g_copy_staging[1] = g_copy_staging[0] ? gizmo_gpu_alloc_pinned_host(COPY_STAGING_SLOT_BYTES, "copy_to_device_staging_1") : NULL;
+    if(g_copy_staging[0] && g_copy_staging[1]) {
+        g_copy_staging_slot_bytes = COPY_STAGING_SLOT_BYTES;
+        gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, (long long)(2 * g_copy_staging_slot_bytes));
+        if(g_copy_staging_ev[0].create() == 0 && g_copy_staging_ev[1].create() == 0) {
+            g_copy_staging_ev_ready = 1;
+        } else {
+            g_copy_staging_ev[0].destroy(); g_copy_staging_ev[1].destroy();
+            g_copy_staging_ev_ready = 0;
+        }
+        return 1;
+    }
+    if(g_copy_staging[0]) {gizmo_gpu_free_pinned_host(g_copy_staging[0]); g_copy_staging[0] = NULL;}
+    if(g_copy_staging[1]) {gizmo_gpu_free_pinned_host(g_copy_staging[1]); g_copy_staging[1] = NULL;}
+    g_copy_staging_slot_bytes = 0;
+    g_copy_staging_refused = 1;
+    return 0;
+}
+
+extern "C" int gizmo_gpu_copy_staging_get_slots(void **slot0_out, void **slot1_out, size_t *slot_bytes_out)
+{
+    if(!gizmo_gpu_copy_staging_ensure()) {
+        if(slot0_out) {*slot0_out = NULL;}
+        if(slot1_out) {*slot1_out = NULL;}
+        if(slot_bytes_out) {*slot_bytes_out = 0;}
+        return 0;
+    }
+    if(slot0_out) {*slot0_out = g_copy_staging[0];}
+    if(slot1_out) {*slot1_out = g_copy_staging[1];}
+    if(slot_bytes_out) {*slot_bytes_out = g_copy_staging_slot_bytes;}
+    return 1;
+}
+
+extern "C" int gizmo_gpu_copy_to_device_staged(void *dst_device, const void *src_host, size_t nbytes)
+{
+    if(nbytes == 0) {return 1;}
+    auto fail_staged = [&](const char *msg, Kokkos::DefaultExecutionSpace *ex_opt) -> int {
+        /* Always drain the submitting execution space before returning so callers can
+         * safely release/reuse buffers on the way to the collective stop poll. If the
+         * recovery fence itself fails, device completion is unknown and later cleanup
+         * fences would throw and strand MPI peers -> fail-fast per gizmo_fatal.h. */
+        try {
+            if(ex_opt) { ex_opt->fence("gizmo_gpu_copy_to_device_staged_err"); }
+            else       { Kokkos::DefaultExecutionSpace().fence("gizmo_gpu_copy_to_device_staged_err"); }
+        } catch(const std::exception &e) {
+            char fmsg[256];
+            snprintf(fmsg, sizeof(fmsg), "%s (recovery fence failed: %s)", msg, e.what());
+            gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+        }
+        if(ex_opt && g_copy_staging_ev_ready) {
+            g_copy_staging_ev[0].destroy();
+            g_copy_staging_ev[1].destroy();
+            g_copy_staging_ev_ready = 0;
+        }
+        gizmo_request_controlled_stop(90009001, msg, __FILE__, __LINE__, __FUNCTION__);
+        return 0;
+    };
+    if(nbytes < COPY_STAGING_MIN_BYTES || !gizmo_gpu_copy_staging_ensure()) {
+        try {
+            gizmo_gpu_copy_to_device(dst_device, src_host, nbytes);
+        } catch(const std::exception &) {
+            return fail_staged("gizmo_gpu_copy_to_device_staged: direct H2D copy failed", NULL);
+        }
+        return 1;
+    }
+    Kokkos::DefaultExecutionSpace exec;
+    int slot = 0;
+    int in_flight[2] = {0, 0};
+    int ev_ok[2] = {0, 0};
+    for(size_t off = 0; off < nbytes; off += g_copy_staging_slot_bytes)
+    {
+        if(in_flight[slot]) {
+            if(ev_ok[slot]) {
+                if(g_copy_staging_ev[slot].synchronize() != 0) {
+                    return fail_staged("gizmo_gpu_copy_to_device_staged: event synchronize failed", &exec);
+                }
+            } else {
+                try { exec.fence("gizmo_gpu_copy_to_device_staged"); }
+                catch(const std::exception &) {
+                    return fail_staged("gizmo_gpu_copy_to_device_staged: fence failed", &exec);
+                }
+            }
+            in_flight[slot] = 0;
+            ev_ok[slot] = 0;
+        }
+        const size_t n = (nbytes - off < g_copy_staging_slot_bytes) ? nbytes - off : g_copy_staging_slot_bytes;
+        const long npieces = (long) ((n + COPY_STAGING_PIECE_BYTES - 1) / COPY_STAGING_PIECE_BYTES);
+        char *dst_s = (char *) g_copy_staging[slot];
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(npieces > 1)
+#endif
+        for(long q = 0; q < npieces; q++)
+        {
+            const size_t a = (size_t) q * COPY_STAGING_PIECE_BYTES;
+            const size_t m = (n - a < COPY_STAGING_PIECE_BYTES) ? n - a : COPY_STAGING_PIECE_BYTES;
+            memcpy(dst_s + a, (const char *) src_host + off + a, m);
+        }
+        try {
+            Kokkos::deep_copy(exec,
+                              Kokkos::View<char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((char *) dst_device + off, n),
+                              Kokkos::View<const char*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(dst_s, n));
+        } catch(const std::exception &) {
+            return fail_staged("gizmo_gpu_copy_to_device_staged: staged H2D copy failed", &exec);
+        }
+        ev_ok[slot] = (g_copy_staging_ev_ready && g_copy_staging_ev[slot].record(exec) == 0) ? 1 : 0;
+        if(!ev_ok[slot]) {
+            try { exec.fence("gizmo_gpu_copy_to_device_staged"); }
+            catch(const std::exception &) {
+                return fail_staged("gizmo_gpu_copy_to_device_staged: fallback fence failed", &exec);
+            }
+        }
+        in_flight[slot] = ev_ok[slot];
+        slot ^= 1;
+    }
+    try { exec.fence("gizmo_gpu_copy_to_device_staged"); }
+    catch(const std::exception &) {
+        return fail_staged("gizmo_gpu_copy_to_device_staged: final fence failed", &exec);
+    }
+    return 1;
+}
+
+extern "C" int gizmo_gpu_copy_to_device_staged_batch(const struct gizmo_gpu_copy_region *regions, int n_regions)
+{
+    if(!regions || n_regions <= 0) {return 1;}
+    size_t total_bytes = 0;
+    for(int r = 0; r < n_regions; r++) {
+        if(regions[r].nbytes == 0) {continue;}
+        if(regions[r].nbytes > SIZE_MAX - total_bytes) {total_bytes = SIZE_MAX; break;}
+        total_bytes += regions[r].nbytes;
+    }
+    if(total_bytes == 0) {return 1;}
+    /* Small batches already share one host lifetime. Queue their copies
+     * together without allocating pinned staging or fencing each region. */
+    const bool staged = total_bytes >= COPY_STAGING_MIN_BYTES && gizmo_gpu_copy_staging_ensure();
+    Kokkos::DefaultExecutionSpace exec;
+    auto fail_batch = [&](const char *msg) -> int {
+        try {
+            exec.fence("gizmo_gpu_copy_to_device_staged_batch_err");
+        } catch(const std::exception &e) {
+            char fmsg[256];
+            snprintf(fmsg, sizeof(fmsg), "%s (recovery fence failed: %s)", msg, e.what());
+            gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+        }
+        if(staged && g_copy_staging_ev_ready) {
+            g_copy_staging_ev[0].destroy();
+            g_copy_staging_ev[1].destroy();
+            g_copy_staging_ev_ready = 0;
+        }
+        gizmo_request_controlled_stop(90009001, msg, __FILE__, __LINE__, __FUNCTION__);
+        return 0;
+    };
+    if(!staged) {
+        using Device = Kokkos::View<char *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+        using Host = Kokkos::View<const char *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+        try {
+            for(int r = 0; r < n_regions; r++) {
+                const auto &reg = regions[r];
+                if(reg.nbytes > 0) {
+                    Kokkos::deep_copy(exec, Device((char *)reg.dst_device, reg.nbytes),
+                                      Host((const char *)reg.src_host, reg.nbytes));
+                }
+            }
+            exec.fence("gizmo_gpu_copy_to_device_staged_batch_direct");
+        } catch(...) {
+            return fail_batch("gizmo_gpu_copy_to_device_staged_batch: direct H2D copy failed");
+        }
+        return 1;
+    }
+    int slot = 0;
+    size_t slot_used = 0;
+    int in_flight[2] = {0, 0};
+    int ev_ok[2] = {0, 0};
+    auto retire_slot = [&]() -> int {
+        if(slot_used == 0) {return 1;}
+        ev_ok[slot] = (g_copy_staging_ev_ready && g_copy_staging_ev[slot].record(exec) == 0) ? 1 : 0;
+        if(!ev_ok[slot]) {
+            try { exec.fence("gizmo_gpu_copy_to_device_staged_batch"); }
+            catch(const std::exception &) {
+                return fail_batch("gizmo_gpu_copy_to_device_staged_batch: fallback fence failed");
+            }
+        }
+        in_flight[slot] = ev_ok[slot];
+        slot ^= 1;
+        slot_used = 0;
+        return 1;
+    };
+    auto acquire_slot = [&]() -> int {
+        if(!in_flight[slot]) {return 1;}
+        if(ev_ok[slot]) {
+            if(g_copy_staging_ev[slot].synchronize() != 0) {
+                return fail_batch("gizmo_gpu_copy_to_device_staged_batch: event synchronize failed");
+            }
+        } else {
+            try { exec.fence("gizmo_gpu_copy_to_device_staged_batch"); }
+            catch(const std::exception &) {
+                return fail_batch("gizmo_gpu_copy_to_device_staged_batch: fence failed");
+            }
+        }
+        in_flight[slot] = 0;
+        ev_ok[slot] = 0;
+        return 1;
+    };
+    constexpr size_t kAlign = 64;
+    for(int r = 0; r < n_regions; r++) {
+        const size_t rbytes = regions[r].nbytes;
+        if(rbytes == 0) {continue;}
+        char *const dst_base = (char *) regions[r].dst_device;
+        const char *const src_base = (const char *) regions[r].src_host;
+        for(size_t off = 0; off < rbytes; ) {
+            const size_t aligned_used = (slot_used + (kAlign - 1)) & ~(kAlign - 1);
+            if(aligned_used >= g_copy_staging_slot_bytes) {
+                if(!retire_slot()) {return 0;}
+            } else {
+                slot_used = aligned_used;
+            }
+            if(slot_used == 0 && !acquire_slot()) {return 0;}
+            const size_t avail = g_copy_staging_slot_bytes - slot_used;
+            const size_t rem = rbytes - off;
+            const size_t n = (rem < avail) ? rem : avail;
+            char *const dst_s = (char *) g_copy_staging[slot] + slot_used;
+            const long npieces = (long) ((n + COPY_STAGING_PIECE_BYTES - 1) / COPY_STAGING_PIECE_BYTES);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(npieces > 1)
+#endif
+            for(long q = 0; q < npieces; q++) {
+                const size_t a = (size_t) q * COPY_STAGING_PIECE_BYTES;
+                const size_t m = (n - a < COPY_STAGING_PIECE_BYTES) ? n - a : COPY_STAGING_PIECE_BYTES;
+                memcpy(dst_s + a, src_base + off + a, m);
+            }
+            try {
+                Kokkos::deep_copy(exec,
+                                  Kokkos::View<char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(dst_base + off, n),
+                                  Kokkos::View<const char*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(dst_s, n));
+            } catch(const std::exception &) {
+                return fail_batch("gizmo_gpu_copy_to_device_staged_batch: staged H2D copy failed");
+            }
+            slot_used += n;
+            off += n;
+            if(slot_used >= g_copy_staging_slot_bytes) {
+                if(!retire_slot()) {return 0;}
+            }
+        }
+    }
+    try { exec.fence("gizmo_gpu_copy_to_device_staged_batch"); }
+    catch(const std::exception &) {
+        return fail_batch("gizmo_gpu_copy_to_device_staged_batch: final fence failed");
+    }
+    return 1;
+}
+
+extern "C" void gizmo_gpu_copy_staging_release(void)
+{
+    if(!g_copy_staging[0] && !g_copy_staging[1]) {return;}
+    if(g_copy_staging_ev_ready) {
+        g_copy_staging_ev[0].destroy();
+        g_copy_staging_ev[1].destroy();
+        g_copy_staging_ev_ready = 0;
+    }
+    size_t freed = 0;
+    for(int s = 0; s < 2; s++) {
+        if(g_copy_staging[s]) {
+            gizmo_gpu_free_pinned_host(g_copy_staging[s]);
+            g_copy_staging[s] = NULL;
+            freed += g_copy_staging_slot_bytes;
+        }
+    }
+    if(freed > 0) {gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, -(long long) freed);}
+    g_copy_staging_slot_bytes = 0;
 }
 
 extern "C" void gizmo_gpu_copy_to_host(void *dst_host, const void *src_device, size_t nbytes)
@@ -694,11 +1956,108 @@ extern "C" void gizmo_gpu_copy_to_host(void *dst_host, const void *src_device, s
                       Kokkos::View<const char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((const char *) src_device, nbytes));
 }
 
+extern "C" int gizmo_gpu_copy_from_device_staged(void *dst_host, const void *src_device, size_t nbytes)
+{
+    if(nbytes == 0) {return 1;}
+    auto fail_staged_d2h = [&](const char *msg, Kokkos::DefaultExecutionSpace *ex_opt) -> int {
+        /* Mirror H2D recovery contract: always drain before returning so pinned staging slots
+         * are never reused while DMA may still be in flight; fail-fast if the drain itself fails. */
+        try {
+            if(ex_opt) { ex_opt->fence("gizmo_gpu_copy_from_device_staged_err"); }
+            else       { Kokkos::DefaultExecutionSpace().fence("gizmo_gpu_copy_from_device_staged_err"); }
+        } catch(const std::exception &e) {
+            char fmsg[256];
+            snprintf(fmsg, sizeof(fmsg), "%s (recovery fence failed: %s)", msg, e.what());
+            gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+        }
+        if(ex_opt && g_copy_staging_ev_ready) {
+            g_copy_staging_ev[0].destroy();
+            g_copy_staging_ev[1].destroy();
+            g_copy_staging_ev_ready = 0;
+        }
+        gizmo_request_controlled_stop(90009001, msg, __FILE__, __LINE__, __FUNCTION__);
+        return 0;
+    };
+    if(nbytes < COPY_STAGING_MIN_BYTES || !gizmo_gpu_copy_staging_ensure()) {
+        try {
+            Kokkos::DefaultExecutionSpace exec;
+            Kokkos::deep_copy(exec,
+                              Kokkos::View<char*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((char *) dst_host, nbytes),
+                              Kokkos::View<const char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((const char *) src_device, nbytes));
+            exec.fence("gizmo_gpu_copy_from_device_staged_direct");
+        } catch(const std::exception &) {
+            return fail_staged_d2h("gizmo_gpu_copy_from_device_staged: direct D2H copy failed", NULL);
+        }
+        return 1;
+    }
+    Kokkos::DefaultExecutionSpace exec;
+    const size_t chunk = g_copy_staging_slot_bytes;
+    int slot = 0;
+    int in_flight[2] = {0, 0};
+    int ev_ok[2] = {0, 0};
+    size_t pending_off[2] = {0, 0}, pending_n[2] = {0, 0};
+    auto drain_slot = [&](int s) -> int {
+        if(!in_flight[s]) {return 1;}
+        if(ev_ok[s]) {
+            if(g_copy_staging_ev[s].synchronize() != 0) {
+                return fail_staged_d2h("gizmo_gpu_copy_from_device_staged: event synchronize failed", &exec);
+            }
+        } else {
+            try { exec.fence("gizmo_gpu_copy_from_device_staged"); }
+            catch(const std::exception &) {
+                return fail_staged_d2h("gizmo_gpu_copy_from_device_staged: drain fence failed", &exec);
+            }
+        }
+        in_flight[s] = 0; ev_ok[s] = 0;
+        const size_t n = pending_n[s], off = pending_off[s];
+        const char *src_s = (const char *) g_copy_staging[s];
+        const long npieces = (long)((n + COPY_STAGING_PIECE_BYTES - 1) / COPY_STAGING_PIECE_BYTES);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(npieces > 1 && gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) n))
+#endif
+        for(long q = 0; q < npieces; q++) {
+            const size_t a = (size_t) q * COPY_STAGING_PIECE_BYTES;
+            const size_t m = (n - a < COPY_STAGING_PIECE_BYTES) ? n - a : COPY_STAGING_PIECE_BYTES;
+            memcpy((char *) dst_host + off + a, src_s + a, m);
+        }
+        return 1;
+    };
+    for(size_t off = 0; off < nbytes; off += chunk) {
+        if(!drain_slot(slot)) {return 0;}
+        const size_t n = (nbytes - off < chunk) ? (nbytes - off) : chunk;
+        char *dst_s = (char *) g_copy_staging[slot];
+        try {
+            Kokkos::deep_copy(exec,
+                              Kokkos::View<char*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(dst_s, n),
+                              Kokkos::View<const char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((const char *) src_device + off, n));
+        } catch(const std::exception &) {
+            return fail_staged_d2h("gizmo_gpu_copy_from_device_staged: async D2H copy failed", &exec);
+        }
+        pending_off[slot] = off;
+        pending_n[slot] = n;
+        ev_ok[slot] = (g_copy_staging_ev_ready && g_copy_staging_ev[slot].record(exec) == 0) ? 1 : 0;
+        in_flight[slot] = 1;
+        slot ^= 1;
+    }
+    /* Drain older in-flight slot first so its host memcpy overlaps with the final chunk's DMA. */
+    if(!drain_slot(slot)) {return 0;}
+    if(!drain_slot(slot ^ 1)) {return 0;}
+    return 1;
+}
+
 extern "C" void *gizmo_gpu_alloc_host(size_t nbytes, const char *label)
 {
     try { return label ? Kokkos::kokkos_malloc<Kokkos::HostSpace>(label, nbytes)
                        : Kokkos::kokkos_malloc<Kokkos::HostSpace>(nbytes); }
-    catch(const std::exception &) { return NULL; }
+    catch(const std::exception &) {
+        if(particle_staging_pool_trim_if_idle())
+        {
+            try { return label ? Kokkos::kokkos_malloc<Kokkos::HostSpace>(label, nbytes)
+                               : Kokkos::kokkos_malloc<Kokkos::HostSpace>(nbytes); }
+            catch(const std::exception &) {}
+        }
+        return NULL;
+    }
 }
 
 /* Page-locked host memory is a node resource: it cannot be paged out, so what one rank pins is
@@ -708,7 +2067,15 @@ extern "C" void *gizmo_gpu_alloc_pinned_host(size_t nbytes, const char *label)
 {
     try { return label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_PINNED_HOST_SPACE>(label, nbytes)
                        : Kokkos::kokkos_malloc<GIZMO_KOKKOS_PINNED_HOST_SPACE>(nbytes); }
-    catch(const std::exception &) { return NULL; }
+    catch(const std::exception &) {
+        if(particle_staging_pool_trim_if_idle())
+        {
+            try { return label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_PINNED_HOST_SPACE>(label, nbytes)
+                               : Kokkos::kokkos_malloc<GIZMO_KOKKOS_PINNED_HOST_SPACE>(nbytes); }
+            catch(const std::exception &) {}
+        }
+        return NULL;
+    }
 }
 
 extern "C" void gizmo_gpu_free_pinned_host(void *ptr)
@@ -728,6 +2095,104 @@ extern "C" void gpu_particles_uvm_free(void *ptr)
 #endif
         Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ptr);
     }
+}
+
+extern "C" int gizmo_gpu_get_pci_bus_id(char *buf, int len)
+{
+#if defined(KOKKOS_ENABLE_HIP)
+    if(!buf || len <= 1) {return 0;}
+    int dev = 0;
+    if(hipGetDevice(&dev) != hipSuccess) { (void)hipGetLastError(); return 0; }
+    if(hipDeviceGetPCIBusId(buf, len, dev) != hipSuccess) { (void)hipGetLastError(); buf[0] = '\0'; return 0; }
+    buf[len - 1] = '\0';
+    return (buf[0] != '\0') ? 1 : 0;
+#else
+    if(buf && len > 0) {buf[0] = '\0';}
+    return 0;
+#endif
+}
+
+#if defined(KOKKOS_ENABLE_HIP)
+static void hip_prefetch_checked(const void *ptr, size_t nbytes, int dev, hipStream_t stream)
+{
+    if(!ptr || nbytes == 0) {return;}
+    size_t free_b = 0, total_b = 0;
+    if(hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b > 0) {
+        const int rpg = (GizmoRanksPerGpu > 0) ? GizmoRanksPerGpu : 1;
+        const size_t share_b = total_b / (size_t)rpg;
+        /* Guard against obvious HBM over-commit (already-resident pages are not in free_b,
+         * so gate against this rank's total HBM share). */
+        if(nbytes > (size_t)(0.80 * (double)share_b)) {return;}
+    } else {
+        (void)hipGetLastError();
+    }
+    const hipError_t rc = hipMemPrefetchAsync(ptr, nbytes, dev, stream);
+    if(rc != hipSuccess) {
+        (void)hipGetLastError();
+        static int reported_prefetch_err = 0;
+        if(!reported_prefetch_err && ThisTask == 0) {
+            reported_prefetch_err = 1;
+            printf("Particle storage: hipMemPrefetchAsync returned '%s' (%zu bytes); continuing without prefetch.\n",
+                   hipGetErrorString(rc), nbytes);
+            fflush(stdout);
+        }
+    }
+}
+#endif
+
+extern "C" void gpu_particles_arena_prefetch_range_to_device(int start, int count, int include_cellp)
+{
+#if defined(KOKKOS_ENABLE_HIP)
+    if(count <= 0 || start < 0) {return;}
+    if(hip_memory_is_host_coherent_apu()) {return;}
+    if(!gizmo_particle_storage_device_reads_in_place()) {return;}
+    int dev = 0;
+    if(hipGetDevice(&dev) != hipSuccess) { (void)hipGetLastError(); return; }
+    hipStream_t stream = Kokkos::DefaultExecutionSpace().hip_stream();
+    if(P && start < All.MaxPart) {
+        int n_p = count;
+        if(n_p > All.MaxPart - start) {n_p = All.MaxPart - start;}
+        if(n_p > 0) {
+            hip_prefetch_checked(P + start, (size_t)n_p * sizeof(struct particle_data), dev, stream);
+        }
+    }
+    if(include_cellp && CellP && start < All.MaxPartGas) {
+        int n_c = count;
+        if(n_c > All.MaxPartGas - start) {n_c = All.MaxPartGas - start;}
+        if(n_c > 0) {
+            hip_prefetch_checked(CellP + start, (size_t)n_c * sizeof(struct gas_cell_data), dev, stream);
+        }
+    }
+    if(hipStreamSynchronize(stream) != hipSuccess) {(void)hipGetLastError();}
+#else
+    (void)start; (void)count; (void)include_cellp;
+#endif
+}
+
+extern "C" void gpu_particles_arena_prefetch_to_device(void)
+{
+#if defined(KOKKOS_ENABLE_HIP)
+    if(hip_memory_is_host_coherent_apu()) {return;}
+    if(!gizmo_particle_storage_device_reads_in_place()) {return;}
+    int dev = 0;
+    if(hipGetDevice(&dev) != hipSuccess) { (void)hipGetLastError(); return; }
+    hipStream_t stream = Kokkos::DefaultExecutionSpace().hip_stream();
+    if(NumPart > 0 && P) {
+        int n_p = NumPart;
+        if(n_p > All.MaxPart) {n_p = All.MaxPart;}
+        if(n_p > 0) {
+            hip_prefetch_checked(P, (size_t)n_p * sizeof(struct particle_data), dev, stream);
+        }
+    }
+    if(N_gas > 0 && CellP) {
+        int n_c = N_gas;
+        if(n_c > All.MaxPartGas) {n_c = All.MaxPartGas;}
+        if(n_c > 0) {
+            hip_prefetch_checked(CellP, (size_t)n_c * sizeof(struct gas_cell_data), dev, stream);
+        }
+    }
+    if(hipStreamSynchronize(stream) != hipSuccess) {(void)hipGetLastError();}
+#endif
 }
 
 extern "C" struct particle_data *gpu_particles_arena_P(void)     {return arena_valid_ ? arena_P     : NULL;}

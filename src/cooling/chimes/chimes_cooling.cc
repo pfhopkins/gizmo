@@ -23,6 +23,7 @@
 #endif 
 #endif
 
+#include <cmath>
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
@@ -492,9 +493,10 @@ ChimesFloat calculate_total_cooling_rate(struct gasVariables *myGasVars, struct 
  * 
  * @param data The #UserData struct. 
  */
-void do_equilibrium_cooling(struct UserData data)
+bool do_equilibrium_cooling(struct UserData data)
 {
   int i, maxIter;
+  bool bracketed = false;
   ChimesFloat u, u_old, u_upper, u_lower, du, LambdaNet, dt;
 
   dt = data.myGasVars->hydro_timestep;
@@ -509,7 +511,7 @@ void do_equilibrium_cooling(struct UserData data)
   LambdaNet = -calculate_total_cooling_rate(data.myGasVars, data.myGlobalVars, data, 0); 
 
   if (data.myGasVars->temperature <= data.myGasVars->TempFloor && LambdaNet <= 0.0f)
-    return; 
+    return std::isfinite(LambdaNet) && std::isfinite(data.myGasVars->temperature);
 
   u = data.myGasVars->temperature * 1.5f * calculate_total_number_density(data.myGasVars->abundances, data.myGasVars->nH_tot, data.myGlobalVars) * BOLTZMANNCGS;
   u_old = u;
@@ -530,7 +532,7 @@ void do_equilibrium_cooling(struct UserData data)
       LambdaNet = -calculate_total_cooling_rate(data.myGasVars, data.myGlobalVars, data, 0); 
 
       if (fabs(LambdaNet * dt) < 0.10f * u_old && fabs(LambdaNet * dt) < 0.10f * u)
-	return;
+	return true;
       else
 	{
 	  /* New cooling rate has increased, and explicit 
@@ -575,6 +577,7 @@ void do_equilibrium_cooling(struct UserData data)
 	  i++;
 	}
 	  
+      bracketed = u_upper - u_old - LambdaNet * dt >= 0.0f;
       if (i == maxIter)
 	printf("WARNING: Problem with eqm cooling finding the upper bound.\n");
     }
@@ -636,7 +639,8 @@ void do_equilibrium_cooling(struct UserData data)
 	    printf("WARNING: Problem with eqm cooling finding the lower bound.\n");
 	}
       if (u_lower - u_old - LambdaNet * dt > 0.0f && i < maxIter)
-	return; /* u_lower reached TempFloor, but is still above converged solution. */
+	return std::isfinite(LambdaNet) && std::isfinite(data.myGasVars->temperature); /* constrained floor solution */
+      bracketed = u_lower - u_old - LambdaNet * dt <= 0.0f;
     }
 
   /* Iterate to convergence */
@@ -667,7 +671,7 @@ void do_equilibrium_cooling(struct UserData data)
   if (i >= maxIter)
     printf("WARNING: eqm cooling failed to converge.\n");
 
-  return;
+  return bracketed && fabs(du / u) <= 1.0e-6f && std::isfinite(LambdaNet) && std::isfinite(data.myGasVars->temperature);
 }
 
 

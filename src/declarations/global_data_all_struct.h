@@ -39,8 +39,13 @@
  * it allows the introduction of new global variables in a simple way. The only thing to do is to introduce
  * them into this structure.
  */
+#include "../galaxy_sf/stellar_tables_view.h" /* struct StellarTablesView */
 struct global_data_all_processes
 {
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+  struct StellarTablesView StellarTablesDev; /*!< the stellar-evolution tables where kernels of the default execution space read them (galaxy_sf/stellar_evolution_tables.cc); kept across a restart (core/begrun.cc) */
+  char StellarTablesFile[256]; /*!< stella-tables main table (scripts/get_stella_tables.sh); the wind table is read from the same directory */
+#endif
   long long TotNumPart;		/*!<  total particle numbers (global value) */
   long long TotN_gas;		/*!<  total gas particle number (global value) */
 
@@ -95,8 +100,8 @@ struct global_data_all_processes
 
   /* some gas/fluid arbitrary-mesh parameters */
   double DesNumNgb;		/*!< Desired number of gas cell neighbours */
-#ifdef SUBFIND
-  int DesLinkNgb;       /*! < Number of neighbors used for linking and density estimation in SUBFIND */
+#if defined(SUBFIND) || defined(SUBFIND_HBT)
+  int DesLinkNgb;       /*! < Number of neighbors used for linking and density estimation in SUBFIND; smallest subhalo (members) of SUBFIND_HBT */
 #endif
 
   double MaxNumNgbDeviation;	/*!< Maximum allowed deviation neighbour number */
@@ -199,6 +204,9 @@ struct global_data_all_processes
 
   /* parameters determining output frequency */
   int SnapshotFileCount;	/*!< number of snapshot that is written next */
+#ifdef SUBFIND_HBT
+  double TimeBetOnTheFlySubfind, TimeNextOnTheFlySubfind; /*!< catalogue-only outputs of SUBFIND_HBT (0: none; a factor in comoving runs) */
+#endif
   double TimeBetSnapshot,	/*!< simulation time interval between snapshot files */
     TimeOfFirstSnapshot,	/*!< simulation time of first snapshot files */
     CpuTimeBetRestartFile,	/*!< cpu-time between regularly generated restart files */
@@ -255,6 +263,7 @@ struct global_data_all_processes
   int GPUDriftOffloadMinCount;	/*!< own count for the particle drift. -1 = unset (a quarter of GPUElementOffloadMinCount), 0 = the device whenever there is any work */
   int GPUTreeWalkOffloadMinCount;	/*!< own count for the sources in one batch of a neighbour-loop tree walk, which is also the fewest actives Mode D takes on its busiest rank. -1 = unset (GPUTreeOffloadMinCount), 0 = the device whenever there is any work */
   int GravityHostWalkBelowActive;	/*!< below this many RANK-LOCAL active gravity candidates the gravity tree walk runs on the host instead of the device. 0 disables the count-based routing. -1 = unset (a quarter of GPUTreeOffloadMinCount) */
+  int GravityHostWalkMaxWork;		/*!< work scale (interactions/element) for host->device gravity override (discrete GPU: 4x single / 576x rank; coherent system memory: 1024x single / 1800x rank with >=64 actives). 0 disables. Default 16384 */
   int HostThreadMinCount;	/*!< per-MPI-task count of items from which a host loop runs on all OpenMP threads instead of one; sets the counts of the per-particle, neighbour-loop and bookkeeping host loops. -1 = unset (max(64, 4 x OpenMP threads)), 0 = threaded whenever there is any work */
   double TreeUpdateFullSweep_ActiveFraction;	/*!< when the device runs the dynamic tree update, it drifts every node in the tree first (which also certifies the whole tree current for the walks that follow)
 					   only if the rank-local fraction of elements being updated is at least this; below it, it brings current just the chains of nodes the kick touches. 0 = always sweep every node; above 1 = chains only, with the sweep kept as the answer to a chain list that overflows. Default 2. */
@@ -263,10 +272,14 @@ struct global_data_all_processes
 					   cannot refresh those nodes' mirror. Default 1000. */
   double CourantFac;		/*!< Courant factor */
 #ifdef CBE_INTEGRATOR
-  double CBEMassEffFloor;	/*!< CBE timestep m_eff floor fraction: m_eff = max(m_b, CBEMassEffFloor*m_cell) in the per-basis mass-depletion + moment-accel timestep criteria, so near-empty placeholder/free-slot bases cannot force an absurdly small step. Timestep-only (does not touch flux/update). Default 0.1. */
+  double CBEMassEffFloor;	/*!< CBE m_eff floor fraction: m_eff = max(m_b, CBEMassEffFloor*m_cell) in the per-basis mass-depletion + moment-accel timestep criteria (and, under CBE_INTEGRATOR_HEATFLUX, the low-mass wing floor below which central q~ is frozen to 0 while preserving m/p/T). Default 0.1. */
 #endif
 #ifdef CBE_INTEGRATOR_COLLISIONS
   double CBECollisionCrossSection;	/*!< sigma/mu_p (cross-section per unit physical particle mass) in code units, for the intra-cell CBE collision operator + collisional Riemann term. 0 disables (no-op). */
+#endif
+#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_COLLISIONS)
+  double CBEGrainCrossSectionRenorm; /*!< multiplicative normalization of the geometric CBE grain collision cross-section */
+  double CBEGrainRestitution;	/*!< grain-grain coefficient of restitution for CBE dust collisions; 1 is elastic */
 #endif
 
   /* how much of the system has to be active before the tree is rebuilt, and before the particles
@@ -443,6 +456,12 @@ struct global_data_all_processes
     double CR_frag_coeff[N_CR_PARTICLE_BINS];
     double CR_diffusion_coeff_bin_factor[N_CR_PARTICLE_BINS]; /* each bin's diffusivity relative to GV protons, for the constant-coefficient models (diffusion_coefficient_constant) */
     double CR_gamma_eos_in_bin[N_CR_PARTICLE_BINS]; /* each bin's CR adiabatic index (gamma_eos_of_crs_in_bin) */
+    double CR_ion_rate_weight[N_CR_PARTICLE_BINS];  /* each bin's static Bethe-Bloch ionization weight at bin center */
+    double CR_xm_e[N_CR_PARTICLE_BINS];             /* dimensionless energy lower bound (xm or xm^2) for slope LUT */
+    double CR_xp_e[N_CR_PARTICLE_BINS];             /* dimensionless energy upper bound (xp or xp^2) for slope LUT */
+    double CR_inv_log_width_e[N_CR_PARTICLE_BINS];  /* 1 / log(CR_xp_e / CR_xm_e) for slope LUT */
+    double CR_ln_xm[N_CR_PARTICLE_BINS];            /* log(min_rigidity / center_rigidity) */
+    double CR_ln_xp[N_CR_PARTICLE_BINS];            /* log(max_rigidity / center_rigidity) */
     double CR_rad_decay_coeff[N_CR_PARTICLE_BINS];
     int CR_species_ID_active_list[N_CR_PARTICLE_SPECIES];
 #endif

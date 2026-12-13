@@ -29,6 +29,7 @@ void domain_findSplit_balanced(int cpustart, int ncpu, int first, int last);
 void domain_free(void);
 void domain_shiftSplit(void);
 void domain_sumCost(void);
+void domain_sumCost_ex(int skip_walk_toptree);
 void domain_update_adaptive_weights(void);
 #if (DOMAIN_TIMEBINS == 1)
 void domain_init_timebin_costs(void);

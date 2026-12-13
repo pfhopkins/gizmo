@@ -9,7 +9,11 @@
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../galaxy_sf/single_star_record.h"
 #include "../domain/domain.h"
+#ifdef CBE_INTEGRATOR_RADIATION
+#include "../radiation/rt_functions.h"
+#endif
 
 /* Particles of each type in the input file whose header was read last. The io_header keeps a 32-bit
    field for this because the unformatted-binary formats fix its 256-byte layout, but an HDF5 file can
@@ -42,6 +46,52 @@ static void npart_in_file_from_binary_header(void) {for(int t = 0; t < 6; t++) {
  * by Phil Hopkins (phopkins@caltech.edu) for GIZMO.
  */
 
+#ifdef GALSF_RESOLVEDISM
+/* the single stars (Type 4 with a record) as read: from initial conditions (RestartFlag 0, INPUT_READ_STELLA_STARS) or a snapshot
+   (RestartFlag 2). An absent birth metallicity or formation time arrives as NaN, told apart from a
+   value of zero; the fill is per file, so in a multi-file set a star in a file without the dataset is caught. Type 4 without a positive SingleStarDrawnMass is no single star. */
+static long long stella_no_drawn_mass, stella_bad_drawn_mass; /* Type 4 particles read from a file without drawn masses (initial conditions); with one that is not finite or negative */
+static void stella_stars_check(void)
+{
+    enum {NO_DRAWN, BAD_AGE, LATE_AGE, BAD_Z, LOW_Z, STARS, LOW_A, BAD_MASS, BAD_DRAWN, NCOUNT};
+    long long n[NCOUNT] = {0}; n[NO_DRAWN] = stella_no_drawn_mass; n[BAD_DRAWN] = stella_bad_drawn_mass;
+    for(int i = 0; i < NumPart; i++) {
+        if(P[i].Type != 4) {continue;}
+        if(P[i].StarIdx <= 0) {if(isnan(P[i].StellarAge)) {P[i].StellarAge = 0;} continue;}
+        const double Zb = SingleStars.Z_birth[single_star_slot(P[i].StarIdx)];
+        n[STARS]++;
+        if(!isfinite(P[i].StellarAge)) {n[BAD_AGE]++;}
+        else if((float)P[i].StellarAge > (float)All.TimeBegin) {n[LATE_AGE]++;} /* as floats: the file may hold single precision */
+        else {
+            if(P[i].StellarAge > All.TimeBegin) {P[i].StellarAge = All.TimeBegin;} /* clamp float-rounded overshoot so age is never negative */
+            if(All.ComovingIntegrationOn && P[i].StellarAge <= 0) {n[LOW_A]++;} /* a formation scale factor; physical time 0 is legal */
+        }
+        if(!isfinite(Zb)) {n[BAD_Z]++;} else if(Zb < 0 || (Zb == 0 && RestartFlag == 0)) {n[LOW_Z]++;} /* a snapshot may hold a star born in metal-free gas */
+        if(!isfinite(P[i].Mass) || P[i].Mass <= 0) {n[BAD_MASS]++;} /* a massless star would be taken for one still collecting its gas */
+    }
+    MPI_Allreduce(MPI_IN_PLACE, n, NCOUNT, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    if(ThisTask == 0) {
+        printf("Single stars: %lld read with their formation time and record\n", n[STARS]);
+        if(n[NO_DRAWN]) {printf("Single stars: the ICs have no SingleStarDrawnMass for %lld Type 4 particles: they are not single stars\n", n[NO_DRAWN]);}
+        if(n[BAD_AGE]) {printf("Single stars: %lld have no StellarFormationTime dataset or a value that is not finite\n", n[BAD_AGE]);}
+        if(n[LATE_AGE]) {printf("Single stars: %lld have a StellarFormationTime after TimeBegin (negative age)\n", n[LATE_AGE]);}
+        if(n[LOW_A]) {printf("Single stars: %lld have a formation scale factor of zero or below (ComovingIntegrationOn)\n", n[LOW_A]);}
+        if(n[BAD_Z]) {printf("Single stars: %lld have no SingleStarBirthMetallicity dataset or a value that is not finite\n", n[BAD_Z]);}
+        if(n[LOW_Z]) {printf("Single stars: %lld have a SingleStarBirthMetallicity %s\n", n[LOW_Z], RestartFlag == 0 ? "of zero or below" : "below zero");}
+        if(n[BAD_MASS]) {printf("Single stars: %lld have a mass of zero or below, or not finite\n", n[BAD_MASS]);}
+        if(n[BAD_DRAWN]) {printf("Single stars: %lld Type 4 particles have a SingleStarDrawnMass that is not finite or negative\n", n[BAD_DRAWN]);}
+        fflush(stdout);
+    }
+    if(n[BAD_AGE]) {endrun(91603);}
+    if(n[LATE_AGE]) {endrun(91604);}
+    if(n[BAD_Z]) {endrun(91605);}
+    if(n[LOW_Z]) {endrun(91606);}
+    if(n[LOW_A]) {endrun(91608);}
+    if(n[BAD_MASS]) {endrun(91609);}
+    if(n[BAD_DRAWN]) {endrun(91611);}
+}
+#endif
+
 void read_ic(char *fname)
 {
     long i; int num_files, rest_files, ngroups, gr, filenr, primaryTask, lastTask, groupTaskIterator;
@@ -49,7 +99,7 @@ void read_ic(char *fname)
 
     cpu_charge(CPU_MISC, measure_time());
 
-#ifdef CBE_INTEGRATOR
+#ifdef CBE_INTEGRATOR_OWN_MESH
     /* Reset per-type VlasovMoments-loaded flags before any HDF5 open.
      * Static globals are zero-initialized at process start but this
      * defensive reset covers any future case where read_ic() is called
@@ -57,6 +107,16 @@ void read_ic(char *fname)
      * the optional-block HDF5 reader inside the `if(hdf5_dataset >= 0)`
      * branch after H5Dread succeeds. */
     for(int t = 0; t < 6; t++) { CBE_Moments_LoadedFromIC_PType[t] = 0; }
+#endif
+#ifdef GALSF_RESOLVEDISM
+    stella_no_drawn_mass = stella_bad_drawn_mass = 0;
+#endif
+#ifdef INPUT_READ_STELLA_STARS
+    if(RestartFlag == 0 && All.ICFormat != 3) /* a binary file cannot tell that a block of the stars is absent */
+    {
+        if(ThisTask == 0) {printf("INPUT_READ_STELLA_STARS needs HDF5 initial conditions (ICFormat 3)\n"); fflush(stdout);}
+        endrun(91610); gizmo_exit_bad_stop_if_requested("read_ic:stella_stars");
+    }
 #endif
 #ifdef METALS
     for(int t = 0; t < 6; t++) { Metallicity_LoadedFromIC_PType[t] = 0; }
@@ -249,8 +309,24 @@ void read_ic(char *fname)
         }
         gizmo_exit_bad_stop_if_requested("read_ic:alloc");   /* drains particle-storage + CommBuffer OOM, before any P/CellP/CommBuffer use */
 
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+        for(int i = 0; i < All.MaxPartGas; i++) {CellP[i].SpawnedEjectaOrigin = 0;}
+#endif
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_TAG_ANCHOR
         {int i_rf; for(i_rf = 0; i_rf < All.MaxPart; i_rf++) {P[i_rf].Refinement_Flag = 0;}} /* zero the refinement tag across the whole allocated range before reads, so a particle whose IC lacks the RefinementFlag dataset defaults to untagged rather than garbage; the block read below overwrites with the true tag where present */
+#endif
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+        for(int i_cbe = 0; i_cbe < All.MaxPartGas; i_cbe++) {
+            CellP[i_cbe].CBE_MaxSignalVel = 0;
+            for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++) {
+                CellP[i_cbe].CBE_basis_out_mass_dt[kb] = 0;
+                for(int km = 0; km < CBE_INTEGRATOR_NMOMENTS; km++) {
+                    CellP[i_cbe].CBE_basis_moments[kb][km] = 0;
+                    CellP[i_cbe].CBE_basis_moments_pred[kb][km] = 0;
+                    CellP[i_cbe].CBE_basis_moments_dt[kb][km] = 0;
+                }
+            }
+        }
 #endif
     }
 
@@ -309,7 +385,7 @@ void read_ic(char *fname)
 
     myfree(CommBuffer);
 
-#ifdef CBE_INTEGRATOR
+#ifdef CBE_INTEGRATOR_OWN_MESH
     /* Multi-rank fix: CBE_Moments_LoadedFromIC_PType[] is set
      * inside read_file()'s H5Dread block, which only fires on the task
      * that actually reads the file (primaryTask via distribute_file for
@@ -399,6 +475,12 @@ void read_ic(char *fname)
     }
 
     for(i = 0; i < N_gas; i++) {CellP[i].InternalEnergyPred = CellP[i].InternalEnergy = DMAX(All.MinEgySpec, CellP[i].InternalEnergy);}
+#ifdef GALSF_RESOLVEDISM
+#ifdef INPUT_READ_STELLA_STARS
+    if(RestartFlag == 0) {stella_stars_check();}
+#endif
+    if(RestartFlag == 2) {stella_stars_check();}
+#endif
     gizmo_exit_bad_stop_if_requested("read_ic:done");   /* final all-rank drain (replaces the closing barrier) */
     if(ThisTask == 0) {printf("Reading done. Total number of particles :  %d%09d\n\n", (int) (All.TotNumPart / 1000000000), (int) (All.TotNumPart % 1000000000)); fflush(stdout);}
 
@@ -459,10 +541,16 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
 
         case IO_CHILD_ID:		// particle child ID //
             if(RestartFlag == 2) {for(n = 0; n < pc; n++) {P[offset + n].ID_child_number = *ip++;}}
+#ifdef SUBFIND_HBT
+            if(RestartFlag == 3) {for(n = 0; n < pc; n++) {P[offset + n].ID_child_number = *ip++;}}
+#endif
             break;
 
         case IO_GENERATION_ID:		// particle generation ID //
             if(RestartFlag == 2) {for(n = 0; n < pc; n++) {P[offset + n].ID_generation = *ip++;}}
+#ifdef SUBFIND_HBT
+            if(RestartFlag == 3) {for(n = 0; n < pc; n++) {P[offset + n].ID_generation = *ip++;}}
+#endif
             break;
 
         case IO_REFINE_FLAG:		// nuclear-zoom refinement tag; read on ALL restart flags (incl. fresh IC start) so tagged ICs work as intended //
@@ -559,6 +647,25 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
 #endif
             break;
 
+#ifdef GALSF_RESOLVEDISM
+        case IO_SINGLE_STAR_DRAWN_MASS: /* a star with a drawn mass > 0 gets a record; the birth metallicity fills it, so the
+                                           drawn mass is read first (it comes first in enum iofields) */
+        case IO_SINGLE_STAR_BIRTH_Z:
+            for(n = 0; n < pc; n++) {
+                double v = *fp++;
+                if(blocknr == IO_SINGLE_STAR_DRAWN_MASS) {
+                    if(P[offset + n].Type == 4 && !(isfinite(v) && v >= 0)) {stella_bad_drawn_mass++;}
+                    if(isfinite(v) && v > 0 && P[offset + n].StarIdx <= 0) {struct single_star_record r; memset(&r, 0, sizeof(r)); P[offset + n].StarIdx = single_star_record_new(&r);}
+                    if(P[offset + n].StarIdx > 0) {SingleStars.M_drawn[single_star_slot(P[offset + n].StarIdx)] = v;}
+                } else if(P[offset + n].StarIdx > 0) {SingleStars.Z_birth[single_star_slot(P[offset + n].StarIdx)] = v;}
+            }
+            break;
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+        case IO_SINGLE_STAR_BIRTH_DENSITY: /* fills an existing record */
+            for(n = 0; n < pc; n++) {double v = *fp++; if(P[offset + n].StarIdx > 0) {SingleStars.rho_birth[single_star_slot(P[offset + n].StarIdx)] = (float) v;}}
+            break;
+#endif
+#endif
         case IO_AGE:		/* Age of stars */
 #ifdef GALSF
             for(n = 0; n < pc; n++) {P[offset + n].StellarAge = *fp++;}
@@ -571,9 +678,25 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
 #endif
             break;
 
+        case IO_GRAIN_COMPOSITION:
+#ifdef GRAIN_EVOLUTION
+            for(n = 0; n < pc; n++)
+                for(k = 0; k < GRAIN_NUM_SPECIES; k++) P[offset + n].Composition[k] = *fp++;
+#endif
+            break;
+
         case IO_GRAINTYPE:
 #if defined(PIC_MHD)
             for(n = 0; n < pc; n++) {P[offset + n].MHD_PIC_SubType = *ip_int++;}
+#endif
+            break;
+
+        case IO_SPAWNED_EJECTA_ORIGIN:
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+            for(n = 0; n < pc; n++) {
+                const int origin = *ip_int++;
+                CellP[offset + n].SpawnedEjectaOrigin = (origin == 1 || origin == 2) ? origin : 0;
+            }
 #endif
             break;
 
@@ -986,13 +1109,22 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
             break;
 
         case IO_CBE_MOMENTS:   /* VlasovMoments reader — see comment below */
-#ifdef CBE_INTEGRATOR
+#ifdef CBE_INTEGRATOR_OWN_MESH
             /* CommBuffer holds the per-particle flat array of
              * NBASIS*NMOMENTS MyInputFloat values, stored basis-major:
              * index = NMOMENTS*basis + moment. Each per-basis row is
              * [m, p_x, p_y, p_z, T_xx, T_yy, T_zz, T_xy, T_xz, T_yz]
              * truncated to NMOMENTS = NUMDIMS+1 (no SECONDMOMENT) or
-             * +NUMDIMS*(NUMDIMS+1)/2 (with SECONDMOMENT).
+             * +NUMDIMS*(NUMDIMS+1)/2 (with SECONDMOMENT), plus NUMDIMS
+             * heat-flux slots [Q_x, Q_y, Q_z] appended when CBE_INTEGRATOR_HEATFLUX.
+             * A present-but-narrower VlasovMoments dataset (e.g. a pre-heat-flux
+             * snapshot read by a HEATFLUX build) does not match the fixed NMOMENTS
+             * width used below; the read zeroes CommBuffer and do_cbe_initialization()
+             * then ABORTS loudly at its malformed-moments guard (sum_basis_m0==0)
+             * rather than silently synthesizing -- restart across a width change
+             * requires regenerating the IC at the new width. An ABSENT dataset is
+             * different: the per-type loaded flag stays 0 and the cold default is
+             * synthesized (q=0), as described below.
              *
              * RELATIVE-FRAME STORAGE CONVENTION (binding):
              *   basis_p_stored[α]  = m_α * (v_phys[α] − P.Vel)
@@ -1019,6 +1151,61 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
                         P[offset + n].CBE_basis_moments[k][kf] = (MyFloat)(*fp++);
                     }
                 }
+            }
+#endif
+            break;
+
+        case IO_CBE_GAS_MOMENTS:
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+            for(n = 0; n < pc; n++) {
+                for(k = 0; k < CBE_INTEGRATOR_NBASIS; k++) {
+                    for(int kf = 0; kf < CBE_INTEGRATOR_NMOMENTS; kf++) {
+                        const double value = *fp++;
+                        if(!isfinite(value) || (kf == 0 && value < 0)) {
+                            printf("Task %d: invalid CBEMoments value for gas cell %ld, basis %ld, moment %d\n",
+                                   ThisTask, (long)(offset+n), k, kf);
+                            endrun(1893);
+                        }
+                        CellP[offset+n].CBE_basis_moments[k][kf] = value;
+                    }
+                }
+            }
+#endif
+            break;
+
+        case IO_CBE_RAD_MOMENTS:
+#if defined(CBE_INTEGRATOR_RADIATION)
+            for(n=0;n<pc;n++) {
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+                if(CBE_INTEGRATOR_RAD_DOES_TYPE(type)) {
+                    for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(k=0;k<CBE_INTEGRATOR_NBASIS;k++) for(int km=0;km<9;km++) P[offset+n].CBE_Rad_moments[kf][k][km]=(MyFloat)(*fp++);
+#ifdef RT_INFRARED
+                    for(k=0;k<CBE_INTEGRATOR_NBASIS;k++) P[offset+n].CBE_Rad_IR_S[k]=(MyFloat)(*fp++);
+#endif
+                    for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(k=0;k<CBE_INTEGRATOR_NBASIS;k++) {
+                        double row[9]; for(int km=0;km<9;km++) row[km]=P[offset+n].CBE_Rad_moments[kf][k][km]; cbe_rad_repair_row(row);
+                        for(int km=0;km<9;km++) P[offset+n].CBE_Rad_moments[kf][k][km]=P[offset+n].CBE_Rad_moments_pred[kf][k][km]=row[km];
+                    }
+#ifdef RT_INFRARED
+                    for(k=0;k<CBE_INTEGRATOR_NBASIS;k++) P[offset+n].CBE_Rad_IR_S_pred[k]=P[offset+n].CBE_Rad_IR_S[k];
+#endif
+                    continue;
+                }
+#endif
+#if defined(CBE_INTEGRATOR_ON_GAS_MESH)
+                for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(k=0;k<CBE_INTEGRATOR_NBASIS;k++) for(int km=0;km<9;km++) CellP[offset+n].CBE_Rad_moments[kf][k][km]=(MyFloat)(*fp++);
+#ifdef RT_INFRARED
+                for(k=0;k<CBE_INTEGRATOR_NBASIS;k++) CellP[offset+n].CBE_Rad_IR_S[k]=(MyFloat)(*fp++);
+#endif
+                for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(k=0;k<CBE_INTEGRATOR_NBASIS;k++) {
+                    double row[9]; for(int km=0;km<9;km++) row[km]=CellP[offset+n].CBE_Rad_moments[kf][k][km]; cbe_rad_repair_row(row);
+                    for(int km=0;km<9;km++) CellP[offset+n].CBE_Rad_moments[kf][k][km]=CellP[offset+n].CBE_Rad_moments_pred[kf][k][km]=row[km];
+                }
+#ifdef RT_INFRARED
+                for(k=0;k<CBE_INTEGRATOR_NBASIS;k++) CellP[offset+n].CBE_Rad_IR_S_pred[k]=CellP[offset+n].CBE_Rad_IR_S[k];
+#endif
+                cbe_rad_publish_bridge(offset+n,P,CellP);
+#endif
             }
 #endif
             break;
@@ -1451,6 +1638,9 @@ int read_file(char *fname, int readTask, int lastTask)
     if(read_status) {endrun(read_status); return read_status;}
 
     memmove(&P[N_gas + nall], &P[N_gas], (NumPart - N_gas) * sizeof(struct particle_data));
+#ifdef GALSF_RESOLVEDISM_RECORDS
+    for(int i_s = N_gas; i_s < N_gas + nall; i_s++) {P[i_s].StarIdx = 0;} /* the opened slots still hold the moved particles' bytes: a later file must not reach their records */
+#endif
     nstart = N_gas;
 
 
@@ -1514,10 +1704,16 @@ int read_file(char *fname, int readTask, int lastTask)
 #ifdef PIC_MHD
                    && blocknr != IO_GRAINTYPE
 #endif
+#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+                   && blocknr != IO_GRAINSIZE
+#endif
+#if defined(CBE_INTEGRATOR_DUST) && defined(GRAIN_EVOLUTION)
+                   && blocknr != IO_GRAIN_COMPOSITION
+#endif
 #ifdef HYDRO_MULTIFLUID
                    && blocknr != IO_FLUIDTYPE
 #endif
-#ifdef CBE_INTEGRATOR
+#ifdef CBE_INTEGRATOR_OWN_MESH
                    /* Allow VlasovMoments through during
                     * RestartFlag==0 so the loaded values reach
                     * do_cbe_initialization. Without this, blockpresent()
@@ -1525,6 +1721,12 @@ int read_file(char *fname, int readTask, int lastTask)
                     * cold-default synthesis quietly overwrites the IC
                     * (CBE_Moments_LoadedFromIC_PType stays 0). */
                    && blocknr != IO_CBE_MOMENTS
+#endif
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+                   && blocknr != IO_CBE_GAS_MOMENTS
+#endif
+#if defined(CBE_INTEGRATOR_RADIATION)
+                   && blocknr != IO_CBE_RAD_MOMENTS
 #endif
 #if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION) && defined(INPUT_READ_SINKPROPS)
                    && blocknr != IO_R_PROTOSTAR
@@ -1541,10 +1743,25 @@ int read_file(char *fname, int readTask, int lastTask)
                       absent dataset zero-fills (= formed at t=0). */
                    && blocknr != IO_AGE
 #endif
+#ifdef INPUT_READ_STELLA_STARS
+                   && blocknr != IO_SINGLE_STAR_DRAWN_MASS && blocknr != IO_SINGLE_STAR_BIRTH_Z /* initial conditions may carry single stars */
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+                   && blocknr != IO_SINGLE_STAR_BIRTH_DENSITY
+#endif
+                   && blocknr != IO_AGE /* their formation times: init.cc keeps them for the stars with a record */
+#endif
                    )
                                 continue;	/* ignore all other blocks in initial conditions */
 
 
+            if(blocknr == IO_SPAWNED_EJECTA_ORIGIN && All.ICFormat != 3) {continue;}
+#ifdef GALSF_RESOLVEDISM
+            if(All.ICFormat != 3 && (blocknr == IO_SINGLE_STAR_DRAWN_MASS || blocknr == IO_SINGLE_STAR_BIRTH_Z
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+               || blocknr == IO_SINGLE_STAR_BIRTH_DENSITY
+#endif
+               )) {continue;}
+#endif
             if(RestartFlag == 0 && (blocknr == IO_GENERATION_ID || blocknr == IO_CHILD_ID)) {continue;}
 #if defined(NO_CHILD_IDS_IN_ICS) || defined(ASSIGN_NEW_IDS)
             if(blocknr == IO_GENERATION_ID || blocknr == IO_CHILD_ID) {continue;}
@@ -1647,6 +1864,7 @@ int read_file(char *fname, int readTask, int lastTask)
             }
             int printed_legacy_alias = 0;   /* limit the legacy-name notice below to one line per block */
             int printed_missing_stress = 0; /* and the missing-stress warning */
+            int printed_missing_cbe_gas = 0;
 
             bytes_per_blockelement = get_bytes_per_blockelement(blocknr, 1);
             id_bytes_in_file = sizeof(MyIDType); /* binary IDs may be narrower than MyIDType: set from the record length below */
@@ -1865,7 +2083,7 @@ int read_file(char *fname, int readTask, int lastTask)
                                         H5Sclose(hdf5_dataspace_in_memory);
                                         H5Sclose(hdf5_dataspace_in_file);
                                         H5Dclose(hdf5_dataset);
-#ifdef CBE_INTEGRATOR
+#ifdef CBE_INTEGRATOR_OWN_MESH
                                         /* Per-type flag set ONLY here, inside the
                                          * `if(hdf5_dataset >= 0)` block after a successful H5Dread.
                                          * Setting it inside empty_read_buffer's case would mark
@@ -1898,10 +2116,23 @@ int read_file(char *fname, int readTask, int lastTask)
                                             else {for(int n_one = 0; n_one < pc; n_one++) {((float *) CommBuffer)[n_one] = -1;}}
                                         }
 #endif
+#ifdef GALSF_RESOLVEDISM
+                                        if(type == 4 && RestartFlag == 0 && blocknr == IO_SINGLE_STAR_DRAWN_MASS) {stella_no_drawn_mass += pc;} /* zero: no single star */
+                                        if(type == 4 && (RestartFlag == 0 || RestartFlag == 2) && (blocknr == IO_AGE || blocknr == IO_SINGLE_STAR_BIRTH_Z)) /* absent: NaN = not in the file, told apart from a present zero */
+                                        {
+                                            if(get_input_float_bytes(blocknr) == sizeof(double)) {for(int n_one = 0; n_one < pc; n_one++) {((double *) CommBuffer)[n_one] = NAN;}}
+                                            else {for(int n_one = 0; n_one < pc; n_one++) {((float *) CommBuffer)[n_one] = NAN;}}
+                                        }
+#endif
                                         if(RestartFlag == 2 && (blocknr == IO_EOS_STRESS_TENSOR || blocknr == IO_EOS_RECENT_YIELD_MEMORY) && ThisTask == readTask && !printed_missing_stress)
                                         {
                                             printf("WARNING: the snapshot has no '%s' block for particle type %d: this evolved solid state of these elements restarts from zero, not from its evolved value.\n", buf, type);
                                             printed_missing_stress = 1;
+                                        }
+                                        if(RestartFlag == 2 && blocknr == IO_CBE_GAS_MOMENTS && ThisTask == readTask && !printed_missing_cbe_gas)
+                                        {
+                                            printf("NOTICE: the snapshot has no '%s' block for gas; CBE gas moments restart from vacuum.\n", buf);
+                                            printed_missing_cbe_gas = 1;
                                         }
                                       }
                                     }

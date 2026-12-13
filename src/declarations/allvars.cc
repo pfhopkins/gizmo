@@ -142,6 +142,9 @@ long long ForceAddElementToTree_CallsSinceBuild = 0;
 int NeedToWakeupParticles;      /*!< Flags used to signal that wakeups need to be processed at the beginning of the next timestep */
 int NeedToWakeupParticles_local;
 unsigned char *WakeupDirty = NULL;
+unsigned int  *WakeupDirtyBlock = NULL;
+int           *WakeupDirtyBlockQueue = NULL;
+int            WakeupDirtyBlockQueueCap = 0;
 int WakeupDirtyValid = 0;
 int GlobFlag;
 #ifdef HERMITE_INTEGRATION
@@ -299,9 +302,10 @@ void *CommBuffer;		/*!< points to communication buffer, which is used at a few p
    TU that includes declarations/gpu_all_mirror.h) and redirect `All` to
    the TU's local mirror during the device compilation pass only. The
    central `gizmo_gpu_sync_all()` in cooling/cooling.cc copies host All
-   into every auto-registered mirror before each GPU dispatch. Host
-   code reads the extern below unconditionally; device code reads the
-   freshly-synced local mirror. */
+   into every auto-registered mirror when host All or the mirror registry
+   changed (callers needing an unconditional device fence call
+   `gizmo_gpu_fence_device()`). Host code reads the extern below
+   unconditionally; device code reads the freshly-synced local mirror. */
 struct global_data_all_processes All;
 
 /* Canonical out-of-line host accessors for `All.*`. Useful where explicit
@@ -402,6 +406,7 @@ int *Father;			/*!< gives parent node in tree (Prenodes array) */
 
 
 int maxThreads = 1;
+int g_tree_update_host_below_default_intmax = 0;
 
 #if defined(DM_SIDM)
 #endif

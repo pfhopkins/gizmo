@@ -549,7 +549,7 @@ void apply_excision(void)
 {
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
     /* we will excise -any- cells or particles which fall inside the force softening kernel of the central special particle */
-    int i,j; double excision_radius = All.ForceSoftening[3]; // ??? type_j?
+    int j, excised_gas = 0; double excision_radius = All.ForceSoftening[3]; // ??? type_j?
     double excision_radius2 = excision_radius*excision_radius;
     for (int i : ActiveParticleList)
     {
@@ -560,11 +560,13 @@ void apply_excision(void)
             double r2=(P[i].Pos-All.SpecialParticle_Position_ForRefinement[j]).norm_sq();
             if(r2 < excision_radius2)
             {
+                if(P[i].Type == 0 && P[i].Mass > 0) {excised_gas = 1;}
                 All.Mass_Accreted_By_SpecialParticle[j] += P[i].Mass;
                 P[i].Mass = 0;
             }
         }
     }
+    if(excised_gas) {ghost_exchange_gas_eligibility_changed("apply_excision");}
 #elif defined(GENERAL_RELATIVITY)
     /* GR: remove the cells inside GR_EXCISION_RADIUS horizon radii of the black hole(s) (check_boundary, gr/gr_utils.cc) */
     for (int i : ActiveParticleList)
@@ -579,7 +581,8 @@ void apply_excision(void)
     double excision_radius = EXCISION_ETA * pow(EXCISION_INIT_RADIUS*EXCISION_INIT_RADIUS*EXCISION_INIT_RADIUS +
                                                 3.*sqrt(2. * All.G * EXCISION_MASS) * pow(EXCISION_INIT_RADIUS, 3./2.) * All.Time +
                                                 9./2. * All.G * EXCISION_MASS * All.Time*All.Time, 1./3.);
-    int i; for (int i : ActiveParticleList)
+    int excised_gas = 0;
+    for (int i : ActiveParticleList)
     {
         if(P[i].Type == 0)
         {
@@ -588,9 +591,10 @@ void apply_excision(void)
             dp = -P[i].Min_xyz_to_Sink;
 #endif
             double r2 = dp.norm_sq(), r = sqrt(r2);
-            if(r < excision_radius) {P[i].Mass = 0;}
+            if(r < excision_radius) {if(P[i].Mass > 0) {excised_gas = 1;} P[i].Mass = 0;}
         }
     }
+    if(excised_gas) {ghost_exchange_gas_eligibility_changed("apply_excision");}
 #endif
 }
 #endif

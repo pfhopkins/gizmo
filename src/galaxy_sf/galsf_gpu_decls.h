@@ -33,13 +33,18 @@ struct MechFBCallScalars;
  * values are read through the same scalars struct instead of bare All.*.
  * Defined in galaxy_sf/mechfb_loop.cc. */
 void mechfb_fill_call_scalars(struct MechFBCallScalars *scalars);
+int  mechfb_compute_num_modes(void);
 /* Persistent grow-only gas-delta buffer replacing per-step alloc + O(N_gas) zero
  * + free; mechfb_reset_one_gas_delta re-zeros one drained cell (SSOT). */
 struct MechFBGasDelta *mechfb_get_persistent_gas_delta(int n_gas);
 void mechfb_reset_one_gas_delta(struct MechFBGasDelta *p, int j);
+int  mechfb_take_touched_local_gas(int **out_buf, int *out_count);
+void mechfb_release_touched_tracker(void);
 void mechfb_run_iterative(int *active_list, int num_active,
                           struct MechFBGasDelta *LocalGasMechFBInfoTemp,
-                          int n_gas);
+                          int n_gas,
+                          const int *active_modes = nullptr,
+                          int num_active_modes = 0);
 
 
 /* ---- radfb_local: radiation_pressure_winds — runner-template ported.
@@ -47,6 +52,7 @@ void mechfb_run_iterative(int *active_list, int num_active,
  * radiation_pressure_winds_consolidated lives in galaxy_sf/radfb_rp_loop.cc;
  * core/proto.h carries its forward decl. Legacy radiation_pressure_winds_gpu
  * thin-wrapper retired in the radfb_local cleanup commit. ---- */
+void radfb_rp_release_persistent_buffers(void);
 
 
 /* ---- dm_dispersion (GALSF_SUBGRID_WINDS, scaling==2) ----

@@ -260,14 +260,8 @@ static void sink_env1_pair_kernel(const SinkEnv1ActiveState& active,
             vrel = (fabs(vrel_dot) / sqrt(bmag2)) / scalars.common.cf_atime;
         }
 #endif
-        struct gas_cell_data neighbor_cell_local;
-        if(neighbor_particle.Type == 0 && neighbor_cell) { neighbor_cell_local = *neighbor_cell; }
-        else { /* zero-init */
-            for(size_t b = 0; b < sizeof(neighbor_cell_local); b++) {
-                ((char*)&neighbor_cell_local)[b] = 0;
-            }
-        }
-        double vbound = sink_vesc_gpu(neighbor_particle, neighbor_cell_local, active.mass, dr_code, ags_h_i);
+        const struct gas_cell_data *kc_ptr = (neighbor_particle.Type == 0) ? neighbor_cell : nullptr;
+        double vbound = sink_vesc_gpu(neighbor_particle, kc_ptr, active.mass, dr_code, ags_h_i);
         if(vrel < vbound) {
             double local_sink_radius = scalars.sink_radius_grav;
 #ifdef SINK_GRAVCAPTURE_FIXEDSINKRADIUS
@@ -277,7 +271,7 @@ static void sink_env1_pair_kernel(const SinkEnv1ActiveState& active,
             spec_mom = r2*vrel*vrel - spec_mom*spec_mom*scalars.common.cf_a2inv;
             if(spec_mom >= scalars.common.newton_G * (active.mass + (double)neighbor_particle.Mass) * local_sink_radius) { return; }
 #endif
-            if(sink_check_boundedness_gpu(neighbor_particle, neighbor_cell_local, vrel, vbound, dr_code, local_sink_radius) == 1) {
+            if(sink_check_boundedness_gpu(neighbor_particle, kc_ptr, vrel, vbound, dr_code, local_sink_radius) == 1) {
 #ifdef SINGLE_STAR_SINK_DYNAMICS
                 const double tff_pair = sink_capture_freefall_time(neighbor_particle, dr_code, ags_h_i, (double)active.mass, scalars.sink_radius_grav);
                 Kokkos::atomic_min(&neighbor_particle.SwallowTime, (MyFloat)tff_pair);
@@ -308,6 +302,7 @@ struct SinkEnv1Spec {
 
     /* (1) Loop identity. Supplies the PHASE0_NLR `loop=` field. */
     static constexpr const char *loop_name = "sink_env1";
+    static constexpr int          modeb_omp_work_per_active = 64; /* symmetric all-types sink walks touch ~10^3-10^4 candidates/sink */
     static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::EpsilonAtomic; /* EpsilonAtomic: j-writes are atomic_min(SwallowTime) and atomic_max(Sink_Ngb_Flag) (order-invariant), no read-back; tiny-N usually below threshold */
     /* Legacy detector label preserved; differs from loop_name. Predates the
      * runner-template loop_name convention. Without this, the runner default
@@ -323,6 +318,10 @@ struct SinkEnv1Spec {
      * Restores legacy KernelRadius-for-all-types symmetric reach. */
     static constexpr mode_b_radius_policy_t  radius_policy      =
         MODE_B_RADIUS_GAS_KERNEL | MODE_B_RADIUS_NONGAS_KERNEL;
+    static constexpr bool                    mode_b_sym_step_cache_producer           = true;
+    static constexpr bool                    mode_b_sym_step_cache_topology_invariant = true;
+    static constexpr mode_b_radius_policy_t  mode_b_sym_step_cache_policy =
+        MODE_B_RADIUS_GAS_KERNEL | MODE_B_RADIUS_NONGAS_KERNEL | MODE_B_RADIUS_FORCE_SOFTENING;
 
     /* (3) Writeback policy. */
     static constexpr WritePattern   write_pattern   = WritePattern::ActiveReduceOnly;

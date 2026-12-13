@@ -10,8 +10,11 @@
 #include <string.h>
 #include <stdlib.h>
 #include <limits.h>
+#include <errno.h>
+#include <sys/stat.h>
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../core/wakeup_sidecar.h"
 #include "../gravity/gpu_topology_build.h"   /* the optional device memory reported by the preflight */
 
 /* Size of the working memory pool when the run's particle count cannot be read up front, which
@@ -101,16 +104,269 @@ void gizmo_kept_list_note_refused(long long bytes) {g_kept_list_refused = bytes;
 
 /* Whether every node can hold this many more bytes outside the working pool, for an optional
    allocation whose only fallback is the path the run takes without it. Collective. Each node's
-   total must fit in a quarter of the smaller of its physical headroom (MemAvailable) and its
-   commit headroom (CommitLimit - Committed_AS) where the node enforces it: a heap allocation can
-   be granted under overcommit and fail only when its pages are touched, so physical headroom
-   always bounds it, and a strict-commit node (vm.overcommit_memory = 2) refuses on the commit
-   figure alone. Elsewhere CommitLimit is advisory and Committed_AS routinely exceeds it. A node
-   whose memory cannot be read answers no. */
-int gizmo_node_headroom_admits(long long bytes_this_rank)
+   total must fit in a quarter of the smaller of its physical headroom (MemAvailable), its commit
+   headroom (CommitLimit - Committed_AS, where vm.overcommit_memory = 2 enforces strict commit),
+   and any cgroup v1/v2 memory limit above this task (with reclaimable inactive file pages counted
+   as free). A heap allocation can be granted under overcommit and fail only when its pages are
+   touched, so physical and cgroup headrooms always bound it. Unknown memory answers no. */
+static int gizmo_csv_has_token(const char *s, size_t len, const char *tok)
 {
-    long long node_bytes = 0;
-    MPI_Allreduce(&bytes_this_rank, &node_bytes, 1, MPI_LONG_LONG, MPI_SUM, GizmoNodeComm);
+    const size_t tlen = strlen(tok);
+    size_t i = 0;
+    while(i < len) {
+        size_t j = i;
+        while(j < len && s[j] != ',') {j++;}
+        if(j - i == tlen && memcmp(s + i, tok, tlen) == 0) {return 1;}
+        i = j + 1;
+    }
+    return 0;
+}
+
+static int gizmo_unescape_mountinfo_path(const char *src, char *dst, size_t cap)
+{
+    size_t out = 0;
+    for(size_t i = 0; src[i] != '\0'; ) {
+        if(out + 1 >= cap) {return 0;}
+        if(src[i] == '\\' && src[i + 1] >= '0' && src[i + 1] <= '7'
+           && src[i + 2] >= '0' && src[i + 2] <= '7'
+           && src[i + 3] >= '0' && src[i + 3] <= '7') {
+            dst[out++] = (char)(((src[i + 1] - '0') << 6) | ((src[i + 2] - '0') << 3) | (src[i + 3] - '0'));
+            i += 4;
+        } else {
+            dst[out++] = src[i++];
+        }
+    }
+    dst[out] = '\0';
+    return 1;
+}
+
+/* Walk visible cgroup ancestors under one resolved mount point `mp` starting at relative path `rel`.
+   Sets `*resolved_out = 1` if at least one ancestor limit file opened cleanly; returns >= 0 if a
+   finite limit was found, -1 if every readable ancestor is unbounded, or -2 on truncation/read error. */
+static long long gizmo_cgroup_walk_mount(const char *mp, const char *rel_in, int v2, int *resolved_out)
+{
+    *resolved_out = 0;
+    char rel[4096], fpath[4200], line[4096];
+    const int rn = snprintf(rel, sizeof(rel), "%s", rel_in);
+    if(rn < 0 || (size_t)rn >= sizeof(rel)) {return -2;}
+    size_t rlen = (size_t)rn;
+    while(rlen > 0 && rel[rlen - 1] == '/') {rel[--rlen] = '\0';}
+
+    long long min_free = -1;
+    for(;;) {
+        const int fn = snprintf(fpath, sizeof(fpath), "%s%s/%s", mp, rel, v2 ? "memory.max" : "memory.limit_in_bytes");
+        if(fn < 0 || (size_t)fn >= sizeof(fpath)) {return -2;}
+        errno = 0;
+        FILE *fs = fopen(fpath, "r");
+        if(fs) {
+            *resolved_out = 1;
+            double mx = -1.0;
+            const int got_mx = (fgets(line, sizeof(line), fs) != NULL) ? 1 : 0;
+            fclose(fs);
+            if(!got_mx) {return -2;}
+            if(strncmp(line, "max", 3) != 0) {
+                char *endp = NULL;
+                mx = strtod(line, &endp);
+                if(endp == line) {return -2;}
+            }
+            if(mx >= 1e18) {mx = -1.0;}
+            if(mx >= 0.0) {
+                const int un = snprintf(fpath, sizeof(fpath), "%s%s/%s", mp, rel, v2 ? "memory.current" : "memory.usage_in_bytes");
+                if(un < 0 || (size_t)un >= sizeof(fpath)) {return -2;}
+                double cur = -1.0, inact = 0.0;
+                if((fs = fopen(fpath, "r"))) {
+                    if(fgets(line, sizeof(line), fs)) {
+                        char *endp = NULL;
+                        const double v = strtod(line, &endp);
+                        if(endp != line) {cur = v;}
+                    }
+                    fclose(fs);
+                }
+                if(cur < 0.0) {return -2;}   /* finite limit exists but usage could not be read */
+                const char *ik = v2 ? "inactive_file " : "total_inactive_file ";
+                const size_t il = strlen(ik);
+                const int sn = snprintf(fpath, sizeof(fpath), "%s%s/memory.stat", mp, rel);
+                if(sn > 0 && (size_t)sn < sizeof(fpath) && (fs = fopen(fpath, "r"))) {
+                    while(fgets(line, sizeof(line), fs)) {
+                        if(strncmp(line, ik, il) == 0) {inact = atof(line + il);}
+                    }
+                    fclose(fs);
+                }
+                const double rem = mx - cur + inact;
+                const long long rem_ll = (rem <= 0.0) ? 0LL : ((rem >= (double)LLONG_MAX) ? LLONG_MAX : (long long)rem);
+                if(min_free < 0 || rem_ll < min_free) {min_free = rem_ll;}
+            }
+        } else {
+            const int open_err = errno;
+            if(open_err != ENOENT) {return -2;}   /* unreadable limit (e.g. EACCES) must never fall back to a looser ancestor */
+            /* Confirm the cgroup directory itself exists in this mount view before accepting ENOENT
+             * on the limit file: if the task's cgroup is missing/masked here, abort this mount
+             * unresolved rather than climbing to a looser ancestor or hierarchy root. */
+            const int cn = snprintf(fpath, sizeof(fpath), "%s%s/%s", mp, rel, v2 ? "cgroup.procs" : "tasks");
+            if(cn < 0 || (size_t)cn >= sizeof(fpath)) {return -2;}
+            errno = 0;
+            if((fs = fopen(fpath, "r"))) {
+                fclose(fs);
+                if(v2 && rel[0] == '\0') {*resolved_out = 1;}
+            } else {
+                const int dir_err = errno;
+                if(dir_err != ENOENT) {return -2;}
+                *resolved_out = 0;
+                return -1;   /* path absent in this mount view -> try other mounts or fail unresolved */
+            }
+        }
+        if(rel[0] == '\0') {break;}
+        char *sl = strrchr(rel, '/');
+        if(!sl) {rel[0] = '\0';}
+        else {*sl = '\0';}
+    }
+    return min_free;
+}
+
+/* Verify that a mounted cgroup root directory is the true host hierarchy root rather than
+ * the "/" root of a private cgroup namespace (which could hide tighter ancestor limits). */
+static int gizmo_cgroup_mount_is_host_root(const char *mp, int v2)
+{
+    char fpath[4096];
+    struct stat st;
+    if(v2) {
+        /* Linux cgroup v2 marks cgroup.events CFTYPE_NOT_ON_ROOT (controller-independent):
+         * absent (ENOENT) on the true host root, present on every non-root / private-ns root. */
+        const int n1 = snprintf(fpath, sizeof(fpath), "%s/cgroup.procs", mp);
+        if(n1 < 0 || (size_t)n1 >= sizeof(fpath) || stat(fpath, &st) != 0) {return 0;}
+        const int n2 = snprintf(fpath, sizeof(fpath), "%s/cgroup.events", mp);
+        if(n2 < 0 || (size_t)n2 >= sizeof(fpath)) {return 0;}
+        errno = 0;
+        return (stat(fpath, &st) != 0 && errno == ENOENT) ? 1 : 0;
+    } else {
+        /* Linux cgroup v1 marks release_agent CFTYPE_ONLY_ON_ROOT: present only on the true
+         * host hierarchy root, absent on non-root / private-cgroup-namespace roots. */
+        const int n1 = snprintf(fpath, sizeof(fpath), "%s/release_agent", mp);
+        if(n1 < 0 || (size_t)n1 >= sizeof(fpath)) {return 0;}
+        return (stat(fpath, &st) == 0) ? 1 : 0;
+    }
+}
+
+/* Stack-only (non-throwing) cgroup v1/v2 headroom in bytes along /proc/self/cgroup, matching
+   component-aligned mount roots from /proc/self/mountinfo (with octal unescaping). Shared SSOT
+   for gizmo_node_physical_headroom_ok() and hbt_node_free_bytes().
+   Returns: >= 0 bounded bytes, -1 unbounded / no cgroup controller, -2 lookup/truncation failure. */
+long long gizmo_cgroup_headroom_bytes(void)
+{
+    errno = 0;
+    FILE *fs = fopen("/proc/self/cgroup", "r");
+    if(!fs) {return (errno == ENOENT) ? -1 : -2;}
+    char line[4096], cg1[4096], cg2[4096];
+    cg1[0] = '\0'; cg2[0] = '\0';
+    int has1 = 0, has2 = 0;
+    while(fgets(line, sizeof(line), fs)) {
+        if(!strchr(line, '\n') && !feof(fs)) {fclose(fs); return -2;}
+        const char *c1 = strchr(line, ':');
+        const char *c2 = c1 ? strchr(c1 + 1, ':') : NULL;
+        if(!c2) {continue;}
+        if(strncmp(line, "0::", 3) == 0) {
+            const int n = snprintf(cg2, sizeof(cg2), "%s", c2 + 1);
+            if(n < 0 || (size_t)n >= sizeof(cg2)) {fclose(fs); return -2;}
+            has2 = 1;
+        } else if(gizmo_csv_has_token(c1 + 1, (size_t)(c2 - (c1 + 1)), "memory")) {
+            const int n = snprintf(cg1, sizeof(cg1), "%s", c2 + 1);
+            if(n < 0 || (size_t)n >= sizeof(cg1)) {fclose(fs); return -2;}
+            has1 = 1;
+        }
+    }
+    const int cg_io_err = ferror(fs);
+    fclose(fs);
+    if(cg_io_err) {return -2;}
+    if(!has2 && !has1) {return -1;}
+
+    const int v2 = (has2 && !has1) ? 1 : 0;   /* hybrid hosts: memory controller is in v1 */
+    char p[4096];
+    const int pn = snprintf(p, sizeof(p), "%s", v2 ? cg2 : cg1);
+    if(pn < 0 || (size_t)pn >= sizeof(p)) {return -2;}
+    size_t plen = (size_t)pn;
+    while(plen > 0 && (p[plen - 1] == '\n' || p[plen - 1] == '\r' || p[plen - 1] == '/')) {p[--plen] = '\0';}
+
+    long long min_free = -1;
+    int any_resolved = 0;
+    int any_error = 0;
+
+    errno = 0;
+    if((fs = fopen("/proc/self/mountinfo", "r"))) {
+        char mroot_raw[4096], mp_raw[4096], mroot[4096], mp[4096], sopts[4096];
+        char fstype[64], msrc[256], f0[32], f1[32], f2[32];
+        while(fgets(line, sizeof(line), fs)) {
+            if(!strchr(line, '\n') && !feof(fs)) {
+                /* Drain the rest of an overlong mountinfo line; only skip when a complete,
+                 * whitespace-terminated filesystem-type token proves it is not the active cgroup mount. */
+                int ch;
+                while((ch = fgetc(fs)) != '\n' && ch != EOF) {}
+                const char *sep_t = strstr(line, " - ");
+                if(!sep_t) {
+                    any_error = 1;
+                } else {
+                    char ft_t[64];
+                    int nread = 0;
+                    const char *after = sep_t + 3;
+                    if(sscanf(after, "%63s%n", ft_t, &nread) != 1
+                       || (after[nread] != ' ' && after[nread] != '\t')
+                       || strcmp(ft_t, v2 ? "cgroup2" : "cgroup") == 0) {
+                        any_error = 1;
+                    }
+                }
+                continue;
+            }
+            const char *sep = strstr(line, " - ");
+            if(!sep) {continue;}
+            if(sscanf(sep + 3, "%63s %255s %4095s", fstype, msrc, sopts) < 3) {continue;}
+            const int match = v2 ? (strcmp(fstype, "cgroup2") == 0)
+                                 : (strcmp(fstype, "cgroup") == 0 && gizmo_csv_has_token(sopts, strlen(sopts), "memory"));
+            if(!match) {continue;}
+            if(sscanf(line, "%31s %31s %31s %4095s %4095s", f0, f1, f2, mroot_raw, mp_raw) != 5) {continue;}
+            if(!gizmo_unescape_mountinfo_path(mroot_raw, mroot, sizeof(mroot))
+               || !gizmo_unescape_mountinfo_path(mp_raw, mp, sizeof(mp))) {
+                any_error = 1;
+                continue;
+            }
+            size_t mrlen = strlen(mroot);
+            while(mrlen > 1 && mroot[mrlen - 1] == '/') {mroot[--mrlen] = '\0';}
+            size_t mplen = strlen(mp);
+            while(mplen > 1 && mp[mplen - 1] == '/') {mp[--mplen] = '\0';}
+
+            const int is_root_mount = (strcmp(mroot, "/") == 0);
+            const char *rel = NULL;
+            if(is_root_mount) {
+                rel = p;
+            } else if(strncmp(p, mroot, mrlen) == 0 && (p[mrlen] == '\0' || p[mrlen] == '/')) {
+                rel = p + mrlen;
+            } else {
+                continue;
+            }
+
+            int res = 0;
+            const long long val = gizmo_cgroup_walk_mount(mp, rel, v2, &res);
+            if(val == -2) {any_error = 1;}
+            else if(res) {
+                if(is_root_mount && gizmo_cgroup_mount_is_host_root(mp, v2)) {any_resolved = 1;}
+                if(val >= 0 && (min_free < 0 || val < min_free)) {min_free = val;}
+            }
+        }
+        if(ferror(fs)) {any_error = 1;}
+        fclose(fs);
+    } else {
+        if(errno != ENOENT) {return -2;}
+        const char *fallback_mp = v2 ? "/sys/fs/cgroup" : "/sys/fs/cgroup/memory";
+        int res = 0;
+        const long long val = gizmo_cgroup_walk_mount(fallback_mp, p, v2, &res);
+        if(val == -2) {any_error = 1;}
+        else if(res && gizmo_cgroup_mount_is_host_root(fallback_mp, v2)) {any_resolved = 1; min_free = val;}
+    }
+
+    if(any_error || !any_resolved) {return -2;}
+    return min_free;
+}
+
+int gizmo_node_physical_headroom_ok(long long node_bytes)
+{
     long long avail_kb = 0, commit_headroom_kb = 0;
     int ok = report_node_memory_headroom(&avail_kb, &commit_headroom_kb);
     if(ok) {
@@ -120,8 +376,20 @@ int gizmo_node_headroom_admits(long long bytes_this_rank)
         if(strict_commit < 0 || strict_commit > 2) {ok = 0;}   /* the policy cannot be read: unknown, so no */
         long long headroom_kb = avail_kb;
         if(strict_commit == 2 && commit_headroom_kb < headroom_kb) {headroom_kb = commit_headroom_kb;}
-        ok = ok && (headroom_kb > 0) && (4 * node_bytes <= 1024LL * headroom_kb);
+        long long headroom_bytes = (headroom_kb > 0) ? (1024LL * headroom_kb) : 0LL;
+        const long long cg_bytes = gizmo_cgroup_headroom_bytes();
+        if(cg_bytes == -2) {ok = 0;}   /* cgroup controller present but unreadable/truncated -> decline safely */
+        else if(cg_bytes >= 0 && cg_bytes < headroom_bytes) {headroom_bytes = cg_bytes;}
+        ok = ok && (headroom_bytes > 0) && (4 * node_bytes <= headroom_bytes);
     }
+    return ok;
+}
+
+int gizmo_node_headroom_admits(long long bytes_this_rank)
+{
+    long long node_bytes = 0;
+    MPI_Allreduce(&bytes_this_rank, &node_bytes, 1, MPI_LONG_LONG, MPI_SUM, GizmoNodeComm);
+    int ok = gizmo_node_physical_headroom_ok(node_bytes);
     int all_ok = 0;
     MPI_Allreduce(&ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
     return all_ok;
@@ -134,7 +402,46 @@ int gizmo_device_has_room(size_t bytes, double fraction)
 {
     size_t free_bytes = 0, total_bytes = 0;
     if(!gizmo_gpu_device_memory(&free_bytes, &total_bytes)) {return 1;}
-    return (double) bytes <= fraction * (double) free_bytes;
+    free_bytes += gizmo_gpu_device_cache_bytes();   /* kept for reuse, returned on demand */
+    if((double) bytes <= fraction * (double) free_bytes) {return 1;}
+    /* Reclaim any idle retained transport-substep or Mode-A HBM mirror pools before
+     * declining so preflight callers (Mode D, cooling, neighbor list, treebuild) never
+     * fall back due to idle pools. */
+    int trimmed = hydro_substep_dev_pool_trim_if_idle();
+    trimmed |= nlr_mode_a_hbm_mirror_trim_if_idle();
+    trimmed |= transport_substep_kick_pool_trim_if_idle();
+    trimmed |= transport_substep_geom_pool_trim_if_idle();
+    trimmed |= gradients_dev_pool_trim_if_idle();
+    trimmed |= gpu_let_install_ring_trim_if_idle();
+    trimmed |= gpu_gravtree_hbm_trim_if_idle();
+    if(trimmed) {
+        free_bytes = 0; total_bytes = 0;
+        if(!gizmo_gpu_device_memory(&free_bytes, &total_bytes)) {return 1;}
+        free_bytes += gizmo_gpu_device_cache_bytes();
+        return (double) bytes <= fraction * (double) free_bytes;
+    }
+    return 0;
+}
+
+/* Non-trimming headroom query for speculative foreign-node growth during a synchronized
+   grow barrier: checks BOTH device free HBM (without evicting idle transport/corridor pools)
+   AND node-level host physical/strict-overcommit RAM scaled by ranks on this node so
+   concurrent grows on a node cannot induce host or device OOM. */
+int gizmo_tree_speculative_grow_fits(size_t host_bytes, size_t dev_bytes)
+{
+    if(dev_bytes > 0) {
+        size_t free_bytes = 0, total_bytes = 0;
+        if(gizmo_gpu_device_memory(&free_bytes, &total_bytes)) {
+            if((double) dev_bytes > 0.50 * (double) free_bytes) {return 0;}
+        }
+    }
+    if(host_bytes > 0) {
+        const long long n_ranks_node = (GizmoRanksThisNode > 0) ? (long long) GizmoRanksThisNode : 1LL;
+        if(host_bytes > (size_t)(LLONG_MAX / n_ranks_node)) {return 0;}
+        const long long node_bytes = (long long) host_bytes * n_ranks_node;
+        if(!gizmo_node_physical_headroom_ok(node_bytes)) {return 0;}
+    }
+    return 1;
 }
 
 /* Per-process virtual and resident size from /proc/self/status (Linux; 0 elsewhere).
@@ -255,7 +562,8 @@ static void report_memory_ledger_impl(const char *when, int always)
                          ? node_kok_hw / (1024.0 * 1024.0)
                          : (double)(node_family_bytes[GIZMO_MEM_PARTICLE_SOA]
                                     + node_family_bytes[GIZMO_MEM_TREE_NODES]
-                                    + node_family_bytes[GIZMO_MEM_STL_TIMEBIN]) / (1024.0 * 1024.0));
+                                    + node_family_bytes[GIZMO_MEM_STL_TIMEBIN]
+                                    + node_family_bytes[GIZMO_MEM_PINNED_HOST]) / (1024.0 * 1024.0));
         double let_m  = node_let[0] / (1024.0 * 1024.0);
         grew_local = (last_base < 0.0) || (base_m > 1.1 * last_base)
                      || (mid_m > 1.1 * last_mid) || (let_m > 1.1 * last_let);
@@ -306,15 +614,20 @@ static void report_memory_ledger_impl(const char *when, int always)
         int n = 0;
         n += snprintf(buf + n, (n < (int) sizeof(buf)) ? sizeof(buf) - n : 0,
                       "MEMORY LEDGER [%s] busiest of %d nodes (task=%d, %d ranks/node, physical %s)\n"
-                      "  pools: base %.0f res / %.0f hw | SoA %.0f | tree %.0f | timebin %.0f |"
+                      "  pools: base %.0f res / %.0f hw | SoA %.0f | tree %.0f | timebin %.0f | pinned %.0f |"
                       " LET-wire hw %.0f (cur %.0f, fail %.0f) | sub-step list kept hw %.0f (cur %.0f, last refused %.0f)\n",
                       when, GizmoNodeCount, ThisTask, GizmoRanksThisNode, node_phys,
                       node_base_reserved_mb, node_base_highwater_mb,
                       node_family_bytes[GIZMO_MEM_PARTICLE_SOA] / (1024.0 * 1024.0),
                       node_family_bytes[GIZMO_MEM_TREE_NODES] / (1024.0 * 1024.0),
                       node_family_bytes[GIZMO_MEM_STL_TIMEBIN] / (1024.0 * 1024.0),
+                      node_family_bytes[GIZMO_MEM_PINNED_HOST] / (1024.0 * 1024.0),
                       node_let[0] / (1024.0 * 1024.0), node_let[1] / (1024.0 * 1024.0), node_let[2] / (1024.0 * 1024.0),
                       node_let[3] / (1024.0 * 1024.0), node_let[4] / (1024.0 * 1024.0), node_let[5] / (1024.0 * 1024.0));
+#if defined(GALSF_RESOLVEDISM_RECORDS) || defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
+        n += snprintf(buf + n, (n < (int) sizeof(buf)) ? sizeof(buf) - n : 0, "  single stars: %.3f\n",
+                      node_family_bytes[GIZMO_MEM_SINGLE_STARS] / (1024.0 * 1024.0));
+#endif
         /* Tree-node breakdown: split the "Tree nodes" total into local vs foreign-LET vs
            Father/Nextnode aux, and report the foreign storage that exists vs the since-start
            used high-water (rank-max). "used" is NOT current-at-print: force_treeallocate resets
@@ -340,7 +653,7 @@ static void report_memory_ledger_impl(const char *when, int always)
            where the reserved-vs-touched gap shows up. */
         if(node_vm[0] > 0 || node_vm[1] > 0)
             n += snprintf(buf + n, (n < (int) sizeof(buf)) ? sizeof(buf) - n : 0,
-                          "  commit: virtual %.0f | resident %.0f | Committed_AS %.0f of %.0f physical\n",
+                          "  commit: virtual %.0f | summed-rank-RSS %.0f (shared pages counted per mapping rank) | Committed_AS %.0f of %.0f physical\n",
                           node_vm[0] / 1024.0, node_vm[1] / 1024.0, committed_kb / 1024.0, mem_total_kb / 1024.0);
         /* Kokkos observed is a SUPERSET of the pools above and is never summed with them; the
            residual against them is neighbour/ghost/scratch plus Kokkos internal caching. */
@@ -360,7 +673,8 @@ static void report_memory_ledger_impl(const char *when, int always)
             n += snprintf(buf + n, (n < (int) sizeof(buf)) ? sizeof(buf) - n : 0,
                           "  kokkos %.0f cur / %.0f hw: SoA %.0f tree-AoS %.0f tree-SoA %.0f walk %.0f runner %.0f sidecar %.0f"
                           " tscratch-b %.0f tscratch-m %.0f ngl-sidx %.0f ngl-pairs %.0f ngl-packet %.0f (peak %.0f) ngl-moded %.0f (peak %.0f) ngl-other %.0f"
-                          " mg-graph %.0f (peak %.0f) mg-insert %.0f (peak %.0f; HYPRE's own memory is not observed) unclass %.0f\n",
+                          " mg-graph %.0f (peak %.0f) mg-insert %.0f (peak %.0f; HYPRE's own memory is not observed) dev-cache %.0f (peak %.0f)"
+                          " unclass %.0f\n",
                           node_kok_cur / (1024.0 * 1024.0), node_kok_hw / (1024.0 * 1024.0),
                           bkt_mb[GIZMO_KOKBUCKET_PARTICLE_SOA], bkt_mb[GIZMO_KOKBUCKET_TREE_ARRAYS],
                           bkt_mb[GIZMO_KOKBUCKET_GRAVITY_TREE_SOA], bkt_mb[GIZMO_KOKBUCKET_GRAVITY_WALK],
@@ -372,6 +686,7 @@ static void report_memory_ledger_impl(const char *when, int always)
                           bkt_mb[GIZMO_KOKBUCKET_NGL],
                           bkt_mb[GIZMO_KOKBUCKET_MG_GRAPH], bkt_hw_mb[GIZMO_KOKBUCKET_MG_GRAPH],
                           bkt_mb[GIZMO_KOKBUCKET_MG_INSERT], bkt_hw_mb[GIZMO_KOKBUCKET_MG_INSERT],
+                          bkt_mb[GIZMO_KOKBUCKET_DEVICE_CACHE], bkt_hw_mb[GIZMO_KOKBUCKET_DEVICE_CACHE],
                           bkt_mb[GIZMO_KOKBUCKET_UNCLASSIFIED]);
             /* Space split only when more than one space class is nonzero (on a CPU/OpenMP
                backend everything is host/shared, so this line is suppressed). */
@@ -698,6 +1013,8 @@ int gizmo_memory_preflight(void)
     long long particles_per_rank =
                          (long long) All.MaxPart    * (long long) sizeof(struct particle_data)   /* P */
                        + (long long) All.MaxPart    * (long long) sizeof(unsigned char)          /* WakeupDirty */
+                       + (long long) wakeup_sidecar_block_count(All.MaxPart) * (long long) sizeof(unsigned int) /* WakeupDirtyBlock */
+                       + (long long)(2 + wakeup_sidecar_block_count(All.MaxPart)) * (long long) sizeof(int)     /* WakeupDirtyBlockQueue */
                        + (long long) All.MaxPartGas * (long long) sizeof(struct gas_cell_data)   /* CellP */
                        + 3LL * (long long) All.MaxPart * (long long) sizeof(int)                 /* STL timebin lists */
                        + (long long) All.MaxPart    * (long long) sizeof(unsigned char)          /* ProcessedFlag (host, outside the Base arena) */

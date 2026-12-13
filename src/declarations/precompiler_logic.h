@@ -105,6 +105,9 @@
 #if defined(SPECIAL_POINT_MOTION) && !defined(SINK_CALC_DISTANCES)
 #define SINK_CALC_DISTANCES
 #endif
+#if defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY) && !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) && !defined(SPECIAL_POINT_MOTION)
+#define STELLAR_DILATION_LOCAL_FRAME
+#endif
 
 #if defined(EOS_DAMAGE_POROSITY)
 /* damage + porosity bitfield (bit 0 fracture damage, bit 1 pressure-dependent strength, bit 2 P-alpha Jutzi) auto-implies elastic+Tillotson machinery */
@@ -197,23 +200,229 @@
 #error "HYDRO_MULTIFLUID_DM_COOLING requires HYDRO_MULTIFLUID_DM and COOLING."
 #endif
 
-#if defined(CBE_INTEGRATOR) || defined(DM_FUZZY)
-#define AGS_FACE_CALCULATION_IS_ACTIVE
+/* =========================================================================
+ * Continuum Vlasov (CBE_INTEGRATOR) convenience wrappers & defaults.
+ * All four wrappers take a positive basis count (=N_basis):
+ *   GRAIN_FLUID_VLASOV_ONDUSTGRID=N : Type 3 (bit 8) own-mesh dust Vlasov
+ *   GRAIN_FLUID_VLASOV_ONGASGRID=N  : Type 0 gas-mesh dust Vlasov
+ *   RT_MC_VLASOV=N                  : own-mesh photon packet Vlasov (default Type 2 = bit 4)
+ *   RT_VET_VLASOV=N                 : Type 0 gas-mesh radiation Vlasov
+ * ========================================================================= */
+#if defined(GRAIN_FLUID_VLASOV_ONDUSTGRID) && defined(GRAIN_FLUID_VLASOV_ONGASGRID)
+#error "GRAIN_FLUID_VLASOV_ONDUSTGRID and GRAIN_FLUID_VLASOV_ONGASGRID are mutually exclusive."
+#endif
+#if defined(GRAIN_FLUID_VLASOV_ONGASGRID) && defined(RT_MC_VLASOV) && !defined(RT_VET_VLASOV)
+#error "Mixing gas-mesh dust (GRAIN_FLUID_VLASOV_ONGASGRID) with packet-only RT (RT_MC_VLASOV) is not yet supported (add RT_VET_VLASOV for mixed RT, or use GRAIN_FLUID_VLASOV_ONDUSTGRID)."
+#endif
+
+#ifdef GRAIN_FLUID_VLASOV_ONDUSTGRID
+#if ((GRAIN_FLUID_VLASOV_ONDUSTGRID + 0) <= 0)
+#error "GRAIN_FLUID_VLASOV_ONDUSTGRID requires a positive integer basis count (e.g. GRAIN_FLUID_VLASOV_ONDUSTGRID=8)."
+#endif
+#ifndef CBE_INTEGRATOR
+#define CBE_INTEGRATOR (GRAIN_FLUID_VLASOV_ONDUSTGRID)
+#elif ((CBE_INTEGRATOR) != (GRAIN_FLUID_VLASOV_ONDUSTGRID))
+#error "GRAIN_FLUID_VLASOV_ONDUSTGRID and CBE_INTEGRATOR must specify the same basis count."
+#endif
+#ifndef GRAIN_FLUID
+#define GRAIN_FLUID
+#endif
+#ifndef CBE_INTEGRATOR_DUST
+#define CBE_INTEGRATOR_DUST
+#endif
+#endif
+
+#ifdef GRAIN_FLUID_VLASOV_ONGASGRID
+#if ((GRAIN_FLUID_VLASOV_ONGASGRID + 0) <= 0)
+#error "GRAIN_FLUID_VLASOV_ONGASGRID requires a positive integer basis count (e.g. GRAIN_FLUID_VLASOV_ONGASGRID=8)."
+#endif
+#ifndef CBE_INTEGRATOR
+#define CBE_INTEGRATOR (GRAIN_FLUID_VLASOV_ONGASGRID)
+#elif ((CBE_INTEGRATOR) != (GRAIN_FLUID_VLASOV_ONGASGRID))
+#error "GRAIN_FLUID_VLASOV_ONGASGRID and CBE_INTEGRATOR must specify the same basis count."
+#endif
+#ifndef GRAIN_FLUID
+#define GRAIN_FLUID
+#endif
+#ifndef CBE_INTEGRATOR_DUST
+#define CBE_INTEGRATOR_DUST
+#endif
+#ifndef CBE_INTEGRATOR_ON_GAS_MESH
+#define CBE_INTEGRATOR_ON_GAS_MESH
+#endif
+#endif
+
+#ifdef RT_MC_VLASOV
+#if ((RT_MC_VLASOV + 0) <= 0)
+#error "RT_MC_VLASOV requires a positive integer angular basis count per frequency band (e.g. RT_MC_VLASOV=4)."
+#endif
+#ifndef CBE_INTEGRATOR
+#define CBE_INTEGRATOR (RT_MC_VLASOV)
+#elif ((CBE_INTEGRATOR) != (RT_MC_VLASOV))
+#error "RT_MC_VLASOV and CBE_INTEGRATOR (or a dust Vlasov wrapper) must specify the same basis count."
+#endif
+#ifndef CBE_INTEGRATOR_RADIATION
+#define CBE_INTEGRATOR_RADIATION
+#endif
+#ifndef CBE_INTEGRATOR_RADIATION_PARTICLETYPES
+#define CBE_INTEGRATOR_RADIATION_PARTICLETYPES 4 /* default Type 2 (bit 1<<2) own-mesh photon packets; override with CBE_INTEGRATOR_RADIATION_PARTICLETYPES */
+#endif
+#endif
+
+#ifdef RT_VET_VLASOV
+#if ((RT_VET_VLASOV + 0) <= 0)
+#error "RT_VET_VLASOV requires a positive integer angular basis count per frequency band (e.g. RT_VET_VLASOV=4)."
+#endif
+#ifndef CBE_INTEGRATOR
+#define CBE_INTEGRATOR (RT_VET_VLASOV)
+#elif ((CBE_INTEGRATOR) != (RT_VET_VLASOV))
+#error "RT_VET_VLASOV and CBE_INTEGRATOR (or a dust Vlasov wrapper) must specify the same basis count."
+#endif
+#ifndef CBE_INTEGRATOR_RADIATION
+#define CBE_INTEGRATOR_RADIATION
+#endif
+#ifndef CBE_INTEGRATOR_ON_GAS_MESH
+#define CBE_INTEGRATOR_ON_GAS_MESH
+#endif
+#endif
+
+#if defined(GRAIN_FLUID_VLASOV_ONDUSTGRID) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+#error "GRAIN_FLUID_VLASOV_ONDUSTGRID cannot be combined with CBE_INTEGRATOR_ON_GAS_MESH (use GRAIN_FLUID_VLASOV_ONGASGRID instead)."
+#endif
+
+#ifdef GRAIN_FLUID_VLASOV_ONDUSTGRID
+#ifndef CBE_INTEGRATOR_PARTICLETYPES
+#define CBE_INTEGRATOR_PARTICLETYPES 8 /* Type 3 grains (matches GRAIN_PTYPES in global_data_all_struct.h) */
+#elif (((CBE_INTEGRATOR_PARTICLETYPES) & 8) == 0)
+#error "GRAIN_FLUID_VLASOV_ONDUSTGRID requires Type 3 (bit 8) in CBE_INTEGRATOR_PARTICLETYPES."
+#endif
+#elif defined(RT_MC_VLASOV) && !defined(CBE_INTEGRATOR_ON_GAS_MESH) && !defined(CBE_INTEGRATOR_PARTICLETYPES)
+#define CBE_INTEGRATOR_PARTICLETYPES 0 /* standalone packet RT: do not activate Type-1 massive CBE */
+#endif
+
+#if defined(RT_MC_VLASOV) && (((CBE_INTEGRATOR_RADIATION_PARTICLETYPES) <= 0) || (((CBE_INTEGRATOR_RADIATION_PARTICLETYPES) & ~62) != 0))
+#error "CBE_INTEGRATOR_RADIATION_PARTICLETYPES must be a non-empty bitmask of non-gas types 1..5 (bits 2, 4, 8, 16, 32)."
+#endif
+#if defined(RT_MC_VLASOV) && defined(CBE_INTEGRATOR_PARTICLETYPES) && ((((CBE_INTEGRATOR_PARTICLETYPES) & ~1) & (CBE_INTEGRATOR_RADIATION_PARTICLETYPES)) != 0)
+#error "CBE_INTEGRATOR_RADIATION_PARTICLETYPES cannot overlap non-gas massive types in CBE_INTEGRATOR_PARTICLETYPES when using RT_MC_VLASOV."
+#endif
+
+#if defined(CBE_INTEGRATOR_NO_SECONDMOMENT) && (defined(CBE_INTEGRATOR_SECONDMOMENT) || defined(CBE_INTEGRATOR_HEATFLUX) || defined(CBE_INTEGRATOR_DUST))
+#error "CBE_INTEGRATOR_NO_SECONDMOMENT cannot be combined with CBE_INTEGRATOR_SECONDMOMENT, CBE_INTEGRATOR_HEATFLUX, or CBE_INTEGRATOR_DUST."
+#endif
+#if defined(CBE_INTEGRATOR_NO_GRADIENTS) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
+#error "CBE_INTEGRATOR_NO_GRADIENTS cannot be combined with CBE_INTEGRATOR_WITHGRADIENTS."
+#endif
+
+#if defined(CBE_INTEGRATOR_ON_GAS_MESH) && !defined(CBE_INTEGRATOR)
+#error "CBE_INTEGRATOR_ON_GAS_MESH requires CBE_INTEGRATOR."
+#endif
+#if defined(CBE_INTEGRATOR_RADIATION) && !defined(CBE_INTEGRATOR)
+#error "CBE_INTEGRATOR_RADIATION requires CBE_INTEGRATOR."
+#endif
+#if defined(CBE_INTEGRATOR_ON_GAS_MESH) && (defined(HYDRO_SPH) || defined(GENERAL_RELATIVITY))
+#error "CBE_INTEGRATOR_ON_GAS_MESH requires Newtonian meshless finite-volume hydro."
+#endif
+#if defined(CBE_INTEGRATOR_DUST) && !defined(CBE_INTEGRATOR)
+#error "CBE_INTEGRATOR_DUST requires CBE_INTEGRATOR."
+#endif
+#if defined(CBE_INTEGRATOR_DUST) && !defined(GRAIN_FLUID)
+#error "CBE_INTEGRATOR_DUST requires GRAIN_FLUID."
+#endif
+#if defined(CBE_INTEGRATOR_DUST) && defined(PIC_MHD)
+#error "CBE_INTEGRATOR_DUST is incompatible with PIC_MHD."
+#endif
+#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_ON_GAS_MESH) && defined(HYDRO_MULTIFLUID)
+#error "Gas-anchored CBE dust is incompatible with HYDRO_MULTIFLUID."
+#endif
+#if defined(CBE_INTEGRATOR_DUST) && (BOX_SPATIAL_DIMENSION == 1) && defined(GRAIN_LORENTZFORCE)
+#error "CBE dust Lorentz rotation requires at least two spatial dimensions."
 #endif
 
 #if defined(CBE_INTEGRATOR)
-#define CBE_INTEGRATOR_NBASIS CBE_INTEGRATOR
+#ifndef CBE_INTEGRATOR_PARTICLETYPES
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+#define CBE_INTEGRATOR_PARTICLETYPES 1
+#else
+#define CBE_INTEGRATOR_PARTICLETYPES 2
+#endif
+#endif
+#if defined(CBE_INTEGRATOR_RADIATION) && (!defined(CBE_INTEGRATOR_ON_GAS_MESH) || (defined(CBE_INTEGRATOR_RADIATION_PARTICLETYPES) && ((CBE_INTEGRATOR_RADIATION_PARTICLETYPES & ~1) != 0)))
+#define CBE_INTEGRATOR_RAD_OWN_MESH
+#endif
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(CBE_INTEGRATOR_RADIATION_PARTICLETYPES)
+#define CBE_INTEGRATOR_RADIATION_PARTICLETYPES ((CBE_INTEGRATOR_PARTICLETYPES) & ~1)
+#endif
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && ((CBE_INTEGRATOR_RADIATION_PARTICLETYPES & 1) != 0)
+#error "CBE_INTEGRATOR_RADIATION_PARTICLETYPES cannot place Type 0 gas on the radiation packet mesh."
+#endif
+#if defined(GRAIN_FLUID_VLASOV_ONDUSTGRID) && defined(CBE_INTEGRATOR_RAD_OWN_MESH) && (((CBE_INTEGRATOR_RADIATION_PARTICLETYPES) & 8) != 0)
+#error "CBE_INTEGRATOR_RADIATION_PARTICLETYPES cannot overlap Type 3 (bit 8) reserved by GRAIN_FLUID_VLASOV_ONDUSTGRID (set a disjoint CBE_INTEGRATOR_RADIATION_PARTICLETYPES, e.g. 4)."
+#endif
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+#define CBE_INTEGRATOR_RAD_DOES_TYPE(t) (((CBE_INTEGRATOR_RADIATION_PARTICLETYPES) & (1 << (t))) != 0)
+#define CBE_INTEGRATOR_MASSIVE_DOES_TYPE(t) (CBE_INTEGRATOR_DOES_TYPE(t) && !CBE_INTEGRATOR_RAD_DOES_TYPE(t))
+#if ((((CBE_INTEGRATOR_PARTICLETYPES) & ~1) & ~(CBE_INTEGRATOR_RADIATION_PARTICLETYPES)) != 0)
+#define CBE_INTEGRATOR_OWN_MESH
+#endif
+#else
+#define CBE_INTEGRATOR_RAD_DOES_TYPE(t) 0
+#define CBE_INTEGRATOR_MASSIVE_DOES_TYPE(t) CBE_INTEGRATOR_DOES_TYPE(t)
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+#if ((CBE_INTEGRATOR_PARTICLETYPES & ~1) != 0)
+#define CBE_INTEGRATOR_OWN_MESH
+#endif
+#elif (CBE_INTEGRATOR_PARTICLETYPES != 0)
+#define CBE_INTEGRATOR_OWN_MESH
+#endif
+#endif
+#endif
+
+#if defined(CBE_INTEGRATOR_OWN_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH) || defined(DM_FUZZY)
+#define AGS_FACE_CALCULATION_IS_ACTIVE
+#endif
+
+#if defined(GRAIN_COLLISIONS) && !(defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH) && ((CBE_INTEGRATOR_PARTICLETYPES & 8) != 0))
+#ifndef DM_SIDM
+#define DM_SIDM 8 /* use the SIDM module to handle scattering of otherwise-collisionless particles against each other -- set to Particle Type=3 here */
+#elif ((DM_SIDM) != 8)
+#error "GRAIN_COLLISIONS requires DM_SIDM=8 (cannot combine stochastic grain collisions with a different DM_SIDM bitmask)."
+#endif
+#endif
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && defined(DM_SIDM) && (((CBE_INTEGRATOR_RADIATION_PARTICLETYPES) & (DM_SIDM)) != 0)
+#error "CBE_INTEGRATOR_RADIATION_PARTICLETYPES cannot overlap DM_SIDM (including Type 3 = bit 8 from GRAIN_COLLISIONS)."
+#endif
+#if defined(CBE_INTEGRATOR_OWN_MESH) && defined(DM_SIDM) && ((((CBE_INTEGRATOR_PARTICLETYPES) & ~1) & (DM_SIDM)) != 0)
+#error "Massive own-mesh CBE types in CBE_INTEGRATOR_PARTICLETYPES cannot overlap DM_SIDM."
+#endif
+
+#if defined(CBE_INTEGRATOR)
+#define CBE_INTEGRATOR_NBASIS (CBE_INTEGRATOR)
+#if !defined(CBE_INTEGRATOR_NO_SECONDMOMENT) && !defined(CBE_INTEGRATOR_SECONDMOMENT)
+#define CBE_INTEGRATOR_SECONDMOMENT
+#endif
+#if !defined(CBE_INTEGRATOR_NO_GRADIENTS) && !defined(CBE_INTEGRATOR_WITHGRADIENTS)
+#define CBE_INTEGRATOR_WITHGRADIENTS
+#endif
 #if !defined(OUTPUT_POTENTIAL)
 #define OUTPUT_POTENTIAL
 #endif
 #if defined(CBE_INTEGRATOR_OUTPUT_MOREINFO) && !defined(OUTPUT_ADDITIONAL_RUNINFO)
 #define OUTPUT_ADDITIONAL_RUNINFO
 #endif
-#ifndef CBE_INTEGRATOR_PARTICLETYPES
-#define CBE_INTEGRATOR_PARTICLETYPES 2 /* Particle types carrying a CBE moment distribution (bitmask over Type; default type = 1 */
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+#define CBE_INTEGRATOR_DOES_TYPE(t) (((1<<(t)) & ((CBE_INTEGRATOR_PARTICLETYPES) & ~1)) != 0)
+#else
+#define CBE_INTEGRATOR_DOES_TYPE(t) (((1<<(t)) & (CBE_INTEGRATOR_PARTICLETYPES)) != 0)
 #endif
-#define CBE_INTEGRATOR_DOES_TYPE(t) (((1<<(t)) & (CBE_INTEGRATOR_PARTICLETYPES)) != 0) /* macro for utility purposes */
-#if defined(CBE_INTEGRATOR_WITHGRADIENTS) && !defined(DM_SIDM)
+#if defined(CBE_INTEGRATOR_DUST) && (defined(GRAIN_COLLISIONS) || (defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & 7)))
+#ifndef CBE_INTEGRATOR_COLLISIONS
+#define CBE_INTEGRATOR_COLLISIONS
+#endif
+#endif
+#if defined(CBE_INTEGRATOR_OWN_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS) && !defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(DM_SIDM)
+/* RAD_OWN is excluded: its packet-gradient pass runs between the massive
+ * gradients and AGSForce, and its ghost import would renumber the corridor pool. */
 #define CBE_NEIGHBOUR_CORRIDOR /* CBEGrad's two passes and AGSForce share one ghost import and one neighbour list per subgroup (sidm/cbe_integrator_gradients.cc); SIDM types never carry CBE, so a DM_SIDM build keeps the separate searches */
 #endif
 /* CBE collision operators: each can be given a different numerical code to check against in the subroutines employing them */
@@ -223,20 +432,66 @@
 #define CBE_COLLISION_MODEL CBE_COLLISION_MODEL_BGK_ISOTROPIC
 #endif
 #endif
-#if !defined(ADAPTIVE_GRAVSOFT_FORALL) && !defined(SELFGRAVITY_OFF)
-#define ADAPTIVE_GRAVSOFT_FORALL CBE_INTEGRATOR_PARTICLETYPES /* for self-gravity, gravsoft should be adaptive and match the same types */
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(ADAPTIVE_GRAVSOFT_FORALL)
+/* Own-mesh photon packets need AGS kernel radii and faces even when self-gravity is off.
+ * Include any active massive own-mesh and DM_SIDM types in the derived bitmask so the
+ * shared AGS neighbor selector does not drop them when ADAPTIVE_GRAVSOFT_FORALL is defined. */
+#if defined(CBE_INTEGRATOR_OWN_MESH) && defined(DM_SIDM)
+#define ADAPTIVE_GRAVSOFT_FORALL (((CBE_INTEGRATOR_PARTICLETYPES) & ~1) | (CBE_INTEGRATOR_RADIATION_PARTICLETYPES) | (DM_SIDM))
+#elif defined(CBE_INTEGRATOR_OWN_MESH)
+#define ADAPTIVE_GRAVSOFT_FORALL (((CBE_INTEGRATOR_PARTICLETYPES) & ~1) | (CBE_INTEGRATOR_RADIATION_PARTICLETYPES))
+#elif defined(DM_SIDM)
+#define ADAPTIVE_GRAVSOFT_FORALL ((CBE_INTEGRATOR_RADIATION_PARTICLETYPES) | (DM_SIDM))
+#else
+#define ADAPTIVE_GRAVSOFT_FORALL (CBE_INTEGRATOR_RADIATION_PARTICLETYPES)
 #endif
-/* define the moment number. for now implemented is a 10-moment scheme, will expand to 13-moment */
+#elif defined(CBE_INTEGRATOR_OWN_MESH) && !defined(ADAPTIVE_GRAVSOFT_FORALL) && !defined(SELFGRAVITY_OFF)
+#ifdef DM_SIDM
+#define ADAPTIVE_GRAVSOFT_FORALL (((CBE_INTEGRATOR_PARTICLETYPES) & ~1) | (DM_SIDM))
+#else
+#define ADAPTIVE_GRAVSOFT_FORALL ((CBE_INTEGRATOR_PARTICLETYPES) & ~1)
+#endif
+#endif
+#if defined(ADAPTIVE_GRAVSOFT_FORALL) && defined(CBE_INTEGRATOR_RAD_OWN_MESH) && (((ADAPTIVE_GRAVSOFT_FORALL) & (CBE_INTEGRATOR_RADIATION_PARTICLETYPES)) != (CBE_INTEGRATOR_RADIATION_PARTICLETYPES))
+#error "Explicit ADAPTIVE_GRAVSOFT_FORALL must include all bits of CBE_INTEGRATOR_RADIATION_PARTICLETYPES (required for own-mesh radiation packet transport)."
+#endif
+#if defined(ADAPTIVE_GRAVSOFT_FORALL) && defined(CBE_INTEGRATOR_OWN_MESH) && (((ADAPTIVE_GRAVSOFT_FORALL) & ((CBE_INTEGRATOR_PARTICLETYPES) & ~1)) != ((CBE_INTEGRATOR_PARTICLETYPES) & ~1))
+#error "Explicit ADAPTIVE_GRAVSOFT_FORALL must include all non-gas bits of CBE_INTEGRATOR_PARTICLETYPES (required for own-mesh CBE transport)."
+#endif
+#if defined(ADAPTIVE_GRAVSOFT_FORALL) && defined(DM_SIDM) && (((ADAPTIVE_GRAVSOFT_FORALL) & (DM_SIDM)) != (DM_SIDM))
+#error "Explicit ADAPTIVE_GRAVSOFT_FORALL must include all bits of DM_SIDM (including Type 3 = bit 8 from GRAIN_COLLISIONS)."
+#endif
+/* define the moment number. base is the 10-moment scheme [norm, D-mom, symm
+ * D(D+1)/2 stress]; CBE_INTEGRATOR_HEATFLUX appends a D-component contracted
+ * third-moment (heat-flux) vector -> 13-moment in 3D. */
+/* heat flux is the third moment about the evolved second moment, and the
+ * regularized 13-moment closure is built around a near-Maxwellian basis, so
+ * HEATFLUX implies RP_GAUSSIAN (split-normal closure; SECONDMOMENT is already on by default). */
+#if defined(CBE_INTEGRATOR_HEATFLUX) && !defined(CBE_INTEGRATOR_RP_GAUSSIAN)
+#define CBE_INTEGRATOR_RP_GAUSSIAN
+#endif
 #ifdef CBE_INTEGRATOR_SECONDMOMENT
 #if (BOX_SPATIAL_DIMENSION==1) || defined(ONEDIM)
+#ifdef CBE_INTEGRATOR_HEATFLUX
+#define CBE_INTEGRATOR_NMOMENTS 4  /* [norm, 1-mom, 1-second, 1-heatflux] */
+#else
 #define CBE_INTEGRATOR_NMOMENTS 3  /* [0-norm,1-mom,1-second] */
+#endif
 #elif (BOX_SPATIAL_DIMENSION==2) || defined(TWODIMS)
+#ifdef CBE_INTEGRATOR_HEATFLUX
+#define CBE_INTEGRATOR_NMOMENTS 8  /* [norm, 2-mom, 3-symm-tensor, 2-heatflux] */
+#else
 #define CBE_INTEGRATOR_NMOMENTS 6  /* [0-norm,2-mom,3-symm-tensor] */
+#endif
+#else
+#ifdef CBE_INTEGRATOR_HEATFLUX
+#define CBE_INTEGRATOR_NMOMENTS 13  /* [norm, 3-mom, 6-symm-tensor, 3-heatflux] */
 #else
 #define CBE_INTEGRATOR_NMOMENTS 10  /* 10 non-trivial moments [0th/norm, 3-mom, 6-symm-tensor] */
 #endif
+#endif
 #else
-#define CBE_INTEGRATOR_NMOMENTS ((BOX_SPATIAL_DIMENSION)+1)
+#define CBE_INTEGRATOR_NMOMENTS (NUMDIMS + 1)
 #endif
 #define CBE_COST_TRACE_W2   1
 #define CBE_ASSIGN_GREEDY   0
@@ -251,9 +506,14 @@
 #endif
 #endif
 
-#if defined(GRAIN_COLLISIONS)
-#define DM_SIDM 8 /* use the SIDM module to handle scattering of otherwise-collisionless particles against each other -- set to Particle Type=3 here */
+/* Own-mesh dust returns eroded mass and its momentum to the gas. */
+#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH) && defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (8|16|32|64))
+#define CBE_DUST_PHASE_TRANSFER
+#if (GRAIN_EVOLUTION & (8|16)) && !defined(GRAIN_BACKREACTION)
+#define GRAIN_BACKREACTION
 #endif
+#endif
+
 #if defined(PIC_MHD)
 #define PIC_MHD_NEW_RSOL_METHOD /* prefer new method for dealing with RSOL, should make simulations easier if done correctly */
 #ifdef GRAIN_FLUID
@@ -269,7 +529,7 @@
 #endif
 #endif
 
-#if defined(ADAPTIVE_GRAVSOFT_FORALL) || defined(CBE_INTEGRATOR) || defined(DM_FUZZY) || defined(AGS_FACE_CALCULATION_IS_ACTIVE) || defined(DM_SIDM)
+#if defined(ADAPTIVE_GRAVSOFT_FORALL) || defined(CBE_INTEGRATOR_OWN_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH) || defined(DM_FUZZY) || defined(AGS_FACE_CALCULATION_IS_ACTIVE) || defined(DM_SIDM)
 #define AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
 #endif
 
@@ -283,7 +543,7 @@
    loop that CBE / fuzzy DM / SIDM already run over these elements has. Without such a loop, averaging is used. */
 #if defined(ADAPTIVE_GRAVSOFT_SYMMETRIZE_FORCE_BY_AVERAGING)
 #define AGS_ZETA_IN_DENSITY
-#elif defined(CBE_INTEGRATOR) || defined(DM_FUZZY) || defined(DM_SIDM)
+#elif defined(CBE_INTEGRATOR_OWN_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH) || defined(DM_FUZZY) || defined(DM_SIDM)
 #define AGS_ZETA_IN_FORCE
 #else
 #define AGS_ZETA_IN_DENSITY
@@ -320,7 +580,7 @@
 #define TURB_DIFF_METALS_LOWORDER           /*! memory-saving custom mod */
 #define GALSF_FB_MECHANICAL                 /*! top-level switch for mechanical feedback modules */
 #define GALSF_FB_FIRE_STELLAREVOLUTION (FIRE_PHYSICS_DEFAULTS) /*! turns on default FIRE processes+lookup tables including gas return, SNe, R-process, etc. this carries a number matching the defaults set you choose */
-#if !(defined(RT_OTVET) || defined(RT_FLUXLIMITEDDIFFUSION) || defined(RT_M1) || defined(RT_LOCALRAYGRID))
+#if !(defined(RT_OTVET) || defined(RT_FLUXLIMITEDDIFFUSION) || defined(RT_M1) || defined(RT_LOCALRAYGRID) || defined(CBE_INTEGRATOR_RADIATION))
 /* Sub-grid FIRE RT modules: only enabled when no explicit RT solver is active.
    When a real RT method (RT_M1, RT_OTVET, RT_FLUXLIMITEDDIFFUSION, or RT_LOCALRAYGRID)
    is on, photoionization / local radiation pressure / long-range starlight propagation
@@ -351,7 +611,7 @@
 #if !defined(CHIMES) /* the net cooling rate it writes is a query of the in-code network, which CHIMES replaces */
 #define OUTPUT_COOLRATE
 #endif
-#if !(defined(RT_OTVET) || defined(RT_FLUXLIMITEDDIFFUSION) || defined(RT_M1) || defined(RT_LOCALRAYGRID))
+#if !(defined(RT_OTVET) || defined(RT_FLUXLIMITEDDIFFUSION) || defined(RT_M1) || defined(RT_LOCALRAYGRID) || defined(CBE_INTEGRATOR_RADIATION))
 #define RT_USE_GRAVTREE_SAVE_RAD_FLUX  /* LEBRON-style gravtree flux save; mutex with explicit RT solvers (same reasoning as the GALSF_FB_FIRE_RT_* / SINK_*_HEATING blocks) */
 #endif
 #define OUTPUT_POTENTIAL
@@ -424,7 +684,7 @@
 #if !defined(SINK_ALPHADISK_ACCRETION)
 #define SINK_ALPHADISK_ACCRETION (1.e10) /* smooth out accretion + allow super-eddington capture with alpha-disk model */
 #endif
-#if !(defined(RT_OTVET) || defined(RT_FLUXLIMITEDDIFFUSION) || defined(RT_M1) || defined(RT_LOCALRAYGRID))
+#if !(defined(RT_OTVET) || defined(RT_FLUXLIMITEDDIFFUSION) || defined(RT_M1) || defined(RT_LOCALRAYGRID) || defined(CBE_INTEGRATOR_RADIATION))
 /* AGN-source counterparts of the FIRE sub-grid stellar RT modules. They share
    the LEBRON/gravity-tree numerical infrastructure (RT_USE_GRAVTREE,
    valid_gas_particle_for_rt accumulators, etc.) and are therefore mutually
@@ -491,6 +751,12 @@
 
 
 /* set default modules for different cosmic ray transport settings/packages */
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && !defined(COSMIC_RAY_FLUID)
+#error "CRFLUID_INJECTION_AT_SHOCKS requires COSMIC_RAY_FLUID."
+#endif
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && ((CRFLUID_INJECTION_AT_SHOCKS) != 1) && ((CRFLUID_INJECTION_AT_SHOCKS) != 2)
+#error "CRFLUID_INJECTION_AT_SHOCKS is a model selector: use 1 for the legacy pairwise model or 2 for the Böss et al. (arXiv:2610.38700) reconstructed-surface model."
+#endif
 #ifdef COSMIC_RAY_FLUID
 #if !defined(CRFLUID_SPEEDOFLIGHT_REDUCTION)
 #define CRFLUID_SPEEDOFLIGHT_REDUCTION (1.0)
@@ -647,8 +913,10 @@
    the HII_region tests do exactly that. SINGLE_STAR_FB_RAD defines it above, so what that flag
    produces is unchanged. */
 #ifdef SINGLE_STAR_RT_DEFAULTS
+#ifndef CBE_INTEGRATOR_RADIATION
 #define RT_M1
 #define RT_COMOVING
+#endif
 #ifndef OUTPUT_RT_RAD_FLUX
 #define OUTPUT_RT_RAD_FLUX
 #if !defined(SINGLE_STAR_AND_SSP_HYBRID_MODEL)
@@ -664,6 +932,10 @@
 #define RT_REPROCESS_INJECTED_PHOTONS
 #define RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION
 #endif // closes SINGLE_STAR_RT_DEFAULTS
+
+#if defined(CBE_INTEGRATOR_RADIATION) && (defined(RT_M1) || defined(RT_FLUXLIMITEDDIFFUSION) || defined(RT_OTVET) || defined(RT_LOCALRAYGRID) || defined(RT_EVOLVE_INTENSITIES) || defined(RT_COMOVING))
+#error "CBE_INTEGRATOR_RADIATION is incompatible with every other radiation transport solver."
+#endif
 
 #if (defined(COOLING) && !defined(COOL_LOWTEMP_THIN_ONLY) && !defined(RT_INFRARED) && !defined(SELFGRAVITY_OFF)) /* the column densities come from the gravity tree walk */
 #define RT_USE_TREECOL_FOR_NH 6 /* This gives a better approximation for column density than the usual scale-length estimator, but is overkill for typical 1e-3msun-resolving simulations that only marginally resolve the opacity limit. Enable for high (<1e-5msun) resolution sims */
@@ -733,11 +1005,11 @@
 #endif
 #endif
 
-#if (defined(SINGLE_STAR_FB_JETS) || defined(SINGLE_STAR_FB_WINDS) || defined(SINGLE_STAR_FB_RT_HEATING) || defined(SINGLE_STAR_FB_SNE) || defined(RT_OTVET) || defined(RT_FLUXLIMITEDDIFFUSION) || defined(RT_M1) || defined(RT_LOCALRAYGRID) || defined(SINGLE_STAR_FB_LOCAL_RP)) && defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_SINK_DYNAMICS)
+#if (defined(SINGLE_STAR_FB_JETS) || defined(SINGLE_STAR_FB_WINDS) || defined(SINGLE_STAR_FB_RT_HEATING) || defined(SINGLE_STAR_FB_SNE) || defined(RT_OTVET) || defined(RT_FLUXLIMITEDDIFFUSION) || defined(RT_M1) || defined(RT_LOCALRAYGRID) || defined(CBE_INTEGRATOR_RADIATION) || defined(SINGLE_STAR_FB_LOCAL_RP)) && defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_SINK_DYNAMICS)
 #define SINGLE_STAR_FB_TIMESTEPLIMIT // general flag indicating feedback is on
 #endif
 
-#if defined(SINGLE_STAR_FB_RT_HEATING) && !(defined(RT_OTVET) || defined(RT_FLUXLIMITEDDIFFUSION) || defined(RT_M1) || defined(RT_LOCALRAYGRID))
+#if defined(SINGLE_STAR_FB_RT_HEATING) && !(defined(RT_OTVET) || defined(RT_FLUXLIMITEDDIFFUSION) || defined(RT_M1) || defined(RT_LOCALRAYGRID) || defined(CBE_INTEGRATOR_RADIATION))
 #define GALSF_FB_FIRE_RT_LONGRANGE  // turn on FIRE RT approximation: no Type-4 particles so don't worry about its approximations
 #define SINK_PHOTONMOMENTUM // enable BHs within the FIRE-RT framework.
 #define RT_DISABLE_RAD_PRESSURE
@@ -1012,6 +1284,7 @@
   #define DO_FLUID_ALTSPECIES_DRAG_CALCULATION
   #if defined(GRAIN_FLUID)
    #define IS_PARTICLE_DRAGVALID(Type, FluidType) ((1 << (Type)) & (GRAIN_PTYPES))
+   #define IS_DUST_GRAIN(Type) (((1 << (Type)) & (GRAIN_PTYPES)) != 0)
   #endif
   #if defined(HYDRO_MULTIFLUID_DUST_DRAG)
    #define IS_PARTICLE_DRAGVALID(Type, FluidType) ((Type==0) && (FluidType == FLUID_DUST_GRAIN))
@@ -1163,13 +1436,21 @@
 #endif
 
 /* options for FLD or OTVET or M1 or Ray/Rad_Intensity modules */
-#if defined(RT_OTVET) || defined(RT_FLUXLIMITEDDIFFUSION) || defined(RT_M1) || defined(RT_LOCALRAYGRID)
+#if defined(RT_OTVET) || defined(RT_FLUXLIMITEDDIFFUSION) || defined(RT_M1) || defined(RT_LOCALRAYGRID) || defined(CBE_INTEGRATOR_RADIATION)
 #ifndef RADTRANSFER
 #define RADTRANSFER // RADTRANSFER is ON, obviously
 #endif
 #define RT_SOURCE_INJECTION // need source injection enabled to define emissivity
 #define RT_SOLVER_EXPLICIT // explicit solutions (much more accurate/flexible)
 #endif /* end of options for our general RHD methods */
+
+#ifdef CBE_INTEGRATOR_RADIATION
+#ifdef RT_INFRARED
+#define CBE_INTEGRATOR_RADIATION_IO_VALUES (N_RT_FREQ_BINS*CBE_INTEGRATOR_NBASIS*9+CBE_INTEGRATOR_NBASIS)
+#else
+#define CBE_INTEGRATOR_RADIATION_IO_VALUES (N_RT_FREQ_BINS*CBE_INTEGRATOR_NBASIS*9)
+#endif
+#endif
 
 /* OTVET-specific options [uses the gravity tree to calculate the Eddington tensor] */
 #if defined(RT_OTVET)
@@ -1194,7 +1475,7 @@
 /* check if we are -explicitly- evolving the radiation energy density [0th moment], in which case we need to carry time-derivatives of the field */
 #if defined(RT_SOLVER_EXPLICIT) && !defined(RT_EVOLVE_INTENSITIES) // only needed if we are -not- evolving intensities and -are- solving explicitly
 #define RT_EVOLVE_ENERGY
-#if !defined(RT_EVOLVE_FLUX) // evolving energy explicitly but not flux, flux-limiting is not disabled
+#if !defined(RT_EVOLVE_FLUX) && !defined(CBE_INTEGRATOR_RADIATION) // evolving energy explicitly but not flux, flux-limiting is not disabled
 #define RT_FLUXLIMITER // default to include flux-limiter under these conditions
 #endif
 #endif
@@ -1205,10 +1486,11 @@
 #endif
 
 #ifdef RT_SOURCE_INJECTION
-#if defined(GALSF) && !defined(RT_INJECT_PHOTONS_DISCRETELY)
+/* The packet-only Iliev test 1 uses the full-step continuous source update. */
+#if (defined(GALSF) || (defined(CBE_INTEGRATOR_RAD_OWN_MESH) && (!defined(RT_ILIEV_TEST1) || defined(CBE_INTEGRATOR_ON_GAS_MESH)))) && !defined(RT_INJECT_PHOTONS_DISCRETELY)
 #define RT_INJECT_PHOTONS_DISCRETELY // modules will not work correctly with differential timestepping with point sources without discrete injection
 #endif
-#if defined(RT_INJECT_PHOTONS_DISCRETELY) && defined(RT_RAD_PRESSURE_FORCES) && (defined(RT_ENABLE_R15_GRADIENTFIX) || defined(GALSF))
+#if defined(RT_INJECT_PHOTONS_DISCRETELY) && defined(RT_RAD_PRESSURE_FORCES) && (defined(RT_ENABLE_R15_GRADIENTFIX) || defined(GALSF)) && !defined(CBE_INTEGRATOR_RADIATION)
 #define RT_INJECT_PHOTONS_DISCRETELY_ADD_MOMENTUM_FOR_LOCAL_EXTINCTION // adds correction for un-resolved extinction which cannot generate photon momentum with M1, FLD, OTVET, etc.
 #endif
 #endif
@@ -1285,6 +1567,25 @@
 
 #if !defined(RT_USE_GRAVTREE) && defined(RT_SELFGRAVITY_OFF) && !defined(SELFGRAVITY_OFF)
 #define SELFGRAVITY_OFF // safely define SELFGRAVITY_OFF in this case, otherwise we act like there is gravity except in the final setting of accelerations
+#endif
+
+/* after every definition of SELFGRAVITY_OFF (also the one RT_SELFGRAVITY_OFF implies above) */
+#ifdef SUBFIND_HBT /* history-based subhalo finder (structure/hbt/), an alternative to SUBFIND */
+#if !defined(FOF)
+#error "SUBFIND_HBT finds the subhaloes of the FOF groups: switch on FOF"
+#endif
+#if defined(SUBFIND)
+#error "SUBFIND_HBT and SUBFIND are alternative subhalo finders and read the parameter DesLinkNgb with different meanings (SUBFIND: neighbour number of its density estimate; SUBFIND_HBT: smallest subhalo): set only one of them"
+#endif
+#if (defined(BOX_SPATIAL_DIMENSION) && (BOX_SPATIAL_DIMENSION < 3)) || defined(ONEDIM) || defined(TWODIMS)
+#error "SUBFIND_HBT works in three dimensions: its unbinding potential and spherical-overdensity masses are three-dimensional"
+#endif
+#if defined(SELFGRAVITY_OFF)
+#error "SUBFIND_HBT unbinds subhaloes with their own gravitational potential: it needs self-gravity"
+#endif
+#if defined(BOX_LONG_X) || defined(BOX_LONG_Y) || defined(BOX_LONG_Z) || defined(BOX_SHEARING) || defined(BOX_REFLECT_X) || defined(BOX_REFLECT_Y) || defined(BOX_REFLECT_Z) || defined(BOX_OUTFLOW_X) || defined(BOX_OUTFLOW_Y) || defined(BOX_OUTFLOW_Z)
+#error "SUBFIND_HBT wraps separations in a cubic periodic box or not at all: it does not handle long, shearing, reflecting or outflow boxes"
+#endif
 #endif
 
 /* a particle whose tree walk is skipped advances the tree and direct-sum part of its gravity with the jerk. Forces added to GravAccel after the gravity call (drag and
@@ -1588,8 +1889,8 @@
 #if defined(GALSF_ISMDUSTCHEM_GRAINSIZEEVO)
 #error "GRAIN_EVOLUTION is mutually exclusive with GALSF_ISMDUSTCHEM_GRAINSIZEEVO (different mass-conservation models: per-superparticle vs bin-based fluid)."
 #endif
-#if (GRAIN_EVOLUTION & 7) && !defined(GRAIN_COLLISIONS)
-#error "GRAIN_EVOLUTION pairwise bits (1|2|4 = COAG/FRAG/SHAT) require GRAIN_COLLISIONS for the neighbor-loop scaffolding."
+#if (GRAIN_EVOLUTION & 7) && !defined(GRAIN_COLLISIONS) && !defined(CBE_INTEGRATOR_DUST)
+#error "GRAIN_EVOLUTION pairwise bits (1|2|4 = COAG/FRAG/SHAT) require GRAIN_COLLISIONS for Monte-Carlo grains or CBE_INTEGRATOR_DUST for mono-size CBE evolution."
 #endif
 #if (GRAIN_EVOLUTION & (32|64)) && !defined(GRAIN_BACKREACTION)
 #error "GRAIN_EVOLUTION condensation/sublimation bits (32|64 = COND/SUBL) require GRAIN_BACKREACTION -- they piggyback on the same kernel-weighted grain->gas writeback infrastructure (no parallel ghost-writeback path is built)."
@@ -1980,9 +2281,63 @@
 #define EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
 #endif
 
+/* single stars (Stella): a compact record per IMF-sampled star (galaxy_sf/single_star_record.h) */
+#if defined(INPUT_READ_STELLA_STARS) && !defined(GALSF_RESOLVEDISM)
+#error "INPUT_READ_STELLA_STARS needs GALSF_RESOLVEDISM"
+#endif
+#if defined(GALSF_RESOLVEDISM) && !defined(GALSF)
+#error "GALSF_RESOLVEDISM needs GALSF (the stars' formation times)"
+#endif
+#ifdef GALSF_RESOLVEDISM
+#define GALSF_RESOLVEDISM_RECORDS /* compact star records and P[i].StarIdx */
+/* cannot be combined: a second model decides what a Type-4 particle's mass stands for */
+#if defined(GALSF_SFR_IMF_SAMPLING) || defined(GALSF_SFR_IMF_VARIATION)
+#error "GALSF_RESOLVEDISM: incompatible with GALSF_SFR_IMF_SAMPLING and GALSF_SFR_IMF_VARIATION (star particles that stand for a population)"
+#endif
+#if defined(SINGLE_STAR_SINK_DYNAMICS) || defined(SINGLE_STAR_SINK_FORMATION)
+#error "GALSF_RESOLVEDISM: incompatible with STARFORGE single-star sinks (a second single-star model)"
+#endif
+#if defined(GALSF_MERGER_STARCLUSTER_PARTICLES)
+#error "GALSF_RESOLVEDISM: incompatible with GALSF_MERGER_STARCLUSTER_PARTICLES (merges star particles into clusters; a single star is never merged)"
+#endif
+/* not implemented yet: a seed taken from a star leaves the star's record behind */
+#if defined(SINK_SEED_FROM_FOF)
+#if (SINK_SEED_FROM_FOF == 1)
+#error "GALSF_RESOLVEDISM: SINK_SEED_FROM_FOF=1 (sinks seeded from star particles) is not implemented yet"
+#endif
+#endif
+/* not implemented yet (pfhopkins/gizmo#69): these give every Type-4 particle the rates of a stellar population; each check goes with the
+   change that gives single stars their own source term */
+#if defined(GALSF_FB_MECHANICAL) || defined(GALSF_FB_THERMAL) || defined(GALSF_FB_FIRE_STELLAREVOLUTION)
+#error "GALSF_RESOLVEDISM: supernovae, winds and mass return of single stars are not implemented yet"
+#endif
+#if defined(GALSF_FB_FIRE_RT_LOCALRP) || defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_FB_FIRE_RT_LONGRANGE)
+#error "GALSF_RESOLVEDISM: local radiative feedback of single stars is not implemented yet"
+#endif
+#if defined(RADTRANSFER) || defined(RT_USE_GRAVTREE)
+#error "GALSF_RESOLVEDISM: luminosities of single stars are not implemented yet"
+#endif
+#endif
+
 /* last, after every block that can switch on an equation of state (GRAIN_FLUID_PROMOTION turns on EOS_TILLOTSON above) */
 #if defined(HYDRO_KERNEL_SURFACE_VOLCORR) && (defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS))
 #define KERNEL_SURFACE_VOLCORR_MATERIAL_AWARE /* cells carry a CompositionType: the surface correction stands down at material interfaces (mesh/kernel.h) */
+#endif
+
+#if defined(GALSF_FB_MECHANICAL_SNE_SPAWN) && !(defined(GALSF) && defined(GALSF_FB_MECHANICAL) && defined(GALSF_FB_FIRE_STELLAREVOLUTION) && defined(SINK_PARTICLES) && defined(SINK_WIND_SPAWN))
+#error "GALSF_FB_MECHANICAL_SNE_SPAWN requires FIRE stellar evolution, mechanical feedback and sink wind spawning (e.g., FIRE_PHYSICS_DEFAULTS=3 with FIRE_BHS)."
+#endif
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && defined(SINK_PARTICLES) && (((CBE_INTEGRATOR_RADIATION_PARTICLETYPES) & 32) != 0)
+#error "CBE_INTEGRATOR_RADIATION_PARTICLETYPES cannot assign Type 5 (bit 32) when SINK_PARTICLES is enabled."
+#endif
+#if defined(CBE_INTEGRATOR_OWN_MESH) && defined(SINK_PARTICLES) && ((((CBE_INTEGRATOR_PARTICLETYPES) & ~1) & 32) != 0)
+#error "CBE_INTEGRATOR_PARTICLETYPES cannot assign Type 5 (bit 32) when SINK_PARTICLES is enabled."
+#endif
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && defined(GALSF) && (((CBE_INTEGRATOR_RADIATION_PARTICLETYPES) & 16) != 0)
+#error "CBE_INTEGRATOR_RADIATION_PARTICLETYPES cannot include Type 4 (bit 16, stars) with GALSF."
+#endif
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && defined(GALSF) && (((CBE_INTEGRATOR_RADIATION_PARTICLETYPES) & (4|8)) != 0) && !defined(GRAIN_FLUID) && !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) && !defined(FIRE_SUPERLAGRANGIAN_JEANS_REFINEMENT)
+#error "With GALSF (without GRAIN_FLUID), Types 2/3 are stellar feedback candidates in non-cosmological runs; set CBE_INTEGRATOR_RADIATION_PARTICLETYPES to a non-stellar type (e.g. 2 = Type 1)."
 #endif
 
 /* what the tabulated equations of state imply: the global parameter, cell and EOS structures depend on these, so every file must see them */

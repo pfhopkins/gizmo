@@ -42,6 +42,9 @@ void grain_promotion_parent_routine(void)
 
         /* Initialize CellP BEFORE type change */
         grain_promotion_init_cellp(i);
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+        cbe_on_gas_cell_destroy(i);
+#endif
 
         P[i].Type = 0;
         refresh_eos_and_project(i, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED); /* pressure and sound speed (with the deviatoric stiffness) of the promoted material */

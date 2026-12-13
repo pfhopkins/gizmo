@@ -82,7 +82,7 @@ struct GrainBackrxNeighborData {
 
 struct GrainBackrxSpec {
     static constexpr const char *loop_name = "grain_backrx";
-    static constexpr bool keeps_neighbour_mass_positive = true;   /* its neighbour writes are the drag back-reaction on velocity/momentum only */
+    static constexpr bool keeps_neighbour_mass_positive = false;  /* condensation can subtract gas mass */
     static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::EpsilonAtomic; /* EpsilonAtomic: drag back-reaction atomic_add(Pj.Vel/dp)+atomic_min(AccelTimeMin), stable Pj snapshot, no read-back -> ulp */
 
     static constexpr int                    search_mode        = MODE_B_SEARCH_ONEWAY;
@@ -144,8 +144,18 @@ struct GrainBackrxSpec {
         a.local.Pos                 = Pi.Pos;
         a.local.KernelRadius        = Pi.KernelRadius;
         a.local.Grain_DeltaMomentum = Pi.Grain_DeltaMomentum;
+#ifdef CBE_DUST_PHASE_TRANSFER
+        const volatile int cbe_phase_source=CBE_INTEGRATOR_MASSIVE_DOES_TYPE(Pi.Type) && IS_DUST_GRAIN(Pi.Type);
+        a.local.cbe_phase_source=cbe_phase_source;
+        a.local.Grain_PhaseMass = Pi.Grain_PhaseMass;
+        a.local.Grain_PhaseMomentum = Pi.Grain_PhaseMomentum;
+        a.local.Grain_PhaseKineticEnergy = Pi.Grain_PhaseKineticEnergy;
+#endif
         a.local.Gas_Density         = Pi.Gas_Density;
         a.local.Grain_AccelTimeMin  = Pi.Grain_AccelTimeMin;
+#if defined(CBE_INTEGRATOR_DUST)
+        a.local.Grain_DeltaInternalEnergyDrag = Pi.Grain_DeltaInternalEnergyDrag;
+#endif
 #if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (32|64))
         for(int kv = 0; kv < GRAIN_NUM_VOLATILE_SPECIES; kv++) {
             a.local.Grain_DeltaVolatileMass[kv] = Pi.Grain_DeltaVolatileMass[kv];

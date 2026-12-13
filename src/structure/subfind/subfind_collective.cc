@@ -586,7 +586,7 @@ void subfind_process_group_collectively(int num)
     for(TaskID = 0, subnr = 0; TaskID < NTask; TaskID++)
     {
         ncand = count_cand;
-        MPI_Bcast(&ncand, sizeof(int), MPI_INT, TaskID, MPI_COMM_WORLD);
+        MPI_Bcast(&ncand, 1, MPI_INT, TaskID, MPI_COMM_WORLD);
         for(k = 0; k < ncand; k++)
         {
             if(ThisTask == TaskID)
@@ -930,18 +930,17 @@ void subfind_col_find_candidates(int totgrouplen)
                 MPI_Send(&i, 1, MPI_INT, i, TAG_POLLING_DONE, MPI_COMM_WORLD);
         }
     }
-    MPI_Barrier(MPI_COMM_WORLD);
-    
+    if(((int) rank) != totgrouplen)
+    {
+        printf("mismatch\n");
+        endrun(11837);
+    }
+    gizmo_exit_bad_stop_if_requested("subfind:find_candidates");
+
     t1 = my_second();
     if(ThisTask == 0)
         printf("establishing of rank order took %g sec  (p=%d, grouplen=%d) presently allocated %g MB\n",
                timediff(t0, t1), (int) rank, totgrouplen, AllocatedBytes / (1024.0 * 1024.0));
-    
-    if(((int) rank) != totgrouplen)
-    {
-        printf("mismatch\n");
-        endrun(0);
-    }
     
 }
 

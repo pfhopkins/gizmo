@@ -18,6 +18,7 @@
 #include "../mesh/sfc_tiles.h"
 #include "../mesh/ghost_writeback.h"
 #include "compute_finitevol_faces_functions.h"
+#include "reconstruct_face_states.h"
 #include "hydro_corridor.h"
 
 /*! \file mg_gradient_correction.cc
@@ -445,13 +446,19 @@ static int mg_build_graph(const struct mg_csr *csr, std::vector<unsigned char> &
             double Qnorm2 = mg_face_shift_factor(r2, Cd[a].Bfield().norm_sq(), Cd[b].Bfield().norm_sq(), inv_mean_Bsq) * Face_Area_Vec.norm_sq() + 1.0e-60;
             rdiag += Qnorm2;
 
-            /* face states as hydro reconstructs them at the face midpoint (x_ab - x_a = -dp/2, x_ab - x_b = +dp/2) */
+            /* face states as hydro reconstructs them at the face midpoint (x_ab - x_a = -dp/2, x_ab - x_b = +dp/2),
+               using the same pairwise-limited reconstruct_face_states() and limiter mode so the MG solve projects
+               the exact bounded face states hydro feeds to the Riemann solver (preventing unbounded linear
+               extrapolation across high resolution-contrast faces where 0.5*|dp| >> h_b). */
             Vec3<double> Ba = Cd[a].Bfield(), Bb = Cd[b].Bfield();
             NGB_SHEARBOX_BOUNDARY_BCORR_(Pd[a].Pos, Pd[b].Pos, Bb, -1);
             Vec3<double> Bface_a = Ba, Bface_b = Bb;
-            for(int k = 0; k < 3; k++) for(int k2 = 0; k2 < 3; k2++) {
-                Bface_a[k] -= 0.5 * Cd[a].Gradients.B[k][k2] * kernel.dp[k2];
-                Bface_b[k] += 0.5 * Cd[b].Gradients.B[k][k2] * kernel.dp[k2];
+            const int slim_mode = mhd_B_face_limiter_mode(Cd[a].FlagForConstrainedGradients, Cd[b].FlagForConstrainedGradients, 0);
+            double dist_a[3] = {-0.5 * kernel.dp[0], -0.5 * kernel.dp[1], -0.5 * kernel.dp[2]};
+            double dist_b[3] = { 0.5 * kernel.dp[0],  0.5 * kernel.dp[1],  0.5 * kernel.dp[2]};
+            for(int k = 0; k < 3; k++) {
+                reconstruct_face_states(Ba[k], Cd[a].Gradients.B[k], Bb[k], Cd[b].Gradients.B[k],
+                                        dist_a, dist_b, &Bface_b[k], &Bface_a[k], slim_mode);
             }
             rhs += sign * (0.5 * dot(Bface_a + Bface_b, Face_Area_Vec));
             flux_scale += 0.5 * (sqrt(Bface_a.norm_sq()) + sqrt(Bface_b.norm_sq())) * Face_Area_Norm;
@@ -1070,6 +1077,10 @@ static int mg_solve_backend(double *x)
         ncols_in = ncols_host.data(); rows_in = rows_host.data(); cols_in = cols_host.data(); vals_in = vals_host.data();
     }
 #endif
+#ifdef MG_HYPRE_ON_DEVICE
+    /* Drain cached device blocks before HYPRE allocates its ParCSR matrix and AMG workspace directly on the device. */
+    gizmo_gpu_device_cache_drain();
+#endif
     HYPRE_IJMatrix A;
     HYPRE_IJMatrixCreate(MPI_COMM_WORLD, ilower, iupper, ilower, iupper, &A);
     HYPRE_IJMatrixSetObjectType(A, HYPRE_PARCSR);
@@ -1080,6 +1091,9 @@ static int mg_solve_backend(double *x)
     HYPRE_IJMatrixGetObject(A, (void **)&parcsr_A);
     /* HYPRE holds its own copy of the matrix now: the insertion arrays go, except the row ids the vectors still read */
     mg_device_free(ins.ncols); mg_device_free(ins.cols); mg_device_free(ins.vals);
+#ifdef MG_HYPRE_ON_DEVICE
+    gizmo_gpu_device_cache_drain();
+#endif
 #ifndef MG_HYPRE_ON_DEVICE
     ncols_host.clear(); ncols_host.shrink_to_fit(); cols_host.clear(); cols_host.shrink_to_fit(); vals_host.clear(); vals_host.shrink_to_fit();
 #endif
@@ -1111,12 +1125,9 @@ static int mg_solve_backend(double *x)
     {
         HYPRE_BoomerAMGCreate(&precond);
         HYPRE_BoomerAMGSetPrintLevel(precond, 0);
-#ifdef MG_HYPRE_ON_DEVICE
-        HYPRE_BoomerAMGSetCoarsenType(precond, 8);  /* PMIS coarsening (Falgout is not available in a device setup) */
-        HYPRE_BoomerAMGSetRelaxType(precond, 18);   /* l1-scaled Jacobi (GPU-parallel) */
-#else
-        HYPRE_BoomerAMGSetCoarsenType(precond, 6);  /* Falgout coarsening */
-        HYPRE_BoomerAMGSetRelaxType(precond, 6);    /* symmetric Gauss-Seidel (CPU) */
+        HYPRE_BoomerAMGSetCoarsenType(precond, 8);  /* PMIS coarsening (parallel, low operator complexity on CPU and GPU) */
+        HYPRE_BoomerAMGSetRelaxType(precond, 18);   /* l1-scaled Jacobi (strictly SPD for PCG, parallel across OpenMP/GPU) */
+#ifndef MG_HYPRE_ON_DEVICE
         HYPRE_BoomerAMGSetAggNumLevels(precond, 1); /* one level of aggressive coarsening: a sparser hierarchy, cheaper to set up and hold, at some more iterations */
 #endif
         HYPRE_BoomerAMGSetNumSweeps(precond, 1);
@@ -1439,11 +1450,13 @@ void mg_gradient_correction_calc(void)
             /* applied only if it lowers the divergence globally, in the field-scaled norm, and in its worst row */
             bool improves = !metrics.any_rows || ((metrics.G < 1) && (metrics.P < metrics.P0) && (metrics.M <= metrics.M0));
             if(!improves) {
-                /* keep the last accepted coefficients and pieces; this step is then a step without the solve, except that
-                   the gradients pass has already run without its CG correction */
+                /* keep the last accepted coefficients and pieces; mark Flag_SkipMGSolve = 2 so hydro reuses
+                   the previous MG correction (Flag_SkipMGSolve != 0) while mhd_B_face_limiter_mode keeps mode 1
+                   because the gradients pass ran without its CG correction */
                 outcome = converged ? "converged globally but raises the worst row; previous MG correction kept, no CG correction this step"
                                     : "not converged; previous MG correction kept, no CG correction this step";
-                All.Flag_SkipMGSolve = 1;
+                All.Flag_SkipMGSolve = 2;
+                GIZMO_GPU_ENSURE_ALL_FRESH();
             } else if(!converged) {outcome = "not converged; applied (lowers the divergence)";}
             if((!converged || !improves) && ThisTask == 0) {
                 PRINT_WARNING("MG solve %s after %d iterations: |r|/|b| %g (tolerance %g), sqrt(sum r^2/sum s^2) %g -> %g, max |r|/d %g -> %g",

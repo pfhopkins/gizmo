@@ -5,6 +5,9 @@
 #include <string.h>
 #include <math.h>
 #include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include "../declarations/allvars.h"
 #include "../declarations/lifecycle_counters.h"
 #include "../core/proto.h"
@@ -29,7 +32,7 @@
 
 void reconstruct_timebins(void)
 {
-    int i, bin;
+    int bin;
     long long glob_sum;
     
     for(bin = 0; bin < TIMEBINS; bin++)
@@ -48,40 +51,162 @@ void reconstruct_timebins(void)
         TimeBin_Sink_Medd[bin] = 0;
 #endif
     }
-    
-    for(i = 0; i < NumPart; i++)
+
+#ifdef _OPENMP
+    const int n_thr = (NumPart > 0 && gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NumPart)) ? omp_get_max_threads() : 1;
+    int par_rebuilt = 0;
+    if(n_thr > 1)
     {
-        bin = P[i].TimeBin;
-        
-        if(TimeBinCount[bin] > 0)
-        {
-            PrevInTimeBin[i] = LastInTimeBin[bin];
-            NextInTimeBin[i] = -1;
-            NextInTimeBin[LastInTimeBin[bin]] = i;
-            LastInTimeBin[bin] = i;
-        }
-        else
-        {
-            FirstInTimeBin[bin] = LastInTimeBin[bin] = i;
-            PrevInTimeBin[i] = NextInTimeBin[i] = -1;
-        }
-        TimeBinCount[bin]++;
-        if(P[i].Type == 0)
-            TimeBinCountGas[bin]++;
-        
+        struct TimeBinChunkState {
+            int count[TIMEBINS];
+            int count_gas[TIMEBINS];
+            int first[TIMEBINS];
+            int last[TIMEBINS];
 #ifdef GALSF
-        if(P[i].Type == 0)
-            TimeBinSfr[bin] += CellP[i].Sfr;
+            double sfr[TIMEBINS];
 #endif
 #ifdef SINK_PARTICLES
-        if(P[i].Type == 5)
-        {
-            TimeBin_Sink_mass[bin] += P[i].Sink_Mass;
-            TimeBin_Sink_dynamicalmass[bin] += P[i].Mass;
-            TimeBin_Sink_Mdot[bin] += P[i].Sink_Mdot;
-            TimeBin_Sink_Medd[bin] += P[i].Sink_Mdot / P[i].Sink_Mass;
-        }
+            double sink_mass[TIMEBINS];
+            double sink_dynmass[TIMEBINS];
+            double sink_mdot[TIMEBINS];
+            double sink_medd[TIMEBINS];
 #endif
+        };
+        std::vector<TimeBinChunkState> chunks;
+        int chunks_ok = 1;
+        try {chunks.resize((size_t)n_thr);} catch(const std::bad_alloc &) {chunks_ok = 0;}
+        if(chunks_ok)
+        {
+        int actual_nthreads = 1;
+#pragma omp parallel num_threads(n_thr)
+        {
+            const int tid = omp_get_thread_num();
+            const int nth = omp_get_num_threads();
+            if(tid == 0) {actual_nthreads = nth;}
+            TimeBinChunkState &st = chunks[tid];
+            for(int b = 0; b < TIMEBINS; b++)
+            {
+                st.count[b] = 0;
+                st.count_gas[b] = 0;
+                st.first[b] = -1;
+                st.last[b] = -1;
+#ifdef GALSF
+                st.sfr[b] = 0;
+#endif
+#ifdef SINK_PARTICLES
+                st.sink_mass[b] = 0;
+                st.sink_dynmass[b] = 0;
+                st.sink_mdot[b] = 0;
+                st.sink_medd[b] = 0;
+#endif
+            }
+            const int i0 = (int)(((long long)tid * NumPart) / nth);
+            const int i1 = (int)(((long long)(tid + 1) * NumPart) / nth);
+            for(int i = i0; i < i1; i++)
+            {
+                const int b = P[i].TimeBin;
+                if(st.count[b] > 0)
+                {
+                    PrevInTimeBin[i] = st.last[b];
+                    NextInTimeBin[i] = -1;
+                    NextInTimeBin[st.last[b]] = i;
+                    st.last[b] = i;
+                }
+                else
+                {
+                    st.first[b] = st.last[b] = i;
+                    PrevInTimeBin[i] = NextInTimeBin[i] = -1;
+                }
+                st.count[b]++;
+                if(P[i].Type == 0)
+                {
+                    st.count_gas[b]++;
+#ifdef GALSF
+                    st.sfr[b] += CellP[i].Sfr;
+#endif
+                }
+#ifdef SINK_PARTICLES
+                if(P[i].Type == 5)
+                {
+                    st.sink_mass[b] += P[i].Sink_Mass;
+                    st.sink_dynmass[b] += P[i].Mass;
+                    st.sink_mdot[b] += P[i].Sink_Mdot;
+                    st.sink_medd[b] += P[i].Sink_Mdot / P[i].Sink_Mass;
+                }
+#endif
+            }
+        }
+        /* Splice per-thread sub-chains in exact ascending particle order. */
+        for(int t = 0; t < actual_nthreads; t++)
+        {
+            const TimeBinChunkState &st = chunks[t];
+            for(bin = 0; bin < TIMEBINS; bin++)
+            {
+                if(st.count[bin] == 0) {continue;}
+                if(FirstInTimeBin[bin] < 0)
+                {
+                    FirstInTimeBin[bin] = st.first[bin];
+                    LastInTimeBin[bin]  = st.last[bin];
+                }
+                else
+                {
+                    NextInTimeBin[LastInTimeBin[bin]] = st.first[bin];
+                    PrevInTimeBin[st.first[bin]]      = LastInTimeBin[bin];
+                    LastInTimeBin[bin]                = st.last[bin];
+                }
+                TimeBinCount[bin]    += st.count[bin];
+                TimeBinCountGas[bin] += st.count_gas[bin];
+#ifdef GALSF
+                TimeBinSfr[bin]      += st.sfr[bin];
+#endif
+#ifdef SINK_PARTICLES
+                TimeBin_Sink_mass[bin]          += st.sink_mass[bin];
+                TimeBin_Sink_dynamicalmass[bin] += st.sink_dynmass[bin];
+                TimeBin_Sink_Mdot[bin]          += st.sink_mdot[bin];
+                TimeBin_Sink_Medd[bin]          += st.sink_medd[bin];
+#endif
+            }
+        }
+        par_rebuilt = 1;
+        }
+    }
+    if(!par_rebuilt)
+#endif
+    {
+        for(int i = 0; i < NumPart; i++)
+        {
+            bin = P[i].TimeBin;
+            
+            if(TimeBinCount[bin] > 0)
+            {
+                PrevInTimeBin[i] = LastInTimeBin[bin];
+                NextInTimeBin[i] = -1;
+                NextInTimeBin[LastInTimeBin[bin]] = i;
+                LastInTimeBin[bin] = i;
+            }
+            else
+            {
+                FirstInTimeBin[bin] = LastInTimeBin[bin] = i;
+                PrevInTimeBin[i] = NextInTimeBin[i] = -1;
+            }
+            TimeBinCount[bin]++;
+            if(P[i].Type == 0)
+                TimeBinCountGas[bin]++;
+            
+#ifdef GALSF
+            if(P[i].Type == 0)
+                TimeBinSfr[bin] += CellP[i].Sfr;
+#endif
+#ifdef SINK_PARTICLES
+            if(P[i].Type == 5)
+            {
+                TimeBin_Sink_mass[bin] += P[i].Sink_Mass;
+                TimeBin_Sink_dynamicalmass[bin] += P[i].Mass;
+                TimeBin_Sink_Mdot[bin] += P[i].Sink_Mdot;
+                TimeBin_Sink_Medd[bin] += P[i].Sink_Mdot / P[i].Sink_Mass;
+            }
+#endif
+        }
     }
     
     make_list_of_active_particles();
@@ -158,6 +283,7 @@ void gizmo_full_drift_to(integertime time1)
        otherwise skip and costs nothing else -- the alternative is a false claim that
        suppresses the very scan that would notice it. */
     if(drift_particles_batch(NULL, NumPart, time1) == 0) {g_last_full_drift_Ti = time1;}
+    nlr_mode_b_sym_step_cache_invalidate();
     /* drift_particle just multiplied KernelRadius by kernel_radius_drift_factor for every
      * particle. Mark the whole pool h-dirty so the next
      * NGL build / next ghost_exchange refreshes compact_xyzh.h from current P[].
@@ -193,26 +319,16 @@ void move_particles(integertime time1)
      * IMPORTANT: do NOT advance g_last_full_drift_Ti here — full drift
      * has not happened, so a subsequent gizmo_full_drift_to(time1) call
      * (e.g. before domain_decomp) must still execute the full loop. */
-    int n_active = 0;
-    /* Materialize the active list into a vector once so we can both drive the
-     * drift loop AND batch-mark h-dirty after. Vector construction is O(N_active)
-     * and trivially parallelizable; the drift loop dominates anyway.
-     *
-     * OMP over the global iterator ActiveParticleList isn't trivially
-     * parallelizable (range-based-for over a custom container). Single-thread
-     * host iteration is fine — drift_particle's per-particle work bounds the
-     * loop, paralleling here gains little. */
-    std::vector<int> active_idx;
-    active_idx.reserve(ActiveParticleList.size());
-    for(int i : ActiveParticleList) {
-        active_idx.push_back(i);
-        n_active++;
-    }
-    drift_particles_batch(active_idx.data(), (int) active_idx.size(), time1);
+    const int n_active = (int) ActiveParticleList.size();
+    const int *active_ptr = (n_active > 0) ? ActiveParticleList.data() : NULL;
+    drift_particles_batch(active_ptr, n_active, time1);
     /* drift_particle just multiplied KernelRadius for each active particle
      * (predict.cc:160,229). Mark h-dirty for both GPU SIDX tracker and host
      * glt cache via the SSOT helper. */
-    if(n_active > 0) gizmo_mark_kernel_radius_dirty_indices(active_idx.data(), n_active);
+    if(n_active > 0) {
+        gizmo_mark_kernel_radius_dirty_indices(active_ptr, n_active);
+        nlr_mode_b_sym_step_cache_invalidate();
+    }
 }
 
 
@@ -272,6 +388,9 @@ void do_box_wrapping(void)
         {
             P[i].Vel[BOX_SHEARING_PHI_COORDINATE] -= Shearing_Box_Vel_Offset;
             P[i].dp[BOX_SHEARING_PHI_COORDINATE] -= Shearing_Box_Vel_Offset * P[i].Mass;
+#ifdef DILATION_FOR_STELLAR_KINEMATICS_ONLY
+            if(P[i].Type==4) {P[i].vel_of_nearest_special[BOX_SHEARING_PHI_COORDINATE] -= Shearing_Box_Vel_Offset;}
+#endif
             if(P[i].Type==0)
             {
                 CellP[i].VelPred[BOX_SHEARING_PHI_COORDINATE] -= Shearing_Box_Vel_Offset;
@@ -284,6 +403,9 @@ void do_box_wrapping(void)
         {
             P[i].Vel[BOX_SHEARING_PHI_COORDINATE] += Shearing_Box_Vel_Offset;
             P[i].dp[BOX_SHEARING_PHI_COORDINATE] += Shearing_Box_Vel_Offset * P[i].Mass;
+#ifdef DILATION_FOR_STELLAR_KINEMATICS_ONLY
+            if(P[i].Type==4) {P[i].vel_of_nearest_special[BOX_SHEARING_PHI_COORDINATE] += Shearing_Box_Vel_Offset;}
+#endif
             if(P[i].Type==0)
             {
                 CellP[i].VelPred[BOX_SHEARING_PHI_COORDINATE] += Shearing_Box_Vel_Offset;
@@ -338,36 +460,7 @@ void drift_particle(int i, integertime time1)
     using boundary conditions that you should not) */
 double Get_DtB_FaceArea_Limiter(int i, struct particle_data *pp, struct gas_cell_data *cell)
 {
-#ifdef HYDRO_SPH
-    return 1;
-#else
-    /* define some variables */
-    double dt_entr = get_particle_timestep_in_physical(i, P);
-    /* check the magnitude of the predicted change in B-fields, vs. B-magnitude */
-    Vec3<double> dB = cell[i].DtB * (dt_entr / All.cf_atime); /* converts to code units of Vol_code*B_code = Vol_phys*B_phys/a */
-    double dBmag = dB.norm(), Bmag = cell[i].BPred.norm();
-    /* also make sure to check the actual pressure, since if P>>B, we will need to allow larger changes in B per timestep */
-    double P_BV_units = sqrt(2.*cell[i].Pressure*All.cf_a3inv)*pp[i].Mass/cell[i].Density / All.cf_a2inv;
-    /* the above should be in CODE Bcode*Vol_code units! */
-    double Bmag_max = DMAX(Bmag, DMIN( P_BV_units, 10.*Bmag ));
-    /* now check how accurately the cell is 'closed': the face areas are ideally zero */
-    double area_sum = fabs(cell[i].Face_Area[0])+fabs(cell[i].Face_Area[1])+fabs(cell[i].Face_Area[2]);
-    /* but this needs to be normalized to the 'expected' area given KernelRadius */
-    double area_norm = Get_Particle_Expected_Area(pp[i].KernelRadius * All.cf_atime);
-    /* ok, with that in hand, define an error tolerance based on this */
-    if(area_norm>0)
-    {
-        double area_norm_min_threshold = 0.001;
-        double area_norm_weight = 200.0;
-        if(area_sum/area_norm > area_norm_min_threshold)
-        {
-            double tol = (All.CourantFac/0.2) * DMAX( 0.01, area_norm/(area_norm_weight * area_sum) );
-            tol *= Bmag_max; /* give the limiter dimensions */
-            if(dBmag > tol) {return tol/dBmag;} /* now actually check if we exceed this */
-        }
-    }
-    return 1;
-#endif
+    return Get_DtB_FaceArea_Limiter_impl(i, get_particle_timestep_in_physical(i, pp), pp, cell);
 }
 
 

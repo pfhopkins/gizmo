@@ -75,8 +75,8 @@ int AGSForce_isactive(int i)
 #ifdef DM_SIDM
     if((1 << P[i].Type) & (DM_SIDM)) return 1;
 #endif
-#if defined(CBE_INTEGRATOR)
-    if(CBE_INTEGRATOR_DOES_TYPE(P[i].Type)) return 1;
+#if defined(CBE_INTEGRATOR_OWN_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+    if(CBE_INTEGRATOR_MASSIVE_DOES_TYPE(P[i].Type) || CBE_INTEGRATOR_RAD_DOES_TYPE(P[i].Type)) return 1;
 #elif defined(DM_FUZZY)
     if(P[i].Type == 1) return 1;
 #endif

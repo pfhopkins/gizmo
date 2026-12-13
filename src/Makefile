@@ -238,6 +238,22 @@ HDF5INCL = -I$(TACC_HDF5_INC) -DH5_USE_16_API
 HDF5LIB  = -L$(TACC_HDF5_LIB) -lhdf5 -lz
 MPICHLIB = #
 OPT     += -DHDF5_DISABLE_VERSION_CHECK
+## Grace-Hopper NVLink-C2C ATS + device tree defaults (matching Horizon_GPU): on Vista GH200
+## (single matched test/fire PMGRID=64 1N 2x36 A/B, 540 sync-points, plus PMGRID=512 smoke),
+## these four defaults together cut evolving step wall by 3.44x (48.09 -> 13.98 s) and total
+## cpu.txt wall by 2.52x (59.68 -> 23.71 s) vs UVM defaults; a Config setting any token overrides it.
+ifeq (,$(findstring GPU_COOLING_IN_PLACE_BATCH_CELLS,$(CONFIGVARS)))
+OPT     += -DGPU_COOLING_IN_PLACE_BATCH_CELLS=1048576
+endif
+ifeq (,$(findstring GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY,$(CONFIGVARS)))
+OPT     += -DGPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY=1
+endif
+ifeq (,$(findstring GPU_TREE_PASSES_ON_DEVICE,$(CONFIGVARS)))
+OPT     += -DGPU_TREE_PASSES_ON_DEVICE=1
+endif
+ifeq (,$(findstring GPU_TREE_NODE_ARRAYS_PLACEMENT,$(CONFIGVARS)))
+OPT     += -DGPU_TREE_NODE_ARRAYS_PLACEMENT=2
+endif
 endif
 
 
@@ -289,6 +305,12 @@ KOKKOS_LDFLAGS  = -L$(OLCF_KOKKOS_ROOT)/lib64 -Wl,-rpath,$(OLCF_KOKKOS_ROOT)/lib
 KOKKOS_LIBS     = -lkokkoscore -lkokkoscontainers
 GPU_CXX     = hipcc --std=c++17
 GPU_CFLAGS  = $(KOKKOS_CPPFLAGS) $(KOKKOS_CXXFLAGS)
+## AMD Clang 20 (ROCm 7.0.2, gfx90a) RegAllocGreedy/SplitKit can spill a VGPR
+## pointer to an AGPR inside a divergent branch and reload it after reconvergence
+## in cooling.cc (HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION 0x29). Disabling
+## cross-block copy coalescing for this TU prevents the live-range merge that
+## triggers the bad split while keeping RegAllocGreedy and full 2-wave occupancy.
+COOLING_GPU_CFLAGS = -mllvm -join-globalcopies=false
 GPU_LDFLAGS = $(KOKKOS_LDFLAGS) -Wl,-rpath,$(CRAY_LD_LIBRARY_PATH)   # run path: see the note above
 MKL_INCL =
 MKL_LIBS =
@@ -302,6 +324,11 @@ GSL_INCL = -I$(OLCF_GSL_ROOT)/include
 GSL_LIBS = -L$(OLCF_GSL_ROOT)/lib
 MPICHLIB = #
 OPT     += -DHDF5_DISABLE_VERSION_CHECK
+## Wave 0 MI250X stiff-cell batching: run up to 2M in-place active cells per cooling launch
+## instead of serializing across 40+ barriers; a Config setting this token keeps its own value.
+ifeq (,$(findstring GPU_COOLING_IN_PLACE_BATCH_CELLS,$(CONFIGVARS)))
+OPT     += -DGPU_COOLING_IN_PLACE_BATCH_CELLS=2097152
+endif
 ifeq (CHIMES,$(findstring CHIMES,$(CONFIGVARS)))
 ## CHIMES: `module load sundials/7.4.0-mpi` (legacy set: amd/6.4.2 + cray-mpich/9.0.1) or sundials/7.6.0-mpi (current ROCm 7 set) sets OLCF_SUNDIALS_ROOT
 CHIMESINCL = -I$(OLCF_SUNDIALS_ROOT)/include
@@ -440,7 +467,7 @@ export OMPI_CXX = $(ROCM_PATH)/llvm/bin/amdclang++
 CC       =  mpicc
 CXX      =  mpicxx -std=c++20
 FC       =  mpifort
-OPTIMIZE = -O2 -g -Wall
+OPTIMIZE = -O2 -march=znver4 -g -Wall
 ifeq (OPENMP,$(findstring OPENMP,$(CONFIGVARS)))
 OPTIMIZE += -fopenmp
 endif
@@ -480,7 +507,8 @@ endif
 #----------------------------------------------------------------------------------------------
 ifeq ($(SYSTYPE),"Viper_CPU")
 ## Viper (MPCDF) CPU nodes (AMD Genoa, Zen4) with the Kokkos OpenMP backend: the OpenMP reference
-## for "Viper_GPU" (same source, kernels on CPU threads). Flags as RUSTY_GENOA (plain -O2, no -march).
+## for "Viper_GPU" (same source, kernels on CPU threads). No -ffast-math (position->key contract
+## in declarations/typedefs.h).
 ## Load: gcc/14 openmpi/5.0 hdf5-serial/1.14.1 fftw-mpi/3.3.10 gsl/2.7
 ## No Kokkos module on Viper; build Kokkos 5.0.0 once with g++ (-DCMAKE_CXX_STANDARD=20
 ##   -DBUILD_SHARED_LIBS=ON -DKokkos_ENABLE_OPENMP=ON -DKokkos_ENABLE_SERIAL=ON -DKokkos_ARCH_ZEN4=ON).
@@ -488,7 +516,7 @@ ifeq ($(SYSTYPE),"Viper_CPU")
 CC       =  mpicc
 CXX      =  mpicxx -std=c++20
 FC       =  mpifort
-OPTIMIZE = -O2 -g -Wall
+OPTIMIZE = -O3 -march=znver4 -g -Wall
 OPTIMIZE += -fopenmp   # the Kokkos OpenMP backend needs it whether or not OPENMP is set
 ifeq ($(strip $(KOKKOS_PATH)),)
 KOKKOS_PATH := $(shell echo $$KOKKOS_PATH)
@@ -524,15 +552,16 @@ endif
 
 #----------------------------------------------------------------------------------------------
 ifeq ($(SYSTYPE),"Orion_Kokkos")
-## MPCDF Orion CPU nodes with the Kokkos OpenMP backend. Flags as RUSTY_GENOA: plain -O2, no -march and no -ffast-math
-## (the position->key contract in declarations/typedefs.h). Kokkos 5.0.0 with the OpenMP backend, built by each user
+## MPCDF Orion CPU nodes (Xeon Platinum 8480+, Sapphire Rapids on both login and compute nodes) with the Kokkos OpenMP
+## backend. Fixed -march=sapphirerapids (no -ffast-math, keeping the position->key contract in declarations/typedefs.h).
+## Kokkos 5.0.0 with the OpenMP backend, built by each user
 ## (no module): KOKKOS_HOME_ORION is its prefix (environment, Makefile.systype or make line).
 ## Load the MPCDF gcc, Open MPI, hdf5-serial, fftw-mpi and gsl modules (they set HDF5_HOME, FFTW_HOME, GSL_HOME); the run
 ## paths below mean LD_LIBRARY_PATH need not be set at run time.
 CC       =  mpicc
 CXX      =  mpicxx -std=c++20
 FC       =  mpifort
-OPTIMIZE = -O2 -funroll-loops -g -Wall
+OPTIMIZE = -O2 -march=sapphirerapids -funroll-loops -g -Wall
 OPTIMIZE += -fopenmp   # the Kokkos OpenMP backend needs it whether or not OPENMP is set
 KOKKOS_CPPFLAGS = -I$(KOKKOS_HOME_ORION)/include
 KOKKOS_LIBS_PATH = -L$(KOKKOS_HOME_ORION)/lib64
@@ -768,11 +797,17 @@ endif
 ifeq (,$(findstring GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY,$(CONFIGVARS)))
 OPT     += -DGPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY=1
 endif
-## the tree arrays the host builds and installs the import into, host-preferred: GPU runs 1.9-6.4% faster here (FIF, fire2ics,
-## FIRE-big; measured). TEMPORARY host placement until the tree build and import install run on the device (priced together with
-## device placement of these arrays); never on Frontier (lost there)
-ifeq (,$(findstring GPU_TREE_HOST_ARRAYS_HOST_PREFERRED,$(CONFIGVARS)))
-OPT     += -DGPU_TREE_HOST_ARRAYS_HOST_PREFERRED=1
+## the tree build's bookkeeping passes and the import install on the device, the tree's node arrays device-preferred: fire2ics 8x18
+## on 4 nodes 1.3-6.6% faster than the same tree code with host passes and host-preferred node arrays (measured, three jobs); a
+## Config that sets either token keeps its own value
+ifeq (,$(findstring GPU_TREE_PASSES_ON_DEVICE,$(CONFIGVARS)))
+OPT     += -DGPU_TREE_PASSES_ON_DEVICE=1
+endif
+ifeq (,$(findstring GPU_TREE_NODE_ARRAYS_PLACEMENT,$(CONFIGVARS)))
+OPT     += -DGPU_TREE_NODE_ARRAYS_PLACEMENT=2
+endif
+ifeq (,$(findstring GPU_TREE_STORAGE_PLACEMENT,$(CONFIGVARS)))
+OPT     += -DGPU_TREE_STORAGE_PLACEMENT=2
 endif
 endif
 
@@ -1145,6 +1180,7 @@ HYDRO_OBJS = 	hydro/hydro_toplevel.o \
 				hydro/density.o \
 				hydro/gradients.o \
 				hydro/hydro_corridor.o \
+				hydro/cr_shock_finder.o \
 				turb/dynamic_diffusion.o \
 				turb/dynamic_diffusion_velocities.o \
 				turb/turb_powerspectra.o
@@ -1154,7 +1190,7 @@ HYDRO_OBJS = 	hydro/hydro_toplevel.o \
 ## Must NOT also appear in OBJS/EOSCOOL_OBJS or the pattern rule will create duplicate symbols.
 ## eos/eos.o is here because it contains yhelium/Get_Gas_Mean_Molecular_Weight_mu/
 ## Get_Gas_Molecular_Mass_Fraction which are called from device cooling functions.
-GPU_OBJS = core/gpu_drift.o cooling/cooling.o eos/eos.o hydro/density_gpu.o hydro/density_loop.o hydro/cellcorrections_loop.o hydro/gradients_loop.o hydro/hydro_force_loop.o hydro/mg_gradient_correction.o mesh/gpu_neighbor_list.o mesh/neighbor_loop_runner.o radiation/rt_chem.o turb/turb_driving.o turb/difffilter_loop.o solids/grain_drag.o galaxy_sf/dm_dispersion.o galaxy_sf/dm_dispersion_loop.o gravity/ags_density_loop.o gravity/ags_force_loop.o sidm/dm_fuzzy_loop.o sidm/cbe_integrator_gpu.o sidm/cbe_integrator_gradients.o radiation/rt_source_injection_loop.o galaxy_sf/thermal_fb.o galaxy_sf/thermal_fb_loop.o sinks/sink_feed.o sinks/sink_feed_loop.o sinks/sink_environment.o sinks/sink_env1_loop.o sinks/sink_env2_loop.o galaxy_sf/mechfb_loop.o solids/grain_physics_loop.o sinks/sink_swallow_and_kick.o sinks/sink_swk_loop.o galaxy_sf/radfb_rp_loop.o system/gpu_particles_arena.o system/kokkos_mem_telemetry.o gravity/gpu_gravity_tree.o gravity/gpu_gravtree.o gravity/gpu_moment_refresh.o gravity/gpu_nextnode_thread.o gravity/gpu_morton.o gravity/gpu_peano_walk.o gravity/gpu_topology_build.o gravity/gpu_topology_finalize.o gravity/gpu_pseudo_update.o gravity/gpu_force_drift.o gravity/gpu_force_update.o
+GPU_OBJS = core/gpu_drift.o cooling/cooling.o eos/eos.o hydro/density_gpu.o hydro/density_loop.o hydro/cellcorrections_loop.o hydro/gradients_loop.o hydro/hydro_force_loop.o hydro/mg_gradient_correction.o mesh/gpu_neighbor_list.o mesh/neighbor_loop_runner.o radiation/rt_chem.o turb/turb_driving.o turb/difffilter_loop.o solids/grain_drag.o galaxy_sf/dm_dispersion.o galaxy_sf/dm_dispersion_loop.o gravity/ags_density_loop.o gravity/ags_force_loop.o sidm/dm_fuzzy_loop.o sidm/cbe_integrator_gpu.o sidm/cbe_integrator_gradients.o radiation/rt_source_injection_loop.o radiation/cbe_rad_packet_loop.o galaxy_sf/thermal_fb.o galaxy_sf/thermal_fb_loop.o sinks/sink_feed.o sinks/sink_feed_loop.o sinks/sink_environment.o sinks/sink_env1_loop.o sinks/sink_env2_loop.o galaxy_sf/mechfb_loop.o solids/grain_physics_loop.o sinks/sink_swallow_and_kick.o sinks/sink_swk_loop.o galaxy_sf/radfb_rp_loop.o system/gpu_particles_arena.o system/kokkos_mem_telemetry.o gravity/gpu_gravity_tree.o gravity/gpu_gravtree.o gravity/gpu_moment_refresh.o gravity/gpu_nextnode_thread.o gravity/gpu_morton.o gravity/gpu_peano_walk.o domain/gpu_domain.o gravity/gpu_topology_build.o gravity/gpu_topology_finalize.o gravity/gpu_pseudo_update.o gravity/gpu_let_pack.o gravity/gpu_force_drift.o gravity/gpu_force_update.o
 ## Nuclear network files are added to GPU_OBJS below (conditional on NUCLEAR_NETWORK)
 GPU_OBJS += system/timer_kokkos.o
 EOSCOOL_OBJS =  \
@@ -1257,6 +1293,8 @@ INCL    += 	declarations/allvars.h \
 			gravity/forcetree.h \
 			gravity/myfftw3.h \
 			domain/domain.h \
+			domain/domain_key_functions.h \
+			domain/domain_cost_functions.h \
 			system/myqsort.h \
 			mesh/kernel.h \
 			eos/eos.h \
@@ -1288,6 +1326,30 @@ endif
 
 # cpu.txt timing breakdown (OUTPUT_TIMING_BREAKDOWN): Kokkos Tools callbacks and device events; empty without the flag
 GPU_OBJS += system/timing_breakdown.o
+
+# history-based subhalo finder (SUBFIND_HBT): host driver, Kokkos kernels of the unbinding in a device object
+ifeq (SUBFIND_HBT,$(findstring SUBFIND_HBT,$(CONFIGVARS)))
+INCL     += structure/hbt/hbt_key.h
+GPU_OBJS += structure/hbt/hbt_kokkos.o
+INCL     += structure/hbt/hbt_unbind_core.h structure/hbt/hbt_kernel_gizmo.h structure/hbt/hbt_tree_potential.h structure/hbt/hbt_kokkos.h structure/hbt/hbt_kokkos_kernels.h
+OBJS     += structure/hbt/hbt_subfind.o
+INCL     += structure/hbt/hbt_catalogue.h structure/hbt/hbt_history_core.h structure/hbt/hbt_group_core.h structure/hbt/hbt_unbind_dist.h \
+            structure/hbt/hbt_collective_mpi.h structure/hbt/hbt_so_core.h
+endif
+
+# single-star records (GALSF_RESOLVEDISM): per-star slots that follow the particle through exchange, restart and snapshots
+ifeq (GALSF_RESOLVEDISM,$(findstring GALSF_RESOLVEDISM,$(CONFIGVARS)))
+OBJS     += galaxy_sf/single_star_record.o
+INCL     += galaxy_sf/single_star_record.h
+endif
+
+# single-star stellar evolution tables (stella-tables, installed with scripts/get_stella_tables.sh); the lookups are
+# header-only (stellar_evolution_tables.h), the load and the device copy are GPU-compiled
+ifeq (GALSF_RESOLVEDISM_STELLAR_TABLES,$(findstring GALSF_RESOLVEDISM_STELLAR_TABLES,$(CONFIGVARS)))
+GPU_OBJS += galaxy_sf/stellar_evolution_tables.o
+OBJS     += galaxy_sf/stellar_tables_check.o
+INCL     += galaxy_sf/stellar_evolution_tables.h galaxy_sf/stellar_tables_view.h galaxy_sf/stella_tables_check.h
+endif
 
 # nuclear reaction network — nuclear.o is GPU-compiled; physics functions are header-only
 # (nuclear_physics_functions.h, included by nuclear.cc) so no separate physics .o is needed.
@@ -1399,10 +1461,12 @@ $(EXEC): $(OBJS) $(GPU_OBJS)
 ## GPU_CFLAGS carries the Kokkos include/feature flags populated by Makefile.kokkos.
 GPU_CC = $(if $(GPU_CXX),$(GPU_CXX),$(CXX))
 cooling/cooling.o: cooling/cooling.cc $(INCL) $(CONFIG) compile_time_info.cc
-	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) $(COOLING_GPU_CFLAGS) -c $< -o $@
 eos/eos.o: eos/eos.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 nuclear/nuclear.o: nuclear/nuclear.cc nuclear/nuclear_physics_functions.h $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+galaxy_sf/stellar_evolution_tables.o: galaxy_sf/stellar_evolution_tables.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 hydro/density_gpu.o: hydro/density_gpu.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
@@ -1449,6 +1513,8 @@ sidm/cbe_integrator_gpu.o: sidm/cbe_integrator_gpu.cc $(INCL) $(CONFIG) compile_
 sidm/cbe_integrator_gradients.o: sidm/cbe_integrator_gradients.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 radiation/rt_source_injection_loop.o: radiation/rt_source_injection_loop.cc $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+radiation/cbe_rad_packet_loop.o: radiation/cbe_rad_packet_loop.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 galaxy_sf/thermal_fb.o: galaxy_sf/thermal_fb.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
@@ -1497,6 +1563,8 @@ system/timer_kokkos.o: system/timer_kokkos.cc system/timer.h $(CONFIG) compile_t
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 system/timing_breakdown.o: system/timing_breakdown.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+structure/hbt/hbt_kokkos.o: structure/hbt/hbt_kokkos.cc $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 gravity/gpu_gravity_tree.o: gravity/gpu_gravity_tree.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 gravity/gpu_gravtree.o: gravity/gpu_gravtree.cc $(INCL) $(CONFIG) compile_time_info.cc
@@ -1509,11 +1577,15 @@ gravity/gpu_morton.o: gravity/gpu_morton.cc $(INCL) $(CONFIG) compile_time_info.
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 gravity/gpu_peano_walk.o: gravity/gpu_peano_walk.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+domain/gpu_domain.o: domain/gpu_domain.cc $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 gravity/gpu_topology_build.o: gravity/gpu_topology_build.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 gravity/gpu_topology_finalize.o: gravity/gpu_topology_finalize.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 gravity/gpu_pseudo_update.o: gravity/gpu_pseudo_update.cc $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+gravity/gpu_let_pack.o: gravity/gpu_let_pack.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 gravity/gpu_force_drift.o: gravity/gpu_force_drift.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@

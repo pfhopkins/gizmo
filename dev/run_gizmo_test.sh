@@ -100,14 +100,31 @@ echo "=== repo:    $REPO_ROOT"
 echo "=== SYSTYPE: $SYSTYPE   ranks=$NRANKS  omp=$NTHREADS  launcher='$LAUNCHER'"
 
 # --- helper: fetch ICs / exact-solution files into a test dir (login node) ---
+# One attempt per file (wget's default is 20), and a server that refuses or does not answer is not
+# asked again in this run: servers block addresses that keep trying.
+NO_ANSWER=""
+fetch() {
+  local url="$1" dest="$2" server message
+  server="$(echo "$url" | cut -d/ -f3)"
+  case " $NO_ANSWER " in *" $server "*) return 1 ;; esac
+  if message="$(LC_ALL=C wget -nv --tries=1 --timeout=30 "$url" -O "$dest.part" 2>&1)"; then
+    mv -f "$dest.part" "$dest"
+    return 0
+  fi
+  rm -f "$dest.part"
+  case "$message" in
+    *"ERROR 404"*|*"ERROR 410"*) ;;  # it answered: no such file
+    *) NO_ANSWER="$NO_ANSWER $server" ;;
+  esac
+  return 1
+}
 fetch_ics() {
   local name="$1" dir="$2" f
   local url1="http://www.tapir.caltech.edu/~phopkins/sims"
   local url2="https://users.flatironinstitute.org/~mgrudic/gizmo_tests/${name}"
   for f in "${name}_ics.hdf5" "${name}_exact.txt" "${name}_exact.hdf5"; do
     [ -f "$dir/$f" ] && continue
-    wget -q "$url1/$f" -O "$dir/$f" 2>/dev/null || \
-    wget -q "$url2/$f" -O "$dir/$f" 2>/dev/null || rm -f "$dir/$f"
+    fetch "$url1/$f" "$dir/$f" || fetch "$url2/$f" "$dir/$f" || true
   done
   if [ ! -f "$dir/${name}_ics.hdf5" ]; then
     echo "ERROR: missing $dir/${name}_ics.hdf5 and could not download it."
@@ -120,8 +137,7 @@ fetch_ics() {
 fetch_cooling() {
   local dir="$1"
   if [ ! -e "$dir/spcool_tables" ]; then
-    wget -q "https://users.flatironinstitute.org/~mgrudic/gizmo_tests/spcool_tables.tgz" \
-         -O "$dir/spcool_tables.tgz" 2>/dev/null \
+    fetch "https://users.flatironinstitute.org/~mgrudic/gizmo_tests/spcool_tables.tgz" "$dir/spcool_tables.tgz" \
       && tar -xf "$dir/spcool_tables.tgz" -C "$dir/" && rm -f "$dir/spcool_tables.tgz" \
       || echo "WARN: could not fetch spcool_tables (need internet / login node)"
   fi

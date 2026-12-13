@@ -6,6 +6,7 @@
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../core/wakeup_sidecar.h"
 #include "../gravity/forcetree.h"
 #include "gpu_particles_arena.h"
 #ifdef SUBFIND
@@ -145,9 +146,9 @@ int allocate_memory(int do_collective_preflight)
       if(P == NULL) { alloc_fail_local = 1; printf("failed to allocate memory for particle data storage structure `P' (%g MB).\n", bytes / (1024.0 * 1024.0)); fflush(stdout); }
       else { bytes_tot += bytes; gizmo_mem_account_add(GIZMO_MEM_PARTICLE_SOA, (long long) bytes); if(ThisTask == 0) {printf("Allocated %g MByte for particle data storage.\n", bytes_tot / (1024.0 * 1024.0));} }
 
-      /* Wakeup dirty sidecar: 1 byte/particle acceleration index for
-       * process_wake_ups (SharedSpace so device wakeup kernels can mark it).
-       * gpu_particles_uvm_alloc zeros the buffer; WakeupDirtyValid stays 0 so
+      /* Wakeup dirty sidecar: 1 byte/particle + coarse 4096-particle block bitmap
+       * for process_wake_ups (SharedSpace so device wakeup kernels can mark both).
+       * gpu_particles_uvm_alloc zeros the buffers; WakeupDirtyValid stays 0 so
        * the first process_wake_ups full-scans P[] and rebuilds. */
       if(!alloc_fail_local)
         {
@@ -155,6 +156,21 @@ int allocate_memory(int do_collective_preflight)
           WakeupDirty = (unsigned char *) gpu_particles_uvm_alloc(bytes, "particle_soa_wakeupdirty", 0);
           if(WakeupDirty == NULL) { alloc_fail_local = 1; printf("failed to allocate memory for WakeupDirty sidecar (%g MB).\n", bytes / (1024.0 * 1024.0)); fflush(stdout); }
           else { gizmo_mem_account_add(GIZMO_MEM_PARTICLE_SOA, (long long) bytes); }
+          if(!alloc_fail_local)
+            {
+              const size_t blk_bytes = (size_t) wakeup_sidecar_block_count(All.MaxPart) * sizeof(unsigned int);
+              WakeupDirtyBlock = (unsigned int *) gpu_particles_uvm_alloc(blk_bytes, "particle_soa_wakeupdirty_blk", 0);
+              if(WakeupDirtyBlock == NULL) { alloc_fail_local = 1; printf("failed to allocate memory for WakeupDirtyBlock sidecar (%g MB).\n", blk_bytes / (1024.0 * 1024.0)); fflush(stdout); }
+              else { gizmo_mem_account_add(GIZMO_MEM_PARTICLE_SOA, (long long) blk_bytes); }
+            }
+          if(!alloc_fail_local)
+            {
+              const int q_cap = wakeup_sidecar_block_count(All.MaxPart);
+              const size_t q_bytes = (size_t)(2 + q_cap) * sizeof(int);
+              WakeupDirtyBlockQueue = (int *) gpu_particles_uvm_alloc(q_bytes, "particle_soa_wakeupdirty_q", 0);
+              if(WakeupDirtyBlockQueue == NULL) { alloc_fail_local = 1; WakeupDirtyBlockQueueCap = 0; printf("failed to allocate memory for WakeupDirtyBlockQueue sidecar (%g MB).\n", q_bytes / (1024.0 * 1024.0)); fflush(stdout); }
+              else { WakeupDirtyBlockQueueCap = q_cap; gizmo_mem_account_add(GIZMO_MEM_PARTICLE_SOA, (long long) q_bytes); }
+            }
           WakeupDirtyValid = 0;
         }
     }
@@ -232,18 +248,55 @@ int allocate_memory(int do_collective_preflight)
  *  Zero new_bytes is a legitimate request (the array does not exist at the new capacity) and
  *  leaves the slot NULL. Returns nonzero only on a real allocation failure, in which case the
  *  slot still holds the old buffer. */
+static void parallel_copy_bytes(void *dst, const void *src, size_t nbytes)
+{
+  if(!dst || !src || nbytes == 0) {return;}
+  const size_t kChunk = 2ULL * 1024ULL * 1024ULL;
+  const size_t nchunks = (nbytes + kChunk - 1ULL) / kChunk;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(nbytes >= 4ULL * 1024ULL * 1024ULL)
+#endif
+  for(size_t c = 0; c < nchunks; c++)
+  {
+    const size_t off = c * kChunk;
+    const size_t len = (nbytes - off < kChunk) ? (nbytes - off) : kChunk;
+    memcpy((char *) dst + off, (const char *) src + off, len);
+  }
+}
+
+static void parallel_zero_bytes(void *dst, size_t nbytes)
+{
+  if(!dst || nbytes == 0) {return;}
+  const size_t kChunk = 2ULL * 1024ULL * 1024ULL;
+  const size_t nchunks = (nbytes + kChunk - 1ULL) / kChunk;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(nbytes >= 4ULL * 1024ULL * 1024ULL)
+#endif
+  for(size_t c = 0; c < nchunks; c++)
+  {
+    const size_t off = c * kChunk;
+    const size_t len = (nbytes - off < kChunk) ? (nbytes - off) : kChunk;
+    memset((char *) dst + off, 0, len);
+  }
+}
+
 static int resize_migrate_uvm(void **slot, size_t new_bytes, size_t copy_bytes, const char *label,
                               size_t particle_arena_bytes)
 {
-  void *fresh = (new_bytes > 0) ? gpu_particles_uvm_alloc(new_bytes, label, particle_arena_bytes) : NULL;
+  const size_t prefix = (*slot && copy_bytes > 0) ? ((copy_bytes < new_bytes) ? copy_bytes : new_bytes) : 0;
+  void *fresh = (new_bytes > 0) ? gpu_particles_uvm_alloc_zero_tail(new_bytes, prefix, label, particle_arena_bytes) : NULL;
   if(new_bytes > 0 && fresh == NULL) {return 1;}
-  if(fresh && *slot && copy_bytes > 0) {memcpy(fresh, *slot, copy_bytes);}
+  if(fresh && *slot && prefix > 0)
+    {
+      if(!gpu_particles_uvm_copy_bytes(fresh, *slot, prefix))
+        {parallel_copy_bytes(fresh, *slot, prefix);}
+    }
   if(*slot) {gpu_particles_uvm_free(*slot);}
   *slot = fresh;
   return 0;
 }
 
-/*! As above for a host-malloc buffer. The whole new buffer is zeroed before the prefix copy so
+/*! As above for a host-malloc buffer. The tail beyond the preserved prefix is zeroed so
  *  that tail slots look exactly like a fresh allocation (the CHIMES sub-array pointers in
  *  particular must start NULL); the copied prefix carries ownership of anything the live slots
  *  own, which is why those entries are never released here. */
@@ -251,8 +304,9 @@ static int resize_migrate_host(void **slot, size_t new_bytes, size_t copy_bytes)
 {
   void *fresh = (new_bytes > 0) ? malloc(new_bytes) : NULL;
   if(new_bytes > 0 && fresh == NULL) {return 1;}
-  if(fresh) {memset(fresh, 0, new_bytes);}
-  if(fresh && *slot && copy_bytes > 0) {memcpy(fresh, *slot, copy_bytes);}
+  const size_t prefix = (*slot && copy_bytes > 0) ? ((copy_bytes < new_bytes) ? copy_bytes : new_bytes) : 0;
+  if(fresh && prefix > 0) {parallel_copy_bytes(fresh, *slot, prefix);}
+  if(fresh && new_bytes > prefix) {parallel_zero_bytes((char *) fresh + prefix, new_bytes - prefix);}
   if(*slot) {free(*slot);}
   *slot = fresh;
   return 0;
@@ -300,7 +354,7 @@ int resize_particle_storage(int new_maxpart)
 #ifdef SUBFIND
   if(subfind_loctree_is_allocated())
     {
-      gizmo_request_controlled_stop(7723, "resize_particle_storage: called while the halo-finder local tree is standing (it offsets the shared Nodes pointer by the particle capacity)", __FILE__, __LINE__, __FUNCTION__);
+      gizmo_request_controlled_stop(7723, "resize_particle_storage: called while the halo-finder local tree is standing (the local tree arrays are sized for the current particle capacity)", __FILE__, __LINE__, __FUNCTION__);
       return 7723;
     }
 #endif
@@ -321,6 +375,10 @@ int resize_particle_storage(int new_maxpart)
         }
     }
 
+  /* Release any logically retired tree buffers before resizing particle storage so shrink
+   * and growth migrations never compete with parked SharedSpace allocations. */
+  force_tree_release_retained();
+
   /* Drop the derived views of the storage BEFORE anything moves: the arena aliases P/CellP, and
    * the wakeup index is a position-dependent superset of P[]. The next arena acquire re-binds and
    * the next wakeup pass rebuilds from the authoritative P[].wakeup. */
@@ -328,31 +386,38 @@ int resize_particle_storage(int new_maxpart)
   WakeupDirtyValid = 0;
 
   /* Advertise the smaller of the two for the duration of the migration, so the capacity the rest
-   * of the code reads is backed by every array at every instant. The sync that follows does two
-   * jobs: it carries that capacity to the device copies of All, and its leading fence drains any
-   * kernel still reading the old buffers before the first one is released -- growing is legal
-   * with a tree standing and ghosts imported, so in-flight work is not hypothetical there. */
+   * of the code reads is backed by every array at every instant. Drain all in-flight device
+   * kernels unconditionally before releasing or migrating old buffers (growing is legal with a
+   * tree standing and ghosts imported, and All may be unchanged before growth), then refresh
+   * device All mirrors. */
   if(!growing) {All.MaxPart = new_maxpart; All.MaxPartGas = new_maxpartgas;}
+  gizmo_gpu_fence_device();
   gizmo_gpu_sync_all();
 
   const size_t copy_particles = (size_t) NumPart;
 
-  enum {SLOT_P, SLOT_CELLP, SLOT_WAKEUPDIRTY, SLOT_PROCESSEDFLAG, SLOT_TIMEBIN,
+  enum {SLOT_P, SLOT_CELLP, SLOT_WAKEUPDIRTY, SLOT_WAKEUPDIRTY_BLOCK, SLOT_WAKEUPDIRTY_QUEUE, SLOT_PROCESSEDFLAG, SLOT_TIMEBIN,
 #ifdef CHIMES
         SLOT_CHIMES,
 #endif
         SLOT_COUNT};
   long long new_bytes[SLOT_COUNT], old_bytes[SLOT_COUNT];
-  new_bytes[SLOT_P]             = (long long) new_maxpart    * (long long) sizeof(struct particle_data);
-  new_bytes[SLOT_CELLP]         = (long long) new_maxpartgas * (long long) sizeof(struct gas_cell_data);
-  new_bytes[SLOT_WAKEUPDIRTY]   = (long long) new_maxpart    * (long long) sizeof(unsigned char);
-  new_bytes[SLOT_PROCESSEDFLAG] = (long long) new_maxpart    * (long long) sizeof(unsigned char);
-  new_bytes[SLOT_TIMEBIN]       = 3LL * (long long) new_maxpart * (long long) sizeof(int);
-  old_bytes[SLOT_P]             = (long long) old_maxpart    * (long long) sizeof(struct particle_data);
-  old_bytes[SLOT_CELLP]         = (long long) old_maxpartgas * (long long) sizeof(struct gas_cell_data);
-  old_bytes[SLOT_WAKEUPDIRTY]   = (long long) old_maxpart    * (long long) sizeof(unsigned char);
-  old_bytes[SLOT_PROCESSEDFLAG] = (long long) old_maxpart    * (long long) sizeof(unsigned char);
-  old_bytes[SLOT_TIMEBIN]       = 3LL * (long long) old_maxpart * (long long) sizeof(int);
+  const int new_qcap = wakeup_sidecar_block_count(new_maxpart);
+  const int old_qcap = wakeup_sidecar_block_count(old_maxpart);
+  new_bytes[SLOT_P]                  = (long long) new_maxpart    * (long long) sizeof(struct particle_data);
+  new_bytes[SLOT_CELLP]              = (long long) new_maxpartgas * (long long) sizeof(struct gas_cell_data);
+  new_bytes[SLOT_WAKEUPDIRTY]        = (long long) new_maxpart    * (long long) sizeof(unsigned char);
+  new_bytes[SLOT_WAKEUPDIRTY_BLOCK]  = (long long) new_qcap       * (long long) sizeof(unsigned int);
+  new_bytes[SLOT_WAKEUPDIRTY_QUEUE]  = (new_qcap > 0) ? ((long long)(2 + new_qcap) * (long long) sizeof(int)) : 0LL;
+  new_bytes[SLOT_PROCESSEDFLAG]      = (long long) new_maxpart    * (long long) sizeof(unsigned char);
+  new_bytes[SLOT_TIMEBIN]            = 3LL * (long long) new_maxpart * (long long) sizeof(int);
+  old_bytes[SLOT_P]                  = (long long) old_maxpart    * (long long) sizeof(struct particle_data);
+  old_bytes[SLOT_CELLP]              = (long long) old_maxpartgas * (long long) sizeof(struct gas_cell_data);
+  old_bytes[SLOT_WAKEUPDIRTY]        = (long long) old_maxpart    * (long long) sizeof(unsigned char);
+  old_bytes[SLOT_WAKEUPDIRTY_BLOCK]  = (long long) old_qcap       * (long long) sizeof(unsigned int);
+  old_bytes[SLOT_WAKEUPDIRTY_QUEUE]  = (old_qcap > 0) ? ((long long)(2 + old_qcap) * (long long) sizeof(int)) : 0LL;
+  old_bytes[SLOT_PROCESSEDFLAG]      = (long long) old_maxpart    * (long long) sizeof(unsigned char);
+  old_bytes[SLOT_TIMEBIN]            = 3LL * (long long) old_maxpart * (long long) sizeof(int);
 #ifdef CHIMES
   new_bytes[SLOT_CHIMES]        = (long long) new_maxpartgas * (long long) sizeof(struct gasVariables);
   old_bytes[SLOT_CHIMES]        = (long long) old_maxpartgas * (long long) sizeof(struct gasVariables);
@@ -404,6 +469,25 @@ int resize_particle_storage(int new_maxpart)
             bad = resize_migrate_uvm(&slot, (size_t) new_bytes[s], copy_particles * sizeof(unsigned char), "particle_soa_wakeupdirty", 0);
             WakeupDirty = (unsigned char *) slot;
             failed_what = "WakeupDirty";
+          }
+          break;
+        case SLOT_WAKEUPDIRTY_BLOCK:
+          /* WakeupDirtyValid was cleared above so the next wakeup pass rebuilds both levels. */
+          {
+            void *slot = WakeupDirtyBlock;
+            bad = resize_migrate_uvm(&slot, (size_t) new_bytes[s], 0, "particle_soa_wakeupdirty_blk", 0);
+            WakeupDirtyBlock = (unsigned int *) slot;
+            failed_what = "WakeupDirtyBlock";
+          }
+          break;
+        case SLOT_WAKEUPDIRTY_QUEUE:
+          /* WakeupDirtyValid was cleared above so the next wakeup pass rebuilds the queue. */
+          {
+            void *slot = WakeupDirtyBlockQueue;
+            bad = resize_migrate_uvm(&slot, (size_t) new_bytes[s], 0, "particle_soa_wakeupdirty_q", 0);
+            WakeupDirtyBlockQueue = (int *) slot;
+            if(!bad) {WakeupDirtyBlockQueueCap = new_qcap;}
+            failed_what = "WakeupDirtyBlockQueue";
           }
           break;
         case SLOT_PROCESSEDFLAG:
@@ -489,5 +573,6 @@ int resize_particle_storage(int new_maxpart)
   All.MaxPartGas = new_maxpartgas;
   gizmo_gpu_sync_all();   /* All is mirrored per GPU translation unit; the capacity must reach
                              those copies before the next kernel reads it */
+  gpu_particles_arena_prefetch_to_device();
   return 0;
 }

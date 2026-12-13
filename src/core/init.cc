@@ -10,6 +10,10 @@
 #include "../declarations/gpu_rng.h"
 #include "../mesh/kernel.h"
 #include "../eos/composition_registry.h"
+#include "../galaxy_sf/single_star_record.h"
+#ifdef CBE_INTEGRATOR_RADIATION
+#include "../radiation/rt_functions.h"
+#endif
 
 
 /*! \file init.c
@@ -186,6 +190,9 @@ void init(void)
     if(All.ComovingIntegrationOn) {check_omega();}
 #endif
     All.TimeLastStatistics = All.TimeBegin - All.TimeBetStatistics;
+#ifdef SUBFIND_HBT
+    All.TimeNextOnTheFlySubfind = All.ComovingIntegrationOn ? All.TimeBegin * All.TimeBetOnTheFlySubfind : All.TimeBegin + All.TimeBetOnTheFlySubfind;
+#endif
 #if (defined(SINK_PARTICLES) || defined(GALSF_SUBGRID_WINDS)) && defined(FOF)
     All.TimeNextOnTheFlyFoF = All.TimeBegin;
 #endif
@@ -281,6 +288,14 @@ void init(void)
            here on every startup path, since All.Time equals All.TimeBegin until the first step, but
            writing it this way keeps the seed correct if that ever stops holding. Each timestep
            assignment re-freezes the value thereafter. */
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+        P[i].StellarDilationCandidate = 1;
+        P[i].StellarDilationRadius = (P[i].Type == 4) ? (MyFloat)(4.0 * ForceSoftening_KernelRadius(i)) : 0;
+        P[i].StellarDilationCharAccel = 0;
+        P[i].StellarDilationBoundWeight = 0;
+        P[i].vel_of_nearest_special = P[i].Vel;
+        P[i].acc_of_nearest_special = {};
+#endif
         P[i].TimestepDilationFactor = return_timestep_dilation_factor(i, P);
 #endif
         if(header.flag_ic_info != FLAG_SECOND_ORDER_ICS) {P[i].OldAcc = 0;}	/* Do not zero in 2lpt case as masses are stored here */
@@ -293,6 +308,9 @@ void init(void)
         if(RestartFlag == 0) {
 #if defined(INPUT_READ_SINKPROPS) && defined(SINGLE_STAR_SINK_DYNAMICS)
             if(P[i].Type != 5) /* sink particles have their age read from the IC */
+#endif
+#ifdef INPUT_READ_STELLA_STARS
+            if(!(P[i].Type == 4 && P[i].StarIdx > 0)) /* single stars of the ICs (a record: read_ic.cc) keep their formation time */
 #endif
             {P[i].StellarAge = 0;}
         }
@@ -336,6 +354,10 @@ void init(void)
 #endif
 #endif
 #if defined(SINK_PARTICLES) && defined(SINK_WIND_SPAWN) /* the guard the reservoirs are declared under */
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+            /* Type-4 pending masses are carried by binary restarts only. */
+            if(P[i].Type == 4) {P[i].unspawned_snia_mass = P[i].unspawned_wind_mass = 0;}
+#endif
             /* spawn reservoirs of a sink read from an IC rather than formed in-run would otherwise hold whatever
                was in the slot: both are skipped by read_ic on a fresh start and read back on a snapshot restart */
             if(RestartFlag == 0)
@@ -377,6 +399,9 @@ void init(void)
 #if defined(INPUT_READ_SINKPROPS) && defined(SINGLE_STAR_SINK_DYNAMICS)
             if(P[i].Type != 5) /* sink particles have their age read from the IC */
 #endif
+#ifdef INPUT_READ_STELLA_STARS
+            if(!(P[i].Type == 4 && P[i].StarIdx > 0)) /* single stars of the ICs (a record: read_ic.cc) keep their formation time */
+#endif
             {static constexpr uint64_t INITIAL_STELLAR_AGE_RNG_SALT = gizmo_loop_rng_salt("initial_stellar_age");
              double u_age = particle_random_number(i, INITIAL_STELLAR_AGE_RNG_SALT, 0, 0);
              double stamp = All.ComovingIntegrationOn ? comoving_stamp_for_age_at_start(2.0 * All.InitStellarAgeinGyr * u_age) : (-2.0 * All.InitStellarAgeinGyr / (UNIT_TIME_IN_GYR) * u_age);
@@ -391,8 +416,34 @@ void init(void)
         P[i].IMF_WeightedMeanStellarFormationTime = P[i].StellarAge; /* not kept in snapshots, but sets the age used for all stellar feedback: start from the formation time of the particle */
 #endif
         
+#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+        if(P[i].Type==0 && !(isfinite(P[i].Grain_Size) && P[i].Grain_Size>0))
+            P[i].Grain_Size=All.Grain_Size_Min;
+#endif
+#if defined(CBE_INTEGRATOR_DUST) && defined(GRAIN_EVOLUTION)
+        if(
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+           P[i].Type==0 ||
+#endif
+           (CBE_INTEGRATOR_MASSIVE_DOES_TYPE(P[i].Type) && IS_DUST_GRAIN(P[i].Type)))
+        {
+            double sum=0;
+            bool valid=true;
+            for(int s=0;s<GRAIN_NUM_SPECIES;s++) {
+                valid=valid && isfinite(P[i].Composition[s]) && P[i].Composition[s]>=0;
+                sum+=P[i].Composition[s];
+            }
+            for(int s=0;s<GRAIN_NUM_SPECIES;s++)
+                P[i].Composition[s]=(valid && sum>0)?P[i].Composition[s]/sum:(s==0);
+        }
+#endif
+
 #ifdef GRAIN_FLUID
-        if((RestartFlag == 0) && ((1 << P[i].Type) & (GRAIN_PTYPES)))
+        if((RestartFlag == 0) && ((1 << P[i].Type) & (GRAIN_PTYPES))
+#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+           && P[i].Type != 0
+#endif
+          )
         {
             int grain_subtype = 1; P[i].Grain_Size = 0; /* default assumption about particulate sub-type for operations below */
 #if defined(PIC_MHD)
@@ -469,11 +520,18 @@ void init(void)
 
 
 #ifdef METALS
-        if(RestartFlag == 0 && Metallicity_LoadedFromIC_PType[P[i].Type] != 1) { /* types whose ICs held this build's full Metallicity keep it */
+        if(RestartFlag == 0 && (Metallicity_LoadedFromIC_PType[P[i].Type] != 1 /* types whose ICs held this build's full Metallicity keep it */
+#ifdef INPUT_READ_STELLA_STARS
+                                || (P[i].Type == 4 && P[i].StarIdx > 0) /* but a single star of the ICs takes its birth metallicity, below */
+#endif
+                                )) {
 #if defined(INIT_STELLAR_METALS_AGES_DEFINED)
             P[i].Metallicity[0] = All.InitMetallicityinSolar*All.SolarAbundances[0];
 #else
             P[i].Metallicity[0] = 0;
+#endif
+#ifdef INPUT_READ_STELLA_STARS
+            if(P[i].Type == 4 && P[i].StarIdx > 0) {P[i].Metallicity[0] = SingleStars.Z_birth[single_star_slot(P[i].StarIdx)];} /* its birth metallicity, solar pattern */
 #endif
             /* initialize abundance ratios. for now, assume solar. only set the base cooling/tracer species,
                not dustchem or nuclear passive scalars which are initialized from ICs or their own modules. */
@@ -627,7 +685,9 @@ void init(void)
 #ifdef PMGRID
     All.PM_Ti_endstep = All.PM_Ti_begstep = 0;
 #endif
-
+#ifdef SUBFIND_HBT
+    hbt_snapshot_softening(0);
+#endif
     for(i = 0; i < N_gas; i++)	/* initialize gas/fluid cell properties */
     {
         CellP[i].InternalEnergyPred = CellP[i].InternalEnergy;
@@ -823,8 +883,15 @@ void init(void)
 #endif
 #ifdef COSMIC_RAY_FLUID
         if(RestartFlag == 0) {for(j=0;j<N_CR_PARTICLE_BINS;j++) {CellP[i].CosmicRayEnergy[j] = 0;}}
-#if defined(CRFLUID_INJECTION_AT_SHOCKS)
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)
         if(RestartFlag != 1) {CellP[i].DtCREgyNewInjectionFromShocks = 0;}
+#elif defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
+        /* Binary restarts preserve the cell struct. Snapshot/IC restarts have
+           no event-history block, so deliberately begin with no guard. */
+        if(RestartFlag != 1) {CellP[i].CRShock = {};}
+#if defined(COOLING) && !defined(COOLING_OPERATOR_SPLIT)
+        CellP[i].CRShockCoolingPayment = 0.;
+#endif
 #endif
 #if defined(SINK_CR_INJECTION_AT_TERMINATION)
         if(RestartFlag != 1) {CellP[i].Sink_CR_Energy_Available_For_Injection = 0;}
@@ -1067,6 +1134,69 @@ void init(void)
 #endif
 #ifdef CBE_INTEGRATOR
     do_cbe_initialization();
+#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    for(int i=0;i<N_gas;i++) {
+        double cbe_dust_mass = 0;
+        for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++)
+            cbe_dust_mass += DMAX(CellP[i].CBE_basis_moments[kb][0],0.0);
+        const double grain_size = (P[i].Grain_Size > 0) ? P[i].Grain_Size : All.Grain_Size_Min;
+        CellP[i].CBE_GrainNumber = cbe_dust_mass/(grain_size*grain_size*grain_size);
+        CellP[i].CBE_GrainNumber_dt = 0;
+#ifdef GRAIN_EVOLUTION
+        for(int s=0;s<GRAIN_NUM_SPECIES;s++) {
+            CellP[i].CBE_DustSpeciesMass[s] = cbe_dust_mass*P[i].Composition[s];
+            CellP[i].CBE_DustSpeciesMass_dt[s] = 0;
+        }
+#endif
+    }
+#endif
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    for(int i=0;i<N_gas;i++) {
+        for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {
+            double row[9]; for(int km=0;km<9;km++) row[km]=CellP[i].CBE_Rad_moments[kf][kb][km]; cbe_rad_repair_row(row);
+            for(int km=0;km<9;km++) { CellP[i].CBE_Rad_moments[kf][kb][km]=CellP[i].CBE_Rad_moments_pred[kf][kb][km]=row[km]; CellP[i].CBE_Rad_moments_dt[kf][kb][km]=0; }
+        }
+#ifdef RT_INFRARED
+        for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) { CellP[i].CBE_Rad_IR_S_pred[kb]=CellP[i].CBE_Rad_IR_S[kb]; CellP[i].CBE_Rad_IR_S_dt[kb]=0; }
+#endif
+        cbe_rad_publish_bridge(i,P,CellP);
+    }
+#endif
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+    for(int i=0;i<NumPart;i++) {
+        if(!CBE_INTEGRATOR_RAD_DOES_TYPE(P[i].Type)) continue;
+        double E_tot=0, M_tot[3]={0,0,0};
+        for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {
+            double row[9];
+            for(int km=0;km<9;km++) row[km]=P[i].CBE_Rad_moments[kf][kb][km];
+            cbe_rad_repair_row(row);
+            for(int km=0;km<9;km++) {
+                P[i].CBE_Rad_moments[kf][kb][km]=row[km];
+                P[i].CBE_Rad_moments_pred[kf][kb][km]=row[km];
+                P[i].CBE_Rad_moments_dt[kf][kb][km]=0;
+            }
+            E_tot += row[0];
+            for(int kd=0;kd<3;kd++) M_tot[kd] += row[1+kd];
+#ifdef RT_INFRARED
+            if(kf==RT_FREQ_BIN_INFRARED) {
+                P[i].CBE_Rad_IR_S_pred[kb]=P[i].CBE_Rad_IR_S[kb];
+                P[i].CBE_Rad_IR_S_dt[kb]=0;
+            }
+#endif
+        }
+#ifdef FREEZE_HYDRO
+        for(int kd=0;kd<3;kd++) {
+            P[i].Vel[kd]=0;
+        }
+#else
+        const double M2=M_tot[0]*M_tot[0]+M_tot[1]*M_tot[1]+M_tot[2]*M_tot[2];
+        if(E_tot>0 && M2>=(1.0-2.0e-12)*E_tot*E_tot)
+            for(int kd=0;kd<3;kd++) P[i].Vel[kd]=C_LIGHT_CODE_REDUCED*All.cf_atime*M_tot[kd]/E_tot;
+        else
+            for(int kd=0;kd<3;kd++) P[i].Vel[kd]=0;
+#endif
+    }
+#endif
 #endif
 
 #ifdef DM_DISPERSION_LOOP_ACTIVE
@@ -1083,6 +1213,9 @@ void init(void)
 
 
     /* HELLO! This here is where you should insert custom code for hard-wiring the ICs of various test problems */
+#ifdef SUBFIND_HBT
+    hbt_snapshot_softening(1);
+#endif
 
 
 
@@ -1388,6 +1521,9 @@ void init(void)
 #endif
       } // RestartFlag != 1
 #endif // CHIMES_INITIALISE_IN_EQM
+
+    /* Prefetch live particle/cell ranges to device HBM after all common host init loops. */
+    gpu_particles_arena_prefetch_to_device();
 }
 
 

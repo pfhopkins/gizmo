@@ -19,14 +19,21 @@ void transport_subcycle_prepare_topology(void); /* build active list + ghost poo
 int transport_subcycle_round_step(void);        /* the sub-step loop advances by this (> 1 only with per-cell levels, where the skipped sub-steps update no cell on any rank) */
 
 /* the number of sub-steps of length <= tdt that a step dt_hydro needs, at most n_cap (1 if tdt is unset or >= dt_hydro) */
-static inline int transport_subcycle_need(double dt_hydro, double tdt, int n_cap)
+#ifndef KOKKOS_INLINE_FUNCTION
+#define KOKKOS_INLINE_FUNCTION inline
+#endif
+static KOKKOS_INLINE_FUNCTION int transport_subcycle_need(double dt_hydro, double tdt, int n_cap)
 {
     if(!(tdt > 0) || tdt >= dt_hydro) {return 1;}
     const double need = ceil(dt_hydro / tdt);
     return (need < (double)n_cap) ? (int)need : n_cap;
 }
 #ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
-void hydro_transport_gradients_refresh(int n_rows);   /* the transported-field gradients of the first n_rows rows of the sub-steps' active gas, from the current values (hydro/gradients_loop.cc) */
+struct transport_grad_pair_weight;
+void hydro_transport_gradients_refresh(int n_rows, int transport_sub,
+                                       struct transport_grad_pair_weight *grad_weights,
+                                       int64_t grad_weight_pairs,
+                                       int run_on_host = 0);   /* the transported-field gradients of the first n_rows rows of the sub-steps' active gas, from the current values (hydro/gradients_loop.cc) */
 void hydro_transport_gradients_release(void);   /* free its row scratch after the last sub-step */
 #endif
 

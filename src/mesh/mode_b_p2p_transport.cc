@@ -48,6 +48,7 @@ int BoundedPeerExchangeCore::reserve(int ntask)
     const size_t n = (size_t) (ntask > 0 ? ntask : 1);
     try {
         sent_counts.reserve(n); recv_counts.reserve(n);
+        send_pairs.reserve(2 * n); recv_pairs.reserve(2 * n);
         reqs_query_send.reserve(n); reqs_reply_recv.reserve(n);
         reply_recv_peer.reserve(n); reply_recv_status.reserve(n); reqs_group_query.reserve(n);
         reqs_reply_send.reserve(n); reply_send_group_start.reserve(n);
@@ -58,13 +59,15 @@ int BoundedPeerExchangeCore::reserve(int ntask)
 void BoundedPeerExchangeCore::release_storage()
 {
     std::vector<int>().swap(sent_counts); std::vector<int>().swap(recv_counts);
+    std::vector<int>().swap(send_pairs); std::vector<int>().swap(recv_pairs);
     std::vector<MPI_Request>().swap(reqs_query_send);
     std::vector<MPI_Request>().swap(reqs_reply_recv); std::vector<int>().swap(reply_recv_peer);
     std::vector<MPI_Status>().swap(reply_recv_status); std::vector<MPI_Request>().swap(reqs_group_query);
     std::vector<MPI_Request>().swap(reqs_reply_send); std::vector<int>().swap(reply_send_group_start);
 }
 
-void BoundedPeerExchangeCore::exchange_counts(const int *counts_to_peer, double *dt_count_exch)
+void BoundedPeerExchangeCore::exchange_counts(const int *counts_to_peer, double *dt_count_exch,
+                                              int my_more_rounds, int *any_more_rounds_out)
 {
     const int nt = NTask;
     sent_counts.assign(nt, 0);
@@ -74,16 +77,38 @@ void BoundedPeerExchangeCore::exchange_counts(const int *counts_to_peer, double 
     reply_recv_peer.clear();
     reqs_reply_send.clear();
     reply_send_group_start.clear();
+    reply_recvs_done = false;
     next_peer = 0;
-    if(nt <= 1) {return;}
+    if(nt <= 1) {
+        if(any_more_rounds_out) {*any_more_rounds_out = my_more_rounds ? 1 : 0;}
+        return;
+    }
 
     for(int p = 0; p < nt; p++) {
         if(p == ThisTask) continue;
         sent_counts[p] = counts_to_peer[p];
     }
-    /* one collective, rather than a message to and from every rank; this rank's own entries are zero both ways */
+    /* one collective, rather than a message to and from every rank; this rank's own count entry is zero both ways */
     const double t0 = dt_count_exch ? MPI_Wtime() : 0.0;
-    MPI_Alltoall(sent_counts.data(), 1, MPI_INT, recv_counts.data(), 1, MPI_INT, MPI_COMM_WORLD);
+    if(any_more_rounds_out) {
+        const size_t n2 = (size_t) 2 * (size_t) nt;
+        send_pairs.assign(n2, 0);
+        recv_pairs.assign(n2, 0);
+        const int more_flag = my_more_rounds ? 1 : 0;
+        for(int p = 0; p < nt; p++) {
+            send_pairs[(size_t) 2 * (size_t) p]     = sent_counts[p];
+            send_pairs[(size_t) 2 * (size_t) p + 1] = more_flag;
+        }
+        MPI_Alltoall(send_pairs.data(), 2, MPI_INT, recv_pairs.data(), 2, MPI_INT, MPI_COMM_WORLD);
+        int any_more = 0;
+        for(int p = 0; p < nt; p++) {
+            recv_counts[p] = recv_pairs[(size_t) 2 * (size_t) p];
+            any_more |= recv_pairs[(size_t) 2 * (size_t) p + 1];
+        }
+        *any_more_rounds_out = any_more;
+    } else {
+        MPI_Alltoall(sent_counts.data(), 1, MPI_INT, recv_counts.data(), 1, MPI_INT, MPI_COMM_WORLD);
+    }
     if(dt_count_exch) {*dt_count_exch += MPI_Wtime() - t0;}
 }
 
@@ -168,6 +193,22 @@ void BoundedPeerExchangeCore::wait_group_replies(int ticket)
     MPI_Waitall(last - first, reqs_reply_send.data() + first, MPI_STATUSES_IGNORE);
 }
 
+void BoundedPeerExchangeCore::progress()
+{
+    int flag = 0;
+    if(!reqs_query_send.empty()) {
+        MPI_Testall((int) reqs_query_send.size(), reqs_query_send.data(), &flag, MPI_STATUSES_IGNORE);
+    }
+    if(!reqs_reply_send.empty()) {
+        MPI_Testall((int) reqs_reply_send.size(), reqs_reply_send.data(), &flag, MPI_STATUSES_IGNORE);
+    }
+    if(!reply_recvs_done && !reqs_reply_recv.empty()) {
+        reply_recv_status.resize(reqs_reply_recv.size());
+        MPI_Testall((int) reqs_reply_recv.size(), reqs_reply_recv.data(), &flag, reply_recv_status.data());
+        if(flag) {reply_recvs_done = true;}
+    }
+}
+
 void BoundedPeerExchangeCore::finish(size_t reply_bytes, double *dt_reply_finish_wait)
 {
     const double t0 = dt_reply_finish_wait ? MPI_Wtime() : 0.0;
@@ -175,8 +216,12 @@ void BoundedPeerExchangeCore::finish(size_t reply_bytes, double *dt_reply_finish
     /* Reply sends still in flight: waiting them here lets their completion overlap the
      * reply-recv wait below instead of blocking per group. */
     MPI_Waitall((int) reqs_reply_send.size(), reqs_reply_send.data(), MPI_STATUSES_IGNORE);
-    reply_recv_status.resize(reqs_reply_recv.size());
-    MPI_Waitall((int) reqs_reply_recv.size(), reqs_reply_recv.data(), reply_recv_status.data());
+    if(!reply_recvs_done) {
+        reply_recv_status.resize(reqs_reply_recv.size());
+        MPI_Waitall((int) reqs_reply_recv.size(), reqs_reply_recv.data(), reply_recv_status.data());
+    } else if(reqs_reply_recv.empty()) {
+        reply_recv_status.clear();
+    }
     if(dt_reply_finish_wait) {*dt_reply_finish_wait += MPI_Wtime() - t0;}
     for(size_t i = 0; i < reply_recv_status.size(); i++) {
         int got_bytes = 0;
@@ -198,6 +243,7 @@ void BoundedPeerExchangeCore::finish(size_t reply_bytes, double *dt_reply_finish
     reply_recv_peer.clear();
     reqs_reply_send.clear();
     reply_send_group_start.clear();
+    reply_recvs_done = false;
 }
 
 /* ---------------------------------------------------------------------------------------------------------- */
@@ -217,6 +263,9 @@ int ModeDSegmentStream::reserve(int ntask)
     try {
         next_query_from_.reserve(n); next_reply_from_.reserve(n);
         next_query_to_.reserve(n); next_reply_to_.reserve(n);
+#if !defined(CRAY_MPICH_VERSION)
+        receiving_query_from_.reserve(n); receiving_reply_from_.reserve(n);
+#endif
     } catch(const std::bad_alloc &) {return 1;}
     return 0;
 }
@@ -226,6 +275,9 @@ void ModeDSegmentStream::release_storage()
     core.release_storage();
     std::vector<int>().swap(next_query_from_); std::vector<int>().swap(next_reply_from_);
     std::vector<int>().swap(next_query_to_); std::vector<int>().swap(next_reply_to_);
+#if !defined(CRAY_MPICH_VERSION)
+    std::vector<int>().swap(receiving_query_from_); std::vector<int>().swap(receiving_reply_from_);
+#endif
 }
 
 void ModeDSegmentStream::attach(char *const base[ROLES], size_t slot_bytes)
@@ -256,13 +308,17 @@ int ModeDSegmentStream::begin_round(int round, const int *counts_to_peer, int se
         for(int k = 0; k < SLOTS; k++) {if(slots_[r][k].state != 0) {mode_d_stream_broken("a round opened with a slot still in use", ThisTask, r, k);}}
         expected_[r] = posted_[r] = taken_[r] = 0;
     }
-    round_ = round; segment_records_ = segment_records;
+    round_ = round; segment_records_ = segment_records; errors_ = 0;
     record_bytes_[QUERIES_OUT] = record_bytes_[QUERIES_IN] = query_bytes;
     record_bytes_[REPLIES_OUT] = record_bytes_[REPLIES_IN] = reply_bytes;
     core.exchange_counts(counts_to_peer);
     const int nt = NTask;
     next_query_from_.assign(nt, 0); next_reply_from_.assign(nt, 0);
     next_query_to_.assign(nt, 0); next_reply_to_.assign(nt, 0);
+#if !defined(CRAY_MPICH_VERSION)
+    receiving_query_from_.assign(nt, 0); receiving_reply_from_.assign(nt, 0);
+    probe_start_[0] = probe_start_[1] = (ThisTask + 1) % nt;
+#endif
     int anomaly = 0;
     for(int p = 0; p < nt; p++) {
         if(p == ThisTask) {continue;}
@@ -279,15 +335,47 @@ int ModeDSegmentStream::begin_round(int round, const int *counts_to_peer, int se
     return 0;
 }
 
+/* Post receives into free inbound slots.
+ * On Cray MPICH (Slingshot-11 ofi/cxi), pre-post MPI_Irecv(MPI_ANY_SOURCE, tag)
+ * because probing unposted inter-node rendezvous segments with MPI_Improbe +
+ * MPI_Imrecv can spin indefinitely with arrived=0 after the sender completes
+ * MPI_Isend.  Tags TAG_MODE_D_QUERY_SEGMENT / TAG_MODE_D_REPLY_SEGMENT (>= 300)
+ * are private to ModeDSegmentStream.
+ * On other MPI stacks, retain explicit-source MPI_Improbe + MPI_Imrecv in
+ * rotation across peers that still owe a segment. */
 void ModeDSegmentStream::post_receives(int role, int expected_total)
 {
     const int tag = (role == QUERIES_IN) ? TAG_MODE_D_QUERY_SEGMENT : TAG_MODE_D_REPLY_SEGMENT;
+#if defined(CRAY_MPICH_VERSION)
     for(int k = 0; k < SLOTS && posted_[role] < expected_total; k++) {
         Slot &s = slots_[role][k];
         if(s.state != 0) {continue;}
-        MPI_Irecv(base_[role] + (size_t) k * slot_bytes_, (int) slot_bytes_, MPI_BYTE, MPI_ANY_SOURCE, tag, MPI_COMM_WORLD, &s.req);
+        MPI_Irecv(base_[role] + (size_t) k * slot_bytes_, (int) slot_bytes_, MPI_BYTE,
+                  MPI_ANY_SOURCE, tag, MPI_COMM_WORLD, &s.req);
         s.state = 1; posted_[role]++;
     }
+#else
+    std::vector<int> &received_from = (role == QUERIES_IN) ? receiving_query_from_ : receiving_reply_from_;
+    int &next = (role == QUERIES_IN) ? probe_start_[0] : probe_start_[1];
+    const int nt = NTask;
+    int k = 0, visits = 0;
+    for(int step = 0; step < nt && visits < SLOTS && posted_[role] < expected_total; step++) {
+        while(k < SLOTS && slots_[role][k].state != 0) {k++;}
+        if(k == SLOTS) {break;}   /* no free slot */
+        const int p = next; next = (next + 1) % nt;
+        if(p == ThisTask) {continue;}
+        const int owed = (role == QUERIES_IN) ? segments_from(p) : segments_to(p);
+        if(received_from[p] >= owed) {continue;}
+        visits++;
+        int arrived = 0; MPI_Message msg = MPI_MESSAGE_NULL; MPI_Status st;
+        MPI_Improbe(p, tag, MPI_COMM_WORLD, &arrived, &msg, &st);
+        if(!arrived) {continue;}
+        Slot &s = slots_[role][k];
+        MPI_Imrecv(base_[role] + (size_t) k * slot_bytes_, (int) slot_bytes_, MPI_BYTE, &msg, &s.req);
+        s.state = 1; posted_[role]++; received_from[p]++;
+        next = p;   /* the same sender may have more waiting */
+    }
+#endif
 }
 
 void ModeDSegmentStream::progress()

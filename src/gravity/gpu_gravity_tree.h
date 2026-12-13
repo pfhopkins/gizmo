@@ -66,7 +66,7 @@ struct gpu_gravity_tree_soa_t {
      * AllocatedForeignNodes and indexed by foreign_slot = no - (TreeNodeIndexBase+MaxNodes) == (node SoA idx) -
      * MaxNodes -- a DIFFERENT index than every other array above (which use no - TreeNodeIndexBase).  The GPU
      * walk computes foreign_slot explicitly and bounds-checks it so the two conventions can never be
-     * confused.  Populated for each installed foreign node by gpu_mirror_publish_imported_node. */
+     * confused.  Populated for each installed foreign node by gpu_mirror_publish_imported_batch. */
     int            *foreign_leaf_tag;   /* LET_LEAF_TAG_* : 0 = descendable node, 1 = real
                                          * single-particle leaf, 2 = truncated aggregate */
     int            *foreign_leaf_type;  /* source particle Type   -> ptype_sec */
@@ -177,7 +177,7 @@ void gpu_gravity_tree_acquire(int min_nodes,
  * add room for them without disturbing the local tree already in the mirror.  Transactional:
  * on failure the previous arrays are still installed and valid.  Returns 1 on success, 0 on
  * failure.  Callers: force_tree_grow_foreign_storage only. */
-int gpu_gravity_tree_grow_foreign(int min_nodes);
+int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int quiet);
 
 /* Nextnode[] is allocated in SharedSpace by force_treeallocate
  * (forcetree.cc).  This setter aliases soa->nextnode_aux to that pointer; no
@@ -192,11 +192,16 @@ void gpu_gravity_tree_alias_nextnode(int *Nextnode_host, int n);
  * the arrays valid without seeding them, so a read there sees uninitialized topology
  * rather than the NULL a stale-pointer check would catch. */
 void gpu_gravity_tree_release(void);
+/* Logically retire the mirror and its currency/dirty state while retaining its
+ * underlying SharedSpace allocations for reuse across lightweight repartitions. */
+void gpu_gravity_tree_retire(void);
 
 /* Accessors. Returns NULL pointers / 0 capacity when not held or stale. */
 struct gpu_gravity_tree_soa_t *gpu_gravity_tree_soa(void);
 int gpu_gravity_tree_capacity(void);
+int gpu_gravity_tree_foreign_leaf_cap(void);
 int gpu_gravity_tree_valid(void);
+size_t gpu_gravity_tree_slab_bytes_for(int n, int foreign_cap);
 /* The mirror slot of tree node `no`, or -1 when the mirror has none.  The node index range
  * (MaxNodes + AllocatedForeignNodes) can be larger than the mirror, so every host write into
  * the mirror is bounded by the mirror's own capacity through this one test. */
@@ -287,6 +292,7 @@ struct gpu_node_dirty_view_t gpu_node_dirty_view(void);
 void gpu_node_dirty_begin_epoch(void);              /* the claims are ANSWERED: fresh epoch */
 void gpu_node_dirty_claim(int no);                  /* host claim, from force_drift_node */
 int  gpu_node_dirty_count(void);                    /* claims outstanding in this epoch */
+void gpu_node_dirty_mark_unsafe(void);              /* a claimer lost track of a change: the next repair sweeps */
 /* Bring every listed node current at `ti` -- drifting the ones behind it and publishing every
  * mirror field the gravity walk reads -- instead of sweeping the whole tree.  Defined beside
  * the sweep (gpu_force_drift.cc) because it runs the sweep's own per-node units.
@@ -297,6 +303,28 @@ int  gpu_node_dirty_bring_gravity_current(integertime time1);
  * caller must sweep instead.  Called only by the device tree update, with the claim list it wrote on the
  * device in its own scratch block -- never with the host's node dirty set, which the host answers above. */
 int  gpu_device_node_list_bring_current(const int *list, int n, int base, int cap, integertime time1);
+/* Publish the listed nodes' mirrors again from their canonical state, without drifting: for a caller that changed the
+ * canonical fields of a list it brought current above.  0 = done, 1 = no mirror or an index outside it. */
+int  gpu_device_node_list_publish(const int *list, int n, int base, int cap);
+/* The kernel-length update (force_update_hmax) on the device, local part: bring the active chains current, raise their
+ * bands, and list the changed top-level nodes in DomainList / DomainNumChanged (a device-written buffer, released by
+ * gpu_force_update_hmax_release); when reach_records is non-NULL, copy one record per active element into it (in
+ * ActiveParticleList order) for the host's source-reach-map test.  It takes two fresh GlobFlag values, the second the
+ * stamp of the changed-node list, so a caller adding to the list afterwards dedupes against GlobFlag as it stands.
+ * 0 = taken (done, or stopped through endrun with nothing to send: the caller still joins the exchange); 1 = not taken
+ * (no node has changed; the caller runs the host form).  The release, after the exchange, publishes the drifted nodes'
+ * mirrors and frees the list. */
+struct gpu_hmax_reach_record {
+    double reach;      /* the element's per-type band radius (force_hmax_per_type_radius) */
+    double growth;     /* its radius growth rate if its radius drifts with the divergence, else 0 */
+    int    leaf_node;  /* the top-level node above it, -1 if none */
+    int    valid;      /* 1 for an element the update covers (Mass > 0); the others carry nothing */
+};
+int  gpu_force_update_hmax_local(struct gpu_hmax_reach_record *reach_records);
+int  gpu_force_update_hmax_available(void);   /* 1 when the local part runs on the device (GPU_TREE_PASSES_ON_DEVICE, not a host backend) */
+/* The per-type bands of a fresh tree on the device (force_refresh_hmax_per_type_host's result): 0 = done, 1 = not taken. */
+int  gpu_refresh_hmax_per_type(int numnodestree);
+void gpu_force_update_hmax_release(void);
 void gpu_node_dirty_grow_to(int cap);   /* keep the set as large as the mirror when foreign storage grows */
 void gpu_node_dirty_release(void);
 long long gpu_node_dirty_unsafe_events(void);   /* fail-safe firings, run-total; a silent
@@ -334,6 +362,29 @@ int gpu_moment_refresh(int active_root_node);
  * follow the tree epoch: dropped when the tree is freed, regrown by the next
  * refresh. */
 void gpu_moment_refresh_release(void);
+
+/* Read-only view of the per-particle precomputed RT/sink/CR source inputs populated by
+ * gpu_moment_refresh() for the current build, reused directly by GPU LET packing without
+ * re-evaluating host physics callbacks or invalidating the GPU particles arena. */
+struct gpu_moment_refresh_precomputed_view_t {
+    int npart;
+    int valid;
+#ifdef RT_USE_GRAVTREE
+    const MyFloat *src_lum;             /* [npart * N_RT_FREQ_BINS] */
+#ifdef CHIMES_STELLAR_FLUXES
+    const double  *src_lum_G0;          /* [npart * CHIMES_LOCAL_UV_NBINS] */
+    const double  *src_lum_ion;         /* [npart * CHIMES_LOCAL_UV_NBINS] */
+#endif
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+    const MyFloat       *bh_lum;        /* [npart] */
+    const Vec3<MyFloat> *bh_angle;      /* [npart] */
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    const MyFloat *cr_inject;           /* [npart] */
+#endif
+};
+struct gpu_moment_refresh_precomputed_view_t gpu_moment_refresh_precomputed_view(void);
 
 /* Bulk write SoA[k=0..n) back into Nodes[TreeNodeIndexBase+k] / Extnodes[TreeNodeIndexBase+k].
  * Invokes from gpu_moment_refresh(); declared here so unit-test scaffolding

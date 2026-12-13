@@ -81,8 +81,11 @@ public:
     void release_storage();
 
     /* Open a round: forget the previous round's requests, exchange counts.
-     * counts_to_peer has NTask entries; the self entry is ignored. */
-    void exchange_counts(const int *counts_to_peer, double *dt_count_exch = nullptr);
+     * counts_to_peer has NTask entries; the self entry is ignored.
+     * When any_more_rounds_out is non-null, piggybacks my_more_rounds into the
+     * same MPI_Alltoall (2 ints/peer) and writes the global continuation bit. */
+    void exchange_counts(const int *counts_to_peer, double *dt_count_exch = nullptr,
+                         int my_more_rounds = 0, int *any_more_rounds_out = nullptr);
 
     /* query_to_peer[p] holds sent_counts[p] queries of query_bytes each. */
     void post_query_sends(const void *const *query_to_peer, size_t query_bytes);
@@ -109,11 +112,16 @@ public:
                             size_t reply_bytes);
     void wait_group_replies(int ticket);
 
+    /* Non-blocking MPI progress nudge on in-flight sends/receives (call only from the MPI thread). */
+    void progress();
+
     /* Close the round. Every reply_from_peer buffer then holds its sent_counts[p]
      * replies. */
     void finish(size_t reply_bytes, double *dt_reply_finish_wait = nullptr);
 
 private:
+    std::vector<int>         send_pairs;
+    std::vector<int>         recv_pairs;
     std::vector<MPI_Request> reqs_query_send;
     std::vector<MPI_Request> reqs_reply_recv;
     std::vector<int>         reply_recv_peer;      /* parallel to reqs_reply_recv */
@@ -121,6 +129,7 @@ private:
     std::vector<MPI_Request> reqs_group_query;
     std::vector<MPI_Request> reqs_reply_send;
     std::vector<int>         reply_send_group_start;   /* ticket -> first request in reqs_reply_send */
+    bool reply_recvs_done = false;
     int next_peer = 0;
 };
 
@@ -133,15 +142,18 @@ void bounded_peer_exchange_reply_count_mismatch(int peer, size_t have, int want)
  * A device-resident call cannot stage a whole round's payload: it moves it through a small fixed staging budget,
  * so every peer's queries and replies are cut into segments of at most `segment_records` records, each led by a
  * header.  The round's count exchange tells both sides every peer's count, so both derive the same segments and
- * nothing about a segment needs to be discovered: receives are posted from ANY source into free slots, each
- * completed one is checked against its header and its sender, and segments from one sender are handed to the
- * caller strictly in index order (one sender's messages are matched in the order sent, so a segment that
- * completes ahead of its predecessor is simply held until the predecessor is taken; the hold is bounded by the
- * slot count).  Segments to one destination are sent in increasing index, which is what makes that bound hold.
+ * nothing about a segment needs to be discovered: each completed inbound segment is checked against its header
+ * and its sender, and segments from one sender are handed to the caller strictly in index order (one sender's
+ * messages are matched in the order sent, so a segment that completes ahead of its predecessor is simply held
+ * until the predecessor is taken; the hold is bounded by the slot count).  Segments to one destination are sent
+ * in increasing index, which is what makes that bound hold.
  *
- * Liveness: receives of both kinds are posted whenever a slot is free, never conditioned on anything this rank
+ * Liveness: free inbound slots stay open for any peer's arrived segment, never conditioned on anything this rank
  * still has to send, so every message any rank sends finds a home once its receiver has done local work; the
- * caller must likewise never make taking a received query wait on an outbound send.
+ * caller must likewise never make taking a received query wait on an outbound send.  On Cray MPICH (Slingshot-11
+ * ofi/cxi), inbound slots pre-post MPI_Irecv(MPI_ANY_SOURCE) because MPI_Improbe + MPI_Imrecv can spin with
+ * arrived=0 indefinitely after a remote MPI_Isend has completed; on other MPI stacks, owing peers are probed by
+ * explicit source (MPI_Improbe + MPI_Imrecv) in rotation.
  *
  * A segment whose length is impossible (not a header plus whole records) is a broken protocol and stops hard; one
  * whose header disagrees with what is expected is handed over marked erroneous, so the caller can answer it and
@@ -184,7 +196,7 @@ public:
     void release(int role, int slot);   /* an inbound slot the caller has finished copying out of */
 
     bool round_complete() const;        /* every segment sent, received and released */
-    int  errors_seen() const {return errors_;}
+    int  errors_seen() const {return errors_;}   /* erroneous segments taken this round */
 
 private:
     struct Slot {MPI_Request req = MPI_REQUEST_NULL; int state = 0; int source = -1; int bytes = 0;};   /* 0 free, 1 posted/in flight, 2 completed, held */
@@ -201,6 +213,8 @@ private:
     int    taken_[ROLES]    = {0, 0, 0, 0};   /* inbound segments handed to the caller */
     std::vector<int> next_query_from_, next_reply_from_;   /* per sender: the index to hand over next */
     std::vector<int> next_query_to_, next_reply_to_;       /* per destination: the index to send next */
+    std::vector<int> receiving_query_from_, receiving_reply_from_;   /* per sender: segments received/receiving (non-Cray Improbe path) */
+    int    probe_start_[2] = {0, 0};                       /* queries, replies: next peer to probe (non-Cray Improbe path) */
 };
 
 template <typename TQuery, typename TReply>
@@ -225,14 +239,36 @@ public:
     /* Counts exchange + post all query-payload Isends + all reply Irecvs.
      * `queries_per_peer` is caller-owned and MUST stay alive and unmodified
      * until finish() returns (the Isends read from its storage).
-     * queries_per_peer[ThisTask] must be empty. */
+     * queries_per_peer[ThisTask] must be empty.
+     * When any_more_rounds_out is non-null, piggybacks my_more_rounds into the
+     * same count Alltoall and writes the global continuation flag to *any_more_rounds_out. */
     void begin(const std::vector<std::vector<TQuery>>& queries_per_peer,
                double *dt_count_exch = nullptr)
+    {
+        begin_impl(queries_per_peer, 0, nullptr, dt_count_exch);
+    }
+
+    void begin(const std::vector<std::vector<TQuery>>& queries_per_peer,
+               int my_more_rounds, int *any_more_rounds_out,
+               double *dt_count_exch = nullptr)
+    {
+        begin_impl(queries_per_peer, my_more_rounds, any_more_rounds_out, dt_count_exch);
+    }
+
+private:
+    void begin_impl(const std::vector<std::vector<TQuery>>& queries_per_peer,
+                    int my_more_rounds, int *any_more_rounds_out,
+                    double *dt_count_exch)
     {
         const int nt = NTask;
         recv_replies.assign(nt, std::vector<TReply>{});
         held_reply_bufs.clear();
-        if(nt <= 1) {core.sent_counts.assign(nt, 0); core.recv_counts.assign(nt, 0); return;}
+        if(nt <= 1) {
+            core.sent_counts.assign(nt, 0);
+            core.recv_counts.assign(nt, 0);
+            if(any_more_rounds_out) {*any_more_rounds_out = my_more_rounds ? 1 : 0;}
+            return;
+        }
         std::vector<int> counts(nt, 0);
         std::vector<const void *> send_ptr(nt, nullptr);
         std::vector<void *> recv_ptr(nt, nullptr);
@@ -241,7 +277,7 @@ public:
             counts[p] = (int)queries_per_peer[p].size();
             send_ptr[p] = queries_per_peer[p].data();
         }
-        core.exchange_counts(counts.data(), dt_count_exch);
+        core.exchange_counts(counts.data(), dt_count_exch, my_more_rounds, any_more_rounds_out);
         core.post_query_sends(send_ptr.data(), sizeof(TQuery));
         for(int p = 0; p < nt; p++) {
             if(p == ThisTask || core.sent_counts[p] <= 0) continue;
@@ -250,6 +286,8 @@ public:
         }
         core.post_reply_recvs(recv_ptr.data(), sizeof(TReply));
     }
+
+public:
 
     /* Stage the next whole-peer group of incoming queries (see the core).
      * group_queries[i] holds the envelopes from group_peers[i], in send order. */
@@ -291,6 +329,9 @@ public:
         }
         (void)core.send_group_replies(group_peers, src.data(), sizeof(TReply));
     }
+
+    /* Non-blocking MPI progress nudge on in-flight sends/receives. */
+    void progress() {core.progress();}
 
     /* Wait out the round; returns recv_replies[p] with exactly sent_counts[p] entries. */
     std::vector<std::vector<TReply>> finish(double *dt_reply_finish_wait = nullptr)

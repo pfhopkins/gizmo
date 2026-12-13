@@ -12,6 +12,7 @@
 #include "../system/timer.h"
 #include "gpu_gravtree.h"
 #include "gpu_gravity_tree.h"   /* gpu_gravity_tree_mark_born_current */
+#include "let_data.h"           /* let_patch_shortfalls */
 #include "../mesh/gpu_neighbor_list.h"   /* the touched set's lifecycle counters, reported below */
 #include "../system/gpu_particles_arena.h"
 #include "../core/timestep_functions.h"   /* Hermite pass state, refreshed below */
@@ -31,6 +32,20 @@ int gravity_walk_route_to_host(long long n_local_active)
 {
     return gizmo_gpu_offload_takes(GPU_OFFLOAD_GRAVITY_WALK, n_local_active) ? 0 : 1;
 }
+
+int gravity_walk_route_to_host_ex(const int *idx_list, long long n_local_active)
+{
+    if(!gravity_walk_route_to_host(n_local_active)) {return 0;}
+    if(idx_list && n_local_active > 0 && gravity_walk_should_override_host_to_gpu(idx_list, (int) n_local_active)) {return 0;}
+    return 1;
+}
+
+/* Compact host-candidate index cursor for gravity_primary_loop(): when Ewald_iter==0
+ * and gpu_gravtree_walk_primary() already filtered ActiveParticleList into a compact
+ * ascending list of positions, gravity_primary_loop() walks only those entries instead
+ * of rescanning all of ActiveParticleList under the OpenMP critical section. */
+static const int *GravPrimaryCandPos = NULL;
+static int        GravPrimaryLoopLen = 0;
 
 /*! \file gravtree.c
  *  \brief main driver routines for gravitational (short-range) force computation
@@ -433,27 +448,61 @@ void gravity_tree(void)
      * falling behind the particles, and rebuilding again would not address it. */
     const int gravity_let_repair_max = 1;
     int gravity_let_repair_attempts = 0;
+    const int gravity_let_patch_max = 6;
+    int gravity_let_patch_attempts = 0;
     /* Each committed walk adds to its target's GravWork and may lower its MinGravWorkBin
      * (gravity_record_walk_work). Keep the values this call started from, so an import repair that
      * redoes the walks puts both back instead of also counting the abandoned pass. Sized by the active
      * set, never by NumPart, and released with the call. Not in the arena: an import repair below frees
      * and reallocates the tree, which sits beneath it. */
-    std::vector<float> grav_work_at_call_start(ActiveParticleList.size());
-    std::vector<signed char> grav_work_bin_at_call_start(ActiveParticleList.size());
-    for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {grav_work_at_call_start[ii] = P[ActiveParticleList[ii]].GravWork; grav_work_bin_at_call_start[ii] = P[ActiveParticleList[ii]].MinGravWorkBin;}
+    const size_t n_active_list = ActiveParticleList.size();
+    std::vector<float> grav_work_at_call_start(n_active_list);
+    std::vector<signed char> grav_work_bin_at_call_start(n_active_list);
+#ifdef _OPENMP
+    const int use_omp_grav_init = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_active_list);
+    #pragma omp parallel for schedule(static) if(use_omp_grav_init)
+#endif
+    for(size_t ii = 0; ii < n_active_list; ii++) {
+        const int idx = ActiveParticleList[ii];
+        grav_work_at_call_start[ii] = P[idx].GravWork;
+        grav_work_bin_at_call_start[ii] = P[idx].MinGravWorkBin;
+    }
 #if defined(ADAPTIVE_TREEFORCE_UPDATE) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
     /* The walk writes this input of needs_new_treeforce(); a pass redone after a decomposition must decide from the value
      * this call started with, or a particle the abandoned walk computed could be finalized as one it skipped. */
-    std::vector<MyFloat> feedback_time_at_call_start(ActiveParticleList.size());
-    for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {feedback_time_at_call_start[ii] = P[ActiveParticleList[ii]].Min_Sink_FeedbackTime;}
+    std::vector<MyFloat> feedback_time_at_call_start(n_active_list);
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(use_omp_grav_init)
 #endif
+    for(size_t ii = 0; ii < n_active_list; ii++) {feedback_time_at_call_start[ii] = P[ActiveParticleList[ii]].Min_Sink_FeedbackTime;}
+#endif
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    /* The walk updates StellarDilationRadius and resets StellarDilationCandidate (read by needs_new_treeforce);
+     * restore both on LET patch/repair retries so a redone pass starts from the same window and candidacy. */
+    std::vector<MyFloat> stellar_r_at_call_start(n_active_list);
+    std::vector<MyFloat> stellar_cand_at_call_start(n_active_list);
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(use_omp_grav_init)
+#endif
+    for(size_t ii = 0; ii < n_active_list; ii++) {
+        const int idx = ActiveParticleList[ii];
+        stellar_r_at_call_start[ii] = P[idx].StellarDilationRadius;
+        stellar_cand_at_call_start[ii] = P[idx].StellarDilationCandidate;
+    }
+#endif
+    gravity_last_ninter_prepare(NumPart);
 gravity_walk_attempt:
 
     /* begin main communication and tree-walk loop. note the ewald-iter terms here allow for multiple iterations for periodic-tree corrections if needed */
     for(Ewald_iter = 0; Ewald_iter <= ewald_max; Ewald_iter++)
     {
         NextParticle = 0;	/* begin with this index */
-        memset(ProcessedFlag, 0, All.MaxPart * sizeof(unsigned char));
+        GravPrimaryCandPos = NULL;
+        GravPrimaryLoopLen = (int) ActiveParticleList.size();
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) ActiveParticleList.size()))
+#endif
+        for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {ProcessedFlag[ActiveParticleList[ii]] = 0;}
         BufferCollisionFlag = 0; /* set to zero before operations begin */
 
         /* Speculative GPU pre-pass: walks the local tree on GPU for each
@@ -477,6 +526,22 @@ gravity_walk_attempt:
         tend = my_second();
         if(Ewald_iter == 0) {timetree1 += timediff(tstart, tend);}
         else                {timetree2 += timediff(tstart, tend);}
+        if(Ewald_iter == 0) {
+            if(host_candidates == 0) {
+                /* Device walk completed all candidates or candidacy skipped every active particle;
+                 * skip the host OpenMP loop while still reaching the collective MPI_Allreduce below. */
+                GravPrimaryCandPos = NULL;
+                GravPrimaryLoopLen = 0;
+                NextParticle = 0;
+            } else {
+                const int *cand_pos = NULL;
+                const int cand_n = gpu_gravtree_host_candidates(&cand_pos);
+                if(cand_pos && cand_n == host_candidates) {
+                    GravPrimaryCandPos = cand_pos;
+                    GravPrimaryLoopLen = cand_n;
+                }
+            }
+        }
         gravity_walk_workspace_allocate(host_candidates);
 
         do /* primary point-element loop */
@@ -486,16 +551,18 @@ gravity_walk_attempt:
 
             {
                 GIZMO_TIMER_SCOPE("host_gravity_walk");
+            if(NextParticle < GravPrimaryLoopLen) {
 #ifdef _OPENMP
 #pragma omp parallel
 #endif
-            {
+                {
 #ifdef _OPENMP
-                int mainthreadid = omp_get_thread_num();
+                    int mainthreadid = omp_get_thread_num();
 #else
-                int mainthreadid = 0;
+                    int mainthreadid = 0;
 #endif
-                gravity_primary_loop(&mainthreadid);	/* do local particles and prepare export list */
+                    gravity_primary_loop(&mainthreadid);	/* do local particles and prepare export list */
+                }
             }
             }
 
@@ -545,7 +612,7 @@ gravity_walk_attempt:
              * point, the GIZMO_GPU_ARENA_DEBUG=1 byte-compare guard will abort
              * with the site name -- rely on that trip wire instead of a
              * cargo-cult invalidate. */
-            if(NextParticle >= (int)ActiveParticleList.size()) {ndone_flag = 1;} else {ndone_flag = 0;} /* figure out if we are done with the particular active set here */
+            if(NextParticle >= GravPrimaryLoopLen) {ndone_flag = 1;} else {ndone_flag = 0;} /* figure out if we are done with the particular active set here */
             tstart = my_second();
             {
                 GIZMO_TIMER_SCOPE("MPI_Allreduce_walk_completion");
@@ -579,6 +646,33 @@ gravity_walk_attempt:
              * repair would cost a full tree and exchange and then stop here anyway.  Say so at the
              * first pass instead of at the second. */
             int all_unrepairable = (total[2] >= total[0]);
+            /* Fast path: patch only the missing foreign subtrees in place from their owning ranks
+             * before falling back to a global full-drift + full-tree rebuild. Skip patching whenever
+             * any rank encountered an unshippable subtree (total[2] > 0), which patching cannot fix. */
+            if(total[2] == 0 && gravity_let_repair_attempts == 0 && gravity_let_patch_attempts < gravity_let_patch_max)
+            {
+                const double t_patch_start = my_second();
+                const double child0_patch = CPU_ChildCharged;
+                long long patched_nodes = 0, patched_roots = 0;
+                if(let_patch_shortfalls(&patched_nodes, &patched_roots))
+                {
+                    gravity_let_patch_attempts++;
+                    if(ThisTask == 0)
+                    {
+                        printf("LET targeted patch (%d/%d): patched %lld truncated node(s) (%lld encounter(s)) across %lld of %d ranks in place (+%lld imported nodes).\n",
+                               gravity_let_patch_attempts, gravity_let_patch_max, patched_roots, total[0], total[1], NTask, patched_nodes);
+                        fflush(stdout);
+                    }
+                    gravity_clear_incomplete_import();
+                    Costtotal = 0; Ewaldcount = 0; N_nodesinlist = 0;
+                    for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {P[ActiveParticleList[ii]].GravWork = grav_work_at_call_start[ii]; P[ActiveParticleList[ii]].MinGravWorkBin = grav_work_bin_at_call_start[ii];}
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+                    for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {P[ActiveParticleList[ii]].StellarDilationRadius = stellar_r_at_call_start[ii]; P[ActiveParticleList[ii]].StellarDilationCandidate = stellar_cand_at_call_start[ii];}
+#endif
+                    cpu_charge_child(CPU_TREEBUILD, cpu_minus_children(timediff(t_patch_start, my_second()), child0_patch));
+                    goto gravity_walk_attempt;
+                }
+            }
             int repairing = (gravity_let_repair_attempts < gravity_let_repair_max) && !all_unrepairable;
             /* One line for the whole repair, not one per rank: the decision is collective and every
              * rank that saw a shortfall would otherwise say the same thing about it.  Pick the
@@ -669,6 +763,9 @@ gravity_walk_attempt:
 #if defined(ADAPTIVE_TREEFORCE_UPDATE) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
                     for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {P[ActiveParticleList[ii]].Min_Sink_FeedbackTime = feedback_time_at_call_start[ii];}
 #endif
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+                    for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {P[ActiveParticleList[ii]].StellarDilationRadius = stellar_r_at_call_start[ii]; P[ActiveParticleList[ii]].StellarDilationCandidate = stellar_cand_at_call_start[ii];}
+#endif
                     domain_Decomposition(0, 0, 0, 1);
                     gravity_clear_pending_motion_bounds();   /* noted against the top tree just replaced */
                     repair_status = force_treebuild_gravity();
@@ -678,6 +775,10 @@ gravity_walk_attempt:
 #if defined(ADAPTIVE_TREEFORCE_UPDATE) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
                     feedback_time_at_call_start.resize(ActiveParticleList.size());
                     for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {feedback_time_at_call_start[ii] = P[ActiveParticleList[ii]].Min_Sink_FeedbackTime;}
+#endif
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+                    stellar_r_at_call_start.resize(ActiveParticleList.size()); stellar_cand_at_call_start.resize(ActiveParticleList.size());
+                    for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {stellar_r_at_call_start[ii] = P[ActiveParticleList[ii]].StellarDilationRadius; stellar_cand_at_call_start[ii] = P[ActiveParticleList[ii]].StellarDilationCandidate;}
 #endif
 #ifdef ADAPTIVE_TREEFORCE_UPDATE
                     gravity_freeze_treeforce_candidates();   /* same inputs as at the start of the call, now at the reordered positions */
@@ -698,6 +799,9 @@ gravity_walk_attempt:
                  * only the active set is restored: a step with few actives must not pay for NumPart. */
                 Costtotal = 0; Ewaldcount = 0; N_nodesinlist = 0;
                 for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {P[ActiveParticleList[ii]].GravWork = grav_work_at_call_start[ii]; P[ActiveParticleList[ii]].MinGravWorkBin = grav_work_bin_at_call_start[ii];}
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+                for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {P[ActiveParticleList[ii]].StellarDilationRadius = stellar_r_at_call_start[ii]; P[ActiveParticleList[ii]].StellarDilationCandidate = stellar_cand_at_call_start[ii];}
+#endif
 
                 /* The repair goes through the same build and the same walks as any other, so its
                  * cost belongs in the same rows; charge the build here so the walk row it sits
@@ -762,6 +866,9 @@ gravity_walk_attempt:
 #endif
         /* before anything: multiply by G for correct units [be sure operations above/below are aware of this!] */
         P[i].GravAccel *= All.G;
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+        if(P[i].Type == 4) {P[i].acc_of_nearest_special *= All.G;}
+#endif
 #if (SINGLE_STAR_TIMESTEPPING > 0)
         P[i].COM_GravAccel *= All.G;
 #endif
@@ -912,6 +1019,31 @@ gravity_walk_attempt:
 
     add_analytic_gravitational_forces(); /* add analytic terms, which -CAN- be enabled even if self-gravity is not */
 
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    /* Compute the final stellar dilation candidate after G scaling and analytic/PM
+       external accelerations are in place so external forces are counted consistently. */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for(int ii = 0; ii < (int)ActiveParticleList.size(); ii++) {
+        const int i = ActiveParticleList[ii];
+        if(P[i].Type != 4 || !gravity_treewalk_candidate_prewalk(i, ii)) {continue;}
+        const double b = (double)P[i].StellarDilationBoundWeight;
+        const double a_char = (double)P[i].StellarDilationCharAccel;
+        if(b > 0. && a_char > 0.) {
+            Vec3<double> a_ext_vec = P[i].GravAccel - P[i].acc_of_nearest_special;
+#ifdef PMGRID
+            a_ext_vec += P[i].GravPM;
+#endif
+            const double a_ext = a_ext_vec.norm();
+            const double f_raw = DMAX(0.25, sqrt(a_ext / (a_ext + a_char)));
+            P[i].StellarDilationCandidate = (MyFloat)(1.0 - b * (1.0 - f_raw));
+        } else {
+            P[i].StellarDilationCandidate = 1;
+        }
+    }
+#endif
+
 
     /* Now the force computation is finished: gather timing and diagnostic information */
     t1 = my_second(); cpu_chain_sync(t1); timeall = cpu_minus_children(timediff(t0, t1), child0_span);
@@ -922,6 +1054,9 @@ gravity_walk_attempt:
      * unattributed. */
     cpu_charge(CPU_TREEWALK1, timeall - timewait2);
     cpu_charge(CPU_TREEWAIT2, timewait2);
+#ifndef SELFGRAVITY_OFF
+    gravity_last_ninter_note_active_means(ActiveParticleList.data(), (int) ActiveParticleList.size(), grav_work_at_call_start.data());
+#endif
 #ifdef OUTPUT_ADDITIONAL_RUNINFO
     /* Everything below feeds only rank 0's timings report, so it is reduced to rank 0, only in builds that
      * write the report, and in one reduction per operation and type. */
@@ -940,7 +1075,7 @@ gravity_walk_attempt:
        fewest targets -- exactly the ones that take a different schedule from rank 0.  Without this
        an arm cannot tell whether the cooperative path ran at all, and a null result would be
        unreadable rather than negative. */
-    constexpr int mode_slots     = 4;   /* flat, packet, cooperative, flat walk that could not run as teams */
+    constexpr int mode_slots     = 5;   /* flat, packet, cooperative, flat walk that could not run as teams, flat->coop stragglers */
     constexpr int report_slots   = GRAV_PACKET_FAIL_REASON_SLOTS + recorder_slots + mode_slots;
     /* the integer report: packet counts, then the export and node-list counts (summed) and the tree's node count (maximum) */
     constexpr int slot_exported = report_slots, slot_nodesinlist = report_slots + 1, slot_numnodes = report_slots + 2;
@@ -959,6 +1094,7 @@ gravity_walk_attempt:
         else if(ps_local.mode == GRAV_PACKET_MODE_PACKET)      {packet_fail[mode_base + 1] = 1;}
         else if(ps_local.mode == GRAV_PACKET_MODE_COOPERATIVE) {packet_fail[mode_base + 2] = 1;}
         if(ps_local.mode == GRAV_PACKET_MODE_FLAT && ps_local.team == 0 && ps_local.team_max >= 0) {packet_fail[mode_base + 3] = 1;}
+        packet_fail[mode_base + 4] = (long long) ps_local.stragglers;
     }
     packet_fail[slot_exported] = 0;   /* no export round-trip remains to count */
     packet_fail[slot_nodesinlist] = N_nodesinlist;
@@ -1005,11 +1141,12 @@ gravity_walk_attempt:
             const char *ps_mode = (ps.mode == GRAV_PACKET_MODE_COOPERATIVE) ? "cooperative"
                                 : (ps.mode == GRAV_PACKET_MODE_PACKET)      ? "packet"
                                 : (ps.mode == GRAV_PACKET_MODE_FLAT)        ? "flat" : "none";
-            fprintf(FdTimings, "packet-modes: ranks flat=%lld packet=%lld cooperative=%lld flat-not-teams=%lld\n",
+            fprintf(FdTimings, "packet-modes: ranks flat=%lld packet=%lld cooperative=%lld flat-not-teams=%lld stragglers=%lld\n",
                     packet_fail_sum[GRAV_PACKET_FAIL_REASON_SLOTS + recorder_slots + 0],
                     packet_fail_sum[GRAV_PACKET_FAIL_REASON_SLOTS + recorder_slots + 1],
                     packet_fail_sum[GRAV_PACKET_FAIL_REASON_SLOTS + recorder_slots + 2],
-                    packet_fail_sum[GRAV_PACKET_FAIL_REASON_SLOTS + recorder_slots + 3]);
+                    packet_fail_sum[GRAV_PACKET_FAIL_REASON_SLOTS + recorder_slots + 3],
+                    packet_fail_sum[GRAV_PACKET_FAIL_REASON_SLOTS + recorder_slots + 4]);
             fprintf(FdTimings, "packet: mode=%s Q=%d T=%d Tmax=%d Qdev=%d walkers=%d F=%d C=%d k=%d row=%d/%d scratch=%lld\n",
                     ps_mode, TREE_QUERY_PACKET_SIZE, ps.team, ps.team_max, ps.q_dev, ps.n_walkers, ps.frontier, ps.chunk,
                     ps.steps_per_round, ps.row_requested, ps.row_effective, ps.scratch_bytes);
@@ -1069,6 +1206,7 @@ void *gravity_primary_loop(void *p)
     auto commit_target = [&](int target, int n_interactions)
     {
         gravity_record_walk_work(target, n_interactions);
+        gravity_last_ninter_record(target, n_interactions);
 #ifdef _OPENMP
 #pragma omp atomic
 #endif
@@ -1084,9 +1222,11 @@ void *gravity_primary_loop(void *p)
 #pragma omp critical(_nextlistgravprim_)
 #endif
         {
-            while(batch_count < GravWalkBatchCap && BufferFullFlag == 0 && NextParticle < (int)ActiveParticleList.size())
+            while(batch_count < GravWalkBatchCap && BufferFullFlag == 0 && NextParticle < GravPrimaryLoopLen)
             {
-                int pos = NextParticle, idx = ActiveParticleList[NextParticle]; NextParticle++;
+                int pos = GravPrimaryCandPos ? GravPrimaryCandPos[NextParticle] : NextParticle;
+                int idx = ActiveParticleList[pos];
+                NextParticle++;
                 if(!ProcessedFlag[idx]) {batch_pos[batch_count] = pos; batch[batch_count++] = idx;}
             }
         }
@@ -1214,6 +1354,15 @@ void subtract_companion_gravity(int i)
 
 #ifdef ADAPTIVE_TREEFORCE_UPDATE
 int needs_new_treeforce(int n){
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    /* A total jerk cannot be assigned to the local stellar force or to the
+       external frame. Refresh both forces while either clock uses the split. */
+    if(P[n].Type == 4
+#ifdef HERMITE_INTEGRATION
+       && !eligible_for_hermite(n, P)
+#endif
+       && (timestep_dilation_factor(n, P) < 1. || P[n].StellarDilationCandidate < 1.)) {return 1;}
+#endif
 #ifdef SINGLE_STAR_SINK_DYNAMICS
     if(P[n].Type == 5) {return 1;} // single-star sinks take a full tree force every step: their dynamics are followed more carefully
 #endif

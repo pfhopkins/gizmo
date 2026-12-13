@@ -33,8 +33,12 @@ import h5py
 def _n_stress_for_dim(dim): return dim * (dim + 1) // 2
 
 
-def _n_moments_for_dim(dim, secondmoment=False):
-    return dim + 1 + (_n_stress_for_dim(dim) if secondmoment else 0)
+def _n_moments_for_dim(dim, secondmoment=False, heatflux=False):
+    # heatflux appends `dim` contracted third-moment slots (CBE_INTEGRATOR_HEATFLUX,
+    # 13-moment in 3D); they are written as zeros here (cold/symmetric q=0 seed).
+    return (dim + 1
+            + (_n_stress_for_dim(dim) if secondmoment else 0)
+            + (dim if heatflux else 0))
 
 
 def _stress_slot(a, b, dim):
@@ -44,9 +48,9 @@ def _stress_slot(a, b, dim):
     return 1 + 2 * dim + off
 
 
-def _basis_moment_row(mass, vel_rel_xyz, dim, sigma=0.0):
-    secondmoment = (sigma > 0.0)
-    row = np.zeros(_n_moments_for_dim(dim, secondmoment=secondmoment))
+def _basis_moment_row(mass, vel_rel_xyz, dim, sigma=0.0, heatflux=False):
+    secondmoment = (sigma > 0.0) or heatflux
+    row = np.zeros(_n_moments_for_dim(dim, secondmoment=secondmoment, heatflux=heatflux))
     row[0] = mass
     for k in range(dim):
         row[1 + k] = mass * vel_rel_xyz[k]
@@ -56,6 +60,11 @@ def _basis_moment_row(mass, vel_rel_xyz, dim, sigma=0.0):
             row[_stress_slot(a, a, dim)] = mass * (vel_rel_xyz[a]**2 + s2)
             for b in range(a + 1, dim):
                 row[_stress_slot(a, b, dim)] = mass * vel_rel_xyz[a] * vel_rel_xyz[b]
+    if heatflux:
+        v2 = sum(vel_rel_xyz[k]**2 for k in range(dim))
+        q_off = 1 + dim + _n_stress_for_dim(dim)
+        for k in range(dim):
+            row[q_off + k] = mass * vel_rel_xyz[k] * (v2 + (dim + 2) * sigma * sigma)
     return row
 
 
@@ -73,29 +82,32 @@ def _bulk_velocity(per_particle_bases):
     return vbulk
 
 
-def _build_vlasov_moments(per_particle_bases, dim, vel_bulk_per_particle, sigma=0.0):
+def _build_vlasov_moments(per_particle_bases, dim, vel_bulk_per_particle, sigma=0.0,
+                          heatflux=False):
     """(N, NBASIS*NMOMENTS) basis-major flat; relative-frame momentum slots."""
     N = len(per_particle_bases)
     nbasis = len(per_particle_bases[0])
-    nm = _n_moments_for_dim(dim, secondmoment=(sigma > 0.0))
+    nm = _n_moments_for_dim(dim, secondmoment=(sigma > 0.0), heatflux=heatflux)
     out = np.zeros((N, nbasis * nm))
     for i, bases in enumerate(per_particle_bases):
         vbulk_i = np.asarray(vel_bulk_per_particle[i])
         for b, (m, v) in enumerate(bases):
             v_rel = np.asarray(v, dtype=float) - vbulk_i
-            out[i, nm * b:nm * (b + 1)] = _basis_moment_row(m, v_rel, dim, sigma=sigma)
+            out[i, nm * b:nm * (b + 1)] = _basis_moment_row(m, v_rel, dim, sigma=sigma,
+                                                            heatflux=heatflux)
     return out
 
 
 def write_cbe_ic(fname, pos, per_particle_bases, dim, box_size,
-                 box_long=(1.0, 1.0, 1.0), sigma=0.0):
+                 box_long=(1.0, 1.0, 1.0), sigma=0.0, heatflux=False):
     """Write a CBE Type=1 IC HDF5 file.  For 1D problems pass pos with y=z=0;
     GIZMO wraps only the active axes."""
     pos = np.asarray(pos, dtype=float)
     N = pos.shape[0]
     masses = np.array([sum(m for (m, v) in bases) for bases in per_particle_bases])
     vel = _bulk_velocity(per_particle_bases)
-    vmoments = _build_vlasov_moments(per_particle_bases, dim, vel, sigma=sigma)
+    vmoments = _build_vlasov_moments(per_particle_bases, dim, vel, sigma=sigma,
+                                     heatflux=heatflux)
     ids = np.arange(1, N + 1, dtype=np.uint32)
     with h5py.File(fname, "w") as F:
         h = F.create_group("Header")
@@ -123,9 +135,10 @@ def write_cbe_ic(fname, pos, per_particle_bases, dim, box_size,
         g.create_dataset("ParticleIDs",   data=ids)
         g.create_dataset("VlasovMoments", data=vmoments.astype(np.float64))
     nbasis = len(per_particle_bases[0])
-    nm = _n_moments_for_dim(dim, secondmoment=(sigma > 0.0))
+    nm = _n_moments_for_dim(dim, secondmoment=(sigma > 0.0), heatflux=heatflux)
     print(f"Wrote {fname}: N={N} Type=1, dim={dim}, NBASIS={nbasis}, "
-          f"NMOMENTS={nm}{' (SECONDMOMENT, sigma=%g)' % sigma if sigma > 0 else ''}, "
+          f"NMOMENTS={nm}{' (SECONDMOMENT, sigma=%g)' % sigma if sigma > 0 else ''}"
+          f"{' +HEATFLUX(q=0)' if heatflux else ''}, "
           f"VlasovMoments shape ({N},{nbasis * nm}), BoxSize={box_size}, "
           f"box_long={box_long}, Mtot={masses.sum():.6g}")
     return fname
@@ -139,6 +152,10 @@ v_stream = float(sys.argv[2]) if len(sys.argv) > 2 else 1.0
 # Per-basis velocity dispersion.  Default > 0 => SECONDMOMENT (S = sigma^2),
 # the production grad+SM mode.  Pass 0 for a cold dev IC.
 sigma    = float(sys.argv[3]) if len(sys.argv) > 3 else 0.1
+# Optional: append q=0 heat-flux slots (CBE_INTEGRATOR_HEATFLUX layout) and write
+# to a distinct filename, for the q=0-equivalence check vs the 10-moment IC.
+# `python make_ic.py <N> <v> <sigma> heatflux`
+heatflux = (len(sys.argv) > 4 and sys.argv[4].lower() in ("1", "heatflux", "hf", "true"))
 
 
 def main():
@@ -152,9 +169,11 @@ def main():
             (0.5 * m_cell, [-v_stream, 0.0, 0.0]),
         ])
     # Canonical IC name (the convention the harness + tapir use), regardless of
-    # warm/cold — the production default is warm (sigma>0).
-    out = os.path.join(HERE, "cbe_two_stream_ics.hdf5")
-    write_cbe_ic(out, pos, per_particle_bases, DIM, BOX, sigma=sigma)
+    # warm/cold — the production default is warm (sigma>0). The heat-flux (q=0)
+    # variant writes a distinct filename so the 10-moment artifact stays untouched.
+    fname = "cbe_two_stream_hf_ics.hdf5" if heatflux else "cbe_two_stream_ics.hdf5"
+    out = os.path.join(HERE, fname)
+    write_cbe_ic(out, pos, per_particle_bases, DIM, BOX, sigma=sigma, heatflux=heatflux)
 
 
 if __name__ == "__main__":

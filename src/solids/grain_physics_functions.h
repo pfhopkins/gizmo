@@ -65,6 +65,15 @@ struct GrainBackrxLocalIn
     Vec3<MyFloat> Grain_DeltaMomentum;
     MyFloat Gas_Density;
     MyFloat Grain_AccelTimeMin;
+#if defined(CBE_INTEGRATOR_DUST)
+    MyFloat Grain_DeltaInternalEnergyDrag;
+#ifdef CBE_DUST_PHASE_TRANSFER
+    int cbe_phase_source;
+    MyDouble Grain_PhaseMass;
+    Vec3<MyDouble> Grain_PhaseMomentum;
+    MyDouble Grain_PhaseKineticEnergy;
+#endif
+#endif
 #if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (32|64))
     /* grain->gas back-reaction accumulators for COND/SUBL.
      * Distributed to gas neighbors with the same -wk_i/gas_rho weight as
@@ -102,17 +111,54 @@ static void grain_backrx_pair_kernel(
     if(gas_rho <= 0) return;
     double wt = -wk_i / gas_rho;
 
-    double dv[3]; double dv2 = 0;
-    for(int k = 0; k < 3; k++) {
-        dv[k] = wt * (double)local.Grain_DeltaMomentum[k];
-        dv2 += dv[k] * dv[k];
-    }
     double Mass_j = (double)P[j].Mass;
-    for(int k = 0; k < 3; k++) {
-        Kokkos::atomic_add(&P[j].Vel[k],        (MyDouble)dv[k]);
-        Kokkos::atomic_add(&CellP[j].VelPred[k], (MyDouble)dv[k]);
-        Kokkos::atomic_add(&P[j].dp[k],         (MyFloat)(dv[k] * Mass_j));
+    double delta_dust_mass=0;
+#if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (32|64))
+    for(int kv=0;kv<GRAIN_NUM_VOLATILE_SPECIES;kv++) delta_dust_mass+=local.Grain_DeltaVolatileMass[kv];
+#endif
+#ifdef CBE_DUST_PHASE_TRANSFER
+    if(local.cbe_phase_source) delta_dust_mass=local.Grain_PhaseMass;
+#endif
+    const double delta_gas_mass=wt*delta_dust_mass*Mass_j;
+    const double Mass_j_new = Mass_j + delta_gas_mass;
+    if(!(Mass_j_new > 0)) return;
+
+    double dv[3],dp_gas[3],dv2=0;
+#ifdef CBE_DUST_PHASE_TRANSFER
+    double dke_phase=0,dke_phase_pred=0;
+#endif
+    for(int k=0;k<3;k++) {
+        const double v=P[j].Vel[k];
+        const double dp_drag=Mass_j*wt*local.Grain_DeltaMomentum[k];
+        dp_gas[k]=dp_drag;
+#ifdef CBE_DUST_PHASE_TRANSFER
+        dp_gas[k]+=Mass_j*wt*local.Grain_PhaseMomentum[k];
+        if(local.cbe_phase_source) {
+            const double v_drag=v+dp_drag/Mass_j, v_pred_drag=CellP[j].VelPred[k]+dp_drag/Mass_j;
+            const double dp_phase=Mass_j*wt*local.Grain_PhaseMomentum[k];
+            const double v_new=(Mass_j*v_drag+dp_phase)/Mass_j_new;
+            const double v_pred_new=(Mass_j*v_pred_drag+dp_phase)/Mass_j_new;
+            dke_phase+=Mass_j_new*v_new*v_new-Mass_j*v_drag*v_drag;
+            dke_phase_pred+=Mass_j_new*v_pred_new*v_pred_new-Mass_j*v_pred_drag*v_pred_drag;
+        }
+#endif
+        dv[k]=(dp_gas[k]-delta_gas_mass*v)/Mass_j_new;
+        dv2+=dv[k]*dv[k];
     }
+    for(int k=0;k<3;k++) {
+        Kokkos::atomic_add(&P[j].Vel[k],(MyDouble)dv[k]);
+        const double dv_pred=(dp_gas[k]-delta_gas_mass*(double)CellP[j].VelPred[k])/Mass_j_new;
+        Kokkos::atomic_add(&CellP[j].VelPred[k],(MyDouble)dv_pred);
+        Kokkos::atomic_add(&P[j].dp[k],(MyFloat)dp_gas[k]);
+    }
+#if defined(CBE_DUST_PHASE_TRANSFER) || (defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (32|64)))
+    if(delta_gas_mass != 0) {
+        Kokkos::atomic_add(&P[j].Mass,(MyDouble)delta_gas_mass);
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+        Kokkos::atomic_add(&CellP[j].MassTrue,(MyDouble)delta_gas_mass);
+#endif
+    }
+#endif
 
     /* atomic minimum update on P[j].Grain_AccelTimeMin.
      * The CPU path reads prev, computes new = min(X, Y, prev), and writes if
@@ -147,13 +193,31 @@ static void grain_backrx_pair_kernel(
      *
      * Both atomic-add to CellP[j] like the momentum scatter does. */
     for(int kv = 0; kv < GRAIN_NUM_VOLATILE_SPECIES; kv++) {
-        Kokkos::atomic_add(&CellP[j].VolatileSpecies[kv], (MyFloat)(wt * (double)local.Grain_DeltaVolatileMass[kv]));
+        const double delta_species_mass=Mass_j*wt*(double)local.Grain_DeltaVolatileMass[kv];
+        const double dx=(delta_species_mass-delta_gas_mass*(double)CellP[j].VolatileSpecies[kv])/Mass_j_new;
+        Kokkos::atomic_add(&CellP[j].VolatileSpecies[kv],(MyFloat)dx);
     }
-    if(local.Grain_DeltaInternalEnergyHeating != 0) {
-        double du = -wt * (double)local.Grain_DeltaInternalEnergyHeating;
-        Kokkos::atomic_add(&CellP[j].InternalEnergy,     (MyDouble)du);
-        Kokkos::atomic_add(&CellP[j].InternalEnergyPred, (MyDouble)du);
+#endif
+
+#if defined(CBE_INTEGRATOR_DUST) || (defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (32|64)))
+    double delta_internal_energy=0;
+#ifdef CBE_INTEGRATOR_DUST
+    delta_internal_energy+=(double)local.Grain_DeltaInternalEnergyDrag;
+#endif
+#if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (32|64))
+    delta_internal_energy+=(double)local.Grain_DeltaInternalEnergyHeating;
+#endif
+    double dU=-Mass_j*wt*delta_internal_energy,dU_pred=dU;
+#ifdef CBE_DUST_PHASE_TRANSFER
+    if(local.cbe_phase_source) {
+        const double exchanged_ke=Mass_j*wt*local.Grain_PhaseKineticEnergy;
+        const double half_a2inv=0.5/(All.cf_atime*All.cf_atime);
+        dU+=exchanged_ke-half_a2inv*dke_phase-delta_gas_mass*CellP[j].InternalEnergy;
+        dU_pred+=exchanged_ke-half_a2inv*dke_phase_pred-delta_gas_mass*CellP[j].InternalEnergyPred;
     }
+#endif
+    if(dU!=0) Kokkos::atomic_add(&CellP[j].InternalEnergy,(MyDouble)(dU/Mass_j_new));
+    if(dU_pred!=0) Kokkos::atomic_add(&CellP[j].InternalEnergyPred,(MyDouble)(dU_pred/Mass_j_new));
 #endif
 }
 

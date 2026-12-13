@@ -232,8 +232,11 @@ extern int GlobFlag;
 extern char DumpFlag;
 extern int NeedToWakeupParticles;
 extern int NeedToWakeupParticles_local;
-extern unsigned char *WakeupDirty;   /*!< process_wake_ups superset index (UVM, MaxPart): when WakeupDirtyValid, set for every i<NumPart with P[i].wakeup!=0 (false positives allowed). P[i].wakeup stays authoritative. */
-extern int WakeupDirtyValid;         /*!< 0 => WakeupDirty stale (index remap / init); next process_wake_ups rebuilds from P[]. */
+extern unsigned char *WakeupDirty;      /*!< process_wake_ups superset index (UVM, MaxPart): when WakeupDirtyValid, set for every i<NumPart with P[i].wakeup!=0 (false positives allowed). P[i].wakeup stays authoritative. */
+extern unsigned int  *WakeupDirtyBlock; /*!< coarse 4096-particle block bitmap over WakeupDirty (UVM, ceil(MaxPart/4096)): nonzero iff any particle in the block may have WakeupDirty[i]!=0. */
+extern int           *WakeupDirtyBlockQueue; /*!< compact queue of dirty block IDs (UVM, 2+WakeupDirtyBlockQueueCap ints: [0]=count, [1]=overflow, [2..]=block IDs); sized to ceil(MaxPart/4096) so every block fits without overflow. */
+extern int            WakeupDirtyBlockQueueCap; /*!< allocated block-ID capacity of WakeupDirtyBlockQueue (= ceil(MaxPart/4096)). */
+extern int WakeupDirtyValid;            /*!< 0 => WakeupDirty/WakeupDirtyBlock/Queue stale (index remap / init); next process_wake_ups rebuilds from P[]. */
 
 extern int NumPart;		/*!< number of particles on the LOCAL processor */
 extern int N_gas;		/*!< number of gas particles on the LOCAL processor  */
@@ -637,6 +640,7 @@ enum iofields
   IO_SFR,
   IO_AGE,
   IO_GRAINSIZE,
+  IO_GRAIN_COMPOSITION,
   IO_DUST_TO_GAS, 
   IO_GRAINTYPE,
   IO_HSMS,
@@ -721,6 +725,8 @@ enum iofields
   IO_EOS_RECENT_YIELD_MEMORY,
   IO_EOS_STRENGTH_FRACTION,
   IO_CBE_MOMENTS,
+  IO_CBE_GAS_MOMENTS,
+  IO_CBE_RAD_MOMENTS,
   IO_EOSCOMP,
   IO_EOSPHASE,
   IO_PARTVEL,
@@ -777,6 +783,14 @@ enum iofields
   IO_DAMAGE_POROSITY_ACTVCRACKS,  /* Grady-Kipp active-crack radius */
   IO_DAMAGE_POROSITY_FLAWSPERMASS, /* tensile flaws per unit mass of the element's body */
   IO_FLUIDTYPE,
+#ifdef GALSF_RESOLVEDISM
+  IO_SINGLE_STAR_DRAWN_MASS,      /* single stars: drawn IMF mass [Msun] */
+  IO_SINGLE_STAR_BIRTH_Z,         /* single stars: total metallicity at birth */
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+  IO_SINGLE_STAR_BIRTH_DENSITY,   /* single stars: gas density of the parent cell at birth */
+#endif
+#endif
+  IO_SPAWNED_EJECTA_ORIGIN,
   IO_LASTENTRY			/* This should be kept - it signals the end of the list */
 };
 
@@ -1008,6 +1022,6 @@ extern struct extNODE
 }
  *Extnodes, *Extnodes_base;
 
-
+extern int g_tree_update_host_below_default_intmax; /* 1 iff TreeUpdateHostBelowActive was defaulted to INT_MAX in begrun.cc (not user-set) */
 
 #endif  /* ALLVARS_H  - please do not put anything below this line */

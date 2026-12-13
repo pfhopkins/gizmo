@@ -140,6 +140,7 @@ TMP_WRAP_Z_S(x,y,z,sign);} /* note the ORDER MATTERS here for shearing boxes: Y-
    core/proto.h. Plain C++ linkage matches core/proto.h. */
 void        gizmo_request_controlled_stop(int code, const char *reason,
                                           const char *file, int line, const char *func);
+[[noreturn]] void gizmo_clean_exit(int status);
 [[noreturn]] void gizmo_fatal_hard_exit_reviewed(int code, const char *reason,
                                             const char *file, int line, const char *func);
 
@@ -232,6 +233,16 @@ void        gizmo_request_controlled_stop(int code, const char *reason,
    host post-kernel error check sees the failure and routes to controlled-stop. */
 #if defined(__CUDA_ARCH__)
 #define GIZMO_GPU_DEVICE_TRAP() asm volatile("trap;")
+#elif defined(__HIP_DEVICE_COMPILE__) && __HIP_DEVICE_COMPILE__
+/* On AMD ROCm/HIP, __builtin_trap() emits `s_trap 2`, which triggers an
+   unrecoverable async HSA queue abort (HSA_STATUS_ERROR_EXCEPTION 0x1016)
+   before Kokkos::fence() returns, swallowing GPU printf output and preventing
+   gizmo_gpu_check_last_error() from reading gizmo_gpu_err_sentinel.
+   __builtin_amdgcn_endpgm() emits `s_endpgm`, terminating the wavefront
+   immediately without fall-through while still flushing device printf and
+   letting the host post-fence check read gizmo_gpu_err_sentinel and route
+   the recorded device endrun through controlled-stop. */
+#define GIZMO_GPU_DEVICE_TRAP() __builtin_amdgcn_endpgm()
 #else
 #define GIZMO_GPU_DEVICE_TRAP() __builtin_trap()
 #endif
@@ -249,7 +260,7 @@ void        gizmo_request_controlled_stop(int code, const char *reason,
    exactly once.  */
 #define endrun(x) do { \
     int gizmo_endrun_code = (x); \
-    if(gizmo_endrun_code == 0) { MPI_Finalize(); exit(0); } \
+    if(gizmo_endrun_code == 0) { gizmo_clean_exit(0); } \
     else { \
         char termbuf[MAX_PATH_BUFFERSIZE_TOUSE]; \
         snprintf(termbuf, MAX_PATH_BUFFERSIZE_TOUSE, "ENDRUN issued on task=%d, function '%s()', file '%s', line %d: error level %d", ThisTask, __FUNCTION__, __FILE__, __LINE__, gizmo_endrun_code); \

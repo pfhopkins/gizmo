@@ -148,6 +148,15 @@ int particle_staging_acquire(struct ParticleStagingBatch *batch, int capacity);
 
 /* Release them. A zero-initialised or already-released batch is left alone. */
 void particle_staging_release(struct ParticleStagingBatch *batch);
+int  particle_staging_pool_trim_if_idle(void);
+int  hydro_substep_dev_pool_trim_if_idle(void);
+int  nlr_mode_a_hbm_mirror_trim_if_idle(void);
+int  transport_substep_kick_pool_trim_if_idle(void);
+int  transport_substep_geom_pool_trim_if_idle(void);
+int  gpu_let_install_ring_trim_if_idle(void);
+
+/* Release the persistent pinned particle-staging pool before Kokkos::finalize(). */
+void particle_staging_pool_release(void);
 
 /* Gather pp[idx[0..n)] (and the cells of the gas among them) into the compact buffers
  * and copy them to the device. The particle arrays are passed in rather than taken
@@ -168,9 +177,26 @@ int particle_staging_gather(struct ParticleStagingBatch *batch, const int *idx, 
                             struct particle_data *pp, struct gas_cell_data *cell);
 
 /* Copy the compact buffers back from the device and scatter them into the same arrays
- * the gather read. Threaded for the same reason. */
-void particle_staging_scatter(struct ParticleStagingBatch *batch,
+ * the gather read. Threaded for the same reason. Returns 1 on confirmed completion
+ * and unpack, 0 on transfer refusal after confirming device quiescence (requests a
+ * controlled stop). A fence failure where completion is unknown exits fail-fast. */
+int  particle_staging_scatter(struct ParticleStagingBatch *batch,
                               struct particle_data *pp, struct gas_cell_data *cell);
+
+/* Split host/async-DMA staging helpers for double-buffered host-GPU pipelining (reuses the
+ * primary batch's single device allocation with a second pinned host buffer, zero extra HBM).
+ * Requires primary's host buffers to be pinned; retained across calls only up to an explicit
+ * pinned-memory budget. h2d_async/d2h_async return 1 on success, 0 if submission threw. */
+int  particle_staging_acquire_host_partner(const struct ParticleStagingBatch *primary,
+                                           int capacity,
+                                           struct ParticleStagingBatch *partner);
+void particle_staging_release_host_partner(struct ParticleStagingBatch *partner);
+int  particle_staging_pack_host(struct ParticleStagingBatch *batch, const int *idx, int n,
+                                struct particle_data *pp, struct gas_cell_data *cell);
+int  particle_staging_h2d_async(struct ParticleStagingBatch *batch);
+int  particle_staging_d2h_async(struct ParticleStagingBatch *batch);
+void particle_staging_unpack_host(struct ParticleStagingBatch *batch,
+                                  struct particle_data *pp, struct gas_cell_data *cell);
 
 /* Device-visible mirror of the drift and gravitational-kick tables.
  *
@@ -212,16 +238,30 @@ void gpu_particles_arena_release(void);
  * gpu_particles_arena.cc for what is chosen and why. Passing 0 leaves the allocation with
  * whatever placement the runtime would give it. */
 void *gpu_particles_uvm_alloc(size_t nbytes, const char *label, size_t particle_arena_bytes);
+/* Variant that zeroes only [zero_from, nbytes) when explicit zeroing is needed (e.g. during
+ * resize_migrate_uvm, which immediately copies [0, zero_from) from the old buffer). On
+ * GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY bulk buffers, preserves demand-zeroed mmap untouched. */
+void *gpu_particles_uvm_alloc_zero_tail(size_t nbytes, size_t zero_from, const char *label, size_t particle_arena_bytes);
 
 /* Release a buffer from gpu_particles_uvm_alloc. Paired with it so a capacity change can hold
  * the old and the new buffer at once and roll back cleanly. NULL is a no-op. */
 void gpu_particles_uvm_free(void *ptr);
+
+/* Copy `nbytes` between two live buffers from gpu_particles_uvm_alloc on the GPU when both are
+ * confirmed device-preferred on a discrete GPU (full HBM bandwidth instead of host XNACK copy).
+ * Returns 1 if the device completed the copy, 0 if the caller should run its host copy. */
+int gpu_particles_uvm_copy_bytes(void *dst, const void *src, size_t nbytes);
 
 /* Accessors. Return NULL / 0 when arena is not currently held. */
 struct particle_data *gpu_particles_arena_P(void);
 struct gas_cell_data *gpu_particles_arena_CellP(void);
 int gpu_particles_arena_capacity(void);
 int gpu_particles_arena_valid(void);
+int gizmo_gpu_memory_is_host_coherent(void);
+
+/* Live-range async prefetch to device HBM on discrete HIP after bulk host writes. */
+void gpu_particles_arena_prefetch_range_to_device(int start, int count, int include_cellp);
+void gpu_particles_arena_prefetch_to_device(void);
 
 #ifdef __cplusplus
 }

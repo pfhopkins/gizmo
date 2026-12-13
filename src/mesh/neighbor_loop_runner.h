@@ -354,6 +354,7 @@ enum class ModeBEvalOMP : int {
 struct NeighborLoopDeviceContextBase {
     struct particle_data *P;
     struct gas_cell_data *CellP;
+    struct particle_data *P_write = nullptr;   /* canonical live P when P/CellP point to a read-only HBM mirror */
     int                   num_total;
 
     /* Set by a Spec's populate_device_context when it could not obtain one of
@@ -363,6 +364,11 @@ struct NeighborLoopDeviceContextBase {
      * hook cannot do that itself, because it does not know which dispatch
      * path is executing it. */
     int populate_failed = 0;
+
+    /* Set to 1 by the runner on host-walker (Mode B) calls that never launch a
+     * device kernel; Specs may stage their per-call context buffers in plain
+     * host memory instead of SharedSpace when this is set. */
+    int host_only = 0;
 
     /* Path-correct accessor for particle Type. Reads through the ctx's own
      * P pointer (Mode A: arena-resident P_gpu; Mode B: request-driven local
@@ -514,12 +520,74 @@ template <typename Spec>
 struct nlr_spec_has_modeb_eval_omp<
     Spec, std::void_t<decltype(Spec::modeb_eval_omp)>> : std::true_type {};
 
+template <typename Spec, typename = void>
+struct nlr_spec_modeb_envelope_iter_cache : std::false_type {};
+
+template <typename Spec>
+struct nlr_spec_modeb_envelope_iter_cache<
+    Spec, std::enable_if_t<Spec::modeb_envelope_iter_cache>> : std::true_type {};
+
+template <typename Spec>
+inline constexpr bool nlr_spec_modeb_envelope_iter_cache_v =
+    nlr_spec_modeb_envelope_iter_cache<Spec>::value;
+
 template <typename Spec>
 constexpr ModeBEvalOMP nlr_spec_modeb_eval_omp() {
     static_assert(nlr_spec_has_modeb_eval_omp<Spec>::value,
                   "every Spec declares its eval tier; a loop is never serialised by omission");
     return Spec::modeb_eval_omp;
 }
+
+/* Opt-in Mode-B Round-0 self-evaluation overlap: always permitted for
+ * BitwiseReadonly Specs, and also for EpsilonAtomic Specs (e.g. HydroForceSpec)
+ * whose j-writes are write-only atomics and declare modeb_allow_self_overlap = true. */
+template <typename Spec, typename = void>
+struct nlr_spec_modeb_allow_self_overlap_opt : std::false_type {};
+
+template <typename Spec>
+struct nlr_spec_modeb_allow_self_overlap_opt<
+    Spec, std::enable_if_t<Spec::modeb_allow_self_overlap>> : std::true_type {};
+
+template <typename Spec>
+inline constexpr bool nlr_spec_modeb_allow_self_overlap_v =
+    (nlr_spec_modeb_eval_omp<Spec>() == ModeBEvalOMP::BitwiseReadonly) ||
+    nlr_spec_modeb_allow_self_overlap_opt<Spec>::value;
+
+/* Opt-in Mode-A read-only HBM gas mirror: when true and particle storage is
+ * confirmed host-resident on a GPU build (CUDA system memory or confirmed HOST
+ * managed placement), run_mode_a may stage the live gas slices of P[] and CellP[]
+ * into device HBM for the duration of the pair kernel while keeping ctx.P_write
+ * bound to canonical P[] for any side-channel particle writes (e.g. wakeup). */
+enum class ModeAHbmMirrorPatch : int {
+    Full           = 0,  /* refresh both P[] and CellP[] slices into HBM */
+    MhdCgIter      = 1,  /* reuse P[] and CellP[] in HBM; patch only MHD-CG between-iter fields */
+    KeepPCopyCellP = 2,  /* reuse P[] in HBM (unchanged since grad_iter=0); stream CellP[] only */
+};
+
+template <typename Spec, typename = void>
+struct nlr_spec_mode_a_hbm_ro_mirror : std::false_type {};
+
+template <typename Spec>
+struct nlr_spec_mode_a_hbm_ro_mirror<
+    Spec, std::enable_if_t<Spec::mode_a_hbm_ro_mirror>> : std::true_type {};
+
+template <typename Spec>
+inline constexpr bool nlr_spec_mode_a_hbm_ro_mirror_v =
+    nlr_spec_mode_a_hbm_ro_mirror<Spec>::value;
+
+template <typename Spec, typename = void>
+struct nlr_spec_mode_a_hbm_mirror_patch {
+    static constexpr ModeAHbmMirrorPatch value = ModeAHbmMirrorPatch::Full;
+};
+
+template <typename Spec>
+struct nlr_spec_mode_a_hbm_mirror_patch<Spec, std::void_t<decltype(Spec::mode_a_hbm_mirror_patch)>> {
+    static constexpr ModeAHbmMirrorPatch value = Spec::mode_a_hbm_mirror_patch;
+};
+
+template <typename Spec>
+inline constexpr ModeAHbmMirrorPatch nlr_spec_mode_a_hbm_mirror_patch_v =
+    nlr_spec_mode_a_hbm_mirror_patch<Spec>::value;
 
 /* ============================================================================
  * ModeAPairAssignment — how a Mode-A pair kernel divides one CSR row.
@@ -652,6 +720,56 @@ struct nlr_spec_writes_neighbour_motion<Spec, std::void_t<decltype(Spec::writes_
 template <typename Spec>
 constexpr bool nlr_spec_writes_neighbour_motion_v = nlr_spec_writes_neighbour_motion<Spec>::value;
 
+/* Optional Spec::marks_motion_targets_inline: when true alongside
+ * writes_neighbour_motion, pair_kernel calls gx_motion_target_mark itself only
+ * on neighbours whose velocity actually changed, so the runner skips blind
+ * pre-kernel marking of every candidate. */
+template <typename Spec, typename = void>
+struct nlr_spec_marks_motion_targets_inline : std::false_type {};
+template <typename Spec>
+struct nlr_spec_marks_motion_targets_inline<Spec, std::void_t<decltype(Spec::marks_motion_targets_inline)>>
+    : std::integral_constant<bool, Spec::marks_motion_targets_inline> {};
+template <typename Spec>
+constexpr bool nlr_spec_marks_motion_targets_inline_v = nlr_spec_marks_motion_targets_inline<Spec>::value;
+
+/* Optional Spec::modeb_omp_work_per_active: work-weight multiplier per active
+ * for Mode-B OpenMP admission on heavy all-types loops (e.g. sink walks). */
+template <typename Spec, typename = void>
+struct nlr_spec_modeb_omp_work_per_active_trait : std::integral_constant<int, 1> {};
+template <typename Spec>
+struct nlr_spec_modeb_omp_work_per_active_trait<Spec, std::void_t<decltype(Spec::modeb_omp_work_per_active)>>
+    : std::integral_constant<int, (Spec::modeb_omp_work_per_active > 1 ? Spec::modeb_omp_work_per_active : 1)> {};
+template <typename Spec>
+constexpr int nlr_spec_modeb_omp_work_per_active_v = nlr_spec_modeb_omp_work_per_active_trait<Spec>::value;
+
+/* Optional Mode-D device-mirror lifecycle hooks on Spec (e.g. DensitySpec's
+ * compact HBM gas neighbor cache): prepare once when Mode D enters, scatter-
+ * patch after every nlr_record_and_drift batch, and clear on Mode D -> Mode B
+ * mid-call handover. */
+template <typename Spec, typename = void>
+struct nlr_spec_has_mode_d_prepare : std::false_type {};
+template <typename Spec>
+struct nlr_spec_has_mode_d_prepare<Spec, std::void_t<decltype(Spec::mode_d_prepare(
+    std::declval<typename Spec::DeviceContext&>(), std::declval<int>()))>> : std::true_type {};
+template <typename Spec>
+constexpr bool nlr_spec_has_mode_d_prepare_v = nlr_spec_has_mode_d_prepare<Spec>::value;
+
+template <typename Spec, typename = void>
+struct nlr_spec_has_mode_d_on_drifted : std::false_type {};
+template <typename Spec>
+struct nlr_spec_has_mode_d_on_drifted<Spec, std::void_t<decltype(Spec::mode_d_on_drifted(
+    std::declval<const typename Spec::DeviceContext&>(), std::declval<const int*>(), std::declval<int>()))>> : std::true_type {};
+template <typename Spec>
+constexpr bool nlr_spec_has_mode_d_on_drifted_v = nlr_spec_has_mode_d_on_drifted<Spec>::value;
+
+template <typename Spec, typename = void>
+struct nlr_spec_has_mode_d_release : std::false_type {};
+template <typename Spec>
+struct nlr_spec_has_mode_d_release<Spec, std::void_t<decltype(Spec::mode_d_release(
+    std::declval<typename Spec::DeviceContext&>()))>> : std::true_type {};
+template <typename Spec>
+constexpr bool nlr_spec_has_mode_d_release_v = nlr_spec_has_mode_d_release<Spec>::value;
+
 /* Whether the pair kernel never takes a neighbour's mass to zero or below.  A fused
  * device walk tests a candidate's type, position and mass; type and position come
  * from the leaf mirror, which is exact for every loop because no pair kernel writes
@@ -780,6 +898,132 @@ struct nlr_spec_writeback_writes_only_own_particle<Spec, std::void_t<decltype(Sp
 template <typename Spec>
 constexpr bool nlr_spec_writeback_writes_only_own_particle_v = nlr_spec_writeback_writes_only_own_particle<Spec>::value;
 
+/* Optional Spec device-direct writeback hook for Mode A:
+ *
+ *   static bool device_writeback_enabled(const neighbor_loop_args& args, int num_active);
+ *   static void apply_active_writeback_device(const neighbor_loop_args& args,
+ *                                             const int *d_active_chunk,
+ *                                             int chunk_offset,
+ *                                             int chunk_count,
+ *                                             const AccumData *d_accums,
+ *                                             struct particle_data *P_canon,
+ *                                             struct gas_cell_data *CellP_canon);
+ *
+ * When a Spec supplies both hooks and device_writeback_enabled(args, N) returns
+ * true on a GPU backend, run_mode_a keeps d_accums in Device HBM (no host/pinned
+ * accum mirror and no D2H streaming), invokes apply_active_writeback_device() on
+ * each chunk with canonical P_canon/CellP_canon (never a read-only HBM mirror),
+ * and fences before d_accums is reused or freed. Requires
+ * writeback_writes_only_own_particle = true. */
+template <typename Spec, typename = void>
+struct nlr_spec_has_device_writeback : std::false_type {};
+template <typename Spec>
+struct nlr_spec_has_device_writeback<
+    Spec,
+    std::void_t<
+        decltype(Spec::device_writeback_enabled(
+            std::declval<const neighbor_loop_args&>(), 0)),
+        decltype(Spec::apply_active_writeback_device(
+            std::declval<const neighbor_loop_args&>(),
+            std::declval<const int *>(), 0, 0,
+            std::declval<const typename Spec::AccumData *>(),
+            std::declval<struct particle_data *>(),
+            std::declval<struct gas_cell_data *>()))>>
+    : std::true_type {};
+template <typename Spec>
+constexpr bool nlr_spec_has_device_writeback_v = nlr_spec_has_device_writeback<Spec>::value;
+
+/* Optional Spec device-direct iterative writeback hook for Mode D:
+ *
+ *   static bool device_iterative_writeback_enabled(const neighbor_loop_args& args, int num_active);
+ *   static int  apply_active_writeback_iterative_device(
+ *                   const neighbor_loop_args& args,
+ *                   const DeviceContext& ctx,
+ *                   const int *d_index,
+ *                   const AccumData *d_accum,
+ *                   const double *d_radius,
+ *                   const IterScratch *d_scratch,
+ *                   const int *d_still_iterating,
+ *                   int n_all);
+ *
+ * When supplied and enabled in nlr_mode_d_iteration_end() with in-place device-readable
+ * particle storage, finalized slots (d_still_iterating == nullptr || d_still_iterating[s] == 0)
+ * are written directly into canonical HBM particle/cell storage on device with zero D2H of
+ * accum/radius/scratch. Return codes:
+ *   > 0 : converged slots finalized on device (caller marks them written back and skips their D2H);
+ *     0 : declined before modifying particle state (caller falls back to standard D2H + host writeback);
+ *   < 0 : fatal finalize failure after device launch (controlled stop already requested). */
+template <typename Spec, typename = void>
+struct nlr_spec_has_device_iterative_writeback : std::false_type {};
+template <typename Spec>
+struct nlr_spec_has_device_iterative_writeback<
+    Spec,
+    std::void_t<
+        decltype(Spec::device_iterative_writeback_enabled(
+            std::declval<const neighbor_loop_args&>(), 0)),
+        decltype(Spec::apply_active_writeback_iterative_device(
+            std::declval<const neighbor_loop_args&>(),
+            std::declval<const typename Spec::DeviceContext&>(),
+            std::declval<const int *>(),
+            std::declval<const typename Spec::AccumData *>(),
+            std::declval<const double *>(),
+            std::declval<const typename Spec::IterScratch *>(),
+            std::declval<const int *>(),
+            0))>>
+    : std::true_type {};
+template <typename Spec>
+constexpr bool nlr_spec_has_device_iterative_writeback_v =
+    nlr_spec_has_device_iterative_writeback<Spec>::value;
+
+/* Optional device-callable search_radius hook for Mode D:
+ *   KOKKOS_INLINE_FUNCTION static double search_radius_device(
+ *       const DeviceContext& ctx, int active_slot, int i, const CallScalars& cs);
+ * When present on a device-iterating Spec with in-place device-readable particle storage,
+ * NlrIterDriver skips the host search_radius pass and nlr_mode_d_iteration_begin seeds
+ * L.iter_slot_radius directly on the GPU. */
+template <typename Spec, typename = void>
+struct nlr_spec_has_search_radius_device : std::false_type {};
+template <typename Spec>
+struct nlr_spec_has_search_radius_device<
+    Spec,
+    std::void_t<decltype(Spec::search_radius_device(
+        std::declval<const typename Spec::DeviceContext&>(),
+        0, 0,
+        std::declval<const typename Spec::CallScalars&>()))>>
+    : std::true_type {};
+template <typename Spec>
+constexpr bool nlr_spec_has_search_radius_device_v =
+    nlr_spec_has_search_radius_device<Spec>::value;
+
+/* Optional host writeback preparation hook invoked once on the host thread before any
+ * parallel apply_active_writeback[_iterative] loop, allowing Specs that normally finalize
+ * directly on device to lazily allocate host Aux buffers only when host writeback runs.
+ * Returns bool (true if host writeback buffers are ready, false on OOM with controlled stop). */
+template <typename Spec, typename = void>
+struct nlr_spec_has_prepare_host_writeback : std::false_type {};
+template <typename Spec>
+struct nlr_spec_has_prepare_host_writeback<
+    Spec,
+    std::void_t<decltype(static_cast<bool>(Spec::prepare_host_writeback(
+        std::declval<const neighbor_loop_args&>(), 0)))>>
+    : std::true_type {};
+template <typename Spec>
+constexpr bool nlr_spec_has_prepare_host_writeback_v =
+    nlr_spec_has_prepare_host_writeback<Spec>::value;
+
+/* Optional Spec::after_iter_host_parallel_safe: Spec::after_iter writes nothing
+ * outside this active's own per-active scratch / radius / slot / particle i fields
+ * and performs no cross-active reads/writes. When true, the host-side iterative
+ * runner evaluates after_iter across OpenMP threads above the particle-loop
+ * threshold and compacts active_set deterministically in slot order. */
+template <typename Spec, typename = void>
+struct nlr_spec_after_iter_host_parallel_safe : std::false_type {};
+template <typename Spec>
+struct nlr_spec_after_iter_host_parallel_safe<Spec, std::void_t<decltype(Spec::after_iter_host_parallel_safe)>>
+    : std::integral_constant<bool, Spec::after_iter_host_parallel_safe> {};
+template <typename Spec>
+constexpr bool nlr_spec_after_iter_host_parallel_safe_v = nlr_spec_after_iter_host_parallel_safe<Spec>::value;
+
 /* RAII cleanup guard for the runner's DeviceContext. Construct one right
  * after Spec::populate_device_context returns; destruction at function exit
  * (any path) conditionally invokes Spec::cleanup_device_context if the Spec
@@ -865,6 +1109,82 @@ struct nlr_spec_mode_a_rebuild_csr_every_iter<
 template <typename Spec>
 constexpr bool nlr_spec_mode_a_rebuild_csr_every_iter_v =
     nlr_spec_mode_a_rebuild_csr_every_iter<Spec>::value;
+
+/* Explicit opt-in traits for the cross-call Mode-B symmetric neighborhood cache
+ * (NlrModeBSymStepCache, neighbor_loop_runner.cc). Audited symmetric Specs opt in
+ * as producers and/or consumers; consumer-only Specs read cached lists in read-only
+ * mode and invalidate the cache on scope exit via RAII. */
+template <typename Spec, typename = void>
+struct nlr_spec_modeb_sym_step_cache_producer : std::false_type {};
+
+template <typename Spec>
+struct nlr_spec_modeb_sym_step_cache_producer<
+    Spec, std::void_t<decltype(Spec::mode_b_sym_step_cache_producer)>>
+    : std::integral_constant<bool, Spec::mode_b_sym_step_cache_producer> {};
+
+template <typename Spec>
+constexpr bool nlr_spec_modeb_sym_step_cache_producer_v =
+    nlr_spec_modeb_sym_step_cache_producer<Spec>::value;
+
+template <typename Spec, typename = void>
+struct nlr_spec_modeb_sym_step_cache_consumer : std::false_type {};
+
+template <typename Spec>
+struct nlr_spec_modeb_sym_step_cache_consumer<
+    Spec, std::void_t<decltype(Spec::mode_b_sym_step_cache_consumer)>>
+    : std::integral_constant<bool, Spec::mode_b_sym_step_cache_consumer> {};
+
+template <typename Spec>
+constexpr bool nlr_spec_modeb_sym_step_cache_consumer_v =
+    nlr_spec_modeb_sym_step_cache_consumer<Spec>::value;
+
+template <typename Spec, typename = void>
+struct nlr_spec_modeb_sym_step_cache_topology_invariant : std::false_type {};
+
+template <typename Spec>
+struct nlr_spec_modeb_sym_step_cache_topology_invariant<
+    Spec, std::void_t<decltype(Spec::mode_b_sym_step_cache_topology_invariant)>>
+    : std::integral_constant<bool, Spec::mode_b_sym_step_cache_topology_invariant> {};
+
+template <typename Spec>
+constexpr bool nlr_spec_modeb_sym_step_cache_topology_invariant_v =
+    nlr_spec_modeb_sym_step_cache_topology_invariant<Spec>::value;
+
+template <typename Spec, typename = void>
+struct nlr_spec_modeb_sym_step_cache_policy {
+    static constexpr mode_b_radius_policy_t value = Spec::radius_policy;
+};
+
+template <typename Spec>
+struct nlr_spec_modeb_sym_step_cache_policy<
+    Spec, std::void_t<decltype(Spec::mode_b_sym_step_cache_policy)>> {
+    static constexpr mode_b_radius_policy_t value = Spec::mode_b_sym_step_cache_policy;
+};
+
+template <typename Spec>
+constexpr mode_b_radius_policy_t nlr_spec_modeb_sym_step_cache_policy_v =
+    nlr_spec_modeb_sym_step_cache_policy<Spec>::value;
+
+/* Optional per-iteration active-filter hook for iterative multi-mode Specs
+ * (e.g. MechFBSpec, where a superset of stars shares one CSR/cache across
+ * 3-6 modes, while sparse modes activate only a small fraction of stars).
+ * Signature: static bool is_active_for_iter(const neighbor_loop_args_iterative&, int i, int iter_index); */
+struct neighbor_loop_args_iterative;
+template <typename Spec, typename = void>
+struct nlr_spec_has_is_active_for_iter : std::false_type {};
+
+template <typename Spec>
+struct nlr_spec_has_is_active_for_iter<
+    Spec,
+    std::void_t<decltype(Spec::is_active_for_iter(
+        std::declval<const neighbor_loop_args_iterative&>(),
+        int{},
+        int{}))>>
+    : std::true_type {};
+
+template <typename Spec>
+constexpr bool nlr_spec_has_is_active_for_iter_v =
+    nlr_spec_has_is_active_for_iter<Spec>::value;
 
 /* ============================================================================
  * Iteration driver contract
@@ -1367,6 +1687,9 @@ struct neighbor_loop_args {
     const int *active_call_slot;
     void  *aux;                  /* spec-defined POD for per-active side arrays;
                                   * recover the typed pointer with nlr_aux<Spec>(args). */
+    const struct ghost_compact_record *extra_ghost_record = nullptr;
+                                 /* Optional sidecar values refreshed into a live
+                                  * iterative Mode-A ghost pool before device staging. */
     double ghost_safety_factor;  /* caller fills via gizmo_ghost_safety_factor()
                                   * unconditionally; runner uses ONLY on paths
                                   * that call gizmo_request_filtered_ghost_import. */
@@ -1398,6 +1721,12 @@ struct neighbor_loop_args {
                                   * to enforce coherent Mode A/B across all
                                   * corridor consumers — cellcorrections/gradients/
                                   * hydro_force as they are runner-ported). */
+    bool global_active_known_nonempty = false;
+                                 /* Collective-symmetric caller guarantee that at least
+                                  * one rank has num_active > 0. When dispatch_override
+                                  * forces Mode B, lets the runner skip its redundant
+                                  * global-zero-active Allreduce while keeping the
+                                  * exact same non-empty execution path. */
 };
 
 /* Effective neighbor-type mask for a non-iterative run_neighbor_loop call:
@@ -1433,6 +1762,9 @@ nlr_effective_neighbor_type_mask(const neighbor_loop_args& args,
 struct neighbor_loop_args_iterative : neighbor_loop_args {
     NlrSubgroup *subgroups;          /* host array, length num_subgroups */
     int          num_subgroups;      /* >= 1; caller short-circuits if 0 globally */
+    /* Optional output flag (nullptr = ignored): set true iff the call ran to
+     * completion and executed final writeback for every subgroup with actives. */
+    bool        *completed_out;
 };
 
 /* ============================================================================
@@ -1783,12 +2115,18 @@ struct NlrIterDriver {
      * current active_set position. Compaction (Converged-slot removal) NEVER
      * rewrites old row identity; rebuild creates a new lookup and discards
      * the old one. */
-    bool                              arena_acquired      = false;
-    bool                              ghost_import_done   = false;     /* Mode A only; cleaned in destructor */
+    bool                              arena_acquired       = false;
+    bool                              ghost_import_done    = false;     /* Mode A only; cleaned in destructor */
+    bool                              radii_active_on_host = false;     /* true on Mode B / Mode D where device never reads radii_uvm / active_set_uvm */
+    bool                              host_radii_seeded    = true;      /* false when Mode D will seed L.iter_slot_radius directly on device */
     std::vector<gpu_neighbor_list_t>  mode_a_cached_gnl;             /* [num_subgroups] */
     std::vector<int    *>             mode_a_csr_offset_lookup;      /* [num_subgroups][num_active_local]; UVM */
     std::vector<double *>             mode_a_csr_buffered_h;         /* [num_subgroups][num_active_local]; UVM */
     std::vector<bool>                 mode_a_csr_valid;              /* [num_subgroups] */
+    typename Spec::ActiveData        *mode_a_d_actives;              /* single staging buffer reused across serial Mode A subgroups/iters */
+    int                               mode_a_d_actives_cap;
+    int                              *mode_a_iter_slots;             /* single filtered per-iter active-slot buffer (is_active_for_iter) */
+    int                               mode_a_iter_slots_cap;
 
 
 
@@ -1802,7 +2140,9 @@ struct NlrIterDriver {
      *   - DOES NOT touch ctx (path-dependent init via initialize_device_context_*).
      * Definition in mesh/neighbor_loop_runner.cc. */
     explicit NlrIterDriver(neighbor_loop_args_iterative& a,
-                           const typename Spec::CallScalars& s);
+                           const typename Spec::CallScalars& s,
+                           bool device_radii_active = true,
+                           bool skip_host_radii_seed = false);
 
     /* Destructor frees all UVM allocations + cleans DeviceContext IF
      * ctx_initialized. */
@@ -2158,13 +2498,10 @@ struct NlrQueryEnvelope {
      * reply merge sums them). n_nodes==0 = broadcast query (full local walk on
      * the receiver: uncovered-policy loops). */
     int        n_nodes;
-    /* Reserved, always zero. Holds the wire slot of a removed Mode-B probe
-     * flag. Kept so sizeof(NlrQueryEnvelope) is unchanged: the envelope size
-     * divides All.CommChunkSize to set the streaming round boundary, and round
-     * boundaries fix the order in which replies merge into accums_out. Dropping
-     * the field would therefore shift floating-point summation order at large
-     * active counts. Reuse this slot before growing the envelope. */
-    int        reserved_wire_padding;
+    /* Receiver-side cache key slot (>= 0 for cached queries; -1 otherwise).
+     * 64-bit so (particle_or_subgroup_slot << 12) | chunk_idx supports up to
+     * 4096 chunks per peer without truncating large particle indices. */
+    int64_t    cache_slot;
     int        NodeList[NODELISTLENGTH];
     ActiveData active;
 };

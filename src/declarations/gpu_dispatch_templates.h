@@ -36,6 +36,33 @@ inline void gizmo_gpu_kernel_launch(const char *tag, int N, F&& f, int batch_sta
     gizmo_gpu_check_last_error(tag, N, batch_start);
 }
 
+/* Host-dynamic sibling of gizmo_gpu_kernel_launch for variable-work per-item
+ * loops (neighbor walks, hydro/transport pair loops): on Kokkos::OpenMP uses
+ * dynamic scheduling when use_dynamic is true and runs serially without
+ * OpenMP team overhead when false (tiny-N); on CUDA/HIP/Serial delegates
+ * unchanged to gizmo_gpu_kernel_launch. */
+template<typename F>
+inline void gizmo_gpu_kernel_launch_host_dynamic(const char *tag, int N, bool use_dynamic, F&& f, int batch_start = -1)
+{
+#ifdef KOKKOS_ENABLE_OPENMP
+    if constexpr (std::is_same_v<Kokkos::DefaultExecutionSpace, Kokkos::OpenMP>) {
+        if(N <= 0) {return;}
+        if(use_dynamic) {
+            Kokkos::parallel_for(tag,
+                Kokkos::RangePolicy<Kokkos::OpenMP, Kokkos::Schedule<Kokkos::Dynamic>>(0, N),
+                std::forward<F>(f));
+            Kokkos::fence();
+            gizmo_gpu_check_last_error(tag, N, batch_start);
+        } else {
+            for(int i = 0; i < N; i++) {f(i);}
+        }
+        return;
+    }
+#endif
+    (void)use_dynamic;
+    gizmo_gpu_kernel_launch(tag, N, std::forward<F>(f), batch_start);
+}
+
 
 /* Sibling of gizmo_gpu_kernel_launch for a kernel that also counts something: the functor takes
  * (i, int &count) and increments count; the total over all items is returned. */
@@ -110,6 +137,40 @@ inline int gizmo_gpu_bounded_team_size_max(const F& f)
     Kokkos::TeamPolicy<Kokkos::LaunchBounds<MaxLanes, 1> > probe(1, 1, 1);
     const int hw = probe.team_size_max(f, Kokkos::ParallelForTag());
     return (hw < MaxLanes) ? hw : MaxLanes;
+}
+
+template<int MaxLanes, typename F>
+inline void gizmo_gpu_bounded_team_vec_kernel_launch(const char *tag, int league, int team_size, int vec_len, F&& f)
+{
+    Kokkos::TeamPolicy<Kokkos::LaunchBounds<MaxLanes, 1> > policy(league, team_size, vec_len);
+    Kokkos::parallel_for(tag, policy, std::forward<F>(f));
+    Kokkos::fence();
+    gizmo_gpu_check_last_error(tag, league, -1);
+}
+
+template<int MaxLanes, typename F>
+inline int gizmo_gpu_bounded_team_vec_size_max(const F& f, int vec_len)
+{
+    Kokkos::TeamPolicy<Kokkos::LaunchBounds<MaxLanes, 1> > probe(1, 1, vec_len);
+    const int hw = probe.team_size_max(f, Kokkos::ParallelForTag());
+    const int cap = (vec_len > 0) ? (MaxLanes / vec_len) : MaxLanes;
+    return (hw < cap) ? hw : cap;
+}
+
+template<typename F>
+inline void gizmo_gpu_team_vec_kernel_launch(const char *tag, int league, int team_size, int vec_len, F&& f)
+{
+    Kokkos::TeamPolicy<> policy(league, team_size, vec_len);
+    Kokkos::parallel_for(tag, policy, std::forward<F>(f));
+    Kokkos::fence();
+    gizmo_gpu_check_last_error(tag, league, -1);
+}
+
+template<typename F>
+inline int gizmo_gpu_team_vec_size_max(const F& f, int vec_len)
+{
+    Kokkos::TeamPolicy<> probe(1, 1, vec_len);
+    return probe.team_size_max(f, Kokkos::ParallelForTag());
 }
 
 /* The same pair for a kernel whose teams ask for level-0 scratch.  The bound is asked of a probe
@@ -228,6 +289,7 @@ struct GizmoGpuEvent {
         const cudaError_t last = cudaGetLastError();
         return (last == cudaSuccess || last == cudaErrorNotReady) ? GIZMO_GPU_EVENT_NOT_READY : GIZMO_GPU_EVENT_ERROR;
     }
+    int synchronize() const {return (event && cudaEventSynchronize(event) != cudaSuccess) ? 1 : 0;}
     void destroy() {if(event) {cudaEventDestroy(event); event = nullptr;}}
     int create_timed() {return (cudaEventCreate(&event) == cudaSuccess) ? 0 : 1;}
     static int error_pending() {return cudaPeekAtLastError() != cudaSuccess;}
@@ -245,6 +307,7 @@ struct GizmoGpuEvent {
         const hipError_t last = hipGetLastError();
         return (last == hipSuccess || last == hipErrorNotReady) ? GIZMO_GPU_EVENT_NOT_READY : GIZMO_GPU_EVENT_ERROR;
     }
+    int synchronize() const {return (event && hipEventSynchronize(event) != hipSuccess) ? 1 : 0;}
     void destroy() {if(event) {(void) hipEventDestroy(event); event = nullptr;}}
     int create_timed() {return (hipEventCreate(&event) == hipSuccess) ? 0 : 1;}
     static int error_pending() {return hipPeekAtLastError() != hipSuccess;}
@@ -255,6 +318,7 @@ struct GizmoGpuEvent {
     int create() {return 0;}
     int record(const Kokkos::DefaultExecutionSpace &) {return 0;}
     int query() const {return GIZMO_GPU_EVENT_COMPLETE;}
+    int synchronize() const {return 0;}
     void destroy() {}
     int create_timed() {return 0;}
     static int error_pending() {return 0;}

@@ -200,21 +200,33 @@ void nuclear_parent_routine(void)
   if(gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, N_active)) {
     GIZMO_GPU_ENSURE_ALL_FRESH(); /* device nuclear network reads All mirrors; tiny-N CPU path reads host All directly */
     static const int GPU_BURN_BATCH_SIZE = 32768;
+    const int in_place = gizmo_particle_storage_device_reads_in_place();
 
     int batch_cap = (N_active < GPU_BURN_BATCH_SIZE) ? N_active : GPU_BURN_BATCH_SIZE;
-    struct particle_data *compact_P    = (struct particle_data *) gizmo_gpu_alloc_shared((size_t) batch_cap * sizeof(struct particle_data), NULL);
-    struct gas_cell_data *compact_Cell = (struct gas_cell_data *) gizmo_gpu_alloc_shared((size_t) batch_cap * sizeof(struct gas_cell_data), NULL);
-    if(!compact_P || !compact_Cell) {
+    int *burn_map = NULL;
+    struct particle_data *compact_P    = NULL;
+    struct gas_cell_data *compact_Cell = NULL;
+    int buffers_ready = 1;
+    if(in_place) {
+        burn_map = (int *) gizmo_gpu_alloc_shared((size_t) N_active * sizeof(int), NULL);
+        if(burn_map) {memcpy(burn_map, burn_indices.data(), (size_t) N_active * sizeof(int));} else {buffers_ready = 0;}
+    } else {
+        compact_P    = (struct particle_data *) gizmo_gpu_alloc_shared((size_t) batch_cap * sizeof(struct particle_data), NULL);
+        compact_Cell = (struct gas_cell_data *) gizmo_gpu_alloc_shared((size_t) batch_cap * sizeof(struct gas_cell_data), NULL);
+        if(!compact_P || !compact_Cell) {buffers_ready = 0;}
+    }
+    if(!buffers_ready) {
         /* No batch buffers means this rank burns nothing this step. The count is
          * zeroed rather than returning, so the loop below runs zero batches and
          * any collective past it is still reached by every rank. */
         char msg[256];
+        const size_t wanted = in_place ? ((size_t) N_active * sizeof(int))
+                                       : ((size_t) batch_cap * (sizeof(struct particle_data) + sizeof(struct gas_cell_data)));
         snprintf(msg, sizeof(msg),
                  "nuclear burning: could not stage a batch of %d cells (%.1f MB); "
                  "no burning is applied on this rank",
                  batch_cap,
-                 (double)((size_t) batch_cap * (sizeof(struct particle_data)
-                                                + sizeof(struct gas_cell_data))) / (1024.0 * 1024.0));
+                 (double) wanted / (1024.0 * 1024.0));
         gizmo_request_controlled_stop(7720, msg, __FILE__, __LINE__, __FUNCTION__);
         N_active = 0;
     }
@@ -223,36 +235,43 @@ void nuclear_parent_routine(void)
         int batch_n = N_active - batch_start;
         if (batch_n > GPU_BURN_BATCH_SIZE) batch_n = GPU_BURN_BATCH_SIZE;
 
-        /* Gather + fixup */
-        for (int j = 0; j < batch_n; j++) {
-            compact_P[j]    = P[burn_indices[batch_start + j]];
-            compact_Cell[j] = CellP[burn_indices[batch_start + j]];
-            nuclear_fixup_mass_fractions(j, compact_P, compact_Cell);
+        struct particle_data *kp = in_place ? P : compact_P;
+        struct gas_cell_data *kc = in_place ? CellP : compact_Cell;
+        const int *kmap = in_place ? burn_map + batch_start : NULL;
+
+        if (!in_place) {
+            /* Gather + fixup */
+            for (int j = 0; j < batch_n; j++) {
+                compact_P[j]    = P[burn_indices[batch_start + j]];
+                compact_Cell[j] = CellP[burn_indices[batch_start + j]];
+                nuclear_fixup_mass_fractions(j, compact_P, compact_Cell);
+            }
         }
 
         /* GPU dispatch */
-        {
-            struct particle_data *kp = compact_P;
-            struct gas_cell_data *kc = compact_Cell;
-            gizmo_gpu_kernel_launch("nuclear_burn", batch_n, KOKKOS_LAMBDA(int j) {
-                if (kp[j].Type != 0 || kc[j].Mass <= 0) return;
-                struct nuclear_input  in  = pack_nuclear_input(j, kp, kc);
-                if (in.dt <= 0) return;
-                struct nuclear_output out;
-                int ierr = CallNuclearNetwork(&in, &out);
-                if (ierr == 0) { unpack_nuclear_output(j, &out, kp, kc); }
-            }, batch_start);
-        }
+        gizmo_gpu_kernel_launch("nuclear_burn", batch_n, KOKKOS_LAMBDA(int jslot) {
+            const int j = kmap ? kmap[jslot] : jslot;
+            if (kmap) { nuclear_fixup_mass_fractions(j, kp, kc); }
+            if (kp[j].Type != 0 || kc[j].Mass <= 0) return;
+            struct nuclear_input  in  = pack_nuclear_input(j, kp, kc);
+            if (in.dt <= 0) return;
+            struct nuclear_output out;
+            int ierr = CallNuclearNetwork(&in, &out);
+            if (ierr == 0) { unpack_nuclear_output(j, &out, kp, kc); }
+        }, batch_start);
 
         /* Scatter */
-        for (int j = 0; j < batch_n; j++) {
-            int i = burn_indices[batch_start + j];
-            CellP[i] = compact_Cell[j];
-            P[i]     = compact_P[j];
+        if (!in_place) {
+            for (int j = 0; j < batch_n; j++) {
+                int i = burn_indices[batch_start + j];
+                CellP[i] = compact_Cell[j];
+                P[i]     = compact_P[j];
+            }
         }
     }
-    gpu_particles_arena_invalidate(); /* host P/CellP scattered; arena stale */
+    gpu_particles_arena_invalidate(); /* host P/CellP scattered or written in place; arena stale */
 
+    if(burn_map)     {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(burn_map);}
     if(compact_Cell) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_Cell);}
     if(compact_P)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_P);}
 

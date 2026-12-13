@@ -35,6 +35,7 @@
 #ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
 
 #include "../mesh/neighbor_loop_runner.h"
+#include "../core/wakeup_sidecar.h"
 #include "../mesh/mode_b_local_walker.h"   /* MODE_B_SEARCH_*, MODE_B_RADIUS_* */
 #include "ags_functions.h"                /* ags_return_*soft_P, ags_invert_nvt_for_faces */
 /* NOTE: caller TUs must include "../mesh/kernel.h" before this header.
@@ -150,7 +151,7 @@ struct AgsDensityDeviceContext : NeighborLoopDeviceContextBase {
     int                     *need_wakeup_uvm;    /* UVM, single int.
                                                   * Sticky across all iters
                                                   * of one runner call. */
-    unsigned char           *wakeup_dirty_base;  /* WakeupDirty sidecar base (global UVM); populate sets from WakeupDirty */
+    WakeupDirtyDeviceView    wakeup_dirty;       /* 2-level + queue wakeup dirty sidecar (global UVM) */
 };
 
 /* Active-particle state passed into the pair body. `pos` and `h_search`
@@ -205,7 +206,8 @@ static void ags_density_pair_kernel_body(const AgsDensityActiveState& active,
                                           struct gas_cell_data*        neighbor_cell,
                                           AgsDensityAccumData&         accum,
                                           int*                         need_wakeup,
-                                          unsigned char*               wakeup_dirty_slot)
+                                          const WakeupDirtyDeviceView& wakeup_dirty,
+                                          int                          neighbor_idx)
 {
     /* neighbor_cell is read for gas neighbors (CellP[j].VelPred); never
      * written. nullptr for non-gas neighbors and skipped via the
@@ -292,7 +294,7 @@ static void ags_density_pair_kernel_body(const AgsDensityActiveState& active,
             const int wakeup_val = wakeup_flag_from_timebin(active.TimeBin);
             Kokkos::atomic_max(&neighbor_particle.wakeup, wakeup_val);
             if(need_wakeup) { Kokkos::atomic_or(need_wakeup, 1); }
-            if(wakeup_dirty_slot) { *wakeup_dirty_slot = 1; }   /* dirty-sidecar mark (byte store; race-benign) */
+            wakeup_sidecar_mark_device(wakeup_dirty, neighbor_idx);
         }
 #endif
 
@@ -329,6 +331,7 @@ struct AgsDensitySpec {
     static constexpr bool keeps_neighbour_mass_positive = true;   /* its only neighbour writes are the wakeup flags */
     static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::EpsilonAtomic; /* EpsilonAtomic: only j-writes are gated atomic_max(wakeup)+atomic_or(need_wakeup), both order-invariant, no read-back */
     static constexpr bool writeback_writes_only_own_particle = true;   /* the writeback writes nothing: after_iter writes the active's own P[i] fields */
+    static constexpr bool after_iter_host_parallel_safe      = true;   /* after_iter touches only this active's own P[i]/scratch/radius */
 
     /* search_mode is ONEWAY: the legacy ags_density CSR builder used
      * NGB_SEARCH_ONEWAY, and the pair predicate is one-way (r < h_i only —
@@ -388,7 +391,8 @@ struct AgsDensitySpec {
         struct particle_data *neighbor_particle;
         struct gas_cell_data *neighbor_cell;     /* nullptr for non-gas / when no CellP */
         int                  *need_wakeup;       /* shared scratch in ctx */
-        unsigned char        *wakeup_dirty_slot; /* &WakeupDirty[j] */
+        WakeupDirtyDeviceView wakeup_dirty;
+        int                   neighbor_idx;
     };
 
     /* Empty Aux — the Spec contract requires the typedef but ags_density
@@ -449,6 +453,18 @@ struct AgsDensitySpec {
         if(!((1 << t) & (ADAPTIVE_GRAVSOFT_FORALL))) { return 0; }
 #endif
 
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+        const volatile int is_rad_packet = CBE_INTEGRATOR_RAD_DOES_TYPE(t);
+        if(is_rad_packet) { return CBE_INTEGRATOR_RADIATION_PARTICLETYPES; }
+#endif
+#ifdef CBE_INTEGRATOR_OWN_MESH
+        const volatile int is_massive_cbe = CBE_INTEGRATOR_MASSIVE_DOES_TYPE(t);
+        if(is_massive_cbe) { return (1 << t); }
+#endif
+#if defined(CBE_INTEGRATOR) && defined(DM_SIDM)
+        if((1 << t) & (DM_SIDM)) { return DM_SIDM; }
+#endif
+
 #ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
         if(!((1 << t) & (ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION))) {
             return ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION;
@@ -471,7 +487,7 @@ struct AgsDensitySpec {
         }
 #endif
 
-#ifdef DM_SIDM
+#if !defined(CBE_INTEGRATOR) && defined(DM_SIDM)
         if((1 << t) & (DM_SIDM)) { return DM_SIDM; }
 #endif
 
@@ -525,7 +541,8 @@ struct AgsDensitySpec {
         neighbor.neighbor_particle = &dctx.P[j];
         neighbor.neighbor_cell     = (dctx.CellP && dctx.P[j].Type == 0) ? &dctx.CellP[j] : nullptr;
         neighbor.need_wakeup       = dctx.need_wakeup_uvm;
-        neighbor.wakeup_dirty_slot = dctx.wakeup_dirty_base ? &dctx.wakeup_dirty_base[j] : nullptr;
+        neighbor.wakeup_dirty      = dctx.wakeup_dirty;
+        neighbor.neighbor_idx      = j;
         return neighbor;
     }
 
@@ -550,7 +567,8 @@ struct AgsDensitySpec {
                                       neighbor.neighbor_cell,
                                       accum,
                                       neighbor.need_wakeup,
-                                      neighbor.wakeup_dirty_slot);
+                                      neighbor.wakeup_dirty,
+                                      neighbor.neighbor_idx);
     }
 
     /* NO-OP for AgsDensitySpec. after_iter writes post-processed per-iter

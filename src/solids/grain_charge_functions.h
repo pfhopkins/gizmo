@@ -30,7 +30,55 @@
 #ifndef GRAIN_CHARGE_FUNCTIONS_H
 #define GRAIN_CHARGE_FUNCTIONS_H
 
-#if defined(GRAIN_LORENTZFORCE) || defined(MHD_NON_IDEAL) || (defined(MHD_BATTERY_MECHANISMS) && (MHD_BATTERY_MECHANISMS & (4|8)))
+#if defined(GRAIN_LORENTZFORCE) || defined(MHD_NON_IDEAL) || defined(DO_FLUID_DRAG_CALCULATION_WITHBFIELDS) || (defined(MHD_BATTERY_MECHANISMS) && (MHD_BATTERY_MECHANISMS & (4|8)))
+
+KOKKOS_INLINE_FUNCTION
+double grain_charge_dynamics_fit(double grain_radius_cgs, double sound_speed_code,
+                                 double gamma_eff)
+{
+    if(!(grain_radius_cgs > 0) || !(sound_speed_code > 0)) return 0;
+    const double cs_cgs = sound_speed_code * UNIT_VEL_IN_CGS;
+    const double tau = grain_radius_cgs * (2.3 * PROTONMASS_CGS) * cs_cgs * cs_cgs
+                     / (gamma_eff * ELECTRONCHARGE_CGS * ELECTRONCHARGE_CGS);
+    double charge = -DMAX(1.0 / (1.0 + sqrt(1.0e-3 / tau)), 2.5 * tau);
+    if(isnan(charge) || charge >= 0) charge=0;
+    return charge;
+}
+
+KOKKOS_INLINE_FUNCTION
+double grain_charge_to_mass_code(double charge_e, double grain_radius_cgs,
+                                 double grain_internal_density_cgs)
+{
+    const double radius_code = grain_radius_cgs / UNIT_LENGTH_IN_CGS;
+    const double density_code = grain_internal_density_cgs / UNIT_DENSITY_IN_CGS;
+    const double grain_mass_code = (4.0 * M_PI / 3.0) * radius_code * radius_code
+                                 * radius_code * density_code;
+    if(!(grain_mass_code > 0)) return 0;
+    double units = UNIT_B_IN_GAUSS * (ELECTRONCHARGE_CGS / C_LIGHT_CGS)
+                 * UNIT_VEL_IN_CGS / UNIT_MASS_IN_CGS;
+    units /= UNIT_VEL_IN_CGS / UNIT_TIME_IN_CGS;
+    return charge_e * units / grain_mass_code;
+}
+
+#ifdef GRAIN_FLUID
+KOKKOS_INLINE_FUNCTION
+double grain_dynamics_charge_to_mass(double grain_radius_cgs, double sound_speed_code,
+                                     double gamma_eff)
+{
+    double q_over_m = grain_charge_to_mass_code(
+        grain_charge_dynamics_fit(grain_radius_cgs, sound_speed_code, gamma_eff),
+        grain_radius_cgs, All.Grain_Internal_Density);
+#ifdef GRAIN_RDI_TESTPROBLEM
+    if(All.Grain_Charge_Parameter != 0) {
+        q_over_m = -All.Grain_Charge_Parameter /
+            ((All.Grain_Internal_Density / UNIT_DENSITY_IN_CGS) *
+             (All.Grain_Size_Max / UNIT_LENGTH_IN_CGS)) *
+            pow(All.Grain_Size_Max / grain_radius_cgs, 2);
+    }
+#endif
+    return q_over_m;
+}
+#endif
 
 /* --------------------------------------------------------------------------
  * Equilibrium grain charge Z (signed, in units of e). Lifted from the inline

@@ -28,18 +28,11 @@
 /* function for allocating temp BH data struc needed for feedback routines*/
 void sink_start(void)
 {
-    int i, Nbh;
-
-    /* count the num BHs on this task */
-    N_active_loc_Sink=0;
-    for (int i : ActiveParticleList)
-    {
-        if(sink_isactive(i))
-        {
-            P[i].IndexMapToTempStruc = N_active_loc_Sink;         /* allows access via SinkTempInfo[P[i].IndexMapToTempStruc] */
-            N_active_loc_Sink++;                     /* N_active_loc_Sink now set for BH routines */
-        }
-    }
+    const long n_act = (long) ActiveParticleList.size();
+    const int *act = ActiveParticleList.data();
+    auto is_act_sink = [act](long k) { return sink_isactive(act[k]) != 0; };
+    GizmoOrderedSelection sel;
+    N_active_loc_Sink = (int) sel.count(n_act, HOST_THREAD_BOOKKEEPING, is_act_sink);
 
     /* allocate the sink temp struct, plus one spare row past the active ones: sink_tempinfo_index() routes a sink
        holding a stale index there, so no active sink's row is touched before the run stops */
@@ -47,14 +40,14 @@ void sink_start(void)
 
     memset( &SinkTempInfo[0], 0, (N_active_loc_Sink+1) * sizeof(struct sink_temp_particle_data) );
 
-    Nbh=0;
-    for (int i : ActiveParticleList)
+    if(N_active_loc_Sink > 0)
     {
-        if(sink_isactive(i))
-        {
-            SinkTempInfo[Nbh].index = i;               /* only meaningful field set here */
-            Nbh++;
-        }
+        sel.fill(is_act_sink, [act](long k, long out) {
+            const int i = act[k];
+            P[i].IndexMapToTempStruc = (int) out; /* allows access via SinkTempInfo[P[i].IndexMapToTempStruc] */
+            SinkTempInfo[out].index = i;          /* only meaningful field set here */
+            return false;
+        });
     }
 
     /* all future loops can now take the following form:
@@ -111,10 +104,13 @@ void sink_end(void)
                 medd += TimeBin_Sink_Medd[bin];
             }
         }
-        MPI_Reduce(&mass_holes, &total_mass_holes, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
-        MPI_Reduce(&mass_real, &total_mass_real, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
-        MPI_Reduce(&mdot, &total_mdot, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
-        MPI_Reduce(&medd, &total_mdoteddington, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+        double loc_sink[4] = {mass_holes, mass_real, mdot, medd};
+        double glob_sink[4] = {0, 0, 0, 0};
+        MPI_Reduce(loc_sink, glob_sink, 4, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+        total_mass_holes = glob_sink[0];
+        total_mass_real = glob_sink[1];
+        total_mdot = glob_sink[2];
+        total_mdoteddington = glob_sink[3];
         if((ThisTask == 0) && (total_mdot > 0) && (total_mass_real > 0))
         {
             /* convert to solar masses per yr */
@@ -122,7 +118,7 @@ void sink_end(void)
             total_mdoteddington *= 1.0 / (sink_eddington_mdot(1) * All.TotSinks);
             fprintf(FdSinks, "%.16g %d %g %g %g %g %g\n", All.Time, All.TotSinks, total_mass_holes, total_mdot, mdot_in_msun_per_year, total_mass_real, total_mdoteddington);
         }
-        fflush(FdSinks);
+        if(ThisTask == 0) {fflush(FdSinks);}
 #ifdef OUTPUT_SINK_ACCRETION_HIST
         fflush(FdSinkSwallowDetails);
 #endif

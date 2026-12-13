@@ -56,6 +56,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <exception>
+#include <string>
 
 #include <Kokkos_Core.hpp>
 
@@ -66,12 +68,32 @@
 #include "gpu_gravity_tree.h"
 #include "forcetree.h"
 
+/* Pre-allocated labels for Kokkos launches/fences so host OOM cannot throw while
+ * constructing a temporary std::string and unwind past forcetree.cc's collective stop poll. */
+static const std::string g_lbl_nx_thread("nx_thread");
+static const std::string g_lbl_nx_writeback_aos("nx_writeback_aos");
+static const std::string g_lbl_nx_fence("nx_thread_fence");
+static const std::string g_lbl_nx_recover("nx_thread_recover");
+
+static int nx_handle_exception(const char *stage, const char *detail)
+{
+    try {
+        Kokkos::fence(g_lbl_nx_recover);
+    } catch(...) {
+        gizmo_fatal_hard_exit_reviewed(90000074, "gpu_nextnode_thread: recovery fence failed",
+                                       __FILE__, __LINE__, __FUNCTION__);
+    }
+    fprintf(stderr, "[gpu_nextnode_thread] %s exception on rank %d: %s\n",
+            stage ? stage : "unknown", ThisTask, detail ? detail : "unknown");
+    fflush(stderr);
+    return 1;
+}
+
 
 extern "C" int gpu_nextnode_thread(void)
 {
     GIZMO_TIMER_FUNCTION();
     if(Numnodestree <= 0) {return 0;}
-    GIZMO_GPU_ENSURE_ALL_FRESH();
 
     int n         = Numnodestree;
     int tree_base = All.TreeNodeIndexBase;
@@ -104,10 +126,11 @@ extern "C" int gpu_nextnode_thread(void)
     int          *nextnode_soa= soa->nextnode;
     int          *aux_soa     = soa->nextnode_aux;
 
-
     {
         GIZMO_TIMER_SCOPE("nx_thread");
-        Kokkos::parallel_for("nx_thread", n, KOKKOS_LAMBDA(int k) {
+    try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+        Kokkos::parallel_for(g_lbl_nx_thread, n, KOKKOS_LAMBDA(int k) {
             /* k is the SoA index (0..n).  Internal-node id = tree_base + k. */
             long base = (long)k * 8;
             /* Find first non-empty sun. */
@@ -163,10 +186,14 @@ extern "C" int gpu_nextnode_thread(void)
                 prev_pos = next_pos;
             }
         });
-        Kokkos::fence();
-        gizmo_gpu_check_last_error("nx_thread", n);
+        Kokkos::fence(g_lbl_nx_fence);
+    } catch(const std::exception &e) {
+        return nx_handle_exception("nx_thread", e.what());
+    } catch(...) {
+        return nx_handle_exception("nx_thread", "unknown");
     }
-
+    if(gizmo_gpu_check_last_error("nx_thread", n) != 0) {return 1;}
+    }
 
     /* Nextnode[] aliases soa->nextnode_aux (same UVM buffer).
      * Internal-node Nodes[].u.d.nextnode writeback runs on the
@@ -174,11 +201,17 @@ extern "C" int gpu_nextnode_thread(void)
     struct NODE *Nodes_uvm = Nodes_base;
     {
         GIZMO_TIMER_SCOPE("nx_writeback_aos");
-        Kokkos::parallel_for("nx_writeback_aos", n, KOKKOS_LAMBDA(int k) {
+    try {
+        Kokkos::parallel_for(g_lbl_nx_writeback_aos, n, KOKKOS_LAMBDA(int k) {
             Nodes_uvm[k].u.d.nextnode = nextnode_soa[k];
         });
-        Kokkos::fence();
-        gizmo_gpu_check_last_error("nx_writeback_aos", n);
+        Kokkos::fence(g_lbl_nx_fence);
+    } catch(const std::exception &e) {
+        return nx_handle_exception("nx_writeback_aos", e.what());
+    } catch(...) {
+        return nx_handle_exception("nx_writeback_aos", "unknown");
+    }
+    if(gizmo_gpu_check_last_error("nx_writeback_aos", n) != 0) {return 1;}
     }
 
     return 0;

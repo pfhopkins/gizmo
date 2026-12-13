@@ -57,10 +57,9 @@ static inline void gizmo_density_prep_ghosts(double safety)
     move_particles(gizmo_host_ti_current());
     double t_drift = timediff(t0, my_second());
     cpu_charge_child(CPU_DENSMISC, t_drift);   /* charged when its span ends (see cpu_charge) */
-    double t1 = my_second();
+    double t1 = my_second(); double child0_gi = CPU_ChildCharged;
     ghost_exchange(safety);
-    double t_ghost = timediff(t1, my_second());
-    cpu_charge_child(CPU_GHOSTIMPORT, t_ghost);
+    cpu_charge_child(CPU_GHOSTIMPORT, cpu_minus_children(timediff(t1, my_second()), child0_gi));
 }
 
 /* gizmo_request_filtered_ghost_import — drift + caller-list ghost import.
@@ -137,12 +136,11 @@ static inline void gizmo_request_filtered_ghost_import(const char *caller_name,
         j_radius_scale
     };
 
-    double t1 = my_second();
+    double t1 = my_second(); double child0_gi = CPU_ChildCharged;
     ghost_exchange_run(&sp);
-    double t_ghost = timediff(t1, my_second());
+    cpu_charge_child(CPU_GHOSTIMPORT, cpu_minus_children(timediff(t1, my_second()), child0_gi));
     free(qh);
     free(qpos);
-    cpu_charge_child(CPU_GHOSTIMPORT, t_ghost);
 }
 
 /* gizmo_request_filtered_ghost_import_fresh — collective-safe variant.
@@ -187,10 +185,9 @@ static inline void gizmo_hydro_density_prep_ghosts(double safety)
     move_particles(gizmo_host_ti_current());
     double t_drift = timediff(t0, my_second());
     cpu_charge_child(CPU_DENSMISC, t_drift);   /* charged when its span ends (see cpu_charge) */
-    double t1 = my_second();
+    double t1 = my_second(); double child0_gi = CPU_ChildCharged;
     ghost_exchange_hydro_oneway(safety);
-    double t_ghost = timediff(t1, my_second());
-    cpu_charge_child(CPU_GHOSTIMPORT, t_ghost);
+    cpu_charge_child(CPU_GHOSTIMPORT, cpu_minus_children(timediff(t1, my_second()), child0_gi));
 }
 
 /* Fresh broad downstream-handoff import after the runner-based density()
@@ -220,9 +217,9 @@ static inline void gizmo_hydro_density_prep_ghosts(double safety)
 static inline void gizmo_hydro_density_import_ghosts_fresh_no_drift(double safety)
 {
     ghost_exchange_cleanup();
-    double t0 = my_second();
+    double t0 = my_second(); double child0_gi = CPU_ChildCharged;
     ghost_exchange_hydro_oneway(safety);
-    cpu_charge_child(CPU_GHOSTIMPORT, timediff(t0, my_second()));
+    cpu_charge_child(CPU_GHOSTIMPORT, cpu_minus_children(timediff(t0, my_second()), child0_gi));
 }
 
 /* Corridor/subcycle-INTERNAL shared-topology build (no direct consumer
@@ -247,7 +244,8 @@ static inline void gizmo_hydro_density_import_ghosts_fresh_no_drift(double safet
    So on Mode B the ghost exchange + CSR build are pure dead work — skipped
    here; only the active-index list is built. */
 static inline void gizmo_gradients_prep_symlist(double safety, double search_fac, bool is_mode_b, int keep_for_substeps,
-                                                gpu_neighbor_list_t *keep_device)   /* the list's device copy, for device consumers; or NULL */
+                                                gpu_neighbor_list_t *keep_device,   /* the list's device copy, for device consumers; or NULL */
+                                                int copy_host_neighbors = 1)
 {
     /* active-index allocation (persists across gradients + hydro; used by the
        request-driven Mode B walkers as their active list) */
@@ -293,21 +291,21 @@ static inline void gizmo_gradients_prep_symlist(double safety, double search_fac
     if(gizmo_sym_any_active_global && NTask > 1) {
         double t_refresh = my_second();
         ghost_exchange_cleanup();
-        const double t_gi_symm = my_second();
-        gizmo_hydro_corridor_import_gas_ghosts(safety); /* active gas, or all gas on an MG step */
+        const double t_gi_symm = my_second(); const double child0_gi_symm = CPU_ChildCharged;
+        gizmo_hydro_corridor_import_gas_ghosts(safety, /*allow_compact=*/1); /* active gas, or all gas on an MG step */
         /* Corridor SYMMETRIC import. Charged to its own import sub-row: leaving it
          * in the caller's residual hid it in misc_hydro, which is where the
          * `ghost import` row lost most of its meaning.  The charge starts after the
          * teardown of the previous import so both corridor sites measure the same
          * span. */
-        cpu_charge_child(CPU_GHOSTIMPORT_SYMM, timediff(t_gi_symm, my_second()));
+        cpu_charge_child(CPU_GHOSTIMPORT_SYMM, cpu_minus_children(timediff(t_gi_symm, my_second()), child0_gi_symm));
         if(ThisTask == 0) {PRINT_STATUS("Ghost refresh before gradients (%.4f s)", timediff(t_refresh, my_second()));}
     }
 
     /* build the symmetric CSR list (max(h_i,h_j) search radius) */
     double t_sym = my_second();
     gpu_build_symmetric_neighbor_list(P, NumPart, gizmo_sym_active_indices, gizmo_sym_num_active, &gizmo_sym_neighbor_list, search_fac,
-                                      keep_for_substeps, keep_device);
+                                      keep_for_substeps, keep_device, copy_host_neighbors);
     if(ThisTask == 0) {PRINT_STATUS("Symmetric neighbor list: %d active, %lld pairs (%.4f s)",
                                     gizmo_sym_num_active, (long long)gizmo_sym_neighbor_list.total_pairs, timediff(t_sym, my_second()));}
 }
@@ -320,7 +318,8 @@ static inline void gizmo_gradients_prep_symlist(double safety, double search_fac
    when no rank had active gas in prep — no work in either direction. The
    size-1 backstop symlist from prep stays valid for the (no-op) kernels. */
 static inline void gizmo_gradients_refresh_symlist(double safety, double search_fac, bool is_mode_b, int keep_for_substeps,
-                                                   gpu_neighbor_list_t *keep_device)   /* as for gizmo_gradients_prep_symlist */
+                                                   gpu_neighbor_list_t *keep_device,   /* as for gizmo_gradients_prep_symlist */
+                                                   int copy_host_neighbors = 1)
 {
     if(!gizmo_sym_any_active_global) return;
     if(is_mode_b) {
@@ -331,11 +330,11 @@ static inline void gizmo_gradients_refresh_symlist(double safety, double search_
         double t_refresh = my_second();
         gizmo_sym_csr_free();
         ghost_exchange_cleanup();
-        const double t_gi_symm = my_second();
-        gizmo_hydro_corridor_import_gas_ghosts(safety); /* active gas, or all gas on an MG step */
-        cpu_charge_child(CPU_GHOSTIMPORT_SYMM, timediff(t_gi_symm, my_second()));
+        const double t_gi_symm = my_second(); const double child0_gi_symm = CPU_ChildCharged;
+        gizmo_hydro_corridor_import_gas_ghosts(safety, /*allow_compact=*/0); /* fail-closed full P+CellP re-import */
+        cpu_charge_child(CPU_GHOSTIMPORT_SYMM, cpu_minus_children(timediff(t_gi_symm, my_second()), child0_gi_symm));
         gpu_build_symmetric_neighbor_list(P, NumPart, gizmo_sym_active_indices, gizmo_sym_num_active, &gizmo_sym_neighbor_list, search_fac,
-                                          keep_for_substeps, keep_device);
+                                          keep_for_substeps, keep_device, copy_host_neighbors);
         if(ThisTask == 0) {PRINT_STATUS("Ghost refresh + CSR rebuild after gradients: %lld pairs (%.4f s)",
                                         (long long)gizmo_sym_neighbor_list.total_pairs, timediff(t_refresh, my_second()));}
     }

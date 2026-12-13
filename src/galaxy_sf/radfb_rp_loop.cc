@@ -28,11 +28,15 @@
  */
 
 #include <mpi.h>
+#include <new>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
 #include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include <Kokkos_Core.hpp>
 
 #include "../declarations/gpu_all_mirror.h"  /* MUST precede allvars.h: installs device-pass `#define All AllDeviceMirror` redirect before cell_data.h is parsed */
@@ -130,6 +134,22 @@ RadFBRPSpec::populate_call_scalars(const neighbor_loop_args& /*args*/)
  * args.aux->host_locals. cleanup frees it.
  * ========================================================================== */
 
+/* Persistent grow-only SharedSpace staging buffer up to an explicit retention cap (4 MiB):
+ * avoids per-step hipMallocManaged/hipFree churn on tiny/medium steps without parking
+ * large-step peaks permanently. Calls above the cap allocate/free per call. */
+static const size_t    RADFB_RP_LOCAL_RETAIN_MAX_BYTES = 4ULL * 1024ULL * 1024ULL;
+static RadFBRPLocalIn *s_radfb_local_in = nullptr;
+static int             s_radfb_local_in_cap = 0;
+
+void radfb_rp_release_persistent_buffers(void)
+{
+    if (s_radfb_local_in) {
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_radfb_local_in);
+        s_radfb_local_in = nullptr;
+    }
+    s_radfb_local_in_cap = 0;
+}
+
 void RadFBRPSpec::populate_device_context(const neighbor_loop_args& args,
                                            DeviceContext& ctx)
 {
@@ -141,8 +161,35 @@ void RadFBRPSpec::populate_device_context(const neighbor_loop_args& args,
         ctx.per_active_local = nullptr;
         return;
     }
-    RadFBRPLocalIn *uvm = (RadFBRPLocalIn *)
-        gizmo_gpu_alloc_shared((size_t) N * sizeof(RadFBRPLocalIn), NULL);
+    const size_t need_bytes = (size_t) N * sizeof(RadFBRPLocalIn);
+    RadFBRPLocalIn *uvm = nullptr;
+    if (ctx.host_only) {
+        uvm = new (std::nothrow) RadFBRPLocalIn[N];
+    } else if (need_bytes <= RADFB_RP_LOCAL_RETAIN_MAX_BYTES) {
+        if (N > s_radfb_local_in_cap || !s_radfb_local_in) {
+            if (s_radfb_local_in) {
+                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_radfb_local_in);
+                s_radfb_local_in = nullptr;
+                s_radfb_local_in_cap = 0;
+            }
+            const int max_retain = (int)(RADFB_RP_LOCAL_RETAIN_MAX_BYTES / sizeof(RadFBRPLocalIn));
+            int new_cap = (N < 256) ? 256 : N;
+            if (new_cap > max_retain) {new_cap = N;}
+            uvm = (RadFBRPLocalIn *) gizmo_gpu_alloc_shared((size_t) new_cap * sizeof(RadFBRPLocalIn), NULL);
+            if(!uvm && new_cap > N) {
+                new_cap = N;
+                uvm = (RadFBRPLocalIn *) gizmo_gpu_alloc_shared(need_bytes, NULL);
+            }
+            if(uvm) {
+                s_radfb_local_in = uvm;
+                s_radfb_local_in_cap = new_cap;
+            }
+        } else {
+            uvm = s_radfb_local_in;
+        }
+    } else {
+        uvm = (RadFBRPLocalIn *) gizmo_gpu_alloc_shared(need_bytes, NULL);
+    }
     if(!uvm) {
         ctx.per_active_local = nullptr;
         ctx.populate_failed = 1;
@@ -150,11 +197,11 @@ void RadFBRPSpec::populate_device_context(const neighbor_loop_args& args,
         snprintf(msg, sizeof(msg),
                  "radiation-pressure feedback: could not stage %d active sources (%.1f MB); "
                  "no momentum is deposited",
-                 N, (double)((size_t) N * sizeof(RadFBRPLocalIn)) / (1024.0 * 1024.0));
+                 N, (double) need_bytes / (1024.0 * 1024.0));
         gizmo_request_controlled_stop(7728, msg, __FILE__, __LINE__, __FUNCTION__);
         return;
     }
-    std::memcpy(uvm, aux->host_locals, N * sizeof(RadFBRPLocalIn));
+    std::memcpy(uvm, aux->host_locals, need_bytes);
     /* wt_sum field starts at 0 (carried through from radfb_rp_local_fill).
      * iter-0 kernels accumulate into accum.wt_sum; iter-0 after_iter stages
      * it into the source's own entry here before iter 1 dispatches. */
@@ -165,9 +212,12 @@ void RadFBRPSpec::cleanup_device_context(const neighbor_loop_args& /*args*/,
                                           DeviceContext& ctx)
 {
     if (ctx.per_active_local) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.per_active_local);
-        ctx.per_active_local = nullptr;
+        if (ctx.host_only) { delete[] ctx.per_active_local; }
+        else if (ctx.per_active_local != s_radfb_local_in) {
+            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.per_active_local);
+        }
     }
+    ctx.per_active_local = nullptr;
 }
 
 /* ============================================================================
@@ -513,29 +563,30 @@ void RadFBRPSpec::ghost_writeback_end(const neighbor_loop_args& args,
  *
  * Called on EVERY step, including those where nothing fired: a step with sources
  * available and none emitting is exactly what columns (2) and (3) exist to show, and
- * skipping it would leave the log silent on the case it was added to expose. Every
- * rank must reach the reduce, so both call sites are on paths every rank takes. */
-static void radfb_rp_write_momwinds_log(int num_firing_local)
+ * skipping it would leave the log silent on the case it was added to expose. The
+ * pre-work global firing count gates the post-work MPI_Reduce (quiet steps skip it
+ * because post-work totals are identically 0, while rank 0 still writes the census). */
+static void radfb_rp_write_momwinds_log(const double glob_pre[4], int ran_runner)
 {
-    double loc_tot[8] = {radfb_rp_log_n_checked,   (double) num_firing_local,
-                         radfb_rp_log_sum_radius,  radfb_rp_log_mom_supply,
-                         radfb_rp_log_n_touched,   radfb_rp_log_mom_coupled,
-                         radfb_rp_log_sum_v_kick,  radfb_rp_log_sum_taufac};
-    double glob_tot[8] = {0,0,0,0,0,0,0,0};
-    MPI_Reduce(loc_tot, glob_tot, 8, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    double glob_post[4] = {0.0, 0.0, 0.0, 0.0};
+    if (ran_runner) {
+        double loc_post[4] = {radfb_rp_log_n_touched, radfb_rp_log_mom_coupled,
+                              radfb_rp_log_sum_v_kick, radfb_rp_log_sum_taufac};
+        MPI_Reduce(loc_post, glob_post, 4, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    }
     if (ThisTask != 0) {return;}
 
-    const double n_checked  = glob_tot[0], n_firing    = glob_tot[1];
-    const double sum_radius = glob_tot[2], mom_supply  = glob_tot[3];
-    const double n_touched  = glob_tot[4], mom_coupled = glob_tot[5];
-    const double sum_v      = glob_tot[6];
+    const double n_checked  = glob_pre[0],  n_firing    = glob_pre[1];
+    const double sum_radius = glob_pre[2],  mom_supply  = glob_pre[3];
+    const double n_touched  = glob_post[0], mom_coupled = glob_post[1];
+    const double sum_v      = glob_post[2];
     const double avg_radius = sum_radius  / (MIN_REAL_NUMBER + n_firing);
     const double avg_v      = sum_v       / (MIN_REAL_NUMBER + n_touched);
-    const double avg_taufac = glob_tot[7] / (MIN_REAL_NUMBER + mom_coupled);
+    const double avg_taufac = glob_post[3] / (MIN_REAL_NUMBER + mom_coupled);
     fprintf(FdMomWinds, "%.16g %g %g %g %g %g %g %g %g \n",
             All.Time, n_checked, n_firing, n_touched, avg_radius,
             mom_supply, mom_coupled, avg_v, avg_taufac);
-    fflush(FdMomWinds);
+    if(All.HighestActiveTimeBin == All.HighestOccupiedTimeBin) {fflush(FdMomWinds);}
     PRINT_STATUS(" ..Nstars_checked=%g Nstars_firing=%g Ncells_pushed=%g <R_search>=%g (L/c)dt=%g dP_coupled=%g <dv_cell>=%g <dP_IR_offered/dP_single>=%g",
                  n_checked, n_firing, n_touched, avg_radius,
                  mom_supply, mom_coupled, avg_v, avg_taufac);
@@ -565,36 +616,91 @@ void radiation_pressure_winds_consolidated(void)
         if (HostAll->RP_Local_Momentum_Renormalization > 0)
         {
             const int num_active_global_in = (int)ActiveParticleList.size();
-            active_src.reserve(num_active_global_in);
-            host_locals.reserve(num_active_global_in);
-            for (int a = 0; a < num_active_global_in; a++) {
-                int i = ActiveParticleList[a];
-                RadFBRPLocalIn loc;
-                double radius_out;
-                if (is_galsf_stellar_candidate_type(P[i].Type, HostAll->ComovingIntegrationOn)) {
-                    radfb_rp_log_n_checked += 1.0;
-                }
-                if (radfb_rp_local_fill(i, P, CellP, &loc, &radius_out)) {
-                    active_src.push_back(i);
-                    host_locals.push_back(loc);
-                    radfb_rp_log_mom_supply += (double)loc.dE_over_c;
-#if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
-                    radfb_rp_log_mom_supply += (double)loc.jet_momentum_tocouple;
+            const int use_omp = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, num_active_global_in);
+            if (use_omp) {
+#ifdef _OPENMP
+                const int nthr = omp_get_max_threads();
+#else
+                const int nthr = 1;
 #endif
-                    radfb_rp_log_sum_radius += radius_out;
+                std::vector<std::vector<int>> t_src((size_t)nthr);
+                std::vector<std::vector<RadFBRPLocalIn>> t_loc((size_t)nthr);
+                double loc_checked = 0.0, loc_mom = 0.0, loc_rad = 0.0;
+#ifdef _OPENMP
+#pragma omp parallel num_threads(nthr) reduction(+:loc_checked, loc_mom, loc_rad)
+#endif
+                {
+#ifdef _OPENMP
+                    const int tid = omp_get_thread_num();
+#else
+                    const int tid = 0;
+#endif
+                    auto &my_src = t_src[(size_t)tid];
+                    auto &my_loc = t_loc[(size_t)tid];
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+                    for (int a = 0; a < num_active_global_in; a++) {
+                        const int i = ActiveParticleList[a];
+                        if (!is_galsf_stellar_candidate_type(P[i].Type, HostAll->ComovingIntegrationOn)) {continue;}
+                        loc_checked += 1.0;
+                        RadFBRPLocalIn loc;
+                        double radius_out;
+                        if (radfb_rp_local_fill(i, P, CellP, &loc, &radius_out)) {
+                            my_src.push_back(i);
+                            my_loc.push_back(loc);
+                            loc_mom += (double)loc.dE_over_c;
+#if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
+                            loc_mom += (double)loc.jet_momentum_tocouple;
+#endif
+                            loc_rad += radius_out;
+                        }
+                    }
+                }
+                radfb_rp_log_n_checked  += loc_checked;
+                radfb_rp_log_mom_supply += loc_mom;
+                radfb_rp_log_sum_radius += loc_rad;
+                size_t tot_s = 0;
+                for (int t = 0; t < nthr; t++) {tot_s += t_src[(size_t)t].size();}
+                active_src.reserve(tot_s);
+                host_locals.reserve(tot_s);
+                for (int t = 0; t < nthr; t++) {
+                    active_src.insert(active_src.end(), t_src[(size_t)t].begin(), t_src[(size_t)t].end());
+                    host_locals.insert(host_locals.end(), t_loc[(size_t)t].begin(), t_loc[(size_t)t].end());
+                }
+            } else {
+                active_src.reserve(num_active_global_in);
+                host_locals.reserve(num_active_global_in);
+                for (int a = 0; a < num_active_global_in; a++) {
+                    const int i = ActiveParticleList[a];
+                    if (!is_galsf_stellar_candidate_type(P[i].Type, HostAll->ComovingIntegrationOn)) {continue;}
+                    radfb_rp_log_n_checked += 1.0;
+                    RadFBRPLocalIn loc;
+                    double radius_out;
+                    if (radfb_rp_local_fill(i, P, CellP, &loc, &radius_out)) {
+                        active_src.push_back(i);
+                        host_locals.push_back(loc);
+                        radfb_rp_log_mom_supply += (double)loc.dE_over_c;
+#if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
+                        radfb_rp_log_mom_supply += (double)loc.jet_momentum_tocouple;
+#endif
+                        radfb_rp_log_sum_radius += radius_out;
+                    }
                 }
             }
         }
     }
     const int num_active = (int)active_src.size();
 
-    /* Collective-symmetry: every rank must enter the runner so MPI
-     * collectives inside (ghost_exchange, Allreduce, Alltoallv) stay in
-     * lockstep. The runner accepts num_active=0 as a no-op participant.
-     * Short-circuit ONLY if globally zero firing sources. */
-    int any_local = (num_active > 0) ? 1 : 0, any_active = 0;
-    MPI_Allreduce(&any_local, &any_active, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-    if (!any_active) {radfb_rp_write_momwinds_log(num_active); return;}
+    /* Collective-symmetry + pre-work log sums in one Allreduce: every rank
+     * agrees on global firing count (exact in IEEE-754 double up to 2^53).
+     * Short-circuit ONLY if globally zero firing sources, skipping both the
+     * runner and the post-work diagnostic Reduce (post-work totals are 0). */
+    const double loc_pre[4] = {radfb_rp_log_n_checked, (double) num_active,
+                               radfb_rp_log_sum_radius, radfb_rp_log_mom_supply};
+    double glob_pre[4] = {0.0, 0.0, 0.0, 0.0};
+    MPI_Allreduce(loc_pre, glob_pre, 4, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    if (glob_pre[1] <= 0.0) {radfb_rp_write_momwinds_log(glob_pre, /*ran_runner=*/0); return;}
 
     /* Aux carries non-owning pointers to the toplevel-owned active arrays.
      * iter_index is set by reset_per_iter_device_context on every iter.
@@ -628,7 +734,7 @@ void radiation_pressure_winds_consolidated(void)
 
     run_neighbor_loop_iterative<RadFBRPSpec>(args);
 
-    radfb_rp_write_momwinds_log(num_active);
+    radfb_rp_write_momwinds_log(glob_pre, /*ran_runner=*/1);
 
     /* host_locals + active_src are stack-local std::vectors; their lifetime
      * extends through the runner call. apply_active_writeback reads

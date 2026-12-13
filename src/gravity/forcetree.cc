@@ -5,6 +5,8 @@
 #include <math.h>
 #include <time.h>
 #include <limits.h>
+#include <new>
+#include <vector>
 #include "../declarations/allvars.h"
 #include "../declarations/multifluid_helpers.h"
 #include "../core/proto.h"
@@ -21,6 +23,7 @@
 #include "../mesh/gpu_neighbor_list.h" /* gizmo_mark_kernel_radius_dirty_indices */
 #include "../mesh/nlr_radius_policy.h" /* SSOT helper for force_hmax_per_type_particle_radius */
 #include "../mesh/source_reach_map.h"  /* symmetric export routing, built when its measured-cost gate wants it */
+#include "../mesh/mode_b_local_walker.h" /* ModeBHostTreeView host-DRAM mirror lifecycle */
 #include "../core/timestep_functions.h" /* Hermite source eligibility + prediction, inline (a cross-TU call here costs ~16% of the walk) */
 #ifdef SUBFIND
 #include "../structure/subfind/subfind.h"
@@ -30,6 +33,7 @@
 #include "gpu_topology_build.h"
 #include "gpu_topology_finalize.h"
 #include "gpu_pseudo_update.h"
+#include "../system/mpi_allgatherv_chunked.h"
 
 /*! \file forcetree.c
  *  \brief gravitational tree and code for Ewald correction
@@ -192,12 +196,20 @@ int force_tree_is_allocated(void) {return tree_allocated_flag;}
    reallocating the node arrays and copying the local tree into them.  Trees built for group finding (their
    decompositions pass UseAllTimeBins = 1) and the restart read neither update nor use it. */
 static long long remembered_foreign_slots = 0;
+static int       remembered_foreign_low_streak = 0;
 static int building_gravity_tree = 0;   /* set only for the duration of force_treebuild_gravity */
 static int node_arrays_foreign_slots = 0;   /* foreign slots the node arrays were allocated with (the sidecars can lack them) */
 int force_tree_remembered_foreign_slots(void) {return (int) ((remembered_foreign_slots < (long long) INT_MAX) ? remembered_foreign_slots : INT_MAX);}
 int force_treebuild_gravity(void)
 {
     GIZMO_TIMER_FUNCTION();
+#ifdef TRANSPORT_SUBCYCLE
+    /* Headroom-gated trim: reclaim idle retained transport HBM pool only when free HBM is
+     * tight relative to expected tree-build + Morton-sort device demand, keeping pools and
+     * the 256 MiB device cache warm on normal steps without pushing managed tree pages out. */
+    const size_t tree_need_b = ((size_t)(NumPart > 0 ? NumPart : 0) * 160ULL) + (256ULL << 20);
+    (void) gizmo_device_has_room(tree_need_b, 0.5);
+#endif
     building_gravity_tree = 1;
     const int status = force_treebuild(NumPart, NULL);
     building_gravity_tree = 0;
@@ -284,15 +296,28 @@ void gizmo_get_ewald_tables(const MyFloat **fcorrx_out, const MyFloat **fcorry_o
  * even when FS > All.MaxKernelRadius. */
 double force_hmax_per_type_particle_radius(int i)
 {
-    return nlr_particle_symmetric_radius_capped(P[i],
-                                                MODE_B_RADIUS_ALL_SOURCES,
-                                                (double)All.MaxKernelRadius);
+    return force_hmax_per_type_radius(P[i], (double)All.MaxKernelRadius);
 }
 
-static void force_refresh_hmax_per_type_host(int Numnodestree)
+static void force_refresh_hmax_per_type_host(int Numnodestree, int skip_internal_topnodes = 0);
+/* The per-type bands of a fresh tree: on the device where the tree passes run there (GPU_TREE_PASSES_ON_DEVICE, a machine
+   choice: the node pages then stay on the device between the build's device passes), else on the host. */
+static void force_refresh_hmax_per_type(int Numnodestree, int skip_internal_topnodes = 0)
+{
+#if defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE
+    (void)skip_internal_topnodes;
+    if(gpu_refresh_hmax_per_type(Numnodestree) == 0) {return;}
+#endif
+    force_refresh_hmax_per_type_host(Numnodestree, skip_internal_topnodes);
+}
+
+static void force_refresh_hmax_per_type_host(int Numnodestree, int skip_internal_topnodes)
 {
     GIZMO_TIMER_FUNCTION();
     /* Step 1: zero per-type bands in all internal nodes. */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, Numnodestree))
+#endif
     for(int no = All.TreeNodeIndexBase; no < All.TreeNodeIndexBase + Numnodestree; no++) {
         for(int t = 0; t < 6; t++) Extnodes[no].hmax_per_type[t] = 0;
     }
@@ -320,13 +345,67 @@ static void force_refresh_hmax_per_type_host(int Numnodestree)
     }
     /* Step 3: bottom-up max-over-children via father chain. Children always
      * allocated at higher indices than parents, so reverse iteration gives
-     * children-before-parent order without an explicit DAG sort. */
-    for(int no = All.TreeNodeIndexBase + Numnodestree - 1; no >= All.TreeNodeIndexBase; no--) {
-        int father = Nodes[no].u.d.father;
-        if(father < All.TreeNodeIndexBase || father >= All.TreeNodeIndexBase + Numnodestree) continue;
-        for(int t = 0; t < 6; t++) {
-            if(Extnodes[no].hmax_per_type[t] > Extnodes[father].hmax_per_type[t]) {
-                Extnodes[father].hmax_per_type[t] = Extnodes[no].hmax_per_type[t];
+     * children-before-parent order without an explicit DAG sort. When the tree
+     * was emitted level-by-level by gpu_topology_emit_bfs(), every node in BFS
+     * level L has its father strictly below lvl_bounds[L], so each level can
+     * reduce into its fathers concurrently in reverse level order. */
+    const int base = All.TreeNodeIndexBase;
+    const int *lvl_bounds = NULL;
+    const int n_levels = gpu_topology_bfs_level_bounds(&lvl_bounds);
+    if(n_levels > 0 && lvl_bounds != NULL && lvl_bounds[0] >= 0 && lvl_bounds[n_levels] <= Numnodestree
+       && gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, Numnodestree)) {
+        /* Any nodes added post-BFS (e.g. force_add_element_to_tree) reduce serially first. */
+        for(int no = base + Numnodestree - 1; no >= base + lvl_bounds[n_levels]; no--) {
+            int father = Nodes[no].u.d.father;
+            if(father < base || father >= base + Numnodestree) continue;
+            for(int t = 0; t < 6; t++) {
+                MyFloat v = Extnodes[no].hmax_per_type[t];
+                if(v > Extnodes[father].hmax_per_type[t]) {Extnodes[father].hmax_per_type[t] = v;}
+            }
+        }
+        /* BFS-emitted levels in reverse order: independent per-level sources. */
+        for(int L = n_levels - 1; L >= 0; L--) {
+            const int lvl_start = lvl_bounds[L];
+            const int lvl_end   = lvl_bounds[L + 1];
+            const int lvl_n     = lvl_end - lvl_start;
+            if(lvl_n <= 0) continue;
+            const int lvl_thr = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, lvl_n);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(lvl_thr)
+#endif
+            for(int soa_no = lvl_start; soa_no < lvl_end; soa_no++) {
+                const int no = base + soa_no;
+                const int father = Nodes[no].u.d.father;
+                if(father < base || father >= base + Numnodestree) continue;
+                for(int t = 0; t < 6; t++) {
+                    const MyFloat v = Extnodes[no].hmax_per_type[t];
+                    if(v <= 0) continue;
+                    if(lvl_thr) {atomic_max_double(&Extnodes[father].hmax_per_type[t], (double)v);}
+                    else if(v > Extnodes[father].hmax_per_type[t]) {Extnodes[father].hmax_per_type[t] = v;}
+                }
+            }
+        }
+        /* Topnode skeleton [0, lvl_bounds[0]) reduces serially in reverse order.
+         * All edges from local subtree roots into topleaves already ran in the level loops above;
+         * every remaining edge inside [base, base + lvl_bounds[0]) writes only to internal topnodes,
+         * which gpu_topnode_moment_resum() recomputes from zero after pseudodata exchange when NTask > 1. */
+        if(!(skip_internal_topnodes && NTask > 1)) {
+            for(int no = base + lvl_bounds[0] - 1; no >= base; no--) {
+                int father = Nodes[no].u.d.father;
+                if(father < base || father >= base + Numnodestree) continue;
+                for(int t = 0; t < 6; t++) {
+                    MyFloat v = Extnodes[no].hmax_per_type[t];
+                    if(v > Extnodes[father].hmax_per_type[t]) {Extnodes[father].hmax_per_type[t] = v;}
+                }
+            }
+        }
+    } else {
+        for(int no = base + Numnodestree - 1; no >= base; no--) {
+            int father = Nodes[no].u.d.father;
+            if(father < base || father >= base + Numnodestree) continue;
+            for(int t = 0; t < 6; t++) {
+                MyFloat v = Extnodes[no].hmax_per_type[t];
+                if(v > Extnodes[father].hmax_per_type[t]) {Extnodes[father].hmax_per_type[t] = v;}
             }
         }
     }
@@ -469,11 +548,15 @@ integertime tree_lifetime_dti(void) {return g_tree_lifetime_dti;}
 double tree_lifetime_drift(void) {return g_tree_lifetime_drift;}
 
 
+static int force_exchange_pseudodata_total_leaves(int segments);
+static int force_exchange_pseudodata_preflight_local(int total_leaves);
+
 int force_treebuild(int npart, struct unbind_data *mp)
 {
     GIZMO_TIMER_FUNCTION();
     int flag;
     source_reach_map_invalidate();   /* until rebuilt below, symmetric exports use the node bound */
+    mode_b_host_tree_invalidate();   /* invalidate host-DRAM Mode-B mirror before rebuilding canonical tree */
     /* Adaptive LET foreign-arena retry: force_treebuild owns the rebuild loop (same
      * idiom as the TreeAllocFactor-overflow retry below). On a retryable LET overflow
      * we grow the adaptive floor and rebuild the whole tree from scratch -- the foreign
@@ -501,6 +584,7 @@ int force_treebuild(int npart, struct unbind_data *mp)
        reduction below carries it too, and a build that is not the whole tree everywhere keeps nothing
        from this stage. */
     const int whole_tree_local = (mp == NULL && npart == NumPart) ? 1 : 0;
+    long prep_failed_local = 0;
     if(whole_tree_local)
     {
         if(gpu_topology_prepare_retained_attachment(npart, force_tree_global_topology_valid(),
@@ -508,24 +592,32 @@ int force_treebuild(int npart, struct unbind_data *mp)
         {
             printf("force_treebuild: task %d could not prepare retained top-leaf attachments\n", ThisTask);
             endrun(91564);
+            prep_failed_local = 1;
         }
     }
     else {gpu_topology_forget_prepared();}
 
-    /* Three globally-reduced answers, in one collective every rank reaches.  "Restore ownership" is a
+    /* Globally-reduced answers, in one collective every rank reaches.  "Restore ownership" is a
        request the caller can honour with a repartition, and is raised only when there is something to
        restore: a build with no crossers needs nothing from the standing tree, which is why an ordinary
        build after a decomposition is unaffected.  "Unrecovered" is a valid standing tree that
        nevertheless cannot place a particle -- the tree and the particles disagree, and there is nothing
-       to fall back to. */
-    long counts_local[4], counts_any[4];
+       to fall back to.  "prep_failed" drains a retained-attachment error cleanly before rebuilding. */
+    long counts_local[5], counts_any[5];
     counts_local[0] = (crossed_local > 0 && !force_tree_global_topology_valid()) ? 1 : 0;
     counts_local[1] = unrecovered_local;
     counts_local[2] = whole_tree_local ? 0 : 1;
     counts_local[3] = outside_extent_local;
+    counts_local[4] = prep_failed_local;
     {
         GIZMO_TIMER_SCOPE("MPI_Allreduce");
-    MPI_Allreduce(counts_local, counts_any, 4, MPI_LONG, MPI_MAX, MPI_COMM_WORLD);
+    MPI_Allreduce(counts_local, counts_any, 5, MPI_LONG, MPI_MAX, MPI_COMM_WORLD);
+    }
+    if(counts_any[4] > 0)
+    {
+        gpu_topology_forget_prepared();
+        gizmo_exit_bad_stop_if_requested("forcetree:prepare_retained_attachment");
+        return 0;
     }
     if(counts_any[2] > 0)
     {
@@ -564,6 +656,11 @@ int force_treebuild(int npart, struct unbind_data *mp)
             return FORCE_TREE_NEEDS_OWNERSHIP_RESTORE;
         }
     }
+
+    struct ForceTreeLeafChainGuard {
+        ~ForceTreeLeafChainGuard() { gpu_topology_build_release_leaf_chain(); }
+    } force_tree_leaf_chain_guard;
+    (void) force_tree_leaf_chain_guard;
 
 let_build_attempt:
     /* reset force_add_element insertion counter at each full build. */
@@ -652,40 +749,48 @@ let_build_attempt:
      *      pulled into SoA by gpu_nextnode_backup_suns inside
      *      force_treebuild_single. */
     /* The GPU tree-finalize steps below are rank-local; on failure they set
-     * a soft bad-stop and fall through the matched, topology-driven pseudo/
-     * LET collectives, which drain at the gravtree:after_treebuild poll
-     * before the GPU gravity walk reads any moments. */
-    if(gpu_topology_finalize_father(Numnodestree)  != 0) {endrun(90000065);}
+     * a soft bad-stop. Once a local stop is pending, skip all subsequent
+     * dependent finalize calls so invalid state cannot flow into downstream
+     * kernels (e.g. leaf_chain_materialize reading unthreaded Nextnode[]),
+     * while every rank meets at the single collective treebuild:after_leaf_materialize
+     * poll below before any downstream host/pseudo/LET work. */
+    if(!gizmo_controlled_stop_local_reason() && gpu_topology_finalize_father(Numnodestree) != 0) {endrun(90000065);}
     /* Every further member of a multi-particle leaf takes the same father as its head. Must precede
      * the moment pass, which accumulates through Father[] one particle at a time. */
-    if(gpu_leaf_chain_assign_fathers() != 0) {endrun(90000081);}
-    if(gpu_topology_finalize_sibling(Numnodestree) != 0) {endrun(90000066);}
+    if(!gizmo_controlled_stop_local_reason() && gpu_leaf_chain_assign_fathers() != 0) {endrun(90000081);}
+    if(!gizmo_controlled_stop_local_reason() && gpu_topology_finalize_sibling(Numnodestree) != 0) {endrun(90000066);}
     /* Cover the retained particles' true positions.  gpu_topology_finalize_father above is what
      * establishes the particle Father[] links this walks, and the pseudo-particle exchange further
      * down is what carries a grown top-leaf length to the other ranks, so it belongs between them. */
-    if(gpu_topology_grow_retained_paths() != 0) {endrun(90000090);}
+    if(!gizmo_controlled_stop_local_reason() && gpu_topology_grow_retained_paths() != 0) {endrun(90000090);}
     /* GPU kernel resets the ephemeral fields for all
      * nodes.  On the CPU path FUNR does this work inline; on the GPU path
      * FUNR is retired so the kernel takes its place.  Replaces a
      * host loop over Numnodestree -- the worst sparse-active scaling. */
-    if(gpu_node_reset_ephemeral(Numnodestree) != 0) {endrun(90000067);}
-    if(gpu_moment_refresh(-1) != 0) {endrun(90000068);}
-    if(gpu_nextnode_thread() != 0) {endrun(90000069);}
+    if(!gizmo_controlled_stop_local_reason() && gpu_node_reset_ephemeral(Numnodestree) != 0) {endrun(90000067);}
+    if(!gizmo_controlled_stop_local_reason() && gpu_moment_refresh(-1) != 0) {endrun(90000068);}
+    if(!gizmo_controlled_stop_local_reason() && gpu_nextnode_thread() != 0) {endrun(90000069);}
     /* Link each multi-particle leaf's members now that its successor is known. ⛔ Must run BEFORE the
      * writeback and the tree export below: the export enumerates a leaf by following these links, so
      * exporting an unlinked leaf would ship its first particle and silently omit the rest. */
-    if(gpu_leaf_chain_materialize() != 0) {endrun(90000079);}
-    if(gpu_topology_writeback_d_to_aos(Numnodestree) != 0) {endrun(90000070);}
+    if(!gizmo_controlled_stop_local_reason() && gpu_leaf_chain_materialize() != 0) {endrun(90000079);}
+    if(!gizmo_controlled_stop_local_reason() && gpu_topology_writeback_d_to_aos(Numnodestree) != 0) {endrun(90000070);}
     /* Mode B: GPU moment refresh writes scalar hmax but not per-type bands;
      * re-seed those host-side now. MUST run AFTER gpu_topology_writeback_d_to_aos
      * because force_refresh_hmax_per_type_host's Step 3 propagation walks via
      * Nodes[no].u.d.father, which is only valid post-writeback (the SoA→AoS
      * writeback overwrites the union slot from the build-time u.suns layout). */
-    force_refresh_hmax_per_type_host(Numnodestree);
+    if(!gizmo_controlled_stop_local_reason()) {
+        force_refresh_hmax_per_type(Numnodestree, /*skip_internal_topnodes=*/1);
+    }
     /* set TOPLEVEL/INTERNAL_TOPLEVEL/DEPENDS bitflags in SoA
      * (and mirror to AoS for force_exchange_pseudodata / force_treeupdate_pseudos
      * which still run on CPU). */
-    if(gpu_force_flag_localnodes() != 0) {endrun(90000071);}
+    if(!gizmo_controlled_stop_local_reason() && gpu_force_flag_localnodes() != 0) {endrun(90000071);}
+    if(!gizmo_controlled_stop_local_reason()) {
+        (void) force_exchange_pseudodata_preflight_local(force_exchange_pseudodata_total_leaves(All.DomainSegmentsPerRank));
+    }
+    gizmo_exit_bad_stop_if_requested("treebuild:after_leaf_materialize");
     /* Non-blocking overlap: post the pseudo-data Iallgathervs first, then run the
      * LET MPI round concurrently, then wait/unpack pseudo-data and resum.
      * LET pack reads only LOCAL Nodes/Extnodes (which are already valid from
@@ -706,6 +811,7 @@ let_build_attempt:
 #else
     let_exchange_status_t let_status = LET_OK;   /* no consumer of imported subtrees in this build */
 #endif
+    gpu_topology_build_release_leaf_chain();
     int pseudo_status = force_exchange_pseudodata_complete();
 
     /* Classify globally (worst status wins). A send-buffer malloc failure
@@ -714,32 +820,35 @@ let_build_attempt:
      * A LET_OVERFLOW_RETRYABLE on any rank triggers an arena grow + full rebuild.
      * Deciding globally keeps every rank on the same path (downstream + retry are
      * collective). */
-    int flags_local[3], flags_any[3] = {0, 0, 0};
-    flags_local[0] = (let_status == LET_OVERFLOW_RETRYABLE);
-    flags_local[1] = (let_status == LET_PACK_OOM) || (let_status == LET_ARENA_SHORT) || (let_status == LET_FOREIGN_STORAGE_SHORT) || (let_status == LET_UNPACK_INTERNAL) || (pseudo_status != 0);
+    long long flags_local[8], flags_any[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    flags_local[0] = (let_status == LET_OVERFLOW_RETRYABLE) ? 1LL : 0LL;
+    flags_local[1] = ((let_status == LET_PACK_OOM) || (let_status == LET_COVER_OOM) || (let_status == LET_ARENA_SHORT) || (let_status == LET_FOREIGN_STORAGE_SHORT) || (let_status == LET_UNPACK_INTERNAL) || (pseudo_status != 0)) ? 1LL : 0LL;
     /* Whether this is a build over the whole particle set, for the integrity check at the end.
        It rides here rather than in its own reduction, and must be reduced UNCONDITIONALLY: the
        predicate is rank-local, and SUBFIND calls force_treebuild(NumPartGroup, NULL) after an
        exchange that leaves NumPart unequal across ranks, so testing it before deciding to
        communicate would have some ranks reduce while their peers did not, offsetting every later
        collective. Any rank answering "not the whole set" vetoes, hence MAX of the negation. */
-    flags_local[2] = (mp == NULL && npart == NumPart) ? 0 : 1;
-    long long need_max = 0;
+    flags_local[2] = (mp == NULL && npart == NumPart) ? 0LL : 1LL;
+    flags_local[3] = foreign_needed;
+    /* The LET phase split rides the same reduction (slowest rank per phase, no collective of its own). */
+#ifdef TREE_IMPORTS_FOREIGN_SUBTREES
+    let_phase_report_local(&flags_local[4]);
+#else
+    flags_local[4] = flags_local[5] = flags_local[6] = flags_local[7] = 0;
+#endif
     {
         GIZMO_TIMER_SCOPE("MPI_Allreduce");
-    MPI_Allreduce(flags_local, flags_any, 3, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    MPI_Allreduce(flags_local, flags_any, 8, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
     }
-    {
-        GIZMO_TIMER_SCOPE("MPI_Allreduce");
-    MPI_Allreduce(&foreign_needed, &need_max, 1, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
-    }
-    int overflow_any = flags_any[0], hardfail_any = flags_any[1], not_whole_tree_any = flags_any[2];
+    int overflow_any = (int) flags_any[0], hardfail_any = (int) flags_any[1], not_whole_tree_any = (int) flags_any[2];
+    long long need_max = flags_any[3];
 
     if(hardfail_any)
     {
         /* Non-retryable. The failing rank records the cause; pseudodata failures
          * already soft-stopped in force_exchange_pseudodata_post() or _complete(). Skip the
-         * foreign-moment scatter/finalize/resum; drains at gravtree:after_treebuild. */
+         * foreign-moment scatter/finalize/resum; drains below at treebuild:let_or_pseudo_hardfail. */
         if(let_status == LET_PACK_OOM)
         {
             printf("LET wire OOM on rank %d: ran out of memory reserving ghost-import (LET) transport buffers "
@@ -748,12 +857,15 @@ let_build_attempt:
                    ThisTask);
             fflush(stdout);
         }
-        /* LET_ARENA_SHORT and LET_FOREIGN_STORAGE_SHORT already reported themselves, from the rank
-         * that is actually short and with the sizes involved, at the point the shortfall was found.
-         * Every rank carries those statuses because the decision is collective, so anything printed
-         * here would print NTask times and say nothing the short rank has not said more precisely. */
-        if(let_status == LET_PACK_OOM || let_status == LET_ARENA_SHORT
+        /* LET_COVER_OOM, LET_ARENA_SHORT, and LET_FOREIGN_STORAGE_SHORT already reported themselves,
+         * from the rank that actually failed and with the sizes involved, at the point the shortfall
+         * was found. Every rank carries those statuses because the decision is collective, so anything
+         * printed here would print NTask times and say nothing the failing rank has not said more precisely. */
+        if(let_status == LET_PACK_OOM || let_status == LET_COVER_OOM || let_status == LET_ARENA_SHORT
            || let_status == LET_FOREIGN_STORAGE_SHORT || let_status == LET_UNPACK_INTERNAL) {endrun(90000072);}
+        /* Globally agreed hard failure (after pseudo completion): drain the controlled stop
+         * immediately so no caller (gravity, SUBFIND, two-point) sees a published valid tree. */
+        gizmo_exit_bad_stop_if_requested("treebuild:let_or_pseudo_hardfail");
     }
     else if(overflow_any)
     {
@@ -769,6 +881,7 @@ let_build_attempt:
                        LET_MAX_RETRY, ThisTask, foreign_needed, MaxForeignNodes, MaxNodes);
             fflush(stdout);
             endrun(90000062);   /* graceful drain; skip the foreign-moment steps */
+            gizmo_exit_bad_stop_if_requested("treebuild:let_retry_exhausted");
         }
         else
         {
@@ -798,45 +911,88 @@ let_build_attempt:
     {
         /* Success: foreign moments complete. Scatter AoS→SoA, finalize LET
          * completeness, then re-sum ancestor topnode moments. */
-        if(gpu_scatter_pseudo_to_soa() != 0)    {endrun(90000073);}
+        int pseudo_ok = 1;
+        if(gpu_scatter_pseudo_to_soa() != 0)    {endrun(90000073); pseudo_ok = 0;}
+        if(pseudo_ok) {
 #ifdef TREE_IMPORTS_FOREIGN_SUBTREES
-        let_finalize_unredirected_foreign_topleaves();
+            let_finalize_unredirected_foreign_topleaves();
+            if(gizmo_controlled_stop_local_reason() != NULL) {pseudo_ok = 0;}
 #endif
-        if(gpu_topnode_moment_resum() != 0)     {endrun(90000074);}
-        g_force_treebuild_generation++;   /* topology + Father[] + node structure changed: before the map build, which reads the top-leaf map cached per generation */
-        source_reach_map_build(!not_whole_tree_any);   /* needs every rank's top-leaf bounds, just exchanged */
-        if(building_gravity_tree && !not_whole_tree_any && foreign_needed > remembered_foreign_slots)
-        {
-            /* An import that outgrew the reservation raises it by a quarter at least, so a demand creeping upward is grown
-               rarely instead of at every new high; a jump past that is taken as it stands, with no quarter on top. */
-            const long long by_quarter = (5 * remembered_foreign_slots + 3) / 4;
-            remembered_foreign_slots = (foreign_needed > by_quarter) ? foreign_needed : by_quarter;
+            if(pseudo_ok && gpu_topnode_moment_resum() != 0) {endrun(90000074); pseudo_ok = 0;}
         }
-    }
-    /* Tree-integrity invariant. The root node's count is re-accumulated across foreign domains
-       above, so after the resum it must equal the global particle number. A particle inserted
-       under a top node owned by another task is detached and then appears in NO rank's tree:
-       absent from every multipole moment, contributing to no force, and otherwise silent. The
-       test is on the count rather than the mass because node masses are MyFloat, so one particle
-       lost in a million falls below the accumulated summation error. A failure stops the run: the
-       forces after it are wrong, and the count is exact, so there is no false positive to tolerate.
-       Every rank holds the same root count (the top-leaf counts are exchanged), so every rank
-       requests the stop. Group finding builds over subsets, whose root legitimately holds fewer,
-       hence the veto reduced above. */
-    if(!not_whole_tree_any)
-    {
-        long long in_tree = (long long) Nodes[All.TreeNodeIndexBase].N_part;
-        if(in_tree != (long long) All.TotNumPart)
+        /* Tree-integrity invariant (runs before publishing tree generation/validity).
+           The root node's count is re-accumulated across foreign domains above, so after
+           the resum it must equal the global particle number. A particle inserted under a
+           top node owned by another task is detached and appears in NO rank's tree. */
+        if(pseudo_ok && !not_whole_tree_any)
         {
-            if(ThisTask == 0)
+            long long in_tree = (long long) Nodes[All.TreeNodeIndexBase].N_part;
+            if(in_tree != (long long) All.TotNumPart)
             {
-                printf("STOP: tree integrity check failed: root node holds %lld particles, expected %lld. "
-                       "Particles missing from the tree contribute to no rank's multipole moments, so the "
-                       "forces on everything else are wrong by their mass. Stopping.\n",
-                       in_tree, (long long) All.TotNumPart);
-                fflush(stdout);
+                if(ThisTask == 0)
+                {
+                    printf("STOP: tree integrity check failed: root node holds %lld particles, expected %lld. "
+                           "Particles missing from the tree contribute to no rank's multipole moments, so the "
+                           "forces on everything else are wrong by their mass. Stopping.\n",
+                           in_tree, (long long) All.TotNumPart);
+                    fflush(stdout);
+                }
+                endrun(90000102);
             }
-            endrun(90000102);
+        }
+        /* Prepare host top-tree kick shadow for the upcoming generation BEFORE the
+         * collective pre-publish stop poll so any host OOM drains cleanly before
+         * publishing generation, reach map, or topology validity to callers. */
+        if(pseudo_ok && !gizmo_controlled_stop_local_reason()) {
+            force_kick_top_shadow_on_treebuild();
+        }
+        gizmo_exit_bad_stop_if_requested("treebuild:before_publish");
+        g_force_treebuild_generation++;   /* topology + Father[] + node structure changed: before the map build, which reads the top-leaf map cached per generation */
+        if(!not_whole_tree_any && pseudo_ok) {mode_b_host_tree_build();}
+        source_reach_map_build(!not_whole_tree_any && pseudo_ok);   /* closes the prior tree's gate account and arms the deferred post-density build */
+#ifdef TREE_IMPORTS_FOREIGN_SUBTREES
+        if(building_gravity_tree && !not_whole_tree_any)
+        {
+            /* Where the LET exchange of the gravity builds spends its time, per phase on its slowest rank. */
+            static double let_phase_cum[3] = {0, 0, 0};
+            static long long let_phase_builds = 0;
+            for(int k = 0; k < 3; k++) {let_phase_cum[k] += 1.0e-6 * (double) flags_any[4 + k];}
+            let_phase_builds++;
+            PRINT_STATUS(" ..LET phases (slowest rank, s): setup %.3f pack %.3f exchange+install %.3f, open tests %lld; cumulative over %lld builds: %.2f %.2f %.2f",
+                         1.0e-6 * (double) flags_any[4], 1.0e-6 * (double) flags_any[5], 1.0e-6 * (double) flags_any[6], flags_any[7],
+                         let_phase_builds, let_phase_cum[0], let_phase_cum[1], let_phase_cum[2]);
+        }
+#endif
+        if(building_gravity_tree && !not_whole_tree_any)
+        {
+            /* Track actual foreign-node demand cleanly without overshooting the live
+             * allocation on a non-growing build (which previously triggered gratuitous
+             * host+SoA reallocations on the very next lightweight domain decomposition).
+             * Decay gently after sustained low demand so transient spikes aren't held forever. */
+            if(foreign_needed > remembered_foreign_slots)
+            {
+                const long long by_quarter = (5 * remembered_foreign_slots + 3) / 4;
+                long long next_rem = (foreign_needed > by_quarter) ? foreign_needed : by_quarter;
+                if(AllocatedForeignNodes > 0 && foreign_needed <= (long long) AllocatedForeignNodes
+                   && next_rem > (long long) AllocatedForeignNodes)
+                {
+                    next_rem = (long long) AllocatedForeignNodes;
+                }
+                remembered_foreign_slots = next_rem;
+                remembered_foreign_low_streak = 0;
+            }
+            else if(remembered_foreign_slots > 0 && foreign_needed * 2LL < remembered_foreign_slots)
+            {
+                if(++remembered_foreign_low_streak >= 32)
+                {
+                    remembered_foreign_slots = (remembered_foreign_slots + foreign_needed) / 2;
+                    remembered_foreign_low_streak = 0;
+                }
+            }
+            else
+            {
+                remembered_foreign_low_streak = 0;
+            }
         }
     }
 
@@ -882,6 +1038,49 @@ static const char *force_emit_bfs_reason(int rc)
     }
 }
 
+/* Cached relative top-tree skeleton keyed on (TopNodes epoch, NTopnodes, NTopleaves, DomainLen,
+ * DomainCenter): eliminates 500k+ serial recursive peano_hilbert_key() calls in
+ * force_create_empty_nodes() on every non-full-decomp rebuild and lightweight domain repartition.
+ * All stored node indices are relative to All.TreeNodeIndexBase so arena base changes restore
+ * cleanly; pseudo-particle links are still recomputed every build in force_insert_pseudo_particles(). */
+struct CachedTopTreeNode {
+    MyFloat len;
+    MyFloat center[3];
+    int suns_rel[8];
+};
+static struct {
+    int valid;
+    uint64_t epoch;
+    int n_topnodes;
+    int n_topleaves;
+    double domain_len;
+    double domain_center[3];
+    int numnodes;
+    int last_di_valid;
+    uint64_t last_di_epoch;
+    int last_di_ntopleaves;
+    int last_di_base;
+    std::vector<CachedTopTreeNode> nodes;
+    std::vector<int> topnode_rel;
+    std::vector<int> domain_idx_rel;
+} g_toptree_skel_cache = {0, 0, 0, 0, 0.0, {0.0, 0.0, 0.0}, 0, 0, 0, 0, 0, {}, {}, {}};
+
+static void force_toptree_skel_cache_release(void)
+{
+    g_toptree_skel_cache.valid = 0;
+    g_toptree_skel_cache.epoch = 0;
+    g_toptree_skel_cache.n_topnodes = 0;
+    g_toptree_skel_cache.n_topleaves = 0;
+    g_toptree_skel_cache.numnodes = 0;
+    g_toptree_skel_cache.last_di_valid = 0;
+    g_toptree_skel_cache.last_di_epoch = 0;
+    g_toptree_skel_cache.last_di_ntopleaves = 0;
+    g_toptree_skel_cache.last_di_base = 0;
+    std::vector<CachedTopTreeNode>().swap(g_toptree_skel_cache.nodes);
+    std::vector<int>().swap(g_toptree_skel_cache.topnode_rel);
+    std::vector<int>().swap(g_toptree_skel_cache.domain_idx_rel);
+}
+
 int force_treebuild_single(int npart, struct unbind_data *mp)
 {
     GIZMO_TIMER_FUNCTION();
@@ -892,37 +1091,150 @@ int force_treebuild_single(int npart, struct unbind_data *mp)
     
     nlr_mode_d_packet_tree_rebuilt();   /* every build, in place or not: the packet walk's top-level order is recomputed */
     gx_top_leaf_map_tree_rebuilt();     /* and Mode D's top-leaf map is rebuilt on its next use */
-    /* create an empty root node  */
-    nfree = All.TreeNodeIndexBase;        /* index of first free node */
-    nfreep = &Nodes[nfree];    /* select first node */
-    nfreep->len = DomainLen;
-    nfreep->center = {(MyFloat)DomainCenter[0], (MyFloat)DomainCenter[1], (MyFloat)DomainCenter[2]};
-    for(j = 0; j < 8; j++) {nfreep->u.suns[j] = -1;}
-    numnodes = 1;
-    nfreep++;
-    nfree++;
-    
-    /* create a set of empty nodes corresponding to the top-level domain grid. We need to generate these nodes first to make sure that we have a
-     * complete top-level tree which allows the easy insertion of the pseudo-particles at the right place */
-    
-    /* Root topnode 0 maps to the root tree node All.TreeNodeIndexBase; children are mapped
-     * inside the recursion (top-leaf router geometry SSOT, H0). */
-    TopNodeNodeIndex[0] = All.TreeNodeIndexBase;
-    if(TopNodes[0].Daughter < 0) {
-        /* Degenerate root-is-leaf (single top-cell): the recursion below sets no
-         * children, so set the leaf's DomainNodeIndex explicitly to keep both maps
-         * complete + consistent. */
-        DomainNodeIndex[TopNodes[0].Leaf] = All.TreeNodeIndexBase;
-    }
-    if(force_create_empty_nodes(All.TreeNodeIndexBase, 0, 1, 0, 0, 0, &numnodes, &nfree) < 0) {return FORCE_TREEBUILD_OUT_OF_NODES;}
-    /* H0 post-build validation: every topnode must map to a valid Nodes[] slot. */
+    gpu_topology_invalidate_bfs_levels();
+    /* create an empty root node + top-level tree skeleton (either from the epoch-keyed
+     * relative cache via OpenMP or via recursive force_create_empty_nodes() on cache miss). */
+    const int base = All.TreeNodeIndexBase;
+    const uint64_t tn_epoch = gpu_peano_walk_topnodes_epoch();
+    const int skel_hit = (g_toptree_skel_cache.valid
+                          && g_toptree_skel_cache.epoch == tn_epoch
+                          && g_toptree_skel_cache.n_topnodes == NTopnodes
+                          && g_toptree_skel_cache.n_topleaves == NTopleaves
+                          && g_toptree_skel_cache.domain_len == DomainLen
+                          && g_toptree_skel_cache.domain_center[0] == DomainCenter[0]
+                          && g_toptree_skel_cache.domain_center[1] == DomainCenter[1]
+                          && g_toptree_skel_cache.domain_center[2] == DomainCenter[2]
+                          && g_toptree_skel_cache.numnodes > 0
+                          && g_toptree_skel_cache.numnodes < MaxNodes) ? 1 : 0;
+    if(skel_hit)
     {
-        const int node_lo = All.TreeNodeIndexBase, node_hi = All.TreeNodeIndexBase + MaxNodes;
-        for(int tnchk = 0; tnchk < NTopnodes; tnchk++) {
-            if(TopNodeNodeIndex[tnchk] < node_lo || TopNodeNodeIndex[tnchk] >= node_hi) {
-                printf("force_treebuild: TopNodeNodeIndex[%d]=%d out of range [%d,%d) (NTopnodes=%d) — top-leaf router map incomplete\n",
-                       tnchk, TopNodeNodeIndex[tnchk], node_lo, node_hi, NTopnodes);
-                endrun(91561);
+        const int n_skel = g_toptree_skel_cache.numnodes;
+        const CachedTopTreeNode *src_nodes = g_toptree_skel_cache.nodes.data();
+        const int *src_tn = g_toptree_skel_cache.topnode_rel.data();
+        const int *src_di = g_toptree_skel_cache.domain_idx_rel.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_skel))
+#endif
+        for(int k = 0; k < n_skel; k++)
+        {
+            struct NODE *nd = &Nodes[base + k];
+            nd->len = src_nodes[k].len;
+            nd->center = {src_nodes[k].center[0], src_nodes[k].center[1], src_nodes[k].center[2]};
+            for(int s = 0; s < 8; s++)
+            {
+                const int rel = src_nodes[k].suns_rel[s];
+                nd->u.suns[s] = (rel >= 0) ? (base + rel) : -1;
+            }
+        }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NTopnodes))
+#endif
+        for(int t = 0; t < NTopnodes; t++) {TopNodeNodeIndex[t] = base + src_tn[t];}
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NTopleaves))
+#endif
+        for(int l = 0; l < NTopleaves; l++) {DomainNodeIndex[l] = base + src_di[l];}
+        numnodes = n_skel;
+        nfree = base + n_skel;
+        nfreep = &Nodes[nfree];
+        if(!(g_toptree_skel_cache.last_di_valid
+             && g_toptree_skel_cache.last_di_epoch == tn_epoch
+             && g_toptree_skel_cache.last_di_ntopleaves == NTopleaves
+             && g_toptree_skel_cache.last_di_base == base))
+        {
+            gpu_peano_walk_mark_domain_idx_dirty();
+            g_toptree_skel_cache.last_di_valid = 1;
+            g_toptree_skel_cache.last_di_epoch = tn_epoch;
+            g_toptree_skel_cache.last_di_ntopleaves = NTopleaves;
+            g_toptree_skel_cache.last_di_base = base;
+        }
+    }
+    else
+    {
+        nfree = base;        /* index of first free node */
+        nfreep = &Nodes[nfree];    /* select first node */
+        nfreep->len = DomainLen;
+        nfreep->center = {(MyFloat)DomainCenter[0], (MyFloat)DomainCenter[1], (MyFloat)DomainCenter[2]};
+        for(j = 0; j < 8; j++) {nfreep->u.suns[j] = -1;}
+        numnodes = 1;
+        nfreep++;
+        nfree++;
+
+        /* Root topnode 0 maps to the root tree node All.TreeNodeIndexBase; children are mapped
+         * inside the recursion (top-leaf router geometry SSOT, H0). */
+        TopNodeNodeIndex[0] = base;
+        if(TopNodes[0].Daughter < 0) {
+            /* Degenerate root-is-leaf (single top-cell): the recursion below sets no
+             * children, so set the leaf's DomainNodeIndex explicitly to keep both maps
+             * complete + consistent. */
+            DomainNodeIndex[TopNodes[0].Leaf] = base;
+        }
+        if(force_create_empty_nodes(base, 0, 1, 0, 0, 0, &numnodes, &nfree) < 0) {return FORCE_TREEBUILD_OUT_OF_NODES;}
+        gpu_peano_walk_mark_domain_idx_dirty();
+        /* H0 post-build validation: every topnode must map to a valid Nodes[] slot. */
+        {
+            const int node_lo = base, node_hi = base + MaxNodes;
+            for(int tnchk = 0; tnchk < NTopnodes; tnchk++) {
+                if(TopNodeNodeIndex[tnchk] < node_lo || TopNodeNodeIndex[tnchk] >= node_hi) {
+                    printf("force_treebuild: TopNodeNodeIndex[%d]=%d out of range [%d,%d) (NTopnodes=%d) — top-leaf router map incomplete\n",
+                           tnchk, TopNodeNodeIndex[tnchk], node_lo, node_hi, NTopnodes);
+                    endrun(91561);
+                }
+            }
+        }
+        /* Populate relative top-tree skeleton cache for subsequent rebuilds on the same TopNodes epoch. */
+        if(numnodes > 0 && NTopnodes > 0 && NTopleaves > 0)
+        {
+            try
+            {
+                g_toptree_skel_cache.valid = 0;
+                g_toptree_skel_cache.nodes.resize((size_t) numnodes);
+                g_toptree_skel_cache.topnode_rel.resize((size_t) NTopnodes);
+                g_toptree_skel_cache.domain_idx_rel.resize((size_t) NTopleaves);
+                CachedTopTreeNode *dst_nodes = g_toptree_skel_cache.nodes.data();
+                int *dst_tn = g_toptree_skel_cache.topnode_rel.data();
+                int *dst_di = g_toptree_skel_cache.domain_idx_rel.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, numnodes))
+#endif
+                for(int k = 0; k < numnodes; k++)
+                {
+                    const struct NODE *nd = &Nodes[base + k];
+                    dst_nodes[k].len = nd->len;
+                    dst_nodes[k].center[0] = nd->center[0];
+                    dst_nodes[k].center[1] = nd->center[1];
+                    dst_nodes[k].center[2] = nd->center[2];
+                    for(int s = 0; s < 8; s++)
+                    {
+                        const int sun = nd->u.suns[s];
+                        dst_nodes[k].suns_rel[s] = (sun >= base) ? (sun - base) : -1;
+                    }
+                }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NTopnodes))
+#endif
+                for(int t = 0; t < NTopnodes; t++) {dst_tn[t] = TopNodeNodeIndex[t] - base;}
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NTopleaves))
+#endif
+                for(int l = 0; l < NTopleaves; l++) {dst_di[l] = DomainNodeIndex[l] - base;}
+                g_toptree_skel_cache.epoch = tn_epoch;
+                g_toptree_skel_cache.n_topnodes = NTopnodes;
+                g_toptree_skel_cache.n_topleaves = NTopleaves;
+                g_toptree_skel_cache.domain_len = DomainLen;
+                g_toptree_skel_cache.domain_center[0] = DomainCenter[0];
+                g_toptree_skel_cache.domain_center[1] = DomainCenter[1];
+                g_toptree_skel_cache.domain_center[2] = DomainCenter[2];
+                g_toptree_skel_cache.numnodes = numnodes;
+                g_toptree_skel_cache.last_di_valid = 1;
+                g_toptree_skel_cache.last_di_epoch = tn_epoch;
+                g_toptree_skel_cache.last_di_ntopleaves = NTopleaves;
+                g_toptree_skel_cache.last_di_base = base;
+                g_toptree_skel_cache.valid = 1;
+            }
+            catch(const std::bad_alloc &)
+            {
+                force_toptree_skel_cache_release();
             }
         }
     }
@@ -937,11 +1249,12 @@ int force_treebuild_single(int npart, struct unbind_data *mp)
      *   4. gpu_topology_emit_bfs: BFS from each topleaf root, emits
      *      inside-topleaf internal-node topology into SoA suns_backup,
      *      center, len, father.
-     *   5. Writeback inside-topleaf range AoS u.suns/center/len.  This
-     *      writeback exists (with force_update_node_recursive retired) so
-     *      that any non-GPU CPU consumer of AoS u.suns sees complete topology
-     *      between force_treebuild_single and the final
-     *      gpu_topology_writeback_d_to_aos in force_treebuild.
+     *   5. Writeback inside-topleaf range [topnode_end..numnodes) AoS
+     *      center and len (topnodes [0..topnode_end) already hold exact
+     *      geometry in AoS, and no consumer reads AoS u.suns before
+     *      gpu_topology_writeback_d_to_aos overwrites u.d).  Needed because
+     *      gpu_moment_refresh's mr_writeback_node_ mirrors Nodes_base[k].len
+     *      back into SoA.
      *
      * On overflow (rc=1), return -1 so force_treebuild's outer loop grows
      * TreeAllocFactor and retries -- same contract as the CPU path. */
@@ -955,7 +1268,7 @@ int force_treebuild_single(int npart, struct unbind_data *mp)
         if(gpu_peano_walk_acquire() != 0)
         {
             printf("force_treebuild_single: rank %d could not acquire the peano-walk mirrors. That is an allocation\n"
-                   "failure, not a shortage of tree nodes, so the build is not retried with a larger node arena.\n", ThisTask);
+                   "or upload failure, not a shortage of tree nodes, so the build is not retried with a larger node arena.\n", ThisTask);
             fflush(stdout);
             return FORCE_TREEBUILD_HARD_FAILURE;
         }
@@ -996,15 +1309,13 @@ int force_treebuild_single(int npart, struct unbind_data *mp)
         int topnode_end = numnodes;
         numnodes = new_numnodes;
 
-        /* Writeback GPU-built suns / center / len to AoS for the FULL range
-         * (0..numnodes), not just the new BFS nodes (topnode_end..numnodes).
-         * The topleaf nodes (0..topnode_end) have their soa->suns_backup entries
-         * updated by BFS to hold the local-particle subtree root indices.
-         * Without flushing these back to AoS, force_update_node_recursive reads
-         * the stale (uninitialized) topleaf suns, never reaches local particles,
-         * and Father[i] is never set -- causing an infinite loop in
-         * setup_smoothinglengths which walks Nodes[Father[i]].u.d.father. */
-        if(gpu_topology_writeback_to_aos(0, numnodes) != 0)
+        /* Writeback GPU-built center/len for the newly emitted BFS nodes
+         * [topnode_end..numnodes) to AoS Nodes_base (topnodes [0..topnode_end)
+         * already carry exact center/len from force_create_empty_nodes, and
+         * u.suns is unused now that force_update_node_recursive is retired).
+         * Must run before gpu_moment_refresh, whose mr_writeback_node_ reads
+         * Nodes_base[k].len. */
+        if(gpu_topology_writeback_to_aos(topnode_end, numnodes) != 0)
         {
             printf("force_treebuild_single: rank %d could not write the built topology back to the node array.\n"
                    "That is not a shortage of tree nodes, so the build is not retried larger.\n", ThisTask);
@@ -1040,11 +1351,48 @@ int force_treebuild_single(int npart, struct unbind_data *mp)
  *  level in the tree, even when the particle population is so sparse that
  *  some of these nodes are actually empty.
  */
-int force_create_empty_nodes(int no, int topnode, int bits, peano1D x, peano1D y, peano1D z, int *nodecount,
-                              int *nextfree)
+static inline int force_init_empty_child_node(int parent_no, int parent_top, int bits,
+                                              peano1D x, peano1D y, peano1D z,
+                                              int i, int j, int k, int child_no)
 {
-    int i, j, k, n, sub, count;
-    MyFloat lenhalf;
+    const int sub = 7 & peano_hilbert_key((x << 1) + i, (y << 1) + j, (z << 1) + k, bits);
+    const int count = i + 2 * j + 4 * k;
+    const int child_top = TopNodes[parent_top].Daughter + sub;
+
+    Nodes[parent_no].u.suns[count] = child_no;
+
+    /* H0 (top-leaf router geometry SSOT): map this child topnode
+     * (PH offset Daughter+sub) to the physical Nodes[] slot (child_no)
+     * whose exact center/len is set just below. NOTE the topnode child
+     * offset `sub` is Peano-Hilbert while the Nodes suns index `count`
+     * is Morton i+2j+4k — they differ, so the router reads geometry via this map. */
+    TopNodeNodeIndex[child_top] = child_no;
+
+    const MyFloat lenhalf = 0.25 * Nodes[parent_no].len;
+    Nodes[child_no].len = 0.5 * Nodes[parent_no].len;
+    Nodes[child_no].center[0] = Nodes[parent_no].center[0] + (2 * i - 1) * lenhalf;
+    Nodes[child_no].center[1] = Nodes[parent_no].center[1] + (2 * j - 1) * lenhalf;
+    Nodes[child_no].center[2] = Nodes[parent_no].center[2] + (2 * k - 1) * lenhalf;
+
+    for(int n = 0; n < 8; n++) {Nodes[child_no].u.suns[n] = -1;}
+
+    if(TopNodes[child_top].Daughter == -1)
+    {
+        DomainNodeIndex[TopNodes[child_top].Leaf] = child_no;
+        if(TopNodeNodeIndex[child_top] != DomainNodeIndex[TopNodes[child_top].Leaf])
+        {
+            printf("force_create_empty_nodes: TopNodeNodeIndex/DomainNodeIndex mismatch "
+                   "(child topnode %d, leaf %d)\n", child_top, TopNodes[child_top].Leaf);
+            endrun(91560);
+        }
+    }
+    return child_top;
+}
+
+static int force_create_empty_nodes_serial(int no, int topnode, int bits, peano1D x, peano1D y, peano1D z, int *nodecount,
+                                           int *nextfree)
+{
+    int i, j, k;
 
     if(TopNodes[topnode].Daughter >= 0)
     {
@@ -1052,45 +1400,8 @@ int force_create_empty_nodes(int no, int topnode, int bits, peano1D x, peano1D y
             for(j = 0; j < 2; j++)
                 for(k = 0; k < 2; k++)
                 {
-                    sub = 7 & peano_hilbert_key((x << 1) + i, (y << 1) + j, (z << 1) + k, bits);
-
-                    count = i + 2 * j + 4 * k;
-
-                    Nodes[no].u.suns[count] = *nextfree;
-
-                    /* H0 (top-leaf router geometry SSOT): map this child topnode
-                     * (PH offset Daughter+sub) to the physical Nodes[] slot
-                     * (*nextfree) whose exact center/len is set just below.  NOTE
-                     * the topnode child offset `sub` is Peano-Hilbert while the
-                     * Nodes suns index `count` is Morton i+2j+4k — they differ, so
-                     * the router MUST read geometry via this map, never derive it. */
-                    TopNodeNodeIndex[TopNodes[topnode].Daughter + sub] = *nextfree;
-
-                    lenhalf = 0.25 * Nodes[no].len;
-                    Nodes[*nextfree].len = 0.5 * Nodes[no].len;
-                    Nodes[*nextfree].center[0] = Nodes[no].center[0] + (2 * i - 1) * lenhalf;
-                    Nodes[*nextfree].center[1] = Nodes[no].center[1] + (2 * j - 1) * lenhalf;
-                    Nodes[*nextfree].center[2] = Nodes[no].center[2] + (2 * k - 1) * lenhalf;
-
-                    for(n = 0; n < 8; n++)
-                        Nodes[*nextfree].u.suns[n] = -1;
-
-                    if(TopNodes[TopNodes[topnode].Daughter + sub].Daughter == -1)
-                    {
-                        DomainNodeIndex[TopNodes[TopNodes[topnode].Daughter + sub].Leaf] = *nextfree;
-                        /* H0 SSOT consistency: a leaf topnode's router slot must equal
-                         * its DomainNodeIndex entry (both are *nextfree here). Guards
-                         * against future desync of the two maps. */
-                        if(TopNodeNodeIndex[TopNodes[topnode].Daughter + sub] !=
-                           DomainNodeIndex[TopNodes[TopNodes[topnode].Daughter + sub].Leaf])
-                        {
-                            printf("force_create_empty_nodes: TopNodeNodeIndex/DomainNodeIndex mismatch "
-                                   "(child topnode %d, leaf %d)\n",
-                                   TopNodes[topnode].Daughter + sub,
-                                   TopNodes[TopNodes[topnode].Daughter + sub].Leaf);
-                            endrun(91560);
-                        }
-                    }
+                    const int child_no = *nextfree;
+                    const int child_top = force_init_empty_child_node(no, topnode, bits, x, y, z, i, j, k, child_no);
 
                     *nextfree = *nextfree + 1;
                     *nodecount = *nodecount + 1;
@@ -1109,12 +1420,104 @@ int force_create_empty_nodes(int no, int topnode, int bits, peano1D x, peano1D y
                         return -1; /* signal to caller to retry with larger TreeAllocFactor */
                     }
 
-                    if(force_create_empty_nodes(*nextfree - 1, TopNodes[topnode].Daughter + sub,
-                                             bits + 1, 2 * x + i, 2 * y + j, 2 * z + k, nodecount, nextfree) < 0)
+                    if(force_create_empty_nodes_serial(child_no, child_top,
+                                                       bits + 1, 2 * x + i, 2 * y + j, 2 * z + k, nodecount, nextfree) < 0)
                         return -1;
                 }
     }
     return 0;
+}
+
+int force_create_empty_nodes(int no, int topnode, int bits, peano1D x, peano1D y, peano1D z, int *nodecount,
+                              int *nextfree)
+{
+#ifdef _OPENMP
+    /* Depth-2 parallel top-tree materialization: precompute exact TopNodes subtree sizes
+     * so every depth-2 subtree (up to 64 independent branches) gets its exact deterministic
+     * [nextfree_start, nodecount_start] offset — bit-for-bit identical Nodes[] slots to
+     * serial DFS while parallelizing peano_hilbert_key() across OpenMP threads. */
+    if(topnode == 0 && bits == 1 && TopNodes[0].Daughter >= 0 && NTopnodes >= 4096
+       && gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NTopnodes))
+    {
+        std::vector<int> desc_cnt;
+        bool prep_ok = true;
+        try { desc_cnt.assign((size_t) NTopnodes, 0); }
+        catch(const std::bad_alloc &) { prep_ok = false; }
+        if(prep_ok)
+        {
+            for(int t = NTopnodes - 1; t >= 0; t--)
+            {
+                const int d = TopNodes[t].Daughter;
+                if(d >= 0)
+                {
+                    if(d <= t || d + 7 >= NTopnodes) {prep_ok = false; break;}
+                    int sum = 8;
+                    for(int s = 0; s < 8; s++) {sum += desc_cnt[(size_t)(d + s)];}
+                    desc_cnt[(size_t) t] = sum;
+                }
+            }
+        }
+        /* Only take parallel path when entire top-tree strictly fits below MaxNodes (so any
+         * MaxNodes overflow runs the exact serial path with identical diagnostic & retry). */
+        if(prep_ok && desc_cnt[0] == NTopnodes - 1 && (long long)(*nodecount) + (long long) desc_cnt[0] < (long long) MaxNodes)
+        {
+            struct EmptySubtreeTask {
+                int no, topnode, bits, nc_start, nf_start;
+                peano1D x, y, z;
+            };
+            EmptySubtreeTask tasks[64];
+            int ntasks = 0;
+            int cur_nc = *nodecount;
+            int cur_nf = *nextfree;
+
+            for(int i1 = 0; i1 < 2; i1++)
+                for(int j1 = 0; j1 < 2; j1++)
+                    for(int k1 = 0; k1 < 2; k1++)
+                    {
+                        const int c1_no = cur_nf++;
+                        cur_nc++;
+                        const int c1_top = force_init_empty_child_node(no, topnode, bits, x, y, z, i1, j1, k1, c1_no);
+                        if(TopNodes[c1_top].Daughter >= 0)
+                        {
+                            const peano1D x1 = 2 * x + i1, y1 = 2 * y + j1, z1 = 2 * z + k1;
+                            for(int i2 = 0; i2 < 2; i2++)
+                                for(int j2 = 0; j2 < 2; j2++)
+                                    for(int k2 = 0; k2 < 2; k2++)
+                                    {
+                                        const int c2_no = cur_nf++;
+                                        cur_nc++;
+                                        const int c2_top = force_init_empty_child_node(c1_no, c1_top, bits + 1, x1, y1, z1, i2, j2, k2, c2_no);
+                                        const int sub_sz = desc_cnt[(size_t) c2_top];
+                                        if(sub_sz > 0)
+                                        {
+                                            tasks[ntasks++] = {c2_no, c2_top, bits + 2, cur_nc, cur_nf,
+                                                               2 * x1 + i2, 2 * y1 + j2, 2 * z1 + k2};
+                                            cur_nc += sub_sz;
+                                            cur_nf += sub_sz;
+                                        }
+                                    }
+                        }
+                    }
+
+            int any_err = 0;
+#pragma omp parallel for schedule(dynamic, 1) reduction(|:any_err)
+            for(int ti = 0; ti < ntasks; ti++)
+            {
+                int loc_nc = tasks[ti].nc_start;
+                int loc_nf = tasks[ti].nf_start;
+                if(force_create_empty_nodes_serial(tasks[ti].no, tasks[ti].topnode, tasks[ti].bits,
+                                                   tasks[ti].x, tasks[ti].y, tasks[ti].z, &loc_nc, &loc_nf) < 0)
+                {
+                    any_err = 1;
+                }
+            }
+            *nodecount = cur_nc;
+            *nextfree  = cur_nf;
+            return any_err ? -1 : 0;
+        }
+    }
+#endif
+    return force_create_empty_nodes_serial(no, topnode, bits, x, y, z, nodecount, nextfree);
 }
 
 
@@ -1128,14 +1531,16 @@ int force_create_empty_nodes(int no, int topnode, int bits, peano1D x, peano1D y
 void force_insert_pseudo_particles(void)
 {
     GIZMO_TIMER_FUNCTION();
-    int i, index;
-    
-    for(i = 0; i < NTopleaves; i++)
+    const int pseudo_base = All.TreeNodeIndexBase + MaxNodes + MaxForeignNodes;
+    const int ntl = NTopleaves;
+    const int me = ThisTask;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, ntl))
+#endif
+    for(int i = 0; i < ntl; i++)
     {
-        index = DomainNodeIndex[i];
-        
-        if(DomainTask[i] != ThisTask)
-            Nodes[index].u.suns[0] = All.TreeNodeIndexBase + MaxNodes + MaxForeignNodes + i;    /* pseudo-particles live above the foreign-node range */
+        if(DomainTask[i] != me)
+            Nodes[DomainNodeIndex[i]].u.suns[0] = pseudo_base + i;    /* pseudo-particles live above the foreign-node range */
     }
 }
 
@@ -1181,23 +1586,6 @@ struct DomainNODE
         Vec3<MyFloat> rt_source_lum_s;
         Vec3<MyFloat> rt_source_lum_vs;
 #endif
-#ifdef SINK_PHOTONMOMENTUM
-        MyFloat sink_lum; Vec3<MyFloat> sink_lum_grad;
-#endif
-#ifdef SINK_CALC_DISTANCES
-        MyFloat sink_mass;
-        Vec3<MyFloat> sink_pos;
-#if defined(SINK_NODE_MOTION_TRACKED)
-        int N_SINK;
-        Vec3<MyFloat> sink_vel;
-#ifdef SPECIAL_POINT_MOTION
-        Vec3<MyFloat> sink_acc;
-#endif
-#ifdef  SINGLE_STAR_FB_TIMESTEPLIMIT
-        MyFloat MaxFeedbackVel;
-#endif
-#endif
-#endif
 #ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
         SymmetricTensor2<MyFloat> tidal_tensorps_prevstep;
 #endif
@@ -1212,163 +1600,466 @@ struct DomainNODE
 #endif
     };
 
+#if defined(SINK_CALC_DISTANCES) || defined(SINK_PHOTONMOMENTUM)
+/* Sparse side-stream record for top-leaves with non-default sink moments:
+ * avoids shipping 64-120 B of sink fields on >99.9% of dark top-leaves while
+ * preserving value-identical unpacked Nodes[] moments across all configs. */
+struct DomainSINK
+    {
+        int leaf_idx;
+#ifdef SINK_PHOTONMOMENTUM
+        MyFloat sink_lum;
+        Vec3<MyFloat> sink_lum_grad;
+#endif
+#ifdef SINK_CALC_DISTANCES
+        MyFloat sink_mass;
+        Vec3<MyFloat> sink_pos;
+#if defined(SINK_NODE_MOTION_TRACKED)
+        int N_SINK;
+        Vec3<MyFloat> sink_vel;
+#ifdef SPECIAL_POINT_MOTION
+        Vec3<MyFloat> sink_acc;
+#endif
+#ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
+        MyFloat MaxFeedbackVel;
+#endif
+#endif
+#endif
+    };
+
+static inline bool domain_sink_is_default(const struct NODE &nd)
+{
+#ifdef SINK_PHOTONMOMENTUM
+    if(nd.sink_lum != (MyFloat)0 || nd.sink_lum_grad[0] != (MyFloat)0
+       || nd.sink_lum_grad[1] != (MyFloat)0 || nd.sink_lum_grad[2] != (MyFloat)1) {return false;}
+#endif
+#ifdef SINK_CALC_DISTANCES
+    if(nd.sink_mass != (MyFloat)0 || nd.sink_pos[0] != (MyFloat)0
+       || nd.sink_pos[1] != (MyFloat)0 || nd.sink_pos[2] != (MyFloat)0) {return false;}
+#if defined(SINK_NODE_MOTION_TRACKED)
+    if(nd.N_SINK != 0 || nd.sink_vel[0] != (MyFloat)0
+       || nd.sink_vel[1] != (MyFloat)0 || nd.sink_vel[2] != (MyFloat)0) {return false;}
+#ifdef SPECIAL_POINT_MOTION
+    if(nd.sink_acc[0] != (MyFloat)0 || nd.sink_acc[1] != (MyFloat)0
+       || nd.sink_acc[2] != (MyFloat)0) {return false;}
+#endif
+#ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
+    if(nd.MaxFeedbackVel != (MyFloat)0) {return false;}
+#endif
+#endif
+#endif
+    return true;
+}
+
+static inline void domain_sink_set_default(struct NODE &nd)
+{
+#ifdef SINK_PHOTONMOMENTUM
+    nd.sink_lum = (MyFloat)0;
+    nd.sink_lum_grad = Vec3<MyFloat>{(MyFloat)0, (MyFloat)0, (MyFloat)1};
+#endif
+#ifdef SINK_CALC_DISTANCES
+    nd.sink_mass = (MyFloat)0;
+    nd.sink_pos = Vec3<MyFloat>{};
+#if defined(SINK_NODE_MOTION_TRACKED)
+    nd.N_SINK = 0;
+    nd.sink_vel = Vec3<MyFloat>{};
+#ifdef SPECIAL_POINT_MOTION
+    nd.sink_acc = Vec3<MyFloat>{};
+#endif
+#ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
+    nd.MaxFeedbackVel = (MyFloat)0;
+#endif
+#endif
+#endif
+}
+
+static std::vector<struct DomainSINK> pseudo_sink_local_pending;
+static std::vector<struct DomainSINK> pseudo_sink_global_pending;
+static int pseudo_sink_valid_pending = 0;
+#endif
+
 /*! State shared between force_exchange_pseudodata_post() and ..._complete().
  *  In the tree build, let_run_exchange runs between the two, concurrently with
- *  the nonblocking pseudodata all-gathers. */
+ *  the nonblocking pseudodata all-gather. */
 static struct DomainNODE *DomainMoment_pending = NULL;
-static MPI_Request *pseudo_requests_pending = NULL;
+static MPI_Request pseudo_request_pending = MPI_REQUEST_NULL;
+static int *pseudo_elem_offset_pending = NULL;
 static int *pseudo_recvcounts_pending = NULL;
 static int *pseudo_recvoffset_pending = NULL;
-static int  pseudo_n_requests_pending = 0;
-static int  pseudo_post_failed = 0;   /* the post stopped before every segment was exchanged */
+static int  pseudo_segments_pending = 0;
 
-static void force_exchange_pseudodata_post(int blocking);
-void force_exchange_pseudodata_issue(void) {force_exchange_pseudodata_post(0);}
+/* Non-blocking stepped recursive-doubling state for power-of-2 dense pseudodata
+ * exchanges (>4 MiB, <=1 GiB). Uses zero dynamic memory (reads contiguous offsets
+ * directly from pseudo_elem_offset_pending and keeps at most 2 static MPI_Requests
+ * per hop on dedicated TAG_PSEUDO_RD) so the 50-230 MB DomainNODE exchange overlaps
+ * let_run_exchange() cleanly while avoiding Cray MPICH MPI_Iallgatherv issues. */
+static int          pseudo_rd_active = 0;
+static unsigned int pseudo_rd_mask = 0;
+static uint64_t     pseudo_rd_total_bytes = 0;
+static int          pseudo_rd_nreqs = 0;
+static MPI_Request  pseudo_rd_reqs[2] = {MPI_REQUEST_NULL, MPI_REQUEST_NULL};
 
-/* blocking=1 for the synchronous wrapper, whose caller (the moment refresh) has no work to overlap with the
- * exchange: a blocking Allgatherv can use MPI's tuned algorithms, and it was the faster form in a measured
- * many-rank case. The segments are then exchanged one after another rather than together. The same bytes land
- * in the same places either way. */
-static void force_exchange_pseudodata_post(int blocking)
+static inline uint64_t pseudo_rd_byte_off(int rank_idx)
+{
+    if(rank_idx >= NTask) {return pseudo_rd_total_bytes;}
+    return (uint64_t) pseudo_elem_offset_pending[rank_idx] * (uint64_t) sizeof(struct DomainNODE);
+}
+
+static void pseudo_rd_post_hop(unsigned int mask)
+{
+    pseudo_rd_nreqs = 0;
+    const int peer    = (int) ((unsigned int) ThisTask ^ mask);
+    const int my_lo   = (int) ((unsigned int) ThisTask & ~(mask - 1U));
+    const int my_hi   = my_lo + (int) mask;
+    const int peer_lo = (int) ((unsigned int) peer & ~(mask - 1U));
+    const int peer_hi = peer_lo + (int) mask;
+    const uint64_t send_off = pseudo_rd_byte_off(my_lo);
+    const uint64_t send_len = pseudo_rd_byte_off(my_hi) - send_off;
+    const uint64_t recv_off = pseudo_rd_byte_off(peer_lo);
+    const uint64_t recv_len = pseudo_rd_byte_off(peer_hi) - recv_off;
+    unsigned char *base = (unsigned char *) DomainMoment_pending;
+    if(recv_len > 0)
+    {
+        const int rc = MPI_Irecv(base + (size_t) recv_off, (int) recv_len, MPI_BYTE,
+                                 peer, TAG_PSEUDO_RD, MPI_COMM_WORLD, &pseudo_rd_reqs[pseudo_rd_nreqs++]);
+        if(rc != MPI_SUCCESS) {gizmo_fatal_fast_exit(rc, "force_exchange_pseudodata: MPI_Irecv failed");}
+    }
+    if(send_len > 0)
+    {
+        const int rc = MPI_Isend(base + (size_t) send_off, (int) send_len, MPI_BYTE,
+                                 peer, TAG_PSEUDO_RD, MPI_COMM_WORLD, &pseudo_rd_reqs[pseudo_rd_nreqs++]);
+        if(rc != MPI_SUCCESS) {gizmo_fatal_fast_exit(rc, "force_exchange_pseudodata: MPI_Isend failed");}
+    }
+}
+
+void force_exchange_pseudodata_progress(void)
+{
+    if(!pseudo_rd_active) {return;}
+    while(pseudo_rd_active)
+    {
+        if(pseudo_rd_nreqs > 0)
+        {
+            int flag = 0;
+            const int rc = MPI_Testall(pseudo_rd_nreqs, pseudo_rd_reqs, &flag, MPI_STATUSES_IGNORE);
+            if(rc != MPI_SUCCESS) {gizmo_fatal_fast_exit(rc, "force_exchange_pseudodata_progress: MPI_Testall failed");}
+            if(!flag) {return;}
+            pseudo_rd_nreqs = 0;
+        }
+        pseudo_rd_mask <<= 1;
+        if(pseudo_rd_mask < (unsigned int) NTask)
+        {
+            pseudo_rd_post_hop(pseudo_rd_mask);
+            if(pseudo_rd_nreqs > 0) {return;}
+        }
+        else
+        {
+            pseudo_rd_active = 0;
+        }
+    }
+}
+
+static void force_exchange_pseudodata_post(int blocking, int already_preflighted);
+void force_exchange_pseudodata_issue(void) {force_exchange_pseudodata_post(0, /*already_preflighted=*/1);}
+
+/* Packs all segments owned by each rank into one contiguous run per rank so the entire
+ * topleaf moment exchange runs as ONE collective instead of All.DomainSegmentsPerRank
+ * separate collectives (32x fewer collective starts/progress contexts at 128 nodes).
+ * blocking=1 (moment refresh), sparse >GIZMO_ALLGATHERV_P2P_SPARSE_BYTES, dense power-of-2
+ * >GIZMO_ALLGATHERV_P2P_DENSE_BYTES, or >INT_MAX totals use gizmo_mpi_allgatherv_typed();
+ * smaller/non-power-of-2 nonblocking dense calls overlap a single MPI_Iallgatherv(MPI_BYTE). */
+static int pseudo_preflight_leaves = -1;
+
+static int force_exchange_pseudodata_total_leaves(int segments)
+{
+    int total_leaves = 0;
+    for(int ta = 0; ta < NTask; ta++)
+    {
+        for(int m = 0; m < segments; m++)
+        {
+            const int s = DomainStartList[ta * segments + m];
+            const int e = DomainEndList[ta * segments + m];
+            if(e >= s) {total_leaves += (e - s + 1);}
+        }
+    }
+    return total_leaves;
+}
+
+static int force_exchange_pseudodata_preflight_local(int total_leaves)
+{
+    pseudo_preflight_leaves = total_leaves;
+    const size_t n_dm = (size_t)(total_leaves > 0 ? total_leaves : 1);
+    const size_t dm_bytes = gizmo_mymalloc_rounded_size(n_dm * sizeof(struct DomainNODE));
+    const size_t rk_bytes = gizmo_mymalloc_rounded_size((size_t)NTask * sizeof(int));
+#if defined(SINK_CALC_DISTANCES) || defined(SINK_PHOTONMOMENTUM)
+    const int need_sink_cnts = (NTask > 1 && total_leaves > 0) ? 1 : 0;
+    const size_t need_bytes = dm_bytes + (need_sink_cnts ? 5 : 3) * rk_bytes;
+    const int need_blocks = need_sink_cnts ? 6 : 4;
+#else
+    const size_t need_bytes = dm_bytes + 3 * rk_bytes;
+    const int need_blocks = 4;
+#endif
+    if(!gizmo_alloc_fits_this_rank(need_bytes, need_blocks))
+    {
+        gizmo_request_controlled_stop(90000077,
+            "force_exchange_pseudodata_post: insufficient Base arena for DomainMoment staging",
+            __FILE__, __LINE__, __FUNCTION__);
+        return 0;
+    }
+    return 1;
+}
+
+static void force_exchange_pseudodata_post(int blocking, int already_preflighted)
 {
     GIZMO_TIMER_FUNCTION();
-    int i, no, m;
     /* Re-entrant issue() (a prior issue had no matching complete()): soft
      * bad-stop + return BEFORE allocating/posting a second exchange, so the
      * already-pending one is left intact for its complete(). No poll here
      * (a nonblocking collective may be outstanding); drains at a later poll. */
     if(DomainMoment_pending != NULL) {endrun(90000075); return;}
-    pseudo_post_failed = 0;
 
-    DomainMoment_pending = (struct DomainNODE *) mymalloc("DomainMoment", NTopleaves * sizeof(struct DomainNODE));
+    const int segments = All.DomainSegmentsPerRank;
+    pseudo_segments_pending = segments;
+    pseudo_request_pending = MPI_REQUEST_NULL;
+
+    const int total_leaves = (already_preflighted && pseudo_preflight_leaves >= 0)
+        ? pseudo_preflight_leaves : force_exchange_pseudodata_total_leaves(segments);
+    pseudo_preflight_leaves = -1;
+    const size_t n_dm = (size_t)(total_leaves > 0 ? total_leaves : 1);
+    if(!already_preflighted)
+    {
+        if(!gizmo_controlled_stop_local_reason()) {(void) force_exchange_pseudodata_preflight_local(total_leaves);}
+        pseudo_preflight_leaves = -1;
+        gizmo_exit_bad_stop_if_requested("refresh:pseudo_staging_oom");
+    }
+
+    DomainMoment_pending = (struct DomainNODE *) mymalloc("DomainMoment",
+        n_dm * sizeof(struct DomainNODE));
     struct DomainNODE *DomainMoment = DomainMoment_pending;
+    pseudo_elem_offset_pending = (int *) mymalloc("pseudo_elem_offset", NTask * sizeof(int));
+    pseudo_recvcounts_pending  = (int *) mymalloc("pseudo_recvcounts",  NTask * sizeof(int));
+    pseudo_recvoffset_pending  = (int *) mymalloc("pseudo_recvoffset",  NTask * sizeof(int));
 
-    for(m = 0; m < All.DomainSegmentsPerRank; m++)
-        for(i = DomainStartList[ThisTask * All.DomainSegmentsPerRank + m];
-            i <= DomainEndList[ThisTask * All.DomainSegmentsPerRank + m]; i++)
+    int any_zero = 0;
+    int off = 0;
+    for(int ta = 0; ta < NTask; ta++)
+    {
+        int cnt = 0;
+        for(int m = 0; m < segments; m++)
         {
-            no = DomainNodeIndex[i];
-            
-            /* read out the multipole moments from the local base cells */
-            DomainMoment[i].s = Nodes[no].u.d.s;
-            DomainMoment[i].vs = Extnodes[no].vs;
-            DomainMoment[i].mass = Nodes[no].u.d.mass;
-#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
-            DomainMoment[i].gasmass = Nodes[no].gasmass;
+            const int s = DomainStartList[ta * segments + m];
+            const int e = DomainEndList[ta * segments + m];
+            if(e >= s) {cnt += (e - s + 1);}
+        }
+        pseudo_elem_offset_pending[ta] = off;
+        pseudo_recvcounts_pending[ta]  = cnt;
+        pseudo_recvoffset_pending[ta]  = off;
+        if(cnt == 0) {any_zero = 1;}
+        off += cnt;
+    }
+
+#if defined(SINK_CALC_DISTANCES) || defined(SINK_PHOTONMOMENTUM)
+    pseudo_sink_local_pending.clear();
+    pseudo_sink_global_pending.clear();
+    pseudo_sink_valid_pending = 0;
+    int sink_local_alloc_ok = 1;
 #endif
-            DomainMoment[i].hmax = Extnodes[no].hmax;
-            for(int t = 0; t < 6; t++) DomainMoment[i].hmax_per_type[t] = Extnodes[no].hmax_per_type[t];
-            DomainMoment[i].len = Nodes[no].len;
-            DomainMoment[i].vmax = Extnodes[no].vmax;
-            DomainMoment[i].divVmax = Extnodes[no].divVmax;
-            DomainMoment[i].bitflags = Nodes[no].u.d.bitflags;
-            DomainMoment[i].N_part = Nodes[no].N_part;
-            DomainMoment[i].maxsoft = Nodes[no].maxsoft;
+    int pos = pseudo_elem_offset_pending[ThisTask];
+    for(int m = 0; m < segments; m++)
+        for(int i = DomainStartList[ThisTask * segments + m];
+            i <= DomainEndList[ThisTask * segments + m]; i++)
+        {
+            const int no = DomainNodeIndex[i];
+            struct DomainNODE &dm = DomainMoment[pos++];
+
+            /* read out the multipole moments from the local base cells */
+            dm.s = Nodes[no].u.d.s;
+            dm.vs = Extnodes[no].vs;
+            dm.mass = Nodes[no].u.d.mass;
+#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
+            dm.gasmass = Nodes[no].gasmass;
+#endif
+            dm.hmax = Extnodes[no].hmax;
+            for(int t = 0; t < 6; t++) dm.hmax_per_type[t] = Extnodes[no].hmax_per_type[t];
+            dm.len = Nodes[no].len;
+            dm.vmax = Extnodes[no].vmax;
+            dm.divVmax = Extnodes[no].divVmax;
+            dm.bitflags = Nodes[no].u.d.bitflags;
+            dm.N_part = Nodes[no].N_part;
+            dm.maxsoft = Nodes[no].maxsoft;
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
-            DomainMoment[i].cr_injection = Nodes[no].cr_injection;
+            dm.cr_injection = Nodes[no].cr_injection;
 #endif
 #ifdef RT_USE_GRAVTREE
-            int k; for(k=0;k<N_RT_FREQ_BINS;k++) {DomainMoment[i].stellar_lum[k] = Nodes[no].stellar_lum[k];}
+            int k; for(k=0;k<N_RT_FREQ_BINS;k++) {dm.stellar_lum[k] = Nodes[no].stellar_lum[k];}
 #ifdef CHIMES_STELLAR_FLUXES
             for (k = 0; k < CHIMES_LOCAL_UV_NBINS; k++)
             {
-                DomainMoment[i].chimes_stellar_lum_G0[k] = Nodes[no].chimes_stellar_lum_G0[k];
-                DomainMoment[i].chimes_stellar_lum_ion[k] = Nodes[no].chimes_stellar_lum_ion[k];
+                dm.chimes_stellar_lum_G0[k] = Nodes[no].chimes_stellar_lum_G0[k];
+                dm.chimes_stellar_lum_ion[k] = Nodes[no].chimes_stellar_lum_ion[k];
             }
 #endif
 #endif
 #ifdef RT_SEPARATELY_TRACK_LUMPOS
-            DomainMoment[i].rt_source_lum_s = Nodes[no].rt_source_lum_s;
-            DomainMoment[i].rt_source_lum_vs = Extnodes[no].rt_source_lum_vs;
+            dm.rt_source_lum_s = Nodes[no].rt_source_lum_s;
+            dm.rt_source_lum_vs = Extnodes[no].rt_source_lum_vs;
 #endif
+#if defined(SINK_CALC_DISTANCES) || defined(SINK_PHOTONMOMENTUM)
+            if(sink_local_alloc_ok && !domain_sink_is_default(Nodes[no]))
+            {
+                struct DomainSINK ds = {};
+                ds.leaf_idx = i;
 #ifdef SINK_PHOTONMOMENTUM
-            DomainMoment[i].sink_lum = Nodes[no].sink_lum;
-            DomainMoment[i].sink_lum_grad = Nodes[no].sink_lum_grad;
+                ds.sink_lum = Nodes[no].sink_lum;
+                ds.sink_lum_grad = Nodes[no].sink_lum_grad;
 #endif
 #ifdef SINK_CALC_DISTANCES
-            DomainMoment[i].sink_mass = Nodes[no].sink_mass;
-            DomainMoment[i].sink_pos = Nodes[no].sink_pos;
+                ds.sink_mass = Nodes[no].sink_mass;
+                ds.sink_pos = Nodes[no].sink_pos;
 #if defined(SINK_NODE_MOTION_TRACKED)
-            DomainMoment[i].sink_vel = Nodes[no].sink_vel;
-            DomainMoment[i].N_SINK = Nodes[no].N_SINK;
+                ds.sink_vel = Nodes[no].sink_vel;
+                ds.N_SINK = Nodes[no].N_SINK;
 #ifdef SPECIAL_POINT_MOTION
-            DomainMoment[i].sink_acc = Nodes[no].sink_acc;
+                ds.sink_acc = Nodes[no].sink_acc;
 #endif
 #ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
-            DomainMoment[i].MaxFeedbackVel = Nodes[no].MaxFeedbackVel;
+                ds.MaxFeedbackVel = Nodes[no].MaxFeedbackVel;
 #endif
 #endif
+#endif
+                try { pseudo_sink_local_pending.push_back(ds); }
+                catch(const std::bad_alloc &) { sink_local_alloc_ok = 0; }
+            }
 #endif
 #ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
-            DomainMoment[i].tidal_tensorps_prevstep = Nodes[no].tidal_tensorps_prevstep;
+            dm.tidal_tensorps_prevstep = Nodes[no].tidal_tensorps_prevstep;
 #endif
 #ifdef DM_SCALARFIELD_SCREENING
-            DomainMoment[i].s_dm = Nodes[no].s_dm;
-            DomainMoment[i].mass_dm = Nodes[no].mass_dm;
-            DomainMoment[i].vs_dm = Extnodes[no].vs_dm;
+            dm.s_dm = Nodes[no].s_dm;
+            dm.mass_dm = Nodes[no].mass_dm;
+            dm.vs_dm = Extnodes[no].vs_dm;
 #endif
         }
 
-    /* Post one all-gather per All.DomainSegmentsPerRank slice; the requests (null for a
-     * blocking one) are stored in static pseudo_requests_pending and waited on in _complete().
-     * Per-slice recvcounts/recvoffset arrays must remain valid until Wait, so
-     * we allocate one set per slice and free them all in _complete(). */
-    pseudo_n_requests_pending = All.DomainSegmentsPerRank;
-    pseudo_requests_pending = (MPI_Request *) mymalloc("pseudo_requests",
-                                  All.DomainSegmentsPerRank * sizeof(MPI_Request));
-    /* null until posted: a blocking post leaves its entry null, and a stop requested part-way through the loop
-     * below leaves _complete() waiting only on what was actually posted */
-    for(m = 0; m < All.DomainSegmentsPerRank; m++) {pseudo_requests_pending[m] = MPI_REQUEST_NULL;}
-    pseudo_recvcounts_pending = (int *) mymalloc("pseudo_recvcounts",
-                                  All.DomainSegmentsPerRank * NTask * sizeof(int));
-    pseudo_recvoffset_pending = (int *) mymalloc("pseudo_recvoffset",
-                                  All.DomainSegmentsPerRank * NTask * sizeof(int));
-    for(m = 0; m < All.DomainSegmentsPerRank; m++)
+    if(total_leaves == 0) {
+#if defined(SINK_CALC_DISTANCES) || defined(SINK_PHOTONMOMENTUM)
+        pseudo_sink_valid_pending = 1;
+#endif
+        return;
+    }
+
+#if defined(SINK_CALC_DISTANCES) || defined(SINK_PHOTONMOMENTUM)
+    if(NTask > 1)
     {
-        int *rc = pseudo_recvcounts_pending + m * NTask;
-        int *ro = pseudo_recvoffset_pending + m * NTask;
-        for(int recvTask = 0; recvTask < NTask; recvTask++)
+        /* Exchange sparse non-default sink top-leaves (typically a few KB total).
+         * Count/displ buffers are preflighted in Base arena so every rank unconditionally
+         * enters the single MPI_Allgather (my_sink_cnt == -1 signals local OOM without an
+         * extra global MPI_Allreduce). */
+        int my_sink_cnt = sink_local_alloc_ok ? (int)pseudo_sink_local_pending.size() : -1;
+        int *sink_rcounts = (int *) mymalloc("pseudo_sink_rcounts", (size_t)NTask * sizeof(int));
+        int *sink_displs  = (int *) mymalloc("pseudo_sink_displs",  (size_t)NTask * sizeof(int));
+        MPI_Allgather(&my_sink_cnt, 1, MPI_INT, sink_rcounts, 1, MPI_INT, MPI_COMM_WORLD);
+        int any_sink_err = 0;
+        int64_t tot_sinks = 0;
+        int cnt_overflow = 0;
+        for(int ta = 0; ta < NTask; ta++)
         {
-            rc[recvTask] =
-                (DomainEndList[recvTask * All.DomainSegmentsPerRank + m] -
-                 DomainStartList[recvTask * All.DomainSegmentsPerRank + m] + 1)
-                * sizeof(struct DomainNODE);
-            /* MPI's all-gathers take int byte counts and displacements, so the whole pseudodata
-             * block has to stay under 2 GB.  That ceiling is a property of this exchange, not of
-             * the caller, and silently wrapping it would hand MPI a negative displacement -- so
-             * check it here, where the number is formed. */
-            const long long offset_bytes =
-                (long long) DomainStartList[recvTask * All.DomainSegmentsPerRank + m]
-                * (long long) sizeof(struct DomainNODE);
-            if(offset_bytes > (long long) INT_MAX)
-              {
-                if(ThisTask == 0)
-                  {
-                    printf("Pseudo-particle exchange needs a %lld byte offset, beyond what MPI's int displacements can carry.\n", offset_bytes);
-                    printf("There are %d top-tree leaves; lower DOMAIN_SEGMENTS_SCALE or run on fewer ranks.\n", NTopleaves);
-                    fflush(stdout);
-                  }
-                pseudo_post_failed = 1;
-                endrun(90000025);
-                return;
-              }
-            ro[recvTask] = (int) offset_bytes;
+            if(sink_rcounts[ta] < 0) {any_sink_err = 1; break;}
+            if(tot_sinks > (int64_t)INT_MAX - (int64_t)sink_rcounts[ta]) {cnt_overflow = 1; break;}
+            sink_displs[ta] = (int)tot_sinks;
+            tot_sinks += (int64_t)sink_rcounts[ta];
         }
-        if(blocking) {MPI_Allgatherv(MPI_IN_PLACE, rc[ThisTask], MPI_BYTE, &DomainMoment[0], rc, ro, MPI_BYTE, MPI_COMM_WORLD);}
+        if(any_sink_err || cnt_overflow)
+        {
+            gizmo_request_controlled_stop(90000077,
+                "force_exchange_pseudodata_post: sparse DomainSINK side-stream OOM or count overflow",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+        else if(tot_sinks > 0)
+        {
+            int glob_ok = 1;
+            try { pseudo_sink_global_pending.resize((size_t)tot_sinks); }
+            catch(const std::bad_alloc &) { glob_ok = 0; }
+            int all_glob_ok = 0;
+            MPI_Allreduce(&glob_ok, &all_glob_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+            if(!all_glob_ok)
+            {
+                pseudo_sink_global_pending.clear();
+                gizmo_request_controlled_stop(90000077,
+                    "force_exchange_pseudodata_post: OOM in global DomainSINK side-stream",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+            else
+            {
+                if(my_sink_cnt > 0)
+                {
+                    memcpy(pseudo_sink_global_pending.data() + sink_displs[ThisTask],
+                           pseudo_sink_local_pending.data(),
+                           (size_t)my_sink_cnt * sizeof(struct DomainSINK));
+                }
+                gizmo_mpi_allgatherv_typed(MPI_IN_PLACE, 0, pseudo_sink_global_pending.data(),
+                                           sink_rcounts, sink_displs,
+                                           sizeof(struct DomainSINK), MPI_COMM_WORLD);
+                pseudo_sink_valid_pending = 1;
+            }
+        }
         else
         {
-            {
-                GIZMO_TIMER_SCOPE("MPI_Iallgatherv_post");
-            MPI_Iallgatherv(MPI_IN_PLACE, rc[ThisTask], MPI_BYTE,
-                            &DomainMoment[0], rc, ro, MPI_BYTE, MPI_COMM_WORLD,
-                            &pseudo_requests_pending[m]);
-            }
+            pseudo_sink_valid_pending = 1;
+        }
+        myfree(sink_displs);
+        myfree(sink_rcounts);
+    }
+    else
+    {
+        pseudo_sink_valid_pending = 1;
+    }
+#endif
+
+    const uint64_t total_bytes = (uint64_t) total_leaves * (uint64_t) sizeof(struct DomainNODE);
+    const int is_pow2 = (NTask > 1 && (NTask & (NTask - 1)) == 0);
+    if(!blocking && is_pow2 && !any_zero
+       && total_bytes > GIZMO_ALLGATHERV_P2P_DENSE_BYTES
+       && total_bytes <= GIZMO_ALLGATHERV_P2P_CHUNK_BYTES)
+    {
+        /* Non-blocking stepped recursive-doubling: post hop 0 immediately so
+         * force_exchange_pseudodata_progress() overlaps hops across let_run_exchange(). */
+        pseudo_rd_active      = 1;
+        pseudo_rd_mask        = 1U;
+        pseudo_rd_total_bytes = total_bytes;
+        pseudo_rd_nreqs       = 0;
+        pseudo_rd_post_hop(1U);
+        if(pseudo_rd_nreqs == 0) {force_exchange_pseudodata_progress();}
+    }
+    else if(blocking
+            || (any_zero && total_bytes > GIZMO_ALLGATHERV_P2P_SPARSE_BYTES)
+            || (is_pow2 && total_bytes > GIZMO_ALLGATHERV_P2P_DENSE_BYTES)
+            || (total_bytes > (uint64_t) INT_MAX))
+    {
+        {
+            GIZMO_TIMER_SCOPE("MPI_Allgatherv");
+        gizmo_mpi_allgatherv_typed(MPI_IN_PLACE, 0, &DomainMoment[0],
+                                   pseudo_recvcounts_pending, pseudo_elem_offset_pending,
+                                   sizeof(struct DomainNODE), MPI_COMM_WORLD);
+        }
+    }
+    else
+    {
+        for(int ta = 0; ta < NTask; ta++)
+        {
+            pseudo_recvcounts_pending[ta] = (int)((uint64_t) pseudo_recvcounts_pending[ta] * (uint64_t) sizeof(struct DomainNODE));
+            pseudo_recvoffset_pending[ta] = (int)((uint64_t) pseudo_elem_offset_pending[ta] * (uint64_t) sizeof(struct DomainNODE));
+        }
+        {
+            GIZMO_TIMER_SCOPE("MPI_Iallgatherv_post");
+        MPI_Iallgatherv(MPI_IN_PLACE, 0, MPI_DATATYPE_NULL,
+                        &DomainMoment[0], pseudo_recvcounts_pending, pseudo_recvoffset_pending,
+                        MPI_BYTE, MPI_COMM_WORLD, &pseudo_request_pending);
         }
     }
 }
 
-/*! Waits on the all-gathers posted by force_exchange_pseudodata_post() (done already when posted blocking) and
- *  unpacks the received topleaf moments into the AoS Nodes_base / Extnodes_base.
+/*! Waits on the all-gather posted by force_exchange_pseudodata_post() (done already when posted blocking) and
+ *  unpacks the received topleaf moments into the AoS Nodes_base / Extnodes_base in parallel across foreign ranks.
  *  The tree build calls let_run_exchange() in between to overlap MPI; the moment
  *  refresh calls the sync wrapper force_exchange_pseudodata() below. */
 int force_exchange_pseudodata_complete(void)
@@ -1382,102 +2073,177 @@ int force_exchange_pseudodata_complete(void)
     if(DomainMoment_pending == NULL) {endrun(90000076); return 1;}
     struct DomainNODE *DomainMoment = DomainMoment_pending;
 
-    const int n_requests_issued = pseudo_n_requests_pending;
+    while(pseudo_rd_active)
     {
-        GIZMO_TIMER_SCOPE("MPI_Waitall");
-    MPI_Waitall(pseudo_n_requests_pending, pseudo_requests_pending, MPI_STATUSES_IGNORE);
+        if(pseudo_rd_nreqs > 0)
+        {
+            int rc;
+            {
+                GIZMO_TIMER_SCOPE("MPI_Waitall");
+                rc = MPI_Waitall(pseudo_rd_nreqs, pseudo_rd_reqs, MPI_STATUSES_IGNORE);
+            }
+            if(rc != MPI_SUCCESS) {gizmo_fatal_fast_exit(rc, "force_exchange_pseudodata_complete: MPI_Waitall failed");}
+            pseudo_rd_nreqs = 0;
+        }
+        pseudo_rd_mask <<= 1;
+        if(pseudo_rd_mask < (unsigned int) NTask)
+        {
+            pseudo_rd_post_hop(pseudo_rd_mask);
+        }
+        else
+        {
+            pseudo_rd_active = 0;
+        }
+    }
+    if(pseudo_request_pending != MPI_REQUEST_NULL)
+    {
+        {
+            GIZMO_TIMER_SCOPE("MPI_Wait");
+            MPI_Wait(&pseudo_request_pending, MPI_STATUS_IGNORE);
+        }
+        pseudo_request_pending = MPI_REQUEST_NULL;
     }
 
-    /* Free request/count buffers (LIFO order: ro, rc, requests). */
-    myfree(pseudo_recvoffset_pending);
-    myfree(pseudo_recvcounts_pending);
-    myfree(pseudo_requests_pending);
-    pseudo_requests_pending = NULL;
-    pseudo_recvcounts_pending = NULL;
-    pseudo_recvoffset_pending = NULL;
-    pseudo_n_requests_pending = 0;
-    /* A post that stopped part-way left segments unexchanged: unpack nothing, report failure like an unmatched complete */
-    if(pseudo_post_failed) {myfree(DomainMoment); DomainMoment_pending = NULL; pseudo_post_failed = 0; return 1;}
+#if defined(SINK_CALC_DISTANCES) || defined(SINK_PHOTONMOMENTUM)
+    const int sink_stream_failed = !pseudo_sink_valid_pending;
+    if(sink_stream_failed)
+    {
+        /* Sparse sink side-stream failed collectively in post(): dense exchange has been
+         * drained above; skip unpacking incomplete foreign moments, free staging in strict
+         * LIFO order, and return failure (1) so callers skip dependent pseudo-update/scatter. */
+        pseudo_sink_local_pending.clear();
+        pseudo_sink_global_pending.clear();
+        pseudo_sink_valid_pending = 0;
+        myfree(pseudo_recvoffset_pending);
+        myfree(pseudo_recvcounts_pending);
+        myfree(pseudo_elem_offset_pending);
+        myfree(DomainMoment);
+        pseudo_recvoffset_pending = NULL;
+        pseudo_recvcounts_pending = NULL;
+        pseudo_elem_offset_pending = NULL;
+        pseudo_segments_pending = 0;
+        DomainMoment_pending = NULL;
+        return 1;
+    }
+#endif
 
-    int i, no, m, ta;
     /* The segment count this exchange was posted with, not whatever it is now: the domain lists
      * being walked here are the ones that were current at issue time. */
-    const int segments = n_requests_issued;
-    for(ta = 0; ta < NTask; ta++)
-        if(ta != ThisTask)
-            for(m = 0; m < segments; m++)
-                for(i = DomainStartList[ta * segments + m]; i <= DomainEndList[ta * segments + m]; i++)
-                {
-                    no = DomainNodeIndex[i];
-
-                    Nodes[no].u.d.s = DomainMoment[i].s;
-                    Extnodes[no].vs = DomainMoment[i].vs;
-                    Nodes[no].u.d.mass = DomainMoment[i].mass;
-#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
-                    Nodes[no].gasmass = DomainMoment[i].gasmass;
+    const int segments = pseudo_segments_pending;
+    const int *elem_ro = pseudo_elem_offset_pending;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NTopleaves))
 #endif
-                    Extnodes[no].hmax = DomainMoment[i].hmax;
-                    for(int t = 0; t < 6; t++) Extnodes[no].hmax_per_type[t] = DomainMoment[i].hmax_per_type[t];
-                    /* The receiver's own copy is the nominal cube, so the maximum is the owner's value;
-                       taken as a maximum rather than an assignment so the node can only ever bound more
-                       of its contents, never less. */
-                    if(DomainMoment[i].len > Nodes[no].len) {Nodes[no].len = DomainMoment[i].len;}
-                    Extnodes[no].vmax = DomainMoment[i].vmax;
-                    Extnodes[no].divVmax = DomainMoment[i].divVmax;
-                    Nodes[no].N_part = DomainMoment[i].N_part;
-                    /* The type-presence bits mean "present AND owned here"; this top-leaf is
-                     * another rank's, so ours are cleared rather than imported.  The remote
-                     * multiple-particles bit is the only thing taken from the wire. */
-                    Nodes[no].u.d.bitflags = (Nodes[no].u.d.bitflags
-                                                & (~((1 << BITFLAG_MULTIPLEPARTICLES) | BITFLAG_TYPEPRESENT_MASK)))
-                                             | (DomainMoment[i].bitflags & ((1 << BITFLAG_MULTIPLEPARTICLES)));
-                    Nodes[no].maxsoft = DomainMoment[i].maxsoft;
+    for(int ta = 0; ta < NTask; ta++)
+    {
+        if(ta == ThisTask) {continue;}
+        int pos = elem_ro[ta];
+        for(int m = 0; m < segments; m++)
+            for(int i = DomainStartList[ta * segments + m]; i <= DomainEndList[ta * segments + m]; i++)
+            {
+                const struct DomainNODE &dm = DomainMoment[pos++];
+                const int no = DomainNodeIndex[i];
+
+                Nodes[no].u.d.s = dm.s;
+                Extnodes[no].vs = dm.vs;
+                Nodes[no].u.d.mass = dm.mass;
+#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
+                Nodes[no].gasmass = dm.gasmass;
+#endif
+                Extnodes[no].hmax = dm.hmax;
+                for(int t = 0; t < 6; t++) Extnodes[no].hmax_per_type[t] = dm.hmax_per_type[t];
+                /* The receiver's own copy is the nominal cube, so the maximum is the owner's value;
+                   taken as a maximum rather than an assignment so the node can only ever bound more
+                   of its contents, never less. */
+                if(dm.len > Nodes[no].len) {Nodes[no].len = dm.len;}
+                Extnodes[no].vmax = dm.vmax;
+                Extnodes[no].divVmax = dm.divVmax;
+                Nodes[no].N_part = dm.N_part;
+                /* The type-presence bits mean "present AND owned here"; this top-leaf is
+                 * another rank's, so ours are cleared rather than imported.  The remote
+                 * multiple-particles bit is the only thing taken from the wire. */
+                Nodes[no].u.d.bitflags = (Nodes[no].u.d.bitflags
+                                            & (~((1 << BITFLAG_MULTIPLEPARTICLES) | BITFLAG_TYPEPRESENT_MASK)))
+                                         | (dm.bitflags & ((1 << BITFLAG_MULTIPLEPARTICLES)));
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+                Nodes[no].u.d.bitflags &= ~(1u << BITFLAG_PURE_TYPE4_NODE);
+                if(NODE_TYPE_PRESENCE(dm.bitflags) == (1u << 4)) {
+                    Nodes[no].u.d.bitflags |= (1u << BITFLAG_PURE_TYPE4_NODE);
+                }
+#endif
+                Nodes[no].maxsoft = dm.maxsoft;
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
-                    Nodes[no].cr_injection = DomainMoment[i].cr_injection;
+                Nodes[no].cr_injection = dm.cr_injection;
 #endif
 #ifdef RT_USE_GRAVTREE
-                    int k; for(k=0;k<N_RT_FREQ_BINS;k++) {Nodes[no].stellar_lum[k] = DomainMoment[i].stellar_lum[k];}
+                int k; for(k=0;k<N_RT_FREQ_BINS;k++) {Nodes[no].stellar_lum[k] = dm.stellar_lum[k];}
 #ifdef CHIMES_STELLAR_FLUXES
-                    for (k = 0; k < CHIMES_LOCAL_UV_NBINS; k++)
-                    {
-                        Nodes[no].chimes_stellar_lum_G0[k] = DomainMoment[i].chimes_stellar_lum_G0[k];
-                        Nodes[no].chimes_stellar_lum_ion[k] = DomainMoment[i].chimes_stellar_lum_ion[k];
-                    }
+                for (k = 0; k < CHIMES_LOCAL_UV_NBINS; k++)
+                {
+                    Nodes[no].chimes_stellar_lum_G0[k] = dm.chimes_stellar_lum_G0[k];
+                    Nodes[no].chimes_stellar_lum_ion[k] = dm.chimes_stellar_lum_ion[k];
+                }
 #endif
 #endif
 #ifdef RT_SEPARATELY_TRACK_LUMPOS
-                    Nodes[no].rt_source_lum_s = DomainMoment[i].rt_source_lum_s;
-                    Extnodes[no].rt_source_lum_vs = DomainMoment[i].rt_source_lum_vs;
+                Nodes[no].rt_source_lum_s = dm.rt_source_lum_s;
+                Extnodes[no].rt_source_lum_vs = dm.rt_source_lum_vs;
 #endif
-#ifdef SINK_PHOTONMOMENTUM
-                    Nodes[no].sink_lum = DomainMoment[i].sink_lum;
-                    Nodes[no].sink_lum_grad = DomainMoment[i].sink_lum_grad;
-#endif
-#ifdef SINK_CALC_DISTANCES
-                    Nodes[no].sink_mass = DomainMoment[i].sink_mass;
-                    Nodes[no].sink_pos = DomainMoment[i].sink_pos;
-#if defined(SINK_NODE_MOTION_TRACKED)
-                    Nodes[no].sink_vel = DomainMoment[i].sink_vel;
-                    Nodes[no].N_SINK = DomainMoment[i].N_SINK;
-#ifdef SPECIAL_POINT_MOTION
-                    Nodes[no].sink_acc = DomainMoment[i].sink_acc;
-#endif
-#ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
-                    Nodes[no].MaxFeedbackVel = DomainMoment[i].MaxFeedbackVel;
-#endif
-#endif
+#if defined(SINK_CALC_DISTANCES) || defined(SINK_PHOTONMOMENTUM)
+                domain_sink_set_default(Nodes[no]);
 #endif
 #ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
-                    Nodes[no].tidal_tensorps_prevstep = DomainMoment[i].tidal_tensorps_prevstep;
+                Nodes[no].tidal_tensorps_prevstep = dm.tidal_tensorps_prevstep;
 #endif
 #ifdef DM_SCALARFIELD_SCREENING
-                    Nodes[no].s_dm = DomainMoment[i].s_dm;
-                    Nodes[no].mass_dm = DomainMoment[i].mass_dm;
-                    Extnodes[no].vs_dm = DomainMoment[i].vs_dm;
+                Nodes[no].s_dm = dm.s_dm;
+                Nodes[no].mass_dm = dm.mass_dm;
+                Extnodes[no].vs_dm = dm.vs_dm;
 #endif
-                }
+            }
+    }
+#if defined(SINK_CALC_DISTANCES) || defined(SINK_PHOTONMOMENTUM)
+    if(pseudo_sink_valid_pending)
+    {
+        for(size_t sk = 0; sk < pseudo_sink_global_pending.size(); sk++)
+        {
+            const struct DomainSINK &ds = pseudo_sink_global_pending[sk];
+            if(ds.leaf_idx < 0 || ds.leaf_idx >= NTopleaves || DomainTask[ds.leaf_idx] == ThisTask) {continue;}
+            const int no = DomainNodeIndex[ds.leaf_idx];
+#ifdef SINK_PHOTONMOMENTUM
+            Nodes[no].sink_lum = ds.sink_lum;
+            Nodes[no].sink_lum_grad = ds.sink_lum_grad;
+#endif
+#ifdef SINK_CALC_DISTANCES
+            Nodes[no].sink_mass = ds.sink_mass;
+            Nodes[no].sink_pos = ds.sink_pos;
+#if defined(SINK_NODE_MOTION_TRACKED)
+            Nodes[no].sink_vel = ds.sink_vel;
+            Nodes[no].N_SINK = ds.N_SINK;
+#ifdef SPECIAL_POINT_MOTION
+            Nodes[no].sink_acc = ds.sink_acc;
+#endif
+#ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
+            Nodes[no].MaxFeedbackVel = ds.MaxFeedbackVel;
+#endif
+#endif
+#endif
+        }
+    }
+    pseudo_sink_local_pending.clear();
+    pseudo_sink_global_pending.clear();
+    pseudo_sink_valid_pending = 0;
+#endif
 
+    /* Free count/offset/payload buffers in strict LIFO order. */
+    myfree(pseudo_recvoffset_pending);
+    myfree(pseudo_recvcounts_pending);
+    myfree(pseudo_elem_offset_pending);
     myfree(DomainMoment);
+    pseudo_recvoffset_pending = NULL;
+    pseudo_recvcounts_pending = NULL;
+    pseudo_elem_offset_pending = NULL;
+    pseudo_segments_pending = 0;
     DomainMoment_pending = NULL;
     return 0;
 }
@@ -1488,7 +2254,7 @@ int force_exchange_pseudodata_complete(void)
  *  pseudo-update work and drains at its poll). */
 int force_exchange_pseudodata(void)
 {
-    force_exchange_pseudodata_post(1);
+    force_exchange_pseudodata_post(1, /*already_preflighted=*/0);
     return force_exchange_pseudodata_complete();
 }
 
@@ -1740,6 +2506,19 @@ void force_treeupdate_pseudos(int no)
 #endif
 #endif
     }
+    else
+    {
+        Nodes[no].sink_pos = Vec3<MyFloat>{};
+#if defined(SINK_NODE_MOTION_TRACKED)
+        Nodes[no].sink_vel = Vec3<MyFloat>{};
+#if defined(SPECIAL_POINT_MOTION)
+        Nodes[no].sink_acc = Vec3<MyFloat>{};
+#endif
+#ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
+        Nodes[no].MaxFeedbackVel = (MyFloat)0;
+#endif
+#endif
+    }
 #endif
 #ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
     {MyFloat inv_mass = 1.0/(mass+MIN_REAL_NUMBER); int k; for(k=0;k<6;k++) {Nodes[no].tidal_tensorps_prevstep.data[k] = tidal_tensorps_prevstep.data[k] * inv_mass;}}
@@ -1877,6 +2656,7 @@ void force_tree_note_type_presence(int particle)
     const int type = (int) P[particle].Type;
     if(type < 0 || type >= 6) {return;}
     const unsigned int bit = (1u << ((unsigned int) type + BITFLAG_TYPEPRESENT_SHIFT));
+    gravity_note_retyped(particle);   /* the source-reach map's per-type reach for its top leaf */
 
     int no = Father[particle];
     if(no < 0)
@@ -1899,6 +2679,7 @@ void force_tree_note_type_presence(int particle)
         const int has_mirror = (soa && soa->bitflags && k_soa >= 0);
         if(!(Nodes[no].u.d.bitflags & bit)) {Nodes[no].u.d.bitflags |= bit;}
         if(has_mirror && !(soa->bitflags[k_soa] & bit)) {soa->bitflags[k_soa] |= bit;}
+        mode_b_host_tree_sync_node(no);
         no = Nodes[no].u.d.father;
     }
 }
@@ -1935,6 +2716,7 @@ void force_add_element_to_tree(int iparent, int ichild)
     if(TreeReconstructFlag)
     {
         Father[ichild] = g_force_global_topology_valid ? Father[iparent] : -1;
+        mode_b_host_tree_invalidate();
         return;
     }
 #endif
@@ -1959,6 +2741,7 @@ void force_add_element_to_tree(int iparent, int ichild)
         if(htmp > Extnodes[father].hmax_per_type[ptype]) {
             Extnodes[father].hmax_per_type[ptype] = (MyFloat)htmp;
         }
+        mode_b_host_tree_on_insert(iparent, ichild, no, father, ptype, htmp, (double) new_hmax);
     }
     /* Keep SoA walk-mirror coherent with the AoS Extnodes
      * change above.  hmax is read by the walk's opening criteria (vmax was
@@ -2035,6 +2818,18 @@ static int    IncompleteImportNode = -1, IncompleteImportType = -1;
 static int    IncompleteImportHaveExample = 0;
 static unsigned long long IncompleteImportID = 0;
 static double IncompleteImportLen = 0, IncompleteImportMass = 0;
+#define GRAVITY_SHORTFALL_NODE_CAP 512
+static int    IncompleteImportNodes[GRAVITY_SHORTFALL_NODE_CAP];
+static int    IncompleteImportNodeCount = 0;
+static int    IncompleteImportNodeOverflow = 0;
+
+static void gravity_record_shortfall_node_locked(int node)
+{
+    if(node < 0) {return;}
+    for(int k = 0; k < IncompleteImportNodeCount; k++) {if(IncompleteImportNodes[k] == node) {return;}}
+    if(IncompleteImportNodeCount < GRAVITY_SHORTFALL_NODE_CAP) {IncompleteImportNodes[IncompleteImportNodeCount++] = node;}
+    else {IncompleteImportNodeOverflow = 1;}
+}
 
 void gravity_note_incomplete_import(int node, unsigned long long id, int ptype, double len, double mass)
 {
@@ -2062,6 +2857,33 @@ void gravity_note_incomplete_import_count(long long n)
     {
         IncompleteImportCount += n;
     }
+}
+
+void gravity_note_incomplete_import_nodes(const int *nodes, int n, int overflow)
+{
+    if(n <= 0 && !overflow) {return;}
+#ifdef _OPENMP
+#pragma omp critical(_incomplete_import_)
+#endif
+    {
+        if(overflow) {IncompleteImportNodeOverflow = 1;}
+        for(int k = 0; k < n; k++) {gravity_record_shortfall_node_locked(nodes[k]);}
+    }
+}
+
+int gravity_get_incomplete_import_nodes(int *out, int cap, int *overflow_out)
+{
+    int n = 0;
+#ifdef _OPENMP
+#pragma omp critical(_incomplete_import_)
+#endif
+    {
+        if(overflow_out) {*overflow_out = IncompleteImportNodeOverflow;}
+        n = (IncompleteImportNodeCount < cap) ? IncompleteImportNodeCount : cap;
+        if(IncompleteImportNodeCount > cap && overflow_out) {*overflow_out = 1;}
+        for(int k = 0; k < n; k++) {out[k] = IncompleteImportNodes[k];}
+    }
+    return n;
 }
 
 /* For both host and device walks: how many of the shortfalls were of the unrepairable kind. */
@@ -2097,6 +2919,8 @@ void gravity_clear_incomplete_import(void)
     UnshippableImportCount = 0;
     IncompleteImportCount = 0;
     IncompleteImportHaveExample = 0;
+    IncompleteImportNodeCount = 0;
+    IncompleteImportNodeOverflow = 0;
 }
 
 /* How many accepted elements a walk holds between traversal and evaluation. The run lives
@@ -2273,17 +3097,26 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
     unsigned char *payload_loaded = (unsigned char *) ws;
 #endif
     int n_records = 0;
+    const ModeBHostTreeView *hv_grav = mode_b_host_tree_view_if_ready();
+    const int *nextnode_host = (hv_grav && hv_grav->nextnode) ? hv_grav->nextnode : Nextnode;
 #define GRAV_WALK_MASK_SET(mask, m)  ((mask)[(m) / GRAV_WALK_MASK_BITS] |= (1ULL << ((m) % GRAV_WALK_MASK_BITS)))
 #define GRAV_WALK_MASK_TEST(mask, m) (((mask)[(m) / GRAV_WALK_MASK_BITS] >> ((m) % GRAV_WALK_MASK_BITS)) & 1ULL)
 
     /* Import-completeness notes are held here until the packet completes (a packet of several
      * that is abandoned for a pseudo-particle must leave no trace of the walk it did not
      * finish), then handed to the shared counters through the same calls as before. */
-    struct { long long count, unshippable; int have_example, node, ptype; unsigned long long id; double len, mass; } notes = {0, 0, 0, 0, 0, 0ULL, 0.0, 0.0};
+    struct {
+        long long count, unshippable;
+        int have_example, node, ptype;
+        unsigned long long id;
+        double len, mass;
+        int nodes[64], n_nodes, overflow;
+    } notes = {0, 0, 0, 0, 0, 0ULL, 0.0, 0.0, {0}, 0, 0};
     auto commit_notes = [&]()
     {
         if(notes.have_example) {gravity_note_incomplete_import(notes.node, notes.id, notes.ptype, notes.len, notes.mass);}
         gravity_note_incomplete_import_count(notes.count - (notes.have_example ? 1 : 0));
+        if(notes.n_nodes > 0 || notes.overflow) {gravity_note_incomplete_import_nodes(notes.nodes, notes.n_nodes, notes.overflow);}
         gravity_note_unshippable_import(notes.unshippable);
     };
 
@@ -2332,6 +3165,9 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
 #endif
         /* the target's inputs to the shared pair evaluation, fixed for this walk */
         grav_pair_tgt_t tgt{}; tgt.ptype = mem.open.ptype; tgt.pmass = mem.pmass; tgt.h = mem.open.soft; tgt.zeta = mem.zeta; tgt.ags_bitflag = AGS_kernel_shared_BITFLAG; tgt.pm = pm;
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+        tgt.stellar_r_loc = (mem.open.ptype == 4) ? grav_stellar_effective_radius((double)P[tm].StellarDilationRadius, mem.open.soft) : 0.0;
+#endif
 #ifdef SINK_DYNFRICTION_FROMTREE
         tgt.sink_mass = sink_mass;
 #endif
@@ -2503,9 +3339,18 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                     }
 #endif
                     dr = src_pos - pos;
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+                    src.is_stellar_source = (ptype == 4 && P[no].Type == 4) ? 1 : 0;
+                    if(src.is_stellar_source) {
+                        src.stellar_velocity = src_vel;
+#ifdef BOX_SHEARING
+                        NGB_SHEARBOX_BOUNDARY_VELCORR_(pos, src_pos, src.stellar_velocity, -1);
+#endif
+                    }
+#endif
                     GRAVITY_NEAREST_XYZ(dr[0],dr[1],dr[2],-1);
                     r2 = dr.norm_sq();
-                    mass = P[no].Mass;
+                    mass = P[no].GravitatingMass();
 
 #ifdef GRAVITY_SPHERICAL_SYMMETRY
                     r_source = grav_spherical_symmetry_r_from_center(src_pos[0],src_pos[1],src_pos[2],center[0],center[1],center[2]);
@@ -2536,7 +3381,7 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
 #if defined(SINGLE_STAR_TIMESTEPPING)
                         prox_target.vel = vel;
 #endif
-                        grav_sink_prox_leaf_src_t prox_src = {}; prox_src.src_type = P[no].Type; prox_src.src_mass = P[no].Mass; prox_src.motion.vel = src_vel;   /* the state this interaction was evaluated at, so the pair (dr, vel) feeding Min_Sink_Approach_Time stays mutually consistent on a Hermite pass */
+                        grav_sink_prox_leaf_src_t prox_src = {}; prox_src.src_type = P[no].Type; prox_src.src_mass = mass; prox_src.motion.vel = src_vel;   /* the state this interaction was evaluated at, so the pair (dr, vel) feeding Min_Sink_Approach_Time stays mutually consistent on a Hermite pass */
 #if defined(SPECIAL_POINT_MOTION) || defined(SPECIAL_POINT_WEIGHTED_MOTION)
                         prox_src.motion.acc = P[no].Acc_Total_PrevStep;
 #endif
@@ -2649,6 +3494,22 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                      * secondary semantics -- restore the Type + AGS_zeta the node moment cannot carry,
                      * via the shared seam (identical to the GPU walk). */
                     if(fl_tag == 1) { grav_apply_foreign_leaf_identity(fl_tag, fl_type, fl_zeta, fl_soft, &ptype_sec, &zeta_sec, &h_p); }
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+                    {
+                        const unsigned int bf = nop->u.d.bitflags;
+                        const bool local_pure_star = !(bf & (1u << BITFLAG_INTERNAL_TOPLEVEL)) &&
+                            (NODE_TYPE_PRESENCE(bf) == (1u << 4));
+                        const bool pure_star_node = (ptype_sec < 0) &&
+                            (local_pure_star || (bf & (1u << BITFLAG_PURE_TYPE4_NODE)));
+                        src.is_stellar_source = (ptype == 4 && (ptype_sec == 4 || pure_star_node)) ? 1 : 0;
+                        if(src.is_stellar_source) {
+                            src.stellar_velocity = Extnodes[no].vs;
+#ifdef BOX_SHEARING
+                            NGB_SHEARBOX_BOUNDARY_VELCORR_(pos, nop->u.d.s, src.stellar_velocity, -1);
+#endif
+                        }
+                    }
+#endif
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
                     gasmass = nop->gasmass;
 #endif
@@ -2674,6 +3535,14 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                             r2 = dr.norm_sq();
 #if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
                             dv = HermiteGhostTab[k_gh].vel - vel;
+#endif
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+                            if(ptype == 4 && ptype_sec == 4) {
+                                src.stellar_velocity = HermiteGhostTab[k_gh].vel;
+#ifdef BOX_SHEARING
+                                NGB_SHEARBOX_BOUNDARY_VELCORR_(pos, HermiteGhostTab[k_gh].pos, src.stellar_velocity, -1);
+#endif
+                            }
 #endif
                         }
                     }
@@ -2968,7 +3837,7 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                 DataNodeList[exportindex[task]].NodeList[exportnodecount[task]++] =
                 DomainNodeIndex[no - (treeBase + maxNodes + maxForeignNodes)];
                 if(exportnodecount[task] < NODELISTLENGTH) {DataNodeList[exportindex[task]].NodeList[exportnodecount[task]] = -1;}
-                no = Nextnode[treeSlots + (no - treeBase - maxNodes - maxForeignNodes)];
+                no = nextnode_host[treeSlots + (no - treeBase - maxNodes - maxForeignNodes)];
                 continue;
             }
             /* ok we have an internal node on the local processor, need to decide if we open it and go further or keep it */
@@ -3106,6 +3975,12 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                 {
                     notes.count++;
                     if(!notes.have_example) {notes.have_example = 1; notes.node = no; notes.id = (unsigned long long) P[members[m].target].ID; notes.ptype = ptype; notes.len = (double) nop->len; notes.mass = (double) nop->u.d.mass;}
+                    if(node_kind == GRAV_NODE_FOREIGN_TRUNCATED)
+                    {
+                        int dup = 0;
+                        for(int k = 0; k < notes.n_nodes; k++) {if(notes.nodes[k] == no) {dup = 1; break;}}
+                        if(!dup) {if(notes.n_nodes < 64) {notes.nodes[notes.n_nodes++] = no;} else {notes.overflow = 1;}}
+                    }
                     if(node_kind == GRAV_NODE_FOREIGN_UNSHIPPABLE) {notes.unshippable++;}
                 }
                 /* ok this member will be using this node */
@@ -3134,7 +4009,7 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
 
         /* advance for used nodes: note this used to be above, now handled down here so we can use the 'no/nop' structures above */
         if(no < treeSlots) {
-            no = Nextnode[no];
+            no = nextnode_host[no];
         } else {
             no = nop->u.d.sibling;
         }
@@ -3197,6 +4072,9 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
 #endif
 #ifdef EVALPOTENTIAL
         P[target_m].Potential = out.core.pot;
+#endif
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+        grav_publish_stellar_frame(target_m, P, mem.open.soft, out.core, out.optional);
 #endif
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
         P[target_m].tidal_tensorps = out.optional.tidal_tensorps;
@@ -3313,7 +4191,7 @@ int force_treeevaluate_ewald_correction(int target, int *exportflag, int *export
                 }
 
                 dr = P[no].Pos - pos;
-                mass = P[no].Mass;
+                mass = P[no].GravitatingMass();
             }
             else            /* we have an  internal node */
             {
@@ -3470,7 +4348,8 @@ int force_treeevaluate_ewald_correction(int target, int *exportflag, int *export
                         {
                             gravity_note_incomplete_import(no, (unsigned long long) P[target].ID, P[target].Type,
                                                            (double) nop->len, (double) nop->u.d.mass);
-                            if(node_kind == GRAV_NODE_FOREIGN_UNSHIPPABLE) {gravity_note_unshippable_import(1);}
+                            if(node_kind == GRAV_NODE_FOREIGN_TRUNCATED) {gravity_note_incomplete_import_nodes(&no, 1, 0);}
+                            else {gravity_note_unshippable_import(1);}
                         }
                     }
                 }
@@ -3563,7 +4442,7 @@ int subfind_force_treeevaluate_potential(int target)
             dx = P[no].Pos[0] - pos_x;
             dy = P[no].Pos[1] - pos_y;
             dz = P[no].Pos[2] - pos_z;
-            mass = P[no].Mass;
+            mass = P[no].GravitatingMass();
         }
         else
         {
@@ -3645,6 +4524,97 @@ int subfind_force_treeevaluate_potential(int target)
 
 
 
+struct retained_tree_pool_t {
+    struct NODE    *nodes_base;
+    struct extNODE *extnodes_base;
+    long long       node_slots;
+    int            *nextnode;
+    long long       nextnode_slots;
+    int            *father;
+    int             father_slots;
+    int            *foreign_tag;
+    int            *foreign_type;
+    MyFloat        *foreign_zeta;
+    MyFloat        *foreign_soft;
+    int             foreign_slots;
+    int             has_retained;
+};
+
+static struct retained_tree_pool_t g_retained_tree_pool = {0};
+static long long g_live_node_slots = 0;
+static long long g_live_nextnode_slots = 0;
+static int       g_live_father_slots = 0;
+static int       g_live_foreign_sidecar_slots = 0;
+
+static long long retained_pool_bytes(const struct retained_tree_pool_t *p)
+{
+    long long b = 0;
+    if(p->nodes_base)    {b += p->node_slots * (long long) sizeof(struct NODE);}
+    if(p->extnodes_base) {b += p->node_slots * (long long) sizeof(struct extNODE);}
+    if(p->nextnode)      {b += p->nextnode_slots * (long long) sizeof(int);}
+    if(p->father)        {b += (long long) p->father_slots * (long long) sizeof(int);}
+    if(p->foreign_tag)   {b += (long long) p->foreign_slots * (long long) sizeof(int);}
+    if(p->foreign_type)  {b += (long long) p->foreign_slots * (long long) sizeof(int);}
+    if(p->foreign_zeta)  {b += (long long) p->foreign_slots * (long long) sizeof(MyFloat);}
+    if(p->foreign_soft)  {b += (long long) p->foreign_slots * (long long) sizeof(MyFloat);}
+    return b;
+}
+
+static void release_retained_pool_contents(struct retained_tree_pool_t *p)
+{
+    if(p->father) {gpu_father_free(p->father); p->father = NULL;}
+    void *batch[7] = {
+        p->nextnode, p->extnodes_base, p->nodes_base,
+        p->foreign_tag, p->foreign_type, p->foreign_zeta, p->foreign_soft
+    };
+    p->nextnode = NULL; p->extnodes_base = NULL; p->nodes_base = NULL;
+    p->foreign_tag = NULL; p->foreign_type = NULL; p->foreign_zeta = NULL; p->foreign_soft = NULL;
+    gpu_tree_free_bytes_batch(batch, 7);
+    p->node_slots = 0; p->nextnode_slots = 0; p->father_slots = 0; p->foreign_slots = 0;
+    p->has_retained = 0;
+}
+
+static void tree_zero_foreign_sidecars_omp(int *tag, int *type, MyFloat *zeta, MyFloat *soft, size_t count)
+{
+    if(count == 0) {return;}
+    const size_t chunk = 65536;
+    const size_t nchunks = (count + chunk - 1) / chunk;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(count >= 65536)
+#endif
+    for(size_t ci = 0; ci < nchunks; ci++) {
+        const size_t lo = ci * chunk;
+        const size_t n = (lo + chunk < count) ? chunk : (count - lo);
+        if(tag)  {memset(tag  + lo, 0, n * sizeof(int));}
+        if(type) {memset(type + lo, 0, n * sizeof(int));}
+        if(zeta) {memset(zeta + lo, 0, n * sizeof(MyFloat));}
+        if(soft) {memset(soft + lo, 0, n * sizeof(MyFloat));}
+    }
+}
+
+static void tree_copy_bytes_omp(void *dst, const void *src, size_t nbytes)
+{
+    if(!dst || !src || nbytes == 0) {return;}
+    const size_t chunk = 1024ULL * 1024ULL;
+    const size_t nchunks = (nbytes + chunk - 1) / chunk;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(nbytes >= 4ULL * 1024ULL * 1024ULL)
+#endif
+    for(size_t ci = 0; ci < nchunks; ci++) {
+        const size_t lo = ci * chunk;
+        const size_t n = (lo + chunk < nbytes) ? chunk : (nbytes - lo);
+        memcpy((char *) dst + lo, (const char *) src + lo, n);
+    }
+}
+
+void force_tree_release_retained(void)
+{
+    if(!g_retained_tree_pool.has_retained) {return;}
+    release_retained_pool_contents(&g_retained_tree_pool);
+    gpu_gravity_tree_release();
+    if(!tree_allocated_flag) {gizmo_mem_account_set(GIZMO_MEM_TREE_NODES, 0);}
+}
+
 /*! This function allocates the memory used for storage of the tree and of
  *  auxiliary arrays needed for tree-walk and link-lists.  Usually,
  *  maxnodes approximately equal to 0.7*tree_particle_slots is sufficient to
@@ -3657,6 +4627,17 @@ void force_treeallocate(int maxnodes, int tree_particle_slots, int foreign_node_
     size_t bytes;
     double allbytes = 0, allbytes_topleaves = 0;
     double u;
+    struct retained_tree_pool_t retained = g_retained_tree_pool;
+    memset(&g_retained_tree_pool, 0, sizeof(g_retained_tree_pool));
+    const int had_retained_soa = retained.has_retained;
+    auto abort_cleanup_retained = [&]() {
+        release_retained_pool_contents(&retained);
+        if(had_retained_soa) {gpu_gravity_tree_release();}
+    };
+    g_live_node_slots = 0;
+    g_live_nextnode_slots = 0;
+    g_live_father_slots = 0;
+    g_live_foreign_sidecar_slots = 0;
     
     tree_allocated_flag = 1;
     /* Reset the tree-node byte total for a fresh tree. Every caller frees the prior
@@ -3688,6 +4669,7 @@ void force_treeallocate(int maxnodes, int tree_particle_slots, int foreign_node_
                tree_particle_slots, All.TreeNodeIndexBase);
         fflush(stdout);
         gizmo_request_controlled_stop(90001023, "force_treeallocate: particle slots exceed the tree node index base (restarting with a much larger PartAllocFactor is the usual cause; restart with the original value, or start a fresh run at the larger one)", __FILE__, __LINE__, __FUNCTION__);
+        abort_cleanup_retained();
         return;
     }
     if(NumPart > tree_particle_slots)
@@ -3696,6 +4678,7 @@ void force_treeallocate(int maxnodes, int tree_particle_slots, int foreign_node_
                NumPart, tree_particle_slots);
         fflush(stdout);
         gizmo_request_controlled_stop(90001025, "force_treeallocate: local particle count exceeds the tree's particle slots", __FILE__, __LINE__, __FUNCTION__);
+        abort_cleanup_retained();
         return;
     }
     All.TreeParticleSlots = tree_particle_slots;
@@ -3804,6 +4787,7 @@ void force_treeallocate(int maxnodes, int tree_particle_slots, int foreign_node_
              * or NULL-checks and skips its payload before touching the tree.  The base is fixed
              * for the run, so unlike the LET foreign arena this cannot be retried smaller. */
             gizmo_request_controlled_stop(90001022, "force_treeallocate: tree node index space exceeds the int range (add ranks/nodes, or lower PartAllocFactor so the tree index base is smaller)", __FILE__, __LINE__, __FUNCTION__);
+            abort_cleanup_retained();
             return;
         }
     }
@@ -3824,33 +4808,69 @@ void force_treeallocate(int maxnodes, int tree_particle_slots, int foreign_node_
      * kernels can read/write them directly.  Same pattern as Father[] and
      * Nextnode[] below.  Skip mymalloc accounting; kokkos_malloc has its
      * own. */
-    bytes = (size_t) total_node_slots * sizeof(struct NODE);
-    Nodes_base = (struct NODE *) gpu_tree_alloc_host_built_bytes(bytes, "tree_nodes");
-    if(!Nodes_base)
+    if(retained.nodes_base && retained.extnodes_base
+       && retained.node_slots >= total_node_slots
+       && (retained.node_slots <= 2LL * total_node_slots
+           || (retained.node_slots <= 4LL * total_node_slots
+               && gizmo_tree_speculative_grow_fits((size_t)(retained.node_slots - total_node_slots) * (sizeof(struct NODE) + sizeof(struct extNODE)),
+                                                   (size_t)(retained.node_slots - total_node_slots) * (sizeof(struct NODE) + sizeof(struct extNODE))))))
     {
-        printf("failed to allocate %d tree-nodes (%g MB) in SharedSpace.\n",
-               MaxNodes, bytes / (1024.0 * 1024.0));
-        /* UVM OOM (per-rank). Controlled-stop request + return BEFORE `Nodes = Nodes_base - TreeNodeIndexBase`
-         * so the wild alias is never formed; Nodes_base stays NULL for the caller's check.
-         * DomainNodeIndex + tree_allocated_flag are already set (partial allocation) -- safe
-         * not because nothing was allocated, but because the caller immediately polls (all-rank
-         * sites) or NULL-checks + skips payload (restart turn) before any tree use. */
-        gizmo_request_controlled_stop(90000082, "force_treeallocate: tree Nodes UVM/SharedSpace OOM (add ranks/nodes or reduce tree/LET-foreign demand)", __FILE__, __LINE__, __FUNCTION__);
-        return;
+        Nodes_base    = retained.nodes_base;    retained.nodes_base    = NULL;
+        Extnodes_base = retained.extnodes_base; retained.extnodes_base = NULL;
+        g_live_node_slots = retained.node_slots;
+        retained.node_slots = 0;
+        gizmo_mem_account_add(GIZMO_MEM_TREE_NODES, g_live_node_slots * (long long) sizeof(struct NODE));
+        gizmo_mem_account_add(GIZMO_MEM_TREE_NODES, g_live_node_slots * (long long) sizeof(struct extNODE));
     }
-    gizmo_mem_account_add(GIZMO_MEM_TREE_NODES, (long long) bytes);   /* Nodes_base */
-    bytes = (size_t) total_node_slots * sizeof(struct extNODE);
-    Extnodes_base = (struct extNODE *) gpu_tree_alloc_host_built_bytes(bytes, "tree_extnodes");
-    if(!Extnodes_base)
+    else
     {
-        printf("failed to allocate %d tree-extnodes (%g MB) in SharedSpace.\n",
-               MaxNodes, bytes / (1024.0 * 1024.0));
-        /* UVM OOM (per-rank). Controlled-stop request + return BEFORE `Extnodes = Extnodes_base - TreeNodeIndexBase`
-         * so the wild alias is never formed; Extnodes_base stays NULL for the caller's check. */
-        gizmo_request_controlled_stop(90000083, "force_treeallocate: tree Extnodes UVM/SharedSpace OOM (add ranks/nodes or reduce tree/LET-foreign demand)", __FILE__, __LINE__, __FUNCTION__);
-        return;
+        {
+            void *ret_nodes[2] = {retained.extnodes_base, retained.nodes_base};
+            retained.extnodes_base = NULL;
+            retained.nodes_base    = NULL;
+            gpu_tree_free_bytes_batch(ret_nodes, 2);
+        }
+        retained.node_slots = 0;
+        /* Optional pre-reserved foreign slots must never turn a clean allocation into a
+         * controlled stop: if the foreign-padded allocation fails, retry local-only (0 foreign
+         * slots) and let force_tree_grow_foreign_storage size on demand after LET counting. */
+        for(int alloc_try = 0; alloc_try < 2; alloc_try++)
+        {
+            if(alloc_try == 1)
+            {
+                if(foreign_slots <= 0) {break;}
+                if(Nodes_base) {gpu_tree_free_bytes(Nodes_base); Nodes_base = NULL;}
+                foreign_slots = 0;
+                node_arrays_foreign_slots = 0;
+                total_node_slots = (long long) MaxNodes + 1LL;
+            }
+            bytes = (size_t) total_node_slots * sizeof(struct NODE);
+            Nodes_base = (struct NODE *) gpu_tree_alloc_host_built_bytes(bytes, "tree_nodes");
+            if(!Nodes_base) {continue;}
+            bytes = (size_t) total_node_slots * sizeof(struct extNODE);
+            Extnodes_base = (struct extNODE *) gpu_tree_alloc_host_built_bytes(bytes, "tree_extnodes");
+            if(Extnodes_base) {break;}
+        }
+        if(!Nodes_base)
+        {
+            printf("failed to allocate %d tree-nodes (%g MB) in SharedSpace.\n",
+                   MaxNodes, ((double) total_node_slots * sizeof(struct NODE)) / (1024.0 * 1024.0));
+            gizmo_request_controlled_stop(90000082, "force_treeallocate: tree Nodes UVM/SharedSpace OOM (add ranks/nodes or reduce tree/LET-foreign demand)", __FILE__, __LINE__, __FUNCTION__);
+            abort_cleanup_retained();
+            return;
+        }
+        gizmo_mem_account_add(GIZMO_MEM_TREE_NODES, total_node_slots * (long long) sizeof(struct NODE));   /* Nodes_base */
+        if(!Extnodes_base)
+        {
+            printf("failed to allocate %d tree-extnodes (%g MB) in SharedSpace.\n",
+                   MaxNodes, ((double) total_node_slots * sizeof(struct extNODE)) / (1024.0 * 1024.0));
+            gizmo_request_controlled_stop(90000083, "force_treeallocate: tree Extnodes UVM/SharedSpace OOM (add ranks/nodes or reduce tree/LET-foreign demand)", __FILE__, __LINE__, __FUNCTION__);
+            abort_cleanup_retained();
+            return;
+        }
+        gizmo_mem_account_add(GIZMO_MEM_TREE_NODES, total_node_slots * (long long) sizeof(struct extNODE));   /* Extnodes_base */
+        g_live_node_slots = total_node_slots;
     }
-    gizmo_mem_account_add(GIZMO_MEM_TREE_NODES, (long long) bytes);   /* Extnodes_base */
     Nodes = Nodes_base - All.TreeNodeIndexBase;
     Extnodes = Extnodes_base - All.TreeNodeIndexBase;
     /* Nextnode also in SharedSpace; soa->nextnode_aux is aliased to
@@ -3860,35 +4880,62 @@ void force_treeallocate(int maxnodes, int tree_particle_slots, int foreign_node_
      * directly so they don't consume Nextnode[] slots, but we extend the buffer so the
      * pseudo-particle range stays in bounds after the index shift. */
     long long nextnode_slots = (long long) tree_particle_slots + (long long) NTopnodes + (long long) MaxForeignNodes;
-    bytes = (size_t) nextnode_slots * sizeof(int);
-    Nextnode = (int *) gpu_tree_alloc_bytes(bytes, "tree_nextnode");
-    if(!Nextnode)
+    if(retained.nextnode
+       && retained.nextnode_slots >= nextnode_slots
+       && retained.nextnode_slots <= 2LL * nextnode_slots)
     {
-        printf("Failed to allocate %lld 'Nextnode' slots (%g MB) in SharedSpace\n",
-               nextnode_slots, bytes / (1024.0 * 1024.0));
-        /* UVM OOM (per-rank). Controlled-stop request + return BEFORE gpu_gravity_tree_alias_nextnode()
-         * so a NULL Nextnode is never registered; Nextnode stays NULL for the caller's check. */
-        gizmo_request_controlled_stop(90000084, "force_treeallocate: tree Nextnode UVM/SharedSpace OOM (add ranks/nodes or reduce tree/LET-foreign demand)", __FILE__, __LINE__, __FUNCTION__);
-        return;
+        Nextnode = retained.nextnode; retained.nextnode = NULL;
+        g_live_nextnode_slots = retained.nextnode_slots;
+        retained.nextnode_slots = 0;
+        gpu_gravity_tree_alias_nextnode(Nextnode, (int) nextnode_slots);
+        gizmo_mem_account_add(GIZMO_MEM_TREE_NODES, g_live_nextnode_slots * (long long) sizeof(int));
     }
-    gpu_gravity_tree_alias_nextnode(Nextnode, (int) nextnode_slots);
-    gizmo_mem_account_add(GIZMO_MEM_TREE_NODES, (long long) bytes);   /* Nextnode */
+    else
+    {
+        if(retained.nextnode) {gpu_tree_free_bytes(retained.nextnode); retained.nextnode = NULL; retained.nextnode_slots = 0;}
+        bytes = (size_t) nextnode_slots * sizeof(int);
+        Nextnode = (int *) gpu_tree_alloc_bytes(bytes, "tree_nextnode");
+        if(!Nextnode)
+        {
+            printf("Failed to allocate %lld 'Nextnode' slots (%g MB) in SharedSpace\n",
+                   nextnode_slots, bytes / (1024.0 * 1024.0));
+            gizmo_request_controlled_stop(90000084, "force_treeallocate: tree Nextnode UVM/SharedSpace OOM (add ranks/nodes or reduce tree/LET-foreign demand)", __FILE__, __LINE__, __FUNCTION__);
+            abort_cleanup_retained();
+            return;
+        }
+        gpu_gravity_tree_alias_nextnode(Nextnode, (int) nextnode_slots);
+        gizmo_mem_account_add(GIZMO_MEM_TREE_NODES, (long long) bytes);   /* Nextnode */
+        g_live_nextnode_slots = nextnode_slots;
+    }
     /* Father[] is UVM (SharedSpace) so the GPU father kernel can
      * write into it directly and host readers (setup_smoothinglengths etc.)
      * page-fault on touch.  No per-tree-build deep_copy needed.  Skip the
      * mymalloc accounting; the matching gpu_father_free lives in force_treefree. */
-    bytes = (size_t)tree_particle_slots * sizeof(int);
-    Father = gpu_father_alloc(tree_particle_slots);
-    if(!Father)
+    if(retained.father
+       && retained.father_slots >= tree_particle_slots
+       && (long long) retained.father_slots <= 2LL * (long long) tree_particle_slots)
     {
-        printf("Failed to allocate %d spaces for 'Father' array (%g MB) in SharedSpace\n",
-               tree_particle_slots, bytes / (1024.0 * 1024.0));
-        /* UVM OOM (per-rank). Controlled-stop request + return BEFORE any Father[i] write/use;
-         * Father stays NULL for the caller's check. */
-        gizmo_request_controlled_stop(90000085, "force_treeallocate: tree Father UVM/SharedSpace OOM (add ranks/nodes or reduce tree/LET-foreign demand)", __FILE__, __LINE__, __FUNCTION__);
-        return;
+        Father = retained.father; retained.father = NULL;
+        g_live_father_slots = retained.father_slots;
+        retained.father_slots = 0;
+        gizmo_mem_account_add(GIZMO_MEM_TREE_NODES, (long long) g_live_father_slots * (long long) sizeof(int));
     }
-    gizmo_mem_account_add(GIZMO_MEM_TREE_NODES, (long long) bytes);   /* Father */
+    else
+    {
+        if(retained.father) {gpu_father_free(retained.father); retained.father = NULL; retained.father_slots = 0;}
+        bytes = (size_t)tree_particle_slots * sizeof(int);
+        Father = gpu_father_alloc(tree_particle_slots);
+        if(!Father)
+        {
+            printf("Failed to allocate %d spaces for 'Father' array (%g MB) in SharedSpace\n",
+                   tree_particle_slots, bytes / (1024.0 * 1024.0));
+            gizmo_request_controlled_stop(90000085, "force_treeallocate: tree Father UVM/SharedSpace OOM (add ranks/nodes or reduce tree/LET-foreign demand)", __FILE__, __LINE__, __FUNCTION__);
+            abort_cleanup_retained();
+            return;
+        }
+        gizmo_mem_account_add(GIZMO_MEM_TREE_NODES, (long long) bytes);   /* Father */
+        g_live_father_slots = tree_particle_slots;
+    }
     /* The foreign-leaf identity sidecar follows the foreign node storage: one entry per foreign slot reserved above,
      * zeroed, so every slot reads as a plain node until the install writes it.  With no slots reserved, or if the
      * sidecar cannot be had, the pointers stay NULL (which every reader tests for), AllocatedForeignNodes stays 0,
@@ -3897,30 +4944,81 @@ void force_treeallocate(int maxnodes, int tree_particle_slots, int foreign_node_
     ForeignLeafTag = ForeignLeafType = NULL; ForeignLeafZeta = ForeignLeafSoft = NULL;
     if(foreign_slots > 0)
     {
-        ForeignLeafTag  = (int *)     gpu_tree_alloc_host_built_bytes((size_t) foreign_slots * sizeof(int),     "tree_foreign_tag");
-        ForeignLeafType = (int *)     gpu_tree_alloc_host_built_bytes((size_t) foreign_slots * sizeof(int),     "tree_foreign_type");
-        ForeignLeafZeta = (MyFloat *) gpu_tree_alloc_host_built_bytes((size_t) foreign_slots * sizeof(MyFloat), "tree_foreign_zeta");
-        ForeignLeafSoft = (MyFloat *) gpu_tree_alloc_host_built_bytes((size_t) foreign_slots * sizeof(MyFloat), "tree_foreign_soft");
-        if(ForeignLeafTag && ForeignLeafType && ForeignLeafZeta && ForeignLeafSoft)
+        if(retained.foreign_tag && retained.foreign_type && retained.foreign_zeta && retained.foreign_soft
+           && retained.foreign_slots >= foreign_slots
+           && ((long long) retained.foreign_slots <= 2LL * (long long) foreign_slots
+               || ((long long) retained.foreign_slots <= 4LL * (long long) foreign_slots
+                   && gizmo_tree_speculative_grow_fits((size_t)(retained.foreign_slots - foreign_slots) * (2ULL * sizeof(int) + 2ULL * sizeof(MyFloat)),
+                                                       (size_t)(retained.foreign_slots - foreign_slots) * (2ULL * sizeof(int) + 2ULL * sizeof(MyFloat))))))
         {
-            memset(ForeignLeafTag,  0, (size_t) foreign_slots * sizeof(int));
-            memset(ForeignLeafType, 0, (size_t) foreign_slots * sizeof(int));
-            memset(ForeignLeafZeta, 0, (size_t) foreign_slots * sizeof(MyFloat));
-            memset(ForeignLeafSoft, 0, (size_t) foreign_slots * sizeof(MyFloat));
-            gizmo_mem_account_add(GIZMO_MEM_TREE_NODES, (long long) foreign_slots * (long long) (2 * sizeof(int) + 2 * sizeof(MyFloat)));
-            AllocatedForeignNodes = foreign_slots;
+            ForeignLeafTag  = retained.foreign_tag;  retained.foreign_tag  = NULL;
+            ForeignLeafType = retained.foreign_type; retained.foreign_type = NULL;
+            ForeignLeafZeta = retained.foreign_zeta; retained.foreign_zeta = NULL;
+            ForeignLeafSoft = retained.foreign_soft; retained.foreign_soft = NULL;
+            g_live_foreign_sidecar_slots = retained.foreign_slots;
+            retained.foreign_slots = 0;
+            /* Preserve already-allocated retained headroom when BOTH host node arrays and the
+             * retained GPU mirror already cover it, avoiding clamping alloc/used to 1.00 and
+             * triggering immediate re-enabling/realloc on the next build. Zero the full enabled
+             * range so no stale tags can ever be exposed. */
+            int enable_foreign = foreign_slots;
+            {
+                const int soa_cap_now = gpu_gravity_tree_capacity();
+                const int soa_fcap_now = gpu_gravity_tree_foreign_leaf_cap();
+                if(soa_cap_now > 0 && soa_fcap_now > 0) {
+                    const long long local_slots_now = (long long) MaxNodes + 1LL;
+                    long long host_cap = g_live_node_slots - local_slots_now;
+                    if(host_cap > (long long) g_live_foreign_sidecar_slots) {host_cap = (long long) g_live_foreign_sidecar_slots;}
+                    if(host_cap > (long long) MaxForeignNodes) {host_cap = (long long) MaxForeignNodes;}
+                    long long mirror_cap = (long long) soa_cap_now - local_slots_now;
+                    if(mirror_cap > (long long) soa_fcap_now) {mirror_cap = (long long) soa_fcap_now;}
+                    if(mirror_cap < host_cap) {host_cap = mirror_cap;}
+                    if(host_cap > (long long) enable_foreign) {enable_foreign = (int) host_cap;}
+                }
+            }
+            if(enable_foreign > 0)
+            {
+                memset(ForeignLeafTag,  0, (size_t) enable_foreign * sizeof(int));
+                memset(ForeignLeafType, 0, (size_t) enable_foreign * sizeof(int));
+                memset(ForeignLeafZeta, 0, (size_t) enable_foreign * sizeof(MyFloat));
+                memset(ForeignLeafSoft, 0, (size_t) enable_foreign * sizeof(MyFloat));
+            }
+            gizmo_mem_account_add(GIZMO_MEM_TREE_NODES, (long long) g_live_foreign_sidecar_slots * (long long) (2 * sizeof(int) + 2 * sizeof(MyFloat)));
+            AllocatedForeignNodes = enable_foreign;
+            node_arrays_foreign_slots = enable_foreign;
         }
         else
         {
-            printf("force_treeallocate: rank %d could not allocate the foreign-leaf sidecars for %d reserved foreign slots; "
-                   "this tree's import will be sized at the exchange instead.\n", ThisTask, foreign_slots);
-            fflush(stdout);
-            if(ForeignLeafTag)  {gpu_tree_free_bytes(ForeignLeafTag);  ForeignLeafTag  = NULL;}
-            if(ForeignLeafType) {gpu_tree_free_bytes(ForeignLeafType); ForeignLeafType = NULL;}
-            if(ForeignLeafZeta) {gpu_tree_free_bytes(ForeignLeafZeta); ForeignLeafZeta = NULL;}
-            if(ForeignLeafSoft) {gpu_tree_free_bytes(ForeignLeafSoft); ForeignLeafSoft = NULL;}
+            {
+                void *ret_f[4] = {retained.foreign_tag, retained.foreign_type, retained.foreign_zeta, retained.foreign_soft};
+                retained.foreign_tag = NULL; retained.foreign_type = NULL; retained.foreign_zeta = NULL; retained.foreign_soft = NULL;
+                gpu_tree_free_bytes_batch(ret_f, 4);
+            }
+            retained.foreign_slots = 0;
+            ForeignLeafTag  = (int *)     gpu_tree_alloc_host_built_bytes((size_t) foreign_slots * sizeof(int),     "tree_foreign_tag");
+            ForeignLeafType = (int *)     gpu_tree_alloc_host_built_bytes((size_t) foreign_slots * sizeof(int),     "tree_foreign_type");
+            ForeignLeafZeta = (MyFloat *) gpu_tree_alloc_host_built_bytes((size_t) foreign_slots * sizeof(MyFloat), "tree_foreign_zeta");
+            ForeignLeafSoft = (MyFloat *) gpu_tree_alloc_host_built_bytes((size_t) foreign_slots * sizeof(MyFloat), "tree_foreign_soft");
+            if(ForeignLeafTag && ForeignLeafType && ForeignLeafZeta && ForeignLeafSoft)
+            {
+                tree_zero_foreign_sidecars_omp(ForeignLeafTag, ForeignLeafType, ForeignLeafZeta, ForeignLeafSoft, (size_t) foreign_slots);
+                gizmo_mem_account_add(GIZMO_MEM_TREE_NODES, (long long) foreign_slots * (long long) (2 * sizeof(int) + 2 * sizeof(MyFloat)));
+                AllocatedForeignNodes = foreign_slots;
+                g_live_foreign_sidecar_slots = foreign_slots;
+            }
+            else
+            {
+                printf("force_treeallocate: rank %d could not allocate the foreign-leaf sidecars for %d reserved foreign slots; "
+                       "this tree's import will be sized at the exchange instead.\n", ThisTask, foreign_slots);
+                fflush(stdout);
+                void *fail_f[4] = {ForeignLeafTag, ForeignLeafType, ForeignLeafZeta, ForeignLeafSoft};
+                ForeignLeafTag = NULL; ForeignLeafType = NULL; ForeignLeafZeta = NULL; ForeignLeafSoft = NULL;
+                gpu_tree_free_bytes_batch(fail_f, 4);
+                g_live_foreign_sidecar_slots = 0;
+            }
         }
     }
+    release_retained_pool_contents(&retained);
 
     /* Don't add to allbytes — kokkos_malloc accounting is separate. */
     if(first_flag == 0)
@@ -4002,9 +5100,32 @@ void force_treeallocate(int maxnodes, int tree_particle_slots, int foreign_node_
  *  Each array is replaced only once its successor is allocated and filled, so a failure here
  *  leaves the tree exactly as it was, with a status for the caller to reduce and report.
  *  Returns 0 on success, nonzero on failure. */
-int force_tree_grow_foreign_storage(long long foreign_needed)
+int force_tree_foreign_needs_physical_grow(long long foreign_needed)
 {
-    if(foreign_needed <= (long long) AllocatedForeignNodes) {return 0;}   /* nothing to add */
+    if(foreign_needed <= 0) {return 0;}
+    if(foreign_needed > (long long) MaxForeignNodes) {return 0;}
+    const long long local_slots = (long long) MaxNodes + 1LL;
+    const long long req_slots   = local_slots + foreign_needed;
+    const int host_fits = (g_live_node_slots >= req_slots
+                           && (long long) g_live_foreign_sidecar_slots >= foreign_needed
+                           && ForeignLeafTag && ForeignLeafType && ForeignLeafZeta && ForeignLeafSoft) ? 1 : 0;
+    const int mirror_cap = gpu_gravity_tree_capacity();
+    const int mirror_fcap = gpu_gravity_tree_foreign_leaf_cap();
+    const int mirror_fits = (!gpu_gravity_tree_valid())
+                            || ((long long) mirror_cap >= req_slots && (long long) mirror_fcap >= foreign_needed);
+    return (host_fits && mirror_fits) ? 0 : 1;
+}
+
+static size_t force_tree_grow_host_bytes_for(long long total_slots, long long foreign_slots)
+{
+    const size_t node_b = (size_t) total_slots * (sizeof(struct NODE) + sizeof(struct extNODE));
+    const size_t side_b = (size_t) foreign_slots * (2 * sizeof(int) + 2 * sizeof(MyFloat));
+    return node_b + side_b;
+}
+
+int force_tree_grow_foreign_storage(long long foreign_needed, int sync_grow_any)
+{
+    if(foreign_needed <= 0) {return 0;}   /* nothing to add */
     if(foreign_needed > (long long) MaxForeignNodes)
     {
         /* The caller checks this against the ceiling first and retries the whole build with a
@@ -4015,81 +5136,194 @@ int force_tree_grow_foreign_storage(long long foreign_needed)
         fflush(stdout);
         return 1;
     }
-    const int n_foreign = (int) foreign_needed;
-    const long long local_slots = (long long) MaxNodes + 1LL;   /* the +1 sentinel travels with the local tree */
-    const long long new_slots   = local_slots + (long long) n_foreign;
-    const int old_foreign = AllocatedForeignNodes;
+    const int n_foreign_req = (int) foreign_needed;
+    /* Preferred capacity includes a 16,384-slot headroom above foreign_needed (clamped to
+     * MaxForeignNodes) so targeted on-demand LET patches can append missing subtrees in place
+     * without triggering a full rebuild. Exact foreign_needed remains the OOM fallback. */
+    long long preferred_foreign_ll = foreign_needed + 16384LL;
+    if(preferred_foreign_ll > (long long) MaxForeignNodes) {preferred_foreign_ll = (long long) MaxForeignNodes;}
+    const int n_foreign_pref = (int) preferred_foreign_ll;
 
-    /* Every allocation is made, and the built tree carried across, BEFORE anything the rest of
-     * the code can see changes.  So a shortfall anywhere below leaves the tree exactly as it
-     * was, still complete and still usable, and the only consequence is the status returned. */
+    const long long local_slots = (long long) MaxNodes + 1LL;   /* the +1 sentinel travels with the local tree */
+    const long long req_slots   = local_slots + (long long) n_foreign_req;
+    int old_foreign = AllocatedForeignNodes;
+    const long long keep_slots = local_slots + (long long) Numforeignnodes;
+
+    auto try_enable_retained = [&](int min_foreign, int allow_fallback_to_old) -> int {
+        const long long min_slots = local_slots + (long long) min_foreign;
+        if(!(g_live_node_slots >= min_slots && g_live_foreign_sidecar_slots >= min_foreign
+             && ForeignLeafTag && ForeignLeafType && ForeignLeafZeta && ForeignLeafSoft))
+        {
+            return 0;
+        }
+        long long usable_foreign = g_live_node_slots - local_slots;
+        if(usable_foreign > g_live_foreign_sidecar_slots) {usable_foreign = g_live_foreign_sidecar_slots;}
+        if(usable_foreign > (long long) MaxForeignNodes) {usable_foreign = (long long) MaxForeignNodes;}
+        const int n_foreign_use = (usable_foreign >= (long long) min_foreign) ? (int) usable_foreign : min_foreign;
+        AllocatedForeignNodes = n_foreign_use;
+        const int quiet_pref = (n_foreign_use > n_foreign_req || (allow_fallback_to_old && old_foreign >= n_foreign_req)) ? 1 : 0;
+        int mirror_ok = gpu_gravity_tree_grow_foreign((int)(local_slots + (long long) n_foreign_use), (int) keep_slots, quiet_pref);
+        if(!mirror_ok && n_foreign_use > n_foreign_req)
+        {
+            if(allow_fallback_to_old && old_foreign >= n_foreign_req)
+            {
+                AllocatedForeignNodes = old_foreign;
+                return 1;
+            }
+            AllocatedForeignNodes = n_foreign_req;
+            mirror_ok = gpu_gravity_tree_grow_foreign((int) req_slots, (int) keep_slots, 0);
+        }
+        if(!mirror_ok) {AllocatedForeignNodes = old_foreign; return -1;}
+        gpu_node_dirty_grow_to((int)(local_slots + (long long) AllocatedForeignNodes));
+        if(AllocatedForeignNodes > old_foreign)
+        {
+            const size_t extra = (size_t)(AllocatedForeignNodes - old_foreign);
+            tree_zero_foreign_sidecars_omp(ForeignLeafTag  + old_foreign, ForeignLeafType + old_foreign,
+                                           ForeignLeafZeta + old_foreign, ForeignLeafSoft + old_foreign, extra);
+        }
+        node_arrays_foreign_slots = AllocatedForeignNodes;
+        return 1;
+    };
+
+    /* Fast path: already have full patch headroom, OR retained physical buffers already hold enough. */
+    int already_fits_pref = (n_foreign_pref <= AllocatedForeignNodes) ? 1 : 0;
+    if(!already_fits_pref)
+    {
+        const int rc_fast = try_enable_retained(n_foreign_pref, 1);
+        if(rc_fast > 0) {already_fits_pref = 1; old_foreign = AllocatedForeignNodes;}
+        else if(rc_fast < 0) {return 1;}
+    }
+
+    auto spec_grow_fits_checked = [&](long long slots_ll, long long foreign_ll) -> int {
+        const size_t host_aos = force_tree_grow_host_bytes_for(slots_ll, foreign_ll);
+        const size_t dev_soa  = gpu_gravity_tree_slab_bytes_for((int) slots_ll, (int) foreign_ll);
+        if(dev_soa == SIZE_MAX) {return 0;}
+        /* SharedSpace SoA + dirty sidecars (2 ints/slot) can be host-resident (including CPU
+         * builds where device queries are unavailable): charge both to host RAM headroom. */
+        const size_t dirty_b  = (size_t) slots_ll * (2ULL * sizeof(int));
+        if(host_aos > SIZE_MAX - dev_soa || host_aos + dev_soa > SIZE_MAX - dirty_b) {return 0;}
+        return gizmo_tree_speculative_grow_fits(host_aos + dev_soa + dirty_b, dev_soa);
+    };
+
+    /* Synchronized piggyback grow: when another rank is ALREADY stalling the grow barrier for
+     * a physical reallocation, ranks whose headroom has narrowed below 1.40x (hysteresis)
+     * proactively grow to ~1.75x (falling back cleanly through 1.35x -> skip if headroom is tight)
+     * in parallel during the same barrier, subject to strict non-trimming host+device headroom check. */
+    int speculative_only = 0;
+    long long alloc_foreign_ll = 0;
+    if(already_fits_pref)
+    {
+        if(!sync_grow_any) {return 0;}
+        const long long tight_thresh = foreign_needed + (foreign_needed * 2LL) / 5LL; /* 1.40x hysteresis */
+        if((long long) AllocatedForeignNodes >= tight_thresh) {return 0;}
+        long long spec_175 = foreign_needed + (foreign_needed * 3LL) / 4LL;           /* 1.75x target */
+        if((long long) n_foreign_pref > spec_175) {spec_175 = (long long) n_foreign_pref;}
+        if(spec_175 > (long long) MaxForeignNodes) {spec_175 = (long long) MaxForeignNodes;}
+        long long spec_ll = 0;
+        if(spec_175 > (long long) AllocatedForeignNodes + 65536LL && spec_grow_fits_checked(local_slots + spec_175, spec_175)) {
+            spec_ll = spec_175;
+        } else {
+            long long spec_135 = foreign_needed + (foreign_needed * 7LL) / 20LL;      /* 1.35x fallback */
+            if((long long) n_foreign_pref > spec_135) {spec_135 = (long long) n_foreign_pref;}
+            if(spec_135 > (long long) MaxForeignNodes) {spec_135 = (long long) MaxForeignNodes;}
+            if(spec_135 > (long long) AllocatedForeignNodes + 65536LL && spec_grow_fits_checked(local_slots + spec_135, spec_135)) {
+                spec_ll = spec_135;
+            }
+        }
+        if(spec_ll == 0) {return 0;}
+        speculative_only = 1;
+        alloc_foreign_ll = spec_ll;
+    }
+    else
+    {
+        /* Step zero can import fewer nodes before the relative opening test turns on.
+         * Reserve for the next build during this grow if both host RAM and HBM fit it. */
+        const bool is_first_step = All.Ti_Current == 0 && RestartFlag != 1;
+        const long long req = n_foreign_req;
+        const long long live = g_live_foreign_sidecar_slots;
+        const long long targets[] = {req * 5 / 2, req * 7 / 4, req * 27 / 20,
+                                     IMAX(req * 5 / 4, live * 5 / 4)};
+        alloc_foreign_ll = req;
+        for(int i = is_first_step ? 0 : 1; i < 4; i++)
+        {
+            if(is_first_step && i == 2) {continue;}
+            const long long target = IMIN((long long) MaxForeignNodes, IMAX(targets[i], (long long) n_foreign_pref));
+            if(target > req && spec_grow_fits_checked(local_slots + target, target))
+            {
+                alloc_foreign_ll = target;
+                break;
+            }
+        }
+    }
+
     struct NODE    *new_nodes    = NULL;
     struct extNODE *new_extnodes = NULL;
     int     *new_tag  = NULL;
     int     *new_type = NULL;
     MyFloat *new_zeta = NULL;
     MyFloat *new_soft = NULL;
-
-    /* Carry across what the old arrays hold: the local tree, and any foreign nodes already
-     * installed in them.  The exchange sizes once per build, before its first install, so the
-     * installed part is empty today; copying the installed count rather than the storage keeps
-     * this correct on its own terms without copying room that holds nothing. */
-    const long long keep_slots = local_slots + (long long) Numforeignnodes;
-    new_nodes = (struct NODE *) gpu_tree_alloc_host_built_bytes((size_t) new_slots * sizeof(struct NODE), "tree_nodes");
-    if(new_nodes) {memcpy(new_nodes, Nodes_base, (size_t) keep_slots * sizeof(struct NODE));}
-    new_extnodes = (struct extNODE *) gpu_tree_alloc_host_built_bytes((size_t) new_slots * sizeof(struct extNODE), "tree_extnodes");
-    if(new_extnodes) {memcpy(new_extnodes, Extnodes_base, (size_t) keep_slots * sizeof(struct extNODE));}
-
-    /* Foreign-leaf identity sidecar: one entry per foreign slot, describing THIS import, so
-     * there is nothing to carry over -- allocate fresh and zero, which leaves every slot at the
-     * leaf_tag=0 (plain node) default until the install writes it. */
-    new_tag  = (int *)     gpu_tree_alloc_host_built_bytes((size_t) n_foreign * sizeof(int),     "tree_foreign_tag");
-    new_type = (int *)     gpu_tree_alloc_host_built_bytes((size_t) n_foreign * sizeof(int),     "tree_foreign_type");
-    new_zeta = (MyFloat *) gpu_tree_alloc_host_built_bytes((size_t) n_foreign * sizeof(MyFloat), "tree_foreign_zeta");
-    new_soft = (MyFloat *) gpu_tree_alloc_host_built_bytes((size_t) n_foreign * sizeof(MyFloat), "tree_foreign_soft");
-
-    /* The mirror sizes its own copy of the sidecar from AllocatedForeignNodes, so that has to
-     * read as the new count while it allocates -- and go back if it cannot. */
+    int n_foreign = (int) alloc_foreign_ll;
+    long long new_slots = local_slots + (long long) n_foreign;
     int mirror_grown = 0;
-    if(new_nodes && new_extnodes && new_tag && new_type && new_zeta && new_soft)
+
+    for(int attempt = 0; attempt < 2 && !mirror_grown; attempt++)
     {
-        AllocatedForeignNodes = n_foreign;
-        mirror_grown = gpu_gravity_tree_grow_foreign((int) new_slots);
-        if(!mirror_grown) {AllocatedForeignNodes = old_foreign;}
-        /* The dirty set is bounded by the mirror it repairs; grow it with the mirror, or the
-         * claims the walk makes on the new foreign slots fall outside it. */
-        if(mirror_grown) {gpu_node_dirty_grow_to((int) new_slots);}
+        if(attempt == 1)
+        {
+            if(speculative_only || old_foreign >= n_foreign_req) {return 0;}   /* required import already fits; optional headroom skipped */
+            /* Before allocating replacement arrays at the exact size, enable the required slots
+             * inside the retained host buffers if they already have room (growing only the mirror). */
+            const int rc_ret = try_enable_retained(n_foreign_req, 0);
+            if(rc_ret > 0) {return 0;}
+            if(rc_ret < 0) {break;}
+            if(n_foreign == n_foreign_req) {break;}
+            n_foreign = n_foreign_req;
+            new_slots = local_slots + (long long) n_foreign;
+        }
+        const int quiet_attempt = (speculative_only || n_foreign > n_foreign_req || old_foreign >= n_foreign_req) ? 1 : 0;
+        new_nodes = (struct NODE *) gpu_tree_alloc_host_built_bytes((size_t) new_slots * sizeof(struct NODE), "tree_nodes");
+        if(new_nodes) {tree_copy_bytes_omp(new_nodes, Nodes_base, (size_t) keep_slots * sizeof(struct NODE));}
+        new_extnodes = (struct extNODE *) gpu_tree_alloc_host_built_bytes((size_t) new_slots * sizeof(struct extNODE), "tree_extnodes");
+        if(new_extnodes) {tree_copy_bytes_omp(new_extnodes, Extnodes_base, (size_t) keep_slots * sizeof(struct extNODE));}
+        new_tag  = (int *)     gpu_tree_alloc_host_built_bytes((size_t) n_foreign * sizeof(int),     "tree_foreign_tag");
+        new_type = (int *)     gpu_tree_alloc_host_built_bytes((size_t) n_foreign * sizeof(int),     "tree_foreign_type");
+        new_zeta = (MyFloat *) gpu_tree_alloc_host_built_bytes((size_t) n_foreign * sizeof(MyFloat), "tree_foreign_zeta");
+        new_soft = (MyFloat *) gpu_tree_alloc_host_built_bytes((size_t) n_foreign * sizeof(MyFloat), "tree_foreign_soft");
+
+        if(new_nodes && new_extnodes && new_tag && new_type && new_zeta && new_soft)
+        {
+            AllocatedForeignNodes = n_foreign;
+            mirror_grown = gpu_gravity_tree_grow_foreign((int) new_slots, (int) keep_slots, quiet_attempt);
+            if(!mirror_grown) {AllocatedForeignNodes = old_foreign;}
+            if(mirror_grown) {gpu_node_dirty_grow_to((int) new_slots);}
+        }
+        if(!mirror_grown)
+        {
+            void *rb[6] = {new_soft, new_zeta, new_type, new_tag, new_extnodes, new_nodes};
+            new_soft = NULL; new_zeta = NULL; new_type = NULL; new_tag = NULL; new_extnodes = NULL; new_nodes = NULL;
+            gpu_tree_free_bytes_batch(rb, 6);
+        }
     }
     if(!mirror_grown)
     {
+        if(old_foreign >= n_foreign_req) {return 0;}
         printf("force_tree_grow_foreign_storage: rank %d could not find room for %d foreign nodes. "
                "Their node arrays alone are %g MB; the foreign-leaf sidecars and this rank's slice of "
                "the GPU node mirror are on top of that, and the mirror is usually the larger of the two. "
                "The ghost import this step does not fit in node memory; feasible: fewer ranks/node, or "
                "lower resolution.\n",
-               ThisTask, n_foreign,
-               (double)((size_t) n_foreign * (sizeof(struct NODE) + sizeof(struct extNODE))) / (1024.0 * 1024.0));
+               ThisTask, n_foreign_req,
+               (double)((size_t) n_foreign_req * (sizeof(struct NODE) + sizeof(struct extNODE))) / (1024.0 * 1024.0));
         fflush(stdout);
-        if(new_soft)     {gpu_tree_free_bytes(new_soft);}
-        if(new_zeta)     {gpu_tree_free_bytes(new_zeta);}
-        if(new_type)     {gpu_tree_free_bytes(new_type);}
-        if(new_tag)      {gpu_tree_free_bytes(new_tag);}
-        if(new_extnodes) {gpu_tree_free_bytes(new_extnodes);}
-        if(new_nodes)    {gpu_tree_free_bytes(new_nodes);}
         return 1;
     }
-    memset(new_tag,  0, (size_t) n_foreign * sizeof(int));
-    memset(new_type, 0, (size_t) n_foreign * sizeof(int));
-    memset(new_zeta, 0, (size_t) n_foreign * sizeof(MyFloat));
-    memset(new_soft, 0, (size_t) n_foreign * sizeof(MyFloat));
+    tree_zero_foreign_sidecars_omp(new_tag, new_type, new_zeta, new_soft, (size_t) n_foreign);
 
-    /* Everything is in hand: swap, then release what was superseded. */
-    gpu_tree_free_bytes(Nodes_base);
-    gpu_tree_free_bytes(Extnodes_base);
-    if(ForeignLeafTag)  {gpu_tree_free_bytes(ForeignLeafTag);}
-    if(ForeignLeafType) {gpu_tree_free_bytes(ForeignLeafType);}
-    if(ForeignLeafZeta) {gpu_tree_free_bytes(ForeignLeafZeta);}
-    if(ForeignLeafSoft) {gpu_tree_free_bytes(ForeignLeafSoft);}
+    /* Everything is in hand: swap, then release what was superseded behind ONE device sync. */
+    {
+        void *old_bufs[6] = {Nodes_base, Extnodes_base, ForeignLeafTag, ForeignLeafType, ForeignLeafZeta, ForeignLeafSoft};
+        gpu_tree_free_bytes_batch(old_bufs, 6);
+    }
     Nodes_base    = new_nodes;
     Extnodes_base = new_extnodes;
     Nodes    = Nodes_base    - All.TreeNodeIndexBase;
@@ -4098,8 +5332,10 @@ int force_tree_grow_foreign_storage(long long foreign_needed)
     ForeignLeafZeta = new_zeta; ForeignLeafSoft = new_soft;
 
     gizmo_mem_account_add(GIZMO_MEM_TREE_NODES,
-                          (long long)((long long)(n_foreign - node_arrays_foreign_slots) * (long long)(sizeof(struct NODE) + sizeof(struct extNODE))
-                                      + (long long)(n_foreign - old_foreign) * (long long)(2 * sizeof(int) + 2 * sizeof(MyFloat))));
+                          (long long)((new_slots - g_live_node_slots) * (long long)(sizeof(struct NODE) + sizeof(struct extNODE))
+                                      + (long long)(n_foreign - g_live_foreign_sidecar_slots) * (long long)(2 * sizeof(int) + 2 * sizeof(MyFloat))));
+    g_live_node_slots = new_slots;
+    g_live_foreign_sidecar_slots = n_foreign;
     node_arrays_foreign_slots = n_foreign;
     return 0;
 }
@@ -4127,14 +5363,32 @@ void gizmo_tree_mem_breakdown(double *local_mb, double *foreign_cap_mb, double *
 {
     *local_mb = *foreign_cap_mb = *aux_mb = 0.0;
     *foreign_alloc_nodes = *foreign_used_hw_nodes = *foreign_floor_nodes = *foreign_ceiling_nodes = 0;
-    if(!tree_allocated_flag) {return;}
     const double MB = 1024.0 * 1024.0;
-    long long node_pair = (long long) sizeof(struct NODE) + (long long) sizeof(struct extNODE);
-    *local_mb = (double)(((long long) MaxNodes + 1LL) * node_pair) / MB;  /* +1 sentinel slot */
-    long long sidecar = 2LL * (long long) sizeof(int) + 2LL * (long long) sizeof(MyFloat);  /* Tag+Type+Zeta+Soft */
-    *foreign_cap_mb = (double)((long long) AllocatedForeignNodes * (node_pair + sidecar)) / MB;
-    long long nextnode_slots = (long long) All.TreeParticleSlots + (long long) NTopnodes + (long long) MaxForeignNodes;
-    *aux_mb = (double)(((long long) All.TreeParticleSlots + nextnode_slots) * (long long) sizeof(int)) / MB;  /* Father + Nextnode */
+    const long long node_pair = (long long) sizeof(struct NODE) + (long long) sizeof(struct extNODE);
+    const long long sidecar   = 2LL * (long long) sizeof(int) + 2LL * (long long) sizeof(MyFloat);  /* Tag+Type+Zeta+Soft */
+    if(!tree_allocated_flag) {
+        if(!g_retained_tree_pool.has_retained) {return;}
+        const long long total_node_slots = (long long) g_retained_tree_pool.node_slots;
+        const long long foreign_slots    = (long long) g_retained_tree_pool.foreign_slots;
+        const long long local_slots      = (total_node_slots > foreign_slots) ? (total_node_slots - foreign_slots) : total_node_slots;
+        *local_mb       = (double)(local_slots * node_pair) / MB;
+        *foreign_cap_mb = (double)(foreign_slots * (node_pair + sidecar)) / MB;
+        *aux_mb         = (double)(((long long) g_retained_tree_pool.father_slots + (long long) g_retained_tree_pool.nextnode_slots) * (long long) sizeof(int)) / MB;
+        *foreign_alloc_nodes   = foreign_slots;
+        *foreign_used_hw_nodes = Numforeignnodes_highwater;
+        *foreign_floor_nodes   = RuntimeMinLETForeignNodes;
+        *foreign_ceiling_nodes = MaxForeignNodes;
+        return;
+    }
+    const long long phys_node_slots = (g_live_node_slots > 0) ? (long long) g_live_node_slots : ((long long) MaxNodes + 1LL + (long long) AllocatedForeignNodes);
+    const long long phys_foreign_sidecar = (g_live_foreign_sidecar_slots > 0) ? (long long) g_live_foreign_sidecar_slots : (long long) AllocatedForeignNodes;
+    const long long local_slots = ((long long) MaxNodes + 1LL <= phys_node_slots) ? ((long long) MaxNodes + 1LL) : phys_node_slots;
+    const long long foreign_node_slots = (phys_node_slots > local_slots) ? (phys_node_slots - local_slots) : 0LL;
+    *local_mb = (double)(local_slots * node_pair) / MB;
+    *foreign_cap_mb = (double)(foreign_node_slots * node_pair + phys_foreign_sidecar * sidecar) / MB;
+    const long long phys_father = (g_live_father_slots > 0) ? (long long) g_live_father_slots : (long long) All.TreeParticleSlots;
+    const long long phys_nextnode = (g_live_nextnode_slots > 0) ? (long long) g_live_nextnode_slots : ((long long) All.TreeParticleSlots + (long long) NTopnodes + (long long) MaxForeignNodes);
+    *aux_mb = (double)((phys_father + phys_nextnode) * (long long) sizeof(int)) / MB;
     *foreign_alloc_nodes   = AllocatedForeignNodes;
     *foreign_used_hw_nodes = Numforeignnodes_highwater;
     *foreign_floor_nodes   = RuntimeMinLETForeignNodes;
@@ -4144,10 +5398,52 @@ void gizmo_tree_mem_breakdown(double *local_mb, double *foreign_cap_mb, double *
 /*! This function frees the memory allocated for the tree, i.e. it frees
  *  the space allocated by the function force_treeallocate().
  */
+void force_tree_retire_for_repartition(void)
+{
+    source_reach_map_invalidate();   /* the map describes the tree being retired */
+    mode_b_host_tree_invalidate();   /* retain host-DRAM capacity across repartition */
+    if(!tree_allocated_flag) {return;}
+
+    gpu_gravity_tree_alias_nextnode(NULL, 0);
+    gpu_gravity_tree_retire();
+    gpu_leaf_mirror_release();
+    nlr_mode_d_packet_workspace_release();
+    gx_top_leaf_map_release();
+    myfree(TopNodeNodeIndex);   /* LIFO: allocated right after DomainNodeIndex */
+    myfree(DomainNodeIndex);
+
+    if(g_retained_tree_pool.has_retained) {release_retained_pool_contents(&g_retained_tree_pool);}
+    g_retained_tree_pool.nodes_base     = Nodes_base;    Nodes_base     = NULL; Nodes    = NULL;
+    g_retained_tree_pool.extnodes_base  = Extnodes_base; Extnodes_base  = NULL; Extnodes = NULL;
+    g_retained_tree_pool.node_slots     = g_live_node_slots;
+    g_retained_tree_pool.nextnode       = Nextnode;      Nextnode       = NULL;
+    g_retained_tree_pool.nextnode_slots = g_live_nextnode_slots;
+    g_retained_tree_pool.father         = Father;        Father         = NULL;
+    g_retained_tree_pool.father_slots   = g_live_father_slots;
+    g_retained_tree_pool.foreign_tag    = ForeignLeafTag;  ForeignLeafTag  = NULL;
+    g_retained_tree_pool.foreign_type   = ForeignLeafType; ForeignLeafType = NULL;
+    g_retained_tree_pool.foreign_zeta   = ForeignLeafZeta; ForeignLeafZeta = NULL;
+    g_retained_tree_pool.foreign_soft   = ForeignLeafSoft; ForeignLeafSoft = NULL;
+    g_retained_tree_pool.foreign_slots  = g_live_foreign_sidecar_slots;
+    g_retained_tree_pool.has_retained   = 1;
+
+    g_live_node_slots = 0;
+    g_live_nextnode_slots = 0;
+    g_live_father_slots = 0;
+    g_live_foreign_sidecar_slots = 0;
+    AllocatedForeignNodes = 0;
+    node_arrays_foreign_slots = 0;
+    tree_allocated_flag = 0;
+    g_force_global_topology_valid = 0;
+    gizmo_mem_account_set(GIZMO_MEM_TREE_NODES, retained_pool_bytes(&g_retained_tree_pool));
+}
+
 void force_treefree(void)
 {
     GIZMO_TIMER_FUNCTION();
     source_reach_map_invalidate();   /* the map describes the tree being freed */
+    mode_b_host_tree_free();         /* release host-DRAM Mode-B mirror on full tree teardown */
+    force_toptree_skel_cache_release();
     if(tree_allocated_flag)
     {
         /* SharedSpace (UVM) frees for GPU-addressable tree
@@ -4161,31 +5457,32 @@ void force_treefree(void)
          * may still claim currency for nodes that are going away, so both records are
          * retired here rather than left for the next build's generation bump to mask;
          * release() reaches them through free_arrays_, and the explicit call keeps that
-         * guarantee at this site even if the release path is restructured. The mirror
-         * and its pools are therefore reallocated once per tree epoch rather than held
-         * for the run. */
+         * guarantee at this site even if the release path is restructured. */
         gpu_gravity_tree_invalidate_currency();
         gpu_gravity_tree_release();
         gpu_leaf_mirror_release();   /* the device leaf mirror lives and dies with the tree */
         nlr_mode_d_packet_workspace_release();   /* so does the packet walk's workspace (its top-level order is this tree's) */
         gx_top_leaf_map_release();               /* and Mode D's top-leaf map */
-        if(Nextnode)      {gpu_tree_free_bytes(Nextnode);      Nextnode      = NULL;}
-        if(Extnodes_base) {gpu_tree_free_bytes(Extnodes_base); Extnodes_base = NULL;}
-        if(Nodes_base)    {gpu_tree_free_bytes(Nodes_base);    Nodes_base    = NULL;}
-        /* Free the foreign-leaf sidecar (SharedSpace, same allocator as the foreign-node arena). */
-        if(ForeignLeafTag)  {gpu_tree_free_bytes(ForeignLeafTag);  ForeignLeafTag  = NULL;}
-        if(ForeignLeafType) {gpu_tree_free_bytes(ForeignLeafType); ForeignLeafType = NULL;}
-        if(ForeignLeafZeta) {gpu_tree_free_bytes(ForeignLeafZeta); ForeignLeafZeta = NULL;}
-        if(ForeignLeafSoft) {gpu_tree_free_bytes(ForeignLeafSoft); ForeignLeafSoft = NULL;}
+        {
+            void *free_all[7] = {Nextnode, Extnodes_base, Nodes_base, ForeignLeafTag, ForeignLeafType, ForeignLeafZeta, ForeignLeafSoft};
+            Nextnode = NULL; Extnodes_base = NULL; Nodes_base = NULL;
+            ForeignLeafTag = NULL; ForeignLeafType = NULL; ForeignLeafZeta = NULL; ForeignLeafSoft = NULL;
+            gpu_tree_free_bytes_batch(free_all, 7);
+        }
         myfree(TopNodeNodeIndex);   /* LIFO: allocated right after DomainNodeIndex, so freed right before it */
         myfree(DomainNodeIndex);
         gizmo_mem_account_set(GIZMO_MEM_TREE_NODES, 0);   /* whole-family teardown */
+        g_live_node_slots = 0;
+        g_live_nextnode_slots = 0;
+        g_live_father_slots = 0;
+        g_live_foreign_sidecar_slots = 0;
         AllocatedForeignNodes = 0;   /* the foreign storage went with the arrays above */
         node_arrays_foreign_slots = 0;
         tree_allocated_flag = 0;
         /* Father[] went with the tree, so there is no attachment record left to consult. */
         g_force_global_topology_valid = 0;
     }
+    if(g_retained_tree_pool.has_retained) {force_tree_release_retained();}
 }
 
 
@@ -4447,6 +5744,7 @@ void force_refresh_node_moments(void)
 {
     GIZMO_TIMER_FUNCTION();
     int i, k, no;
+    mode_b_host_tree_invalidate();
     PRINT_STATUS("Refreshing tree node moments (presently allocated=%g MB)", AllocatedBytes / (1024.0 * 1024.0));
 
     /* GPU moment-refresh kernel computes local-tree node
@@ -4481,24 +5779,27 @@ void force_refresh_node_moments(void)
             Extnodes[no].sink_dp = {};   /* sink_pos/sink_vel are set fresh by the moment pass */
 #endif
         }
-        /* Rank-local GPU refresh steps: on failure set a soft bad-stop and
-         * fall through force_exchange_pseudodata (matched, topology-driven);
-         * the gravtree:after_refresh_moments poll drains before the walk. */
-        if(gpu_moment_refresh(-1) != 0)          {endrun(90000086);}
+        /* Rank-local GPU refresh steps: on failure set a soft bad-stop, skip
+         * remaining local tree/device work, and fall through force_exchange_pseudodata
+         * so every rank reaches its collective stop poll cleanly. */
+        if(!gizmo_controlled_stop_local_reason() && gpu_moment_refresh(-1) != 0) {endrun(90000086);}
         /* Mode B: re-seed per-type bands; gpu_moment_refresh wrote scalar
          * hmax to AoS but not per-type. Without this, hmax_per_type[] are
          * left at zero by the GPU bypass and Mode B's SYMMETRIC walker
          * over-prunes (observed as lost neighbours). */
-        force_refresh_hmax_per_type_host(Numnodestree);
-        if(gpu_force_flag_localnodes() != 0)     {endrun(90000087);}
+        if(!gizmo_controlled_stop_local_reason()) {force_refresh_hmax_per_type(Numnodestree);}
+        int flag_failed = 0;
+        if(!gizmo_controlled_stop_local_reason() && gpu_force_flag_localnodes() != 0) {endrun(90000087); flag_failed = 1;}
         int pseudo_status = force_exchange_pseudodata();
         /* skip dependent pseudo-update on an unmatched complete or a post stopped part-way (soft bad-stop set);
          * drains at gravtree:after_refresh_moments. */
-        if(!pseudo_status) {
-            if(gpu_scatter_pseudo_to_soa() != 0)     {endrun(90000088);}
-            if(gpu_topnode_moment_resum() != 0)      {endrun(90000089);}
+        int pseudo_ok = (!pseudo_status && !flag_failed);
+        if(pseudo_ok) {
+            if(gpu_scatter_pseudo_to_soa() != 0)     {endrun(90000088); pseudo_ok = 0;}
+            if(pseudo_ok && gpu_topnode_moment_resum() != 0) {endrun(90000089); pseudo_ok = 0;}
         }
-        source_reach_map_build(!pseudo_status);   /* collective: members' radii and types may have changed (the lifetime margin
+        if(pseudo_ok) {mode_b_host_tree_build();}
+        source_reach_map_build(pseudo_ok);   /* collective: members' radii and types may have changed (the lifetime margin
                                                      is the last build's, counted from now: its validity test keeps it exact) */
         PRINT_STATUS(" ..tree node moments refreshed (GPU).");
         return;

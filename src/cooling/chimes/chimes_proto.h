@@ -602,12 +602,12 @@ ChimesFloat calculate_mean_molecular_weight(struct gasVariables *myGasVars, stru
 ChimesFloat calculate_total_cooling_rate(struct gasVariables *myGasVars, struct globalVariables *myGlobalVars, struct UserData data, int mode); 
 ChimesFloat calculate_total_number_density(ChimesFloat *my_abundances, ChimesFloat nH, struct globalVariables *myGlobalVars); 
 ChimesFloat compton_cooling(ChimesFloat T, ChimesFloat Tcmb, ChimesFloat xe, ChimesFloat nH); 
-void do_equilibrium_cooling(struct UserData data); 
+bool do_equilibrium_cooling(struct UserData data);
 ChimesFloat OH_rotational_cooling(struct gasVariables *myGasVars, struct globalVariables *myGlobalVars, struct UserData data); 
 void update_cooling_rates(struct gasVariables *myGasVars, struct globalVariables *myGlobalVars, struct UserData data); 
 
 // chimes.c 
-void chimes_network(struct gasVariables *myGasVars, struct globalVariables *myGlobalVars);
+bool chimes_network(struct gasVariables *myGasVars, struct globalVariables *myGlobalVars);
 #if (SUNDIALS_VERSION_MAJOR >= 7)
 void chimes_err_handler_fn(int line, const char *function, const char *file, const char *msg, SUNErrCode error_code, void *eh_data, SUNContext sun_context);
 #else

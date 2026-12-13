@@ -111,12 +111,13 @@
 
 #define TAG_MPI_GENERIC_COM_BUFFER_A 103
 #define TAG_MPI_GENERIC_COM_BUFFER_B 104
+#define TAG_SINGLESTAR_DATA         106      /*!< domain_exchange, SUBFIND redistribution: single-star records sent with their particles */
 #define TAG_IC_STATUS               105      /*!< read_ic: participant-only (readTask..lastTask) bad-stop status reconcile, no MPI_COMM_WORLD */
 
 /* Mode B tiny-N P2P transport — reserved tag block, distinct from all
- * other GIZMO collectives/exchanges. Base is well above existing 104 so
- * a future TAG_FOO=105 doesn't collide. */
-#define TAG_MODE_B_BASE              200
+ * other GIZMO collectives/exchanges, including SUBFIND's request server
+ * (201-233, subfind_collective.cc), which probes any source and any tag. */
+#define TAG_MODE_B_BASE              300
 #define TAG_MODE_B_QUERY_PAYLOAD     (TAG_MODE_B_BASE + 2)
 #define TAG_MODE_B_REPLY_COUNT       (TAG_MODE_B_BASE + 3)
 #define TAG_MODE_B_REPLY_PAYLOAD     (TAG_MODE_B_BASE + 4)
@@ -124,4 +125,11 @@
  * need tags of their own: a wildcard receive must never match the other kind or a Mode B payload. */
 #define TAG_MODE_D_QUERY_SEGMENT     (TAG_MODE_B_BASE + 5)
 #define TAG_MODE_D_REPLY_SEGMENT     (TAG_MODE_B_BASE + 6)
+#define TAG_ALLGATHERV_P2P           320      /*!< mpi_allgatherv_chunked.h: point-to-point recursive-doubling/ring Allgatherv (distinct from SUBFIND 201..233 and Mode B/D 300..306) */
+#define TAG_ALLTOALLV_P2P            321      /*!< mpi_alltoallv_typed.h: sparse non-blocking point-to-point Alltoallv over nonzero peers */
+#define TAG_LET_KINDS                322      /*!< let_pack.cc: direct P2P LET record kind bytes into flat_recv */
+#define TAG_LET_PAY                  323      /*!< let_pack.cc: direct P2P LET padded record payload bytes into flat_recv */
+#define TAG_LET_HDR                  324      /*!< let_pack.cc: direct P2P LET subtree header structs into flat_hdr_recv */
+#define TAG_PSEUDO_RD                325      /*!< forcetree.cc: non-blocking stepped recursive-doubling pseudodata Allgatherv */
+#define TAG_NONPERIOD_HALO_BASE      326      /*!< pm_nonperiodic.cc: +/-2-slab x-halo P2P exchange (uses 4 tags: 326..329) */
 

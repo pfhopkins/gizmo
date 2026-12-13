@@ -53,6 +53,23 @@ const int *gpu_topology_build_topleaf_count(void);   /* [NTopleaves]     */
 /* [npart] -- the top-leaf each particle was bucketed under.  That is the leaf its position falls in,
  * except for a particle kept under the leaf it hung from in the standing tree (see below). */
 const int *gpu_topology_build_particle_topleaf(void);
+/* Zero-copy host pointer to particle_topleaf[0..npart) on CPU-only Kokkos builds; NULL on GPU builds. */
+const int *gpu_topology_build_particle_topleaf_host_ptr(int npart);
+/* Returns npart if the most recent full-tree (mp==NULL) GPU build populated particle_topleaf[0..npart)
+ * and BFS topology cleanly; returns -1 otherwise (subset builds, stale/failed builds). */
+int gpu_topology_build_particle_topleaf_full_npart(void);
+/* Returns 1 if the most recent GPU build used a subset slot->particle map (mp != NULL). */
+int gpu_topology_build_slot_map_active(void);
+
+/* One record per multi-particle tree leaf (TREE_LEAF_BUCKET_SIZE > 1), emitted by
+ * gpu_topology_emit_bfs() and kept alive through let_run_exchange() until released by
+ * gpu_topology_build_release_leaf_chain() or gpu_topology_build_release(). */
+struct LeafChainRecord {
+    int range_first;   /* first member, as an index into the build's sorted order */
+    int count;         /* members, always >= 2 */
+    int parent_abs;    /* the node they hang from, as an absolute tree index */
+    int successor;     /* where the walk goes after this leaf; filled in after threading */
+};
 
 /* BFS topology emission: take the Morton-sorted-per-topleaf
  * data laid out by gpu_topology_build_data_path and emit internal-node
@@ -81,17 +98,20 @@ const int *gpu_topology_build_particle_topleaf(void);
  * new internal nodes (= Numnodestree at call time). */
 int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_out);
 
-/* Helper: copy GPU-built topology (suns_backup, center, len)
- * back into the AoS Nodes_base[] array for the SoA index range
- * [first_soa_idx, last_soa_idx).  Required while force_update_node_recursive
- * still walks AoS u.suns to set sibling/father for the whole tree; retiring
- * force_update_node_recursive on the GPU compile path will eliminate this
- * writeback.
- *
- * Runs as an OMP host loop -- Nodes_base is host malloc, not SharedSpace.
- * The SoA fields live in SharedSpace UVM so reads incur first-touch page
- * faults but no explicit copy.  Cost is bounded by the number of GPU-built
- * inside-topleaf internal nodes and is one-time per tree-build.
+/* Node-index boundaries [bounds[L], bounds[L+1]) for each BFS level L in [0, nlevels)
+ * emitted by the most recent successful gpu_topology_emit_bfs(). Every node in level L
+ * has its father strictly below bounds[L], so nodes within one level can reduce into
+ * their fathers concurrently in reverse level order. Returns nlevels (0 if unavailable). */
+int gpu_topology_bfs_level_bounds(const int **bounds_out);
+void gpu_topology_invalidate_bfs_levels(void);
+
+/* Device kernel: copy GPU-built geometry (center, len) from SoA back into
+ * the SharedSpace AoS Nodes_base[] array for [first_soa_idx, last_soa_idx).
+ * Called on [topnode_end, numnodes) after gpu_topology_emit_bfs() so that
+ * gpu_moment_refresh (whose mr_writeback_node_ reads Nodes_base[k].len) sees
+ * valid geometry for BFS-emitted internal nodes; u.suns is omitted because
+ * gpu_nextnode_thread consumes SoA suns_backup directly and
+ * gpu_topology_writeback_d_to_aos overwrites AoS u.d afterwards.
  *
  * Returns 0 on success. */
 int gpu_topology_writeback_to_aos(int first_soa_idx, int last_soa_idx);
@@ -139,6 +159,13 @@ int gpu_topology_grow_retained_paths(void);
  * successor threading and before the tree is written back or exported. */
 int gpu_leaf_chain_assign_fathers(void);
 int gpu_leaf_chain_materialize(void);
+/* Returns 1 if the most recently completed GPU tree build emitted any multi-particle leaf records. */
+int gpu_topology_build_had_multi_particle_leaves(void);
+/* Read-only accessor for the retained multi-particle leaf chain records (full-tree builds with
+ * TREE_LEAF_BUCKET_SIZE > 1 only; returns NULL and *count_out = 0 otherwise). */
+const struct LeafChainRecord *gpu_topology_build_leaf_chain(int *count_out, int *sorted_npart_out);
+/* Release the retained multi-particle leaf chain records once let_run_exchange() finishes. Idempotent. */
+void gpu_topology_build_release_leaf_chain(void);
 
 void gpu_topology_build_release(void);
 

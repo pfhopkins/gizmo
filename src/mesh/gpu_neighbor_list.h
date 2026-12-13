@@ -19,6 +19,9 @@
 #include <stdint.h>
 #include "sfc_tiles.h"
 #include "nlr_radius_policy.h"  /* mode_b_radius_policy_t + MODE_B_RADIUS_* + SSOT wrappers */
+#if defined(GALSF_FB_FIRE_RT_HIIHEATING) && defined(HYDRO_MULTIFLUID_DM)
+#include "../declarations/multifluid_helpers.h"
+#endif
 
 /* GPU-resident neighbor list: CSR arrays.
    offsets: SharedSpace (host writes offsets[num_active]=total after scan).
@@ -203,6 +206,7 @@ void gpu_leaf_mirror_release(void);            /* the tree is freed: the mirror 
 void nlr_mode_d_packet_workspace_release(void); /* the tree is freed (or the run ends): the packet walk's workspace, whose top-level order it
                                                    held, goes too, with the device storage Mode D calls gave back */
 void nlr_mode_d_packet_tree_rebuilt(void);       /* a tree is being built: the packet walk's top-level order is no longer known */
+void nlr_mode_a_hbm_mirror_release(void);        /* hydro-corridor / shutdown cleanup: release corridor-scoped Mode-A HBM gas mirror */
 
 /* Build GPU-accelerated CSR neighbor list.
    If cached_idx is non-NULL and valid, reuses its tiles+BVH.
@@ -271,10 +275,12 @@ void gpu_ngb_list_free(gpu_neighbor_list_t *gnl);
    try_heap the host copy may go on the plain heap so it can outlive the working pool (collective; see the
    definition).  The search produces the list in device memory; with keep_device non-null that list is
    moved there (whatever keep_device held is freed first), so device consumers can read it without another
-   upload; with keep_device null it is freed. */
+   upload; with keep_device null it is freed.  When copy_host_neighbors is 0 (and keep_device != NULL with
+   try_heap == 0), only out->offsets is populated on the host and out->neighbors is left NULL, skipping the
+   large pageable D2H neighbor copy for device-only corridor consumers. */
 void gpu_build_symmetric_neighbor_list(struct particle_data *P_host, int num_total, int *active_indices, int num_active,
                                        neighbor_list_t *out, double search_radius_factor, int try_heap,
-                                       gpu_neighbor_list_t *keep_device);
+                                       gpu_neighbor_list_t *keep_device, int copy_host_neighbors = 1);
 /* The device-resident twin of gizmo_sym_neighbor_list: the same rows and pairs, built and freed with it. */
 extern gpu_neighbor_list_t gizmo_sym_neighbor_list_device;
 
@@ -283,6 +289,54 @@ extern gpu_neighbor_list_t gizmo_sym_neighbor_list_device;
    per-source CPU loops in radfb_local, merge_split). host_dest must hold at
    least gnl->total_pairs ints; no-op when total_pairs <= 0. */
 void gpu_ngb_copy_neighbors_to_host(const gpu_neighbor_list_t *gnl, int *host_dest);
+
+#if defined(GALSF_FB_FIRE_RT_HIIHEATING)
+/* Shared host/device HII eligibility predicate (single source of truth for
+ * radfb_local.cc and GPU candidate pre-filtering). */
+static KOKKOS_INLINE_FUNCTION
+int hii_cell_is_eligible_and_un_ionized_impl(int j, double uion,
+                                             const struct particle_data *pp,
+                                             const struct gas_cell_data *cell)
+{
+    if(pp[j].Type != 0 || pp[j].Mass <= 0) {return 0;}
+#ifdef HYDRO_MULTIFLUID_DM
+    if(pp[j].FluidType == FLUID_DM) {return 0;} /* skip dark-fluid neighbors */
+#endif
+    if(cell[j].DelayTimeHII > 0) {return 0;}
+#if !defined(CHIMES_HII_REGIONS)
+    const double u = (cell[j].InternalEnergy < cell[j].InternalEnergyPred)
+                         ? cell[j].InternalEnergy : cell[j].InternalEnergyPred;
+#if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
+    if((cell[j].Ne > 0.8) || (u > 50. * uion)) {return 0;}
+#else
+    if(u > uion) {return 0;}
+#endif
+#endif
+    return 1;
+}
+
+struct gpu_hii_filtered_cands_t {
+    int64_t *offsets;    /* host [num_src + 1] */
+    int     *cands;      /* host [total_cands] */
+    int64_t  total_cands;
+};
+
+/* GPU pre-filter for HII_heating_singledomain: keeps only local gas cells
+ * passing hii_cell_is_eligible_and_un_ionized_impl and conservative r2 <=
+ * rmax^2 * (1 + 1e-12), preserving original per-source walk order and copying
+ * only surviving candidate indices to host. Returns 1 if filtered on device,
+ * 0 if declined (caller falls back to raw host copy). */
+int gpu_ngb_filter_hii_candidates(const gpu_neighbor_list_t *gnl,
+                                  const struct particle_data *P_shared,
+                                  const struct gas_cell_data *CellP_shared,
+                                  int local_count,
+                                  const double *src_pos_host,
+                                  const double *src_radii_host,
+                                  int num_src,
+                                  double uion,
+                                  gpu_hii_filtered_cands_t *out);
+void gpu_ngb_filter_hii_free(gpu_hii_filtered_cands_t *out);
+#endif
 
 /* Cross-type high-level wrapper: i-list is caller-supplied active indices of
    any type(s); j-side is filtered by j_type_bitmask. Caller supplies explicit
@@ -295,6 +349,16 @@ void gpu_build_cross_type_neighbor_list(struct particle_data *P_host, int num_to
                                         const double *i_search_radii_host,
                                         int j_type_bitmask, int search_mode,
                                         neighbor_list_t *out);
+/* Bounded form for batched group search: cached_idx reuses a caller-owned spatial index across batches;
+   if max_pairs >= 0 and fit_sources is set, returns an empty list with *fit_sources = longest prefix that fits (>= 1). */
+void gpu_build_cross_type_neighbor_list(struct particle_data *P_host, int num_total,
+                                        int *i_active_indices, int num_active,
+                                        const double *i_search_radii_host,
+                                        int j_type_bitmask, int search_mode,
+                                        neighbor_list_t *out,
+                                        gpu_spatial_index_t *cached_idx,
+                                        int64_t max_pairs,
+                                        int *fit_sources);
 
 /* Which local supply-pool slots this rank sends to which peer (owned by
    ghost_exchange.cc).  A receiver walk hands it the pool slots it accepts:
@@ -333,18 +397,18 @@ enum {
 };
 
 /* Device traversal of received export envelopes (the supply-rank half of
-   request-driven ghost discovery).  Resumes a bounded subtree walk from each
-   envelope's start nodes, records at every local leaf the particles that may be
-   neighbours once drifted, and hands those candidates to gx_send_set_accept_rows --
-   the same accept the host walk's candidates go through, so the two backends are
-   interchangeable.
+   request-driven ghost discovery). Supports NGB_SEARCH_ONEWAY and
+   NGB_SEARCH_SYMMETRIC. Symmetric discovery uses the scaled per-type node bands
+   and policy-specific leaf reach, predicted to the current time. Both modes
+   resume from each envelope's start nodes and pass candidates to the same
+   gx_send_set_accept_rows used by the host walk.
 
    Returns GX_RECEIVER_DECLINED when it declined, in which case the caller must run
    the host walk instead.  Every decline is decided before anything is emitted, so
    the two backends never interleave in the send set.  Declining is rank-local and
    safe: the window this runs in contains no collectives.  Reasons to decline are a
-   search mode not yet supported here, too little work to be worth staging the
-   local leaves, the node geometry not being certified current on the device, a
+   search mode other than one-way or symmetric, too little work to stage the
+   walk inputs, unavailable current or predictable node geometry, a
    tree mirror that does not cover the range the walk may reach, and allocation
    failure.
 
@@ -358,9 +422,9 @@ enum {
 
    envelope_peer[k] is the task that sent envelope k, non-decreasing in k.
    j_to_pool / npart_bound map a local particle index to its slot in the supply
-   pool (negative = not in the pool).  radius_policy, j_radius_scale and
-   safety_factor are the caller's symmetric-search reach, passed unchanged to the
-   shared accept; ONEWAY ignores them. */
+   pool (negative = not in the pool). radius_policy and the product of
+   j_radius_scale and safety_factor determine the symmetric discovery reach.
+   The shared accept receives those arguments unchanged. */
 int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n_env,
                             const int *envelope_peer,
                             unsigned int supply_mask, int search_mode,
@@ -368,6 +432,14 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                             double j_radius_scale, double safety_factor,
                             const int *j_to_pool, int npart_bound,
                             int num_pool, struct ghost_send_set *send_set);
+
+/* The ghost supply pool (build_sfc_supply_pool's sfc_pool_member selection of P[0..num_total), in P[] order) and its
+   reverse map, selected on the device where P[] lives, so the host reads no particle record for it.  Fills
+   j_to_pool_out[0..num_total) (pool slot, -1 for a non-member), sets *pool_out to a malloc'd pool the caller owns, and
+   returns its length -- the same pool and map the host selection gives, element for element.  Returns -1 (declined: no
+   discrete device, storage not device-resident or host-coherent, too few particles, no room, failure) with *pool_out NULL
+   and nothing the caller may rely on written: the caller builds on the host.  Rank-local, no collective. */
+int gizmo_gpu_build_supply_pool(int num_total, int type_bitmask, int **pool_out, int *j_to_pool_out);
 
 /* Describe this rank's tree to the device walk, or say why it cannot be
    described.  Returns 0 with *out filled, 1 with *out untouched and a one-shot
@@ -438,7 +510,9 @@ void gx_touched_set_retire(int owner);
 long long gx_touched_set_refused_epochs(void);
 long long gx_touched_set_retire_faults(void);
 struct GxTouchedSet gx_touched_set_view(void);
-void gx_touched_set_drift_and_mark(integertime time1);
+void gx_touched_set_drift_and_mark(integertime time1,
+                                   void (*on_drifted)(const int *, int, void *) = NULL,
+                                   void *on_drifted_ctx = NULL);
 /* Released once at shutdown, before Kokkos is finalized. Not on the tree or
    domain epoch: the storage is persistent by design. */
 void gx_touched_set_release(void);
@@ -447,13 +521,20 @@ void gx_touched_set_release(void);
    through: one fixed budget per rank, allocated at the first Mode D call and kept,
    split into two slabs for each direction of each payload, so no direction can take
    the space another needs to make progress.  Messages are cut to at most a quarter
-   of a slab.  Fixed by construction, never grown, never a run parameter. */
+   of a slab.  Coherent system-memory GPU nodes (4 ranks/node, ~1 TB host RAM) use
+   32 MiB slabs to cut Mode-D slab/message fences 4x; discrete GPU nodes keep 8 MiB
+   slabs (64 MiB/rank) to protect host pinned-memory budgets. */
 enum GxModeDStagingRole {GX_MODE_D_QUERIES_OUT, GX_MODE_D_QUERIES_IN, GX_MODE_D_REPLIES_OUT, GX_MODE_D_REPLIES_IN,
                          GX_MODE_D_STAGING_ROLES};
+#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
+static constexpr size_t GX_MODE_D_STAGING_SLAB_BYTES        = (size_t) 32 * 1024 * 1024;
+#else
 static constexpr size_t GX_MODE_D_STAGING_SLAB_BYTES        = (size_t) 8 * 1024 * 1024;
+#endif
 static constexpr int    GX_MODE_D_STAGING_SLABS_PER_ROLE    = 2;
 static constexpr size_t GX_MODE_D_STAGING_BYTES             = GX_MODE_D_STAGING_SLAB_BYTES * GX_MODE_D_STAGING_SLABS_PER_ROLE * GX_MODE_D_STAGING_ROLES;
 static constexpr size_t GX_MODE_D_STAGING_MAX_MESSAGE_BYTES = GX_MODE_D_STAGING_SLAB_BYTES / 4;
+static constexpr int    GX_MODE_D_SLOTS_PER_ROLE            = (int) ((GX_MODE_D_STAGING_SLABS_PER_ROLE * GX_MODE_D_STAGING_SLAB_BYTES) / GX_MODE_D_STAGING_MAX_MESSAGE_BYTES);
 /* 0 when this rank holds the staging (already, or allocated now); 1 when the allocation was
    refused.  The allocation alone decides: the budget is fixed and small, and a per-rank guess at
    node headroom cannot see what the other ranks already hold.  Rank-local: the caller votes on it. */
@@ -467,6 +548,9 @@ void  gx_mode_d_staging_release(void);
 /* The evaluation buffers of a Mode D exchange that each carry a completion event (made with the staging): this rank's own
    queries, and each of the two received batches. */
 static constexpr int MODE_D_EVAL_EVENTS = 3;
+/* Per-slot copy-queue completion events (4 roles x SLOTS), plus 2 received-batch H2D completion events
+   and 1 evaluation walk-flag D2H completion event — eliminates blocking copy_space.fence() per segment. */
+static constexpr int MODE_D_COPY_EVENTS = GX_MODE_D_STAGING_ROLES * GX_MODE_D_SLOTS_PER_ROLE + 2;
 
 /* Which top leaf each node of this rank's tree is, for a device walk that decides where a query must be
    sent: node offset (node index minus the tree's node base) -> top-leaf id, or -1 for a node that is not
@@ -496,6 +580,14 @@ void gx_top_leaf_map_release(void);        /* the tree is freed, or shutdown */
  * phase.  Called by whoever changed a particle's velocity outside the kick,
  * with the list of particles it wrote; the cost is the list, never the rank. */
 void gizmo_motion_bound_raise(const int *idx, int n);
+/* Chunked motion-bound update for callers streaming bounded kicked-index chunks
+ * without holding a full index list: while cumulative kicked cells stay within the
+ * path-walk cost model each chunk updates ancestors directly; once past that threshold
+ * chunks update tiles only and finish runs a single deferred BVH propagation sweep.
+ * Every chunk sequence MUST call finish() at the end to run any deferred sweep and
+ * reset per-sequence state. */
+void gpu_step_sidx_raise_motion_chunk(const int *idx_host, int n);
+void gpu_step_sidx_finish_motion_raise(void);
 
 /* The motion-target set (GxMotionTargetSet).  The runner opens a generation
  * per call for a loop that writes neighbour velocities, the kernels mark into
@@ -508,10 +600,16 @@ int  gx_motion_target_ensure(int local_particle_slots);
 void gx_motion_target_begin_call(void);
 struct GxMotionTargetSet gx_motion_target_view(void);
 void gx_motion_target_mark_host(int j);
-void gx_motion_target_consume(void);
+void gx_motion_target_consume(int need_device_fence = 1);
 void gx_motion_target_set_armed(int armed);
 int  gx_motion_target_armed(void);
 void gx_motion_target_release(void);
+void sidx_raise_workspace_release(void);
+
+/* Cross-call Mode-B symmetric neighborhood cache invalidation / shutdown release
+ * (defined in neighbor_loop_runner.cc). Invalidation is an O(1) epoch bump. */
+void nlr_mode_b_sym_step_cache_invalidate(void);
+void nlr_mode_b_sym_step_cache_release(void);
 
 #if defined(KOKKOS_VERSION)   /* device atomics: only a unit that carries Kokkos can compile this */
 /* Mark owned particle j as a motion target for this call.  Exactly one marker

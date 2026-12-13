@@ -326,8 +326,9 @@ void build_neighbor_list(struct particle_data *P, struct gas_cell_data *CellP,
 void free_neighbor_list(neighbor_list_t *list)
 {
     if(list->on_heap) {
-        gizmo_kept_list_grow(-(long long)((size_t)(list->num_active + 1) * sizeof(int64_t)
-                                          + (size_t)(list->total_pairs > 0 ? list->total_pairs : 1) * sizeof(int)));
+        const size_t off_b = list->offsets ? (size_t)(list->num_active + 1) * sizeof(int64_t) : 0;
+        const size_t ngb_b = list->neighbors ? (size_t)(list->total_pairs > 0 ? list->total_pairs : 1) * sizeof(int) : 0;
+        gizmo_kept_list_grow(-(long long)(off_b + ngb_b));
         free(list->neighbors); free(list->offsets);
     } else {
         /* Free in reverse mymalloc order: neighbors was allocated after offsets */

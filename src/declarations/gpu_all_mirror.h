@@ -36,9 +36,11 @@
  * During the device compilation pass (__CUDA_ARCH__ /
  * __HIP_DEVICE_COMPILE__), `#define All AllDeviceMirror` redirects
  * device-side `All.*` reads to the TU's local mirror, which the central
- * `gizmo_gpu_sync_all()` copies from host `All` before every GPU
- * dispatch. Host-pass reads in the same TU see the regular host extern
- * `All` (no host-wrapper macro trap).
+ * `gizmo_gpu_sync_all()` copies from host `All` before GPU dispatches
+ * whenever host `All` bytes or the mirror registry changed (skipping the
+ * copy and fences when unchanged; callers needing an unconditional device
+ * barrier call `gizmo_gpu_fence_device()`). Host-pass reads in the same TU
+ * see the regular host extern `All` (no host-wrapper macro trap).
  *
  * Why per-TU mirrors rather than one shared symbol:
  * Cross-TU `extern __managed__` and `extern __device__` both require

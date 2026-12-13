@@ -1,5 +1,5 @@
-/* cbe_integrator_flux_functions.h -- per-pair CBE (Collisionless Boltzmann
- * Equation) flux computation for the adaptive-gravity AGSForce loop.
+/* cbe_integrator_flux_functions.h -- per-face CBE (Collisionless Boltzmann
+ * Equation) flux computation with an adaptive-gravity geometry adapter.
  *
  * Body guarded
  * by CBE_INTEGRATOR so the caller (ags_rkern.cc AGSForce_evaluate) can invoke
@@ -7,11 +7,8 @@
  * shared-memory writes are the optional P[j].wakeup flag, which is returned
  * as a boolean out in CbeFluxResult and applied atomically by the caller.
  *
- * Stack note: this function stacks several CBE_INTEGRATOR_NBASIS-sized arrays
- * of size up to CBE_INTEGRATOR_NMOMENTS (largest ~ NBASIS*NMOMENTS doubles
- * per side). For the current NBASIS<=8, NMOMENTS<=11 configs this is ~700B
- * per side; GPU-stack-safe. Values verified at the current config; revisit
- * if NBASIS grows > ~32.
+ * The face core receives physical flux-frame moments and geometry, and writes
+ * directly into caller-owned accumulators.
  *
  * Requires allvars.h / proto.h and sidm/cbe_integrator.h forward decls
  * (for cbe_flux_tophat_vacuum and get_particle_volume_ags).
@@ -24,95 +21,66 @@
 
 #include "../gravity/ags_functions.h"
 #include "cbe_integrator_functions.h"
+#ifdef CBE_INTEGRATOR_DUST
+#include "../solids/grain_helper_functions.h"
+#endif
 #include "../core/predict_functions.h"   /* Get_Particle_Expected_Area — geometric face-area cap */
 
 struct CbeFluxResult {
     int set_wakeup_j;  /* 1 if P[j].wakeup should be set to -1 */
 };
 
-template <typename LocalT, typename KernelT, typename OutT>
-KOKKOS_INLINE_FUNCTION
-CbeFluxResult cbe_integrator_flux_compute_pair(
-    const LocalT &local,
-    int j,
-    struct particle_data *P,
-    const KernelT &kernel,
-    OutT &out,
-    const int *timebin_active)
-{
-    CbeFluxResult r; r.set_wakeup_j = 0;
 #ifdef CBE_INTEGRATOR
-    double V_i = local.V_i, V_j = get_particle_volume_ags_P(j, P);
-
-    /* Always-on unequal-volume centered face weights (mirrors hydro
-     * compute_finitevol_faces_functions.h:62-65). When two interacting cells
-     * differ strongly in volume, the raw per-side V_i/V_j weighting lets the
-     * larger neighbor set a face that is oversized relative to the smaller
-     * cell, over-fluxing it; the symmetric harmonic-centered weight removes
-     * that asymmetry. wt_i/wt_j are used ONLY in the face-area geometry below;
-     * V_i/V_j still drive state reconstruction + conserved-quantity flux. */
-    double wt_i = V_i, wt_j = V_j;
-    {
-        double vmin = DMIN(V_i, V_j);
-        if((vmin > 0) && ((fabs(V_i - V_j) / vmin) / NUMDIMS > 1.25)) {
-            double wt_denom = V_i * kernel.wk_i + V_j * kernel.wk_j;
-            if((wt_denom > 0) && isfinite(wt_denom)) {
-                wt_i = wt_j = V_i * V_j * (kernel.wk_i + kernel.wk_j) / wt_denom;
-            }
-        }
-    }
-
+struct CbeFaceGeometry {
     double Face_Area_Vec[3];
-    double Face_Area_Norm = 0;
-    double vface_guess[3];
-    for(int k=0; k<3; k++) {
-        Face_Area_Vec[k] = -(kernel.wk_i * wt_i * (local.NV_T[k][0]*kernel.dp[0] + local.NV_T[k][1]*kernel.dp[1] + local.NV_T[k][2]*kernel.dp[2])
-                           + kernel.wk_j * wt_j * (P[j].NV_T[k][0]*kernel.dp[0] + P[j].NV_T[k][1]*kernel.dp[1] + P[j].NV_T[k][2]*kernel.dp[2])) * All.cf_atime * All.cf_atime;
-        Face_Area_Norm += Face_Area_Vec[k] * Face_Area_Vec[k];
-        vface_guess[k] = 0.5 * (local.Vel[k] + P[j].CBE_VelPred[k]) / All.cf_atime;
-    }
-    Face_Area_Norm = sqrt(Face_Area_Norm);
-    if(!(Face_Area_Norm > 0)) { return r; }
-    /* Always-on geometric face-area cap (mirrors hydro
-     * compute_finitevol_faces_functions.h:123-132): the effective face cannot
-     * exceed the geometric cross-section of the smaller of the two cells. This
-     * bounds Face_Area_Norm to ~ L_cell^(NUMDIMS-1) so the per-step flux a cell
-     * can send/receive stays consistent with its own volume and the
-     * AGS_vsig-based CFL. Sizes are made PHYSICAL (* cf_atime) to match
-     * Face_Area_Norm (which carries cf_atime^2) -- matches hydro_functions.h:97-99,
-     * so the cap is cosmology-correct (reduces to L=V^(1/d) when cf_atime=1). */
-    {
-        double Lphys_i = pow(V_i, 1.0/NUMDIMS) * All.cf_atime;
-        double Lphys_j = pow(V_j, 1.0/NUMDIMS) * All.cf_atime;
-        double Amax = DMIN(Get_Particle_Expected_Area(Lphys_i), Get_Particle_Expected_Area(Lphys_j));
-        if((Amax > 0) && isfinite(Amax) && (Face_Area_Norm > Amax)) {
-            double area_scale = Amax / Face_Area_Norm;   /* uniform: preserves A_hat direction */
-            Face_Area_Vec[0] *= area_scale; Face_Area_Vec[1] *= area_scale; Face_Area_Vec[2] *= area_scale;
-            Face_Area_Norm = Amax;
-        }
-    }
-    double inv_FAN = 1.0 / Face_Area_Norm;
-    double A_hat[3] = { Face_Area_Vec[0]*inv_FAN, Face_Area_Vec[1]*inv_FAN, Face_Area_Vec[2]*inv_FAN };
+    double Face_Area_Norm;
+    double A_hat[3];
+    double dp[3];
+    double psi_i, psi_j;
+    double v_face_phys[3];
+    double h_i, h_j;
+    double V_i, V_j;
+    CbeFaceMotionPolicy motion_policy;
+    double collision_sigma_over_mass;
+};
 
-    /* Build "flux-frame" Q on both sides via the shared helper so the
-     * cosmology / velocity-boost convention matches whatever CBEGradSpec
-     * uses for its LSQ pass.
-     * Stored basis moments are U-frame (cell-integrated, basis-frame
-     * momentum); Q is per-volume comoving density with physical-frame
-     * momentum baked in -- exactly what cbe_flux_tophat_vacuum expects. */
-    double Q_i[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
-    double Q_j[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
-    {
-        /* i-side: local.Vel / local.CBE_basis_moments already hold the PREDICTED
-         * state (loaded from CBE_VelPred / CBE_basis_moments_pred in the AGS-force
-         * loader under CBE_INTEGRATOR). j-side: read predicted state directly. */
-        double Vel_i_code[3] = { local.Vel[0], local.Vel[1], local.Vel[2] };
-        double Vel_j_code[3] = { P[j].CBE_VelPred[0], P[j].CBE_VelPred[1], P[j].CBE_VelPred[2] };
-        cbe_build_flux_frame_Q_from_stored_moments(
-            local.CBE_basis_moments, Vel_i_code, V_i, All.cf_a3inv, All.cf_atime, Q_i);
-        cbe_build_flux_frame_Q_from_stored_moments(
-            P[j].CBE_basis_moments_pred, Vel_j_code, V_j, All.cf_a3inv, All.cf_atime, Q_j);
-    }
+struct CbeFaceReconstruction {
+    const double (*grad_i)[CBE_INTEGRATOR_NMOMENTS][3];
+    const double (*grad_j)[CBE_INTEGRATOR_NMOMENTS][3];
+    double prev_rho_grad_i[CBE_INTEGRATOR_NBASIS][3];
+    double prev_rho_grad_j[CBE_INTEGRATOR_NBASIS][3];
+};
+
+struct CbeFaceFluxOut {
+    double (*moments_dt)[CBE_INTEGRATOR_NMOMENTS];
+    double (*out_rate_dt)[CBE_INTEGRATOR_NMOMENTS];
+    double *out_mass_dt;
+    double *max_vsig;
+    const double *neighbor_max_vsig;
+    int neighbor_is_active;
+    int set_wakeup_j;
+    double *face_residual_max;
+    double *face_residual_sum;
+    long long *bracket_fail_count;
+    long long *recon_rho_clamp_count;
+    long long *recon_S_clamp_count;
+    long long *pairing_free_slot_count;
+    long long *grad_nonfinite_count;
+};
+
+KOKKOS_INLINE_FUNCTION
+void cbe_evaluate_face_core(
+    const double Q_i[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS],
+    const double Q_j[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS],
+    const CbeFaceReconstruction &recon,
+    const CbeFaceGeometry &face,
+    CbeFaceFluxOut &out)
+{
+    const double *Face_Area_Vec = face.Face_Area_Vec;
+    const double Face_Area_Norm = face.Face_Area_Norm;
+    const double *A_hat = face.A_hat;
+    if(!(Face_Area_Norm > 0)) return;
+    double outward_mass_flux = 0;
 
     /* Face reconstruction. With CBE_INTEGRATOR_WITHGRADIENTS on, the
      * persistent gradient row written by CBEGrad_gradient_calc is read for
@@ -131,7 +99,7 @@ CbeFluxResult cbe_integrator_flux_compute_pair(
     double Qface_j[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
 #if defined(CBE_INTEGRATOR_WITHGRADIENTS)
     {
-        const double psi_i_denom = kernel.h_i + kernel.h_j;
+        const double psi_i_denom = face.h_i + face.h_j;
         long long local_nonfinite_count = 0;
         /* AGSForce's pair-overlap filter guarantees both h_i and h_j > 0
          * for any pair reaching this point — psi_i_denom > 0 is structural.
@@ -158,9 +126,9 @@ CbeFluxResult cbe_integrator_flux_compute_pair(
          * first-order primitive for that slot only, second-order on the
          * other slots — strictly better than dropping the whole basis. */
         if(psi_i_denom > 0) {
-            const double psi_i = kernel.h_j / psi_i_denom;
-            const double psi_j = 1.0 - psi_i;
-            const double dp[3] = { kernel.dp[0], kernel.dp[1], kernel.dp[2] };
+            const double psi_i = face.psi_i;
+            const double psi_j = face.psi_j;
+            const double dp[3] = { face.dp[0], face.dp[1], face.dp[2] };
             const double rho_floor = cbe_rho_active_floor();
             for(int m = 0; m < CBE_INTEGRATOR_NBASIS; m++) {
                 /* i-side */
@@ -170,9 +138,9 @@ CbeFluxResult cbe_integrator_flux_compute_pair(
                     cbe_moments_to_primitives_row(Q_i[m], prim_i_row);
                     for(int k = 0; k < CBE_INTEGRATOR_NMOMENTS; k++) {
                         const double gi_dp =
-                              local.Gradients_CBE_basis_moments[m][k][0]*dp[0]
-                            + local.Gradients_CBE_basis_moments[m][k][1]*dp[1]
-                            + local.Gradients_CBE_basis_moments[m][k][2]*dp[2];
+                              recon.grad_i[m][k][0]*dp[0]
+                            + recon.grad_i[m][k][1]*dp[1]
+                            + recon.grad_i[m][k][2]*dp[2];
                         const bool   finite_i = isfinite(gi_dp);
                         if(!finite_i) ++local_nonfinite_count;
                         const double gi_safe  = finite_i ? gi_dp : 0.0;
@@ -191,9 +159,9 @@ CbeFluxResult cbe_integrator_flux_compute_pair(
                     cbe_moments_to_primitives_row(Q_j[m], prim_j_row);
                     for(int k = 0; k < CBE_INTEGRATOR_NMOMENTS; k++) {
                         const double gj_dp =
-                              P[j].Gradients_CBE_basis_moments[m][k][0]*dp[0]
-                            + P[j].Gradients_CBE_basis_moments[m][k][1]*dp[1]
-                            + P[j].Gradients_CBE_basis_moments[m][k][2]*dp[2];
+                              recon.grad_j[m][k][0]*dp[0]
+                            + recon.grad_j[m][k][1]*dp[1]
+                            + recon.grad_j[m][k][2]*dp[2];
                         const bool   finite_j = isfinite(gj_dp);
                         if(!finite_j) ++local_nonfinite_count;
                         const double gj_safe  = finite_j ? gj_dp : 0.0;
@@ -225,7 +193,7 @@ CbeFluxResult cbe_integrator_flux_compute_pair(
          * AgsForceOut). When the diagnostic block is off but WITHGRADIENTS
          * is on, the count is computed but discarded. */
 #if defined(OUTPUT_ADDITIONAL_RUNINFO) || defined(CBE_INTEGRATOR_OUTPUT_MOREINFO)
-        out.cbe_grad_nonfinite_count += local_nonfinite_count;
+        if(out.grad_nonfinite_count) *out.grad_nonfinite_count += local_nonfinite_count;
 #else
         (void)local_nonfinite_count;
 #endif
@@ -244,8 +212,8 @@ CbeFluxResult cbe_integrator_flux_compute_pair(
      * only) via cbe_spd_repair_S3x3 inside cbe_clamp_face_Q. Counters feed
      * AgsForceOut.cbe_recon_rho_clamp_count and cbe_recon_S_clamp_count. */
 #if defined(OUTPUT_ADDITIONAL_RUNINFO) || defined(CBE_INTEGRATOR_OUTPUT_MOREINFO)
-    cbe_clamp_face_Q(Qface_i, &out.cbe_recon_rho_clamp_count, &out.cbe_recon_S_clamp_count);
-    cbe_clamp_face_Q(Qface_j, &out.cbe_recon_rho_clamp_count, &out.cbe_recon_S_clamp_count);
+    cbe_clamp_face_Q(Qface_i, out.recon_rho_clamp_count, out.recon_S_clamp_count);
+    cbe_clamp_face_Q(Qface_j, out.recon_rho_clamp_count, out.recon_S_clamp_count);
 #else
     cbe_clamp_face_Q(Qface_i, (long long*)0, (long long*)0);
     cbe_clamp_face_Q(Qface_j, (long long*)0, (long long*)0);
@@ -258,8 +226,40 @@ CbeFluxResult cbe_integrator_flux_compute_pair(
     double v_alpha_n_i[CBE_INTEGRATOR_NBASIS], v_alpha_n_j[CBE_INTEGRATOR_NBASIS];
     double K_i[CBE_INTEGRATOR_NBASIS],         K_j[CBE_INTEGRATOR_NBASIS];
     double c_x_i[CBE_INTEGRATOR_NBASIS],       c_x_j[CBE_INTEGRATOR_NBASIS];
-    cbe_face_K_and_vn_from_Q(Qface_i, A_hat, K_i, v_alpha_n_i, c_x_i);
-    cbe_face_K_and_vn_from_Q(Qface_j, A_hat, K_j, v_alpha_n_j, c_x_j);
+    /* shp = arm-native face-shape skew param (0 unless HEATFLUX), oriented per
+     * side: the i-side outward normal is +A_hat, the j-side is -A_hat, and the
+     * shape skew is odd under normal reflection (n_sign = +1 / -1 below). meff
+     * floor fraction = CBEMassEffFloor (freezes skew for near-empty bases). */
+    double shp_i[CBE_INTEGRATOR_NBASIS],       shp_j[CBE_INTEGRATOR_NBASIS];
+#if defined(CBE_INTEGRATOR_HEATFLUX)
+    const double cbe_meff_frac = All.CBEMassEffFloor;
+#else
+    const double cbe_meff_frac = 0.0;
+#endif
+    cbe_face_K_and_vn_from_Q(Qface_i, A_hat, K_i, v_alpha_n_i, c_x_i, shp_i, +1.0, cbe_meff_frac);
+    cbe_face_K_and_vn_from_Q(Qface_j, A_hat, K_j, v_alpha_n_j, c_x_j, shp_j, -1.0, cbe_meff_frac);
+    double meff_floor_i = 0.0, meff_floor_j = 0.0;
+    if(cbe_meff_frac > 0.0) {
+        double msum_i = 0.0, msum_j = 0.0;
+        for(int m = 0; m < CBE_INTEGRATOR_NBASIS; m++) {
+            if(K_i[m] > 0.0) msum_i += K_i[m];
+            if(K_j[m] > 0.0) msum_j += K_j[m];
+        }
+        meff_floor_i = cbe_meff_frac * msum_i;
+        meff_floor_j = cbe_meff_frac * msum_j;
+    }
+
+    int any_active = 0;
+    for(int m = 0; m < CBE_INTEGRATOR_NBASIS; m++)
+        if(K_i[m] > 0 || K_j[m] > 0) any_active = 1;
+    if(!any_active) return;
+
+    const double v_F_guess = face.v_face_phys[0]*A_hat[0]
+                           + face.v_face_phys[1]*A_hat[1]
+                           + face.v_face_phys[2]*A_hat[2];
+    int bracket_ok = 1;
+    double v_F_normal = v_F_guess;
+    if(face.motion_policy == CBE_FACE_VEL_ROOT_SOLVE_ZERO_MASS) {
 
     /* Dispersion-based bracket pad. Uses trace(raw R)/m via
      * (Qface[m][4]+[5]+[6])/Qface[m][0] -- this is trace(raw R), NOT
@@ -301,22 +301,16 @@ CbeFluxResult cbe_integrator_flux_compute_pair(
      * artificially squeeze the bracket toward 0). Padded by the dispersion
      * scale above. */
     double v_F_lo = MAX_REAL_NUMBER, v_F_hi = -MAX_REAL_NUMBER;
-    int any_active = 0;
     for(int m=0; m<CBE_INTEGRATOR_NBASIS; m++) {
         if(K_i[m] > 0) {
             if(v_alpha_n_i[m] < v_F_lo) v_F_lo = v_alpha_n_i[m];
             if(v_alpha_n_i[m] > v_F_hi) v_F_hi = v_alpha_n_i[m];
-            any_active = 1;
         }
         if(K_j[m] > 0) {
             if(v_alpha_n_j[m] < v_F_lo) v_F_lo = v_alpha_n_j[m];
             if(v_alpha_n_j[m] > v_F_hi) v_F_hi = v_alpha_n_j[m];
-            any_active = 1;
         }
     }
-    /* All-clamped degenerate case: nothing to flux through this face. Skip
-     * cleanly (no spurious bracket_fail, no flux, no NaN). */
-    if(!any_active) { return r; }
     v_F_lo -= pad; v_F_hi += pad;
 
     /* Bulk-weighted normal velocity as a root-find fallback (used by
@@ -328,7 +322,6 @@ CbeFluxResult cbe_integrator_flux_compute_pair(
      * which equals v_F_normal under the vface = v_F_normal * A_hat
      * construction below. The full bulk vector is retained here as raw
      * material for the analytic fallback. */
-    double v_F_guess = vface_guess[0]*A_hat[0] + vface_guess[1]*A_hat[1] + vface_guess[2]*A_hat[2];
     double vface_bulk[3] = {0};
     double v_wt_sum = 0;
     for(int m=0; m<CBE_INTEGRATOR_NBASIS; m++) {
@@ -360,18 +353,23 @@ CbeFluxResult cbe_integrator_flux_compute_pair(
      * depends only on the active-basis set. Fallback on bracket failure is
      * vbulk_dot_Ahat (bulk-weighted normal velocity over the active set,
      * i.e. the paper's analytic strict-an form). */
-    int bracket_ok = 0;
-    double v_F_normal = cbe_face_solve_v_F_normal(
-        v_alpha_n_i, v_alpha_n_j, K_i, K_j, c_x_i, c_x_j,
+    v_F_normal = cbe_face_solve_v_F_normal(
+        v_alpha_n_i, v_alpha_n_j, K_i, K_j, c_x_i, c_x_j, shp_i, shp_j,
         v_F_lo, v_F_hi, vbulk_dot_Ahat, &bracket_ok);
+    }
 
     /* Face velocity for the flux call: pure normal component along the
      * canonical face unit normal A_hat. cbe_flux_tophat_vacuum reads only
      * vface . n_out (n_out = +A_hat for i-side, -A_hat for j-side), so the
      * tangential component cancels exactly; passing it as zero is clean. */
-    const double vface[3] = { v_F_normal * A_hat[0],
-                              v_F_normal * A_hat[1],
-                              v_F_normal * A_hat[2] };
+    double vface[3] = { v_F_normal * A_hat[0],
+                        v_F_normal * A_hat[1],
+                        v_F_normal * A_hat[2] };
+    if(face.motion_policy == CBE_FACE_VEL_PRESCRIBED) {
+        vface[0] = face.v_face_phys[0];
+        vface[1] = face.v_face_phys[1];
+        vface[2] = face.v_face_phys[2];
+    }
 
     /* DO NOT externally gate flux participation by (v_alpha_n − v_F) > 0
      * (cold-limit θ gate). The one-sided vacuum solver itself returns zero
@@ -400,15 +398,14 @@ CbeFluxResult cbe_integrator_flux_compute_pair(
 #if defined(CBE_INTEGRATOR_WITHGRADIENTS)
     double crho_rho_fi[CBE_INTEGRATOR_NBASIS], crho_rho_fj[CBE_INTEGRATOR_NBASIS];
     {
-        double pden = kernel.h_i + kernel.h_j;
-        double psi_i = (pden > 0) ? kernel.h_j/pden : 0.5; double psi_j = 1.0 - psi_i;
+        double psi_i = face.psi_i, psi_j = face.psi_j;
         for(int m=0; m<CBE_INTEGRATOR_NBASIS; m++) {
-            double gi = local.Gradients_CBE_basis_moments_prev[m][0][0]*kernel.dp[0]
-                      + local.Gradients_CBE_basis_moments_prev[m][0][1]*kernel.dp[1]
-                      + local.Gradients_CBE_basis_moments_prev[m][0][2]*kernel.dp[2];
-            double gj = P[j].Gradients_CBE_basis_moments_prev[m][0][0]*kernel.dp[0]
-                      + P[j].Gradients_CBE_basis_moments_prev[m][0][1]*kernel.dp[1]
-                      + P[j].Gradients_CBE_basis_moments_prev[m][0][2]*kernel.dp[2];
+            double gi = recon.prev_rho_grad_i[m][0]*face.dp[0]
+                      + recon.prev_rho_grad_i[m][1]*face.dp[1]
+                      + recon.prev_rho_grad_i[m][2]*face.dp[2];
+            double gj = recon.prev_rho_grad_j[m][0]*face.dp[0]
+                      + recon.prev_rho_grad_j[m][1]*face.dp[1]
+                      + recon.prev_rho_grad_j[m][2]*face.dp[2];
             crho_rho_fi[m] = Q_i[m][0] - psi_i*gi;
             crho_rho_fj[m] = Q_j[m][0] + psi_j*gj;
         }
@@ -422,7 +419,8 @@ CbeFluxResult cbe_integrator_flux_compute_pair(
                             matching_basis_i_for_basis_in_j,
                             &free_slot_fired_this_face,
                             crho_pa, crho_pb, vface);
-    out.cbe_pairing_free_slot_count += (long long)free_slot_fired_this_face;
+    if(out.pairing_free_slot_count)
+        *out.pairing_free_slot_count += (long long)free_slot_fired_this_face;
 #else
     cbe_build_pair_matching(Qface_i, Qface_j,
                             matching_basis_j_for_basis_in_i,
@@ -467,7 +465,10 @@ CbeFluxResult cbe_integrator_flux_compute_pair(
     double w_c = 1.0;
     double Gc[CBE_INTEGRATOR_NMOMENTS]; for(int k=0;k<CBE_INTEGRATOR_NMOMENTS;k++) Gc[k]=0.0;
     double rho_i_cell = 0.0, rho_j_cell = 0.0;
-    if(All.CBECollisionCrossSection > 0) {
+#if defined(CBE_INTEGRATOR_HEATFLUX)
+    double H_NS[3][3]={{0,0,0},{0,0,0},{0,0,0}}, Q_NS[3]={0,0,0};
+#endif
+    if(face.collision_sigma_over_mass > 0) {
         double pi[3]={0,0,0}, pj[3]={0,0,0}, Ti[3][3]={{0,0,0},{0,0,0},{0,0,0}}, Tj[3][3]={{0,0,0},{0,0,0},{0,0,0}};
         for(int m=0;m<CBE_INTEGRATOR_NBASIS;m++) {
             if(Qface_i[m][0]>0) { rho_i_cell+=Qface_i[m][0];
@@ -493,11 +494,46 @@ CbeFluxResult cbe_integrator_flux_compute_pair(
             const double c_j = (nSn_j>0)?sqrt(CBE_SIGNAL_GAMMA_EFF*nSn_j):0.0;
             const double vn_i = (vi[0]*A_hat[0]+vi[1]*A_hat[1]+vi[2]*A_hat[2]) - v_F_normal;
             const double vn_j = (vj[0]*A_hat[0]+vj[1]*A_hat[1]+vj[2]*A_hat[2]) - v_F_normal;
-            cbe_flux_collisional_hllc(rho_i_cell,vn_i,P_i,c_i, rho_j_cell,vn_j,P_j,c_j, v_F_normal, A_hat, Gc);
-            double dx2=0; for(int k=0;k<3;k++) dx2+=kernel.dp[k]*kernel.dp[k];
+            cbe_flux_collisional_hllc(rho_i_cell,vn_i,vi,P_i,c_i, rho_j_cell,vn_j,vj,P_j,c_j,
+                                      v_F_normal, A_hat, face.motion_policy, Gc);
+            double dx2=0; for(int k=0;k<3;k++) dx2+=face.dp[k]*face.dp[k];
             const double dx_phys = sqrt(dx2)*All.cf_atime;
             const double rho_avg = 0.5*(rho_i_cell+rho_j_cell);
-            w_c = exp(-dx_phys * rho_avg * All.CBECollisionCrossSection);
+            w_c = exp(-dx_phys * rho_avg * face.collision_sigma_over_mass);
+#if defined(CBE_INTEGRATOR_HEATFLUX)
+            if(dx_phys>MIN_REAL_NUMBER&&rho_avg>MIN_REAL_NUMBER) {
+                double rci=0,rcj=0,pci[3]={0,0,0},pcj[3]={0,0,0},tci=0,tcj=0;
+                for(int m=0;m<CBE_INTEGRATOR_NBASIS;m++) {
+                    if(Q_i[m][0]>0) { rci+=Q_i[m][0]; for(int k=0;k<NUMDIMS;k++){pci[k]+=cbe_basis_p_r(Q_i[m],k); tci+=cbe_basis_T_r(Q_i[m],k,k);} }
+                    if(Q_j[m][0]>0) { rcj+=Q_j[m][0]; for(int k=0;k<NUMDIMS;k++){pcj[k]+=cbe_basis_p_r(Q_j[m],k); tcj+=cbe_basis_T_r(Q_j[m],k,k);} }
+                }
+                double theta_ci=tr_i/(double)NUMDIMS, theta_cj=tr_j/(double)NUMDIMS;
+                if(rci>MIN_REAL_NUMBER) { double v2=0; for(int k=0;k<NUMDIMS;k++){double vk=pci[k]/rci; v2+=vk*vk;} theta_ci=DMAX(0.0,(tci/rci-v2)/(double)NUMDIMS); }
+                if(rcj>MIN_REAL_NUMBER) { double v2=0; for(int k=0;k<NUMDIMS;k++){double vk=pcj[k]/rcj; v2+=vk*vk;} theta_cj=DMAX(0.0,(tcj/rcj-v2)/(double)NUMDIMS); }
+                const double theta_face=DMAX(0.0,0.5*(theta_ci+theta_cj));
+                const double sigma_face=sqrt(theta_face);
+                const double nu_coll=rho_avg*face.collision_sigma_over_mass*4.0*sigma_face/1.7724538509055159;
+                if(nu_coll>MIN_REAL_NUMBER) {
+                    const double P_face=0.5*(P_i+P_j),tau_coll=1.0/nu_coll;
+                    const double kappa=0.5*((double)NUMDIMS+2.0)*P_face*tau_coll;
+                    const double dx_dot_n=-(face.dp[0]*A_hat[0]+face.dp[1]*A_hat[1]+face.dp[2]*A_hat[2])*All.cf_atime;
+                    double jn=-kappa*(theta_cj-theta_ci)*dx_dot_n/(dx_phys*dx_phys);
+                    const double jmax=0.5*rho_avg*sigma_face*sigma_face*sigma_face;
+                    jn=DMAX(-jmax,DMIN(jmax,jn));
+                    for(int a=0;a<NUMDIMS;a++)for(int b=a;b<NUMDIMS;b++) {
+                        const double delta=(a==b)?1.0:0.0;
+                        H_NS[a][b]=2.0*jn*(delta+2.0*A_hat[a]*A_hat[b])/((double)NUMDIMS+2.0);
+                        if(a!=b) H_NS[b][a]=H_NS[a][b];
+                    }
+                    double trH=0.0; for(int a=0;a<NUMDIMS;a++) trH+=H_NS[a][a];
+                    for(int a=0;a<NUMDIMS;a++) {
+                        const double vf_a=0.5*(vi[a]+vj[a]);
+                        double Hb=0.0; for(int b=0;b<NUMDIMS;b++) Hb+=H_NS[a][b]*(0.5*(vi[b]+vj[b]));
+                        Q_NS[a]=2.0*Hb+vf_a*trH;
+                    }
+                }
+            }
+#endif
         }
     }
 #endif
@@ -520,12 +556,12 @@ CbeFluxResult cbe_integrator_flux_compute_pair(
         const int i_m = matching_basis_i_for_basis_in_j[m];
         if(K_i[m] > 0) {
             double flux[CBE_INTEGRATOR_NMOMENTS] = {0};
-            double flux_vsig_i = cbe_flux_tophat_vacuum(Qface_i[m], vface, Area_i_out, flux);
+            double flux_vsig_i = cbe_flux_tophat_vacuum(Qface_i[m], vface, Area_i_out, shp_i[m], flux, meff_floor_i);
             for(int k=0; k<CBE_INTEGRATOR_NMOMENTS; k++) {
 #ifdef CBE_INTEGRATOR_COLLISIONS
-                out.CBE_basis_moments_dt[m][k] -= w_c * flux[k];
+                out.moments_dt[m][k] -= w_c * flux[k];
 #else
-                out.CBE_basis_moments_dt[m][k] -= flux[k];
+                out.moments_dt[m][k] -= flux[k];
 #endif
             }
             /* Outflow ledger for the aggregate limiter. The per-basis mass flux is
@@ -539,21 +575,33 @@ CbeFluxResult cbe_integrator_flux_compute_pair(
              * i_m (not outgoing from i) and is intentionally NOT mirrored. */
             for(int k=0; k<CBE_INTEGRATOR_NMOMENTS; k++) {
 #ifdef CBE_INTEGRATOR_COLLISIONS
-                out.CBE_basis_out_rate_dt[m][k] -= w_c * flux[k];
+                if(out.out_rate_dt) out.out_rate_dt[m][k] -= w_c * flux[k];
 #else
-                out.CBE_basis_out_rate_dt[m][k] -= flux[k];
+                if(out.out_rate_dt) out.out_rate_dt[m][k] -= flux[k];
 #endif
             }
+            if(out.out_mass_dt) {
+#ifdef CBE_INTEGRATOR_COLLISIONS
+                out.out_mass_dt[m] += w_c * flux[0];
+#else
+                out.out_mass_dt[m] += flux[0];
+#endif
+            }
+#ifdef CBE_INTEGRATOR_COLLISIONS
+            outward_mass_flux += w_c * flux[0];
+#else
+            outward_mass_flux += flux[0];
+#endif
             vsig = DMAX(vsig, fabs(flux_vsig_i));
         }
         if(K_j[m] > 0) {
             double flux[CBE_INTEGRATOR_NMOMENTS] = {0};
-            double flux_vsig_j = cbe_flux_tophat_vacuum(Qface_j[m], vface, Area_j_out, flux);
+            double flux_vsig_j = cbe_flux_tophat_vacuum(Qface_j[m], vface, Area_j_out, shp_j[m], flux, meff_floor_j);
             for(int k=0; k<CBE_INTEGRATOR_NMOMENTS; k++) {
 #ifdef CBE_INTEGRATOR_COLLISIONS
-                out.CBE_basis_moments_dt[i_m][k] += w_c * flux[k];
+                out.moments_dt[i_m][k] += w_c * flux[k];
 #else
-                out.CBE_basis_moments_dt[i_m][k] += flux[k];
+                out.moments_dt[i_m][k] += flux[k];
 #endif
             }
             vsig = DMAX(vsig, fabs(flux_vsig_j));
@@ -562,7 +610,8 @@ CbeFluxResult cbe_integrator_flux_compute_pair(
 #ifdef CBE_INTEGRATOR_COLLISIONS
     /* Collisional (fluid-HLLC) deposit onto i's bases, distributed by mass
      * fraction. Net face flux OUT of i (A_hat is the i-outward normal), same sign
-     * as the vacuum outflow; mass flux is 0 so the out-rate ledger is unaffected.
+     * as the vacuum outflow. Contact-following faces have zero collisional mass
+     * flux; prescribed faces carry the sampled ALE mass flux.
      * Conserves pairwise: when j is primary it computes the HLLC with the reversed
      * normal (= -Gc) and deposits the equal-opposite contribution on its bases. */
     if(w_c < 1.0 && rho_i_cell > 0) {
@@ -571,31 +620,174 @@ CbeFluxResult cbe_integrator_flux_compute_pair(
             if(!(Qface_i[m][0] > 0)) continue;
             const double frac = Qface_i[m][0] * inv_rho_i * (1.0 - w_c) * Face_Area_Norm;
             for(int k=0; k<CBE_INTEGRATOR_NMOMENTS; k++)
-                out.CBE_basis_moments_dt[m][k] -= frac * Gc[k];
+                out.moments_dt[m][k] -= frac * Gc[k];
+#if defined(CBE_INTEGRATOR_HEATFLUX)
+            for(int a=0;a<NUMDIMS;a++)for(int b=a;b<NUMDIMS;b++)
+                out.moments_dt[m][cbe_T_idx(a,b)]-=frac*H_NS[a][b];
+            for(int a=0;a<NUMDIMS;a++)
+                out.moments_dt[m][cbe_q_idx(a)]-=frac*Q_NS[a];
+#endif
+            if(out.out_mass_dt && Gc[0] > 0.0)
+                out.out_mass_dt[m] += frac * Gc[0];
+            if(Gc[0] > 0.0) outward_mass_flux += frac * Gc[0];
         }
     }
 #endif
     vsig /= Face_Area_Norm * All.cf_atime;
-    if(vsig > out.AGS_vsig) { out.AGS_vsig = vsig; }
-    if(!(timebin_active[P[j].TimeBin]) && (All.Time > All.TimeBegin)) {
-        if(vsig > WAKEUP * P[j].AGS_vsig) { r.set_wakeup_j = 1; }
+    if(vsig > *out.max_vsig) { *out.max_vsig = vsig; }
+    if(!out.neighbor_is_active && (All.Time > All.TimeBegin)) {
+        const bool carries_mass_to_neighbor =
+            face.motion_policy != CBE_FACE_VEL_PRESCRIBED || outward_mass_flux > 0;
+        if(carries_mass_to_neighbor && vsig > WAKEUP * (*out.neighbor_max_vsig))
+            out.set_wakeup_j = 1;
     }
 #if defined(OUTPUT_ADDITIONAL_RUNINFO) || defined(CBE_INTEGRATOR_OUTPUT_MOREINFO)
     /* Diagnostic: HLLC mass-flux residual at the converged v_F_normal,
      * converted to dM/dt units by multiplying by Face_Area_Norm. */
-    {
+    if(face.motion_policy == CBE_FACE_VEL_ROOT_SOLVE_ZERO_MASS) {
         double R_final = cbe_face_mass_residual_per_unit_area(
-            v_F_normal, v_alpha_n_i, v_alpha_n_j, K_i, K_j, c_x_i, c_x_j);
+            v_F_normal, v_alpha_n_i, v_alpha_n_j, K_i, K_j, c_x_i, c_x_j, shp_i, shp_j);
         double abs_R_full = fabs(R_final) * Face_Area_Norm;
-        if(abs_R_full > out.cbe_face_residual_max) out.cbe_face_residual_max = abs_R_full;
-        out.cbe_face_residual_sum += abs_R_full;
-        if(!bracket_ok) out.cbe_bracket_fail_count += 1;
+        if(out.face_residual_max && abs_R_full > *out.face_residual_max)
+            *out.face_residual_max = abs_R_full;
+        if(out.face_residual_sum) *out.face_residual_sum += abs_R_full;
+        if(out.bracket_fail_count && !bracket_ok) *out.bracket_fail_count += 1;
     }
 #endif
-#else
-    (void)local; (void)j; (void)P; (void)kernel; (void)out;
+}
 #endif /* CBE_INTEGRATOR */
-    return r;
+
+template <typename LocalT, typename KernelT, typename OutT>
+KOKKOS_INLINE_FUNCTION
+CbeFluxResult cbe_integrator_flux_compute_pair(
+    const LocalT &local,
+    int j,
+    struct particle_data *P,
+    const KernelT &kernel,
+    OutT &out,
+    const int *timebin_active)
+{
+    CbeFluxResult result;
+    result.set_wakeup_j = 0;
+#ifdef CBE_INTEGRATOR_OWN_MESH
+    const double V_i = local.V_i;
+    const double V_j = get_particle_volume_ags_P(j, P);
+    double wt_i = V_i, wt_j = V_j;
+    {
+        const double vmin = DMIN(V_i, V_j);
+        if((vmin > 0) && ((fabs(V_i - V_j) / vmin) / NUMDIMS > 1.25)) {
+            const double wt_denom = V_i * kernel.wk_i + V_j * kernel.wk_j;
+            if((wt_denom > 0) && isfinite(wt_denom))
+                wt_i = wt_j = V_i * V_j * (kernel.wk_i + kernel.wk_j) / wt_denom;
+        }
+    }
+
+    CbeFaceGeometry face;
+    face.Face_Area_Norm = 0.0;
+    for(int k = 0; k < 3; k++) {
+        face.Face_Area_Vec[k] =
+            -(kernel.wk_i * wt_i
+                  * (local.NV_T[k][0]*kernel.dp[0] + local.NV_T[k][1]*kernel.dp[1]
+                     + local.NV_T[k][2]*kernel.dp[2])
+              + kernel.wk_j * wt_j
+                  * (P[j].NV_T[k][0]*kernel.dp[0] + P[j].NV_T[k][1]*kernel.dp[1]
+                     + P[j].NV_T[k][2]*kernel.dp[2]))
+            * All.cf_atime * All.cf_atime;
+        face.Face_Area_Norm += face.Face_Area_Vec[k] * face.Face_Area_Vec[k];
+        face.v_face_phys[k] = 0.5 * (local.Vel[k] + P[j].CBE_VelPred[k]) / All.cf_atime;
+        face.dp[k] = kernel.dp[k];
+    }
+    face.Face_Area_Norm = sqrt(face.Face_Area_Norm);
+    if(!(face.Face_Area_Norm > 0)) return result;
+    {
+        const double Lphys_i = pow(V_i, 1.0/NUMDIMS) * All.cf_atime;
+        const double Lphys_j = pow(V_j, 1.0/NUMDIMS) * All.cf_atime;
+        const double Amax = DMIN(Get_Particle_Expected_Area(Lphys_i),
+                                 Get_Particle_Expected_Area(Lphys_j));
+        if((Amax > 0) && isfinite(Amax) && (face.Face_Area_Norm > Amax)) {
+            const double area_scale = Amax / face.Face_Area_Norm;
+            face.Face_Area_Vec[0] *= area_scale;
+            face.Face_Area_Vec[1] *= area_scale;
+            face.Face_Area_Vec[2] *= area_scale;
+            face.Face_Area_Norm = Amax;
+        }
+    }
+    const double inv_FAN = 1.0 / face.Face_Area_Norm;
+    for(int k = 0; k < 3; k++) face.A_hat[k] = face.Face_Area_Vec[k] * inv_FAN;
+    face.h_i = kernel.h_i;
+    face.h_j = kernel.h_j;
+    const double psi_denom = face.h_i + face.h_j;
+    face.psi_i = (psi_denom > 0) ? face.h_j / psi_denom : 0.5;
+    face.psi_j = 1.0 - face.psi_i;
+    face.V_i = V_i;
+    face.V_j = V_j;
+    face.motion_policy = CBE_FACE_VEL_ROOT_SOLVE_ZERO_MASS;
+    face.collision_sigma_over_mass = 0;
+#ifdef CBE_INTEGRATOR_COLLISIONS
+    face.collision_sigma_over_mass = All.CBECollisionCrossSection;
+#if defined(CBE_INTEGRATOR_DUST)
+    if(IS_DUST_GRAIN(local.Type) && IS_DUST_GRAIN(P[j].Type))
+        face.collision_sigma_over_mass = 0.5 *
+            (grain_cross_section_per_unit_mass(local.Grain_Size, All.CBEGrainCrossSectionRenorm) +
+             grain_cross_section_per_unit_mass(P[j].Grain_Size, All.CBEGrainCrossSectionRenorm));
+#endif
+#endif
+
+    double Q_i[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
+    double Q_j[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
+    const double Vel_i_code[3] = {local.Vel[0], local.Vel[1], local.Vel[2]};
+    const double Vel_j_code[3] = {P[j].CBE_VelPred[0], P[j].CBE_VelPred[1], P[j].CBE_VelPred[2]};
+    cbe_build_flux_frame_Q_from_stored_moments(
+        local.CBE_basis_moments, Vel_i_code, V_i, All.cf_a3inv, All.cf_atime, Q_i);
+    cbe_build_flux_frame_Q_from_stored_moments(
+        P[j].CBE_basis_moments_pred, Vel_j_code, V_j, All.cf_a3inv, All.cf_atime, Q_j);
+
+    CbeFaceReconstruction recon;
+    recon.grad_i = (const double (*)[CBE_INTEGRATOR_NMOMENTS][3])0;
+    recon.grad_j = (const double (*)[CBE_INTEGRATOR_NMOMENTS][3])0;
+#if defined(CBE_INTEGRATOR_WITHGRADIENTS)
+    recon.grad_i = local.Gradients_CBE_basis_moments;
+    recon.grad_j = P[j].Gradients_CBE_basis_moments;
+    for(int m = 0; m < CBE_INTEGRATOR_NBASIS; m++) {
+        for(int d = 0; d < 3; d++) {
+            recon.prev_rho_grad_i[m][d] = local.Gradients_CBE_basis_moments_prev[m][0][d];
+            recon.prev_rho_grad_j[m][d] = P[j].Gradients_CBE_basis_moments_prev[m][0][d];
+        }
+    }
+#endif
+
+    CbeFaceFluxOut core_out;
+    core_out.moments_dt = out.CBE_basis_moments_dt;
+    core_out.out_rate_dt = out.CBE_basis_out_rate_dt;
+    core_out.out_mass_dt = (double*)0;
+    core_out.max_vsig = &out.AGS_vsig;
+    core_out.neighbor_max_vsig = &P[j].AGS_vsig;
+    core_out.neighbor_is_active = timebin_active[P[j].TimeBin];
+    core_out.set_wakeup_j = 0;
+    core_out.face_residual_max = (double*)0;
+    core_out.face_residual_sum = (double*)0;
+    core_out.bracket_fail_count = (long long*)0;
+    core_out.recon_rho_clamp_count = (long long*)0;
+    core_out.recon_S_clamp_count = (long long*)0;
+    core_out.pairing_free_slot_count = (long long*)0;
+    core_out.grad_nonfinite_count = (long long*)0;
+#if defined(OUTPUT_ADDITIONAL_RUNINFO) || defined(CBE_INTEGRATOR_OUTPUT_MOREINFO)
+    core_out.face_residual_max = &out.cbe_face_residual_max;
+    core_out.face_residual_sum = &out.cbe_face_residual_sum;
+    core_out.bracket_fail_count = &out.cbe_bracket_fail_count;
+    core_out.recon_rho_clamp_count = &out.cbe_recon_rho_clamp_count;
+    core_out.recon_S_clamp_count = &out.cbe_recon_S_clamp_count;
+    core_out.pairing_free_slot_count = &out.cbe_pairing_free_slot_count;
+#if defined(CBE_INTEGRATOR_WITHGRADIENTS)
+    core_out.grad_nonfinite_count = &out.cbe_grad_nonfinite_count;
+#endif
+#endif
+    cbe_evaluate_face_core(Q_i, Q_j, recon, face, core_out);
+    result.set_wakeup_j = core_out.set_wakeup_j;
+#else
+    (void)local; (void)j; (void)P; (void)kernel; (void)out; (void)timebin_active;
+#endif
+    return result;
 }
 
 #endif /* CBE_INTEGRATOR_FLUX_FUNCTIONS_H */
