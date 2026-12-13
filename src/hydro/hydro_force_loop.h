@@ -193,6 +193,7 @@ struct HydroForceSpec
     using DeviceContext  = HydroForceDeviceContext;
 
     /* Pre-arena per-active search radius. */
+    static constexpr bool search_radius_is_kernel_radius = true;
     static double search_radius(const neighbor_loop_args& /*args*/,
                                  int /*active_slot*/, int i)
     {

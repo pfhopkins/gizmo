@@ -230,6 +230,7 @@ static bool             g_corridor_csr_valid = false;
  * nlr_external_csr): the ghost safety factor times the row's KernelRadius,
  * frozen for the corridor span. */
 static std::vector<double> g_corridor_query_radii;
+static std::vector<double> g_corridor_unscaled_radii;
 /* Import epoch of the ghost pool the published CSR was built from (stamped at
  * begin and at every fallback republish). The value-refresh fast path in
  * gizmo_hydro_corridor_refresh_ghost_values runs ONLY when the CURRENT live
@@ -289,7 +290,7 @@ void gizmo_hydro_corridor_begin(void)
     /* The search gizmo_gradients_prep_symlist built (gpu_build_symmetric_neighbor_list:
      * symmetric, gas only, the default radius policy, both radii scaled by the
      * ghost safety factor); each consumer is checked against it. */
-    gizmo_sym_external_csr_view(&g_corridor_csr, g_corridor_query_radii, "corridor:hydro", &gizmo_sym_neighbor_list_device, gizmo_sym_num_active);
+    gizmo_sym_external_csr_view(&g_corridor_csr, g_corridor_query_radii, "corridor:hydro", &gizmo_sym_neighbor_list_device, gizmo_sym_num_active, &g_corridor_unscaled_radii);
     g_corridor_csr_valid                 = true;
     g_corridor_pool_epoch                = g_corridor_csr.pool_epoch;
     if(NTask > 1) {(void)ghost_corridor_plan_build(corridor_plan_max_rec_bytes());}
@@ -302,18 +303,32 @@ void gizmo_hydro_corridor_begin(void)
  * view borrows gizmo_sym_*; device may be nullptr (no device copy: the runner stages the host
  * arrays per call). n_rows: the view covers the first n_rows rows (all: gizmo_sym_num_active). */
 void gizmo_sym_external_csr_view(nlr_external_csr *csr, std::vector<double> &query_radii, const char *owner_name,
-                                 const struct gpu_neighbor_list_t *device, int n_rows)
+                                 const struct gpu_neighbor_list_t *device, int n_rows,
+                                 std::vector<double> *unscaled_radii)
 {
     const double gsl_safety = gizmo_ghost_safety_factor();
     query_radii.resize((size_t)n_rows);
+    double *unscaled_ptr = nullptr;
+    if(unscaled_radii != nullptr) {
+        if(gsl_safety == 1.0) {
+            unscaled_radii->clear();
+            unscaled_ptr = query_radii.data();
+        } else {
+            unscaled_radii->resize((size_t)n_rows);
+            unscaled_ptr = unscaled_radii->data();
+        }
+    }
     const int *dev_act = (device && device->d_active && device->num_active >= n_rows)
         ? device->d_active : nullptr;
-    if(!hydro_corridor_gather_query_radii_gpu(gizmo_sym_active_indices, dev_act, n_rows, gsl_safety, query_radii.data())) {
+    double *gpu_unscaled_arg = (unscaled_radii != nullptr && gsl_safety != 1.0) ? unscaled_ptr : nullptr;
+    if(!hydro_corridor_gather_query_radii_gpu(gizmo_sym_active_indices, dev_act, n_rows, gsl_safety, query_radii.data(), gpu_unscaled_arg)) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
 #endif
         for(int aa = 0; aa < n_rows; aa++) {
-            query_radii[aa] = gsl_safety * (double)P[gizmo_sym_active_indices[aa]].KernelRadius;
+            const double h = (double)P[gizmo_sym_active_indices[aa]].KernelRadius;
+            query_radii[aa] = gsl_safety * h;
+            if(gpu_unscaled_arg) { gpu_unscaled_arg[aa] = h; }
         }
     }
     csr->active_indices        = gizmo_sym_active_indices;
@@ -327,6 +342,7 @@ void gizmo_sym_external_csr_view(nlr_external_csr *csr, std::vector<double> &que
     csr->radius_policy         = MODE_B_RADIUS_DEFAULT;
     csr->neighbor_radius_scale = gsl_safety;
     csr->query_radii           = query_radii.data();
+    csr->unscaled_radii        = unscaled_ptr;
     csr->device                = device;
     csr->pool_epoch            = ghost_provenance_epoch();
 }

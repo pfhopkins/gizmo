@@ -835,6 +835,8 @@ extern "C" int  gradients_dev_pool_trim_if_idle(void);
 extern "C" void gravity_last_ninter_invalidate(void);
 extern "C" int  gpu_gravtree_hbm_trim_if_idle(void);
 extern "C" int  gpu_pm_pool_trim_if_idle(void);
+extern "C" int  density_active_scratch_pool_trim_if_idle(void);
+extern "C" int  gx_device_receiver_pool_trim_if_idle(void);
 extern "C" void gradients_dev_pool_release_all(void);
 extern "C" int  gpu_let_install_ring_trim_if_idle(void);
 int let_w3_mpi_buffers_trim_if_idle(void);
@@ -1137,6 +1139,9 @@ int  gpu_domain_rearrange_gather_dead(int first_bad, int n, struct GpuDeadMeta *
                                       int max_meta, int *n_meta_out);
 int  gpu_domain_timebin_records(int n, struct GpuTimeBinRec *rec_out);
 int  gpu_domain_filter_positive_mass(const int *cand, int n_cand, unsigned char *keep_out);
+int  gpu_domain_filter_active_gas(const int *cand, int n_cand, int *gas_out, int *n_gas_out);
+int  gpu_domain_extract_ghost_wakeups(int num_local, int num_ghosts, int **out_g, int **out_w, int *out_count);
+int  gpu_domain_apply_home_wakeups(const int *home_idx, const int *val, int n);
 int  gpu_domain_move_range(int dst_start, int src_start, int n);                     /* P[dst_start+i] = P[src_start+i], ranges disjoint */
 void gpu_domain_release(void);                                                        /* device scratch, at the end of a decomposition */
 peanokey peano_hilbert_key(peano1D x, peano1D y, peano1D z, int bits);

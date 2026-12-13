@@ -280,7 +280,13 @@ static inline int nlr_mode_d_min_actives_per_rank(void) {const int one_batch = g
  * measurably beats Mode B on density.  Measured per call on Frontier, 64 GPUs (a FIRE nuclear-zoom run): Mode B / Mode D
  * 1.09 at 1e5-2e5 actives on the busiest rank (1.08 on the slowest rank), 1.4 at 2e5-3e5, 2.2-2.7 above; and on a FIRE
  * run at 128 GPUs every call Mode D lost had 4k-42k on its busiest rank.  Ties go to the device. */
-static constexpr int MODE_D_DEFAULT_RANK_BOUND = 100000;
+static constexpr int MODE_D_DEFAULT_RANK_BOUND      = 100000;
+/* On discrete HBM GPUs (P[]/CellP[] in HBM, non-coherent host), Mode B host walks XNACK-fault
+ * over the host-device link; lowering default entry and continuation bounds keeps Medium/Small
+ * steps and iter 1..k tails on GPU without affecting unified-memory hosts (GB200) or explicit
+ * NeighborLoopModeDThresholdMax overrides. */
+static constexpr int MODE_D_DEFAULT_HBM_RANK_BOUND  = 16384;
+static constexpr int MODE_D_DEFAULT_CONT_RANK_BOUND = 4096;
 static int nlr_mode_d_rank_bound(void);
 
 /* Built-in Mode-B thresholds by search mode, used where neither the parameterfile
@@ -329,10 +335,17 @@ void gizmo_nlr_moded_thresholds(int *threshold_sum, int *threshold_max)
 {
     const int p_sum = nlr_host_all_ptr()->NeighborLoopModeDThresholdSum;
     const int p_max = nlr_host_all_ptr()->NeighborLoopModeDThresholdMax;
-    /* Unset (-1): 0 summed, and MODE_D_DEFAULT_RANK_BOUND on the busiest rank.  Either output may be null when only the
-     * other is wanted. */
+    /* Unset (-1): 0 summed, and MODE_D_DEFAULT_HBM_RANK_BOUND on discrete HBM GPUs
+     * (MODE_D_DEFAULT_RANK_BOUND elsewhere) on the busiest rank. */
     if(threshold_sum) {*threshold_sum = (p_sum == -1) ? 0 : p_sum;}
-    if(threshold_max) {*threshold_max = (p_max == -1) ? MODE_D_DEFAULT_RANK_BOUND : p_max;}
+    if(threshold_max) {
+        const int def_max = (gizmo_particle_storage_device_reads_in_place()
+                             && !gizmo_gpu_default_space_is_host()
+                             && !gizmo_gpu_memory_is_host_coherent())
+                          ? MODE_D_DEFAULT_HBM_RANK_BOUND
+                          : MODE_D_DEFAULT_RANK_BOUND;
+        *threshold_max = (p_max == -1) ? def_max : p_max;
+    }
 }
 
 
@@ -4547,6 +4560,23 @@ static bool nlr_mode_d_feeds_device(int max_active)
 {
     return max_active >= nlr_mode_d_rank_bound();
 }
+/* Separate continuation floor once Mode D has already paid admission: on discrete HBM GPUs
+ * with NeighborLoopModeDThresholdMax unset, keep iter 1..k on GPU down to MODE_D_DEFAULT_CONT_RANK_BOUND
+ * before handing off a tiny tail to Mode B. */
+static bool nlr_mode_d_continues_device(int max_active)
+{
+    int bound = nlr_mode_d_rank_bound();
+    if(nlr_host_all_ptr()->NeighborLoopModeDThresholdMax == -1
+       && gizmo_particle_storage_device_reads_in_place()
+       && !gizmo_gpu_default_space_is_host()
+       && !gizmo_gpu_memory_is_host_coherent())
+    {
+        const int one_batch = nlr_mode_d_min_actives_per_rank();
+        const int cont = (MODE_D_DEFAULT_CONT_RANK_BOUND > one_batch) ? MODE_D_DEFAULT_CONT_RANK_BOUND : one_batch;
+        if(cont < bound) { bound = cont; }
+    }
+    return max_active >= bound;
+}
 
 template <typename Spec>
 NlrMode nlr_select_mode(long long sum_active, int max_active)
@@ -5406,6 +5436,43 @@ struct ModeDCallLease {
         arena = ModeDRoundArena{};
     }
 
+    /* Release exchange/arena/epoch storage at Mode-D -> Mode-B tail handover while keeping
+     * ONLY {iter_slot_index, iter_slot_radius, iter_slot_scratch, iter_slot_accum, iter_keep}
+     * live on device so deferred device finalize can publish the already-converged slots once
+     * Mode B finishes (zero mutation during Mode B; no held touched-set epoch during Mode B). */
+    void release_exchange_keep_iter_slots()
+    {
+        stream.release_storage();
+        ModeDLeaseBuffer rows[MODE_D_LEASE_BUFFERS];
+        buffers(rows, 0, 0, 0, 0, 0);
+        auto is_kept_iter_row = [&](void **slot) -> bool {
+            return slot == (void **) &iter_slot_index
+                || slot == (void **) &iter_slot_radius
+                || slot == &iter_slot_scratch
+                || slot == &iter_slot_accum
+                || slot == (void **) &iter_keep;
+        };
+        int any = 0;
+        for(const ModeDLeaseBuffer &row : rows) {
+            if(!is_kept_iter_row(row.slot) && *row.slot != nullptr) { any = 1; }
+        }
+        if(any) {Kokkos::fence("mode_d_exchange_release");}
+        for(int k = 0; k < MODE_D_LEASE_BUFFERS; k++) {
+            if(is_kept_iter_row(rows[k].slot)) { continue; }
+            mode_d_pool_keep(k, *rows[k].slot, row_bytes[k]);
+            *rows[k].slot = nullptr;
+            row_bytes[k] = 0;
+        }
+        batch_capacity[0] = batch_capacity[1] = 0;
+        iter_on = 0; iter_which = 0;
+        std::vector<int>().swap(iter_counts_host);
+        flags = nullptr;
+        release_arena();
+        std::vector<int>().swap(peer_counts); std::vector<int>().swap(peer_offsets);
+        for(int m = 0; m < 2; m++) {std::vector<BatchSegment>().swap(batch_segments[m]);}
+        if(epoch_held) {gx_touched_set_retire(GX_TOUCHED_OWNER_FUSED_WALK); epoch_held = 0;}
+    }
+
     void release()
     {
         stream.release_storage();
@@ -5849,15 +5916,34 @@ void run_neighbor_loop(const neighbor_loop_args& args_in)
 
 
     /* ---- Stage radii once ---- */
-    /* Computed via Spec::search_radius. Used for any path-conditional
-     * prep (Mode A) AND the chosen walker. Pointer is call-lifetime only;
-     * see contract in mesh/neighbor_loop_runner.h. */
-    std::vector<double> radii(args.num_active);
+    /* Computed via Spec::search_radius. When an external CSR supplies exact
+     * pre-gathered unscaled KernelRadius values for a Spec whose search_radius
+     * is identically (double)P[i].KernelRadius, reuse them directly to avoid a
+     * host XNACK sweep over HBM P[]; run_mode_a still copies them into radii_uvm
+     * and enforces the full external-CSR contract. */
+    std::vector<double> radii;
+    const double *radii_ptr = nullptr;
+    bool reuse_csr_radii = false;
+    if constexpr (nlr_spec_search_radius_is_kernel_radius_v<Spec>) {
+        if(args.external_csr != nullptr
+           && plan.path == NeighborLoopPlan::Path::ModeA_GpuNgl
+           && args.external_csr->unscaled_radii != nullptr
+           && args.external_csr->num_active == args.num_active
+           && args.external_csr->active_indices == args.active_list)
+        {
+            radii_ptr = args.external_csr->unscaled_radii;
+            reuse_csr_radii = true;
+        }
+    }
+    if(!reuse_csr_radii) {
+        radii.resize((size_t) args.num_active);
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) args.num_active))
+        #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) args.num_active))
 #endif
-    for(int aa = 0; aa < args.num_active; ++aa) {
-        radii[aa] = Spec::search_radius(args, aa, args.active_list[aa]);
+        for(int aa = 0; aa < args.num_active; ++aa) {
+            radii[aa] = Spec::search_radius(args, aa, args.active_list[aa]);
+        }
+        radii_ptr = radii.data();
     }
     /* Neighbours whose motion this loop changes are raised when the call ends.
      * Host-only Mode B paths never launch device markers so they skip the GPU fence. */
@@ -5907,7 +5993,7 @@ void run_neighbor_loop(const neighbor_loop_args& args_in)
                                                        nlr_effective_neighbor_type_mask(args, Spec::neighbor_type_mask),
                                                        args.active_list,
                                                        args.num_active,
-                                                       radii.data(),
+                                                       radii_ptr,
                                                        args.ghost_safety_factor,
                                                        Spec::radius_policy,
                                                        nlr_spec_symmetric_j_radius_scale<Spec>());
@@ -5942,17 +6028,17 @@ void run_neighbor_loop(const neighbor_loop_args& args_in)
     /* ---- Path dispatch ---- */
     switch(plan.path) {
         case NeighborLoopPlan::Path::ModeA_GpuNgl:
-            run_mode_a<Spec>(args, radii.data());
+            run_mode_a<Spec>(args, radii_ptr);
             break;
         case NeighborLoopPlan::Path::ModeB_Local:
-            run_mode_b_local<Spec>(args, radii.data());
+            run_mode_b_local<Spec>(args, radii_ptr);
             break;
         case NeighborLoopPlan::Path::ModeB_Remote:
-            run_mode_b_remote<Spec>(args, radii.data());
+            run_mode_b_remote<Spec>(args, radii_ptr);
             break;
         case NeighborLoopPlan::Path::ModeD_DeviceFused:
             if constexpr (nlr_spec_mode_d_eligible_v<Spec>) {
-                run_mode_d<Spec>(args, radii.data(), mode_d_lease, mode_d_lease.tree);
+                run_mode_d<Spec>(args, radii_ptr, mode_d_lease, mode_d_lease.tree);
             } else {
                 /* Never chosen without the eligibility above. */
                 endrun(90001032);
@@ -9804,6 +9890,203 @@ static void nlr_mode_d_iteration_end(NlrIterDriver<Spec>& drv, std::vector<unsig
     }
 }
 
+/* Deferred Mode-D -> Mode-B tail handoff: when most slots already converged on Mode D
+ * and only a small tail (m < n_all) continues on Mode B, D2H-copy ONLY the m tail slots
+ * into drv.{accum,radii,scratch}_uvm and keep L.iter_slot_* resident on device so that
+ * once Mode B completes (zero peers reading j-side state), all Mode-D-converged slots
+ * finalize directly into canonical HBM P[]/CellP[] on GPU with zero full-call D2H/H2D.
+ * Returns true on success (L.iter_on cleared; caller keeps iter_slot_* via
+ * release_exchange_keep_iter_slots()), false to fall back cleanly to nlr_mode_d_iteration_end. */
+template <typename Spec>
+static bool nlr_mode_d_handoff_tail_defer_device_wb(NlrIterDriver<Spec>& drv,
+                                                    std::vector<unsigned char>& slot_state,
+                                                    std::vector<int>& tail_mask_host)
+{
+    if constexpr (!nlr_spec_has_device_iterative_writeback_v<Spec>) {
+        (void)drv; (void)slot_state; (void)tail_mask_host;
+        return false;
+    } else {
+        using AccumData   = typename Spec::AccumData;
+        using IterScratch = typename Spec::IterScratch;
+        ModeDCallLease &L = *drv.mode_d_lease;
+        const int n_all = drv.args.num_active, n_sg = drv.args.num_subgroups;
+        if(!L.iter_on || n_all <= 0 || n_sg != 1) { return false; }
+        if(!L.iter_slot_index || !L.iter_slot_accum || !L.iter_slot_radius
+           || !L.iter_slot_scratch || !L.iter_keep) { return false; }
+        if(!gizmo_particle_storage_device_reads_in_place()
+           || gizmo_gpu_default_space_is_host()
+           || !Spec::device_iterative_writeback_enabled(drv.args, n_all)) { return false; }
+        const int m = drv.active_set_size[0];
+        if(m >= n_all) { return false; }   /* nothing converged on Mode D */
+        if(slot_state.capacity() < (size_t) n_all) { return false; }
+
+        try {
+            tail_mask_host.assign((size_t) n_all, 0);
+        } catch(const std::bad_alloc &) {
+            return false;
+        }
+        std::vector<int> tail_slots_host;
+        if(m > 0) {
+            try { tail_slots_host.resize((size_t) m); }
+            catch(const std::bad_alloc &) { return false; }
+            mode_d_copy_to_host(tail_slots_host.data(), L.iter_live[L.iter_which], (size_t) m * sizeof(int));
+            if(m > 1) { std::sort(tail_slots_host.begin(), tail_slots_host.end()); }
+            for(int k = 0; k < m; k++) {
+                const int sl = tail_slots_host[(size_t) k];
+                if(sl < 0 || sl >= n_all) { return false; }
+                tail_mask_host[(size_t) sl] = 1;
+            }
+            /* Gather ONLY the m still-iterating slots' {accum, radius, scratch} into drv.*_uvm[0]. */
+            const Kokkos::DefaultExecutionSpace exec;
+            int         *d_tslots  = (int *)         gizmo_gpu_alloc_device((size_t) m * sizeof(int),         "moded_tail_slots");
+            AccumData   *d_taccum  = d_tslots  ? (AccumData *)   gizmo_gpu_alloc_device((size_t) m * sizeof(AccumData),   "moded_tail_accum")   : nullptr;
+            double      *d_tradius = d_taccum  ? (double *)      gizmo_gpu_alloc_device((size_t) m * sizeof(double),      "moded_tail_radius")  : nullptr;
+            IterScratch *d_tscr    = d_tradius ? (IterScratch *) gizmo_gpu_alloc_device((size_t) m * sizeof(IterScratch), "moded_tail_scratch") : nullptr;
+            std::vector<AccumData>   h_taccum;
+            std::vector<double>      h_tradius;
+            std::vector<IterScratch> h_tscr;
+            bool ok = false;
+            if(d_tscr) {
+                try {
+                    h_taccum.resize((size_t) m);
+                    h_tradius.resize((size_t) m);
+                    h_tscr.resize((size_t) m);
+                    Kokkos::deep_copy(exec,
+                        Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_tslots, (size_t) m),
+                        Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(tail_slots_host.data(), (size_t) m));
+                    const AccumData   *src_acc = (const AccumData *)   L.iter_slot_accum;
+                    const double      *src_rad = L.iter_slot_radius;
+                    const IterScratch *src_scr = (const IterScratch *) L.iter_slot_scratch;
+                    Kokkos::parallel_for("moded_tail_gather", Kokkos::RangePolicy<>(exec, 0, m),
+                        KOKKOS_LAMBDA(const int k) {
+                            const int sl = d_tslots[k];
+                            d_taccum[k]  = src_acc[sl];
+                            d_tradius[k] = src_rad[sl];
+                            d_tscr[k]    = src_scr[sl];
+                        });
+                    Kokkos::deep_copy(exec,
+                        Kokkos::View<AccumData*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_taccum.data(), (size_t) m),
+                        Kokkos::View<const AccumData*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_taccum, (size_t) m));
+                    Kokkos::deep_copy(exec,
+                        Kokkos::View<double*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_tradius.data(), (size_t) m),
+                        Kokkos::View<const double*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_tradius, (size_t) m));
+                    Kokkos::deep_copy(exec,
+                        Kokkos::View<IterScratch*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_tscr.data(), (size_t) m),
+                        Kokkos::View<const IterScratch*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_tscr, (size_t) m));
+                    exec.fence("moded_tail_gather_done");
+                    if(!gizmo_gpu_check_last_error("moded_tail_gather", m, 0)) { ok = true; }
+                } catch(const std::exception &) {
+                    try { exec.fence("moded_tail_gather_err"); }
+                    catch(const std::exception &) {}
+                    ok = false;
+                }
+            }
+            if(d_tscr)    { gizmo_gpu_free_device(d_tscr); }
+            if(d_tradius) { gizmo_gpu_free_device(d_tradius); }
+            if(d_taccum)  { gizmo_gpu_free_device(d_taccum); }
+            if(d_tslots)  { gizmo_gpu_free_device(d_tslots); }
+            if(!ok) { return false; }
+
+            int *list = drv.active_set_uvm[0];
+            for(int k = 0; k < m; k++) {
+                const int sl = tail_slots_host[(size_t) k];
+                list[k] = sl;
+                drv.accum_uvm[0][sl]   = h_taccum[(size_t) k];
+                drv.radii_uvm[0][sl]   = h_tradius[(size_t) k];
+                drv.scratch_uvm[0][sl] = h_tscr[(size_t) k];
+            }
+        }
+
+        /* Upload tail_mask_host into L.iter_keep[0..n_all-1] (already allocated on device). */
+        const Kokkos::DefaultExecutionSpace exec_m;
+        try {
+            Kokkos::deep_copy(exec_m,
+                Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(L.iter_keep, (size_t) n_all),
+                Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(tail_mask_host.data(), (size_t) n_all));
+            exec_m.fence("moded_tail_mask_h2d");
+        } catch(const std::exception &) {
+            try { exec_m.fence("moded_tail_mask_h2d_err"); }
+            catch(const std::exception &) {}
+            return false;
+        }
+        slot_state.assign((size_t) n_all, 0);
+        for(int k = 0; k < m; k++) { slot_state[(size_t) tail_slots_host[(size_t) k]] = 1; }
+        L.iter_on = 0;
+        return true;
+    }
+}
+
+/* Complete deferred Mode-D device finalize AFTER the Mode-B tail finishes (zero peers reading
+ * j-side state). Publishes all Mode-D-converged slots (tail_mask_host[slot] == 0) directly into
+ * canonical HBM P[]/CellP[] and marks slot_state[slot] = 2 so the standard post-loop writeback
+ * writes ONLY the Mode-B tail slots. On pre-launch refusal (rc == 0), drains the Mode-D slots
+ * into drv.*_uvm[0] so standard host finalize covers all n_all slots seamlessly. */
+template <typename Spec>
+static void nlr_mode_d_deferred_device_finalize(NlrIterDriver<Spec>& drv,
+                                                ModeDCallLease& L,
+                                                std::vector<unsigned char>& slot_state,
+                                                const std::vector<int>& tail_mask_host)
+{
+    if constexpr (!nlr_spec_has_device_iterative_writeback_v<Spec>) {
+        (void)drv; (void)L; (void)slot_state; (void)tail_mask_host;
+        return;
+    } else {
+        using AccumData   = typename Spec::AccumData;
+        using IterScratch = typename Spec::IterScratch;
+        const int n_all = drv.args.num_active;
+        if(n_all <= 0 || drv.args.num_subgroups != 1 || (int)tail_mask_host.size() < n_all) { return; }
+        const AccumData   *dev_accum   = (const AccumData *)   L.iter_slot_accum;
+        const double      *dev_radius  = L.iter_slot_radius;
+        const IterScratch *dev_scratch = (const IterScratch *) L.iter_slot_scratch;
+        const int dev_wb_rc = Spec::apply_active_writeback_iterative_device(
+            drv.args, drv.ctx, L.iter_slot_index, dev_accum, dev_radius, dev_scratch,
+            L.iter_keep, n_all);
+        if(dev_wb_rc > 0) {
+            for(int slot = 0; slot < n_all; slot++) {
+                if(tail_mask_host[(size_t) slot] == 0) { slot_state[(size_t) slot] = 2; }
+            }
+            return;
+        }
+        if(dev_wb_rc < 0) {
+            L.stopped = 1;
+            return;
+        }
+        /* dev_wb_rc == 0 (clean pre-launch refusal, zero writes): drain Mode-D slots to drv.*_uvm[0]
+         * so standard post-loop writeback finalizes all n_all slots on host. */
+        std::vector<AccumData>   h_acc;
+        std::vector<double>      h_rad;
+        std::vector<IterScratch> h_scr;
+        try {
+            h_acc.resize((size_t) n_all);
+            h_rad.resize((size_t) n_all);
+            h_scr.resize((size_t) n_all);
+            const Kokkos::DefaultExecutionSpace exec;
+            Kokkos::deep_copy(exec,
+                Kokkos::View<AccumData*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_acc.data(), (size_t) n_all),
+                Kokkos::View<const AccumData*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(dev_accum, (size_t) n_all));
+            Kokkos::deep_copy(exec,
+                Kokkos::View<double*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_rad.data(), (size_t) n_all),
+                Kokkos::View<const double*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(dev_radius, (size_t) n_all));
+            Kokkos::deep_copy(exec,
+                Kokkos::View<IterScratch*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_scr.data(), (size_t) n_all),
+                Kokkos::View<const IterScratch*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(dev_scratch, (size_t) n_all));
+            exec.fence("moded_deferred_fb_d2h");
+            for(int slot = 0; slot < n_all; slot++) {
+                if(tail_mask_host[(size_t) slot] == 0) {
+                    drv.accum_uvm[0][slot]   = h_acc[(size_t) slot];
+                    drv.radii_uvm[0][slot]   = h_rad[(size_t) slot];
+                    drv.scratch_uvm[0][slot] = h_scr[(size_t) slot];
+                    slot_state[(size_t) slot] = 0;
+                }
+            }
+        } catch(const std::exception &) {
+            L.stopped = 1;
+            gizmo_request_controlled_stop(90009006, "nlr_mode_d_deferred_device_finalize: fallback D2H OOM/error",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
+    }
+}
+
 /* One subgroup's exchange of an iteration: its segment of the live list, queries and results staying on the device,
  * the results at the segment's offset. */
 template <typename Spec>
@@ -10417,6 +10700,8 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
     std::vector<NlrModeBPendingSlot> mode_b_pending;
     bool mode_b_epoch_storage_refused = false;
     bool tried_mode_d_tail = false;
+    bool deferred_mode_d_device_wb = false;
+    std::vector<int> deferred_tail_mask;
     const bool packed_mode_a_vote = local_epochs && path == DispatchPath::ModeA_GPU_NGL && args.num_subgroups == 1;
     bool rebuild_mode_a = false;
 
@@ -10908,12 +11193,23 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
          * iteration.  Mode D's storage is given back here.  Mode D's context already reads the caller's particle arrays
          * (the arena acquire aliases them, and no ghosts were imported), so Mode B continues from the same state through
          * the same context.  With Mode B switched off the call stays on Mode D, as it was routed. */
-        if (path == DispatchPath::ModeD_DeviceFused && !nlr_mode_d_feeds_device(busiest_rank_actives) &&
+        if (path == DispatchPath::ModeD_DeviceFused && !nlr_mode_d_continues_device(busiest_rank_actives) &&
             nlr_mode_b_switched_on<Spec>()) {
-            if constexpr (nlr_mode_d_iterates_on_device_v<Spec>) {nlr_mode_d_iteration_end<Spec>(drv, device_written, drv.global_active_total);}   /* Mode B reads the host's copy */
-            if constexpr (nlr_spec_has_mode_d_release_v<Spec>) {Spec::mode_d_release(drv.ctx);}
-            mode_d_lease.release();
-            drv.mode_d_lease = nullptr;
+            bool deferred_ok = false;
+            if constexpr (nlr_mode_d_iterates_on_device_v<Spec> && nlr_spec_has_device_iterative_writeback_v<Spec>) {
+                deferred_ok = nlr_mode_d_handoff_tail_defer_device_wb<Spec>(drv, device_written, deferred_tail_mask);
+            }
+            if(deferred_ok) {
+                if constexpr (nlr_spec_has_mode_d_release_v<Spec>) {Spec::mode_d_release(drv.ctx);}
+                mode_d_lease.release_exchange_keep_iter_slots();
+                drv.mode_d_lease = nullptr;
+                deferred_mode_d_device_wb = true;
+            } else {
+                if constexpr (nlr_mode_d_iterates_on_device_v<Spec>) {nlr_mode_d_iteration_end<Spec>(drv, device_written, drv.global_active_total);}   /* Mode B reads the host's copy */
+                if constexpr (nlr_spec_has_mode_d_release_v<Spec>) {Spec::mode_d_release(drv.ctx);}
+                mode_d_lease.release();
+                drv.mode_d_lease = nullptr;
+            }
             path = DispatchPath::ModeB_HostWalker;
             s_drift0 = g_global_drift_counter;
             s_ghost0 = g_ghost_import_counter;
@@ -10938,6 +11234,24 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
         if constexpr (local_epochs) {
             if(path == DispatchPath::ModeB_HostWalker && NTask > 1 && args.num_subgroups == 1) {iter_stopped = true;}
         }
+    }
+
+    /* Deferred Mode-D device finalize: all ranks finished Mode-B tail iterations (no peers
+     * reading j-side state). Finalize Mode-D-converged slots directly into HBM P[]/CellP[],
+     * then retire the kept iter_slot_* buffers unconditionally. */
+    if(deferred_mode_d_device_wb) {
+        const bool can_finalize_deferred = !iter_stopped
+            && !mode_d_lease.stopped
+            && (gizmo_controlled_stop_local_reason() == nullptr)
+            && (drv.global_active_total == 0);
+        if(can_finalize_deferred) {
+            if constexpr (nlr_mode_d_iterates_on_device_v<Spec> && nlr_spec_has_device_iterative_writeback_v<Spec>) {
+                nlr_mode_d_deferred_device_finalize<Spec>(drv, mode_d_lease, device_written, deferred_tail_mask);
+            }
+        }
+        const bool deferred_failed = (mode_d_lease.stopped != 0);
+        mode_d_lease.release();
+        if(deferred_failed) { iter_stopped = true; }
     }
 
     /* ===== Final apply_active_writeback (final-only) ===== */

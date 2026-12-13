@@ -16,6 +16,7 @@
 #endif
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../core/wakeup_sidecar.h"
 #include "ghost_writeback.h"
 #include "gpu_neighbor_list.h"   /* the motion-target set the apply loop marks into */
 #include "../system/gpu_particles_arena.h"
@@ -79,6 +80,235 @@ void ghost_writeback_begin_bundle(const struct ghost_writeback_bundle *bundle)
         cb->snapshot(cb->ctx, num_ghosts, num_local);
     }
     gpu_particles_arena_invalidate();
+}
+
+void ghost_writeback_begin_wakeup_prezeroed_gpu(void)
+{
+    if (ghost_get_num_ghosts() <= 0) return;
+    gpu_particles_arena_invalidate();
+}
+
+void ghost_writeback_end_wakeup_prezeroed_gpu(const char *loop_name, int skip_local_scan)
+{
+    ghost_write_detector_register_writeback();
+    if (NTask <= 1) return;
+
+    const int num_ghosts = ghost_get_num_ghosts();
+    const int num_local  = ghost_get_num_local();
+    int *home_rank  = ghost_get_home_rank();
+    int *home_index = ghost_get_home_index();
+
+    /* Extract sparse nonzero (g, wakeup) pairs on GPU (fallback host OMP if GPU declines). */
+    int *nz_g = nullptr, *nz_w = nullptr;
+    int n_nz = 0;
+    std::vector<int> host_nz_g, host_nz_w;
+    if (!skip_local_scan && num_ghosts > 0) {
+        if (!gpu_domain_extract_ghost_wakeups(num_local, num_ghosts, &nz_g, &nz_w, &n_nz)) {
+            for (int g = 0; g < num_ghosts; g++) {
+                const int w = P[num_local + g].wakeup;
+                if (w > 0) {
+                    host_nz_g.push_back(g);
+                    host_nz_w.push_back(w);
+                }
+            }
+            nz_g = host_nz_g.data();
+            nz_w = host_nz_w.data();
+            n_nz = (int) host_nz_g.size();
+        }
+    }
+    auto free_nz = [&]() {
+        if (nz_g && nz_g != host_nz_g.data()) { free(nz_g); }
+        if (nz_w && nz_w != host_nz_w.data()) { free(nz_w); }
+        nz_g = nullptr; nz_w = nullptr;
+    };
+
+    struct WakeupWire { int home_idx; int val; };
+    const int *wb_peers = nullptr, *fwd_send_cnt = nullptr, *fwd_recv_cnt = nullptr;
+    int n_wb_peers = 0;
+    long long local_records_sent = 0;
+
+    if (ghost_wb_peer_topology(&wb_peers, &n_wb_peers, &fwd_send_cnt, &fwd_recv_cnt)) {
+        static unsigned int wb_w_seq = 0;
+        const int tag_cnt = 27600 + (int)((wb_w_seq & 31u) * 2u);
+        const int tag_dat = tag_cnt + 1;
+        wb_w_seq++;
+
+        if (n_wb_peers == 0) {
+            free_nz();
+            if (loop_name != nullptr && PRINT_STATUS_THIS_STEP) {
+                long long global_records = 0;
+                MPI_Reduce(&local_records_sent, &global_records, 1, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+                if (global_records > 0) {
+                    PRINT_STATUS("  Ghost writeback (%s): %lld records exchanged (global, sent==received)",
+                                 loop_name, global_records);
+                }
+            }
+            return;
+        }
+
+        auto find_peer_slot = [wb_peers, n_wb_peers](int rank) -> int {
+            int lo = 0, hi = n_wb_peers - 1;
+            while (lo <= hi) {
+                int mid = lo + ((hi - lo) >> 1);
+                int v = wb_peers[mid];
+                if (v == rank) return mid;
+                if (v < rank) lo = mid + 1; else hi = mid - 1;
+            }
+            return -1;
+        };
+
+        std::vector<int> p_send_cnt((size_t)n_wb_peers, 0);
+        std::vector<int> p_recv_cnt((size_t)n_wb_peers, 0);
+        std::vector<int> nz_peer((size_t)n_nz, -1);
+        for (int k = 0; k < n_nz; k++) {
+            const int g = nz_g[k];
+            const int r = home_rank[g];
+            if (r == ThisTask || r < 0 || r >= NTask) continue;
+            const int p = find_peer_slot(r);
+            if (p >= 0) {
+                nz_peer[(size_t)k] = p;
+                p_send_cnt[(size_t)p]++;
+            }
+        }
+
+        std::vector<MPI_Request> reqs((size_t)2 * (size_t)n_wb_peers);
+        std::vector<MPI_Status> statuses((size_t)2 * (size_t)n_wb_peers);
+        int n_req = 0;
+        for (int p = 0; p < n_wb_peers; p++) {
+            if (fwd_send_cnt[p] > 0) {
+                MPI_Irecv(&p_recv_cnt[(size_t)p], 1, MPI_INT, wb_peers[p], tag_cnt, MPI_COMM_WORLD, &reqs[(size_t)n_req++]);
+            }
+            if (fwd_recv_cnt[p] > 0) {
+                MPI_Isend(&p_send_cnt[(size_t)p], 1, MPI_INT, wb_peers[p], tag_cnt, MPI_COMM_WORLD, &reqs[(size_t)n_req++]);
+            }
+        }
+        if (n_req > 0) { MPI_Waitall(n_req, reqs.data(), statuses.data()); }
+
+        int total_send = 0, total_recv = 0;
+        std::vector<int> sdisp((size_t)n_wb_peers, 0), rdisp((size_t)n_wb_peers, 0);
+        for (int p = 0; p < n_wb_peers; p++) {
+            sdisp[(size_t)p] = total_send; total_send += p_send_cnt[(size_t)p];
+            rdisp[(size_t)p] = total_recv; total_recv += p_recv_cnt[(size_t)p];
+        }
+        local_records_sent = (long long) total_send;
+
+        std::vector<WakeupWire> sbuf((size_t)total_send);
+        std::vector<WakeupWire> rbuf((size_t)total_recv);
+        if (total_send > 0) {
+            std::vector<int> cur = sdisp;
+            for (int k = 0; k < n_nz; k++) {
+                const int p = nz_peer[(size_t)k];
+                if (p < 0) continue;
+                const int dst = cur[(size_t)p]++;
+                sbuf[(size_t)dst] = {home_index[nz_g[k]], nz_w[k]};
+            }
+        }
+        free_nz();
+
+        if (total_send > 0 || total_recv > 0) {
+            n_req = 0;
+            for (int p = 0; p < n_wb_peers; p++) {
+                if (p_recv_cnt[(size_t)p] > 0) {
+                    MPI_Irecv(&rbuf[(size_t)rdisp[(size_t)p]], p_recv_cnt[(size_t)p] * (int)sizeof(WakeupWire),
+                              MPI_BYTE, wb_peers[p], tag_dat, MPI_COMM_WORLD, &reqs[(size_t)n_req++]);
+                }
+                if (p_send_cnt[(size_t)p] > 0) {
+                    MPI_Isend(&sbuf[(size_t)sdisp[(size_t)p]], p_send_cnt[(size_t)p] * (int)sizeof(WakeupWire),
+                              MPI_BYTE, wb_peers[p], tag_dat, MPI_COMM_WORLD, &reqs[(size_t)n_req++]);
+                }
+            }
+            if (n_req > 0) { MPI_Waitall(n_req, reqs.data(), statuses.data()); }
+
+            if (total_recv > 0) {
+                std::vector<int> ridx((size_t)total_recv), rval((size_t)total_recv);
+                for (int r = 0; r < total_recv; r++) {
+                    ridx[(size_t)r] = rbuf[(size_t)r].home_idx;
+                    rval[(size_t)r] = rbuf[(size_t)r].val;
+                }
+                if (!gpu_domain_apply_home_wakeups(ridx.data(), rval.data(), total_recv)) {
+                    for (int r = 0; r < total_recv; r++) {
+                        if (rval[(size_t)r] > P[ridx[(size_t)r]].wakeup) {
+                            P[ridx[(size_t)r]].wakeup = rval[(size_t)r];
+                        }
+                    }
+                }
+                for (int r = 0; r < total_recv; r++) {
+                    const int hi = ridx[(size_t)r];
+                    wakeup_sidecar_mark(hi);
+                    NeedToWakeupParticles_local = 1;
+                    if (gx_motion_target_armed()) { gx_motion_target_mark_host(hi); }
+                }
+                gpu_particles_arena_invalidate();
+            }
+        }
+        if (loop_name != nullptr && PRINT_STATUS_THIS_STEP) {
+            long long global_records = 0;
+            MPI_Reduce(&local_records_sent, &global_records, 1, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+            if (global_records > 0) {
+                PRINT_STATUS("  Ghost writeback (%s): %lld records exchanged (global, sent==received)",
+                             loop_name, global_records);
+            }
+        }
+        return;
+    }
+
+    /* Fallback dense Alltoall/Alltoallv if peer topology is unavailable. */
+    std::vector<int> sc((size_t)NTask, 0), rc((size_t)NTask, 0);
+    for (int k = 0; k < n_nz; k++) {
+        const int r = home_rank[nz_g[k]];
+        if (r != ThisTask && r >= 0 && r < NTask) { sc[(size_t)r]++; }
+    }
+    MPI_Alltoall(sc.data(), 1, MPI_INT, rc.data(), 1, MPI_INT, MPI_COMM_WORLD);
+    std::vector<int> sd((size_t)NTask, 0), rd((size_t)NTask, 0);
+    int total_send = 0, total_recv = 0;
+    for (int r = 0; r < NTask; r++) {
+        sd[(size_t)r] = total_send; total_send += sc[(size_t)r];
+        rd[(size_t)r] = total_recv; total_recv += rc[(size_t)r];
+    }
+    local_records_sent = (long long) total_send;
+    std::vector<WakeupWire> sbuf((size_t)total_send), rbuf((size_t)total_recv);
+    if (total_send > 0) {
+        std::vector<int> cur = sd;
+        for (int k = 0; k < n_nz; k++) {
+            const int r = home_rank[nz_g[k]];
+            if (r != ThisTask && r >= 0 && r < NTask) {
+                sbuf[(size_t)(cur[(size_t)r]++)] = {home_index[nz_g[k]], nz_w[k]};
+            }
+        }
+    }
+    free_nz();
+    gizmo_mpi_alltoallv_typed(sbuf.data(), sc.data(), sd.data(),
+                              rbuf.data(), rc.data(), rd.data(),
+                              sizeof(WakeupWire), MPI_COMM_WORLD);
+    if (total_recv > 0) {
+        std::vector<int> ridx((size_t)total_recv), rval((size_t)total_recv);
+        for (int r = 0; r < total_recv; r++) {
+            ridx[(size_t)r] = rbuf[(size_t)r].home_idx;
+            rval[(size_t)r] = rbuf[(size_t)r].val;
+        }
+        if (!gpu_domain_apply_home_wakeups(ridx.data(), rval.data(), total_recv)) {
+            for (int r = 0; r < total_recv; r++) {
+                if (rval[(size_t)r] > P[ridx[(size_t)r]].wakeup) {
+                    P[ridx[(size_t)r]].wakeup = rval[(size_t)r];
+                }
+            }
+        }
+        for (int r = 0; r < total_recv; r++) {
+            const int hi = ridx[(size_t)r];
+            wakeup_sidecar_mark(hi);
+            NeedToWakeupParticles_local = 1;
+            if (gx_motion_target_armed()) { gx_motion_target_mark_host(hi); }
+        }
+        gpu_particles_arena_invalidate();
+    }
+    if (loop_name != nullptr && PRINT_STATUS_THIS_STEP) {
+        long long global_records = 0;
+        MPI_Reduce(&local_records_sent, &global_records, 1, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+        if (global_records > 0) {
+            PRINT_STATUS("  Ghost writeback (%s): %lld records exchanged (global, sent==received)",
+                         loop_name, global_records);
+        }
+    }
 }
 
 void ghost_writeback_end_bundle(const struct ghost_writeback_bundle *bundle)

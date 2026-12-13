@@ -267,6 +267,7 @@ struct GradientsSpec
     /* The filter also admits pairs inside the neighbour's widened radius. */
     static double symmetric_neighbor_radius_scale();
 #else
+    static constexpr bool search_radius_is_kernel_radius = true;
     static double search_radius(const neighbor_loop_args& /*args*/,
                                  int /*active_slot*/, int i)
     {
@@ -769,6 +770,7 @@ struct CbeGasGradLimitSpec {
     using IterControl = NotIterative;
     using DeviceContext = NeighborLoopDeviceContextBase;
     static bool is_active(int i) { return P[i].Type == 0 && P[i].Mass > 0; }
+    static constexpr bool search_radius_is_kernel_radius = true;
     static double search_radius(const neighbor_loop_args&, int, int i) { return P[i].KernelRadius; }
     static CallScalars populate_call_scalars(const neighbor_loop_args&) { return nlr_common_scalars_from_all(); }
     KOKKOS_INLINE_FUNCTION static void zero_accum(AccumData &a) {
@@ -943,6 +945,7 @@ struct GradientsIterSpec
     static bool is_active(int i) { return GradientsSpec::is_active(i); }
     /* Ordinary kernel support only: the iteration pass has no Velocity_hat filter,
      * so it never needs GradientsSpec's widened search. */
+    static constexpr bool search_radius_is_kernel_radius = true;
     static double search_radius(const neighbor_loop_args& /*args*/, int /*active_slot*/, int i) {
         return (double)P[i].KernelRadius;
     }
@@ -1100,6 +1103,7 @@ struct TransportGradientsSpec
     using DeviceContext  = NeighborLoopDeviceContextBase;
 
     static bool is_active(int i) { return GradientsSpec::is_active(i); }
+    static constexpr bool search_radius_is_kernel_radius = true;
     static double search_radius(const neighbor_loop_args& /*args*/, int /*active_slot*/, int i) {
         return (double)P[i].KernelRadius;
     }

@@ -16,6 +16,7 @@
 #include <limits>
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../system/gpu_particles_arena.h"
 #include "../mesh/kernel.h"
 #include "../mesh/neighbor_list.h"
 #include "../hydro/hydro_structs.h"
@@ -1896,11 +1897,18 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
             : (struct hydro_data_out *) mymalloc("transport_hydro_out",
                 (n_rows_now > 0 ? n_rows_now : 1) * sizeof(struct hydro_data_out));
 
+        const bool tsub_prezeroed_gpu_wb = (gizmo_particle_storage_device_reads_in_place() != 0
+            && gizmo_gpu_is_host_backend() == 0
+            && !gizmo_gpu_memory_is_host_coherent());
         if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {
             const int num_local = ghost_get_num_local();
             const int num_ghosts_wb = ghost_get_num_ghosts();
             hydro_substep_zero_ghost_wakeup_gpu(num_local, num_ghosts_wb);
-            ghost_writeback_begin_bundle(transport_substep_ghost_writeback_bundle_ptr());
+            if(tsub_prezeroed_gpu_wb) {
+                ghost_writeback_begin_wakeup_prezeroed_gpu();
+            } else {
+                ghost_writeback_begin_bundle(transport_substep_ghost_writeback_bundle_ptr());
+            }
         }
         if(substep_mode == HYDRO_PAIR_SUBSTEP_LATER) {
             const int n_grad_dirty =
@@ -1958,7 +1966,11 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
         }
         if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {
             const int skip_local_scan = (g_transport_substep_flush_failed || n_rows_now <= 0 || !hydro_evaluate_gpu_last_call_had_wakeup()) ? 1 : 0;
-            ghost_writeback_end_bundle_ex(transport_substep_ghost_writeback_bundle_ptr(), skip_local_scan);
+            if(tsub_prezeroed_gpu_wb) {
+                ghost_writeback_end_wakeup_prezeroed_gpu("transport_substep", skip_local_scan);
+            } else {
+                ghost_writeback_end_bundle_ex(transport_substep_ghost_writeback_bundle_ptr(), skip_local_scan);
+            }
         }
 
         if(!direct_substep_out) {

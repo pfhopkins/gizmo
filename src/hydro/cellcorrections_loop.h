@@ -171,6 +171,7 @@ struct CellcorrectionsSpec {
     using DeviceContext  = NeighborLoopDeviceContextBase;
 
     /* Per-active host hook: pre-arena search radius from P[i].KernelRadius. */
+    static constexpr bool search_radius_is_kernel_radius = true;
     static double search_radius(const neighbor_loop_args& /*args*/,
                                  int /*active_slot*/, int i)
     {

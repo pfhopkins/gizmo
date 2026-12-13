@@ -1215,6 +1215,8 @@ extern "C" void *gizmo_gpu_alloc_shared(size_t nbytes, const char *label)
         trimmed |= transport_substep_geom_pool_trim_if_idle();
         trimmed |= gpu_let_install_ring_trim_if_idle();
         trimmed |= gpu_pm_pool_trim_if_idle();
+        trimmed |= density_active_scratch_pool_trim_if_idle();
+        trimmed |= gx_device_receiver_pool_trim_if_idle();
         trimmed |= device_cache_drain_any();
         if(trimmed)
         {

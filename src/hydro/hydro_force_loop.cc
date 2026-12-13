@@ -252,7 +252,8 @@ void HydroForceSpec::ghost_writeback_begin(const neighbor_loop_args& args,
         bool zero_done_gpu = false;
         if(gizmo_particle_storage_device_reads_in_place()
            && !gizmo_gpu_default_space_is_host()
-           && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, num_ghosts))
+           && ((!gizmo_gpu_memory_is_host_coherent() && num_ghosts >= 256)
+               || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, num_ghosts)))
         {
             struct particle_data *kp = P;
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
@@ -290,6 +291,14 @@ void HydroForceSpec::ghost_writeback_begin(const neighbor_loop_args& args,
             }
         }
     }
+#if !defined(HYDRO_MESHLESS_FINITE_VOLUME)
+    if(gizmo_particle_storage_device_reads_in_place()
+       && !gizmo_gpu_default_space_is_host()
+       && !gizmo_gpu_memory_is_host_coherent()) {
+        ghost_writeback_begin_wakeup_prezeroed_gpu();
+        return;
+    }
+#endif
     /* ghost_writeback_begin_bundle snapshots the pre-zeroed ghosts and calls
      * gpu_particles_arena_invalidate() once when num_ghosts > 0. */
     ghost_writeback_begin_bundle(hydro_force_ghost_writeback_bundle_ptr());
@@ -303,6 +312,12 @@ void HydroForceSpec::ghost_writeback_end(const neighbor_loop_args& /*args*/,
     const int skip_local_scan = 0;
 #else
     const int skip_local_scan = (g_hf_last_call_had_wakeup == 0) ? 1 : 0;
+    if(gizmo_particle_storage_device_reads_in_place()
+       && !gizmo_gpu_default_space_is_host()
+       && !gizmo_gpu_memory_is_host_coherent()) {
+        ghost_writeback_end_wakeup_prezeroed_gpu("hydro_force", skip_local_scan);
+        return;
+    }
 #endif
     ghost_writeback_end_bundle_ex(hydro_force_ghost_writeback_bundle_ptr(), skip_local_scan);
 }
@@ -1183,20 +1198,24 @@ int hydro_corridor_count_active_gas_gpu(const int *active_list, int n_act,
 }
 
 int hydro_corridor_gather_query_radii_gpu(const int *active_list, const int *dev_active,
-                                          int n_rows, double safety, double *out_radii)
+                                          int n_rows, double safety, double *out_radii,
+                                          double *out_unscaled_radii)
 {
     if(n_rows <= 0 || !out_radii || (!active_list && !dev_active)) { return 0; }
     if(!gizmo_particle_storage_device_reads_in_place()
        || gizmo_gpu_default_space_is_host()
        || gizmo_gpu_memory_is_host_coherent()
-       || !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_rows)) {
+       || (n_rows < 256 && !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_rows))) {
         return 0;
     }
     const Kokkos::DefaultExecutionSpace exec;
     const size_t rad_b = (size_t)n_rows * sizeof(double);
-    if(!gizmo_device_has_room(rad_b, 0.5)) { return 0; }
-    double *d_rad = (double *) gizmo_gpu_alloc_device(rad_b, "corridor_qrad_dev");
+    const bool want_unscaled = (out_unscaled_radii != nullptr);
+    const size_t total_b = want_unscaled ? (2u * rad_b) : rad_b;
+    if(!gizmo_device_has_room(total_b, 0.5)) { return 0; }
+    double *d_rad = (double *) gizmo_gpu_alloc_device(total_b, "corridor_qrad_dev");
     if(!d_rad) { return 0; }
+    double *d_unscaled = want_unscaled ? (d_rad + n_rows) : nullptr;
     const int *d_act = dev_active ? dev_active : hf_stage_active_list_dev(exec, active_list, n_rows);
     if(!d_act) {
         gizmo_gpu_free_device_unfenced(d_rad);
@@ -1207,7 +1226,9 @@ int hydro_corridor_gather_query_radii_gpu(const int *active_list, const int *dev
     try {
         Kokkos::parallel_for("corridor_gather_qrad", Kokkos::RangePolicy<>(exec, 0, n_rows),
             KOKKOS_LAMBDA(const int aa) {
-                d_rad[aa] = safety * (double)kp[d_act[aa]].KernelRadius;
+                const double h = (double)kp[d_act[aa]].KernelRadius;
+                d_rad[aa] = safety * h;
+                if(d_unscaled) { d_unscaled[aa] = h; }
             });
         exec.fence("corridor_gather_qrad_fence");
         if(gizmo_gpu_check_last_error("corridor_gather_qrad", n_rows, 0)) { ok = false; }
@@ -1221,6 +1242,7 @@ int hydro_corridor_gather_query_radii_gpu(const int *active_list, const int *dev
         ok = false;
     }
     if(ok && !gizmo_gpu_copy_from_device_staged(out_radii, d_rad, rad_b)) { ok = false; }
+    if(ok && want_unscaled && !gizmo_gpu_copy_from_device_staged(out_unscaled_radii, d_unscaled, rad_b)) { ok = false; }
     gizmo_gpu_free_device_unfenced(d_rad);
     if(!dev_active) { hf_trim_oversized_act_dev(); }
     return ok ? 1 : 0;

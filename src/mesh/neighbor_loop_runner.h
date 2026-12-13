@@ -881,6 +881,20 @@ struct nlr_spec_accepts_wider_neighbor_list : std::false_type {};
 template <typename Spec>
 struct nlr_spec_accepts_wider_neighbor_list<Spec, std::void_t<decltype(Spec::accepts_wider_neighbor_list)>>
     : std::integral_constant<bool, Spec::accepts_wider_neighbor_list> {};
+
+/* Optional Spec::search_radius_is_kernel_radius: true iff Spec::search_radius(args, aa, i)
+ * is bit-identically (double)P[i].KernelRadius. When true and args.external_csr supplies
+ * pre-gathered unscaled_radii matching args.active_list, run_neighbor_loop avoids a host
+ * XNACK pass over HBM P[i].KernelRadius while still staging radii_uvm and checking the
+ * full external-CSR contract. */
+template <typename Spec, typename = void>
+struct nlr_spec_search_radius_is_kernel_radius : std::false_type {};
+template <typename Spec>
+struct nlr_spec_search_radius_is_kernel_radius<Spec, std::void_t<decltype(Spec::search_radius_is_kernel_radius)>>
+    : std::integral_constant<bool, Spec::search_radius_is_kernel_radius> {};
+template <typename Spec>
+static constexpr bool nlr_spec_search_radius_is_kernel_radius_v =
+    nlr_spec_search_radius_is_kernel_radius<Spec>::value;
 template <typename Spec>
 constexpr bool nlr_spec_accepts_wider_neighbor_list_v = nlr_spec_accepts_wider_neighbor_list<Spec>::value;
 
@@ -1663,7 +1677,8 @@ struct nlr_external_csr {
     int                    search_mode;
     mode_b_radius_policy_t radius_policy;
     double                 neighbor_radius_scale;  /* j-side scale of a SYMMETRIC search */
-    const double          *query_radii;            /* len num_active; row aa's search radius */
+    const double          *query_radii;            /* len num_active; row aa's search radius (scaled by safety) */
+    const double          *unscaled_radii = nullptr; /* optional len num_active; exact (double)P[active_indices[aa]].KernelRadius */
     unsigned long long     pool_epoch;             /* ghost_provenance_epoch() it was built against */
     const gpu_neighbor_list_t *device = nullptr;
                                  /* optional: the same CSR already in device memory. Borrowed, read

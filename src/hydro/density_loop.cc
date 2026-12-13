@@ -164,6 +164,52 @@ DensitySpec::CallScalars DensitySpec::populate_call_scalars(
  * Walks ActiveParticleList, filters with density_isactive (which reads
  * only its own particle), and returns a contiguous std::vector<int> for
  * the runner, in ActiveParticleList order. ============================ */
+/* Persistent grow-only device scratch for density_build_active_list and density_prepass
+ * (avoids 4x per-step hipMalloc/hipFree on discrete HBM GPUs; trimmed at reclaim/shutdown). */
+namespace {
+struct DensityActiveScratchPool {
+    int           *d_in    = nullptr;
+    int           *d_out   = nullptr;
+    unsigned char *d_flags = nullptr;
+    int           *d_count = nullptr;
+    size_t         cap     = 0;
+    bool           in_use  = false;
+
+    void release() {
+        if (d_in || d_out || d_flags || d_count) { Kokkos::fence("density_act_pool_release"); }
+        if (d_count) { gizmo_gpu_free_device(d_count); d_count = nullptr; }
+        if (d_flags) { gizmo_gpu_free_device(d_flags); d_flags = nullptr; }
+        if (d_out)   { gizmo_gpu_free_device(d_out);   d_out   = nullptr; }
+        if (d_in)    { gizmo_gpu_free_device(d_in);    d_in    = nullptr; }
+        cap = 0;
+    }
+    bool ensure(size_t n) {
+        if (in_use) { return false; }
+        if (cap >= n && d_in && d_out && d_flags && d_count) { return true; }
+        release();
+        const size_t grow = (n < 4096u) ? 4096u : (n + (n >> 2));
+        const size_t bytes = grow * (2u * sizeof(int) + sizeof(unsigned char)) + sizeof(int);
+        if (!gizmo_device_has_room(bytes, 0.5)) { return false; }
+        d_in    = (int *)           gizmo_gpu_alloc_device(grow * sizeof(int),           "density_act_in");
+        d_out   = d_in    ? (int *)           gizmo_gpu_alloc_device(grow * sizeof(int),           "density_act_out")   : nullptr;
+        d_flags = d_out   ? (unsigned char *) gizmo_gpu_alloc_device(grow * sizeof(unsigned char), "density_act_flags") : nullptr;
+        d_count = d_flags ? (int *)           gizmo_gpu_alloc_device(sizeof(int),                  "density_act_cnt")   : nullptr;
+        if (!d_count) { release(); return false; }
+        cap = grow;
+        return true;
+    }
+};
+static DensityActiveScratchPool g_density_act_pool;
+static constexpr size_t DENSITY_ACT_POOL_MAX_CAP = (size_t)4194304; /* ~36 MiB retain cap */
+}
+
+extern "C" int density_active_scratch_pool_trim_if_idle(void)
+{
+    if (g_density_act_pool.in_use || g_density_act_pool.cap == 0) { return 0; }
+    g_density_act_pool.release();
+    return 1;
+}
+
 std::vector<int> density_build_active_list(void)
 {
     const long n_act = (long) ActiveParticleList.size();
@@ -171,17 +217,18 @@ std::vector<int> density_build_active_list(void)
     if (n_act <= 0) { return active_list_concat; }
 
 #if !(defined(GALSF) && (defined(RT_SOURCE_INJECTION) || defined(DO_DENSITY_AROUND_NONGAS_PARTICLES)) && !defined(GRAVTREE_SOURCE_LAZY_SUPPORTED))
-    if (gizmo_particle_storage_device_reads_in_place()
+    const bool hbm_discrete = gizmo_particle_storage_device_reads_in_place()
         && !gizmo_gpu_default_space_is_host()
-        && !gizmo_gpu_memory_is_host_coherent()
-        && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act))
+        && !gizmo_gpu_memory_is_host_coherent();
+    if (hbm_discrete && (n_act >= 256 || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act)))
     {
         const struct global_data_all_processes *host_all = nlr_host_all_ptr();
-        int *d_in = (int *) gizmo_gpu_alloc_device((size_t)n_act * sizeof(int), "density_act_in");
-        int *d_out = d_in ? (int *) gizmo_gpu_alloc_device((size_t)n_act * sizeof(int), "density_act_out") : nullptr;
-        unsigned char *d_flags = d_out ? (unsigned char *) gizmo_gpu_alloc_device((size_t)n_act * sizeof(unsigned char), "density_act_flags") : nullptr;
-        int *d_count = d_flags ? (int *) gizmo_gpu_alloc_device(sizeof(int), "density_act_cnt") : nullptr;
-        if (d_count) {
+        if (g_density_act_pool.ensure((size_t) n_act)) {
+            g_density_act_pool.in_use = true;
+            int           *d_in    = g_density_act_pool.d_in;
+            int           *d_out   = g_density_act_pool.d_out;
+            unsigned char *d_flags = g_density_act_pool.d_flags;
+            int           *d_count = g_density_act_pool.d_count;
             GIZMO_GPU_ENSURE_ALL_FRESH();
             const Kokkos::DefaultExecutionSpace exec;
             struct particle_data *kp = P;
@@ -287,16 +334,10 @@ std::vector<int> density_build_active_list(void)
                 catch (const std::exception &) {}
                 gpu_ok = false;
             }
-            gizmo_gpu_free_device(d_count);
-            gizmo_gpu_free_device(d_flags);
-            gizmo_gpu_free_device(d_out);
-            gizmo_gpu_free_device(d_in);
+            g_density_act_pool.in_use = false;
+            if (g_density_act_pool.cap > DENSITY_ACT_POOL_MAX_CAP) { g_density_act_pool.release(); }
             if (gpu_ok) { return active_list_concat; }
             active_list_concat.clear();
-        } else {
-            if (d_flags) { gizmo_gpu_free_device(d_flags); }
-            if (d_out)   { gizmo_gpu_free_device(d_out); }
-            if (d_in)    { gizmo_gpu_free_device(d_in); }
         }
     }
 #endif
@@ -374,6 +415,7 @@ bool DensitySpec::prepare_host_writeback(const neighbor_loop_args& args, int num
             std::vector<AccumData>().swap(aux->per_active_final_accum);
             std::vector<double>().swap(aux->per_active_final_h);
             std::vector<DensityNvtCache>().swap(aux->per_active_final_nvt);
+            std::vector<unsigned char>().swap(aux->slot_needs_host_finalize);
             aux->host_buffers_ready = 0;
             aux->device_finalize_failed = 1;
             gizmo_request_controlled_stop(90009006, "DensitySpec::prepare_host_writeback: host Aux OOM", __FILE__, __LINE__, __FUNCTION__);
@@ -384,7 +426,28 @@ bool DensitySpec::prepare_host_writeback(const neighbor_loop_args& args, int num
         } catch(const std::bad_alloc &) {
             std::vector<DensityNvtCache>().swap(aux->per_active_final_nvt);
         }
+        if (aux->partial_finalized_on_device) {
+            try {
+                aux->slot_needs_host_finalize.assign(n, 0);
+            } catch(const std::bad_alloc &) {
+                std::vector<unsigned char>().swap(aux->slot_needs_host_finalize);
+                aux->host_buffers_ready = 0;
+                aux->device_finalize_failed = 1;
+                gizmo_request_controlled_stop(90009006, "DensitySpec::prepare_host_writeback: host Aux OOM", __FILE__, __LINE__, __FUNCTION__);
+                return false;
+            }
+        }
         aux->host_buffers_ready = 1;
+    } else if (aux->partial_finalized_on_device) {
+        try {
+            aux->slot_needs_host_finalize.assign(n, 0);
+        } catch(const std::bad_alloc &) {
+            std::vector<unsigned char>().swap(aux->slot_needs_host_finalize);
+            aux->host_buffers_ready = 0;
+            aux->device_finalize_failed = 1;
+            gizmo_request_controlled_stop(90009006, "DensitySpec::prepare_host_writeback: host Aux OOM", __FILE__, __LINE__, __FUNCTION__);
+            return false;
+        }
     }
     return true;
 }
@@ -397,6 +460,9 @@ void DensitySpec::apply_active_writeback(const neighbor_loop_args& args,
     aux->per_active_final_accum[(size_t)active_slot] = accum;
     if ((size_t)active_slot < aux->per_active_final_nvt.size()) {
         aux->per_active_final_nvt[(size_t)active_slot].valid = 0;
+    }
+    if (aux->partial_finalized_on_device && (size_t)active_slot < aux->slot_needs_host_finalize.size()) {
+        aux->slot_needs_host_finalize[(size_t)active_slot] = 1;
     }
 }
 
@@ -432,6 +498,9 @@ void DensitySpec::apply_active_writeback_iterative(const neighbor_loop_args& arg
     aux->per_active_final_h[(size_t)active_slot]     = final_h;
     if ((size_t)active_slot < aux->per_active_final_nvt.size()) {
         aux->per_active_final_nvt[(size_t)active_slot] = scratch.nvt_cache;
+    }
+    if (aux->partial_finalized_on_device && (size_t)active_slot < aux->slot_needs_host_finalize.size()) {
+        aux->slot_needs_host_finalize[(size_t)active_slot] = 1;
     }
 }
 
@@ -489,6 +558,7 @@ static void density_pack_gas_mirror_slot(DensityHbmGasMirror &gm,
 
 void density_hbm_gas_mirror_release(void)
 {
+    (void) density_active_scratch_pool_trim_if_idle();
 #ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
     if(g_density_hbm_gas) {
         Kokkos::fence();
@@ -1176,7 +1246,11 @@ int DensitySpec::apply_active_writeback_iterative_device(
         aux->device_finalize_failed = 1;
         return -1;
     }
-    aux->all_finalized_on_device = 1;
+    if (d_still_iterating == nullptr) {
+        aux->all_finalized_on_device = 1;
+    } else {
+        aux->partial_finalized_on_device = 1;
+    }
     return 1;
 #else
     (void)args; (void)d_index; (void)d_accum; (void)d_radius; (void)d_scratch; (void)d_still_iterating; (void)n_all;
@@ -1193,6 +1267,55 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
     if (N <= 0 || aux.all_finalized_on_device != 0) { return 1; }
 
 #if !(defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION == 4))
+    /* Partial Mode-D device finalize: Mode-D-converged slots were already written directly into
+     * canonical HBM P[]/CellP[]; finalize ONLY the Mode-B tail slots marked in slot_needs_host_finalize. */
+    const bool partial_dev = (aux.partial_finalized_on_device != 0);
+    if (partial_dev) {
+        if ((int)aux.slot_needs_host_finalize.size() < N) { return 1; }
+        std::vector<int> tail_slots;
+        for (int s = 0; s < N; s++) {
+            if (aux.slot_needs_host_finalize[(size_t)s] != 0) { tail_slots.push_back(s); }
+        }
+        if (tail_slots.empty()) { return 1; }
+        const int M = (int)tail_slots.size();
+        std::atomic<int> host_nvt_failed_tail{0};
+#ifdef _OPENMP
+        const int tail_chunk = gizmo_omp_particle_chunk((long long) M);
+        #pragma omp parallel for schedule(dynamic, tail_chunk) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) M))
+#endif
+        for (int k = 0; k < M; ++k) {
+            const int slot = tail_slots[(size_t)k];
+            const int i = active_list_concat[(size_t)slot];
+            const DensitySpec::AccumData& accum = aux.per_active_final_accum[(size_t)slot];
+            const double h = aux.per_active_final_h[(size_t)slot];
+            const DensityNvtCache *nvt_opt = ((size_t)slot < aux.per_active_final_nvt.size()) ? &aux.per_active_final_nvt[(size_t)slot] : nullptr;
+            DensityNvtFailRecord fail_rec = {0, -1, 0.0};
+            density_finalize_one_slot_device(
+                i, accum, h, nvt_opt,
+                P, CellP, eos_tables_view(),
+                host_all->cf_a2inv, host_all->cf_atime, host_all->Time, host_all->TimeBegin, RestartFlag,
+#if defined(RT_SOURCE_INJECTION) && defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION)
+                host_all->TimeStep,
+#endif
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR)
+                host_all->SpawnedWindCellID, host_all->UnitMagneticField_in_gauss,
+#endif
+                &fail_rec);
+            if (fail_rec.failed != 0) {
+                if (host_nvt_failed_tail.exchange(1, std::memory_order_relaxed) == 0) {
+                    printf("density_finalize_post_runner: NV_T conditioning failed (trace=%g task=%d i=%d)\n",
+                           fail_rec.trace_initial, ThisTask, fail_rec.particle_idx);
+                    fflush(stdout);
+                }
+            }
+        }
+        if (host_nvt_failed_tail.load(std::memory_order_relaxed) != 0) {
+            gizmo_request_controlled_stop(90001057, "density NV_T conditioning failed", __FILE__, __LINE__, __FUNCTION__);
+            return 0;
+        }
+        return 1;
+    }
+
     if (gizmo_particle_storage_device_reads_in_place()
         && !gizmo_gpu_default_space_is_host()
         && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, N))
@@ -1816,13 +1939,17 @@ void density(void)
     {
         const long n_act_pre = (long) active_list_concat.size();
         bool prepass_done_gpu = false;
+        const bool pre_hbm_discrete = gizmo_particle_storage_device_reads_in_place()
+            && !gizmo_gpu_default_space_is_host()
+            && !gizmo_gpu_memory_is_host_coherent();
         if (n_act_pre > 0
             && gizmo_particle_storage_device_reads_in_place()
             && !gizmo_gpu_default_space_is_host()
-            && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act_pre))
+            && ((pre_hbm_discrete && n_act_pre >= 256) || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act_pre)))
         {
-            int *d_idx = (int *) gizmo_gpu_alloc_device((size_t)n_act_pre * sizeof(int), "density_prepass_idx");
-            if (d_idx) {
+            if (g_density_act_pool.ensure((size_t) n_act_pre)) {
+                g_density_act_pool.in_use = true;
+                int *d_idx = g_density_act_pool.d_in;
                 GIZMO_GPU_ENSURE_ALL_FRESH();
                 const Kokkos::DefaultExecutionSpace exec;
                 struct particle_data *kp = P;
@@ -1873,7 +2000,8 @@ void density(void)
                     catch (const std::exception &) {}
                     prepass_done_gpu = false;
                 }
-                gizmo_gpu_free_device(d_idx);
+                g_density_act_pool.in_use = false;
+                if (g_density_act_pool.cap > DENSITY_ACT_POOL_MAX_CAP) { g_density_act_pool.release(); }
             }
         }
         if (!prepass_done_gpu) {
@@ -1922,10 +2050,11 @@ void density(void)
      *     Mode-D zero-round-trip device-finalize path they are never allocated or zero-filled. */
     static DensitySpec::Aux s_aux;
     DensitySpec::Aux &aux = s_aux;
-    aux.num_active_total         = (int)active_list_concat.size();
-    aux.all_finalized_on_device  = 0;
-    aux.device_finalize_failed   = 0;
-    aux.host_buffers_ready       = 0;
+    aux.num_active_total           = (int)active_list_concat.size();
+    aux.all_finalized_on_device    = 0;
+    aux.partial_finalized_on_device = 0;
+    aux.device_finalize_failed     = 0;
+    aux.host_buffers_ready         = 0;
 
     /* (4) Single gas-only subgroup (design §1b). */
     std::vector<NlrSubgroup> subgroups = density_build_subgroups(

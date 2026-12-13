@@ -15,6 +15,7 @@
 #include "sfc_tiles.h"
 #include "ghost_exchange_spec.h"
 #include "ghost_writeback.h"
+#include "../system/gpu_particles_arena.h"
 #include "../hydro/hydro_corridor.h"   /* gizmo_hydro_corridor_import_gas_ghosts */
 #include "gpu_neighbor_list.h"           /* gpu_build_symmetric_neighbor_list, gizmo_sym_neighbor_list_device */
 
@@ -250,13 +251,33 @@ static inline void gizmo_gradients_prep_symlist(double safety, double search_fac
     /* active-index allocation (persists across gradients + hydro; used by the
        request-driven Mode B walkers as their active list) */
     {
-        auto active_gas = [](long k) {const int ii = ActiveParticleList[k]; return P[ii].Type == 0 && P[ii].Mass > 0;};
-        GizmoOrderedSelection selection;
-        gizmo_sym_num_active = (int) selection.count((long) ActiveParticleList.size(), HOST_THREAD_BOOKKEEPING, active_gas);
-        gizmo_sym_active_indices_on_heap = 0;
-        gizmo_sym_active_indices = (int *) mymalloc("sym_active",
-            (gizmo_sym_num_active > 0 ? gizmo_sym_num_active : 1) * sizeof(int));
-        selection.fill(active_gas, [](long k, long aa) {gizmo_sym_active_indices[aa] = ActiveParticleList[k]; return 0;});
+        const long n_ap = (long) ActiveParticleList.size();
+        int n_gas_gpu = 0;
+        int *gpu_tmp = NULL;
+        bool filtered_on_gpu = false;
+        if(n_ap >= 256 && gizmo_particle_storage_device_reads_in_place()
+           && gizmo_gpu_is_host_backend() == 0 && !gizmo_gpu_memory_is_host_coherent())
+        {
+            gpu_tmp = (int *) mymalloc("sym_active", (size_t) n_ap * sizeof(int));
+            if(gpu_domain_filter_active_gas(ActiveParticleList.data(), (int) n_ap, gpu_tmp, &n_gas_gpu)) {
+                gizmo_sym_num_active = n_gas_gpu;
+                gizmo_sym_active_indices_on_heap = 0;
+                gizmo_sym_active_indices = gpu_tmp;
+                filtered_on_gpu = true;
+            } else {
+                myfree(gpu_tmp);
+                gpu_tmp = NULL;
+            }
+        }
+        if(!filtered_on_gpu) {
+            auto active_gas = [](long k) {const int ii = ActiveParticleList[k]; return P[ii].Type == 0 && P[ii].Mass > 0;};
+            GizmoOrderedSelection selection;
+            gizmo_sym_num_active = (int) selection.count(n_ap, HOST_THREAD_BOOKKEEPING, active_gas);
+            gizmo_sym_active_indices_on_heap = 0;
+            gizmo_sym_active_indices = (int *) mymalloc("sym_active",
+                (gizmo_sym_num_active > 0 ? gizmo_sym_num_active : 1) * sizeof(int));
+            selection.fill(active_gas, [](long k, long aa) {gizmo_sym_active_indices[aa] = ActiveParticleList[k]; return 0;});
+        }
     }
 
     /* Whether any rank has active gas: decides, identically on every rank, the

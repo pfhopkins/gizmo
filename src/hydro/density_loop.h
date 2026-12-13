@@ -524,10 +524,15 @@ struct DensitySpec {
         std::vector<double>    per_active_final_h;
         /* Converged NV_T inverse + ConditionNumber + FaceClosureError cached from after_iter_body. */
         std::vector<DensityNvtCache> per_active_final_nvt;
-        int num_active_total         = 0;
-        int all_finalized_on_device  = 0;
-        int device_finalize_failed   = 0;
-        int host_buffers_ready       = 0;
+        /* Per-slot flag set by apply_active_writeback_iterative when partial_finalized_on_device != 0,
+         * so density_finalize_post_runner finalizes ONLY the Mode-B tail slots instead of re-finalizing
+         * the Mode-D slots already written directly into HBM P[]/CellP[]. */
+        std::vector<unsigned char> slot_needs_host_finalize;
+        int num_active_total           = 0;
+        int all_finalized_on_device    = 0;
+        int partial_finalized_on_device = 0;
+        int device_finalize_failed     = 0;
+        int host_buffers_ready         = 0;
     };
 
     /* J-side write invariant. */

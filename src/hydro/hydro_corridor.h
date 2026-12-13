@@ -208,7 +208,8 @@ const nlr_external_csr * gizmo_hydro_corridor_external_csr(void);
  * publishes one, the transport sub-steps build their own. query_radii is resized and filled here. */
 struct gpu_neighbor_list_t;
 void gizmo_sym_external_csr_view(nlr_external_csr *csr, std::vector<double> &query_radii, const char *owner_name,
-                                 const struct gpu_neighbor_list_t *device, int n_rows);
+                                 const struct gpu_neighbor_list_t *device, int n_rows,
+                                 std::vector<double> *unscaled_radii = nullptr);
 
 /* The same published view as plain arrays, for consumers that do not include the
  * runner header (the MG solve), with the device copy built with it (*device has no
@@ -232,7 +233,8 @@ int hydro_corridor_count_active_gas_gpu(const int *active_list, int n_act,
 
 /* Query-radius gather (gsl_safety * P[active[aa]].KernelRadius) on GPU in HBM. */
 int hydro_corridor_gather_query_radii_gpu(const int *active_list, const int *dev_active,
-                                          int n_rows, double safety, double *out_radii);
+                                          int n_rows, double safety, double *out_radii,
+                                          double *out_unscaled_radii = nullptr);
 
 /* Byte size of pre_hydro_force_ghost_payload (0 when compact pre-hydro refresh is disabled). */
 size_t hydro_corridor_pre_hydro_force_payload_bytes(void);

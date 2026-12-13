@@ -124,6 +124,14 @@ void ghost_writeback_begin_bundle (const struct ghost_writeback_bundle *bundle);
 void ghost_writeback_end_bundle   (const struct ghost_writeback_bundle *bundle);
 void ghost_writeback_end_bundle_ex(const struct ghost_writeback_bundle *bundle, int skip_local_scan);
 
+/* Wakeup-only pre-zeroed fast path: avoids host ParticleMaxOp::snapshot_fn and host
+ * ghost scan XNACK faults when ghosts' P[num_local+g].wakeup was already zeroed on GPU.
+ * Uses GPU sparse nonzero-wakeup compaction -> P2P peer exchange -> GPU atomic_max apply
+ * + host wakeup_sidecar_mark / NeedToWakeupParticles_local. Never used when MFV dMass is
+ * bundled alongside wakeup. */
+void ghost_writeback_begin_wakeup_prezeroed_gpu(void);
+void ghost_writeback_end_wakeup_prezeroed_gpu(const char *loop_name, int skip_local_scan);
+
 /* Per-physics compatibility wrappers retired:
  *   - ghost_writeback_{zero_,}hydro      — hydro corridor commit 8b retired
  *     these; hydro_force_loop reverse-communicates via the bundle scaffold.

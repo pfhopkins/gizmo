@@ -3692,7 +3692,8 @@ extern "C" void hydro_substep_zero_ghost_wakeup_gpu(int num_local, int num_ghost
     if(num_ghosts <= 0) {return;}
     if(gizmo_particle_storage_device_reads_in_place() != 0
        && gizmo_gpu_default_space_is_host() == 0
-       && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, num_ghosts)) {
+       && ((!gizmo_gpu_memory_is_host_coherent() && num_ghosts >= 256)
+           || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, num_ghosts))) {
         struct particle_data *P_d = P;
         const int base = num_local;
         try {

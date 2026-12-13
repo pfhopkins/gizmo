@@ -1985,8 +1985,7 @@ static void gx_walk_export_discover(
     int receiver_ok = (gx_send_set_begin(send_set, g_glt_cache.mark, num_pool,
                                          g_glt_cache.j_to_pool, g_glt_cache.NumPart_when_built) == 0);
     int receiver_done_on_device = 0;
-    /* Symmetric queries use the threaded host receiver. */
-    if(receiver_ok && tot_r > 0 && search_mode == NGB_SEARCH_ONEWAY) {
+    if(receiver_ok && tot_r > 0 && (search_mode == NGB_SEARCH_ONEWAY || search_mode == NGB_SEARCH_SYMMETRIC)) {
         std::vector<int> envelope_peer;
         int ep_ok = 1;
         try {
