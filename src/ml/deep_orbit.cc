@@ -28,6 +28,7 @@
 #ifdef ML_DEEP_ORBIT
 
 #include "deep_orbit.h"
+#include "ml_device_arena.h"
 #include "ml_engine.h"
 
 namespace {
@@ -522,20 +523,15 @@ static long long g_stat_stragglers = 0;
 static double    g_time_fit = 0.0;
 static double    g_time_sub = 0.0;
 
-/* Persistent bounded device pools with pinned host staging (zero per-window allocs, zero global cudaDeviceSynchronize!). */
-using DOExecSpace = Kokkos::DefaultExecutionSpace;
-static Kokkos::View<LearnedPeak*, DOExecSpace>                                       g_do_dev_peaks;
-static Kokkos::View<LearnedPeak*, GIZMO_KOKKOS_PINNED_HOST_SPACE>                    g_do_h_peaks;
+/* Persistent bounded device pools via SSOT ml_device_arena.h (LayoutRight, pinned host, WithoutInitializing). */
+using DOExecSpace = ml_arena::ExecSpace;
+static ml_arena::DeviceBuf1D<LearnedPeak>                                            g_do_peaks;
 static Kokkos::View<double[2][32][3], Kokkos::LayoutRight, DOExecSpace>              g_do_dev_sched;
 static Kokkos::View<double[2][32][3], Kokkos::LayoutRight, GIZMO_KOKKOS_PINNED_HOST_SPACE> g_do_h_sched;
 static bool                                                                          g_do_sched_inited = false;
-static Kokkos::View<double*[9], Kokkos::LayoutRight, DOExecSpace>                    g_do_dev_in;
-static Kokkos::View<double*[9], Kokkos::LayoutRight, GIZMO_KOKKOS_PINNED_HOST_SPACE> g_do_h_in;
-static Kokkos::View<int*[3], Kokkos::LayoutRight, DOExecSpace>                       g_do_dev_meta;
-static Kokkos::View<int*[3], Kokkos::LayoutRight, GIZMO_KOKKOS_PINNED_HOST_SPACE>    g_do_h_meta;
-static Kokkos::View<double*[6], Kokkos::LayoutRight, DOExecSpace>                    g_do_dev_out;
-static Kokkos::View<double*[6], Kokkos::LayoutRight, GIZMO_KOKKOS_PINNED_HOST_SPACE> g_do_h_out;
-static int                                                                           g_do_dev_cap = 0;
+static ml_arena::DeviceBuf2D<double, 9>                                              g_do_in;
+static ml_arena::DeviceBuf2D<int, 3>                                                 g_do_meta;
+static ml_arena::DeviceBuf2D<double, 6>                                              g_do_out;
 
 #ifdef ML_NEURAL_POTENTIAL
 /* MPI-consistent multi-peak neural residual state (all ranks hold identical g_active_neural[k]
@@ -549,10 +545,8 @@ static long long         g_neural_last_enq_win[DO_MAX_PEAKS] = {
 };
 static int               g_neural_init_tries[DO_MAX_PEAKS] = {0};
 static int               g_neural_oor_streak[DO_MAX_PEAKS] = {0};
-static Kokkos::View<MLNeuralPotential*, DOExecSpace>                                 g_do_dev_nn;
-static Kokkos::View<MLNeuralPotential*, GIZMO_KOKKOS_PINNED_HOST_SPACE>              g_do_h_nn;
-static Kokkos::View<int*, DOExecSpace>                                               g_do_dev_use_nn;
-static Kokkos::View<int*, GIZMO_KOKKOS_PINNED_HOST_SPACE>                            g_do_h_use_nn;
+static ml_arena::DeviceBuf1D<MLNeuralPotential>                                      g_do_nn;
+static ml_arena::DeviceBuf1D<int>                                                    g_do_use_nn;
 
 /* Out-of-line device neural evaluator prevents NVCC from hoisting all 353 weights (2,824 B)
  * onto thread-local stack across the serial KDK substep loop (fixes Claude v10 A1-2 4.1 KB spill). */
@@ -573,31 +567,21 @@ static void do_eval_nn_accel_noinline(const MLNeuralPotential * __restrict__ nn,
 static void do_ensure_device_pools(int n_peaks, int n_mem)
 {
     if(!g_do_sched_inited) {
-        g_do_dev_sched = Kokkos::View<double[2][32][3], Kokkos::LayoutRight, DOExecSpace>("ml_do_sched");
-        g_do_h_sched   = Kokkos::View<double[2][32][3], Kokkos::LayoutRight, GIZMO_KOKKOS_PINNED_HOST_SPACE>("ml_do_h_sched");
+        g_do_dev_sched = Kokkos::View<double[2][32][3], Kokkos::LayoutRight, DOExecSpace>(
+            Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_do_sched"));
+        g_do_h_sched   = Kokkos::View<double[2][32][3], Kokkos::LayoutRight, GIZMO_KOKKOS_PINNED_HOST_SPACE>(
+            Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_do_h_sched"));
         g_do_sched_inited = true;
     }
     const int need_pk = std::max(n_peaks, DO_MAX_PEAKS);
-    if((int)g_do_dev_peaks.extent(0) < need_pk) {
-        g_do_dev_peaks = Kokkos::View<LearnedPeak*, DOExecSpace>("ml_do_peaks", need_pk);
-        g_do_h_peaks   = Kokkos::View<LearnedPeak*, GIZMO_KOKKOS_PINNED_HOST_SPACE>("ml_do_h_peaks", need_pk);
+    g_do_peaks.ensure(need_pk, "ml_do_peaks", "ml_do_h_peaks", DO_MAX_PEAKS);
 #ifdef ML_NEURAL_POTENTIAL
-        g_do_dev_nn     = Kokkos::View<MLNeuralPotential*, DOExecSpace>("ml_do_nn", need_pk);
-        g_do_h_nn       = Kokkos::View<MLNeuralPotential*, GIZMO_KOKKOS_PINNED_HOST_SPACE>("ml_do_h_nn", need_pk);
-        g_do_dev_use_nn = Kokkos::View<int*, DOExecSpace>("ml_do_use_nn", need_pk);
-        g_do_h_use_nn   = Kokkos::View<int*, GIZMO_KOKKOS_PINNED_HOST_SPACE>("ml_do_h_use_nn", need_pk);
+    g_do_nn.ensure(need_pk, "ml_do_nn", "ml_do_h_nn", DO_MAX_PEAKS);
+    g_do_use_nn.ensure(need_pk, "ml_do_use_nn", "ml_do_h_use_nn", DO_MAX_PEAKS);
 #endif
-    }
-    if(n_mem > g_do_dev_cap) {
-        const int new_cap = std::max(n_mem, std::max(1024, 2 * g_do_dev_cap));
-        g_do_dev_in   = Kokkos::View<double*[9], Kokkos::LayoutRight, DOExecSpace>("ml_do_in", new_cap);
-        g_do_h_in     = Kokkos::View<double*[9], Kokkos::LayoutRight, GIZMO_KOKKOS_PINNED_HOST_SPACE>("ml_do_h_in", new_cap);
-        g_do_dev_meta = Kokkos::View<int*[3], Kokkos::LayoutRight, DOExecSpace>("ml_do_meta", new_cap);
-        g_do_h_meta   = Kokkos::View<int*[3], Kokkos::LayoutRight, GIZMO_KOKKOS_PINNED_HOST_SPACE>("ml_do_h_meta", new_cap);
-        g_do_dev_out  = Kokkos::View<double*[6], Kokkos::LayoutRight, DOExecSpace>("ml_do_out", new_cap);
-        g_do_h_out    = Kokkos::View<double*[6], Kokkos::LayoutRight, GIZMO_KOKKOS_PINNED_HOST_SPACE>("ml_do_h_out", new_cap);
-        g_do_dev_cap  = new_cap;
-    }
+    g_do_in.ensure(n_mem, "ml_do_in", "ml_do_h_in", 1024);
+    g_do_meta.ensure(n_mem, "ml_do_meta", "ml_do_h_meta", 1024);
+    g_do_out.ensure(n_mem, "ml_do_out", "ml_do_h_out", 1024);
 }
 
 static inline Vec3<double> eval_peak_accel_host(int pk_id, const Vec3<double> &x, const Vec3<double> &c_now)
@@ -1683,10 +1667,8 @@ void ml_deep_orbit_open_windows(void)
             /* Instance-scoped async H2D/D2H on pinned host mirrors + single do_exec.fence() at end:
              * eliminates ALL 7 global cudaDeviceSynchronize() stalls on g_train_space (Claude v10 A0-2)! */
             DOExecSpace do_exec;
-            for(int k = 0; k < n_peaks; k++) {g_do_h_peaks(k) = g_peaks[k];}
-            Kokkos::deep_copy(do_exec,
-                              Kokkos::subview(g_do_dev_peaks, Kokkos::make_pair(0, n_peaks)),
-                              Kokkos::subview(g_do_h_peaks,   Kokkos::make_pair(0, n_peaks)));
+            for(int k = 0; k < n_peaks; k++) {g_do_peaks.h(k) = g_peaks[k];}
+            g_do_peaks.copy_to_device(do_exec, n_peaks);
             for(int ti = 0; ti < 2; ti++)
                 for(int s = 0; s < nsub_vals[ti]; s++)
                     for(int q = 0; q < 3; q++)
@@ -1700,38 +1682,33 @@ void ml_deep_orbit_open_windows(void)
                 me.v0 = P[i].Vel;
                 me.a0_exact = P[i].GravAccel;
                 if(me.peak_id < 0 || me.peak_id >= n_peaks) {loc_strag++;}
-                g_do_h_in(m, 0) = me.x0[0]; g_do_h_in(m, 1) = me.x0[1]; g_do_h_in(m, 2) = me.x0[2];
-                g_do_h_in(m, 3) = me.v0[0]; g_do_h_in(m, 4) = me.v0[1]; g_do_h_in(m, 5) = me.v0[2];
-                g_do_h_in(m, 6) = me.a0_exact[0]; g_do_h_in(m, 7) = me.a0_exact[1]; g_do_h_in(m, 8) = me.a0_exact[2];
+                g_do_in.h(m, 0) = me.x0[0]; g_do_in.h(m, 1) = me.x0[1]; g_do_in.h(m, 2) = me.x0[2];
+                g_do_in.h(m, 3) = me.v0[0]; g_do_in.h(m, 4) = me.v0[1]; g_do_in.h(m, 5) = me.v0[2];
+                g_do_in.h(m, 6) = me.a0_exact[0]; g_do_in.h(m, 7) = me.a0_exact[1]; g_do_in.h(m, 8) = me.a0_exact[2];
                 const int sched_ti = (me.n_sub > 16) ? 1 : 0;
-                g_do_h_meta(m, 0) = me.peak_id;
-                g_do_h_meta(m, 1) = sched_ti;
-                g_do_h_meta(m, 2) = nsub_vals[sched_ti];
+                g_do_meta.h(m, 0) = me.peak_id;
+                g_do_meta.h(m, 1) = sched_ti;
+                g_do_meta.h(m, 2) = nsub_vals[sched_ti];
             }
-            auto rng = Kokkos::make_pair(0, n_mem);
-            Kokkos::deep_copy(do_exec, Kokkos::subview(g_do_dev_in,   rng, Kokkos::ALL()), Kokkos::subview(g_do_h_in,   rng, Kokkos::ALL()));
-            Kokkos::deep_copy(do_exec, Kokkos::subview(g_do_dev_meta, rng, Kokkos::ALL()), Kokkos::subview(g_do_h_meta, rng, Kokkos::ALL()));
+            g_do_in.copy_to_device(do_exec, n_mem);
+            g_do_meta.copy_to_device(do_exec, n_mem);
 
-            auto d_peaks = g_do_dev_peaks;
+            auto d_peaks = g_do_peaks.d;
             auto d_sched = g_do_dev_sched;
-            auto d_in    = g_do_dev_in;
-            auto d_meta  = g_do_dev_meta;
-            auto d_out   = g_do_dev_out;
+            auto d_in    = g_do_in.d;
+            auto d_meta  = g_do_meta.d;
+            auto d_out   = g_do_out.d;
 #ifdef ML_NEURAL_POTENTIAL
             if(any_neural_active) {
                 const int n_pk_copy = std::min(n_peaks, DO_MAX_PEAKS);
                 for(int k = 0; k < n_pk_copy; k++) {
-                    g_do_h_nn(k)     = g_active_neural[k];
-                    g_do_h_use_nn(k) = g_use_neural_pk[k];
+                    g_do_nn.h(k)     = g_active_neural[k];
+                    g_do_use_nn.h(k) = g_use_neural_pk[k];
                 }
-                Kokkos::deep_copy(do_exec,
-                                  Kokkos::subview(g_do_dev_nn,     Kokkos::make_pair(0, n_pk_copy)),
-                                  Kokkos::subview(g_do_h_nn,       Kokkos::make_pair(0, n_pk_copy)));
-                Kokkos::deep_copy(do_exec,
-                                  Kokkos::subview(g_do_dev_use_nn, Kokkos::make_pair(0, n_pk_copy)),
-                                  Kokkos::subview(g_do_h_use_nn,   Kokkos::make_pair(0, n_pk_copy)));
-                auto d_nn     = g_do_dev_nn;
-                auto d_use_nn = g_do_dev_use_nn;
+                g_do_nn.copy_to_device(do_exec, n_pk_copy);
+                g_do_use_nn.copy_to_device(do_exec, n_pk_copy);
+                auto d_nn     = g_do_nn.d;
+                auto d_use_nn = g_do_use_nn.d;
                 Kokkos::parallel_for("ml_deep_orbit_sub_integrate_hybrid",
                     Kokkos::RangePolicy<DOExecSpace>(do_exec, 0, n_mem),
                     KOKKOS_LAMBDA(const int m) {
@@ -1820,11 +1797,11 @@ void ml_deep_orbit_open_windows(void)
                     d_out(m, 0) = x;  d_out(m, 1) = y;  d_out(m, 2) = z;
                     d_out(m, 3) = vx; d_out(m, 4) = vy; d_out(m, 5) = vz;
                 });
-            Kokkos::deep_copy(do_exec, Kokkos::subview(g_do_h_out, rng, Kokkos::ALL()), Kokkos::subview(g_do_dev_out, rng, Kokkos::ALL()));
+            g_do_out.copy_to_host(do_exec, n_mem);
             do_exec.fence();
             for(int m = 0; m < n_mem; m++) {
-                g_members[m].x_end = Vec3<double>{g_do_h_out(m, 0), g_do_h_out(m, 1), g_do_h_out(m, 2)};
-                g_members[m].v_end = Vec3<double>{g_do_h_out(m, 3), g_do_h_out(m, 4), g_do_h_out(m, 5)};
+                g_members[m].x_end = Vec3<double>{g_do_out.h(m, 0), g_do_out.h(m, 1), g_do_out.h(m, 2)};
+                g_members[m].v_end = Vec3<double>{g_do_out.h(m, 3), g_do_out.h(m, 4), g_do_out.h(m, 5)};
             }
         }
 
@@ -2009,24 +1986,17 @@ void ml_deep_orbit_snapshot_end(void)
 
 void ml_deep_orbit_release_device_pools(void)
 {
-    g_do_dev_peaks = Kokkos::View<LearnedPeak*, DOExecSpace>();
-    g_do_h_peaks   = Kokkos::View<LearnedPeak*, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
+    g_do_peaks.release();
     g_do_dev_sched = Kokkos::View<double[2][32][3], Kokkos::LayoutRight, DOExecSpace>();
     g_do_h_sched   = Kokkos::View<double[2][32][3], Kokkos::LayoutRight, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
-    g_do_dev_in    = Kokkos::View<double*[9], Kokkos::LayoutRight, DOExecSpace>();
-    g_do_h_in      = Kokkos::View<double*[9], Kokkos::LayoutRight, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
-    g_do_dev_meta  = Kokkos::View<int*[3], Kokkos::LayoutRight, DOExecSpace>();
-    g_do_h_meta    = Kokkos::View<int*[3], Kokkos::LayoutRight, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
-    g_do_dev_out   = Kokkos::View<double*[6], Kokkos::LayoutRight, DOExecSpace>();
-    g_do_h_out     = Kokkos::View<double*[6], Kokkos::LayoutRight, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
+    g_do_in.release();
+    g_do_meta.release();
+    g_do_out.release();
 #ifdef ML_NEURAL_POTENTIAL
-    g_do_dev_nn     = Kokkos::View<MLNeuralPotential*, DOExecSpace>();
-    g_do_h_nn       = Kokkos::View<MLNeuralPotential*, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
-    g_do_dev_use_nn = Kokkos::View<int*, DOExecSpace>();
-    g_do_h_use_nn   = Kokkos::View<int*, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
+    g_do_nn.release();
+    g_do_use_nn.release();
 #endif
     g_do_sched_inited = false;
-    g_do_dev_cap = 0;
 }
 
 void ml_deep_orbit_finalize(void)
