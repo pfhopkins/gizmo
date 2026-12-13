@@ -1320,7 +1320,7 @@ GPU_OBJS += system/timing_breakdown.o
 # SSOT device-resident asynchronous Kokkos ML engine (shared by all ML_* modules)
 ifneq (,$(filter ML_SHARED_FIELD_PATCHES ML_SFP_SPARSE_POISSON ML_DEEP_ORBIT ML_NEURAL_POTENTIAL ML_NBODY_ACCELERATION,$(CONFIGVARS)))
 GPU_OBJS += ml/ml_engine.o ml/ml_halo_surrogate.o
-INCL     += ml/ml_engine.h ml/ml_solvers.h ml/ml_halo_surrogate.h
+INCL     += ml/ml_engine.h ml/ml_solvers.h ml/ml_halo_surrogate.h ml/ml_backend.h
 endif
 
 # shared softened-field spatial patches (ML_SHARED_FIELD_PATCHES or ML_NBODY_ACCELERATION): gravity walk accelerator

@@ -305,6 +305,64 @@ int main(int argc, char **argv)
                    n_disp, vec_done ? 1 : 0, vec_done_step, pot_done ? 1 : 0, pot_done_step);
             if(!vec_done || !pot_done || vec_done_step != 1 || pot_done_step != 2) {local_rc = 10;}
         }
+
+        /* 7b. Backend contract + pluggable optimizers (SGD_MOMENTUM & RMSPROP) + 3rd family (MLHaloSurrogate) via async idle queue */
+        if(local_rc == 0) {
+            bool bk_ok = ml_backend_is_available(ML_BACKEND_NATIVE_KOKKOS) &&
+                        !ml_backend_is_available(ML_BACKEND_ONNX) &&
+                        !ml_backend_is_available(ML_BACKEND_LIBTORCH);
+            const int NV3 = 96;
+            std::vector<MLVectorSample> vs3(NV3);
+            for(int k = 0; k < NV3; k++) {
+                vs3[k].x[0] = 0.6 * rand_u(); vs3[k].x[1] = 0.6 * rand_u();
+                vs3[k].y[0] = 0.7 * vs3[k].x[0] - 0.4 * vs3[k].x[1];
+                vs3[k].weight = 1.0;
+            }
+            const double xm[ML_VEC_MAX_IN] = {0}, xs[ML_VEC_MAX_IN] = {1,1,1,1,1,1,1,1};
+            const double ym[ML_VEC_MAX_OUT] = {0}, ys[ML_VEC_MAX_OUT] = {1,1,1,1};
+            ml_engine_submit_async_vector_train(2, 2, 1, vs3.data(), NV3, xm, xs, ym, ys,
+                                                250, 0.05, 0.15, false, ML_LOSS_HUBER_ABS, ML_OPT_SGD_MOMENTUM);
+            ml_engine_wait_for_train();
+            ml_engine_submit_async_vector_train(3, 2, 1, vs3.data(), NV3, xm, xs, ym, ys,
+                                                250, 0.01, 0.15, false, ML_LOSS_HUBER_ABS, ML_OPT_RMSPROP);
+            ml_engine_wait_for_train();
+            MLVectorMLP m_sgd{}, m_rms{};
+            bool ok_sgd = ml_engine_get_active_vector_host(2, m_sgd);
+            bool ok_rms = ml_engine_get_active_vector_host(3, m_rms);
+
+            /* Async MLHaloSurrogate fit via ml_engine_enqueue_halo_task + dispatch_idle_tasks */
+            const int NH = 96 + 32;
+            std::vector<MLHaloSample> hs(NH);
+            const double r_min = 0.2, r_max = 4.0, a_pl = 0.7;
+            for(int k = 0; k < NH; k++) {
+                const double r = exp(log(r_min) + (log(r_max) - log(r_min)) * (0.5 * (rand_u() + 1.0)));
+                double nx = rand_u(), ny = rand_u(), nz = rand_u();
+                const double nn = sqrt(nx*nx + ny*ny + nz*nz) + 1e-12;
+                nx /= nn; ny /= nn; nz /= nn;
+                hs[k].dx[0] = r * nx; hs[k].dx[1] = r * ny; hs[k].dx[2] = r * nz;
+                const double d = r * r + a_pl * a_pl;
+                hs[k].phi = -1.0 / sqrt(d);
+                const double fac = 1.0 / (d * sqrt(d));
+                hs[k].a[0] = -hs[k].dx[0] * fac;
+                hs[k].a[1] = -hs[k].dx[1] * fac;
+                hs[k].a[2] = -hs[k].dx[2] * fac;
+                hs[k].weight = 1.0;
+            }
+            ml_engine_enqueue_halo_task(0, hs.data(), 96, 32, ctr, a0, r_min, r_max, 0.03, 0.08, 5.0);
+            bool disp_h = ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_EXPLICIT);
+            ml_engine_wait_for_train();
+            MLHaloSurrogate hm{};
+            bool ok_h = disp_h && ml_engine_get_active_halo_host(0, hm);
+            int hbuf = -1;
+            auto dev_h = ml_engine_get_active_halos_device(hbuf);
+            auto h_dev_h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), dev_h);
+            bool ok_h_dev = (h_dev_h(0).valid == 1 && h_dev_h(0).generation == 1);
+            printf("EXT_ENGINE bk=%d sgd=%d(%.4f) rms=%d(%.4f) halo=%d(a_med=%.5f,dev=%d)\n",
+                   bk_ok ? 1 : 0, ok_sgd ? 1 : 0, m_sgd.holdout_rel_err,
+                   ok_rms ? 1 : 0, m_rms.holdout_rel_err,
+                   ok_h ? 1 : 0, hm.holdout_a_med, ok_h_dev ? 1 : 0);
+            if(!bk_ok || !ok_sgd || !ok_rms || !ok_h || !ok_h_dev || !(hm.holdout_a_med < 0.005)) {local_rc = 15;}
+        }
     }
 
     /* 8. Cross-rank broadcast install + non-owner readback + rank-asymmetric finalize */
@@ -324,19 +382,24 @@ int main(int argc, char **argv)
         }
     }
 
-    /* 9. Restart serialization round-trip (rank 0 saves -> rank 1 loads + prediction parity + corruption rejection) */
+    /* 9. Restart serialization round-trip (rank 0 saves GML2 with all 3 families -> rank 1 loads + parity) */
     const char *ckpt_path = "ml_engine_state.bin";
     double ref_pred_p[3] = {0,0,0};
     double ref_pred_v[2] = {0,0};
+    double ref_pred_h[3] = {0,0,0};
     const double test_u[3] = {0.25, -0.35, 0.15};
     const double test_x[4] = {0.3, -0.2, 0.1, -0.4};
+    const double test_hx[3] = {0.6, -0.5, 0.4};
     if(ThisTask == 0 && local_rc == 0) {
         MLNeuralPotential mp0{};
         MLVectorMLP mv0{};
-        if(ml_engine_get_active_model_host(0, mp0) && ml_engine_get_active_vector_host(0, mv0)) {
-            double phi_tmp = 0.0;
+        MLHaloSurrogate mh0{};
+        if(ml_engine_get_active_model_host(0, mp0) && ml_engine_get_active_vector_host(0, mv0) &&
+           ml_engine_get_active_halo_host(0, mh0)) {
+            double phi_tmp = 0.0, T_tmp[3][3];
             mp0.eval_phi_grad_u(test_u, phi_tmp, ref_pred_p);
             mv0.eval_dev(test_x, ref_pred_v);
+            mh0.eval_phi_a_T_dev(test_hx, phi_tmp, ref_pred_h, T_tmp);
         }
         FILE *fd = fopen(ckpt_path, "wb");
         bool ok_s = fd && ml_engine_save_state(fd);
@@ -345,6 +408,7 @@ int main(int argc, char **argv)
     }
     MPI_Bcast(ref_pred_p, 3, MPI_DOUBLE, 0, MPI_COMM_WORLD);
     MPI_Bcast(ref_pred_v, 2, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+    MPI_Bcast(ref_pred_h, 3, MPI_DOUBLE, 0, MPI_COMM_WORLD);
     MPI_Barrier(MPI_COMM_WORLD);
     if(ThisTask != 0 && local_rc == 0) {
         FILE *fd = fopen(ckpt_path, "rb");
@@ -352,19 +416,29 @@ int main(int argc, char **argv)
         if(fd) {fclose(fd);}
         MLNeuralPotential rp{};
         MLVectorMLP rv{};
+        MLHaloSurrogate rh{};
         bool has_p = ok_l && ml_engine_get_active_model_host(0, rp);
         bool has_v = ok_l && ml_engine_get_active_vector_host(0, rv);
-        /* Verify host AND device published predictions match rank 0 bit-for-bit (Codex P1-5) */
-        double gp[3] = {0,0,0}, gd[3] = {0,0,0}, yv[2] = {0,0}, phi_tmp = 0.0;
+        bool has_h = ok_l && ml_engine_get_active_halo_host(0, rh);
+        /* Verify host AND device published predictions match rank 0 bit-for-bit across all 3 families (Codex P2-1) */
+        double gp[3] = {0,0,0}, gd[3] = {0,0,0}, yv[2] = {0,0}, yvd[2] = {0,0}, ah[3] = {0,0,0}, ahd[3] = {0,0,0};
+        double phi_tmp = 0.0, T_tmp[3][3];
         if(has_p) {rp.eval_phi_grad_u(test_u, phi_tmp, gp);}
         if(has_v) {rv.eval_dev(test_x, yv);}
+        if(has_h) {rh.eval_phi_a_T_dev(test_hx, phi_tmp, ah, T_tmp);}
         int abuf_r = -1;
-        auto dev_pub_r = ml_engine_get_active_models_device(abuf_r);
-        auto h_pub_r = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), dev_pub_r);
-        if(h_pub_r(0).valid) {h_pub_r(0).eval_phi_grad_u(test_u, phi_tmp, gd);}
+        auto h_pub_r  = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), ml_engine_get_active_models_device(abuf_r));
+        auto h_vpub_r = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), ml_engine_get_active_vectors_device(abuf_r));
+        auto h_hpub_r = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), ml_engine_get_active_halos_device(abuf_r));
+        if(h_pub_r(0).valid)  {h_pub_r(0).eval_phi_grad_u(test_u, phi_tmp, gd);}
+        if(h_vpub_r(0).valid) {h_vpub_r(0).eval_dev(test_x, yvd);}
+        if(h_hpub_r(0).valid) {h_hpub_r(0).eval_phi_a_T_dev(test_hx, phi_tmp, ahd, T_tmp);}
         const double pred_err = fabs(gp[0]-ref_pred_p[0]) + fabs(gp[1]-ref_pred_p[1]) + fabs(gp[2]-ref_pred_p[2])
                               + fabs(gd[0]-ref_pred_p[0]) + fabs(gd[1]-ref_pred_p[1]) + fabs(gd[2]-ref_pred_p[2])
-                              + fabs(yv[0]-ref_pred_v[0]) + fabs(yv[1]-ref_pred_v[1]);
+                              + fabs(yv[0]-ref_pred_v[0]) + fabs(yv[1]-ref_pred_v[1])
+                              + fabs(yvd[0]-ref_pred_v[0]) + fabs(yvd[1]-ref_pred_v[1])
+                              + fabs(ah[0]-ref_pred_h[0]) + fabs(ah[1]-ref_pred_h[1]) + fabs(ah[2]-ref_pred_h[2])
+                              + fabs(ahd[0]-ref_pred_h[0]) + fabs(ahd[1]-ref_pred_h[1]) + fabs(ahd[2]-ref_pred_h[2]);
 
         /* Verify 1-byte corruption is rejected fail-closed AND preserves prior loaded state */
         FILE *fc = fopen(ckpt_path, "r+b");
@@ -385,10 +459,10 @@ int main(int argc, char **argv)
         bool state_preserved = ml_engine_get_active_model_host(0, rp_after) && rp_after.generation == rp.generation;
         double f_ms = 0.0, s_ms = 0.0;
         ml_engine_get_cost_model_ms(f_ms, s_ms);
-        printf("RESTART_IO ok_l=%d has_p=%d(gen=%d) has_v=%d(d=%dx%d) pred_err=%.2e corrupt_rej=%d preserved=%d cost_ms=(%.3f,%.3f)\n",
-               ok_l ? 1 : 0, has_p ? 1 : 0, rp.generation, has_v ? 1 : 0, rv.d_in, rv.d_out,
+        printf("RESTART_IO ok_l=%d has_p=%d(gen=%d) has_v=%d(d=%dx%d) has_h=%d pred_err=%.2e corrupt_rej=%d preserved=%d cost_ms=(%.3f,%.3f)\n",
+               ok_l ? 1 : 0, has_p ? 1 : 0, rp.generation, has_v ? 1 : 0, rv.d_in, rv.d_out, has_h ? 1 : 0,
                pred_err, corrupt_rejected ? 1 : 0, state_preserved ? 1 : 0, f_ms, s_ms);
-        if(!ok_l || !has_p || rp.generation != 2 || !has_v || rv.d_in != 4 || rv.d_out != 2 ||
+        if(!ok_l || !has_p || rp.generation != 2 || !has_v || rv.d_in != 4 || rv.d_out != 2 || !has_h ||
            !(pred_err < 1e-13) || !corrupt_rejected || !state_preserved) {
             local_rc = 14;
         }
@@ -464,8 +538,9 @@ def test_ml_engine_autodiff_and_async_training():
         assert "LOSS_REL_VS_ABS ok_a=1 ok_r=1" in r_run.stdout
         assert "BUDGET_REFUSE tiny_disp=0" in r_run.stdout
         assert "IDLE_SCHED disp=2 vec_done=1(@1) pot_done=1(@2)" in r_run.stdout
+        assert "EXT_ENGINE bk=1 sgd=1" in r_run.stdout and "rms=1" in r_run.stdout and "halo=1" in r_run.stdout
         assert "RANK_SYNC rank=1 gen=1 ok=1" in r_run.stdout
-        assert "RESTART_IO ok_l=1 has_p=1(gen=2) has_v=1(d=4x2)" in r_run.stdout
+        assert "RESTART_IO ok_l=1 has_p=1(gen=2) has_v=1(d=4x2) has_h=1" in r_run.stdout
         assert "corrupt_rej=1 preserved=1" in r_run.stdout
         assert "idle_disp=" in r_run.stdout and "idle_disp=0" not in r_run.stdout
         assert "budget_skips=1" in r_run.stdout

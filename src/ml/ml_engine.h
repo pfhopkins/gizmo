@@ -19,6 +19,8 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
+#include "ml_backend.h"
+#include "ml_halo_surrogate.h"
 #ifndef KOKKOS_INLINE_FUNCTION
 #define KOKKOS_INLINE_FUNCTION inline
 #endif
@@ -32,9 +34,10 @@ constexpr int ML_MLP_NPARAMS = (ML_MLP_H1 * ML_MLP_IN) + ML_MLP_H1
                              + (ML_MLP_H2 * ML_MLP_H1) + ML_MLP_H2
                              + ML_MLP_H2 + 1; /* 48 + 16 + 256 + 16 + 16 + 1 = 353 */
 
-constexpr int ML_ENGINE_MAX_SLOTS     = 16;   /* up to 16 concurrent persistent neural potentials (e.g. peaks) */
-constexpr int ML_ENGINE_MAX_VEC_SLOTS = 8;    /* up to 8 concurrent general vector/flux MLP slots (lazy-allocated) */
-constexpr int ML_ENGINE_MAX_SAMPLES   = 4096; /* bounded immutable sample ring capacity per training job */
+constexpr int ML_ENGINE_MAX_SLOTS      = 16;   /* up to 16 concurrent persistent neural potentials (e.g. peaks) */
+constexpr int ML_ENGINE_MAX_VEC_SLOTS  = 8;    /* up to 8 concurrent general vector/flux MLP slots (lazy-allocated) */
+constexpr int ML_ENGINE_MAX_HALO_SLOTS = 8;    /* up to 8 concurrent curl-free B-spline halo surrogates (lazy-allocated) */
+constexpr int ML_ENGINE_MAX_SAMPLES    = 4096; /* bounded immutable sample ring capacity per training job */
 
 constexpr int ML_VEC_MAX_IN     = 8;
 constexpr int ML_VEC_MAX_OUT    = 4;
@@ -45,8 +48,9 @@ constexpr int ML_VEC_MAX_PARAMS = (ML_VEC_H * ML_VEC_MAX_IN) + ML_VEC_H
 
 /* Model architecture tag (zero device vtables: dispatched by enum inside KOKKOS_INLINE_FUNCTION) */
 enum MlModelKind : int {
-    ML_MODEL_POTENTIAL_MLP = 0, /* conservative scalar potential Phi(u) -> (Phi, -grad Phi, -hess Phi) */
-    ML_MODEL_VECTOR_MLP    = 1  /* general D_in -> 16 -> 16 -> D_out smooth tanh vector/flux regressor */
+    ML_MODEL_POTENTIAL_MLP  = 0, /* conservative scalar potential Phi(u) -> (Phi, -grad Phi, -hess Phi) */
+    ML_MODEL_VECTOR_MLP     = 1, /* general D_in -> 16 -> 16 -> D_out smooth tanh vector/flux regressor */
+    ML_MODEL_HALO_SURROGATE = 2  /* curl-free 90-param C^2 cubic B-spline x real-harmonic (l=0,1,2) halo */
 };
 
 /* Pluggable per-sample loss normalization */
@@ -340,7 +344,8 @@ void ml_engine_enqueue_train_task(int slot_id,
                                   int n_adam_steps, double lr, double holdout_tol,
                                   bool warm_start,
                                   int loss_kind = ML_LOSS_HUBER_ABS,
-                                  double priority = 1.0);
+                                  double priority = 1.0,
+                                  int opt_kind = ML_OPT_ADAM);
 
 /* Enqueue a bounded general vector/flux MLP training task for vec_slot (0..ML_ENGINE_MAX_VEC_SLOTS-1). */
 void ml_engine_enqueue_vector_task(int vec_slot, int d_in, int d_out,
@@ -350,7 +355,16 @@ void ml_engine_enqueue_vector_task(int vec_slot, int d_in, int d_out,
                                    int n_adam_steps, double lr, double holdout_tol,
                                    bool warm_start,
                                    int loss_kind = ML_LOSS_HUBER_REL,
-                                   double priority = 1.0);
+                                   double priority = 1.0,
+                                   int opt_kind = ML_OPT_ADAM);
+
+/* Enqueue an async curl-free softening-halo surrogate fit for halo_slot (0..ML_ENGINE_MAX_HALO_SLOTS-1). */
+void ml_engine_enqueue_halo_task(int halo_slot,
+                                 const MLHaloSample *h_samples, int n_fit, int n_hold,
+                                 const double ctr[3], const double a0[3],
+                                 double r_min, double r_max,
+                                 double tol_a_med, double tol_a_p95,
+                                 double priority = 2.0);
 
 /* Dispatch at most one queued training task (highest priority+aging score across all model kinds)
  * onto the secondary stream if the training stream is free, the primary GPU execution space is idle,
@@ -364,7 +378,8 @@ bool ml_engine_submit_async_train(int slot_id,
                                   double r_scale, double a_scale,
                                   int n_adam_steps, double lr, double holdout_tol,
                                   bool warm_start,
-                                  int loss_kind = ML_LOSS_HUBER_ABS);
+                                  int loss_kind = ML_LOSS_HUBER_ABS,
+                                  int opt_kind = ML_OPT_ADAM);
 
 /* Submit an asynchronous on-device general vector-MLP training job for vec_slot (0..ML_ENGINE_MAX_VEC_SLOTS-1). */
 bool ml_engine_submit_async_vector_train(int vec_slot, int d_in, int d_out,
@@ -373,7 +388,15 @@ bool ml_engine_submit_async_vector_train(int vec_slot, int d_in, int d_out,
                                          const double y_mean[ML_VEC_MAX_OUT], const double y_scale[ML_VEC_MAX_OUT],
                                          int n_adam_steps, double lr, double holdout_tol,
                                          bool warm_start,
-                                         int loss_kind = ML_LOSS_HUBER_REL);
+                                         int loss_kind = ML_LOSS_HUBER_REL,
+                                         int opt_kind = ML_OPT_ADAM);
+
+/* Submit an asynchronous on-device curl-free halo surrogate fit on the secondary stream. */
+bool ml_engine_submit_async_halo_fit(int halo_slot,
+                                     const MLHaloSample *h_samples, int n_fit, int n_hold,
+                                     const double ctr[3], const double a0[3],
+                                     double r_min, double r_max,
+                                     double tol_a_med, double tol_a_p95);
 
 /* Non-blocking poll of the async training stream: if complete and holdout passed, swaps the
  * double-buffered model slot atomically and returns true. Never fences the primary stream! */
@@ -382,12 +405,14 @@ bool ml_engine_poll_and_publish(void);
 /* Blocking fence of the async training stream (used only in unit tests or explicit sync points). */
 void ml_engine_wait_for_train(void);
 
-/* Install an externally synchronized (e.g. MPI_Bcast'd) published model into slot_id on both
- * host mirror and device published view without blocking the primary stream. */
+/* Install externally synchronized (e.g. MPI_Bcast'd) published models for all 3 model families
+ * into both host mirror and device published view without blocking the primary stream. */
 void ml_engine_install_broadcast_model(int slot_id, const MLNeuralPotential &model);
+void ml_engine_install_broadcast_vector(int vec_slot, const MLVectorMLP &model);
+void ml_engine_install_broadcast_halo(int halo_slot, const MLHaloSurrogate &model);
 
-/* Versioned checksummed binary serialization of all valid published potential & vector models
- * for GIZMO restart continuity (fail-closed on magic/version/checksum mismatch). */
+/* Versioned checksummed binary serialization of all valid published potential, vector & halo models
+ * for GIZMO restart continuity (fail-closed on magic/version/checksum mismatch; supports v1 & v2). */
 bool ml_engine_save_state(FILE *fd);
 bool ml_engine_load_state(FILE *fd);
 
@@ -395,11 +420,14 @@ bool ml_engine_load_state(FILE *fd);
 void ml_engine_set_cost_model_ms(double fixed_ms, double step_ms);
 void ml_engine_get_cost_model_ms(double &fixed_ms, double &step_ms);
 
-/* Read-only access to the currently published active model slot on host or device. */
+/* Read-only access to the currently published active model slot on host or device (all 3 families). */
 bool ml_engine_get_active_model_host(int slot_id, MLNeuralPotential &out);
 bool ml_engine_get_active_vector_host(int vec_slot, MLVectorMLP &out);
+bool ml_engine_get_active_halo_host(int halo_slot, MLHaloSurrogate &out);
 #ifdef KOKKOS_CORE_HPP
 Kokkos::View<const MLNeuralPotential*, Kokkos::DefaultExecutionSpace> ml_engine_get_active_models_device(int &active_buf_out);
+Kokkos::View<const MLVectorMLP*,       Kokkos::DefaultExecutionSpace> ml_engine_get_active_vectors_device(int &active_buf_out);
+Kokkos::View<const MLHaloSurrogate*,   Kokkos::DefaultExecutionSpace> ml_engine_get_active_halos_device(int &active_buf_out);
 #endif
 
 /* Standalone exact-gradient self-tests (return max finite-difference discrepancies). */

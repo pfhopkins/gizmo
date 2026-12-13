@@ -41,80 +41,6 @@ static ml_arena::DeviceBuf1D<double>       g_dev_eval_a;
 static ml_arena::DeviceBuf1D<double>       g_dev_eval_T;
 static ml_arena::DeviceBuf1D<int>          g_dev_eval_ok;
 
-/* Evaluate the 36 active basis entries (4 active B-splines b0..b0+3 x 9 real harmonics)
- * for Phi and a = -grad Phi at displacement dx = x - ctr.
- * Outputs:
- *   phi_row[36]:   d(Phi)/d(c_{b0+k, m})
- *   ax_row[36]:    d(a_x)/d(c_{b0+k, m}) = -d(dPhi/dx)/d(c_{b0+k, m})
- *   ay_row[36], az_row[36]: similarly for y, z. */
-KOKKOS_INLINE_FUNCTION
-static bool ml_halo_eval_basis_rows(const double dx[3], double r_min, double r_max, double inv_log_ratio,
-                                    int &b0_out, double phi_row[36],
-                                    double ax_row[36], double ay_row[36], double az_row[36])
-{
-    const double x = dx[0], y = dx[1], z = dx[2];
-    const double r2 = x * x + y * y + z * z;
-    const double r = sqrt(r2);
-    if(!(r >= r_min && r <= r_max) || !(r > 1.0e-30)) {return false;}
-
-    const double inv_r = 1.0 / r;
-    const double inv_r2 = inv_r * inv_r;
-    const double inv_r3 = inv_r2 * inv_r;
-    const double n[3] = {x * inv_r, y * inv_r, z * inv_r};
-
-    const double s = log(r / r_min) * inv_log_ratio;
-    double w[4], ws[4], wss[4];
-    MLHaloSurrogate::eval_bspline_active(s, b0_out, w, ws, wss);
-    const double a_r = inv_log_ratio * inv_r;
-
-    const double p1[3] = {x, y, z};
-    const double q[5] = {x * y, y * z, z * x, x * x - y * y, 2.0 * z * z - x * x - y * y};
-    const double dq[5][3] = {
-        { y,  x,  0.0},
-        {0.0, z,  y  },
-        { z,  0.0, x },
-        { 2.0 * x, -2.0 * y, 0.0},
-        {-2.0 * x, -2.0 * y, 4.0 * z}
-    };
-
-    for(int k = 0; k < 4; k++) {
-        const double fk = w[k];
-        const double fr = a_r * ws[k];
-        const int base = k * ML_HALO_N_HARM;
-
-        /* m = 0 (l = 0): G = fk, Gr = fr */
-        phi_row[base + 0] = fk;
-        ax_row[base + 0]  = -(fr * n[0]);
-        ay_row[base + 0]  = -(fr * n[1]);
-        az_row[base + 0]  = -(fr * n[2]);
-
-        /* m = 1..3 (l = 1): G = fk / r, Gr = (r * fr - fk) / r^2 */
-        const double G1  = fk * inv_r;
-        const double Gr1 = (r * fr - fk) * inv_r2;
-        for(int m = 0; m < 3; m++) {
-            const int idx = base + 1 + m;
-            const double pm = p1[m];
-            phi_row[idx] = G1 * pm;
-            ax_row[idx]  = -(Gr1 * pm * n[0] + ((m == 0) ? G1 : 0.0));
-            ay_row[idx]  = -(Gr1 * pm * n[1] + ((m == 1) ? G1 : 0.0));
-            az_row[idx]  = -(Gr1 * pm * n[2] + ((m == 2) ? G1 : 0.0));
-        }
-
-        /* m = 4..8 (l = 2): G = fk / r^2, Gr = (r * fr - 2 * fk) / r^3 */
-        const double G2  = fk * inv_r2;
-        const double Gr2 = (r * fr - 2.0 * fk) * inv_r3;
-        for(int m = 0; m < 5; m++) {
-            const int idx = base + 4 + m;
-            const double qm = q[m];
-            phi_row[idx] = G2 * qm;
-            ax_row[idx]  = -(Gr2 * qm * n[0] + G2 * dq[m][0]);
-            ay_row[idx]  = -(Gr2 * qm * n[1] + G2 * dq[m][1]);
-            az_row[idx]  = -(Gr2 * qm * n[2] + G2 * dq[m][2]);
-        }
-    }
-    return true;
-}
-
 } /* anonymous namespace */
 
 void ml_halo_surrogate_release_device_pools(void)
@@ -186,6 +112,7 @@ bool ml_halo_surrogate_fit_and_validate(const MLHaloSample *h_samples, int n_fit
     g_dev_hold_p.ensure(n_hold, "ml_halo_hold_p_d", "ml_halo_hold_p_h");
 
     ExecSpace exec;
+    GIZMO_GPU_ENSURE_ALL_FRESH();
     memcpy(g_dev_samples.h.data(), h_samples, (size_t)n_tot * sizeof(MLHaloSample));
     Kokkos::deep_copy(exec, Kokkos::subview(g_dev_samples.d, Kokkos::make_pair(0, n_tot)),
                       Kokkos::subview(g_dev_samples.h, Kokkos::make_pair(0, n_tot)));
@@ -222,7 +149,7 @@ bool ml_halo_surrogate_fit_and_validate(const MLHaloSample *h_samples, int n_fit
             Kokkos::single(Kokkos::PerTeam(team), [&]() {
                 const MLHaloSample s = d_samps(k);
                 int b0 = 0;
-                const bool ok_r = ml_halo_eval_basis_rows(s.dx, r_min, r_max, inv_log_ratio, b0, phi_r, ax_r, ay_r, az_r);
+                const bool ok_r = MLHaloSurrogate::eval_basis_rows(s.dx, r_min, r_max, inv_log_ratio, b0, phi_r, ax_r, ay_r, az_r);
                 const double sw = (s.weight > 0.0) ? s.weight : 1.0;
                 const double ax_t = s.a[0] - a0x;
                 const double ay_t = s.a[1] - a0y;
@@ -391,6 +318,7 @@ void ml_halo_surrogate_eval_batch_device(const MLHaloSurrogate &model,
     g_dev_eval_ok.ensure(n_pts, "ml_halo_eval_ok_d", "ml_halo_eval_ok_h");
 
     ExecSpace exec;
+    GIZMO_GPU_ENSURE_ALL_FRESH();
     memcpy(g_dev_eval_dx.h.data(), h_dx_flat, (size_t)(3 * n_pts) * sizeof(double));
     Kokkos::deep_copy(exec, Kokkos::subview(g_dev_eval_dx.d, Kokkos::make_pair(0, 3 * n_pts)),
                       Kokkos::subview(g_dev_eval_dx.h, Kokkos::make_pair(0, 3 * n_pts)));

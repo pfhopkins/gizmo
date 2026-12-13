@@ -21,6 +21,7 @@
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
 #include "../declarations/gpu_dispatch_templates.h"
+#include "ml_solvers.h"
 #include "ml_engine.h"
 
 #if defined(ML_SHARED_FIELD_PATCHES) || defined(ML_SFP_SPARSE_POISSON) || defined(ML_DEEP_ORBIT) || defined(ML_NEURAL_POTENTIAL) || defined(ML_NBODY_ACCELERATION)
@@ -34,8 +35,12 @@ using TeamMember = TeamPolicy::member_type;
 /* Persistent engine state (initialized lazily, drained & freed before Kokkos::finalize) */
 static bool       g_inited = false;
 static ExecSpace *g_train_space = nullptr;
+static GizmoGpuEvent g_train_start_event;
 static GizmoGpuEvent g_train_event;
 static bool       g_event_created = false;
+static bool       g_start_event_created = false;
+static bool       g_start_event_recorded = false;
+static bool       g_end_event_recorded = false;
 static GizmoGpuEvent g_primary_idle_event;
 static bool       g_primary_event_created = false;
 static bool       g_job_inflight = false;
@@ -58,6 +63,7 @@ struct MlQueuedTask
     double lr = 0.012;
     double holdout_tol = 0.75;
     int    loss_kind = ML_LOSS_HUBER_ABS;
+    int    opt_kind = ML_OPT_ADAM;
     double priority = 1.0;
     bool   warm_start = false;
     bool   orig_warm_start = false;
@@ -80,13 +86,31 @@ struct MlQueuedVecTask
     double lr = 0.012;
     double holdout_tol = 0.25;
     int    loss_kind = ML_LOSS_HUBER_REL;
+    int    opt_kind = ML_OPT_ADAM;
     double priority = 1.0;
     bool   warm_start = false;
     bool   orig_warm_start = false;
     bool   is_continuation = false;
 };
-static MlQueuedTask    g_queued_tasks[ML_ENGINE_MAX_SLOTS];
-static MlQueuedVecTask g_queued_vec_tasks[ML_ENGINE_MAX_VEC_SLOTS];
+struct MlQueuedHaloTask
+{
+    bool valid = false;
+    uint64_t task_id = 0;
+    std::vector<MLHaloSample> samples;
+    int    n_fit = 0;
+    int    n_hold = 0;
+    double ctr[3] = {0,0,0};
+    double a0[3] = {0,0,0};
+    double r_min = 0.2;
+    double r_max = 4.0;
+    double tol_a_med = 0.03;
+    double tol_a_p95 = 0.08;
+    int    age_dispatches = 0;
+    double priority = 2.0;
+};
+static MlQueuedTask     g_queued_tasks[ML_ENGINE_MAX_SLOTS];
+static MlQueuedVecTask  g_queued_vec_tasks[ML_ENGINE_MAX_VEC_SLOTS];
+static MlQueuedHaloTask g_queued_halo_tasks[ML_ENGINE_MAX_HALO_SLOTS];
 static uint64_t     g_next_task_id = 1;
 static uint64_t     g_loaded_task_id = 0;
 static int          g_loaded_n_use = 0;
@@ -101,9 +125,9 @@ static double g_phase_dur_ms[ML_IDLE_N_PHASES][ML_PHASE_HIST] = {{0}};
 static int    g_phase_dur_cnt[ML_IDLE_N_PHASES] = {0};
 static double g_est_fixed_ms = 0.25; /* conservative H2D + holdout/publish overhead */
 static double g_est_step_ms  = 0.15; /* conservative per-Adam-step cost on 16 SMs */
-static double g_pending_submit_t = 0.0;
 static int    g_pending_n_steps  = 0;
 static int    g_pending_nsamp    = 0;
+static int    g_pending_opt_kind = ML_OPT_ADAM;
 static bool   g_pending_cost_recorded = false;
 
 /* Pending job metadata for per-slot atomic double-buffered publication */
@@ -112,7 +136,11 @@ static int        g_pending_slot = -1;
 static int        g_pending_buf  = 1;
 static int        g_active_buf[ML_ENGINE_MAX_SLOTS] = {0};
 static int        g_active_vec_buf[ML_ENGINE_MAX_VEC_SLOTS] = {0};
+static int        g_active_halo_buf[ML_ENGINE_MAX_HALO_SLOTS] = {0};
 static double     g_pending_holdout_tol = 0.25;
+static double     g_pending_halo_tol_p95 = 0.08;
+static int        g_pending_halo_nhold = 0;
+static MLHaloSurrogate g_pending_halo_meta{};
 static double     g_pending_ctr[3] = {0.0, 0.0, 0.0};
 static double     g_pending_rscale = 0.0;
 static uint64_t   g_pending_task_id = 0;
@@ -122,11 +150,13 @@ static bool       g_job_completed_sync = false;
 /* Per-slot candidate tracking (committed only after finite completion!) */
 static int        g_cand_initialized[ML_ENGINE_MAX_SLOTS] = {0};
 static int        g_cand_buf[ML_ENGINE_MAX_SLOTS] = {0};
+static int        g_cand_opt_kind[ML_ENGINE_MAX_SLOTS] = {0};
 static uint64_t   g_cand_task_id[ML_ENGINE_MAX_SLOTS] = {0};
 static double     g_cand_ctr[ML_ENGINE_MAX_SLOTS][3] = {{0}};
 static double     g_cand_rscale[ML_ENGINE_MAX_SLOTS] = {0};
 static int        g_vec_cand_initialized[ML_ENGINE_MAX_VEC_SLOTS] = {0};
 static int        g_vec_cand_buf[ML_ENGINE_MAX_VEC_SLOTS] = {0};
+static int        g_vec_cand_opt_kind[ML_ENGINE_MAX_VEC_SLOTS] = {0};
 static uint64_t   g_vec_cand_task_id[ML_ENGINE_MAX_VEC_SLOTS] = {0};
 
 constexpr int ML_ENG_N_TEAMS = 16; /* multi-SM sample-parallel teams for gradient reduction */
@@ -157,6 +187,25 @@ static Kokkos::View<int*, ExecSpace>                        g_dev_vec_adam_t;
 static Kokkos::View<MLVectorMLP*, GIZMO_KOKKOS_PINNED_HOST_SPACE>    g_host_vec_mirror;
 static Kokkos::View<MLVectorSample*, GIZMO_KOKKOS_PINNED_HOST_SPACE> g_host_vec_samples_stage;
 static Kokkos::View<MLVectorMLP, GIZMO_KOKKOS_PINNED_HOST_SPACE>     g_host_vec_init_stage;
+
+/* Lazy-allocated bounded pools for ML_MODEL_HALO_SURROGATE (zero bytes unless halo tasks run) */
+static bool g_halo_pools_inited = false;
+static Kokkos::View<MLHaloSurrogate*, ExecSpace>  g_dev_halo_published;
+static Kokkos::View<MLHaloSample*, ExecSpace>     g_dev_halo_samples;
+static Kokkos::View<double*, ExecSpace>           g_dev_halo_A;
+static Kokkos::View<double*, ExecSpace>           g_dev_halo_b;
+static Kokkos::View<double*, ExecSpace>           g_dev_halo_y;
+static Kokkos::View<double*, ExecSpace>           g_dev_halo_rot;
+static Kokkos::View<double*, ExecSpace>           g_dev_halo_coef;
+static Kokkos::View<int*, ExecSpace>              g_dev_halo_ok;
+static Kokkos::View<double*, ExecSpace>           g_dev_halo_ha;
+static Kokkos::View<double*, ExecSpace>           g_dev_halo_hp;
+static Kokkos::View<MLHaloSurrogate*, GIZMO_KOKKOS_PINNED_HOST_SPACE> g_host_halo_mirror;
+static Kokkos::View<MLHaloSample*, GIZMO_KOKKOS_PINNED_HOST_SPACE>    g_host_halo_samples_stage;
+static Kokkos::View<int*, GIZMO_KOKKOS_PINNED_HOST_SPACE>             g_host_halo_ok;
+static Kokkos::View<double*, GIZMO_KOKKOS_PINNED_HOST_SPACE>          g_host_halo_coef;
+static Kokkos::View<double*, GIZMO_KOKKOS_PINNED_HOST_SPACE>          g_host_halo_ha;
+static Kokkos::View<double*, GIZMO_KOKKOS_PINNED_HOST_SPACE>          g_host_halo_hp;
 
 /* Telemetry */
 static long long g_stat_jobs_submitted = 0;
@@ -446,6 +495,39 @@ static void ml_engine_init_vec_pools(void)
     g_vec_pools_inited = true;
 }
 
+static void ml_engine_init_halo_pools(void)
+{
+    if(g_halo_pools_inited) {return;}
+    g_dev_halo_published      = Kokkos::View<MLHaloSurrogate*, ExecSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_eng_halo_pub"), ML_ENGINE_MAX_HALO_SLOTS);
+    g_dev_halo_samples        = Kokkos::View<MLHaloSample*, ExecSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_eng_halo_samps"), ML_ENGINE_MAX_SAMPLES);
+    g_dev_halo_A              = Kokkos::View<double*, ExecSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_eng_halo_A"), ML_HALO_N_PARAM * ML_HALO_N_PARAM);
+    g_dev_halo_b              = Kokkos::View<double*, ExecSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_eng_halo_b"), ML_HALO_N_PARAM);
+    g_dev_halo_y              = Kokkos::View<double*, ExecSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_eng_halo_y"), ML_HALO_N_PARAM);
+    g_dev_halo_rot            = Kokkos::View<double*, ExecSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_eng_halo_rot"), 4);
+    g_dev_halo_coef           = Kokkos::View<double*, ExecSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_eng_halo_coef"), ML_HALO_N_PARAM);
+    g_dev_halo_ok             = Kokkos::View<int*, ExecSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_eng_halo_ok"), 2);
+    g_dev_halo_ha             = Kokkos::View<double*, ExecSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_eng_halo_ha"), ML_ENGINE_MAX_SAMPLES);
+    g_dev_halo_hp             = Kokkos::View<double*, ExecSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_eng_halo_hp"), ML_ENGINE_MAX_SAMPLES);
+    g_host_halo_mirror        = Kokkos::View<MLHaloSurrogate*, GIZMO_KOKKOS_PINNED_HOST_SPACE>("ml_eng_halo_mirror", ML_ENGINE_MAX_HALO_SLOTS);
+    g_host_halo_samples_stage = Kokkos::View<MLHaloSample*, GIZMO_KOKKOS_PINNED_HOST_SPACE>("ml_eng_halo_samps_h", ML_ENGINE_MAX_SAMPLES);
+    g_host_halo_ok            = Kokkos::View<int*, GIZMO_KOKKOS_PINNED_HOST_SPACE>("ml_eng_halo_ok_h", 2);
+    g_host_halo_coef          = Kokkos::View<double*, GIZMO_KOKKOS_PINNED_HOST_SPACE>("ml_eng_halo_coef_h", ML_HALO_N_PARAM);
+    g_host_halo_ha            = Kokkos::View<double*, GIZMO_KOKKOS_PINNED_HOST_SPACE>("ml_eng_halo_ha_h", ML_ENGINE_MAX_SAMPLES);
+    g_host_halo_hp            = Kokkos::View<double*, GIZMO_KOKKOS_PINNED_HOST_SPACE>("ml_eng_halo_hp_h", ML_ENGINE_MAX_SAMPLES);
+    for(int s = 0; s < ML_ENGINE_MAX_HALO_SLOTS; s++) {
+        MLHaloSurrogate empty{};
+        g_host_halo_mirror(s) = empty;
+        g_active_halo_buf[s] = 0;
+    }
+    if(g_train_space) {
+        Kokkos::deep_copy(*g_train_space, g_dev_halo_published, g_host_halo_mirror);
+        g_train_space->fence();
+    } else {
+        Kokkos::deep_copy(g_dev_halo_published, g_host_halo_mirror);
+    }
+    g_halo_pools_inited = true;
+}
+
 static double ml_phase_p25_ms(int phase_id)
 {
     if(phase_id < 0 || phase_id >= ML_IDLE_N_PHASES) {return 0.0;}
@@ -473,7 +555,10 @@ void ml_engine_init(void)
         g_train_space = new ExecSpace();
     }
     timing_breakdown_register_instance(*g_train_space);
-    g_event_created = (g_train_event.create() == 0);
+    g_event_created = (g_train_event.create_timed() == 0);
+    if(!g_event_created) {g_event_created = (g_train_event.create() == 0);}
+    g_start_event_created = (g_train_start_event.create_timed() == 0);
+    g_start_event_recorded = false;
 
     g_dev_models         = Kokkos::View<MLNeuralPotential*[2], ExecSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_eng_models"), ML_ENGINE_MAX_SLOTS);
     g_dev_published      = Kokkos::View<MLNeuralPotential*, ExecSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_eng_published"), ML_ENGINE_MAX_SLOTS);
@@ -532,9 +617,12 @@ void ml_engine_release_device_pools(void)
     if(!g_inited) {return;}
     if(g_train_space) {g_train_space->fence();}
     if(g_event_created) {g_train_event.destroy(); g_event_created = false;}
+    if(g_start_event_created) {g_train_start_event.destroy(); g_start_event_created = false;}
+    g_start_event_recorded = false;
     if(g_primary_event_created) {g_primary_idle_event.destroy(); g_primary_event_created = false;}
     for(int s = 0; s < ML_ENGINE_MAX_SLOTS; s++) {g_queued_tasks[s].valid = false; g_queued_tasks[s].task_id = 0; g_queued_tasks[s].samples.clear();}
     for(int s = 0; s < ML_ENGINE_MAX_VEC_SLOTS; s++) {g_queued_vec_tasks[s].valid = false; g_queued_vec_tasks[s].task_id = 0; g_queued_vec_tasks[s].samples.clear();}
+    for(int s = 0; s < ML_ENGINE_MAX_HALO_SLOTS; s++) {g_queued_halo_tasks[s].valid = false; g_queued_halo_tasks[s].task_id = 0; g_queued_halo_tasks[s].samples.clear();}
     g_loaded_task_id = 0;
     g_loaded_n_use = 0;
     g_loaded_vec_task_id = 0;
@@ -567,6 +655,25 @@ void ml_engine_release_device_pools(void)
         g_host_vec_samples_stage = Kokkos::View<MLVectorSample*, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
         g_host_vec_init_stage    = Kokkos::View<MLVectorMLP, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
         g_vec_pools_inited = false;
+    }
+    if(g_halo_pools_inited) {
+        g_dev_halo_published      = Kokkos::View<MLHaloSurrogate*, ExecSpace>();
+        g_dev_halo_samples        = Kokkos::View<MLHaloSample*, ExecSpace>();
+        g_dev_halo_A              = Kokkos::View<double*, ExecSpace>();
+        g_dev_halo_b              = Kokkos::View<double*, ExecSpace>();
+        g_dev_halo_y              = Kokkos::View<double*, ExecSpace>();
+        g_dev_halo_rot            = Kokkos::View<double*, ExecSpace>();
+        g_dev_halo_coef           = Kokkos::View<double*, ExecSpace>();
+        g_dev_halo_ok             = Kokkos::View<int*, ExecSpace>();
+        g_dev_halo_ha             = Kokkos::View<double*, ExecSpace>();
+        g_dev_halo_hp             = Kokkos::View<double*, ExecSpace>();
+        g_host_halo_mirror        = Kokkos::View<MLHaloSurrogate*, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
+        g_host_halo_samples_stage = Kokkos::View<MLHaloSample*, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
+        g_host_halo_ok            = Kokkos::View<int*, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
+        g_host_halo_coef          = Kokkos::View<double*, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
+        g_host_halo_ha            = Kokkos::View<double*, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
+        g_host_halo_hp            = Kokkos::View<double*, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
+        g_halo_pools_inited = false;
     }
     g_inited = false;
 }
@@ -613,7 +720,7 @@ void ml_engine_enqueue_train_task(int slot_id,
                                   const double ctr[3], const double v_ctr[3], const double a0[3],
                                   double r_scale, double a_scale,
                                   int n_adam_steps, double lr, double holdout_tol,
-                                  bool warm_start, int loss_kind, double priority)
+                                  bool warm_start, int loss_kind, double priority, int opt_kind)
 {
     if(slot_id < 0 || slot_id >= ML_ENGINE_MAX_SLOTS || !h_samples || n_samples < 16 || n_adam_steps <= 0) {return;}
     const int n_use = std::min(n_samples, ML_ENGINE_MAX_SAMPLES);
@@ -629,6 +736,7 @@ void ml_engine_enqueue_train_task(int slot_id,
     qt.lr = lr;
     qt.holdout_tol = holdout_tol;
     qt.loss_kind = loss_kind;
+    qt.opt_kind = opt_kind;
     qt.priority = (std::isfinite(priority) && priority > 0.0) ? priority : 1.0;
     qt.warm_start = warm_start;
     qt.orig_warm_start = warm_start;
@@ -642,7 +750,7 @@ void ml_engine_enqueue_vector_task(int vec_slot, int d_in, int d_out,
                                    const double x_mean[ML_VEC_MAX_IN], const double x_scale[ML_VEC_MAX_IN],
                                    const double y_mean[ML_VEC_MAX_OUT], const double y_scale[ML_VEC_MAX_OUT],
                                    int n_adam_steps, double lr, double holdout_tol,
-                                   bool warm_start, int loss_kind, double priority)
+                                   bool warm_start, int loss_kind, double priority, int opt_kind)
 {
     if(vec_slot < 0 || vec_slot >= ML_ENGINE_MAX_VEC_SLOTS || !h_samples || n_samples < 16 || n_adam_steps <= 0) {return;}
     if(d_in < 1 || d_in > ML_VEC_MAX_IN || d_out < 1 || d_out > ML_VEC_MAX_OUT) {return;}
@@ -660,10 +768,39 @@ void ml_engine_enqueue_vector_task(int vec_slot, int d_in, int d_out,
     qt.lr = lr;
     qt.holdout_tol = holdout_tol;
     qt.loss_kind = loss_kind;
+    qt.opt_kind = opt_kind;
     qt.priority = (std::isfinite(priority) && priority > 0.0) ? priority : 1.0;
     qt.warm_start = warm_start;
     qt.orig_warm_start = warm_start;
     qt.is_continuation = false;
+    qt.task_id = ++g_next_task_id;
+    qt.valid = true;
+}
+
+void ml_engine_enqueue_halo_task(int halo_slot,
+                                 const MLHaloSample *h_samples, int n_fit, int n_hold,
+                                 const double ctr[3], const double a0[3],
+                                 double r_min, double r_max,
+                                 double tol_a_med, double tol_a_p95,
+                                 double priority)
+{
+    if(halo_slot < 0 || halo_slot >= ML_ENGINE_MAX_HALO_SLOTS || !h_samples || n_fit < 32 || n_hold < 8) {return;}
+    if(!(r_min > 1.0e-30) || !(r_max > r_min * 1.05)) {return;}
+    /* Fail closed on over-capacity input instead of silently truncating holdout samples (Codex P0-1). */
+    if(n_fit > ML_ENGINE_MAX_SAMPLES - n_hold) {return;}
+    const int n_tot = n_fit + n_hold;
+    MlQueuedHaloTask &qt = g_queued_halo_tasks[halo_slot];
+    const int preserved_age = qt.valid ? qt.age_dispatches : 0;
+    qt.samples.assign(h_samples, h_samples + n_tot);
+    qt.n_fit = n_fit;
+    qt.n_hold = n_hold;
+    for(int d = 0; d < 3; d++) {qt.ctr[d] = ctr ? ctr[d] : 0.0; qt.a0[d] = a0 ? a0[d] : 0.0;}
+    qt.r_min = r_min;
+    qt.r_max = r_max;
+    qt.tol_a_med = tol_a_med;
+    qt.tol_a_p95 = tol_a_p95;
+    qt.age_dispatches = preserved_age;
+    qt.priority = (std::isfinite(priority) && priority > 0.0) ? priority : 2.0;
     qt.task_id = ++g_next_task_id;
     qt.valid = true;
 }
@@ -673,7 +810,7 @@ static bool ml_engine_submit_async_train_impl(int slot_id,
                                               const double ctr[3], const double v_ctr[3], const double a0[3],
                                               double r_scale, double a_scale,
                                               int n_adam_steps, double lr, double holdout_tol,
-                                              bool warm_start, int loss_kind, uint64_t task_id,
+                                              bool warm_start, int loss_kind, int opt_kind, uint64_t task_id,
                                               bool is_final_chunk, bool is_continuation, bool orig_warm_start);
 
 static bool ml_engine_submit_async_vector_impl(int vec_slot, int d_in, int d_out,
@@ -681,59 +818,73 @@ static bool ml_engine_submit_async_vector_impl(int vec_slot, int d_in, int d_out
                                                const double x_mean[ML_VEC_MAX_IN], const double x_scale[ML_VEC_MAX_IN],
                                                const double y_mean[ML_VEC_MAX_OUT], const double y_scale[ML_VEC_MAX_OUT],
                                                int n_adam_steps, double lr, double holdout_tol,
-                                               bool warm_start, int loss_kind, uint64_t task_id,
+                                               bool warm_start, int loss_kind, int opt_kind, uint64_t task_id,
                                                bool is_final_chunk, bool is_continuation, bool orig_warm_start);
+
+static bool ml_engine_submit_async_halo_impl(int halo_slot,
+                                             const MLHaloSample *h_samples, int n_fit, int n_hold,
+                                             const double ctr[3], const double a0[3],
+                                             double r_min, double r_max,
+                                             double tol_a_med, double tol_a_p95, uint64_t task_id);
 
 bool ml_engine_dispatch_idle_tasks(int phase_id)
 {
     ml_engine_poll_and_publish();
     if(g_job_inflight) {return false;}
 
-    /* Priority + aging selection across ALL queued tasks (both potential MLP and vector MLP). */
+    /* Priority + aging selection across ALL queued tasks with per-family admission budgeting
+     * (Codex P1-1): estimate each task's full minimum cost (whole fit for halo, >=1 step for MLP)
+     * and pick the highest-scoring task that FITS the phase's conservative p25 duration budget. */
+    const int phase_cap = (phase_id == ML_IDLE_PHASE_TREEWAIT) ? 12
+                        : ((phase_id == ML_IDLE_PHASE_TIMESTEP) ? 20 : 60);
+    const bool has_dur_budget = (phase_id != ML_IDLE_PHASE_EXPLICIT && phase_id >= 0 && phase_id < ML_IDLE_N_PHASES &&
+                                 g_phase_dur_cnt[phase_id] >= 4);
+    const bool is_cold_phase  = (phase_id != ML_IDLE_PHASE_EXPLICIT && phase_id >= 0 && phase_id < ML_IDLE_N_PHASES &&
+                                 g_phase_dur_cnt[phase_id] < 4);
+    const double avail_ms = has_dur_budget ? (0.60 * ml_phase_p25_ms(phase_id) - g_est_fixed_ms) : 1.0e9;
+    const int cold_cap = (phase_id == ML_IDLE_PHASE_TREEWAIT || phase_id == ML_IDLE_PHASE_TIMESTEP) ? 8 : 16;
+
     int pick_kind = -1;
     int pick_slot = -1;
+    int budget_cap = phase_cap;
     double best_score = -1.0;
+    bool any_queued = false;
+
     for(int s = 0; s < ML_ENGINE_MAX_SLOTS; s++) {
         if(!g_queued_tasks[s].valid) {continue;}
+        any_queued = true;
         const MlQueuedTask &qt = g_queued_tasks[s];
+        const double eff_step_ms = g_est_step_ms * std::max(1.0, (double)qt.samples.size() / 256.0);
+        if(has_dur_budget && avail_ms < eff_step_ms) {continue;}
+        const int cap = has_dur_budget ? std::min(phase_cap, std::max(1, (int)floor(avail_ms / eff_step_ms)))
+                      : (is_cold_phase ? std::min(phase_cap, cold_cap) : phase_cap);
         const double sc = qt.priority * (1.0 + 0.1 * (double)qt.age_dispatches) / (1.0 + 0.05 * (double)qt.steps_done);
-        if(sc > best_score) {best_score = sc; pick_kind = ML_MODEL_POTENTIAL_MLP; pick_slot = s;}
+        if(sc > best_score) {best_score = sc; pick_kind = ML_MODEL_POTENTIAL_MLP; pick_slot = s; budget_cap = cap;}
     }
     for(int s = 0; s < ML_ENGINE_MAX_VEC_SLOTS; s++) {
         if(!g_queued_vec_tasks[s].valid) {continue;}
+        any_queued = true;
         const MlQueuedVecTask &qt = g_queued_vec_tasks[s];
+        const double eff_step_ms = g_est_step_ms * 1.35 * std::max(1.0, (double)qt.samples.size() / 256.0);
+        if(has_dur_budget && avail_ms < eff_step_ms) {continue;}
+        const int cap = has_dur_budget ? std::min(phase_cap, std::max(1, (int)floor(avail_ms / eff_step_ms)))
+                      : (is_cold_phase ? std::min(phase_cap, cold_cap) : phase_cap);
         const double sc = qt.priority * (1.0 + 0.1 * (double)qt.age_dispatches) / (1.0 + 0.05 * (double)qt.steps_done);
-        if(sc > best_score) {best_score = sc; pick_kind = ML_MODEL_VECTOR_MLP; pick_slot = s;}
+        if(sc > best_score) {best_score = sc; pick_kind = ML_MODEL_VECTOR_MLP; pick_slot = s; budget_cap = cap;}
     }
-    if(pick_slot < 0) {return false;}
-
-    /* Conservative lower-quantile (p25) duration budgeting (Codex P0-1 & P1-3):
-     * scale per-step estimate by model kind and batch size; check budget & primary-stream
-     * idleness BEFORE any cold pool allocation so skipped dispatches do zero GPU work. */
-    const int pick_nsamp = (pick_kind == ML_MODEL_POTENTIAL_MLP)
-                         ? (int)g_queued_tasks[pick_slot].samples.size()
-                         : (int)g_queued_vec_tasks[pick_slot].samples.size();
-    const double kind_mult  = (pick_kind == ML_MODEL_VECTOR_MLP) ? 1.35 : 1.0;
-    const double batch_mult = std::max(1.0, (double)pick_nsamp / 256.0);
-    const double eff_step_ms = g_est_step_ms * kind_mult * batch_mult;
-
-    const int phase_cap = (phase_id == ML_IDLE_PHASE_TREEWAIT) ? 12
-                        : ((phase_id == ML_IDLE_PHASE_TIMESTEP) ? 20 : 60);
-    int budget_cap = phase_cap;
-    if(phase_id != ML_IDLE_PHASE_EXPLICIT && phase_id >= 0 && phase_id < ML_IDLE_N_PHASES) {
-        if(g_phase_dur_cnt[phase_id] >= 4) {
-            const double p25_ms = ml_phase_p25_ms(phase_id);
-            const double avail_ms = 0.60 * p25_ms - g_est_fixed_ms;
-            if(avail_ms < eff_step_ms) {
-                g_stat_budget_skips++;
-                return false;
-            }
-            const int by_dur = std::max(1, (int)floor(avail_ms / eff_step_ms));
-            budget_cap = std::min(phase_cap, by_dur);
-        } else {
-            const int cold_cap = (phase_id == ML_IDLE_PHASE_TREEWAIT || phase_id == ML_IDLE_PHASE_TIMESTEP) ? 8 : 16;
-            budget_cap = std::min(phase_cap, cold_cap);
-        }
+    for(int s = 0; s < ML_ENGINE_MAX_HALO_SLOTS; s++) {
+        if(!g_queued_halo_tasks[s].valid) {continue;}
+        any_queued = true;
+        const MlQueuedHaloTask &qt = g_queued_halo_tasks[s];
+        /* Whole-fit estimate for 90x90 assembly + Cholesky + holdout (not 1 MLP step!) */
+        const double halo_fit_ms = 0.35 + 0.004 * (double)(qt.n_fit + qt.n_hold);
+        if(has_dur_budget && avail_ms < halo_fit_ms) {continue;}
+        const double sc = qt.priority * (1.0 + 0.1 * (double)qt.age_dispatches);
+        if(sc > best_score) {best_score = sc; pick_kind = ML_MODEL_HALO_SURROGATE; pick_slot = s; budget_cap = 1;}
+    }
+    if(pick_slot < 0) {
+        if(any_queued && has_dur_budget) {g_stat_budget_skips++;}
+        return false;
     }
 
     /* Verify current primary GPU stream is idle (fail closed if event unavailable on GPU builds). */
@@ -768,7 +919,28 @@ bool ml_engine_dispatch_idle_tasks(int phase_id)
         ok = ml_engine_submit_async_train_impl(
             pick_slot, qt.samples.data(), (int)qt.samples.size(),
             qt.ctr, qt.v_ctr, qt.a0, qt.r_scale, qt.a_scale,
-            run_steps, qt.lr, qt.holdout_tol, qt.warm_start, qt.loss_kind,
+            run_steps, qt.lr, qt.holdout_tol, qt.warm_start, qt.loss_kind, qt.opt_kind,
+            qt.task_id, (rem_steps == 0), qt.is_continuation, qt.orig_warm_start);
+        if(ok) {
+            qt.steps_done += run_steps;
+            qt.age_dispatches = 0;
+            if(rem_steps > 0) {
+                qt.n_adam_steps = rem_steps;
+                qt.warm_start = false;
+                qt.is_continuation = true;
+            } else {
+                qt.valid = false;
+                qt.is_continuation = false;
+            }
+        }
+    } else if(pick_kind == ML_MODEL_VECTOR_MLP) {
+        MlQueuedVecTask &qt = g_queued_vec_tasks[pick_slot];
+        const int run_steps = std::max(1, std::min(qt.n_adam_steps, budget_cap));
+        const int rem_steps = qt.n_adam_steps - run_steps;
+        ok = ml_engine_submit_async_vector_impl(
+            pick_slot, qt.d_in, qt.d_out, qt.samples.data(), (int)qt.samples.size(),
+            qt.x_mean, qt.x_scale, qt.y_mean, qt.y_scale,
+            run_steps, qt.lr, qt.holdout_tol, qt.warm_start, qt.loss_kind, qt.opt_kind,
             qt.task_id, (rem_steps == 0), qt.is_continuation, qt.orig_warm_start);
         if(ok) {
             qt.steps_done += run_steps;
@@ -783,30 +955,18 @@ bool ml_engine_dispatch_idle_tasks(int phase_id)
             }
         }
     } else {
-        MlQueuedVecTask &qt = g_queued_vec_tasks[pick_slot];
-        const int run_steps = std::max(1, std::min(qt.n_adam_steps, budget_cap));
-        const int rem_steps = qt.n_adam_steps - run_steps;
-        ok = ml_engine_submit_async_vector_impl(
-            pick_slot, qt.d_in, qt.d_out, qt.samples.data(), (int)qt.samples.size(),
-            qt.x_mean, qt.x_scale, qt.y_mean, qt.y_scale,
-            run_steps, qt.lr, qt.holdout_tol, qt.warm_start, qt.loss_kind,
-            qt.task_id, (rem_steps == 0), qt.is_continuation, qt.orig_warm_start);
+        MlQueuedHaloTask &qt = g_queued_halo_tasks[pick_slot];
+        ok = ml_engine_submit_async_halo_impl(
+            pick_slot, qt.samples.data(), qt.n_fit, qt.n_hold,
+            qt.ctr, qt.a0, qt.r_min, qt.r_max, qt.tol_a_med, qt.tol_a_p95, qt.task_id);
         if(ok) {
-            qt.steps_done += run_steps;
             qt.age_dispatches = 0;
-            if(rem_steps > 0) {
-                qt.n_adam_steps = rem_steps;
-                qt.warm_start = false;
-                qt.is_continuation = true;
-            } else {
-                qt.valid = false;
-                qt.is_continuation = false;
-            }
+            qt.valid = false;
         }
     }
     if(ok) {
         g_stat_idle_dispatches++;
-        /* Age all waiting tasks so no lower-priority task can starve */
+        /* Age all waiting tasks across all 3 model families so no lower-priority task can starve */
         for(int s = 0; s < ML_ENGINE_MAX_SLOTS; s++) {
             if(g_queued_tasks[s].valid && !(pick_kind == ML_MODEL_POTENTIAL_MLP && s == pick_slot)) {
                 g_queued_tasks[s].age_dispatches++;
@@ -815,6 +975,11 @@ bool ml_engine_dispatch_idle_tasks(int phase_id)
         for(int s = 0; s < ML_ENGINE_MAX_VEC_SLOTS; s++) {
             if(g_queued_vec_tasks[s].valid && !(pick_kind == ML_MODEL_VECTOR_MLP && s == pick_slot)) {
                 g_queued_vec_tasks[s].age_dispatches++;
+            }
+        }
+        for(int s = 0; s < ML_ENGINE_MAX_HALO_SLOTS; s++) {
+            if(g_queued_halo_tasks[s].valid && !(pick_kind == ML_MODEL_HALO_SURROGATE && s == pick_slot)) {
+                g_queued_halo_tasks[s].age_dispatches++;
             }
         }
     }
@@ -844,29 +1009,95 @@ bool ml_engine_poll_and_publish(void)
             }
         }
     }
-#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
-    /* Avoid cross-stream WAR hazard (Codex P1-5): before overwriting g_dev_[vec_]published(slot)
-     * on a final passing chunk, confirm the primary GPU stream is idle; if busy, defer publish
-     * to the next poll without blocking. */
-    if(g_pending_final_chunk && g_host_holdout(1) > 0.5) {
-        if(!g_primary_event_created) {g_primary_event_created = (g_primary_idle_event.create() == 0);}
-        if(g_primary_event_created) {
-            ExecSpace primary_exec;
-            if(g_primary_idle_event.record(primary_exec) != 0 ||
-               g_primary_idle_event.query() != GIZMO_GPU_EVENT_COMPLETE) {
-                g_job_completed_sync = true; /* training already finished; retry publish next poll */
-                return false;
+    /* Stream-isolated GPU-event online cost calibration (Codex P1-1):
+     * consumes exact GizmoGpuEvent::elapsed_seconds() ONCE per completed job, immune to host work! */
+    if(!g_pending_cost_recorded && g_start_event_recorded && g_end_event_recorded && g_event_created &&
+       g_pending_kind != ML_MODEL_HALO_SURROGATE && g_pending_n_steps >= 4) {
+        g_pending_cost_recorded = true;
+        const double elapsed_sec = GizmoGpuEvent::elapsed_seconds(g_train_start_event, g_train_event);
+        if(elapsed_sec > 0.0) {
+            const double dt_ms = elapsed_sec * 1000.0;
+            const double kind_mult  = (g_pending_kind == ML_MODEL_VECTOR_MLP) ? 1.35 : 1.0;
+            const double batch_mult = std::max(1.0, (double)g_pending_nsamp / 256.0);
+            const double eff_steps  = (double)g_pending_n_steps * kind_mult * batch_mult;
+            if(dt_ms > g_est_fixed_ms && eff_steps > 0.0) {
+                const double obs = std::max(0.01, std::min(5.0, (dt_ms - g_est_fixed_ms) / eff_steps));
+                g_est_step_ms = 0.85 * g_est_step_ms + 0.15 * obs;
             }
+        }
+    }
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    /* Avoid cross-stream WAR hazard (Codex P0-2 / P1-5): fail closed if primary-stream event
+     * cannot be created/recorded, or if primary stream is still busy; defer publish without blocking. */
+    const bool might_publish = (g_pending_kind == ML_MODEL_HALO_SURROGATE)
+                             ? (g_halo_pools_inited && g_host_halo_ok(0) != 0 && g_host_halo_ok(1) == 0)
+                             : (g_pending_final_chunk && g_host_holdout(1) > 0.5);
+    if(might_publish) {
+        if(!g_primary_event_created) {g_primary_event_created = (g_primary_idle_event.create() == 0);}
+        if(!g_primary_event_created) {
+            g_job_completed_sync = true;
+            return false;
+        }
+        ExecSpace primary_exec;
+        if(g_primary_idle_event.record(primary_exec) != 0 ||
+           g_primary_idle_event.query() != GIZMO_GPU_EVENT_COMPLETE) {
+            g_job_completed_sync = true; /* training already finished; retry publish next poll */
+            return false;
         }
     }
 #endif
     g_job_inflight = false;
     g_job_completed_sync = false;
+    g_start_event_recorded = false;
+    g_end_event_recorded = false;
     const int kind = g_pending_kind;
     const int slot = g_pending_slot;
     const int dst_buf = g_pending_buf;
     const bool final_chunk = g_pending_final_chunk;
     g_pending_slot = -1;
+
+    if(kind == ML_MODEL_HALO_SURROGATE) {
+        if(slot < 0 || slot >= ML_ENGINE_MAX_HALO_SLOTS || !g_halo_pools_inited) {
+            g_stat_rejected_holdout++;
+            return false;
+        }
+        const int n_hold = g_pending_halo_nhold;
+        if(g_host_halo_ok(0) == 0 || g_host_halo_ok(1) != 0 || n_hold < 8) {
+            g_stat_rejected_holdout++;
+            return false;
+        }
+        std::vector<double> ha(g_host_halo_ha.data(), g_host_halo_ha.data() + n_hold);
+        std::vector<double> hp(g_host_halo_hp.data(), g_host_halo_hp.data() + n_hold);
+        std::sort(ha.begin(), ha.end());
+        std::sort(hp.begin(), hp.end());
+        const double a_med = ha[n_hold / 2];
+        const double a_p95 = ha[std::min(n_hold - 1, (int)(0.95 * (double)n_hold))];
+        const double p_med = hp[n_hold / 2];
+        const bool passed = std::isfinite(a_med) && std::isfinite(a_p95) && std::isfinite(p_med)
+                         && (a_med <= g_pending_holdout_tol) && (a_p95 <= g_pending_halo_tol_p95);
+        if(passed) {
+            MLHaloSurrogate pub = g_pending_halo_meta;
+            memcpy(pub.c, g_host_halo_coef.data(), (size_t)ML_HALO_N_PARAM * sizeof(double));
+            pub.holdout_a_med = a_med;
+            pub.holdout_a_p95 = a_p95;
+            pub.holdout_phi_med = p_med;
+            pub.valid = 1;
+            pub.generation = g_host_halo_mirror(slot).generation + 1;
+            g_host_halo_mirror(slot) = pub;
+            auto sub_host = Kokkos::subview(g_host_halo_mirror, slot);
+            auto sub_pub  = Kokkos::subview(g_dev_halo_published, slot);
+            if(g_train_space) {
+                Kokkos::deep_copy(*g_train_space, sub_pub, sub_host);
+                g_train_space->fence();
+            } else {
+                Kokkos::deep_copy(sub_pub, sub_host);
+            }
+            g_stat_published++;
+            return true;
+        }
+        g_stat_rejected_holdout++;
+        return false;
+    }
 
     if(kind == ML_MODEL_VECTOR_MLP) {
         if(!final_chunk) {
@@ -874,6 +1105,7 @@ bool ml_engine_poll_and_publish(void)
             if(slot >= 0 && slot < ML_ENGINE_MAX_VEC_SLOTS && finite_inter) {
                 g_vec_cand_initialized[slot] = 1;
                 g_vec_cand_buf[slot] = dst_buf;
+                g_vec_cand_opt_kind[slot] = g_pending_opt_kind;
                 g_vec_cand_task_id[slot] = g_pending_task_id;
             } else if(slot >= 0 && slot < ML_ENGINE_MAX_VEC_SLOTS) {
                 g_vec_cand_initialized[slot] = 0;
@@ -890,6 +1122,7 @@ bool ml_engine_poll_and_publish(void)
         if(slot >= 0 && slot < ML_ENGINE_MAX_VEC_SLOTS && finite_err) {
             g_vec_cand_initialized[slot] = 1;
             g_vec_cand_buf[slot] = dst_buf;
+            g_vec_cand_opt_kind[slot] = g_pending_opt_kind;
             g_vec_cand_task_id[slot] = g_pending_task_id;
         } else if(slot >= 0 && slot < ML_ENGINE_MAX_VEC_SLOTS) {
             g_vec_cand_initialized[slot] = 0;
@@ -923,6 +1156,7 @@ bool ml_engine_poll_and_publish(void)
         if(slot >= 0 && slot < ML_ENGINE_MAX_SLOTS && finite_inter) {
             g_cand_initialized[slot] = 1;
             g_cand_buf[slot] = dst_buf;
+            g_cand_opt_kind[slot] = g_pending_opt_kind;
             g_cand_task_id[slot] = g_pending_task_id;
             g_cand_ctr[slot][0] = g_pending_ctr[0];
             g_cand_ctr[slot][1] = g_pending_ctr[1];
@@ -945,6 +1179,7 @@ bool ml_engine_poll_and_publish(void)
         /* Commit candidate metadata only after verified finite completion */
         g_cand_initialized[slot] = 1;
         g_cand_buf[slot] = dst_buf;
+        g_cand_opt_kind[slot] = g_pending_opt_kind;
         g_cand_task_id[slot] = g_pending_task_id;
         g_cand_ctr[slot][0] = g_pending_ctr[0];
         g_cand_ctr[slot][1] = g_pending_ctr[1];
@@ -980,17 +1215,6 @@ void ml_engine_wait_for_train(void)
 {
     if(!g_inited || !g_job_inflight) {return;}
     if(g_train_space) {g_train_space->fence();}
-    if(!g_pending_cost_recorded && g_pending_n_steps >= 4 && g_pending_submit_t > 0.0) {
-        g_pending_cost_recorded = true;
-        const double dt_ms = (MPI_Wtime() - g_pending_submit_t) * 1000.0;
-        const double kind_mult  = (g_pending_kind == ML_MODEL_VECTOR_MLP) ? 1.35 : 1.0;
-        const double batch_mult = std::max(1.0, (double)g_pending_nsamp / 256.0);
-        const double eff_steps  = (double)g_pending_n_steps * kind_mult * batch_mult;
-        if(dt_ms > g_est_fixed_ms && eff_steps > 0.0) {
-            const double obs = std::max(0.01, std::min(5.0, (dt_ms - g_est_fixed_ms) / eff_steps));
-            g_est_step_ms = 0.85 * g_est_step_ms + 0.15 * obs;
-        }
-    }
     ml_engine_poll_and_publish();
 }
 
@@ -999,7 +1223,7 @@ bool ml_engine_submit_async_train(int slot_id,
                                   const double ctr[3], const double v_ctr[3], const double a0[3],
                                   double r_scale, double a_scale,
                                   int n_adam_steps, double lr, double holdout_tol,
-                                  bool warm_start, int loss_kind)
+                                  bool warm_start, int loss_kind, int opt_kind)
 {
     /* Validate inputs & confirm engine is not busy BEFORE superseding any queued continuation (Codex P1-4). */
     if(slot_id < 0 || slot_id >= ML_ENGINE_MAX_SLOTS || !h_samples || n_samples < 16 || n_adam_steps <= 0) {return false;}
@@ -1020,7 +1244,7 @@ bool ml_engine_submit_async_train(int slot_id,
     }
     return ml_engine_submit_async_train_impl(slot_id, h_samples, n_samples,
                                              ctr, v_ctr, a0, r_scale, a_scale,
-                                             n_adam_steps, lr, holdout_tol, warm_start, loss_kind,
+                                             n_adam_steps, lr, holdout_tol, warm_start, loss_kind, opt_kind,
                                              /*task_id=*/0ULL, /*is_final_chunk=*/true,
                                              /*is_continuation=*/false, /*orig_warm_start=*/warm_start);
 }
@@ -1030,7 +1254,7 @@ static bool ml_engine_submit_async_train_impl(int slot_id,
                                               const double ctr[3], const double v_ctr[3], const double a0[3],
                                               double r_scale, double a_scale,
                                               int n_adam_steps, double lr, double holdout_tol,
-                                              bool warm_start, int loss_kind, uint64_t task_id,
+                                              bool warm_start, int loss_kind, int opt_kind, uint64_t task_id,
                                               bool is_final_chunk, bool is_continuation, bool orig_warm_start)
 {
     if(!g_inited) {ml_engine_init();}
@@ -1055,9 +1279,9 @@ static bool ml_engine_submit_async_train_impl(int slot_id,
     g_pending_holdout_tol = holdout_tol;
     g_pending_task_id = task_id;
     g_pending_final_chunk = is_final_chunk;
-    g_pending_submit_t = MPI_Wtime();
     g_pending_n_steps  = n_adam_steps;
     g_pending_nsamp    = n_use;
+    g_pending_opt_kind = opt_kind;
     g_pending_cost_recorded = false;
 
     const double rs = (r_scale > 1.0e-30) ? r_scale : 1.0;
@@ -1097,10 +1321,14 @@ static bool ml_engine_submit_async_train_impl(int slot_id,
         const double r_ratio = rs / g_cand_rscale[slot_id];
         if(d_ctr < 0.5 * rs && r_ratio > 0.5 && r_ratio < 2.0) {
             continue_weights = true;
-            keep_adam = true;
+            keep_adam = (g_cand_opt_kind[slot_id] == opt_kind);
             init_from_buf = g_cand_buf[slot_id];
         }
     }
+    if(keep_adam && g_cand_opt_kind[slot_id] != opt_kind) {keep_adam = false;}
+
+    /* Record start event BEFORE H2D sample upload so elapsed_seconds covers full GPU job (Codex P1-3). */
+    g_start_event_recorded = (g_start_event_created && g_train_start_event.record(*g_train_space) == 0);
 
     /* Async H2D copy of immutable samples into persistent device ring
      * (skipped when continuing the exact same chunked idle task already resident on device!). */
@@ -1205,13 +1433,12 @@ static bool ml_engine_submit_async_train_impl(int slot_id,
                 double g_sum = 0.0;
                 for(int tid = 0; tid < n_teams; tid++) {g_sum += d_pgrad(tid, p);}
                 double w_cur = d_models(slot_id, dst_buf).w[p];
-                double g = g_sum * inv_ntr + weight_decay * w_cur;
-                if(g > 10.0) {g = 10.0;} else if(g < -10.0) {g = -10.0;}
-                const double m_new = beta1 * d_m(slot_id, p) + (1.0 - beta1) * g;
-                const double v_new = beta2 * d_v(slot_id, p) + (1.0 - beta2) * g * g;
-                d_m(slot_id, p) = m_new;
-                d_v(slot_id, p) = v_new;
-                d_models(slot_id, dst_buf).w[p] = w_cur - lr * (m_new * inv_b1) / (sqrt(v_new * inv_b2) + eps);
+                double m_cur = d_m(slot_id, p);
+                double v_cur = d_v(slot_id, p);
+                ml_optimizer_step_dev(opt_kind, w_cur, m_cur, v_cur, g_sum * inv_ntr, lr, weight_decay, inv_b1, inv_b2);
+                d_m(slot_id, p) = m_cur;
+                d_v(slot_id, p) = v_cur;
+                d_models(slot_id, dst_buf).w[p] = w_cur;
             });
             team.team_barrier();
             Kokkos::single(Kokkos::PerTeam(team), [&]() { d_t(slot_id) = t_step; });
@@ -1301,7 +1528,7 @@ bool ml_engine_submit_async_vector_train(int vec_slot, int d_in, int d_out,
                                          const double x_mean[ML_VEC_MAX_IN], const double x_scale[ML_VEC_MAX_IN],
                                          const double y_mean[ML_VEC_MAX_OUT], const double y_scale[ML_VEC_MAX_OUT],
                                          int n_adam_steps, double lr, double holdout_tol,
-                                         bool warm_start, int loss_kind)
+                                         bool warm_start, int loss_kind, int opt_kind)
 {
     /* Validate inputs & confirm engine is not busy BEFORE superseding any queued continuation (Codex P1-4). */
     if(vec_slot < 0 || vec_slot >= ML_ENGINE_MAX_VEC_SLOTS || !h_samples || n_samples < 16 || n_adam_steps <= 0) {return false;}
@@ -1323,7 +1550,7 @@ bool ml_engine_submit_async_vector_train(int vec_slot, int d_in, int d_out,
     }
     return ml_engine_submit_async_vector_impl(vec_slot, d_in, d_out, h_samples, n_samples,
                                               x_mean, x_scale, y_mean, y_scale,
-                                              n_adam_steps, lr, holdout_tol, warm_start, loss_kind,
+                                              n_adam_steps, lr, holdout_tol, warm_start, loss_kind, opt_kind,
                                               /*task_id=*/0ULL, /*is_final_chunk=*/true,
                                               /*is_continuation=*/false, /*orig_warm_start=*/warm_start);
 }
@@ -1333,7 +1560,7 @@ static bool ml_engine_submit_async_vector_impl(int vec_slot, int d_in, int d_out
                                                const double x_mean[ML_VEC_MAX_IN], const double x_scale[ML_VEC_MAX_IN],
                                                const double y_mean[ML_VEC_MAX_OUT], const double y_scale[ML_VEC_MAX_OUT],
                                                int n_adam_steps, double lr, double holdout_tol,
-                                               bool warm_start, int loss_kind, uint64_t task_id,
+                                               bool warm_start, int loss_kind, int opt_kind, uint64_t task_id,
                                                bool is_final_chunk, bool is_continuation, bool orig_warm_start)
 {
     if(!g_inited) {ml_engine_init();}
@@ -1370,9 +1597,9 @@ static bool ml_engine_submit_async_vector_impl(int vec_slot, int d_in, int d_out
     g_pending_holdout_tol = holdout_tol;
     g_pending_task_id = task_id;
     g_pending_final_chunk = is_final_chunk;
-    g_pending_submit_t = MPI_Wtime();
     g_pending_n_steps  = n_adam_steps;
     g_pending_nsamp    = n_use;
+    g_pending_opt_kind = opt_kind;
     g_pending_cost_recorded = false;
 
     /* Warm-start requires BOTH matching (d_in, d_out) AND matching normalization frame (Codex P1-3). */
@@ -1406,8 +1633,12 @@ static bool ml_engine_submit_async_vector_impl(int vec_slot, int d_in, int d_out
     } else if(warm_start && shape_match_pub) {
         continue_weights = true;
         init_from_buf = src_buf;
-        keep_adam = (g_vec_cand_initialized[vec_slot] && g_vec_cand_buf[vec_slot] == src_buf);
+        keep_adam = (g_vec_cand_initialized[vec_slot] && g_vec_cand_buf[vec_slot] == src_buf &&
+                     g_vec_cand_opt_kind[vec_slot] == opt_kind);
     }
+    if(keep_adam && g_vec_cand_opt_kind[vec_slot] != opt_kind) {keep_adam = false;}
+
+    g_start_event_recorded = (g_start_event_created && g_train_start_event.record(*g_train_space) == 0);
 
     if(task_id == 0ULL || task_id != g_loaded_vec_task_id || n_use != g_loaded_vec_n_use) {
         memcpy(g_host_vec_samples_stage.data(), h_samples, (size_t)n_use * sizeof(MLVectorSample));
@@ -1502,13 +1733,12 @@ static bool ml_engine_submit_async_vector_impl(int vec_slot, int d_in, int d_out
                 double g_sum = 0.0;
                 for(int tid = 0; tid < n_teams; tid++) {g_sum += d_pgrad(tid, p);}
                 double w_cur = d_models(vec_slot, dst_buf).w[p];
-                double g = g_sum * inv_ntr + weight_decay * w_cur;
-                if(g > 10.0) {g = 10.0;} else if(g < -10.0) {g = -10.0;}
-                const double m_new = beta1 * d_m(vec_slot, p) + (1.0 - beta1) * g;
-                const double v_new = beta2 * d_v(vec_slot, p) + (1.0 - beta2) * g * g;
-                d_m(vec_slot, p) = m_new;
-                d_v(vec_slot, p) = v_new;
-                d_models(vec_slot, dst_buf).w[p] = w_cur - lr * (m_new * inv_b1) / (sqrt(v_new * inv_b2) + eps);
+                double m_cur = d_m(vec_slot, p);
+                double v_cur = d_v(vec_slot, p);
+                ml_optimizer_step_dev(opt_kind, w_cur, m_cur, v_cur, g_sum * inv_ntr, lr, weight_decay, inv_b1, inv_b2);
+                d_m(vec_slot, p) = m_cur;
+                d_v(vec_slot, p) = v_cur;
+                d_models(vec_slot, dst_buf).w[p] = w_cur;
             });
             team.team_barrier();
             Kokkos::single(Kokkos::PerTeam(team), [&]() { d_t(vec_slot) = t_step; });
@@ -1578,14 +1808,233 @@ static bool ml_engine_submit_async_vector_impl(int vec_slot, int d_in, int d_out
     }
 
     if(g_event_created && g_train_event.record(*g_train_space) == 0) {
+        g_end_event_recorded = true;
         g_job_completed_sync = false;
     } else {
+        g_end_event_recorded = false;
         g_train_space->fence();
         g_job_completed_sync = true;
     }
     g_job_inflight = true;
     g_stat_jobs_submitted++;
     g_stat_adam_steps += (long long)n_adam_steps;
+    return true;
+}
+
+bool ml_engine_submit_async_halo_fit(int halo_slot,
+                                     const MLHaloSample *h_samples, int n_fit, int n_hold,
+                                     const double ctr[3], const double a0[3],
+                                     double r_min, double r_max,
+                                     double tol_a_med, double tol_a_p95)
+{
+    if(halo_slot < 0 || halo_slot >= ML_ENGINE_MAX_HALO_SLOTS || !h_samples || n_fit < 32 || n_hold < 8) {return false;}
+    if(!(r_min > 1.0e-30) || !(r_max > r_min * 1.05)) {return false;}
+    if(n_fit > ML_ENGINE_MAX_SAMPLES - n_hold) {return false;}
+    if(!g_inited) {ml_engine_init();}
+    ml_engine_poll_and_publish();
+    if(g_job_inflight) {
+        g_stat_jobs_skipped_busy++;
+        return false;
+    }
+    g_queued_halo_tasks[halo_slot].valid = false;
+    return ml_engine_submit_async_halo_impl(halo_slot, h_samples, n_fit, n_hold,
+                                            ctr, a0, r_min, r_max, tol_a_med, tol_a_p95, /*task_id=*/0ULL);
+}
+
+static bool ml_engine_submit_async_halo_impl(int halo_slot,
+                                             const MLHaloSample *h_samples, int n_fit, int n_hold,
+                                             const double ctr[3], const double a0[3],
+                                             double r_min, double r_max,
+                                             double tol_a_med, double tol_a_p95, uint64_t task_id)
+{
+    if(!g_inited) {ml_engine_init();}
+    if(halo_slot < 0 || halo_slot >= ML_ENGINE_MAX_HALO_SLOTS || !h_samples || n_fit < 32 || n_hold < 8) {return false;}
+    if(!(r_min > 1.0e-30) || !(r_max > r_min * 1.05)) {return false;}
+    if(n_fit > ML_ENGINE_MAX_SAMPLES - n_hold) {return false;}
+    const int n_tot = n_fit + n_hold;
+    const int n_hold_use = n_hold;
+
+    ml_engine_poll_and_publish();
+    if(g_job_inflight) {
+        g_stat_jobs_skipped_busy++;
+        return false;
+    }
+    ml_engine_init_halo_pools();
+
+    const double inv_log_ratio = 1.0 / log(r_max / r_min);
+    const double a0x = a0 ? a0[0] : 0.0;
+    const double a0y = a0 ? a0[1] : 0.0;
+    const double a0z = a0 ? a0[2] : 0.0;
+
+    std::vector<double> amags, pmags;
+    amags.reserve(n_fit); pmags.reserve(n_fit);
+    for(int k = 0; k < n_fit; k++) {
+        const double ax = h_samples[k].a[0] - a0x, ay = h_samples[k].a[1] - a0y, az = h_samples[k].a[2] - a0z;
+        amags.push_back(sqrt(ax*ax + ay*ay + az*az));
+        pmags.push_back(fabs(h_samples[k].phi + (a0x*h_samples[k].dx[0] + a0y*h_samples[k].dx[1] + a0z*h_samples[k].dx[2])));
+    }
+    std::sort(amags.begin(), amags.end());
+    std::sort(pmags.begin(), pmags.end());
+    const double a_floor = 0.05 * std::max(amags[n_fit / 2], 1.0e-30);
+    const double p_floor = 0.05 * std::max(pmags[n_fit / 2], 1.0e-30);
+
+    g_pending_kind = ML_MODEL_HALO_SURROGATE;
+    g_pending_slot = halo_slot;
+    g_pending_buf  = 0;
+    g_pending_holdout_tol = tol_a_med;
+    g_pending_halo_tol_p95 = tol_a_p95;
+    g_pending_halo_nhold = n_hold_use;
+    g_pending_task_id = task_id;
+    g_pending_final_chunk = true;
+    g_pending_cost_recorded = true; /* single-shot linear solve, not iterative Adam */
+    memset(&g_pending_halo_meta, 0, sizeof(MLHaloSurrogate));
+    if(ctr) {g_pending_halo_meta.ctr[0] = ctr[0]; g_pending_halo_meta.ctr[1] = ctr[1]; g_pending_halo_meta.ctr[2] = ctr[2];}
+    g_pending_halo_meta.a0[0] = a0x; g_pending_halo_meta.a0[1] = a0y; g_pending_halo_meta.a0[2] = a0z;
+    g_pending_halo_meta.r_min = r_min;
+    g_pending_halo_meta.r_max = r_max;
+    g_pending_halo_meta.inv_log_ratio = inv_log_ratio;
+
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    memcpy(g_host_halo_samples_stage.data(), h_samples, (size_t)n_tot * sizeof(MLHaloSample));
+    Kokkos::deep_copy(*g_train_space,
+                      Kokkos::subview(g_dev_halo_samples, Kokkos::make_pair(0, n_tot)),
+                      Kokkos::subview(g_host_halo_samples_stage, Kokkos::make_pair(0, n_tot)));
+    Kokkos::deep_copy(*g_train_space, g_dev_halo_A, 0.0);
+    Kokkos::deep_copy(*g_train_space, g_dev_halo_b, 0.0);
+    Kokkos::deep_copy(*g_train_space, g_dev_halo_ok, 0);
+
+    auto d_samps = g_dev_halo_samples;
+    auto d_A     = g_dev_halo_A;
+    auto d_b     = g_dev_halo_b;
+    auto d_y     = g_dev_halo_y;
+    auto d_rot   = g_dev_halo_rot;
+    auto d_coef  = g_dev_halo_coef;
+    auto d_ok    = g_dev_halo_ok;
+    auto d_ha    = g_dev_halo_ha;
+    auto d_hp    = g_dev_halo_hp;
+
+    using ScratchBuf = Kokkos::View<double*, ExecSpace::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+    TeamPolicy asm_pol(*g_train_space, n_fit, Kokkos::AUTO);
+    asm_pol.set_scratch_size(0, Kokkos::PerTeam(ScratchBuf::shmem_size(4 * 36 + 8)));
+    g_start_event_recorded = (g_start_event_created && g_train_start_event.record(*g_train_space) == 0);
+    Kokkos::parallel_for("ml_eng_halo_assemble", asm_pol, KOKKOS_LAMBDA(const TeamMember &team) {
+        const int k = team.league_rank();
+        ScratchBuf scr(team.team_scratch(0), 4 * 36 + 8);
+        double *phi_r = scr.data();
+        double *ax_r  = phi_r + 36;
+        double *ay_r  = ax_r  + 36;
+        double *az_r  = ay_r  + 36;
+        double *meta  = az_r  + 36;
+        Kokkos::single(Kokkos::PerTeam(team), [&]() {
+            const MLHaloSample s = d_samps(k);
+            int b0 = 0;
+            const bool ok_r = MLHaloSurrogate::eval_basis_rows(s.dx, r_min, r_max, inv_log_ratio, b0, phi_r, ax_r, ay_r, az_r);
+            const double sw = (s.weight > 0.0) ? s.weight : 1.0;
+            const double ax_t = s.a[0] - a0x, ay_t = s.a[1] - a0y, az_t = s.a[2] - a0z;
+            const double phi_t = s.phi + (a0x * s.dx[0] + a0y * s.dx[1] + a0z * s.dx[2]);
+            const bool fin = ok_r && isfinite(ax_t) && isfinite(ay_t) && isfinite(az_t) && isfinite(phi_t) && isfinite(sw);
+            meta[0] = fin ? 1.0 : 0.0;
+            meta[1] = (double)b0;
+            if(fin) {
+                const double amag = sqrt(ax_t*ax_t + ay_t*ay_t + az_t*az_t);
+                const double aref = (amag > a_floor) ? amag : a_floor;
+                const double pmag = fabs(phi_t);
+                const double pref = (pmag > p_floor) ? pmag : p_floor;
+                meta[2] = sw / (aref * aref);
+                meta[3] = 0.25 * sw / (pref * pref);
+                meta[4] = ax_t; meta[5] = ay_t; meta[6] = az_t; meta[7] = phi_t;
+            }
+        });
+        team.team_barrier();
+        if(meta[0] < 0.5) {return;}
+        const int off = ((int)meta[1]) * ML_HALO_N_HARM;
+        const double wa = meta[2], wp = meta[3];
+        const double ax_t = meta[4], ay_t = meta[5], az_t = meta[6], phi_t = meta[7];
+        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, 36), [&](const int i) {
+            const int gi = off + i;
+            Kokkos::atomic_add(&d_b(gi), wp * phi_r[i] * phi_t + wa * (ax_r[i]*ax_t + ay_r[i]*ay_t + az_r[i]*az_t));
+        });
+        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, 666), [&](const int idx) {
+            int i = (int)((sqrt(1.0 + 8.0 * (double)idx) - 1.0) * 0.5);
+            while((i + 1) * (i + 2) / 2 <= idx) {i++;}
+            while(i * (i + 1) / 2 > idx) {i--;}
+            const int j = idx - (i * (i + 1)) / 2;
+            const int gi = off + i, gj = off + j;
+            const double aij = wp * phi_r[i] * phi_r[j] + wa * (ax_r[i]*ax_r[j] + ay_r[i]*ay_r[j] + az_r[i]*az_r[j]);
+            Kokkos::atomic_add(&d_A(gi * ML_HALO_N_PARAM + gj), aij);
+        });
+    });
+
+    TeamPolicy solve_pol(*g_train_space, 1, Kokkos::AUTO);
+    Kokkos::parallel_for("ml_eng_halo_solve", solve_pol, KOKKOS_LAMBDA(const TeamMember &team) {
+        double trace = 0.0;
+        Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, ML_HALO_N_PARAM), [&](const int i, double &lsum) {
+            lsum += d_A(i * ML_HALO_N_PARAM + i);
+        }, trace);
+        team.team_barrier();
+        const double reg = 1.0e-6 * ((trace > 1.0e-30) ? (trace / (double)ML_HALO_N_PARAM) : 1.0);
+        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ML_HALO_N_PARAM), [&](const int i) {
+            d_A(i * ML_HALO_N_PARAM + i) += reg;
+            for(int j = 0; j < i; j++) {d_A(j * ML_HALO_N_PARAM + i) = d_A(i * ML_HALO_N_PARAM + j);}
+        });
+        team.team_barrier();
+        const bool ok = ml_solve_spd_cholesky_team<ML_HALO_N_PARAM>(
+            team, d_A.data(), d_b.data(), d_rot.data(), d_y.data(), d_coef.data(), /*cond_max=*/1.0e8);
+        Kokkos::single(Kokkos::PerTeam(team), [&]() { d_ok(0) = ok ? 1 : 0; });
+    });
+
+    const MLHaloSurrogate meta_copy = g_pending_halo_meta;
+    Kokkos::parallel_for("ml_eng_halo_holdout", Kokkos::RangePolicy<ExecSpace>(*g_train_space, 0, n_hold_use),
+        KOKKOS_LAMBDA(const int hk) {
+            if(d_ok(0) == 0) {d_ha(hk) = 1.0e30; d_hp(hk) = 1.0e30; return;}
+            MLHaloSurrogate m = meta_copy;
+            for(int p = 0; p < ML_HALO_N_PARAM; p++) {m.c[p] = d_coef(p);}
+            m.valid = 1;
+            const MLHaloSample s = d_samps(n_fit + hk);
+            double phi_p = 0.0, a_p[3] = {0,0,0}, T_p[3][3] = {{0}};
+            const bool eval_ok = m.eval_phi_a_T_dev(s.dx, phi_p, a_p, T_p);
+            bool all_fin = eval_ok && isfinite(phi_p) && isfinite(s.phi)
+                        && isfinite(a_p[0]) && isfinite(a_p[1]) && isfinite(a_p[2])
+                        && isfinite(s.a[0]) && isfinite(s.a[1]) && isfinite(s.a[2]);
+            for(int d1 = 0; d1 < 3 && all_fin; d1++)
+                for(int d2 = 0; d2 < 3; d2++)
+                    if(!isfinite(T_p[d1][d2])) {all_fin = false; break;}
+            if(!all_fin) {
+                Kokkos::atomic_store(&d_ok(1), 1);
+                d_ha(hk) = 1.0e30; d_hp(hk) = 1.0e30;
+                return;
+            }
+            const double rx = a_p[0] - s.a[0], ry = a_p[1] - s.a[1], rz = a_p[2] - s.a[2];
+            const double amag = sqrt(s.a[0]*s.a[0] + s.a[1]*s.a[1] + s.a[2]*s.a[2]);
+            const double ea = sqrt(rx*rx + ry*ry + rz*rz) / ((amag > a_floor) ? amag : a_floor);
+            const double pmag = fabs(s.phi);
+            const double ep = fabs(phi_p - s.phi) / ((pmag > p_floor) ? pmag : p_floor);
+            if(!isfinite(ea) || !isfinite(ep)) {
+                Kokkos::atomic_store(&d_ok(1), 1);
+                d_ha(hk) = 1.0e30; d_hp(hk) = 1.0e30;
+                return;
+            }
+            d_ha(hk) = ea;
+            d_hp(hk) = ep;
+        });
+
+    Kokkos::deep_copy(*g_train_space, g_host_halo_ok, d_ok);
+    Kokkos::deep_copy(*g_train_space, g_host_halo_coef, d_coef);
+    Kokkos::deep_copy(*g_train_space, Kokkos::subview(g_host_halo_ha, Kokkos::make_pair(0, n_hold_use)),
+                      Kokkos::subview(d_ha, Kokkos::make_pair(0, n_hold_use)));
+    Kokkos::deep_copy(*g_train_space, Kokkos::subview(g_host_halo_hp, Kokkos::make_pair(0, n_hold_use)),
+                      Kokkos::subview(d_hp, Kokkos::make_pair(0, n_hold_use)));
+
+    if(g_event_created && g_train_event.record(*g_train_space) == 0) {
+        g_end_event_recorded = true;
+        g_job_completed_sync = false;
+    } else {
+        g_end_event_recorded = false;
+        g_train_space->fence();
+        g_job_completed_sync = true;
+    }
+    g_job_inflight = true;
+    g_stat_jobs_submitted++;
     return true;
 }
 
@@ -1609,8 +2058,9 @@ struct MlRestartHeader {
     int32_t  n_vec;
     uint64_t fnv1a_hash;
 };
-constexpr uint32_t ML_RESTART_MAGIC   = 0x474D4C31u; /* "GML1" */
-constexpr uint32_t ML_RESTART_VERSION = 1u;
+constexpr uint32_t ML_RESTART_MAGIC      = 0x474D4C31u; /* "GML1" */
+constexpr uint32_t ML_RESTART_VERSION_V1 = 1u;
+constexpr uint32_t ML_RESTART_VERSION_V2 = 2u; /* v2 adds int32_t n_halo + halo records */
 
 static uint64_t ml_fnv1a_update(uint64_t h, const void *data, size_t nbytes)
 {
@@ -1630,6 +2080,7 @@ bool ml_engine_save_state(FILE *fd)
 
     std::vector<std::pair<int32_t, MLNeuralPotential>> pots;
     std::vector<std::pair<int32_t, MLVectorMLP>> vecs;
+    std::vector<std::pair<int32_t, MLHaloSurrogate>> halos;
     if(g_inited) {
         for(int s = 0; s < ML_ENGINE_MAX_SLOTS; s++) {
             const MLNeuralPotential &m = g_host_models_mirror(s);
@@ -1641,9 +2092,17 @@ bool ml_engine_save_state(FILE *fd)
                 if(m.valid != 0) {vecs.push_back({(int32_t)s, m});}
             }
         }
+        if(g_halo_pools_inited) {
+            for(int s = 0; s < ML_ENGINE_MAX_HALO_SLOTS; s++) {
+                const MLHaloSurrogate &m = g_host_halo_mirror(s);
+                if(m.valid != 0) {halos.push_back({(int32_t)s, m});}
+            }
+        }
     }
 
+    const int32_t n_halo = (int32_t)halos.size();
     uint64_t h = 14695981039346656037ULL;
+    h = ml_fnv1a_update(h, &n_halo, sizeof(int32_t));
     for(const auto &kv : pots) {
         h = ml_fnv1a_update(h, &kv.first, sizeof(int32_t));
         h = ml_fnv1a_update(h, &kv.second, sizeof(MLNeuralPotential));
@@ -1652,9 +2111,14 @@ bool ml_engine_save_state(FILE *fd)
         h = ml_fnv1a_update(h, &kv.first, sizeof(int32_t));
         h = ml_fnv1a_update(h, &kv.second, sizeof(MLVectorMLP));
     }
+    for(const auto &kv : halos) {
+        h = ml_fnv1a_update(h, &kv.first, sizeof(int32_t));
+        h = ml_fnv1a_update(h, &kv.second, sizeof(MLHaloSurrogate));
+    }
 
-    MlRestartHeader hdr{ML_RESTART_MAGIC, ML_RESTART_VERSION, (int32_t)pots.size(), (int32_t)vecs.size(), h};
+    MlRestartHeader hdr{ML_RESTART_MAGIC, ML_RESTART_VERSION_V2, (int32_t)pots.size(), (int32_t)vecs.size(), h};
     if(fwrite(&hdr, sizeof(hdr), 1, fd) != 1) {return false;}
+    if(fwrite(&n_halo, sizeof(int32_t), 1, fd) != 1) {return false;}
     for(const auto &kv : pots) {
         if(fwrite(&kv.first, sizeof(int32_t), 1, fd) != 1) {return false;}
         if(fwrite(&kv.second, sizeof(MLNeuralPotential), 1, fd) != 1) {return false;}
@@ -1662,6 +2126,10 @@ bool ml_engine_save_state(FILE *fd)
     for(const auto &kv : vecs) {
         if(fwrite(&kv.first, sizeof(int32_t), 1, fd) != 1) {return false;}
         if(fwrite(&kv.second, sizeof(MLVectorMLP), 1, fd) != 1) {return false;}
+    }
+    for(const auto &kv : halos) {
+        if(fwrite(&kv.first, sizeof(int32_t), 1, fd) != 1) {return false;}
+        if(fwrite(&kv.second, sizeof(MLHaloSurrogate), 1, fd) != 1) {return false;}
     }
     return true;
 }
@@ -1671,13 +2139,22 @@ bool ml_engine_load_state(FILE *fd)
     if(!fd) {return false;}
     MlRestartHeader hdr{};
     if(fread(&hdr, sizeof(hdr), 1, fd) != 1) {return false;}
-    if(hdr.magic != ML_RESTART_MAGIC || hdr.version != ML_RESTART_VERSION) {return false;}
+    if(hdr.magic != ML_RESTART_MAGIC ||
+       (hdr.version != ML_RESTART_VERSION_V1 && hdr.version != ML_RESTART_VERSION_V2)) {return false;}
     if(hdr.n_pot < 0 || hdr.n_pot > ML_ENGINE_MAX_SLOTS ||
        hdr.n_vec < 0 || hdr.n_vec > ML_ENGINE_MAX_VEC_SLOTS) {return false;}
 
+    int32_t n_halo = 0;
+    uint64_t h = 14695981039346656037ULL;
+    if(hdr.version == ML_RESTART_VERSION_V2) {
+        if(fread(&n_halo, sizeof(int32_t), 1, fd) != 1) {return false;}
+        if(n_halo < 0 || n_halo > ML_ENGINE_MAX_HALO_SLOTS) {return false;}
+        h = ml_fnv1a_update(h, &n_halo, sizeof(int32_t));
+    }
+
     std::vector<std::pair<int32_t, MLNeuralPotential>> pots((size_t)hdr.n_pot);
     std::vector<std::pair<int32_t, MLVectorMLP>> vecs((size_t)hdr.n_vec);
-    uint64_t h = 14695981039346656037ULL;
+    std::vector<std::pair<int32_t, MLHaloSurrogate>> halos((size_t)n_halo);
     for(int i = 0; i < hdr.n_pot; i++) {
         if(fread(&pots[i].first, sizeof(int32_t), 1, fd) != 1) {return false;}
         if(fread(&pots[i].second, sizeof(MLNeuralPotential), 1, fd) != 1) {return false;}
@@ -1694,6 +2171,13 @@ bool ml_engine_load_state(FILE *fd)
         h = ml_fnv1a_update(h, &vecs[i].first, sizeof(int32_t));
         h = ml_fnv1a_update(h, &vecs[i].second, sizeof(MLVectorMLP));
     }
+    for(int i = 0; i < n_halo; i++) {
+        if(fread(&halos[i].first, sizeof(int32_t), 1, fd) != 1) {return false;}
+        if(fread(&halos[i].second, sizeof(MLHaloSurrogate), 1, fd) != 1) {return false;}
+        if(halos[i].first < 0 || halos[i].first >= ML_ENGINE_MAX_HALO_SLOTS) {return false;}
+        h = ml_fnv1a_update(h, &halos[i].first, sizeof(int32_t));
+        h = ml_fnv1a_update(h, &halos[i].second, sizeof(MLHaloSurrogate));
+    }
     if(h != hdr.fnv1a_hash) {return false;} /* fail-closed on checksum mismatch (prior state untouched) */
 
     /* Quiesce BOTH primary and training streams and replace ALL published & transient state
@@ -1703,6 +2187,7 @@ bool ml_engine_load_state(FILE *fd)
     if(g_train_space) {g_train_space->fence();}
     g_job_inflight = false;
     g_job_completed_sync = false;
+    g_start_event_recorded = false;
     g_pending_slot = -1;
     g_loaded_task_id = 0;
     g_loaded_n_use = 0;
@@ -1764,6 +2249,22 @@ bool ml_engine_load_state(FILE *fd)
             }
         }
     }
+
+    for(int s = 0; s < ML_ENGINE_MAX_HALO_SLOTS; s++) {g_queued_halo_tasks[s].valid = false;}
+    if(n_halo > 0 || g_halo_pools_inited) {
+        ml_engine_init_halo_pools();
+        for(int s = 0; s < ML_ENGINE_MAX_HALO_SLOTS; s++) {
+            MLHaloSurrogate empty_h{};
+            empty_h.valid = 0;
+            g_host_halo_mirror(s) = empty_h;
+        }
+        for(const auto &kv : halos) {g_host_halo_mirror(kv.first) = kv.second;}
+        if(g_train_space) {
+            Kokkos::deep_copy(*g_train_space, g_dev_halo_published, g_host_halo_mirror);
+        } else {
+            Kokkos::deep_copy(g_dev_halo_published, g_host_halo_mirror);
+        }
+    }
     if(g_train_space) {g_train_space->fence();}
     return true;
 }
@@ -1772,10 +2273,16 @@ void ml_engine_install_broadcast_model(int slot_id, const MLNeuralPotential &mod
 {
     if(slot_id < 0 || slot_id >= ML_ENGINE_MAX_SLOTS) {return;}
     if(!g_inited) {ml_engine_init();}
+    /* Quiesce primary stream & cancel any superseded same-slot local job (Codex P0-2 / P1-2) */
+    ExecSpace().fence();
     if(g_job_inflight && g_pending_kind == ML_MODEL_POTENTIAL_MLP && g_pending_slot == slot_id) {
         if(g_train_space) {g_train_space->fence();}
-        ml_engine_poll_and_publish();
+        g_job_inflight = false;
+        g_job_completed_sync = false;
+        g_pending_slot = -1;
     }
+    g_cand_initialized[slot_id] = 0;
+    g_cand_task_id[slot_id] = 0;
     g_host_models_mirror(slot_id) = model;
     auto sub_host = Kokkos::subview(g_host_models_mirror, slot_id);
     auto sub_pub  = Kokkos::subview(g_dev_published, slot_id);
@@ -1787,6 +2294,57 @@ void ml_engine_install_broadcast_model(int slot_id, const MLNeuralPotential &mod
     } else {
         Kokkos::deep_copy(sub_pub, sub_host);
         Kokkos::deep_copy(sub_dev, sub_host);
+    }
+}
+
+void ml_engine_install_broadcast_vector(int vec_slot, const MLVectorMLP &model)
+{
+    if(vec_slot < 0 || vec_slot >= ML_ENGINE_MAX_VEC_SLOTS) {return;}
+    if(!g_inited) {ml_engine_init();}
+    ml_engine_init_vec_pools();
+    ExecSpace().fence();
+    if(g_job_inflight && g_pending_kind == ML_MODEL_VECTOR_MLP && g_pending_slot == vec_slot) {
+        if(g_train_space) {g_train_space->fence();}
+        g_job_inflight = false;
+        g_job_completed_sync = false;
+        g_pending_slot = -1;
+    }
+    g_vec_cand_initialized[vec_slot] = 0;
+    g_vec_cand_task_id[vec_slot] = 0;
+    g_host_vec_mirror(vec_slot) = model;
+    auto sub_host = Kokkos::subview(g_host_vec_mirror, vec_slot);
+    auto sub_pub  = Kokkos::subview(g_dev_vec_published, vec_slot);
+    auto sub_dev  = Kokkos::subview(g_dev_vec_models, vec_slot, g_active_vec_buf[vec_slot]);
+    if(g_train_space) {
+        Kokkos::deep_copy(*g_train_space, sub_pub, sub_host);
+        Kokkos::deep_copy(*g_train_space, sub_dev, sub_host);
+        g_train_space->fence();
+    } else {
+        Kokkos::deep_copy(sub_pub, sub_host);
+        Kokkos::deep_copy(sub_dev, sub_host);
+    }
+}
+
+void ml_engine_install_broadcast_halo(int halo_slot, const MLHaloSurrogate &model)
+{
+    if(halo_slot < 0 || halo_slot >= ML_ENGINE_MAX_HALO_SLOTS) {return;}
+    if(!g_inited) {ml_engine_init();}
+    ml_engine_init_halo_pools();
+    ExecSpace().fence();
+    if(g_job_inflight && g_pending_kind == ML_MODEL_HALO_SURROGATE && g_pending_slot == halo_slot) {
+        if(g_train_space) {g_train_space->fence();}
+        g_job_inflight = false;
+        g_job_completed_sync = false;
+        g_pending_slot = -1;
+    }
+    g_host_halo_mirror(halo_slot) = model;
+    auto sub_host = Kokkos::subview(g_host_halo_mirror, halo_slot);
+    auto sub_pub  = Kokkos::subview(g_dev_halo_published, halo_slot);
+    if(g_train_space) {
+        Kokkos::deep_copy(*g_train_space, sub_pub, sub_host);
+        g_train_space->fence();
+    } else {
+        Kokkos::deep_copy(sub_pub, sub_host);
     }
 }
 
@@ -1806,12 +2364,38 @@ bool ml_engine_get_active_vector_host(int vec_slot, MLVectorMLP &out)
     return (out.valid != 0);
 }
 
+bool ml_engine_get_active_halo_host(int halo_slot, MLHaloSurrogate &out)
+{
+    if(!g_inited || !g_halo_pools_inited || halo_slot < 0 || halo_slot >= ML_ENGINE_MAX_HALO_SLOTS) {return false;}
+    ml_engine_poll_and_publish();
+    out = g_host_halo_mirror(halo_slot);
+    return (out.valid != 0);
+}
+
 Kokkos::View<const MLNeuralPotential*, ExecSpace> ml_engine_get_active_models_device(int &active_buf_out)
 {
     if(!g_inited) {ml_engine_init();}
     ml_engine_poll_and_publish();
     active_buf_out = g_active_buf[0];
     return g_dev_published;
+}
+
+Kokkos::View<const MLVectorMLP*, ExecSpace> ml_engine_get_active_vectors_device(int &active_buf_out)
+{
+    if(!g_inited) {ml_engine_init();}
+    ml_engine_init_vec_pools();
+    ml_engine_poll_and_publish();
+    active_buf_out = g_active_vec_buf[0];
+    return g_dev_vec_published;
+}
+
+Kokkos::View<const MLHaloSurrogate*, ExecSpace> ml_engine_get_active_halos_device(int &active_buf_out)
+{
+    if(!g_inited) {ml_engine_init();}
+    ml_engine_init_halo_pools();
+    ml_engine_poll_and_publish();
+    active_buf_out = g_active_halo_buf[0];
+    return g_dev_halo_published;
 }
 
 void ml_engine_self_test_autodiff(double &max_grad_err, double &max_hess_err)

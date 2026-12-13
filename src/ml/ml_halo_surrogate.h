@@ -207,6 +207,73 @@ struct MLHaloSurrogate
         }
         return true;
     }
+
+    /* SSOT evaluation of the 36 active basis entries (4 active B-splines b0..b0+3 x 9 real harmonics)
+     * for Phi and a = -grad Phi at displacement dx = x - ctr. Shared by ml_halo_surrogate.cc and ml_engine.cc. */
+    KOKKOS_INLINE_FUNCTION
+    static bool eval_basis_rows(const double dx[3], double r_min_in, double r_max_in, double inv_lr_in,
+                                int &b0_out, double phi_row[36],
+                                double ax_row[36], double ay_row[36], double az_row[36])
+    {
+        const double x = dx[0], y = dx[1], z = dx[2];
+        const double r2 = x * x + y * y + z * z;
+        const double r = sqrt(r2);
+        if(!(r >= r_min_in && r <= r_max_in) || !(r > 1.0e-30)) {return false;}
+
+        const double inv_r = 1.0 / r;
+        const double inv_r2 = inv_r * inv_r;
+        const double inv_r3 = inv_r2 * inv_r;
+        const double n[3] = {x * inv_r, y * inv_r, z * inv_r};
+
+        const double s = log(r / r_min_in) * inv_lr_in;
+        double w[4], ws[4], wss[4];
+        eval_bspline_active(s, b0_out, w, ws, wss);
+        const double a_r = inv_lr_in * inv_r;
+
+        const double p1[3] = {x, y, z};
+        const double q[5] = {x * y, y * z, z * x, x * x - y * y, 2.0 * z * z - x * x - y * y};
+        const double dq[5][3] = {
+            { y,  x,  0.0},
+            {0.0, z,  y  },
+            { z,  0.0, x },
+            { 2.0 * x, -2.0 * y, 0.0},
+            {-2.0 * x, -2.0 * y, 4.0 * z}
+        };
+
+        for(int k = 0; k < 4; k++) {
+            const double fk = w[k];
+            const double fr = a_r * ws[k];
+            const int base = k * ML_HALO_N_HARM;
+
+            phi_row[base + 0] = fk;
+            ax_row[base + 0]  = -(fr * n[0]);
+            ay_row[base + 0]  = -(fr * n[1]);
+            az_row[base + 0]  = -(fr * n[2]);
+
+            const double G1  = fk * inv_r;
+            const double Gr1 = (r * fr - fk) * inv_r2;
+            for(int m = 0; m < 3; m++) {
+                const int idx = base + 1 + m;
+                const double pm = p1[m];
+                phi_row[idx] = G1 * pm;
+                ax_row[idx]  = -(Gr1 * pm * n[0] + ((m == 0) ? G1 : 0.0));
+                ay_row[idx]  = -(Gr1 * pm * n[1] + ((m == 1) ? G1 : 0.0));
+                az_row[idx]  = -(Gr1 * pm * n[2] + ((m == 2) ? G1 : 0.0));
+            }
+
+            const double G2  = fk * inv_r2;
+            const double Gr2 = (r * fr - 2.0 * fk) * inv_r3;
+            for(int m = 0; m < 5; m++) {
+                const int idx = base + 4 + m;
+                const double qm = q[m];
+                phi_row[idx] = G2 * qm;
+                ax_row[idx]  = -(Gr2 * qm * n[0] + G2 * dq[m][0]);
+                ay_row[idx]  = -(Gr2 * qm * n[1] + G2 * dq[m][1]);
+                az_row[idx]  = -(Gr2 * qm * n[2] + G2 * dq[m][2]);
+            }
+        }
+        return true;
+    }
 };
 
 /* Sample record for device-resident fitting & holdout validation of MLHaloSurrogate */

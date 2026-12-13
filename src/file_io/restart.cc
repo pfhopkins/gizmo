@@ -17,7 +17,7 @@
 #include "../gravity/let_data.h"
 #include "../gravity/gpu_peano_walk.h"
 #include "../mesh/mode_b_local_walker.h"
-#ifdef ML_NEURAL_POTENTIAL
+#if defined(ML_SHARED_FIELD_PATCHES) || defined(ML_SFP_SPARSE_POISSON) || defined(ML_DEEP_ORBIT) || defined(ML_NEURAL_POTENTIAL) || defined(ML_NBODY_ACCELERATION)
 #include "../ml/ml_engine.h"
 #endif
 
@@ -741,14 +741,14 @@ void restart(int modus)
 		}
 	    }
 
-#ifdef ML_NEURAL_POTENTIAL
-          if(fd && !gizmo_bad_stop_requested())
+#if defined(ML_SHARED_FIELD_PATCHES) || defined(ML_SFP_SPARSE_POISSON) || defined(ML_DEEP_ORBIT) || defined(ML_NEURAL_POTENTIAL) || defined(ML_NBODY_ACCELERATION)
+          if(fd && gizmo_controlled_stop_local_reason() == NULL)
             {
               if(modus == 0)
                 {
                   if(!ml_engine_save_state(fd))
                     {
-                      gizmo_request_bad_stop(7885, "restart: failed to write ML_ENGINE state", __FILE__, __LINE__, __FUNCTION__);
+                      gizmo_request_controlled_stop(7885, "restart: failed to write ML_ENGINE state", __FILE__, __LINE__, __FUNCTION__);
                     }
                 }
               else
@@ -760,7 +760,7 @@ void restart(int modus)
                       ungetc(peek_c, fd);
                       if(!ml_engine_load_state(fd))
                         {
-                          gizmo_request_bad_stop(7886, "restart: corrupted or incompatible ML_ENGINE state", __FILE__, __LINE__, __FUNCTION__);
+                          gizmo_request_controlled_stop(7886, "restart: corrupted or incompatible ML_ENGINE state", __FILE__, __LINE__, __FUNCTION__);
                         }
                     }
                 }

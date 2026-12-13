@@ -21,6 +21,7 @@
 #define GIZMO_GPU_DISPATCH_TEMPLATES_H
 
 
+#include <chrono>
 #include <stdexcept>
 #include <utility>
 #include <type_traits>
@@ -310,14 +311,21 @@ struct GizmoGpuEvent {
         float ms = 0; return (hipEventElapsedTime(&ms, start.event, stop.event) == hipSuccess) ? 1.0e-3 * ms : -1.0;
     }
 #else
+    double host_t_sec = 0.0;
     int create() {return 0;}
-    int record(const Kokkos::DefaultExecutionSpace &) {return 0;}
+    int record(const Kokkos::DefaultExecutionSpace &) {
+        using clk = std::chrono::steady_clock;
+        host_t_sec = std::chrono::duration<double>(clk::now().time_since_epoch()).count();
+        return 0;
+    }
     int query() const {return GIZMO_GPU_EVENT_COMPLETE;}
     int synchronize() const {return 0;}
-    void destroy() {}
+    void destroy() {host_t_sec = 0.0;}
     int create_timed() {return 0;}
     static int error_pending() {return 0;}
-    static double elapsed_seconds(const GizmoGpuEvent &, const GizmoGpuEvent &) {return 0.0;}
+    static double elapsed_seconds(const GizmoGpuEvent &start, const GizmoGpuEvent &stop) {
+        return (stop.host_t_sec >= start.host_t_sec) ? (stop.host_t_sec - start.host_t_sec) : -1.0;
+    }
 #endif
 };
 
