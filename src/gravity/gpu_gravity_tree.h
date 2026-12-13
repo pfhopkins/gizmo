@@ -422,13 +422,6 @@ int gpu_nextnode_thread(void);
 int gpu_nextnode_thread_ex(int writeback_aos);
 int gpu_nextnode_writeback_aos(int n);
 
-/* Zero-XNACK host-staged foreign SoA publishing for discrete non-coherent GPUs (e.g. Frontier MI250X):
- * host LET install writes foreign SoA fields into a persistent plain-host buffer instead of faulting
- * GPU-resident managed SoA pages, then commits all fields into HBM in one batched pinned DMA. */
-int  gpu_gravity_tree_foreign_stage_begin(int foreign_start, int n_foreign, struct gpu_gravity_tree_soa_t *stage_out);
-int  gpu_gravity_tree_foreign_stage_commit_and_end(int foreign_start, int n_foreign);
-void gpu_gravity_tree_foreign_stage_abort(void);
-
 #ifdef __cplusplus
 }
 #endif

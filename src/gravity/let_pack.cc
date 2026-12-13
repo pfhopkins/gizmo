@@ -3826,10 +3826,7 @@ static let_exchange_status_t let_unpack_and_install_peers(
     int recv_hdr_count_total,
     const int *foreign_slot_prefix,
     const int *peers,
-    int n_peers,
-    struct gpu_gravity_tree_soa_t *stage_mirror = NULL,
-    int stage_f_start = 0,
-    int stage_f_count = 0);
+    int n_peers);
 
 static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_per_rank,
                                    unsigned char **send_kinds_per_rank,
@@ -3838,8 +3835,7 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
                                    const int *send_units_per_rank,
                                    struct LETSubtreeHeader **send_hdr_per_rank,
                                    const int *send_hdr_count_per_rank,
-                                   long long *foreign_needed_out,
-                                   int *staged_committed_out = NULL)
+                                   long long *foreign_needed_out)
 {
     /* First exchange the record counts, the encoded sizes and the header counts.  Records decide the
      * foreign slots and capacity; the encoded sizes decide the transport and its rounds. */
@@ -3956,12 +3952,9 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
      * foreign node still occupies the same slot, which keeps the walk order, and so the order the
      * gravity sum is accumulated in, exactly as it is without rounds. */
     int *slot_prefix = (int *) mymalloc("LET_slot_prefix", NTask * sizeof(int));
-    const int stage_f_start = Numforeignnodes;
-    int stage_f_count = 0;
     {
         int acc = Numforeignnodes;
         for(int r = 0; r < NTask; r++) { slot_prefix[r] = acc; acc += recv_counts_int[r]; }
-        stage_f_count = acc - stage_f_start;
         g_patch_slot_ranges.clear();
         try
         {
@@ -4101,15 +4094,6 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
     int step = 1;   /* next step of the exchange pattern; the same on every rank */
     int rounds_done = 0;
     long long largest_round_bytes = 0;
-    if(staged_committed_out) {*staged_committed_out = 0;}
-    struct gpu_gravity_tree_soa_t stage_soa = {0};
-    int stage_active = 0;
-#if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
-    if(stage_f_count >= 256)
-    {
-        stage_active = gpu_gravity_tree_foreign_stage_begin(stage_f_start, stage_f_count, &stage_soa);
-    }
-#endif
 
     while(step < n_steps)
     {
@@ -4432,8 +4416,7 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
                     let_exchange_status_t st = let_unpack_and_install_peers(
                         flat_recv, round_recv_records, round_recv_units, recv_offsets,
                         flat_hdr_recv, round_recv_hdr_counts, recv_hdr_offsets, hr_off,
-                        slot_prefix, win_peers[cur].data(), (int) win_peers[cur].size(),
-                        stage_active ? &stage_soa : NULL, stage_f_start, stage_f_count);
+                        slot_prefix, win_peers[cur].data(), (int) win_peers[cur].size());
                     if(st != LET_OK) {unpack_status = st;}
                 }
                 force_exchange_pseudodata_progress();
@@ -4498,8 +4481,7 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
                 let_exchange_status_t st = let_unpack_and_install_peers(
                     flat_recv, round_recv_records, round_recv_units, NULL,
                     flat_hdr_recv, round_recv_hdr_counts, NULL, hr_off,
-                    slot_prefix, NULL, 0,
-                    stage_active ? &stage_soa : NULL, stage_f_start, stage_f_count);
+                    slot_prefix, NULL, 0);
                 if(st != LET_OK) unpack_status = st;
             }
 
@@ -4507,31 +4489,6 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
             myfree(flat_hdr_send);
             myfree(flat_recv);
             myfree(flat_send);
-        }
-    }
-
-    if(stage_active)
-    {
-        if(unpack_status == LET_OK)
-        {
-            if(gpu_gravity_tree_foreign_stage_commit_and_end(stage_f_start, stage_f_count))
-            {
-                if(staged_committed_out) {*staged_committed_out = 1;}
-            }
-            else
-            {
-                if(gizmo_controlled_stop_local_reason() == NULL)
-                {
-                    gizmo_request_controlled_stop(90009001,
-                        "let_exchange_nodes: batched H2D commit of staged foreign SoA failed",
-                        __FILE__, __LINE__, __FUNCTION__);
-                }
-                unpack_status = LET_UNPACK_INTERNAL;
-            }
-        }
-        else
-        {
-            gpu_gravity_tree_foreign_stage_abort();
         }
     }
 
@@ -4782,9 +4739,6 @@ static long long let_wire_decode_blocks_sharded(const std::vector<std::vector<st
  * and field-by-field SoA mirror publication so host->HBM writes coalesce into cache-line bursts. */
 struct let_install_sink {
     struct gpu_gravity_tree_soa_t *mirror;
-    struct gpu_gravity_tree_soa_t *stage_mirror;
-    int stage_f_start;
-    int stage_f_count;
     void put(int abs_idx, const struct LETNodeWire &rec) const {put_batch(abs_idx, &rec, 1);}
     void put_batch(int abs_first, const struct LETNodeWire *recs, int n) const
     {
@@ -4809,18 +4763,7 @@ struct let_install_sink {
 #endif
             }
         }
-        if(stage_mirror)
-        {
-            const int fidx = (abs_first - foreign_base) - stage_f_start;
-            if(fidx >= 0 && fidx + n <= stage_f_count)
-                {gpu_mirror_publish_imported_batch_staged(stage_mirror, fidx, recs, n);}
-            else if(mirror)
-                {gpu_mirror_publish_imported_batch(mirror, abs_first, recs, n);}
-        }
-        else if(mirror)
-        {
-            gpu_mirror_publish_imported_batch(mirror, abs_first, recs, n);
-        }
+        if(mirror) {gpu_mirror_publish_imported_batch(mirror, abs_first, recs, n);}
     }
 };
 
@@ -4836,10 +4779,7 @@ static let_exchange_status_t let_unpack_and_install_peers(
     int recv_hdr_count_total,
     const int *foreign_slot_prefix,
     const int *peers,
-    int n_peers,
-    struct gpu_gravity_tree_soa_t *stage_mirror,
-    int stage_f_start,
-    int stage_f_count)
+    int n_peers)
 {
     /* Pass 1: validate sender metadata for this peer subset (or all ranks when peers==NULL),
      * plan each nonempty sender's stream into blocks in parallel, and install into disjoint
@@ -5043,7 +4983,7 @@ static let_exchange_status_t let_unpack_and_install_peers(
 #endif
                 if(bad == -2)   /* the host install: no device pass asked for, or none could be had */
                 {
-                    let_install_sink sink = {mirror, stage_mirror, stage_f_start, stage_f_count};
+                    let_install_sink sink = {mirror};
                     bad = let_wire_decode_blocks_sharded(sender_blocks, sender_block_off, total_blocks, sink);
                 }
                 if(bad >= 0)
@@ -5901,10 +5841,9 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         }
     }
 
-    int staged_foreign_committed = 0;
     let_exchange_status_t exch_status = let_exchange_nodes_impl(send_per_rank, send_kinds_per_rank, send_payload_bytes,
                        send_count, send_units,
-                       send_hdr_per_rank, send_hdr_count, foreign_needed_out, &staged_foreign_committed);
+                       send_hdr_per_rank, send_hdr_count, foreign_needed_out);
 
 #ifdef LET_GPU_VERIFY_BITWISE
     {
@@ -5957,7 +5896,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     g_let_phase_t[2] = timediff(t_phase_xchg, my_second());
     if(g_let_pack_oom) return LET_PACK_OOM;
 #if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
-    if(exch_status == LET_OK && Numforeignnodes > 0 && !staged_foreign_committed) {
+    if(exch_status == LET_OK && Numforeignnodes > 0) {
         gpu_gravity_tree_prefetch_foreign_soa(0, Numforeignnodes);
         if(gizmo_controlled_stop_local_reason() != NULL) {exch_status = LET_UNPACK_INTERNAL;}
     }
