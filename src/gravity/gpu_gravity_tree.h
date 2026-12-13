@@ -329,33 +329,6 @@ int  gpu_refresh_hmax_per_type(int numnodestree);
 /* Discrete-HBM SoA-first variant: raises per-type bands on GPU into soa->hmax_per_type (0 host XNACK
  * reads of P[] and 0 GPU XNACK reads/writes of AoS), then copies compact bands D2H into Extnodes_base. */
 int  gpu_refresh_hmax_per_type_soa(int numnodestree);
-
-/* Wave 8A-2: Compact per-active kick inputs gathered on GPU from HBM P[]/CellP[] and cleared
- * only AFTER D2H succeeds (preserving host fallback safety if staging fails). */
-struct ForceUpdateKickInput {
-    double dp[3];
-    double vmax;
-#ifdef RT_SEPARATELY_TRACK_LUMPOS
-    double rt_source_lum_dp[3];
-#endif
-#ifdef DM_SCALARFIELD_SCREENING
-    double dp_dm[3];
-#endif
-#ifdef SINK_NODE_MOTION_TRACKED
-    double sink_dp[3];
-#endif
-};
-
-struct ForceUpdateSoaKickPatch {
-    int          slot;
-    MyGravFloat  vmax;
-    unsigned int bitflags;
-};
-
-int gpu_force_update_gather_kick_inputs(const int *active_list, int n_act,
-                                        struct ForceUpdateKickInput *host_out);
-int gpu_force_update_publish_kicked_soa(const struct ForceUpdateSoaKickPatch *host_patches,
-                                        int n_patches);
 void gpu_force_update_hmax_release(void);
 void gpu_node_dirty_grow_to(int cap);   /* keep the set as large as the mirror when foreign storage grows */
 void gpu_node_dirty_release(void);

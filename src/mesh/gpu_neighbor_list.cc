@@ -4891,7 +4891,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
         && !gizmo_gpu_memory_is_host_coherent();
     const long nstage = symmetric ? (long)num_local + n_local_nodes : num_local;
     if(hbm_discrete) {
-        if(n_env < 8192) {return GX_RECEIVER_DECLINED;}
+        if(n_env < (nstage + 47) / 48 || n_env < 32768) {return GX_RECEIVER_DECLINED;}
     } else if(n_env < (nstage + GX_RECV_ITEMS_PER_ENVELOPE - 1) / GX_RECV_ITEMS_PER_ENVELOPE ||
        (symmetric && n_env < GX_RECV_SYMMETRIC_MIN_ENVELOPES)) {return GX_RECEIVER_DECLINED;}
     if(symmetric && (!Nodes_base || !Extnodes_base || !P || n_local_nodes <= 0 || n_local_nodes > MaxNodes)) {
