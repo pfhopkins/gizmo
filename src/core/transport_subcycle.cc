@@ -230,7 +230,9 @@ int transport_subcycle_keep_topology(void)
     g_kept_topology.kept = 1;
     /* Keep the hydro corridor's device CSR (DeviceSpace neighbors[]) alive across the short
      * hydro -> transport_subcycle gap so transport_level_gpu_begin() can D2D-copy it in HBM
-     * instead of re-uploading tens of MB over PCIe; drop immediately if mismatched or oversized. */
+     * instead of re-uploading tens of MB over PCIe; drop immediately if mismatched, oversized,
+     * or when TRANSPORT_SUBCYCLE_CELL_LEVELS is disabled. */
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
     if(gizmo_sym_neighbor_list_device.neighbors != NULL) {
         const size_t dev_ngb_bytes = (size_t)(gizmo_sym_neighbor_list_device.total_pairs > 0 ? gizmo_sym_neighbor_list_device.total_pairs : 0) * sizeof(int);
         const int match = (gizmo_sym_neighbor_list_device.num_active == gizmo_sym_num_active
@@ -238,6 +240,9 @@ int transport_subcycle_keep_topology(void)
                            && dev_ngb_bytes <= (256ULL * 1024ULL * 1024ULL)) ? 1 : 0;
         if(!match) {gpu_ngb_list_free(&gizmo_sym_neighbor_list_device);}
     }
+#else
+    gpu_ngb_list_free(&gizmo_sym_neighbor_list_device);
+#endif
     return 1;
 }
 
@@ -444,7 +449,11 @@ void transport_subcycle_prepare_topology(void)
     {
         if(gizmo_controlled_stop_local_reason() != NULL) {return;}
         const double gsl_safety = gizmo_ghost_safety_factor();
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
         gizmo_gradients_prep_symlist(gsl_safety, gsl_safety, false, 0, &gizmo_sym_neighbor_list_device);
+#else
+        gizmo_gradients_prep_symlist(gsl_safety, gsl_safety, false, 0, NULL);
+#endif
     }
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
     if(gizmo_controlled_stop_local_reason() == NULL) {transport_level_assign();}
