@@ -9,6 +9,9 @@
 #pragma once
 
 #include <cfloat>
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+#include <atomic>
+#endif
 
 #ifndef KOKKOS_INLINE_FUNCTION
 #define KOKKOS_INLINE_FUNCTION inline
@@ -198,29 +201,41 @@ KOKKOS_INLINE_FUNCTION double return_cosmic_ray_anisotropic_closure_function_thr
 KOKKOS_INLINE_FUNCTION double Get_Gas_ion_Alfven_speed_i(int i, struct particle_data *pp, struct gas_cell_data *cell)
 {
 #if !defined(MAGNETIC)
+    (void)pp;
     return cell[i].thermal_soundspeed(); // if no B-fields, just assume Alfven speed equal to thermal sound speed
-#endif
+#else
     double vA = cell[i].Alfven_speed(); // normal ideal-MHD Alfven speed
     double f_ion = Get_Gas_Ionized_Fraction(i, pp, cell);
     double mu_eff_ion = 1. + (24.305 - 1.)/(1. + pow(f_ion/1.e-3,2)); // -very- crude approximation to transition to heavy-ion dominance at very low ion fractions
     vA /= sqrt(1.e-15 + mu_eff_ion * f_ion); // Alfven speed of interest is that of the ions alone, not the ideal MHD Alfven speed [corrected for weight with crude approximation above - note that in grain-charge dominated regime, this becomes deeply ambiguous] //
-    return vA;
+    /* Cold-MHD relativistic Alfven-speed cap vA / sqrt(1 + (vA/c)^2) < c: prevents superluminal wave speeds at extreme low f_ion or low density. */
+    const double vA_over_c = vA / C_LIGHT_CODE;
+    vA /= sqrt(1. + vA_over_c * vA_over_c);
+    return isfinite(vA) ? vA : 0.;
+#endif
 }
 
 KOKKOS_INLINE_FUNCTION double CR_get_streaming_loss_rate_coeff_cached(int target, int k_CRegy, double vA, double three_chi, struct particle_data *pp, struct gas_cell_data *cell)
 {
     (void)pp;
-    double streamfac = 0;
-    if(cell[target].CosmicRayEnergy[k_CRegy] <= MIN_REAL_NUMBER) {return 0;}
+    if(cell[target].CosmicRayEnergy[k_CRegy] <= MIN_REAL_NUMBER) {return 0.;}
+    /* Guard zero/non-finite diffusivity (e.g. uninitialized pass, kappa->inf limit, or model<0): matches hydro_toplevel.cc convention. */
+    const double kappa = fabs(cell[target].CosmicRayDiffusionCoeff[k_CRegy]);
+    if(!(kappa > MIN_REAL_NUMBER) || !isfinite(kappa)) {return 0.;}
+    /* Cap the effective wave speed entering streaming/reacceleration at this bin's M1 reduced speed of light:
+       transport fluxes are speed-limited to c_red, so vA > c_red cannot be balanced by streaming and otherwise
+       drives an unphysical -(vA_ion^2 / 3*kappa) reacceleration explosion in cold neutral gas or hot magnetized CGM. */
+    const double vA_eff = DMIN(DMAX(vA, 0.), CRFLUID_REDUCED_C_CODE(k_CRegy));
+    if(!(vA_eff > 0.) || !isfinite(vA_eff)) {return 0.;}
     double v_flux_eff = cell[target].CosmicRayFluxPred[k_CRegy].norm_sq(); // need magnitude of flux vector
-    if(v_flux_eff > 0) {v_flux_eff = sqrt(v_flux_eff) / (MIN_REAL_NUMBER + cell[target].CosmicRayEnergyPred[k_CRegy]);} else {v_flux_eff = 0;} // effective speed of CRs = |F|/E
+    if(v_flux_eff > 0.) {v_flux_eff = sqrt(v_flux_eff) / (MIN_REAL_NUMBER + cell[target].CosmicRayEnergyPred[k_CRegy]);} else {v_flux_eff = 0.;} // effective speed of CRs = |F|/E
     const double R_GV = return_CRbin_CR_rigidity_in_GV(target, k_CRegy, cell);
     double beta_fac = 0.0, gamma_0 = 1.0;
     return_CRbin_beta_gamma_ke_at_rigidity(target, k_CRegy, R_GV, &beta_fac, &gamma_0, nullptr);
     double gamma_fac = gamma_0 / (gamma_0 - 1.); // lorentz factor here, needed in next line, because the loss term here scales with -total- energy, not kinetic energy
     if(beta_fac < 0.1) {gamma_fac = 2. / (beta_fac * beta_fac) - 0.5 - 0.125 * beta_fac * beta_fac;} // avoid accidental nan
-    streamfac = (vA * (beta_fac * beta_fac) / fabs(3. * cell[target].CosmicRayDiffusionCoeff[k_CRegy])) * ((gamma_fac) * return_CRbin_nuplusminus_asymmetry(target, k_CRegy, cell) * v_flux_eff / cosmicrayfluid_rsol_corrfac(k_CRegy) - (3. * (GAMMA_COSMICRAY(k_CRegy) - 1.) + (gamma_fac)) * vA * (2. / 3.) * three_chi);
-    return streamfac;
+    const double streamfac = (vA_eff * (beta_fac * beta_fac) / (3. * kappa)) * ((gamma_fac) * return_CRbin_nuplusminus_asymmetry(target, k_CRegy, cell) * v_flux_eff / cosmicrayfluid_rsol_corrfac(k_CRegy) - (3. * (GAMMA_COSMICRAY(k_CRegy) - 1.) + (gamma_fac)) * vA_eff * (2. / 3.) * three_chi);
+    return isfinite(streamfac) ? streamfac : 0.;
 }
 
 KOKKOS_INLINE_FUNCTION double CR_get_streaming_loss_rate_coefficient(int target, int k_CRegy, struct particle_data *pp, struct gas_cell_data *cell)
@@ -311,6 +326,74 @@ KOKKOS_INLINE_FUNCTION double CR_energy_spectrum_injection_fraction(
     return f_bin;
 }
 
+/* Thread-safe rate-limiter for non-finite CR state repair warnings (never fires on healthy/empty bins). */
+KOKKOS_INLINE_FUNCTION bool CR_should_log_nonfinite_warning()
+{
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+    static std::atomic<int> count{0};
+    return count.fetch_add(1, std::memory_order_relaxed) < 10;
+#else
+    return true;
+#endif
+}
+
+/* Apply a scaling factor to a CR transport flux within its final energy*speed bound. */
+KOKKOS_INLINE_FUNCTION void CR_scale_and_limit_flux(Vec3<double> &flux, double factor, double energy, double speed)
+{
+    if(!(energy > 0.) || !isfinite(energy) || !(speed > 0.) || !isfinite(speed) ||
+       !(factor >= 0.) || !isfinite(factor) ||
+       !isfinite(flux[0]) || !isfinite(flux[1]) || !isfinite(flux[2])) {
+        flux = {};
+        return;
+    }
+    if(factor == 0.) {
+        flux = {};
+        return;
+    }
+    const double fx = flux[0], fy = flux[1], fz = flux[2];
+    const double amplitude = DMAX(fabs(fx), DMAX(fabs(fy), fabs(fz)));
+    if(amplitude == 0.) {return;}
+    const double bound = energy * speed;
+    const double amplified_amplitude = amplitude * factor;
+    // Three components below half the bound are already inside the flux sphere.
+    if(isfinite(bound) && bound > DBL_MIN && amplified_amplitude <= 0.5 * bound) {
+        flux[0] = fx * factor;
+        flux[1] = fy * factor;
+        flux[2] = fz * factor;
+        return;
+    }
+    // Normalize before squaring so finite extreme fluxes keep their direction.
+    const Vec3<double> scaled = {fx / amplitude, fy / amplitude, fz / amplitude};
+    const double norm = scaled.norm();
+    const double component_bound = isfinite(bound) ? bound / norm : (energy / norm) * speed;
+    const double amplitude_limit = DMIN(DBL_MAX, component_bound);
+    if(amplified_amplitude > amplitude_limit) {
+        flux[0] = scaled[0] * amplitude_limit;
+        flux[1] = scaled[1] * amplitude_limit;
+        flux[2] = scaled[2] * amplitude_limit;
+    } else {
+        flux[0] = fx * factor;
+        flux[1] = fy * factor;
+        flux[2] = fz * factor;
+    }
+    // A subnormal product can round outward at component scale. Check the stored
+    // vector in normal units and retreat by at most two representable amplitudes.
+    if(bound <= DBL_MIN) {
+        const int shift = 1 - DBL_MIN_EXP;
+        // Form the product in normal units before it can round to a quantum.
+        const double scaled_bound = ldexp(DMIN(energy, speed), shift) * DMAX(energy, speed);
+        double projection_limit = amplitude_limit;
+        for(int remaining=2; ; --remaining) {
+            const Vec3<double> stored = {ldexp(flux[0], shift), ldexp(flux[1], shift), ldexp(flux[2], shift)};
+            if(stored.norm() <= scaled_bound) {return;}
+            if(remaining == 0) {flux = {}; return;}
+            projection_limit = nextafter(projection_limit, 0.);
+            flux[0] = scaled[0] * projection_limit;
+            flux[1] = scaled[1] * projection_limit;
+            flux[2] = scaled[2] * projection_limit;
+        }
+    }
+}
 
 #if defined(CRFLUID_EVOLVE_SPECTRUM)
 
@@ -451,51 +534,46 @@ KOKKOS_INLINE_FUNCTION double CR_compton_energy_integrand(double x, double tau, 
     return pow(x,slope+1.) / (1. + tau*x);
 }
 
-#if defined(TRANSPORT_SUBCYCLE) && defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
-/* Apply the cooling ratio to a transport flux within its final energy bound. */
-KOKKOS_INLINE_FUNCTION void CR_scale_cooling_flux(Vec3<double> &flux, double factor, double energy, double speed)
+/* Overflow-free, singularity-free log(sinh(u)/u) for any finite real u. */
+KOKKOS_INLINE_FUNCTION double CR_log_sinhc(double u)
 {
-    if(!(speed > 0.) || !isfinite(speed) ||
-       !isfinite(flux[0]) || !isfinite(flux[1]) || !isfinite(flux[2])) {
-        flux = {};
-        return;
-    }
-    const double amplitude = DMAX(fabs(flux[0]), DMAX(fabs(flux[1]), fabs(flux[2])));
-    if(amplitude == 0.) {return;}
-    const double bound = energy * speed;
-    const double amplified_amplitude = amplitude * factor;
-    // Three components below half the bound are already inside the flux sphere.
-    if(isfinite(bound) && bound > DBL_MIN && amplified_amplitude <= 0.5 * bound) {
-        flux *= factor;
-        return;
-    }
-    // Normalize before squaring so finite extreme fluxes keep their direction.
-    const Vec3<double> scaled = {flux[0] / amplitude, flux[1] / amplitude, flux[2] / amplitude};
-    const double norm = scaled.norm();
-    const double component_bound = isfinite(bound) ? bound / norm : (energy / norm) * speed;
-    const double amplitude_limit = DMIN(DBL_MAX, component_bound);
-    if(amplified_amplitude > amplitude_limit) {
-        flux = scaled * amplitude_limit;
-    } else {
-        flux *= factor;
-    }
-    // A subnormal product can round outward at component scale. Check the stored
-    // vector in normal units and retreat by at most two representable amplitudes.
-    if(bound <= DBL_MIN) {
-        const int shift = 1 - DBL_MIN_EXP;
-        // Form the product in normal units before it can round to a quantum.
-        const double scaled_bound = ldexp(DMIN(energy, speed), shift) * DMAX(energy, speed);
-        double projection_limit = amplitude_limit;
-        for(int remaining=2; ; --remaining) {
-            const Vec3<double> stored = {ldexp(flux[0], shift), ldexp(flux[1], shift), ldexp(flux[2], shift)};
-            if(stored.norm() <= scaled_bound) {return;}
-            if(remaining == 0) {flux = {}; return;}
-            projection_limit = nextafter(projection_limit, 0.);
-            flux = scaled * projection_limit;
-        }
-    }
+    const double a = fabs(u);
+    if(a < 1.e-4) {const double a2 = a * a; return a2 * ((1. / 6.) - a2 * (1. / 180.));}
+    if(a < 20.) {return log(sinh(a) / a);}
+    return a - log(2.) - log(a) + log1p(-exp(-2. * a));
 }
-#endif
+
+/* Donor-consistent specific number-to-energy ratio for spectral CR transport fluxes.
+ * Returns 0 when the transported predicted energy is empty/nonfinite, preserves the
+ * drift-conserved committed N/E slope when populated, and enforces the exact physical
+ * rigidity-bin realizability bounds [1/E_max, 1/E_min] with a single division in the
+ * ratio clamp on the common in-bounds path. */
+KOKKOS_INLINE_FUNCTION double CR_return_flux_number_to_energy_ratio(int target, int k_CRegy, const struct gas_cell_data *cell)
+{
+    const double donor_energy_pred = cell[target].CosmicRayEnergyPred[k_CRegy];
+    if(!(donor_energy_pred > 0.) || !isfinite(donor_energy_pred)) {return 0.;}
+    const double E_GeV = return_CRbin_kinetic_energy_in_GeV_binvalsNRR(k_CRegy);
+    double corr = cell[target].Flux_Number_to_Energy_Correction_Factor[k_CRegy];
+    if(!isfinite(corr) || !(corr > 0.)) {corr = 1.;} else {corr = DMAX(0.5, DMIN(corr, 2.0));}
+    const double e_comm = cell[target].CosmicRayEnergy[k_CRegy];
+    const double n_comm = cell[target].CosmicRay_Number_in_Bin[k_CRegy];
+    if(e_comm > 0. && isfinite(e_comm) && n_comm > 0. && isfinite(n_comm)) {
+        const double num = corr * n_comm;
+        const double num_E = num * E_GeV;
+        const double xm_e = All.CR_xm_e[k_CRegy];
+        const double xp_e = All.CR_xp_e[k_CRegy];
+        if(num_E > 0. && isfinite(num_E * xp_e)) {
+            if(num_E * xm_e >= e_comm) {return 1. / (E_GeV * xm_e);}
+            if(num_E * xp_e <= e_comm) {return 1. / (E_GeV * xp_e);}
+            return num / e_comm;
+        }
+        const double ratio_min = 1. / (E_GeV * xp_e);
+        const double ratio_max = 1. / (E_GeV * xm_e);
+        const double ratio = num / e_comm;
+        if(isfinite(ratio)) {return DMAX(ratio_min, DMIN(ratio, ratio_max));}
+    }
+    return 1. / E_GeV;
+}
 
 /* this routine does the CR cooling/losses and "heating"/re-acceleration for multi-bin CR spectra: i.e. exchanging CR number
     between bins in the multi-bin approximation and modifying the spectral slope within each bin */
@@ -535,10 +613,11 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
     bbGv = dot(bhat, cell[target].Gradients.Velocity.matvec(bhat)) * All.cf_a2inv / UNIT_TIME_IN_CGS; // bhat bhat : grad u -> needed to obtain double-dot-product appropriately
     bbGv = DMAX(-0.9/dtime_cgs, DMIN(0.9/dtime_cgs , bbGv)); // our timestep limiter should ensure this, but problem is it responds to the -previous- timestep, so we need to impose an additional check here to prevent a numerical divergence when/if the gradients are inaccurate
 #endif
-    double adiabatic_min = -0.5*pp[target].Mass*DMAX(DMIN(cell[target].InternalEnergyPred,cell[target].InternalEnergy)-All.MinEgySpec,0.) / (Ucr_tot*dtime_cgs + MIN_REAL_NUMBER); if(adiabatic_coeff_divv < adiabatic_min) {adiabatic_coeff_divv = adiabatic_min;} // limit adiabatic -gains- of CRs (careful about sign convention here, negative means gain!) as this leads to too-large thermal losses, prevented by limiters in our step computing the exchange between CRs and gas in adiabatic calc above //
+    const double E_therm_avail = pp[target].Mass * DMAX(DMIN(cell[target].InternalEnergyPred, cell[target].InternalEnergy) - All.MinEgySpec, 0.);
+    double adiabatic_min = -0.5 * E_therm_avail / (Ucr_tot*dtime_cgs + MIN_REAL_NUMBER); if(adiabatic_coeff_divv < adiabatic_min) {adiabatic_coeff_divv = adiabatic_min;} // limit adiabatic -gains- of CRs (careful about sign convention here, negative means gain!) as this leads to too-large thermal losses, prevented by limiters in our step computing the exchange between CRs and gas in adiabatic calc above //
     adiabatic_coeff_divv = DMAX(-0.9/dtime_cgs, DMIN(0.9/dtime_cgs , adiabatic_coeff_divv)); // our timestep limiter should ensure this, but problem is it responds to the -previous- timestep, so we need to impose an additional check here to prevent a numerical divergence when/if the gradients are inaccurate
 
-    double Ucr_i[N_CR_PARTICLE_BINS], A_wt[N_CR_PARTICLE_BINS], Z[N_CR_PARTICLE_BINS], x_m[N_CR_PARTICLE_BINS], x_p[N_CR_PARTICLE_BINS], R0[N_CR_PARTICLE_BINS], E_GeV[N_CR_PARTICLE_BINS], bin_centered_rate_coeff[N_CR_PARTICLE_BINS], streaming_coeff[N_CR_PARTICLE_BINS], brems_coeff[N_CR_PARTICLE_BINS], M1SpeedCorrFac[N_CR_PARTICLE_BINS]={1}; int NR_key[N_CR_PARTICLE_BINS];
+    double Ucr_i[N_CR_PARTICLE_BINS], A_wt[N_CR_PARTICLE_BINS], Z[N_CR_PARTICLE_BINS], x_m[N_CR_PARTICLE_BINS], x_p[N_CR_PARTICLE_BINS], R0[N_CR_PARTICLE_BINS], E_GeV[N_CR_PARTICLE_BINS], bin_centered_rate_coeff[N_CR_PARTICLE_BINS], streaming_coeff[N_CR_PARTICLE_BINS], brems_coeff[N_CR_PARTICLE_BINS], mult_coeff[N_CR_PARTICLE_BINS], M1SpeedCorrFac[N_CR_PARTICLE_BINS]={1}; int NR_key[N_CR_PARTICLE_BINS];
     double hadronic_coeff = 6.37e-16 * nHcgs; // coefficient for hadronic/catastrophic interactions: dEtot/dt = -(coeff) * Etot, or dPtot/dt = -(coeff) * Ptot (since all p effected are in rel limit, and works by deleting N not by lowering individual E. Mannheim & Schlickeiser 1994
     double coulomb_coeff = 3.09e-16 * nHcgs * ((n_elec + 0.57*(1.-f_ion))*HYDROGEN_MASSFRAC); // default Coulomb+ionization (the two scale nearly-identically) normalization divided by GeV, b/c we need to divide the energy per CR. needs to be multiplied by ((Z*Z)/(beta*E_GeV)). Mannheim & Schlickeiser 1994
     double brems_coeff_0 = 1.39e-16  * n_elec * nHcgs; // coefficient for Bremsstrahlung [following Blumenthal & Gould, 1970]: dEkin/dt=4*alpha_finestruct*r_classical_elec^2*c * SUM[n_Z,ion * Z * (Z+1) * (ln[2*gamma_elec]-1/3) * E_kin . this needs to be multiplied by [DMAX(log(2.*gamma)-0.33,0)]; becomes dE/dt = -(coeff) * E, or dP/dt = -(coeff) * P [since all e- in rel limit].
@@ -546,10 +625,11 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
     double e_ion_coeff = 3.60e-16 * nHcgs * (1.-f_ion), e_coulomb_coeff = 6.40e-16 * nHcgs * n_elec; // electron coulomb + ionization terms - note very similar to proton ionization (slightly different normalization b/c of log terms, and always in relativistic limit. see e.g. Ginzburg and Syrovatskii, 1964; Gould and Burbidge, 1965, Ramaty and Lingenfelter, 1966. note coulomb coeff has a very weak ~0.01*log[E_cr] scaling, but this scaling is basically offset entirely by the beta-dependence of the scaling at energies of interest, and is very weak, so we ignore it. e.g. Gould 72: Edot = (3/2)*sigma_T*ne*me*c^3/(beta^2) * (log[me*c^2*beta*sqrt[gamma-1]/(hbar*sqrt(4pi*e^2*ne/me))] + log[2]*(beta^2 / 2 + 1/gamma) + 1/2 + (gamma-1)^2/(16*gamma^2)
 
     double dt_min=dtime_cgs, dt_min_e=dt_min, dt_min_p=dt_min, dt_tmp, CourFac=0.4; // courant-like factor for use in subcycling here //
-    int sign_flip_adiabatic_terms = 0, sign_key_for_adiabatic_loop = 1; // key that tells us if the adiabatic+brems+streaming terms have a strong sign flip, in which case we need to do 2 loops instead of 1
+    int sign_flip_adiabatic_terms = 0, sign_key_for_adiabatic_loop = 1; // key that tells us if the combined multiplicative terms have both gain and loss bins, requiring 2 directional passes
     double min_R_e=MAX_REAL_NUMBER, min_R_p=MAX_REAL_NUMBER, max_R_e=MIN_REAL_NUMBER, max_R_p=MIN_REAL_NUMBER; // record the minimum/max bin for e and p, for use in timestepping and limiting below (need to know if we're in the smallest bin)
     const double vA_ion_stream = Get_Gas_ion_Alfven_speed_i(target, pp, cell);
     double ln_E_GeV[N_CR_PARTICLE_BINS];
+    double stream_gain_req = 0.;
     for(k=0;k<N_CR_PARTICLE_BINS;k++) /* initialize a bunch of variables for the different bins that we'll refer to below */
     {
         Ucr_i[k] = Ucr[k]; // save initial energy for reference at the end of this loop
@@ -574,14 +654,44 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
             brems_coeff[k] = 0;
         }
         streaming_coeff[k] = CR_get_streaming_loss_rate_coeff_cached(target, k, vA_ion_stream, three_chi, pp, cell) / UNIT_TIME_IN_CGS;
+        if(!isfinite(streaming_coeff[k])) {streaming_coeff[k] = 0.;}
+        /* Apply per-bin exponential stability cap before summing aggregate energy demand so a tiny-energy bin with huge raw rate cannot starve other bins. */
+        const double stream_min_k = (NR_key[k] ? -0.45 : -0.9) / dtime_cgs;
+        if(streaming_coeff[k] < stream_min_k) {streaming_coeff[k] = stream_min_k;}
 
         M1SpeedCorrFac[k] = evaluate_cr_transport_reductionfactor(target, k, 1, cell); /* implement PFH correction term, similar to RHD with RSOL, to account for RSOL in residence time for attenuation */
 
+        if(streaming_coeff[k] < 0. && Ucr[k] > 0.) {
+            const double p_kin = NR_key[k] ? 2. : 1.;
+            stream_gain_req += (-streaming_coeff[k] * p_kin * M1SpeedCorrFac[k] * dtime_cgs) * Ucr[k];
+        }
+    }
+
+    /* Aggregate energy-budget limiter for negative (reacceleration) streaming_coeff across all bins:
+       adiabatic gains already claim at most 0.5*E_therm_avail, so allocate at most 0.25*E_therm_avail
+       in aggregate to CR reacceleration (scaling <= 1 preserves the per-bin cap above). */
+    if(stream_gain_req > 0.) {
+        const double E_stream_budget = 0.25 * E_therm_avail;
+        if(stream_gain_req > E_stream_budget) {
+            const double scale = (E_stream_budget > 0.) ? (E_stream_budget / stream_gain_req) : 0.;
+            for(k=0;k<N_CR_PARTICLE_BINS;k++) {
+                if(streaming_coeff[k] < 0.) {streaming_coeff[k] *= scale;}
+            }
+        }
+    }
+
+    int has_neg_mult = 0, has_pos_mult = 0;
+    for(k=0;k<N_CR_PARTICLE_BINS;k++)
+    {
+        double mc = adiabatic_coeff[k] + streaming_coeff[k] + brems_coeff[k];
+        /* Bound combined single-step exponential growth factor exp(-p_kin * mc * M1SpeedCorrFac * dtime_cgs) <= exp(1.5). */
+        const double mult_min_k = (NR_key[k] ? -0.75 : -1.5) / dtime_cgs;
+        if(mc < mult_min_k) {mc = mult_min_k;}
+        mult_coeff[k] = mc;
+        if(mc < 0.) {has_neg_mult = 1;} else if(mc > 0.) {has_pos_mult = 1;}
+
         // calculate the timestep limit from all possible bins, maximum step. note no constraint from hadronic here b/c cannot 'cross the bin'
-        bin_centered_rate_coeff[k] = 0;
-        double adiab_brem_coeff = adiabatic_coeff[k] + streaming_coeff[k] + brems_coeff[k]; bin_centered_rate_coeff[k]+=adiab_brem_coeff; // do constraint from adiabatic + Bremsstrahlung
-        if(adiab_brem_coeff < 0) {sign_key_for_adiabatic_loop=-1;} // note the net sign of this term for use below
-        if(k>0) {if(adiab_brem_coeff * (adiabatic_coeff[k-1] + streaming_coeff[k-1] + brems_coeff[k-1]) < 0) {sign_flip_adiabatic_terms = 1;}} // have a sign flip, and its not negligible in magnitude //
+        bin_centered_rate_coeff[k] = mc;
         if(All.CR_species_ID_in_bin[k] < 0) // e- or e+ (leptonic): do constraint from synchrotron + IC
         {
             double IC_sync_coeff = (E_GeV[k]/E_rest_e_GeV) * synchIC_coeff_0; bin_centered_rate_coeff[k]+=IC_sync_coeff;
@@ -596,7 +706,8 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
         }
     }
 
-    if(sign_flip_adiabatic_terms==1) {sign_key_for_adiabatic_loop=-1;} // have sign-flips, so adiabatic term -must- have the oppose sign. otherwise -no- sign flips, so just follow the last sign recorded above
+    sign_flip_adiabatic_terms = (has_neg_mult && has_pos_mult) ? 1 : 0;
+    sign_key_for_adiabatic_loop = has_neg_mult ? -1 : 1;
 
 #if defined(CRFLUID_ALT_REACCEL_ONLY_DIFFUSIVE)
     for(k=0;k<N_CR_PARTICLE_BINS;k++) // additional variables need to be initialized here, after the previous loop definitions
@@ -628,7 +739,7 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
         if((Ucr[k] < 1.e-10 * Ucr_tot) || (bin_centered_rate_coeff[k]==0)) {continue;} // don't bother with timestep limits if the bin contains totally negligible fraction of CR energy
         if(All.ComovingIntegrationOn) {if(All.Time < 0.12) {if(All.CR_species_ID_in_bin[k] < 0) {if(R0[k] >= 0.999*max_R_e) {continue;}}}} // don't need to apply the same timestep in the smallest bin, so long as regulated by the bin above it, since we'll just cool to 0 here in finite time and that's ok
         double abs_bin_coeff_limit = 0.05 * fabs(bin_centered_rate_coeff[k]) * M1SpeedCorrFac[k]; // set threshold for fraction of rate where we need to worry about detailed subcycling: sub-dominant processes not important here. find few percent works well here.
-        double adiab_brem_coeff = fabs(adiabatic_coeff[k] + streaming_coeff[k] + brems_coeff[k]) * M1SpeedCorrFac[k]; // do constraint from adiabatic + Bremsstrahlung
+        double adiab_brem_coeff = fabs(mult_coeff[k]) * M1SpeedCorrFac[k]; // do constraint from combined adiabatic + streaming + Bremsstrahlung
         if(adiab_brem_coeff > abs_bin_coeff_limit) {dt_tmp = CourFac * (All.CR_ln_xp[k] - All.CR_ln_xm[k]) / adiab_brem_coeff; if(All.CR_species_ID_in_bin[k]<0) {dt_min_e=DMIN(dt_min_e, dt_tmp);} else {dt_min_p=DMIN(dt_min_p, dt_tmp);}}
         if(All.CR_species_ID_in_bin[k] < 0) // e- or e+ (leptonic): do constraint from synchrotron + IC
         {
@@ -817,10 +928,9 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
                     if((etot <= 0 && de_flux_fromprevbin <= 0) || (ntot <= 0 && dn_flux_fromprevbin <= 0)) {continue;} // no CRs to actually work with here [nothing injected yet]!
 
                     double rate_prefac = 0; // coefficient for the bin-centered loss rate from this mode [-negative- loss rate = energy-gain]
-                    if(loss_mode==1 || loss_mode==4) // adiabatic + brems + streaming
+                    if(loss_mode==1 || loss_mode==4) // adiabatic + brems + streaming: routed cleanly by sign of mult_coeff[j]
                     {
-                        if(loss_mode==1) {rate_prefac = adiabatic_coeff[j];} // adiabatic always in mode=1
-                        if((sign_flip_adiabatic_terms==0) || (loss_mode==4)) {rate_prefac += brems_coeff[j] + streaming_coeff[j];} // no sign-flip, or in mode=4 so we do add the strictly-loss terms
+                        rate_prefac = mult_coeff[j];
                     }
                     if(loss_mode==2) // coulomb + ion
                     {
@@ -1043,51 +1153,73 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
     } // loop over time
 
     for(k=0; k<N_CR_PARTICLE_BINS; k++) {
-        const double initial_energy = Ucr_i[k], cooled_energy = Ucr[k];
-        if(mode_driftkick == 0) {
-            double &predicted_energy = cell[target].CosmicRayEnergyPred[k];
-            // On a kick, the solver has only changed the committed energy so far.
-            if(predicted_energy == initial_energy &&
-               ((initial_energy == 0. && cooled_energy > 0. && isfinite(cooled_energy)) ||
-                (cooled_energy == 0. && initial_energy > 0. && isfinite(initial_energy)))) {
-                // Normalize signed zero and discard flux from the empty bin.
-                predicted_energy = cooled_energy == 0. ? 0. : cooled_energy;
-                cell[target].CosmicRayFlux[k] = {};
-                cell[target].CosmicRayFluxPred[k] = {};
-                continue;
+        const double initial_energy = (isfinite(Ucr_i[k]) && Ucr_i[k] > 0.) ? Ucr_i[k] : 0.;
+        double cooled_energy;
+        if(!isfinite(Ucr[k])) {
+            if(CR_should_log_nonfinite_warning()) {
+                printf("WARNING: CR_cooling_and_losses_multibin repaired non-finite energy: ID=%llu bin=%d E_init=%.3e E_cool=%.3e\n",
+                       (unsigned long long)pp[target].ID, k, Ucr_i[k], Ucr[k]);
             }
-#if defined(TRANSPORT_SUBCYCLE) && defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
-            // The preceding transport kick and cooling advance the same cell clock.
-            if(cooled_energy >= 0. && isfinite(cooled_energy)) {predicted_energy = cooled_energy;}
-#else
-            double energy_factor = 1.;
-            if(initial_energy > 0. && cooled_energy > 0.) {
-                energy_factor = DMAX(1.e-10, DMIN(1.e10, cooled_energy / initial_energy));
-            }
-            predicted_energy *= energy_factor;
-#endif
+            cooled_energy = initial_energy;
+        } else {
+            cooled_energy = (Ucr[k] > 0.) ? Ucr[k] : 0.;
         }
-
-        double flux_factor = 1.;
+        if(Ucr[k] != cooled_energy) {Ucr[k] = cooled_energy;}
+        if(mode_driftkick == 0) {
+            if(cooled_energy == 0.) {
+                ntot_evolved[k] = 0.;
+            } else if(!(ntot_evolved[k] > 0.) || !isfinite(ntot_evolved[k])) {
+                if(!isfinite(ntot_evolved[k]) && CR_should_log_nonfinite_warning()) {
+                    printf("WARNING: CR_cooling_and_losses_multibin repaired non-finite CR number: ID=%llu bin=%d E_cool=%.3e N=%.3e\n",
+                           (unsigned long long)pp[target].ID, k, cooled_energy, ntot_evolved[k]);
+                }
+                ntot_evolved[k] = cooled_energy / return_CRbin_kinetic_energy_in_GeV_binvalsNRR(k);
+            }
+        }
+        const double speed = CRFLUID_REDUCED_C_CODE(k);
+        double flux_factor = 0.;
         if(initial_energy > 0. && cooled_energy > 0.) {
             flux_factor = DMAX(1.e-2, DMIN(1.e2, cooled_energy / initial_energy));
         }
-#if defined(TRANSPORT_SUBCYCLE) && defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
+
         if(mode_driftkick == 0) {
-            if(cooled_energy > 0. && isfinite(cooled_energy)) {
-                const double speed = CRFLUID_REDUCED_C_CODE(k);
-                CR_scale_cooling_flux(cell[target].CosmicRayFlux[k], flux_factor, cooled_energy, speed);
-                CR_scale_cooling_flux(cell[target].CosmicRayFluxPred[k], flux_factor, cooled_energy, speed);
+            double &predicted_energy = cell[target].CosmicRayEnergyPred[k];
+            const double old_pred = (isfinite(predicted_energy) && predicted_energy > 0.) ? predicted_energy : 0.;
+#if defined(TRANSPORT_SUBCYCLE) && defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
+            // The preceding transport kick and cooling advance the same cell clock.
+            predicted_energy = cooled_energy;
+#else
+            // Exact copy when synced; proportional for losses (avoids cancellation and
+            // over-draining); additive for gains (never amplifies unsynced predictor
+            // increments by cooled/initial), saturated to finite range.
+            if(old_pred == initial_energy) {
+                predicted_energy = cooled_energy;
+            } else if(initial_energy > 0. && cooled_energy <= initial_energy) {
+                predicted_energy = old_pred * (cooled_energy / initial_energy);
+            } else {
+                const double cand = old_pred + (cooled_energy - initial_energy);
+                predicted_energy = (cand > 0.) ? (isfinite(cand) ? cand : DBL_MAX) : 0.;
+            }
+#endif
+            if(cooled_energy > 0. && initial_energy > 0.) {
+                CR_scale_and_limit_flux(cell[target].CosmicRayFlux[k], flux_factor, cooled_energy, speed);
             } else {
                 cell[target].CosmicRayFlux[k] = {};
+            }
+            if(predicted_energy > 0. && old_pred > 0.) {
+                const double pred_flux_factor = (initial_energy > 0.)
+                                              ? DMAX(1.e-2, DMIN(1.e2, predicted_energy / old_pred))
+                                              : 1.0;
+                CR_scale_and_limit_flux(cell[target].CosmicRayFluxPred[k], pred_flux_factor, predicted_energy, speed);
+            } else {
                 cell[target].CosmicRayFluxPred[k] = {};
             }
-            continue;
-        }
-#endif
-        for(int kdir=0; kdir<3; kdir++) {
-            if(mode_driftkick == 0) {cell[target].CosmicRayFlux[k][kdir] *= flux_factor;}
-            cell[target].CosmicRayFluxPred[k][kdir] *= flux_factor;
+        } else {
+            if(cooled_energy > 0. && initial_energy > 0.) {
+                CR_scale_and_limit_flux(cell[target].CosmicRayFluxPred[k], flux_factor, cooled_energy, speed);
+            } else {
+                cell[target].CosmicRayFluxPred[k] = {};
+            }
         }
     }
     return; // all done!
@@ -1267,7 +1399,7 @@ KOKKOS_INLINE_FUNCTION double CosmicRay_Update_DriftKick(int i, double dt_entr, 
         closure_f1 = 3.-2.*three_chi; closure_f2 = 1.-three_chi; // prefactors for both terms below //
 
         // this is the exact solution for the CR flux-update equation over a finite timestep dt: it needs to be solved this way [implicitly] as opposed to explicitly for dt because in the limit of dt_cr_dimless being large, the problem exactly approaches the diffusive solution
-        Vec3<double> DtCosmicRayFlux={}, flux={}, CR_veff={}; double CR_vmag=0, q_cr=0, cr_m1_k=CRFLUID_REDUCED_C_CODE(k_CRegy), rsol_correction_factor=cosmicrayfluid_rsol_corrfac(k_CRegy), P0_cr, fac_for_DtCosmicRayFlux; P0_cr=Get_Gas_CosmicRayPressure(i, k_CRegy, cell);
+        Vec3<double> DtCosmicRayFlux={}, flux={}; double q_cr=0, cr_m1_k=CRFLUID_REDUCED_C_CODE(k_CRegy), rsol_correction_factor=cosmicrayfluid_rsol_corrfac(k_CRegy), P0_cr, fac_for_DtCosmicRayFlux; P0_cr=Get_Gas_CosmicRayPressure(i, k_CRegy, cell);
         double kappa_abs = fabs(cell[i].CosmicRayDiffusionCoeff[k_CRegy]);
         double cr_speed = DMAX(cell[i].MaxSignalVel , DMIN(cr_m1_k , kappa_abs * inv_L_phys_10));
         double gamma_cr = GAMMA_COSMICRAY(k_CRegy);
@@ -1286,31 +1418,46 @@ KOKKOS_INLINE_FUNCTION double CosmicRay_Update_DriftKick(int i, double dt_entr, 
         double dt_f_mag = (dt_f_m > 0) ? sqrt(dt_f_m) : 0.;
 #if defined(CRFLUID_EVOLVE_SPECTRUM)
         double flux_diff=dt_f_mag, flux_stream=fabs(rsol_correction_factor*v_Alfven*(gamma_cr*eCR)); // estimate contribution to flux from both diffusive and streaming components
-        double frac_diff=flux_diff/(flux_diff+flux_stream); // fraction of flux from diffusive term
+        const double flux_sum = flux_diff + flux_stream;
+        const double frac_diff = (flux_sum > 0. && isfinite(flux_sum)) ? DMIN(1., DMAX(0., flux_diff / flux_sum)) : 0.; // fraction of flux from diffusive term
         double alpha_v=0.,alpha_qN=0.,alpha_qE=1.,alpha_nu=-0.6,alpha_L=0.,alpha_f0=CR_return_spectral_slope_target(i,k_CRegy, cell); // values of coefficients: replace hard-coded alpha_nu with lookup to actual function numerically, below
         double xi = All.CR_global_max_rigidity_in_bin[k_CRegy] / All.CR_global_min_rigidity_in_bin[k_CRegy]; // bin width in our units
         double ln_xi = log(xi);
-        int kCR_p=k_CRegy, kCR_m=k_CRegy-1; // want two neighboring bins with same species
-        if(k_CRegy<N_CR_PARTICLE_BINS-1) {if(All.CR_species_ID_in_bin[k_CRegy+1]==All.CR_species_ID_in_bin[k_CRegy]) {kCR_m++; kCR_p++;}} // check if can use this and next, or use this and below
-        double xi_pm_sq = (All.CR_global_min_rigidity_in_bin[kCR_p]*All.CR_global_max_rigidity_in_bin[kCR_p])/(All.CR_global_min_rigidity_in_bin[kCR_m]*All.CR_global_max_rigidity_in_bin[kCR_m]); // square of bin ratio to next bin for numerical derivative
-        double beta_k = beta_bins[k_CRegy], beta_p = beta_bins[kCR_p], beta_m = beta_bins[kCR_m]; // get beta factors needed to go between scattering rates and diffusivities
-        alpha_nu = 2.0 * log((beta_p*beta_p*cell[i].CosmicRayDiffusionCoeff[kCR_m]) / (beta_m*beta_m*cell[i].CosmicRayDiffusionCoeff[kCR_p])) / log(xi_pm_sq); // numerically calculate the slope of the scattering-rate dependence for any functional form
+        int kCR_m = -1, kCR_p = -1; // want two neighboring bins with same species
+        if(k_CRegy + 1 < N_CR_PARTICLE_BINS && All.CR_species_ID_in_bin[k_CRegy + 1] == All.CR_species_ID_in_bin[k_CRegy]) {
+            kCR_m = k_CRegy; kCR_p = k_CRegy + 1;
+        } else if(k_CRegy > 0 && All.CR_species_ID_in_bin[k_CRegy - 1] == All.CR_species_ID_in_bin[k_CRegy]) {
+            kCR_m = k_CRegy - 1; kCR_p = k_CRegy;
+        }
+        double beta_k = beta_bins[k_CRegy];
+        if(kCR_m >= 0 && kCR_p >= 0) {
+            const double xi_pm_sq = (All.CR_global_min_rigidity_in_bin[kCR_p]*All.CR_global_max_rigidity_in_bin[kCR_p])/(All.CR_global_min_rigidity_in_bin[kCR_m]*All.CR_global_max_rigidity_in_bin[kCR_m]); // square of bin ratio to next bin for numerical derivative
+            const double beta_p = beta_bins[kCR_p], beta_m = beta_bins[kCR_m];
+            const double kappa_m = fabs(cell[i].CosmicRayDiffusionCoeff[kCR_m]);
+            const double kappa_p = fabs(cell[i].CosmicRayDiffusionCoeff[kCR_p]);
+            if(xi_pm_sq > 0. && xi_pm_sq != 1. && beta_p > 0. && beta_m > 0. && kappa_m > 0. && kappa_p > 0. && isfinite(kappa_m) && isfinite(kappa_p)) {
+                const double alpha_nu_cand = 2.0 * log((beta_p*beta_p*kappa_m) / (beta_m*beta_m*kappa_p)) / log(xi_pm_sq); // numerically calculate the slope of the scattering-rate dependence for any functional form
+                if(isfinite(alpha_nu_cand)) {alpha_nu = alpha_nu_cand;}
+            }
+        }
         if(CR_check_if_bin_is_nonrelativistic(k_CRegy)) {alpha_v=1.; alpha_qE=2.;} // correct to non-relativistic values as needed
         if(beta_k<1. && beta_k>0.) {double one_minus_beta2=1.-beta_k*beta_k; alpha_v=one_minus_beta2*one_minus_beta2; alpha_qE=1.+sqrt(one_minus_beta2);} // these are exact in terms of beta, so good approx here using bin-centered beta values
         alpha_L = -0.5*alpha_nu; // this is an approximate model, since usually in steady state we end up with alpha_L roughly following this scaling -- but note that to leading order in the most important quantity here which is the -ratio- of omega_n to omega_e, the alpha_L term factors out //
         double alpha_mu = alpha_v - (alpha_nu + 0*alpha_L); // use value of alpha-mu for diffusive equilibrium, the regime where this term matters [alpha_L term zero'd here because we're taking really the ratio of omega_1 over omega_delta, more like omega_kappa in the reference]
         double flux_n_over_e_factor_approx = 1. + ((alpha_qN-alpha_qE)*(alpha_v+alpha_mu)/12.)*ln_xi*ln_xi; // approximate series expansion, should use full expressions here
         double c0_a=1.+DMAX(DMIN(alpha_f0,0.),-6.)-alpha_L, d_ab=2.*alpha_v-alpha_nu, c0_b=c0_a+d_ab, c0_a_e=c0_a+alpha_qE, c0_b_e=c0_b+alpha_qE; // define a bunch of the coefficients we'll need (alpha_qN == 0 so c0_a_n == c0_a, c0_b_n == c0_b)
-        double exp_a = exp(ln_xi * c0_a);
-        double exp_b = exp(ln_xi * c0_b);
-        double exp_c = exp(ln_xi * (-0.5 * d_ab)); /* c0_c = -alpha_v + 0.5*alpha_nu = -0.5 * d_ab */
-        double exp_qE = (alpha_qE == 1.0) ? xi : exp(ln_xi * alpha_qE); /* alpha_qE in [1, 2], xi > 1: finite O(1) factor */
-        double omega_k_e = (c0_a_e/c0_b_e) * ((exp_b*exp_qE - 1.)/(exp_a*exp_qE - 1.)) * exp_c; // this is the exact value for the omega_e term we need here
-        double omega_k_n = (c0_a/c0_b) * ((exp_b - 1.)/(exp_a - 1.)) * exp_c; // this is the exact value for the omega_n term we need here
+        // Exact identity: ((exp(x_b)-1)/x_b) / ((exp(x_a)-1)/x_a) * exp(-0.5*(x_b-x_a)) == sinhc(x_b/2)/sinhc(x_a/2),
+        // evaluated in log-domain so both omega_e and omega_n/omega_e are singularity-free and overflow-free for any finite alpha_nu.
+        const double half_ln_xi = 0.5 * ln_xi;
+        const double log_omega_e = CR_log_sinhc(half_ln_xi * c0_b_e) - CR_log_sinhc(half_ln_xi * c0_a_e);
+        const double log_omega_n = CR_log_sinhc(half_ln_xi * c0_b)   - CR_log_sinhc(half_ln_xi * c0_a);
+        const double omega_k_e = isfinite(log_omega_e) ? exp(log_omega_e) : 0.;
         if(omega_k_e>0.1 && omega_k_e<2. && isfinite(omega_k_e)) {DtCosmicRayFlux *= omega_k_e;} // correct the energy flux (what we evolve by default) by its omega [this absolute correction is less important than the relative correction below, but since we have it, let's use it]
-        double flux_n_over_e_factor = omega_k_n / omega_k_e; // exact value
-        if((flux_n_over_e_factor<0) || (!isfinite(flux_n_over_e_factor))) {flux_n_over_e_factor = flux_n_over_e_factor_approx;}
+        const double log_ratio = log_omega_n - log_omega_e;
+        double flux_n_over_e_factor = isfinite(log_ratio) ? exp(log_ratio) : 0.; // exact value
+        if(!(flux_n_over_e_factor > 0.) || !isfinite(flux_n_over_e_factor)) {flux_n_over_e_factor = isfinite(flux_n_over_e_factor_approx) ? flux_n_over_e_factor_approx : 1.0;}
         double flux_n_over_e_factor_modulated = 1. + (flux_n_over_e_factor-1.) * frac_diff;
+        if(!isfinite(flux_n_over_e_factor_modulated)) {flux_n_over_e_factor_modulated = 1.0;}
         cell[i].Flux_Number_to_Energy_Correction_Factor[k_CRegy] = DMAX(DMIN(flux_n_over_e_factor_modulated, 2.0), 0.5); // equilibrium streaming solution is alpha_mu->-alpha_v such that bin-centered is exact, so mean correction applies only to flux 'portion' of this
 #endif
         if(dt_f_mag>0) {DtCosmicRayFlux *= (1.0 + rsol_correction_factor * v_Alfven * (gamma_cr * eCR) / dt_f_mag);} // (tilde[c]/c) * v_a * (ecr+Pcr), in same direction as gradient wants to 'push' naturally [natural direction of F]
@@ -1333,14 +1480,7 @@ KOKKOS_INLINE_FUNCTION double CosmicRay_Update_DriftKick(int i, double dt_entr, 
         dt_cr_dimless = DMIN(dt_cr_dimless , 0.1); // arbitrary limiter here for some additional numerical stability
         if((dt_cr_dimless > 0)&&(dt_cr_dimless < 20.)) {q_cr = exp(-dt_cr_dimless);} // factor for CR interpolation
         flux = q_cr*flux + (1.-q_cr)*DtCosmicRayFlux; // updated flux
-        CR_veff = flux/(eCR+MIN_REAL_NUMBER); CR_vmag = CR_veff.norm_sq(); // effective streaming speed
-        if((CR_vmag <= 0) || (isnan(CR_vmag))) // check for valid numbers
-        {
-            flux = {}; CR_veff = {}; // zero if invalid
-        } else {
-            double CR_vmax = cr_m1_k; // enforce a hard upper limit here, though shouldn't be needed with modern formulation
-            if(CR_vmag > CR_vmax*CR_vmax) {CR_vmag = sqrt(CR_vmag); flux *= CR_vmax/CR_vmag; CR_veff *= CR_vmax/CR_vmag;} // limit flux to free-streaming speed [as with RT]
-        }
+        CR_scale_and_limit_flux(flux, 1.0, eCR, cr_m1_k); // limit flux to free-streaming speed without norm_sq overflow
 
         /* update scalar CR energy. first update the CR energies from fluxes. since this is positive-definite, some additional care is needed */
         double dCR_dt = cell[i].DtCosmicRayEnergy[k_CRegy], eCR_tmp = eCR;
@@ -1350,11 +1490,23 @@ KOKKOS_INLINE_FUNCTION double CosmicRay_Update_DriftKick(int i, double dt_entr, 
 #endif
         if(dCR > dCRmax) {dCR=dCRmax;} // don't allow excessively large values
         if(dCR < -eCR_tmp) {dCR=-eCR_tmp;} // don't allow it to go negative
-        double eCR_0, eCR_00; eCR_00 = eCR_tmp; eCR_tmp += dCR; if((eCR_tmp<0)||(isnan(eCR_tmp))) {eCR_tmp=0;} // check against energy going negative or nan
+        double eCR_0, eCR_00; eCR_00 = eCR_tmp;
+        if(!isfinite(dCR) || !isfinite(eCR_tmp + dCR)) {
+            if(CR_should_log_nonfinite_warning()) {
+                printf("WARNING: CosmicRay_Update_DriftKick repaired non-finite energy update: ID=%llu bin=%d mode=%d eCR=%.3e dCR=%.3e\n",
+                       (unsigned long long)pp[i].ID, k_CRegy, mode, eCR, dCR);
+            }
+            eCR_tmp = (isfinite(eCR) && eCR > 0.) ? eCR : 0.;
+        } else {
+            eCR_tmp += dCR;
+            if(!(eCR_tmp > 0.)) {eCR_tmp = 0.;}
+        }
         if(mode==0) {cell[i].CosmicRayEnergy[k_CRegy]=eCR_tmp;} else {cell[i].CosmicRayEnergyPred[k_CRegy]=eCR_tmp;} // updated energy
-#if defined(CRFLUID_EVOLVE_SPECTRUM)
-        if(eCR_tmp == 0.) {flux = {};} // a drained bin cannot carry directed flux
-#endif
+        if(eCR_tmp == 0.) {
+            flux = {}; // a drained bin cannot carry directed flux
+        } else if(eCR_tmp < eCR) {
+            CR_scale_and_limit_flux(flux, 1.0, eCR_tmp, cr_m1_k); // enforce |flux| <= c_red * eCR_tmp after transport energy drain
+        }
         if(mode==0) {cell[i].CosmicRayFlux[k_CRegy]=flux;} else {cell[i].CosmicRayFluxPred[k_CRegy]=flux;}
         eCR_0 = eCR_tmp; // save this value for below
 
@@ -1367,7 +1519,14 @@ KOKKOS_INLINE_FUNCTION double CosmicRay_Update_DriftKick(int i, double dt_entr, 
             if(CR_check_if_bin_is_nonrelativistic(k_CRegy)) {xm_e = xm*xm; xp_e = xp*xp;} // extra power of p in energy equation accounted for here, all that's needed
             double N_min = eCR_tmp / (E_GeV * xp_e * (1.-1.e-4)); // even with arbitrarily large slopes we cannot exceed this limit: all CRs 'piled up' at highest energy
             double N_max = eCR_tmp / (E_GeV * xm_e * (1.+1.e-4)); // even with arbitrarily large slopes we cannot exceed this limit: all CRs 'piled up' at lowest energy
-            n_new = DMIN(DMAX(n_new,N_min),N_max); if((n_new<0) || (isnan(n_new))) {n_new=0;}
+            if(!isfinite(n_new)) {
+                if(CR_should_log_nonfinite_warning()) {
+                    printf("WARNING: CosmicRay_Update_DriftKick repaired non-finite CR number: ID=%llu bin=%d n0=%.3e dN=%.3e eCR=%.3e\n",
+                           (unsigned long long)pp[i].ID, k_CRegy, n0, dN, eCR_tmp);
+                }
+                n_new = (eCR_tmp > 0.) ? (eCR_tmp / E_GeV) : 0.;
+            }
+            n_new = DMIN(DMAX(n_new,N_min),N_max); if(!(n_new > 0.) || !isfinite(n_new)) {n_new=0;}
             cell[i].CosmicRay_Number_in_Bin[k_CRegy] = n_new; // alright, updated CR number for evolution equations
         }
 #endif
@@ -1375,10 +1534,20 @@ KOKKOS_INLINE_FUNCTION double CosmicRay_Update_DriftKick(int i, double dt_entr, 
 #if defined(COOLING_OPERATOR_SPLIT)
         /* now need to account for the adiabatic heating/cooling of the 'fluid', here, with gamma=GAMMA_COSMICRAY(k_CRegy) */
         double dCR_div = CR_calculate_adiabatic_gasCR_exchange_term(i, dt_entr, (GAMMA_COSMICRAY(k_CRegy)-1.)*eCR_tmp, mode, pp, cell); // this will handle the update below - separate subroutine b/c we want to allow it to appear in a couple different places
+#if !defined(CRFLUID_EVOLVE_SPECTRUM)
+        if(!isfinite(dCR_div)) {dCR_div = 0.;}
+        dCR_div = DMAX(dCR_div, -eCR_tmp);
+#endif
         double uf = DMAX(u0 - dCR_div/pp[i].Mass , All.MinEgySpec); // final updated value of internal energy per above
         if(mode==0) {cell[i].InternalEnergy = uf;} else {cell[i].InternalEnergyPred = uf;} // update gas
 #if !defined(CRFLUID_EVOLVE_SPECTRUM)
-        if(mode==0) {cell[i].CosmicRayEnergy[k_CRegy] += dCR_div;} else {cell[i].CosmicRayEnergyPred[k_CRegy] += dCR_div;} // update CRs: note if explicitly evolving spectrum, this is done separately below //
+        double eCR_post_ad = eCR_tmp + dCR_div;
+        if(!(eCR_post_ad > 0.) || !isfinite(eCR_post_ad)) {eCR_post_ad = 0.;}
+        if(mode==0) {cell[i].CosmicRayEnergy[k_CRegy] = eCR_post_ad;} else {cell[i].CosmicRayEnergyPred[k_CRegy] = eCR_post_ad;} // update CRs: note if explicitly evolving spectrum, this is done separately below //
+        if(eCR_post_ad < eCR_tmp) {
+            CR_scale_and_limit_flux(flux, 1.0, eCR_post_ad, cr_m1_k);
+            if(mode==0) {cell[i].CosmicRayFlux[k_CRegy]=flux;} else {cell[i].CosmicRayFluxPred[k_CRegy]=flux;}
+        }
 #endif
 #endif
 
