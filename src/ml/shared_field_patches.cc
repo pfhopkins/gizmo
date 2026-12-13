@@ -24,7 +24,10 @@
 #include "../declarations/allvars.h"
 #include "../gravity/gravity_box_distance.h"
 #include "../gravity/forcetree.h"
+#include "../gravity/gpu_gravity_tree.h"
+#include "../gravity/let_data.h"
 #include "../core/proto.h"
+#include "../core/timestep_functions.h"
 #include "../mesh/kernel.h"
 #include "../gravity/gravtree_force_kernel.h"
 #include "../system/gpu_particles_arena.h"
@@ -578,12 +581,381 @@ static void fill_basis_gh_scratch(const double u[3], const SfpMonosPOD &monos,
     }
 }
 
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) && !defined(ADAPTIVE_GRAVSOFT_FORALL)
+struct SfpAgsNearOut
+{
+    double  da[3];
+    double  dj[3];
+    uint8_t ok;
+};
+
+static ml_arena::DeviceBuf1D<int>           g_ags_idx;
+static ml_arena::DeviceBuf1D<SfpAgsNearOut> g_ags_out;
+static double                              *g_ags_drift_table_dev = nullptr;
+#ifdef PMGRID
+static ml_arena::DeviceBuf1D<float>         g_ags_pm_tab;
+static bool                                 g_ags_pm_tab_ready = false;
+#endif
+
+static void sfp_ags_release_device_pools(void)
+{
+    g_ags_idx.release();
+    g_ags_out.release();
+    if(g_ags_drift_table_dev) {
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_ags_drift_table_dev);
+        g_ags_drift_table_dev = nullptr;
+    }
+#ifdef PMGRID
+    g_ags_pm_tab.release();
+    g_ags_pm_tab_ready = false;
+#endif
+}
+
+static bool sfp_ags_gpu_tree_ready(const struct gpu_gravity_tree_soa_t *&soa_out,
+                                   struct DriftKickTableView &dtab_out)
+{
+    soa_out = nullptr;
+    if(gizmo_gpu_default_space_is_host()) {return false;}
+    if(!gizmo_particle_storage_device_reads_in_place()) {return false;}
+    if(!Kokkos::SpaceAccessibility<SfpExecSpace, GIZMO_KOKKOS_SHARED_SPACE>::accessible) {return false;}
+    if(!force_tree_is_allocated() || All.TreeNodeIndexBase <= 0) {return false;}
+    if(!gpu_gravity_tree_valid()) {return false;}
+
+    const struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
+    if(!soa || !soa->center || !soa->len || !soa->mass || !soa->s || !soa->sibling ||
+       !soa->nextnode || !soa->bitflags || !soa->maxsoft || !soa->hmax || !soa->vmax ||
+       !soa->node_ti || !soa->node_vs || !soa->nextnode_aux) {return false;}
+#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
+    if(!soa->gasmass) {return false;}
+#endif
+    if(AllocatedForeignNodes > 0 &&
+       (!soa->foreign_leaf_tag || !soa->foreign_leaf_type ||
+        !soa->foreign_leaf_zeta || !soa->foreign_leaf_soft)) {return false;}
+
+    if(!gpu_gravity_tree_nodes_current_at(All.Ti_Current)) {
+        if(!gpu_gravity_tree_oneway_safe_at(All.Ti_Current)) {
+            if(!(gpu_node_dirty_count() > 0 &&
+                 gpu_node_dirty_bring_gravity_current(All.Ti_Current) == 0 &&
+                 gpu_gravity_tree_oneway_safe_at(All.Ti_Current))) {
+                return false;
+            }
+        }
+    }
+    if(drift_kick_table_mirror_refresh(&g_ags_drift_table_dev, &dtab_out) != 0) {return false;}
+    soa_out = soa;
+    return true;
+}
+#endif
+
 } // anonymous namespace
 
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) && !defined(ADAPTIVE_GRAVSOFT_FORALL)
 bool ml_sfp_eval_ags_gas_near_zeta_host(int target_idx, double da_zeta[3], double dj_zeta[3])
 {
     return sfp_eval_ags_gas_near_zeta_impl(target_idx, da_zeta, dj_zeta);
+}
+
+void ml_sfp_eval_ags_gas_near_zeta_batch(const int *target_indices, int n_targets,
+                                         double *da_zeta_out, double *dj_zeta_out,
+                                         uint8_t *ok_out)
+{
+    if(n_targets <= 0 || !target_indices || !da_zeta_out || !ok_out) {return;}
+
+    bool hard_ineligible = (!force_tree_is_allocated() || All.TreeNodeIndexBase <= 0);
+#if !defined(NEIGHBORS_MUST_BE_COMPUTED_EXPLICITLY_IN_FORCETREE) && !defined(GRAVITY_HYBRID_OPENING_CRIT)
+    if(All.ErrTolTheta > 0.0) {hard_ineligible = true;}
+#endif
+    if(hard_ineligible) {
+        for(int m = 0; m < n_targets; m++) {
+            da_zeta_out[3 * m + 0] = da_zeta_out[3 * m + 1] = da_zeta_out[3 * m + 2] = 0.0;
+            if(dj_zeta_out) {dj_zeta_out[3 * m + 0] = dj_zeta_out[3 * m + 1] = dj_zeta_out[3 * m + 2] = 0.0;}
+            ok_out[m] = 0;
+        }
+        return;
+    }
+
+    const struct gpu_gravity_tree_soa_t *soa = nullptr;
+    struct DriftKickTableView dtab_snap{};
+    if(n_targets >= 32 && sfp_ags_gpu_tree_ready(soa, dtab_snap)) {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+        SfpExecSpace exec;
+        g_ags_idx.ensure(n_targets, "ml_sfp_ags_idx_d", "ml_sfp_ags_idx_h", 1024);
+        g_ags_out.ensure(n_targets, "ml_sfp_ags_out_d", "ml_sfp_ags_out_h", 1024);
+        for(int m = 0; m < n_targets; m++) {g_ags_idx.h(m) = target_indices[m];}
+        g_ags_idx.copy_to_device(exec, n_targets);
+
+#ifdef PMGRID
+        if(!g_ags_pm_tab_ready) {
+            g_ags_pm_tab.ensure(GRAVTREE_SHORTRANGE_NTAB, "ml_sfp_ags_pm_d", "ml_sfp_ags_pm_h", GRAVTREE_SHORTRANGE_NTAB);
+            for(int t = 0; t < GRAVTREE_SHORTRANGE_NTAB; t++) {g_ags_pm_tab.h(t) = shortrange_table[t];}
+            g_ags_pm_tab.copy_to_device(exec, GRAVTREE_SHORTRANGE_NTAB);
+            g_ags_pm_tab_ready = true;
+        }
+        auto d_pm_tab = g_ags_pm_tab.d;
+#endif
+
+        auto d_idx = g_ags_idx.d;
+        auto d_out = g_ags_out.d;
+        const struct particle_data *kp = P;
+        const int treeBase   = All.TreeNodeIndexBase;
+        const int treeSlots  = All.TreeParticleSlots;
+        const int localEnd   = treeBase + Numnodestree;
+        const int foreignBeg = treeBase + MaxNodes;
+        const int foreignEnd = foreignBeg + AllocatedForeignNodes;
+        const int maxNodes   = MaxNodes;
+        const int flCap      = soa->foreign_leaf_cap;
+        const int nnAuxSize  = soa->nextnode_aux_size;
+        const integertime ti_cur = All.Ti_Current;
+        const double soft0_floor = (double)All.ForceSoftening[0];
+
+        const Vec3<MyFloat>     *t_center  = soa->center;
+        const MyFloat           *t_len     = soa->len;
+        const Vec3<MyGravFloat> *t_s       = soa->s;
+        const MyGravFloat       *t_mass    = soa->mass;
+#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
+        const MyGravFloat       *t_gasmass = soa->gasmass;
+#endif
+        const int               *t_sib     = soa->sibling;
+        const int               *t_next    = soa->nextnode;
+        const unsigned int      *t_flags   = soa->bitflags;
+        const MyGravFloat       *t_maxsoft = soa->maxsoft;
+        const MyGravFloat       *t_hmax    = soa->hmax;
+        const MyGravFloat       *t_vmax    = soa->vmax;
+        const Vec3<MyGravFloat> *t_vs      = soa->node_vs;
+        const integertime       *t_ti      = soa->node_ti;
+        const int               *t_nn_aux  = soa->nextnode_aux;
+        const int               *t_fl_tag  = soa->foreign_leaf_tag;
+        const int               *t_fl_type = soa->foreign_leaf_type;
+        const MyFloat           *t_fl_zeta = soa->foreign_leaf_zeta;
+        const MyFloat           *t_fl_soft = soa->foreign_leaf_soft;
+
+        Kokkos::parallel_for("ml_sfp_ags_gas_near_zeta_dev",
+            Kokkos::RangePolicy<SfpExecSpace>(exec, 0, n_targets),
+            KOKKOS_LAMBDA(const int m) {
+                SfpAgsNearOut out{};
+                out.da[0] = out.da[1] = out.da[2] = 0.0;
+                out.dj[0] = out.dj[1] = out.dj[2] = 0.0;
+                out.ok = 1;
+
+                const int target_idx = d_idx(m);
+                const double pmass_i = (double)kp[target_idx].Mass;
+                if(!(pmass_i > 0.0)) {d_out(m) = out; return;}
+
+                double h_i = (double)kp[target_idx].ForceSoftening;
+                if(h_i < soft0_floor) {h_i = soft0_floor;}
+                double zeta_i = 0.0;
+                grav_target_select_soft_and_zeta(0, kp[target_idx].AGS_zeta, h_i, zeta_i);
+                const double px_i = (double)kp[target_idx].Pos[0];
+                const double py_i = (double)kp[target_idx].Pos[1];
+                const double pz_i = (double)kp[target_idx].Pos[2];
+                const double vx_i = (double)kp[target_idx].Vel[0];
+                const double vy_i = (double)kp[target_idx].Vel[1];
+                const double vz_i = (double)kp[target_idx].Vel[2];
+                (void)vx_i; (void)vy_i; (void)vz_i;
+
+#ifdef PMGRID
+#ifdef PM_PLACEHIGHRESREGION
+                Vec3<double> pos_pm{px_i, py_i, pz_i};
+                const int pm_hr = pmforce_is_particle_high_res(0, pos_pm) ? 1 : 0;
+                const double asmth = pm_hr ? (double)All.Asmth[1] : (double)All.Asmth[0];
+#else
+                const double asmth = (double)All.Asmth[0];
+#endif
+                const double asmthfac = grav_pm_asmthfac(asmth);
+#endif
+
+                double da0 = 0.0, da1 = 0.0, da2 = 0.0;
+                double dj0 = 0.0, dj1 = 0.0, dj2 = 0.0;
+                int no = treeBase;
+                while(no >= 0) {
+                    if(no < treeBase) {
+                        if(no >= treeSlots || no >= nnAuxSize) {out.ok = 0; break;}
+                        const volatile int is_other_gas = (no != target_idx && kp[no].Type == 0 && kp[no].Mass > 0.0) ? 1 : 0;
+                        if(is_other_gas) {
+                            double jx = (double)kp[no].Pos[0];
+                            double jy = (double)kp[no].Pos[1];
+                            double jz = (double)kp[no].Pos[2];
+                            if(kp[no].Ti_current != ti_cur) {
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(BOX_REFLECT_X) || defined(BOX_REFLECT_Y) || defined(BOX_REFLECT_Z)
+                                out.ok = 0; break;
+#else
+                                const double dt_drift = get_drift_factor_impl(kp[no].Ti_current, ti_cur,
+                                                                              timestep_dilation_factor(no, kp), &dtab_snap);
+                                if(!isfinite(dt_drift)) {out.ok = 0; break;}
+                                jx += (double)kp[no].Vel[0] * dt_drift;
+                                jy += (double)kp[no].Vel[1] * dt_drift;
+                                jz += (double)kp[no].Vel[2] * dt_drift;
+#endif
+                            }
+                            double dx = jx - px_i;
+                            double dy = jy - py_i;
+                            double dz = jz - pz_i;
+                            gravity_box_nearest_image(dx, dy, dz, -1);
+                            const double r2 = dx*dx + dy*dy + dz*dz;
+                            if(r2 > 0.0) {
+                                double h_p = (double)kp[no].ForceSoftening;
+                                if(h_p < soft0_floor) {h_p = soft0_floor;}
+                                const double h_max = (h_i > h_p) ? h_i : h_p;
+                                if(r2 < h_max * h_max) {
+                                    const double r = sqrt(r2);
+                                    double fac_corr = grav_ags_zeta_pair_corr(r, pmass_i, (double)kp[no].Mass, 0, 0,
+                                                                              h_i, h_p, zeta_i, (double)kp[no].AGS_zeta);
+                                    if(fac_corr != 0.0) {
+#ifdef PMGRID
+                                        const int tabindex = grav_pm_shortrange_tabindex(asmthfac, r);
+                                        if(!grav_pm_shortrange_in_range(tabindex)) {fac_corr = 0.0;}
+                                        else {fac_corr *= (double)d_pm_tab(tabindex);}
+#endif
+                                        da0 += fac_corr * dx;
+                                        da1 += fac_corr * dy;
+                                        da2 += fac_corr * dz;
+#if defined(COMPUTE_JERK_IN_GRAVTREE) && defined(ADAPTIVE_TREEFORCE_UPDATE)
+                                        dj0 += fac_corr * ((double)kp[no].Vel[0] - vx_i);
+                                        dj1 += fac_corr * ((double)kp[no].Vel[1] - vy_i);
+                                        dj2 += fac_corr * ((double)kp[no].Vel[2] - vz_i);
+#endif
+                                    }
+                                }
+                            }
+                        }
+                        no = t_nn_aux[no];
+                        continue;
+                    }
+
+                    const bool in_local   = (no < localEnd);
+                    const bool in_foreign = (no >= foreignBeg && no < foreignEnd);
+                    if(!in_local && !in_foreign) {out.ok = 0; break;}
+
+                    const int slot = no - treeBase;
+                    const double nmass = (double)t_mass[slot];
+                    if(nmass <= 0.0) {no = t_sib[slot]; continue;}
+#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
+                    if((double)t_gasmass[slot] <= 0.0) {no = t_sib[slot]; continue;}
+#endif
+                    int fl_tag = 0;
+                    int fs = -1;
+                    if(in_foreign) {
+                        fs = slot - maxNodes;
+                        if(fs < 0 || fs >= flCap) {out.ok = 0; break;}
+                        fl_tag = t_fl_tag[fs];
+                    }
+                    const grav_node_kind_t node_kind = grav_classify_node(in_foreign ? 1 : 0, fl_tag, t_next[slot], t_flags[slot]);
+
+                    if(node_kind == GRAV_NODE_FOREIGN_LEAF) {
+                        int ptype_sec = -1;
+                        double zeta_sec = 0.0, h_p = 0.0;
+                        if(grav_apply_foreign_leaf_identity(fl_tag, t_fl_type[fs], (double)t_fl_zeta[fs], (double)t_fl_soft[fs],
+                                                            &ptype_sec, &zeta_sec, &h_p) && ptype_sec == 0) {
+                            double jx = (double)t_s[slot][0];
+                            double jy = (double)t_s[slot][1];
+                            double jz = (double)t_s[slot][2];
+                            const integertime nti = t_ti[slot];
+                            if(nti != ti_cur) {
+#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
+                                out.ok = 0; break;
+#else
+                                const double dt_drift = get_drift_factor_impl(nti, ti_cur, 1.0, &dtab_snap);
+                                if(!isfinite(dt_drift)) {out.ok = 0; break;}
+                                jx += (double)t_vs[slot][0] * dt_drift;
+                                jy += (double)t_vs[slot][1] * dt_drift;
+                                jz += (double)t_vs[slot][2] * dt_drift;
+#endif
+                            }
+                            double dx = jx - px_i;
+                            double dy = jy - py_i;
+                            double dz = jz - pz_i;
+                            gravity_box_nearest_image(dx, dy, dz, -1);
+                            const double r2 = dx*dx + dy*dy + dz*dz;
+                            const double h_max = (h_i > h_p) ? h_i : h_p;
+                            if(r2 > 0.0 && r2 < h_max * h_max) {
+                                const double r = sqrt(r2);
+                                double fac_corr = grav_ags_zeta_pair_corr(r, pmass_i, nmass, 0, 0, h_i, h_p, zeta_i, zeta_sec);
+                                if(fac_corr != 0.0) {
+#ifdef PMGRID
+                                    const int tabindex = grav_pm_shortrange_tabindex(asmthfac, r);
+                                    if(!grav_pm_shortrange_in_range(tabindex)) {fac_corr = 0.0;}
+                                    else {fac_corr *= (double)d_pm_tab(tabindex);}
+#endif
+                                    da0 += fac_corr * dx;
+                                    da1 += fac_corr * dy;
+                                    da2 += fac_corr * dz;
+#if defined(COMPUTE_JERK_IN_GRAVTREE) && defined(ADAPTIVE_TREEFORCE_UPDATE)
+                                    dj0 += fac_corr * ((double)t_vs[slot][0] - vx_i);
+                                    dj1 += fac_corr * ((double)t_vs[slot][1] - vy_i);
+                                    dj2 += fac_corr * ((double)t_vs[slot][2] - vz_i);
+#endif
+                                }
+                            }
+                        }
+                        no = t_sib[slot];
+                        continue;
+                    }
+
+                    double h_node_max = (double)t_maxsoft[slot];
+                    if((double)t_hmax[slot] > h_node_max) {h_node_max = (double)t_hmax[slot];}
+                    if(soft0_floor > h_node_max) {h_node_max = soft0_floor;}
+                    double pad_drift = 0.0;
+                    const integertime nti = t_ti[slot];
+                    if(nti != ti_cur) {
+                        if(nti > ti_cur) {out.ok = 0; break;}
+                        pad_drift = motion_bound_widening((double)t_vmax[slot], nti, ti_cur, &dtab_snap);
+                        if(!(pad_drift >= 0.0) || !isfinite(pad_drift)) {out.ok = 0; break;}
+                    }
+                    const double r_search = ((h_i > h_node_max) ? h_i : h_node_max) + 0.5 * (double)t_len[slot] + pad_drift;
+
+                    double dx = (double)t_center[slot][0] - px_i;
+                    double dy = (double)t_center[slot][1] - py_i;
+                    double dz = (double)t_center[slot][2] - pz_i;
+                    gravity_box_nearest_image(dx, dy, dz, -1);
+                    if(fabs(dx) > r_search || fabs(dy) > r_search || fabs(dz) > r_search) {
+                        no = t_sib[slot];
+                        continue;
+                    }
+                    if(node_kind == GRAV_NODE_FOREIGN_TRUNCATED || node_kind == GRAV_NODE_FOREIGN_UNSHIPPABLE) {
+                        out.ok = 0; break;
+                    }
+                    no = t_next[slot];
+                }
+
+                out.da[0] = da0; out.da[1] = da1; out.da[2] = da2;
+                out.dj[0] = dj0; out.dj[1] = dj1; out.dj[2] = dj2;
+                d_out(m) = out;
+            });
+
+        g_ags_out.copy_to_host(exec, n_targets);
+        exec.fence();
+        for(int m = 0; m < n_targets; m++) {
+            const SfpAgsNearOut &o = g_ags_out.h(m);
+            ok_out[m] = o.ok;
+            da_zeta_out[3 * m + 0] = o.da[0];
+            da_zeta_out[3 * m + 1] = o.da[1];
+            da_zeta_out[3 * m + 2] = o.da[2];
+            if(dj_zeta_out) {
+                dj_zeta_out[3 * m + 0] = o.dj[0];
+                dj_zeta_out[3 * m + 1] = o.dj[1];
+                dj_zeta_out[3 * m + 2] = o.dj[2];
+            }
+        }
+        return;
+    }
+
+    /* Host OpenMP fallback (CPU builds or when GPU tree mirror is unavailable). */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 32) if(n_targets >= 64)
+#endif
+    for(int m = 0; m < n_targets; m++) {
+        double da[3], dj[3];
+        const bool ok = sfp_eval_ags_gas_near_zeta_impl(target_indices[m], da, dj);
+        ok_out[m] = ok ? 1 : 0;
+        da_zeta_out[3 * m + 0] = da[0];
+        da_zeta_out[3 * m + 1] = da[1];
+        da_zeta_out[3 * m + 2] = da[2];
+        if(dj_zeta_out) {
+            dj_zeta_out[3 * m + 0] = dj[0];
+            dj_zeta_out[3 * m + 1] = dj[1];
+            dj_zeta_out[3 * m + 2] = dj[2];
+        }
+    }
 }
 #endif
 
@@ -934,6 +1306,24 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
     g_pools.ensure(n_patches, std::max(total_targets, 1));
 
     /* Pack patch metadata, walked anchors, and interior targets into persistent mirror views */
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) && !defined(ADAPTIVE_GRAVSOFT_FORALL)
+    std::vector<int> ags_anch_idx;
+    if(grav_patch_gas_uses_ags_near_split) {
+        for(int p = 0; p < n_patches; p++) {
+            const PatchEntry &pe = g_patches[p];
+            if(pe.ptype != 0) {continue;}
+            for(int a = 0; a < ML_SFP_N_ANCH; a++) {ags_anch_idx.push_back(pe.anchors[a]);}
+        }
+    }
+    std::vector<double>  ags_anch_da(ags_anch_idx.size() * 3, 0.0);
+    std::vector<double>  ags_anch_dj(ags_anch_idx.size() * 3, 0.0);
+    std::vector<uint8_t> ags_anch_ok(ags_anch_idx.size(), 0);
+    if(!ags_anch_idx.empty()) {
+        ml_sfp_eval_ags_gas_near_zeta_batch(ags_anch_idx.data(), (int)ags_anch_idx.size(),
+                                            ags_anch_da.data(), ags_anch_dj.data(), ags_anch_ok.data());
+    }
+    int ags_anch_cursor = 0;
+#endif
     int t_cursor = 0;
     for(int p = 0; p < n_patches; p++) {
         const PatchEntry &pe = g_patches[p];
@@ -971,14 +1361,18 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
             ar.jerk[0] = ar.jerk[1] = ar.jerk[2] = 0.0;
 #endif
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) && !defined(ADAPTIVE_GRAVSOFT_FORALL)
-            if(grav_patch_gas_uses_ags_near_split && pe.ptype == 0 && !pm.ags_incomplete) {
-                double da_z[3], dj_z[3];
-                if(!ml_sfp_eval_ags_gas_near_zeta_host(idx, da_z, dj_z)) {
+            if(grav_patch_gas_uses_ags_near_split && pe.ptype == 0) {
+                const int m = ags_anch_cursor++;
+                if(!ags_anch_ok[m]) {
                     pm.ags_incomplete = 1;
-                } else {
-                    ar.acc[0] -= da_z[0]; ar.acc[1] -= da_z[1]; ar.acc[2] -= da_z[2];
+                } else if(!pm.ags_incomplete) {
+                    ar.acc[0] -= ags_anch_da[3 * m + 0];
+                    ar.acc[1] -= ags_anch_da[3 * m + 1];
+                    ar.acc[2] -= ags_anch_da[3 * m + 2];
 #if defined(COMPUTE_JERK_IN_GRAVTREE) && defined(ADAPTIVE_TREEFORCE_UPDATE)
-                    ar.jerk[0] -= dj_z[0]; ar.jerk[1] -= dj_z[1]; ar.jerk[2] -= dj_z[2];
+                    ar.jerk[0] -= ags_anch_dj[3 * m + 0];
+                    ar.jerk[1] -= ags_anch_dj[3 * m + 1];
+                    ar.jerk[2] -= ags_anch_dj[3 * m + 2];
 #endif
                 }
             }
@@ -1456,6 +1850,24 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
         }
     }
 
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) && !defined(ADAPTIVE_GRAVSOFT_FORALL)
+    std::vector<int> ags_tgt_idx;
+    if(grav_patch_gas_uses_ags_near_split) {
+        for(int p = 0; p < n_patches; p++) {
+            if(g_pools.h_res(p).accepted != 0 && g_patches[p].ptype == 0) {
+                for(int idx : g_patches[p].skipped) {ags_tgt_idx.push_back(idx);}
+            }
+        }
+    }
+    std::vector<double>  ags_tgt_da(ags_tgt_idx.size() * 3, 0.0);
+    std::vector<double>  ags_tgt_dj(ags_tgt_idx.size() * 3, 0.0);
+    std::vector<uint8_t> ags_tgt_ok(ags_tgt_idx.size(), 0);
+    if(!ags_tgt_idx.empty()) {
+        ml_sfp_eval_ags_gas_near_zeta_batch(ags_tgt_idx.data(), (int)ags_tgt_idx.size(),
+                                            ags_tgt_da.data(), ags_tgt_dj.data(), ags_tgt_ok.data());
+    }
+    int ags_tgt_cursor = 0;
+#endif
     for(int p = 0; p < n_patches; p++) {
         const PatchEntry &pe = g_patches[p];
         const SfpPatchRes &pr = g_pools.h_res(p);
@@ -1499,19 +1911,25 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
             const int idx = pe.skipped[k];
             const SfpTargetOut &to = g_pools.h_tout(pm.skip_off + k);
             double da_z[3] = {0.0, 0.0, 0.0};
+#if defined(COMPUTE_JERK_IN_GRAVTREE) && defined(ADAPTIVE_TREEFORCE_UPDATE)
             double dj_z[3] = {0.0, 0.0, 0.0};
+#endif
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) && !defined(ADAPTIVE_GRAVSOFT_FORALL)
             if(do_ags_restore) {
-                if(!ml_sfp_eval_ags_gas_near_zeta_host(idx, da_z, dj_z)) {
+                const int m = ags_tgt_cursor++;
+                if(!ags_tgt_ok[m]) {
                     processed_flag[idx] = 0;
                     n_fallback++;
                     s_fallb++;
                     continue;
                 }
+                da_z[0] = ags_tgt_da[3 * m + 0]; da_z[1] = ags_tgt_da[3 * m + 1]; da_z[2] = ags_tgt_da[3 * m + 2];
+#if defined(COMPUTE_JERK_IN_GRAVTREE) && defined(ADAPTIVE_TREEFORCE_UPDATE)
+                dj_z[0] = ags_tgt_dj[3 * m + 0]; dj_z[1] = ags_tgt_dj[3 * m + 1]; dj_z[2] = ags_tgt_dj[3 * m + 2];
+#endif
             }
 #endif
             (void)do_ags_restore;
-            (void)dj_z;
             P[idx].GravAccel = Vec3<double>{to.acc[0] + da_z[0], to.acc[1] + da_z[1], to.acc[2] + da_z[2]};
             P[idx].tidal_tensorps[0][0] = to.tid[0];
             P[idx].tidal_tensorps[1][1] = to.tid[1];
@@ -1671,6 +2089,9 @@ void ml_sfp_post_finalize(void)
 void ml_sfp_release_device_pools(void)
 {
     g_pools.release();
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) && !defined(ADAPTIVE_GRAVSOFT_FORALL)
+    sfp_ags_release_device_pools();
+#endif
 }
 
 void ml_sfp_finalize(void)

@@ -23,6 +23,9 @@ void ml_sfp_release_device_pools(void);
 void ml_sfp_finalize(void);
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) && !defined(ADAPTIVE_GRAVSOFT_FORALL)
 bool ml_sfp_eval_ags_gas_near_zeta_host(int target_idx, double da_zeta[3], double dj_zeta[3]);
+void ml_sfp_eval_ags_gas_near_zeta_batch(const int *target_indices, int n_targets,
+                                         double *da_zeta_out, double *dj_zeta_out,
+                                         uint8_t *ok_out);
 #endif
 
 #endif /* GIZMO_ML_SHARED_FIELD_PATCHES_H */
