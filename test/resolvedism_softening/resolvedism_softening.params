@@ -1,0 +1,32 @@
+% Evrard collapse with single stars: adaptive gas softening with its floor, fixed star softening.
+% G = M = R = 1. MinGasKernelRadiusFractional is left unset on purpose: its default (1) sets the floor 2.8 x SofteningGas.
+% Snapshot times are multiples of the largest timestep bin.
+InitCondFile                       resolvedism_softening_ics
+OutputDir                          output
+TimeMax                            0.8
+TimeBetSnapshot                    0.1
+MaxSizeTimestep                    0.001
+MinSizeTimestep                    1e-10
+DesNumNgb                          32
+MaxNumNgbDeviation                 0.1
+GravityConstantInternal            1
+UnitLength_in_cm                   3.085678e+21
+UnitMass_in_g                      1.989e+43
+UnitVelocity_in_cm_per_s           100000
+BoxSize                            10
+SofteningGas                       0.0125
+SofteningHalo                      0.0125
+Softening_Type2                    0.0125
+Softening_Type3                    0.0125
+Softening_Type4                    0.005
+Softening_Type5                    0.0125
+CritPhysDensity                    1e30
+SfEffPerFreeFall                   1
+CourantFac                         0.1
+ResubmitOn                         0
+ResubmitCommand                    none
+ErrTolTheta                        0.7
+ErrTolForceAcc                     0.001
+TimeBetStatistics                  0.5
+ErrTolIntAccuracy                  0.01
+MaxRMSDisplacementFac              0.1
