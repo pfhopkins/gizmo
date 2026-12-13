@@ -20,6 +20,7 @@
 #include "../declarations/gpu_error_check.h"
 #include "../declarations/gpu_dispatch_templates.h"   /* gizmo_gpu_default_space_is_host */
 #include "gpu_gravity_tree.h"
+#include "gpu_let_pack.h"
 #include "gpu_topology_finalize.h"   /* gizmo_gpu_prepare_shared_for_free */
 #include "forcetree.h"   /* force_treebuild_generation() — SoA-drift stamp invalidation key */
 
@@ -90,7 +91,7 @@ static void free_arrays_(bool invalidate_stamps = true)
         gpu_gravity_soa_invalidate_born_stamp_();
     }
     /* Role-pure 3-slab release: batch async host-prefetch on at most 3 slabs behind ONE
-     * hipDeviceSynchronize() before freeing, instead of ~26 separate managed allocations. */
+     * stream synchronization before freeing, instead of one wait per managed allocation. */
     void *to_free[3];
     int n_free = 0;
     int any_prefetched = 0;
@@ -646,14 +647,11 @@ extern "C" void gpu_gravity_tree_prefetch_foreign_soa(int foreign_start, int n_f
     push_rng(soa_.mass,     sizeof(MyGravFloat),       start_slot, count);
     push_rng(soa_.sibling,  sizeof(int),               start_slot, count);
     push_rng(soa_.nextnode, sizeof(int),               start_slot, count);
-    push_rng(soa_.father,   sizeof(int),               start_slot, count);
     push_rng(soa_.bitflags, sizeof(unsigned int),      start_slot, count);
     push_rng(soa_.maxsoft,  sizeof(MyGravFloat),       start_slot, count);
     push_rng(soa_.N_part,   sizeof(long),              start_slot, count);
     push_rng(soa_.node_vs,  sizeof(Vec3<MyGravFloat>), start_slot, count);
-    push_rng(soa_.hmax,     sizeof(MyGravFloat),       start_slot, count);
     push_rng(soa_.vmax,     sizeof(MyGravFloat),       start_slot, count);
-    push_rng(soa_.divVmax,  sizeof(MyGravFloat),       start_slot, count);
     push_rng(soa_.node_ti,  sizeof(integertime),       start_slot, count);
 
     if(soa_.foreign_leaf_cap > foreign_start) {
@@ -724,6 +722,7 @@ extern "C" void gpu_gravity_tree_release(void)
     gpu_force_drift_release();
     gpu_moment_refresh_release();
     gpu_gravtree_tables_release();
+    gpu_let_pack_release();
 }
 
 extern "C" void gpu_gravity_tree_retire(void)
@@ -891,14 +890,15 @@ static inline int nd_is_unsafe_(void) {return __atomic_load_n(&nd_unsafe_, __ATO
 
 static inline void nd_release_storage_(void)
 {
-    if(nd_seen_) {gizmo_gpu_tree_soa_release(nd_seen_); nd_seen_ = NULL;}
-    if(nd_list_) {gizmo_gpu_tree_soa_release(nd_list_); nd_list_ = NULL;}
+    if(nd_seen_) {free(nd_seen_); nd_seen_ = NULL;}
+    if(nd_list_) {free(nd_list_); nd_list_ = NULL;}
     nd_cap_ = 0;
 }
 
 /* Size to the LIVE installed range, and rebuild if it moved. Growing loses the
    epoch on purpose: the slot->index mapping itself changed, so held claims would
-   describe different nodes. */
+   describe different nodes. Host-only allocation: no kernel ever reads nd_seen_/nd_list_,
+   so keeping them in plain host DRAM prevents C2C atomics under GPU_TREE_STORAGE_PLACEMENT=2. */
 static int nd_ensure_(void)
 {
     /* The answer writes the SoA, so the set can only be as large as the mirror it
@@ -910,10 +910,9 @@ static int nd_ensure_(void)
     if(cap <= 0) {return 1;}
     if(cap != nd_cap_) {
         nd_release_storage_();
-        nd_seen_ = (unsigned int *) tree_soa_alloc((size_t) cap * sizeof(unsigned int));
-        nd_list_ = (int *)          tree_soa_alloc((size_t) cap * sizeof(int));
+        nd_seen_ = (unsigned int *) calloc((size_t) cap, sizeof(unsigned int));
+        nd_list_ = (int *)          malloc((size_t) cap * sizeof(int));
         if(!nd_seen_ || !nd_list_) {nd_release_storage_(); return 1;}
-        for(int k = 0; k < cap; k++) {nd_seen_[k] = 0u;}
         nd_cap_ = cap; nd_gen_ = 0; nd_count_ = 0;
     }
     return 0;
@@ -977,19 +976,18 @@ struct gpu_node_dirty_view_t gpu_node_dirty_view(void)
 void gpu_node_dirty_grow_to(int cap)
 {
     if(!nd_seen_ || !nd_list_ || cap <= nd_cap_) {return;}
-    unsigned int *seen = (unsigned int *) tree_soa_alloc((size_t) cap * sizeof(unsigned int));
-    int          *list = (int *)          tree_soa_alloc((size_t) cap * sizeof(int));
+    unsigned int *seen = (unsigned int *) calloc((size_t) cap, sizeof(unsigned int));
+    int          *list = (int *)          malloc((size_t) cap * sizeof(int));
     if(!seen || !list) {
-        if(seen) {gizmo_gpu_tree_soa_release(seen);}
-        if(list) {gizmo_gpu_tree_soa_release(list);}
+        free(seen);
+        free(list);
         nd_mark_unsafe_();   /* the next prepare sweeps, as before; nothing is lost silently */
         return;
     }
-    for(int k = 0; k < nd_cap_; k++) {seen[k] = nd_seen_[k];}
-    for(int k = nd_cap_; k < cap; k++) {seen[k] = 0u;}
+    memcpy(seen, nd_seen_, (size_t) nd_cap_ * sizeof(unsigned int));
     const int n = (nd_count_ < nd_cap_) ? nd_count_ : nd_cap_;
-    for(int k = 0; k < n; k++) {list[k] = nd_list_[k];}
-    gizmo_gpu_tree_soa_release(nd_seen_); gizmo_gpu_tree_soa_release(nd_list_);
+    if(n > 0) {memcpy(list, nd_list_, (size_t) n * sizeof(int));}
+    free(nd_seen_); free(nd_list_);
     nd_seen_ = seen; nd_list_ = list; nd_cap_ = cap;
 }
 

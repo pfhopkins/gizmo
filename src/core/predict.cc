@@ -281,6 +281,7 @@ void gizmo_full_drift_to(integertime time1)
        otherwise skip and costs nothing else -- the alternative is a false claim that
        suppresses the very scan that would notice it. */
     if(drift_particles_batch(NULL, NumPart, time1) == 0) {g_last_full_drift_Ti = time1;}
+    nlr_mode_b_sym_step_cache_invalidate();
     /* drift_particle just multiplied KernelRadius by kernel_radius_drift_factor for every
      * particle. Mark the whole pool h-dirty so the next
      * NGL build / next ghost_exchange refreshes compact_xyzh.h from current P[].
@@ -315,26 +316,16 @@ void move_particles(integertime time1)
      * IMPORTANT: do NOT advance g_last_full_drift_Ti here — full drift
      * has not happened, so a subsequent gizmo_full_drift_to(time1) call
      * (e.g. before domain_decomp) must still execute the full loop. */
-    int n_active = 0;
-    /* Materialize the active list into a vector once so we can both drive the
-     * drift loop AND batch-mark h-dirty after. Vector construction is O(N_active)
-     * and trivially parallelizable; the drift loop dominates anyway.
-     *
-     * OMP over the global iterator ActiveParticleList isn't trivially
-     * parallelizable (range-based-for over a custom container). Single-thread
-     * host iteration is fine — drift_particle's per-particle work bounds the
-     * loop, paralleling here gains little. */
-    std::vector<int> active_idx;
-    active_idx.reserve(ActiveParticleList.size());
-    for(int i : ActiveParticleList) {
-        active_idx.push_back(i);
-        n_active++;
-    }
-    drift_particles_batch(active_idx.data(), (int) active_idx.size(), time1);
+    const int n_active = (int) ActiveParticleList.size();
+    const int *active_ptr = (n_active > 0) ? ActiveParticleList.data() : NULL;
+    drift_particles_batch(active_ptr, n_active, time1);
     /* drift_particle just multiplied KernelRadius for each active particle
      * (predict.cc:160,229). Mark h-dirty for both GPU SIDX tracker and host
      * glt cache via the SSOT helper. */
-    if(n_active > 0) gizmo_mark_kernel_radius_dirty_indices(active_idx.data(), n_active);
+    if(n_active > 0) {
+        gizmo_mark_kernel_radius_dirty_indices(active_ptr, n_active);
+        nlr_mode_b_sym_step_cache_invalidate();
+    }
 }
 
 
@@ -466,37 +457,7 @@ void drift_particle(int i, integertime time1)
     using boundary conditions that you should not) */
 double Get_DtB_FaceArea_Limiter(int i, struct particle_data *pp, struct gas_cell_data *cell)
 {
-#ifdef HYDRO_SPH
-    (void)i; (void)pp; (void)cell;
-    return 1;
-#else
-    /* define some variables */
-    double dt_entr = get_particle_timestep_in_physical(i, pp);
-    /* check the magnitude of the predicted change in B-fields, vs. B-magnitude */
-    Vec3<double> dB = cell[i].DtB * (dt_entr / All.cf_atime); /* converts to code units of Vol_code*B_code = Vol_phys*B_phys/a */
-    double dBmag = dB.norm(), Bmag = cell[i].BPred.norm();
-    /* also make sure to check the actual pressure, since if P>>B, we will need to allow larger changes in B per timestep */
-    double P_BV_units = sqrt(2.*cell[i].Pressure*All.cf_a3inv)*pp[i].Mass/cell[i].Density / All.cf_a2inv;
-    /* the above should be in CODE Bcode*Vol_code units! */
-    double Bmag_max = DMAX(Bmag, DMIN( P_BV_units, 10.*Bmag ));
-    /* now check how accurately the cell is 'closed': the face areas are ideally zero */
-    double area_sum = fabs(cell[i].Face_Area[0])+fabs(cell[i].Face_Area[1])+fabs(cell[i].Face_Area[2]);
-    /* but this needs to be normalized to the 'expected' area given KernelRadius */
-    double area_norm = Get_Particle_Expected_Area(pp[i].KernelRadius * All.cf_atime);
-    /* ok, with that in hand, define an error tolerance based on this */
-    if(area_norm>0)
-    {
-        double area_norm_min_threshold = 0.001;
-        double area_norm_weight = 200.0;
-        if(area_sum/area_norm > area_norm_min_threshold)
-        {
-            double tol = (All.CourantFac/0.2) * DMAX( 0.01, area_norm/(area_norm_weight * area_sum) );
-            tol *= Bmag_max; /* give the limiter dimensions */
-            if(dBmag > tol) {return tol/dBmag;} /* now actually check if we exceed this */
-        }
-    }
-    return 1;
-#endif
+    return Get_DtB_FaceArea_Limiter_impl(i, get_particle_timestep_in_physical(i, pp), pp, cell);
 }
 
 

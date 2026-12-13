@@ -16,6 +16,7 @@
 #include "../domain/domain.h"
 #include "../gravity/let_data.h"
 #include "../gravity/gpu_peano_walk.h"
+#include "../mesh/mode_b_local_walker.h"
 
 static FILE *fd;
 
@@ -732,6 +733,8 @@ void restart(int modus)
 		  int ivm;
 		  for(ivm = 0; ivm < Numnodestree; ivm++) {Extnodes_base[ivm].Flag = 0;}
 		  GlobFlag = 0;
+		  mode_b_host_tree_invalidate();
+		  mode_b_host_tree_build();
 		}
 	    }
 
@@ -774,6 +777,10 @@ void restart(int modus)
       {
         if(ThisTask == 0) {printf("Doing an extra domain decomposition because a restart file could not supply its domain layout\n"); fflush(stdout);}
         domain_Decomposition(0, 0, 0, 0);
+      }
+    else if(modus != 0)
+      {
+        gpu_particles_arena_prefetch_to_device();
       }
   }
 }

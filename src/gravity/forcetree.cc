@@ -22,6 +22,7 @@
 #include "../mesh/gpu_neighbor_list.h" /* gizmo_mark_kernel_radius_dirty_indices */
 #include "../mesh/nlr_radius_policy.h" /* SSOT helper for force_hmax_per_type_particle_radius */
 #include "../mesh/source_reach_map.h"  /* symmetric export routing, built when its measured-cost gate wants it */
+#include "../mesh/mode_b_local_walker.h" /* ModeBHostTreeView host-DRAM mirror lifecycle */
 #include "../core/timestep_functions.h" /* Hermite source eligibility + prediction, inline (a cross-TU call here costs ~16% of the walk) */
 #ifdef SUBFIND
 #include "../structure/subfind/subfind.h"
@@ -547,6 +548,7 @@ int force_treebuild(int npart, struct unbind_data *mp)
 {
     int flag;
     source_reach_map_invalidate();   /* until rebuilt below, symmetric exports use the node bound */
+    mode_b_host_tree_invalidate();   /* invalidate host-DRAM Mode-B mirror before rebuilding canonical tree */
     /* Adaptive LET foreign-arena retry: force_treebuild owns the rebuild loop (same
      * idiom as the TreeAllocFactor-overflow retry below). On a retryable LET overflow
      * we grow the adaptive floor and rebuild the whole tree from scratch -- the foreign
@@ -643,6 +645,11 @@ int force_treebuild(int npart, struct unbind_data *mp)
             return FORCE_TREE_NEEDS_OWNERSHIP_RESTORE;
         }
     }
+
+    struct ForceTreeLeafChainGuard {
+        ~ForceTreeLeafChainGuard() { gpu_topology_build_release_leaf_chain(); }
+    } force_tree_leaf_chain_guard;
+    (void) force_tree_leaf_chain_guard;
 
 let_build_attempt:
     /* reset force_add_element insertion counter at each full build. */
@@ -790,6 +797,7 @@ let_build_attempt:
 #else
     let_exchange_status_t let_status = LET_OK;   /* no consumer of imported subtrees in this build */
 #endif
+    gpu_topology_build_release_leaf_chain();
     int pseudo_status = force_exchange_pseudodata_complete();
 
     /* Classify globally (worst status wins). A send-buffer malloc failure
@@ -798,7 +806,7 @@ let_build_attempt:
      * A LET_OVERFLOW_RETRYABLE on any rank triggers an arena grow + full rebuild.
      * Deciding globally keeps every rank on the same path (downstream + retry are
      * collective). */
-    long long flags_local[4], flags_any[4] = {0, 0, 0, 0};
+    long long flags_local[8], flags_any[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     flags_local[0] = (let_status == LET_OVERFLOW_RETRYABLE) ? 1LL : 0LL;
     flags_local[1] = ((let_status == LET_PACK_OOM) || (let_status == LET_COVER_OOM) || (let_status == LET_ARENA_SHORT) || (let_status == LET_FOREIGN_STORAGE_SHORT) || (let_status == LET_UNPACK_INTERNAL) || (pseudo_status != 0)) ? 1LL : 0LL;
     /* Whether this is a build over the whole particle set, for the integrity check at the end.
@@ -809,7 +817,13 @@ let_build_attempt:
        collective. Any rank answering "not the whole set" vetoes, hence MAX of the negation. */
     flags_local[2] = (mp == NULL && npart == NumPart) ? 0LL : 1LL;
     flags_local[3] = foreign_needed;
-    MPI_Allreduce(flags_local, flags_any, 4, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+    /* The LET phase split rides the same reduction (slowest rank per phase, no collective of its own). */
+#ifdef TREE_IMPORTS_FOREIGN_SUBTREES
+    let_phase_report_local(&flags_local[4]);
+#else
+    flags_local[4] = flags_local[5] = flags_local[6] = flags_local[7] = 0;
+#endif
+    MPI_Allreduce(flags_local, flags_any, 8, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
     int overflow_any = (int) flags_any[0], hardfail_any = (int) flags_any[1], not_whole_tree_any = (int) flags_any[2];
     long long need_max = flags_any[3];
 
@@ -917,7 +931,21 @@ let_build_attempt:
         }
         gizmo_exit_bad_stop_if_requested("treebuild:before_publish");
         g_force_treebuild_generation++;   /* topology + Father[] + node structure changed: before the map build, which reads the top-leaf map cached per generation */
+        if(!not_whole_tree_any && pseudo_ok) {mode_b_host_tree_build();}
         source_reach_map_build(!not_whole_tree_any && pseudo_ok);   /* closes the prior tree's gate account and arms the deferred post-density build */
+#ifdef TREE_IMPORTS_FOREIGN_SUBTREES
+        if(building_gravity_tree && !not_whole_tree_any)
+        {
+            /* Where the LET exchange of the gravity builds spends its time, per phase on its slowest rank. */
+            static double let_phase_cum[3] = {0, 0, 0};
+            static long long let_phase_builds = 0;
+            for(int k = 0; k < 3; k++) {let_phase_cum[k] += 1.0e-6 * (double) flags_any[4 + k];}
+            let_phase_builds++;
+            PRINT_STATUS(" ..LET phases (slowest rank, s): setup %.3f pack %.3f exchange+install %.3f, open tests %lld; cumulative over %lld builds: %.2f %.2f %.2f",
+                         1.0e-6 * (double) flags_any[4], 1.0e-6 * (double) flags_any[5], 1.0e-6 * (double) flags_any[6], flags_any[7],
+                         let_phase_builds, let_phase_cum[0], let_phase_cum[1], let_phase_cum[2]);
+        }
+#endif
         if(building_gravity_tree && !not_whole_tree_any)
         {
             /* Track actual foreign-node demand cleanly without overshooting the live
@@ -2594,6 +2622,7 @@ void force_tree_note_type_presence(int particle)
     const int type = (int) P[particle].Type;
     if(type < 0 || type >= 6) {return;}
     const unsigned int bit = (1u << ((unsigned int) type + BITFLAG_TYPEPRESENT_SHIFT));
+    gravity_note_retyped(particle);   /* the source-reach map's per-type reach for its top leaf */
 
     int no = Father[particle];
     if(no < 0)
@@ -2616,6 +2645,7 @@ void force_tree_note_type_presence(int particle)
         const int has_mirror = (soa && soa->bitflags && k_soa >= 0);
         if(!(Nodes[no].u.d.bitflags & bit)) {Nodes[no].u.d.bitflags |= bit;}
         if(has_mirror && !(soa->bitflags[k_soa] & bit)) {soa->bitflags[k_soa] |= bit;}
+        mode_b_host_tree_sync_node(no);
         no = Nodes[no].u.d.father;
     }
 }
@@ -2652,6 +2682,7 @@ void force_add_element_to_tree(int iparent, int ichild)
     if(TreeReconstructFlag)
     {
         Father[ichild] = g_force_global_topology_valid ? Father[iparent] : -1;
+        mode_b_host_tree_invalidate();
         return;
     }
 #endif
@@ -2676,6 +2707,7 @@ void force_add_element_to_tree(int iparent, int ichild)
         if(htmp > Extnodes[father].hmax_per_type[ptype]) {
             Extnodes[father].hmax_per_type[ptype] = (MyFloat)htmp;
         }
+        mode_b_host_tree_on_insert(iparent, ichild, no, father, ptype, htmp, (double) new_hmax);
     }
     /* Keep SoA walk-mirror coherent with the AoS Extnodes
      * change above.  hmax is read by the walk's opening criteria (vmax was
@@ -3031,6 +3063,8 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
     unsigned char *payload_loaded = (unsigned char *) ws;
 #endif
     int n_records = 0;
+    const ModeBHostTreeView *hv_grav = mode_b_host_tree_view_if_ready();
+    const int *nextnode_host = (hv_grav && hv_grav->nextnode) ? hv_grav->nextnode : Nextnode;
 #define GRAV_WALK_MASK_SET(mask, m)  ((mask)[(m) / GRAV_WALK_MASK_BITS] |= (1ULL << ((m) % GRAV_WALK_MASK_BITS)))
 #define GRAV_WALK_MASK_TEST(mask, m) (((mask)[(m) / GRAV_WALK_MASK_BITS] >> ((m) % GRAV_WALK_MASK_BITS)) & 1ULL)
 
@@ -3769,7 +3803,7 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                 DataNodeList[exportindex[task]].NodeList[exportnodecount[task]++] =
                 DomainNodeIndex[no - (treeBase + maxNodes + maxForeignNodes)];
                 if(exportnodecount[task] < NODELISTLENGTH) {DataNodeList[exportindex[task]].NodeList[exportnodecount[task]] = -1;}
-                no = Nextnode[treeSlots + (no - treeBase - maxNodes - maxForeignNodes)];
+                no = nextnode_host[treeSlots + (no - treeBase - maxNodes - maxForeignNodes)];
                 continue;
             }
             /* ok we have an internal node on the local processor, need to decide if we open it and go further or keep it */
@@ -3941,7 +3975,7 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
 
         /* advance for used nodes: note this used to be above, now handled down here so we can use the 'no/nop' structures above */
         if(no < treeSlots) {
-            no = Nextnode[no];
+            no = nextnode_host[no];
         } else {
             no = nop->u.d.sibling;
         }
@@ -5167,31 +5201,24 @@ int force_tree_grow_foreign_storage(long long foreign_needed, int sync_grow_any)
     }
     else
     {
-        /* Slow path: physically grow foreign storage with a headroom ladder
-         * 1.75x -> 1.35x -> 1.25x -> exact, clamped to MaxForeignNodes and gated by
-         * spec_grow_fits_checked so tight-memory runs never OOM while roomy 128N runs stop
-         * triggering cascading single-rank grow stalls every few steps. */
-        long long target_175 = (long long) n_foreign_req + ((long long) n_foreign_req * 3LL) / 4LL;
-        if((long long) n_foreign_pref > target_175) {target_175 = (long long) n_foreign_pref;}
-        if(target_175 > (long long) MaxForeignNodes) {target_175 = (long long) MaxForeignNodes;}
-        long long target_135 = (long long) n_foreign_req + ((long long) n_foreign_req * 7LL) / 20LL;
-        if((long long) n_foreign_pref > target_135) {target_135 = (long long) n_foreign_pref;}
-        if(target_135 > (long long) MaxForeignNodes) {target_135 = (long long) MaxForeignNodes;}
-        if(spec_grow_fits_checked(local_slots + target_175, target_175)) {
-            alloc_foreign_ll = target_175;
-        } else if(spec_grow_fits_checked(local_slots + target_135, target_135)) {
-            alloc_foreign_ll = target_135;
-        } else {
-            alloc_foreign_ll = (long long) n_foreign_req + (long long) n_foreign_req / 4;
-            if((long long) n_foreign_pref > alloc_foreign_ll) {alloc_foreign_ll = (long long) n_foreign_pref;}
-            const long long geo_from_live = (long long) g_live_foreign_sidecar_slots + (long long) g_live_foreign_sidecar_slots / 4;
-            if(geo_from_live > alloc_foreign_ll) {alloc_foreign_ll = geo_from_live;}
-            if(alloc_foreign_ll > (long long) MaxForeignNodes) {alloc_foreign_ll = (long long) MaxForeignNodes;}
-            if(!spec_grow_fits_checked(local_slots + alloc_foreign_ll, alloc_foreign_ll)) {
-                alloc_foreign_ll = (long long) n_foreign_req;
+        /* Step zero can import fewer nodes before the relative opening test turns on.
+         * Reserve for the next build during this grow if both host RAM and HBM fit it. */
+        const bool is_first_step = All.Ti_Current == 0 && RestartFlag != 1;
+        const long long req = n_foreign_req;
+        const long long live = g_live_foreign_sidecar_slots;
+        const long long targets[] = {req * 5 / 2, req * 7 / 4, req * 27 / 20,
+                                     IMAX(req * 5 / 4, live * 5 / 4)};
+        alloc_foreign_ll = req;
+        for(int i = is_first_step ? 0 : 1; i < 4; i++)
+        {
+            if(is_first_step && i == 2) {continue;}
+            const long long target = IMIN((long long) MaxForeignNodes, IMAX(targets[i], (long long) n_foreign_pref));
+            if(target > req && spec_grow_fits_checked(local_slots + target, target))
+            {
+                alloc_foreign_ll = target;
+                break;
             }
         }
-        if(alloc_foreign_ll < (long long) n_foreign_req) {alloc_foreign_ll = (long long) n_foreign_req;}
     }
 
     struct NODE    *new_nodes    = NULL;
@@ -5339,6 +5366,7 @@ void gizmo_tree_mem_breakdown(double *local_mb, double *foreign_cap_mb, double *
 void force_tree_retire_for_repartition(void)
 {
     source_reach_map_invalidate();   /* the map describes the tree being retired */
+    mode_b_host_tree_invalidate();   /* retain host-DRAM capacity across repartition */
     if(!tree_allocated_flag) {return;}
 
     gpu_gravity_tree_alias_nextnode(NULL, 0);
@@ -5378,6 +5406,7 @@ void force_tree_retire_for_repartition(void)
 void force_treefree(void)
 {
     source_reach_map_invalidate();   /* the map describes the tree being freed */
+    mode_b_host_tree_free();         /* release host-DRAM Mode-B mirror on full tree teardown */
     force_toptree_skel_cache_release();
     if(tree_allocated_flag)
     {
@@ -5666,6 +5695,7 @@ void ewald_force(int iii, int jjj, int kkk, double x[3], double force[3])
 void force_refresh_node_moments(void)
 {
     int i, k, no;
+    mode_b_host_tree_invalidate();
     PRINT_STATUS("Refreshing tree node moments (presently allocated=%g MB)", AllocatedBytes / (1024.0 * 1024.0));
 
     /* GPU moment-refresh kernel computes local-tree node
@@ -5719,6 +5749,7 @@ void force_refresh_node_moments(void)
             if(gpu_scatter_pseudo_to_soa() != 0)     {endrun(90000088); pseudo_ok = 0;}
             if(pseudo_ok && gpu_topnode_moment_resum() != 0) {endrun(90000089); pseudo_ok = 0;}
         }
+        if(pseudo_ok) {mode_b_host_tree_build();}
         source_reach_map_build(pseudo_ok);   /* collective: members' radii and types may have changed (the lifetime margin
                                                      is the last build's, counted from now: its validity test keeps it exact) */
         PRINT_STATUS(" ..tree node moments refreshed (GPU).");
