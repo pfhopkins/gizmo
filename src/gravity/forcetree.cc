@@ -2249,9 +2249,6 @@ void force_treeupdate_pseudos(int no)
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     MyFloat gasmass = 0;
 #endif
-#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
-    MyFloat dustmass = 0;
-#endif
 
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
     double cr_injection = 0;
@@ -2318,9 +2315,6 @@ void force_treeupdate_pseudos(int no)
             mass += (Nodes[p].u.d.mass);
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
             gasmass += Nodes[p].gasmass;
-#endif
-#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
-            dustmass += Nodes[p].dustmass;
 #endif
             s += Nodes[p].u.d.mass * Nodes[p].u.d.s;
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
@@ -2448,9 +2442,6 @@ void force_treeupdate_pseudos(int no)
     Nodes[no].u.d.mass = mass;
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     Nodes[no].gasmass = gasmass;
-#endif
-#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
-    Nodes[no].dustmass = dustmass;
 #endif
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
     Nodes[no].cr_injection = cr_injection;
