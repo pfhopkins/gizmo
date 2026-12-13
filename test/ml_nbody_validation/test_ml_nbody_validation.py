@@ -1205,3 +1205,96 @@ def test_regime12_rotating_bar_corotating_frame(collisionless_bins, tmp_path):
     assert rel_a2 < 0.20, f"Regime 12 rotating bar damped/distorted: A2_base={a2_b:.3f} vs A2_union={a2_u:.3f}"
     assert dphi_bu < 0.15, f"Regime 12 bar phase lag too large: {dphi_bu:.3f} rad"
     assert dr50 < 0.04 and dke < 0.04, f"Regime 12 structure/energy degraded: dr50={dr50:.3e}, dKE={dke:.3e}"
+
+
+def test_regime13_ml_engine_gizmo_restart_continuity(collisionless_bins, tmp_path):
+    """Regime 13 (Row #1 + #5): Live 2-rank GIZMO production restart continuity for ML_ENGINE
+    ('GML2' FNV-1a checksummed binary tail in restart.0/restart.1). Verifies:
+      1. Part 1 (t=0 -> 0.004) trains & publishes a neural model and writes 'GML2' into restartfiles.
+      2. Part 2 (GIZMO param 1, t=0.004 -> 0.006) restores ML_ENGINE seamlessly and matches an
+         uninterrupted t=0 -> 0.006 run.
+      3. Corrupting 1 byte of the 'GML2' tail triggers fail-closed controlled stop (7886)."""
+    _, union_bin = collisionless_bins
+    rng = np.random.default_rng(109)
+    x_c, v_c, m_c = _sample_hernquist(2500, 1.0, 0.12, rng)
+    x_c[:, 1] *= 0.80
+    x_c[:, 2] *= 0.70
+    v_c[:, 1] *= 0.90
+    v_c[:, 2] *= 0.84
+    x_h, v_h, m_h = _sample_hernquist(8000, 10.0, 5.0, rng)
+    ctr = np.array([100.0, 100.0, 100.0])
+    ic = tmp_path / "r13_ics.hdf5"
+    _write_ic(ic, 200.0, {
+        4: {"Coordinates": x_c + ctr, "Velocities": v_c, "Masses": m_c},
+        1: {"Coordinates": x_h + ctr, "Velocities": v_h, "Masses": m_h},
+    })
+
+    # 1. Uninterrupted reference run (t = 0 -> 0.008)
+    od_full = tmp_path / "out_full"
+    od_full.mkdir()
+    pf_full = tmp_path / "r13_full.params"
+    _write_nbody_params(pf_full, tmp_path / "r13_ics", od_full, 200.0, 0.008, 0.004, 0.001,
+                        soft4=0.04, soft1=0.3, err_int=0.015)
+    _, out_full = _run_gizmo(union_bin, pf_full, tmp_path, nproc=2, timeout=180)
+    assert "Final time=0.008 reached." in out_full
+
+    # 2. Part 1 (t = 0 -> 0.006) writing real GIZMO restartfiles/restart.{0,1}
+    od_rst = tmp_path / "out_rst"
+    od_rst.mkdir()
+    pf_p1 = tmp_path / "r13_p1.params"
+    _write_nbody_params(pf_p1, tmp_path / "r13_ics", od_rst, 200.0, 0.006, 0.003, 0.001,
+                        soft4=0.04, soft1=0.3, err_int=0.015)
+    _, out_p1 = _run_gizmo(union_bin, pf_p1, tmp_path, nproc=2, timeout=180)
+    assert "Final time=0.006 reached." in out_p1
+    m_p1 = re.search(r"ML_ENGINE summary: async_jobs=(\d+) idle_disp=(\d+).*published=(\d+)", out_p1)
+    assert m_p1 is not None and int(m_p1.group(3)) > 0, f"Part 1 did not publish ML_ENGINE model:\n{out_p1[-1000:]}"
+
+    rst0 = od_rst / "restartfiles" / "restart.0"
+    rst1 = od_rst / "restartfiles" / "restart.1"
+    assert rst0.exists() and rst1.exists(), "GIZMO did not write restartfiles/restart.{0,1}"
+    b0 = rst0.read_bytes()
+    b1 = rst1.read_bytes()
+    assert b"1LMG\x02\x00\x00\x00" in b0 and b"1LMG\x02\x00\x00\x00" in b1, "Missing GML1/v2 checksummed ML_ENGINE tail in restart files"
+
+    # 3. Part 2 (restart flag 1, t = 0.006 -> 0.008)
+    pf_p2 = tmp_path / "r13_p2.params"
+    _write_nbody_params(pf_p2, tmp_path / "r13_ics", od_rst, 200.0, 0.008, 0.004, 0.001,
+                        soft4=0.04, soft1=0.3, err_int=0.015)
+    env = os.environ.copy()
+    env["OMP_NUM_THREADS"] = "1"
+    p2 = subprocess.run(
+        ["mpirun", "--oversubscribe", "-np", "2", union_bin, str(pf_p2), "1"],
+        cwd=str(tmp_path), env=env, capture_output=True, text=True, timeout=180,
+    )
+    out_p2 = p2.stdout + p2.stderr
+    assert p2.returncode == 0 and "Final time=0.008 reached." in out_p2, (
+        f"Part 2 restart failed (rc={p2.returncode}):\n{out_p2[-1500:]}"
+    )
+
+    s_full = _nbody_stats(sorted(glob.glob(str(od_full / "snapshot_*.hdf5")))[-1], 4)
+    s_rst  = _nbody_stats(sorted(glob.glob(str(od_rst  / "snapshot_*.hdf5")))[-1], 4)
+    dr50 = abs(s_rst["r50"] - s_full["r50"]) / max(s_full["r50"], 1e-30)
+    dke  = abs(s_rst["ke"]  - s_full["ke"])  / max(s_full["ke"],  1e-30)
+    print(f"\n[Regime 13 RESTART_GML2] p1_pub={m_p1.group(3)} dr50={dr50:.3e} dKE/KE={dke:.3e}")
+    assert dr50 < 0.02 and dke < 0.02, f"Restart continuity diverged: dr50={dr50:.3e}, dKE={dke:.3e}"
+
+    # 4. Fail-closed corruption test: flip 1 byte inside GML2 tail of restart.0 -> must abort with 7886
+    od_bad = tmp_path / "out_bad"
+    shutil.copytree(od_rst, od_bad)
+    bad_r0 = od_bad / "restartfiles" / "restart.0"
+    raw = bytearray(bad_r0.read_bytes())
+    idx = raw.rfind(b"1LMG\x02\x00\x00\x00")
+    assert idx >= 0 and idx + 12 < len(raw)
+    raw[idx + 12] ^= 0xFF
+    bad_r0.write_bytes(bytes(raw))
+    pf_bad = tmp_path / "r13_bad.params"
+    _write_nbody_params(pf_bad, tmp_path / "r13_ics", od_bad, 200.0, 0.008, 0.004, 0.001,
+                        soft4=0.04, soft1=0.3, err_int=0.015)
+    p_bad = subprocess.run(
+        ["mpirun", "--oversubscribe", "-np", "2", union_bin, str(pf_bad), "1"],
+        cwd=str(tmp_path), env=env, capture_output=True, text=True, timeout=120,
+    )
+    out_bad = p_bad.stdout + p_bad.stderr
+    assert p_bad.returncode != 0 and ("7886" in out_bad or "corrupted or incompatible ML_ENGINE" in out_bad), (
+        f"Expected fail-closed 7886 stop on corrupted GML2 tail, got rc={p_bad.returncode}:\n{out_bad[-1000:]}"
+    )

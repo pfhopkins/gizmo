@@ -1753,7 +1753,7 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                     ml_engine_enqueue_train_task(k, train_samps[k].data(), ns,
                                                  c0, vc0, zero_a0, train_rscale[k], train_ascale[k],
                                                  n_steps_train, 0.012, 0.75, train_warm[k] != 0,
-                                                 ML_LOSS_HUBER_REL);
+                                                 ML_LOSS_HUBER_ABS);
                 }
             } else {
                 if(ThisTask == 0) {
@@ -1764,7 +1764,7 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                     ml_engine_enqueue_train_task(k, rbuf.data(), ns,
                                                  c0, vc0, zero_a0, train_rscale[k], train_ascale[k],
                                                  n_steps_train, 0.012, 0.75, train_warm[k] != 0,
-                                                 ML_LOSS_HUBER_REL);
+                                                 ML_LOSS_HUBER_ABS);
                 }
             }
         }

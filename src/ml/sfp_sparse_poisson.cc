@@ -525,6 +525,9 @@ static long long g_calls = 0;
 static double    g_yield_ema = 1.0;
 static long long g_yield_calls = 0;
 static long long g_low_yield_skip_calls = 0;
+static double    g_halo_acc_ema = 1.0;
+static long long g_halo_seen = 0;
+static long long g_halo_skip_calls = 0;
 static double   *g_spp_drift_table_dev = nullptr;
 
 static bool spp_gpu_octree_pointers_ok(const struct gpu_gravity_tree_soa_t *soa, bool need_widening)
@@ -1215,7 +1218,12 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
      * sitting in [0.25*h_soft, 4.5*h_soft] that S1's octree legitimately clump-vetoed.
      * Scans unpatched non-gas candidates directly (since octree-vetoed runs are dropped from g_keys)
      * and only triggers on ranks with dense clusters (g_pend.pre_oct > 0 || l0_active). */
-    if((g_pend.pre_oct > 0 || l0_active) && (int)candidates.size() >= SPP_HALO_MIN_POP) {
+    bool halo_try = ((g_pend.pre_oct > 0 || l0_active) && (int)candidates.size() >= SPP_HALO_MIN_POP);
+    if(halo_try && g_halo_seen >= 6 && g_halo_acc_ema < 0.30) {
+        g_halo_skip_calls++;
+        if((g_halo_skip_calls & 15) != 0) {halo_try = false;}
+    }
+    if(halo_try) {
         std::vector<int> s1_anch_ids;
         s1_anch_ids.reserve(g_patches.size() * SPP_N_ANCH);
         for(const auto &pe : g_patches) {
@@ -2379,6 +2387,11 @@ void ml_sfp_sparse_post_finalize(void)
         g_stat_halo_acc += g_pend.halo_acc;
         g_stat_halo_rej += g_pend.halo_rej;
         g_stat_halo_saved += g_pend.halo_saved;
+        if(g_pend.halo_acc + g_pend.halo_rej > 0) {
+            const double rate = (double)g_pend.halo_acc / (double)(g_pend.halo_acc + g_pend.halo_rej);
+            g_halo_acc_ema = (g_halo_seen == 0) ? rate : (0.75 * g_halo_acc_ema + 0.25 * rate);
+            g_halo_seen += (g_pend.halo_acc + g_pend.halo_rej);
+        }
         g_stat_r_nan    += g_pend.r_nan;
         g_stat_r_fit    += g_pend.r_fit;
         g_stat_r_med    += g_pend.r_med;
