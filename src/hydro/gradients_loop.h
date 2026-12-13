@@ -224,10 +224,9 @@ struct GradientsSpec
     static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::BitwiseReadonly; /* i-side AccumData only (delegates to gradient_accumulate_neighbor: out-> + local kernel scratch); no j-write, no atomics -> threaded eval bit-identical */
 #endif
     static constexpr int  modeb_omp_work_per_active      = 4;    /* symmetric gas walk (~32-64 ngbs/cell) parallelizes from N >= 16 */
-#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
-    static constexpr bool mode_b_sym_step_cache_producer = false; /* the j-side pair count is a neighbour write: no same-step list cache; HydroForceSpec builds its own */
-#else
     static constexpr bool mode_b_sym_step_cache_producer = true; /* publishes same-step Mode-B symmetric neighbor/export lists for GradientsIterSpec / HydroForceSpec */
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    static constexpr bool mode_b_sym_step_cache_topology_invariant = true; /* the one j-side write (pair count) moves no position or kernel radius */
 #endif
 
     /* Symmetric gas-gas topology (matches gizmo_sym_neighbor_list + the
