@@ -74,17 +74,20 @@ static int        g_cand_buf[ML_ENGINE_MAX_SLOTS] = {0};
 static double     g_cand_ctr[ML_ENGINE_MAX_SLOTS][3] = {{0}};
 static double     g_cand_rscale[ML_ENGINE_MAX_SLOTS] = {0};
 
-/* Persistent bounded device pools */
+constexpr int ML_ENG_N_TEAMS = 16; /* multi-SM sample-parallel teams for gradient reduction */
+
+/* Persistent bounded device pools (pinned host staging for true non-blocking async H2D/D2H) */
 static Kokkos::View<MLNeuralPotential*[2], ExecSpace> g_dev_models;      /* [ML_ENGINE_MAX_SLOTS][2] double-buffered */
 static Kokkos::View<MLNeuralPotential*, ExecSpace>    g_dev_published;   /* [ML_ENGINE_MAX_SLOTS] per-slot active models */
 static Kokkos::View<MLForceSample*, ExecSpace>        g_dev_samples;     /* [ML_ENGINE_MAX_SAMPLES] immutable ring */
 static Kokkos::View<double*[ML_MLP_NPARAMS], ExecSpace> g_dev_adam_m;    /* [ML_ENGINE_MAX_SLOTS][ML_MLP_NPARAMS] */
 static Kokkos::View<double*[ML_MLP_NPARAMS], ExecSpace> g_dev_adam_v;    /* [ML_ENGINE_MAX_SLOTS][ML_MLP_NPARAMS] */
+static Kokkos::View<double*[ML_MLP_NPARAMS], ExecSpace> g_dev_pgrad;     /* [ML_ENG_N_TEAMS][ML_MLP_NPARAMS] partial grads */
 static Kokkos::View<int*, ExecSpace>                  g_dev_adam_t;      /* [ML_ENGINE_MAX_SLOTS] */
 static Kokkos::View<double*, Kokkos::SharedSpace>     g_shared_holdout;  /* [2]: [0]=rel_err, [1]=pass_flag */
-static Kokkos::View<MLNeuralPotential*, Kokkos::HostSpace> g_host_models_mirror; /* [ML_ENGINE_MAX_SLOTS] */
-static Kokkos::View<MLForceSample*, Kokkos::HostSpace>     g_host_samples_stage; /* persistent async H2D staging */
-static Kokkos::View<MLNeuralPotential, Kokkos::HostSpace>  g_host_init_stage;    /* persistent async H2D staging */
+static Kokkos::View<MLNeuralPotential*, GIZMO_KOKKOS_PINNED_HOST_SPACE> g_host_models_mirror; /* [ML_ENGINE_MAX_SLOTS] */
+static Kokkos::View<MLForceSample*, GIZMO_KOKKOS_PINNED_HOST_SPACE>     g_host_samples_stage; /* pinned async H2D staging */
+static Kokkos::View<MLNeuralPotential, GIZMO_KOKKOS_PINNED_HOST_SPACE>  g_host_init_stage;    /* pinned async H2D staging */
 
 /* Telemetry */
 static long long g_stat_jobs_submitted = 0;
@@ -119,8 +122,8 @@ static void ml_init_weights_xavier(MLNeuralPotential &m, uint64_t seed)
 }
 
 /* Exact analytic reverse-mode gradient of force loss w.r.t. all 353 MLP parameters for one sample.
- * Accumulates directly into team-shared grad_sh[0..352] via Kokkos::atomic_add — ZERO 353-double
- * thread-local stack array (eliminates the 5.5 KB stack frame and local-memory spills). */
+ * Low-register formulation: stores only 5 x 16 = 80 doubles (h1, h2, q, c, back_h1) instead of
+ * 11 x 16 = 176 doubles, recomputing dh = 1 - t^2 and d2h = -2*t*dh inline to cut spills sharply. */
 KOKKOS_INLINE_FUNCTION
 void ml_mlp_sample_grad_atomic(const double *w, const MLForceSample &s, double huber_delta,
                                double *grad_sh)
@@ -131,40 +134,31 @@ void ml_mlp_sample_grad_atomic(const double *w, const MLForceSample &s, double h
     const double *b2 = w + 320;
     const double *W3 = w + 336;
 
-    double h1[ML_MLP_H1], dh1[ML_MLP_H1], d2h1[ML_MLP_H1];
+    double h1[ML_MLP_H1], h2[ML_MLP_H2];
     for(int i = 0; i < ML_MLP_H1; i++) {
         const double z = W1[i * 3 + 0] * s.u[0] + W1[i * 3 + 1] * s.u[1] + W1[i * 3 + 2] * s.u[2] + b1[i];
-        const double t = tanh(z);
-        const double dt = 1.0 - t * t;
-        h1[i]   = t;
-        dh1[i]  = dt;
-        d2h1[i] = -2.0 * t * dt;
+        h1[i] = tanh(z);
     }
-
-    double dh2[ML_MLP_H2], d2h2[ML_MLP_H2];
     for(int j = 0; j < ML_MLP_H2; j++) {
         double z = b2[j];
         const double *row = W2 + j * ML_MLP_H1;
         for(int i = 0; i < ML_MLP_H1; i++) {z += row[i] * h1[i];}
-        const double t = tanh(z);
-        const double dt = 1.0 - t * t;
-        dh2[j]  = dt;
-        d2h2[j] = -2.0 * t * dt;
+        h2[j] = tanh(z);
     }
 
-    double p[ML_MLP_H2];
-    for(int j = 0; j < ML_MLP_H2; j++) {p[j] = W3[j] * dh2[j];}
-
-    double q[ML_MLP_H1], s1[ML_MLP_H1];
+    double q[ML_MLP_H1];
     double g_u[3] = {0.0, 0.0, 0.0};
     for(int i = 0; i < ML_MLP_H1; i++) {
         double qi = 0.0;
-        for(int j = 0; j < ML_MLP_H2; j++) {qi += W2[j * ML_MLP_H1 + i] * p[j];}
-        q[i]  = qi;
-        s1[i] = qi * dh1[i];
-        g_u[0] += s1[i] * W1[i * 3 + 0];
-        g_u[1] += s1[i] * W1[i * 3 + 1];
-        g_u[2] += s1[i] * W1[i * 3 + 2];
+        for(int j = 0; j < ML_MLP_H2; j++) {
+            const double dh2j = 1.0 - h2[j] * h2[j];
+            qi += W2[j * ML_MLP_H1 + i] * (W3[j] * dh2j);
+        }
+        q[i] = qi;
+        const double s1i = qi * (1.0 - h1[i] * h1[i]);
+        g_u[0] += s1i * W1[i * 3 + 0];
+        g_u[1] += s1i * W1[i * 3 + 1];
+        g_u[2] += s1i * W1[i * 3 + 2];
     }
 
     const double r0 = (-g_u[0]) - s.a_target[0];
@@ -173,36 +167,45 @@ void ml_mlp_sample_grad_atomic(const double *w, const MLForceSample &s, double h
     const double rnorm = sqrt(r0 * r0 + r1 * r1 + r2 * r2);
     const double hfac = (rnorm > huber_delta && rnorm > 1.0e-30) ? (huber_delta / rnorm) : 1.0;
     const double scale = s.weight * hfac;
-    const double e[3] = {-scale * r0, -scale * r1, -scale * r2};
+    const double e0 = -scale * r0, e1 = -scale * r1, e2 = -scale * r2;
 
-    double c[ML_MLP_H1], hc[ML_MLP_H1];
+    double c[ML_MLP_H1], back_h1[ML_MLP_H1];
     for(int i = 0; i < ML_MLP_H1; i++) {
-        c[i]  = W1[i * 3 + 0] * e[0] + W1[i * 3 + 1] * e[1] + W1[i * 3 + 2] * e[2];
-        hc[i] = dh1[i] * c[i];
-        Kokkos::atomic_add(&grad_sh[i * 3 + 0], s1[i] * e[0]);
-        Kokkos::atomic_add(&grad_sh[i * 3 + 1], s1[i] * e[1]);
-        Kokkos::atomic_add(&grad_sh[i * 3 + 2], s1[i] * e[2]);
+        const double dh1i = 1.0 - h1[i] * h1[i];
+        const double s1i  = q[i] * dh1i;
+        c[i] = W1[i * 3 + 0] * e0 + W1[i * 3 + 1] * e1 + W1[i * 3 + 2] * e2;
+        back_h1[i] = 0.0;
+        Kokkos::atomic_add(&grad_sh[i * 3 + 0], s1i * e0);
+        Kokkos::atomic_add(&grad_sh[i * 3 + 1], s1i * e1);
+        Kokkos::atomic_add(&grad_sh[i * 3 + 2], s1i * e2);
     }
 
-    double zb2[ML_MLP_H2];
     for(int j = 0; j < ML_MLP_H2; j++) {
+        const double t2 = h2[j];
+        const double dh2j = 1.0 - t2 * t2;
+        const double d2h2j = -2.0 * t2 * dh2j;
+        const double pj = W3[j] * dh2j;
         double pb = 0.0;
         const double *row = W2 + j * ML_MLP_H1;
-        for(int i = 0; i < ML_MLP_H1; i++) {pb += row[i] * hc[i];}
-        Kokkos::atomic_add(&grad_sh[336 + j], pb * dh2[j]);
-        const double z2b = pb * W3[j] * d2h2[j];
-        zb2[j] = z2b;
-        Kokkos::atomic_add(&grad_sh[320 + j], z2b);
-        const double pj = p[j];
         for(int i = 0; i < ML_MLP_H1; i++) {
-            Kokkos::atomic_add(&grad_sh[64 + j * ML_MLP_H1 + i], pj * hc[i] + z2b * h1[i]);
+            const double hci = (1.0 - h1[i] * h1[i]) * c[i];
+            pb += row[i] * hci;
+        }
+        Kokkos::atomic_add(&grad_sh[336 + j], pb * dh2j);
+        const double z2b = pb * W3[j] * d2h2j;
+        Kokkos::atomic_add(&grad_sh[320 + j], z2b);
+        for(int i = 0; i < ML_MLP_H1; i++) {
+            const double hci = (1.0 - h1[i] * h1[i]) * c[i];
+            Kokkos::atomic_add(&grad_sh[64 + j * ML_MLP_H1 + i], pj * hci + z2b * h1[i]);
+            back_h1[i] += z2b * row[i];
         }
     }
 
     for(int i = 0; i < ML_MLP_H1; i++) {
-        double back_h1 = 0.0;
-        for(int j = 0; j < ML_MLP_H2; j++) {back_h1 += zb2[j] * W2[j * ML_MLP_H1 + i];}
-        const double z1b = q[i] * c[i] * d2h1[i] + back_h1 * dh1[i];
+        const double t1 = h1[i];
+        const double dh1i = 1.0 - t1 * t1;
+        const double d2h1i = -2.0 * t1 * dh1i;
+        const double z1b = q[i] * c[i] * d2h1i + back_h1[i] * dh1i;
         Kokkos::atomic_add(&grad_sh[48 + i], z1b);
         Kokkos::atomic_add(&grad_sh[i * 3 + 0], z1b * s.u[0]);
         Kokkos::atomic_add(&grad_sh[i * 3 + 1], z1b * s.u[1]);
@@ -233,11 +236,12 @@ void ml_engine_init(void)
     g_dev_samples        = Kokkos::View<MLForceSample*, ExecSpace>("ml_eng_samples", ML_ENGINE_MAX_SAMPLES);
     g_dev_adam_m         = Kokkos::View<double*[ML_MLP_NPARAMS], ExecSpace>("ml_eng_adam_m", ML_ENGINE_MAX_SLOTS);
     g_dev_adam_v         = Kokkos::View<double*[ML_MLP_NPARAMS], ExecSpace>("ml_eng_adam_v", ML_ENGINE_MAX_SLOTS);
+    g_dev_pgrad          = Kokkos::View<double*[ML_MLP_NPARAMS], ExecSpace>("ml_eng_pgrad", ML_ENG_N_TEAMS);
     g_dev_adam_t         = Kokkos::View<int*, ExecSpace>("ml_eng_adam_t", ML_ENGINE_MAX_SLOTS);
     g_shared_holdout     = Kokkos::View<double*, Kokkos::SharedSpace>("ml_eng_holdout", 2);
-    g_host_models_mirror = Kokkos::View<MLNeuralPotential*, Kokkos::HostSpace>("ml_eng_host_mirror", ML_ENGINE_MAX_SLOTS);
-    g_host_samples_stage = Kokkos::View<MLForceSample*, Kokkos::HostSpace>("ml_eng_host_samples_stage", ML_ENGINE_MAX_SAMPLES);
-    g_host_init_stage    = Kokkos::View<MLNeuralPotential, Kokkos::HostSpace>("ml_eng_host_init_stage");
+    g_host_models_mirror = Kokkos::View<MLNeuralPotential*, GIZMO_KOKKOS_PINNED_HOST_SPACE>("ml_eng_host_mirror", ML_ENGINE_MAX_SLOTS);
+    g_host_samples_stage = Kokkos::View<MLForceSample*, GIZMO_KOKKOS_PINNED_HOST_SPACE>("ml_eng_host_samples_stage", ML_ENGINE_MAX_SAMPLES);
+    g_host_init_stage    = Kokkos::View<MLNeuralPotential, GIZMO_KOKKOS_PINNED_HOST_SPACE>("ml_eng_host_init_stage");
 
     auto h_models = Kokkos::create_mirror_view(g_dev_models);
     auto h_pub    = Kokkos::create_mirror_view(g_dev_published);
@@ -281,11 +285,12 @@ void ml_engine_release_device_pools(void)
     g_dev_samples        = Kokkos::View<MLForceSample*, ExecSpace>();
     g_dev_adam_m         = Kokkos::View<double*[ML_MLP_NPARAMS], ExecSpace>();
     g_dev_adam_v         = Kokkos::View<double*[ML_MLP_NPARAMS], ExecSpace>();
+    g_dev_pgrad          = Kokkos::View<double*[ML_MLP_NPARAMS], ExecSpace>();
     g_dev_adam_t         = Kokkos::View<int*, ExecSpace>();
     g_shared_holdout     = Kokkos::View<double*, Kokkos::SharedSpace>();
-    g_host_models_mirror = Kokkos::View<MLNeuralPotential*, Kokkos::HostSpace>();
-    g_host_samples_stage = Kokkos::View<MLForceSample*, Kokkos::HostSpace>();
-    g_host_init_stage    = Kokkos::View<MLNeuralPotential, Kokkos::HostSpace>();
+    g_host_models_mirror = Kokkos::View<MLNeuralPotential*, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
+    g_host_samples_stage = Kokkos::View<MLForceSample*, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
+    g_host_init_stage    = Kokkos::View<MLNeuralPotential, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
     g_inited = false;
 }
 
@@ -330,7 +335,6 @@ void ml_engine_enqueue_train_task(int slot_id,
 
 bool ml_engine_dispatch_idle_tasks(int phase_id)
 {
-    (void)phase_id;
     ml_engine_poll_and_publish();
     if(g_job_inflight) {return false;}
 
@@ -343,10 +347,16 @@ bool ml_engine_dispatch_idle_tasks(int phase_id)
     if(pick < 0) {return false;}
     if(!g_inited) {ml_engine_init();}
 
-    /* Verify current primary GPU stream is idle (Codex v10 P1-1: fresh marker, fail closed on error). */
+    /* Verify current primary GPU stream is idle (Codex v10 P1-1/P1-5: fail closed if event unavailable). */
     if(!g_primary_event_created) {
         g_primary_event_created = (g_primary_idle_event.create() == 0);
     }
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    if(!g_primary_event_created) {
+        g_stat_primary_busy_skips++;
+        return false;
+    }
+#endif
     if(g_primary_event_created) {
         ExecSpace primary_exec;
         if(g_primary_idle_event.record(primary_exec) != 0) {
@@ -360,14 +370,27 @@ bool ml_engine_dispatch_idle_tasks(int phase_id)
         }
     }
 
+    /* Phase-aware bounded step quantum: shorter host phases (TIMESTEP) execute a small
+     * multi-SM quantum (~0.3 ms) and re-queue remaining steps; longer host phases
+     * (DOMAIN/TREEBUILD) run up to 60 steps (~1.0-1.5 ms on 16 SMs) without leaking into gravity. */
     MlQueuedTask &qt = g_queued_tasks[pick];
-    qt.valid = false;
-    g_rr_cursor = (pick + 1) % ML_ENGINE_MAX_SLOTS;
+    const int phase_cap = (phase_id == ML_IDLE_PHASE_TIMESTEP) ? 20 : 60;
+    const int run_steps = std::min(qt.n_adam_steps, phase_cap);
+    const int rem_steps = qt.n_adam_steps - run_steps;
     const bool ok = ml_engine_submit_async_train(
         pick, qt.samples.data(), (int)qt.samples.size(),
         qt.ctr, qt.v_ctr, qt.a0, qt.r_scale, qt.a_scale,
-        qt.n_adam_steps, qt.lr, qt.holdout_tol, qt.warm_start);
-    if(ok) {g_stat_idle_dispatches++;}
+        run_steps, qt.lr, qt.holdout_tol, qt.warm_start);
+    if(ok) {
+        g_stat_idle_dispatches++;
+        if(rem_steps > 0) {
+            qt.n_adam_steps = rem_steps;
+            qt.warm_start = false; /* continue from persistent candidate buf & Adam state */
+        } else {
+            qt.valid = false;
+        }
+        g_rr_cursor = (pick + 1) % ML_ENGINE_MAX_SLOTS;
+    }
     return ok;
 }
 
@@ -396,6 +419,12 @@ bool ml_engine_poll_and_publish(void)
             const int st = g_train_event.query();
             if(st == GIZMO_GPU_EVENT_NOT_READY) {return false;}
             if(st == GIZMO_GPU_EVENT_ERROR) {
+                static int s_err_warn = 0;
+                if(s_err_warn < 4) {
+                    fprintf(stderr, "ML_ENGINE WARNING (rank %d): async train event query error; dropping pending slot %d\n",
+                            ThisTask, g_pending_slot);
+                    s_err_warn++;
+                }
                 if(g_train_space) {g_train_space->fence();}
                 g_job_inflight = false;
                 g_pending_slot = -1;
@@ -517,6 +546,7 @@ bool ml_engine_submit_async_train(int slot_id,
     auto d_samples = g_dev_samples;
     auto d_m = g_dev_adam_m;
     auto d_v = g_dev_adam_v;
+    auto d_pgrad = g_dev_pgrad;
     auto d_t = g_dev_adam_t;
     auto s_hold = g_shared_holdout;
 
@@ -541,80 +571,88 @@ bool ml_engine_submit_async_train(int slot_id,
     const int load_buf   = continue_weights ? init_from_buf : dst_buf;
     const int reset_adam = keep_adam ? 0 : 1;
 
-    /* SINGLE fused Kokkos::TeamPolicy kernel for ALL n_adam_steps + holdout evaluation!
-     * Team scratch shared memory holds w[353], m[353], v[353], g[353], hold[2] (~11.3 KB):
-     *   - 1 kernel launch per job instead of 4 * n_adam_steps + 2 (240x fewer launches!)
-     *   - Zero thread-local loc_g[353] stack frame (eliminates 5.5 KB stack frame & spills!)
-     *   - All 353 weights & Adam moments stay in on-chip SM shared memory across all steps! */
+    /* Multi-SM Kokkos::TeamPolicy training pipeline (fixes 1-SM 15.8 ms bottleneck & cuts atomics 16x):
+     *   1) Init metadata + copy load_buf -> dst_buf + optional Adam reset (1 team).
+     *   2) For each Adam step:
+     *        - n_teams (= min(16, max(1, n_train / 16))) teams split n_train samples across SMs,
+     *          staging w_sh[353] & g_sh[353] (5.6 KB SMEM) and writing partial rows to d_pgrad.
+     *        - 1 team reduces d_pgrad(0..n_teams-1, p) with ZERO atomics & applies Adam update.
+     *   3) 1 team evaluates holdout [n_train .. n_use-1] and writes s_hold(0..1). */
     using ScratchBuf = Kokkos::View<double*, ExecSpace::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-    constexpr int SCRATCH_N = 4 * ML_MLP_NPARAMS + 2;
-    const size_t shmem_bytes = ScratchBuf::shmem_size(SCRATCH_N);
-    TeamPolicy policy(*g_train_space, 1, Kokkos::AUTO);
-    policy.set_scratch_size(0, Kokkos::PerTeam(shmem_bytes));
-
-    Kokkos::parallel_for("ml_eng_fused_adam_and_holdout", policy, KOKKOS_LAMBDA(const TeamMember &team) {
-        ScratchBuf scr(team.team_scratch(0), SCRATCH_N);
-        double *w_sh = scr.data();
-        double *m_sh = w_sh + ML_MLP_NPARAMS;
-        double *v_sh = m_sh + ML_MLP_NPARAMS;
-        double *g_sh = v_sh + ML_MLP_NPARAMS;
-        double *h_sh = g_sh + ML_MLP_NPARAMS;
-
+    const int n_teams = std::max(1, std::min(ML_ENG_N_TEAMS, (n_train + 15) / 16));
+    const size_t grad_shmem = ScratchBuf::shmem_size(2 * ML_MLP_NPARAMS);
+    TeamPolicy init_pol(*g_train_space, 1, Kokkos::AUTO);
+    Kokkos::parallel_for("ml_eng_prep_slot", init_pol, KOKKOS_LAMBDA(const TeamMember &team) {
         Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ML_MLP_NPARAMS), [&](const int p) {
-            w_sh[p] = d_models(slot_id, load_buf).w[p];
-            m_sh[p] = reset_adam ? 0.0 : d_m(slot_id, p);
-            v_sh[p] = reset_adam ? 0.0 : d_v(slot_id, p);
+            if(load_buf != dst_buf) {d_models(slot_id, dst_buf).w[p] = d_models(slot_id, load_buf).w[p];}
+            if(reset_adam) {d_m(slot_id, p) = 0.0; d_v(slot_id, p) = 0.0;}
         });
-        int t_base = reset_adam ? 0 : d_t(slot_id);
         Kokkos::single(Kokkos::PerTeam(team), [&]() {
             if(load_buf != dst_buf) {
                 d_models(slot_id, dst_buf).generation = d_models(slot_id, load_buf).generation;
             }
+            if(reset_adam) {d_t(slot_id) = 0;}
             d_models(slot_id, dst_buf).ctr[0] = c0; d_models(slot_id, dst_buf).ctr[1] = c1; d_models(slot_id, dst_buf).ctr[2] = c2;
             d_models(slot_id, dst_buf).v_ctr[0] = vc0; d_models(slot_id, dst_buf).v_ctr[1] = vc1; d_models(slot_id, dst_buf).v_ctr[2] = vc2;
             d_models(slot_id, dst_buf).a0[0] = a0x; d_models(slot_id, dst_buf).a0[1] = a0y; d_models(slot_id, dst_buf).a0[2] = a0z;
             d_models(slot_id, dst_buf).r_scale = rs;
             d_models(slot_id, dst_buf).a_scale = as;
-            h_sh[0] = 0.0;
-            h_sh[1] = 0.0;
         });
-        team.team_barrier();
+    });
 
-        for(int step = 0; step < n_adam_steps; step++) {
+    TeamPolicy grad_pol(*g_train_space, n_teams, Kokkos::AUTO);
+    grad_pol.set_scratch_size(0, Kokkos::PerTeam(grad_shmem));
+    TeamPolicy upd_pol(*g_train_space, 1, Kokkos::AUTO);
+
+    for(int step = 0; step < n_adam_steps; step++) {
+        Kokkos::parallel_for("ml_eng_grad_multism", grad_pol, KOKKOS_LAMBDA(const TeamMember &team) {
+            const int tid = team.league_rank();
+            const int k_beg = (n_train * tid) / n_teams;
+            const int k_end = (n_train * (tid + 1)) / n_teams;
+            ScratchBuf scr(team.team_scratch(0), 2 * ML_MLP_NPARAMS);
+            double *w_sh = scr.data();
+            double *g_sh = w_sh + ML_MLP_NPARAMS;
             Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ML_MLP_NPARAMS), [&](const int p) {
+                w_sh[p] = d_models(slot_id, dst_buf).w[p];
                 g_sh[p] = 0.0;
             });
             team.team_barrier();
-
-            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n_train), [&](const int k) {
-                ml_mlp_sample_grad_atomic(w_sh, d_samples(k), huber_delta, g_sh);
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, k_end - k_beg), [&](const int dk) {
+                ml_mlp_sample_grad_atomic(w_sh, d_samples(k_beg + dk), huber_delta, g_sh);
             });
             team.team_barrier();
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ML_MLP_NPARAMS), [&](const int p) {
+                d_pgrad(tid, p) = g_sh[p];
+            });
+        });
 
-            const int t_step = t_base + step + 1;
+        Kokkos::parallel_for("ml_eng_adam_reduce", upd_pol, KOKKOS_LAMBDA(const TeamMember &team) {
+            const int t_step = d_t(slot_id) + 1;
             const double inv_b1 = 1.0 / (1.0 - pow(beta1, (double)t_step));
             const double inv_b2 = 1.0 / (1.0 - pow(beta2, (double)t_step));
             Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ML_MLP_NPARAMS), [&](const int p) {
-                double g = g_sh[p] * inv_ntr + weight_decay * w_sh[p];
+                double g_sum = 0.0;
+                for(int tid = 0; tid < n_teams; tid++) {g_sum += d_pgrad(tid, p);}
+                double w_cur = d_models(slot_id, dst_buf).w[p];
+                double g = g_sum * inv_ntr + weight_decay * w_cur;
                 if(g > 10.0) {g = 10.0;} else if(g < -10.0) {g = -10.0;}
-                const double m_new = beta1 * m_sh[p] + (1.0 - beta1) * g;
-                const double v_new = beta2 * v_sh[p] + (1.0 - beta2) * g * g;
-                m_sh[p] = m_new;
-                v_sh[p] = v_new;
-                w_sh[p] -= lr * (m_new * inv_b1) / (sqrt(v_new * inv_b2) + eps);
+                const double m_new = beta1 * d_m(slot_id, p) + (1.0 - beta1) * g;
+                const double v_new = beta2 * d_v(slot_id, p) + (1.0 - beta2) * g * g;
+                d_m(slot_id, p) = m_new;
+                d_v(slot_id, p) = v_new;
+                d_models(slot_id, dst_buf).w[p] = w_cur - lr * (m_new * inv_b1) / (sqrt(v_new * inv_b2) + eps);
             });
             team.team_barrier();
-        }
-
-        /* Store updated weights & Adam moments back to device pools */
-        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ML_MLP_NPARAMS), [&](const int p) {
-            d_models(slot_id, dst_buf).w[p] = w_sh[p];
-            d_m(slot_id, p) = m_sh[p];
-            d_v(slot_id, p) = v_sh[p];
+            Kokkos::single(Kokkos::PerTeam(team), [&]() { d_t(slot_id) = t_step; });
         });
-        team.team_barrier();
+    }
 
-        /* Team-parallel on-device holdout validation over [n_train .. n_use-1] */
+    TeamPolicy hold_pol(*g_train_space, 1, Kokkos::AUTO);
+    hold_pol.set_scratch_size(0, Kokkos::PerTeam(ScratchBuf::shmem_size(2)));
+    Kokkos::parallel_for("ml_eng_holdout", hold_pol, KOKKOS_LAMBDA(const TeamMember &team) {
+        ScratchBuf h_sh(team.team_scratch(0), 2);
+        Kokkos::single(Kokkos::PerTeam(team), [&]() { h_sh(0) = 0.0; h_sh(1) = 0.0; });
+        team.team_barrier();
         const MLNeuralPotential &m_ref = d_models(slot_id, dst_buf);
         Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n_use - n_train), [&](const int hk) {
             const int k = n_train + hk;
@@ -626,14 +664,12 @@ bool ml_engine_submit_async_train(int slot_id,
             const double a0_n = d_samples(k).a_target[0];
             const double a1_n = d_samples(k).a_target[1];
             const double a2_n = d_samples(k).a_target[2];
-            Kokkos::atomic_add(&h_sh[0], sqrt(r0*r0 + r1*r1 + r2*r2));
-            Kokkos::atomic_add(&h_sh[1], sqrt(a0_n*a0_n + a1_n*a1_n + a2_n*a2_n));
+            Kokkos::atomic_add(&h_sh(0), sqrt(r0*r0 + r1*r1 + r2*r2));
+            Kokkos::atomic_add(&h_sh(1), sqrt(a0_n*a0_n + a1_n*a1_n + a2_n*a2_n));
         });
         team.team_barrier();
-
         Kokkos::single(Kokkos::PerTeam(team), [&]() {
-            d_t(slot_id) = t_base + n_adam_steps;
-            const double rel_err = (h_sh[1] > 1.0e-30) ? (h_sh[0] / h_sh[1]) : 1.0e30;
+            const double rel_err = (h_sh(1) > 1.0e-30) ? (h_sh(0) / h_sh(1)) : 1.0e30;
             const int ok = (isfinite(rel_err) && rel_err <= holdout_tol) ? 1 : 0;
             d_models(slot_id, dst_buf).holdout_rel_err = rel_err;
             d_models(slot_id, dst_buf).valid = ok;

@@ -298,6 +298,11 @@ void run(void)
             break;
         }
 
+#ifdef ML_NEURAL_POTENTIAL
+        /* Dispatch bounded idle-GPU training BEFORE host-bound find_timesteps() so the
+         * secondary-stream quantum finishes during host work rather than leaking into gravity_tree(). */
+        ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_TIMESTEP);
+#endif
         find_timesteps();		/* find-timesteps */
 
         /* Controlled-stop check (Wave-CBE 2026-05-28). find_timesteps()
@@ -332,9 +337,6 @@ void run(void)
             const int n_woken = particles_woken_last(&woken);
             gizmo_mark_kernel_radius_dirty_indices(woken, n_woken);
         }
-#ifdef ML_NEURAL_POTENTIAL
-        ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_TIMESTEP);
-#endif
         int TreeReconstructFlag_local = TreeReconstructFlag;
         /* Auto-rebuild guardrail.  force_add_element_to_tree
          * insertions stale the LET / pseudo-particle moments shipped on
