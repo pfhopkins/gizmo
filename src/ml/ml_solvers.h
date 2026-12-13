@@ -111,7 +111,7 @@ static void ml_parallel_sort(std::vector<T> &vec, Cmp cmp)
     const size_t n = vec.size();
 #ifdef _OPENMP
     const int nthr = std::min(omp_get_max_threads(), 16);
-    if(n >= 32768 && nthr >= 2) {
+    if(n >= 4096 && nthr >= 2) {
         std::vector<size_t> bounds(nthr + 1);
         for(int t = 0; t <= nthr; t++) {bounds[t] = (n * (size_t)t) / (size_t)nthr;}
 #pragma omp parallel for num_threads(nthr) schedule(static)

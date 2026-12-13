@@ -777,94 +777,49 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
 
     g_keys.clear();
     unsigned int present_types = 0;
+    const size_t nc = candidates.size();
+    g_keys.resize(nc);
+    int any_dropped = 0;
 #ifdef _OPENMP
-    const int k_nthr = std::min(omp_get_max_threads(), 16);
-    if(candidates.size() >= 65536 && k_nthr >= 2) {
-        const size_t nc = candidates.size();
-        std::vector<std::vector<SppKeyIdx>> loc_k(k_nthr);
-        std::vector<unsigned int> loc_pm(k_nthr, 0);
-#pragma omp parallel for num_threads(k_nthr) schedule(static)
-        for(int tid = 0; tid < k_nthr; tid++) {
-            const size_t beg = (nc * (size_t)tid) / (size_t)k_nthr;
-            const size_t end = (nc * (size_t)(tid + 1)) / (size_t)k_nthr;
-            auto &lk = loc_k[tid];
-            lk.reserve(end - beg);
-            unsigned int pm_mask = 0;
-            for(size_t ci = beg; ci < end; ci++) {
-                const int pidx = candidates[ci];
-                const double h = spp_particle_h(pidx);
-                if(!(h > 0.0)) {continue;}
-                int pm_reg = 0;
+#pragma omp parallel for schedule(static) reduction(|:present_types) reduction(|:any_dropped) if(nc >= 4096)
+#endif
+    for(size_t ci = 0; ci < nc; ci++) {
+        const int pidx = candidates[ci];
+        const double h = spp_particle_h(pidx);
+        if(!(h > 0.0)) {g_keys[ci].pidx = -1; any_dropped = 1; continue;}
+        int pm_reg = 0;
 #if defined(PMGRID) && defined(PM_PLACEHIGHRESREGION)
-                if(pmforce_is_particle_high_res(P[pidx].Type, P[pidx].Pos)) {pm_reg = 1;}
+        if(pmforce_is_particle_high_res(P[pidx].Type, P[pidx].Pos)) {pm_reg = 1;}
 #endif
-                const int pt = P[pidx].Type;
-                const int qh = (grav_patch_gas_uses_ags_near_split && pt == 0)
-                             ? (2 * (int)floor(2.0 * log2(h) + 0.5))
-                             : (int)floor(4.0 * log2(h) + 0.5);
-                const int q_shift = (qh >= 0) ? (qh >> 2) : -(((-qh) + 3) >> 2);
-                const double h_q = ldexp(kPow2Quarter[qh & 3], q_shift);
-                const double dx0 = SPP_BASE_MULT * h_q;
+        const int pt = P[pidx].Type;
+        const int qh = (grav_patch_gas_uses_ags_near_split && pt == 0)
+                     ? (2 * (int)floor(2.0 * log2(h) + 0.5))
+                     : (int)floor(4.0 * log2(h) + 0.5);
+        const int q_shift = (qh >= 0) ? (qh >> 2) : -(((-qh) + 3) >> 2);
+        const double h_q = ldexp(kPow2Quarter[qh & 3], q_shift);
+        const double dx0 = SPP_BASE_MULT * h_q;
 #ifdef PMGRID
-                if(dx0 > 0.25 * All.Asmth[pm_reg]) {continue;}
+        if(dx0 > 0.25 * All.Asmth[pm_reg]) {g_keys[ci].pidx = -1; any_dropped = 1; continue;}
 #endif
-                if(All.BoxSize > 0.0 && dx0 > 0.25 * All.BoxSize) {continue;}
-                if(pt >= 0 && pt < 6) {pm_mask |= (1u << pt);}
-                SppKeyIdx k;
-                k.pidx   = pidx;
-                k.pm_reg = pm_reg;
-                k.tag    = (((pt << 1) | pm_reg) << 16) | (qh & 0xFFFF);
-                k.dx     = dx0;
-                k.ix     = (int64_t)floor(P[pidx].Pos[0] / dx0);
-                k.iy     = (int64_t)floor(P[pidx].Pos[1] / dx0);
-                k.iz     = (int64_t)floor(P[pidx].Pos[2] / dx0);
-                lk.push_back(k);
-            }
-            loc_pm[tid] = pm_mask;
+        if(All.BoxSize > 0.0 && dx0 > 0.25 * All.BoxSize) {g_keys[ci].pidx = -1; any_dropped = 1; continue;}
+        if(pt >= 0 && pt < 6) {present_types |= (1u << pt);}
+        SppKeyIdx k;
+        k.pidx   = pidx;
+        k.pm_reg = pm_reg;
+        k.tag    = (((pt << 1) | pm_reg) << 16) | (qh & 0xFFFF);
+        k.dx     = dx0;
+        const double inv_dx0 = 1.0 / dx0;
+        k.ix     = (int64_t)floor(P[pidx].Pos[0] * inv_dx0);
+        k.iy     = (int64_t)floor(P[pidx].Pos[1] * inv_dx0);
+        k.iz     = (int64_t)floor(P[pidx].Pos[2] * inv_dx0);
+        g_keys[ci] = k;
+    }
+    if(any_dropped) {
+        size_t w = 0;
+        for(size_t ci = 0; ci < nc; ci++) {
+            if(g_keys[ci].pidx >= 0) {g_keys[w++] = g_keys[ci];}
         }
-        size_t tot_k = 0;
-        for(int t = 0; t < k_nthr; t++) {
-            tot_k += loc_k[t].size();
-            present_types |= loc_pm[t];
-        }
-        g_keys.reserve(tot_k);
-        for(int t = 0; t < k_nthr; t++) {
-            g_keys.insert(g_keys.end(), loc_k[t].begin(), loc_k[t].end());
-        }
-    } else
-#endif
-    {
-        g_keys.reserve(candidates.size());
-        for(int pidx : candidates) {
-            const double h = spp_particle_h(pidx);
-            if(!(h > 0.0)) {continue;}
-            int pm_reg = 0;
-#if defined(PMGRID) && defined(PM_PLACEHIGHRESREGION)
-            if(pmforce_is_particle_high_res(P[pidx].Type, P[pidx].Pos)) {pm_reg = 1;}
-#endif
-            const int pt = P[pidx].Type;
-            const int qh = (grav_patch_gas_uses_ags_near_split && pt == 0)
-                         ? (2 * (int)floor(2.0 * log2(h) + 0.5))
-                         : (int)floor(4.0 * log2(h) + 0.5);
-            const int q_shift = (qh >= 0) ? (qh >> 2) : -(((-qh) + 3) >> 2);
-            const double h_q = ldexp(kPow2Quarter[qh & 3], q_shift);
-            const double dx0 = SPP_BASE_MULT * h_q;
-#ifdef PMGRID
-            if(dx0 > 0.25 * All.Asmth[pm_reg]) {continue;}
-#endif
-            if(All.BoxSize > 0.0 && dx0 > 0.25 * All.BoxSize) {continue;}
-            if(pt >= 0 && pt < 6) {present_types |= (1u << pt);}
-
-            SppKeyIdx k;
-            k.pidx   = pidx;
-            k.pm_reg = pm_reg;
-            k.tag    = (((pt << 1) | pm_reg) << 16) | (qh & 0xFFFF);
-            k.dx     = dx0;
-            k.ix     = (int64_t)floor(P[pidx].Pos[0] / dx0);
-            k.iy     = (int64_t)floor(P[pidx].Pos[1] / dx0);
-            k.iz     = (int64_t)floor(P[pidx].Pos[2] / dx0);
-            g_keys.push_back(k);
-        }
+        g_keys.resize(w);
     }
 
     g_pend.cand = (long long)g_keys.size();
@@ -912,21 +867,30 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
 
         if(lvl > key_lvl) {
             const double dx_scale = (double)(1 << (lvl - key_lvl));
-            size_t write = 0;
-            for(size_t j = 0; j < g_keys.size(); j++) {
-                SppKeyIdx k = g_keys[j];
+            const size_t nk_rebin = g_keys.size();
+            int drop_rebin = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(|:drop_rebin) if(nk_rebin >= 4096)
+#endif
+            for(size_t j = 0; j < nk_rebin; j++) {
+                SppKeyIdx &k = g_keys[j];
                 k.dx *= dx_scale;
 #ifdef PMGRID
-                if(k.dx > 0.25 * All.Asmth[k.pm_reg]) {continue;}
+                if(k.dx > 0.25 * All.Asmth[k.pm_reg]) {k.pidx = -1; drop_rebin = 1; continue;}
 #endif
-                if(All.BoxSize > 0.0 && k.dx > 0.25 * All.BoxSize) {continue;}
+                if(All.BoxSize > 0.0 && k.dx > 0.25 * All.BoxSize) {k.pidx = -1; drop_rebin = 1; continue;}
                 const double inv_dx = 1.0 / k.dx;
                 k.ix = (int64_t)floor(P[k.pidx].Pos[0] * inv_dx);
                 k.iy = (int64_t)floor(P[k.pidx].Pos[1] * inv_dx);
                 k.iz = (int64_t)floor(P[k.pidx].Pos[2] * inv_dx);
-                g_keys[write++] = k;
             }
-            g_keys.resize(write);
+            if(drop_rebin) {
+                size_t write = 0;
+                for(size_t j = 0; j < nk_rebin; j++) {
+                    if(g_keys[j].pidx >= 0) {g_keys[write++] = g_keys[j];}
+                }
+                g_keys.resize(write);
+            }
             key_lvl = lvl;
             if((int)g_keys.size() < min_global_pop) {break;}
         }
@@ -1001,27 +965,25 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
                     const int pi = g_keys[j].pidx;
                     m_active_cube += (double)P[pi].Mass;
                     const Vec3<double> u = spp_min_image(P[pi].Pos, ctr) * inv_half;
-                    u_mean[0] += u[0]; u_mean[1] += u[1]; u_mean[2] += u[2];
-                    int gx = std::max(0, std::min(7, (int)((u[0] + 1.0) * 4.0)));
-                    int gy = std::max(0, std::min(7, (int)((u[1] + 1.0) * 4.0)));
-                    int gz = std::max(0, std::min(7, (int)((u[2] + 1.0) * 4.0)));
+                    const double ux = u[0], uy = u[1], uz = u[2];
+                    u_mean[0] += ux; u_mean[1] += uy; u_mean[2] += uz;
+                    u_cov[0][0] += ux * ux; u_cov[0][1] += ux * uy; u_cov[0][2] += ux * uz;
+                    u_cov[1][1] += uy * uy; u_cov[1][2] += uy * uz; u_cov[2][2] += uz * uz;
+                    int gx = std::max(0, std::min(7, (int)((ux + 1.0) * 4.0)));
+                    int gy = std::max(0, std::min(7, (int)((uy + 1.0) * 4.0)));
+                    int gz = std::max(0, std::min(7, (int)((uz + 1.0) * 4.0)));
                     c8[(gx << 6) | (gy << 3) | gz]++;
-                    int sx = std::max(0, std::min(8, (int)((u[0] + 1.0) * 4.0 + 0.5)));
-                    int sy = std::max(0, std::min(8, (int)((u[1] + 1.0) * 4.0 + 0.5)));
-                    int sz = std::max(0, std::min(8, (int)((u[2] + 1.0) * 4.0 + 0.5)));
+                    int sx = std::max(0, std::min(8, (int)((ux + 1.0) * 4.0 + 0.5)));
+                    int sy = std::max(0, std::min(8, (int)((uy + 1.0) * 4.0 + 0.5)));
+                    int sz = std::max(0, std::min(8, (int)((uz + 1.0) * 4.0 + 0.5)));
                     c9[sx * 81 + sy * 9 + sz]++;
                 }
-                u_mean[0] /= n_pop; u_mean[1] /= n_pop; u_mean[2] /= n_pop;
-                for(size_t j = rs; j < re; j++) {
-                    const Vec3<double> u = spp_min_image(P[g_keys[j].pidx].Pos, ctr) * inv_half;
-                    double du[3] = {u[0] - u_mean[0], u[1] - u_mean[1], u[2] - u_mean[2]};
-                    for(int a = 0; a < 3; a++)
-                        for(int b = 0; b < 3; b++)
-                            u_cov[a][b] += du[a] * du[b];
-                }
+                const double inv_n = 1.0 / (double)n_pop;
+                u_mean[0] *= inv_n; u_mean[1] *= inv_n; u_mean[2] *= inv_n;
+                u_cov[1][0] = u_cov[0][1]; u_cov[2][0] = u_cov[0][2]; u_cov[2][1] = u_cov[1][2];
                 for(int a = 0; a < 3; a++)
                     for(int b = 0; b < 3; b++)
-                        u_cov[a][b] /= n_pop;
+                        u_cov[a][b] = u_cov[a][b] * inv_n - u_mean[a] * u_mean[b];
 
                 int max_sub = 0;
                 for(int q = 0; q < 512; q++) {if(c8[q] > max_sub) max_sub = c8[q];}
@@ -1183,8 +1145,9 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
                  * 2-bit Morton code (Codex v10 P1-4 + Claude v11.1 P1-2): every octant receives
                  * 3 fit + 1 holdout anchor, and all 4 slices {0,1,2,3} of gx, gy, gz are sampled
                  * symmetrically by both fit and holdout anchors on a uniform distribution. */
-                std::vector<std::pair<int, int>> ord;
-                ord.reserve(n_pop);
+                /* O(n_pop) 64-bucket stable counting sort over parity-interleaved 6-bit Morton code */
+                std::vector<uint8_t> m6_buf(n_pop);
+                int bcnt[64] = {0};
                 const double inv_h_ord = 2.0 / dx;
                 for(int loc = 0; loc < n_pop; loc++) {
                     const int pidx = g_keys[rs + loc].pidx;
@@ -1196,17 +1159,22 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
                     const int b2 = (gx & 1) ^ (oct & 1);
                     const int b1 = (gy & 1) ^ ((oct >> 2) & 1);
                     const int b0 = (gz & 1) ^ b2 ^ b1 ^ ((oct >> 1) & 1);
-                    const int morton6 = (oct << 3) | (b2 << 2) | (b1 << 1) | b0;
-                    ord.push_back({morton6, loc});
+                    const uint8_t morton6 = (uint8_t)((oct << 3) | (b2 << 2) | (b1 << 1) | b0);
+                    m6_buf[loc] = morton6;
+                    bcnt[morton6]++;
                 }
-                std::sort(ord.begin(), ord.end());
+                int boff[64];
+                int run_off = 0;
+                for(int b = 0; b < 64; b++) {boff[b] = run_off; run_off += bcnt[b];}
+                std::vector<int> ord_loc(n_pop);
+                for(int loc = 0; loc < n_pop; loc++) {ord_loc[boff[m6_buf[loc]]++] = loc;}
                 std::vector<unsigned char> is_anch(n_pop, 0);
                 int nf = 0, nh = 0;
                 for(int k = 0; k < SPP_N_ANCH; k++) {
                     int oi = (int)(((long long)k * n_pop + n_pop / 2) / SPP_N_ANCH);
                     if(oi >= n_pop) {oi = n_pop - 1;}
-                    while(is_anch[ord[oi].second]) {oi = (oi + 1) % n_pop;}
-                    const int loc = ord[oi].second;
+                    while(is_anch[ord_loc[oi]]) {oi = (oi + 1) % n_pop;}
+                    const int loc = ord_loc[oi];
                     is_anch[loc] = 1;
                     const int pidx = g_keys[rs + loc].pidx;
                     if((k % 4) == 3 && nh < SPP_N_HOLD) {
