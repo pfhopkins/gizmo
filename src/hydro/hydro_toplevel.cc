@@ -130,6 +130,7 @@ static double fac_magnetic_pressure;
 /* --------------------------------------------------------------------------------- */
 void hydro_final_operations_and_cleanup(void)
 {
+    if(!hydro_force_final_gpu()) {
 #ifdef _OPENMP
     const int final_chunk = gizmo_omp_particle_chunk((long long) ActiveParticleList.size());
 #pragma omp parallel for schedule(dynamic, final_chunk)
@@ -469,6 +470,7 @@ void hydro_final_operations_and_cleanup(void)
 
         } // closes P[i].Type==0 check and so closes loop over particles i
     } // for (loop over active particles) //
+    } // if (!hydro_force_final_gpu())
 
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE /* owners wrote to inactive neighbours too: apply the exchange of every cell touched, then clear it */
     static long long n_floored = 0; static double mass_floored = 0; /* since the last report */
@@ -521,6 +523,8 @@ void hydro_force_initial_operations_preloop(void)
 #ifdef MAGNETIC
     fac_magnetic_pressure = 1. / All.cf_atime; // code_Bfield*code_Bfield * fac_magnetic_pressure = code_pressure -- use this to get alfven velocities, etc, as well as comoving units for magnetic integration //
 #endif
+
+    if(hydro_force_preloop_gpu()) {return;}
 
     /* need to zero out all numbers that can be set -EITHER- by an active particle in the domain, or by one of the neighbors we will get sent */
     int i;
