@@ -70,8 +70,18 @@ void update_tag_anchor_refinement_center(void);
 #endif
 int merge_particles_ij(int i, int j, double target_share = -1);
 int split_particle_i(int i, int n_particles_split, double r_near);
+#ifdef GALSF /* star-forming builds: child numbers unique within an ID however many children, checked at start-up */
 void assign_child_identity(int i, int j);
 void report_child_identity_top_bit(void);
+void check_child_identities(void);
+#else /* other builds keep trunk's child numbers and have no start-up check */
+inline void check_child_identities(void) {}
+#endif
+#ifdef KEEP_CHILD_IDS_IN_ICS
+#define KEEP_CHILD_IDS_FROM_FILE 1 /* a fresh start reads child numbers and generations from the file */
+#else
+#define KEEP_CHILD_IDS_FROM_FILE 0
+#endif
 void do_first_halfstep_kick(void);
 void do_second_halfstep_kick(void);
 /* routine to invert square matrices of side Ndims x Ndims, used in a number of places in code for e.g. gradients, etc.
@@ -795,7 +805,6 @@ void parallel_sort(void *base, size_t nmemb, size_t size, int (*compar) (const v
 void parallel_sort_comm(void *base, size_t nmemb, size_t size, int (*compar) (const void *, const void *), MPI_Comm comm);
 int compare_IDs(const void *a, const void *b);
 void test_id_uniqueness(void);
-void check_child_identities(void);
 int compare_densities_for_sort(const void *a, const void *b);
 int io_compare_P_ID(const void *a, const void *b);
 int io_compare_P_GrNr_SubNr(const void *a, const void *b);

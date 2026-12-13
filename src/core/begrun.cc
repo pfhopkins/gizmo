@@ -336,10 +336,7 @@ void begrun(void)
 				   copied in the way below.
 				   Note:  All.PartAllocFactor is treated in restart() separately.
 				 */
-#if defined(GALSF) || !defined(PREVENT_PARTICLE_MERGE_SPLIT) /* cells split or spawn stars; no derived macro: it would enter the snapshot header */
-      check_child_identities(); /* (ID, child number) unique; old-rule state converted if asked */
-#endif
-
+      check_child_identities(); /* star-forming builds: (ID, child number) unique, old-rule state converted if asked; empty otherwise */
 #if defined(GENERAL_RELATIVITY) && (GR_METRIC<0)
       /* the restart file holds the previous run's table address, size and file name: keep the table loaded above */
       All.GR_MetricTable = all.GR_MetricTable; All.GR_MetricTableN = all.GR_MetricTableN; All.GR_MetricTableLog = all.GR_MetricTableLog;

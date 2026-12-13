@@ -14,11 +14,6 @@
 #ifdef CBE_INTEGRATOR_RADIATION
 #include "../radiation/rt_functions.h"
 #endif
-#ifdef KEEP_CHILD_IDS_IN_ICS
-#define KEEP_CHILD_IDS_FROM_FILE 1 /* a fresh start reads child numbers and generations from the file */
-#else
-#define KEEP_CHILD_IDS_FROM_FILE 0
-#endif
 
 /* Particles of each type in the input file whose header was read last. The io_header keeps a 32-bit
    field for this because the unformatted-binary formats fix its 256-byte layout, but an HDF5 file can

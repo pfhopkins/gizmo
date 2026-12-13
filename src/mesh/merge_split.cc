@@ -788,7 +788,6 @@ void merge_and_split_particles(void)
             if(did_split == 1) {n_particles_split++; if(P[i].Type==0) {n_particles_gas_split++;}} else {failed_splits++;}
         }
     }
-    report_child_identity_top_bit();
     if(failed_splits) {printf ("On Task=%d with NumPart=%d we tried and failed to split %d elements, after running out of space (REDUC_FAC_FOR_MEMORY_IN_DOMAIN*All.MaxPart=%d, REDUC_FAC_FOR_MEMORY_IN_DOMAIN*All.MaxPartGas=%d ).\n We did split %d total (%d gas) elements. Try using more nodes, or raising PartAllocFac, or changing the split conditions to avoid this.\n", ThisTask, NumPart, failed_splits, (int)(REDUC_FAC_FOR_MEMORY_IN_DOMAIN*All.MaxPart), (int)(REDUC_FAC_FOR_MEMORY_IN_DOMAIN*All.MaxPartGas), n_particles_split, n_particles_gas_split); fflush(stdout);}
 
 #ifdef BOX_PERIODIC
@@ -836,28 +835,6 @@ void merge_and_split_particles(void)
 static int UnmetSplitDemand = 0;
 int gizmo_get_unmet_split_demand(void) {return UnmetSplitDemand;}
 void gizmo_reset_unmet_split_demand(void) {UnmetSplitDemand = 0;}
-
-/* P[j], a copy of P[i], gets a child number unique within the ID (gizmo_assign_child_identity). Cells stamped by the sink wind
-   spawn carry the sink's ID in ID_generation and keep the old rule. Numbers taken from the top-bit range are counted. */
-static long long ChildIdsTopBit = 0;
-void assign_child_identity(int i, int j)
-{
-#ifdef SINK_WIND_SPAWN
-    if(P[i].ID == All.SpawnedWindCellID || P[i].ID == All.SpawnedWindCellID + 1)
-    {
-        P[j].ID_child_number = P[i].ID_child_number + (MyIDType)(1 << ((int)P[i].ID_generation));
-        P[i].ID_generation = P[i].ID_generation + 1; if(P[i].ID_generation > 30) {P[i].ID_generation = 0;}
-        P[j].ID_generation = P[i].ID_generation; return;
-    }
-#endif
-    const int state = gizmo_assign_child_identity(P[i], P[j]);
-    if(state == 1) {ChildIdsTopBit++;}
-    if(state == 2) {printf("Task %d: ID %llu child %llu has made 2^24 children past bit 31: no child number left\n", ThisTask, (unsigned long long) P[i].ID, (unsigned long long) P[i].ID_child_number); endrun(8889);}
-}
-void report_child_identity_top_bit(void)
-{
-    if(ChildIdsTopBit) {printf("Task %d: %lld child numbers taken from the top-bit range (no coded number left in the parent's range)\n", ThisTask, ChildIdsTopBit); ChildIdsTopBit = 0;}
-}
 
 int split_particle_i(int i, int n_particles_split, double r_near)
 {
@@ -925,9 +902,12 @@ int split_particle_i(int i, int n_particles_split, double r_near)
     for (abunIndex = 0; abunIndex < ChimesGlobalVars.totalNumberOfSpecies; abunIndex++) {ChimesGasVars[j].abundances[abunIndex] = ChimesGasVars[i].abundances[abunIndex];}
 #endif
 
-    // need to assign new particle a unique ID:
-    // new method: preserve the original "ID" field, but assign a unique -child- ID: particle 'i' retains its child number
+    // need to assign new particle a unique ID: preserve the original "ID" field, but assign a unique -child- ID (particle 'i' retains its child number)
+#ifdef GALSF /* star-forming builds: unique within the ID however many children (assign_child_identity) */
     assign_child_identity(i, (int)j);
+#else /* trunk's rule: unique up to ~32 *GENERATIONS* of repeated splitting */
+    P[j].ID_child_number = P[i].ID_child_number + (MyIDType)(1 << ((int)P[i].ID_generation)); P[i].ID_generation = P[i].ID_generation + 1; if(P[i].ID_generation > 30) {P[i].ID_generation=0;} P[j].ID_generation = P[i].ID_generation;
+#endif
 
     /* assign masses to both particles (so they sum correctly), but first record some numbers in case we need them below */
     double mass_before_split = 0, density_before_split = 0, volume_before_split = 0; mass_before_split = P[i].Mass; // save for use below
@@ -2635,5 +2615,29 @@ int check_if_sufficient_mergesplit_time_has_passed(int i)
     if(All.ComovingIntegrationOn) {if(dtime_code < 1.e-8) {return 0;}} // also enforce an absolute time limit (don't use for nuclear zooms since absolute timesteps can become arbitrarily short
 #endif
     return 1; // otherwise, if no check so far to reject, allow this merge/split
+}
+#endif
+
+#ifdef GALSF /* star-forming builds only */
+/* P[j], a copy of P[i], gets a child number unique within the ID (gizmo_assign_child_identity). Cells stamped by the sink wind
+   spawn carry the sink's ID in ID_generation and keep the old rule. Numbers taken from the top-bit range are counted. */
+static long long ChildIdsTopBit = 0;
+void assign_child_identity(int i, int j)
+{
+#ifdef SINK_WIND_SPAWN
+    if(P[i].ID == All.SpawnedWindCellID || P[i].ID == All.SpawnedWindCellID + 1)
+    {
+        P[j].ID_child_number = P[i].ID_child_number + (MyIDType)(1 << ((int)P[i].ID_generation));
+        P[i].ID_generation = P[i].ID_generation + 1; if(P[i].ID_generation > 30) {P[i].ID_generation = 0;}
+        P[j].ID_generation = P[i].ID_generation; return;
+    }
+#endif
+    const int state = gizmo_assign_child_identity(P[i], P[j]);
+    if(state == 1) {ChildIdsTopBit++;}
+    if(state == 2) {printf("Task %d: ID %llu child %llu has made 2^24 children past bit 31: no child number left\n", ThisTask, (unsigned long long) P[i].ID, (unsigned long long) P[i].ID_child_number); endrun(8889);}
+}
+void report_child_identity_top_bit(void)
+{
+    if(ChildIdsTopBit) {printf("Task %d: %lld child numbers taken from the top-bit range (no coded number left in the parent's range)\n", ThisTask, ChildIdsTopBit); ChildIdsTopBit = 0;}
 }
 #endif
