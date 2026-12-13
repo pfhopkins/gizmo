@@ -175,11 +175,12 @@ void ghost_writeback_end_wakeup_prezeroed_gpu(const char *loop_name, int skip_lo
         std::vector<MPI_Status> statuses((size_t)2 * (size_t)n_wb_peers);
         int n_req = 0;
         for (int p = 0; p < n_wb_peers; p++) {
-            if (fwd_send_cnt[p] > 0) {
-                MPI_Irecv(&p_recv_cnt[(size_t)p], 1, MPI_INT, wb_peers[p], tag_cnt, MPI_COMM_WORLD, &reqs[(size_t)n_req++]);
+            const int t = wb_peers[p];
+            if (fwd_send_cnt[t] > 0) {
+                MPI_Irecv(&p_recv_cnt[(size_t)p], 1, MPI_INT, t, tag_cnt, MPI_COMM_WORLD, &reqs[(size_t)n_req++]);
             }
-            if (fwd_recv_cnt[p] > 0) {
-                MPI_Isend(&p_send_cnt[(size_t)p], 1, MPI_INT, wb_peers[p], tag_cnt, MPI_COMM_WORLD, &reqs[(size_t)n_req++]);
+            if (fwd_recv_cnt[t] > 0) {
+                MPI_Isend(&p_send_cnt[(size_t)p], 1, MPI_INT, t, tag_cnt, MPI_COMM_WORLD, &reqs[(size_t)n_req++]);
             }
         }
         if (n_req > 0) { MPI_Waitall(n_req, reqs.data(), statuses.data()); }
