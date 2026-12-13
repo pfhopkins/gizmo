@@ -516,11 +516,7 @@ void star_formation_parent_routine(void)
                         if(NextInTimeBin[i] >= 0) {PrevInTimeBin[NextInTimeBin[i]] = i_star;}
                         NextInTimeBin[i] = i_star;
                         if(LastInTimeBin[P[i].TimeBin] == i) {LastInTimeBin[P[i].TimeBin] = i_star;}
-                        { // particle 'i' retains its child number; the new one gets a number unique within this ID (gizmo_assign_child_identity)
-                            const int id_state = gizmo_assign_child_identity(P[i], P[i_star]);
-                            if(id_state == 1) {PRINT_WARNING("ID %llu: child numbers used up, the new star got one from the top-bit range", (unsigned long long) P[i].ID);}
-                            if(id_state == 2) {endrun(8889);} // 2^24 children of one particle
-                        }
+                        assign_child_identity(i, i_star); // particle 'i' retains its child number; the new one gets a number unique within this ID
                         P[i_star].Mass = mass_of_star; /* i_star = NumPart+stars_spawned (>= MaxPartGas); no CellP[i_star] write — CellP[] is sized All.MaxPartGas */
                         P[i].Mass -= P[i_star].Mass; CellP[i].Mass = P[i].Mass; /* i is still gas here */
                         if(P[i].Mass<0) {P[i].Mass=0;} CellP[i].Mass = P[i].Mass;
@@ -834,6 +830,7 @@ void star_formation_parent_routine(void)
     
     
     
+    report_child_identity_top_bit();
     {   /* every count this pass changed, in one reduction */
         long long local[3] = {stars_spawned, stars_converted, num_sink_formed}, total[3];
         MPI_Allreduce(local, total, 3, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);

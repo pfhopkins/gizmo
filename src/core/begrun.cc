@@ -336,6 +336,7 @@ void begrun(void)
 				   copied in the way below.
 				   Note:  All.PartAllocFactor is treated in restart() separately.
 				 */
+      check_child_identities(); /* (ID, child number) unique; old-rule state converted if asked */
 
 #if defined(GENERAL_RELATIVITY) && (GR_METRIC<0)
       /* the restart file holds the previous run's table address, size and file name: keep the table loaded above */

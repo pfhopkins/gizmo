@@ -2356,3 +2356,10 @@
 #define EOS_PROVIDES_ENTROPY
 #define EOS_PROVIDES_CV
 #endif
+
+#if defined(KEEP_CHILD_IDS_IN_ICS) && (defined(NO_CHILD_IDS_IN_ICS) || defined(ASSIGN_NEW_IDS))
+#error "KEEP_CHILD_IDS_IN_ICS reads the child numbers of the initial conditions; NO_CHILD_IDS_IN_ICS and ASSIGN_NEW_IDS discard them"
+#endif
+#if defined(CONVERT_OLD_CHILD_IDS) && defined(SINK_WIND_SPAWN)
+#error "CONVERT_OLD_CHILD_IDS: cells spawned by SINK_WIND_SPAWN hold the sink's ID in ID_generation and must not be converted"
+#endif

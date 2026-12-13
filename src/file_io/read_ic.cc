@@ -14,6 +14,11 @@
 #ifdef CBE_INTEGRATOR_RADIATION
 #include "../radiation/rt_functions.h"
 #endif
+#ifdef KEEP_CHILD_IDS_IN_ICS
+#define KEEP_CHILD_IDS_FROM_FILE 1 /* a fresh start reads child numbers and generations from the file */
+#else
+#define KEEP_CHILD_IDS_FROM_FILE 0
+#endif
 
 /* Particles of each type in the input file whose header was read last. The io_header keeps a 32-bit
    field for this because the unformatted-binary formats fix its 256-byte layout, but an HDF5 file can
@@ -540,14 +545,14 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
             break;
 
         case IO_CHILD_ID:		// particle child ID //
-            if(RestartFlag == 2) {for(n = 0; n < pc; n++) {P[offset + n].ID_child_number = *ip++;}}
+            if(RestartFlag == 2 || (RestartFlag == 0 && KEEP_CHILD_IDS_FROM_FILE)) {for(n = 0; n < pc; n++) {P[offset + n].ID_child_number = *ip++;}}
 #ifdef SUBFIND_HBT
             if(RestartFlag == 3) {for(n = 0; n < pc; n++) {P[offset + n].ID_child_number = *ip++;}}
 #endif
             break;
 
         case IO_GENERATION_ID:		// particle generation ID //
-            if(RestartFlag == 2) {for(n = 0; n < pc; n++) {P[offset + n].ID_generation = *ip++;}}
+            if(RestartFlag == 2 || (RestartFlag == 0 && KEEP_CHILD_IDS_FROM_FILE)) {for(n = 0; n < pc; n++) {P[offset + n].ID_generation = *ip++;}}
 #ifdef SUBFIND_HBT
             if(RestartFlag == 3) {for(n = 0; n < pc; n++) {P[offset + n].ID_generation = *ip++;}}
 #endif
@@ -1762,7 +1767,7 @@ int read_file(char *fname, int readTask, int lastTask)
 #endif
                )) {continue;}
 #endif
-            if(RestartFlag == 0 && (blocknr == IO_GENERATION_ID || blocknr == IO_CHILD_ID)) {continue;}
+            if(RestartFlag == 0 && !KEEP_CHILD_IDS_FROM_FILE && (blocknr == IO_GENERATION_ID || blocknr == IO_CHILD_ID)) {continue;}
 #if defined(NO_CHILD_IDS_IN_ICS) || defined(ASSIGN_NEW_IDS)
             if(blocknr == IO_GENERATION_ID || blocknr == IO_CHILD_ID) {continue;}
 #endif
