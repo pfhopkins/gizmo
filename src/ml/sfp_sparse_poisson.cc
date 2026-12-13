@@ -254,7 +254,6 @@ struct SppAnchorRec
     double vel[3];
     double acc[3];
     double tid[6];
-    double T_self;
     double phi;
     double jerk[3];
     double d_sink;
@@ -266,7 +265,6 @@ struct SppTargetIn
 {
     double pos[3];
     double vel[3];
-    double T_self;
     double acc_true[3]; /* shadow-only */
     int    processed;
 };
@@ -275,7 +273,6 @@ struct SppTargetOut
 {
     double acc[3];
     double tid[6];
-    double T_self;
     double phi;
     double jerk[3];
     double d_sink;
@@ -1171,12 +1168,8 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
             ar.tid[0] = P[idx].tidal_tensorps[0][0]; ar.tid[1] = P[idx].tidal_tensorps[1][1]; ar.tid[2] = P[idx].tidal_tensorps[2][2];
             ar.tid[3] = P[idx].tidal_tensorps[0][1]; ar.tid[4] = P[idx].tidal_tensorps[0][2]; ar.tid[5] = P[idx].tidal_tensorps[1][2];
-            const double h_a = spp_particle_h(idx);
-            const double hinv_a = (h_a > 0.0) ? (1.0 / h_a) : 0.0;
-            ar.T_self = (hinv_a > 0.0) ? (-P[idx].Mass * kernel_gravity(0.0, hinv_a, hinv_a*hinv_a*hinv_a, 1)) : 0.0;
 #else
             for(int r = 0; r < 6; r++) {ar.tid[r] = 0.0;}
-            ar.T_self = 0.0;
 #endif
 #ifdef COMPUTE_JERK_IN_GRAVTREE
             ar.jerk[0] = P[idx].GravJerk[0]; ar.jerk[1] = P[idx].GravJerk[1]; ar.jerk[2] = P[idx].GravJerk[2];
@@ -1213,15 +1206,6 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
             SppTargetIn &ti = g_pools.h_tin(t_cursor + k);
             ti.pos[0] = P[idx].Pos[0]; ti.pos[1] = P[idx].Pos[1]; ti.pos[2] = P[idx].Pos[2];
             ti.vel[0] = P[idx].Vel[0]; ti.vel[1] = P[idx].Vel[1]; ti.vel[2] = P[idx].Vel[2];
-#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
-            {
-                const double h_t = spp_particle_h(idx);
-                const double hinv_t = (h_t > 0.0) ? (1.0 / h_t) : 0.0;
-                ti.T_self = (hinv_t > 0.0) ? (-P[idx].Mass * kernel_gravity(0.0, hinv_t, hinv_t*hinv_t*hinv_t, 1)) : 0.0;
-            }
-#else
-            ti.T_self = 0.0;
-#endif
             ti.acc_true[0] = P[idx].GravAccel[0]; ti.acc_true[1] = P[idx].GravAccel[1]; ti.acc_true[2] = P[idx].GravAccel[2];
             ti.processed = processed_flag[idx] ? 1 : 0;
         }
@@ -1526,7 +1510,6 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
                     eval_poly_and_derivs_sp_dev(&u_hold_s[3*k], monos, coef, psi_t, ap_t, hp);
                     double tp[6];
                     for(int q = 0; q < 6; q++) {tp[q] = hp[q] * pm.inv_half;}
-                    tp[0] -= ar.T_self; tp[1] -= ar.T_self; tp[2] -= ar.T_self;
                     t_pred_n[k] = sqrt(tp[0]*tp[0] + tp[1]*tp[1] + tp[2]*tp[2] +
                                        2.0*(tp[3]*tp[3] + tp[4]*tp[4] + tp[5]*tp[5]));
                     t_anch_n[k] = sqrt(ar.tid[0]*ar.tid[0] + ar.tid[1]*ar.tid[1] + ar.tid[2]*ar.tid[2] +
@@ -1543,9 +1526,9 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
                     const double t_med = t_anch_n[SPP_N_HOLD / 2];
                     /* Two-sided Frobenius norm bound always (bounds TIDAL_TIMESTEP_CRITERION dt_tidal
                      * directly to 0.79x..1.30x since dt_tidal ~ ||T||_F^(-1/4)); strict componentwise
-                     * Frobenius holdout gate scoped to component/sign-sensitive consumers (V12.2:
-                     * exact T_self subtracted above; under ADAPTIVE_TREEFORCE_UPDATE, jguard already
-                     * gates GravJerk directly via 15% jerk holdout). */
+                     * Frobenius holdout gate scoped to component/sign-sensitive consumers (V12.3:
+                     * sparse macroscopic Phi_3 never contains T_self, so do NOT subtract T_self here;
+                     * under ADAPTIVE_TREEFORCE_UPDATE, jguard gates GravJerk directly via 15% holdout). */
                     if(t_med > 1.0e-30) {
                         bool strict_tid_gate = false;
 #if defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) || (defined(COMPUTE_JERK_IN_GRAVTREE) && !defined(ADAPTIVE_TREEFORCE_UPDATE))
@@ -1697,7 +1680,7 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
                         double psi_j = 0.0, ap_j[3], hp_j[6];
                         eval_poly_and_derivs_sp_dev(&u_hold_s[3*h], monos, coef, psi_j, ap_j, hp_j);
                         const double th[6] = {
-                            hp_j[0]*pm.inv_half - ar.T_self, hp_j[1]*pm.inv_half - ar.T_self, hp_j[2]*pm.inv_half - ar.T_self,
+                            hp_j[0]*pm.inv_half, hp_j[1]*pm.inv_half, hp_j[2]*pm.inv_half,
                             hp_j[3]*pm.inv_half, hp_j[4]*pm.inv_half, hp_j[5]*pm.inv_half
                         };
                         const double Tv[3] = {
@@ -1767,12 +1750,7 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
                 double psi = 0.0, ap[3], hp[6];
                 eval_poly_and_derivs_sp_dev(u, monos, sh, psi, ap, hp);
                 to.acc[0] = ap[0]; to.acc[1] = ap[1]; to.acc[2] = ap[2];
-                to.tid[0] = hp[0] * pm.inv_half - ti.T_self;
-                to.tid[1] = hp[1] * pm.inv_half - ti.T_self;
-                to.tid[2] = hp[2] * pm.inv_half - ti.T_self;
-                to.tid[3] = hp[3] * pm.inv_half;
-                to.tid[4] = hp[4] * pm.inv_half;
-                to.tid[5] = hp[5] * pm.inv_half;
+                for(int r = 0; r < 6; r++) {to.tid[r] = hp[r] * pm.inv_half;}
                 to.phi = sh[19] - pm.half_dx * psi;
                 if(jerk_ok_i) {
                     const double dv[3] = {ti.vel[0] - sh[32], ti.vel[1] - sh[33], ti.vel[2] - sh[34]};
