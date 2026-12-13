@@ -285,8 +285,8 @@ static constexpr int MODE_D_DEFAULT_RANK_BOUND      = 100000;
  * over the host-device link; lowering default entry and continuation bounds keeps Medium/Small
  * steps and iter 1..k tails on GPU without affecting unified-memory hosts (GB200) or explicit
  * NeighborLoopModeDThresholdMax overrides. */
-static constexpr int MODE_D_DEFAULT_HBM_RANK_BOUND  = 16384;
-static constexpr int MODE_D_DEFAULT_CONT_RANK_BOUND = 4096;
+static constexpr int MODE_D_DEFAULT_HBM_RANK_BOUND  = 32768;
+static constexpr int MODE_D_DEFAULT_CONT_RANK_BOUND = 8192;
 static int nlr_mode_d_rank_bound(void);
 
 /* Built-in Mode-B thresholds by search mode, used where neither the parameterfile

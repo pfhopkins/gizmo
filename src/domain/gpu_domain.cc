@@ -53,6 +53,7 @@
 namespace {
 
 using DdExec  = Kokkos::DefaultExecutionSpace;
+using DdDev   = GIZMO_KOKKOS_DEVICE_SPACE;
 using DdIdx64 = Kokkos::RangePolicy<DdExec, Kokkos::IndexType<int64_t>>;
 
 /* Grow-only device scratch, returned at the end of each decomposition (gpu_domain_release). */
@@ -907,6 +908,11 @@ int gpu_domain_filter_active_gas(const int *cand, int n_cand, int *gas_out, int 
 }
 
 
+struct DdWakeupPair {
+    int g;
+    int w;
+};
+
 int gpu_domain_extract_ghost_wakeups(int num_local, int num_ghosts, int **out_g, int **out_w, int *out_count)
 {
     if(!out_g || !out_w || !out_count) {return 0;}
@@ -914,54 +920,87 @@ int gpu_domain_extract_ghost_wakeups(int num_local, int num_ghosts, int **out_g,
     if(num_ghosts <= 0) {return 1;}
     if(!gizmo_particle_storage_device_reads_in_place()
        || gizmo_gpu_default_space_is_host()
-       || gizmo_gpu_memory_is_host_coherent()) {
+       || gizmo_gpu_memory_is_host_coherent()
+       || num_ghosts < 1024) {
         return 0;
     }
+    /* Single-pass fused GPU extraction: [count (int) | DdWakeupPair[cap]].
+     * In practice <1% of ghosts carry wakeup > 0; cap at min(num_ghosts, 16384)
+     * with overflow fallback to exact-sized second pass only if n_nz > cap. */
+    const int init_cap = (num_ghosts < 16384) ? num_ghosts : 16384;
+    const size_t hdr_bytes = 16ULL;
+    const size_t need_bytes = hdr_bytes + (size_t) init_cap * sizeof(struct DdWakeupPair);
+    char *d_buf = (char *) dd_buf_reserve(g_small, need_bytes, "gpu_domain_small");
+    if(!d_buf) {return 0;}
+    int *d_cnt = (int *) d_buf;
+    struct DdWakeupPair *d_pairs = (struct DdWakeupPair *) (d_buf + hdr_bytes);
     const struct particle_data *pp = P;
     const int nl = num_local;
-    int64_t n_nz = 0;
+    const int cap = init_cap;
+    int h_cnt = 0;
     try {
-        GIZMO_GPU_ENSURE_ALL_FRESH();
-        Kokkos::parallel_reduce("gpu_domain_wakeup_count", Kokkos::RangePolicy<DdExec>(0, num_ghosts),
-            KOKKOS_LAMBDA(const int g, int64_t &lsum) {
-                if(pp[nl + g].wakeup > 0) {lsum += 1;}
-            }, n_nz);
-        Kokkos::fence("gpu_domain_wakeup_count");
-    } catch(...) {dd_recover(); return 0;}
-    if(gizmo_gpu_check_last_error("gpu_domain_wakeup_count", num_ghosts) || n_nz < 0 || n_nz > (int64_t) num_ghosts) {return 0;}
-    if(n_nz == 0) {return 1;}
-
-    const size_t bytes_each  = (size_t) n_nz * sizeof(int);
-    const size_t w_off       = (bytes_each + 15ULL) & ~15ULL;
-    const size_t total_bytes = w_off + bytes_each;
-    char *d_buf = (char *) dd_buf_reserve(g_small, total_bytes, "gpu_domain_small");
-    if(!d_buf) {return 0;}
-    int *d_g = (int *) d_buf;
-    int *d_w = (int *) (d_buf + w_off);
-    int64_t scanned = 0;
-    try {
-        Kokkos::parallel_scan("gpu_domain_wakeup_compact", Kokkos::RangePolicy<DdExec>(0, num_ghosts),
-            KOKKOS_LAMBDA(const int g, int64_t &update, const bool final_pass) {
+        Kokkos::DefaultExecutionSpace ex;
+        Kokkos::deep_copy(ex, Kokkos::View<int, DdDev, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_cnt), 0);
+        Kokkos::parallel_for("gpu_domain_wakeup_extract",
+            Kokkos::RangePolicy<DdExec>(ex, 0, num_ghosts),
+            KOKKOS_LAMBDA(const int g) {
                 const int w = pp[nl + g].wakeup;
-                const int64_t f = (w > 0) ? 1 : 0;
-                if(final_pass && f && update < n_nz) {
-                    d_g[update] = g;
-                    d_w[update] = w;
+                if(w > 0) {
+                    const int slot = Kokkos::atomic_fetch_add(d_cnt, 1);
+                    if(slot < cap) {
+                        d_pairs[slot].g = g;
+                        d_pairs[slot].w = w;
+                    }
                 }
-                update += f;
-            }, scanned);
-        Kokkos::fence("gpu_domain_wakeup_compact");
+            });
+        Kokkos::deep_copy(ex,
+            Kokkos::View<int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&h_cnt),
+            Kokkos::View<const int, DdDev, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_cnt));
+        ex.fence("gpu_domain_wakeup_extract");
     } catch(...) {dd_recover(); return 0;}
-    if(gizmo_gpu_check_last_error("gpu_domain_wakeup_compact", num_ghosts) || scanned != n_nz) {return 0;}
-    int *h_g = (int *) malloc(bytes_each);
-    int *h_w = h_g ? (int *) malloc(bytes_each) : NULL;
-    if(!h_w) {free(h_g); return 0;}
-    if(!gizmo_gpu_copy_from_device_staged(h_g, d_g, bytes_each)
-       || !gizmo_gpu_copy_from_device_staged(h_w, d_w, bytes_each)) {
-        free(h_w); free(h_g);
+    if(gizmo_gpu_check_last_error("gpu_domain_wakeup_extract", num_ghosts) || h_cnt < 0 || h_cnt > num_ghosts) {return 0;}
+    if(h_cnt == 0) {return 1;}
+    if(h_cnt > cap) {
+        const size_t full_bytes = hdr_bytes + (size_t) h_cnt * sizeof(struct DdWakeupPair);
+        d_buf = (char *) dd_buf_reserve(g_small, full_bytes, "gpu_domain_small");
+        if(!d_buf) {return 0;}
+        d_cnt = (int *) d_buf;
+        d_pairs = (struct DdWakeupPair *) (d_buf + hdr_bytes);
+        const int cap2 = h_cnt;
+        try {
+            Kokkos::DefaultExecutionSpace ex;
+            Kokkos::deep_copy(ex, Kokkos::View<int, DdDev, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_cnt), 0);
+            Kokkos::parallel_for("gpu_domain_wakeup_extract_full",
+                Kokkos::RangePolicy<DdExec>(ex, 0, num_ghosts),
+                KOKKOS_LAMBDA(const int g) {
+                    const int w = pp[nl + g].wakeup;
+                    if(w > 0) {
+                        const int slot = Kokkos::atomic_fetch_add(d_cnt, 1);
+                        if(slot < cap2) {
+                            d_pairs[slot].g = g;
+                            d_pairs[slot].w = w;
+                        }
+                    }
+                });
+            ex.fence("gpu_domain_wakeup_extract_full");
+        } catch(...) {dd_recover(); return 0;}
+        if(gizmo_gpu_check_last_error("gpu_domain_wakeup_extract_full", num_ghosts)) {return 0;}
+    }
+    const size_t pair_bytes = (size_t) h_cnt * sizeof(struct DdWakeupPair);
+    struct DdWakeupPair *h_pairs = (struct DdWakeupPair *) malloc(pair_bytes);
+    int *h_g = h_pairs ? (int *) malloc((size_t) h_cnt * sizeof(int)) : NULL;
+    int *h_w = h_g     ? (int *) malloc((size_t) h_cnt * sizeof(int)) : NULL;
+    if(!h_w) {free(h_w); free(h_g); free(h_pairs); return 0;}
+    if(!gizmo_gpu_copy_from_device_staged(h_pairs, d_pairs, pair_bytes)) {
+        free(h_w); free(h_g); free(h_pairs);
         return 0;
     }
-    *out_g = h_g; *out_w = h_w; *out_count = (int) n_nz;
+    for(int k = 0; k < h_cnt; k++) {
+        h_g[k] = h_pairs[k].g;
+        h_w[k] = h_pairs[k].w;
+    }
+    free(h_pairs);
+    *out_g = h_g; *out_w = h_w; *out_count = h_cnt;
     return 1;
 }
 

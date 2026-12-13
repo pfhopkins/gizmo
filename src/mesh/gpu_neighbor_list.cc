@@ -3880,7 +3880,7 @@ static int gx_recv_walk_one(const struct gx_export_envelope_t &env,
  * output footprint is set by however many envelopes arrived or how many pairs
  * they admit.  Rows are independent and the answer is a set, so splitting
  * changes nothing about the result. */
-static const long GX_RECV_BATCH  = 16384;  /* envelopes per walk launch */
+static const long GX_RECV_BATCH  = 65536;  /* envelopes per walk launch */
 static const int  GX_RECV_STRIDE = 512;    /* per-row scratch slots before a re-walk */
 /* One budget serves the scratch and the emission buffer; a batch whose pairs do
  * not fit is emitted in several passes rather than abandoned, because declining
@@ -4891,7 +4891,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
         && !gizmo_gpu_memory_is_host_coherent();
     const long nstage = symmetric ? (long)num_local + n_local_nodes : num_local;
     if(hbm_discrete) {
-        if(n_env < 256) {return GX_RECEIVER_DECLINED;}
+        if(n_env < 8192) {return GX_RECEIVER_DECLINED;}
     } else if(n_env < (nstage + GX_RECV_ITEMS_PER_ENVELOPE - 1) / GX_RECV_ITEMS_PER_ENVELOPE ||
        (symmetric && n_env < GX_RECV_SYMMETRIC_MIN_ENVELOPES)) {return GX_RECEIVER_DECLINED;}
     if(symmetric && (!Nodes_base || !Extnodes_base || !P || n_local_nodes <= 0 || n_local_nodes > MaxNodes)) {
