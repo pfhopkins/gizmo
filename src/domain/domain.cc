@@ -4843,11 +4843,19 @@ void domain_exchange(void)
             }
           if(nreg > 0 && !gizmo_gpu_copy_to_device_staged_batch(regs, nreg))
             {
-              for(int ri = 0; ri < nreg; ri++) {memcpy(regs[ri].dst_device, regs[ri].src_host, regs[ri].nbytes);}
+              if(gizmo_controlled_stop_local_reason() == NULL)
+                {
+                  gizmo_request_controlled_stop(90032003,
+                      "domain_exchange: batched H2D upload of received particles failed",
+                      __FILE__, __LINE__, __FUNCTION__);
+                }
             }
           if(recvGas) {myfree(recvGas);}
           myfree(recvPart);
         }
+      /* Drain any rank-local batched H2D failure collectively before publishing NumPart/N_gas
+       * or running single_star_xfer_finish() on received slots (entered uniformly by all ranks when !any_staged). */
+      gizmo_exit_bad_stop_if_requested("domain_exchange:recv_h2d");
     }
   else
 #endif
