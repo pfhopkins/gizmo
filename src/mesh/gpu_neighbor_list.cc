@@ -3966,11 +3966,6 @@ static int gx_recv_walk_one_otf(const struct gx_export_envelope_t &env,
  * changes nothing about the result. */
 static const long GX_RECV_BATCH  = 65536;  /* envelopes per walk launch */
 static const int  GX_RECV_STRIDE = 512;    /* per-row scratch slots before a re-walk */
-/* One budget serves the scratch and the emission buffer; a batch whose pairs do
- * not fit is emitted in several passes rather than abandoned, because declining
- * on a dense batch would send exactly the large-N case this exists to serve back
- * to the host. */
-static const long GX_RECV_PAIR_FLOOR = GX_RECV_BATCH * (long)GX_RECV_STRIDE;
 
 /* Persistent grow-only device workspace for gx_device_receiver_walk (eliminates per-call
  * hipMalloc/hipFree across symmetric corridor & oneway receiver discovery; trimmed at reclaim/shutdown). */
@@ -5116,7 +5111,6 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
         Kokkos::deep_copy(UmDevI(flags_d, 3), UmHostI(zeros, 3));
     }
 
-    bool j2p_fresh_upload = false;
     if(can_exact_gpu_accept) {
         const bool j2p_hit = (supply_cache_epoch != 0
                               && g_gx_recv_pool.j2p_epoch == supply_cache_epoch
@@ -5130,7 +5124,6 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
             g_gx_recv_pool.j2p_host_ptr  = j_to_pool;
             g_gx_recv_pool.j2p_num_local = num_local;
             g_gx_recv_pool.j2p_num_pool  = num_pool;
-            j2p_fresh_upload = true;
         }
     }
 
@@ -5148,33 +5141,8 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
 
     int status_staging_failed = 0;
     if(symmetric && use_on_the_fly) {
-        /* Verify supply-pool coverage once per fresh j_to_pool upload (O(1) on cache hits). */
-        if(can_exact_gpu_accept && j2p_fresh_upload) {
-            const struct particle_data *pp = P;
-            const int *j2p_v = j_to_pool_d;
-            const int npool = num_pool;
-            int *unmap_v = unmapped_d;
-            Kokkos::parallel_for("gx_recv_verify_j2p", num_local, KOKKOS_LAMBDA(int j) {
-                if(pp[j].Mass > 0) {
-                    const int ps = j2p_v[j];
-                    if(ps < 0 || ps >= npool) {Kokkos::atomic_inc(unmap_v);}
-                }
-            });
-            Kokkos::fence();
-            gizmo_gpu_check_last_error("gx_recv_verify_j2p", num_local);
-            int n_unmapped = 0;
-            Kokkos::deep_copy(Kokkos::View<int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&n_unmapped),
-                              Kokkos::View<const int, DevSp, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(unmapped_d));
-            if(n_unmapped > 0) {
-                printf("gx_device_receiver_walk: task %d has %d particles of positive mass with no supply-pool slot\n",
-                       ThisTask, n_unmapped);
-                fflush(stdout);
-                gizmo_request_controlled_stop(7738, "gx_device_receiver_walk: supply map missing particles of positive mass",
-                                              __FILE__, __LINE__, __FUNCTION__);
-                g_gx_recv_pool.j2p_epoch = 0;
-                status_staging_failed = 1;
-            }
-        }
+        /* Zero-staging O(n_env) path: j_to_pool coverage for visited positive-mass leaves is
+         * checked inline inside gx_recv_compact_exact and checked collectively at exit. */
     } else if(symmetric) {
         const struct NODE *nodes = Nodes_base;
         const struct extNODE *ext = Extnodes_base;
@@ -5394,6 +5362,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                 const int npool = num_pool;
                 const int smode = search_mode;
                 const bool otf = use_on_the_fly;
+                int *unmap_v = unmapped_d;
                 Kokkos::parallel_for("gx_recv_compact_exact", r1 - r0, KOKKOS_LAMBDA(int t) {
                     const int b = rr0 + t;
                     const int n = counts_v[b];
@@ -5424,11 +5393,12 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                             const struct gx_recv_leaf_t lf = otf ? otf_leaf_src.get(j) : leaf_v[j];
                             if(lf.type >= 0) {
                                 const int pslot = j2p_v[j];
-                                if(pslot >= 0 && pslot < npool
-                                   && gx_pair_accept_wrap_and_test(e.pos[0] - lf.pos[0],
-                                                                   e.pos[1] - lf.pos[1],
-                                                                   e.pos[2] - lf.pos[2],
-                                                                   e.h, lf.h, smode)) {
+                                if(pslot < 0 || pslot >= npool) {
+                                    if(otf) {Kokkos::atomic_inc(unmap_v);}
+                                } else if(gx_pair_accept_wrap_and_test(e.pos[0] - lf.pos[0],
+                                                                       e.pos[1] - lf.pos[1],
+                                                                       e.pos[2] - lf.pos[2],
+                                                                       e.h, lf.h, smode)) {
                                     key = (((uint64_t)(uint32_t)peer) << 32) | (uint64_t)(uint32_t)pslot;
                                 }
                             }
@@ -5545,11 +5515,19 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
         }
     }
 
-    int anomaly = 0;
-    {
-        Kokkos::View<int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> ah(&anomaly);
-        Kokkos::View<const int, DevSp, Kokkos::MemoryTraits<Kokkos::Unmanaged>> ad(anomaly_d);
-        Kokkos::deep_copy(ah, ad);
+    int flags_h[3] = {0, 0, 0};
+    Kokkos::deep_copy(UmHostI(flags_h, 3), UmDevI(flags_d, 3));
+    const int anomaly = flags_h[0];
+    const int n_unmapped_otf = flags_h[2];
+
+    if(use_on_the_fly && n_unmapped_otf > 0) {
+        printf("gx_device_receiver_walk: task %d encountered %d unmapped positive-mass leaves\n",
+               ThisTask, n_unmapped_otf);
+        fflush(stdout);
+        gizmo_request_controlled_stop(7738, "gx_device_receiver_walk: supply map missing particles of positive mass",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        g_gx_recv_pool.j2p_epoch = 0;
+        return GX_RECEIVER_FAILED;
     }
 
     /* Stop on a malformed tree, including any walk link into an unstaged node. */
