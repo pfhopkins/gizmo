@@ -331,6 +331,7 @@ struct AgsDensitySpec {
     static constexpr bool keeps_neighbour_mass_positive = true;   /* its only neighbour writes are the wakeup flags */
     static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::EpsilonAtomic; /* EpsilonAtomic: only j-writes are gated atomic_max(wakeup)+atomic_or(need_wakeup), both order-invariant, no read-back */
     static constexpr bool writeback_writes_only_own_particle = true;   /* the writeback writes nothing: after_iter writes the active's own P[i] fields */
+    static constexpr bool after_iter_host_parallel_safe      = true;   /* after_iter touches only this active's own P[i]/scratch/radius */
 
     /* search_mode is ONEWAY: the legacy ags_density CSR builder used
      * NGB_SEARCH_ONEWAY, and the pair predicate is one-way (r < h_i only —
@@ -452,6 +453,18 @@ struct AgsDensitySpec {
         if(!((1 << t) & (ADAPTIVE_GRAVSOFT_FORALL))) { return 0; }
 #endif
 
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+        const volatile int is_rad_packet = CBE_INTEGRATOR_RAD_DOES_TYPE(t);
+        if(is_rad_packet) { return CBE_INTEGRATOR_RADIATION_PARTICLETYPES; }
+#endif
+#ifdef CBE_INTEGRATOR_OWN_MESH
+        const volatile int is_massive_cbe = CBE_INTEGRATOR_MASSIVE_DOES_TYPE(t);
+        if(is_massive_cbe) { return (1 << t); }
+#endif
+#if defined(CBE_INTEGRATOR) && defined(DM_SIDM)
+        if((1 << t) & (DM_SIDM)) { return DM_SIDM; }
+#endif
+
 #ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
         if(!((1 << t) & (ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION))) {
             return ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION;
@@ -474,12 +487,8 @@ struct AgsDensitySpec {
         }
 #endif
 
-#ifdef DM_SIDM
+#if !defined(CBE_INTEGRATOR) && defined(DM_SIDM)
         if((1 << t) & (DM_SIDM)) { return DM_SIDM; }
-#endif
-#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
-        const volatile int is_rad_packet = CBE_INTEGRATOR_RAD_DOES_TYPE(t);
-        if(is_rad_packet) { return CBE_INTEGRATOR_RADIATION_PARTICLETYPES; }
 #endif
 
 #ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE

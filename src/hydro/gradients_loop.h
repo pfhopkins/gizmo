@@ -211,6 +211,8 @@ struct GradientsSpec
     static constexpr const char *loop_name = "gradients";
     static constexpr bool writeback_writes_only_own_particle = true;   /* writes its own P[i]/CellP[i] fields, passer[i] and its own accumulator only */
     static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::BitwiseReadonly; /* i-side AccumData only (delegates to gradient_accumulate_neighbor: out-> + local kernel scratch); no j-write, no atomics -> threaded eval bit-identical */
+    static constexpr int  modeb_omp_work_per_active      = 4;    /* symmetric gas walk (~32-64 ngbs/cell) parallelizes from N >= 16 */
+    static constexpr bool mode_b_sym_step_cache_producer = true; /* publishes same-step Mode-B symmetric neighbor/export lists for GradientsIterSpec / HydroForceSpec */
 
     /* Symmetric gas-gas topology (matches gizmo_sym_neighbor_list + the
      * legacy gradient_evaluate_gpu CSR consumer). */
@@ -226,17 +228,12 @@ struct GradientsSpec
     static constexpr bool           uses_ghost_write_detector  = false;
     static constexpr bool           mode_a_hbm_ro_mirror       = true;
 
-#ifndef MHD_CONSTRAINED_GRADIENT
-    /* run_mode_a may chunk this Spec's per-active staging. Audited safe: the
-     * pair kernel reads only primitive GQuant fields; apply_active_writeback
-     * writes only OUTPUT gradients (CellP[i].Gradients.*) + the separate
-     * GasGradDataPasser -- never a pair-read primitive -- so a per-chunk
-     * writeback is disjoint from later chunks' reads. Excluded under
-     * MHD_CONSTRAINED_GRADIENT, where the pair reads CellP[j].Gradients.B
-     * (constrained_facedotb_delta) that the writeback writes: a read-after-write
-     * the chunk interleave would expose. */
+    /* run_mode_a may chunk this Spec's per-active staging unconditionally.
+     * Audited safe under MHD_CONSTRAINED_GRADIENT as well: apply_active_writeback
+     * writes passer[i].BGrad (never CellP[i].Gradients.B) and passer[i].PhiGrad
+     * (never CellP[i].Gradients.Phi under MIDPOINT), while gradient_accumulate_neighbor
+     * reads only primitives plus CellP[j].Gradients.{B,Phi}. */
     static constexpr bool           mode_a_chunked_active_staging = true;
-#endif
 
     /* Broad active predicate matching legacy GPU walker's row source
      * `gizmo_sym_active_indices` (Type==0 && Mass>0). The narrow filter
@@ -911,6 +908,9 @@ struct GradientsIterSpec
     static constexpr const char *loop_name = "gradients";
     static constexpr bool writeback_writes_only_own_particle = true;   /* writes passer[i] only */
     static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::BitwiseReadonly; /* i-side AccumData only; no j-write, no atomics */
+    static constexpr int  modeb_omp_work_per_active      = 4;    /* symmetric gas walk (~32-64 ngbs/cell) parallelizes from N >= 16 */
+    static constexpr bool mode_b_sym_step_cache_producer = true; /* reuses and retains same-step Mode-B symmetric neighbor/export lists across MHD-CG iters */
+    static constexpr bool mode_b_sym_step_cache_consumer = true;
 
     static constexpr int                     search_mode        = MODE_B_SEARCH_SYMMETRIC;
     static constexpr unsigned int            neighbor_type_mask = (1u << 0);
@@ -923,6 +923,10 @@ struct GradientsIterSpec
     static constexpr bool           uses_ghost_writeback       = false;
     static constexpr bool           uses_ghost_write_detector  = false;
     static constexpr bool           mode_a_hbm_ro_mirror       = true;
+    static constexpr ModeAHbmMirrorPatch mode_a_hbm_mirror_patch = ModeAHbmMirrorPatch::MhdCgIter;
+    /* apply_active_writeback writes only passer[i].FaceDotB (+ passer[i].PhiGrad),
+     * disjoint from every CellP[j] field read by gradient_iter_accumulate_neighbor. */
+    static constexpr bool           mode_a_chunked_active_staging = true;
 
     using CallScalars   = NlrCommonScalars;
     using ActiveData    = GradientsActiveData;
@@ -1068,6 +1072,7 @@ struct TransportGradientsSpec
     static constexpr const char *loop_name = "transport gradients";
     static constexpr bool writeback_writes_only_own_particle = true;   /* writes its own cell's transported gradients and its row's scratch */
     static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::BitwiseReadonly; /* i-side AccumData only; no j-write, no atomics */
+    static constexpr int  modeb_omp_work_per_active      = 4;    /* symmetric gas walk (~32-64 ngbs/cell) parallelizes from N >= 16 */
 
     static constexpr int                     search_mode        = MODE_B_SEARCH_SYMMETRIC;
     static constexpr unsigned int            neighbor_type_mask = (1u << 0);

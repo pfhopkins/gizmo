@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <Kokkos_Core.hpp>
@@ -507,6 +508,10 @@ extern "C" int particle_staging_scatter(struct ParticleStagingBatch *batch,
 
 /* See the header for why the storage is per-caller and why the refresh is
    unconditional. */
+#ifndef GPU_TREE_STORAGE_PLACEMENT
+#define GPU_TREE_STORAGE_PLACEMENT 0
+#endif
+
 extern "C" int drift_kick_table_mirror_refresh(double **storage, struct DriftKickTableView *view)
 {
     if(!storage || !view) {return 1;}
@@ -515,17 +520,46 @@ extern "C" int drift_kick_table_mirror_refresh(double **storage, struct DriftKic
                                   All.ComovingIntegrationOn ? 1 : 0);
     if(!view->comoving) {return 0;}   /* tables never built; the elapsed-time branch needs none of them */
 
+    const size_t bytes = 2u * (size_t) DRIFT_TABLE_LENGTH * sizeof(double);
+    int need_fill = 0;
     if(!*storage) {
-        *storage = (double *) gizmo_gpu_alloc_shared(2 * DRIFT_TABLE_LENGTH * sizeof(double), NULL);
+        *storage = (double *) gizmo_gpu_alloc_shared(bytes, NULL);
         if(!*storage) {
             gizmo_request_controlled_stop(929701, "drift/gravkick table mirror allocation failed",
                                           __FILE__, __LINE__, __FUNCTION__);
             return 1;
         }
+        gizmo_gpu_place_shared(*storage, bytes, GPU_TREE_STORAGE_PLACEMENT, "drift_kick_table");
+        need_fill = 1;
     }
-    for(int i = 0; i < DRIFT_TABLE_LENGTH; i++) {
-        (*storage)[i]                      = DriftTable[i];
-        (*storage)[DRIFT_TABLE_LENGTH + i] = GravKickTable[i];
+    /* DriftTable / GravKickTable are populated once in init_drift_table() and never change
+     * unless TimeBegin/TimeMax/Timebase_interval change; track up to 4 caller mirrors so
+     * distinct callers (gpu_gravtree / gpu_force_drift) avoid per-call host writes into
+     * device-preferred SharedSpace. */
+    struct DriftTableSlot { double *ptr; double log_beg, log_max, tb; };
+    static DriftTableSlot s_slots[4] = {};
+    int slot_idx = -1;
+    for(int k = 0; k < 4; k++) {
+        if(s_slots[k].ptr == *storage) { slot_idx = k; break; }
+    }
+    if(slot_idx < 0) {
+        for(int k = 0; k < 4; k++) {
+            if(s_slots[k].ptr == NULL) { slot_idx = k; break; }
+        }
+    }
+    if(need_fill || slot_idx < 0 ||
+       s_slots[slot_idx].ptr != *storage ||
+       s_slots[slot_idx].log_beg != DriftTable_logTimeBegin ||
+       s_slots[slot_idx].log_max != DriftTable_logTimeMax ||
+       s_slots[slot_idx].tb      != All.Timebase_interval)
+    {
+        for(int i = 0; i < DRIFT_TABLE_LENGTH; i++) {
+            (*storage)[i]                      = DriftTable[i];
+            (*storage)[DRIFT_TABLE_LENGTH + i] = GravKickTable[i];
+        }
+        if(slot_idx >= 0) {
+            s_slots[slot_idx] = DriftTableSlot{*storage, DriftTable_logTimeBegin, DriftTable_logTimeMax, All.Timebase_interval};
+        }
     }
     *view = drift_kick_table_view(*storage, *storage + DRIFT_TABLE_LENGTH,
                                   DriftTable_logTimeBegin, DriftTable_logTimeMax,
@@ -806,7 +840,8 @@ static void particle_storage_apply_placement(void *p, size_t nbytes, size_t part
  *  device reads and writes the records in place, while host loops find them in their own memory; the first attribute alone would
  *  also admit a software-managed path, which this storage is not meant for. Every other shared-space buffer is unchanged. Asked for
  *  on a GPU without both, the storage is refused by name rather than served from managed memory. */
-static void *system_particle_buffers[4] = {};
+struct SystemParticleBuffer { void *ptr; size_t bytes; };
+static SystemParticleBuffer system_particle_buffers[4] = {};
 
 /* The two device attributes the storage needs: access to pageable memory at all, and access through the host page tables (the
    hardware path over the coherent link, not a software-managed one); each is 1 or 0, -1 when it could not be read. */
@@ -844,22 +879,34 @@ static void *system_particle_alloc(size_t nbytes)
         return NULL;
     }
     const size_t page = (size_t) sysconf(_SC_PAGESIZE), rounded = ((nbytes + page - 1) / page) * page;
-    void *p = aligned_alloc(page, rounded);
-    if(!p) {return NULL;}
-    if(cuda_memory_advise(p, rounded, cudaMemAdviseSetPreferredLocation, cudaCpuDeviceId) != cudaSuccess) {free(p); return NULL;}
-    for(auto &slot : system_particle_buffers) {if(!slot) {slot = p; return p;}}
-    free(p);   /* more live particle arrays than the table holds: refuse rather than lose track of how to free one */
+    /* Demand-zeroed anonymous mapping: guarantees every page starts zero without faulting
+     * tens of GB of unused upper MaxPart headroom; live slots are first-touched on the rank's
+     * own core by IC read and resize_migrate_uvm memcpy, preserving NUMA locality. Note that
+     * physical commit is deferred to first touch, so over-subscribed MaxPart headroom can only
+     * fail via OS OOM if live particle growth actually touches beyond available RAM. */
+    void *p = mmap(NULL, rounded, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if(p == MAP_FAILED) {return NULL;}
+    if(cuda_memory_advise(p, rounded, cudaMemAdviseSetPreferredLocation, cudaCpuDeviceId) != cudaSuccess) {munmap(p, rounded); return NULL;}
+    for(auto &slot : system_particle_buffers) {if(!slot.ptr) {slot.ptr = p; slot.bytes = rounded; return p;}}
+    munmap(p, rounded);   /* more live particle arrays than the table holds: refuse rather than lose track of how to free one */
     return NULL;
 }
 
 static int system_particle_release(void *ptr)
 {
-    for(auto &slot : system_particle_buffers) {if(slot == ptr) {slot = NULL; free(ptr); return 1;}}
+    for(auto &slot : system_particle_buffers) {
+        if(slot.ptr == ptr) {
+            const size_t nbytes = slot.bytes;
+            slot.ptr = NULL; slot.bytes = 0;
+            munmap(ptr, nbytes);
+            return 1;
+        }
+    }
     return 0;
 }
 #endif
 
-extern "C" void *gpu_particles_uvm_alloc(size_t nbytes, const char *label, size_t particle_arena_bytes)
+extern "C" void *gpu_particles_uvm_alloc_zero_tail(size_t nbytes, size_t zero_from, const char *label, size_t particle_arena_bytes)
 {
     if(nbytes == 0) {return NULL;}
 #if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY && defined(KOKKOS_ENABLE_CUDA)
@@ -868,7 +915,6 @@ extern "C" void *gpu_particles_uvm_alloc(size_t nbytes, const char *label, size_
         void *sp = system_particle_alloc(nbytes);
         if(sp)
         {
-            memset(sp, 0, nbytes);   /* first touch on the host, so the pages start in system memory */
             particle_storage_placement_record(sp, PARTICLE_STORAGE_PLACEMENT_NONE);
             static int reported = 0;
             if(!reported && ThisTask == 0)
@@ -889,8 +935,29 @@ extern "C" void *gpu_particles_uvm_alloc(size_t nbytes, const char *label, size_
     void *p = NULL;
     try { p = Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(label ? label : "particle_soa_unlabeled", nbytes); }
     catch(const std::exception &) { return NULL; }
-    if(p) {particle_storage_apply_placement(p, nbytes, particle_arena_bytes); memset(p, 0, nbytes);}
+    if(p) {
+        particle_storage_apply_placement(p, nbytes, particle_arena_bytes);
+        const size_t zstart = (zero_from < nbytes) ? zero_from : nbytes;
+        const size_t zbytes = nbytes - zstart;
+        if(zbytes > 0) {
+            constexpr size_t kChunk = 2ULL * 1024ULL * 1024ULL;
+            const size_t nchunks = (zbytes + kChunk - 1ULL) / kChunk;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(zbytes >= 4ULL * 1024ULL * 1024ULL)
+#endif
+            for(size_t c = 0; c < nchunks; c++) {
+                const size_t off = c * kChunk;
+                const size_t len = (zbytes - off < kChunk) ? (zbytes - off) : kChunk;
+                memset((char *) p + zstart + off, 0, len);
+            }
+        }
+    }
     return p;
+}
+
+extern "C" void *gpu_particles_uvm_alloc(size_t nbytes, const char *label, size_t particle_arena_bytes)
+{
+    return gpu_particles_uvm_alloc_zero_tail(nbytes, 0, label, particle_arena_bytes);
 }
 
 /* Whether MPI must receive into the particle storage (P, CellP) through host staging rather than directly.
@@ -975,6 +1042,7 @@ extern "C" void *gizmo_gpu_alloc_shared(size_t nbytes, const char *label)
         trimmed |= nlr_mode_a_hbm_mirror_trim_if_idle();
         trimmed |= transport_substep_kick_pool_trim_if_idle();
         trimmed |= transport_substep_geom_pool_trim_if_idle();
+        trimmed |= gpu_let_install_ring_trim_if_idle();
         trimmed |= device_cache_drain_any();
         if(trimmed)
         {
@@ -1077,6 +1145,7 @@ static void *device_alloc_plain(size_t nbytes, const char *label)
         trimmed |= nlr_mode_a_hbm_mirror_trim_if_idle();
         trimmed |= transport_substep_kick_pool_trim_if_idle();
         trimmed |= transport_substep_geom_pool_trim_if_idle();
+        trimmed |= gpu_let_install_ring_trim_if_idle();
         trimmed |= device_cache_drain_any();
         if(trimmed)
         {
@@ -1086,6 +1155,11 @@ static void *device_alloc_plain(size_t nbytes, const char *label)
         }
         return NULL;
     }
+}
+
+extern "C" void gizmo_gpu_free_shared(void *ptr)
+{
+    if(ptr) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ptr);}
 }
 
 /* Drain every kept block back to the device; returns 1 if any cached block was freed. */
@@ -1159,6 +1233,7 @@ extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
             (void) nlr_mode_a_hbm_mirror_trim_if_idle();
             (void) transport_substep_kick_pool_trim_if_idle();
             (void) transport_substep_geom_pool_trim_if_idle();
+            (void) gpu_let_install_ring_trim_if_idle();
             gizmo_gpu_device_cache_drain();
             p = device_alloc_plain(device_cache_class_bytes(c), "gpu_device_cache");
         }
@@ -1179,6 +1254,7 @@ extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
         (void) nlr_mode_a_hbm_mirror_trim_if_idle();
         (void) transport_substep_kick_pool_trim_if_idle();
         (void) transport_substep_geom_pool_trim_if_idle();
+        (void) gpu_let_install_ring_trim_if_idle();
         gizmo_gpu_device_cache_drain();
         p = device_alloc_plain(nbytes, label);
     }

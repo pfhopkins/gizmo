@@ -1022,16 +1022,16 @@ static void gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                                                   const struct ghost_compact_record *rec,
                                                   const int *recv_target_slots = NULL,
                                                   int agreed_one_round = 0,
-                                                  int host_pack_prepared = 0)
+                                                  int host_pack_prepared = 0,
+                                                  int *recv_home_idx_out = NULL)
 {
-    /* rec, when given, carries only a compact record per slot (a value refresh of a few
-       fields of gas cells): packed by rec->pack, always received into staging and
-       unpacked into the ghost slots by rec->unpack. Otherwise each slot is the whole
-       particle and cell. When agreed_one_round is set on a compact refresh, the caller
-       has already collectively verified that every rank fits a single round and has work
-       to exchange, so the capacity collectives below are bypassed while reusing this
-       single pack/Alltoallv/unpack implementation. */
-    const size_t slot_bytes = rec ? rec->bytes : sizeof(struct particle_data) + sizeof(struct gas_cell_data);
+    /* rec, when given, carries only a compact record per slot (a value refresh or compact
+       corridor import). When recv_home_idx_out is also provided, each wire slot prefixes
+       the sender's int home_idx so particles, cells, and home indices travel in a single
+       collective. */
+    const int piggyback_home = (rec != NULL && recv_home_idx_out != NULL) ? 1 : 0;
+    const size_t rec_wire_bytes = rec ? (rec->bytes + (piggyback_home ? sizeof(int) : 0)) : 0;
+    const size_t slot_bytes = rec ? rec_wire_bytes : sizeof(struct particle_data) + sizeof(struct gas_cell_data);
     if(!host_pack_prepared && rec && rec->prepare_host_pack) {
         if(gizmo_controlled_stop_local_reason() == NULL) {rec->prepare_host_pack();}
         int stop_local = (gizmo_controlled_stop_local_reason() != NULL) ? 1 : 0;
@@ -1075,14 +1075,14 @@ static void gx_pack_and_forward_particle_exchange(const int *send_home_idx,
     }
     auto compute_staging_bytes = [&](long long s_slots_raw, long long r_slots_raw) -> size_t {
         const size_t s_slots = (size_t) (s_slots_raw > 0 ? s_slots_raw : 1);
-        size_t bytes = rec ? gizmo_mymalloc_rounded_size(s_slots * rec->bytes)
+        size_t bytes = rec ? gizmo_mymalloc_rounded_size(s_slots * rec_wire_bytes)
                            : gizmo_mymalloc_rounded_size(s_slots * sizeof(struct particle_data))
                              + gizmo_mymalloc_rounded_size(s_slots * sizeof(struct gas_cell_data));
         /* the per-peer count and offset arrays (four, five when staged) are taken before the round's buffers */
         bytes += (size_t) (4 + (recv_staged ? 1 : 0)) * gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(int));
         if(recv_staged) {
             const size_t r_slots = (size_t) (r_slots_raw > 0 ? r_slots_raw : 1);
-            if(rec) {bytes += gizmo_mymalloc_rounded_size(r_slots * rec->bytes);}
+            if(rec) {bytes += gizmo_mymalloc_rounded_size(r_slots * rec_wire_bytes);}
             else {bytes += gizmo_mymalloc_rounded_size(r_slots * sizeof(struct particle_data));}
             if(recv_cellp) {bytes += gizmo_mymalloc_rounded_size(r_slots * sizeof(struct gas_cell_data));}
         }
@@ -1213,7 +1213,8 @@ static void gx_pack_and_forward_particle_exchange(const int *send_home_idx,
 
         const size_t staging_slots = (size_t) (staged > 0 ? staged : 1);
         if(rec) {
-            const size_t rb = rec->bytes;
+            const size_t rb = rec_wire_bytes;
+            const size_t payload_off = piggyback_home ? sizeof(int) : 0;
             char *send_rec = (char *) mymalloc("gx_fwd_sR", staging_slots * rb);
 #ifdef _OPENMP
 #pragma omp parallel if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, staged))
@@ -1229,8 +1230,9 @@ static void gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                 {
                     const int j = home[k];
                     char *dst = send_rec + (size_t) (round_send_disp[t] + k) * rb;
-                    if(j < 0) {memset(dst, 0, rb); continue;}   /* an unclaimed slot, as in the whole-slot path */
-                    rec->pack(j, dst);
+                    if(piggyback_home) {memcpy(dst, &j, sizeof(int));}
+                    if(j < 0) {memset(dst + payload_off, 0, rec->bytes); continue;}
+                    rec->pack(j, dst + payload_off);
                 }
             }
             int staged_total = 0;
@@ -1249,9 +1251,13 @@ static void gx_pack_and_forward_particle_exchange(const int *send_home_idx,
 #pragma omp for schedule(static) nowait
 #endif
                 for(int k = 0; k < round_recv_count[t]; k++)
-                    {const int dst_slot = recv_target_slots ? recv_target_slots[round_recv_disp[t] + k]
-                                                            : (slot_base + round_recv_disp[t] + k);
-                     rec->unpack(dst_slot, recv_rec + (size_t) (staged_disp[t] + k) * rb);}
+                {
+                    const char *src = recv_rec + (size_t) (staged_disp[t] + k) * rb;
+                    if(piggyback_home) {memcpy(&recv_home_idx_out[round_recv_disp[t] + k], src, sizeof(int));}
+                    const int dst_slot = recv_target_slots ? recv_target_slots[round_recv_disp[t] + k]
+                                                           : (slot_base + round_recv_disp[t] + k);
+                    rec->unpack(dst_slot, src + payload_off);
+                }
             }
             myfree(recv_rec);
             myfree(send_rec);
@@ -1454,12 +1460,15 @@ static void gx_walk_export_discover(
      * Persistent thread-local scratch avoids 2*nthr*NTask (~14,336 at 1024 ranks) std::vector
      * heap alloc/free churn on every corridor call (including zero-query calls). */
     const ModeBTopleafMap &map = mode_b_topleaf_map_current();
-    SourceReachSplitPrep split_prep;
+    const SourceReachSplitPrep *split_prep_ptr = nullptr;
     /* Gate O(NTopleaves) split prep on both an absolute floor and O(n_local_queries) scaling
-     * so small-active steps never scan the global top-leaf table. */
-    if(search_mode != NGB_SEARCH_ONEWAY && n_local_queries >= 4096 &&
-       (long long) n_local_queries * 2LL >= (long long) NTopleaves) {
-        source_reach_map_build_split_prep(split_prep, supply_mask, walker_j_reach_scale);
+     * so small-active steps never scan the global top-leaf table; reuse epoch-cached prep when
+     * already built at the current tree/time/bound epoch. */
+    if(search_mode != NGB_SEARCH_ONEWAY &&
+       (source_reach_map_split_prep_is_cached(supply_mask, walker_j_reach_scale) ||
+        (n_local_queries >= 4096 && (long long) n_local_queries * 2LL >= (long long) NTopleaves))) {
+        const SourceReachSplitPrep &cached = source_reach_map_get_split_prep(supply_mask, walker_j_reach_scale);
+        if(cached.valid) {split_prep_ptr = &cached;}
     }
 #ifdef _OPENMP
     int nthr = omp_get_max_threads();
@@ -1527,10 +1536,10 @@ static void gx_walk_export_discover(
 #endif
             ModeBExportSink &sink = tsink[(size_t)tid];
             sink.clear_all();
-            if(split_prep.valid) {
+            if(split_prep_ptr && split_prep_ptr->valid) {
                 mode_b_walk_and_export_split(local_queries[qi].pos, local_queries[qi].h,
                                              supply_mask, search_mode, spec->radius_policy,
-                                             map, split_prep, s_tleaves[(size_t)tid], sink, walker_j_reach_scale);
+                                             map, *split_prep_ptr, s_tleaves[(size_t)tid], sink, walker_j_reach_scale);
             } else {
                 mode_b_walk_and_export(local_queries[qi].pos, local_queries[qi].h,
                                        supply_mask, search_mode, spec->radius_policy,
@@ -1601,12 +1610,20 @@ static void gx_walk_export_discover(
      * collectively here, build the source-reach map, and retry once with allow_cold_probe=0.
      * Encode probe_stopped=2 for volume-triggered stops so source_reach_map never treats the
      * truncated duration as an uncensored off-rate. */
-    if(probe_budget > 0.0 && !probe_stopped) {
+    if(!probe_stopped) {
         const long long env_bytes = ((long long)(tot_s > 0 ? tot_s : 0) + (long long)(tot_r > 0 ? tot_r : 0))
                                     * (long long)sizeof(struct gx_export_envelope_t);
-        long long max_recv = (n_local_queries > 0) ? (4LL * (long long)n_local_queries) : 0LL;
-        if(max_recv < 262144LL) {max_recv = 262144LL;}
-        if(!env_range_ok || tot_r > max_recv || env_bytes > (64LL << 20)) {
+        if(probe_budget > 0.0) {
+            long long max_recv = (n_local_queries > 0) ? (4LL * (long long)n_local_queries) : 0LL;
+            if(max_recv < 262144LL) {max_recv = 262144LL;}
+            if(!env_range_ok || tot_r > max_recv || env_bytes > (64LL << 20)) {
+                probe_stopped = 2;
+            }
+        } else if(allow_cold_probe && search_mode != NGB_SEARCH_ONEWAY && source_reach_map_can_build_now() &&
+                  (!env_range_ok || env_bytes > (256LL << 20))) {
+            /* Hard memory-safety net when the time-budget cold probe is disarmed (g_E_nogain >= 0):
+             * abort before allocating >256 MiB or overflowing int MPI displacements whenever a map
+             * can be built on this step and retried cleanly. */
             probe_stopped = 2;
         }
     }
@@ -2186,17 +2203,25 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
     }
     send_set->slots = NULL;
     send_set->capacity = send_set->used = 0;
+    const integertime ti_now_cert = All.Ti_Current;
+    int any_behind = 0;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)total_send))
+#pragma omp parallel for schedule(static) reduction(|:any_behind) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)total_send))
 #endif
-    for(int off = 0; off < total_send; off++) {send_home_idx[off] = h_pool[send_home_idx[off]];}
+    for(int off = 0; off < total_send; off++) {
+        const int j = h_pool[send_home_idx[off]];
+        send_home_idx[off] = j;
+        if(j >= 0 && j < NumPart && P[j].Ti_current != ti_now_cert) {any_behind = 1;}
+    }
     /* Advance the exported particles before copying them, so nothing goes on the
      * wire behind the time its receiver will read it at. */
-    const int send_list_current = gx_certify_send_list_current(send_home_idx, total_send, All.Ti_Current);
+    const int send_list_current = any_behind ? gx_certify_send_list_current(send_home_idx, total_send, ti_now_cert) : 0;
 
-    /* === Step 6: pack and Alltoallv particles + cells, then home_idx === */
+    /* === Step 6: pack and Alltoallv particles + cells (+ piggybacked home_idx when compact) === */
+    int *recv_home_idx = (int *) malloc((total_recv > 0 ? total_recv : 1) * sizeof(int));
     gx_pack_and_forward_particle_exchange(send_home_idx, send_count, send_disp,
-                                          &P[NumPart], &CellP[NumPart], recv_count, recv_disp, import_rec);
+                                          &P[NumPart], &CellP[NumPart], recv_count, recv_disp,
+                                          import_rec, NULL, 0, 0, import_rec ? recv_home_idx : NULL);
 
     /* Update counts now so home_idx receive can land at &P[NumPart_before_ghost+...] */
     NumGhostParticles = total_recv;
@@ -2207,11 +2232,12 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
        that time -- but only if that advance actually happened. */
     if(send_list_current == 0) {g_ghost_pool_current_ti = All.Ti_Current;}
 
-    /* Home-index exchange + provenance maps. */
-    int *recv_home_idx = (int *) malloc((total_recv > 0 ? total_recv : 1) * sizeof(int));
-    gizmo_mpi_alltoallv_p2p(send_home_idx, send_count, send_disp,
-                            recv_home_idx, recv_count, recv_disp,
-                            sizeof(int), MPI_COMM_WORLD);
+    /* Home-index exchange (skipped when already piggybacked on compact import) + provenance maps. */
+    if(!import_rec) {
+        gizmo_mpi_alltoallv_p2p(send_home_idx, send_count, send_disp,
+                                recv_home_idx, recv_count, recv_disp,
+                                sizeof(int), MPI_COMM_WORLD);
+    }
     ghost_home_rank_map = (int *) malloc((total_recv > 0 ? total_recv : 1) * sizeof(int));
     ghost_home_index_map = recv_home_idx;
 #ifdef _OPENMP
@@ -2749,6 +2775,14 @@ struct GhostStridePlan {
     size_t d_recv_flat_cap[16] = {0};
     std::vector<MPI_Request> reqs;
     std::vector<MPI_Status>  statuses;
+    /* Single in-flight overlapped GPU-direct P2P exchange state (kick-only dual-stream overlap). */
+    int    async_pending = 0;
+    int    async_c_idx = 0;
+    size_t async_rb = 0;
+    int    async_n_req = 0;
+    int    async_n_recv_req = 0;
+    int    async_tot_recv = 0;
+    int    async_local_aborted = 0;
 };
 static GhostStridePlan g_stride_plan;
 static constexpr size_t GIZMO_STRIDE_PLAN_PINNED_CAP_BYTES = 64ULL * 1024ULL * 1024ULL;
@@ -2849,10 +2883,14 @@ static int gx_stride_ensure_dev_flat(int c_idx, const int *sflat, int tot_send, 
     const size_t nr = (size_t)(tot_recv > 0 ? tot_recv : 0);
     const size_t need_s_bytes = ns * sizeof(int);
     const size_t need_r_bytes = nr * sizeof(int);
-    const size_t cur_c_bytes = (g_stride_plan.d_send_flat_cap[c_idx] + g_stride_plan.d_recv_flat_cap[c_idx]) * sizeof(int);
+    const size_t cur_s_bytes = g_stride_plan.d_send_flat_cap[c_idx] * sizeof(int);
+    const size_t cur_r_bytes = g_stride_plan.d_recv_flat_cap[c_idx] * sizeof(int);
+    const size_t proj_s_bytes = (need_s_bytes > cur_s_bytes) ? need_s_bytes : cur_s_bytes;
+    const size_t proj_r_bytes = (need_r_bytes > cur_r_bytes) ? need_r_bytes : cur_r_bytes;
+    const size_t cur_c_bytes = cur_s_bytes + cur_r_bytes;
     size_t other_bytes = gx_stride_dev_flat_total_cap_bytes() - cur_c_bytes;
     int fenced = 0;
-    if(other_bytes + need_s_bytes + need_r_bytes > GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES) {
+    if(other_bytes + proj_s_bytes + proj_r_bytes > GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES) {
         for(int c = 0; c < 16; c++) {
             if(c != c_idx && !g_stride_plan.dev_flat_built[c]) {
                 if(!gx_stride_free_dev_flat_class(c, fenced)) {return 0;}
@@ -2860,7 +2898,7 @@ static int gx_stride_ensure_dev_flat(int c_idx, const int *sflat, int tot_send, 
         }
         other_bytes = gx_stride_dev_flat_total_cap_bytes() - cur_c_bytes;
     }
-    if(other_bytes + need_s_bytes + need_r_bytes > GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES) {return 0;}
+    if(other_bytes + proj_s_bytes + proj_r_bytes > GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES) {return 0;}
     const size_t add_s = (ns > g_stride_plan.d_send_flat_cap[c_idx]) ? need_s_bytes : 0;
     const size_t add_r = (nr > g_stride_plan.d_recv_flat_cap[c_idx]) ? need_r_bytes : 0;
     if(add_s + add_r > 0 && !gizmo_device_has_room(add_s + add_r, 0.5)) {return 0;}
@@ -2941,6 +2979,16 @@ static void gx_stride_flat_release_class(int c)
 
 void ghost_refresh_stride_plan_clear(void)
 {
+    if(g_stride_plan.async_pending) {
+        if(g_stride_plan.async_n_req > 0 && !g_stride_plan.reqs.empty()) {
+            MPI_Waitall(g_stride_plan.async_n_req, g_stride_plan.reqs.data(), g_stride_plan.statuses.data());
+        }
+        g_stride_plan.async_pending = 0;
+        g_stride_plan.async_n_req = 0;
+        g_stride_plan.async_n_recv_req = 0;
+        g_stride_plan.async_tot_recv = 0;
+        g_stride_plan.async_local_aborted = 0;
+    }
     g_stride_plan.valid = 0;
     g_stride_plan.n_classes = 0;
     g_stride_plan.epoch = 0;
@@ -3011,6 +3059,178 @@ void ghost_refresh_stride_plan_release_all(void)
     }
     std::vector<MPI_Request>().swap(g_stride_plan.reqs);
     std::vector<MPI_Status>().swap(g_stride_plan.statuses);
+}
+
+static int gx_stride_build_host_flat_class(int c_idx)
+{
+    if(g_stride_plan.flat_built[c_idx]) {return 1;}
+    const int n_peers = (int)g_stride_plan.peers.size();
+    const int *sslots = g_stride_plan.send_slots.data();
+    const int *rslots = g_stride_plan.recv_slots.data();
+    int ts = 0, tr = 0;
+    for(int p = 0; p < n_peers; p++) {
+        ts += g_stride_plan.peers[(size_t)p].send_end[c_idx];
+        tr += g_stride_plan.peers[(size_t)p].recv_end[c_idx];
+    }
+    const size_t need_flat_bytes = ((size_t)ts + (size_t)tr + 2 * ((size_t)n_peers + 1)) * sizeof(int);
+    size_t other_cap_bytes = gx_stride_flat_total_cap_bytes() - gx_stride_flat_class_cap_bytes(c_idx);
+    if(other_cap_bytes + need_flat_bytes > GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES) {
+        /* Reclaim unused retained capacity from unbuilt classes before declining. */
+        for(int c = 0; c < 16; c++) {
+            if(c != c_idx && !g_stride_plan.flat_built[c]) {gx_stride_flat_release_class(c);}
+        }
+        other_cap_bytes = gx_stride_flat_total_cap_bytes() - gx_stride_flat_class_cap_bytes(c_idx);
+    }
+    if(other_cap_bytes + need_flat_bytes > GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES) {return 0;}
+    try {
+        auto &soff = g_stride_plan.send_peer_off[c_idx];
+        auto &roff = g_stride_plan.recv_peer_off[c_idx];
+        soff.resize((size_t)n_peers + 1);
+        roff.resize((size_t)n_peers + 1);
+        int run_s = 0, run_r = 0;
+        for(int p = 0; p < n_peers; p++) {
+            soff[(size_t)p] = run_s; run_s += g_stride_plan.peers[(size_t)p].send_end[c_idx];
+            roff[(size_t)p] = run_r; run_r += g_stride_plan.peers[(size_t)p].recv_end[c_idx];
+        }
+        soff[(size_t)n_peers] = run_s;
+        roff[(size_t)n_peers] = run_r;
+        auto &sflat = g_stride_plan.send_flat[c_idx];
+        auto &rflat = g_stride_plan.recv_flat[c_idx];
+        sflat.resize((size_t)ts);
+        rflat.resize((size_t)tr);
+        if(gx_stride_flat_total_cap_bytes() > GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES) {
+            /* Vector growth over-allocated beyond the cap: shrink to exact fit or release. */
+            soff.shrink_to_fit(); roff.shrink_to_fit(); sflat.shrink_to_fit(); rflat.shrink_to_fit();
+        }
+        if(gx_stride_flat_total_cap_bytes() <= GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(n_peers >= 4 && (ts + tr) >= 2048)
+#endif
+            for(int p = 0; p < n_peers; p++) {
+                const GhostStridePeer &pe = g_stride_plan.peers[(size_t)p];
+                const int ns = pe.send_end[c_idx];
+                if(ns > 0) {memcpy(sflat.data() + soff[(size_t)p], sslots + pe.send_base, (size_t)ns * sizeof(int));}
+                const int nr = pe.recv_end[c_idx];
+                if(nr > 0) {memcpy(rflat.data() + roff[(size_t)p], rslots + pe.recv_base, (size_t)nr * sizeof(int));}
+            }
+            g_stride_plan.flat_built[c_idx] = 1;
+            return 1;
+        }
+        gx_stride_flat_release_class(c_idx);
+    } catch(const std::bad_alloc &) {
+        gx_stride_flat_release_class(c_idx);
+    }
+    return 0;
+}
+
+void ghost_refresh_stride_plan_preupload_device(void)
+{
+    if(!g_stride_plan.valid || g_stride_plan.peers.empty() || gizmo_mpi_gpu_direct_enabled() == 0) {return;}
+    if(gizmo_controlled_stop_local_reason() != NULL) {return;}
+    const int n_cls = g_stride_plan.n_classes;
+    const int n_peers = (int)g_stride_plan.peers.size();
+    if(n_cls <= 0 || n_cls > 16) {return;}
+
+    /* Eagerly flatten all stride classes on host and batch-upload their device slot maps
+     * in ONE gizmo_gpu_copy_to_device_staged_batch() call, eliminating per-class lazy upload
+     * fences during mid-substep ghost exchanges. Invoked only after compact GPU-direct
+     * transport admission so host-only/non-compact steps pay zero device allocation or H2D sync.
+     * Strictly accounts all 16 classes against GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES and
+     * gizmo_device_has_room; any overflow falls back cleanly to lazy gx_stride_ensure_dev_flat(). */
+    for(int c = 0; c < n_cls; c++) {
+        (void)gx_stride_build_host_flat_class(c);
+    }
+    auto compute_budget = [&](size_t &proj_total_out, size_t &add_dev_out, int &n_ready_out) {
+        size_t proj = gx_stride_dev_flat_total_cap_bytes();
+        size_t add  = 0;
+        int n_ready = 0;
+        for(int c = 0; c < n_cls; c++) {
+            if(!g_stride_plan.flat_built[c] || g_stride_plan.dev_flat_built[c]) {continue;}
+            const size_t ns = (size_t)g_stride_plan.send_peer_off[c][(size_t)n_peers];
+            const size_t nr = (size_t)g_stride_plan.recv_peer_off[c][(size_t)n_peers];
+            const size_t sb = ns * sizeof(int), rb = nr * sizeof(int);
+            const size_t cur_sb = g_stride_plan.d_send_flat_cap[c] * sizeof(int);
+            const size_t cur_rb = g_stride_plan.d_recv_flat_cap[c] * sizeof(int);
+            if(ns > g_stride_plan.d_send_flat_cap[c]) {proj = proj - cur_sb + sb; add += sb;}
+            if(nr > g_stride_plan.d_recv_flat_cap[c]) {proj = proj - cur_rb + rb; add += rb;}
+            n_ready++;
+        }
+        proj_total_out = proj;
+        add_dev_out    = add;
+        n_ready_out    = n_ready;
+    };
+    size_t proj_tot_bytes = 0, add_dev_bytes = 0;
+    int n_ready_cls = 0;
+    compute_budget(proj_tot_bytes, add_dev_bytes, n_ready_cls);
+    if(n_ready_cls == 0) {return;}
+    int fenced = 0;
+    if(proj_tot_bytes > GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES) {
+        /* Reclaim retained device maps from any out-of-range or unbuilt class before declining. */
+        for(int c = 0; c < 16; c++) {
+            if(c >= n_cls || !g_stride_plan.flat_built[c]) {
+                if(!gx_stride_free_dev_flat_class(c, fenced)) {return;}
+            }
+        }
+        compute_budget(proj_tot_bytes, add_dev_bytes, n_ready_cls);
+    }
+    if(proj_tot_bytes > GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES) {return;}
+    if(add_dev_bytes > 0 && !gizmo_device_has_room(add_dev_bytes, 0.5)) {return;}
+
+    struct gizmo_gpu_copy_region regs[32];
+    int nreg = 0;
+    int uploaded_cls[16] = {0};
+    for(int c = 0; c < n_cls; c++) {
+        if(!g_stride_plan.flat_built[c] || g_stride_plan.dev_flat_built[c]) {continue;}
+        const size_t ns = (size_t)g_stride_plan.send_peer_off[c][(size_t)n_peers];
+        const size_t nr = (size_t)g_stride_plan.recv_peer_off[c][(size_t)n_peers];
+        if(ns > g_stride_plan.d_send_flat_cap[c]) {
+            if(g_stride_plan.d_send_flat[c]) {
+                if(!gx_stride_fence_device_safe(fenced)) {return;}
+                gizmo_gpu_free_device_unfenced(g_stride_plan.d_send_flat[c]);
+                g_stride_plan.d_send_flat[c] = nullptr; g_stride_plan.d_send_flat_cap[c] = 0;
+            }
+            int *p = (int *)gizmo_gpu_alloc_device(ns * sizeof(int), "gx_stride_dev_sflat");
+            if(!p) {return;}
+            g_stride_plan.d_send_flat[c] = p; g_stride_plan.d_send_flat_cap[c] = ns;
+        }
+        if(nr > g_stride_plan.d_recv_flat_cap[c]) {
+            if(g_stride_plan.d_recv_flat[c]) {
+                if(!gx_stride_fence_device_safe(fenced)) {return;}
+                gizmo_gpu_free_device_unfenced(g_stride_plan.d_recv_flat[c]);
+                g_stride_plan.d_recv_flat[c] = nullptr; g_stride_plan.d_recv_flat_cap[c] = 0;
+            }
+            int *p = (int *)gizmo_gpu_alloc_device(nr * sizeof(int), "gx_stride_dev_rflat");
+            if(!p) {return;}
+            g_stride_plan.d_recv_flat[c] = p; g_stride_plan.d_recv_flat_cap[c] = nr;
+        }
+        if(ns > 0) {regs[nreg++] = {g_stride_plan.d_send_flat[c], g_stride_plan.send_flat[c].data(), ns * sizeof(int)};}
+        if(nr > 0) {regs[nreg++] = {g_stride_plan.d_recv_flat[c], g_stride_plan.recv_flat[c].data(), nr * sizeof(int)};}
+        uploaded_cls[c] = 1;
+    }
+    if(nreg > 0 && !gizmo_gpu_copy_to_device_staged_batch(regs, nreg)) {return;}
+    for(int c = 0; c < n_cls; c++) {
+        if(uploaded_cls[c]) {g_stride_plan.dev_flat_built[c] = 1;}
+    }
+    /* Also pre-allocate GPU-direct wire buffers up to the largest built class so
+     * mid-substep overlapped exchanges never call hipMalloc/cudaMalloc while kernels run. */
+    if(g_stride_plan.max_rec_bytes > 0) {
+        int max_send = 0, max_recv = 0;
+        for(int c = 0; c < n_cls; c++) {
+            if(!g_stride_plan.dev_flat_built[c]) {continue;}
+            const int ns = g_stride_plan.send_peer_off[c][(size_t)n_peers];
+            const int nr = g_stride_plan.recv_peer_off[c][(size_t)n_peers];
+            if(ns > max_send) {max_send = ns;}
+            if(nr > max_recv) {max_recv = nr;}
+        }
+        if(max_send > 0) {
+            (void)gx_stride_ensure_dev_buf(g_stride_plan.d_send_buf, g_stride_plan.d_send_cap,
+                                           (size_t)max_send * g_stride_plan.max_rec_bytes, "gx_stride_dev_sbuf");
+        }
+        if(max_recv > 0 && gizmo_controlled_stop_local_reason() == NULL) {
+            (void)gx_stride_ensure_dev_buf(g_stride_plan.d_recv_buf, g_stride_plan.d_recv_cap,
+                                           (size_t)max_recv * g_stride_plan.max_rec_bytes, "gx_stride_dev_rbuf");
+        }
+    }
 }
 
 int ghost_refresh_stride_plan_build(const int *slot_stride, int slot_stride_len,
@@ -3202,64 +3422,9 @@ int ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int ma
     int n_recv_req = 0;
     bool local_aborted = (gizmo_controlled_stop_local_reason() != NULL);
 
-    /* Lazily flatten slot indices for class c_idx once per plan (charging actual retained
-     * capacity across all 16 classes against GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES, reclaiming any
-     * partial or excess allocation before falling back to the per-peer path). */
+    /* Lazily flatten slot indices for class c_idx if not already pre-built in plan_build. */
     if(!g_stride_plan.flat_built[c_idx]) {
-        int ts = 0, tr = 0;
-        for(int p = 0; p < n_peers; p++) {
-            ts += g_stride_plan.peers[(size_t)p].send_end[c_idx];
-            tr += g_stride_plan.peers[(size_t)p].recv_end[c_idx];
-        }
-        const size_t need_flat_bytes = ((size_t)ts + (size_t)tr + 2 * ((size_t)n_peers + 1)) * sizeof(int);
-        size_t other_cap_bytes = gx_stride_flat_total_cap_bytes() - gx_stride_flat_class_cap_bytes(c_idx);
-        if(other_cap_bytes + need_flat_bytes > GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES) {
-            /* Reclaim unused retained capacity from unbuilt classes before declining. */
-            for(int c = 0; c < 16; c++) {
-                if(c != c_idx && !g_stride_plan.flat_built[c]) {gx_stride_flat_release_class(c);}
-            }
-            other_cap_bytes = gx_stride_flat_total_cap_bytes() - gx_stride_flat_class_cap_bytes(c_idx);
-        }
-        if(other_cap_bytes + need_flat_bytes <= GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES) {
-            try {
-                auto &soff = g_stride_plan.send_peer_off[c_idx];
-                auto &roff = g_stride_plan.recv_peer_off[c_idx];
-                soff.resize((size_t)n_peers + 1);
-                roff.resize((size_t)n_peers + 1);
-                int run_s = 0, run_r = 0;
-                for(int p = 0; p < n_peers; p++) {
-                    soff[(size_t)p] = run_s; run_s += g_stride_plan.peers[(size_t)p].send_end[c_idx];
-                    roff[(size_t)p] = run_r; run_r += g_stride_plan.peers[(size_t)p].recv_end[c_idx];
-                }
-                soff[(size_t)n_peers] = run_s;
-                roff[(size_t)n_peers] = run_r;
-                auto &sflat = g_stride_plan.send_flat[c_idx];
-                auto &rflat = g_stride_plan.recv_flat[c_idx];
-                sflat.resize((size_t)ts);
-                rflat.resize((size_t)tr);
-                if(gx_stride_flat_total_cap_bytes() > GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES) {
-                    /* Vector growth over-allocated beyond the cap: shrink to exact fit or release. */
-                    soff.shrink_to_fit(); roff.shrink_to_fit(); sflat.shrink_to_fit(); rflat.shrink_to_fit();
-                }
-                if(gx_stride_flat_total_cap_bytes() <= GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES) {
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(n_peers >= 4 && (ts + tr) >= 2048)
-#endif
-                    for(int p = 0; p < n_peers; p++) {
-                        const GhostStridePeer &pe = g_stride_plan.peers[(size_t)p];
-                        const int ns = pe.send_end[c_idx];
-                        if(ns > 0) {memcpy(sflat.data() + soff[(size_t)p], sslots + pe.send_base, (size_t)ns * sizeof(int));}
-                        const int nr = pe.recv_end[c_idx];
-                        if(nr > 0) {memcpy(rflat.data() + roff[(size_t)p], rslots + pe.recv_base, (size_t)nr * sizeof(int));}
-                    }
-                    g_stride_plan.flat_built[c_idx] = 1;
-                } else {
-                    gx_stride_flat_release_class(c_idx);
-                }
-            } catch(const std::bad_alloc &) {
-                gx_stride_flat_release_class(c_idx);
-            }
-        }
+        (void)gx_stride_build_host_flat_class(c_idx);
     }
 
     if(g_stride_plan.flat_built[c_idx]) {
@@ -3495,6 +3660,154 @@ int ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int ma
             }
         }
     }
+    ghost_refresh_make_device_visible(NumPart_before_ghost, NumGhostParticles);
+    return 1;
+}
+
+int ghost_refresh_stride_plan_async_prepare_send(int max_class, size_t rb,
+                                                 const int **d_send_slots_out, char **d_send_buf_out,
+                                                 int *tot_send_out)
+{
+    if(d_send_slots_out) {*d_send_slots_out = nullptr;}
+    if(d_send_buf_out)   {*d_send_buf_out   = nullptr;}
+    if(tot_send_out)     {*tot_send_out     = 0;}
+    if(!g_stride_plan.valid || g_stride_plan.async_pending || rb == 0 || rb > g_stride_plan.max_rec_bytes
+       || g_stride_plan.epoch != g_ghost_provenance_epoch
+       || g_ghost_pool_current_ti != All.Ti_Current
+       || gizmo_mpi_gpu_direct_enabled() == 0
+       || gizmo_controlled_stop_local_reason() != NULL) {
+        return 0;
+    }
+    const int n_peers = (int)g_stride_plan.peers.size();
+    if(n_peers <= 0) {return 0;}
+    const int c_idx = (max_class < 0) ? 0 : ((max_class >= g_stride_plan.n_classes) ? (g_stride_plan.n_classes - 1) : max_class);
+    if(!g_stride_plan.flat_built[c_idx] || !g_stride_plan.dev_flat_built[c_idx]) {return 0;}
+    const int tot_send = g_stride_plan.send_peer_off[c_idx][(size_t)n_peers];
+    const int tot_recv = g_stride_plan.recv_peer_off[c_idx][(size_t)n_peers];
+    if(tot_send > 0 && (!g_stride_plan.d_send_buf || g_stride_plan.d_send_cap < (size_t)tot_send * rb
+                        || !g_stride_plan.d_send_flat[c_idx])) {
+        return 0;
+    }
+    if(tot_recv > 0 && (!g_stride_plan.d_recv_buf || g_stride_plan.d_recv_cap < (size_t)tot_recv * rb
+                        || !g_stride_plan.d_recv_flat[c_idx])) {
+        return 0;
+    }
+    if(d_send_slots_out) {*d_send_slots_out = g_stride_plan.d_send_flat[c_idx];}
+    if(d_send_buf_out)   {*d_send_buf_out   = g_stride_plan.d_send_buf;}
+    if(tot_send_out)     {*tot_send_out     = tot_send;}
+    return 1;
+}
+
+int ghost_refresh_stride_plan_begin_async(int max_class, size_t rb, int local_aborted)
+{
+    if(!g_stride_plan.valid || g_stride_plan.async_pending || rb == 0 || rb > g_stride_plan.max_rec_bytes
+       || g_stride_plan.epoch != g_ghost_provenance_epoch
+       || g_ghost_pool_current_ti != All.Ti_Current) {
+        return 0;
+    }
+    const int n_peers = (int)g_stride_plan.peers.size();
+    if(n_peers <= 0) {return 0;}
+    const int c_idx = (max_class < 0) ? 0 : ((max_class >= g_stride_plan.n_classes) ? (g_stride_plan.n_classes - 1) : max_class);
+    if(!g_stride_plan.flat_built[c_idx] || !g_stride_plan.dev_flat_built[c_idx]) {return 0;}
+    const auto &soff = g_stride_plan.send_peer_off[c_idx];
+    const auto &roff = g_stride_plan.recv_peer_off[c_idx];
+    const int tot_send = soff[(size_t)n_peers];
+    const int tot_recv = roff[(size_t)n_peers];
+    if(tot_send > 0 && !local_aborted && (!g_stride_plan.d_send_buf || g_stride_plan.d_send_cap < (size_t)tot_send * rb)) {return 0;}
+    if(tot_recv > 0 && (!g_stride_plan.d_recv_buf || g_stride_plan.d_recv_cap < (size_t)tot_recv * rb)) {return 0;}
+
+    const int tag = 27400 + (int)(g_stride_plan.seq++ & 63u);
+    MPI_Request *reqs = g_stride_plan.reqs.data();
+    int n_req = 0;
+    for(int p = 0; p < n_peers; p++) {
+        const int nr = roff[(size_t)p + 1] - roff[(size_t)p];
+        if(nr > 0) {
+            const int nbytes = (int)((size_t)nr * rb);
+            MPI_Irecv(g_stride_plan.d_recv_buf + (size_t)roff[(size_t)p] * rb, nbytes, MPI_BYTE,
+                      g_stride_plan.peers[(size_t)p].peer, tag, MPI_COMM_WORLD, &reqs[n_req++]);
+        }
+    }
+    const int n_recv_req = n_req;
+    if(tot_send > 0) {
+        static char abort_dummy_byte = 0;
+        for(int p = 0; p < n_peers; p++) {
+            const int ns = soff[(size_t)p + 1] - soff[(size_t)p];
+            if(ns > 0) {
+                const int nbytes = local_aborted ? 0 : (int)((size_t)ns * rb);
+                void *const send_ptr = local_aborted
+                    ? (void *)&abort_dummy_byte
+                    : (void *)(g_stride_plan.d_send_buf + (size_t)soff[(size_t)p] * rb);
+                MPI_Isend(send_ptr, nbytes, MPI_BYTE,
+                          g_stride_plan.peers[(size_t)p].peer, tag, MPI_COMM_WORLD, &reqs[n_req++]);
+            }
+        }
+    }
+    g_stride_plan.async_pending       = 1;
+    g_stride_plan.async_c_idx         = c_idx;
+    g_stride_plan.async_rb            = rb;
+    g_stride_plan.async_n_req         = n_req;
+    g_stride_plan.async_n_recv_req    = n_recv_req;
+    g_stride_plan.async_tot_recv      = tot_recv;
+    g_stride_plan.async_local_aborted = local_aborted ? 1 : 0;
+    return 1;
+}
+
+int ghost_refresh_stride_plan_has_pending_async(void)
+{
+    return g_stride_plan.async_pending ? 1 : 0;
+}
+
+int ghost_refresh_stride_plan_finish_async(const struct ghost_compact_record *rec)
+{
+    if(!g_stride_plan.async_pending) {return 0;}
+    const int c_idx          = g_stride_plan.async_c_idx;
+    const size_t rb          = g_stride_plan.async_rb;
+    const int n_req          = g_stride_plan.async_n_req;
+    const int n_recv_req     = g_stride_plan.async_n_recv_req;
+    const int tot_recv       = g_stride_plan.async_tot_recv;
+    const bool local_aborted = (g_stride_plan.async_local_aborted != 0)
+                            || (gizmo_controlled_stop_local_reason() != NULL);
+    g_stride_plan.async_pending       = 0;
+    g_stride_plan.async_n_req         = 0;
+    g_stride_plan.async_n_recv_req    = 0;
+    g_stride_plan.async_tot_recv      = 0;
+    g_stride_plan.async_local_aborted = 0;
+
+    MPI_Request *reqs     = g_stride_plan.reqs.data();
+    MPI_Status  *statuses = g_stride_plan.statuses.data();
+    if(n_req > 0) {MPI_Waitall(n_req, reqs, statuses);}
+    bool peer_aborted = false;
+    for(int r = 0; r < n_recv_req; r++) {
+        int got_bytes = 0;
+        MPI_Get_count(&statuses[r], MPI_BYTE, &got_bytes);
+        if(got_bytes == 0) {peer_aborted = true;}
+    }
+    if(local_aborted || peer_aborted) {
+        if(peer_aborted && gizmo_controlled_stop_local_reason() == NULL) {
+            gizmo_request_controlled_stop(90009004, "ghost_refresh_stride_plan_finish_async: peer aborted transport exchange",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
+        return 1;
+    }
+    if(!rec || tot_recv <= 0) {return 1;}
+    const int *rflat = g_stride_plan.recv_flat[c_idx].data();
+    if(rec->unpack_device
+       && rec->unpack_device(g_stride_plan.d_recv_flat[c_idx], g_stride_plan.d_recv_buf,
+                             tot_recv, rb, rflat, c_idx)) {
+        return 1;
+    }
+    /* Device unpack declined after MPI_Waitall landed into d_recv_buf: stage D2H safely. */
+    char *rbuf = g_stride_plan.recv_buf;
+    if(!gizmo_gpu_copy_from_device_staged(rbuf, g_stride_plan.d_recv_buf, (size_t)tot_recv * rb)) {
+        return 1;
+    }
+    if(rec->unpack_batch && rec->unpack_batch(rflat, rbuf, tot_recv, rb)) {
+        return 1;
+    }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, tot_recv))
+#endif
+    for(int k = 0; k < tot_recv; k++) {rec->unpack(rflat[k], rbuf + (size_t)k * rb);}
     ghost_refresh_make_device_visible(NumPart_before_ghost, NumGhostParticles);
     return 1;
 }

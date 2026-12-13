@@ -60,6 +60,9 @@ void source_reach_map_gate_fill(long long *vote, double t_discovery, int stopped
 /* Cold-call probe: the receiver-walk time after which a symmetric discovery is stopped, the map built and the discovery redone;
  * -1 = do not probe (a map exists, none could be built now, or one already proved not worth it).  Rank-local value, rank-uniform sign. */
 double source_reach_map_cold_budget(void);
+/* True (rank-uniform) when no map is currently built and a deferred build is armed at All.Ti_Current (so an
+ * emergency envelope-flood abort before payload allocation can build the map and retry cleanly). */
+int source_reach_map_can_build_now(void);
 void source_reach_map_gate_apply(const long long *vote_all, int symmetric);
 /* Bring the map to the current time; outside parallel regions, before a walk that uses it. */
 void source_reach_map_prepare(void);
@@ -93,6 +96,8 @@ struct SourceReachSplitPrep {
 static constexpr long long SOURCE_REACH_SPLIT_MAX_LINEAR_WORK = 64;
 
 void source_reach_map_build_split_prep(SourceReachSplitPrep &prep, unsigned int type_mask, double j_reach_scale);
+int source_reach_map_split_prep_is_cached(unsigned int type_mask, double j_reach_scale);
+const SourceReachSplitPrep &source_reach_map_get_split_prep(unsigned int type_mask, double j_reach_scale);
 void source_reach_map_collect_j_side(const SourceReachSplitPrep &prep, int query_leaf, const double pos[3],
                                      std::vector<int> &out_leaves);
 long long source_reach_map_own_recv_count(int query_leaf);

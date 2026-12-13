@@ -148,7 +148,9 @@ struct HydroForceSpec
      * AccumData is order-independent. Threaded eval re-orders the SAME atomics
      * Mode A already applies -> EpsilonAtomic (not bitwise). */
     static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::EpsilonAtomic;
-    static constexpr bool modeb_allow_self_overlap = true; /* j-writes (wakeup max, MFV dMass atomic-add) are write-only; self eval may overlap round-0 peer exchange */
+    static constexpr bool modeb_allow_self_overlap       = true; /* j-writes (wakeup max, MFV dMass atomic-add) are write-only; self eval may overlap round-0 peer exchange */
+    static constexpr int  modeb_omp_work_per_active      = 4;    /* symmetric gas walk + Riemann solver parallelizes from N >= 16 */
+    static constexpr bool mode_b_sym_step_cache_consumer = true; /* read-only hit against GradientsSpec cache; runner invalidates on scope exit */
 
     /* Symmetric gas-gas topology (matches gizmo_sym_neighbor_list + the
      * legacy hydro_evaluate_gpu CSR consumer). */
@@ -165,8 +167,11 @@ struct HydroForceSpec
     static constexpr bool           uses_ghost_write_detector  = true;
 #if !defined(HYDRO_MESHLESS_FINITE_VOLUME)
     /* Under MFM, CellP[j] is strictly read-only and P[j] is only written for
-     * wakeup via P_write; MFV atomic-adds CellP[j].dMass and keeps live storage. */
-    static constexpr bool           mode_a_hbm_ro_mirror       = true;
+     * wakeup via P_write; MFV atomic-adds CellP[j].dMass and keeps live storage.
+     * P[] fields read by HydroForceSpec are unchanged since grad_iter=0, so reuse
+     * the corridor's HBM P[] slice when its freshness tuple matches and stream CellP[] only. */
+    static constexpr bool                mode_a_hbm_ro_mirror    = true;
+    static constexpr ModeAHbmMirrorPatch mode_a_hbm_mirror_patch = ModeAHbmMirrorPatch::KeepPCopyCellP;
 #endif
 
     /* Broad active predicate matching the legacy GPU walker's row source
@@ -462,8 +467,7 @@ struct HydroForceSpec
             for(int k2 = 0; k2 < 2; k2++) { local.CosmicRayAlfvenEnergy[k][k2] = kc[i].CosmicRayAlfvenEnergyPred[k][k2]; }
 #endif
 #ifdef CRFLUID_EVOLVE_SPECTRUM
-            local.CR_number_to_energy_ratio[k] = kc[i].CosmicRay_Number_in_Bin[k] / (kc[i].CosmicRayEnergy[k] + MIN_REAL_NUMBER);
-            local.CR_number_to_energy_ratio[k] *= kc[i].Flux_Number_to_Energy_Correction_Factor[k];
+            local.CR_number_to_energy_ratio[k] = CR_return_flux_number_to_energy_ratio(i, k, kc);
 #endif
         }
 #endif

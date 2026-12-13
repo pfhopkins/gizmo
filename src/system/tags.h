@@ -111,6 +111,7 @@
 
 #define TAG_MPI_GENERIC_COM_BUFFER_A 103
 #define TAG_MPI_GENERIC_COM_BUFFER_B 104
+#define TAG_SINGLESTAR_DATA         106      /*!< domain_exchange, SUBFIND redistribution: single-star records sent with their particles */
 #define TAG_IC_STATUS               105      /*!< read_ic: participant-only (readTask..lastTask) bad-stop status reconcile, no MPI_COMM_WORLD */
 
 /* Mode B tiny-N P2P transport — reserved tag block, distinct from all

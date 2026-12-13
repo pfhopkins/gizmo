@@ -297,6 +297,13 @@ void begrun(void)
     if(gizmo_poll_controlled_stop()) return; /* a network that failed to load stops the run here */
 #endif
 
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+    stellar_evolution_tables_init(); /* the installed tables are checked against their recorded hashes */
+    if(gizmo_poll_controlled_stop()) return;
+    stellar_evolution_tables_load();
+    if(gizmo_poll_controlled_stop()) return;
+#endif
+
 #ifdef TURB_DRIVING
     init_turb();
 #endif
@@ -334,6 +341,10 @@ void begrun(void)
       /* the restart file holds the previous run's table address, size and file name: keep the table loaded above */
       All.GR_MetricTable = all.GR_MetricTable; All.GR_MetricTableN = all.GR_MetricTableN; All.GR_MetricTableLog = all.GR_MetricTableLog;
       strcpy(All.GR_MetricTableFile, all.GR_MetricTableFile);
+#endif
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+      /* the restart file holds the previous run's addresses and file name: keep the tables loaded above */
+      All.StellarTablesDev = all.StellarTablesDev; strcpy(All.StellarTablesFile, all.StellarTablesFile);
 #endif
       /* P[].wakeup is serialized; the flag that gates process_wake_ups on it is not. Force one pass so the
          requests that came back are serviced, instead of resuming with the gate shut over them. */
@@ -374,6 +385,7 @@ void begrun(void)
       All.GPUDriftOffloadMinCount = all.GPUDriftOffloadMinCount;
       All.GPUTreeWalkOffloadMinCount = all.GPUTreeWalkOffloadMinCount;
       All.GravityHostWalkBelowActive = all.GravityHostWalkBelowActive;
+      All.GravityHostWalkMaxWork = all.GravityHostWalkMaxWork;
       All.HostThreadMinCount = all.HostThreadMinCount;
       All.TreeUpdateHostBelowActive = all.TreeUpdateHostBelowActive;
       All.TreeUpdateFullSweep_ActiveFraction = all.TreeUpdateFullSweep_ActiveFraction;
@@ -1415,7 +1427,12 @@ static int gpu_offload_resolve(int site, int *origin)
         if(own >= 0) {if(origin) {*origin = GPU_OFFLOAD_FROM_OWN_CONTROL;} return own;}
     }
     const int anchor_set = All.*(rule.anchor);
-    if(site == GPU_OFFLOAD_DRIFT && anchor_set < 0 && P != NULL && !gizmo_particle_storage_device_reads_in_place()) {
+#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
+    const int drift_host_resident = 1;
+#else
+    const int drift_host_resident = (P != NULL && !gizmo_particle_storage_device_reads_in_place()) ? 1 : 0;
+#endif
+    if(site == GPU_OFFLOAD_DRIFT && anchor_set < 0 && drift_host_resident) {
         if(origin) {*origin = GPU_OFFLOAD_FROM_HOST_PLACEMENT_DEFAULT;}
         return INT_MAX;
     }
@@ -1491,7 +1508,7 @@ void gizmo_gpu_offload_report(void)
         const GpuOffloadRule &rule = gpu_offload_rules[site];
         char source[160];
         if(origin == GPU_OFFLOAD_FROM_OWN_CONTROL) {snprintf(source, sizeof(source), "set by %s", rule.own_name);}
-        else if(origin == GPU_OFFLOAD_FROM_HOST_PLACEMENT_DEFAULT) {snprintf(source, sizeof(source), "host OpenMP default on non-in-place particle storage; set %s or %s to override", rule.own_name, rule.anchor_name);}
+        else if(origin == GPU_OFFLOAD_FROM_HOST_PLACEMENT_DEFAULT) {snprintf(source, sizeof(source), "host OpenMP default on host-resident particle storage; set %s or %s to override", rule.own_name, rule.anchor_name);}
         else
         {
             char ratio[24] = "";   /* how the anchor is scaled to this count */
@@ -2209,6 +2226,10 @@ void read_parameter_file(char *fname)
         addr[nt] = &All.GravityHostWalkBelowActive;
         id[nt++] = INT;
 
+        strcpy(tag[nt], "GravityHostWalkMaxWork");
+        addr[nt] = &All.GravityHostWalkMaxWork;
+        id[nt++] = INT;
+
         strcpy(tag[nt], "HostThreadMinCount");
         addr[nt] = &All.HostThreadMinCount;
         id[nt++] = INT;
@@ -2267,6 +2288,13 @@ void read_parameter_file(char *fname)
         strcpy(tag[nt], "GrackleDataFile");
         addr[nt] = All.GrackleDataFile;
         strcap[nt] = sizeof(All.GrackleDataFile);
+        id[nt++] = STRING;
+#endif
+
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+        strcpy(tag[nt], "StellarTablesFile");
+        addr[nt] = All.StellarTablesFile;
+        strcap[nt] = sizeof(All.StellarTablesFile);
         id[nt++] = STRING;
 #endif
 
@@ -3355,6 +3383,7 @@ void read_parameter_file(char *fname)
                    strcmp("GPUDriftOffloadMinCount",tag[i])==0 || strcmp("GPUTreeWalkOffloadMinCount",tag[i])==0 || strcmp("GravityHostWalkBelowActive",tag[i])==0 ||
                    strcmp("HostThreadMinCount",tag[i])==0)
                     {*((int *)addr[i])=-1; continue;} /* unset -> the count the anchor gives it; the startup report lists every resolved count */
+                if(strcmp("GravityHostWalkMaxWork",tag[i])==0) {*((int *)addr[i])=16384; continue;} /* unset -> 16384 interactions/particle heavy-straggler GPU override (0 disables) */
                 if(strcmp("TreeUpdateFullSweep_ActiveFraction",tag[i])==0) {*((double *)addr[i])=2; printf("Tag %s (%s) not set in parameter file: defaulting to %g -- the device tree update drifts every node of the tree unless the rank-local fraction of elements it updates is below this, in which case it brings current only the nodes the update touches. \n",tag[i],alternate_tag[i],All.TreeUpdateFullSweep_ActiveFraction); continue;}
                 if(strcmp("TreeUpdateHostBelowActive",tag[i])==0) {
 #if (!defined(GPU_TREE_NODE_ARRAYS_PLACEMENT) || (GPU_TREE_NODE_ARRAYS_PLACEMENT != 2)) && !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
@@ -3839,6 +3868,10 @@ void read_parameter_file(char *fname)
        All.GPUDriftOffloadMinCount < -1 || All.GPUTreeWalkOffloadMinCount < -1 || All.GravityHostWalkBelowActive < -1)
     {
         if(ThisTask==0) {printf("GPUElementOffloadMinCount, GPUTreeOffloadMinCount, GPUParticleLoopOffloadMinCount, GPUDriftOffloadMinCount, GPUTreeWalkOffloadMinCount and GravityHostWalkBelowActive must be >= -1 (-1 = unset, 0 = the device whenever there is any work, positive = the rank-local count from which the work moves to the device)\n");} endrun(1);
+    }
+    if(All.GravityHostWalkMaxWork < 0)
+    {
+        if(ThisTask==0) {printf("GravityHostWalkMaxWork must be >= 0 (0 = disabled, positive = work scale for host->device override; discrete GPU: 4x/576x, coherent system memory: 1024x/1800x with >=64 actives)\n");} endrun(1);
     }
     if(All.HostThreadMinCount < -1)
     {

@@ -17,6 +17,9 @@ bool ml_deep_orbit_is_opening_member(int i);
 /* True for members closing a deep-orbit window on this step (skips mode-1 half-kick). */
 bool ml_deep_orbit_is_closing_member(int i);
 
+/* True when any deep-orbit member suppresses its gravity kick for this kick mode (0=open, 1=close). */
+bool ml_deep_orbit_has_kick_suppression(int mode);
+
 /* True if a deep-orbit window is currently in flight (used to defer periodic restarts & guard wakeups). */
 bool ml_deep_orbit_is_window_open(void);
 

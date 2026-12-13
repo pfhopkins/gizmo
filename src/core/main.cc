@@ -284,6 +284,12 @@ int main(int argc, char **argv)
 #if defined(ML_SHARED_FIELD_PATCHES) || defined(ML_SFP_SPARSE_POISSON) || defined(ML_DEEP_ORBIT) || defined(ML_NEURAL_POTENTIAL) || defined(ML_NBODY_ACCELERATION)
   ml_engine_finalize();
 #endif
+#ifdef GALSF_RESOLVEDISM_RECORDS
+  single_star_records_free_all(); /* Kokkos shared space: before Kokkos is finalised */
+#endif
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+  stellar_evolution_tables_free(); /* device copies and the node-shared window, before Kokkos and MPI end */
+#endif
   gizmo_kokkos_finalize();  /* must come before MPI_Finalize */
   if(gizmo_poll_controlled_stop() != 0 || gizmo_controlled_stop_local_reason() != NULL) {badstop_exit = 1;}
   MPI_Finalize();		/* clean up & finalize MPI */

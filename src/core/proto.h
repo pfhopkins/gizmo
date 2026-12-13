@@ -46,6 +46,7 @@ uint64_t particle_event_rng_key(int i);
 double particle_random_number(int i, uint64_t site_salt, uint64_t event, uint64_t draw_index);
 double mpi_report_comittable_memory(long long BaseMem, int verbose);
 int report_node_memory_headroom(long long *avail_kb, long long *commit_headroom_kb);
+long long gizmo_cgroup_headroom_bytes(void);
 int gizmo_node_headroom_admits(long long bytes_this_rank);
 int gizmo_device_has_room(size_t bytes, double fraction);
 int gizmo_tree_speculative_grow_fits(size_t host_bytes, size_t dev_bytes);
@@ -184,6 +185,27 @@ GIZMO_GPU_FUNCTION static inline signed char min_work_bin(signed char a, signed 
    woken particle's step is limited relative to its fastest neighbour. Flags run from 1 (bin TIMEBINS-1) to TIMEBINS (bin 0). */
 GIZMO_GPU_FUNCTION static inline int wakeup_flag_from_timebin(int bin) {return TIMEBINS - bin;}
 GIZMO_GPU_FUNCTION static inline int wakeup_timebin_from_flag(int flag) {return TIMEBINS - flag;}
+#ifdef MAGNETIC
+/* Shared magnetic-field face-limiter mode for hydro reconstruction and MG divergence-projection assembly.
+   On MG-solve steps (skip_mg_solve == 0) and rejected-solve steps (skip_mg_solve == 2), constrained-gradient
+   fitting did not run, so use the standard bounded limiter (mode 1) identically in both mg_gradient_correction.cc
+   and hydro_core_meshless_functions.h. On non-solve CG steps (skip_mg_solve == 1), preserve mode -1 when both
+   cells have FlagForConstrainedGradients != 0. */
+GIZMO_GPU_FUNCTION static inline int mhd_B_face_limiter_mode(int flag_cg_i, int flag_cg_j, int skip_mg_solve)
+{
+#ifdef MHD_MODIFIED_GRADIENT
+    if((skip_mg_solve != 1) || (flag_cg_i == 0) || (flag_cg_j == 0)) {return 1;}
+    return -1;
+#elif defined(MHD_CONSTRAINED_GRADIENT)
+    (void)skip_mg_solve;
+    if((flag_cg_i == 0) || (flag_cg_j == 0)) {return 1;}
+    return -1;
+#else
+    (void)flag_cg_i; (void)flag_cg_j; (void)skip_mg_solve;
+    return 1;
+#endif
+}
+#endif
 #ifdef MHD_MODIFIED_GRADIENT
 /* The MG face shift factor kappa: the correction moves both states of a face by (c_j - c_i) kappa A, and that face's coefficient in
    the solve is kappa |A|^2, so the solve minimises sum_faces (flux change)^2 / (kappa |A|^2). By default kappa = r^2/8 (Tu et al.).
@@ -495,10 +517,13 @@ int getNodeCount(void);
 void gizmo_node_comm_init(void);
 extern MPI_Comm GizmoNodeComm;
 extern MPI_Comm GizmoNodeLeaderComm;
+extern MPI_Comm GizmoNodeLaneComm;
 extern int GizmoNodeRankOfTask;
 extern int GizmoRanksThisNode;
 extern int GizmoNodeCount;
 extern int GizmoHierCommEnabled;
+extern int GizmoUniformNodeSize;
+extern int GizmoNodeStripeAllgatherOk;
 extern int GizmoMpiGpuDirectEnabled;
 void gizmo_mpi_allreduce_sum_hier_int_inplace(int *buf, size_t count);
 void gizmo_mpi_allreduce_sum_hier_float_inplace(float *buf, size_t count);
@@ -509,6 +534,9 @@ enum {
   GIZMO_MEM_PARTICLE_SOA = 0,   /* P / CellP / WakeupDirty persistent particle storage (UVM) */
   GIZMO_MEM_TREE_NODES,         /* local + foreign tree-node arrays (UVM) */
   GIZMO_MEM_STL_TIMEBIN,        /* ActiveParticleList / Next- / PrevInTimeBin (host STL) */
+#if defined(GALSF_RESOLVEDISM_RECORDS) || defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
+  GIZMO_MEM_SINGLE_STARS,       /* single-star records, stellar-evolution tables (galaxy_sf/) */
+#endif
   GIZMO_MEM_PINNED_HOST,        /* persistent page-locked host buffers (the staged host-to-device copy, Mode D's transfer staging) */
   GIZMO_MEM_NFAMILY
 };
@@ -703,6 +731,7 @@ extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label);   /* 
 extern "C" void *gizmo_gpu_alloc_host(size_t nbytes, const char *label);     /* host memory obtained through Kokkos */
 extern "C" void *gizmo_gpu_alloc_pinned_host(size_t nbytes, const char *label);   /* page-locked host memory: device copies and MPI run at full speed from it */
 extern "C" void  gizmo_gpu_free_pinned_host(void *ptr);                            /* releases gizmo_gpu_alloc_pinned_host memory */
+extern "C" void  gizmo_gpu_free_shared(void *ptr);                                              /* releases gizmo_gpu_alloc_shared memory */
 extern "C" void  gizmo_gpu_free_device(void *ptr);                                              /* releases gizmo_gpu_alloc_device memory */
 extern "C" void  gizmo_gpu_free_device_unfenced(void *ptr);                                     /* same when caller just executed Kokkos::fence() */
 extern "C" void  gizmo_gpu_fence_device(void);                                                  /* unconditional device-wide Kokkos::fence() for host TUs */
@@ -711,6 +740,7 @@ extern "C" void  gizmo_gpu_copy_to_device(void *dst_device, const void *src_host
 extern "C" int   gizmo_gpu_copy_to_device_staged(void *dst_device, const void *src_host, size_t nbytes); /* returns 1 on success, 0 on transfer/sync failure (with controlled stop requested); stages large pageable copies through persistent page-locked slots */
 struct gizmo_gpu_copy_region { void *dst_device; const void *src_host; size_t nbytes; };
 extern "C" int   gizmo_gpu_copy_to_device_staged_batch(const struct gizmo_gpu_copy_region *regions, int n_regions); /* batches multiple separate H2D device targets through the 2-slot pinned staging ring behind one trailing fence */
+extern "C" void  gpu_gravity_tree_prefetch_foreign_soa(int foreign_start, int n_foreign); /* bulk-migrates host-written foreign SoA slices to GPU HBM on HIP before treewalk */
 extern "C" int   gizmo_gpu_copy_from_device_staged(void *dst_host, const void *src_device, size_t nbytes); /* returns 1 on success, 0 on transfer/sync failure; stages large pageable D2H copies through persistent page-locked slots */
 extern "C" int   gizmo_gpu_copy_staging_get_slots(void **slot0_out, void **slot1_out, size_t *slot_bytes_out); /* returns 1 + two 32 MiB pinned staging slots if available (0 on host/OOM) */
 extern "C" void  gizmo_gpu_device_cache_drain(void);     /* returns the device blocks kept for reuse */
@@ -792,7 +822,10 @@ extern "C" int nlr_mode_a_hbm_mirror_trim_if_idle(void);
 extern "C" int transport_substep_kick_pool_trim_if_idle(void);
 extern "C" int transport_substep_geom_pool_trim_if_idle(void);
 extern "C" int  gradients_dev_pool_trim_if_idle(void);
+extern "C" void gravity_last_ninter_invalidate(void);
+extern "C" int  gpu_gravtree_hbm_trim_if_idle(void);
 extern "C" void gradients_dev_pool_release_all(void);
+extern "C" int  gpu_let_install_ring_trim_if_idle(void);
 void transport_substep_geom_pool_release_all(void);
 /* SSOT CPU-OpenMP vs GPU-compact-HBM active-set cutoff for transport subcycling. */
 static inline int hydro_substep_use_host_omp(int n_rows, int64_t n_pairs)
@@ -812,6 +845,9 @@ void write_cpu_log(void);
 int get_timestep_bin(integertime ti_step);
 void find_particles_and_save_them(int num);
 void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurrent, int mode, bool regular_closing_kick = false);
+int gpu_kicks_run(const int *active_list, int n_active, int mode);
+int gpu_pm_kick_run(int n_part, double dt_gravkick);
+void gpu_kicks_release(void);
 void x86_fix(void) ;
 
 void *mymalloc_fullinfo(const char *varname, size_t n, const char *func, const char *file, int linenr);
@@ -1121,7 +1157,14 @@ int ghost_refresh_values_compact_filtered(const struct ghost_compact_record *rec
    collective validation, then executed per sub-step as pure nearest-neighbor P2P with zero
    per-substep MPI_Allreduce or NTask scans. */
 int  ghost_refresh_stride_plan_build(const int *slot_stride, int slot_stride_len, int n_classes, size_t max_rec_bytes);
+void ghost_refresh_stride_plan_preupload_device(void);
 int  ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int max_class);
+int  ghost_refresh_stride_plan_async_prepare_send(int max_class, size_t rb,
+                                                  const int **d_send_slots_out, char **d_send_buf_out,
+                                                  int *tot_send_out);
+int  ghost_refresh_stride_plan_begin_async(int max_class, size_t rb, int local_aborted);
+int  ghost_refresh_stride_plan_has_pending_async(void);
+int  ghost_refresh_stride_plan_finish_async(const struct ghost_compact_record *rec);
 int  ghost_refresh_stride_plan_gpu_direct_ready(void);
 void ghost_refresh_stride_plan_clear(void);
 void ghost_refresh_stride_plan_release_all(void);
@@ -1567,6 +1610,14 @@ void        gizmo_collect_controlled_stop(void);
 int         gizmo_poll_controlled_stop(void);   /* collect + return global code; for top-level poll points */
 void        gizmo_exit_bad_stop_if_requested(const char *poll_site);  /* collect + graceful finalize+exit if any rank flagged; barrier-equivalent sync */
 [[noreturn]] void gizmo_clean_exit(int status);  /* collective clean teardown (AMG + Kokkos + MPI_Finalize) then exit(status) */
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+void stellar_evolution_tables_init(void);  /* start-up check of the installed tables (rank 0) */
+void stellar_evolution_tables_load(void);  /* collective: read on rank 0, shared per node, device copy */
+void stellar_evolution_tables_free(void);  /* collective: device copies and the node-shared window; idempotent */
+#endif
+#ifdef GALSF_RESOLVEDISM_RECORDS
+void single_star_records_free_all(void);  /* galaxy_sf/single_star_record.cc */
+#endif
 int         gizmo_controlled_stop_code(void);
 const char *gizmo_controlled_stop_local_reason(void);
 /* Asking the working memory pool whether something will fit, before trying to take it.

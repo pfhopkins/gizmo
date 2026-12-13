@@ -1300,6 +1300,13 @@ bool ml_fewbody_is_opening_member(int i)
     return (g_idx_to_slot[i] >= 0);
 }
 
+bool ml_fewbody_has_kick_suppression(int mode)
+{
+    if(mode == 0) {return g_opening_this_step;}
+    if(mode == 1) {return g_closing_this_step;}
+    return false;
+}
+
 bool ml_fewbody_is_closing_member(int i)
 {
     if(!g_closing_this_step) {return false;}
@@ -2007,6 +2014,7 @@ void ml_fewbody_prepare_step(double) {}
 int  ml_fewbody_maybe_promote_bin(int, int) { return 0; }
 bool ml_fewbody_is_opening_member(int) { return false; }
 bool ml_fewbody_is_closing_member(int) { return false; }
+bool ml_fewbody_has_kick_suppression(int) { return false; }
 bool ml_fewbody_is_hermite_excluded(int) { return false; }
 void ml_fewbody_get_excluded_ids_device(const MyIDType **ids_out, int *n_out) { *ids_out = nullptr; *n_out = 0; }
 bool ml_fewbody_is_window_open(void) { return false; }

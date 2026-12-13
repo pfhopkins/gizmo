@@ -1492,6 +1492,13 @@ bool ml_deep_orbit_is_opening_member(int i)
     return (g_idx_to_slot[i] >= 0);
 }
 
+bool ml_deep_orbit_has_kick_suppression(int mode)
+{
+    if(mode == 0) {return g_opening_this_step;}
+    if(mode == 1) {return g_closing_this_step;}
+    return false;
+}
+
 bool ml_deep_orbit_is_closing_member(int i)
 {
     if(!g_closing_this_step) {return false;}
@@ -2022,6 +2029,7 @@ void ml_deep_orbit_prepare_step(double) {}
 int  ml_deep_orbit_maybe_promote_bin(int, int) { return 0; }
 bool ml_deep_orbit_is_opening_member(int) { return false; }
 bool ml_deep_orbit_is_closing_member(int) { return false; }
+bool ml_deep_orbit_has_kick_suppression(int) { return false; }
 bool ml_deep_orbit_is_window_open(void) { return false; }
 bool ml_deep_orbit_is_inflight_member(int) { return false; }
 void ml_deep_orbit_open_windows(void) {}

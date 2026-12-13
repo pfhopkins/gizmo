@@ -16,6 +16,9 @@ bool ml_fewbody_is_opening_member(int i);
 /* True for members closing a few-body window on this step (skips mode-1 half-kick & Hermite pass 2). */
 bool ml_fewbody_is_closing_member(int i);
 
+/* True when any few-body member suppresses its gravity kick for this kick mode (0=open, 1=close). */
+bool ml_fewbody_has_kick_suppression(int mode);
+
 /* True when a member is in-flight OR closing (excludes whole multiple from native Hermite predictor/corrector). */
 bool ml_fewbody_is_hermite_excluded(int i);
 
