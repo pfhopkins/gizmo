@@ -1230,6 +1230,25 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
     for(int p = 0; p < n_patches; p++) {total_targets += (int)g_patches[p].skipped.size();}
     g_pools.ensure_fit(n_patches, std::max(total_targets, 1));
 
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) && !defined(ADAPTIVE_GRAVSOFT_FORALL)
+    std::vector<int> spp_ags_anch_idx;
+    if(grav_patch_gas_uses_ags_near_split) {
+        for(int p = 0; p < n_patches; p++) {
+            const SppPatchEntry &pe = g_patches[p];
+            if(pe.ptype != 0) {continue;}
+            for(int k = 0; k < SPP_N_FIT; k++)  {spp_ags_anch_idx.push_back(pe.fit_anch[k]);}
+            for(int k = 0; k < SPP_N_HOLD; k++) {spp_ags_anch_idx.push_back(pe.hold_anch[k]);}
+        }
+    }
+    std::vector<double>  spp_ags_anch_da(spp_ags_anch_idx.size() * 3, 0.0);
+    std::vector<double>  spp_ags_anch_dj(spp_ags_anch_idx.size() * 3, 0.0);
+    std::vector<uint8_t> spp_ags_anch_ok(spp_ags_anch_idx.size(), 0);
+    if(!spp_ags_anch_idx.empty()) {
+        ml_sfp_eval_ags_gas_near_zeta_batch(spp_ags_anch_idx.data(), (int)spp_ags_anch_idx.size(),
+                                            spp_ags_anch_da.data(), spp_ags_anch_dj.data(), spp_ags_anch_ok.data());
+    }
+    int spp_ags_anch_cursor = 0;
+#endif
     int t_cursor = 0;
     for(int p = 0; p < n_patches; p++) {
         const SppPatchEntry &pe = g_patches[p];
@@ -1266,15 +1285,21 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
             ar.jerk[0] = ar.jerk[1] = ar.jerk[2] = 0.0;
 #endif
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) && !defined(ADAPTIVE_GRAVSOFT_FORALL)
-            if(ok && grav_patch_gas_uses_ags_near_split && pe.ptype == 0) {
-                double da_z[3], dj_z[3];
-                if(!ml_sfp_eval_ags_gas_near_zeta_host(idx, da_z, dj_z)) {
-                    ok = 0;
-                } else {
-                    ar.acc[0] -= da_z[0]; ar.acc[1] -= da_z[1]; ar.acc[2] -= da_z[2];
+            if(grav_patch_gas_uses_ags_near_split && pe.ptype == 0) {
+                const int m = spp_ags_anch_cursor++;
+                if(ok) {
+                    if(!spp_ags_anch_ok[m]) {
+                        ok = 0;
+                    } else {
+                        ar.acc[0] -= spp_ags_anch_da[3 * m + 0];
+                        ar.acc[1] -= spp_ags_anch_da[3 * m + 1];
+                        ar.acc[2] -= spp_ags_anch_da[3 * m + 2];
 #if defined(COMPUTE_JERK_IN_GRAVTREE) && defined(ADAPTIVE_TREEFORCE_UPDATE)
-                    ar.jerk[0] -= dj_z[0]; ar.jerk[1] -= dj_z[1]; ar.jerk[2] -= dj_z[2];
+                        ar.jerk[0] -= spp_ags_anch_dj[3 * m + 0];
+                        ar.jerk[1] -= spp_ags_anch_dj[3 * m + 1];
+                        ar.jerk[2] -= spp_ags_anch_dj[3 * m + 2];
 #endif
+                    }
                 }
             }
 #endif
@@ -1904,6 +1929,24 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
         }
     }
 
+#if !SPP_SHADOW_ONLY && defined(ADAPTIVE_GRAVSOFT_FORGAS) && !defined(ADAPTIVE_GRAVSOFT_FORALL)
+    std::vector<int> spp_ags_tgt_idx;
+    if(grav_patch_gas_uses_ags_near_split) {
+        for(int p = 0; p < n_patches; p++) {
+            if(g_pools.h_res(p).accepted != 0 && g_patches[p].ptype == 0) {
+                for(int idx : g_patches[p].skipped) {spp_ags_tgt_idx.push_back(idx);}
+            }
+        }
+    }
+    std::vector<double>  spp_ags_tgt_da(spp_ags_tgt_idx.size() * 3, 0.0);
+    std::vector<double>  spp_ags_tgt_dj(spp_ags_tgt_idx.size() * 3, 0.0);
+    std::vector<uint8_t> spp_ags_tgt_ok(spp_ags_tgt_idx.size(), 0);
+    if(!spp_ags_tgt_idx.empty()) {
+        ml_sfp_eval_ags_gas_near_zeta_batch(spp_ags_tgt_idx.data(), (int)spp_ags_tgt_idx.size(),
+                                            spp_ags_tgt_da.data(), spp_ags_tgt_dj.data(), spp_ags_tgt_ok.data());
+    }
+    int spp_ags_tgt_cursor = 0;
+#endif
     for(int p = 0; p < n_patches; p++) {
         const SppPatchEntry &pe = g_patches[p];
         const SppPatchMeta  &pm = g_pools.h_meta(p);
@@ -1960,19 +2003,25 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
             const int idx = pe.skipped[k];
             const SppTargetOut &to = g_pools.h_tout(pm.skip_off + k);
             double da_z[3] = {0.0, 0.0, 0.0};
+#if defined(COMPUTE_JERK_IN_GRAVTREE) && defined(ADAPTIVE_TREEFORCE_UPDATE)
             double dj_z[3] = {0.0, 0.0, 0.0};
+#endif
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) && !defined(ADAPTIVE_GRAVSOFT_FORALL)
             if(do_ags_restore) {
-                if(!ml_sfp_eval_ags_gas_near_zeta_host(idx, da_z, dj_z)) {
+                const int m = spp_ags_tgt_cursor++;
+                if(!spp_ags_tgt_ok[m]) {
                     processed_flag[idx] = 0;
                     n_fallback++;
                     s_fallb++;
                     continue;
                 }
+                da_z[0] = spp_ags_tgt_da[3 * m + 0]; da_z[1] = spp_ags_tgt_da[3 * m + 1]; da_z[2] = spp_ags_tgt_da[3 * m + 2];
+#if defined(COMPUTE_JERK_IN_GRAVTREE) && defined(ADAPTIVE_TREEFORCE_UPDATE)
+                dj_z[0] = spp_ags_tgt_dj[3 * m + 0]; dj_z[1] = spp_ags_tgt_dj[3 * m + 1]; dj_z[2] = spp_ags_tgt_dj[3 * m + 2];
+#endif
             }
 #endif
             (void)do_ags_restore;
-            (void)dj_z;
             P[idx].GravAccel = Vec3<double>{to.acc[0] + da_z[0], to.acc[1] + da_z[1], to.acc[2] + da_z[2]};
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
             P[idx].tidal_tensorps[0][0] = to.tid[0];
