@@ -2366,6 +2366,3 @@
 #if defined(CONVERT_OLD_CHILD_IDS) && defined(BOX_BND_PARTICLES)
 #error "CONVERT_OLD_CHILD_IDS: boundary particles share their IDs by design and must not be renamed"
 #endif
-#if defined(GALSF) || !defined(PREVENT_PARTICLE_MERGE_SPLIT)
-#define CHILD_IDS_CAN_BE_MADE /* cells split or spawn stars: (ID, child number) is checked at start-up (core/init.cc) */
-#endif

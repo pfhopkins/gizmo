@@ -336,7 +336,7 @@ void begrun(void)
 				   copied in the way below.
 				   Note:  All.PartAllocFactor is treated in restart() separately.
 				 */
-#ifdef CHILD_IDS_CAN_BE_MADE
+#if defined(GALSF) || !defined(PREVENT_PARTICLE_MERGE_SPLIT) /* cells split or spawn stars; no derived macro: it would enter the snapshot header */
       check_child_identities(); /* (ID, child number) unique; old-rule state converted if asked */
 #endif
 

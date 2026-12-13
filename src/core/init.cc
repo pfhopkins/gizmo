@@ -244,7 +244,7 @@ void init(void)
 #ifdef NO_CHILD_IDS_IN_ICS
     if(RestartFlag != 1) {for(i = 0; i < NumPart; i++) {P[i].ID_child_number = 0; P[i].ID_generation = 0;}}
 #endif
-#ifdef CHILD_IDS_CAN_BE_MADE
+#if defined(GALSF) || !defined(PREVENT_PARTICLE_MERGE_SPLIT) /* cells split or spawn stars; no derived macro: it would enter the snapshot header */
     if(RestartFlag == 0 || RestartFlag == 2) {check_child_identities();} /* (ID, child number) unique; old-rule state converted if asked */
 #endif
 
@@ -1806,7 +1806,7 @@ int compare_IDs(const void *a, const void *b)
     return 0;
 }
 
-#ifdef CHILD_IDS_CAN_BE_MADE
+#if defined(GALSF) || !defined(PREVENT_PARTICLE_MERGE_SPLIT)
 /* Start-up check of the child identities (gizmo_assign_child_identity). Every start: (ID, child number, type) of all particles sorted
    over all tasks (24 B per particle, as hbt_fof_check_keys); repeated keys are counted, and gas cells whose number lies outside their own
    range (first free bit p < 63 and child >> p != 0: a cell the old rule rolled over, or a bad file) are counted. Only gas cells make
