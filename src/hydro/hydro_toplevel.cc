@@ -482,21 +482,13 @@ void hydro_final_operations_and_cleanup(void)
         const int i = (n_touched >= 0) ? touched[n] : n;
         if(CellP[i].MetalExchangeNumPairs == 0) {continue;}
         CellP[i].MetalExchangeNumPairs = 0; /* counted anew by the next gradient pass */
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
-        const double m_metal_ref = CellP[i].mass_of_metals(); /* the opening kick left no dMass pending in any cell, so dMass is this pass's exchange, as Dyield is */
-#else
         const double m_metal_ref = P[i].Mass;
-#endif
         if(P[i].Type != 0 || P[i].Mass <= 0 || m_metal_ref <= 0) {for(int k=0;k<NUM_METAL_SPECIES;k++) {CellP[i].Dyield[k] = 0;} continue;}
         int floored = 0;
         for(int k=0;k<NUM_METAL_SPECIES;k++) {
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
-            double x = (P[i].Metallicity[k] * CellP[i].MassTrue + CellP[i].Dyield[k]) / m_metal_ref; /* every species: the mass changes too */
-#else
             if(CellP[i].Dyield[k] == 0) {continue;}
             double x = P[i].Metallicity[k] + CellP[i].Dyield[k] / m_metal_ref;
-#endif
-            if(x < 0 && CellP[i].Dyield[k] < 0) {floored = 1; m_fl -= x * m_metal_ref; x = 0;} /* only in MFV: the advected metals follow the mass flux, whose limiter is per pair, so a cell can be asked for more than it has */
+            if(x < 0 && CellP[i].Dyield[k] < 0) {floored = 1; m_fl -= x * m_metal_ref; x = 0;} /* not expected: the debit bound keeps every cell within its holding */
             P[i].Metallicity[k] = x; CellP[i].Dyield[k] = 0;
         }
         n_fl += floored;

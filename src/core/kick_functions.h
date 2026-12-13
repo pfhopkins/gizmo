@@ -288,10 +288,6 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
             if(dMass < -0.99 * cell[i].MassTrue) {dMass = -0.99 * cell[i].MassTrue;}
 
             mass_old = cell[i].MassTrue; mass_pred = pp[i].Mass; mass_new = mass_old + dMass; cell[i].MassTrue = mass_new;
-#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
-            if(mode != 0 && mass_new > 0 && cell[i].dMass + dMass <= -0.99 * mass_old) { /* the limiter above acts on this exchange and makes mass: the metals do not grow with it */
-                const double fac = 0.01 * mass_old / cell[i].mass_of_metals(); for(int k = 0; k < NUM_METAL_SPECIES; k++) {pp[i].Metallicity[k] *= fac;}}
-#endif
 #ifdef HYDRO_EXPLICITLY_INTEGRATE_VOLUME
             if(mass_old > 0 && mass_new > 0 && cell[i].Density_ExplicitInt > 0) {cell[i].Density_ExplicitInt *= mass_new / mass_old;}
 #endif
