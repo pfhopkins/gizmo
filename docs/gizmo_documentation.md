@@ -1287,7 +1287,7 @@ The fluids in code can carry arbitrary mixes of scalar fields. These control som
 #---------------------------------------- Users of these modules should cite Hopkins et al. 2017 (arXiv:1702.06148) and Colbrook et al. (arXiv:1610.06590)
 #METALS                         # enable metallicities (with multiple species optional) for gas and stars [must be included in ICs or injected via dynamical feedback; needed for some routines]
 #TURB_DIFF_METALS               # turbulent diffusion of metals (passive scalars); requires METALS
-#METALS_EXACT_PAIRWISE_EXCHANGE # metal mass conserved to round-off with individual timesteps: the cell with the shorter step does each pair exchange (TURB_DIFF_METALS, and the metals carried by the MFV mass flux) for both cells; default off
+#METALS_EXACT_PAIRWISE_EXCHANGE # metal mass conserved to round-off with individual timesteps: the cell with the shorter step does each pair exchange (TURB_DIFF_METALS) for both cells; HYDRO_MESHLESS_FINITE_MASS only; default off
 #TURB_DIFF_ENERGY               # turbulent diffusion of internal energy (conduction with effective turbulent coefficients)
 #TURB_DIFF_VELOCITY             # turbulent diffusion of momentum (viscosity with effective turbulent coefficients)
 #TURB_DIFF_DYNAMIC              # replace Smagorinsky-style eddy diffusion with the 'dynamic localized Smagorinsky' model from Rennehan et al. (arXiv:1807.11509 and 2104.07673): cite those papers for all methods. more accurate but more complex and expensive.
