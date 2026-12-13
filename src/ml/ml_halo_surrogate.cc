@@ -1,0 +1,439 @@
+/* Single-Source-of-Truth Device-Resident Curl-Free Softening-Halo Field Surrogate.
+ *
+ * Fits the 90-parameter C^2 cubic B-spline x real-harmonic (l=0,1,2) scalar potential
+ * directly on Kokkos::DefaultExecutionSpace using sparse 36-active-basis normal equations
+ * and SSOT ml_solve_spd_cholesky_team<90>, then validates on device against holdout samples. */
+
+#include <mpi.h>
+#include <math.h>
+#include <string.h>
+#include <algorithm>
+#include <vector>
+#include <Kokkos_Core.hpp>
+
+#include "../declarations/gpu_all_mirror.h"
+#include "../declarations/gpu_dispatch_templates.h"
+#include "ml_device_arena.h"
+#include "ml_solvers.h"
+#include "ml_halo_surrogate.h"
+
+namespace {
+
+using ExecSpace  = Kokkos::DefaultExecutionSpace;
+using TeamPolicy = Kokkos::TeamPolicy<ExecSpace>;
+using TeamMember = TeamPolicy::member_type;
+
+/* Persistent bounded device scratch pools (freed before Kokkos::finalize) */
+static ml_arena::DeviceBuf1D<MLHaloSample> g_dev_samples;
+static ml_arena::DeviceBuf1D<double>       g_dev_A;       /* 90 * 90 = 8100 doubles */
+static ml_arena::DeviceBuf1D<double>       g_dev_b;       /* 90 doubles */
+static ml_arena::DeviceBuf1D<double>       g_dev_y_scr;   /* 90 doubles */
+static ml_arena::DeviceBuf1D<double>       g_dev_rot_scr; /* 4 doubles */
+static ml_arena::DeviceBuf1D<double>       g_dev_coef;    /* 90 doubles */
+static ml_arena::DeviceBuf1D<int>          g_dev_ok;      /* 2 ints: [0]=solve_ok, [1]=holdout_any_bad */
+static ml_arena::DeviceBuf1D<double>       g_dev_hold_a;  /* n_hold relative force errors */
+static ml_arena::DeviceBuf1D<double>       g_dev_hold_p;  /* n_hold relative potential errors */
+
+/* Batch evaluation device pools */
+static ml_arena::DeviceBuf1D<double>       g_dev_eval_dx;
+static ml_arena::DeviceBuf1D<double>       g_dev_eval_phi;
+static ml_arena::DeviceBuf1D<double>       g_dev_eval_a;
+static ml_arena::DeviceBuf1D<double>       g_dev_eval_T;
+static ml_arena::DeviceBuf1D<int>          g_dev_eval_ok;
+
+/* Evaluate the 36 active basis entries (4 active B-splines b0..b0+3 x 9 real harmonics)
+ * for Phi and a = -grad Phi at displacement dx = x - ctr.
+ * Outputs:
+ *   phi_row[36]:   d(Phi)/d(c_{b0+k, m})
+ *   ax_row[36]:    d(a_x)/d(c_{b0+k, m}) = -d(dPhi/dx)/d(c_{b0+k, m})
+ *   ay_row[36], az_row[36]: similarly for y, z. */
+KOKKOS_INLINE_FUNCTION
+static bool ml_halo_eval_basis_rows(const double dx[3], double r_min, double r_max, double inv_log_ratio,
+                                    int &b0_out, double phi_row[36],
+                                    double ax_row[36], double ay_row[36], double az_row[36])
+{
+    const double x = dx[0], y = dx[1], z = dx[2];
+    const double r2 = x * x + y * y + z * z;
+    const double r = sqrt(r2);
+    if(!(r >= r_min && r <= r_max) || !(r > 1.0e-30)) {return false;}
+
+    const double inv_r = 1.0 / r;
+    const double inv_r2 = inv_r * inv_r;
+    const double inv_r3 = inv_r2 * inv_r;
+    const double n[3] = {x * inv_r, y * inv_r, z * inv_r};
+
+    const double s = log(r / r_min) * inv_log_ratio;
+    double w[4], ws[4], wss[4];
+    MLHaloSurrogate::eval_bspline_active(s, b0_out, w, ws, wss);
+    const double a_r = inv_log_ratio * inv_r;
+
+    const double p1[3] = {x, y, z};
+    const double q[5] = {x * y, y * z, z * x, x * x - y * y, 2.0 * z * z - x * x - y * y};
+    const double dq[5][3] = {
+        { y,  x,  0.0},
+        {0.0, z,  y  },
+        { z,  0.0, x },
+        { 2.0 * x, -2.0 * y, 0.0},
+        {-2.0 * x, -2.0 * y, 4.0 * z}
+    };
+
+    for(int k = 0; k < 4; k++) {
+        const double fk = w[k];
+        const double fr = a_r * ws[k];
+        const int base = k * ML_HALO_N_HARM;
+
+        /* m = 0 (l = 0): G = fk, Gr = fr */
+        phi_row[base + 0] = fk;
+        ax_row[base + 0]  = -(fr * n[0]);
+        ay_row[base + 0]  = -(fr * n[1]);
+        az_row[base + 0]  = -(fr * n[2]);
+
+        /* m = 1..3 (l = 1): G = fk / r, Gr = (r * fr - fk) / r^2 */
+        const double G1  = fk * inv_r;
+        const double Gr1 = (r * fr - fk) * inv_r2;
+        for(int m = 0; m < 3; m++) {
+            const int idx = base + 1 + m;
+            const double pm = p1[m];
+            phi_row[idx] = G1 * pm;
+            ax_row[idx]  = -(Gr1 * pm * n[0] + ((m == 0) ? G1 : 0.0));
+            ay_row[idx]  = -(Gr1 * pm * n[1] + ((m == 1) ? G1 : 0.0));
+            az_row[idx]  = -(Gr1 * pm * n[2] + ((m == 2) ? G1 : 0.0));
+        }
+
+        /* m = 4..8 (l = 2): G = fk / r^2, Gr = (r * fr - 2 * fk) / r^3 */
+        const double G2  = fk * inv_r2;
+        const double Gr2 = (r * fr - 2.0 * fk) * inv_r3;
+        for(int m = 0; m < 5; m++) {
+            const int idx = base + 4 + m;
+            const double qm = q[m];
+            phi_row[idx] = G2 * qm;
+            ax_row[idx]  = -(Gr2 * qm * n[0] + G2 * dq[m][0]);
+            ay_row[idx]  = -(Gr2 * qm * n[1] + G2 * dq[m][1]);
+            az_row[idx]  = -(Gr2 * qm * n[2] + G2 * dq[m][2]);
+        }
+    }
+    return true;
+}
+
+} /* anonymous namespace */
+
+void ml_halo_surrogate_release_device_pools(void)
+{
+    g_dev_samples.release();
+    g_dev_A.release();
+    g_dev_b.release();
+    g_dev_y_scr.release();
+    g_dev_rot_scr.release();
+    g_dev_coef.release();
+    g_dev_ok.release();
+    g_dev_hold_a.release();
+    g_dev_hold_p.release();
+    g_dev_eval_dx.release();
+    g_dev_eval_phi.release();
+    g_dev_eval_a.release();
+    g_dev_eval_T.release();
+    g_dev_eval_ok.release();
+}
+
+bool ml_halo_surrogate_fit_and_validate(const MLHaloSample *h_samples, int n_fit, int n_hold,
+                                        const double ctr[3], const double a0[3],
+                                        double r_min, double r_max,
+                                        double tol_a_med, double tol_a_p95,
+                                        MLHaloSurrogate &out)
+{
+    memset(&out, 0, sizeof(MLHaloSurrogate));
+    if(!h_samples || n_fit < 32 || n_hold < 8 || !(r_min > 1.0e-30) || !(r_max > r_min * 1.05)) {
+        return false;
+    }
+
+    const int n_tot = n_fit + n_hold;
+    const double inv_log_ratio = 1.0 / log(r_max / r_min);
+    const double a0x = a0 ? a0[0] : 0.0;
+    const double a0y = a0 ? a0[1] : 0.0;
+    const double a0z = a0 ? a0[2] : 0.0;
+
+    /* Compute characteristic force & potential scales from fit samples (host O(n_fit), tiny n_fit ~ 96) */
+    double a_med_scale = 0.0, phi_med_scale = 0.0;
+    {
+        std::vector<double> amags, pmags;
+        amags.reserve(n_fit);
+        pmags.reserve(n_fit);
+        for(int k = 0; k < n_fit; k++) {
+            const double ax = h_samples[k].a[0] - a0x;
+            const double ay = h_samples[k].a[1] - a0y;
+            const double az = h_samples[k].a[2] - a0z;
+            amags.push_back(sqrt(ax*ax + ay*ay + az*az));
+            const double p_adj = h_samples[k].phi + (a0x * h_samples[k].dx[0] + a0y * h_samples[k].dx[1] + a0z * h_samples[k].dx[2]);
+            pmags.push_back(fabs(p_adj));
+        }
+        std::sort(amags.begin(), amags.end());
+        std::sort(pmags.begin(), pmags.end());
+        a_med_scale   = std::max(amags[n_fit / 2], 1.0e-30);
+        phi_med_scale = std::max(pmags[n_fit / 2], 1.0e-30);
+    }
+    const double a_floor = 0.05 * a_med_scale;
+    const double p_floor = 0.05 * phi_med_scale;
+
+    /* Ensure persistent device + pinned-host pools */
+    g_dev_samples.ensure(n_tot, "ml_halo_samples_d", "ml_halo_samples_h");
+    g_dev_A.ensure(ML_HALO_N_PARAM * ML_HALO_N_PARAM, "ml_halo_A_d", "ml_halo_A_h");
+    g_dev_b.ensure(ML_HALO_N_PARAM, "ml_halo_b_d", "ml_halo_b_h");
+    g_dev_y_scr.ensure(ML_HALO_N_PARAM, "ml_halo_y_scr_d", "ml_halo_y_scr_h");
+    g_dev_rot_scr.ensure(4, "ml_halo_rot_scr_d", "ml_halo_rot_scr_h");
+    g_dev_coef.ensure(ML_HALO_N_PARAM, "ml_halo_coef_d", "ml_halo_coef_h");
+    g_dev_ok.ensure(2, "ml_halo_ok_d", "ml_halo_ok_h");
+    g_dev_hold_a.ensure(n_hold, "ml_halo_hold_a_d", "ml_halo_hold_a_h");
+    g_dev_hold_p.ensure(n_hold, "ml_halo_hold_p_d", "ml_halo_hold_p_h");
+
+    ExecSpace exec;
+    memcpy(g_dev_samples.h.data(), h_samples, (size_t)n_tot * sizeof(MLHaloSample));
+    Kokkos::deep_copy(exec, Kokkos::subview(g_dev_samples.d, Kokkos::make_pair(0, n_tot)),
+                      Kokkos::subview(g_dev_samples.h, Kokkos::make_pair(0, n_tot)));
+    Kokkos::deep_copy(exec, g_dev_A.d, 0.0);
+    Kokkos::deep_copy(exec, g_dev_b.d, 0.0);
+    Kokkos::deep_copy(exec, Kokkos::subview(g_dev_ok.d, Kokkos::make_pair(0, 2)), 0);
+
+    auto d_samps = g_dev_samples.d;
+    auto d_A     = g_dev_A.d;
+    auto d_b     = g_dev_b.d;
+    auto d_y     = g_dev_y_scr.d;
+    auto d_rot   = g_dev_rot_scr.d;
+    auto d_coef  = g_dev_coef.d;
+    auto d_ok    = g_dev_ok.d;
+    auto d_ha    = g_dev_hold_a.d;
+    auto d_hp    = g_dev_hold_p.d;
+
+    /* 1. Assemble 90 x 90 normal equations on device with 2-level TeamPolicy parallelism
+     *    (Codex P2-2): 1 team per fit sample computes the 36 active basis rows into team scratch
+     *    (144 doubles = 1.15 KB SMEM), then TeamThreadRange distributes the 666 lower-triangle
+     *    outer-product updates across team lanes. Pure math kernel: no device-side All reads. */
+    using ScratchBuf = Kokkos::View<double*, ExecSpace::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+    TeamPolicy asm_pol(exec, n_fit, Kokkos::AUTO);
+    asm_pol.set_scratch_size(0, Kokkos::PerTeam(ScratchBuf::shmem_size(4 * 36 + 8)));
+    Kokkos::parallel_for("ml_halo_assemble_normal", asm_pol,
+        KOKKOS_LAMBDA(const TeamMember &team) {
+            const int k = team.league_rank();
+            ScratchBuf scr(team.team_scratch(0), 4 * 36 + 8);
+            double *phi_r = scr.data();
+            double *ax_r  = phi_r + 36;
+            double *ay_r  = ax_r  + 36;
+            double *az_r  = ay_r  + 36;
+            double *meta  = az_r  + 36; /* [0]=valid, [1]=b0, [2]=wa, [3]=wp, [4..6]=a_t, [7]=phi_t */
+            Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                const MLHaloSample s = d_samps(k);
+                int b0 = 0;
+                const bool ok_r = ml_halo_eval_basis_rows(s.dx, r_min, r_max, inv_log_ratio, b0, phi_r, ax_r, ay_r, az_r);
+                const double sw = (s.weight > 0.0) ? s.weight : 1.0;
+                const double ax_t = s.a[0] - a0x;
+                const double ay_t = s.a[1] - a0y;
+                const double az_t = s.a[2] - a0z;
+                const double phi_t = s.phi + (a0x * s.dx[0] + a0y * s.dx[1] + a0z * s.dx[2]);
+                const bool fin = ok_r && isfinite(ax_t) && isfinite(ay_t) && isfinite(az_t) && isfinite(phi_t) && isfinite(sw);
+                meta[0] = fin ? 1.0 : 0.0;
+                meta[1] = (double)b0;
+                if(fin) {
+                    const double amag = sqrt(ax_t * ax_t + ay_t * ay_t + az_t * az_t);
+                    const double aref = (amag > a_floor) ? amag : a_floor;
+                    const double pmag = fabs(phi_t);
+                    const double pref = (pmag > p_floor) ? pmag : p_floor;
+                    meta[2] = sw / (aref * aref);
+                    meta[3] = 0.25 * sw / (pref * pref);
+                    meta[4] = ax_t; meta[5] = ay_t; meta[6] = az_t; meta[7] = phi_t;
+                }
+            });
+            team.team_barrier();
+            if(meta[0] < 0.5) {return;}
+
+            const int off = ((int)meta[1]) * ML_HALO_N_HARM;
+            const double wa = meta[2], wp = meta[3];
+            const double ax_t = meta[4], ay_t = meta[5], az_t = meta[6], phi_t = meta[7];
+
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, 36), [&](const int i) {
+                const int gi = off + i;
+                const double rhs_i = wp * phi_r[i] * phi_t
+                                   + wa * (ax_r[i] * ax_t + ay_r[i] * ay_t + az_r[i] * az_t);
+                Kokkos::atomic_add(&d_b(gi), rhs_i);
+            });
+            /* Distribute all 666 = 36*37/2 lower-triangle (i, j) pairs across team threads */
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, 666), [&](const int idx) {
+                int i = (int)((sqrt(1.0 + 8.0 * (double)idx) - 1.0) * 0.5);
+                while((i + 1) * (i + 2) / 2 <= idx) {i++;}
+                while(i * (i + 1) / 2 > idx) {i--;}
+                const int j = idx - (i * (i + 1)) / 2;
+                const int gi = off + i;
+                const int gj = off + j;
+                const double aij = wp * phi_r[i] * phi_r[j]
+                                 + wa * (ax_r[i] * ax_r[j] + ay_r[i] * ay_r[j] + az_r[i] * az_r[j]);
+                Kokkos::atomic_add(&d_A(gi * ML_HALO_N_PARAM + gj), aij);
+            });
+        });
+
+    /* 2. Symmetrize lower triangle -> full, add Tikhonov ridge (1e-6 * mean diag), and solve
+     *    via SSOT ml_solve_spd_cholesky_team<90> on device. */
+    TeamPolicy solve_pol(exec, 1, Kokkos::AUTO);
+    Kokkos::parallel_for("ml_halo_cholesky_solve", solve_pol, KOKKOS_LAMBDA(const TeamMember &team) {
+        double trace = 0.0;
+        Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, ML_HALO_N_PARAM), [&](const int i, double &lsum) {
+            lsum += d_A(i * ML_HALO_N_PARAM + i);
+        }, trace);
+        team.team_barrier();
+        const double reg = 1.0e-6 * ((trace > 1.0e-30) ? (trace / (double)ML_HALO_N_PARAM) : 1.0);
+        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ML_HALO_N_PARAM), [&](const int i) {
+            d_A(i * ML_HALO_N_PARAM + i) += reg;
+            for(int j = 0; j < i; j++) {
+                d_A(j * ML_HALO_N_PARAM + i) = d_A(i * ML_HALO_N_PARAM + j);
+            }
+        });
+        team.team_barrier();
+        const bool ok = ml_solve_spd_cholesky_team<ML_HALO_N_PARAM>(
+            team, d_A.data(), d_b.data(), d_rot.data(), d_y.data(), d_coef.data(), /*cond_max=*/1.0e8);
+        Kokkos::single(Kokkos::PerTeam(team), [&]() { d_ok(0) = ok ? 1 : 0; });
+    });
+
+    /* Pinned D2H staging (Codex P1-4) */
+    Kokkos::deep_copy(exec, Kokkos::subview(g_dev_ok.h, Kokkos::make_pair(0, 1)),
+                      Kokkos::subview(d_ok, Kokkos::make_pair(0, 1)));
+    Kokkos::deep_copy(exec, Kokkos::subview(g_dev_coef.h, Kokkos::make_pair(0, ML_HALO_N_PARAM)),
+                      Kokkos::subview(d_coef, Kokkos::make_pair(0, ML_HALO_N_PARAM)));
+    exec.fence();
+    if(!g_dev_ok.h(0)) {return false;}
+    memcpy(out.c, g_dev_coef.h.data(), (size_t)ML_HALO_N_PARAM * sizeof(double));
+
+    if(ctr) {out.ctr[0] = ctr[0]; out.ctr[1] = ctr[1]; out.ctr[2] = ctr[2];}
+    out.a0[0] = a0x; out.a0[1] = a0y; out.a0[2] = a0z;
+    out.r_min = r_min;
+    out.r_max = r_max;
+    out.inv_log_ratio = inv_log_ratio;
+    out.valid = 1; /* temporarily mark valid for on-device holdout evaluation */
+
+    /* 3. On-device holdout validation over h_samples[n_fit .. n_fit + n_hold - 1]
+     *    Strict fail-closed gate (Codex P0-1): ANY failed eval or nonfinite reference,
+     *    prediction, tidal component, or computed error sets d_ok(1) = 1 and rejects the fit. */
+    const MLHaloSurrogate mod_copy = out;
+    Kokkos::parallel_for("ml_halo_holdout_eval", Kokkos::RangePolicy<ExecSpace>(exec, 0, n_hold),
+        KOKKOS_LAMBDA(const int hk) {
+            const MLHaloSample s = d_samps(n_fit + hk);
+            double phi_p = 0.0, a_p[3] = {0,0,0}, T_p[3][3] = {{0}};
+            const bool eval_ok = mod_copy.eval_phi_a_T_dev(s.dx, phi_p, a_p, T_p);
+            bool all_fin = eval_ok && isfinite(phi_p) && isfinite(s.phi)
+                        && isfinite(a_p[0]) && isfinite(a_p[1]) && isfinite(a_p[2])
+                        && isfinite(s.a[0]) && isfinite(s.a[1]) && isfinite(s.a[2]);
+            for(int d1 = 0; d1 < 3 && all_fin; d1++) {
+                for(int d2 = 0; d2 < 3; d2++) {
+                    if(!isfinite(T_p[d1][d2])) {all_fin = false; break;}
+                }
+            }
+            if(!all_fin) {
+                Kokkos::atomic_store(&d_ok(1), 1);
+                d_ha(hk) = 1.0e30;
+                d_hp(hk) = 1.0e30;
+                return;
+            }
+            const double rx = a_p[0] - s.a[0];
+            const double ry = a_p[1] - s.a[1];
+            const double rz = a_p[2] - s.a[2];
+            const double amag = sqrt(s.a[0]*s.a[0] + s.a[1]*s.a[1] + s.a[2]*s.a[2]);
+            const double ea = sqrt(rx*rx + ry*ry + rz*rz) / ((amag > a_floor) ? amag : a_floor);
+            const double pmag = fabs(s.phi);
+            const double ep = fabs(phi_p - s.phi) / ((pmag > p_floor) ? pmag : p_floor);
+            if(!isfinite(ea) || !isfinite(ep)) {
+                Kokkos::atomic_store(&d_ok(1), 1);
+                d_ha(hk) = 1.0e30;
+                d_hp(hk) = 1.0e30;
+                return;
+            }
+            d_ha(hk) = ea;
+            d_hp(hk) = ep;
+        });
+
+    Kokkos::deep_copy(exec, Kokkos::subview(g_dev_ok.h, Kokkos::make_pair(1, 2)),
+                      Kokkos::subview(d_ok, Kokkos::make_pair(1, 2)));
+    Kokkos::deep_copy(exec, Kokkos::subview(g_dev_hold_a.h, Kokkos::make_pair(0, n_hold)),
+                      Kokkos::subview(d_ha, Kokkos::make_pair(0, n_hold)));
+    Kokkos::deep_copy(exec, Kokkos::subview(g_dev_hold_p.h, Kokkos::make_pair(0, n_hold)),
+                      Kokkos::subview(d_hp, Kokkos::make_pair(0, n_hold)));
+    exec.fence();
+
+    if(g_dev_ok.h(1) != 0) {
+        out.valid = 0;
+        out.holdout_a_med = 1.0e30;
+        out.holdout_a_p95 = 1.0e30;
+        out.holdout_phi_med = 1.0e30;
+        return false;
+    }
+
+    std::vector<double> ha(g_dev_hold_a.h.data(), g_dev_hold_a.h.data() + n_hold);
+    std::vector<double> hp(g_dev_hold_p.h.data(), g_dev_hold_p.h.data() + n_hold);
+    std::sort(ha.begin(), ha.end());
+    std::sort(hp.begin(), hp.end());
+    out.holdout_a_med   = ha[n_hold / 2];
+    out.holdout_a_p95   = ha[std::min(n_hold - 1, (int)(0.95 * (double)n_hold))];
+    out.holdout_phi_med = hp[n_hold / 2];
+
+    const bool passed = std::isfinite(out.holdout_a_med) && std::isfinite(out.holdout_a_p95)
+                     && std::isfinite(out.holdout_phi_med)
+                     && (out.holdout_a_med <= tol_a_med) && (out.holdout_a_p95 <= tol_a_p95);
+    out.valid = passed ? 1 : 0;
+    if(passed) {out.generation = 1;}
+    return passed;
+}
+
+void ml_halo_surrogate_eval_batch_device(const MLHaloSurrogate &model,
+                                         const double *h_dx_flat, int n_pts,
+                                         double *h_phi_out, double *h_a_out_flat,
+                                         double *h_T_out_flat, int *h_ok_out)
+{
+    if(!h_dx_flat || n_pts <= 0) {return;}
+    g_dev_eval_dx.ensure(3 * n_pts, "ml_halo_eval_dx_d", "ml_halo_eval_dx_h");
+    g_dev_eval_phi.ensure(n_pts, "ml_halo_eval_phi_d", "ml_halo_eval_phi_h");
+    g_dev_eval_a.ensure(3 * n_pts, "ml_halo_eval_a_d", "ml_halo_eval_a_h");
+    g_dev_eval_T.ensure(9 * n_pts, "ml_halo_eval_T_d", "ml_halo_eval_T_h");
+    g_dev_eval_ok.ensure(n_pts, "ml_halo_eval_ok_d", "ml_halo_eval_ok_h");
+
+    ExecSpace exec;
+    memcpy(g_dev_eval_dx.h.data(), h_dx_flat, (size_t)(3 * n_pts) * sizeof(double));
+    Kokkos::deep_copy(exec, Kokkos::subview(g_dev_eval_dx.d, Kokkos::make_pair(0, 3 * n_pts)),
+                      Kokkos::subview(g_dev_eval_dx.h, Kokkos::make_pair(0, 3 * n_pts)));
+
+    auto d_dx  = g_dev_eval_dx.d;
+    auto d_phi = g_dev_eval_phi.d;
+    auto d_a   = g_dev_eval_a.d;
+    auto d_T   = g_dev_eval_T.d;
+    auto d_ok  = g_dev_eval_ok.d;
+
+    Kokkos::parallel_for("ml_halo_eval_batch", Kokkos::RangePolicy<ExecSpace>(exec, 0, n_pts),
+        KOKKOS_LAMBDA(const int i) {
+            const double dx[3] = {d_dx(3*i + 0), d_dx(3*i + 1), d_dx(3*i + 2)};
+            double phi = 0.0, a[3] = {0,0,0}, T[3][3] = {{0}};
+            const bool ok = model.eval_phi_a_T_dev(dx, phi, a, T);
+            d_ok(i) = ok ? 1 : 0;
+            d_phi(i) = phi;
+            for(int d = 0; d < 3; d++) {d_a(3*i + d) = a[d];}
+            for(int d1 = 0; d1 < 3; d1++)
+                for(int d2 = 0; d2 < 3; d2++)
+                    d_T(9*i + 3*d1 + d2) = T[d1][d2];
+        });
+
+    /* Pinned D2H staging (Codex P1-4) */
+    if(h_phi_out) {
+        Kokkos::deep_copy(exec, Kokkos::subview(g_dev_eval_phi.h, Kokkos::make_pair(0, n_pts)),
+                          Kokkos::subview(d_phi, Kokkos::make_pair(0, n_pts)));
+    }
+    if(h_a_out_flat) {
+        Kokkos::deep_copy(exec, Kokkos::subview(g_dev_eval_a.h, Kokkos::make_pair(0, 3 * n_pts)),
+                          Kokkos::subview(d_a, Kokkos::make_pair(0, 3 * n_pts)));
+    }
+    if(h_T_out_flat) {
+        Kokkos::deep_copy(exec, Kokkos::subview(g_dev_eval_T.h, Kokkos::make_pair(0, 9 * n_pts)),
+                          Kokkos::subview(d_T, Kokkos::make_pair(0, 9 * n_pts)));
+    }
+    if(h_ok_out) {
+        Kokkos::deep_copy(exec, Kokkos::subview(g_dev_eval_ok.h, Kokkos::make_pair(0, n_pts)),
+                          Kokkos::subview(d_ok, Kokkos::make_pair(0, n_pts)));
+    }
+    exec.fence();
+    if(h_phi_out)    {memcpy(h_phi_out,    g_dev_eval_phi.h.data(), (size_t)n_pts * sizeof(double));}
+    if(h_a_out_flat) {memcpy(h_a_out_flat, g_dev_eval_a.h.data(),   (size_t)(3 * n_pts) * sizeof(double));}
+    if(h_T_out_flat) {memcpy(h_T_out_flat, g_dev_eval_T.h.data(),   (size_t)(9 * n_pts) * sizeof(double));}
+    if(h_ok_out)     {memcpy(h_ok_out,     g_dev_eval_ok.h.data(),  (size_t)n_pts * sizeof(int));}
+}

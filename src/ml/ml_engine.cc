@@ -101,6 +101,10 @@ static double g_phase_dur_ms[ML_IDLE_N_PHASES][ML_PHASE_HIST] = {{0}};
 static int    g_phase_dur_cnt[ML_IDLE_N_PHASES] = {0};
 static double g_est_fixed_ms = 0.25; /* conservative H2D + holdout/publish overhead */
 static double g_est_step_ms  = 0.15; /* conservative per-Adam-step cost on 16 SMs */
+static double g_pending_submit_t = 0.0;
+static int    g_pending_n_steps  = 0;
+static int    g_pending_nsamp    = 0;
+static bool   g_pending_cost_recorded = false;
 
 /* Pending job metadata for per-slot atomic double-buffered publication */
 static int        g_pending_kind = ML_MODEL_POTENTIAL_MLP;
@@ -976,6 +980,17 @@ void ml_engine_wait_for_train(void)
 {
     if(!g_inited || !g_job_inflight) {return;}
     if(g_train_space) {g_train_space->fence();}
+    if(!g_pending_cost_recorded && g_pending_n_steps >= 4 && g_pending_submit_t > 0.0) {
+        g_pending_cost_recorded = true;
+        const double dt_ms = (MPI_Wtime() - g_pending_submit_t) * 1000.0;
+        const double kind_mult  = (g_pending_kind == ML_MODEL_VECTOR_MLP) ? 1.35 : 1.0;
+        const double batch_mult = std::max(1.0, (double)g_pending_nsamp / 256.0);
+        const double eff_steps  = (double)g_pending_n_steps * kind_mult * batch_mult;
+        if(dt_ms > g_est_fixed_ms && eff_steps > 0.0) {
+            const double obs = std::max(0.01, std::min(5.0, (dt_ms - g_est_fixed_ms) / eff_steps));
+            g_est_step_ms = 0.85 * g_est_step_ms + 0.15 * obs;
+        }
+    }
     ml_engine_poll_and_publish();
 }
 
@@ -1040,6 +1055,10 @@ static bool ml_engine_submit_async_train_impl(int slot_id,
     g_pending_holdout_tol = holdout_tol;
     g_pending_task_id = task_id;
     g_pending_final_chunk = is_final_chunk;
+    g_pending_submit_t = MPI_Wtime();
+    g_pending_n_steps  = n_adam_steps;
+    g_pending_nsamp    = n_use;
+    g_pending_cost_recorded = false;
 
     const double rs = (r_scale > 1.0e-30) ? r_scale : 1.0;
     const double as = (a_scale > 1.0e-30) ? a_scale : 1.0;
@@ -1351,6 +1370,10 @@ static bool ml_engine_submit_async_vector_impl(int vec_slot, int d_in, int d_out
     g_pending_holdout_tol = holdout_tol;
     g_pending_task_id = task_id;
     g_pending_final_chunk = is_final_chunk;
+    g_pending_submit_t = MPI_Wtime();
+    g_pending_n_steps  = n_adam_steps;
+    g_pending_nsamp    = n_use;
+    g_pending_cost_recorded = false;
 
     /* Warm-start requires BOTH matching (d_in, d_out) AND matching normalization frame (Codex P1-3). */
     bool norm_match = (g_host_vec_mirror(vec_slot).valid != 0 &&
@@ -1563,6 +1586,185 @@ static bool ml_engine_submit_async_vector_impl(int vec_slot, int d_in, int d_out
     g_job_inflight = true;
     g_stat_jobs_submitted++;
     g_stat_adam_steps += (long long)n_adam_steps;
+    return true;
+}
+
+void ml_engine_set_cost_model_ms(double fixed_ms, double step_ms)
+{
+    if(std::isfinite(fixed_ms) && fixed_ms >= 0.0 && fixed_ms <= 50.0) {g_est_fixed_ms = fixed_ms;}
+    if(std::isfinite(step_ms)  && step_ms  >= 0.005 && step_ms <= 50.0) {g_est_step_ms = step_ms;}
+}
+
+void ml_engine_get_cost_model_ms(double &fixed_ms, double &step_ms)
+{
+    fixed_ms = g_est_fixed_ms;
+    step_ms  = g_est_step_ms;
+}
+
+namespace {
+struct MlRestartHeader {
+    uint32_t magic;
+    uint32_t version;
+    int32_t  n_pot;
+    int32_t  n_vec;
+    uint64_t fnv1a_hash;
+};
+constexpr uint32_t ML_RESTART_MAGIC   = 0x474D4C31u; /* "GML1" */
+constexpr uint32_t ML_RESTART_VERSION = 1u;
+
+static uint64_t ml_fnv1a_update(uint64_t h, const void *data, size_t nbytes)
+{
+    const uint8_t *p = static_cast<const uint8_t *>(data);
+    for(size_t i = 0; i < nbytes; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+} /* anonymous namespace */
+
+bool ml_engine_save_state(FILE *fd)
+{
+    if(!fd) {return false;}
+    if(g_inited) {ml_engine_wait_for_train();}
+
+    std::vector<std::pair<int32_t, MLNeuralPotential>> pots;
+    std::vector<std::pair<int32_t, MLVectorMLP>> vecs;
+    if(g_inited) {
+        for(int s = 0; s < ML_ENGINE_MAX_SLOTS; s++) {
+            const MLNeuralPotential &m = g_host_models_mirror(s);
+            if(m.valid != 0) {pots.push_back({(int32_t)s, m});}
+        }
+        if(g_vec_pools_inited) {
+            for(int s = 0; s < ML_ENGINE_MAX_VEC_SLOTS; s++) {
+                const MLVectorMLP &m = g_host_vec_mirror(s);
+                if(m.valid != 0) {vecs.push_back({(int32_t)s, m});}
+            }
+        }
+    }
+
+    uint64_t h = 14695981039346656037ULL;
+    for(const auto &kv : pots) {
+        h = ml_fnv1a_update(h, &kv.first, sizeof(int32_t));
+        h = ml_fnv1a_update(h, &kv.second, sizeof(MLNeuralPotential));
+    }
+    for(const auto &kv : vecs) {
+        h = ml_fnv1a_update(h, &kv.first, sizeof(int32_t));
+        h = ml_fnv1a_update(h, &kv.second, sizeof(MLVectorMLP));
+    }
+
+    MlRestartHeader hdr{ML_RESTART_MAGIC, ML_RESTART_VERSION, (int32_t)pots.size(), (int32_t)vecs.size(), h};
+    if(fwrite(&hdr, sizeof(hdr), 1, fd) != 1) {return false;}
+    for(const auto &kv : pots) {
+        if(fwrite(&kv.first, sizeof(int32_t), 1, fd) != 1) {return false;}
+        if(fwrite(&kv.second, sizeof(MLNeuralPotential), 1, fd) != 1) {return false;}
+    }
+    for(const auto &kv : vecs) {
+        if(fwrite(&kv.first, sizeof(int32_t), 1, fd) != 1) {return false;}
+        if(fwrite(&kv.second, sizeof(MLVectorMLP), 1, fd) != 1) {return false;}
+    }
+    return true;
+}
+
+bool ml_engine_load_state(FILE *fd)
+{
+    if(!fd) {return false;}
+    MlRestartHeader hdr{};
+    if(fread(&hdr, sizeof(hdr), 1, fd) != 1) {return false;}
+    if(hdr.magic != ML_RESTART_MAGIC || hdr.version != ML_RESTART_VERSION) {return false;}
+    if(hdr.n_pot < 0 || hdr.n_pot > ML_ENGINE_MAX_SLOTS ||
+       hdr.n_vec < 0 || hdr.n_vec > ML_ENGINE_MAX_VEC_SLOTS) {return false;}
+
+    std::vector<std::pair<int32_t, MLNeuralPotential>> pots((size_t)hdr.n_pot);
+    std::vector<std::pair<int32_t, MLVectorMLP>> vecs((size_t)hdr.n_vec);
+    uint64_t h = 14695981039346656037ULL;
+    for(int i = 0; i < hdr.n_pot; i++) {
+        if(fread(&pots[i].first, sizeof(int32_t), 1, fd) != 1) {return false;}
+        if(fread(&pots[i].second, sizeof(MLNeuralPotential), 1, fd) != 1) {return false;}
+        if(pots[i].first < 0 || pots[i].first >= ML_ENGINE_MAX_SLOTS) {return false;}
+        h = ml_fnv1a_update(h, &pots[i].first, sizeof(int32_t));
+        h = ml_fnv1a_update(h, &pots[i].second, sizeof(MLNeuralPotential));
+    }
+    for(int i = 0; i < hdr.n_vec; i++) {
+        if(fread(&vecs[i].first, sizeof(int32_t), 1, fd) != 1) {return false;}
+        if(fread(&vecs[i].second, sizeof(MLVectorMLP), 1, fd) != 1) {return false;}
+        if(vecs[i].first < 0 || vecs[i].first >= ML_ENGINE_MAX_VEC_SLOTS) {return false;}
+        if(vecs[i].second.d_in < 1 || vecs[i].second.d_in > ML_VEC_MAX_IN ||
+           vecs[i].second.d_out < 1 || vecs[i].second.d_out > ML_VEC_MAX_OUT) {return false;}
+        h = ml_fnv1a_update(h, &vecs[i].first, sizeof(int32_t));
+        h = ml_fnv1a_update(h, &vecs[i].second, sizeof(MLVectorMLP));
+    }
+    if(h != hdr.fnv1a_hash) {return false;} /* fail-closed on checksum mismatch (prior state untouched) */
+
+    /* Quiesce BOTH primary and training streams and replace ALL published & transient state
+     * atomically (Codex P0-2): omitted slots are invalidated so stale models never survive. */
+    if(!g_inited) {ml_engine_init();}
+    ExecSpace().fence();
+    if(g_train_space) {g_train_space->fence();}
+    g_job_inflight = false;
+    g_job_completed_sync = false;
+    g_pending_slot = -1;
+    g_loaded_task_id = 0;
+    g_loaded_n_use = 0;
+    g_loaded_vec_task_id = 0;
+    g_loaded_vec_n_use = 0;
+    for(int s = 0; s < ML_ENGINE_MAX_SLOTS; s++) {
+        g_queued_tasks[s].valid = false;
+        g_queued_tasks[s].is_continuation = false;
+        g_cand_initialized[s] = 0;
+        g_cand_task_id[s] = 0;
+        MLNeuralPotential empty_p{};
+        empty_p.valid = 0;
+        empty_p.r_scale = 1.0;
+        empty_p.a_scale = 1.0;
+        g_host_models_mirror(s) = empty_p;
+    }
+    for(const auto &kv : pots) {g_host_models_mirror(kv.first) = kv.second;}
+    if(g_train_space) {
+        Kokkos::deep_copy(*g_train_space, g_dev_published, g_host_models_mirror);
+        for(int s = 0; s < ML_ENGINE_MAX_SLOTS; s++) {
+            Kokkos::deep_copy(*g_train_space,
+                              Kokkos::subview(g_dev_models, s, g_active_buf[s]),
+                              Kokkos::subview(g_host_models_mirror, s));
+        }
+    } else {
+        Kokkos::deep_copy(g_dev_published, g_host_models_mirror);
+        for(int s = 0; s < ML_ENGINE_MAX_SLOTS; s++) {
+            Kokkos::deep_copy(Kokkos::subview(g_dev_models, s, g_active_buf[s]),
+                              Kokkos::subview(g_host_models_mirror, s));
+        }
+    }
+
+    for(int s = 0; s < ML_ENGINE_MAX_VEC_SLOTS; s++) {
+        g_queued_vec_tasks[s].valid = false;
+        g_queued_vec_tasks[s].is_continuation = false;
+        g_vec_cand_initialized[s] = 0;
+        g_vec_cand_task_id[s] = 0;
+    }
+    if(hdr.n_vec > 0 || g_vec_pools_inited) {
+        ml_engine_init_vec_pools();
+        for(int s = 0; s < ML_ENGINE_MAX_VEC_SLOTS; s++) {
+            MLVectorMLP empty_v{};
+            empty_v.valid = 0;
+            g_host_vec_mirror(s) = empty_v;
+        }
+        for(const auto &kv : vecs) {g_host_vec_mirror(kv.first) = kv.second;}
+        if(g_train_space) {
+            Kokkos::deep_copy(*g_train_space, g_dev_vec_published, g_host_vec_mirror);
+            for(int s = 0; s < ML_ENGINE_MAX_VEC_SLOTS; s++) {
+                Kokkos::deep_copy(*g_train_space,
+                                  Kokkos::subview(g_dev_vec_models, s, g_active_vec_buf[s]),
+                                  Kokkos::subview(g_host_vec_mirror, s));
+            }
+        } else {
+            Kokkos::deep_copy(g_dev_vec_published, g_host_vec_mirror);
+            for(int s = 0; s < ML_ENGINE_MAX_VEC_SLOTS; s++) {
+                Kokkos::deep_copy(Kokkos::subview(g_dev_vec_models, s, g_active_vec_buf[s]),
+                                  Kokkos::subview(g_host_vec_mirror, s));
+            }
+        }
+    }
+    if(g_train_space) {g_train_space->fence();}
     return true;
 }
 

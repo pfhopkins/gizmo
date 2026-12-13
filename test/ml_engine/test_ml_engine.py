@@ -324,6 +324,76 @@ int main(int argc, char **argv)
         }
     }
 
+    /* 9. Restart serialization round-trip (rank 0 saves -> rank 1 loads + prediction parity + corruption rejection) */
+    const char *ckpt_path = "ml_engine_state.bin";
+    double ref_pred_p[3] = {0,0,0};
+    double ref_pred_v[2] = {0,0};
+    const double test_u[3] = {0.25, -0.35, 0.15};
+    const double test_x[4] = {0.3, -0.2, 0.1, -0.4};
+    if(ThisTask == 0 && local_rc == 0) {
+        MLNeuralPotential mp0{};
+        MLVectorMLP mv0{};
+        if(ml_engine_get_active_model_host(0, mp0) && ml_engine_get_active_vector_host(0, mv0)) {
+            double phi_tmp = 0.0;
+            mp0.eval_phi_grad_u(test_u, phi_tmp, ref_pred_p);
+            mv0.eval_dev(test_x, ref_pred_v);
+        }
+        FILE *fd = fopen(ckpt_path, "wb");
+        bool ok_s = fd && ml_engine_save_state(fd);
+        if(fd) {fclose(fd);}
+        if(!ok_s) {local_rc = 13;}
+    }
+    MPI_Bcast(ref_pred_p, 3, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+    MPI_Bcast(ref_pred_v, 2, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+    MPI_Barrier(MPI_COMM_WORLD);
+    if(ThisTask != 0 && local_rc == 0) {
+        FILE *fd = fopen(ckpt_path, "rb");
+        bool ok_l = fd && ml_engine_load_state(fd);
+        if(fd) {fclose(fd);}
+        MLNeuralPotential rp{};
+        MLVectorMLP rv{};
+        bool has_p = ok_l && ml_engine_get_active_model_host(0, rp);
+        bool has_v = ok_l && ml_engine_get_active_vector_host(0, rv);
+        /* Verify host AND device published predictions match rank 0 bit-for-bit (Codex P1-5) */
+        double gp[3] = {0,0,0}, gd[3] = {0,0,0}, yv[2] = {0,0}, phi_tmp = 0.0;
+        if(has_p) {rp.eval_phi_grad_u(test_u, phi_tmp, gp);}
+        if(has_v) {rv.eval_dev(test_x, yv);}
+        int abuf_r = -1;
+        auto dev_pub_r = ml_engine_get_active_models_device(abuf_r);
+        auto h_pub_r = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), dev_pub_r);
+        if(h_pub_r(0).valid) {h_pub_r(0).eval_phi_grad_u(test_u, phi_tmp, gd);}
+        const double pred_err = fabs(gp[0]-ref_pred_p[0]) + fabs(gp[1]-ref_pred_p[1]) + fabs(gp[2]-ref_pred_p[2])
+                              + fabs(gd[0]-ref_pred_p[0]) + fabs(gd[1]-ref_pred_p[1]) + fabs(gd[2]-ref_pred_p[2])
+                              + fabs(yv[0]-ref_pred_v[0]) + fabs(yv[1]-ref_pred_v[1]);
+
+        /* Verify 1-byte corruption is rejected fail-closed AND preserves prior loaded state */
+        FILE *fc = fopen(ckpt_path, "r+b");
+        bool corrupt_rejected = false;
+        if(fc) {
+            fseek(fc, 32, SEEK_SET);
+            int b = fgetc(fc);
+            if(b != EOF) {
+                fseek(fc, 32, SEEK_SET);
+                fputc(b ^ 0xFF, fc);
+            }
+            fclose(fc);
+            FILE *fr = fopen(ckpt_path, "rb");
+            corrupt_rejected = (fr != nullptr) && !ml_engine_load_state(fr);
+            if(fr) {fclose(fr);}
+        }
+        MLNeuralPotential rp_after{};
+        bool state_preserved = ml_engine_get_active_model_host(0, rp_after) && rp_after.generation == rp.generation;
+        double f_ms = 0.0, s_ms = 0.0;
+        ml_engine_get_cost_model_ms(f_ms, s_ms);
+        printf("RESTART_IO ok_l=%d has_p=%d(gen=%d) has_v=%d(d=%dx%d) pred_err=%.2e corrupt_rej=%d preserved=%d cost_ms=(%.3f,%.3f)\n",
+               ok_l ? 1 : 0, has_p ? 1 : 0, rp.generation, has_v ? 1 : 0, rv.d_in, rv.d_out,
+               pred_err, corrupt_rejected ? 1 : 0, state_preserved ? 1 : 0, f_ms, s_ms);
+        if(!ok_l || !has_p || rp.generation != 2 || !has_v || rv.d_in != 4 || rv.d_out != 2 ||
+           !(pred_err < 1e-13) || !corrupt_rejected || !state_preserved) {
+            local_rc = 14;
+        }
+    }
+
     int global_rc = 0;
     MPI_Allreduce(&local_rc, &global_rc, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     ml_engine_finalize();
@@ -395,6 +465,8 @@ def test_ml_engine_autodiff_and_async_training():
         assert "BUDGET_REFUSE tiny_disp=0" in r_run.stdout
         assert "IDLE_SCHED disp=2 vec_done=1(@1) pot_done=1(@2)" in r_run.stdout
         assert "RANK_SYNC rank=1 gen=1 ok=1" in r_run.stdout
+        assert "RESTART_IO ok_l=1 has_p=1(gen=2) has_v=1(d=4x2)" in r_run.stdout
+        assert "corrupt_rej=1 preserved=1" in r_run.stdout
         assert "idle_disp=" in r_run.stdout and "idle_disp=0" not in r_run.stdout
         assert "budget_skips=1" in r_run.stdout
     finally:

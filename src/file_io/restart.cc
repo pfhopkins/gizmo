@@ -17,6 +17,9 @@
 #include "../gravity/let_data.h"
 #include "../gravity/gpu_peano_walk.h"
 #include "../mesh/mode_b_local_walker.h"
+#ifdef ML_NEURAL_POTENTIAL
+#include "../ml/ml_engine.h"
+#endif
 
 static FILE *fd;
 
@@ -737,6 +740,32 @@ void restart(int modus)
 		  mode_b_host_tree_build();
 		}
 	    }
+
+#ifdef ML_NEURAL_POTENTIAL
+          if(fd && !gizmo_bad_stop_requested())
+            {
+              if(modus == 0)
+                {
+                  if(!ml_engine_save_state(fd))
+                    {
+                      gizmo_request_bad_stop(7885, "restart: failed to write ML_ENGINE state", __FILE__, __LINE__, __FUNCTION__);
+                    }
+                }
+              else
+                {
+                  /* Backward-compatible optional ML tail: older restart files end at EOF here. */
+                  const int peek_c = fgetc(fd);
+                  if(peek_c != EOF)
+                    {
+                      ungetc(peek_c, fd);
+                      if(!ml_engine_load_state(fd))
+                        {
+                          gizmo_request_bad_stop(7886, "restart: corrupted or incompatible ML_ENGINE state", __FILE__, __LINE__, __FUNCTION__);
+                        }
+                    }
+                }
+            }
+#endif
 
 	finish_turn:
 	  if(fd) {fclose(fd);}   /* fd is NULL on the 7870/7878 open-failure path */

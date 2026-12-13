@@ -18,6 +18,7 @@
 
 #include <math.h>
 #include <stdint.h>
+#include <stdio.h>
 #ifndef KOKKOS_INLINE_FUNCTION
 #define KOKKOS_INLINE_FUNCTION inline
 #endif
@@ -384,6 +385,15 @@ void ml_engine_wait_for_train(void);
 /* Install an externally synchronized (e.g. MPI_Bcast'd) published model into slot_id on both
  * host mirror and device published view without blocking the primary stream. */
 void ml_engine_install_broadcast_model(int slot_id, const MLNeuralPotential &model);
+
+/* Versioned checksummed binary serialization of all valid published potential & vector models
+ * for GIZMO restart continuity (fail-closed on magic/version/checksum mismatch). */
+bool ml_engine_save_state(FILE *fd);
+bool ml_engine_load_state(FILE *fd);
+
+/* Override/inspect conservative idle-budget cost model parameters (ms). */
+void ml_engine_set_cost_model_ms(double fixed_ms, double step_ms);
+void ml_engine_get_cost_model_ms(double &fixed_ms, double &step_ms);
 
 /* Read-only access to the currently published active model slot on host or device. */
 bool ml_engine_get_active_model_host(int slot_id, MLNeuralPotential &out);

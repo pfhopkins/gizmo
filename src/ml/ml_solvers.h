@@ -73,6 +73,35 @@ static void ml_min_image_dev(const double a[3], const double b[3],
     ml_wrap_3d_dev(out[0], out[1], out[2], g);
 }
 
+/* Exact 3D Rodrigues rotation of vector v by angle vector theta = omega * dt:
+ *   v_rot = v cos|theta| + (k x v) sin|theta| + k (k . v) (1 - cos|theta|)
+ * Used for co-rotating frame potential evaluation (eliminates rotating m=2 bar damping). */
+KOKKOS_INLINE_FUNCTION
+static void ml_rodrigues_rotate_dev(const double omega[3], double dt,
+                                    const double v[3], double out[3])
+{
+    const double vx = v[0], vy = v[1], vz = v[2]; /* snapshot for in-place aliasing safety */
+    const double tx = omega[0] * dt, ty = omega[1] * dt, tz = omega[2] * dt;
+    const double th2 = tx * tx + ty * ty + tz * tz;
+    if(th2 < 1.0e-24) {
+        out[0] = vx + (ty * vz - tz * vy);
+        out[1] = vy + (tz * vx - tx * vz);
+        out[2] = vz + (tx * vy - ty * vx);
+        return;
+    }
+    const double th = sqrt(th2);
+    const double inv_th = 1.0 / th;
+    const double kx = tx * inv_th, ky = ty * inv_th, kz = tz * inv_th;
+    const double c = cos(th), s = sin(th), omc = 1.0 - c;
+    const double kdv = kx * vx + ky * vy + kz * vz;
+    const double cx = ky * vz - kz * vy;
+    const double cy = kz * vx - kx * vz;
+    const double cz = kx * vy - ky * vx;
+    out[0] = vx * c + cx * s + kx * kdv * omc;
+    out[1] = vy * c + cy * s + ky * kdv * omc;
+    out[2] = vz * c + cz * s + kz * kdv * omc;
+}
+
 /* Undersized-team-safe OpenMP parallel merge-sort (fixes Codex Stage-0 P0-5):
  * uses parallel-for over logical chunks 0..nthr-1 so every chunk is guaranteed
  * sorted even if the OpenMP runtime grants fewer workers than requested. */

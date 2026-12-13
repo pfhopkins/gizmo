@@ -4743,7 +4743,9 @@ void gizmo_kokkos_finalize(void)
 #if defined(ML_SHARED_FIELD_PATCHES) || defined(ML_SFP_SPARSE_POISSON) || defined(ML_DEEP_ORBIT) || defined(ML_NEURAL_POTENTIAL) || defined(ML_NBODY_ACCELERATION)
     {
         extern void ml_engine_release_device_pools(void);
+        extern void ml_halo_surrogate_release_device_pools(void);
         ml_engine_release_device_pools();
+        ml_halo_surrogate_release_device_pools();
     }
 #endif
 #ifdef ML_SHARED_FIELD_PATCHES
