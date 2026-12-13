@@ -4709,9 +4709,6 @@ void chimes_update_gas_vars(int target, struct particle_data *pp, struct gas_cel
   ChimesGasVars[target].divVel = (ChimesFloat) fabs(ChimesGasVars[target].divVel);
 
 #ifndef COOLING_OPERATOR_SPLIT
-#ifdef TRANSPORT_SUBCYCLE_COOLING
-        const double saved_dtu_subcycle = cell[i].DtInternalEnergy;
-#endif
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
   ChimesGasVars[target].constant_heating_rate = 0.0;
   if(cell[target].CoolingIsOperatorSplitThisTimestep==0) {
