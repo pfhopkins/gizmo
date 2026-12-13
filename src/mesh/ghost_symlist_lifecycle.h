@@ -368,10 +368,10 @@ static inline void gizmo_gradients_refresh_symlist(double safety, double search_
    RT source injection run in between and must see only local particles. */
 static inline void gizmo_hydro_cleanup_symlist_and_ghosts(void)
 {
-    gpu_ngb_list_free(&gizmo_sym_neighbor_list_device);   /* only the hydro pass's device consumers read it; the sub-steps read the host list */
 #ifdef TRANSPORT_SUBCYCLE
-    if(transport_subcycle_keep_topology()) {return;}   /* the transport sub-steps take the list and the pool over */
+    if(transport_subcycle_keep_topology()) {return;}   /* the transport sub-steps take the list, device CSR, and pool over */
 #endif
+    gpu_ngb_list_free(&gizmo_sym_neighbor_list_device);
     gizmo_sym_neighbor_list_free();
     ghost_exchange_cleanup();
 }

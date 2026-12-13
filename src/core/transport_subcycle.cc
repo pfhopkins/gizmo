@@ -67,7 +67,7 @@ extern int  transport_level_tdt_pack_device(const int *, char *, int, size_t);
 extern int  transport_level_tdt_unpack_device(const int *, const char *, int, size_t, const int *, int);
 extern int  transport_level_stride_pack_device(const int *, char *, int, size_t);
 extern int  transport_level_stride_unpack_device(const int *, const char *, int, size_t, const int *, int);
-extern int transport_level_gpu_begin(const int *, const int64_t *, const int *, int, int64_t, int);
+extern int transport_level_gpu_begin(const int *, const int64_t *, const int *, int, int64_t, int, const struct gpu_neighbor_list_t *);
 extern int transport_level_gpu_needs(int, int *);
 extern int transport_level_gpu_copy_steps(double *, double *);
 extern int transport_level_gpu_init_strides(int, int, int);
@@ -228,6 +228,16 @@ int transport_subcycle_keep_topology(void)
     g_kept_topology.num_local = NumPart; g_kept_topology.num_gas_local = N_gas;
     ghost_exchange_topology_stamp(&g_kept_topology.identity_epoch, &g_kept_topology.eligibility_epoch);
     g_kept_topology.kept = 1;
+    /* Keep the hydro corridor's device CSR (DeviceSpace neighbors[]) alive across the short
+     * hydro -> transport_subcycle gap so transport_level_gpu_begin() can D2D-copy it in HBM
+     * instead of re-uploading tens of MB over PCIe; drop immediately if mismatched or oversized. */
+    if(gizmo_sym_neighbor_list_device.neighbors != NULL) {
+        const size_t dev_ngb_bytes = (size_t)(gizmo_sym_neighbor_list_device.total_pairs > 0 ? gizmo_sym_neighbor_list_device.total_pairs : 0) * sizeof(int);
+        const int match = (gizmo_sym_neighbor_list_device.num_active == gizmo_sym_num_active
+                           && gizmo_sym_neighbor_list_device.total_pairs == gizmo_sym_neighbor_list.total_pairs
+                           && dev_ngb_bytes <= (256ULL * 1024ULL * 1024ULL)) ? 1 : 0;
+        if(!match) {gpu_ngb_list_free(&gizmo_sym_neighbor_list_device);}
+    }
     return 1;
 }
 
@@ -371,6 +381,7 @@ static int transport_subcycle_reuse_kept_topology(void)
         }
         int new_n_act = gizmo_sym_num_active;
         if(need_local_prune) {
+            gpu_ngb_list_free(&gizmo_sym_neighbor_list_device);   /* host compaction invalidates the parked device CSR */
             const int old_n_act = gizmo_sym_num_active;
             const int64_t old_pairs = gizmo_sym_neighbor_list.total_pairs;
             new_n_act = 0;
@@ -433,11 +444,12 @@ void transport_subcycle_prepare_topology(void)
     {
         if(gizmo_controlled_stop_local_reason() != NULL) {return;}
         const double gsl_safety = gizmo_ghost_safety_factor();
-        gizmo_gradients_prep_symlist(gsl_safety, gsl_safety, false, 0, NULL);   /* the sub-steps read only the host list */
+        gizmo_gradients_prep_symlist(gsl_safety, gsl_safety, false, 0, &gizmo_sym_neighbor_list_device);
     }
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
     if(gizmo_controlled_stop_local_reason() == NULL) {transport_level_assign();}
 #endif
+    gpu_ngb_list_free(&gizmo_sym_neighbor_list_device);   /* consumed by transport_level_assign (or unused when cell levels off) */
 #if defined(TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE) || defined(TRANSPORT_SUBCYCLE_CELL_LEVELS)
     transport_subcycle_gpu_finish_setup();
 #endif
@@ -1330,7 +1342,9 @@ static void transport_level_assign(void)
     const int64_t n_pairs = gizmo_sym_neighbor_list.total_pairs;
     int gpu_levels = transport_level_gpu_begin(gizmo_sym_active_indices,
         gizmo_sym_neighbor_list.offsets, gizmo_sym_neighbor_list.neighbors, n_rows, n_pairs,
-        IMAX(NumPart, ghost_get_num_local() + ghost_get_num_ghosts()));
+        IMAX(NumPart, ghost_get_num_local() + ghost_get_num_ghosts()),
+        &gizmo_sym_neighbor_list_device);
+    gpu_ngb_list_free(&gizmo_sym_neighbor_list_device);
     std::vector<double> own_step, hydro_dt;
     if(!gpu_levels) {
         own_step.resize((size_t)n_rows);

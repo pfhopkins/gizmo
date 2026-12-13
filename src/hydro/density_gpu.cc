@@ -4415,7 +4415,8 @@ static int transport_level_gpu_error(const char *reason)
 }
 
 int transport_level_gpu_begin(const int *active, const int64_t *offsets, const int *neighbors,
-                              int rows, int64_t pairs, int slots)
+                              int rows, int64_t pairs, int slots,
+                              const struct gpu_neighbor_list_t *dev_csr)
 {
     hydro_substep_dev_cache_clear_uploaded_csr();
     const bool hbm_discrete = !gizmo_gpu_memory_is_host_coherent();
@@ -4521,16 +4522,45 @@ int transport_level_gpu_begin(const int *active, const int64_t *offsets, const i
         transport_level_gpu_end(nullptr, 0);
         return 0;
     }
-    const struct gizmo_gpu_copy_region regions[] = {
-        {g_substep_dev_active, active, row_int},
-        {g_substep_dev_offsets, offsets, offset_bytes},
-        {g_substep_dev_neighbors, neighbors, (size_t)pairs * sizeof(int)},
-        {g_level_device.send_slots, send_slots, send_bytes}
-    };
-    const int n_regions = sends > 0 ? 4 : 3;
-    if(!gizmo_gpu_copy_to_device_staged_batch(regions, n_regions)) {
-        transport_level_gpu_end(nullptr, 0);
-        return 0;
+    const bool have_dev_neighbors = (dev_csr != nullptr
+                                     && dev_csr->neighbors != nullptr
+                                     && dev_csr->num_active == rows
+                                     && dev_csr->total_pairs == pairs
+                                     && pairs > 0);
+    if(have_dev_neighbors) {
+        const struct gizmo_gpu_copy_region regions[] = {
+            {g_substep_dev_active, active, row_int},
+            {g_substep_dev_offsets, offsets, offset_bytes},
+            {g_level_device.send_slots, send_slots, send_bytes}
+        };
+        const int n_regions = sends > 0 ? 3 : 2;
+        if(!gizmo_gpu_copy_to_device_staged_batch(regions, n_regions)) {
+            transport_level_gpu_end(nullptr, 0);
+            return 0;
+        }
+        try {
+            Kokkos::DefaultExecutionSpace exec_d2d;
+            using DevInt  = Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+            using DevCInt = Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+            Kokkos::deep_copy(exec_d2d, DevInt(g_substep_dev_neighbors, (size_t)pairs), DevCInt(dev_csr->neighbors, (size_t)pairs));
+            exec_d2d.fence("tsub_level_csr_d2d");
+        } catch(...) {
+            transport_level_gpu_error("transport level CSR D2D copy failed");
+            transport_level_gpu_end(nullptr, 0);
+            return 0;
+        }
+    } else {
+        const struct gizmo_gpu_copy_region regions[] = {
+            {g_substep_dev_active, active, row_int},
+            {g_substep_dev_offsets, offsets, offset_bytes},
+            {g_substep_dev_neighbors, neighbors, (size_t)pairs * sizeof(int)},
+            {g_level_device.send_slots, send_slots, send_bytes}
+        };
+        const int n_regions = sends > 0 ? 4 : 3;
+        if(!gizmo_gpu_copy_to_device_staged_batch(regions, n_regions)) {
+            transport_level_gpu_end(nullptr, 0);
+            return 0;
+        }
     }
     g_transport_setup_pending = false;  /* The CSR upload drained any Tier-2 unpack. */
     ghost_plan_device_recv_fenced();
