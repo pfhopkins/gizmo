@@ -1059,6 +1059,69 @@ def test_regime10_adaptive_gas_softening_in_dense_star_cluster(tmp_path):
     assert dp_gas < 0.005, f"Regime 10 AGS gas momentum drift too large: {dp_gas:.3e}"
 
 
+def test_regime11_softening_halo_surrogate_dense_cluster(collisionless_bins, tmp_path):
+    """Regime 11 (Row #4b FIRE-big 0.2h..4h softening-halo gap): Dense 6,000-star Plummer cluster
+    with softening h_soft = 0.25 (r_50 ~ 2.4*h_soft) so thousands of cluster-halo stars sit inside
+    [0.25*h_soft, 4.5*h_soft] where L0 (0.2h) is too small and S1 (>=2h) legitimately clump-vetoes.
+    Verifies live MLHaloSurrogate activation (halo_acc > 0, halo_saved > 0) and exact parity."""
+    base_bin, union_bin = collisionless_bins
+    rng = np.random.default_rng(1011)
+    x_c, v_c, m_c = _sample_plummer(6000, 1.0, 0.45, rng)
+    ctr = np.array([50.0, 50.0, 50.0])
+    ic = tmp_path / "r11_ics.hdf5"
+    _write_ic(ic, 100.0, {
+        4: {"Coordinates": x_c + ctr, "Velocities": v_c, "Masses": m_c},
+    })
+
+    walls, outs = {}, {}
+    for tag, bpath in [("base", base_bin), ("union", union_bin)]:
+        od = tmp_path / f"out_{tag}"
+        od.mkdir()
+        pf = tmp_path / f"r11_{tag}.params"
+        _write_nbody_params(pf, tmp_path / "r11_ics", od, 100.0, 0.003, 0.0015, 0.001,
+                            soft4=0.25, err_int=0.015)
+        wall, out = _run_gizmo(bpath, pf, tmp_path, nproc=2, timeout=180)
+        walls[tag] = wall
+        outs[tag] = out
+
+    m_halo_all = re.findall(r"halo\(acc=(\d+) rej=(\d+) saved=(\d+)\)", outs["union"])
+    assert len(m_halo_all) > 0, f"Regime 11: missing halo summary telemetry:\n{outs['union'][-1200:]}"
+    h_acc, h_rej, h_saved = [int(x) for x in m_halo_all[-1]]
+    assert h_acc > 0 and h_saved > 0, (
+        f"Regime 11: expected accepted MLHaloSurrogate patches & saved walks, got acc={h_acc} rej={h_rej} saved={h_saved}:\n"
+        f"{outs['union'][-1200:]}"
+    )
+
+    sb_path = sorted(glob.glob(str(tmp_path / "out_base/snapshot_*.hdf5")))[-1]
+    su_path = sorted(glob.glob(str(tmp_path / "out_union/snapshot_*.hdf5")))[-1]
+    with h5py.File(sb_path, "r") as fb, h5py.File(su_path, "r") as fu:
+        idb = fb["PartType4/ParticleIDs"][:]
+        idu = fu["PartType4/ParticleIDs"][:]
+        ob, ou = np.argsort(idb), np.argsort(idu)
+        assert np.array_equal(idb[ob], idu[ou])
+        pb, pu = fb["PartType4/Coordinates"][:][ob], fu["PartType4/Coordinates"][:][ou]
+        vb, vu = fb["PartType4/Velocities"][:][ob], fu["PartType4/Velocities"][:][ou]
+        mb = fb["PartType4/Masses"][:][ob]
+    r50_b = float(np.median(np.linalg.norm(pb - np.median(pb, axis=0), axis=1)))
+    r50_u = float(np.median(np.linalg.norm(pu - np.median(pu, axis=0), axis=1)))
+    dr50 = abs(r50_u - r50_b) / max(r50_b, 1e-30)
+    ke_b = 0.5 * float(np.sum(mb * np.sum(vb ** 2, axis=1)))
+    ke_u = 0.5 * float(np.sum(mb * np.sum(vu ** 2, axis=1)))
+    dke = abs(ke_u - ke_b) / max(ke_b, 1e-30)
+    v_sig = max(float(np.sqrt(np.mean(np.sum(vb ** 2, axis=1)))), 1.0)
+    dv_med = float(np.median(np.linalg.norm(vu - vb, axis=1))) / v_sig
+    dp = float(np.linalg.norm(np.sum(mb[:, None] * (vu - vb), axis=0))) / max(float(np.sum(mb)) * v_sig, 1e-30)
+    print(
+        f"\n[Regime 11 SOFTENING_HALO] BASE={walls['base']:.2f}s UNION={walls['union']:.2f}s "
+        f"halo(acc={h_acc} rej={h_rej} saved={h_saved}) dr50={dr50:.3e} dKE/KE={dke:.3e} "
+        f"|dv|_med/v={dv_med:.3e} |dP|/(Mv)={dp:.3e}"
+    )
+    assert dr50 < 0.01, f"Regime 11 halo dr50 too large: {dr50:.3e}"
+    assert dke < 0.01, f"Regime 11 halo dKE/KE too large: {dke:.3e}"
+    assert dv_med < 0.01, f"Regime 11 halo |dv|_med/v too large: {dv_med:.3e}"
+    assert dp < 0.01, f"Regime 11 halo momentum drift too large: {dp:.3e}"
+
+
 def test_regime12_rotating_bar_corotating_frame(collisionless_bins, tmp_path):
     """Regime 12 (Row #5 rotating bar): Self-gravitating rotating m=2 triaxial bar (b/a=0.45,
     c/a=0.35, pattern speed Omega_p around z) embedded in a spherical DM halo on 2 MPI ranks.

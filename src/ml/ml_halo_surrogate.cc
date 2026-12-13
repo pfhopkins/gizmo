@@ -97,8 +97,9 @@ bool ml_halo_surrogate_fit_and_validate(const MLHaloSample *h_samples, int n_fit
         a_med_scale   = std::max(amags[n_fit / 2], 1.0e-30);
         phi_med_scale = std::max(pmags[n_fit / 2], 1.0e-30);
     }
+    const bool   has_phi = (phi_med_scale > 1.0e-20);
     const double a_floor = 0.05 * a_med_scale;
-    const double p_floor = 0.05 * phi_med_scale;
+    const double p_floor = has_phi ? (0.05 * phi_med_scale) : 1.0;
 
     /* Ensure persistent device + pinned-host pools */
     g_dev_samples.ensure(n_tot, "ml_halo_samples_d", "ml_halo_samples_h");
@@ -164,7 +165,7 @@ bool ml_halo_surrogate_fit_and_validate(const MLHaloSample *h_samples, int n_fit
                     const double pmag = fabs(phi_t);
                     const double pref = (pmag > p_floor) ? pmag : p_floor;
                     meta[2] = sw / (aref * aref);
-                    meta[3] = 0.25 * sw / (pref * pref);
+                    meta[3] = has_phi ? (0.25 * sw / (pref * pref)) : 0.0;
                     meta[4] = ax_t; meta[5] = ay_t; meta[6] = az_t; meta[7] = phi_t;
                 }
             });
@@ -262,7 +263,7 @@ bool ml_halo_surrogate_fit_and_validate(const MLHaloSample *h_samples, int n_fit
             const double amag = sqrt(s.a[0]*s.a[0] + s.a[1]*s.a[1] + s.a[2]*s.a[2]);
             const double ea = sqrt(rx*rx + ry*ry + rz*rz) / ((amag > a_floor) ? amag : a_floor);
             const double pmag = fabs(s.phi);
-            const double ep = fabs(phi_p - s.phi) / ((pmag > p_floor) ? pmag : p_floor);
+            const double ep = has_phi ? (fabs(phi_p - s.phi) / ((pmag > p_floor) ? pmag : p_floor)) : 0.0;
             if(!isfinite(ea) || !isfinite(ep)) {
                 Kokkos::atomic_store(&d_ok(1), 1);
                 d_ha(hk) = 1.0e30;
