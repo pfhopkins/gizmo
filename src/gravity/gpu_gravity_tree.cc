@@ -727,6 +727,7 @@ static struct gpu_gravity_tree_soa_t g_foreign_stage_soa = {0};
 static int g_foreign_stage_start = 0;
 static int g_foreign_stage_n = 0;
 static constexpr size_t GIZMO_FOREIGN_STAGE_RETAIN_CAP = 1024ULL * 1024ULL * 1024ULL;
+static constexpr size_t GIZMO_FOREIGN_STAGE_MAX_BYTES  = 1536ULL * 1024ULL * 1024ULL;
 
 /* SSOT layout for every foreign-written SoA field (matching gpu_mirror_publish_imported_batch
  * + GIZMO_TREE_MIRROR_PUT_MOMENTS_WITH field-for-field). When stage_soa != NULL, populates
@@ -866,7 +867,7 @@ extern "C" int gpu_gravity_tree_foreign_stage_begin(int foreign_start, int n_for
 
     size_t need_bytes = 0;
     if(!tree_soa_foreign_stage_layout_(foreign_start, n_foreign, NULL, &need_bytes, NULL, &soa_, MaxNodes, NULL, NULL, 48)
-       || need_bytes == 0) {return 0;}
+       || need_bytes == 0 || need_bytes > GIZMO_FOREIGN_STAGE_MAX_BYTES) {return 0;}
     if(need_bytes > g_foreign_stage_cap || !g_foreign_stage_host) {
         void *nb = malloc(need_bytes);
         if(!nb) {return 0;}
