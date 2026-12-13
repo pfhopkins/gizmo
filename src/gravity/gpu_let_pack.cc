@@ -35,7 +35,6 @@
 #include "forcetree.h"
 #include "gravtree_opening.h"
 #include "gravtree_moment_kernel.h"
-#include "gravtree_moment_sources.h"
 #include "gpu_gravity_tree.h"
 #include "gpu_peano_walk.h"
 #include "gpu_topology_build.h"
@@ -795,7 +794,7 @@ extern "C" int gpu_let_prepopulate_leaf_cache(int npart,
                                               unsigned char *host_wire_bytes_out,
                                               struct GpuLetSingletonMeta *host_meta_out)
 {
-#if (defined(RT_USE_GRAVTREE) || defined(SINK_PHOTONMOMENTUM) || defined(COSMIC_RAY_SUBGRID_LEBRON)) && !defined(GRAVTREE_SOURCE_LAZY_SUPPORTED)
+#if defined(RT_USE_GRAVTREE) || defined(SINK_PHOTONMOMENTUM) || defined(COSMIC_RAY_SUBGRID_LEBRON)
     (void) npart; (void) slot_stride; (void) kind_bytes; (void) sib_off; (void) next_off;
     (void) ti_build; (void) host_state_out; (void) host_wire_bytes_out; (void) host_meta_out;
     return 0;
@@ -908,34 +907,6 @@ extern "C" int gpu_let_prepopulate_leaf_cache(int npart,
 #endif
 #ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
                 for(int k = 0; k < 6; k++) { src.tidal_prevstep[k] = (double) pa->tidal_tensorps_prevstep.data[k]; }
-#endif
-#if defined(RT_USE_GRAVTREE) || defined(SINK_PHOTONMOMENTUM) || defined(COSMIC_RAY_SUBGRID_LEBRON)
-                {
-                    struct gravtree_source_inputs_t in;
-                    gravtree_fill_particle_source_inputs(p_idx, Pp, Cp, &in);
-#ifdef RT_USE_GRAVTREE
-                    if(in.rt_active) {
-                        for(int k = 0; k < N_RT_FREQ_BINS; k++) { src.src_lum[k] = (double) in.src_lum[k]; }
-#ifdef CHIMES_STELLAR_FLUXES
-                        for(int k = 0; k < CHIMES_LOCAL_UV_NBINS; k++) {
-                            src.src_lum_G0[k]  = in.src_lum_G0[k];
-                            src.src_lum_ion[k] = in.src_lum_ion[k];
-                        }
-#endif
-                    }
-#endif
-#ifdef SINK_PHOTONMOMENTUM
-                    if(in.bh_active) {
-                        src.bh_lum      = (double) in.bh_lum;
-                        src.bh_angle[0] = (double) in.bh_angle[0];
-                        src.bh_angle[1] = (double) in.bh_angle[1];
-                        src.bh_angle[2] = (double) in.bh_angle[2];
-                    }
-#endif
-#ifdef COSMIC_RAY_SUBGRID_LEBRON
-                    src.cr_inject = (double) in.cr_inject;
-#endif
-                }
 #endif
 
                 struct LETNodeWire w;
