@@ -1271,7 +1271,7 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
      * canonical HBM P[]/CellP[]; finalize ONLY the Mode-B tail slots marked in slot_needs_host_finalize. */
     const bool partial_dev = (aux.partial_finalized_on_device != 0);
     if (partial_dev) {
-        if ((int)aux.slot_needs_host_finalize.size() < N) { return 1; }
+        if (!aux.host_buffers_ready || (int)aux.slot_needs_host_finalize.size() < N) { return 1; }
         std::vector<int> tail_slots;
         for (int s = 0; s < N; s++) {
             if (aux.slot_needs_host_finalize[(size_t)s] != 0) { tail_slots.push_back(s); }
@@ -2055,6 +2055,7 @@ void density(void)
     aux.partial_finalized_on_device = 0;
     aux.device_finalize_failed     = 0;
     aux.host_buffers_ready         = 0;
+    aux.slot_needs_host_finalize.clear();
 
     /* (4) Single gas-only subgroup (design §1b). */
     std::vector<NlrSubgroup> subgroups = density_build_subgroups(

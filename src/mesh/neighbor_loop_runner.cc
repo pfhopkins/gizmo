@@ -10038,9 +10038,13 @@ static void nlr_mode_d_deferred_device_finalize(NlrIterDriver<Spec>& drv,
         const AccumData   *dev_accum   = (const AccumData *)   L.iter_slot_accum;
         const double      *dev_radius  = L.iter_slot_radius;
         const IterScratch *dev_scratch = (const IterScratch *) L.iter_slot_scratch;
+        bool any_tail = false;
+        for(int slot = 0; slot < n_all; slot++) {
+            if(tail_mask_host[(size_t) slot] != 0) { any_tail = true; break; }
+        }
         const int dev_wb_rc = Spec::apply_active_writeback_iterative_device(
             drv.args, drv.ctx, L.iter_slot_index, dev_accum, dev_radius, dev_scratch,
-            L.iter_keep, n_all);
+            any_tail ? L.iter_keep : nullptr, n_all);
         if(dev_wb_rc > 0) {
             for(int slot = 0; slot < n_all; slot++) {
                 if(tail_mask_host[(size_t) slot] == 0) { slot_state[(size_t) slot] = 2; }
