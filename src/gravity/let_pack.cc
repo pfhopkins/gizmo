@@ -1823,13 +1823,14 @@ static inline void let_wire_write_record(let_wire_writer &wr, const struct LETNo
 struct LETLeafCache {
     unsigned char *state;      /* [n]: 0=empty, 1=filling, 2=ready LEAF, 3=non-compact, 4=ready LEAF_PLAIN, 5=ready LEAF_RT */
     unsigned char *wire_bytes; /* [n * slot_stride]: pre-encoded compact leaf wire bytes (sibling/nextnode = LET_WIRE_EXIT) */
+    struct GpuLetSingletonMeta *singleton_meta; /* [n] optional GPU-populated metadata for single-particle internal nodes */
     size_t         slot_stride;
     size_t         kind_bytes[LET_WIRE_KIND_COUNT];
     size_t         sib_off[LET_WIRE_KIND_COUNT];
     size_t         next_off[LET_WIRE_KIND_COUNT];
     int            n;
 };
-static struct LETLeafCache g_let_leaf_cache = {NULL, NULL, 0, {0,0,0,0,0}, {0,0,0,0,0}, {0,0,0,0,0}, 0};
+static struct LETLeafCache g_let_leaf_cache = {NULL, NULL, NULL, 0, {0,0,0,0,0}, {0,0,0,0,0}, {0,0,0,0,0}, 0};
 
 static inline int let_leaf_cache_state_to_kind(unsigned char st)
 {
@@ -2532,19 +2533,33 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
         int p = Nodes[no].u.d.nextnode;
         if(p >= 0 && p < All.TreeParticleSlots)
         {
-            struct particle_data *pa = &P[p];
-            w->leaf_tag      = LET_LEAF_TAG_REAL_LEAF;
-            w->leaf_type     = pa->Type;
+            if(g_let_leaf_cache.singleton_meta && p < g_let_leaf_cache.n)
+            {
+                const struct GpuLetSingletonMeta &sm = g_let_leaf_cache.singleton_meta[p];
+                w->leaf_tag             = LET_LEAF_TAG_REAL_LEAF;
+                w->leaf_type            = sm.type;
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
-            w->leaf_id       = pa->ID;
+                w->leaf_id              = sm.leaf_id;
 #endif
-            w->leaf_force_softening = (MyFloat) ForceSoftening_KernelRadius(p);
-            w->leaf_ags_zeta = 0;
+                w->leaf_force_softening = sm.force_softening;
+                w->leaf_ags_zeta        = sm.ags_zeta;
+            }
+            else
+            {
+                struct particle_data *pa = &P[p];
+                w->leaf_tag      = LET_LEAF_TAG_REAL_LEAF;
+                w->leaf_type     = pa->Type;
+#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+                w->leaf_id       = pa->ID;
+#endif
+                w->leaf_force_softening = (MyFloat) ForceSoftening_KernelRadius(p);
+                w->leaf_ags_zeta = 0;
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS)
-            if(pa->Type == 0) { w->leaf_ags_zeta = (MyFloat) pa->AGS_zeta; }
+                if(pa->Type == 0) { w->leaf_ags_zeta = (MyFloat) pa->AGS_zeta; }
 #elif defined(ADAPTIVE_GRAVSOFT_FORALL)
-            w->leaf_ags_zeta = (MyFloat) pa->AGS_zeta;
+                w->leaf_ags_zeta = (MyFloat) pa->AGS_zeta;
 #endif
+            }
         }
         else
         {
@@ -5450,12 +5465,22 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         }
         if(lc_ok && max_leaf_rec_bytes > 0)
         {
+            const int want_gpu_prepop = (cache_npart >= 256
+                                         && gizmo_particle_storage_device_reads_in_place()
+                                         && gizmo_gpu_is_host_backend() == 0
+                                         && !gizmo_gpu_memory_is_host_coherent());
+            const size_t meta_bytes = want_gpu_prepop
+                ? gizmo_mymalloc_rounded_size((size_t) cache_npart * sizeof(struct GpuLetSingletonMeta)) : 0ULL;
             const size_t leaf_bytes = gizmo_mymalloc_rounded_size((size_t) cache_npart * sizeof(unsigned char))
-                                    + gizmo_mymalloc_rounded_size((size_t) cache_npart * max_leaf_rec_bytes);
+                                    + gizmo_mymalloc_rounded_size((size_t) cache_npart * max_leaf_rec_bytes)
+                                    + meta_bytes;
             if(leaf_bytes <= FreeBytes / 8 && gizmo_alloc_fits_this_rank(leaf_bytes, 2))
             {
                 g_let_leaf_cache.state       = (unsigned char *) mymalloc("LET_leaf_cstate", (size_t) cache_npart * sizeof(unsigned char));
                 g_let_leaf_cache.wire_bytes  = (unsigned char *) mymalloc("LET_leaf_cwire",  (size_t) cache_npart * max_leaf_rec_bytes);
+                g_let_leaf_cache.singleton_meta = want_gpu_prepop
+                    ? (struct GpuLetSingletonMeta *) mymalloc("LET_leaf_cmeta", (size_t) cache_npart * sizeof(struct GpuLetSingletonMeta))
+                    : NULL;
                 g_let_leaf_cache.slot_stride = max_leaf_rec_bytes;
                 for(int k = 0; k < LET_WIRE_KIND_COUNT; k++)
                 {
@@ -5464,19 +5489,35 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
                     g_let_leaf_cache.next_off[k]   = lc_next_off[k];
                 }
                 g_let_leaf_cache.n           = cache_npart;
-                const int use_omp_lc = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, cache_npart);
-                const size_t lc_chunk = 65536;
-                const size_t lc_nchunks = ((size_t) cache_npart + lc_chunk - 1) / lc_chunk;
+                int prepop_ok = 0;
+                if(want_gpu_prepop)
+                {
+                    prepop_ok = gpu_let_prepopulate_leaf_cache(
+                        cache_npart, max_leaf_rec_bytes, lc_kind_bytes, lc_sib_off, lc_next_off,
+                        (integertime) All.Ti_Current,
+                        g_let_leaf_cache.state, g_let_leaf_cache.wire_bytes, g_let_leaf_cache.singleton_meta);
+                }
+                if(!prepop_ok)
+                {
+                    if(g_let_leaf_cache.singleton_meta)
+                    {
+                        myfree(g_let_leaf_cache.singleton_meta);
+                        g_let_leaf_cache.singleton_meta = NULL;
+                    }
+                    const int use_omp_lc = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, cache_npart);
+                    const size_t lc_chunk = 65536;
+                    const size_t lc_nchunks = ((size_t) cache_npart + lc_chunk - 1) / lc_chunk;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(use_omp_lc)
 #endif
-                for(size_t ci = 0; ci < lc_nchunks; ci++)
-                {
-                    const size_t lo = ci * lc_chunk;
-                    const size_t hi = (lo + lc_chunk < (size_t) cache_npart) ? (lo + lc_chunk) : (size_t) cache_npart;
-                    memset(g_let_leaf_cache.state + lo, 0, hi - lo);
+                    for(size_t ci = 0; ci < lc_nchunks; ci++)
+                    {
+                        const size_t lo = ci * lc_chunk;
+                        const size_t hi = (lo + lc_chunk < (size_t) cache_npart) ? (lo + lc_chunk) : (size_t) cache_npart;
+                        memset(g_let_leaf_cache.state + lo, 0, hi - lo);
+                    }
+                    (void) use_omp_lc;
                 }
-                (void) use_omp_lc;
                 leaf_cache_alloc = 1;
             }
         }
@@ -5813,9 +5854,10 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
 #endif
     if(leaf_cache_alloc)
     {
+        if(g_let_leaf_cache.singleton_meta) {myfree(g_let_leaf_cache.singleton_meta);}
         myfree(g_let_leaf_cache.wire_bytes);
         myfree(g_let_leaf_cache.state);
-        g_let_leaf_cache = {NULL, NULL, 0, {0,0,0,0,0}, {0,0,0,0,0}, {0,0,0,0,0}, 0};
+        g_let_leaf_cache = {NULL, NULL, NULL, 0, {0,0,0,0,0}, {0,0,0,0,0}, {0,0,0,0,0}, 0};
     }
 
     /* The full records and the encoder's buffers are needed only while packing. */

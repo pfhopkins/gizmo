@@ -295,6 +295,8 @@ FC       =  ftn
 OPTIMIZE = -O2 -g   # -g does not change codegen at -O2; without it a Frontier core file has no line numbers
 ifeq (OPENMP,$(findstring OPENMP,$(CONFIGVARS)))
 OPTIMIZE += -fopenmp
+OPT     += -DGIZMO_FFTW_THREADS
+FFTW_THREADS_LIB = yes
 endif
 KOKKOS_PATH     = $(OLCF_KOKKOS_ROOT)
 KOKKOS_CPPFLAGS = -I$(OLCF_KOKKOS_ROOT)/include
@@ -407,6 +409,8 @@ OPTIMIZE = -O2 -g   # matches the "Frontier" block exactly; see the note above
 ## OpenMP is required by the Kokkos OpenMP backend itself, so it is unconditional here
 ## rather than gated on the OPENMP config flag (same reasoning as Frontera_Kokkos).
 OPTIMIZE += -fopenmp
+OPT     += -DGIZMO_FFTW_THREADS
+FFTW_THREADS_LIB = yes
 KOKKOS_PATH     = $(OLCF_KOKKOS_ROOT)
 KOKKOS_CPPFLAGS = -I$(OLCF_KOKKOS_ROOT)/include
 KOKKOS_LDFLAGS  = -L$(OLCF_KOKKOS_ROOT)/lib64 -Wl,-rpath,$(OLCF_KOKKOS_ROOT)/lib64

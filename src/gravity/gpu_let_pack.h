@@ -81,6 +81,17 @@ struct GpuLetOrphanRaw {
     double disp;
 };
 
+/* Compact per-particle metadata for single-particle source-tree nodes (avoids host XNACK
+ * reads of HBM P[p] in let_pack.cc when shipping single-particle internal nodes). */
+struct GpuLetSingletonMeta {
+    int      type;
+    MyFloat  force_softening;
+    MyFloat  ags_zeta;
+#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+    MyIDType leaf_id;
+#endif
+};
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -103,6 +114,22 @@ int gpu_let_compute_local_payload(struct LETPerRankPayload *out,
                                   int *orphans_n_out,
                                   long long *unbucketable_out,
                                   long long *unbucketable_first_id_out);
+
+/* Wave 8B-2: Pre-populate host g_let_leaf_cache (state + pre-encoded compact wire bytes +
+ * singleton metadata) in one GPU kernel + staged D2H on discrete-HBM GPUs, eliminating
+ * O(NumPart) lazy CPU XNACK faults on HBM P[]/CellP[] during LET pack.
+ * Returns 1 on success (host buffers fully populated), 0 to fall back to lazy CPU fill. */
+int gpu_let_prepopulate_leaf_cache(int npart,
+                                   size_t slot_stride,
+                                   const size_t *kind_bytes,
+                                   const size_t *sib_off,
+                                   const size_t *next_off,
+                                   integertime ti_build,
+                                   unsigned char *host_state_out,
+                                   unsigned char *host_wire_bytes_out,
+                                   struct GpuLetSingletonMeta *host_meta_out);
+
+int gpu_let_leaf_cache_pool_trim_if_idle(void);
 
 #ifdef __cplusplus
 }
