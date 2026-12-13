@@ -30,6 +30,7 @@
 #include "deep_orbit.h"
 #include "ml_device_arena.h"
 #include "ml_engine.h"
+#include "ml_solvers.h"
 
 namespace {
 
@@ -169,7 +170,14 @@ struct LearnedPeak
     double r_min, r_max, a_scale;
     double inner_gamma; /* fitted inner radial force slope in [0, 1]: 0=r^-1 cusp, 1=harmonic core */
     double med_rel_res;
+    double omega_p[3];  /* co-rotating pattern angular velocity (non-comoving bars; {0,0,0} otherwise) */
     int    valid;
+
+    KOKKOS_INLINE_FUNCTION
+    bool has_rotation() const
+    {
+        return (omega_p[0]*omega_p[0] + omega_p[1]*omega_p[1] + omega_p[2]*omega_p[2]) > 1.0e-24;
+    }
 
     KOKKOS_INLINE_FUNCTION
     void eval_accel_dev(double px, double py, double pz,
@@ -254,6 +262,7 @@ static bool fit_peak_potential(const std::vector<SampleRec> &samps,
     pk.r_min = r_min;
     pk.r_max = r_max;
     pk.inner_gamma = 1.0;
+    pk.omega_p[0] = pk.omega_p[1] = pk.omega_p[2] = 0.0;
 
     std::vector<double> w(N, 1.0);
     std::vector<double> an_arr(N);
@@ -770,42 +779,119 @@ static void do_ensure_device_pools(int n_peaks, int n_mem)
     g_do_out.ensure(n_mem, "ml_do_out", "ml_do_h_out", 1024);
 }
 
-static inline Vec3<double> eval_peak_accel_host(int pk_id, const Vec3<double> &x, const Vec3<double> &c_now)
+static inline Vec3<double> eval_peak_accel_host(int pk_id, const Vec3<double> &x,
+                                                const Vec3<double> &c_now, double dt_elap = 0.0)
 {
-    Vec3<double> a = g_peaks[pk_id].eval_accel_at_ctr(x, c_now);
-#ifdef ML_NEURAL_POTENTIAL
-    if(pk_id >= 0 && pk_id < DO_MAX_PEAKS && g_use_neural_pk[pk_id]) {
-        double dax = 0.0, day = 0.0, daz = 0.0;
 #if defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC)
-        const int wx =
+    const int wx =
 #if defined(BOX_REFLECT_X) || defined(BOX_OUTFLOW_X)
-            0;
+        0;
 #else
-            1;
+        1;
 #endif
-        const int wy =
+    const int wy =
 #if defined(BOX_REFLECT_Y) || defined(BOX_OUTFLOW_Y)
-            0;
+        0;
 #else
-            1;
+        1;
 #endif
-        const int wz =
+    const int wz =
 #if defined(BOX_REFLECT_Z) || defined(BOX_OUTFLOW_Z)
-            0;
+        0;
 #else
-            1;
+        1;
 #endif
-        const double bx = boxSize_X, by = boxSize_Y, bz = boxSize_Z;
+    const double bx = boxSize_X, by = boxSize_Y, bz = boxSize_Z;
 #else
-        const int wx = 0, wy = 0, wz = 0;
-        const double bx = 0.0, by = 0.0, bz = 0.0;
+    const int wx = 0, wy = 0, wz = 0;
+    const double bx = 0.0, by = 0.0, bz = 0.0;
 #endif
-        g_active_neural[pk_id].eval_accel_dev(x[0], x[1], x[2], c_now[0], c_now[1], c_now[2],
-                                              wx, wy, wz, bx, by, bz, dax, day, daz);
-        a[0] += dax; a[1] += day; a[2] += daz;
+    const LearnedPeak &pk = g_peaks[pk_id];
+#ifdef ML_NEURAL_POTENTIAL
+    const MLNeuralPotential *nn_ptr = (pk_id >= 0 && pk_id < DO_MAX_PEAKS && g_use_neural_pk[pk_id])
+        ? &g_active_neural[pk_id] : nullptr;
+#endif
+    double ax = 0.0, ay = 0.0, az = 0.0;
+    if(dt_elap != 0.0 && pk.has_rotation()) {
+        const Vec3<double> d = do_min_image(x, c_now);
+        const double dv[3] = {d[0], d[1], d[2]};
+        double dr[3];
+        ml_rodrigues_rotate_dev(pk.omega_p, -dt_elap, dv, dr);
+        pk.eval_accel_dev(c_now[0] + dr[0], c_now[1] + dr[1], c_now[2] + dr[2],
+                          c_now[0], c_now[1], c_now[2], 0, 0, 0, 0.0, 0.0, 0.0, ax, ay, az);
+        double a_int[3] = {ax - pk.a0[0], ay - pk.a0[1], az - pk.a0[2]};
+#ifdef ML_NEURAL_POTENTIAL
+        if(nn_ptr != nullptr) {
+            double dax = 0.0, day = 0.0, daz = 0.0;
+            nn_ptr->eval_accel_dev(c_now[0] + dr[0], c_now[1] + dr[1], c_now[2] + dr[2],
+                                   c_now[0], c_now[1], c_now[2], 0, 0, 0, 0.0, 0.0, 0.0, dax, day, daz);
+            a_int[0] += dax; a_int[1] += day; a_int[2] += daz;
+        }
+#endif
+        double a_rot[3];
+        ml_rodrigues_rotate_dev(pk.omega_p, dt_elap, a_int, a_rot);
+        ax = a_rot[0] + pk.a0[0];
+        ay = a_rot[1] + pk.a0[1];
+        az = a_rot[2] + pk.a0[2];
+    } else {
+        pk.eval_accel_dev(x[0], x[1], x[2], c_now[0], c_now[1], c_now[2], wx, wy, wz, bx, by, bz, ax, ay, az);
+#ifdef ML_NEURAL_POTENTIAL
+        if(nn_ptr != nullptr) {
+            double dax = 0.0, day = 0.0, daz = 0.0;
+            nn_ptr->eval_accel_dev(x[0], x[1], x[2], c_now[0], c_now[1], c_now[2],
+                                   wx, wy, wz, bx, by, bz, dax, day, daz);
+            ax += dax; ay += day; az += daz;
+        }
+#endif
     }
+    return Vec3<double>{ax, ay, az};
+}
+
+KOKKOS_INLINE_FUNCTION
+static void do_eval_peak_corot_dev(const LearnedPeak &pk,
+#ifdef ML_NEURAL_POTENTIAL
+                                   const MLNeuralPotential * __restrict__ nn_ptr,
 #endif
-    return a;
+                                   double x, double y, double z,
+                                   double cx, double cy, double cz,
+                                   double dt_elap,
+                                   int wx, int wy, int wz, double bx, double by, double bz,
+                                   double &ax, double &ay, double &az)
+{
+    if(dt_elap != 0.0 && pk.has_rotation()) {
+        double dx[3] = {x - cx, y - cy, z - cz};
+        if(wx && bx > 0.0) { if(dx[0] > 0.5*bx) dx[0] -= bx; else if(dx[0] < -0.5*bx) dx[0] += bx; }
+        if(wy && by > 0.0) { if(dx[1] > 0.5*by) dx[1] -= by; else if(dx[1] < -0.5*by) dx[1] += by; }
+        if(wz && bz > 0.0) { if(dx[2] > 0.5*bz) dx[2] -= bz; else if(dx[2] < -0.5*bz) dx[2] += bz; }
+        double dr[3];
+        ml_rodrigues_rotate_dev(pk.omega_p, -dt_elap, dx, dr);
+        pk.eval_accel_dev(cx + dr[0], cy + dr[1], cz + dr[2],
+                          cx, cy, cz, 0, 0, 0, 0.0, 0.0, 0.0, ax, ay, az);
+        double a_int[3] = {ax - pk.a0[0], ay - pk.a0[1], az - pk.a0[2]};
+#ifdef ML_NEURAL_POTENTIAL
+        if(nn_ptr != nullptr) {
+            double dax = 0.0, day = 0.0, daz = 0.0;
+            do_eval_nn_accel_noinline(nn_ptr,
+                                      cx + dr[0], cy + dr[1], cz + dr[2],
+                                      cx, cy, cz, 0, 0, 0, 0.0, 0.0, 0.0, dax, day, daz);
+            a_int[0] += dax; a_int[1] += day; a_int[2] += daz;
+        }
+#endif
+        double a_rot[3];
+        ml_rodrigues_rotate_dev(pk.omega_p, dt_elap, a_int, a_rot);
+        ax = a_rot[0] + pk.a0[0];
+        ay = a_rot[1] + pk.a0[1];
+        az = a_rot[2] + pk.a0[2];
+    } else {
+        pk.eval_accel_dev(x, y, z, cx, cy, cz, wx, wy, wz, bx, by, bz, ax, ay, az);
+#ifdef ML_NEURAL_POTENTIAL
+        if(nn_ptr != nullptr) {
+            double dax = 0.0, day = 0.0, daz = 0.0;
+            do_eval_nn_accel_noinline(nn_ptr, x, y, z, cx, cy, cz, wx, wy, wz, bx, by, bz, dax, day, daz);
+            ax += dax; ay += day; az += daz;
+        }
+#endif
+    }
 }
 
 /* Symplectic KDK sub-integration across [ti_a, ti_b] using undilated drift/kick factors.
@@ -844,13 +930,15 @@ static void sub_integrate_member_ticks(const MemberEntry &me, integertime ti_a, 
         } else {
             const double dt_s_d = get_drift_factor_undilated(ti_a, ti_b) / (double)n_sub;
             const double dt_s_k = get_gravkick_factor(ti_a, ti_b, -1, 0) / (double)n_sub;
+            double dt_elap = 0.0;
             for(int s = 0; s < n_sub; s++) {
                 v += a * (0.5 * dt_s_k);
                 x += v * dt_s_d;
                 vc_now += pk.a0 * (0.5 * dt_s_k);
                 c_now  += vc_now * dt_s_d;
                 vc_now += pk.a0 * (0.5 * dt_s_k);
-                a = eval_peak_accel_host(me.peak_id, x, c_now);
+                dt_elap += dt_s_d;
+                a = eval_peak_accel_host(me.peak_id, x, c_now, dt_elap);
                 v += a * (0.5 * dt_s_k);
             }
         }
@@ -865,11 +953,84 @@ static void sub_integrate_member_ticks(const MemberEntry &me, integertime ti_a, 
     v_out = v;
 }
 
+struct PrevPeakOrient
+{
+    Vec3<double> ctr;
+    double e1[3];
+    double omega_p[3];
+    double time;
+    int    has_omega;
+};
+
+static std::vector<PrevPeakOrient> g_prev_orient;
+
+/* Exact 3x3 symmetric Jacobi eigensolver returning principal major axis e1 and planar triaxiality
+ * eta = (lam_max - lam_mid) / (lam_max + lam_mid). Used for co-rotating bar pattern-speed tracking. */
+static bool do_major_axis_3x3(const double Q[3][3], double e1_out[3], double &eta_out)
+{
+    double A[3][3], V[3][3];
+    for(int i = 0; i < 3; i++) {
+        for(int j = 0; j < 3; j++) {
+            A[i][j] = 0.5 * (Q[i][j] + Q[j][i]);
+            V[i][j] = (i == j) ? 1.0 : 0.0;
+        }
+    }
+    const int pairs[3][2] = {{0, 1}, {0, 2}, {1, 2}};
+    for(int sweep = 0; sweep < 20; sweep++) {
+        double off = fabs(A[0][1]) + fabs(A[0][2]) + fabs(A[1][2]);
+        double diag = fabs(A[0][0]) + fabs(A[1][1]) + fabs(A[2][2]) + 1.0e-30;
+        if(off <= 1.0e-14 * diag) {break;}
+        for(int k = 0; k < 3; k++) {
+            const int p = pairs[k][0], q = pairs[k][1];
+            const double apq = A[p][q];
+            if(fabs(apq) <= 1.0e-15 * (fabs(A[p][p]) + fabs(A[q][q]) + 1.0e-30)) {continue;}
+            const double tau = (A[q][q] - A[p][p]) / (2.0 * apq);
+            const double t = ((tau >= 0.0) ? 1.0 : -1.0) / (fabs(tau) + sqrt(1.0 + tau * tau));
+            const double c = 1.0 / sqrt(1.0 + t * t);
+            const double s = t * c;
+            const double app = A[p][p], aqq = A[q][q];
+            A[p][p] = app - t * apq;
+            A[q][q] = aqq + t * apq;
+            A[p][q] = A[q][p] = 0.0;
+            const int r = 3 - p - q;
+            const double arp = A[r][p], arq = A[r][q];
+            A[r][p] = A[p][r] = c * arp - s * arq;
+            A[r][q] = A[q][r] = s * arp + c * arq;
+            for(int i = 0; i < 3; i++) {
+                const double vip = V[i][p], viq = V[i][q];
+                V[i][p] = c * vip - s * viq;
+                V[i][q] = s * vip + c * viq;
+            }
+        }
+    }
+    int idx[3] = {0, 1, 2};
+    if(A[idx[1]][idx[1]] > A[idx[0]][idx[0]]) {std::swap(idx[0], idx[1]);}
+    if(A[idx[2]][idx[2]] > A[idx[1]][idx[1]]) {std::swap(idx[1], idx[2]);}
+    if(A[idx[1]][idx[1]] > A[idx[0]][idx[0]]) {std::swap(idx[0], idx[1]);}
+    const double l0 = A[idx[0]][idx[0]];
+    const double l1 = std::max(A[idx[1]][idx[1]], 0.0);
+    if(!(l0 > 1.0e-30)) {return false;}
+    eta_out = (l0 - l1) / (l0 + l1 + 1.0e-30);
+    const double nrm = sqrt(V[0][idx[0]]*V[0][idx[0]] + V[1][idx[0]]*V[1][idx[0]] + V[2][idx[0]]*V[2][idx[0]]);
+    if(!(nrm > 1.0e-30)) {return false;}
+    e1_out[0] = V[0][idx[0]] / nrm;
+    e1_out[1] = V[1][idx[0]] / nrm;
+    e1_out[2] = V[2][idx[0]] / nrm;
+    return true;
+}
+
 static void discover_peaks_rank0(const std::vector<SampleRec> &all_samps, std::vector<LearnedPeak> &peaks_out)
 {
     peaks_out.clear();
     const int n_tot_samps = (int)all_samps.size();
     if(n_tot_samps < DO_MIN_PEAK_SAMPS) {return;}
+
+    const bool track_rot = (All.ComovingIntegrationOn == 0);
+    if(track_rot && !g_prev_orient.empty() && All.Time <= g_prev_orient[0].time) {
+        g_prev_orient.clear();
+    }
+    std::vector<PrevPeakOrient> next_orient;
+    next_orient.reserve(DO_MAX_PEAKS);
 
     std::vector<int> order(n_tot_samps);
     for(int i = 0; i < n_tot_samps; i++) {order[i] = i;}
@@ -1048,6 +1209,76 @@ static void discover_peaks_rank0(const std::vector<SampleRec> &all_samps, std::v
             const int min_deep_req = std::max(DO_MIN_DEEP_PARTS, (n_deep_in_pk + 1) / 2);
             if((int)claimed_now.size() >= DO_MIN_PEAK_SAMPS && n_deep_in_pk >= DO_MIN_DEEP_PARTS && n_deep_claimed >= min_deep_req) {
                 for(int id : claimed_now) {claimed[id] = 1;}
+                /* Measure core bar triaxiality & pattern angular velocity omega_p (non-comoving only) */
+                if(track_rot && (int)claimed_now.size() >= 32) {
+                    double Q[3][3] = {{0.0}};
+                    int n_q = 0;
+                    const double r_bar = 0.6 * pk.r_max;
+                    for(int pass = 0; pass < 2 && n_q < 32; pass++) {
+                        for(int a = 0; a < 3; a++) for(int b = 0; b < 3; b++) Q[a][b] = 0.0;
+                        n_q = 0;
+                        const double r_lim = (pass == 0) ? r_bar : (1.2 * pk.r_max);
+                        for(int id : claimed_now) {
+                            const SampleRec &sr = all_samps[id];
+                            const Vec3<double> d = do_min_image(Vec3<double>{sr.pos[0], sr.pos[1], sr.pos[2]}, pk.ctr);
+                            if(d.norm() <= r_lim) {
+                                for(int a = 0; a < 3; a++)
+                                    for(int b = 0; b < 3; b++)
+                                        Q[a][b] += d[a] * d[b];
+                                n_q++;
+                            }
+                        }
+                    }
+                    double e1_now[3] = {0.0, 0.0, 0.0}, eta = 0.0;
+                    if(n_q >= 32 && do_major_axis_3x3(Q, e1_now, eta) && eta > 0.15) {
+                        PrevPeakOrient no{};
+                        no.ctr = pk.ctr;
+                        no.time = All.Time;
+                        no.e1[0] = e1_now[0]; no.e1[1] = e1_now[1]; no.e1[2] = e1_now[2];
+                        no.omega_p[0] = no.omega_p[1] = no.omega_p[2] = 0.0;
+                        no.has_omega = 0;
+                        int best_p = -1;
+                        double best_d = 0.5 * pk.r_max;
+                        for(int p = 0; p < (int)g_prev_orient.size(); p++) {
+                            const double dp = do_min_image(pk.ctr, g_prev_orient[p].ctr).norm();
+                            if(dp < best_d && (All.Time - g_prev_orient[p].time) > 1.0e-15) {
+                                best_d = dp;
+                                best_p = p;
+                            }
+                        }
+                        if(best_p >= 0) {
+                            const PrevPeakOrient &po = g_prev_orient[best_p];
+                            const double dt_prev = All.Time - po.time;
+                            double dot = po.e1[0]*e1_now[0] + po.e1[1]*e1_now[1] + po.e1[2]*e1_now[2];
+                            if(dot < 0.0) {
+                                e1_now[0] = -e1_now[0]; e1_now[1] = -e1_now[1]; e1_now[2] = -e1_now[2];
+                                no.e1[0] = e1_now[0]; no.e1[1] = e1_now[1]; no.e1[2] = e1_now[2];
+                                dot = -dot;
+                            }
+                            const double cr[3] = {
+                                po.e1[1]*e1_now[2] - po.e1[2]*e1_now[1],
+                                po.e1[2]*e1_now[0] - po.e1[0]*e1_now[2],
+                                po.e1[0]*e1_now[1] - po.e1[1]*e1_now[0]
+                            };
+                            const double sin_th = sqrt(cr[0]*cr[0] + cr[1]*cr[1] + cr[2]*cr[2]);
+                            const double th = atan2(sin_th, std::min(dot, 1.0));
+                            if(th < 0.75) { /* reject Nyquist-aliased jumps > 43 deg */
+                                double om_raw[3] = {0.0, 0.0, 0.0};
+                                if(sin_th > 1.0e-12) {
+                                    const double sc = (th / dt_prev) / sin_th;
+                                    om_raw[0] = cr[0] * sc; om_raw[1] = cr[1] * sc; om_raw[2] = cr[2] * sc;
+                                }
+                                for(int d = 0; d < 3; d++) {
+                                    const double om = po.has_omega ? (0.5 * po.omega_p[d] + 0.5 * om_raw[d]) : om_raw[d];
+                                    pk.omega_p[d] = om;
+                                    no.omega_p[d] = om;
+                                }
+                                no.has_omega = 1;
+                            }
+                        }
+                        next_orient.push_back(no);
+                    }
+                }
                 peaks_out.push_back(pk);
             } else {
                 claimed[seed] = 1;
@@ -1056,6 +1287,7 @@ static void discover_peaks_rank0(const std::vector<SampleRec> &all_samps, std::v
             for(int k = 0; k < std::min(n_take, DO_MIN_PEAK_SAMPS); k++) {claimed[cands[k].second] = 1;}
         }
     }
+    if(track_rot) {g_prev_orient.swap(next_orient);}
 }
 
 } /* anonymous namespace */
@@ -1520,7 +1752,8 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                 if(ThisTask == 0) {
                     ml_engine_enqueue_train_task(k, train_samps[k].data(), ns,
                                                  c0, vc0, zero_a0, train_rscale[k], train_ascale[k],
-                                                 n_steps_train, 0.012, 0.75, train_warm[k] != 0);
+                                                 n_steps_train, 0.012, 0.75, train_warm[k] != 0,
+                                                 ML_LOSS_HUBER_REL);
                 }
             } else {
                 if(ThisTask == 0) {
@@ -1530,7 +1763,8 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                     MPI_Recv(rbuf.data(), ns * (int)sizeof(MLForceSample), MPI_BYTE, 0, 9100 + k, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
                     ml_engine_enqueue_train_task(k, rbuf.data(), ns,
                                                  c0, vc0, zero_a0, train_rscale[k], train_ascale[k],
-                                                 n_steps_train, 0.012, 0.75, train_warm[k] != 0);
+                                                 n_steps_train, 0.012, 0.75, train_warm[k] != 0,
+                                                 ML_LOSS_HUBER_REL);
                 }
             }
         }
@@ -1833,6 +2067,15 @@ void ml_deep_orbit_open_windows(void)
     }
 
     if(n_mem > 0) {
+        /* Rank-symmetric safety clamp: disable co-rotation if |omega_p| * dt_drift > 1.0 rad/window */
+        for(int k = 0; k < n_peaks; k++) {
+            const double om = sqrt(g_peaks[k].omega_p[0]*g_peaks[k].omega_p[0]
+                                 + g_peaks[k].omega_p[1]*g_peaks[k].omega_p[1]
+                                 + g_peaks[k].omega_p[2]*g_peaks[k].omega_p[2]);
+            if(All.ComovingIntegrationOn != 0 || (om * dt_drift > 1.0)) {
+                g_peaks[k].omega_p[0] = g_peaks[k].omega_p[1] = g_peaks[k].omega_p[2] = 0.0;
+            }
+        }
 
 #if defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC)
         const int wx =
@@ -1887,15 +2130,16 @@ void ml_deep_orbit_open_windows(void)
                     double cx = pk.ctr[0], cy = pk.ctr[1], cz = pk.ctr[2];
                     double vcx = pk.v_ctr[0], vcy = pk.v_ctr[1], vcz = pk.v_ctr[2];
                     double ax = 0.0, ay = 0.0, az = 0.0;
-                    pk.eval_accel_dev(x, y, z, cx, cy, cz, wx, wy, wz, bx, by, bz, ax, ay, az);
 #ifdef ML_NEURAL_POTENTIAL
-                    const bool use_nn = (pk_id < DO_MAX_PEAKS && g_use_neural_pk[pk_id] != 0);
-                    if(use_nn) {
-                        double dax = 0.0, day = 0.0, daz = 0.0;
-                        g_active_neural[pk_id].eval_accel_dev(x, y, z, cx, cy, cz, wx, wy, wz, bx, by, bz, dax, day, daz);
-                        ax += dax; ay += day; az += daz;
-                    }
+                    const MLNeuralPotential *nn_ptr = (pk_id < DO_MAX_PEAKS && g_use_neural_pk[pk_id] != 0)
+                        ? &g_active_neural[pk_id] : nullptr;
 #endif
+                    double dt_elap = 0.0;
+                    do_eval_peak_corot_dev(pk,
+#ifdef ML_NEURAL_POTENTIAL
+                                           nn_ptr,
+#endif
+                                           x, y, z, cx, cy, cz, dt_elap, wx, wy, wz, bx, by, bz, ax, ay, az);
                     for(int s = 0; s < ns; s++) {
                         const double dk0 = sched_loc[ti][s][0];
                         const double dd  = sched_loc[ti][s][1];
@@ -1905,14 +2149,12 @@ void ml_deep_orbit_open_windows(void)
                         vcx += pk.a0[0] * dk0; vcy += pk.a0[1] * dk0; vcz += pk.a0[2] * dk0;
                         cx  += vcx * dd;       cy  += vcy * dd;       cz  += vcz * dd;
                         vcx += pk.a0[0] * dk1; vcy += pk.a0[1] * dk1; vcz += pk.a0[2] * dk1;
-                        pk.eval_accel_dev(x, y, z, cx, cy, cz, wx, wy, wz, bx, by, bz, ax, ay, az);
+                        dt_elap += dd;
+                        do_eval_peak_corot_dev(pk,
 #ifdef ML_NEURAL_POTENTIAL
-                        if(use_nn) {
-                            double dax = 0.0, day = 0.0, daz = 0.0;
-                            g_active_neural[pk_id].eval_accel_dev(x, y, z, cx, cy, cz, wx, wy, wz, bx, by, bz, dax, day, daz);
-                            ax += dax; ay += day; az += daz;
-                        }
+                                               nn_ptr,
 #endif
+                                               x, y, z, cx, cy, cz, dt_elap, wx, wy, wz, bx, by, bz, ax, ay, az);
                         vx += ax * dk1; vy += ay * dk1; vz += az * dk1;
                     }
                 } else {
@@ -1981,14 +2223,11 @@ void ml_deep_orbit_open_windows(void)
                             const bool use_nn = (pk_id < n_pk_copy && d_use_nn(pk_id) != 0);
                             const MLNeuralPotential *nn_ptr = use_nn ? &d_nn(pk_id) : nullptr;
                             double ax = 0.0, ay = 0.0, az = 0.0;
+                            double dt_elap = 0.0;
                             /* Single-eval KDK loop + out-of-line neural call eliminates 2,832 B hoisted stack spill */
                             for(int s = 0; s <= ns; s++) {
-                                pk.eval_accel_dev(x, y, z, cx, cy, cz, wx, wy, wz, bx, by, bz, ax, ay, az);
-                                if(nn_ptr != nullptr) {
-                                    double dax = 0.0, day = 0.0, daz = 0.0;
-                                    do_eval_nn_accel_noinline(nn_ptr, x, y, z, cx, cy, cz, wx, wy, wz, bx, by, bz, dax, day, daz);
-                                    ax += dax; ay += day; az += daz;
-                                }
+                                do_eval_peak_corot_dev(pk, nn_ptr, x, y, z, cx, cy, cz, dt_elap,
+                                                       wx, wy, wz, bx, by, bz, ax, ay, az);
                                 if(s > 0) {
                                     const double dk1 = d_sched(ti, s - 1, 2);
                                     vx += ax * dk1; vy += ay * dk1; vz += az * dk1;
@@ -2002,6 +2241,7 @@ void ml_deep_orbit_open_windows(void)
                                     vcx += pk.a0[0] * dk0; vcy += pk.a0[1] * dk0; vcz += pk.a0[2] * dk0;
                                     cx  += vcx * dd;       cy  += vcy * dd;       cz  += vcz * dd;
                                     vcx += pk.a0[0] * dk1; vcy += pk.a0[1] * dk1; vcz += pk.a0[2] * dk1;
+                                    dt_elap += dd;
                                 }
                             }
                         } else {
@@ -2028,8 +2268,14 @@ void ml_deep_orbit_open_windows(void)
                         double cx = pk.ctr[0], cy = pk.ctr[1], cz = pk.ctr[2];
                         double vcx = pk.v_ctr[0], vcy = pk.v_ctr[1], vcz = pk.v_ctr[2];
                         double ax = 0.0, ay = 0.0, az = 0.0;
+                        double dt_elap = 0.0;
                         for(int s = 0; s <= ns; s++) {
-                            pk.eval_accel_dev(x, y, z, cx, cy, cz, wx, wy, wz, bx, by, bz, ax, ay, az);
+                            do_eval_peak_corot_dev(pk,
+#ifdef ML_NEURAL_POTENTIAL
+                                                   nullptr,
+#endif
+                                                   x, y, z, cx, cy, cz, dt_elap,
+                                                   wx, wy, wz, bx, by, bz, ax, ay, az);
                             if(s > 0) {
                                 const double dk1 = d_sched(ti, s - 1, 2);
                                 vx += ax * dk1; vy += ay * dk1; vz += az * dk1;
@@ -2043,6 +2289,7 @@ void ml_deep_orbit_open_windows(void)
                                 vcx += pk.a0[0] * dk0; vcy += pk.a0[1] * dk0; vcz += pk.a0[2] * dk0;
                                 cx  += vcx * dd;       cy  += vcy * dd;       cz  += vcz * dd;
                                 vcx += pk.a0[0] * dk1; vcy += pk.a0[1] * dk1; vcz += pk.a0[2] * dk1;
+                                dt_elap += dd;
                             }
                         }
                     } else {
@@ -2130,6 +2377,15 @@ void ml_deep_orbit_open_windows(void)
     }
 
     if(n_mem > 0) {
+        /* Rank-symmetric safety clamp: disable co-rotation if |omega_p| * dt_drift > 1.0 rad/window */
+        for(int k = 0; k < n_peaks; k++) {
+            const double om = sqrt(g_peaks[k].omega_p[0]*g_peaks[k].omega_p[0]
+                                 + g_peaks[k].omega_p[1]*g_peaks[k].omega_p[1]
+                                 + g_peaks[k].omega_p[2]*g_peaks[k].omega_p[2]);
+            if(All.ComovingIntegrationOn != 0 || (om * dt_drift > 1.0)) {
+                g_peaks[k].omega_p[0] = g_peaks[k].omega_p[1] = g_peaks[k].omega_p[2] = 0.0;
+            }
+        }
         for(int m = 0; m < n_mem; m++) {
             MemberEntry &me = g_members[m];
             const int i = me.pidx;

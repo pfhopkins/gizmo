@@ -1057,3 +1057,88 @@ def test_regime10_adaptive_gas_softening_in_dense_star_cluster(tmp_path):
     assert dutot < 0.005, f"Regime 10 AGS gas |dUtot/Utot| too large: {dutot:.3e}"
     assert dke0 < 0.005, f"Regime 10 AGS gas |dKE/KE| too large: {dke0:.3e}"
     assert dp_gas < 0.005, f"Regime 10 AGS gas momentum drift too large: {dp_gas:.3e}"
+
+
+def test_regime12_rotating_bar_corotating_frame(collisionless_bins, tmp_path):
+    """Regime 12 (Row #5 rotating bar): Self-gravitating rotating m=2 triaxial bar (b/a=0.45,
+    c/a=0.35, pattern speed Omega_p around z) embedded in a spherical DM halo on 2 MPI ranks.
+    Verifies that ML_DEEP_ORBIT's co-rotating frame (omega_p + ml_rodrigues_rotate_dev) preserves
+    m=2 bar amplitude A_2, bar phase, half-mass radius, and kinetic energy without bar damping."""
+    base_bin, union_bin = collisionless_bins
+    rng = np.random.default_rng(1012)
+    # Compact rotating prolate bar (PartType4) embedded in a wider spherical halo (PartType1)
+    x_b, v_b, m_b = _sample_plummer(2000, 1.0, 0.18, rng)
+    x_b[:, 1] *= 0.45
+    x_b[:, 2] *= 0.35
+    # Virialized internal dispersion + solid-body pattern rotation around z-axis
+    omega_z = 220.0  # rad / time_unit -> ~1.1 rad (~63 deg) rotation over T=0.005
+    v_b[:, 0] *= 0.72
+    v_b[:, 1] *= 0.50
+    v_b[:, 2] *= 0.45
+    v_b[:, 0] += -omega_z * x_b[:, 1]
+    v_b[:, 1] += +omega_z * x_b[:, 0]
+
+    x_h, v_h, m_h = _sample_hernquist(6000, 8.0, 4.0, rng)
+    ctr = np.array([100.0, 100.0, 100.0])
+    ic = tmp_path / "r12_ics.hdf5"
+    _write_ic(ic, 200.0, {
+        4: {"Coordinates": x_b + ctr, "Velocities": v_b, "Masses": m_b},
+        1: {"Coordinates": x_h + ctr, "Velocities": v_h, "Masses": m_h},
+    })
+
+    walls, outs = {}, {}
+    for tag, bpath in [("base", base_bin), ("union", union_bin)]:
+        od = tmp_path / f"out_{tag}"
+        od.mkdir()
+        pf = tmp_path / f"r12_{tag}.params"
+        _write_nbody_params(pf, tmp_path / "r12_ics", od, 200.0, 0.005, 0.0025, 0.0008,
+                            soft4=0.03, soft1=0.25, err_int=0.015)
+        wall, out = _run_gizmo(bpath, pf, tmp_path, nproc=2, timeout=240)
+        walls[tag] = wall
+        outs[tag] = out
+
+    m_do = re.search(r"ML_DEEP_ORBIT summary: windows=(\d+).*promoted_parts=(\d+) stragglers=(\d+)", outs["union"])
+    assert m_do is not None and int(m_do.group(1)) >= 5 and int(m_do.group(2)) > 0, (
+        f"Regime 12: ML_DEEP_ORBIT did not open windows on rotating bar:\n{outs['union'][-1000:]}"
+    )
+    assert int(m_do.group(3)) == 0, f"Regime 12: expected 0 stragglers, got {m_do.group(3)}"
+
+    def _bar_metrics(snap_path):
+        with h5py.File(snap_path, "r") as f:
+            pos = f["PartType4/Coordinates"][:]
+            vel = f["PartType4/Velocities"][:]
+            mass = f["PartType4/Masses"][:]
+        c = np.median(pos, axis=0)
+        d = pos - c
+        r = np.linalg.norm(d, axis=1)
+        r50 = float(np.median(r))
+        # m=2 Fourier bar mode inside r <= 2 * r50
+        mask = r <= 2.0 * r50
+        phi = np.arctan2(d[mask, 1], d[mask, 0])
+        w = mass[mask]
+        z2 = np.sum(w * np.exp(2j * phi)) / np.sum(w)
+        a2 = float(np.abs(z2))
+        ang = float(0.5 * np.angle(z2))
+        vc = np.average(vel, axis=0, weights=mass)
+        ke = 0.5 * float(np.sum(mass * np.sum((vel - vc) ** 2, axis=1)))
+        return a2, ang, r50, ke
+
+    a2_0, ang_0, _, _ = _bar_metrics(str(ic))
+    a2_b, ang_b, r50_b, ke_b = _bar_metrics(sorted(glob.glob(str(tmp_path / "out_base/snapshot_*.hdf5")))[-1])
+    a2_u, ang_u, r50_u, ke_u = _bar_metrics(sorted(glob.glob(str(tmp_path / "out_union/snapshot_*.hdf5")))[-1])
+    # Wrap phase difference into [-pi/2, pi/2] (m=2 symmetry)
+    dphi_bu = abs(np.angle(np.exp(2j * (ang_u - ang_b))) * 0.5)
+    dphi_rot = abs(np.angle(np.exp(2j * (ang_b - ang_0))) * 0.5)
+    rel_a2 = abs(a2_u - a2_b) / max(a2_b, 1e-12)
+    dr50 = abs(r50_u - r50_b) / max(r50_b, 1e-12)
+    dke = abs(ke_u - ke_b) / max(ke_b, 1e-12)
+    print(
+        f"\n[Regime 12 ROTATING_BAR] BASE={walls['base']:.2f}s UNION={walls['union']:.2f}s "
+        f"win={m_do.group(1)} prom={m_do.group(2)} A2: init={a2_0:.3f} BASE={a2_b:.3f} UNION={a2_u:.3f} "
+        f"(rel={rel_a2:.3e}) dphi_rot={dphi_rot:.3f}rad dphi_err={dphi_bu:.3f}rad "
+        f"dr50={dr50:.3e} dKE/KE={dke:.3e}"
+    )
+    assert a2_b > 0.10, f"Regime 12 BASE bar dissolved unexpectedly: A2_base={a2_b:.3f}"
+    assert rel_a2 < 0.20, f"Regime 12 rotating bar damped/distorted: A2_base={a2_b:.3f} vs A2_union={a2_u:.3f}"
+    assert dphi_bu < 0.15, f"Regime 12 bar phase lag too large: {dphi_bu:.3f} rad"
+    assert dr50 < 0.04 and dke < 0.04, f"Regime 12 structure/energy degraded: dr50={dr50:.3e}, dKE={dke:.3e}"
