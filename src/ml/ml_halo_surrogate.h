@@ -288,16 +288,22 @@ struct MLHaloSample
 /* Release persistent device scratch pools (call before Kokkos::finalize()). */
 void ml_halo_surrogate_release_device_pools(void);
 
-/* Fit MLHaloSurrogate on device from h_samples[0..n_fit-1] (exact Phi + a) and validate
- * on device against h_samples[n_fit..n_fit+n_hold-1]. Sets out.valid = 1 iff holdout
- * median relative force error <= tol_a_med AND p95 <= tol_a_p95 AND all values finite. */
+/* Fit MLHaloSurrogate on device from h_samples[0..n_fit-1] and validate on device against
+ * h_samples[n_fit..n_fit+n_hold-1]. Sets out.valid = 1 iff holdout median/p95 relative force
+ * error <= tol_a_med/tol_a_p95, potential error <= tol_phi_med (when fit_phi is true), tidal
+ * Frobenius error <= tol_T_med (when h_hold_T_flat != nullptr), and all values are finite. */
 bool ml_halo_surrogate_fit_and_validate(const MLHaloSample *h_samples, int n_fit, int n_hold,
                                         const double ctr[3], const double a0[3],
                                         double r_min, double r_max,
                                         double tol_a_med, double tol_a_p95,
-                                        MLHaloSurrogate &out);
+                                        MLHaloSurrogate &out,
+                                        bool fit_phi = true,
+                                        double tol_phi_med = 0.05,
+                                        const double *h_hold_T_flat = nullptr,
+                                        double tol_T_med = 0.15);
 
-/* Device-resident batch evaluation of MLHaloSurrogate for n_pts displacements. */
+/* Device-resident batch evaluation of MLHaloSurrogate for n_pts displacements.
+ * h_phi_out and h_T_out_flat may be nullptr in builds that do not consume those fields. */
 void ml_halo_surrogate_eval_batch_device(const MLHaloSurrogate &model,
                                          const double *h_dx_flat, int n_pts,
                                          double *h_phi_out, double *h_a_out_flat,

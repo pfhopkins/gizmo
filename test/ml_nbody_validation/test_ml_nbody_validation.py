@@ -1084,7 +1084,7 @@ def test_regime11_softening_halo_surrogate_dense_cluster(collisionless_bins, tmp
         walls[tag] = wall
         outs[tag] = out
 
-    m_halo_all = re.findall(r"halo\(acc=(\d+) rej=(\d+) saved=(\d+)\)", outs["union"])
+    m_halo_all = re.findall(r"halo\(acc=(\d+) rej=(\d+) skip=(\d+)\)", outs["union"])
     assert len(m_halo_all) > 0, f"Regime 11: missing halo summary telemetry:\n{outs['union'][-1200:]}"
     h_acc, h_rej, h_saved = [int(x) for x in m_halo_all[-1]]
     assert h_acc > 0 and h_saved > 0, (
@@ -1160,11 +1160,12 @@ def test_regime12_rotating_bar_corotating_frame(collisionless_bins, tmp_path):
         walls[tag] = wall
         outs[tag] = out
 
-    m_do = re.search(r"ML_DEEP_ORBIT summary: windows=(\d+).*promoted_parts=(\d+) stragglers=(\d+)", outs["union"])
+    m_do = re.search(r"ML_DEEP_ORBIT summary: windows=(\d+).*promoted_parts=(\d+) stragglers=(\d+).*rot_wins=(\d+)", outs["union"])
     assert m_do is not None and int(m_do.group(1)) >= 5 and int(m_do.group(2)) > 0, (
         f"Regime 12: ML_DEEP_ORBIT did not open windows on rotating bar:\n{outs['union'][-1000:]}"
     )
     assert int(m_do.group(3)) == 0, f"Regime 12: expected 0 stragglers, got {m_do.group(3)}"
+    assert int(m_do.group(4)) > 0, f"Regime 12: expected nonzero co-rotating bar windows (rot_wins > 0), got {m_do.group(4)}"
 
     def _bar_metrics(snap_path):
         with h5py.File(snap_path, "r") as f:
@@ -1197,11 +1198,12 @@ def test_regime12_rotating_bar_corotating_frame(collisionless_bins, tmp_path):
     dke = abs(ke_u - ke_b) / max(ke_b, 1e-12)
     print(
         f"\n[Regime 12 ROTATING_BAR] BASE={walls['base']:.2f}s UNION={walls['union']:.2f}s "
-        f"win={m_do.group(1)} prom={m_do.group(2)} A2: init={a2_0:.3f} BASE={a2_b:.3f} UNION={a2_u:.3f} "
+        f"win={m_do.group(1)} rot={m_do.group(4)} prom={m_do.group(2)} A2: init={a2_0:.3f} BASE={a2_b:.3f} UNION={a2_u:.3f} "
         f"(rel={rel_a2:.3e}) dphi_rot={dphi_rot:.3f}rad dphi_err={dphi_bu:.3f}rad "
         f"dr50={dr50:.3e} dKE/KE={dke:.3e}"
     )
     assert a2_b > 0.10, f"Regime 12 BASE bar dissolved unexpectedly: A2_base={a2_b:.3f}"
+    assert dphi_rot > 0.5, f"Regime 12 BASE bar did not rotate enough to test co-rotation: {dphi_rot:.3f} rad"
     assert rel_a2 < 0.20, f"Regime 12 rotating bar damped/distorted: A2_base={a2_b:.3f} vs A2_union={a2_u:.3f}"
     assert dphi_bu < 0.15, f"Regime 12 bar phase lag too large: {dphi_bu:.3f} rad"
     assert dr50 < 0.04 and dke < 0.04, f"Regime 12 structure/energy degraded: dr50={dr50:.3e}, dKE={dke:.3e}"
@@ -1229,36 +1231,42 @@ def test_regime13_ml_engine_gizmo_restart_continuity(collisionless_bins, tmp_pat
         1: {"Coordinates": x_h + ctr, "Velocities": v_h, "Masses": m_h},
     })
 
-    # 1. Uninterrupted reference run (t = 0 -> 0.008)
+    # 1. Uninterrupted reference run (t = 0 -> 0.008, matched snapshot cadence 0.002)
     od_full = tmp_path / "out_full"
     od_full.mkdir()
     pf_full = tmp_path / "r13_full.params"
-    _write_nbody_params(pf_full, tmp_path / "r13_ics", od_full, 200.0, 0.008, 0.004, 0.001,
+    _write_nbody_params(pf_full, tmp_path / "r13_ics", od_full, 200.0, 0.008, 0.002, 0.001,
                         soft4=0.04, soft1=0.3, err_int=0.015)
     _, out_full = _run_gizmo(union_bin, pf_full, tmp_path, nproc=2, timeout=180)
     assert "Final time=0.008 reached." in out_full
 
-    # 2. Part 1 (t = 0 -> 0.006) writing real GIZMO restartfiles/restart.{0,1}
+    # 2. Part 1 (t = 0 -> 0.006, matched snapshot cadence 0.002) writing real GIZMO restartfiles/restart.{0,1}
     od_rst = tmp_path / "out_rst"
     od_rst.mkdir()
     pf_p1 = tmp_path / "r13_p1.params"
-    _write_nbody_params(pf_p1, tmp_path / "r13_ics", od_rst, 200.0, 0.006, 0.003, 0.001,
+    _write_nbody_params(pf_p1, tmp_path / "r13_ics", od_rst, 200.0, 0.006, 0.002, 0.001,
                         soft4=0.04, soft1=0.3, err_int=0.015)
     _, out_p1 = _run_gizmo(union_bin, pf_p1, tmp_path, nproc=2, timeout=180)
     assert "Final time=0.006 reached." in out_p1
     m_p1 = re.search(r"ML_ENGINE summary: async_jobs=(\d+) idle_disp=(\d+).*published=(\d+)", out_p1)
     assert m_p1 is not None and int(m_p1.group(3)) > 0, f"Part 1 did not publish ML_ENGINE model:\n{out_p1[-1000:]}"
 
+    import struct
     rst0 = od_rst / "restartfiles" / "restart.0"
     rst1 = od_rst / "restartfiles" / "restart.1"
     assert rst0.exists() and rst1.exists(), "GIZMO did not write restartfiles/restart.{0,1}"
     b0 = rst0.read_bytes()
     b1 = rst1.read_bytes()
     assert b"1LMG\x02\x00\x00\x00" in b0 and b"1LMG\x02\x00\x00\x00" in b1, "Missing GML1/v2 checksummed ML_ENGINE tail in restart files"
+    idx0 = b0.rfind(b"1LMG\x02\x00\x00\x00")
+    idx1 = b1.rfind(b"1LMG\x02\x00\x00\x00")
+    _, _, n_pot0, _, _ = struct.unpack_from("<IIiiQ", b0, idx0)
+    _, _, n_pot1, _, _ = struct.unpack_from("<IIiiQ", b1, idx1)
+    assert (n_pot0 + n_pot1) >= 1, f"Expected populated MLNeuralPotential record in GML1/v2 tail, got n_pot=({n_pot0}, {n_pot1})"
 
-    # 3. Part 2 (restart flag 1, t = 0.006 -> 0.008)
+    # 3. Part 2 (restart flag 1, t = 0.006 -> 0.008, matched snapshot cadence 0.002)
     pf_p2 = tmp_path / "r13_p2.params"
-    _write_nbody_params(pf_p2, tmp_path / "r13_ics", od_rst, 200.0, 0.008, 0.004, 0.001,
+    _write_nbody_params(pf_p2, tmp_path / "r13_ics", od_rst, 200.0, 0.008, 0.002, 0.001,
                         soft4=0.04, soft1=0.3, err_int=0.015)
     env = os.environ.copy()
     env["OMP_NUM_THREADS"] = "1"
@@ -1275,20 +1283,23 @@ def test_regime13_ml_engine_gizmo_restart_continuity(collisionless_bins, tmp_pat
     s_rst  = _nbody_stats(sorted(glob.glob(str(od_rst  / "snapshot_*.hdf5")))[-1], 4)
     dr50 = abs(s_rst["r50"] - s_full["r50"]) / max(s_full["r50"], 1e-30)
     dke  = abs(s_rst["ke"]  - s_full["ke"])  / max(s_full["ke"],  1e-30)
-    print(f"\n[Regime 13 RESTART_GML2] p1_pub={m_p1.group(3)} dr50={dr50:.3e} dKE/KE={dke:.3e}")
+    print(f"\n[Regime 13 RESTART_GML2] p1_pub={m_p1.group(3)} n_pot=({n_pot0},{n_pot1}) dr50={dr50:.3e} dKE/KE={dke:.3e}")
     assert dr50 < 0.02 and dke < 0.02, f"Restart continuity diverged: dr50={dr50:.3e}, dKE={dke:.3e}"
 
-    # 4. Fail-closed corruption test: flip 1 byte inside GML2 tail of restart.0 -> must abort with 7886
+    # 4. Fail-closed FNV-1a checksum test: flip 1 byte inside MLNeuralPotential::w[] payload
+    #    (header & slot index stay structurally valid, so ONLY the FNV-1a checksum catches it -> 7886)
     od_bad = tmp_path / "out_bad"
     shutil.copytree(od_rst, od_bad)
-    bad_r0 = od_bad / "restartfiles" / "restart.0"
-    raw = bytearray(bad_r0.read_bytes())
+    target_rank = 0 if n_pot0 >= 1 else 1
+    bad_r = od_bad / "restartfiles" / f"restart.{target_rank}"
+    raw = bytearray(bad_r.read_bytes())
     idx = raw.rfind(b"1LMG\x02\x00\x00\x00")
-    assert idx >= 0 and idx + 12 < len(raw)
-    raw[idx + 12] ^= 0xFF
-    bad_r0.write_bytes(bytes(raw))
+    # Header is 24B + n_halo(4B) + slot_id(4B) = 32B; offset +40 hits w[1] LSB (stays finite, breaks FNV-1a)
+    assert idx >= 0 and idx + 48 < len(raw)
+    raw[idx + 40] ^= 0x01
+    bad_r.write_bytes(bytes(raw))
     pf_bad = tmp_path / "r13_bad.params"
-    _write_nbody_params(pf_bad, tmp_path / "r13_ics", od_bad, 200.0, 0.008, 0.004, 0.001,
+    _write_nbody_params(pf_bad, tmp_path / "r13_ics", od_bad, 200.0, 0.008, 0.002, 0.001,
                         soft4=0.04, soft1=0.3, err_int=0.015)
     p_bad = subprocess.run(
         ["mpirun", "--oversubscribe", "-np", "2", union_bin, str(pf_bad), "1"],

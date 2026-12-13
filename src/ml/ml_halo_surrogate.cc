@@ -65,7 +65,11 @@ bool ml_halo_surrogate_fit_and_validate(const MLHaloSample *h_samples, int n_fit
                                         const double ctr[3], const double a0[3],
                                         double r_min, double r_max,
                                         double tol_a_med, double tol_a_p95,
-                                        MLHaloSurrogate &out)
+                                        MLHaloSurrogate &out,
+                                        bool fit_phi,
+                                        double tol_phi_med,
+                                        const double *h_hold_T_flat,
+                                        double tol_T_med)
 {
     memset(&out, 0, sizeof(MLHaloSurrogate));
     if(!h_samples || n_fit < 32 || n_hold < 8 || !(r_min > 1.0e-30) || !(r_max > r_min * 1.05)) {
@@ -92,12 +96,12 @@ bool ml_halo_surrogate_fit_and_validate(const MLHaloSample *h_samples, int n_fit
             const double p_adj = h_samples[k].phi + (a0x * h_samples[k].dx[0] + a0y * h_samples[k].dx[1] + a0z * h_samples[k].dx[2]);
             pmags.push_back(fabs(p_adj));
         }
-        std::sort(amags.begin(), amags.end());
-        std::sort(pmags.begin(), pmags.end());
+        std::nth_element(amags.begin(), amags.begin() + n_fit / 2, amags.end());
+        std::nth_element(pmags.begin(), pmags.begin() + n_fit / 2, pmags.end());
         a_med_scale   = std::max(amags[n_fit / 2], 1.0e-30);
         phi_med_scale = std::max(pmags[n_fit / 2], 1.0e-30);
     }
-    const bool   has_phi = (phi_med_scale > 1.0e-20);
+    const bool   has_phi = fit_phi;
     const double a_floor = 0.05 * a_med_scale;
     const double p_floor = has_phi ? (0.05 * phi_med_scale) : 1.0;
 
@@ -298,9 +302,47 @@ bool ml_halo_surrogate_fit_and_validate(const MLHaloSample *h_samples, int n_fit
     out.holdout_a_p95   = ha[std::min(n_hold - 1, (int)(0.95 * (double)n_hold))];
     out.holdout_phi_med = hp[n_hold / 2];
 
-    const bool passed = std::isfinite(out.holdout_a_med) && std::isfinite(out.holdout_a_p95)
-                     && std::isfinite(out.holdout_phi_med)
-                     && (out.holdout_a_med <= tol_a_med) && (out.holdout_a_p95 <= tol_a_p95);
+    bool passed = std::isfinite(out.holdout_a_med) && std::isfinite(out.holdout_a_p95)
+               && std::isfinite(out.holdout_phi_med)
+               && (out.holdout_a_med <= tol_a_med) && (out.holdout_a_p95 <= tol_a_p95)
+               && (!has_phi || out.holdout_phi_med <= tol_phi_med);
+    if(passed && h_hold_T_flat != nullptr) {
+        /* Explicit tidal tensor holdout validation (Codex P0-1): verify median relative Frobenius error */
+        std::vector<double> t_norms(n_hold, 0.0);
+        for(int hk = 0; hk < n_hold; hk++) {
+            double n2 = 0.0;
+            for(int q = 0; q < 9; q++) {
+                const double v = h_hold_T_flat[9 * hk + q];
+                if(!std::isfinite(v)) {passed = false; break;}
+                n2 += v * v;
+            }
+            t_norms[hk] = sqrt(n2);
+        }
+        if(passed) {
+            std::vector<double> tn_sort = t_norms;
+            std::nth_element(tn_sort.begin(), tn_sort.begin() + n_hold / 2, tn_sort.end());
+            const double t_floor = 0.05 * std::max(tn_sort[n_hold / 2], 1.0e-30);
+            std::vector<double> ht(n_hold, 1.0e30);
+            for(int hk = 0; hk < n_hold; hk++) {
+                double phi_p = 0.0, a_p[3] = {0.0, 0.0, 0.0}, T_p[3][3] = {{0.0}};
+                if(!out.eval_phi_a_T_dev(h_samples[n_fit + hk].dx, phi_p, a_p, T_p)) {passed = false; break;}
+                double d2 = 0.0;
+                for(int r1 = 0; r1 < 3; r1++) {
+                    for(int r2 = 0; r2 < 3; r2++) {
+                        const double diff = T_p[r1][r2] - h_hold_T_flat[9 * hk + 3 * r1 + r2];
+                        if(!std::isfinite(diff)) {passed = false; break;}
+                        d2 += diff * diff;
+                    }
+                }
+                if(!passed) {break;}
+                ht[hk] = sqrt(d2) / std::max(t_norms[hk], t_floor);
+            }
+            if(passed) {
+                std::nth_element(ht.begin(), ht.begin() + n_hold / 2, ht.end());
+                if(!(ht[n_hold / 2] <= tol_T_med)) {passed = false;}
+            }
+        }
+    }
     out.valid = passed ? 1 : 0;
     if(passed) {out.generation = 1;}
     return passed;

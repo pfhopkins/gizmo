@@ -610,7 +610,7 @@ static void print_spp_summary(void)
     if(ThisTask == 0 && (glob[0] > 0 || glob[1] > 0)) {
         printf("ML_SFP_SPARSE_%s summary: patches=%lld (acc=%lld [gas=%lld] rej=%lld | pre_rej: oct=%lld vox=%lld 3d=%lld | oct_path: dev=%lld host=%lld | "
                "gate_ovlp: nan=%lld fit=%lld med=%lld gen=%lld bias=%lld coh=%lld var=%lld untrim=%lld phi=%lld tid=%lld sink=%lld jerk=%lld) "
-               "walks(cand=%lld anch=%lld saved=%lld [gas=%lld] fallb=%lld) halo(acc=%lld rej=%lld saved=%lld) crit_rank(%lld->%lld, %.2fx) maxrank_s(sel=%.2f fit=%.2f)\n",
+               "walks(cand=%lld anch=%lld saved=%lld [gas=%lld] fallb=%lld) halo(acc=%lld rej=%lld skip=%lld) crit_rank(%lld->%lld, %.2fx) maxrank_s(sel=%.2f fit=%.2f)\n",
                SPP_SHADOW_ONLY ? "SHADOW" : "POISSON",
                glob[1], glob[2], glob[24], glob[3], glob[6], glob[4], glob[5], glob[22], glob[23],
                glob[10], glob[11], glob[12], glob[13], glob[14], glob[15], glob[16], glob[17], glob[18], glob[20], glob[21], glob[26],
@@ -811,10 +811,9 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
         k.pm_reg = pm_reg;
         k.tag    = (((pt << 1) | pm_reg) << 16) | (qh & 0xFFFF);
         k.dx     = dx0;
-        const double inv_dx0 = 1.0 / dx0;
-        k.ix     = (int64_t)floor(P[pidx].Pos[0] * inv_dx0);
-        k.iy     = (int64_t)floor(P[pidx].Pos[1] * inv_dx0);
-        k.iz     = (int64_t)floor(P[pidx].Pos[2] * inv_dx0);
+        k.ix     = (int64_t)floor(P[pidx].Pos[0] / dx0);
+        k.iy     = (int64_t)floor(P[pidx].Pos[1] / dx0);
+        k.iz     = (int64_t)floor(P[pidx].Pos[2] / dx0);
         g_keys[ci] = k;
     }
     if(any_dropped) {
@@ -1297,10 +1296,10 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
                         if(d.norm() <= r_sh) {sx.push_back(d[0]); sy.push_back(d[1]); sz.push_back(d[2]);}
                     }
                     if((int)sx.size() < 32) {break;}
-                    std::sort(sx.begin(), sx.end());
-                    std::sort(sy.begin(), sy.end());
-                    std::sort(sz.begin(), sz.end());
                     const size_t mid = sx.size() / 2;
+                    std::nth_element(sx.begin(), sx.begin() + mid, sx.end());
+                    std::nth_element(sy.begin(), sy.begin() + mid, sy.end());
+                    std::nth_element(sz.begin(), sz.begin() + mid, sz.end());
                     ctr[0] += sx[mid]; ctr[1] += sy[mid]; ctr[2] += sz[mid];
                     r_sh *= 0.5;
                 }
@@ -2242,24 +2241,55 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
             samps[slot].phi = 0.0;
 #endif
 #ifdef SINK_CALC_DISTANCES
-            if(P[idx].Min_Distance_to_Sink < 1.0e29) {all_ok = false;}
+            /* Tree initializes Min_Distance_to_Sink2 = MAX_REAL_NUMBER and publishes sqrt(MAX_REAL_NUMBER). */
+            const double no_sink_thresh = 0.5 * sqrt((double)MAX_REAL_NUMBER);
+            if(!(P[idx].Min_Distance_to_Sink >= no_sink_thresh)) {all_ok = false;}
 #endif
         };
         for(int k = 0; k < SPP_HALO_N_FIT; k++)  {pack_halo_anch(k, hp.fit_anch[k]);}
         for(int k = 0; k < SPP_HALO_N_HOLD; k++) {pack_halo_anch(SPP_HALO_N_FIT + k, hp.hold_anch[k]);}
 
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+        double hold_T_flat[SPP_HALO_N_HOLD * 9];
+        for(int k = 0; k < SPP_HALO_N_HOLD; k++) {
+            const int idx = hp.hold_anch[k];
+            for(int r1 = 0; r1 < 3; r1++)
+                for(int r2 = 0; r2 < 3; r2++)
+                    hold_T_flat[9 * k + 3 * r1 + r2] = P[idx].tidal_tensorps[r1][r2];
+        }
+        const double *hold_T_ptr = hold_T_flat;
+#else
+        const double *hold_T_ptr = nullptr;
+#endif
+#ifdef EVALPOTENTIAL
+        constexpr bool halo_fit_phi = true;
+#else
+        constexpr bool halo_fit_phi = false;
+#endif
         MLHaloSurrogate model{};
         const double ctr_arr[3] = {hp.ctr[0], hp.ctr[1], hp.ctr[2]};
         const double zero_a0[3] = {0.0, 0.0, 0.0};
         if(all_ok && ml_halo_surrogate_fit_and_validate(samps, SPP_HALO_N_FIT, SPP_HALO_N_HOLD,
                                                         ctr_arr, zero_a0, hp.r_min, hp.r_max,
-                                                        0.025, 0.08, model) && model.valid) {
+                                                        0.025, 0.08, model,
+                                                        halo_fit_phi, SPP_MAX_PHI_REL,
+                                                        hold_T_ptr, 0.15) && model.valid) {
             const int n_skip = (int)hp.skipped.size();
             std::vector<double> dx_flat((size_t)n_skip * 3);
-            std::vector<double> phi_out((size_t)n_skip, 0.0);
             std::vector<double> a_out((size_t)n_skip * 3, 0.0);
-            std::vector<double> T_out((size_t)n_skip * 9, 0.0);
             std::vector<int>    ok_out((size_t)n_skip, 0);
+#ifdef EVALPOTENTIAL
+            std::vector<double> phi_out((size_t)n_skip, 0.0);
+            double *phi_ptr = phi_out.data();
+#else
+            double *phi_ptr = nullptr;
+#endif
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+            std::vector<double> T_out((size_t)n_skip * 9, 0.0);
+            double *T_ptr = T_out.data();
+#else
+            double *T_ptr = nullptr;
+#endif
             for(int k = 0; k < n_skip; k++) {
                 const Vec3<double> d = spp_min_image(P[hp.skipped[k]].Pos, hp.ctr);
                 dx_flat[3 * k + 0] = d[0];
@@ -2267,11 +2297,21 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
                 dx_flat[3 * k + 2] = d[2];
             }
             ml_halo_surrogate_eval_batch_device(model, dx_flat.data(), n_skip,
-                                                phi_out.data(), a_out.data(), T_out.data(), ok_out.data());
+                                                phi_ptr, a_out.data(), T_ptr, ok_out.data());
             int h_saved = 0;
             for(int k = 0; k < n_skip; k++) {
                 const int idx = hp.skipped[k];
-                if(!ok_out[k] || !std::isfinite(a_out[3 * k + 0]) || !std::isfinite(a_out[3 * k + 1]) || !std::isfinite(a_out[3 * k + 2])) {
+                bool fin = (ok_out[k] != 0)
+                        && std::isfinite(a_out[3 * k + 0]) && std::isfinite(a_out[3 * k + 1]) && std::isfinite(a_out[3 * k + 2]);
+#ifdef EVALPOTENTIAL
+                if(fin && !std::isfinite(phi_out[k])) {fin = false;}
+#endif
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+                for(int q = 0; q < 9 && fin; q++) {
+                    if(!std::isfinite(T_out[9 * k + q])) {fin = false;}
+                }
+#endif
+                if(!fin) {
                     processed_flag[idx] = 0;
                     n_fallback++;
                     s_fallb++;
@@ -2287,8 +2327,8 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
                         P[idx].tidal_tensorps[r1][r2] = T_out[9 * k + 3 * r1 + r2];
 #endif
 #ifdef SINK_CALC_DISTANCES
-                P[idx].Min_Distance_to_Sink = MAX_REAL_NUMBER;
-                P[idx].Min_xyz_to_Sink = Vec3<double>{0.0, 0.0, 0.0};
+                P[idx].Min_Distance_to_Sink = P[hp.fit_anch[0]].Min_Distance_to_Sink;
+                P[idx].Min_xyz_to_Sink      = P[hp.fit_anch[0]].Min_xyz_to_Sink;
 #endif
                 h_saved++;
             }

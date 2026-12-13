@@ -715,6 +715,7 @@ static long long g_stat_early_closes = 0;
 static long long g_stat_promoted_parts = 0;
 static long long g_stat_peaks_fit = 0;
 static long long g_stat_stragglers = 0;
+static long long g_stat_rot_windows = 0;
 static double    g_time_fit = 0.0;
 static double    g_time_sub = 0.0;
 
@@ -1209,28 +1210,45 @@ static void discover_peaks_rank0(const std::vector<SampleRec> &all_samps, std::v
             const int min_deep_req = std::max(DO_MIN_DEEP_PARTS, (n_deep_in_pk + 1) / 2);
             if((int)claimed_now.size() >= DO_MIN_PEAK_SAMPS && n_deep_in_pk >= DO_MIN_DEEP_PARTS && n_deep_claimed >= min_deep_req) {
                 for(int id : claimed_now) {claimed[id] = 1;}
-                /* Measure core bar triaxiality & pattern angular velocity omega_p (non-comoving only) */
+                /* Measure core bar triaxiality & pattern angular velocity omega_p (non-comoving only).
+                 * Uses independent kinematic angular velocity omega_kin = sum(r x dv) / sum(r^2)
+                 * to bound Nyquist sampling (|omega_kin| * dt_prev < 0.75 rad) and verify prograde sense
+                 * (Codex P0-3), and clears stale history on ambiguous/skipped intervals. */
                 if(track_rot && (int)claimed_now.size() >= 32) {
                     double Q[3][3] = {{0.0}};
+                    double L_sum[3] = {0.0, 0.0, 0.0};
+                    double r2_sum = 0.0;
                     int n_q = 0;
                     const double r_bar = 0.6 * pk.r_max;
                     for(int pass = 0; pass < 2 && n_q < 32; pass++) {
                         for(int a = 0; a < 3; a++) for(int b = 0; b < 3; b++) Q[a][b] = 0.0;
+                        L_sum[0] = L_sum[1] = L_sum[2] = 0.0;
+                        r2_sum = 0.0;
                         n_q = 0;
                         const double r_lim = (pass == 0) ? r_bar : (1.2 * pk.r_max);
                         for(int id : claimed_now) {
                             const SampleRec &sr = all_samps[id];
                             const Vec3<double> d = do_min_image(Vec3<double>{sr.pos[0], sr.pos[1], sr.pos[2]}, pk.ctr);
-                            if(d.norm() <= r_lim) {
+                            const double r2 = d[0]*d[0] + d[1]*d[1] + d[2]*d[2];
+                            if(r2 <= r_lim * r_lim) {
                                 for(int a = 0; a < 3; a++)
                                     for(int b = 0; b < 3; b++)
                                         Q[a][b] += d[a] * d[b];
+                                const double dvx = sr.vel[0] - pk.v_ctr[0];
+                                const double dvy = sr.vel[1] - pk.v_ctr[1];
+                                const double dvz = sr.vel[2] - pk.v_ctr[2];
+                                L_sum[0] += d[1]*dvz - d[2]*dvy;
+                                L_sum[1] += d[2]*dvx - d[0]*dvz;
+                                L_sum[2] += d[0]*dvy - d[1]*dvx;
+                                r2_sum += r2;
                                 n_q++;
                             }
                         }
                     }
                     double e1_now[3] = {0.0, 0.0, 0.0}, eta = 0.0;
-                    if(n_q >= 32 && do_major_axis_3x3(Q, e1_now, eta) && eta > 0.15) {
+                    if(n_q >= 32 && r2_sum > 1.0e-30 && do_major_axis_3x3(Q, e1_now, eta) && eta > 0.15) {
+                        const double om_kin[3] = {L_sum[0] / r2_sum, L_sum[1] / r2_sum, L_sum[2] / r2_sum};
+                        const double om_kin_mag = sqrt(om_kin[0]*om_kin[0] + om_kin[1]*om_kin[1] + om_kin[2]*om_kin[2]);
                         PrevPeakOrient no{};
                         no.ctr = pk.ctr;
                         no.time = All.Time;
@@ -1262,12 +1280,16 @@ static void discover_peaks_rank0(const std::vector<SampleRec> &all_samps, std::v
                             };
                             const double sin_th = sqrt(cr[0]*cr[0] + cr[1]*cr[1] + cr[2]*cr[2]);
                             const double th = atan2(sin_th, std::min(dot, 1.0));
-                            if(th < 0.75) { /* reject Nyquist-aliased jumps > 43 deg */
-                                double om_raw[3] = {0.0, 0.0, 0.0};
-                                if(sin_th > 1.0e-12) {
-                                    const double sc = (th / dt_prev) / sin_th;
-                                    om_raw[0] = cr[0] * sc; om_raw[1] = cr[1] * sc; om_raw[2] = cr[2] * sc;
-                                }
+                            /* Require Nyquist-resolved sampling from independent kinematic speed (om_kin_mag * dt_prev < 0.75)
+                             * and prograde orientation relative to core angular momentum (om_raw . om_kin > 0). */
+                            const bool nyquist_ok = (om_kin_mag * dt_prev < 0.75) && (th < 0.75);
+                            double om_raw[3] = {0.0, 0.0, 0.0};
+                            if(sin_th > 1.0e-12) {
+                                const double sc = (th / dt_prev) / sin_th;
+                                om_raw[0] = cr[0] * sc; om_raw[1] = cr[1] * sc; om_raw[2] = cr[2] * sc;
+                            }
+                            const double prograde_dot = om_raw[0]*om_kin[0] + om_raw[1]*om_kin[1] + om_raw[2]*om_kin[2];
+                            if(nyquist_ok && prograde_dot > 0.0) {
                                 for(int d = 0; d < 3; d++) {
                                     const double om = po.has_omega ? (0.5 * po.omega_p[d] + 0.5 * om_raw[d]) : om_raw[d];
                                     pk.omega_p[d] = om;
@@ -1285,6 +1307,18 @@ static void discover_peaks_rank0(const std::vector<SampleRec> &all_samps, std::v
             }
         } else {
             for(int k = 0; k < std::min(n_take, DO_MIN_PEAK_SAMPS); k++) {claimed[cands[k].second] = 1;}
+        }
+    }
+    /* P1-1 guard: disable co-rotation if another massive peak lies within 5*r_max so external
+     * tidal gradients from a close companion are never spuriously rotated with the bar. */
+    for(size_t i = 0; i < peaks_out.size(); i++) {
+        if(!peaks_out[i].has_rotation()) {continue;}
+        for(size_t j = 0; j < peaks_out.size(); j++) {
+            if(i == j) {continue;}
+            if(do_min_image(peaks_out[i].ctr, peaks_out[j].ctr).norm() < 5.0 * peaks_out[i].r_max) {
+                peaks_out[i].omega_p[0] = peaks_out[i].omega_p[1] = peaks_out[i].omega_p[2] = 0.0;
+                break;
+            }
         }
     }
     if(track_rot) {g_prev_orient.swap(next_orient);}
@@ -2066,16 +2100,22 @@ void ml_deep_orbit_open_windows(void)
         }
     }
 
-    if(n_mem > 0) {
-        /* Rank-symmetric safety clamp: disable co-rotation if |omega_p| * dt_drift > 1.0 rad/window */
-        for(int k = 0; k < n_peaks; k++) {
-            const double om = sqrt(g_peaks[k].omega_p[0]*g_peaks[k].omega_p[0]
-                                 + g_peaks[k].omega_p[1]*g_peaks[k].omega_p[1]
-                                 + g_peaks[k].omega_p[2]*g_peaks[k].omega_p[2]);
-            if(All.ComovingIntegrationOn != 0 || (om * dt_drift > 1.0)) {
-                g_peaks[k].omega_p[0] = g_peaks[k].omega_p[1] = g_peaks[k].omega_p[2] = 0.0;
-            }
+    /* Rank-symmetric safety clamp executed once on EVERY rank before local integration/staging
+     * (Codex P2-1): disables co-rotation if |omega_p| * dt_drift > 1.0 rad/window. */
+    bool any_rot_win = false;
+    for(int k = 0; k < n_peaks; k++) {
+        const double om = sqrt(g_peaks[k].omega_p[0]*g_peaks[k].omega_p[0]
+                             + g_peaks[k].omega_p[1]*g_peaks[k].omega_p[1]
+                             + g_peaks[k].omega_p[2]*g_peaks[k].omega_p[2]);
+        if(All.ComovingIntegrationOn != 0 || (om * dt_drift > 1.0)) {
+            g_peaks[k].omega_p[0] = g_peaks[k].omega_p[1] = g_peaks[k].omega_p[2] = 0.0;
+        } else if(g_peaks[k].has_rotation()) {
+            any_rot_win = true;
         }
+    }
+    if(any_rot_win) {g_stat_rot_windows++;}
+
+    if(n_mem > 0) {
 
 #if defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC)
         const int wx =
@@ -2377,15 +2417,6 @@ void ml_deep_orbit_open_windows(void)
     }
 
     if(n_mem > 0) {
-        /* Rank-symmetric safety clamp: disable co-rotation if |omega_p| * dt_drift > 1.0 rad/window */
-        for(int k = 0; k < n_peaks; k++) {
-            const double om = sqrt(g_peaks[k].omega_p[0]*g_peaks[k].omega_p[0]
-                                 + g_peaks[k].omega_p[1]*g_peaks[k].omega_p[1]
-                                 + g_peaks[k].omega_p[2]*g_peaks[k].omega_p[2]);
-            if(All.ComovingIntegrationOn != 0 || (om * dt_drift > 1.0)) {
-                g_peaks[k].omega_p[0] = g_peaks[k].omega_p[1] = g_peaks[k].omega_p[2] = 0.0;
-            }
-        }
         for(int m = 0; m < n_mem; m++) {
             MemberEntry &me = g_members[m];
             const int i = me.pidx;
@@ -2590,9 +2621,9 @@ void ml_deep_orbit_finalize(void)
     double tloc[2] = {g_time_fit, g_time_sub}, tmax[2] = {0.0, 0.0};
     MPI_Reduce(tloc, tmax, 2, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
     if(ThisTask == 0) {
-        printf("ML_DEEP_ORBIT summary: windows=%lld avg_peaks=%.2f promoted_parts=%lld stragglers=%lld early_close=%lld maxrank_s(fit=%.2f sub=%.2f)\n",
+        printf("ML_DEEP_ORBIT summary: windows=%lld avg_peaks=%.2f promoted_parts=%lld stragglers=%lld early_close=%lld maxrank_s(fit=%.2f sub=%.2f) rot_wins=%lld\n",
                g_stat_windows, (double)g_stat_peaks_fit / std::max(g_stat_windows, 1LL),
-               glob[1], glob[3], g_stat_early_closes, tmax[0], tmax[1]);
+               glob[1], glob[3], g_stat_early_closes, tmax[0], tmax[1], g_stat_rot_windows);
         fflush(stdout);
     }
 }
