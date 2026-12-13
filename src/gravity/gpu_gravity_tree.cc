@@ -336,6 +336,7 @@ extern "C" size_t gpu_gravity_tree_bytes_per_node(void)
          + sizeof(MyGravFloat)                   /* maxsoft  */
          + sizeof(long)                          /* N_part   */
          + 8 * sizeof(int)                       /* suns_backup */
+         + 6 * sizeof(MyFloat)                   /* hmax_per_type */
          + sizeof(Vec3<MyGravFloat>)             /* node_vs  */
          + 3 * sizeof(MyGravFloat)               /* hmax, vmax, divVmax */
          + sizeof(integertime);                  /* node_ti  */

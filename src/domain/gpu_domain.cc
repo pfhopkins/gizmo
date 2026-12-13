@@ -286,6 +286,7 @@ int gpu_domain_peano_keys(peanokey *key_out, int n)
 
 void gpu_domain_topnodes_invalidate(void)
 {
+    dd_buf_free(g_topwalk);
     g_topwalk_valid = 0;
     g_topwalk_ntop  = 0;
 }
@@ -328,19 +329,26 @@ int gpu_domain_walk_topleaves(const peanokey *keys_host, int n, int n_topnodes, 
     }
     const size_t pleaf_bytes   = (size_t) n * sizeof(int);
     const size_t touch_off     = (pleaf_bytes + 15ULL) & ~15ULL;
-    const size_t touch_bytes   = (size_t) n_topleaves * sizeof(unsigned char);
+    const size_t n_words       = ((size_t) n_topleaves + 31ULL) / 32ULL;
+    const size_t touch_bytes   = n_words * sizeof(uint32_t);
     const size_t total_bytes   = touch_off + touch_bytes;
     char *d_out = (char *) dd_buf_reserve(g_bulk, total_bytes, "gpu_domain_bulk");
     if(!d_out) {return 0;}
     int *d_pleaf = (int *) d_out;
-    unsigned char *d_touched = (unsigned char *) (d_out + touch_off);
+    uint32_t *d_touched_bits = (uint32_t *) (d_out + touch_off);
     const struct GpuTopNodeWalk *tw = (const struct GpuTopNodeWalk *) g_topwalk.p;
     const int ntl = n_topleaves;
+    std::vector<uint32_t> h_touched_bits;
+    try {
+        h_touched_bits.resize(n_words);
+    } catch(const std::bad_alloc &) {
+        return 0;
+    }
     try {
         Kokkos::DefaultExecutionSpace ex;
         Kokkos::deep_copy(ex,
-            Kokkos::View<unsigned char *, DdDev, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_touched, (size_t) ntl),
-            (unsigned char) 0);
+            Kokkos::View<uint32_t *, DdDev, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_touched_bits, n_words),
+            (uint32_t) 0);
         Kokkos::parallel_for("gpu_domain_walk_topleaves",
             Kokkos::RangePolicy<DdExec>(ex, 0, n),
             KOKKOS_LAMBDA(const int p) {
@@ -355,7 +363,10 @@ int gpu_domain_walk_topleaves(const peanokey *keys_host, int n, int n_topnodes, 
                 }
                 const int leaf = tw[no].Leaf;
                 d_pleaf[p] = leaf;
-                if(leaf >= 0 && leaf < ntl) {d_touched[leaf] = (unsigned char) 1;}
+                if(leaf >= 0 && leaf < ntl) {
+                    const uint32_t bit = 1u << ((unsigned int) leaf & 31u);
+                    Kokkos::atomic_fetch_or(&d_touched_bits[(unsigned int) leaf >> 5u], bit);
+                }
             });
         ex.fence("gpu_domain_walk_topleaves");
     } catch(...) {
@@ -364,8 +375,11 @@ int gpu_domain_walk_topleaves(const peanokey *keys_host, int n, int n_topnodes, 
     }
     if(gizmo_gpu_check_last_error("gpu_domain_walk_topleaves", n) != 0) {return 0;}
     if(!gizmo_gpu_copy_from_device_staged(pleaf_out, d_pleaf, pleaf_bytes)
-       || !gizmo_gpu_copy_from_device_staged(leaf_touched_out, d_touched, touch_bytes)) {
+       || !gizmo_gpu_copy_from_device_staged(h_touched_bits.data(), d_touched_bits, touch_bytes)) {
         return 0;
+    }
+    for(int l = 0; l < ntl; l++) {
+        leaf_touched_out[l] = (unsigned char)((h_touched_bits[(size_t) l >> 5u] >> ((unsigned int) l & 31u)) & 1u);
     }
     return 1;
 }
