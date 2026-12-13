@@ -45,6 +45,7 @@ static bool       g_job_inflight = false;
 struct MlQueuedTask
 {
     bool valid = false;
+    uint64_t task_id = 0;
     std::vector<MLForceSample> samples;
     double ctr[3] = {0.0, 0.0, 0.0};
     double v_ctr[3] = {0.0, 0.0, 0.0};
@@ -55,9 +56,14 @@ struct MlQueuedTask
     double lr = 0.012;
     double holdout_tol = 0.75;
     bool   warm_start = false;
+    bool   orig_warm_start = false;
+    bool   is_continuation = false;
 };
 static MlQueuedTask g_queued_tasks[ML_ENGINE_MAX_SLOTS];
 static int          g_rr_cursor = 0;
+static uint64_t     g_next_task_id = 1;
+static uint64_t     g_loaded_task_id = 0;
+static int          g_loaded_n_use = 0;
 
 /* Pending job metadata for per-slot atomic double-buffered publication */
 static int        g_pending_slot = -1;
@@ -66,11 +72,14 @@ static int        g_active_buf[ML_ENGINE_MAX_SLOTS] = {0};
 static double     g_pending_holdout_tol = 0.25;
 static double     g_pending_ctr[3] = {0.0, 0.0, 0.0};
 static double     g_pending_rscale = 0.0;
+static uint64_t   g_pending_task_id = 0;
+static bool       g_pending_final_chunk = true;
 static bool       g_job_completed_sync = false;
 
 /* Per-slot candidate tracking (committed only after finite completion!) */
 static int        g_cand_initialized[ML_ENGINE_MAX_SLOTS] = {0};
 static int        g_cand_buf[ML_ENGINE_MAX_SLOTS] = {0};
+static uint64_t   g_cand_task_id[ML_ENGINE_MAX_SLOTS] = {0};
 static double     g_cand_ctr[ML_ENGINE_MAX_SLOTS][3] = {{0}};
 static double     g_cand_rscale[ML_ENGINE_MAX_SLOTS] = {0};
 
@@ -255,6 +264,7 @@ void ml_engine_init(void)
         g_active_buf[s] = 0;
         g_cand_initialized[s] = 0;
         g_cand_buf[s] = 1;
+        g_cand_task_id[s] = 0;
         g_cand_ctr[s][0] = g_cand_ctr[s][1] = g_cand_ctr[s][2] = 0.0;
         g_cand_rscale[s] = 0.0;
     }
@@ -279,7 +289,9 @@ void ml_engine_release_device_pools(void)
     if(g_train_space) {g_train_space->fence();}
     if(g_event_created) {g_train_event.destroy(); g_event_created = false;}
     if(g_primary_event_created) {g_primary_idle_event.destroy(); g_primary_event_created = false;}
-    for(int s = 0; s < ML_ENGINE_MAX_SLOTS; s++) {g_queued_tasks[s].valid = false; g_queued_tasks[s].samples.clear();}
+    for(int s = 0; s < ML_ENGINE_MAX_SLOTS; s++) {g_queued_tasks[s].valid = false; g_queued_tasks[s].task_id = 0; g_queued_tasks[s].samples.clear();}
+    g_loaded_task_id = 0;
+    g_loaded_n_use = 0;
     delete g_train_space;
     g_train_space = nullptr;
 
@@ -334,8 +346,19 @@ void ml_engine_enqueue_train_task(int slot_id,
     qt.lr = lr;
     qt.holdout_tol = holdout_tol;
     qt.warm_start = warm_start;
+    qt.orig_warm_start = warm_start;
+    qt.is_continuation = false;
+    qt.task_id = ++g_next_task_id;
     qt.valid = true;
 }
+
+static bool ml_engine_submit_async_train_impl(int slot_id,
+                                              const MLForceSample *h_samples, int n_samples,
+                                              const double ctr[3], const double v_ctr[3], const double a0[3],
+                                              double r_scale, double a_scale,
+                                              int n_adam_steps, double lr, double holdout_tol,
+                                              bool warm_start, uint64_t task_id, bool is_final_chunk,
+                                              bool is_continuation, bool orig_warm_start);
 
 bool ml_engine_dispatch_idle_tasks(int phase_id)
 {
@@ -382,17 +405,20 @@ bool ml_engine_dispatch_idle_tasks(int phase_id)
                         : ((phase_id == ML_IDLE_PHASE_TIMESTEP) ? 20 : 60);
     const int run_steps = std::min(qt.n_adam_steps, phase_cap);
     const int rem_steps = qt.n_adam_steps - run_steps;
-    const bool ok = ml_engine_submit_async_train(
+    const bool ok = ml_engine_submit_async_train_impl(
         pick, qt.samples.data(), (int)qt.samples.size(),
         qt.ctr, qt.v_ctr, qt.a0, qt.r_scale, qt.a_scale,
-        run_steps, qt.lr, qt.holdout_tol, qt.warm_start);
+        run_steps, qt.lr, qt.holdout_tol, qt.warm_start,
+        qt.task_id, (rem_steps == 0), qt.is_continuation, qt.orig_warm_start);
     if(ok) {
         g_stat_idle_dispatches++;
         if(rem_steps > 0) {
             qt.n_adam_steps = rem_steps;
             qt.warm_start = false; /* continue from persistent candidate buf & Adam state */
+            qt.is_continuation = true;
         } else {
             qt.valid = false;
+            qt.is_continuation = false;
         }
         g_rr_cursor = (pick + 1) % ML_ENGINE_MAX_SLOTS;
     }
@@ -441,7 +467,31 @@ bool ml_engine_poll_and_publish(void)
     g_job_completed_sync = false;
     const int slot = g_pending_slot;
     const int dst_buf = g_pending_buf;
+    const bool final_chunk = g_pending_final_chunk;
     g_pending_slot = -1;
+
+    if(!final_chunk) {
+        /* Intermediate chunk of a multi-quantum idle task: verify weights & Adam moments
+         * stayed finite (Codex V12.4 P1-1) before committing candidate state. */
+        const bool finite_inter = std::isfinite(g_host_holdout(0));
+        if(slot >= 0 && slot < ML_ENGINE_MAX_SLOTS && finite_inter) {
+            g_cand_initialized[slot] = 1;
+            g_cand_buf[slot] = dst_buf;
+            g_cand_task_id[slot] = g_pending_task_id;
+            g_cand_ctr[slot][0] = g_pending_ctr[0];
+            g_cand_ctr[slot][1] = g_pending_ctr[1];
+            g_cand_ctr[slot][2] = g_pending_ctr[2];
+            g_cand_rscale[slot] = g_pending_rscale;
+        } else if(slot >= 0 && slot < ML_ENGINE_MAX_SLOTS) {
+            g_cand_initialized[slot] = 0;
+            g_cand_task_id[slot] = 0;
+            if(g_queued_tasks[slot].valid && g_queued_tasks[slot].task_id == g_pending_task_id) {
+                g_queued_tasks[slot].valid = false;
+                g_queued_tasks[slot].is_continuation = false;
+            }
+        }
+        return false;
+    }
 
     const double hold_err = g_host_holdout(0);
     const bool finite_err = std::isfinite(hold_err);
@@ -449,12 +499,14 @@ bool ml_engine_poll_and_publish(void)
         /* Commit candidate metadata only after verified finite completion */
         g_cand_initialized[slot] = 1;
         g_cand_buf[slot] = dst_buf;
+        g_cand_task_id[slot] = g_pending_task_id;
         g_cand_ctr[slot][0] = g_pending_ctr[0];
         g_cand_ctr[slot][1] = g_pending_ctr[1];
         g_cand_ctr[slot][2] = g_pending_ctr[2];
         g_cand_rscale[slot] = g_pending_rscale;
     } else if(slot >= 0 && slot < ML_ENGINE_MAX_SLOTS) {
         g_cand_initialized[slot] = 0;
+        g_cand_task_id[slot] = 0;
     }
 
     const bool passed = (g_host_holdout(1) > 0.5 && finite_err && hold_err <= g_pending_holdout_tol);
@@ -492,6 +544,32 @@ bool ml_engine_submit_async_train(int slot_id,
                                   int n_adam_steps, double lr, double holdout_tol,
                                   bool warm_start)
 {
+    /* Direct same-slot submit supersedes any pending queued task on this slot and
+     * refuses to inherit an in-progress queued task's partial candidate state (Codex V12.6 P1). */
+    if(slot_id >= 0 && slot_id < ML_ENGINE_MAX_SLOTS && g_queued_tasks[slot_id].valid) {
+        if(g_queued_tasks[slot_id].is_continuation &&
+           g_cand_task_id[slot_id] == g_queued_tasks[slot_id].task_id) {
+            g_cand_initialized[slot_id] = 0;
+            g_cand_task_id[slot_id] = 0;
+        }
+        g_queued_tasks[slot_id].valid = false;
+        g_queued_tasks[slot_id].is_continuation = false;
+    }
+    return ml_engine_submit_async_train_impl(slot_id, h_samples, n_samples,
+                                             ctr, v_ctr, a0, r_scale, a_scale,
+                                             n_adam_steps, lr, holdout_tol, warm_start,
+                                             /*task_id=*/0ULL, /*is_final_chunk=*/true,
+                                             /*is_continuation=*/false, /*orig_warm_start=*/warm_start);
+}
+
+static bool ml_engine_submit_async_train_impl(int slot_id,
+                                              const MLForceSample *h_samples, int n_samples,
+                                              const double ctr[3], const double v_ctr[3], const double a0[3],
+                                              double r_scale, double a_scale,
+                                              int n_adam_steps, double lr, double holdout_tol,
+                                              bool warm_start, uint64_t task_id, bool is_final_chunk,
+                                              bool is_continuation, bool orig_warm_start)
+{
     if(!g_inited) {ml_engine_init();}
     if(slot_id < 0 || slot_id >= ML_ENGINE_MAX_SLOTS || !h_samples || n_samples < 16) {return false;}
 
@@ -511,20 +589,35 @@ bool ml_engine_submit_async_train(int slot_id,
     g_pending_slot = slot_id;
     g_pending_buf  = dst_buf;
     g_pending_holdout_tol = holdout_tol;
+    g_pending_task_id = task_id;
+    g_pending_final_chunk = is_final_chunk;
 
     const double rs = (r_scale > 1.0e-30) ? r_scale : 1.0;
     const double as = (a_scale > 1.0e-30) ? a_scale : 1.0;
     g_pending_ctr[0] = ctr[0]; g_pending_ctr[1] = ctr[1]; g_pending_ctr[2] = ctr[2];
     g_pending_rscale = rs;
 
-    /* Persistent candidate warm-start with matched optimizer state:
+    /* Persistent candidate warm-start with matched optimizer state (Codex V12.4 P1-2):
+     * - If continuing a multi-chunk queued task: resume its candidate weights & Adam state ONLY
+     *   if g_cand_task_id[slot_id] == task_id (prevents a direct same-slot submit from hijacking
+     *   the queued task's optimizer state); otherwise fall back cleanly to orig_warm_start.
      * - If warm_start: start from published weights (src_buf); keep Adam moments ONLY if the
-     *   last completed candidate IS src_buf (else reset Adam so weights & moments match!).
+     *   last completed candidate IS src_buf.
      * - Else if a prior finite candidate exists for a nearby center: resume its weights & Adam state. */
     bool continue_weights = false;
     bool keep_adam = false;
     int init_from_buf = dst_buf;
-    if(warm_start) {
+    if(is_continuation) {
+        if(task_id != 0ULL && g_cand_initialized[slot_id] && g_cand_task_id[slot_id] == task_id) {
+            continue_weights = true;
+            keep_adam = true;
+            init_from_buf = g_cand_buf[slot_id];
+        } else if(orig_warm_start) {
+            continue_weights = true;
+            keep_adam = false;
+            init_from_buf = src_buf;
+        }
+    } else if(warm_start) {
         continue_weights = true;
         init_from_buf = src_buf;
         keep_adam = (g_cand_initialized[slot_id] && g_cand_buf[slot_id] == src_buf);
@@ -541,11 +634,16 @@ bool ml_engine_submit_async_train(int slot_id,
         }
     }
 
-    /* Async H2D copy of immutable samples into persistent device ring */
-    memcpy(g_host_samples_stage.data(), h_samples, (size_t)n_use * sizeof(MLForceSample));
-    auto h_sub = Kokkos::subview(g_host_samples_stage, Kokkos::make_pair(0, n_use));
-    auto d_sub = Kokkos::subview(g_dev_samples, Kokkos::make_pair(0, n_use));
-    Kokkos::deep_copy(*g_train_space, d_sub, h_sub);
+    /* Async H2D copy of immutable samples into persistent device ring
+     * (skipped when continuing the exact same chunked idle task already resident on device!). */
+    if(task_id == 0ULL || task_id != g_loaded_task_id || n_use != g_loaded_n_use) {
+        memcpy(g_host_samples_stage.data(), h_samples, (size_t)n_use * sizeof(MLForceSample));
+        auto h_sub = Kokkos::subview(g_host_samples_stage, Kokkos::make_pair(0, n_use));
+        auto d_sub = Kokkos::subview(g_dev_samples, Kokkos::make_pair(0, n_use));
+        Kokkos::deep_copy(*g_train_space, d_sub, h_sub);
+        g_loaded_task_id = task_id;
+        g_loaded_n_use = n_use;
+    }
 
     auto d_models = g_dev_models;
     auto d_samples = g_dev_samples;
@@ -652,39 +750,62 @@ bool ml_engine_submit_async_train(int slot_id,
         });
     }
 
-    TeamPolicy hold_pol(*g_train_space, 1, Kokkos::AUTO);
-    hold_pol.set_scratch_size(0, Kokkos::PerTeam(ScratchBuf::shmem_size(2)));
-    Kokkos::parallel_for("ml_eng_holdout", hold_pol, KOKKOS_LAMBDA(const TeamMember &team) {
-        ScratchBuf h_sh(team.team_scratch(0), 2);
-        Kokkos::single(Kokkos::PerTeam(team), [&]() { h_sh(0) = 0.0; h_sh(1) = 0.0; });
-        team.team_barrier();
-        const MLNeuralPotential &m_ref = d_models(slot_id, dst_buf);
-        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n_use - n_train), [&](const int hk) {
-            const int k = n_train + hk;
-            double phi_h = 0.0, g_u[3] = {0.0, 0.0, 0.0};
-            m_ref.eval_phi_grad_u(d_samples(k).u, phi_h, g_u);
-            const double r0 = (-g_u[0]) - d_samples(k).a_target[0];
-            const double r1 = (-g_u[1]) - d_samples(k).a_target[1];
-            const double r2 = (-g_u[2]) - d_samples(k).a_target[2];
-            const double a0_n = d_samples(k).a_target[0];
-            const double a1_n = d_samples(k).a_target[1];
-            const double a2_n = d_samples(k).a_target[2];
-            Kokkos::atomic_add(&h_sh(0), sqrt(r0*r0 + r1*r1 + r2*r2));
-            Kokkos::atomic_add(&h_sh(1), sqrt(a0_n*a0_n + a1_n*a1_n + a2_n*a2_n));
+    if(is_final_chunk) {
+        TeamPolicy hold_pol(*g_train_space, 1, Kokkos::AUTO);
+        hold_pol.set_scratch_size(0, Kokkos::PerTeam(ScratchBuf::shmem_size(2)));
+        Kokkos::parallel_for("ml_eng_holdout", hold_pol, KOKKOS_LAMBDA(const TeamMember &team) {
+            ScratchBuf h_sh(team.team_scratch(0), 2);
+            Kokkos::single(Kokkos::PerTeam(team), [&]() { h_sh(0) = 0.0; h_sh(1) = 0.0; });
+            team.team_barrier();
+            const MLNeuralPotential &m_ref = d_models(slot_id, dst_buf);
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n_use - n_train), [&](const int hk) {
+                const int k = n_train + hk;
+                double phi_h = 0.0, g_u[3] = {0.0, 0.0, 0.0};
+                m_ref.eval_phi_grad_u(d_samples(k).u, phi_h, g_u);
+                const double r0 = (-g_u[0]) - d_samples(k).a_target[0];
+                const double r1 = (-g_u[1]) - d_samples(k).a_target[1];
+                const double r2 = (-g_u[2]) - d_samples(k).a_target[2];
+                const double a0_n = d_samples(k).a_target[0];
+                const double a1_n = d_samples(k).a_target[1];
+                const double a2_n = d_samples(k).a_target[2];
+                Kokkos::atomic_add(&h_sh(0), sqrt(r0*r0 + r1*r1 + r2*r2));
+                Kokkos::atomic_add(&h_sh(1), sqrt(a0_n*a0_n + a1_n*a1_n + a2_n*a2_n));
+            });
+            team.team_barrier();
+            Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                const bool finite_sums = isfinite(h_sh(0)) && isfinite(h_sh(1));
+                const double rel_err = (!finite_sums) ? NAN
+                                     : ((h_sh(1) > 1.0e-30) ? (h_sh(0) / h_sh(1)) : 1.0e30);
+                const int ok = (isfinite(rel_err) && rel_err <= holdout_tol) ? 1 : 0;
+                d_models(slot_id, dst_buf).holdout_rel_err = rel_err;
+                d_models(slot_id, dst_buf).valid = ok;
+                if(ok) {d_models(slot_id, dst_buf).generation += 1;}
+                d_hold(0) = rel_err;
+                d_hold(1) = ok ? 1.0 : 0.0;
+            });
         });
-        team.team_barrier();
-        Kokkos::single(Kokkos::PerTeam(team), [&]() {
-            const double rel_err = (h_sh(1) > 1.0e-30) ? (h_sh(0) / h_sh(1)) : 1.0e30;
-            const int ok = (isfinite(rel_err) && rel_err <= holdout_tol) ? 1 : 0;
-            d_models(slot_id, dst_buf).holdout_rel_err = rel_err;
-            d_models(slot_id, dst_buf).valid = ok;
-            if(ok) {d_models(slot_id, dst_buf).generation += 1;}
-            d_hold(0) = rel_err;
-            d_hold(1) = ok ? 1.0 : 0.0;
+        /* Async D2H to pinned host memory on the training stream before recording completion event (zero UVM). */
+        Kokkos::deep_copy(*g_train_space, g_host_holdout, g_dev_holdout);
+    } else {
+        /* Intermediate chunk finite-state guard (Codex V12.4 P1-1): verify updated weights & Adam
+         * moments are finite before exposing candidate state to continuation chunks. */
+        TeamPolicy fin_pol(*g_train_space, 1, Kokkos::AUTO);
+        Kokkos::parallel_for("ml_eng_check_finite", fin_pol, KOKKOS_LAMBDA(const TeamMember &team) {
+            int nonfinite = 0;
+            Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, ML_MLP_NPARAMS), [&](const int p, int &lbad) {
+                if(!isfinite(d_models(slot_id, dst_buf).w[p]) ||
+                   !isfinite(d_m(slot_id, p)) || !isfinite(d_v(slot_id, p))) {
+                    lbad = 1;
+                }
+            }, nonfinite);
+            team.team_barrier();
+            Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                d_hold(0) = (nonfinite == 0) ? 0.0 : NAN;
+                d_hold(1) = 0.0;
+            });
         });
-    });
-    /* Async D2H to pinned host memory on the training stream before recording completion event (zero UVM). */
-    Kokkos::deep_copy(*g_train_space, g_host_holdout, g_dev_holdout);
+        Kokkos::deep_copy(*g_train_space, g_host_holdout, g_dev_holdout);
+    }
 
     if(g_event_created && g_train_event.record(*g_train_space) == 0) {
         g_job_completed_sync = false;

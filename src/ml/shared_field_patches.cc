@@ -277,11 +277,6 @@ struct SfpPendingAttempt
 
 static SfpPendingAttempt g_pending;
 
-static inline int64_t sfp_floor_div2(int64_t v)
-{
-    return (v >= 0) ? (v >> 1) : ((v - 1) / 2);
-}
-
 static void init_ema(void)
 {
     if(g_ema_init) {return;}
@@ -918,7 +913,7 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
     }
     g_pending.t_sel = timediff(t0, my_second());
 #if defined(ML_SFP_SPARSE_POISSON)
-    ml_sfp_sparse_select(g_sp_candidates, processed_flag);
+    ml_sfp_sparse_select(g_sp_candidates, processed_flag, /*throttle_checked=*/false, /*l0_active=*/!g_patches.empty());
 #endif
 }
 

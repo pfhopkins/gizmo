@@ -31,6 +31,7 @@
 #include "../gravity/gpu_gravity_tree.h"
 #include "../gravity/let_data.h"
 #include "../core/proto.h"
+#include "../core/timestep_functions.h"
 #include "../mesh/kernel.h"
 #include "../gravity/gravtree_force_kernel.h"
 #include "../system/gpu_particles_arena.h"
@@ -75,10 +76,12 @@ constexpr double SPP_MAX_PHI_REL   = 0.05;  /* holdout Potential consistency tol
 constexpr double SPP_OCT_CLUMP_FAC = 10.0;  /* all-source octree sub-node overdensity veto */
 constexpr double SPP_THROTTLE_EMA  = 0.45;  /* promote low-acceptance sparse levels upward on rank */
 #if defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE
-constexpr int    SPP_MIN_RANK_CAND_DEV  = 4096;  /* device octree veto threshold when GPU tree mirror is current */
+constexpr int    SPP_MIN_RANK_CAND_DEV  = 4096;  /* default device octree veto threshold on sparse ranks */
+constexpr int    SPP_MIN_RANK_CAND_HOT  = 256;   /* hot-rank threshold when L0 patched this rank or S1 EMA yield >= 20% */
 constexpr int    SPP_MIN_RANK_CAND_HOST = 16384; /* host octree fallback threshold on reused-tree steps */
 #else
 constexpr int    SPP_MIN_RANK_CAND_DEV  = SPP_MIN_POP;
+constexpr int    SPP_MIN_RANK_CAND_HOT  = SPP_MIN_POP;
 constexpr int    SPP_MIN_RANK_CAND_HOST = SPP_MIN_POP;
 #endif
 
@@ -283,7 +286,7 @@ struct SppTargetOut
 struct SppPatchRes
 {
     int accepted;
-    int r_nan, r_fit, r_med, r_gen, r_bias, r_coh, r_var, r_untrim, r_phi, r_tid, r_sink;
+    int r_nan, r_fit, r_med, r_gen, r_bias, r_coh, r_var, r_untrim, r_phi, r_tid, r_sink, r_jerk;
     int jerk_ok;
 };
 
@@ -463,12 +466,13 @@ struct SppPending
 {
     bool active = false;
     bool ran_select = false;
+    int  min_cand_used = SPP_MIN_RANK_CAND_DEV;
     long long raw_cand = 0, cand = 0, tot = 0, acc = 0, rej = 0;
     long long pre_vox = 0, pre_3d = 0, pre_oct = 0;
     long long oct_dev = 0, oct_host = 0;
     long long saved = 0, anch = 0, fallb = 0;
     long long gas_acc = 0, gas_saved = 0;
-    long long r_nan = 0, r_fit = 0, r_med = 0, r_gen = 0, r_bias = 0, r_coh = 0, r_var = 0, r_untrim = 0, r_phi = 0, r_tid = 0, r_sink = 0;
+    long long r_nan = 0, r_fit = 0, r_med = 0, r_gen = 0, r_bias = 0, r_coh = 0, r_var = 0, r_untrim = 0, r_phi = 0, r_tid = 0, r_sink = 0, r_jerk = 0;
     long long lvl_acc[SPP_N_LEVELS] = {0};
     long long lvl_rej[SPP_N_LEVELS] = {0};
     double    ema_acc_next[6][SPP_N_LEVELS] = {{0}};
@@ -502,18 +506,44 @@ static long long g_calls = 0;
 static double    g_yield_ema = 1.0;
 static long long g_yield_calls = 0;
 static long long g_low_yield_skip_calls = 0;
+static double   *g_spp_drift_table_dev = nullptr;
 
-static bool spp_gpu_octree_ready(void)
+static bool spp_gpu_octree_pointers_ok(const struct gpu_gravity_tree_soa_t *soa, bool need_widening)
 {
-    const struct gpu_gravity_tree_soa_t *soa =
-        (gpu_gravity_tree_valid() && gpu_gravity_tree_nodes_current_at(All.Ti_Current))
-            ? gpu_gravity_tree_soa() : nullptr;
     const int soa_cap = gpu_gravity_tree_capacity();
     const int foreign_end_slot = MaxNodes + AllocatedForeignNodes;
-    return (soa != nullptr && soa->center != nullptr && soa->len != nullptr &&
-            soa->mass != nullptr && soa->sibling != nullptr && soa->nextnode != nullptr &&
-            soa->N_part != nullptr && soa->nextnode_aux != nullptr && soa->bitflags != nullptr &&
-            soa_cap >= foreign_end_slot && Numnodestree > 0 && All.TreeNodeIndexBase > 0);
+    if(!(soa != nullptr && soa->center != nullptr && soa->len != nullptr &&
+         soa->mass != nullptr && soa->sibling != nullptr && soa->nextnode != nullptr &&
+         soa->N_part != nullptr && soa->nextnode_aux != nullptr && soa->bitflags != nullptr &&
+         soa_cap >= foreign_end_slot && Numnodestree > 0 && All.TreeNodeIndexBase > 0)) {
+        return false;
+    }
+    if(need_widening && (soa->node_ti == nullptr || soa->vmax == nullptr)) {return false;}
+    return true;
+}
+
+static bool spp_gpu_octree_ready(bool repair_dirty, bool *all_current_out = nullptr)
+{
+    if(all_current_out) {*all_current_out = false;}
+    if(!gpu_gravity_tree_valid()) {return false;}
+    const struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
+    if(gpu_gravity_tree_nodes_current_at(All.Ti_Current)) {
+        if(!spp_gpu_octree_pointers_ok(soa, /*need_widening=*/false)) {return false;}
+        if(all_current_out) {*all_current_out = true;}
+        return true;
+    }
+    /* Reused/dynamically-updated tree: use GIZMO's canonical ONEWAY widen-on-open contract
+     * (gpu_gravity_tree_oneway_safe_at + motion_bound_widening on soa->node_ti & soa->vmax). */
+    if(!spp_gpu_octree_pointers_ok(soa, /*need_widening=*/true)) {return false;}
+    if(gpu_gravity_tree_oneway_safe_at(All.Ti_Current)) {return true;}
+    if(repair_dirty) {
+        if(gpu_node_dirty_count() > 0 && gpu_node_dirty_bring_gravity_current(All.Ti_Current) == 0) {
+            return (gpu_gravity_tree_oneway_safe_at(All.Ti_Current) != 0);
+        }
+        return false;
+    }
+    /* Precheck-only: do not mutate dirty claims before admission gates pass. */
+    return (gpu_node_dirty_count() > 0 && gpu_node_dirty_unsafe_events() == 0);
 }
 static long long g_stat_cand = 0, g_stat_tot = 0, g_stat_acc = 0, g_stat_rej = 0;
 static long long g_stat_pre_vox = 0, g_stat_pre_3d = 0, g_stat_pre_oct = 0;
@@ -521,7 +551,7 @@ static long long g_stat_oct_dev = 0, g_stat_oct_host = 0;
 static long long g_stat_saved = 0, g_stat_anch = 0, g_stat_fallb = 0;
 static long long g_stat_gas_acc = 0, g_stat_gas_saved = 0;
 static long long g_stat_r_nan = 0, g_stat_r_fit = 0, g_stat_r_med = 0, g_stat_r_gen = 0;
-static long long g_stat_r_bias = 0, g_stat_r_coh = 0, g_stat_r_var = 0, g_stat_r_untrim = 0, g_stat_r_phi = 0, g_stat_r_tid = 0, g_stat_r_sink = 0;
+static long long g_stat_r_bias = 0, g_stat_r_coh = 0, g_stat_r_var = 0, g_stat_r_untrim = 0, g_stat_r_phi = 0, g_stat_r_tid = 0, g_stat_r_sink = 0, g_stat_r_jerk = 0;
 static long long g_stat_lvl_acc[SPP_N_LEVELS] = {0};
 static long long g_stat_lvl_rej[SPP_N_LEVELS] = {0};
 static long long g_stat_sh_cnt = 0;
@@ -532,7 +562,7 @@ static double    g_time_sel = 0.0, g_time_fit = 0.0;
 
 static void print_spp_summary(void)
 {
-    constexpr int N_BASE = 26;
+    constexpr int N_BASE = 27;
     constexpr int N_TOT  = N_BASE + 2 * SPP_N_LEVELS + SPP_N_ERR_BINS;
     long long loc[N_TOT] = {
         g_stat_cand, g_stat_tot, g_stat_acc, g_stat_rej,
@@ -542,7 +572,7 @@ static void print_spp_summary(void)
         g_stat_r_bias, g_stat_r_coh, g_stat_r_var, g_stat_r_untrim, g_stat_r_phi,
         g_stat_sh_cnt, g_stat_r_tid, g_stat_r_sink,
         g_stat_oct_dev, g_stat_oct_host,
-        g_stat_gas_acc, g_stat_gas_saved
+        g_stat_gas_acc, g_stat_gas_saved, g_stat_r_jerk
     };
     int off = N_BASE;
     for(int l = 0; l < SPP_N_LEVELS; l++) {loc[off++] = g_stat_lvl_acc[l];}
@@ -555,11 +585,11 @@ static void print_spp_summary(void)
     MPI_Reduce(tloc, tmax, 3, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
     if(ThisTask == 0 && (glob[0] > 0 || glob[1] > 0)) {
         printf("ML_SFP_SPARSE_%s summary: patches=%lld (acc=%lld [gas=%lld] rej=%lld | pre_rej: oct=%lld vox=%lld 3d=%lld | oct_path: dev=%lld host=%lld | "
-               "gate_ovlp: nan=%lld fit=%lld med=%lld gen=%lld bias=%lld coh=%lld var=%lld untrim=%lld phi=%lld tid=%lld sink=%lld) "
+               "gate_ovlp: nan=%lld fit=%lld med=%lld gen=%lld bias=%lld coh=%lld var=%lld untrim=%lld phi=%lld tid=%lld sink=%lld jerk=%lld) "
                "walks(cand=%lld anch=%lld saved=%lld [gas=%lld] fallb=%lld) crit_rank(%lld->%lld, %.2fx) maxrank_s(sel=%.2f fit=%.2f)\n",
                SPP_SHADOW_ONLY ? "SHADOW" : "POISSON",
                glob[1], glob[2], glob[24], glob[3], glob[6], glob[4], glob[5], glob[22], glob[23],
-               glob[10], glob[11], glob[12], glob[13], glob[14], glob[15], glob[16], glob[17], glob[18], glob[20], glob[21],
+               glob[10], glob[11], glob[12], glob[13], glob[14], glob[15], glob[16], glob[17], glob[18], glob[20], glob[21], glob[26],
                glob[0], glob[8], glob[7], glob[25], glob[9],
                g_stat_crit_cand, g_stat_crit_after,
                (double)g_stat_crit_cand / std::max(g_stat_crit_after, 1LL),
@@ -593,7 +623,7 @@ static void print_spp_summary(void)
 
 } /* anonymous namespace */
 
-bool ml_sfp_sparse_should_skip_step(int n_act_hint)
+bool ml_sfp_sparse_should_skip_step(int n_act_hint, bool l0_active)
 {
     g_patches.clear();
     g_synth_indices.clear();
@@ -605,23 +635,28 @@ bool ml_sfp_sparse_should_skip_step(int n_act_hint)
     return true;
 #endif
     if(All.NumCurrentTiStep == 0) {return true;}
-    const bool use_dev_octree = spp_gpu_octree_ready();
+    const bool use_dev_octree = spp_gpu_octree_ready(/*repair_dirty=*/false);
 #if defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE
     if(!use_dev_octree) {return true;}
-    constexpr int kThrottleMinCand = SPP_MIN_RANK_CAND_DEV;
+#endif
+    const bool l0_hot = l0_active && (g_yield_calls < 8 || g_yield_ema >= 0.05);
+    const int dev_cand_floor = l0_hot ? SPP_MIN_RANK_CAND_HOT : SPP_MIN_RANK_CAND_DEV;
+#if defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE
+    const int kThrottleMinCand = dev_cand_floor;
 #else
     constexpr int kThrottleMinCand = 65536;
 #endif
-    const int min_rank_cand = use_dev_octree ? SPP_MIN_RANK_CAND_DEV : SPP_MIN_RANK_CAND_HOST;
+    const int min_rank_cand = use_dev_octree ? dev_cand_floor : SPP_MIN_RANK_CAND_HOST;
     if(n_act_hint < min_rank_cand) {return true;}
-    if(n_act_hint >= kThrottleMinCand && g_yield_calls >= 3 && g_yield_ema < 0.14) {
+    if(!l0_hot && n_act_hint >= kThrottleMinCand && g_yield_calls >= 3 && g_yield_ema < 0.14) {
         g_low_yield_skip_calls++;
         if((g_low_yield_skip_calls & 31) != 0) {return true;}
     }
     return false;
 }
 
-void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *processed_flag, bool throttle_checked)
+void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *processed_flag,
+                          bool throttle_checked, bool l0_active)
 {
     init_monos();
     init_spp_ema();
@@ -640,26 +675,40 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
     print_startup_banner_once("ACTIVE (Kokkos device Ridge-Phi_3, K=24+8, octree+8x8x8 pre-gate, levels 2h..512h)");
 
     if(All.NumCurrentTiStep == 0) {return;}
-    const struct gpu_gravity_tree_soa_t *soa =
-        (gpu_gravity_tree_valid() && gpu_gravity_tree_nodes_current_at(All.Ti_Current))
-            ? gpu_gravity_tree_soa() : nullptr;
     const int local_end_slot   = Numnodestree;
     const int foreign_beg_slot = MaxNodes;
     const int foreign_end_slot = MaxNodes + AllocatedForeignNodes;
-    const bool use_dev_octree  = spp_gpu_octree_ready();
+    bool tree_all_current      = false;
+    bool use_dev_octree        = spp_gpu_octree_ready(/*repair_dirty=*/false, &tree_all_current);
 #if defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE
-    /* Device-only policy on GPU builds: never fall back to slow host UVM octree walks
-     * on reused-tree steps where the GPU tree mirror is not yet drifted to All.Ti_Current. */
+    /* Device-only policy on GPU builds: require GPU tree mirror (current or oneway-safe). */
     if(!use_dev_octree) {return;}
-    constexpr int kThrottleMinCand = SPP_MIN_RANK_CAND_DEV;
+#endif
+    /* On hot cluster ranks where L0 already found dense patches (unless S1 repeatedly yielded <5%)
+     * or S1 EMA yield >= 20%, unlock GPU-vetoed S1 down to 256 unpatched halo stars (captures
+     * FIRE-big's 201s slow-rank treeimbal without touching sparse m13z0 ranks where L0=0). */
+    const bool l0_hot = l0_active && (g_yield_calls < 8 || g_yield_ema >= 0.05);
+    const int dev_cand_floor = l0_hot ? SPP_MIN_RANK_CAND_HOT : SPP_MIN_RANK_CAND_DEV;
+#if defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE
+    const int kThrottleMinCand = dev_cand_floor;
 #else
     constexpr int kThrottleMinCand = 65536;
 #endif
-    const int min_rank_cand = use_dev_octree ? SPP_MIN_RANK_CAND_DEV : SPP_MIN_RANK_CAND_HOST;
+    const int min_rank_cand = use_dev_octree ? dev_cand_floor : SPP_MIN_RANK_CAND_HOST;
     const long long raw_cand = (long long)candidates.size();
-    if(raw_cand < min_rank_cand) {
+    bool consumed_probe = (throttle_checked && !l0_hot && g_yield_calls >= 3 && g_yield_ema < 0.14);
+    /* Amdahl rank-fraction guard (GPU): if S1 candidates are < 20% of this rank's active
+     * particles and L0 found no dense clusters here (e.g. gas-dominated fire2ics rungs),
+     * skipping avoids paying a second GPU fallback walk pass for < 3-5% max walk savings. */
+    const bool low_amdahl_frac =
+#if defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE
+        (!l0_hot && (long long)ActiveParticleList.size() >= 16384 && raw_cand * 5 < (long long)ActiveParticleList.size());
+#else
+        false;
+#endif
+    if(raw_cand < min_rank_cand || low_amdahl_frac) {
         /* Do not let a non-qualifying (e.g. gas-dominated) step consume the 1-in-32 probe slot. */
-        if(throttle_checked && g_yield_calls >= 3 && g_yield_ema < 0.14 && g_low_yield_skip_calls > 0) {
+        if(consumed_probe && g_low_yield_skip_calls > 0) {
             g_low_yield_skip_calls--;
         }
         return;
@@ -668,12 +717,34 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
      * when S1's smoothed savings EMA drops below 14% across >= 3 qualifying steps,
      * skip the host multi-level sort on 31/32 steps (never triggers on high-yield regimes
      * like Regime 7 or FIRE-big hot ranks where savings are 45-65%). */
-    if(!throttle_checked && raw_cand >= kThrottleMinCand && g_yield_calls >= 3 && g_yield_ema < 0.14) {
+    if(!throttle_checked && !l0_hot && raw_cand >= kThrottleMinCand && g_yield_calls >= 3 && g_yield_ema < 0.14) {
         g_low_yield_skip_calls++;
         if((g_low_yield_skip_calls & 31) != 0) {return;}
+        consumed_probe = true;
     }
 
+    /* Now that admission & throttle gates passed, repair any pending host-lazy-drifted node
+     * claims (O(claims), zero cost when clean) and refresh device drift tables if widening. */
+    struct DriftKickTableView drift_tables{};
+    const struct gpu_gravity_tree_soa_t *soa = nullptr;
+    if(use_dev_octree) {
+        use_dev_octree = spp_gpu_octree_ready(/*repair_dirty=*/true, &tree_all_current);
+        if(use_dev_octree && !tree_all_current) {
+            if(drift_kick_table_mirror_refresh(&g_spp_drift_table_dev, &drift_tables) != 0) {
+                use_dev_octree = false;
+            }
+        }
+        if(use_dev_octree) {soa = gpu_gravity_tree_soa();}
+    }
+#if defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE
+    if(!use_dev_octree || !soa) {
+        if(consumed_probe && g_low_yield_skip_calls > 0) {g_low_yield_skip_calls--;}
+        return;
+    }
+#endif
+
     g_pend.active = true;
+    g_pend.min_cand_used = min_rank_cand;
     g_pend.raw_cand = raw_cand;
     const double t0 = my_second();
     static constexpr double kPow2Quarter[4] = {
@@ -774,6 +845,10 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
 
     g_pend.cand = (long long)g_keys.size();
     if((int)g_keys.size() < min_rank_cand) {
+        /* Codex V12.4 P2-2: do not burn a 1-in-32 probe slot when key filtering drops below floor. */
+        if(consumed_probe && g_low_yield_skip_calls > 0) {
+            g_low_yield_skip_calls--;
+        }
         g_pend.t_sel = timediff(t0, my_second());
         return;
     }
@@ -971,6 +1046,11 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
                 const long              *t_npart    = soa->N_part;
                 const int               *t_aux      = soa->nextnode_aux;
                 const int               *t_ftag     = soa->foreign_leaf_tag;
+                const integertime       *t_node_ti  = soa->node_ti;
+                const MyFloat           *t_vmax     = soa->vmax;
+                const integertime        ti_now     = All.Ti_Current;
+                const bool               all_curr   = tree_all_current;
+                const DriftKickTableView dtab_snap  = drift_tables;
 
                 Kokkos::parallel_for("ml_spp_dev_octree_clump", Kokkos::RangePolicy<SppExecSpace>(exec, 0, n_runs),
                 KOKKOS_LAMBDA(const int ri) {
@@ -1001,7 +1081,16 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
                         const bool in_foreign = (slot >= foreign_beg_slot && slot < foreign_end_slot);
                         if(!in_local && !in_foreign) {veto = 1; break;}
                         const double nlen = (double)t_len[slot];
-                        const double eff_hlen = 0.5 * nlen;
+                        double pad_len = 0.0;
+                        if(!all_curr) {
+                            const integertime nti = t_node_ti[slot];
+                            if(nti > ti_now) {veto = 1; break;}
+                            if(nti < ti_now) {
+                                pad_len = motion_bound_widening((double)t_vmax[slot], nti, ti_now, &dtab_snap);
+                                if(!motion_bound_widening_is_valid(pad_len)) {veto = 1; break;}
+                            }
+                        }
+                        const double eff_hlen = 0.5 * (nlen + pad_len);
                         const double nc[3] = {(double)t_center[slot][0], (double)t_center[slot][1], (double)t_center[slot][2]};
                         double d[3];
                         ml_min_image_dev(nc, q.ctr, bgeom, d);
@@ -1631,10 +1720,19 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
                     const SppAnchorRec &ar = sub_d_anch(a_off + a);
                     const double b4[4] = {1.0, u_fit_s[3*a + 0], u_fit_s[3*a + 1], u_fit_s[3*a + 2]};
                     const double dv[3] = {ar.vel[0] - v_bar[0], ar.vel[1] - v_bar[1], ar.vel[2] - v_bar[2]};
+                    /* Fit Eulerian jerk using the EXACT SAME smooth polynomial Hessian H_pred
+                     * that holdout & target synthesis evaluate (eliminates noisy discrete ar.tid*dv
+                     * mismatch on virialized sparse stars). */
+                    double psi_f = 0.0, ap_f[3], hp_f[6];
+                    eval_poly_and_derivs_sp_dev(&u_fit_s[3*a], monos, coef, psi_f, ap_f, hp_f);
+                    const double tf[6] = {
+                        hp_f[0]*pm.inv_half, hp_f[1]*pm.inv_half, hp_f[2]*pm.inv_half,
+                        hp_f[3]*pm.inv_half, hp_f[4]*pm.inv_half, hp_f[5]*pm.inv_half
+                    };
                     const double Tv[3] = {
-                        ar.tid[0]*dv[0] + ar.tid[3]*dv[1] + ar.tid[4]*dv[2],
-                        ar.tid[3]*dv[0] + ar.tid[1]*dv[1] + ar.tid[5]*dv[2],
-                        ar.tid[4]*dv[0] + ar.tid[5]*dv[1] + ar.tid[2]*dv[2]
+                        tf[0]*dv[0] + tf[3]*dv[1] + tf[4]*dv[2],
+                        tf[3]*dv[0] + tf[1]*dv[1] + tf[5]*dv[2],
+                        tf[4]*dv[0] + tf[5]*dv[1] + tf[2]*dv[2]
                     };
                     for(int r = 0; r < 4; r++) {
                         for(int c = 0; c < 4; c++) {AJ[r][c] += b4[r] * b4[c];}
@@ -1701,9 +1799,10 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
                     if(n_bad_j > 1) {jok = false;}
                 }
                 jerk_ok = jok ? 1 : 0;
-#if !defined(ADAPTIVE_TREEFORCE_UPDATE)
-                if(!jerk_ok) {accepted = false; pr.r_fit = 1;}
-#endif
+                /* Require holdout-verified GravJerk to accept (also under ADAPTIVE_TREEFORCE_UPDATE:
+                 * accepting with !jerk_ok + time_since_last_treeforce=1e30 destroys ATFU multi-step
+                 * force reuse on the next step, doubling total walk count!). */
+                if(!jerk_ok) {accepted = false; pr.r_jerk = 1;}
             }
 #endif
 
@@ -1791,7 +1890,7 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
     long long s_tot = n_patches, s_acc = 0, s_rej = 0;
     long long s_saved = 0, s_anch = (long long)n_patches * SPP_N_ANCH, s_fallb = 0;
     long long s_gas_acc = 0, s_gas_saved = 0;
-    long long r_nan = 0, r_fit = 0, r_med = 0, r_gen = 0, r_bias = 0, r_coh = 0, r_var = 0, r_untrim = 0, r_phi = 0, r_tid = 0, r_sink = 0;
+    long long r_nan = 0, r_fit = 0, r_med = 0, r_gen = 0, r_bias = 0, r_coh = 0, r_var = 0, r_untrim = 0, r_phi = 0, r_tid = 0, r_sink = 0, r_jerk = 0;
 #if SPP_SHADOW_ONLY
     long long sh_cnt = 0;
     long long sh_bins[SPP_N_ERR_BINS] = {0};
@@ -1824,7 +1923,7 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
             s_rej++;
             r_nan += pr.r_nan; r_fit += pr.r_fit; r_med += pr.r_med; r_gen += pr.r_gen;
             r_bias += pr.r_bias; r_coh += pr.r_coh; r_var += pr.r_var; r_untrim += pr.r_untrim;
-            r_phi += pr.r_phi; r_tid += pr.r_tid; r_sink += pr.r_sink;
+            r_phi += pr.r_phi; r_tid += pr.r_tid; r_sink += pr.r_sink; r_jerk += pr.r_jerk;
             for(int idx : pe.skipped) {
 #if !SPP_SHADOW_ONLY
                 processed_flag[idx] = 0;
@@ -1927,6 +2026,7 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
     g_pend.r_phi    = r_phi;
     g_pend.r_tid    = r_tid;
     g_pend.r_sink   = r_sink;
+    g_pend.r_jerk   = r_jerk;
 #if SPP_SHADOW_ONLY
     g_pend.sh_cnt = sh_cnt;
     g_pend.sh_max = sh_max;
@@ -1947,8 +2047,10 @@ void ml_sfp_sparse_post_finalize(void)
     if(g_pend.active) {
         if(g_pend.ran_select) {
             g_sel_calls++;
+            /* Codex V12.4 P2-1: update yield EMA against the actual floor used on this step
+             * (including hot-rank 256..4095 steps) so zero-yield hot ranks decay cleanly. */
 #if defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE
-            constexpr int kThrottleMinCand = SPP_MIN_RANK_CAND_DEV;
+            const int kThrottleMinCand = g_pend.min_cand_used;
 #else
             constexpr int kThrottleMinCand = 65536;
 #endif
@@ -1987,6 +2089,7 @@ void ml_sfp_sparse_post_finalize(void)
         g_stat_r_phi    += g_pend.r_phi;
         g_stat_r_tid    += g_pend.r_tid;
         g_stat_r_sink   += g_pend.r_sink;
+        g_stat_r_jerk   += g_pend.r_jerk;
         for(int l = 0; l < SPP_N_LEVELS; l++) {
             g_stat_lvl_acc[l] += g_pend.lvl_acc[l];
             g_stat_lvl_rej[l] += g_pend.lvl_rej[l];
@@ -2026,6 +2129,10 @@ void ml_sfp_sparse_post_finalize(void)
 void ml_sfp_sparse_release_device_pools(void)
 {
     g_pools.release();
+    if(g_spp_drift_table_dev) {
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_spp_drift_table_dev);
+        g_spp_drift_table_dev = nullptr;
+    }
 }
 
 void ml_sfp_sparse_finalize(void)
@@ -2036,8 +2143,8 @@ void ml_sfp_sparse_finalize(void)
 
 #else
 
-bool ml_sfp_sparse_should_skip_step(int) { return true; }
-void ml_sfp_sparse_select(const std::vector<int> &, unsigned char *, bool) {}
+bool ml_sfp_sparse_should_skip_step(int, bool) { return true; }
+void ml_sfp_sparse_select(const std::vector<int> &, unsigned char *, bool, bool) {}
 int  ml_sfp_sparse_fit_and_fill(unsigned char *) { return 0; }
 void ml_sfp_sparse_post_finalize(void) {}
 void ml_sfp_sparse_release_device_pools(void) {}
