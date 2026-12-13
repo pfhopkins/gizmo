@@ -81,7 +81,7 @@ def test_resolvedism_softening(num_mpi_ranks, num_omp_threads):
     for snap in snaps:
         d = _read(snap)
         g, s, t = d["PartType0"], d["PartType4"], d["time"]
-        h = g["SmoothingLength"]
+        h = g["KernelMaxRadius"]
         dev = np.max(np.abs(g["Softening_KernelRadius"] / h - 1))
         if dev > RTOL_FIELD:
             failures.append(f"gas_kernel t={t:g}: gas softening is not the kernel radius (max |soft/h - 1| = {dev:.3g})")
