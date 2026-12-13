@@ -4,7 +4,7 @@ test_exchange_rate: a cold | warm box (sound speeds 1:8) puts neighbouring cells
 metal mass of every species is conserved to round-off and no fraction goes negative. The amount exchanged is checked against
 a reference with a known answer: the default scheme (flag off) with every cell on one short common step, where each cell's
 half of a pair exchange makes the whole exchange exact. Per cell and per layer the flag must give the same amount, and a
-species with a step along y must diffuse down the step by the reference's amount.
+species in bands along y must diffuse into the empty bands by the reference's amount.
 
 test_debit_bound: light cells rich in one species next to heavy cells with none of it, in a fast hot flow, so that a pair can
 ask for more than a light cell holds: the bound on each debit must keep every fraction non-negative, without the floor,
@@ -34,9 +34,9 @@ DT_MAX = 0.003125  # MaxSizeTimestep of the params file
 MAX_DRIFT = 1e-12  # relative change of each species' total metal mass, any snapshot
 MAX_LAYER_DEV = 0.05  # per x-layer slope of the exchange against the reference
 MAX_CELL_DEV = 0.10  # cell-by-cell sum|d - ref| / sum|ref|
-MAX_STEP_DEV = 0.10  # species-2 gain of the upper half against the reference
+MAX_STEP_DEV = 0.10  # species-2 gain of the empty bands against the reference
 MIN_EXCHANGED = 0.01  # power: exchanged fraction of species 0 in the reference
-MIN_STEP_GAIN = 1e-3  # power: species-2 gain of the upper half / species-2 total
+MIN_STEP_GAIN = 1e-3  # power: species-2 gain of the empty bands / species-2 total
 MIN_TWO_BIN_STEPS = 0.25  # power: fraction of steps with two time bins of >= 1000 cells each
 MIN_LIGHT_LOSS = 0.10  # power: fraction of species 0 that has left the light cells
 
@@ -131,16 +131,16 @@ def test_exchange_rate(num_omp_threads):
     slope = np.array([(d[layer == l, 0] * ref[layer == l, 0]).sum() / (ref[layer == l, 0] ** 2).sum() for l in range(20)])
     cell = np.abs(d - ref)[:, :2].sum(0) / np.abs(ref)[:, :2].sum(0)
     moved = np.abs(ref[:, 0]).sum() / math.fsum(m0 * Z0[:, 0])
-    upper = x0[:, 1] >= 0.5 * BOX
-    gain, gain_ref = d[upper, 2].sum(), ref[upper, 2].sum()
+    empty = Z0[:, 2] == 0
+    gain, gain_ref = d[empty, 2].sum(), ref[empty, 2].sum()
     total2 = math.fsum(m0 * Z0[:, 2])
     print(f"RESULT rate: exchange / reference per layer in x {np.round(slope, 3)}, cell by cell {np.round(cell, 4)}, "
-          f"exchanged fraction of species 0 {moved:.3f}; species 2 gain of the upper half {gain / total2:.3e} of its total, "
+          f"exchanged fraction of species 0 {moved:.3f}; species 2 gain of the empty bands {gain / total2:.3e} of its total, "
           f"reference {gain_ref / total2:.3e}")
     assert moved >= MIN_EXCHANGED, "NO TRANSFER: hardly any metal moved in the reference"
     assert np.abs(slope - 1).max() <= MAX_LAYER_DEV and np.all(cell <= MAX_CELL_DEV), \
         f"RATE: layers {slope.min():.3f} to {slope.max():.3f}, cell by cell {cell}"
-    assert gain > 0 and gain / total2 >= MIN_STEP_GAIN, f"DIRECTION: species 2 gain of the upper half {gain / total2:.3e}"
+    assert gain > 0 and gain / total2 >= MIN_STEP_GAIN, f"DIRECTION: species 2 gain of the empty bands {gain / total2:.3e}"
     assert abs(gain / gain_ref - 1) <= MAX_STEP_DEV, f"DIRECTION: species 2 gain {gain / gain_ref:.3f} of the reference's"
 
 

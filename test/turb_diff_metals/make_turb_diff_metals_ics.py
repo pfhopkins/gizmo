@@ -2,7 +2,7 @@
 
 "rate": cold gas (1e3 K) for x < L/2 and warm gas (6.4e4 K) for x > L/2 at equal density, so the two halves sit in
 different time bins, in a slow shear flow that sets the Smagorinsky diffusivity. Species 0 and 1 are random from cell to
-cell (r and 1 - r, in solar units), species 2 is a step along y (solar for y < L/2, zero above).
+cell (r and 1 - r, in solar units), species 2 lies in bands along y (solar where y mod L/2 < L/4, zero elsewhere).
 
 "bound": one cell in 27 has 1/100 of the mass of the others and holds species 0 (0.5) but no species 1; the others hold
 species 1 (0.01) but no species 0; species 2 is solar everywhere. Gas at x > L/2 is hot (1e6 K) and fast (random 75 km/s),
@@ -41,7 +41,7 @@ def make_ics(filename, case="rate", seed=42):
         v = 2.0 * np.stack([np.sin(k * x[:, 1]), np.sin(k * x[:, 2]), np.sin(k * x[:, 0])], axis=1)
         r = rng.uniform(0, 1, n)
         Z[:, 0], Z[:, 1] = Z_SOLAR * r, Z_SOLAR * (1 - r)
-        Z[:, 2] = np.where(x[:, 1] < 0.5 * BOX, Z_SOLAR, 0.0)
+        Z[:, 2] = np.where(x[:, 1] % (0.5 * BOX) < 0.25 * BOX, Z_SOLAR, 0.0)
     elif case == "bound":
         light = (idx % 3 == 1).all(axis=1)
         hot = x[:, 0] > 0.5 * BOX
