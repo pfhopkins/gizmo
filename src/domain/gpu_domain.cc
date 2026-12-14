@@ -543,10 +543,6 @@ static char  *g_pin_send_part     = nullptr;
 static size_t g_pin_send_part_cap = 0;
 static char  *g_pin_send_gas      = nullptr;
 static size_t g_pin_send_gas_cap  = 0;
-static char  *g_pin_fused_send    = nullptr;
-static size_t g_pin_fused_send_cap = 0;
-static char  *g_pin_fused_recv    = nullptr;
-static size_t g_pin_fused_recv_cap = 0;
 static constexpr size_t g_pin_send_slab_limit = (size_t) 640 * 1024 * 1024;
 
 static size_t gpu_domain_pin_growth(size_t requested, size_t current)
@@ -596,47 +592,6 @@ int gpu_domain_acquire_pinned_send_host(size_t part_bytes, size_t gas_bytes,
     *gas_out = gas_bytes ? (struct gas_cell_data *) g_pin_send_gas : nullptr;
     return 1;
 }
-
-/* Persistent byte slabs for the fused non-CHIMES migration wire.  The bounded
- * allocation keeps the established chunked fallback available for giant ranks. */
-int gpu_domain_acquire_pinned_fused_host(size_t send_bytes, size_t recv_bytes,
-                                         char **send_out, char **recv_out)
-{
-    if(send_out) {*send_out = nullptr;}
-    if(recv_out) {*recv_out = nullptr;}
-    if(!send_out || !recv_out || gizmo_gpu_default_space_is_host()) {return 0;}
-    if(send_bytes > g_pin_send_slab_limit || recv_bytes > g_pin_send_slab_limit) {return 0;}
-    size_t send_cap = gpu_domain_pin_growth(send_bytes, g_pin_fused_send_cap);
-    size_t recv_cap = gpu_domain_pin_growth(recv_bytes, g_pin_fused_recv_cap);
-    if(send_cap > g_pin_send_slab_limit) {send_cap = g_pin_send_slab_limit;}
-    if(recv_cap > g_pin_send_slab_limit) {recv_cap = g_pin_send_slab_limit;}
-    const size_t grow_bytes = (send_cap > g_pin_fused_send_cap ? send_cap : 0) +
-                              (recv_cap > g_pin_fused_recv_cap ? recv_cap : 0);
-    const int grow_blocks = (send_cap > g_pin_fused_send_cap ? 1 : 0) +
-                            (recv_cap > g_pin_fused_recv_cap ? 1 : 0);
-    if(grow_bytes > 0 && !gizmo_alloc_fits_this_rank(grow_bytes, grow_blocks)) {return 0;}
-    char *new_send = nullptr, *new_recv = nullptr;
-    if(send_cap > g_pin_fused_send_cap) {
-        new_send = (char *) gizmo_gpu_alloc_pinned_host(send_cap, "gpu_domain_pin_fused_send");
-        if(!new_send) {return 0;}
-    }
-    if(recv_cap > g_pin_fused_recv_cap) {
-        new_recv = (char *) gizmo_gpu_alloc_pinned_host(recv_cap, "gpu_domain_pin_fused_recv");
-        if(!new_recv) {if(new_send) {gizmo_gpu_free_pinned_host(new_send);} return 0;}
-    }
-    if(new_send) {
-        if(g_pin_fused_send) {gizmo_gpu_free_pinned_host(g_pin_fused_send);}
-        g_pin_fused_send = new_send; g_pin_fused_send_cap = send_cap;
-    }
-    if(new_recv) {
-        if(g_pin_fused_recv) {gizmo_gpu_free_pinned_host(g_pin_fused_recv);}
-        g_pin_fused_recv = new_recv; g_pin_fused_recv_cap = recv_cap;
-    }
-    *send_out = g_pin_fused_send;
-    *recv_out = g_pin_fused_recv;
-    return 1;
-}
-
 
 int gpu_domain_pack_exports(int n, int ntask, const int *togo, const int *togo_gas, long count_togo, long count_togo_gas,
                             int direct, unsigned long long *order_out,
@@ -1318,8 +1273,6 @@ void gpu_domain_release(void)
     dd_buf_free_unfenced(g_pack);
     if(g_pin_send_part) {gizmo_gpu_free_pinned_host(g_pin_send_part); g_pin_send_part = nullptr; g_pin_send_part_cap = 0;}
     if(g_pin_send_gas) {gizmo_gpu_free_pinned_host(g_pin_send_gas); g_pin_send_gas = nullptr; g_pin_send_gas_cap = 0;}
-    if(g_pin_fused_send) {gizmo_gpu_free_pinned_host(g_pin_fused_send); g_pin_fused_send = nullptr; g_pin_fused_send_cap = 0;}
-    if(g_pin_fused_recv) {gizmo_gpu_free_pinned_host(g_pin_fused_recv); g_pin_fused_recv = nullptr; g_pin_fused_recv_cap = 0;}
     g_dest_n = -1;
     g_keys_n = -1;
 }
