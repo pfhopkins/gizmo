@@ -1,0 +1,23 @@
+% Periodic box with a hot spot, no gravity (OUTPUT_ENERGY_STEP_TRACE). Every cell in the top bin (MaxSizeTimestep below the Courant step),
+% so every step ends in a full sync; the test runs it at this step and at half of it.
+InitCondFile                       energy_step_trace_ics
+OutputDir                          output
+TimeMax                            0.002
+BoxSize                            1
+TimeBetSnapshot                    0.001
+MaxSizeTimestep                    1.6e-5
+MinSizeTimestep                    1e-14
+DesNumNgb                          32
+UnitLength_in_cm                   3.085678e21
+UnitMass_in_g                      1.989e43
+UnitVelocity_in_cm_per_s           1e5
+PartAllocFactor                    3.0
+InitGasTemp                        0
+MinGasTemp                         10
+SofteningGas                       0.02
+SofteningHalo                      0.1
+SofteningDisk                      0.07
+SofteningBulge                     0.07
+SofteningStars                     0.05
+SofteningBndry                     0.07
+HostThreadMinCount                 1
