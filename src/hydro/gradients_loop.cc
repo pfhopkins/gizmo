@@ -1135,6 +1135,10 @@ void GradientsSpec::apply_active_writeback_device(const neighbor_loop_args& args
     GradCompactOut       *d_out = (GradCompactOut *)aux->d_grad_out;
     const int in_place = aux->gpu_in_place;
     const int grad_iter = aux->grad_iter;
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    int *const touched_list = s_metal_touched_list, *const touched_count = s_metal_touched_count;
+    const int n_gas_local = N_gas;
+#endif
 
     GIZMO_GPU_ENSURE_ALL_FRESH();
     Kokkos::parallel_for("grad_dev_wb", chunk_count, KOKKOS_LAMBDA(const int kk) {
@@ -1157,6 +1161,14 @@ void GradientsSpec::apply_active_writeback_device(const neighbor_loop_args& args
 #endif
 #else
         (void)grad_iter;
+#endif
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+        /* the row's own count, as the host writeback adds it: neighbours' counts are already in */
+        if(out.MetalExchangeNumPairs > 0 && Kokkos::atomic_fetch_add(&CellP_canon[i].MetalExchangeNumPairs, out.MetalExchangeNumPairs) == 0
+           && i < n_gas_local && touched_count) {
+            const int slot = Kokkos::atomic_fetch_add(touched_count, 1);
+            if(slot < METAL_EXCHANGE_TOUCHED_CAP) {touched_list[slot] = i;}
+        }
 #endif
 
         auto &G = in_place ? CellP_canon[i].Gradients : d_out[aa].Gradients;
