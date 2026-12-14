@@ -1927,7 +1927,7 @@ static void gx_walk_export_discover(
     }
     const bool need_cpu_walk = !device_sender_done || (device_sender_result.fallback != nullptr);
     if(walk_alloc_ok && need_cpu_walk && map_ptr && n_local_queries > 0) {
-        mode_b_host_tree_ensure_for_host_fallback();
+        mode_b_host_tree_ensure_for_host_fallback_if_worth(device_sender_done ? 0 : (long)n_local_queries);
         const ModeBTopleafMap &map = *map_ptr;
         auto &tsink = s_tsink;
 #ifdef _OPENMP
@@ -2164,7 +2164,7 @@ static void gx_walk_export_discover(
      * buffer growth has finished, in ascending peer order; the shared accept then drifts and
      * accepts candidates (threaded) and emits serially. */
     if(receiver_ok && !receiver_done_on_device) {
-        mode_b_host_tree_ensure_for_host_fallback();
+        mode_b_host_tree_ensure_for_host_fallback_if_worth(tot_r);
         struct gx_cand_span { int tid; size_t off; int len; };
         std::vector<std::vector<int>> tcands;
         std::vector<struct gx_cand_span> cand_spans;

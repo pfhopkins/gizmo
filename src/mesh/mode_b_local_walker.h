@@ -169,6 +169,9 @@ struct ModeBHostTreeMutableView {
 void mode_b_host_tree_build(void);
 /* Build the host-DRAM view on demand before a host fallback walk. */
 void mode_b_host_tree_ensure_for_host_fallback(void);
+/* Same, but only when work_count is large enough (>= 256) to amortize packing the host mirror;
+ * tiny-N host walks traverse Nodes[]/Nextnode[] directly without paying O(Numnodestree). */
+void mode_b_host_tree_ensure_for_host_fallback_if_worth(long work_count);
 /* Returns non-NULL iff the host-DRAM view is active and valid for the standing tree. */
 const ModeBHostTreeView *mode_b_host_tree_view_if_ready(void);
 /* Populates *out and returns 1 iff the host-DRAM view is active and valid for in-place

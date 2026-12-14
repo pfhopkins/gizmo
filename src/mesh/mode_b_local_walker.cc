@@ -543,7 +543,16 @@ void mode_b_host_tree_build(void)
 void mode_b_host_tree_ensure_for_host_fallback(void)
 {
     if(mode_b_host_tree_view_if_ready() != nullptr) {return;}
+#ifdef _OPENMP
+    if(omp_in_parallel()) {return;}
+#endif
     mode_b_host_tree_build();
+}
+
+void mode_b_host_tree_ensure_for_host_fallback_if_worth(long work_count)
+{
+    if(work_count < 256) {return;}
+    mode_b_host_tree_ensure_for_host_fallback();
 }
 
 const ModeBHostTreeView *mode_b_host_tree_view_if_ready(void)
@@ -740,11 +749,6 @@ static void mode_b_walk_impl(const double pos[3],
                              ModeBExportSink* export_out)
 {
     if(All.TreeNodeIndexBase <= 0 || Nodes == NULL || Nextnode == NULL) return;
-#ifdef _OPENMP
-    if(!omp_in_parallel()) {mode_b_host_tree_ensure_for_host_fallback();}
-#else
-    mode_b_host_tree_ensure_for_host_fallback();
-#endif
     const int num_local = ghost_get_num_local();
     const int tree_base  = All.TreeNodeIndexBase;
     const int tree_slots = All.TreeParticleSlots;
@@ -946,11 +950,6 @@ static void mode_b_walk_oneway_remote_leaves(const double pos[3],
     const int tree_slots   = All.TreeParticleSlots;
     const int pseudo_start = tree_base + MaxNodes + MaxForeignNodes;
     const integertime ti_now = All.Ti_Current;
-#ifdef _OPENMP
-    if(!omp_in_parallel()) {mode_b_host_tree_ensure_for_host_fallback();}
-#else
-    mode_b_host_tree_ensure_for_host_fallback();
-#endif
     const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
     integertime last_node_ti = ti_now;
     double last_dt_widen = 0.0;
@@ -1070,11 +1069,6 @@ void mode_b_walk_from_start_nodes(const double pos[3],
                                   double j_reach_scale)
 {
     if(All.TreeNodeIndexBase <= 0 || Nodes == NULL || Nextnode == NULL) return;
-#ifdef _OPENMP
-    if(!omp_in_parallel()) {mode_b_host_tree_ensure_for_host_fallback();}
-#else
-    mode_b_host_tree_ensure_for_host_fallback();
-#endif
     const int tree_base      = All.TreeNodeIndexBase;
     const int foreign_start = tree_base + MaxNodes;
     const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
