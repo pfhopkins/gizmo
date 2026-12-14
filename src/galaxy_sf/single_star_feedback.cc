@@ -117,7 +117,7 @@ double single_star_eventrates(int i, double dt)
         } else if(bad) { /* not a death */
             if(!ssfb_stop) {printf("single star ID=%llu child=%llu generation=%d (M_drawn=%g Msun, Z_birth=%g): table lifetime %g yr, pre-main sequence %g yr\n", (unsigned long long)P[i].ID, (unsigned long long)P[i].ID_child_number, (int)P[i].ID_generation, SingleStars.M_drawn[s], SingleStars.Z_birth[s], t_life, t_pms);}
             ssfb_stop = 1;
-        } else if(RestartFlag == 0 && age - evaluate_time_since_t_initial_in_Gyr(All.TimeBegin) * 1.e9 > t_pms + t_life) {
+        } else if(RestartFlag == 0 && (P[i].StellarAge < All.TimeBegin ? age - evaluate_time_since_t_initial_in_Gyr(All.TimeBegin) * 1.e9 : 0.) > t_pms + t_life) { /* born at or after the start: age at the start exactly 0 */
             /* past its death in the initial conditions: marked, no event (to keep such a star alive instead: no row, no state) */
             if(single_star_row(i, s, SINGLE_STAR_EVENT_PAST_DEATH_AT_START, remnant_type, M, x)) {SingleStars.event_bits[s] = SINGLE_STAR_EVENT_PAST_DEATH_AT_START;}
         } else if(remnant_type != REM_WD) { /* supernova: a source this step */
