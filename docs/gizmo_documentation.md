@@ -5898,6 +5898,8 @@ Most of these are short runs of the [isolated galactic disk](#tests-grav-galdisk
 
 **C++ Unit Tests** (`test/unit`): Standalone C++ tests of low-level code utilities (currently the `Vec3` math type: construction, element access, iteration, arithmetic operators, norms), compiled and run directly by pytest without a GIZMO build or MPI. New `test_*.cc` files in the directory are discovered automatically. (`test/trivial` holds a single always-passing test that checks the pytest installation itself.)
 
+**Mass, Metal and Energy Ledger** (`test/mass_metal_energy_ledger`): checks `OUTPUT_MASS_METAL_ENERGY_LEDGER` on a self-gravitating cloud of 4000 gas cells, 1000 type-1 and 1000 type-4 particles with random velocities and one metal species (adiabatic, about 80 steps, 5 double-precision snapshots, 2 ranks x 2 threads). `ledger.txt` must have one row per snapshot at the snapshot's time; every mass, metal-mass, kinetic and potential row must equal the exact sum over the snapshot's particles (relative to the sum of the terms' magnitudes, $2\times10^{-15}$), and `E_th_erg` the snapshot's drifted thermal energy to $2\times10^{-3}$; with no source of mass or metals those rows keep every digit, and the total energy (kinetic, thermal, potential) is conserved to $10^{-6}$ while a few percent of the kinetic energy is turned into heat.
+
 **Compile Suite** (`test/compile_suite`): Not a physics test; systematically compiles GIZMO with many different combinations of Config flags to check for compilation errors and flag incompatibilities.
 
 ***
