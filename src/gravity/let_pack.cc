@@ -3835,6 +3835,10 @@ static let_exchange_status_t let_unpack_and_install_peers(
     int n_peers,
     int *all_soa_gpu_out = NULL);
 
+/* Per-build LET phase timings are reduced by force_treebuild on the existing status collective. */
+static double    g_let_phase_t[6] = {0, 0, 0, 0, 0, 0};
+static long long g_let_open_evals = 0;
+
 static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_per_rank,
                                    unsigned char **send_kinds_per_rank,
                                    const size_t *send_payload_bytes_per_rank,
@@ -3845,6 +3849,7 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
                                    long long *foreign_needed_out,
                                    int *all_soa_gpu_out = NULL)
 {
+    double mpi_wait_s = 0.0, install_s = 0.0, drain_s = 0.0;
     if(all_soa_gpu_out) {*all_soa_gpu_out = gpu_tree_uses_staged_aos_writeback() ? 1 : 0;}
     /* First exchange the record counts, the encoded sizes and the header counts.  Records decide the
      * foreign slots and capacity; the encoded sizes decide the transport and its rounds. */
@@ -4430,12 +4435,15 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
 
             if(n_win > 0)
             {
+                const double t_wait = my_second();
                 post_window(0, win_reqs[0], win_peers[0]);
+                mpi_wait_s += timediff(t_wait, my_second());
             }
             for(int w = 0; w < n_win; w++)
             {
                 const int cur = w & 1;
                 const int nxt = (w + 1) & 1;
+                const double t_wait = my_second();
                 if(w + 1 < n_win)
                 {
                     post_window(w + 1, win_reqs[nxt], win_peers[nxt]);
@@ -4447,19 +4455,24 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
                         gizmo_fatal_fast_exit(rc, "let_exchange_nodes: MPI_Waitall failed");
                     win_reqs[cur].clear();
                 }
+                mpi_wait_s += timediff(t_wait, my_second());
                 force_exchange_pseudodata_progress();
                 if(unpack_status == LET_OK && !win_peers[cur].empty())
                 {
+                    const double t_install = my_second();
                     let_exchange_status_t st = let_unpack_and_install_peers(
                         flat_recv, round_recv_records, round_recv_units, recv_offsets,
                         flat_hdr_recv, round_recv_hdr_counts, recv_hdr_offsets, hr_off,
                         slot_prefix, win_peers[cur].data(), (int) win_peers[cur].size(), all_soa_gpu_out);
+                    install_s += timediff(t_install, my_second());
                     if(st != LET_OK) {unpack_status = st;}
                 }
                 force_exchange_pseudodata_progress();
             }
 
+            const double t_drain = my_second();
             const long long bad_gpu = gpu_let_install_soa_async_drain_all();
+            drain_s += timediff(t_drain, my_second());
             if(bad_gpu == -3 || (bad_gpu >= 0 && unpack_status == LET_OK)) {unpack_status = LET_UNPACK_INTERNAL;}
 
             if(!flat_hdr_recv_persistent) {myfree(flat_hdr_recv);}
@@ -4528,26 +4541,32 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
 
             /* MPI exchanges (parallel for nodes + headers). Counts and displacements
              * are in element units, not bytes -- see system/mpi_alltoallv_typed.h. */
+            const double t_wait = my_second();
             gizmo_mpi_alltoallv_typed(flat_send,     round_send_units,     send_offsets,
                                       flat_recv,     round_recv_units,     recv_offsets,
                                       unit_sz, MPI_COMM_WORLD);
             gizmo_mpi_alltoallv_typed(flat_hdr_send, round_send_hdr_counts, send_hdr_offsets,
                                       flat_hdr_recv, round_recv_hdr_counts, recv_hdr_offsets,
                                       hdr_sz, MPI_COMM_WORLD);
+            mpi_wait_s += timediff(t_wait, my_second());
 
             /* Install this window's senders while their buffers are still alive on the mymalloc stack.
              * Each lands at its prefix slot, so the result does not depend on which window carried it.
              * Retain the first unpack failure while still finishing the remaining collective exchanges. */
             if(unpack_status == LET_OK)
             {
+                const double t_install = my_second();
                 let_exchange_status_t st = let_unpack_and_install_peers(
                     flat_recv, round_recv_records, round_recv_units, NULL,
                     flat_hdr_recv, round_recv_hdr_counts, NULL, hr_off,
                     slot_prefix, NULL, 0, all_soa_gpu_out);
+                install_s += timediff(t_install, my_second());
                 if(st != LET_OK) unpack_status = st;
             }
 
+            const double t_drain = my_second();
             const long long bad_gpu = gpu_let_install_soa_async_drain_all();
+            drain_s += timediff(t_drain, my_second());
             if(bad_gpu == -3 || (bad_gpu >= 0 && unpack_status == LET_OK)) {unpack_status = LET_UNPACK_INTERNAL;}
 
             if(!flat_hdr_recv_persistent) {myfree(flat_hdr_recv);}
@@ -4628,6 +4647,9 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
     myfree(send_units_int);
     myfree(recv_counts_int);
     myfree(send_counts_int);
+    g_let_phase_t[3] = mpi_wait_s;
+    g_let_phase_t[4] = install_s;
+    g_let_phase_t[5] = drain_s;
     return unpack_status;
 }
 
@@ -5226,13 +5248,10 @@ extern "C" let_exchange_status_t let_unpack_and_install(const unsigned char *rec
 /* Where this rank's latest let_run_exchange spent its wall-clock, and how many opening tests its host pack evaluated,
  * for the per-build LET phase report force_treebuild prints (reduced over ranks in a collective the build already makes).
  * Plain my_second() brackets: no fence, no collective of its own.  Zero for a build that imports nothing. */
-static double    g_let_phase_t[3] = {0, 0, 0};   /* payload + cover exchange, pack, node exchange + install */
-static long long g_let_open_evals = 0;
-
-void let_phase_report_local(long long out[4])
+void let_phase_report_local(long long out[7])
 {
-    for(int k = 0; k < 3; k++) {out[k] = (long long) (1.0e6 * g_let_phase_t[k]);}
-    out[3] = g_let_open_evals;
+    for(int k = 0; k < 6; k++) {out[k] = (long long) (1.0e6 * g_let_phase_t[k]);}
+    out[6] = g_let_open_evals;
 }
 
 extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
@@ -5244,7 +5263,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     } leaf_chain_release_guard;
     (void) leaf_chain_release_guard;
 
-    g_let_phase_t[0] = g_let_phase_t[1] = g_let_phase_t[2] = 0;
+    for(int k = 0; k < 6; k++) {g_let_phase_t[k] = 0;}
     g_let_open_evals = 0;
     if(foreign_needed_out) *foreign_needed_out = 0;
     /* Defensive no-op if no foreign-node index range has been established yet -- before the

@@ -373,6 +373,30 @@ int gx_send_set_emit(struct ghost_send_set *send_set, int peer, const int *pool_
 /* One received envelope's candidates: the local particles (P[] indices) its walk
    found may be neighbours once drifted to the current time. */
 struct gx_export_envelope_t;
+struct gx_query_t;
+
+enum { GX_SENDER_DECLINED = 0, GX_SENDER_COMPLETED = 1, GX_SENDER_FAILED = 2 };
+static constexpr int GX_SENDER_MIN_QUERIES = 4096;
+static constexpr int GX_SENDER_LANE_CAP = 32;
+
+/* Host-owned result of the opaque GPU sender.  `envelopes` and
+ * `envelope_peer` are malloc-backed and are released with the companion
+ * function.  A fallback flag means that query emitted no GPU envelope. */
+struct gx_walk_export_device_result {
+    struct gx_export_envelope_t *envelopes;
+    int *envelope_peer;
+    long n_envelopes;
+    unsigned char *fallback;
+    int n_queries;
+    int anomaly;
+};
+
+int gx_device_sender_walk(const struct gx_query_t *h_queries, int n_queries,
+                          unsigned int supply_mask, int search_mode,
+                          mode_b_radius_policy_t radius_policy,
+                          double j_radius_scale, double safety_factor,
+                          struct gx_walk_export_device_result *out);
+void gx_device_sender_result_release(struct gx_walk_export_device_result *out);
 struct gx_candidate_row {
     const struct gx_export_envelope_t *envelope;
     int  peer;           /* the task that sent the envelope */

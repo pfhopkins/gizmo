@@ -1026,7 +1026,8 @@ void build_now(int usable)
 #endif
         std::vector<unsigned char> aborted(g_own.size(), 0);
         const int lists = build_own_lists(per_thread, hv, aborted, t_wall0);
-        std::vector<TopTreeWalkNode>().swap(g_top_walk);
+        /* Retain the replicated top-tree walk: the GPU sender uploads this
+         * exact build snapshot and caches it by the generation tuple. */
         if(lists == 1) {ok = 0;} else if(lists == 2 && ok > 1) {ok = 1;}
         if(ok >= 2) {
             for(size_t s = 0; s < g_own.size(); s++) {if(aborted[s]) {aborted_ids.push_back(g_own[s].leaf);}}
@@ -1723,6 +1724,39 @@ const SourceReachSplitPrep &source_reach_map_get_split_prep(unsigned int type_ma
     g_split_prep_cache.j_reach_scale = j_reach_scale;
     g_split_prep_cache.valid         = g_split_prep_cache.prep.valid;
     return g_split_prep_cache.prep;
+}
+
+int source_reach_map_get_device_snapshot(SourceReachDeviceSnapshot *out,
+                                         unsigned int type_mask,
+                                         double j_reach_scale)
+{
+    if(!out || !g_valid || g_top_walk.empty() || g_own.empty() || NTopleaves <= 0) {return 0;}
+    source_reach_map_prepare();
+    if(!source_reach_map_split_prep_is_cached(type_mask, j_reach_scale)) {return 0;}
+    const SourceReachSplitPrep &prep = source_reach_map_get_split_prep(type_mask, j_reach_scale);
+    if(!prep.valid || (int) prep.remote.size() != NTopleaves) {return 0;}
+    out->top_walk = reinterpret_cast<const SourceReachDeviceSnapshot::TopWalkNode *>(g_top_walk.data());
+    out->n_top_walk = (int) g_top_walk.size();
+    out->own = reinterpret_cast<const SourceReachDeviceSnapshot::OwnLeaf *>(g_own.data());
+    out->n_own = (int) g_own.size();
+    out->leaf_to_own_slot = g_leaf_to_own_slot.data();
+    out->n_leaf_to_own_slot = (int) g_leaf_to_own_slot.size();
+    out->recv = reinterpret_cast<const SourceReachDeviceSnapshot::ReachEntry *>(g_recv.data());
+    out->n_recv = (int64_t) g_recv.size();
+    out->remote = prep.remote.data();
+    out->fallback_leaves = prep.fallback_leaves.empty() ? nullptr : prep.fallback_leaves.data();
+    out->fallback_count = (int) prep.fallback_leaves.size();
+    out->widen_allowed = g_widen_allowed.data();
+    out->growth_allowed = g_growth_allowed.data();
+    out->stale = g_stale.data();
+    out->n_remote = NTopleaves;
+    out->build_gen = g_build_gen;
+    out->stale_epoch = __atomic_load_n(&g_stale_epoch, __ATOMIC_ACQUIRE);
+    out->bound_epoch = mode_b_tree_bound_epoch();
+    out->ti_now = All.Ti_Current;
+    out->type_mask = type_mask;
+    out->j_reach_scale = j_reach_scale;
+    return 1;
 }
 
 long long source_reach_map_own_recv_count(int query_leaf)

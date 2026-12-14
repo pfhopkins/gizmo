@@ -104,7 +104,7 @@ void force_finish_kick_nodes(void);
 void force_kick_top_shadow_on_treebuild(void);
 /* This rank's split of its latest LET exchange (let_pack.cc): microseconds in payload + cover exchange, pack, and node
  * exchange + install, then the opening tests its host pack evaluated.  Zeros for a build that imported nothing. */
-void let_phase_report_local(long long out[4]);
+void let_phase_report_local(long long out[7]);
 
 struct TopNodeKick
 {

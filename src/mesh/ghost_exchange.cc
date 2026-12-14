@@ -1881,7 +1881,31 @@ static void gx_walk_export_discover(
         }
     }
     auto &tsend = s_tsend;
-    if(walk_alloc_ok && map_ptr && n_local_queries > 0) {
+    struct gx_walk_export_device_result device_sender_result{};
+    int device_sender_done = 0;
+    if(walk_alloc_ok && map_ptr && n_local_queries >= GX_SENDER_MIN_QUERIES && probe_budget <= 0.0) {
+        const int ds = gx_device_sender_walk(local_queries, n_local_queries, supply_mask, search_mode,
+                                             spec->radius_policy, walker_j_reach_scale, 1.0,
+                                             &device_sender_result);
+        if(ds == GX_SENDER_COMPLETED) {
+            device_sender_done = 1;
+            try {
+                for(long k = 0; k < device_sender_result.n_envelopes; k++) {
+                    const int peer = device_sender_result.envelope_peer[k];
+                    if(peer >= 0 && peer < NTask && peer != ThisTask) {
+                        tsend[0][(size_t)peer].push_back(device_sender_result.envelopes[k]);
+                    }
+                }
+            } catch(const std::bad_alloc &) {
+                walk_alloc_ok = 0;
+            }
+        } else if(ds == GX_SENDER_FAILED) {
+            gizmo_request_controlled_stop(90001024, "gx_device_sender_walk: malformed tree or invalid device traversal",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
+    }
+    const bool need_cpu_walk = !device_sender_done || (device_sender_result.fallback != nullptr);
+    if(walk_alloc_ok && need_cpu_walk && map_ptr && n_local_queries > 0) {
         const ModeBTopleafMap &map = *map_ptr;
         auto &tsink = s_tsink;
 #ifdef _OPENMP
@@ -1889,6 +1913,7 @@ static void gx_walk_export_discover(
 #endif
         for(int qi = 0; qi < n_local_queries; qi++) {
             if(!__atomic_load_n(&walk_alloc_ok, __ATOMIC_RELAXED)) {continue;}
+            if(device_sender_done && device_sender_result.fallback && !device_sender_result.fallback[qi]) {continue;}
             if(probe_budget > 0) {
                 if(__atomic_load_n(&probe_stopped, __ATOMIC_RELAXED)) {continue;}
                 if((qi & 63) == 0 && gx_probe_elapsed() > probe_budget) {
@@ -1934,6 +1959,7 @@ static void gx_walk_export_discover(
             }
         }
     }
+    gx_device_sender_result_release(&device_sender_result);
 
     /* (c) EXCHANGE: counts Alltoall + typed Alltoallv of fixed-size envelopes. */
     int *sc = (int *) calloc(NTask, sizeof(int));

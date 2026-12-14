@@ -1,5 +1,6 @@
 #ifndef SOURCE_REACH_MAP_H
 #define SOURCE_REACH_MAP_H
+#include <cstdint>
 #include <vector>
 /* Source-reach map: exact routing of SYMMETRIC queries to remote top leaves, built only when it pays.
  *
@@ -92,6 +93,58 @@ struct SourceReachSplitPrep {
     std::vector<SourceReachRemoteLeafPrep> remote;
     std::vector<int> fallback_leaves;
 };
+
+/* Read-only host snapshot consumed by the GPU sender.  The pointed-to storage is
+ * owned by the source-reach map and remains valid until the next map rebuild or
+ * release.  Keeping this interface host-only is intentional: the GPU TU uploads
+ * these POD ranges into its persistent mirrors. */
+struct SourceReachDeviceSnapshot {
+    struct TopWalkNode {
+        double center[3];
+        double half_len;
+        float half_enclose;
+        int leaf;
+        int next_rel;
+        int sib_rel;
+    };
+    struct OwnLeaf {
+        int leaf;
+        float half_len;
+        int64_t recv_first;
+        int64_t recv_end;
+    };
+    struct ReachEntry {
+        int t_leaf, u_leaf;
+        float lo[3], hi[3];
+        float reach[6];
+    };
+
+    const TopWalkNode *top_walk;
+    int n_top_walk;
+    const OwnLeaf *own;
+    int n_own;
+    const int *leaf_to_own_slot;
+    int n_leaf_to_own_slot;
+    const ReachEntry *recv;
+    int64_t n_recv;
+    const SourceReachRemoteLeafPrep *remote;
+    const int *fallback_leaves;
+    int fallback_count;
+    const float *widen_allowed;
+    const float *growth_allowed;
+    const unsigned char *stale;
+    int n_remote;
+    uint64_t build_gen;
+    uint64_t stale_epoch;
+    uint64_t bound_epoch;
+    integertime ti_now;
+    unsigned int type_mask;
+    double j_reach_scale;
+};
+
+int source_reach_map_get_device_snapshot(SourceReachDeviceSnapshot *out,
+                                          unsigned int type_mask,
+                                          double j_reach_scale);
 
 static constexpr long long SOURCE_REACH_SPLIT_MAX_LINEAR_WORK = 64;
 

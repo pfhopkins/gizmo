@@ -517,6 +517,7 @@ static int force_exchange_pseudodata_preflight_local(int total_leaves);
 int force_treebuild(int npart, struct unbind_data *mp)
 {
     int flag;
+    double host_topo_s = 0.0, gpu_fin_s = 0.0, aos_hmax_s = 0.0, pub_s = 0.0;
     source_reach_map_invalidate();   /* until rebuilt below, symmetric exports use the node bound */
     mode_b_host_tree_invalidate();   /* invalidate host-DRAM Mode-B mirror before rebuilding canonical tree */
     /* Adaptive LET foreign-arena retry: force_treebuild owns the rebuild loop (same
@@ -631,6 +632,7 @@ let_build_attempt:
      * cannot be allocated: 43 growths once took MaxNodes from 2.1e6 to 8.6e8, a 2.1 TB request. */
     const int TREEBUILD_MAX_NODE_RETRY = 12;
     int treebuild_node_retry = 0;
+    const double t_host_topo = my_second();
     do
     {
         Numnodestree = force_treebuild_single(npart, mp);
@@ -688,6 +690,7 @@ let_build_attempt:
         }
     }
     while(flag == FORCE_TREEBUILD_OUT_OF_NODES);
+    host_topo_s += timediff(t_host_topo, my_second());
     /* GPU finalize stage replaces force_update_node_recursive's
      * sibling/father/Father[] outputs.  Order matters:
      *   1. finalize_father: writes soa->father for all internal nodes
@@ -710,6 +713,7 @@ let_build_attempt:
      * kernels (e.g. leaf_chain_materialize reading unthreaded Nextnode[]),
      * while every rank meets at the single collective treebuild:after_leaf_materialize
      * poll below before any downstream host/pseudo/LET work. */
+    const double t_gpu_fin = my_second();
     if(!gizmo_controlled_stop_local_reason() && gpu_topology_finalize_father(Numnodestree, /*complete=*/0) != 0) {endrun(90000065);}
     /* Every further member of a multi-particle leaf takes the same father as its head. Must precede
      * the moment pass, which accumulates through Father[] one particle at a time. */
@@ -727,6 +731,8 @@ let_build_attempt:
         if(!gizmo_controlled_stop_local_reason() && gpu_moment_refresh_ex(-1, 0, /*complete=*/0) != 0) {endrun(90000068);}
         if(!gizmo_controlled_stop_local_reason() && gpu_nextnode_thread_ex(0, /*complete=*/0) != 0) {endrun(90000069);}
         if(!gizmo_controlled_stop_local_reason() && gpu_leaf_chain_materialize() != 0) {endrun(90000079);}
+        gpu_fin_s += timediff(t_gpu_fin, my_second());
+        const double t_aos_hmax = my_second();
         if(!gizmo_controlled_stop_local_reason()) {
             const int hpt_ok = (gpu_refresh_hmax_per_type_soa_device_only(Numnodestree, /*complete=*/0) == 0) ? 1 : 0;
             if(gpu_tree_writeback_all_to_aos_staged(Numnodestree, hpt_ok, /*complete=*/0) == 0) {
@@ -743,6 +749,7 @@ let_build_attempt:
                 }
             }
         }
+        aos_hmax_s += timediff(t_aos_hmax, my_second());
     } else {
         /* GPU kernel resets the ephemeral fields for all
          * nodes.  On the CPU path FUNR does this work inline; on the GPU path
@@ -755,6 +762,8 @@ let_build_attempt:
          * writeback and the tree export below: the export enumerates a leaf by following these links, so
          * exporting an unlinked leaf would ship its first particle and silently omit the rest. */
         if(!gizmo_controlled_stop_local_reason() && gpu_leaf_chain_materialize() != 0) {endrun(90000079);}
+        gpu_fin_s += timediff(t_gpu_fin, my_second());
+        const double t_aos_hmax = my_second();
         if(!gizmo_controlled_stop_local_reason() && gpu_topology_writeback_d_to_aos(Numnodestree) != 0) {endrun(90000070);}
         /* Mode B: GPU moment refresh writes scalar hmax but not per-type bands;
          * re-seed those host-side now. MUST run AFTER gpu_topology_writeback_d_to_aos
@@ -764,6 +773,7 @@ let_build_attempt:
         if(!gizmo_controlled_stop_local_reason()) {
             force_refresh_hmax_per_type(Numnodestree, /*skip_internal_topnodes=*/1);
         }
+        aos_hmax_s += timediff(t_aos_hmax, my_second());
     }
     /* set TOPLEVEL/INTERNAL_TOPLEVEL/DEPENDS bitflags in SoA
      * (and mirror to AoS for force_exchange_pseudodata / force_treeupdate_pseudos
@@ -794,6 +804,7 @@ let_build_attempt:
     let_exchange_status_t let_status = LET_OK;   /* no consumer of imported subtrees in this build */
 #endif
     gpu_topology_build_release_leaf_chain();
+    const double t_pub = my_second();
     int pseudo_status = force_exchange_pseudodata_complete();
 
     /* Classify globally (worst status wins). A send-buffer malloc failure
@@ -802,7 +813,7 @@ let_build_attempt:
      * A LET_OVERFLOW_RETRYABLE on any rank triggers an arena grow + full rebuild.
      * Deciding globally keeps every rank on the same path (downstream + retry are
      * collective). */
-    long long flags_local[8], flags_any[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    long long flags_local[11], flags_any[11] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     flags_local[0] = (let_status == LET_OVERFLOW_RETRYABLE) ? 1LL : 0LL;
     flags_local[1] = ((let_status == LET_PACK_OOM) || (let_status == LET_COVER_OOM) || (let_status == LET_ARENA_SHORT) || (let_status == LET_FOREIGN_STORAGE_SHORT) || (let_status == LET_UNPACK_INTERNAL) || (pseudo_status != 0)) ? 1LL : 0LL;
     /* Whether this is a build over the whole particle set, for the integrity check at the end.
@@ -817,9 +828,9 @@ let_build_attempt:
 #ifdef TREE_IMPORTS_FOREIGN_SUBTREES
     let_phase_report_local(&flags_local[4]);
 #else
-    flags_local[4] = flags_local[5] = flags_local[6] = flags_local[7] = 0;
+    for(int k = 4; k < 11; k++) {flags_local[k] = 0;}
 #endif
-    MPI_Allreduce(flags_local, flags_any, 8, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+    MPI_Allreduce(flags_local, flags_any, 11, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
     int overflow_any = (int) flags_any[0], hardfail_any = (int) flags_any[1], not_whole_tree_any = (int) flags_any[2];
     long long need_max = flags_any[3];
 
@@ -929,17 +940,19 @@ let_build_attempt:
         g_force_treebuild_generation++;   /* topology + Father[] + node structure changed: before the map build, which reads the top-leaf map cached per generation */
         if(!not_whole_tree_any && pseudo_ok) {mode_b_host_tree_build();}
         source_reach_map_build(!not_whole_tree_any && pseudo_ok);   /* closes the prior tree's gate account and arms the deferred post-density build */
+        pub_s += timediff(t_pub, my_second());
 #ifdef TREE_IMPORTS_FOREIGN_SUBTREES
         if(building_gravity_tree && !not_whole_tree_any)
         {
             /* Where the LET exchange of the gravity builds spends its time, per phase on its slowest rank. */
-            static double let_phase_cum[3] = {0, 0, 0};
+            static double let_phase_cum[6] = {0, 0, 0, 0, 0, 0};
             static long long let_phase_builds = 0;
-            for(int k = 0; k < 3; k++) {let_phase_cum[k] += 1.0e-6 * (double) flags_any[4 + k];}
+            for(int k = 0; k < 6; k++) {let_phase_cum[k] += 1.0e-6 * (double) flags_any[4 + k];}
             let_phase_builds++;
-            PRINT_STATUS(" ..LET phases (slowest rank, s): setup %.3f pack %.3f exchange+install %.3f, open tests %lld; cumulative over %lld builds: %.2f %.2f %.2f",
-                         1.0e-6 * (double) flags_any[4], 1.0e-6 * (double) flags_any[5], 1.0e-6 * (double) flags_any[6], flags_any[7],
-                         let_phase_builds, let_phase_cum[0], let_phase_cum[1], let_phase_cum[2]);
+            PRINT_STATUS(" ..LET phases (slowest rank, s): setup %.3f pack %.3f exchange+install %.3f (wait %.3f inst %.3f drain %.3f), open tests %lld; cumulative over %lld builds: %.2f %.2f %.2f %.2f %.2f %.2f",
+                         1.0e-6 * (double) flags_any[4], 1.0e-6 * (double) flags_any[5], 1.0e-6 * (double) flags_any[6],
+                         1.0e-6 * (double) flags_any[7], 1.0e-6 * (double) flags_any[8], 1.0e-6 * (double) flags_any[9], flags_any[10],
+                         let_phase_builds, let_phase_cum[0], let_phase_cum[1], let_phase_cum[2], let_phase_cum[3], let_phase_cum[4], let_phase_cum[5]);
         }
 #endif
         if(building_gravity_tree && !not_whole_tree_any)
@@ -982,6 +995,18 @@ let_build_attempt:
        does not qualify either: its crossers went under foreign top-leaves, so its Father[] would send
        the next build's recovery to a leaf this rank does not own. */
     g_force_global_topology_valid = (whole_tree_local && counts_any[2] == 0) ? 1 : 0;
+    static double tree_phase_cum[4] = {0, 0, 0, 0};
+    tree_phase_cum[0] += host_topo_s;
+    tree_phase_cum[1] += gpu_fin_s;
+    tree_phase_cum[2] += aos_hmax_s;
+    tree_phase_cum[3] += pub_s;
+    if(ThisTask == 0)
+    {
+        printf(" ..Tree non-LET phases (rank0, s): single %.3f gpu_fin %.3f aos_hmax %.3f pub %.3f; cum: %.2f %.2f %.2f %.2f\n",
+               host_topo_s, gpu_fin_s, aos_hmax_s, pub_s,
+               tree_phase_cum[0], tree_phase_cum[1], tree_phase_cum[2], tree_phase_cum[3]);
+        fflush(stdout);
+    }
     return Numnodestree;
 }
 
