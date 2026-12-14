@@ -2137,30 +2137,59 @@ static void hip_prefetch_checked(const void *ptr, size_t nbytes, int dev, hipStr
 }
 #endif
 
+void gpu_particles_arena_prefetch_ranges_both(int p_start, int p_count, int gas_start, int gas_count,
+                                            int other_start, int other_count)
+{
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+    if(p_count <= 0 && gas_count <= 0 && other_count <= 0) {return;}
+    if(gizmo_gpu_memory_is_host_coherent() || !gizmo_particle_storage_device_reads_in_place()) {return;}
+    int dev = 0;
+#if defined(KOKKOS_ENABLE_HIP)
+    if(hipGetDevice(&dev) != hipSuccess) {(void)hipGetLastError(); return;}
+    hipStream_t stream = Kokkos::DefaultExecutionSpace().hip_stream();
+    auto prefetch = [&](const void *ptr, size_t bytes) {hip_prefetch_checked(ptr, bytes, dev, stream);};
+#else
+    if(cudaGetDevice(&dev) != cudaSuccess) {(void)cudaGetLastError(); return;}
+    cudaStream_t stream = Kokkos::DefaultExecutionSpace().cuda_stream();
+    auto prefetch = [&](const void *ptr, size_t bytes) {
+#if CUDART_VERSION >= 13000
+        const cudaMemLocation location = {cudaMemLocationTypeDevice, dev};
+        const cudaError_t rc = cudaMemPrefetchAsync(ptr, bytes, location, 0, stream);
+#else
+        const cudaError_t rc = cudaMemPrefetchAsync(ptr, bytes, dev, stream);
+#endif
+        if(rc != cudaSuccess) {(void)cudaGetLastError();}
+    };
+#endif
+    auto prefetch_range = [&](const auto *base, int start, int count, int capacity) {
+        if(!base || start < 0 || count <= 0 || start >= capacity) {return;}
+        const int limit = capacity - start;
+        const int length = count < limit ? count : limit;
+        prefetch(base + start, (size_t) length * sizeof(*base));
+    };
+    prefetch_range(P, p_start, p_count, All.MaxPart);
+    prefetch_range(CellP, gas_start, gas_count, All.MaxPartGas);
+    prefetch_range(P, other_start, other_count, All.MaxPart);
+#if defined(KOKKOS_ENABLE_HIP)
+    if(hipStreamSynchronize(stream) != hipSuccess) {(void)hipGetLastError();}
+#else
+    if(cudaStreamSynchronize(stream) != cudaSuccess) {(void)cudaGetLastError();}
+#endif
+#else
+    (void)p_start; (void)p_count; (void)gas_start; (void)gas_count; (void)other_start; (void)other_count;
+#endif
+}
+
+extern "C" void gpu_particles_arena_prefetch_ranges_both(int p_start, int p_count, int gas_start, int gas_count)
+{
+    gpu_particles_arena_prefetch_ranges_both(p_start, p_count, gas_start, gas_count, 0, 0);
+}
+
 extern "C" void gpu_particles_arena_prefetch_range_to_device(int start, int count, int include_cellp)
 {
 #if defined(KOKKOS_ENABLE_HIP)
-    if(count <= 0 || start < 0) {return;}
-    if(hip_memory_is_host_coherent_apu()) {return;}
-    if(!gizmo_particle_storage_device_reads_in_place()) {return;}
-    int dev = 0;
-    if(hipGetDevice(&dev) != hipSuccess) { (void)hipGetLastError(); return; }
-    hipStream_t stream = Kokkos::DefaultExecutionSpace().hip_stream();
-    if(P && start < All.MaxPart) {
-        int n_p = count;
-        if(n_p > All.MaxPart - start) {n_p = All.MaxPart - start;}
-        if(n_p > 0) {
-            hip_prefetch_checked(P + start, (size_t)n_p * sizeof(struct particle_data), dev, stream);
-        }
-    }
-    if(include_cellp && CellP && start < All.MaxPartGas) {
-        int n_c = count;
-        if(n_c > All.MaxPartGas - start) {n_c = All.MaxPartGas - start;}
-        if(n_c > 0) {
-            hip_prefetch_checked(CellP + start, (size_t)n_c * sizeof(struct gas_cell_data), dev, stream);
-        }
-    }
-    if(hipStreamSynchronize(stream) != hipSuccess) {(void)hipGetLastError();}
+    if(start < 0) {return;}
+    gpu_particles_arena_prefetch_ranges_both(start, count, start, include_cellp ? count : 0);
 #else
     (void)start; (void)count; (void)include_cellp;
 #endif

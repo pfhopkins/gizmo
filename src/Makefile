@@ -1622,6 +1622,8 @@ $(OBJS): %.o: %.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(CXX) $(CFLAGS) -c $< -o $@
 
 gravity/pm_nonperiodic.o: gravity/gpu_force_update.h
+mesh/mode_b_local_walker.o: gravity/gpu_gravity_tree.h
+domain/domain.o: system/gpu_particles_arena.h
 
 # Vista NVC++ 25.5 ICE workaround: gen_llvm_expr() unknown opcode at -O2 inside
 # addFB_evaluate in mechanical_fb.cc. Compile this one CPU-only object at -O1 on

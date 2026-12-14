@@ -34,6 +34,7 @@
 #endif
 #include "../gravity/forcetree.h"
 #include "../gravity/force_node_drift_sync.h"  /* tree_node_bring_current */
+#include "../gravity/gpu_gravity_tree.h"     /* gpu_node_dirty_view */
 #include "../gravity/gpu_topology_finalize.h"  /* gpu_tree_node_arrays_on_device */
 #include "ghost_writeback.h"      /* ghost_get_num_local */
 #include "ghost_exchange_functions.h" /* gx_extended_overlap_wrap_and_test: canonical-wrap SSOT */
@@ -606,20 +607,39 @@ void mode_b_host_tree_sync_node(int no)
     host_tree_fill_node_from_canonical(g_host_tree.m_nodes[off], no);
 }
 
-void mode_b_host_tree_sync_nodes(const int *nodes, int n)
+static void host_tree_sync_canonical_nodes(const int *nodes, int n)
 {
-    host_tree_bump_bound_epoch();
-    nlr_mode_b_sym_step_cache_invalidate();
     if(!g_host_tree.valid || !g_host_tree.m_nodes || !nodes || n <= 0 || !Nodes || !Extnodes) {return;}
     const int base = g_host_tree.view.tree_base;
     const int num  = g_host_tree.view.num_nodes;
+    ModeBHostNode *const dst = g_host_tree.m_nodes;
+#ifdef _OPENMP
+    bool parallel = false;
+    if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n)) {
+        /* The dirty recorder admits each node once per epoch via its atomic per-node stamp.
+         * Dirty repair may also pass a prefix after a failed scatter. Each iteration writes
+         * only its own mirror slot, including the time stamp and per-type bounds. Host
+         * ancestor-update lists and device raise lists can repeat nodes, so use serial copies
+         * for lists whose uniqueness we cannot establish here. */
+        const auto dirty = gpu_node_dirty_view();
+        parallel = dirty.usable && nodes == dirty.list && n <= dirty.count && n <= dirty.cap;
+    }
+#pragma omp parallel for schedule(static) if(parallel)
+#endif
     for(int k = 0; k < n; k++) {
         const int no = nodes[k];
         const int off = no - base;
         if(off >= 0 && off < num) {
-            host_tree_fill_node_from_canonical(g_host_tree.m_nodes[off], no);
+            host_tree_fill_node_from_canonical(dst[off], no);
         }
     }
+}
+
+void mode_b_host_tree_sync_nodes(const int *nodes, int n)
+{
+    host_tree_bump_bound_epoch();
+    nlr_mode_b_sym_step_cache_invalidate();
+    host_tree_sync_canonical_nodes(nodes, n);
 }
 
 void mode_b_host_tree_sync_nodes_from_device(const int *node_list_dev, int n, const int *node_list_host)
@@ -631,9 +651,9 @@ void mode_b_host_tree_sync_nodes_from_device(const int *node_list_dev, int n, co
                                               g_host_tree.view.tree_base, g_host_tree.view.num_nodes) != 0)
     {
         if(node_list_host) {
-            mode_b_host_tree_sync_nodes(node_list_host, n);
+            host_tree_sync_canonical_nodes(node_list_host, n);
         } else {
-            mode_b_host_tree_invalidate();
+            g_host_tree.valid = 0;
         }
     }
 }

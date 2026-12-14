@@ -1506,7 +1506,8 @@ struct PmFftSlabOwner {
     int first, count;
 };
 
-enum PmFftPlan { pm_yz_forward, pm_x_forward, pm_x_inverse, pm_yz_inverse, pm_plan_count };
+enum PmFftPlan { pm_z_forward, pm_y_forward, pm_x_forward, pm_x_inverse, pm_y_inverse, pm_z_inverse,
+                 pm_plan_count };
 enum PmFftStage { pm_density_upload, pm_forward_send, pm_forward_recv,
                   pm_reverse_send, pm_reverse_recv, pm_potential_download,
                   pm_forward_local, pm_transposed_local, pm_inverse_local, pm_stage_count };
@@ -1582,15 +1583,12 @@ static bool pm_rocfft_setup_library(double &seconds)
 }
 
 static bool pm_rocfft_make_plan(rocfft_plan &plan, rocfft_precision precision,
-                                rocfft_transform_type transform, size_t grid, size_t batch)
+                                rocfft_transform_type transform, size_t grid, size_t batch,
+                                size_t stride, size_t in_dist, size_t out_dist)
 {
     if(plan || batch == 0) {return true;}
     const bool r2c = transform == rocfft_transform_type_real_forward;
     const bool c2r = transform == rocfft_transform_type_real_inverse;
-    const size_t dims = (r2c || c2r) ? 2 : 1;
-    const size_t nz = grid / 2 + 1;
-    const size_t lengths[] = {grid, grid}, real_stride[] = {1, 2 * nz}, complex_stride[] = {1, nz};
-    const size_t complex_dist = dims == 2 ? grid * nz : grid;
     rocfft_plan_description desc = nullptr;
     if(rocfft_plan_description_create(&desc) != rocfft_status_success) {return false;}
     rocfft_plan candidate = nullptr;
@@ -1599,11 +1597,9 @@ static bool pm_rocfft_make_plan(rocfft_plan &plan, rocfft_precision precision,
                                                : rocfft_array_type_complex_interleaved,
         c2r ? rocfft_array_type_real : r2c ? rocfft_array_type_hermitian_interleaved
                                           : rocfft_array_type_complex_interleaved,
-        nullptr, nullptr,
-        dims, r2c ? real_stride : complex_stride, r2c ? 2 * complex_dist : complex_dist,
-        dims, c2r ? real_stride : complex_stride, c2r ? 2 * complex_dist : complex_dist) == rocfft_status_success
+        nullptr, nullptr, 1, &stride, in_dist, 1, &stride, out_dist) == rocfft_status_success
         && rocfft_plan_create(&candidate, rocfft_placement_inplace, transform, precision,
-                              dims, lengths, batch, desc) == rocfft_status_success;
+                              1, &grid, batch, desc) == rocfft_status_success;
     rocfft_plan_description_destroy(desc);
     if(ok) {plan = candidate;}
     else if(candidate) {rocfft_plan_destroy(candidate);}
@@ -1611,35 +1607,52 @@ static bool pm_rocfft_make_plan(rocfft_plan &plan, rocfft_precision precision,
 }
 
 static bool pm_rocfft_make_plans(rocfft_plan (&plans)[pm_plan_count], rocfft_precision precision,
-                                 size_t grid, size_t yz_batch, size_t x_batch)
+                                 size_t grid, size_t z_batch, size_t y_batch, size_t x_batch)
 {
-    return pm_rocfft_make_plan(plans[pm_yz_forward], precision, rocfft_transform_type_real_forward, grid, yz_batch)
-        && pm_rocfft_make_plan(plans[pm_x_forward], precision, rocfft_transform_type_complex_forward, grid, x_batch)
-        && pm_rocfft_make_plan(plans[pm_x_inverse], precision, rocfft_transform_type_complex_inverse, grid, x_batch)
-        && pm_rocfft_make_plan(plans[pm_yz_inverse], precision, rocfft_transform_type_real_inverse, grid, yz_batch);
+    const size_t nz = grid / 2 + 1;
+    return pm_rocfft_make_plan(plans[pm_z_forward], precision, rocfft_transform_type_real_forward,
+                               grid, z_batch, 1, 2 * nz, nz)
+        && pm_rocfft_make_plan(plans[pm_y_forward], precision, rocfft_transform_type_complex_forward,
+                               grid, y_batch, nz, 1, 1)
+        && pm_rocfft_make_plan(plans[pm_x_forward], precision, rocfft_transform_type_complex_forward,
+                               grid, x_batch, 1, grid, grid)
+        && pm_rocfft_make_plan(plans[pm_x_inverse], precision, rocfft_transform_type_complex_inverse,
+                               grid, x_batch, 1, grid, grid)
+        && pm_rocfft_make_plan(plans[pm_y_inverse], precision, rocfft_transform_type_complex_inverse,
+                               grid, y_batch, nz, 1, 1)
+        && pm_rocfft_make_plan(plans[pm_z_inverse], precision, rocfft_transform_type_real_inverse,
+                               grid, z_batch, 1, nz, 2 * nz);
 }
 
 static bool pm_rocfft_warm_plans(const GpuPmFftGeometry &g, rocfft_precision precision, int &variants)
 {
-    const size_t nz = g.grid / 2 + 1, local_x_batch = g.ny * nz;
-    std::set<size_t> yz_batches, x_batches;
+    const size_t grid = g.grid, nz = grid / 2 + 1;
+    const size_t local_z_batch = g.nx * grid, local_x_batch = g.ny * nz;
+    std::set<size_t> z_batches, x_batches;
     for(int rank = 0; rank < NTask; ++rank) {
         const ptrdiff_t nx = g.x_counts[rank], ny = g.y_slabs[2 * (size_t) rank];
         if(nx < 0 || nx > g.grid || ny < 0 || ny > g.grid) {return false;}
-        if(nx > 0) {yz_batches.insert(nx);}
+        if(nx > 0) {z_batches.insert(nx * grid);}
         if(ny > 0) {x_batches.insert(ny * nz);}
     }
-    if(!pm_rocfft_make_plans(pm_rocfft.plans, precision, g.grid, g.nx, local_x_batch)) {return false;}
-    variants = (g.nx > 0) + (local_x_batch > 0);
-    yz_batches.erase(g.nx);
+    const size_t local_y_batch = local_z_batch ? nz : 0;
+    if(!pm_rocfft_make_plans(pm_rocfft.plans, precision, grid, local_z_batch, local_y_batch, local_x_batch)) {
+        return false;
+    }
+    variants = (local_z_batch > 0) + (local_x_batch > 0);
+    z_batches.erase(local_z_batch);
     x_batches.erase(local_x_batch);
-    for(const auto *batches : {&yz_batches, &x_batches}) {
+    // Y uses one plan pair per grid. Warm it with the first remote Z batch if rank 0 has no X slabs.
+    size_t remaining_y_batch = local_z_batch ? 0 : nz;
+    for(const auto *batches : {&z_batches, &x_batches}) {
         for(const size_t batch : *batches) {
             rocfft_plan plans[pm_plan_count] = {};
-            const bool yz = batches == &yz_batches;
-            const bool ok = pm_rocfft_make_plans(plans, precision, g.grid, yz ? batch : 0, yz ? 0 : batch);
+            const bool z = batches == &z_batches;
+            const bool ok = pm_rocfft_make_plans(plans, precision, grid, z ? batch : 0,
+                                                  z ? remaining_y_batch : 0, z ? 0 : batch);
             for(auto plan : plans) {if(plan) {rocfft_plan_destroy(plan);}}
             if(!ok) {return false;}
+            if(z) {remaining_y_batch = 0;}
             ++variants;
         }
     }
@@ -1944,9 +1957,10 @@ static void pm_rocfft_execute(PmFftPlan stage, void *buffer)
 {
     const auto &p = pm_rocfft;
     if(p.plans[stage]) {
+        constexpr const char *labels[pm_plan_count] = {"forward z FFT", "forward y FFT", "forward x FFT",
+                                                       "inverse x FFT", "inverse y FFT", "inverse z FFT"};
         pm_rocfft_require(rocfft_execute(p.plans[stage], &buffer, nullptr, p.info) == rocfft_status_success,
-                          stage == pm_yz_forward ? "forward y-z FFT" : stage == pm_x_forward ? "forward x FFT"
-                          : stage == pm_x_inverse ? "inverse x FFT" : "inverse y-z FFT");
+                          labels[stage]);
     }
 }
 
@@ -2003,9 +2017,15 @@ static void pm_rocfft_run(void *density, int id, const PmFftExec &exec, GpuPmFft
 {
     const auto &p = pm_rocfft;
     const auto stream = exec.hip_stream();
+    const size_t plane_bytes = static_cast<size_t>(p.grid) * (p.grid / 2 + 1) * 2 * p.real_bytes;
+    auto *x_slab = static_cast<char *>(p.buf_a);
     pm_rocfft_copy(pm_density_upload, p.buf_a, density, p.x_elements, hipMemcpyHostToDevice, stream);
     pm_rocfft_mark(p.stage_start[pm_forward_local], stream);
-    pm_rocfft_execute(pm_yz_forward, p.buf_a);
+    // The separable Y-Z transform keeps the same unnormalized scaling and padded slab layout.
+    pm_rocfft_execute(pm_z_forward, p.buf_a);
+    for(ptrdiff_t x = 0; x < p.nx; ++x) {
+        pm_rocfft_execute(pm_y_forward, x_slab + static_cast<size_t>(x) * plane_bytes);
+    }
     pm_rocfft_x_permute<Real, true>(exec);
     pm_rocfft_mark(p.stage_end[pm_forward_local], stream);
     pm_rocfft_exchange(true, stream, times);
@@ -2020,7 +2040,10 @@ static void pm_rocfft_run(void *density, int id, const PmFftExec &exec, GpuPmFft
     // Reverse exchange receives into B, the x-side wire buffer.
     pm_rocfft_mark(p.stage_start[pm_inverse_local], stream);
     pm_rocfft_x_permute<Real, false>(exec);
-    pm_rocfft_execute(pm_yz_inverse, p.buf_a);
+    for(ptrdiff_t x = 0; x < p.nx; ++x) {
+        pm_rocfft_execute(pm_y_inverse, x_slab + static_cast<size_t>(x) * plane_bytes);
+    }
+    pm_rocfft_execute(pm_z_inverse, p.buf_a);
     pm_rocfft_mark(p.stage_end[pm_inverse_local], stream);
     pm_rocfft_copy(pm_potential_download, density, p.buf_a, p.x_elements, hipMemcpyDeviceToHost, stream);
     pm_rocfft_require(hipStreamSynchronize(stream) == hipSuccess, "potential download");
@@ -2121,7 +2144,8 @@ int gpu_pm_nonperiodic_convolve_rocfft(const GpuPmFftGeometry &g, void *density,
                 try {
                     if(pm_rocfft_setup_library(phase[pm_init_setup])) {
                         const double plans_start = MPI_Wtime();
-                        const bool plans_ok = pm_rocfft_make_plans(p.plans, precision, g.grid, g.nx, g.ny * nz);
+                        const bool plans_ok = pm_rocfft_make_plans(p.plans, precision, g.grid, g.nx * (size_t) g.grid,
+                                                                  g.nx ? nz : 0, g.ny * nz);
                         phase[pm_init_plans] += MPI_Wtime() - plans_start;
                         if(plans_ok) {
                             const double pool_start = MPI_Wtime();

@@ -264,10 +264,15 @@ int gizmo_gpu_memory_is_host_coherent(void);
 
 /* Live-range async prefetch to device HBM on discrete HIP after bulk host writes. */
 void gpu_particles_arena_prefetch_range_to_device(int start, int count, int include_cellp);
+void gpu_particles_arena_prefetch_ranges_both(int p_start, int p_count, int gas_start, int gas_count);
 void gpu_particles_arena_prefetch_to_device(void);
 
 #ifdef __cplusplus
 }
+
+/* Domain receive slots can contain two disjoint particle ranges. */
+void gpu_particles_arena_prefetch_ranges_both(int p_start, int p_count, int gas_start, int gas_count,
+                                            int other_start, int other_count);
 #endif
 
 
