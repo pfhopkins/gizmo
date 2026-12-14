@@ -1534,7 +1534,11 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
     const SfpMonosPOD monos = g_monos;
     const MlBoxGeomPOD bgeom = ml_current_box_geom(boxSize_X, boxSize_Y, boxSize_Z);
 
+#if defined(KOKKOS_ENABLE_HIP)
+    using TeamPolicy = Kokkos::TeamPolicy<SfpExecSpace, Kokkos::LaunchBounds<64, 1>>;
+#else
     using TeamPolicy = Kokkos::TeamPolicy<SfpExecSpace>;
+#endif
     using TeamMember = TeamPolicy::member_type;
     using ScratchMat = Kokkos::View<double[ML_SFP_N_PARAMS][ML_SFP_N_PARAMS],
                                     SfpExecSpace::scratch_memory_space,

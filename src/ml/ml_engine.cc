@@ -29,8 +29,38 @@
 namespace {
 
 using ExecSpace  = Kokkos::DefaultExecutionSpace;
-using TeamPolicy = Kokkos::TeamPolicy<ExecSpace>;
+#if defined(KOKKOS_ENABLE_HIP)
+/* On AMD gfx90a, 64 threads/block (1 wavefront) unlocks 256 ArchVGPRs/lane (matching NVIDIA sm_100)
+ * instead of the default 128-VGPR cap at 256 threads/block that forces heavy scratch spills. */
+using TeamPolicy  = Kokkos::TeamPolicy<ExecSpace, Kokkos::LaunchBounds<64, 1>>;
+using RangePolicy = Kokkos::RangePolicy<ExecSpace, Kokkos::LaunchBounds<64, 1>>;
+#else
+using TeamPolicy  = Kokkos::TeamPolicy<ExecSpace>;
+using RangePolicy = Kokkos::RangePolicy<ExecSpace>;
+#endif
 using TeamMember = TeamPolicy::member_type;
+
+/* Non-blocking primary-stream idle check: uses cudaStreamQuery / hipStreamQuery directly instead
+ * of record+immediate-query (on ROCm HIP, hipEventRecord enqueues an AQL barrier packet so an
+ * immediate hipEventQuery always returns hipErrorNotReady even when the stream is 100% idle). */
+static bool ml_primary_stream_is_idle(void)
+{
+#if defined(KOKKOS_ENABLE_CUDA)
+    ExecSpace primary_exec;
+    const cudaError_t e = cudaStreamQuery(primary_exec.cuda_stream());
+    if(e == cudaSuccess) {return true;}
+    if(e == cudaErrorNotReady && cudaPeekAtLastError() == cudaErrorNotReady) {(void)cudaGetLastError();}
+    return false;
+#elif defined(KOKKOS_ENABLE_HIP)
+    ExecSpace primary_exec;
+    const hipError_t e = hipStreamQuery(primary_exec.hip_stream());
+    if(e == hipSuccess) {return true;}
+    if(e == hipErrorNotReady && hipPeekAtLastError() == hipErrorNotReady) {(void)hipGetLastError();}
+    return false;
+#else
+    return true;
+#endif
+}
 
 /* Persistent engine state (initialized lazily, drained & freed before Kokkos::finalize) */
 static bool       g_inited = false;
@@ -41,8 +71,6 @@ static bool       g_event_created = false;
 static bool       g_start_event_created = false;
 static bool       g_start_event_recorded = false;
 static bool       g_end_event_recorded = false;
-static GizmoGpuEvent g_primary_idle_event;
-static bool       g_primary_event_created = false;
 static bool       g_job_inflight = false;
 
 /* Bounded per-slot idle-GPU task queues (potential MLP + general vector MLP; dispatched by
@@ -200,7 +228,9 @@ static Kokkos::View<double*, ExecSpace>           g_dev_halo_coef;
 static Kokkos::View<int*, ExecSpace>              g_dev_halo_ok;
 static Kokkos::View<double*, ExecSpace>           g_dev_halo_ha;
 static Kokkos::View<double*, ExecSpace>           g_dev_halo_hp;
+static Kokkos::View<MLHaloSurrogate, ExecSpace>   g_dev_halo_stage;
 static Kokkos::View<MLHaloSurrogate*, GIZMO_KOKKOS_PINNED_HOST_SPACE> g_host_halo_mirror;
+static Kokkos::View<MLHaloSurrogate, GIZMO_KOKKOS_PINNED_HOST_SPACE>  g_host_halo_stage;
 static Kokkos::View<MLHaloSample*, GIZMO_KOKKOS_PINNED_HOST_SPACE>    g_host_halo_samples_stage;
 static Kokkos::View<int*, GIZMO_KOKKOS_PINNED_HOST_SPACE>             g_host_halo_ok;
 static Kokkos::View<double*, GIZMO_KOKKOS_PINNED_HOST_SPACE>          g_host_halo_coef;
@@ -508,7 +538,9 @@ static void ml_engine_init_halo_pools(void)
     g_dev_halo_ok             = Kokkos::View<int*, ExecSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_eng_halo_ok"), 2);
     g_dev_halo_ha             = Kokkos::View<double*, ExecSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_eng_halo_ha"), ML_ENGINE_MAX_SAMPLES);
     g_dev_halo_hp             = Kokkos::View<double*, ExecSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_eng_halo_hp"), ML_ENGINE_MAX_SAMPLES);
+    g_dev_halo_stage          = Kokkos::View<MLHaloSurrogate, ExecSpace>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_eng_halo_stage"));
     g_host_halo_mirror        = Kokkos::View<MLHaloSurrogate*, GIZMO_KOKKOS_PINNED_HOST_SPACE>("ml_eng_halo_mirror", ML_ENGINE_MAX_HALO_SLOTS);
+    g_host_halo_stage         = Kokkos::View<MLHaloSurrogate, GIZMO_KOKKOS_PINNED_HOST_SPACE>("ml_eng_halo_stage_h");
     g_host_halo_samples_stage = Kokkos::View<MLHaloSample*, GIZMO_KOKKOS_PINNED_HOST_SPACE>("ml_eng_halo_samps_h", ML_ENGINE_MAX_SAMPLES);
     g_host_halo_ok            = Kokkos::View<int*, GIZMO_KOKKOS_PINNED_HOST_SPACE>("ml_eng_halo_ok_h", 2);
     g_host_halo_coef          = Kokkos::View<double*, GIZMO_KOKKOS_PINNED_HOST_SPACE>("ml_eng_halo_coef_h", ML_HALO_N_PARAM);
@@ -619,7 +651,6 @@ void ml_engine_release_device_pools(void)
     if(g_event_created) {g_train_event.destroy(); g_event_created = false;}
     if(g_start_event_created) {g_train_start_event.destroy(); g_start_event_created = false;}
     g_start_event_recorded = false;
-    if(g_primary_event_created) {g_primary_idle_event.destroy(); g_primary_event_created = false;}
     for(int s = 0; s < ML_ENGINE_MAX_SLOTS; s++) {g_queued_tasks[s].valid = false; g_queued_tasks[s].task_id = 0; g_queued_tasks[s].samples.clear();}
     for(int s = 0; s < ML_ENGINE_MAX_VEC_SLOTS; s++) {g_queued_vec_tasks[s].valid = false; g_queued_vec_tasks[s].task_id = 0; g_queued_vec_tasks[s].samples.clear();}
     for(int s = 0; s < ML_ENGINE_MAX_HALO_SLOTS; s++) {g_queued_halo_tasks[s].valid = false; g_queued_halo_tasks[s].task_id = 0; g_queued_halo_tasks[s].samples.clear();}
@@ -667,7 +698,9 @@ void ml_engine_release_device_pools(void)
         g_dev_halo_ok             = Kokkos::View<int*, ExecSpace>();
         g_dev_halo_ha             = Kokkos::View<double*, ExecSpace>();
         g_dev_halo_hp             = Kokkos::View<double*, ExecSpace>();
+        g_dev_halo_stage          = Kokkos::View<MLHaloSurrogate, ExecSpace>();
         g_host_halo_mirror        = Kokkos::View<MLHaloSurrogate*, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
+        g_host_halo_stage         = Kokkos::View<MLHaloSurrogate, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
         g_host_halo_samples_stage = Kokkos::View<MLHaloSample*, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
         g_host_halo_ok            = Kokkos::View<int*, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
         g_host_halo_coef          = Kokkos::View<double*, GIZMO_KOKKOS_PINNED_HOST_SPACE>();
@@ -689,7 +722,7 @@ void ml_engine_finalize(void)
                         g_stat_idle_dispatches, g_stat_primary_busy_skips, g_stat_budget_skips};
     long long glob[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     MPI_Reduce(loc, glob, 8, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
-    if(ThisTask == 0 && glob[0] > 0) {
+    if(ThisTask == 0 && (glob[0] > 0 || glob[6] > 0 || glob[7] > 0)) {
         printf("ML_ENGINE summary: async_jobs=%lld idle_disp=%lld prim_busy=%lld budget_skips=%lld busy_skips=%lld published=%lld rejected=%lld adam_steps=%lld est_ms(fix=%.3f step=%.4f)\n",
                glob[0], glob[5], glob[6], glob[7], glob[1], glob[2], glob[3], glob[4], g_est_fixed_ms, g_est_step_ms);
         fflush(stdout);
@@ -891,27 +924,10 @@ bool ml_engine_dispatch_idle_tasks(int phase_id)
         return false;
     }
 
-    /* Verify current primary GPU stream is idle (fail closed if event unavailable on GPU builds). */
-    if(!g_primary_event_created) {
-        g_primary_event_created = (g_primary_idle_event.create() == 0);
-    }
-#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
-    if(!g_primary_event_created) {
+    /* Verify current primary GPU stream is idle (non-blocking stream query; works on both CUDA & HIP). */
+    if(!ml_primary_stream_is_idle()) {
         g_stat_primary_busy_skips++;
         return false;
-    }
-#endif
-    if(g_primary_event_created) {
-        ExecSpace primary_exec;
-        if(g_primary_idle_event.record(primary_exec) != 0) {
-            g_stat_primary_busy_skips++;
-            return false;
-        }
-        const int st = g_primary_idle_event.query();
-        if(st != GIZMO_GPU_EVENT_COMPLETE) {
-            g_stat_primary_busy_skips++;
-            return false;
-        }
     }
     if(!g_inited) {ml_engine_init();}
 
@@ -1043,18 +1059,9 @@ bool ml_engine_poll_and_publish(void)
     const bool might_publish = (g_pending_kind == ML_MODEL_HALO_SURROGATE)
                              ? (g_halo_pools_inited && g_host_halo_ok(0) != 0 && g_host_halo_ok(1) == 0)
                              : (g_pending_final_chunk && g_host_holdout(1) > 0.5);
-    if(might_publish) {
-        if(!g_primary_event_created) {g_primary_event_created = (g_primary_idle_event.create() == 0);}
-        if(!g_primary_event_created) {
-            g_job_completed_sync = true;
-            return false;
-        }
-        ExecSpace primary_exec;
-        if(g_primary_idle_event.record(primary_exec) != 0 ||
-           g_primary_idle_event.query() != GIZMO_GPU_EVENT_COMPLETE) {
-            g_job_completed_sync = true; /* training already finished; retry publish next poll */
-            return false;
-        }
+    if(might_publish && !ml_primary_stream_is_idle()) {
+        g_job_completed_sync = true; /* training already finished; retry publish next poll */
+        return false;
     }
 #endif
     g_job_inflight = false;
@@ -1996,6 +2003,11 @@ static bool ml_engine_submit_async_halo_impl(int halo_slot,
         });
     });
 
+    g_host_halo_stage() = g_pending_halo_meta;
+    g_host_halo_stage().valid = 1;
+    Kokkos::deep_copy(*g_train_space, g_dev_halo_stage, g_host_halo_stage);
+    auto d_stage = g_dev_halo_stage;
+
     TeamPolicy solve_pol(*g_train_space, 1, Kokkos::AUTO);
     Kokkos::parallel_for("ml_eng_halo_solve", solve_pol, KOKKOS_LAMBDA(const TeamMember &team) {
         double trace = 0.0;
@@ -2011,16 +2023,16 @@ static bool ml_engine_submit_async_halo_impl(int halo_slot,
         team.team_barrier();
         const bool ok = ml_solve_spd_cholesky_team<ML_HALO_N_PARAM>(
             team, d_A.data(), d_b.data(), d_rot.data(), d_y.data(), d_coef.data(), /*cond_max=*/1.0e8);
+        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ML_HALO_N_PARAM), [&](const int p) {
+            d_stage().c[p] = d_coef(p);
+        });
         Kokkos::single(Kokkos::PerTeam(team), [&]() { d_ok(0) = ok ? 1 : 0; });
     });
 
-    const MLHaloSurrogate meta_copy = g_pending_halo_meta;
-    Kokkos::parallel_for("ml_eng_halo_holdout", Kokkos::RangePolicy<ExecSpace>(*g_train_space, 0, n_hold_use),
+    Kokkos::parallel_for("ml_eng_halo_holdout", RangePolicy(*g_train_space, 0, n_hold_use),
         KOKKOS_LAMBDA(const int hk) {
             if(d_ok(0) == 0) {d_ha(hk) = 1.0e30; d_hp(hk) = 1.0e30; return;}
-            MLHaloSurrogate m = meta_copy;
-            for(int p = 0; p < ML_HALO_N_PARAM; p++) {m.c[p] = d_coef(p);}
-            m.valid = 1;
+            const MLHaloSurrogate &m = d_stage();
             const MLHaloSample s = d_samps(n_fit + hk);
             double phi_p = 0.0, a_p[3] = {0,0,0}, T_p[3][3] = {{0}};
             const bool eval_ok = m.eval_phi_a_T_dev(s.dx, phi_p, a_p, T_p);

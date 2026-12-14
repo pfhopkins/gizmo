@@ -853,6 +853,11 @@ static double    g_time_sub = 0.0;
 
 /* Persistent bounded device pools via SSOT ml_device_arena.h (LayoutRight, pinned host, WithoutInitializing). */
 using DOExecSpace = ml_arena::ExecSpace;
+#if defined(KOKKOS_ENABLE_HIP)
+using DORangePolicy = Kokkos::RangePolicy<DOExecSpace, Kokkos::LaunchBounds<64, 1>>;
+#else
+using DORangePolicy = Kokkos::RangePolicy<DOExecSpace>;
+#endif
 static ml_arena::DeviceBuf1D<LearnedPeak>                                            g_do_peaks;
 static Kokkos::View<double[DO_N_SUB_CLASSES][DO_MAX_SUBSTEPS][3], Kokkos::LayoutRight, DOExecSpace>              g_do_dev_sched;
 static Kokkos::View<double[DO_N_SUB_CLASSES][DO_MAX_SUBSTEPS][3], Kokkos::LayoutRight, GIZMO_KOKKOS_PINNED_HOST_SPACE> g_do_h_sched;
@@ -2487,7 +2492,7 @@ void ml_deep_orbit_open_windows(void)
                 auto d_nn     = g_do_nn.d;
                 auto d_use_nn = g_do_use_nn.d;
                 Kokkos::parallel_for("ml_deep_orbit_sub_integrate_hybrid",
-                    Kokkos::RangePolicy<DOExecSpace>(do_exec, 0, n_mem),
+                    DORangePolicy(do_exec, 0, n_mem),
                     KOKKOS_LAMBDA(const int m) {
                         double x = d_in(m, 0), y = d_in(m, 1), z = d_in(m, 2);
                         double vx = d_in(m, 3), vy = d_in(m, 4), vz = d_in(m, 5);
@@ -2534,7 +2539,7 @@ void ml_deep_orbit_open_windows(void)
             } else
 #endif
             Kokkos::parallel_for("ml_deep_orbit_sub_integrate",
-                Kokkos::RangePolicy<DOExecSpace>(do_exec, 0, n_mem),
+                DORangePolicy(do_exec, 0, n_mem),
                 KOKKOS_LAMBDA(const int m) {
                     double x = d_in(m, 0), y = d_in(m, 1), z = d_in(m, 2);
                     double vx = d_in(m, 3), vy = d_in(m, 4), vz = d_in(m, 5);

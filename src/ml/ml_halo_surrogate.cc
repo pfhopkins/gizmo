@@ -20,11 +20,18 @@
 namespace {
 
 using ExecSpace  = Kokkos::DefaultExecutionSpace;
-using TeamPolicy = Kokkos::TeamPolicy<ExecSpace>;
+#if defined(KOKKOS_ENABLE_HIP)
+using TeamPolicy  = Kokkos::TeamPolicy<ExecSpace, Kokkos::LaunchBounds<64, 1>>;
+using RangePolicy = Kokkos::RangePolicy<ExecSpace, Kokkos::LaunchBounds<64, 1>>;
+#else
+using TeamPolicy  = Kokkos::TeamPolicy<ExecSpace>;
+using RangePolicy = Kokkos::RangePolicy<ExecSpace>;
+#endif
 using TeamMember = TeamPolicy::member_type;
 
 /* Persistent bounded device scratch pools (freed before Kokkos::finalize) */
-static ml_arena::DeviceBuf1D<MLHaloSample> g_dev_samples;
+static ml_arena::DeviceBuf1D<MLHaloSample>    g_dev_samples;
+static ml_arena::DeviceBuf1D<MLHaloSurrogate> g_dev_mod;
 static ml_arena::DeviceBuf1D<double>       g_dev_A;       /* 90 * 90 = 8100 doubles */
 static ml_arena::DeviceBuf1D<double>       g_dev_b;       /* 90 doubles */
 static ml_arena::DeviceBuf1D<double>       g_dev_y_scr;   /* 90 doubles */
@@ -46,6 +53,7 @@ static ml_arena::DeviceBuf1D<int>          g_dev_eval_ok;
 void ml_halo_surrogate_release_device_pools(void)
 {
     g_dev_samples.release();
+    g_dev_mod.release();
     g_dev_A.release();
     g_dev_b.release();
     g_dev_y_scr.release();
@@ -274,12 +282,16 @@ bool ml_halo_surrogate_fit_and_validate(const MLHaloSample *h_samples, int n_fit
     /* 3. On-device holdout validation over h_samples[n_fit .. n_fit + n_hold - 1]
      *    Strict fail-closed gate (Codex P0-1): ANY failed eval or nonfinite reference,
      *    prediction, tidal component, or computed error sets d_ok(1) = 1 and rejects the fit. */
-    const MLHaloSurrogate mod_copy = out;
-    Kokkos::parallel_for("ml_halo_holdout_eval", Kokkos::RangePolicy<ExecSpace>(exec, 0, n_hold),
+    g_dev_mod.ensure(1, "ml_halo_mod_d", "ml_halo_mod_h");
+    g_dev_mod.h(0) = out;
+    g_dev_mod.copy_to_device(exec, 1);
+    auto d_mod = g_dev_mod.d;
+    Kokkos::parallel_for("ml_halo_holdout_eval", RangePolicy(exec, 0, n_hold),
         KOKKOS_LAMBDA(const int hk) {
+            const MLHaloSurrogate &mod = d_mod(0);
             const MLHaloSample s = d_samps(n_fit + hk);
             double phi_p = 0.0, a_p[3] = {0,0,0}, T_p[3][3] = {{0}};
-            const bool eval_ok = mod_copy.eval_phi_a_T_dev(s.dx, phi_p, a_p, T_p);
+            const bool eval_ok = mod.eval_phi_a_T_dev(s.dx, phi_p, a_p, T_p);
             bool all_fin = eval_ok && isfinite(phi_p) && isfinite(s.phi)
                         && isfinite(a_p[0]) && isfinite(a_p[1]) && isfinite(a_p[2])
                         && isfinite(s.a[0]) && isfinite(s.a[1]) && isfinite(s.a[2]);
@@ -411,11 +423,16 @@ void ml_halo_surrogate_eval_batch_device(const MLHaloSurrogate &model,
     auto d_T   = g_dev_eval_T.d;
     auto d_ok  = g_dev_eval_ok.d;
 
-    Kokkos::parallel_for("ml_halo_eval_batch", Kokkos::RangePolicy<ExecSpace>(exec, 0, n_pts),
+    g_dev_mod.ensure(1, "ml_halo_mod_d", "ml_halo_mod_h");
+    g_dev_mod.h(0) = model;
+    g_dev_mod.copy_to_device(exec, 1);
+    auto d_mod = g_dev_mod.d;
+    Kokkos::parallel_for("ml_halo_eval_batch", RangePolicy(exec, 0, n_pts),
         KOKKOS_LAMBDA(const int i) {
+            const MLHaloSurrogate &mod = d_mod(0);
             const double dx[3] = {d_dx(3*i + 0), d_dx(3*i + 1), d_dx(3*i + 2)};
             double phi = 0.0, a[3] = {0,0,0}, T[3][3] = {{0}};
-            const bool ok = model.eval_phi_a_T_dev(dx, phi, a, T);
+            const bool ok = mod.eval_phi_a_T_dev(dx, phi, a, T);
             d_ok(i) = ok ? 1 : 0;
             d_phi(i) = phi;
             for(int d = 0; d < 3; d++) {d_a(3*i + d) = a[d];}

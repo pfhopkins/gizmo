@@ -1664,7 +1664,11 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
     const SppMonosPOD monos = g_monos;
     const MlBoxGeomPOD bgeom = ml_current_box_geom(boxSize_X, boxSize_Y, boxSize_Z);
 
+#if defined(KOKKOS_ENABLE_HIP)
+    using TeamPolicy = Kokkos::TeamPolicy<SppExecSpace, Kokkos::LaunchBounds<64, 1>>;
+#else
     using TeamPolicy = Kokkos::TeamPolicy<SppExecSpace>;
+#endif
     using TeamMember = TeamPolicy::member_type;
     using ScratchBuf = Kokkos::View<double*, SppExecSpace::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
     /* Team scratch layout (2099 doubles = 16.8 KB, zero large thread-local stack arrays!):
