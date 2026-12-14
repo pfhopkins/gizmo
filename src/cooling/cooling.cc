@@ -5100,6 +5100,7 @@ void gizmo_kokkos_finalize(void)
     gpu_domain_release_mpi_direct();
     gizmo_gpu_mpi_direct_release();
     gizmo_gpu_device_cache_release();
+    gpu_ngb_scratch_release();
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
     hermite_ghost_table_release();
     let_foreign_leaf_id_release();

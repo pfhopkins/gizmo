@@ -1161,6 +1161,7 @@ int  gpu_domain_extract_ghost_wakeups(int num_local, int num_ghosts, int **out_g
 int  gpu_domain_apply_home_wakeups(const int *home_idx, const int *val, int n);
 int  gpu_domain_move_range(int dst_start, int src_start, int n);                     /* P[dst_start+i] = P[src_start+i], ranges disjoint */
 void gpu_domain_release(void);                                                        /* device scratch, at the end of a decomposition */
+void gpu_domain_retire_light(void);                                                   /* retain bounded device scratch across light repartitions */
 peanokey peano_hilbert_key(peano1D x, peano1D y, peano1D z, int bits);
 peanokey peano_and_morton_key(peano1D x, peano1D y, peano1D z, int bits, peanokey *morton);
 peanokey morton_key(peano1D x, peano1D y, peano1D z, int bits);

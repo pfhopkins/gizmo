@@ -270,6 +270,7 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
 /* Free the list's three arrays and clear them.  Safe on a list that was never
    built, or built empty.  The spatial index is not the list's to free. */
 void gpu_ngb_list_free(gpu_neighbor_list_t *gnl);
+extern "C" void gpu_ngb_scratch_release(void);
 
 /* Build the symmetric gas list (max(h_i,h_j) search) for active_indices into the host list `out`.  With
    try_heap the host copy may go on the plain heap so it can outlive the working pool (collective; see the

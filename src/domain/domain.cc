@@ -1557,7 +1557,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     g_local_leaf_counts_valid = 0;
     domain_trim_sumcost_retained(/*allow_leaf_free=*/1);
     domain_dest_forget();
-    gpu_domain_release();   /* the device scratch of this repartition */
+    gpu_domain_retire_light();   /* retain bounded device scratch for the next light repartition */
 
     t_dl_exch = timediff(t_dl_e0, my_second());
     t1 = my_second();
@@ -2717,17 +2717,39 @@ static void domain_measure_export_bytes_multi(int n_maps, const int *const *maps
     const int *m4 = (n_maps > 4) ? maps[4] : NULL;
     const int *lc_part = g_local_leaf_counts;
     const int *lc_gas  = g_local_leaf_counts + (size_t) NTopleaves;
+#ifdef _OPENMP
+    const int n_export_threads = omp_get_max_threads();
+    std::vector<unsigned long long> thread_bytes((size_t) n_export_threads * 5, 0ULL);
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NTopleaves))
+#endif
     for(int leaf = 0; leaf < NTopleaves; leaf++)
     {
         const unsigned long long w = (unsigned long long) lc_part[leaf] * p_bytes
                                    + (unsigned long long) lc_gas[leaf]  * g_bytes;
         if(w == 0ULL) {continue;}
+#ifdef _OPENMP
+        const int tid = omp_get_thread_num();
+        unsigned long long *tb = thread_bytes.data() + (size_t) tid * 5;
+        if(m0 && m0[leaf] != ThisTask) {tb[0] += w;}
+        if(m1 && m1[leaf] != ThisTask) {tb[1] += w;}
+        if(m2 && m2[leaf] != ThisTask) {tb[2] += w;}
+        if(m3 && m3[leaf] != ThisTask) {tb[3] += w;}
+        if(m4 && m4[leaf] != ThisTask) {tb[4] += w;}
+#else
         if(m0 && m0[leaf] != ThisTask) {b0 += w;}
         if(m1 && m1[leaf] != ThisTask) {b1 += w;}
         if(m2 && m2[leaf] != ThisTask) {b2 += w;}
         if(m3 && m3[leaf] != ThisTask) {b3 += w;}
         if(m4 && m4[leaf] != ThisTask) {b4 += w;}
+#endif
     }
+#ifdef _OPENMP
+    for(int tid = 0; tid < n_export_threads; tid++) {
+        b0 += thread_bytes[(size_t) tid * 5 + 0]; b1 += thread_bytes[(size_t) tid * 5 + 1];
+        b2 += thread_bytes[(size_t) tid * 5 + 2]; b3 += thread_bytes[(size_t) tid * 5 + 3];
+        b4 += thread_bytes[(size_t) tid * 5 + 4];
+    }
+#endif
     local_b[0] = b0; local_b[1] = b1; local_b[2] = b2; local_b[3] = b3; local_b[4] = b4;
     MPI_Allreduce(local_b, global_bytes_out, n_maps, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
 }
@@ -2813,13 +2835,17 @@ static double domain_candidate_max_imbalance(const int *leaf_owner, int n_quanti
                                              int base_quantities, int has_subcycle)
 {
     double max_imbalance = 0.0;
-    std::vector<double> task_hold((size_t) NTask, 0.0);
+    std::vector<double> task_hold_all((size_t) n_quantities * (size_t) NTask, 0.0);
+    std::vector<double> quantity_imbalance((size_t) n_quantities, 0.0);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) n_quantities * NTopleaves))
+#endif
     for(int q = 0; q < n_quantities; q++)
     {
+        double *task_hold = task_hold_all.data() + (size_t) q * (size_t) NTask;
         const float *farr = NULL;
         const int   *iarr = NULL;
         domain_keep_owners_select_array(q, base_quantities, has_subcycle, &farr, &iarr);
-        std::fill(task_hold.begin(), task_hold.end(), 0.0);
         double total = 0.0;
         for(int leaf = 0; leaf < NTopleaves; leaf++)
         {
@@ -2827,15 +2853,16 @@ static double domain_candidate_max_imbalance(const int *leaf_owner, int n_quanti
             if(owner < 0 || owner >= NTask) {continue;}
             const double value = farr ? (double) farr[leaf] : (iarr ? (double) iarr[leaf] : 0.0);
             total += value;
-            task_hold[(size_t) owner] += value;
+            task_hold[owner] += value;
         }
         if(total <= 0.0 || NTask <= 0) {continue;}
         const double mean = total / (double) NTask;
         double max_rank = 0.0;
-        for(int t = 0; t < NTask; t++) {if(task_hold[(size_t) t] > max_rank) {max_rank = task_hold[(size_t) t];}}
+        for(int t = 0; t < NTask; t++) {if(task_hold[t] > max_rank) {max_rank = task_hold[t];}}
         const double excess = max_rank / mean - 1.0;
-        if(excess > max_imbalance) {max_imbalance = excess;}
+        if(excess > quantity_imbalance[(size_t) q]) {quantity_imbalance[(size_t) q] = excess;}
     }
+    for(int q = 0; q < n_quantities; q++) {if(quantity_imbalance[(size_t) q] > max_imbalance) {max_imbalance = quantity_imbalance[(size_t) q];}}
     return (max_imbalance > 0.0) ? max_imbalance : 0.0;
 }
 
@@ -2877,6 +2904,13 @@ static int domain_install_verified_candidate(int multipledomains, const int *seg
         const int t = cand_owner[(size_t) s], k = t * multipledomains + per_task[(size_t) t]++;
         DomainStartList[k] = seg_start[s];
         DomainEndList[k]   = seg_end[s];
+    }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NTask))
+#endif
+    for(int s = 0; s < n_segments; s++)
+    {
+        const int t = cand_owner[(size_t) s];
         for(int leaf = seg_start[s]; leaf <= seg_end[s]; leaf++) {DomainTask[leaf] = t;}
     }
     gpu_peano_walk_mark_domain_task_dirty();
@@ -3008,26 +3042,48 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                         {
                             pref_owner.assign((size_t) n_segments, -1);
                             pref_bytes.assign((size_t) n_segments, 0.0);
+#ifdef _OPENMP
+                            const int c2_threads = omp_get_max_threads();
+                            std::vector<double> rank_acc((size_t) c2_threads * (size_t) NTask, 0.0);
+                            std::vector<int> touched((size_t) c2_threads * (size_t) NTask, 0);
+                            std::vector<int> touched_count((size_t) c2_threads, 0);
+#else
                             std::vector<double> rank_acc((size_t) NTask, 0.0);
-                            std::vector<int> touched;
-                            touched.reserve(32);
+                            std::vector<int> touched((size_t) NTask, 0);
+                            int touched_count = 0;
+#endif
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NTopleaves))
+#endif
                             for(int s = 0; s < n_segments; s++)
                             {
-                                touched.clear();
+#ifdef _OPENMP
+                                const int tid = omp_get_thread_num();
+                                double *rank_acc_local = rank_acc.data() + (size_t) tid * (size_t) NTask;
+                                int *touched_local = touched.data() + (size_t) tid * (size_t) NTask;
+                                int &n_touched = touched_count[(size_t) tid];
+                                n_touched = 0;
+#else
+                                double *rank_acc_local = rank_acc.data();
+                                int *touched_local = touched.data();
+                                int &n_touched = touched_count;
+                                n_touched = 0;
+#endif
                                 for(int leaf = fresh_start[s]; leaf <= fresh_end[s]; leaf++)
                                 {
                                     const int r = prev_leaf_owner[leaf];
                                     if(r < 0 || r >= NTask) {continue;}
                                     const double b = (double) domainCount[leaf] * p_bytes + (double) domainCountGas[leaf] * g_bytes;
                                     if(b <= 0.0) {continue;}
-                                    if(rank_acc[(size_t) r] == 0.0) {touched.push_back(r);}
-                                    rank_acc[(size_t) r] += b;
+                                    if(rank_acc_local[r] == 0.0) {touched_local[n_touched++] = r;}
+                                    rank_acc_local[r] += b;
                                 }
                                 int best_r = -1; double best_b = 0.0;
-                                for(int r : touched)
+                                for(int j = 0; j < n_touched; j++)
                                 {
-                                    const double b = rank_acc[(size_t) r];
-                                    rank_acc[(size_t) r] = 0.0;
+                                    const int r = touched_local[j];
+                                    const double b = rank_acc_local[r];
+                                    rank_acc_local[r] = 0.0;
                                     if(b > best_b || (b == best_b && (best_r < 0 || r < best_r))) {best_b = b; best_r = r;}
                                 }
                                 pref_owner[(size_t) s] = best_r;
@@ -3068,14 +3124,32 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                                 const int ft = DomainTask[fresh_start[s]];
                                 if(ft >= 0 && ft < NTask) {task_segs[(size_t) ft].push_back(s);}
                             }
-                            std::vector<double> r_acc((size_t) NTask, 0.0);
-                            std::vector<int> touched;
-                            touched.reserve(64);
                             std::vector<DomainRelabelEdge> edges;
                             edges.reserve((size_t) NTask * 4);
+#ifdef _OPENMP
+                            std::vector<std::vector<DomainRelabelEdge>> edges_by_task((size_t) NTask);
+                            for(int ft = 0; ft < NTask; ft++) {edges_by_task[(size_t) ft].reserve((size_t) NTask);}
+                            const int c3_threads = omp_get_max_threads();
+                            std::vector<double> r_acc_scratch((size_t) c3_threads * (size_t) NTask, 0.0);
+                            std::vector<int> touched_scratch((size_t) c3_threads * (size_t) NTask, 0);
+                            std::vector<int> touched_count((size_t) c3_threads, 0);
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NTopleaves))
+#endif
                             for(int ft = 0; ft < NTask; ft++)
                             {
-                                touched.clear();
+#ifdef _OPENMP
+                                const int tid = omp_get_thread_num();
+                                double *r_acc = r_acc_scratch.data() + (size_t) tid * (size_t) NTask;
+                                int *touched = touched_scratch.data() + (size_t) tid * (size_t) NTask;
+                                int &n_touched = touched_count[(size_t) tid];
+                                n_touched = 0;
+#else
+                                std::vector<double> r_acc_storage((size_t) NTask, 0.0);
+                                std::vector<int> touched_storage((size_t) NTask, 0);
+                                double *r_acc = r_acc_storage.data();
+                                int *touched = touched_storage.data();
+                                int n_touched = 0;
+#endif
                                 for(int s : task_segs[(size_t) ft])
                                 {
                                     for(int leaf = fresh_start[s]; leaf <= fresh_end[s]; leaf++)
@@ -3084,16 +3158,26 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                                         if(pr < 0 || pr >= NTask) {continue;}
                                         const double b = (double) domainCount[leaf] * p_bytes + (double) domainCountGas[leaf] * g_bytes;
                                         if(b <= 0.0) {continue;}
-                                        if(r_acc[(size_t) pr] == 0.0) {touched.push_back(pr);}
-                                        r_acc[(size_t) pr] += b;
+                                        if(r_acc[pr] == 0.0) {touched[n_touched++] = pr;}
+                                        r_acc[pr] += b;
                                     }
                                 }
-                                for(int pr : touched)
+                                for(int j = 0; j < n_touched; j++)
                                 {
-                                    edges.push_back(DomainRelabelEdge{r_acc[(size_t) pr], ft, pr});
-                                    r_acc[(size_t) pr] = 0.0;
+                                    const int pr = touched[j];
+#ifdef _OPENMP
+                                    edges_by_task[(size_t) ft].push_back(DomainRelabelEdge{r_acc[pr], ft, pr});
+#else
+                                    edges.push_back(DomainRelabelEdge{r_acc[pr], ft, pr});
+#endif
+                                    r_acc[pr] = 0.0;
                                 }
                             }
+#ifdef _OPENMP
+                            for(int ft = 0; ft < NTask; ft++) {
+                                edges.insert(edges.end(), edges_by_task[(size_t) ft].begin(), edges_by_task[(size_t) ft].end());
+                            }
+#endif
                             domain_build_relabel_candidate(multipledomains, fresh_start, fresh_end, edges, cand3_owner, cand3_map);
                         }
                         catch(const std::bad_alloc &)
@@ -4188,19 +4272,19 @@ int domain_decompose(void)
 
 int domain_check_memory_bound(int multipledomains)
 {
-  int ta, m, i;
-  long long load, gasload, max_load, max_gasload;   /* sums of leaf counts for a candidate assignment: checked before any is narrowed */
-  double work, workgas;
+  long long max_load, max_gasload;   /* sums of leaf counts for a candidate assignment: checked before any is narrowed */
+  std::vector<long long> task_load((size_t) NTask, 0), task_gasload((size_t) NTask, 0);
 
-  max_load = max_gasload = 0;
-
-  for(ta = 0; ta < NTask; ta++)
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NTask))
+#endif
+  for(int ta = 0; ta < NTask; ta++)
     {
-      load = gasload = 0;
-      work = workgas = 0;
+      long long load = 0, gasload = 0;
+      double work = 0.0, workgas = 0.0;
 
-      for(m = 0; m < multipledomains; m++)
-      for(i = DomainStartList[ta * multipledomains + m]; i <= DomainEndList[ta * multipledomains + m]; i++)
+      for(int m = 0; m < multipledomains; m++)
+      for(int i = DomainStartList[ta * multipledomains + m]; i <= DomainEndList[ta * multipledomains + m]; i++)
 	  {
 	    load += domainCount[i];
 	    gasload += domainCountGas[i];
@@ -4213,7 +4297,15 @@ int domain_check_memory_bound(int multipledomains)
       list_loadgas[ta] = (gasload > INT_MAX) ? INT_MAX : (int) gasload;
       list_work[ta] = work;
       list_workgas[ta] = workgas;
+      task_load[(size_t) ta] = load;
+      task_gasload[(size_t) ta] = gasload;
+    }
 
+  max_load = max_gasload = 0;
+  for(int ta = 0; ta < NTask; ta++)
+    {
+      const long long load = task_load[(size_t) ta];
+      const long long gasload = task_gasload[(size_t) ta];
       if(load > max_load) {max_load = load;}
       if(gasload > max_gasload) {max_gasload = gasload;}
     }
@@ -4221,10 +4313,10 @@ int domain_check_memory_bound(int multipledomains)
 #ifdef SUBFIND
   if(GrNr >= 0)
     {
-      load = max_load;
-      gasload = max_gasload;
+      long long load = max_load;
+      long long gasload = max_gasload;
 
-      for(i = 0; i < NumPart; i++)
+      for(int i = 0; i < NumPart; i++)
 	  {
 	    if(P[i].GrNr != GrNr)
 	    {

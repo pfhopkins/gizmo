@@ -74,6 +74,13 @@ static int   g_topwalk_ntop  = 0;
 
 static void dd_buf_free(DdBuf &b) {if(b.p) {gizmo_gpu_free_device(b.p);} b.p = nullptr; b.cap = 0;}
 
+static void dd_buf_free_unfenced(DdBuf &b)
+{
+    if(b.p) {gizmo_gpu_free_device_unfenced(b.p);}
+    b.p = nullptr;
+    b.cap = 0;
+}
+
 static void *dd_buf_reserve(DdBuf &b, size_t bytes, const char *label)
 {
     if(bytes == 0) {bytes = 8;}
@@ -563,7 +570,6 @@ int gpu_domain_pack_exports(int n, int ntask, const int *togo, const int *togo_g
             }
             before += ok ? (int64_t) 1 : ((int64_t) 1 << 40);   /* a flagged particle with no destination spoils the count: decline */
         }, total);
-        Kokkos::fence("gpu_domain_export_list");
     } catch(...) {dd_recover(); return 0;}
     if(gizmo_gpu_check_last_error("gpu_domain_export_list", n) || total != (int64_t) m) {return 0;}
 
@@ -782,22 +788,19 @@ int gpu_domain_move_records_two_phase(const int *gas_dst, const int *gas_src, in
     }
     if(!gizmo_gpu_copy_to_device_staged_batch(regs, n_regs)) {return 0;}
 
+    int ok = 1;
     if(n_gas > 0) {
-        if(!dd_move_records_async("gpu_domain_rearrange_gas_p", P, d_gas_dst, d_gas_src, (int64_t) n_gas)
-           || !dd_move_records_async("gpu_domain_rearrange_gas_c", CellP, d_gas_dst, d_gas_src, (int64_t) n_gas)
-           || !dd_fence("gpu_domain_rearrange_gas_fence", (long long) n_gas)) {
-            gizmo_request_controlled_stop(90032005, "gpu_domain_move_records_two_phase gas phase failed",
-                                          __FILE__, __LINE__, __FUNCTION__);
-            return -1;
-        }
+        ok = dd_move_records_async("gpu_domain_rearrange_gas_p", P, d_gas_dst, d_gas_src, (int64_t) n_gas)
+          && dd_move_records_async("gpu_domain_rearrange_gas_c", CellP, d_gas_dst, d_gas_src, (int64_t) n_gas);
     }
-    if(n_ng > 0) {
-        if(!dd_move_records_async("gpu_domain_rearrange_ng_p", P, d_ng_dst, d_ng_src, (int64_t) n_ng)
-           || !dd_fence("gpu_domain_rearrange_ng_fence", (long long) n_ng)) {
-            gizmo_request_controlled_stop(90032006, "gpu_domain_move_records_two_phase non-gas phase failed",
-                                          __FILE__, __LINE__, __FUNCTION__);
-            return -1;
-        }
+    if(ok && n_ng > 0) {
+        ok = dd_move_records_async("gpu_domain_rearrange_ng_p", P, d_ng_dst, d_ng_src, (int64_t) n_ng);
+    }
+    if(ok && !dd_fence("gpu_domain_rearrange_all", (long long) (n_gas + n_ng))) {ok = 0;}
+    if(!ok) {
+        gizmo_request_controlled_stop(90032005, "gpu_domain_move_records_two_phase failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return -1;
     }
     return 1;
 }
@@ -913,7 +916,6 @@ int gpu_domain_rearrange_gather_dead(int first_bad, int n, struct GpuDeadMeta *m
                     before += 1;
                 }
             }, total);
-        Kokkos::fence("gpu_domain_rearrange_gather_dead");
     } catch(...) {dd_recover(); return 0;}
     if(gizmo_gpu_check_last_error("gpu_domain_rearrange_gather_dead", span) || total != (int64_t) max_meta) {return 0;}
     if(!gizmo_gpu_copy_from_device_staged(meta_out, d_meta, (size_t) total * sizeof(struct GpuDeadMeta))) {return 0;}
@@ -1159,13 +1161,46 @@ int gpu_domain_move_range(int dst_start, int src_start, int n)
 }
 
 
+void gpu_domain_retire_light(void)
+{
+    constexpr size_t retain_limit = (size_t) 256 * 1024 * 1024;
+    DdBuf *buffers[] = {&g_bulk, &g_small, &g_pack, &g_dest, &g_keys};
+    bool release[5] = {false, false, false, false, false};
+    size_t retained = g_topwalk.cap;
+    for(DdBuf *b : buffers) {retained += b->cap;}
+
+    if(retained > retain_limit) {
+        /* Free the largest buffers first until the retained set fits the bound. */
+        while(retained > retain_limit) {
+            int largest = -1;
+            for(int i = 0; i < 5; i++) {
+                if(!release[i] && buffers[i]->p && (largest < 0 || buffers[i]->cap > buffers[largest]->cap)) {largest = i;}
+            }
+            if(largest < 0) {break;}
+            retained -= buffers[largest]->cap;
+            release[largest] = true;
+        }
+    }
+    bool need_fence = false;
+    for(bool selected : release) {need_fence = need_fence || selected;}
+    if(need_fence) {
+        Kokkos::fence("gpu_domain_retire_light");
+        for(int i = 0; i < 5; i++) {if(release[i]) {dd_buf_free_unfenced(*buffers[i]);}}
+    }
+
+    g_dest_n = -1;
+    g_keys_n = -1;
+}
+
 void gpu_domain_release(void)
 {
-    dd_buf_free(g_bulk);
-    dd_buf_free(g_keys);
-    dd_buf_free(g_dest);
-    dd_buf_free(g_small);
-    dd_buf_free(g_pack);
+    const bool have_scratch = g_bulk.p || g_keys.p || g_dest.p || g_small.p || g_pack.p;
+    if(have_scratch) {Kokkos::fence("gpu_domain_release");}
+    dd_buf_free_unfenced(g_bulk);
+    dd_buf_free_unfenced(g_keys);
+    dd_buf_free_unfenced(g_dest);
+    dd_buf_free_unfenced(g_small);
+    dd_buf_free_unfenced(g_pack);
     g_dest_n = -1;
     g_keys_n = -1;
 }
