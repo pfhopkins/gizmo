@@ -167,6 +167,12 @@ DensitySpec::CallScalars DensitySpec::populate_call_scalars(
 /* Persistent grow-only device scratch for density_build_active_list and density_prepass
  * (avoids 4x per-step hipMalloc/hipFree on discrete HBM GPUs; trimmed at reclaim/shutdown). */
 namespace {
+struct DensitySplitDiag {
+    long long calls = 0;
+    double act = 0, pre = 0, run = 0, fin = 0;
+};
+static DensitySplitDiag g_density_split_diag;
+
 struct DensityActiveScratchPool {
     int           *d_in    = nullptr;
     int           *d_out   = nullptr;
@@ -425,7 +431,8 @@ std::vector<int> density_build_active_list(void)
         return active_list_concat;
     }
     /* Each predicate evaluated once, on all threads; then an ordered selection over the results. */
-    std::vector<unsigned char> is_active((size_t) n_act);
+    static std::vector<unsigned char> is_active;
+    is_active.resize((size_t) n_act);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
@@ -1988,6 +1995,7 @@ void density(void)
 
     cpu_charge(CPU_MISC, measure_time());
     const double t00_truestart = my_second();
+    const double split_act_t0 = t00_truestart;
 
     /* (1) Ghost lifecycle: caller does NOT call gizmo_hydro_density_prep_ghosts
      *     before the runner. A pre-runner global ghost import would mutate
@@ -2011,6 +2019,7 @@ void density(void)
 
     /* (2) Build active list. */
     std::vector<int> active_list_concat = density_build_active_list();
+    const double split_pre_t0 = my_second();
 
     /* (2.5) Legacy pre-iteration active prepass — port of density.cc:183-205.
      *       Mirrors legacy verbatim: gpu_particles_arena_invalidate() so the
@@ -2133,6 +2142,7 @@ void density(void)
         }
         }
     }
+    const double split_run_t0 = my_second();
 
     /* (3) Persistent Aux state: host per_active_final_* buffers are allocated lazily in
      *     DensitySpec::prepare_host_writeback() only when host writeback actually runs. On the
@@ -2165,6 +2175,7 @@ void density(void)
     args.ghost_safety_factor = gsl_safety;
     args.completed_out       = &runner_completed;
     run_neighbor_loop_iterative<DensitySpec>(args);
+    const double split_fin_t0 = my_second();
 
     /* (6) Post-runner finalize: per-active normalization + NV_T inversion
      *     + scatter accum -> P/CellP + legacy 620-795 post-loop physics.
@@ -2212,6 +2223,17 @@ void density(void)
     const double timeall = timediff(t00_truestart, t1);
     if (ThisTask == 0) {
         PRINT_STATUS("  density computation done (%.4f s) via runner", timeall);
+    }
+    g_density_split_diag.calls++;
+    g_density_split_diag.act += timediff(split_act_t0, split_pre_t0);
+    g_density_split_diag.pre += timediff(split_pre_t0, split_run_t0);
+    g_density_split_diag.run += timediff(split_run_t0, split_fin_t0);
+    g_density_split_diag.fin += timediff(split_fin_t0, t1);
+    if(ThisTask == 0 && g_density_split_diag.calls % 50 == 0) {
+        printf("..density_split (rank0, cum s, calls=%lld): act=%.2f pre=%.2f run=%.2f fin=%.2f\n",
+               g_density_split_diag.calls, g_density_split_diag.act, g_density_split_diag.pre,
+               g_density_split_diag.run, g_density_split_diag.fin);
+        fflush(stdout);
     }
     /* NOTE: cellcorrections_calc is a SEPARATE step phase invoked from
      * core/accel.cc:90 after density() returns. NOT called from here. */

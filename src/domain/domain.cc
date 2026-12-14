@@ -695,6 +695,9 @@ static unsigned long long domain_keep_owners_diag_fresh = 0ULL;
 static unsigned long long domain_keep_owners_diag_prev_kept = 0ULL;
 static unsigned long long domain_keep_owners_diag_cand2_infeas = 0ULL;
 static unsigned long long domain_keep_owners_diag_cand2_move15 = 0ULL;
+static unsigned long long domain_keep_owners_diag_cand1b_try = 0ULL;
+static unsigned long long domain_keep_owners_diag_cand1b_slide_ok = 0ULL;
+static unsigned long long domain_keep_owners_diag_cand1b_solve_ok = 0ULL;
 static int domain_keep_owners_diag_last_winner = 0;
 struct DomainPhaseDiag {
     double prep = 0, cost = 0, toptree = 0, sumcost = 0, split = 0, exch = 0, post_ph = 0;
@@ -3004,9 +3007,9 @@ static int domain_install_verified_candidate(int multipledomains, const int *seg
     return installed;
 }
 
-/* Nudge previous contiguous segments a leaf at a time across adjacent owner boundaries.  This deliberately
- * changes no owner until the existing targeted solver has verified the resulting segment table. */
-static int domain_nudge_keep_boundaries(int multipledomains, const int *prev_start, const int *prev_end,
+/* Slide large contiguous leaf blocks across incumbent owner boundaries. Prefix sums make each boundary
+ * trial O(log(segment length) * active quantities); the existing targeted solver remains the final verifier. */
+static int domain_slide_keep_boundaries(int multipledomains, const int *prev_start, const int *prev_end,
                                         const int *prev_owner, int n_quantities, int base_quantities,
                                         int has_subcycle, const std::vector<double> &incumbent_bound,
                                         const std::vector<double> &incumbent_roundoff,
@@ -3014,127 +3017,209 @@ static int domain_nudge_keep_boundaries(int multipledomains, const int *prev_sta
                                         std::vector<int> &nudge_owner, std::vector<double> &nudge_seg)
 {
     const int n_segments = multipledomains * NTask;
+    const int n_prefix = NTopleaves + 1;
     nudge_start.assign(prev_start, prev_start + n_segments);
     nudge_end.assign(prev_end, prev_end + n_segments);
     nudge_owner.assign(prev_owner, prev_owner + n_segments);
-    std::vector<double> held((size_t) NTask * (size_t) n_quantities, 0.0);
-    std::vector<double> leaf_q((size_t) n_quantities, 0.0);
-    std::vector<double> rank_mem((size_t) NTask * 2, 0.0);
 
+    std::vector<double> prefix((size_t) n_quantities * (size_t) n_prefix, 0.0);
+    std::vector<double> prefix_part((size_t) n_prefix, 0.0), prefix_gas((size_t) n_prefix, 0.0);
     for(int q = 0; q < n_quantities; q++)
     {
         const float *farr = NULL; const int *iarr = NULL;
         domain_keep_owners_select_array(q, base_quantities, has_subcycle, &farr, &iarr);
-        for(int s = 0; s < n_segments; s++)
-        {
-            const int owner = nudge_owner[(size_t) s];
-            for(int leaf = nudge_start[(size_t) s]; leaf <= nudge_end[(size_t) s]; leaf++)
-            {
-                held[(size_t) owner * (size_t) n_quantities + (size_t) q] +=
-                    farr ? (double) farr[leaf] : (iarr ? (double) iarr[leaf] : 0.0);
-            }
-        }
+        double *pq = prefix.data() + (size_t) q * (size_t) n_prefix;
+        for(int leaf = 0; leaf < NTopleaves; leaf++)
+            pq[leaf + 1] = pq[leaf] + (farr ? (double) farr[leaf] : (iarr ? (double) iarr[leaf] : 0.0));
     }
+    for(int leaf = 0; leaf < NTopleaves; leaf++)
+    {
+        prefix_part[(size_t) leaf + 1] = prefix_part[(size_t) leaf] + (double) domainCount[leaf];
+        prefix_gas[(size_t) leaf + 1] = prefix_gas[(size_t) leaf] + (double) domainCountGas[leaf];
+    }
+    auto sum_range = [](const double *p, int first, int last) {
+        return p[(size_t) last + 1] - p[(size_t) first];
+    };
+    std::vector<double> held((size_t) NTask * (size_t) n_quantities, 0.0);
+    std::vector<double> rank_mem((size_t) NTask * 2, 0.0);
     for(int s = 0; s < n_segments; s++)
     {
         const int owner = nudge_owner[(size_t) s];
-        for(int leaf = nudge_start[(size_t) s]; leaf <= nudge_end[(size_t) s]; leaf++)
+        const int first = nudge_start[(size_t) s], last = nudge_end[(size_t) s];
+        for(int q = 0; q < n_quantities; q++)
         {
-            rank_mem[(size_t) owner * 2] += (double) domainCount[leaf];
-            rank_mem[(size_t) owner * 2 + 1] += (double) domainCountGas[leaf];
+            const double *pq = prefix.data() + (size_t) q * (size_t) n_prefix;
+            held[(size_t) owner * (size_t) n_quantities + (size_t) q] += sum_range(pq, first, last);
         }
+        rank_mem[(size_t) owner * 2] += sum_range(prefix_part.data(), first, last);
+        rank_mem[(size_t) owner * 2 + 1] += sum_range(prefix_gas.data(), first, last);
     }
 
-    auto ratio_task = [&](int task) {
-        double r = 0.0;
+    auto quantity_ratio = [&](int task) {
+        double result = 0.0;
         const double *row = held.data() + (size_t) task * (size_t) n_quantities;
         for(int q = 0; q < n_quantities; q++)
         {
             if(incumbent_bound[(size_t) q] > 0.0)
             {
-                const double v = (row[q] - incumbent_roundoff[(size_t) q]) / incumbent_bound[(size_t) q];
-                if(v > r) {r = v;}
+                const double r = (row[q] - incumbent_roundoff[(size_t) q]) / incumbent_bound[(size_t) q];
+                if(r > result) {result = r;}
             }
         }
-        return r;
+        return result;
     };
-    auto try_move = [&](int s, int from, int to, int leaf, int move_left) {
-        const double old_from_r = ratio_task(from);
-        const double old_to_r = ratio_task(to);
-        const double old_pair = std::max(old_from_r, old_to_r);
-        const double old_from_p = rank_mem[(size_t) from * 2], old_from_g = rank_mem[(size_t) from * 2 + 1];
-        const double old_to_p = rank_mem[(size_t) to * 2], old_to_g = rank_mem[(size_t) to * 2 + 1];
-        const double leaf_p = (double) domainCount[leaf], leaf_g = (double) domainCountGas[leaf];
-        const bool memory_ok = old_from_p - leaf_p <= (double) DomainMaxPartLocal &&
-                               old_from_g - leaf_g <= (double) DomainMaxGasLocal &&
-                               old_to_p + leaf_p <= (double) DomainMaxPartLocal &&
-                               old_to_g + leaf_g <= (double) DomainMaxGasLocal;
-        if(!memory_ok) {return false;}
-        double new_from_r = 0.0, new_to_r = 0.0;
-        bool headroom = true;
-        const double *frow = held.data() + (size_t) from * (size_t) n_quantities;
-        const double *trow = held.data() + (size_t) to * (size_t) n_quantities;
-        for(int q = 0; q < n_quantities; q++)
-        {
-            if(incumbent_bound[(size_t) q] > 0.0)
-            {
-                const double nf = frow[q] - leaf_q[(size_t) q];
-                const double nt = trow[q] + leaf_q[(size_t) q];
-                if(nt >= incumbent_bound[(size_t) q]) {headroom = false;}
-                const double vf = (nf - incumbent_roundoff[(size_t) q]) / incumbent_bound[(size_t) q];
-                const double vt = (nt - incumbent_roundoff[(size_t) q]) / incumbent_bound[(size_t) q];
-                if(vf > new_from_r) {new_from_r = vf;}
-                if(vt > new_to_r) {new_to_r = vt;}
-            }
-        }
-        const double new_pair = std::max(new_from_r, new_to_r);
-        const bool from_over = old_from_r > 1.0;
-        if(!((from_over && headroom) || new_pair < old_pair * (1.0 - 1.0e-12))) {return false;}
-        double *fm = held.data() + (size_t) from * (size_t) n_quantities;
-        double *tm = held.data() + (size_t) to * (size_t) n_quantities;
-        for(int q = 0; q < n_quantities; q++) {fm[q] -= leaf_q[(size_t) q]; tm[q] += leaf_q[(size_t) q];}
-        rank_mem[(size_t) from * 2] = old_from_p - leaf_p; rank_mem[(size_t) from * 2 + 1] = old_from_g - leaf_g;
-        rank_mem[(size_t) to * 2] = old_to_p + leaf_p; rank_mem[(size_t) to * 2 + 1] = old_to_g + leaf_g;
-        if(move_left) {nudge_end[(size_t) s]--; nudge_start[(size_t) s + 1]--;}
-        else {nudge_start[(size_t) s + 1]++; nudge_end[(size_t) s]++;}
-        return true;
+    const double cap_particles = DOMAIN_MEMORY_SAFETY_FRACTION * DomainMaxPartLocal;
+    const double cap_gas = DOMAIN_MEMORY_SAFETY_FRACTION * DomainMaxGasLocal;
+    auto peak_ratio = [&](int task) {
+        double result = quantity_ratio(task);
+        result = std::max(result, rank_mem[(size_t) task * 2] / std::max(1.0, cap_particles));
+        result = std::max(result, rank_mem[(size_t) task * 2 + 1] / std::max(1.0, cap_gas));
+        return result;
     };
 
-    for(int pass = 0; pass < 48; pass++)
-    {
-        bool changed = false, all_fit = true;
-        for(int t = 0; t < NTask; t++)
+    auto try_move = [&](int s, int from, int to, int max_k, int move_left, int strict_receiver) {
+        if(max_k < 1) {return 0;}
+        const int source_first = nudge_start[(size_t) s + (move_left ? 0 : 1)];
+        const int source_last = nudge_end[(size_t) s + (move_left ? 0 : 1)];
+        if(source_last - source_first + 1 < 2) {return 0;}
+        if(max_k > source_last - source_first) {max_k = source_last - source_first;}
+        const double old_pair = std::max(peak_ratio(from), peak_ratio(to));
+        const double old_from = peak_ratio(from);
+        const double old_from_p = rank_mem[(size_t) from * 2], old_from_g = rank_mem[(size_t) from * 2 + 1];
+        const double old_to_p = rank_mem[(size_t) to * 2], old_to_g = rank_mem[(size_t) to * 2 + 1];
+
+        auto range_for = [&](int k, int &first, int &last) {
+            if(move_left) {first = nudge_end[(size_t) s] - k + 1; last = nudge_end[(size_t) s];}
+            else {first = nudge_start[(size_t) s + 1]; last = nudge_start[(size_t) s + 1] + k - 1;}
+        };
+        auto receiver_ok = [&](int k) {
+            int first, last; range_for(k, first, last);
+            const double dp = sum_range(prefix_part.data(), first, last);
+            const double dg = sum_range(prefix_gas.data(), first, last);
+            if(old_to_p + dp > cap_particles || old_to_g + dg > cap_gas) {return false;}
+            if(!strict_receiver) {return true;}
             for(int q = 0; q < n_quantities; q++)
-                if(incumbent_bound[(size_t) q] > 0.0 && held[(size_t) t * (size_t) n_quantities + (size_t) q] > incumbent_bound[(size_t) q] + incumbent_roundoff[(size_t) q]) {all_fit = false;}
-        if(all_fit) {break;}
-        for(int s = 0; s + 1 < n_segments; s++)
-        {
-            const int a = nudge_owner[(size_t) s], b = nudge_owner[(size_t) s + 1];
-            if(a == b) {continue;}
-            const int left_leaf = nudge_end[(size_t) s], right_leaf = nudge_start[(size_t) s + 1];
-            if(left_leaf > nudge_start[(size_t) s])
             {
-                for(int q = 0; q < n_quantities; q++)
-                {
-                    const float *farr = NULL; const int *iarr = NULL;
-                    domain_keep_owners_select_array(q, base_quantities, has_subcycle, &farr, &iarr);
-                    leaf_q[(size_t) q] = farr ? (double) farr[left_leaf] : (iarr ? (double) iarr[left_leaf] : 0.0);
-                }
-                if(try_move(s, a, b, left_leaf, 1)) {changed = true; continue;}
+                const double *pq = prefix.data() + (size_t) q * (size_t) n_prefix;
+                const double v = held[(size_t) to * (size_t) n_quantities + (size_t) q] + sum_range(pq, first, last);
+                if(v > incumbent_bound[(size_t) q] + incumbent_roundoff[(size_t) q]) {return false;}
             }
-            if(right_leaf < nudge_end[(size_t) s + 1])
+            return true;
+        };
+        auto eval_pair = [&](int k, double &out_from, double &out_to) {
+            int first, last; range_for(k, first, last);
+            const double dp = sum_range(prefix_part.data(), first, last);
+            const double dg = sum_range(prefix_gas.data(), first, last);
+            double nf = 0.0, nt = 0.0;
+            for(int q = 0; q < n_quantities; q++)
             {
-                for(int q = 0; q < n_quantities; q++)
+                const double *pq = prefix.data() + (size_t) q * (size_t) n_prefix;
+                const double d = sum_range(pq, first, last);
+                const double src = held[(size_t) from * (size_t) n_quantities + (size_t) q] - d;
+                const double dst = held[(size_t) to * (size_t) n_quantities + (size_t) q] + d;
+                if(incumbent_bound[(size_t) q] > 0.0)
                 {
-                    const float *farr = NULL; const int *iarr = NULL;
-                    domain_keep_owners_select_array(q, base_quantities, has_subcycle, &farr, &iarr);
-                    leaf_q[(size_t) q] = farr ? (double) farr[right_leaf] : (iarr ? (double) iarr[right_leaf] : 0.0);
+                    nf = std::max(nf, (src - incumbent_roundoff[(size_t) q]) / incumbent_bound[(size_t) q]);
+                    nt = std::max(nt, (dst - incumbent_roundoff[(size_t) q]) / incumbent_bound[(size_t) q]);
                 }
-                if(try_move(s, b, a, right_leaf, 0)) {changed = true;}
+            }
+            nf = std::max(nf, (old_from_p - dp) / std::max(1.0, cap_particles));
+            nf = std::max(nf, (old_from_g - dg) / std::max(1.0, cap_gas));
+            nt = std::max(nt, (old_to_p + dp) / std::max(1.0, cap_particles));
+            nt = std::max(nt, (old_to_g + dg) / std::max(1.0, cap_gas));
+            out_from = nf; out_to = nt;
+        };
+
+        int lo = 1, hi = max_k, max_valid_k = 0;
+        while(lo <= hi)
+        {
+            const int mid = lo + (hi - lo) / 2;
+            if(receiver_ok(mid)) {max_valid_k = mid; lo = mid + 1;} else {hi = mid - 1;}
+        }
+        if(max_valid_k < 1) {return 0;}
+
+        int best_k = max_valid_k;
+        if(strict_receiver)
+        {
+            /* Minimal contiguous block in [1, max_valid_k] that brings source <= 1.0 (or max_valid_k if still > 1.0). */
+            int slo = 1, shi = max_valid_k, min_fix = max_valid_k;
+            while(slo <= shi)
+            {
+                const int mid = slo + (shi - slo) / 2;
+                double nf = 0.0, nt = 0.0; eval_pair(mid, nf, nt);
+                if(nf <= 1.0 + 1.0e-12) {min_fix = mid; shi = mid - 1;} else {slo = mid + 1;}
+            }
+            best_k = min_fix;
+        }
+        else
+        {
+            /* Minimax crossing point where monotone non-increasing from(k) meets non-decreasing to(k). */
+            int mlo = 1, mhi = max_valid_k, cross_k = max_valid_k;
+            while(mlo <= mhi)
+            {
+                const int mid = mlo + (mhi - mlo) / 2;
+                double nf = 0.0, nt = 0.0; eval_pair(mid, nf, nt);
+                if(nf <= nt) {cross_k = mid; mhi = mid - 1;} else {mlo = mid + 1;}
+            }
+            best_k = cross_k;
+            double f_hi = 0.0, t_hi = 0.0; eval_pair(cross_k, f_hi, t_hi);
+            double best_pair = std::max(f_hi, t_hi);
+            if(cross_k > 1)
+            {
+                double f_lo = 0.0, t_lo = 0.0; eval_pair(cross_k - 1, f_lo, t_lo);
+                if(std::max(f_lo, t_lo) < best_pair) {best_k = cross_k - 1;}
             }
         }
-        if(!changed) {break;}
+
+        int first, last; range_for(best_k, first, last);
+        const double dp = sum_range(prefix_part.data(), first, last);
+        const double dg = sum_range(prefix_gas.data(), first, last);
+        double new_from = 0.0, new_to = 0.0;
+        eval_pair(best_k, new_from, new_to);
+        const double new_pair = std::max(new_from, new_to);
+        if(!((strict_receiver && old_from > 1.0 && new_from < old_from * (1.0 - 1.0e-12)) ||
+             (!strict_receiver && new_pair < old_pair * (1.0 - 1.0e-12)))) {return 0;}
+
+        double *from_row = held.data() + (size_t) from * (size_t) n_quantities;
+        double *to_row = held.data() + (size_t) to * (size_t) n_quantities;
+        for(int q = 0; q < n_quantities; q++)
+        {
+            const double *pq = prefix.data() + (size_t) q * (size_t) n_prefix;
+            const double d = sum_range(pq, first, last);
+            from_row[q] -= d; to_row[q] += d;
+        }
+        rank_mem[(size_t) from * 2] = old_from_p - dp; rank_mem[(size_t) from * 2 + 1] = old_from_g - dg;
+        rank_mem[(size_t) to * 2] = old_to_p + dp; rank_mem[(size_t) to * 2 + 1] = old_to_g + dg;
+        if(move_left) {nudge_end[(size_t) s] -= best_k; nudge_start[(size_t) s + 1] -= best_k;}
+        else {nudge_start[(size_t) s + 1] += best_k; nudge_end[(size_t) s] += best_k;}
+        return best_k;
+    };
+
+    for(int phase = 0; phase < 2; phase++)
+    {
+        for(int pass = 0; pass < 64; pass++)
+        {
+            bool changed = false, all_fit = true;
+            for(int t = 0; t < NTask; t++) {if(peak_ratio(t) > 1.0 + 1.0e-12) {all_fit = false;}}
+            if(all_fit) {break;}
+            for(int s = 0; s + 1 < n_segments; s++)
+            {
+                const int a = nudge_owner[(size_t) s], b = nudge_owner[(size_t) s + 1];
+                if(a == b) {continue;}
+                const int allow_intermediate = (phase != 0);
+                if(peak_ratio(a) > 1.0 && try_move(s, a, b, nudge_end[(size_t) s] - nudge_start[(size_t) s], 1, !allow_intermediate) > 0) {changed = true; continue;}
+                if(peak_ratio(b) > 1.0 && try_move(s, b, a, nudge_end[(size_t) s + 1] - nudge_start[(size_t) s + 1], 0, !allow_intermediate) > 0) {changed = true;}
+            }
+            if(!changed) {break;}
+        }
+        if(phase == 0)
+        {
+            bool all_fit = true;
+            for(int t = 0; t < NTask; t++) {if(peak_ratio(t) > 1.0 + 1.0e-12) {all_fit = false;}}
+            if(all_fit) {break;}
+        }
     }
+    for(int t = 0; t < NTask; t++) {if(peak_ratio(t) > 1.0 + 1.0e-12) {return 0;}}
     for(int s = 0; s < n_segments; s++)
     {
         if(nudge_start[(size_t) s] > nudge_end[(size_t) s]) {return 0;}
@@ -3173,9 +3258,11 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
         else {domain_keep_owners_diag_fresh++;}
         if(ThisTask == 0 && (domain_keep_owners_diag_calls % 20ULL) == 0ULL)
         {
-            printf("..domain_keep (rank0, cum): calls=%llu cand1=%llu cand1b=%llu cand2=%llu cand3=%llu fresh=%llu prev_kept=%llu prep=%.3f cost=%.3f toptree=%.3f sumcost=%.3f split=%.3f exch=%.3f post_ph=%.3f cand2_infeas=%llu cand2_move15=%llu total_mig_MB=%.3f cand1_mig_MB=%.3f cand1b_mig_MB=%.3f cand2_mig_MB=%.3f\n",
+            printf("..domain_keep (rank0, cum): calls=%llu cand1=%llu cand1b=%llu cand2=%llu cand3=%llu fresh=%llu prev_kept=%llu cand1b_try=%llu cand1b_slide_ok=%llu cand1b_solve_ok=%llu prep=%.3f cost=%.3f toptree=%.3f sumcost=%.3f split=%.3f exch=%.3f post_ph=%.3f cand2_infeas=%llu cand2_move15=%llu total_mig_MB=%.3f cand1_mig_MB=%.3f cand1b_mig_MB=%.3f cand2_mig_MB=%.3f\n",
                    domain_keep_owners_diag_calls, domain_keep_owners_diag_cand1, domain_keep_owners_diag_cand1b,
                    domain_keep_owners_diag_cand2, domain_keep_owners_diag_cand3, domain_keep_owners_diag_fresh, domain_keep_owners_diag_prev_kept,
+                   domain_keep_owners_diag_cand1b_try, domain_keep_owners_diag_cand1b_slide_ok,
+                   domain_keep_owners_diag_cand1b_solve_ok,
                    g_domain_phase_diag.prep, g_domain_phase_diag.cost, g_domain_phase_diag.toptree,
                    g_domain_phase_diag.sumcost, g_domain_phase_diag.split, g_domain_phase_diag.exch,
                    g_domain_phase_diag.post_ph, domain_keep_owners_diag_cand2_infeas,
@@ -3268,13 +3355,15 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
             }());
             if(run_cand1b)
             {
+                domain_keep_owners_diag_cand1b_try++;
                 try
                 {
-                    if(domain_nudge_keep_boundaries(multipledomains, prev_start, prev_end, prev_owner,
+                    if(domain_slide_keep_boundaries(multipledomains, prev_start, prev_end, prev_owner,
                                                      n_quantities, base_quantities, has_subcycle,
                                                      incumbent_bound, incumbent_roundoff, nudge_start, nudge_end,
                                                      nudge_owner, nudge_seg))
                     {
+                        domain_keep_owners_diag_cand1b_slide_ok++;
                         std::vector<double> nudge_bytes((size_t) n_segments);
                         for(int s = 0; s < n_segments; s++)
                             nudge_bytes[(size_t) s] = nudge_seg[(size_t) s * (size_t) n_quantities + 1] * p_bytes
@@ -3284,6 +3373,7 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                                                                                 incumbent_bound, incumbent_roundoff,
                                                                                 nudge_owner, prev_owner_vec, nudge_bytes,
                                                                                 solved_owner);
+                        if(solve_ok) {domain_keep_owners_diag_cand1b_solve_ok++;}
                         if(solve_ok && domain_candidate_fits_memory(multipledomains, nudge_seg, n_quantities, solved_owner) &&
                            domain_candidate_fits_bounds(nudge_seg, n_quantities, incumbent_bound, incumbent_roundoff, solved_owner))
                         {

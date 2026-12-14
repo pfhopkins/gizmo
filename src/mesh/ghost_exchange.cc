@@ -88,8 +88,36 @@ struct GxCorridorDiag {
     long long recv_gpu_dec_undrift = 0, recv_gpu_dec_other = 0;
     double sender_walk = 0, env_mpi = 0, recv_gpu = 0, recv_host_walk = 0;
     double accept_rows = 0, payload_mpi = 0;
+    double query_build = 0, supply_cache = 0, walk_pro = 0, env_prep = 0;
+    double post_disc = 0, post_pay = 0;
 };
 static GxCorridorDiag g_gx_corridor_diag;
+
+/* Request-driven corridor transaction scratch.  These buffers are rank-local and
+ * are reused only after the preceding transaction has completed.  Keeping their
+ * capacity is important on large ranks: the old call-local malloc/calloc pattern
+ * repeatedly faulted and returned the same MPI-sized pages.  The cap is trimmed
+ * as a whole, so an unusual burst cannot permanently retain an unbounded arena. */
+struct GxCorridorScratch {
+    std::vector<int> sc, sd, rc, rd, envelope_peer;
+    std::vector<struct gx_export_envelope_t> sendbuf, recvbuf;
+    std::vector<int> rd_sc, rd_rc, rd_sd, rd_rd;
+    size_t bytes() const {
+        size_t n = (sc.capacity()+sd.capacity()+rc.capacity()+rd.capacity()+envelope_peer.capacity()
+                    +rd_sc.capacity()+rd_rc.capacity()+rd_sd.capacity()+rd_rd.capacity()) * sizeof(int);
+        n += (sendbuf.capacity()+recvbuf.capacity()) * sizeof(gx_export_envelope_t);
+        return n;
+    }
+    void trim_if_large() {
+        if(bytes() <= 128ULL * 1024ULL * 1024ULL) return;
+        std::vector<int>().swap(sc); std::vector<int>().swap(sd);
+        std::vector<int>().swap(rc); std::vector<int>().swap(rd);
+        std::vector<int>().swap(envelope_peer);
+        std::vector<struct gx_export_envelope_t>().swap(sendbuf);
+        std::vector<struct gx_export_envelope_t>().swap(recvbuf);
+    }
+};
+static GxCorridorScratch g_gx_corridor_scratch;
 
 static void gx_corridor_diag_report()
 {
@@ -101,6 +129,10 @@ static void gx_corridor_diag_report()
            g_gx_corridor_diag.accept_rows, g_gx_corridor_diag.payload_mpi,
            g_gx_corridor_diag.recv_gpu_ok, g_gx_corridor_diag.recv_gpu_dec_small,
            g_gx_corridor_diag.recv_gpu_dec_undrift, g_gx_corridor_diag.recv_gpu_dec_other);
+    printf("..gi_corridor_extra (rank0, cum s, calls=%lld): query=%.2f supply=%.2f walk_pro=%.2f env_prep=%.2f post_disc=%.2f post_pay=%.2f\n",
+           g_gx_corridor_diag.calls, g_gx_corridor_diag.query_build, g_gx_corridor_diag.supply_cache,
+           g_gx_corridor_diag.walk_pro, g_gx_corridor_diag.env_prep, g_gx_corridor_diag.post_disc,
+           g_gx_corridor_diag.post_pay);
     fflush(stdout);
 }
 /* The largest ghost import this rank has completed, over the epoch running now and the one before
@@ -1788,6 +1820,7 @@ static void gx_walk_export_discover(
     struct gx_walk_export_result *res,
     int allow_cold_probe = 1)
 {
+    const double walk_pro_t0 = MPI_Wtime();
     if(res) memset(res, 0, sizeof(*res));
     /* The walk searches with the SAME j-side reach the accept admits with.
      * The accept uses gx_policy_scaled_h = radius(j,policy) * j_radius_scale *
@@ -1804,6 +1837,7 @@ static void gx_walk_export_discover(
     MPI_Allreduce(&ok_local, &ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
     if(!ok_all) { if(res) res->status = GX_WALK_EXPORT_UNAVAILABLE; return; }
     if(search_mode != NGB_SEARCH_ONEWAY) {source_reach_map_build_if_due();}   /* collective; rank-uniform condition */
+    g_gx_corridor_diag.walk_pro += MPI_Wtime() - walk_pro_t0;
     const double gate_t0 = MPI_Wtime();   /* this discovery's own time, from the common start the vote above gives */
     /* Cold-call probe: with no map yet and one buildable now, bound BOTH the sender walk
      * (before payload alloc/Alltoallv) and the receiver walk by the map's estimated cost.
@@ -1989,10 +2023,17 @@ static void gx_walk_export_discover(
     g_gx_corridor_diag.sender_walk += MPI_Wtime() - diag_sender_t0;
 
     /* (c) EXCHANGE: counts Alltoall + typed Alltoallv of fixed-size envelopes. */
-    int *sc = (int *) calloc(NTask, sizeof(int));
-    int *sd = (int *) calloc(NTask, sizeof(int));
-    int *rc = (int *) calloc(NTask, sizeof(int));
-    int *rd = (int *) calloc(NTask, sizeof(int));
+    GxCorridorScratch &scratch = g_gx_corridor_scratch;
+    int *sc = nullptr, *sd = nullptr, *rc = nullptr, *rd = nullptr;
+    try {
+        scratch.sc.assign((size_t)NTask, 0); scratch.sd.assign((size_t)NTask, 0);
+        scratch.rc.assign((size_t)NTask, 0); scratch.rd.assign((size_t)NTask, 0);
+        sc = scratch.sc.data(); sd = scratch.sd.data();
+        rc = scratch.rc.data(); rd = scratch.rd.data();
+    } catch(const std::bad_alloc &) {
+        sc = sd = rc = rd = nullptr;
+    }
+    const double env_prep_t0 = MPI_Wtime();
     const bool direct_device_send = device_sender_done && device_sender_result.fallback_pin == nullptr;
     {
         /* Sender-scratch or index-array alloc failure is per-rank; agree collectively before the Alltoall. */
@@ -2001,7 +2042,7 @@ static void gx_walk_export_discover(
         if(!a_ok_all) {
             gx_clear_and_trim_sender_scratch();
             gx_device_sender_result_release(&device_sender_result);
-            free(sc); free(sd); free(rc); free(rd);
+            scratch.trim_if_large();
             if(res) res->status = GX_WALK_EXPORT_ALLOC_FAIL;
             return;
         }
@@ -2073,7 +2114,7 @@ static void gx_walk_export_discover(
              * and retry once with allow_cold_probe=0. */
             gx_clear_and_trim_sender_scratch();
             gx_device_sender_result_release(&device_sender_result);
-            free(sc); free(sd); free(rc); free(rd);
+            scratch.trim_if_large();
             long long gate_vote[1 + SOURCE_REACH_GATE_NVOTE], gate_all[1 + SOURCE_REACH_GATE_NVOTE];
             gate_vote[0] = 0;
             source_reach_map_gate_fill(gate_vote + 1, MPI_Wtime() - gate_t0, probe_stopped, (long long) n_local_queries);
@@ -2091,18 +2132,30 @@ static void gx_walk_export_discover(
             }
             gx_clear_and_trim_sender_scratch();
             gx_device_sender_result_release(&device_sender_result);
-            free(sc); free(sd); free(rc); free(rd);
+            scratch.trim_if_large();
             if(res) res->status = GX_WALK_EXPORT_UNAVAILABLE;
             return;
         }
     }
-    struct gx_export_envelope_t *sendbuf = direct_device_send ? device_sender_result.envelopes_pin :
-        (struct gx_export_envelope_t *) malloc((size_t)(tot_s > 0 ? tot_s : 1) * sizeof(struct gx_export_envelope_t));
-    struct gx_export_envelope_t *recv    = (struct gx_export_envelope_t *) malloc((size_t)(tot_r > 0 ? tot_r : 1) * sizeof(struct gx_export_envelope_t));
+    struct gx_export_envelope_t *sendbuf = device_sender_done && direct_device_send
+        ? device_sender_result.envelopes_pin : nullptr;
+    struct gx_export_envelope_t *recv = nullptr;
+    try {
+        if(!direct_device_send) {
+            scratch.sendbuf.resize((size_t)(tot_s > 0 ? tot_s : 1));
+            sendbuf = scratch.sendbuf.data();
+        }
+        scratch.recvbuf.resize((size_t)(tot_r > 0 ? tot_r : 1));
+        recv = scratch.recvbuf.data();
+    } catch(const std::bad_alloc &) {
+        if(!direct_device_send) {sendbuf = nullptr;}
+        recv = nullptr;
+    }
     /* buffer alloc — collective before the Alltoallv (a NULL recv would fault the collective). */
     int buf_ok_local = ((sendbuf || tot_s == 0) && recv) ? 1 : 0, buf_ok_all = 0;
     MPI_Allreduce(&buf_ok_local, &buf_ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-    if(!buf_ok_all) { gx_clear_and_trim_sender_scratch(); if(!direct_device_send) free(sendbuf); else gx_device_sender_result_release(&device_sender_result); free(recv); free(sc); free(sd); free(rc); free(rd);
+    g_gx_corridor_diag.env_prep += MPI_Wtime() - env_prep_t0;
+    if(!buf_ok_all) { gx_clear_and_trim_sender_scratch(); if(direct_device_send) gx_device_sender_result_release(&device_sender_result); scratch.trim_if_large();
                       if(res) res->status = GX_WALK_EXPORT_ALLOC_FAIL; return; }
     if(!direct_device_send) {
 #ifdef _OPENMP
@@ -2125,9 +2178,8 @@ static void gx_walk_export_discover(
     gizmo_mpi_alltoallv_p2p(sendbuf, sc, sd, recv, rc, rd,
                             sizeof(struct gx_export_envelope_t), MPI_COMM_WORLD);
     g_gx_corridor_diag.env_mpi += MPI_Wtime() - diag_env_t0;
-    if(!direct_device_send) free(sendbuf);
+    if(!direct_device_send) scratch.sendbuf.clear();
     gx_device_sender_result_release(&device_sender_result);
-    free(sc); free(sd);
 
     /* (d) RECEIVER: bounded resume-walk from the exported NodeList -> SSOT accept -> send set.
      * Two interchangeable backends feed the same send set, which keeps each (peer, slot)
@@ -2145,7 +2197,8 @@ static void gx_walk_export_discover(
                                          g_glt_cache.j_to_pool, g_glt_cache.NumPart_when_built) == 0);
     int receiver_done_on_device = 0;
     if(receiver_ok && tot_r > 0 && (search_mode == NGB_SEARCH_ONEWAY || search_mode == NGB_SEARCH_SYMMETRIC)) {
-        std::vector<int> envelope_peer;
+        std::vector<int> &envelope_peer = scratch.envelope_peer;
+        envelope_peer.clear();
         int ep_ok = 1;
         try {
             envelope_peer.assign((size_t)tot_r, -1);
@@ -2189,11 +2242,14 @@ static void gx_walk_export_discover(
     if(receiver_ok && !receiver_done_on_device) {
         mode_b_host_tree_ensure_for_host_fallback_if_worth(tot_r);
         struct gx_cand_span { int tid; size_t off; int len; };
-        std::vector<std::vector<int>> tcands;
-        std::vector<struct gx_cand_span> cand_spans;
+        static std::vector<std::vector<int>> tcands;
+        static std::vector<struct gx_cand_span> cand_spans;
+        static std::vector<struct gx_candidate_row> rows;
         try {
             tcands.resize((size_t)nthr);
-            cand_spans.resize((size_t)(tot_r > 0 ? tot_r : 0));
+            for(auto &v : tcands) v.clear();
+            cand_spans.assign((size_t)(tot_r > 0 ? tot_r : 0), {0, 0, 0});
+            rows.clear();
         } catch(const std::bad_alloc &) {
             receiver_ok = 0;
         }
@@ -2238,9 +2294,9 @@ static void gx_walk_export_discover(
          * buffer, in ascending peer order.  The shared accept drifts the distinct candidates
          * of every row together, then accepts at current positions. */
         if(probe_stopped || walk_oom) {receiver_ok = 0;}   /* abandoned below; the vote tells every rank to redo/abort */
-        std::vector<struct gx_candidate_row> rows;
         if(receiver_ok) try {
-            std::vector<size_t> peer_row_off((size_t)NTask + 1, 0);
+            static std::vector<size_t> peer_row_off;
+            peer_row_off.assign((size_t)NTask + 1, 0);
             if(tot_r >= 4096) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 4)
@@ -2290,7 +2346,7 @@ static void gx_walk_export_discover(
             g_gx_corridor_diag.accept_rows += MPI_Wtime() - diag_accept_t0;
         }
     }
-    free(recv); free(rc); free(rd);
+    scratch.recvbuf.clear();
     if(receiver_ok) {
         gx_send_set_finish_peer(send_set);
         /* Every peer is finished, so every mark must be cleared again; one left set
@@ -2305,6 +2361,7 @@ static void gx_walk_export_discover(
         }
     }
     if(!receiver_ok) {gx_send_set_abandon(send_set);}
+    scratch.trim_if_large();
 
     /* The send set grows as it is filled, so whether it could be built is known only
      * now.  Agree it here, where every rank arrives whichever backend it used, before
@@ -2362,6 +2419,7 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
     int this_call = gx_call_seq_rd;
     g_gx_corridor_diag.calls++;
 
+    const double query_build_t0 = MPI_Wtime();
     /* === Step 1: build local query list === */
     /* Two paths into the wire-format queries:
      *   (a) Caller-explicit (mech_fb migration): spec->n_queries >= 0 — caller
@@ -2445,7 +2503,9 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
         gizmo_request_controlled_stop(7708, "ghost_exchange (request-driven): non-finite query position or radius", __FILE__, __LINE__, __FUNCTION__);
     }
     gizmo_exit_bad_stop_if_requested("ghost_exchange:query_finite");
+    g_gx_corridor_diag.query_build += MPI_Wtime() - query_build_t0;
 
+        const double supply_cache_t0 = MPI_Wtime();
         /* === Step 3: per-rank, walk local BVH against each remote rank's queries ===
      *
      * Build a host-side SFC tile + BVH index over the supply-mask-filtered pool.
@@ -2577,6 +2637,7 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
      * rank-local supply-cache allocation failure into an all-rank controlled stop
      * BEFORE anything below dereferences the pool. */
     gizmo_exit_bad_stop_if_requested("ghost_exchange:supply_cache_alloc");
+    g_gx_corridor_diag.supply_cache += MPI_Wtime() - supply_cache_t0;
 
 
     /* The routed walk-export producer (sender export + bounded receiver walk,
@@ -2600,6 +2661,7 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
     gx_walk_export_discover(spec, local_queries, n_local_queries,
                             num_pool, supply_mask, search_mode,
                             send_set, &walk_export_res);
+    const double post_disc_t0 = MPI_Wtime();
     if(walk_export_res.status != GX_WALK_EXPORT_OK) {
         if(ThisTask == 0) {
             printf("[ghost_exchange call=%d caller=%s: walk-export producer status %d, no send set built]\n",
@@ -2613,10 +2675,11 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
     }
 
     /* === Step 4: per-peer counts === */
-    int *send_count = (int *) mymalloc("gx_rd_sc", NTask * sizeof(int));
-    int *recv_count = (int *) mymalloc("gx_rd_rc", NTask * sizeof(int));
-    int *send_disp  = (int *) mymalloc("gx_rd_sd", NTask * sizeof(int));
-    int *recv_disp  = (int *) mymalloc("gx_rd_rd", NTask * sizeof(int));
+    GxCorridorScratch &scratch = g_gx_corridor_scratch;
+    scratch.rd_sc.resize((size_t)NTask); scratch.rd_rc.resize((size_t)NTask);
+    scratch.rd_sd.resize((size_t)NTask); scratch.rd_rd.resize((size_t)NTask);
+    int *send_count = scratch.rd_sc.data(); int *recv_count = scratch.rd_rc.data();
+    int *send_disp = scratch.rd_sd.data(); int *recv_disp = scratch.rd_rd.data();
     for(int t = 0; t < NTask; t++) { send_count[t] = send_set->count[t]; recv_count[t] = 0; }
     MPI_Alltoall(send_count, 1, MPI_INT, recv_count, 1, MPI_INT, MPI_COMM_WORLD);
     /* CHECKED int64 totals + prefix displacements (same rationale as the tile
@@ -2791,6 +2854,8 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
         home_idx_exchange_overlapped = true;
     }
     const double diag_payload_t0 = MPI_Wtime();
+    g_gx_corridor_diag.post_disc += MPI_Wtime() - post_disc_t0;
+    const double post_pay_t0 = MPI_Wtime();
     const int fwd_exch_ok = gx_pack_and_forward_particle_exchange(
         send_home_idx, send_count, send_disp,
         &P[NumPart], &CellP[NumPart], recv_count, recv_disp,
@@ -2887,10 +2952,7 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
      * compact_xyzh/pool_types are now owned by g_glt_cache (malloc-backed)
      * and outlive this frame; do NOT free them here. They're freed at
      * cache invalidation (drift / domain_decomp hooks) via glt_cache_free. */
-    myfree(recv_disp);
-    myfree(send_disp);
-    myfree(recv_count);
-    myfree(send_count);
+    g_gx_corridor_diag.post_pay += MPI_Wtime() - post_pay_t0;
     free(send_home_idx);
     free(local_queries);
     (void)from_cache;
