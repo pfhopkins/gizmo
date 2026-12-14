@@ -7,14 +7,15 @@ and spawns, far past the 31 children after which the old rule (generation back t
 
   lineage       64 steps, a snapshot every step: no snapshot repeats a key, no key comes back after it was gone, no star key is a
                 gas key, no top-bit number is needed; the set-up reaches the extended codes (an ID with more than 64 stars, a
-                generation above 31, numbers >= 2^31 among split cells and among stars).
+                generation above 31, stars >= 2^31 born from split cells and from original cells).
   parent        the group finder's own lookup (hbt_key_find_lineage, src/structure/hbt/hbt_key.h) of every new key of snapshot n+1
                 in the keys of snapshot n: whenever it returns a parent, that is the one gas cell of snapshot n whose number range
                 holds the key; numbers below 2^31 keep their old parent (highest bit cleared).
   continuation  the lineage run continued from its snapshot 32 (start flag 2): the start-up check finds no repeat and no cell
                 outside its range, and the keys of both parts together do not repeat.
   topbit        KEEP_CHILD_IDS_IN_ICS, a heavy cell whose number range is used up (generation 63): its children take numbers with
-                the top bit set; they do not repeat, the log counts each of them, and they have no recoverable parent.
+                the top bit set; they do not repeat, the log counts each of them, and they have no recoverable parent. Every
+                other cell starts at bit 31, so its splits and spawns get coded numbers, which the group finder follows (as parent).
   exhausted     KEEP_CHILD_IDS_IN_ICS, a cell with one further child left (2^24 - 1 children past bit 31): its next child stops the
                 run with a message naming it, before any snapshot holds a repeated key.
 """
