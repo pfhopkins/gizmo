@@ -3967,6 +3967,21 @@ static int let_retained_capacity(int current, int needed, int hard_cap)
     return (want < needed || want > INT_MAX) ? needed : (int) want;
 }
 
+/* A cover gather overwrites the full live receive range each build. */
+template <typename T>
+static bool let_grow_cover_receive_table(T *&table, int &capacity, int target, int needed)
+{
+    free(table);
+    capacity = 0;
+    table = static_cast<T *>(malloc((size_t) target * sizeof(T)));
+    if(!table && target > needed) {
+        target = needed;
+        table = static_cast<T *>(malloc((size_t) target * sizeof(T)));
+    }
+    if(table) {capacity = target;}
+    return table != NULL;
+}
+
 static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_per_rank,
                                    unsigned char **send_kinds_per_rank,
                                    const size_t *send_payload_bytes_per_rank,
@@ -4498,7 +4513,7 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
                         unsigned char *p = (unsigned char *) gizmo_gpu_alloc_pinned_host(want, "LET_flat_recv_pinned");
                         if(p) {if(g_flat_recv_pinned) {gizmo_gpu_free_pinned_host(g_flat_recv_pinned);} g_flat_recv_pinned = p; g_flat_recv_pinned_cap = want; g_flat_recv_pinned_allocs++;}
                     }
-                    if(g_flat_recv_pinned) {flat_recv = g_flat_recv_pinned; flat_recv_persistent = 2;}
+                    if(g_flat_recv_pinned && g_flat_recv_pinned_cap >= need) {flat_recv = g_flat_recv_pinned; flat_recv_persistent = 2;}
                 }
                 if(!flat_recv) {s_flat_recv.resize(need); flat_recv = s_flat_recv.data(); flat_recv_persistent = 1;}
             }
@@ -4666,7 +4681,7 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
                         unsigned char *p = (unsigned char *) gizmo_gpu_alloc_pinned_host(want, "LET_flat_recv_pinned");
                         if(p) {if(g_flat_recv_pinned) {gizmo_gpu_free_pinned_host(g_flat_recv_pinned);} g_flat_recv_pinned = p; g_flat_recv_pinned_cap = want; g_flat_recv_pinned_allocs++;}
                     }
-                    if(g_flat_recv_pinned) {flat_recv = g_flat_recv_pinned; flat_recv_persistent = 2;}
+                    if(g_flat_recv_pinned && g_flat_recv_pinned_cap >= need) {flat_recv = g_flat_recv_pinned; flat_recv_persistent = 2;}
                 }
                 if(!flat_recv) {s_flat_recv.resize(need); flat_recv = s_flat_recv.data(); flat_recv_persistent = 1;}
             }
@@ -5589,9 +5604,8 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     let_exchange_payloads(&my_payload, all_payloads);
     t_setup_pay_end = my_second();
 
-    /* Prepare cluster-cover and drift-orphan receive tables + unbucketable-particle check +
-     * send-metadata arena preflight, and validate all four in ONE collective MPI_Allreduce before
-     * running the cluster/orphan Allgatherv collectives. */
+    /* Agree on cover receive-table allocation, unbucketable particles and arena
+     * preflight in one reduction before either cover gather. */
     int total_clusters = 0, total_orphans = 0;
     {
         int clus_fail_local = 0, orph_fail_local = 0;
@@ -5603,40 +5617,35 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
                              NTask, ThisTask); fflush(stdout); clus_fail_local = 1; }
             else { g_cluster_off = nof; g_cluster_off_cap = want; }
         }
-        if(!clus_fail_local) {
-            long long off_ll = 0;
-            g_cluster_off[0] = 0;
-            for(int r = 0; r < NTask; r++) {
-                int c = all_payloads[r].n_clusters; if(c < 0) c = 0;
-                off_ll += (long long) c;
-                if(off_ll > (long long) INT_MAX) {
-                    printf("let cluster exchange: total clusters (%lld) exceeds INT_MAX (rank=%d). Stopping.\n",
-                           off_ll, ThisTask); fflush(stdout); clus_fail_local = 2; break;
-                }
-                g_cluster_off[r + 1] = (int) off_ll;
-            }
-            if(!clus_fail_local) {
-                total_clusters = g_cluster_off[NTask];
-                if(total_clusters > 0 && g_cluster_all_cap < total_clusters) {
-                    int want = let_retained_capacity(g_cluster_all_cap, total_clusters, 16 * 1024 * 1024);
-                    struct LETClusterWire *na = (struct LETClusterWire *) realloc(g_cluster_all,
-                        (size_t) want * sizeof(struct LETClusterWire));
-                    if(!na && want > total_clusters) {
-                        want = total_clusters;
-                        na = (struct LETClusterWire *) realloc(g_cluster_all,
-                            (size_t) want * sizeof(struct LETClusterWire));
-                    }
-                    if(!na) { printf("let cluster exchange: g_cluster_all realloc failed (total=%d, rank=%d). Stopping.\n",
-                                     total_clusters, ThisTask); fflush(stdout); clus_fail_local = 1; }
-                    else { g_cluster_all = na; g_cluster_all_cap = want; }
-                }
-            }
-        }
         if(g_cluster_rc_cap < NTask) {
             const int want = let_retained_capacity(g_cluster_rc_cap, NTask, 4 * 1024 * 1024);
             int *nr = (int *) realloc(g_cluster_rc, (size_t) want * sizeof(int));
             if(!nr) {retained_ok_local = 0;}
             else {g_cluster_rc = nr; g_cluster_rc_cap = want;}
+        }
+        if(!clus_fail_local && g_cluster_rc_cap >= NTask) {
+            long long off_ll = 0;
+            g_cluster_off[0] = 0;
+            for(int r = 0; r < NTask; r++) {
+                const int c = std::max(0, all_payloads[r].n_clusters);
+                off_ll += c;
+                if(off_ll > INT_MAX) {
+                    printf("let cluster exchange: total clusters (%lld) exceeds INT_MAX (rank=%d). Stopping.\n",
+                           off_ll, ThisTask); fflush(stdout); clus_fail_local = 2; break;
+                }
+                g_cluster_rc[r] = c;
+                g_cluster_off[r + 1] = (int) off_ll;
+            }
+            if(!clus_fail_local) {
+                total_clusters = g_cluster_off[NTask];
+                if(g_cluster_all_cap < total_clusters) {
+                    const int want = let_retained_capacity(g_cluster_all_cap, total_clusters, 16 * 1024 * 1024);
+                    if(!let_grow_cover_receive_table(g_cluster_all, g_cluster_all_cap, want, total_clusters)) {
+                        printf("let cluster exchange: g_cluster_all allocation failed (total=%d, rank=%d). Stopping.\n",
+                               total_clusters, ThisTask); fflush(stdout); clus_fail_local = 1;
+                    }
+                }
+            }
         }
 
         if(g_orphan_off_cap < NTask + 1) {
@@ -5645,40 +5654,35 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
                              NTask, ThisTask); fflush(stdout); orph_fail_local = 1; }
             else { g_orphan_off = nof; g_orphan_off_cap = NTask + 1; }
         }
-        if(!orph_fail_local) {
-            long long off_ll = 0;
-            g_orphan_off[0] = 0;
-            for(int r = 0; r < NTask; r++) {
-                int c = all_payloads[r].n_orphans; if(c < 0) c = 0;
-                off_ll += (long long) c;
-                if(off_ll > (long long) INT_MAX) {
-                    printf("let orphan exchange: total orphans (%lld) exceeds INT_MAX (rank=%d). Stopping.\n",
-                           off_ll, ThisTask); fflush(stdout); orph_fail_local = 2; break;
-                }
-                g_orphan_off[r + 1] = (int) off_ll;
-            }
-            if(!orph_fail_local) {
-                total_orphans = g_orphan_off[NTask];
-                if(total_orphans > 0 && g_orphan_all_cap < total_orphans) {
-                    int want = let_retained_capacity(g_orphan_all_cap, total_orphans, 16 * 1024 * 1024);
-                    struct LETOrphanRecord *na = (struct LETOrphanRecord *) realloc(g_orphan_all,
-                        (size_t) want * sizeof(struct LETOrphanRecord));
-                    if(!na && want > total_orphans) {
-                        want = total_orphans;
-                        na = (struct LETOrphanRecord *) realloc(g_orphan_all,
-                            (size_t) want * sizeof(struct LETOrphanRecord));
-                    }
-                    if(!na) { printf("let orphan exchange: g_orphan_all realloc failed (total=%d, rank=%d). Stopping.\n",
-                                     total_orphans, ThisTask); fflush(stdout); orph_fail_local = 1; }
-                    else { g_orphan_all = na; g_orphan_all_cap = want; }
-                }
-            }
-        }
         if(g_orphan_rc_cap < NTask) {
             const int want = let_retained_capacity(g_orphan_rc_cap, NTask, 4 * 1024 * 1024);
             int *nr = (int *) realloc(g_orphan_rc, (size_t) want * sizeof(int));
             if(!nr) {retained_ok_local = 0;}
             else {g_orphan_rc = nr; g_orphan_rc_cap = want;}
+        }
+        if(!orph_fail_local && g_orphan_rc_cap >= NTask) {
+            long long off_ll = 0;
+            g_orphan_off[0] = 0;
+            for(int r = 0; r < NTask; r++) {
+                const int c = std::max(0, all_payloads[r].n_orphans);
+                off_ll += c;
+                if(off_ll > INT_MAX) {
+                    printf("let orphan exchange: total orphans (%lld) exceeds INT_MAX (rank=%d). Stopping.\n",
+                           off_ll, ThisTask); fflush(stdout); orph_fail_local = 2; break;
+                }
+                g_orphan_rc[r] = c;
+                g_orphan_off[r + 1] = (int) off_ll;
+            }
+            if(!orph_fail_local) {
+                total_orphans = g_orphan_off[NTask];
+                if(g_orphan_all_cap < total_orphans) {
+                    const int want = let_retained_capacity(g_orphan_all_cap, total_orphans, 16 * 1024 * 1024);
+                    if(!let_grow_cover_receive_table(g_orphan_all, g_orphan_all_cap, want, total_orphans)) {
+                        printf("let orphan exchange: g_orphan_all allocation failed (total=%d, rank=%d). Stopping.\n",
+                               total_orphans, ThisTask); fflush(stdout); orph_fail_local = 1;
+                    }
+                }
+            }
         }
 
         const size_t meta_bytes =
@@ -5691,20 +5695,19 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
             + gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(int));
         const int meta_ok = gizmo_alloc_fits_this_rank(meta_bytes, 7) ? 1 : 0;
 
-        long long prep_local[4] = {
+        long long prep_local[5] = {
+            retained_ok_local ? 0LL : 1LL,
             (long long) clus_fail_local,
             (long long) orph_fail_local,
             g_let_unbucketable,
             meta_ok ? 0LL : 1LL
         };
-        int retained_ok_all = 0;
-        MPI_Allreduce(&retained_ok_local, &retained_ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-        long long prep_all[4] = {0, 0, 0, 0};
-        MPI_Allreduce(prep_local, prep_all, 4, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
-        if(!retained_ok_all) { myfree(all_payloads); return LET_COVER_OOM; }
-        if(prep_all[0] == 2 || prep_all[1] == 2) { myfree(all_payloads); return LET_UNPACK_INTERNAL; }
-        if(prep_all[0] > 0 || prep_all[1] > 0) { myfree(all_payloads); return LET_COVER_OOM; }
-        if(prep_all[2] > 0)
+        long long prep_all[5] = {};
+        MPI_Allreduce(prep_local, prep_all, 5, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+        if(prep_all[0] > 0) { myfree(all_payloads); return LET_COVER_OOM; }
+        if(prep_all[1] == 2 || prep_all[2] == 2) { myfree(all_payloads); return LET_UNPACK_INTERNAL; }
+        if(prep_all[1] > 0 || prep_all[2] > 0) { myfree(all_payloads); return LET_COVER_OOM; }
+        if(prep_all[3] > 0)
         {
             if(g_let_unbucketable > 0)
                 printf("LET cover: rank=%d had %lld local particle(s) (first ID=%lld) whose Father chain "
@@ -5715,7 +5718,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
             myfree(all_payloads);
             return LET_UNPACK_INTERNAL;
         }
-        if(prep_all[3] > 0)
+        if(prep_all[4] > 0)
         {
             if(!meta_ok)
             {
@@ -5736,27 +5739,13 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         }
     }
     if(total_clusters > 0) {
-        int *rc = g_cluster_rc;
-        for(int r = 0; r < NTask; r++) {
-            rc[r] = g_cluster_off[r + 1] - g_cluster_off[r];
-        }
-        if(g_my_clusters_n > 0)
-            memcpy(g_cluster_all + g_cluster_off[ThisTask], g_my_clusters,
-                   (size_t) g_my_clusters_n * sizeof(struct LETClusterWire));
-        gizmo_mpi_allgatherv_typed(MPI_IN_PLACE, 0,
-                                   g_cluster_all, rc, g_cluster_off,
+        gizmo_mpi_allgatherv_typed(g_my_clusters, g_my_clusters_n,
+                                   g_cluster_all, g_cluster_rc, g_cluster_off,
                                    sizeof(struct LETClusterWire), MPI_COMM_WORLD);
     }
     if(total_orphans > 0) {
-        int *rc = g_orphan_rc;
-        for(int r = 0; r < NTask; r++) {
-            rc[r] = g_orphan_off[r + 1] - g_orphan_off[r];
-        }
-        if(g_my_orphans_n > 0)
-            memcpy(g_orphan_all + g_orphan_off[ThisTask], g_my_orphans,
-                   (size_t) g_my_orphans_n * sizeof(struct LETOrphanRecord));
-        gizmo_mpi_allgatherv_typed(MPI_IN_PLACE, 0,
-                                   g_orphan_all, rc, g_orphan_off,
+        gizmo_mpi_allgatherv_typed(g_my_orphans, g_my_orphans_n,
+                                   g_orphan_all, g_orphan_rc, g_orphan_off,
                                    sizeof(struct LETOrphanRecord), MPI_COMM_WORLD);
     }
     t_setup_meta_end = my_second();

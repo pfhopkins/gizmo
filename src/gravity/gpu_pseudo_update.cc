@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include <algorithm>
 #include <new>
 #include <stdexcept>
 #include <string>
@@ -28,6 +29,7 @@
 #include "../declarations/gpu_error_check.h"
 #include "../declarations/gpu_dispatch_templates.h"   /* gizmo_gpu_default_space_is_host */
 #include "../core/gizmo_fatal.h"
+#include "../system/gpu_particles_arena.h"
 #include "gpu_gravity_tree.h"
 #include "gpu_peano_walk.h"
 #include "let_data.h"   /* ForeignLeaf{Tag,Type,Zeta}[] host sidecar (copied into the SoA below) */
@@ -1728,8 +1730,9 @@ struct LetSoaAsyncSlot {
     long long                bad_host          = -1;
 };
 
-static constexpr size_t GIZMO_LET_SOA_ASYNC_WIRE_PIN_CAP = (size_t) (16u << 20);
-static constexpr size_t GIZMO_LET_SOA_ASYNC_TOTAL_PIN_CAP = 128ULL * 1024ULL * 1024ULL;
+static constexpr size_t GIZMO_LET_SOA_ASYNC_WIRE_PIN_CAP = 128ULL * 1024ULL * 1024ULL;
+static constexpr size_t GIZMO_LET_SOA_ASYNC_TOTAL_PIN_CAP = 512ULL * 1024ULL * 1024ULL;
+static constexpr size_t GIZMO_LET_SOA_ASYNC_TOTAL_DEV_CAP = 2ULL * 1024ULL * 1024ULL * 1024ULL;
 static constexpr int GIZMO_LET_SOA_ASYNC_SLOTS = 8;
 static_assert(GIZMO_LET_SOA_ASYNC_SLOTS > 0
               && (GIZMO_LET_SOA_ASYNC_SLOTS & (GIZMO_LET_SOA_ASYNC_SLOTS - 1)) == 0,
@@ -1746,6 +1749,9 @@ struct LetSoaAsyncState {
     int             next_slot = 0;
     int             *d_foreign_remote_id = nullptr;
     int             foreign_remote_id_cap = 0;
+    size_t          hi_wire_bytes = 0;
+    size_t          hi_blk_count = 0;
+    size_t          hi_wire_pin_bytes = 0;
 };
 
 static LetDevRingState g_let_ring;
@@ -1785,16 +1791,59 @@ static size_t let_soa_async_pinned_total()
     return total;
 }
 
-static void let_soa_async_trim_idle_slot(LetSoaAsyncSlot &s)
+/* Bypass device size classes so ring accounting matches live allocation sizes. */
+static void *let_soa_async_alloc_device(size_t bytes, const char *label, bool exact = true)
 {
-    if(s.active) {return;}
-    if(s.buf_dev)  {gizmo_gpu_free_device_unfenced(s.buf_dev); s.buf_dev = nullptr;}
-    if(s.wire_pin) {gizmo_gpu_free_pinned_host(s.wire_pin); s.wire_pin = nullptr;}
-    if(s.blk_dev)  {gizmo_gpu_free_device_unfenced(s.blk_dev); s.blk_dev = nullptr;}
-    if(s.bad_dev)  {gizmo_gpu_free_device_unfenced(s.bad_dev); s.bad_dev = nullptr;}
-    if(s.blk_pin)  {gizmo_gpu_free_pinned_host(s.blk_pin); s.blk_pin = nullptr;}
-    if(s.bad_pin)  {gizmo_gpu_free_pinned_host(s.bad_pin); s.bad_pin = nullptr;}
-    s.buf_cap = s.wire_pin_cap = s.blk_cap = s.blk_pin_cap = 0;
+    auto alloc = [=]() -> void * {
+        try {return Kokkos::kokkos_malloc<GIZMO_KOKKOS_DEVICE_SPACE>(label, bytes);}
+        catch(const std::exception &) {return nullptr;}
+    };
+    void *p = alloc();
+    if(!p && exact) {
+        int trimmed = particle_staging_pool_trim_if_idle();
+        trimmed |= hydro_substep_dev_pool_trim_if_idle();
+        trimmed |= nlr_mode_a_hbm_mirror_trim_if_idle();
+        trimmed |= transport_substep_kick_pool_trim_if_idle();
+        trimmed |= transport_substep_geom_pool_trim_if_idle();
+        trimmed |= gpu_let_install_ring_trim_if_idle();
+        trimmed |= gpu_pm_pool_trim_if_idle();
+        if(gizmo_gpu_device_cache_bytes() > 0) {
+            gizmo_gpu_device_cache_drain();
+            trimmed = 1;
+        }
+        if(trimmed) {p = alloc();}
+    }
+    return p;
+}
+
+static void let_soa_async_trim_idle_slot(LetSoaAsyncSlot &s, bool device = true, bool pinned = true)
+{
+    if(s.active || s.acquiring) {return;}
+    if(device) {
+        if(s.buf_dev) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(s.buf_dev); s.buf_dev = nullptr;}
+        if(s.blk_dev) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(s.blk_dev); s.blk_dev = nullptr;}
+        if(s.bad_dev) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(s.bad_dev); s.bad_dev = nullptr;}
+        s.buf_cap = s.blk_cap = 0;
+    }
+    if(pinned) {
+        if(s.wire_pin) {gizmo_gpu_free_pinned_host(s.wire_pin); s.wire_pin = nullptr;}
+        if(s.blk_pin) {gizmo_gpu_free_pinned_host(s.blk_pin); s.blk_pin = nullptr;}
+        if(s.bad_pin) {gizmo_gpu_free_pinned_host(s.bad_pin); s.bad_pin = nullptr;}
+        s.wire_pin_cap = s.blk_pin_cap = 0;
+    }
+}
+
+static size_t let_soa_async_reclaim(size_t available, size_t needed, bool pinned)
+{
+    for(LetSoaAsyncSlot &s : g_let_soa_async.slots) {
+        if(available >= needed) {break;}
+        if(s.active || s.acquiring) {continue;}
+        const size_t bytes = pinned ? let_soa_async_pin_slot_bytes(s) : let_soa_async_dev_slot_bytes(s);
+        if(bytes == 0) {continue;}
+        let_soa_async_trim_idle_slot(s, !pinned, pinned);
+        available += bytes;
+    }
+    return available;
 }
 
 extern "C" int gpu_let_foreign_device_resident_supported(void)
@@ -1878,9 +1927,16 @@ extern "C" int gpu_let_materialize_foreign_aos_from_soa(int n_foreign, int *remo
 static int let_soa_ensure_remote_ids(int n)
 {
     if(n <= g_let_soa_async.foreign_remote_id_cap) {return 1;}
-    int *p = (int *) gizmo_gpu_alloc_device((size_t) n * sizeof(int), "let_soa_foreign_remote_id");
+    const size_t bytes = (size_t) n * sizeof(int);
+    const size_t available = GIZMO_LET_SOA_ASYNC_TOTAL_DEV_CAP - let_soa_async_dev_total();
+    /* Keep the old IDs available on allocation failure and budget both arrays during growth. */
+    if(bytes > GIZMO_LET_SOA_ASYNC_TOTAL_DEV_CAP
+       || let_soa_async_reclaim(available, bytes, false) < bytes) {return 0;}
+    int *p = (int *) let_soa_async_alloc_device(bytes, "let_soa_foreign_remote_id");
     if(!p) {return 0;}
-    if(g_let_soa_async.d_foreign_remote_id) {gizmo_gpu_free_device_unfenced(g_let_soa_async.d_foreign_remote_id);}
+    if(g_let_soa_async.d_foreign_remote_id) {
+        Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(g_let_soa_async.d_foreign_remote_id);
+    }
     g_let_soa_async.d_foreign_remote_id = p;
     g_let_soa_async.foreign_remote_id_cap = n;
     return 1;
@@ -2019,26 +2075,54 @@ extern "C" void gpu_let_install_ring_release(void)
     topnode_resum_pool_release_();
     g_let_ring.closed = 1;
     let_ring_free_slot_bufs_unfenced(g_let_ring.slot[0]);
-    for(int i = 0; i < GIZMO_LET_SOA_ASYNC_SLOTS; i++) {
-        LetSoaAsyncSlot &s = g_let_soa_async.slots[i];
+    for(LetSoaAsyncSlot &s : g_let_soa_async.slots) {
         if(s.event_created) {s.done_event.destroy(); s.event_created = 0;}
-        if(s.buf_dev) {gizmo_gpu_free_device_unfenced(s.buf_dev); s.buf_dev = nullptr;}
-        if(s.wire_pin) {gizmo_gpu_free_pinned_host(s.wire_pin); s.wire_pin = nullptr;}
-        if(s.blk_dev) {gizmo_gpu_free_device_unfenced(s.blk_dev); s.blk_dev = nullptr;}
-        if(s.bad_dev) {gizmo_gpu_free_device_unfenced(s.bad_dev); s.bad_dev = nullptr;}
-        if(s.blk_pin) {gizmo_gpu_free_pinned_host(s.blk_pin); s.blk_pin = nullptr;}
-        if(s.bad_pin) {gizmo_gpu_free_pinned_host(s.bad_pin); s.bad_pin = nullptr;}
-        s.buf_cap = s.wire_pin_cap = s.blk_cap = s.blk_pin_cap = 0;
+        let_soa_async_trim_idle_slot(s);
     }
     if(g_let_soa_async.d_foreign_remote_id) {
-        gizmo_gpu_free_device_unfenced(g_let_soa_async.d_foreign_remote_id);
+        Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(g_let_soa_async.d_foreign_remote_id);
         g_let_soa_async.d_foreign_remote_id = nullptr;
         g_let_soa_async.foreign_remote_id_cap = 0;
     }
+    g_let_soa_async.hi_wire_bytes = g_let_soa_async.hi_blk_count = g_let_soa_async.hi_wire_pin_bytes = 0;
 }
 
-static constexpr size_t GIZMO_LET_SOA_ASYNC_TOTAL_DEV_CAP = 2ULL * 1024ULL * 1024ULL * 1024ULL;
-static constexpr size_t GIZMO_LET_SOA_ASYNC_GROW_GRANULARITY = 4ULL * 1024ULL * 1024ULL;
+static constexpr size_t LET_SOA_ASYNC_WIRE_GRANULARITY = 4ULL * 1024ULL * 1024ULL;
+static constexpr size_t LET_SOA_ASYNC_BLOCK_GRANULARITY = 4096;
+
+/* Capacities and limits are bounded by the ring byte caps (or the corresponding block counts). */
+static size_t let_soa_async_grow(size_t current, size_t needed, size_t high_water,
+                                 size_t limit, size_t granularity)
+{
+    if(needed <= current) {return current;}
+    const size_t target = std::min(limit, std::max(needed, std::max(current + current / 2, high_water)));
+    return std::min(limit, ((target + granularity - 1) / granularity) * granularity);
+}
+
+template <typename T, bool Pinned>
+static bool let_soa_async_grow_buffer(T *&ptr, size_t &cap, size_t target, size_t needed, const char *label)
+{
+    if(target <= cap) {return true;}
+    const double t_alloc = my_second();
+    if(ptr) {
+        if(Pinned) {gizmo_gpu_free_pinned_host(ptr);}
+        else {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(ptr);}
+        ptr = nullptr;
+        cap = 0;
+    }
+    auto alloc = [label, needed](size_t count) {
+        return static_cast<T *>(Pinned ? gizmo_gpu_alloc_pinned_host(count * sizeof(T), label)
+                                       : let_soa_async_alloc_device(count * sizeof(T), label, count == needed));
+    };
+    ptr = alloc(target);
+    if(!ptr && target > needed) {
+        target = needed;
+        ptr = alloc(target);
+    }
+    if(ptr) {cap = target;}
+    g_let_soa_async_subtimers[Pinned ? 3 : 2] += timediff(t_alloc, my_second());
+    return ptr != nullptr;
+}
 
 static int let_soa_async_ensure_slot(LetSoaAsyncSlot &s, size_t wire_bytes, size_t nblocks, int recv_buf_is_pinned)
 {
@@ -2047,132 +2131,98 @@ static int let_soa_async_ensure_slot(LetSoaAsyncSlot &s, size_t wire_bytes, size
         explicit SlotAcquireGuard(int &f) : flag(f) {flag = 1;}
         ~SlotAcquireGuard() {flag = 0;}
     } acquire_guard(s.acquiring);
-    const size_t want_blk = (nblocks > 0) ? nblocks : 1;
-    const size_t cur_slot_dev = let_soa_async_dev_slot_bytes(s);
-    size_t total_dev = let_soa_async_dev_total();
-    size_t grow_blk = s.blk_cap;
-    if(want_blk > grow_blk) {
-        grow_blk = grow_blk ? grow_blk + grow_blk / 2 : want_blk;
-        if(grow_blk < want_blk) {grow_blk = want_blk;}
-    }
-    const size_t want_dev_meta = grow_blk * sizeof(struct let_install_block)
-                               + sizeof(long long);
-    size_t want_dev = (wire_bytes > s.buf_cap) ? wire_bytes : s.buf_cap;
-    if(wire_bytes > s.buf_cap) {
-        size_t geometric = s.buf_cap + s.buf_cap / 2;
-        if(geometric < wire_bytes) {geometric = wire_bytes;}
-        if(geometric > SIZE_MAX - (GIZMO_LET_SOA_ASYNC_GROW_GRANULARITY - 1)) {
-            geometric = SIZE_MAX;
-        } else {
-            geometric = (geometric + GIZMO_LET_SOA_ASYNC_GROW_GRANULARITY - 1)
-                / GIZMO_LET_SOA_ASYNC_GROW_GRANULARITY * GIZMO_LET_SOA_ASYNC_GROW_GRANULARITY;
-        }
-        want_dev = geometric;
-        if(want_dev > GIZMO_LET_SOA_ASYNC_TOTAL_DEV_CAP
-           || want_dev + want_dev_meta > GIZMO_LET_SOA_ASYNC_TOTAL_DEV_CAP
-           || total_dev - cur_slot_dev + want_dev + want_dev_meta > GIZMO_LET_SOA_ASYNC_TOTAL_DEV_CAP) {
-            want_dev = wire_bytes;
-        }
-    }
-    if((total_dev - cur_slot_dev + want_dev + want_dev_meta) > GIZMO_LET_SOA_ASYNC_TOTAL_DEV_CAP) {
-        for(int i = 0; i < GIZMO_LET_SOA_ASYNC_SLOTS; i++) {
-            LetSoaAsyncSlot &o = g_let_soa_async.slots[i];
-            if(&o == &s || o.active || (!o.buf_dev && !o.blk_dev && !o.bad_dev)) {continue;}
-            let_soa_async_trim_idle_slot(o);
-            total_dev = let_soa_async_dev_total();
-            if((total_dev - cur_slot_dev + want_dev + want_dev_meta) <= GIZMO_LET_SOA_ASYNC_TOTAL_DEV_CAP) {break;}
-        }
-        if((total_dev - cur_slot_dev + want_dev + want_dev_meta) > GIZMO_LET_SOA_ASYNC_TOTAL_DEV_CAP) {return 0;}
-    }
 
-    /* Keep the complete eight-slot pinned staging ring below its rank-wide cap.
-     * Wire pinning is optional (the staged-copy path remains exact), while the
-     * block/status metadata is required for the asynchronous launch. */
-    size_t want_wire_pin = s.wire_pin_cap;
-    if(!recv_buf_is_pinned && wire_bytes <= GIZMO_LET_SOA_ASYNC_WIRE_PIN_CAP
-       && wire_bytes > s.wire_pin_cap) {
-        want_wire_pin = (s.wire_pin_cap > 0 && wire_bytes < s.wire_pin_cap * 2) ? (s.wire_pin_cap * 2) : wire_bytes;
-        if(want_wire_pin > GIZMO_LET_SOA_ASYNC_WIRE_PIN_CAP) {want_wire_pin = GIZMO_LET_SOA_ASYNC_WIRE_PIN_CAP;}
+    constexpr size_t block_bytes = sizeof(struct let_install_block);
+    constexpr size_t status_bytes = sizeof(long long);
+    const size_t want_blk = std::max(nblocks, size_t{1});
+    const size_t min_dev_wire = std::max(wire_bytes, s.buf_cap);
+    const size_t min_dev_blk = std::max(want_blk, s.blk_cap);
+    if(min_dev_wire > GIZMO_LET_SOA_ASYNC_TOTAL_DEV_CAP - status_bytes
+       || min_dev_blk > (GIZMO_LET_SOA_ASYNC_TOTAL_DEV_CAP - status_bytes - min_dev_wire) / block_bytes) {return 0;}
+    const size_t min_dev = min_dev_wire + min_dev_blk * block_bytes + status_bytes;
+    const size_t cur_dev = let_soa_async_dev_slot_bytes(s);
+    const size_t available_dev = let_soa_async_reclaim(
+        GIZMO_LET_SOA_ASYNC_TOTAL_DEV_CAP - (let_soa_async_dev_total() - cur_dev), min_dev, false);
+    if(available_dev < min_dev) {return 0;}
+
+    /* Keep speculative growth within a slot's share, while letting exact demand borrow
+     * spare ring capacity. Evict idle storage only to satisfy mandatory allocations. */
+    const size_t dev_budget = std::min(available_dev,
+        std::max(min_dev, GIZMO_LET_SOA_ASYNC_TOTAL_DEV_CAP / GIZMO_LET_SOA_ASYNC_SLOTS));
+    size_t grow_dev_blk = let_soa_async_grow(s.blk_cap, want_blk, g_let_soa_async.hi_blk_count,
+        (dev_budget - min_dev_wire - status_bytes) / block_bytes, LET_SOA_ASYNC_BLOCK_GRANULARITY);
+    size_t grow_dev_wire = let_soa_async_grow(s.buf_cap, wire_bytes, g_let_soa_async.hi_wire_bytes,
+        dev_budget - grow_dev_blk * block_bytes - status_bytes, LET_SOA_ASYNC_WIRE_GRANULARITY);
+    const size_t dev_extra = grow_dev_wire + grow_dev_blk * block_bytes + status_bytes - cur_dev;
+    const size_t exact_extra = min_dev - cur_dev;
+    if(dev_extra > exact_extra && !gizmo_tree_speculative_grow_fits(0, dev_extra)) {
+        grow_dev_wire = min_dev_wire;
+        grow_dev_blk = min_dev_blk;
     }
-    const size_t want_pin_metadata = (grow_blk > s.blk_pin_cap ? grow_blk : s.blk_pin_cap)
-                                   * sizeof(struct let_install_block)
-                                   + sizeof(long long);
-    const size_t cur_slot_pin = let_soa_async_pin_slot_bytes(s);
-    size_t total_pin = let_soa_async_pinned_total();
-    for(int i = 0; i < GIZMO_LET_SOA_ASYNC_SLOTS
-                  && total_pin - cur_slot_pin + want_wire_pin + want_pin_metadata > GIZMO_LET_SOA_ASYNC_TOTAL_PIN_CAP; i++) {
-        LetSoaAsyncSlot &o = g_let_soa_async.slots[i];
-        if(&o == &s || o.active) {continue;}
-        let_soa_async_trim_idle_slot(o);
-        total_pin = let_soa_async_pinned_total();
-    }
-    const size_t current_pin_without_s = total_pin - cur_slot_pin;
-    if(current_pin_without_s + want_wire_pin + want_pin_metadata > GIZMO_LET_SOA_ASYNC_TOTAL_PIN_CAP) {
-        want_wire_pin = s.wire_pin_cap;
-        if(current_pin_without_s + want_wire_pin + want_pin_metadata > GIZMO_LET_SOA_ASYNC_TOTAL_PIN_CAP) {return 0;}
-    }
-    size_t additional = 0;
-    if(wire_bytes > s.buf_cap) {additional += want_dev - s.buf_cap;}
-    if(grow_blk > s.blk_cap) {additional += grow_blk * sizeof(struct let_install_block);}
-    if(!s.bad_dev) {additional += sizeof(long long);}
-    if(additional > 0 && !gizmo_device_has_room(additional, 0.5)) {return 0;}
+    if(grow_dev_wire == min_dev_wire && grow_dev_blk == min_dev_blk
+       && exact_extra > 0 && !gizmo_device_has_room(exact_extra, 0.5)) {return 0;}
+
+    const size_t min_pin_blk = std::max(want_blk, s.blk_pin_cap);
+    if(min_pin_blk > (GIZMO_LET_SOA_ASYNC_TOTAL_PIN_CAP - status_bytes) / block_bytes) {return 0;}
+    const size_t min_pin = min_pin_blk * block_bytes + status_bytes;
+    const size_t cur_pin = let_soa_async_pin_slot_bytes(s);
+    const size_t available_pin = let_soa_async_reclaim(
+        GIZMO_LET_SOA_ASYNC_TOTAL_PIN_CAP - (let_soa_async_pinned_total() - cur_pin), min_pin, true);
+    if(available_pin < min_pin) {return 0;}
 
     if(wire_bytes > s.buf_cap) {
-        /* The slot is idle here. Release the old allocation before growing so
-         * the instantaneous ring footprint, not only its retained capacities,
-         * remains within the aggregate HBM budget. */
-        if(s.buf_dev) {gizmo_gpu_free_device_unfenced(s.buf_dev); s.buf_dev = nullptr; s.buf_cap = 0;}
-        const double t_alloc = my_second();
-        unsigned char *p = (unsigned char *) gizmo_gpu_alloc_device(want_dev, "let_soa_ring_wire");
-        g_let_soa_async_subtimers[2] += timediff(t_alloc, my_second());
-        if(!p) {return 0;}
-        s.buf_dev = p; s.buf_cap = want_dev;
+        if(!let_soa_async_grow_buffer<unsigned char, false>(
+               s.buf_dev, s.buf_cap, grow_dev_wire, wire_bytes, "let_soa_ring_wire")) {return 0;}
+        g_let_soa_async.hi_wire_bytes = std::max(g_let_soa_async.hi_wire_bytes, s.buf_cap);
         g_let_soa_async_dev_allocs++;
     }
-    if(grow_blk > s.blk_cap) {
-        if(s.blk_dev) {gizmo_gpu_free_device_unfenced(s.blk_dev); s.blk_dev = nullptr; s.blk_cap = 0;}
-        const double t_alloc = my_second();
-        struct let_install_block *p = (struct let_install_block *) gizmo_gpu_alloc_device(
-            grow_blk * sizeof(struct let_install_block), "let_soa_ring_blk");
-        g_let_soa_async_subtimers[2] += timediff(t_alloc, my_second());
-        if(!p) {return 0;}
-        s.blk_dev = p; s.blk_cap = grow_blk;
-    }
+    if(!let_soa_async_grow_buffer<struct let_install_block, false>(
+           s.blk_dev, s.blk_cap, grow_dev_blk, want_blk, "let_soa_ring_blk")) {return 0;}
+    g_let_soa_async.hi_blk_count = std::max(g_let_soa_async.hi_blk_count, s.blk_cap);
     if(!s.bad_dev) {
         const double t_alloc = my_second();
-        s.bad_dev = (long long *) gizmo_gpu_alloc_device(sizeof(long long), "let_soa_ring_bad");
+        s.bad_dev = (long long *) let_soa_async_alloc_device(status_bytes, "let_soa_ring_bad");
         g_let_soa_async_subtimers[2] += timediff(t_alloc, my_second());
         if(!s.bad_dev) {return 0;}
     }
-    if(!recv_buf_is_pinned && want_wire_pin > s.wire_pin_cap) {
-        size_t grow_wp = want_wire_pin;
-        const double t_alloc = my_second();
-        if(s.wire_pin) {gizmo_gpu_free_pinned_host(s.wire_pin); s.wire_pin = nullptr; s.wire_pin_cap = 0;}
-        unsigned char *wp = (unsigned char *) gizmo_gpu_alloc_pinned_host(grow_wp, "let_soa_ring_pin_wire");
-        if(!wp && grow_wp > wire_bytes) {
-            grow_wp = wire_bytes;
-            wp = (unsigned char *) gizmo_gpu_alloc_pinned_host(grow_wp, "let_soa_ring_pin_wire");
-        }
-        if(wp) {
-            s.wire_pin = wp;
-            s.wire_pin_cap = grow_wp;
-        }
-        g_let_soa_async_subtimers[3] += timediff(t_alloc, my_second());
+
+    /* Save room for mandatory metadata first. An optional wire buffer can use up to
+     * the per-slot wire cap if exact demand fits, otherwise the staged copy handles it. */
+    if(s.wire_pin_cap > available_pin - min_pin) {
+        const double t_free = my_second();
+        gizmo_gpu_free_pinned_host(s.wire_pin);
+        s.wire_pin = nullptr;
+        s.wire_pin_cap = 0;
+        g_let_soa_async_subtimers[3] += timediff(t_free, my_second());
     }
-    if(grow_blk > s.blk_pin_cap) {
-        const double t_alloc = my_second();
-        if(s.blk_pin) {gizmo_gpu_free_pinned_host(s.blk_pin); s.blk_pin = nullptr; s.blk_pin_cap = 0;}
-        struct let_install_block *p = (struct let_install_block *) gizmo_gpu_alloc_pinned_host(
-            grow_blk * sizeof(struct let_install_block), "let_soa_ring_pin_blk");
-        if(!p) {return 0;}
-        s.blk_pin = p; s.blk_pin_cap = grow_blk;
-        g_let_soa_async_subtimers[3] += timediff(t_alloc, my_second());
-    }
+    const bool can_pin_wire = !recv_buf_is_pinned && wire_bytes > s.wire_pin_cap
+        && wire_bytes <= std::min(GIZMO_LET_SOA_ASYNC_WIRE_PIN_CAP, available_pin - min_pin);
+    const size_t wire_reserve = can_pin_wire ? wire_bytes : s.wire_pin_cap;
+    const size_t pin_budget = std::min(available_pin,
+        std::max(min_pin + wire_reserve, GIZMO_LET_SOA_ASYNC_TOTAL_PIN_CAP / GIZMO_LET_SOA_ASYNC_SLOTS));
+    const size_t grow_pin_blk = let_soa_async_grow(s.blk_pin_cap, want_blk, g_let_soa_async.hi_blk_count,
+        (pin_budget - wire_reserve - status_bytes) / block_bytes, LET_SOA_ASYNC_BLOCK_GRANULARITY);
+    if(!let_soa_async_grow_buffer<struct let_install_block, true>(
+           s.blk_pin, s.blk_pin_cap, grow_pin_blk, want_blk, "let_soa_ring_pin_blk")) {return 0;}
+    g_let_soa_async.hi_blk_count = std::max(g_let_soa_async.hi_blk_count, s.blk_pin_cap);
     if(!s.bad_pin) {
         const double t_alloc = my_second();
-        s.bad_pin = (long long *) gizmo_gpu_alloc_pinned_host(sizeof(long long), "let_soa_ring_pin_bad");
+        s.bad_pin = (long long *) gizmo_gpu_alloc_pinned_host(status_bytes, "let_soa_ring_pin_bad");
         g_let_soa_async_subtimers[3] += timediff(t_alloc, my_second());
         if(!s.bad_pin) {return 0;}
+    }
+    const size_t pin_meta = s.blk_pin_cap * block_bytes + status_bytes;
+    if(can_pin_wire) {
+        constexpr size_t pin_share = GIZMO_LET_SOA_ASYNC_TOTAL_PIN_CAP / GIZMO_LET_SOA_ASYNC_SLOTS;
+        const size_t wire_pin_budget = (pin_meta <= pin_share && wire_bytes <= pin_share - pin_meta)
+            ? pin_share - pin_meta : GIZMO_LET_SOA_ASYNC_WIRE_PIN_CAP;
+        const size_t wire_pin_limit = std::min(wire_pin_budget, available_pin - pin_meta);
+        const size_t grow_wire_pin = let_soa_async_grow(s.wire_pin_cap, wire_bytes,
+            g_let_soa_async.hi_wire_pin_bytes, wire_pin_limit, LET_SOA_ASYNC_WIRE_GRANULARITY);
+        if(let_soa_async_grow_buffer<unsigned char, true>(
+               s.wire_pin, s.wire_pin_cap, grow_wire_pin, wire_bytes, "let_soa_ring_pin_wire")) {
+            g_let_soa_async.hi_wire_pin_bytes = std::max(g_let_soa_async.hi_wire_pin_bytes, s.wire_pin_cap);
+        }
     }
     if(!s.event_created) {
         if(s.done_event.create() != 0) {return -3;}

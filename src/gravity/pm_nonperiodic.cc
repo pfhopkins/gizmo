@@ -62,6 +62,7 @@ static fftw_real *tidal_workspace;
 static fftw_real *d_tidal_workspace;
 #endif
 static double pm_nonperiodic_split[6] = {0, 0, 0, 0, 0, 0};
+static double pm_nonperiodic_prep_split[4] = {0, 0, 0, 0}; /* bounds, allocate, GPU prep, cell links */
 static long long pm_nonperiodic_split_calls = 0, pm_nonperiodic_gpu_fallbacks = 0;
 extern "C" void gpu_pm_prep_timers_get(double out[6]);
 
@@ -2497,7 +2498,8 @@ void pm_setup_nonperiodic_kernel(void)
  */
 static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
 {
-  double pm_prep_t = my_second(), pm_exch_t = 0, pm_fft_t = 0, pm_k_t = 0, pm_trans_t = 0, pm_read_t = 0;
+  const double pm_prep_start = my_second();
+  double pm_prep_t = 0, pm_exch_t = 0, pm_fft_t = 0, pm_k_t = 0, pm_trans_t = 0, pm_read_t = 0;
   double pm_phase_t;
   double fac, to_slab_fac;
   long num_on_grid, num_field_points;
@@ -2525,13 +2527,23 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
   to_slab_fac = GRID / All.TotalMeshSize[grnr];
 
   /* first, check whether all particles lie in the allowed region */
+  const double bounds_start = (ThisTask == 0) ? my_second() : 0;
   if(pm_nonperiodic_check_bounds(grnr)) {return 1;}
+  const double gpu_prep_start = (ThisTask == 0) ? my_second() : 0;
 
   std::unique_ptr<GpuPmMesh, decltype(&gpu_pm_mesh_release)> gpu_mesh(NULL, gpu_pm_mesh_release);
 #ifndef DM_SCALARFIELD_SCREENING
   gpu_mesh.reset(gpu_pm_mesh_prepare(GRID, grnr, to_slab_fac, with_tidal ? 9 : 3));
 #endif
+  const double alloc_start = (ThisTask == 0) ? my_second() : 0;
   pm_init_nonperiodic_allocate_impl(!gpu_mesh);
+  const double alloc_end = (ThisTask == 0) ? my_second() : 0;
+  if(ThisTask == 0)
+    {
+      pm_nonperiodic_prep_split[0] += gpu_prep_start - bounds_start;
+      pm_nonperiodic_prep_split[1] += alloc_end - alloc_start;
+      pm_nonperiodic_prep_split[2] += alloc_start - gpu_prep_start;
+    }
   if(!gpu_mesh) {pm_nonperiodic_gpu_fallbacks++;}
 
 #ifdef DM_SCALARFIELD_SCREENING
@@ -2541,16 +2553,18 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
 #else
       const int skip_type0 = 0;
 #endif
+      const double link_start = my_second();
       pm_nonperiodic_build_and_link_cells(grnr, skip_type0, to_slab_fac,
                                           &num_on_grid, &num_field_points,
                                           &localfield_globalindex, &localfield_d_data,
                                           &localfield_first, &localfield_count,
                                           &localfield_offset, &localfield_recv, gpu_mesh.get());
+      if(ThisTask == 0) {pm_nonperiodic_prep_split[3] += my_second() - link_start;}
       localfield_data = (fftw_real *) localfield_d_data;
 
       /* now bin the local particle data onto the mesh list (OpenMP atomic when large) */
       if(!gpu_mesh) {pm_nonperiodic_cic_bin(grnr, to_slab_fac, localfield_d_data, num_field_points, num_on_grid);}
-      pm_prep_t = my_second() - pm_prep_t;
+      pm_prep_t += my_second() - (skip_type0 ? link_start : pm_prep_start);
 
       /* clear local FFT-mesh density field */
       pm_nonperiodic_zero(d_rhogrid, fftsize);
@@ -2949,6 +2963,9 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
       printf("..pm_nonper split (rank0, cum s, calls=%lld): prep=%.2f exch=%.2f fft=%.2f k=%.2f trans=%.2f read=%.2f gpu_fb=%lld\n",
            pm_nonperiodic_split_calls, pm_nonperiodic_split[0], pm_nonperiodic_split[1], pm_nonperiodic_split[2],
            pm_nonperiodic_split[3], pm_nonperiodic_split[4], pm_nonperiodic_split[5], pm_nonperiodic_gpu_fallbacks);
+      printf("..pm_nonper_prep split (rank0, cum s, calls=%lld): check_bounds=%.2f allocate=%.2f gpu_prep=%.2f build_link_cells=%.2f\n",
+             pm_nonperiodic_split_calls, pm_nonperiodic_prep_split[0], pm_nonperiodic_prep_split[1],
+             pm_nonperiodic_prep_split[2], pm_nonperiodic_prep_split[3]);
       printf("..pm_prep split (rank0, cum s, calls=%lld): ext=%.2f dep=%.2f sort=%.2f d2h=%.2f exp=%.2f alloc=%.2f | fft_thr=%d omp_max=%d grid=%d fftsz=%lld\n",
              pm_nonperiodic_split_calls, prep_phase[0], prep_phase[1], prep_phase[2], prep_phase[3],
              prep_phase[4], prep_phase[5], omp_max, omp_max, GRID, (long long) fftsize);
