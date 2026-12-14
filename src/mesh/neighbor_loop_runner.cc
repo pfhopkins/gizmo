@@ -110,6 +110,9 @@
 #ifdef GALSF_FB_FIRE_RT_LOCALRP
 #include "../galaxy_sf/radfb_rp_loop.h"
 #endif
+#ifdef GALSF_RESOLVEDISM_RADPRESSURE
+#include "../galaxy_sf/stella_radpressure_loop.h"
+#endif
 #ifdef DM_DISPERSION_LOOP_ACTIVE
 #include "../galaxy_sf/dm_dispersion_loop.h"
 #endif
@@ -11395,6 +11398,10 @@ template void run_neighbor_loop<HydroForceSpec>(const neighbor_loop_args&);
  * galaxy_sf/radfb_rp_loop.{h,cc}. */
 #ifdef GALSF_FB_FIRE_RT_LOCALRP
 template void run_neighbor_loop_iterative<RadFBRPSpec>(const neighbor_loop_args_iterative&);
+#endif
+/* StellaRadpSpec: radiation pressure of single stars, three passes (weights, Sum|q|, kicks); galaxy_sf/stella_radpressure_loop.h */
+#ifdef GALSF_RESOLVEDISM_RADPRESSURE
+template void run_neighbor_loop_iterative<StellaRadpSpec>(const neighbor_loop_args_iterative&);
 #endif
 
 /* DMDispersionSpec — DM velocity dispersion runner port.

@@ -400,6 +400,7 @@
 #define CPU_SNIIHEATING    30
 #define CPU_HIIHEATING     31
 #define CPU_LOCALWIND      32
+#define CPU_STELLA_RADPRESSURE CPU_LOCALWIND  /* its own bucket: GALSF_FB_FIRE_RT_LOCALRP is refused beside it */
 #define CPU_COOLSFRIMBAL   33
 #define CPU_AGSDENSCOMPUTE 34
 #define CPU_AGSDENSWAIT    35

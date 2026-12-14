@@ -92,6 +92,9 @@ int density_isactive(int n)
 #endif
 #endif
 
+#ifdef GALSF_RESOLVEDISM_RADPRESSURE
+        if(stella_radp_star_shines(n)) return 1; /* its radiation pressure needs a fresh kernel, comoving or not */
+#endif
 #if defined(GALSF)
         if(P[n].DensityAroundParticle <= 0) return 1;
         if(host_all->ComovingIntegrationOn == 0)

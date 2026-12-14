@@ -1595,6 +1595,8 @@ void write_cpu_log(void)
 #endif
 #if defined(GALSF_FB_FIRE_RT_LOCALRP)
           {"localwindkik",  {CPU_LOCALWIND, -1}},
+#elif defined(GALSF_RESOLVEDISM_RADPRESSURE)
+          {"stella_radp",   {CPU_STELLA_RADPRESSURE, -1}},
 #endif
 #if defined(RADTRANSFER)
           {"rt_nonfluxops", {CPU_RTNONFLUXOPS, -1}},
