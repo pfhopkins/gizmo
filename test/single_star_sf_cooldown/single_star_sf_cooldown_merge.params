@@ -1,4 +1,4 @@
-% merge with one cool-down armed: the cut problem built with a merge threshold 0.005 Msun below the cell mass
+% merge with one cool-down armed: the cut problem (density threshold 1.05 rho0) built with a merge threshold 0.005 Msun below the cell mass
 InitCondFile                       single_star_sf_cooldown_merge_ics
 OutputDir                          output
 TimeBegin                          0
@@ -26,7 +26,7 @@ PartAllocFactor                    10
 ResubmitOn                         0
 ResubmitCommand                    none
 InitMetallicity                    1.0
-CritPhysDensity                    1.65e4
+CritPhysDensity                    1.5e4
 SfEffPerFreeFall                   20
 IMFSampleMinMass                   0.08
 FacSfThreshMJ                      100

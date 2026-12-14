@@ -10,13 +10,14 @@ A periodic lattice of 16^3 cold 20 Msun cells at n_H ~ 1.1e4 cm^-3 (no gravity) 
 v_x = -A sin(2 pi x / L): every cell starts below the density threshold and the layers cross it one after another, so
 cells nearer x = 0 form stars that take gas from cells still below it. Snapshots half-way between the shortest steps give
 each cell's mass loss (a cool-down event), density and step; the births log gives the births. The cool-down is replayed per
-cell on its own steps; a merged cell carries the mass-weighted mean of the two cool-downs (at least).
+cell on its own steps; a merged cell carries the longer of the two cool-downs.
 
   flow     nHcutoffSF out of reach. No star forms in a step the cool-down holds; cells form again after a cool-down; and
            some form in a step that a clock stopping below the density threshold would still hold (it runs at every density).
   cut      nHcutoffSF ~1.5 rho0, reached by the inner layers during their cool-downs. Cells above the cut form in steps
            where a cool-down is running (past its first step), and no star forms in a cool-down while clearly below the cut.
-  merge    cut, with cells merging after their first loss: a merged cell with one part in a cool-down holds for the carry.
+  merge    cut (threshold 1.05 rho0), cells merging after their first loss: a merged cell with one part in a cool-down holds
+           for the longer cool-down.
   bins     cut, with Courant-limited steps (shortest in the compressing layers): donors on longer steps than their parents
            hold for their cool-down on their own steps.
   restart  flow stopped half-way and continued from its restart files (cool-downs kept) and from its last snapshot (reset).
@@ -163,12 +164,11 @@ def replay(params, snaps, rows, time_max, reset_after=None):
                 continue
             j = cand[0]
             matched[j], expected[j] = True, m0[j] + m0[i]
-            w = m0[i] / (m0[i] + m0[j])
             one_armed = (cd[i] > 0 or block[i]) != (cd[j] > 0 or block[j])
-            new = w * cd[i] + (1 - w) * cd[j]
+            new = max(cd[i], cd[j])
             q = new / T[j]
             unsure[j] |= unsure[i] or (new > 0 and abs(q - round(q)) < 0.2)
-            cd[j], cdf[j] = new, w * cdf[i] + (1 - w) * cdf[j]
+            cd[j], cdf[j] = new, max(cdf[i], cdf[j])
             block[j] |= block[i]
             had_event[j] |= had_event[i]
             merged[j], long_donor[j] = merged[j] or one_armed, False
@@ -202,12 +202,13 @@ def replay(params, snaps, rows, time_max, reset_after=None):
         held_evals.update((n, int(i)) for i in np.flatnonzero(held & ~unsure))
         # events: births and gas taken; the cool-down starts at the cell's own next step
         ev = par | (live & (m1 < expected * (1 - 1e-12)))
-        tc = t_cool(np.where(par, rho_birth, r0))
+        rho_ev = np.where(matched, r1 * expected / m1, r0)  # a cell merged in this step gives gas at its merged density
+        tc = t_cool(np.where(par, rho_birth, rho_ev))
         q = tc / T
         unsure |= ev & ((np.abs(q - np.rint(q)) < np.where(par, 0.05, 0.2)) | ((cd > 0) & (np.abs(cd - tc) < 0.2 * T)))
         off = ev & ~par & ~active  # a donor not on this step: its step is longer than the parent's
         c["long_donor_events"] += int((off & ~unsure).sum())
-        long_donor[ev], merged[par] = off[ev], False  # a merged cell is followed to its next birth
+        long_donor[off], long_donor[par], merged[par] = True, False, False  # followed to the cell's next birth
         cd[ev], cdf[ev] = np.maximum(cd[ev], tc[ev]), np.maximum(cdf[ev], tc[ev])
         block[ev], had_event[ev] = True, True
     return c, held_evals
