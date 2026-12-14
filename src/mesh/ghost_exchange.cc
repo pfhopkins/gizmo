@@ -1910,22 +1910,27 @@ static void gx_walk_export_discover(
                                              &device_sender_result);
         if(ds == GX_SENDER_COMPLETED) {
             device_sender_done = 1;
-            try {
-                for(long k = 0; k < device_sender_result.n_envelopes; k++) {
-                    const int peer = device_sender_result.envelope_peer[k];
-                    if(peer >= 0 && peer < NTask && peer != ThisTask) {
-                        tsend[0][(size_t)peer].push_back(device_sender_result.envelopes[k]);
+            if(device_sender_result.fallback_pin != nullptr) {
+                try {
+                    for(int peer = 0; peer < NTask; peer++) {
+                        const int count = device_sender_result.send_counts_pin[peer];
+                        if(peer == ThisTask || count <= 0) continue;
+                        std::vector<struct gx_export_envelope_t> &dst = tsend[0][(size_t)peer];
+                        dst.reserve(dst.size() + (size_t)count);
+                        const struct gx_export_envelope_t *src = device_sender_result.envelopes_pin +
+                            device_sender_result.send_displs_pin[peer];
+                        for(int k = 0; k < count; k++) dst.push_back(src[k]);
                     }
+                } catch(const std::bad_alloc &) {
+                    walk_alloc_ok = 0;
                 }
-            } catch(const std::bad_alloc &) {
-                walk_alloc_ok = 0;
             }
         } else if(ds == GX_SENDER_FAILED) {
             gizmo_request_controlled_stop(90001024, "gx_device_sender_walk: malformed tree or invalid device traversal",
                                           __FILE__, __LINE__, __FUNCTION__);
         }
     }
-    const bool need_cpu_walk = !device_sender_done || (device_sender_result.fallback != nullptr);
+    const bool need_cpu_walk = !device_sender_done || (device_sender_result.fallback_pin != nullptr);
     if(walk_alloc_ok && need_cpu_walk && map_ptr && n_local_queries > 0) {
         mode_b_host_tree_ensure_for_host_fallback_if_worth(device_sender_done ? 0 : (long)n_local_queries);
         const ModeBTopleafMap &map = *map_ptr;
@@ -1935,7 +1940,7 @@ static void gx_walk_export_discover(
 #endif
         for(int qi = 0; qi < n_local_queries; qi++) {
             if(!__atomic_load_n(&walk_alloc_ok, __ATOMIC_RELAXED)) {continue;}
-            if(device_sender_done && device_sender_result.fallback && !device_sender_result.fallback[qi]) {continue;}
+            if(device_sender_done && device_sender_result.fallback_pin && !device_sender_result.fallback_pin[qi]) {continue;}
             if(probe_budget > 0) {
                 if(__atomic_load_n(&probe_stopped, __ATOMIC_RELAXED)) {continue;}
                 if((qi & 63) == 0 && gx_probe_elapsed() > probe_budget) {
@@ -1981,7 +1986,6 @@ static void gx_walk_export_discover(
             }
         }
     }
-    gx_device_sender_result_release(&device_sender_result);
     g_gx_corridor_diag.sender_walk += MPI_Wtime() - diag_sender_t0;
 
     /* (c) EXCHANGE: counts Alltoall + typed Alltoallv of fixed-size envelopes. */
@@ -1989,12 +1993,14 @@ static void gx_walk_export_discover(
     int *sd = (int *) calloc(NTask, sizeof(int));
     int *rc = (int *) calloc(NTask, sizeof(int));
     int *rd = (int *) calloc(NTask, sizeof(int));
+    const bool direct_device_send = device_sender_done && device_sender_result.fallback_pin == nullptr;
     {
         /* Sender-scratch or index-array alloc failure is per-rank; agree collectively before the Alltoall. */
         int a_ok_local = (walk_alloc_ok && sc && sd && rc && rd) ? 1 : 0, a_ok_all = 0;
         MPI_Allreduce(&a_ok_local, &a_ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
         if(!a_ok_all) {
             gx_clear_and_trim_sender_scratch();
+            gx_device_sender_result_release(&device_sender_result);
             free(sc); free(sd); free(rc); free(rd);
             if(res) res->status = GX_WALK_EXPORT_ALLOC_FAIL;
             return;
@@ -2009,17 +2015,27 @@ static void gx_walk_export_discover(
      * a uniform status rather than truncating. */
     long tot_s = 0, tot_r = 0;
     int env_range_ok = 1;
-    for(int t = 0; t < NTask; t++) {
-        long n = 0;
-        for(int th = 0; th < nthr; th++) n += (long)tsend[th][t].size();
-        if(n > INT_MAX) { env_range_ok = 0; n = 0; }
-        sc[t] = (int)n;
+    if(direct_device_send) {
+        for(int t = 0; t < NTask; t++) {
+            sc[t] = device_sender_result.send_counts_pin[t];
+            sd[t] = device_sender_result.send_displs_pin[t];
+            if(sc[t] < 0 || sd[t] < 0 || (long)sd[t] + sc[t] > INT_MAX) env_range_ok = 0;
+        }
+        tot_s = device_sender_result.n_envelopes;
+    } else {
+        for(int t = 0; t < NTask; t++) {
+            long n = 0;
+            for(int th = 0; th < nthr; th++) n += (long)tsend[th][t].size();
+            if(n > INT_MAX) { env_range_ok = 0; n = 0; }
+            sc[t] = (int)n;
+        }
     }
     MPI_Alltoall(sc, 1, MPI_INT, rc, 1, MPI_INT, MPI_COMM_WORLD);
     for(int t = 0; t < NTask; t++) {
-        if(tot_s <= INT_MAX) sd[t] = (int)tot_s; else { sd[t] = 0; env_range_ok = 0; }
+        if(!direct_device_send && tot_s <= INT_MAX) sd[t] = (int)tot_s;
+        else if(!direct_device_send) { sd[t] = 0; env_range_ok = 0; }
         if(tot_r <= INT_MAX) rd[t] = (int)tot_r; else { rd[t] = 0; env_range_ok = 0; }
-        tot_s += sc[t];
+        if(!direct_device_send) tot_s += sc[t];
         tot_r += rc[t];
     }
     if(tot_s > INT_MAX || tot_r > INT_MAX) env_range_ok = 0;
@@ -2056,6 +2072,7 @@ static void gx_walk_export_discover(
              * the stopped-probe vote through the existing source-reach gate, build the map now,
              * and retry once with allow_cold_probe=0. */
             gx_clear_and_trim_sender_scratch();
+            gx_device_sender_result_release(&device_sender_result);
             free(sc); free(sd); free(rc); free(rd);
             long long gate_vote[1 + SOURCE_REACH_GATE_NVOTE], gate_all[1 + SOURCE_REACH_GATE_NVOTE];
             gate_vote[0] = 0;
@@ -2073,18 +2090,21 @@ static void gx_walk_export_discover(
                 fflush(stdout);
             }
             gx_clear_and_trim_sender_scratch();
+            gx_device_sender_result_release(&device_sender_result);
             free(sc); free(sd); free(rc); free(rd);
             if(res) res->status = GX_WALK_EXPORT_UNAVAILABLE;
             return;
         }
     }
-    struct gx_export_envelope_t *sendbuf = (struct gx_export_envelope_t *) malloc((size_t)(tot_s > 0 ? tot_s : 1) * sizeof(struct gx_export_envelope_t));
+    struct gx_export_envelope_t *sendbuf = direct_device_send ? device_sender_result.envelopes_pin :
+        (struct gx_export_envelope_t *) malloc((size_t)(tot_s > 0 ? tot_s : 1) * sizeof(struct gx_export_envelope_t));
     struct gx_export_envelope_t *recv    = (struct gx_export_envelope_t *) malloc((size_t)(tot_r > 0 ? tot_r : 1) * sizeof(struct gx_export_envelope_t));
     /* buffer alloc — collective before the Alltoallv (a NULL recv would fault the collective). */
-    int buf_ok_local = (sendbuf && recv) ? 1 : 0, buf_ok_all = 0;
+    int buf_ok_local = ((sendbuf || tot_s == 0) && recv) ? 1 : 0, buf_ok_all = 0;
     MPI_Allreduce(&buf_ok_local, &buf_ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-    if(!buf_ok_all) { gx_clear_and_trim_sender_scratch(); free(sendbuf); free(recv); free(sc); free(sd); free(rc); free(rd);
+    if(!buf_ok_all) { gx_clear_and_trim_sender_scratch(); if(!direct_device_send) free(sendbuf); else gx_device_sender_result_release(&device_sender_result); free(recv); free(sc); free(sd); free(rc); free(rd);
                       if(res) res->status = GX_WALK_EXPORT_ALLOC_FAIL; return; }
+    if(!direct_device_send) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic) if(tot_s > 4096)
 #endif
@@ -2099,12 +2119,15 @@ static void gx_walk_export_discover(
             }
         }
     }
+    }
     gx_clear_and_trim_sender_scratch();
     const double diag_env_t0 = MPI_Wtime();
     gizmo_mpi_alltoallv_p2p(sendbuf, sc, sd, recv, rc, rd,
                             sizeof(struct gx_export_envelope_t), MPI_COMM_WORLD);
     g_gx_corridor_diag.env_mpi += MPI_Wtime() - diag_env_t0;
-    free(sendbuf); free(sc); free(sd);
+    if(!direct_device_send) free(sendbuf);
+    gx_device_sender_result_release(&device_sender_result);
+    free(sc); free(sd);
 
     /* (d) RECEIVER: bounded resume-walk from the exported NodeList -> SSOT accept -> send set.
      * Two interchangeable backends feed the same send set, which keeps each (peer, slot)

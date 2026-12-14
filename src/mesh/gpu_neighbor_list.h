@@ -379,16 +379,19 @@ enum { GX_SENDER_DECLINED = 0, GX_SENDER_COMPLETED = 1, GX_SENDER_FAILED = 2 };
 static constexpr int GX_SENDER_MIN_QUERIES = 4096;
 static constexpr int GX_SENDER_LANE_CAP = 32;
 
-/* Host-owned result of the opaque GPU sender.  `envelopes` and
- * `envelope_peer` are malloc-backed and are released with the companion
- * function.  A fallback flag means that query emitted no GPU envelope. */
+/* Host view of the opaque GPU sender.  The envelope and routing arrays are
+ * borrowed from the persistent pinned sender workspace until the companion
+ * release function is called.  A fallback flag means that query emitted no
+ * GPU envelope. */
 struct gx_walk_export_device_result {
-    struct gx_export_envelope_t *envelopes;
-    int *envelope_peer;
+    struct gx_export_envelope_t *envelopes_pin;
+    int *send_counts_pin;
+    int *send_displs_pin;
     long n_envelopes;
-    unsigned char *fallback;
+    unsigned char *fallback_pin;
     int n_queries;
     int anomaly;
+    bool pinned_borrowed;
 };
 
 int gx_device_sender_walk(const struct gx_query_t *h_queries, int n_queries,
