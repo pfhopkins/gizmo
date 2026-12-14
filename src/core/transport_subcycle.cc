@@ -101,6 +101,12 @@ struct TsubTopoDiag {
     long long single_cls = 0;
 };
 static TsubTopoDiag g_tsub_topo_diag;
+struct TsubReuseDiag {
+    unsigned long long ok = 0, miss = 0;
+    double subseq = 0, restore = 0, allred = 0, t1 = 0;
+    double t2_plan = 0, t2_run = 0, full_ref = 0, prune = 0, fresh = 0;
+};
+static TsubReuseDiag g_tsub_reuse_diag;
 
 static void transport_subcycle_topo_diag_print(void)
 {
@@ -111,6 +117,11 @@ static void transport_subcycle_topo_diag_print(void)
            g_tsub_topo_diag.smooth_gpu, g_tsub_topo_diag.smooth_mpi,
            g_tsub_topo_diag.sort_rows, g_tsub_topo_diag.plan_build,
            g_tsub_topo_diag.finish, g_tsub_topo_diag.single_cls);
+    printf("..tsub_reuse split (rank0, cum s): ok=%llu miss=%llu subseq=%.3f restore=%.3f allred=%.3f t1=%.3f t2_plan=%.3f t2_run=%.3f full_ref=%.3f prune=%.3f fresh=%.3f\n",
+           g_tsub_reuse_diag.ok, g_tsub_reuse_diag.miss, g_tsub_reuse_diag.subseq,
+           g_tsub_reuse_diag.restore, g_tsub_reuse_diag.allred, g_tsub_reuse_diag.t1,
+           g_tsub_reuse_diag.t2_plan, g_tsub_reuse_diag.t2_run,
+           g_tsub_reuse_diag.full_ref, g_tsub_reuse_diag.prune, g_tsub_reuse_diag.fresh);
     fflush(stdout);
 }
 
@@ -278,8 +289,9 @@ int transport_subcycle_keep_topology(void)
  * (Mass <= 0) rows and neighbor entries in place — bit-for-bit identical to a fresh rebuild. */
 static int transport_subcycle_reuse_kept_topology(void)
 {
-    if(!g_kept_topology.kept) {return 0;}   /* same on every rank: keeping was collective */
+    if(!g_kept_topology.kept) {g_tsub_reuse_diag.miss++; return 0;}   /* same on every rank: keeping was collective */
     g_kept_topology.kept = 0;
+    const double subseq_t0 = my_second();
     long long identity = 0, eligibility = 0;
     ghost_exchange_topology_stamp(&identity, &eligibility);
     int ok = (identity == g_kept_topology.identity_epoch)
@@ -331,8 +343,13 @@ static int transport_subcycle_reuse_kept_topology(void)
             }
         }
     }
+    g_tsub_reuse_diag.subseq += timediff(subseq_t0, my_second());
     int restored = 0;
-    if(ok && g_kept_topology.parked) {restored = ghost_pool_restore(); ok = restored;}
+    if(ok && g_kept_topology.parked) {
+        const double restore_t0 = my_second();
+        restored = ghost_pool_restore(); ok = restored;
+        g_tsub_reuse_diag.restore += timediff(restore_t0, my_second());
+    }
     const int local_elig_changed = (eligibility != g_kept_topology.eligibility_epoch || local_pruned) ? 1 : 0;
 #ifdef TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE
     const int local_has_inactive = (gizmo_sym_num_active < g_kept_topology.num_gas_local) ? 1 : 0;
@@ -341,21 +358,28 @@ static int transport_subcycle_reuse_kept_topology(void)
         gizmo_sym_num_active, gizmo_sym_neighbor_list.total_pairs, n_slots_est, All.Transport_Subcycle_N);
     int flags_in[4] = {ok ? 0 : 1, local_elig_changed, local_has_inactive, local_need_full};
     int flags_out[4] = {0, 0, 0, 0};
+    double allred_t0 = my_second();
     MPI_Allreduce(flags_in, flags_out, 4, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    g_tsub_reuse_diag.allred += timediff(allred_t0, my_second());
     int all_ok = (flags_out[0] == 0);
     const int any_elig_changed = flags_out[1];
     const int any_has_inactive = flags_out[2];
     const int any_need_full    = flags_out[3];
     if(all_ok && g_kept_topology.parked) {
         if(any_need_full) {
+            const double full_ref_t0 = my_second();
             if(ghost_refresh_values() != GHOST_REFRESH_OK) {all_ok = 0;}
+            g_tsub_reuse_diag.full_ref += timediff(full_ref_t0, my_second());
         } else {
             static struct ghost_compact_record restore_t1 = {
                 transport_restore_tier1_bytes(), transport_restore_tier1_pack, transport_restore_tier1_unpack,
                 NULL, NULL,
                 transport_restore_tier1_pack_device, transport_restore_tier1_unpack_device
             };
-            if(ghost_refresh_values_compact_restore(&restore_t1) != GHOST_REFRESH_OK) {
+            const double t1_plan_t0 = my_second();
+            const int t1_plan_ok = ghost_refresh_values_compact_restore(&restore_t1) != GHOST_REFRESH_OK;
+            g_tsub_reuse_diag.t1 += timediff(t1_plan_t0, my_second());
+            if(t1_plan_ok) {
                 all_ok = 0;
             } else {
                 if(any_has_inactive) {
@@ -365,12 +389,17 @@ static int transport_subcycle_reuse_kept_topology(void)
                         transport_restore_tier2_pack_device, transport_restore_tier2_unpack_device
                     };
                     const size_t plan_max = (restore_t2.bytes > 64) ? restore_t2.bytes : 64;
-                    if(ghost_corridor_plan_build(plan_max)
-                       && ghost_corridor_plan_run(&restore_t2, GHOST_CORRIDOR_INACTIVE_GAS)) {
+                    const double t2_plan_t0 = my_second();
+                    const int t2_plan_ok = ghost_corridor_plan_build(plan_max);
+                    g_tsub_reuse_diag.t2_plan += timediff(t2_plan_t0, my_second());
+                    const double t2_run_t0 = my_second();
+                    if(t2_plan_ok && ghost_corridor_plan_run(&restore_t2, GHOST_CORRIDOR_INACTIVE_GAS)) {
+                        g_tsub_reuse_diag.t2_run += timediff(t2_run_t0, my_second());
                         /* pure P2P inactive-gas restore succeeded */
                     } else if(ghost_refresh_values_compact_filtered(&restore_t2, transport_restore_inactive_filter, NULL) != GHOST_REFRESH_OK) {
+                        g_tsub_reuse_diag.t2_run += timediff(t2_run_t0, my_second());
                         all_ok = 0;
-                    }
+                    } else {g_tsub_reuse_diag.t2_run += timediff(t2_run_t0, my_second());}
                 }
                 if(all_ok) {g_substep_ghosts_compact_only = 1;}
             }
@@ -379,7 +408,9 @@ static int transport_subcycle_reuse_kept_topology(void)
 #else
     int flags_in[2] = {ok ? 0 : 1, local_elig_changed};
     int flags_out[2] = {0, 0};
+    double allred_t0 = my_second();
     MPI_Allreduce(flags_in, flags_out, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    g_tsub_reuse_diag.allred += timediff(allred_t0, my_second());
     int all_ok = (flags_out[0] == 0);
     const int any_elig_changed = flags_out[1];
     if(all_ok && g_kept_topology.parked && ghost_refresh_values() != GHOST_REFRESH_OK) {all_ok = 0;}   /* collective outcome */
@@ -394,6 +425,7 @@ static int transport_subcycle_reuse_kept_topology(void)
         /* Only ranks that lost a local gas cell or hold a ghost slot whose refreshed owner became
          * non-gas / Mass<=0 can have dead entries in gizmo_sym_*; unaffected ranks skip the full
          * pair compaction scan in O(N_ghost) instead of O(total_pairs). */
+        const double prune_t0 = my_second();
         int need_local_prune = local_elig_changed;
         if(!need_local_prune && ghost_pool_is_live()) {
             const int g0 = ghost_get_num_local();
@@ -449,8 +481,12 @@ static int transport_subcycle_reuse_kept_topology(void)
             gizmo_sym_neighbor_list.total_pairs = new_pairs;
         }
         int has_act = (new_n_act > 0) ? 1 : 0;
+        const double allred_active_t0 = my_second();
         MPI_Allreduce(&has_act, &gizmo_sym_any_active_global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        g_tsub_reuse_diag.allred += timediff(allred_active_t0, my_second());
+        g_tsub_reuse_diag.prune += timediff(prune_t0, my_second());
     }
+    g_tsub_reuse_diag.ok++;
     return 1;
 }
 
@@ -473,9 +509,13 @@ void transport_subcycle_prepare_topology(void)
         if(gizmo_controlled_stop_local_reason() != NULL) {return;}
         const double gsl_safety = gizmo_ghost_safety_factor();
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+        const double fresh_t0 = my_second();
         gizmo_gradients_prep_symlist(gsl_safety, gsl_safety, false, 0, &gizmo_sym_neighbor_list_device);
+        g_tsub_reuse_diag.fresh += timediff(fresh_t0, my_second());
 #else
+        const double fresh_t0 = my_second();
         gizmo_gradients_prep_symlist(gsl_safety, gsl_safety, false, 0, NULL);
+        g_tsub_reuse_diag.fresh += timediff(fresh_t0, my_second());
 #endif
     }
     g_tsub_topo_diag.symlist += timediff(topo_start, my_second());

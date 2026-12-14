@@ -691,6 +691,13 @@ static unsigned long long domain_keep_owners_diag_cand2 = 0ULL;
 static unsigned long long domain_keep_owners_diag_cand3 = 0ULL;
 static unsigned long long domain_keep_owners_diag_fresh = 0ULL;
 static unsigned long long domain_keep_owners_diag_prev_kept = 0ULL;
+static unsigned long long domain_keep_owners_diag_cand2_infeas = 0ULL;
+static unsigned long long domain_keep_owners_diag_cand2_move15 = 0ULL;
+struct DomainPhaseDiag {
+    double prep = 0, cost = 0, toptree = 0, sumcost = 0, split = 0, exch = 0, post_ph = 0;
+    double total_mig_mb = 0;
+};
+static DomainPhaseDiag g_domain_phase_diag;
 static int g_domain_assign_stopped_early = 0;
 static void domain_assign_load_or_work_balanced_impl(int mode, int multipledomains, double floor_stop_ratio);
 static void domain_trim_sumcost_retained(int allow_leaf_free);
@@ -1518,6 +1525,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     domain_flagged_export_bytes = domain_flag_exports(/*grnr=*/-1, &flag_exports_on_device);
     if(!flag_exports_on_device) {light_host_touched_particles = 1;}
     domain_flagged_bytes_valid = 1;
+    g_domain_phase_diag.total_mig_mb += (double) domain_flagged_export_bytes / 1.0e6;
 
     /* exchange particles */
     int ret; size_t exchange_limit;
@@ -1567,6 +1575,11 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     gpu_domain_retire_light();   /* retain bounded device scratch for the next light repartition */
 
     t_dl_exch = timediff(t_dl_e0, my_second());
+    g_domain_phase_diag.prep += t_dl_keys;
+    g_domain_phase_diag.cost += t_dl_costs;
+    g_domain_phase_diag.sumcost += t_dl_sum;
+    g_domain_phase_diag.split += t_dl_split;
+    const double light_post_t0 = my_second();
     t1 = my_second();
     PRINT_STATUS(" ..lightweight domain repartition done. (took %g sec%s; keys=%.3f costs=%.3f sum=%.3f split=%.3f exch=%.3f toGo0=%lld/%d)",
                  timediff(t0, t1), kept_owners ? "; segments kept with their owners" : "",
@@ -1590,6 +1603,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     domain_particle_layout_changed("domain_Decomposition_light", 0, (!light_host_touched_particles && exch_info.gpu_survived) ? 1 : 0);
     report_memory_ledger_on_growth("post-domain-light");  /* same memory boundary as full decomposition; collective; growth-gated */
     if(UseAllTimeBins == 0) {domain_reset_work_history();}
+    g_domain_phase_diag.post_ph += timediff(light_post_t0, my_second());
 }
 
 
@@ -2994,9 +3008,13 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
         else {domain_keep_owners_diag_fresh++;}
         if(ThisTask == 0 && (domain_keep_owners_diag_calls % 20ULL) == 0ULL)
         {
-            printf("..domain_keep (rank0, cum): calls=%llu cand1=%llu cand2=%llu cand3=%llu fresh=%llu prev_kept=%llu\n",
+            printf("..domain_keep (rank0, cum): calls=%llu cand1=%llu cand2=%llu cand3=%llu fresh=%llu prev_kept=%llu prep=%.3f cost=%.3f toptree=%.3f sumcost=%.3f split=%.3f exch=%.3f post_ph=%.3f cand2_infeas=%llu cand2_move15=%llu total_mig_MB=%.3f\n",
                    domain_keep_owners_diag_calls, domain_keep_owners_diag_cand1, domain_keep_owners_diag_cand2,
-                   domain_keep_owners_diag_cand3, domain_keep_owners_diag_fresh, domain_keep_owners_diag_prev_kept);
+                   domain_keep_owners_diag_cand3, domain_keep_owners_diag_fresh, domain_keep_owners_diag_prev_kept,
+                   g_domain_phase_diag.prep, g_domain_phase_diag.cost, g_domain_phase_diag.toptree,
+                   g_domain_phase_diag.sumcost, g_domain_phase_diag.split, g_domain_phase_diag.exch,
+                   g_domain_phase_diag.post_ph, domain_keep_owners_diag_cand2_infeas,
+                   domain_keep_owners_diag_cand2_move15, g_domain_phase_diag.total_mig_mb);
         }
     };
 
@@ -3076,7 +3094,7 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
             {
                 int moved_segs = 0;
                 for(int s = 0; s < n_segments; s++) {if(cand1_owner[(size_t) s] != prev_owner[s]) {moved_segs++;}}
-                if(moved_segs * 20 > n_segments * 3) {run_cand2 = 1;}
+                if(moved_segs * 20 > n_segments * 3) {run_cand2 = 1; domain_keep_owners_diag_cand2_move15++;}
             }
             /* Build Candidate 2's segment table first with full OpenMP width, then run the two
              * independent serial solvers — Candidate 2 (fresh split seeded from prev_leaf_owner)
@@ -3243,6 +3261,7 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                     }
                 }
                 if(c2_alloc_bad || c3_alloc_bad) {alloc_ok = 0;}
+                if(cand2_map.empty()) {domain_keep_owners_diag_cand2_infeas++;}
             }
         }
         catch(const std::bad_alloc &)
@@ -4029,6 +4048,7 @@ void domain_update_adaptive_weights(void)
  */
 int domain_decompose(void)
 {
+    const double domain_prep_t0 = my_second();
     int i, no, status;
     long long sumtogo, sumload, sumloadgas;
     int maxload, maxloadgas, multipledomains = All.DomainSegmentsPerRank;
@@ -4036,6 +4056,8 @@ int domain_decompose(void)
 
     for(i = 0; i < 6; i++) {NtypeLocal[i] = 0;}
 
+    g_domain_phase_diag.prep += timediff(domain_prep_t0, my_second());
+    const double domain_cost_t0 = my_second();
     /* compute and cache per-particle costs once, reused in domain_check_for_local_refine and domain_sumCost */
     particle_total_cost = (float *) mymalloc("particle_total_cost", NumPart * sizeof(float));
     particle_hydro_cost = (float *) mymalloc("particle_hydro_cost", NumPart * sizeof(float));
@@ -4120,11 +4142,15 @@ int domain_decompose(void)
     }
 #endif
 
+    g_domain_phase_diag.cost += timediff(domain_cost_t0, my_second());
+
     /* determine global dimensions of domain grid */
+    const double domain_toptree_t0 = my_second();
     domain_findExtent();
     {int toptree_status = domain_determineTopTree();
      if(toptree_status) {domain_free_aux_cost_arrays(); myfree(particle_hydro_cost); myfree(particle_total_cost); return toptree_status;}}
     myfree(particle_hydro_cost); myfree(particle_total_cost);
+    g_domain_phase_diag.toptree += timediff(domain_toptree_t0, my_second());
 
     /* find the split of the domain grid; snapshot segment boundaries on the host heap with
      * collective admission (never touches Base arena or hard-exits on memory pressure; releases
@@ -4153,6 +4179,7 @@ int domain_decompose(void)
     MPI_Allreduce(&full_snap_ok, &full_snap_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
     if(!full_snap_all) {release_full_snaps();}
 
+    const double domain_split_t0 = my_second();
     domain_findSplit_work_balanced(n_segments_full, NTopleaves);
     if(full_snap_all)
     {
@@ -4283,6 +4310,8 @@ int domain_decompose(void)
     domain_flagged_export_bytes = domain_flag_exports(-1);
 #endif
     domain_flagged_bytes_valid = 1;
+    g_domain_phase_diag.split += timediff(domain_split_t0, my_second());
+    g_domain_phase_diag.total_mig_mb += (double) domain_flagged_export_bytes / 1.0e6;
 
     int iter = 0, ret;
     size_t exchange_limit;
@@ -4327,9 +4356,11 @@ int domain_decompose(void)
         iter++;
     }
     while(ret > 0);
+    const double domain_post_t0 = my_second();
     g_domain_particle_leaf_valid = 0;
     g_local_leaf_counts_valid = 0;
     domain_trim_sumcost_retained(/*allow_leaf_free=*/1);
+    g_domain_phase_diag.post_ph += timediff(domain_post_t0, my_second());
 
     return 0;
 }
@@ -4529,6 +4560,7 @@ static void domain_exchange_with_prefetch(DomainExchangePrefetchInfo *prefetch_i
   if(prefetch_info) {*prefetch_info = DomainExchangePrefetchInfo{0, 0, 0, 0, 0};}
     gravity_last_ninter_invalidate();
   if(ghost_require_no_live_pool_for_layout_change("domain_exchange")) {return;}
+  const double domain_exchange_t0 = my_second();
   int gpu_survived = 1;
   domain_records_drop();   /* the slots are about to move */
   long count_togo = 0, count_togo_gas = 0, count_get = 0, count_get_gas = 0;
@@ -5229,6 +5261,7 @@ static void domain_exchange_with_prefetch(DomainExchangePrefetchInfo *prefetch_i
   myfree(offset);
   myfree(count_gas);
   myfree(count);
+  g_domain_phase_diag.exch += timediff(domain_exchange_t0, my_second());
 }
 
 void domain_exchange(void)
@@ -7007,6 +7040,7 @@ void domain_sumCost(void)
 
 void domain_sumCost_ex(int skip_walk_toptree)
 {
+  const double domain_sumcost_t0 = my_second();
   int i, n;
   if(!skip_walk_toptree || NTopleaves <= 0)
   {
@@ -7085,6 +7119,7 @@ void domain_sumCost_ex(int skip_walk_toptree)
           myfree(local_work_pair);
           endrun(912340);
           gizmo_exit_bad_stop_if_requested("domain_sumCost:aux_alloc");
+          g_domain_phase_diag.sumcost += timediff(domain_sumcost_t0, my_second());
           return;
       }
   }
@@ -7554,6 +7589,7 @@ void domain_sumCost_ex(int skip_walk_toptree)
 
   myfree(local_count_pair);
   myfree(local_work_pair);
+  g_domain_phase_diag.sumcost += timediff(domain_sumcost_t0, my_second());
 }
 
 

@@ -5424,6 +5424,10 @@ static const std::string g_tsub_kick_flush_lbl("transport_substep_kick_hbm_flush
 static const std::string g_tsub_kick_compact_kernel_lbl("transport_substep_kick_compact_kernel");
 static const std::string g_tsub_kick_halo_kernel_lbl("transport_substep_kick_halo_kernel");
 static const std::string g_tsub_kick_halo_fence_lbl("transport_substep_kick_halo_fence");
+static unsigned long long g_tsub_kick_ov_calls = 0;
+static double g_tsub_kick_ov_halo_fence_s = 0;
+static double g_tsub_kick_ov_begin_async_s = 0;
+static double g_tsub_kick_ov_int_launch_s = 0;
 static const std::string g_tsub_kick_int_kernel_lbl("transport_substep_kick_int_kernel");
 static const std::string g_tsub_kick_init_gpu_lbl("transport_substep_kick_init_gpu");
 static const std::string g_tsub_kick_init_inplace_lbl("transport_substep_kick_init_inplace");
@@ -7963,7 +7967,10 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                         if(n_exp_now > g_kick_exp_dev_dirty_hi) {g_kick_exp_dev_dirty_hi = n_exp_now;}
                     }
                     transport_substep_kick_hbm_copy_warn_async();
+                    const double halo_fence_t0 = my_second();
                     exec.fence(g_tsub_kick_halo_fence_lbl);
+                    g_tsub_kick_ov_halo_fence_s += timediff(halo_fence_t0, my_second());
+                    g_tsub_kick_ov_calls++;
                 }
             } catch(...) {
                 ov_err = 1;
@@ -7995,7 +8002,10 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                 return 1;
             }
             /* Receives are already posted and the wire buffer is now ready. */
+            const double begin_async_t0 = my_second();
             (void)ghost_refresh_stride_plan_begin_async(overlap_c_max, wire_rb, /*local_aborted=*/0);
+            g_tsub_kick_ov_begin_async_s += timediff(begin_async_t0, my_second());
+            const double int_launch_t0 = my_second();
             try {
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
                 if(defer_boundary_publish) {
@@ -8023,6 +8033,13 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                     "transport_substep_kick_hbm_run: overlapped interior kick launch failed",
                     __FILE__, __LINE__, __FUNCTION__);
                 transport_substep_kick_hbm_device_release(/*already_fenced=*/1);
+            }
+            g_tsub_kick_ov_int_launch_s += timediff(int_launch_t0, my_second());
+            if(ThisTask == 0 && g_tsub_kick_ov_calls > 0 && (g_tsub_kick_ov_calls % 500ULL) == 0ULL) {
+                printf("..tsub_kick_ov (rank0, cum s, calls=%llu): halo_fence=%.3f begin_async=%.3f int_launch=%.3f\n",
+                       g_tsub_kick_ov_calls, g_tsub_kick_ov_halo_fence_s,
+                       g_tsub_kick_ov_begin_async_s, g_tsub_kick_ov_int_launch_s);
+                fflush(stdout);
             }
             return 1;
         }
