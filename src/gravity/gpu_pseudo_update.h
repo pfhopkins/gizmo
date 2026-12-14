@@ -56,6 +56,17 @@ long long gpu_let_install_blocks(const unsigned char *recv_buf, size_t recv_byte
                                  integertime ti_build, struct let_wire_kind_sizes kind_sizes, int foreign_id_cap,
                                  int *foreign_remote_id_host, int foreign_remote_id_cap);
 
+/* Concurrent split-install for discrete non-coherent GPUs (!GPU_TREE_PASSES_ON_DEVICE):
+ * gpu_let_install_soa_async_begin() uploads the window's wire bytes and launches an asynchronous
+ * device kernel that decodes/relinks directly into HBM tree SoA (zero writes to host AoS),
+ * returning 1 when launched so host OpenMP can concurrently decode host AoS, 0 on decline, or
+ * -3 on controlled stop. gpu_let_install_soa_async_finish() fences, checks errors, releases
+ * buffers, and returns -1 (all OK), >=0 (lowest bad block), or -3 (device failure). */
+int       gpu_let_install_soa_async_begin(const unsigned char *recv_buf, size_t recv_bytes,
+                                          const struct let_install_block *blocks, int nblocks,
+                                          integertime ti_build, struct let_wire_kind_sizes kind_sizes);
+long long gpu_let_install_soa_async_finish(void);
+
 /* Wave 3 zero-H2D device LET install directly from a DeviceSpace receive buffer (d_recv_buf).
  * Host cuts blocks from tiny headers only (never touches received wire payload); GPU validates
  * all kind bytes, span alignment, and trailing zero padding, plans exact per-block byte offsets,
