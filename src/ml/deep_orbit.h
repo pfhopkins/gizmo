@@ -34,6 +34,10 @@ void ml_deep_orbit_open_windows(void);
  * updates P[i].dp, and arms the closing-member mask for mode-1 kick suppression. */
 void ml_deep_orbit_close_due_windows(void);
 
+/* Called right after compute_grav_accelerations() in run.cc: applies the idempotent 2nd-order
+ * trapezoidal closing COM half-kick once endpoint gravity is fresh (before any restart/snapshot). */
+void ml_deep_orbit_apply_closing_com_kick(void);
+
 /* Called in run.cc on every tree step (before domain_Decomposition / force_update_tree):
  * zeroes unconsumed carried P[i].dp when the tree is being rebuilt so dp is never double-applied. */
 void ml_deep_orbit_on_tree_step(int tree_rebuilt);

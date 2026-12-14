@@ -484,6 +484,7 @@ struct SppPending
 {
     bool active = false;
     bool ran_select = false;
+    bool throttle_probe = false;
     int  min_cand_used = SPP_MIN_RANK_CAND_DEV;
     long long raw_cand = 0, cand = 0, tot = 0, acc = 0, rej = 0;
     long long pre_vox = 0, pre_3d = 0, pre_oct = 0;
@@ -525,10 +526,24 @@ static long long g_calls = 0;
 static double    g_yield_ema = 1.0;
 static long long g_yield_calls = 0;
 static long long g_low_yield_skip_calls = 0;
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+static double    g_atfu_acc_ema = 1.0;
+static long long g_atfu_seen = 0;
+#endif
 static double    g_halo_acc_ema = 1.0;
 static long long g_halo_seen = 0;
 static long long g_halo_skip_calls = 0;
 static double   *g_spp_drift_table_dev = nullptr;
+
+static bool spp_throttle_step(long long n_cand, int throttle_min_cand, bool l0_hot)
+{
+    if(!(g_yield_calls >= 3 && g_yield_ema < 0.14)) {return false;}
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+    /* One large accepted patch can save most targets despite many small rejected patches. */
+    if(g_atfu_seen >= 32 && g_atfu_acc_ema < 0.05) {return true;}
+#endif
+    return !l0_hot && n_cand >= throttle_min_cand;
+}
 
 static bool spp_gpu_octree_pointers_ok(const struct gpu_gravity_tree_soa_t *soa, bool need_widening)
 {
@@ -674,16 +689,25 @@ bool ml_sfp_sparse_should_skip_step(int n_act_hint, bool l0_active)
 #endif
     const int min_rank_cand = use_dev_octree ? dev_cand_floor : SPP_MIN_RANK_CAND_HOST;
     if(n_act_hint < min_rank_cand) {return true;}
-    if(!l0_hot && n_act_hint >= kThrottleMinCand && g_yield_calls >= 3 && g_yield_ema < 0.14) {
+    if(spp_throttle_step(n_act_hint, kThrottleMinCand, l0_hot)) {
         g_low_yield_skip_calls++;
         if((g_low_yield_skip_calls & 31) != 0) {return true;}
+        g_pend.throttle_probe = true;
     }
     return false;
+}
+
+/* Floor division for signed keys using only a nonnegative right shift. */
+static inline int64_t spp_floor_div_pow2(int64_t v, int shift)
+{
+    if(v >= 0) {return v >> shift;}
+    return -1 - (-(v + 1) >> shift);
 }
 
 void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *processed_flag,
                           bool throttle_checked, bool l0_active)
 {
+    bool consumed_probe = throttle_checked && g_pend.throttle_probe;
     init_monos();
     init_spp_ema();
     g_patches.clear();
@@ -723,7 +747,6 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
 #endif
     const int min_rank_cand = use_dev_octree ? dev_cand_floor : SPP_MIN_RANK_CAND_HOST;
     const long long raw_cand = (long long)candidates.size();
-    bool consumed_probe = (throttle_checked && !l0_hot && g_yield_calls >= 3 && g_yield_ema < 0.14);
     /* Amdahl rank-fraction guard (GPU): if S1 candidates are < 20% of this rank's active
      * particles and L0 found no dense clusters here (e.g. gas-dominated fire2ics rungs),
      * skipping avoids paying a second GPU fallback walk pass for < 3-5% max walk savings. */
@@ -740,11 +763,8 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
         }
         return;
     }
-    /* Adaptive low-yield throttle (Codex P1-2: same raw_cand population at entry & update):
-     * when S1's smoothed savings EMA drops below 14% across >= 3 qualifying steps,
-     * skip the host multi-level sort on 31/32 steps (never triggers on high-yield regimes
-     * like Regime 7 or FIRE-big hot ranks where savings are 45-65%). */
-    if(!throttle_checked && !l0_hot && raw_cand >= kThrottleMinCand && g_yield_calls >= 3 && g_yield_ema < 0.14) {
+    /* The caller may already have admitted this step as a 1-in-32 probe. */
+    if(!throttle_checked && spp_throttle_step(raw_cand, kThrottleMinCand, l0_hot)) {
         g_low_yield_skip_calls++;
         if((g_low_yield_skip_calls & 31) != 0) {return;}
         consumed_probe = true;
@@ -868,7 +888,8 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
         }
 
         if(lvl > key_lvl) {
-            const double dx_scale = (double)(1 << (lvl - key_lvl));
+            const int shift = lvl - key_lvl;
+            const double dx_scale = (double)(1 << shift);
             const size_t nk_rebin = g_keys.size();
             int drop_rebin = 0;
 #ifdef _OPENMP
@@ -881,10 +902,10 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
                 if(k.dx > 0.25 * All.Asmth[k.pm_reg]) {k.pidx = -1; drop_rebin = 1; continue;}
 #endif
                 if(All.BoxSize > 0.0 && k.dx > 0.25 * All.BoxSize) {k.pidx = -1; drop_rebin = 1; continue;}
-                const double inv_dx = 1.0 / k.dx;
-                k.ix = (int64_t)floor(P[k.pidx].Pos[0] * inv_dx);
-                k.iy = (int64_t)floor(P[k.pidx].Pos[1] * inv_dx);
-                k.iz = (int64_t)floor(P[k.pidx].Pos[2] * inv_dx);
+                /* floor(x / (2^s * dx)) = floor(floor(x / dx) / 2^s). */
+                k.ix = spp_floor_div_pow2(k.ix, shift);
+                k.iy = spp_floor_div_pow2(k.iy, shift);
+                k.iz = spp_floor_div_pow2(k.iz, shift);
             }
             if(drop_rebin) {
                 size_t write = 0;
@@ -943,8 +964,9 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
             outs.resize(n_runs);
             if(use_dev_octree) {g_pools.ensure_oct(n_runs);}
 
+            int any_oct_active = 0;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 4) if(n_runs >= 8)
+#pragma omp parallel for schedule(dynamic, 4) reduction(|:any_oct_active) if(n_runs >= 8)
 #endif
             for(int ri = 0; ri < n_runs; ri++) {
                 const size_t rs = runs[ri].s;
@@ -1005,13 +1027,14 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
                     q.dx = dx; q.m_active_cube = m_active_cube; q.m_mean = m_mean; q.h_target = h_target;
                     q.active = (!co.rej_vox && !co.rej_3d) ? 1 : 0;
                     g_pools.h_oct_q(ri) = q;
+                    any_oct_active |= q.active;
                 } else {
                     co.rej_oct = (!co.rej_vox && !co.rej_3d)
                         ? octree_has_compact_clump_host(ctr, dx, m_active_cube, m_mean, h_target) : false;
                 }
             }
 
-            if(use_dev_octree) {
+            if(any_oct_active) {
                 g_pend.oct_dev++;
                 /* Device-resident all-source octree clump veto over gpu_gravity_tree_soa() */
                 auto sub_dq = Kokkos::subview(g_pools.d_oct_q, std::make_pair(0, n_runs));
@@ -1119,7 +1142,7 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
                 for(int ri = 0; ri < n_runs; ri++) {
                     if(!outs[ri].rej_vox && !outs[ri].rej_3d) {outs[ri].rej_oct = (g_pools.h_oct_v(ri) != 0);}
                 }
-            } else {
+            } else if(!use_dev_octree) {
                 g_pend.oct_host++;
             }
 
@@ -1404,16 +1427,22 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
     }
 
     if(n_patches > 0) {
+    std::vector<int> patch_skip_off(n_patches);
     int total_targets = 0;
-    for(int p = 0; p < n_patches; p++) {total_targets += (int)g_patches[p].skipped.size();}
+    for(int p = 0; p < n_patches; p++) {
+        patch_skip_off[p] = total_targets;
+        total_targets += (int)g_patches[p].skipped.size();
+    }
     g_pools.ensure_fit(n_patches, std::max(total_targets, 1));
 
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) && !defined(ADAPTIVE_GRAVSOFT_FORALL)
+    std::vector<int> patch_ags_anch_off(n_patches, -1);
     std::vector<int> spp_ags_anch_idx;
     if(grav_patch_gas_uses_ags_near_split) {
         for(int p = 0; p < n_patches; p++) {
             const SppPatchEntry &pe = g_patches[p];
             if(pe.ptype != 0) {continue;}
+            patch_ags_anch_off[p] = (int)spp_ags_anch_idx.size();
             for(int k = 0; k < SPP_N_FIT; k++)  {spp_ags_anch_idx.push_back(pe.fit_anch[k]);}
             for(int k = 0; k < SPP_N_HOLD; k++) {spp_ags_anch_idx.push_back(pe.hold_anch[k]);}
         }
@@ -1425,17 +1454,19 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
         ml_sfp_eval_ags_gas_near_zeta_batch(spp_ags_anch_idx.data(), (int)spp_ags_anch_idx.size(),
                                             spp_ags_anch_da.data(), spp_ags_anch_dj.data(), spp_ags_anch_ok.data());
     }
-    int spp_ags_anch_cursor = 0;
 #endif
-    int t_cursor = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 16) if(n_patches >= 32)
+#endif
     for(int p = 0; p < n_patches; p++) {
         const SppPatchEntry &pe = g_patches[p];
+        const int t_off = patch_skip_off[p];
         SppPatchMeta &pm = g_pools.h_meta(p);
         pm.ctr[0] = pe.ctr[0]; pm.ctr[1] = pe.ctr[1]; pm.ctr[2] = pe.ctr[2];
         pm.dx = pe.dx;
         pm.half_dx = 0.5 * pe.dx;
         pm.inv_half = 1.0 / pm.half_dx;
-        pm.skip_off = t_cursor;
+        pm.skip_off = t_off;
         pm.skip_cnt = (int)pe.skipped.size();
         pm.ptype = pe.ptype;
 
@@ -1464,7 +1495,7 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
 #endif
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) && !defined(ADAPTIVE_GRAVSOFT_FORALL)
             if(grav_patch_gas_uses_ags_near_split && pe.ptype == 0) {
-                const int m = spp_ags_anch_cursor++;
+                const int m = patch_ags_anch_off[p] + slot;
                 if(ok) {
                     if(!spp_ags_anch_ok[m]) {
                         ok = 0;
@@ -1495,13 +1526,12 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
 
         for(int k = 0; k < pm.skip_cnt; k++) {
             const int idx = pe.skipped[k];
-            SppTargetIn &ti = g_pools.h_tin(t_cursor + k);
+            SppTargetIn &ti = g_pools.h_tin(t_off + k);
             ti.pos[0] = P[idx].Pos[0]; ti.pos[1] = P[idx].Pos[1]; ti.pos[2] = P[idx].Pos[2];
             ti.vel[0] = P[idx].Vel[0]; ti.vel[1] = P[idx].Vel[1]; ti.vel[2] = P[idx].Vel[2];
             ti.acc_true[0] = P[idx].GravAccel[0]; ti.acc_true[1] = P[idx].GravAccel[1]; ti.acc_true[2] = P[idx].GravAccel[2];
             ti.processed = processed_flag[idx] ? 1 : 0;
         }
-        t_cursor += pm.skip_cnt;
     }
 
     auto sub_d_meta = Kokkos::subview(g_pools.d_meta, std::make_pair(0, n_patches));
@@ -2090,10 +2120,12 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
     exec.fence();
 
 #if !SPP_SHADOW_ONLY && defined(ADAPTIVE_GRAVSOFT_FORGAS) && !defined(ADAPTIVE_GRAVSOFT_FORALL)
+    std::vector<int> patch_ags_tgt_off(n_patches, -1);
     std::vector<int> spp_ags_tgt_idx;
     if(grav_patch_gas_uses_ags_near_split) {
         for(int p = 0; p < n_patches; p++) {
             if(g_pools.h_res(p).accepted != 0 && g_patches[p].ptype == 0) {
+                patch_ags_tgt_off[p] = (int)spp_ags_tgt_idx.size();
                 for(int idx : g_patches[p].skipped) {spp_ags_tgt_idx.push_back(idx);}
             }
         }
@@ -2105,59 +2137,26 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
         ml_sfp_eval_ags_gas_near_zeta_batch(spp_ags_tgt_idx.data(), (int)spp_ags_tgt_idx.size(),
                                             spp_ags_tgt_da.data(), spp_ags_tgt_dj.data(), spp_ags_tgt_ok.data());
     }
-    int spp_ags_tgt_cursor = 0;
+#endif
+#if !SPP_SHADOW_ONLY
+    /* Accepted cubes leave the key pool before the next level, so each target belongs
+     * to one patch. Finish these writes before serial accounting and the halo pass. */
+    std::vector<int> patch_fallbacks(n_patches);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 16) if(n_patches >= 32)
 #endif
     for(int p = 0; p < n_patches; p++) {
         const SppPatchEntry &pe = g_patches[p];
         const SppPatchMeta  &pm = g_pools.h_meta(p);
         const SppPatchRes   &pr = g_pools.h_res(p);
-        const bool acc = (pr.accepted != 0);
-
-        if(pe.level >= 0 && pe.level < SPP_N_LEVELS) {
-            if(acc) {g_pend.lvl_acc[pe.level]++;} else {g_pend.lvl_rej[pe.level]++;}
-            if(pe.ptype >= 0 && pe.ptype < 6) {
-                g_pend.ema_seen_next[pe.ptype][pe.level]++;
-                g_pend.ema_acc_next[pe.ptype][pe.level] =
-                    0.90 * g_pend.ema_acc_next[pe.ptype][pe.level] + 0.10 * (acc ? 1.0 : 0.0);
-            }
-        }
-
-        if(!acc) {
-            s_rej++;
-            r_nan += pr.r_nan; r_fit += pr.r_fit; r_med += pr.r_med; r_gen += pr.r_gen;
-            r_bias += pr.r_bias; r_coh += pr.r_coh; r_var += pr.r_var; r_untrim += pr.r_untrim;
-            r_phi += pr.r_phi; r_tid += pr.r_tid; r_sink += pr.r_sink; r_jerk += pr.r_jerk;
-            for(int idx : pe.skipped) {
-#if !SPP_SHADOW_ONLY
-                processed_flag[idx] = 0;
-                n_fallback++;
-#endif
-                s_fallb++;
-            }
+        if(pr.accepted == 0) {
+            for(int idx : pe.skipped) {processed_flag[idx] = 0;}
+            patch_fallbacks[p] = pm.skip_cnt;
             continue;
         }
-
-        s_acc++;
-#if SPP_SHADOW_ONLY
-        s_saved += (long long)pm.skip_cnt;
-        if(pe.ptype == 0) {s_gas_acc++; s_gas_saved += (long long)pm.skip_cnt;}
-        for(int k = 0; k < pm.skip_cnt; k++) {
-            const double de = g_pools.h_tout(pm.skip_off + k).sh_err;
-            if(de < 0.0) {continue;}
-            sh_cnt++;
-            if(de > sh_max) {sh_max = de;}
-            int b = SPP_N_ERR_BINS - 1;
-            for(int bi = 0; bi < SPP_N_ERR_BINS - 1; bi++) {
-                if(de < SPP_ERR_EDGES[bi]) {b = bi; break;}
-            }
-            sh_bins[b]++;
-        }
-#else
-        int patch_saved = 0;
+        int patch_fallb = 0;
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) && !defined(ADAPTIVE_GRAVSOFT_FORALL)
-        const bool do_ags_restore = (grav_patch_gas_uses_ags_near_split && pe.ptype == 0);
-#else
-        const bool do_ags_restore = false;
+        const int ags_off = patch_ags_tgt_off[p];
 #endif
         for(int k = 0; k < pm.skip_cnt; k++) {
             const int idx = pe.skipped[k];
@@ -2167,12 +2166,11 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
             double dj_z[3] = {0.0, 0.0, 0.0};
 #endif
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) && !defined(ADAPTIVE_GRAVSOFT_FORALL)
-            if(do_ags_restore) {
-                const int m = spp_ags_tgt_cursor++;
+            if(ags_off >= 0) {
+                const int m = ags_off + k;
                 if(!spp_ags_tgt_ok[m]) {
                     processed_flag[idx] = 0;
-                    n_fallback++;
-                    s_fallb++;
+                    patch_fallb++;
                     continue;
                 }
                 da_z[0] = spp_ags_tgt_da[3 * m + 0]; da_z[1] = spp_ags_tgt_da[3 * m + 1]; da_z[2] = spp_ags_tgt_da[3 * m + 2];
@@ -2181,7 +2179,6 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
 #endif
             }
 #endif
-            (void)do_ags_restore;
             P[idx].GravAccel = Vec3<double>{to.acc[0] + da_z[0], to.acc[1] + da_z[1], to.acc[2] + da_z[2]};
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
             P[idx].tidal_tensorps[0][0] = to.tid[0];
@@ -2205,13 +2202,72 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
             P[idx].Min_xyz_to_Sink = Vec3<double>{to.xyz_sink[0], to.xyz_sink[1], to.xyz_sink[2]};
             P[idx].Min_Distance_to_Sink = to.d_sink;
 #endif
-#if defined(ADAPTIVE_TREEFORCE_UPDATE) && defined(COMPUTE_JERK_IN_GRAVTREE)
-            if(!pr.jerk_ok) {g_synth_indices.push_back(idx);}
-#endif
-            patch_saved++;
         }
-        s_saved += (long long)patch_saved;
-        if(pe.ptype == 0) {s_gas_acc++; s_gas_saved += (long long)patch_saved;}
+        patch_fallbacks[p] = patch_fallb;
+    }
+#endif
+    for(int p = 0; p < n_patches; p++) {
+        const SppPatchEntry &pe = g_patches[p];
+        const SppPatchRes   &pr = g_pools.h_res(p);
+        const bool acc = (pr.accepted != 0);
+#if !SPP_SHADOW_ONLY
+        n_fallback += patch_fallbacks[p];
+        s_fallb += patch_fallbacks[p];
+#endif
+
+        if(pe.level >= 0 && pe.level < SPP_N_LEVELS) {
+            if(acc) {g_pend.lvl_acc[pe.level]++;} else {g_pend.lvl_rej[pe.level]++;}
+            if(pe.ptype >= 0 && pe.ptype < 6) {
+                g_pend.ema_seen_next[pe.ptype][pe.level]++;
+                g_pend.ema_acc_next[pe.ptype][pe.level] =
+                    0.90 * g_pend.ema_acc_next[pe.ptype][pe.level] + 0.10 * (acc ? 1.0 : 0.0);
+            }
+        }
+
+        if(!acc) {
+            s_rej++;
+            r_nan += pr.r_nan; r_fit += pr.r_fit; r_med += pr.r_med; r_gen += pr.r_gen;
+            r_bias += pr.r_bias; r_coh += pr.r_coh; r_var += pr.r_var; r_untrim += pr.r_untrim;
+            r_phi += pr.r_phi; r_tid += pr.r_tid; r_sink += pr.r_sink; r_jerk += pr.r_jerk;
+#if SPP_SHADOW_ONLY
+            s_fallb    += (long long)pe.skipped.size();
+#endif
+            continue;
+        }
+
+        s_acc++;
+#if SPP_SHADOW_ONLY
+        const SppPatchMeta &pm = g_pools.h_meta(p);
+        s_saved += (long long)pm.skip_cnt;
+        if(pe.ptype == 0) {s_gas_acc++; s_gas_saved += (long long)pm.skip_cnt;}
+        for(int k = 0; k < pm.skip_cnt; k++) {
+            const double de = g_pools.h_tout(pm.skip_off + k).sh_err;
+            if(de < 0.0) {continue;}
+            sh_cnt++;
+            if(de > sh_max) {sh_max = de;}
+            int b = SPP_N_ERR_BINS - 1;
+            for(int bi = 0; bi < SPP_N_ERR_BINS - 1; bi++) {
+                if(de < SPP_ERR_EDGES[bi]) {b = bi; break;}
+            }
+            sh_bins[b]++;
+        }
+#else
+        const long long patch_saved = (long long)pe.skipped.size() - patch_fallbacks[p];
+        s_saved += patch_saved;
+        if(pe.ptype == 0) {s_gas_acc++; s_gas_saved += patch_saved;}
+#if defined(ADAPTIVE_TREEFORCE_UPDATE) && defined(COMPUTE_JERK_IN_GRAVTREE)
+        if(!pr.jerk_ok) {
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) && !defined(ADAPTIVE_GRAVSOFT_FORALL)
+            const int ags_off = patch_ags_tgt_off[p];
+#endif
+            for(int k = 0; k < (int)pe.skipped.size(); k++) {
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) && !defined(ADAPTIVE_GRAVSOFT_FORALL)
+                if(ags_off >= 0 && !spp_ags_tgt_ok[ags_off + k]) {continue;}
+#endif
+                g_synth_indices.push_back(pe.skipped[k]);
+            }
+        }
+#endif
 #endif /* SPP_SHADOW_ONLY */
     }
     } /* if(n_patches > 0) */
@@ -2408,6 +2464,13 @@ void ml_sfp_sparse_post_finalize(void)
                 g_yield_calls++;
             }
         }
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+        if(g_pend.tot > 0) {
+            const double rate = (double)g_pend.acc / (double)g_pend.tot;
+            g_atfu_acc_ema = (g_atfu_seen == 0) ? rate : 0.90 * g_atfu_acc_ema + 0.10 * rate;
+            g_atfu_seen += g_pend.tot;
+        }
+#endif
         loc_c[0] = g_pend.cand;
         loc_c[1] = g_pend.cand - g_pend.saved;
         g_stat_cand     += g_pend.cand;

@@ -201,6 +201,9 @@ void run(void)
         set_non_standard_physics_for_current_time();
 
         compute_grav_accelerations();	/* compute gravitational accelerations for synchronous particles */
+#ifdef ML_DEEP_ORBIT
+        ml_deep_orbit_apply_closing_com_kick();
+#endif
 
 #ifdef TRANSPORT_SUBCYCLE
         compute_transport_subcycle_count();
@@ -601,6 +604,9 @@ void run(void)
         gizmo_exit_bad_stop_if_requested("run:after_tree_update");
 
         compute_grav_accelerations();	/* compute gravitational accelerations for synchronous particles */
+#ifdef ML_DEEP_ORBIT
+        ml_deep_orbit_apply_closing_com_kick();
+#endif
 
 #ifdef DM_DISPERSION_LOOP_ACTIVE
 /*
