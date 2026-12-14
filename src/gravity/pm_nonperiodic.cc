@@ -57,6 +57,8 @@ static MPI_Datatype MPI_TYPE_PTRDIFF;
 static fftw_real *kernel[2], *rhogrid, *forcegrid, *workspace;
 static fftw_complex *fft_of_kernel[2], *fft_of_rhogrid;
 static d_fftw_real *d_rhogrid, *d_forcegrid, *d_workspace;
+static double pm_nonperiodic_split[6] = {0, 0, 0, 0, 0, 0};
+static long long pm_nonperiodic_split_calls = 0, pm_nonperiodic_gpu_fallbacks = 0;
 void pm_nonperiodic_transposeA(fftw_real * field, fftw_real * scratch);
 void pm_nonperiodic_transposeB(fftw_real * field, fftw_real * scratch);
 int pm_nonperiodic_compare_sortindex(const void *a, const void *b);
@@ -2392,6 +2394,8 @@ void pm_setup_nonperiodic_kernel(void)
  */
 static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
 {
+  double pm_prep_t = my_second(), pm_exch_t = 0, pm_fft_t = 0, pm_k_t = 0, pm_trans_t = 0, pm_read_t = 0;
+  double pm_phase_t;
   double fac, to_slab_fac;
   long num_on_grid, num_field_points;
   int *localfield_count, *localfield_first, *localfield_offset, *localfield_recv;
@@ -2425,6 +2429,7 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
   gpu_mesh.reset(gpu_pm_mesh_prepare(GRID, grnr, to_slab_fac, with_tidal ? 9 : 3));
 #endif
   pm_init_nonperiodic_allocate_impl(!gpu_mesh);
+  if(!gpu_mesh) {pm_nonperiodic_gpu_fallbacks++;}
 
 #ifdef DM_SCALARFIELD_SCREENING
   for(phase = 0; phase < 2; phase++)
@@ -2442,11 +2447,13 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
 
       /* now bin the local particle data onto the mesh list (OpenMP atomic when large) */
       if(!gpu_mesh) {pm_nonperiodic_cic_bin(grnr, to_slab_fac, localfield_d_data, num_field_points, num_on_grid);}
+      pm_prep_t = my_second() - pm_prep_t;
 
       /* clear local FFT-mesh density field */
       pm_nonperiodic_zero(d_rhogrid, fftsize);
 
       /* exchange counts and build persistent sparse P2P exchange plan (exchanges globalindex ONCE) */
+      pm_phase_t = my_second();
       MPI_Alltoall(localfield_count, 1, MPI_INT, localfield_recv, 1, MPI_INT, MPI_COMM_WORLD);
       struct pm_nonperiodic_p2p_plan p2p_plan;
       pm_nonperiodic_p2p_plan_init(&p2p_plan, localfield_globalindex, localfield_count, localfield_offset, localfield_recv);
@@ -2454,13 +2461,17 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
       /* exchange density contributions and scatter in exact ThisTask ^ level XOR order */
       pm_nonperiodic_scatter_density(&p2p_plan, d_rhogrid, localfield_d_data,
                                      localfield_globalindex, localfield_count, localfield_offset, localfield_recv);
+      pm_exch_t += my_second() - pm_phase_t;
 
       report_memory_usage(&HighMark_pmnonperiodic, "PM_NONPERIODIC");
 
       /* Do the FFT of the density field */
+      pm_phase_t = my_second();
       fftw_execute(fft_forward_plan);
+      pm_fft_t += my_second() - pm_phase_t;
 
       /* multiply with the Fourier transform of the Green's function (kernel) */
+      pm_phase_t = my_second();
       {
 	const long long kspace_work = (long long) nslab_y * (long long) GRID * (long long) (GRID / 2 + 1);
 	const int kspace_threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, kspace_work);
@@ -2497,8 +2508,13 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
 	    }
       }
 
+      pm_k_t += my_second() - pm_phase_t;
+
       /* get the potential by inverse FFT */
+      pm_phase_t = my_second();
       fftw_execute(fft_inverse_plan);
+      pm_fft_t += my_second() - pm_phase_t;
+      pm_phase_t = my_second();
 
       /* Now rhogrid holds the potential */
 
@@ -2659,6 +2675,8 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
 	    /* Single fused interleaved CIC readout for all 3 force + 6 tidal components */
 	    if(fused9)
 	      {
+                pm_trans_t += my_second() - pm_phase_t;
+                pm_phase_t = my_second();
                 if(gpu_mesh) {gpu_pm_mesh_readout(gpu_mesh.get(), fused9, 9, 0);}
                 else
                   {
@@ -2686,6 +2704,8 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
 	          }
                   }
 	        free(fused9);
+                pm_read_t += my_second() - pm_phase_t;
+                pm_phase_t = my_second();
 	      }
 	    if(ThisTask == 0)
 	      printf(" ..done PM-TIDAL.\n");
@@ -2765,6 +2785,8 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
 
 	    if(fused3)
 	      {
+                pm_trans_t += my_second() - pm_phase_t;
+                pm_phase_t = my_second();
                 if(gpu_mesh) {gpu_pm_mesh_readout(gpu_mesh.get(), fused3, 3, 0);}
                 else
                   {
@@ -2787,10 +2809,13 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
 	          }
                   }
 	        free(fused3);
+                pm_read_t += my_second() - pm_phase_t;
+                pm_phase_t = my_second();
 	      }
 	  }
       }
 
+      pm_trans_t += my_second() - pm_phase_t;
       pm_nonperiodic_p2p_plan_free(&p2p_plan);
 
       /* free locallist */
@@ -2809,6 +2834,17 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
   if(ThisTask == 0)
     printf(" ..done PM.\n");
 
+  pm_nonperiodic_split[0] += pm_prep_t;
+  pm_nonperiodic_split[1] += pm_exch_t;
+  pm_nonperiodic_split[2] += pm_fft_t;
+  pm_nonperiodic_split[3] += pm_k_t;
+  pm_nonperiodic_split[4] += pm_trans_t;
+  pm_nonperiodic_split[5] += pm_read_t;
+  pm_nonperiodic_split_calls++;
+  if(ThisTask == 0 && (pm_nonperiodic_split_calls % 10) == 0)
+    printf("..pm_nonper split (rank0, cum s, calls=%lld): prep=%.2f exch=%.2f fft=%.2f k=%.2f trans=%.2f read=%.2f gpu_fb=%lld\n",
+           pm_nonperiodic_split_calls, pm_nonperiodic_split[0], pm_nonperiodic_split[1], pm_nonperiodic_split[2],
+           pm_nonperiodic_split[3], pm_nonperiodic_split[4], pm_nonperiodic_split[5], pm_nonperiodic_gpu_fallbacks);
   return 0;
 }
 
@@ -2849,6 +2885,36 @@ static void pm_nonperiodic_transpose_trade(fftw_real *send, fftw_real *recv, int
   MPI_Sendrecv(send + offset, rows, row, task, TAG_KEY, recv + offset, rows, row, task, TAG_KEY, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
 }
 
+static bool pm_nonperiodic_transpose_exchange(fftw_real *send, fftw_real *recv, MPI_Datatype row)
+{
+  if(NTask > 2048) {return false;}
+  size_t max_slabs = 0;
+  for(int task = 0; task < NTask; task++)
+    if((size_t) slabs_per_task[task] > max_slabs) {max_slabs = (size_t) slabs_per_task[task];}
+  if(max_slabs * max_slabs > (size_t) INT_MAX) {return false;}
+  static MPI_Request requests[4096];
+  int nreq = 0;
+  for(int task = 0; task < NTask; task++)
+    if(task != ThisTask && slabs_per_task[task] > 0)
+      {
+        const int rows = (int) ((size_t) nslab_x * (size_t) slabs_per_task[task]);
+        MPI_Irecv(recv + (size_t)(GRID / 2) * (size_t) first_slab_of_task[task] * (size_t) nslab_x,
+                  rows, row, task, TAG_KEY, MPI_COMM_WORLD, &requests[nreq++]);
+      }
+  for(int task = 0; task < NTask; task++)
+    if(task != ThisTask && slabs_per_task[task] > 0)
+      {
+        const int rows = (int) ((size_t) nslab_x * (size_t) slabs_per_task[task]);
+        MPI_Isend(send + (size_t)(GRID / 2) * (size_t) first_slab_of_task[task] * (size_t) nslab_x,
+                  rows, row, task, TAG_KEY, MPI_COMM_WORLD, &requests[nreq++]);
+      }
+  if(nreq > 0) {MPI_Waitall(nreq, requests, MPI_STATUSES_IGNORE);}
+  const size_t self_bytes = (size_t)(GRID / 2) * (size_t) nslab_x * (size_t) slabs_per_task[ThisTask] * sizeof(fftw_real);
+  memcpy(recv + (size_t)(GRID / 2) * (size_t) first_slab_of_task[ThisTask] * (size_t) nslab_x,
+         send + (size_t)(GRID / 2) * (size_t) first_slab_of_task[ThisTask] * (size_t) nslab_x, self_bytes);
+  return true;
+}
+
 void pm_nonperiodic_transposeA(fftw_real * field, fftw_real * scratch)
 {
   if(nslab_x == 0) {return;}   /* no slab here: every partner skips this rank too, and there is nothing to pack or unpack */
@@ -2871,6 +2937,7 @@ void pm_nonperiodic_transposeA(fftw_real * field, fftw_real * scratch)
 
   MPI_Datatype row = pm_nonperiodic_transpose_row_type();
   int ngrp;
+  if(!pm_nonperiodic_transpose_exchange(scratch, field, row))
   for(ngrp = 0; ngrp < (1 << PTask); ngrp++)
     {
       int task = ThisTask ^ ngrp;
@@ -2900,6 +2967,7 @@ void pm_nonperiodic_transposeB(fftw_real * field, fftw_real * scratch)
   int task;
   MPI_Datatype row = pm_nonperiodic_transpose_row_type();
   int ngrp;
+  if(!pm_nonperiodic_transpose_exchange(field, scratch, row))
   for(ngrp = 0; ngrp < (1 << PTask); ngrp++)
     {
       task = ThisTask ^ ngrp;
@@ -2959,6 +3027,7 @@ void pm_nonperiodic_transposeAz(fftw_real * field, fftw_real * scratch)
 
   MPI_Datatype row = pm_nonperiodic_transpose_row_type();
   int ngrp;
+  if(!pm_nonperiodic_transpose_exchange(scratch, field, row))
   for(ngrp = 0; ngrp < (1 << PTask); ngrp++)
     {
       int task = ThisTask ^ ngrp;
@@ -2988,6 +3057,7 @@ void pm_nonperiodic_transposeBz(fftw_real * field, fftw_real * scratch)
   int task;
   MPI_Datatype row = pm_nonperiodic_transpose_row_type();
   int ngrp;
+  if(!pm_nonperiodic_transpose_exchange(field, scratch, row))
   for(ngrp = 0; ngrp < (1 << PTask); ngrp++)
     {
       task = ThisTask ^ ngrp;

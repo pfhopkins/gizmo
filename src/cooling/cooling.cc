@@ -5442,6 +5442,11 @@ static unsigned long long g_tsub_kick_ov_2s_calls = 0;
 static unsigned long long g_tsub_kick_ov_b_rows = 0;
 static unsigned long long g_tsub_kick_ov_n_rows = 0;
 static unsigned long long g_tsub_kick_ov_d_rows = 0;
+extern void transport_substep_kick_note_window_stats(unsigned long long n_act,
+                                                      unsigned long long b_rows,
+                                                      unsigned long long n_rows,
+                                                      unsigned long long d_rows,
+                                                      double halo_fence_s);
 
 #if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
 static Kokkos::DefaultExecutionSpace *g_tsub_exec_h = nullptr;
@@ -7412,28 +7417,11 @@ static void transport_substep_kick_launch_slice(
     struct transport_substep_kick_ghost_export *kexp_buf,
     int k_exp_limit, int *kwarn,
     int kcells_slots, struct transport_level_rows klevels,
-    double ksub_frac, int kuse_levels, int k_update_cells,
-    const struct transport_substep_kick_ghost_export *kpub_buf = nullptr,
-    int k_pub_count = 0)
+    double ksub_frac, int kuse_levels, int k_update_cells)
 {
-    const int n_pub = (kpub_buf != nullptr && k_pub_count > 0) ? k_pub_count : 0;
-    const int total_work = (count > 0 ? count : 0) + n_pub;
-    if(total_work <= 0) {return;}
-    Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 2>> kick_policy(space, 0, total_work);
+    if(count <= 0) {return;}
+    Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 2>> kick_policy(space, 0, count);
     Kokkos::parallel_for(lbl, kick_policy, KOKKOS_LAMBDA(int q_idx) {
-            if(q_idx >= count) {
-                const struct transport_substep_kick_ghost_export &src = kpub_buf[q_idx - count];
-                if(src.cell_idx >= 0 && src.cell_idx < kcells_slots) {
-                    struct transport_substep_cell_compact &dst = kcells[src.cell_idx];
-                    for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-                        dst.Rad_E_gamma_Pred[kf] = src.Rad_E_gamma_Pred[kf];
-                        dst.Rad_Flux_Pred[kf]    = src.Rad_Flux_Pred[kf];
-                    }
-                    dst.Rad_Kappa[RT_FREQ_BIN_INFRARED] = src.Rad_Kappa_IR;
-                    dst.Radiation_Temperature           = src.Radiation_Temperature;
-                }
-                return;
-            }
             if(kwarn && Kokkos::atomic_load(&kwarn[0]) > 0) {return;}
             const int aa = (d_row_map != nullptr) ? d_row_map[q_idx] : q_idx;
             const struct transport_substep_kick_static &ks = kstat[aa];
@@ -7447,14 +7435,12 @@ static void transport_substep_kick_launch_slice(
             struct transport_substep_kick_ir_cache &kir = kir_arr[aa];
             const struct transport_substep_out &tout = kout[aa];
 
-            double dt_e_arr[N_RT_FREQ_BINS];
             for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
 #ifdef RT_RAD_PRESSURE_FORCES
                 const double dte = (double)tout.Dt_Rad_E_gamma[kf] + (double)ks.Dt_Rad_E_gamma_Work[kf];
 #else
                 const double dte = (double)tout.Dt_Rad_E_gamma[kf];
 #endif
-                dt_e_arr[kf] = dte;
                 kd.Last_Dt_Rad_E_gamma[kf] = (MyFloat)dte;
             }
             const double dt_ir_tw = (double)tout.Dt_Rad_E_gamma_T_weighted_IR;
@@ -7590,7 +7576,11 @@ static void transport_substep_kick_launch_slice(
                 }
 
                 const double e0 = (double)kd.Rad_E_gamma[kf];
-                double dt_e_gamma_band = dt_e_arr[kf];
+#ifdef RT_RAD_PRESSURE_FORCES
+                double dt_e_gamma_band = (double)tout.Dt_Rad_E_gamma[kf] + (double)ks.Dt_Rad_E_gamma_Work[kf];
+#else
+                double dt_e_gamma_band = (double)tout.Dt_Rad_E_gamma[kf];
+#endif
 #ifdef RT_COMOVING
                 {
 #if TSUB_KICK_TRACK_ET
@@ -7891,6 +7881,30 @@ static void transport_substep_kick_launch_slice(
     });
 }
 
+/* Publish deferred boundary results in a separate tiny kernel so the large
+ * kick solve has no publication branch or publication pointers in its frame. */
+static void transport_substep_kick_publish_slice(
+    const Kokkos::DefaultExecutionSpace &space,
+    const struct transport_substep_kick_ghost_export *kpub_buf,
+    int k_pub_count, struct transport_substep_cell_compact *kcells,
+    int kcells_slots)
+{
+    if(!kpub_buf || k_pub_count <= 0) {return;}
+    Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 2>> publish_policy(space, 0, k_pub_count);
+    Kokkos::parallel_for("transport_substep_kick_publish_slice", publish_policy, KOKKOS_LAMBDA(int q_idx) {
+        const struct transport_substep_kick_ghost_export &src = kpub_buf[q_idx];
+        if(src.cell_idx >= 0 && src.cell_idx < kcells_slots) {
+            struct transport_substep_cell_compact &dst = kcells[src.cell_idx];
+            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                dst.Rad_E_gamma_Pred[kf] = src.Rad_E_gamma_Pred[kf];
+                dst.Rad_Flux_Pred[kf]    = src.Rad_Flux_Pred[kf];
+            }
+            dst.Rad_Kappa[RT_FREQ_BIN_INFRARED] = src.Rad_Kappa_IR;
+            dst.Radiation_Temperature           = src.Radiation_Temperature;
+        }
+    });
+}
+
 void transport_substep_kick_hbm_copy_warn_async(const Kokkos::DefaultExecutionSpace *stream = nullptr);
 int  transport_substep_kick_hbm_check_warn_fenced(void);
 
@@ -8087,6 +8101,7 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
             const bool defer_boundary_publish = true;
             int two_err = 0;
             bool mpi_begun = false;
+            double halo_fence_s = 0.;
             try {
                 if(n_exp_now > 0) {
                     hydro_substep_cached_launch_slice(exec_h, n_exp_now, g_kick_dev_exp_rows, levels_now,
@@ -8109,7 +8124,8 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                 transport_substep_kick_hbm_copy_warn_async(&exec_h);
                 const double halo_fence_t0 = my_second();
                 exec_h.fence(g_tsub_kick_halo_fence_lbl);
-                g_tsub_kick_ov_halo_fence_s += timediff(halo_fence_t0, my_second());
+                halo_fence_s = timediff(halo_fence_t0, my_second());
+                g_tsub_kick_ov_halo_fence_s += halo_fence_s;
             } catch(...) {two_err = 1;}
             g_kick_host_dyn_h2d_inflight = 0;
             const int flux_err = hydro_substep_dev_cache_note_stream_fenced();
@@ -8129,6 +8145,11 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                 return 1;
             }
             const double begin_async_t0 = my_second();
+            transport_substep_kick_note_window_stats((unsigned long long)n_act,
+                                                     (unsigned long long)n_exp_now,
+                                                     (unsigned long long)n_near_now,
+                                                     (unsigned long long)n_deep_now,
+                                                     halo_fence_s);
             (void)ghost_refresh_stride_plan_begin_async(overlap_c_max, wire_rb, /*local_aborted=*/0);
             mpi_begun = true;
             g_tsub_kick_ov_begin_async_s += timediff(begin_async_t0, my_second());
@@ -8152,8 +8173,10 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                         exec_h, g_tsub_kick_int_kernel_lbl, n_near_now,
                         n_near_now > 0 ? g_kick_dev_near_rows : nullptr,
                         kstat, kdyn, kir_arr, kout, kcells, nullptr, 0,
-                        g_kick_dev_warn_flags, cells_slots, levels_now, sub_frac, use_levels, k_update_cells,
-                        defer_boundary_publish ? kexp_buf : nullptr, defer_boundary_publish ? n_exp_now : 0);
+                        g_kick_dev_warn_flags, cells_slots, levels_now, sub_frac, use_levels, k_update_cells);
+                    if(defer_boundary_publish) {
+                        transport_substep_kick_publish_slice(exec_h, kexp_buf, n_exp_now, kcells, cells_slots);
+                    }
                 }
                 if(!two_err && transport_substep_kick_stream_wait(exec_i, g_tsub_ev_n_flux_done)) {two_err = 1;}
                 if(!two_err) {
@@ -8173,16 +8196,6 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                 g_tsub_kick_ov_n_rows += (unsigned long long)n_near_now;
                 g_tsub_kick_ov_d_rows += (unsigned long long)n_deep_now;
                 g_tsub_kick_ov_calls++;
-                if(ThisTask == 0 && g_tsub_kick_ov_calls > 0 && (g_tsub_kick_ov_calls % 500ULL) == 0ULL) {
-                    printf("..tsub_kick_ov (rank0, cum s, calls=%llu): halo_fence=%.3f begin_async=%.3f int_launch=%.3f 2s_calls=%llu avg_B/N/D=%llu/%llu/%llu\n",
-                           g_tsub_kick_ov_calls, g_tsub_kick_ov_halo_fence_s,
-                           g_tsub_kick_ov_begin_async_s, g_tsub_kick_ov_int_launch_s,
-                           g_tsub_kick_ov_2s_calls,
-                           g_tsub_kick_ov_2s_calls ? g_tsub_kick_ov_b_rows / g_tsub_kick_ov_2s_calls : 0ULL,
-                           g_tsub_kick_ov_2s_calls ? g_tsub_kick_ov_n_rows / g_tsub_kick_ov_2s_calls : 0ULL,
-                           g_tsub_kick_ov_2s_calls ? g_tsub_kick_ov_d_rows / g_tsub_kick_ov_2s_calls : 0ULL);
-                    fflush(stdout);
-                }
                 return 1;
             }
             transport_substep_kick_two_stream_drain();
@@ -8233,6 +8246,7 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
             const int *halo_rows = n_int_now == 0 ? nullptr : g_kick_dev_exp_rows;
             const bool defer_boundary_publish = split_flux && n_int_now > 0;
             int ov_err = 0;
+            double halo_fence_s = 0.;
             try {
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
                 if(split_flux) {
@@ -8268,7 +8282,8 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                     transport_substep_kick_hbm_copy_warn_async();
                     const double halo_fence_t0 = my_second();
                     exec.fence(g_tsub_kick_halo_fence_lbl);
-                    g_tsub_kick_ov_halo_fence_s += timediff(halo_fence_t0, my_second());
+                    halo_fence_s = timediff(halo_fence_t0, my_second());
+                    g_tsub_kick_ov_halo_fence_s += halo_fence_s;
                     g_tsub_kick_ov_calls++;
                 }
             } catch(...) {
@@ -8302,6 +8317,10 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
             }
             /* Receives are already posted and the wire buffer is now ready. */
             const double begin_async_t0 = my_second();
+            transport_substep_kick_note_window_stats((unsigned long long)n_act,
+                                                     (unsigned long long)n_exp_now,
+                                                     (unsigned long long)(defer_boundary_publish ? n_int_now : 0),
+                                                     0ULL, halo_fence_s);
             (void)ghost_refresh_stride_plan_begin_async(overlap_c_max, wire_rb, /*local_aborted=*/0);
             g_tsub_kick_ov_begin_async_s += timediff(begin_async_t0, my_second());
             const double int_launch_t0 = my_second();
@@ -8317,9 +8336,10 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                     exec, g_tsub_kick_int_kernel_lbl, n_int_now, g_kick_dev_int_rows,
                     kstat, kdyn, kir_arr, kout, kcells, nullptr, 0,
                     g_kick_dev_warn_flags,
-                    cells_slots, levels_now, sub_frac, use_levels, k_update_cells,
-                    defer_boundary_publish ? kexp_buf : nullptr,
-                    defer_boundary_publish ? n_exp_now : 0);
+                    cells_slots, levels_now, sub_frac, use_levels, k_update_cells);
+                if(defer_boundary_publish) {
+                    transport_substep_kick_publish_slice(exec, kexp_buf, n_exp_now, kcells, cells_slots);
+                }
                 ghost_refresh_stride_plan_progress_async();
             } catch(...) {
                 try { exec.fence(g_tsub_kick_err_recover_lbl); }
@@ -8334,16 +8354,6 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                 transport_substep_kick_hbm_device_release(/*already_fenced=*/1);
             }
             g_tsub_kick_ov_int_launch_s += timediff(int_launch_t0, my_second());
-            if(ThisTask == 0 && g_tsub_kick_ov_calls > 0 && (g_tsub_kick_ov_calls % 500ULL) == 0ULL) {
-                printf("..tsub_kick_ov (rank0, cum s, calls=%llu): halo_fence=%.3f begin_async=%.3f int_launch=%.3f 2s_calls=%llu avg_B/N/D=%llu/%llu/%llu\n",
-                       g_tsub_kick_ov_calls, g_tsub_kick_ov_halo_fence_s,
-                       g_tsub_kick_ov_begin_async_s, g_tsub_kick_ov_int_launch_s,
-                       g_tsub_kick_ov_2s_calls,
-                       g_tsub_kick_ov_2s_calls ? g_tsub_kick_ov_b_rows / g_tsub_kick_ov_2s_calls : 0ULL,
-                       g_tsub_kick_ov_2s_calls ? g_tsub_kick_ov_n_rows / g_tsub_kick_ov_2s_calls : 0ULL,
-                       g_tsub_kick_ov_2s_calls ? g_tsub_kick_ov_d_rows / g_tsub_kick_ov_2s_calls : 0ULL);
-                fflush(stdout);
-            }
             return 1;
         }
     }

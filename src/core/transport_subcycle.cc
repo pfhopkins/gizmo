@@ -84,6 +84,7 @@ extern int  transport_substep_kick_hbm_prepare(struct particle_data *, struct ga
 extern int  transport_substep_kick_hbm_run(struct particle_data *, struct gas_cell_data *, int, double, struct transport_level_rows, int, int, int overlap_c_max = -1);
 extern int  transport_substep_kick_prepare_round(int, int, int, const struct transport_substep_pair_geom *, int64_t);
 extern int  transport_substep_kick_hbm_flush_and_release(struct particle_data *, struct gas_cell_data *);
+extern "C" int  transport_substep_kick_two_stream_active(void);
 extern "C" void transport_substep_kick_two_stream_drain(void);
 extern int  transport_substep_kick_hbm_try_pack_ghost(int, char *, size_t);
 extern void transport_substep_kick_hbm_ensure_host_export(void);
@@ -1902,6 +1903,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
 #endif
     }
     if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
+    ghost_refresh_stride_plan_report_balance_window();
 #if defined(HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN) || defined(TRANSPORT_GRADIENTS_DIRECT_FASTPATH)
     if(transport_sub == 0) {transport_substep_cache_acquire();}
 #endif
@@ -2090,7 +2092,6 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
             }
         }
         if(substep_mode == HYDRO_PAIR_SUBSTEP_LATER) {
-            transport_substep_kick_two_stream_drain();
             const int n_grad_dirty =
 #ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
                 n_rows_grad;
@@ -2133,6 +2134,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
         }
 #endif
         if(!g_transport_substep_flush_failed && !queued_with_kick && n_rows_now > 0) {   /* nothing to evaluate on a rank with no updating cell (no collectives inside) */
+            if(transport_substep_kick_two_stream_active()) {transport_substep_kick_two_stream_drain();}
             hydro_evaluate_gpu(P, CellP, NumPart,
                                gizmo_sym_active_indices, n_rows_now,
                                gizmo_sym_neighbor_list.offsets,

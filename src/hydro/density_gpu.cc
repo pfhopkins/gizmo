@@ -691,6 +691,9 @@ static size_t hydro_substep_dev_pool_total_bytes(void)
 
 static void hydro_substep_cells_release(bool already_fenced = false, bool free_dev_pool = false)
 {
+    if(!already_fenced && transport_substep_kick_two_stream_active()) {
+        transport_substep_kick_two_stream_drain();
+    }
     /* Retain g_substep_dev_{cells,geom_cells,dyn,out} up to GIZMO_SUBSTEP_DEV_POOL_CAP_BYTES
      * across non-decomp steps to avoid per-step raw hipMalloc/hipFree; always freed on
      * error/refused alloc, domain decomposition, and teardown. */
@@ -3300,6 +3303,7 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
             return;
         }
         if(n_rows_now <= 0) {return;} /* defer initial full pack until this rank actually runs a later substep */
+        if(transport_substep_kick_two_stream_active()) {transport_substep_kick_two_stream_drain();}
         /* Pack and upload ONLY [0, n_gas) and [num_local, num_local + num_ghosts) via a retained host
          * staging buffer of size max(n_gas, num_ghosts) — skipping the [n_gas, num_local) DM/star hole
          * and eliminating per-step 400 MB malloc/memset/munmap page-fault storms. */
@@ -3472,6 +3476,7 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
     const int direct_synced = g_substep_ghost_direct_synced;
     g_substep_ghost_direct_synced = 0;
     if(!direct_synced && g_substep_host_ghosts_stale) {
+        if(transport_substep_kick_two_stream_active()) {transport_substep_kick_two_stream_drain();}
         if(!hydro_substep_dev_cache_flush_ghosts_to_host(CellP_host, num_local, num_ghosts)) {
             return;
         }
@@ -3481,6 +3486,7 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
         if(n_rows_grad_dirty > g_substep_dirty_prefix_max) {g_substep_dirty_prefix_max = n_rows_grad_dirty;}
     }
     if(n_rows_now <= 0) {
+        if(transport_substep_kick_two_stream_active()) {transport_substep_kick_two_stream_drain();}
         if(num_ghosts > 0 && !direct_synced) {g_substep_ghost_sync_all = 1;}
         return;
     }
@@ -3550,6 +3556,7 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
 
     const int n_delta = n_act_up + n_gh_up;
     if(n_delta <= 0) {return;}
+    if(transport_substep_kick_two_stream_active()) {transport_substep_kick_two_stream_drain();}
     const int chunk_cap = g_substep_dev_dyn_cap;
     if(chunk_cap <= 0 || n_act_up > chunk_cap) {
         hydro_substep_cells_release();

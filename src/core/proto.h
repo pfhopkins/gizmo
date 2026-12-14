@@ -1279,6 +1279,8 @@ int  ghost_refresh_stride_plan_async_prepare_send(int max_class, size_t rb,
                                                   int *tot_send_out);
 /* A successful producer fences the default stream before posting packed sends. */
 int  ghost_refresh_stride_plan_begin_async(int max_class, size_t rb, int local_aborted);
+double ghost_refresh_stride_plan_wait_cum_s(void);
+void ghost_refresh_stride_plan_report_balance_window(void);
 void ghost_refresh_stride_plan_progress_async(void);
 int  ghost_refresh_stride_plan_has_pending_async(void);
 int  ghost_refresh_stride_plan_finish_async(const struct ghost_compact_record *rec);

@@ -3560,6 +3560,84 @@ static double g_tsub_diag_sync_s = 0;
 static double g_tsub_diag_async_post_s = 0;
 static double g_tsub_diag_waitall_s = 0;
 static double g_tsub_diag_unpack_s = 0;
+static unsigned long long g_tsub_balance_global_calls = 0;
+static unsigned long long g_tsub_balance_calls = 0;
+static unsigned long long g_tsub_balance_n_act = 0;
+static unsigned long long g_tsub_balance_b_rows = 0;
+static unsigned long long g_tsub_balance_n_rows = 0;
+static unsigned long long g_tsub_balance_d_rows = 0;
+static double g_tsub_balance_halo_s = 0;
+static double g_tsub_balance_wait_base_s = 0;
+
+static void transport_substep_kick_note_window_stats_impl(unsigned long long n_act,
+                                                          unsigned long long b_rows,
+                                                          unsigned long long n_rows,
+                                                          unsigned long long d_rows,
+                                                          double halo_fence_s)
+{
+    g_tsub_balance_calls++;
+    g_tsub_balance_n_act += n_act;
+    g_tsub_balance_b_rows += b_rows;
+    g_tsub_balance_n_rows += n_rows;
+    g_tsub_balance_d_rows += d_rows;
+    g_tsub_balance_halo_s += halo_fence_s;
+}
+
+static double ghost_refresh_stride_plan_wait_cum_s_impl(void)
+{
+    return g_tsub_diag_waitall_s;
+}
+
+static void ghost_refresh_stride_plan_report_balance_window_impl(void)
+{
+    g_tsub_balance_global_calls++;
+    if((g_tsub_balance_global_calls % 500ULL) != 0ULL) {return;}
+
+    const unsigned long long local_counts[4] = {
+        g_tsub_balance_n_act, g_tsub_balance_b_rows,
+        g_tsub_balance_n_rows, g_tsub_balance_d_rows};
+    unsigned long long sum_counts[4] = {0, 0, 0, 0};
+    unsigned long long max_counts[4] = {0, 0, 0, 0};
+    MPI_Allreduce(local_counts, sum_counts, 4, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(local_counts, max_counts, 4, MPI_UNSIGNED_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+
+    const double local_times[2] = {
+        g_tsub_balance_halo_s,
+        g_tsub_diag_waitall_s - g_tsub_balance_wait_base_s};
+    double sum_times[2] = {0., 0.};
+    double max_times[2] = {0., 0.};
+    MPI_Allreduce(local_times, sum_times, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(local_times, max_times, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+
+    struct { double value; int rank; } halo_loc = {local_times[0], ThisTask};
+    struct { double value; int rank; } wait_loc = {local_times[1], ThisTask};
+    struct { double value; int rank; } halo_maxloc = {0., 0};
+    struct { double value; int rank; } wait_maxloc = {0., 0};
+    MPI_Allreduce(&halo_loc, &halo_maxloc, 1, MPI_DOUBLE_INT, MPI_MAXLOC, MPI_COMM_WORLD);
+    MPI_Allreduce(&wait_loc, &wait_maxloc, 1, MPI_DOUBLE_INT, MPI_MAXLOC, MPI_COMM_WORLD);
+
+    const double calls = 500.0;
+    const double ntasks = (double)(NTask > 0 ? NTask : 1);
+    if(ThisTask == 0) {
+        printf("..tsub_balance (win=500): n_act max/mean=%.0f/%.0f (%.2fx) | B=%.0f/%.0f N=%.0f/%.0f D=%.0f/%.0f | halo_ms=%.2f/%.2f (r%d) | wait_ms=%.2f/%.2f (r%d)\n",
+               (double)max_counts[0] / calls,
+               (double)sum_counts[0] / calls / ntasks,
+               sum_counts[0] > 0 ? (double)max_counts[0] * ntasks / (double)sum_counts[0] : 0.,
+               (double)max_counts[1] / calls, (double)sum_counts[1] / calls / ntasks,
+               (double)max_counts[2] / calls, (double)sum_counts[2] / calls / ntasks,
+               (double)max_counts[3] / calls, (double)sum_counts[3] / calls / ntasks,
+               max_times[0] * 1000. / calls, sum_times[0] * 1000. / calls / ntasks, halo_maxloc.rank,
+               max_times[1] * 1000. / calls, sum_times[1] * 1000. / calls / ntasks, wait_maxloc.rank);
+        fflush(stdout);
+    }
+    g_tsub_balance_wait_base_s = g_tsub_diag_waitall_s;
+    g_tsub_balance_calls = 0;
+    g_tsub_balance_n_act = 0;
+    g_tsub_balance_b_rows = 0;
+    g_tsub_balance_n_rows = 0;
+    g_tsub_balance_d_rows = 0;
+    g_tsub_balance_halo_s = 0.;
+}
 
 static void gx_stride_free_buf(char *&buf, size_t &cap, int &pinned)
 {
@@ -3819,6 +3897,25 @@ static inline int gx_floor_log2_pos(int k)
     return l;
 }
 } /* anonymous namespace */
+
+void transport_substep_kick_note_window_stats(unsigned long long n_act,
+                                              unsigned long long b_rows,
+                                              unsigned long long n_rows,
+                                              unsigned long long d_rows,
+                                              double halo_fence_s)
+{
+    transport_substep_kick_note_window_stats_impl(n_act, b_rows, n_rows, d_rows, halo_fence_s);
+}
+
+double ghost_refresh_stride_plan_wait_cum_s(void)
+{
+    return ghost_refresh_stride_plan_wait_cum_s_impl();
+}
+
+void ghost_refresh_stride_plan_report_balance_window(void)
+{
+    ghost_refresh_stride_plan_report_balance_window_impl();
+}
 
 void ghost_plan_device_recv_fenced(void)
 {
