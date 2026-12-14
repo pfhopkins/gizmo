@@ -12,7 +12,7 @@ int main()
     {
         double lo = single_star_imf_lower_bound(c[0]);
         printf("RESULT lower bound for %g: %.10g (expected %g)\n", c[0], lo, c[1]);
-        if(fabs(lo - c[1]) > 1e-12 * c[1]) {printf("FAILED lower bound for %g\n", c[0]); fails++;}
+        if(fabs(lo - c[1]) > 1e-12 * c[1]) {printf("NOT MET: lower bound for %g\n", c[0]); fails++;}
     }
     const double m_min = 1000., X = 351.; // a configured lower end above 350; an event of expected stellar mass X [Msun]
     const double lo = single_star_imf_lower_bound(m_min);
@@ -34,8 +34,8 @@ int main()
     const double rel = sum / N / X - 1;
     printf("RESULT m_min %g: events %ld, sub-events per event %ld expected, %ld events differ; draws %.4f..%.4f; mean formed mass / X - 1 = %.2e (bar 4e-3)\n",
            m_min, N, n_expected, bad_count, Mmin, Mmax, rel);
-    if(bad_count) {printf("FAILED sub-event count: %ld events without %ld sub-events\n", bad_count, n_expected); fails++;}
-    if(Mmin < lo || Mmax > SINGLE_STAR_IMF_MASS_MAX) {printf("FAILED draws %g..%g outside [%g, %g]\n", Mmin, Mmax, lo, SINGLE_STAR_IMF_MASS_MAX); fails++;}
-    if(fabs(rel) > 4e-3) {printf("FAILED mean formed mass off X by %.3e\n", rel); fails++;}
+    if(bad_count) {printf("NOT MET: sub-event count: %ld events without %ld sub-events\n", bad_count, n_expected); fails++;}
+    if(Mmin < lo || Mmax > SINGLE_STAR_IMF_MASS_MAX) {printf("NOT MET: draws %g..%g outside [%g, %g]\n", Mmin, Mmax, lo, SINGLE_STAR_IMF_MASS_MAX); fails++;}
+    if(fabs(rel) > 4e-3) {printf("NOT MET: mean formed mass off X by %.3e\n", rel); fails++;}
     return fails ? 1 : 0;
 }

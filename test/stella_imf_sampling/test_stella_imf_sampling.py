@@ -162,5 +162,5 @@ def test_imf_lower_bound(tmp_path):
     assert c.returncode == 0, f"compilation failed:\n{c.stderr}"
     r = subprocess.run([str(exe)], capture_output=True, text=True)
     print(r.stdout)
-    failed = [l for l in r.stdout.splitlines() if l.startswith("FAILED")]
+    failed = [l for l in r.stdout.splitlines() if l.startswith("NOT MET")]
     assert r.returncode == 0 and not failed, "IMF LOWER BOUND: " + "; ".join(failed or [f"exit {r.returncode}"])
