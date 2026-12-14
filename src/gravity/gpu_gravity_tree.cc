@@ -204,11 +204,13 @@ static void *tree_soa_alloc(size_t bytes)
     /* before anything touches it, so the first write already lands where the policy wants */
     gizmo_gpu_place_shared(ptr, bytes, GPU_TREE_STORAGE_PLACEMENT, "Gravity tree mirror");
 #if GPU_TREE_STORAGE_PLACEMENT == GRAV_TREE_PLACEMENT_DEVICE
-    /* Map the full allocation on the execution stream before the first SoA write. */
+    /* Map the full allocation on the execution stream and synchronize before the first SoA write. */
 #if defined(__HIPCC__) && defined(KOKKOS_ENABLE_HIP)
     int device;
+    const hipStream_t stream = Kokkos::DefaultExecutionSpace().hip_stream();
     if(hipGetDevice(&device) != hipSuccess ||
-       hipMemPrefetchAsync(ptr, bytes, device, Kokkos::DefaultExecutionSpace().hip_stream()) != hipSuccess)
+       hipMemPrefetchAsync(ptr, bytes, device, stream) != hipSuccess ||
+       hipStreamSynchronize(stream) != hipSuccess)
     {
         (void) hipGetLastError();
     }
@@ -220,13 +222,14 @@ static void *tree_soa_alloc(size_t bytes)
     }
     else
     {
+        const cudaStream_t stream = Kokkos::DefaultExecutionSpace().cuda_stream();
 #if CUDART_VERSION >= 13000
         const cudaMemLocation location{cudaMemLocationTypeDevice, device};
-        const auto status = cudaMemPrefetchAsync(ptr, bytes, location, 0, Kokkos::DefaultExecutionSpace().cuda_stream());
+        const auto status = cudaMemPrefetchAsync(ptr, bytes, location, 0, stream);
 #else
-        const auto status = cudaMemPrefetchAsync(ptr, bytes, device, Kokkos::DefaultExecutionSpace().cuda_stream());
+        const auto status = cudaMemPrefetchAsync(ptr, bytes, device, stream);
 #endif
-        if(status != cudaSuccess) {(void) cudaGetLastError();}
+        if(status != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess) {(void) cudaGetLastError();}
     }
 #endif
 #endif

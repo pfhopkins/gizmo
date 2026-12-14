@@ -3191,9 +3191,32 @@ static int domain_slide_keep_boundaries(int multipledomains, const int *prev_sta
     fail_reason = 0;
     const int n_segments = multipledomains * NTask;
     const int n_prefix = NTopleaves + 1;
-    nudge_start.assign(prev_start, prev_start + n_segments);
-    nudge_end.assign(prev_end, prev_end + n_segments);
-    nudge_owner.assign(prev_owner, prev_owner + n_segments);
+    /* prev_start/prev_end come from DomainStartList/DomainEndList, which are ordered by
+     * owner slot rather than Peano leaf index. Sort into Peano order so adjacent indices
+     * share a real leaf boundary, then scatter the nudged ranges back to original slots. */
+    std::vector<int> order((size_t) n_segments);
+    for(int s = 0; s < n_segments; s++) {order[(size_t) s] = s;}
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        if(prev_start[a] != prev_start[b]) {return prev_start[a] < prev_start[b];}
+        return a < b;
+    });
+    nudge_start.resize((size_t) n_segments);
+    nudge_end.resize((size_t) n_segments);
+    nudge_owner.resize((size_t) n_segments);
+    for(int i = 0; i < n_segments; i++)
+    {
+        const int orig = order[(size_t) i];
+        nudge_start[(size_t) i] = prev_start[orig];
+        nudge_end[(size_t) i]   = prev_end[orig];
+        nudge_owner[(size_t) i] = prev_owner[orig];
+    }
+    for(int i = 0; i < n_segments; i++)
+    {
+        if(nudge_start[(size_t) i] > nudge_end[(size_t) i]) {fail_reason = 3; return 0;}
+        if(i > 0 && nudge_start[(size_t) i] != nudge_end[(size_t) i - 1] + 1) {fail_reason = 3; return 0;}
+    }
+    if(nudge_start.front() != 0 || nudge_end.back() != NTopleaves - 1) {fail_reason = 3; return 0;}
+    const std::vector<int> orig_ord_end = nudge_end;
 
     std::vector<double> prefix((size_t) n_quantities * (size_t) n_prefix, 0.0);
     std::vector<double> prefix_part((size_t) n_prefix, 0.0), prefix_gas((size_t) n_prefix, 0.0);
@@ -3404,7 +3427,7 @@ static int domain_slide_keep_boundaries(int multipledomains, const int *prev_sta
             if(phase == relaxed_receiver) {relaxed_progress = true;}
         }
     }
-    if(std::equal(nudge_end.begin(), nudge_end.end(), prev_end)) {fail_reason = 1; return 0;}
+    if(std::equal(nudge_end.begin(), nudge_end.end(), orig_ord_end.begin())) {fail_reason = 1; return 0;}
     const double final_peak = peak();
     if(!relaxed_progress && final_peak > 1.0 + 1.0e-12 && final_peak >= initial_peak)
     {
@@ -3417,6 +3440,17 @@ static int domain_slide_keep_boundaries(int multipledomains, const int *prev_sta
         if(s > 0 && nudge_start[(size_t) s] != nudge_end[(size_t) s - 1] + 1) {fail_reason = 3; return 0;}
     }
     if(nudge_start.front() != 0 || nudge_end.back() != NTopleaves - 1) {fail_reason = 3; return 0;}
+    std::vector<int> out_start((size_t) n_segments), out_end((size_t) n_segments), out_owner((size_t) n_segments);
+    for(int i = 0; i < n_segments; i++)
+    {
+        const int orig = order[(size_t) i];
+        out_start[(size_t) orig] = nudge_start[(size_t) i];
+        out_end[(size_t) orig]   = nudge_end[(size_t) i];
+        out_owner[(size_t) orig] = nudge_owner[(size_t) i];
+    }
+    nudge_start.swap(out_start);
+    nudge_end.swap(out_end);
+    nudge_owner.swap(out_owner);
     domain_keep_owners_fill_seg_table(n_segments, nudge_start.data(), nudge_end.data(), n_quantities,
                                       base_quantities, has_subcycle, nudge_seg);
     return 1;
