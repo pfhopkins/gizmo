@@ -31,7 +31,7 @@ template<typename F>
 inline void gizmo_gpu_kernel_launch(const char *tag, int N, F&& f, int batch_start = -1)
 {
     Kokkos::parallel_for(tag, N, std::forward<F>(f));
-    Kokkos::fence();
+    Kokkos::DefaultExecutionSpace().fence();
     gizmo_gpu_check_last_error(tag, N, batch_start);
 }
 
@@ -50,7 +50,7 @@ inline void gizmo_gpu_kernel_launch_host_dynamic(const char *tag, int N, bool us
             Kokkos::parallel_for(tag,
                 Kokkos::RangePolicy<Kokkos::OpenMP, Kokkos::Schedule<Kokkos::Dynamic>>(0, N),
                 std::forward<F>(f));
-            Kokkos::fence();
+            Kokkos::DefaultExecutionSpace().fence();
             gizmo_gpu_check_last_error(tag, N, batch_start);
         } else {
             for(int i = 0; i < N; i++) {f(i);}
@@ -70,7 +70,7 @@ inline int gizmo_gpu_kernel_launch_count(const char *tag, int N, F&& f, int batc
 {
     int total = 0;
     Kokkos::parallel_reduce(tag, N, std::forward<F>(f), total);
-    Kokkos::fence();
+    Kokkos::DefaultExecutionSpace().fence();
     gizmo_gpu_check_last_error(tag, N, batch_start);
     return total;
 }
@@ -101,7 +101,7 @@ inline void gizmo_gpu_team_kernel_launch(const char *tag, int league, int team_s
 {
     Kokkos::TeamPolicy<> policy(league, team_size, 1);
     Kokkos::parallel_for(tag, policy, std::forward<F>(f));
-    Kokkos::fence();
+    Kokkos::DefaultExecutionSpace().fence();
     gizmo_gpu_check_last_error(tag, league, -1);
 }
 
@@ -124,7 +124,7 @@ inline void gizmo_gpu_bounded_team_kernel_launch(const char *tag, int league, in
 {
     Kokkos::TeamPolicy<Kokkos::LaunchBounds<MaxLanes, 1> > policy(league, team_size, 1);
     Kokkos::parallel_for(tag, policy, std::forward<F>(f));
-    Kokkos::fence();
+    Kokkos::DefaultExecutionSpace().fence();
     gizmo_gpu_check_last_error(tag, league, -1);
 }
 
@@ -141,7 +141,7 @@ inline void gizmo_gpu_bounded_team_vec_kernel_launch(const char *tag, int league
 {
     Kokkos::TeamPolicy<Kokkos::LaunchBounds<MaxLanes, 1> > policy(league, team_size, vec_len);
     Kokkos::parallel_for(tag, policy, std::forward<F>(f));
-    Kokkos::fence();
+    Kokkos::DefaultExecutionSpace().fence();
     gizmo_gpu_check_last_error(tag, league, -1);
 }
 
@@ -159,7 +159,7 @@ inline void gizmo_gpu_team_vec_kernel_launch(const char *tag, int league, int te
 {
     Kokkos::TeamPolicy<> policy(league, team_size, vec_len);
     Kokkos::parallel_for(tag, policy, std::forward<F>(f));
-    Kokkos::fence();
+    Kokkos::DefaultExecutionSpace().fence();
     gizmo_gpu_check_last_error(tag, league, -1);
 }
 
@@ -180,7 +180,7 @@ inline void gizmo_gpu_team_kernel_launch(const char *tag, int league, int team_s
     Kokkos::TeamPolicy<> policy(league, team_size, 1);
     policy.set_scratch_size(0, Kokkos::PerTeam(scratch_bytes));
     Kokkos::parallel_for(tag, policy, std::forward<F>(f));
-    Kokkos::fence();
+    Kokkos::DefaultExecutionSpace().fence();
     gizmo_gpu_check_last_error(tag, league, -1);
 }
 
