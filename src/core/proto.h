@@ -2122,7 +2122,7 @@ int hbt_next_catalogue_only_number(double scheduled);
 #define LEDGER_ROW_ENUM(id, name, unit, state) id,
 enum ledger_rows {LEDGER_ROWS(LEDGER_ROW_ENUM) LEDGER_NROWS};
 void ledger_init(void);
-void ledger_add(int row, double x);
+void ledger_add(int row, double x, MyIDType id);
 void ledger_output(void);
 unsigned long long ledger_restart_io(void (*io)(void *, size_t, int), int modus);
 #ifdef OUTPUT_ENERGY_STEP_TRACE
