@@ -1118,7 +1118,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
   DomainTask = (int *) (TopNodes + NTopnodes);
   force_treeallocate(domain_tree_maxnodes(), All.MaxPartExpandable, -1, (UseAllTimeBins == 0) ? force_tree_remembered_foreign_slots() : 0);   /* group finding gets none */
   gizmo_exit_bad_stop_if_requested("domain:treeallocate"); /* drain a tree-alloc UVM OOM (all-rank) before any tree use */
-  reconstruct_timebins();
+  reconstruct_timebins(particles_ordered); /* peano_hilbert_order() leaves P[]/CellP[] hot on host until layout_changed prefetches */
   gpu_particles_arena_invalidate(); /* P[] reordered across ranks; arena stale */
   wakeup_sidecar_invalidate();      /* P[] reindexed across ranks → rebuild WakeupDirty from P[] next scan */
   domain_particle_layout_changed("domain_Decomposition", particles_ordered);
@@ -4201,6 +4201,7 @@ static void domain_move_particle_slots(const std::vector<int> &dst, const std::v
   const int n_moves = (int) dst.size();
   if(n_moves <= 0) {return;}
   const int on_device = gpu_domain_move_records(dst.data(), src.data(), n_moves, with_cells);
+  if(on_device < 0) {return;}  /* post-launch failure already requested controlled stop; do not replay overwritten slots on host */
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_moves))
 #endif
