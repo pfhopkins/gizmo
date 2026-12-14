@@ -15,7 +15,6 @@
 #include "../core/timestep_functions.h"   /* dilation, for the motion bound */
 #include "force_node_drift_sync.h"
 #include "gpu_gravity_tree.h"        /* SoA mirror: vmax coherence for widen-on-open */
-#include "gpu_topology_finalize.h"   /* gpu_tree_node_arrays_on_device */
 #include "gravtree_moment_kernel.h"   /* the shared node-motion arithmetic */
 #include "gravity_box_distance.h"     /* gravity's periodicity, for the box a relocated particle needs */
 #include "../mesh/mode_b_local_walker.h" /* top-leaf map */
@@ -153,126 +152,8 @@ static inline T host_atomic_max_fp(T *addr, T val)
     }
 }
 
-static std::vector<unsigned int>    g_kick_soa_seen;
-static std::vector<int>             g_kick_soa_nodes;
-static std::vector<GpuSoaKickMark>  g_kick_soa_marks;
-static std::vector<GpuKickParticle> g_staged_kick_particles;
-static std::vector<GpuHmaxParticle> g_staged_hmax_particles;
-static unsigned int                 g_kick_soa_gen    = 0u;
-static int                          g_kick_soa_count  = 0;
-static int                          g_kick_soa_base   = 0;
-static int                          g_kick_soa_cap    = 0;
-static int                          g_kick_soa_active = 0;
-
-static inline bool kick_soa_batch_record_atomic(int no)
-{
-    if(!g_kick_soa_active) {return false;}
-    const int k = no - g_kick_soa_base;
-    if(k < 0 || k >= g_kick_soa_cap) {return false;}
-    const unsigned int gen = g_kick_soa_gen;
-    unsigned int *seen = g_kick_soa_seen.data();
-    if(__atomic_load_n(&seen[k], __ATOMIC_RELAXED) == gen) {return true;}
-    if(__atomic_exchange_n(&seen[k], gen, __ATOMIC_RELAXED) == gen) {return true;}
-    const int slot = __atomic_fetch_add(&g_kick_soa_count, 1, __ATOMIC_RELAXED);
-    if(slot < g_kick_soa_cap) {
-        g_kick_soa_nodes[(size_t) slot] = no;
-        return true;
-    }
-    return false;
-}
-
-static inline void force_soa_mark_kick_direct(int no, MyFloat vmax_aos)
-{
-    struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
-    if(!soa) {return;}
-    const int k = gpu_gravity_tree_mirror_slot(no);
-    if(k < 0) {return;}
-    if(soa->vmax && soa->vmax[k] < (MyGravFloat) vmax_aos) {soa->vmax[k] = (MyGravFloat) vmax_aos;}
-    if(soa->bitflags)
-    {
-        const unsigned int bit = (1u << BITFLAG_NODEHASBEENKICKED);
-        if((soa->bitflags[k] & bit) == 0u) {soa->bitflags[k] |= bit;}
-    }
-}
-
-static void kick_soa_batch_begin(void)
-{
-    g_kick_soa_active = 0;
-    g_kick_soa_count  = 0;
-    if(!gpu_domain_device_storage_active() || gpu_tree_node_arrays_on_device()) {return;}
-    struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
-    if(!soa || (!soa->vmax && !soa->bitflags)) {return;}
-    const int soa_cap = gpu_gravity_tree_capacity();
-    int cap = (MaxNodes > 0) ? MaxNodes : 0;
-    if(cap > soa_cap) {cap = soa_cap;}
-    if(cap <= 0) {return;}
-    try {
-        if((int) g_kick_soa_seen.size() < cap) {
-            g_kick_soa_seen.assign((size_t) cap, 0u);
-            g_kick_soa_gen = 0u;
-        }
-        if((int) g_kick_soa_nodes.size() < cap) {
-            g_kick_soa_nodes.resize((size_t) cap);
-        }
-    } catch(const std::bad_alloc &) {
-        g_kick_soa_active = 0;
-        return;
-    }
-    g_kick_soa_gen++;
-    if(g_kick_soa_gen == 0u) {
-        std::fill(g_kick_soa_seen.begin(), g_kick_soa_seen.end(), 0u);
-        g_kick_soa_gen = 1u;
-    }
-    g_kick_soa_base   = All.TreeNodeIndexBase;
-    g_kick_soa_cap    = cap;
-    g_kick_soa_active = 1;
-}
-
-static void kick_soa_batch_flush(void)
-{
-    if(!g_kick_soa_active) {return;}
-    g_kick_soa_active = 0;
-    int n = g_kick_soa_count;
-    if(n > g_kick_soa_cap) {n = g_kick_soa_cap;}
-    if(n <= 0) {return;}
-    const int base = g_kick_soa_base;
-    const int *nodes = g_kick_soa_nodes.data();
-    static constexpr int KICK_SOA_GPU_FLUSH_MIN = 64;
-    if(n >= KICK_SOA_GPU_FLUSH_MIN) {
-        bool packed = false;
-        try {
-            if((int) g_kick_soa_marks.size() < n) {g_kick_soa_marks.resize((size_t) n);}
-            packed = true;
-        } catch(const std::bad_alloc &) {
-            packed = false;
-        }
-        if(packed) {
-            GpuSoaKickMark *marks = g_kick_soa_marks.data();
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(n >= 4096)
-#endif
-            for(int q = 0; q < n; q++) {
-                const int no = nodes[q];
-                marks[q].slot = no - base;
-                marks[q].vmax = (MyGravFloat) Extnodes[no].vmax;
-            }
-            if(gpu_soa_apply_kick_marks(marks, n)) {return;}
-        }
-    }
-    for(int q = 0; q < n; q++) {
-        const int no = nodes[q];
-        force_soa_mark_kick_direct(no, Extnodes[no].vmax);
-    }
-}
-
-struct KickSoaBatchGuard {
-    KickSoaBatchGuard() {kick_soa_batch_begin();}
-    ~KickSoaBatchGuard() {kick_soa_batch_flush();}
-};
-
 static inline void force_soa_mark_kick_atomic(int no, MyFloat vmax_aos)
 {
-    if(kick_soa_batch_record_atomic(no)) {return;}
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
     if(!soa) {return;}
     const int k = gpu_gravity_tree_mirror_slot(no);
@@ -337,25 +218,8 @@ static void force_update_tree_local_host_omp(int domain_list_cap)
         }
     }
     /* Phase 2: accumulate particle momentum kicks upward in parallel with lock-free atomics,
-     * mirroring gpu_force_update.cc and force_kick_node() field for field. On discrete HBM builds,
-     * gather {dp, vmax, type} and zero P[i].dp in one GPU pass so host threads do not XNACK-fault
-     * HBM P[]/CellP[]. Track touched nodes per thread when ModeBHostTreeView is active so
-     * post-barrier sync stays race-free. */
-    const GpuKickParticle *kicks = nullptr;
-#ifndef RT_SEPARATELY_TRACK_LUMPOS
-    if(gpu_domain_device_storage_active() && n_act >= 256) {
-        try {
-            if((int) g_staged_kick_particles.size() < n_act) {
-                g_staged_kick_particles.resize((size_t) n_act);
-            }
-            if(gpu_kick_gather_and_zero_particles(g_staged_kick_particles.data(), n_act)) {
-                kicks = g_staged_kick_particles.data();
-            }
-        } catch(const std::bad_alloc &) {
-            kicks = nullptr;
-        }
-    }
-#endif
+     * mirroring gpu_force_update.cc and force_kick_node() field for field. Track touched nodes
+     * per thread when ModeBHostTreeView is active so post-barrier sync stays race-free. */
     int max_t = 1;
 #ifdef _OPENMP
     if(threaded) {max_t = omp_get_max_threads(); if(max_t < 1) {max_t = 1;}}
@@ -380,32 +244,19 @@ static void force_update_tree_local_host_omp(int domain_list_cap)
         for(int idx = 0; idx < n_act; idx++)
         {
             const int i = ActiveParticleList[idx];
-            Vec3<MyDouble> dp;
-            MyFloat vmax;
-            int ptype;
-            if(kicks) {
-                dp[0] = (MyDouble) kicks[idx].dp[0];
-                dp[1] = (MyDouble) kicks[idx].dp[1];
-                dp[2] = (MyDouble) kicks[idx].dp[2];
-                vmax  = kicks[idx].vmax;
-                ptype = kicks[idx].type;
-            } else {
-                dp = P[i].dp;
-                P[i].dp = {};
-                vmax  = (MyFloat) particle_motion_speed_bound(i, P, CellP);
-                ptype = P[i].Type;
-            }
-            (void) ptype;
+            const Vec3<MyDouble> dp = P[i].dp;
+            P[i].dp = {};
 #ifdef RT_SEPARATELY_TRACK_LUMPOS
             double lum[N_RT_FREQ_BINS];
             const Vec3<MyDouble> rt_source_lum_dp = rt_get_source_luminosity(i, -1, lum, P, CellP) ? dp : Vec3<MyDouble>{};
 #endif
 #ifdef DM_SCALARFIELD_SCREENING
-            const Vec3<MyDouble> dp_dm = (ptype != 0) ? dp : Vec3<MyDouble>{};
+            const Vec3<MyDouble> dp_dm = (P[i].Type != 0) ? dp : Vec3<MyDouble>{};
 #endif
 #ifdef SINK_NODE_MOTION_TRACKED
-            const Vec3<MyDouble> sink_dp = (ptype == SPECIAL_POINT_TYPE_FOR_NODE_DISTANCES) ? dp : Vec3<MyDouble>{};
+            const Vec3<MyDouble> sink_dp = (P[i].Type == SPECIAL_POINT_TYPE_FOR_NODE_DISTANCES) ? dp : Vec3<MyDouble>{};
 #endif
+            const MyFloat vmax = (MyFloat) particle_motion_speed_bound(i, P, CellP);
             int no = father_host[i];
             while(no >= 0)
             {
@@ -493,8 +344,6 @@ void force_update_tree(void)
     else
     {
         PRINT_STATUS("Kick-subroutine will prepare for dynamic update of tree");
-        KickSoaBatchGuard kick_soa_guard;
-        (void) kick_soa_guard;
         GlobFlag++;
         DomainNumChanged = 0;
         const int domain_list_cap = (NTopnodes > NTopleaves) ? NTopnodes : NTopleaves;
@@ -572,8 +421,11 @@ static inline void force_soa_raise_len(int no, MyFloat len_aos)
  * impulse to read, and the node's kick time was not stamped. */
 static inline void force_soa_mark_kick(int no, MyFloat vmax_aos)
 {
-    if(kick_soa_batch_record_atomic(no)) {return;}
-    force_soa_mark_kick_direct(no, vmax_aos);
+    const int k = force_soa_raise_vmax(no, vmax_aos);
+    struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
+    if(k < 0 || !soa->bitflags) {return;}
+    const unsigned int bit = (1u << BITFLAG_NODEHASBEENKICKED);
+    if((soa->bitflags[k] & bit) == 0u) {soa->bitflags[k] |= bit;}
 }
 
 void force_kick_node(int i, Vec3<MyDouble>& dp)
@@ -1726,19 +1578,13 @@ static void force_update_hmax_local_host(const ModeBTopleafMap **topleaf_map_out
   const int n_act_hmax = (int) ActiveParticleList.size();
   /* With a lazy host tree, keep the two ancestor walks on the host and fetch
    * the radii in one pass over the HBM particles. */
+  std::unique_ptr<GpuHmaxParticle[]> staged_particles;
   const GpuHmaxParticle *particles = nullptr;
-  if(gpu_domain_device_storage_active() && n_act_hmax >= 256)
+  if(gpu_domain_takes(n_act_hmax))
     {
-      try {
-        if((int) g_staged_hmax_particles.size() < n_act_hmax) {
-            g_staged_hmax_particles.resize((size_t) n_act_hmax);
-        }
-        if(gpu_hmax_gather_particles(g_staged_hmax_particles.data(), n_act_hmax)) {
-            particles = g_staged_hmax_particles.data();
-        }
-      } catch(const std::bad_alloc &) {
-        particles = nullptr;
-      }
+      staged_particles.reset(new(std::nothrow) GpuHmaxParticle[n_act_hmax]);
+      if(staged_particles && gpu_hmax_gather_particles(staged_particles.get(), n_act_hmax))
+        {particles = staged_particles.get();}
     }
   const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
   const int *hfath = (hv && hv->father) ? hv->father : Father;
