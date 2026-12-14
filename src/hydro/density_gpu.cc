@@ -4507,8 +4507,6 @@ int transport_level_gpu_begin(const int *active, const int64_t *offsets, const i
     scratch += tdt_bytes;
     g_level_device.need = (int *)scratch;
     scratch += need_bytes;
-    g_level_device.next_stride = (int *)scratch;
-    scratch += row_int;
     if(sends > 0) {g_level_device.send_slots = (int *)scratch;}
     scratch += send_bytes;
     if(export_bytes) {g_level_device.next_stride = (int *)scratch; g_level_device.halo = g_level_device.next_stride;}
