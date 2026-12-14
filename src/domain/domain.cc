@@ -1,6 +1,7 @@
 #include <mpi.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 #include <math.h>
 #include <algorithm>
@@ -23,6 +24,11 @@
 #include "../gravity/gpu_peano_walk.h"
 #include "../mesh/source_reach_map.h"   /* off from here to the next tree build */
 #include "../mesh/mode_b_local_walker.h" /* invalidate host-DRAM Mode-B mirror before repartition */
+
+/* Wave 37B's fused non-CHIMES migration slabs are kept private to the domain
+ * implementation so the public prototype header remains unchanged. */
+extern int gpu_domain_acquire_pinned_fused_host(size_t send_bytes, size_t recv_bytes,
+                                                char **send_out, char **recv_out);
 
 struct DomainExchangePrefetchInfo
 {
@@ -693,12 +699,13 @@ static unsigned long long domain_keep_owners_diag_fresh = 0ULL;
 static unsigned long long domain_keep_owners_diag_prev_kept = 0ULL;
 static unsigned long long domain_keep_owners_diag_cand2_infeas = 0ULL;
 static unsigned long long domain_keep_owners_diag_cand2_move15 = 0ULL;
+static int domain_keep_owners_diag_last_winner = 0;
 struct DomainPhaseDiag {
     double prep = 0, cost = 0, toptree = 0, sumcost = 0, split = 0, exch = 0, post_ph = 0;
     double exch_alloc = 0, exch_pack = 0, exch_comp = 0, exch_mpi = 0, exch_post = 0;
     double post_tree = 0, post_pref = 0, post_tb = 0, post_lay = 0;
     unsigned long long pin_hits = 0, pin_fallbacks = 0;
-    double total_mig_mb = 0;
+    double total_mig_mb = 0, cand1_mig_mb = 0, cand2_mig_mb = 0;
 };
 static DomainPhaseDiag g_domain_phase_diag;
 static int g_domain_assign_stopped_early = 0;
@@ -1529,6 +1536,9 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     if(!flag_exports_on_device) {light_host_touched_particles = 1;}
     domain_flagged_bytes_valid = 1;
     g_domain_phase_diag.total_mig_mb += (double) domain_flagged_export_bytes / 1.0e6;
+    if(domain_keep_owners_diag_last_winner == 1) {g_domain_phase_diag.cand1_mig_mb += (double) domain_flagged_export_bytes / 1.0e6;}
+    if(domain_keep_owners_diag_last_winner == 2) {g_domain_phase_diag.cand2_mig_mb += (double) domain_flagged_export_bytes / 1.0e6;}
+    domain_keep_owners_diag_last_winner = 0;
 
     /* exchange particles */
     int ret; size_t exchange_limit;
@@ -3012,6 +3022,7 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
     const int n_quantities = domain_keep_owners_num_quantities(&has_subcycle, &base_quantities);
     domain_keep_owners_diag_calls++;
     auto report_domain_keep_diag = [&](int winner, int prev_kept) {
+        domain_keep_owners_diag_last_winner = (prev_kept || winner < 1 || winner > 3) ? 0 : winner;
         if(prev_kept) {domain_keep_owners_diag_prev_kept++;}
         else if(winner == 1) {domain_keep_owners_diag_cand1++;}
         else if(winner == 2) {domain_keep_owners_diag_cand2++;}
@@ -3019,13 +3030,14 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
         else {domain_keep_owners_diag_fresh++;}
         if(ThisTask == 0 && (domain_keep_owners_diag_calls % 20ULL) == 0ULL)
         {
-            printf("..domain_keep (rank0, cum): calls=%llu cand1=%llu cand2=%llu cand3=%llu fresh=%llu prev_kept=%llu prep=%.3f cost=%.3f toptree=%.3f sumcost=%.3f split=%.3f exch=%.3f post_ph=%.3f cand2_infeas=%llu cand2_move15=%llu total_mig_MB=%.3f\n",
+            printf("..domain_keep (rank0, cum): calls=%llu cand1=%llu cand2=%llu cand3=%llu fresh=%llu prev_kept=%llu prep=%.3f cost=%.3f toptree=%.3f sumcost=%.3f split=%.3f exch=%.3f post_ph=%.3f cand2_infeas=%llu cand2_move15=%llu total_mig_MB=%.3f cand1_mig_MB=%.3f cand2_mig_MB=%.3f\n",
                    domain_keep_owners_diag_calls, domain_keep_owners_diag_cand1, domain_keep_owners_diag_cand2,
                    domain_keep_owners_diag_cand3, domain_keep_owners_diag_fresh, domain_keep_owners_diag_prev_kept,
                    g_domain_phase_diag.prep, g_domain_phase_diag.cost, g_domain_phase_diag.toptree,
                    g_domain_phase_diag.sumcost, g_domain_phase_diag.split, g_domain_phase_diag.exch,
                    g_domain_phase_diag.post_ph, domain_keep_owners_diag_cand2_infeas,
-                   domain_keep_owners_diag_cand2_move15, g_domain_phase_diag.total_mig_mb);
+                   domain_keep_owners_diag_cand2_move15, g_domain_phase_diag.total_mig_mb,
+                   g_domain_phase_diag.cand1_mig_mb, g_domain_phase_diag.cand2_mig_mb);
             printf("..domain_exch split (rank0, cum s): alloc=%.3f pack=%.3f comp=%.3f mpi=%.3f post=%.3f pin_ok=%llu pin_fb=%llu | post_tree=%.3f post_pref=%.3f post_tb=%.3f post_lay=%.3f\n",
                    g_domain_phase_diag.exch_alloc, g_domain_phase_diag.exch_pack, g_domain_phase_diag.exch_comp,
                    g_domain_phase_diag.exch_mpi, g_domain_phase_diag.exch_post, g_domain_phase_diag.pin_hits,
@@ -5053,7 +5065,117 @@ static void domain_exchange_with_prefetch(DomainExchangePrefetchInfo *prefetch_i
 
 #if !defined(CHIMES)
   const unsigned long long cap_min = s_exch_cap_min;
-  if(!any_staged)
+  int fused_done = 0;
+  std::vector<size_t> fused_send_off((size_t) NTask, 0), fused_recv_off((size_t) NTask, 0);
+  char *fused_send = NULL, *fused_recv = NULL;
+  auto fused_bytes = [](long ng, long no) -> size_t {
+      if(ng < 0 || no < 0) {return SIZE_MAX;}
+      const size_t g = (size_t) ng, o = (size_t) no;
+      const size_t p = sizeof(struct particle_data), c = sizeof(struct gas_cell_data), k = sizeof(peanokey);
+      if(g > (SIZE_MAX / (p + c + k)) || o > (SIZE_MAX / (p + k))) {return SIZE_MAX;}
+      return g * (p + c + k) + o * (p + k);
+  };
+  size_t fused_send_bytes = 0, fused_recv_bytes = 0;
+  int fused_local_ok = (!any_staged) ? 1 : 0;
+  for(int r = 0; fused_local_ok && r < NTask; r++)
+    {
+      if(r == ThisTask) {continue;}
+      const size_t sb = fused_bytes(count_gas[r], count[r]);
+      const size_t rb = fused_bytes(count_recv_gas[r], count_recv[r]);
+      if(sb == SIZE_MAX || rb == SIZE_MAX || sb > (size_t) INT_MAX || rb > (size_t) INT_MAX
+         || sb > (size_t) cap_min || rb > (size_t) cap_min) {fused_local_ok = 0; break;}
+      fused_send_off[(size_t) r] = fused_send_bytes;
+      fused_recv_off[(size_t) r] = fused_recv_bytes;
+      if(fused_send_bytes > SIZE_MAX - sb || fused_recv_bytes > SIZE_MAX - rb) {fused_local_ok = 0; break;}
+      fused_send_bytes += sb;
+      fused_recv_bytes += rb;
+    }
+  const int shift_window = (NTask <= 2048) ? NTask : 256;
+  std::vector<MPI_Request> reqs;
+  if(fused_local_ok)
+    {
+      try {reqs.reserve((size_t) 2 * (size_t) shift_window);}
+      catch(const std::bad_alloc &) {fused_local_ok = 0;}
+    }
+  if(fused_local_ok && !gpu_domain_acquire_pinned_fused_host(fused_send_bytes, fused_recv_bytes,
+                                                             &fused_send, &fused_recv))
+    {
+      fused_local_ok = 0;
+    }
+  int fused_global_ok = 0;
+  MPI_Allreduce(&fused_local_ok, &fused_global_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  if(fused_global_ok)
+    {
+      /* The five records for each peer are laid out consecutively.  This is a
+       * host-side wire pack after the existing contiguous device-to-pinned
+       * record pack; every MPI peer now sees one byte message and one wait. */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(NTask > 8)
+#endif
+      for(int dst = 0; dst < NTask; dst++)
+        {
+          if(dst == ThisTask) {continue;}
+          char *b = fused_send + fused_send_off[(size_t) dst];
+          const size_t gp = (size_t) count_gas[dst] * sizeof(struct particle_data);
+          const size_t gc = (size_t) count_gas[dst] * sizeof(struct gas_cell_data);
+          const size_t gk = (size_t) count_gas[dst] * sizeof(peanokey);
+          const size_t op = (size_t) count[dst] * sizeof(struct particle_data);
+          const size_t ok = (size_t) count[dst] * sizeof(peanokey);
+          if(gp) {memcpy(b, sendPart + offset_gas[dst], gp); b += gp;}
+          if(gc) {memcpy(b, sendGas + offset_gas[dst], gc); b += gc;}
+          if(gk) {memcpy(b, keyBuf + offset_gas[dst], gk); b += gk;}
+          if(op) {memcpy(b, sendPart + offset[dst], op); b += op;}
+          if(ok) {memcpy(b, keyBuf + offset[dst], ok);}
+        }
+
+      for(int s0 = 1; s0 < NTask; s0 += shift_window)
+        {
+          const int s1 = (s0 + shift_window < NTask) ? (s0 + shift_window) : NTask;
+          reqs.clear();
+          for(int sh = s0; sh < s1; sh++)
+            {
+              const int src = (ThisTask - sh + NTask) % NTask;
+              const size_t rb = fused_bytes(count_recv_gas[src], count_recv[src]);
+              if(rb > 0) {
+                  reqs.push_back(MPI_REQUEST_NULL);
+                  MPI_Irecv(fused_recv + fused_recv_off[(size_t) src], (int) rb, MPI_BYTE, src,
+                            TAG_PDATA, MPI_COMM_WORLD, &reqs.back());
+              }
+            }
+          for(int sh = s0; sh < s1; sh++)
+            {
+              const int dst = (ThisTask + sh) % NTask;
+              const size_t sb = fused_bytes(count_gas[dst], count[dst]);
+              if(sb > 0) {
+                  reqs.push_back(MPI_REQUEST_NULL);
+                  MPI_Isend(fused_send + fused_send_off[(size_t) dst], (int) sb, MPI_BYTE, dst,
+                            TAG_PDATA, MPI_COMM_WORLD, &reqs.back());
+              }
+            }
+          if(!reqs.empty()) {MPI_Waitall((int) reqs.size(), reqs.data(), MPI_STATUSES_IGNORE);}
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(s1 - s0 > 8)
+#endif
+          for(int sh = s0; sh < s1; sh++)
+            {
+              const int src = (ThisTask - sh + NTask) % NTask;
+              char *b = fused_recv + fused_recv_off[(size_t) src];
+              const size_t gp = (size_t) count_recv_gas[src] * sizeof(struct particle_data);
+              const size_t gc = (size_t) count_recv_gas[src] * sizeof(struct gas_cell_data);
+              const size_t gk = (size_t) count_recv_gas[src] * sizeof(peanokey);
+              const size_t op = (size_t) count_recv[src] * sizeof(struct particle_data);
+              const size_t ok = (size_t) count_recv[src] * sizeof(peanokey);
+              if(gp) {memcpy(P + offset_recv_gas[src], b, gp); b += gp;}
+              if(gc) {memcpy(CellP + offset_recv_gas[src], b, gc); b += gc;}
+              if(gk) {memcpy(Key + offset_recv_gas[src], b, gk); b += gk;}
+              if(op) {memcpy(P + offset_recv[src], b, op); b += op;}
+              if(ok) {memcpy(Key + offset_recv[src], b, ok);}
+            }
+        }
+      fused_done = 1;
+    }
+  if(!fused_done && !any_staged)
     {
       /* Bounded-window non-blocking peer exchange: symmetric shift windows overlap up to
        * shift_window partner transfers concurrently while preserving exact tag/peer matching. Any rare
@@ -5163,7 +5285,7 @@ static void domain_exchange_with_prefetch(DomainExchangePrefetchInfo *prefetch_i
             }
         }
     }
-  else
+  else if(!fused_done)
 #endif
   for(ngrp = 1; ngrp < (1 << PTask); ngrp++)
     {

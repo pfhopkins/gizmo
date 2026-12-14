@@ -61,6 +61,12 @@
 #include "../core/transport_subcycle.h"
 #endif
 
+#ifdef TRANSPORT_SUBCYCLE
+extern "C" int transport_substep_kick_two_stream_active(void);
+extern "C" const Kokkos::DefaultExecutionSpace *transport_substep_kick_two_stream_h(void);
+extern "C" void transport_substep_kick_two_stream_drain(void);
+#endif
+
 
 /* TILE_PERIODIC_X/Y/Z defined in sfc_tiles.h (included via gpu_neighbor_list.h) */
 
@@ -387,7 +393,7 @@ static const std::string g_substep_cached_fence_lbl("hydro_substep_cached_compac
 static const std::string g_substep_out_dl_lbl("hydro_substep_out_dl");
 #ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
 extern int  transport_substep_kick_hbm_is_active(void);
-extern void transport_substep_kick_hbm_copy_warn_async(void);
+extern void transport_substep_kick_hbm_copy_warn_async(const Kokkos::DefaultExecutionSpace * = nullptr);
 extern int  transport_substep_kick_hbm_check_warn_fenced(void);
 static std::string g_substep_flush_gh_err_lbl;
 static std::string g_substep_flush_gh_reuse_lbl;
@@ -3173,7 +3179,8 @@ int hydro_substep_dev_cache_unpack_ghosts_device(const int *d_slots, const char 
     if(n == -2) {
         /* Drain any prior async device unpack reading d_recv_buf before MPI_Irecv overwrites it. */
         if(g_substep_dev_recv_inflight) {
-            Kokkos::DefaultExecutionSpace exec;
+            const Kokkos::DefaultExecutionSpace *h = transport_substep_kick_two_stream_h();
+            Kokkos::DefaultExecutionSpace exec = h ? *h : Kokkos::DefaultExecutionSpace();
             try {
                 exec.fence(g_substep_drain_gh_dev_lbl);
             } catch(...) {
@@ -3219,7 +3226,8 @@ int hydro_substep_dev_cache_unpack_ghosts_device(const int *d_slots, const char 
             return 0;
         }
     }
-    Kokkos::DefaultExecutionSpace exec;
+    const Kokkos::DefaultExecutionSpace *h = transport_substep_kick_two_stream_h();
+    Kokkos::DefaultExecutionSpace exec = h ? *h : Kokkos::DefaultExecutionSpace();
     struct transport_substep_cell_compact *cells = g_substep_dev_cells;
     const struct transport_substep_direct_ghost_wire_rec *d_wire =
         (const struct transport_substep_direct_ghost_wire_rec *)d_buf;

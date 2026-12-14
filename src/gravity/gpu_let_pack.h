@@ -24,84 +24,6 @@ struct LETClusterWire;
 struct LETOrphanRecord;
 struct LETSubtreeHeader;
 
-struct GpuLetOpenNode {
-    double cen[3];
-    double com[3];
-    double len;
-    double mass;
-    double soft;
-    int n_sink;
-    unsigned int bitflags;
-    long n_part;
-    int sibling;
-    int nextnode;
-    int leaf_tag;
-    int leaf_type;
-    double leaf_ags_zeta;
-    double leaf_force_softening;
-};
-
-#if TREE_LEAF_BUCKET_SIZE > 1
-/* Fixed-size, host-safe description of a multi-particle leaf bucket. */
-struct GpuLetBucketNode {
-    double cen[3], com[3], len, mass, soft;
-    int n_sink, parent_no, sib_terminator, boundary, n_members;
-    int members[TREE_LEAF_BUCKET_SIZE];
-};
-#endif
-
-struct GpuLetPreEncodedTable {
-    int num_part;
-    int num_nodes;
-    int particle_slots;
-    int node_base;
-    uint64_t total_particle_bytes;
-    uint64_t total_node_bytes;
-#if TREE_LEAF_BUCKET_SIZE > 1
-    int num_buckets;
-    uint64_t total_bucket_bytes;
-    int *p_bucket_idx;
-    struct GpuLetBucketNode *buckets;
-    unsigned char *b_kind;
-    uint64_t *b_off;
-    unsigned char *b_bytes;
-#endif
-
-    unsigned char *p_kind;
-    uint64_t *p_off;
-    unsigned char *p_bytes;
-
-    unsigned char *n_kind;
-    uint64_t *n_off;
-    unsigned char *n_bytes;
-    struct GpuLetOpenNode *open_nodes;
-
-    const int *own_topleaves;
-    int n_own;
-    const int *domain_node_index;
-    int n_topleaves;
-    const int *nextnode;
-    int nextnode_len;
-    int max_nodes;
-    int max_foreign_nodes;
-    int this_task;
-    double err_tol_theta;
-    double err_tol_theta_sq;
-    double err_tol_force_acc_global;
-    double box_size[3];
-    double box_half[3];
-    int periodic_flag;
-    int leaf_tag_node;
-    int leaf_tag_real_leaf;
-    int leaf_tag_truncated;
-    int leaf_tag_unshippable;
-
-    int kind_size[5];
-    int kind_sib_off[5];
-    int kind_next_off[5];
-    int full_tag_off;
-};
-
 /* Cover-tree BVH node (shared SSOT layout between host let_pack.cc and device
  * gpu_let_pack.cc).  Carries both box geometry (center/half-widths) and conservative
  * per-subtree target opening scalar bounds. */
@@ -112,21 +34,6 @@ struct LETCoverNode {
     double aold_min;                /* min_OldAcc scaled by All.ErrTolForceAcc */
     double min_soft;                /* node-softening open: min over subtree */
     int    has_sink;                /* sink-direct: OR over subtree */
-};
-
-struct GpuLetDestCover {
-    int ntask;
-    int total_cover_nodes;
-    struct LETCoverNode *cover;
-    int *cover_off;
-    int *cover_cnt;
-    double *rcut;
-    double *rcut2;
-    double *err_tol_force_acc;
-    double *periodic_half;
-    double *cover_half_limit;
-    int *is_first_step;
-    unsigned char *cover_bounds_enabled;
 };
 
 /* Bit-exact IEEE-754 binary64 octave extraction (zero transcendentals, zero libm log2
@@ -196,23 +103,6 @@ int gpu_let_compute_local_payload(struct LETPerRankPayload *out,
                                   int *orphans_n_out,
                                   long long *unbucketable_out,
                                   long long *unbucketable_first_id_out);
-
-int gpu_let_pack_all_destinations(
-    const struct GpuLetPreEncodedTable *local,
-    const struct GpuLetDestCover *dest,
-    unsigned char **send_per_rank,
-    unsigned char **send_kinds_per_rank,
-    size_t *send_payload_bytes,
-    int *send_count,
-    int *send_units,
-    struct LETSubtreeHeader **send_hdr_per_rank,
-    int *send_hdr_count,
-    long long *open_evals,
-    long long leaf_counts[4]);
-
-const char *gpu_let_pack_last_reason(void);
-
-void gpu_let_pack_release(void);
 
 #ifdef __cplusplus
 }

@@ -84,6 +84,7 @@ extern int  transport_substep_kick_hbm_prepare(struct particle_data *, struct ga
 extern int  transport_substep_kick_hbm_run(struct particle_data *, struct gas_cell_data *, int, double, struct transport_level_rows, int, int, int overlap_c_max = -1);
 extern int  transport_substep_kick_prepare_round(int, int, int, const struct transport_substep_pair_geom *, int64_t);
 extern int  transport_substep_kick_hbm_flush_and_release(struct particle_data *, struct gas_cell_data *);
+extern "C" void transport_substep_kick_two_stream_drain(void);
 extern int  transport_substep_kick_hbm_try_pack_ghost(int, char *, size_t);
 extern void transport_substep_kick_hbm_ensure_host_export(void);
 
@@ -2002,6 +2003,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
 #endif
     if(transport_sub > 0 && later_ok) {substep_mode = HYDRO_PAIR_SUBSTEP_LATER;}
     else if(transport_sub > 0) {
+        transport_substep_kick_two_stream_drain();
         if(!hydro_substep_dev_cache_flush_ghosts_to_host(CellP, ghost_get_num_local(), ghost_get_num_ghosts())) {g_transport_substep_flush_failed = 1;}
         if(!transport_substep_kick_hbm_flush_and_release(P, CellP)) {g_transport_substep_flush_failed = 1;}
         hydro_substep_dev_cache_release();
@@ -2088,6 +2090,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
             }
         }
         if(substep_mode == HYDRO_PAIR_SUBSTEP_LATER) {
+            transport_substep_kick_two_stream_drain();
             const int n_grad_dirty =
 #ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
                 n_rows_grad;
