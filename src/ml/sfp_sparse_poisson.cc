@@ -59,9 +59,11 @@ constexpr int    SPP_N_HOLD        = 8;
 constexpr int    SPP_N_ANCH        = SPP_N_FIT + SPP_N_HOLD;
 constexpr int    SPP_HALO_N_FIT    = 96;
 constexpr int    SPP_HALO_N_HOLD   = 32;
+#if !SPP_SHADOW_ONLY && !defined(ADAPTIVE_TREEFORCE_UPDATE) && !defined(COMPUTE_JERK_IN_GRAVTREE)
 constexpr int    SPP_HALO_N_ANCH   = SPP_HALO_N_FIT + SPP_HALO_N_HOLD;
 constexpr int    SPP_HALO_MIN_POP  = 256;
 constexpr int    SPP_HALO_MAX_CLUST = 4;
+#endif
 constexpr int    SPP_N_PARAMS      = 19;    /* curl-free degree 1..3 potential psi(u) */
 constexpr int    SPP_MIN_POP       = 64;    /* minimum active targets per sparse cube */
 constexpr int    SPP_GAS_AGS_MIN_POP = 48;  /* minimum active adaptive-gas cells per L0(2h) cube (32 anch + >=16 saved) */
@@ -532,7 +534,9 @@ static long long g_atfu_seen = 0;
 #endif
 static double    g_halo_acc_ema = 1.0;
 static long long g_halo_seen = 0;
+#if !SPP_SHADOW_ONLY && !defined(ADAPTIVE_TREEFORCE_UPDATE) && !defined(COMPUTE_JERK_IN_GRAVTREE)
 static long long g_halo_skip_calls = 0;
+#endif
 static double   *g_spp_drift_table_dev = nullptr;
 
 static bool spp_throttle_step(long long n_cand, int throttle_min_cand, bool l0_hot)

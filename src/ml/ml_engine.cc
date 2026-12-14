@@ -1374,7 +1374,7 @@ static bool ml_engine_submit_async_train_impl(int slot_id,
     const double a0x = a0[0], a0y = a0[1], a0z = a0[2];
     const double huber_delta = 1.0;
     const double weight_decay = 1.0e-5;
-    const double beta1 = 0.9, beta2 = 0.999, eps = 1.0e-8;
+    const double beta1 = 0.9, beta2 = 0.999;
     const double inv_ntr = 1.0 / (double)n_train;
     const int load_buf   = continue_weights ? init_from_buf : dst_buf;
     const int reset_adam = keep_adam ? 0 : 1;
@@ -1676,7 +1676,7 @@ static bool ml_engine_submit_async_vector_impl(int vec_slot, int d_in, int d_out
 
     const double huber_delta = 1.0;
     const double weight_decay = 1.0e-5;
-    const double beta1 = 0.9, beta2 = 0.999, eps = 1.0e-8;
+    const double beta1 = 0.9, beta2 = 0.999;
     const double inv_ntr = 1.0 / (double)n_train;
     const int load_buf   = continue_weights ? init_from_buf : dst_buf;
     const int reset_adam = keep_adam ? 0 : 1;
