@@ -953,8 +953,7 @@ let_build_attempt:
         gizmo_exit_bad_stop_if_requested("treebuild:before_publish");
         g_force_treebuild_generation++;   /* topology + Father[] + node structure changed: before the map build, which reads the top-leaf map cached per generation */
         if(!not_whole_tree_any && pseudo_ok) {
-            t_pub_part = my_second(); /* Mode-B host tree is built lazily on host fallback. */
-            g_pub_modeb_s += timediff(t_pub_part, my_second());
+            t_pub_part = my_second(); mode_b_host_tree_build(); g_pub_modeb_s += timediff(t_pub_part, my_second());
         }
         t_pub_part = my_second();
         source_reach_map_build(!not_whole_tree_any && pseudo_ok);   /* closes the prior tree's gate account and arms the deferred post-density build */
@@ -5946,6 +5945,7 @@ void force_refresh_node_moments(void)
             if(gpu_scatter_pseudo_to_soa() != 0)     {endrun(90000088); pseudo_ok = 0;}
             if(pseudo_ok && gpu_topnode_moment_resum() != 0) {endrun(90000089); pseudo_ok = 0;}
         }
+        if(pseudo_ok) {mode_b_host_tree_build();}
         source_reach_map_build(pseudo_ok);   /* collective: members' radii and types may have changed (the lifetime margin
                                                      is the last build's, counted from now: its validity test keeps it exact) */
         PRINT_STATUS(" ..tree node moments refreshed (GPU).");
