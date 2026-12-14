@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <cmath>
 #include <limits.h>
 #include <stdint.h>
 #include <vector>
@@ -3630,6 +3631,7 @@ static unsigned long long g_tsub_balance_n_rows = 0;
 static unsigned long long g_tsub_balance_d_rows = 0;
 static double g_tsub_balance_halo_s = 0;
 static double g_tsub_balance_wait_base_s = 0;
+static double g_tsub_work_scale = 1.0;
 
 static void transport_substep_kick_note_window_stats_impl(unsigned long long n_act,
                                                           unsigned long long b_rows,
@@ -3655,21 +3657,26 @@ static void ghost_refresh_stride_plan_report_balance_window_impl(void)
     g_tsub_balance_global_calls++;
     if((g_tsub_balance_global_calls % 100ULL) != 0ULL) {return;}
 
-    const unsigned long long local_counts[5] = {
+    const unsigned long long local_counts[6] = {
         g_tsub_balance_n_act, g_tsub_balance_b_rows,
-        g_tsub_balance_n_rows, g_tsub_balance_d_rows, g_tsub_balance_calls};
-    unsigned long long sum_counts[5] = {0, 0, 0, 0, 0};
-    unsigned long long max_counts[5] = {0, 0, 0, 0, 0};
-    MPI_Allreduce(local_counts, sum_counts, 5, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(local_counts, max_counts, 5, MPI_UNSIGNED_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+        g_tsub_balance_n_rows, g_tsub_balance_d_rows, g_tsub_balance_calls,
+        (g_tsub_balance_n_act >= 256ULL && g_tsub_balance_halo_s > 0.0001) ? 1ULL : 0ULL};
+    unsigned long long sum_counts[6] = {0, 0, 0, 0, 0, 0};
+    unsigned long long max_counts[6] = {0, 0, 0, 0, 0, 0};
+    MPI_Allreduce(local_counts, sum_counts, 6, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(local_counts, max_counts, 6, MPI_UNSIGNED_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
 
-    const double local_times[2] = {
-        g_tsub_balance_halo_s,
-        g_tsub_diag_waitall_s - g_tsub_balance_wait_base_s};
-    double sum_times[2] = {0., 0.};
-    double max_times[2] = {0., 0.};
-    MPI_Allreduce(local_times, sum_times, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(local_times, max_times, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+    const int eligible = (g_tsub_balance_n_act >= 256ULL && g_tsub_balance_halo_s > 0.0001) ? 1 : 0;
+    const double local_times[6] = {
+        eligible ? g_tsub_balance_halo_s : 0.,
+        g_tsub_diag_waitall_s - g_tsub_balance_wait_base_s,
+        eligible ? g_tsub_balance_halo_s : 0.,
+        eligible ? (double)g_tsub_balance_n_act : 0.,
+        g_tsub_work_scale, -g_tsub_work_scale};
+    double sum_times[6] = {0., 0., 0., 0., 0., 0.};
+    double max_times[6] = {0., 0., 0., 0., 0., 0.};
+    MPI_Allreduce(local_times, sum_times, 6, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(local_times, max_times, 6, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
 
     struct { double value; int rank; } halo_loc = {local_times[0], ThisTask};
     struct { double value; int rank; } wait_loc = {local_times[1], ThisTask};
@@ -3678,18 +3685,34 @@ static void ghost_refresh_stride_plan_report_balance_window_impl(void)
     MPI_Allreduce(&halo_loc, &halo_maxloc, 1, MPI_DOUBLE_INT, MPI_MAXLOC, MPI_COMM_WORLD);
     MPI_Allreduce(&wait_loc, &wait_maxloc, 1, MPI_DOUBLE_INT, MPI_MAXLOC, MPI_COMM_WORLD);
 
+    const double eligible_halo = sum_times[2];
+    const double eligible_rows = sum_times[3];
+    const double mean_halo = (eligible_halo > 0.0 && sum_counts[5] > 0) ? eligible_halo / (double)sum_counts[5] : 0.0;
+    const double mean_rate = (eligible_rows > 0.0) ? eligible_halo / eligible_rows : 0.0;
+    const double imbalance = (mean_halo > 0.0) ? halo_maxloc.value / mean_halo : 0.0;
+    if(NTask > 1 && eligible && eligible_rows > 0.0 && imbalance >= 1.10) {
+        const double rank_rate = eligible ? g_tsub_balance_halo_s / (double)g_tsub_balance_n_act : 0.0;
+        double raw_scale = (mean_rate > 0.0) ? rank_rate / mean_rate : 1.0;
+        if(!std::isfinite(raw_scale)) {raw_scale = 1.0;}
+        raw_scale = std::max(0.5, std::min(2.0, raw_scale));
+        g_tsub_work_scale = std::max(0.5, std::min(2.0, 0.7 * g_tsub_work_scale + 0.3 * raw_scale));
+    }
+
     const double ntasks = (double)(NTask > 0 ? NTask : 1);
     const double calls = (max_counts[4] > 0) ? (double)max_counts[4] : 1.0;
     if(ThisTask == 0 && max_counts[4] > 0) {
-        printf("..tsub_balance (win=%llu): n_act max/mean=%.0f/%.0f (%.2fx) | B=%.0f/%.0f N=%.0f/%.0f D=%.0f/%.0f | halo_ms=%.2f/%.2f (r%d) | wait_ms=%.2f/%.2f (r%d)\n",
+        printf("..tsub_balance (win=%llu): n_act max/mean=%.0f/%.0f (%.2fx) | B=%.0f/%.0f (B/act=%.3f) N=%.0f/%.0f D=%.0f/%.0f | halo_ms=%.2f/%.2f (r%d) | rate_ms/act=%.5g mean=%.5g imb=%.2fx | scale=%.3f/%.3f | wait_ms=%.2f/%.2f (r%d)\n",
                max_counts[4],
                (double)max_counts[0] / calls,
                (double)sum_counts[0] / calls / ntasks,
                sum_counts[0] > 0 ? (double)max_counts[0] * ntasks / (double)sum_counts[0] : 0.,
                (double)max_counts[1] / calls, (double)sum_counts[1] / calls / ntasks,
+               sum_counts[0] > 0 ? (double)sum_counts[1] / (double)sum_counts[0] : 0.,
                (double)max_counts[2] / calls, (double)sum_counts[2] / calls / ntasks,
                (double)max_counts[3] / calls, (double)sum_counts[3] / calls / ntasks,
-               max_times[0] * 1000. / calls, sum_times[0] * 1000. / calls / ntasks, halo_maxloc.rank,
+               max_times[0] * 1000. / calls, mean_halo * 1000. / calls, halo_maxloc.rank,
+               eligible ? g_tsub_balance_halo_s * 1000. / (double)g_tsub_balance_n_act : 0., mean_rate * 1000.,
+               imbalance, -max_times[5], max_times[4],
                max_times[1] * 1000. / calls, sum_times[1] * 1000. / calls / ntasks, wait_maxloc.rank);
         fflush(stdout);
     }
@@ -3700,6 +3723,12 @@ static void ghost_refresh_stride_plan_report_balance_window_impl(void)
     g_tsub_balance_n_rows = 0;
     g_tsub_balance_d_rows = 0;
     g_tsub_balance_halo_s = 0.;
+}
+
+static double ghost_refresh_subcycle_work_scale_impl(void)
+{
+    if(NTask == 1 || !std::isfinite(g_tsub_work_scale)) {return 1.0;}
+    return std::max(0.5, std::min(2.0, g_tsub_work_scale));
 }
 
 static void gx_stride_free_buf(char *&buf, size_t &cap, int &pinned)
@@ -3978,6 +4007,11 @@ double ghost_refresh_stride_plan_wait_cum_s(void)
 void ghost_refresh_stride_plan_report_balance_window(void)
 {
     ghost_refresh_stride_plan_report_balance_window_impl();
+}
+
+double ghost_refresh_subcycle_work_scale(void)
+{
+    return ghost_refresh_subcycle_work_scale_impl();
 }
 
 void ghost_plan_device_recv_fenced(void)

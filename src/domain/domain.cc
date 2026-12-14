@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
+#include <cmath>
 #include <algorithm>
 #include <new>
 #include <vector>
@@ -649,7 +650,10 @@ static inline double domain_subcycle_work(int i)
 {
     if(dp_type(i) != 0) {return 0.0;}
     const int n_need = dp_subcycle_need(i);
-    return (n_need > 1) ? (double)(n_need - 1) : 0.0;
+    if(n_need <= 1) {return 0.0;}
+    const double scale = ghost_refresh_subcycle_work_scale();
+    const double work = (double)(n_need - 1) * scale;
+    return (std::isfinite(work) && work > 0.0) ? work : 0.0;
 }
 
 static void domain_init_subcycle_work_total(void)
@@ -698,6 +702,11 @@ static unsigned long long domain_keep_owners_diag_cand2_move15 = 0ULL;
 static unsigned long long domain_keep_owners_diag_cand1b_try = 0ULL;
 static unsigned long long domain_keep_owners_diag_cand1b_slide_ok = 0ULL;
 static unsigned long long domain_keep_owners_diag_cand1b_solve_ok = 0ULL;
+static unsigned long long domain_keep_owners_diag_cand1b_fail_no_progress = 0ULL;
+static unsigned long long domain_keep_owners_diag_cand1b_fail_peak = 0ULL;
+static unsigned long long domain_keep_owners_diag_cand1b_fail_shape = 0ULL;
+static unsigned long long domain_keep_owners_diag_cand1b_fail_solve = 0ULL;
+static unsigned long long domain_keep_owners_diag_cand1b_fail_fit = 0ULL;
 static int domain_keep_owners_diag_last_winner = 0;
 struct DomainPhaseDiag {
     double prep = 0, cost = 0, toptree = 0, sumcost = 0, split = 0, exch = 0, post_ph = 0;
@@ -3014,8 +3023,10 @@ static int domain_slide_keep_boundaries(int multipledomains, const int *prev_sta
                                         int has_subcycle, const std::vector<double> &incumbent_bound,
                                         const std::vector<double> &incumbent_roundoff,
                                         std::vector<int> &nudge_start, std::vector<int> &nudge_end,
-                                        std::vector<int> &nudge_owner, std::vector<double> &nudge_seg)
+                                        std::vector<int> &nudge_owner, std::vector<double> &nudge_seg,
+                                        int &fail_reason)
 {
+    fail_reason = 0;
     const int n_segments = multipledomains * NTask;
     const int n_prefix = NTopleaves + 1;
     nudge_start.assign(prev_start, prev_start + n_segments);
@@ -3197,7 +3208,8 @@ static int domain_slide_keep_boundaries(int multipledomains, const int *prev_sta
 
     for(int phase = 0; phase < 2; phase++)
     {
-        for(int pass = 0; pass < 64; pass++)
+        const int max_passes = 256;
+        for(int pass = 0; pass < max_passes; pass++)
         {
             bool changed = false, all_fit = true;
             for(int t = 0; t < NTask; t++) {if(peak_ratio(t) > 1.0 + 1.0e-12) {all_fit = false;}}
@@ -3210,7 +3222,7 @@ static int domain_slide_keep_boundaries(int multipledomains, const int *prev_sta
                 if(peak_ratio(a) > 1.0 && try_move(s, a, b, nudge_end[(size_t) s] - nudge_start[(size_t) s], 1, !allow_intermediate) > 0) {changed = true; continue;}
                 if(peak_ratio(b) > 1.0 && try_move(s, b, a, nudge_end[(size_t) s + 1] - nudge_start[(size_t) s + 1], 0, !allow_intermediate) > 0) {changed = true;}
             }
-            if(!changed) {break;}
+            if(!changed) {fail_reason = 1; break;}
         }
         if(phase == 0)
         {
@@ -3219,13 +3231,13 @@ static int domain_slide_keep_boundaries(int multipledomains, const int *prev_sta
             if(all_fit) {break;}
         }
     }
-    for(int t = 0; t < NTask; t++) {if(peak_ratio(t) > 1.0 + 1.0e-12) {return 0;}}
+    for(int t = 0; t < NTask; t++) {if(peak_ratio(t) > 1.0 + 1.0e-12) {if(fail_reason == 0) {fail_reason = 2;} return 0;}}
     for(int s = 0; s < n_segments; s++)
     {
-        if(nudge_start[(size_t) s] > nudge_end[(size_t) s]) {return 0;}
-        if(s > 0 && nudge_start[(size_t) s] != nudge_end[(size_t) s - 1] + 1) {return 0;}
+        if(nudge_start[(size_t) s] > nudge_end[(size_t) s]) {fail_reason = 3; return 0;}
+        if(s > 0 && nudge_start[(size_t) s] != nudge_end[(size_t) s - 1] + 1) {fail_reason = 3; return 0;}
     }
-    if(nudge_start.front() != 0 || nudge_end.back() != NTopleaves - 1) {return 0;}
+    if(nudge_start.front() != 0 || nudge_end.back() != NTopleaves - 1) {fail_reason = 3; return 0;}
     domain_keep_owners_fill_seg_table(n_segments, nudge_start.data(), nudge_end.data(), n_quantities,
                                       base_quantities, has_subcycle, nudge_seg);
     return 1;
@@ -3258,11 +3270,16 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
         else {domain_keep_owners_diag_fresh++;}
         if(ThisTask == 0 && (domain_keep_owners_diag_calls % 20ULL) == 0ULL)
         {
-            printf("..domain_keep (rank0, cum): calls=%llu cand1=%llu cand1b=%llu cand2=%llu cand3=%llu fresh=%llu prev_kept=%llu cand1b_try=%llu cand1b_slide_ok=%llu cand1b_solve_ok=%llu prep=%.3f cost=%.3f toptree=%.3f sumcost=%.3f split=%.3f exch=%.3f post_ph=%.3f cand2_infeas=%llu cand2_move15=%llu total_mig_MB=%.3f cand1_mig_MB=%.3f cand1b_mig_MB=%.3f cand2_mig_MB=%.3f\n",
+            printf("..domain_keep (rank0, cum): calls=%llu cand1=%llu cand1b=%llu cand2=%llu cand3=%llu fresh=%llu prev_kept=%llu cand1b_try=%llu cand1b_slide_ok=%llu cand1b_solve_ok=%llu cand1b_fail_no_progress=%llu cand1b_fail_peak=%llu cand1b_fail_shape=%llu cand1b_fail_solve=%llu cand1b_fail_fit=%llu prep=%.3f cost=%.3f toptree=%.3f sumcost=%.3f split=%.3f exch=%.3f post_ph=%.3f cand2_infeas=%llu cand2_move15=%llu total_mig_MB=%.3f cand1_mig_MB=%.3f cand1b_mig_MB=%.3f cand2_mig_MB=%.3f\n",
                    domain_keep_owners_diag_calls, domain_keep_owners_diag_cand1, domain_keep_owners_diag_cand1b,
                    domain_keep_owners_diag_cand2, domain_keep_owners_diag_cand3, domain_keep_owners_diag_fresh, domain_keep_owners_diag_prev_kept,
                    domain_keep_owners_diag_cand1b_try, domain_keep_owners_diag_cand1b_slide_ok,
                    domain_keep_owners_diag_cand1b_solve_ok,
+                   domain_keep_owners_diag_cand1b_fail_no_progress,
+                   domain_keep_owners_diag_cand1b_fail_peak,
+                   domain_keep_owners_diag_cand1b_fail_shape,
+                   domain_keep_owners_diag_cand1b_fail_solve,
+                   domain_keep_owners_diag_cand1b_fail_fit,
                    g_domain_phase_diag.prep, g_domain_phase_diag.cost, g_domain_phase_diag.toptree,
                    g_domain_phase_diag.sumcost, g_domain_phase_diag.split, g_domain_phase_diag.exch,
                    g_domain_phase_diag.post_ph, domain_keep_owners_diag_cand2_infeas,
@@ -3356,12 +3373,13 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
             if(run_cand1b)
             {
                 domain_keep_owners_diag_cand1b_try++;
+                int cand1b_fail_reason = 0;
                 try
                 {
                     if(domain_slide_keep_boundaries(multipledomains, prev_start, prev_end, prev_owner,
                                                      n_quantities, base_quantities, has_subcycle,
                                                      incumbent_bound, incumbent_roundoff, nudge_start, nudge_end,
-                                                     nudge_owner, nudge_seg))
+                                                     nudge_owner, nudge_seg, cand1b_fail_reason))
                     {
                         domain_keep_owners_diag_cand1b_slide_ok++;
                         std::vector<double> nudge_bytes((size_t) n_segments);
@@ -3374,8 +3392,11 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                                                                                 nudge_owner, prev_owner_vec, nudge_bytes,
                                                                                 solved_owner);
                         if(solve_ok) {domain_keep_owners_diag_cand1b_solve_ok++;}
-                        if(solve_ok && domain_candidate_fits_memory(multipledomains, nudge_seg, n_quantities, solved_owner) &&
-                           domain_candidate_fits_bounds(nudge_seg, n_quantities, incumbent_bound, incumbent_roundoff, solved_owner))
+                        const int fit_ok = solve_ok && domain_candidate_fits_memory(multipledomains, nudge_seg, n_quantities, solved_owner) &&
+                                           domain_candidate_fits_bounds(nudge_seg, n_quantities, incumbent_bound, incumbent_roundoff, solved_owner);
+                        if(!solve_ok) {domain_keep_owners_diag_cand1b_fail_solve++;}
+                        else if(!fit_ok) {domain_keep_owners_diag_cand1b_fail_fit++;}
+                        if(fit_ok)
                         {
                             nudge_owner.swap(solved_owner);
                             cand1b_map.resize((size_t) NTopleaves);
@@ -3386,6 +3407,9 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                             have_cand1b = 1;
                         }
                     }
+                    else if(cand1b_fail_reason == 1) {domain_keep_owners_diag_cand1b_fail_no_progress++;}
+                    else if(cand1b_fail_reason == 2) {domain_keep_owners_diag_cand1b_fail_peak++;}
+                    else {domain_keep_owners_diag_cand1b_fail_shape++;}
                 }
                 catch(const std::bad_alloc &) {cand1b_map.clear(); alloc_ok = 0;}
             }
