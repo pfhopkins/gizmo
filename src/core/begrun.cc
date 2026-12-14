@@ -17,6 +17,9 @@
 #ifdef CBE_INTEGRATOR_RADIATION
 #include "../radiation/rt_functions.h"
 #endif
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+#include "../galaxy_sf/single_star_imf.h"
+#endif
 
 
 /*! \file begrun.c
@@ -3649,6 +3652,11 @@ void read_parameter_file(char *fname)
             }
         }
 
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+        {double m_lo = single_star_imf_lower_bound(All.IMFSampleMinMass); /* validated once: the lower IMF end the draws and the sub-event count use */
+        if(m_lo != All.IMFSampleMinMass) {printf("IMFSampleMinMass %g outside the sampled IMF [0.08, 350] Msun: using %g\n", All.IMFSampleMinMass, m_lo);}
+        All.IMFSampleMinMass = m_lo;}
+#endif
 #ifdef GALSF_FB_FIRE_AGE_TRACERS_CUSTOM
         errorFlag += read_agetracerlist(All.AgeTracerListFilename);
 #endif

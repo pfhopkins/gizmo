@@ -757,10 +757,9 @@ void star_formation_parent_routine(void)
        the stars are spawned with zero mass and collect their drawn mass after the loop. Returns whether any sub-event was accepted. */
     auto execute_single_star_event = [&](int i, const SfEvalResult &res) -> bool {
         const uint64_t imf_key = gizmo_rng_combine(single_star_draw_rng_key(i), (uint64_t)All.SingleStarsRNGRealisation);
-        const double M_lo = DMAX(All.IMFSampleMinMass, 0.08);
         auto draw_k = [&](long k) {return single_star_imf_draw_massweighted(All.IMFSampleMinMass, gizmo_rng_combine(imf_key, (uint64_t)k), (uint64_t)All.Ti_Current);};
         auto accept_k = [&](long k) {return single_star_random_number(i, STAR_FORMATION_RNG_SALT, (uint64_t)All.Ti_Current, (uint64_t)k);};
-        single_star_sf_event(P[i].Mass * res.pfac * UNIT_MASS_IN_SOLAR, M_lo, res.M_drawn, draw_k, accept_k, sf_event_mass);
+        single_star_sf_event(P[i].Mass * res.pfac * UNIT_MASS_IN_SOLAR, All.IMFSampleMinMass, res.M_drawn, draw_k, accept_k, sf_event_mass);
         for(double M_star : sf_event_mass)
         {
             int i_star = spawn_star_from_gas(i, 0, stars_spawned);

@@ -3,8 +3,10 @@
 A periodic lattice of 200 Msun cells at n_H ~ 1e3 with a metallicity gradient forms stars for two steps; one cell forms more than 31 stars
 in a step. Checked: total mass and metal mass conserved to round-off, every star holds its drawn mass to 1%, the drawn masses follow
 the Kroupa (2001) IMF, the birth metallicity is that of the collected gas, no two stars share a position (each sits 1% of the parent's
-kernel radius off it), and sfr.txt books the collected mass."""
+kernel radius off it), and sfr.txt books the collected mass. A unit check: a lower IMF end above 350 Msun gives one lower bound for
+the draws and the sub-event count, so an event keeps its expected mass."""
 import math
+import subprocess
 from pathlib import Path
 
 import h5py
@@ -151,3 +153,14 @@ def test_sfr_log(run):
     for t, m in rows:
         assert abs(m - kept[t]) <= 1e-5 * kept[t], f"SFR LOG: time {t}: stellar mass formed {m}, the step's kept stars collected {kept[t]}"
     assert not any(other), f"SFR LOG: {sum(1 for m in other if m != 0)} rows without a birth book stellar mass"
+
+
+def test_imf_lower_bound(tmp_path):
+    exe = tmp_path / "imf_lower_bound"
+    c = subprocess.run(["mpicxx", "-std=c++17", "-O2", "-I", str(TEST_DIR.parent.parent / "src"), str(TEST_DIR / "imf_lower_bound.cc"), "-o", str(exe), "-lm"],
+                       capture_output=True, text=True)
+    assert c.returncode == 0, f"compilation failed:\n{c.stderr}"
+    r = subprocess.run([str(exe)], capture_output=True, text=True)
+    print(r.stdout)
+    failed = [l for l in r.stdout.splitlines() if l.startswith("FAILED")]
+    assert r.returncode == 0 and not failed, "IMF LOWER BOUND: " + "; ".join(failed or [f"exit {r.returncode}"])
