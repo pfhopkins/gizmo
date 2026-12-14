@@ -779,7 +779,7 @@ void star_formation_parent_routine(void)
             res.sfr_added = CellP[idx].Sfr;
 
 #ifdef GALSF_RESOLVEDISM_SAMPLE_IMF /* draw the star's mass first; P = (m_cell / M_star) pfac keeps the SFR on average (LYRA, Gutcke+21; P may exceed 1 when M_star < m_cell) */
-            res.M_drawn = single_star_imf_draw_massweighted(All.IMFSampleMinMass, gizmo_rng_combine(single_star_draw_rng_key(idx), (uint64_t)All.SingleStarsRNGRealisation), (uint64_t)All.Ti_Current);
+            res.M_drawn = single_star_imf_draw_massweighted(All.IMFSampleMinMass, All.IMFSampleMaxMass, gizmo_rng_combine(single_star_draw_rng_key(idx), (uint64_t)All.SingleStarsRNGRealisation), (uint64_t)All.Ti_Current);
 #ifdef GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF /* above nHcutoffSF the star forms now, its mass drawn number-weighted */
             res.instant_sf = single_star_sf_above_cutoff(idx);
 #endif
@@ -798,18 +798,17 @@ void star_formation_parent_routine(void)
        the stars are spawned with zero mass and collect their drawn mass after the loop. Returns whether any sub-event was accepted. */
     auto execute_single_star_event = [&](int i, const SfEvalResult &res) -> bool {
         const uint64_t imf_key = gizmo_rng_combine(single_star_draw_rng_key(i), (uint64_t)All.SingleStarsRNGRealisation);
-        const double M_lo = DMAX(All.IMFSampleMinMass, 0.08);
-        auto draw_k = [&](long k) {return single_star_imf_draw_massweighted(All.IMFSampleMinMass, gizmo_rng_combine(imf_key, (uint64_t)k), (uint64_t)All.Ti_Current);};
+        auto draw_k = [&](long k) {return single_star_imf_draw_massweighted(All.IMFSampleMinMass, All.IMFSampleMaxMass, gizmo_rng_combine(imf_key, (uint64_t)k), (uint64_t)All.Ti_Current);};
         auto accept_k = [&](long k) {return single_star_random_number(i, STAR_FORMATION_RNG_SALT, (uint64_t)All.Ti_Current, (uint64_t)k);};
         bool one_star = false; double M_first = res.M_drawn;
 #ifdef GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF
         if(res.instant_sf) { /* X/M0 < 2: one star now, drawn by number; else the sub-event split, from a fresh draw (M0 only picks the path) */
-            if(res.prob < 2.) {one_star = true; M_first = single_star_imf_draw_numberweighted(All.IMFSampleMinMass, gizmo_rng_combine(imf_key, (uint64_t)1 << 62), (uint64_t)All.Ti_Current);}
+            if(res.prob < 2.) {one_star = true; M_first = single_star_imf_draw_numberweighted(All.IMFSampleMinMass, All.IMFSampleMaxMass, gizmo_rng_combine(imf_key, (uint64_t)1 << 62), (uint64_t)All.Ti_Current);}
             else {M_first = draw_k(0);}
         }
 #endif
         if(one_star) {sf_event_mass.assign(1, M_first);}
-        else {single_star_sf_event(P[i].Mass * res.pfac * UNIT_MASS_IN_SOLAR, M_lo, M_first, draw_k, accept_k, sf_event_mass);}
+        else {single_star_sf_event(P[i].Mass * res.pfac * UNIT_MASS_IN_SOLAR, All.IMFSampleMinMass, M_first, draw_k, accept_k, sf_event_mass);}
         for(double M_star : sf_event_mass)
         {
             int i_star = spawn_star_from_gas(i, 0, stars_spawned);
