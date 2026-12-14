@@ -4399,11 +4399,6 @@ void transport_level_gpu_end(const int *neighbors, int64_t pairs)
         hydro_substep_release_fence_checked("tsub_level_release", "transport_level_gpu_end");
     }
     g_level_device = {};
-    if(hydro_substep_dev_csr_pool_bytes() > GIZMO_SUBSTEP_CSR_RETAIN_CAP_BYTES && g_substep_level_scratch) {
-        gizmo_gpu_free_device_unfenced(g_substep_level_scratch);
-        g_substep_level_scratch = nullptr;
-        g_substep_level_scratch_capacity = 0;
-    }
     g_substep_uploaded_neighbors = neighbors;
     g_substep_uploaded_pairs = pairs;
     g_substep_dev_pool_acquiring = 0;
@@ -4439,7 +4434,9 @@ int transport_level_gpu_begin(const int *active, const int64_t *offsets, const i
     const size_t offset_bytes = ((size_t)rows + 1) * sizeof(int64_t);
     const size_t stride_bytes = (size_t)slots * sizeof(uint64_t);
     const size_t send_bytes = (size_t)sends * sizeof(int);
-    const size_t export_count = (size_t)IMAX(rows + ghosts, sends);
+    /* One extra device int lets smoothing append its scalar change vote to the
+     * boundary export, so the pinned host result is filled by one D2H copy. */
+    const size_t export_count = (size_t)IMAX(rows + ghosts, sends) + 1;
     const size_t export_bytes = export_count * sizeof(int);
     const size_t tdt_bytes = pairs > gas_slots ? (size_t)gas_slots * sizeof(double) : 0;
     const bool grow_rows = !g_substep_dev_offsets || !g_substep_dev_active || g_substep_dev_csr_rows_cap < rows;
@@ -4552,16 +4549,18 @@ int transport_level_gpu_begin(const int *active, const int64_t *offsets, const i
             transport_level_gpu_end(nullptr, 0);
             return 0;
         }
-        try {
-            Kokkos::DefaultExecutionSpace exec_d2d;
-            using DevInt  = Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-            using DevCInt = Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-            Kokkos::deep_copy(exec_d2d, DevInt(g_substep_dev_neighbors, (size_t)pairs), DevCInt(dev_csr->neighbors, (size_t)pairs));
-            exec_d2d.fence("tsub_level_csr_d2d");
-        } catch(...) {
-            transport_level_gpu_error("transport level CSR D2D copy failed");
-            transport_level_gpu_end(nullptr, 0);
-            return 0;
+        if(dev_csr->neighbors != g_substep_dev_neighbors) {
+            try {
+                Kokkos::DefaultExecutionSpace exec_d2d;
+                using DevInt  = Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+                using DevCInt = Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+                Kokkos::deep_copy(exec_d2d, DevInt(g_substep_dev_neighbors, (size_t)pairs), DevCInt(dev_csr->neighbors, (size_t)pairs));
+                exec_d2d.fence("tsub_level_csr_d2d");
+            } catch(...) {
+                transport_level_gpu_error("transport level CSR D2D copy failed");
+                transport_level_gpu_end(nullptr, 0);
+                return 0;
+            }
         }
     } else {
         const struct gizmo_gpu_copy_region regions[] = {
@@ -4905,11 +4904,14 @@ int transport_level_gpu_smooth(int *host_strides, const int *send_slots, int *ch
                 KOKKOS_LAMBDA(int q) {
                     const int j = d_send_slots[q];
                     const uint64_t tagged = (j >= 0 && j < span) ? strides[j] : 0;
-                    halo[q] = (tagged >> 32) == (stamp >> 32) ? (uint32_t)tagged : 0;
+                    halo[q + 1] = (tagged >> 32) == (stamp >> 32) ? (uint32_t)tagged : 0;
                 });
-            Kokkos::deep_copy(exec, Host(host + 1, (size_t)sends), Device(halo, (size_t)sends));
         }
-        Kokkos::deep_copy(exec, Host(host, 1), Device(flags, 1));
+        /* flags and halo are device-resident scratch. Put the scalar vote after
+         * the optional boundary values and perform one contiguous pinned D2H. */
+        Kokkos::deep_copy(exec, Device(halo, 1), Device(flags, 1));
+        const size_t host_result_count = export_host_sends ? (size_t)sends + 1 : 1;
+        Kokkos::deep_copy(exec, Host(host, host_result_count), Device(halo, host_result_count));
         exec.fence("tsub_level_smooth_boundary");
         g_level_device.stride_pending = false;
         ghost_plan_device_recv_fenced();
