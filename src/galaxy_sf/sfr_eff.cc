@@ -406,7 +406,31 @@ void update_internalenergy_for_galsf_effective_eos(int i, double tcool, double t
 /* parent routine for star formation. for 'effective equation of state' models for star-forming gas, this also updates their effective EOS parameters */
 void star_formation_parent_routine(void)
 {
-    if(ghost_require_no_live_pool_for_layout_change("star_formation_parent_routine")) {return;}
+    /* Agree on the pending stop in the existing integer count vote. Keep the
+     * stop-code MAX and cleanup on the error path, before any rank logs SF totals. */
+    auto reduce_counts = [](long long (&counts)[4]) {
+        counts[3] = (gizmo_controlled_stop_local_reason() != nullptr);
+        MPI_Allreduce(MPI_IN_PLACE, counts, 4, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        if(counts[3]) {gizmo_exit_bad_stop_if_requested("run:after_cooling_sfr");}
+    };
+    if(ghost_require_no_live_pool_for_layout_change("star_formation_parent_routine")) {
+        long long counts[4] = {};
+        reduce_counts(counts);
+        return;
+    }
+    const bool measure_split = (ThisTask == 0);
+    static struct {
+        long long calls, gpu_eval_calls, gpu_filter_calls, log_calls;
+        double total_s, setup_s, gpu_eval_s, gpu_filter_s, host_eval_s, create_s, count_vote_s, log_reduce_s, log_io_s;
+    } split{};
+    const auto now = [measure_split]() {return measure_split ? MPI_Wtime() : 0.0;};
+    const double started = now();
+    double phase = started, create_s = 0.0;
+    const auto elapsed = [&]() {
+        const double t = now(), dt = t - phase;
+        phase = t;
+        return dt;
+    };
     int bin, stars_spawned, stars_converted;
     long long tot_spawned, tot_converted;   /* summed over ranks */
     unsigned int bits; double rate_in_msunperyear, sfrrate, totsfrrate, sum_sm, total_sm, rate, sum_mass_stars, total_sum_mass_stars;
@@ -415,7 +439,7 @@ void star_formation_parent_routine(void)
     stars_spawned = stars_converted = 0; sum_sm = sum_mass_stars = 0;
     for(bits = 0; GALSF_GENERATIONS > (1 << bits); bits++);
 
-    auto execute_star_formation = [&](int i, int number_of_stars_generated, double mass_of_star) -> bool {
+    auto create_star_or_sink = [&](int i, int number_of_stars_generated, double mass_of_star) -> bool {
 #ifdef SINK_SEED_FROM_LOCALGAS
                     /* before making a star, assess whether or not we can instead make a sink seed particle */
                     double p_sink = return_probability_of_this_forming_sink_from_seed_model(i);
@@ -696,10 +720,17 @@ void star_formation_parent_routine(void)
         res.flag = 1;
         res.sm = prev_sm;
         if(CellP[idx].Sfr != 0) {CellP[idx].Sfr = 0;}
-        res.dtime = get_particle_timestep_in_physical(idx, P);
 
         if(CellP[idx].Density * All.cf_a3inv >= All.PhysDensThresh) {res.flag = 0;}
         if(All.ComovingIntegrationOn && (CellP[idx].Density < All.OverDensThresh)) {res.flag = 1;}
+#if !defined(GALSF_SUBGRID_WINDS)
+        if(res.flag != 0
+#ifdef GALSF_FB_TURNOFF_COOLING
+           && !(CellP[idx].DelayTimeCoolingSNe > 0)
+#endif
+          ) {return res;}
+#endif
+        res.dtime = get_particle_timestep_in_physical(idx, P);
 #ifdef GALSF_SUBGRID_WINDS
         if(CellP[idx].DelayTime > 0) {res.flag = 1; CellP[idx].DelayTime -= res.dtime;}
         if((CellP[idx].DelayTime < 0) || (CellP[idx].Density * All.cf_a3inv < All.WindFreeTravelDensFac * All.PhysDensThresh)) {CellP[idx].DelayTime = 0;}
@@ -726,15 +757,25 @@ void star_formation_parent_routine(void)
         return res;
     };
 
+    auto execute_star_formation = [&](int i, int n_gen, double mass_of_star) {
+        const double t = now();
+        const bool success = create_star_or_sink(i, n_gen, mass_of_star);
+        create_s += now() - t;
+        return success;
+    };
+    split.setup_s += elapsed();
+
+#if defined(GIZMO_GPU_SFR_EVAL_SUPPORTED)
     struct GpuSfrFormCand *gpu_eval_cands = NULL;
     int gpu_eval_ncands = 0;
     double gpu_eval_sum_sm = 0.0;
-    int gpu_eval_done = 0;
-#if defined(GIZMO_GPU_SFR_EVAL_SUPPORTED)
-    if(gizmo_gpu_sfr_evaluate_active(ActiveParticleList.data(), (int) ActiveParticleList.size(), bits,
-                                     &gpu_eval_sum_sm, TimeBinSfr, &gpu_eval_cands, &gpu_eval_ncands))
+    const bool gpu_eval_done = gizmo_gpu_sfr_evaluate_active(ActiveParticleList.data(), (int) ActiveParticleList.size(), bits,
+                                                           &gpu_eval_sum_sm, TimeBinSfr, &gpu_eval_cands, &gpu_eval_ncands);
+    split.gpu_eval_s += elapsed();
+    if(gpu_eval_done)
     {
-        gpu_eval_done = 1;
+        if(measure_split) {split.gpu_eval_calls++;}
+        const double create_before = create_s;
         sum_sm += gpu_eval_sum_sm;
         if(gpu_eval_ncands > 0 && gpu_eval_cands != NULL)
         {
@@ -749,21 +790,26 @@ void star_formation_parent_routine(void)
             }
         }
         free(gpu_eval_cands);
+        create_s = create_before + elapsed();  /* include candidate ordering and cleanup */
     }
+#else
+    constexpr bool gpu_eval_done = false;
 #endif
 
     int *gpu_sf_cands = NULL;
-    int gpu_sf_ncands = 0;
     const int *sf_list_data = ActiveParticleList.data();
     size_t sf_list_size = ActiveParticleList.size();
     if(!gpu_eval_done)
     {
 #if !defined(GALSF_SUBGRID_WINDS)
+    int gpu_sf_ncands = 0;
     if(gizmo_gpu_sfr_filter_active(ActiveParticleList.data(), (int) ActiveParticleList.size(), &gpu_sf_cands, &gpu_sf_ncands))
     {
         sf_list_data = gpu_sf_cands;
         sf_list_size = (size_t) gpu_sf_ncands;
+        if(measure_split) {split.gpu_filter_calls++;}
     }
+    split.gpu_filter_s += elapsed();
 #endif
 
 #if defined(_OPENMP) && !defined(GALSF_EFFECTIVE_EQS) && !defined(COOL_GRACKLE) && !defined(GALSF_SUBGRID_WINDS)
@@ -875,16 +921,13 @@ void star_formation_parent_routine(void)
         }
     }
     free(gpu_sf_cands);
-    } /* end !gpu_eval_done */
-    
-    
-    
-    
-    {   /* every count this pass changed, in one reduction */
-        long long local[3] = {stars_spawned, stars_converted, num_sink_formed}, total[3];
-        MPI_Allreduce(local, total, 3, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-        tot_spawned = total[0]; tot_converted = total[1]; tot_sink_formed = (int) total[2];
+    split.host_eval_s += elapsed() - create_s;
     }
+
+    long long counts[4] = {stars_spawned, stars_converted, num_sink_formed, 0};
+    reduce_counts(counts);
+    split.count_vote_s += elapsed();
+    tot_spawned = counts[0]; tot_converted = counts[1]; tot_sink_formed = (int) counts[2];
 #if defined(SINK_SEED_FROM_LOCALGAS) || defined(SINGLE_STAR_SINK_DYNAMICS)
     if( (ThisTask==0) && (tot_sink_formed > 0) )
     {
@@ -903,14 +946,16 @@ void star_formation_parent_routine(void)
         /* Note: New tree construction can be avoided because of  `force_add_element_to_tree()' */
     } //(tot_spawned > 0 || tot_converted > 0)
     
-    for(bin = 0, sfrrate = 0; bin < TIMEBINS; bin++) {if(TimeBinCount[bin]) {sfrrate += TimeBinSfr[bin];}}
+    split.create_s += create_s + elapsed();  /* particle totals and bin bookkeeping */
     
 #ifndef OUTPUT_ADDITIONAL_RUNINFO
     if(All.HighestActiveTimeBin == All.HighestOccupiedTimeBin)
 #endif
     {
+        for(bin = 0, sfrrate = 0; bin < TIMEBINS; bin++) {if(TimeBinCount[bin]) {sfrrate += TimeBinSfr[bin];}}
         double local_log[3] = {sum_sm, sfrrate, sum_mass_stars}, total_log[3] = {0};   /* read only by rank 0's log line */
         MPI_Reduce(local_log, total_log, 3, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+        split.log_reduce_s += elapsed();
         total_sm = total_log[0]; totsfrrate = total_log[1]; total_sum_mass_stars = total_log[2];
         if(ThisTask == 0)
         {
@@ -920,6 +965,19 @@ void star_formation_parent_routine(void)
             fprintf(FdSfr, "%.16g %g %g %g %g\n", All.Time, total_sm, totsfrrate, rate_in_msunperyear, total_sum_mass_stars);
             if(All.HighestActiveTimeBin == All.HighestOccupiedTimeBin) {fflush(FdSfr);} /* avoid Lustre fflush on every tiny sub-step */
         } // thistask==0
+        split.log_io_s += elapsed();
+        if(measure_split) {split.log_calls++;}
+    }
+    if(measure_split) {
+        split.total_s += now() - started;
+        if(++split.calls % 100 == 0) {
+            printf("..sfr_split (rank0, calls=%lld) total_s=%.6f setup_s=%.6f gpu_eval_s=%.6f gpu_eval_calls=%lld "
+                   "gpu_filter_s=%.6f gpu_filter_calls=%lld host_eval_s=%.6f create_s=%.6f "
+                   "count_vote_s=%.6f log_reduce_s=%.6f log_io_s=%.6f log_calls=%lld\n",
+                   split.calls, split.total_s, split.setup_s, split.gpu_eval_s, split.gpu_eval_calls,
+                   split.gpu_filter_s, split.gpu_filter_calls, split.host_eval_s, split.create_s,
+                   split.count_vote_s, split.log_reduce_s, split.log_io_s, split.log_calls);
+        }
     }
     cpu_charge(CPU_COOLINGSFR, measure_time());
 } /* end of main sfr_cooling routine */

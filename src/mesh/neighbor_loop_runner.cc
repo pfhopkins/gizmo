@@ -284,8 +284,8 @@ static constexpr int MODE_D_DEFAULT_RANK_BOUND      = 100000;
 /* Lower the default entry and continuation bounds on discrete HBM GPUs, where
  * host walks over device-resident particles cross the host-device link. Use the
  * backend's coherence property so dispatch is independent of rank-local placement. */
-static constexpr int MODE_D_DEFAULT_HBM_RANK_BOUND  = 8192;
-static constexpr int MODE_D_DEFAULT_CONT_RANK_BOUND = 4096;
+static constexpr int MODE_D_DEFAULT_HBM_RANK_BOUND  = 32768;
+static constexpr int MODE_D_DEFAULT_CONT_RANK_BOUND = 8192;
 static int g_mode_d_discrete_hbm_agreed = -1;
 static bool nlr_mode_d_discrete_hbm(void)
 {
@@ -5029,9 +5029,23 @@ static int mode_d_copy_wait_for_metadata(const GizmoGpuEvent &event,
 struct NlrSplitCumulative {
     long long d_calls = 0, b_calls = 0, total_rounds = 0;
     double d_total_s = 0, b_total_s = 0;
+    double admit_s = 0, after_iter_s = 0, writeback_s = 0, exchange_other_s = 0;
     double eval_walk_s = 0, meta_d2h_s = 0, progress_s = 0, round_vote_s = 0, alltoall_s = 0, merge_s = 0;
 };
 static NlrSplitCumulative g_nlr_split;
+
+/* Outside the existing dispatch bracket: call setup, iteration/consensus,
+ * and finalization (including any device-to-host handoff). */
+struct NlrSplitPhase {
+    double *total;
+    double started;
+    explicit NlrSplitPhase(double &seconds, bool measure, double start = 0.0)
+        : total(measure ? &seconds : nullptr), started(measure ? (start > 0.0 ? start : MPI_Wtime()) : 0.0) {}
+    void finish() {
+        if(total) {*total += MPI_Wtime() - started; total = nullptr;}
+    }
+    ~NlrSplitPhase() {finish();}
+};
 
 /* Rank-zero dispatch wall time. Iterative calls contribute once per active
  * subgroup dispatch, including Mode B work after a Mode D handoff. */
@@ -5044,10 +5058,12 @@ static void nlr_split_record_dispatch(bool mode_b, double started)
     if((s.b_calls + s.d_calls) % 100 == 0) {
         printf("..nlr_split (rank0, cumulative dispatch): "
                "Mode-D calls=%lld total_s=%.6f total_rounds=%lld eval_walk_s=%.6f meta_d2h_s=%.6f "
-               "progress_s=%.6f round_vote_s=%.6f alltoall_s=%.6f merge_s=%.6f | "
+               "progress_s=%.6f round_vote_s=%.6f alltoall_s=%.6f merge_s=%.6f exchange_other_s=%.6f "
+               "admit_s=%.6f after_iter_s=%.6f writeback_s=%.6f | "
                "Mode-B calls=%lld total_s=%.6f | D_entry=%d D_cont=%d\n",
                s.d_calls, s.d_total_s, s.total_rounds, s.eval_walk_s, s.meta_d2h_s, s.progress_s,
-               s.round_vote_s, s.alltoall_s, s.merge_s, s.b_calls, s.b_total_s,
+               s.round_vote_s, s.alltoall_s, s.merge_s, s.exchange_other_s,
+               s.admit_s, s.after_iter_s, s.writeback_s, s.b_calls, s.b_total_s,
                nlr_mode_d_rank_bound(), nlr_mode_d_cont_rank_bound());
         fflush(stdout);
     }
@@ -5628,6 +5644,11 @@ static void mode_d_host_cache_take(ModeDCallLease *lease)
 
 static void mode_d_host_cache_retain(ModeDCallLease *lease)
 {
+    if(!lease->peer_offsets.capacity() && !lease->batch_segments[0].capacity()
+       && !lease->batch_segments[1].capacity() && !lease->iter_counts_host.capacity()
+       && !lease->iter_keep_flag.capacity() && !lease->iter_bad_status.capacity()) {
+        return;
+    }
     /* The cache is empty while a lease owns its vectors.  If a future caller
      * violates that sequencing, discard the stale generation first. */
     if(g_mode_d_host_cache.peer_offsets.capacity() || g_mode_d_host_cache.batch_segments[0].capacity()
@@ -6066,6 +6087,8 @@ void run_neighbor_loop(const neighbor_loop_args& args_in)
     }
     /* Everything a Mode D call holds, released on every way out of this function (see the
      * lease).  Declared here so it outlives the decision below and the execution further down. */
+    NlrSplitPhase admit_split(g_nlr_split.admit_s, ThisTask == 0 && selected_mode == NlrMode::D
+                              && args.external_csr == nullptr && nlr_spec_mode_d_eligible_v<Spec>);
     ModeDCallLease mode_d_lease;
     /* Mode D takes the calls nlr_select_mode gives it, when every rank is admitted -- the
      * same decision the iterative driver makes, and for the same reasons (stated there).  A
@@ -6193,6 +6216,7 @@ void run_neighbor_loop(const neighbor_loop_args& args_in)
     nlr_dispatch_ghost_writeback_begin<Spec>(args, plan);
 
     /* ---- Path dispatch ---- */
+    admit_split.finish();
     const bool split_mode_b = (plan.path == NeighborLoopPlan::Path::ModeB_Local ||
                                plan.path == NeighborLoopPlan::Path::ModeB_Remote);
     const bool measure_split = ThisTask == 0 && (split_mode_b || plan.path == NeighborLoopPlan::Path::ModeD_DeviceFused);
@@ -8486,9 +8510,10 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
     ActiveData *snapshot = (ActiveData *) L.query_snapshot;
     AccumData  *accums   = (AccumData *) L.active_accums + (device_queries ? device_queries->result_offset : 0);
     int        *flags    = L.flags;
+    const bool measure_split = (me == 0);
+    const double exchange_t0 = measure_split ? MPI_Wtime() : 0.0;
     GIZMO_GPU_ENSURE_ALL_FRESH();
     const Kokkos::DefaultExecutionSpace &copy_space = gx_mode_d_copy_space();
-    const bool measure_split = (me == 0);
     double device_eval_walk_s = 0, metadata_d2h_sync_s = 0, reply_merge_s = 0;
     double progress_s = 0, round_vote_s = 0, alltoall_s = 0;
     /* Reuse the first batch-fill event for the serialized metadata copies.  It is
@@ -9006,6 +9031,8 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
         g_nlr_split.round_vote_s += round_vote_s;
         g_nlr_split.alltoall_s += alltoall_s;
         g_nlr_split.merge_s += reply_merge_s;
+        g_nlr_split.exchange_other_s += MPI_Wtime() - exchange_t0
+            - (device_eval_walk_s + metadata_d2h_sync_s + progress_s + round_vote_s + alltoall_s + reply_merge_s);
     }
     return stop != 0;
 }
@@ -10010,24 +10037,6 @@ static void nlr_mode_d_iteration_end(NlrIterDriver<Spec>& drv, std::vector<unsig
         gizmo_fatal_hard_exit_reviewed(90009004, "REVIEWED_HARD_MID_PROTOCOL: a Mode D call's per-slot state was not reserved at admission",
                                        __FILE__, __LINE__, __FUNCTION__);
     }
-    slot_state.assign((size_t) n_all, 0);
-    for(int sg = 0; sg < n_sg; sg++) {
-        const int m = drv.active_set_size[sg], base = drv.call_slot_base[sg];
-        if(m <= 0) {continue;}
-        int *list = drv.active_set_uvm[sg];
-        mode_d_copy_to_host(list, L.iter_live[L.iter_which] + base, (size_t) m * sizeof(int));
-        for(int k = 0; k < m; k++) {slot_state[(size_t) list[k]] = 1; list[k] -= base;}   /* call slot -> the subgroup's slot */
-        if(m > 1) {std::sort(list, list + m);}   /* restore original active-slot order for any Mode-B continuation */
-    }
-    /* a segment: its slots' results, then radii, then scratch, each part on a 64-byte boundary */
-    auto up64 = [](size_t b) {return (b + 63) & ~(size_t) 63;};
-    const size_t per_slot = sizeof(AccumData) + sizeof(double) + sizeof(IterScratch);
-    int seg_slots = (int) ((GX_MODE_D_STAGING_SLAB_BYTES - 3 * 64) / per_slot);
-    if(seg_slots > n_all) {seg_slots = n_all;}
-    const size_t off_radius = up64((size_t) seg_slots * sizeof(AccumData));
-    const size_t off_scratch = off_radius + up64((size_t) seg_slots * sizeof(double));
-    char *slab[2] = {gx_mode_d_staging_slab(GX_MODE_D_REPLIES_IN, 0), gx_mode_d_staging_slab(GX_MODE_D_REPLIES_IN, 1)};
-    const Kokkos::DefaultExecutionSpace &copy_space = gx_mode_d_copy_space();
     const AccumData *dev_accum = (const AccumData *) L.iter_slot_accum;
     const double *dev_radius = L.iter_slot_radius;
     const IterScratch *dev_scratch = (const IterScratch *) L.iter_slot_scratch;
@@ -10058,6 +10067,25 @@ static void nlr_mode_d_iteration_end(NlrIterDriver<Spec>& drv, std::vector<unsig
             /* dev_wb_rc == 0: declined cleanly before touching P[]/CellP[]; fall through to standard host path. */
         }
     }
+
+    slot_state.assign((size_t) n_all, 0);
+    for(int sg = 0; sg < n_sg; sg++) {
+        const int m = drv.active_set_size[sg], base = drv.call_slot_base[sg];
+        if(m <= 0) {continue;}
+        int *list = drv.active_set_uvm[sg];
+        mode_d_copy_to_host(list, L.iter_live[L.iter_which] + base, (size_t) m * sizeof(int));
+        for(int k = 0; k < m; k++) {slot_state[(size_t) list[k]] = 1; list[k] -= base;}   /* call slot -> the subgroup's slot */
+        if(m > 1) {std::sort(list, list + m);}   /* restore original active-slot order for any Mode-B continuation */
+    }
+    /* a segment: its slots' results, then radii, then scratch, each part on a 64-byte boundary */
+    auto up64 = [](size_t b) {return (b + 63) & ~(size_t) 63;};
+    const size_t per_slot = sizeof(AccumData) + sizeof(double) + sizeof(IterScratch);
+    int seg_slots = (int) ((GX_MODE_D_STAGING_SLAB_BYTES - 3 * 64) / per_slot);
+    if(seg_slots > n_all) {seg_slots = n_all;}
+    const size_t off_radius = up64((size_t) seg_slots * sizeof(AccumData));
+    const size_t off_scratch = off_radius + up64((size_t) seg_slots * sizeof(double));
+    char *slab[2] = {gx_mode_d_staging_slab(GX_MODE_D_REPLIES_IN, 0), gx_mode_d_staging_slab(GX_MODE_D_REPLIES_IN, 1)};
+    const Kokkos::DefaultExecutionSpace &copy_space = gx_mode_d_copy_space();
 
     bool host_wb_ready = true;
     if constexpr (early_writeback && nlr_spec_has_prepare_host_writeback_v<Spec>) {
@@ -10115,7 +10143,7 @@ static void nlr_mode_d_iteration_end(NlrIterDriver<Spec>& drv, std::vector<unsig
                 state[slot] = 2;
             }
         }
-        copy_space.fence("mode_d_iteration_end_segment");
+        if(seg + 1 < n_seg) {copy_space.fence("mode_d_iteration_end_segment");}
     }
 }
 
@@ -10701,6 +10729,9 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
      * corridor mode flows through cellcorrections/gradients/hydro_force; preserved
      * here for completeness and future use. */
     const NlrForceMode force_mode = args.dispatch_override;
+    const double admit_t0 = (ThisTask == 0 && force_mode != NlrForceMode::A
+                            && force_mode != NlrForceMode::B && nlr_spec_mode_d_eligible_v<Spec>) ? MPI_Wtime() : 0.0;
+    bool tried_mode_d_admit = false;
     DispatchPath path;
     /* Global active-particle sum across all ranks (from the dispatch Allreduce),
      * 64-bit since it can exceed 2^31; -1 = not computed (force-A cheap path).
@@ -10760,6 +10791,7 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
          * whole tree, and such a call has no work to justify that -- it is
          * O(Nnodes) on the way to the globally-zero-active no-op below. */
         if(mode == NlrMode::D) {
+            tried_mode_d_admit = nlr_spec_mode_d_eligible_v<Spec>;
             /* The lease's prepared tree is handed to the driver so every iteration walks the
              * tree the decision was made on.  A refused call holds nothing of Mode D; where it
              * goes is mode_d_admit's verdict. */
@@ -10790,6 +10822,10 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
         return;
     }
 
+
+    NlrSplitPhase admit_split(g_nlr_split.admit_s, ThisTask == 0 && tried_mode_d_admit, admit_t0);
+    const bool measure_mode_d = (ThisTask == 0 && path == DispatchPath::ModeD_DeviceFused);
+    double writeback_t0 = 0.0;
 
     /* ===== CallScalars captured ONCE for whole call ===== */
     typename Spec::CallScalars cs = Spec::populate_call_scalars(args);
@@ -10936,6 +10972,7 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
     std::vector<int> deferred_tail_mask;
     const bool packed_mode_a_vote = local_epochs && path == DispatchPath::ModeA_GPU_NGL && args.num_subgroups == 1;
     bool rebuild_mode_a = false;
+    admit_split.finish();
 
     for (drv.iter_index = 0; drv.iter_index < Spec::max_iters; drv.iter_index++) {
         if(!nlr_args_view_is_live(args)) {
@@ -11125,6 +11162,8 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
         /* A stop agreed in this iteration's exchange: every rank leaves the iterations here, before any
          * result of it is read, and the stop drains at the run's next poll. */
         if (drv.mode_d_lease && drv.mode_d_lease->stopped) break;
+        NlrSplitPhase after_iter_split(g_nlr_split.after_iter_s,
+                                       measure_mode_d && path == DispatchPath::ModeD_DeviceFused);
         bool after_iter_ready = true;
         /* Mode A: a staging, CSR, or launch failure is rank-local; agree on it here,
          * before after_iter reads accumulators that were never filled. Independent
@@ -11428,6 +11467,8 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
          * the same context.  With Mode B switched off the call stays on Mode D, as it was routed. */
         if (path == DispatchPath::ModeD_DeviceFused && busiest_rank_actives < nlr_mode_d_cont_rank_bound() &&
             nlr_mode_b_switched_on<Spec>()) {
+            after_iter_split.finish();
+            NlrSplitPhase handoff_split(g_nlr_split.writeback_s, measure_mode_d);
             bool deferred_ok = false;
             if constexpr (nlr_mode_d_iterates_on_device_v<Spec> && nlr_spec_has_device_iterative_writeback_v<Spec>) {
                 deferred_ok = nlr_mode_d_handoff_tail_defer_device_wb<Spec>(drv, device_written, deferred_tail_mask);
@@ -11451,6 +11492,7 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
         }
     }
 
+    if(measure_mode_d) {writeback_t0 = MPI_Wtime();}
     /* A call that iterated on the device to its end: every result written back from the device's copy. */
     if constexpr (nlr_mode_d_iterates_on_device_v<Spec>) {
         if(drv.mode_d_lease && !drv.mode_d_lease->stopped) {nlr_mode_d_iteration_end<Spec>(drv, device_written, drv.global_active_total);}
@@ -11558,6 +11600,8 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
 
     }  /* end inner scope: driver destructs HERE */
 
+    if(path == DispatchPath::ModeD_DeviceFused) {mode_d_lease.release();}
+    if(measure_mode_d) {g_nlr_split.writeback_s += MPI_Wtime() - writeback_t0;}
     /* Drain an agreed iteration stop on every rank after driver cleanup,
      * before callers (e.g. density_finalize_post_runner) can read skipped writebacks. */
     if (iter_stopped) {

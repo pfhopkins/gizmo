@@ -693,6 +693,25 @@ void set_non_standard_physics_for_current_time(void)
 
 
 
+/* These phases are charged to CPU_COOLINGSFR outside the cooling and SF kernels. */
+#if defined(COOLING) || defined(NUCLEAR_NETWORK) || defined(COOL_DISK_BETA) || \
+    defined(CBE_INTEGRATOR_COLLISIONS) || defined(COOL_PLANET_HEATING)
+static void poll_cooling_stop_and_charge()
+{
+    static long long calls = 0;
+    static double stop_poll_s = 0.0;
+    const double t0 = (ThisTask == 0) ? MPI_Wtime() : 0.0;
+    gizmo_exit_bad_stop_if_requested("run:after_cooling_sfr");
+    if(ThisTask == 0) {
+        stop_poll_s += MPI_Wtime() - t0;
+        if(++calls % 100 == 0) {
+            printf("..sfr_split (rank0, cooling_polls=%lld) cooling_stop_poll_s=%.6f\n", calls, stop_poll_s);
+        }
+    }
+    cpu_charge(CPU_COOLINGSFR, measure_time());
+}
+#endif
+
 void calculate_non_standard_physics(void)
 {
 #ifdef PARTICLE_EXCISION
@@ -798,7 +817,7 @@ void calculate_non_standard_physics(void)
 #endif
         cooling_parent_routine();
     }
-    gizmo_exit_bad_stop_if_requested("run:after_cooling_sfr"); cpu_charge(CPU_COOLINGSFR, measure_time());
+    poll_cooling_stop_and_charge();
 #endif
 
 #ifdef TRANSPORT_SUBCYCLE
@@ -811,7 +830,17 @@ void calculate_non_standard_physics(void)
 #endif
 #if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
     /* Zero DtInternalEnergy on GPU (when unsplit) and release cached per-step cooling active map. */
+    static long long cooling_finish_calls = 0;
+    static double cooling_finish_s = 0.0;
+    const double finish_t0 = (ThisTask == 0) ? MPI_Wtime() : 0.0;
     cooling_subcycle_finish();
+    if(ThisTask == 0) {
+        cooling_finish_s += MPI_Wtime() - finish_t0;
+        if(++cooling_finish_calls % 100 == 0) {
+            printf("..sfr_split (rank0, cooling_finish_calls=%lld) cooling_finish_s=%.6f\n",
+                   cooling_finish_calls, cooling_finish_s);
+        }
+    }
 #endif
 #if defined(RT_CHEM_PHOTOION) && defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0) && defined(TRANSPORT_SUBCYCLE_COOLING) && defined(OUTPUT_ADDITIONAL_RUNINFO)
     if(Flag_FullStep) {rt_write_chemistry_stats();} /* after the sub-steps that advanced the ionization states */
@@ -823,24 +852,24 @@ void calculate_non_standard_physics(void)
 
 #ifdef NUCLEAR_NETWORK
     nuclear_parent_routine(); // nuclear burning (operator-split, before cooling; fixup is done inside on compact arrays) //
-    gizmo_exit_bad_stop_if_requested("run:after_cooling_sfr"); cpu_charge(CPU_COOLINGSFR, measure_time());
+    poll_cooling_stop_and_charge();
 #endif
 
 #if defined(COOLING) && !defined(TRANSPORT_SUBCYCLE_COOLING)
     cooling_parent_routine(); // top-level cooling and chemistry subroutine //
-    gizmo_exit_bad_stop_if_requested("run:after_cooling_sfr"); cpu_charge(CPU_COOLINGSFR, measure_time()); // finish time calc for SFR+cooling
+    poll_cooling_stop_and_charge(); // finish time calc for SFR+cooling
 #endif
 #ifdef COOL_DISK_BETA
     disk_betacool_parent_routine(); // simple beta-cooling for disk problems (mutually exclusive with COOLING) //
-    gizmo_exit_bad_stop_if_requested("run:after_cooling_sfr"); cpu_charge(CPU_COOLINGSFR, measure_time());
+    poll_cooling_stop_and_charge();
 #endif
 #ifdef CBE_INTEGRATOR_COLLISIONS
     cbe_collision_parent_routine(); // operator-split intra-cell CBE collision operators (relax basis DF toward local Maxwellian, etc.) //
-    gizmo_exit_bad_stop_if_requested("run:after_cooling_sfr"); cpu_charge(CPU_COOLINGSFR, measure_time());
+    poll_cooling_stop_and_charge();
 #endif
 #ifdef COOL_PLANET_HEATING
     planet_heating_parent_routine(); // radiogenic decay + accretional background heating for solid bodies //
-    gizmo_exit_bad_stop_if_requested("run:after_cooling_sfr"); cpu_charge(CPU_COOLINGSFR, measure_time());
+    poll_cooling_stop_and_charge();
 #endif
 
 #if defined(TRANSPORT_SUBCYCLE) && defined(RADTRANSFER) && defined(RT_SOURCE_INJECTION) && !defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION)
@@ -864,8 +893,7 @@ void calculate_non_standard_physics(void)
     grain_promotion_parent_routine();
 #endif
 #ifdef GALSF /* star/sink particle formation */
-    star_formation_parent_routine(); // top-level star formation routine (because this involves common particle conversions, want to keep this at end of this subroutine) //
-    gizmo_exit_bad_stop_if_requested("run:after_cooling_sfr"); cpu_charge(CPU_COOLINGSFR, measure_time()); // finish time calc for SFR+cooling
+    star_formation_parent_routine(); // keep particle conversions last; its count vote also checks for a stop //
 #endif
 
 #ifdef SINK_INTERACT_ON_GAS_TIMESTEP
