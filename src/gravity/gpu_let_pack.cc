@@ -820,13 +820,14 @@ static int gpu_let_node_essential(const GpuLetOpenNode &q, int rank,
                                   long long *evals, int *errors)
 {
     (void) periodic_half; (void) half_limit; (void) bounds_enabled;
-    const int begin = cover_off[rank], end = begin + cover_cnt[rank];
+    const int begin = cover_off[rank], cnt = cover_cnt[rank];
+    if(cnt <= 0) {return 0;}
     int cstack[64], sp = 1;
-    cstack[0] = begin;
+    cstack[0] = 0;
     while(sp > 0) {
         const int ci = cstack[--sp];
-        if(ci < begin || ci >= end) {Kokkos::atomic_exchange(errors, 1); return 0;}
-        const LETCoverNode &c = cover[ci];
+        if(ci < 0 || ci >= cnt) {Kokkos::atomic_exchange(errors, 1); return 0;}
+        const LETCoverNode &c = cover[begin + ci];
         ++(*evals);
         const gravtree_open_t d = gravtree_open_decision_cell_ch(
             q.cen[0], q.cen[1], q.cen[2], q.com[0], q.com[1], q.com[2],
@@ -864,8 +865,8 @@ static void gpu_let_count_pair(const GpuLetPreEncodedTable &l, const GpuLetDestC
        !gpu_let_node_essential(top, r, d.cover, d.cover_off, d.cover_cnt, d.rcut, d.rcut2,
                                d.err_tol_force_acc, d.periodic_half, d.cover_half_limit,
                                d.is_first_step, d.cover_bounds_enabled, evals, errors)) {return;}
-    GpuLetDfsFrame stack[96]; int sp = 1; int bad = 0;
-    stack[0] = {top.nextnode, top.sibling, l.domain_node_index[tl], -1, -1, -1, 0, 0};
+    GpuLetDfsFrame stack[96]; int sp = 1;
+    stack[0] = {top.nextnode, top.sibling, l.domain_node_index[tl], -1, -1, 0, 0, 0};
     while(sp > 0) {
         GpuLetDfsFrame &f = stack[sp - 1];
         int child = f.child;
@@ -933,9 +934,29 @@ static void gpu_let_patch(unsigned char *payload, int kind, size_t off, int valu
     if(at >= 0) {memcpy(payload + off + (size_t) at, &value, sizeof(int));}
 }
 
-/* Pass 2 uses the same traversal as pass 1.  The level frames hold the last
- * emitted record of each open level; this is enough to resolve every sibling
- * edge in preorder without recursion or a per-record side table. */
+KOKKOS_INLINE_FUNCTION
+static int gpu_let_link_emitted(GpuLetDfsFrame &fr, int out_idx, size_t out_pay,
+                                int rec_base, int wire_base,
+                                const unsigned char *out_kinds, unsigned char *out_payload,
+                                int *pend_out, size_t *pend_pay, int *n_pend,
+                                const GpuLetPreEncodedTable &l)
+{
+    if(fr.first_child < 0) {fr.first_child = out_idx;}
+    for(int q = fr.tail; q < *n_pend; ++q) {
+        gpu_let_patch(out_payload, (int)out_kinds[rec_base + pend_out[q]], pend_pay[q], wire_base + out_idx, 0, l);
+    }
+    *n_pend = fr.tail;
+    if(*n_pend >= 96) {return 0;}
+    pend_out[*n_pend] = out_idx;
+    pend_pay[*n_pend] = out_pay;
+    ++(*n_pend);
+    return 1;
+}
+
+/* Pass 2 uses the same traversal as pass 1.  A bounded right-spine stack
+ * (pend_out/pend_pay, depth <= 96) holds all emitted nodes whose sibling link
+ * resolves to the next emitted sibling at their enclosing level, reproducing
+ * let_relabel_subtree() in O(1) amortized time with destination-local wire indices. */
 KOKKOS_INLINE_FUNCTION
 static void gpu_let_emit_pair(const GpuLetPreEncodedTable &l, const GpuLetDestCover &d,
                               int r, int tl, int rec_base, int dest_rec_base,
@@ -945,16 +966,18 @@ static void gpu_let_emit_pair(const GpuLetPreEncodedTable &l, const GpuLetDestCo
 {
     const int u = l.domain_node_index[tl] - l.node_base;
     if(u < 0 || u >= l.num_nodes) {Kokkos::atomic_exchange(errors + 1, 1); return;}
+    const int wire_base = rec_base - dest_rec_base;
     const GpuLetOpenNode &top = l.open_nodes[u];
-    int sp = 1, w = 0; int bad = 0; long long ignored_evals = 0;
-    GpuLetDfsFrame fs[96]; fs[0] = {top.nextnode, top.sibling, l.domain_node_index[tl], -1, -1, -1, 0, 0};
+    int sp = 1, w = 0, n_pend = 0; int bad = 0; long long ignored_evals = 0;
+    int pend_out[96]; size_t pend_pay[96];
+    GpuLetDfsFrame fs[96]; fs[0] = {top.nextnode, top.sibling, l.domain_node_index[tl], -1, -1, 0, 0, 0};
     while(sp > 0) {
         GpuLetDfsFrame &f = fs[sp - 1];
         if(f.child == f.stop || f.child < 0) {
             if(f.parent_out >= 0) {
                 const int pkind = (int)out_kinds[rec_base + f.parent_out];
                 if(f.first_child >= 0) {
-                    gpu_let_patch(out_payload, pkind, f.parent_pay, rec_base + f.first_child, 1, l);
+                    gpu_let_patch(out_payload, pkind, f.parent_pay, wire_base + f.first_child, 1, l);
                 } else {
                     gpu_let_patch(out_payload, pkind, f.parent_pay, LET_WIRE_EXIT, 1, l);
                     if(pkind == LET_WIRE_KIND_FULL && l.full_tag_off >= 0) {
@@ -963,16 +986,14 @@ static void gpu_let_emit_pair(const GpuLetPreEncodedTable &l, const GpuLetDestCo
                     }
                 }
             }
-            const int root = (f.parent_out >= 0) ? f.parent_out : f.first_child;
-            const int tail = (f.tail >= 0) ? f.tail : f.parent_out;
             --sp;
             if(sp == 0) {
-                if(tail >= 0) gpu_let_patch(out_payload, (int)out_kinds[rec_base + tail], f.tail_pay, LET_WIRE_EXIT, 0, l);
-                out_hdrs[hdr_idx] = {tl, dest_rec_base, w, 0};
+                for(int q = 0; q < n_pend; ++q) {
+                    gpu_let_patch(out_payload, (int)out_kinds[rec_base + pend_out[q]], pend_pay[q], LET_WIRE_EXIT, 0, l);
+                }
+                out_hdrs[hdr_idx] = {tl, wire_base, w, 0};
                 return;
             }
-            GpuLetDfsFrame &p = fs[sp - 1];
-            if(root >= 0 && tail >= 0) {p.tail = tail; p.tail_pay = (f.tail >= 0) ? f.tail_pay : f.parent_pay;}
             continue;
         }
         const int child = f.child;
@@ -990,17 +1011,19 @@ static void gpu_let_emit_pair(const GpuLetPreEncodedTable &l, const GpuLetDestCo
                     const int kind = (int) l.b_kind[bidx]; const size_t this_pay = pay_base;
                     const int out = w++; out_kinds[rec_base + out] = (unsigned char) kind;
                     memcpy(out_payload + this_pay, l.b_bytes + l.b_off[bidx], (size_t)(l.b_off[bidx + 1] - l.b_off[bidx]));
-                    if(f.first_child < 0) f.first_child = out; else gpu_let_patch(out_payload, (int)out_kinds[rec_base + f.tail], f.tail_pay, rec_base + out, 0, l);
-                    f.tail = out; f.tail_pay = this_pay; pay_base += (size_t)(l.b_off[bidx + 1] - l.b_off[bidx]);
+                    gpu_let_patch(out_payload, kind, this_pay, LET_WIRE_EXIT, 1, l);
+                    if(!gpu_let_link_emitted(f, out, this_pay, rec_base, wire_base, out_kinds, out_payload, pend_out, pend_pay, &n_pend, l)) {bad = 1; break;}
+                    pay_base += (size_t)(l.b_off[bidx + 1] - l.b_off[bidx]);
                 } else {
                     for(int m = 0; m < b.n_members; ++m) {
                         const int member = b.members[m]; const int kind = (int) l.p_kind[member];
                         if(kind <= 0 || kind >= LET_WIRE_KIND_COUNT) {bad = 1; break;}
                         const int out = w++; out_kinds[rec_base + out] = (unsigned char) kind;
-                        if(f.first_child < 0) f.first_child = out; else gpu_let_patch(out_payload, (int)out_kinds[rec_base + f.tail], f.tail_pay, rec_base + out, 0, l);
-                        memcpy(out_payload + pay_base, l.p_bytes + l.p_off[member], (size_t)l.kind_size[kind]);
-                        gpu_let_patch(out_payload, kind, pay_base, LET_WIRE_EXIT, 1, l);
-                        f.tail = out; f.tail_pay = pay_base; pay_base += (size_t)l.kind_size[kind];
+                        const size_t this_pay = pay_base;
+                        memcpy(out_payload + this_pay, l.p_bytes + l.p_off[member], (size_t)l.kind_size[kind]);
+                        gpu_let_patch(out_payload, kind, this_pay, LET_WIRE_EXIT, 1, l);
+                        if(!gpu_let_link_emitted(f, out, this_pay, rec_base, wire_base, out_kinds, out_payload, pend_out, pend_pay, &n_pend, l)) {bad = 1; break;}
+                        pay_base += (size_t)l.kind_size[kind];
                     }
                 }
                 if(bad) {break;} f.child = b.boundary; continue;
@@ -1009,10 +1032,11 @@ static void gpu_let_emit_pair(const GpuLetPreEncodedTable &l, const GpuLetDestCo
             const int kind = (int) l.p_kind[child];
             if(kind <= 0 || kind >= LET_WIRE_KIND_COUNT) {bad = 1; break;}
             const int out = w++; out_kinds[rec_base + out] = (unsigned char) kind;
-            memcpy(out_payload + pay_base, l.p_bytes + l.p_off[child], (size_t) l.kind_size[kind]);
-            if(f.first_child < 0) f.first_child = out; else gpu_let_patch(out_payload, (int)out_kinds[rec_base + f.tail], f.tail_pay, rec_base + out, 0, l);
-            gpu_let_patch(out_payload, kind, pay_base, LET_WIRE_EXIT, 1, l);
-            f.tail = out; f.tail_pay = pay_base; pay_base += (size_t) l.kind_size[kind]; f.child = l.nextnode[child]; continue;
+            const size_t this_pay = pay_base;
+            memcpy(out_payload + this_pay, l.p_bytes + l.p_off[child], (size_t) l.kind_size[kind]);
+            gpu_let_patch(out_payload, kind, this_pay, LET_WIRE_EXIT, 1, l);
+            if(!gpu_let_link_emitted(f, out, this_pay, rec_base, wire_base, out_kinds, out_payload, pend_out, pend_pay, &n_pend, l)) {bad = 1; break;}
+            pay_base += (size_t) l.kind_size[kind]; f.child = l.nextnode[child]; continue;
         }
         if(child < l.node_base) {bad = 1; break;}
         if(child < l.node_base + l.max_nodes) {
@@ -1023,8 +1047,8 @@ static void gpu_let_emit_pair(const GpuLetPreEncodedTable &l, const GpuLetDestCo
             const int out = w++; out_kinds[rec_base + out] = (unsigned char) kind;
             const size_t this_pay = pay_base;
             memcpy(out_payload + this_pay, l.n_bytes + l.n_off[cu], (size_t) l.kind_size[kind]);
-            if(f.first_child < 0) f.first_child = out; else gpu_let_patch(out_payload, (int)out_kinds[rec_base + f.tail], f.tail_pay, rec_base + out, 0, l);
-            f.tail = out; f.tail_pay = this_pay; pay_base += (size_t) l.kind_size[kind]; f.child = n.sibling;
+            if(!gpu_let_link_emitted(f, out, this_pay, rec_base, wire_base, out_kinds, out_payload, pend_out, pend_pay, &n_pend, l)) {bad = 1; break;}
+            pay_base += (size_t) l.kind_size[kind]; f.child = n.sibling;
             if(!(n.bitflags & (1u << BITFLAG_MULTIPLEPARTICLES))) {gpu_let_patch(out_payload, kind, this_pay, LET_WIRE_EXIT, 1, l); continue;}
             if(!gpu_let_node_essential(n, r, d.cover, d.cover_off, d.cover_cnt, d.rcut, d.rcut2,
                                        d.err_tol_force_acc, d.periodic_half, d.cover_half_limit,
@@ -1034,7 +1058,7 @@ static void gpu_let_emit_pair(const GpuLetPreEncodedTable &l, const GpuLetDestCo
                 continue;
             }
             if(sp >= 96) {bad = 1; break;}
-            fs[sp++] = {n.nextnode, n.sibling, child, out, -1, -1, this_pay, 0};
+            fs[sp++] = {n.nextnode, n.sibling, child, out, -1, n_pend, this_pay, 0};
             continue;
         }
         if(child < l.node_base + l.max_nodes + l.max_foreign_nodes) {bad = 1; break;}
@@ -1141,7 +1165,11 @@ extern "C" int gpu_let_pack_all_destinations(
     Kokkos::parallel_for("gpu_let_pack_count", Kokkos::RangePolicy<LetExSpace>(ex, 0, pairs), KOKKOS_LAMBDA(const size_t ix) {
         const int di = (int)(ix / (size_t)ld.n_own), k = (int)(ix % (size_t)ld.n_own);
         const int r = (di < ld.this_task) ? di : di + 1;
-        if(r >= dd.ntask || dd.cover_cnt[r] <= 0) {return;}
+        if(r >= dd.ntask || dd.cover_cnt[r] <= 0) {
+            p.pair_rec_cnt_d[ix] = 0; p.pair_pay_bytes_d[ix] = 0; p.pair_open_evals_d[ix] = 0;
+            for(int q = 0; q < 4; ++q) {p.pair_leaf_counts_d[4 * ix + q] = 0;}
+            return;
+        }
         const int tl = ld.own_topleaves[k];
         gpu_let_count_pair(ld, dd, r, tl, &p.pair_rec_cnt_d[ix], &p.pair_pay_bytes_d[ix],
                            &p.pair_open_evals_d[ix], &p.pair_leaf_counts_d[4 * ix], p.error_flags_d);
