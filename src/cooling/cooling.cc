@@ -1190,17 +1190,18 @@ void cooling_parent_routine(void)
 #endif
     if(!cool_map_on_device) {
 #if defined(_OPENMP) && !defined(GALSF_FB_TURNOFF_COOLING)
-    if(n_act_all >= 8192) {
+    if(n_act_all >= 512) {
         const int nthr = omp_get_max_threads();
-        std::vector<size_t> thr_cnt;
+        static std::vector<size_t> thr_cnt;
         try {
             cool_indices.resize(n_act_all);
-            thr_cnt.assign((size_t) nthr, 0);
+            thr_cnt.resize((size_t) nthr);
         } catch(const std::bad_alloc &) {
             gizmo_request_controlled_stop(7717, "cooling_parent_routine: failed to allocate cool_indices",
                                           __FILE__, __LINE__, __FUNCTION__);
             return;
         }
+        std::fill(thr_cnt.begin(), thr_cnt.end(), 0);
         int *ci_ptr = cool_indices.data();
         const int *act_ptr = ActiveParticleList.data();
 #pragma omp parallel for schedule(static, 1) num_threads(nthr)

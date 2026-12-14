@@ -45,6 +45,7 @@ int gravity_walk_route_to_host_ex(const int *idx_list, long long n_local_active)
  * of rescanning all of ActiveParticleList under the OpenMP critical section. */
 static const int *GravPrimaryCandPos = NULL;
 static int        GravPrimaryLoopLen = 0;
+static bool       GravPrimaryCandidatesPrewalked = false;
 
 /*! \file gravtree.c
  *  \brief main driver routines for gravitational (short-range) force computation
@@ -483,6 +484,7 @@ gravity_walk_attempt:
         NextParticle = 0;	/* begin with this index */
         GravPrimaryCandPos = NULL;
         GravPrimaryLoopLen = (int) ActiveParticleList.size();
+        GravPrimaryCandidatesPrewalked = false;
 #ifdef _OPENMP
         #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) ActiveParticleList.size()))
 #endif
@@ -523,6 +525,7 @@ gravity_walk_attempt:
                 if(cand_pos && cand_n == host_candidates) {
                     GravPrimaryCandPos = cand_pos;
                     GravPrimaryLoopLen = cand_n;
+                    GravPrimaryCandidatesPrewalked = true;
                 }
             }
         }
@@ -1192,14 +1195,20 @@ void *gravity_primary_loop(void *p)
         if(batch_count == 0) {break;}
         int buffer_full = 0;
         /* SSOT pre-walk candidacy (Mass>0 + Hermite eligibility + needs_new_treeforce);
-         * non-candidates are marked done so the finalization loop skips them, and the
-         * candidates close up in place so consecutive ones form a packet below. */
+         * the GPU host-candidate path already applied this filter and carries only
+         * candidates here.  Otherwise non-candidates are marked done so the
+         * finalization loop skips them, and candidates close up in place so consecutive
+         * ones form a packet below. */
         int n_candidates = 0;
-        for(int b = 0; b < batch_count; b++)
-        {
-            i = batch[b];
-            if(!gravity_treewalk_candidate_prewalk(i, batch_pos[b])) {ProcessedFlag[i]=1; continue;}
-            batch[n_candidates++] = i;
+        if(GravPrimaryCandidatesPrewalked) {
+            n_candidates = batch_count;
+        } else {
+            for(int b = 0; b < batch_count; b++)
+            {
+                i = batch[b];
+                if(!gravity_treewalk_candidate_prewalk(i, batch_pos[b])) {ProcessedFlag[i]=1; continue;}
+                batch[n_candidates++] = i;
+            }
         }
 
 #if defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC) && !defined(PMGRID)

@@ -1460,7 +1460,11 @@ static void mhd_cg_iter_ghost_unpack(int index, const char *src)
 
 static int mhd_cg_iter_ghost_pack_device(const int *d_slots, char *d_buf, int n, size_t rb)
 {
-    if(rb != sizeof(struct mhd_cg_iter_ghost_payload) || !gizmo_particle_storage_device_reads_in_place()) {return 0;}
+    if(rb != sizeof(struct mhd_cg_iter_ghost_payload)
+       || !gizmo_particle_storage_device_reads_in_place()
+       || gizmo_gpu_default_space_is_host()) {
+        return 0;
+    }
     if(!d_slots && !d_buf && n == 0) {return 1;}
     if(n <= 0) {return 1;}
     const struct particle_data *P_d = P;
@@ -1470,12 +1474,17 @@ static int mhd_cg_iter_ghost_pack_device(const int *d_slots, char *d_buf, int n,
     try {
         Kokkos::parallel_for("mhd_cg_iter_pack_dev", Kokkos::RangePolicy<>(0, n),
             KOKKOS_LAMBDA(const int k) {
-                struct mhd_cg_iter_ghost_payload rec;
-                mhd_cg_iter_pack_one(P_d, C_d, ngas, d_slots[k], rec);
-                dst_arr[k] = rec;
+                mhd_cg_iter_pack_one(P_d, C_d, ngas, d_slots[k], dst_arr[k]);
             });
-        Kokkos::fence();
+        Kokkos::fence("mhd_cg_iter_pack_dev_fence");
+        if(gizmo_gpu_check_last_error("mhd_cg_iter_pack_dev", n, 0)) {return -1;}
     } catch(...) {
+        try { Kokkos::fence("mhd_cg_iter_pack_dev_recover"); }
+        catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009003,
+                "mhd_cg_iter_ghost_pack_device: recovery fence failed",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
         gizmo_request_controlled_stop(90009001, "mhd_cg_iter_ghost_pack_device: kernel failed", __FILE__, __LINE__, __FUNCTION__);
         return -1;
     }
@@ -1485,7 +1494,11 @@ static int mhd_cg_iter_ghost_pack_device(const int *d_slots, char *d_buf, int n,
 static int mhd_cg_iter_ghost_unpack_device(const int *d_slots, const char *d_buf, int n, size_t rb,
                                            const int * /*h_slots*/, int /*class_id*/)
 {
-    if(rb != sizeof(struct mhd_cg_iter_ghost_payload) || !gizmo_particle_storage_device_reads_in_place()) {return 0;}
+    if(rb != sizeof(struct mhd_cg_iter_ghost_payload)
+       || !gizmo_particle_storage_device_reads_in_place()
+       || gizmo_gpu_default_space_is_host()) {
+        return 0;
+    }
     if(n == -2) {return 1;} /* unpack_device fences before returning, so no async work remains */
     if(!d_slots && !d_buf && n == 0) {return 1;}
     if(n <= 0) {return 1;}
@@ -1497,10 +1510,17 @@ static int mhd_cg_iter_ghost_unpack_device(const int *d_slots, const char *d_buf
             KOKKOS_LAMBDA(const int k) {
                 mhd_cg_iter_unpack_one(P_d, C_d, d_slots[k], src_arr[k]);
             });
-        Kokkos::fence();
+        Kokkos::fence("mhd_cg_iter_unpack_dev_fence");
+        if(gizmo_gpu_check_last_error("mhd_cg_iter_unpack_dev", n, 0)) {return -1;}
     } catch(...) {
+        try { Kokkos::fence("mhd_cg_iter_unpack_dev_recover"); }
+        catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009003,
+                "mhd_cg_iter_ghost_unpack_device: recovery fence failed",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
         gizmo_request_controlled_stop(90009001, "mhd_cg_iter_ghost_unpack_device: kernel failed", __FILE__, __LINE__, __FUNCTION__);
-        return 1;
+        return -1;
     }
     return 1;
 }
@@ -2606,7 +2626,10 @@ void hydro_gradient_calc(void)
                 static const struct ghost_compact_record mhd_cg_rec = {
                     sizeof(struct mhd_cg_iter_ghost_payload),
                     mhd_cg_iter_ghost_pack,
-                    mhd_cg_iter_ghost_unpack
+                    mhd_cg_iter_ghost_unpack,
+                    NULL, NULL,
+                    mhd_cg_iter_ghost_pack_device,
+                    mhd_cg_iter_ghost_unpack_device
                 };
                 gizmo_hydro_corridor_refresh_ghost_values_compact_active_gas("mhd_cg_iter", &mhd_cg_rec);
             }
