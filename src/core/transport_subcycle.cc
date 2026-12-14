@@ -56,6 +56,7 @@ extern int  hydro_substep_dev_cache_flush_ghosts_to_host(struct gas_cell_data *,
 extern "C" void hydro_substep_zero_ghost_wakeup_gpu(int, int);
 extern "C" int  transport_subcycle_check_active_subseq_gpu(const int *, int, const int *, int, int *, int *);
 extern "C" int  transport_subcycle_check_ghosts_eligible_gpu(int, int, int *);
+extern "C" int  transport_subcycle_prune_csr_gpu(int, int, int64_t, int *, int64_t *, int *, struct gpu_neighbor_list_t *, int *, int64_t *);
 #ifdef TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE
 extern int  transport_restore_tier1_pack_device(const int *, char *, int, size_t);
 extern int  transport_restore_tier1_unpack_device(const int *, const char *, int, size_t, const int *, int);
@@ -439,29 +440,35 @@ static int transport_subcycle_reuse_kept_topology(void)
         }
         int new_n_act = gizmo_sym_num_active;
         if(need_local_prune) {
-            gpu_ngb_list_free(&gizmo_sym_neighbor_list_device);   /* host compaction invalidates the parked device CSR */
             const int old_n_act = gizmo_sym_num_active;
             const int64_t old_pairs = gizmo_sym_neighbor_list.total_pairs;
-            new_n_act = 0;
             int64_t new_pairs = 0;
             int64_t *offsets = gizmo_sym_neighbor_list.offsets;
             int *neighbors = gizmo_sym_neighbor_list.neighbors;
-            if(old_n_act > 0 && offsets && neighbors) {
-                for(int aa = 0; aa < old_n_act; aa++) {
-                    const int i = gizmo_sym_active_indices[aa];
-                    const int64_t q0 = offsets[aa], q1 = offsets[aa + 1];
-                    if(i < 0 || i >= NumPart || P[i].Type != 0 || P[i].Mass <= 0) {continue;}
-                    gizmo_sym_active_indices[new_n_act] = i;
-                    offsets[new_n_act] = new_pairs;
-                    for(int64_t q = q0; q < q1; q++) {
-                        const int j = neighbors[q];
-                        if(j >= 0 && j < NumPart && P[j].Type == 0 && P[j].Mass > 0) {
-                            neighbors[new_pairs++] = j;
+            int pruned_gpu_or_fast = transport_subcycle_prune_csr_gpu(
+                NumPart, old_n_act, old_pairs, gizmo_sym_active_indices, offsets, neighbors,
+                &gizmo_sym_neighbor_list_device, &new_n_act, &new_pairs);
+            if(!pruned_gpu_or_fast) {
+                gpu_ngb_list_free(&gizmo_sym_neighbor_list_device);
+                new_n_act = 0;
+                new_pairs = 0;
+                if(old_n_act > 0 && offsets && (old_pairs == 0 || neighbors)) {
+                    for(int aa = 0; aa < old_n_act; aa++) {
+                        const int i = gizmo_sym_active_indices[aa];
+                        const int64_t q0 = offsets[aa], q1 = offsets[aa + 1];
+                        if(i < 0 || i >= NumPart || P[i].Type != 0 || P[i].Mass <= 0) {continue;}
+                        gizmo_sym_active_indices[new_n_act] = i;
+                        offsets[new_n_act] = new_pairs;
+                        for(int64_t q = q0; q < q1; q++) {
+                            const int j = neighbors[q];
+                            if(j >= 0 && j < NumPart && P[j].Type == 0 && P[j].Mass > 0) {
+                                neighbors[new_pairs++] = j;
+                            }
                         }
+                        new_n_act++;
                     }
-                    new_n_act++;
+                    offsets[new_n_act] = new_pairs;
                 }
-                offsets[new_n_act] = new_pairs;
             }
             /* Keep memory_ledger kept-list accounting exact against free_neighbor_list / gizmo_sym_neighbor_list_free */
             if(gizmo_sym_neighbor_list.on_heap) {
