@@ -966,14 +966,19 @@ static void pm_nonperiodic_diff_force(int dim, const fftw_real *pot_grid, fftw_r
   const long xx_lo = (slabstart_x > 2) ? (long) slabstart_x : 2;
   const long xx_hi = ((slabstart_x + nslab_x) < (GRID / 2 - 2)) ? (long) (slabstart_x + nslab_x) : (long) (GRID / 2 - 2);
   if(xx_hi <= xx_lo) {return;}
-  const long long stencil_work = (long long) (xx_hi - xx_lo) * (GRID / 2 - 4) * (GRID / 2 - 4);
+  const long long stencil_ny = GRID / 2 - 4;
+  const long long stencil_nz = GRID / 2 - 4;
+  const long long stencil_work = (long long) (xx_hi - xx_lo) * stencil_ny * stencil_nz;
   const int stencil_threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, stencil_work);
 #ifdef _OPENMP
-#pragma omp parallel for collapse(2) schedule(static) if(stencil_threaded)
+#pragma omp parallel for schedule(static) if(stencil_threaded)
 #endif
-  for(long xx_i = xx_lo; xx_i < xx_hi; xx_i++)
-    for(long y = 2; y < GRID / 2 - 2; y++)
+  for(long long cell = 0; cell < stencil_work; cell++)
       {
+        const long long yz = cell % (stencil_ny * stencil_nz);
+        const long z = 2 + (long) (yz % stencil_nz);
+        const long y = 2 + (long) (yz / stencil_nz);
+        const long xx_i = xx_lo + (long) (cell / (stencil_ny * stencil_nz));
         const long x = xx_i - slabstart_x;
         if(dim == 0)
           {
@@ -982,9 +987,8 @@ static void pm_nonperiodic_diff_force(int dim, const fftw_real *pot_grid, fftw_r
             const size_t base_yr  = (size_t) (GRID / 2) * (x + (y + 1) * nslab_x);
             const size_t base_yll = (size_t) (GRID / 2) * (x + (y - 2) * nslab_x);
             const size_t base_yrr = (size_t) (GRID / 2) * (x + (y + 2) * nslab_x);
-            for(long z = 2; z < GRID / 2 - 2; z++)
-              out_grid[base_y + z] = pm_nonperiodic_stencil_force4(pot_grid[base_yl + z], pot_grid[base_yr + z],
-                                                                   pot_grid[base_yll + z], pot_grid[base_yrr + z], fac);
+            out_grid[base_y + z] = pm_nonperiodic_stencil_force4(pot_grid[base_yl + z], pot_grid[base_yr + z],
+                                                                 pot_grid[base_yll + z], pot_grid[base_yrr + z], fac);
           }
         else if(dim == 1)
           {
@@ -993,16 +997,14 @@ static void pm_nonperiodic_diff_force(int dim, const fftw_real *pot_grid, fftw_r
             const size_t base_yr  = (size_t) GRID2 * ((size_t) GRID * x + (y + 1));
             const size_t base_yll = (size_t) GRID2 * ((size_t) GRID * x + (y - 2));
             const size_t base_yrr = (size_t) GRID2 * ((size_t) GRID * x + (y + 2));
-            for(long z = 2; z < GRID / 2 - 2; z++)
-              out_grid[base_y + z] = pm_nonperiodic_stencil_force4(pot_grid[base_yl + z], pot_grid[base_yr + z],
-                                                                   pot_grid[base_yll + z], pot_grid[base_yrr + z], fac);
+            out_grid[base_y + z] = pm_nonperiodic_stencil_force4(pot_grid[base_yl + z], pot_grid[base_yr + z],
+                                                                 pot_grid[base_yll + z], pot_grid[base_yrr + z], fac);
           }
         else
           {
             const size_t base_y = (size_t) GRID2 * ((size_t) GRID * x + y);
-            for(long z = 2; z < GRID / 2 - 2; z++)
-              out_grid[base_y + z] = pm_nonperiodic_stencil_force4(pot_grid[base_y + z - 1], pot_grid[base_y + z + 1],
-                                                                   pot_grid[base_y + z - 2], pot_grid[base_y + z + 2], fac);
+            out_grid[base_y + z] = pm_nonperiodic_stencil_force4(pot_grid[base_y + z - 1], pot_grid[base_y + z + 1],
+                                                                 pot_grid[base_y + z - 2], pot_grid[base_y + z + 2], fac);
           }
       }
 }
@@ -1015,14 +1017,19 @@ static void pm_nonperiodic_diff_tidal(int dim, const fftw_real *pot_grid, fftw_r
   const long xx_lo = (slabstart_x > 2) ? (long) slabstart_x : 2;
   const long xx_hi = ((slabstart_x + nslab_x) < (GRID / 2 - 2)) ? (long) (slabstart_x + nslab_x) : (long) (GRID / 2 - 2);
   if(xx_hi <= xx_lo) {return;}
-  const long long stencil_work = (long long) (xx_hi - xx_lo) * (GRID / 2 - 4) * (GRID / 2 - 4);
+  const long long stencil_ny = GRID / 2 - 4;
+  const long long stencil_nz = GRID / 2 - 4;
+  const long long stencil_work = (long long) (xx_hi - xx_lo) * stencil_ny * stencil_nz;
   const int stencil_threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, stencil_work);
 #ifdef _OPENMP
-#pragma omp parallel for collapse(2) schedule(static) if(stencil_threaded)
+#pragma omp parallel for schedule(static) if(stencil_threaded)
 #endif
-  for(long xx = xx_lo; xx < xx_hi; xx++)
-    for(long y = 2; y < GRID / 2 - 2; y++)
+  for(long long cell = 0; cell < stencil_work; cell++)
       {
+        const long long yz = cell % (stencil_ny * stencil_nz);
+        const long z = 2 + (long) (yz % stencil_nz);
+        const long y = 2 + (long) (yz / stencil_nz);
+        const long xx = xx_lo + (long) (cell / (stencil_ny * stencil_nz));
         const long x = xx - slabstart_x;
         const long yl = y - 1, yr = y + 1;
         if(dim == 0)
@@ -1030,67 +1037,55 @@ static void pm_nonperiodic_diff_tidal(int dim, const fftw_real *pot_grid, fftw_r
             const size_t base_y  = (size_t) (GRID / 2) * (x + y * nslab_x);
             const size_t base_yl = (size_t) (GRID / 2) * (x + yl * nslab_x);
             const size_t base_yr = (size_t) (GRID / 2) * (x + yr * nslab_x);
-            for(long z = 2; z < GRID / 2 - 2; z++)
-              out_grid[base_y + z] = pm_nonperiodic_stencil_tidal_diag(pot_grid[base_yl + z], pot_grid[base_yr + z],
-                                                                       pot_grid[base_y + z], diag_prefac);
+            out_grid[base_y + z] = pm_nonperiodic_stencil_tidal_diag(pot_grid[base_yl + z], pot_grid[base_yr + z],
+                                                                     pot_grid[base_y + z], diag_prefac);
           }
         else if(dim == 1)
           {
-            for(long z = 2; z < GRID / 2 - 2; z++)
-              {
-                const long zl = z - 1, zr = z + 1;
-                out_grid[(size_t) nslab_x * (y + z * (GRID / 2)) + x] =
-                  pm_nonperiodic_stencil_tidal_offdiag(
-                    pot_grid[(size_t) nslab_x * (yl + zl * (GRID / 2)) + x],
-                    pot_grid[(size_t) nslab_x * (yr + zr * (GRID / 2)) + x],
-                    pot_grid[(size_t) nslab_x * (yl + zr * (GRID / 2)) + x],
-                    pot_grid[(size_t) nslab_x * (yr + zl * (GRID / 2)) + x],
-                    offdiag_prefac);
-              }
+            const long zl = z - 1, zr = z + 1;
+            out_grid[(size_t) nslab_x * (y + z * (GRID / 2)) + x] =
+              pm_nonperiodic_stencil_tidal_offdiag(
+                pot_grid[(size_t) nslab_x * (yl + zl * (GRID / 2)) + x],
+                pot_grid[(size_t) nslab_x * (yr + zr * (GRID / 2)) + x],
+                pot_grid[(size_t) nslab_x * (yl + zr * (GRID / 2)) + x],
+                pot_grid[(size_t) nslab_x * (yr + zl * (GRID / 2)) + x],
+                offdiag_prefac);
           }
         else if(dim == 2)
           {
             const size_t base_y  = (size_t) (GRID / 2) * (x + y * nslab_x);
             const size_t base_yl = (size_t) (GRID / 2) * (x + yl * nslab_x);
             const size_t base_yr = (size_t) (GRID / 2) * (x + yr * nslab_x);
-            for(long z = 2; z < GRID / 2 - 2; z++)
-              {
-                const long zl = z - 1, zr = z + 1;
-                out_grid[base_y + z] =
-                  pm_nonperiodic_stencil_tidal_offdiag(pot_grid[base_yl + zl], pot_grid[base_yr + zr],
-                                                       pot_grid[base_yl + zr], pot_grid[base_yr + zl],
-                                                       offdiag_prefac);
-              }
+            const long zl = z - 1, zr = z + 1;
+            out_grid[base_y + z] =
+              pm_nonperiodic_stencil_tidal_offdiag(pot_grid[base_yl + zl], pot_grid[base_yr + zr],
+                                                   pot_grid[base_yl + zr], pot_grid[base_yr + zl],
+                                                   offdiag_prefac);
           }
         else if(dim == 3)
           {
             const size_t base_y  = (size_t) GRID2 * ((size_t) GRID * x + y);
             const size_t base_yl = (size_t) GRID2 * ((size_t) GRID * x + yl);
             const size_t base_yr = (size_t) GRID2 * ((size_t) GRID * x + yr);
-            for(long z = 2; z < GRID / 2 - 2; z++)
-              out_grid[base_y + z] = pm_nonperiodic_stencil_tidal_diag(pot_grid[base_yl + z], pot_grid[base_yr + z],
-                                                                       pot_grid[base_y + z], diag_prefac);
+            out_grid[base_y + z] = pm_nonperiodic_stencil_tidal_diag(pot_grid[base_yl + z], pot_grid[base_yr + z],
+                                                                     pot_grid[base_y + z], diag_prefac);
           }
         else if(dim == 4)
           {
             const size_t base_y  = (size_t) GRID2 * (y  + (size_t) x * GRID);
             const size_t base_yl = (size_t) GRID2 * (yl + (size_t) x * GRID);
             const size_t base_yr = (size_t) GRID2 * (yr + (size_t) x * GRID);
-            for(long z = 2; z < GRID / 2 - 2; z++)
-              {
-                const long zl = z - 1, zr = z + 1;
-                out_grid[base_y + z] =
-                  pm_nonperiodic_stencil_tidal_offdiag(pot_grid[base_yl + zl], pot_grid[base_yr + zr],
-                                                       pot_grid[base_yl + zr], pot_grid[base_yr + zl],
-                                                       offdiag_prefac);
-              }
+            const long zl = z - 1, zr = z + 1;
+            out_grid[base_y + z] =
+              pm_nonperiodic_stencil_tidal_offdiag(pot_grid[base_yl + zl], pot_grid[base_yr + zr],
+                                                   pot_grid[base_yl + zr], pot_grid[base_yr + zl],
+                                                   offdiag_prefac);
           }
         else if(dim == 5)
           {
             const size_t base_y = (size_t) GRID2 * ((size_t) GRID * x + y);
-            for(long z = 2; z < GRID / 2 - 2; z++)
-              out_grid[base_y + z] = pm_nonperiodic_stencil_tidal_diag(pot_grid[base_y + z - 1], pot_grid[base_y + z + 1],
-                                                                       pot_grid[base_y + z], diag_prefac);
+            out_grid[base_y + z] = pm_nonperiodic_stencil_tidal_diag(pot_grid[base_y + z - 1], pot_grid[base_y + z + 1],
+                                                                     pot_grid[base_y + z], diag_prefac);
           }
       }
 }
@@ -1270,6 +1265,7 @@ static int pm_nonperiodic_halo_eval_and_gather(enum PmNonperiodicEvalMode mode,
   int recv_slot_owner[4] = {-1, -1, -1, -1};
   int n_send_msgs = 0;
   std::vector<int> owned_slab_slot;
+  std::vector<int> owned_slab_lx;
   int n_owned_packed = 0;
   const int own_hi = ((int) (slabstart_x + nslab_x) < GRID / 2) ? (int) (slabstart_x + nslab_x) : (GRID / 2);
   const int own_cnt = (nslab_x > 0 && slabstart_x < GRID / 2) ? (own_hi - (int) slabstart_x) : 0;
@@ -1293,6 +1289,7 @@ static int pm_nonperiodic_halo_eval_and_gather(enum PmNonperiodicEvalMode mode,
       try
         {
           owned_slab_slot.assign((size_t) own_cnt, -1);
+          owned_slab_lx.reserve((size_t) own_cnt);
           for(int t = 0; t < NTask; t++)
             {
               if(t == ThisTask) {continue;}
@@ -1302,7 +1299,11 @@ static int pm_nonperiodic_halo_eval_and_gather(enum PmNonperiodicEvalMode mode,
                   if(pm_nonperiodic_task_wants_halo_slab(t, slot, &gs) && gs >= slabstart_x && gs < own_hi)
                     {
                       const int lx = gs - (int) slabstart_x;
-                      if(owned_slab_slot[(size_t) lx] < 0) {owned_slab_slot[(size_t) lx] = n_owned_packed++;}
+                      if(owned_slab_slot[(size_t) lx] < 0)
+                        {
+                          owned_slab_slot[(size_t) lx] = n_owned_packed++;
+                          owned_slab_lx.push_back(lx);
+                        }
                       n_send_msgs++;
                     }
                 }
@@ -1392,20 +1393,19 @@ static int pm_nonperiodic_halo_eval_and_gather(enum PmNonperiodicEvalMode mode,
   const int half_slab_bytes_int = (int) half_slab_bytes_u64;
   if(n_owned_packed > 0)
     {
-      const int pack_thr = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) n_owned_packed * (long long) half_slab_elems);
-      for(int lx = 0; lx < own_cnt; lx++)
-        {
-          const int pslot = owned_slab_slot[(size_t) lx];
-          if(pslot < 0) {continue;}
-          fftw_real *dst = halo_send_buf + (size_t) pslot * half_slab_elems;
-          const fftw_real *src_slab = pot_grid + (size_t) lx * (size_t) GRID * (size_t) GRID2;
+      const long long pack_rows = (long long) n_owned_packed * (long long) half;
+      const int pack_thr = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, pack_rows);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(pack_thr)
 #endif
-          for(size_t y = 0; y < half; y++)
-            {
-              memcpy(dst + y * half, src_slab + y * (size_t) GRID2, half * sizeof(fftw_real));
-            }
+      for(long long row = 0; row < pack_rows; row++)
+        {
+          const int pslot = (int) (row / (long long) half);
+          const size_t y = (size_t) (row % (long long) half);
+          const int lx = owned_slab_lx[(size_t) pslot];
+          fftw_real *dst = halo_send_buf + (size_t) pslot * half_slab_elems;
+          const fftw_real *src_slab = pot_grid + (size_t) lx * (size_t) GRID * (size_t) GRID2;
+          memcpy(dst + y * half, src_slab + y * (size_t) GRID2, half * sizeof(fftw_real));
         }
     }
 
@@ -2170,9 +2170,7 @@ void pm_init_nonperiodic_free(void)
  */
 void pm_setup_nonperiodic_kernel(void)
 {
-  long i, j, k, x, y, z, ip;
-  double xx, yy, zz, r, u, fac;
-  double kx, ky, kz, k2, fx, fy, fz, ff;
+  long i, j, k;
 
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
   pm_nonperiodic_potential_valid_grnr = -1;
@@ -2187,19 +2185,29 @@ void pm_setup_nonperiodic_kernel(void)
   pm_init_nonperiodic_allocate();
 
 #if !defined(BOX_PERIODIC)
+#ifdef _OPENMP
+    const int kernel_zero_threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) fftsize);
+#pragma omp parallel for schedule(static) if(kernel_zero_threaded)
+#endif
     for(i = 0; i < fftsize; i++) {kernel[0][i] = 0;}	/* clear local density field */
 #ifdef DM_SCALARFIELD_SCREENING
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(kernel_zero_threaded)
+#endif
     for(i = 0; i < fftsize; i++) {kernel_scalarfield[0][i] = 0;}	/* clear local density field */
 #endif
 
+#ifdef _OPENMP
+#pragma omp parallel for collapse(3) schedule(static) if(kernel_zero_threaded)
+#endif
   for(i = slabstart_x; i < (slabstart_x + nslab_x); i++)
     for(j = 0; j < GRID; j++)
       for(k = 0; k < GRID; k++)
 	{
-	  xx = ((double) i) / GRID;
-	  yy = ((double) j) / GRID;
-	  zz = ((double) k) / GRID;
-
+	  double xx = ((double) i) / GRID;
+	  double yy = ((double) j) / GRID;
+	  double zz = ((double) k) / GRID;
+	  double r, u, fac;
 	  if(xx >= 0.5) {xx -= 1.0;}
 	  if(yy >= 0.5) {yy -= 1.0;}
 	  if(zz >= 0.5) {zz -= 1.0;}
@@ -2229,20 +2237,30 @@ void pm_setup_nonperiodic_kernel(void)
 
 
 #if defined(PM_PLACEHIGHRESREGION)
+#ifdef _OPENMP
+  const int highres_zero_threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) fftsize);
+#pragma omp parallel for schedule(static) if(highres_zero_threaded)
+#endif
   for(i = 0; i < fftsize; i++)	/* clear local density field */
     kernel[1][i] = 0;
 #ifdef DM_SCALARFIELD_SCREENING
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(highres_zero_threaded)
+#endif
   for(i = 0; i < fftsize; i++)	/* clear local density field */
     kernel_scalarfield[1][i] = 0;
+#endif
+#ifdef _OPENMP
+#pragma omp parallel for collapse(3) schedule(static) if(highres_zero_threaded)
 #endif
   for(i = slabstart_x; i < (slabstart_x + nslab_x); i++)
     for(j = 0; j < GRID; j++)
       for(k = 0; k < GRID; k++)
 	{
-	  xx = ((double) i) / GRID;
-	  yy = ((double) j) / GRID;
-	  zz = ((double) k) / GRID;
-
+	  double xx = ((double) i) / GRID;
+	  double yy = ((double) j) / GRID;
+	  double zz = ((double) k) / GRID;
+	  double r, u, fac;
 	  if(xx >= 0.5)
 	    xx -= 1.0;
 	  if(yy >= 0.5)
@@ -2288,10 +2306,20 @@ void pm_setup_nonperiodic_kernel(void)
 
   /* deconvolve the Greens function twice with the CIC kernel */
 
-  for(y = slabstart_y; y < slabstart_y + nslab_y; y++)
-    for(x = 0; x < GRID; x++)
-      for(z = 0; z < GRID / 2 + 1; z++)
+  const long long deconv_nz = GRID / 2 + 1;
+  const long long deconv_work = (long long) nslab_y * GRID * deconv_nz;
+#ifdef _OPENMP
+  const int deconv_threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, deconv_work);
+#pragma omp parallel for schedule(static) if(deconv_threaded)
+#endif
+  for(long long deconv_cell = 0; deconv_cell < deconv_work; deconv_cell++)
 	{
+	  const long long xz = deconv_cell % ((long long) GRID * deconv_nz);
+	  const long y = slabstart_y + deconv_cell / ((long long) GRID * deconv_nz);
+	  const long x = xz / deconv_nz;
+	  const long z = xz % deconv_nz;
+	  double kx, ky, kz, k2, fx, fy, fz, ff;
+	  long ip;
 	  if(x > GRID / 2)
 	    kx = x - GRID;
 	  else
@@ -2825,19 +2853,21 @@ void pm_nonperiodic_transposeA(fftw_real * field, fftw_real * scratch)
 {
   if(nslab_x == 0) {return;}   /* no slab here: every partner skips this rank too, and there is nothing to pack or unpack */
   const long long work = (long long) nslab_x * (long long) GRID * (long long) (GRID / 2);
-  const int threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, work);
 #ifdef _OPENMP
-#pragma omp parallel for collapse(2) schedule(static) if(threaded)
+  const int threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, work);
+#pragma omp parallel for schedule(static) if(threaded)
 #endif
-  for(int task = 0; task < NTask; task++)
-    for(int x = 0; x < (int) nslab_x; x++)
-      for(int y = (int) first_slab_of_task[task]; y < (int) (first_slab_of_task[task] + slabs_per_task[task]); y++)
-	for(int z = 0; z < GRID / 2; z++)
-	  {
-	    scratch[(size_t) (GRID / 2) * ((size_t) first_slab_of_task[task] * nslab_x +
-				(size_t) x * slabs_per_task[task] + (y - first_slab_of_task[task])) + z] =
-	      field[(size_t) GRID2 * ((size_t) GRID * x + y) + z];
-	  }
+  for(long long elem = 0; elem < work; elem++)
+    {
+      const long long yz = elem % ((long long) GRID * (GRID / 2));
+      const int x = (int) (elem / ((long long) GRID * (GRID / 2)));
+      const int y = (int) (yz / (GRID / 2));
+      const int z = (int) (yz % (GRID / 2));
+      const int task = slab_to_task[y];
+      scratch[(size_t) (GRID / 2) * ((size_t) first_slab_of_task[task] * nslab_x +
+			  (size_t) x * slabs_per_task[task] + (y - first_slab_of_task[task])) + z] =
+	field[(size_t) GRID2 * ((size_t) GRID * x + y) + z];
+    }
 
   MPI_Datatype row = pm_nonperiodic_transpose_row_type();
   int ngrp;
@@ -2889,41 +2919,43 @@ void pm_nonperiodic_transposeB(fftw_real * field, fftw_real * scratch)
   MPI_Type_free(&row);
 
   const long long work = (long long) nslab_x * (long long) GRID * (long long) (GRID / 2);
-  const int threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, work);
 #ifdef _OPENMP
-#pragma omp parallel for collapse(2) schedule(static) if(threaded)
+  const int threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, work);
+#pragma omp parallel for schedule(static) if(threaded)
 #endif
-  for(int task = 0; task < NTask; task++)
-    for(int x = 0; x < (int) nslab_x; x++)
-      for(int y = (int) first_slab_of_task[task]; y < (int) (first_slab_of_task[task] + slabs_per_task[task]); y++)
-	for(int z = 0; z < GRID / 2; z++)
-	  {
-	    field[(size_t) GRID2 * ((size_t) GRID * x + y) + z] =
-	      scratch[(size_t) (GRID / 2) * ((size_t) first_slab_of_task[task] * nslab_x +
-				  (size_t) x * slabs_per_task[task] + (y - first_slab_of_task[task])) + z];
-	  }
+  for(long long elem = 0; elem < work; elem++)
+    {
+      const long long yz = elem % ((long long) GRID * (GRID / 2));
+      const int x = (int) (elem / ((long long) GRID * (GRID / 2)));
+      const int y = (int) (yz / (GRID / 2));
+      const int z = (int) (yz % (GRID / 2));
+      const int task = slab_to_task[y];
+      field[(size_t) GRID2 * ((size_t) GRID * x + y) + z] =
+	scratch[(size_t) (GRID / 2) * ((size_t) first_slab_of_task[task] * nslab_x +
+			   (size_t) x * slabs_per_task[task] + (y - first_slab_of_task[task])) + z];
+    }
 }
 
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
 void pm_nonperiodic_transposeAz(fftw_real * field, fftw_real * scratch)
 {
   if(nslab_x == 0) {return;}   /* no slab here: every partner skips this rank too, and there is nothing to pack or unpack */
-  int uniform_slabs = 1;
-  for(int t = 0; t < NTask; t++) {if(slabs_per_task[t] != nslab_x) {uniform_slabs = 0; break;}}
   const long long work = (long long) nslab_x * (long long) (GRID / 2) * (long long) GRID;
-  const int threaded = uniform_slabs && gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, work);
 #ifdef _OPENMP
-#pragma omp parallel for collapse(2) schedule(static) if(threaded)
+  const int threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, work);
+#pragma omp parallel for schedule(static) if(threaded)
 #endif
-  for(int task = 0; task < NTask; task++)
-    for(int x = 0; x < (int) nslab_x; x++)
-      for(int y = 0; y < GRID / 2; y++)
-	for(int z = (int) first_slab_of_task[task]; z < (int) (first_slab_of_task[task] + slabs_per_task[task]); z++)
-	  {
-	    scratch[(size_t) nslab_x * ((size_t) first_slab_of_task[task] * (GRID / 2) +
-			       (size_t) x * (GRID / 2) + y) + (z - first_slab_of_task[task])] =
-	      field[(size_t) GRID2 * ((size_t) GRID * x + y) + z];
-	  }
+  for(long long elem = 0; elem < work; elem++)
+    {
+      const long long yz = elem % ((long long) (GRID / 2) * GRID);
+      const int x = (int) (elem / ((long long) (GRID / 2) * GRID));
+      const int y = (int) (yz / GRID);
+      const int z = (int) (yz % GRID);
+      const int task = slab_to_task[z];
+      scratch[(size_t) nslab_x * ((size_t) first_slab_of_task[task] * (GRID / 2) +
+			 (size_t) x * (GRID / 2) + y) + (z - first_slab_of_task[task])] =
+	field[(size_t) GRID2 * ((size_t) GRID * x + y) + z];
+    }
 
   MPI_Datatype row = pm_nonperiodic_transpose_row_type();
   int ngrp;
@@ -2974,22 +3006,22 @@ void pm_nonperiodic_transposeBz(fftw_real * field, fftw_real * scratch)
     }
   MPI_Type_free(&row);
 
-  int uniform_slabs = 1;
-  for(int t = 0; t < NTask; t++) {if(slabs_per_task[t] != nslab_x) {uniform_slabs = 0; break;}}
   const long long work = (long long) nslab_x * (long long) (GRID / 2) * (long long) GRID;
-  const int threaded = uniform_slabs && gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, work);
 #ifdef _OPENMP
-#pragma omp parallel for collapse(2) schedule(static) if(threaded)
+  const int threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, work);
+#pragma omp parallel for schedule(static) if(threaded)
 #endif
-  for(int task = 0; task < NTask; task++)
-    for(int x = 0; x < (int) nslab_x; x++)
-      for(int y = 0; y < GRID / 2; y++)
-	for(int z = (int) first_slab_of_task[task]; z < (int) (first_slab_of_task[task] + slabs_per_task[task]); z++)
-	  {
-	    field[(size_t) GRID2 * ((size_t) GRID * x + y) + z] =
-	      scratch[(size_t) nslab_x * ((size_t) first_slab_of_task[task] * (GRID / 2) +
+  for(long long elem = 0; elem < work; elem++)
+    {
+      const long long yz = elem % ((long long) (GRID / 2) * GRID);
+      const int x = (int) (elem / ((long long) (GRID / 2) * GRID));
+      const int y = (int) (yz / GRID);
+      const int z = (int) (yz % GRID);
+      const int task = slab_to_task[z];
+      field[(size_t) GRID2 * ((size_t) GRID * x + y) + z] =
+	scratch[(size_t) nslab_x * ((size_t) first_slab_of_task[task] * (GRID / 2) +
 				 (size_t) x * (GRID / 2) + y) + (z - first_slab_of_task[task])];
-	  }
+    }
 }
 
 #endif

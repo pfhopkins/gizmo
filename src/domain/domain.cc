@@ -2708,12 +2708,13 @@ static void domain_measure_export_bytes_multi(int n_maps, const int *const *maps
 {
     const unsigned long long p_bytes = (unsigned long long)(sizeof(struct particle_data) + sizeof(peanokey));
     const unsigned long long g_bytes = (unsigned long long) sizeof(struct gas_cell_data);
-    unsigned long long local_b[4] = {0ULL, 0ULL, 0ULL, 0ULL};
-    unsigned long long b0 = 0ULL, b1 = 0ULL, b2 = 0ULL, b3 = 0ULL;
+    unsigned long long local_b[5] = {0ULL, 0ULL, 0ULL, 0ULL, 0ULL};
+    unsigned long long b0 = 0ULL, b1 = 0ULL, b2 = 0ULL, b3 = 0ULL, b4 = 0ULL;
     const int *m0 = (n_maps > 0) ? maps[0] : NULL;
     const int *m1 = (n_maps > 1) ? maps[1] : NULL;
     const int *m2 = (n_maps > 2) ? maps[2] : NULL;
     const int *m3 = (n_maps > 3) ? maps[3] : NULL;
+    const int *m4 = (n_maps > 4) ? maps[4] : NULL;
     const int *lc_part = g_local_leaf_counts;
     const int *lc_gas  = g_local_leaf_counts + (size_t) NTopleaves;
     for(int leaf = 0; leaf < NTopleaves; leaf++)
@@ -2725,8 +2726,9 @@ static void domain_measure_export_bytes_multi(int n_maps, const int *const *maps
         if(m1 && m1[leaf] != ThisTask) {b1 += w;}
         if(m2 && m2[leaf] != ThisTask) {b2 += w;}
         if(m3 && m3[leaf] != ThisTask) {b3 += w;}
+        if(m4 && m4[leaf] != ThisTask) {b4 += w;}
     }
-    local_b[0] = b0; local_b[1] = b1; local_b[2] = b2; local_b[3] = b3;
+    local_b[0] = b0; local_b[1] = b1; local_b[2] = b2; local_b[3] = b3; local_b[4] = b4;
     MPI_Allreduce(local_b, global_bytes_out, n_maps, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
 }
 
@@ -2803,6 +2805,38 @@ static int domain_candidate_fits_memory(int multipledomains, const std::vector<d
         if(t_load[(size_t) t] > (long long) DomainMaxPartLocal || t_gas[(size_t) t] > (long long) DomainMaxGasLocal) {return 0;}
     }
     return 1;
+}
+
+/* Maximum normalized excess over all active balanced quantities for a leaf-owner map.
+ * Keep this selector in lockstep with the quantities used by the lightweight assignment. */
+static double domain_candidate_max_imbalance(const int *leaf_owner, int n_quantities,
+                                             int base_quantities, int has_subcycle)
+{
+    double max_imbalance = 0.0;
+    std::vector<double> task_hold((size_t) NTask, 0.0);
+    for(int q = 0; q < n_quantities; q++)
+    {
+        const float *farr = NULL;
+        const int   *iarr = NULL;
+        domain_keep_owners_select_array(q, base_quantities, has_subcycle, &farr, &iarr);
+        std::fill(task_hold.begin(), task_hold.end(), 0.0);
+        double total = 0.0;
+        for(int leaf = 0; leaf < NTopleaves; leaf++)
+        {
+            const int owner = leaf_owner[leaf];
+            if(owner < 0 || owner >= NTask) {continue;}
+            const double value = farr ? (double) farr[leaf] : (iarr ? (double) iarr[leaf] : 0.0);
+            total += value;
+            task_hold[(size_t) owner] += value;
+        }
+        if(total <= 0.0 || NTask <= 0) {continue;}
+        const double mean = total / (double) NTask;
+        double max_rank = 0.0;
+        for(int t = 0; t < NTask; t++) {if(task_hold[(size_t) t] > max_rank) {max_rank = task_hold[(size_t) t];}}
+        const double excess = max_rank / mean - 1.0;
+        if(excess > max_imbalance) {max_imbalance = excess;}
+    }
+    return (max_imbalance > 0.0) ? max_imbalance : 0.0;
 }
 
 /* Install a verified candidate `(seg_start, seg_end, cand_owner)` into DomainStartList, DomainEndList,
@@ -2887,6 +2921,7 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
 
     /* Validate prev_owner gives every rank multipledomains segments. */
     int prev_valid = 1;
+    int current_memory_safe = 0;
     std::vector<int> per_task;
     std::vector<double> bound, roundoff, seg_tbl, prev_bytes, pref_bytes;
     std::vector<int> prev_owner_vec, pref_owner, init_fresh_owner, cand1_owner, cand2_owner, cand3_owner;
@@ -2903,6 +2938,13 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                 per_task[(size_t) prev_owner[s]]++;
             }
             for(int t = 0; t < NTask && prev_valid; t++) {if(per_task[(size_t) t] != multipledomains) {prev_valid = 0;}}
+            if(prev_valid && prev_leaf_owner != NULL)
+            {
+                for(int leaf = 0; leaf < NTopleaves; leaf++)
+                {
+                    if(prev_leaf_owner[leaf] < 0 || prev_leaf_owner[leaf] >= NTask) {prev_valid = 0; break;}
+                }
+            }
 
             domain_keep_owners_baseline_bounds(n_quantities, base_quantities, has_subcycle, bound, roundoff);
 
@@ -2915,6 +2957,7 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
             {
                 domain_keep_owners_fill_seg_table(n_segments, prev_start, prev_end, n_quantities, base_quantities, has_subcycle, seg_tbl);
                 prev_owner_vec.assign(prev_owner, prev_owner + n_segments);
+                current_memory_safe = domain_candidate_fits_memory(multipledomains, seg_tbl, n_quantities, prev_owner_vec);
                 prev_bytes.resize((size_t) n_segments);
                 for(int s = 0; s < n_segments; s++)
                 {
@@ -3076,18 +3119,44 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
     const int has1 = !cand1_map.empty() ? 1 : 0;
     const int has2 = !cand2_map.empty() ? 1 : 0;
     const int has3 = !cand3_map.empty() ? 1 : 0;
-    if(!has1 && !has2 && !has3) {return 0;}
+    const int has_prev = (prev_valid && current_memory_safe && prev_leaf_owner != NULL) ? 1 : 0;
+    if(!has1 && !has2 && !has3 && !has_prev) {return 0;}
 
-    /* Compare exact real export bytes across baseline + surviving candidate(s) in one collective. */
-    const int *maps[4] = {DomainTask, has1 ? cand1_map.data() : NULL, has2 ? cand2_map.data() : NULL, has3 ? cand3_map.data() : NULL};
-    unsigned long long gbytes[4] = {0ULL, 0ULL, 0ULL, 0ULL};
-    domain_measure_export_bytes_multi(4, maps, gbytes);
+    /* Compare exact real export bytes across fresh baseline + surviving candidate(s) + prior owner map in one collective. */
+    const int *maps[5] = {
+        DomainTask,
+        has1 ? cand1_map.data() : NULL,
+        has2 ? cand2_map.data() : NULL,
+        has3 ? cand3_map.data() : NULL,
+        has_prev ? prev_leaf_owner : NULL
+    };
+    unsigned long long gbytes[5] = {0ULL, 0ULL, 0ULL, 0ULL, 0ULL};
+    domain_measure_export_bytes_multi(5, maps, gbytes);
 
     int winner = 0;
     unsigned long long best_bytes = gbytes[0];
     if(has1 && gbytes[1] < best_bytes) {winner = 1; best_bytes = gbytes[1];}
     if(has2 && gbytes[2] < best_bytes) {winner = 2; best_bytes = gbytes[2];}
     if(has3 && gbytes[3] < best_bytes) {winner = 3; best_bytes = gbytes[3];}
+
+    /* Migration-cost hysteresis: when retaining the previous step's assignment (`prev_leaf_owner`)
+     * is strictly memory-safe and stays within the imbalance cap (<= 0.35), only migrate to the
+     * winning candidate if its balance improvement justifies the extra migrated particle bytes. */
+    if(has_prev && gbytes[4] < gbytes[winner])
+    {
+        const unsigned long long local_particle_bytes = (unsigned long long) NumPart * (unsigned long long)(sizeof(struct particle_data) + sizeof(peanokey))
+                                                      + (unsigned long long) N_gas * (unsigned long long) sizeof(struct gas_cell_data);
+        unsigned long long total_particle_bytes = 0ULL;
+        MPI_Allreduce(&local_particle_bytes, &total_particle_bytes, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        const double prev_imbalance = domain_candidate_max_imbalance(prev_leaf_owner, n_quantities, base_quantities, has_subcycle);
+        const double winner_imbalance = domain_candidate_max_imbalance(maps[winner], n_quantities, base_quantities, has_subcycle);
+        const double extra_moved_frac = (total_particle_bytes > 0ULL) ? (double)(gbytes[winner] - gbytes[4]) / (double) total_particle_bytes : 0.0;
+        const double required_improvement = std::max(0.02, 0.25 * extra_moved_frac);
+        if(prev_imbalance <= 0.35 && (prev_imbalance - winner_imbalance) < required_improvement)
+        {
+            if(domain_install_verified_candidate(multipledomains, prev_start, prev_end, prev_owner_vec, 0)) {return 1;}
+        }
+    }
 
     if(winner == 1) {return domain_install_verified_candidate(multipledomains, prev_start, prev_end, cand1_owner, 1);}
     if(winner == 2) {return domain_install_verified_candidate(multipledomains, fresh_start, fresh_end, cand2_owner, 0);}

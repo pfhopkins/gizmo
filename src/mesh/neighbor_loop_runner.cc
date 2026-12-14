@@ -5374,6 +5374,8 @@ struct ModeDCallLease {
     int       *iter_count           = nullptr;   /* [1 + subgroups]: the iteration's stop code, then each subgroup's next length */
     int        iter_on = 0, iter_which = 0;      /* host: whether the device holds the state, which list is current */
     std::vector<int> iter_counts_host;           /* host: iter_count read back (reserved at admission) */
+    std::vector<unsigned char> iter_keep_flag;   /* host: reusable host after_iter keep flags */
+    std::vector<int> iter_bad_status;            /* host: reusable host after_iter status codes */
 
     ModeDExchangeStream stream;   /* the exchange, reused for every round of the call */
     /* Host, reserved at admission so the exchange allocates nothing: per-peer counts and offsets of a round, and
@@ -5466,6 +5468,8 @@ struct ModeDCallLease {
         batch_capacity[0] = batch_capacity[1] = 0;
         iter_on = 0; iter_which = 0;
         std::vector<int>().swap(iter_counts_host);
+        std::vector<unsigned char>().swap(iter_keep_flag);
+        std::vector<int>().swap(iter_bad_status);
         flags = nullptr;
         release_arena();
         std::vector<int>().swap(peer_counts); std::vector<int>().swap(peer_offsets);
@@ -5486,6 +5490,8 @@ struct ModeDCallLease {
         batch_capacity[0] = batch_capacity[1] = 0;
         iter_on = 0; iter_which = 0;
         std::vector<int>().swap(iter_counts_host);
+        std::vector<unsigned char>().swap(iter_keep_flag);
+        std::vector<int>().swap(iter_bad_status);
         flags = nullptr;
         release_arena();
         std::vector<int>().swap(peer_counts); std::vector<int>().swap(peer_offsets);
@@ -5599,9 +5605,15 @@ static int mode_d_lease_allocate(ModeDCallLease *lease, long long num_active, si
     if(NTask <= 1) {return 0;}
     int ok = (lease->stream.reserve(NTask) == 0);
     try {
-        lease->peer_counts.reserve((size_t) NTask + 1 + MODE_D_FLAGS); lease->peer_offsets.reserve((size_t) NTask + 1);
+        lease->peer_counts.resize((size_t) NTask + 1 + MODE_D_FLAGS); lease->peer_offsets.resize((size_t) NTask + 1);
         for(int m = 0; m < 2; m++) {lease->batch_segments[m].reserve((size_t) lease->plan.segment_records);}
-        if(lease->plan.iteration_actives > 0) {lease->iter_counts_host.reserve((size_t) (1 + lease->plan.iteration_subgroups));}
+        if(lease->plan.iteration_actives > 0) {
+            lease->iter_counts_host.resize((size_t) (1 + lease->plan.iteration_subgroups));
+        }
+        if(num_active > 0) {
+            lease->iter_keep_flag.reserve((size_t) num_active);
+            lease->iter_bad_status.reserve((size_t) num_active);
+        }
     } catch(const std::bad_alloc &) {ok = 0;}
     ModeDLeaseBuffer rows[MODE_D_LEASE_BUFFERS];
     lease->buffers(rows, num_active, active_bytes, accum_bytes, query_bytes, reply_bytes);
@@ -8371,6 +8383,7 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
         round++;
         int a_end = a_begin, n_round = 0, n_rec = 0;
         long long round_info[3] = {0, 0, 0};
+        bool copy_work_issued = false;
         const ModeDExportRecord *sorted = nullptr;
         ModeDQueryRun *query_runs = nullptr;
         if(a_begin < N) {
@@ -8408,12 +8421,10 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
         /* the per-peer counts and, after them, the flags, in one read (no counts when this rank sent nothing this round) */
         int host_flags[MODE_D_FLAGS];
         if(a_begin < N) {
-            counts.resize((size_t) nt + 1 + MODE_D_FLAGS);   /* within the capacity reserved at admission */
             mode_d_copy_to_host(counts.data(), L.per_peer, ((size_t) nt + 1 + MODE_D_FLAGS) * sizeof(int));
             for(int f = 0; f < MODE_D_FLAGS; f++) {host_flags[f] = counts[(size_t) nt + 1 + f];}
-            counts.resize((size_t) nt);
         } else {
-            counts.assign((size_t) nt, 0);
+            std::fill(counts.begin(), counts.end(), 0);
             mode_d_copy_to_host(host_flags, flags, sizeof(host_flags));
         }
         if(host_flags[MODE_D_FLAG_WALK] || host_flags[MODE_D_FLAG_FILL]) {
@@ -8422,7 +8433,7 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
             stop_code = host_flags[MODE_D_FLAG_FILL] ? 90001042 : 90001044;
             if(!host_flags[MODE_D_FLAG_FILL]) {walk_anomaly = host_flags[MODE_D_FLAG_WALK];}
         }
-        peer_off.assign((size_t) nt + 1, 0);
+        std::fill(peer_off.begin(), peer_off.end(), 0);
         for(int p = 0; p < nt; p++) {peer_off[(size_t) p + 1] = peer_off[(size_t) p] + ((counts[(size_t) p] > 0) ? counts[(size_t) p] : 0);}
 
         Stream &X = L.stream;
@@ -8440,11 +8451,6 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                 (void) mode_d_batch_grow(&L, 0, (incoming < feed) ? incoming : feed, q, r);
                 const long long rest = incoming - L.batch_capacity[0];
                 if(rest > 0) {(void) mode_d_batch_grow(&L, 1, (rest < feed) ? rest : feed, q, r);}
-                /* Each batch's segment list, so that taking a segment never allocates.  A refusal is not a defect:
-                 * a batch whose list is full counts as full below. */
-                for(int m = 0; m < 2; m++) {
-                    try {L.batch_segments[m].reserve((size_t) in_segments);} catch(const std::bad_alloc &) {}
-                }
             }
             /* the queries out: each destination's segments in order */
             int out_peer = 0, out_index = 0;
@@ -8477,7 +8483,7 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
              * and cross-stream (copy_space <-> eval_queue) visibility. */
             static_assert(Stream::SLOTS == GX_MODE_D_SLOTS_PER_ROLE,
                           "ModeDSegmentStream::SLOTS must match GX_MODE_D_SLOTS_PER_ROLE");
-            auto record_copy_ev = [&](GizmoGpuEvent &ev) {mode_d_record_copy(ev, copy_space);};
+            auto record_copy_ev = [&](GizmoGpuEvent &ev) {copy_work_issued = true; mode_d_record_copy(ev, copy_space);};
             int qout_pending[Stream::SLOTS] = {}, qout_dest[Stream::SLOTS] = {}, qout_seg_idx[Stream::SLOTS] = {}, qout_recs[Stream::SLOTS] = {};
             int qout_fifo[Stream::SLOTS] = {}, qout_head = 0, qout_count = 0;
             int qin_pending[Stream::SLOTS] = {}, qin_inflight = 0;
@@ -8748,7 +8754,7 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                    (filling < 0 || L.batch_segments[filling].empty()) && X.round_complete()) {break;}
             }
             /* Drain copy_space once per round so all reply copies are visible to the default-stream merge below. */
-            copy_space.fence("mode_d_round_copies");
+            if(copy_work_issued) {copy_space.fence("mode_d_round_copies");}
             /* every evaluation has completed (each was seen to); the device-side endrun record, if any, is read here */
             if(overlap) {eval_queue->fence("mode_d_round_evaluations"); gizmo_gpu_check_last_error("mode_d_round_evaluations", N, -1);}
             if(X.errors_seen() && !stop_code) {stop_code = 90001043;}
@@ -10157,7 +10163,6 @@ static int nlr_mode_d_after_iter_on_device(NlrIterDriver<Spec>& drv)
                 before += keep[k];
             });
         }
-        L.iter_counts_host.resize((size_t) n_counts);   /* within the capacity reserved at admission */
         mode_d_copy_to_host(L.iter_counts_host.data(), count, (size_t) n_counts * sizeof(int));
         stop_code = L.iter_counts_host[0];
         for(int sg = 0; sg < n_sg; sg++) {if(drv.active_set_size[sg] > 0) {drv.active_set_size[sg] = L.iter_counts_host[1 + sg];}}
@@ -10923,16 +10928,14 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
             bool ran_parallel = false;
             if constexpr (nlr_mode_d_iterates_on_device_v<Spec> || nlr_spec_after_iter_host_parallel_safe_v<Spec>) {
                 if (gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_compacted)) {
-                    std::vector<unsigned char> keep_flag;
-                    std::vector<int> bad_status;
-                    bool alloc_ok = true;
-                    try {
-                        keep_flag.assign((size_t) n_compacted, 0u);
-                        bad_status.assign((size_t) n_compacted, 0);
-                    } catch (const std::bad_alloc &) {
-                        alloc_ok = false;
-                    }
-                    if (alloc_ok) {
+                    std::vector<unsigned char> keep_flag_local;
+                    std::vector<int> bad_status_local;
+                    std::vector<unsigned char> &keep_flag = drv.mode_d_lease ? drv.mode_d_lease->iter_keep_flag : keep_flag_local;
+                    std::vector<int> &bad_status = drv.mode_d_lease ? drv.mode_d_lease->iter_bad_status : bad_status_local;
+                    keep_flag.resize((size_t) n_compacted);
+                    bad_status.resize((size_t) n_compacted);
+                    std::fill(keep_flag.begin(), keep_flag.end(), 0u);
+                    std::fill(bad_status.begin(), bad_status.end(), 0);
 #ifdef _OPENMP
                     #pragma omp parallel for schedule(dynamic, 64)
 #endif
@@ -10980,7 +10983,6 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
                         }
                     }
                     ran_parallel = true;
-                    }
                 }
             }
             if (!ran_parallel) {
@@ -11034,7 +11036,7 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
         }
         /* A host after_iter may write state the next iteration's kernels read (a per-active table in the Spec's
          * DeviceContext): ordered here, once per iteration, on every path that runs kernels. */
-        if (path != DispatchPath::ModeB_HostWalker) {Kokkos::fence("nlr_after_iter_host_writes");}
+        if (path != DispatchPath::ModeB_HostWalker && !after_on_device) {Kokkos::fence("nlr_after_iter_host_writes");}
         }
 
 

@@ -1246,8 +1246,20 @@ int hydro_corridor_gather_query_radii_gpu(const int *active_list, const int *dev
         }
         ok = false;
     }
-    if(ok && !gizmo_gpu_copy_from_device_staged(out_radii, d_rad, rad_b)) { ok = false; }
-    if(ok && want_unscaled && !gizmo_gpu_copy_from_device_staged(out_unscaled_radii, d_unscaled, rad_b)) { ok = false; }
+    if(ok) {
+        if(want_unscaled) {
+            std::vector<double> host_radii;
+            try { host_radii.resize((size_t)2 * (size_t)n_rows); }
+            catch(const std::bad_alloc &) { ok = false; }
+            if(ok && !gizmo_gpu_copy_from_device_staged(host_radii.data(), d_rad, total_b)) { ok = false; }
+            if(ok) {
+                memcpy(out_radii, host_radii.data(), rad_b);
+                memcpy(out_unscaled_radii, host_radii.data() + n_rows, rad_b);
+            }
+        } else if(!gizmo_gpu_copy_from_device_staged(out_radii, d_rad, rad_b)) {
+            ok = false;
+        }
+    }
     gizmo_gpu_free_device_unfenced(d_rad);
     if(!dev_active) { hf_trim_oversized_act_dev(); }
     return ok ? 1 : 0;
@@ -1318,8 +1330,6 @@ int corridor_import_unpack_device(const int *d_slots, const char *d_buf, int n, 
                 if(s < 0 || s >= max_p) { return; }
                 corridor_import_unpack_one(P_d, C_d, max_c, s, src_arr[k]);
             });
-        Kokkos::fence("corridor_import_unpack_dev_fence");
-        if(gizmo_gpu_check_last_error("corridor_import_unpack_dev", n, 0)) { return -1; }
     } catch(...) {
         try { Kokkos::fence("corridor_import_unpack_dev_recover"); }
         catch(...) {

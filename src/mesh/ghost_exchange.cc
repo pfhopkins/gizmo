@@ -1253,9 +1253,31 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
     int *round_recv_count = (int *) mymalloc("gx_fwd_rc", NTask * sizeof(int));
     int *round_recv_disp  = (int *) mymalloc("gx_fwd_rd", NTask * sizeof(int));
     int *staged_disp      = recv_staged ? (int *) mymalloc("gx_fwd_rsd", NTask * sizeof(int)) : NULL;
+    void *unpack_done_event = NULL;
 
     for(int r = 0; r < rounds; r++)
     {
+        /* A device unpack writes the persistent receive buffer's destinations asynchronously.
+         * Drain that work only before the next round can reuse d_rbuf. */
+        if(unpack_done_event) {
+            if(gizmo_gpu_stream_event_sync(unpack_done_event) != 0) {
+                /* Event sync failed: drain device unconditionally before allowing any buffer reuse,
+                 * disable device-receive for remaining rounds, and request controlled stop. */
+                try { gizmo_gpu_fence_device(); }
+                catch(...) {
+                    gizmo_fatal_hard_exit_reviewed(90009003,
+                        "gx_pack_and_forward_particle_exchange: unpack event recovery fence failed",
+                        __FILE__, __LINE__, __FUNCTION__);
+                }
+                gizmo_gpu_stream_event_destroy(unpack_done_event);
+                unpack_done_event = NULL;
+                local_exchange_ok = false;
+                all_rounds_unpacked_on_device = false;
+                gizmo_request_controlled_stop(90009001,
+                    "gx_pack_and_forward_particle_exchange: device unpack event failed",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+        }
         const int taken = r * slots_per_peer;
         int staged = 0;
         for(int t = 0; t < NTask; t++)
@@ -1305,6 +1327,11 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
 
             char *d_sbuf = nullptr, *d_rbuf = nullptr;
             int *d_send_slots = nullptr, *d_recv_slots = nullptr;
+            std::vector<int> h_send_slots;
+            std::vector<int> h_recv_slots;
+            gizmo_gpu_copy_region slot_uploads[2];
+            int n_slot_uploads = 0;
+            bool device_unpack_launched = false;
 
             if(use_dev_send) {
                 const size_t sbytes = (size_t)staged * rb;
@@ -1327,7 +1354,6 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                 if(!d_sbuf || !d_send_slots) {
                     use_dev_send = false;
                 } else {
-                    std::vector<int> h_send_slots;
                     bool flat_ok = true;
                     try { h_send_slots.resize((size_t)staged); }
                     catch(const std::bad_alloc &) { flat_ok = false; }
@@ -1338,26 +1364,11 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                                    send_home_idx + send_disp[t] + taken,
                                    (size_t)round_send_count[t] * sizeof(int));
                         }
-                        if(!gizmo_gpu_copy_to_device_staged(d_send_slots, h_send_slots.data(), sidx_b)) {
-                            flat_ok = false;
-                        }
                     }
                     if(!flat_ok) {
                         use_dev_send = false;
                     } else {
-                        const int pack_rc = rec->pack_device(d_send_slots, d_sbuf, staged, rb);
-                        if(pack_rc < 0) {
-                            use_dev_send = false;
-                            pack_aborted = true;
-                            local_exchange_ok = false;
-                            if(gizmo_controlled_stop_local_reason() == NULL) {
-                                gizmo_request_controlled_stop(90009001,
-                                    "gx_pack_and_forward_particle_exchange: device pack failed",
-                                    __FILE__, __LINE__, __FUNCTION__);
-                            }
-                        } else if(pack_rc == 0) {
-                            use_dev_send = false;
-                        }
+                        slot_uploads[n_slot_uploads++] = {d_send_slots, h_send_slots.data(), sidx_b};
                     }
                 }
             }
@@ -1391,7 +1402,6 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                     if(contig_ok) {
                         rslots_ok = (gizmo_gpu_fill_iota(d_recv_slots, staged_total, slot_base) != 0);
                     } else {
-                        std::vector<int> h_recv_slots;
                         bool alloc_r = true;
                         try { h_recv_slots.resize((size_t)staged_total); }
                         catch(const std::bad_alloc &) { alloc_r = false; }
@@ -1407,7 +1417,10 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                                     for(int k = 0; k < round_recv_count[t]; k++) {dst_s[k] = b + k;}
                                 }
                             }
-                            rslots_ok = (gizmo_gpu_copy_to_device_staged(d_recv_slots, h_recv_slots.data(), ridx_b) != 0);
+                            if(alloc_r) {
+                                slot_uploads[n_slot_uploads++] = {d_recv_slots, h_recv_slots.data(), ridx_b};
+                                rslots_ok = true;
+                            }
                         }
                     }
                     if(!rslots_ok) {
@@ -1419,6 +1432,26 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                             local_exchange_ok = false;
                         }
                     }
+                }
+            }
+
+            if(n_slot_uploads > 0 && !gizmo_gpu_copy_to_device_staged_batch(slot_uploads, n_slot_uploads)) {
+                if(use_dev_send) {use_dev_send = false;}
+                if(use_dev_recv) {use_dev_recv = false;}
+            }
+            if(use_dev_send) {
+                const int pack_rc = rec->pack_device(d_send_slots, d_sbuf, staged, rb);
+                if(pack_rc < 0) {
+                    use_dev_send = false;
+                    pack_aborted = true;
+                    local_exchange_ok = false;
+                    if(gizmo_controlled_stop_local_reason() == NULL) {
+                        gizmo_request_controlled_stop(90009001,
+                            "gx_pack_and_forward_particle_exchange: device pack failed",
+                            __FILE__, __LINE__, __FUNCTION__);
+                    }
+                } else if(pack_rc == 0) {
+                    use_dev_send = false;
                 }
             }
 
@@ -1525,6 +1558,8 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                     } else if(gizmo_controlled_stop_local_reason() != NULL) {
                         all_rounds_unpacked_on_device = false;
                         local_exchange_ok = false;
+                    } else {
+                        device_unpack_launched = true;
                     }
                 }
             } else {
@@ -1551,22 +1586,21 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
 
             if(recv_rec) {myfree(recv_rec);}
             if(send_rec) {myfree(send_rec);}
-            /* Persistent d_send_slots/d_recv_slots live in g_forward_mpi_bufs (trimmed when idle);
-             * fence only when a device unpack kernel was launched so P[]/CellP[] writes are visible. */
-            if(use_dev_recv && staged_total > 0) {
-                try { gizmo_gpu_fence_device(); }
-                catch(...) {
+            /* Keep the unpack completion asynchronous until the receive buffer is reused. */
+            if(device_unpack_launched) {
+                if(!unpack_done_event) {unpack_done_event = gizmo_gpu_stream_event_create();}
+                if(!unpack_done_event || gizmo_gpu_stream_event_record(unpack_done_event) != 0) {
+                    if(unpack_done_event) {
+                        gizmo_gpu_stream_event_destroy(unpack_done_event);
+                        unpack_done_event = NULL;
+                    }
                     try { gizmo_gpu_fence_device(); }
                     catch(...) {
                         gizmo_fatal_hard_exit_reviewed(90009003,
                             "gx_pack_and_forward_particle_exchange: device cleanup fence failed",
                             __FILE__, __LINE__, __FUNCTION__);
                     }
-                    gizmo_request_controlled_stop(90009001,
-                        "gx_pack_and_forward_particle_exchange: device cleanup fence failed",
-                        __FILE__, __LINE__, __FUNCTION__);
                     all_rounds_unpacked_on_device = false;
-                    local_exchange_ok = false;
                 }
             }
             continue;
@@ -1666,6 +1700,13 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
     }
 
     if(staged_disp) {myfree(staged_disp);}
+    if(unpack_done_event) {
+        if(gizmo_gpu_stream_event_sync(unpack_done_event) != 0) {
+            local_exchange_ok = false;
+            all_rounds_unpacked_on_device = false;
+        }
+        gizmo_gpu_stream_event_destroy(unpack_done_event);
+    }
     myfree(round_recv_disp);
     myfree(round_recv_count);
     myfree(round_send_disp);
