@@ -651,6 +651,7 @@ void ml_engine_release_device_pools(void)
     if(g_event_created) {g_train_event.destroy(); g_event_created = false;}
     if(g_start_event_created) {g_train_start_event.destroy(); g_start_event_created = false;}
     g_start_event_recorded = false;
+    g_end_event_recorded = false;
     for(int s = 0; s < ML_ENGINE_MAX_SLOTS; s++) {g_queued_tasks[s].valid = false; g_queued_tasks[s].task_id = 0; g_queued_tasks[s].samples.clear();}
     for(int s = 0; s < ML_ENGINE_MAX_VEC_SLOTS; s++) {g_queued_vec_tasks[s].valid = false; g_queued_vec_tasks[s].task_id = 0; g_queued_vec_tasks[s].samples.clear();}
     for(int s = 0; s < ML_ENGINE_MAX_HALO_SLOTS; s++) {g_queued_halo_tasks[s].valid = false; g_queued_halo_tasks[s].task_id = 0; g_queued_halo_tasks[s].samples.clear();}
@@ -1529,9 +1530,11 @@ static bool ml_engine_submit_async_train_impl(int slot_id,
     }
 
     if(g_event_created && g_train_event.record(*g_train_space) == 0) {
+        g_end_event_recorded = true;
         g_job_completed_sync = false;
     } else {
         /* Event unavailable or record failed: fence synchronously before exposing holdout/staging */
+        g_end_event_recorded = false;
         g_train_space->fence();
         g_job_completed_sync = true;
     }
