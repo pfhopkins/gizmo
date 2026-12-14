@@ -34,11 +34,8 @@ int gravity_walk_route_to_host(long long n_local_active)
 
 int gravity_walk_route_to_host_ex(const int *idx_list, long long n_local_active)
 {
-    /* Foreign nodes are device-resident and intentionally have no host AoS
-     * image while lazy LET is active.  Any nonempty primary candidate set must
-     * therefore stay on the GPU; materialize only at an explicit host-reader
-     * boundary. */
-    if(n_local_active >= 1 && let_foreign_aos_is_lazy()) {return 0;}
+    /* Small-N host routing remains valid while lazy LET is active: the host walk
+     * reads foreign nodes on demand from the shared TreeSoA mirror. */
     if(!gravity_walk_route_to_host(n_local_active)) {return 0;}
     if(idx_list && n_local_active > 0 && gravity_walk_should_override_host_to_gpu(idx_list, (int) n_local_active)) {return 0;}
     return 1;
@@ -535,7 +532,9 @@ gravity_walk_attempt:
             }
         }
         gravity_walk_workspace_allocate(host_candidates);
-        if(Ewald_iter > 0 || host_candidates > 0) {let_ensure_foreign_aos_materialized();}
+        if(Ewald_iter > 0 || (host_candidates > 0 && let_foreign_aos_is_lazy() && !gpu_gravity_tree_soa())) {
+            let_ensure_foreign_aos_materialized();
+        }
 
         do /* primary point-element loop */
         {

@@ -3031,6 +3031,121 @@ size_t force_treewalk_workspace_bytes_per_thread(int cap)
          ;
 }
 
+static void let_read_foreign_node_from_soa_with_tables(
+    int no, const struct gpu_gravity_tree_soa_t *soa, integertime ti_target,
+    const struct DriftKickTableView *tables, struct NODE *n_out, struct extNODE *e_out,
+    int *tag_out, int *type_out, MyFloat *zeta_out, MyFloat *soft_out)
+{
+    const int tree_base = All.TreeNodeIndexBase;
+    const int foreign_slot = no - (tree_base + MaxNodes);
+    const long soa_slot = (long) no - tree_base;
+    const int soa_cap = gpu_gravity_tree_capacity();
+    if(!soa || !n_out || !e_out || !tag_out || !type_out || !zeta_out || !soft_out
+       || !soa->center || !soa->len || !soa->s || !soa->mass || !soa->sibling || !soa->nextnode
+       || !soa->father || !soa->bitflags || !soa->maxsoft || !soa->N_part || !soa->node_vs
+       || !soa->vmax || !soa->hmax || !soa->divVmax || !soa->node_ti || !soa->foreign_leaf_tag
+       || !soa->foreign_leaf_type || !soa->foreign_leaf_zeta || !soa->foreign_leaf_soft
+       || foreign_slot < 0 || foreign_slot >= soa->foreign_leaf_cap
+       || soa_slot < MaxNodes || soa_slot >= soa_cap || soa_slot >= soa->nnodes) {endrun(90001055); return;}
+
+    memset(n_out, 0, sizeof(struct NODE)); memset(e_out, 0, sizeof(struct extNODE));
+    n_out->center = soa->center[soa_slot]; n_out->len = soa->len[soa_slot];
+    n_out->u.d.s = Vec3<MyFloat>{(MyFloat)soa->s[soa_slot][0], (MyFloat)soa->s[soa_slot][1], (MyFloat)soa->s[soa_slot][2]};
+    n_out->u.d.mass = (MyFloat)soa->mass[soa_slot]; n_out->u.d.bitflags = soa->bitflags[soa_slot];
+    n_out->u.d.sibling = soa->sibling[soa_slot]; n_out->u.d.nextnode = soa->nextnode[soa_slot]; n_out->u.d.father = soa->father[soa_slot];
+    n_out->Ti_current = soa->node_ti[soa_slot]; n_out->N_part = soa->N_part[soa_slot]; n_out->maxsoft = (MyFloat)soa->maxsoft[soa_slot];
+    e_out->vs = Vec3<MyFloat>{(MyFloat)soa->node_vs[soa_slot][0], (MyFloat)soa->node_vs[soa_slot][1], (MyFloat)soa->node_vs[soa_slot][2]};
+    e_out->vmax = (MyFloat)soa->vmax[soa_slot]; e_out->hmax = (MyFloat)soa->hmax[soa_slot]; e_out->divVmax = (MyFloat)soa->divVmax[soa_slot];
+#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
+    if(!soa->gasmass) {endrun(90001055); return;} n_out->gasmass = (MyFloat)soa->gasmass[soa_slot];
+#endif
+#ifdef RT_USE_GRAVTREE
+    if(!soa->stellar_lum) {endrun(90001055); return;}
+    for(int b = 0; b < N_RT_FREQ_BINS; b++) {n_out->stellar_lum[b] = (MyFloat)soa->stellar_lum[soa_slot * N_RT_FREQ_BINS + b];}
+#ifdef CHIMES_STELLAR_FLUXES
+    if(!soa->chimes_stellar_lum_G0 || !soa->chimes_stellar_lum_ion) {endrun(90001055); return;}
+    for(int b = 0; b < CHIMES_LOCAL_UV_NBINS; b++) {n_out->chimes_stellar_lum_G0[b] = soa->chimes_stellar_lum_G0[soa_slot * CHIMES_LOCAL_UV_NBINS + b]; n_out->chimes_stellar_lum_ion[b] = soa->chimes_stellar_lum_ion[soa_slot * CHIMES_LOCAL_UV_NBINS + b];}
+#endif
+#endif
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+    if(!soa->rt_source_lum_s || !soa->rt_source_lum_vs) {endrun(90001055); return;}
+    n_out->rt_source_lum_s = Vec3<MyFloat>{(MyFloat)soa->rt_source_lum_s[soa_slot][0], (MyFloat)soa->rt_source_lum_s[soa_slot][1], (MyFloat)soa->rt_source_lum_s[soa_slot][2]};
+    e_out->rt_source_lum_vs = Vec3<MyFloat>{(MyFloat)soa->rt_source_lum_vs[soa_slot][0], (MyFloat)soa->rt_source_lum_vs[soa_slot][1], (MyFloat)soa->rt_source_lum_vs[soa_slot][2]};
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+    if(!soa->sink_lum || !soa->sink_lum_grad) {endrun(90001055); return;}
+    n_out->sink_lum = (MyFloat)soa->sink_lum[soa_slot]; n_out->sink_lum_grad = Vec3<MyFloat>{(MyFloat)soa->sink_lum_grad[soa_slot][0], (MyFloat)soa->sink_lum_grad[soa_slot][1], (MyFloat)soa->sink_lum_grad[soa_slot][2]};
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    if(!soa->cr_injection) {endrun(90001055); return;} n_out->cr_injection = (MyFloat)soa->cr_injection[soa_slot];
+#endif
+#ifdef SINK_CALC_DISTANCES
+    if(!soa->sink_mass || !soa->sink_pos) {endrun(90001055); return;}
+    n_out->sink_mass = (MyFloat)soa->sink_mass[soa_slot]; n_out->sink_pos = Vec3<MyFloat>{(MyFloat)soa->sink_pos[soa_slot][0], (MyFloat)soa->sink_pos[soa_slot][1], (MyFloat)soa->sink_pos[soa_slot][2]};
+#if defined(SINK_NODE_MOTION_TRACKED)
+    if(!soa->sink_vel || !soa->N_SINK) {endrun(90001055); return;} n_out->sink_vel = Vec3<MyFloat>{(MyFloat)soa->sink_vel[soa_slot][0], (MyFloat)soa->sink_vel[soa_slot][1], (MyFloat)soa->sink_vel[soa_slot][2]}; n_out->N_SINK = soa->N_SINK[soa_slot];
+#endif
+#if defined(SPECIAL_POINT_MOTION)
+    if(!soa->sink_acc) {endrun(90001055); return;} n_out->sink_acc = Vec3<MyFloat>{(MyFloat)soa->sink_acc[soa_slot][0], (MyFloat)soa->sink_acc[soa_slot][1], (MyFloat)soa->sink_acc[soa_slot][2]};
+#endif
+#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+    if(!soa->MaxFeedbackVel) {endrun(90001055); return;} n_out->MaxFeedbackVel = (MyFloat)soa->MaxFeedbackVel[soa_slot];
+#endif
+#endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+    if(!soa->tidal_tensorps) {endrun(90001055); return;} for(int t = 0; t < 6; t++) {n_out->tidal_tensorps_prevstep.data[t] = (MyFloat)soa->tidal_tensorps[soa_slot * 6 + t];}
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+    if(!soa->mass_dm || !soa->s_dm || !soa->vs_dm) {endrun(90001055); return;}
+    n_out->mass_dm = (MyFloat)soa->mass_dm[soa_slot]; n_out->s_dm = Vec3<MyFloat>{(MyFloat)soa->s_dm[soa_slot][0], (MyFloat)soa->s_dm[soa_slot][1], (MyFloat)soa->s_dm[soa_slot][2]}; e_out->vs_dm = Vec3<MyFloat>{(MyFloat)soa->vs_dm[soa_slot][0], (MyFloat)soa->vs_dm[soa_slot][1], (MyFloat)soa->vs_dm[soa_slot][2]};
+#endif
+    *tag_out = soa->foreign_leaf_tag[foreign_slot]; *type_out = soa->foreign_leaf_type[foreign_slot]; *zeta_out = soa->foreign_leaf_zeta[foreign_slot]; *soft_out = soa->foreign_leaf_soft[foreign_slot];
+    if(n_out->u.d.bitflags & (1u << BITFLAG_NODEHASBEENKICKED)) {endrun(90001056); return;}
+    if(n_out->Ti_current != ti_target) {
+#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
+        const double dilation = node_timestep_dilation_factor_at(Vec3<double>{(double)n_out->u.d.s[0], (double)n_out->u.d.s[1], (double)n_out->u.d.s[2]});
+#else
+        const double dilation = 1.0;
+#endif
+        double dt_drift = 0.0, dt_widen = 0.0;
+        node_motion_intervals(n_out->Ti_current, ti_target, dilation, tables, dt_drift, dt_widen);
+        struct node_motion_prediction pred = {};
+        for(int j = 0; j < 3; j++) {pred.s(j) = n_out->u.d.s[j]; pred.vs(j) = e_out->vs[j]; pred.dp(j) = 0;}
+        pred.len() = n_out->len; pred.mass_ = n_out->u.d.mass; pred.vmax_ = e_out->vmax;
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+        for(int j = 0; j < 3; j++) {pred.rt_s(j) = n_out->rt_source_lum_s[j]; pred.rt_vs(j) = e_out->rt_source_lum_vs[j]; pred.rt_dp(j) = 0;} pred.lum_tot_ = 0; for(int b = 0; b < N_RT_FREQ_BINS; b++) {pred.lum_tot_ += (double)n_out->stellar_lum[b];}
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+        for(int j = 0; j < 3; j++) {pred.s_dm(j) = n_out->s_dm[j]; pred.vs_dm(j) = e_out->vs_dm[j]; pred.dp_dm(j) = 0;} pred.mass_dm_ = n_out->mass_dm;
+#endif
+#ifdef SINK_NODE_MOTION_TRACKED
+        for(int j = 0; j < 3; j++) {pred.sink_pos(j) = n_out->sink_pos[j]; pred.sink_vel(j) = n_out->sink_vel[j]; pred.sink_dp(j) = 0;} pred.sink_mass_ = n_out->sink_mass;
+#endif
+        node_motion_fold_kick(pred); node_motion_advance(pred, dt_drift, dt_widen);
+        for(int j = 0; j < 3; j++) {n_out->u.d.s[j] = pred.s(j); e_out->vs[j] = pred.vs(j);}
+        n_out->len = pred.len();
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+        for(int j = 0; j < 3; j++) {n_out->rt_source_lum_s[j] = pred.rt_s(j); e_out->rt_source_lum_vs[j] = pred.rt_vs(j);}
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+        for(int j = 0; j < 3; j++) {n_out->s_dm[j] = pred.s_dm(j); e_out->vs_dm[j] = pred.vs_dm[j];}
+#endif
+#ifdef SINK_NODE_MOTION_TRACKED
+        for(int j = 0; j < 3; j++) {n_out->sink_pos[j] = pred.sink_pos(j); n_out->sink_vel[j] = pred.sink_vel(j);}
+#endif
+        if(node_hmax_drift(*e_out, dt_widen, (double)All.MaxKernelRadius)) {endrun(90000103); return;}
+        n_out->Ti_current = ti_target;
+    }
+}
+
+void let_read_foreign_node_from_soa(int no, const struct gpu_gravity_tree_soa_t *soa, integertime ti_target,
+                                    struct NODE *n_out, struct extNODE *e_out, int *tag_out, int *type_out,
+                                    MyFloat *zeta_out, MyFloat *soft_out)
+{
+    const struct DriftKickTableView tables = drift_kick_table_view_host();
+    let_read_foreign_node_from_soa_with_tables(no, soa, ti_target, &tables, n_out, e_out, tag_out, type_out, zeta_out, soft_out);
+}
+
 /* Walk the tree once for a packet of targets and accumulate every target's tree force.
  *
  * The traversal is shared: a node is descended when any member needs it opened. The
@@ -3060,6 +3175,9 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                        int *exportflag, int *exportnodecount, int *exportindex)
 {
     struct NODE *nop = 0;
+    const struct DriftKickTableView walk_tables = drift_kick_table_view_host();
+    const int foreign_lazy = let_foreign_aos_is_lazy();
+    const struct gpu_gravity_tree_soa_t *const foreign_soa = foreign_lazy ? gpu_gravity_tree_soa() : NULL;
     int no, nexp, task, treeBase = All.TreeNodeIndexBase, treeSlots = All.TreeParticleSlots;
     long bunchSize = All.BunchSize; int maxNodes = MaxNodes; int maxForeignNodes = MaxForeignNodes; integertime ti_Current = All.Ti_Current;    /* maxForeignNodes shifts pseudo-particle range above the foreign-node range */
     const int target = targets[0];   /* the target the import detector records for a packet of one (n_targets == 1 is the only case that reaches it) */
@@ -3465,14 +3583,23 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                 }
                 else /* we have an internal node the traversal accepted */
                 {
-                    struct NODE *nop = &Nodes[no];
-                    if(nop->Ti_current != ti_Current) {endrun(90001052);}   /* accepted during traversal, which drifted it */
                     int in_foreign = (no >= treeBase + maxNodes && no < treeBase + maxNodes + maxForeignNodes);
+                    struct NODE tmp_n; struct extNODE tmp_e;
+                    int tmp_tag = 0, tmp_type = -1; MyFloat tmp_zeta = 0, tmp_soft = 0;
+                    struct NODE *nop = NULL; struct extNODE *eop = NULL;
+                    if(in_foreign && foreign_lazy && foreign_soa) {
+                        let_read_foreign_node_from_soa_with_tables(no, foreign_soa, ti_Current, &walk_tables,
+                                                                   &tmp_n, &tmp_e, &tmp_tag, &tmp_type, &tmp_zeta, &tmp_soft);
+                        nop = &tmp_n; eop = &tmp_e;
+                    } else {nop = &Nodes[no]; eop = &Extnodes[no];}
+                    if(nop->Ti_current != ti_Current) {endrun(90001052);}   /* accepted during traversal, which drifted it */
                     /* Foreign-leaf identity lookup (host sidecar; foreign_slot = no-(treeBase+maxNodes),
                      * EXPLICIT and bounds-checked -- not the node index no-treeBase). */
                     int    fl_tag = 0, fl_type = -1;
                     double fl_zeta = 0.0, fl_soft = 0.0;
-                    if(in_foreign && ForeignLeafTag) {
+                    if(in_foreign && foreign_lazy && foreign_soa) {
+                        fl_tag = tmp_tag; fl_type = tmp_type; fl_zeta = (double)tmp_zeta; fl_soft = (double)tmp_soft;
+                    } else if(in_foreign && ForeignLeafTag) {
                         int fs = no - (treeBase + maxNodes);
                         if(fs >= 0 && fs < AllocatedForeignNodes) {
                             fl_tag  = ForeignLeafTag[fs];
@@ -3521,7 +3648,7 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                             (local_pure_star || (bf & (1u << BITFLAG_PURE_TYPE4_NODE)));
                         src.is_stellar_source = (ptype == 4 && (ptype_sec == 4 || pure_star_node)) ? 1 : 0;
                         if(src.is_stellar_source) {
-                            src.stellar_velocity = Extnodes[no].vs;
+                            src.stellar_velocity = eop->vs;
 #ifdef BOX_SHEARING
                             NGB_SHEARBOX_BOUNDARY_VELCORR_(pos, nop->u.d.s, src.stellar_velocity, -1);
 #endif
@@ -3535,7 +3662,7 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                     r_source = grav_spherical_symmetry_r_from_center(nop->u.d.s[0],nop->u.d.s[1],nop->u.d.s[2],center[0],center[1],center[2]);
 #endif
 #if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
-                    dv = Extnodes[no].vs - vel;
+                    dv = eop->vs - vel;
 #endif
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
                     int k_gh = -1;   /* owner-side Hermite state of a foreign leaf, when one replaces the snapshot */
@@ -3604,7 +3731,7 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
 
 #ifdef SINK_CALC_DISTANCES // NOTE: moved this to AFTER the checks for node opening, because we only want to record BH positions from the nodes that actually get used for the force calculation - MYG
 #ifdef SPECIAL_POINT_WEIGHTED_MOTION
-                    grav_sink_prox_node_specialweighted(r2, Extnodes[no].vs, ptype, sink_prox);
+                    grav_sink_prox_node_specialweighted(r2, eop->vs, ptype, sink_prox);
 #endif
                     if(nop->sink_mass > 0)        /* found a node with non-zero BH mass */
                     {
@@ -3859,13 +3986,21 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                 continue;
             }
             /* ok we have an internal node on the local processor, need to decide if we open it and go further or keep it */
-            nop = &Nodes[no];
             int in_foreign = (no >= treeBase + maxNodes && no < treeBase + maxNodes + maxForeignNodes);
+            struct NODE tmp_n; struct extNODE tmp_e;
+            int tmp_tag = 0, tmp_type = -1; MyFloat tmp_zeta = 0, tmp_soft = 0;
+            if(in_foreign && foreign_lazy && foreign_soa) {
+                let_read_foreign_node_from_soa_with_tables(no, foreign_soa, ti_Current, &walk_tables,
+                                                           &tmp_n, &tmp_e, &tmp_tag, &tmp_type, &tmp_zeta, &tmp_soft);
+                nop = &tmp_n;
+            } else {nop = &Nodes[no];}
             /* Foreign-leaf identity lookup (host sidecar; foreign_slot = no-(treeBase+maxNodes),
              * EXPLICIT and bounds-checked -- not the node index no-treeBase). Only the tag is
              * needed here; the evaluation reads the identity fields again. */
             int fl_tag = 0;
-            if(in_foreign && ForeignLeafTag) {
+            if(in_foreign && foreign_lazy && foreign_soa) {
+                fl_tag = tmp_tag;
+            } else if(in_foreign && ForeignLeafTag) {
                 int fs = no - (treeBase + maxNodes);
                 if(fs >= 0 && fs < AllocatedForeignNodes) {fl_tag = ForeignLeafTag[fs];}
             }
@@ -3922,7 +4057,9 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                     }
                 }
             }
-            tree_node_bring_current(no, ti_Current);   /* acquire fast path, per-node lock (force_node_drift_sync.h) */
+            if(!(in_foreign && foreign_lazy && foreign_soa)) {
+                tree_node_bring_current(no, ti_Current);   /* acquire fast path, per-node lock (force_node_drift_sync.h) */
+            }
 
             for(int m = 0; m < n_members; m++)
             {

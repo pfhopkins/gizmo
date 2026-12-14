@@ -89,6 +89,16 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
 size_t force_treewalk_workspace_bytes_per_thread(int cap);
 int force_treeevaluate_ewald_correction(int target, int *exportflag, int *exportnodecount, int *exportindex);
 void force_drift_node(int no, integertime time1);
+void let_read_foreign_node_from_soa(
+    int no,
+    const struct gpu_gravity_tree_soa_t *soa,
+    integertime ti_target,
+    struct NODE *n_out,
+    struct extNODE *e_out,
+    int *tag_out,
+    int *type_out,
+    MyFloat *zeta_out,
+    MyFloat *soft_out);
 
 /*! Host-vs-device routing of the gravity walk: yes when this rank has fewer active
  *  candidates than the gravity-walk offload count (GPU_OFFLOAD_GRAVITY_WALK, set by

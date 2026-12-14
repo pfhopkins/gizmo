@@ -3899,9 +3899,8 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
                                    long long *foreign_needed_out,
                                    int *all_soa_gpu_out = NULL)
 {
-    /* A previous lazy import belongs to the old exchange/tree.  Materialize it
-     * before any foreign slots can be reused, then invalidate the token. */
-    if(let_foreign_aos_is_lazy()) {let_ensure_foreign_aos_materialized();}
+    /* A previous lazy import belongs to the old exchange/tree.  Its foreign slots
+     * are about to be reused, so invalidate the token without materializing it. */
     g_foreign_aos_lazy = 0;
     g_foreign_aos_lazy_nodes = NULL;
     g_foreign_aos_lazy_mirror = NULL;
@@ -6410,7 +6409,6 @@ static int let_patch_emit_internal_child(int c, const struct DriftKickTableView 
 
 extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long *roots_patched_global_out)
 {
-    let_ensure_foreign_aos_materialized();
     if(nodes_added_global_out) {*nodes_added_global_out = 0;}
     if(roots_patched_global_out) {*roots_patched_global_out = 0;}
     if(NTask <= 1) {return 0;}
@@ -6421,6 +6419,7 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
     int local_nodes[512];
     int overflow = 0;
     const int n_local = gravity_get_incomplete_import_nodes(local_nodes, 512, &overflow);
+    if(n_local > 0) {let_ensure_foreign_aos_materialized();}
     if(overflow || (gravity_incomplete_import_count() > 0 && n_local == 0)) {local_ok = 0;}
 
     std::vector<std::vector<struct LETPatchRequest>> req_by_sender;

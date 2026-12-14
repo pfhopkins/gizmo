@@ -1963,7 +1963,6 @@ struct TreeRearrangeBatch {
     void flush()
     {
         if(slots.empty()) {return;}
-        let_ensure_foreign_aos_materialized();
         if(!Nextnode || !Nodes_base) {slots.clear(); return;}
 
         std::vector<MapPair> active;
@@ -1975,6 +1974,7 @@ struct TreeRearrangeBatch {
         }
 
         if(!active.empty()) {
+            let_ensure_foreign_aos_materialized();
             std::sort(active.begin(), active.end(),
                       [](const MapPair &x, const MapPair &y) {return x.key < y.key;});
             const MapPair *pairs = active.data();
