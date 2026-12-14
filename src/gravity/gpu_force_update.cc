@@ -1854,12 +1854,10 @@ static int pm_rocfft_collect(int value, MPI_Op op)
 }
 
 static bool pm_rocfft_set_user_env = false;
-static bool pm_rocfft_set_sys_env = false;
 
 static void pm_rocfft_restore_cache_env()
 {
     if(pm_rocfft_set_user_env) {unsetenv("ROCFFT_RTC_CACHE_PATH"); pm_rocfft_set_user_env = false;}
-    if(pm_rocfft_set_sys_env) {unsetenv("ROCFFT_RTC_SYS_CACHE_PATH"); pm_rocfft_set_sys_env = false;}
 }
 
 static void pm_rocfft_choose_cache_mode(int device)
@@ -1882,12 +1880,12 @@ static void pm_rocfft_choose_cache_mode(int device)
     const int arch_ok = have_arch && strncmp(leader_arch, prop.gcnArchName, sizeof(leader_arch)) == 0;
     if(!pm_rocfft_collect(arch_ok, MPI_MIN)) {return;}
 
-    // A system-cache hit bypasses the user cache that rocfft_cache_serialize exports.
+    // Keep ROCm's precompiled system cache enabled (avoiding ~8s cold hiprtc JIT on rank 0),
+    // while using a private :memory: user cache so any kernel missing from the system cache is
+    // JIT-compiled once on rank 0 and broadcast to all peers.
     const int user_ok = setenv("ROCFFT_RTC_CACHE_PATH", ":memory:", 0) == 0;
     if(user_ok) {pm_rocfft_set_user_env = true;}
-    const int system_ok = setenv("ROCFFT_RTC_SYS_CACHE_PATH", ":memory:", 0) == 0;
-    if(system_ok) {pm_rocfft_set_sys_env = true;}
-    if(pm_rocfft_collect(user_ok && system_ok, MPI_MIN)) {
+    if(pm_rocfft_collect(user_ok, MPI_MIN)) {
         pm_rocfft_cache_mode = PmRocfftCacheMode::memory;
     } else {
         pm_rocfft_restore_cache_env();
