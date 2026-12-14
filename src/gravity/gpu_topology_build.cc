@@ -61,6 +61,31 @@ static int  g_topleaf_cap         = 0;
 static int *g_topleaf_count_dev   = NULL;  /* [NTopleaves] bucket counts, accumulated here, then copied */
 static int *g_topleaf_cursor_dev  = NULL;  /* [NTopleaves] scatter cursors */
 static int  g_topleaf_dev_cap     = 0;
+static constexpr size_t TOPO_DEVICE_SCRATCH_RETENTION_CAP = 256ULL * 1024ULL * 1024ULL;
+static void *g_topo_rangesort_keys = NULL;
+static void *g_topo_rangesort_vals = NULL;
+static size_t g_topo_rangesort_retained_bytes = 0;
+static void *g_topo_bfs_wl_a = NULL;
+static void *g_topo_bfs_wl_b = NULL;
+static size_t g_topo_bfs_retained_bytes = 0;
+
+static void topo_free_device_pair_unfenced(void *a, void *b)
+{
+    gizmo_gpu_free_device_unfenced(a);
+    gizmo_gpu_free_device_unfenced(b);
+}
+
+static void topo_free_device_pair_with_fence(void *a, void *b, const char *label)
+{
+    if(a || b) {Kokkos::fence(label);}
+    topo_free_device_pair_unfenced(a, b);
+}
+
+static bool topo_retention_allows(size_t bytes, size_t replacing_bytes)
+{
+    const size_t retained_other = g_topo_rangesort_retained_bytes + g_topo_bfs_retained_bytes - replacing_bytes;
+    return bytes <= TOPO_DEVICE_SCRATCH_RETENTION_CAP && retained_other <= TOPO_DEVICE_SCRATCH_RETENTION_CAP - bytes;
+}
 enum {TOPO_CTR_BFS_A = 0, TOPO_CTR_BFS_B, TOPO_CTR_BFS_NODES, TOPO_CTR_BFS_FAIL, TOPO_CTR_LEAF_CHAIN,
       TOPO_CTR_PREP_CROSSED, TOPO_CTR_PREP_UNRECOVERED, TOPO_CTR_PREP_OUTSIDE, TOPO_CTR_UNREACHED,
       TOPO_CTR_LEAF_BAD, TOPO_NCOUNTERS};
@@ -327,8 +352,7 @@ static int topo_acquire_(int npart, const struct unbind_data *mp, const char *si
     }
     if(g_topleaf_dev_cap < NTopleaves + 1) {
         const int newcap = NTopleaves + 1;
-        gizmo_gpu_free_device(g_topleaf_count_dev);
-        gizmo_gpu_free_device(g_topleaf_cursor_dev);
+        topo_free_device_pair_with_fence(g_topleaf_count_dev, g_topleaf_cursor_dev, "topo_topleaf_scratch_grow");
         g_topleaf_count_dev  = (int *) gizmo_gpu_alloc_device((size_t) newcap * sizeof(int), "treescratch_build_topleaf_count_dev");
         g_topleaf_cursor_dev = (int *) gizmo_gpu_alloc_device((size_t) newcap * sizeof(int), "treescratch_build_topleaf_cursor_dev");
         if(!g_topleaf_count_dev || !g_topleaf_cursor_dev) {printf("gpu_topology_build: device bucket counters alloc failed (n=%d)\n", newcap); g_topleaf_dev_cap = 0; return 1;}
@@ -377,6 +401,52 @@ static constexpr size_t TOPO_RANGESORT_BYTES_PER_ELEMENT = 2 * (sizeof(TopoRange
 /* Fraction of the device's free memory the one-pass sort may take; otherwise the ranges are sorted one by one. */
 static constexpr double TOPO_RANGESORT_DEVICE_FREE_FRACTION = 0.8;
 
+static int topo_rangesort_scratch_acquire(int total, TopoRangeKey **keys_out, int **vals_out, bool *temporary_out)
+{
+    const size_t key_bytes = (size_t) total * sizeof(TopoRangeKey);
+    const size_t val_bytes = (size_t) total * sizeof(int);
+    const size_t requested = key_bytes + val_bytes;
+    if(g_topo_rangesort_keys && g_topo_rangesort_vals && g_topo_rangesort_retained_bytes >= requested) {
+        *keys_out = (TopoRangeKey *) g_topo_rangesort_keys;
+        *vals_out = (int *) g_topo_rangesort_vals;
+        *temporary_out = false;
+        return 0;
+    }
+    if(topo_retention_allows(requested, g_topo_rangesort_retained_bytes)) {
+        TopoRangeKey *keys = (TopoRangeKey *) gizmo_gpu_alloc_device(key_bytes, "treescratch_build_rangesort_keys");
+        int *vals = (int *) gizmo_gpu_alloc_device(val_bytes, "treescratch_build_rangesort_vals");
+        if(keys && vals) {
+            if(g_topo_rangesort_keys || g_topo_rangesort_vals) {
+                Kokkos::fence("topo_rangesort_scratch_grow");
+                topo_free_device_pair_unfenced(g_topo_rangesort_keys, g_topo_rangesort_vals);
+            }
+            g_topo_rangesort_keys = keys;
+            g_topo_rangesort_vals = vals;
+            g_topo_rangesort_retained_bytes = requested;
+            *keys_out = keys;
+            *vals_out = vals;
+            *temporary_out = false;
+            return 0;
+        }
+        topo_free_device_pair_unfenced(keys, vals);
+    }
+    TopoRangeKey *keys = (TopoRangeKey *) gizmo_gpu_alloc_device(key_bytes, "treescratch_build_rangesort_keys_tmp");
+    int *vals = keys ? (int *) gizmo_gpu_alloc_device(val_bytes, "treescratch_build_rangesort_vals_tmp") : NULL;
+    if(!keys || !vals) {
+        topo_free_device_pair_unfenced(keys, vals);
+        return 1;
+    }
+    *keys_out = keys;
+    *vals_out = vals;
+    *temporary_out = true;
+    return 0;
+}
+
+static void topo_rangesort_scratch_release(TopoRangeKey *keys, int *vals, bool temporary)
+{
+    if(temporary) {topo_free_device_pair_with_fence(keys, vals, "topo_rangesort_scratch_release");}
+}
+
 /* All top-leaf ranges sorted at once.  The ranges are contiguous and in increasing leaf order, so sorting the whole
  * bucketed order by (range, key, position) leaves every particle in its own range, makes the Morton keys nondecreasing
  * within each range, and keeps particles with equal keys in the order this build's bucketing gave them -- the order a
@@ -402,9 +472,10 @@ static int topo_sort_ranges_one_pass(int ntl, int total)
 {
     if(total <= 1 || ntl <= 0) {return 0;}
     if(!gizmo_device_has_room((size_t) total * TOPO_RANGESORT_BYTES_PER_ELEMENT, TOPO_RANGESORT_DEVICE_FREE_FRACTION)) {return 1;}
-    TopoRangeKey *key_buf = (TopoRangeKey *) gizmo_gpu_alloc_device((size_t) total * sizeof(TopoRangeKey), "treescratch_build_rangesort_keys");
-    int *val_buf = (int *) gizmo_gpu_alloc_device((size_t) total * sizeof(int), "treescratch_build_rangesort_vals");
-    if(!key_buf || !val_buf) {gizmo_gpu_free_device_unfenced(key_buf); gizmo_gpu_free_device_unfenced(val_buf); return 1;}
+    TopoRangeKey *key_buf = NULL;
+    int *val_buf = NULL;
+    bool temporary_scratch = false;
+    if(topo_rangesort_scratch_acquire(total, &key_buf, &val_buf, &temporary_scratch) != 0) {return 1;}
     using ExSpace  = Kokkos::DefaultExecutionSpace;
     using MemSpace = ExSpace::memory_space;
     using UM = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
@@ -431,20 +502,17 @@ static int topo_sort_ranges_one_pass(int ntl, int total)
         printf("gpu_topology_build: topo_rangesort_gather failed: %s\n", e.what());
         topo_drain_or_abort(ex, g_lbl_topo_dp_recover, "topo_rangesort_gather");
         (void) gizmo_gpu_check_last_error("topo_rangesort_gather", total);
-        gizmo_gpu_free_device_unfenced(key_buf);
-        gizmo_gpu_free_device_unfenced(val_buf);
+        topo_rangesort_scratch_release(key_buf, val_buf, temporary_scratch);
         return 2;
     } catch(...) {
         printf("gpu_topology_build: topo_rangesort_gather failed\n");
         topo_drain_or_abort(ex, g_lbl_topo_dp_recover, "topo_rangesort_gather");
         (void) gizmo_gpu_check_last_error("topo_rangesort_gather", total);
-        gizmo_gpu_free_device_unfenced(key_buf);
-        gizmo_gpu_free_device_unfenced(val_buf);
+        topo_rangesort_scratch_release(key_buf, val_buf, temporary_scratch);
         return 2;
     }
     if(gizmo_gpu_check_last_error("topo_rangesort_gather", total) != 0) {
-        gizmo_gpu_free_device_unfenced(key_buf);
-        gizmo_gpu_free_device_unfenced(val_buf);
+        topo_rangesort_scratch_release(key_buf, val_buf, temporary_scratch);
         return 2;
     }
     int rc = 0;
@@ -474,24 +542,20 @@ static int topo_sort_ranges_one_pass(int ntl, int total)
             printf("gpu_topology_build: topo_rangesort_scatter failed: %s\n", e.what());
             topo_drain_or_abort(ex, g_lbl_topo_dp_recover, "topo_rangesort_scatter");
             (void) gizmo_gpu_check_last_error("topo_rangesort_scatter", total);
-            gizmo_gpu_free_device_unfenced(key_buf);
-            gizmo_gpu_free_device_unfenced(val_buf);
+            topo_rangesort_scratch_release(key_buf, val_buf, temporary_scratch);
             return 2;
         } catch(...) {
             printf("gpu_topology_build: topo_rangesort_scatter failed\n");
             topo_drain_or_abort(ex, g_lbl_topo_dp_recover, "topo_rangesort_scatter");
             (void) gizmo_gpu_check_last_error("topo_rangesort_scatter", total);
-            gizmo_gpu_free_device_unfenced(key_buf);
-            gizmo_gpu_free_device_unfenced(val_buf);
+            topo_rangesort_scratch_release(key_buf, val_buf, temporary_scratch);
             return 2;
         }
         if(gizmo_gpu_check_last_error("topo_rangesort_scatter", total) != 0) {rc = 2;}
-        gizmo_gpu_free_device_unfenced(key_buf);
-        gizmo_gpu_free_device_unfenced(val_buf);
+        topo_rangesort_scratch_release(key_buf, val_buf, temporary_scratch);
     } else {
         topo_drain_or_abort(ex, g_lbl_topo_dp_recover, "topo_rangesort_sort");
-        gizmo_gpu_free_device_unfenced(key_buf);
-        gizmo_gpu_free_device_unfenced(val_buf);
+        topo_rangesort_scratch_release(key_buf, val_buf, temporary_scratch);
     }
     return rc;
 }
@@ -1033,6 +1097,51 @@ struct BfsItem {
     int parent_depth; /* octree depth of parent (root = 0); split bits read at this level */
 };
 
+static int topo_bfs_scratch_acquire(int max_nodes, BfsItem **a_out, BfsItem **b_out, bool *temporary_out)
+{
+    const size_t bytes = (size_t) max_nodes * sizeof(BfsItem);
+    const size_t requested = 2 * bytes;
+    if(g_topo_bfs_wl_a && g_topo_bfs_wl_b && g_topo_bfs_retained_bytes >= requested) {
+        *a_out = (BfsItem *) g_topo_bfs_wl_a;
+        *b_out = (BfsItem *) g_topo_bfs_wl_b;
+        *temporary_out = false;
+        return 0;
+    }
+    if(topo_retention_allows(requested, g_topo_bfs_retained_bytes)) {
+        BfsItem *a = (BfsItem *) gizmo_gpu_alloc_device(bytes, "treescratch_build_bfs_wl_a");
+        BfsItem *b = a ? (BfsItem *) gizmo_gpu_alloc_device(bytes, "treescratch_build_bfs_wl_b") : NULL;
+        if(a && b) {
+            if(g_topo_bfs_wl_a || g_topo_bfs_wl_b) {
+                Kokkos::fence("topo_bfs_scratch_grow");
+                topo_free_device_pair_unfenced(g_topo_bfs_wl_a, g_topo_bfs_wl_b);
+            }
+            g_topo_bfs_wl_a = a;
+            g_topo_bfs_wl_b = b;
+            g_topo_bfs_retained_bytes = requested;
+            *a_out = a;
+            *b_out = b;
+            *temporary_out = false;
+            return 0;
+        }
+        topo_free_device_pair_unfenced(a, b);
+    }
+    BfsItem *a = (BfsItem *) gizmo_gpu_alloc_device(bytes, "treescratch_build_bfs_wl_a_tmp");
+    BfsItem *b = a ? (BfsItem *) gizmo_gpu_alloc_device(bytes, "treescratch_build_bfs_wl_b_tmp") : NULL;
+    if(!a || !b) {
+        topo_free_device_pair_unfenced(a, b);
+        return 1;
+    }
+    *a_out = a;
+    *b_out = b;
+    *temporary_out = true;
+    return 0;
+}
+
+static void topo_bfs_scratch_release(BfsItem *a, BfsItem *b, bool temporary)
+{
+    if(temporary) {topo_free_device_pair_with_fence(a, b, "topo_bfs_scratch_release");}
+}
+
 }  /* anonymous namespace */
 
 
@@ -1151,15 +1260,11 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
     if(!topo_counters_dev()) {printf("gpu_topology_emit_bfs: counter alloc failed\n"); return 3;}
     using ExSpace = Kokkos::DefaultExecutionSpace;
 
-    /* Device-local BFS worklists allocated via non-throwing allocator and explicitly freed
-     * right after the final confirmed BFS fence (zero HBM retained past BFS, and no throwing
-     * scope-exit destructor if a device fault triggers an early return). */
-    const size_t wl_bytes = (size_t) max_nodes * sizeof(BfsItem);
-    BfsItem *wl_a = (BfsItem *) gizmo_gpu_alloc_device(wl_bytes, "treescratch_build_bfs_wl_a");
-    BfsItem *wl_b = wl_a ? (BfsItem *) gizmo_gpu_alloc_device(wl_bytes, "treescratch_build_bfs_wl_b") : NULL;
-    if(!wl_a || !wl_b) {
-        gizmo_gpu_free_device_unfenced(wl_a);
-        gizmo_gpu_free_device_unfenced(wl_b);
+    /* Worklists are retained only while the combined sort/BFS device scratch stays within the hard cap. */
+    BfsItem *wl_a = NULL;
+    BfsItem *wl_b = NULL;
+    bool temporary_bfs_scratch = false;
+    if(topo_bfs_scratch_acquire(max_nodes, &wl_a, &wl_b, &temporary_bfs_scratch) != 0) {
         printf("gpu_topology_emit_bfs: worklist alloc failed (max_nodes=%d)\n", max_nodes);
         return 3;
     }
@@ -1168,8 +1273,7 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
     std::string bfs_fence_label;
     try { bfs_fence_label = "topo_bfs"; }
     catch(...) {
-        gizmo_gpu_free_device_unfenced(wl_a);
-        gizmo_gpu_free_device_unfenced(wl_b);
+        topo_bfs_scratch_release(wl_a, wl_b, temporary_bfs_scratch);
         printf("gpu_topology_emit_bfs: fence label alloc failed\n");
         return 3;
     }
@@ -1194,8 +1298,7 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
     if(!init_ok) {
         topo_drain_or_abort(ex, bfs_fence_label, "topo_bfs_ctr_init");
         (void) gizmo_gpu_check_last_error("topo_bfs_ctr_init", 1);
-        gizmo_gpu_free_device_unfenced(wl_a);
-        gizmo_gpu_free_device_unfenced(wl_b);
+        topo_bfs_scratch_release(wl_a, wl_b, temporary_bfs_scratch);
         return 3;
     }
     int cur = TOPO_CTR_BFS_A;   /* which slot holds the current worklist's size */
@@ -1242,25 +1345,21 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
     if(!init_ok) {
         topo_drain_or_abort(ex, bfs_fence_label, "topo_bfs_init");
         (void) gizmo_gpu_check_last_error("topo_bfs_init", ntl);
-        gizmo_gpu_free_device_unfenced(wl_a);
-        gizmo_gpu_free_device_unfenced(wl_b);
+        topo_bfs_scratch_release(wl_a, wl_b, temporary_bfs_scratch);
         return 3;
     }
     if(topo_counters_get(ex, TOPO_CTR_BFS_A, h, TOPO_CTR_LEAF_CHAIN + 1, bfs_fence_label) != 0) {
         (void) gizmo_gpu_check_last_error("topo_bfs_init", ntl);
-        gizmo_gpu_free_device_unfenced(wl_a);
-        gizmo_gpu_free_device_unfenced(wl_b);
+        topo_bfs_scratch_release(wl_a, wl_b, temporary_bfs_scratch);
         return 3;
     }
     if(gizmo_gpu_check_last_error("topo_bfs_init", ntl) != 0) {
-        gizmo_gpu_free_device_unfenced(wl_a);
-        gizmo_gpu_free_device_unfenced(wl_b);
+        topo_bfs_scratch_release(wl_a, wl_b, temporary_bfs_scratch);
         return 3;
     }
 
     if(h[TOPO_CTR_BFS_FAIL]) {
-        gizmo_gpu_free_device_unfenced(wl_a);
-        gizmo_gpu_free_device_unfenced(wl_b);
+        topo_bfs_scratch_release(wl_a, wl_b, temporary_bfs_scratch);
         printf("gpu_topology_emit_bfs: worklist overflow at init\n");
         return h[TOPO_CTR_BFS_FAIL];
     }
@@ -1278,8 +1377,7 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
         if(topo_counters_zero(ex, TOPO_CTR_BFS_A + TOPO_CTR_BFS_B - cur, 1) != 0) {
             topo_drain_or_abort(ex, bfs_fence_label, "topo_bfs_level_zero");
             (void) gizmo_gpu_check_last_error("topo_bfs_level_zero", 1);
-            gizmo_gpu_free_device_unfenced(wl_a);
-            gizmo_gpu_free_device_unfenced(wl_b);
+            topo_bfs_scratch_release(wl_a, wl_b, temporary_bfs_scratch);
             return 3;
         }
 
@@ -1436,8 +1534,7 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
         if(!level_ok) {
             topo_drain_or_abort(ex, bfs_fence_label, "topo_bfs_level");
             (void) gizmo_gpu_check_last_error("topo_bfs_level", curr_size);
-            gizmo_gpu_free_device_unfenced(wl_a);
-            gizmo_gpu_free_device_unfenced(wl_b);
+            topo_bfs_scratch_release(wl_a, wl_b, temporary_bfs_scratch);
             return 3;
         }
         /* Swap worklists. */
@@ -1447,19 +1544,16 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
         level_guard++;
         if(topo_counters_get(ex, TOPO_CTR_BFS_A, h, TOPO_CTR_LEAF_CHAIN + 1, bfs_fence_label) != 0) {
             (void) gizmo_gpu_check_last_error("topo_bfs_level", curr_size);
-            gizmo_gpu_free_device_unfenced(wl_a);
-            gizmo_gpu_free_device_unfenced(wl_b);
+            topo_bfs_scratch_release(wl_a, wl_b, temporary_bfs_scratch);
             return 3;
         }
         if(gizmo_gpu_check_last_error("topo_bfs_level", curr_size) != 0) {
-            gizmo_gpu_free_device_unfenced(wl_a);
-            gizmo_gpu_free_device_unfenced(wl_b);
+            topo_bfs_scratch_release(wl_a, wl_b, temporary_bfs_scratch);
             return 3;
         }
         bfs_bounds_tmp[++bfs_nlevels_tmp] = h[TOPO_CTR_BFS_NODES];
     }
-    gizmo_gpu_free_device_unfenced(wl_a);
-    gizmo_gpu_free_device_unfenced(wl_b);
+    topo_bfs_scratch_release(wl_a, wl_b, temporary_bfs_scratch);
 #if TREE_LEAF_BUCKET_SIZE > 1
     g_leaf_chain_count = h[TOPO_CTR_LEAF_CHAIN];
     g_last_build_leaf_chain_count = g_leaf_chain_count;
@@ -1939,10 +2033,21 @@ extern "C" void gpu_topology_build_release(void)
     if(g_particle_topleaf) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_particle_topleaf); g_particle_topleaf = NULL;}
     if(g_topleaf_start)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_topleaf_start);    g_topleaf_start    = NULL;}
     if(g_topleaf_count)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_topleaf_count);    g_topleaf_count    = NULL;}
-    gizmo_gpu_free_device(g_topleaf_count_dev);  g_topleaf_count_dev  = NULL;
-    gizmo_gpu_free_device(g_topleaf_cursor_dev); g_topleaf_cursor_dev = NULL;
+    if(g_topleaf_count_dev || g_topleaf_cursor_dev || g_counters_dev || g_topo_rangesort_keys || g_topo_rangesort_vals ||
+       g_topo_bfs_wl_a || g_topo_bfs_wl_b) {Kokkos::fence("topo_build_release_device_scratch");}
+    topo_free_device_pair_unfenced(g_topleaf_count_dev, g_topleaf_cursor_dev);
+    g_topleaf_count_dev  = NULL;
+    g_topleaf_cursor_dev = NULL;
     g_topleaf_dev_cap = 0;
-    gizmo_gpu_free_device(g_counters_dev);       g_counters_dev       = NULL;
+    gizmo_gpu_free_device_unfenced(g_counters_dev); g_counters_dev = NULL;
+    topo_free_device_pair_unfenced(g_topo_rangesort_keys, g_topo_rangesort_vals);
+    g_topo_rangesort_keys = NULL;
+    g_topo_rangesort_vals = NULL;
+    g_topo_rangesort_retained_bytes = 0;
+    topo_free_device_pair_unfenced(g_topo_bfs_wl_a, g_topo_bfs_wl_b);
+    g_topo_bfs_wl_a = NULL;
+    g_topo_bfs_wl_b = NULL;
+    g_topo_bfs_retained_bytes = 0;
     gizmo_gpu_free_pinned_host(g_counters_host_pin); g_counters_host_pin = NULL;
     if(g_slot_to_particle) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_slot_to_particle); g_slot_to_particle = NULL;}
     if(g_retained_slots)   {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_retained_slots);   g_retained_slots   = NULL;}

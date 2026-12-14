@@ -6843,14 +6843,72 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
     /* SPARSE scatter (replaces former full-num_total loop). The kernel writes
      * only P_gpu[j].wakeup (atomic_max) — and only for j's that appear in the CSR neighbors[].
      * Skip when P_gpu aliases P_host directly (already updated in place). */
-    if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST && P_gpu != P_host) {   /* later sub-steps raise no wake-ups */
-        for(int aa = 0; aa < num_active; aa++) {
-            const int64_t len = csr_offsets_host[aa + 1] - csr_offsets_host[aa];
-            const int64_t start = host_pair_starts ? host_pair_starts[aa] : csr_offsets_host[aa];
-            for(int64_t idx = start; idx < start + len; idx++) {
-                const int j = csr_neighbors_host[idx];
-                P_host[j].wakeup = P_gpu[j].wakeup;
+    if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST && P_gpu != P_host && g_hydro_eval_last_call_had_wakeup) {
+        /* Compact the marked CSR targets on the device before touching P_gpu: on discrete HBM
+         * systems P_gpu is device-only and must not be read by the host. */
+        const int64_t pair_slots = (csr_total_pairs > 0) ? csr_total_pairs : 1;
+        int64_t *d_wakeup_count = (int64_t *) gizmo_gpu_alloc_device(sizeof(int64_t), "hydro_wakeup_scatter_count");
+        int *d_wakeup_index = d_wakeup_count ? (int *) gizmo_gpu_alloc_device((size_t)pair_slots * sizeof(int), "hydro_wakeup_scatter_index") : nullptr;
+        int *d_wakeup_value = d_wakeup_index ? (int *) gizmo_gpu_alloc_device((size_t)pair_slots * sizeof(int), "hydro_wakeup_scatter_value") : nullptr;
+        bool wakeup_scatter_ok = d_wakeup_count && d_wakeup_index && d_wakeup_value;
+        int64_t n_wakeup = 0;
+        const Kokkos::DefaultExecutionSpace wake_exec;
+        try {
+            if (wakeup_scatter_ok) {
+                Kokkos::deep_copy(wake_exec,
+                                  Kokkos::View<int64_t, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_wakeup_count),
+                                  (int64_t)0);
+                int64_t *offsets = d_offsets;
+                int *neighbors = d_neighbors;
+                const int64_t *row_starts = use_dev_csr ? pair_starts : nullptr;
+                struct particle_data *particles = P_gpu;
+                Kokkos::parallel_for("hydro_wakeup_compact", Kokkos::RangePolicy<>(wake_exec, 0, num_active),
+                    KOKKOS_LAMBDA(const int aa) {
+                        const int64_t row_begin = offsets[aa];
+                        const int64_t row_end = offsets[aa + 1];
+                        const int64_t pair_shift = row_starts ? row_starts[aa] - row_begin : 0;
+                        for(int64_t idx = row_begin; idx < row_end; idx++) {
+                            const int j = neighbors[idx + pair_shift];
+                            const int wakeup = particles[j].wakeup;
+                            if(wakeup != 0) {
+                                const int64_t slot = Kokkos::atomic_fetch_add(d_wakeup_count, (int64_t)1);
+                                if(slot >= 0 && slot < pair_slots) {
+                                    d_wakeup_index[slot] = j;
+                                    d_wakeup_value[slot] = wakeup;
+                                }
+                            }
+                        }
+                    });
+                Kokkos::deep_copy(wake_exec,
+                                  Kokkos::View<int64_t, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&n_wakeup),
+                                  Kokkos::View<const int64_t, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_wakeup_count));
+                wake_exec.fence("hydro_wakeup_compact");
+                if(n_wakeup < 0 || n_wakeup > pair_slots) { wakeup_scatter_ok = false; }
+                if(wakeup_scatter_ok && n_wakeup > 0) {
+                    std::vector<int> wakeup_indices((size_t)n_wakeup);
+                    std::vector<int> wakeup_values((size_t)n_wakeup);
+                    Kokkos::deep_copy(wake_exec,
+                                      Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(wakeup_indices.data(), (size_t)n_wakeup),
+                                      Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_wakeup_index, (size_t)n_wakeup));
+                    Kokkos::deep_copy(wake_exec,
+                                      Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(wakeup_values.data(), (size_t)n_wakeup),
+                                      Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_wakeup_value, (size_t)n_wakeup));
+                    wake_exec.fence("hydro_wakeup_scatter_d2h");
+                    for(int64_t k = 0; k < n_wakeup; k++) { P_host[wakeup_indices[(size_t)k]].wakeup = wakeup_values[(size_t)k]; }
+                }
             }
+        } catch(const std::exception &) {
+            try { wake_exec.fence("hydro_wakeup_compact_err"); }
+            catch(...) {}
+            wakeup_scatter_ok = false;
+        } catch(...) {
+            wakeup_scatter_ok = false;
+        }
+        gizmo_gpu_free_device_unfenced(d_wakeup_value);
+        gizmo_gpu_free_device_unfenced(d_wakeup_index);
+        gizmo_gpu_free_device_unfenced(d_wakeup_count);
+        if(!wakeup_scatter_ok) {
+            gizmo_request_controlled_stop(7717, "hydro_evaluate_gpu: wakeup scatter extraction failed", __FILE__, __LINE__, __FUNCTION__);
         }
     }
 

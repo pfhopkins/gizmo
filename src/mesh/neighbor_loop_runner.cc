@@ -4935,8 +4935,8 @@ static void mode_d_pool_keep(int k, void *ptr, long long bytes)
 {
     ModeDLeasePool &pool = g_mode_d_lease_pool;
     if(!ptr) {return;}
-    if(pool.row[k] && pool.row_bytes[k] >= bytes) {gizmo_gpu_free_device(ptr); return;}
-    gizmo_gpu_free_device(pool.row[k]);
+    if(pool.row[k] && pool.row_bytes[k] >= bytes) {gizmo_gpu_free_device_unfenced(ptr); return;}
+    gizmo_gpu_free_device_unfenced(pool.row[k]);
     pool.row[k] = ptr; pool.row_bytes[k] = bytes;
 }
 /* A buffer of at least `bytes` for row k: the pool's when it is large enough, else a new one (the pool's smaller
@@ -5427,13 +5427,13 @@ struct ModeDCallLease {
     }
 
     /* The arena back to the pool (the larger of it and what the pool holds is kept). */
-    void release_arena()
+    void release_arena(bool already_fenced = false)
     {
         ModeDLeasePool &pool = g_mode_d_lease_pool;
         if(arena.base) {
-            Kokkos::fence("mode_d_arena_release");
-            if(pool.arena && pool.arena_bytes >= arena.bytes) {gizmo_gpu_free_device(arena.base);}
-            else {gizmo_gpu_free_device(pool.arena); pool.arena = arena.base; pool.arena_bytes = arena.bytes;}
+            if(!already_fenced) {Kokkos::fence("mode_d_arena_release");}
+            if(pool.arena && pool.arena_bytes >= arena.bytes) {gizmo_gpu_free_device_unfenced(arena.base);}
+            else {gizmo_gpu_free_device_unfenced(pool.arena); pool.arena = arena.base; pool.arena_bytes = arena.bytes;}
         }
         arena = ModeDRoundArena{};
     }
@@ -5458,6 +5458,7 @@ struct ModeDCallLease {
         for(const ModeDLeaseBuffer &row : rows) {
             if(!is_kept_iter_row(row.slot) && *row.slot != nullptr) { any = 1; }
         }
+        any |= (arena.base != nullptr);
         if(any) {Kokkos::fence("mode_d_exchange_release");}
         for(int k = 0; k < MODE_D_LEASE_BUFFERS; k++) {
             if(is_kept_iter_row(rows[k].slot)) { continue; }
@@ -5471,7 +5472,7 @@ struct ModeDCallLease {
         std::vector<unsigned char>().swap(iter_keep_flag);
         std::vector<int>().swap(iter_bad_status);
         flags = nullptr;
-        release_arena();
+        release_arena(/*already_fenced=*/any != 0);
         std::vector<int>().swap(peer_counts); std::vector<int>().swap(peer_offsets);
         for(int m = 0; m < 2; m++) {std::vector<BatchSegment>().swap(batch_segments[m]);}
         if(epoch_held) {gx_touched_set_retire(GX_TOUCHED_OWNER_FUSED_WALK); epoch_held = 0;}
@@ -5484,6 +5485,7 @@ struct ModeDCallLease {
         buffers(rows, 0, 0, 0, 0, 0);
         int any = 0;
         for(const ModeDLeaseBuffer &row : rows) {any |= (*row.slot != nullptr);}
+        any |= (arena.base != nullptr);
         /* Kernels and copies that use this storage are enqueued, not finished: wait for them. */
         if(any) {Kokkos::fence("mode_d_call_lease_release");}
         for(int k = 0; k < MODE_D_LEASE_BUFFERS; k++) {mode_d_pool_keep(k, *rows[k].slot, row_bytes[k]); *rows[k].slot = nullptr; row_bytes[k] = 0;}
@@ -5493,7 +5495,7 @@ struct ModeDCallLease {
         std::vector<unsigned char>().swap(iter_keep_flag);
         std::vector<int>().swap(iter_bad_status);
         flags = nullptr;
-        release_arena();
+        release_arena(/*already_fenced=*/any != 0);
         std::vector<int>().swap(peer_counts); std::vector<int>().swap(peer_offsets);
         for(int m = 0; m < 2; m++) {std::vector<BatchSegment>().swap(batch_segments[m]);}
         if(epoch_held) {gx_touched_set_retire(GX_TOUCHED_OWNER_FUSED_WALK); epoch_held = 0;}
@@ -5525,7 +5527,7 @@ static int mode_d_arena_grow(ModeDCallLease *lease, long long c, size_t query_by
     }
     else {base = (char *) gizmo_gpu_alloc_device((size_t) bytes, "ngl_moded_round_arena");}
     if(!base) {return 1;}
-    if(a.base) {Kokkos::fence("mode_d_arena_grow"); gizmo_gpu_free_device(a.base);}
+    if(a.base) {Kokkos::fence("mode_d_arena_grow"); gizmo_gpu_free_device_unfenced(a.base);}
     a.capacity = c; a.base = base; a.bytes = held;
     a.records = (ModeDExportRecord *) (base + offset[0]); a.records_spare = (ModeDExportRecord *) (base + offset[1]);
     a.scan = (int *) (base + offset[2]); a.first_record = (int *) (base + offset[3]);
@@ -5547,9 +5549,9 @@ static int mode_d_batch_grow(ModeDCallLease *lease, int m, long long c, size_t q
     if(query_total <= 0 || reply_total <= 0) {return 1;}
     void *queries = gizmo_gpu_alloc_device((size_t) query_total, "ngl_moded_group_queries");
     void *replies = queries ? gizmo_gpu_alloc_device((size_t) reply_total, "ngl_moded_group_replies") : nullptr;
-    if(!queries || !replies) {gizmo_gpu_free_device(queries); return 1;}
+    if(!queries || !replies) {gizmo_gpu_free_device_unfenced(queries); return 1;}
     Kokkos::fence("mode_d_batch_grow");
-    gizmo_gpu_free_device(lease->group_queries[m]); gizmo_gpu_free_device(lease->group_replies[m]);
+    gizmo_gpu_free_device_unfenced(lease->group_queries[m]); gizmo_gpu_free_device_unfenced(lease->group_replies[m]);
     lease->group_queries[m] = queries; lease->group_replies[m] = replies; lease->batch_capacity[m] = c;
     lease->row_bytes[MODE_D_LEASE_GROUP_ROW + 2 * m] = query_total; lease->row_bytes[MODE_D_LEASE_GROUP_ROW + 2 * m + 1] = reply_total;
     return 0;

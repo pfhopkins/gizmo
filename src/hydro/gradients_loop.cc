@@ -771,14 +771,14 @@ static GradDevPool g_grad_dev_pool;
 
 static void grad_dev_pool_free_all_locked(void)
 {
-    if(g_grad_dev_pool.d_passer) { gizmo_gpu_free_device(g_grad_dev_pool.d_passer); g_grad_dev_pool.d_passer = nullptr; }
-    if(g_grad_dev_pool.d_in)     { gizmo_gpu_free_device(g_grad_dev_pool.d_in);     g_grad_dev_pool.d_in     = nullptr; }
-    if(g_grad_dev_pool.d_out)    { gizmo_gpu_free_device(g_grad_dev_pool.d_out);    g_grad_dev_pool.d_out    = nullptr; }
+    if(g_grad_dev_pool.d_passer) { gizmo_gpu_free_device_unfenced(g_grad_dev_pool.d_passer); g_grad_dev_pool.d_passer = nullptr; }
+    if(g_grad_dev_pool.d_in)     { gizmo_gpu_free_device_unfenced(g_grad_dev_pool.d_in);     g_grad_dev_pool.d_in     = nullptr; }
+    if(g_grad_dev_pool.d_out)    { gizmo_gpu_free_device_unfenced(g_grad_dev_pool.d_out);    g_grad_dev_pool.d_out    = nullptr; }
 #ifdef MHD_CONSTRAINED_GRADIENT
-    if(g_grad_dev_pool.d_cg_sync){ gizmo_gpu_free_device(g_grad_dev_pool.d_cg_sync);g_grad_dev_pool.d_cg_sync= nullptr; }
+    if(g_grad_dev_pool.d_cg_sync){ gizmo_gpu_free_device_unfenced(g_grad_dev_pool.d_cg_sync);g_grad_dev_pool.d_cg_sync= nullptr; }
     g_grad_dev_pool.cap_cg_sync = 0;
 #endif
-    if(g_grad_dev_pool.d_act)    { gizmo_gpu_free_device(g_grad_dev_pool.d_act);    g_grad_dev_pool.d_act    = nullptr; }
+    if(g_grad_dev_pool.d_act)    { gizmo_gpu_free_device_unfenced(g_grad_dev_pool.d_act);    g_grad_dev_pool.d_act    = nullptr; }
     g_grad_dev_pool.cap_passer = 0;
     g_grad_dev_pool.cap_in     = 0;
     g_grad_dev_pool.cap_out    = 0;
@@ -805,6 +805,13 @@ extern "C" int gradients_dev_pool_trim_if_idle(void)
 extern "C" void gradients_dev_pool_release_all(void)
 {
     g_grad_dev_pool.in_use = 0;
+    if(g_grad_dev_pool.d_passer || g_grad_dev_pool.d_in || g_grad_dev_pool.d_out
+#ifdef MHD_CONSTRAINED_GRADIENT
+       || g_grad_dev_pool.d_cg_sync
+#endif
+       || g_grad_dev_pool.d_act) {
+        Kokkos::fence("grad_dev_pool_release");
+    }
     grad_dev_pool_free_all_locked();
 }
 
@@ -861,7 +868,7 @@ static bool grad_dev_pool_acquire(int n_act, bool in_place, size_t d_accums_est,
         if(need == 0 || (*ptr != nullptr && *cap >= need)) { return true; }
         if(*ptr != nullptr) {
             Kokkos::fence("grad_dev_pool_grow");
-            gizmo_gpu_free_device(*ptr);
+            gizmo_gpu_free_device_unfenced(*ptr);
             *ptr = nullptr;
             *cap = 0;
         }
