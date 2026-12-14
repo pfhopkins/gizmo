@@ -3,8 +3,8 @@
 A periodic lattice of 200 Msun cells at n_H ~ 1e3 with a metallicity gradient forms stars for two steps; one cell forms more than 31 stars
 in a step. Checked: total mass and metal mass conserved to round-off, every star holds its drawn mass to 1%, the drawn masses follow
 the Kroupa (2001) IMF, the birth metallicity is that of the collected gas, no two stars share a position (each sits 1% of the parent's
-kernel radius off it), and sfr.txt books the collected mass. A unit check: a lower IMF end above 350 Msun gives one lower bound for
-the draws and the sub-event count, so an event keeps its expected mass."""
+kernel radius off it), and sfr.txt books the collected mass. A unit check: with IMF cuts at 20 and 100 Msun the draws stay inside
+both and the sub-event split keeps an event's expected mass. A run with IMFSampleMinMass above IMFSampleMaxMass stops at start-up."""
 import math
 import subprocess
 from pathlib import Path
@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 from scipy.spatial import cKDTree
 
-from gizmo.test import build_and_run_test, default_mpi_ranks, default_omp_threads
+from gizmo.test import build_and_run_test, default_mpi_ranks, default_omp_threads, mpi_launch_command, write_params_with_overrides
 
 TEST_NAME = "stella_imf_sampling"
 TEST_DIR = Path(__file__).parent
@@ -164,3 +164,13 @@ def test_imf_lower_bound(tmp_path):
     print(r.stdout)
     failed = [l for l in r.stdout.splitlines() if l.startswith("NOT MET")]
     assert r.returncode == 0 and not failed, "IMF LOWER BOUND: " + "; ".join(failed or [f"exit {r.returncode}"])
+
+
+def test_imf_limits_refused(run, monkeypatch):
+    monkeypatch.chdir(TEST_DIR)  # the binary the run built, with IMFSampleMinMass 1000 above the default IMFSampleMaxMass 350
+    params = write_params_with_overrides(f"{TEST_NAME}.params", {"IMFSampleMinMass": 1000, "OutputDir": "output_refused"})
+    r = subprocess.run(mpi_launch_command(1) + ["./GIZMO", params, "0"], capture_output=True, text=True, timeout=600)
+    print(f"RESULT refused run: exit {r.returncode}, " + "; ".join(l for l in r.stdout.splitlines() if "ERROR: the sampled IMF" in l))
+    assert r.returncode != 0, "IMF LIMITS: the run with IMFSampleMinMass 1000 > IMFSampleMaxMass 350 did not stop"
+    assert "IMFSampleMinMass = 1000, IMFSampleMaxMass = 350" in r.stdout, "IMF LIMITS: no start-up message naming both values"
+    assert not list((TEST_DIR / "output_refused").glob("snapshot_*.hdf5")), "IMF LIMITS: the refused run wrote a snapshot"

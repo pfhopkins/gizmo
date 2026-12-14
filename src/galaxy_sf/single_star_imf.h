@@ -1,8 +1,8 @@
 /* Copyright (c) 2026 Ulrich Steinwandel
    Author: Ulrich Steinwandel (uli@mpa-garching.mpg.de) */
 /* IMF draws for single stars: one initial mass from the mass-weighted Kroupa IMF (M dN/dM, slopes -0.3 below 0.5 Msun and
-   -1.3 above, on [max(m_min, 0.08), 350] Msun), by the exact inverse of its cumulative distribution (one uniform), on the
-   keyed counter-based generator of gpu_rng.h. With the star-formation acceptance probability M_cell/M_star the formed
+   -1.3 above, on [IMFSampleMinMass, IMFSampleMaxMass], checked at start-up in begrun.cc), by the exact inverse of its
+   cumulative distribution (one uniform), on the keyed counter-based generator of gpu_rng.h. With the star-formation acceptance probability M_cell/M_star the formed
    stars follow the number-weighted Kroupa IMF (LYRA, Gutcke et al. 2021). Host and device. */
 #ifndef GALSF_RESOLVEDISM_IMF_H
 #define GALSF_RESOLVEDISM_IMF_H
@@ -10,7 +10,8 @@
 #include <stdint.h>
 #include "../declarations/gpu_rng.h"
 
-static constexpr double SINGLE_STAR_IMF_MASS_MAX = 350.;  /* upper end of the sampled IMF [Msun] */
+static constexpr double SINGLE_STAR_IMF_MASS_MIN = 0.08;  /* smallest lower end of the sampled IMF, the hydrogen-burning limit [Msun] */
+static constexpr double SINGLE_STAR_IMF_MASS_MAX_DEFAULT = 350.; /* default upper end of the sampled IMF [Msun] */
 static constexpr double SINGLE_STAR_IMF_MASS_BREAK = 0.5; /* Kroupa break [Msun] */
 static constexpr uint64_t SINGLE_STAR_IMF_RNG_SALT = gizmo_loop_rng_salt("single_star_imf_mass");
 
@@ -28,17 +29,10 @@ GIZMO_RNG_INLINE double single_star_imf_inverse_cumulative(double G)
     return (G <= G_b) ? pow(0.35 * G, 1.0 / 0.7) : pow(pow(b, -0.3) - 0.3 * (G - G_b), -1.0 / 0.3);
 }
 
-/* the sampled lower IMF end [Msun] for a configured m_min: at least 0.08, 0.99 x 350 above 350; the draw and the sub-event count both use it */
-GIZMO_RNG_INLINE double single_star_imf_lower_bound(double m_min)
+/* one mass [Msun] in [m_min, m_max] (the validated IMFSampleMinMass, IMFSampleMaxMass); key = the particle's event key, event = the integer time of the draw */
+GIZMO_RNG_INLINE double single_star_imf_draw_massweighted(double m_min, double m_max, uint64_t key, uint64_t event)
 {
-    double M_lo = (m_min >= 0.08) ? m_min : 0.08;
-    return (M_lo > SINGLE_STAR_IMF_MASS_MAX) ? 0.99 * SINGLE_STAR_IMF_MASS_MAX : M_lo;
-}
-
-/* one mass [Msun] in [single_star_imf_lower_bound(m_min), 350]; key = the particle's event key, event = the integer time of the draw */
-GIZMO_RNG_INLINE double single_star_imf_draw_massweighted(double m_min, uint64_t key, uint64_t event)
-{
-    double M_max = SINGLE_STAR_IMF_MASS_MAX, M_min = single_star_imf_lower_bound(m_min);
+    double M_max = m_max, M_min = m_min;
     double G0 = single_star_imf_cumulative(M_min), G1 = single_star_imf_cumulative(M_max);
     double u = gizmo_gpu_rand_double(key, gizmo_rng_event_counter(SINGLE_STAR_IMF_RNG_SALT, event, 0));
     double M = single_star_imf_inverse_cumulative(G0 + u * (G1 - G0));

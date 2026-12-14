@@ -2642,6 +2642,10 @@ void read_parameter_file(char *fname)
       addr[nt] = &All.IMFSampleMinMass;
       id[nt++] = REAL;
 
+      strcpy(tag[nt], "IMFSampleMaxMass");
+      addr[nt] = &All.IMFSampleMaxMass;
+      id[nt++] = REAL;
+
       strcpy(tag[nt], "SingleStarsRNGRealisation");
       addr[nt] = &All.SingleStarsRNGRealisation;
       id[nt++] = INT;
@@ -3543,7 +3547,8 @@ void read_parameter_file(char *fname)
 #endif
 #ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
                 if(strcmp("SingleStarsRNGRealisation",tag[i])==0) {*((int *)addr[i])=0; printf("Tag %s not set in parameter file: defaulting to realisation 0\n",tag[i]); continue;}
-                if(strcmp("IMFSampleMinMass",tag[i])==0) {*((double *)addr[i])=0.08; printf("Tag %s not set in parameter file: defaulting to the full IMF (0.08 Msun)\n",tag[i]); continue;}
+                if(strcmp("IMFSampleMinMass",tag[i])==0) {*((double *)addr[i])=SINGLE_STAR_IMF_MASS_MIN; printf("Tag %s not set in parameter file: defaulting to the hydrogen-burning limit (%g Msun)\n",tag[i],SINGLE_STAR_IMF_MASS_MIN); continue;}
+                if(strcmp("IMFSampleMaxMass",tag[i])==0) {*((double *)addr[i])=SINGLE_STAR_IMF_MASS_MAX_DEFAULT; printf("Tag %s not set in parameter file: defaulting to %g Msun\n",tag[i],SINGLE_STAR_IMF_MASS_MAX_DEFAULT); continue;}
 #endif
 #if defined(SINGLE_STAR_STARFORGE_DEFAULTS)
                 if(strcmp("SfEffPerFreeFall",tag[i])==0) {*((double *)addr[i])=1; printf("Tag %s (%s) not set in parameter file: defaulting to scaling-default of unity (=%g) \n",tag[i],alternate_tag[i],All.MaxSfrTimescale); continue;}
@@ -3653,9 +3658,10 @@ void read_parameter_file(char *fname)
         }
 
 #ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
-        {double m_lo = single_star_imf_lower_bound(All.IMFSampleMinMass); /* validated once: the lower IMF end the draws and the sub-event count use */
-        if(m_lo != All.IMFSampleMinMass) {printf("IMFSampleMinMass %g outside the sampled IMF [0.08, 350] Msun: using %g\n", All.IMFSampleMinMass, m_lo);}
-        All.IMFSampleMinMass = m_lo;}
+        if(!(All.IMFSampleMinMass >= SINGLE_STAR_IMF_MASS_MIN) || !(All.IMFSampleMinMass < All.IMFSampleMaxMass) || !isfinite(All.IMFSampleMaxMass)) { /* checked once: the draws and the sub-event count use these values */
+            printf("ERROR: the sampled IMF needs %g <= IMFSampleMinMass < IMFSampleMaxMass [Msun], both finite; IMFSampleMinMass = %g, IMFSampleMaxMass = %g\n",
+                   SINGLE_STAR_IMF_MASS_MIN, All.IMFSampleMinMass, All.IMFSampleMaxMass);
+            errorFlag = 1;}
 #endif
 #ifdef GALSF_FB_FIRE_AGE_TRACERS_CUSTOM
         errorFlag += read_agetracerlist(All.AgeTracerListFilename);

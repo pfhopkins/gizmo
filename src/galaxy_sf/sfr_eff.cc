@@ -741,7 +741,7 @@ void star_formation_parent_routine(void)
             res.sfr_added = CellP[idx].Sfr;
 
 #ifdef GALSF_RESOLVEDISM_SAMPLE_IMF /* draw the star's mass first; P = (m_cell / M_star) pfac keeps the SFR on average (LYRA, Gutcke+21; P may exceed 1 when M_star < m_cell) */
-            res.M_drawn = single_star_imf_draw_massweighted(All.IMFSampleMinMass, gizmo_rng_combine(single_star_draw_rng_key(idx), (uint64_t)All.SingleStarsRNGRealisation), (uint64_t)All.Ti_Current);
+            res.M_drawn = single_star_imf_draw_massweighted(All.IMFSampleMinMass, All.IMFSampleMaxMass, gizmo_rng_combine(single_star_draw_rng_key(idx), (uint64_t)All.SingleStarsRNGRealisation), (uint64_t)All.Ti_Current);
             res.prob = (P[idx].Mass / (res.M_drawn / UNIT_MASS_IN_SOLAR)) * res.pfac;
             res.form_star = 1; /* the event decides how many stars form, none included */
 #else
@@ -757,7 +757,7 @@ void star_formation_parent_routine(void)
        the stars are spawned with zero mass and collect their drawn mass after the loop. Returns whether any sub-event was accepted. */
     auto execute_single_star_event = [&](int i, const SfEvalResult &res) -> bool {
         const uint64_t imf_key = gizmo_rng_combine(single_star_draw_rng_key(i), (uint64_t)All.SingleStarsRNGRealisation);
-        auto draw_k = [&](long k) {return single_star_imf_draw_massweighted(All.IMFSampleMinMass, gizmo_rng_combine(imf_key, (uint64_t)k), (uint64_t)All.Ti_Current);};
+        auto draw_k = [&](long k) {return single_star_imf_draw_massweighted(All.IMFSampleMinMass, All.IMFSampleMaxMass, gizmo_rng_combine(imf_key, (uint64_t)k), (uint64_t)All.Ti_Current);};
         auto accept_k = [&](long k) {return single_star_random_number(i, STAR_FORMATION_RNG_SALT, (uint64_t)All.Ti_Current, (uint64_t)k);};
         single_star_sf_event(P[i].Mass * res.pfac * UNIT_MASS_IN_SOLAR, All.IMFSampleMinMass, res.M_drawn, draw_k, accept_k, sf_event_mass);
         for(double M_star : sf_event_mass)
