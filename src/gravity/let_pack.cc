@@ -951,6 +951,17 @@ extern "C" int let_exchange_payloads(const struct LETPerRankPayload *local,
 static double g_let_rcut = 0.0, g_let_rcut2 = 0.0;
 static int    g_let_is_first_step = 0;
 
+struct LETOpeningConstants {
+    double rcut, rcut2;
+    double err_tol_force_acc;
+    double periodic_half[3];
+    double cover_half_limit;
+    int is_first_step;
+    bool cover_bounds_enabled;
+};
+
+static LETOpeningConstants g_let_open = {};
+
 static void let_refresh_open_constants(void)
 {
     g_let_rcut = 0.0;
@@ -963,6 +974,36 @@ static void let_refresh_open_constants(void)
     g_let_rcut2 = g_let_rcut * g_let_rcut;
     /* Same first-step value the walk uses (hybrid opening: relative suppressed on step 0). */
     g_let_is_first_step = (All.Ti_Current == 0 && RestartFlag != 1) ? 1 : 0;
+    g_let_open.rcut = g_let_rcut;
+    g_let_open.rcut2 = g_let_rcut2;
+    g_let_open.err_tol_force_acc = All.ErrTolForceAcc;
+    g_let_open.is_first_step = g_let_is_first_step;
+#if defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC)
+#if (BOX_SHEARING > 1) && !defined(BOX_REFLECT_Y) && !defined(BOX_OUTFLOW_Y)
+    g_let_open.cover_bounds_enabled = false;
+#else
+    g_let_open.cover_bounds_enabled = true;
+    g_let_open.cover_half_limit = 0.5 * std::min({boxHalf_X, boxHalf_Y, boxHalf_Z});
+#endif
+#else
+    g_let_open.cover_bounds_enabled = true;
+    g_let_open.cover_half_limit = DBL_MAX;
+#endif
+#if defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC) && !defined(BOX_REFLECT_X) && !defined(BOX_OUTFLOW_X)
+    g_let_open.periodic_half[0] = boxHalf_X;
+#else
+    g_let_open.periodic_half[0] = DBL_MAX;
+#endif
+#if defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC) && !defined(BOX_REFLECT_Y) && !defined(BOX_OUTFLOW_Y)
+    g_let_open.periodic_half[1] = boxHalf_Y;
+#else
+    g_let_open.periodic_half[1] = DBL_MAX;
+#endif
+#if defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC) && !defined(BOX_REFLECT_Z) && !defined(BOX_OUTFLOW_Z)
+    g_let_open.periodic_half[2] = boxHalf_Z;
+#else
+    g_let_open.periodic_half[2] = DBL_MAX;
+#endif
 }
 
 /* Everything one pack of one destination rank mutates, held together rather than spread across
@@ -973,6 +1014,7 @@ static void let_refresh_open_constants(void)
 struct let_kw { int key; int wire; };
 
 struct LETPackContext {
+    LETOpeningConstants open;
     struct LETCoverNode *cover;          /* AABB-tree nodes, root at index 0 */
     int                  cover_cap;
     int                  cover_n;        /* nodes used by the current build */
@@ -1021,6 +1063,7 @@ struct LETPackContext {
     int       kicked_records_first;
     /* opening-predicate evaluations this pack made against receiver covers (per-build LET phase report) */
     long long open_evals;
+    double pack_work_s;
 #if TREE_LEAF_BUCKET_SIZE > 1
     /* One multi-particle leaf's members, gathered once and then used EITHER to accumulate that
      * leaf's aggregate OR to emit the members' own wires -- never gathered twice.  Grown once to
@@ -1070,6 +1113,7 @@ static int let_pack_contexts_prepare(int want)
     for(int t = 0; t < g_pack_ctx_n; t++)
     {
         g_pack_ctx[t].cover_n = 0;
+        g_pack_ctx[t].open = g_let_open;
         g_pack_ctx[t].cover_max_depth = 0;
         g_pack_ctx[t].last_open_leaf = -1;
         g_pack_ctx[t].cover_lazy_rank = -1;
@@ -1086,6 +1130,7 @@ static int let_pack_contexts_prepare(int want)
         g_pack_ctx[t].wire_failed_bytes = 0;
         g_pack_ctx[t].kicked_records = 0;      g_pack_ctx[t].kicked_records_first = -1;
         g_pack_ctx[t].open_evals = 0;
+        g_pack_ctx[t].pack_work_s = 0.0;
         g_pack_ctx[t].leaves_plain = 0;        g_pack_ctx[t].leaves_rt = 0;
         g_pack_ctx[t].leaves_compact = 0;      g_pack_ctx[t].leaves_full = 0;
     }
@@ -1125,7 +1170,7 @@ static int cover_build(struct LETPackContext *pk, int lo, int hi, int depth, boo
         const struct LETTopleafScalars *s = &pk->cover_leaves[lo].s;
         {double m = 0.0; for(int t = 0; t < 6; t++) if(s->max_soft_by_type[t] > m) m = s->max_soft_by_type[t];
          pk->cover[idx].max_soft = m;}
-        pk->cover[idx].aold_min = s->min_OldAcc * All.ErrTolForceAcc;
+        pk->cover[idx].aold_min = s->min_OldAcc * g_let_open.err_tol_force_acc;
         pk->cover[idx].min_soft = s->min_soft;
         pk->cover[idx].has_sink = s->has_sink;
         return idx;
@@ -1277,7 +1322,7 @@ static int let_compute_rank_root_agg(int R, struct LETCoverNode *out)
         double m = 0.0;
         for(int t = 0; t < 6; t++) {if(s.max_soft_by_type[t] > m) {m = s.max_soft_by_type[t];}}
         if(m > out->max_soft) {out->max_soft = m;}
-        const double ao = s.min_OldAcc * All.ErrTolForceAcc;
+        const double ao = s.min_OldAcc * g_let_open.err_tol_force_acc;
         if(ao < out->aold_min) {out->aold_min = ao;}
         if(s.min_soft < out->min_soft) {out->min_soft = s.min_soft;}
         out->has_sink |= s.has_sink;
@@ -1294,7 +1339,7 @@ static int let_compute_rank_root_agg(int R, struct LETCoverNode *out)
         double ms = 0.0; int hs = 0;
         let_cluster_unpack_wire(w, &ms, &hs);
         if(ms > out->max_soft) {out->max_soft = ms;}
-        const double ao = w->min_OldAcc * All.ErrTolForceAcc;
+        const double ao = w->min_OldAcc * g_let_open.err_tol_force_acc;
         if(ao < out->aold_min) {out->aold_min = ao;}
         if(w->min_soft < out->min_soft) {out->min_soft = w->min_soft;}
         out->has_sink |= hs;
@@ -1411,44 +1456,27 @@ static bool let_cover_bounds_enabled(double len)
  * distance interval by the cube's radius and roundoff before squaring. On a
  * wrapped axis also require the actual range to stay within the region where
  * the core's second wrap of the reduced distances is idempotent. */
-static bool let_source_cover_distances(const LETSourceBounds &b, const LETCoverNode &c,
+static bool let_source_cover_distances(const LETOpeningConstants &oc, const LETSourceBounds &b, const LETCoverNode &c,
                                        double lower[3], double upper[3], bool bound_cover_descendants = false)
 {
     /* Leave room for the relative test's distance^4 times acceleration. */
-    if(!let_cover_bounds_enabled(b.max_len) || !(b.half >= 0 && b.half < 1e50 &&
+    if((!oc.cover_bounds_enabled || b.max_len >= oc.cover_half_limit) || !(b.half >= 0 && b.half < 1e50 &&
        b.max_len >= 0 && b.max_len < 1e50 && b.max_mass >= 0 && b.max_mass < 1e50 &&
        b.max_soft >= 0 && b.max_soft < 1e50 && c.aold_min >= 0 && c.aold_min < 1e50 &&
        c.min_soft >= 0 && c.max_soft >= c.min_soft && c.max_soft < 1e50)) {return false;}
 
-    const double periodic_half[3] = {
-#if defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC) && !defined(BOX_REFLECT_X) && !defined(BOX_OUTFLOW_X)
-        boxHalf_X,
-#else
-        DBL_MAX,
-#endif
-#if defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC) && !defined(BOX_REFLECT_Y) && !defined(BOX_OUTFLOW_Y)
-        boxHalf_Y,
-#else
-        DBL_MAX,
-#endif
-#if defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC) && !defined(BOX_REFLECT_Z) && !defined(BOX_OUTFLOW_Z)
-        boxHalf_Z
-#else
-        DBL_MAX
-#endif
-    };
     double delta[3] = {b.cen[0] - c.cen[0], b.cen[1] - c.cen[1], b.cen[2] - c.cen[2]};
     gravity_box_nearest_image(delta[0], delta[1], delta[2], -1);
     for(int d = 0; d < 3; d++) {
         const double scale = fabs(b.cen[d]) + fabs(c.cen[d]) + c.half[d] + b.half;
         if(!(scale < 1e50 && c.half[d] >= 0)) {return false;}
-        const double wrap_scale = (periodic_half[d] == DBL_MAX) ? 0.0 : periodic_half[d];
+        const double wrap_scale = (oc.periodic_half[d] == DBL_MAX) ? 0.0 : oc.periodic_half[d];
         const double radius = b.half + 32 * DBL_EPSILON * (scale + wrap_scale) + DBL_MIN;
         const double dist = fabs(delta[d]) - c.half[d];
         const double cover_radius = bound_cover_descendants ? c.half[d] : 0.0;
-        if(!(fabs(b.cen[d] - c.cen[d]) + radius + cover_radius <= 3 * periodic_half[d])) {return false;}
+        if(!(fabs(b.cen[d] - c.cen[d]) + radius + cover_radius <= 3 * oc.periodic_half[d])) {return false;}
         lower[d] = std::max(0.0, dist - radius);
-        upper[d] = std::min(periodic_half[d], std::max(0.0, dist + radius));
+        upper[d] = std::min(oc.periodic_half[d], std::max(0.0, dist + radius));
     }
     return true;
 }
@@ -1459,7 +1487,7 @@ static bool let_source_bound_opens(LETPackContext *pk, const LETCoverNode &c, co
     pk->open_evals++;
     return gravtree_open_decision_from_distances(dist[0]*dist[0] + dist[1]*dist[1] + dist[2]*dist[2],
         dist[0], dist[1], dist[2], c.max_soft, c.min_soft, c.aold_min, c.has_sink ? 5 : 0,
-        len, mass, soft, g_let_rcut, g_let_rcut2, n_sink, g_let_is_first_step) == GRAV_OPEN_NODE;
+        len, mass, soft, pk->open.rcut, pk->open.rcut2, n_sink, pk->open.is_first_step) == GRAV_OPEN_NODE;
 }
 
 /* Open the cover branch for every possible child before dropping its ancestor
@@ -1480,7 +1508,7 @@ static bool let_refine_cover_frontier(LETPackContext *pk, LETCoverFrontier &fron
     const LETCoverNode &c = pk->cover[ci];
     const LETSourceBounds &b = frontier.source;
     double lower[3], upper[3];
-    if(!let_source_cover_distances(b, c, lower, upper)) {return true;}
+    if(!let_source_cover_distances(pk->open, b, c, lower, upper)) {return true;}
     if(c.c0 >= 0 && let_source_bound_opens(pk, c, upper, b.min_len, 0, 0, 0)) {
         const int children = frontier.n;
         if(children + 2 > 64) {return false;}
@@ -1511,7 +1539,6 @@ static void let_build_cover_frontier(LETPackContext *pk, LETCoverFrontier &front
 static int let_cover_opens(struct LETPackContext *pk, double cx, double cy, double cz,
                            double sx, double sy, double sz,
                            double len, double mass, double maxsoft, int node_nsink,
-                           double rcut, double rcut2, int is_first_step,
                            int hint_leaf, int *opener_out)
 {
     if(opener_out) {*opener_out = -1;}
@@ -1521,7 +1548,8 @@ static int let_cover_opens(struct LETPackContext *pk, double cx, double cy, doub
         pk->open_evals++;
         gravtree_open_t d = gravtree_open_decision_cell_ch(cx, cy, cz, sx, sy, sz, len, mass, maxsoft,
             node_nsink, cn->cen, cn->half,
-            cn->max_soft, cn->min_soft, cn->aold_min, cn->has_sink, rcut, rcut2, is_first_step);
+            cn->max_soft, cn->min_soft, cn->aold_min, cn->has_sink,
+            pk->open.rcut, pk->open.rcut2, pk->open.is_first_step);
         if(d != GRAV_OPEN_NODE) return 0;           /* root aggregate does not open -> skip BVH build entirely */
         if(cn->c0 == -1) {pk->last_open_leaf = 0; if(opener_out) {*opener_out = 0;} return 1;} /* single-leaf cover opened */
         const int R = pk->cover_lazy_rank;
@@ -1537,7 +1565,7 @@ static int let_cover_opens(struct LETPackContext *pk, double cx, double cy, doub
         if(gravtree_open_decision_cell_ch(cx, cy, cz, sx, sy, sz, len, mass, maxsoft,
                node_nsink, hn->cen, hn->half,
                hn->max_soft, hn->min_soft, hn->aold_min, hn->has_sink,
-               rcut, rcut2, is_first_step) == GRAV_OPEN_NODE)
+               pk->open.rcut, pk->open.rcut2, pk->open.is_first_step) == GRAV_OPEN_NODE)
         {
             pk->last_open_leaf = hint_leaf;
             if(opener_out) {*opener_out = hint_leaf;}
@@ -1573,7 +1601,7 @@ static int let_cover_opens(struct LETPackContext *pk, double cx, double cy, doub
             pk->open_evals++;
             if(gravtree_open_decision_cell_ch(cx, cy, cz, sx, sy, sz, len, mass, maxsoft,
                  node_nsink, cn->cen, cn->half, cn->max_soft, cn->min_soft, cn->aold_min,
-                 cn->has_sink, rcut, rcut2, is_first_step) != GRAV_OPEN_NODE) {continue;}
+                 cn->has_sink, pk->open.rcut, pk->open.rcut2, pk->open.is_first_step) != GRAV_OPEN_NODE) {continue;}
         }
         if(cn->c0 < 0) { pk->last_open_leaf = ci; if(opener_out) {*opener_out = ci;} return 1; } /* a real topleaf opens -> essential */
         if(sp + 2 <= 64) {
@@ -1597,7 +1625,7 @@ static int let_node_essential_for_rank(struct LETPackContext *pk, double cx, dou
      * domain / rank-wide scalar extrema and so never let the PM/theta/relative cull prune);
      * the opening predicate itself is untouched. */
     return let_cover_opens(pk, cx, cy, cz, sx, sy, sz, len, mass, maxsoft, n_sink,
-                           g_let_rcut, g_let_rcut2, g_let_is_first_step, hint_leaf, opener_out);
+                           hint_leaf, opener_out);
 }
 
 /* ----------------------------------------------------------------------
@@ -2476,8 +2504,11 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
                           int subtree_root_topleaf_no,  /* unused; kept for future per-subtree edge encoding */
                           struct LETNodeWire **buf, int *count, int *capacity, int hint_leaf)
 {
+    const int particle_slots = All.TreeParticleSlots;
+    const int node_base = All.TreeNodeIndexBase;
+    const int node_limit = node_base + MaxNodes;
     /* Bounds: must be a local internal node */
-    if(no < All.TreeNodeIndexBase || no >= All.TreeNodeIndexBase + MaxNodes) return;
+    if(no < node_base || no >= node_limit) return;
 
     /* Always ship the node (parent expects it).  Single-particle source-tree nodes have nothing
      * underneath to open and are always emitted as real leaves, so evaluate essentiality only
@@ -2536,7 +2567,7 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
          * tree is malformed -- ship it as a truncated aggregate so the receiver treats it as
          * terminal and surfaces it, rather than mis-routing a non-particle as a leaf. */
         int p = Nodes[no].u.d.nextnode;
-        if(p >= 0 && p < All.TreeParticleSlots)
+        if(p >= 0 && p < particle_slots)
         {
             struct particle_data *pa = &P[p];
             w->leaf_tag      = LET_LEAF_TAG_REAL_LEAF;
@@ -2618,7 +2649,7 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
         int batch_last_wire_idx = -1;
 #endif
 
-        if(child < All.TreeParticleSlots)
+        if(child < particle_slots)
         {
 #if TREE_LEAF_BUCKET_SIZE > 1
             int grp_first = -1, grp_last = -1;
@@ -2637,7 +2668,7 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
                 next_child = Nextnode[child];  /* particle's next walk target */
             }
         }
-        else if(child < All.TreeNodeIndexBase)
+        else if(child < node_base)
         {
             /* Between the particle slots and the node index base lies no valid object: the tree is
              * malformed.  Stop before Nodes[child] is read at a negative offset. */
@@ -2647,7 +2678,7 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
                                    * the callers already test, so no truncated subtree is shipped */
             return;
         }
-        else if(child < All.TreeNodeIndexBase + MaxNodes)
+        else if(child < node_limit)
         {
             /* Local internal node -- recurse */
             int child_sib = Nodes[child].u.d.sibling;
@@ -2668,7 +2699,7 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
         else
         {
             /* Pseudo-particle -- skip */
-            next_child = Nextnode[All.TreeParticleSlots + (child - All.TreeNodeIndexBase - MaxNodes - MaxForeignNodes)];
+            next_child = Nextnode[particle_slots + (child - node_base - MaxNodes - MaxForeignNodes)];
             child_wire_idx = -1;
         }
 
@@ -3100,7 +3131,10 @@ static int let_stream_encode_subtree(struct LETPackContext *pk, struct let_strea
         }
         else
         {
-            let_wire_write_record(wr, sub[j], kind);
+            /* CAAR's ordinary leaves are plain records.  Keep this hot case on the direct
+             * field writer; RT leaves retain the helper's velocity substitution. */
+            if(kind == LET_WIRE_KIND_LEAF_PLAIN) {let_wire_fields(wr, sub[j], kind);}
+            else {let_wire_write_record(wr, sub[j], kind);}
         }
     }
     enc->total_records = base + sub_n;
@@ -3294,7 +3328,7 @@ static bool let_source_range_closed(LETPackContext *pk, const LETSourceBounds &b
     for(int budget = 16; sp > 0 && budget > 0; budget--) {
         const LETCoverNode &c = pk->cover_lazy_rank >= 0 ? pk->cover_root_stub : pk->cover[stack[--sp]];
         double lower[3], upper[3];
-        if(!let_source_cover_distances(b, c, lower, upper, pk->cover_balanced_off > 0)) {return false;}
+        if(!let_source_cover_distances(pk->open, b, c, lower, upper, pk->cover_balanced_off > 0)) {return false;}
         if(!let_source_bound_opens(pk, c, lower, b.max_len, b.max_mass, b.max_soft, b.has_sink)) {
             if(pk->cover_lazy_rank >= 0) {return true;}
             continue;
@@ -3543,7 +3577,8 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
                                    const int *own_topleaves, int n_own,
                                    unsigned char **send_per_rank, int *send_count, int *send_units,
                                    struct LETSubtreeHeader **send_hdr_per_rank, int *send_hdr_count,
-                                   int optional_split, unsigned char *done_flags, const LETSourceRange *source_ranges)
+                                   int optional_split, unsigned char *done_flags, const LETSourceRange *source_ranges,
+                                   std::vector<long long> *open_tests_out = NULL)
 {
     if(n_dest_in <= 0 || n_own < 2) {return 1;}
     if(g_pack_dest_n < n_dest_in)
@@ -3604,6 +3639,7 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
 #pragma omp parallel for schedule(dynamic) num_threads(n_workers)
 #endif
     for(int d = 0; d < n_dest_in; d++) {
+        g_pack_dest[d].open = g_let_open;
         g_pack_dest[d].pack_oom = 0;
         let_build_cover_tree(&g_pack_dest[d], dests_in[d], source_ranges != NULL);
     }
@@ -3626,6 +3662,7 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
         const struct LETPackContext *dc = &g_pack_dest[dest_slot[(size_t) x.r]];
         if(dc->pack_oom) {x.n = 0; x.hcnt = 0; x.failed = 1; continue;}
         const int oom_before = pk->pack_oom;
+        const long long open_before = pk->open_evals;
         if(optional_split) {pk->pack_oom = 0;}
         /* the worker reads the destination's cover for this run; its own cover buffers are put back afterwards */
         struct LETCoverNode *own_cover = pk->cover; struct LETCoverLeaf *own_leaves = pk->cover_leaves;
@@ -3638,6 +3675,13 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
         pk->cover_balanced_off = dc->cover_balanced_off;
         pk->last_open_leaf = -1;
         x.n = let_pack_topleaves(pk, own_topleaves, x.k0, x.k1, &x.buf, &x.cap, &x.hdr, &x.hcap, &x.hcnt, NULL, source_ranges);
+        if(open_tests_out && open_tests_out->size() == (size_t) NTask)
+        {
+#ifdef _OPENMP
+#pragma omp atomic update
+#endif
+            (*open_tests_out)[(size_t) x.r] += pk->open_evals - open_before;
+        }
         x.failed = pk->pack_oom ? 1 : 0;
         if(optional_split) {pk->pack_oom = oom_before;}
         pk->cover = own_cover; pk->cover_n = own_cover_n; pk->cover_leaves = own_leaves;
@@ -5760,16 +5804,20 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     const int par_dest = (n_workers > 1 && NTask > 2) ? 1 : 0;
 #ifdef _OPENMP
     static std::vector<int> g_last_send_count;
+    static std::vector<long long> g_last_open_tests;
     static std::vector<size_t> g_last_send_payload_bytes;
     std::vector<int> dest_order;
     std::vector<unsigned char> heavy_done;
+    std::vector<long long> open_tests_this_build;
     const int have_pay_hist = (par_dest && (int) g_last_send_count.size() == NTask && (int) g_last_send_payload_bytes.size() == NTask) ? 1 : 0;
+    const int have_open_hist = (par_dest && (int) g_last_open_tests.size() == NTask) ? 1 : 0;
     if(par_dest)
     {
         const int have_hist = ((int) g_last_send_count.size() == NTask) ? 1 : 0;
         try
         {
             dest_order.resize((size_t) NTask);
+            open_tests_this_build.assign((size_t) NTask, 0);
             for(int idx = 0; idx < NTask; idx++) {dest_order[(size_t) idx] = idx;}
             double my_c[3];
             for(int d = 0; d < 3; d++) {my_c[d] = 0.5 * (all_payloads[ThisTask].bbox_min[d] + all_payloads[ThisTask].bbox_max[d]);}
@@ -5783,8 +5831,13 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
                 return s;
             };
             std::sort(dest_order.begin(), dest_order.end(), [&](int a, int b) {
-                if(have_hist && g_last_send_count[(size_t) a] != g_last_send_count[(size_t) b])
-                    {return g_last_send_count[(size_t) a] > g_last_send_count[(size_t) b];}
+                const long long wa = (have_open_hist ? g_last_open_tests[(size_t) a] : 0);
+                const long long wb = (have_open_hist ? g_last_open_tests[(size_t) b] : 0);
+                const long long sa = have_hist ? (long long) g_last_send_count[(size_t) a] * 8 : 0;
+                const long long sb = have_hist ? (long long) g_last_send_count[(size_t) b] * 8 : 0;
+                const long long ca = (wa > sa) ? wa : sa;
+                const long long cb = (wb > sb) ? wb : sb;
+                if(ca != cb) {return ca > cb;}
                 const double da = dist2_to(a), db = dist2_to(b);
                 if(da != db) {return da < db;}
                 return a < b;
@@ -5798,8 +5851,12 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
                 long long total_prev = 0;
                 for(int r = 0; r < NTask; r++)
                 {
-                    if(r != ThisTask && all_payloads[r].has_cover && g_last_send_count[(size_t) r] > 0)
-                        {total_prev += g_last_send_count[(size_t) r];}
+                    if(r != ThisTask && all_payloads[r].has_cover)
+                    {
+                        const long long ot = have_open_hist ? g_last_open_tests[(size_t) r] : 0;
+                        const long long sc = have_hist ? (long long) g_last_send_count[(size_t) r] * 8 : 0;
+                        total_prev += (ot > sc) ? ot : sc;
+                    }
                 }
                 if(total_prev > 0)
                 {
@@ -5808,8 +5865,10 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
                     {
                         const int r = dest_order[(size_t) ord];
                         if(r == ThisTask || !all_payloads[r].has_cover) {continue;}
-                        const long long cnt = g_last_send_count[(size_t) r];
-                        if(cnt >= 2048 && cnt * (long long) n_workers > total_prev)
+                        const long long ot = have_open_hist ? g_last_open_tests[(size_t) r] : 0;
+                        const long long sc = have_hist ? (long long) g_last_send_count[(size_t) r] * 8 : 0;
+                        const long long cost = (ot > sc) ? ot : sc;
+                        if(cost >= 2048 && cost * (long long) n_workers > total_prev)
                             {heavy_dests.push_back(r);}
                     }
                     if(!heavy_dests.empty())
@@ -5818,7 +5877,8 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
                         if(!let_pack_subset_in_runs(n_workers, heavy_dests.data(), (int) heavy_dests.size(),
                                                     own_topleaves.data(), n_own,
                                                     send_per_rank, send_count, send_units, send_hdr_per_rank, send_hdr_count,
-                                                    /*optional_split=*/1, heavy_done.data(), source_root))
+                                                    /*optional_split=*/1, heavy_done.data(), source_root,
+                                                    &open_tests_this_build))
                         {
                             heavy_done.clear();
                         }
@@ -5868,11 +5928,19 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     }
 
     auto pack_destination = [&](int r, LETPackContext *pk) {
-        if(r == ThisTask) {send_count[r] = 0; send_hdr_count[r] = 0; return;}
+        const long long open_before = pk->open_evals;
+        if(r == ThisTask) {send_count[r] = 0; send_hdr_count[r] = 0;
+#ifdef _OPENMP
+            if(open_tests_this_build.size() == (size_t) NTask) {open_tests_this_build[(size_t) r] = 0;}
+#endif
+            return;}
         int hcap = 0, hcnt = 0, n = 0;
         if(!all_payloads[r].has_cover)
         {
             send_count[r] = 0; send_units[r] = 0; send_hdr_count[r] = 0;
+#ifdef _OPENMP
+            if(open_tests_this_build.size() == (size_t) NTask) {open_tests_this_build[(size_t) r] = 0;}
+#endif
             return;
         }
         long long units = 0;
@@ -5970,11 +6038,15 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         send_count[r] = n;
         send_units[r] = (units > 0) ? (int) units : 0;
         send_hdr_count[r] = hcnt;
+#ifdef _OPENMP
+        if(open_tests_this_build.size() == (size_t) NTask) {open_tests_this_build[(size_t) r] = pk->open_evals - open_before;}
+#endif
     };
 
     /* Only the thread that entered this team can call MPI (MPI_THREAD_FUNNELED).
      * Workers claim the next destination as soon as they have finished packing. */
     std::atomic<int> next_ord{0};
+    const double pack_work_begin = my_second();
 #ifdef _OPENMP
 #pragma omp parallel num_threads(n_workers) if(par_dest)
 #endif
@@ -5996,7 +6068,9 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
 #else
             const int r = ord;
 #endif
+            const double dest_begin = my_second();
             pack_destination(r, pk);
+            pk->pack_work_s += timediff(dest_begin, my_second());
         }
     }
     force_exchange_pseudodata_progress();
@@ -6006,9 +6080,38 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         try
         {
             g_last_send_count.assign(send_count, send_count + NTask);
+            if(open_tests_this_build.size() == (size_t) NTask) {g_last_open_tests = open_tests_this_build;}
+            else {g_last_open_tests.clear();}
             g_last_send_payload_bytes.assign(send_payload_bytes, send_payload_bytes + NTask);
         }
         catch(const std::bad_alloc &) {g_last_send_count.clear(); g_last_send_payload_bytes.clear();}
+    }
+    if(ThisTask == 0)
+    {
+        static long long split_builds = 0;
+        static double split_prep_cum = 0.0, split_work_wall_cum = 0.0, split_work_thr_cum = 0.0;
+        static long long split_open_tests_cum = 0;
+        double work_sum = 0.0, work_max = 0.0;
+        long long open_evals_build = 0;
+        for(int t = 0; t < n_workers; t++)
+        {
+            work_sum += g_pack_ctx[t].pack_work_s;
+            if(g_pack_ctx[t].pack_work_s > work_max) {work_max = g_pack_ctx[t].pack_work_s;}
+            open_evals_build += g_pack_ctx[t].open_evals;
+        }
+        const double prep_s = pack_work_begin - t_phase_pack;
+        split_builds++;
+        split_prep_cum += prep_s;
+        split_work_wall_cum += work_max;
+        split_work_thr_cum += work_sum / (double) ((n_workers > 0) ? n_workers : 1);
+        split_open_tests_cum += open_evals_build;
+        if((split_builds % 20) == 0)
+        {
+            const double imbal = (split_work_thr_cum > 0.0) ? (split_work_wall_cum / split_work_thr_cum) : 0.0;
+            printf("..LET pack split (rank0, cum s): prep %.2f work_wall %.2f thr_avg %.2f (imbal %.2f) | open_tests=%lld\n",
+                   split_prep_cum, split_work_wall_cum, split_work_thr_cum, imbal, split_open_tests_cum);
+            fflush(stdout);
+        }
     }
 #endif
     }
