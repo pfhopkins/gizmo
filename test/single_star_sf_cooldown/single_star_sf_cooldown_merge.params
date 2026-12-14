@@ -1,4 +1,4 @@
-% merge with one cool-down armed: the cut problem built with a merge threshold just below the cell mass
+% merge with one cool-down armed: the cut problem built with a merge threshold 0.005 Msun below the cell mass
 InitCondFile                       single_star_sf_cooldown_merge_ics
 OutputDir                          output
 TimeBegin                          0

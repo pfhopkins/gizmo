@@ -16,7 +16,7 @@ cell on its own steps; a merged cell carries the mass-weighted mean of the two c
            some form in a step that a clock stopping below the density threshold would still hold (it runs at every density).
   cut      nHcutoffSF ~1.5 rho0, reached by the inner layers during their cool-downs. Cells above the cut form in steps
            where a cool-down is running (past its first step), and no star forms in a cool-down while clearly below the cut.
-  merge    cut, with cells merging once they lost 0.1 Msun: a merged cell with one part in a cool-down holds for the carry.
+  merge    cut, with cells merging after their first loss: a merged cell with one part in a cool-down holds for the carry.
   bins     cut, with Courant-limited steps (shortest in the compressing layers): donors on longer steps than their parents
            hold for their cool-down on their own steps.
   restart  flow stopped half-way and continued from its restart files (cool-downs kept) and from its last snapshot (reset).
@@ -47,7 +47,7 @@ N_SIDE, CELL_MASS, FLOW_RATE = 16, 20.0, 10.0  # flow: k A dt = 0.01
 G_CODE = 6.672e-8 * 1.989e33 / (3.085678e18 * 1e10)  # pc, Msun, km/s
 UNIT_DENSITY_CGS = 1.989e33 / 3.085678e18 ** 3
 PROTONMASS_CGS, HYDROGEN_MASSFRAC = 1.6726e-24, 0.76
-MERGE_FLAGS = ("MERGE_SPLIT_HARDCODE_MIN_MASS=19.9",)  # a cell that lost 0.1 Msun merges
+MERGE_FLAGS = ("MERGE_SPLIT_HARDCODE_MIN_MASS=19.995",)  # a cell merges after its first loss of 0.005 Msun: its partner is often untouched
 RESTART_STEP, RESTART_TIMEMAX = 32, 0.064  # the restart problem stops after step 32 and is continued to 0.064
 
 
@@ -101,7 +101,7 @@ def replay(params, snaps, rows, time_max, reset_after=None):
     """Replay the cool-down of every cell from its events (a birth in it, or a loss of mass between the snapshots around a
     step) on its own steps. Fine steps n tau, tau = TimeBetSnapshot; snapshot n sits at (n + 1/2) tau and gives the step
     each cell is on; a cell forms stars at n tau if that ends its step. A cell gone at snapshot n merged, before the star
-    formation of step n, into the cell whose mass rose by exactly its mass. reset_after: every cool-down is cleared after
+    formation of step n, into the cell that gained mass at the pair's centre of mass. reset_after: every cool-down is cleared after
     that step (a start from a snapshot). Cells whose cool-down steps the outputs cannot fix are left out from then on."""
     tau = float(params["TimeBetSnapshot"])
     n_cells, n_steps = N_SIDE ** 3 + 1, int(round(time_max / tau))
@@ -110,16 +110,17 @@ def replay(params, snaps, rows, time_max, reset_after=None):
     born = {}  # step -> {parent ID: density of the parent at the draw}
     for r, n in zip(rows, np.rint(steps).astype(int)):
         born.setdefault(n, {})[int(r[1])] = r[11]
-    mass, rho, dt = {}, {}, {}
+    mass, rho, dt, pos, vel = {}, {}, {}, {}, {}
     for s in snaps:
         with h5py.File(s, "r") as f:
             x = float(f["Header"].attrs["Time"]) / tau - 0.5
             if abs(x - round(x)) > 0.01:
                 continue
-            g, n = f["PartType0"], int(round(x))
+            g, n, box = f["PartType0"], int(round(x)), float(f["Header"].attrs["BoxSize"])
             i = g["ParticleIDs"][()].astype(int)
             mass[n], rho[n], dt[n] = np.full(n_cells, np.nan), np.full(n_cells, np.nan), np.full(n_cells, tau)
-            mass[n][i], rho[n][i] = g["Masses"][()], g["Density"][()]
+            pos[n], vel[n] = np.full((n_cells, 3), np.nan), np.full((n_cells, 3), np.nan)
+            mass[n][i], rho[n][i], pos[n][i], vel[n][i] = g["Masses"][()], g["Density"][()], g["Coordinates"][()], g["Velocities"][()]
             if "TimeStep" in g:
                 dt[n][i] = g["TimeStep"][()]
     assert sorted(mass) == list(range(n_steps)), f"snapshots after steps {sorted(mass)}, expected 0..{n_steps - 1}"
@@ -147,15 +148,21 @@ def replay(params, snaps, rows, time_max, reset_after=None):
         live = ~np.isnan(m0) & ~np.isnan(m1)
         active = live & (n % np.rint(T / tau).astype(int) == 0)
         unsure |= live & (dt[n] != T) & ~active  # step changed off its own sync points: woken
-        # merges, before this step's star formation
+        # merges, before this step's star formation: the cell that gained sits at the centre of mass of the pair
         gain = live & (m1 > m0)
-        matched = np.zeros(n_cells, bool)
+        matched, expected = np.zeros(n_cells, bool), m0.copy()  # expected: the mass before this step's gas collection
+        wrap = lambda d: d - box * np.rint(d / box)
         for i in np.flatnonzero(~np.isnan(m0) & np.isnan(m1)):
-            cand = np.flatnonzero(gain & (np.abs(m1 - m0 - m0[i]) <= 1e-9 * m0[i]))
-            if len(cand) != 1:
+            cand = np.flatnonzero(gain & (m1 - m0 <= m0[i] * (1 + 1e-9)))
+            d = wrap(pos[n - 1][cand] - pos[n - 1][i]) + (vel[n - 1][cand] - vel[n - 1][i]) * tau
+            w_j = (m0[cand] / (m0[cand] + m0[i]))[:, None]
+            com = pos[n - 1][i] + vel[n - 1][i] * tau + w_j * d  # drifted one fine step
+            cand = cand[np.linalg.norm(wrap(pos[n][cand] - com), axis=1) < 0.02]
+            if len(cand) != 1 or matched[cand[0]]:
+                unsure[cand] = True
                 continue
             j = cand[0]
-            matched[j] = True
+            matched[j], expected[j] = True, m0[j] + m0[i]
             w = m0[i] / (m0[i] + m0[j])
             one_armed = (cd[i] > 0 or block[i]) != (cd[j] > 0 or block[j])
             new = w * cd[i] + (1 - w) * cd[j]
@@ -164,11 +171,11 @@ def replay(params, snaps, rows, time_max, reset_after=None):
             cd[j], cdf[j] = new, w * cdf[i] + (1 - w) * cdf[j]
             block[j] |= block[i]
             had_event[j] |= had_event[i]
-            merged[j], long_donor[j] = one_armed, False
+            merged[j], long_donor[j] = merged[j] or one_armed, False
             c["merged_one_armed"] += one_armed and not unsure[j]
         unsure |= gain & ~matched
         # star formation of the cells whose step ends here
-        rho_up = np.fmax(r0, r1 * np.fmax(1.0, m0 / m1))  # upper bound of the density at the step (compressing flow)
+        rho_up = np.fmax(r0, r1 * np.fmax(1.0, expected / m1))  # upper bound of the density at the step (compressing flow)
         held, heldf = active & (cd > 0), active & (cdf > 0)
         run_ = active & ~block  # past the block step: the clock counts its own step off
         running = run_ & (cd > 1.5 * T)
@@ -194,13 +201,13 @@ def replay(params, snaps, rows, time_max, reset_after=None):
         c["long_after"] += int((sure & long_donor & ~held).sum())
         held_evals.update((n, int(i)) for i in np.flatnonzero(held & ~unsure))
         # events: births and gas taken; the cool-down starts at the cell's own next step
-        ev = par | (live & (m1 < m0))
+        ev = par | (live & (m1 < expected * (1 - 1e-12)))
         tc = t_cool(np.where(par, rho_birth, r0))
         q = tc / T
         unsure |= ev & ((np.abs(q - np.rint(q)) < np.where(par, 0.05, 0.2)) | ((cd > 0) & (np.abs(cd - tc) < 0.2 * T)))
         off = ev & ~par & ~active  # a donor not on this step: its step is longer than the parent's
         c["long_donor_events"] += int((off & ~unsure).sum())
-        long_donor[ev], merged[ev] = off[ev], False
+        long_donor[ev], merged[par] = off[ev], False  # a merged cell is followed to its next birth
         cd[ev], cdf[ev] = np.maximum(cd[ev], tc[ev]), np.maximum(cdf[ev], tc[ev])
         block[ev], had_event[ev] = True, True
     return c, held_evals
