@@ -336,6 +336,27 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
     /* Strict per-batch member budget (~1M SourceReachMember entries ~ 72 MB peak temp storage). */
     const size_t kMaxBatchMembers = 1u << 20;
 
+    /* On discrete non-coherent GPUs with HBM-resident P[], gather {pos, radius, type, behind}
+     * once on the GPU in 65536-particle chunks + D2H DMA so build_own_lists() never XNACK-faults
+     * all of P[] back to host DRAM on every treebuild. */
+    static std::vector<GpuSourceReachParticle> g_srm_staged_p;
+    const GpuSourceReachParticle *srm_p = nullptr;
+    int srm_n = 0;
+    if(gpu_domain_device_storage_active() && NumPart >= 256) {
+        try {
+            if((int) g_srm_staged_p.size() < NumPart) {
+                g_srm_staged_p.resize((size_t) NumPart);
+            }
+            if(gpu_source_reach_gather_particles(g_srm_staged_p.data(), NumPart, All.Ti_Current)) {
+                srm_p = g_srm_staged_p.data();
+                srm_n = NumPart;
+            }
+        } catch(const std::bad_alloc &) {
+            srm_p = nullptr;
+            srm_n = 0;
+        }
+    }
+
     int failed = 0, behind = 0, stop_all = 0;
     std::atomic<long long> n_entries(0);
     const double deadline = g_off_vol_censored ? t_start + DMAX(4.0 * g_tb_local, 5.0) : -1.0;
@@ -359,7 +380,8 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
         while(p >= 0 && p != stop) {
             if(p < tree_slots) {
                 const int father_p = use_hv ? hv_father[p] : Father[p];
-                if(father_p >= 0 && P[p].Mass > 0) {cnt++;}
+                const bool alive = (srm_p && p < srm_n) ? (srm_p[p].type >= 0) : (P[p].Mass > 0);
+                if(father_p >= 0 && alive) {cnt++;}
                 p = use_hv ? hv_nextnode[p] : Nextnode[p];
             } else if(p >= base && p < local_end) {
                 const int p_off = p - base;
@@ -418,24 +440,26 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
                     while(p >= 0 && p != stop && chunk_nm < kMaxBatchMembers) {
                         if(p < tree_slots) {
                             const int father_p = use_hv ? hv_father[p] : Father[p];
-                            if(father_p >= 0 && P[p].Mass > 0) {
-                                if(P[p].Ti_current != All.Ti_Current) {behind = 1;}
-                                const double h = SOURCE_REACH_RADIUS_MARGIN * force_hmax_per_type_particle_radius(p);
+                            const bool use_staged = (srm_p && p < srm_n);
+                            const bool alive = use_staged ? (srm_p[p].type >= 0) : (P[p].Mass > 0);
+                            if(father_p >= 0 && alive) {
+                                if(use_staged ? srm_p[p].behind : (P[p].Ti_current != All.Ti_Current)) {behind = 1;}
+                                const double h = SOURCE_REACH_RADIUS_MARGIN * (use_staged ? srm_p[p].radius : force_hmax_per_type_particle_radius(p));
                                 g_covered[p] = float_at_or_below(h);
                                 const double g = grown_radius(h, growth);
                                 const double test = g_scale_max * g + widen;
                                 if(!(g >= 0) || !std::isfinite(test)) {failed = 1; nonfinite = 1;}
                                 SourceReachMember mem;
-                                mem.pos[0] = (double) P[p].Pos[0];
-                                mem.pos[1] = (double) P[p].Pos[1];
-                                mem.pos[2] = (double) P[p].Pos[2];
+                                mem.pos[0] = use_staged ? srm_p[p].pos[0] : (double) P[p].Pos[0];
+                                mem.pos[1] = use_staged ? srm_p[p].pos[1] : (double) P[p].Pos[1];
+                                mem.pos[2] = use_staged ? srm_p[p].pos[2] : (double) P[p].Pos[2];
                                 mem.off[0] = mem.pos[0] - tc[0];
                                 mem.off[1] = mem.pos[1] - tc[1];
                                 mem.off[2] = mem.pos[2] - tc[2];
                                 nearest_image(mem.off[0], mem.off[1], mem.off[2]);
                                 mem.reach = h;
                                 mem.test  = test;
-                                mem.type  = (int) P[p].Type;
+                                mem.type  = use_staged ? srm_p[p].type : (int) P[p].Type;
                                 const int o = (mem.off[0] >= 0.0 ? 1 : 0) |
                                               (mem.off[1] >= 0.0 ? 2 : 0) |
                                               (mem.off[2] >= 0.0 ? 4 : 0);
@@ -643,24 +667,26 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
                 while(p >= 0 && p != stop) {
                     if(p < tree_slots) {
                         const int father_p = use_hv ? hv_father[p] : Father[p];
-                        if(father_p >= 0 && P[p].Mass > 0) {
-                            if(P[p].Ti_current != All.Ti_Current) {behind = 1;}
-                            const double h = SOURCE_REACH_RADIUS_MARGIN * force_hmax_per_type_particle_radius(p);
+                        const bool use_staged = (srm_p && p < srm_n);
+                        const bool alive = use_staged ? (srm_p[p].type >= 0) : (P[p].Mass > 0);
+                        if(father_p >= 0 && alive) {
+                            if(use_staged ? srm_p[p].behind : (P[p].Ti_current != All.Ti_Current)) {behind = 1;}
+                            const double h = SOURCE_REACH_RADIUS_MARGIN * (use_staged ? srm_p[p].radius : force_hmax_per_type_particle_radius(p));
                             g_covered[p] = float_at_or_below(h);
                             const double g = grown_radius(h, growth);
                             const double test = g_scale_max * g + widen;
                             if(!(g >= 0) || !std::isfinite(test)) {failed = 1; nonfinite = 1;}
                             SourceReachMember mem;
-                            mem.pos[0] = (double) P[p].Pos[0];
-                            mem.pos[1] = (double) P[p].Pos[1];
-                            mem.pos[2] = (double) P[p].Pos[2];
+                            mem.pos[0] = use_staged ? srm_p[p].pos[0] : (double) P[p].Pos[0];
+                            mem.pos[1] = use_staged ? srm_p[p].pos[1] : (double) P[p].Pos[1];
+                            mem.pos[2] = use_staged ? srm_p[p].pos[2] : (double) P[p].Pos[2];
                             mem.off[0] = mem.pos[0] - tc[0];
                             mem.off[1] = mem.pos[1] - tc[1];
                             mem.off[2] = mem.pos[2] - tc[2];
                             nearest_image(mem.off[0], mem.off[1], mem.off[2]);
                             mem.reach = h;
                             mem.test  = test;
-                            mem.type  = (int) P[p].Type;
+                            mem.type  = use_staged ? srm_p[p].type : (int) P[p].Type;
                             const int o = (mem.off[0] >= 0.0 ? 1 : 0) |
                                           (mem.off[1] >= 0.0 ? 2 : 0) |
                                           (mem.off[2] >= 0.0 ? 4 : 0);

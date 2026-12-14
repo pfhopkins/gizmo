@@ -844,7 +844,12 @@ int hydro_force_final_gpu(void)
     struct particle_data *kp = P;
     struct gas_cell_data *kc = CellP;
     try {
-    Kokkos::parallel_for("hf_final_gpu", Kokkos::RangePolicy<>(exec, 0, n_act), KOKKOS_LAMBDA(const int idx) {
+#ifdef __HIPCC__
+    using HfFinalPolicy = Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 2>>;
+#else
+    using HfFinalPolicy = Kokkos::RangePolicy<>;
+#endif
+    Kokkos::parallel_for("hf_final_gpu", HfFinalPolicy(exec, 0, n_act), KOKKOS_LAMBDA(const int idx) {
         const int i = d_act[idx];
         if(kp[i].Type != 0 || !(kp[i].Mass > 0)) { return; }
         const double dt = get_particle_timestep_in_physical(i, kp);

@@ -1888,7 +1888,12 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
         const int ip = in_place ? 1 : 0;
         GIZMO_GPU_ENSURE_ALL_FRESH();
         try {
-            Kokkos::parallel_for("grad_gpu_finalize", n_act, KOKKOS_LAMBDA(const int aa) {
+#ifdef __HIPCC__
+            using GradFinPolicy = Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 2>>;
+#else
+            using GradFinPolicy = Kokkos::RangePolicy<>;
+#endif
+            Kokkos::parallel_for("grad_gpu_finalize", GradFinPolicy(0, n_act), KOKKOS_LAMBDA(const int aa) {
                 const int i = ip ? d_act[aa] : 0;
                 const double mass_i = ip ? (double)P_canon[i].Mass : (double)d_in[aa].Mass;
                 const double h_i    = ip ? (double)P_canon[i].KernelRadius : (double)d_in[aa].KernelRadius;

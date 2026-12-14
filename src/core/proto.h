@@ -1076,6 +1076,26 @@ struct GpuHmaxParticle {
     int type, growth_eligible;
 };
 bool gpu_hmax_gather_particles(GpuHmaxParticle *result, int count);
+/* Compact inputs and batched SoA kick marks for host dynamic tree updates on discrete HBM builds. */
+struct GpuKickParticle {
+    double dp[3];
+    MyFloat vmax;
+    int type;
+};
+struct GpuSoaKickMark {
+    int slot;
+    MyGravFloat vmax;
+};
+bool gpu_kick_gather_and_zero_particles(GpuKickParticle *result, int count);
+bool gpu_soa_apply_kick_marks(const GpuSoaKickMark *marks, int count);
+/* Compact inputs for source_reach_map build on discrete HBM builds (avoids CPU XNACK faults on P[]). */
+struct GpuSourceReachParticle {
+    double pos[3];
+    double radius;
+    int type;
+    int behind;
+};
+bool gpu_source_reach_gather_particles(GpuSourceReachParticle *result, int count, integertime ti_now);
 #ifdef RT_SOURCE_INJECTION
 bool gpu_rt_source_candidates(std::vector<int> &candidates);
 #endif
