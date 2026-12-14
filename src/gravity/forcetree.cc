@@ -817,7 +817,7 @@ let_build_attempt:
      * A LET_OVERFLOW_RETRYABLE on any rank triggers an arena grow + full rebuild.
      * Deciding globally keeps every rank on the same path (downstream + retry are
      * collective). */
-    long long flags_local[11], flags_any[11] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    long long flags_local[22] = {0}, flags_any[22] = {0};
     flags_local[0] = (let_status == LET_OVERFLOW_RETRYABLE) ? 1LL : 0LL;
     flags_local[1] = ((let_status == LET_PACK_OOM) || (let_status == LET_COVER_OOM) || (let_status == LET_ARENA_SHORT) || (let_status == LET_FOREIGN_STORAGE_SHORT) || (let_status == LET_UNPACK_INTERNAL) || (pseudo_status != 0)) ? 1LL : 0LL;
     /* Whether this is a build over the whole particle set, for the integrity check at the end.
@@ -835,7 +835,7 @@ let_build_attempt:
     for(int k = 4; k < 11; k++) {flags_local[k] = 0;}
 #endif
     t_pub_part = my_second();
-    MPI_Allreduce(flags_local, flags_any, 11, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+    MPI_Allreduce(flags_local, flags_any, 22, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
     g_pub_allred_s += timediff(t_pub_part, my_second());
     int overflow_any = (int) flags_any[0], hardfail_any = (int) flags_any[1], not_whole_tree_any = (int) flags_any[2];
     long long need_max = flags_any[3];
@@ -971,6 +971,13 @@ let_build_attempt:
                          1.0e-6 * (double) flags_any[4], 1.0e-6 * (double) flags_any[5], 1.0e-6 * (double) flags_any[6],
                          1.0e-6 * (double) flags_any[7], 1.0e-6 * (double) flags_any[8], 1.0e-6 * (double) flags_any[9], flags_any[10],
                          let_phase_builds, let_phase_cum[0], let_phase_cum[1], let_phase_cum[2], let_phase_cum[3], let_phase_cum[4], let_phase_cum[5]);
+            PRINT_STATUS(" ..LET inst split (slowest rank, s): plan %.3f gpu_beg %.3f host_dec %.3f aos_wb %.3f hdr_red %.3f | fresh %.3f drain %.3f dev_alloc %.3f pin_alloc %.3f h2d %.3f launch %.3f",
+                         1.0e-6 * (double) flags_any[11], 1.0e-6 * (double) flags_any[12],
+                         1.0e-6 * (double) flags_any[13], 1.0e-6 * (double) flags_any[14],
+                         1.0e-6 * (double) flags_any[15], 1.0e-6 * (double) flags_any[16],
+                         1.0e-6 * (double) flags_any[17], 1.0e-6 * (double) flags_any[18],
+                         1.0e-6 * (double) flags_any[19], 1.0e-6 * (double) flags_any[20],
+                         1.0e-6 * (double) flags_any[21]);
         }
 #endif
         if(building_gravity_tree && !not_whole_tree_any)
@@ -5297,10 +5304,11 @@ int force_tree_grow_foreign_storage(long long foreign_needed, int sync_grow_any)
         return 1;
     }
     const int n_foreign_req = (int) foreign_needed;
-    /* Preferred capacity includes a 16,384-slot headroom above foreign_needed (clamped to
-     * MaxForeignNodes) so targeted on-demand LET patches can append missing subtrees in place
-     * without triggering a full rebuild. Exact foreign_needed remains the OOM fallback. */
-    long long preferred_foreign_ll = foreign_needed + 16384LL;
+    /* Retain bounded geometric headroom so monotonic LET growth does not repeatedly reallocate
+     * the host and device foreign-node arrays. Exact foreign_needed remains the OOM fallback. */
+    const long long geometric_headroom = IMAX(16384LL, IMIN(foreign_needed / 4LL, 262144LL));
+    long long preferred_foreign_ll = foreign_needed + geometric_headroom;
+    if(preferred_foreign_ll < foreign_needed) {preferred_foreign_ll = foreign_needed;}
     if(preferred_foreign_ll > (long long) MaxForeignNodes) {preferred_foreign_ll = (long long) MaxForeignNodes;}
     const int n_foreign_pref = (int) preferred_foreign_ll;
 

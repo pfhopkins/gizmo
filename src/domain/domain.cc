@@ -650,10 +650,7 @@ static inline double domain_subcycle_work(int i)
 {
     if(dp_type(i) != 0) {return 0.0;}
     const int n_need = dp_subcycle_need(i);
-    if(n_need <= 1) {return 0.0;}
-    const double scale = ghost_refresh_subcycle_work_scale();
-    const double work = (double)(n_need - 1) * scale;
-    return (std::isfinite(work) && work > 0.0) ? work : 0.0;
+    return (n_need > 1) ? (double)(n_need - 1) : 0.0;
 }
 
 static void domain_init_subcycle_work_total(void)

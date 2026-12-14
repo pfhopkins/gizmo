@@ -146,6 +146,8 @@ static struct LETClusterWire *g_cluster_all = NULL;
 static int g_cluster_all_cap = 0;
 static int *g_cluster_off = NULL;
 static int g_cluster_off_cap = 0;
+static int *g_cluster_rc = NULL;
+static int g_cluster_rc_cap = 0;
 static long long g_let_unbucketable = 0;          /* local count this build */
 static long long g_let_unbucketable_first_id = -1;/* first offending P[i].ID (diagnostic) */
 
@@ -165,6 +167,8 @@ static struct LETOrphanRecord *g_orphan_all = NULL;
 static int g_orphan_all_cap = 0;
 static int *g_orphan_off = NULL;
 static int g_orphan_off_cap = 0;
+static int *g_orphan_rc = NULL;
+static int g_orphan_rc_cap = 0;
 
 /* Merge one local orphan target's opening scalars into an orphan record (same worst-case ops as the
  * per-topleaf table: min OldAcc, max soft-by-type, min soft, OR has_sink).  The OldAcc
@@ -3949,8 +3953,19 @@ static let_exchange_status_t let_unpack_and_install_peers(
 static double    g_let_phase_t[6] = {0, 0, 0, 0, 0, 0};
 static long long g_let_open_evals = 0;
 static double    g_let_inst_split[5] = {0, 0, 0, 0, 0};
+static double    g_let_inst_build[5] = {0, 0, 0, 0, 0};
 static double    g_let_setup_split[3] = {0, 0, 0};
 static long long g_let_inst_gpu_ok = 0, g_let_inst_host_fb = 0;
+
+static int let_retained_capacity(int current, int needed, int hard_cap)
+{
+    if(needed <= current) {return current;}
+    long long want = (current > 0) ? (long long) current * 2LL : 1024LL;
+    if(want < needed) {want = needed;}
+    if(want > hard_cap && needed <= hard_cap) {want = hard_cap;}
+    if(want > INT_MAX) {want = needed;}
+    return (want < needed || want > INT_MAX) ? needed : (int) want;
+}
 
 static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_per_rank,
                                    unsigned char **send_kinds_per_rank,
@@ -5442,6 +5457,11 @@ static let_exchange_status_t let_unpack_and_install_peers(
     g_let_inst_split[2] += install_host_decode_s;
     g_let_inst_split[3] += 0.0;
     g_let_inst_split[4] += install_header_redirect_s;
+    g_let_inst_build[0] += install_plan_s;
+    g_let_inst_build[1] += install_gpu_begin_s;
+    g_let_inst_build[2] += install_host_decode_s;
+    g_let_inst_build[3] += 0.0;
+    g_let_inst_build[4] += install_header_redirect_s;
 
     return LET_OK;
 }
@@ -5465,11 +5485,16 @@ extern "C" let_exchange_status_t let_unpack_and_install(const unsigned char *rec
 /* Where this rank's latest let_run_exchange spent its wall-clock, and how many opening tests its host pack evaluated,
  * for the per-build LET phase report force_treebuild prints (reduced over ranks in a collective the build already makes).
  * Plain my_second() brackets: no fence, no collective of its own.  Zero for a build that imports nothing. */
-void let_phase_report_local(long long out[7])
+void let_phase_report_local(long long out[18])
 {
     static int let_report_builds = 0;
     for(int k = 0; k < 6; k++) {out[k] = (long long) (1.0e6 * g_let_phase_t[k]);}
     out[6] = g_let_open_evals;
+    for(int k = 0; k < 5; k++) {out[7 + k] = (long long) (1.0e6 * g_let_inst_build[k]);}
+    long long async_sub[6] = {0, 0, 0, 0, 0, 0};
+    gpu_let_install_soa_async_subtimers(async_sub);
+    for(int k = 0; k < 6; k++) {out[12 + k] = async_sub[k];}
+    for(int k = 0; k < 5; k++) {g_let_inst_build[k] = 0.0;}
     let_report_builds++;
     if(ThisTask == 0 && (let_report_builds % 10) == 0)
     {
@@ -5492,6 +5517,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     (void) leaf_chain_release_guard;
 
     for(int k = 0; k < 6; k++) {g_let_phase_t[k] = 0;}
+    for(int k = 0; k < 5; k++) {g_let_inst_build[k] = 0.0;}
     g_let_open_evals = 0;
     if(foreign_needed_out) *foreign_needed_out = 0;
     /* Defensive no-op if no foreign-node index range has been established yet -- before the
@@ -5569,11 +5595,13 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     int total_clusters = 0, total_orphans = 0;
     {
         int clus_fail_local = 0, orph_fail_local = 0;
+        int retained_ok_local = 1;
         if(g_cluster_off_cap < NTask + 1) {
-            int *nof = (int *) realloc(g_cluster_off, (size_t)(NTask + 1) * sizeof(int));
+            const int want = NTask + 1;
+            int *nof = (int *) realloc(g_cluster_off, (size_t) want * sizeof(int));
             if(!nof) { printf("let cluster exchange: g_cluster_off realloc failed (NTask=%d, rank=%d). Stopping.\n",
                              NTask, ThisTask); fflush(stdout); clus_fail_local = 1; }
-            else { g_cluster_off = nof; g_cluster_off_cap = NTask + 1; }
+            else { g_cluster_off = nof; g_cluster_off_cap = want; }
         }
         if(!clus_fail_local) {
             long long off_ll = 0;
@@ -5590,13 +5618,25 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
             if(!clus_fail_local) {
                 total_clusters = g_cluster_off[NTask];
                 if(total_clusters > 0 && g_cluster_all_cap < total_clusters) {
+                    int want = let_retained_capacity(g_cluster_all_cap, total_clusters, 16 * 1024 * 1024);
                     struct LETClusterWire *na = (struct LETClusterWire *) realloc(g_cluster_all,
-                        (size_t) total_clusters * sizeof(struct LETClusterWire));
+                        (size_t) want * sizeof(struct LETClusterWire));
+                    if(!na && want > total_clusters) {
+                        want = total_clusters;
+                        na = (struct LETClusterWire *) realloc(g_cluster_all,
+                            (size_t) want * sizeof(struct LETClusterWire));
+                    }
                     if(!na) { printf("let cluster exchange: g_cluster_all realloc failed (total=%d, rank=%d). Stopping.\n",
                                      total_clusters, ThisTask); fflush(stdout); clus_fail_local = 1; }
-                    else { g_cluster_all = na; g_cluster_all_cap = total_clusters; }
+                    else { g_cluster_all = na; g_cluster_all_cap = want; }
                 }
             }
+        }
+        if(g_cluster_rc_cap < NTask) {
+            const int want = let_retained_capacity(g_cluster_rc_cap, NTask, 4 * 1024 * 1024);
+            int *nr = (int *) realloc(g_cluster_rc, (size_t) want * sizeof(int));
+            if(!nr) {retained_ok_local = 0;}
+            else {g_cluster_rc = nr; g_cluster_rc_cap = want;}
         }
 
         if(g_orphan_off_cap < NTask + 1) {
@@ -5620,13 +5660,25 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
             if(!orph_fail_local) {
                 total_orphans = g_orphan_off[NTask];
                 if(total_orphans > 0 && g_orphan_all_cap < total_orphans) {
+                    int want = let_retained_capacity(g_orphan_all_cap, total_orphans, 16 * 1024 * 1024);
                     struct LETOrphanRecord *na = (struct LETOrphanRecord *) realloc(g_orphan_all,
-                        (size_t) total_orphans * sizeof(struct LETOrphanRecord));
+                        (size_t) want * sizeof(struct LETOrphanRecord));
+                    if(!na && want > total_orphans) {
+                        want = total_orphans;
+                        na = (struct LETOrphanRecord *) realloc(g_orphan_all,
+                            (size_t) want * sizeof(struct LETOrphanRecord));
+                    }
                     if(!na) { printf("let orphan exchange: g_orphan_all realloc failed (total=%d, rank=%d). Stopping.\n",
                                      total_orphans, ThisTask); fflush(stdout); orph_fail_local = 1; }
-                    else { g_orphan_all = na; g_orphan_all_cap = total_orphans; }
+                    else { g_orphan_all = na; g_orphan_all_cap = want; }
                 }
             }
+        }
+        if(g_orphan_rc_cap < NTask) {
+            const int want = let_retained_capacity(g_orphan_rc_cap, NTask, 4 * 1024 * 1024);
+            int *nr = (int *) realloc(g_orphan_rc, (size_t) want * sizeof(int));
+            if(!nr) {retained_ok_local = 0;}
+            else {g_orphan_rc = nr; g_orphan_rc_cap = want;}
         }
 
         const size_t meta_bytes =
@@ -5645,8 +5697,11 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
             g_let_unbucketable,
             meta_ok ? 0LL : 1LL
         };
+        int retained_ok_all = 0;
+        MPI_Allreduce(&retained_ok_local, &retained_ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
         long long prep_all[4] = {0, 0, 0, 0};
         MPI_Allreduce(prep_local, prep_all, 4, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+        if(!retained_ok_all) { myfree(all_payloads); return LET_COVER_OOM; }
         if(prep_all[0] == 2 || prep_all[1] == 2) { myfree(all_payloads); return LET_UNPACK_INTERNAL; }
         if(prep_all[0] > 0 || prep_all[1] > 0) { myfree(all_payloads); return LET_COVER_OOM; }
         if(prep_all[2] > 0)
@@ -5681,7 +5736,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         }
     }
     if(total_clusters > 0) {
-        int *rc = (int *) mymalloc("LET_clus_rc", NTask * sizeof(int));
+        int *rc = g_cluster_rc;
         for(int r = 0; r < NTask; r++) {
             rc[r] = g_cluster_off[r + 1] - g_cluster_off[r];
         }
@@ -5691,10 +5746,9 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         gizmo_mpi_allgatherv_typed(MPI_IN_PLACE, 0,
                                    g_cluster_all, rc, g_cluster_off,
                                    sizeof(struct LETClusterWire), MPI_COMM_WORLD);
-        myfree(rc);
     }
     if(total_orphans > 0) {
-        int *rc = (int *) mymalloc("LET_orph_rc", NTask * sizeof(int));
+        int *rc = g_orphan_rc;
         for(int r = 0; r < NTask; r++) {
             rc[r] = g_orphan_off[r + 1] - g_orphan_off[r];
         }
@@ -5704,7 +5758,6 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         gizmo_mpi_allgatherv_typed(MPI_IN_PLACE, 0,
                                    g_orphan_all, rc, g_orphan_off,
                                    sizeof(struct LETOrphanRecord), MPI_COMM_WORLD);
-        myfree(rc);
     }
     t_setup_meta_end = my_second();
     const double t_phase_pack = my_second();

@@ -78,6 +78,10 @@ extern "C" void gpu_gravity_walk_stats(double *walk_s, double *walk_work, int *n
 extern "C" double gpu_gravity_work_scale(void);
 extern "C" void gpu_gravity_work_scale_update(double calibrated_scale);
 static long long gravity_call_count = 0;
+static double walk_s_acc = 0.0;
+static double walk_work_acc = 0.0;
+static double walk_active_acc = 0.0;
+static long long n_elig_calls = 0;
 
 /* Per-thread workspace of the host walk loop, allocated once per walk pass: the batch of
  * active-list entries a thread takes at a time, the interaction counts it gets back, and -- only
@@ -1042,44 +1046,49 @@ gravity_walk_attempt:
     gravity_last_ninter_note_active_means(ActiveParticleList.data(), (int) ActiveParticleList.size(), grav_work_at_call_start.data());
 #endif
 
-    /* Sample all ranks on the same cadence. Only substantial GPU walks
-     * contribute, so tiny-N paths neither pay a per-particle touch nor inject
-     * timing noise into the domain-decomposition hint. */
+    /* Accumulate substantial GPU walks throughout the window. Sampling only
+     * call 50, 100, ... misses the large steps when gravity is called in
+     * sub-cadence bursts. */
+    double walk_s_local = 0.0, walk_work_local = 0.0;
+    int gpu_active_local = 0;
+    gpu_gravity_walk_stats(&walk_s_local, &walk_work_local, &gpu_active_local);
+    if(gpu_active_local >= 1024 && walk_s_local > 1.0e-4 && walk_work_local > 0.0) {
+        walk_s_acc += walk_s_local;
+        walk_work_acc += walk_work_local;
+        walk_active_acc += (double) gpu_active_local;
+        ++n_elig_calls;
+    }
     if((gravity_call_count % 50) == 0) {
-        double walk_s_local = 0.0, walk_work_local = 0.0;
-        int gpu_active_local = 0;
-        gpu_gravity_walk_stats(&walk_s_local, &walk_work_local, &gpu_active_local);
-        const int eligible = (gpu_active_local >= 4096 && walk_s_local > 1.0e-4 && walk_work_local > 0.0);
-        double sample_local[4] = {
-            eligible ? walk_s_local : 0.0,
-            eligible ? walk_work_local : 0.0,
-            eligible ? (double) gpu_active_local : 0.0,
-            eligible ? 1.0 : 0.0
-        };
+        double sample_local[4] = {walk_s_acc, walk_work_acc, walk_active_acc, (double) n_elig_calls};
         double sample_global[4] = {0.0};
         MPI_Allreduce(sample_local, sample_global, 4, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
         const double scale_local = gpu_gravity_work_scale();
-        double extrema_local[4] = {eligible ? walk_s_local : 0.0, eligible ? (double) gpu_active_local : 0.0,
+        double extrema_local[4] = {walk_s_acc, walk_active_acc,
                                    scale_local, -scale_local};
         double extrema_global[4] = {0.0, 0.0, 0.0, 0.0};
         MPI_Allreduce(extrema_local, extrema_global, 4, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
         const double neligible = sample_global[3];
-        const double mean_walk = (neligible > 0.0) ? sample_global[0] / neligible : 0.0;
+        const double mean_walk = (NTask > 0) ? sample_global[0] / (double) NTask : 0.0;
         const double walk_imbal = (mean_walk > 0.0) ? extrema_global[0] / mean_walk : 0.0;
         /* Deadband (<1.10x): avoid churning domain boundaries on small GPU timing noise. */
-        if(eligible && walk_imbal >= 1.10 && sample_global[1] > 0.0 && sample_global[0] > 0.0) {
-            const double rank_rate = walk_s_local / walk_work_local;
+        if(neligible > 0.0 && walk_s_acc > 0.0 && walk_work_acc > 0.0 && walk_imbal >= 1.10 &&
+           sample_global[1] > 0.0 && sample_global[0] > 0.0) {
+            const double rank_rate = walk_s_acc / walk_work_acc;
             const double global_rate = sample_global[0] / sample_global[1];
             gpu_gravity_work_scale_update(rank_rate / global_rate);
         }
         if(ThisTask == 0) {
-            const double mean_active = (neligible > 0.0) ? sample_global[2] / neligible : 0.0;
-            printf("..grav_imbal (calls=%lld): walk_ms max/mean=%.2f/%.2f (%.2fx) | act max/mean=%.0f/%.0f | scale min/max=%.2f/%.2f\n",
-                   gravity_call_count, 1.0e3 * extrema_global[0], 1.0e3 * mean_walk,
+            const double mean_active = (NTask > 0) ? sample_global[2] / (double) NTask : 0.0;
+            printf("..grav_imbal (calls=%lld, n_elig_calls=%.0f): walk_ms max/mean=%.2f/%.2f (%.2fx) | act max/mean=%.0f/%.0f | scale min/max=%.2f/%.2f\n",
+                   gravity_call_count, neligible, 1.0e3 * extrema_global[0], 1.0e3 * mean_walk,
                    walk_imbal,
                    extrema_global[1], mean_active, -extrema_global[3], extrema_global[2]);
             fflush(stdout);
         }
+        walk_s_acc = 0.0;
+        walk_work_acc = 0.0;
+        walk_active_acc = 0.0;
+        n_elig_calls = 0;
     }
 #ifdef OUTPUT_ADDITIONAL_RUNINFO
     /* Everything below feeds only rank 0's timings report, so it is reduced to rank 0, only in builds that
