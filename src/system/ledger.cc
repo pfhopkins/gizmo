@@ -36,7 +36,7 @@ static void ledger_normalize(struct ledger_sum *s)  /* carries: limbs 0..N-2 in 
 
 static void ledger_add_exact(struct ledger_sum *s, double x) /* |x| = M 2^(e-53) exactly, as three signed 32-bit pieces */
 {
-    if(x == 0 || !isfinite(x)) {return;}
+    if(x == 0) {return;} /* non-finite x is stopped in ledger_add */
     int e; double m = frexp(fabs(x), &e);
     uint64_t M = (uint64_t) ldexp(m, 53);
     int pos = e - 53 - LEDGER_EXP0, sh = pos % 32, k = pos / 32; int64_t sg = (x < 0) ? -1 : 1;
@@ -72,8 +72,13 @@ void ledger_init(void)
     ledger_thread = (struct ledger_sum *) calloc((size_t) ledger_nthreads * LEDGER_NROWS, sizeof(struct ledger_sum));
 }
 
-void ledger_add(int row, double x) /* from inside a module's (threaded) loop; no communication */
+void ledger_add(int row, double x, MyIDType id) /* from inside a module's (threaded) loop; no communication. id: the particle the term comes from */
 {
+    if(!isfinite(x)) /* a non-finite term stops the run: the row would hide it */
+    {
+        printf("ledger: non-finite term %g in row '%s' from particle ID %llu on task %d\n", x, ledger_row_names[row], (unsigned long long) id, ThisTask);
+        endrun(78203); return;
+    }
     int t = 0;
 #ifdef _OPENMP
     t = omp_get_thread_num();
@@ -96,15 +101,15 @@ static void ledger_state_rows(void) /* the state rows: this rank's particles now
     for(int i = 0; i < NumPart; i++)
     {
         const double m = P[i].Mass, ekin = 0.5 * m * P[i].Vel.norm_sq() * All.cf_a2inv;
-        ledger_add((P[i].Type == 0) ? LEDGER_M_GAS : ((P[i].Type == 4) ? LEDGER_M_STARS : LEDGER_M_OTHER), m);
-        ledger_add((P[i].Type == 0) ? LEDGER_E_KIN : LEDGER_E_KIN_NONGAS, ekin);
-        if(P[i].Type == 0) {ledger_add(LEDGER_E_TH, m * CellP[i].InternalEnergy);}
+        ledger_add((P[i].Type == 0) ? LEDGER_M_GAS : ((P[i].Type == 4) ? LEDGER_M_STARS : LEDGER_M_OTHER), m, P[i].ID);
+        ledger_add((P[i].Type == 0) ? LEDGER_E_KIN : LEDGER_E_KIN_NONGAS, ekin, P[i].ID);
+        if(P[i].Type == 0) {ledger_add(LEDGER_E_TH, m * CellP[i].InternalEnergy, P[i].ID);}
 #ifdef METALS
-        if(P[i].Type == 0) {ledger_add(LEDGER_MZ_GAS, m * P[i].Metallicity[0]);}
-        if(P[i].Type == 4) {ledger_add(LEDGER_MZ_STARS, m * P[i].Metallicity[0]);}
+        if(P[i].Type == 0) {ledger_add(LEDGER_MZ_GAS, m * P[i].Metallicity[0], P[i].ID);}
+        if(P[i].Type == 4) {ledger_add(LEDGER_MZ_STARS, m * P[i].Metallicity[0], P[i].ID);}
 #endif
 #ifdef EVALPOTENTIAL
-        ledger_add(LEDGER_E_POT, 0.5 * m * P[i].Potential / All.cf_atime);
+        ledger_add(LEDGER_E_POT, 0.5 * m * P[i].Potential / All.cf_atime, P[i].ID);
 #endif
     }
 }
@@ -117,6 +122,7 @@ void ledger_output(void) /* at every snapshot: state rows, fold the threads, one
     int64_t loc[LEDGER_NROWS][LEDGER_NLIMB];
     for(int r = 0; r < LEDGER_NROWS; r++) {memcpy(loc[r], ledger_total[r].limb, sizeof(loc[r]));}
     MPI_Reduce(loc, glob, LEDGER_NROWS * LEDGER_NLIMB, MPI_INT64_T, MPI_SUM, 0, MPI_COMM_WORLD);
+    gizmo_exit_bad_stop_if_requested("ledger: non-finite term"); /* collective: no row with a term left out */
     if(ThisTask != 0) {return;}
     const double ledger_row_unit[LEDGER_NROWS] = {LEDGER_ROWS(LEDGER_ROW_UNIT)}; /* booked in code units */
     static FILE *fd = NULL;

@@ -8,8 +8,12 @@ Code units are 1e10 Msun, kpc and km/s, so the unit factors of the rows are not 
    (the terms formed from the double-precision snapshot arrays and added as rational numbers); E_th_erg sums the kicked internal
    energy, so it is compared with the snapshot's drifted energy only to the change of u over a half step;
 3. physics: nothing creates or removes mass or metals, so those rows keep every digit; the total energy (kinetic + thermal +
-   potential) is conserved to the integration error while about 7% of the gas kinetic energy is turned into heat."""
+   potential) is conserved to the integration error while about 7% of the gas kinetic energy is turned into heat;
+4. a term that is not finite stops the run before a row is written: one type-1 particle moves at 1e160 km/s (finite), so its
+   kinetic energy overflows; the run must stop with one message naming the row, the term and the particle's ID, and write no row and
+   no snapshot (a stopped run is the expected outcome of this case)."""
 import re
+from os import chdir
 from fractions import Fraction
 from pathlib import Path
 
@@ -17,7 +21,7 @@ import h5py
 import numpy as np
 import pytest
 
-from gizmo.test import build_and_run_test, default_mpi_ranks, default_omp_threads, parse_params
+from gizmo.test import build_and_run_test, default_mpi_ranks, default_omp_threads, parse_params, run_test
 
 TEST_NAME = "mass_metal_energy_ledger"
 TEST_DIR = Path(__file__).parent
@@ -126,3 +130,25 @@ def test_conservation(run):
           f"gas kinetic energy turned into heat: {heat:.3f} of E_kin(0)")
     assert drift <= E_CONSERVED, f"ENERGY NOT CONSERVED: |dE_tot| / sum|E| = {drift:.2e} > {E_CONSERVED}"
     assert heat > 0.01, f"SET-UP: no shock heating ({heat:.3e} of E_kin)"
+
+
+def test_non_finite_term_stops(run):
+    """the cloud with one type-1 particle (ID 4001) at 1e160 km/s: the ledger stops the run at the first snapshot"""
+    from make_mass_metal_energy_ledger_ics import make_mass_metal_energy_ledger_ics, N_GAS
+    finished(run)  # the build and the normal run of this module
+    make_mass_metal_energy_ledger_ics(str(TEST_DIR / f"{TEST_NAME}_overflow_ics.hdf5"), overflow=True)
+    out = TEST_DIR / "output_overflow"
+    chdir(f"test/{TEST_NAME}/")
+    try:
+        run_test(TEST_NAME, default_mpi_ranks(), default_omp_threads(), allow_nonzero_exit=True, log_suffix="_overflow",
+                 param_overrides={"InitCondFile": f"{TEST_NAME}_overflow_ics", "OutputDir": "output_overflow"})
+    finally:
+        chdir("../../")
+    log = (TEST_DIR / f"test_{TEST_NAME}_overflow.out").read_text(errors="replace")
+    msg = re.findall(r"ledger: non-finite term (\S+) in row '(\w+)' from particle ID (\d+)", log)
+    rows = [l for l in (out / "ledger.txt").read_text().splitlines() if not l.startswith("#")] if (out / "ledger.txt").exists() else []
+    snaps = sorted(out.glob("snapshot_*.hdf5"))
+    print(f"RESULT non-finite: messages {msg}; stopped {'Graceful bad-stop' in log}; reached the end {'Final time' in log}; rows {len(rows)}, snapshots {len(snaps)}")
+    assert msg == [("inf", "E_kin_nongas_erg", str(N_GAS + 1))], f"NON-FINITE TERM NOT REPORTED: {msg}"
+    assert "Graceful bad-stop" in log and "Final time" not in log, "NON-FINITE TERM DID NOT STOP THE RUN"
+    assert not rows and not snaps, f"WRITTEN AFTER A NON-FINITE TERM: {len(rows)} rows, {len(snaps)} snapshots"
