@@ -281,12 +281,17 @@ static inline int nlr_mode_d_min_actives_per_rank(void) {const int one_batch = g
  * 1.09 at 1e5-2e5 actives on the busiest rank (1.08 on the slowest rank), 1.4 at 2e5-3e5, 2.2-2.7 above; and on a FIRE
  * run at 128 GPUs every call Mode D lost had 4k-42k on its busiest rank.  Ties go to the device. */
 static constexpr int MODE_D_DEFAULT_RANK_BOUND      = 100000;
-/* On discrete HBM GPUs (P[]/CellP[] in HBM, non-coherent host), Mode B host walks XNACK-fault
- * over the host-device link; lowering default entry and continuation bounds keeps Medium/Small
- * steps and iter 1..k tails on GPU without affecting unified-memory hosts (GB200) or explicit
- * NeighborLoopModeDThresholdMax overrides. */
-static constexpr int MODE_D_DEFAULT_HBM_RANK_BOUND  = 32768;
-static constexpr int MODE_D_DEFAULT_CONT_RANK_BOUND = 8192;
+/* Lower the default entry and continuation bounds on discrete HBM GPUs, where
+ * host walks over device-resident particles cross the host-device link. Use the
+ * backend's coherence property so dispatch is independent of rank-local placement. */
+static constexpr int MODE_D_DEFAULT_HBM_RANK_BOUND  = 8192;
+static constexpr int MODE_D_DEFAULT_CONT_RANK_BOUND = 4096;
+static int g_mode_d_discrete_hbm_agreed = -1;
+static bool nlr_mode_d_discrete_hbm(void)
+{
+    if(g_mode_d_discrete_hbm_agreed >= 0) {return g_mode_d_discrete_hbm_agreed != 0;}
+    return !gizmo_gpu_default_space_is_host() && !gizmo_gpu_memory_is_host_coherent();
+}
 static int nlr_mode_d_rank_bound(void);
 
 /* Built-in Mode-B thresholds by search mode, used where neither the parameterfile
@@ -315,6 +320,12 @@ void nlr_default_modeb_thresholds(int search_mode, int *threshold_sum, int *thre
 
 void gizmo_nlr_report_dispatch_thresholds(void)
 {
+    const int local_discrete_hbm = (!gizmo_gpu_default_space_is_host() && !gizmo_gpu_memory_is_host_coherent()) ? 1 : 0;
+    int agreed_discrete_hbm = local_discrete_hbm;
+    if(NTask > 1) {
+        MPI_Allreduce(&local_discrete_hbm, &agreed_discrete_hbm, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    }
+    g_mode_d_discrete_hbm_agreed = agreed_discrete_hbm;
     if(ThisTask != 0) return;
     int oneway_sum, oneway_max, symm_sum, symm_max, d_sum, d_max;
     nlr_default_modeb_thresholds(MODE_B_SEARCH_ONEWAY, &oneway_sum, &oneway_max);
@@ -339,12 +350,8 @@ void gizmo_nlr_moded_thresholds(int *threshold_sum, int *threshold_max)
      * (MODE_D_DEFAULT_RANK_BOUND elsewhere) on the busiest rank. */
     if(threshold_sum) {*threshold_sum = (p_sum == -1) ? 0 : p_sum;}
     if(threshold_max) {
-        const int def_max = (gizmo_particle_storage_device_reads_in_place()
-                             && !gizmo_gpu_default_space_is_host()
-                             && !gizmo_gpu_memory_is_host_coherent())
-                          ? MODE_D_DEFAULT_HBM_RANK_BOUND
-                          : MODE_D_DEFAULT_RANK_BOUND;
-        *threshold_max = (p_max == -1) ? def_max : p_max;
+        *threshold_max = (p_max != -1) ? p_max : (nlr_mode_d_discrete_hbm()
+                         ? MODE_D_DEFAULT_HBM_RANK_BOUND : MODE_D_DEFAULT_RANK_BOUND);
     }
 }
 
@@ -4565,19 +4572,12 @@ static bool nlr_mode_d_feeds_device(int max_active)
 /* Separate continuation floor once Mode D has already paid admission: on discrete HBM GPUs
  * with NeighborLoopModeDThresholdMax unset, keep iter 1..k on GPU down to MODE_D_DEFAULT_CONT_RANK_BOUND
  * before handing off a tiny tail to Mode B. */
-static bool nlr_mode_d_continues_device(int max_active)
+static int nlr_mode_d_cont_rank_bound(void)
 {
-    int bound = nlr_mode_d_rank_bound();
-    if(nlr_host_all_ptr()->NeighborLoopModeDThresholdMax == -1
-       && gizmo_particle_storage_device_reads_in_place()
-       && !gizmo_gpu_default_space_is_host()
-       && !gizmo_gpu_memory_is_host_coherent())
-    {
-        const int one_batch = nlr_mode_d_min_actives_per_rank();
-        const int cont = (MODE_D_DEFAULT_CONT_RANK_BOUND > one_batch) ? MODE_D_DEFAULT_CONT_RANK_BOUND : one_batch;
-        if(cont < bound) { bound = cont; }
+    if(nlr_host_all_ptr()->NeighborLoopModeDThresholdMax == -1 && nlr_mode_d_discrete_hbm()) {
+        return std::max(MODE_D_DEFAULT_CONT_RANK_BOUND, nlr_mode_d_min_actives_per_rank());
     }
-    return max_active >= bound;
+    return nlr_mode_d_rank_bound();
 }
 
 template <typename Spec>
@@ -5026,14 +5026,32 @@ static int mode_d_copy_wait_for_metadata(const GizmoGpuEvent &event,
 #endif
 }
 
-struct ModeDSplitCumulative {
-    long long calls = 0;
-    double device_eval_walk = 0;
-    double metadata_d2h_sync = 0;
-    double mpi_wait_allreduce = 0;
-    double reply_merge = 0;
+struct NlrSplitCumulative {
+    long long d_calls = 0, b_calls = 0, total_rounds = 0;
+    double d_total_s = 0, b_total_s = 0;
+    double eval_walk_s = 0, meta_d2h_s = 0, progress_s = 0, round_vote_s = 0, alltoall_s = 0, merge_s = 0;
 };
-static ModeDSplitCumulative g_mode_d_split_cumulative;
+static NlrSplitCumulative g_nlr_split;
+
+/* Rank-zero dispatch wall time. Iterative calls contribute once per active
+ * subgroup dispatch, including Mode B work after a Mode D handoff. */
+static void nlr_split_record_dispatch(bool mode_b, double started)
+{
+    const double elapsed = MPI_Wtime() - started;
+    NlrSplitCumulative &s = g_nlr_split;
+    if(mode_b) {s.b_calls++; s.b_total_s += elapsed;}
+    else {s.d_calls++; s.d_total_s += elapsed;}
+    if((s.b_calls + s.d_calls) % 100 == 0) {
+        printf("..nlr_split (rank0, cumulative dispatch): "
+               "Mode-D calls=%lld total_s=%.6f total_rounds=%lld eval_walk_s=%.6f meta_d2h_s=%.6f "
+               "progress_s=%.6f round_vote_s=%.6f alltoall_s=%.6f merge_s=%.6f | "
+               "Mode-B calls=%lld total_s=%.6f | D_entry=%d D_cont=%d\n",
+               s.d_calls, s.d_total_s, s.total_rounds, s.eval_walk_s, s.meta_d2h_s, s.progress_s,
+               s.round_vote_s, s.alltoall_s, s.merge_s, s.b_calls, s.b_total_s,
+               nlr_mode_d_rank_bound(), nlr_mode_d_cont_rank_bound());
+        fflush(stdout);
+    }
+}
 
 /* ModeDSegmentStream's host implementation constructs and inspects the wire header on
  * the CPU. The device variant uses the same count exchange, ring sizes, tags and wire
@@ -6175,6 +6193,10 @@ void run_neighbor_loop(const neighbor_loop_args& args_in)
     nlr_dispatch_ghost_writeback_begin<Spec>(args, plan);
 
     /* ---- Path dispatch ---- */
+    const bool split_mode_b = (plan.path == NeighborLoopPlan::Path::ModeB_Local ||
+                               plan.path == NeighborLoopPlan::Path::ModeB_Remote);
+    const bool measure_split = ThisTask == 0 && (split_mode_b || plan.path == NeighborLoopPlan::Path::ModeD_DeviceFused);
+    const double split_t0 = measure_split ? MPI_Wtime() : 0.0;
     switch(plan.path) {
         case NeighborLoopPlan::Path::ModeA_GpuNgl:
             run_mode_a<Spec>(args, radii_ptr);
@@ -6194,6 +6216,7 @@ void run_neighbor_loop(const neighbor_loop_args& args_in)
             }
             break;
     }
+    if(measure_split) {nlr_split_record_dispatch(split_mode_b, split_t0);}
 
     /* ---- Spec lifecycle hooks (end, reverse order) ---- */
     nlr_dispatch_ghost_writeback_end<Spec>(args, plan);
@@ -8465,13 +8488,15 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
     int        *flags    = L.flags;
     GIZMO_GPU_ENSURE_ALL_FRESH();
     const Kokkos::DefaultExecutionSpace &copy_space = gx_mode_d_copy_space();
-    double device_eval_walk_s = 0, metadata_d2h_sync_s = 0, mpi_wait_allreduce_s = 0, reply_merge_s = 0;
+    const bool measure_split = (me == 0);
+    double device_eval_walk_s = 0, metadata_d2h_sync_s = 0, reply_merge_s = 0;
+    double progress_s = 0, round_vote_s = 0, alltoall_s = 0;
     /* Reuse the first batch-fill event for the serialized metadata copies.  It is
      * idle before a round starts and is complete again before the next round's
      * metadata is packed; no extra global event or Cray IPC path is introduced. */
     GizmoGpuEvent &metadata_event = gx_mode_d_batch_fill_event(0);
     auto copy_metadata = [&](void *host_dst, const void *device_src, size_t bytes) {
-        const double t0 = MPI_Wtime();
+        const double t0 = measure_split ? MPI_Wtime() : 0.0;
         /* The packed record is produced by the default execution stream; make
          * that producer visible to the dedicated copy stream before its one DMA. */
         mode_d_record_metadata_producer(metadata_event);
@@ -8482,7 +8507,7 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
         mode_d_copy_async_to_host(copy_space, host_dst, device_src, bytes);
         mode_d_record_copy(metadata_event, copy_space);
         while(mode_d_query_event(metadata_event) != GIZMO_GPU_EVENT_COMPLETE) {}
-        metadata_d2h_sync_s += MPI_Wtime() - t0;
+        if(measure_split) {metadata_d2h_sync_s += MPI_Wtime() - t0;}
     };
     Kokkos::parallel_for("mode_d_flags_clear", Kokkos::RangePolicy<>(0, MODE_D_FLAGS), KOKKOS_LAMBDA(int k) {flags[k] = 0;});
 
@@ -8510,11 +8535,11 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
     const ModeDExportTopology topo{L.map, me};
     long long totals[2] = {0, 0};   /* envelope bound, records */
     if(N > 0) {
-        const double walk_t0 = MPI_Wtime();
+        const double walk_t0 = measure_split ? MPI_Wtime() : 0.0;
         ModeDExportStep<MODE_D_EXPORT_COUNT> count;
         count.topo = topo; count.out.nodes = L.active_nodes; count.out.envelope_bound = L.active_envelope_scan;
         mode_d_export_walk(count, snapshot, N, tree, flags + MODE_D_FLAG_WALK);
-        device_eval_walk_s += MPI_Wtime() - walk_t0;
+        if(measure_split) {device_eval_walk_s += MPI_Wtime() - walk_t0;}
         mode_d_exclusive_scan(L.active_nodes, L.active_node_scan, N);
         long long *bound = L.active_envelope_scan;
         Kokkos::parallel_scan("mode_d_bound_scan", Kokkos::RangePolicy<>(0, N + 1), KOKKOS_LAMBDA(int i, long long &sum, const bool last) {
@@ -8550,23 +8575,32 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
             const long long *bound = L.active_envelope_scan, *node_scan = L.active_node_scan;
             long long *info = L.round_info;
             const int first = a_begin;
-            /* the largest run of whole actives whose bounds fit: one active always fits (admission) */
-            Kokkos::parallel_for("mode_d_round_end", Kokkos::RangePolicy<>(0, 1), KOKKOS_LAMBDA(int) {
-                int lo = first + 1, hi = N;
-                while(lo < hi) {const int mid = lo + (hi - lo + 1) / 2; if(bound[mid] - bound[first] <= capacity) {lo = mid;} else {hi = mid - 1;}}
-                info[0] = lo; info[1] = node_scan[first]; info[2] = node_scan[lo];
-            });
-            copy_metadata(L.host_round_metadata->round_info, info, sizeof(L.host_round_metadata->round_info));
-            a_end = (int) L.host_round_metadata->round_info[0]; n_round = a_end - a_begin;
-            n_rec = (int) (L.host_round_metadata->round_info[2] - L.host_round_metadata->round_info[1]);
+            long long node_offset_base = 0;
+            if(first == 0 && totals[0] <= capacity) {
+                /* The count pass already returned both end-of-scan values. */
+                a_end = N;
+                n_rec = (int) totals[1];
+            } else {
+                /* The largest run of whole actives whose bounds fit: one active always fits (admission). */
+                Kokkos::parallel_for("mode_d_round_end", Kokkos::RangePolicy<>(0, 1), KOKKOS_LAMBDA(int) {
+                    int lo = first + 1, hi = N;
+                    while(lo < hi) {const int mid = lo + (hi - lo + 1) / 2; if(bound[mid] - bound[first] <= capacity) {lo = mid;} else {hi = mid - 1;}}
+                    info[0] = lo; info[1] = node_scan[first]; info[2] = node_scan[lo];
+                });
+                copy_metadata(L.host_round_metadata->round_info, info, sizeof(L.host_round_metadata->round_info));
+                a_end = (int) L.host_round_metadata->round_info[0];
+                node_offset_base = L.host_round_metadata->round_info[1];
+                n_rec = (int) (L.host_round_metadata->round_info[2] - node_offset_base);
+            }
+            n_round = a_end - a_begin;
 
             ModeDExportStep<MODE_D_EXPORT_FILL> fill;
             fill.topo = topo; fill.first_active = a_begin;
             fill.out.node_offset = L.active_node_scan + a_begin; fill.out.node_count = L.active_nodes + a_begin;
-            fill.out.node_offset_base = L.host_round_metadata->round_info[1]; fill.out.records = A.records; fill.out.anomaly = flags + MODE_D_FLAG_FILL;
-            const double walk_t0 = MPI_Wtime();
+            fill.out.node_offset_base = node_offset_base; fill.out.records = A.records; fill.out.anomaly = flags + MODE_D_FLAG_FILL;
+            const double walk_t0 = measure_split ? MPI_Wtime() : 0.0;
             mode_d_export_walk(fill, snapshot + a_begin, n_round, tree, flags + MODE_D_FLAG_WALK);
-            device_eval_walk_s += MPI_Wtime() - walk_t0;
+            if(measure_split) {device_eval_walk_s += MPI_Wtime() - walk_t0;}
 
             int *round_ints = (int *) (info + MODE_D_ROUND_SPLIT);   /* the split point, then (next slot) the envelope count */
             int *n_env_dev  = (int *) (info + MODE_D_ROUND_ENVELOPES);
@@ -8600,7 +8634,11 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
         for(int p = 0; p < nt; p++) {peer_off[(size_t) p + 1] = peer_off[(size_t) p] + ((counts[(size_t) p] > 0) ? counts[(size_t) p] : 0);}
 
         Stream &X = L.stream;
+        /* The pinned transport exposes the count Alltoall together with its
+         * round setup (per-peer cursors and receive posting). */
+        const double count_t0 = measure_split ? MPI_Wtime() : 0.0;
         const int anomaly_round = X.begin_round(round, counts, S, q, r);
+        if(measure_split && nt > 1) {alltoall_s += MPI_Wtime() - count_t0;}
         if(!anomaly_round) {
             /* What arrives this round is known from the count exchange.  A batch holds what arrives, up to one query
              * per lane of the device (a larger batch adds no parallelism) and never fewer than one staging segment;
@@ -8621,6 +8659,8 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                 while(out_peer < nt && (out_peer == me || out_index >= X.segments_to(out_peer))) {out_peer++; out_index = 0;}
                 return out_peer < nt;
             };
+            const bool has_outbound = next_out();
+            const bool has_traffic = has_outbound || incoming > 0;
             /* the batches of received queries: one being filled, one being evaluated, and those whose replies are still going
              * out, in order */
             struct Batch {int records = 0, segments_sent = 0, state = 0;};   /* state 0 free, 1 filling, 3 evaluating, 2 answered */
@@ -8716,12 +8756,15 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
             };
 
             while(1) {
-                const double mpi_t0 = MPI_Wtime();
-                X.progress();
-                mpi_wait_allreduce_s += MPI_Wtime() - mpi_t0;
+                /* Zero local send and receive counts imply no posted or owed segments. */
+                if(has_traffic) {
+                    const double progress_t0 = measure_split ? MPI_Wtime() : 0.0;
+                    X.progress();
+                    if(measure_split) {progress_s += MPI_Wtime() - progress_t0;}
+                }
                 drain_copy_completions();
                 /* (a) queries out, as staging slots free */
-                {
+                if(out_peer < nt) {
                     int qout_free_k[Stream::SLOTS];
                     const int n_free = X.free_slots(Stream::QUERIES_OUT, qout_free_k);
                     for(int fi = 0; fi < n_free; fi++) {
@@ -8879,11 +8922,11 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                     locals_issued = N; locals_done = 1;
                 } else if(idle && batch_ready && (!L.batch_segments[filling].empty() || (!locals_in_chunks && !locals_done))) {
                     const int K = batch[filling].records, with_locals = (!locals_in_chunks && !locals_done) ? N : 0;
-                    const double eval_t0 = MPI_Wtime();
+                    const double eval_t0 = measure_split ? MPI_Wtime() : 0.0;
                     NlrModeDBatch<Spec>::evaluate(ctx, cs, tree, type_mask, with_locals ? snapshot : nullptr, with_locals, accums,
                                                   (const Envelope *) L.group_queries[filling], K, (Reply *) L.group_replies[filling],
                                                   flags + MODE_D_FLAG_WALK, eval_queue);
-                    device_eval_walk_s += MPI_Wtime() - eval_t0;
+                    if(measure_split) {device_eval_walk_s += MPI_Wtime() - eval_t0;}
                     if(with_locals) {running_locals = 1; locals_issued = N;}
                     if(!L.batch_segments[filling].empty()) {
                         running_batch = filling; batch[filling].state = 3;
@@ -8900,10 +8943,10 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                     }
                 } else if(idle && locals_in_chunks && locals_issued < N) {
                     const int c0 = locals_issued, m = ((long long) (N - c0) < local_chunk) ? N - c0 : (int) local_chunk;
-                    const double eval_t0 = MPI_Wtime();
+                    const double eval_t0 = measure_split ? MPI_Wtime() : 0.0;
                     NlrModeDBatch<Spec>::evaluate(ctx, cs, tree, type_mask, snapshot + c0, m, accums + c0, nullptr, 0, nullptr,
                                                   flags + MODE_D_FLAG_WALK, eval_queue);
-                    device_eval_walk_s += MPI_Wtime() - eval_t0;
+                    if(measure_split) {device_eval_walk_s += MPI_Wtime() - eval_t0;}
                     running_locals = 1; locals_issued = c0 + m;
                     mode_d_copy_async_to_host(*eval_queue, walk_word_host, flags + MODE_D_FLAG_WALK, sizeof(int));
                     if(gx_mode_d_eval_event(0).record(*eval_queue) != 0) {
@@ -8922,23 +8965,25 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
             if(overlap) {eval_queue->fence("mode_d_round_evaluations"); gizmo_gpu_check_last_error("mode_d_round_evaluations", N, -1);}
             if(X.errors_seen() && !stop_code) {stop_code = 90001043;}
             if(!X.errors_seen() && n_rec > 0) {
-                const double merge_t0 = MPI_Wtime();
+                const double merge_t0 = measure_split ? MPI_Wtime() : 0.0;
                 mode_d_merge_replies<Spec>(query_runs, L.run_offsets, a_begin, n_round, (const Reply *) A.replies, me, accums,
                                            flags + MODE_D_FLAG_MERGE);
-                reply_merge_s += MPI_Wtime() - merge_t0;
+                if(measure_split) {reply_merge_s += MPI_Wtime() - merge_t0;}
             }
             /* This read follows the final merge kernel on the default stream;
              * retain the existing synchronous recovery/error ordering here. */
+            const double flags_t0 = measure_split ? MPI_Wtime() : 0.0;
             mode_d_copy_to_host(host_flags, flags, MODE_D_FLAGS * sizeof(int));
+            if(measure_split) {metadata_d2h_sync_s += MPI_Wtime() - flags_t0;}
             if(host_flags[MODE_D_FLAG_MERGE] && !stop_code) {stop_code = 90001043;}
             if(host_flags[MODE_D_FLAG_WALK] && !stop_code) {stop_code = 90001044; walk_anomaly = host_flags[MODE_D_FLAG_WALK];}
         }
         a_begin = a_end;
         /* the round's end: everyone done, or a stop raised anywhere */
         int local[2] = {(a_begin >= N && locals_done) ? 1 : 0, (stop_code || anomaly_round) ? 0 : 1}, all[2] = {0, 0};
-        const double mpi_t0 = MPI_Wtime();
+        const double mpi_t0 = measure_split ? MPI_Wtime() : 0.0;
         MPI_Allreduce(local, all, 2, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-        mpi_wait_allreduce_s += MPI_Wtime() - mpi_t0;
+        if(measure_split) {round_vote_s += MPI_Wtime() - mpi_t0;}
         if(!all[1]) {stop = 1; L.stopped = 1; break;}
         if(all[0]) {break;}
     }
@@ -8953,17 +8998,14 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
         fflush(stdout);
         endrun(stop_code);
     }
-    g_mode_d_split_cumulative.calls++;
-    g_mode_d_split_cumulative.device_eval_walk += device_eval_walk_s;
-    g_mode_d_split_cumulative.metadata_d2h_sync += metadata_d2h_sync_s;
-    g_mode_d_split_cumulative.mpi_wait_allreduce += mpi_wait_allreduce_s;
-    g_mode_d_split_cumulative.reply_merge += reply_merge_s;
-    if(me == 0 && (g_mode_d_split_cumulative.calls % 100) == 0) {
-        printf("..nlr_split (rank0, cum s, calls=%lld): device eval/walk %.6f, metadata D2H/sync %.6f, MPI wait/Allreduce %.6f, reply merge %.6f\n",
-               g_mode_d_split_cumulative.calls, g_mode_d_split_cumulative.device_eval_walk,
-               g_mode_d_split_cumulative.metadata_d2h_sync, g_mode_d_split_cumulative.mpi_wait_allreduce,
-               g_mode_d_split_cumulative.reply_merge);
-        fflush(stdout);
+    if(measure_split) {
+        g_nlr_split.total_rounds += round;
+        g_nlr_split.eval_walk_s += device_eval_walk_s;
+        g_nlr_split.meta_d2h_s += metadata_d2h_sync_s;
+        g_nlr_split.progress_s += progress_s;
+        g_nlr_split.round_vote_s += round_vote_s;
+        g_nlr_split.alltoall_s += alltoall_s;
+        g_nlr_split.merge_s += reply_merge_s;
     }
     return stop != 0;
 }
@@ -11050,6 +11092,9 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
             /* (a) Mode B only (Mode A hard-stubbed at outer entry).
              * Helpers are collective on remote — must be
              * entered on every rank regardless of local n_compacted. */
+            const bool split_mode_b = (path == DispatchPath::ModeB_HostWalker);
+            const bool measure_split = ThisTask == 0 && (split_mode_b || path == DispatchPath::ModeD_DeviceFused);
+            const double split_t0 = measure_split ? MPI_Wtime() : 0.0;
             switch (path) {
                 case DispatchPath::ModeB_HostWalker: {
                     NlrModeBFixedIterCache *icache = kModeBFixedIterCache ? &mode_b_iter_caches[sg] : nullptr;
@@ -11074,6 +11119,7 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
                     }
                     break;
             }
+            if(measure_split) {nlr_split_record_dispatch(split_mode_b, split_t0);}
         }
 
         /* A stop agreed in this iteration's exchange: every rank leaves the iterations here, before any
@@ -11380,7 +11426,7 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
          * iteration.  Mode D's storage is given back here.  Mode D's context already reads the caller's particle arrays
          * (the arena acquire aliases them, and no ghosts were imported), so Mode B continues from the same state through
          * the same context.  With Mode B switched off the call stays on Mode D, as it was routed. */
-        if (path == DispatchPath::ModeD_DeviceFused && !nlr_mode_d_continues_device(busiest_rank_actives) &&
+        if (path == DispatchPath::ModeD_DeviceFused && busiest_rank_actives < nlr_mode_d_cont_rank_bound() &&
             nlr_mode_b_switched_on<Spec>()) {
             bool deferred_ok = false;
             if constexpr (nlr_mode_d_iterates_on_device_v<Spec> && nlr_spec_has_device_iterative_writeback_v<Spec>) {
