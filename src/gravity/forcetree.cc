@@ -3040,15 +3040,19 @@ static void let_read_foreign_node_from_soa_with_tables(
     const int foreign_slot = no - (tree_base + MaxNodes);
     const long soa_slot = (long) no - tree_base;
     const int soa_cap = gpu_gravity_tree_capacity();
+    if(n_out) {memset(n_out, 0, sizeof(struct NODE));}
+    if(e_out) {memset(e_out, 0, sizeof(struct extNODE));}
+    if(tag_out) {*tag_out = 0;}
+    if(type_out) {*type_out = -1;}
+    if(zeta_out) {*zeta_out = 0;}
+    if(soft_out) {*soft_out = 0;}
     if(!soa || !n_out || !e_out || !tag_out || !type_out || !zeta_out || !soft_out
        || !soa->center || !soa->len || !soa->s || !soa->mass || !soa->sibling || !soa->nextnode
        || !soa->father || !soa->bitflags || !soa->maxsoft || !soa->N_part || !soa->node_vs
        || !soa->vmax || !soa->hmax || !soa->divVmax || !soa->node_ti || !soa->foreign_leaf_tag
        || !soa->foreign_leaf_type || !soa->foreign_leaf_zeta || !soa->foreign_leaf_soft
-       || foreign_slot < 0 || foreign_slot >= soa->foreign_leaf_cap
-       || soa_slot < MaxNodes || soa_slot >= soa_cap || soa_slot >= soa->nnodes) {endrun(90001055); return;}
-
-    memset(n_out, 0, sizeof(struct NODE)); memset(e_out, 0, sizeof(struct extNODE));
+       || foreign_slot < 0 || foreign_slot >= soa->foreign_leaf_cap || foreign_slot >= Numforeignnodes
+       || soa_slot < MaxNodes || soa_slot >= soa_cap) {endrun(90001055); return;}
     n_out->center = soa->center[soa_slot]; n_out->len = soa->len[soa_slot];
     n_out->u.d.s = Vec3<MyFloat>{(MyFloat)soa->s[soa_slot][0], (MyFloat)soa->s[soa_slot][1], (MyFloat)soa->s[soa_slot][2]};
     n_out->u.d.mass = (MyFloat)soa->mass[soa_slot]; n_out->u.d.bitflags = soa->bitflags[soa_slot];
