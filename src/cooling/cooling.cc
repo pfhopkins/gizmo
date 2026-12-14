@@ -8001,6 +8001,7 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                 if(defer_boundary_publish) {
                     hydro_substep_cached_launch_slice(exec, n_int_now, g_kick_dev_int_rows, levels_now,
                                                       pipeline.geom, pipeline.geom_pairs);
+                    if(n_int_now >= 65536) {ghost_refresh_stride_plan_progress_async();}
                 }
 #endif
                 transport_substep_kick_launch_slice(
@@ -8010,6 +8011,7 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                     cells_slots, levels_now, sub_frac, use_levels, k_update_cells,
                     defer_boundary_publish ? kexp_buf : nullptr,
                     defer_boundary_publish ? n_exp_now : 0);
+                if(n_int_now >= 65536) {ghost_refresh_stride_plan_progress_async();}
             } catch(...) {
                 try { exec.fence(g_tsub_kick_err_recover_lbl); }
                 catch(...) {

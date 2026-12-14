@@ -93,6 +93,9 @@ extern void transport_substep_kick_hbm_ensure_host_export(void);
 #include "../mesh/ghost_writeback.h"
 #include "../mesh/ghost_writeback_ops.h"
 
+static unsigned long long g_tsub_diag_topo_calls = 0;
+static unsigned long long g_tsub_diag_topo_smooth_rounds = 0;
+
 /* The first sub-step's pair evaluation can raise wake-ups on neighbours that are ghost
    copies; their owners take the largest, as after the hydro pass. */
 GHOST_WRITEBACK_BUNDLE_BEGIN(transport_substep)
@@ -442,6 +445,7 @@ static void transport_level_assign(void);   /* per-cell sub-step levels: below *
 #endif
 void transport_subcycle_prepare_topology(void)
 {
+    g_tsub_diag_topo_calls++;
     cpu_charge(CPU_MISC, measure_time());
     g_substep_ghosts_compact_only = 0;
     g_transport_pair_starts.clear();
@@ -467,6 +471,7 @@ void transport_subcycle_prepare_topology(void)
 
 void transport_subcycle_finish_topology(void)
 {
+    ghost_refresh_stride_plan_print_diag(g_tsub_diag_topo_calls, g_tsub_diag_topo_smooth_rounds);
     g_transport_pair_starts.clear();
     hydro_substep_dev_cache_clear_uploaded_csr();
     gizmo_sym_neighbor_list_free();
@@ -1473,6 +1478,7 @@ static void transport_level_assign(void)
     int strides_ok = transport_level_ghost_send(&stride_record), converged = 0;
     int *next_stride = (!gpu_levels && n_rows > 0) ? (int *)malloc((size_t)n_rows * sizeof(int)) : NULL;
     for(int pass = 0; pass < 32 && strides_ok; pass++) {
+        g_tsub_diag_topo_smooth_rounds++;
         int changed = 0;
         const int stride_len = (int)g_level_slot_stride.size();
         const int *stride_ro = g_level_slot_stride.data();
@@ -1670,8 +1676,10 @@ static void transport_level_assign(void)
             if(grad_rb > max_rb) {max_rb = grad_rb;}
 #endif
             if(max_rb > 0) {
-                ghost_refresh_stride_plan_build(g_level_slot_stride.data(), (int)g_level_slot_stride.size(),
-                                                n_classes, max_rb);
+                if(ghost_refresh_stride_plan_build(g_level_slot_stride.data(), (int)g_level_slot_stride.size(),
+                                                   n_classes, max_rb)) {
+                    ghost_refresh_stride_plan_preupload_device();
+                }
             }
         }
 #endif
