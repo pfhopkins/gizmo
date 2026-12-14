@@ -5,7 +5,8 @@ no gravity; the half x < 80 pc at n = rho / m_p = 7.5 cm^-3 (optically thick for
 Eight stars 80 pc apart: four on their main sequence of at least 2 Msun (20 Msun at Z = 0.3 in each half, dust-to-gas ratio at its cap of
 10; 8 Msun and 40 Msun at Z = 0.014 and 0.006, dust-to-gas ratio Z / 0.02) and four that do not push: 1.5 Msun (below 2 Msun), 3 Msun
 before its main sequence, 20 Msun after its death, and a Type-4 particle without a single-star record. Checked:
-- the total momentum (gas and stars) stays zero, and around each star the kicks and the star's recoil sum to zero;
+- the total momentum (gas and stars) stays zero, around each star the kicks and the star's recoil sum to zero, and a radiating star
+  stays at rest (each kick is r_hat minus the kernel-weighted mean r_hat, so the kicks cancel among themselves);
 - between the snapshots at T/2 and T (a whole-step lag of the first injection cancels) each radiating star gives the gas in its kernel
   Sum m |dv| = Integral L_abs (1 + tau_IR) dt / c, with L_abs = Sum_b (1 - exp(-sigma_b DGR N_H)) L_b over the FUV (6-13.6 eV),
   NUV (3.4-6 eV) and optical (0.4-3.4 eV) table bands (sigma = 2.0, 1.3, 0.5e-21 cm^2), at most L_bol, tau_IR = 5 cm^2/g DGR Sigma,
@@ -37,9 +38,9 @@ A = 0.01                                                # cell spacing [kpc]; a 
 REGION = 3.5 * A
 COLS = ["log_L_FUV_total", "log_L_FUV_M1", "log_L_NUV", "log_L_OPT_NIR", "log_L_bol"]
 # (id, drawn mass [Msun], birth Z, class, table age at t = 0 [yr] or the rule for it, slot [cells], offset [cells])
-STARS = [(2001, 20.0, 0.3, "on", 3.0e6, (4, 4, 4), (0.31, -0.17, 0.23)), (2003, 8.0, 0.014, "on", 1.0e7, (4, 12, 4), (-0.27, 0.12, 0.36)),
+STARS = [(2001, 20.0, 0.3, "on", 3.0e6, (4, 4, 4), (-0.18, 0.21, 0.43)), (2003, 8.0, 0.014, "on", 1.0e7, (4, 12, 4), (-0.34, 0.18, -0.2)),
          (2005, 1.5, 0.014, "light", 1.0e8, (4, 4, 12), (0.19, 0.41, -0.22)), (2006, 3.0, 0.014, "pre", "half of t_PMS before", (4, 12, 12), (-0.38, -0.29, 0.14)),
-         (2002, 20.0, 0.3, "on", 3.0e6, (12, 4, 4), (0.22, 0.33, -0.41)), (2004, 40.0, 0.006, "on", 1.0e6, (12, 12, 4), (-0.14, -0.36, 0.28)),
+         (2002, 20.0, 0.3, "on", 3.0e6, (12, 4, 4), (0.2, -0.18, -0.34)), (2004, 40.0, 0.006, "on", 1.0e6, (12, 12, 4), (-0.28, 0.1, 0.03)),
          (2007, 20.0, 0.014, "dead", "1e5 yr after its lifetime", (12, 4, 12), (0.43, 0.18, 0.09)), (999, 0.0, 0.0, "none", None, (12, 12, 12), (-0.21, 0.27, -0.33))]
 
 
@@ -161,6 +162,10 @@ def test_momentum_conserved(run):
         p = np.sum(d["gm"][sel, None] * d["gv"][sel], axis=0) + d["sm"][k] * d["sv"][k]
         pa = np.sum(d["gm"][sel] * np.linalg.norm(d["gv"][sel], axis=1))
         assert np.linalg.norm(p) <= 1e-10 * max(pa, 1e-300), f"MOMENTUM NOT CONSERVED around star {s['id']}: {np.linalg.norm(p):.3e} against {pa:.3e}"
+        if s["cls"] == "on":   # the kicks are r_hat minus their weighted mean, so they cancel and the star keeps still (its gas is not on one ray)
+            ps = d["sm"][k] * np.linalg.norm(d["sv"][k])
+            print(f"RESULT star {s['id']}: momentum of the star {ps:.3e} against Sum m|v| {pa:.3e}")
+            assert ps <= 1e-10 * pa, f"STAR RECOILS: star {s['id']} {ps:.3e} against {pa:.3e}"
 
 
 def test_push_from_tables(run):
@@ -177,7 +182,7 @@ def test_push_from_tables(run):
         v1, v2 = np.linalg.norm(d1["gv"], axis=1), np.linalg.norm(d2["gv"], axis=1)
         kicked = sel & (v2 > 0)
         h_lo, h_hi = r[kicked].max(), r[sel & (v2 == 0)].min()
-        assert kicked.sum() >= 32 and h_lo < h_hi and h_hi / h_lo - 1 < 0.03, f"SET-UP: star {s['id']}: {kicked.sum()} cells kicked, kernel between {h_lo} and {h_hi}"
+        assert kicked.sum() >= 32 and h_lo < h_hi and h_hi / h_lo - 1 < 0.02, f"SET-UP: star {s['id']}: {kicked.sum()} cells kicked, kernel between {h_lo} and {h_hi}"
         p = math.fsum(d2["gm"][kicked] * (v2[kicked] - v1[kicked])) * UM * UV
         rho = d2["rho"][k] * UM / UL ** 3
         ts = np.linspace(d1["t"], d2["t"], 9); w = np.array([1, 4, 2, 4, 2, 4, 2, 4, 1]) * (d2["t"] - d1["t"]) * UT / 24.0
