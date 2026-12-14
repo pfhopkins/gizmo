@@ -149,6 +149,41 @@ gpu_node_drift_apply(struct NODE *Nodes_uvm, struct extNODE *Extnodes_uvm, int n
     return invalid;   /* nonzero: the node's kernel-length bounds were set to the ceiling, and must be reported */
 }
 
+#if LET_FOREIGN_NODES_DEVICE_RESIDENT
+static KOKKOS_INLINE_FUNCTION int gpu_foreign_node_drift_in_mirror(const struct gpu_gravity_tree_soa_t &m, long k,
+                                                                    integertime ti_target, const struct DriftKickTableView *view,
+                                                                    int refresh_all, double max_kernel_radius)
+{
+    const int current = (m.node_ti[k] == ti_target);
+    if(current && !refresh_all) {return 0;}
+    double dt_drift = 0, dt_widen = 0;
+    if(!current) {
+        const double dilation = node_timestep_dilation_factor_at(Vec3<double>{(double)m.s[k][0], (double)m.s[k][1], (double)m.s[k][2]});
+        node_motion_intervals(m.node_ti[k], ti_target, dilation, view, dt_drift, dt_widen);
+    }
+    node_motion_prediction n;
+    for(int j = 0; j < 3; j++) {n.s_[j] = (MyFloat)m.s[k][j]; n.vs_[j] = (MyFloat)m.node_vs[k][j]; n.dp_[j] = 0;}
+    n.len_ = m.len[k]; n.mass_ = (double)m.mass[k]; n.vmax_ = (double)m.vmax[k];
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+    for(int j = 0; j < 3; j++) {n.rt_s_[j] = (MyFloat)m.rt_source_lum_s[k][j]; n.rt_vs_[j] = (MyFloat)m.rt_source_lum_vs[k][j]; n.rt_dp_[j] = 0;}
+    n.lum_tot_ = 0; for(int b = 0; b < N_RT_FREQ_BINS; b++) {n.lum_tot_ += (double)m.stellar_lum[k * N_RT_FREQ_BINS + b];}
+#endif
+    unsigned int flags = m.bitflags[k];
+    if(!current && (flags & (1u << BITFLAG_NODEHASBEENKICKED))) {node_motion_fold_kick(n); flags &= ~(1u << BITFLAG_NODEHASBEENKICKED);}
+    node_motion_advance(n, dt_drift, dt_widen);
+    struct extNODE e; memset(&e, 0, sizeof(e)); e.hmax = (MyFloat)m.hmax[k]; e.divVmax = (MyFloat)m.divVmax[k];
+    const int bad = node_hmax_drift(e, dt_widen, max_kernel_radius);
+    m.s[k] = {(MyGravFloat)n.s_[0], (MyGravFloat)n.s_[1], (MyGravFloat)n.s_[2]};
+    m.node_vs[k] = {(MyGravFloat)n.vs_[0], (MyGravFloat)n.vs_[1], (MyGravFloat)n.vs_[2]};
+    m.len[k] = n.len_; m.node_ti[k] = ti_target; m.hmax[k] = (MyGravFloat)((e.hmax < 1.e30) ? (double)e.hmax : 1.e30); m.bitflags[k] = flags;
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+    m.rt_source_lum_s[k] = {(MyGravFloat)n.rt_s_[0], (MyGravFloat)n.rt_s_[1], (MyGravFloat)n.rt_s_[2]};
+    m.rt_source_lum_vs[k] = {(MyGravFloat)n.rt_vs_[0], (MyGravFloat)n.rt_vs_[1], (MyGravFloat)n.rt_vs_[2]};
+#endif
+    return bad;
+}
+#endif
+
 /* Publish one node's mirror.  Plain copies from the AoS, never monotone clamps: the moment
  * refresh copies several of these fields BACK into the AoS, so a mirror value that could ever
  * exceed its AoS source would be copied back and inflate it. */
@@ -252,16 +287,37 @@ extern "C" int gpu_force_drift_nodes_ex(integertime time1, int refresh_mirrors_a
     const struct gpu_node_mirror_ptrs_t mirror = gpu_node_mirror_ptrs(soa);
     const double max_kernel_radius = (double) All.MaxKernelRadius;
 
+#if LET_FOREIGN_NODES_DEVICE_RESIDENT
+    const int foreign_in_mirror_only = (n_foreign_nodes > 0 && let_foreign_aos_is_lazy() && gpu_tree_uses_staged_aos_writeback());
+#else
+    const int foreign_in_mirror_only = 0;
+#endif
+#if LET_FOREIGN_NODES_DEVICE_RESIDENT
+    if(foreign_in_mirror_only) {
+        int *bad = node_bound_invalid_flag();
+        if(!bad) {return 1;}
+        const struct gpu_gravity_tree_soa_t m = *soa;
+        const long max_nodes_l = (long)MaxNodes;
+        Kokkos::parallel_for("gpu_force_drift_foreign_in_mirror", n_foreign_nodes, KOKKOS_LAMBDA(int slot) {
+            if(gpu_foreign_node_drift_in_mirror(m, max_nodes_l + slot, ti_target, &table_view, refresh_all, max_kernel_radius))
+                Kokkos::atomic_store(bad, 1);
+        });
+        Kokkos::fence();
+        node_bound_invalid_report(bad, "gpu_force_drift_foreign_in_mirror");
+    }
+#endif
+
 #if !defined(GPU_TREE_NODE_ARRAYS_PLACEMENT) || (GPU_TREE_NODE_ARRAYS_PLACEMENT != 2)
     /* Host-resident AoS path (e.g. Frontier MI250X over 36 GB/s IF): drift Nodes[]/Extnodes[]
      * in-place on host OpenMP and stream write-only mirror stores into the SoA, avoiding bulk
      * H2D prefetch/migration of hundreds of MB of AoS pages that host walks would fault back. */
     {
         int bound_invalid_host = 0;
+        const int n_host_nodes = foreign_in_mirror_only ? n_local_nodes : n_nodes;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(|:bound_invalid_host) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_nodes))
+#pragma omp parallel for schedule(static) reduction(|:bound_invalid_host) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_host_nodes))
 #endif
-        for(int kk = 0; kk < n_nodes; kk++) {
+        for(int kk = 0; kk < n_host_nodes; kk++) {
             const int k  = (kk < n_local_nodes) ? kk : (maxNodes_snap + (kk - n_local_nodes));
             const int no = tree_base + k;
             const bool node_already_current = (Nodes_uvm[no].Ti_current == ti_target);
@@ -569,6 +625,12 @@ extern "C" int gpu_node_dirty_bring_gravity_current(integertime time1)
             if(gpu_device_node_list_bring_current(dirty_list_shared_, n, v.base, v.cap, time1) != 0) {return 1;}
             mode_b_host_tree_sync_nodes_from_device(dirty_list_shared_, n, v.list);
         } else {
+            if(let_foreign_aos_is_lazy()) {
+                const int lo = All.TreeNodeIndexBase + MaxNodes;
+                for(int i = 0; i < n; i++) {
+                    if(v.list[i] >= lo && v.list[i] < lo + Numforeignnodes) {let_ensure_foreign_aos_materialized(); break;}
+                }
+            }
             /* The host now writes node records and mirror slots a kernel launched earlier may still
              * be writing; the device must be idle first. */
             Kokkos::fence();

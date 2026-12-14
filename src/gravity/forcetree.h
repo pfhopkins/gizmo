@@ -7,6 +7,17 @@
 #else
 #define INLINE_FUNC
 #endif
+
+/* Foreign LET nodes may remain in the GPU mirror until a host reader asks for
+ * them.  This macro is deliberately identical in host and GPU translation
+ * units; backend eligibility is checked at runtime in the GPU TU. */
+#if !defined(GRAVITY_MIXED_PRECISION) && !defined(HERMITE_FOREIGN_SOURCE_TABLE) \
+    && !defined(GPU_TREE_PASSES_ON_DEVICE) \
+    && (!defined(GPU_TREE_NODE_ARRAYS_PLACEMENT) || (GPU_TREE_NODE_ARRAYS_PLACEMENT != 2))
+#define LET_FOREIGN_NODES_DEVICE_RESIDENT 1
+#else
+#define LET_FOREIGN_NODES_DEVICE_RESIDENT 0
+#endif
 #endif
 
 /*!
@@ -85,6 +96,10 @@ void force_drift_node(int no, integertime time1);
  *  the dynamic tree update routes on its own count and guard in force_update_tree. */
 int gravity_walk_route_to_host(long long n_local_active);
 int gravity_walk_route_to_host_ex(const int *idx_list, long long n_local_active);
+int let_foreign_aos_is_lazy(void);
+void let_ensure_foreign_aos_materialized(void);
+unsigned long long let_foreign_aos_mat_count(void);
+void let_release_foreign_receive_buffer(void);
 
 /*! Time at which a host lazy node drift was last actually performed on this rank
  *  (-1 = never). The device node-drift sweep skips nodes already at its target time, so

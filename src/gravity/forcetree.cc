@@ -383,6 +383,8 @@ static void force_refresh_hmax_per_type_host(int Numnodestree, int skip_internal
  * SSOT in this TU; force_update_hmax (forcetree_update.cc) bumps the hmax one
  * via force_bump_hmax_refresh_generation(). */
 static long g_force_treebuild_generation = 0;
+static double g_pub_pseudo_s = 0, g_pub_allred_s = 0, g_pub_scatter_s = 0, g_pub_fin_s = 0;
+static double g_pub_resum_s = 0, g_pub_shadow_s = 0, g_pub_modeb_s = 0, g_pub_srm_s = 0;
 static long g_force_hmax_refresh_generation = 0;
 long force_treebuild_generation(void)        { return g_force_treebuild_generation; }
 long force_hmax_refresh_generation(void)      { return g_force_hmax_refresh_generation; }
@@ -805,7 +807,9 @@ let_build_attempt:
 #endif
     gpu_topology_build_release_leaf_chain();
     const double t_pub = my_second();
+    double t_pub_part = my_second();
     int pseudo_status = force_exchange_pseudodata_complete();
+    g_pub_pseudo_s += timediff(t_pub_part, my_second());
 
     /* Classify globally (worst status wins). A send-buffer malloc failure
      * (LET_PACK_OOM), a malformed exchange (LET_UNPACK_INTERNAL), or a pseudodata
@@ -830,7 +834,9 @@ let_build_attempt:
 #else
     for(int k = 4; k < 11; k++) {flags_local[k] = 0;}
 #endif
+    t_pub_part = my_second();
     MPI_Allreduce(flags_local, flags_any, 11, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+    g_pub_allred_s += timediff(t_pub_part, my_second());
     int overflow_any = (int) flags_any[0], hardfail_any = (int) flags_any[1], not_whole_tree_any = (int) flags_any[2];
     long long need_max = flags_any[3];
 
@@ -902,13 +908,19 @@ let_build_attempt:
         /* Success: foreign moments complete. Scatter AoS→SoA, finalize LET
          * completeness, then re-sum ancestor topnode moments. */
         int pseudo_ok = 1;
+        t_pub_part = my_second();
         if(gpu_scatter_pseudo_to_soa() != 0)    {endrun(90000073); pseudo_ok = 0;}
+        g_pub_scatter_s += timediff(t_pub_part, my_second());
         if(pseudo_ok) {
 #ifdef TREE_IMPORTS_FOREIGN_SUBTREES
+            t_pub_part = my_second();
             let_finalize_unredirected_foreign_topleaves();
             if(gizmo_controlled_stop_local_reason() != NULL) {pseudo_ok = 0;}
+            g_pub_fin_s += timediff(t_pub_part, my_second());
 #endif
+            t_pub_part = my_second();
             if(pseudo_ok && gpu_topnode_moment_resum() != 0) {endrun(90000074); pseudo_ok = 0;}
+            g_pub_resum_s += timediff(t_pub_part, my_second());
         }
         /* Tree-integrity invariant (runs before publishing tree generation/validity).
            The root node's count is re-accumulated across foreign domains above, so after
@@ -934,12 +946,18 @@ let_build_attempt:
          * collective pre-publish stop poll so any host OOM drains cleanly before
          * publishing generation, reach map, or topology validity to callers. */
         if(pseudo_ok && !gizmo_controlled_stop_local_reason()) {
+            t_pub_part = my_second();
             force_kick_top_shadow_on_treebuild();
+            g_pub_shadow_s += timediff(t_pub_part, my_second());
         }
         gizmo_exit_bad_stop_if_requested("treebuild:before_publish");
         g_force_treebuild_generation++;   /* topology + Father[] + node structure changed: before the map build, which reads the top-leaf map cached per generation */
-        if(!not_whole_tree_any && pseudo_ok) {mode_b_host_tree_build();}
+        if(!not_whole_tree_any && pseudo_ok) {
+            t_pub_part = my_second(); mode_b_host_tree_build(); g_pub_modeb_s += timediff(t_pub_part, my_second());
+        }
+        t_pub_part = my_second();
         source_reach_map_build(!not_whole_tree_any && pseudo_ok);   /* closes the prior tree's gate account and arms the deferred post-density build */
+        g_pub_srm_s += timediff(t_pub_part, my_second());
         pub_s += timediff(t_pub, my_second());
 #ifdef TREE_IMPORTS_FOREIGN_SUBTREES
         if(building_gravity_tree && !not_whole_tree_any)
@@ -1005,6 +1023,9 @@ let_build_attempt:
         printf(" ..Tree non-LET phases (rank0, s): single %.3f gpu_fin %.3f aos_hmax %.3f pub %.3f; cum: %.2f %.2f %.2f %.2f\n",
                host_topo_s, gpu_fin_s, aos_hmax_s, pub_s,
                tree_phase_cum[0], tree_phase_cum[1], tree_phase_cum[2], tree_phase_cum[3]);
+        printf(" ..Tree pub split (rank0, cum s): pseudo %.2f allred %.2f scatter %.2f fin %.2f resum %.2f shadow %.2f modeb %.2f srm %.2f | lazy_mat=%llu\n",
+               g_pub_pseudo_s, g_pub_allred_s, g_pub_scatter_s, g_pub_fin_s, g_pub_resum_s,
+               g_pub_shadow_s, g_pub_modeb_s, g_pub_srm_s, let_foreign_aos_mat_count());
         fflush(stdout);
     }
     return Numnodestree;
@@ -4141,6 +4162,7 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
  */
 int force_treeevaluate_ewald_correction(int target, int *exportflag, int *exportnodecount, int *exportindex)
 {
+    let_ensure_foreign_aos_materialized();
     struct NODE *nop = 0;
     int signx, signy, signz, nexp, openflag, task, no, cost;
     double mass, r2, u;   /* u: scratch in the periodic-boundary shortcut; interp locals now in the SSOT helper */
@@ -4415,6 +4437,7 @@ int force_treeevaluate_ewald_correction(int target, int *exportflag, int *export
  * potential-derived logic). */
 int subfind_force_treeevaluate_potential(int target)
 {
+    let_ensure_foreign_aos_materialized();
     struct NODE *nop = 0;
     MyDouble pot = 0;
     int no = All.TreeNodeIndexBase;    /* root node */
@@ -5436,6 +5459,7 @@ void force_tree_retire_for_repartition(void)
 
 void force_treefree(void)
 {
+    let_release_foreign_receive_buffer();
     source_reach_map_invalidate();   /* the map describes the tree being freed */
     mode_b_host_tree_free();         /* release host-DRAM Mode-B mirror on full tree teardown */
     force_toptree_skel_cache_release();

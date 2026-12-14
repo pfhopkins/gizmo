@@ -1963,6 +1963,7 @@ struct TreeRearrangeBatch {
     void flush()
     {
         if(slots.empty()) {return;}
+        let_ensure_foreign_aos_materialized();
         if(!Nextnode || !Nodes_base) {slots.clear(); return;}
 
         std::vector<MapPair> active;

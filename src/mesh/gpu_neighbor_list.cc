@@ -107,13 +107,21 @@ struct GxSenderMirror {
 };
 struct GxSenderWorkspace {
     gx_query_t *queries_d = nullptr;
-    int *env_count_d = nullptr, *anomaly_d = nullptr, *fallback_cnt_d = nullptr;
+    int *env_count_d = nullptr, *status_d = nullptr;
     unsigned char *fallback_d = nullptr;
     int64_t *env_offsets_d = nullptr;
     gx_export_envelope_t *envelopes_d = nullptr;
     int *envelope_peer_d = nullptr;
     int cap_queries = 0;
     int64_t cap_envelopes = 0;
+    gx_query_t *queries_pin = nullptr;
+    int queries_pin_cap = 0;
+    int *status_pin = nullptr;
+    gx_export_envelope_t *envelopes_pin = nullptr;
+    int *envelope_peer_pin = nullptr;
+    int64_t envelopes_pin_cap = 0;
+    unsigned char *fallback_pin = nullptr;
+    int fallback_pin_cap = 0;
     GxSenderMirror mirror{};
 };
 static GxSenderWorkspace g_gx_sender_ws;
@@ -137,11 +145,15 @@ static void gx_sender_workspace_release()
     gx_sender_free_ptr(g_gx_sender_ws.queries_d);
     gx_sender_free_ptr(g_gx_sender_ws.env_count_d);
     gx_sender_free_ptr(g_gx_sender_ws.fallback_d);
-    gx_sender_free_ptr(g_gx_sender_ws.fallback_cnt_d);
-    gx_sender_free_ptr(g_gx_sender_ws.anomaly_d);
+    gx_sender_free_ptr(g_gx_sender_ws.status_d);
     gx_sender_free_ptr(g_gx_sender_ws.env_offsets_d);
     gx_sender_free_ptr(g_gx_sender_ws.envelopes_d);
     gx_sender_free_ptr(g_gx_sender_ws.envelope_peer_d);
+    gizmo_gpu_free_pinned_host(g_gx_sender_ws.queries_pin);
+    gizmo_gpu_free_pinned_host(g_gx_sender_ws.status_pin);
+    gizmo_gpu_free_pinned_host(g_gx_sender_ws.envelopes_pin);
+    gizmo_gpu_free_pinned_host(g_gx_sender_ws.envelope_peer_pin);
+    gizmo_gpu_free_pinned_host(g_gx_sender_ws.fallback_pin);
     g_gx_sender_ws = GxSenderWorkspace{};
 }
 
@@ -791,29 +803,47 @@ int gx_device_sender_walk(const struct gx_query_t *h_queries, int n_queries,
         gx_sender_free_ptr(g_gx_sender_ws.queries_d); g_gx_sender_ws.queries_d = nullptr;
         gx_sender_free_ptr(g_gx_sender_ws.env_count_d); g_gx_sender_ws.env_count_d = nullptr;
         gx_sender_free_ptr(g_gx_sender_ws.fallback_d); g_gx_sender_ws.fallback_d = nullptr;
-        gx_sender_free_ptr(g_gx_sender_ws.fallback_cnt_d); g_gx_sender_ws.fallback_cnt_d = nullptr;
-        gx_sender_free_ptr(g_gx_sender_ws.anomaly_d); g_gx_sender_ws.anomaly_d = nullptr;
+        gx_sender_free_ptr(g_gx_sender_ws.status_d); g_gx_sender_ws.status_d = nullptr;
         gx_sender_free_ptr(g_gx_sender_ws.env_offsets_d); g_gx_sender_ws.env_offsets_d = nullptr;
         g_gx_sender_ws.cap_queries = 0;
         g_gx_sender_ws.queries_d = (gx_query_t*)gizmo_gpu_alloc_device((size_t)n_queries * sizeof(gx_query_t), "gx_sender_queries");
         g_gx_sender_ws.env_count_d = (int*)gizmo_gpu_alloc_device((size_t)n_queries * sizeof(int), "gx_sender_env_counts");
         g_gx_sender_ws.fallback_d = (unsigned char*)gizmo_gpu_alloc_device((size_t)n_queries, "gx_sender_fallback_flags");
-        g_gx_sender_ws.fallback_cnt_d = (int*)gizmo_gpu_alloc_device(sizeof(int), "gx_sender_fallback_cnt");
-        g_gx_sender_ws.anomaly_d = (int*)gizmo_gpu_alloc_device(sizeof(int), "gx_sender_anomaly");
+        g_gx_sender_ws.status_d = (int*)gizmo_gpu_alloc_device(3 * sizeof(int), "gx_sender_status");
         g_gx_sender_ws.env_offsets_d = (int64_t*)gizmo_gpu_alloc_device((size_t)(n_queries + 1) * sizeof(int64_t), "gx_sender_offsets");
         if(!g_gx_sender_ws.queries_d || !g_gx_sender_ws.env_count_d || !g_gx_sender_ws.fallback_d ||
-           !g_gx_sender_ws.fallback_cnt_d || !g_gx_sender_ws.anomaly_d || !g_gx_sender_ws.env_offsets_d) {
+           !g_gx_sender_ws.status_d || !g_gx_sender_ws.env_offsets_d) {
             return GX_SENDER_DECLINED;
         }
         g_gx_sender_ws.cap_queries = n_queries;
     }
-    if(!gizmo_gpu_copy_to_device_staged(g_gx_sender_ws.queries_d, h_queries, (size_t)n_queries * sizeof(gx_query_t))) {
+    const size_t query_bytes = (size_t)n_queries * sizeof(gx_query_t);
+    const size_t query_pin_limit = 64u * 1024u * 1024u;
+    bool pinned_io = g_gx_sender_ws.status_pin != nullptr;
+    if(query_bytes <= query_pin_limit && g_gx_sender_ws.queries_pin_cap < n_queries) {
+        gizmo_gpu_free_pinned_host(g_gx_sender_ws.queries_pin);
+        g_gx_sender_ws.queries_pin = (gx_query_t*)gizmo_gpu_alloc_pinned_host(query_bytes, "gx_sender_queries_pin");
+        g_gx_sender_ws.queries_pin_cap = g_gx_sender_ws.queries_pin ? n_queries : 0;
+    }
+    if(!g_gx_sender_ws.status_pin)
+        g_gx_sender_ws.status_pin = (int*)gizmo_gpu_alloc_pinned_host(3 * sizeof(int), "gx_sender_status_pin");
+    pinned_io = g_gx_sender_ws.status_pin != nullptr;
+    if(g_gx_sender_ws.queries_pin && query_bytes <= query_pin_limit) {
+        const long npieces = (long)((query_bytes + 65535u) / 65536u);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(npieces > 1)
+#endif
+        for(long q = 0; q < npieces; q++) {
+            const size_t a = (size_t)q * 65536u;
+            const size_t m = (query_bytes - a < 65536u) ? query_bytes - a : 65536u;
+            memcpy((unsigned char*)g_gx_sender_ws.queries_pin + a, (const unsigned char*)h_queries + a, m);
+        }
+    } else if(!gizmo_gpu_copy_to_device_staged(g_gx_sender_ws.queries_d, h_queries, query_bytes)) {
         return GX_SENDER_DECLINED;
     }
-    int z = 0;
-    if(!gizmo_gpu_copy_to_device_staged(g_gx_sender_ws.anomaly_d, &z, sizeof(int)) ||
-       !gizmo_gpu_copy_to_device_staged(g_gx_sender_ws.fallback_cnt_d, &z, sizeof(int))) {
-        return GX_SENDER_DECLINED;
+    if(!pinned_io) {
+        int status_zero[2] = {0, 0};
+        if(!gizmo_gpu_copy_to_device_staged(g_gx_sender_ws.status_d, status_zero, 2 * sizeof(int))) return GX_SENDER_DECLINED;
     }
     const int team_size = 64;
     const int n_teams = (n_queries + team_size - 1) / team_size;
@@ -827,9 +857,19 @@ int gx_device_sender_walk(const struct gx_query_t *h_queries, int n_queries,
     gx_query_t *qd = g_gx_sender_ws.queries_d;
     int *ecd = g_gx_sender_ws.env_count_d;
     unsigned char *fbd = g_gx_sender_ws.fallback_d;
-    int *fbcntd = g_gx_sender_ws.fallback_cnt_d;
-    int *anomd = g_gx_sender_ws.anomaly_d;
+    int *statusd = g_gx_sender_ws.status_d;
     int64_t *offd = g_gx_sender_ws.env_offsets_d;
+    Exec exec;
+    using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+    Kokkos::View<gx_query_t *, GIZMO_KOKKOS_DEVICE_SPACE, Unm> qdv(qd, (size_t)n_queries);
+    if(pinned_io) {
+        Kokkos::View<const gx_query_t *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm> qhv(g_gx_sender_ws.queries_pin, (size_t)n_queries);
+        Kokkos::View<const int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm> shv(g_gx_sender_ws.status_pin, 2);
+        Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Unm> status2dv(statusd, 2);
+        g_gx_sender_ws.status_pin[0] = 0; g_gx_sender_ws.status_pin[1] = 0;
+        if(g_gx_sender_ws.queries_pin && query_bytes <= query_pin_limit) Kokkos::deep_copy(exec, qdv, qhv);
+        Kokkos::deep_copy(exec, status2dv, shv);
+    }
     auto policy = Kokkos::TeamPolicy<Exec>(n_teams, team_size).set_scratch_size(0, Kokkos::PerTeam(scratch_bytes));
     try {
         Kokkos::parallel_for("gx_sender_count", policy, KOKKOS_LAMBDA(const Kokkos::TeamPolicy<Exec>::member_type &team) {
@@ -844,8 +884,8 @@ int gx_device_sender_walk(const struct gx_query_t *h_queries, int n_queries,
                                leaves, &nl, pairs, &np, self, ntask, &fb, &an);
             ecd[qi] = (fb || an) ? 0 : gx_sender_count_envelopes_for_pairs(pairs, np);
             fbd[qi] = (unsigned char)(fb != 0);
-            if(fb) Kokkos::atomic_inc(fbcntd);
-            if(an) Kokkos::atomic_store(anomd, an);
+            if(fb) Kokkos::atomic_inc(statusd + 1);
+            if(an) Kokkos::atomic_store(statusd, an);
         });
         int64_t total_env = 0;
         Kokkos::parallel_scan("gx_sender_env_scan", Kokkos::RangePolicy<Exec>(0, n_queries),
@@ -853,19 +893,42 @@ int gx_device_sender_walk(const struct gx_query_t *h_queries, int n_queries,
                 if(final) offd[i] = u;
                 u += (int64_t)ecd[i];
             }, total_env);
-        if(gizmo_gpu_check_last_error("gx_sender_count_scan", n_queries) != 0) return GX_SENDER_DECLINED;
-        if(total_env < 0 || total_env > (int64_t)INT_MAX) return GX_SENDER_DECLINED;
+        if(gizmo_gpu_check_last_error("gx_sender_count_scan", n_queries) != 0) {
+            exec.fence("gx_sender_err");
+            return GX_SENDER_DECLINED;
+        }
+        if(total_env < 0 || total_env > (int64_t)INT_MAX) {
+            exec.fence("gx_sender_err");
+            return GX_SENDER_DECLINED;
+        }
         if(total_env > 0) {
             if(g_gx_sender_ws.cap_envelopes < total_env) {
                 gx_sender_free_ptr(g_gx_sender_ws.envelopes_d); g_gx_sender_ws.envelopes_d = nullptr;
                 gx_sender_free_ptr(g_gx_sender_ws.envelope_peer_d); g_gx_sender_ws.envelope_peer_d = nullptr;
-                g_gx_sender_ws.cap_envelopes = 0;
+                gizmo_gpu_free_pinned_host(g_gx_sender_ws.envelopes_pin);
+                gizmo_gpu_free_pinned_host(g_gx_sender_ws.envelope_peer_pin);
+                g_gx_sender_ws.envelopes_pin = nullptr; g_gx_sender_ws.envelope_peer_pin = nullptr;
+                g_gx_sender_ws.envelopes_pin_cap = 0;
                 g_gx_sender_ws.envelopes_d = (gx_export_envelope_t*)gizmo_gpu_alloc_device(
                     (size_t)total_env * sizeof(gx_export_envelope_t), "gx_sender_envelopes");
                 g_gx_sender_ws.envelope_peer_d = (int*)gizmo_gpu_alloc_device(
                     (size_t)total_env * sizeof(int), "gx_sender_envelope_peers");
                 if(!g_gx_sender_ws.envelopes_d || !g_gx_sender_ws.envelope_peer_d) return GX_SENDER_DECLINED;
                 g_gx_sender_ws.cap_envelopes = total_env;
+                const size_t env_bytes = (size_t)total_env * (sizeof(gx_export_envelope_t) + sizeof(int));
+                if(env_bytes <= 128u * 1024u * 1024u) {
+                    g_gx_sender_ws.envelopes_pin = (gx_export_envelope_t*)gizmo_gpu_alloc_pinned_host(
+                        (size_t)total_env * sizeof(gx_export_envelope_t), "gx_sender_envelopes_pin");
+                    g_gx_sender_ws.envelope_peer_pin = (int*)gizmo_gpu_alloc_pinned_host(
+                        (size_t)total_env * sizeof(int), "gx_sender_envelope_peers_pin");
+                    if(g_gx_sender_ws.envelopes_pin && g_gx_sender_ws.envelope_peer_pin)
+                        g_gx_sender_ws.envelopes_pin_cap = total_env;
+                    else {
+                        gizmo_gpu_free_pinned_host(g_gx_sender_ws.envelopes_pin);
+                        gizmo_gpu_free_pinned_host(g_gx_sender_ws.envelope_peer_pin);
+                        g_gx_sender_ws.envelopes_pin = nullptr; g_gx_sender_ws.envelope_peer_pin = nullptr;
+                    }
+                }
             }
             gx_export_envelope_t *envd = g_gx_sender_ws.envelopes_d;
             int *epd = g_gx_sender_ws.envelope_peer_d;
@@ -880,7 +943,7 @@ int gx_device_sender_walk(const struct gx_query_t *h_queries, int n_queries,
                 gx_sender_walk_one(qd[qi], tv, lm, mirror, supply_mask, search_mode,
                                    leaves, &nl, pairs, &np, self, ntask, &fb, &an);
                 if(fb || an) {
-                    if(an) Kokkos::atomic_store(anomd, an);
+                    if(an) Kokkos::atomic_store(statusd, an);
                     return;
                 }
                 int64_t dst = offd[qi];
@@ -903,12 +966,25 @@ int gx_device_sender_walk(const struct gx_query_t *h_queries, int n_queries,
                     k = end;
                 }
             });
-            Kokkos::fence("gx_sender_emit_fence");
-            if(gizmo_gpu_check_last_error("gx_sender_emit", (int)total_env) != 0) return GX_SENDER_DECLINED;
         }
+        if(pinned_io) {
+            Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm> shv(g_gx_sender_ws.status_pin, 2);
+            Kokkos::deep_copy(exec, shv, Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(statusd, 2));
+            if(total_env > 0 && g_gx_sender_ws.envelopes_pin && g_gx_sender_ws.envelope_peer_pin
+               && g_gx_sender_ws.envelopes_pin_cap >= total_env) {
+                Kokkos::deep_copy(exec, Kokkos::View<gx_export_envelope_t *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(g_gx_sender_ws.envelopes_pin, (size_t)total_env),
+                                  Kokkos::View<const gx_export_envelope_t *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(g_gx_sender_ws.envelopes_d, (size_t)total_env));
+                Kokkos::deep_copy(exec, Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(g_gx_sender_ws.envelope_peer_pin, (size_t)total_env),
+                                  Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(g_gx_sender_ws.envelope_peer_d, (size_t)total_env));
+            }
+        }
+        exec.fence("gx_sender_finish");
+        if(gizmo_gpu_check_last_error("gx_sender_emit", (int)total_env) != 0) return GX_SENDER_DECLINED;
         int anomaly = 0, fb_cnt = 0;
-        if(!gizmo_gpu_copy_from_device_staged(&anomaly, g_gx_sender_ws.anomaly_d, sizeof(int)) ||
-           !gizmo_gpu_copy_from_device_staged(&fb_cnt, g_gx_sender_ws.fallback_cnt_d, sizeof(int))) {
+        if(pinned_io) {
+            anomaly = g_gx_sender_ws.status_pin[0]; fb_cnt = g_gx_sender_ws.status_pin[1];
+        } else if(!gizmo_gpu_copy_from_device_staged(&anomaly, g_gx_sender_ws.status_d, sizeof(int)) ||
+                  !gizmo_gpu_copy_from_device_staged(&fb_cnt, g_gx_sender_ws.status_d + 1, sizeof(int))) {
             return GX_SENDER_DECLINED;
         }
         if(anomaly) {out->anomaly = anomaly; return GX_SENDER_FAILED;}
@@ -916,9 +992,23 @@ int gx_device_sender_walk(const struct gx_query_t *h_queries, int n_queries,
         if(fb_cnt > 0) {
             out->fallback = (unsigned char*)malloc((size_t)n_queries);
             if(!out->fallback) return GX_SENDER_DECLINED;
-            if(!gizmo_gpu_copy_from_device_staged(out->fallback, g_gx_sender_ws.fallback_d, (size_t)n_queries)) {
-                gx_device_sender_result_release(out);
-                return GX_SENDER_DECLINED;
+            if(pinned_io) {
+                if((size_t)n_queries * sizeof(unsigned char) <= 64u * 1024u * 1024u &&
+                   g_gx_sender_ws.fallback_pin_cap < n_queries) {
+                    gizmo_gpu_free_pinned_host(g_gx_sender_ws.fallback_pin);
+                    g_gx_sender_ws.fallback_pin = (unsigned char*)gizmo_gpu_alloc_pinned_host((size_t)n_queries, "gx_sender_fallback_pin");
+                    g_gx_sender_ws.fallback_pin_cap = g_gx_sender_ws.fallback_pin ? n_queries : 0;
+                }
+                if(g_gx_sender_ws.fallback_pin && (size_t)n_queries * sizeof(unsigned char) <= 64u * 1024u * 1024u) {
+                    Kokkos::deep_copy(exec, Kokkos::View<unsigned char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(g_gx_sender_ws.fallback_pin, (size_t)n_queries),
+                                      Kokkos::View<const unsigned char *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(g_gx_sender_ws.fallback_d, (size_t)n_queries));
+                    exec.fence("gx_sender_fallback");
+                    memcpy(out->fallback, g_gx_sender_ws.fallback_pin, (size_t)n_queries);
+                } else if(!gizmo_gpu_copy_from_device_staged(out->fallback, g_gx_sender_ws.fallback_d, (size_t)n_queries)) {
+                    gx_device_sender_result_release(out); return GX_SENDER_DECLINED;
+                }
+            } else if(!gizmo_gpu_copy_from_device_staged(out->fallback, g_gx_sender_ws.fallback_d, (size_t)n_queries)) {
+                gx_device_sender_result_release(out); return GX_SENDER_DECLINED;
             }
         }
         out->n_envelopes = (long)total_env;
@@ -929,12 +1019,15 @@ int gx_device_sender_walk(const struct gx_query_t *h_queries, int n_queries,
                 gx_device_sender_result_release(out);
                 return GX_SENDER_DECLINED;
             }
-            if(!gizmo_gpu_copy_from_device_staged(out->envelopes, g_gx_sender_ws.envelopes_d,
-                                                  (size_t)total_env * sizeof(gx_export_envelope_t)) ||
-               !gizmo_gpu_copy_from_device_staged(out->envelope_peer, g_gx_sender_ws.envelope_peer_d,
-                                                  (size_t)total_env * sizeof(int))) {
-                gx_device_sender_result_release(out);
-                return GX_SENDER_DECLINED;
+            if(pinned_io && g_gx_sender_ws.envelopes_pin && g_gx_sender_ws.envelope_peer_pin
+               && g_gx_sender_ws.envelopes_pin_cap >= total_env) {
+                memcpy(out->envelopes, g_gx_sender_ws.envelopes_pin, (size_t)total_env * sizeof(gx_export_envelope_t));
+                memcpy(out->envelope_peer, g_gx_sender_ws.envelope_peer_pin, (size_t)total_env * sizeof(int));
+            } else if(!gizmo_gpu_copy_from_device_staged(out->envelopes, g_gx_sender_ws.envelopes_d,
+                                                         (size_t)total_env * sizeof(gx_export_envelope_t)) ||
+                      !gizmo_gpu_copy_from_device_staged(out->envelope_peer, g_gx_sender_ws.envelope_peer_d,
+                                                         (size_t)total_env * sizeof(int))) {
+                gx_device_sender_result_release(out); return GX_SENDER_DECLINED;
             }
         }
     } catch(...) {

@@ -64,8 +64,15 @@ long long gpu_let_install_blocks(const unsigned char *recv_buf, size_t recv_byte
  * buffers, and returns -1 (all OK), >=0 (lowest bad block), or -3 (device failure). */
 int       gpu_let_install_soa_async_begin(const unsigned char *recv_buf, size_t recv_bytes,
                                           const struct let_install_block *blocks, int nblocks,
-                                          integertime ti_build, struct let_wire_kind_sizes kind_sizes);
+                                           integertime ti_build, struct let_wire_kind_sizes kind_sizes,
+                                           int recv_buf_is_pinned);
 long long gpu_let_install_soa_async_finish(void);
+int       gpu_let_foreign_device_resident_supported(void);
+int       gpu_let_install_soa_async_remote_ids_from_host(int slot0, const int *src, int n);
+
+/* Rebuild host foreign records from the device mirror when lazy LET install is
+ * active.  The remote-id sidecar is copied back with the same operation. */
+int gpu_let_materialize_foreign_aos_from_soa(int n_foreign, int *remote_id_host, int remote_id_cap);
 
 /* Wave 3 zero-H2D device LET install directly from a DeviceSpace receive buffer (d_recv_buf).
  * Host cuts blocks from tiny headers only (never touches received wire payload); GPU validates

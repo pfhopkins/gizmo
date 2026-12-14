@@ -861,6 +861,71 @@ static KOKKOS_INLINE_FUNCTION void mirror_put_imported_node(const struct gpu_gra
                               rec->leaf_ags_zeta, rec->leaf_force_softening, tree_base, max_nodes);
 }
 
+/* Complete host image used only when a legacy host reader requests the lazy
+ * foreign range.  The mirror is authoritative for every field consumed by
+ * the gravity readers; fields absent from the wire/mirror are intentionally
+ * zero, matching LETNodeWire's install image. */
+static KOKKOS_INLINE_FUNCTION void mirror_get_imported_parts(const struct gpu_gravity_tree_soa_t *m, long k, int fs,
+                                                             struct NODE &n, struct extNODE &e,
+                                                             int &tag, int &type, MyFloat &zeta, MyFloat &soft)
+{
+    memset(&n, 0, sizeof(struct NODE));
+    memset(&e, 0, sizeof(struct extNODE));
+    n.center = m->center[k]; n.len = m->len[k];
+    n.u.d.s = Vec3<MyFloat>{(MyFloat)m->s[k][0], (MyFloat)m->s[k][1], (MyFloat)m->s[k][2]};
+    n.u.d.mass = (MyFloat)m->mass[k]; n.u.d.bitflags = m->bitflags[k];
+    n.u.d.sibling = m->sibling[k]; n.u.d.nextnode = m->nextnode[k]; n.u.d.father = m->father[k];
+    n.Ti_current = m->node_ti[k]; n.N_part = m->N_part[k]; n.maxsoft = (MyFloat)m->maxsoft[k];
+    e.vs = Vec3<MyFloat>{(MyFloat)m->node_vs[k][0], (MyFloat)m->node_vs[k][1], (MyFloat)m->node_vs[k][2]};
+    e.vmax = (MyFloat)m->vmax[k]; e.hmax = (MyFloat)m->hmax[k]; e.divVmax = (MyFloat)m->divVmax[k];
+#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
+    n.gasmass = (MyFloat)m->gasmass[k];
+#endif
+#ifdef RT_USE_GRAVTREE
+    for(int b = 0; b < N_RT_FREQ_BINS; b++) {n.stellar_lum[b] = (MyFloat)m->stellar_lum[k * N_RT_FREQ_BINS + b];}
+#ifdef CHIMES_STELLAR_FLUXES
+    for(int b = 0; b < CHIMES_LOCAL_UV_NBINS; b++) {
+        n.chimes_stellar_lum_G0[b] = m->chimes_stellar_lum_G0[k * CHIMES_LOCAL_UV_NBINS + b];
+        n.chimes_stellar_lum_ion[b] = m->chimes_stellar_lum_ion[k * CHIMES_LOCAL_UV_NBINS + b];
+    }
+#endif
+#endif
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+    n.rt_source_lum_s = Vec3<MyFloat>{(MyFloat)m->rt_source_lum_s[k][0], (MyFloat)m->rt_source_lum_s[k][1], (MyFloat)m->rt_source_lum_s[k][2]};
+    e.rt_source_lum_vs = Vec3<MyFloat>{(MyFloat)m->rt_source_lum_vs[k][0], (MyFloat)m->rt_source_lum_vs[k][1], (MyFloat)m->rt_source_lum_vs[k][2]};
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+    n.sink_lum = (MyFloat)m->sink_lum[k];
+    n.sink_lum_grad = Vec3<MyFloat>{(MyFloat)m->sink_lum_grad[k][0], (MyFloat)m->sink_lum_grad[k][1], (MyFloat)m->sink_lum_grad[k][2]};
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    n.cr_injection = (MyFloat)m->cr_injection[k];
+#endif
+#ifdef SINK_CALC_DISTANCES
+    n.sink_mass = (MyFloat)m->sink_mass[k]; n.sink_pos = Vec3<MyFloat>{(MyFloat)m->sink_pos[k][0], (MyFloat)m->sink_pos[k][1], (MyFloat)m->sink_pos[k][2]};
+#if defined(SINK_NODE_MOTION_TRACKED)
+    n.sink_vel = Vec3<MyFloat>{(MyFloat)m->sink_vel[k][0], (MyFloat)m->sink_vel[k][1], (MyFloat)m->sink_vel[k][2]};
+    n.N_SINK = m->N_SINK[k];
+#endif
+#if defined(SPECIAL_POINT_MOTION)
+    n.sink_acc = Vec3<MyFloat>{(MyFloat)m->sink_acc[k][0], (MyFloat)m->sink_acc[k][1], (MyFloat)m->sink_acc[k][2]};
+#endif
+#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+    n.MaxFeedbackVel = (MyFloat)m->MaxFeedbackVel[k];
+#endif
+#endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+    for(int t = 0; t < 6; t++) {n.tidal_tensorps_prevstep.data[t] = (MyFloat)m->tidal_tensorps[k * 6 + t];}
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+    n.mass_dm = (MyFloat)m->mass_dm[k];
+    n.s_dm = Vec3<MyFloat>{(MyFloat)m->s_dm[k][0], (MyFloat)m->s_dm[k][1], (MyFloat)m->s_dm[k][2]};
+    e.vs_dm = Vec3<MyFloat>{(MyFloat)m->vs_dm[k][0], (MyFloat)m->vs_dm[k][1], (MyFloat)m->vs_dm[k][2]};
+#endif
+    tag = m->foreign_leaf_tag[fs]; type = m->foreign_leaf_type[fs];
+    zeta = m->foreign_leaf_zeta[fs]; soft = m->foreign_leaf_soft[fs];
+}
+
 /* In-place view of one record being installed: the same member names let_wire_fields() / let_leaf_*_fields() address on
  * struct LETNodeWire, but node/extnode alias the destination AoS slot (Nodes[abs]/Extnodes[abs]) and the leaf-identity
  * sidecar stays in registers.  Decoding through it writes every field straight from the wire bytes into the installed
@@ -1048,10 +1113,101 @@ static constexpr size_t GIZMO_LET_SOA_ASYNC_WIRE_PIN_CAP = (size_t) (16u << 20);
 struct LetSoaAsyncState {
     LetSoaAsyncSlot slots[2];
     int             next_slot = 0;
+    int             *d_foreign_remote_id = nullptr;
+    int             foreign_remote_id_cap = 0;
 };
 
 static LetDevRingState g_let_ring;
 static LetSoaAsyncState g_let_soa_async;
+
+extern "C" int gpu_let_foreign_device_resident_supported(void)
+{
+#if LET_FOREIGN_NODES_DEVICE_RESIDENT && defined(KOKKOS_ENABLE_HIP)
+    return (gpu_tree_uses_staged_aos_writeback() && !gizmo_gpu_default_space_is_host()) ? 1 : 0;
+#else
+    return 0;
+#endif
+}
+
+extern "C" int gpu_let_materialize_foreign_aos_from_soa(int n_foreign, int *remote_id_host, int remote_id_cap)
+{
+#if LET_FOREIGN_NODES_DEVICE_RESIDENT
+    if(n_foreign <= 0) {return 0;}
+    struct gpu_gravity_tree_soa_t *m = gpu_gravity_tree_soa();
+    if(!m || !m->center || !m->node_ti || !m->foreign_leaf_tag || !m->father || !m->hmax || !m->divVmax
+       || !m->node_vs || !m->vmax || !m->N_part || n_foreign > m->foreign_leaf_cap
+       || n_foreign + MaxNodes > gpu_gravity_tree_capacity() || !Nodes || !Extnodes
+       || !ForeignLeafTag || !ForeignLeafType || !ForeignLeafZeta || !ForeignLeafSoft
+       || !g_let_soa_async.d_foreign_remote_id || n_foreign > g_let_soa_async.foreign_remote_id_cap) {return 1;}
+    const int base = gizmo_host_all_ptr()->TreeNodeIndexBase + MaxNodes;
+    const long max_nodes_l = (long)MaxNodes;
+    const struct gpu_gravity_tree_soa_t m_val = *m;
+    const size_t nf = (size_t)n_foreign;
+    struct NODE *node_d = (struct NODE *)gizmo_gpu_alloc_device(nf * sizeof(struct NODE), "let_mat_node_d");
+    struct extNODE *ext_d = (struct extNODE *)gizmo_gpu_alloc_device(nf * sizeof(struct extNODE), "let_mat_ext_d");
+    int *tag_d = (int *)gizmo_gpu_alloc_device(nf * sizeof(int), "let_mat_tag_d");
+    int *type_d = (int *)gizmo_gpu_alloc_device(nf * sizeof(int), "let_mat_type_d");
+    MyFloat *zeta_d = (MyFloat *)gizmo_gpu_alloc_device(nf * sizeof(MyFloat), "let_mat_zeta_d");
+    MyFloat *soft_d = (MyFloat *)gizmo_gpu_alloc_device(nf * sizeof(MyFloat), "let_mat_soft_d");
+    auto free_all = [&]() {
+        if(soft_d) gizmo_gpu_free_device_unfenced(soft_d);
+        if(zeta_d) gizmo_gpu_free_device_unfenced(zeta_d);
+        if(type_d) gizmo_gpu_free_device_unfenced(type_d);
+        if(tag_d)  gizmo_gpu_free_device_unfenced(tag_d);
+        if(ext_d)  gizmo_gpu_free_device_unfenced(ext_d);
+        if(node_d) gizmo_gpu_free_device_unfenced(node_d);
+    };
+    if(!node_d || !ext_d || !tag_d || !type_d || !zeta_d || !soft_d) {
+        free_all();
+        gizmo_request_controlled_stop(7713, "LET foreign AoS materialization scratch alloc failed", __FILE__, __LINE__, __FUNCTION__);
+        return 1;
+    }
+    try {
+        Kokkos::parallel_for("let_materialize_foreign_aos", n_foreign, KOKKOS_LAMBDA(int s) {
+            mirror_get_imported_parts(&m_val, max_nodes_l + s, s, node_d[s], ext_d[s],
+                                      tag_d[s], type_d[s], zeta_d[s], soft_d[s]);
+        });
+        Kokkos::fence("let_materialize_foreign_aos");
+    } catch(...) {
+        try { Kokkos::fence("let_materialize_foreign_aos_err"); } catch(...) {}
+        free_all();
+        gizmo_request_controlled_stop(7713, "LET foreign AoS materialization kernel failed", __FILE__, __LINE__, __FUNCTION__);
+        return 1;
+    }
+    int copy_ok = gizmo_gpu_copy_from_device_staged(Nodes + base, node_d, nf * sizeof(struct NODE))
+               && gizmo_gpu_copy_from_device_staged(Extnodes + base, ext_d, nf * sizeof(struct extNODE))
+               && gizmo_gpu_copy_from_device_staged(ForeignLeafTag, tag_d, nf * sizeof(int))
+               && gizmo_gpu_copy_from_device_staged(ForeignLeafType, type_d, nf * sizeof(int))
+               && gizmo_gpu_copy_from_device_staged(ForeignLeafZeta, zeta_d, nf * sizeof(MyFloat))
+               && gizmo_gpu_copy_from_device_staged(ForeignLeafSoft, soft_d, nf * sizeof(MyFloat));
+    free_all();
+    if(!copy_ok) {
+        gizmo_request_controlled_stop(7713, "LET foreign AoS materialization D2H failed", __FILE__, __LINE__, __FUNCTION__);
+        return 1;
+    }
+    if(remote_id_host && remote_id_cap > 0) {
+        const int n = (remote_id_cap < n_foreign) ? remote_id_cap : n_foreign;
+        if(!gizmo_gpu_copy_from_device_staged(remote_id_host, g_let_soa_async.d_foreign_remote_id, (size_t)n * sizeof(int))) {
+            gizmo_request_controlled_stop(7713, "LET foreign remote-id materialization failed", __FILE__, __LINE__, __FUNCTION__);
+            return 1;
+        }
+    }
+    return 0;
+#else
+    (void)n_foreign; (void)remote_id_host; (void)remote_id_cap; return 1;
+#endif
+}
+
+static int let_soa_ensure_remote_ids(int n)
+{
+    if(n <= g_let_soa_async.foreign_remote_id_cap) {return 1;}
+    int *p = (int *) gizmo_gpu_alloc_device((size_t) n * sizeof(int), "let_soa_foreign_remote_id");
+    if(!p) {return 0;}
+    if(g_let_soa_async.d_foreign_remote_id) {gizmo_gpu_free_device_unfenced(g_let_soa_async.d_foreign_remote_id);}
+    g_let_soa_async.d_foreign_remote_id = p;
+    g_let_soa_async.foreign_remote_id_cap = n;
+    return 1;
+}
 
 static void let_ring_free_slot_bufs_unfenced(LetDevRingSlot &s)
 {
@@ -1179,6 +1335,11 @@ extern "C" void gpu_let_install_ring_release(void)
         if(s.bad_pin) {gizmo_gpu_free_pinned_host(s.bad_pin); s.bad_pin = nullptr;}
         s.buf_cap = s.wire_pin_cap = s.blk_cap = s.blk_pin_cap = 0;
     }
+    if(g_let_soa_async.d_foreign_remote_id) {
+        gizmo_gpu_free_device_unfenced(g_let_soa_async.d_foreign_remote_id);
+        g_let_soa_async.d_foreign_remote_id = nullptr;
+        g_let_soa_async.foreign_remote_id_cap = 0;
+    }
 }
 
 static int let_soa_async_ensure_slot(LetSoaAsyncSlot &s, size_t wire_bytes, size_t nblocks)
@@ -1277,10 +1438,30 @@ extern "C" long long gpu_let_install_soa_async_drain_all(void)
     return first_bad;
 }
 
+extern "C" int gpu_let_install_soa_async_remote_ids_from_host(int slot0, const int *src, int n)
+{
+    if(n <= 0) {return 0;}
+    if(slot0 < 0 || !src || !g_let_soa_async.d_foreign_remote_id
+       || (long long)slot0 + n > g_let_soa_async.foreign_remote_id_cap) {return 1;}
+    try {
+        Kokkos::deep_copy(Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_let_soa_async.d_foreign_remote_id + slot0, (size_t)n),
+                          Kokkos::View<const int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(src, (size_t)n));
+    } catch(...) {
+        gizmo_request_controlled_stop(7713, "LET: host-installed remote-id upload failed", __FILE__, __LINE__, __FUNCTION__);
+        return 1;
+    }
+    return 0;
+}
+
 extern "C" int gpu_let_install_soa_async_begin(const unsigned char *recv_buf, size_t recv_bytes,
                                                const struct let_install_block *blocks_host, int nblocks,
-                                               integertime ti_build, struct let_wire_kind_sizes kind_sizes)
+                                               integertime ti_build, struct let_wire_kind_sizes kind_sizes,
+                                               int recv_buf_is_pinned)
 {
+#if !LET_FOREIGN_NODES_DEVICE_RESIDENT || !defined(KOKKOS_ENABLE_HIP)
+    (void)recv_buf; (void)recv_bytes; (void)blocks_host; (void)nblocks; (void)ti_build; (void)kind_sizes; (void)recv_buf_is_pinned;
+    return 0;
+#else
     if(nblocks <= 0 || !recv_buf || recv_bytes == 0 || !blocks_host) {return 0;}
     if(!gpu_tree_uses_staged_aos_writeback() || gizmo_gpu_default_space_is_host()) {return 0;}
     try {
@@ -1292,6 +1473,7 @@ extern "C" int gpu_let_install_soa_async_begin(const unsigned char *recv_buf, si
     }
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
     if(!soa || !soa->center || !soa->foreign_leaf_tag) {return 0;}
+    if(!let_soa_ensure_remote_ids(AllocatedForeignNodes)) {return 0;}
 
     const int slot_index = g_let_soa_async.next_slot & 1;
     LetSoaAsyncSlot &s = g_let_soa_async.slots[slot_index];
@@ -1310,7 +1492,11 @@ extern "C" int gpu_let_install_soa_async_begin(const unsigned char *recv_buf, si
         Kokkos::DefaultExecutionSpace exec;
         using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
 
-        if(s.wire_pin && recv_bytes <= s.wire_pin_cap) {
+        if(recv_buf_is_pinned) {
+            Kokkos::View<unsigned char *, GIZMO_KOKKOS_DEVICE_SPACE, Unm> wto(s.buf_dev, recv_bytes);
+            Kokkos::View<const unsigned char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm> wfrom(recv_buf, recv_bytes);
+            Kokkos::deep_copy(exec, wto, wfrom);
+        } else if(s.wire_pin && recv_bytes <= s.wire_pin_cap) {
             /* Zero-fence async H2D via per-slot pinned host wire buffer filled with 7-thread OpenMP
              * memcpy (64 KiB pieces). Slot event was already synced before reuse, so no global
              * exec.fence() is needed between LET windows. */
@@ -1347,6 +1533,7 @@ extern "C" int gpu_let_install_soa_async_begin(const unsigned char *recv_buf, si
         const struct global_data_all_processes *host_all = gizmo_host_all_ptr();
         const int tree_base = host_all->TreeNodeIndexBase, max_nodes = MaxNodes;
         struct gpu_gravity_tree_soa_t mirror = *soa;
+        int *d_foreign_remote_id = g_let_soa_async.d_foreign_remote_id;
         const unsigned char *buf = s.buf_dev;
         const struct let_install_block *blk = s.blk_dev;
         long long *bad = s.bad_dev;
@@ -1369,6 +1556,7 @@ extern "C" int gpu_let_install_soa_async_begin(const unsigned char *recv_buf, si
                         const int abs_idx = b.slot_base + j;
                         struct gpu_gravity_tree_soa_t m = mirror;
                         mirror_put_imported_node(&m, abs_idx, &rec, tree_base, max_nodes);
+                        d_foreign_remote_id[abs_idx - (tree_base + max_nodes)] = rec.remote_id;
                     }
                 }
                 off += (kind >= 0 && kind < LET_WIRE_KIND_COUNT) ? kind_sizes.bytes[kind] : 0;
@@ -1414,6 +1602,7 @@ extern "C" int gpu_let_install_soa_async_begin(const unsigned char *recv_buf, si
     s.bad_host = -1;
     g_let_soa_async.next_slot = 1 - slot_index;
     return 1;
+#endif
 }
 
 extern "C" long long gpu_let_install_soa_async_finish(void)

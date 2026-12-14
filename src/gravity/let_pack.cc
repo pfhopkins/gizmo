@@ -3802,6 +3802,56 @@ extern "C" int let_pack_for_rank(struct LETPackContext *pk, int R,
  * or head particle (-1 - head for truncated leaf-bucket aggregates); g_foreign_slot_prefix and
  * g_patch_slot_ranges map each foreign slot back to its owning sender rank. */
 static std::vector<int> g_foreign_remote_id;
+static unsigned char *g_flat_recv_pinned = NULL;
+static size_t g_flat_recv_pinned_cap = 0;
+static int g_foreign_aos_lazy = 0;
+static const void *g_foreign_aos_lazy_nodes = NULL;
+static const void *g_foreign_aos_lazy_mirror = NULL;
+static long g_foreign_aos_lazy_generation = -1;
+static unsigned long long g_foreign_aos_mat_count = 0;
+static int g_let_recv_buf_is_pinned = 0;
+
+static int let_foreign_device_resident_runtime(void)
+{
+#if LET_FOREIGN_NODES_DEVICE_RESIDENT
+    return (!gizmo_gpu_is_host_backend() && !gizmo_gpu_memory_is_host_coherent() && gpu_tree_uses_staged_aos_writeback());
+#else
+    return 0;
+#endif
+}
+
+int let_foreign_aos_is_lazy(void)
+{
+    if(!g_foreign_aos_lazy) {return 0;}
+    const struct gpu_gravity_tree_soa_t *m = gpu_gravity_tree_soa();
+    if((const void *)Nodes_base != g_foreign_aos_lazy_nodes || force_treebuild_generation() != g_foreign_aos_lazy_generation
+       || !m || (const void *)m->center != g_foreign_aos_lazy_mirror) {g_foreign_aos_lazy = 0; return 0;}
+    return 1;
+}
+
+unsigned long long let_foreign_aos_mat_count(void) {return g_foreign_aos_mat_count;}
+
+void let_ensure_foreign_aos_materialized(void)
+{
+    if(!let_foreign_aos_is_lazy()) {return;}
+    if(gpu_let_materialize_foreign_aos_from_soa(Numforeignnodes,
+                                                g_foreign_remote_id.empty() ? NULL : g_foreign_remote_id.data(),
+                                                (int)g_foreign_remote_id.size()) != 0) {
+        gizmo_request_controlled_stop(7713, "LET: foreign AoS materialization failed", __FILE__, __LINE__, __FUNCTION__);
+        return;
+    }
+    g_foreign_aos_lazy = 0;
+    g_foreign_aos_mat_count++;
+}
+
+void let_release_foreign_receive_buffer(void)
+{
+    g_foreign_aos_lazy = 0;
+    g_foreign_aos_lazy_nodes = NULL;
+    g_foreign_aos_lazy_mirror = NULL;
+    g_foreign_aos_lazy_generation = -1;
+    if(g_flat_recv_pinned) {gizmo_gpu_free_pinned_host(g_flat_recv_pinned); g_flat_recv_pinned = NULL; g_flat_recv_pinned_cap = 0;}
+}
 static std::vector<int> g_foreign_slot_prefix;
 struct LETPatchSlotRange { int begin, end, sender; };
 static std::vector<struct LETPatchSlotRange> g_patch_slot_ranges;
@@ -3849,6 +3899,13 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
                                    long long *foreign_needed_out,
                                    int *all_soa_gpu_out = NULL)
 {
+    /* A previous lazy import belongs to the old exchange/tree.  Materialize it
+     * before any foreign slots can be reused, then invalidate the token. */
+    if(let_foreign_aos_is_lazy()) {let_ensure_foreign_aos_materialized();}
+    g_foreign_aos_lazy = 0;
+    g_foreign_aos_lazy_nodes = NULL;
+    g_foreign_aos_lazy_mirror = NULL;
+    g_foreign_aos_lazy_generation = -1;
     double mpi_wait_s = 0.0, install_s = 0.0, drain_s = 0.0;
     if(all_soa_gpu_out) {*all_soa_gpu_out = gpu_tree_uses_staged_aos_writeback() ? 1 : 0;}
     /* First exchange the record counts, the encoded sizes and the header counts.  Records decide the
@@ -4326,9 +4383,15 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
             int flat_recv_persistent = 0, flat_hdr_recv_persistent = 0;
             try
             {
-                s_flat_recv.resize((size_t) r_off * unit_sz + 1);
-                flat_recv = s_flat_recv.data();
-                flat_recv_persistent = 1;
+                const size_t need = (size_t) r_off * unit_sz + 1;
+                if(let_foreign_device_resident_runtime() && need <= 512ULL * 1024ULL * 1024ULL) {
+                    if(g_flat_recv_pinned_cap < need) {
+                        unsigned char *p = (unsigned char *) gizmo_gpu_alloc_pinned_host(need, "LET_flat_recv_pinned");
+                        if(p) {if(g_flat_recv_pinned) {gizmo_gpu_free_pinned_host(g_flat_recv_pinned);} g_flat_recv_pinned = p; g_flat_recv_pinned_cap = need;}
+                    }
+                    if(g_flat_recv_pinned) {flat_recv = g_flat_recv_pinned; flat_recv_persistent = 2;}
+                }
+                if(!flat_recv) {s_flat_recv.resize(need); flat_recv = s_flat_recv.data(); flat_recv_persistent = 1;}
             }
             catch(const std::bad_alloc &)
             {
@@ -4460,12 +4523,14 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
                 if(unpack_status == LET_OK && !win_peers[cur].empty())
                 {
                     const double t_install = my_second();
+                    g_let_recv_buf_is_pinned = (flat_recv_persistent == 2);
                     let_exchange_status_t st = let_unpack_and_install_peers(
                         flat_recv, round_recv_records, round_recv_units, recv_offsets,
                         flat_hdr_recv, round_recv_hdr_counts, recv_hdr_offsets, hr_off,
                         slot_prefix, win_peers[cur].data(), (int) win_peers[cur].size(), all_soa_gpu_out);
                     install_s += timediff(t_install, my_second());
                     if(st != LET_OK) {unpack_status = st;}
+                    g_let_recv_buf_is_pinned = 0;
                 }
                 force_exchange_pseudodata_progress();
             }
@@ -4485,9 +4550,15 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
             int flat_recv_persistent = 0;
             try
             {
-                s_flat_recv.resize((size_t) r_off * unit_sz + 1);
-                flat_recv = s_flat_recv.data();
-                flat_recv_persistent = 1;
+                const size_t need = (size_t) r_off * unit_sz + 1;
+                if(let_foreign_device_resident_runtime() && need <= 512ULL * 1024ULL * 1024ULL) {
+                    if(g_flat_recv_pinned_cap < need) {
+                        unsigned char *p = (unsigned char *) gizmo_gpu_alloc_pinned_host(need, "LET_flat_recv_pinned");
+                        if(p) {if(g_flat_recv_pinned) {gizmo_gpu_free_pinned_host(g_flat_recv_pinned);} g_flat_recv_pinned = p; g_flat_recv_pinned_cap = need;}
+                    }
+                    if(g_flat_recv_pinned) {flat_recv = g_flat_recv_pinned; flat_recv_persistent = 2;}
+                }
+                if(!flat_recv) {s_flat_recv.resize(need); flat_recv = s_flat_recv.data(); flat_recv_persistent = 1;}
             }
             catch(const std::bad_alloc &)
             {
@@ -4556,12 +4627,14 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
             if(unpack_status == LET_OK)
             {
                 const double t_install = my_second();
+                g_let_recv_buf_is_pinned = (flat_recv_persistent == 2);
                 let_exchange_status_t st = let_unpack_and_install_peers(
                     flat_recv, round_recv_records, round_recv_units, NULL,
                     flat_hdr_recv, round_recv_hdr_counts, NULL, hr_off,
                     slot_prefix, NULL, 0, all_soa_gpu_out);
                 install_s += timediff(t_install, my_second());
                 if(st != LET_OK) unpack_status = st;
+                g_let_recv_buf_is_pinned = 0;
             }
 
             const double t_drain = my_second();
@@ -5105,7 +5178,7 @@ static let_exchange_status_t let_unpack_and_install_peers(
                         const struct let_wire_kind_sizes kind_sizes = let_wire_build_kind_sizes();
                         const int rc_async = gpu_let_install_soa_async_begin(
                             win_buf, win_bytes, device_blocks.data(), (int) device_blocks.size(),
-                            (integertime) All.Ti_Current, kind_sizes);
+                            (integertime) All.Ti_Current, kind_sizes, g_let_recv_buf_is_pinned);
                         if(rc_async == -3)
                         {
                             (void) gpu_let_install_soa_async_drain_all();
@@ -5124,12 +5197,29 @@ static let_exchange_status_t let_unpack_and_install_peers(
                     }
                     if(async_launched)
                     {
-                        let_install_sink host_only_sink = {NULL};
-                        const long long bad_cpu = let_wire_decode_blocks_sharded(
-                            sender_blocks, sender_block_off, total_blocks, host_only_sink);
-                        if(bad_cpu >= 0 && gpu_let_install_soa_async_drain_all() == -3)
-                            {return LET_UNPACK_INTERNAL;}
-                        bad = bad_cpu;
+                        if(gpu_let_foreign_device_resident_supported())
+                        {
+                            /* Device-resident foreign nodes have no host AoS image yet.
+                             * The device decoder is the sole install; its drain reports
+                             * malformed records through the existing collective status. */
+                            bad = -1;
+                            g_foreign_aos_lazy = 1;
+                            g_foreign_aos_lazy_nodes = (const void *)Nodes_base;
+                            const struct gpu_gravity_tree_soa_t *lazy_m = gpu_gravity_tree_soa();
+                            g_foreign_aos_lazy_mirror = lazy_m ? (const void *)lazy_m->center : NULL;
+                            /* force_treebuild publishes the new tree generation immediately
+                             * after this exchange; bind the token to that generation. */
+                            g_foreign_aos_lazy_generation = force_treebuild_generation() + 1;
+                        }
+                        else
+                        {
+                            let_install_sink host_only_sink = {NULL};
+                            const long long bad_cpu = let_wire_decode_blocks_sharded(
+                                sender_blocks, sender_block_off, total_blocks, host_only_sink);
+                            if(bad_cpu >= 0 && gpu_let_install_soa_async_drain_all() == -3)
+                                {return LET_UNPACK_INTERNAL;}
+                            bad = bad_cpu;
+                        }
                     }
                     else
                     {
@@ -5145,6 +5235,23 @@ static let_exchange_status_t let_unpack_and_install_peers(
 #endif
                 if(bad == -2)   /* the host install: no device pass asked for, or none could be had */
                 {
+                    if(g_foreign_aos_lazy)
+                    {
+                        /* A prior window in this build installed async-only; materialize those
+                         * slots onto host before host-decoding this window so host AoS and
+                         * g_foreign_remote_id remain complete and consistent. */
+                        const long long prior_bad = gpu_let_install_soa_async_drain_all();
+                        if(prior_bad == -3 || prior_bad >= 0) {return LET_UNPACK_INTERNAL;}
+                        if(Numforeignnodes > 0
+                           && gpu_let_materialize_foreign_aos_from_soa(Numforeignnodes,
+                                  g_foreign_remote_id.empty() ? NULL : g_foreign_remote_id.data(),
+                                  (int)g_foreign_remote_id.size()) != 0)
+                        {
+                            return LET_UNPACK_INTERNAL;
+                        }
+                        g_foreign_aos_lazy = 0;
+                        g_foreign_aos_mat_count++;
+                    }
                     let_install_sink sink = {mirror};
                     bad = let_wire_decode_blocks_sharded(sender_blocks, sender_block_off, total_blocks, sink);
                 }
@@ -6303,6 +6410,7 @@ static int let_patch_emit_internal_child(int c, const struct DriftKickTableView 
 
 extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long *roots_patched_global_out)
 {
+    let_ensure_foreign_aos_materialized();
     if(nodes_added_global_out) {*nodes_added_global_out = 0;}
     if(roots_patched_global_out) {*roots_patched_global_out = 0;}
     if(NTask <= 1) {return 0;}
