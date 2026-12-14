@@ -840,12 +840,12 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
     g_keys.resize(nc);
     int any_dropped = 0;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(|:present_types) reduction(|:any_dropped) if(nc >= 4096)
+#pragma omp parallel for schedule(static) reduction(|:present_types) reduction(+:any_dropped) if(nc >= 4096)
 #endif
     for(size_t ci = 0; ci < nc; ci++) {
         const int pidx = candidates[ci];
         const double h = spp_particle_h(pidx);
-        if(!(h > 0.0)) {g_keys[ci].pidx = -1; any_dropped = 1; continue;}
+        if(!(h > 0.0)) {g_keys[ci].pidx = -1; any_dropped++; continue;}
         int pm_reg = 0;
 #if defined(PMGRID) && defined(PM_PLACEHIGHRESREGION)
         if(pmforce_is_particle_high_res(P[pidx].Type, P[pidx].Pos)) {pm_reg = 1;}
@@ -858,9 +858,9 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
         const double h_q = ldexp(kPow2Quarter[qh & 3], q_shift);
         const double dx0 = SPP_BASE_MULT * h_q;
 #ifdef PMGRID
-        if(dx0 > 0.25 * All.Asmth[pm_reg]) {g_keys[ci].pidx = -1; any_dropped = 1; continue;}
+        if(dx0 > 0.25 * All.Asmth[pm_reg]) {g_keys[ci].pidx = -1; any_dropped++; continue;}
 #endif
-        if(All.BoxSize > 0.0 && dx0 > 0.25 * All.BoxSize) {g_keys[ci].pidx = -1; any_dropped = 1; continue;}
+        if(All.BoxSize > 0.0 && dx0 > 0.25 * All.BoxSize) {g_keys[ci].pidx = -1; any_dropped++; continue;}
         if(pt >= 0 && pt < 6) {present_types |= (1u << pt);}
         SppKeyIdx k;
         k.pidx   = pidx;
@@ -929,15 +929,15 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
             const size_t nk_rebin = g_keys.size();
             int drop_rebin = 0;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(|:drop_rebin) if(nk_rebin >= 4096)
+#pragma omp parallel for schedule(static) reduction(+:drop_rebin) if(nk_rebin >= 4096)
 #endif
             for(size_t j = 0; j < nk_rebin; j++) {
                 SppKeyIdx &k = g_keys[j];
                 k.dx *= dx_scale;
 #ifdef PMGRID
-                if(k.dx > 0.25 * All.Asmth[k.pm_reg]) {k.pidx = -1; drop_rebin = 1; continue;}
+                if(k.dx > 0.25 * All.Asmth[k.pm_reg]) {k.pidx = -1; drop_rebin++; continue;}
 #endif
-                if(All.BoxSize > 0.0 && k.dx > 0.25 * All.BoxSize) {k.pidx = -1; drop_rebin = 1; continue;}
+                if(All.BoxSize > 0.0 && k.dx > 0.25 * All.BoxSize) {k.pidx = -1; drop_rebin++; continue;}
                 /* floor(x / (2^s * dx)) = floor(floor(x / dx) / 2^s). */
                 k.ix = spp_floor_div_pow2(k.ix, shift);
                 k.iy = spp_floor_div_pow2(k.iy, shift);
