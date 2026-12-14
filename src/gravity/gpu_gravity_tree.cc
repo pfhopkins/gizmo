@@ -769,6 +769,7 @@ extern "C" int gpu_tree_uses_staged_aos_writeback(void)
 
 extern "C" void gpu_gravity_tree_release(void)
 {
+    (void) gpu_let_install_soa_async_drain_all();
     free_arrays_();   /* invalidates the drift stamp (SSOT inside free_arrays_) */
     gpu_gravity_tree_seed_host_release_();
     soa_capacity_ = 0;

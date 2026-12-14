@@ -4425,6 +4425,9 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
                 force_exchange_pseudodata_progress();
             }
 
+            const long long bad_gpu = gpu_let_install_soa_async_drain_all();
+            if(bad_gpu == -3 || (bad_gpu >= 0 && unpack_status == LET_OK)) {unpack_status = LET_UNPACK_INTERNAL;}
+
             myfree(flat_hdr_recv);
             myfree(flat_recv);
         }
@@ -4487,6 +4490,9 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
                     slot_prefix, NULL, 0, all_soa_gpu_out);
                 if(st != LET_OK) unpack_status = st;
             }
+
+            const long long bad_gpu = gpu_let_install_soa_async_drain_all();
+            if(bad_gpu == -3 || (bad_gpu >= 0 && unpack_status == LET_OK)) {unpack_status = LET_UNPACK_INTERNAL;}
 
             myfree(flat_hdr_recv);
             myfree(flat_hdr_send);
@@ -5011,7 +5017,11 @@ static let_exchange_status_t let_unpack_and_install_peers(
                         const int rc_async = gpu_let_install_soa_async_begin(
                             win_buf, win_bytes, dev_blocks.data(), (int) dev_blocks.size(),
                             (integertime) All.Ti_Current, kind_sizes);
-                        if(rc_async == -3) {return LET_UNPACK_INTERNAL;}
+                        if(rc_async == -3)
+                        {
+                            (void) gpu_let_install_soa_async_drain_all();
+                            return LET_UNPACK_INTERNAL;
+                        }
                         async_launched = (rc_async == 1) ? 1 : 0;
                     }
                     catch(const std::bad_alloc &)
@@ -5020,29 +5030,23 @@ static let_exchange_status_t let_unpack_and_install_peers(
                     }
                     catch(...)
                     {
+                        (void) gpu_let_install_soa_async_drain_all();
                         return LET_UNPACK_INTERNAL;
                     }
                     if(async_launched)
                     {
-                        struct SoaAsyncFinishGuard {
-                            bool done = false;
-                            long long finish(void) {
-                                if(done) {return -1;}
-                                done = true;
-                                return gpu_let_install_soa_async_finish();
-                            }
-                            ~SoaAsyncFinishGuard() {if(!done) {(void) gpu_let_install_soa_async_finish();}}
-                        } soa_guard;
                         let_install_sink host_only_sink = {NULL};
                         const long long bad_cpu = let_wire_decode_blocks_sharded(
                             sender_blocks, sender_block_off, total_blocks, host_only_sink);
-                        const long long bad_gpu = soa_guard.finish();
-                        if(bad_gpu == -3) {return LET_UNPACK_INTERNAL;}
-                        bad = (bad_cpu >= 0) ? bad_cpu : ((bad_gpu >= 0) ? bad_gpu : -1);
+                        if(bad_cpu >= 0 && gpu_let_install_soa_async_drain_all() == -3)
+                            {return LET_UNPACK_INTERNAL;}
+                        bad = bad_cpu;
                     }
-                    else if(all_soa_gpu_out)
+                    else
                     {
-                        *all_soa_gpu_out = 0;
+                        const long long prior_bad = gpu_let_install_soa_async_drain_all();
+                        if(prior_bad == -3 || prior_bad >= 0) {return LET_UNPACK_INTERNAL;}
+                        if(all_soa_gpu_out) {*all_soa_gpu_out = 0;}
                     }
                 }
                 else if(all_soa_gpu_out)
@@ -5613,7 +5617,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
                         const int r = dest_order[(size_t) ord];
                         if(r == ThisTask || !all_payloads[r].has_cover) {continue;}
                         const long long cnt = g_last_send_count[(size_t) r];
-                        if(cnt >= 8192 && cnt * (long long) n_workers > total_prev)
+                        if(cnt >= 2048 && cnt * (long long) n_workers > total_prev)
                             {heavy_dests.push_back(r);}
                     }
                     if(!heavy_dests.empty())

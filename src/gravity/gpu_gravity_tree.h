@@ -194,6 +194,8 @@ void gpu_gravity_tree_alias_nextnode(int *Nextnode_host, int n);
  * the arrays valid without seeding them, so a read there sees uninitialized topology
  * rather than the NULL a stale-pointer check would catch. */
 void gpu_gravity_tree_release(void);
+/* Complete all in-flight staged-AoS LET SoA installs. */
+long long gpu_let_install_soa_async_drain_all(void);
 /* Logically retire the mirror and its currency/dirty state while retaining its
  * underlying SharedSpace allocations for reuse across lightweight repartitions. */
 void gpu_gravity_tree_retire(void);
