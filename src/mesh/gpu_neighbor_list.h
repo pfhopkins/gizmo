@@ -551,11 +551,13 @@ void gx_touched_set_release(void);
    split into two slabs for each direction of each payload, so no direction can take
    the space another needs to make progress.  Messages are cut to at most a quarter
    of a slab.  Coherent system-memory GPU nodes (4 ranks/node, ~1 TB host RAM) use
-   32 MiB slabs to cut Mode-D slab/message fences 4x; discrete GPU nodes keep 8 MiB
-   slabs (64 MiB/rank) to protect host pinned-memory budgets. */
+   32 MiB slabs to cut Mode-D slab/message fences 4x.  Discrete HIP uses the same
+   slab size; CUDA, host, and non-HIP discrete builds retain their existing sizing. */
 enum GxModeDStagingRole {GX_MODE_D_QUERIES_OUT, GX_MODE_D_QUERIES_IN, GX_MODE_D_REPLIES_OUT, GX_MODE_D_REPLIES_IN,
                          GX_MODE_D_STAGING_ROLES};
 #if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
+static constexpr size_t GX_MODE_D_STAGING_SLAB_BYTES        = (size_t) 32 * 1024 * 1024;
+#elif defined(KOKKOS_ENABLE_HIP)
 static constexpr size_t GX_MODE_D_STAGING_SLAB_BYTES        = (size_t) 32 * 1024 * 1024;
 #else
 static constexpr size_t GX_MODE_D_STAGING_SLAB_BYTES        = (size_t) 8 * 1024 * 1024;

@@ -4902,6 +4902,7 @@ enum {MODE_D_ROUND_END = 0, MODE_D_ROUND_FIRST_RECORD, MODE_D_ROUND_LAST_RECORD,
       MODE_D_ROUND_TOTAL_BOUND, MODE_D_ROUND_TOTAL_RECORDS, MODE_D_ROUND_INFO};   /* the last two: the export count's totals, read together */
 /* The flags a call raises on the device and reads once per round. */
 enum {MODE_D_FLAG_WALK = 0, MODE_D_FLAG_FILL, MODE_D_FLAG_MERGE, MODE_D_FLAGS};
+static constexpr int MODE_D_ROUND_HOST_INTS = 1 + MODE_D_FLAGS; /* peer counts plus flags */
 
 /* The device storage the last calls gave back, kept for the next: each lease buffer by its row in the lease's table,
  * and the round arena as raw bytes (its rows are laid out again for the call that takes it, whose record sizes may
@@ -5338,7 +5339,9 @@ private:
 struct ModeDCallLease {
     struct HostRoundMetadata {
         long long round_info[3];
-        int flags[MODE_D_FLAGS];
+
+        int *peer_counts() {return (int *) (this + 1);}
+        int *flags(int nt) {return peer_counts() + nt + 1;}
     };
     GxDeviceTreeView   tree{};
     GxTopLeafMapView   map{};
@@ -5359,7 +5362,7 @@ struct ModeDCallLease {
                                                     cursors (a round holds at most every active, however few it exports) */
     /* Device, fixed. */
     int       *per_peer             = nullptr;   /* [NTask + 1] envelopes per peer this round */
-    long long *round_info           = nullptr;   /* [MODE_D_ROUND_INFO] the round's range end and record span, and two device-side ints */
+    long long *round_info           = nullptr;   /* fixed round fields, totals, and the packed per-peer metadata tail */
     int       *flags                = nullptr;   /* [MODE_D_FLAGS]: the tail of per_peer's buffer, read with the counts */
     void      *group_queries[2]     = {nullptr, nullptr};   /* [batch_capacity[m]] received queries, two batches in flight */
     void      *group_replies[2]     = {nullptr, nullptr};   /* [batch_capacity[m]] their answers */
@@ -5387,7 +5390,7 @@ struct ModeDCallLease {
     /* Host, reserved at admission so the exchange allocates nothing: per-peer counts and offsets of a round, and
      * the segments each of the two received batches holds. */
     struct BatchSegment {int source, index, records, offset, status;};
-    int                       *peer_counts = nullptr;  /* retained pinned counts + flags D2H destination */
+    int                       *peer_counts = nullptr;  /* alias into host_round_metadata's one pinned record */
     std::vector<int>           peer_offsets;
     std::vector<BatchSegment> batch_segments[2];
     HostRoundMetadata        *host_round_metadata = nullptr;  /* retained pinned D2H destination */
@@ -5400,7 +5403,7 @@ struct ModeDCallLease {
     void release_host_round_metadata()
     {
         if(host_round_metadata) {gizmo_gpu_free_pinned_host(host_round_metadata); host_round_metadata = nullptr;}
-        if(peer_counts) {gizmo_gpu_free_pinned_host(peer_counts); peer_counts = nullptr;}
+        peer_counts = nullptr;
     }
 
     /* The device buffers, once: the plan sums them, the allocation and the release walk them.  Sizes come from the
@@ -5423,7 +5426,8 @@ struct ModeDCallLease {
         rows[k++] = {&active_accums,                   bytes(n, (long long) accum_bytes),         "ngl_moded_active_accums"};
         rows[k++] = {(void **) &run_offsets,           bytes(2 * n1, (long long) sizeof(int)),    "ngl_moded_run_offsets"};
         rows[k++] = {(void **) &per_peer,              bytes(nt ? nt + 1 + MODE_D_FLAGS : 0, (long long) sizeof(int)), "ngl_moded_per_peer"};
-        rows[k++] = {(void **) &round_info,            bytes(nt ? MODE_D_ROUND_INFO : 0, (long long) sizeof(long long)), "ngl_moded_round_info"};
+        const long long metadata_words = (long long) MODE_D_ROUND_INFO + (long long) (nt ? nt + MODE_D_ROUND_HOST_INTS : 0);
+        rows[k++] = {(void **) &round_info,            bytes(nt ? metadata_words : 0, (long long) sizeof(long long)), "ngl_moded_round_info"};
         const long long ni = nt ? plan.iteration_actives : 0;
         rows[k++] = {(void **) &iter_slot_index,       bytes(ni, (long long) sizeof(int)),        "ngl_moded_iter_index"};
         rows[k++] = {(void **) &iter_slot_radius,      bytes(ni, (long long) sizeof(double)),     "ngl_moded_iter_radius"};
@@ -5632,10 +5636,11 @@ static int mode_d_lease_allocate(ModeDCallLease *lease, long long num_active, si
             lease->iter_keep_flag.reserve((size_t) num_active);
             lease->iter_bad_status.reserve((size_t) num_active);
         }
+        const size_t host_metadata_bytes = sizeof(ModeDCallLease::HostRoundMetadata)
+                                         + (size_t) (NTask + MODE_D_ROUND_HOST_INTS) * sizeof(int);
         lease->host_round_metadata = (ModeDCallLease::HostRoundMetadata *)
-            gizmo_gpu_alloc_pinned_host(sizeof(ModeDCallLease::HostRoundMetadata), "ngl_moded_round_metadata");
-        lease->peer_counts = (int *) gizmo_gpu_alloc_pinned_host((size_t) (NTask + 1 + MODE_D_FLAGS) * sizeof(int),
-                                                                  "ngl_moded_peer_counts");
+            gizmo_gpu_alloc_pinned_host(host_metadata_bytes, "ngl_moded_round_metadata");
+        lease->peer_counts = lease->host_round_metadata ? lease->host_round_metadata->peer_counts() : nullptr;
         if(!lease->host_round_metadata || !lease->peer_counts) {ok = 0;}
     } catch(const std::bad_alloc &) {ok = 0;}
     ModeDLeaseBuffer rows[MODE_D_LEASE_BUFFERS];
@@ -8351,6 +8356,18 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
     int        *flags    = L.flags;
     GIZMO_GPU_ENSURE_ALL_FRESH();
     const Kokkos::DefaultExecutionSpace &copy_space = gx_mode_d_copy_space();
+    /* Reuse the first batch-fill event for the serialized metadata copies.  It is
+     * idle before a round starts and is complete again before the next round's
+     * metadata is packed; no extra global event or Cray IPC path is introduced. */
+    GizmoGpuEvent &metadata_event = gx_mode_d_batch_fill_event(0);
+    auto copy_metadata = [&](void *host_dst, const void *device_src, size_t bytes) {
+        /* The packed record is produced by the default execution stream; make
+         * that producer visible to the dedicated copy stream before its one DMA. */
+        Kokkos::fence("mode_d_metadata_ready");
+        mode_d_copy_async_to_host(copy_space, host_dst, device_src, bytes);
+        mode_d_record_copy(metadata_event, copy_space);
+        while(mode_d_query_event(metadata_event) != GIZMO_GPU_EVENT_COMPLETE) {}
+    };
     Kokkos::parallel_for("mode_d_flags_clear", Kokkos::RangePolicy<>(0, MODE_D_FLAGS), KOKKOS_LAMBDA(int k) {flags[k] = 0;});
 
     /* 1. the queries */
@@ -8392,7 +8409,9 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
             Kokkos::parallel_for("mode_d_totals", Kokkos::RangePolicy<>(0, 1), KOKKOS_LAMBDA(int) {
                 info[MODE_D_ROUND_TOTAL_BOUND] = bound[N]; info[MODE_D_ROUND_TOTAL_RECORDS] = nscan[N];
             });
-            mode_d_copy_to_host(totals, L.round_info + MODE_D_ROUND_TOTAL_BOUND, sizeof(totals));
+            copy_metadata(L.host_round_metadata->round_info, L.round_info + MODE_D_ROUND_TOTAL_BOUND, sizeof(totals));
+            totals[0] = L.host_round_metadata->round_info[0];
+            totals[1] = L.host_round_metadata->round_info[1];
         }
         const long long want = (totals[0] < L.plan.arena_capacity_limit) ? totals[0] : L.plan.arena_capacity_limit;
         (void) mode_d_arena_grow(&L, want, q, r);   /* refused: the arena keeps its size, and the call runs more rounds */
@@ -8406,7 +8425,6 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
     while(1) {
         round++;
         int a_end = a_begin, n_round = 0, n_rec = 0;
-        bool copy_work_issued = false;
         const ModeDExportRecord *sorted = nullptr;
         ModeDQueryRun *query_runs = nullptr;
         if(a_begin < N) {
@@ -8420,7 +8438,7 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                 while(lo < hi) {const int mid = lo + (hi - lo + 1) / 2; if(bound[mid] - bound[first] <= capacity) {lo = mid;} else {hi = mid - 1;}}
                 info[0] = lo; info[1] = node_scan[first]; info[2] = node_scan[lo];
             });
-            mode_d_copy_to_host(L.host_round_metadata->round_info, info, sizeof(L.host_round_metadata->round_info));
+            copy_metadata(L.host_round_metadata->round_info, info, sizeof(L.host_round_metadata->round_info));
             a_end = (int) L.host_round_metadata->round_info[0]; n_round = a_end - a_begin;
             n_rec = (int) (L.host_round_metadata->round_info[2] - L.host_round_metadata->round_info[1]);
 
@@ -8442,14 +8460,17 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
             mode_d_pack_envelopes(sorted, n_rec, A.first_record, n_env_dev, snapshot, me, (Envelope *) A.envelopes, per_peer, nt);
         }
         /* the per-peer counts and, after them, the flags, in one read (no counts when this rank sent nothing this round) */
-        int *host_flags = L.host_round_metadata->flags;
-        if(a_begin < N) {
-            mode_d_copy_to_host(counts, L.per_peer, ((size_t) nt + 1 + MODE_D_FLAGS) * sizeof(int));
-            for(int f = 0; f < MODE_D_FLAGS; f++) {host_flags[f] = counts[(size_t) nt + 1 + f];}
-        } else {
-            std::fill(counts, counts + nt + 1 + MODE_D_FLAGS, 0);
-            mode_d_copy_to_host(host_flags, flags, sizeof(L.host_round_metadata->flags));
-        }
+        int *host_flags = L.host_round_metadata->flags(nt);
+        long long *metadata_info = L.round_info;
+        int *metadata = (int *) (metadata_info + MODE_D_ROUND_INFO);
+        const int *per_peer = L.per_peer;
+        Kokkos::parallel_for("mode_d_pack_round_metadata", Kokkos::RangePolicy<>(0, nt + MODE_D_ROUND_HOST_INTS),
+            KOKKOS_LAMBDA(int i) {
+                if(i <= nt) {metadata[i] = (a_begin < N) ? per_peer[i] : 0;}
+                else {metadata[i] = flags[i - (nt + 1)];}
+            });
+        copy_metadata(L.peer_counts, metadata, (size_t) (nt + MODE_D_ROUND_HOST_INTS) * sizeof(int));
+        counts = L.peer_counts;
         if(host_flags[MODE_D_FLAG_WALK] || host_flags[MODE_D_FLAG_FILL]) {
             /* an export this rank cannot vouch for: no payload moves anywhere this round */
             for(int p = 0; p < nt; p++) {counts[(size_t) p] = (p == me) ? 0 : -1;}
@@ -8505,7 +8526,7 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
              * and cross-stream (copy_space <-> eval_queue) visibility. */
             static_assert(Stream::SLOTS == GX_MODE_D_SLOTS_PER_ROLE,
                           "ModeDSegmentStream::SLOTS must match GX_MODE_D_SLOTS_PER_ROLE");
-            auto record_copy_ev = [&](GizmoGpuEvent &ev) {copy_work_issued = true; mode_d_record_copy(ev, copy_space);};
+            auto record_copy_ev = [&](GizmoGpuEvent &ev) {mode_d_record_copy(ev, copy_space);};
             int qout_pending[Stream::SLOTS] = {}, qout_dest[Stream::SLOTS] = {}, qout_seg_idx[Stream::SLOTS] = {}, qout_recs[Stream::SLOTS] = {};
             int qout_fifo[Stream::SLOTS] = {}, qout_head = 0, qout_count = 0;
             int qin_pending[Stream::SLOTS] = {}, qin_inflight = 0;
@@ -8527,13 +8548,16 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                     qout_pending[s] = 0;
                     X.send_query_segment(s, qout_dest[s], qout_seg_idx[s], qout_recs[s]);
                 }
-                /* (b) completed query copies -> release receive slots and clear batch fill flags */
-                if(qin_inflight > 0) {
-                    for(int s = 0; s < Stream::SLOTS; s++) {
-                        if(qin_pending[s] && mode_d_query_event(gx_mode_d_copy_event(GX_MODE_D_QUERIES_IN, s)) == GIZMO_GPU_EVENT_COMPLETE) {
-                            qin_pending[s] = 0; qin_inflight--;
-                            X.release(Stream::QUERIES_IN, s);
-                        }
+                /* (b/e) drain both inbound roles in one event scan.  Each slot is
+                 * released only after its own D2H/H2D copy has completed. */
+                for(int s = 0; s < Stream::SLOTS; s++) {
+                    if(qin_pending[s] && mode_d_query_event(gx_mode_d_copy_event(GX_MODE_D_QUERIES_IN, s)) == GIZMO_GPU_EVENT_COMPLETE) {
+                        qin_pending[s] = 0; qin_inflight--;
+                        X.release(Stream::QUERIES_IN, s);
+                    }
+                    if(rin_pending[s] && mode_d_query_event(gx_mode_d_copy_event(GX_MODE_D_REPLIES_IN, s)) == GIZMO_GPU_EVENT_COMPLETE) {
+                        rin_pending[s] = 0; rin_inflight--;
+                        X.release(Stream::REPLIES_IN, s);
                     }
                 }
                 for(int b = 0; b < 2; b++) {
@@ -8567,15 +8591,6 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                         answered_order[1] = -1;
                         n_answered--;
                         if(filling < 0) {filling = b; batch[b].state = 1;}
-                    }
-                }
-                /* (e) completed reply copies -> release receive slots */
-                if(rin_inflight > 0) {
-                    for(int s = 0; s < Stream::SLOTS; s++) {
-                        if(rin_pending[s] && mode_d_query_event(gx_mode_d_copy_event(GX_MODE_D_REPLIES_IN, s)) == GIZMO_GPU_EVENT_COMPLETE) {
-                            rin_pending[s] = 0; rin_inflight--;
-                            X.release(Stream::REPLIES_IN, s);
-                        }
                     }
                 }
             };
@@ -8775,8 +8790,8 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                    !batch_fill_pending[0] && !batch_fill_pending[1] &&
                    (filling < 0 || L.batch_segments[filling].empty()) && X.round_complete()) {break;}
             }
-            /* Drain copy_space once per round so all reply copies are visible to the default-stream merge below. */
-            if(copy_work_issued) {copy_space.fence("mode_d_round_copies");}
+            /* Per-slot completion events have drained every copy before the loop
+             * exits; a round-wide copy-space fence would only repeat that wait. */
             /* every evaluation has completed (each was seen to); the device-side endrun record, if any, is read here */
             if(overlap) {eval_queue->fence("mode_d_round_evaluations"); gizmo_gpu_check_last_error("mode_d_round_evaluations", N, -1);}
             if(X.errors_seen() && !stop_code) {stop_code = 90001043;}
@@ -8784,7 +8799,9 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                 mode_d_merge_replies<Spec>(query_runs, L.run_offsets, a_begin, n_round, (const Reply *) A.replies, me, accums,
                                            flags + MODE_D_FLAG_MERGE);
             }
-            mode_d_copy_to_host(host_flags, flags, sizeof(L.host_round_metadata->flags));
+            /* This read follows the final merge kernel on the default stream;
+             * retain the existing synchronous recovery/error ordering here. */
+            mode_d_copy_to_host(host_flags, flags, MODE_D_FLAGS * sizeof(int));
             if(host_flags[MODE_D_FLAG_MERGE] && !stop_code) {stop_code = 90001043;}
             if(host_flags[MODE_D_FLAG_WALK] && !stop_code) {stop_code = 90001044; walk_anomaly = host_flags[MODE_D_FLAG_WALK];}
         }

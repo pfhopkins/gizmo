@@ -13,6 +13,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <new>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #ifdef _OPENMP
@@ -740,7 +741,7 @@ static double topnode_resum_node_aos_(int no_abs,
     return excess;
 }
 
-extern "C" int gpu_topnode_moment_resum(void)
+static int gpu_topnode_moment_resum_aos_(void)
 {
     if(NTopnodes <= 0) {return 0;}
 
@@ -799,6 +800,623 @@ extern "C" int gpu_topnode_moment_resum(void)
     }
 
     return 0;
+}
+
+/* Device resum staging is deliberately a file-scope POD.  The GPU writes one
+ * compact record per internal topnode; the host scatters those records into
+ * Nodes[]/Extnodes[] after the single D2H transfer. */
+struct TopnodeResumLevelEntry {
+    int    soa_index;
+    double nominal_len;
+};
+
+struct TopnodeResumStaged {
+    MyFloat len;
+    MyFloat mass;
+    Vec3<MyFloat> s;
+    Vec3<MyFloat> vs;
+    long Npart;
+    MyFloat hmax;
+    MyFloat vmax;
+    MyFloat divVmax;
+    MyFloat maxsoft;
+    unsigned int bitflags;
+    MyFloat hmax_per_type[6];
+#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
+    MyFloat gasmass;
+#endif
+#ifdef RT_USE_GRAVTREE
+    MyFloat stellar_lum[N_RT_FREQ_BINS];
+#ifdef CHIMES_STELLAR_FLUXES
+    double chimes_G0[CHIMES_LOCAL_UV_NBINS];
+    double chimes_ion[CHIMES_LOCAL_UV_NBINS];
+#endif
+#endif
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+    Vec3<MyFloat> rt_s;
+    Vec3<MyFloat> rt_vs;
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+    MyFloat sink_lum;
+    Vec3<MyFloat> sink_lum_grad;
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    MyFloat cr_inject;
+#endif
+#ifdef SINK_CALC_DISTANCES
+    MyFloat sink_mass;
+    Vec3<MyFloat> sink_pos;
+#if defined(SINK_NODE_MOTION_TRACKED)
+    int N_SINK;
+    Vec3<MyFloat> sink_vel;
+#endif
+#if defined(SPECIAL_POINT_MOTION)
+    Vec3<MyFloat> sink_acc;
+#endif
+#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+    MyFloat max_fbvel;
+#endif
+#endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+    MyFloat tidal[6];
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+    MyFloat mass_dm;
+    Vec3<MyFloat> s_dm;
+    Vec3<MyFloat> vs_dm;
+#endif
+    double excess;
+    int status;
+};
+
+KOKKOS_INLINE_FUNCTION static moment_node_accum<MyFloat>
+topnode_child_accum_soa_(const struct gpu_gravity_tree_soa_t &soa, int k)
+{
+    moment_node_accum<MyFloat> c = {};
+    c.mass    = (MyFloat)(MyGravFloat) soa.mass[k];
+    c.s       = Vec3<MyFloat>{(MyFloat)(MyGravFloat) soa.s[k][0],
+                              (MyFloat)(MyGravFloat) soa.s[k][1],
+                              (MyFloat)(MyGravFloat) soa.s[k][2]};
+    c.vs      = Vec3<MyFloat>{(MyFloat)(MyGravFloat) soa.node_vs[k][0],
+                              (MyFloat)(MyGravFloat) soa.node_vs[k][1],
+                              (MyFloat)(MyGravFloat) soa.node_vs[k][2]};
+    c.Npart   = soa.N_part[k];
+    c.hmax    = (MyFloat)(MyGravFloat) soa.hmax[k];
+    c.vmax    = (MyFloat)(MyGravFloat) soa.vmax[k];
+    c.divVmax = (MyFloat)(MyGravFloat) soa.divVmax[k];
+    c.maxsoft = (MyFloat)(MyGravFloat) soa.maxsoft[k];
+#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
+    c.gasmass = (MyFloat)(MyGravFloat) soa.gasmass[k];
+#endif
+#ifdef RT_USE_GRAVTREE
+    for(int b = 0; b < N_RT_FREQ_BINS; b++) {c.stellar_lum[b] = (MyFloat)(MyGravFloat) soa.stellar_lum[(size_t)k * N_RT_FREQ_BINS + b];}
+#ifdef CHIMES_STELLAR_FLUXES
+    for(int b = 0; b < CHIMES_LOCAL_UV_NBINS; b++) {
+        c.chimes_G0[b]  = soa.chimes_stellar_lum_G0[(size_t)k * CHIMES_LOCAL_UV_NBINS + b];
+        c.chimes_ion[b] = soa.chimes_stellar_lum_ion[(size_t)k * CHIMES_LOCAL_UV_NBINS + b];
+    }
+#endif
+#endif
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+    c.rt_s  = Vec3<MyFloat>{(MyFloat)(MyGravFloat) soa.rt_source_lum_s[k][0],
+                            (MyFloat)(MyGravFloat) soa.rt_source_lum_s[k][1],
+                            (MyFloat)(MyGravFloat) soa.rt_source_lum_s[k][2]};
+    c.rt_vs = Vec3<MyFloat>{(MyFloat)(MyGravFloat) soa.rt_source_lum_vs[k][0],
+                            (MyFloat)(MyGravFloat) soa.rt_source_lum_vs[k][1],
+                            (MyFloat)(MyGravFloat) soa.rt_source_lum_vs[k][2]};
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+    c.sink_lum = (MyFloat)(MyGravFloat) soa.sink_lum[k];
+    c.sink_lum_grad = Vec3<MyFloat>{(MyFloat)(MyGravFloat) soa.sink_lum_grad[k][0],
+                                    (MyFloat)(MyGravFloat) soa.sink_lum_grad[k][1],
+                                    (MyFloat)(MyGravFloat) soa.sink_lum_grad[k][2]};
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    c.cr_inject = (MyFloat)(MyGravFloat) soa.cr_injection[k];
+#endif
+#ifdef SINK_CALC_DISTANCES
+    c.sink_mass = (MyFloat)(MyGravFloat) soa.sink_mass[k];
+    c.sink_pos = Vec3<MyFloat>{(MyFloat)(MyGravFloat) soa.sink_pos[k][0],
+                               (MyFloat)(MyGravFloat) soa.sink_pos[k][1],
+                               (MyFloat)(MyGravFloat) soa.sink_pos[k][2]};
+#if defined(SINK_NODE_MOTION_TRACKED)
+    c.N_SINK = soa.N_SINK[k];
+    c.sink_vel = Vec3<MyFloat>{(MyFloat)(MyGravFloat) soa.sink_vel[k][0],
+                               (MyFloat)(MyGravFloat) soa.sink_vel[k][1],
+                               (MyFloat)(MyGravFloat) soa.sink_vel[k][2]};
+#endif
+#if defined(SPECIAL_POINT_MOTION)
+    c.sink_acc = Vec3<MyFloat>{(MyFloat)(MyGravFloat) soa.sink_acc[k][0],
+                               (MyFloat)(MyGravFloat) soa.sink_acc[k][1],
+                               (MyFloat)(MyGravFloat) soa.sink_acc[k][2]};
+#endif
+#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+    c.max_fbvel = (MyFloat)(MyGravFloat) soa.MaxFeedbackVel[k];
+#endif
+#endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+    for(int t = 0; t < 6; t++) {c.tidal[t] = (MyFloat)(MyGravFloat) soa.tidal_tensorps[(size_t)k * 6ULL + t];}
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+    c.mass_dm = (MyFloat)(MyGravFloat) soa.mass_dm[k];
+    c.s_dm = Vec3<MyFloat>{(MyFloat)(MyGravFloat) soa.s_dm[k][0],
+                           (MyFloat)(MyGravFloat) soa.s_dm[k][1],
+                           (MyFloat)(MyGravFloat) soa.s_dm[k][2]};
+    c.vs_dm = Vec3<MyFloat>{(MyFloat)(MyGravFloat) soa.vs_dm[k][0],
+                            (MyFloat)(MyGravFloat) soa.vs_dm[k][1],
+                            (MyFloat)(MyGravFloat) soa.vs_dm[k][2]};
+#endif
+    return c;
+}
+
+KOKKOS_INLINE_FUNCTION static void
+topnode_store_soa_and_stage_(const struct gpu_gravity_tree_soa_t &soa, int k,
+                              const double nominal_len, double excess,
+                              const moment_node_ref<MyFloat> &r,
+                              unsigned int child_types, MyFloat *hmax_per_type,
+                              struct TopnodeResumStaged &out)
+{
+    const MyFloat wanted = (MyFloat)(nominal_len + excess);
+    if(wanted > soa.len[k]) {soa.len[k] = wanted;}
+    soa.s[k]       = Vec3<MyGravFloat>{(MyGravFloat)(*r.s)[0], (MyGravFloat)(*r.s)[1], (MyGravFloat)(*r.s)[2]};
+    soa.mass[k]    = (MyGravFloat)*r.mass;
+    soa.node_vs[k] = Vec3<MyGravFloat>{(MyGravFloat)(*r.vs)[0], (MyGravFloat)(*r.vs)[1], (MyGravFloat)(*r.vs)[2]};
+    soa.N_part[k]  = *r.Npart;
+    soa.hmax[k]    = (MyGravFloat)*r.hmax;
+    soa.vmax[k]    = (MyGravFloat)*r.vmax;
+    soa.divVmax[k] = (MyGravFloat)*r.divVmax;
+    soa.maxsoft[k] = (MyGravFloat)*r.maxsoft;
+#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
+    soa.gasmass[k] = (MyGravFloat)*r.gasmass;
+#endif
+#ifdef RT_USE_GRAVTREE
+    for(int b = 0; b < N_RT_FREQ_BINS; b++) {soa.stellar_lum[(size_t)k * N_RT_FREQ_BINS + b] = (MyGravFloat)r.stellar_lum[b];}
+#ifdef CHIMES_STELLAR_FLUXES
+    for(int b = 0; b < CHIMES_LOCAL_UV_NBINS; b++) {
+        soa.chimes_stellar_lum_G0[(size_t)k * CHIMES_LOCAL_UV_NBINS + b] = r.chimes_G0[b];
+        soa.chimes_stellar_lum_ion[(size_t)k * CHIMES_LOCAL_UV_NBINS + b] = r.chimes_ion[b];
+    }
+#endif
+#endif
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+    soa.rt_source_lum_s[k]  = Vec3<MyGravFloat>{(MyGravFloat)(*r.rt_s)[0], (MyGravFloat)(*r.rt_s)[1], (MyGravFloat)(*r.rt_s)[2]};
+    soa.rt_source_lum_vs[k] = Vec3<MyGravFloat>{(MyGravFloat)(*r.rt_vs)[0], (MyGravFloat)(*r.rt_vs)[1], (MyGravFloat)(*r.rt_vs)[2]};
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+    soa.sink_lum[k] = (MyGravFloat)*r.sink_lum;
+    soa.sink_lum_grad[k] = Vec3<MyGravFloat>{(MyGravFloat)(*r.sink_lum_grad)[0], (MyGravFloat)(*r.sink_lum_grad)[1], (MyGravFloat)(*r.sink_lum_grad)[2]};
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    soa.cr_injection[k] = (MyGravFloat)*r.cr_inject;
+#endif
+#ifdef SINK_CALC_DISTANCES
+    soa.sink_mass[k] = (MyGravFloat)*r.sink_mass;
+    soa.sink_pos[k] = Vec3<MyGravFloat>{(MyGravFloat)(*r.sink_pos)[0], (MyGravFloat)(*r.sink_pos)[1], (MyGravFloat)(*r.sink_pos)[2]};
+#if defined(SINK_NODE_MOTION_TRACKED)
+    soa.N_SINK[k] = *r.N_SINK;
+    soa.sink_vel[k] = Vec3<MyGravFloat>{(MyGravFloat)(*r.sink_vel)[0], (MyGravFloat)(*r.sink_vel)[1], (MyGravFloat)(*r.sink_vel)[2]};
+#endif
+#if defined(SPECIAL_POINT_MOTION)
+    soa.sink_acc[k] = Vec3<MyGravFloat>{(MyGravFloat)(*r.sink_acc)[0], (MyGravFloat)(*r.sink_acc)[1], (MyGravFloat)(*r.sink_acc)[2]};
+#endif
+#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+    soa.MaxFeedbackVel[k] = (MyGravFloat)*r.max_fbvel;
+#endif
+#endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+    for(int t = 0; t < 6; t++) {soa.tidal_tensorps[(size_t)k * 6ULL + t] = (MyGravFloat)r.tidal[t];}
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+    soa.mass_dm[k] = (MyGravFloat)*r.mass_dm;
+    soa.s_dm[k] = Vec3<MyGravFloat>{(MyGravFloat)(*r.s_dm)[0], (MyGravFloat)(*r.s_dm)[1], (MyGravFloat)(*r.s_dm)[2]};
+    soa.vs_dm[k] = Vec3<MyGravFloat>{(MyGravFloat)(*r.vs_dm)[0], (MyGravFloat)(*r.vs_dm)[1], (MyGravFloat)(*r.vs_dm)[2]};
+#endif
+    const unsigned int multiple = (*r.Npart > 1) ? (1u << BITFLAG_MULTIPLEPARTICLES) : 0u;
+    soa.bitflags[k] = (soa.bitflags[k] & ~((1u << BITFLAG_MULTIPLEPARTICLES) | BITFLAG_TYPEPRESENT_MASK))
+                    | multiple | ((child_types << BITFLAG_TYPEPRESENT_SHIFT) & BITFLAG_TYPEPRESENT_MASK);
+    for(int t = 0; t < 6; t++) {soa.hmax_per_type[(size_t)k * 6ULL + t] = hmax_per_type[t];}
+
+    out.len = soa.len[k]; out.mass = *r.mass; out.s = *r.s; out.vs = *r.vs; out.Npart = *r.Npart;
+    out.hmax = *r.hmax; out.vmax = *r.vmax; out.divVmax = *r.divVmax; out.maxsoft = *r.maxsoft;
+    out.bitflags = soa.bitflags[k];
+    for(int t = 0; t < 6; t++) {out.hmax_per_type[t] = hmax_per_type[t];}
+#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
+    out.gasmass = *r.gasmass;
+#endif
+#ifdef RT_USE_GRAVTREE
+    for(int b = 0; b < N_RT_FREQ_BINS; b++) {out.stellar_lum[b] = r.stellar_lum[b];}
+#ifdef CHIMES_STELLAR_FLUXES
+    for(int b = 0; b < CHIMES_LOCAL_UV_NBINS; b++) {out.chimes_G0[b] = r.chimes_G0[b]; out.chimes_ion[b] = r.chimes_ion[b];}
+#endif
+#endif
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+    out.rt_s = *r.rt_s; out.rt_vs = *r.rt_vs;
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+    out.sink_lum = *r.sink_lum; out.sink_lum_grad = *r.sink_lum_grad;
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    out.cr_inject = (MyFloat)*r.cr_inject;
+#endif
+#ifdef SINK_CALC_DISTANCES
+    out.sink_mass = *r.sink_mass; out.sink_pos = *r.sink_pos;
+#if defined(SINK_NODE_MOTION_TRACKED)
+    out.N_SINK = *r.N_SINK; out.sink_vel = *r.sink_vel;
+#endif
+#if defined(SPECIAL_POINT_MOTION)
+    out.sink_acc = *r.sink_acc;
+#endif
+#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+    out.max_fbvel = *r.max_fbvel;
+#endif
+#endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+    for(int t = 0; t < 6; t++) {out.tidal[t] = r.tidal[t];}
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+    out.mass_dm = *r.mass_dm; out.s_dm = *r.s_dm; out.vs_dm = *r.vs_dm;
+#endif
+    out.excess = excess;
+}
+
+KOKKOS_INLINE_FUNCTION static void topnode_resum_device_node_(const struct gpu_gravity_tree_soa_t &soa,
+                                                               const struct TopnodeResumLevelEntry *entries,
+                                                               int entry_idx, int tree_base, int max_nodes,
+                                                               double *excess, struct TopnodeResumStaged *out)
+{
+    const int k = entries[entry_idx].soa_index;
+    const double nominal_len = entries[entry_idx].nominal_len;
+    const double child_nominal_len = 0.5 * nominal_len;
+    MyFloat mass = 0, hmax = 0, vmax = 0, divVmax = 0, maxsoft = 0;
+    Vec3<MyFloat> s = {}, vs = {};
+    long count_particles = 0;
+    MyFloat hmax_per_type[6] = {};
+    unsigned int child_types = 0;
+#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
+    MyFloat gasmass = 0;
+#endif
+#ifdef RT_USE_GRAVTREE
+    MyFloat stellar_lum[N_RT_FREQ_BINS] = {};
+#ifdef CHIMES_STELLAR_FLUXES
+    double chimes_G0[CHIMES_LOCAL_UV_NBINS] = {}, chimes_ion[CHIMES_LOCAL_UV_NBINS] = {};
+#endif
+#endif
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+    Vec3<MyFloat> rt_s = {}, rt_vs = {};
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+    MyFloat sink_lum = 0; Vec3<MyFloat> sink_lum_grad = {};
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    MyFloat cr_inject = 0;
+#endif
+#ifdef SINK_CALC_DISTANCES
+    MyFloat sink_mass = 0; Vec3<MyFloat> sink_pos = {};
+#if defined(SINK_NODE_MOTION_TRACKED)
+    int N_SINK = 0; Vec3<MyFloat> sink_vel = {};
+#endif
+#if defined(SPECIAL_POINT_MOTION)
+    Vec3<MyFloat> sink_acc = {};
+#endif
+#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+    MyFloat max_fbvel = 0;
+#endif
+#endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+    SymmetricTensor2<MyFloat> tidal = {};
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+    MyFloat mass_dm = 0; Vec3<MyFloat> s_dm = {}, vs_dm = {};
+#endif
+
+    moment_node_ref<MyFloat> ref = {};
+    ref.mass = &mass; ref.s = &s; ref.vs = &vs; ref.Npart = &count_particles;
+    ref.hmax = &hmax; ref.vmax = &vmax; ref.divVmax = &divVmax; ref.maxsoft = &maxsoft;
+    ref.bitflags = NULL;
+#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
+    ref.gasmass = &gasmass;
+#endif
+#ifdef RT_USE_GRAVTREE
+    ref.stellar_lum = stellar_lum;
+#ifdef CHIMES_STELLAR_FLUXES
+    ref.chimes_G0 = chimes_G0; ref.chimes_ion = chimes_ion;
+#endif
+#endif
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+    ref.rt_s = &rt_s; ref.rt_vs = &rt_vs;
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+    ref.sink_lum = &sink_lum; ref.sink_lum_grad = &sink_lum_grad;
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    ref.cr_inject = &cr_inject;
+#endif
+#ifdef SINK_CALC_DISTANCES
+    ref.sink_mass = &sink_mass; ref.sink_pos = &sink_pos;
+#if defined(SINK_NODE_MOTION_TRACKED)
+    ref.N_SINK = &N_SINK; ref.sink_vel = &sink_vel;
+#endif
+#if defined(SPECIAL_POINT_MOTION)
+    ref.sink_acc = &sink_acc;
+#endif
+#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+    ref.max_fbvel = &max_fbvel;
+#endif
+#endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+    ref.tidal = tidal.data;
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+    ref.mass_dm = &mass_dm; ref.s_dm = &s_dm; ref.vs_dm = &vs_dm;
+#endif
+
+    double node_excess = 0;
+    int child = soa.nextnode[k];
+    for(int j = 0; j < 8; j++) {
+        const int ck = child - tree_base;
+        if(child < tree_base || ck < 0 || ck >= max_nodes) {
+            Kokkos::atomic_max(&out[0].status, 1); return;
+        }
+        const bool internal = (soa.bitflags[ck] & (1u << BITFLAG_INTERNAL_TOPLEVEL)) != 0;
+        const double child_excess = internal ? excess[ck] : (double)soa.len[ck] - child_nominal_len;
+        if(child_excess > node_excess) {node_excess = child_excess;}
+        const moment_node_accum<MyFloat> c = topnode_child_accum_soa_(soa, ck);
+        moment_accum_add_child_normalized<moment_plain_ops, MyFloat>(ref, c);
+        child_types |= NODE_TYPE_PRESENCE(soa.bitflags[ck]);
+        for(int t = 0; t < 6; t++) {
+            const MyFloat hv = soa.hmax_per_type[(size_t)ck * 6ULL + t];
+            if(hv > hmax_per_type[t]) {hmax_per_type[t] = hv;}
+        }
+        child = soa.sibling[ck];
+    }
+    moment_finalize<MyFloat>(ref, Vec3<MyFloat>{(MyFloat)soa.center[k][0],
+                                                (MyFloat)soa.center[k][1],
+                                                (MyFloat)soa.center[k][2]});
+    const double own_excess = (double)soa.len[k] - nominal_len;
+    if(own_excess > node_excess) {node_excess = own_excess;}
+    excess[k] = node_excess;
+    topnode_store_soa_and_stage_(soa, k, nominal_len, node_excess, ref, child_types, hmax_per_type, out[entry_idx]);
+}
+
+static int topnode_depth_and_level_(int t, int cur_level, int *height, int *level_from_root, int n)
+{
+    if(t < 0 || t >= n) {return -1;}
+    level_from_root[t] = cur_level;
+    if(height[t] >= 0) {return height[t];}
+    if(TopNodes[t].Daughter < 0) {height[t] = 0; return 0;}
+    int max_child = 0;
+    for(int j = 0; j < 8; j++) {
+        const int h = topnode_depth_and_level_(TopNodes[t].Daughter + j, cur_level + 1, height, level_from_root, n);
+        if(h < 0) {return -1;}
+        if(h > max_child) {max_child = h;}
+    }
+    height[t] = max_child + 1;
+    return height[t];
+}
+
+struct TopnodeResumPool {
+    void  *d_entries;
+    size_t entries_cap;
+    void  *d_excess;
+    size_t excess_cap;
+    void  *d_out;
+    size_t out_cap;
+    struct TopnodeResumStaged *h_staged_pin;
+    size_t staged_pin_cap;
+};
+static TopnodeResumPool g_topnode_resum_pool = {NULL, 0, NULL, 0, NULL, 0, NULL, 0};
+
+static void topnode_resum_pool_release_(void)
+{
+    if(g_topnode_resum_pool.d_out) {gizmo_gpu_free_device(g_topnode_resum_pool.d_out); g_topnode_resum_pool.d_out = NULL; g_topnode_resum_pool.out_cap = 0;}
+    if(g_topnode_resum_pool.d_excess) {gizmo_gpu_free_device(g_topnode_resum_pool.d_excess); g_topnode_resum_pool.d_excess = NULL; g_topnode_resum_pool.excess_cap = 0;}
+    if(g_topnode_resum_pool.d_entries) {gizmo_gpu_free_device(g_topnode_resum_pool.d_entries); g_topnode_resum_pool.d_entries = NULL; g_topnode_resum_pool.entries_cap = 0;}
+    if(g_topnode_resum_pool.h_staged_pin) {gizmo_gpu_free_pinned_host(g_topnode_resum_pool.h_staged_pin); g_topnode_resum_pool.h_staged_pin = NULL; g_topnode_resum_pool.staged_pin_cap = 0;}
+}
+
+static void topnode_apply_staged_(const std::vector<int> &node_slots,
+                                  const struct TopnodeResumStaged *staged, int n)
+{
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(n > 4096)
+#endif
+    for(int i = 0; i < n; i++) {
+        const int no = node_slots[(size_t)i];
+        const struct TopnodeResumStaged &v = staged[i];
+        if(v.len > Nodes[no].len) {Nodes[no].len = v.len;}
+        Nodes[no].u.d.mass = v.mass; Nodes[no].u.d.s = v.s; Nodes[no].N_part = v.Npart;
+        Nodes[no].maxsoft = v.maxsoft; Nodes[no].u.d.bitflags = v.bitflags;
+        Extnodes[no].vs = v.vs; Extnodes[no].hmax = v.hmax; Extnodes[no].vmax = v.vmax;
+        Extnodes[no].divVmax = v.divVmax; Extnodes[no].Flag = GlobFlag;
+        for(int t = 0; t < 6; t++) {Extnodes[no].hmax_per_type[t] = v.hmax_per_type[t];}
+#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
+        Nodes[no].gasmass = v.gasmass;
+#endif
+#ifdef RT_USE_GRAVTREE
+        for(int b = 0; b < N_RT_FREQ_BINS; b++) {Nodes[no].stellar_lum[b] = v.stellar_lum[b];}
+#ifdef CHIMES_STELLAR_FLUXES
+        for(int b = 0; b < CHIMES_LOCAL_UV_NBINS; b++) {Nodes[no].chimes_stellar_lum_G0[b] = v.chimes_G0[b]; Nodes[no].chimes_stellar_lum_ion[b] = v.chimes_ion[b];}
+#endif
+#endif
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+        Nodes[no].rt_source_lum_s = v.rt_s; Extnodes[no].rt_source_lum_vs = v.rt_vs;
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+        Nodes[no].sink_lum = v.sink_lum; Nodes[no].sink_lum_grad = v.sink_lum_grad;
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+        Nodes[no].cr_injection = v.cr_inject;
+#endif
+#ifdef SINK_CALC_DISTANCES
+        Nodes[no].sink_mass = v.sink_mass; Nodes[no].sink_pos = v.sink_pos;
+#if defined(SINK_NODE_MOTION_TRACKED)
+        Nodes[no].N_SINK = v.N_SINK; Nodes[no].sink_vel = v.sink_vel;
+#endif
+#if defined(SPECIAL_POINT_MOTION)
+        Nodes[no].sink_acc = v.sink_acc;
+#endif
+#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+        Nodes[no].MaxFeedbackVel = v.max_fbvel;
+#endif
+#endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+        for(int t = 0; t < 6; t++) {Nodes[no].tidal_tensorps_prevstep.data[t] = v.tidal[t];}
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+        Nodes[no].mass_dm = v.mass_dm; Nodes[no].s_dm = v.s_dm; Extnodes[no].vs_dm = v.vs_dm;
+#endif
+    }
+}
+
+/* 0: complete, 1: unsupported/OOM before launch (use AoS fallback), -1: launched-device failure. */
+extern "C" int gpu_topnode_moment_resum_device(void)
+{
+#if !defined(KOKKOS_ENABLE_HIP) && !defined(KOKKOS_ENABLE_CUDA)
+    return 1;
+#else
+    if(NTopnodes <= 0 || NTask <= 1 || gizmo_gpu_is_host_backend()) {return 1;}
+    struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
+    if(!soa || !soa->center || !soa->len || !soa->s || !soa->mass || !soa->node_vs || !soa->N_part
+       || !soa->hmax || !soa->vmax || !soa->divVmax || !soa->maxsoft || !soa->bitflags
+       || !soa->nextnode || !soa->sibling || !soa->hmax_per_type || !TopNodes || !TopNodeNodeIndex) {return 1;}
+    if(soa->hmax_per_type_cap < MaxNodes || gpu_gravity_tree_capacity() < MaxNodes) {return 1;}
+#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
+    if(!soa->gasmass) {return 1;}
+#endif
+#ifdef RT_USE_GRAVTREE
+    if(!soa->stellar_lum
+#ifdef CHIMES_STELLAR_FLUXES
+       || !soa->chimes_stellar_lum_G0 || !soa->chimes_stellar_lum_ion
+#endif
+    ) {return 1;}
+#endif
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+    if(!soa->rt_source_lum_s || !soa->rt_source_lum_vs) {return 1;}
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+    if(!soa->sink_lum || !soa->sink_lum_grad) {return 1;}
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    if(!soa->cr_injection) {return 1;}
+#endif
+#ifdef SINK_CALC_DISTANCES
+    if(!soa->sink_mass || !soa->sink_pos) {return 1;}
+#if defined(SINK_NODE_MOTION_TRACKED)
+    if(!soa->N_SINK || !soa->sink_vel) {return 1;}
+#endif
+#if defined(SPECIAL_POINT_MOTION)
+    if(!soa->sink_acc) {return 1;}
+#endif
+#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+    if(!soa->MaxFeedbackVel) {return 1;}
+#endif
+#endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+    if(!soa->tidal_tensorps) {return 1;}
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+    if(!soa->mass_dm || !soa->s_dm || !soa->vs_dm) {return 1;}
+#endif
+    std::vector<TopnodeResumLevelEntry> entries;
+    std::vector<int> node_slots;
+    std::vector<int> level_offsets;
+    int root_height = 0;
+    const int tree_base = All.TreeNodeIndexBase;
+    const int max_nodes = MaxNodes;
+    try {
+        std::vector<int> height((size_t)NTopnodes, -1);
+        std::vector<int> level_from_root((size_t)NTopnodes, 0);
+        root_height = topnode_depth_and_level_(0, 0, height.data(), level_from_root.data(), NTopnodes);
+        if(root_height <= 0) {return root_height == 0 ? 0 : 1;}
+        entries.reserve((size_t)NTopnodes);
+        node_slots.reserve((size_t)NTopnodes);
+        level_offsets.assign((size_t)root_height + 2, 0);
+        for(int h = 1; h <= root_height; h++) {
+            for(int t = 0; t < NTopnodes; t++) if(height[(size_t)t] == h) {
+                const int no = TopNodeNodeIndex[t];
+                if(no < tree_base || no >= tree_base + max_nodes) {return 1;}
+                TopnodeResumLevelEntry e = {no - tree_base, DomainLen};
+                const int lvl = level_from_root[(size_t)t];
+                for(int q = 0; q < lvl; q++) {e.nominal_len *= 0.5;}
+                entries.push_back(e); node_slots.push_back(no);
+            }
+            level_offsets[(size_t)h + 1] = (int)entries.size();
+        }
+    } catch(const std::bad_alloc &) {
+        return 1;
+    }
+    if(entries.empty()) {return 0;}
+    const size_t nent = entries.size();
+    const size_t need_entries = nent * sizeof(TopnodeResumLevelEntry);
+    const size_t need_excess = (size_t)max_nodes * sizeof(double);
+    const size_t need_out = nent * sizeof(TopnodeResumStaged);
+    bool launched = false;
+    try {
+        if(g_topnode_resum_pool.entries_cap < need_entries) {
+            void *p = gizmo_gpu_alloc_device(need_entries, "topnode_resum_entries");
+            if(!p) {return 1;}
+            if(g_topnode_resum_pool.d_entries) {gizmo_gpu_free_device(g_topnode_resum_pool.d_entries);}
+            g_topnode_resum_pool.d_entries = p; g_topnode_resum_pool.entries_cap = need_entries;
+        }
+        if(g_topnode_resum_pool.excess_cap < need_excess) {
+            void *p = gizmo_gpu_alloc_device(need_excess, "topnode_resum_excess");
+            if(!p) {return 1;}
+            if(g_topnode_resum_pool.d_excess) {gizmo_gpu_free_device(g_topnode_resum_pool.d_excess);}
+            g_topnode_resum_pool.d_excess = p; g_topnode_resum_pool.excess_cap = need_excess;
+        }
+        if(g_topnode_resum_pool.out_cap < need_out) {
+            void *p = gizmo_gpu_alloc_device(need_out, "topnode_resum_staged");
+            if(!p) {return 1;}
+            if(g_topnode_resum_pool.d_out) {gizmo_gpu_free_device(g_topnode_resum_pool.d_out);}
+            g_topnode_resum_pool.d_out = p; g_topnode_resum_pool.out_cap = need_out;
+        }
+        if(g_topnode_resum_pool.staged_pin_cap < nent) {
+            struct TopnodeResumStaged *p = (struct TopnodeResumStaged *)gizmo_gpu_alloc_pinned_host(need_out, "topnode_resum_staged_pin");
+            if(!p) {return 1;}
+            if(g_topnode_resum_pool.h_staged_pin) {gizmo_gpu_free_pinned_host(g_topnode_resum_pool.h_staged_pin);}
+            g_topnode_resum_pool.h_staged_pin = p; g_topnode_resum_pool.staged_pin_cap = nent;
+        }
+        void *d_entries = g_topnode_resum_pool.d_entries;
+        void *d_excess  = g_topnode_resum_pool.d_excess;
+        void *d_out     = g_topnode_resum_pool.d_out;
+        if(!gizmo_gpu_copy_to_device_staged(d_entries, entries.data(), need_entries)) {return 1;}
+        TopnodeResumStaged zero = {};
+        if(!gizmo_gpu_copy_to_device_staged(d_out, &zero, sizeof(zero))) {return 1;}
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+        const struct gpu_gravity_tree_soa_t soa_v = *soa;
+        using ExSp = Kokkos::DefaultExecutionSpace; ExSp ex;
+        launched = true;
+        /* Bottom-up by height from leaves: h=1 (parents of topleaves) up to h=root_height (root). */
+        for(int h = 1; h <= root_height; h++) {
+            const int first = level_offsets[(size_t)h], last = level_offsets[(size_t)h + 1];
+            if(last <= first) {continue;}
+            Kokkos::parallel_for("topnode_resum_level", Kokkos::RangePolicy<ExSp>(ex, first, last), KOKKOS_LAMBDA(int i) {
+                topnode_resum_device_node_(soa_v, (const TopnodeResumLevelEntry *)d_entries, i,
+                                           tree_base, max_nodes, (double *)d_excess, (TopnodeResumStaged *)d_out);
+            });
+        }
+        using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+        Kokkos::View<unsigned char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm> h_out((unsigned char *)g_topnode_resum_pool.h_staged_pin, need_out);
+        Kokkos::View<const unsigned char *, GIZMO_KOKKOS_DEVICE_SPACE, Unm> d_out_v((const unsigned char *)d_out, need_out);
+        Kokkos::deep_copy(ex, h_out, d_out_v);
+        ex.fence("topnode_resum_levels");
+        if(gizmo_gpu_check_last_error("topnode_resum_levels", (int)nent) != 0) {throw std::runtime_error("topnode resum kernel failed");}
+        if(g_topnode_resum_pool.h_staged_pin[0].status) {throw std::runtime_error("topnode resum invalid device topology");}
+        topnode_apply_staged_(node_slots, g_topnode_resum_pool.h_staged_pin, (int)nent);
+        return 0;
+    } catch(...) {
+        try {Kokkos::fence("topnode_resum_recover");} catch(...) {}
+        return launched ? -1 : 1;
+    }
+#endif
+}
+
+extern "C" int gpu_topnode_moment_resum(void)
+{
+    const int device_status = gpu_topnode_moment_resum_device();
+    if(device_status == 0) {return 0;}
+    if(device_status < 0) {return 1;}
+    return gpu_topnode_moment_resum_aos_();
 }
 
 /* ===================================================================== */
@@ -1350,6 +1968,7 @@ extern "C" int gpu_let_install_ring_trim_if_idle(void)
 extern "C" void gpu_let_install_ring_release(void)
 {
     (void) gpu_let_install_soa_async_drain_all();
+    topnode_resum_pool_release_();
     g_let_ring.closed = 1;
     let_ring_free_slot_bufs_unfenced(g_let_ring.slot[0]);
     for(int i = 0; i < GIZMO_LET_SOA_ASYNC_SLOTS; i++) {

@@ -134,13 +134,14 @@ int gpu_set_soa_bitflags(int abs_idx, unsigned int new_bitflags);
  * an on-demand LET patch attaches children to a previously truncated foreign node). */
 int gpu_set_soa_foreign_leaf_tag(int abs_idx, int new_tag);
 
-/* Re-sum ancestor topnode moments directly in SoA after the
- * foreign pseudo data is in place (i.e. after gpu_scatter_pseudo_to_soa).
- * Recursive CPU walk of the topnode tree (all NTopnodes nodes; typically
- * O(100-1000) so CPU is fine).  Reads/writes SoA bitflags, s, mass,
- * node_vs, hmax, vmax, divVmax, N_part, maxsoft + all conditional payloads.
- * Replaces force_treeupdate_pseudos().  Returns 0 on success. */
+/* Re-sum ancestor topnode moments directly in SoA after the foreign pseudo
+ * data is in place.  GPU builds use gpu_topnode_moment_resum_device() when
+ * the required SoA fields are resident; Frontier_CPU/non-GPU/unsupported or
+ * OOM cases use the exact host AoS fallback.  Returns 0 on success. */
 int gpu_topnode_moment_resum(void);
+/* GPU bottom-up level-by-level SoA resum; returns 1 when the caller should use
+ * the exact host AoS fallback, and a negative value on a launched-device error. */
+int gpu_topnode_moment_resum_device(void);
 
 #ifdef __cplusplus
 }
