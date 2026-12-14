@@ -241,9 +241,13 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
     (void)rt_ion_sums_opt;
 #endif
 #ifdef COOL_LOW_TEMPERATURES
+    double heavy_ions_lo_val = 0.0, heavy_ions_hi_val = 0.0;
+    int heavy_ions_lo_ready = 0, heavy_ions_hi_ready = 0;
 #ifdef SIMPLE_STEADYSTATE_CHEMISTRY
     const double alkali_elec = (target >= 0) ? return_electron_fraction_from_alkali(target, T_lin, pp, cell) : 0.0;
     const double mol_ion_elec = (target >= 0) ? return_electron_fraction_from_molecular_ions(target, T_lin, pp, cell) : 0.0;
+    struct CplusNeLoopInvariants cplus_inv = {};
+    if(target >= 0) { cplus_inv = cplus_ne_loop_prepare(target, T_lin, shieldfac, pp, cell); }
 #endif
 #endif
 
@@ -323,11 +327,23 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
         neold = n_elec;
         n_elec = nHp + nHep + 2 * nHepp;
 #ifdef COOL_LOW_TEMPERATURES
-        n_elec += return_electron_fraction_from_heavy_ions(target, T_lin, rho, n_elec, pp, cell);
+        if(n_elec > 0.01) {
+            if(!heavy_ions_hi_ready) {
+                heavy_ions_hi_val = return_electron_fraction_from_heavy_ions(target, T_lin, rho, n_elec, pp, cell);
+                heavy_ions_hi_ready = 1;
+            }
+            n_elec += heavy_ions_hi_val;
+        } else {
+            if(!heavy_ions_lo_ready) {
+                heavy_ions_lo_val = return_electron_fraction_from_heavy_ions(target, T_lin, rho, n_elec, pp, cell);
+                heavy_ions_lo_ready = 1;
+            }
+            n_elec += heavy_ions_lo_val;
+        }
 #ifdef SIMPLE_STEADYSTATE_CHEMISTRY
         if(target >= 0) {
             n_elec += alkali_elec + mol_ion_elec;
-            n_elec += return_electron_fraction_from_Cplus(target, T_lin, neold, shieldfac, pp, cell);
+            n_elec += cplus_ne_loop_eval(cplus_inv, neold);
             n_elec += return_electron_fraction_from_Oplus(target, nHp, pp, cell);
         }
 #endif
@@ -470,7 +486,11 @@ double convert_temp_to_u_impl(double temp, double rho, int target, double *cv, d
    convert_u_to_temp — internal energy to temperature
    ================================================================ */
 #if defined(EOS_SUBSTELLAR_ISM)
+#if defined(__HIPCC__)
+static inline __attribute__((noinline)) KOKKOS_FUNCTION
+#else
 KOKKOS_INLINE_FUNCTION
+#endif
 double convert_u_to_temp_impl(double u, double rho, int target, double *ne, double *nH0, double *nHp, double *nHe0, double *nHep, double *nHepp, double *mu, struct particle_data *pp, struct gas_cell_data *cell, const struct PhysicsTablesView *tables,
                               const double *rt_ion_sums_opt = nullptr, double local_gammamult_opt = -1.0) {
     double dT = 1e100, dT_old = 1e100, du=1e100, du_old=1e100, temp = 0.9 * u * PROTONMASS_CGS / BOLTZMANN_CGS, cv, u_from_temp;
@@ -512,7 +532,11 @@ double convert_u_to_temp_impl(double u, double rho, int target, double *ne, doub
 
 #else /* !EOS_SUBSTELLAR_ISM: default convert_u_to_temp */
 
+#if defined(__HIPCC__)
+static inline __attribute__((noinline)) KOKKOS_FUNCTION
+#else
 KOKKOS_INLINE_FUNCTION
+#endif
 double convert_u_to_temp_impl(double u, double rho, int target, double *ne_guess, double *nH0_guess, double *nHp_guess, double *nHe0_guess, double *nHep_guess, double *nHepp_guess, double *mu_guess, struct particle_data *pp, struct gas_cell_data *cell, const struct PhysicsTablesView *tables,
                               const double *rt_ion_sums_opt = nullptr, double local_gammamult_opt = -1.0)
 {

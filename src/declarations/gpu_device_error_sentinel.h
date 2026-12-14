@@ -39,7 +39,11 @@ static __managed__ struct gizmo_gpu_err_sentinel_t gizmo_gpu_err_sentinel = {0, 
  * on host this is a no-op (the host endrun path is the soft-stop request, which
  * does not route through here). first-set-wins; we trap immediately after, and the
  * host-side request is itself first-set-wins, so a benign race is fine. */
+#if defined(__HIPCC__) || defined(__clang__) || defined(__GNUC__)
+static __host__ __device__ __attribute__((always_inline)) inline void gizmo_gpu_device_record_error(int code, int line) {
+#else
 static __host__ __device__ inline void gizmo_gpu_device_record_error(int code, int line) {
+#endif
 #if defined(__CUDA_ARCH__) || __HIP_DEVICE_COMPILE__
     if(atomicCAS(&gizmo_gpu_err_sentinel.set, 0, 1) == 0) {
         gizmo_gpu_err_sentinel.code = code;

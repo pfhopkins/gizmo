@@ -53,7 +53,7 @@ bool rootfind_brackets(double a, double b)
 
 } /* namespace detail */
 
-template <typename F>
+template <bool AlreadyBracketed = false, typename F>
 KOKKOS_INLINE_FUNCTION
 BrentRootfindResult brent_rootfind(F&& func,
                                    double x_a, double x_b,
@@ -77,89 +77,95 @@ BrentRootfindResult brent_rootfind(F&& func,
         BrentRootfindResult r_fail = {x_b, fabs(x_b - x_a), max_iter + 1, 1};
         return r_fail;
     }
-    if(!isfinite(expand_min) || !isfinite(expand_max) || (expand_min > expand_max)) {
-        PRINT_WARNING("ERROR: Invalid expansion limits supplied to brent_rootfind. "
-                      "x_a=%g x_b=%g expand_min=%g expand_max=%g\n",
-                      x_a, x_b, expand_min, expand_max);
-        endrun(234528);
-        BrentRootfindResult r_fail = {x_b, fabs(x_b - x_a), max_iter + 1, 1};
-        return r_fail;
-    }
-    if(detail::rootfind_same_sign(f_a, f_b)) {
-        if((x_a < expand_min) || (x_a > expand_max) || (x_b < expand_min) || (x_b > expand_max)) {
-            PRINT_WARNING("ERROR: Unbracketed endpoints outside expansion limits in brent_rootfind. "
+    if constexpr (!AlreadyBracketed) {
+        if(!isfinite(expand_min) || !isfinite(expand_max) || (expand_min > expand_max)) {
+            PRINT_WARNING("ERROR: Invalid expansion limits supplied to brent_rootfind. "
                           "x_a=%g x_b=%g expand_min=%g expand_max=%g\n",
                           x_a, x_b, expand_min, expand_max);
             endrun(234528);
             BrentRootfindResult r_fail = {x_b, fabs(x_b - x_a), max_iter + 1, 1};
             return r_fail;
         }
-        PRINT_WARNING("ERROR: Bounds supplied to brent_rootfind do not bracket the root. "
-                      "x_a=%g x_b=%g f_a=%g f_b=%g Expanding region...",
-                      x_a, x_b, f_a, f_b);
-        double x_lo = x_a, f_lo = f_a, x_hi = x_b, f_hi = f_b;
-        if(x_lo > x_hi) {
-            x_lo = x_b; f_lo = f_b;
-            x_hi = x_a; f_hi = f_a;
-        }
-        const double bracket_fac = 1.1;
-        bool lo_ok = (x_lo > expand_min);
-        bool hi_ok = (x_hi < expand_max);
-        int bracket_iter = 0;
-        while(detail::rootfind_same_sign(f_lo, f_hi) && (lo_ok || hi_ok) && bracket_iter < max_iter) {
-            const double base = DMAX(x_hi - x_lo, DMAX(fabs(x_lo), fabs(x_hi)));
-            const double step = (bracket_fac - 1.0) * ((base > 0.0) ? base : 1.0);
-            double cand_lo = x_lo - step;
-            double cand_hi = x_hi + step;
-            if(cand_lo < expand_min) { cand_lo = expand_min; }
-            if(cand_hi > expand_max) { cand_hi = expand_max; }
-            const bool try_lo = lo_ok && isfinite(cand_lo) && (cand_lo < x_lo);
-            const bool try_hi = hi_ok && isfinite(cand_hi) && (cand_hi > x_hi);
-            if(!try_lo && !try_hi) { break; }
-            /* Expand the smaller-|f| endpoint first: often brackets immediately with a
-             * tighter interval and avoids stepping the far end unnecessarily. */
-            const bool lo_first = (fabs(f_lo) <= fabs(f_hi));
-            bool bracketed = false;
-            for(int pass = 0; pass < 2; pass++) {
-                const bool do_lo = (pass == 0) ? lo_first : !lo_first;
-                if(do_lo) {
-                    if(!try_lo) { lo_ok = false; continue; }
-                    const double f_new = func(cand_lo);
-                    if(detail::rootfind_brackets(f_new, f_lo)) {
-                        x_hi = x_lo; f_hi = f_lo;
-                        x_lo = cand_lo; f_lo = f_new;
-                        bracketed = true;
-                        break;
-                    }
-                    if(!isfinite(f_new)) { lo_ok = false; continue; }
-                    x_lo = cand_lo; f_lo = f_new;
-                    if(x_lo <= expand_min) { lo_ok = false; }
-                } else {
-                    if(!try_hi) { hi_ok = false; continue; }
-                    const double f_new = func(cand_hi);
-                    if(detail::rootfind_brackets(f_new, f_hi)) {
-                        x_lo = x_hi; f_lo = f_hi;
-                        x_hi = cand_hi; f_hi = f_new;
-                        bracketed = true;
-                        break;
-                    }
-                    if(!isfinite(f_new)) { hi_ok = false; continue; }
-                    x_hi = cand_hi; f_hi = f_new;
-                    if(x_hi >= expand_max) { hi_ok = false; }
-                }
+        if(detail::rootfind_same_sign(f_a, f_b)) {
+            if((x_a < expand_min) || (x_a > expand_max) || (x_b < expand_min) || (x_b > expand_max)) {
+                PRINT_WARNING("ERROR: Unbracketed endpoints outside expansion limits in brent_rootfind. "
+                              "x_a=%g x_b=%g expand_min=%g expand_max=%g\n",
+                              x_a, x_b, expand_min, expand_max);
+                endrun(234528);
+                BrentRootfindResult r_fail = {x_b, fabs(x_b - x_a), max_iter + 1, 1};
+                return r_fail;
             }
-            if(bracketed) { break; }
-            bracket_iter++;
-        }
-        x_a = x_lo; f_a = f_lo;
-        x_b = x_hi; f_b = f_hi;
-        if(!detail::rootfind_brackets(f_a, f_b) || !isfinite(x_a) || !isfinite(x_b)) {
-            PRINT_WARNING("ERROR: Could not bracket root. x_a=%g x_b=%g f_a=%g f_b=%g\n",
+            PRINT_WARNING("ERROR: Bounds supplied to brent_rootfind do not bracket the root. "
+                          "x_a=%g x_b=%g f_a=%g f_b=%g Expanding region...",
                           x_a, x_b, f_a, f_b);
-            endrun(234528);
-            BrentRootfindResult r_fail = {x_b, fabs(x_b - x_a), max_iter + 1, 1};
-            return r_fail;
+            double x_lo = x_a, f_lo = f_a, x_hi = x_b, f_hi = f_b;
+            if(x_lo > x_hi) {
+                x_lo = x_b; f_lo = f_b;
+                x_hi = x_a; f_hi = f_a;
+            }
+            const double bracket_fac = 1.1;
+            bool lo_ok = (x_lo > expand_min);
+            bool hi_ok = (x_hi < expand_max);
+            int bracket_iter = 0;
+            while(detail::rootfind_same_sign(f_lo, f_hi) && (lo_ok || hi_ok) && bracket_iter < max_iter) {
+                const double base = DMAX(x_hi - x_lo, DMAX(fabs(x_lo), fabs(x_hi)));
+                const double step = (bracket_fac - 1.0) * ((base > 0.0) ? base : 1.0);
+                double cand_lo = x_lo - step;
+                double cand_hi = x_hi + step;
+                if(cand_lo < expand_min) { cand_lo = expand_min; }
+                if(cand_hi > expand_max) { cand_hi = expand_max; }
+                const bool try_lo = lo_ok && isfinite(cand_lo) && (cand_lo < x_lo);
+                const bool try_hi = hi_ok && isfinite(cand_hi) && (cand_hi > x_hi);
+                if(!try_lo && !try_hi) { break; }
+                /* Expand the smaller-|f| endpoint first: often brackets immediately with a
+                 * tighter interval and avoids stepping the far end unnecessarily. */
+                const bool lo_first = (fabs(f_lo) <= fabs(f_hi));
+                bool bracketed = false;
+                for(int pass = 0; pass < 2; pass++) {
+                    const bool do_lo = (pass == 0) ? lo_first : !lo_first;
+                    if(do_lo ? !try_lo : !try_hi) {
+                        if(do_lo) { lo_ok = false; } else { hi_ok = false; }
+                        continue;
+                    }
+                    const double cand = do_lo ? cand_lo : cand_hi;
+                    const double f_new = func(cand);
+                    if(do_lo) {
+                        if(detail::rootfind_brackets(f_new, f_lo)) {
+                            x_hi = x_lo; f_hi = f_lo;
+                            x_lo = cand; f_lo = f_new;
+                            bracketed = true;
+                            break;
+                        }
+                        if(!isfinite(f_new)) { lo_ok = false; continue; }
+                        x_lo = cand; f_lo = f_new;
+                        if(x_lo <= expand_min) { lo_ok = false; }
+                    } else {
+                        if(detail::rootfind_brackets(f_new, f_hi)) {
+                            x_lo = x_hi; f_lo = f_hi;
+                            x_hi = cand; f_hi = f_new;
+                            bracketed = true;
+                            break;
+                        }
+                        if(!isfinite(f_new)) { hi_ok = false; continue; }
+                        x_hi = cand; f_hi = f_new;
+                        if(x_hi >= expand_max) { hi_ok = false; }
+                    }
+                }
+                if(bracketed) { break; }
+                bracket_iter++;
+            }
+            x_a = x_lo; f_a = f_lo;
+            x_b = x_hi; f_b = f_hi;
+            if(!detail::rootfind_brackets(f_a, f_b) || !isfinite(x_a) || !isfinite(x_b)) {
+                PRINT_WARNING("ERROR: Could not bracket root. x_a=%g x_b=%g f_a=%g f_b=%g\n",
+                              x_a, x_b, f_a, f_b);
+                endrun(234528);
+                BrentRootfindResult r_fail = {x_b, fabs(x_b - x_a), max_iter + 1, 1};
+                return r_fail;
+            }
         }
+    } else {
+        (void)expand_min; (void)expand_max;
     }
 
     /* Convention: 'a' is the bracket with the larger residual, 'b' the smaller. */

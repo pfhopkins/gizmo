@@ -1455,7 +1455,11 @@ struct dust_dE_cooling_context dust_dE_cooling_make_context(int i, double Tgas, 
     return dust_dE_cooling_make_context_from_invariants(i, Tgas, pp, cell, inv);
 }
 
+#if defined(__HIPCC__)
+static inline __attribute__((noinline)) KOKKOS_FUNCTION
+#else
 static KOKKOS_INLINE_FUNCTION
+#endif
 double dust_dE_cooling_with_context(int i, double Tgas, double Tdust, double* Tdust_fixedpoint_1, double* Tdust_fixedpoint_2,
                                     struct particle_data *pp, struct gas_cell_data *cell, const struct dust_dE_cooling_context &ctx,
                                     double *T_IR_final_out = nullptr)

@@ -2774,10 +2774,10 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
                                      ? (log(u_min) - log(u_old)) : DMIN(x_a, x_b);
             const double x_min_use = DMIN(DMIN(x_a, x_b), solve_in_log ? x_min_log : (u_min - u_old));
             const double x_max_use = solve_in_log ? DMAX(0.0, DMAX(x_a, x_b)) : DMAX(1e300, DMAX(x_a, x_b)); /* net cooling solves in x = ln(u/u_old) <= 0 */
-            BrentRootfindResult rfr = brent_rootfind(x_residual, x_a, x_b,
-                                                    f_a, f_b,
-                                                    rel_tol_use, solve_in_log ? 1e-15 : (1e-15 * u_old), MAXITER,
-                                                    x_min_use, x_max_use);
+            BrentRootfindResult rfr = brent_rootfind<true>(x_residual, x_a, x_b,
+                                                           f_a, f_b,
+                                                           rel_tol_use, solve_in_log ? 1e-15 : (1e-15 * u_old), MAXITER,
+                                                           x_min_use, x_max_use);
             u = u_from_x(rfr.x);
 
             /* crash condition */
@@ -2996,6 +2996,9 @@ Argument cv will return the specific heat capacity at constant volume du/dT
 #endif // CHIMES / EOS_SUBSTELLAR_ISM
 
 #ifndef CHIMES
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__HIPCC__)
+__attribute__((noinline))
+#endif
 static KOKKOS_FUNCTION
 double CoolingRateFromU_cached(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, const CoolingCRHeatCache *cr_cache)
 {
@@ -4375,7 +4378,7 @@ static void update_explicit_molecular_fraction_impl(int i, double dtime_cgs, str
         }
         if(root_f_a * root_f_b < 0){
             // specify desired relative error in fH2 and call the rootfinder
-            BrentRootfindResult rfr = brent_rootfind(molecfrac_root_fn, root_x_a, root_x_b, root_f_a, root_f_b, 1e-3, 0., MAXITER);
+            BrentRootfindResult rfr = brent_rootfind<true>(molecfrac_root_fn, root_x_a, root_x_b, root_f_a, root_f_b, 1e-3, 0., MAXITER);
             if(gizmo_gpu_device_has_error()) { return; }
             fH2 = rfr.x;
             if(rfr.iter > MAXITER) { PRINT_WARNING("WARNING: Particle %lld did not converge to desired H_2 abundance tolerance\n",(long long)(long long)i); }
