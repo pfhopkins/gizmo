@@ -6,6 +6,7 @@ the Kroupa (2001) IMF, the birth metallicity is that of the collected gas, no tw
 kernel radius off it), and sfr.txt books the collected mass. A unit check: with IMF cuts at 20 and 100 Msun the draws stay inside
 both and the sub-event split keeps an event's expected mass. A run with IMFSampleMinMass above IMFSampleMaxMass stops at start-up."""
 import math
+import re
 import subprocess
 from pathlib import Path
 
@@ -28,11 +29,22 @@ def run():
     if not ic.exists():
         from make_stella_imf_sampling_ics import make_stella_imf_sampling_ics
         make_stella_imf_sampling_ics(str(ic))
-    build_and_run_test(TEST_NAME, default_mpi_ranks(), default_omp_threads())
+    try:
+        build_and_run_test(TEST_NAME, default_mpi_ranks(), default_omp_threads())
+    except RuntimeError as e:  # the run stopped: every test fails on it (finished), not a fixture error
+        return dict(stopped=str(e))
     snaps = sorted(OUT.glob("snapshot_*.hdf5"))
-    assert len(snaps) == 3, f"{len(snaps)} snapshots"
-    births = np.loadtxt(OUT / "single_star_births.txt", comments="#", ndmin=2)
-    return snaps, births
+    log = OUT / "single_star_births.txt"
+    return dict(snaps=snaps, births=np.loadtxt(log, comments="#", ndmin=2) if log.exists() else None)
+
+
+def finished(run):
+    """the run's snapshots and birth log; the calling test fails if the run stopped or is incomplete"""
+    if "stopped" in run:
+        m = re.search(r"status (-?\d+)", run["stopped"])
+        assert False, f"RUN STOPPED: GIZMO exited {m.group(1) if m else '?'}\n" + run["stopped"][-3000:]
+    assert len(run["snaps"]) == 3 and run["births"] is not None, f"RUN INCOMPLETE: {len(run['snaps'])} snapshots, birth log {'present' if run['births'] is not None else 'missing'}"
+    return run["snaps"], run["births"]
 
 
 def read(snap):
@@ -49,7 +61,7 @@ def read(snap):
 
 
 def test_mass_and_metals_conserved(run):
-    snaps, _ = run
+    snaps, _ = finished(run)
     d0 = read(snaps[0]); g0 = d0["PartType0"]
     M0, Z0 = math.fsum(g0["Masses"]), math.fsum(g0["Masses"] * g0["Metallicity"])
     for s in snaps:
@@ -63,7 +75,7 @@ def test_mass_and_metals_conserved(run):
 
 
 def test_stars_hold_drawn_mass(run):
-    snaps, births = run
+    snaps, births = finished(run)
     st = read(snaps[-1]).get("PartType4")
     assert st is not None and len(st["Masses"]) >= 1000, "fewer than 1000 stars formed"
     off = np.abs(st["Masses"] / st["SingleStarDrawnMass"] - 1)
@@ -86,7 +98,7 @@ def kroupa_cdf(m):
 
 
 def test_imf(run):
-    snaps, births = run
+    snaps, births = finished(run)
     m = np.sort(births[:, 4]); n = len(m)
     st = read(snaps[-1])["PartType4"]
     assert m.min() >= M_MIN and m.max() <= M_MAX, f"IMF: drawn masses {m.min()}..{m.max()} outside [{M_MIN}, {M_MAX}]"
@@ -98,7 +110,7 @@ def test_imf(run):
 
 
 def test_birth_metallicity(run):
-    snaps, _ = run
+    snaps, _ = finished(run)
     g0 = read(snaps[0])["PartType0"]; zlo, zhi = g0["Metallicity"].min(), g0["Metallicity"].max()
     for s in snaps[1:]:
         st = read(s).get("PartType4")
@@ -113,7 +125,7 @@ def test_birth_metallicity(run):
 
 
 def test_positions(run):
-    snaps, births = run
+    snaps, births = finished(run)
     ok = births[:, 8] == 1
     most = np.unique(births[ok][:, [0, 1]], axis=0, return_counts=True)[1].max()
     assert most > 31, f"precondition: at most {most} stars of one cell in one step"
@@ -141,7 +153,7 @@ def test_positions(run):
 
 
 def test_sfr_log(run):
-    _, births = run
+    _, births = finished(run)
     sfr = np.loadtxt(OUT / "sfr.txt", comments="#", ndmin=2)
     kept = {}
     for t, m, ok in zip(births[:, 0], births[:, 5], births[:, 8]):
