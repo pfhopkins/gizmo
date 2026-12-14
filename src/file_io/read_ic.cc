@@ -1834,7 +1834,7 @@ int read_file(char *fname, int readTask, int lastTask)
 #endif
 
 #ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
-            if(RestartFlag == 2 && blocknr == IO_TREECOL_DUST_COLUMN) {continue;} /* output only: the first gravity walk computes it */
+            if(RestartFlag == 2 && All.ICFormat != 1 && blocknr == IO_TREECOL_DUST_COLUMN) {continue;} /* Format 1 must consume the record; the first gravity walk recomputes it */
 #endif
 
 #if defined(IO_MOLECFRAC_NOT_IN_ICFILE)
