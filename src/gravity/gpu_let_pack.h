@@ -210,6 +210,8 @@ int gpu_let_pack_all_destinations(
     long long *open_evals,
     long long leaf_counts[4]);
 
+const char *gpu_let_pack_last_reason(void);
+
 void gpu_let_pack_release(void);
 
 #ifdef __cplusplus
