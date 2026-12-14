@@ -844,7 +844,7 @@ int hydro_force_final_gpu(void)
     struct particle_data *kp = P;
     struct gas_cell_data *kc = CellP;
     try {
-#ifdef __HIPCC__
+#if defined(KOKKOS_ENABLE_HIP)
     using HfFinalPolicy = Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 2>>;
 #else
     using HfFinalPolicy = Kokkos::RangePolicy<>;

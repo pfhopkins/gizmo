@@ -1888,7 +1888,7 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
         const int ip = in_place ? 1 : 0;
         GIZMO_GPU_ENSURE_ALL_FRESH();
         try {
-#ifdef __HIPCC__
+#if defined(KOKKOS_ENABLE_HIP)
             using GradFinPolicy = Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 2>>;
 #else
             using GradFinPolicy = Kokkos::RangePolicy<>;

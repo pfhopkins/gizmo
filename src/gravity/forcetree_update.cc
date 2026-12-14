@@ -342,6 +342,7 @@ static void force_update_tree_local_host_omp(int domain_list_cap)
      * HBM P[]/CellP[]. Track touched nodes per thread when ModeBHostTreeView is active so
      * post-barrier sync stays race-free. */
     const GpuKickParticle *kicks = nullptr;
+#ifndef RT_SEPARATELY_TRACK_LUMPOS
     if(gpu_domain_device_storage_active() && n_act >= 256) {
         try {
             if((int) g_staged_kick_particles.size() < n_act) {
@@ -354,6 +355,7 @@ static void force_update_tree_local_host_omp(int domain_list_cap)
             kicks = nullptr;
         }
     }
+#endif
     int max_t = 1;
 #ifdef _OPENMP
     if(threaded) {max_t = omp_get_max_threads(); if(max_t < 1) {max_t = 1;}}

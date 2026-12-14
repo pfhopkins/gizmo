@@ -1001,7 +1001,12 @@ bool gpu_kick_gather_and_zero_particles(GpuKickParticle *result, int count)
                                       __FILE__, __LINE__, __FUNCTION__);
         return true;
     }
-    (void) gizmo_gpu_check_last_error("gpu_kick_zero_dp", count);
+    /* gizmo_gpu_check_last_error() requests a controlled stop on any device/runtime error;
+     * still return true so the caller does not fall back to re-zeroing after partial device mutation. */
+    if(gizmo_gpu_check_last_error("gpu_kick_zero_dp", count)) {
+        release_if_transient();
+        return true;
+    }
     release_if_transient();
     return true;
 }
