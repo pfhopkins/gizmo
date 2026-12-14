@@ -133,9 +133,11 @@ def finished(run):
 
 
 def load(snap):
+    """gas in ID order: the order in a snapshot follows the domain decomposition and may change between snapshots"""
     with h5py.File(snap, "r") as F:
         g, s = F["PartType0"], F["PartType4"]
-        return dict(t=float(F["Header"].attrs["Time"]), gx=g["Coordinates"][:], gm=g["Masses"][:], gv=g["Velocities"][:],
+        o = np.argsort(g["ParticleIDs"][:])
+        return dict(t=float(F["Header"].attrs["Time"]), gx=g["Coordinates"][:][o], gm=g["Masses"][:][o], gv=g["Velocities"][:][o],
                     sid=s["ParticleIDs"][:], sx=s["Coordinates"][:], sm=s["Masses"][:], sv=s["Velocities"][:], rho=s["DensityAtParticleLocation"][:])
 
 
