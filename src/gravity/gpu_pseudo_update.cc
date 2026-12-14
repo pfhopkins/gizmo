@@ -1012,8 +1012,6 @@ struct LetDevRingSlot {
     struct let_install_block *dev_blk       = nullptr;
     size_t                    dev_blk_cap   = 0;
     long long                *dev_bad       = nullptr;
-    unsigned char            *pin_wire      = nullptr;
-    size_t                    pin_wire_cap  = 0;
     struct let_install_block *pin_blk       = nullptr;
     size_t                    pin_blk_cap   = 0;
     long long                *pin_bad       = nullptr;
@@ -1046,7 +1044,6 @@ static void let_ring_free_slot_bufs_unfenced(LetDevRingSlot &s)
     if(s.dev_wire)  {gizmo_gpu_free_device_unfenced(s.dev_wire); s.dev_wire = nullptr; s.dev_wire_cap = 0;}
     if(s.dev_blk)   {gizmo_gpu_free_device_unfenced(s.dev_blk);  s.dev_blk  = nullptr; s.dev_blk_cap  = 0;}
     if(s.dev_bad)   {gizmo_gpu_free_device_unfenced(s.dev_bad);  s.dev_bad  = nullptr;}
-    if(s.pin_wire)  {gizmo_gpu_free_pinned_host(s.pin_wire);     s.pin_wire = nullptr; s.pin_wire_cap = 0;}
     if(s.pin_blk)   {gizmo_gpu_free_pinned_host(s.pin_blk);      s.pin_blk  = nullptr; s.pin_blk_cap  = 0;}
     if(s.pin_bad)   {gizmo_gpu_free_pinned_host(s.pin_bad);      s.pin_bad  = nullptr;}
     s.sync_borrowed = 0;
@@ -1110,24 +1107,9 @@ static int let_ring_ensure_slot(int idx, size_t wire_bytes, size_t nblocks)
         if(gizmo_controlled_stop_local_reason() != NULL) {if(s.dev_bad) {gizmo_gpu_free_device_unfenced(s.dev_bad); s.dev_bad = nullptr;} return -3;}
         if(!s.dev_bad) {return 0;}
     }
-    /* Optional pinned host staging mirrors for zero-fence async H2D/D2H on exec.
-     * Allocation refusal is non-fatal: caller falls back to staged/synchronous copy. */
-    if(want_wire > s.pin_wire_cap) {
-        size_t grow_pw = want_wire;
-        if(s.pin_wire_cap > 0 && grow_pw < s.pin_wire_cap * 2) {
-            grow_pw = (s.pin_wire_cap * 2 <= GIZMO_LET_RING_SLOT_WIRE_CAP) ? (s.pin_wire_cap * 2) : GIZMO_LET_RING_SLOT_WIRE_CAP;
-        }
-        unsigned char *npw = (unsigned char *) gizmo_gpu_alloc_pinned_host(grow_pw, "let_ring_pin_wire");
-        if(!npw && grow_pw > want_wire) {
-            grow_pw = want_wire;
-            npw = (unsigned char *) gizmo_gpu_alloc_pinned_host(grow_pw, "let_ring_pin_wire");
-        }
-        if(npw) {
-            if(s.pin_wire) {gizmo_gpu_free_pinned_host(s.pin_wire);}
-            s.pin_wire = npw;
-            s.pin_wire_cap = grow_pw;
-        }
-    }
+    /* Optional small pinned host buffers for zero-fence async metadata H2D and status D2H on exec.
+     * Wire payload continues using gizmo_gpu_copy_to_device_staged (7-thread OpenMP + 4 MiB double-buffered
+     * staging ring, avoiding single-threaded memcpy and 64 MiB/rank pinned host footprint). */
     if(want_blk > s.pin_blk_cap) {
         size_t grow_pb = (s.pin_blk_cap > 0 && want_blk < s.pin_blk_cap * 2) ? (s.pin_blk_cap * 2) : want_blk;
         struct let_install_block *npb = (struct let_install_block *) gizmo_gpu_alloc_pinned_host(grow_pb * sizeof(struct let_install_block), "let_ring_pin_blk");
@@ -1156,7 +1138,7 @@ extern "C" int gpu_let_install_ring_trim_if_idle(void)
     }
     const bool any_alloc =
         (g_let_ring.slot[0].dev_wire || g_let_ring.slot[0].dev_blk || g_let_ring.slot[0].dev_bad
-         || g_let_ring.slot[0].pin_wire || g_let_ring.slot[0].pin_blk || g_let_ring.slot[0].pin_bad);
+         || g_let_ring.slot[0].pin_blk || g_let_ring.slot[0].pin_bad);
     if(!any_alloc) {return 0;}
     try {
         Kokkos::DefaultExecutionSpace().fence(g_let_ring_fence_lbl);
@@ -1241,12 +1223,7 @@ extern "C" int gpu_let_install_soa_async_begin(const unsigned char *recv_buf, si
         int bad_copied_async = 0;
         long long *bad_pin = nullptr;
 
-        if(using_ring_slot0 && g_let_ring.slot[0].pin_wire && g_let_ring.slot[0].pin_wire_cap >= recv_bytes) {
-            memcpy(g_let_ring.slot[0].pin_wire, recv_buf, recv_bytes);
-            Kokkos::View<unsigned char *, GIZMO_KOKKOS_DEVICE_SPACE, Unm> wto(buf_dev, recv_bytes);
-            Kokkos::View<const unsigned char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm> wfrom(g_let_ring.slot[0].pin_wire, recv_bytes);
-            Kokkos::deep_copy(exec, wto, wfrom);
-        } else if(!gizmo_gpu_copy_to_device_staged(buf_dev, recv_buf, recv_bytes)) {
+        if(!gizmo_gpu_copy_to_device_staged(buf_dev, recv_buf, recv_bytes)) {
             cleanup_unfenced();
             return -3;
         }
