@@ -39,6 +39,7 @@
 #include "../declarations/allvars.h"
 #include "../declarations/lifecycle_counters.h"      /* g_global_drift_counter etc. for Mode B corridor */
 #include "../core/proto.h"
+#include "../gravity/gpu_gravity_tree.h"
 #include "../gravity/gpu_peano_walk.h"
 #include "../system/gpu_particles_arena.h"
 #include "../declarations/gpu_dispatch_templates.h"  /* gizmo_gpu_kernel_launch */
@@ -5129,17 +5130,23 @@ static void nlr_split_record_dispatch(bool mode_b, double started)
     if((s.b_calls + s.d_calls) % 100 == 0) {
         double repair_s, sweep_s;
         gx_device_fused_walk_prep_geometry_times(repair_s, sweep_s);
+        long long dirty_calls, dirty_nodes, dirty_scatter_calls;
+        double dirty_fence_s, dirty_drift_s, dirty_pub_s, dirty_modeb_s;
+        gpu_node_dirty_repair_diag(&dirty_calls, &dirty_nodes, &dirty_fence_s, &dirty_drift_s,
+                                   &dirty_pub_s, &dirty_modeb_s, &dirty_scatter_calls);
         printf("..nlr_split (rank0, cumulative dispatch): "
                "Mode-D calls=%lld total_s=%.6f total_rounds=%lld eval_walk_s=%.6f meta_d2h_s=%.6f "
                "progress_s=%.6f round_vote_s=%.6f alltoall_s=%.6f merge_s=%.6f exchange_other_s=%.6f "
                "admit_s=%.6f admit_vote_s=%.6f admit_lease_s=%.6f admit_prep_s=%.6f admit_tree_s=%.6f admit_map_s=%.6f admit_repair_s=%.6f admit_sweep_s=%.6f admit_mirror_s=%.6f admit_setup_s=%.6f "
                "after_iter_s=%.6f writeback_s=%.6f dev_wb_s=%.6f handoff_s=%.6f host_wb_s=%.6f release_s=%.6f | "
-               "Mode-B calls=%lld total_s=%.6f | D_entry=%d D_cont=%d\n",
+               "Mode-B calls=%lld total_s=%.6f | D_entry=%d D_cont=%d"
+               " | dirty_rep calls=%lld nodes=%lld fence=%.3f drift=%.3f pub=%.3f modeb=%.3f scat=%lld\n",
                s.d_calls, s.d_total_s, s.total_rounds, s.eval_walk_s, s.meta_d2h_s, s.progress_s,
                s.round_vote_s, s.alltoall_s, s.merge_s, s.exchange_other_s,
                s.admit_s, s.admit_vote_s, s.admit_lease_s, s.admit_prep_s, g_nlr_admit_tree_s, g_nlr_admit_map_s, repair_s, sweep_s, s.admit_mirror_s, s.admit_setup_s,
                s.after_iter_s, s.writeback_s, s.dev_wb_s, s.handoff_s, s.host_wb_s, s.release_s, s.b_calls, s.b_total_s,
-               nlr_mode_d_rank_bound(), nlr_mode_d_cont_rank_bound());
+               nlr_mode_d_rank_bound(), nlr_mode_d_cont_rank_bound(),
+               dirty_calls, dirty_nodes, dirty_fence_s, dirty_drift_s, dirty_pub_s, dirty_modeb_s, dirty_scatter_calls);
         fflush(stdout);
     }
 }

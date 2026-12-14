@@ -302,6 +302,10 @@ void gpu_node_dirty_mark_unsafe(void);              /* a claimer lost track of a
  * the sweep (gpu_force_drift.cc) because it runs the sweep's own per-node units.
  * 0 = the listed set stands at `ti`; 1 = the caller must take the full sweep. */
 int  gpu_node_dirty_bring_gravity_current(integertime time1);
+/* Rank-zero cumulative timings for nonempty repairs. The drift bracket includes the
+ * inline pack (or direct publication), and pub covers the staged copy and scatter. */
+void gpu_node_dirty_repair_diag(long long *calls, long long *nodes, double *fence_s, double *drift_s,
+                               double *pub_s, double *modeb_s, long long *scatter_calls);
 /* The per-node work of the sweep for an explicit list of node indices (mirror slot = index - base,
  * slot < cap): drift each listed node behind `time1` and publish its mirror.  0 = done, 1 = the
  * caller must sweep instead.  Called only by the device tree update, with the claim list it wrote on the

@@ -2615,6 +2615,7 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
                                                           kernel_id, pm_green_generation, times);
           pm_fft_t += my_second() - pm_phase_t;
           pm_rocfft_last = used_rocfft;
+          if(ThisTask == 0) {pm_rocfft_split.setup_s += times.setup_s;}
           if(ThisTask == 0 && used_rocfft)
             {
               ++pm_rocfft_calls;
@@ -3004,10 +3005,10 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
 #ifdef _OPENMP
       omp_max = omp_get_max_threads();
 #endif
-      printf("..pm_nonper split (rank0, cum s, calls=%lld): prep=%.2f exch=%.2f fft=%.2f k=%.2f trans=%.2f read=%.2f gpu_fb=%lld rocfft=%d rocfft_calls=%lld h2d=%.3f fft_kern=%.3f mpi_a2a=%.3f d2h=%.3f\n",
+      printf("..pm_nonper split (rank0, cum s, calls=%lld): prep=%.2f exch=%.2f fft=%.2f k=%.2f trans=%.2f read=%.2f gpu_fb=%lld rocfft=%d rocfft_calls=%lld setup=%.3f h2d=%.3f fft_kern=%.3f mpi_a2a=%.3f d2h=%.3f\n",
            pm_nonperiodic_split_calls, pm_nonperiodic_split[0], pm_nonperiodic_split[1], pm_nonperiodic_split[2],
            pm_nonperiodic_split[3], pm_nonperiodic_split[4], pm_nonperiodic_split[5], pm_nonperiodic_gpu_fallbacks,
-           pm_rocfft_last, pm_rocfft_calls, pm_rocfft_split.h2d, pm_rocfft_split.fft_kern,
+           pm_rocfft_last, pm_rocfft_calls, pm_rocfft_split.setup_s, pm_rocfft_split.h2d, pm_rocfft_split.fft_kern,
            pm_rocfft_split.mpi_a2a, pm_rocfft_split.d2h);
       printf("..pm_nonper_prep split (rank0, cum s, calls=%lld): check_bounds=%.2f allocate=%.2f gpu_prep=%.2f build_link_cells=%.2f\n",
              pm_nonperiodic_split_calls, pm_nonperiodic_prep_split[0], pm_nonperiodic_prep_split[1],

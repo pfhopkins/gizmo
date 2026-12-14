@@ -27,6 +27,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <new>
+#include <type_traits>
 
 #include <Kokkos_Core.hpp>
 
@@ -37,6 +39,7 @@
 #include "../mesh/mode_b_local_walker.h"
 #include "../core/timestep_functions.h"
 #include "../declarations/gpu_error_check.h"
+#include "../declarations/gpu_dispatch_templates.h"
 #include "../system/gpu_particles_arena.h"
 #include "gpu_gravity_tree.h"
 #include "gpu_topology_finalize.h"    /* gizmo_gpu_prefetch_shared_to_device */
@@ -184,57 +187,101 @@ static KOKKOS_INLINE_FUNCTION int gpu_foreign_node_drift_in_mirror(const struct 
 }
 #endif
 
-/* Publish one node's mirror.  Plain copies from the AoS, never monotone clamps: the moment
- * refresh copies several of these fields BACK into the AoS, so a mirror value that could ever
- * exceed its AoS source would be copied back and inflate it. */
-static KOKKOS_INLINE_FUNCTION void
-gpu_node_mirror_publish(const struct gpu_node_mirror_ptrs_t &m, int k, int no,
-                        struct NODE *Nodes_uvm, struct extNODE *Extnodes_uvm)
-{
-    /* SoA mirror update: only the fields the walk reads.  Vec3 narrowing
-     * cast for mixed-precision builds (MyGravFloat=float, MyFloat=double). */
-    m.len[k]  = Nodes_uvm[no].len;
-    /* The time this length was written at: widen-on-open reads the pair. */
-    if(m.node_ti) {m.node_ti[k] = Nodes_uvm[no].Ti_current;}
-    m.s[k]    = { (MyGravFloat)Nodes_uvm[no].u.d.s[0],
-                    (MyGravFloat)Nodes_uvm[no].u.d.s[1],
-                    (MyGravFloat)Nodes_uvm[no].u.d.s[2] };
-    m.vs[k]   = { (MyGravFloat)Extnodes_uvm[no].vs[0],
-                    (MyGravFloat)Extnodes_uvm[no].vs[1],
-                    (MyGravFloat)Extnodes_uvm[no].vs[2] };
-    /* a reach this large already covers any domain; held finite for a single-precision mirror */
-    m.hmax[k] = (MyGravFloat)((Extnodes_uvm[no].hmax < 1.0e30) ? (double)Extnodes_uvm[no].hmax : 1.0e30);
-    m.bitflags[k] = Nodes_uvm[no].u.d.bitflags;
-    if(m.hmax_per_type && k >= 0 && k < m.hmax_per_type_cap) {
-        for(int t = 0; t < 6; t++) {m.hmax_per_type[(size_t)k * 6ULL + (size_t)t] = Extnodes_uvm[no].hmax_per_type[t];}
-    }
+/* Destination-precision values shared by direct and staged mirror publication. */
+struct GpuDirtyMirrorRecord {
+    int slot;
+    MyFloat len;
+    integertime node_ti;
+    Vec3<MyGravFloat> s, vs;
+    MyGravFloat hmax, vmax;
+    unsigned int bitflags;
+    MyFloat hmax_per_type[6];
 #ifdef RT_SEPARATELY_TRACK_LUMPOS
-    m.rt_s[k]  = { (MyGravFloat)Nodes_uvm[no].rt_source_lum_s[0],
-                     (MyGravFloat)Nodes_uvm[no].rt_source_lum_s[1],
-                     (MyGravFloat)Nodes_uvm[no].rt_source_lum_s[2] };
-    m.rt_vs[k] = { (MyGravFloat)Extnodes_uvm[no].rt_source_lum_vs[0],
-                     (MyGravFloat)Extnodes_uvm[no].rt_source_lum_vs[1],
-                     (MyGravFloat)Extnodes_uvm[no].rt_source_lum_vs[2] };
+    Vec3<MyGravFloat> rt_s, rt_vs;
 #endif
 #ifdef DM_SCALARFIELD_SCREENING
-    m.s_dm[k]  = { (MyGravFloat)Nodes_uvm[no].s_dm[0],
-                     (MyGravFloat)Nodes_uvm[no].s_dm[1],
-                     (MyGravFloat)Nodes_uvm[no].s_dm[2] };
-    m.vs_dm[k] = { (MyGravFloat)Extnodes_uvm[no].vs_dm[0],
-                     (MyGravFloat)Extnodes_uvm[no].vs_dm[1],
-                     (MyGravFloat)Extnodes_uvm[no].vs_dm[2] };
+    Vec3<MyGravFloat> s_dm, vs_dm;
 #endif
 #ifdef SINK_NODE_MOTION_TRACKED
-    /* the device walk reads sink_pos/sink_vel from the SoA, not the AoS, so the fold and drift
-       above are invisible to it unless they are mirrored here with the other drifted moments */
-    m.sink_pos[k] = { (MyGravFloat)Nodes_uvm[no].sink_pos[0],
-                        (MyGravFloat)Nodes_uvm[no].sink_pos[1],
-                        (MyGravFloat)Nodes_uvm[no].sink_pos[2] };
-    m.sink_vel[k] = { (MyGravFloat)Nodes_uvm[no].sink_vel[0],
-                        (MyGravFloat)Nodes_uvm[no].sink_vel[1],
-                        (MyGravFloat)Nodes_uvm[no].sink_vel[2] };
+    Vec3<MyGravFloat> sink_pos, sink_vel;
 #endif
-    if(m.vmax) {m.vmax[k] = (MyGravFloat) Extnodes_uvm[no].vmax;}
+};
+static_assert(std::is_trivial<GpuDirtyMirrorRecord>::value &&
+              std::is_standard_layout<GpuDirtyMirrorRecord>::value,
+              "Dirty mirror records must be POD for byte copies");
+
+static KOKKOS_INLINE_FUNCTION bool
+gpu_node_mirror_has_type_bounds(const gpu_node_mirror_ptrs_t &m, int k)
+{
+    return m.hmax_per_type && k >= 0 && k < m.hmax_per_type_cap;
+}
+
+static KOKKOS_INLINE_FUNCTION void
+gpu_node_mirror_pack(GpuDirtyMirrorRecord &r, const gpu_node_mirror_ptrs_t &m, int k,
+                     const struct NODE &node, const struct extNODE &ext)
+{
+    r.slot = k;
+    r.len = node.len;
+    r.node_ti = m.node_ti ? node.Ti_current : 0;
+    r.s = {(MyGravFloat)node.u.d.s[0], (MyGravFloat)node.u.d.s[1], (MyGravFloat)node.u.d.s[2]};
+    r.vs = {(MyGravFloat)ext.vs[0], (MyGravFloat)ext.vs[1], (MyGravFloat)ext.vs[2]};
+    /* Keep a domain-covering reach finite in a single-precision mirror. */
+    r.hmax = (MyGravFloat)((ext.hmax < 1.0e30) ? (double)ext.hmax : 1.0e30);
+    r.bitflags = node.u.d.bitflags;
+    const bool type_bounds = gpu_node_mirror_has_type_bounds(m, k);
+    for(int t = 0; t < 6; t++) {r.hmax_per_type[t] = type_bounds ? ext.hmax_per_type[t] : 0;}
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+    r.rt_s = {(MyGravFloat)node.rt_source_lum_s[0], (MyGravFloat)node.rt_source_lum_s[1], (MyGravFloat)node.rt_source_lum_s[2]};
+    r.rt_vs = {(MyGravFloat)ext.rt_source_lum_vs[0], (MyGravFloat)ext.rt_source_lum_vs[1], (MyGravFloat)ext.rt_source_lum_vs[2]};
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+    r.s_dm = {(MyGravFloat)node.s_dm[0], (MyGravFloat)node.s_dm[1], (MyGravFloat)node.s_dm[2]};
+    r.vs_dm = {(MyGravFloat)ext.vs_dm[0], (MyGravFloat)ext.vs_dm[1], (MyGravFloat)ext.vs_dm[2]};
+#endif
+#ifdef SINK_NODE_MOTION_TRACKED
+    r.sink_pos = {(MyGravFloat)node.sink_pos[0], (MyGravFloat)node.sink_pos[1], (MyGravFloat)node.sink_pos[2]};
+    r.sink_vel = {(MyGravFloat)node.sink_vel[0], (MyGravFloat)node.sink_vel[1], (MyGravFloat)node.sink_vel[2]};
+#endif
+    r.vmax = m.vmax ? (MyGravFloat)ext.vmax : 0;
+}
+
+/* The moment refresh copies several of these fields back into the AoS, so each store
+ * overwrites the slot with its canonical value. */
+static KOKKOS_INLINE_FUNCTION void
+gpu_node_mirror_scatter(const gpu_node_mirror_ptrs_t &m, const GpuDirtyMirrorRecord &r)
+{
+    const int k = r.slot;
+    m.len[k] = r.len;
+    if(m.node_ti) {m.node_ti[k] = r.node_ti;}  /* widen-on-open reads the length and its time */
+    m.s[k] = r.s;
+    m.vs[k] = r.vs;
+    m.hmax[k] = r.hmax;
+    m.bitflags[k] = r.bitflags;
+    if(gpu_node_mirror_has_type_bounds(m, k)) {
+        for(int t = 0; t < 6; t++) {m.hmax_per_type[(size_t)k * 6ULL + (size_t)t] = r.hmax_per_type[t];}
+    }
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+    m.rt_s[k] = r.rt_s;
+    m.rt_vs[k] = r.rt_vs;
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+    m.s_dm[k] = r.s_dm;
+    m.vs_dm[k] = r.vs_dm;
+#endif
+#ifdef SINK_NODE_MOTION_TRACKED
+    m.sink_pos[k] = r.sink_pos;
+    m.sink_vel[k] = r.sink_vel;
+#endif
+    if(m.vmax) {m.vmax[k] = r.vmax;}
+}
+
+static KOKKOS_INLINE_FUNCTION void
+gpu_node_mirror_publish(const gpu_node_mirror_ptrs_t &m, int k, int no,
+                        struct NODE *Nodes_uvm, struct extNODE *Extnodes_uvm)
+{
+    GpuDirtyMirrorRecord r;
+    gpu_node_mirror_pack(r, m, k, Nodes_uvm[no], Extnodes_uvm[no]);
+    gpu_node_mirror_scatter(m, r);
 }
 
 extern "C" int gpu_force_drift_nodes_ex(integertime time1, int refresh_mirrors_already_current)
@@ -573,11 +620,8 @@ extern "C" int gpu_device_node_list_publish(const int *list, int n, int base, in
  * Both branches go through the two shared units above, so the field set cannot drift apart from
  * the sweep's: a field added to the publisher is published here in the same edit.
  *
- * It runs on the HOST.  The host claimed these nodes because it had just drifted them, so their
- * node records are in host memory; a device kernel over the list would fault those pages across
- * one at a time, every step the host walk runs, and the host's next drift would fault them back.
- * The list is short and each node is O(1), and the units below are the same ones the device
- * sweep runs, so the values written are the same.
+ * Host-resident node arrays are repaired by OpenMP. GPU builds stage those mirror values
+ * for device scatter, so the CPU can leave the mirror pages resident on the device.
  *
  * Returns 0 when every listed node stands at `ti` with its mirror published, and 1 when the
  * caller must fall back to the full sweep -- the recorder's fail-safe fired, it overflowed, or
@@ -585,6 +629,87 @@ extern "C" int gpu_device_node_list_publish(const int *list, int n, int base, in
  * here may be relied on, and the caller sweeps before any walk reads the tree. */
 static int   *dirty_list_shared_     = NULL;
 static size_t dirty_list_shared_cap_ = 0;
+
+static struct {
+    long long calls, nodes, scatter_calls;
+    double fence_s, drift_s, pub_s, modeb_s;
+} dirty_repair_diag_;
+
+extern "C" void gpu_node_dirty_repair_diag(long long *calls, long long *nodes, double *fence_s,
+                                           double *drift_s, double *pub_s, double *modeb_s,
+                                           long long *scatter_calls)
+{
+    *calls = dirty_repair_diag_.calls;
+    *nodes = dirty_repair_diag_.nodes;
+    *fence_s = dirty_repair_diag_.fence_s;
+    *drift_s = dirty_repair_diag_.drift_s;
+    *pub_s = dirty_repair_diag_.pub_s;
+    *modeb_s = dirty_repair_diag_.modeb_s;
+    *scatter_calls = dirty_repair_diag_.scatter_calls;
+}
+
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+static GpuDirtyMirrorRecord *dirty_mirror_host_ = NULL, *dirty_mirror_dev_ = NULL;
+static int dirty_mirror_cap_ = 0;
+
+static void gpu_dirty_mirror_staging_release(void)
+{
+    /* Each scatter fences before returning, so no copy or kernel uses these buffers here. */
+    gizmo_gpu_free_pinned_host(dirty_mirror_host_);
+    gizmo_gpu_free_device_unfenced(dirty_mirror_dev_);
+    dirty_mirror_host_ = dirty_mirror_dev_ = NULL;
+    dirty_mirror_cap_ = 0;
+}
+
+static bool gpu_dirty_mirror_staging_reserve(int n)
+{
+    constexpr int max_records = (64u * 1024u * 1024u) / sizeof(GpuDirtyMirrorRecord);
+    const int required = n < max_records ? n : max_records;
+    if(required <= dirty_mirror_cap_) {return true;}
+    const int grown = required + (required >> 2) + 256;
+    const int capacity = grown < max_records ? grown : max_records;
+    const size_t bytes = (size_t)capacity * sizeof(GpuDirtyMirrorRecord);
+    auto *host = (GpuDirtyMirrorRecord *)gizmo_gpu_alloc_pinned_host(bytes, "dirty_mirror_host");
+    if(!host) {return false;}
+    auto *device = (GpuDirtyMirrorRecord *)gizmo_gpu_alloc_device(bytes, "dirty_mirror_device");
+    if(!device) {gizmo_gpu_free_pinned_host(host); return false;}
+    gpu_dirty_mirror_staging_release();
+    dirty_mirror_host_ = host;
+    dirty_mirror_dev_ = device;
+    dirty_mirror_cap_ = capacity;
+    return true;
+}
+
+static int gpu_dirty_mirror_publish_staged(const gpu_node_mirror_ptrs_t mirror, int n)
+{
+    using Unmanaged = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+    const size_t bytes = (size_t)n * sizeof(GpuDirtyMirrorRecord);
+    const GpuDirtyMirrorRecord *records = dirty_mirror_dev_;
+    const Kokkos::DefaultExecutionSpace exec;
+    try {
+        Kokkos::View<char *, GIZMO_KOKKOS_DEVICE_SPACE, Unmanaged> device((char *)dirty_mirror_dev_, bytes);
+        Kokkos::View<const char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unmanaged> host((const char *)dirty_mirror_host_, bytes);
+        Kokkos::deep_copy(exec, device, host);
+        Kokkos::parallel_for("gpu_node_dirty_mirror_scatter", Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, n),
+                             KOKKOS_LAMBDA(const int i) {gpu_node_mirror_scatter(mirror, records[i]);});
+        Kokkos::fence();
+    } catch(...) {
+        /* Drain the execution space before returning so staging buffers are safe to reuse. */
+        try {
+            Kokkos::fence();
+        } catch(...) {
+            endrun(929704);
+        }
+#if defined(KOKKOS_ENABLE_HIP)
+        (void) hipGetLastError();
+#elif defined(KOKKOS_ENABLE_CUDA)
+        (void) cudaGetLastError();
+#endif
+        return 1;
+    }
+    return gizmo_gpu_check_last_error("gpu_node_dirty_mirror_scatter", n);
+}
+#endif
 
 extern "C" int gpu_node_dirty_bring_gravity_current(integertime time1)
 {
@@ -606,6 +731,8 @@ extern "C" int gpu_node_dirty_bring_gravity_current(integertime time1)
     }
 
     if(n > 0) {
+        const bool measure = ThisTask == 0;
+        double phase_start = 0;
         if(gpu_tree_node_arrays_on_device()) {
             /* Node arrays live in device HBM: run the subset drift+publish on device using
              * a grow-only SharedSpace copy of v.list (readable by host dilation setup too). */
@@ -622,7 +749,13 @@ extern "C" int gpu_node_dirty_bring_gravity_current(integertime time1)
                 dirty_list_shared_cap_ = cap_new;
             }
             memcpy(dirty_list_shared_, v.list, (size_t) n * sizeof(int));
+            if(measure) {phase_start = MPI_Wtime();}
             if(gpu_device_node_list_bring_current(dirty_list_shared_, n, v.base, v.cap, time1) != 0) {return 1;}
+            if(measure) {
+                const double now = MPI_Wtime();
+                dirty_repair_diag_.drift_s += now - phase_start;
+                phase_start = now;
+            }
             mode_b_host_tree_sync_nodes_from_device(dirty_list_shared_, n, v.list);
         } else {
             if(let_foreign_aos_is_lazy()) {
@@ -633,7 +766,16 @@ extern "C" int gpu_node_dirty_bring_gravity_current(integertime time1)
             }
             /* The host now writes node records and mirror slots a kernel launched earlier may still
              * be writing; the device must be idle first. */
+            if(measure) {phase_start = MPI_Wtime();}
             Kokkos::fence();
+            if(measure) {dirty_repair_diag_.fence_s += MPI_Wtime() - phase_start;}
+
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+            const bool staged = !gizmo_gpu_default_space_is_host() && gpu_dirty_mirror_staging_reserve(n);
+            const int batch_size = staged ? dirty_mirror_cap_ : n;
+#else
+            const int batch_size = n;
+#endif
             /* The same interpolator the sweep uses, over the host copy of the same tables. */
             const struct DriftKickTableView table_view = drift_kick_table_view_host();
             const struct gpu_node_mirror_ptrs_t mirror = gpu_node_mirror_ptrs(soa);
@@ -641,23 +783,61 @@ extern "C" int gpu_node_dirty_bring_gravity_current(integertime time1)
             /* Each listed node is independent O(1) work, so the threads split the list. */
             const double max_kernel_radius = (double) All.MaxKernelRadius;
             int bound_invalid = 0;
+            for(int start = 0; start < n;) {
+                const int count = n - start < batch_size ? n - start : batch_size;
+                if(measure) {phase_start = MPI_Wtime();}
 #pragma omp parallel for schedule(static) reduction(|:bound_invalid)
-            for(int i = 0; i < n; i++) {
-                const int no = v.list[i];
-                if(Nodes[no].Ti_current != time1) {
+                for(int i = 0; i < count; i++) {
+                    const int no = v.list[start + i];
+                    if(Nodes[no].Ti_current != time1) {
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
-                    const double dilation = return_node_timestep_dilation_factor(no);
+                        const double dilation = return_node_timestep_dilation_factor(no);
 #else
-                    const double dilation = 1.0;
+                        const double dilation = 1.0;
 #endif
-                    double dt_drift, dt_widen;
-                    node_motion_intervals(Nodes[no].Ti_current, time1, dilation, &table_view, dt_drift, dt_widen);
-                    bound_invalid |= gpu_node_drift_apply(Nodes, Extnodes, no, time1, dt_drift, dt_widen, /*fold_kick=*/1, max_kernel_radius);
+                        double dt_drift, dt_widen;
+                        node_motion_intervals(Nodes[no].Ti_current, time1, dilation, &table_view, dt_drift, dt_widen);
+                        bound_invalid |= gpu_node_drift_apply(Nodes, Extnodes, no, time1, dt_drift, dt_widen, /*fold_kick=*/1, max_kernel_radius);
+                    }
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+                    if(staged) {
+                        auto *record = new (dirty_mirror_host_ + i) GpuDirtyMirrorRecord;
+                        gpu_node_mirror_pack(*record, mirror, no - v.base, Nodes[no], Extnodes[no]);
+                        continue;
+                    }
+#endif
+                    gpu_node_mirror_publish(mirror, no - v.base, no, Nodes, Extnodes);
                 }
-                gpu_node_mirror_publish(mirror, no - v.base, no, Nodes, Extnodes);
+                /* Pack and drift share the OpenMP bracket. Publication measures the upload,
+                 * scatter and completion fence separately, with no timers inside the loop. */
+                if(measure) {
+                    const double now = MPI_Wtime();
+                    dirty_repair_diag_.drift_s += now - phase_start;
+                    phase_start = now;
+                }
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+                if(staged) {
+                    if(gpu_dirty_mirror_publish_staged(mirror, count) != 0) {
+                        node_bound_invalid_report(&bound_invalid, "gpu_node_list_bring_current");
+                        mode_b_host_tree_sync_nodes(v.list, start + count);
+                        return 1;
+                    }
+                    if(measure) {
+                        dirty_repair_diag_.pub_s += MPI_Wtime() - phase_start;
+                        dirty_repair_diag_.scatter_calls++;
+                    }
+                }
+#endif
+                start += count;
             }
             node_bound_invalid_report(&bound_invalid, "gpu_node_list_bring_current");
+            if(measure) {phase_start = MPI_Wtime();}
             mode_b_host_tree_sync_nodes(v.list, n);
+        }
+        if(measure) {
+            dirty_repair_diag_.modeb_s += MPI_Wtime() - phase_start;
+            dirty_repair_diag_.calls++;
+            dirty_repair_diag_.nodes += n;
         }
     }
 
@@ -673,6 +853,9 @@ extern "C" int gpu_node_dirty_bring_gravity_current(integertime time1)
 
 extern "C" void gpu_force_drift_release(void)
 {
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+    gpu_dirty_mirror_staging_release();
+#endif
     if(drift_kick_table_dev_) {
         Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(drift_kick_table_dev_);
         drift_kick_table_dev_ = NULL;

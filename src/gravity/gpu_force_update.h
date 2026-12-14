@@ -13,6 +13,7 @@ struct GpuPmFftGeometry {
 
 struct GpuPmFftTimes {
     double h2d, fft_kern, mpi_a2a, d2h;
+    double setup_s;
 };
 
 int gpu_pm_nonperiodic_rocfft_available();

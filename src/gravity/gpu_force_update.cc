@@ -61,6 +61,8 @@
 #include "../declarations/gpu_dispatch_templates.h"   /* gizmo_gpu_default_space_is_host */
 
 #if defined(GIZMO_PM_ROCFFT) && defined(KOKKOS_ENABLE_HIP) && defined(PMGRID)
+#include <new>
+#include <set>
 #include <rocfft/rocfft.h>
 namespace { static void pm_rocfft_shutdown(); }
 #endif
@@ -1529,6 +1531,14 @@ struct PmRocfftPool {
 
 static PmRocfftPool pm_rocfft;
 static bool pm_rocfft_initialized = false;
+enum class PmRocfftCacheMode { unchecked, local, memory };
+static PmRocfftCacheMode pm_rocfft_cache_mode = PmRocfftCacheMode::unchecked;
+// Grid zero denotes an unseeded cache. Pool trims do not touch library state.
+static int pm_rocfft_seeded_grid = 0;
+static size_t pm_rocfft_seeded_real_bytes = 0;
+
+enum PmRocfftInitPhase { pm_init_setup, pm_init_plans, pm_init_bcast, pm_init_pool,
+                        pm_init_green, pm_init_phase_count };
 
 static int pm_rocfft_release_pool()
 {
@@ -1557,12 +1567,24 @@ static void pm_rocfft_shutdown()
         rocfft_cleanup();
         pm_rocfft_initialized = false;
     }
+    pm_rocfft_seeded_grid = 0;
+    pm_rocfft_seeded_real_bytes = 0;
+}
+
+static bool pm_rocfft_setup_library(double &seconds)
+{
+    if(!pm_rocfft_initialized) {
+        const double start = MPI_Wtime();
+        pm_rocfft_initialized = rocfft_setup() == rocfft_status_success;
+        seconds += MPI_Wtime() - start;
+    }
+    return pm_rocfft_initialized;
 }
 
 static bool pm_rocfft_make_plan(rocfft_plan &plan, rocfft_precision precision,
                                 rocfft_transform_type transform, size_t grid, size_t batch)
 {
-    if(batch == 0) {return true;}
+    if(plan || batch == 0) {return true;}
     const bool r2c = transform == rocfft_transform_type_real_forward;
     const bool c2r = transform == rocfft_transform_type_real_inverse;
     const size_t dims = (r2c || c2r) ? 2 : 1;
@@ -1571,6 +1593,7 @@ static bool pm_rocfft_make_plan(rocfft_plan &plan, rocfft_precision precision,
     const size_t complex_dist = dims == 2 ? grid * nz : grid;
     rocfft_plan_description desc = nullptr;
     if(rocfft_plan_description_create(&desc) != rocfft_status_success) {return false;}
+    rocfft_plan candidate = nullptr;
     const bool ok = rocfft_plan_description_set_data_layout(
         desc, r2c ? rocfft_array_type_real : c2r ? rocfft_array_type_hermitian_interleaved
                                                : rocfft_array_type_complex_interleaved,
@@ -1579,10 +1602,48 @@ static bool pm_rocfft_make_plan(rocfft_plan &plan, rocfft_precision precision,
         nullptr, nullptr,
         dims, r2c ? real_stride : complex_stride, r2c ? 2 * complex_dist : complex_dist,
         dims, c2r ? real_stride : complex_stride, c2r ? 2 * complex_dist : complex_dist) == rocfft_status_success
-        && rocfft_plan_create(&plan, rocfft_placement_inplace, transform, precision,
+        && rocfft_plan_create(&candidate, rocfft_placement_inplace, transform, precision,
                               dims, lengths, batch, desc) == rocfft_status_success;
     rocfft_plan_description_destroy(desc);
+    if(ok) {plan = candidate;}
+    else if(candidate) {rocfft_plan_destroy(candidate);}
     return ok;
+}
+
+static bool pm_rocfft_make_plans(rocfft_plan (&plans)[pm_plan_count], rocfft_precision precision,
+                                 size_t grid, size_t yz_batch, size_t x_batch)
+{
+    return pm_rocfft_make_plan(plans[pm_yz_forward], precision, rocfft_transform_type_real_forward, grid, yz_batch)
+        && pm_rocfft_make_plan(plans[pm_x_forward], precision, rocfft_transform_type_complex_forward, grid, x_batch)
+        && pm_rocfft_make_plan(plans[pm_x_inverse], precision, rocfft_transform_type_complex_inverse, grid, x_batch)
+        && pm_rocfft_make_plan(plans[pm_yz_inverse], precision, rocfft_transform_type_real_inverse, grid, yz_batch);
+}
+
+static bool pm_rocfft_warm_plans(const GpuPmFftGeometry &g, rocfft_precision precision, int &variants)
+{
+    const size_t nz = g.grid / 2 + 1, local_x_batch = g.ny * nz;
+    std::set<size_t> yz_batches, x_batches;
+    for(int rank = 0; rank < NTask; ++rank) {
+        const ptrdiff_t nx = g.x_counts[rank], ny = g.y_slabs[2 * (size_t) rank];
+        if(nx < 0 || nx > g.grid || ny < 0 || ny > g.grid) {return false;}
+        if(nx > 0) {yz_batches.insert(nx);}
+        if(ny > 0) {x_batches.insert(ny * nz);}
+    }
+    if(!pm_rocfft_make_plans(pm_rocfft.plans, precision, g.grid, g.nx, local_x_batch)) {return false;}
+    variants = (g.nx > 0) + (local_x_batch > 0);
+    yz_batches.erase(g.nx);
+    x_batches.erase(local_x_batch);
+    for(const auto *batches : {&yz_batches, &x_batches}) {
+        for(const size_t batch : *batches) {
+            rocfft_plan plans[pm_plan_count] = {};
+            const bool yz = batches == &yz_batches;
+            const bool ok = pm_rocfft_make_plans(plans, precision, g.grid, yz ? batch : 0, yz ? 0 : batch);
+            for(auto plan : plans) {if(plan) {rocfft_plan_destroy(plan);}}
+            if(!ok) {return false;}
+            ++variants;
+        }
+    }
+    return true;
 }
 
 static bool pm_rocfft_setup_pool(const GpuPmFftGeometry &g, size_t real_bytes, int device, bool direct,
@@ -1597,8 +1658,6 @@ static bool pm_rocfft_setup_pool(const GpuPmFftGeometry &g, size_t real_bytes, i
     p.direct = direct;
     const size_t nz = g.grid / 2 + 1;
     const size_t plane_elements = 2 * nz * g.grid;
-    if(plane_elements > INT_MAX || g.nx < 0 || g.nx > g.grid || g.ny < 0 || g.ny > g.grid
-       || plane_elements * std::max(g.nx, g.ny) > INT_MAX) {return false;}
     p.x_elements = plane_elements * g.nx;
     p.y_elements = plane_elements * g.ny;
 
@@ -1630,17 +1689,6 @@ static bool pm_rocfft_setup_pool(const GpuPmFftGeometry &g, size_t real_bytes, i
     }
     for(const auto &owner : owners) {if(owner.count == 0) {return false;}}
 
-    if(!pm_rocfft_initialized) {
-        if(rocfft_setup() != rocfft_status_success) {return false;}
-        pm_rocfft_initialized = true;
-    }
-    const rocfft_precision precision = real_bytes == sizeof(double) ? rocfft_precision_double : rocfft_precision_single;
-    if(!pm_rocfft_make_plan(p.plans[pm_yz_forward], precision, rocfft_transform_type_real_forward, g.grid, g.nx)
-       || !pm_rocfft_make_plan(p.plans[pm_x_forward], precision, rocfft_transform_type_complex_forward, g.grid, g.ny * nz)
-       || !pm_rocfft_make_plan(p.plans[pm_x_inverse], precision, rocfft_transform_type_complex_inverse, g.grid, g.ny * nz)
-       || !pm_rocfft_make_plan(p.plans[pm_yz_inverse], precision, rocfft_transform_type_real_inverse, g.grid, g.nx)) {
-        return false;
-    }
     size_t work_bytes = 0;
     for(auto plan : p.plans) {
         size_t bytes = 0;
@@ -1682,7 +1730,6 @@ template<class Real>
 static bool pm_rocfft_prepare_green(const void *green, int id, uint64_t generation, const PmFftExec &exec)
 {
     auto &p = pm_rocfft;
-    if(!p.y_elements || (p.green_current[id] && p.green_generation[id] == generation)) {return true;}
     const size_t bytes = p.y_elements * sizeof(Real);
     if(!p.green[id]) {p.green[id] = gizmo_gpu_alloc_device(bytes, "pm_rocfft_green");}
     if(!p.green[id]) {return false;}
@@ -1798,6 +1845,103 @@ static void pm_rocfft_require(bool ok, const char *stage)
     abort();
 }
 
+static int pm_rocfft_collect(int value, MPI_Op op)
+{
+    int result = 0;
+    pm_rocfft_require(MPI_Allreduce(&value, &result, 1, MPI_INT, op, MPI_COMM_WORLD) == MPI_SUCCESS,
+                      "startup agreement");
+    return result;
+}
+
+static bool pm_rocfft_set_user_env = false;
+static bool pm_rocfft_set_sys_env = false;
+
+static void pm_rocfft_restore_cache_env()
+{
+    if(pm_rocfft_set_user_env) {unsetenv("ROCFFT_RTC_CACHE_PATH"); pm_rocfft_set_user_env = false;}
+    if(pm_rocfft_set_sys_env) {unsetenv("ROCFFT_RTC_SYS_CACHE_PATH"); pm_rocfft_set_sys_env = false;}
+}
+
+static void pm_rocfft_choose_cache_mode(int device)
+{
+    // Check once, before our own defaults appear in getenv on later rebuilds.
+    if(pm_rocfft_cache_mode != PmRocfftCacheMode::unchecked) {return;}
+    pm_rocfft_cache_mode = PmRocfftCacheMode::local;
+    if(NTask <= 1) {return;}
+    const int user_override = getenv("ROCFFT_RTC_CACHE_PATH") || getenv("ROCFFT_RTC_SYS_CACHE_PATH")
+                           || getenv("ROCFFT_RTC_CACHE_READ_DISABLE") || getenv("ROCFFT_RTC_CACHE_WRITE_DISABLE");
+    if(pm_rocfft_collect(user_override, MPI_MAX)) {return;}
+
+    // Verify homogeneous GPU architecture before mutating any cache env vars.
+    hipDeviceProp_t prop{};
+    const bool have_arch = hipGetDeviceProperties(&prop, device) == hipSuccess && prop.gcnArchName[0];
+    char leader_arch[sizeof(prop.gcnArchName)] = {};
+    if(ThisTask == 0 && have_arch) {memcpy(leader_arch, prop.gcnArchName, sizeof(leader_arch));}
+    pm_rocfft_require(MPI_Bcast(leader_arch, sizeof(leader_arch), MPI_CHAR, 0, MPI_COMM_WORLD) == MPI_SUCCESS,
+                      "cache architecture agreement");
+    const int arch_ok = have_arch && strncmp(leader_arch, prop.gcnArchName, sizeof(leader_arch)) == 0;
+    if(!pm_rocfft_collect(arch_ok, MPI_MIN)) {return;}
+
+    // A system-cache hit bypasses the user cache that rocfft_cache_serialize exports.
+    const int user_ok = setenv("ROCFFT_RTC_CACHE_PATH", ":memory:", 0) == 0;
+    if(user_ok) {pm_rocfft_set_user_env = true;}
+    const int system_ok = setenv("ROCFFT_RTC_SYS_CACHE_PATH", ":memory:", 0) == 0;
+    if(system_ok) {pm_rocfft_set_sys_env = true;}
+    if(pm_rocfft_collect(user_ok && system_ok, MPI_MIN)) {
+        pm_rocfft_cache_mode = PmRocfftCacheMode::memory;
+    } else {
+        pm_rocfft_restore_cache_env();
+    }
+}
+
+static bool pm_rocfft_seed_cache(const GpuPmFftGeometry &g, rocfft_precision precision,
+                                 double *phase, uint64_t &blob_bytes, int &variants)
+{
+    void *blob = nullptr;
+    size_t blob_len = 0;
+    bool ok = false;
+    if(ThisTask == 0 && pm_rocfft_setup_library(phase[pm_init_setup])) {
+        const double start = MPI_Wtime();
+        try {
+            ok = pm_rocfft_warm_plans(g, precision, variants);
+        } catch(const std::bad_alloc &) {
+            ok = false;
+        }
+        phase[pm_init_plans] += MPI_Wtime() - start;
+        ok = ok && rocfft_cache_serialize(&blob, &blob_len) == rocfft_status_success && blob;
+    }
+    const std::unique_ptr<void, decltype(&rocfft_cache_buffer_free)> leader_blob(blob, rocfft_cache_buffer_free);
+    constexpr size_t cap = std::min<size_t>(64 * 1024 * 1024, INT_MAX);
+    uint64_t hdr[2] = {ok ? uint64_t{1} : uint64_t{0}, static_cast<uint64_t>(blob_len)};
+    const double start = MPI_Wtime();
+    pm_rocfft_require(MPI_Bcast(hdr, 2, MPI_UINT64_T, 0, MPI_COMM_WORLD) == MPI_SUCCESS, "cache header broadcast");
+    int alloc_ok = hdr[0] == 1 && hdr[1] > 0 && hdr[1] <= cap;
+    std::vector<unsigned char> received;
+    if(alloc_ok && ThisTask != 0) {
+        try {
+            received.resize(static_cast<size_t>(hdr[1]));
+        } catch(const std::bad_alloc &) {
+            alloc_ok = 0;
+        }
+    }
+    if(!pm_rocfft_collect(alloc_ok, MPI_MIN)) {
+        phase[pm_init_bcast] += MPI_Wtime() - start;
+        return false;
+    }
+    blob_bytes = hdr[1];
+    void *payload = ThisTask == 0 ? blob : received.data();
+    pm_rocfft_require(MPI_Bcast(payload, static_cast<int>(hdr[1]), MPI_BYTE, 0, MPI_COMM_WORLD) == MPI_SUCCESS,
+                      "cache payload broadcast");
+    phase[pm_init_bcast] += MPI_Wtime() - start;
+    if(ThisTask != 0) {
+        ok = pm_rocfft_setup_library(phase[pm_init_setup]);
+        const double import_start = MPI_Wtime();
+        ok = ok && rocfft_cache_deserialize(payload, static_cast<size_t>(hdr[1])) == rocfft_status_success;
+        phase[pm_init_bcast] += MPI_Wtime() - import_start;
+    }
+    return pm_rocfft_collect(ok, MPI_MIN);
+}
+
 static void pm_rocfft_execute(PmFftPlan stage, void *buffer)
 {
     const auto &p = pm_rocfft;
@@ -1907,37 +2051,115 @@ int gpu_pm_nonperiodic_convolve_rocfft(const GpuPmFftGeometry &g, void *density,
     auto &p = pm_rocfft;
     const PmFftExec exec;
     const bool direct = gizmo_mpi_gpu_direct_enabled() != 0;
+    times = {};
+    const double start = ThisTask == 0 ? MPI_Wtime() : 0;
+    double phase[pm_init_phase_count] = {};
+    auto prepare_green = [&]() {
+        if(!p.y_elements || (p.green_current[id] && p.green_generation[id] == generation)) {return true;}
+        const double green_start = MPI_Wtime();
+        const bool ok = real_bytes == sizeof(double) ? pm_rocfft_prepare_green<double>(green, id, generation, exec)
+                                                    : pm_rocfft_prepare_green<float>(green, id, generation, exec);
+        phase[pm_init_green] += MPI_Wtime() - green_start;
+        return ok;
+    };
+
     int device = -1, ready = 0;
+    const bool eligible = g.grid > 0 && g.x_counts && g.x_starts && g.y_slabs && id >= 0 && id < 4
+                       && (real_bytes == sizeof(float) || real_bytes == sizeof(double))
+                       && !gizmo_gpu_default_space_is_host() && hipGetDevice(&device) == hipSuccess;
+    const bool pool_matches = eligible && p.ready && p.grid == g.grid && p.device == device
+                           && p.real_bytes == real_bytes && p.direct == direct
+                           && p.nx == g.nx && p.x_first == g.x_first && p.ny == g.ny && p.y_first == g.y_first;
     try {
-        if(g.grid > 0 && g.y_slabs && id >= 0 && id < 4 && (real_bytes == sizeof(float) || real_bytes == sizeof(double))
-           && !gizmo_gpu_default_space_is_host() && hipGetDevice(&device) == hipSuccess) {
-            if(!p.ready || p.grid != g.grid || p.device != device || p.real_bytes != real_bytes || p.direct != direct
-               || p.nx != g.nx || p.x_first != g.x_first || p.ny != g.ny || p.y_first != g.y_first) {
-                pm_rocfft_release_pool();
-                p.in_use = true;  // The allocator may ask the PM pool to trim under pressure.
-                p.ready = pm_rocfft_setup_pool(g, real_bytes, device, direct, exec.hip_stream());
-            }
+        if(pool_matches) {
             p.in_use = true;
-            if(p.ready) {
-                ready = real_bytes == sizeof(double) ? pm_rocfft_prepare_green<double>(green, id, generation, exec)
-                                                     : pm_rocfft_prepare_green<float>(green, id, generation, exec);
-            }
+            ready = prepare_green();
         }
     } catch(...) {
         ready = 0;
     }
-    if(!ready) {
-        (void) hipStreamSynchronize(exec.hip_stream());
-        (void) hipGetLastError();
+    // Pool trims can be rank-local. Only the collective decision can enter cache setup.
+    int ready_all = pm_rocfft_collect(ready, MPI_MIN);
+    if(ready_all && ThisTask == 0 && phase[pm_init_green] > 0.0) {
+        times.setup_s += phase[pm_init_green];
     }
-    int globally_ready = 0;
-    pm_rocfft_require(MPI_Allreduce(&ready, &globally_ready, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD) == MPI_SUCCESS,
-                      "collective admission");
-    if(!globally_ready) {
-        pm_rocfft_release_pool();
-        return 0;
+    if(!ready_all) {
+        uint64_t blob_bytes = 0;
+        int variants = 0;
+        const size_t nz = g.grid / 2 + 1;
+        const size_t plane_elements = 2 * nz * g.grid;
+        const bool can_build = eligible && g.nx >= 0 && g.nx <= g.grid && g.ny >= 0 && g.ny <= g.grid
+                            && plane_elements <= INT_MAX && plane_elements * std::max(g.nx, g.ny) <= INT_MAX;
+        if(pm_rocfft_collect(can_build && (!pool_matches || ready), MPI_MIN)) {
+            if(!pool_matches) {
+                pm_rocfft_release_pool();
+                p.grid = g.grid;   // Make plans from leader warmup visible to pool cleanup.
+                p.in_use = true;  // The allocator may ask the PM pool to trim under pressure.
+            }
+            pm_rocfft_choose_cache_mode(device);
+            const rocfft_precision precision = real_bytes == sizeof(double) ? rocfft_precision_double : rocfft_precision_single;
+            if(pm_rocfft_cache_mode == PmRocfftCacheMode::memory
+               && (pm_rocfft_seeded_grid != g.grid || pm_rocfft_seeded_real_bytes != real_bytes)) {
+                const bool seeded = pm_rocfft_seed_cache(g, precision, phase, blob_bytes, variants);
+                if(seeded) {
+                    pm_rocfft_seeded_grid = g.grid;
+                    pm_rocfft_seeded_real_bytes = real_bytes;
+                } else {
+                    // Restore packaged ROCm system cache access before local fallback planning.
+                    if(!pool_matches && pm_rocfft_initialized) {
+                        pm_rocfft_release_pool();
+                        p.grid = g.grid;
+                        p.in_use = true;
+                        (void) rocfft_cleanup();
+                        pm_rocfft_initialized = false;
+                        pm_rocfft_seeded_grid = 0;
+                        pm_rocfft_seeded_real_bytes = 0;
+                    }
+                    pm_rocfft_restore_cache_env();
+                    pm_rocfft_cache_mode = PmRocfftCacheMode::local;
+                }
+            }
+            if(!pool_matches) {
+                try {
+                    if(pm_rocfft_setup_library(phase[pm_init_setup])) {
+                        const double plans_start = MPI_Wtime();
+                        const bool plans_ok = pm_rocfft_make_plans(p.plans, precision, g.grid, g.nx, g.ny * nz);
+                        phase[pm_init_plans] += MPI_Wtime() - plans_start;
+                        if(plans_ok) {
+                            const double pool_start = MPI_Wtime();
+                            p.ready = pm_rocfft_setup_pool(g, real_bytes, device, direct, exec.hip_stream());
+                            phase[pm_init_pool] += MPI_Wtime() - pool_start;
+                            if(p.ready) {ready = prepare_green();}
+                        }
+                    }
+                } catch(...) {
+                    ready = 0;
+                }
+            }
+        } else {
+            ready = 0;
+        }
+        if(!ready) {
+            (void) hipStreamSynchronize(exec.hip_stream());
+            (void) hipGetLastError();
+        }
+        ready_all = pm_rocfft_collect(ready, MPI_MIN);
+        if(ThisTask == 0) {times.setup_s += MPI_Wtime() - start;}
+        if(!ready_all) {
+            pm_rocfft_release_pool();
+            return 0;
+        }
+        double max_phase[pm_init_phase_count] = {};
+        pm_rocfft_require(MPI_Reduce(phase, max_phase, pm_init_phase_count, MPI_DOUBLE, MPI_MAX, 0,
+                                     MPI_COMM_WORLD) == MPI_SUCCESS, "setup timing");
+        if(ThisTask == 0) {
+            const int seeded = pm_rocfft_seeded_grid == g.grid && pm_rocfft_seeded_real_bytes == real_bytes;
+            printf("..pm_rocfft_init (rank max s): setup=%.3f plans=%.3f bcast=%.3f pool=%.3f green=%.3f | seeded=%d blob_B=%llu variants=%d\n",
+                   max_phase[pm_init_setup], max_phase[pm_init_plans], max_phase[pm_init_bcast],
+                   max_phase[pm_init_pool], max_phase[pm_init_green], seeded,
+                   static_cast<unsigned long long>(blob_bytes), variants);
+        }
     }
-    times = {};
     try {
         if(real_bytes == sizeof(double)) {pm_rocfft_run<double>(density, id, exec, times);}
         else {pm_rocfft_run<float>(density, id, exec, times);}

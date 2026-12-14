@@ -29,6 +29,10 @@
 #ifdef COOLING
 #if !defined(CHIMES)
 
+#ifndef NUM_SPECIES_IN_EOS
+#define NUM_SPECIES_IN_EOS 5
+#endif
+
 /* Table access: the functions below take the tables as data, through the view
    declared in cooling_tables.h, and never name the global instance. That is what
    lets them be compiled into a kernel from any translation unit -- a device
@@ -102,23 +106,26 @@ void cooling_rt_photoion_band_sums(int target, struct gas_cell_data *cell,
                                    double *neb_loc_out, double *n_gamma_by_band_out = nullptr)
 {
     double r_h0 = 0.0, r_he0 = 0.0, r_hep = 0.0, neb_loc = 0.0;
+    if(n_gamma_by_band_out) {
+        for(int k = 0; k < N_RT_FREQ_BINS; k++) {n_gamma_by_band_out[k] = 0.0;}
+    }
     if(target >= 0)
     {
-        for(int k = RT_FREQ_BIN_H0; k <= RT_FREQ_BIN_He2; k++)
+        for(int k = 0; k < N_RT_FREQ_BINS; k++)
         {
-            const double n_gamma_tot = rt_ionizing_band_photon_number_density(target, k, cell);
-            if(n_gamma_by_band_out) {n_gamma_by_band_out[k - RT_FREQ_BIN_H0] = n_gamma_tot;}
-            if(All.rt_ion_G_HI[k] > 0)
+            if(RT_BAND_IS_IONIZING(k))
             {
-                r_h0 += All.rt_ion_sigma_HI[k] * n_gamma_tot;
-                if(neb_loc_out) {neb_loc += All.rt_ion_sigma_HI[k] * (C_LIGHT_CGS / UNIT_LENGTH_IN_CGS) * n_gamma_tot;}
+                const double n_gamma_tot = rt_ionizing_band_photon_number_density(target, k, cell);
+                if(n_gamma_by_band_out) {n_gamma_by_band_out[k] = n_gamma_tot;}
+                if(All.rt_ion_G_HI[k] > 0)
+                {
+                    r_h0 += All.rt_ion_sigma_HI[k] * n_gamma_tot;
+                    if(neb_loc_out) {neb_loc += All.rt_ion_sigma_HI[k] * (C_LIGHT_CGS / UNIT_LENGTH_IN_CGS) * n_gamma_tot;}
+                }
+                if(All.rt_ion_G_HeI[k] > 0)  {r_he0 += All.rt_ion_sigma_HeI[k]  * n_gamma_tot;}
+                if(All.rt_ion_G_HeII[k] > 0) {r_hep += All.rt_ion_sigma_HeII[k] * n_gamma_tot;}
             }
-            if(All.rt_ion_G_HeI[k] > 0)  {r_he0 += All.rt_ion_sigma_HeI[k]  * n_gamma_tot;}
-            if(All.rt_ion_G_HeII[k] > 0) {r_hep += All.rt_ion_sigma_HeII[k] * n_gamma_tot;}
         }
-    }
-    if(target < 0 && n_gamma_by_band_out) {
-        for(int k = RT_FREQ_BIN_H0; k <= RT_FREQ_BIN_He2; k++) {n_gamma_by_band_out[k - RT_FREQ_BIN_H0] = 0.;}
     }
     if(rt_H0_out)   {*rt_H0_out   = r_h0;}
     if(rt_He0_out)  {*rt_He0_out  = r_he0;}
@@ -127,27 +134,12 @@ void cooling_rt_photoion_band_sums(int target, struct gas_cell_data *cell,
 }
 #endif
 
-/* Chemistry inputs that stay fixed across the energy solve and the nested
- * temperature/electron iterations. Thermal and shielding terms are trial state. */
-struct CoolingChemistryInputs {
-    double nHcgs;
-    double dt_cgs;
-    double yHe;
-#if defined(RT_CHEM_PHOTOION)
-    double HI;
-#if defined(RT_CHEM_PHOTOION_HE)
-    double HeII, HeIII;
-#endif
-#endif
-};
-
 KOKKOS_INLINE_FUNCTION
 double find_abundances_and_rates_impl(double logT, double rho, int target, double shieldfac, int return_cooling_mode,
                                  double *ne_guess, double *nH0_guess, double *nHp_guess, double *nHe0_guess, double *nHep_guess, double *nHepp_guess,
                                  double *mu_guess, double *LambdaExc_return, double *LambdaIon_return, double *LambdaRec_return, double *LambdaFF_return,
                                  struct particle_data *pp, struct gas_cell_data *cell, const struct PhysicsTablesView *tables,
-                                 const double *rt_ion_sums_opt = nullptr, double local_gammamult_opt = -1.0,
-                                 const CoolingChemistryInputs *chemistry = nullptr)
+                                 const double *rt_ion_sums_opt = nullptr, double local_gammamult_opt = -1.0)
 {
     int j, jp, niter;
     double Tlow, Thi, flow, fhi, t, gJH0ne, gJHe0ne, gJHepne, logT_input, rho_input, ne_input, neold, nenew;
@@ -159,16 +151,16 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
 
     if(logT <= tables->cooling->Tmin)
     {
-        nH0 = 1.0; nHe0 = (chemistry ? chemistry->yHe : yhelium(target, pp)); nHp = 0; nHep = 0; nHepp = 0; n_elec = 1.e-22;
+        nH0 = 1.0; nHe0 = yhelium(target, pp); nHp = 0; nHep = 0; nHepp = 0; n_elec = 1.e-22;
         *nH0_guess=nH0; *nHe0_guess=nHe0; *nHp_guess=nHp; *nHep_guess=nHep; *nHepp_guess=nHepp; *ne_guess=n_elec;
-        if(mu_guess) {*mu_guess=Get_Gas_Mean_Molecular_Weight_mu(pow(10.,logT), rho, nH0_guess, ne_guess, 0, target, pp, cell);}
+        *mu_guess=Get_Gas_Mean_Molecular_Weight_mu(pow(10.,logT), rho, nH0_guess, ne_guess, 0, target, pp, cell);
         return 0;
     }
     if(logT >= tables->cooling->Tmax)
     {
-        nH0 = 0; nHe0 = 0; nHp = 1.0; nHep = 0; nHepp = (chemistry ? chemistry->yHe : yhelium(target, pp)); n_elec = nHp + 2.0 * nHepp;
+        nH0 = 0; nHe0 = 0; nHp = 1.0; nHep = 0; nHepp = yhelium(target, pp); n_elec = nHp + 2.0 * nHepp;
         *nH0_guess=nH0; *nHe0_guess=nHe0; *nHp_guess=nHp; *nHep_guess=nHep; *nHepp_guess=nHepp; *ne_guess=n_elec;
-        if(mu_guess) {*mu_guess=Get_Gas_Mean_Molecular_Weight_mu(pow(10.,logT), rho, nH0_guess, ne_guess, 1.e3, target, pp, cell);}
+        *mu_guess=Get_Gas_Mean_Molecular_Weight_mu(pow(10.,logT), rho, nH0_guess, ne_guess, 1.e3, target, pp, cell);
         return 0;
     }
 
@@ -192,27 +184,27 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
         if(logT < 2) {*ne_guess = 1.e-10;}
     }
     double local_gammamultiplier = (local_gammamult_opt >= 0.0) ? local_gammamult_opt : return_local_gammamultiplier_impl(target, cell, tables);
-    const double nHcgs = chemistry ? chemistry->nHcgs : HYDROGEN_MASSFRAC * rho / PROTONMASS_CGS;
+    double nHcgs = HYDROGEN_MASSFRAC * rho / PROTONMASS_CGS;
     if(shieldfac < 0) {shieldfac = return_uvb_shieldfac(target, local_gammamultiplier*tables->cooling->gJH0/1.0e-12, nHcgs, logT, cell);}
     n_elec = *ne_guess; if(!isfinite(n_elec)) {n_elec=1;}
     neold = n_elec; niter = 0;
-    double necgs = n_elec * nHcgs, ne_lower=0, ne_upper=2.;
+    double dt = 0, fac_noneq_cgs = 0, necgs = n_elec * nHcgs, ne_lower=0, ne_upper=2.;
     int bisection_mode=0;
-    double dt = 0;
-    if(!chemistry) {
-        if(target >= 0) {dt = get_particle_timestep_in_physical(target, pp);}
+    if(target >= 0) {dt = get_particle_timestep_in_physical(target, pp);}
 #ifdef TRANSPORT_SUBCYCLE_COOLING
-        dt *= All.Transport_Subcycle_dt_fraction;
+    dt *= All.Transport_Subcycle_dt_fraction;
 #endif
-    }
-    [[maybe_unused]] const double dt_cgs = chemistry ? chemistry->dt_cgs : dt * UNIT_TIME_IN_CGS;
+    fac_noneq_cgs = (dt * UNIT_TIME_IN_CGS) * (necgs + 1.e-30*nHcgs);
 
 #if defined(RT_CHEM_PHOTOION)
-    const double HI = target >= 0 ? (chemistry ? chemistry->HI : cell[target].HI) : 0.;
-#if defined(RT_CHEM_PHOTOION_HE)
-    const double HeII = target >= 0 ? (chemistry ? chemistry->HeII : cell[target].HeII) : 0.;
-    const double HeIII = target >= 0 ? (chemistry ? chemistry->HeIII : cell[target].HeIII) : 0.;
+    double c_light_ne=0;
+    if(target >= 0)
+    {
+        nH0 = cell[target].HI;
+#ifdef RT_CHEM_PHOTOION_HE
+        nHe0 = cell[target].HeI; nHep = cell[target].HeII;
 #endif
+    }
 #endif
 
     /* Hoist logT-only table interpolations, T_lin, yHe, UVB numerators, and RT photoion
@@ -228,7 +220,8 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
     geHep = flow * tables->cooling->GammaeHep[j] + fhi * tables->cooling->GammaeHep[jp];
     geHep = DMAX(geHep, EPSILON_SMALL);
     const double T_lin = exp(M_LN10 * logT);
-    const double yHe = (chemistry ? chemistry->yHe : yhelium(target, pp));
+    const double yHe = yhelium(target, pp);
+    const double dt_cgs = dt * UNIT_TIME_IN_CGS;
     const double uvb_H0_num = (tables->cooling->J_UV != 0) ? (return_uvb_HI_rate_unshielded(local_gammamultiplier, tables) * shieldfac) : 0.0;
     const double uvb_He0_num = (tables->cooling->J_UV != 0) ? (tables->cooling->gJHe0 * local_gammamultiplier * shieldfac) : 0.0;
     const double uvb_Hep_num = (tables->cooling->J_UV != 0) ? (tables->cooling->gJHep * local_gammamultiplier * shieldfac) : 0.0;
@@ -263,9 +256,7 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
     {
         niter++;
 
-#if defined(RT_CHEM_PHOTOION)
-        const double fac_noneq_cgs = dt_cgs * (necgs + 1.e-30*nHcgs);
-#endif
+        fac_noneq_cgs = dt_cgs * (necgs + 1.e-30*nHcgs);
         if(necgs <= 1.e-25 || tables->cooling->J_UV == 0)
         {
             gJH0ne = gJHe0ne = gJHepne = 0;
@@ -286,7 +277,7 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
 #if defined(RT_CHEM_PHOTOION)
         if(target >= 0)
         {
-            const double c_light_ne = C_LIGHT_CGS / ((MIN_REAL_NUMBER + necgs) * UNIT_LENGTH_IN_CGS);
+            c_light_ne = C_LIGHT_CGS / ((MIN_REAL_NUMBER + necgs) * UNIT_LENGTH_IN_CGS);
             gJH0ne = DMAX(gJH0ne, EPSILON_SMALL); if(!isfinite(gJH0ne)) {gJH0ne=0;}
             gJHe0ne = DMAX(gJHe0ne, EPSILON_SMALL); if(!isfinite(gJHe0ne)) {gJHe0ne=0;}
             gJHepne = DMAX(gJHepne, EPSILON_SMALL); if(!isfinite(gJHepne)) {gJHepne=0;}
@@ -299,7 +290,7 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
 
         nH0 = aHp / (MIN_REAL_NUMBER + aHp + geH0 + gJH0ne);
 #if defined(RT_CHEM_PHOTOION)
-        if(target >= 0) {nH0 = (HI + fac_noneq_cgs * aHp) / (1 + fac_noneq_cgs * (aHp + geH0 + gJH0ne));}
+        if(target >= 0) {nH0 = (cell[target].HI + fac_noneq_cgs * aHp) / (1 + fac_noneq_cgs * (aHp + geH0 + gJH0ne));}
 #endif
         nHp = 1.0 - nH0;
 
@@ -318,18 +309,18 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
 #if defined(RT_CHEM_PHOTOION) && defined(RT_CHEM_PHOTOION_HE)
         if(target >= 0)
         {
-            nHep = HeII + yHe * fac_noneq_cgs * (geHe0 + gJHe0ne) - HeIII * (fac_noneq_cgs*(geHe0 + gJHe0ne - aHepp) / (1.0 + fac_noneq_cgs*aHepp));
+            nHep = cell[target].HeII + yHe * fac_noneq_cgs * (geHe0 + gJHe0ne) - cell[target].HeIII * (fac_noneq_cgs*(geHe0 + gJHe0ne - aHepp) / (1.0 + fac_noneq_cgs*aHepp));
             nHep /= 1.0 + fac_noneq_cgs*(geHe0 + gJHe0ne + aHep + ad + geHep + gJHepne) + (fac_noneq_cgs*(geHe0 + gJHe0ne - aHepp) / (1.0 + fac_noneq_cgs*aHepp)) * fac_noneq_cgs*(geHep + gJHepne);
             if(nHep < 0) {nHep=0;}
             if(nHep > yHe) {nHep=yHe;}
-            nHepp = (HeIII + HeII * fac_noneq_cgs*(geHep + gJHepne)) / (1. + fac_noneq_cgs*aHepp);
+            nHepp = (cell[target].HeIII + cell[target].HeII * fac_noneq_cgs*(geHep + gJHepne)) / (1. + fac_noneq_cgs*aHepp);
             if(nHepp < 0) {nHepp=0;}
             if(nHepp > yHe-nHep) {nHepp=yHe-nHep;}
             nHe0 = yHe - (nHep + nHepp);
         }
 #endif
 #if !defined(__HIP_DEVICE_COMPILE__)
-        if(!isfinite(n_elec)) {printf("target=%d niter=%d logT=%g n_elec/old=%g/%g nHp/nHep/nHepp=%g/%g/%g nHcgs=%g yHe=%g dt=%g shieldfac/local_gammamult=%g/%g aHp/aHep/aHepp=%g/%g/%g geH0/geHe0/geHep=%g/%g/%g gJH0ne/gJHe0ne/gJHepne=%g/%g/%g \n",target,niter,logT,n_elec,neold,nHp,nHep,nHepp,nHcgs,yHe,chemistry ? dt_cgs / UNIT_TIME_IN_CGS : dt,shieldfac,local_gammamultiplier,aHp,aHep,aHepp,geH0,geHe0,geHep,gJH0ne,gJHe0ne,gJHepne);}
+        if(!isfinite(n_elec)) {printf("target=%d niter=%d logT=%g n_elec/old=%g/%g nHp/nHep/nHepp=%g/%g/%g nHcgs=%g yHe=%g dt=%g shieldfac/local_gammamult=%g/%g aHp/aHep/aHepp=%g/%g/%g geH0/geHe0/geHep=%g/%g/%g gJH0ne/gJHe0ne/gJHepne=%g/%g/%g \n",target,niter,logT,n_elec,neold,nHp,nHep,nHepp,nHcgs,yHe,dt,shieldfac,local_gammamultiplier,aHp,aHep,aHepp,geH0,geHe0,geHep,gJH0ne,gJHe0ne,gJHepne);}
 #endif
 
         double error_old = fabs(n_elec - neold);
@@ -391,15 +382,12 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
     if(!converged) {printf("failed to converge in find_abundances_and_rates(): logT_input=%g  rho_input=%g  ne_input=%g n_elec=%g neold=%g niter=%d target=%d ID=%ld shieldfac=%g cooling_return=%d\n", logT_input, rho_input, ne_input, n_elec, neold, niter, target, (long)(long long)target, shieldfac, return_cooling_mode); endrun(13);}
 
     *nH0_guess=nH0; *nHe0_guess=nHe0; *nHp_guess=nHp; *nHep_guess=nHep; *nHepp_guess=nHepp; *ne_guess=n_elec;
-    if(mu_guess
+    const double gJH0_rad = sqrt(shieldfac) * (tables->cooling->gJH0 / 2.29e-10);
+    *mu_guess=Get_Gas_Mean_Molecular_Weight_mu(T_lin, rho, nH0_guess, ne_guess, gJH0_rad, target, pp, cell);
+    if(target >= 0)
+    {
 #if defined(OUTPUT_MOLECULAR_FRACTION)
-       || target >= 0
-#endif
-    ) {
-        const double gJH0_rad = sqrt(shieldfac) * (tables->cooling->gJH0 / 2.29e-10);
-        if(mu_guess) {*mu_guess=Get_Gas_Mean_Molecular_Weight_mu(T_lin, rho, nH0_guess, ne_guess, gJH0_rad, target, pp, cell);}
-#if defined(OUTPUT_MOLECULAR_FRACTION)
-        if(target >= 0) {cell[target].MolecularMassFraction = Get_Gas_Molecular_Mass_Fraction(target, T_lin, nH0, n_elec, gJH0_rad, pp, cell);}
+        cell[target].MolecularMassFraction = Get_Gas_Molecular_Mass_Fraction(target, T_lin, nH0, n_elec, gJH0_rad, pp, cell);
 #endif
     }
 
@@ -426,10 +414,7 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
         double LambdaFF = bff * (nHp + nHep + 4 * nHepp) * n_elec;
         double Lambda = LambdaExc + LambdaIon + LambdaRec + LambdaFF;
 
-        if(LambdaExc_return) {*LambdaExc_return = LambdaExc;}
-        if(LambdaIon_return) {*LambdaIon_return = LambdaIon;}
-        if(LambdaRec_return) {*LambdaRec_return = LambdaRec;}
-        if(LambdaFF_return) {*LambdaFF_return = LambdaFF;}
+        *LambdaExc_return = LambdaExc; *LambdaIon_return = LambdaIon; *LambdaRec_return = LambdaRec; *LambdaFF_return = LambdaFF;
         return Lambda;
     }
     return 0;
@@ -442,9 +427,9 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
 #if defined(EOS_SUBSTELLAR_ISM)
 KOKKOS_INLINE_FUNCTION
 double convert_temp_to_u_impl(double temp, double rho, int target, double *cv, double *ne, double *nH0, double *nHp, double *nHe0, double *nHep, double *nHepp, double *mu, struct particle_data *pp, struct gas_cell_data *cell, const struct PhysicsTablesView *tables,
-                              const double *rt_ion_sums_opt = nullptr, double local_gammamult_opt = -1.0,
-                              const CoolingChemistryInputs *chemistry = nullptr) {
-    find_abundances_and_rates_impl(log10(temp), rho, target, -1, 0, ne, nH0, nHp, nHe0, nHep, nHepp, mu, nullptr, nullptr, nullptr, nullptr, pp, cell, tables, rt_ion_sums_opt, local_gammamult_opt, chemistry);
+                              const double *rt_ion_sums_opt = nullptr, double local_gammamult_opt = -1.0) {
+    double dummy;
+    find_abundances_and_rates_impl(log10(temp), rho, target, -1, 0, ne, nH0, nHp, nHe0, nHep, nHepp, mu, &dummy, &dummy, &dummy,&dummy, pp, cell, tables, rt_ion_sums_opt, local_gammamult_opt);
     double X = HYDROGEN_MASSFRAC, Y = 1. - X, Z = 0, fmol = 0;
 #ifdef METALS
     if (target >= 0) {
@@ -458,25 +443,39 @@ double convert_temp_to_u_impl(double temp, double rho, int target, double *cv, d
     double urad_from_uvb_in_G0 = MIN_REAL_NUMBER;
     if(target >= 0) { fmol = Get_Gas_Molecular_Mass_Fraction(target, temp, *nH0, *ne, urad_from_uvb_in_G0, pp, cell); }
 
-    const double cv_mono = 1.5 * BOLTZMANN_CGS, E_mono = cv_mono * temp;
-    double E_H2 = 0., cv_H2 = 0.;
-    if(fmol > MIN_REAL_NUMBER) {
+    double E_i[NUM_SPECIES_IN_EOS] = {0}, cv_i[NUM_SPECIES_IN_EOS] = {0}, m_i[NUM_SPECIES_IN_EOS] = {0}, N_i[NUM_SPECIES_IN_EOS] = {0};
+    double cv_mono = 1.5 * BOLTZMANN_CGS;
+    cv_i[1] = cv_i[2] = cv_i[3] = cv_i[4] = cv_mono;
+    E_i[1] = E_i[2] = E_i[3] = E_i[4] = cv_mono * temp;
+#ifndef EOS_SUBSTELLAR_ISM
+    E_i[0] = cv_mono * temp;
+    cv_i[0] = 7. / 5 * BOLTZMANN_CGS;
+#else
+    if (fmol > MIN_REAL_NUMBER) {
         double z[3];
         hydrogen_molecule_partitionfunc(temp, z);
-        E_H2 = z[0];
-        cv_H2 = z[1];
+        E_i[0] = z[0];
+        cv_i[0] = z[1];
     }
+#endif
+    m_i[0] = 2.;
+    N_i[0] = 0.5 * X * fmol;
+    m_i[1] = 1.;
+    N_i[1] = X * (1 - fmol);
+    m_i[2] = 4.;
+    N_i[2] = 0.25 * Y;
+    m_i[3] = ELECTRONMASS_CGS / PROTONMASS_CGS;
+    N_i[3] = *ne * X;
+    m_i[4] = 16. + 12. * fmol;
+    N_i[4] = Z / (16. + 12. * fmol);
+
+    int k;
     double sum_E = 0., sum_cv = 0., sum_M = 0.;
-    auto accumulate_species = [&](double N, double E, double cv_species, double mass) {
-        sum_cv += N * cv_species;
-        sum_E += N * E;
-        sum_M += N * mass;
-    };
-    accumulate_species(0.5 * X * fmol, E_H2, cv_H2, 2.);
-    accumulate_species(X * (1 - fmol), E_mono, cv_mono, 1.);
-    accumulate_species(0.25 * Y, E_mono, cv_mono, 4.);
-    accumulate_species(*ne * X, E_mono, cv_mono, ELECTRONMASS_CGS / PROTONMASS_CGS);
-    accumulate_species(Z / (16. + 12. * fmol), E_mono, cv_mono, 16. + 12. * fmol);
+    for (k = 0; k < NUM_SPECIES_IN_EOS; k++) {
+        sum_cv += N_i[k] * cv_i[k];
+        sum_E += N_i[k] * E_i[k];
+        sum_M += N_i[k] * m_i[k];
+    }
     *cv = sum_cv / sum_M / PROTONMASS_CGS;
     return sum_E / sum_M / PROTONMASS_CGS;
 }
@@ -493,17 +492,17 @@ static inline __attribute__((noinline)) KOKKOS_FUNCTION
 KOKKOS_INLINE_FUNCTION
 #endif
 double convert_u_to_temp_impl(double u, double rho, int target, double *ne, double *nH0, double *nHp, double *nHe0, double *nHep, double *nHepp, double *mu, struct particle_data *pp, struct gas_cell_data *cell, const struct PhysicsTablesView *tables,
-                              const double *rt_ion_sums_opt = nullptr, double local_gammamult_opt = -1.0,
-                              const CoolingChemistryInputs *chemistry = nullptr) {
+                              const double *rt_ion_sums_opt = nullptr, double local_gammamult_opt = -1.0) {
     double dT = 1e100, dT_old = 1e100, du=1e100, du_old=1e100, temp = 0.9 * u * PROTONMASS_CGS / BOLTZMANN_CGS, cv, u_from_temp;
     double temp_min_0 = DMAX(DMIN(1.e-3,pow(10.,tables->cooling->Tmin)), 0.1*temp), temp_max_0=DMIN(DMAX(1.e12,pow(10.,tables->cooling->Tmax)),temp*10), temp_min=temp_min_0, temp_max=temp_max_0;
     if(target >= 0) { temp = cell[target].gas_temperature_at_u(u / UNIT_SPECEGY_IN_CGS); } /* same relation the cache owns */
     else            { temp = u * PROTONMASS_CGS / BOLTZMANN_CGS; }
     temp = DMIN(DMAX(temp,temp_min),temp_max);
     const double tolerance = 1e-4;
+    double dummy;
     int iter = 0, bisection = 0;
     do {
-        u_from_temp = convert_temp_to_u_impl(temp, rho, target, &cv, ne, nH0, nHp, nHe0, nHep, nHepp, mu, pp, cell, tables, rt_ion_sums_opt, local_gammamult_opt, chemistry);
+        u_from_temp = convert_temp_to_u_impl(temp, rho, target, &cv, ne, nH0, nHp, nHe0, nHep, nHepp, mu, pp, cell, tables, rt_ion_sums_opt, local_gammamult_opt);
         du_old = du;
         du = u_from_temp - u;
         if(fabs(du) <= tolerance * u) {break;} // return the temperature and abundances from the converged iterate
@@ -539,11 +538,10 @@ static inline __attribute__((noinline)) KOKKOS_FUNCTION
 KOKKOS_INLINE_FUNCTION
 #endif
 double convert_u_to_temp_impl(double u, double rho, int target, double *ne_guess, double *nH0_guess, double *nHp_guess, double *nHe0_guess, double *nHep_guess, double *nHepp_guess, double *mu_guess, struct particle_data *pp, struct gas_cell_data *cell, const struct PhysicsTablesView *tables,
-                              const double *rt_ion_sums_opt = nullptr, double local_gammamult_opt = -1.0,
-                              const CoolingChemistryInputs *chemistry = nullptr)
+                              const double *rt_ion_sums_opt = nullptr, double local_gammamult_opt = -1.0)
 {
     int iter = 0;
-    double temp, temp_old, temp_old_old = 0, temp_new, prefac_fun_old, prefac_fun, fac, err_old, err_new, T_bracket_errneg = 0, T_bracket_errpos = 0, T_bracket_min = 0, T_bracket_max = 1.e20, bracket_sign = 0;
+    double temp, temp_old, temp_old_old = 0, temp_new, prefac_fun_old, prefac_fun, fac, err_old, err_new, T_bracket_errneg = 0, T_bracket_errpos = 0, T_bracket_min = 0, T_bracket_max = 1.e20, bracket_sign = 0, Lambda_filler = 0;
     double u_input = u, rho_input = rho, temp_guess;
     double T_0 = u * PROTONMASS_CGS / BOLTZMANN_CGS;
     double gamma_minus1 = (target >= 0 ? cell[target].gamma_eos_value() : GAMMA_DEFAULT) - 1.;
@@ -559,7 +557,7 @@ double convert_u_to_temp_impl(double u, double rho, int target, double *ne_guess
     {
         prefac_fun_old = prefac_fun;
         err_old = err_new;
-        find_abundances_and_rates_impl(log10(temp), rho, target, -1, 0, ne_guess, nH0_guess, nHp_guess, nHe0_guess, nHep_guess, nHepp_guess, mu_guess, nullptr, nullptr, nullptr, nullptr, pp, cell, tables, rt_ion_sums_opt, local_gammamult_opt, chemistry);
+        find_abundances_and_rates_impl(log10(temp), rho, target, -1, 0, ne_guess, nH0_guess, nHp_guess, nHe0_guess, nHep_guess, nHepp_guess, mu_guess, &Lambda_filler, &Lambda_filler, &Lambda_filler, &Lambda_filler, pp, cell, tables, rt_ion_sums_opt, local_gammamult_opt);
         gamma_minus1 = (target >= 0 ? cell[target].gamma_eos_value() : GAMMA_DEFAULT) - 1.;
         prefac_fun = gamma_minus1 * (*mu_guess);
         temp_old = temp;
