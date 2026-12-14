@@ -310,6 +310,9 @@ KOKKOS_LDFLAGS  = -L$(OLCF_KOKKOS_ROOT)/lib64 -Wl,-rpath,$(OLCF_KOKKOS_ROOT)/lib
 KOKKOS_LIBS     = -lkokkoscore -lkokkoscontainers
 GPU_CXX     = hipcc --std=c++17
 GPU_CFLAGS  = $(KOKKOS_CPPFLAGS) $(KOKKOS_CXXFLAGS)
+ROCM_PATH  ?= /opt/rocm
+PM_ROCFFT_CFLAGS = -DGIZMO_PM_ROCFFT -I$(ROCM_PATH)/include
+PM_ROCFFT_LIBS   = -L$(ROCM_PATH)/lib -Wl,-rpath,$(ROCM_PATH)/lib -lrocfft
 ## AMD Clang 20 (ROCm 7.0.2, gfx90a) RegAllocGreedy/SplitKit can spill a VGPR
 ## pointer to an AGPR inside a divergent branch and reload it after reconvergence
 ## in cooling.cc (HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION 0x29). Disabling
@@ -1452,7 +1455,7 @@ endif
 endif
 
 
-LIBS = $(HDF5LIB) -g $(MPICHLIB) \
+LIBS = $(HDF5LIB) -g $(MPICHLIB) $(PM_ROCFFT_LIBS) \
 	   $(FFTW_LIBS) $(FFTW_LIBNAMES) -lm $(GRACKLELIBS) $(CHIMESLIBS) $(SKYNETLIBS) $(TORCHLIBS) $(HYPRE_LIBS) $(MKL_LIBS)
 
 
@@ -1607,8 +1610,8 @@ gravity/gpu_force_drift.o: gravity/gpu_force_drift.cc $(INCL) $(CONFIG) compile_
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 core/gpu_drift.o: core/gpu_drift.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
-gravity/gpu_force_update.o: gravity/gpu_force_update.cc $(INCL) $(CONFIG) compile_time_info.cc
-	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+gravity/gpu_force_update.o: gravity/gpu_force_update.cc gravity/gpu_force_update.h $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) $(PM_ROCFFT_CFLAGS) -c $< -o $@
 ## gravity/let_pack.o is CPU-only (no Kokkos): the $(OBJS) static-pattern rule
 ## builds it with $(CXX). It must NOT have its own $(GPU_CC) rule (a duplicate
 ## explicit recipe make would warn about and override anyway).
@@ -1617,6 +1620,8 @@ declarations/allvars_gpu.o: declarations/allvars_gpu.cu declarations/global_data
 
 $(OBJS): %.o: %.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(CXX) $(CFLAGS) -c $< -o $@
+
+gravity/pm_nonperiodic.o: gravity/gpu_force_update.h
 
 # Vista NVC++ 25.5 ICE workaround: gen_llvm_expr() unknown opcode at -O2 inside
 # addFB_evaluate in mechanical_fb.cc. Compile this one CPU-only object at -O1 on

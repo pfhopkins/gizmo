@@ -1,0 +1,24 @@
+#ifndef GIZMO_GPU_FORCE_UPDATE_H
+#define GIZMO_GPU_FORCE_UPDATE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+struct GpuPmFftGeometry {
+    int grid;
+    ptrdiff_t nx, x_first, ny, y_first;
+    const ptrdiff_t *x_counts, *x_starts;
+    const ptrdiff_t *y_slabs;   // {count, first} pairs in MPI rank order
+};
+
+struct GpuPmFftTimes {
+    double h2d, fft_kern, mpi_a2a, d2h;
+};
+
+int gpu_pm_nonperiodic_rocfft_available();
+// Collective on MPI_COMM_WORLD when available. A zero return leaves density intact for FFTW.
+int gpu_pm_nonperiodic_convolve_rocfft(const GpuPmFftGeometry &geometry,
+                                      void *density, const void *green, size_t real_bytes,
+                                      int kernel_id, uint64_t generation, GpuPmFftTimes &times);
+
+#endif

@@ -30,6 +30,7 @@
 #if !defined (BOX_PERIODIC) || defined (PM_PLACEHIGHRESREGION)
 
 #include "myfftw3.h"
+#include "gpu_force_update.h"
 
 #ifndef GRIDBOOST
 #define GRIDBOOST 2
@@ -51,6 +52,8 @@ static fftw_plan fft_forward_kernel1_plan;
 static int slab_to_task[GRID];
 static ptrdiff_t *slabs_per_task;
 static ptrdiff_t *first_slab_of_task;
+static ptrdiff_t *pm_rocfft_y_slabs;
+static uint64_t pm_green_generation;
 static ptrdiff_t slabstart_x, nslab_x, slabstart_y, nslab_y;
 static ptrdiff_t fftsize, maxfftsize;
 static MPI_Datatype MPI_TYPE_PTRDIFF; 
@@ -65,6 +68,9 @@ static double pm_nonperiodic_split[6] = {0, 0, 0, 0, 0, 0};
 static double pm_nonperiodic_prep_split[4] = {0, 0, 0, 0}; /* bounds, allocate, GPU prep, cell links */
 static long long pm_nonperiodic_split_calls = 0, pm_nonperiodic_gpu_fallbacks = 0;
 extern "C" void gpu_pm_prep_timers_get(double out[6]);
+static GpuPmFftTimes pm_rocfft_split{};
+static long long pm_rocfft_calls = 0;
+static int pm_rocfft_last = 0;
 
 /* These buffers are deliberately outside mymalloc's LIFO arena.  PM force,
  * potential, and tidal entry points all have different lifetimes for their
@@ -2062,6 +2068,15 @@ void pm_init_nonperiodic(void)
         gizmo_exit_bad_stop_if_requested("pm_init_nonperiodic:kernels");
         return;
       }
+    /* Optional rocFFT y-slab map: admitted ONLY if it fits on top of the mandatory FFTW buffers. */
+    const size_t y_map_bytes = 2 * (size_t) NTask * sizeof(ptrdiff_t);
+    if(gpu_pm_nonperiodic_rocfft_available()
+       && gizmo_alloc_fits_all_ranks(pm_kern_need + gizmo_mymalloc_rounded_size(y_map_bytes), pm_kern_blocks + 1))
+      {
+        const ptrdiff_t local_y[2] = {nslab_y, slabstart_y};
+        pm_rocfft_y_slabs = (ptrdiff_t *) mymalloc("pm_rocfft_y_slabs", y_map_bytes);
+        MPI_Allgather(local_y, 2, MPI_TYPE_PTRDIFF, pm_rocfft_y_slabs, 2, MPI_TYPE_PTRDIFF, MPI_COMM_WORLD);
+      }
   }
 
 
@@ -2482,6 +2497,7 @@ void pm_setup_nonperiodic_kernel(void)
 	    }
 	}
   /* end deconvolution */
+  ++pm_green_generation;
 
   pm_init_nonperiodic_free();
 }
@@ -2582,55 +2598,83 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
 
       report_memory_usage(&HighMark_pmnonperiodic, "PM_NONPERIODIC");
 
-      /* Do the FFT of the density field */
-      pm_phase_t = my_second();
-      fftw_execute(fft_forward_plan);
-      pm_fft_t += my_second() - pm_phase_t;
+      // FFTW and rocFFT both leave the unnormalized potential in rhogrid's padded x slabs.
+      int used_rocfft = 0;
+      if(pm_rocfft_y_slabs)
+        {
+          const GpuPmFftGeometry geom{GRID, nslab_x, slabstart_x, nslab_y, slabstart_y,
+                                      slabs_per_task, first_slab_of_task, pm_rocfft_y_slabs};
+          const void *green = fft_of_kernel[grnr];
+          int kernel_id = grnr;
+#ifdef DM_SCALARFIELD_SCREENING
+          if(phase == 1) {green = fft_of_kernel_scalarfield[grnr]; kernel_id += 2;}
+#endif
+          GpuPmFftTimes times{};
+          pm_phase_t = my_second();
+          used_rocfft = gpu_pm_nonperiodic_convolve_rocfft(geom, rhogrid, green, sizeof(fftw_real),
+                                                          kernel_id, pm_green_generation, times);
+          pm_fft_t += my_second() - pm_phase_t;
+          pm_rocfft_last = used_rocfft;
+          if(ThisTask == 0 && used_rocfft)
+            {
+              ++pm_rocfft_calls;
+              pm_rocfft_split.h2d += times.h2d;
+              pm_rocfft_split.fft_kern += times.fft_kern;
+              pm_rocfft_split.mpi_a2a += times.mpi_a2a;
+              pm_rocfft_split.d2h += times.d2h;
+            }
+        }
 
-      /* multiply with the Fourier transform of the Green's function (kernel) */
-      pm_phase_t = my_second();
-      {
-	const long long kspace_work = (long long) nslab_y * (long long) GRID * (long long) (GRID / 2 + 1);
-	const int kspace_threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, kspace_work);
+      if(!used_rocfft)
+        {
+          /* Do the FFT of the density field */
+          pm_phase_t = my_second();
+          fftw_execute(fft_forward_plan);
+          pm_fft_t += my_second() - pm_phase_t;
+
+          /* multiply with the Fourier transform of the Green's function (kernel) */
+          pm_phase_t = my_second();
+          const long long kspace_work = (long long) nslab_y * (long long) GRID * (long long) (GRID / 2 + 1);
+          const int kspace_threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, kspace_work);
 #ifdef _OPENMP
 #pragma omp parallel for collapse(2) schedule(static) if(kspace_threaded)
 #endif
-	for(long y = 0; y < (long) nslab_y; y++)
-	  for(long x = 0; x < GRID; x++)
-	    {
-	      const size_t row_base = (size_t) GRID * (GRID / 2 + 1) * y + (size_t) (GRID / 2 + 1) * x;
-	      for(long z = 0; z < GRID / 2 + 1; z++)
-		{
-		  const size_t ip = row_base + z;
-		  double re, im;
+          for(long y = 0; y < (long) nslab_y; y++)
+            for(long x = 0; x < GRID; x++)
+              {
+                const size_t row_base = (size_t) GRID * (GRID / 2 + 1) * y + (size_t) (GRID / 2 + 1) * x;
+                for(long z = 0; z < GRID / 2 + 1; z++)
+                  {
+                    const size_t ip = row_base + z;
+                    double re, im;
 #ifdef DM_SCALARFIELD_SCREENING
-		  if(phase == 1)
-		    {
-		      re = cmplx_re(fft_of_rhogrid[ip]) * cmplx_re(fft_of_kernel_scalarfield[grnr][ip]) -
-		           cmplx_im(fft_of_rhogrid[ip]) * cmplx_im(fft_of_kernel_scalarfield[grnr][ip]);
-		      im = cmplx_re(fft_of_rhogrid[ip]) * cmplx_im(fft_of_kernel_scalarfield[grnr][ip]) +
-		           cmplx_im(fft_of_rhogrid[ip]) * cmplx_re(fft_of_kernel_scalarfield[grnr][ip]);
-		    }
-		  else
+                    if(phase == 1)
+                      {
+                        re = cmplx_re(fft_of_rhogrid[ip]) * cmplx_re(fft_of_kernel_scalarfield[grnr][ip]) -
+                             cmplx_im(fft_of_rhogrid[ip]) * cmplx_im(fft_of_kernel_scalarfield[grnr][ip]);
+                        im = cmplx_re(fft_of_rhogrid[ip]) * cmplx_im(fft_of_kernel_scalarfield[grnr][ip]) +
+                             cmplx_im(fft_of_rhogrid[ip]) * cmplx_re(fft_of_kernel_scalarfield[grnr][ip]);
+                      }
+                    else
 #endif
-		    {
-		      re = cmplx_re(fft_of_rhogrid[ip]) * cmplx_re(fft_of_kernel[grnr][ip]) -
-		           cmplx_im(fft_of_rhogrid[ip]) * cmplx_im(fft_of_kernel[grnr][ip]);
-		      im = cmplx_re(fft_of_rhogrid[ip]) * cmplx_im(fft_of_kernel[grnr][ip]) +
-		           cmplx_im(fft_of_rhogrid[ip]) * cmplx_re(fft_of_kernel[grnr][ip]);
-		    }
-		  cmplx_re(fft_of_rhogrid[ip]) = re;
-		  cmplx_im(fft_of_rhogrid[ip]) = im;
-		}
-	    }
-      }
+                      {
+                        re = cmplx_re(fft_of_rhogrid[ip]) * cmplx_re(fft_of_kernel[grnr][ip]) -
+                             cmplx_im(fft_of_rhogrid[ip]) * cmplx_im(fft_of_kernel[grnr][ip]);
+                        im = cmplx_re(fft_of_rhogrid[ip]) * cmplx_im(fft_of_kernel[grnr][ip]) +
+                             cmplx_im(fft_of_rhogrid[ip]) * cmplx_re(fft_of_kernel[grnr][ip]);
+                      }
+                    cmplx_re(fft_of_rhogrid[ip]) = re;
+                    cmplx_im(fft_of_rhogrid[ip]) = im;
+                  }
+              }
 
-      pm_k_t += my_second() - pm_phase_t;
+          pm_k_t += my_second() - pm_phase_t;
 
-      /* get the potential by inverse FFT */
-      pm_phase_t = my_second();
-      fftw_execute(fft_inverse_plan);
-      pm_fft_t += my_second() - pm_phase_t;
+          /* get the potential by inverse FFT */
+          pm_phase_t = my_second();
+          fftw_execute(fft_inverse_plan);
+          pm_fft_t += my_second() - pm_phase_t;
+        }
       pm_phase_t = my_second();
 
       /* Now rhogrid holds the potential */
@@ -2960,9 +3004,11 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
 #ifdef _OPENMP
       omp_max = omp_get_max_threads();
 #endif
-      printf("..pm_nonper split (rank0, cum s, calls=%lld): prep=%.2f exch=%.2f fft=%.2f k=%.2f trans=%.2f read=%.2f gpu_fb=%lld\n",
+      printf("..pm_nonper split (rank0, cum s, calls=%lld): prep=%.2f exch=%.2f fft=%.2f k=%.2f trans=%.2f read=%.2f gpu_fb=%lld rocfft=%d rocfft_calls=%lld h2d=%.3f fft_kern=%.3f mpi_a2a=%.3f d2h=%.3f\n",
            pm_nonperiodic_split_calls, pm_nonperiodic_split[0], pm_nonperiodic_split[1], pm_nonperiodic_split[2],
-           pm_nonperiodic_split[3], pm_nonperiodic_split[4], pm_nonperiodic_split[5], pm_nonperiodic_gpu_fallbacks);
+           pm_nonperiodic_split[3], pm_nonperiodic_split[4], pm_nonperiodic_split[5], pm_nonperiodic_gpu_fallbacks,
+           pm_rocfft_last, pm_rocfft_calls, pm_rocfft_split.h2d, pm_rocfft_split.fft_kern,
+           pm_rocfft_split.mpi_a2a, pm_rocfft_split.d2h);
       printf("..pm_nonper_prep split (rank0, cum s, calls=%lld): check_bounds=%.2f allocate=%.2f gpu_prep=%.2f build_link_cells=%.2f\n",
              pm_nonperiodic_split_calls, pm_nonperiodic_prep_split[0], pm_nonperiodic_prep_split[1],
              pm_nonperiodic_prep_split[2], pm_nonperiodic_prep_split[3]);

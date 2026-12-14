@@ -50,6 +50,7 @@
 #include "../mesh/mode_b_local_walker.h"
 #include "../system/gpu_particles_arena.h"
 #include "gpu_gravity_tree.h"
+#include "gpu_force_update.h"
 #include "gpu_topology_finalize.h"      /* gizmo_gpu_place_shared */
 #include "../mesh/ghost_writeback.h"   /* ghost_get_num_local: the rank's own element count */
 #include "forcetree.h"
@@ -59,6 +60,10 @@
 #include "../mesh/nlr_radius_policy.h"    /* force_hmax_per_type_radius */
 #include "../declarations/gpu_dispatch_templates.h"   /* gizmo_gpu_default_space_is_host */
 
+#if defined(GIZMO_PM_ROCFFT) && defined(KOKKOS_ENABLE_HIP) && defined(PMGRID)
+#include <rocfft/rocfft.h>
+namespace { static void pm_rocfft_shutdown(); }
+#endif
 
 /* Atomic max for MyFloat via 64-bit CAS (MyFloat = double in GIZMO typedefs). */
 static_assert(sizeof(MyFloat) == sizeof(uint64_t),
@@ -149,6 +154,9 @@ void gpu_force_update_release(void)
     }
     gpu_force_update_hmax_scratch_release();
     (void) gpu_pm_pool_trim_if_idle();
+#if defined(GIZMO_PM_ROCFFT) && defined(KOKKOS_ENABLE_HIP) && defined(PMGRID)
+    pm_rocfft_shutdown();
+#endif
 }
 
 extern "C" int gpu_force_finish_kick_apply(const int *uniq_host, const struct TopNodeKick *acc_host,
@@ -1480,6 +1488,472 @@ int gpu_compute_all_force_softening(int mode)
     return gizmo_gpu_check_last_error("gpu_compute_all_force_softening_active", n) == 0 ? 1 : 0;
 }
 
+/* Distributed non-periodic PM convolution owns its own device storage. */
+#if defined(GIZMO_PM_ROCFFT) && defined(KOKKOS_ENABLE_HIP) && defined(PMGRID)
+namespace {
+
+using PmFftExec = Kokkos::DefaultExecutionSpace;
+using PmFftRange = Kokkos::RangePolicy<PmFftExec>;
+
+template<class Real>
+struct PmFftComplex {
+    Real re, im;
+};
+
+struct PmFftSlabOwner {
+    int first, count;
+};
+
+enum PmFftPlan { pm_yz_forward, pm_x_forward, pm_x_inverse, pm_yz_inverse, pm_plan_count };
+enum PmFftStage { pm_density_upload, pm_forward_send, pm_forward_recv,
+                  pm_reverse_send, pm_reverse_recv, pm_potential_download,
+                  pm_forward_local, pm_transposed_local, pm_inverse_local, pm_stage_count };
+
+struct PmRocfftPool {
+    int grid = 0, device = -1;
+    ptrdiff_t nx = 0, x_first = 0, ny = 0, y_first = 0;
+    size_t real_bytes = 0;
+    bool direct = false, uniform = false, ready = false, in_use = false;
+    int x_elements = 0, y_elements = 0;  // Counts in MPI real scalars.
+    std::vector<int> x_counts, x_displs, y_counts, y_displs;
+    PmFftSlabOwner *y_owners = nullptr;
+    void *buf_a = nullptr, *buf_b = nullptr, *work = nullptr;
+    void *send_pin = nullptr, *recv_pin = nullptr;
+    void *green[4] = {};
+    uint64_t green_generation[4] = {};
+    bool green_current[4] = {};
+    rocfft_plan plans[pm_plan_count] = {};
+    rocfft_execution_info info = nullptr;
+    hipEvent_t stage_start[pm_stage_count] = {}, stage_end[pm_stage_count] = {};
+};
+
+static PmRocfftPool pm_rocfft;
+static bool pm_rocfft_initialized = false;
+
+static int pm_rocfft_release_pool()
+{
+    auto &p = pm_rocfft;
+    if(p.grid == 0) {return 0;}
+    // Every successful convolution and upload has completed its stream before returning.
+    for(auto event : p.stage_start) {if(event) {(void) hipEventDestroy(event);}}
+    for(auto event : p.stage_end) {if(event) {(void) hipEventDestroy(event);}}
+    if(p.info) {rocfft_execution_info_destroy(p.info);}
+    for(auto plan : p.plans) {if(plan) {rocfft_plan_destroy(plan);}}
+    gizmo_gpu_free_device_unfenced(p.work);
+    gizmo_gpu_free_device_unfenced(p.buf_a);
+    gizmo_gpu_free_device_unfenced(p.buf_b);
+    gizmo_gpu_free_device_unfenced(p.y_owners);
+    for(void *spectrum : p.green) {gizmo_gpu_free_device_unfenced(spectrum);}
+    if(p.send_pin) {gizmo_gpu_free_pinned_host(p.send_pin);}
+    if(p.recv_pin) {gizmo_gpu_free_pinned_host(p.recv_pin);}
+    p = {};
+    return 1;
+}
+
+static void pm_rocfft_shutdown()
+{
+    pm_rocfft_release_pool();
+    if(pm_rocfft_initialized) {
+        rocfft_cleanup();
+        pm_rocfft_initialized = false;
+    }
+}
+
+static bool pm_rocfft_make_plan(rocfft_plan &plan, rocfft_precision precision,
+                                rocfft_transform_type transform, size_t grid, size_t batch)
+{
+    if(batch == 0) {return true;}
+    const bool r2c = transform == rocfft_transform_type_real_forward;
+    const bool c2r = transform == rocfft_transform_type_real_inverse;
+    const size_t dims = (r2c || c2r) ? 2 : 1;
+    const size_t nz = grid / 2 + 1;
+    const size_t lengths[] = {grid, grid}, real_stride[] = {1, 2 * nz}, complex_stride[] = {1, nz};
+    const size_t complex_dist = dims == 2 ? grid * nz : grid;
+    rocfft_plan_description desc = nullptr;
+    if(rocfft_plan_description_create(&desc) != rocfft_status_success) {return false;}
+    const bool ok = rocfft_plan_description_set_data_layout(
+        desc, r2c ? rocfft_array_type_real : c2r ? rocfft_array_type_hermitian_interleaved
+                                               : rocfft_array_type_complex_interleaved,
+        c2r ? rocfft_array_type_real : r2c ? rocfft_array_type_hermitian_interleaved
+                                          : rocfft_array_type_complex_interleaved,
+        nullptr, nullptr,
+        dims, r2c ? real_stride : complex_stride, r2c ? 2 * complex_dist : complex_dist,
+        dims, c2r ? real_stride : complex_stride, c2r ? 2 * complex_dist : complex_dist) == rocfft_status_success
+        && rocfft_plan_create(&plan, rocfft_placement_inplace, transform, precision,
+                              dims, lengths, batch, desc) == rocfft_status_success;
+    rocfft_plan_description_destroy(desc);
+    return ok;
+}
+
+static bool pm_rocfft_setup_pool(const GpuPmFftGeometry &g, size_t real_bytes, int device, bool direct,
+                                hipStream_t stream)
+{
+    auto &p = pm_rocfft;
+    p.grid = g.grid;
+    p.device = device;
+    p.nx = g.nx; p.x_first = g.x_first;
+    p.ny = g.ny; p.y_first = g.y_first;
+    p.real_bytes = real_bytes;
+    p.direct = direct;
+    const size_t nz = g.grid / 2 + 1;
+    const size_t plane_elements = 2 * nz * g.grid;
+    if(plane_elements > INT_MAX || g.nx < 0 || g.nx > g.grid || g.ny < 0 || g.ny > g.grid
+       || plane_elements * std::max(g.nx, g.ny) > INT_MAX) {return false;}
+    p.x_elements = plane_elements * g.nx;
+    p.y_elements = plane_elements * g.ny;
+
+    // Rank blocks start at a slab's global offset times the opposite local extent.
+    // This works even when FFTW's x and y decompositions differ or contain empty ranks.
+    std::vector<PmFftSlabOwner> owners(2 * (size_t) g.grid);
+    p.x_counts.resize(NTask); p.x_displs.resize(NTask);
+    p.y_counts.resize(NTask); p.y_displs.resize(NTask);
+    p.uniform = true;
+    for(int rank = 0; rank < NTask; ++rank) {
+        const ptrdiff_t counts[] = {g.x_counts[rank], g.y_slabs[2 * (size_t) rank]};
+        const ptrdiff_t starts[] = {g.x_starts[rank], g.y_slabs[2 * (size_t) rank + 1]};
+        for(int axis = 0; axis < 2; ++axis) {
+            if(counts[axis] < 0 || counts[axis] > g.grid) {return false;}
+            if(counts[axis] == 0) {continue;} // Empty FFTW slabs need no valid start.
+            if(starts[axis] < 0 || starts[axis] > g.grid - counts[axis]) {return false;}
+            for(ptrdiff_t s = starts[axis]; s < starts[axis] + counts[axis]; ++s) {
+                auto &owner = owners[(size_t) axis * g.grid + s];
+                if(owner.count) {return false;}
+                owner = {static_cast<int>(starts[axis]), static_cast<int>(counts[axis])};
+            }
+        }
+        p.x_counts[rank] = 2 * nz * g.nx * counts[1];
+        p.y_counts[rank] = 2 * nz * g.ny * counts[0];
+        p.x_displs[rank] = p.x_counts[rank] ? 2 * nz * g.nx * starts[1] : 0;
+        p.y_displs[rank] = p.y_counts[rank] ? 2 * nz * g.ny * starts[0] : 0;
+        p.uniform &= counts[0] == g.nx && counts[1] == g.ny
+                  && starts[0] == rank * g.nx && starts[1] == rank * g.ny;
+    }
+    for(const auto &owner : owners) {if(owner.count == 0) {return false;}}
+
+    if(!pm_rocfft_initialized) {
+        if(rocfft_setup() != rocfft_status_success) {return false;}
+        pm_rocfft_initialized = true;
+    }
+    const rocfft_precision precision = real_bytes == sizeof(double) ? rocfft_precision_double : rocfft_precision_single;
+    if(!pm_rocfft_make_plan(p.plans[pm_yz_forward], precision, rocfft_transform_type_real_forward, g.grid, g.nx)
+       || !pm_rocfft_make_plan(p.plans[pm_x_forward], precision, rocfft_transform_type_complex_forward, g.grid, g.ny * nz)
+       || !pm_rocfft_make_plan(p.plans[pm_x_inverse], precision, rocfft_transform_type_complex_inverse, g.grid, g.ny * nz)
+       || !pm_rocfft_make_plan(p.plans[pm_yz_inverse], precision, rocfft_transform_type_real_inverse, g.grid, g.nx)) {
+        return false;
+    }
+    size_t work_bytes = 0;
+    for(auto plan : p.plans) {
+        size_t bytes = 0;
+        if(plan && rocfft_plan_get_work_buffer_size(plan, &bytes) != rocfft_status_success) {return false;}
+        work_bytes = std::max(work_bytes, bytes);
+    }
+    if(rocfft_execution_info_create(&p.info) != rocfft_status_success
+       || rocfft_execution_info_set_stream(p.info, stream) != rocfft_status_success) {return false;}
+    if(work_bytes) {
+        p.work = gizmo_gpu_alloc_device(work_bytes, "pm_rocfft_work");
+        if(!p.work || rocfft_execution_info_set_work_buffer(p.info, p.work, work_bytes) != rocfft_status_success) {
+            return false;
+        }
+    }
+    // Supply valid MPI pointers even on ranks with no local x or y planes.
+    const size_t bytes = std::max(2, std::max(p.x_elements, p.y_elements)) * real_bytes;
+    p.buf_a = gizmo_gpu_alloc_device(bytes, "pm_rocfft_a");
+    p.buf_b = gizmo_gpu_alloc_device(bytes, "pm_rocfft_b");
+    if(!p.buf_a || !p.buf_b) {return false;}
+    if(!direct) {
+        p.send_pin = gizmo_gpu_alloc_pinned_host(bytes, "pm_rocfft_send");
+        p.recv_pin = gizmo_gpu_alloc_pinned_host(bytes, "pm_rocfft_recv");
+        if(!p.send_pin || !p.recv_pin) {return false;}
+    }
+    if(ThisTask == 0) {
+        for(int i = 0; i < pm_stage_count; ++i) {
+            if(direct && i >= pm_forward_send && i <= pm_reverse_recv) {continue;}
+            if(hipEventCreate(&p.stage_start[i]) != hipSuccess || hipEventCreate(&p.stage_end[i]) != hipSuccess) {
+                return false;
+            }
+        }
+    }
+    const size_t owners_bytes = g.grid * sizeof(PmFftSlabOwner);
+    p.y_owners = static_cast<PmFftSlabOwner *>(gizmo_gpu_alloc_device(owners_bytes, "pm_rocfft_y_owners"));
+    return p.y_owners && hipMemcpy(p.y_owners, owners.data() + g.grid, owners_bytes, hipMemcpyHostToDevice) == hipSuccess;
+}
+
+template<class Real>
+static bool pm_rocfft_prepare_green(const void *green, int id, uint64_t generation, const PmFftExec &exec)
+{
+    auto &p = pm_rocfft;
+    if(!p.y_elements || (p.green_current[id] && p.green_generation[id] == generation)) {return true;}
+    const size_t bytes = p.y_elements * sizeof(Real);
+    if(!p.green[id]) {p.green[id] = gizmo_gpu_alloc_device(bytes, "pm_rocfft_green");}
+    if(!p.green[id]) {return false;}
+    p.green_current[id] = false;
+    if(hipMemcpy(p.buf_a, green, bytes, hipMemcpyHostToDevice) != hipSuccess) {return false;}
+    using Complex = PmFftComplex<Real>;
+    static_assert(sizeof(Complex) == 2 * sizeof(Real), "rocFFT interleaved complex layout");
+    const auto *src = static_cast<const Complex *>(p.buf_a);
+    auto *dst = static_cast<Complex *>(p.green[id]);
+    const int grid = p.grid, nz = grid / 2 + 1;
+    Kokkos::parallel_for("pm_rocfft_green_repack", PmFftRange(exec, 0, p.y_elements / 2),
+        KOKKOS_LAMBDA(int i) {
+            const int x = i % grid, z = (i / grid) % nz, y = i / (grid * nz);
+            dst[i] = src[(y * grid + x) * nz + z]; // FFTW [y][x][kz] -> rocFFT [y][kz][x]
+        });
+    if(hipStreamSynchronize(exec.hip_stream()) != hipSuccess) {return false;}
+    p.green_generation[id] = generation;
+    p.green_current[id] = true;
+    return true;
+}
+
+// Both directions use the same wire layout within a peer block, [x_local][y_local][kz].
+// Each flat range has one independent lane per complex cell and exposes the entire slab to HIP.
+template<class Real, bool forward>
+static void pm_rocfft_x_permute(const PmFftExec &exec)
+{
+    const auto &p = pm_rocfft;
+    if(!p.x_elements) {return;}
+    using Complex = PmFftComplex<Real>;
+    auto *slab = static_cast<Complex *>(p.buf_a);
+    auto *wire = static_cast<Complex *>(p.buf_b);
+    const auto *y_owners = p.y_owners;
+    const int grid = p.grid, nz = grid / 2 + 1, nx = p.nx;
+    Kokkos::parallel_for(forward ? "pm_rocfft_x_pack" : "pm_rocfft_x_unpack",
+        PmFftRange(exec, 0, p.x_elements / 2), KOKKOS_LAMBDA(int i) {
+            const int z = i % nz, y = (i / nz) % grid, x = i / (nz * grid);
+            const auto owner = y_owners[y];
+            const int w = (owner.first * nx + x * owner.count + y - owner.first) * nz + z;
+            if constexpr(forward) {wire[w] = slab[i];}
+            else {slab[i] = wire[w];}
+        });
+}
+
+template<class Real, bool forward>
+static void pm_rocfft_y_permute(const PmFftExec &exec)
+{
+    const auto &p = pm_rocfft;
+    if(!p.y_elements) {return;}
+    using Complex = PmFftComplex<Real>;
+    auto *slab = static_cast<Complex *>(p.buf_b);
+    auto *wire = static_cast<Complex *>(p.buf_a);
+    const int grid = p.grid, nz = grid / 2 + 1, ny = p.ny;
+    // The receive offset for x_first is x_first*ny*nz, so concatenating the
+    // peer blocks gives [x_global][y_local][kz]. Tile the x/kz transpose so
+    // both wire and slab accesses are coalesced in their contiguous dimension.
+    constexpr int tile_width = 16, tile_pitch = tile_width + 1;
+    using Team = Kokkos::TeamPolicy<PmFftExec>;
+    using Member = Team::member_type;
+    using Tile = Kokkos::View<Complex *, Member::scratch_memory_space, Kokkos::MemoryUnmanaged>;
+    const int x_tiles = (grid + tile_width - 1) / tile_width, z_tiles = (nz + tile_width - 1) / tile_width;
+    const auto policy = Team(exec, ny * x_tiles * z_tiles, 64)
+        .set_scratch_size(0, Kokkos::PerTeam(Tile::shmem_size(tile_width * tile_pitch)));
+    Kokkos::parallel_for(forward ? "pm_rocfft_y_unpack" : "pm_rocfft_y_pack",
+        policy, KOKKOS_LAMBDA(const Member &team) {
+            const int x0 = (team.league_rank() % x_tiles) * tile_width;
+            const int z0 = (team.league_rank() / x_tiles % z_tiles) * tile_width;
+            const int y = team.league_rank() / (x_tiles * z_tiles);
+            const Tile tile(team.team_scratch(0), tile_width * tile_pitch);
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, tile_width * tile_width), [&](int i) {
+                const int row = i / tile_width, col = i % tile_width;
+                const int x = x0 + (forward ? row : col), z = z0 + (forward ? col : row);
+                if(x < grid && z < nz) {
+                    if constexpr(forward) {tile(row * tile_pitch + col) = wire[(x * ny + y) * nz + z];}
+                    else {tile(row * tile_pitch + col) = slab[(y * nz + z) * grid + x];}
+                }
+            });
+            team.team_barrier();
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, tile_width * tile_width), [&](int i) {
+                const int row = i / tile_width, col = i % tile_width;
+                const int x = x0 + (forward ? col : row), z = z0 + (forward ? row : col);
+                if(x < grid && z < nz) {
+                    if constexpr(forward) {slab[(y * nz + z) * grid + x] = tile(col * tile_pitch + row);}
+                    else {wire[(x * ny + y) * nz + z] = tile(col * tile_pitch + row);}
+                }
+            });
+        });
+}
+
+template<class Real>
+static void pm_rocfft_multiply(const PmFftExec &exec, int id)
+{
+    const auto &p = pm_rocfft;
+    if(!p.y_elements) {return;}
+    using Complex = PmFftComplex<Real>;
+    auto *field = static_cast<Complex *>(p.buf_b);
+    const auto *green = static_cast<const Complex *>(p.green[id]);
+    Kokkos::parallel_for("pm_rocfft_green_multiply", PmFftRange(exec, 0, p.y_elements / 2),
+        KOKKOS_LAMBDA(int i) {
+            const auto f = field[i], g = green[i];
+            // Frontier's host loop rounds the second product and contracts the first.
+            field[i] = {Kokkos::fma(f.re, g.re, -(f.im * g.im)),
+                        Kokkos::fma(f.re, g.im, f.im * g.re)};
+        });
+}
+
+// Once admitted, a rank cannot leave the exchange sequence independently.
+static void pm_rocfft_require(bool ok, const char *stage)
+{
+    if(ok) {return;}
+    fprintf(stderr, "PM rocFFT failed on rank %d during %s\n", ThisTask, stage);
+    fflush(stderr);
+    MPI_Abort(MPI_COMM_WORLD, 1);
+    abort();
+}
+
+static void pm_rocfft_execute(PmFftPlan stage, void *buffer)
+{
+    const auto &p = pm_rocfft;
+    if(p.plans[stage]) {
+        pm_rocfft_require(rocfft_execute(p.plans[stage], &buffer, nullptr, p.info) == rocfft_status_success,
+                          stage == pm_yz_forward ? "forward y-z FFT" : stage == pm_x_forward ? "forward x FFT"
+                          : stage == pm_x_inverse ? "inverse x FFT" : "inverse y-z FFT");
+    }
+}
+
+static void pm_rocfft_mark(hipEvent_t event, hipStream_t stream)
+{
+    if(event) {pm_rocfft_require(hipEventRecord(event, stream) == hipSuccess, "timing event");}
+}
+
+static void pm_rocfft_copy(PmFftStage stage, void *dst, const void *src, int elements, hipMemcpyKind kind,
+                           hipStream_t stream)
+{
+    if(!elements) {return;}
+    const auto &p = pm_rocfft;
+    pm_rocfft_mark(p.stage_start[stage], stream);
+    pm_rocfft_require(hipMemcpyAsync(dst, src, elements * p.real_bytes, kind, stream) == hipSuccess, "mesh copy");
+    pm_rocfft_mark(p.stage_end[stage], stream);
+}
+
+static void pm_rocfft_exchange(bool forward, hipStream_t stream, GpuPmFftTimes &times)
+{
+    const auto &p = pm_rocfft;
+    void *send = forward ? p.buf_b : p.buf_a;
+    void *recv = forward ? p.buf_a : p.buf_b;
+    const int send_elements = forward ? p.x_elements : p.y_elements;
+    const int recv_elements = forward ? p.y_elements : p.x_elements;
+    if(!p.direct) {
+        pm_rocfft_copy(forward ? pm_forward_send : pm_reverse_send, p.send_pin, send,
+                       send_elements, hipMemcpyDeviceToHost, stream);
+    }
+    pm_rocfft_require(hipStreamSynchronize(stream) == hipSuccess, "before MPI transpose");
+    const auto &sc = forward ? p.x_counts : p.y_counts;
+    const auto &sd = forward ? p.x_displs : p.y_displs;
+    const auto &rc = forward ? p.y_counts : p.x_counts;
+    const auto &rd = forward ? p.y_displs : p.x_displs;
+    const MPI_Datatype datatype = p.real_bytes == sizeof(double) ? MPI_DOUBLE : MPI_FLOAT;
+    const void *mpi_send = p.direct ? send : p.send_pin;
+    void *mpi_recv = p.direct ? recv : p.recv_pin;
+    const double start = ThisTask == 0 ? MPI_Wtime() : 0;
+    const int err = p.uniform
+        ? MPI_Alltoall(mpi_send, sc[0], datatype, mpi_recv, rc[0], datatype, MPI_COMM_WORLD)
+        : MPI_Alltoallv(mpi_send, sc.data(), sd.data(), datatype,
+                        mpi_recv, rc.data(), rd.data(), datatype, MPI_COMM_WORLD);
+    if(ThisTask == 0) {times.mpi_a2a += MPI_Wtime() - start;}
+    pm_rocfft_require(err == MPI_SUCCESS, "MPI transpose");
+    if(!p.direct) {
+        pm_rocfft_copy(forward ? pm_forward_recv : pm_reverse_recv, recv, p.recv_pin,
+                       recv_elements, hipMemcpyHostToDevice, stream);
+    }
+    // MPI completion makes the receive slab reusable by the next stream operation.
+}
+
+template<class Real>
+static void pm_rocfft_run(void *density, int id, const PmFftExec &exec, GpuPmFftTimes &times)
+{
+    const auto &p = pm_rocfft;
+    const auto stream = exec.hip_stream();
+    pm_rocfft_copy(pm_density_upload, p.buf_a, density, p.x_elements, hipMemcpyHostToDevice, stream);
+    pm_rocfft_mark(p.stage_start[pm_forward_local], stream);
+    pm_rocfft_execute(pm_yz_forward, p.buf_a);
+    pm_rocfft_x_permute<Real, true>(exec);
+    pm_rocfft_mark(p.stage_end[pm_forward_local], stream);
+    pm_rocfft_exchange(true, stream, times);
+    pm_rocfft_mark(p.stage_start[pm_transposed_local], stream);
+    pm_rocfft_y_permute<Real, true>(exec);
+    pm_rocfft_execute(pm_x_forward, p.buf_b);
+    pm_rocfft_multiply<Real>(exec, id);
+    pm_rocfft_execute(pm_x_inverse, p.buf_b);
+    pm_rocfft_y_permute<Real, false>(exec);
+    pm_rocfft_mark(p.stage_end[pm_transposed_local], stream);
+    pm_rocfft_exchange(false, stream, times);
+    // Reverse exchange receives into B, the x-side wire buffer.
+    pm_rocfft_mark(p.stage_start[pm_inverse_local], stream);
+    pm_rocfft_x_permute<Real, false>(exec);
+    pm_rocfft_execute(pm_yz_inverse, p.buf_a);
+    pm_rocfft_mark(p.stage_end[pm_inverse_local], stream);
+    pm_rocfft_copy(pm_potential_download, density, p.buf_a, p.x_elements, hipMemcpyDeviceToHost, stream);
+    pm_rocfft_require(hipStreamSynchronize(stream) == hipSuccess, "potential download");
+    if(ThisTask == 0) {
+        const bool active[pm_stage_count] = {p.x_elements > 0, p.x_elements > 0, p.y_elements > 0,
+                                             p.y_elements > 0, p.x_elements > 0, p.x_elements > 0,
+                                             p.x_elements > 0, p.y_elements > 0, p.x_elements > 0};
+        for(int i = 0; i < pm_stage_count; ++i) {
+            if(!active[i] || !p.stage_start[i]) {continue;}
+            float ms = 0;
+            pm_rocfft_require(hipEventElapsedTime(&ms, p.stage_start[i], p.stage_end[i]) == hipSuccess, "stage timing");
+            if(i >= pm_forward_local) {times.fft_kern += 0.001 * ms;}
+            else if(i == pm_density_upload || i == pm_forward_recv || i == pm_reverse_recv) {times.h2d += 0.001 * ms;}
+            else {times.d2h += 0.001 * ms;}
+        }
+    }
+}
+
+} // namespace
+
+int gpu_pm_nonperiodic_rocfft_available() {return 1;}
+
+int gpu_pm_nonperiodic_convolve_rocfft(const GpuPmFftGeometry &g, void *density, const void *green,
+                                      size_t real_bytes, int id, uint64_t generation, GpuPmFftTimes &times)
+{
+    auto &p = pm_rocfft;
+    const PmFftExec exec;
+    const bool direct = gizmo_mpi_gpu_direct_enabled() != 0;
+    int device = -1, ready = 0;
+    try {
+        if(g.grid > 0 && g.y_slabs && id >= 0 && id < 4 && (real_bytes == sizeof(float) || real_bytes == sizeof(double))
+           && !gizmo_gpu_default_space_is_host() && hipGetDevice(&device) == hipSuccess) {
+            if(!p.ready || p.grid != g.grid || p.device != device || p.real_bytes != real_bytes || p.direct != direct
+               || p.nx != g.nx || p.x_first != g.x_first || p.ny != g.ny || p.y_first != g.y_first) {
+                pm_rocfft_release_pool();
+                p.in_use = true;  // The allocator may ask the PM pool to trim under pressure.
+                p.ready = pm_rocfft_setup_pool(g, real_bytes, device, direct, exec.hip_stream());
+            }
+            p.in_use = true;
+            if(p.ready) {
+                ready = real_bytes == sizeof(double) ? pm_rocfft_prepare_green<double>(green, id, generation, exec)
+                                                     : pm_rocfft_prepare_green<float>(green, id, generation, exec);
+            }
+        }
+    } catch(...) {
+        ready = 0;
+    }
+    if(!ready) {
+        (void) hipStreamSynchronize(exec.hip_stream());
+        (void) hipGetLastError();
+    }
+    int globally_ready = 0;
+    pm_rocfft_require(MPI_Allreduce(&ready, &globally_ready, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD) == MPI_SUCCESS,
+                      "collective admission");
+    if(!globally_ready) {
+        pm_rocfft_release_pool();
+        return 0;
+    }
+    times = {};
+    try {
+        if(real_bytes == sizeof(double)) {pm_rocfft_run<double>(density, id, exec, times);}
+        else {pm_rocfft_run<float>(density, id, exec, times);}
+    } catch(...) {
+        pm_rocfft_require(false, "device kernels");
+    }
+    p.in_use = false;
+    return 1;
+}
+#else
+int gpu_pm_nonperiodic_rocfft_available() {return 0;}
+
+int gpu_pm_nonperiodic_convolve_rocfft(const GpuPmFftGeometry &, void *, const void *,
+                                      size_t, int, uint64_t, GpuPmFftTimes &) {return 0;}
+#endif
+
 #if defined(PMGRID)
 /* Avoid pulling <fftw3-mpi.h> into device-compiled TUs (hipcc/nvcc lack FFTW_INCL);
  * match gravity/myfftw3.h's fftw_real type definition directly. */
@@ -2021,8 +2495,11 @@ extern "C" void gpu_pm_prep_timers_get(double out[6])
 
 extern "C" int gpu_pm_pool_trim_if_idle(void)
 {
-    if(g_pm_pool.in_use) {return 0;}
     int trimmed = 0;
+#if defined(GIZMO_PM_ROCFFT) && defined(KOKKOS_ENABLE_HIP)
+    if(!pm_rocfft.in_use) {trimmed = pm_rocfft_release_pool();}
+#endif
+    if(g_pm_pool.in_use) {return trimmed;}
     if(g_pm_pool.workspace || g_pm_pool.field || g_pm_pool.hot_ids) {
         Kokkos::fence("gpu_pm_pool_trim");
         if(g_pm_pool.workspace) {gizmo_gpu_free_device(g_pm_pool.workspace); g_pm_pool.workspace = nullptr; g_pm_pool.workspace_cap = 0; trimmed = 1;}

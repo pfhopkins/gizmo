@@ -65,10 +65,13 @@
 
 #include "gpu_pseudo_update.h"  /* gpu_mirror_publish_imported_batch, gpu_set_soa_nextnode */
 #include "forcetree.h"          /* force_tree_grow_foreign_storage */
+
 #include "gpu_topology_finalize.h"       /* gpu_tree_alloc_bytes / gpu_tree_free_bytes */
 #include "gpu_gravity_tree.h"            /* suns_backup: the tree's own direct-child slots; the node mirror's foreign capacity */
 #include "gpu_topology_build.h"          /* gpu_topology_build_particle_topleaf_host_ptr, gpu_topology_build_release_leaf_chain */
 #include "gpu_let_pack.h"                /* let_octave_ieee754, gpu_let_compute_local_payload */
+
+extern void force_tree_set_sync_grow_hint(long long global_max_foreign);
 
 extern "C" void gpu_let_install_soa_async_diag(long long *declines, long long *dev_allocs,
                                                 long long *slot_waits);
@@ -89,10 +92,10 @@ static void let_collect_owned_topleaves(std::vector<int> &out)
  * (TREE_NODE_WIDENING_DELTA over the undilated drift factor), evaluated over the tree's expected
  * lifetime; vmax already carries each member's own dilation.  Used ONLY to decide essentiality: the
  * node itself ships at its true build-time size, and the receiver widens it the ordinary way. */
-static double let_node_len_over_tree_lifetime(int no, double len)
+static double let_node_len_over_tree_lifetime(double len, const extNODE &extnode)
 {
     if(tree_lifetime_dti() <= 0) {return len;}
-    return len + TREE_NODE_WIDENING_DELTA((double) Extnodes[no].vmax, tree_lifetime_drift());
+    return len + TREE_NODE_WIDENING_DELTA((double) extnode.vmax, tree_lifetime_drift());
 }
 
 
@@ -1306,7 +1309,7 @@ static void let_build_cover_tree(struct LETPackContext *pk, int R, bool build_ba
 /* Compute rank R's root cover aggregate node in O(ncl + n_orph) without allocating or partitioning
  * a BVH. Returns the number of cover leaves (>0 iff R has a non-empty cover). Exact match to node 0
  * of let_build_cover_tree(pk, R). */
-static int let_compute_rank_root_agg(int R, struct LETCoverNode *out)
+static int let_compute_rank_root_agg(int R, struct LETCoverNode *out, bool *valid = NULL)
 {
     double rmin[3] = { DBL_MAX,  DBL_MAX,  DBL_MAX};
     double rmax[3] = {-DBL_MAX, -DBL_MAX, -DBL_MAX};
@@ -1319,10 +1322,19 @@ static int let_compute_rank_root_agg(int R, struct LETCoverNode *out)
     out->c0 = -1;
     out->c1 = -1;
     int nleaf = 0;
+    if(valid) {*valid = true;}
+    auto check_bounds = [&](double lo, double hi) {
+        if(valid && !(lo <= hi && fabs(lo) < 1e49 && fabs(hi) < 1e49)) {*valid = false;}
+    };
+    auto check_scalars = [&](double max_soft, double min_soft, double aold) {
+        if(valid && !(min_soft >= 0 && max_soft >= min_soft && max_soft < 1e49 && aold >= 0 && aold < 1e49))
+            {*valid = false;}
+    };
     auto merge_leaf = [&](const double bmin[3], const double bmax[3], const struct LETTopleafScalars &s) {
         const double d = s.max_displacement;
         for(int dim = 0; dim < 3; dim++) {
             const double lo = bmin[dim] - d, hi = bmax[dim] + d;
+            check_bounds(lo, hi);
             if(lo < rmin[dim]) {rmin[dim] = lo;}
             if(hi > rmax[dim]) {rmax[dim] = hi;}
         }
@@ -1330,6 +1342,7 @@ static int let_compute_rank_root_agg(int R, struct LETCoverNode *out)
         for(int t = 0; t < 6; t++) {if(s.max_soft_by_type[t] > m) {m = s.max_soft_by_type[t];}}
         if(m > out->max_soft) {out->max_soft = m;}
         const double ao = s.min_OldAcc * g_let_open.err_tol_force_acc;
+        check_scalars(m, s.min_soft, ao);
         if(ao < out->aold_min) {out->aold_min = ao;}
         if(s.min_soft < out->min_soft) {out->min_soft = s.min_soft;}
         out->has_sink |= s.has_sink;
@@ -1340,6 +1353,7 @@ static int let_compute_rank_root_agg(int R, struct LETCoverNode *out)
     for(int k = c0; k < c1; k++) {
         const struct LETClusterWire *w = &g_cluster_all[k];
         for(int dim = 0; dim < 3; dim++) {
+            check_bounds(w->bmin[dim], w->bmax[dim]);
             if(w->bmin[dim] < rmin[dim]) {rmin[dim] = w->bmin[dim];}
             if(w->bmax[dim] > rmax[dim]) {rmax[dim] = w->bmax[dim];}
         }
@@ -1347,6 +1361,7 @@ static int let_compute_rank_root_agg(int R, struct LETCoverNode *out)
         let_cluster_unpack_wire(w, &ms, &hs);
         if(ms > out->max_soft) {out->max_soft = ms;}
         const double ao = w->min_OldAcc * g_let_open.err_tol_force_acc;
+        check_scalars(ms, w->min_soft, ao);
         if(ao < out->aold_min) {out->aold_min = ao;}
         if(w->min_soft < out->min_soft) {out->min_soft = w->min_soft;}
         out->has_sink |= hs;
@@ -1395,17 +1410,21 @@ struct LETSourceQuery {
     int n_sink;
 };
 
-static LETSourceQuery let_source_node_query(int no)
+static LETSourceQuery let_source_node_query(const NODE &node, const extNODE &extnode)
 {
-    const auto &node = Nodes[no];
     LETSourceQuery q = {{(double) node.center[0], (double) node.center[1], (double) node.center[2]},
                         {(double) node.u.d.s[0], (double) node.u.d.s[1], (double) node.u.d.s[2]},
-                        let_node_len_over_tree_lifetime(no, (double) node.len),
+                        let_node_len_over_tree_lifetime((double) node.len, extnode),
                         (double) node.u.d.mass, (double) node.maxsoft, 0};
 #if (defined(SINGLE_STAR_TIMESTEPPING) || defined(SINGLE_STAR_FIND_BINARIES)) && defined(SINGLE_STAR_DIRECT_GRAVITY_RADIUS)
     q.n_sink = node.N_SINK;
 #endif
     return q;
+}
+
+static LETSourceQuery let_source_node_query(int no)
+{
+    return let_source_node_query(Nodes[no], Extnodes[no]);
 }
 
 struct LETSourceBounds {
@@ -2507,30 +2526,14 @@ static void grow_hdr_buf(struct LETPackContext *pk, struct LETSubtreeHeader **bu
     *capacity = new_cap;
 }
 
-static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
-                          int subtree_root_topleaf_no,  /* unused; kept for future per-subtree edge encoding */
-                          struct LETNodeWire **buf, int *count, int *capacity, int hint_leaf)
+static void let_pack_node_wire(LETPackContext *pk, int no, const NODE &node, const extNODE &extnode, LETNodeWire *w)
 {
-    const int particle_slots = All.TreeParticleSlots;
-    const int node_base = All.TreeNodeIndexBase;
-    const int node_limit = node_base + MaxNodes;
-    /* Bounds: must be a local internal node */
-    if(no < node_base || no >= node_limit) return;
-
-    /* Always ship the node (parent expects it).  Single-particle source-tree nodes have nothing
-     * underneath to open and are always emitted as real leaves, so evaluate essentiality only
-     * for multi-particle internal nodes below. */
-    grow_wire_buf(pk, buf, *count + 1, capacity);
-    if(pk->pack_oom || pk->compact_cache_oom) return;   /* realloc failed: bail before the OOB write */
-    int my_idx = (*count)++;
-    if(pk->stream_compact_cache) {pk->scratch_cached_p[my_idx] = -1;}
-    struct LETNodeWire *w = &(*buf)[my_idx];
     w->remote_id = no;
     w->leaf_tag = LET_LEAF_TAG_NODE; w->leaf_type = 0; w->leaf_ags_zeta = 0; w->leaf_force_softening = 0; w->_pad1 = 0;  /* default: node */
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
     w->leaf_id = 0;
 #endif
-    w->node = Nodes[no];     /* full struct copy including all #ifdef payloads */
+    w->node = node;     /* full struct copy including all #ifdef payloads */
 #ifdef STELLAR_DILATION_LOCAL_FRAME
     if(!(w->node.u.d.bitflags & (1u << BITFLAG_INTERNAL_TOPLEVEL)) &&
        NODE_TYPE_PRESENCE(w->node.u.d.bitflags) == (1u << 4)) {
@@ -2543,7 +2546,7 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
      * foreign node can never be seen carrying them.  (The synthesized-leaf builders below assign
      * their bitflags outright and so carry none already.) */
     w->node.u.d.bitflags &= ~BITFLAG_TYPEPRESENT_MASK;
-    w->extnode = Extnodes[no];
+    w->extnode = extnode;
     /* Edge pointers default to the subtree-exit marker; EMIT overwrites sibling with a
      * wire index (or an encoded terminator resolved by RELABEL) and nextnode with the
      * first shipped child's wire index when this node is opened-into. */
@@ -2564,7 +2567,7 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
      * that means "the import is short", and would ship it without the leaf identity the receiver
      * restores -- so the same particle would be softened and AGS-symmetrized differently depending
      * on which side of the prune it fell. */
-    if(!(Nodes[no].u.d.bitflags & (1u << BITFLAG_MULTIPLEPARTICLES)))
+    if(!(node.u.d.bitflags & (1u << BITFLAG_MULTIPLEPARTICLES)))
     {
         /* This single-particle source-tree node is shipped as a multipole, so the receiver
          * must consume it as a real foreign leaf.  Recover the underlying particle from the
@@ -2573,8 +2576,8 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
          * synthesized-leaf path.  Hard-check the child is a real particle (p < TreeParticleSlots); if not, the
          * tree is malformed -- ship it as a truncated aggregate so the receiver treats it as
          * terminal and surfaces it, rather than mis-routing a non-particle as a leaf. */
-        int p = Nodes[no].u.d.nextnode;
-        if(p >= 0 && p < particle_slots)
+        int p = node.u.d.nextnode;
+        if(p >= 0 && p < All.TreeParticleSlots)
         {
             struct particle_data *pa = &P[p];
             w->leaf_tag      = LET_LEAF_TAG_REAL_LEAF;
@@ -2605,8 +2608,29 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
             w->leaf_tag = LET_LEAF_TAG_UNSHIPPABLE_SUBTREE;   /* not a real leaf, and not descendable */
         }
         w->node.u.d.bitflags |= (1u << BITFLAG_MULTIPLEPARTICLES);
-        return;  /* no children to recurse into */
     }
+}
+
+static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
+                          int subtree_root_topleaf_no,  /* unused; kept for future per-subtree edge encoding */
+                          struct LETNodeWire **buf, int *count, int *capacity, int hint_leaf)
+{
+    const int particle_slots = All.TreeParticleSlots;
+    const int node_base = All.TreeNodeIndexBase;
+    const int node_limit = node_base + MaxNodes;
+    /* Bounds: must be a local internal node */
+    if(no < node_base || no >= node_limit) return;
+
+    /* Always ship the node (parent expects it).  Single-particle source-tree nodes have nothing
+     * underneath to open and are always emitted as real leaves, so evaluate essentiality only
+     * for multi-particle internal nodes below. */
+    grow_wire_buf(pk, buf, *count + 1, capacity);
+    if(pk->pack_oom || pk->compact_cache_oom) return;   /* realloc failed: bail before the OOB write */
+    int my_idx = (*count)++;
+    if(pk->stream_compact_cache) {pk->scratch_cached_p[my_idx] = -1;}
+    struct LETNodeWire *w = &(*buf)[my_idx];
+    let_pack_node_wire(pk, no, Nodes[no], Extnodes[no], w);
+    if(!(Nodes[no].u.d.bitflags & (1u << BITFLAG_MULTIPLEPARTICLES))) {return;}
 
     /* Multi-particle node: check essential-for-R to decide whether to recurse into children or
      * stop here as a truncated multipole. */
@@ -3562,6 +3586,495 @@ pack_oom_bail:
     return 0;
 }
 
+#ifndef SUBFIND
+/* Each tile owns its peer streams from the first top leaf to the last. Splitting
+ * a peer across workers would reset last_open_leaf and could choose a different
+ * witness, which the next node can test before its receiver ancestors. */
+struct LETMaskedPeer {
+    LETPackContext pack;
+    let_stream_encoder encoder;
+    int nleaf, records, headers, header_cap;
+    LETSubtreeHeader *header;
+};
+
+struct LETPeerGroup {
+    uint64_t mask;
+    LETCoverNode cover;
+    bool valid;
+};
+
+struct LETMaskedTile {
+    LETMaskedPeer *peers;
+    LETPeerGroup groups[8];
+    int group_count;
+    long long group_tests, certified, exact, source_visits;
+};
+
+struct LETMaskedLevel {
+    int first[64], last[64], opener[64];
+    LETCoverFrontier *frontier[64];
+    LETCoverFrontier local_frontier[64];
+
+    void set_peer(int bit, int witness, const LETSourceQuery &q, LETCoverFrontier *parent)
+    {
+        first[bit] = last[bit] = -1;
+        opener[bit] = witness;
+        frontier[bit] = parent;
+        if(!parent || !let_source_query_in_bounds(q, parent->source)) {
+            let_init_cover_frontier(local_frontier[bit], q);
+            frontier[bit] = &local_frontier[bit];
+        }
+    }
+
+    void link(LETMaskedPeer &peer, int bit, int head, int tail)
+    {
+        if(last[bit] < 0) {first[bit] = head;}
+        else {peer.pack.scratch[last[bit]].node.u.d.sibling = head;}
+        last[bit] = tail;
+    }
+};
+
+static LETPeerGroup let_make_peer_group(uint64_t mask, const LETMaskedPeer *peers, bool valid)
+{
+    LETPeerGroup group{};
+    group.mask = mask;
+    group.valid = valid;
+    auto &cover = group.cover;
+    cover.min_soft = cover.aold_min = DBL_MAX;
+    double lo[3] = {DBL_MAX, DBL_MAX, DBL_MAX};
+    double hi[3] = {-DBL_MAX, -DBL_MAX, -DBL_MAX};
+    for(uint64_t bits = mask; bits; bits &= bits - 1) {
+        const auto &c = peers[__builtin_ctzll(bits)].pack.cover_root_stub;
+        cover.aold_min = std::min(cover.aold_min, c.aold_min);
+        cover.min_soft = std::min(cover.min_soft, c.min_soft);
+        cover.max_soft = std::max(cover.max_soft, c.max_soft);
+        cover.has_sink |= c.has_sink;
+        for(int d = 0; d < 3; d++) {
+            /* Include the midpoint/radius rounding of every descendant box.
+             * Both raw endpoints of every descendant came from this root's envelope. */
+            const double pad = 32 * DBL_EPSILON * (fabs(c.cen[d]) + c.half[d]) + DBL_MIN;
+            lo[d] = std::min(lo[d], c.cen[d] - c.half[d] - pad);
+            hi[d] = std::max(hi[d], c.cen[d] + c.half[d] + pad);
+        }
+    }
+    for(int d = 0; d < 3; d++) {
+        cover.cen[d] = 0.5 * (lo[d] + hi[d]);
+        cover.half[d] = std::nextafter(std::max(cover.cen[d] - lo[d], hi[d] - cover.cen[d]), DBL_MAX);
+    }
+    return group;
+}
+
+/* Lower-bound both the COM and geometric-center distances to every box in the
+ * group, including cover ancestors and the exact opener hint. The shared core
+ * can issue a PM veto only when the lower bounds themselves pass its cutoff.
+ * The distance guard rejects non-idempotent wraps and coupled shearing. */
+static bool let_peer_group_closed(const LETOpeningConstants &oc, const LETPeerGroup &group,
+                                  const LETSourceBounds &source)
+{
+    double lower[3], upper[3];
+    if(!group.valid || !let_source_cover_distances(oc, source, group.cover, lower, upper, true)) {return false;}
+    const auto &c = group.cover;
+    return gravtree_open_decision_from_distances(lower[0]*lower[0] + lower[1]*lower[1] + lower[2]*lower[2],
+        lower[0], lower[1], lower[2], c.max_soft, c.min_soft, c.aold_min, c.has_sink ? 5 : 0,
+        source.max_len, source.max_mass, source.max_soft, oc.rcut, oc.rcut2,
+        source.has_sink, oc.is_first_step) != GRAV_OPEN_NODE;
+}
+
+static uint64_t let_peer_closed_mask(LETMaskedTile &tile, uint64_t mask, const LETSourceBounds &source)
+{
+    uint64_t closed = 0;
+    for(int g = 0; g < tile.group_count; g++) {
+        const auto &group = tile.groups[g];
+        uint64_t active = mask & group.mask;
+        if(!(active & (active - 1)) || !group.valid) {continue;}
+        tile.group_tests++;
+        if(!let_peer_group_closed(tile.peers[__builtin_ctzll(active)].pack.open, group, source)) {continue;}
+        for(uint64_t bits = active; bits; bits &= bits - 1) {
+            const int b = __builtin_ctzll(bits);
+            /* The exact walker can open at its stack limit without a witness. */
+            if(tile.peers[b].pack.cover_max_depth >= 62) {active &= ~(UINT64_C(1) << b);}
+        }
+        closed |= active;
+    }
+    tile.certified += __builtin_popcountll(closed);
+    return closed;
+}
+
+static uint64_t let_peer_closed_mask(LETMaskedTile &tile, uint64_t mask, const LETSourceQuery &q)
+{
+    LETSourceBounds source = {{q.cen[0], q.cen[1], q.cen[2]}, 0, q.len, q.len, q.mass, q.soft, q.n_sink > 0};
+    for(int d = 0; d < 3; d++) {
+        const double offset = fabs(q.com[d] - q.cen[d]);
+        if(!std::isfinite(offset)) {return 0;}
+        source.half = std::max(source.half, offset);
+    }
+    return let_peer_closed_mask(tile, mask, source);
+}
+
+static int let_masked_exact(LETMaskedTile &tile, int bit, const LETSourceQuery &q, int hint,
+                             LETCoverFrontier *frontier, int *opener)
+{
+    tile.exact++;
+    const LETCoverFrontierScope scope(frontier);
+    auto &pk = tile.peers[bit].pack;
+    return let_node_essential_for_rank(&pk, q.cen[0], q.cen[1], q.cen[2], q.com[0], q.com[1], q.com[2],
+                                       q.len, q.mass, q.soft, q.n_sink, hint, opener);
+}
+
+/* Emit a level in preorder. The level itself only updates its sibling chain.
+ * Its caller attaches the chain to the parent or emits a top-leaf header. */
+static int let_pack_masked_children(LETMaskedTile &tile, uint64_t mask, int parent, int child, int term,
+                                     bool top, LETMaskedLevel &level)
+{
+    const int particle_slots = All.TreeParticleSlots, node_base = All.TreeNodeIndexBase;
+    const int local_end = node_base + MaxNodes, foreign_end = local_end + MaxForeignNodes;
+    while(mask && child >= 0 && child != term) {
+        int next_child;
+        if(child < particle_slots) {
+            next_child = Nextnode[child];
+            for(uint64_t bits = mask; bits; bits &= bits - 1) {
+                const int b = __builtin_ctzll(bits);
+                auto &peer = tile.peers[b];
+                auto &pk = peer.pack;
+                int head = -1, tail = -1;
+#if TREE_LEAF_BUCKET_SIZE > 1
+                const LETCoverFrontierScope scope(level.frontier[b]);
+                const int bucket = let_emit_leaf_group(&pk, parent, child, term, &pk.scratch, &peer.records,
+                                                       &pk.scratch_cap, &head, &tail, &next_child, level.opener[b]);
+                if(bucket < 0) {mask &= ~(UINT64_C(1) << b); continue;}
+#endif
+                if(head < 0) {
+                    grow_wire_buf(&pk, &pk.scratch, peer.records + 1, &pk.scratch_cap);
+                    if(pk.pack_oom || pk.compact_cache_oom) {mask &= ~(UINT64_C(1) << b); continue;}
+                    head = tail = peer.records++;
+                    let_emit_leaf_to_slot(&pk, child, LET_WIRE_EXIT, &pk.scratch[head], head);
+                }
+                level.link(peer, b, head, tail);
+            }
+        } else if(child < node_base || (top && child >= local_end && child < foreign_end)) {
+            printf("LET pack FATAL: invalid child %d under node %d (rank %d).\n", child, parent, ThisTask);
+            fflush(stdout);
+            endrun(90001024);
+            for(; mask; mask &= mask - 1) {tile.peers[__builtin_ctzll(mask)].pack.pack_oom = 1;}
+            return child;
+        } else if(child < local_end) {
+            const NODE node = Nodes[child];
+            const extNODE ext = Extnodes[child];
+            next_child = node.u.d.sibling;
+            const int down = node.u.d.nextnode;
+            const bool multiple = node.u.d.bitflags & (1u << BITFLAG_MULTIPLEPARTICLES);
+            tile.source_visits++;
+            auto &first_pack = tile.peers[__builtin_ctzll(mask)].pack;
+            LETNodeWire wire;
+            let_pack_node_wire(&first_pack, child, node, ext, &wire);
+            const LETSourceQuery q = multiple ? let_source_node_query(node, ext) : LETSourceQuery{};
+            const uint64_t closed = multiple ? let_peer_closed_mask(tile, mask, q) : 0;
+            uint64_t open = 0;
+            LETMaskedLevel children;
+            int parent_wire[64];
+            for(uint64_t bits = mask; bits; bits &= bits - 1) {
+                const int b = __builtin_ctzll(bits);
+                const uint64_t bit = UINT64_C(1) << b;
+                auto &peer = tile.peers[b];
+                auto &pk = peer.pack;
+                grow_wire_buf(&pk, &pk.scratch, peer.records + 1, &pk.scratch_cap);
+                if(pk.pack_oom || pk.compact_cache_oom) {mask &= ~bit; continue;}
+                const int i = parent_wire[b] = peer.records++;
+                pk.scratch[i] = wire;
+                if(pk.stream_compact_cache) {pk.scratch_cached_p[i] = -1;}
+                level.link(peer, b, i, i);
+                if(!multiple) {
+                    if(&pk != &first_pack && wire.leaf_tag == LET_LEAF_TAG_UNSHIPPABLE_SUBTREE) {
+                        pk.malformed_singleton++;
+                        if(pk.malformed_singleton_first < 0) {pk.malformed_singleton_first = child;}
+                    }
+                    continue;
+                }
+                int witness = -1;
+                if((closed & bit) || !let_masked_exact(tile, b, q, level.opener[b], level.frontier[b], &witness)) {
+                    if(pk.pack_oom) {mask &= ~bit; continue;}
+                    pk.scratch[i].leaf_tag = LET_LEAF_TAG_TRUNCATED_AGGREGATE;
+                } else {
+                    children.set_peer(b, witness, q, level.frontier[b]);
+                    open |= bit;
+                }
+            }
+            if(open) {
+                const int exit = let_pack_masked_children(tile, open, child, down, next_child, false, children);
+                for(; open; open &= open - 1) {
+                    const int b = __builtin_ctzll(open);
+                    auto &peer = tile.peers[b];
+                    auto &pk = peer.pack;
+                    if(pk.pack_oom || pk.compact_cache_oom) {mask &= ~(UINT64_C(1) << b); continue;}
+                    auto &w = pk.scratch[parent_wire[b]];
+                    w.node.u.d.nextnode = children.first[b] < 0 ? LET_WIRE_EXIT : children.first[b];
+                    if(children.last[b] < 0) {w.leaf_tag = LET_LEAF_TAG_UNSHIPPABLE_SUBTREE;}
+                    else {
+                        pk.scratch[children.last[b]].node.u.d.sibling = (next_child < 0) ? LET_WIRE_EXIT :
+                            (exit == next_child ? peer.records : LET_EDGE_SENTINEL_ENCODE(next_child));
+                    }
+                }
+            }
+        } else if(child < foreign_end) {
+            next_child = Nodes[child].u.d.sibling;
+        } else {
+            next_child = Nextnode[particle_slots + (child - foreign_end)];
+        }
+        child = next_child;
+    }
+    return child;
+}
+
+static void let_pack_masked_topleaf(LETMaskedTile &tile, uint64_t mask, int leaf)
+{
+    const int no = DomainNodeIndex[leaf];
+    const NODE &node = Nodes[no];
+    const bool omit = (node.u.d.bitflags & (1u << BITFLAG_MULTIPLEPARTICLES)) && node.u.d.mass > 0;
+    const LETSourceQuery q = let_source_node_query(node, Extnodes[no]);
+    const int term = node.u.d.sibling;
+    if(omit) {mask &= ~let_peer_closed_mask(tile, mask, q);}
+    LETMaskedLevel level;
+    tile.source_visits++;
+    for(uint64_t bits = mask; bits; bits &= bits - 1) {
+        const int b = __builtin_ctzll(bits);
+        auto &peer = tile.peers[b];
+        int witness = -1;
+        if(omit && !let_masked_exact(tile, b, q, -1, NULL, &witness)) {mask &= ~(UINT64_C(1) << b); continue;}
+        peer.records = 0;
+        level.set_peer(b, witness, q, NULL);
+        if(witness < 0) {level.frontier[b] = NULL;}
+    }
+    const int exit = let_pack_masked_children(tile, mask, no, node.u.d.nextnode, term, true, level);
+    for(; mask; mask &= mask - 1) {
+        const int b = __builtin_ctzll(mask);
+        auto &peer = tile.peers[b];
+        auto &pk = peer.pack;
+        if(pk.pack_oom || pk.compact_cache_oom || !peer.records) {continue;}
+        pk.scratch[level.last[b]].node.u.d.sibling =
+            (exit == term || term < 0) ? LET_WIRE_EXIT : LET_EDGE_SENTINEL_ENCODE(term);
+        if(let_relabel_subtree(&pk, pk.scratch, 0, peer.records, term) != 0) {continue;}
+        const int base = peer.encoder.total_records;
+        if(let_stream_encode_subtree(&pk, &peer.encoder, pk.scratch, peer.records) != 0) {continue;}
+        grow_hdr_buf(&pk, &peer.header, peer.headers + 1, &peer.header_cap);
+        if(!pk.pack_oom) {peer.header[peer.headers++] = {leaf, base, peer.records, 0};}
+    }
+}
+
+/* A group can skip a range only if its bound certifies every eligible top leaf.
+ * The remaining peers keep the legacy range tests and lazy cover state. */
+static void let_pack_masked_ranges(LETMaskedTile &tile, uint64_t mask, const int *leaves,
+                                   int lo, int hi, const LETSourceRange *ranges)
+{
+    const bool prune = ranges && hi - lo > 1 && ranges->can_prune;
+    if(prune) {mask &= ~let_peer_closed_mask(tile, mask, ranges->bounds);}
+    for(uint64_t bits = mask; bits; bits &= bits - 1) {
+        const int b = __builtin_ctzll(bits);
+        auto &pk = tile.peers[b].pack;
+        if(pk.pack_oom || pk.compact_cache_oom ||
+           (prune && let_source_range_closed(&pk, ranges->bounds))) {
+            mask &= ~(UINT64_C(1) << b);
+        }
+    }
+    if(!mask) {return;}
+    if(hi - lo == 1) {
+        let_pack_masked_topleaf(tile, mask, leaves[lo]);
+        return;
+    }
+    const int mid = lo + (hi - lo) / 2;
+    let_pack_masked_ranges(tile, mask, leaves, lo, mid, ranges ? ranges + 1 : NULL);
+    let_pack_masked_ranges(tile, mask, leaves, mid, hi, ranges ? ranges + 2 * (mid - lo) : NULL);
+}
+
+static bool let_pack_masked_destinations(int workers, const LETPerRankPayload *payloads,
+                                         const int *leaves, int n_own, const LETSourceRange *ranges,
+                                         unsigned char **send, unsigned char **kinds, size_t *payload_bytes,
+                                         LETSubtreeHeader **headers, int *header_count, int *count, int *units)
+{
+    if(NTask < 16 || n_own < 2 || !g_let_open.cover_bounds_enabled) {return false;}
+    struct PeerOrder {int leaf, rank;};
+    std::vector<PeerOrder> ranks;
+    try {
+        ranks.reserve((size_t) NTask - 1);
+        for(int r = 0; r < NTask; r++) {
+            if(r == ThisTask || !payloads[r].has_cover) {continue;}
+            double center[3];
+            for(int d = 0; d < 3; d++) {center[d] = 0.5 * payloads[r].bbox_min[d] + 0.5 * payloads[r].bbox_max[d];}
+            const int leaf = (std::isfinite(center[0]) && std::isfinite(center[1]) && std::isfinite(center[2])) ?
+                domain_topleaf_of_position(center) : -1;
+            ranks.push_back({leaf, r});
+        }
+    } catch(const std::bad_alloc &) {return false;}
+    const int n = (int) ranks.size();
+    if(n < 2) {return false;}
+    std::sort(ranks.begin(), ranks.end(), [](const PeerOrder &a, const PeerOrder &b) {
+        return a.leaf != b.leaf ? a.leaf < b.leaf : a.rank < b.rank;
+    });
+
+    /* Use 64-bit tiles, narrowing in group-size increments to give the OpenMP
+     * team enough independent tiles. Groups follow Peano order with rank as the tie breaker. */
+    constexpr int group_size = 8;
+    int width = 64;
+    while(width > group_size && (n - 1) / width + 1 < 2LL * workers) {width /= 2;}
+    const int ntiles = (n - 1) / width + 1;
+    long long group_tests = 0, certified = 0, exact = 0, visits = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) num_threads(workers) reduction(+:group_tests,certified,exact,visits)
+#endif
+    for(int t = 0; t < ntiles; t++) {
+#ifdef _OPENMP
+        const int worker = omp_get_thread_num();
+#else
+        const int worker = 0;
+#endif
+        if(worker == 0) {force_exchange_pseudodata_progress();}
+        auto &stats = g_pack_ctx[worker];
+        const double begin = my_second();
+        LETMaskedPeer peers[64] = {};
+        LETMaskedTile tile{peers, {}, 0, 0, 0, 0, 0};
+        const int size = std::min(width, n - t * width);
+        for(int g = 0; g < size; g += group_size) {
+            uint64_t group_mask = 0;
+            bool valid = true;
+            for(int b = g; b < std::min(g + group_size, size); b++) {
+                const int r = ranks[t * width + b].rank;
+                auto &peer = peers[b];
+                auto &pk = peer.pack;
+                pk.open = g_let_open;
+                pk.malformed_singleton_first = pk.kicked_records_first = -1;
+                LETCoverNode root;
+                bool root_valid;
+                peer.nleaf = let_compute_rank_root_agg(r, &root, &root_valid);
+                let_init_cover_root_only(&pk, r, &root, peer.nleaf, ranges != NULL);
+                if(peer.nleaf > 0) {
+                    group_mask |= UINT64_C(1) << b;
+                    valid &= root_valid;
+                }
+                pk.stream_compact_cache = g_let_leaf_cache.wire_bytes != NULL;
+                let_stream_encoder_init(&peer.encoder);
+#if TREE_LEAF_BUCKET_SIZE > 1
+                /* A failed optional bucket scratch reserve falls back to the
+                 * single-peer walker, where particle chains advance independently. */
+                if(!let_bucket_scratch_ready(&pk)) {pk.compact_cache_oom = 1;}
+#endif
+                if(!let_send_pool.empty()) {
+                    auto &slot = let_send_pool[r];
+                    peer.header = slot.headers; peer.header_cap = slot.header_cap;
+                    pk.wire_kinds = slot.kinds; pk.wire_kinds_cap = slot.kinds_cap;
+                    pk.wire_payload = slot.payload; pk.wire_payload_cap = slot.payload_cap;
+                    let_wire_note_delta(&pk, (long long) slot.bytes());
+                    slot = {};
+                    slot.leased = true;
+                }
+            }
+            if(group_mask) {tile.groups[tile.group_count++] = let_make_peer_group(group_mask, peers, valid);}
+        }
+        /* Empty covers can still receive top-leaf exceptions such as massless
+         * subtrees. Include them in the walk without putting them in a group. */
+        const uint64_t all = size == 64 ? UINT64_MAX : (UINT64_C(1) << size) - 1;
+        let_pack_masked_ranges(tile, all, leaves, 0, n_own, ranges);
+        bool tile_any_oom = false;
+        for(int b = 0; b < size; b++) {
+            if(peers[b].pack.pack_oom || peers[b].pack.compact_cache_oom) {tile_any_oom = true; break;}
+        }
+        if(tile_any_oom) {
+            /* Release simultaneous multi-peer scratch before retrying affected peers one at a time. */
+            for(int b = 0; b < size; b++) {
+                auto &pk = peers[b].pack;
+                if(pk.scratch) {free(pk.scratch); pk.scratch = NULL; pk.scratch_cap = 0;}
+            }
+        }
+        for(int b = 0; b < size; b++) {
+            const int r = ranks[t * width + b].rank;
+            auto &peer = peers[b];
+            auto &pk = peer.pack;
+            if(pk.compact_cache_oom || pk.pack_oom) {
+                /* Multi-peer scratch exhaustion: retry this peer solo from the original
+                 * lazy root so an incomplete walk cannot seed an opener hint. */
+                const auto root = pk.cover_root_stub;
+                pk.pack_oom = 0;
+                pk.compact_cache_oom = 0;
+                pk.wire_failed_bytes = 0;
+                let_init_cover_root_only(&pk, r, &root, peer.nleaf, ranges != NULL);
+                pk.malformed_singleton = pk.kicked_records = 0;
+                pk.malformed_singleton_first = pk.kicked_records_first = -1;
+                pk.leaves_plain = pk.leaves_rt = pk.leaves_compact = pk.leaves_full = 0;
+                let_stream_encoder_init(&peer.encoder);
+                let_pack_topleaves(&pk, leaves, 0, n_own, &pk.scratch, &pk.scratch_cap,
+                                    &peer.header, &peer.header_cap, &peer.headers, &peer.encoder, ranges);
+            }
+            LETSendBuffers *slot = let_send_pool.empty() ? NULL : &let_send_pool[r];
+            const long long u = pk.pack_oom ? -1 : let_stream_encoder_finish(&pk, &peer.encoder, &kinds[r],
+                &send[r], &payload_bytes[r], slot ? &slot->kinds_cap : NULL, slot ? &slot->payload_cap : NULL);
+            headers[r] = peer.header;
+            if(slot) {
+                slot->header_cap = peer.header_cap;
+                if(u <= 0) {
+                    slot->kinds = pk.wire_kinds; slot->kinds_cap = pk.wire_kinds_cap;
+                    slot->payload = pk.wire_payload; slot->payload_cap = pk.wire_payload_cap;
+                    pk.wire_kinds = pk.wire_payload = NULL;
+                }
+            }
+            if(u > 0) {
+                units[r] = (int) u;
+                count[r] = peer.encoder.total_records;
+                header_count[r] = peer.headers;
+            }
+            stats.pack_oom |= pk.pack_oom;
+            stats.open_evals += pk.open_evals;
+            stats.wire_failed_bytes += pk.wire_failed_bytes;
+            stats.wire_peak_bytes += pk.wire_peak_bytes;
+            if(slot) {stats.wire_live_bytes += (long long) slot->bytes();}
+            else {
+                stats.wire_live_bytes += (long long) peer.header_cap * sizeof(LETSubtreeHeader);
+                if(u > 0) {stats.wire_live_bytes += (long long) peer.encoder.total_records + (long long) payload_bytes[r];}
+            }
+            stats.kicked_records += pk.kicked_records;
+            stats.malformed_singleton += pk.malformed_singleton;
+            if(pk.kicked_records_first >= 0 &&
+               (stats.kicked_records_first < 0 || pk.kicked_records_first < stats.kicked_records_first)) {
+                stats.kicked_records_first = pk.kicked_records_first;
+            }
+            if(pk.malformed_singleton_first >= 0 &&
+               (stats.malformed_singleton_first < 0 || pk.malformed_singleton_first < stats.malformed_singleton_first)) {
+                stats.malformed_singleton_first = pk.malformed_singleton_first;
+            }
+            stats.leaves_plain += pk.leaves_plain;
+            stats.leaves_rt += pk.leaves_rt;
+            stats.leaves_compact += pk.leaves_compact;
+            stats.leaves_full += pk.leaves_full;
+            free(pk.scratch);
+            free(pk.scratch_cached_p);
+            free(pk.relabel_map);
+            free(pk.cover);
+            free(pk.cover_leaves);
+            free(pk.wire_kinds);
+            free(pk.wire_payload);
+#if TREE_LEAF_BUCKET_SIZE > 1
+            free(pk.member_src);
+            free(pk.member_idx);
+#endif
+        }
+        stats.open_evals += tile.group_tests;
+        stats.pack_work_s += timediff(begin, my_second());
+        group_tests += tile.group_tests;
+        certified += tile.certified;
+        exact += tile.exact;
+        visits += tile.source_visits;
+    }
+    force_exchange_pseudodata_progress();
+    if(ThisTask == 0) {
+        static long long builds = 0, tests_sum = 0, certified_sum = 0, exact_sum = 0, visits_sum = 0;
+        tests_sum += group_tests; certified_sum += certified; exact_sum += exact; visits_sum += visits;
+        if(++builds % 20 == 0) {
+            printf("..LET pack grouped (rank0, %lld builds): tiles=%d width=%d group_tests=%lld certified=%lld exact=%lld source_visits=%lld\n",
+                   builds, ntiles, width, tests_sum, certified_sum, exact_sum, visits_sum);
+            fflush(stdout);
+        }
+    }
+    return true;
+}
+#endif
+
 /* One destination's cover, built once and read by every worker that packs a run of top leaves for it. */
 static struct LETPackContext *g_pack_dest = NULL;
 static int g_pack_dest_n = 0;
@@ -3985,6 +4498,7 @@ static let_exchange_status_t let_unpack_and_install_peers(
     int *all_soa_gpu_out = NULL);
 
 /* Per-build LET phase timings are reduced by force_treebuild on the existing status collective. */
+static double    g_let_grow_s = 0;
 static double    g_let_phase_t[6] = {0, 0, 0, 0, 0, 0};
 static long long g_let_open_evals = 0;
 static double    g_let_inst_split[5] = {0, 0, 0, 0, 0};
@@ -4099,12 +4613,13 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
      * returns, since a rank that left on its own would strand the others in a later collective. */
     long long foreign_needed = (long long) Numforeignnodes + total_recv;
     if(foreign_needed_out) *foreign_needed_out = foreign_needed;
-    int foreign_vote_local[2] = {
+    long long foreign_vote_local[3] = {
         (foreign_needed > (long long) MaxForeignNodes) ? 1 : 0,
-        force_tree_foreign_needs_physical_grow(foreign_needed)
+        force_tree_foreign_needs_physical_grow(foreign_needed),
+        foreign_needed
     };
-    int foreign_vote_any[2] = {0, 0};
-    MPI_Allreduce(foreign_vote_local, foreign_vote_any, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    long long foreign_vote_any[3] = {0, 0, 0};
+    MPI_Allreduce(foreign_vote_local, foreign_vote_any, 3, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
     if(foreign_vote_any[0])
     {
         return LET_OVERFLOW_RETRYABLE;
@@ -4118,7 +4633,9 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
     /* force_tree_grow_foreign_storage reserves geometric + patch headroom when it fits,
      * proactively piggybacks tight ranks when foreign_vote_any[1] is set (0 extra barriers),
      * and falls back silently to exact foreign_needed under memory pressure. */
-    int grow_failed_local = (force_tree_grow_foreign_storage(foreign_needed, foreign_vote_any[1]) != 0) ? 1 : 0;
+    const double grow_begin = my_second();
+    force_tree_set_sync_grow_hint(foreign_vote_any[2]);
+    int grow_failed_local = (force_tree_grow_foreign_storage(foreign_needed, foreign_vote_any[1] != 0) != 0) ? 1 : 0;
     if(!grow_failed_local && AllocatedForeignNodes > 0)
     {
         /* Every foreign slot with storage must have its leaf identity on both sides before anything is installed: the
@@ -4153,6 +4670,7 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
 #endif
     int grow_failed_any = 0;
     MPI_Allreduce(&grow_failed_local, &grow_failed_any, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    g_let_grow_s = timediff(grow_begin, my_second());
     if(grow_failed_any)
     {
         return LET_FOREIGN_STORAGE_SHORT;
@@ -5596,6 +6114,11 @@ extern "C" let_exchange_status_t let_unpack_and_install(const unsigned char *rec
 /* Where this rank's latest let_run_exchange spent its wall-clock, and how many opening tests its host pack evaluated,
  * for the per-build LET phase report force_treebuild prints (reduced over ranks in a collective the build already makes).
  * Plain my_second() brackets: no fence, no collective of its own.  Zero for a build that imports nothing. */
+long long let_grow_report_local()
+{
+    return (long long) (1.0e6 * g_let_grow_s);
+}
+
 void let_phase_report_local(long long out[18])
 {
     static int let_report_builds = 0;
@@ -5628,6 +6151,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     (void) leaf_chain_release_guard;
 
     for(int k = 0; k < 6; k++) {g_let_phase_t[k] = 0;}
+    g_let_grow_s = 0;
     for(int k = 0; k < 5; k++) {g_let_inst_build[k] = 0.0;}
     g_let_open_evals = 0;
     if(foreign_needed_out) *foreign_needed_out = 0;
@@ -6016,6 +6540,24 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     }
 #endif
     const LETSourceRange *source_root = source_ranges.empty() ? NULL : source_ranges.data();
+    if(n_own > 1 && n_cover_dest > 0 && gizmo_gpu_register_let_pool_cleanup(let_pack_release_all)) {
+        if(let_send_pool.size() != (size_t) NTask || (let_send_pool_bytes &&
+           !gizmo_tree_speculative_grow_fits(let_send_pool_bytes, 0))) {
+            let_pack_release_all();
+        }
+        try {let_send_pool.resize((size_t) NTask);}
+        catch(const std::bad_alloc &) {let_pack_release_all();}
+    }
+
+#ifndef SUBFIND
+    if(let_pack_masked_destinations(n_workers, all_payloads, own_topleaves.data(), n_own, source_root,
+                                    send_per_rank, send_kinds_per_rank, send_payload_bytes, send_hdr_per_rank,
+                                    send_hdr_count, send_count, send_units))
+    {
+        /* Grouped streams are complete. */
+    }
+    else
+#endif
     if(n_workers > 1 && n_dest >= 1 && n_dest < n_workers && n_own >= 2)
     {
         let_pack_destinations_in_runs(n_workers, all_payloads, own_topleaves.data(), n_own,
@@ -6140,15 +6682,6 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
             have_rank_roots = 0;
         }
     }
-    if(n_own > 1 && n_cover_dest > 0 && gizmo_gpu_register_let_pool_cleanup(let_pack_release_all)) {
-        if(let_send_pool.size() != (size_t) NTask || (let_send_pool_bytes &&
-           !gizmo_tree_speculative_grow_fits(let_send_pool_bytes, 0))) {
-            let_pack_release_all();
-        }
-        try {let_send_pool.resize((size_t) NTask);}
-        catch(const std::bad_alloc &) {let_pack_release_all();}
-    }
-
     auto pack_destination = [&](int r, LETPackContext *pk) {
         const long long open_before = pk->open_evals;
         if(r == ThisTask) {send_count[r] = 0; send_hdr_count[r] = 0;

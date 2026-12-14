@@ -5102,6 +5102,8 @@ struct NlrSplitCumulative {
     double eval_walk_s = 0, meta_d2h_s = 0, progress_s = 0, round_vote_s = 0, alltoall_s = 0, merge_s = 0;
 };
 static NlrSplitCumulative g_nlr_split;
+static double g_nlr_admit_tree_s = 0, g_nlr_admit_map_s = 0;
+void gx_device_fused_walk_prep_geometry_times(double &repair_s, double &sweep_s);
 
 /* Outside the existing dispatch bracket: call setup, iteration/consensus,
  * and finalization (including any device-to-host handoff). */
@@ -5125,15 +5127,17 @@ static void nlr_split_record_dispatch(bool mode_b, double started)
     if(mode_b) {s.b_calls++; s.b_total_s += elapsed;}
     else {s.d_calls++; s.d_total_s += elapsed;}
     if((s.b_calls + s.d_calls) % 100 == 0) {
+        double repair_s, sweep_s;
+        gx_device_fused_walk_prep_geometry_times(repair_s, sweep_s);
         printf("..nlr_split (rank0, cumulative dispatch): "
                "Mode-D calls=%lld total_s=%.6f total_rounds=%lld eval_walk_s=%.6f meta_d2h_s=%.6f "
                "progress_s=%.6f round_vote_s=%.6f alltoall_s=%.6f merge_s=%.6f exchange_other_s=%.6f "
-               "admit_s=%.6f admit_vote_s=%.6f admit_lease_s=%.6f admit_prep_s=%.6f admit_mirror_s=%.6f admit_setup_s=%.6f "
+               "admit_s=%.6f admit_vote_s=%.6f admit_lease_s=%.6f admit_prep_s=%.6f admit_tree_s=%.6f admit_map_s=%.6f admit_repair_s=%.6f admit_sweep_s=%.6f admit_mirror_s=%.6f admit_setup_s=%.6f "
                "after_iter_s=%.6f writeback_s=%.6f dev_wb_s=%.6f handoff_s=%.6f host_wb_s=%.6f release_s=%.6f | "
                "Mode-B calls=%lld total_s=%.6f | D_entry=%d D_cont=%d\n",
                s.d_calls, s.d_total_s, s.total_rounds, s.eval_walk_s, s.meta_d2h_s, s.progress_s,
                s.round_vote_s, s.alltoall_s, s.merge_s, s.exchange_other_s,
-               s.admit_s, s.admit_vote_s, s.admit_lease_s, s.admit_prep_s, s.admit_mirror_s, s.admit_setup_s,
+               s.admit_s, s.admit_vote_s, s.admit_lease_s, s.admit_prep_s, g_nlr_admit_tree_s, g_nlr_admit_map_s, repair_s, sweep_s, s.admit_mirror_s, s.admit_setup_s,
                s.after_iter_s, s.writeback_s, s.dev_wb_s, s.handoff_s, s.host_wb_s, s.release_s, s.b_calls, s.b_total_s,
                nlr_mode_d_rank_bound(), nlr_mode_d_cont_rank_bound());
         fflush(stdout);
@@ -5966,8 +5970,14 @@ static ModeDAdmission mode_d_admit(ModeDCallLease *lease, long long num_active, 
     NlrSplitPhase prep_split(g_nlr_split.admit_prep_s, ThisTask == 0);
     /* The tree preparation repairs state and is the expensive half: only a rank holding its
      * storage pays for it.  It reports its own reasons when it declines. */
-    if(ok) {tree_ok = (gx_device_fused_walk_prepare(&lease->tree, caller) == 0); lease->epoch_held = tree_ok; ok = tree_ok;}
+    if(ok) {
+        NlrSplitPhase tree_split(g_nlr_admit_tree_s, ThisTask == 0);
+        tree_ok = (gx_device_fused_walk_prepare(&lease->tree, caller) == 0);
+        lease->epoch_held = tree_ok;
+        ok = tree_ok;
+    }
     if(ok && NTask > 1) {
+        NlrSplitPhase map_split(g_nlr_admit_map_s, ThisTask == 0);
         const int status = gx_top_leaf_map_acquire(&lease->tree, &lease->map);
         if(status == GX_TOP_LEAF_MAP_REFUSED) {map_granted = 0; why = "the device would not hold its top-leaf map"; ok = 0;}
         if(status == GX_TOP_LEAF_MAP_MALFORMED) {map_wellformed = 0; why = "its top-leaf map does not describe the tree"; ok = 0;}
@@ -8440,8 +8450,7 @@ struct NlrModeDBatch {
                          const GxDeviceTreeView& tree, unsigned int neighbor_type_mask,
                          const ActiveData *locals, int n_local, AccumData *local_accums,
                          const Envelope *received, int K, Reply *replies, int *anomaly,
-                         const Kokkos::DefaultExecutionSpace *eval_space = nullptr,
-                         bool force_flat = false)
+                         const Kokkos::DefaultExecutionSpace *eval_space = nullptr)
     {
         using ScatterData = typename Spec::ScatterData;
         static_assert(nlr_spec_modeb_eval_omp<Spec>() != ModeBEvalOMP::SerialOnly,
@@ -8494,7 +8503,7 @@ struct NlrModeDBatch {
         bool packets_ran = false;
         const int *replay = nullptr;
         if constexpr (nlr_mode_d_evaluates_in_packets_v<Spec>) {
-            if(!force_flat && nlr_mode_d_packets_for(M, 2, true)) {
+            if(nlr_mode_d_packets_for(M, 2, true)) {
                 packets_ran = nlr_mode_d_packet_evaluate<Spec>(ctx, cs, locals, received, replies, nullptr, n_local, M, tree,
                                                                neighbor_type_mask, anomaly, motion_targets, leaf_mirror,
                                                                mass_verdicts, use_mass_verdict, local_accums, &replay);
@@ -8971,13 +8980,8 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                         }
                     }
                 }
-                /* Launch a ready partial batch before appending copies that could
-                 * push its fill event back. Only read-only resident iteration
-                 * permits this change in evaluation grouping. */
                 const bool idle = (running_batch < 0 && !running_locals);
-                const bool ready_partial = overlap && idle && filling >= 0 &&
-                    !batch_fill_pending[filling] && !L.batch_segments[filling].empty();
-                if(filling >= 0 && !ready_partial && in_taken < in_segments) {
+                if(filling >= 0 && in_taken < in_segments) {
                     std::vector<ModeDCallLease::BatchSegment> &segs = L.batch_segments[filling];
                     int enq_qin = 0;
                     while(enq_qin < Stream::SLOTS) {
@@ -9062,13 +9066,12 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                     }
                 }
                 drain_copy_completions();
-                /* An idle eval stream can run a ready partial batch for the
-                 * overlap path. All paths keep one record/drift/eval owner. */
+                /* Wait for a full batch or the final incoming segment before evaluating. */
                 const bool batch_full = (filling >= 0) &&
                     (have_held || batch[filling].records >= L.batch_capacity[filling] ||
                      L.batch_segments[filling].size() >= L.batch_segments[filling].capacity());
                 const bool batch_ready = (filling >= 0) &&
-                    (batch_full || in_taken == in_segments || (overlap && !L.batch_segments[filling].empty())) &&
+                    (batch_full || in_taken == in_segments) &&
                     !batch_fill_pending[filling];
                 /* Once this rank has raised a stop nothing more is evaluated: a ready batch is answered as erroneous (the
                  * asking rank skips it), this rank's remaining queries are given up, and the round's stop agreement ends
@@ -9084,11 +9087,10 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                     locals_issued = N; locals_done = 1;
                 } else if(idle && batch_ready && (!L.batch_segments[filling].empty() || (!locals_in_chunks && !locals_done))) {
                     const int K = batch[filling].records, with_locals = (!locals_in_chunks && !locals_done) ? N : 0;
-                    const bool prompt_partial = overlap && !batch_full && (in_taken < in_segments);
                     const double eval_t0 = measure_split ? MPI_Wtime() : 0.0;
                     NlrModeDBatch<Spec>::evaluate(ctx, cs, tree, type_mask, with_locals ? snapshot : nullptr, with_locals, accums,
                                                   (const Envelope *) L.group_queries[filling], K, (Reply *) L.group_replies[filling],
-                                                  flags + MODE_D_FLAG_WALK, eval_queue, prompt_partial);
+                                                  flags + MODE_D_FLAG_WALK, eval_queue);
                     if(measure_split) {device_eval_walk_s += MPI_Wtime() - eval_t0;}
                     if(with_locals) {running_locals = 1; locals_issued = N;}
                     if(!L.batch_segments[filling].empty()) {

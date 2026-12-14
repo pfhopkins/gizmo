@@ -11,6 +11,11 @@
 #include <string.h>
 
 #include <Kokkos_Core.hpp>
+#if defined(__HIPCC__) && defined(KOKKOS_ENABLE_HIP)
+#include <hip/hip_runtime.h>
+#elif defined(__CUDACC__) && defined(KOKKOS_ENABLE_CUDA)
+#include <cuda_runtime.h>
+#endif
 
 /* GPU All mirror precedes allvars.h so nvc++ sees `All` (=All_dev) for
  * eagerly-parsed templates referencing it. Matches density_gpu.cc include order. */
@@ -198,6 +203,33 @@ static void *tree_soa_alloc(size_t bytes)
     if(!ptr) {return NULL;}
     /* before anything touches it, so the first write already lands where the policy wants */
     gizmo_gpu_place_shared(ptr, bytes, GPU_TREE_STORAGE_PLACEMENT, "Gravity tree mirror");
+#if GPU_TREE_STORAGE_PLACEMENT == GRAV_TREE_PLACEMENT_DEVICE
+    /* Map the full allocation on the execution stream before the first SoA write. */
+#if defined(__HIPCC__) && defined(KOKKOS_ENABLE_HIP)
+    int device;
+    if(hipGetDevice(&device) != hipSuccess ||
+       hipMemPrefetchAsync(ptr, bytes, device, Kokkos::DefaultExecutionSpace().hip_stream()) != hipSuccess)
+    {
+        (void) hipGetLastError();
+    }
+#elif defined(__CUDACC__) && defined(KOKKOS_ENABLE_CUDA)
+    int device;
+    if(cudaGetDevice(&device) != cudaSuccess)
+    {
+        (void) cudaGetLastError();
+    }
+    else
+    {
+#if CUDART_VERSION >= 13000
+        const cudaMemLocation location{cudaMemLocationTypeDevice, device};
+        const auto status = cudaMemPrefetchAsync(ptr, bytes, location, 0, Kokkos::DefaultExecutionSpace().cuda_stream());
+#else
+        const auto status = cudaMemPrefetchAsync(ptr, bytes, device, Kokkos::DefaultExecutionSpace().cuda_stream());
+#endif
+        if(status != cudaSuccess) {(void) cudaGetLastError();}
+    }
+#endif
+#endif
     return ptr;
 }
 

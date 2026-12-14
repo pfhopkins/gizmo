@@ -4864,7 +4864,7 @@ static void touched_mass_verdict_clear(void)
 
 static void touched_mass_verdict_free(void)
 {
-    if(g_touched_set.mass_verdict) {gizmo_gpu_free_device(g_touched_set.mass_verdict);}
+    if(g_touched_set.mass_verdict) {gizmo_gpu_free_device_unfenced(g_touched_set.mass_verdict);}
     g_touched_set.mass_verdict = nullptr;
 }
 
@@ -5156,6 +5156,15 @@ void gx_top_leaf_map_discard_for_tree(void)
     gx_top_leaf_map_given_up = 1;
 }
 
+static KOKKOS_INLINE_FUNCTION
+int gx_top_leaf_valid_offset(int node, int owner, int node_base, int span, int ntask, const unsigned int *flags)
+{
+    if(node < node_base || node - node_base >= span || owner < 0 || owner >= ntask) {return -1;}
+    const int off = node - node_base;
+    const unsigned int bits = flags[off];
+    return ((bits & (1u << BITFLAG_TOPLEVEL)) && !(bits & (1u << BITFLAG_INTERNAL_TOPLEVEL))) ? off : -1;
+}
+
 int gx_top_leaf_map_acquire(const struct GxDeviceTreeView *tree, struct GxTopLeafMapView *out)
 {
     *out = GxTopLeafMapView{};
@@ -5164,34 +5173,45 @@ int gx_top_leaf_map_acquire(const struct GxDeviceTreeView *tree, struct GxTopLea
     const int n_leaves = NTopleaves;
     if(!dni || !dtask || n_leaves <= 0) {return GX_TOP_LEAF_MAP_MALFORMED;}
     if(!gx_top_leaf_map_built) {
-        GIZMO_GPU_ENSURE_ALL_FRESH();
-        const int node_base = tree->node_base, node_capacity = tree->node_capacity, ntask = NTask;
+        const int node_base = tree->node_base, ntask = NTask;
         const unsigned int *flags = tree->node_bitflags;
-        /* the span is the largest top-leaf offset; a leaf outside the node range is the first defect */
-        int max_off = -1, outside = 0;
-        Kokkos::parallel_reduce("gx_top_leaf_map_span", Kokkos::RangePolicy<>(0, n_leaves), KOKKOS_LAMBDA(int i, int &mx, int &bad) {
-            const int off = dni[i] - node_base;
-            if(off < 0 || off >= node_capacity || dtask[i] < 0 || dtask[i] >= ntask) {bad = 1; return;}
-            if(!(flags[off] & (1u << BITFLAG_TOPLEVEL)) || (flags[off] & (1u << BITFLAG_INTERNAL_TOPLEVEL))) {bad = 1; return;}
-            if(off > mx) {mx = off;}
-        }, Kokkos::Max<int>(max_off), Kokkos::Max<int>(outside));
-        /* a Max reduction starts from the type's lowest value, so a flag no lane raised reads below zero */
-        if(outside > 0 || max_off < 0) {return GX_TOP_LEAF_MAP_MALFORMED;}
-        const int span = max_off + 1;
+        /* The top-tree skeleton occupies the first NTopnodes local slots, before
+         * either builder inserts particles. Use its extent to clear the map and
+         * check the device mirror's indices, flags and owners in the fill itself. */
+        const int span = NTopnodes;
+        if(span < n_leaves || span > tree->node_capacity) {return GX_TOP_LEAF_MAP_MALFORMED;}
         if(span > gx_top_leaf_map_cap) {
             gx_top_leaf_map_release();
             gx_top_leaf_map = (int *) gizmo_gpu_alloc_device((size_t) span * sizeof(int), "ngl_moded_top_leaf_map");
-            if(!gx_top_leaf_map) {gx_top_leaf_map_given_up = 1; return GX_TOP_LEAF_MAP_REFUSED;}
+            if(!gx_top_leaf_map) {
+                /* Malformed topology takes precedence over a storage refusal.
+                 * On OOM, still check what the fill would have checked before inserting. */
+                int malformed = 0;
+                Kokkos::parallel_reduce("gx_top_leaf_map_validate_oom", Kokkos::RangePolicy<>(0, n_leaves),
+                    KOKKOS_LAMBDA(int i, int &bad) {
+                        if(gx_top_leaf_valid_offset(dni[i], dtask[i], node_base, span, ntask, flags) < 0) {bad = 1;}
+                    }, Kokkos::Max<int>(malformed));
+                if(malformed > 0) {return GX_TOP_LEAF_MAP_MALFORMED;}
+                gx_top_leaf_map_given_up = 1;
+                return GX_TOP_LEAF_MAP_REFUSED;
+            }
             gx_top_leaf_map_cap = span;
         }
         gx_top_leaf_map_span = span;
         int *map = gx_top_leaf_map;
         Kokkos::parallel_for("gx_top_leaf_map_clear", Kokkos::RangePolicy<>(0, span), KOKKOS_LAMBDA(int k) {map[k] = -1;});
-        int twice = 0;
-        Kokkos::parallel_reduce("gx_top_leaf_map_fill", Kokkos::RangePolicy<>(0, n_leaves), KOKKOS_LAMBDA(int i, int &dup) {
-            if(Kokkos::atomic_compare_exchange(&map[dni[i] - node_base], -1, i) != -1) {dup = 1;}
-        }, Kokkos::Max<int>(twice));
-        if(twice > 0) {gx_top_leaf_map_release(); return GX_TOP_LEAF_MAP_MALFORMED;}
+        int malformed = 0;
+        Kokkos::parallel_reduce("gx_top_leaf_map_validate_fill", Kokkos::RangePolicy<>(0, n_leaves), KOKKOS_LAMBDA(int i, int &bad) {
+            const int off = gx_top_leaf_valid_offset(dni[i], dtask[i], node_base, span, ntask, flags);
+            if(off < 0 || Kokkos::atomic_compare_exchange(&map[off], -1, i) != -1) {bad = 1;}
+        }, Kokkos::Max<int>(malformed));
+        if(malformed > 0) {
+            /* The blocking reduction already drained the only users of this map. */
+            gizmo_gpu_free_device_unfenced(gx_top_leaf_map);
+            gx_top_leaf_map = nullptr;
+            gx_top_leaf_map_cap = gx_top_leaf_map_span = 0;
+            return GX_TOP_LEAF_MAP_MALFORMED;
+        }
         gx_top_leaf_map_built = 1;
     }
     out->leaf_of_node = gx_top_leaf_map; out->span = gx_top_leaf_map_span;
@@ -5372,6 +5392,14 @@ void gx_touched_set_drift_and_mark(integertime time1,
 }
 
 
+static double gx_fused_prepare_repair_s = 0, gx_fused_prepare_sweep_s = 0;
+
+void gx_device_fused_walk_prep_geometry_times(double &repair_s, double &sweep_s)
+{
+    repair_s = gx_fused_prepare_repair_s;
+    sweep_s = gx_fused_prepare_sweep_s;
+}
+
 /* Put this rank into the state a fused device walk needs, and describe its tree.
  * Returns 0 with `out` filled, or 1 with the walk declined and the host to answer.
  *
@@ -5404,8 +5432,8 @@ void gx_touched_set_drift_and_mark(integertime time1,
  * their mirrors stay behind, and the host has to answer. */
 int gx_device_fused_walk_prepare(struct GxDeviceTreeView *out, const char *caller)
 {
-    GIZMO_GPU_ENSURE_ALL_FRESH();
-
+    /* Binding the view and opening the recorder are host operations. The
+     * repair/sweep helpers and the actual walks synchronize their own All mirrors. */
     const int num_local = ghost_get_num_local();
     if(num_local <= 0) {
         static int reported = 0;
@@ -5507,60 +5535,24 @@ int gx_device_fused_walk_prepare(struct GxDeviceTreeView *out, const char *calle
         ~FusedPrepareEpoch() {if(held) {gx_touched_set_retire(GX_TOUCHED_OWNER_FUSED_WALK);}}
     } prepare_epoch;
 
-    const int nodes_already_current = gpu_gravity_tree_nodes_current_at(All.Ti_Current) ? 1 : 0;
-    /* Nothing dirtied them, so the span the census measures starts here. */
-    if(!nodes_already_current) {
-        /* A host lazy drift already advanced nodes at this time.  The sweep skips
-         * nodes that are current, so their mirrors would stay behind it, and that
-         * state cannot be repaired here.  Expected on some calls rather than
-         * exceptional -- but reported, because the fallback is collective and an
-         * unexplained absence of the device path is indistinguishable from a
-         * device path that ran. */
-        /* A host lazy drift may have advanced nodes at this time without writing
-         * their mirrors, and the ordinary sweep skips exactly those.  Mode-D used
-         * to answer that by forcing the variant that rewrites EVERY mirror --
-         * ~1.99M of them, to serve a walk that opens a few thousand nodes.
-         *
-         * It no longer needs to, because the walk now carries its own answer to
-         * both classes of staleness:
-         *   (a) advanced-but-unmirrored -- the node dirty set recorded exactly
-         *       which nodes those are, and repairing them is O(Ndirty), measured
-         *       at ~9,200 per rank per span against ~1.99M mirrors;
-         *   (b) never-advanced -- widen-on-open re-bounds the node from
-         *       (len, node_ti, vmax), so it needs no advancement at all.
-         * The two are one design: (b) is what makes (a) sufficient.
-         *
-         * ⛔ This is NOT "delete the sweep".  Mode-D stops FORCING one; the sweep
-         * survives for its other three callers, and the sibling device receiver
-         * walk already declines for this exact reason and says so in code
-         * (gpu_neighbor_list.cc, "Gravity owns the sweep").  Mode-D is adopting
-         * the policy its sibling already has.
-         *
-         * Any doubt falls back to the old behaviour: an unsafe or overflowed
-         * dirty epoch, or a mirror that cannot carry the widening inputs, makes
-         * gpu_node_dirty_bring_gravity_current() return nonzero and the full sweep runs.
-         * Its claims are nodes the host drifted, so bringing them current is publishing them:
-         * the same routine gravity uses, one consumer of the claim list. */
-        int sweep_rc = 0;
-        int _sweep_needed  = 1;
-        /* ⛔ Widening needs its inputs. Without them the walk would open on the
-         * stored length alone, which is only legal when something else certified
-         * the geometry -- so a missing table or mirror DECLINES to the old sweep
-         * rather than quietly narrowing the bound. */
-        const int widen_armed = (out->drift_tables_ok && out->node_ti && out->node_vmax);
-        if(gpu_gravity_tree_nodes_current_at(All.Ti_Current)) {
-            _sweep_needed = 0;                       /* fully certified: widening not needed */
-        } else if(!widen_armed) {
-            _sweep_needed = 1;                       /* cannot widen -> must sweep */
-        } else if(gpu_gravity_tree_oneway_safe_at(All.Ti_Current)) {
-            _sweep_needed = 0;                       /* already safe to walk */
-        } else if(gpu_node_dirty_bring_gravity_current(All.Ti_Current) == 0) {
-            _sweep_needed = 0;                       /* O(Ndirty) repair sufficed */
+    /* A certified mirror needs no repair. Otherwise widening handles stale
+     * lengths, provided every node advanced by a host lazy drift is published.
+     * If widening or dirty-set repair is unavailable, refresh all mirrors. */
+    const integertime ti = All.Ti_Current;
+    const bool widen_armed = out->drift_tables_ok && out->node_ti && out->node_vmax;
+    const bool safe = widen_armed ? gpu_gravity_tree_oneway_safe_at(ti) : gpu_gravity_tree_nodes_current_at(ti);
+    if(!safe) {
+        bool need_sweep = true;
+        if(widen_armed) {
+            const double t0 = ThisTask == 0 ? MPI_Wtime() : 0.0;
+            need_sweep = gpu_node_dirty_bring_gravity_current(ti) != 0;
+            if(ThisTask == 0) {gx_fused_prepare_repair_s += MPI_Wtime() - t0;}
         }
-        if(_sweep_needed) {
-            { sweep_rc = gpu_force_drift_nodes_ex(All.Ti_Current, /*refresh_mirrors_already_current=*/1); }
-
-            if(sweep_rc != 0) {
+        if(need_sweep) {
+            const double t0 = ThisTask == 0 ? MPI_Wtime() : 0.0;
+            const int rc = gpu_force_drift_nodes_ex(ti, /*refresh_mirrors_already_current=*/1);
+            if(ThisTask == 0) {gx_fused_prepare_sweep_s += MPI_Wtime() - t0;}
+            if(rc != 0) {
                 static int reported = 0;
                 if(!reported) {
                     reported = 1;
@@ -5570,10 +5562,6 @@ int gx_device_fused_walk_prepare(struct GxDeviceTreeView *out, const char *calle
                 }
                 return 1;
             }
-            /* The sweep has just rewritten every mirror, so whatever the lazy drift
-             * had accumulated is answered and the census span restarts. ⛔ Only on
-             * the path that actually swept: the repair path leaves the span alone,
-             * because it answered the dirty set rather than the whole tree. */
         }
     }
 

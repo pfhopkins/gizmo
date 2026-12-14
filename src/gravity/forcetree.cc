@@ -817,7 +817,7 @@ let_build_attempt:
      * A LET_OVERFLOW_RETRYABLE on any rank triggers an arena grow + full rebuild.
      * Deciding globally keeps every rank on the same path (downstream + retry are
      * collective). */
-    long long flags_local[22] = {0}, flags_any[22] = {0};
+    long long flags_local[23] = {0}, flags_any[23] = {0};
     flags_local[0] = (let_status == LET_OVERFLOW_RETRYABLE) ? 1LL : 0LL;
     flags_local[1] = ((let_status == LET_PACK_OOM) || (let_status == LET_COVER_OOM) || (let_status == LET_ARENA_SHORT) || (let_status == LET_FOREIGN_STORAGE_SHORT) || (let_status == LET_UNPACK_INTERNAL) || (pseudo_status != 0)) ? 1LL : 0LL;
     /* Whether this is a build over the whole particle set, for the integrity check at the end.
@@ -831,11 +831,13 @@ let_build_attempt:
     /* The LET phase split rides the same reduction (slowest rank per phase, no collective of its own). */
 #ifdef TREE_IMPORTS_FOREIGN_SUBTREES
     let_phase_report_local(&flags_local[4]);
+    extern long long let_grow_report_local();
+    flags_local[22] = let_grow_report_local();
 #else
     for(int k = 4; k < 11; k++) {flags_local[k] = 0;}
 #endif
     t_pub_part = my_second();
-    MPI_Allreduce(flags_local, flags_any, 22, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+    MPI_Allreduce(flags_local, flags_any, 23, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
     g_pub_allred_s += timediff(t_pub_part, my_second());
     int overflow_any = (int) flags_any[0], hardfail_any = (int) flags_any[1], not_whole_tree_any = (int) flags_any[2];
     long long need_max = flags_any[3];
@@ -974,13 +976,16 @@ let_build_attempt:
                          1.0e-6 * (double) flags_any[4], 1.0e-6 * (double) flags_any[5], 1.0e-6 * (double) flags_any[6],
                          1.0e-6 * (double) flags_any[7], 1.0e-6 * (double) flags_any[8], 1.0e-6 * (double) flags_any[9], flags_any[10],
                          let_phase_builds, let_phase_cum[0], let_phase_cum[1], let_phase_cum[2], let_phase_cum[3], let_phase_cum[4], let_phase_cum[5]);
-            PRINT_STATUS(" ..LET inst split (slowest rank, s): plan %.3f gpu_beg %.3f host_dec %.3f aos_wb %.3f hdr_red %.3f | prep_fresh %.3f drain %.3f prep_dev_alloc %.3f prep_pin_alloc %.3f h2d %.3f launch %.3f",
+            static double let_grow_cum = 0.0;
+            const double let_grow_s = 1.0e-6 * (double) flags_any[22];
+            let_grow_cum += let_grow_s;
+            PRINT_STATUS(" ..LET inst split (slowest rank, s): plan %.3f gpu_beg %.3f host_dec %.3f aos_wb %.3f hdr_red %.3f | prep_fresh %.3f drain %.3f prep_dev_alloc %.3f prep_pin_alloc %.3f h2d %.3f launch %.3f | grow_s %.3f (cum %.2f)",
                          1.0e-6 * (double) flags_any[11], 1.0e-6 * (double) flags_any[12],
                          1.0e-6 * (double) flags_any[13], 1.0e-6 * (double) flags_any[14],
                          1.0e-6 * (double) flags_any[15], 1.0e-6 * (double) flags_any[16],
                          1.0e-6 * (double) flags_any[17], 1.0e-6 * (double) flags_any[18],
                          1.0e-6 * (double) flags_any[19], 1.0e-6 * (double) flags_any[20],
-                         1.0e-6 * (double) flags_any[21]);
+                         1.0e-6 * (double) flags_any[21], let_grow_s, let_grow_cum);
         }
 #endif
         if(building_gravity_tree && !not_whole_tree_any)
@@ -5295,9 +5300,19 @@ static size_t force_tree_grow_host_bytes_for(long long total_slots, long long fo
     return node_b + side_b;
 }
 
+/* The LET vote supplies a one-call hint without changing the public grow interface. */
+static thread_local long long force_tree_sync_grow_hint = 0;
+
+void force_tree_set_sync_grow_hint(long long global_max_foreign)
+{
+    force_tree_sync_grow_hint = global_max_foreign;
+}
+
 int force_tree_grow_foreign_storage(long long foreign_needed, int sync_grow_any)
 {
-    if(foreign_needed <= 0) {return 0;}   /* nothing to add */
+    const long long global_max_foreign = force_tree_sync_grow_hint;
+    force_tree_sync_grow_hint = 0;
+    if(foreign_needed <= 0) {return 0;}   /* nothing to add; never let a zero-import rank steal memory from colocated growers */
     if(foreign_needed > (long long) MaxForeignNodes)
     {
         /* The caller checks this against the ceiling first and retries the whole build with a
@@ -5308,64 +5323,37 @@ int force_tree_grow_foreign_storage(long long foreign_needed, int sync_grow_any)
         fflush(stdout);
         return 1;
     }
-    const int n_foreign_req = (int) foreign_needed;
-    /* Retain bounded geometric headroom so monotonic LET growth does not repeatedly reallocate
-     * the host and device foreign-node arrays. Exact foreign_needed remains the OOM fallback. */
-    const long long geometric_headroom = IMAX(16384LL, IMIN(foreign_needed / 4LL, 262144LL));
-    long long preferred_foreign_ll = foreign_needed + geometric_headroom;
-    if(preferred_foreign_ll < foreign_needed) {preferred_foreign_ll = foreign_needed;}
-    if(preferred_foreign_ll > (long long) MaxForeignNodes) {preferred_foreign_ll = (long long) MaxForeignNodes;}
-    const int n_foreign_pref = (int) preferred_foreign_ll;
-
+    const long long req = IMAX(0LL, foreign_needed);
+    const int n_foreign_req = (int) req;
+    const long long cap = MaxForeignNodes;
     const long long local_slots = (long long) MaxNodes + 1LL;   /* the +1 sentinel travels with the local tree */
-    const long long req_slots   = local_slots + (long long) n_foreign_req;
-    int old_foreign = AllocatedForeignNodes;
     const long long keep_slots = local_slots + (long long) Numforeignnodes;
+    const int old_foreign = AllocatedForeignNodes;
+    const bool speculative_only = old_foreign >= req;
+    const long long tight_thresh = IMAX((8LL * req + 4) / 5, (17LL * global_max_foreign + 19) / 20);
+    const bool piggyback = sync_grow_any && old_foreign < tight_thresh;
+    if(speculative_only && !piggyback) {return 0;}
 
-    auto try_enable_retained = [&](int min_foreign, int allow_fallback_to_old) -> int {
-        const long long min_slots = local_slots + (long long) min_foreign;
-        if(!(g_live_node_slots >= min_slots && g_live_foreign_sidecar_slots >= min_foreign
+    auto try_enable_retained = [&](int target) -> int {
+        const long long slots = local_slots + target;
+        if(!(g_live_node_slots >= slots && g_live_foreign_sidecar_slots >= target
              && ForeignLeafTag && ForeignLeafType && ForeignLeafZeta && ForeignLeafSoft))
         {
             return 0;
         }
-        long long usable_foreign = g_live_node_slots - local_slots;
-        if(usable_foreign > g_live_foreign_sidecar_slots) {usable_foreign = g_live_foreign_sidecar_slots;}
-        if(usable_foreign > (long long) MaxForeignNodes) {usable_foreign = (long long) MaxForeignNodes;}
-        const int n_foreign_use = (usable_foreign >= (long long) min_foreign) ? (int) usable_foreign : min_foreign;
-        AllocatedForeignNodes = n_foreign_use;
-        const int quiet_pref = (n_foreign_use > n_foreign_req || (allow_fallback_to_old && old_foreign >= n_foreign_req)) ? 1 : 0;
-        int mirror_ok = gpu_gravity_tree_grow_foreign((int)(local_slots + (long long) n_foreign_use), (int) keep_slots, quiet_pref);
-        if(!mirror_ok && n_foreign_use > n_foreign_req)
+        AllocatedForeignNodes = target;
+        if(!gpu_gravity_tree_grow_foreign((int) slots, (int) keep_slots, target > req))
         {
-            if(allow_fallback_to_old && old_foreign >= n_foreign_req)
-            {
-                AllocatedForeignNodes = old_foreign;
-                return 1;
-            }
-            AllocatedForeignNodes = n_foreign_req;
-            mirror_ok = gpu_gravity_tree_grow_foreign((int) req_slots, (int) keep_slots, 0);
+            AllocatedForeignNodes = old_foreign;
+            return -1;
         }
-        if(!mirror_ok) {AllocatedForeignNodes = old_foreign; return -1;}
-        gpu_node_dirty_grow_to((int)(local_slots + (long long) AllocatedForeignNodes));
-        if(AllocatedForeignNodes > old_foreign)
-        {
-            const size_t extra = (size_t)(AllocatedForeignNodes - old_foreign);
-            tree_zero_foreign_sidecars_omp(ForeignLeafTag  + old_foreign, ForeignLeafType + old_foreign,
-                                           ForeignLeafZeta + old_foreign, ForeignLeafSoft + old_foreign, extra);
-        }
-        node_arrays_foreign_slots = AllocatedForeignNodes;
+        gpu_node_dirty_grow_to((int) slots);
+        const size_t extra = (size_t)(target - old_foreign);
+        tree_zero_foreign_sidecars_omp(ForeignLeafTag  + old_foreign, ForeignLeafType + old_foreign,
+                                       ForeignLeafZeta + old_foreign, ForeignLeafSoft + old_foreign, extra);
+        node_arrays_foreign_slots = target;
         return 1;
     };
-
-    /* Fast path: already have full patch headroom, OR retained physical buffers already hold enough. */
-    int already_fits_pref = (n_foreign_pref <= AllocatedForeignNodes) ? 1 : 0;
-    if(!already_fits_pref)
-    {
-        const int rc_fast = try_enable_retained(n_foreign_pref, 1);
-        if(rc_fast > 0) {already_fits_pref = 1; old_foreign = AllocatedForeignNodes;}
-        else if(rc_fast < 0) {return 1;}
-    }
 
     auto spec_grow_fits_checked = [&](long long slots_ll, long long foreign_ll) -> int {
         const size_t host_aos = force_tree_grow_host_bytes_for(slots_ll, foreign_ll);
@@ -5378,54 +5366,42 @@ int force_tree_grow_foreign_storage(long long foreign_needed, int sync_grow_any)
         return gizmo_tree_speculative_grow_fits(host_aos + dev_soa + dirty_b, dev_soa);
     };
 
-    /* Synchronized piggyback grow: when another rank is ALREADY stalling the grow barrier for
-     * a physical reallocation, ranks whose headroom has narrowed below 1.40x (hysteresis)
-     * proactively grow to ~1.75x (falling back cleanly through 1.35x -> skip if headroom is tight)
-     * in parallel during the same barrier, subject to strict non-trimming host+device headroom check. */
-    int speculative_only = 0;
-    long long alloc_foreign_ll = 0;
-    if(already_fits_pref)
+    /* Choose a preflighted target before enabling retained host buffers or allocating
+     * replacement arrays. The old capacity stays live until its replacement succeeds. */
+    long long alloc_foreign_ll = req;
+    auto try_target = [&](long long target) {
+        target = IMIN(cap, target);
+        if(target <= IMAX((long long) old_foreign, req) ||
+           !spec_grow_fits_checked(local_slots + target, target)) {return false;}
+        alloc_foreign_ll = target;
+        return true;
+    };
+    if(speculative_only)
     {
-        if(!sync_grow_any) {return 0;}
-        const long long tight_thresh = foreign_needed + (foreign_needed * 2LL) / 5LL; /* 1.40x hysteresis */
-        if((long long) AllocatedForeignNodes >= tight_thresh) {return 0;}
-        long long spec_175 = foreign_needed + (foreign_needed * 3LL) / 4LL;           /* 1.75x target */
-        if((long long) n_foreign_pref > spec_175) {spec_175 = (long long) n_foreign_pref;}
-        if(spec_175 > (long long) MaxForeignNodes) {spec_175 = (long long) MaxForeignNodes;}
-        long long spec_ll = 0;
-        if(spec_175 > (long long) AllocatedForeignNodes + 65536LL && spec_grow_fits_checked(local_slots + spec_175, spec_175)) {
-            spec_ll = spec_175;
-        } else {
-            long long spec_135 = foreign_needed + (foreign_needed * 7LL) / 20LL;      /* 1.35x fallback */
-            if((long long) n_foreign_pref > spec_135) {spec_135 = (long long) n_foreign_pref;}
-            if(spec_135 > (long long) MaxForeignNodes) {spec_135 = (long long) MaxForeignNodes;}
-            if(spec_135 > (long long) AllocatedForeignNodes + 65536LL && spec_grow_fits_checked(local_slots + spec_135, spec_135)) {
-                spec_ll = spec_135;
-            }
-        }
-        if(spec_ll == 0) {return 0;}
-        speculative_only = 1;
-        alloc_foreign_ll = spec_ll;
+        /* Another rank already needs a physical grow. Use its window if either
+         * target fits while the old storage remains live. */
+        if(!try_target(IMAX(req * 7 / 4, global_max_foreign)) && !try_target(req * 27 / 20)) {return 0;}
     }
     else
     {
-        /* Step zero can import fewer nodes before the relative opening test turns on.
-         * Reserve for the next build during this grow if both host RAM and HBM fit it. */
+        /* When host and mirror already cover the exact request, publish the
+         * retained slots without a physical allocation outside a grow window. */
+        if(!sync_grow_any && try_enable_retained(n_foreign_req) > 0) {return 0;}
+
+        const long long geometric_headroom = IMAX(65536LL, IMIN(foreign_needed / 2LL, 1048576LL));
+        const long long pref = req + geometric_headroom;
         const bool is_first_step = All.Ti_Current == 0 && RestartFlag != 1;
-        const long long req = n_foreign_req;
-        const long long live = g_live_foreign_sidecar_slots;
-        const long long targets[] = {req * 5 / 2, req * 7 / 4, req * 27 / 20,
-                                     IMAX(req * 5 / 4, live * 5 / 4)};
-        alloc_foreign_ll = req;
-        for(int i = is_first_step ? 0 : 1; i < 4; i++)
+        const long long local_target = IMAX(req * 7 / 4, is_first_step ? req * 5 / 2 : 0LL);
+        const long long targets[] = {piggyback ? IMAX(local_target, global_max_foreign) : local_target,
+                                     local_target, req * 7 / 4, req * 27 / 20,
+                                     IMAX(req * 5 / 4, g_live_foreign_sidecar_slots * 5 / 4)};
+        long long tried = -1;
+        for(long long target : targets)
         {
-            if(is_first_step && i == 2) {continue;}
-            const long long target = IMIN((long long) MaxForeignNodes, IMAX(targets[i], (long long) n_foreign_pref));
-            if(target > req && spec_grow_fits_checked(local_slots + target, target))
-            {
-                alloc_foreign_ll = target;
-                break;
-            }
+            target = IMIN(cap, IMAX(target, pref));
+            if(target == tried) {continue;}
+            if(try_target(target)) {break;}
+            tried = target;
         }
     }
 
@@ -5443,17 +5419,15 @@ int force_tree_grow_foreign_storage(long long foreign_needed, int sync_grow_any)
     {
         if(attempt == 1)
         {
-            if(speculative_only || old_foreign >= n_foreign_req) {return 0;}   /* required import already fits; optional headroom skipped */
-            /* Before allocating replacement arrays at the exact size, enable the required slots
-             * inside the retained host buffers if they already have room (growing only the mirror). */
-            const int rc_ret = try_enable_retained(n_foreign_req, 0);
-            if(rc_ret > 0) {return 0;}
-            if(rc_ret < 0) {break;}
-            if(n_foreign == n_foreign_req) {break;}
+            if(speculative_only || n_foreign == n_foreign_req) {break;}
             n_foreign = n_foreign_req;
             new_slots = local_slots + (long long) n_foreign;
         }
-        const int quiet_attempt = (speculative_only || n_foreign > n_foreign_req || old_foreign >= n_foreign_req) ? 1 : 0;
+        /* Retained AoS can service the chosen target without host copies. */
+        const int rc_ret = try_enable_retained(n_foreign);
+        if(rc_ret > 0) {return 0;}
+        if(rc_ret < 0) {continue;}
+        const int quiet_attempt = (speculative_only || n_foreign > n_foreign_req) ? 1 : 0;
         new_nodes = (struct NODE *) gpu_tree_alloc_host_built_bytes((size_t) new_slots * sizeof(struct NODE), "tree_nodes");
         if(new_nodes) {tree_copy_bytes_omp(new_nodes, Nodes_base, (size_t) keep_slots * sizeof(struct NODE));}
         new_extnodes = (struct extNODE *) gpu_tree_alloc_host_built_bytes((size_t) new_slots * sizeof(struct extNODE), "tree_extnodes");
