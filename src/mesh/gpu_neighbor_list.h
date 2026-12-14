@@ -420,6 +420,9 @@ enum {
     GX_RECEIVER_DECLINED  = 1,   /* nothing emitted; the host walk must answer */
     GX_RECEIVER_FAILED    = 2    /* stopped after emitting; the send set is unusable */
 };
+enum { GX_RECEIVER_DIAG_OK = 0, GX_RECEIVER_DIAG_SMALL = 1,
+       GX_RECEIVER_DIAG_UNDRIFT = 2, GX_RECEIVER_DIAG_OTHER = 3 };
+int gx_device_receiver_last_diag(void);
 
 /* Device traversal of received export envelopes (the supply-rank half of
    request-driven ghost discovery). Supports NGB_SEARCH_ONEWAY and

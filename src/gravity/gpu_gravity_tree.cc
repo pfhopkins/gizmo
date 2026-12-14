@@ -180,7 +180,11 @@ static int gpu_gravity_tree_seed_host_ensure_(int n)
 #define GRAV_TREE_PLACEMENT_HOST   1
 #define GRAV_TREE_PLACEMENT_DEVICE 2
 #ifndef GPU_TREE_STORAGE_PLACEMENT
+#if defined(KOKKOS_ENABLE_HIP)
+#define GPU_TREE_STORAGE_PLACEMENT GRAV_TREE_PLACEMENT_DEVICE
+#else
 #define GPU_TREE_STORAGE_PLACEMENT GRAV_TREE_PLACEMENT_NONE
+#endif
 #endif
 
 static void *tree_soa_alloc(size_t bytes)

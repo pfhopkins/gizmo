@@ -733,6 +733,7 @@ static void collect_candidates_for_remote_queries(
                          gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK,
                                                  (long long)K * nlr_spec_modeb_omp_work_per_active_v<Spec>);
     if(use_omp) {
+        mode_b_host_tree_ensure_for_host_fallback();
         const int omp_chunk = nlr_modeb_omp_chunk(K, MODEB_OMP_CHUNK_RECV);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, omp_chunk)
@@ -2036,6 +2037,7 @@ static void mode_b_remote_evaluate_into_buffer(
                 std::vector<std::vector<NlrFusedExportRec>> trecs(modeb_nthreads);
                 std::vector<std::vector<int>> tnodes(modeb_nthreads);
                 flat_self_cands.resize(modeb_nthreads);
+                mode_b_host_tree_ensure_for_host_fallback();
 #ifdef _OPENMP
 #pragma omp parallel num_threads(modeb_nthreads)
 #endif

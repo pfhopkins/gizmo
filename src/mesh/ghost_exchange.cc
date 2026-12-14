@@ -83,6 +83,26 @@
 static int NumPart_before_ghost = -1;
 static int N_gas_before_ghost = -1;
 static int NumGhostParticles = 0;
+struct GxCorridorDiag {
+    long long calls = 0, recv_gpu_ok = 0, recv_gpu_dec_small = 0;
+    long long recv_gpu_dec_undrift = 0, recv_gpu_dec_other = 0;
+    double sender_walk = 0, env_mpi = 0, recv_gpu = 0, recv_host_walk = 0;
+    double accept_rows = 0, payload_mpi = 0;
+};
+static GxCorridorDiag g_gx_corridor_diag;
+
+static void gx_corridor_diag_report()
+{
+    if(ThisTask != 0 || g_gx_corridor_diag.calls % 100 != 0) {return;}
+    printf("..gi_corridor split (rank0, cum s, calls=%lld): sender_walk=%.6f env_mpi=%.6f recv_gpu=%.6f recv_host_walk=%.6f accept_rows=%.6f payload_mpi=%.6f recv_gpu_ok=%lld recv_gpu_dec_small=%lld recv_gpu_dec_undrift=%lld recv_gpu_dec_other=%lld\n",
+           g_gx_corridor_diag.calls,
+           g_gx_corridor_diag.sender_walk, g_gx_corridor_diag.env_mpi,
+           g_gx_corridor_diag.recv_gpu, g_gx_corridor_diag.recv_host_walk,
+           g_gx_corridor_diag.accept_rows, g_gx_corridor_diag.payload_mpi,
+           g_gx_corridor_diag.recv_gpu_ok, g_gx_corridor_diag.recv_gpu_dec_small,
+           g_gx_corridor_diag.recv_gpu_dec_undrift, g_gx_corridor_diag.recv_gpu_dec_other);
+    fflush(stdout);
+}
 /* The largest ghost import this rank has completed, over the epoch running now and the one before
  * it.  The capacity a rank needs is set by its worst import, not its most recent one, and ghost
  * demand is strongly uneven between ranks, so this is kept per rank and is the measured term the
@@ -1805,6 +1825,7 @@ static void gx_walk_export_discover(
      * (order-independent bitmap); only per-peer envelope ORDER differs (D6: FP-reorder only).
      * Persistent thread-local scratch avoids 2*nthr*NTask (~14,336 at 1024 ranks) std::vector
      * heap alloc/free churn on every corridor call (including zero-query calls). */
+    const double diag_sender_t0 = MPI_Wtime();
     int walk_alloc_ok = 1;
     const ModeBTopleafMap *map_ptr = nullptr;
     const SourceReachSplitPrep *split_prep_ptr = nullptr;
@@ -1906,6 +1927,7 @@ static void gx_walk_export_discover(
     }
     const bool need_cpu_walk = !device_sender_done || (device_sender_result.fallback != nullptr);
     if(walk_alloc_ok && need_cpu_walk && map_ptr && n_local_queries > 0) {
+        mode_b_host_tree_ensure_for_host_fallback();
         const ModeBTopleafMap &map = *map_ptr;
         auto &tsink = s_tsink;
 #ifdef _OPENMP
@@ -1960,6 +1982,7 @@ static void gx_walk_export_discover(
         }
     }
     gx_device_sender_result_release(&device_sender_result);
+    g_gx_corridor_diag.sender_walk += MPI_Wtime() - diag_sender_t0;
 
     /* (c) EXCHANGE: counts Alltoall + typed Alltoallv of fixed-size envelopes. */
     int *sc = (int *) calloc(NTask, sizeof(int));
@@ -2077,8 +2100,10 @@ static void gx_walk_export_discover(
         }
     }
     gx_clear_and_trim_sender_scratch();
+    const double diag_env_t0 = MPI_Wtime();
     gizmo_mpi_alltoallv_p2p(sendbuf, sc, sd, recv, rc, rd,
                             sizeof(struct gx_export_envelope_t), MPI_COMM_WORLD);
+    g_gx_corridor_diag.env_mpi += MPI_Wtime() - diag_env_t0;
     free(sendbuf); free(sc); free(sd);
 
     /* (d) RECEIVER: bounded resume-walk from the exported NodeList -> SSOT accept -> send set.
@@ -2108,12 +2133,24 @@ static void gx_walk_export_discover(
             for(int t = 0; t < NTask; t++) {
                 for(int r = 0; r < rc[t]; r++) {envelope_peer[(size_t)rd[t] + r] = t;}
             }
+            const double diag_recv_gpu_t0 = MPI_Wtime();
             const int device_outcome =
                 gx_device_receiver_walk(recv, tot_r, envelope_peer.data(),
                                         supply_mask, search_mode,
                                         spec->radius_policy, spec->j_radius_scale, spec->safety_factor,
                                         g_glt_cache.j_to_pool, g_glt_cache.NumPart_when_built,
                                         num_pool, send_set, g_glt_cache.build_seq);
+            g_gx_corridor_diag.recv_gpu += MPI_Wtime() - diag_recv_gpu_t0;
+            const int recv_diag = gx_device_receiver_last_diag();
+            if(device_outcome == GX_RECEIVER_COMPLETED && recv_diag == GX_RECEIVER_DIAG_OK) {
+                g_gx_corridor_diag.recv_gpu_ok++;
+            } else if(recv_diag == GX_RECEIVER_DIAG_SMALL) {
+                g_gx_corridor_diag.recv_gpu_dec_small++;
+            } else if(recv_diag == GX_RECEIVER_DIAG_UNDRIFT) {
+                g_gx_corridor_diag.recv_gpu_dec_undrift++;
+            } else if(device_outcome != GX_RECEIVER_COMPLETED) {
+                g_gx_corridor_diag.recv_gpu_dec_other++;
+            }
             if(device_outcome == GX_RECEIVER_COMPLETED) {
                 receiver_done_on_device = 1;
             } else if(device_outcome != GX_RECEIVER_DECLINED || send_set->used != 0 || send_set->peer >= 0) {
@@ -2127,6 +2164,7 @@ static void gx_walk_export_discover(
      * buffer growth has finished, in ascending peer order; the shared accept then drifts and
      * accepts candidates (threaded) and emits serially. */
     if(receiver_ok && !receiver_done_on_device) {
+        mode_b_host_tree_ensure_for_host_fallback();
         struct gx_cand_span { int tid; size_t off; int len; };
         std::vector<std::vector<int>> tcands;
         std::vector<struct gx_cand_span> cand_spans;
@@ -2136,6 +2174,7 @@ static void gx_walk_export_discover(
         } catch(const std::bad_alloc &) {
             receiver_ok = 0;
         }
+        const double diag_recv_host_t0 = MPI_Wtime();
         int walk_oom = 0;
         if(receiver_ok) {
 #ifdef _OPENMP
@@ -2171,6 +2210,7 @@ static void gx_walk_export_discover(
             cand_spans[(size_t)k] = {tid, off, (int)nfound};
         }
         }
+        g_gx_corridor_diag.recv_host_walk += MPI_Wtime() - diag_recv_host_t0;
         /* One row per envelope that found candidates, pointing into its thread's flat candidate
          * buffer, in ascending peer order.  The shared accept drifts the distinct candidates
          * of every row together, then accepts at current positions. */
@@ -2221,8 +2261,10 @@ static void gx_walk_export_discover(
             }
         } catch(const std::bad_alloc &) {receiver_ok = 0;}
         if(receiver_ok) {
+            const double diag_accept_t0 = MPI_Wtime();
             if(gx_send_set_accept_rows(send_set, rows.data(), (long)rows.size(), search_mode,
                                        spec->radius_policy, spec->j_radius_scale, spec->safety_factor) != 0) {receiver_ok = 0;}
+            g_gx_corridor_diag.accept_rows += MPI_Wtime() - diag_accept_t0;
         }
     }
     free(recv); free(rc); free(rd);
@@ -2295,6 +2337,7 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
     static int gx_call_seq_rd = 0;
     gx_call_seq_rd++;
     int this_call = gx_call_seq_rd;
+    g_gx_corridor_diag.calls++;
 
     /* === Step 1: build local query list === */
     /* Two paths into the wire-format queries:
@@ -2724,12 +2767,14 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
         }
         home_idx_exchange_overlapped = true;
     }
+    const double diag_payload_t0 = MPI_Wtime();
     const int fwd_exch_ok = gx_pack_and_forward_particle_exchange(
         send_home_idx, send_count, send_disp,
         &P[NumPart], &CellP[NumPart], recv_count, recv_disp,
         import_rec, NULL, 0, 0,
         piggyback_import_home ? recv_home_idx : NULL,
         &unpacked_on_device);
+    g_gx_corridor_diag.payload_mpi += MPI_Wtime() - diag_payload_t0;
     if(home_idx_exchange_overlapped && !home_idx_reqs.empty()) {
         MPI_Waitall((int)home_idx_reqs.size(), home_idx_reqs.data(), MPI_STATUSES_IGNORE);
     }
@@ -2809,6 +2854,7 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
                      NumPart_before_ghost, NumGhostParticles,
                      n_local_queries, num_pool, t_ghost_total);
     }
+    gx_corridor_diag_report();
 
     /* Diagnostic: ghost composition + import-waste ratio (should be ~0% for
      * the request-driven path by construction since per-particle accept ran

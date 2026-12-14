@@ -10,6 +10,7 @@
 #include <mpi.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 #include <new>
 #include <string>
@@ -1120,6 +1121,9 @@ struct LetSoaAsyncState {
 
 static LetDevRingState g_let_ring;
 static LetSoaAsyncState g_let_soa_async;
+static long long g_let_soa_async_declines = 0;
+static long long g_let_soa_async_dev_allocs = 0;
+static long long g_let_soa_async_slot_wait_drains = 0;
 
 extern "C" int gpu_let_foreign_device_resident_supported(void)
 {
@@ -1366,35 +1370,53 @@ extern "C" void gpu_let_install_ring_release(void)
     }
 }
 
-static constexpr size_t GIZMO_LET_SOA_ASYNC_TOTAL_DEV_CAP = 512ULL * 1024ULL * 1024ULL;
+static constexpr size_t GIZMO_LET_SOA_ASYNC_TOTAL_DEV_CAP = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+static constexpr size_t GIZMO_LET_SOA_ASYNC_GROW_GRANULARITY = 4ULL * 1024ULL * 1024ULL;
 
 static int let_soa_async_ensure_slot(LetSoaAsyncSlot &s, size_t wire_bytes, size_t nblocks, int recv_buf_is_pinned)
 {
     const size_t want_blk = (nblocks > 0) ? nblocks : 1;
     size_t total_dev = 0;
     for(int i = 0; i < GIZMO_LET_SOA_ASYNC_SLOTS; i++) {total_dev += g_let_soa_async.slots[i].buf_cap;}
-    if(wire_bytes > s.buf_cap && (total_dev - s.buf_cap + wire_bytes) > GIZMO_LET_SOA_ASYNC_TOTAL_DEV_CAP) {
+    size_t want_dev = wire_bytes;
+    if(wire_bytes > s.buf_cap) {
+        size_t geometric = s.buf_cap + s.buf_cap / 4;
+        if(geometric < wire_bytes) {geometric = wire_bytes;}
+        if(geometric > SIZE_MAX - (GIZMO_LET_SOA_ASYNC_GROW_GRANULARITY - 1)) {
+            geometric = SIZE_MAX;
+        } else {
+            geometric = (geometric + GIZMO_LET_SOA_ASYNC_GROW_GRANULARITY - 1)
+                / GIZMO_LET_SOA_ASYNC_GROW_GRANULARITY * GIZMO_LET_SOA_ASYNC_GROW_GRANULARITY;
+        }
+        want_dev = geometric;
+        if(want_dev > GIZMO_LET_SOA_ASYNC_TOTAL_DEV_CAP
+           || total_dev - s.buf_cap + want_dev > GIZMO_LET_SOA_ASYNC_TOTAL_DEV_CAP) {
+            want_dev = wire_bytes;
+        }
+    }
+    if(wire_bytes > s.buf_cap && (total_dev - s.buf_cap + want_dev) > GIZMO_LET_SOA_ASYNC_TOTAL_DEV_CAP) {
         for(int i = 0; i < GIZMO_LET_SOA_ASYNC_SLOTS; i++) {
             LetSoaAsyncSlot &o = g_let_soa_async.slots[i];
             if(&o == &s || o.active || !o.buf_dev) {continue;}
             gizmo_gpu_free_device_unfenced(o.buf_dev);
             total_dev -= o.buf_cap;
             o.buf_dev = nullptr; o.buf_cap = 0;
-            if((total_dev - s.buf_cap + wire_bytes) <= GIZMO_LET_SOA_ASYNC_TOTAL_DEV_CAP) {break;}
+            if((total_dev - s.buf_cap + want_dev) <= GIZMO_LET_SOA_ASYNC_TOTAL_DEV_CAP) {break;}
         }
-        if((total_dev - s.buf_cap + wire_bytes) > GIZMO_LET_SOA_ASYNC_TOTAL_DEV_CAP) {return 0;}
+        if((total_dev - s.buf_cap + want_dev) > GIZMO_LET_SOA_ASYNC_TOTAL_DEV_CAP) {return 0;}
     }
     size_t additional = 0;
-    if(wire_bytes > s.buf_cap) {additional += wire_bytes;}
+    if(wire_bytes > s.buf_cap) {additional += want_dev - s.buf_cap;}
     if(want_blk > s.blk_cap) {additional += want_blk * sizeof(struct let_install_block);}
     if(!s.bad_dev) {additional += sizeof(long long);}
     if(additional > 0 && !gizmo_device_has_room(additional, 0.5)) {return 0;}
 
     if(wire_bytes > s.buf_cap) {
-        unsigned char *p = (unsigned char *) gizmo_gpu_alloc_device(wire_bytes, "let_soa_ring_wire");
+        unsigned char *p = (unsigned char *) gizmo_gpu_alloc_device(want_dev, "let_soa_ring_wire");
         if(!p) {return 0;}
         if(s.buf_dev) {gizmo_gpu_free_device_unfenced(s.buf_dev);}
-        s.buf_dev = p; s.buf_cap = wire_bytes;
+        s.buf_dev = p; s.buf_cap = want_dev;
+        g_let_soa_async_dev_allocs++;
     }
     if(want_blk > s.blk_cap) {
         struct let_install_block *p = (struct let_install_block *) gizmo_gpu_alloc_device(
@@ -1437,6 +1459,14 @@ static int let_soa_async_ensure_slot(LetSoaAsyncSlot &s, size_t wire_bytes, size
         s.event_created = 1;
     }
     return 1;
+}
+
+extern "C" void gpu_let_install_soa_async_diag(long long *declines, long long *dev_allocs,
+                                                long long *slot_waits)
+{
+    if(declines) {*declines = g_let_soa_async_declines;}
+    if(dev_allocs) {*dev_allocs = g_let_soa_async_dev_allocs;}
+    if(slot_waits) {*slot_waits = g_let_soa_async_slot_wait_drains;}
 }
 
 static long long let_soa_async_drain_slot(LetSoaAsyncSlot &s)
@@ -1517,6 +1547,7 @@ extern "C" int gpu_let_install_soa_async_begin(const unsigned char *recv_buf, si
     const int slot_index = g_let_soa_async.next_slot & 3;
     LetSoaAsyncSlot &s = g_let_soa_async.slots[slot_index];
     if(s.active) {
+        g_let_soa_async_slot_wait_drains++;
         const long long old_bad = let_soa_async_drain_slot(s);
         if(old_bad == -3 || old_bad >= 0) {
             gizmo_request_controlled_stop(7712, "gpu_let_install_soa_async_begin: prior LET decode failed",
@@ -1526,7 +1557,10 @@ extern "C" int gpu_let_install_soa_async_begin(const unsigned char *recv_buf, si
     }
     try {
         const int ensure_rc = let_soa_async_ensure_slot(s, recv_bytes, (size_t) nblocks, recv_buf_is_pinned);
-        if(ensure_rc != 1) {return ensure_rc == -3 ? -3 : 0;}
+        if(ensure_rc != 1) {
+            g_let_soa_async_declines++;
+            return ensure_rc == -3 ? -3 : 0;
+        }
         s.bad_copied_async = 0;
         Kokkos::DefaultExecutionSpace exec;
         using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;

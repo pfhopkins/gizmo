@@ -4562,12 +4562,19 @@ static int gx_recv_walk_one(const struct gx_export_envelope_t &env,
  * output footprint is set by however many envelopes arrived or how many pairs
  * they admit.  Rows are independent and the answer is a set, so splitting
  * changes nothing about the result. */
-static const long GX_RECV_BATCH  = 65536;  /* envelopes per walk launch */
 static const int  GX_RECV_STRIDE = 512;    /* per-row scratch slots before a re-walk */
 
 /* Persistent grow-only device workspace for gx_device_receiver_walk (eliminates per-call
  * hipMalloc/hipFree across symmetric corridor & oneway receiver discovery; trimmed at reclaim/shutdown). */
 struct GxRecvDevicePool {
+    struct gx_export_envelope_t *envelopes_h = nullptr;
+    int *envelope_peer_h = nullptr;
+    int *counts_h = nullptr;
+    int64_t *offsets_h = nullptr;
+    int *pairs_h = nullptr;
+    uint64_t *uniq_keys_h = nullptr;
+    size_t host_cap = 0;
+    size_t host_pair_cap = 0;
     struct gx_recv_leaf_t       *leaf_d        = nullptr;
     size_t                       leaf_cap      = 0;
     GxRecvNodeBounds            *node_bounds_d = nullptr;
@@ -4617,6 +4624,15 @@ struct GxRecvDevicePool {
         if(keys_d)        {gizmo_gpu_free_device_unfenced(keys_d);        keys_d = nullptr;}
         if(uniq_keys_d)   {gizmo_gpu_free_device_unfenced(uniq_keys_d);   uniq_keys_d = nullptr;}
         if(flags_d)       {gizmo_gpu_free_device_unfenced(flags_d);       flags_d = nullptr;}
+        gizmo_gpu_free_pinned_host(envelopes_h);
+        gizmo_gpu_free_pinned_host(envelope_peer_h);
+        gizmo_gpu_free_pinned_host(counts_h);
+        gizmo_gpu_free_pinned_host(offsets_h);
+        gizmo_gpu_free_pinned_host(pairs_h);
+        gizmo_gpu_free_pinned_host(uniq_keys_h);
+        envelopes_h = nullptr; envelope_peer_h = nullptr; counts_h = nullptr;
+        offsets_h = nullptr; pairs_h = nullptr; uniq_keys_h = nullptr;
+        host_cap = host_pair_cap = 0;
         leaf_cap = node_cap = j2p_cap = batch_cap = pair_cap = 0;
         j2p_epoch = 0; j2p_host_ptr = nullptr; j2p_num_local = 0; j2p_num_pool = 0;
     }
@@ -4632,6 +4648,8 @@ struct GxRecvDevicePool {
         const bool grow_j2p = need_j2p > 0 && j2p_cap < need_j2p;
         const bool grow_batch = batch_cap < need_batch;
         const bool grow_pair = pair_cap < need_pair;
+        const bool grow_host = host_cap < need_batch;
+        const bool grow_host_pair = host_pair_cap < need_pair;
         if((grow_leaf && leaf_d) || (grow_node && node_bounds_d) || (grow_j2p && j_to_pool_d) ||
            (grow_batch && env_d) || (grow_pair && pairs_d)) {Kokkos::fence("gx_recv_pool_grow");}
         if(need_leaf > 0 && leaf_cap < need_leaf) {
@@ -4691,11 +4709,41 @@ struct GxRecvDevicePool {
             }
             pair_cap = need_pair;
         }
+        if(grow_host || grow_host_pair) {
+            gizmo_gpu_free_pinned_host(envelopes_h);
+            gizmo_gpu_free_pinned_host(envelope_peer_h);
+            gizmo_gpu_free_pinned_host(counts_h);
+            gizmo_gpu_free_pinned_host(offsets_h);
+            gizmo_gpu_free_pinned_host(pairs_h);
+            gizmo_gpu_free_pinned_host(uniq_keys_h);
+            envelopes_h = nullptr; envelope_peer_h = nullptr; counts_h = nullptr;
+            offsets_h = nullptr; pairs_h = nullptr; uniq_keys_h = nullptr;
+            host_cap = host_pair_cap = 0;
+            if(need_batch > 0) {
+                const size_t cap = need_batch + (need_batch >> 3);
+                envelopes_h = (struct gx_export_envelope_t *) gizmo_gpu_alloc_pinned_host(cap * sizeof(struct gx_export_envelope_t), "gx_recv_envelopes_h");
+                envelope_peer_h = (int *) gizmo_gpu_alloc_pinned_host(cap * sizeof(int), "gx_recv_envelope_peers_h");
+                counts_h = (int *) gizmo_gpu_alloc_pinned_host(cap * sizeof(int), "gx_recv_counts_h");
+                offsets_h = (int64_t *) gizmo_gpu_alloc_pinned_host(cap * sizeof(int64_t), "gx_recv_offsets_h");
+                if(!envelopes_h || !envelope_peer_h || !counts_h || !offsets_h) {return false;}
+                host_cap = cap;
+            }
+            if(need_pair > 0) {
+                const size_t cap = need_pair + (need_pair >> 3);
+                pairs_h = (int *) gizmo_gpu_alloc_pinned_host(cap * sizeof(int), "gx_recv_pairs_h");
+                uniq_keys_h = (uint64_t *) gizmo_gpu_alloc_pinned_host(cap * sizeof(uint64_t), "gx_recv_keys_h");
+                if(!pairs_h || !uniq_keys_h) {return false;}
+                host_pair_cap = cap;
+            }
+        }
         return true;
     }
 };
 static GxRecvDevicePool g_gx_recv_pool;
 static constexpr size_t GX_RECV_POOL_RETAIN_BYTES = 512ULL * 1024ULL * 1024ULL;
+static int g_gx_receiver_last_diag = GX_RECEIVER_DIAG_OTHER;
+
+int gx_device_receiver_last_diag(void) { return g_gx_receiver_last_diag; }
 
 extern "C" int gx_device_receiver_pool_trim_if_idle(void)
 {
@@ -5563,6 +5611,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                             int num_pool, struct ghost_send_set *send_set,
                             uint64_t supply_cache_epoch)
 {
+    g_gx_receiver_last_diag = GX_RECEIVER_DIAG_OTHER;
     const bool symmetric = search_mode == NGB_SEARCH_SYMMETRIC;
     if(!symmetric && search_mode != NGB_SEARCH_ONEWAY) {return GX_RECEIVER_DECLINED;}
     if(n_env <= 0 || num_pool <= 0 || !send_set) {return GX_RECEIVER_DECLINED;}
@@ -5572,7 +5621,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
 
     constexpr long GX_RECV_ITEMS_PER_ENVELOPE = 32;
     constexpr long GX_RECV_SYMMETRIC_MIN_ENVELOPES = 32;
-    constexpr long GX_RECV_HBM_SOA_MIN_ENVELOPES = 12288;
+    constexpr long GX_RECV_HBM_SOA_MIN_ENVELOPES = 1024;
     const int n_local_nodes = Numnodestree;
     const bool hbm_discrete = gizmo_particle_storage_device_reads_in_place()
         && !gizmo_gpu_default_space_is_host()
@@ -5586,14 +5635,17 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
         && gpu_gravity_tree_capacity() >= n_local_nodes;
     if(hbm_discrete) {
         /* Retained pool + cached j_to_pool_d lowers the GPU crossover on discrete HBM
-         * SoA gas walks to ~12k envelopes while keeping tiny/small calls on host OpenMP. */
+         * SoA gas walks while keeping tiny calls on host OpenMP. */
         if(can_soa_gas_sym) {
-            if(n_env < GX_RECV_HBM_SOA_MIN_ENVELOPES) {return GX_RECEIVER_DECLINED;}
+            if(n_env < GX_RECV_HBM_SOA_MIN_ENVELOPES) {g_gx_receiver_last_diag = GX_RECEIVER_DIAG_SMALL; return GX_RECEIVER_DECLINED;}
         } else {
-            if(n_env < (nstage + 47) / 48 || n_env < 32768) {return GX_RECEIVER_DECLINED;}
+            if(n_env < (nstage + 47) / 48 || n_env < 1024) {g_gx_receiver_last_diag = GX_RECEIVER_DIAG_SMALL; return GX_RECEIVER_DECLINED;}
         }
     } else if(n_env < (nstage + GX_RECV_ITEMS_PER_ENVELOPE - 1) / GX_RECV_ITEMS_PER_ENVELOPE ||
-       (symmetric && n_env < GX_RECV_SYMMETRIC_MIN_ENVELOPES)) {return GX_RECEIVER_DECLINED;}
+       (symmetric && n_env < GX_RECV_SYMMETRIC_MIN_ENVELOPES)) {
+        g_gx_receiver_last_diag = GX_RECEIVER_DIAG_SMALL;
+        return GX_RECEIVER_DECLINED;
+    }
     if(symmetric && (!Nodes_base || !Extnodes_base || !P || n_local_nodes <= 0 || n_local_nodes > MaxNodes)) {
         return GX_RECEIVER_DECLINED;
     }
@@ -5635,27 +5687,17 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
 
     /* Exact GPU accept + Kokkos::sort dedup requires j_to_pool covering [0..num_local). */
     const bool can_exact_gpu_accept = (j_to_pool != nullptr && npart_bound >= num_local && num_pool > 0);
-    const long need_batch = (n_env < GX_RECV_BATCH) ? n_env : GX_RECV_BATCH;
-    const long pair_target = (need_batch * 64L < 4194304L) ? (need_batch * 64L) : 4194304L;
+    const long need_batch = n_env;
+    const long pair_target = (need_batch > 65536L) ? 4194304L : need_batch * 64L;
     const long pair_cap = (pair_target > (long)num_local) ? pair_target : (long)num_local;
 
     std::unique_ptr<GxRecvNodeBounds[]> node_bounds_h;
     std::vector<struct gx_recv_leaf_t>     leaf_h;
-    std::vector<struct gx_export_envelope_t> env_h;
-    std::vector<int>      env_peer_h;
-    std::vector<int>      counts_h;
-    std::vector<int64_t>  offsets_h;
-    std::vector<int>      pairs_h;
-    std::vector<uint64_t> uniq_keys_h;
     std::vector<int>      peer_slots_h;
     std::vector<struct gx_candidate_row> rows_h;
     try {
         if(stage_nodes_on_host) {node_bounds_h.reset(new GxRecvNodeBounds[n_local_nodes]);}
         if(!symmetric) {leaf_h.resize((size_t)num_local);}
-        env_h.resize((size_t)need_batch);
-        env_peer_h.resize((size_t)need_batch);
-        counts_h.resize((size_t)need_batch);
-        offsets_h.resize((size_t)need_batch);
         rows_h.resize((size_t)need_batch);
     } catch(const std::bad_alloc &) {
         printf("gx_device_receiver_walk: task %d could not reserve host staging for %d local leaves; answering on the host\n",
@@ -5696,6 +5738,12 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
     uint64_t                    *keys_d        = g_gx_recv_pool.keys_d;
     uint64_t                    *uniq_keys_d   = g_gx_recv_pool.uniq_keys_d;
     int                         *flags_d       = g_gx_recv_pool.flags_d;
+    struct gx_export_envelope_t *env_h        = g_gx_recv_pool.envelopes_h;
+    int                         *env_peer_h   = g_gx_recv_pool.envelope_peer_h;
+    int                         *counts_h     = g_gx_recv_pool.counts_h;
+    int64_t                     *offsets_h    = g_gx_recv_pool.offsets_h;
+    int                         *pairs_h      = g_gx_recv_pool.pairs_h;
+    uint64_t                    *uniq_keys_h  = g_gx_recv_pool.uniq_keys_h;
     int                         *anomaly_d     = flags_d;
     int                         *undrifted_d   = flags_d + 1;
     int                         *unmapped_d    = flags_d + 2;
@@ -5782,7 +5830,6 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
             }
             leaf_d[j] = rec;
         });
-        Kokkos::fence();
         gizmo_gpu_check_last_error("gx_recv_symmetric_bounds", num_local);
         if(can_exact_gpu_accept) {
             int n_unmapped = 0;
@@ -5815,6 +5862,11 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
             rec.half_width = 0.0;
             if(rec.type >= 0) {
                 rec.motion = particle_motion_envelope(j, P, CellP, ti_now, &drift_tables, rec.pos, &rec.half_width);
+                if(rec.motion == PARTICLE_MOTION_CURRENT) {
+                    rec.h = nlr_particle_symmetric_radius(P[j], radius_policy) * j_reach_scale;
+                } else if(rec.motion == PARTICLE_MOTION_BOUNDED) {
+                    rec.h = nlr_particle_symmetric_radius_after_drift_P(j, P, growth, min_kr, radius_policy) * j_reach_scale;
+                }
             }
             leaf_h[(size_t)j] = rec;
         }
@@ -5836,101 +5888,70 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
     int status = status_staging_failed ? GX_RECEIVER_FAILED : GX_RECEIVER_COMPLETED;
     const int me = ThisTask;
 
-    for(long base = 0; base < n_env && status == GX_RECEIVER_COMPLETED; base += GX_RECV_BATCH) {
-        const int nb = (int)((n_env - base < GX_RECV_BATCH) ? (n_env - base) : GX_RECV_BATCH);
-        for(int b = 0; b < nb; b++) {
-            const int t = envelope_peer[base + b];
-            if(t < 0 || t >= NTask) {
-                printf("gx_device_receiver_walk: task %d envelope %ld names sender %d, outside 0..%d\n",
-                       ThisTask, base + b, t, NTask - 1);
-                fflush(stdout);
-                gizmo_request_controlled_stop(7737, "gx_device_receiver_walk: envelope with no valid sender",
-                                              __FILE__, __LINE__, __FUNCTION__);
-                status = GX_RECEIVER_FAILED;
-                break;
-            }
-            env_h[(size_t)b] = envelopes[base + b];
-            env_peer_h[(size_t)b] = t;
+    const int nb = (int)n_env;
+    for(int b = 0; b < nb; b++) {
+        const int t = envelope_peer[b];
+        if(t < 0 || t >= NTask) {
+            printf("gx_device_receiver_walk: task %d envelope %d names sender %d, outside 0..%d\n",
+                   ThisTask, b, t, NTask - 1);
+            fflush(stdout);
+            gizmo_request_controlled_stop(7737, "gx_device_receiver_walk: envelope with no valid sender",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            status = GX_RECEIVER_FAILED;
         }
-        if(status != GX_RECEIVER_COMPLETED) {break;}
-        {
-            int zero_u = 0;
-            Kokkos::deep_copy(Kokkos::View<int, DevSp, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(undrifted_d),
-                              Kokkos::View<const int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&zero_u));
-            Kokkos::View<struct gx_export_envelope_t*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
-                eh(env_h.data(), (size_t)nb);
-            Kokkos::View<struct gx_export_envelope_t*, DevSp, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
-                ed(env_d, (size_t)nb);
-            Kokkos::deep_copy(ed, eh);
-            if(can_exact_gpu_accept) {
-                Kokkos::deep_copy(UmDevI(env_peer_d, (size_t)nb), UmHostI(env_peer_h.data(), (size_t)nb));
-            }
-        }
-
-        /* Walk: bounded write into the row's scratch slot, true count returned. */
-        {
-            const struct gx_export_envelope_t *env_v = env_d;
-            const struct gx_recv_leaf_t *leaf_v = leaf_d;
-            int *scratch_v = scratch_d; int *counts_v = counts_d;
-            int *anom_v = anomaly_d; int *undr_v = undrifted_d;
-            const int stride = GX_RECV_STRIDE;
-            Kokkos::parallel_for("gx_recv_walk", nb, KOKKOS_LAMBDA(int b) {
-                counts_v[b] = gx_recv_walk_one(env_v[b], tree_view, supply_mask, node_bounds_d,
-                                               n_local_nodes, n_topleaves, j_reach_scale, leaf_v,
-                                               anom_v, undr_v, &scratch_v[(size_t)b * stride], stride);
-            });
-            Kokkos::fence();
-            gizmo_gpu_check_last_error("gx_recv_walk", nb);
-        }
-
+        env_h[b] = envelopes[b];
+        env_peer_h[b] = t;
+    }
+    if(status == GX_RECEIVER_COMPLETED) {
+        int zero_u = 0;
+        Kokkos::deep_copy(Kokkos::View<int, DevSp, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(undrifted_d),
+                          Kokkos::View<const int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&zero_u));
+        Kokkos::deep_copy(Kokkos::View<struct gx_export_envelope_t*, DevSp, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(env_d, (size_t)nb),
+                          Kokkos::View<const struct gx_export_envelope_t*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(env_h, (size_t)nb));
+        Kokkos::deep_copy(UmDevI(env_peer_d, (size_t)nb), UmHostI(env_peer_h, (size_t)nb));
+        const struct gx_export_envelope_t *env_v = env_d;
+        const struct gx_recv_leaf_t *leaf_v = leaf_d;
+        int *scratch_v = scratch_d; int *counts_v = counts_d;
+        int *anom_v = anomaly_d; int *undr_v = undrifted_d;
+        const int stride = GX_RECV_STRIDE;
+        Kokkos::parallel_for("gx_recv_walk", nb, KOKKOS_LAMBDA(int b) {
+            counts_v[b] = gx_recv_walk_one(env_v[b], tree_view, supply_mask, node_bounds_d,
+                                           n_local_nodes, n_topleaves, j_reach_scale, leaf_v,
+                                           anom_v, undr_v, &scratch_v[(size_t)b * stride], stride);
+        });
         int64_t batch_total = 0;
-        {
-            int *counts_v = counts_d; int64_t *offsets_v = offsets_d;
-            Kokkos::parallel_scan("gx_recv_scan", nb,
-                KOKKOS_LAMBDA(int b, int64_t &update, const bool final) {
-                    const int64_t v = (int64_t)counts_v[b];
-                    if(final) {offsets_v[b] = update;}
-                    update += v;
-                }, batch_total);
-        }
+        int *counts_scan = counts_d; int64_t *offsets_scan = offsets_d;
+        Kokkos::parallel_scan("gx_recv_scan", nb,
+            KOKKOS_LAMBDA(int b, int64_t &update, const bool final) {
+                const int64_t v = (int64_t)counts_scan[b];
+                if(final) {offsets_scan[b] = update;}
+                update += v;
+            }, batch_total);
         gizmo_gpu_check_last_error("gx_recv_scan", nb);
         if(batch_total < 0) {
             printf("gx_device_receiver_walk: task %d prefix sum over %d envelopes produced a negative pair count (%lld)\n",
                    ThisTask, nb, (long long)batch_total);
             fflush(stdout);
             endrun(90001025);
-            status = GX_RECEIVER_FAILED; break;
+            status = GX_RECEIVER_FAILED;
         }
-        if(batch_total == 0) {continue;}
-
-        int batch_undrifted = 0;
-        if(can_exact_gpu_accept) {
-            Kokkos::deep_copy(Kokkos::View<int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&batch_undrifted),
-                              Kokkos::View<const int, DevSp, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(undrifted_d));
+        Kokkos::deep_copy(UmHostI(counts_h, (size_t)nb), UmDevI(counts_d, (size_t)nb));
+        Kokkos::deep_copy(UmHostI64(offsets_h, (size_t)nb), UmDevI64(offsets_d, (size_t)nb));
+        if(batch_total > pair_cap) {
+            g_gx_recv_pool.in_use = false;
+            if(!g_gx_recv_pool.ensure((size_t)num_local, symmetric ? (size_t)n_local_nodes : 0u,
+                                      can_exact_gpu_accept ? (size_t)num_local : 0u, (size_t)nb,
+                                      (size_t)batch_total)) {status = GX_RECEIVER_DECLINED;}
+            g_gx_recv_pool.in_use = true;
+            pairs_d = g_gx_recv_pool.pairs_d; keys_d = g_gx_recv_pool.keys_d;
+            uniq_keys_d = g_gx_recv_pool.uniq_keys_d; pairs_h = g_gx_recv_pool.pairs_h;
+            uniq_keys_h = g_gx_recv_pool.uniq_keys_h;
         }
-        const bool exact_gpu_batch = can_exact_gpu_accept && (batch_undrifted == 0);
-
-        Kokkos::deep_copy(UmHostI(counts_h.data(), (size_t)nb),  UmDevI(counts_d, (size_t)nb));
-        Kokkos::deep_copy(UmHostI64(offsets_h.data(), (size_t)nb), UmDevI64(offsets_d, (size_t)nb));
-
-        /* Emit in as many passes as the fixed output buffer needs. */
-        int r0 = 0;
-        while(r0 < nb && status == GX_RECEIVER_COMPLETED) {
-            int r1 = r0; int64_t sub_total = 0;
-            while(r1 < nb && sub_total + (int64_t)counts_h[(size_t)r1] <= pair_cap) {
-                sub_total += (int64_t)counts_h[(size_t)r1];
-                r1++;
-            }
-            if(r1 == r0) {
-                printf("gx_device_receiver_walk: task %d envelope %ld admits %d pairs against %d local particles; the traversal has emitted a duplicate\n",
-                       ThisTask, base + r0, counts_h[(size_t)r0], num_local);
-                fflush(stdout);
-                endrun(90001026);
-                status = GX_RECEIVER_FAILED; break;
-            }
-            if(sub_total == 0) {r0 = r1; continue;}
-            const int64_t sub_base = offsets_h[(size_t)r0];
-
+        if(status == GX_RECEIVER_COMPLETED && batch_total > 0) {
+            const int batch_undrifted = [&]() { int v = 0; Kokkos::deep_copy(Kokkos::View<int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&v), Kokkos::View<const int, DevSp, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(undrifted_d)); return v; }();
+            const bool exact_gpu_batch = can_exact_gpu_accept && (batch_undrifted == 0);
+            if(batch_undrifted != 0) {g_gx_receiver_last_diag = GX_RECEIVER_DIAG_UNDRIFT;}
+            const int64_t sub_base = 0;
             if(exact_gpu_batch) {
                 /* Exact GPU accept + packed (peer<<32)|pool_slot Kokkos::sort dedup:
                  * zero CPU reads of HBM P[] and 10x-50x smaller D2H transfer. */
@@ -5942,10 +5963,10 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                 int64_t *offsets_v = offsets_d; int *pairs_v = pairs_d;
                 uint64_t *keys_v = keys_d; int *anom_v = anomaly_d;
                 const int stride = GX_RECV_STRIDE;
-                const int rr0 = r0;
+                const int rr0 = 0;
                 const int npool = num_pool;
                 const int smode = search_mode;
-                Kokkos::parallel_for("gx_recv_compact_exact", r1 - r0, KOKKOS_LAMBDA(int t) {
+                Kokkos::parallel_for("gx_recv_compact_exact", nb, KOKKOS_LAMBDA(int t) {
                     const int b = rr0 + t;
                     const int n = counts_v[b];
                     if(n <= 0) {return;}
@@ -5981,26 +6002,20 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                         keys_v[dst + c] = key;
                     }
                 });
-                Kokkos::sort(Kokkos::DefaultExecutionSpace(), UmDevU64(keys_d, (size_t)sub_total));
+                Kokkos::sort(Kokkos::DefaultExecutionSpace(), UmDevU64(keys_d, (size_t)batch_total));
                 uint64_t *uniq_v = uniq_keys_d;
                 int64_t n_uniq = 0;
-                Kokkos::parallel_scan("gx_recv_dedup_keys", Kokkos::RangePolicy<Kokkos::IndexType<int64_t>>(0, sub_total),
+                Kokkos::parallel_scan("gx_recv_dedup_keys", Kokkos::RangePolicy<Kokkos::IndexType<int64_t>>(0, batch_total),
                     KOKKOS_LAMBDA(const int64_t k, int64_t &update, const bool final) {
                         const uint64_t v = keys_v[k];
                         const int64_t keep = (v != UINT64_MAX && (k == 0 || v != keys_v[k - 1])) ? 1 : 0;
                         if(final && keep) {uniq_v[update] = v;}
                         update += keep;
                     }, n_uniq);
-                gizmo_gpu_check_last_error("gx_recv_dedup_keys", (int)sub_total);
+                gizmo_gpu_check_last_error("gx_recv_dedup_keys", (int)batch_total);
 
                 if(n_uniq > 0) {
-                    try {
-                        if(uniq_keys_h.size() < (size_t)n_uniq) {uniq_keys_h.resize((size_t)n_uniq);}
-                    } catch(const std::bad_alloc &) {
-                        status = GX_RECEIVER_FAILED;
-                        break;
-                    }
-                    Kokkos::deep_copy(UmHostU64(uniq_keys_h.data(), (size_t)n_uniq),
+                    Kokkos::deep_copy(UmHostU64(uniq_keys_h, (size_t)n_uniq),
                                       UmDevU64(uniq_keys_d, (size_t)n_uniq));
                     /* Emit contiguous ascending peer runs directly into send_set; gx_send_set_emit
                      * handles any peer spanning a sub-pass or batch boundary via send_set->mark. */
@@ -6009,35 +6024,34 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                         const int peer = (int)(uint32_t)(uniq_keys_h[(size_t)pos] >> 32);
                         int64_t end = pos + 1;
                         while(end < n_uniq && (int)(uint32_t)(uniq_keys_h[(size_t)end] >> 32) == peer) {end++;}
-                        const int run_len = (int)(end - pos);
-                        try {
-                            if(peer_slots_h.size() < (size_t)run_len) {peer_slots_h.resize((size_t)run_len);}
-                        } catch(const std::bad_alloc &) {
-                            status = GX_RECEIVER_FAILED;
-                            break;
+                        while(pos < end && status == GX_RECEIVER_COMPLETED) {
+                            const int64_t rem = end - pos;
+                            const int run_len = (rem > (int64_t)INT_MAX) ? INT_MAX : (int)rem;
+                            try {
+                                if(peer_slots_h.size() < (size_t)run_len) {peer_slots_h.resize((size_t)run_len);}
+                            } catch(const std::bad_alloc &) {
+                                status = GX_RECEIVER_FAILED;
+                                break;
+                            }
+                            for(int c = 0; c < run_len; c++) {
+                                peer_slots_h[(size_t)c] = (int)(uint32_t)(uniq_keys_h[(size_t)(pos + c)] & 0xFFFFFFFFULL);
+                            }
+                            if(gx_send_set_emit(send_set, peer, peer_slots_h.data(), run_len) != 0) {
+                                status = GX_RECEIVER_FAILED;
+                                break;
+                            }
+                            pos += run_len;
                         }
-                        for(int c = 0; c < run_len; c++) {
-                            peer_slots_h[(size_t)c] = (int)(uint32_t)(uniq_keys_h[(size_t)(pos + c)] & 0xFFFFFFFFULL);
-                        }
-                        if(gx_send_set_emit(send_set, peer, peer_slots_h.data(), run_len) != 0) {
-                            status = GX_RECEIVER_FAILED;
-                            break;
-                        }
-                        pos = end;
                     }
                 }
-                r0 = r1;
-                continue;
-            }
-
-            {
+            } else {
                 const struct gx_export_envelope_t *env_v = env_d;
                 const struct gx_recv_leaf_t *leaf_v = leaf_d;
                 int *scratch_v = scratch_d; int *counts_v = counts_d;
                 int64_t *offsets_v = offsets_d; int *pairs_v = pairs_d; int *anom_v = anomaly_d;
                 const int stride = GX_RECV_STRIDE;
-                const int rr0 = r0;
-                Kokkos::parallel_for("gx_recv_compact", r1 - r0, KOKKOS_LAMBDA(int t) {
+                const int rr0 = 0;
+                Kokkos::parallel_for("gx_recv_compact", nb, KOKKOS_LAMBDA(int t) {
                     const int b = rr0 + t;
                     const int n = counts_v[b];
                     if(n <= 0) {return;}
@@ -6054,31 +6068,23 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                     }
                 });
                 Kokkos::fence();
-                gizmo_gpu_check_last_error("gx_recv_compact", r1 - r0);
-            }
+                gizmo_gpu_check_last_error("gx_recv_compact", nb);
 
-            try {
-                if(pairs_h.size() < (size_t)sub_total) {pairs_h.resize((size_t)sub_total);}
-            } catch(const std::bad_alloc &) {
-                status = GX_RECEIVER_FAILED;
-                break;
+                Kokkos::deep_copy(UmHostI(pairs_h, (size_t)batch_total), UmDevI(pairs_d, (size_t)batch_total));
+                long n_rows = 0;
+                for(int b = 0; b < nb; b++) {
+                    const int t = env_peer_h[(size_t)b];
+                    if(t == ThisTask || counts_h[(size_t)b] == 0) {continue;}
+                    const int64_t off = offsets_h[b];
+                    struct gx_candidate_row row = {&env_h[b], t, &pairs_h[off], counts_h[b]};
+                    rows_h[(size_t)n_rows++] = row;
+                }
+                if(status == GX_RECEIVER_COMPLETED &&
+                   gx_send_set_accept_rows(send_set, rows_h.data(), n_rows, search_mode,
+                                           radius_policy, j_radius_scale, safety_factor) != 0) {
+                    status = GX_RECEIVER_FAILED;
+                }
             }
-            Kokkos::deep_copy(UmHostI(pairs_h.data(), (size_t)sub_total),
-                              UmDevI(pairs_d, (size_t)sub_total));
-            long n_rows = 0;
-            for(int b = r0; b < r1; b++) {
-                const int t = env_peer_h[(size_t)b];
-                if(t == ThisTask || counts_h[(size_t)b] == 0) {continue;}
-                const int64_t off = offsets_h[(size_t)b] - sub_base;
-                struct gx_candidate_row row = {&env_h[(size_t)b], t, &pairs_h[(size_t)off], counts_h[(size_t)b]};
-                rows_h[(size_t)n_rows++] = row;
-            }
-            if(status == GX_RECEIVER_COMPLETED &&
-               gx_send_set_accept_rows(send_set, rows_h.data(), n_rows, search_mode,
-                                       radius_policy, j_radius_scale, safety_factor) != 0) {
-                status = GX_RECEIVER_FAILED;
-            }
-            r0 = r1;
         }
     }
 
@@ -6096,6 +6102,9 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
         fflush(stdout);
         endrun(90001024);
         return GX_RECEIVER_FAILED;
+    }
+    if(g_gx_receiver_last_diag == GX_RECEIVER_DIAG_OTHER && status == GX_RECEIVER_COMPLETED && can_exact_gpu_accept) {
+        g_gx_receiver_last_diag = GX_RECEIVER_DIAG_OK;
     }
     return status;
 }

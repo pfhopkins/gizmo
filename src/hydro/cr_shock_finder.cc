@@ -340,6 +340,7 @@ static bool shock_route_exchange(const std::vector<std::vector<OwnerQuery>> &out
         transport.receive_group(peers, receives.data(), sizeof(OwnerQuery));
         const bool skip_group = local_error || gizmo_controlled_stop_local_reason();
         int group_error = 0;
+        if(!skip_group && next > 0) {mode_b_host_tree_ensure_for_host_fallback();}
 #ifdef _OPENMP
 #pragma omp parallel if(gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, next)) reduction(|:group_error)
 #endif

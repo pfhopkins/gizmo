@@ -70,6 +70,9 @@
 #include "gpu_topology_build.h"          /* gpu_topology_build_particle_topleaf_host_ptr, gpu_topology_build_release_leaf_chain */
 #include "gpu_let_pack.h"                /* let_octave_ieee754, gpu_let_compute_local_payload */
 
+extern "C" void gpu_let_install_soa_async_diag(long long *declines, long long *dev_allocs,
+                                                long long *slot_waits);
+
 static void let_collect_owned_topleaves(std::vector<int> &out)
 {
     const int n_own = domain_collect_owned_topleaves(NULL, 0);
@@ -3848,6 +3851,19 @@ extern "C" int let_pack_for_rank(struct LETPackContext *pk, int R,
 static std::vector<int> g_foreign_remote_id;
 static unsigned char *g_flat_recv_pinned = NULL;
 static size_t g_flat_recv_pinned_cap = 0;
+static long long g_flat_recv_pinned_allocs = 0;
+
+static size_t let_flat_recv_pinned_want(size_t need)
+{
+    const size_t cap = 512ULL * 1024ULL * 1024ULL;
+    const size_t gran = 4ULL * 1024ULL * 1024ULL;
+    if(need > cap || g_flat_recv_pinned_cap == 0) {return need > cap ? need : ((need + gran - 1) / gran) * gran;}
+    size_t want = g_flat_recv_pinned_cap + g_flat_recv_pinned_cap / 4;
+    if(want < need) {want = need;}
+    if(want > cap) {want = cap;}
+    if(want < need) {return need;}
+    return ((want + gran - 1) / gran) * gran <= cap ? ((want + gran - 1) / gran) * gran : cap;
+}
 static int g_foreign_aos_lazy = 0;
 static const void *g_foreign_aos_lazy_nodes = NULL;
 static const void *g_foreign_aos_lazy_mirror = NULL;
@@ -4429,8 +4445,9 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
                 const size_t need = (size_t) r_off * unit_sz + 1;
                 if(let_foreign_device_resident_runtime() && need <= 512ULL * 1024ULL * 1024ULL) {
                     if(g_flat_recv_pinned_cap < need) {
-                        unsigned char *p = (unsigned char *) gizmo_gpu_alloc_pinned_host(need, "LET_flat_recv_pinned");
-                        if(p) {if(g_flat_recv_pinned) {gizmo_gpu_free_pinned_host(g_flat_recv_pinned);} g_flat_recv_pinned = p; g_flat_recv_pinned_cap = need;}
+                        const size_t want = let_flat_recv_pinned_want(need);
+                        unsigned char *p = (unsigned char *) gizmo_gpu_alloc_pinned_host(want, "LET_flat_recv_pinned");
+                        if(p) {if(g_flat_recv_pinned) {gizmo_gpu_free_pinned_host(g_flat_recv_pinned);} g_flat_recv_pinned = p; g_flat_recv_pinned_cap = want; g_flat_recv_pinned_allocs++;}
                     }
                     if(g_flat_recv_pinned) {flat_recv = g_flat_recv_pinned; flat_recv_persistent = 2;}
                 }
@@ -4596,8 +4613,9 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
                 const size_t need = (size_t) r_off * unit_sz + 1;
                 if(let_foreign_device_resident_runtime() && need <= 512ULL * 1024ULL * 1024ULL) {
                     if(g_flat_recv_pinned_cap < need) {
-                        unsigned char *p = (unsigned char *) gizmo_gpu_alloc_pinned_host(need, "LET_flat_recv_pinned");
-                        if(p) {if(g_flat_recv_pinned) {gizmo_gpu_free_pinned_host(g_flat_recv_pinned);} g_flat_recv_pinned = p; g_flat_recv_pinned_cap = need;}
+                        const size_t want = let_flat_recv_pinned_want(need);
+                        unsigned char *p = (unsigned char *) gizmo_gpu_alloc_pinned_host(want, "LET_flat_recv_pinned");
+                        if(p) {if(g_flat_recv_pinned) {gizmo_gpu_free_pinned_host(g_flat_recv_pinned);} g_flat_recv_pinned = p; g_flat_recv_pinned_cap = want; g_flat_recv_pinned_allocs++;}
                     }
                     if(g_flat_recv_pinned) {flat_recv = g_flat_recv_pinned; flat_recv_persistent = 2;}
                 }
@@ -6108,8 +6126,11 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         if((split_builds % 20) == 0)
         {
             const double imbal = (split_work_thr_cum > 0.0) ? (split_work_wall_cum / split_work_thr_cum) : 0.0;
-            printf("..LET pack split (rank0, cum s): prep %.2f work_wall %.2f thr_avg %.2f (imbal %.2f) | open_tests=%lld\n",
-                   split_prep_cum, split_work_wall_cum, split_work_thr_cum, imbal, split_open_tests_cum);
+            long long async_declines = 0, async_dev_allocs = 0, async_slot_waits = 0;
+            gpu_let_install_soa_async_diag(&async_declines, &async_dev_allocs, &async_slot_waits);
+            printf("..LET pack split (rank0, cum s): prep %.2f work_wall %.2f thr_avg %.2f (imbal %.2f) | open_tests=%lld | async dec=%lld alloc=%lld swait=%lld palloc=%lld\n",
+                   split_prep_cum, split_work_wall_cum, split_work_thr_cum, imbal, split_open_tests_cum,
+                   async_declines, async_dev_allocs, async_slot_waits, g_flat_recv_pinned_allocs);
             fflush(stdout);
         }
     }
