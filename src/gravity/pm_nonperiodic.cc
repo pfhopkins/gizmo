@@ -57,8 +57,124 @@ static MPI_Datatype MPI_TYPE_PTRDIFF;
 static fftw_real *kernel[2], *rhogrid, *forcegrid, *workspace;
 static fftw_complex *fft_of_kernel[2], *fft_of_rhogrid;
 static d_fftw_real *d_rhogrid, *d_forcegrid, *d_workspace;
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+static fftw_real *tidal_workspace;
+static fftw_real *d_tidal_workspace;
+#endif
 static double pm_nonperiodic_split[6] = {0, 0, 0, 0, 0, 0};
 static long long pm_nonperiodic_split_calls = 0, pm_nonperiodic_gpu_fallbacks = 0;
+extern "C" void gpu_pm_prep_timers_get(double out[6]);
+
+/* These buffers are deliberately outside mymalloc's LIFO arena.  PM force,
+ * potential, and tidal entry points all have different lifetimes for their
+ * temporary lists, while the mesh-sized buffers are reusable across calls. */
+static void *pm_forcegrid_storage = NULL;
+static size_t pm_forcegrid_storage_cap = 0;
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+static void *pm_tidal_storage = NULL;
+static size_t pm_tidal_storage_cap = 0;
+#endif
+static void *pm_localfield_globalindex_storage = NULL;
+static size_t pm_localfield_globalindex_cap = 0;
+static void *pm_localfield_d_data_storage = NULL;
+static size_t pm_localfield_d_data_cap = 0;
+static void *pm_localfield_first_storage = NULL;
+static size_t pm_localfield_first_cap = 0;
+static void *pm_localfield_count_storage = NULL;
+static size_t pm_localfield_count_cap = 0;
+static void *pm_localfield_offset_storage = NULL;
+static size_t pm_localfield_offset_cap = 0;
+static void *pm_localfield_recv_storage = NULL;
+static size_t pm_localfield_recv_cap = 0;
+static constexpr size_t PM_NONPERIODIC_HOST_RETAIN_CAP = 512ULL * 1024ULL * 1024ULL;
+static constexpr size_t PM_NONPERIODIC_HOST_MAX_SINGLE = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+
+static size_t pm_nonperiodic_host_retained_bytes(void)
+{
+  size_t total = pm_forcegrid_storage_cap + pm_localfield_globalindex_cap + pm_localfield_d_data_cap
+               + pm_localfield_first_cap + pm_localfield_count_cap
+               + pm_localfield_offset_cap + pm_localfield_recv_cap;
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+  total += pm_tidal_storage_cap;
+#endif
+  return total;
+}
+
+static bool pm_nonperiodic_reserve_host(void **ptr, size_t *cap, size_t bytes, const char *label)
+{
+  if(bytes == 0) {return true;}
+  if(bytes > PM_NONPERIODIC_HOST_MAX_SINGLE)
+    {
+      char msg[384];
+      snprintf(msg, sizeof(msg), "pm_nonperiodic: %s requires %g MB (cap=%g MB)", label,
+               (double) bytes / (1024.0 * 1024.0),
+               (double) PM_NONPERIODIC_HOST_MAX_SINGLE / (1024.0 * 1024.0));
+      gizmo_request_controlled_stop(90000093, msg, __FILE__, __LINE__, __FUNCTION__);
+      return false;
+    }
+  if(*ptr && *cap >= bytes) {return true;}
+  void *grown = realloc(*ptr, bytes);
+  if(!grown)
+    {
+      char msg[384];
+      snprintf(msg, sizeof(msg), "pm_nonperiodic: %s realloc failed for %g MB", label,
+               (double) bytes / (1024.0 * 1024.0));
+      gizmo_request_controlled_stop(90000093, msg, __FILE__, __LINE__, __FUNCTION__);
+      return false;
+    }
+  *ptr = grown;
+  *cap = bytes;
+  return true;
+}
+
+static bool pm_nonperiodic_reserve_localfield_buffers(long n)
+{
+  int local_ok = 1;
+  if(n < 0 || (uint64_t) n > SIZE_MAX / sizeof(large_array_offset) ||
+     (uint64_t) n > SIZE_MAX / sizeof(d_fftw_real))
+    {
+      gizmo_request_controlled_stop(90000093, "pm_nonperiodic: localfield count overflow",
+                                    __FILE__, __LINE__, __FUNCTION__);
+      local_ok = 0;
+    }
+  else
+    {
+      local_ok = (pm_nonperiodic_reserve_host(&pm_localfield_globalindex_storage, &pm_localfield_globalindex_cap,
+                                              (size_t) n * sizeof(large_array_offset), "localfield_globalindex") &&
+                  pm_nonperiodic_reserve_host(&pm_localfield_d_data_storage, &pm_localfield_d_data_cap,
+                                              (size_t) n * sizeof(d_fftw_real), "localfield_d_data") &&
+                  pm_nonperiodic_reserve_host(&pm_localfield_first_storage, &pm_localfield_first_cap,
+                                              (size_t) NTask * sizeof(int), "localfield_first") &&
+                  pm_nonperiodic_reserve_host(&pm_localfield_count_storage, &pm_localfield_count_cap,
+                                              (size_t) NTask * sizeof(int), "localfield_count") &&
+                  pm_nonperiodic_reserve_host(&pm_localfield_offset_storage, &pm_localfield_offset_cap,
+                                              (size_t) NTask * sizeof(int), "localfield_offset") &&
+                  pm_nonperiodic_reserve_host(&pm_localfield_recv_storage, &pm_localfield_recv_cap,
+                                              (size_t) NTask * sizeof(int), "localfield_recv")) ? 1 : 0;
+    }
+  int global_ok = 0;
+  MPI_Allreduce(&local_ok, &global_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  if(!global_ok)
+    {
+      gizmo_exit_bad_stop_if_requested("pm_nonperiodic:localfield_alloc");
+      return false;
+    }
+  return true;
+}
+
+void pm_init_nonperiodic_free_persistent(void)
+{
+  free(pm_forcegrid_storage); pm_forcegrid_storage = NULL; pm_forcegrid_storage_cap = 0; forcegrid = NULL;
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+  free(pm_tidal_storage); pm_tidal_storage = NULL; pm_tidal_storage_cap = 0; tidal_workspace = NULL;
+#endif
+  free(pm_localfield_globalindex_storage); pm_localfield_globalindex_storage = NULL; pm_localfield_globalindex_cap = 0;
+  free(pm_localfield_d_data_storage); pm_localfield_d_data_storage = NULL; pm_localfield_d_data_cap = 0;
+  free(pm_localfield_first_storage); pm_localfield_first_storage = NULL; pm_localfield_first_cap = 0;
+  free(pm_localfield_count_storage); pm_localfield_count_storage = NULL; pm_localfield_count_cap = 0;
+  free(pm_localfield_offset_storage); pm_localfield_offset_storage = NULL; pm_localfield_offset_cap = 0;
+  free(pm_localfield_recv_storage); pm_localfield_recv_storage = NULL; pm_localfield_recv_cap = 0;
+}
 void pm_nonperiodic_transposeA(fftw_real * field, fftw_real * scratch);
 void pm_nonperiodic_transposeB(fftw_real * field, fftw_real * scratch);
 int pm_nonperiodic_compare_sortindex(const void *a, const void *b);
@@ -71,8 +187,6 @@ static fftw_plan fft_forward_kernel_scalarfield0_plan, fft_forward_kernel_scalar
 #endif
 
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
-static fftw_real *tidal_workspace;
-static fftw_real *d_tidal_workspace;
 static int pm_nonperiodic_potential_valid_grnr = -1;
 #endif
 
@@ -520,32 +634,18 @@ static void pm_nonperiodic_build_and_link_cells(int grnr, int skip_type0, double
       num_field_points = pm_nonperiodic_count_field_points(num_on_grid);
     }
 
-  /* Collective arena preflight for the 6 localfield_* buffers on all ranks (bbox and sort paths). */
-  {
-    const size_t lf_need = gizmo_mymalloc_rounded_size((size_t) num_field_points * sizeof(large_array_offset))
-                         + gizmo_mymalloc_rounded_size((size_t) num_field_points * sizeof(d_fftw_real))
-                         + 4 * gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(int));
-    if(!gizmo_alloc_fits_all_ranks(lf_need, 6))
-      {
-        free(cell_id);
-        free(mark);
-        char pm_oom[384];
-        snprintf(pm_oom, sizeof(pm_oom),
-                 "pm_nonperiodic_build_and_link_cells: localfield arena preflight failed (OOM): "
-                 "num_field_points=%ld, NTask=%d, rounded=%g MB, blocks=6",
-                 num_field_points, NTask, (double) lf_need / (1024.0 * 1024.0));
-        gizmo_request_controlled_stop(90000093, pm_oom, __FILE__, __LINE__, __FUNCTION__);
-        gizmo_exit_bad_stop_if_requested("pm_nonperiodic:localfield_arena");
-      }
-  }
-
-  large_array_offset *lf_gidx = (large_array_offset *) mymalloc("localfield_globalindex",
-                                num_field_points * sizeof(large_array_offset));
-  d_fftw_real *lf_data = (d_fftw_real *) mymalloc("localfield_d_data", num_field_points * sizeof(d_fftw_real));
-  int *lf_first  = (int *) mymalloc("localfield_first", NTask * sizeof(int));
-  int *lf_count  = (int *) mymalloc("localfield_count", NTask * sizeof(int));
-  int *lf_offset = (int *) mymalloc("localfield_offset", NTask * sizeof(int));
-  int *lf_recv   = (int *) mymalloc("localfield_recv", NTask * sizeof(int));
+  if(!pm_nonperiodic_reserve_localfield_buffers(num_field_points))
+    {
+      free(cell_id);
+      free(mark);
+      return;
+    }
+  large_array_offset *lf_gidx = (large_array_offset *) pm_localfield_globalindex_storage;
+  d_fftw_real *lf_data = (d_fftw_real *) pm_localfield_d_data_storage;
+  int *lf_first  = (int *) pm_localfield_first_storage;
+  int *lf_count  = (int *) pm_localfield_count_storage;
+  int *lf_offset = (int *) pm_localfield_offset_storage;
+  int *lf_recv   = (int *) pm_localfield_recv_storage;
 
   if(gpu_mesh)
     {
@@ -2059,6 +2159,12 @@ static void pm_init_nonperiodic_allocate_impl(bool particle_list)
 {
   double bytes_tot = 0;
   size_t bytes;
+  static bool persistent_teardown_registered = false;
+  if(!persistent_teardown_registered)
+    {
+      atexit(pm_init_nonperiodic_free_persistent);
+      persistent_teardown_registered = true;
+    }
 
   /* Caller-side collective OOM preflight (graceful, no MPI_Abort), mirroring pm_init_periodic_allocate.
    * Called from the inherently-collective pmforce_nonperiodic FFT path, so this is all-rank symmetric:
@@ -2066,32 +2172,19 @@ static void pm_init_nonperiodic_allocate_impl(bool particle_list)
    * mymalloc + FFTW-plan deref. On failure, request a soft controlled-stop and drain immediately. The
    * local if(!ptr) backstops below stay as belt-and-suspenders. */
   {
-    size_t b_forcegrid  = maxfftsize * sizeof(d_fftw_real);
     size_t b_part       = particle_list ? (size_t) 8 * NumPart * sizeof(struct part_slab_data) : 0;
     size_t b_sortindex  = particle_list ? (size_t) 8 * NumPart * sizeof(int) : 0;
-    size_t pm_arena_need = gizmo_mymalloc_rounded_size(b_forcegrid)
-                         + (particle_list ? gizmo_mymalloc_rounded_size(b_part)
+    size_t pm_arena_need = (particle_list ? gizmo_mymalloc_rounded_size(b_part)
                                           + gizmo_mymalloc_rounded_size(b_sortindex) : 0);
-    int    pm_arena_blocks = particle_list ? 3 : 1;
-#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
-    size_t b_tidal      = maxfftsize * sizeof(d_fftw_real);
-    pm_arena_need      += gizmo_mymalloc_rounded_size(b_tidal);
-    pm_arena_blocks    += 1;
-#endif
+    int    pm_arena_blocks = particle_list ? 2 : 0;
     if(!gizmo_alloc_fits_all_ranks(pm_arena_need, pm_arena_blocks))
       {
         char pm_oom[512];
         snprintf(pm_oom, sizeof(pm_oom),
                  "pm_init_nonperiodic_allocate: PM per-force arena preflight failed (OOM): "
-                 "forcegrid=%g MB, part=%g MB, part_sortindex=%g MB"
-#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
-                 ", tidal_workspace=%g MB"
-#endif
+                 "part=%g MB, part_sortindex=%g MB"
                  ", total rounded=%g MB, blocks=%d",
-                 b_forcegrid / (1024.0 * 1024.0), b_part / (1024.0 * 1024.0), b_sortindex / (1024.0 * 1024.0),
-#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
-                 b_tidal / (1024.0 * 1024.0),
-#endif
+                 b_part / (1024.0 * 1024.0), b_sortindex / (1024.0 * 1024.0),
                  (double) pm_arena_need / (1024.0 * 1024.0), pm_arena_blocks);
         gizmo_request_controlled_stop(90000093, pm_oom, __FILE__, __LINE__, __FUNCTION__);
         gizmo_exit_bad_stop_if_requested("pm_init_nonperiodic_allocate");
@@ -2099,12 +2192,21 @@ static void pm_init_nonperiodic_allocate_impl(bool particle_list)
       }
   }
 
-  if(!(forcegrid = (fftw_real *) mymalloc("forcegrid", bytes = maxfftsize * sizeof(d_fftw_real))))
+  bytes = maxfftsize * sizeof(d_fftw_real);
+  int host_grid_ok = pm_nonperiodic_reserve_host(&pm_forcegrid_storage, &pm_forcegrid_storage_cap, bytes, "forcegrid") ? 1 : 0;
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+  if(host_grid_ok)
+    host_grid_ok = pm_nonperiodic_reserve_host(&pm_tidal_storage, &pm_tidal_storage_cap, bytes, "tidal_workspace") ? 1 : 0;
+#endif
+  int host_grid_all_ok = 0;
+  MPI_Allreduce(&host_grid_ok, &host_grid_all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  if(!host_grid_all_ok)
     {
-      printf("failed to allocate memory for `FFT-forcegrid' (%g MB).\n", bytes / (1024.0 * 1024.0));
-      endrun(1);
+      gizmo_exit_bad_stop_if_requested("pm_init_nonperiodic_allocate:host_grid");
+      return;
     }
-  bytes_tot += bytes;
+  forcegrid = (fftw_real *) pm_forcegrid_storage;
+  bytes_tot += (pm_forcegrid_storage_cap == bytes) ? bytes : 0;
 
   part = NULL;
   part_sortindex = NULL;
@@ -2127,11 +2229,7 @@ static void pm_init_nonperiodic_allocate_impl(bool particle_list)
     }
 
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
-  if(!(tidal_workspace = (fftw_real *) mymalloc("tidal_workspace", bytes = maxfftsize * sizeof(d_fftw_real))))
-    {
-      printf("failed to allocate memory for `FFT-tidal_workspace' (%g MB).\n", bytes / (1024.0 * 1024.0));
-      endrun(1);
-    }
+  tidal_workspace = (fftw_real *) pm_tidal_storage;
 #endif
 
   if(ThisTask == 0)
@@ -2158,12 +2256,17 @@ void pm_init_nonperiodic_allocate(void) {pm_init_nonperiodic_allocate_impl(true)
 void pm_init_nonperiodic_free(void)
 {
   /* deallocate memory */
-#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
-  myfree(tidal_workspace);
-#endif
   if(part_sortindex) {myfree(part_sortindex);}
   if(part) {myfree(part);}
-  myfree(forcegrid);
+  if(pm_nonperiodic_host_retained_bytes() > PM_NONPERIODIC_HOST_RETAIN_CAP)
+    {
+      pm_init_nonperiodic_free_persistent();
+      return;
+    }
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+  tidal_workspace = (fftw_real *) pm_tidal_storage;
+#endif
+  forcegrid = (fftw_real *) pm_forcegrid_storage;
 }
 
 
@@ -2818,13 +2921,7 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
       pm_trans_t += my_second() - pm_phase_t;
       pm_nonperiodic_p2p_plan_free(&p2p_plan);
 
-      /* free locallist */
-      myfree(localfield_recv);
-      myfree(localfield_offset);
-      myfree(localfield_count);
-      myfree(localfield_first);
-      myfree(localfield_d_data);
-      myfree(localfield_globalindex);
+      /* local-field buffers are retained outside mymalloc and reused next call. */
 #ifdef DM_SCALARFIELD_SCREENING
     }
 #endif
@@ -2842,9 +2939,20 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
   pm_nonperiodic_split[5] += pm_read_t;
   pm_nonperiodic_split_calls++;
   if(ThisTask == 0 && (pm_nonperiodic_split_calls % 10) == 0)
-    printf("..pm_nonper split (rank0, cum s, calls=%lld): prep=%.2f exch=%.2f fft=%.2f k=%.2f trans=%.2f read=%.2f gpu_fb=%lld\n",
+    {
+      double prep_phase[6] = {0, 0, 0, 0, 0, 0};
+      gpu_pm_prep_timers_get(prep_phase);
+      int omp_max = 1;
+#ifdef _OPENMP
+      omp_max = omp_get_max_threads();
+#endif
+      printf("..pm_nonper split (rank0, cum s, calls=%lld): prep=%.2f exch=%.2f fft=%.2f k=%.2f trans=%.2f read=%.2f gpu_fb=%lld\n",
            pm_nonperiodic_split_calls, pm_nonperiodic_split[0], pm_nonperiodic_split[1], pm_nonperiodic_split[2],
            pm_nonperiodic_split[3], pm_nonperiodic_split[4], pm_nonperiodic_split[5], pm_nonperiodic_gpu_fallbacks);
+      printf("..pm_prep split (rank0, cum s, calls=%lld): ext=%.2f dep=%.2f sort=%.2f d2h=%.2f exp=%.2f alloc=%.2f | fft_thr=%d omp_max=%d grid=%d fftsz=%lld\n",
+             pm_nonperiodic_split_calls, prep_phase[0], prep_phase[1], prep_phase[2], prep_phase[3],
+             prep_phase[4], prep_phase[5], omp_max, omp_max, GRID, (long long) fftsize);
+    }
   return 0;
 }
 
@@ -3262,14 +3370,6 @@ int pmpotential_nonperiodic(int grnr)
 
   pm_nonperiodic_p2p_plan_free(&p2p_plan);
 
-  /* free locallist */
-  myfree(localfield_recv);
-  myfree(localfield_offset);
-  myfree(localfield_count);
-  myfree(localfield_first);
-  myfree(localfield_d_data);
-  myfree(localfield_globalindex);
-
   pm_init_nonperiodic_free();
 
   if(ThisTask == 0)
@@ -3621,13 +3721,7 @@ int pmtidaltensor_nonperiodic_diff(int grnr)
 
       pm_nonperiodic_p2p_plan_free(&p2p_plan);
 
-      /* free locallist */
-      myfree(localfield_recv);
-      myfree(localfield_offset);
-      myfree(localfield_count);
-      myfree(localfield_first);
-      myfree(localfield_d_data);
-      myfree(localfield_globalindex);
+      /* local-field buffers are retained outside mymalloc and reused next call. */
 #ifdef DM_SCALARFIELD_SCREENING
     }
 #endif
@@ -3762,15 +3856,15 @@ int pmtidaltensor_nonperiodic_fourier(int grnr, int component)
   /* determine the number of unique field points */
   num_field_points = pm_nonperiodic_count_field_points(num_on_grid);
 
-  /* allocate the local field */
-  localfield_globalindex =
-    (large_array_offset *) mymalloc("localfield_globalindex", num_field_points * sizeof(large_array_offset));
-  localfield_d_data = (d_fftw_real *) mymalloc("localfield_d_data", num_field_points * sizeof(d_fftw_real));
+  /* Allocate/reuse the local field outside mymalloc's LIFO arena. */
+  if(!pm_nonperiodic_reserve_localfield_buffers(num_field_points)) {pm_init_nonperiodic_free(); return 1;}
+  localfield_globalindex = (large_array_offset *) pm_localfield_globalindex_storage;
+  localfield_d_data = (d_fftw_real *) pm_localfield_d_data_storage;
   localfield_data = (fftw_real *) localfield_d_data;
-  localfield_first = (int *) mymalloc("localfield_first", NTask * sizeof(int));
-  localfield_count = (int *) mymalloc("localfield_count", NTask * sizeof(int));
-  localfield_offset = (int *) mymalloc("localfield_offset", NTask * sizeof(int));
-  localfield_recv = (int *) mymalloc("localfield_recv", NTask * sizeof(int));   /* what each rank sends this one */
+  localfield_first = (int *) pm_localfield_first_storage;
+  localfield_count = (int *) pm_localfield_count_storage;
+  localfield_offset = (int *) pm_localfield_offset_storage;
+  localfield_recv = (int *) pm_localfield_recv_storage;   /* what each rank sends this one */
 
 
 
@@ -4079,14 +4173,6 @@ int pmtidaltensor_nonperiodic_fourier(int grnr, int component)
 
 	}
     }
-
-  /* free locallist */
-  myfree(localfield_recv);
-  myfree(localfield_offset);
-  myfree(localfield_count);
-  myfree(localfield_first);
-  myfree(localfield_d_data);
-  myfree(localfield_globalindex);
 
   pm_init_nonperiodic_free();
   PRINT_STATUS(" ..done PM-Tidaltensor (component=%d)", component);

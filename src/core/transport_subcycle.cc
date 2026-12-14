@@ -546,6 +546,7 @@ void transport_subcycle_finish_topology(void)
     g_tsub_topo_diag.finish += timediff(finish_start, my_second());
     transport_subcycle_topo_diag_print();
     ghost_refresh_stride_plan_print_diag(g_tsub_diag_topo_calls, g_tsub_diag_topo_smooth_rounds);
+    ghost_refresh_stride_plan_report_balance_window();
 }
 
 /* ======================================================================================== */
@@ -1901,7 +1902,6 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
 #endif
     }
     if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
-    ghost_refresh_stride_plan_report_balance_window();
 #if defined(HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN) || defined(TRANSPORT_GRADIENTS_DIRECT_FASTPATH)
     if(transport_sub == 0) {transport_substep_cache_acquire();}
 #endif

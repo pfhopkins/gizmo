@@ -1640,9 +1640,10 @@ struct GpuPmPool {
 };
 
 static GpuPmPool g_pm_pool;
-static constexpr size_t GIZMO_PM_DEV_WORK_RETAIN_CAP  = 256ULL * 1024ULL * 1024ULL;
-static constexpr size_t GIZMO_PM_DEV_FIELD_RETAIN_CAP = 64ULL  * 1024ULL * 1024ULL;
-static constexpr size_t GIZMO_PM_HOST_RETAIN_CAP      = 64ULL  * 1024ULL * 1024ULL;
+static constexpr size_t GIZMO_PM_DEV_WORK_RETAIN_CAP  = 384ULL * 1024ULL * 1024ULL;
+static constexpr size_t GIZMO_PM_DEV_FIELD_RETAIN_CAP = 128ULL * 1024ULL * 1024ULL;
+static constexpr size_t GIZMO_PM_HOST_RETAIN_CAP      = 128ULL * 1024ULL * 1024ULL;
+static double g_pm_prep_phase[6] = {0, 0, 0, 0, 0, 0}; /* ext, dep, sort, d2h, exp, alloc */
 
 static inline size_t pm_align16(size_t n) {return (n + 15ULL) & ~15ULL;}
 
@@ -1989,6 +1990,11 @@ static int pm_sparse_build_mesh(const PmMeshGeometry &geom, const particle_data 
 
 } // namespace
 
+extern "C" void gpu_pm_prep_timers_get(double out[6])
+{
+    for(int i = 0; i < 6; ++i) {out[i] = g_pm_prep_phase[i];}
+}
+
 extern "C" int gpu_pm_pool_trim_if_idle(void)
 {
     if(g_pm_pool.in_use) {return 0;}
@@ -2116,6 +2122,7 @@ GpuPmMesh *gpu_pm_mesh_prepare(int grid, int grnr, double scale, int components)
     }
     const particle_data *pp = P;
     try {
+        const double ext_start = my_second();
         int extent[8];
         Kokkos::parallel_reduce("gpu_pm_cell_extent", Kokkos::RangePolicy<PmExec>(0, NumPart),
                                 PmCellExtent{8, geom, pp}, PmHostView<int>(extent, 8));
@@ -2141,11 +2148,14 @@ GpuPmMesh *gpu_pm_mesh_prepare(int grid, int grnr, double scale, int components)
         }
         /* Keep normal ranks in fast dense mode up to 8M cells, but route tiny-N wide-bbox ranks to sparse mode. */
         if(dense_fits && volume > 262144LL && volume > 64LL * (long long) n_valid) {dense_fits = false;}
+        g_pm_prep_phase[0] += my_second() - ext_start;
 
         int count = 0;
         uint64_t *gidx_dev = nullptr;
         fftw_real *compact = nullptr;
 
+        const double dep_start = my_second();
+        double sort_dt = 0.0;
         if(dense_fits) {
             const int nmesh = (int) volume;
             size_t work_bytes = 0, field_bound = 0, need_new = 0;
@@ -2324,17 +2334,23 @@ GpuPmMesh *gpu_pm_mesh_prepare(int grid, int grnr, double scale, int components)
 
             double *rho = nullptr;
             if(use_u32_key) {
+                const double sort_start = my_second();
                 count = pm_sparse_build_mesh_packed64(
                     geom, pp, n_valid, valid_pid, sparse_cmap,
                     reinterpret_cast<uint64_t *>(base + off_pa),
                     reinterpret_cast<uint64_t *>(base + off_pb),
                     &gidx_dev, &rho);
+                sort_dt = my_second() - sort_start;
+                g_pm_prep_phase[2] += sort_dt;
             } else {
+                const double sort_start = my_second();
                 count = pm_sparse_build_mesh<uint64_t>(
                     geom, pp, NumPart, n_valid, valid_pid, sparse_cmap,
                     reinterpret_cast<PmSparsePair<uint64_t> *>(base + off_pa),
                     reinterpret_cast<PmSparsePair<uint64_t> *>(base + off_pb),
                     hist, &gidx_dev, &rho);
+                sort_dt = my_second() - sort_start;
+                g_pm_prep_phase[2] += sort_dt;
             }
             if(gizmo_gpu_check_last_error("gpu_pm_sparse_deposit", n_valid) || count <= 0) {return nullptr;}
             size_t field_bytes = 0;
@@ -2350,20 +2366,24 @@ GpuPmMesh *gpu_pm_mesh_prepare(int grid, int grnr, double scale, int components)
             mesh->n_valid = n_valid;
             mesh->sparse_mode = true;
         }
+        g_pm_prep_phase[1] += (my_second() - dep_start) - sort_dt;
 
         const size_t idx_bytes = (size_t) count * sizeof(uint64_t);
         const size_t rho_bytes = (size_t) count * sizeof(fftw_real);
+        const double alloc_start = my_second();
         mesh->host_idx = static_cast<uint64_t *>(
             pm_acquire_host_buf(mesh->uses_pool, g_pm_pool.host_idx, g_pm_pool.host_idx_cap, g_pm_pool.host_idx_pinned,
                                 idx_bytes, "pm_cic_hidx", mesh->owns_host_idx, mesh->host_idx_pinned));
         mesh->host_rho = static_cast<fftw_real *>(
             pm_acquire_host_buf(mesh->uses_pool, g_pm_pool.host_rho, g_pm_pool.host_rho_cap, g_pm_pool.host_rho_pinned,
                                 rho_bytes, "pm_cic_hrho", mesh->owns_host_rho, mesh->host_rho_pinned));
+        g_pm_prep_phase[5] += my_second() - alloc_start;
         if(!mesh->host_idx || !mesh->host_rho) {
             scan_recover("gpu_pm_host_alloc_fail");
             return nullptr;
         }
 
+        const double d2h_start = my_second();
         if(mesh->host_idx_pinned && mesh->host_rho_pinned) {
             const PmExec exec;
             Kokkos::deep_copy(exec, PmHostView<uint64_t>(mesh->host_idx, (size_t) count),
@@ -2378,6 +2398,7 @@ GpuPmMesh *gpu_pm_mesh_prepare(int grid, int grnr, double scale, int components)
             if(!gizmo_gpu_copy_from_device_staged(mesh->host_idx, gidx_dev, idx_bytes) ||
                !gizmo_gpu_copy_from_device_staged(mesh->host_rho, compact, rho_bytes)) {return nullptr;}
         }
+        g_pm_prep_phase[3] += my_second() - d2h_start;
         mesh->geom = geom;
         mesh->count = count;
     } catch(...) {
@@ -2392,6 +2413,7 @@ int gpu_pm_mesh_count(const GpuPmMesh *mesh) {return mesh->count;}
 void gpu_pm_mesh_export(const GpuPmMesh *mesh, void *indices, size_t index_bytes, void *density,
                         const int *slab_to_task, int *first, int *count)
 {
+    const double export_start = my_second();
     const PmMeshGeometry &g = mesh->geom;
     const int n = mesh->count;
     const uint64_t *hidx = mesh->host_idx;
@@ -2436,6 +2458,7 @@ void gpu_pm_mesh_export(const GpuPmMesh *mesh, void *indices, size_t index_bytes
         count[task] += (hi - lo);
         lo = hi;
     }
+    g_pm_prep_phase[4] += my_second() - export_start;
 }
 
 void gpu_pm_mesh_readout(const GpuPmMesh *mesh, const void *field, int ncomp, int first_component,

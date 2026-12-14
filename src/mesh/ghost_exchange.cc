@@ -3653,15 +3653,15 @@ static double ghost_refresh_stride_plan_wait_cum_s_impl(void)
 static void ghost_refresh_stride_plan_report_balance_window_impl(void)
 {
     g_tsub_balance_global_calls++;
-    if((g_tsub_balance_global_calls % 500ULL) != 0ULL) {return;}
+    if((g_tsub_balance_global_calls % 100ULL) != 0ULL) {return;}
 
-    const unsigned long long local_counts[4] = {
+    const unsigned long long local_counts[5] = {
         g_tsub_balance_n_act, g_tsub_balance_b_rows,
-        g_tsub_balance_n_rows, g_tsub_balance_d_rows};
-    unsigned long long sum_counts[4] = {0, 0, 0, 0};
-    unsigned long long max_counts[4] = {0, 0, 0, 0};
-    MPI_Allreduce(local_counts, sum_counts, 4, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(local_counts, max_counts, 4, MPI_UNSIGNED_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+        g_tsub_balance_n_rows, g_tsub_balance_d_rows, g_tsub_balance_calls};
+    unsigned long long sum_counts[5] = {0, 0, 0, 0, 0};
+    unsigned long long max_counts[5] = {0, 0, 0, 0, 0};
+    MPI_Allreduce(local_counts, sum_counts, 5, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(local_counts, max_counts, 5, MPI_UNSIGNED_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
 
     const double local_times[2] = {
         g_tsub_balance_halo_s,
@@ -3678,10 +3678,11 @@ static void ghost_refresh_stride_plan_report_balance_window_impl(void)
     MPI_Allreduce(&halo_loc, &halo_maxloc, 1, MPI_DOUBLE_INT, MPI_MAXLOC, MPI_COMM_WORLD);
     MPI_Allreduce(&wait_loc, &wait_maxloc, 1, MPI_DOUBLE_INT, MPI_MAXLOC, MPI_COMM_WORLD);
 
-    const double calls = 500.0;
     const double ntasks = (double)(NTask > 0 ? NTask : 1);
-    if(ThisTask == 0) {
-        printf("..tsub_balance (win=500): n_act max/mean=%.0f/%.0f (%.2fx) | B=%.0f/%.0f N=%.0f/%.0f D=%.0f/%.0f | halo_ms=%.2f/%.2f (r%d) | wait_ms=%.2f/%.2f (r%d)\n",
+    const double calls = (max_counts[4] > 0) ? (double)max_counts[4] : 1.0;
+    if(ThisTask == 0 && max_counts[4] > 0) {
+        printf("..tsub_balance (win=%llu): n_act max/mean=%.0f/%.0f (%.2fx) | B=%.0f/%.0f N=%.0f/%.0f D=%.0f/%.0f | halo_ms=%.2f/%.2f (r%d) | wait_ms=%.2f/%.2f (r%d)\n",
+               max_counts[4],
                (double)max_counts[0] / calls,
                (double)sum_counts[0] / calls / ntasks,
                sum_counts[0] > 0 ? (double)max_counts[0] * ntasks / (double)sum_counts[0] : 0.,
