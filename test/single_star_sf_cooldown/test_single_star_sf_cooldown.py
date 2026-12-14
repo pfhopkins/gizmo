@@ -74,16 +74,15 @@ def results(outdir, time_max):
     return snaps, rows.reshape(-1, 12)
 
 
-def continue_run(params, outdir, flag):
-    """Continue the stopped run to RESTART_TIMEMAX in a copy of its output: from its restart files (1) or last snapshot (2)."""
+def continue_run(name, outdir, flag, overrides):
+    """Continue a stopped run in a copy of its output, from its restart files (1) or last snapshot (2), with parameter overrides."""
     copy = outdir.parent / f"{outdir.name}_restartflag{flag}"
     if environ.get("GIZMO_TEST_SKIP_BUILD_RUN"):
         return copy
     if copy.exists():
         rmtree(copy)
     copytree(outdir, copy)
-    name = f"{TEST_NAME}_restart"
-    pfile = write_params_with_overrides(str(TEST_DIR / f"{name}.params"), {"TimeMax": RESTART_TIMEMAX, "OutputDir": str(copy)})
+    pfile = write_params_with_overrides(str(TEST_DIR / f"{name}.params"), {**overrides, "OutputDir": str(copy)})
     cmd = mpi_launch_command(default_mpi_ranks(), default_omp_threads()) + ["./GIZMO", pfile, str(flag)]
     cmd += [str(RESTART_STEP)] if flag == 2 else []  # snapshot_032 is the one at the stop time
     environ["OMP_NUM_THREADS"] = str(default_omp_threads())
@@ -98,12 +97,12 @@ def total_mass(snap):
         return sum(f[f"PartType{t}/Masses"][()].sum() for t in (0, 4) if f"PartType{t}" in f)
 
 
-def replay(params, snaps, rows, time_max, reset_after=None):
+def replay(params, snaps, rows, time_max, reset_after=None, switch=None):
     """Replay the cool-down of every cell from its events (a birth in it, or a loss of mass between the snapshots around a
     step) on its own steps. Fine steps n tau, tau = TimeBetSnapshot; snapshot n sits at (n + 1/2) tau and gives the step
     each cell is on; a cell forms stars at n tau if that ends its step. A cell gone at snapshot n merged, before the star
     formation of step n, into the cell that gained mass at the pair's centre of mass. reset_after: every cool-down is cleared after
-    that step (a start from a snapshot). Cells whose cool-down steps the outputs cannot fix are left out from then on."""
+    that step (a start from a snapshot). switch = (step, overrides): parameters changed after that step (a restart). Cells whose cool-down steps the outputs cannot fix are left out from then on."""
     tau = float(params["TimeBetSnapshot"])
     n_cells, n_steps = N_SIDE ** 3 + 1, int(round(time_max / tau))
     steps = rows[:, 0] / tau
@@ -131,8 +130,13 @@ def replay(params, snaps, rows, time_max, reset_after=None):
         "a step is not a power-of-two multiple of the snapshot spacing"
 
     rho_thresh = float(params["CritPhysDensity"]) * PROTONMASS_CGS / UNIT_DENSITY_CGS
-    rho_cut = float(params["nHcutoffSF"]) * PROTONMASS_CGS / (HYDROGEN_MASSFRAC * UNIT_DENSITY_CGS)
-    t_cool = lambda r: float(params["SFCooldownFreeFallFraction"]) * np.sqrt(3 * np.pi / (32 * G_CODE * r))
+    def set_params(p):
+        nonlocal rho_cut, frac
+        rho_cut = float(p["nHcutoffSF"]) * PROTONMASS_CGS / (HYDROGEN_MASSFRAC * UNIT_DENSITY_CGS)
+        frac = float(p["SFCooldownFreeFallFraction"])
+    rho_cut = frac = None
+    set_params(params)
+    t_cool = lambda r: frac * np.sqrt(3 * np.pi / (32 * G_CODE * r))
     c = dict.fromkeys(["held_below_cut", "after_event", "frozen_only", "cut_in_cooldown", "merged_one_armed", "merged_held",
                        "merged_after", "long_donor_events", "long_held", "long_after"], 0)
     held_evals = set()  # (step, ID) of sure cells held at their evaluation
@@ -140,6 +144,8 @@ def replay(params, snaps, rows, time_max, reset_after=None):
     block, unsure, had_event = (np.zeros(n_cells, bool) for _ in range(3))
     merged, long_donor = np.zeros(n_cells, bool), np.zeros(n_cells, bool)  # since its last event: a one-armed merge; a donor event off its steps
     for n in range(1, n_steps):
+        if switch is not None and n == switch[0] + 1:
+            set_params({**params, **switch[1]})
         if reset_after is not None and n == reset_after + 1:
             for a in (cd, cdf):
                 a[:] = 0
@@ -239,18 +245,16 @@ def test_single_star_sf_cooldown(problem):
     if problem == "merge":
         assert c["merged_held"] == 0, f"{c['merged_held']} births in merged cells in a step the carried cool-down holds"
         assert c["merged_one_armed"] >= 30, f"only {c['merged_one_armed']} merges with one cool-down armed"
-        assert c["merged_after"] >= 10, f"only {c['merged_after']} births in merged cells after the carried cool-down"
     elif problem == "bins":
         assert c["long_donor_events"] >= 20, f"only {c['long_donor_events']} donor events on a longer step than the parent's"
         assert c["long_held"] == 0, f"{c['long_held']} births in donors on a longer step in a step their cool-down holds"
-        assert c["long_after"] >= 5, f"only {c['long_after']} births in donors on a longer step after their cool-down"
 
 
 def test_single_star_sf_cooldown_restart():
     params, outdir = run("restart")
     snaps, rows = results(outdir, float(params["TimeMax"]))
     for flag in (1, 2):
-        snaps, rows = results(continue_run(params, outdir, flag), RESTART_TIMEMAX)
+        snaps, rows = results(continue_run(f"{TEST_NAME}_restart", outdir, flag, {"TimeMax": RESTART_TIMEMAX}), RESTART_TIMEMAX)
         dm = total_mass(snaps[-1]) / (CELL_MASS * N_SIDE ** 3) - 1
         assert abs(dm) < 1e-10, f"RestartFlag {flag}: gas + star mass changed by {dm:.3g}"
         kept, held_kept = replay(params, snaps, rows, RESTART_TIMEMAX)
@@ -265,3 +269,26 @@ def test_single_star_sf_cooldown_restart():
             assert reset["held_below_cut"] == 0, f"RestartFlag 2: {reset['held_below_cut']} births in steps a cool-down holds"
             assert kept["held_below_cut"] >= 10, (f"RestartFlag 2: only {kept['held_below_cut']} births in steps a cool-down from "
                                                   f"before the restart would hold: the cool-down must reset")
+
+
+QUIET = {"nHcutoffSF": "1e9", "SfEffPerFreeFall": "0.2", "SFCooldownFreeFallFraction": "0.0015"}  # star formation sparse, no cut
+
+
+@pytest.mark.parametrize("problem", ["merge", "bins"])
+def test_single_star_sf_cooldown_quiet(problem):
+    """merge or bins to half-way, continued from its restart files with sparse star formation: the cells followed from the active
+    half (merged with one part armed; donors on a longer step) are no longer armed again by their neighbours, reach the end of
+    their cool-down and form."""
+    params, outdir = run(f"{problem}_quiet", MERGE_FLAGS if problem == "merge" else ())
+    stop = float(params["TimeMax"])
+    results(outdir, stop)
+    snaps, rows = results(continue_run(f"{TEST_NAME}_{problem}_quiet", outdir, 1, {**QUIET, "TimeMax": RESTART_TIMEMAX}), RESTART_TIMEMAX)
+    dm = total_mass(snaps[-1]) / (CELL_MASS * N_SIDE ** 3) - 1
+    assert abs(dm) < 1e-10, f"{problem} quiet: gas + star mass changed by {dm:.3g}"
+    c, _ = replay(params, snaps, rows, RESTART_TIMEMAX, switch=(int(round(stop / float(params["TimeBetSnapshot"]))), QUIET))
+    print(f"RESULT {problem} quiet: births {len(rows)}, " + ", ".join(f"{k} {v}" for k, v in c.items()))
+    assert c["held_below_cut"] == 0, f"{problem} quiet: {c['held_below_cut']} stars formed by the Jeans-mass path in a step the cool-down holds"
+    if problem == "merge":
+        assert c["merged_after"] >= 10, f"only {c['merged_after']} births in merged cells after the carried cool-down"
+    else:
+        assert c["long_after"] >= 5, f"only {c['long_after']} births in donors on a longer step after their cool-down"
