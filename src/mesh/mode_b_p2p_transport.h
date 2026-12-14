@@ -59,6 +59,7 @@
 #define MODE_B_P2P_TRANSPORT_H
 
 #include <mpi.h>
+#include <algorithm>
 #include <vector>
 #include <cstddef>
 #include <type_traits>
@@ -223,6 +224,7 @@ class ModeBBoundedExchange {
                   "TQuery must be trivially copyable for byte-level MPI transfer");
     static_assert(std::is_trivially_copyable<TReply>::value,
                   "TReply must be trivially copyable for byte-level MPI transfer");
+    static constexpr size_t kRetainedReplyBytes = 64u * 1024u * 1024u;
 
     BoundedPeerExchangeCore core;   /* declared first: the count references below bind to it */
 
@@ -261,30 +263,38 @@ private:
                     double *dt_count_exch)
     {
         const int nt = NTask;
-        recv_replies.assign(nt, std::vector<TReply>{});
+        (void) core.reserve(nt);
+        recv_replies.resize(nt);
+        for(std::vector<TReply>& replies : recv_replies) {replies.clear();}
         held_reply_bufs.clear();
+        held_reply_bufs.reserve((size_t) (nt > 0 ? nt : 1));
         if(nt <= 1) {
-            core.sent_counts.assign(nt, 0);
-            core.recv_counts.assign(nt, 0);
+            core.sent_counts.resize(nt);
+            core.recv_counts.resize(nt);
+            std::fill(core.sent_counts.begin(), core.sent_counts.end(), 0);
+            std::fill(core.recv_counts.begin(), core.recv_counts.end(), 0);
             if(any_more_rounds_out) {*any_more_rounds_out = my_more_rounds ? 1 : 0;}
             return;
         }
-        std::vector<int> counts(nt, 0);
-        std::vector<const void *> send_ptr(nt, nullptr);
-        std::vector<void *> recv_ptr(nt, nullptr);
+        counts_scratch.resize(nt);
+        send_ptr_scratch.resize(nt);
+        recv_ptr_scratch.resize(nt);
+        std::fill(counts_scratch.begin(), counts_scratch.end(), 0);
+        std::fill(send_ptr_scratch.begin(), send_ptr_scratch.end(), nullptr);
+        std::fill(recv_ptr_scratch.begin(), recv_ptr_scratch.end(), nullptr);
         for(int p = 0; p < nt; p++) {
             if(p == ThisTask) continue;
-            counts[p] = (int)queries_per_peer[p].size();
-            send_ptr[p] = queries_per_peer[p].data();
+            counts_scratch[p] = (int)queries_per_peer[p].size();
+            send_ptr_scratch[p] = queries_per_peer[p].data();
         }
-        core.exchange_counts(counts.data(), dt_count_exch, my_more_rounds, any_more_rounds_out);
-        core.post_query_sends(send_ptr.data(), sizeof(TQuery));
+        core.exchange_counts(counts_scratch.data(), dt_count_exch, my_more_rounds, any_more_rounds_out);
+        core.post_query_sends(send_ptr_scratch.data(), sizeof(TQuery));
         for(int p = 0; p < nt; p++) {
             if(p == ThisTask || core.sent_counts[p] <= 0) continue;
             recv_replies[p].resize(core.sent_counts[p]);
-            recv_ptr[p] = recv_replies[p].data();
+            recv_ptr_scratch[p] = recv_replies[p].data();
         }
-        core.post_reply_recvs(recv_ptr.data(), sizeof(TReply));
+        core.post_reply_recvs(recv_ptr_scratch.data(), sizeof(TReply));
     }
 
 public:
@@ -299,12 +309,12 @@ public:
         group_queries.clear();
         if(!core.select_group(budget_bytes, sizeof(TQuery), sizeof(TReply), group_peers)) {return false;}
         group_queries.resize(group_peers.size());
-        std::vector<void *> dst(group_peers.size());
+        group_dst_scratch.resize(group_peers.size());
         for(size_t i = 0; i < group_peers.size(); i++) {
             group_queries[i].resize(core.recv_counts[group_peers[i]]);
-            dst[i] = group_queries[i].data();
+            group_dst_scratch[i] = group_queries[i].data();
         }
-        core.receive_group(group_peers, dst.data(), sizeof(TQuery), dt_query_recv_wait);
+        core.receive_group(group_peers, group_dst_scratch.data(), sizeof(TQuery), dt_query_recv_wait);
         return true;
     }
 
@@ -317,7 +327,7 @@ public:
     void send_group_replies(const std::vector<int>& group_peers,
                             std::vector<std::vector<TReply>>&& replies_for_group)
     {
-        std::vector<const void *> src(group_peers.size());
+        group_src_scratch.resize(group_peers.size());
         for(size_t i = 0; i < group_peers.size(); i++) {
             if(replies_for_group[i].size() != (size_t)core.recv_counts[group_peers[i]]) {
                 bounded_peer_exchange_reply_count_mismatch(group_peers[i], replies_for_group[i].size(),
@@ -325,9 +335,9 @@ public:
             }
             /* Hold the buffer (its heap block survives the move) BEFORE the Isend reads it. */
             held_reply_bufs.push_back(std::move(replies_for_group[i]));
-            src[i] = held_reply_bufs.back().data();
+            group_src_scratch[i] = held_reply_bufs.back().data();
         }
-        (void)core.send_group_replies(group_peers, src.data(), sizeof(TReply));
+        (void)core.send_group_replies(group_peers, group_src_scratch.data(), sizeof(TReply));
     }
 
     /* Non-blocking MPI progress nudge on in-flight sends/receives. */
@@ -337,6 +347,11 @@ public:
     std::vector<std::vector<TReply>> finish(double *dt_reply_finish_wait = nullptr)
     {
         core.finish(sizeof(TReply), dt_reply_finish_wait);
+        for(std::vector<TReply>& replies : held_reply_bufs) {
+            if(replies.capacity() > kRetainedReplyBytes / sizeof(TReply)) {
+                std::vector<TReply>().swap(replies);
+            }
+        }
         held_reply_bufs.clear();   /* reply sends drained -- buffers free */
         return std::move(recv_replies);
     }
@@ -344,6 +359,11 @@ public:
 private:
     std::vector<std::vector<TReply>> recv_replies;
     std::vector<std::vector<TReply>> held_reply_bufs;   /* keep-alive for the reply Isends */
+    std::vector<int> counts_scratch;
+    std::vector<const void *> send_ptr_scratch;
+    std::vector<void *> recv_ptr_scratch;
+    std::vector<void *> group_dst_scratch;
+    std::vector<const void *> group_src_scratch;
 };
 
 #endif /* MODE_B_P2P_TRANSPORT_H */

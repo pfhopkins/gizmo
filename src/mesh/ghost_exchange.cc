@@ -2608,11 +2608,12 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
     const integertime ti_now_cert = All.Ti_Current;
     int any_behind = 0;
     const bool skip_ti_cert = (gizmo_full_drift_ti() == ti_now_cert);
-    const bool try_gpu_ti_cert = (!skip_ti_cert
-        && gizmo_particle_storage_device_reads_in_place() != 0
+    const bool discrete_hbm = (gizmo_particle_storage_device_reads_in_place() != 0
         && gizmo_gpu_is_host_backend() == 0
-        && gizmo_gpu_memory_is_host_coherent() == 0
-        && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long)total_send));
+        && gizmo_gpu_memory_is_host_coherent() == 0);
+    const bool try_gpu_ti_cert = (!skip_ti_cert && discrete_hbm
+        && (total_send >= 128
+            || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long)total_send)));
     if(skip_ti_cert || try_gpu_ti_cert) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)total_send))
@@ -2663,12 +2664,49 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
     }
     int unpacked_on_device = 0;
     int *recv_home_idx = (int *) malloc((total_recv > 0 ? total_recv : 1) * sizeof(int));
+
+    /* Keep the home-index exchange separate from the payload tag used by
+     * gizmo_mpi_alltoallv_p2p (321).  Tags 326--329 are reserved for the
+     * non-periodic halo, leaving 330 private to this exchange.  Using MPI_INT
+     * guarantees every int count fits without overflow and all ranks take the
+     * exact same collective path with zero risk of asymmetric tag mismatch. */
+    static constexpr int GX_HOME_IDX_MPI_TAG = 330;
+    static std::vector<MPI_Request> home_idx_reqs;
+    bool home_idx_exchange_overlapped = false;
+    if(!piggyback_import_home && NTask > 1) {
+        size_t n_home_idx_reqs = 0;
+        for(int t = 0; t < NTask; t++) {
+            if(t != ThisTask && recv_count[t] > 0) {++n_home_idx_reqs;}
+            if(t != ThisTask && send_count[t] > 0) {++n_home_idx_reqs;}
+        }
+        home_idx_reqs.resize(n_home_idx_reqs);
+        size_t req = 0;
+        for(int t = 0; t < NTask; t++) {
+            if(t == ThisTask || recv_count[t] <= 0) {continue;}
+            MPI_Irecv(recv_home_idx + (size_t)recv_disp[t], recv_count[t],
+                      MPI_INT, t, GX_HOME_IDX_MPI_TAG, MPI_COMM_WORLD, &home_idx_reqs[req++]);
+        }
+        for(int t = 0; t < NTask; t++) {
+            if(t == ThisTask || send_count[t] <= 0) {continue;}
+            MPI_Isend(send_home_idx + (size_t)send_disp[t], send_count[t],
+                      MPI_INT, t, GX_HOME_IDX_MPI_TAG, MPI_COMM_WORLD, &home_idx_reqs[req++]);
+        }
+        if(send_count[ThisTask] > 0) {
+            memcpy(recv_home_idx + (size_t)recv_disp[ThisTask],
+                   send_home_idx + (size_t)send_disp[ThisTask],
+                   (size_t)send_count[ThisTask] * sizeof(int));
+        }
+        home_idx_exchange_overlapped = true;
+    }
     const int fwd_exch_ok = gx_pack_and_forward_particle_exchange(
         send_home_idx, send_count, send_disp,
         &P[NumPart], &CellP[NumPart], recv_count, recv_disp,
         import_rec, NULL, 0, 0,
         piggyback_import_home ? recv_home_idx : NULL,
         &unpacked_on_device);
+    if(home_idx_exchange_overlapped && !home_idx_reqs.empty()) {
+        MPI_Waitall((int)home_idx_reqs.size(), home_idx_reqs.data(), MPI_STATUSES_IGNORE);
+    }
     if(!fwd_exch_ok && gizmo_controlled_stop_local_reason() == NULL) {
         gizmo_request_controlled_stop(90009001,
             "ghost_exchange (request-driven): forward particle exchange failed",
@@ -2690,7 +2728,7 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
     if(send_list_current == 0) {g_ghost_pool_current_ti = All.Ti_Current;}
 
     /* Home-index exchange (skipped when already piggybacked on host-only compact import) + provenance maps. */
-    if(!piggyback_import_home) {
+    if(!piggyback_import_home && !home_idx_exchange_overlapped) {
         gizmo_mpi_alltoallv_p2p(send_home_idx, send_count, send_disp,
                                 recv_home_idx, recv_count, recv_disp,
                                 sizeof(int), MPI_COMM_WORLD);

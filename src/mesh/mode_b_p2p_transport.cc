@@ -5,6 +5,7 @@
  */
 
 #include "mode_b_p2p_transport.h"
+#include <algorithm>
 #include <climits>
 #include <cstdio>
 #include <cstring>
@@ -70,8 +71,12 @@ void BoundedPeerExchangeCore::exchange_counts(const int *counts_to_peer, double 
                                               int my_more_rounds, int *any_more_rounds_out)
 {
     const int nt = NTask;
-    sent_counts.assign(nt, 0);
-    recv_counts.assign(nt, 0);
+    /* reserve() is normally called at admission.  resize() retains the exact NTask
+     * shape and fill() makes the self/unused entries deterministic on every round. */
+    sent_counts.resize(nt);
+    recv_counts.resize(nt);
+    std::fill(sent_counts.begin(), sent_counts.end(), 0);
+    std::fill(recv_counts.begin(), recv_counts.end(), 0);
     reqs_query_send.clear();
     reqs_reply_recv.clear();
     reply_recv_peer.clear();
@@ -92,8 +97,10 @@ void BoundedPeerExchangeCore::exchange_counts(const int *counts_to_peer, double 
     const double t0 = dt_count_exch ? MPI_Wtime() : 0.0;
     if(any_more_rounds_out) {
         const size_t n2 = (size_t) 2 * (size_t) nt;
-        send_pairs.assign(n2, 0);
-        recv_pairs.assign(n2, 0);
+        send_pairs.resize(n2);
+        recv_pairs.resize(n2);
+        std::fill(send_pairs.begin(), send_pairs.end(), 0);
+        std::fill(recv_pairs.begin(), recv_pairs.end(), 0);
         const int more_flag = my_more_rounds ? 1 : 0;
         for(int p = 0; p < nt; p++) {
             send_pairs[(size_t) 2 * (size_t) p]     = sent_counts[p];
@@ -313,10 +320,16 @@ int ModeDSegmentStream::begin_round(int round, const int *counts_to_peer, int se
     record_bytes_[REPLIES_OUT] = record_bytes_[REPLIES_IN] = reply_bytes;
     core.exchange_counts(counts_to_peer);
     const int nt = NTask;
-    next_query_from_.assign(nt, 0); next_reply_from_.assign(nt, 0);
-    next_query_to_.assign(nt, 0); next_reply_to_.assign(nt, 0);
+    next_query_from_.resize(nt); next_reply_from_.resize(nt);
+    next_query_to_.resize(nt); next_reply_to_.resize(nt);
+    std::fill(next_query_from_.begin(), next_query_from_.end(), 0);
+    std::fill(next_reply_from_.begin(), next_reply_from_.end(), 0);
+    std::fill(next_query_to_.begin(), next_query_to_.end(), 0);
+    std::fill(next_reply_to_.begin(), next_reply_to_.end(), 0);
 #if !defined(CRAY_MPICH_VERSION)
-    receiving_query_from_.assign(nt, 0); receiving_reply_from_.assign(nt, 0);
+    receiving_query_from_.resize(nt); receiving_reply_from_.resize(nt);
+    std::fill(receiving_query_from_.begin(), receiving_query_from_.end(), 0);
+    std::fill(receiving_reply_from_.begin(), receiving_reply_from_.end(), 0);
     probe_start_[0] = probe_start_[1] = (ThisTask + 1) % nt;
 #endif
     int anomaly = 0;

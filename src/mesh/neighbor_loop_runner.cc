@@ -5334,6 +5334,10 @@ private:
  * including on admission refusal and early return. A held recorder would refuse later epochs and pin the fused
  * walk to its fallback. The top-leaf map belongs to the tree (gx_top_leaf_map_*). */
 struct ModeDCallLease {
+    struct HostRoundMetadata {
+        long long round_info[3];
+        int flags[MODE_D_FLAGS];
+    };
     GxDeviceTreeView   tree{};
     GxTopLeafMapView   map{};
     int                epoch_held = 0;
@@ -5381,13 +5385,21 @@ struct ModeDCallLease {
     /* Host, reserved at admission so the exchange allocates nothing: per-peer counts and offsets of a round, and
      * the segments each of the two received batches holds. */
     struct BatchSegment {int source, index, records, offset, status;};
-    std::vector<int>          peer_counts, peer_offsets;
+    int                       *peer_counts = nullptr;  /* retained pinned counts + flags D2H destination */
+    std::vector<int>           peer_offsets;
     std::vector<BatchSegment> batch_segments[2];
+    HostRoundMetadata        *host_round_metadata = nullptr;  /* retained pinned D2H destination */
 
     ModeDCallLease() = default;
     ModeDCallLease(const ModeDCallLease&) = delete;
     ModeDCallLease& operator=(const ModeDCallLease&) = delete;
     ~ModeDCallLease() {release();}
+
+    void release_host_round_metadata()
+    {
+        if(host_round_metadata) {gizmo_gpu_free_pinned_host(host_round_metadata); host_round_metadata = nullptr;}
+        if(peer_counts) {gizmo_gpu_free_pinned_host(peer_counts); peer_counts = nullptr;}
+    }
 
     /* The device buffers, once: the plan sums them, the allocation and the release walk them.  Sizes come from the
      * plan and the record sizes (a negative size means a product left 64 bits); the release needs only the slots. */
@@ -5473,8 +5485,9 @@ struct ModeDCallLease {
         std::vector<int>().swap(iter_bad_status);
         flags = nullptr;
         release_arena(/*already_fenced=*/any != 0);
-        std::vector<int>().swap(peer_counts); std::vector<int>().swap(peer_offsets);
+        std::vector<int>().swap(peer_offsets);
         for(int m = 0; m < 2; m++) {std::vector<BatchSegment>().swap(batch_segments[m]);}
+        release_host_round_metadata();
         if(epoch_held) {gx_touched_set_retire(GX_TOUCHED_OWNER_FUSED_WALK); epoch_held = 0;}
     }
 
@@ -5496,8 +5509,9 @@ struct ModeDCallLease {
         std::vector<int>().swap(iter_bad_status);
         flags = nullptr;
         release_arena(/*already_fenced=*/any != 0);
-        std::vector<int>().swap(peer_counts); std::vector<int>().swap(peer_offsets);
+        std::vector<int>().swap(peer_offsets);
         for(int m = 0; m < 2; m++) {std::vector<BatchSegment>().swap(batch_segments[m]);}
+        release_host_round_metadata();
         if(epoch_held) {gx_touched_set_retire(GX_TOUCHED_OWNER_FUSED_WALK); epoch_held = 0;}
     }
 };
@@ -5607,7 +5621,7 @@ static int mode_d_lease_allocate(ModeDCallLease *lease, long long num_active, si
     if(NTask <= 1) {return 0;}
     int ok = (lease->stream.reserve(NTask) == 0);
     try {
-        lease->peer_counts.resize((size_t) NTask + 1 + MODE_D_FLAGS); lease->peer_offsets.resize((size_t) NTask + 1);
+        lease->peer_offsets.resize((size_t) NTask + 1);
         for(int m = 0; m < 2; m++) {lease->batch_segments[m].reserve((size_t) lease->plan.segment_records);}
         if(lease->plan.iteration_actives > 0) {
             lease->iter_counts_host.resize((size_t) (1 + lease->plan.iteration_subgroups));
@@ -5616,6 +5630,11 @@ static int mode_d_lease_allocate(ModeDCallLease *lease, long long num_active, si
             lease->iter_keep_flag.reserve((size_t) num_active);
             lease->iter_bad_status.reserve((size_t) num_active);
         }
+        lease->host_round_metadata = (ModeDCallLease::HostRoundMetadata *)
+            gizmo_gpu_alloc_pinned_host(sizeof(ModeDCallLease::HostRoundMetadata), "ngl_moded_round_metadata");
+        lease->peer_counts = (int *) gizmo_gpu_alloc_pinned_host((size_t) (NTask + 1 + MODE_D_FLAGS) * sizeof(int),
+                                                                  "ngl_moded_peer_counts");
+        if(!lease->host_round_metadata || !lease->peer_counts) {ok = 0;}
     } catch(const std::bad_alloc &) {ok = 0;}
     ModeDLeaseBuffer rows[MODE_D_LEASE_BUFFERS];
     lease->buffers(rows, num_active, active_bytes, accum_bytes, query_bytes, reply_bytes);
@@ -8379,12 +8398,12 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
 
     /* 3. rounds */
     ModeDRoundArena &A = L.arena;
-    std::vector<int> &counts = L.peer_counts, &peer_off = L.peer_offsets;
+    int *counts = L.peer_counts;
+    std::vector<int> &peer_off = L.peer_offsets;
     int a_begin = 0, round = 0, locals_done = (N == 0), stop = 0, stop_code = 0, walk_anomaly = 0;
     while(1) {
         round++;
         int a_end = a_begin, n_round = 0, n_rec = 0;
-        long long round_info[3] = {0, 0, 0};
         bool copy_work_issued = false;
         const ModeDExportRecord *sorted = nullptr;
         ModeDQueryRun *query_runs = nullptr;
@@ -8399,14 +8418,14 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                 while(lo < hi) {const int mid = lo + (hi - lo + 1) / 2; if(bound[mid] - bound[first] <= capacity) {lo = mid;} else {hi = mid - 1;}}
                 info[0] = lo; info[1] = node_scan[first]; info[2] = node_scan[lo];
             });
-            mode_d_copy_to_host(round_info, info, sizeof(round_info));
-            a_end = (int) round_info[0]; n_round = a_end - a_begin;
-            n_rec = (int) (round_info[2] - round_info[1]);
+            mode_d_copy_to_host(L.host_round_metadata->round_info, info, sizeof(L.host_round_metadata->round_info));
+            a_end = (int) L.host_round_metadata->round_info[0]; n_round = a_end - a_begin;
+            n_rec = (int) (L.host_round_metadata->round_info[2] - L.host_round_metadata->round_info[1]);
 
             ModeDExportStep<MODE_D_EXPORT_FILL> fill;
             fill.topo = topo; fill.first_active = a_begin;
             fill.out.node_offset = L.active_node_scan + a_begin; fill.out.node_count = L.active_nodes + a_begin;
-            fill.out.node_offset_base = round_info[1]; fill.out.records = A.records; fill.out.anomaly = flags + MODE_D_FLAG_FILL;
+            fill.out.node_offset_base = L.host_round_metadata->round_info[1]; fill.out.records = A.records; fill.out.anomaly = flags + MODE_D_FLAG_FILL;
             mode_d_export_walk(fill, snapshot + a_begin, n_round, tree, flags + MODE_D_FLAG_WALK);
 
             int *round_ints = (int *) (info + MODE_D_ROUND_SPLIT);   /* the split point, then (next slot) the envelope count */
@@ -8421,13 +8440,13 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
             mode_d_pack_envelopes(sorted, n_rec, A.first_record, n_env_dev, snapshot, me, (Envelope *) A.envelopes, per_peer, nt);
         }
         /* the per-peer counts and, after them, the flags, in one read (no counts when this rank sent nothing this round) */
-        int host_flags[MODE_D_FLAGS];
+        int *host_flags = L.host_round_metadata->flags;
         if(a_begin < N) {
-            mode_d_copy_to_host(counts.data(), L.per_peer, ((size_t) nt + 1 + MODE_D_FLAGS) * sizeof(int));
+            mode_d_copy_to_host(counts, L.per_peer, ((size_t) nt + 1 + MODE_D_FLAGS) * sizeof(int));
             for(int f = 0; f < MODE_D_FLAGS; f++) {host_flags[f] = counts[(size_t) nt + 1 + f];}
         } else {
-            std::fill(counts.begin(), counts.end(), 0);
-            mode_d_copy_to_host(host_flags, flags, sizeof(host_flags));
+            std::fill(counts, counts + nt + 1 + MODE_D_FLAGS, 0);
+            mode_d_copy_to_host(host_flags, flags, sizeof(L.host_round_metadata->flags));
         }
         if(host_flags[MODE_D_FLAG_WALK] || host_flags[MODE_D_FLAG_FILL]) {
             /* an export this rank cannot vouch for: no payload moves anywhere this round */
@@ -8435,11 +8454,10 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
             stop_code = host_flags[MODE_D_FLAG_FILL] ? 90001042 : 90001044;
             if(!host_flags[MODE_D_FLAG_FILL]) {walk_anomaly = host_flags[MODE_D_FLAG_WALK];}
         }
-        std::fill(peer_off.begin(), peer_off.end(), 0);
         for(int p = 0; p < nt; p++) {peer_off[(size_t) p + 1] = peer_off[(size_t) p] + ((counts[(size_t) p] > 0) ? counts[(size_t) p] : 0);}
 
         Stream &X = L.stream;
-        const int anomaly_round = X.begin_round(round, counts.data(), S, q, r);
+        const int anomaly_round = X.begin_round(round, counts, S, q, r);
         if(!anomaly_round) {
             /* What arrives this round is known from the count exchange.  A batch holds what arrives, up to one query
              * per lane of the device (a larger batch adds no parallelism) and never fewer than one staging segment;
@@ -8764,7 +8782,7 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                 mode_d_merge_replies<Spec>(query_runs, L.run_offsets, a_begin, n_round, (const Reply *) A.replies, me, accums,
                                            flags + MODE_D_FLAG_MERGE);
             }
-            mode_d_copy_to_host(host_flags, flags, sizeof(host_flags));
+            mode_d_copy_to_host(host_flags, flags, sizeof(L.host_round_metadata->flags));
             if(host_flags[MODE_D_FLAG_MERGE] && !stop_code) {stop_code = 90001043;}
             if(host_flags[MODE_D_FLAG_WALK] && !stop_code) {stop_code = 90001044; walk_anomaly = host_flags[MODE_D_FLAG_WALK];}
         }
