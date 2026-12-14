@@ -123,8 +123,8 @@ static double g_phase_t0[ML_IDLE_N_PHASES] = {0};
 static bool   g_phase_open[ML_IDLE_N_PHASES] = {false};
 static double g_phase_dur_ms[ML_IDLE_N_PHASES][ML_PHASE_HIST] = {{0}};
 static int    g_phase_dur_cnt[ML_IDLE_N_PHASES] = {0};
-static double g_est_fixed_ms = 0.25; /* conservative H2D + holdout/publish overhead */
-static double g_est_step_ms  = 0.15; /* conservative per-Adam-step cost on 16 SMs */
+static double g_est_fixed_ms = 0.08; /* conservative H2D + holdout/publish overhead */
+static double g_est_step_ms  = 0.04; /* conservative per-Adam-step cost on 16 SMs */
 static int    g_pending_n_steps  = 0;
 static int    g_pending_nsamp    = 0;
 static int    g_pending_opt_kind = ML_OPT_ADAM;
@@ -690,8 +690,8 @@ void ml_engine_finalize(void)
     long long glob[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     MPI_Reduce(loc, glob, 8, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
     if(ThisTask == 0 && glob[0] > 0) {
-        printf("ML_ENGINE summary: async_jobs=%lld idle_disp=%lld prim_busy=%lld budget_skips=%lld busy_skips=%lld published=%lld rejected=%lld adam_steps=%lld\n",
-               glob[0], glob[5], glob[6], glob[7], glob[1], glob[2], glob[3], glob[4]);
+        printf("ML_ENGINE summary: async_jobs=%lld idle_disp=%lld prim_busy=%lld budget_skips=%lld busy_skips=%lld published=%lld rejected=%lld adam_steps=%lld est_ms(fix=%.3f step=%.4f)\n",
+               glob[0], glob[5], glob[6], glob[7], glob[1], glob[2], glob[3], glob[4], g_est_fixed_ms, g_est_step_ms);
         fflush(stdout);
     }
 }
@@ -855,11 +855,10 @@ bool ml_engine_dispatch_idle_tasks(int phase_id)
         if(!g_queued_tasks[s].valid) {continue;}
         any_queued = true;
         const MlQueuedTask &qt = g_queued_tasks[s];
-        const double eff_step_ms = g_est_step_ms * std::max(1.0, (double)qt.samples.size() / 256.0);
-        if(has_dur_budget && avail_ms < eff_step_ms) {continue;}
-        const int min_chunk = (phase_id == ML_IDLE_PHASE_TREEWAIT) ? 12
-                            : ((phase_id == ML_IDLE_PHASE_TIMESTEP) ? 20 : 40);
-        const int cap = has_dur_budget ? std::min(phase_cap, std::max(min_chunk, (int)floor(avail_ms / eff_step_ms)))
+        const double eff_step_ms = g_est_step_ms * std::max(1.0, (double)qt.samples.size() / 1024.0);
+        const int fit_steps = has_dur_budget ? (int)floor(avail_ms / eff_step_ms) : phase_cap;
+        if(has_dur_budget && fit_steps < 1) {continue;}
+        const int cap = has_dur_budget ? std::min(phase_cap, std::max(4, fit_steps))
                       : (is_cold_phase ? std::min(phase_cap, cold_cap) : phase_cap);
         const double sc = qt.priority * (1.0 + 0.1 * (double)qt.age_dispatches) / (1.0 + 0.05 * (double)qt.steps_done);
         if(sc > best_score) {best_score = sc; pick_kind = ML_MODEL_POTENTIAL_MLP; pick_slot = s; budget_cap = cap;}
@@ -868,11 +867,10 @@ bool ml_engine_dispatch_idle_tasks(int phase_id)
         if(!g_queued_vec_tasks[s].valid) {continue;}
         any_queued = true;
         const MlQueuedVecTask &qt = g_queued_vec_tasks[s];
-        const double eff_step_ms = g_est_step_ms * 1.35 * std::max(1.0, (double)qt.samples.size() / 256.0);
-        if(has_dur_budget && avail_ms < eff_step_ms) {continue;}
-        const int min_chunk = (phase_id == ML_IDLE_PHASE_TREEWAIT) ? 12
-                            : ((phase_id == ML_IDLE_PHASE_TIMESTEP) ? 20 : 40);
-        const int cap = has_dur_budget ? std::min(phase_cap, std::max(min_chunk, (int)floor(avail_ms / eff_step_ms)))
+        const double eff_step_ms = g_est_step_ms * 1.35 * std::max(1.0, (double)qt.samples.size() / 1024.0);
+        const int fit_steps = has_dur_budget ? (int)floor(avail_ms / eff_step_ms) : phase_cap;
+        if(has_dur_budget && fit_steps < 1) {continue;}
+        const int cap = has_dur_budget ? std::min(phase_cap, std::max(4, fit_steps))
                       : (is_cold_phase ? std::min(phase_cap, cold_cap) : phase_cap);
         const double sc = qt.priority * (1.0 + 0.1 * (double)qt.age_dispatches) / (1.0 + 0.05 * (double)qt.steps_done);
         if(sc > best_score) {best_score = sc; pick_kind = ML_MODEL_VECTOR_MLP; pick_slot = s; budget_cap = cap;}
@@ -1026,10 +1024,14 @@ bool ml_engine_poll_and_publish(void)
         if(elapsed_sec > 0.0) {
             const double dt_ms = elapsed_sec * 1000.0;
             const double kind_mult  = (g_pending_kind == ML_MODEL_VECTOR_MLP) ? 1.35 : 1.0;
-            const double batch_mult = std::max(1.0, (double)g_pending_nsamp / 256.0);
+            const double batch_mult = std::max(1.0, (double)g_pending_nsamp / 1024.0);
             const double eff_steps  = (double)g_pending_n_steps * kind_mult * batch_mult;
             if(dt_ms > g_est_fixed_ms && eff_steps > 0.0) {
-                const double obs = std::max(0.01, std::min(5.0, (dt_ms - g_est_fixed_ms) / eff_steps));
+                const double obs = std::max(0.005, std::min(5.0, (dt_ms - g_est_fixed_ms) / eff_steps));
+                g_est_step_ms = 0.85 * g_est_step_ms + 0.15 * obs;
+            } else if(dt_ms > 0.0 && dt_ms <= g_est_fixed_ms && eff_steps > 0.0) {
+                g_est_fixed_ms = std::max(0.01, 0.85 * g_est_fixed_ms + 0.15 * (0.4 * dt_ms));
+                const double obs = std::max(0.005, std::min(5.0, (0.6 * dt_ms) / eff_steps));
                 g_est_step_ms = 0.85 * g_est_step_ms + 0.15 * obs;
             }
         }
@@ -1374,7 +1376,7 @@ static bool ml_engine_submit_async_train_impl(int slot_id,
     const double a0x = a0[0], a0y = a0[1], a0z = a0[2];
     const double huber_delta = 1.0;
     const double weight_decay = 1.0e-5;
-    const double beta1 = 0.9, beta2 = 0.999, eps = 1.0e-8;
+    const double beta1 = 0.9, beta2 = 0.999;
     const double inv_ntr = 1.0 / (double)n_train;
     const int load_buf   = continue_weights ? init_from_buf : dst_buf;
     const int reset_adam = keep_adam ? 0 : 1;
@@ -1676,7 +1678,7 @@ static bool ml_engine_submit_async_vector_impl(int vec_slot, int d_in, int d_out
 
     const double huber_delta = 1.0;
     const double weight_decay = 1.0e-5;
-    const double beta1 = 0.9, beta2 = 0.999, eps = 1.0e-8;
+    const double beta1 = 0.9, beta2 = 0.999;
     const double inv_ntr = 1.0 / (double)n_train;
     const int load_buf   = continue_weights ? init_from_buf : dst_buf;
     const int reset_adam = keep_adam ? 0 : 1;
@@ -1875,17 +1877,26 @@ static bool ml_engine_submit_async_halo_impl(int halo_slot,
     const double a0y = a0 ? a0[1] : 0.0;
     const double a0z = a0 ? a0[2] : 0.0;
 
-    std::vector<double> amags, pmags;
-    amags.reserve(n_fit); pmags.reserve(n_fit);
+    std::vector<double> amags, pmags, phi_adj;
+    amags.reserve(n_fit); pmags.reserve(n_fit); phi_adj.reserve(n_fit);
     for(int k = 0; k < n_fit; k++) {
         const double ax = h_samples[k].a[0] - a0x, ay = h_samples[k].a[1] - a0y, az = h_samples[k].a[2] - a0z;
         amags.push_back(sqrt(ax*ax + ay*ay + az*az));
-        pmags.push_back(fabs(h_samples[k].phi + (a0x*h_samples[k].dx[0] + a0y*h_samples[k].dx[1] + a0z*h_samples[k].dx[2])));
+        const double p_adj = h_samples[k].phi + (a0x*h_samples[k].dx[0] + a0y*h_samples[k].dx[1] + a0z*h_samples[k].dx[2]);
+        phi_adj.push_back(p_adj);
     }
     std::sort(amags.begin(), amags.end());
+    std::sort(phi_adj.begin(), phi_adj.end());
+    const double phi0 = phi_adj[n_fit / 2];
+    for(double p_adj : phi_adj) {pmags.push_back(fabs(p_adj - phi0));}
     std::sort(pmags.begin(), pmags.end());
     const double a_floor = 0.05 * std::max(amags[n_fit / 2], 1.0e-30);
-    const double p_floor = 0.05 * std::max(pmags[n_fit / 2], 1.0e-30);
+    const double p_floor = std::max(0.05 * pmags[n_fit / 2], 0.05 * amags[n_fit / 2] * sqrt(r_min * r_max));
+    std::vector<double> hold_phi_abs;
+    hold_phi_abs.reserve(n_hold_use);
+    for(int k = 0; k < n_hold_use; k++) {hold_phi_abs.push_back(fabs(h_samples[n_fit + k].phi));}
+    std::sort(hold_phi_abs.begin(), hold_phi_abs.end());
+    const double p_abs_floor = 0.05 * std::max(hold_phi_abs[n_hold_use / 2], 1.0e-30);
 
     g_pending_kind = ML_MODEL_HALO_SURROGATE;
     g_pending_slot = halo_slot;
@@ -1899,6 +1910,7 @@ static bool ml_engine_submit_async_halo_impl(int halo_slot,
     memset(&g_pending_halo_meta, 0, sizeof(MLHaloSurrogate));
     if(ctr) {g_pending_halo_meta.ctr[0] = ctr[0]; g_pending_halo_meta.ctr[1] = ctr[1]; g_pending_halo_meta.ctr[2] = ctr[2];}
     g_pending_halo_meta.a0[0] = a0x; g_pending_halo_meta.a0[1] = a0y; g_pending_halo_meta.a0[2] = a0z;
+    g_pending_halo_meta.phi0 = phi0;
     g_pending_halo_meta.r_min = r_min;
     g_pending_halo_meta.r_max = r_max;
     g_pending_halo_meta.inv_log_ratio = inv_log_ratio;
@@ -1940,7 +1952,7 @@ static bool ml_engine_submit_async_halo_impl(int halo_slot,
             const bool ok_r = MLHaloSurrogate::eval_basis_rows(s.dx, r_min, r_max, inv_log_ratio, b0, phi_r, ax_r, ay_r, az_r);
             const double sw = (s.weight > 0.0) ? s.weight : 1.0;
             const double ax_t = s.a[0] - a0x, ay_t = s.a[1] - a0y, az_t = s.a[2] - a0z;
-            const double phi_t = s.phi + (a0x * s.dx[0] + a0y * s.dx[1] + a0z * s.dx[2]);
+            const double phi_t = s.phi + (a0x * s.dx[0] + a0y * s.dx[1] + a0z * s.dx[2]) - phi0;
             const bool fin = ok_r && isfinite(ax_t) && isfinite(ay_t) && isfinite(az_t) && isfinite(phi_t) && isfinite(sw);
             meta[0] = fin ? 1.0 : 0.0;
             meta[1] = (double)b0;
@@ -2016,8 +2028,8 @@ static bool ml_engine_submit_async_halo_impl(int halo_slot,
             const double rx = a_p[0] - s.a[0], ry = a_p[1] - s.a[1], rz = a_p[2] - s.a[2];
             const double amag = sqrt(s.a[0]*s.a[0] + s.a[1]*s.a[1] + s.a[2]*s.a[2]);
             const double ea = sqrt(rx*rx + ry*ry + rz*rz) / ((amag > a_floor) ? amag : a_floor);
-            const double pmag = fabs(s.phi);
-            const double ep = fabs(phi_p - s.phi) / ((pmag > p_floor) ? pmag : p_floor);
+            const double pden = (fabs(s.phi) > p_abs_floor) ? fabs(s.phi) : p_abs_floor;
+            const double ep = fabs(phi_p - s.phi) / pden;
             if(!isfinite(ea) || !isfinite(ep)) {
                 Kokkos::atomic_store(&d_ok(1), 1);
                 d_ha(hk) = 1.0e30; d_hp(hk) = 1.0e30;
@@ -2070,6 +2082,7 @@ struct MlRestartHeader {
 constexpr uint32_t ML_RESTART_MAGIC      = 0x474D4C31u; /* "GML1" */
 constexpr uint32_t ML_RESTART_VERSION_V1 = 1u;
 constexpr uint32_t ML_RESTART_VERSION_V2 = 2u; /* v2 adds int32_t n_halo + halo records */
+constexpr uint32_t ML_RESTART_VERSION_V3 = 3u; /* v3 extends MLHaloSurrogate with phi0 */
 
 static uint64_t ml_fnv1a_update(uint64_t h, const void *data, size_t nbytes)
 {
@@ -2125,7 +2138,10 @@ bool ml_engine_save_state(FILE *fd)
         h = ml_fnv1a_update(h, &kv.second, sizeof(MLHaloSurrogate));
     }
 
-    MlRestartHeader hdr{ML_RESTART_MAGIC, ML_RESTART_VERSION_V2, (int32_t)pots.size(), (int32_t)vecs.size(), h};
+    /* Use v2 header when n_halo == 0 (bit-identical to GML1/v2 for pot/vec-only runs) and v3
+     * when halo records with phi0 are present, failing closed on incompatible v2 halo payloads. */
+    const uint32_t out_ver = (n_halo > 0) ? ML_RESTART_VERSION_V3 : ML_RESTART_VERSION_V2;
+    MlRestartHeader hdr{ML_RESTART_MAGIC, out_ver, (int32_t)pots.size(), (int32_t)vecs.size(), h};
     if(fwrite(&hdr, sizeof(hdr), 1, fd) != 1) {return false;}
     if(fwrite(&n_halo, sizeof(int32_t), 1, fd) != 1) {return false;}
     for(const auto &kv : pots) {
@@ -2149,15 +2165,16 @@ bool ml_engine_load_state(FILE *fd)
     MlRestartHeader hdr{};
     if(fread(&hdr, sizeof(hdr), 1, fd) != 1) {return false;}
     if(hdr.magic != ML_RESTART_MAGIC ||
-       (hdr.version != ML_RESTART_VERSION_V1 && hdr.version != ML_RESTART_VERSION_V2)) {return false;}
+       (hdr.version != ML_RESTART_VERSION_V1 && hdr.version != ML_RESTART_VERSION_V2 && hdr.version != ML_RESTART_VERSION_V3)) {return false;}
     if(hdr.n_pot < 0 || hdr.n_pot > ML_ENGINE_MAX_SLOTS ||
        hdr.n_vec < 0 || hdr.n_vec > ML_ENGINE_MAX_VEC_SLOTS) {return false;}
 
     int32_t n_halo = 0;
     uint64_t h = 14695981039346656037ULL;
-    if(hdr.version == ML_RESTART_VERSION_V2) {
+    if(hdr.version >= ML_RESTART_VERSION_V2) {
         if(fread(&n_halo, sizeof(int32_t), 1, fd) != 1) {return false;}
         if(n_halo < 0 || n_halo > ML_ENGINE_MAX_HALO_SLOTS) {return false;}
+        if(hdr.version == ML_RESTART_VERSION_V2 && n_halo > 0) {return false;}
         h = ml_fnv1a_update(h, &n_halo, sizeof(int32_t));
     }
 

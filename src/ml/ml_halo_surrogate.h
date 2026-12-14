@@ -38,12 +38,16 @@ struct MLHaloSurrogate
     double c[ML_HALO_N_PARAM]; /* flat [b * ML_HALO_N_HARM + m] coefficients */
     double ctr[3];             /* cluster center */
     double a0[3];              /* optional uniform background acceleration */
+    double phi0;               /* constant potential offset */
     double r_min;              /* inner valid radius */
     double r_max;              /* outer valid radius */
     double inv_log_ratio;      /* 1.0 / log(r_max / r_min) */
     double holdout_a_med;      /* median relative force error on holdout set */
     double holdout_a_p95;      /* 95th-percentile relative force error on holdout set */
     double holdout_phi_med;    /* median relative potential error on holdout set */
+    double v_com[3];            /* mass-weighted halo-group COM velocity */
+    double j0[3][4];             /* Eulerian jerk coefficients: [1, dx, dy, dz] */
+    int    jerk_valid;           /* 1 when j0 passed the holdout gate */
     int    valid;              /* 1 if holdout gate passed, 0 if refused */
     int    generation;
 
@@ -198,7 +202,7 @@ struct MLHaloSurrogate
         }
 
         /* Optional uniform background acceleration a0 -> Phi_bg = -a0 . dx */
-        phi_out = phi - (a0[0] * x + a0[1] * y + a0[2] * z);
+        phi_out = phi0 + phi - (a0[0] * x + a0[1] * y + a0[2] * z);
         for(int i = 0; i < 3; i++) {
             a_out[i] = -grad[i] + a0[i];
             for(int j = 0; j < 3; j++) {
@@ -291,7 +295,9 @@ void ml_halo_surrogate_release_device_pools(void);
 /* Fit MLHaloSurrogate on device from h_samples[0..n_fit-1] and validate on device against
  * h_samples[n_fit..n_fit+n_hold-1]. Sets out.valid = 1 iff holdout median/p95 relative force
  * error <= tol_a_med/tol_a_p95, potential error <= tol_phi_med (when fit_phi is true), tidal
- * Frobenius error <= tol_T_med (when h_hold_T_flat != nullptr), and all values are finite. */
+ * Frobenius error <= tol_T_med (when h_hold_T_flat != nullptr), and all values are finite.
+ * fail_code_out: 0 pass, 1 bad input, 2 Cholesky/conditioning, 3 holdout OOB/NaN,
+ * 4 force tolerance, 5 potential tolerance, 6 tidal tolerance. */
 bool ml_halo_surrogate_fit_and_validate(const MLHaloSample *h_samples, int n_fit, int n_hold,
                                         const double ctr[3], const double a0[3],
                                         double r_min, double r_max,
@@ -300,7 +306,8 @@ bool ml_halo_surrogate_fit_and_validate(const MLHaloSample *h_samples, int n_fit
                                         bool fit_phi = true,
                                         double tol_phi_med = 0.05,
                                         const double *h_hold_T_flat = nullptr,
-                                        double tol_T_med = 0.15);
+                                        double tol_T_med = 0.15,
+                                        int *fail_code_out = nullptr);
 
 /* Device-resident batch evaluation of MLHaloSurrogate for n_pts displacements.
  * h_phi_out and h_T_out_flat may be nullptr in builds that do not consume those fields. */

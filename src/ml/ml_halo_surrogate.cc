@@ -69,9 +69,11 @@ bool ml_halo_surrogate_fit_and_validate(const MLHaloSample *h_samples, int n_fit
                                         bool fit_phi,
                                         double tol_phi_med,
                                         const double *h_hold_T_flat,
-                                        double tol_T_med)
+                                        double tol_T_med,
+                                        int *fail_code_out)
 {
     memset(&out, 0, sizeof(MLHaloSurrogate));
+    if(fail_code_out) {*fail_code_out = 1;}
     if(!h_samples || n_fit < 32 || n_hold < 8 || !(r_min > 1.0e-30) || !(r_max > r_min * 1.05)) {
         return false;
     }
@@ -85,25 +87,56 @@ bool ml_halo_surrogate_fit_and_validate(const MLHaloSample *h_samples, int n_fit
     /* Compute characteristic force & potential scales from fit samples (host O(n_fit), tiny n_fit ~ 96) */
     double a_med_scale = 0.0, phi_med_scale = 0.0;
     {
-        std::vector<double> amags, pmags;
+        std::vector<double> amags, pmags, phi_adj;
         amags.reserve(n_fit);
         pmags.reserve(n_fit);
+        phi_adj.reserve(n_fit);
         for(int k = 0; k < n_fit; k++) {
             const double ax = h_samples[k].a[0] - a0x;
             const double ay = h_samples[k].a[1] - a0y;
             const double az = h_samples[k].a[2] - a0z;
-            amags.push_back(sqrt(ax*ax + ay*ay + az*az));
             const double p_adj = h_samples[k].phi + (a0x * h_samples[k].dx[0] + a0y * h_samples[k].dx[1] + a0z * h_samples[k].dx[2]);
-            pmags.push_back(fabs(p_adj));
+            const double r2 = h_samples[k].dx[0] * h_samples[k].dx[0] + h_samples[k].dx[1] * h_samples[k].dx[1] + h_samples[k].dx[2] * h_samples[k].dx[2];
+            const double sw = (h_samples[k].weight > 0.0) ? h_samples[k].weight : 1.0;
+            if(std::isfinite(ax) && std::isfinite(ay) && std::isfinite(az) && std::isfinite(p_adj)
+               && std::isfinite(sw) && r2 >= r_min * r_min && r2 <= r_max * r_max) {
+                amags.push_back(sqrt(ax*ax + ay*ay + az*az));
+                phi_adj.push_back(p_adj);
+                pmags.push_back(fabs(p_adj));
+            }
         }
-        std::nth_element(amags.begin(), amags.begin() + n_fit / 2, amags.end());
-        std::nth_element(pmags.begin(), pmags.begin() + n_fit / 2, pmags.end());
-        a_med_scale   = std::max(amags[n_fit / 2], 1.0e-30);
-        phi_med_scale = std::max(pmags[n_fit / 2], 1.0e-30);
+        if(amags.size() < (size_t)std::max(32, n_fit / 2) || (fit_phi && phi_adj.empty())) {return false;}
+        const size_t a_mid = amags.size() / 2;
+        std::nth_element(amags.begin(), amags.begin() + a_mid, amags.end());
+        a_med_scale = std::max(amags[a_mid], 1.0e-30);
+        if(fit_phi) {
+            const size_t p_mid = phi_adj.size() / 2;
+            std::nth_element(phi_adj.begin(), phi_adj.begin() + p_mid, phi_adj.end());
+            out.phi0 = phi_adj[p_mid];
+            pmags.clear();
+            for(double p : phi_adj) {pmags.push_back(fabs(p - out.phi0));}
+            const size_t pmid = pmags.size() / 2;
+            std::nth_element(pmags.begin(), pmags.begin() + pmid, pmags.end());
+            phi_med_scale = pmags[pmid];
+        }
     }
     const bool   has_phi = fit_phi;
     const double a_floor = 0.05 * a_med_scale;
-    const double p_floor = has_phi ? (0.05 * phi_med_scale) : 1.0;
+    const double r_geom = sqrt(r_min * r_max);
+    const double p_floor = has_phi ? std::max(0.05 * phi_med_scale, 0.05 * a_med_scale * r_geom) : 1.0;
+    double p_abs_floor = 1.0;
+    if(has_phi) {
+        std::vector<double> hold_phi_abs;
+        hold_phi_abs.reserve(n_hold);
+        for(int k = 0; k < n_hold; k++) {
+            if(std::isfinite(h_samples[n_fit + k].phi)) {hold_phi_abs.push_back(fabs(h_samples[n_fit + k].phi));}
+        }
+        if(hold_phi_abs.empty()) {if(fail_code_out) {*fail_code_out = 3;} return false;}
+        const size_t hold_mid = hold_phi_abs.size() / 2;
+        std::nth_element(hold_phi_abs.begin(), hold_phi_abs.begin() + hold_mid, hold_phi_abs.end());
+        p_abs_floor = 0.05 * std::max(hold_phi_abs[hold_mid], 1.0e-30);
+    }
+    const double phi0 = out.phi0;
 
     /* Ensure persistent device + pinned-host pools */
     g_dev_samples.ensure(n_tot, "ml_halo_samples_d", "ml_halo_samples_h");
@@ -159,7 +192,7 @@ bool ml_halo_surrogate_fit_and_validate(const MLHaloSample *h_samples, int n_fit
                 const double ax_t = s.a[0] - a0x;
                 const double ay_t = s.a[1] - a0y;
                 const double az_t = s.a[2] - a0z;
-                const double phi_t = s.phi + (a0x * s.dx[0] + a0y * s.dx[1] + a0z * s.dx[2]);
+                const double phi_t = s.phi + (a0x * s.dx[0] + a0y * s.dx[1] + a0z * s.dx[2]) - phi0;
                 const bool fin = ok_r && isfinite(ax_t) && isfinite(ay_t) && isfinite(az_t) && isfinite(phi_t) && isfinite(sw);
                 meta[0] = fin ? 1.0 : 0.0;
                 meta[1] = (double)b0;
@@ -228,7 +261,7 @@ bool ml_halo_surrogate_fit_and_validate(const MLHaloSample *h_samples, int n_fit
     Kokkos::deep_copy(exec, Kokkos::subview(g_dev_coef.h, Kokkos::make_pair(0, ML_HALO_N_PARAM)),
                       Kokkos::subview(d_coef, Kokkos::make_pair(0, ML_HALO_N_PARAM)));
     exec.fence();
-    if(!g_dev_ok.h(0)) {return false;}
+    if(!g_dev_ok.h(0)) {if(fail_code_out) {*fail_code_out = 2;} return false;}
     memcpy(out.c, g_dev_coef.h.data(), (size_t)ML_HALO_N_PARAM * sizeof(double));
 
     if(ctr) {out.ctr[0] = ctr[0]; out.ctr[1] = ctr[1]; out.ctr[2] = ctr[2];}
@@ -266,8 +299,8 @@ bool ml_halo_surrogate_fit_and_validate(const MLHaloSample *h_samples, int n_fit
             const double rz = a_p[2] - s.a[2];
             const double amag = sqrt(s.a[0]*s.a[0] + s.a[1]*s.a[1] + s.a[2]*s.a[2]);
             const double ea = sqrt(rx*rx + ry*ry + rz*rz) / ((amag > a_floor) ? amag : a_floor);
-            const double pmag = fabs(s.phi);
-            const double ep = has_phi ? (fabs(phi_p - s.phi) / ((pmag > p_floor) ? pmag : p_floor)) : 0.0;
+            const double pden = (fabs(s.phi) > p_abs_floor) ? fabs(s.phi) : p_abs_floor;
+            const double ep = has_phi ? (fabs(phi_p - s.phi) / pden) : 0.0;
             if(!isfinite(ea) || !isfinite(ep)) {
                 Kokkos::atomic_store(&d_ok(1), 1);
                 d_ha(hk) = 1.0e30;
@@ -291,6 +324,7 @@ bool ml_halo_surrogate_fit_and_validate(const MLHaloSample *h_samples, int n_fit
         out.holdout_a_med = 1.0e30;
         out.holdout_a_p95 = 1.0e30;
         out.holdout_phi_med = 1.0e30;
+        if(fail_code_out) {*fail_code_out = 3;}
         return false;
     }
 
@@ -306,6 +340,10 @@ bool ml_halo_surrogate_fit_and_validate(const MLHaloSample *h_samples, int n_fit
                && std::isfinite(out.holdout_phi_med)
                && (out.holdout_a_med <= tol_a_med) && (out.holdout_a_p95 <= tol_a_p95)
                && (!has_phi || out.holdout_phi_med <= tol_phi_med);
+    int fail_code = 0;
+    if(!std::isfinite(out.holdout_a_med) || !std::isfinite(out.holdout_a_p95)) {fail_code = 3;}
+    else if(out.holdout_a_med > tol_a_med || out.holdout_a_p95 > tol_a_p95) {fail_code = 4;}
+    else if(has_phi && out.holdout_phi_med > tol_phi_med) {fail_code = 5;}
     if(passed && h_hold_T_flat != nullptr) {
         /* Explicit tidal tensor holdout validation (Codex P0-1): verify median relative Frobenius error */
         std::vector<double> t_norms(n_hold, 0.0);
@@ -339,12 +377,13 @@ bool ml_halo_surrogate_fit_and_validate(const MLHaloSample *h_samples, int n_fit
             }
             if(passed) {
                 std::nth_element(ht.begin(), ht.begin() + n_hold / 2, ht.end());
-                if(!(ht[n_hold / 2] <= tol_T_med)) {passed = false;}
+                if(!(ht[n_hold / 2] <= tol_T_med)) {passed = false; fail_code = 6;}
             }
         }
     }
     out.valid = passed ? 1 : 0;
     if(passed) {out.generation = 1;}
+    if(fail_code_out) {*fail_code_out = passed ? 0 : ((fail_code != 0) ? fail_code : 3);}
     return passed;
 }
 

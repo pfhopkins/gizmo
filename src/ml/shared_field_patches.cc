@@ -436,6 +436,11 @@ static bool sfp_eval_ags_gas_near_zeta_impl(int target_idx, double da_zeta[3], d
             continue;
         }
 #endif
+        if(in_local && !(nop->u.d.bitflags & (1u << BITFLAG_TOPLEVEL)) &&
+           (NODE_TYPE_PRESENCE(nop->u.d.bitflags) & 1u) == 0u) {
+            no = nop->u.d.sibling;
+            continue;
+        }
 
         int fl_tag = 0;
         int fs = -1;
@@ -589,8 +594,26 @@ struct SfpAgsNearOut
     uint8_t ok;
 };
 
+struct SfpAgsGasLeaf
+{
+    double pos[3];
+#if defined(COMPUTE_JERK_IN_GRAVTREE) && defined(ADAPTIVE_TREEFORCE_UPDATE)
+    double vel[3];
+#endif
+    double mass;
+    double soft; /* < 0 sentinel => undriftable MFV/reflecting gas cell (out.ok = 0) */
+    double zeta;
+};
+
 static ml_arena::DeviceBuf1D<int>           g_ags_idx;
 static ml_arena::DeviceBuf1D<SfpAgsNearOut> g_ags_out;
+static ml_arena::DeviceBuf1D<SfpAgsGasLeaf> g_ags_gas_leaf;
+static long long                            g_ags_leaf_step       = -1;
+static integertime                          g_ags_leaf_ti         = -1;
+static int                                  g_ags_leaf_ngas       = -1;
+static long long                            g_ags_leaf_decomps    = -1;
+static long long                            g_ags_leaf_rearranges = -1;
+static const struct particle_data          *g_ags_leaf_pptr       = nullptr;
 static double                              *g_ags_drift_table_dev = nullptr;
 #ifdef PMGRID
 static ml_arena::DeviceBuf1D<float>         g_ags_pm_tab;
@@ -601,6 +624,13 @@ static void sfp_ags_release_device_pools(void)
 {
     g_ags_idx.release();
     g_ags_out.release();
+    g_ags_gas_leaf.release();
+    g_ags_leaf_step = -1;
+    g_ags_leaf_ti = -1;
+    g_ags_leaf_ngas = -1;
+    g_ags_leaf_decomps = -1;
+    g_ags_leaf_rearranges = -1;
+    g_ags_leaf_pptr = nullptr;
     if(g_ags_drift_table_dev) {
         Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_ags_drift_table_dev);
         g_ags_drift_table_dev = nullptr;
@@ -616,7 +646,6 @@ static bool sfp_ags_gpu_tree_ready(const struct gpu_gravity_tree_soa_t *&soa_out
 {
     soa_out = nullptr;
     if(gizmo_gpu_default_space_is_host()) {return false;}
-    if(!gizmo_particle_storage_device_reads_in_place()) {return false;}
     if(!Kokkos::SpaceAccessibility<SfpExecSpace, GIZMO_KOKKOS_SHARED_SPACE>::accessible) {return false;}
     if(!force_tree_is_allocated() || All.TreeNodeIndexBase <= 0) {return false;}
     if(!gpu_gravity_tree_valid()) {return false;}
@@ -681,8 +710,60 @@ void ml_sfp_eval_ags_gas_near_zeta_batch(const int *target_indices, int n_target
         SfpExecSpace exec;
         g_ags_idx.ensure(n_targets, "ml_sfp_ags_idx_d", "ml_sfp_ags_idx_h", 1024);
         g_ags_out.ensure(n_targets, "ml_sfp_ags_out_d", "ml_sfp_ags_out_h", 1024);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(n_targets >= 4096)
+#endif
         for(int m = 0; m < n_targets; m++) {g_ags_idx.h(m) = target_indices[m];}
         g_ags_idx.copy_to_device(exec, n_targets);
+
+        const int treeBase = All.TreeNodeIndexBase;
+        const int treeSlots = All.TreeParticleSlots;
+        const int n_gas = std::max(0, std::min(N_gas, treeSlots));
+        const integertime ti_cur = All.Ti_Current;
+        const double soft0_floor = (double)All.ForceSoftening[0];
+        long long d_now = -1, r_now = -1;
+        ghost_exchange_topology_stamp(&d_now, &r_now);
+        const bool need_leaf_refresh =
+            (g_ags_leaf_step != All.NumCurrentTiStep) || (g_ags_leaf_ti != ti_cur) ||
+            (g_ags_leaf_ngas != n_gas) || (g_ags_leaf_decomps != d_now) ||
+            (g_ags_leaf_rearranges != r_now) || (g_ags_leaf_pptr != P) ||
+            (g_ags_gas_leaf.cap < std::max(n_gas, 1));
+        if(need_leaf_refresh) {
+            g_ags_gas_leaf.ensure(std::max(n_gas, 1), "ml_sfp_ags_leaf_d", "ml_sfp_ags_leaf_h", 1024);
+            if(n_gas > 0) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(n_gas >= 4096)
+#endif
+                for(int no = 0; no < n_gas; no++) {
+                    SfpAgsGasLeaf gl{};
+                    if(P[no].Type == 0 && P[no].Mass > 0.0) {
+                        gl.mass = (double)P[no].Mass;
+                        gl.zeta = (double)P[no].AGS_zeta;
+                        double hp = (double)ForceSoftening_KernelRadius(no);
+                        if(hp < soft0_floor) {hp = soft0_floor;}
+                        gl.soft = hp;
+                        double jx = (double)P[no].Pos[0], jy = (double)P[no].Pos[1], jz = (double)P[no].Pos[2];
+                        if(P[no].Ti_current != ti_cur) {
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(BOX_REFLECT_X) || defined(BOX_REFLECT_Y) || defined(BOX_REFLECT_Z)
+                            gl.soft = -1.0;
+#else
+                            const double dt_drift = get_drift_factor(P[no].Ti_current, ti_cur, no, 0);
+                            if(!std::isfinite(dt_drift)) {gl.soft = -1.0;}
+                            else {jx += (double)P[no].Vel[0] * dt_drift; jy += (double)P[no].Vel[1] * dt_drift; jz += (double)P[no].Vel[2] * dt_drift;}
+#endif
+                        }
+                        gl.pos[0] = jx; gl.pos[1] = jy; gl.pos[2] = jz;
+#if defined(COMPUTE_JERK_IN_GRAVTREE) && defined(ADAPTIVE_TREEFORCE_UPDATE)
+                        gl.vel[0] = (double)P[no].Vel[0]; gl.vel[1] = (double)P[no].Vel[1]; gl.vel[2] = (double)P[no].Vel[2];
+#endif
+                    }
+                    g_ags_gas_leaf.h(no) = gl;
+                }
+                g_ags_gas_leaf.copy_to_device(exec, n_gas);
+            }
+            g_ags_leaf_step = All.NumCurrentTiStep; g_ags_leaf_ti = ti_cur; g_ags_leaf_ngas = n_gas;
+            g_ags_leaf_decomps = d_now; g_ags_leaf_rearranges = r_now; g_ags_leaf_pptr = P;
+        }
 
 #ifdef PMGRID
         if(!g_ags_pm_tab_ready) {
@@ -696,17 +777,13 @@ void ml_sfp_eval_ags_gas_near_zeta_batch(const int *target_indices, int n_target
 
         auto d_idx = g_ags_idx.d;
         auto d_out = g_ags_out.d;
-        const struct particle_data *kp = P;
-        const int treeBase   = All.TreeNodeIndexBase;
-        const int treeSlots  = All.TreeParticleSlots;
+        auto d_gas_leaf = g_ags_gas_leaf.d;
         const int localEnd   = treeBase + Numnodestree;
         const int foreignBeg = treeBase + MaxNodes;
         const int foreignEnd = foreignBeg + AllocatedForeignNodes;
         const int maxNodes   = MaxNodes;
         const int flCap      = soa->foreign_leaf_cap;
         const int nnAuxSize  = soa->nextnode_aux_size;
-        const integertime ti_cur = All.Ti_Current;
-        const double soft0_floor = (double)All.ForceSoftening[0];
 
         const Vec3<MyFloat>     *t_center  = soa->center;
         const MyFloat           *t_len     = soa->len;
@@ -738,20 +815,19 @@ void ml_sfp_eval_ags_gas_near_zeta_batch(const int *target_indices, int n_target
                 out.ok = 1;
 
                 const int target_idx = d_idx(m);
-                const double pmass_i = (double)kp[target_idx].Mass;
+                if(target_idx < 0 || target_idx >= n_gas) {out.ok = 0; d_out(m) = out; return;}
+                const SfpAgsGasLeaf tg = d_gas_leaf(target_idx);
+                const double pmass_i = tg.mass;
                 if(!(pmass_i > 0.0)) {d_out(m) = out; return;}
+                if(tg.soft < 0.0) {out.ok = 0; d_out(m) = out; return;}
 
-                double h_i = (double)kp[target_idx].ForceSoftening;
-                if(h_i < soft0_floor) {h_i = soft0_floor;}
+                double h_i = tg.soft;
                 double zeta_i = 0.0;
-                grav_target_select_soft_and_zeta(0, kp[target_idx].AGS_zeta, h_i, zeta_i);
-                const double px_i = (double)kp[target_idx].Pos[0];
-                const double py_i = (double)kp[target_idx].Pos[1];
-                const double pz_i = (double)kp[target_idx].Pos[2];
-                const double vx_i = (double)kp[target_idx].Vel[0];
-                const double vy_i = (double)kp[target_idx].Vel[1];
-                const double vz_i = (double)kp[target_idx].Vel[2];
-                (void)vx_i; (void)vy_i; (void)vz_i;
+                grav_target_select_soft_and_zeta(0, tg.zeta, h_i, zeta_i);
+                const double px_i = tg.pos[0], py_i = tg.pos[1], pz_i = tg.pos[2];
+#if defined(COMPUTE_JERK_IN_GRAVTREE) && defined(ADAPTIVE_TREEFORCE_UPDATE)
+                const double vx_i = tg.vel[0], vy_i = tg.vel[1], vz_i = tg.vel[2];
+#endif
 
 #ifdef PMGRID
 #ifdef PM_PLACEHIGHRESREGION
@@ -770,36 +846,23 @@ void ml_sfp_eval_ags_gas_near_zeta_batch(const int *target_indices, int n_target
                 while(no >= 0) {
                     if(no < treeBase) {
                         if(no >= treeSlots || no >= nnAuxSize) {out.ok = 0; break;}
-                        const volatile int is_other_gas = (no != target_idx && kp[no].Type == 0 && kp[no].Mass > 0.0) ? 1 : 0;
-                        if(is_other_gas) {
-                            double jx = (double)kp[no].Pos[0];
-                            double jy = (double)kp[no].Pos[1];
-                            double jz = (double)kp[no].Pos[2];
-                            if(kp[no].Ti_current != ti_cur) {
-#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(BOX_REFLECT_X) || defined(BOX_REFLECT_Y) || defined(BOX_REFLECT_Z)
-                                out.ok = 0; break;
-#else
-                                const double dt_drift = get_drift_factor_impl(kp[no].Ti_current, ti_cur,
-                                                                              timestep_dilation_factor(no, kp), &dtab_snap);
-                                if(!isfinite(dt_drift)) {out.ok = 0; break;}
-                                jx += (double)kp[no].Vel[0] * dt_drift;
-                                jy += (double)kp[no].Vel[1] * dt_drift;
-                                jz += (double)kp[no].Vel[2] * dt_drift;
-#endif
-                            }
+                        if(no < n_gas && no != target_idx) {
+                            const SfpAgsGasLeaf gl = d_gas_leaf(no);
+                            if(gl.mass > 0.0) {
+                                if(gl.soft < 0.0) {out.ok = 0; break;}
+                                const double jx = gl.pos[0], jy = gl.pos[1], jz = gl.pos[2];
                             double dx = jx - px_i;
                             double dy = jy - py_i;
                             double dz = jz - pz_i;
                             gravity_box_nearest_image(dx, dy, dz, -1);
                             const double r2 = dx*dx + dy*dy + dz*dz;
                             if(r2 > 0.0) {
-                                double h_p = (double)kp[no].ForceSoftening;
-                                if(h_p < soft0_floor) {h_p = soft0_floor;}
+                                const double h_p = gl.soft;
                                 const double h_max = (h_i > h_p) ? h_i : h_p;
                                 if(r2 < h_max * h_max) {
                                     const double r = sqrt(r2);
-                                    double fac_corr = grav_ags_zeta_pair_corr(r, pmass_i, (double)kp[no].Mass, 0, 0,
-                                                                              h_i, h_p, zeta_i, (double)kp[no].AGS_zeta);
+                                    double fac_corr = grav_ags_zeta_pair_corr(r, pmass_i, gl.mass, 0, 0,
+                                                                              h_i, h_p, zeta_i, gl.zeta);
                                     if(fac_corr != 0.0) {
 #ifdef PMGRID
                                         const int tabindex = grav_pm_shortrange_tabindex(asmthfac, r);
@@ -810,12 +873,13 @@ void ml_sfp_eval_ags_gas_near_zeta_batch(const int *target_indices, int n_target
                                         da1 += fac_corr * dy;
                                         da2 += fac_corr * dz;
 #if defined(COMPUTE_JERK_IN_GRAVTREE) && defined(ADAPTIVE_TREEFORCE_UPDATE)
-                                        dj0 += fac_corr * ((double)kp[no].Vel[0] - vx_i);
-                                        dj1 += fac_corr * ((double)kp[no].Vel[1] - vy_i);
-                                        dj2 += fac_corr * ((double)kp[no].Vel[2] - vz_i);
+                                        dj0 += fac_corr * (gl.vel[0] - vx_i);
+                                        dj1 += fac_corr * (gl.vel[1] - vy_i);
+                                        dj2 += fac_corr * (gl.vel[2] - vz_i);
 #endif
                                     }
                                 }
+                            }
                             }
                         }
                         no = t_nn_aux[no];
@@ -832,6 +896,12 @@ void ml_sfp_eval_ags_gas_near_zeta_batch(const int *target_indices, int n_target
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
                     if((double)t_gasmass[slot] <= 0.0) {no = t_sib[slot]; continue;}
 #endif
+                    const unsigned int nflags = t_flags[slot];
+                    if(in_local && !(nflags & (1u << BITFLAG_TOPLEVEL)) &&
+                       (NODE_TYPE_PRESENCE(nflags) & 1u) == 0u) {
+                        no = t_sib[slot];
+                        continue;
+                    }
                     int fl_tag = 0;
                     int fs = -1;
                     if(in_foreign) {
@@ -839,7 +909,7 @@ void ml_sfp_eval_ags_gas_near_zeta_batch(const int *target_indices, int n_target
                         if(fs < 0 || fs >= flCap) {out.ok = 0; break;}
                         fl_tag = t_fl_tag[fs];
                     }
-                    const grav_node_kind_t node_kind = grav_classify_node(in_foreign ? 1 : 0, fl_tag, t_next[slot], t_flags[slot]);
+                    const grav_node_kind_t node_kind = grav_classify_node(in_foreign ? 1 : 0, fl_tag, t_next[slot], nflags);
 
                     if(node_kind == GRAV_NODE_FOREIGN_LEAF) {
                         int ptype_sec = -1;
@@ -924,6 +994,9 @@ void ml_sfp_eval_ags_gas_near_zeta_batch(const int *target_indices, int n_target
 
         g_ags_out.copy_to_host(exec, n_targets);
         exec.fence();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(n_targets >= 4096)
+#endif
         for(int m = 0; m < n_targets; m++) {
             const SfpAgsNearOut &o = g_ags_out.h(m);
             ok_out[m] = o.ok;
@@ -965,6 +1038,9 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
     init_ema();
     g_patches.clear();
     g_synthesized_indices.clear();
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) && !defined(ADAPTIVE_GRAVSOFT_FORALL)
+    g_ags_leaf_step = -1;
+#endif
 #if defined(ML_SFP_SPARSE_POISSON)
     g_sp_candidates.clear();
 #endif

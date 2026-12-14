@@ -268,10 +268,7 @@ static bool fit_peak_potential(const std::vector<SampleRec> &samps,
     std::vector<double> an_arr(N);
     for(int n = 0; n < N; n++) {
         const SampleRec &sr = samps[idx_list[n]];
-        const double ax = sr.acc[0] - pk.a0[0];
-        const double ay = sr.acc[1] - pk.a0[1];
-        const double az = sr.acc[2] - pk.a0[2];
-        an_arr[n] = sqrt(ax*ax + ay*ay + az*az);
+        an_arr[n] = sr.anorm;
     }
     std::sort(an_arr.begin(), an_arr.end());
     const double a_scale = an_arr[N / 2] + 1.0e-30;
@@ -284,7 +281,19 @@ static bool fit_peak_potential(const std::vector<SampleRec> &samps,
      * Eliminates shrinking-sphere median jitter |dc| ~ 0.003-0.015 (which otherwise causes Brownian
      * random-walk heating 0.5*M*w^2*|dc|^2 per window and rejects core particles from promotion). */
     {
-        const double r_ray_max = std::max(0.5 * r_max, 4.0 * r_min);
+        std::vector<double> deep_r;
+        deep_r.reserve(N);
+        for(int n = 0; n < N; n++) {
+            if(!samps[idx_list[n]].is_deep) {continue;}
+            deep_r.push_back(do_min_image(Vec3<double>{samps[idx_list[n]].pos[0], samps[idx_list[n]].pos[1], samps[idx_list[n]].pos[2]}, ctr).norm());
+        }
+        /* Only run inner-quartile ray refinement when enough deep samples exist; if fewer
+         * than DO_MIN_PEAK_SAMPS deep samples are present (e.g. small deep rungs inside a
+         * well-sampled outer halo), keep the shrinking-sphere center ctr instead of aborting! */
+        if((int)deep_r.size() >= DO_MIN_PEAK_SAMPS) {
+        std::sort(deep_r.begin(), deep_r.end());
+        const double r_25 = deep_r[(deep_r.size() - 1) / 4];
+        const double r_ray_max = std::min(0.35 * r_max, std::max(4.0 * r_min, r_25));
         const double r_soft    = std::max(2.0 * r_min, 1.0e-6);
         const double a_ray_min = 0.15 * a_scale;
         Vec3<double> c_cur = pk.ctr;
@@ -300,7 +309,7 @@ static bool fit_peak_potential(const std::vector<SampleRec> &samps,
                 const SampleRec &sr = samps[idx_list[n]];
                 const Vec3<double> d = do_min_image(Vec3<double>{sr.pos[0], sr.pos[1], sr.pos[2]}, c_cur);
                 const double r = d.norm();
-                if(r < 1.0e-12 || r > r_ray_max) {continue;}
+                if(!sr.is_deep || r < 1.0e-12 || r > r_ray_max) {continue;}
                 const Vec3<double> ai{sr.acc[0] - pk.a0[0], sr.acc[1] - pk.a0[1], sr.acc[2] - pk.a0[2]};
                 const double an = ai.norm();
                 if(!(an >= a_ray_min)) {continue;}
@@ -356,7 +365,7 @@ static bool fit_peak_potential(const std::vector<SampleRec> &samps,
             const Vec3<double> p{sr.pos[0], sr.pos[1], sr.pos[2]};
             const Vec3<double> d0 = do_min_image(p, ctr);
             const double r0 = d0.norm();
-            if(r0 < 1.0e-12 || r0 > r_ray_max) {continue;}
+            if(!sr.is_deep || r0 < 1.0e-12 || r0 > r_ray_max) {continue;}
             const Vec3<double> ai{sr.acc[0] - pk.a0[0], sr.acc[1] - pk.a0[1], sr.acc[2] - pk.a0[2]};
             const double an = ai.norm();
             if(!(an >= a_ray_min)) {continue;}
@@ -382,6 +391,7 @@ static bool fit_peak_potential(const std::vector<SampleRec> &samps,
             pk.r_min = r_min;
             pk.r_max = r_max;
         }
+        } /* deep_r.size() >= DO_MIN_PEAK_SAMPS */
     }
 
     const double lr0 = log(r_min), lr1 = log(r_max);
@@ -398,7 +408,7 @@ static bool fit_peak_potential(const std::vector<SampleRec> &samps,
         int k0, k1;
     };
     std::vector<PreBasis> pre(N);
-    const double a_floor = 0.05 * a_scale;
+    const double a_floor = 0.10 * a_scale;
     std::vector<double> inv_a(N);
     double sum_inv_a2 = 0.0;
     double sum_r2_inv_a2 = 0.0;
@@ -406,7 +416,7 @@ static bool fit_peak_potential(const std::vector<SampleRec> &samps,
     const double r_kn0 = std::max(pk.r_knots[0], 1.0e-12);
     const double r_kn1 = pk.r_knots[DO_N_KNOTS - 1];
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(N >= 512)
+#pragma omp parallel for schedule(static) if(N >= 2048)
 #endif
     for(int n = 0; n < N; n++) {
         const SampleRec &sr = samps[idx_list[n]];
@@ -442,7 +452,10 @@ static bool fit_peak_potential(const std::vector<SampleRec> &samps,
         }
         pre[n] = pb;
         const double yd_n = sqrt(pb.yd[0]*pb.yd[0] + pb.yd[1]*pb.yd[1] + pb.yd[2]*pb.yd[2]);
-        inv_a[n] = 1.0 / std::max(yd_n, a_floor);
+        const double a_den = std::max(yd_n, std::max(sr.anorm * 0.25, a_floor));
+        /* Dimensionless weight O(1) prevents ATA pivot underflow (<1e-30) on high-accel SMBH cusps */
+        inv_a[n] = a_scale / a_den;
+        w[n] = sr.is_deep ? 1.0 : 0.25;
     }
     /* Deterministic serial scalar sums (thread-count-invariant regularization; Codex P2-1) */
     for(int n = 0; n < N; n++) {
@@ -457,7 +470,7 @@ static bool fit_peak_potential(const std::vector<SampleRec> &samps,
     double ATy[DO_N_PARAMS];
     std::vector<double> rn(N), rn_s(N);
 #ifdef _OPENMP
-    const int n_thr = (N >= 512) ? omp_get_max_threads() : 1;
+    const int n_thr = (N >= 2048) ? omp_get_max_threads() : 1;
 #else
     const int n_thr = 1;
 #endif
@@ -572,7 +585,7 @@ static bool fit_peak_potential(const std::vector<SampleRec> &samps,
         pk.T0[1][2] = pk.T0[2][1] = c[DO_N_KNOTS + 4];
 
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(N >= 512)
+#pragma omp parallel for schedule(static) if(N >= 2048)
 #endif
         for(int n = 0; n < N; n++) {
             const PreBasis &pb = pre[n];
@@ -580,13 +593,13 @@ static bool fit_peak_potential(const std::vector<SampleRec> &samps,
             const double apx = -g * pb.rh[0] + pk.T0[0][0]*pb.dx[0] + pk.T0[0][1]*pb.dx[1] + pk.T0[0][2]*pb.dx[2];
             const double apy = -g * pb.rh[1] + pk.T0[1][0]*pb.dx[0] + pk.T0[1][1]*pb.dx[1] + pk.T0[1][2]*pb.dx[2];
             const double apz = -g * pb.rh[2] + pk.T0[2][0]*pb.dx[0] + pk.T0[2][1]*pb.dx[1] + pk.T0[2][2]*pb.dx[2];
-            const double ap_n = sqrt(apx*apx + apy*apy + apz*apz);
-            const double ia = 1.0 / std::max(ap_n, a_floor);
-            inv_a[n] = ia;
+            const double yd_n = sqrt(pb.yd[0]*pb.yd[0] + pb.yd[1]*pb.yd[1] + pb.yd[2]*pb.yd[2]);
+            const double a_den = std::max(yd_n, std::max(samps[idx_list[n]].anorm * 0.25, a_floor));
+            inv_a[n] = a_scale / a_den;
             const double rx = apx - pb.yd[0];
             const double ry = apy - pb.yd[1];
             const double rz = apz - pb.yd[2];
-            const double rv = sqrt(rx*rx + ry*ry + rz*rz) * ia;
+            const double rv = sqrt(rx*rx + ry*ry + rz*rz) / a_den;
             rn[n] = rv;
             rn_s[n] = rv;
         }
@@ -601,14 +614,12 @@ static bool fit_peak_potential(const std::vector<SampleRec> &samps,
         std::nth_element(rn_s.begin(), rn_s.begin() + N / 2, rn_s.end());
         const double delta = std::max(1.345 * rn_s[N / 2], 1.0e-3);
         for(int n = 0; n < N; n++) {
-            w[n] = (rn[n] <= delta) ? 1.0 : (delta / std::max(rn[n], 1.0e-30));
+            const double base_w = samps[idx_list[n]].is_deep ? 1.0 : 0.25;
+            w[n] = base_w * ((rn[n] <= delta) ? 1.0 : (delta / std::max(rn[n], 1.0e-30)));
         }
     }
 
     for(int k = 0; k < DO_N_KNOTS; k++) {pk.g_knots[k] = std::max(0.0, c[k]);}
-    /* Keep inner_gamma = 1.0 inside r_knots[0] to match the fitted harmonic basis b0 = r / r_knots[0]
-     * identically (prevents a discontinuous r->0 force jump that slingshots core-crossing orbits). */
-    pk.inner_gamma = 1.0;
     pk.T0[0][0] = c[DO_N_KNOTS + 0];
     pk.T0[1][1] = c[DO_N_KNOTS + 1];
     pk.T0[2][2] = -(c[DO_N_KNOTS + 0] + c[DO_N_KNOTS + 1]);
@@ -616,21 +627,64 @@ static bool fit_peak_potential(const std::vector<SampleRec> &samps,
     pk.T0[0][2] = pk.T0[2][0] = c[DO_N_KNOTS + 3];
     pk.T0[1][2] = pk.T0[2][1] = c[DO_N_KNOTS + 4];
 
+    /* Match the inner continuation (r <= r_knots[0]) consistently with actual inner residuals:
+     * default harmonic core (gamma=1, matching PreBasis), switching to finite r^-1 cusp
+     * (gamma=0) only when both the fitted force slope decreases outward (g_1 <= g_0) AND
+     * the inner samples have strictly lower residual under gamma=0 than gamma=1 (Codex P1). */
+    pk.inner_gamma = 1.0;
+    if(pk.g_knots[1] <= pk.g_knots[0] && pk.g_knots[0] > 0.0) {
+        double e2_g1 = 0.0, e2_g0 = 0.0;
+        int n_in_kn0 = 0;
+        const double r0_sq = pk.r_knots[0] * pk.r_knots[0];
+        for(int n = 0; n < N; n++) {
+            const PreBasis &pb = pre[n];
+            if(pb.r2 > r0_sq) {continue;}
+            const double tx = pk.T0[0][0]*pb.dx[0] + pk.T0[0][1]*pb.dx[1] + pk.T0[0][2]*pb.dx[2] - pb.yd[0];
+            const double ty = pk.T0[1][0]*pb.dx[0] + pk.T0[1][1]*pb.dx[1] + pk.T0[1][2]*pb.dx[2] - pb.yd[1];
+            const double tz = pk.T0[2][0]*pb.dx[0] + pk.T0[2][1]*pb.dx[1] + pk.T0[2][2]*pb.dx[2] - pb.yd[2];
+            const double g1 = pb.b0 * pk.g_knots[0];
+            const double g0 = pk.g_knots[0];
+            const double r1x = -g1 * pb.rh[0] + tx, r1y = -g1 * pb.rh[1] + ty, r1z = -g1 * pb.rh[2] + tz;
+            const double r0x = -g0 * pb.rh[0] + tx, r0y = -g0 * pb.rh[1] + ty, r0z = -g0 * pb.rh[2] + tz;
+            e2_g1 += r1x*r1x + r1y*r1y + r1z*r1z;
+            e2_g0 += r0x*r0x + r0y*r0y + r0z*r0z;
+            n_in_kn0++;
+        }
+        if(n_in_kn0 > 0 && e2_g0 < e2_g1) {pk.inner_gamma = 0.0;}
+    }
+
     std::vector<double> rels(N);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(N >= 512)
+#pragma omp parallel for schedule(static) if(N >= 2048)
 #endif
     for(int n = 0; n < N; n++) {
         const SampleRec &sr = samps[idx_list[n]];
         const PreBasis &pb = pre[n];
-        const double g = pb.b0 * pk.g_knots[pb.k0] + pb.b1 * pk.g_knots[pb.k1];
+        const double g = (pb.r2 <= pk.r_knots[0] * pk.r_knots[0] && pk.inner_gamma == 0.0)
+                         ? pk.g_knots[0]
+                         : (pb.b0 * pk.g_knots[pb.k0] + pb.b1 * pk.g_knots[pb.k1]);
         const double rx = (-g * pb.rh[0] + pk.T0[0][0]*pb.dx[0] + pk.T0[0][1]*pb.dx[1] + pk.T0[0][2]*pb.dx[2]) - pb.yd[0];
         const double ry = (-g * pb.rh[1] + pk.T0[1][0]*pb.dx[0] + pk.T0[1][1]*pb.dx[1] + pk.T0[1][2]*pb.dx[2]) - pb.yd[1];
         const double rz = (-g * pb.rh[2] + pk.T0[2][0]*pb.dx[0] + pk.T0[2][1]*pb.dx[1] + pk.T0[2][2]*pb.dx[2]) - pb.yd[2];
-        rels[n] = sqrt(rx*rx + ry*ry + rz*rz) / std::max(sr.anorm, 1.0e-30);
+        const double yd_n = sqrt(pb.yd[0]*pb.yd[0] + pb.yd[1]*pb.yd[1] + pb.yd[2]*pb.yd[2]);
+        const double a_den = std::max(yd_n, std::max(sr.anorm * 0.25, a_floor));
+        rels[n] = sqrt(rx*rx + ry*ry + rz*rz) / a_den;
     }
-    std::nth_element(rels.begin(), rels.begin() + N / 2, rels.end());
-    pk.med_rel_res = rels[N / 2];
+    int n_deep = 0;
+    for(int n = 0; n < N; n++) {if(samps[idx_list[n]].is_deep) {n_deep++;}}
+    const int n_med = (n_deep >= DO_MIN_PEAK_SAMPS) ? n_deep : N;
+    if(n_deep >= DO_MIN_PEAK_SAMPS) {
+        std::vector<double> deep_rels;
+        deep_rels.reserve(n_deep);
+        for(int n = 0; n < N; n++) {
+            if(samps[idx_list[n]].is_deep) {deep_rels.push_back(rels[n]);}
+        }
+        std::nth_element(deep_rels.begin(), deep_rels.begin() + n_med / 2, deep_rels.end());
+        pk.med_rel_res = deep_rels[n_med / 2];
+    } else {
+        std::nth_element(rels.begin(), rels.begin() + n_med / 2, rels.end());
+        pk.med_rel_res = rels[n_med / 2];
+    }
     pk.valid = (pk.med_rel_res <= DO_PEAK_REL_MAX) ? 1 : 0;
     return (pk.valid != 0);
 }
@@ -716,6 +770,8 @@ static long long g_stat_promoted_parts = 0;
 static long long g_stat_peaks_fit = 0;
 static long long g_stat_stragglers = 0;
 static long long g_stat_rot_windows = 0;
+static long long g_stat_rej_r = 0, g_stat_rej_rel = 0;
+static long long g_stat_fit_attempts = 0, g_stat_fit_ok = 0, g_stat_fit_rej_med = 0;
 static double    g_time_fit = 0.0;
 static double    g_time_sub = 0.0;
 
@@ -1191,7 +1247,9 @@ static void discover_peaks_rank0(const std::vector<SampleRec> &all_samps, std::v
         const double r_max = std::max(cands[n_take - 1].first * 1.15, r_min * 2.0);
 
         LearnedPeak pk;
+        g_stat_fit_attempts++;
         if(fit_peak_potential(all_samps, pk_idx, ctr, v_ctr, a_com, r_min, r_max, pk)) {
+            g_stat_fit_ok++;
             std::vector<int> claimed_now;
             claimed_now.reserve(pk_idx.size());
             int n_deep_in_pk = 0;
@@ -1303,9 +1361,14 @@ static void discover_peaks_rank0(const std::vector<SampleRec> &all_samps, std::v
                 }
                 peaks_out.push_back(pk);
             } else {
+                if(n_deep_in_pk < DO_MIN_DEEP_PARTS || n_deep_claimed < min_deep_req) {g_stat_rej_r++;}
+                else {g_stat_rej_rel++;}
                 claimed[seed] = 1;
             }
         } else {
+            if(pk.med_rel_res > DO_PEAK_REL_MAX) {g_stat_fit_rej_med++;}
+            if(pk.med_rel_res > DO_PEAK_REL_MAX) {g_stat_rej_rel++;}
+            else {g_stat_rej_r++;}
             for(int k = 0; k < std::min(n_take, DO_MIN_PEAK_SAMPS); k++) {claimed[cands[k].second] = 1;}
         }
     }
@@ -2615,15 +2678,15 @@ void ml_deep_orbit_finalize(void)
 {
     ml_deep_orbit_release_device_pools();
 
-    long long loc[5] = {g_stat_windows, g_stat_promoted_parts, g_stat_peaks_fit, g_stat_stragglers, g_stat_early_closes};
-    long long glob[5] = {0, 0, 0, 0, 0};
-    MPI_Reduce(loc, glob, 5, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+    long long loc[10] = {g_stat_windows, g_stat_promoted_parts, g_stat_peaks_fit, g_stat_stragglers, g_stat_early_closes, g_stat_rej_r, g_stat_rej_rel, g_stat_fit_attempts, g_stat_fit_ok, g_stat_fit_rej_med};
+    long long glob[10] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    MPI_Reduce(loc, glob, 10, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
     double tloc[2] = {g_time_fit, g_time_sub}, tmax[2] = {0.0, 0.0};
     MPI_Reduce(tloc, tmax, 2, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
     if(ThisTask == 0) {
-        printf("ML_DEEP_ORBIT summary: windows=%lld avg_peaks=%.2f promoted_parts=%lld stragglers=%lld early_close=%lld maxrank_s(fit=%.2f sub=%.2f) rot_wins=%lld\n",
+        printf("ML_DEEP_ORBIT summary: windows=%lld avg_peaks=%.2f promoted_parts=%lld stragglers=%lld early_close=%lld rej_r=%lld rej_rel=%lld fit(att=%lld ok=%lld rej_med=%lld) maxrank_s(fit=%.2f sub=%.2f) rot_wins=%lld\n",
                g_stat_windows, (double)g_stat_peaks_fit / std::max(g_stat_windows, 1LL),
-               glob[1], glob[3], g_stat_early_closes, tmax[0], tmax[1], g_stat_rot_windows);
+               glob[1], glob[3], glob[4], glob[5], glob[6], glob[7], glob[8], glob[9], tmax[0], tmax[1], g_stat_rot_windows);
         fflush(stdout);
     }
 }
