@@ -176,17 +176,21 @@ def lineage():
 
 def test_lineage(lineage):
     assert_finished(lineage)
-    res = identity_record(snaps(lineage["out"]))
+    s = snaps(lineage["out"])
+    res = identity_record(s)
     assert_unique(res)
     assert res["n"] == 65, f"{res['n']} snapshots"
     assert res["max_stars_per_id"] > 64 and res["max_generation"] > 31, "set-up: no ID past the old rollover"
-    assert res["gas_high"] > 0 and res["star_high"] > 0, "set-up: no split cell or no star with a number >= 2^31"
+    stars = read(s[-1][1])[4][1]
+    from_split = int(np.sum((stars >= B31) & ((stars & (B31 - np.uint64(1))) != 0)))
+    from_original = int(np.sum((stars >= B31) & ((stars & (B31 - np.uint64(1))) == 0)))
+    print(f"RESULT lineage: stars >= 2^31 born from split cells {from_split}, from original cells {from_original}")
+    assert from_split > 0 and from_original > 0, "set-up: no lineage mixing splits and spawns past bit 31"
     assert res["top"] == 0, f"{res['top']} top-bit numbers"
 
 
-def test_parent(lineage):
-    assert_finished(lineage)
-    s = snaps(lineage["out"])
+def parent_record(s):
+    """the group finder's lookup of every new key of snapshot n+1 in the keys of snapshot n, against the deepest number range holding it"""
     new = found = found_high = bad = owners_bad = 0
     old_children = set()
     prev = None
@@ -213,13 +217,19 @@ def test_parent(lineage):
             gas.setdefault(a, []).append((a, c, gg))
         prev = (keys, gas)
     old = sorted(old_children)
-    got = hbt("parent", [(1, c) for c in old])
+    got = hbt("parent", [(1, c) for c in old]) if old else []
     old_bad = sum(1 for c, g in zip(old, got) if g[0] != "1" or int(g[2]) != c ^ (1 << (c.bit_length() - 1)))
-    print(f"RESULT parent: new keys {new}, found through a parent {found} ({found / max(1, new):.3f}), of them >= 2^31 {found_high}, "
-          f"wrong parent {bad}, keys in more than one range {owners_bad}; numbers below 2^31 {len(old)}, old parent differs {old_bad}")
+    res = dict(new=new, found=found, found_high=found_high, bad=bad, owners_bad=owners_bad, old=len(old), old_bad=old_bad)
+    print(f"RESULT parent: {res}")
     assert bad == 0 and owners_bad == 0, f"HBT PARENT WRONG: {bad} keys matched to another cell than their range's owner, {owners_bad} keys in two deepest ranges"
     assert old_bad == 0, f"HBT PARENT WRONG: {old_bad} numbers below 2^31 whose parent is not the number with its highest bit cleared"
-    assert found >= 1000 and found_high >= 100 and found >= 0.5 * new, "set-up: too few new keys found through their parent"
+    return res
+
+
+def test_parent(lineage):
+    assert_finished(lineage)
+    res = parent_record(snaps(lineage["out"]))
+    assert res["found"] >= 1000 and res["found_high"] >= 100 and res["found"] >= 0.5 * res["new"], "set-up: too few new keys found through their parent"
 
 
 def test_continuation(lineage):
@@ -247,7 +257,9 @@ def test_topbit():
     assert_finished(r)
     lines = r["log"].splitlines()
     rewrite = [l for l in lines if l.startswith("Child IDs: initial conditions rewritten uniquely:")]
-    logged = sum(int(l.split(":")[1].split()[0]) for l in lines if l.startswith("Task ") and "child numbers taken from the top-bit range" in l)
+    # the step at TimeMax forms stars after the last snapshot, which is written at its start: count what was logged before it
+    last = max(i for i, l in enumerate(lines) if l.startswith("writing snapshot file"))
+    logged = sum(int(l.split(":")[1].split()[0]) for l in lines[:last] if l.startswith("Task ") and "child numbers taken from the top-bit range" in l)
     s = snaps(r["out"])
     res = identity_record(s)
     kids, other_top, gas1, star1 = set(), 0, 0, 0
@@ -270,6 +282,13 @@ def test_topbit():
     assert logged == len(kids), f"TOP BIT COUNT WRONG: log {logged}, made {len(kids)}"
     assert len(kids) >= 8 and gas1 > 0 and star1 > 0, "set-up: too few children, or not both splits and spawns"
     assert with_parent == 0, f"TOP BIT WRONG: {with_parent} top-bit numbers with a parent"
+    # every other cell starts at bit 31 (KEEP_CHILD_IDS_IN_ICS): splits and spawns past bit 31, and the group finder follows them
+    last_snap = read(s[-1][1])
+    coded = [int(np.sum((last_snap[ty][1] >= B31) & ((last_snap[ty][1] & TOP) == 0))) for ty in (0, 4)]
+    print(f"RESULT topbit coded: gas cells {coded[0]}, stars {coded[1]} with numbers in [2^31, 2^63)")
+    assert coded[0] > 0 and coded[1] > 0, "set-up: no coded split cell or star"
+    par = parent_record(s)
+    assert par["found_high"] >= 100, "set-up: too few coded keys found through their parent"
 
 
 def test_exhausted():
