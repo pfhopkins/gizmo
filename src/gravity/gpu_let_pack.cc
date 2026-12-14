@@ -700,7 +700,7 @@ extern "C" int gpu_let_compute_local_payload(struct LETPerRankPayload *out,
 namespace {
 
 struct GpuLetDfsFrame {
-    int child, stop, parent_out;
+    int child, stop, parent_no, parent_out;
     int first_child, tail;
     size_t parent_pay, tail_pay;
 };
@@ -725,9 +725,26 @@ struct GpuLetPackPool {
     size_t *active_pay_off_d;
     unsigned char *out_kinds_d, *out_payload_d;
     LETSubtreeHeader *out_hdrs_d;
+    unsigned char *stage_kinds_h, *stage_payload_h;
+    LETSubtreeHeader *stage_hdrs_h;
+#if TREE_LEAF_BUCKET_SIZE > 1
+    int *p_bucket_idx_d;
+    GpuLetBucketNode *buckets_d;
+    unsigned char *b_kind_d, *b_bytes_d;
+    uint64_t *b_off_d;
+#endif
     size_t cap_p_kind, cap_n_kind, cap_p_off, cap_n_off, cap_p_bytes, cap_n_bytes;
-    size_t cap_open, cap_own, cap_domain, cap_next, cap_cover, cap_cover_rank;
-    size_t cap_pairs, cap_pair_leaf, cap_active, cap_out_kinds, cap_out_payload, cap_out_hdrs;
+    size_t cap_open, cap_own, cap_domain, cap_next, cap_cover;
+    size_t cap_cover_off, cap_cover_cnt, cap_rcut, cap_rcut2, cap_errtol;
+    size_t cap_periodic_half, cap_half_limit, cap_first_step, cap_cover_bounds;
+    size_t cap_pair_rec_cnt, cap_pair_pay_bytes, cap_pair_open_evals, cap_pair_leaf_counts, cap_errors;
+    size_t cap_active_d_idx, cap_active_k_idx, cap_active_tl, cap_active_hdr;
+    size_t cap_active_rec_off, cap_active_rec_base, cap_active_pay_off;
+    size_t cap_out_kinds, cap_out_payload, cap_out_hdrs;
+    size_t cap_stage_kinds, cap_stage_payload, cap_stage_hdrs;
+#if TREE_LEAF_BUCKET_SIZE > 1
+    size_t cap_p_bucket_idx, cap_buckets, cap_b_kind, cap_b_off, cap_b_bytes;
+#endif
     int *active_rec_base_d;
 };
 
@@ -735,7 +752,7 @@ static GpuLetPackPool g_gpu_let_pack_pool = {};
 
 static bool gpu_let_pool_grow(void **ptr, size_t *cap, size_t need, size_t item, const char *label)
 {
-    if(need <= *cap) {return true;}
+    if(*ptr != NULL && need <= *cap) {return true;}
     size_t want = *cap ? *cap : 1;
     while(want < need) {
         const size_t next = (want <= SIZE_MAX / 5 * 4) ? (want * 5) / 4 + 1 : need;
@@ -748,6 +765,17 @@ static bool gpu_let_pool_grow(void **ptr, size_t *cap, size_t need, size_t item,
     if(*ptr) {gizmo_gpu_free_device_unfenced(*ptr);}
     *ptr = fresh; *cap = want;
     return true;
+}
+
+static bool gpu_let_stage_grow(void **ptr, size_t *cap, size_t need, size_t item, const char *label)
+{
+    if(*ptr != NULL && need <= *cap) {return true;}
+    if(*ptr) {gizmo_gpu_free_pinned_host(*ptr); *ptr = NULL; *cap = 0;}
+    if(need == 0) {return true;}
+    if(need > SIZE_MAX / item) {return false;}
+    void *p = gizmo_gpu_alloc_pinned_host(need * item, label);
+    if(!p) {return false;}
+    *ptr = p; *cap = need; return true;
 }
 
 static void gpu_let_pool_release_ptr(void **p)
@@ -771,6 +799,13 @@ static void gpu_let_pool_release_all(void)
     LET_FREE_POOL(active_hdr_d); LET_FREE_POOL(active_rec_off_d); LET_FREE_POOL(active_pay_off_d);
     LET_FREE_POOL(active_rec_base_d);
     LET_FREE_POOL(out_kinds_d); LET_FREE_POOL(out_payload_d); LET_FREE_POOL(out_hdrs_d);
+    if(p.stage_kinds_h) gizmo_gpu_free_pinned_host(p.stage_kinds_h);
+    if(p.stage_payload_h) gizmo_gpu_free_pinned_host(p.stage_payload_h);
+    if(p.stage_hdrs_h) gizmo_gpu_free_pinned_host(p.stage_hdrs_h);
+#if TREE_LEAF_BUCKET_SIZE > 1
+    LET_FREE_POOL(p_bucket_idx_d); LET_FREE_POOL(buckets_d); LET_FREE_POOL(b_kind_d);
+    LET_FREE_POOL(b_off_d); LET_FREE_POOL(b_bytes_d);
+#endif
 #undef LET_FREE_POOL
     memset(&p, 0, sizeof(p));
 }
@@ -830,12 +865,35 @@ static void gpu_let_count_pair(const GpuLetPreEncodedTable &l, const GpuLetDestC
                                d.err_tol_force_acc, d.periodic_half, d.cover_half_limit,
                                d.is_first_step, d.cover_bounds_enabled, evals, errors)) {return;}
     GpuLetDfsFrame stack[96]; int sp = 1; int bad = 0;
-    stack[0] = {top.nextnode, top.sibling, -1, -1, -1, 0, 0};
+    stack[0] = {top.nextnode, top.sibling, l.domain_node_index[tl], -1, -1, -1, 0, 0};
     while(sp > 0) {
         GpuLetDfsFrame &f = stack[sp - 1];
         int child = f.child;
         if(child == f.stop || child < 0) {--sp; continue;}
         if(child < l.particle_slots) {
+#if TREE_LEAF_BUCKET_SIZE > 1
+            const int bidx = (l.num_buckets > 0 && child < l.num_part) ? l.p_bucket_idx[child] : -1;
+            if(bidx >= 0 && bidx < l.num_buckets && l.buckets[bidx].parent_no == f.parent_no &&
+               l.buckets[bidx].sib_terminator == f.stop) {
+                const GpuLetBucketNode &b = l.buckets[bidx];
+                GpuLetOpenNode q = {};
+                for(int z = 0; z < 3; ++z) {q.cen[z] = b.cen[z]; q.com[z] = b.com[z];}
+                q.len=b.len; q.mass=b.mass; q.soft=b.soft; q.n_sink=b.n_sink;
+                const int ess = gpu_let_node_essential(q, r, d.cover, d.cover_off, d.cover_cnt, d.rcut, d.rcut2,
+                    d.err_tol_force_acc, d.periodic_half, d.cover_half_limit, d.is_first_step,
+                    d.cover_bounds_enabled, evals, errors);
+                if(!ess) {
+                    ++(*rec_count); *pay_bytes += l.b_off[bidx + 1] - l.b_off[bidx];
+                } else {
+                    for(int m = 0; m < b.n_members; ++m) {
+                        const int member = b.members[m]; const int kind = (int) l.p_kind[member];
+                        if(kind <= 0 || kind >= LET_WIRE_KIND_COUNT) {Kokkos::atomic_exchange(errors + 2, 1); return;}
+                        ++(*rec_count); *pay_bytes += (uint64_t) l.kind_size[kind]; gpu_let_add_leaf(leaves, kind);
+                    }
+                }
+                f.child = b.boundary; continue;
+            }
+#endif
             const int kind = (int) l.p_kind[child];
             if(kind <= 0 || kind >= LET_WIRE_KIND_COUNT) {Kokkos::atomic_exchange(errors + 2, 1); return;}
             ++(*rec_count); *pay_bytes += (uint64_t) l.kind_size[kind]; gpu_let_add_leaf(leaves, kind);
@@ -856,7 +914,7 @@ static void gpu_let_count_pair(const GpuLetPreEncodedTable &l, const GpuLetDestC
                                       d.err_tol_force_acc, d.periodic_half, d.cover_half_limit,
                                       d.is_first_step, d.cover_bounds_enabled, evals, errors)) {
                 if(sp >= 96) {Kokkos::atomic_exchange(errors, 1); return;}
-                stack[sp++] = {n.nextnode, n.sibling, -1, -1, -1, 0, 0};
+                stack[sp++] = {n.nextnode, n.sibling, child, -1, -1, -1, 0, 0};
             }
             continue;
         }
@@ -889,7 +947,7 @@ static void gpu_let_emit_pair(const GpuLetPreEncodedTable &l, const GpuLetDestCo
     if(u < 0 || u >= l.num_nodes) {Kokkos::atomic_exchange(errors + 1, 1); return;}
     const GpuLetOpenNode &top = l.open_nodes[u];
     int sp = 1, w = 0; int bad = 0; long long ignored_evals = 0;
-    GpuLetDfsFrame fs[96]; fs[0] = {top.nextnode, top.sibling, -1, -1, -1, 0, 0};
+    GpuLetDfsFrame fs[96]; fs[0] = {top.nextnode, top.sibling, l.domain_node_index[tl], -1, -1, -1, 0, 0};
     while(sp > 0) {
         GpuLetDfsFrame &f = fs[sp - 1];
         if(f.child == f.stop || f.child < 0) {
@@ -919,6 +977,35 @@ static void gpu_let_emit_pair(const GpuLetPreEncodedTable &l, const GpuLetDestCo
         }
         const int child = f.child;
         if(child < l.particle_slots) {
+#if TREE_LEAF_BUCKET_SIZE > 1
+            const int bidx = (l.num_buckets > 0 && child < l.num_part) ? l.p_bucket_idx[child] : -1;
+            if(bidx >= 0 && bidx < l.num_buckets && l.buckets[bidx].parent_no == f.parent_no &&
+               l.buckets[bidx].sib_terminator == f.stop) {
+                const GpuLetBucketNode &b = l.buckets[bidx]; GpuLetOpenNode q = {};
+                for(int z = 0; z < 3; ++z) {q.cen[z] = b.cen[z]; q.com[z] = b.com[z];}
+                q.len=b.len; q.mass=b.mass; q.soft=b.soft; q.n_sink=b.n_sink;
+                if(!gpu_let_node_essential(q, r, d.cover, d.cover_off, d.cover_cnt, d.rcut, d.rcut2,
+                    d.err_tol_force_acc, d.periodic_half, d.cover_half_limit, d.is_first_step,
+                    d.cover_bounds_enabled, &ignored_evals, errors)) {
+                    const int kind = (int) l.b_kind[bidx]; const size_t this_pay = pay_base;
+                    const int out = w++; out_kinds[rec_base + out] = (unsigned char) kind;
+                    memcpy(out_payload + this_pay, l.b_bytes + l.b_off[bidx], (size_t)(l.b_off[bidx + 1] - l.b_off[bidx]));
+                    if(f.first_child < 0) f.first_child = out; else gpu_let_patch(out_payload, (int)out_kinds[rec_base + f.tail], f.tail_pay, rec_base + out, 0, l);
+                    f.tail = out; f.tail_pay = this_pay; pay_base += (size_t)(l.b_off[bidx + 1] - l.b_off[bidx]);
+                } else {
+                    for(int m = 0; m < b.n_members; ++m) {
+                        const int member = b.members[m]; const int kind = (int) l.p_kind[member];
+                        if(kind <= 0 || kind >= LET_WIRE_KIND_COUNT) {bad = 1; break;}
+                        const int out = w++; out_kinds[rec_base + out] = (unsigned char) kind;
+                        if(f.first_child < 0) f.first_child = out; else gpu_let_patch(out_payload, (int)out_kinds[rec_base + f.tail], f.tail_pay, rec_base + out, 0, l);
+                        memcpy(out_payload + pay_base, l.p_bytes + l.p_off[member], (size_t)l.kind_size[kind]);
+                        gpu_let_patch(out_payload, kind, pay_base, LET_WIRE_EXIT, 1, l);
+                        f.tail = out; f.tail_pay = pay_base; pay_base += (size_t)l.kind_size[kind];
+                    }
+                }
+                if(bad) {break;} f.child = b.boundary; continue;
+            }
+#endif
             const int kind = (int) l.p_kind[child];
             if(kind <= 0 || kind >= LET_WIRE_KIND_COUNT) {bad = 1; break;}
             const int out = w++; out_kinds[rec_base + out] = (unsigned char) kind;
@@ -947,7 +1034,7 @@ static void gpu_let_emit_pair(const GpuLetPreEncodedTable &l, const GpuLetDestCo
                 continue;
             }
             if(sp >= 96) {bad = 1; break;}
-            fs[sp++] = {n.nextnode, n.sibling, out, -1, -1, this_pay, 0};
+            fs[sp++] = {n.nextnode, n.sibling, child, out, -1, -1, this_pay, 0};
             continue;
         }
         if(child < l.node_base + l.max_nodes + l.max_foreign_nodes) {bad = 1; break;}
@@ -979,7 +1066,11 @@ extern "C" int gpu_let_pack_all_destinations(
        !local->n_off || !local->n_bytes || !local->open_nodes || !local->own_topleaves ||
        !local->domain_node_index || !local->nextnode || !dest->cover || !dest->cover_off || !dest->cover_cnt ||
        !dest->rcut || !dest->rcut2 || !dest->err_tol_force_acc || !dest->periodic_half ||
-       !dest->cover_half_limit || !dest->is_first_step || !dest->cover_bounds_enabled) {return 0;}
+       !dest->cover_half_limit || !dest->is_first_step || !dest->cover_bounds_enabled
+#if TREE_LEAF_BUCKET_SIZE > 1
+       || !local->p_bucket_idx || (local->num_buckets > 0 && (!local->buckets || !local->b_kind || !local->b_off || !local->b_bytes))
+#endif
+       ) {return 0;}
     for(int r = 0; r < dest->ntask; ++r) {send_per_rank[r] = NULL; send_kinds_per_rank[r] = NULL; send_hdr_per_rank[r] = NULL; send_payload_bytes[r] = 0; send_count[r] = send_units[r] = send_hdr_count[r] = 0;}
     *open_evals = 0; for(int q = 0; q < 4; ++q) leaf_counts[q] = 0;
     auto clean_decline = [&]() -> int {
@@ -996,9 +1087,16 @@ extern "C" int gpu_let_pack_all_destinations(
 #define LET_ENSURE(field, cap, n, item, label) if(!gpu_let_pool_grow((void **) &p.field, &p.cap, (n), (item), (label))) return clean_decline()
     LET_ENSURE(p_kind_d, cap_p_kind, np, sizeof(unsigned char), "let_p_kind"); LET_ENSURE(p_off_d, cap_p_off, np + 1, sizeof(uint64_t), "let_p_off"); LET_ENSURE(p_bytes_d, cap_p_bytes, local->total_particle_bytes, sizeof(unsigned char), "let_p_bytes");
     LET_ENSURE(n_kind_d, cap_n_kind, nn, sizeof(unsigned char), "let_n_kind"); LET_ENSURE(n_off_d, cap_n_off, nn + 1, sizeof(uint64_t), "let_n_off"); LET_ENSURE(n_bytes_d, cap_n_bytes, local->total_node_bytes, sizeof(unsigned char), "let_n_bytes"); LET_ENSURE(open_nodes_d, cap_open, nn, sizeof(GpuLetOpenNode), "let_open_nodes");
-    LET_ENSURE(own_topleaves_d, cap_own, local->n_own, sizeof(int), "let_own_topleaves"); LET_ENSURE(domain_node_index_d, cap_domain, local->n_topleaves, sizeof(int), "let_domain_index"); LET_ENSURE(nextnode_d, cap_next, local->nextnode_len, sizeof(int), "let_nextnode"); LET_ENSURE(cover_d, cap_cover, dest->total_cover_nodes, sizeof(LETCoverNode), "let_cover"); LET_ENSURE(cover_off_d, cap_cover_rank, dest->ntask + 1, sizeof(int), "let_cover_off"); LET_ENSURE(cover_cnt_d, cap_cover_rank, dest->ntask, sizeof(int), "let_cover_cnt");
-    LET_ENSURE(rcut_d, cap_cover_rank, dest->ntask, sizeof(double), "let_rcut"); LET_ENSURE(rcut2_d, cap_cover_rank, dest->ntask, sizeof(double), "let_rcut2"); LET_ENSURE(err_tol_force_acc_d, cap_cover_rank, dest->ntask, sizeof(double), "let_errtol"); LET_ENSURE(periodic_half_d, cap_cover_rank, (size_t)3 * dest->ntask, sizeof(double), "let_periodic_half"); LET_ENSURE(cover_half_limit_d, cap_cover_rank, dest->ntask, sizeof(double), "let_half_limit"); LET_ENSURE(is_first_step_d, cap_cover_rank, dest->ntask, sizeof(int), "let_first_step"); LET_ENSURE(cover_bounds_enabled_d, cap_cover_rank, dest->ntask, sizeof(unsigned char), "let_cover_bounds");
-    LET_ENSURE(pair_rec_cnt_d, cap_pairs, pairs, sizeof(int), "let_pair_counts"); LET_ENSURE(pair_pay_bytes_d, cap_pairs, pairs, sizeof(uint64_t), "let_pair_bytes"); LET_ENSURE(pair_open_evals_d, cap_pairs, pairs, sizeof(long long), "let_pair_evals"); LET_ENSURE(pair_leaf_counts_d, cap_pair_leaf, 4 * pairs, sizeof(long long), "let_pair_leaves"); LET_ENSURE(error_flags_d, cap_cover_rank, 4, sizeof(int), "let_error_flags");
+    LET_ENSURE(own_topleaves_d, cap_own, local->n_own, sizeof(int), "let_own_topleaves"); LET_ENSURE(domain_node_index_d, cap_domain, local->n_topleaves, sizeof(int), "let_domain_index"); LET_ENSURE(nextnode_d, cap_next, local->nextnode_len, sizeof(int), "let_nextnode"); LET_ENSURE(cover_d, cap_cover, dest->total_cover_nodes, sizeof(LETCoverNode), "let_cover"); LET_ENSURE(cover_off_d, cap_cover_off, dest->ntask + 1, sizeof(int), "let_cover_off"); LET_ENSURE(cover_cnt_d, cap_cover_cnt, dest->ntask, sizeof(int), "let_cover_cnt");
+    LET_ENSURE(rcut_d, cap_rcut, dest->ntask, sizeof(double), "let_rcut"); LET_ENSURE(rcut2_d, cap_rcut2, dest->ntask, sizeof(double), "let_rcut2"); LET_ENSURE(err_tol_force_acc_d, cap_errtol, dest->ntask, sizeof(double), "let_errtol"); LET_ENSURE(periodic_half_d, cap_periodic_half, (size_t)3 * dest->ntask, sizeof(double), "let_periodic_half"); LET_ENSURE(cover_half_limit_d, cap_half_limit, dest->ntask, sizeof(double), "let_half_limit"); LET_ENSURE(is_first_step_d, cap_first_step, dest->ntask, sizeof(int), "let_first_step"); LET_ENSURE(cover_bounds_enabled_d, cap_cover_bounds, dest->ntask, sizeof(unsigned char), "let_cover_bounds");
+    LET_ENSURE(pair_rec_cnt_d, cap_pair_rec_cnt, pairs, sizeof(int), "let_pair_counts"); LET_ENSURE(pair_pay_bytes_d, cap_pair_pay_bytes, pairs, sizeof(uint64_t), "let_pair_bytes"); LET_ENSURE(pair_open_evals_d, cap_pair_open_evals, pairs, sizeof(long long), "let_pair_evals"); LET_ENSURE(pair_leaf_counts_d, cap_pair_leaf_counts, 4 * pairs, sizeof(long long), "let_pair_leaves"); LET_ENSURE(error_flags_d, cap_errors, 4, sizeof(int), "let_error_flags");
+#if TREE_LEAF_BUCKET_SIZE > 1
+    LET_ENSURE(p_bucket_idx_d, cap_p_bucket_idx, np, sizeof(int), "let_bucket_idx");
+    LET_ENSURE(buckets_d, cap_buckets, local->num_buckets, sizeof(GpuLetBucketNode), "let_buckets");
+    LET_ENSURE(b_kind_d, cap_b_kind, local->num_buckets, sizeof(unsigned char), "let_bucket_kind");
+    LET_ENSURE(b_off_d, cap_b_off, (size_t)local->num_buckets + 1, sizeof(uint64_t), "let_bucket_off");
+    LET_ENSURE(b_bytes_d, cap_b_bytes, local->total_bucket_bytes, sizeof(unsigned char), "let_bucket_bytes");
+#endif
 #undef LET_ENSURE
     auto copy_h2d = [](void *dd, const void *hh, size_t bytes) {if(bytes) Kokkos::deep_copy(LetExSpace(), Kokkos::View<unsigned char *, LetDevSpace, LetUnmanaged>((unsigned char *)dd, bytes), Kokkos::View<const unsigned char *, Kokkos::HostSpace, LetUnmanaged>((const unsigned char *)hh, bytes));};
     copy_h2d(p.p_kind_d, local->p_kind, np);
@@ -1021,10 +1119,20 @@ extern "C" int gpu_let_pack_all_destinations(
     copy_h2d(p.cover_half_limit_d, dest->cover_half_limit, (size_t)dest->ntask * sizeof(double));
     copy_h2d(p.is_first_step_d, dest->is_first_step, (size_t)dest->ntask * sizeof(int));
     copy_h2d(p.cover_bounds_enabled_d, dest->cover_bounds_enabled, (size_t)dest->ntask);
+#if TREE_LEAF_BUCKET_SIZE > 1
+    copy_h2d(p.p_bucket_idx_d, local->p_bucket_idx, np * sizeof(int));
+    copy_h2d(p.buckets_d, local->buckets, (size_t)local->num_buckets * sizeof(GpuLetBucketNode));
+    copy_h2d(p.b_kind_d, local->b_kind, (size_t)local->num_buckets);
+    copy_h2d(p.b_off_d, local->b_off, ((size_t)local->num_buckets + 1) * sizeof(uint64_t));
+    copy_h2d(p.b_bytes_d, local->b_bytes, local->total_bucket_bytes);
+#endif
     Kokkos::deep_copy(LetExSpace(), Kokkos::View<int *, LetDevSpace, LetUnmanaged>(p.error_flags_d, 4), 0);
     GpuLetPreEncodedTable ld = *local;
     ld.p_kind=p.p_kind_d; ld.p_off=p.p_off_d; ld.p_bytes=p.p_bytes_d; ld.n_kind=p.n_kind_d; ld.n_off=p.n_off_d; ld.n_bytes=p.n_bytes_d;
     ld.open_nodes=p.open_nodes_d; ld.own_topleaves=p.own_topleaves_d; ld.domain_node_index=p.domain_node_index_d; ld.nextnode=p.nextnode_d;
+#if TREE_LEAF_BUCKET_SIZE > 1
+    ld.p_bucket_idx=p.p_bucket_idx_d; ld.buckets=p.buckets_d; ld.b_kind=p.b_kind_d; ld.b_off=p.b_off_d; ld.b_bytes=p.b_bytes_d;
+#endif
     GpuLetDestCover dd = *dest;
     dd.cover=p.cover_d; dd.cover_off=p.cover_off_d; dd.cover_cnt=p.cover_cnt_d; dd.rcut=p.rcut_d; dd.rcut2=p.rcut2_d;
     dd.err_tol_force_acc=p.err_tol_force_acc_d; dd.periodic_half=p.periodic_half_d; dd.cover_half_limit=p.cover_half_limit_d;
@@ -1061,16 +1169,29 @@ extern "C" int gpu_let_pack_all_destinations(
     }
     const size_t na=active_di.size();
 #define LET_ENSURE2(field, cap, n, item, label) if((n)>0 && !gpu_let_pool_grow((void **)&p.field,&p.cap,(n),(item),(label))) return clean_decline()
-    LET_ENSURE2(active_d_idx_d,cap_active,na,sizeof(int),"let_active_d"); LET_ENSURE2(active_k_idx_d,cap_active,na,sizeof(int),"let_active_k"); LET_ENSURE2(active_tl_d,cap_active,na,sizeof(int),"let_active_tl"); LET_ENSURE2(active_hdr_d,cap_active,na,sizeof(int),"let_active_hdr"); LET_ENSURE2(active_rec_off_d,cap_active,na,sizeof(int),"let_active_rec"); LET_ENSURE2(active_rec_base_d,cap_active,na,sizeof(int),"let_active_rec_base"); LET_ENSURE2(active_pay_off_d,cap_active,na,sizeof(size_t),"let_active_pay");
+    LET_ENSURE2(active_d_idx_d,cap_active_d_idx,na,sizeof(int),"let_active_d"); LET_ENSURE2(active_k_idx_d,cap_active_k_idx,na,sizeof(int),"let_active_k"); LET_ENSURE2(active_tl_d,cap_active_tl,na,sizeof(int),"let_active_tl"); LET_ENSURE2(active_hdr_d,cap_active_hdr,na,sizeof(int),"let_active_hdr"); LET_ENSURE2(active_rec_off_d,cap_active_rec_off,na,sizeof(int),"let_active_rec"); LET_ENSURE2(active_rec_base_d,cap_active_rec_base,na,sizeof(int),"let_active_rec_base"); LET_ENSURE2(active_pay_off_d,cap_active_pay_off,na,sizeof(size_t),"let_active_pay");
     LET_ENSURE2(out_kinds_d,cap_out_kinds,total_rec,sizeof(unsigned char),"let_out_kinds"); LET_ENSURE2(out_payload_d,cap_out_payload,total_pay,sizeof(unsigned char),"let_out_payload"); LET_ENSURE2(out_hdrs_d,cap_out_hdrs,total_hdr,sizeof(LETSubtreeHeader),"let_out_hdrs");
 #undef LET_ENSURE2
+    if(!gpu_let_stage_grow((void **)&p.stage_kinds_h, &p.cap_stage_kinds, total_rec, sizeof(unsigned char), "let_stage_kinds") ||
+       !gpu_let_stage_grow((void **)&p.stage_payload_h, &p.cap_stage_payload, total_pay, sizeof(unsigned char), "let_stage_payload") ||
+       !gpu_let_stage_grow((void **)&p.stage_hdrs_h, &p.cap_stage_hdrs, total_hdr, sizeof(LETSubtreeHeader), "let_stage_hdrs")) return clean_decline();
     if(na){copy_h2d(p.active_d_idx_d,active_di.data(),na*sizeof(int));copy_h2d(p.active_k_idx_d,active_ki.data(),na*sizeof(int));copy_h2d(p.active_tl_d,active_tl.data(),na*sizeof(int));copy_h2d(p.active_hdr_d,active_hdr.data(),na*sizeof(int));copy_h2d(p.active_rec_off_d,active_roff.data(),na*sizeof(int));copy_h2d(p.active_rec_base_d,active_rbase.data(),na*sizeof(int));copy_h2d(p.active_pay_off_d,active_pay.data(),na*sizeof(size_t));}
     Kokkos::parallel_for("gpu_let_pack_emit", Kokkos::RangePolicy<LetExSpace>(ex, 0, na), KOKKOS_LAMBDA(const size_t ai){const int di=p.active_d_idx_d[ai];const int r=(di<ld.this_task)?di:di+1;gpu_let_emit_pair(ld,dd,r,p.active_tl_d[ai],p.active_rec_off_d[ai],p.active_rec_base_d[ai],p.active_pay_off_d[ai],p.active_hdr_d[ai],p.out_kinds_d,p.out_payload_d,p.out_hdrs_d,p.error_flags_d);}); ex.fence();
     Kokkos::deep_copy(ex,Kokkos::View<int *,Kokkos::HostSpace,LetUnmanaged>(hflags,4),Kokkos::View<int *,LetDevSpace,LetUnmanaged>(p.error_flags_d,4)); ex.fence(); if(hflags[0]||hflags[1]||hflags[2]||hflags[3]) return clean_decline();
     for(int r=0;r<dest->ntask;++r) if(send_count[r]>0){send_kinds_per_rank[r]=(unsigned char*)malloc((size_t)send_count[r]); send_per_rank[r]=(unsigned char*)malloc(send_payload_bytes[r]); send_hdr_per_rank[r]=(LETSubtreeHeader*)malloc((size_t)send_hdr_count[r]*sizeof(LETSubtreeHeader)); if(!send_kinds_per_rank[r]||!send_per_rank[r]||!send_hdr_per_rank[r]) return clean_decline();}
-    for(int r=0;r<dest->ntask;++r) if(send_count[r]>0){Kokkos::deep_copy(ex,Kokkos::View<unsigned char *,Kokkos::HostSpace,LetUnmanaged>(send_kinds_per_rank[r],(size_t)send_count[r]),Kokkos::View<unsigned char *,LetDevSpace,LetUnmanaged>(p.out_kinds_d+rank_rec_base[r],(size_t)send_count[r]));Kokkos::deep_copy(ex,Kokkos::View<unsigned char *,Kokkos::HostSpace,LetUnmanaged>(send_per_rank[r],rank_pay[r]),Kokkos::View<unsigned char *,LetDevSpace,LetUnmanaged>(p.out_payload_d+rank_pay_base[r],rank_pay[r]));Kokkos::deep_copy(ex,Kokkos::View<LETSubtreeHeader *,Kokkos::HostSpace,LetUnmanaged>(send_hdr_per_rank[r],send_hdr_count[r]),Kokkos::View<LETSubtreeHeader *,LetDevSpace,LetUnmanaged>(p.out_hdrs_d+rank_hdr_base[r],send_hdr_count[r]));}
+    if(total_rec) Kokkos::deep_copy(ex,Kokkos::View<unsigned char *,Kokkos::HostSpace,LetUnmanaged>(p.stage_kinds_h,total_rec),Kokkos::View<unsigned char *,LetDevSpace,LetUnmanaged>(p.out_kinds_d,total_rec));
+    if(total_pay) Kokkos::deep_copy(ex,Kokkos::View<unsigned char *,Kokkos::HostSpace,LetUnmanaged>(p.stage_payload_h,total_pay),Kokkos::View<unsigned char *,LetDevSpace,LetUnmanaged>(p.out_payload_d,total_pay));
+    if(total_hdr) Kokkos::deep_copy(ex,Kokkos::View<LETSubtreeHeader *,Kokkos::HostSpace,LetUnmanaged>(p.stage_hdrs_h,total_hdr),Kokkos::View<LETSubtreeHeader *,LetDevSpace,LetUnmanaged>(p.out_hdrs_d,total_hdr));
     ex.fence();
-    for(int r=0;r<dest->ntask;++r) if(send_count[r]>0) {memset(send_per_rank[r]+rank_pay[r],0,rank_pad[r]);}
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for(int r=0;r<dest->ntask;++r) if(send_count[r]>0) {
+        memcpy(send_kinds_per_rank[r], p.stage_kinds_h + rank_rec_base[r], (size_t)send_count[r]);
+        memcpy(send_per_rank[r], p.stage_payload_h + rank_pay_base[r], rank_pay[r]);
+        memcpy(send_hdr_per_rank[r], p.stage_hdrs_h + rank_hdr_base[r], (size_t)send_hdr_count[r] * sizeof(LETSubtreeHeader));
+        memset(send_per_rank[r]+rank_pay[r],0,rank_pad[r]);
+    }
     return 1;
 }
 

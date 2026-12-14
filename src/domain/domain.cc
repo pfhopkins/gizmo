@@ -695,6 +695,9 @@ static unsigned long long domain_keep_owners_diag_cand2_infeas = 0ULL;
 static unsigned long long domain_keep_owners_diag_cand2_move15 = 0ULL;
 struct DomainPhaseDiag {
     double prep = 0, cost = 0, toptree = 0, sumcost = 0, split = 0, exch = 0, post_ph = 0;
+    double exch_alloc = 0, exch_pack = 0, exch_comp = 0, exch_mpi = 0, exch_post = 0;
+    double post_tree = 0, post_pref = 0, post_tb = 0, post_lay = 0;
+    unsigned long long pin_hits = 0, pin_fallbacks = 0;
     double total_mig_mb = 0;
 };
 static DomainPhaseDiag g_domain_phase_diag;
@@ -1591,16 +1594,24 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
      * domain_peano_key() at the start of every domain_Decomposition_light(). */
     Key = NULL; /* detach alias after exchange */
 
+    double post_phase_t0 = my_second();
     force_treeallocate(domain_tree_maxnodes(), All.MaxPartExpandable, -1, (UseAllTimeBins == 0) ? force_tree_remembered_foreign_slots() : 0);   /* group finding gets none */
+    g_domain_phase_diag.post_tree += timediff(post_phase_t0, my_second());
     gizmo_exit_bad_stop_if_requested("domain:treeallocate_light"); /* drain a tree-alloc UVM OOM (all-rank) before any tree use */
+    post_phase_t0 = my_second();
     if(!light_host_touched_particles && exch_info.gpu_survived)
     {
         if(exch_info.gas_count > 0) {gpu_particles_arena_prefetch_range_to_device(exch_info.gas_start, exch_info.gas_count, 1);}
         if(exch_info.other_count > 0) {gpu_particles_arena_prefetch_range_to_device(exch_info.other_start, exch_info.other_count, 0);}
     }
+    g_domain_phase_diag.post_pref += timediff(post_phase_t0, my_second());
+    post_phase_t0 = my_second();
     reconstruct_timebins();
+    g_domain_phase_diag.post_tb += timediff(post_phase_t0, my_second());
     wakeup_sidecar_invalidate();   /* light repartition rearranged + exchanged particles → rebuild WakeupDirty next scan */
+    post_phase_t0 = my_second();
     domain_particle_layout_changed("domain_Decomposition_light", 0, (!light_host_touched_particles && exch_info.gpu_survived) ? 1 : 0);
+    g_domain_phase_diag.post_lay += timediff(post_phase_t0, my_second());
     report_memory_ledger_on_growth("post-domain-light");  /* same memory boundary as full decomposition; collective; growth-gated */
     if(UseAllTimeBins == 0) {domain_reset_work_history();}
     g_domain_phase_diag.post_ph += timediff(light_post_t0, my_second());
@@ -3015,6 +3026,11 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                    g_domain_phase_diag.sumcost, g_domain_phase_diag.split, g_domain_phase_diag.exch,
                    g_domain_phase_diag.post_ph, domain_keep_owners_diag_cand2_infeas,
                    domain_keep_owners_diag_cand2_move15, g_domain_phase_diag.total_mig_mb);
+            printf("..domain_exch split (rank0, cum s): alloc=%.3f pack=%.3f comp=%.3f mpi=%.3f post=%.3f pin_ok=%llu pin_fb=%llu | post_tree=%.3f post_pref=%.3f post_tb=%.3f post_lay=%.3f\n",
+                   g_domain_phase_diag.exch_alloc, g_domain_phase_diag.exch_pack, g_domain_phase_diag.exch_comp,
+                   g_domain_phase_diag.exch_mpi, g_domain_phase_diag.exch_post, g_domain_phase_diag.pin_hits,
+                   g_domain_phase_diag.pin_fallbacks, g_domain_phase_diag.post_tree, g_domain_phase_diag.post_pref,
+                   g_domain_phase_diag.post_tb, g_domain_phase_diag.post_lay);
         }
     };
 
@@ -4561,6 +4577,7 @@ static void domain_exchange_with_prefetch(DomainExchangePrefetchInfo *prefetch_i
     gravity_last_ninter_invalidate();
   if(ghost_require_no_live_pool_for_layout_change("domain_exchange")) {return;}
   const double domain_exchange_t0 = my_second();
+  const double exch_alloc_t0 = domain_exchange_t0;
   int gpu_survived = 1;
   domain_records_drop();   /* the slots are about to move */
   long count_togo = 0, count_togo_gas = 0, count_get = 0, count_get_gas = 0;
@@ -4616,6 +4633,7 @@ static void domain_exchange_with_prefetch(DomainExchangePrefetchInfo *prefetch_i
   bool part_gas_pinned = gpu_domain_acquire_pinned_send_host(count_togo * sizeof(struct particle_data),
                                                              count_togo_gas * sizeof(struct gas_cell_data),
                                                              &partBuf, &gasBuf);
+  if(part_gas_pinned) {g_domain_phase_diag.pin_hits++;} else {g_domain_phase_diag.pin_fallbacks++;}
   if(!part_gas_pinned)
     {
       partBuf = (struct particle_data *) mymalloc("partBuf", count_togo * sizeof(struct particle_data));
@@ -4631,6 +4649,7 @@ static void domain_exchange_with_prefetch(DomainExchangePrefetchInfo *prefetch_i
   tempAbundanceArray = (ChimesFloat *) malloc(ChimesGlobalVars.totalNumberOfSpecies * sizeof(ChimesFloat));
 #endif
   keyBuf = (peanokey *) mymalloc("keyBuf", count_togo * sizeof(peanokey));
+  g_domain_phase_diag.exch_alloc += timediff(exch_alloc_t0, my_second());
 #ifdef GALSF_RESOLVEDISM_RECORDS
   struct single_star_xfer ssx; single_star_xfer_init(ssx, NTask); /* star records follow their particles */
 #endif
@@ -4658,6 +4677,11 @@ static void domain_exchange_with_prefetch(DomainExchangePrefetchInfo *prefetch_i
       s_exch_cap_ready = 1;
     }
   const int any_staged = s_exch_any_staged;
+  const double exch_pack_t0 = my_second();
+#ifndef CHIMES
+  double exch_comp_t0 = 0.0;
+#endif
+  int exch_pack_recorded = 0;
   /* What the sends read: the host pack buffers, or -- when the device packed them and MPI reads device memory on
    * the non-blocking path below -- device buffers, so the records never cross to the host.  Receivers are unaffected. */
   struct particle_data *sendPart = partBuf;
@@ -4807,6 +4831,9 @@ static void domain_exchange_with_prefetch(DomainExchangePrefetchInfo *prefetch_i
 
           if(parallel_pack_ok)
           {
+          g_domain_phase_diag.exch_pack += timediff(exch_pack_t0, my_second());
+          exch_pack_recorded = 1;
+          exch_comp_t0 = my_second();
 #ifdef GALSF_RESOLVEDISM_RECORDS
           /* records travel with their stars, in the packed (= receive) order of each destination */
           for(int r = 0; r < NTask; r++)
@@ -4853,10 +4880,17 @@ static void domain_exchange_with_prefetch(DomainExchangePrefetchInfo *prefetch_i
           N_gas = new_N_gas;
           NumPart = new_N_gas + n_other_keep;
           g_domain_particle_leaf_valid = 0;
+          g_domain_phase_diag.exch_comp += timediff(exch_comp_t0, my_second());
           }
         }
       if(!parallel_pack_ok)
         {
+          if(!exch_pack_recorded)
+            {
+              g_domain_phase_diag.exch_pack += timediff(exch_pack_t0, my_second());
+              exch_pack_recorded = 1;
+              exch_comp_t0 = my_second();
+            }
           gpu_survived = 0;
           /* Zero-allocation serial fallback if scratch allocation failed under memory pressure. */
           for(n = 0; n < NumPart; n++)
@@ -4901,6 +4935,7 @@ static void domain_exchange_with_prefetch(DomainExchangePrefetchInfo *prefetch_i
               memmove(P + N_gas + count_get_gas, P + N_gas, (size_t)(NumPart - N_gas) * sizeof(struct particle_data));
               memmove(Key + N_gas + count_get_gas, Key + N_gas, (size_t)(NumPart - N_gas) * sizeof(peanokey));
             }
+          g_domain_phase_diag.exch_comp += timediff(exch_comp_t0, my_second());
         }
     }
   else if(count_get_gas > 0 && NumPart > N_gas)
@@ -4992,7 +5027,12 @@ static void domain_exchange_with_prefetch(DomainExchangePrefetchInfo *prefetch_i
     }
 #endif
 
-
+  if(count_togo > 0 && !exch_pack_recorded)
+    {
+      g_domain_phase_diag.exch_pack += timediff(exch_pack_t0, my_second());
+      exch_pack_recorded = 1;
+    }
+  const double exch_mpi_t0 = my_second();
   for(i = 0; i < NTask; i++)
     {
       count_recv_gas[i] = toGetGas[i];
@@ -5209,6 +5249,8 @@ static void domain_exchange_with_prefetch(DomainExchangePrefetchInfo *prefetch_i
 #ifdef GALSF_RESOLVEDISM_RECORDS
   single_star_xfer_finish(ssx, P, offset_recv, count_recv); /* the star records, after the particles on either exchange path (non-blocking or the blocking fallback) */
 #endif
+  g_domain_phase_diag.exch_mpi += timediff(exch_mpi_t0, my_second());
+  const double exch_post_t0 = my_second();
   NumPart += count_get;
   N_gas += count_get_gas;
   if(prefetch_info)
@@ -5261,6 +5303,7 @@ static void domain_exchange_with_prefetch(DomainExchangePrefetchInfo *prefetch_i
   myfree(offset);
   myfree(count_gas);
   myfree(count);
+  g_domain_phase_diag.exch_post += timediff(exch_post_t0, my_second());
   g_domain_phase_diag.exch += timediff(domain_exchange_t0, my_second());
 }
 

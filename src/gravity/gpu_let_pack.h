@@ -41,6 +41,15 @@ struct GpuLetOpenNode {
     double leaf_force_softening;
 };
 
+#if TREE_LEAF_BUCKET_SIZE > 1
+/* Fixed-size, host-safe description of a multi-particle leaf bucket. */
+struct GpuLetBucketNode {
+    double cen[3], com[3], len, mass, soft;
+    int n_sink, parent_no, sib_terminator, boundary, n_members;
+    int members[TREE_LEAF_BUCKET_SIZE];
+};
+#endif
+
 struct GpuLetPreEncodedTable {
     int num_part;
     int num_nodes;
@@ -48,6 +57,15 @@ struct GpuLetPreEncodedTable {
     int node_base;
     uint64_t total_particle_bytes;
     uint64_t total_node_bytes;
+#if TREE_LEAF_BUCKET_SIZE > 1
+    int num_buckets;
+    uint64_t total_bucket_bytes;
+    int *p_bucket_idx;
+    struct GpuLetBucketNode *buckets;
+    unsigned char *b_kind;
+    uint64_t *b_off;
+    unsigned char *b_bytes;
+#endif
 
     unsigned char *p_kind;
     uint64_t *p_off;

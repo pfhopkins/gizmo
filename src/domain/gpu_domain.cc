@@ -543,7 +543,15 @@ static char  *g_pin_send_part     = nullptr;
 static size_t g_pin_send_part_cap = 0;
 static char  *g_pin_send_gas      = nullptr;
 static size_t g_pin_send_gas_cap  = 0;
-static constexpr size_t g_pin_send_limit = (size_t) 512 * 1024 * 1024;
+static constexpr size_t g_pin_send_slab_limit = (size_t) 256 * 1024 * 1024;
+
+static size_t gpu_domain_pin_growth(size_t requested, size_t current)
+{
+    if(requested <= current) {return current;}
+    if(current == 0) {return requested;}
+    const size_t grown = current + current / 4;
+    return (grown > requested) ? grown : requested;
+}
 
 int gpu_domain_acquire_pinned_send_host(size_t part_bytes, size_t gas_bytes,
                                         struct particle_data **part_out, struct gas_cell_data **gas_out)
@@ -551,10 +559,13 @@ int gpu_domain_acquire_pinned_send_host(size_t part_bytes, size_t gas_bytes,
     if(part_out) {*part_out = nullptr;}
     if(gas_out) {*gas_out = nullptr;}
     if(!part_out || !gas_out || gizmo_gpu_default_space_is_host()) {return 0;}
-    if(part_bytes > g_pin_send_limit || gas_bytes > g_pin_send_limit - part_bytes) {return 0;}
-    const size_t part_cap = (part_bytes > g_pin_send_part_cap) ? part_bytes : g_pin_send_part_cap;
-    const size_t gas_cap = (gas_bytes > g_pin_send_gas_cap) ? gas_bytes : g_pin_send_gas_cap;
-    if(part_cap > g_pin_send_limit || gas_cap > g_pin_send_limit - part_cap) {return 0;}
+    /* A request larger than one bounded slab declines to the caller's exact
+     * pageable fallback for this exchange; never pin an unbounded migration. */
+    if(part_bytes > g_pin_send_slab_limit || gas_bytes > g_pin_send_slab_limit) {return 0;}
+    size_t part_cap = gpu_domain_pin_growth(part_bytes, g_pin_send_part_cap);
+    size_t gas_cap = gpu_domain_pin_growth(gas_bytes, g_pin_send_gas_cap);
+    if(part_cap > g_pin_send_slab_limit) {part_cap = g_pin_send_slab_limit;}
+    if(gas_cap > g_pin_send_slab_limit) {gas_cap = g_pin_send_slab_limit;}
 
     char *new_part = nullptr, *new_gas = nullptr;
     if(part_cap > g_pin_send_part_cap) {

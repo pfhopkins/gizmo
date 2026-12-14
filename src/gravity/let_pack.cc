@@ -3269,12 +3269,16 @@ static void gpu_let_pack_release_local_table(void)
     free(g_gpu_let_local.p_kind); free(g_gpu_let_local.p_off); free(g_gpu_let_local.p_bytes);
     free(g_gpu_let_local.n_kind); free(g_gpu_let_local.n_off); free(g_gpu_let_local.n_bytes);
     free(g_gpu_let_local.open_nodes);
+#if TREE_LEAF_BUCKET_SIZE > 1
+    free(g_gpu_let_local.p_bucket_idx); free(g_gpu_let_local.buckets);
+    free(g_gpu_let_local.b_kind); free(g_gpu_let_local.b_off); free(g_gpu_let_local.b_bytes);
+#endif
     memset(&g_gpu_let_local, 0, sizeof(g_gpu_let_local));
 }
 
 static int gpu_let_pack_prepare_local_table(const std::vector<int> &own_topleaves)
 {
-#if defined(SUBFIND) || defined(SHEARING_BOX) || (TREE_LEAF_BUCKET_SIZE > 1)
+#if defined(SUBFIND) || defined(SHEARING_BOX) || (TREE_LEAF_BUCKET_SIZE > 16)
     (void) own_topleaves; return 0;
 #else
     if(gizmo_gpu_is_host_backend() || NTask <= 1 || own_topleaves.size() < 4 ||
@@ -3361,6 +3365,78 @@ static int gpu_let_pack_prepare_local_table(const std::vector<int> &own_topleave
             {if(g_gpu_let_kicked_first < 0 || no < g_gpu_let_kicked_first) {g_gpu_let_kicked_first = no;}}
     }
 
+#if TREE_LEAF_BUCKET_SIZE > 1
+    /* Build the bucket side tables from the same direct-child/member walk used by the
+     * CPU stream encoder.  The vectors are host-only and are copied into the persistent
+     * table below after all wire sizes have been checked. */
+    std::vector<int> bucket_idx((size_t) np, -1);
+    std::vector<GpuLetBucketNode> buckets;
+    std::vector<LETNodeWire> bucket_wire;
+    std::vector<unsigned char> bucket_kind;
+    std::vector<uint64_t> bucket_bytes;
+    auto scan_bucket_parent = [&](int parent, int child, int term) -> int {
+        if(child < 0 || child >= np || bucket_idx[(size_t) child] >= 0) {return 0;}
+        if(!let_bucket_scratch_ready(&prep)) {return -1;}
+        int slot = -1, boundary = -1;
+        const int n = let_bucket_members(parent, child, term, &slot, &boundary, prep.member_idx);
+        if(n < 0) {return -1;}
+        if(n < 2) {return 0;}
+        for(int m = 0; m < n; ++m) {let_fill_particle_src(prep.member_idx[m], &prep.member_src[m]);}
+        double cen[3], len;
+        let_bucket_cube(parent, slot, prep.member_idx, n, cen, &len);
+        LETNodeWire cand;
+        let_build_bucket_aggregate(&prep, n, child, cen, len, &cand);
+        const int b = (int) buckets.size();
+        GpuLetBucketNode bn = {};
+        for(int d = 0; d < 3; ++d) {bn.cen[d] = cen[d]; bn.com[d] = (double) cand.node.u.d.s[d];}
+        bn.len = let_aggregate_len_over_tree_lifetime(&cand, len);
+        bn.mass = (double) cand.node.u.d.mass; bn.soft = (double) cand.node.maxsoft;
+        bn.n_sink = 0;
+#if (defined(SINGLE_STAR_TIMESTEPPING) || defined(SINGLE_STAR_FIND_BINARIES)) && defined(SINGLE_STAR_DIRECT_GRAVITY_RADIUS)
+        bn.n_sink = cand.node.N_SINK;
+#endif
+        bn.parent_no = parent; bn.sib_terminator = term;
+        bn.boundary = boundary; bn.n_members = n;
+        for(int m = 0; m < n; ++m) {bn.members[m] = prep.member_idx[m];}
+        const int kind = let_wire_classify_leaf_ex(&cand, (integertime) All.Ti_Current, Vec3<MyFloat>{0,0,0}, 0);
+        const uint64_t bytes = (uint64_t) let_wire_record_bytes(kind);
+        if(bytes == 0) {return -1;}
+        buckets.push_back(bn); bucket_wire.push_back(cand); bucket_kind.push_back((unsigned char) kind);
+        bucket_bytes.push_back(bytes); bucket_idx[(size_t) child] = b;
+        return 1;
+    };
+    for(int u = 0; u < nn; ++u) {
+        const int no = All.TreeNodeIndexBase + u;
+        if(!(Nodes[no].u.d.bitflags & (1u << BITFLAG_MULTIPLEPARTICLES))) {continue;}
+        const int term = Nodes[no].u.d.sibling;
+        for(int child = Nodes[no].u.d.nextnode; child != term && child >= 0; ) {
+            if(child < All.TreeParticleSlots) {
+                const int made = scan_bucket_parent(no, child, term);
+                if(made < 0) {free(pw); free(nw); free(pbytes); free(nbytes); return 0;}
+                child = (made > 0) ? buckets.back().boundary : Nextnode[child];
+            } else if(child >= All.TreeNodeIndexBase && child < All.TreeNodeIndexBase + MaxNodes) {
+                child = Nodes[child].u.d.sibling;
+            } else if(child >= All.TreeNodeIndexBase + MaxNodes + MaxForeignNodes) {
+                child = Nextnode[All.TreeParticleSlots + (child - All.TreeNodeIndexBase - MaxNodes - MaxForeignNodes)];
+            } else {break;}
+        }
+    }
+    for(size_t k = 0; k < own_topleaves.size(); ++k) {
+        const int no = DomainNodeIndex[own_topleaves[k]];
+        if(no < All.TreeNodeIndexBase || no >= All.TreeNodeIndexBase + MaxNodes) {continue;}
+        const int term = Nodes[no].u.d.sibling;
+        for(int child = Nodes[no].u.d.nextnode; child != term && child >= 0; ) {
+            if(child < All.TreeParticleSlots) {
+                const int made = scan_bucket_parent(no, child, term);
+                if(made < 0) {free(pw); free(nw); free(pbytes); free(nbytes); return 0;}
+                child = (made > 0) ? buckets.back().boundary : Nextnode[child];
+            } else if(child >= All.TreeNodeIndexBase && child < All.TreeNodeIndexBase + MaxNodes) child = Nodes[child].u.d.sibling;
+            else if(child >= All.TreeNodeIndexBase + MaxNodes + MaxForeignNodes) child = Nextnode[All.TreeParticleSlots + (child - All.TreeNodeIndexBase - MaxNodes - MaxForeignNodes)];
+            else break;
+        }
+    }
+#endif
+
     uint64_t pt = 0, nt = 0;
     for(int p = 0; p < np; p++) {if(pbytes[p] == UINT64_MAX || UINT64_MAX - pt < pbytes[p]) {free(pw); free(nw); free(pbytes); free(nbytes); return 0;} pt += pbytes[p];}
     for(int u = 0; u < nn; u++) {if(nbytes[u] == UINT64_MAX || UINT64_MAX - nt < nbytes[u]) {free(pw); free(nw); free(pbytes); free(nbytes); return 0;} nt += nbytes[u];}
@@ -3397,12 +3473,47 @@ static int gpu_let_pack_prepare_local_table(const std::vector<int> &own_topleave
     g_gpu_let_local.leaf_tag_truncated = LET_LEAF_TAG_TRUNCATED_AGGREGATE; g_gpu_let_local.leaf_tag_unshippable = LET_LEAF_TAG_UNSHIPPABLE_SUBTREE;
     uint64_t poff = 0, noffv = 0;
     g_gpu_let_local.p_off[0] = 0; g_gpu_let_local.n_off[0] = 0;
-    for(int p = 0; p < np; p++) {const int k = let_wire_classify_leaf_ex(&pw[p], (integertime) All.Ti_Current, Vec3<MyFloat>{(MyFloat)P[p].Vel[0],(MyFloat)P[p].Vel[1],(MyFloat)P[p].Vel[2]}, 1); g_gpu_let_local.p_kind[p] = (unsigned char) k; let_wire_writer wr = {g_gpu_let_local.p_bytes + poff}; let_wire_write_record(wr, pw[p], k); poff += pbytes[p]; g_gpu_let_local.p_off[p+1] = poff;}
-    for(int u = 0; u < nn; u++) {const int k = let_wire_classify_leaf_ex(&nw[u], (integertime) All.Ti_Current, Vec3<MyFloat>{0,0,0}, 0); g_gpu_let_local.n_kind[u] = (unsigned char) k; let_wire_writer wr = {g_gpu_let_local.n_bytes + noffv}; let_wire_write_record(wr, nw[u], k); noffv += nbytes[u]; g_gpu_let_local.n_off[u+1] = noffv; const LETSourceQuery q = let_source_node_query(All.TreeNodeIndexBase + u); memcpy(g_gpu_let_local.open_nodes[u].cen, q.cen, sizeof(q.cen)); memcpy(g_gpu_let_local.open_nodes[u].com, q.com, sizeof(q.com)); g_gpu_let_local.open_nodes[u].len=q.len; g_gpu_let_local.open_nodes[u].mass=q.mass; g_gpu_let_local.open_nodes[u].soft=q.soft; g_gpu_let_local.open_nodes[u].n_sink=q.n_sink; g_gpu_let_local.open_nodes[u].bitflags=Nodes[All.TreeNodeIndexBase+u].u.d.bitflags; g_gpu_let_local.open_nodes[u].n_part=nw[u].node.N_part; g_gpu_let_local.open_nodes[u].sibling=Nodes[All.TreeNodeIndexBase+u].u.d.sibling; g_gpu_let_local.open_nodes[u].nextnode=Nodes[All.TreeNodeIndexBase+u].u.d.nextnode; g_gpu_let_local.open_nodes[u].leaf_tag=nw[u].leaf_tag; g_gpu_let_local.open_nodes[u].leaf_type=nw[u].leaf_type; g_gpu_let_local.open_nodes[u].leaf_ags_zeta=nw[u].leaf_ags_zeta; g_gpu_let_local.open_nodes[u].leaf_force_softening=nw[u].leaf_force_softening;}
+    for(int p = 0; p < np; p++) {poff += pbytes[p]; g_gpu_let_local.p_off[p+1] = poff;}
+    for(int u = 0; u < nn; u++) {noffv += nbytes[u]; g_gpu_let_local.n_off[u+1] = noffv;}
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for(int p = 0; p < np; p++) {const int k = let_wire_classify_leaf_ex(&pw[p], (integertime) All.Ti_Current, Vec3<MyFloat>{(MyFloat)P[p].Vel[0],(MyFloat)P[p].Vel[1],(MyFloat)P[p].Vel[2]}, 1); g_gpu_let_local.p_kind[p] = (unsigned char) k; let_wire_writer wr = {g_gpu_let_local.p_bytes + g_gpu_let_local.p_off[p]}; let_wire_write_record(wr, pw[p], k);}
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for(int u = 0; u < nn; u++) {const int k = let_wire_classify_leaf_ex(&nw[u], (integertime) All.Ti_Current, Vec3<MyFloat>{0,0,0}, 0); g_gpu_let_local.n_kind[u] = (unsigned char) k; let_wire_writer wr = {g_gpu_let_local.n_bytes + g_gpu_let_local.n_off[u]}; let_wire_write_record(wr, nw[u], k); const LETSourceQuery q = let_source_node_query(All.TreeNodeIndexBase + u); memcpy(g_gpu_let_local.open_nodes[u].cen, q.cen, sizeof(q.cen)); memcpy(g_gpu_let_local.open_nodes[u].com, q.com, sizeof(q.com)); g_gpu_let_local.open_nodes[u].len=q.len; g_gpu_let_local.open_nodes[u].mass=q.mass; g_gpu_let_local.open_nodes[u].soft=q.soft; g_gpu_let_local.open_nodes[u].n_sink=q.n_sink; g_gpu_let_local.open_nodes[u].bitflags=Nodes[All.TreeNodeIndexBase+u].u.d.bitflags; g_gpu_let_local.open_nodes[u].n_part=nw[u].node.N_part; g_gpu_let_local.open_nodes[u].sibling=Nodes[All.TreeNodeIndexBase+u].u.d.sibling; g_gpu_let_local.open_nodes[u].nextnode=Nodes[All.TreeNodeIndexBase+u].u.d.nextnode; g_gpu_let_local.open_nodes[u].leaf_tag=nw[u].leaf_tag; g_gpu_let_local.open_nodes[u].leaf_type=nw[u].leaf_type; g_gpu_let_local.open_nodes[u].leaf_ags_zeta=nw[u].leaf_ags_zeta; g_gpu_let_local.open_nodes[u].leaf_force_softening=nw[u].leaf_force_softening;}
     for(int k = 0; k < 5; k++) {g_gpu_let_local.kind_size[k]=0; g_gpu_let_local.kind_sib_off[k]=-1; g_gpu_let_local.kind_next_off[k]=-1;}
     for(int k = LET_WIRE_KIND_FULL; k < LET_WIRE_KIND_COUNT; k++) {size_t s=(size_t)-1,n=(size_t)-1; g_gpu_let_local.kind_size[k]=(int)let_wire_record_bytes(k); let_wire_kind_link_offsets(k,&s,&n); g_gpu_let_local.kind_sib_off[k]=(s==(size_t)-1)?-1:(int)s; g_gpu_let_local.kind_next_off[k]=(n==(size_t)-1)?-1:(int)n;}
     {size_t s=(size_t)-1,n=(size_t)-1,t=(size_t)-1; let_wire_full_patch_offsets(&s,&n,&t); g_gpu_let_local.full_tag_off=(int)t;}
-    free(pw); free(nw); free(pbytes); free(nbytes); return 1;
+#if TREE_LEAF_BUCKET_SIZE > 1
+    {
+        uint64_t bt = 0;
+        for(size_t b = 0; b < bucket_bytes.size(); ++b) {
+            if(UINT64_MAX - bt < bucket_bytes[b]) {free(pw); free(nw); free(pbytes); free(nbytes); return 0;}
+            bt += bucket_bytes[b];
+        }
+        g_gpu_let_local.p_bucket_idx = (int *) malloc((size_t) np * sizeof(int));
+        g_gpu_let_local.buckets = buckets.empty() ? NULL : (GpuLetBucketNode *) malloc(buckets.size() * sizeof(GpuLetBucketNode));
+        g_gpu_let_local.b_kind = buckets.empty() ? NULL : (unsigned char *) malloc(buckets.size());
+        g_gpu_let_local.b_off = (uint64_t *) malloc((buckets.size() + 1) * sizeof(uint64_t));
+        g_gpu_let_local.b_bytes = bt ? (unsigned char *) malloc((size_t) bt) : NULL;
+        if((np && !g_gpu_let_local.p_bucket_idx) || (!buckets.empty() && (!g_gpu_let_local.buckets || !g_gpu_let_local.b_kind || !g_gpu_let_local.b_off || !g_gpu_let_local.b_bytes))) {free(pw); free(nw); free(pbytes); free(nbytes); return 0;}
+        if(np) {memcpy(g_gpu_let_local.p_bucket_idx, bucket_idx.data(), (size_t) np * sizeof(int));}
+        uint64_t bo = 0; g_gpu_let_local.b_off[0] = 0;
+        for(size_t b = 0; b < buckets.size(); ++b) {
+            g_gpu_let_local.buckets[b] = buckets[b]; g_gpu_let_local.b_kind[b] = bucket_kind[b];
+            let_wire_writer wr = {g_gpu_let_local.b_bytes + bo}; let_wire_write_record(wr, bucket_wire[b], bucket_kind[b]);
+            bo += bucket_bytes[b]; g_gpu_let_local.b_off[b + 1] = bo;
+        }
+        g_gpu_let_local.num_buckets = (int) buckets.size(); g_gpu_let_local.total_bucket_bytes = bt;
+    }
+#endif
+    free(pw); free(nw); free(pbytes); free(nbytes);
+#if TREE_LEAF_BUCKET_SIZE > 1
+    free(prep.member_src); free(prep.member_idx);
+#endif
+    return 1;
 #endif
 }
 
@@ -3422,17 +3533,27 @@ static int gpu_let_pack_build_dest_covers(const struct LETPerRankPayload *all_pa
     out->cover_bounds_enabled = (unsigned char *) calloc((size_t) NTask, sizeof(unsigned char));
     if(!out->cover_off || !out->cover_cnt || !out->rcut || !out->rcut2 || !out->err_tol_force_acc ||
        !out->periodic_half || !out->cover_half_limit || !out->is_first_step || !out->cover_bounds_enabled) {return 0;}
-    struct LETPackContext *pk = (g_pack_ctx_n > 0) ? &g_pack_ctx[0] : NULL;
-    if(!pk) {return 0;}
+    if(g_pack_ctx_n <= 0 || !g_pack_ctx) {return 0;}
+    std::vector<std::vector<LETCoverNode>> rank_cover((size_t) NTask);
     int total = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(g_pack_ctx_n)
+#endif
     for(int r = 0; r < NTask; r++)
     {
         if(r != ThisTask && all_payloads[r].has_cover)
         {
+            const int tid =
+#ifdef _OPENMP
+                omp_get_thread_num();
+#else
+                0;
+#endif
+            struct LETPackContext *pk = &g_pack_ctx[tid];
             pk->open = g_let_open; pk->cover_n = 0; pk->cover_lazy_rank = -1; pk->pack_oom = 0;
             let_build_cover_tree(pk, r, false);
-            if(pk->pack_oom || pk->cover_n < 0 || total > INT_MAX - pk->cover_n) {return 0;}
-            out->cover_cnt[r] = pk->cover_n; total += pk->cover_n;
+            if(pk->pack_oom || pk->cover_n < 0) {out->cover_cnt[r] = -1;}
+            else {out->cover_cnt[r] = pk->cover_n; rank_cover[(size_t)r].assign(pk->cover, pk->cover + pk->cover_n);}
         }
         out->cover_off[r + 1] = total;
         out->rcut[r] = g_let_open.rcut; out->rcut2[r] = g_let_open.rcut2;
@@ -3442,16 +3563,12 @@ static int gpu_let_pack_build_dest_covers(const struct LETPerRankPayload *all_pa
         out->is_first_step[r] = g_let_open.is_first_step;
         out->cover_bounds_enabled[r] = g_let_open.cover_bounds_enabled ? 1 : 0;
     }
+    for(int r = 0; r < NTask; ++r) {if(out->cover_cnt[r] < 0) {return 0;} if(total > INT_MAX - out->cover_cnt[r]) {return 0;} total += out->cover_cnt[r]; out->cover_off[r + 1] = total;}
     out->total_cover_nodes = total;
     out->cover = total ? (struct LETCoverNode *) malloc((size_t) total * sizeof(*out->cover)) : NULL;
     if(total && !out->cover) {return 0;}
     for(int r = 0; r < NTask; r++) if(out->cover_cnt[r] > 0)
-    {
-        pk->open = g_let_open; pk->cover_n = 0; pk->cover_lazy_rank = -1; pk->pack_oom = 0;
-        let_build_cover_tree(pk, r, false);
-        if(pk->pack_oom || pk->cover_n != out->cover_cnt[r]) {return 0;}
-        memcpy(out->cover + out->cover_off[r], pk->cover, (size_t) pk->cover_n * sizeof(*pk->cover));
-    }
+        {memcpy(out->cover + out->cover_off[r], rank_cover[(size_t)r].data(), (size_t) out->cover_cnt[r] * sizeof(*out->cover));}
     return 1;
 }
 
@@ -6024,12 +6141,13 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     struct GpuLetDestCover gpu_dest_cover = {};
     const double gpu_prep_start = my_second();
     double gpu_pack_elapsed = 0.0;
-    if(gpu_let_pack_prepare_local_table(own_topleaves) &&
-       gpu_let_pack_build_dest_covers(all_payloads, &gpu_dest_cover))
+    const char *gpu_pack_reason = "prep";
+    const int gpu_prep_ok = gpu_let_pack_prepare_local_table(own_topleaves);
+    if(gpu_prep_ok && gpu_let_pack_build_dest_covers(all_payloads, &gpu_dest_cover))
     {
+        gpu_pack_reason = "gpu";
         long long gpu_open_evals = 0;
         long long gpu_leaf_counts[4] = {0, 0, 0, 0};
-        int gpu_reason = 0;
         const double gpu_call_start = my_second();
         if(gpu_let_pack_all_destinations(&g_gpu_let_local, &gpu_dest_cover,
                                          send_per_rank, send_kinds_per_rank,
@@ -6051,8 +6169,8 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
             g_let_leaves_compact += gpu_leaf_counts[2]; g_let_leaves_full += gpu_leaf_counts[3];
         }
         gpu_pack_elapsed = timediff(gpu_call_start, my_second());
-        (void) gpu_reason;
     }
+    else if(gpu_prep_ok) {gpu_pack_reason = "cover";}
     gpu_let_pack_release_dest_covers(&gpu_dest_cover);
     const double gpu_prep_elapsed = timediff(gpu_prep_start, my_second());
     if(!gpu_pack_used && n_workers > 1 && n_dest >= 1 && n_dest < n_workers && n_own >= 2)
@@ -6378,7 +6496,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
                    split_prep_cum, split_work_wall_cum, split_work_thr_cum, imbal, split_open_tests_cum,
                    async_declines, async_dev_allocs, async_slot_waits, g_flat_recv_pinned_allocs);
             if(gpu_pack_used) {printf("| gpu_pack=OK(%.2fs,prep=%.2fs)\n", gpu_pack_cum, gpu_prep_cum);}
-            else {printf("| gpu_pack=DEC(unsupported-or-fallback)\n");}
+            else {printf("| gpu_pack=DEC(%s)\n", gpu_pack_reason);}
             fflush(stdout);
         }
     }
