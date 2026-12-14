@@ -1118,6 +1118,8 @@ int  gpu_domain_pack_exports(int n, int ntask, const int *togo, const int *togo_
                              int direct, unsigned long long *order_out,
                              struct particle_data *part_host, struct gas_cell_data *gas_host,
                              struct particle_data **part_dev_out, struct gas_cell_data **gas_dev_out);
+int  gpu_domain_acquire_pinned_send_host(size_t part_bytes, size_t gas_bytes,
+                                         struct particle_data **part_out, struct gas_cell_data **gas_out);
 int  gpu_domain_acquire_recv_buffers(long count_get, long count_get_gas,
                                      struct particle_data **part_dev_out, struct gas_cell_data **gas_dev_out);
 int  gpu_domain_unpack_received(const struct particle_data *part_dev, const struct gas_cell_data *gas_dev,

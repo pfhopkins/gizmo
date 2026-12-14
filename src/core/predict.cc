@@ -33,6 +33,10 @@ void reconstruct_timebins(int prefer_host)
 {
     int bin;
     long long glob_sum;
+
+    static std::vector<GpuTimeBinRec> gpu_recs;
+    if(gpu_recs.capacity() > 4ULL * (size_t) NumPart && gpu_recs.capacity() > 4000000ULL)
+        std::vector<GpuTimeBinRec>().swap(gpu_recs);
     
     for(bin = 0; bin < TIMEBINS; bin++)
     {
@@ -51,7 +55,6 @@ void reconstruct_timebins(int prefer_host)
 #endif
     }
 
-    std::vector<GpuTimeBinRec> gpu_recs;
     int have_gpu_recs = 0;
     if(!prefer_host && gpu_domain_takes(NumPart))
     {
@@ -61,26 +64,29 @@ void reconstruct_timebins(int prefer_host)
     }
 
 #ifdef _OPENMP
+    struct TimeBinChunkState {
+        int count[TIMEBINS];
+        int count_gas[TIMEBINS];
+        int first[TIMEBINS];
+        int last[TIMEBINS];
+#ifdef GALSF
+        double sfr[TIMEBINS];
+#endif
+#ifdef SINK_PARTICLES
+        double sink_mass[TIMEBINS];
+        double sink_dynmass[TIMEBINS];
+        double sink_mdot[TIMEBINS];
+        double sink_medd[TIMEBINS];
+#endif
+    };
+    static std::vector<TimeBinChunkState> chunks;
+    if(chunks.capacity() > 4ULL * (size_t) NumPart && chunks.capacity() > 4000000ULL)
+        std::vector<TimeBinChunkState>().swap(chunks);
+
     const int n_thr = (NumPart > 0 && gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NumPart)) ? omp_get_max_threads() : 1;
     int par_rebuilt = 0;
     if(n_thr > 1)
     {
-        struct TimeBinChunkState {
-            int count[TIMEBINS];
-            int count_gas[TIMEBINS];
-            int first[TIMEBINS];
-            int last[TIMEBINS];
-#ifdef GALSF
-            double sfr[TIMEBINS];
-#endif
-#ifdef SINK_PARTICLES
-            double sink_mass[TIMEBINS];
-            double sink_dynmass[TIMEBINS];
-            double sink_mdot[TIMEBINS];
-            double sink_medd[TIMEBINS];
-#endif
-        };
-        std::vector<TimeBinChunkState> chunks;
         int chunks_ok = 1;
         try {chunks.resize((size_t)n_thr);} catch(const std::bad_alloc &) {chunks_ok = 0;}
         if(chunks_ok)

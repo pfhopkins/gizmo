@@ -538,6 +538,49 @@ static size_t g_mpi_recv_part_cap = 0;
 static char  *g_mpi_recv_gas      = nullptr;
 static size_t g_mpi_recv_gas_cap  = 0;
 
+/* Persistent page-locked host send staging, outside the mymalloc LIFO arena. */
+static char  *g_pin_send_part     = nullptr;
+static size_t g_pin_send_part_cap = 0;
+static char  *g_pin_send_gas      = nullptr;
+static size_t g_pin_send_gas_cap  = 0;
+static constexpr size_t g_pin_send_limit = (size_t) 512 * 1024 * 1024;
+
+int gpu_domain_acquire_pinned_send_host(size_t part_bytes, size_t gas_bytes,
+                                        struct particle_data **part_out, struct gas_cell_data **gas_out)
+{
+    if(part_out) {*part_out = nullptr;}
+    if(gas_out) {*gas_out = nullptr;}
+    if(!part_out || !gas_out || gizmo_gpu_default_space_is_host()) {return 0;}
+    if(part_bytes > g_pin_send_limit || gas_bytes > g_pin_send_limit - part_bytes) {return 0;}
+    const size_t part_cap = (part_bytes > g_pin_send_part_cap) ? part_bytes : g_pin_send_part_cap;
+    const size_t gas_cap = (gas_bytes > g_pin_send_gas_cap) ? gas_bytes : g_pin_send_gas_cap;
+    if(part_cap > g_pin_send_limit || gas_cap > g_pin_send_limit - part_cap) {return 0;}
+
+    char *new_part = nullptr, *new_gas = nullptr;
+    if(part_cap > g_pin_send_part_cap) {
+        new_part = (char *) gizmo_gpu_alloc_pinned_host(part_cap, "gpu_domain_pin_send_part");
+        if(!new_part) {return 0;}
+    }
+    if(gas_cap > g_pin_send_gas_cap) {
+        new_gas = (char *) gizmo_gpu_alloc_pinned_host(gas_cap, "gpu_domain_pin_send_gas");
+        if(!new_gas) {
+            if(new_part) {gizmo_gpu_free_pinned_host(new_part);}
+            return 0;
+        }
+    }
+    if(new_part) {
+        if(g_pin_send_part) {gizmo_gpu_free_pinned_host(g_pin_send_part);}
+        g_pin_send_part = new_part; g_pin_send_part_cap = part_cap;
+    }
+    if(new_gas) {
+        if(g_pin_send_gas) {gizmo_gpu_free_pinned_host(g_pin_send_gas);}
+        g_pin_send_gas = new_gas; g_pin_send_gas_cap = gas_cap;
+    }
+    *part_out = (struct particle_data *) g_pin_send_part;
+    *gas_out = gas_bytes ? (struct gas_cell_data *) g_pin_send_gas : nullptr;
+    return 1;
+}
+
 
 int gpu_domain_pack_exports(int n, int ntask, const int *togo, const int *togo_gas, long count_togo, long count_togo_gas,
                             int direct, unsigned long long *order_out,
@@ -626,11 +669,27 @@ int gpu_domain_pack_exports(int n, int ntask, const int *togo, const int *togo_g
     /* the record leaves with its flags cleared, as the host pass clears them before it copies */
     if(!dd_for_async("gpu_domain_pack_unflag", Kokkos::RangePolicy<DdExec>(0, m), KOKKOS_LAMBDA(const int j) {pbuf[j].Type &= 15;})) {return fail_unmutated();}
     if(m_gas > 0 && !dd_gather_records_async("gpu_domain_pack_gas", gbuf, (const struct gas_cell_data *) cp, (int64_t) m_gas, ord)) {return fail_unmutated();}
-    if(!dd_fence("gpu_domain_pack_all", m)) {return 0;}
     if(!direct) {
-        if(!gizmo_gpu_copy_from_device_staged(part_host, pbuf, pb)) {return 0;}
-        if(m_gas > 0 && !gizmo_gpu_copy_from_device_staged(gas_host, gbuf, gb)) {return 0;}
+        const bool pin_part = (part_host == (struct particle_data *) g_pin_send_part && pb <= g_pin_send_part_cap);
+        const bool pin_gas = (m_gas == 0 || (gas_host == (struct gas_cell_data *) g_pin_send_gas && gb <= g_pin_send_gas_cap));
+        if(pin_part && pin_gas) {
+            try {
+                using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+                Kokkos::deep_copy(DdExec(),
+                    Kokkos::View<struct particle_data *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(part_host, (size_t) m),
+                    Kokkos::View<const struct particle_data *, DdDev, Unm>(pbuf, (size_t) m));
+                if(m_gas > 0) {
+                    Kokkos::deep_copy(DdExec(),
+                        Kokkos::View<struct gas_cell_data *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(gas_host, (size_t) m_gas),
+                        Kokkos::View<const struct gas_cell_data *, DdDev, Unm>(gbuf, (size_t) m_gas));
+                }
+            } catch(...) {return fail_unmutated();}
+        } else {
+            if(!gizmo_gpu_copy_from_device_staged(part_host, pbuf, pb)) {return 0;}
+            if(m_gas > 0 && !gizmo_gpu_copy_from_device_staged(gas_host, gbuf, gb)) {return 0;}
+        }
     }
+    if(!dd_fence("gpu_domain_pack_and_d2h", m)) {return 0;}
 
     /* 5. Only now, with the send buffers complete, clear the flags in place.  Past this point the host pass cannot run
      *    (it finds particles by these flags), so a failure here stops the run. */
@@ -1201,6 +1260,8 @@ void gpu_domain_release(void)
     dd_buf_free_unfenced(g_dest);
     dd_buf_free_unfenced(g_small);
     dd_buf_free_unfenced(g_pack);
+    if(g_pin_send_part) {gizmo_gpu_free_pinned_host(g_pin_send_part); g_pin_send_part = nullptr; g_pin_send_part_cap = 0;}
+    if(g_pin_send_gas) {gizmo_gpu_free_pinned_host(g_pin_send_gas); g_pin_send_gas = nullptr; g_pin_send_gas_cap = 0;}
     g_dest_n = -1;
     g_keys_n = -1;
 }

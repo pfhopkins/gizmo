@@ -4512,8 +4512,14 @@ static void domain_exchange_with_prefetch(DomainExchangePrefetchInfo *prefetch_i
   if(count_togo + count_get > 0) {mg_note_gas_slots_changed();}
   mg_free_kept_amg_hierarchy(1); /* every task is here: free it before the exchange buffers are allocated */
 
-  partBuf = (struct particle_data *) mymalloc("partBuf", count_togo * sizeof(struct particle_data));
-  gasBuf = (struct gas_cell_data *) mymalloc("gasBuf", count_togo_gas * sizeof(struct gas_cell_data));
+  bool part_gas_pinned = gpu_domain_acquire_pinned_send_host(count_togo * sizeof(struct particle_data),
+                                                             count_togo_gas * sizeof(struct gas_cell_data),
+                                                             &partBuf, &gasBuf);
+  if(!part_gas_pinned)
+    {
+      partBuf = (struct particle_data *) mymalloc("partBuf", count_togo * sizeof(struct particle_data));
+      gasBuf = (struct gas_cell_data *) mymalloc("gasBuf", count_togo_gas * sizeof(struct gas_cell_data));
+    }
 #ifdef CHIMES 
   struct gasVariables *gasChimesBuf;
   ChimesFloat *gasAbundancesBuf, *gasAbundancesRecvBuf, *tempAbundanceArray;
@@ -4569,18 +4575,22 @@ static void domain_exchange_with_prefetch(DomainExchangePrefetchInfo *prefetch_i
 #endif
       if(nthreads < 1) {nthreads = 1;}
 
-      /* Pre-allocate all parallel pack/compaction scratch before mutating any P[k].Type,
-       * so an allocation failure never strands MPI and falls back cleanly to the zero-alloc
-       * serial compaction loop below. */
-      std::vector<int> dst_rank;
-      std::vector<long> thr_gas, thr_oth;
-      std::vector<int> swap_dst, swap_src;
+      /* Retain the host vectors used by the parallel pack/compaction path.  The per-thread
+       * count arrays are deliberately allocated only after the device path declines. */
+      static std::vector<int> dst_rank;
+      static std::vector<long> thr_gas, thr_oth;
+      static std::vector<int> swap_dst, swap_src;
       int parallel_pack_ok = 1;
       try
         {
+          dst_rank.clear(); swap_dst.clear(); swap_src.clear();
+          if(dst_rank.capacity() > (size_t) 4 * (size_t) old_NumPart && dst_rank.capacity() > (size_t) 4 * 1024 * 1024)
+            {std::vector<int>().swap(dst_rank);}
+          if(swap_dst.capacity() > (size_t) 4 * (size_t) old_NumPart && swap_dst.capacity() > (size_t) 4 * 1024 * 1024)
+            {std::vector<int>().swap(swap_dst);}
+          if(swap_src.capacity() > (size_t) 4 * (size_t) old_NumPart && swap_src.capacity() > (size_t) 4 * 1024 * 1024)
+            {std::vector<int>().swap(swap_src);}
           dst_rank.assign((size_t) old_NumPart, -1);
-          thr_gas.assign((size_t) nthreads * (size_t) NTask, 0);
-          thr_oth.assign((size_t) nthreads * (size_t) NTask, 0);
           const long max_gas_swaps = (count_togo_gas > 0 && new_N_gas > 0)
               ? std::min<long>(count_togo_gas, new_N_gas) : 0;
           const long max_oth_swaps = ((count_togo - count_togo_gas) > 0 && n_other_keep > 0)
@@ -4591,7 +4601,7 @@ static void domain_exchange_with_prefetch(DomainExchangePrefetchInfo *prefetch_i
         }
       catch(const std::bad_alloc &)
         {
-          dst_rank.clear(); thr_gas.clear(); thr_oth.clear();
+          dst_rank.clear();
           swap_dst.clear(); swap_src.clear();
           parallel_pack_ok = 0;
         }
@@ -4609,6 +4619,17 @@ static void domain_exchange_with_prefetch(DomainExchangePrefetchInfo *prefetch_i
           gpu_survived = device_packed;
           if(sendPartDev) {sendPart = sendPartDev; if(sendGasDev) {sendGas = sendGasDev;}}
           if(!device_packed)
+          {
+          try
+            {
+              thr_gas.assign((size_t) nthreads * (size_t) NTask, 0);
+              thr_oth.assign((size_t) nthreads * (size_t) NTask, 0);
+            }
+          catch(const std::bad_alloc &)
+            {
+              parallel_pack_ok = 0;
+            }
+          if(parallel_pack_ok)
           {
           /* Single parallel region for Pass 1 (classify/count), prefix offsets, and Pass 2 (pack)
            * so both passes use the exact same actual OpenMP team size even under OMP_DYNAMIC. */
@@ -4681,7 +4702,10 @@ static void domain_exchange_with_prefetch(DomainExchangePrefetchInfo *prefetch_i
               }
           }
           }
+          }
 
+          if(parallel_pack_ok)
+          {
 #ifdef GALSF_RESOLVEDISM_RECORDS
           /* records travel with their stars, in the packed (= receive) order of each destination */
           for(int r = 0; r < NTask; r++)
@@ -4728,8 +4752,9 @@ static void domain_exchange_with_prefetch(DomainExchangePrefetchInfo *prefetch_i
           N_gas = new_N_gas;
           NumPart = new_N_gas + n_other_keep;
           g_domain_particle_leaf_valid = 0;
+          }
         }
-      else
+      if(!parallel_pack_ok)
         {
           gpu_survived = 0;
           /* Zero-allocation serial fallback if scratch allocation failed under memory pressure. */
@@ -5119,8 +5144,11 @@ static void domain_exchange_with_prefetch(DomainExchangePrefetchInfo *prefetch_i
   myfree(gasAbundancesBuf);
   myfree(gasChimesBuf);
 #endif 
-  myfree(gasBuf);
-  myfree(partBuf);
+  if(!part_gas_pinned)
+    {
+      myfree(gasBuf);
+      myfree(partBuf);
+    }
 
 
   myfree(offset_recv_gas);

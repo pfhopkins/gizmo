@@ -1076,7 +1076,13 @@ static int let_pack_contexts_prepare(int want)
         g_pack_ctx[t].malformed_singleton = 0; g_pack_ctx[t].malformed_singleton_first = -1;
         g_pack_ctx[t].realloc_fail_msgs = 0;   g_pack_ctx[t].pack_oom = 0;
         g_pack_ctx[t].compact_cache_oom = 0;
-        g_pack_ctx[t].wire_live_bytes = 0;     g_pack_ctx[t].wire_peak_bytes = 0;
+        const long long retained_bytes = (long long) g_pack_ctx[t].scratch_cap * (long long) sizeof(struct LETNodeWire)
+                                       + (long long) g_pack_ctx[t].scratch_cached_p_cap * (long long) sizeof(int)
+                                       + (long long) g_pack_ctx[t].relabel_map_cap * (long long) sizeof(struct let_kw)
+                                       + (long long) g_pack_ctx[t].wire_kinds_cap
+                                       + (long long) g_pack_ctx[t].wire_payload_cap;
+        g_pack_ctx[t].wire_live_bytes = retained_bytes;
+        g_pack_ctx[t].wire_peak_bytes = retained_bytes;
         g_pack_ctx[t].wire_failed_bytes = 0;
         g_pack_ctx[t].kicked_records = 0;      g_pack_ctx[t].kicked_records_first = -1;
         g_pack_ctx[t].open_evals = 0;
@@ -4098,6 +4104,13 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
     int rounds_done = 0;
     long long largest_round_bytes = 0;
 
+    /* These buffers are outside the mymalloc stack: they are reused between rounds and
+     * trimmed after an unusually large build, so their lifetime cannot disturb LIFO frees. */
+    static std::vector<unsigned char> s_flat_recv;
+    static std::vector<struct LETSubtreeHeader> s_flat_hdr_recv;
+    static std::vector<MPI_Request> win_reqs[2];
+    static std::vector<int> win_peers[2];
+
     while(step < n_steps)
     {
         /* How many further steps THIS rank could take within its budget and int offset limits.
@@ -4222,8 +4235,8 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
         const int n_steps_win = round_s1 - round_s0;
         const int win_step = (n_steps_win >= 16) ? IMIN(64, IMAX(16, n_steps_win / 8)) : (n_steps_win > 0 ? n_steps_win : 1);
         const int n_win = (n_steps_win + win_step - 1) / win_step;
-        std::vector<MPI_Request> win_reqs[2];
-        std::vector<int> win_peers[2];
+        win_reqs[0].clear(); win_reqs[1].clear();
+        win_peers[0].clear(); win_peers[1].clear();
         if(p2p_ok_local && n_win > 0)
         {
             /* Pre-reserve both double-buffered window vectors BEFORE the p2p_ok_all
@@ -4252,10 +4265,10 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
         MPI_Allreduce(rd_chk_local, rd_chk_all, 3, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
         const int p2p_ok_all = (rd_chk_all[0] == 0) ? 1 : 0;
         if(!p2p_ok_all) {
-            std::vector<MPI_Request>().swap(win_reqs[0]);
-            std::vector<MPI_Request>().swap(win_reqs[1]);
-            std::vector<int>().swap(win_peers[0]);
-            std::vector<int>().swap(win_peers[1]);
+            win_reqs[0].clear();
+            win_reqs[1].clear();
+            win_peers[0].clear();
+            win_peers[1].clear();
         }
 
         /* If a round sized under 2-buffer P2P had to fall back to 4-buffer Alltoallv and
@@ -4303,9 +4316,30 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
 
         if(p2p_ok_all)
         {
-            unsigned char *flat_recv = (unsigned char *) mymalloc("LET_flat_recv", (size_t) r_off * unit_sz + 1);
-            struct LETSubtreeHeader *flat_hdr_recv = (struct LETSubtreeHeader *) mymalloc("LET_flat_hdr_recv",
-                (size_t) hr_off * hdr_sz + 1);
+            unsigned char *flat_recv = NULL;
+            struct LETSubtreeHeader *flat_hdr_recv = NULL;
+            int flat_recv_persistent = 0, flat_hdr_recv_persistent = 0;
+            try
+            {
+                s_flat_recv.resize((size_t) r_off * unit_sz + 1);
+                flat_recv = s_flat_recv.data();
+                flat_recv_persistent = 1;
+            }
+            catch(const std::bad_alloc &)
+            {
+                flat_recv = (unsigned char *) mymalloc("LET_flat_recv", (size_t) r_off * unit_sz + 1);
+            }
+            try
+            {
+                s_flat_hdr_recv.resize((size_t) hr_off);
+                flat_hdr_recv = s_flat_hdr_recv.data();
+                flat_hdr_recv_persistent = 1;
+            }
+            catch(const std::bad_alloc &)
+            {
+                flat_hdr_recv = (struct LETSubtreeHeader *) mymalloc("LET_flat_hdr_recv",
+                    (size_t) hr_off * hdr_sz + 1);
+            }
 
             /* On the windowed P2P path, lay out recv_offsets and recv_hdr_offsets in XOR
              * step order (s = round_s0 .. round_s1 - 1) so every window w occupies ONE
@@ -4428,17 +4462,39 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
             const long long bad_gpu = gpu_let_install_soa_async_drain_all();
             if(bad_gpu == -3 || (bad_gpu >= 0 && unpack_status == LET_OK)) {unpack_status = LET_UNPACK_INTERNAL;}
 
-            myfree(flat_hdr_recv);
-            myfree(flat_recv);
+            if(!flat_hdr_recv_persistent) {myfree(flat_hdr_recv);}
+            if(!flat_recv_persistent) {myfree(flat_recv);}
         }
         else
         {
             unsigned char *flat_send = (unsigned char *) mymalloc("LET_flat_send", (size_t) s_off * unit_sz + 1);
-            unsigned char *flat_recv = (unsigned char *) mymalloc("LET_flat_recv", (size_t) r_off * unit_sz + 1);
+            unsigned char *flat_recv = NULL;
+            int flat_recv_persistent = 0;
+            try
+            {
+                s_flat_recv.resize((size_t) r_off * unit_sz + 1);
+                flat_recv = s_flat_recv.data();
+                flat_recv_persistent = 1;
+            }
+            catch(const std::bad_alloc &)
+            {
+                flat_recv = (unsigned char *) mymalloc("LET_flat_recv", (size_t) r_off * unit_sz + 1);
+            }
             struct LETSubtreeHeader *flat_hdr_send = (struct LETSubtreeHeader *) mymalloc("LET_flat_hdr_send",
                 (size_t) hs_off * hdr_sz + 1);
-            struct LETSubtreeHeader *flat_hdr_recv = (struct LETSubtreeHeader *) mymalloc("LET_flat_hdr_recv",
-                (size_t) hr_off * hdr_sz + 1);
+            struct LETSubtreeHeader *flat_hdr_recv = NULL;
+            int flat_hdr_recv_persistent = 0;
+            try
+            {
+                s_flat_hdr_recv.resize((size_t) hr_off);
+                flat_hdr_recv = s_flat_hdr_recv.data();
+                flat_hdr_recv_persistent = 1;
+            }
+            catch(const std::bad_alloc &)
+            {
+                flat_hdr_recv = (struct LETSubtreeHeader *) mymalloc("LET_flat_hdr_recv",
+                    (size_t) hr_off * hdr_sz + 1);
+            }
 
             /* Concatenate this window's per-rank send buffers */
 #ifdef _OPENMP
@@ -4494,12 +4550,18 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
             const long long bad_gpu = gpu_let_install_soa_async_drain_all();
             if(bad_gpu == -3 || (bad_gpu >= 0 && unpack_status == LET_OK)) {unpack_status = LET_UNPACK_INTERNAL;}
 
-            myfree(flat_hdr_recv);
+            if(!flat_hdr_recv_persistent) {myfree(flat_hdr_recv);}
             myfree(flat_hdr_send);
-            myfree(flat_recv);
+            if(!flat_recv_persistent) {myfree(flat_recv);}
             myfree(flat_send);
         }
     }
+
+    /* Do not let a one-off large exchange permanently retain more than the bounded arenas. */
+    if(s_flat_recv.capacity() > 256ULL * 1024 * 1024)
+        std::vector<unsigned char>().swap(s_flat_recv);
+    if(s_flat_hdr_recv.capacity() * sizeof(struct LETSubtreeHeader) > 64ULL * 1024 * 1024)
+        std::vector<struct LETSubtreeHeader>().swap(s_flat_hdr_recv);
 
     /* Report how the exchange was split, once per distinct round count. Gate the diagnostic
      * reductions on PRINT_STATUS_THIS_STEP (or multi-round pressure, which is rank-uniform) so
@@ -4791,18 +4853,23 @@ static let_exchange_status_t let_unpack_and_install_peers(
     int n_peers,
     int *all_soa_gpu_out)
 {
+    struct let_active_sender {
+        int r, rcount, runits, hcount, slot_base, bad;
+        const unsigned char *stream;
+        const struct LETSubtreeHeader *hdrs;
+    };
+    static std::vector<struct let_active_sender> active_senders;
+    static std::vector<std::vector<struct let_decode_block>> sender_blocks;
+    static std::vector<long long> sender_block_off;
+    static std::vector<struct let_install_block> device_blocks;
+
     /* Pass 1: validate sender metadata for this peer subset (or all ranks when peers==NULL),
      * plan each nonempty sender's stream into blocks in parallel, and install into disjoint
      * foreign slots (AoS + SoA mirror). */
     size_t recv_units_min = SIZE_MAX, recv_units_max = 0;
     const int count_iter = peers ? n_peers : NTask;
     {
-        struct let_active_sender {
-            int r, rcount, runits, hcount, slot_base, bad;
-            const unsigned char *stream;
-            const struct LETSubtreeHeader *hdrs;
-        };
-        std::vector<struct let_active_sender> active_senders;
+        active_senders.clear();
         size_t unit_off = 0;  /* running offset when recv_offsets_per_rank == NULL */
         int hdr_scan = 0;     /* running offset when recv_hdr_offsets_per_rank == NULL */
         try
@@ -4868,12 +4935,12 @@ static let_exchange_status_t let_unpack_and_install_peers(
         const int n_active = (int) active_senders.size();
         if(n_active > 0)
         {
-            std::vector<std::vector<struct let_decode_block>> sender_blocks;
-            std::vector<long long> sender_block_off;
             try
             {
                 sender_blocks.resize((size_t) n_active);
-                sender_block_off.assign((size_t) n_active + 1, 0);
+                for(auto &blocks : sender_blocks) {blocks.clear();}
+                sender_block_off.resize((size_t) n_active + 1);
+                std::fill(sender_block_off.begin(), sender_block_off.end(), 0);
             }
             catch(const std::bad_alloc &)
             {
@@ -4959,18 +5026,18 @@ static let_exchange_status_t let_unpack_and_install_peers(
                          * region and uploading each received byte exactly once. */
                         const unsigned char *win_buf = recv_buf + recv_units_min * LET_WIRE_UNIT_BYTES;
                         const size_t win_bytes = (recv_units_max - recv_units_min) * LET_WIRE_UNIT_BYTES;
-                        std::vector<struct let_install_block> dev_blocks;
-                        dev_blocks.reserve((size_t) total_blocks);
+                        device_blocks.clear();
+                        device_blocks.reserve((size_t) total_blocks);
                         for(int a = 0; a < n_active; a++)
                         {
                             for(const struct let_decode_block &b : sender_blocks[(size_t) a])
                             {
-                                dev_blocks.push_back({(long long)(b.kinds - win_buf), (long long)(b.payload - win_buf), (long long)(b.end - win_buf),
+                                device_blocks.push_back({(long long)(b.kinds - win_buf), (long long)(b.payload - win_buf), (long long)(b.end - win_buf),
                                                       b.sender, b.rcount, b.j0, b.j1, b.slot_base, b.lo, b.hi, b.exit_to});
                             }
                         }
                         const struct let_wire_kind_sizes kind_sizes = let_wire_build_kind_sizes();
-                        bad = gpu_let_install_blocks(win_buf, win_bytes, dev_blocks.data(), (int) dev_blocks.size(),
+                        bad = gpu_let_install_blocks(win_buf, win_bytes, device_blocks.data(), (int) device_blocks.size(),
                                                      (integertime) All.Ti_Current, kind_sizes,
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
                                                      ForeignLeafIDCap,
@@ -5003,19 +5070,19 @@ static let_exchange_status_t let_unpack_and_install_peers(
                     {
                         const unsigned char *win_buf = recv_buf + recv_units_min * LET_WIRE_UNIT_BYTES;
                         const size_t win_bytes = (recv_units_max - recv_units_min) * LET_WIRE_UNIT_BYTES;
-                        std::vector<struct let_install_block> dev_blocks;
-                        dev_blocks.reserve((size_t) total_blocks);
+                        device_blocks.clear();
+                        device_blocks.reserve((size_t) total_blocks);
                         for(int a = 0; a < n_active; a++)
                         {
                             for(const struct let_decode_block &b : sender_blocks[(size_t) a])
                             {
-                                dev_blocks.push_back({(long long)(b.kinds - win_buf), (long long)(b.payload - win_buf), (long long)(b.end - win_buf),
+                                device_blocks.push_back({(long long)(b.kinds - win_buf), (long long)(b.payload - win_buf), (long long)(b.end - win_buf),
                                                       b.sender, b.rcount, b.j0, b.j1, b.slot_base, b.lo, b.hi, b.exit_to});
                             }
                         }
                         const struct let_wire_kind_sizes kind_sizes = let_wire_build_kind_sizes();
                         const int rc_async = gpu_let_install_soa_async_begin(
-                            win_buf, win_bytes, dev_blocks.data(), (int) dev_blocks.size(),
+                            win_buf, win_bytes, device_blocks.data(), (int) device_blocks.size(),
                             (integertime) All.Ti_Current, kind_sizes);
                         if(rc_async == -3)
                         {
@@ -5838,20 +5905,31 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         g_let_leaf_cache = {NULL, NULL, 0, {0,0,0,0,0}, {0,0,0,0,0}, {0,0,0,0,0}, 0};
     }
 
-    /* The full records and the encoder's buffers are needed only while packing. */
+    /* Retain the per-worker pack workspace between treebuilds, but bound the total idle
+     * footprint.  The buffers use malloc/realloc rather than mymalloc, so this does not
+     * affect the strict LIFO order of the exchange arena. */
+    const size_t pack_workspace_cap = 64ULL * 1024 * 1024;
+    size_t pack_workspace_retained = 0;
     for(int t = 0; t < g_pack_ctx_n; t++)
     {
         struct LETPackContext *pk = &g_pack_ctx[t];
-        let_wire_note_delta(pk, -((long long) pk->scratch_cap * (long long) sizeof(struct LETNodeWire)
-                                + (long long) pk->scratch_cached_p_cap * (long long) sizeof(int)
-                                + (long long) pk->relabel_map_cap * (long long) sizeof(struct let_kw)
-                                + (long long) pk->wire_kinds_cap
-                                + (long long) pk->wire_payload_cap));
-        free(pk->scratch);          pk->scratch = NULL;          pk->scratch_cap = 0;
-        free(pk->scratch_cached_p); pk->scratch_cached_p = NULL; pk->scratch_cached_p_cap = 0;
-        free(pk->relabel_map);      pk->relabel_map = NULL;      pk->relabel_map_cap = 0;
-        free(pk->wire_kinds);       pk->wire_kinds = NULL;       pk->wire_kinds_cap = 0;
-        free(pk->wire_payload);     pk->wire_payload = NULL;     pk->wire_payload_cap = 0;
+        const size_t bytes = (size_t) pk->scratch_cap * sizeof(struct LETNodeWire)
+                           + (size_t) pk->scratch_cached_p_cap * sizeof(int)
+                           + (size_t) pk->relabel_map_cap * sizeof(struct let_kw)
+                           + pk->wire_kinds_cap + pk->wire_payload_cap;
+        if(bytes <= pack_workspace_cap - pack_workspace_retained)
+        {
+            pack_workspace_retained += bytes;
+        }
+        else
+        {
+            let_wire_note_delta(pk, -(long long) bytes);
+            free(pk->scratch);          pk->scratch = NULL;          pk->scratch_cap = 0;
+            free(pk->scratch_cached_p); pk->scratch_cached_p = NULL; pk->scratch_cached_p_cap = 0;
+            free(pk->relabel_map);      pk->relabel_map = NULL;      pk->relabel_map_cap = 0;
+            free(pk->wire_kinds);       pk->wire_kinds = NULL;       pk->wire_kinds_cap = 0;
+            free(pk->wire_payload);     pk->wire_payload = NULL;     pk->wire_payload_cap = 0;
+        }
     }
 
     /* Combine what the packs reported.  The count is a total; the reported malformed node is the
