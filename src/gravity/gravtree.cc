@@ -74,6 +74,10 @@ static bool       GravPrimaryCandidatesPrewalked = false;
 double Ewaldcount, Costtotal;
 long long N_nodesinlist;
 int Ewald_iter;			/* global in file scope, for simplicity */
+extern "C" void gpu_gravity_walk_stats(double *walk_s, double *walk_work, int *n_active);
+extern "C" double gpu_gravity_work_scale(void);
+extern "C" void gpu_gravity_work_scale_update(double calibrated_scale);
+static long long gravity_call_count = 0;
 
 /* Per-thread workspace of the host walk loop, allocated once per walk pass: the batch of
  * active-list entries a thread takes at a time, the interaction counts it gets back, and -- only
@@ -265,6 +269,7 @@ void hermite_ghost_table_release(void)
 
 void gravity_tree(void)
 {
+    gravity_call_count++;
     /* initialize variables */
     int i, j, iter; i = 0; j = 0; iter = 0;
     double t0, t1, timeall = 0, timetree1 = 0, timetree2 = 0, timewait2 = 0;
@@ -1036,6 +1041,46 @@ gravity_walk_attempt:
 #ifndef SELFGRAVITY_OFF
     gravity_last_ninter_note_active_means(ActiveParticleList.data(), (int) ActiveParticleList.size(), grav_work_at_call_start.data());
 #endif
+
+    /* Sample all ranks on the same cadence. Only substantial GPU walks
+     * contribute, so tiny-N paths neither pay a per-particle touch nor inject
+     * timing noise into the domain-decomposition hint. */
+    if((gravity_call_count % 50) == 0) {
+        double walk_s_local = 0.0, walk_work_local = 0.0;
+        int gpu_active_local = 0;
+        gpu_gravity_walk_stats(&walk_s_local, &walk_work_local, &gpu_active_local);
+        const int eligible = (gpu_active_local >= 4096 && walk_s_local > 1.0e-4 && walk_work_local > 0.0);
+        double sample_local[4] = {
+            eligible ? walk_s_local : 0.0,
+            eligible ? walk_work_local : 0.0,
+            eligible ? (double) gpu_active_local : 0.0,
+            eligible ? 1.0 : 0.0
+        };
+        double sample_global[4] = {0.0};
+        MPI_Allreduce(sample_local, sample_global, 4, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        const double scale_local = gpu_gravity_work_scale();
+        double extrema_local[4] = {eligible ? walk_s_local : 0.0, eligible ? (double) gpu_active_local : 0.0,
+                                   scale_local, -scale_local};
+        double extrema_global[4] = {0.0, 0.0, 0.0, 0.0};
+        MPI_Allreduce(extrema_local, extrema_global, 4, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        const double neligible = sample_global[3];
+        const double mean_walk = (neligible > 0.0) ? sample_global[0] / neligible : 0.0;
+        const double walk_imbal = (mean_walk > 0.0) ? extrema_global[0] / mean_walk : 0.0;
+        /* Deadband (<1.10x): avoid churning domain boundaries on small GPU timing noise. */
+        if(eligible && walk_imbal >= 1.10 && sample_global[1] > 0.0 && sample_global[0] > 0.0) {
+            const double rank_rate = walk_s_local / walk_work_local;
+            const double global_rate = sample_global[0] / sample_global[1];
+            gpu_gravity_work_scale_update(rank_rate / global_rate);
+        }
+        if(ThisTask == 0) {
+            const double mean_active = (neligible > 0.0) ? sample_global[2] / neligible : 0.0;
+            printf("..grav_imbal (calls=%lld): walk_ms max/mean=%.2f/%.2f (%.2fx) | act max/mean=%.0f/%.0f | scale min/max=%.2f/%.2f\n",
+                   gravity_call_count, 1.0e3 * extrema_global[0], 1.0e3 * mean_walk,
+                   walk_imbal,
+                   extrema_global[1], mean_active, -extrema_global[3], extrema_global[2]);
+            fflush(stdout);
+        }
+    }
 #ifdef OUTPUT_ADDITIONAL_RUNINFO
     /* Everything below feeds only rank 0's timings report, so it is reduced to rank 0, only in builds that
      * write the report, and in one reduction per operation and type. */
@@ -1138,10 +1183,12 @@ gravity_walk_attempt:
         fflush(FdTimings);
     }
     {
-        /* Both walks record the same per-target interaction count into GravWork and into Costtotal, so
-         * the two totals describe the same quantity and should agree to the float rounding of GravWork
-         * whichever path each target took. A larger value means the two no longer measure the same thing. */
-        if(sum_costtotal>0) {PRINT_STATUS(" ..relative error in the total number of tree-gravity interactions = %g", (sum_costtotal - sum_costtotal_new) / sum_costtotal);}
+        /* With the calibration active, GPU GravWork is intentionally a bounded
+         * scheduling weight rather than the raw interaction count. Keep the
+         * legacy consistency check for its unscaled case only. */
+        if(sum_costtotal > 0 && fabs(gpu_gravity_work_scale() - 1.0) < 1.0e-12) {
+            PRINT_STATUS(" ..relative error in the total number of tree-gravity interactions = %g", (sum_costtotal - sum_costtotal_new) / sum_costtotal);
+        }
     }
 #endif
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE

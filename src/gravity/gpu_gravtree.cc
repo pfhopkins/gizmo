@@ -21,6 +21,7 @@
 #include <vector>
 #include <algorithm>
 #include <type_traits>
+#include <limits>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -79,6 +80,38 @@
 /* Globals that live at file-scope in gravtree.cc without a header declaration. */
 extern int Ewald_iter;
 extern double Costtotal;
+
+/* The measured walk sample is consumed by gravtree.cc after the existing
+ * gravity-call reductions. Only the domain-decomposition hint is scaled. */
+static double g_gpu_gravity_walk_s = 0.0;
+static double g_gpu_gravity_walk_work = 0.0;
+static int    g_gpu_gravity_walk_active = 0;
+static double g_gpu_gravwork_scale = 1.0;
+
+extern "C" void gpu_gravity_walk_stats(double *walk_s, double *walk_work, int *n_active)
+{
+    if(walk_s) {*walk_s = g_gpu_gravity_walk_s;}
+    if(walk_work) {*walk_work = g_gpu_gravity_walk_work;}
+    if(n_active) {*n_active = g_gpu_gravity_walk_active;}
+}
+
+extern "C" double gpu_gravity_work_scale(void)
+{
+    return (NTask == 1) ? 1.0 : g_gpu_gravwork_scale;
+}
+
+extern "C" void gpu_gravity_work_scale_update(double calibrated_scale)
+{
+    if(NTask == 1) {g_gpu_gravwork_scale = 1.0; return;}
+    if(!std::isfinite(calibrated_scale) || calibrated_scale <= 0.0) {return;}
+    if(calibrated_scale < 0.5) {calibrated_scale = 0.5;}
+    if(calibrated_scale > 2.0) {calibrated_scale = 2.0;}
+    const double next = 0.7 * g_gpu_gravwork_scale + 0.3 * calibrated_scale;
+    if(!std::isfinite(next)) {g_gpu_gravwork_scale = 1.0; return;}
+    g_gpu_gravwork_scale = next;
+    if(g_gpu_gravwork_scale < 0.5) {g_gpu_gravwork_scale = 0.5;}
+    if(g_gpu_gravwork_scale > 2.0) {g_gpu_gravwork_scale = 2.0;}
+}
 
 #ifdef PMGRID
 /* Short-range tables live as file-scope (non-static) globals in forcetree.cc.
@@ -3320,6 +3353,9 @@ static int gpu_grav_answer_node_claims(integertime ti, const char *walk)
 
 extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
 {
+    g_gpu_gravity_walk_s = 0.0;
+    g_gpu_gravity_walk_work = 0.0;
+    g_gpu_gravity_walk_active = 0;
     GIZMO_GPU_ENSURE_ALL_FRESH();
     int num_active_total = (int) ActiveParticleList.size();
     /* Cleared before any early return, so the shape reported for THIS call is this call's: a
@@ -3948,6 +3984,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
      *
      * ⛔ Neither branch is a routing decision. The host/device question was settled before this
      * point and is not reopened here: both of these run on the device. */
+    const double gpu_walk_start = my_second();
     int walked_as_packets = (gpu_gravtree_walk_packets(ctx, d_idx, num_active, d_acc, d_ninter, d_pot, d_failed,
                                                        d_fail_by_reason) == 0);
     if(walked_as_packets) {
@@ -4070,6 +4107,8 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
             }
         }
     }
+    g_gpu_gravity_walk_s = timediff(gpu_walk_start, my_second());
+    g_gpu_gravity_walk_active = num_active;
 #ifdef GIZMO_GPU_GRAV_LEAF_PACK_ENABLED
     g_grav_leaf_pack_in_use = 0;
 #endif
@@ -4201,7 +4240,10 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
 
             ProcessedFlag[i] = 1;
             costtotal_added += d_ninter[a];
-            gravity_record_walk_work(i, d_ninter[a]);
+            const double scaled_work = (double) d_ninter[a] * gpu_gravity_work_scale();
+            const int balance_work = (scaled_work >= (double) std::numeric_limits<int>::max())
+                                   ? std::numeric_limits<int>::max() : (int) (scaled_work + 0.5);
+            gravity_record_walk_work(i, balance_work);
             gravity_last_ninter_record(i, d_ninter[a]);
 
             /* No arena mirror-update here: under UVM-canonical
@@ -4212,6 +4254,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
         }
     }
     Costtotal += costtotal_added;
+    g_gpu_gravity_walk_work = costtotal_added;
 
     /* mark_clean (not invalidate): the per-active-i
      * P_dev[i]=P[i] mirror in the scatter loop above keeps arena coherent

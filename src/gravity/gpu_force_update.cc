@@ -2146,8 +2146,8 @@ GpuPmMesh *gpu_pm_mesh_prepare(int grid, int grnr, double scale, int components)
             if(geom.width[d] <= 0 || volume > max_dense_cells / geom.width[d]) {dense_fits = false;}
             else {volume *= geom.width[d];}
         }
-        /* Keep normal ranks in fast dense mode up to 8M cells, but route tiny-N wide-bbox ranks to sparse mode. */
-        if(dense_fits && volume > 262144LL && volume > 64LL * (long long) n_valid) {dense_fits = false;}
+        /* Keep compact ranks in fast dense mode up to 256k cells or <=8x n_valid, routing wide zoom bboxes (e.g. 8M cells on GRID=1024) to sparse GPU deposit to avoid O(8M) zero+scan & central atomic contention. */
+        if(dense_fits && volume > 262144LL && volume > 8LL * (long long) n_valid) {dense_fits = false;}
         g_pm_prep_phase[0] += my_second() - ext_start;
 
         int count = 0;

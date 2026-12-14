@@ -3948,6 +3948,9 @@ static let_exchange_status_t let_unpack_and_install_peers(
 /* Per-build LET phase timings are reduced by force_treebuild on the existing status collective. */
 static double    g_let_phase_t[6] = {0, 0, 0, 0, 0, 0};
 static long long g_let_open_evals = 0;
+static double    g_let_inst_split[5] = {0, 0, 0, 0, 0};
+static double    g_let_setup_split[3] = {0, 0, 0};
+static long long g_let_inst_gpu_ok = 0, g_let_inst_host_fb = 0;
 
 static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_per_rank,
                                    unsigned char **send_kinds_per_rank,
@@ -3969,15 +3972,32 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
     if(all_soa_gpu_out) {*all_soa_gpu_out = gpu_tree_uses_staged_aos_writeback() ? 1 : 0;}
     /* First exchange the record counts, the encoded sizes and the header counts.  Records decide the
      * foreign slots and capacity; the encoded sizes decide the transport and its rounds. */
-    int *send_counts_int = (int *) mymalloc("LET_send_counts",     NTask * sizeof(int));
-    int *recv_counts_int = (int *) mymalloc("LET_recv_counts",     NTask * sizeof(int));
-    int *send_units_int  = (int *) mymalloc("LET_send_units",      NTask * sizeof(int));
-    int *recv_units_int  = (int *) mymalloc("LET_recv_units",      NTask * sizeof(int));
-    int *send_hdr_counts = (int *) mymalloc("LET_send_hdr_counts", NTask * sizeof(int));
-    int *recv_hdr_counts = (int *) mymalloc("LET_recv_hdr_counts", NTask * sizeof(int));
+    static std::vector<int> s_send_counts_int, s_recv_counts_int, s_send_units_int, s_recv_units_int;
+    static std::vector<int> s_send_hdr_counts, s_recv_hdr_counts, s_count_triples;
+    int local_alloc_ok = 1;
+    try
+    {
+        s_send_counts_int.resize((size_t) NTask); s_recv_counts_int.resize((size_t) NTask);
+        s_send_units_int.resize((size_t) NTask); s_recv_units_int.resize((size_t) NTask);
+        s_send_hdr_counts.resize((size_t) NTask); s_recv_hdr_counts.resize((size_t) NTask);
+        s_count_triples.resize((size_t) 6 * NTask);
+    }
+    catch(const std::bad_alloc &)
+    {
+        local_alloc_ok = 0;
+    }
+    int global_alloc_ok = 0;
+    MPI_Allreduce(&local_alloc_ok, &global_alloc_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    if(!global_alloc_ok) {return LET_PACK_OOM;}
+    int *send_counts_int = s_send_counts_int.data();
+    int *recv_counts_int = s_recv_counts_int.data();
+    int *send_units_int  = s_send_units_int.data();
+    int *recv_units_int  = s_recv_units_int.data();
+    int *send_hdr_counts = s_send_hdr_counts.data();
+    int *recv_hdr_counts = s_recv_hdr_counts.data();
     {
         /* the three per-peer figures travel together, in one collective */
-        int *both = (int *) mymalloc("LET_count_triples", 6 * NTask * sizeof(int));
+        int *both = s_count_triples.data();
         for(int r = 0; r < NTask; r++)
         {
             both[3 * r + 0] = send_count_per_rank[r];
@@ -3991,7 +4011,6 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
             send_units_int[r]  = send_units_per_rank[r];  recv_units_int[r]  = both[3 * NTask + 3 * r + 1];
             send_hdr_counts[r] = send_hdr_count_per_rank[r]; recv_hdr_counts[r] = both[3 * NTask + 3 * r + 2];
         }
-        myfree(both);
     }
 
     /* Only the receive total is needed here, to settle capacity before any window installs.
@@ -4019,9 +4038,6 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
     MPI_Allreduce(foreign_vote_local, foreign_vote_any, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     if(foreign_vote_any[0])
     {
-        myfree(recv_hdr_counts); myfree(send_hdr_counts);
-        myfree(recv_units_int);  myfree(send_units_int);
-        myfree(recv_counts_int); myfree(send_counts_int);
         return LET_OVERFLOW_RETRYABLE;
     }
 
@@ -4070,9 +4086,6 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
     MPI_Allreduce(&grow_failed_local, &grow_failed_any, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     if(grow_failed_any)
     {
-        myfree(recv_hdr_counts); myfree(send_hdr_counts);
-        myfree(recv_units_int);  myfree(send_units_int);
-        myfree(recv_counts_int); myfree(send_counts_int);
         return LET_FOREIGN_STORAGE_SHORT;
     }
 
@@ -4081,7 +4094,13 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
      * Senders can therefore arrive in any order -- including the round order below -- and every
      * foreign node still occupies the same slot, which keeps the walk order, and so the order the
      * gravity sum is accumulated in, exactly as it is without rounds. */
-    int *slot_prefix = (int *) mymalloc("LET_slot_prefix", NTask * sizeof(int));
+    static std::vector<int> s_slot_prefix;
+    int slot_alloc_ok = 1;
+    try {s_slot_prefix.resize((size_t) NTask);} catch(const std::bad_alloc &) {slot_alloc_ok = 0;}
+    int slot_alloc_all = 0;
+    MPI_Allreduce(&slot_alloc_ok, &slot_alloc_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    if(!slot_alloc_all) {return LET_PACK_OOM;}
+    int *slot_prefix = s_slot_prefix.data();
     {
         int acc = Numforeignnodes;
         for(int r = 0; r < NTask; r++) { slot_prefix[r] = acc; acc += recv_counts_int[r]; }
@@ -4210,15 +4229,30 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
      * (fire_m11i at 12.4M particles on 2 ranks already passed that).  Counting in LET_WIRE_UNIT_BYTES
      * units moves the limit to ~137 GB per round and direction, and the round budget above keeps
      * every round inside it. */
-    int *send_offsets     = (int *) mymalloc("LET_send_offsets",     NTask * sizeof(int));
-    int *recv_offsets     = (int *) mymalloc("LET_recv_offsets",     NTask * sizeof(int));
-    int *send_hdr_offsets = (int *) mymalloc("LET_send_hdr_offsets", NTask * sizeof(int));
-    int *recv_hdr_offsets = (int *) mymalloc("LET_recv_hdr_offsets", NTask * sizeof(int));
-    int *round_send_units     = (int *) mymalloc("LET_round_send_units",     NTask * sizeof(int));
-    int *round_recv_units     = (int *) mymalloc("LET_round_recv_units",     NTask * sizeof(int));
-    int *round_send_hdr_counts = (int *) mymalloc("LET_round_send_hdr_counts", NTask * sizeof(int));
-    int *round_recv_hdr_counts = (int *) mymalloc("LET_round_recv_hdr_counts", NTask * sizeof(int));
-    int *round_recv_records    = (int *) mymalloc("LET_round_recv_records",    NTask * sizeof(int));
+    static std::vector<int> s_send_offsets, s_recv_offsets, s_send_hdr_offsets, s_recv_hdr_offsets;
+    static std::vector<int> s_round_send_units, s_round_recv_units, s_round_send_hdr_counts;
+    static std::vector<int> s_round_recv_hdr_counts, s_round_recv_records;
+    int off_alloc_ok = 1;
+    try
+    {
+        s_send_offsets.resize((size_t) NTask); s_recv_offsets.resize((size_t) NTask);
+        s_send_hdr_offsets.resize((size_t) NTask); s_recv_hdr_offsets.resize((size_t) NTask);
+        s_round_send_units.resize((size_t) NTask); s_round_recv_units.resize((size_t) NTask);
+        s_round_send_hdr_counts.resize((size_t) NTask); s_round_recv_hdr_counts.resize((size_t) NTask);
+        s_round_recv_records.resize((size_t) NTask);
+    }
+    catch(const std::bad_alloc &)
+    {
+        off_alloc_ok = 0;
+    }
+    int off_alloc_all = 0;
+    MPI_Allreduce(&off_alloc_ok, &off_alloc_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    if(!off_alloc_all) {return LET_PACK_OOM;}
+    int *send_offsets = s_send_offsets.data(), *recv_offsets = s_recv_offsets.data();
+    int *send_hdr_offsets = s_send_hdr_offsets.data(), *recv_hdr_offsets = s_recv_hdr_offsets.data();
+    int *round_send_units = s_round_send_units.data(), *round_recv_units = s_round_recv_units.data();
+    int *round_send_hdr_counts = s_round_send_hdr_counts.data();
+    int *round_recv_hdr_counts = s_round_recv_hdr_counts.data(), *round_recv_records = s_round_recv_records.data();
 
     let_exchange_status_t unpack_status = LET_OK;
     int step = 1;   /* next step of the exchange pattern; the same on every rank */
@@ -4765,22 +4799,6 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
     }
 
     /* Free everything in strict reverse-alloc order */
-    myfree(round_recv_records);
-    myfree(round_recv_hdr_counts);
-    myfree(round_send_hdr_counts);
-    myfree(round_recv_units);
-    myfree(round_send_units);
-    myfree(recv_hdr_offsets);
-    myfree(send_hdr_offsets);
-    myfree(recv_offsets);
-    myfree(send_offsets);
-    myfree(slot_prefix);
-    myfree(recv_hdr_counts);
-    myfree(send_hdr_counts);
-    myfree(recv_units_int);
-    myfree(send_units_int);
-    myfree(recv_counts_int);
-    myfree(send_counts_int);
     g_let_phase_t[3] = mpi_wait_s;
     g_let_phase_t[4] = install_s;
     g_let_phase_t[5] = drain_s;
@@ -5009,6 +5027,9 @@ static let_exchange_status_t let_unpack_and_install_peers(
     int n_peers,
     int *all_soa_gpu_out)
 {
+    const double install_begin = my_second();
+    double install_plan_s = 0.0, install_gpu_begin_s = 0.0, install_host_decode_s = 0.0;
+    double install_header_redirect_s = 0.0;
     struct let_active_sender {
         int r, rcount, runits, hcount, slot_base, bad;
         const unsigned char *stream;
@@ -5152,6 +5173,7 @@ static let_exchange_status_t let_unpack_and_install_peers(
                 total_blocks += (long long) sender_blocks[(size_t) a].size();
             }
             sender_block_off[(size_t) n_active] = total_blocks;
+            install_plan_s += timediff(install_begin, my_second());
 
             if(total_blocks > 0)
             {
@@ -5193,6 +5215,7 @@ static let_exchange_status_t let_unpack_and_install_peers(
                             }
                         }
                         const struct let_wire_kind_sizes kind_sizes = let_wire_build_kind_sizes();
+                        const double gpu_begin = my_second();
                         bad = gpu_let_install_blocks(win_buf, win_bytes, device_blocks.data(), (int) device_blocks.size(),
                                                      (integertime) All.Ti_Current, kind_sizes,
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
@@ -5202,6 +5225,8 @@ static let_exchange_status_t let_unpack_and_install_peers(
 #endif
                                                      g_foreign_remote_id.empty() ? NULL : g_foreign_remote_id.data(),
                                                      (int) g_foreign_remote_id.size());
+                        install_gpu_begin_s += timediff(gpu_begin, my_second());
+                        if(bad != -2) {g_let_inst_gpu_ok++;}
                     }
                     catch(const std::bad_alloc &)
                     {
@@ -5237,9 +5262,11 @@ static let_exchange_status_t let_unpack_and_install_peers(
                             }
                         }
                         const struct let_wire_kind_sizes kind_sizes = let_wire_build_kind_sizes();
+                        const double gpu_begin = my_second();
                         const int rc_async = gpu_let_install_soa_async_begin(
                             win_buf, win_bytes, device_blocks.data(), (int) device_blocks.size(),
                             (integertime) All.Ti_Current, kind_sizes, g_let_recv_buf_is_pinned);
+                        install_gpu_begin_s += timediff(gpu_begin, my_second());
                         if(rc_async == -3)
                         {
                             (void) gpu_let_install_soa_async_drain_all();
@@ -5258,6 +5285,7 @@ static let_exchange_status_t let_unpack_and_install_peers(
                     }
                     if(async_launched)
                     {
+                        g_let_inst_gpu_ok++;
                         if(gpu_let_foreign_device_resident_supported())
                         {
                             /* Device-resident foreign nodes have no host AoS image yet.
@@ -5296,6 +5324,8 @@ static let_exchange_status_t let_unpack_and_install_peers(
 #endif
                 if(bad == -2)   /* the host install: no device pass asked for, or none could be had */
                 {
+                    g_let_inst_host_fb++;
+                    const double host_decode_begin = my_second();
                     if(g_foreign_aos_lazy)
                     {
                         /* A prior window in this build installed async-only; materialize those
@@ -5315,6 +5345,7 @@ static let_exchange_status_t let_unpack_and_install_peers(
                     }
                     let_install_sink sink = {mirror};
                     bad = let_wire_decode_blocks_sharded(sender_blocks, sender_block_off, total_blocks, sink);
+                    install_host_decode_s += timediff(host_decode_begin, my_second());
                 }
                 if(bad >= 0)
                 {
@@ -5341,6 +5372,7 @@ static let_exchange_status_t let_unpack_and_install_peers(
     /* Pass 2, sender by sender, now that every record is in, linked and mirrored: point each subtree's local
      * topleaf at the subtree's root (AoS + SoA). Precompute per-sender header offsets and parallelize over
      * total headers when large (distinct local topleaves per header -> race-free). */
+    const double header_redirect_begin = my_second();
     std::vector<int> hdr_off_per_idx;
     int hdr_off = 0;
     try {
@@ -5394,6 +5426,23 @@ static let_exchange_status_t let_unpack_and_install_peers(
         }
     }
 
+    install_header_redirect_s += timediff(header_redirect_begin, my_second());
+    /* Keep ordinary builds allocation-free while preventing one exceptional import from
+     * pinning an unbounded decode-plan capacity for the rest of the run. */
+    size_t retained_block_capacity = 0;
+    for(const auto &blocks : sender_blocks) {retained_block_capacity += blocks.capacity();}
+    if(active_senders.capacity() > (size_t) NTask)
+        std::vector<struct let_active_sender>().swap(active_senders);
+    if(sender_blocks.capacity() > (size_t) NTask || retained_block_capacity > 1048576ULL)
+        std::vector<std::vector<struct let_decode_block>>().swap(sender_blocks);
+    if(device_blocks.capacity() > 1048576ULL)
+        std::vector<struct let_install_block>().swap(device_blocks);
+    g_let_inst_split[0] += install_plan_s;
+    g_let_inst_split[1] += install_gpu_begin_s;
+    g_let_inst_split[2] += install_host_decode_s;
+    g_let_inst_split[3] += 0.0;
+    g_let_inst_split[4] += install_header_redirect_s;
+
     return LET_OK;
 }
 
@@ -5418,8 +5467,19 @@ extern "C" let_exchange_status_t let_unpack_and_install(const unsigned char *rec
  * Plain my_second() brackets: no fence, no collective of its own.  Zero for a build that imports nothing. */
 void let_phase_report_local(long long out[7])
 {
+    static int let_report_builds = 0;
     for(int k = 0; k < 6; k++) {out[k] = (long long) (1.0e6 * g_let_phase_t[k]);}
     out[6] = g_let_open_evals;
+    let_report_builds++;
+    if(ThisTask == 0 && (let_report_builds % 10) == 0)
+    {
+        printf("..LET inst split (rank0, cum s, builds=%d): plan=%.2f gpu_beg=%.2f host_dec=%.2f aos_wb=%.2f hdr_red=%.2f | gpu_ok=%lld host_fb=%lld\n",
+               let_report_builds, g_let_inst_split[0], g_let_inst_split[1], g_let_inst_split[2],
+               g_let_inst_split[3], g_let_inst_split[4], g_let_inst_gpu_ok, g_let_inst_host_fb);
+        printf("..LET setup split (rank0, cum s): pay=%.2f meta=%.2f open=%.2f\n",
+               g_let_setup_split[0], g_let_setup_split[1], g_let_setup_split[2]);
+        fflush(stdout);
+    }
 }
 
 extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
@@ -5438,6 +5498,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
      * first tree allocation, or from a restart file that carries none. */
     if(MaxForeignNodes <= 0) return LET_OK;
     const double t_phase_start = my_second();
+    double t_setup_pay_end = t_phase_start, t_setup_meta_end = t_phase_start;
 
     g_let_pack_oom = 0;   /* fresh status for this exchange */
     g_let_export_slot_epoch = g_let_slot_rearrange_epoch;
@@ -5500,6 +5561,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     struct LETPerRankPayload *all_payloads =
         (struct LETPerRankPayload *) mymalloc("LET_payloads", NTask * sizeof(struct LETPerRankPayload));
     let_exchange_payloads(&my_payload, all_payloads);
+    t_setup_pay_end = my_second();
 
     /* Prepare cluster-cover and drift-orphan receive tables + unbucketable-particle check +
      * send-metadata arena preflight, and validate all four in ONE collective MPI_Allreduce before
@@ -5644,8 +5706,12 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
                                    sizeof(struct LETOrphanRecord), MPI_COMM_WORLD);
         myfree(rc);
     }
+    t_setup_meta_end = my_second();
     const double t_phase_pack = my_second();
     g_let_phase_t[0] = timediff(t_phase_start, t_phase_pack);
+    g_let_setup_split[0] += timediff(t_phase_start, t_setup_pay_end);
+    g_let_setup_split[1] += timediff(t_setup_pay_end, t_setup_meta_end);
+    g_let_setup_split[2] += timediff(t_setup_meta_end, t_phase_pack);
     unsigned char **send_per_rank = (unsigned char **) mymalloc("LET_send_perrank", NTask * sizeof(unsigned char *));
     unsigned char **send_kinds_per_rank = (unsigned char **) mymalloc("LET_send_kinds", NTask * sizeof(unsigned char *));
     size_t *send_payload_bytes = (size_t *) mymalloc("LET_send_paybytes", NTask * sizeof(size_t));
