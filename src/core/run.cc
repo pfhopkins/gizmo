@@ -54,9 +54,34 @@ static int  ControlledStop_GlobalCode = 0;
  * const char* would dangle. */
 static char ControlledStop_LocalDiag[MAX_PATH_BUFFERSIZE_TOUSE] = {0};
 
+#ifdef TRANSPORT_SUBCYCLE
+/* A staged batch containing optional CSR metadata may be retried without it.
+ * The batch helper drains submitted work before reporting a recoverable failure. */
+static thread_local bool retrying_optional_long_rows = false;
+
+bool hydro_substep_upload_long_row_batch(const gizmo_gpu_copy_region *regions, int required, int total,
+                                         bool &long_ids_valid)
+{
+    if(total > required) {
+        struct OptionalBatchScope {
+            OptionalBatchScope() {retrying_optional_long_rows = true;}
+            ~OptionalBatchScope() {retrying_optional_long_rows = false;}
+        } scope;
+        if(gizmo_gpu_copy_to_device_staged_batch(regions, total)) {return true;}
+        long_ids_valid = false;
+    }
+    return gizmo_gpu_copy_to_device_staged_batch(regions, required) != 0;
+}
+#endif
+
 void gizmo_request_controlled_stop(int code, const char *reason,
                                    const char *file, int line, const char *func)
 {
+#ifdef TRANSPORT_SUBCYCLE
+    constexpr char batch_error[] = "gizmo_gpu_copy_to_device_staged_batch: ";
+    if(retrying_optional_long_rows && code == 90009001 && reason
+       && strncmp(reason, batch_error, sizeof(batch_error) - 1) == 0) {return;}
+#endif
     /* No MPI, no allocation, no Kokkos calls — safe inside per-particle
      * loops or device-dispatcher callers. First-set-wins; copy the diagnostic
      * into owned storage immediately (subsequent bad-state flow may clobber
@@ -185,6 +210,9 @@ void run(void)
 
     if(RestartFlag != 1)		/* need to compute forces at initial synchronization time, unless we restarted from restart files */
     {
+#ifdef COOLING
+        cooling_set_step_start(MPI_Wtime());
+#endif
         output_log_messages();
 
         domain_Decomposition(0, 0, 0, 0);
@@ -272,6 +300,9 @@ void run(void)
 
     while(1)			/* main timestep iteration loop */
     {
+#ifdef COOLING
+        cooling_set_step_start(MPI_Wtime());
+#endif
         compute_statistics();	/* regular statistics outputs (like total energy) */
         cpu_charge(CPU_LOGMSG, measure_time());
 
@@ -693,6 +724,51 @@ void set_non_standard_physics_for_current_time(void)
 
 
 
+#ifdef COOLING
+static constexpr int cool_imbal_metrics = 5;
+
+static void reduce_cooling_imbalance(void *in, void *inout, int *len, MPI_Datatype *)
+{
+    const auto *src = static_cast<const double (*)[3][cool_imbal_metrics]>(in);
+    auto *dst = static_cast<double (*)[3][cool_imbal_metrics]>(inout);
+    for(int k = 0; k < *len; ++k) {
+        for(int j = 0; j < cool_imbal_metrics; ++j) {
+            dst[k][0][j] = fmin(dst[k][0][j], src[k][0][j]);
+            dst[k][1][j] += src[k][1][j];
+            dst[k][2][j] = fmax(dst[k][2][j], src[k][2][j]);
+        }
+    }
+}
+
+static void print_cooling_imbalance(long long calls, double stop_poll_s)
+{
+    CoolingRankTotals cooling;
+    cooling_get_rank_totals(&cooling);
+    const double local[cool_imbal_metrics] = {cooling.cool_act_cells_cum, cooling.cool_total_s_cum,
+                                              cooling.cool_gpu_s_cum, stop_poll_s, cooling.pre_cool_s_cum};
+    double send[3][cool_imbal_metrics], reduced[3][cool_imbal_metrics];
+    for(auto &row : send) {memcpy(row, local, sizeof(local));}
+    MPI_Datatype type;
+    MPI_Op op;
+    MPI_Type_contiguous(3 * cool_imbal_metrics, MPI_DOUBLE, &type);
+    MPI_Type_commit(&type);
+    MPI_Op_create(reduce_cooling_imbalance, 1, &op);
+    MPI_Allreduce(send, reduced, 1, type, op, MPI_COMM_WORLD);
+    MPI_Op_free(&op);
+    MPI_Type_free(&type);
+    if(ThisTask == 0) {
+        printf("..cool_imbal (calls=%lld): act r0/mean/max=%.0f/%.1f/%.0f"
+               " cool_s r0/mean/max=%.6f/%.6f/%.6f gpu_s r0/mean/max=%.6f/%.6f/%.6f"
+               " poll_s r0/mean/max=%.6f/%.6f/%.6f pre_cool_s r0/mean/max=%.6f/%.6f/%.6f\n",
+               calls, local[0], reduced[1][0] / NTask, reduced[2][0],
+               local[1], reduced[1][1] / NTask, reduced[2][1],
+               local[2], reduced[1][2] / NTask, reduced[2][2],
+               local[3], reduced[1][3] / NTask, reduced[2][3],
+               local[4], reduced[1][4] / NTask, reduced[2][4]);
+    }
+}
+#endif
+
 /* These phases are charged to CPU_COOLINGSFR outside the cooling and SF kernels. */
 #if defined(COOLING) || defined(NUCLEAR_NETWORK) || defined(COOL_DISK_BETA) || \
     defined(CBE_INTEGRATOR_COLLISIONS) || defined(COOL_PLANET_HEATING)
@@ -700,14 +776,27 @@ static void poll_cooling_stop_and_charge()
 {
     static long long calls = 0;
     static double stop_poll_s = 0.0;
-    const double t0 = (ThisTask == 0) ? MPI_Wtime() : 0.0;
+#ifdef COOLING
+    const bool time_poll = true;
+#else
+    const bool time_poll = ThisTask == 0;
+#endif
+    const double t0 = time_poll ? MPI_Wtime() : 0.0;
     gizmo_exit_bad_stop_if_requested("run:after_cooling_sfr");
-    if(ThisTask == 0) {
+    if(time_poll) {
         stop_poll_s += MPI_Wtime() - t0;
         if(++calls % 100 == 0) {
-            printf("..sfr_split (rank0, cooling_polls=%lld) cooling_stop_poll_s=%.6f\n", calls, stop_poll_s);
+            if(ThisTask == 0) {
+                printf("..sfr_split (rank0, cooling_polls=%lld) cooling_stop_poll_s=%.6f\n", calls, stop_poll_s);
+            }
+#ifdef COOLING
+            print_cooling_imbalance(calls, stop_poll_s);
+#endif
         }
     }
+#ifdef COOLING
+    cooling_set_step_start(my_second());
+#endif
     cpu_charge(CPU_COOLINGSFR, measure_time());
 }
 #endif

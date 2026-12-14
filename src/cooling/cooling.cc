@@ -116,6 +116,7 @@ static KOKKOS_INLINE_FUNCTION void cr_shock_finish_cooling(int i, struct particl
 #endif
 #ifdef TRANSPORT_SUBCYCLE
 #include "../hydro/hydro_pair_types.h"
+#include "../hydro/density_gpu.h"
 extern void hydro_substep_dev_cache_set_defer_out_dl(int);
 extern int  hydro_substep_dev_cache_note_stream_fenced(void);
 extern void hydro_substep_dev_cache_get_kick_views(int *, int **, void **, int *, void **, int *, int *, int *);
@@ -427,18 +428,34 @@ static inline void finish_cooling_host_deferred_dust_updates(int i, double dtime
 static constexpr int COOL_IDX_RETAIN_CAP = 2 * 1024 * 1024; /* 8 MiB per index buffer */
 static std::vector<int> g_cool_host_indices;
 
+static CoolingRankTotals cool_rank_totals = {};
+static double cool_step_start = 0.;
+
+extern "C" void cooling_set_step_start(double step_start)
+{
+    cool_step_start = step_start;
+}
+
+extern "C" void cooling_get_rank_totals(CoolingRankTotals *totals)
+{
+    *totals = cool_rank_totals;
+}
+
 struct CoolingSplitTimer {
     bool rank_zero = ThisTask == 0;
-    double phase_start = rank_zero ? my_second() : 0.;
+    const double enter = my_second();
+    double phase_start = enter;
     enum Phase {List, Gpu, Host} phase = List;
-    inline static double seconds[3] = {};
+    inline static double list_s = 0.;
     inline static unsigned long long calls = 0, gpu_calls = 0, host_calls = 0;
 
     void advance(Phase next)
     {
-        if(!rank_zero) {return;}
         const double now = my_second();
-        seconds[phase] += timediff(phase_start, now);
+        const double elapsed = timediff(phase_start, now);
+        if(phase == Gpu) {cool_rank_totals.cool_gpu_s_cum += elapsed;}
+        else if(phase == Host) {cool_rank_totals.cool_host_s_cum += elapsed;}
+        else {list_s += elapsed;}
         phase_start = now;
         phase = next;
     }
@@ -446,13 +463,14 @@ struct CoolingSplitTimer {
     ~CoolingSplitTimer()
     {
         if(g_cool_host_indices.capacity() > COOL_IDX_RETAIN_CAP) {std::vector<int>().swap(g_cool_host_indices);}
-        if(!rank_zero) {return;}
         advance(phase);
-        if(++calls % 100 == 0) {
+        cool_rank_totals.cool_total_s_cum += timediff(enter, phase_start);
+        cool_rank_totals.pre_cool_s_cum += timediff(cool_step_start, enter);
+        if(rank_zero && ++calls % 100 == 0) {
             /* The collective stop poll is in run.cc, after this routine returns. */
             printf("..cool_split (rank0, calls=%llu) list_filter_s=%.6f gpu_launch_wait_s=%.6f "
                    "host_solve_s=%.6f stop_poll_s=NA n_gpu_calls=%llu n_host_calls=%llu\n",
-                   calls, seconds[List], seconds[Gpu], seconds[Host], gpu_calls, host_calls);
+                   calls, list_s, cool_rank_totals.cool_gpu_s_cum, cool_rank_totals.cool_host_s_cum, gpu_calls, host_calls);
         }
     }
 };
@@ -471,8 +489,6 @@ static int    *g_cool_map_buf   = NULL;
 static int     g_cool_map_cap   = 0;
 static int    *g_cool_act_dev   = NULL;
 static int     g_cool_act_cap   = 0;
-static int    *g_cool_cnt_dev   = NULL;
-static int    *g_cool_cnt_host  = NULL;
 static int    *g_cool_idx_pin   = NULL;
 static int     g_cool_idx_pin_cap = 0;
 #ifdef TRANSPORT_SUBCYCLE_COOLING
@@ -1079,8 +1095,6 @@ static void cooling_gpu_buffers_release(void)
 #endif
     if(g_cool_map_buf)   {gizmo_gpu_free_device_unfenced(g_cool_map_buf); g_cool_map_buf = NULL; g_cool_map_cap = 0;}
     if(g_cool_act_dev)   {gizmo_gpu_free_device_unfenced(g_cool_act_dev); g_cool_act_dev = NULL; g_cool_act_cap = 0;}
-    if(g_cool_cnt_dev)   {gizmo_gpu_free_device_unfenced(g_cool_cnt_dev); g_cool_cnt_dev = NULL;}
-    if(g_cool_cnt_host)  {gizmo_gpu_free_pinned_host(g_cool_cnt_host); g_cool_cnt_host = NULL;}
     if(g_cool_idx_pin)   {gizmo_gpu_free_pinned_host(g_cool_idx_pin); g_cool_idx_pin = NULL; g_cool_idx_pin_cap = 0;}
     std::vector<int>().swap(g_cool_host_indices);
 #ifdef TRANSPORT_SUBCYCLE_COOLING
@@ -1179,8 +1193,8 @@ void cooling_subcycle_finish(void)
 
 void cooling_parent_routine(void)
 {
-    PRINT_STATUS("Cooling and Chemistry update");
     CoolingSplitTimer split_timer;
+    PRINT_STATUS("Cooling and Chemistry update");
     /* Step 1: Determine indices of active gas particles eligible for cooling. */
     auto &cool_indices = g_cool_host_indices;
     cool_indices.clear();
@@ -1225,23 +1239,21 @@ void cooling_parent_routine(void)
         cached_act = g_cool_subcycle_active && g_cool_subcycle_act_on_dev
             && g_cool_subcycle_act_n == n_all && g_cool_act_cap >= n_all;
 #endif
-        if(!g_cool_cnt_dev) {g_cool_cnt_dev = (int *)gizmo_gpu_alloc_device(sizeof(int), "cool_cnt_dev");}
-        if(g_cool_cnt_dev
-           && (all_local || cached_act || cooling_reserve_device_indices(g_cool_act_dev, g_cool_act_cap, n_all, "cool_act_dev"))
+        if((all_local || cached_act || cooling_reserve_device_indices(g_cool_act_dev, g_cool_act_cap, n_all, "cool_act_dev"))
            && cooling_reserve_device_indices(g_cool_map_buf, g_cool_map_cap, n_all, "cool_map_dev")) {
-            if(!g_cool_cnt_host) {g_cool_cnt_host = (int *)gizmo_gpu_alloc_pinned_host(sizeof(int), "cool_cnt_host");}
             const Kokkos::DefaultExecutionSpace ex_f;
             try {
                 GIZMO_GPU_ENSURE_ALL_FRESH();
                 if(!all_local && !cached_act) {cooling_upload_indices(ex_f, g_cool_act_dev, ActiveParticleList.data(), n_all);}
-                const CoolDevIndices d_count(g_cool_cnt_dev, 1);
-                Kokkos::deep_copy(ex_f, d_count, 0);
                 const int *d_act = all_local ? nullptr : g_cool_act_dev;
                 int *d_map = g_cool_map_buf;
-                int *d_cnt = g_cool_cnt_dev;
                 struct particle_data *kp_f = P;
+#if defined(EOS_TYPES_DEFAULTGAS_AND_SOLIDS) || defined(GALSF_EFFECTIVE_EQS)
                 struct gas_cell_data *kc_f = CellP;
-                Kokkos::parallel_for("cool_filter_active", Kokkos::RangePolicy<>(ex_f, 0, n_all), KOKKOS_LAMBDA(int k) {
+#endif
+                // Preserve source order. The scalar result is ready on return.
+                Kokkos::parallel_scan("cool_filter_active", Kokkos::RangePolicy<>(ex_f, 0, n_all),
+                                      KOKKOS_LAMBDA(int k, int &prefix, bool final_pass) {
                     const int i = d_act ? d_act[k] : k;
                     if(kp_f[i].Type != 0 || kp_f[i].Mass <= 0) {return;}
 #ifdef EOS_TYPES_DEFAULTGAS_AND_SOLIDS
@@ -1250,17 +1262,9 @@ void cooling_parent_routine(void)
 #ifdef GALSF_EFFECTIVE_EQS
                     if((kc_f[i].Density*All.cf_a3inv > All.PhysDensThresh) && ((All.ComovingIntegrationOn==0) || (kc_f[i].Density>=All.OverDensThresh))) {return;}
 #endif
-                    const int pos = Kokkos::atomic_fetch_add(d_cnt, 1);
-                    d_map[pos] = i;
-                });
-                if(g_cool_cnt_host) {
-                    Kokkos::deep_copy(ex_f, CoolPinnedIndices(g_cool_cnt_host, 1), d_count);
-                } else {
-                    using HostCount = Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-                    Kokkos::deep_copy(ex_f, HostCount(&N_active, 1), d_count);
-                }
-                ex_f.fence("cool_filter_cnt");
-                if(g_cool_cnt_host) {N_active = *g_cool_cnt_host;}
+                    if(final_pass) {d_map[prefix] = i;}
+                    ++prefix;
+                }, N_active);
                 cool_map_on_device = 1;
 #ifdef TRANSPORT_SUBCYCLE_COOLING
                 if(g_cool_subcycle_active) {
@@ -1360,6 +1364,7 @@ void cooling_parent_routine(void)
     }
     N_active = (int) cool_indices.size();
     } /* end !cool_map_on_device */
+    cool_rank_totals.cool_act_cells_cum += N_active;
     if(N_active == 0) {
 #if !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
         cooling_trim_oversized_idx_buffers();
@@ -5280,8 +5285,6 @@ struct PhysicsTablesView gizmo_physics_tables_view(void)
 #if defined(TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE) && defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) \
     && !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
 #define TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
-extern void hydro_substep_cached_launch_slice(const Kokkos::DefaultExecutionSpace &, int, const int *,
-                                              struct transport_level_rows, const struct transport_substep_pair_geom *, int64_t);
 #endif
 #if (defined(RT_M1) && !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) && !defined(RT_OTVET)) || defined(RT_OTVET)
 #define TSUB_KICK_TRACK_ET 1
@@ -5432,6 +5435,22 @@ static struct transport_substep_kick_raw_in *g_kick_dev_raw_buf = nullptr;
 static int *g_kick_dev_warn_flags = nullptr; /* [0]: NaN Rad_E_gamma count, [1]: large mom_fac count */
 static int *g_kick_dev_exp_rows = nullptr;
 static int *g_kick_dev_int_rows = nullptr;
+#ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
+static std::vector<int> g_kick_exp_long_ids, g_kick_int_long_ids;
+static int *g_kick_dev_long_ids = nullptr; // Export IDs followed by interior IDs.
+static size_t g_kick_dev_long_cap = 0;
+static bool g_kick_long_ids_valid = false;
+
+static TransportLongRowSlice transport_substep_kick_long_slice(bool exported, int n_act)
+{
+    if(!g_kick_long_ids_valid) {return {};}
+    const auto &ids = exported ? g_kick_exp_long_ids : g_kick_int_long_ids;
+    const int *device_ids = g_kick_dev_long_ids;
+    if(!exported && device_ids) {device_ids += g_kick_exp_long_ids.size();}
+    return hydro_substep_long_row_slice(ids, device_ids, n_act);
+}
+#endif
+
 static int *g_kick_dev_row_to_exp_slot = nullptr;
 static int g_kick_dev_rows_cap = 0;          /* allocated row capacity of static/dyn/ir_cache */
 static int g_kick_dev_exp_cap  = 0;          /* allocated export capacity of g_kick_dev_exp_buf */
@@ -5631,6 +5650,7 @@ static size_t transport_substep_kick_dev_pool_bytes(void)
     if(g_kick_dev_int_rows)        {b += (size_t)g_kick_dev_int_rows_cap * sizeof(int);}
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
     b += (size_t)g_kick_wire_lookup_cap * sizeof(uint64_t);
+    b += g_kick_dev_long_cap * sizeof(int);
 #endif
     if(g_kick_dev_row_to_exp_slot) {b += (size_t)g_kick_dev_row_to_exp_cap * sizeof(int);}
     if(g_kick_dev_raw_buf)         {b += (size_t)g_kick_dev_raw_cap      * sizeof(struct transport_substep_kick_raw_in);}
@@ -5642,6 +5662,10 @@ static void transport_substep_kick_dev_free_unfenced(void)
 {
     if(g_kick_dev_warn_flags)      {gizmo_gpu_free_device_unfenced(g_kick_dev_warn_flags);      g_kick_dev_warn_flags = nullptr;}
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
+    if(g_kick_dev_long_ids) {gizmo_gpu_free_device_unfenced(g_kick_dev_long_ids);}
+    g_kick_dev_long_ids = nullptr;
+    g_kick_dev_long_cap = 0;
+    g_kick_long_ids_valid = false;
     if(g_kick_wire_lookup) {gizmo_gpu_free_device_unfenced(g_kick_wire_lookup);}
     g_kick_wire_lookup = nullptr;
     g_kick_wire_lookup_cap = 0;
@@ -5667,6 +5691,9 @@ extern "C" int transport_substep_kick_pool_trim_if_idle(void)
 {
     if(g_kick_hbm_active || g_kick_pool_acquiring) {return 0;}
     if(!g_kick_dev_warn_flags && !g_kick_dev_row_to_exp_slot && !g_kick_dev_int_rows && !g_kick_dev_exp_rows
+#ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
+       && !g_kick_dev_long_ids
+#endif
        && !g_kick_dev_raw_buf && !g_kick_dev_exp_buf && !g_kick_dev_ir_cache
        && !g_kick_dev_dyn && !g_kick_dev_static) {
         return 0;
@@ -5686,6 +5713,9 @@ void transport_substep_kick_hbm_release_all(void)
     g_tsub_kick_split.release();
 #endif
     if(g_kick_hbm_active || g_kick_host_dyn_h2d_inflight || g_kick_dev_warn_flags
+#ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
+       || g_kick_dev_long_ids
+#endif
        || g_kick_dev_row_to_exp_slot || g_kick_dev_int_rows || g_kick_dev_exp_rows
        || g_kick_dev_raw_buf || g_kick_dev_exp_buf || g_kick_dev_ir_cache || g_kick_dev_dyn || g_kick_dev_static) {
         transport_substep_kick_release_fence_checked("transport_substep_kick_hbm_release_all");
@@ -5720,6 +5750,10 @@ void transport_substep_kick_hbm_release_all(void)
     std::vector<int>().swap(g_kick_interior_rows);
     std::vector<int>().swap(g_kick_cell_idx);
     std::vector<int>().swap(g_kick_row_to_exp_slot);
+#ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
+    std::vector<int>().swap(g_kick_exp_long_ids);
+    std::vector<int>().swap(g_kick_int_long_ids);
+#endif
     std::vector<uint8_t>().swap(g_kick_is_exp_scratch);
 }
 
@@ -5728,6 +5762,9 @@ static void transport_substep_kick_hbm_device_release(int already_fenced = 0, in
     const int need_free_dev = free_dev_pool || (transport_substep_kick_dev_pool_bytes() > GIZMO_KICK_DEV_RETAIN_CAP_BYTES);
     const int has_dev_ptrs = (g_kick_dev_warn_flags || g_kick_dev_row_to_exp_slot
                               || g_kick_dev_int_rows || g_kick_dev_exp_rows
+#ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
+                              || g_kick_dev_long_ids
+#endif
                               || g_kick_dev_raw_buf || g_kick_dev_exp_buf || g_kick_dev_ir_cache
                               || g_kick_dev_dyn || g_kick_dev_static) ? 1 : 0;
     if(!already_fenced && (g_kick_hbm_active || g_kick_host_dyn_h2d_inflight || (need_free_dev && has_dev_ptrs))) {
@@ -5745,6 +5782,9 @@ static void transport_substep_kick_hbm_device_release(int already_fenced = 0, in
     g_kick_exp_lookup_deferred = 0;
     g_kick_row_maps_valid = 0;
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
+    g_kick_long_ids_valid = false;
+    g_kick_exp_long_ids.clear();
+    g_kick_int_long_ids.clear();
     g_kick_wire_lookup_ready = false;
     g_kick_pipeline = {};
 #endif
@@ -5789,7 +5829,11 @@ static void transport_substep_kick_hbm_device_release(int already_fenced = 0, in
                               + g_kick_cell_idx.capacity()
                               + g_kick_row_to_exp_slot.capacity()) * sizeof(int)
                              + g_kick_is_exp_scratch.capacity() * sizeof(uint8_t)
-                             + g_kick_exp_sorted.capacity() * sizeof(std::pair<int, int>);
+                             + g_kick_exp_sorted.capacity() * sizeof(std::pair<int, int>)
+#ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
+                             + (g_kick_exp_long_ids.capacity() + g_kick_int_long_ids.capacity()) * sizeof(int)
+#endif
+                             ;
     if(st_b + cur_dyn_b + cur_exp_b + g_kick_host_chunk_cap_bytes + lookup_b > GIZMO_KICK_HOST_RETAIN_CAP_BYTES) {
         if(g_kick_host_static) {free(g_kick_host_static); g_kick_host_static = nullptr; g_kick_host_static_cap = 0;}
         if(g_kick_host_chunk_buf) {free(g_kick_host_chunk_buf); g_kick_host_chunk_buf = nullptr; g_kick_host_chunk_cap_bytes = 0;}
@@ -5798,6 +5842,10 @@ static void transport_substep_kick_hbm_device_release(int already_fenced = 0, in
         std::vector<int>().swap(g_kick_interior_rows);
         std::vector<int>().swap(g_kick_cell_idx);
         std::vector<int>().swap(g_kick_row_to_exp_slot);
+#ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
+        std::vector<int>().swap(g_kick_exp_long_ids);
+        std::vector<int>().swap(g_kick_int_long_ids);
+#endif
         std::vector<uint8_t>().swap(g_kick_is_exp_scratch);
         if(cur_dyn_b + cur_exp_b > GIZMO_KICK_HOST_RETAIN_CAP_BYTES) {
             /* Mid-run host cap trim: release buffers only, keeping the registered halo stream
@@ -6772,7 +6820,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                 g_kick_dev_int_rows = (int *) gizmo_gpu_alloc_device(ir_b, "tsub_kick_dev_int_rows");
                 if(g_kick_dev_int_rows) {g_kick_dev_int_rows_cap = n_int;}
             }
-            struct gizmo_gpu_copy_region map_regs[2];
+            struct gizmo_gpu_copy_region map_regs[4];
             int nmap = 0;
             const bool er_ready = (n_exp == 0) || (g_kick_dev_exp_rows != nullptr && g_kick_dev_exp_rows_cap >= n_exp);
             const bool ir_ready = (g_kick_dev_int_rows != nullptr && g_kick_dev_int_rows_cap >= n_int);
@@ -6781,9 +6829,40 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                     map_regs[nmap++] = {g_kick_dev_exp_rows, g_kick_export_rows.data(), er_b};
                 }
                 map_regs[nmap++] = {g_kick_dev_int_rows, g_kick_interior_rows.data(), ir_b};
-                if(gizmo_gpu_copy_to_device_staged_batch(map_regs, nmap)) {
-                    g_kick_row_maps_valid = 1;
+#ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
+                const int n_required = nmap;
+                if(const auto *long_ids = hydro_substep_long_row_ids(n_rows_all)) {
+                    try {
+                        for(int aa : *long_ids) {
+                            if(aa >= n_rows_all) {break;}
+                            auto &ids = has_exp_map && g_kick_row_to_exp_slot[aa] >= 0
+                                        ? g_kick_exp_long_ids : g_kick_int_long_ids;
+                            ids.push_back(aa);
+                        }
+                        const size_t n_exp_long = g_kick_exp_long_ids.size();
+                        const size_t n_int_long = g_kick_int_long_ids.size();
+                        const size_t n_long = n_exp_long + n_int_long;
+                        if(n_long > g_kick_dev_long_cap && gizmo_device_has_room(n_long * sizeof(int), 0.5)) {
+                            if(g_kick_dev_long_ids) {gizmo_gpu_free_device_unfenced(g_kick_dev_long_ids);}
+                            g_kick_dev_long_ids = (int *)gizmo_gpu_alloc_device(n_long * sizeof(int), "tsub_kick_dev_long_ids");
+                            g_kick_dev_long_cap = g_kick_dev_long_ids ? n_long : 0;
+                        }
+                        g_kick_long_ids_valid = n_long <= g_kick_dev_long_cap;
+                        if(g_kick_long_ids_valid && n_exp_long > 0) {
+                            map_regs[nmap++] = {g_kick_dev_long_ids, g_kick_exp_long_ids.data(), n_exp_long * sizeof(int)};
+                        }
+                        if(g_kick_long_ids_valid && n_int_long > 0) {
+                            map_regs[nmap++] = {g_kick_dev_long_ids + n_exp_long, g_kick_int_long_ids.data(), n_int_long * sizeof(int)};
+                        }
+                    } catch(const std::bad_alloc &) {
+                        g_kick_long_ids_valid = false;
+                    }
                 }
+                g_kick_row_maps_valid = hydro_substep_upload_long_row_batch(map_regs, n_required, nmap,
+                                                                           g_kick_long_ids_valid);
+#else
+                g_kick_row_maps_valid = gizmo_gpu_copy_to_device_staged_batch(map_regs, nmap);
+#endif
             }
         }
     }
@@ -8109,7 +8188,9 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
                 if(split_flux) {
                     hydro_substep_cached_launch_slice(exec, n_exp_now, halo_rows, levels_now,
-                                                      pipeline.geom, pipeline.geom_pairs);
+                                                      pipeline.geom, pipeline.geom_pairs,
+                                                      halo_rows ? transport_substep_kick_long_slice(true, n_act)
+                                                                : TransportLongRowSlice{});
                 }
 #endif
                 if(events_ok) {events_ok = g_tsub_kick_split.events[1].record(exec) == 0;}
@@ -8189,7 +8270,8 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
                 if(defer_boundary_publish) {
                     hydro_substep_cached_launch_slice(exec, n_int_now, g_kick_dev_int_rows, levels_now,
-                                                      pipeline.geom, pipeline.geom_pairs);
+                                                      pipeline.geom, pipeline.geom_pairs,
+                                                      transport_substep_kick_long_slice(false, n_act));
                     ghost_refresh_stride_plan_progress_async();
                 }
 #endif

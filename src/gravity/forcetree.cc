@@ -384,7 +384,7 @@ static void force_refresh_hmax_per_type_host(int Numnodestree, int skip_internal
  * via force_bump_hmax_refresh_generation(). */
 static long g_force_treebuild_generation = 0;
 static double g_pub_pseudo_s = 0, g_pub_allred_s = 0, g_pub_scatter_s = 0, g_pub_fin_s = 0;
-static double g_pub_resum_s = 0, g_pub_shadow_s = 0, g_pub_modeb_s = 0, g_pub_srm_s = 0;
+static double g_pub_resum_s = 0, g_pub_shadow_s = 0, g_pub_stop_s = 0, g_pub_modeb_s = 0, g_pub_srm_s = 0;
 static long g_force_hmax_refresh_generation = 0;
 long force_treebuild_generation(void)        { return g_force_treebuild_generation; }
 long force_hmax_refresh_generation(void)      { return g_force_hmax_refresh_generation; }
@@ -881,6 +881,7 @@ let_build_attempt:
         }
         else
         {
+            pub_s += timediff(t_pub, my_second());
             /* Raise the index ceiling to the demand plus a pad, so one rebuild settles the retry
              * instead of ratcheting again on the next slightly larger step.  The pad is generous
              * on purpose: what it buys is four bytes per slot in Nextnode[], since the nodes
@@ -950,7 +951,9 @@ let_build_attempt:
             force_kick_top_shadow_on_treebuild();
             g_pub_shadow_s += timediff(t_pub_part, my_second());
         }
+        t_pub_part = my_second();
         gizmo_exit_bad_stop_if_requested("treebuild:before_publish");
+        g_pub_stop_s += timediff(t_pub_part, my_second());
         g_force_treebuild_generation++;   /* topology + Father[] + node structure changed: before the map build, which reads the top-leaf map cached per generation */
         if(!not_whole_tree_any && pseudo_ok) {
             t_pub_part = my_second(); mode_b_host_tree_build(); g_pub_modeb_s += timediff(t_pub_part, my_second());
@@ -971,7 +974,7 @@ let_build_attempt:
                          1.0e-6 * (double) flags_any[4], 1.0e-6 * (double) flags_any[5], 1.0e-6 * (double) flags_any[6],
                          1.0e-6 * (double) flags_any[7], 1.0e-6 * (double) flags_any[8], 1.0e-6 * (double) flags_any[9], flags_any[10],
                          let_phase_builds, let_phase_cum[0], let_phase_cum[1], let_phase_cum[2], let_phase_cum[3], let_phase_cum[4], let_phase_cum[5]);
-            PRINT_STATUS(" ..LET inst split (slowest rank, s): plan %.3f gpu_beg %.3f host_dec %.3f aos_wb %.3f hdr_red %.3f | fresh %.3f drain %.3f dev_alloc %.3f pin_alloc %.3f h2d %.3f launch %.3f",
+            PRINT_STATUS(" ..LET inst split (slowest rank, s): plan %.3f gpu_beg %.3f host_dec %.3f aos_wb %.3f hdr_red %.3f | prep_fresh %.3f drain %.3f prep_dev_alloc %.3f prep_pin_alloc %.3f h2d %.3f launch %.3f",
                          1.0e-6 * (double) flags_any[11], 1.0e-6 * (double) flags_any[12],
                          1.0e-6 * (double) flags_any[13], 1.0e-6 * (double) flags_any[14],
                          1.0e-6 * (double) flags_any[15], 1.0e-6 * (double) flags_any[16],
@@ -1030,9 +1033,11 @@ let_build_attempt:
         printf(" ..Tree non-LET phases (rank0, s): single %.3f gpu_fin %.3f aos_hmax %.3f pub %.3f; cum: %.2f %.2f %.2f %.2f\n",
                host_topo_s, gpu_fin_s, aos_hmax_s, pub_s,
                tree_phase_cum[0], tree_phase_cum[1], tree_phase_cum[2], tree_phase_cum[3]);
-        printf(" ..Tree pub split (rank0, cum s): pseudo %.2f allred %.2f scatter %.2f fin %.2f resum %.2f shadow %.2f modeb %.2f srm %.2f | lazy_mat=%llu\n",
+        const double pub_other_s = tree_phase_cum[3] - (g_pub_pseudo_s + g_pub_allred_s + g_pub_scatter_s
+            + g_pub_fin_s + g_pub_resum_s + g_pub_shadow_s + g_pub_stop_s + g_pub_modeb_s + g_pub_srm_s);
+        printf(" ..Tree pub split (rank0, cum s): pseudo %.2f allred %.2f scatter %.2f fin %.2f resum %.2f shadow %.2f stop=%.2f modeb %.2f srm %.2f other %.2f | lazy_mat=%llu\n",
                g_pub_pseudo_s, g_pub_allred_s, g_pub_scatter_s, g_pub_fin_s, g_pub_resum_s,
-               g_pub_shadow_s, g_pub_modeb_s, g_pub_srm_s, let_foreign_aos_mat_count());
+               g_pub_shadow_s, g_pub_stop_s, g_pub_modeb_s, g_pub_srm_s, pub_other_s, let_foreign_aos_mat_count());
         fflush(stdout);
     }
     return Numnodestree;

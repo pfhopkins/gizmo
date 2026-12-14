@@ -3935,6 +3935,41 @@ extern "C" void let_note_particle_slots_rearranged(void)
 /* Records one parallel decode task takes at a time. */
 #define LET_DECODE_BLOCK_RECORDS 4096
 
+static size_t let_decode_block_bound(int records, int headers)
+{
+    if(records <= 0) {return 0;}
+    // At most one region per header and one gap on each side. Each nonempty region
+    // needs one record for its first block and another full block for each extra block.
+    const size_t regions = std::min((size_t) records, 2 * (size_t) headers + 1);
+    return regions + ((size_t) records - regions) / LET_DECODE_BLOCK_RECORDS;
+}
+
+struct LetAsyncExchangeGuard {
+    bool active = false;
+
+    void prepare(size_t wire_bytes, size_t blocks, int recv_buf_is_pinned)
+    {
+        active = true;
+        gpu_let_install_soa_async_prepare(wire_bytes, blocks, AllocatedForeignNodes, recv_buf_is_pinned);
+    }
+
+    void end()
+    {
+        if(active) {
+            gpu_let_install_soa_async_exchange_end();
+            active = false;
+        }
+    }
+
+    ~LetAsyncExchangeGuard()
+    {
+        if(active) {
+            (void) gpu_let_install_soa_async_drain_all();
+            end();
+        }
+    }
+};
+
 static let_exchange_status_t let_unpack_and_install_peers(
     const unsigned char *recv_buf,
     const int *recv_count_per_rank,
@@ -3999,7 +4034,11 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
     g_foreign_aos_lazy_mirror = NULL;
     g_foreign_aos_lazy_generation = -1;
     double mpi_wait_s = 0.0, install_s = 0.0, drain_s = 0.0;
-    if(all_soa_gpu_out) {*all_soa_gpu_out = gpu_tree_uses_staged_aos_writeback() ? 1 : 0;}
+    int all_soa_gpu_local = 0;
+    if(!all_soa_gpu_out) {all_soa_gpu_out = &all_soa_gpu_local;}
+    *all_soa_gpu_out = gpu_let_foreign_device_resident_supported();
+    // GPU installs form a prefix of the XOR steps, even though their slots are in rank order.
+    int async_step_end = 1;
     /* First exchange the record counts, the encoded sizes and the header counts.  Records decide the
      * foreign slots and capacity; the encoded sizes decide the transport and its rounds. */
     static std::vector<int> s_send_counts_int, s_recv_counts_int, s_send_units_int, s_recv_units_int;
@@ -4548,6 +4587,28 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
                 p2p_hr_off += round_recv_hdr_counts[peer];
             }
 
+            LetAsyncExchangeGuard async_exchange;
+            if(*all_soa_gpu_out && unpack_status == LET_OK && r_off > 0)
+            {
+                size_t max_win_wire_bytes = 0, max_win_blocks = 0;
+                for(int w = 0; w < n_win; w++)
+                {
+                    const int s0 = round_s0 + w * win_step;
+                    const int s1 = IMIN(round_s1, s0 + win_step);
+                    size_t win_units = 0, win_blocks = 0;
+                    for(int s = s0; s < s1; s++)
+                    {
+                        const int peer = ThisTask ^ s;
+                        if(peer >= NTask || peer == ThisTask) {continue;}
+                        win_units += (size_t) round_recv_units[peer];
+                        win_blocks += let_decode_block_bound(round_recv_records[peer], round_recv_hdr_counts[peer]);
+                    }
+                    max_win_wire_bytes = std::max(max_win_wire_bytes, win_units * unit_sz);
+                    max_win_blocks = std::max(max_win_blocks, win_blocks);
+                }
+                async_exchange.prepare(max_win_wire_bytes, max_win_blocks, flat_recv_persistent == 2);
+            }
+
             /* Windowed double-buffered XOR direct-P2P exchange: up to 2 windows are live
              * concurrently (<= 128 peers -> <= 768 unchunked requests/rank, plus any extra
              * chunked requests for payloads > GIZMO_ALLTOALLV_P2P_CHUNK_BYTES, down from
@@ -4654,6 +4715,7 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
                         slot_prefix, win_peers[cur].data(), (int) win_peers[cur].size(), all_soa_gpu_out);
                     install_s += timediff(t_install, my_second());
                     if(st != LET_OK) {unpack_status = st;}
+                    else if(*all_soa_gpu_out) {async_step_end = IMIN(round_s1, round_s0 + (w + 1) * win_step);}
                     g_let_recv_buf_is_pinned = 0;
                 }
                 force_exchange_pseudodata_progress();
@@ -4661,6 +4723,7 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
 
             const double t_drain = my_second();
             const long long bad_gpu = gpu_let_install_soa_async_drain_all();
+            async_exchange.end();
             drain_s += timediff(t_drain, my_second());
             if(bad_gpu == -3 || (bad_gpu >= 0 && unpack_status == LET_OK)) {unpack_status = LET_UNPACK_INTERNAL;}
 
@@ -4735,6 +4798,16 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
                 }
             }
 
+            LetAsyncExchangeGuard async_exchange;
+            if(*all_soa_gpu_out && unpack_status == LET_OK && r_off > 0)
+            {
+                size_t blocks = 0;
+                for(int r = 0; r < NTask; r++) {
+                    blocks += let_decode_block_bound(round_recv_records[r], round_recv_hdr_counts[r]);
+                }
+                async_exchange.prepare((size_t) r_off * unit_sz, blocks, flat_recv_persistent == 2);
+            }
+
             /* MPI exchanges (parallel for nodes + headers). Counts and displacements
              * are in element units, not bytes -- see system/mpi_alltoallv_typed.h. */
             const double t_wait = my_second();
@@ -4758,12 +4831,14 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
                     flat_hdr_recv, round_recv_hdr_counts, NULL, hr_off,
                     slot_prefix, NULL, 0, all_soa_gpu_out);
                 install_s += timediff(t_install, my_second());
-                if(st != LET_OK) unpack_status = st;
+                if(st != LET_OK) {unpack_status = st;}
+                else if(*all_soa_gpu_out) {async_step_end = round_s1;}
                 g_let_recv_buf_is_pinned = 0;
             }
 
             const double t_drain = my_second();
             const long long bad_gpu = gpu_let_install_soa_async_drain_all();
+            async_exchange.end();
             drain_s += timediff(t_drain, my_second());
             if(bad_gpu == -3 || (bad_gpu >= 0 && unpack_status == LET_OK)) {unpack_status = LET_UNPACK_INTERNAL;}
 
@@ -4772,6 +4847,41 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
             if(!flat_recv_persistent) {myfree(flat_recv);}
             myfree(flat_send);
         }
+    }
+
+    if(unpack_status == LET_OK && g_foreign_aos_lazy && !*all_soa_gpu_out)
+    {
+        // All GPU events have drained. Materialize only the slots that were installed
+        // on the GPU before fallback, preserving host-decoded records and remote IDs.
+        const double t_materialize = my_second();
+        int first = -1, count = 0;
+        for(int r = 0; r <= NTask; r++)
+        {
+            const int records = (r < NTask) ? recv_counts_int[r] : 0;
+            if(r < NTask && (ThisTask ^ r) < async_step_end)
+            {
+                if(records > 0 && first < 0) {first = slot_prefix[r];}
+                count += records;
+            }
+            else if((records > 0 || r == NTask) && count > 0)
+            {
+                if(gpu_let_materialize_foreign_aos_range_from_soa(first, count,
+                       g_foreign_remote_id.empty() ? NULL : g_foreign_remote_id.data(),
+                       (int) g_foreign_remote_id.size()) != 0)
+                {
+                    unpack_status = LET_UNPACK_INTERNAL;
+                    break;
+                }
+                first = -1;
+                count = 0;
+            }
+        }
+        g_foreign_aos_lazy = 0;
+        g_foreign_aos_mat_count++;
+        const double elapsed = timediff(t_materialize, my_second());
+        install_s += elapsed;
+        g_let_inst_split[3] += elapsed;
+        g_let_inst_build[3] += elapsed;
     }
 
     /* Do not let a one-off large exchange permanently retain more than the bounded arenas. */
@@ -5273,7 +5383,7 @@ static let_exchange_status_t let_unpack_and_install_peers(
                  * directly into HBM tree SoA asynchronously while host OpenMP concurrently
                  * decodes host-resident AoS + ForeignLeaf* + g_foreign_remote_id (zero CPU
                  * XNACK writes to HBM SoA and zero GPU writes to host AoS). */
-                if(gpu_tree_uses_staged_aos_writeback()
+                if(all_soa_gpu_out && *all_soa_gpu_out
                    && total_blocks <= (long long) INT_MAX && recv_units_min < recv_units_max)
                 {
                     int async_launched = 0;
@@ -5342,9 +5452,7 @@ static let_exchange_status_t let_unpack_and_install_peers(
                     }
                     else
                     {
-                        const long long prior_bad = gpu_let_install_soa_async_drain_all();
-                        if(prior_bad == -3 || prior_bad >= 0) {return LET_UNPACK_INTERNAL;}
-                        if(all_soa_gpu_out) {*all_soa_gpu_out = 0;}
+                        *all_soa_gpu_out = 0;
                     }
                 }
                 else if(all_soa_gpu_out)
@@ -5358,20 +5466,8 @@ static let_exchange_status_t let_unpack_and_install_peers(
                     const double host_decode_begin = my_second();
                     if(g_foreign_aos_lazy)
                     {
-                        /* A prior window in this build installed async-only; materialize those
-                         * slots onto host before host-decoding this window so host AoS and
-                         * g_foreign_remote_id remain complete and consistent. */
                         const long long prior_bad = gpu_let_install_soa_async_drain_all();
                         if(prior_bad == -3 || prior_bad >= 0) {return LET_UNPACK_INTERNAL;}
-                        if(Numforeignnodes > 0
-                           && gpu_let_materialize_foreign_aos_from_soa(Numforeignnodes,
-                                  g_foreign_remote_id.empty() ? NULL : g_foreign_remote_id.data(),
-                                  (int)g_foreign_remote_id.size()) != 0)
-                        {
-                            return LET_UNPACK_INTERNAL;
-                        }
-                        g_foreign_aos_lazy = 0;
-                        g_foreign_aos_mat_count++;
                     }
                     let_install_sink sink = {mirror};
                     bad = let_wire_decode_blocks_sharded(sender_blocks, sender_block_off, total_blocks, sink);

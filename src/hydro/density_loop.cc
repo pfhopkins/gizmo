@@ -218,6 +218,37 @@ struct DensityNvtFailRecord {
     double trace_initial;
 };
 
+/* The resident Mode-D finalizer needs only this one record. Its lease
+ * spans initialization, the finalize kernel and the fenced readback. */
+static DensityNvtFailRecord *g_density_mode_d_fail = nullptr;
+static bool g_density_mode_d_fail_in_use = false;
+
+struct DensityModeDFailLease {
+    DensityNvtFailRecord *record = nullptr;
+
+    DensityModeDFailLease()
+    {
+        if(g_density_mode_d_fail_in_use) {return;}
+        if(!g_density_mode_d_fail) {
+            g_density_mode_d_fail = (DensityNvtFailRecord *)
+                gizmo_gpu_alloc_device(sizeof(DensityNvtFailRecord), "density_moded_fin_fail");
+        }
+        record = g_density_mode_d_fail;
+        g_density_mode_d_fail_in_use = (record != nullptr);
+    }
+    ~DensityModeDFailLease() {if(record) {g_density_mode_d_fail_in_use = false;}}
+    DensityModeDFailLease(const DensityModeDFailLease &) = delete;
+    DensityModeDFailLease &operator=(const DensityModeDFailLease &) = delete;
+};
+
+static int density_mode_d_fail_trim_if_idle()
+{
+    if(!g_density_mode_d_fail || g_density_mode_d_fail_in_use) {return 0;}
+    gizmo_gpu_free_device(g_density_mode_d_fail);
+    g_density_mode_d_fail = nullptr;
+    return 1;
+}
+
 struct DensityFinalizeScratchPool {
     int *d_idx = nullptr;
     DensitySpec::AccumData *d_acc = nullptr;
@@ -286,9 +317,12 @@ struct DensityFinalizeScratchLease {
 
 extern "C" int density_active_scratch_pool_trim_if_idle(void)
 {
-    if (g_density_act_pool.in_use || g_density_act_pool.cap == 0) { return 0; }
-    g_density_act_pool.release();
-    return 1;
+    int trimmed = density_mode_d_fail_trim_if_idle();
+    if(!g_density_act_pool.in_use && g_density_act_pool.cap != 0) {
+        g_density_act_pool.release();
+        trimmed = 1;
+    }
+    return trimmed;
 }
 
 std::vector<int> density_build_active_list(void)
@@ -640,6 +674,7 @@ static void density_pack_gas_mirror_slot(DensityHbmGasMirror &gm,
 
 void density_hbm_gas_mirror_release(void)
 {
+    density_mode_d_fail_trim_if_idle();
     const bool any = (!g_density_act_pool.in_use && g_density_act_pool.cap != 0)
                   || (!g_density_finalize_pool.in_use && g_density_finalize_pool.has_storage())
 #ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
@@ -1240,26 +1275,22 @@ int DensitySpec::apply_active_writeback_iterative_device(
     auto* aux = static_cast<Aux*>(args.aux);
     if (!aux || n_all <= 0 || !d_index || !d_accum || !d_radius || !args.P) { return 0; }
     const struct global_data_all_processes *host_all = nlr_host_all_ptr();
-    DensityNvtFailRecord *d_fail = (DensityNvtFailRecord *) gizmo_gpu_alloc_device(sizeof(DensityNvtFailRecord), "density_moded_fin_fail");
+    DensityModeDFailLease fail_lease;
+    DensityNvtFailRecord *d_fail = fail_lease.record;
     if (!d_fail) { return 0; }
 
     GIZMO_GPU_ENSURE_ALL_FRESH();
     const Kokkos::DefaultExecutionSpace exec;
     const struct EosTableView eos_tables = eos_tables_view();
-    bool stage_ok = false;
     try {
-        const DensityNvtFailRecord zero_fail = {0, -1, 0.0};
-        Kokkos::View<const DensityNvtFailRecord, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_zero(&zero_fail);
-        Kokkos::View<DensityNvtFailRecord, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_fail_v(d_fail);
-        Kokkos::deep_copy(exec, d_fail_v, h_zero);
-        stage_ok = true;
-    } catch (const std::exception &) {
-        try { exec.fence("density_moded_fin_stage_err"); }
-        catch (const std::exception &) {}
-        stage_ok = false;
-    }
-    if (!stage_ok) {
-        gizmo_gpu_free_device(d_fail);
+        Kokkos::parallel_for("density_moded_fin_reset", Kokkos::RangePolicy<>(exec, 0, 1),
+                             KOKKOS_LAMBDA(int) {*d_fail = DensityNvtFailRecord{0, -1, 0.0};});
+    } catch(const std::exception &) {
+        try {exec.fence("density_moded_fin_stage_err");}
+        catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009005, "density Mode D failure record reset recovery failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
         return 0;
     }
 
@@ -1304,12 +1335,13 @@ int DensitySpec::apply_active_writeback_iterative_device(
         exec.fence("density_finalize_mode_d_gpu");
         launch_ok = true;
     } catch (const std::exception &) {
-        try { exec.fence("density_finalize_mode_d_gpu_err"); }
-        catch (const std::exception &) {}
+        try {exec.fence("density_finalize_mode_d_gpu_err");}
+        catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009005, "density Mode D finalize recovery fence failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
         launch_ok = false;
     }
-    gizmo_gpu_free_device(d_fail);
-
     if (!launch_ok) {
         aux->device_finalize_failed = 1;
         gizmo_request_controlled_stop(90009001, "density_finalize_mode_d_gpu: device launch or D2H failed", __FILE__, __LINE__, __FUNCTION__);

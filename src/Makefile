@@ -1478,7 +1478,7 @@ $(EXEC): $(OBJS) $(GPU_OBJS)
 ## GPU_CXX = $(KOKKOS_PATH)/bin/nvcc_wrapper on GPU systypes; falls back to $(CXX) otherwise.
 ## GPU_CFLAGS carries the Kokkos include/feature flags populated by Makefile.kokkos.
 GPU_CC = $(if $(GPU_CXX),$(GPU_CXX),$(CXX))
-cooling/cooling.o: cooling/cooling.cc $(INCL) $(CONFIG) compile_time_info.cc
+cooling/cooling.o: cooling/cooling.cc hydro/density_gpu.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) $(COOLING_GPU_CFLAGS) -c $< -o $@
 eos/eos.o: eos/eos.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
@@ -1486,7 +1486,7 @@ nuclear/nuclear.o: nuclear/nuclear.cc nuclear/nuclear_physics_functions.h $(INCL
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 galaxy_sf/stellar_evolution_tables.o: galaxy_sf/stellar_evolution_tables.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
-hydro/density_gpu.o: hydro/density_gpu.cc $(INCL) $(CONFIG) compile_time_info.cc
+hydro/density_gpu.o: hydro/density_gpu.cc hydro/density_gpu.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 hydro/mg_gradient_correction.o: hydro/mg_gradient_correction.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@

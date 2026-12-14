@@ -185,6 +185,8 @@ public:
     int  segments_from(int p) const;   /* query segments this rank receives from p */
     int  records_in_segment(int count, int index) const;
 
+    bool has_pending_mpi() const {return n_active_ != 0 || posted_[QUERIES_IN] < expected_[QUERIES_IN]
+                                                         || posted_[REPLIES_IN] < expected_[REPLIES_IN];}
     void progress();   /* complete what has completed, post receives into free slots */
     char *payload(int role, int slot) const {return base_[role] + (size_t) slot * slot_bytes_ + sizeof(ModeDSegmentHeader);}
 
@@ -200,7 +202,12 @@ public:
     int  errors_seen() const {return errors_;}   /* erroneous segments taken this round */
 
 private:
-    struct Slot {MPI_Request req = MPI_REQUEST_NULL; int state = 0; int source = -1; int bytes = 0;};   /* 0 free, 1 posted/in flight, 2 completed, held */
+    struct Slot {int state = 0; int source = -1; int bytes = 0;};   /* 0 free, 1 posted/in flight, 2 completed, held */
+    static constexpr int MAX_REQUESTS = ROLES * SLOTS;
+    MPI_Request *append_request(int role, int slot);
+    MPI_Request requests_[MAX_REQUESTS];
+    int request_slots_[MAX_REQUESTS];   /* role * SLOTS + slot */
+    int n_active_ = 0;
     bool next_ready(int role, Segment &s);
     void post_receives(int role, int expected_total);
     BoundedPeerExchangeCore core;       /* the count exchange */
@@ -214,8 +221,10 @@ private:
     int    taken_[ROLES]    = {0, 0, 0, 0};   /* inbound segments handed to the caller */
     std::vector<int> next_query_from_, next_reply_from_;   /* per sender: the index to hand over next */
     std::vector<int> next_query_to_, next_reply_to_;       /* per destination: the index to send next */
+#if !defined(CRAY_MPICH_VERSION)
     std::vector<int> receiving_query_from_, receiving_reply_from_;   /* per sender: segments received/receiving (non-Cray Improbe path) */
     int    probe_start_[2] = {0, 0};                       /* queries, replies: next peer to probe (non-Cray Improbe path) */
+#endif
 };
 
 template <typename TQuery, typename TReply>

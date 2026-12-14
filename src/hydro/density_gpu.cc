@@ -55,6 +55,7 @@
 #define INPUT_STRUCT_NAME hydro_data_in
 #define OUTPUT_STRUCT_NAME hydro_data_out
 #include "hydro_functions.h"
+#include "density_gpu.h"
 #undef INPUT_STRUCT_NAME
 #undef OUTPUT_STRUCT_NAME
 #ifdef TRANSPORT_SUBCYCLE
@@ -147,6 +148,32 @@ static int64_t  g_substep_dev_csr_pairs = 0;
 static int      g_substep_dev_csr_rows_cap  = 0;
 static int64_t  g_substep_dev_csr_pairs_cap = 0;
 static int      g_substep_dev_csr_active = 0;
+#if defined(TRANSPORT_SUBSTEP_COMPACT_HBM)
+static constexpr int transport_flux_serial_degree = 64;
+static std::vector<int> g_substep_long_ids;
+static int *g_substep_dev_long_ids = nullptr;
+static size_t g_substep_dev_long_cap = 0;
+static bool g_substep_long_ids_valid = false;
+
+const std::vector<int> *hydro_substep_long_row_ids(int n_act)
+{
+    return g_substep_long_ids_valid && n_act <= g_substep_dev_csr_rows ? &g_substep_long_ids : nullptr;
+}
+
+TransportLongRowSlice hydro_substep_long_row_slice(const std::vector<int> &long_ids,
+                                                   const int *device_ids, int n_act)
+{
+    const int host_count = (int)(std::lower_bound(long_ids.begin(), long_ids.end(), n_act) - long_ids.begin());
+    return {device_ids, host_count};
+}
+
+static TransportLongRowSlice hydro_substep_prefix_long_rows(int n_act)
+{
+    const auto *ids = hydro_substep_long_row_ids(n_act);
+    return ids ? hydro_substep_long_row_slice(*ids, g_substep_dev_long_ids, n_act) : TransportLongRowSlice{};
+}
+#endif
+
 static int      g_substep_dev_pool_acquiring = 0;
 static constexpr size_t GIZMO_SUBSTEP_CSR_RETAIN_CAP_BYTES = 512ULL * 1024ULL * 1024ULL;
 static std::string g_substep_dev_cache_release_lbl;
@@ -155,6 +182,9 @@ static std::string g_substep_release_recover_lbl;
 static bool hydro_substep_dev_csr_has_storage(void)
 {
     return g_substep_dev_offsets || g_substep_dev_neighbors || g_substep_dev_active
+#ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
+        || g_substep_dev_long_ids
+#endif
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
         || g_substep_level_stride || g_substep_level_scratch
 #endif
@@ -164,6 +194,9 @@ static bool hydro_substep_dev_csr_has_storage(void)
 static size_t hydro_substep_dev_csr_pool_bytes(void)
 {
     size_t b = 0;
+#ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
+    b += g_substep_dev_long_cap * sizeof(int);
+#endif
     if(g_substep_dev_offsets) {
         b += ((1u + g_substep_dev_offsets_have_starts) * (size_t)g_substep_dev_csr_rows_cap + 1u) * sizeof(int64_t);
     }
@@ -179,6 +212,9 @@ static size_t hydro_substep_dev_csr_pool_bytes(void)
 
 void hydro_substep_dev_cache_clear_uploaded_csr(void)
 {
+#ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
+    g_substep_long_ids_valid = false;
+#endif
     g_substep_dev_pair_starts = nullptr;
     g_substep_uploaded_neighbors = nullptr;
     g_substep_uploaded_pairs = 0;
@@ -186,6 +222,12 @@ void hydro_substep_dev_cache_clear_uploaded_csr(void)
 
 static void hydro_substep_dev_csr_free_unfenced(void)
 {
+#ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
+    if(g_substep_dev_long_ids) {gizmo_gpu_free_device_unfenced(g_substep_dev_long_ids);}
+    g_substep_dev_long_ids = nullptr;
+    g_substep_dev_long_cap = 0;
+    std::vector<int>().swap(g_substep_long_ids);
+#endif
     if(g_substep_dev_active)    {gizmo_gpu_free_device_unfenced(g_substep_dev_active);    g_substep_dev_active = nullptr;}
     if(g_substep_dev_neighbors) {gizmo_gpu_free_device_unfenced(g_substep_dev_neighbors); g_substep_dev_neighbors = nullptr;}
     if(g_substep_dev_offsets)   {gizmo_gpu_free_device_unfenced(g_substep_dev_offsets);   g_substep_dev_offsets = nullptr;}
@@ -382,6 +424,10 @@ static int g_substep_dev_out_inflight = 0;
 static int g_substep_defer_out_dl    = 0;
 static std::string g_substep_cells_release_lbl;
 static const std::string g_substep_cached_kernel_lbl("hydro_substep_cached_compact_kernel");
+static const std::string g_substep_cached_long_lbl("hydro_substep_cached_compact_kernel_long_rows");
+#ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
+static const std::string g_substep_first_long_lbl("hydro_substep_first_compact_kernel_long_rows");
+#endif
 static const std::string g_substep_cached_fence_lbl("hydro_substep_cached_compact_fence");
 static const std::string g_substep_out_dl_lbl("hydro_substep_out_dl");
 #ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
@@ -1031,6 +1077,10 @@ static bool tsub_hbm_prepare_read_mirror(
 
 void hydro_substep_dev_cache_release(void)
 {
+#ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
+    g_substep_long_ids_valid = false;
+    g_substep_long_ids.clear();
+#endif
     bool did_fence = false;
     const bool free_csr_pool = hydro_substep_dev_csr_has_storage() && !g_substep_dev_pool_acquiring
                             && !g_substep_uploaded_neighbors && hydro_substep_dev_csr_pool_bytes() > GIZMO_SUBSTEP_CSR_RETAIN_CAP_BYTES;
@@ -1646,7 +1696,7 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
         }
     }
     {
-        struct gizmo_gpu_copy_region csr_regions[4];
+        struct gizmo_gpu_copy_region csr_regions[5];
         int n_reg = 0;
         const bool reuse_neighbors = g_substep_uploaded_neighbors && g_substep_uploaded_neighbors == neighbors_host
                                   && g_substep_uploaded_pairs == csr_pairs;
@@ -1660,7 +1710,34 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
         if(csr_pairs > 0 && !reuse_neighbors) {
             csr_regions[n_reg++] = {g_substep_dev_neighbors, neighbors_host, (size_t)csr_pairs * sizeof(int)};
         }
-        if(!gizmo_gpu_copy_to_device_staged_batch(csr_regions, n_reg)) {
+#if defined(TRANSPORT_SUBSTEP_COMPACT_HBM) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+        const int n_required = n_reg;
+        /* Logical offsets still give row lengths when pair_starts relocates neighbors. */
+        try {
+            for(int aa = 0; aa < csr_rows; aa++) {
+                if(offsets_host[aa + 1] - offsets_host[aa] > transport_flux_serial_degree) {
+                    g_substep_long_ids.push_back(aa);
+                }
+            }
+            const size_t n_long = g_substep_long_ids.size();
+            if(n_long > g_substep_dev_long_cap && gizmo_device_has_room(n_long * sizeof(int), 0.5)) {
+                if(g_substep_dev_long_ids) {gizmo_gpu_free_device_unfenced(g_substep_dev_long_ids);}
+                g_substep_dev_long_ids = (int *)gizmo_gpu_alloc_device(n_long * sizeof(int), "tsub_dev_long_ids");
+                g_substep_dev_long_cap = g_substep_dev_long_ids ? n_long : 0;
+            }
+            g_substep_long_ids_valid = n_long <= g_substep_dev_long_cap;
+            if(g_substep_long_ids_valid && n_long > 0) {
+                csr_regions[n_reg++] = {g_substep_dev_long_ids, g_substep_long_ids.data(), n_long * sizeof(int)};
+            }
+        } catch(const std::bad_alloc &) {
+            g_substep_long_ids_valid = false;
+        }
+        const bool csr_uploaded = hydro_substep_upload_long_row_batch(csr_regions, n_required, n_reg,
+                                                                      g_substep_long_ids_valid);
+#else
+        const bool csr_uploaded = gizmo_gpu_copy_to_device_staged_batch(csr_regions, n_reg);
+#endif
+        if(!csr_uploaded) {
             hydro_substep_dev_cache_release();
             return;
         }
@@ -5434,7 +5511,6 @@ using TransportFluxTeamPolicy = Kokkos::TeamPolicy<TransportFluxExec, Kokkos::La
 using TransportFluxTeamPolicy = Kokkos::TeamPolicy<TransportFluxExec>;
 #endif
 using TransportFluxTeam = TransportFluxTeamPolicy::member_type;
-static constexpr int transport_flux_serial_degree = 64;
 static constexpr int transport_flux_team_size = 32;
 
 struct TransportFluxFaceLocal {
@@ -5502,6 +5578,7 @@ struct TransportFluxRow {
 template<class RowBody>
 static void hydro_substep_launch_flux_rows(const TransportFluxExec &exec, const std::string &label,
                                          int count, const int *row_map, const int64_t *offsets,
+                                         const std::string &long_label, TransportLongRowSlice long_rows,
                                          const RowBody &row_body)
 {
     if(count <= 0) {return;}
@@ -5515,13 +5592,30 @@ static void hydro_substep_launch_flux_rows(const TransportFluxExec &exec, const 
 #else
     Kokkos::RangePolicy<TransportFluxExec> policy(exec, 0, count);
 #endif
-    Kokkos::parallel_for(label, policy, KOKKOS_LAMBDA(int q) {
-        const int aa = row_map ? row_map[q] : q;
-        if(!split_rows || offsets[aa + 1] - offsets[aa] <= transport_flux_serial_degree) {
-            row_body(aa, TransportFluxRow{nullptr, nullptr});
-        }
-    });
+    if(!split_rows || long_rows.host_count == 0) {
+        Kokkos::parallel_for(label, policy, KOKKOS_LAMBDA(int q) {
+            row_body(row_map ? row_map[q] : q, TransportFluxRow{nullptr, nullptr});
+        });
+        return;
+    }
     if constexpr(split_rows) {
+        Kokkos::parallel_for(label, policy, KOKKOS_LAMBDA(int q) {
+            const int aa = row_map ? row_map[q] : q;
+            if(offsets[aa + 1] - offsets[aa] <= transport_flux_serial_degree) {
+                row_body(aa, TransportFluxRow{nullptr, nullptr});
+            }
+        });
+        if(long_rows.host_count > 0) {
+            TransportFluxTeamPolicy team_policy(exec, long_rows.host_count, transport_flux_team_size);
+            team_policy.set_scratch_size(0, Kokkos::PerTeam(transport_flux_scratch_bytes));
+            const int *device_long_ids = long_rows.device_ids;
+            Kokkos::parallel_for(long_label, team_policy, KOKKOS_LAMBDA(const TransportFluxTeam &team) {
+                auto *scratch = static_cast<TransportPairFlux *>(
+                    team.team_scratch(0).get_shmem(transport_flux_scratch_bytes));
+                row_body(device_long_ids[team.league_rank()], TransportFluxRow{&team, scratch});
+            });
+            return;
+        }
         /* Each team finds the long rows in an 8-row tile of the slice so
          * Peano-clustered high-degree zoom rows run across independent teams
          * with no global list, allocation, or host readback. */
@@ -5529,7 +5623,7 @@ static void hydro_substep_launch_flux_rows(const TransportFluxExec &exec, const 
         const int tiles = (count - 1) / rows_per_team + 1;
         TransportFluxTeamPolicy team_policy(exec, tiles, transport_flux_team_size);
         team_policy.set_scratch_size(0, Kokkos::PerTeam(transport_flux_scratch_bytes));
-        Kokkos::parallel_for(label + "_long_rows", team_policy, KOKKOS_LAMBDA(const TransportFluxTeam &team) {
+        Kokkos::parallel_for(long_label, team_policy, KOKKOS_LAMBDA(const TransportFluxTeam &team) {
             const int base = team.league_rank() * rows_per_team;
             unsigned int mask = 0;
             Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, rows_per_team),
@@ -5554,7 +5648,8 @@ static void hydro_substep_launch_flux_rows(const TransportFluxExec &exec, const 
 
 void hydro_substep_cached_launch_slice(const Kokkos::DefaultExecutionSpace &exec, int count,
                                        const int *row_map, const struct transport_level_rows klevels,
-                                       const struct transport_substep_pair_geom *kgeom, int64_t kgeom_pairs)
+                                       const struct transport_substep_pair_geom *kgeom, int64_t kgeom_pairs,
+                                       TransportLongRowSlice long_rows)
 {
     if(count <= 0) {return;}
     g_substep_dev_out_inflight = 1;
@@ -5618,7 +5713,9 @@ void hydro_substep_cached_launch_slice(const Kokkos::DefaultExecutionSpace &exec
         }
         if(row.lane() == 0) {kout_c[aa] = sum.flux;}
     };
-    hydro_substep_launch_flux_rows(exec, g_substep_cached_kernel_lbl, count, row_map, offsets, cached_body);
+    if(!row_map) {long_rows = hydro_substep_prefix_long_rows(count);}
+    hydro_substep_launch_flux_rows(exec, g_substep_cached_kernel_lbl, count, row_map, offsets,
+                                   g_substep_cached_long_lbl, long_rows, cached_body);
 }
 #endif
 
@@ -5953,7 +6050,8 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                     Kokkos::deep_copy(exec, v_rw, (unsigned char)0);
                     Kokkos::deep_copy(exec, v_aw, 0);
                 }
-                hydro_substep_launch_flux_rows(exec, first_k_lbl, num_active, nullptr, offsets, first_body);
+                hydro_substep_launch_flux_rows(exec, first_k_lbl, num_active, nullptr, offsets,
+                                               g_substep_first_long_lbl, hydro_substep_prefix_long_rows(num_active), first_body);
                 if(out_dl_batched) {
                     Kokkos::View<struct transport_substep_out *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v(g_substep_host_out, (size_t)num_active);
                     Kokkos::View<const struct transport_substep_out *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v(g_substep_dev_out, (size_t)num_active);

@@ -60,8 +60,12 @@ long long gpu_let_install_blocks(const unsigned char *recv_buf, size_t recv_byte
  * gpu_let_install_soa_async_begin() uploads the window's wire bytes and launches an asynchronous
  * device kernel that decodes/relinks directly into HBM tree SoA (zero writes to host AoS),
  * returning 1 when launched so host OpenMP can concurrently decode host AoS, 0 on decline, or
- * -3 on controlled stop. gpu_let_install_soa_async_finish() fences, checks errors, releases
- * buffers, and returns -1 (all OK), >=0 (lowest bad block), or -3 (device failure). */
+ * -3 on controlled stop. Prepare before posting the windows, then drain before ending the
+ * exchange. gpu_let_install_soa_async_finish() returns -1 (all OK), >=0 (lowest bad block),
+ * or -3 (device failure). */
+void gpu_let_install_soa_async_prepare(size_t max_win_wire_bytes, size_t max_win_blocks,
+                                       int foreign_slots_needed, int recv_buf_is_pinned);
+void gpu_let_install_soa_async_exchange_end(void);
 int       gpu_let_install_soa_async_begin(const unsigned char *recv_buf, size_t recv_bytes,
                                           const struct let_install_block *blocks, int nblocks,
                                            integertime ti_build, struct let_wire_kind_sizes kind_sizes,
@@ -73,6 +77,7 @@ int       gpu_let_install_soa_async_remote_ids_from_host(int slot0, const int *s
 /* Rebuild host foreign records from the device mirror when lazy LET install is
  * active.  The remote-id sidecar is copied back with the same operation. */
 int gpu_let_materialize_foreign_aos_from_soa(int n_foreign, int *remote_id_host, int remote_id_cap);
+int gpu_let_materialize_foreign_aos_range_from_soa(int first, int n_foreign, int *remote_id_host, int remote_id_cap);
 
 /* Wave 3 zero-H2D device LET install directly from a DeviceSpace receive buffer (d_recv_buf).
  * Host cuts blocks from tiny headers only (never touches received wire payload); GPU validates

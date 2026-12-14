@@ -364,7 +364,7 @@ void ModeDSegmentStream::post_receives(int role, int expected_total)
         Slot &s = slots_[role][k];
         if(s.state != 0) {continue;}
         MPI_Irecv(base_[role] + (size_t) k * slot_bytes_, (int) slot_bytes_, MPI_BYTE,
-                  MPI_ANY_SOURCE, tag, MPI_COMM_WORLD, &s.req);
+                  MPI_ANY_SOURCE, tag, MPI_COMM_WORLD, append_request(role, k));
         s.state = 1; posted_[role]++;
     }
 #else
@@ -384,32 +384,50 @@ void ModeDSegmentStream::post_receives(int role, int expected_total)
         MPI_Improbe(p, tag, MPI_COMM_WORLD, &arrived, &msg, &st);
         if(!arrived) {continue;}
         Slot &s = slots_[role][k];
-        MPI_Imrecv(base_[role] + (size_t) k * slot_bytes_, (int) slot_bytes_, MPI_BYTE, &msg, &s.req);
+        MPI_Imrecv(base_[role] + (size_t) k * slot_bytes_, (int) slot_bytes_, MPI_BYTE, &msg, append_request(role, k));
         s.state = 1; posted_[role]++; received_from[p]++;
         next = p;   /* the same sender may have more waiting */
     }
 #endif
 }
 
+MPI_Request *ModeDSegmentStream::append_request(int role, int slot)
+{
+    request_slots_[n_active_] = role * SLOTS + slot;
+    return &requests_[n_active_++];
+}
+
 void ModeDSegmentStream::progress()
 {
-    for(int r = 0; r < ROLES; r++) {
-        for(int k = 0; k < SLOTS; k++) {
-            Slot &s = slots_[r][k];
-            if(s.state != 1) {continue;}
-            int flag = 0; MPI_Status st;
-            MPI_Test(&s.req, &flag, &st);
-            if(!flag) {continue;}
-            if(r == QUERIES_IN || r == REPLIES_IN) {
-                s.state = 2; s.source = st.MPI_SOURCE;
-                MPI_Get_count(&st, MPI_BYTE, &s.bytes);
+    if(n_active_ > 0) {
+        int completed = 0, indices[MAX_REQUESTS];
+        MPI_Status statuses[MAX_REQUESTS];
+        if(MPI_Testsome(n_active_, requests_, &completed, indices, statuses) != MPI_SUCCESS ||
+           completed == MPI_UNDEFINED) {
+            mode_d_stream_broken("MPI_Testsome failed on the active request list", ThisTask, n_active_, completed);
+        }
+        for(int i = 0; i < completed; i++) {
+            const int key = request_slots_[indices[i]], role = key / SLOTS;
+            Slot &s = slots_[role][key % SLOTS];
+            if(role == QUERIES_IN || role == REPLIES_IN) {
+                s.state = 2; s.source = statuses[i].MPI_SOURCE;
+                MPI_Get_count(&statuses[i], MPI_BYTE, &s.bytes);
             } else {
                 s.state = 0;
             }
         }
+        if(completed > 0) {
+            int kept = 0;
+            for(int i = 0; i < n_active_; i++) {
+                if(requests_[i] == MPI_REQUEST_NULL) {continue;}
+                requests_[kept] = requests_[i];
+                request_slots_[kept++] = request_slots_[i];
+            }
+            n_active_ = kept;
+        }
     }
-    post_receives(QUERIES_IN, expected_[QUERIES_IN]);
-    post_receives(REPLIES_IN, expected_[REPLIES_IN]);
+    if(posted_[QUERIES_IN] < expected_[QUERIES_IN]) {post_receives(QUERIES_IN, expected_[QUERIES_IN]);}
+    if(posted_[REPLIES_IN] < expected_[REPLIES_IN]) {post_receives(REPLIES_IN, expected_[REPLIES_IN]);}
 }
 
 int ModeDSegmentStream::free_slots(int role, int *out)
@@ -435,7 +453,7 @@ void ModeDSegmentStream::send_query_segment(int slot, int dest, int index, int r
         mode_d_stream_broken("a query segment sent out of order, or of the wrong size", dest, index, next_query_to_[dest]);
     }
     mode_d_stream_send(base_[QUERIES_OUT] + (size_t) slot * slot_bytes_, round_, index, records, 0, record_bytes_[QUERIES_OUT],
-                       dest, TAG_MODE_D_QUERY_SEGMENT, &s.req);
+                       dest, TAG_MODE_D_QUERY_SEGMENT, append_request(QUERIES_OUT, slot));
     s.state = 1; next_query_to_[dest]++; posted_[QUERIES_OUT]++;
 }
 
@@ -446,7 +464,7 @@ void ModeDSegmentStream::send_reply_segment(int slot, int dest, int index, int r
         mode_d_stream_broken("a reply segment sent out of order, or of the wrong size", dest, index, next_reply_to_[dest]);
     }
     mode_d_stream_send(base_[REPLIES_OUT] + (size_t) slot * slot_bytes_, round_, index, records, status, record_bytes_[REPLIES_OUT],
-                       dest, TAG_MODE_D_REPLY_SEGMENT, &s.req);
+                       dest, TAG_MODE_D_REPLY_SEGMENT, append_request(REPLIES_OUT, slot));
     s.state = 1; next_reply_to_[dest]++; posted_[REPLIES_OUT]++;
 }
 
