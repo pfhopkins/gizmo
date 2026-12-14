@@ -743,6 +743,11 @@ extern "C" void  gizmo_gpu_free_shared(void *ptr);                              
 extern "C" void  gizmo_gpu_free_device(void *ptr);                                              /* releases gizmo_gpu_alloc_device memory */
 extern "C" void  gizmo_gpu_free_device_unfenced(void *ptr);                                     /* same when caller just executed Kokkos::fence() */
 extern "C" void  gizmo_gpu_fence_device(void);                                                  /* unconditional device-wide Kokkos::fence() for host TUs */
+extern "C" void *gizmo_gpu_stream_event_create(void);                                           /* opaque default-stream completion event (HIP/CUDA/CPU portable) for host TUs */
+extern "C" int   gizmo_gpu_stream_event_record(void *ev);                                       /* records ev on DefaultExecutionSpace; returns 0 on success */
+extern "C" int   gizmo_gpu_stream_event_query(void *ev);                                        /* returns 1 if complete, 0 if pending, -1 on error */
+extern "C" int   gizmo_gpu_stream_event_sync(void *ev);                                         /* waits for ev only; returns 0 on success */
+extern "C" void  gizmo_gpu_stream_event_destroy(void *ev);                                      /* destroys ev (safe on NULL) */
 extern "C" int   gizmo_gpu_is_host_backend(void);                                               /* 1 when Kokkos DefaultExecutionSpace is host (OpenMP/Serial), 0 on discrete GPU (HIP/CUDA) */
 extern "C" void  gizmo_gpu_copy_to_device(void *dst_device, const void *src_host, size_t nbytes); /* blocking bulk copies between */
 extern "C" int   gizmo_gpu_copy_to_device_staged(void *dst_device, const void *src_host, size_t nbytes); /* returns 1 on success, 0 on transfer/sync failure (with controlled stop requested); stages large pageable copies through persistent page-locked slots */

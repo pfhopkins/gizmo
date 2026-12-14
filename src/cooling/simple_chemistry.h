@@ -115,6 +115,7 @@ struct CplusNeLoopInvariants {
     MyFloat k_rr_plus_dr;
     MyFloat k_cplus_H2_nH2;
     MyFloat nHcgs;
+    MyFloat nHcgs_psi;
     MyFloat G0_sqrtT;
     MyFloat Z_c0_1e14;
     MyFloat c3_temp_c4;
@@ -134,6 +135,7 @@ struct CplusNeLoopInvariants cplus_ne_loop_prepare(int i, MyFloat temp, MyFloat 
     inv.k_rr_plus_dr = k_rr + k_dr;
     MyFloat k_cplus_H2 = 2.31e-13 * pow(temp, -1.3) * exp(-23 / temp);
     inv.nHcgs = HYDROGEN_MASSFRAC * cell[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_CGS / PROTONMASS_CGS;
+    inv.nHcgs_psi = cell[i].Density * All.cf_a3inv * HYDROGEN_MASSFRAC * UNIT_DENSITY_IN_CGS / PROTONMASS_CGS;
     MyFloat nH2 = 0.5 * inv.nHcgs * cell[i].MolecularMassFraction;
     inv.k_cplus_H2_nH2 = k_cplus_H2 * nH2;
     inv.G0_sqrtT = get_FUV_G0(i, shieldfac, 0, pp, cell) * sqrt(temp);
@@ -149,7 +151,8 @@ KOKKOS_INLINE_FUNCTION
 MyFloat cplus_ne_loop_eval(const struct CplusNeLoopInvariants &inv, MyFloat x_elec)
 {
     MyFloat ne = inv.nHcgs * x_elec;
-    MyFloat psi = inv.G0_sqrtT / ne + 50;
+    MyFloat ne_psi = inv.nHcgs_psi * x_elec;
+    MyFloat psi = inv.G0_sqrtT / ne_psi + 50;
     MyFloat k_gr = inv.Z_c0_1e14 / (1 + 6.089E-3 * pow(psi, 1.128) * (1 + inv.c3_temp_c4 * pow(psi, inv.psi_exp2)));
     MyFloat f_cp = inv.ionization_rate / (inv.ionization_rate + k_gr * inv.nHcgs + inv.k_rr_plus_dr * ne + inv.k_cplus_H2_nH2);
     return inv.x_Cplus_prefac * f_cp;

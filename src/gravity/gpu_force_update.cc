@@ -1328,7 +1328,7 @@ extern "C" int gpu_refresh_hmax_per_type(int numnodestree)
     return 0;
 }
 
-extern "C" int gpu_refresh_hmax_per_type_soa_device_only(int numnodestree)
+extern "C" int gpu_refresh_hmax_per_type_soa_device_only(int numnodestree, int complete)
 {
     if(gizmo_gpu_default_space_is_host() || gizmo_gpu_memory_is_host_coherent()
        || !gizmo_particle_storage_device_reads_in_place() || numnodestree <= 0) {return 1;}
@@ -1368,7 +1368,7 @@ extern "C" int gpu_refresh_hmax_per_type_soa_device_only(int numnodestree)
                 no = father_soa[k];
             }
         });
-        ex.fence("gpu_hmax_per_type_soa");
+        if(complete) {ex.fence("gpu_hmax_per_type_soa");}
     } catch(...) {
         try {Kokkos::fence();} catch(...) {}
         return 1;

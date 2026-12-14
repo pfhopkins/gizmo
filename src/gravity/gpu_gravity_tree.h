@@ -329,7 +329,7 @@ int  gpu_refresh_hmax_per_type(int numnodestree);
 /* Discrete-HBM SoA-first variant: raises per-type bands on GPU into soa->hmax_per_type (0 host XNACK
  * reads of P[] and 0 GPU XNACK reads/writes of AoS), then copies compact bands D2H into Extnodes_base. */
 int  gpu_refresh_hmax_per_type_soa(int numnodestree);
-int  gpu_refresh_hmax_per_type_soa_device_only(int numnodestree);
+int  gpu_refresh_hmax_per_type_soa_device_only(int numnodestree, int complete = 1);
 void gpu_force_update_hmax_release(void);
 void gpu_node_dirty_grow_to(int cap);   /* keep the set as large as the mirror when foreign storage grows */
 void gpu_node_dirty_release(void);
@@ -362,12 +362,12 @@ int  gpu_gravity_tree_oneway_safe_at(integertime ti);
  *
  * Returns 0 on success, nonzero on failure (allocation, bad state, etc). */
 int gpu_moment_refresh(int active_root_node);
-int gpu_moment_refresh_ex(int active_root_node, int writeback_aos);
+int gpu_moment_refresh_ex(int active_root_node, int writeback_aos, int complete = 1);
 /* Fused zero-XNACK SoA->AoS writeback on discrete non-coherent GPUs: packs complete
  * Nodes_base[0..n) + Extnodes_base[0..n) on device in 65536-node HBM chunks and DMAs D2H
  * directly into host-resident AoS without any GPU kernel touching Nodes_base/Extnodes_base.
  * Returns 0 on success, nonzero if declined/failed (caller falls back to direct path). */
-int gpu_tree_writeback_all_to_aos_staged(int n, int include_hmax_per_type);
+int gpu_tree_writeback_all_to_aos_staged(int n, int include_hmax_per_type, int complete = 1);
 /* SSOT predicate: 1 when discrete non-coherent HBM GPU should keep Nodes_base/Extnodes_base
  * host-resident during force_treebuild and use staged H2D/D2H transfers instead of GPU UVM touches. */
 int gpu_tree_uses_staged_aos_writeback(void);
@@ -419,7 +419,7 @@ void gpu_nextnode_backup_suns(int n);
  * Inputs: SoA's suns_backup (populated via gpu_nextnode_backup_suns), sibling[].
  * Returns 0 on success, nonzero on failure. */
 int gpu_nextnode_thread(void);
-int gpu_nextnode_thread_ex(int writeback_aos);
+int gpu_nextnode_thread_ex(int writeback_aos, int complete = 1);
 int gpu_nextnode_writeback_aos(int n);
 
 #ifdef __cplusplus

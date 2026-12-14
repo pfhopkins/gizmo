@@ -2196,3 +2196,43 @@ extern "C" struct particle_data *gpu_particles_arena_P(void)     {return arena_v
 extern "C" struct gas_cell_data *gpu_particles_arena_CellP(void) {return arena_valid_ ? arena_CellP : NULL;}
 extern "C" int gpu_particles_arena_capacity(void)                {return arena_capacity_;}
 extern "C" int gpu_particles_arena_valid(void)                   {return arena_valid_;}
+
+extern "C" void *gizmo_gpu_stream_event_create(void)
+{
+    GizmoGpuEvent *ev = new (std::nothrow) GizmoGpuEvent();
+    if(!ev) {return NULL;}
+    if(ev->create() != 0) {delete ev; return NULL;}
+    return (void *)ev;
+}
+
+extern "C" int gizmo_gpu_stream_event_record(void *ev_ptr)
+{
+    if(!ev_ptr) {return -1;}
+    GizmoGpuEvent *ev = (GizmoGpuEvent *)ev_ptr;
+    return ev->record(Kokkos::DefaultExecutionSpace());
+}
+
+extern "C" int gizmo_gpu_stream_event_query(void *ev_ptr)
+{
+    if(!ev_ptr) {return 1;}
+    GizmoGpuEvent *ev = (GizmoGpuEvent *)ev_ptr;
+    const int st = ev->query();
+    if(st == GIZMO_GPU_EVENT_COMPLETE)  {return 1;}
+    if(st == GIZMO_GPU_EVENT_NOT_READY) {return 0;}
+    return -1;
+}
+
+extern "C" int gizmo_gpu_stream_event_sync(void *ev_ptr)
+{
+    if(!ev_ptr) {return 0;}
+    GizmoGpuEvent *ev = (GizmoGpuEvent *)ev_ptr;
+    return ev->synchronize();
+}
+
+extern "C" void gizmo_gpu_stream_event_destroy(void *ev_ptr)
+{
+    if(!ev_ptr) {return;}
+    GizmoGpuEvent *ev = (GizmoGpuEvent *)ev_ptr;
+    ev->destroy();
+    delete ev;
+}

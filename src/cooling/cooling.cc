@@ -1093,13 +1093,14 @@ void cooling_parent_routine(void)
     int N_active = 0;
     int cool_map_on_device = 0;
 #if !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
-    const int cool_hbm_discrete = (gizmo_particle_storage_device_reads_in_place()
-                                   && !gizmo_gpu_default_space_is_host()
-                                   && !gizmo_gpu_memory_is_host_coherent()) ? 1 : 0;
+    /* Keep the full GPU offload crossover (GPUElementOffloadMinCount, default 4096)
+     * for cooling_parent_routine: lowering it to 256 on discrete HBM caused a 4.77x
+     * (+70.77 s) regression on FIRE-3 m13h206_m3e5_F3cr small/medium steps where stiff
+     * non-eq H2/low-T cooling with 256..4095 cells underfills MI250X CUs (<1 wave/CU)
+     * and stalls wavefronts compared to multi-threaded CPU OpenMP. */
     auto cool_gpu_takes = [&](long long cnt) -> int {
         if(cnt <= 0) {return 0;}
-        return ((cool_hbm_discrete && cnt >= 256)
-                || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, cnt)) ? 1 : 0;
+        return gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, cnt) ? 1 : 0;
     };
 #endif
 #if !defined(COOLING_SOLVE_IN_HOST_LIBRARY) && !defined(GALSF_FB_TURNOFF_COOLING)

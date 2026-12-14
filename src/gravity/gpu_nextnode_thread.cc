@@ -89,7 +89,7 @@ static int nx_handle_exception(const char *stage, const char *detail)
 }
 
 
-extern "C" int gpu_nextnode_thread_ex(int writeback_aos)
+extern "C" int gpu_nextnode_thread_ex(int writeback_aos, int complete)
 {
     if(Numnodestree <= 0) {return 0;}
 
@@ -182,7 +182,7 @@ extern "C" int gpu_nextnode_thread_ex(int writeback_aos)
                 prev_pos = next_pos;
             }
         });
-        Kokkos::fence(g_lbl_nx_fence);
+        if(complete || writeback_aos) {Kokkos::fence(g_lbl_nx_fence);}
     } catch(const std::exception &e) {
         return nx_handle_exception("nx_thread", e.what());
     } catch(...) {

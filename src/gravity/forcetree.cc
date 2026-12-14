@@ -710,11 +710,11 @@ let_build_attempt:
      * kernels (e.g. leaf_chain_materialize reading unthreaded Nextnode[]),
      * while every rank meets at the single collective treebuild:after_leaf_materialize
      * poll below before any downstream host/pseudo/LET work. */
-    if(!gizmo_controlled_stop_local_reason() && gpu_topology_finalize_father(Numnodestree) != 0) {endrun(90000065);}
+    if(!gizmo_controlled_stop_local_reason() && gpu_topology_finalize_father(Numnodestree, /*complete=*/0) != 0) {endrun(90000065);}
     /* Every further member of a multi-particle leaf takes the same father as its head. Must precede
      * the moment pass, which accumulates through Father[] one particle at a time. */
     if(!gizmo_controlled_stop_local_reason() && gpu_leaf_chain_assign_fathers() != 0) {endrun(90000081);}
-    if(!gizmo_controlled_stop_local_reason() && gpu_topology_finalize_sibling(Numnodestree) != 0) {endrun(90000066);}
+    if(!gizmo_controlled_stop_local_reason() && gpu_topology_finalize_sibling(Numnodestree, /*complete=*/0) != 0) {endrun(90000066);}
     /* Cover the retained particles' true positions.  gpu_topology_finalize_father above is what
      * establishes the particle Father[] links this walks, and the pseudo-particle exchange further
      * down is what carries a grown top-leaf length to the other ranks, so it belongs between them. */
@@ -724,12 +724,12 @@ let_build_attempt:
      * pack all NODE/extNODE fields on device in 65536-node HBM chunks + D2H DMA once at the end. */
     const int staged_aos_wb = gpu_tree_uses_staged_aos_writeback();
     if(staged_aos_wb) {
-        if(!gizmo_controlled_stop_local_reason() && gpu_moment_refresh_ex(-1, 0) != 0) {endrun(90000068);}
-        if(!gizmo_controlled_stop_local_reason() && gpu_nextnode_thread_ex(0) != 0) {endrun(90000069);}
+        if(!gizmo_controlled_stop_local_reason() && gpu_moment_refresh_ex(-1, 0, /*complete=*/0) != 0) {endrun(90000068);}
+        if(!gizmo_controlled_stop_local_reason() && gpu_nextnode_thread_ex(0, /*complete=*/0) != 0) {endrun(90000069);}
         if(!gizmo_controlled_stop_local_reason() && gpu_leaf_chain_materialize() != 0) {endrun(90000079);}
         if(!gizmo_controlled_stop_local_reason()) {
-            const int hpt_ok = (gpu_refresh_hmax_per_type_soa_device_only(Numnodestree) == 0) ? 1 : 0;
-            if(gpu_tree_writeback_all_to_aos_staged(Numnodestree, hpt_ok) == 0) {
+            const int hpt_ok = (gpu_refresh_hmax_per_type_soa_device_only(Numnodestree, /*complete=*/0) == 0) ? 1 : 0;
+            if(gpu_tree_writeback_all_to_aos_staged(Numnodestree, hpt_ok, /*complete=*/0) == 0) {
                 if(!hpt_ok) {force_refresh_hmax_per_type(Numnodestree, /*skip_internal_topnodes=*/1);}
             } else if(!gizmo_controlled_stop_local_reason()) {
                 /* Staged D2H writeback declined (e.g. tight HBM): fall back cleanly to direct path. */

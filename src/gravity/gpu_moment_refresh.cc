@@ -66,6 +66,7 @@
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "../declarations/gpu_error_check.h"
+#include "../declarations/gpu_dispatch_templates.h"
 #include "../system/gpu_particles_arena.h"
 #include "gpu_gravity_tree.h"
 #include "gpu_topology_finalize.h"
@@ -851,7 +852,7 @@ static void mr_pending_init_launch_(Kokkos::View<int*, MrMemSpace, MrUnmanaged> 
 /* =================================================================== */
 /*  Main entry: gpu_moment_refresh                                      */
 /* =================================================================== */
-extern "C" int gpu_moment_refresh_ex(int active_root_node, int writeback_aos)
+extern "C" int gpu_moment_refresh_ex(int active_root_node, int writeback_aos, int complete)
 {
     (void) active_root_node; /* reserved hook, currently unused */
     if(Numnodestree <= 0) {return 0;}
@@ -1024,7 +1025,7 @@ extern "C" int gpu_moment_refresh_ex(int active_root_node, int writeback_aos)
             mr_normalize_payloads_(scr, k, center_soa[k]);
         });
 
-        Kokkos::fence(g_lbl_mr_fence);
+        if(complete || writeback_aos) {Kokkos::fence(g_lbl_mr_fence);}
     } catch(const std::exception &e) {
         return mr_handle_exception("mr_moment_refresh", e.what());
     } catch(...) {
@@ -1159,7 +1160,7 @@ extern "C" int gpu_moment_refresh_ex(int active_root_node, int writeback_aos)
                     ti_soa[k] = ti_cur;
                 });
             }
-            Kokkos::fence(g_lbl_mr_fence);
+            if(complete || writeback_aos) {Kokkos::fence(g_lbl_mr_fence);}
         } catch(const std::exception &e) {
             return mr_handle_exception("mr_stamp_node_ti", e.what());
         } catch(...) {
@@ -1188,15 +1189,51 @@ extern "C" int gpu_moment_refresh(int active_root_node)
 /* which force_treefree() calls, so these pools are dropped and regrown   */
 /* once per tree epoch rather than held for the whole run.                */
 /* =================================================================== */
-static struct NODE    *g_aos_wb_nodes_dev = NULL;
-static struct extNODE *g_aos_wb_ext_dev   = NULL;
+static struct NODE    *g_aos_wb_nodes_dev[2] = {NULL, NULL};
+static struct extNODE *g_aos_wb_ext_dev[2]   = {NULL, NULL};
+static struct NODE    *g_aos_wb_nodes_host[2] = {NULL, NULL};
+static struct extNODE *g_aos_wb_ext_host[2]   = {NULL, NULL};
+static GizmoGpuEvent   g_aos_wb_event[2];
+static int             g_aos_wb_event_made[2] = {0, 0};
 static int             g_aos_wb_cap       = 0;
 
 static void mr_aos_wb_staging_free_(void)
 {
-    if(g_aos_wb_nodes_dev) {gizmo_gpu_free_device_unfenced(g_aos_wb_nodes_dev); g_aos_wb_nodes_dev = NULL;}
-    if(g_aos_wb_ext_dev)   {gizmo_gpu_free_device_unfenced(g_aos_wb_ext_dev);   g_aos_wb_ext_dev   = NULL;}
+    if(g_aos_wb_nodes_dev[0] || g_aos_wb_nodes_dev[1] || g_aos_wb_nodes_host[0] || g_aos_wb_nodes_host[1]) {
+        try {Kokkos::fence(g_lbl_mr_fence);} catch(...) {gizmo_fatal_hard_exit_reviewed(90000074, "gpu_moment_refresh: writeback staging fence failed", __FILE__, __LINE__, __FUNCTION__);}
+    }
+    for(int s = 0; s < 2; s++) {
+        if(g_aos_wb_event_made[s]) {g_aos_wb_event[s].destroy(); g_aos_wb_event_made[s] = 0;}
+        if(g_aos_wb_nodes_host[s]) {gizmo_gpu_free_pinned_host(g_aos_wb_nodes_host[s]); g_aos_wb_nodes_host[s] = NULL;}
+        if(g_aos_wb_ext_host[s])   {gizmo_gpu_free_pinned_host(g_aos_wb_ext_host[s]);   g_aos_wb_ext_host[s] = NULL;}
+        if(g_aos_wb_nodes_dev[s]) {gizmo_gpu_free_device_unfenced(g_aos_wb_nodes_dev[s]); g_aos_wb_nodes_dev[s] = NULL;}
+        if(g_aos_wb_ext_dev[s])   {gizmo_gpu_free_device_unfenced(g_aos_wb_ext_dev[s]);   g_aos_wb_ext_dev[s] = NULL;}
+    }
     g_aos_wb_cap = 0;
+}
+
+static void mr_aos_wb_copy_host_(int k0, int cnt, const struct NODE *src_nodes, const struct extNODE *src_ext)
+{
+    struct NODE *dst_nodes = Nodes_base + k0;
+    struct extNODE *dst_ext = Extnodes_base + k0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, cnt))
+#endif
+    for(int j = 0; j < cnt; j++) {
+        dst_nodes[j] = src_nodes[j];
+        dst_ext[j] = src_ext[j];
+    }
+}
+
+static int mr_aos_wb_alloc_blocking_(int cap)
+{
+    const size_t bytes = (size_t)cap * (sizeof(struct NODE) + sizeof(struct extNODE));
+    if(!gizmo_device_has_room(bytes, 0.5)) {return 0;}
+    g_aos_wb_nodes_dev[0] = (struct NODE *)gizmo_gpu_alloc_device((size_t)cap * sizeof(struct NODE), "tree_aos_wb_nodes");
+    g_aos_wb_ext_dev[0] = (struct extNODE *)gizmo_gpu_alloc_device((size_t)cap * sizeof(struct extNODE), "tree_aos_wb_ext");
+    if(!g_aos_wb_nodes_dev[0] || !g_aos_wb_ext_dev[0]) {mr_aos_wb_staging_free_(); return 0;}
+    g_aos_wb_cap = cap;
+    return 1;
 }
 
 extern "C" void gpu_moment_refresh_release(void)
@@ -1348,8 +1385,9 @@ KOKKOS_INLINE_FUNCTION static void mr_writeback_node_(const struct gpu_gravity_t
     mr_copy_soa_moments_to_aos_(soa, nodes[k], extnodes[k], k);
 }
 
-extern "C" int gpu_tree_writeback_all_to_aos_staged(int n, int include_hmax_per_type)
+extern "C" int gpu_tree_writeback_all_to_aos_staged(int n, int include_hmax_per_type, int complete)
 {
+    (void) complete;
     if(n <= 0) {return 0;}
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
     if(!soa || !soa->center || !soa->len || !soa->sibling || !soa->father || !soa->nextnode
@@ -1361,17 +1399,69 @@ extern "C" int gpu_tree_writeback_all_to_aos_staged(int n, int include_hmax_per_
 
     constexpr int kChunkMax = 65536;
     const int want_cap = (n < kChunkMax) ? n : kChunkMax;
-    if(g_aos_wb_cap < want_cap || !g_aos_wb_nodes_dev || !g_aos_wb_ext_dev) {
+    if(g_aos_wb_cap < want_cap || !g_aos_wb_nodes_dev[0] || !g_aos_wb_nodes_dev[1]
+       || !g_aos_wb_ext_dev[0] || !g_aos_wb_ext_dev[1]
+       || !g_aos_wb_nodes_host[0] || !g_aos_wb_nodes_host[1]
+       || !g_aos_wb_ext_host[0] || !g_aos_wb_ext_host[1]) {
+        mr_aos_wb_staging_free_();
         const size_t nb_nodes = (size_t)want_cap * sizeof(struct NODE);
         const size_t nb_ext   = (size_t)want_cap * sizeof(struct extNODE);
-        if(!gizmo_device_has_room(nb_nodes + nb_ext, 0.5)) {return 1;}
-        try { Kokkos::fence(g_lbl_mr_fence); } catch(...) { return 1; }
-        mr_aos_wb_staging_free_();
-        g_aos_wb_nodes_dev = (struct NODE *)gizmo_gpu_alloc_device(nb_nodes, "tree_aos_wb_nodes");
-        g_aos_wb_ext_dev   = (struct extNODE *)gizmo_gpu_alloc_device(nb_ext, "tree_aos_wb_ext");
-        if(!g_aos_wb_nodes_dev || !g_aos_wb_ext_dev) {
+        const size_t device_bytes = 2 * (nb_nodes + nb_ext);
+        if(!gizmo_device_has_room(device_bytes, 0.5)) {return 1;}
+        for(int s = 0; s < 2; s++) {
+            g_aos_wb_nodes_dev[s] = (struct NODE *)gizmo_gpu_alloc_device(nb_nodes, "tree_aos_wb_nodes");
+            g_aos_wb_ext_dev[s] = (struct extNODE *)gizmo_gpu_alloc_device(nb_ext, "tree_aos_wb_ext");
+            g_aos_wb_nodes_host[s] = (struct NODE *)gizmo_gpu_alloc_pinned_host(nb_nodes, "tree_aos_wb_nodes_host");
+            g_aos_wb_ext_host[s] = (struct extNODE *)gizmo_gpu_alloc_pinned_host(nb_ext, "tree_aos_wb_ext_host");
+            if(!g_aos_wb_nodes_dev[s] || !g_aos_wb_ext_dev[s] || !g_aos_wb_nodes_host[s] || !g_aos_wb_ext_host[s]) {
+                mr_aos_wb_staging_free_();
+                break;
+            }
+            if(g_aos_wb_event[s].create() != 0) {
+                mr_aos_wb_staging_free_();
+                break;
+            }
+            g_aos_wb_event_made[s] = 1;
+        }
+        if(!g_aos_wb_nodes_host[0] || !g_aos_wb_nodes_host[1] || !g_aos_wb_ext_host[0] || !g_aos_wb_ext_host[1]) {
+            /* Pinned memory is an optimization.  The old staged path remains
+             * the correctness fallback when the pin budget is exhausted. */
             mr_aos_wb_staging_free_();
-            return 1;
+            if(!mr_aos_wb_alloc_blocking_(want_cap)) {return 1;}
+            const struct gpu_gravity_tree_soa_t soa_v = *soa;
+            const integertime ti_cur = gizmo_host_all_ptr()->Ti_Current;
+            const int glob_flag = GlobFlag;
+            for(int k0 = 0; k0 < n; k0 += want_cap) {
+                const int cnt = (n - k0 < want_cap) ? (n - k0) : want_cap;
+                struct NODE *d_nodes = g_aos_wb_nodes_dev[0];
+                struct extNODE *d_ext = g_aos_wb_ext_dev[0];
+                try {
+                    Kokkos::parallel_for("mr_writeback_aos_staged", cnt, KOKKOS_LAMBDA(int j) {
+                        const int k = k0 + j;
+                        struct NODE &nd = d_nodes[j]; struct extNODE &ex = d_ext[j];
+                        nd.center = soa_v.center[k]; nd.len = soa_v.len[k]; nd.u.d.sibling = soa_v.sibling[k];
+                        nd.u.d.nextnode = soa_v.nextnode[k]; nd.u.d.father = soa_v.father[k]; nd.Ti_current = ti_cur;
+                        ex.dp = {};
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+                        ex.rt_source_lum_dp = {};
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+                        ex.dp_dm = {};
+#endif
+#ifdef SINK_NODE_MOTION_TRACKED
+                        ex.sink_dp = {};
+#endif
+                        ex.Ti_lastkicked = ti_cur; ex.Flag = glob_flag;
+                        for(int t = 0; t < 6; t++) {ex.hmax_per_type[t] = copy_hpt ? soa_v.hmax_per_type[(size_t)k * 6ULL + (size_t)t] : (MyFloat)0;}
+                        mr_copy_soa_moments_to_aos_(soa_v, nd, ex, k);
+                    });
+                    Kokkos::fence(g_lbl_mr_fence);
+                } catch(...) {return 1;}
+                if(gizmo_gpu_check_last_error("mr_writeback_aos_staged", cnt) != 0) {return 1;}
+                if(!gizmo_gpu_copy_from_device_staged(&Nodes_base[k0], d_nodes, (size_t)cnt * sizeof(struct NODE))) {return 1;}
+                if(!gizmo_gpu_copy_from_device_staged(&Extnodes_base[k0], d_ext, (size_t)cnt * sizeof(struct extNODE))) {return 1;}
+            }
+            return 0;
         }
         g_aos_wb_cap = want_cap;
     }
@@ -1379,14 +1469,22 @@ extern "C" int gpu_tree_writeback_all_to_aos_staged(int n, int include_hmax_per_
     const struct gpu_gravity_tree_soa_t soa_v = *soa;
     const integertime ti_cur = gizmo_host_all_ptr()->Ti_Current;
     const int glob_flag = GlobFlag;
-    struct NODE    *d_nodes = g_aos_wb_nodes_dev;
-    struct extNODE *d_ext   = g_aos_wb_ext_dev;
     const int chunk_cap = g_aos_wb_cap;
-
-    for(int k0 = 0; k0 < n; k0 += chunk_cap) {
+    int submitted[2] = {0, 0};
+    int slot_k0[2] = {0, 0};
+    int slot_cnt[2] = {0, 0};
+    Kokkos::DefaultExecutionSpace ex;
+    for(int k0 = 0, chunk = 0; k0 < n; k0 += chunk_cap, chunk++) {
         const int cnt = (n - k0 < chunk_cap) ? (n - k0) : chunk_cap;
+        const int slot = chunk & 1;
+        if(submitted[slot]) {
+            if(g_aos_wb_event[slot].synchronize() != 0) {return 1;}
+            mr_aos_wb_copy_host_(slot_k0[slot], slot_cnt[slot], g_aos_wb_nodes_host[slot], g_aos_wb_ext_host[slot]);
+        }
+        struct NODE *d_nodes = g_aos_wb_nodes_dev[slot];
+        struct extNODE *d_ext = g_aos_wb_ext_dev[slot];
         try {
-            Kokkos::parallel_for("mr_writeback_aos_staged", cnt, KOKKOS_LAMBDA(int j) {
+            Kokkos::parallel_for("mr_writeback_aos_staged", Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(ex, 0, cnt), KOKKOS_LAMBDA(int j) {
                 const int k = k0 + j;
                 struct NODE    &nd = d_nodes[j];
                 struct extNODE &ex = d_ext[j];
@@ -1416,7 +1514,6 @@ extern "C" int gpu_tree_writeback_all_to_aos_staged(int n, int include_hmax_per_
                 }
                 mr_copy_soa_moments_to_aos_(soa_v, nd, ex, k);
             });
-            Kokkos::fence(g_lbl_mr_fence);
         } catch(const std::exception &e) {
             (void) mr_handle_exception("mr_writeback_aos_staged", e.what());
             return 1;
@@ -1425,11 +1522,21 @@ extern "C" int gpu_tree_writeback_all_to_aos_staged(int n, int include_hmax_per_
             return 1;
         }
         if(gizmo_gpu_check_last_error("mr_writeback_aos_staged", cnt) != 0) {return 1;}
-        if(!gizmo_gpu_copy_from_device_staged(&Nodes_base[k0], d_nodes, (size_t)cnt * sizeof(struct NODE))) {
-            return 1;
-        }
-        if(!gizmo_gpu_copy_from_device_staged(&Extnodes_base[k0], d_ext, (size_t)cnt * sizeof(struct extNODE))) {
-            return 1;
+        try {
+            using PinNode = Kokkos::View<struct NODE*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+            using PinExt  = Kokkos::View<struct extNODE*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+            using DevNode = Kokkos::View<const struct NODE*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+            using DevExt  = Kokkos::View<const struct extNODE*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+            Kokkos::deep_copy(ex, PinNode(g_aos_wb_nodes_host[slot], (size_t)cnt), DevNode(d_nodes, (size_t)cnt));
+            Kokkos::deep_copy(ex, PinExt(g_aos_wb_ext_host[slot], (size_t)cnt), DevExt(d_ext, (size_t)cnt));
+        } catch(...) {return 1;}
+        if(g_aos_wb_event[slot].record(ex) != 0) {return 1;}
+        submitted[slot] = 1; slot_k0[slot] = k0; slot_cnt[slot] = cnt;
+    }
+    for(int slot = 0; slot < 2; slot++) {
+        if(submitted[slot]) {
+            if(g_aos_wb_event[slot].synchronize() != 0) {return 1;}
+            mr_aos_wb_copy_host_(slot_k0[slot], slot_cnt[slot], g_aos_wb_nodes_host[slot], g_aos_wb_ext_host[slot]);
         }
     }
     return 0;

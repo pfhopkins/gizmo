@@ -35,6 +35,15 @@ static int soa_capacity_ = 0;
 static int soa_suns_cap_ = 0;
 static int soa_valid_    = 0;
 
+/* Host-only seed buffers for discrete, non-coherent devices.  Keeping the
+ * AoS unpack on the host avoids an XNACK read of Nodes_base in the seed
+ * kernel; all four fields then cross the PCIe/HBM boundary in one batch. */
+static int *g_seed_suns_host_ = NULL;
+static Vec3<MyFloat> *g_seed_center_host_ = NULL;
+static MyFloat *g_seed_len_host_ = NULL;
+static integertime *g_seed_ti_host_ = NULL;
+static size_t g_seed_host_cap_ = 0;
+
 /* SoA node-geometry drift-freshness stamp.  The SoA node centers/len are
  * drift-refreshed to a given Ti by gpu_force_drift_nodes; this stamp records
  * WHEN that last succeeded, so a consumer can certify the device geometry is
@@ -117,6 +126,35 @@ static void free_arrays_(bool invalidate_stamps = true)
     soa_.nextnode_aux      = saved_nextnode_aux;
     soa_.nextnode_aux_size = saved_nextnode_aux_size;
     if(invalidate_stamps) {soa_suns_cap_ = 0;}
+}
+
+static void gpu_gravity_tree_seed_host_release_()
+{
+    free(g_seed_suns_host_);   g_seed_suns_host_ = NULL;
+    free(g_seed_center_host_); g_seed_center_host_ = NULL;
+    free(g_seed_len_host_);    g_seed_len_host_ = NULL;
+    free(g_seed_ti_host_);     g_seed_ti_host_ = NULL;
+    g_seed_host_cap_ = 0;
+}
+
+static int gpu_gravity_tree_seed_host_ensure_(int n)
+{
+    if(n <= 0 || g_seed_host_cap_ >= (size_t)n) {return 1;}
+    const size_t need = (size_t)n;
+    int *suns = (int *) malloc(8 * need * sizeof(int));
+    Vec3<MyFloat> *center = (Vec3<MyFloat> *) malloc(need * sizeof(Vec3<MyFloat>));
+    MyFloat *len = (MyFloat *) malloc(need * sizeof(MyFloat));
+    integertime *ti = (integertime *) malloc(need * sizeof(integertime));
+    if(!suns || !center || !len || !ti) {
+        free(suns); free(center); free(len); free(ti);
+        return 0;
+    }
+    free(g_seed_suns_host_);   g_seed_suns_host_ = suns;
+    free(g_seed_center_host_); g_seed_center_host_ = center;
+    free(g_seed_len_host_);    g_seed_len_host_ = len;
+    free(g_seed_ti_host_);     g_seed_ti_host_ = ti;
+    g_seed_host_cap_ = need;
+    return 1;
 }
 
 /* Exhaustion is reported by returning NULL, which is what the failure branches
@@ -732,6 +770,7 @@ extern "C" int gpu_tree_uses_staged_aos_writeback(void)
 extern "C" void gpu_gravity_tree_release(void)
 {
     free_arrays_();   /* invalidates the drift stamp (SSOT inside free_arrays_) */
+    gpu_gravity_tree_seed_host_release_();
     soa_capacity_ = 0;
     soa_valid_    = 0;
     gpu_force_drift_release();
@@ -852,10 +891,31 @@ extern "C" void gpu_nextnode_backup_suns(int n)
     }
     soa_valid_ = 1;   /* SoA is populated end-to-end by the build kernels;
                        * no AoS-seed needed.  Keep valid so acquire() fast-paths. */
-    /* Seed the topnode range (centers / lengths / suns_backup) directly from
-     * SharedSpace AoS into HBM SoA so the destination managed pages remain
-     * GPU-resident on ROCm XNACK (hipMemcpyAsync into managed memory does not
-     * migrate pages to HBM). */
+    /* Seed the topnode range.  On a discrete non-coherent GPU, keep the
+     * host-built AoS out of device code: an AoS read there can trigger XNACK
+     * migration.  Pack once on the host and upload all four fields together;
+     * allocation/copy failure falls through to the established kernel path. */
+    const int use_host_seed = !gizmo_gpu_memory_is_host_coherent() && !gizmo_gpu_default_space_is_host();
+    if(use_host_seed && gpu_gravity_tree_seed_host_ensure_(n)) {
+        struct NODE *nodes = Nodes_base;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n))
+#endif
+        for(int k = 0; k < n; k++) {
+            for(int j = 0; j < 8; j++) {g_seed_suns_host_[(size_t)k * 8 + (size_t)j] = nodes[k].u.suns[j];}
+            g_seed_center_host_[k] = nodes[k].center;
+            g_seed_len_host_[k] = nodes[k].len;
+            g_seed_ti_host_[k] = nodes[k].Ti_current;
+        }
+        const struct gizmo_gpu_copy_region regions[4] = {
+            {soa_.suns_backup, g_seed_suns_host_, (size_t)n * 8 * sizeof(int)},
+            {soa_.center, g_seed_center_host_, (size_t)n * sizeof(Vec3<MyFloat>)},
+            {soa_.len, g_seed_len_host_, (size_t)n * sizeof(MyFloat)},
+            {soa_.node_ti, g_seed_ti_host_, (size_t)n * sizeof(integertime)}
+        };
+        if(gizmo_gpu_copy_to_device_staged_batch(regions, 4)) {return;}
+    }
+
     struct NODE             *Nodes_uvm   = Nodes_base;
     int                     *suns_soa    = soa_.suns_backup;
     Vec3<MyFloat>           *center_soa  = soa_.center;

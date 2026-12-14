@@ -101,7 +101,7 @@ static int topo_finalize_handle_exception(const char *stage, const char *detail)
 }
 
 
-extern "C" int gpu_topology_finalize_father(int n)
+extern "C" int gpu_topology_finalize_father(int n, int complete)
 {
     if(n <= 0) {return 0;}
 
@@ -182,7 +182,7 @@ extern "C" int gpu_topology_finalize_father(int n)
                 /* else: pseudo-particle — no Father[] entry */
             }
         });
-        Kokkos::fence(g_lbl_topo_finalize_fence);
+        if(complete || gizmo_gpu_default_space_is_host()) {Kokkos::fence(g_lbl_topo_finalize_fence);}
     } catch(const std::exception &e) {
         return topo_finalize_handle_exception("gpu_topology_finalize_father", e.what());
     } catch(...) {
@@ -194,7 +194,7 @@ extern "C" int gpu_topology_finalize_father(int n)
     return 0;
 }
 
-extern "C" int gpu_topology_finalize_sibling(int n)
+extern "C" int gpu_topology_finalize_sibling(int n, int complete)
 {
     if(n <= 0) {return 0;}
 
@@ -253,7 +253,7 @@ extern "C" int gpu_topology_finalize_sibling(int n)
             }
             sibling_soa[k] = found;
         });
-        Kokkos::fence(g_lbl_topo_finalize_fence);
+        if(complete || gizmo_gpu_default_space_is_host()) {Kokkos::fence(g_lbl_topo_finalize_fence);}
     } catch(const std::exception &e) {
         return topo_finalize_handle_exception("gpu_topology_finalize_sibling", e.what());
     } catch(...) {

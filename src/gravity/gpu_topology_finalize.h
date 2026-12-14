@@ -37,12 +37,12 @@ extern "C" {
  *   - Father[i] for i in [0, TreeParticleSlots) (UVM-mirrored host array).
  * Pre-condition: soa->suns_backup populated for [0, n).  Returns 0 on
  * success. */
-int gpu_topology_finalize_father(int n);
+int gpu_topology_finalize_father(int n, int complete = 1);
 
 /* Sibling pass.  Writes soa->sibling[k] for k in [0, n).
  * Pre-condition: finalize_father has run (reads soa->father).  Returns 0
  * on success. */
-int gpu_topology_finalize_sibling(int n);
+int gpu_topology_finalize_sibling(int n, int complete = 1);
 
 /* AoS writeback for d.sibling/d.father.  Host loop over
  * [0, n).  Idempotent.  Returns 0 on success. */
