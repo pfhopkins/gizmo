@@ -28,8 +28,8 @@ int ketju_register_params(char (*tag)[50], void **addr, int *id, int nt, int max
 /* default of a KETJU parameter the file does not set; returns 0 if it is not a KETJU parameter or has no default */
 int ketju_param_default(const char *tag)
 {
-    if(strcmp("KetjuMinStarMass", tag) == 0) {All.KetjuMinStarMass = 0; printf("Tag %s not set in parameter file: defaulting to 0 (no star is a region centre) \n", tag); return 1;}
-    if(strcmp("KetjuUseStarStarSoftening", tag) == 0) {All.KetjuUseStarStarSoftening = 0; printf("Tag %s not set in parameter file: defaulting to 0 (no softening between stars of a region) \n", tag); return 1;}
+    if(strcmp("KetjuMinStarMass", tag) == 0) {All.KetjuMinStarMass = 0; printf("Tag %s not set in parameter file: defaulting to %g (no star is a region centre) \n", tag, All.KetjuMinStarMass); return 1;}
+    if(strcmp("KetjuUseStarStarSoftening", tag) == 0) {All.KetjuUseStarStarSoftening = 0; printf("Tag %s not set in parameter file: defaulting to %d (no softening between stars of a region) \n", tag, All.KetjuUseStarStarSoftening); return 1;}
     if(strcmp("KetjuIntegrationTolerance", tag) == 0) {All.KetjuIntegrationTolerance = 1e-9; printf("Tag %s not set in parameter file: defaulting to %g \n", tag, All.KetjuIntegrationTolerance); return 1;}
     if(strcmp("KetjuMaxStepCount", tag) == 0) {All.KetjuMaxStepCount = 100000; printf("Tag %s not set in parameter file: defaulting to %d \n", tag, All.KetjuMaxStepCount); return 1;}
     return 0;
@@ -38,8 +38,9 @@ int ketju_param_default(const char *tag)
 /* on every task, after the parameters are read and broadcast */
 void ketju_check_params(void)
 {
-    if(All.KetjuRegionRadius > 0 && All.KetjuMinStarMass >= 0 && All.KetjuIntegrationTolerance > 0 && All.KetjuIntegrationTolerance < 1 && All.KetjuMaxStepCount >= 0) {return;}
-    if(ThisTask == 0) {printf("KETJU requires KetjuRegionRadius > 0, KetjuMinStarMass >= 0, 0 < KetjuIntegrationTolerance < 1 and KetjuMaxStepCount >= 0\n");}
+    if(All.KetjuRegionRadius > 0 && All.KetjuMinStarMass >= 0 && All.KetjuIntegrationTolerance > 0 && All.KetjuIntegrationTolerance < 1 && All.KetjuMaxStepCount >= 0
+       && (All.KetjuUseStarStarSoftening == 0 || All.KetjuUseStarStarSoftening == 1)) {return;}
+    if(ThisTask == 0) {printf("KETJU requires KetjuRegionRadius > 0, KetjuMinStarMass >= 0, 0 < KetjuIntegrationTolerance < 1, KetjuMaxStepCount >= 0 and KetjuUseStarStarSoftening 0 or 1\n");}
     endrun(1);
 }
 

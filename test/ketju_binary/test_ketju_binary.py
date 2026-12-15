@@ -16,13 +16,16 @@ TEST_DIR = path.dirname(path.abspath(__file__))
 
 @pytest.fixture(scope="module")
 def mstar_commit():
-    """the commit of the MSTAR install the build uses, from its ketju.stamp"""
-    out = subprocess.run(["make", "-s", "--no-print-directory", "-C", "src", "CONFIGVARS=KETJU_REGULARIZATION", "ketju-path"], capture_output=True, text=True).stdout
-    ketju = dict(re.findall(r"^(KETJU_\w+)='(.*)'$", out, re.M))
-    assert "KETJU_OK" in ketju, out
+    """the commit of the MSTAR install the build uses, from its ketju.stamp ("unknown" for an install without one)"""
+    asked = subprocess.run(["make", "-s", "--no-print-directory", "-C", "src", "CONFIGVARS=KETJU_REGULARIZATION", "ketju-path"], capture_output=True, text=True)
+    ketju = dict(re.findall(r"^(KETJU_\w+)='(.*)'$", asked.stdout, re.M))
+    assert "KETJU_OK" in ketju, asked.stdout + asked.stderr
     if ketju["KETJU_OK"] != "1":
         pytest.skip(f"no MSTAR install at {ketju['KETJU_PATH']}: run scripts/get_ketju.sh")
-    with open(path.join(ketju["KETJU_PATH"], "ketju.stamp")) as f:
+    stamp = path.join(ketju["KETJU_PATH"], "ketju.stamp")
+    if not path.exists(stamp):
+        return "unknown"
+    with open(stamp) as f:
         return re.search(r"^commit: (\w+)$", f.read(), re.M)[1]
 
 
@@ -40,19 +43,25 @@ def test_startup_reports_mstar(mstar_commit):
     assert re.findall(r"^KETJU: MSTAR commit (\w+) ", start, re.M) == [mstar_commit]
 
 
-def test_parameters(mstar_commit):
-    """the values of the file are used, the others get their defaults, and no KETJU parameter is ignored"""
+def test_parameter_defaults(mstar_commit):
+    """only the region radius is required; the log gives the value every other parameter has got"""
     log = run()
-    used = parse_params(path.join(TEST_DIR, "output", "parameters-usedvalues"))
-    assert (float(used["KetjuRegionRadius"]), float(used["KetjuMinStarMass"])) == (5e-6, 5e-12)
     defaults = dict(re.findall(r"^Tag (Ketju\w+) not set in parameter file: defaulting to (\S+)", log, re.M))
-    assert {k: float(v) for k, v in defaults.items()} == {"KetjuUseStarStarSoftening": 0, "KetjuIntegrationTolerance": 1e-9, "KetjuMaxStepCount": 1e5}
-    assert not re.search(r"Tag 'Ketju\w+' was specified, but it is being ignored", log)
+    assert {k: float(v) for k, v in defaults.items()} == {"KetjuMinStarMass": 0, "KetjuUseStarStarSoftening": 0, "KetjuIntegrationTolerance": 1e-9, "KetjuMaxStepCount": 1e5}
 
 
-def test_region_radius_zero_is_refused(mstar_commit):
+def test_parameters_are_read(mstar_commit):
+    given = {"KetjuRegionRadius": 4e-6, "KetjuMinStarMass": 5e-12, "KetjuUseStarStarSoftening": 1, "KetjuIntegrationTolerance": 1e-10, "KetjuMaxStepCount": 2000}
+    log = run(params=given)
+    used = parse_params(path.join(TEST_DIR, "output", "parameters-usedvalues"))
+    assert {k: float(used[k]) for k in given} == given
+    assert not re.search(r"Tag '?Ketju\w+'? (was specified, but|not set)", log)
+
+
+@pytest.mark.parametrize("bad", [{"KetjuRegionRadius": 0}, {"KetjuUseStarStarSoftening": 2}], ids=["radius", "softening"])
+def test_value_out_of_range_is_refused(mstar_commit, bad):
     with pytest.raises(RuntimeError, match="exited with status 1 "):
-        run(params={"KetjuRegionRadius": 0})
+        run(params=bad)
     with open(path.join(TEST_DIR, f"test_{TEST_NAME}.out")) as f:
         log = f.read()
     assert "KETJU requires KetjuRegionRadius > 0," in log and "Sync-Point" not in log
