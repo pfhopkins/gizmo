@@ -1,13 +1,15 @@
 """single_star_sn_ejecta: the supernova of one single star (GALSF_RESOLVEDISM_STELLAR_TABLES with GALSF_FB_MECHANICAL).
 
-One core-collapse star at a grid point of the stellar tables sits at the centre of a lattice of 8^3 gas cells of 1 Msun at
-rest. In the event run it dies half a step before the last step, so its supernova is the last step's; in the twin run it
+One core-collapse star at a grid point of the stellar tables flies through a lattice of 8^3 gas cells of 1 Msun at rest, off
+its centre. In the event run it dies half a step before the last step, so its supernova is the last step's; in the twin run it
 dies three steps after the end. The final snapshots differ by the supernova alone (TimeBetSnapshot is 15 steps: an output
 scheduled at TimeMax would be written before the last step's feedback and replace the one at the end of the run). Checked against the table file, read
 here with h5py (ejecta of element k = the supernova table's plus the lifetime wind total, as a fraction of their sum plus
 the remnant mass, times the star's mass at death; the rule of the table reader, src/galaxy_sf/stellar_evolution_tables.h):
 the gas gains the ejecta mass and their metal mass (C to Zn), the star keeps the remnant mass, the total mass is
-conserved, the gas gains 1e51 erg of heat and no kinetic energy (the default thermal supernova of a star at rest), and
+conserved, each cell gains the share m W(r/h) / sum of the ejecta mass (cubic spline, one kernel radius h fitted for all cells)
+and with it the momentum of that mass at the star's velocity and no other (the default supernova is thermal), the gas gains
+as heat 1e51 erg plus the kinetic energy lost in the mixing, 1/2 m dm/(m + dm) V^2 per cell, and
 single_star_events.txt has one supernova row with these numbers. The tables are installed with
 scripts/get_stella_tables.sh; set STELLA_TABLES_PREFIX if they are not in its default place."""
 from os import chdir, environ, getcwd
@@ -30,6 +32,7 @@ UNIT_ENERGY = 1.989e33 * 1.0e10                          # erg per code energy (
 YR_PER_CODE_TIME = (3.085678e18 / 1.0e5) / 3.155e7       # SECONDS_PER_YEAR of src/declarations/constants.h
 STEP = 2.5e-4 / 16                                       # MaxSizeTimestep 1.6e-5 on the power-of-two timeline of TimeMax 2.5e-4
 ELEM_C = 2                                               # H, He, C, ... Zn: C to Zn are the metals
+V_STAR = np.array([300.0, -200.0, 100.0])                # km/s: the mixing loss is then some 2 per cent of 1e51 erg
 
 
 def tables_file():
@@ -63,9 +66,20 @@ def final_gas_and_star(outdir):
         g, s = f["PartType0"], f["PartType4"]
         o = np.argsort(g["ParticleIDs"][:])
         gas = {k: g[k][:][o] for k in ("Coordinates", "Masses", "Velocities", "InternalEnergy", "Metallicity")}
-        star = {k: s[k][:] for k in ("Masses", "SingleStarEventBits")}
+        star = {k: s[k][:] for k in ("Coordinates", "Velocities", "Masses", "SingleStarEventBits")}
     if gas["Metallicity"].ndim > 1: gas["Metallicity"] = gas["Metallicity"][:, 0]
     return gas, star
+
+
+def kernel_share_error(dm, m, r):
+    """largest difference of a cell's share dm / sum(dm) from m W(r/h) / sum, for the one kernel radius h that fits best"""
+    def err(h):
+        u = r / h; w = m * np.where(u < 0.5, 1 + 6 * (u - 1) * u * u, np.where(u < 1, 2 * (1 - u) ** 3, 0.0))
+        return float(np.abs(dm / dm.sum() - w / w.sum()).max())
+    a, b = float(r[dm > 0].max()), float(r[dm == 0].min())            # the kernel edge lies between the last cell that gained mass and the next
+    for _ in range(12):
+        hs = np.linspace(a, b, 41); i = int(np.argmin([err(h) for h in hs])); a, b = hs[max(i - 1, 0)], hs[min(i + 1, 40)]
+    return err(0.5 * (a + b)), 0.5 * (a + b)
 
 
 def test_single_star_sn_ejecta():
@@ -74,8 +88,8 @@ def test_single_star_sn_ejecta():
     from make_single_star_sn_ejecta_ics import make_single_star_sn_ejecta_ics
     m, z, age, y = ccsn_star(tab)
     t_end = 16 * STEP
-    make_single_star_sn_ejecta_ics(str(TEST_DIR / f"{TEST_NAME}_ics.hdf5"), m, z, t_end - 0.5 * STEP - age / YR_PER_CODE_TIME)
-    make_single_star_sn_ejecta_ics(str(TEST_DIR / f"{TEST_NAME}_twin_ics.hdf5"), m, z, t_end + 3 * STEP - age / YR_PER_CODE_TIME)
+    make_single_star_sn_ejecta_ics(str(TEST_DIR / f"{TEST_NAME}_ics.hdf5"), m, z, t_end - 0.5 * STEP - age / YR_PER_CODE_TIME, V_STAR)
+    make_single_star_sn_ejecta_ics(str(TEST_DIR / f"{TEST_NAME}_twin_ics.hdf5"), m, z, t_end + 3 * STEP - age / YR_PER_CODE_TIME, V_STAR)
     over = {"StellarTablesFile": str(tab)}
     ranks, threads = default_mpi_ranks(), default_omp_threads()
     build_and_run_test(TEST_NAME, ranks, threads, params_name=f"{TEST_NAME}_twin", param_overrides=over)
@@ -92,18 +106,27 @@ def test_single_star_sn_ejecta():
     dm = float((ev["Masses"] - tw["Masses"]).sum())
     dmz = float((ev["Masses"] * ev["Metallicity"] - tw["Masses"] * tw["Metallicity"]).sum())
     heat = float((ev["Masses"] * ev["InternalEnergy"] - tw["Masses"] * tw["InternalEnergy"]).sum()) * UNIT_ENERGY
-    kin = 0.5 * float((ev["Masses"] * (ev["Velocities"] ** 2).sum(1) - tw["Masses"] * (tw["Velocities"] ** 2).sum(1)).sum()) * UNIT_ENERGY
+    gain = ev["Masses"] - tw["Masses"]
+    dp = ev["Masses"][:, None] * ev["Velocities"] - tw["Masses"][:, None] * tw["Velocities"]
+    mix = 0.5 * float((tw["Masses"] * gain / ev["Masses"] * ((stw["Velocities"][0] - tw["Velocities"]) ** 2).sum(1)).sum()) * UNIT_ENERGY
+    share, h = kernel_share_error(gain, tw["Masses"], np.sqrt(((tw["Coordinates"] - stw["Coordinates"][0]) ** 2).sum(1)))
+    extra = float(np.abs(dp - gain[:, None] * stw["Velocities"][0]).max()) / (mej * float(np.sqrt((V_STAR ** 2).sum())))
     print(f"star {m:.4g} Msun, Z {z:.4g}: table ejecta {mej:.10g} Msun (metals {mz:.6g}), remnant {m - mej:.10g}; gas gained {dm:.10g} Msun "
-          f"(metals {dmz:.6g}), star after {float(sev['Masses'][0]):.10g} (twin {float(stw['Masses'][0]):.10g}); heat {heat:.10e} erg, kinetic {kin:.3e} erg")
+          f"(metals {dmz:.6g}), star after {float(sev['Masses'][0]):.10g} (twin {float(stw['Masses'][0]):.10g}); heat {heat:.10e} erg, of it mixing loss {mix:.4e}; "
+          f"{int((gain > 0).sum())} cells, largest difference of a share from the kernel's {share:.1e} (h = {h:.4f} pc), of a cell's momentum from dm V {extra:.1e} of M_ej V")
     # mass: the ejecta leave the star and arrive in the gas; wrong if the ejecta were not the table's for the mass at death
     assert abs(dm - mej) <= 1e-10 * mej, f"gas gained {dm} Msun, table ejecta {mej}"
     assert abs(float(sev["Masses"][0]) - (m - mej)) <= 1e-10 * m, f"star after the supernova {float(sev['Masses'][0])} Msun, table remnant {m - mej}"
     assert float(stw["Masses"][0]) == m, "the twin's star lost mass"
     assert abs(dm + float(sev["Masses"][0]) - m) <= 1e-12 * m, "gas plus star mass is not conserved"
     assert abs(dmz - mz) <= 1e-8 * mz, f"gas gained {dmz} Msun of metals, table ejecta carry {mz}"
-    # energy: 1e51 erg as heat and no kinetic energy (no radial momentum; the star is at rest, so no mixing term)
-    assert abs(heat - E_SN) <= 1e-8 * E_SN, f"heat given to the gas {heat:.10e} erg, not 1e51"
-    assert abs(kin) <= 1e-6 * E_SN, f"kinetic energy of the gas changed by {kin:.3e} erg: the supernova is not thermal"
+    # shares: cell mass times the star's own kernel
+    assert share <= 1e-7, f"a cell's share of the ejecta differs from m W(r/h) / sum by {share}"
+    # momentum: a cell gains that of its ejecta at the star's velocity, no radial momentum; the star keeps its velocity
+    assert extra <= 1e-10, f"a cell's momentum differs from dm V by {extra} of M_ej V"
+    assert np.abs(sev["Velocities"][0] - stw["Velocities"][0]).max() <= 1e-10 * np.abs(V_STAR).max(), "the supernova changed the star's velocity"
+    # energy: 1e51 erg and the mixing loss, all of it heat
+    assert mix > 1e-4 * E_SN and abs(heat - E_SN - mix) <= 1e-8 * E_SN, f"heat given to the gas {heat:.10e} erg, not 1e51 plus the mixing loss {mix:.6e}"
     # the star's state and its row
     assert int(sev["SingleStarEventBits"][0]) == 1 and int(stw["SingleStarEventBits"][0]) == 0, "SingleStarEventBits: supernova done 1, twin alive 0"
     rows = [ln.split() for ln in (Path(problem_output_dir(TEST_NAME)) / "single_star_events.txt").read_text().split("\n") if ln.strip() and not ln.startswith("#")]

@@ -18,7 +18,7 @@
  * supernovae and direct collapse; GALSF_RESOLVEDISM_SN_ENERGY_FROM_TABLES: the table's value per class), all of it heat; what
  * the loop leaves is the remnant. An AGB death is a source of mode 1 (mass return) with the table ejecta at 30 km/s: each cell takes
  * its share of mass and radial momentum, and the kinetic energy it does not gain as heat. A death that deposited nothing stays
- * pending and is counted. A star already past its death in the initial conditions is marked, without an event. Rows of
+ * pending and is counted. A star already past its death in the initial conditions is marked at start-up, without an event. Rows of
  * single_star_events.txt are written at the end of the step. */
 
 #if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM) && defined(GALSF_FB_MECHANICAL)
@@ -100,6 +100,14 @@ void single_star_particle2in(struct addFB_evaluate_data_in_ *in, int i, int fb_l
 #endif
 }
 
+/* age at death [yr] from the tables; false if the table lifetime is not positive and finite */
+static inline bool single_star_death_age(int s, double *t_pms, double *t_life)
+{
+    const double logM = log10(SingleStars.M_drawn[s]), logZ = log10(DMAX(SingleStars.Z_birth[s], 1e-10));
+    *t_pms = stellar_t_PMS(logM, logZ); *t_life = stellar_lifetime(logM, logZ);
+    return (*t_life > 0) && isfinite(*t_pms + *t_life);
+}
+
 /* single-star branch of mechanical_fb_calculate_eventrates (called from a threaded loop): the death of star i, if due.
    Returns the rate that makes one event of this step [1/(Msun Myr)], for the columns of MechFeedbackEvents.txt */
 double single_star_eventrates(int i, double dt)
@@ -107,11 +115,10 @@ double single_star_eventrates(int i, double dt)
     const int s = single_star_slot(P[i].StarIdx);
     if(SingleStars.event_bits[s]) {return 0;} /* dead */
     const double logM = log10(SingleStars.M_drawn[s]), logZ = log10(DMAX(SingleStars.Z_birth[s], 1e-10));
-    const double t_pms = stellar_t_PMS(logM, logZ), t_life = stellar_lifetime(logM, logZ), age = single_star_age_yr(i);
-    const int pending = (SingleStars.M_at_SN_trigger[s] > 0), bad = (!(t_life > 0) || !isfinite(t_pms + t_life));
+    double t_pms, t_life; const int bad = !single_star_death_age(s, &t_pms, &t_life), pending = (SingleStars.M_at_SN_trigger[s] > 0);
+    const double age = single_star_age_yr(i);
     if(!pending && !bad && age <= t_pms + t_life) {return 0;}
     const int remnant_type = stellar_remnant_type(logM, logZ);
-    const double M = P[i].Mass * UNIT_MASS_IN_SOLAR, x[6] = {0, M, 0, 0, 0, 0};
     double rate = 0;
 #ifdef _OPENMP
 #pragma omp critical(single_star_event_rows)
@@ -123,11 +130,8 @@ double single_star_eventrates(int i, double dt)
         } else if(bad) { /* not a death */
             if(!ssfb_stop) {printf("single star ID=%llu child=%llu generation=%d (M_drawn=%g Msun, Z_birth=%g): table lifetime %g yr, pre-main sequence %g yr\n", (unsigned long long)P[i].ID, (unsigned long long)P[i].ID_child_number, (int)P[i].ID_generation, SingleStars.M_drawn[s], SingleStars.Z_birth[s], t_life, t_pms);}
             ssfb_stop = 1;
-        } else if(RestartFlag == 0 && (P[i].StellarAge < All.TimeBegin ? age - evaluate_time_since_t_initial_in_Gyr(All.TimeBegin) * 1.e9 : 0.) > t_pms + t_life) { /* born at or after the start: age at the start exactly 0 */
-            /* past its death in the initial conditions: marked, no event (to keep such a star alive instead: no row, no state) */
-            if(single_star_row(i, s, SINGLE_STAR_EVENT_PAST_DEATH_AT_START, remnant_type, M, x)) {SingleStars.event_bits[s] = SINGLE_STAR_EVENT_PAST_DEATH_AT_START;}
         } else if(remnant_type != REM_WD) { /* supernova: a source this step */
-            SingleStars.M_at_SN_trigger[s] = P[i].Mass; P[i].SNe_ThisTimeStep = 1; rate = 1. / (M * dt * UNIT_TIME_IN_MYR);
+            SingleStars.M_at_SN_trigger[s] = P[i].Mass; P[i].SNe_ThisTimeStep = 1; rate = 1. / (P[i].Mass * UNIT_MASS_IN_SOLAR * dt * UNIT_TIME_IN_MYR);
         } else {SingleStars.M_at_SN_trigger[s] = P[i].Mass; P[i].MassReturn_ThisTimeStep = 1; ssfb_agb_deaths++;} /* AGB death: a source this step */
     }
     return rate;
@@ -149,6 +153,22 @@ static void single_star_events_flush(void)
         fflush(FdSingleStarEvents);
     }
     myfree(all); myfree(counts);
+}
+
+/* start-up (collective), once ages and tables are set: a star already past its death in the initial conditions is marked, with a row
+   and no event (to keep such a star alive instead: no row, no state). Snapshots and restart files hold the mark */
+void single_star_feedback_start(void)
+{
+    if(RestartFlag != 0) {return;}
+    for(int i = 0; i < NumPart; i++) {
+        if(P[i].Type != 4 || P[i].StarIdx <= 0) {continue;}
+        const int s = single_star_slot(P[i].StarIdx); double t_pms, t_life;
+        if(SingleStars.event_bits[s] || !single_star_death_age(s, &t_pms, &t_life) || single_star_age_yr(i) <= t_pms + t_life) {continue;} /* a bad lifetime stops the run at the star's first step */
+        const double M = P[i].Mass * UNIT_MASS_IN_SOLAR, x[6] = {0, M, 0, 0, 0, 0};
+        if(single_star_row(i, s, SINGLE_STAR_EVENT_PAST_DEATH_AT_START, stellar_remnant_type(log10(SingleStars.M_drawn[s]), log10(DMAX(SingleStars.Z_birth[s], 1e-10))), M, x)) {SingleStars.event_bits[s] = SINGLE_STAR_EVENT_PAST_DEATH_AT_START;}
+    }
+    single_star_events_flush();
+    if(ssfb_stop) {gizmo_request_controlled_stop(1, "single star: no memory for a row of single_star_events.txt", __FILE__, __LINE__, __func__);}
 }
 
 /* the reduction of determine_where_SNe_occur (six log sums to rank 0), carrying whether the step has single-star events and a stop request */

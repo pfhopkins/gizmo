@@ -770,6 +770,9 @@ void begrun(void)
 
 
   if(All.ComovingIntegrationOn) {init_drift_table();}
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM) && defined(GALSF_FB_MECHANICAL)
+  single_star_feedback_start(); /* stars past their death in the initial conditions; main() polls for its stop */
+#endif
 
   if(RestartFlag == 2)
     { /* the snapshot we start from was written at an output time that its header time matches only to a few ulps.
