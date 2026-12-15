@@ -3754,6 +3754,155 @@ static bool let_verify_native_pack(const GpuLetPackInput &input, const GpuLetPac
 }
 #endif
 
+/* The native cover uses the reference spatial partition over leaf indices. */
+struct LETNativeCoverBuilder {
+    using Layout = GpuLetCoverLayout;
+    struct Opening {double max_soft, min_soft, aold_min; int has_sink;};
+    struct Leaf {
+        double bmin[3], bmax[3], mid[3];
+        Opening opening;
+        unsigned invalid;
+    };
+    struct Box {
+        double bmin[3] = {DBL_MAX, DBL_MAX, DBL_MAX};
+        double bmax[3] = {-DBL_MAX, -DBL_MAX, -DBL_MAX};
+        unsigned invalid = 0;
+
+        template<bool reverse = false>
+        void add(const Leaf &leaf)
+        {
+            invalid |= leaf.invalid;
+            for(int d = 0; d < 3; ++d) {
+                /* The right scan visits the final order backwards. On ties,
+                 * pick the earlier leaf as the forward strict reduction does. */
+                if(reverse ? leaf.bmin[d] <= bmin[d] : leaf.bmin[d] < bmin[d]) {bmin[d] = leaf.bmin[d];}
+                if(reverse ? leaf.bmax[d] >= bmax[d] : leaf.bmax[d] > bmax[d]) {bmax[d] = leaf.bmax[d];}
+            }
+        }
+    };
+
+    struct Scratch {
+        std::vector<Leaf> leaves;
+        std::vector<int> idx;
+    };
+    Scratch &scratch;
+    double *real;
+    int *integer;
+    size_t stride;
+    GpuLetPeerCover &peer;
+
+    Opening build(int lo, int hi, Box box, int node, int escape, int depth)
+    {
+        peer.max_depth = std::max(peer.max_depth, depth);
+        const auto &leaves = scratch.leaves;
+        auto &idx = scratch.idx;
+        const bool internal = hi - lo > 1;
+        double extent[3];
+        const int slot = peer.offset + node;
+        for(int d = 0; d < 3; ++d) {
+            if(internal && (box.invalid & (1u << d))) {box.bmin[d] = -DBL_MAX; box.bmax[d] = DBL_MAX;}
+            extent[d] = box.bmax[d] - box.bmin[d];
+            real[size_t(Layout::Center + d) * stride + slot] = 0.5 * (box.bmin[d] + box.bmax[d]);
+            real[size_t(Layout::Half + d) * stride + slot] = 0.5 * extent[d];
+        }
+
+        int left = -1, right = -1;
+        Opening opening;
+        if(internal) {
+            int ax = extent[1] > extent[0] ? 1 : 0;
+            if(extent[2] > extent[ax]) {ax = 2;}
+            const double split = 0.5 * (box.bmin[ax] + box.bmax[ax]);
+            Box lbox, rbox;
+            int i = lo, j = hi - 1;
+            while(i <= j) {
+                while(i <= j && leaves[idx[i]].mid[ax] < split) {lbox.add(leaves[idx[i++]]);}
+                while(i <= j && leaves[idx[j]].mid[ax] >= split) {rbox.add<true>(leaves[idx[j--]]);}
+                if(i < j) {
+                    std::swap(idx[i], idx[j]);
+                    lbox.add(leaves[idx[i++]]);
+                    rbox.add<true>(leaves[idx[j--]]);
+                } else if(i == j) {
+                    /* An unordered centroid can stall the two-ended scan. */
+                    break;
+                }
+            }
+            int mid = i;
+            if(i == j || i == lo || i == hi) {
+                mid = lo + (hi - lo) / 2;
+                lbox = Box{}; rbox = Box{};
+                for(int k = lo; k < mid; ++k) {lbox.add(leaves[idx[k]]);}
+                for(int k = mid; k < hi; ++k) {rbox.add(leaves[idx[k]]);}
+            }
+            left = node + 1;
+            right = node + 2 * (mid - lo);
+            const Opening l = build(lo, mid, lbox, left, right, depth + 1);
+            const Opening r = build(mid, hi, rbox, right, escape, depth + 1);
+            opening = {l.max_soft > r.max_soft ? l.max_soft : r.max_soft,
+                       l.min_soft < r.min_soft ? l.min_soft : r.min_soft,
+                       l.aold_min < r.aold_min ? l.aold_min : r.aold_min, l.has_sink | r.has_sink};
+        } else {
+            opening = leaves[idx[lo]].opening;
+        }
+        real[Layout::MaxSoft * stride + slot] = opening.max_soft;
+        real[Layout::MinSoft * stride + slot] = opening.min_soft;
+        real[Layout::OldAcc * stride + slot] = opening.aold_min;
+        integer[Layout::Left * stride + slot] = left;
+        integer[Layout::Right * stride + slot] = right;
+        integer[Layout::HasSink * stride + slot] = opening.has_sink;
+        integer[Layout::Escape * stride + slot] = escape;
+        return opening;
+    }
+
+    void build_peer(int rank)
+    {
+        if(!peer.spatial_count) {return;}
+        const int nleaf = (peer.spatial_count + 1) / 2;
+        scratch.leaves.clear();
+        scratch.idx.clear();
+        scratch.leaves.reserve(nleaf);
+        scratch.idx.reserve(nleaf);
+        Box root;
+        auto append = [&](Leaf &leaf) {
+            leaf.invalid = 0;
+            for(int d = 0; d < 3; ++d) {
+                leaf.mid[d] = 0.5 * (leaf.bmin[d] + leaf.bmax[d]);
+                if(!(std::isfinite(leaf.bmin[d]) && std::isfinite(leaf.bmax[d]) && leaf.bmin[d] <= leaf.bmax[d]))
+                    {leaf.invalid |= 1u << d;}
+            }
+            root.add(leaf);
+            scratch.idx.push_back((int) scratch.leaves.size());
+            scratch.leaves.push_back(leaf);
+        };
+        for(int k = g_cluster_off ? g_cluster_off[rank] : 0; g_cluster_off && k < g_cluster_off[rank + 1]; ++k) {
+            const auto &w = g_cluster_all[k];
+            Leaf leaf;
+            std::copy_n(w.bmin, 3, leaf.bmin);
+            std::copy_n(w.bmax, 3, leaf.bmax);
+            double ms = 0.0; int hs = 0;
+            let_cluster_unpack_wire(&w, &ms, &hs);
+            leaf.opening = {ms > 0.0 ? ms : 0.0, w.min_soft, w.min_OldAcc * g_let_open.err_tol_force_acc, hs};
+            append(leaf);
+        }
+        for(int k = g_orphan_off ? g_orphan_off[rank] : 0; g_orphan_off && k < g_orphan_off[rank + 1]; ++k) {
+            const auto &orphan = g_orphan_all[k];
+            const int no = let_cover_orphan_node(orphan.topleaf);
+            if(no < 0) {continue;}
+            const double h = 0.5 * (double) Nodes[no].len;
+            const auto &s = orphan.s;
+            Leaf leaf;
+            for(int d = 0; d < 3; ++d) {
+                leaf.bmin[d] = ((double) Nodes[no].center[d] - h) - s.max_displacement;
+                leaf.bmax[d] = ((double) Nodes[no].center[d] + h) + s.max_displacement;
+            }
+            double ms = 0.0;
+            for(int t = 0; t < 6; ++t) {if(s.max_soft_by_type[t] > ms) {ms = s.max_soft_by_type[t];}}
+            leaf.opening = {ms, s.min_soft, s.min_OldAcc * g_let_open.err_tol_force_acc, s.has_sink};
+            append(leaf);
+        }
+        build(0, nleaf, root, 0, -1, 0);
+    }
+};
+
 static int let_try_pack_native(int n_workers, int n_cover_dest, bool split_all,
                                const LETPerRankPayload *payloads, const std::vector<int> &own_topleaves,
                                const std::vector<int> &heavy_dests, const LETSourceRange *source_root,
@@ -3786,7 +3935,7 @@ static int let_try_pack_native(int n_workers, int n_cover_dest, bool split_all,
         const int range_flag = source_root ? GpuLetRunRange : 0;
         const bool check_root = source_root && source_root->can_prune;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 4) num_threads(n_workers)
+#pragma omp parallel for schedule(dynamic, 1) num_threads(n_workers)
 #endif
         for(int r = 0; r < NTask; r++)
         {
@@ -3794,7 +3943,6 @@ static int let_try_pack_native(int n_workers, int n_cover_dest, bool split_all,
             const bool split = split_all || std::find(heavy_dests.begin(), heavy_dests.end(), r) != heavy_dests.end();
             const bool lazy = !split && n_own > 1;
             auto &peer = peers[(size_t) r];
-            peer.median_offset = -1;
             int &flags = peer_flags[(size_t) r];
             flags = range_flag | (lazy ? GpuLetRunLazy : 0);
             if(!lazy && !check_root) {continue;}
@@ -3830,14 +3978,13 @@ static int let_try_pack_native(int n_workers, int n_cover_dest, bool split_all,
                 }
             }
             const size_t spatial_nodes = nleaf ? 2 * nleaf - 1 : 0;
-            const bool median = source_root && nleaf > 1 && nleaf <= (1 << 20);
-            const size_t peer_capacity = spatial_nodes * (median ? 2 : 1);
-            if(peer_capacity > GIZMO_LET_HOST_COVER_CAP / Cover::BytesPerNode - cover_capacity)
+            if(spatial_nodes > GIZMO_LET_HOST_COVER_CAP / Cover::BytesPerNode - cover_capacity)
             {
                 return let_native_decline(GpuLetDeclineCoverCap);
             }
             peers[(size_t) r].offset = (int) cover_capacity;
-            cover_capacity += peer_capacity;
+            peers[(size_t) r].spatial_count = (int) spatial_nodes;
+            cover_capacity += spatial_nodes;
             if(split_all || std::find(heavy_dests.begin(), heavy_dests.end(), r) != heavy_dests.end())
             {
                 for(size_t k = 1; k < bounds.size(); k++)
@@ -3852,62 +3999,20 @@ static int let_try_pack_native(int n_workers, int n_cover_dest, bool split_all,
         ncover = (int) cover_capacity;
         if(!gpu_let_pack_cover_acquire(cover_capacity, &cover.real, &cover.integer))
             {return let_native_decline(GpuLetDeclineCoverOom);}
-        int *escape = ncover ? cover.integer + size_t(Cover::Escape) * ncover : nullptr;
-
-        /* Covers are the same CPU-built trees used by the reference packer. A
-         * logically lazy run also starts with its original aggregate stub. */
         int cover_oom = 0;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 4) num_threads(n_workers) reduction(|:cover_oom)
+#pragma omp parallel for schedule(dynamic, 1) num_threads(n_workers) reduction(|:cover_oom)
 #endif
         for(int r = 0; r < NTask; r++)
         {
-            if(r == ThisTask || !payloads[r].has_cover || (peer_flags[(size_t) r] & GpuLetRunRootClosed)) {continue;}
-#ifdef _OPENMP
-            LETPackContext *pk = &g_pack_ctx[omp_get_thread_num()];
-#else
-            LETPackContext *pk = &g_pack_ctx[0];
-#endif
             auto &peer = peers[(size_t) r];
-            let_build_cover_tree(pk, r, source_root != NULL, /*quiet_oom=*/true);
-            peer.spatial_count = pk->cover_n;
-            const int nleaf = (peer.spatial_count + 1) / 2;
-            peer.max_depth = pk->cover_max_depth;
-            peer.median_offset = pk->cover_balanced_off > 0 ? pk->cover_balanced_off : -1;
-            /* The CPU uses a median tree whenever this optional allocation succeeds. */
-            const bool failed = pk->pack_oom || (source_root && nleaf > 1 && nleaf <= (1 << 20)
-                                                && peer.max_depth < 62 && peer.median_offset < 0);
-            pk->pack_oom = 0;
-            if(failed) {cover_oom = 1; continue;}
             if(!peer.spatial_count) {continue;}
-
-            /* Reserved peer offsets and the field stride stay fixed for this
-             * build. Links stay inside the built partition, even when space for
-             * a median tree was reserved but the spatial tree reached depth 62. */
-            escape[peer.offset] = -1;
-            if(peer.median_offset >= 0) {escape[peer.offset + peer.median_offset] = -1;}
-            const int nodes = peer.spatial_count * (peer.median_offset >= 0 ? 2 : 1);
-            for(int j = 0; j < nodes; ++j)
-            {
-                const auto &node = pk->cover[j];
-                const int i = peer.offset + j;
-                for(int d = 0; d < 3; ++d) {
-                    cover.real[size_t(Cover::Center + d) * ncover + i] = node.cen[d];
-                    cover.real[size_t(Cover::Half + d) * ncover + i] = node.half[d];
-                }
-                cover.real[size_t(Cover::MaxSoft) * ncover + i] = node.max_soft;
-                cover.real[size_t(Cover::MinSoft) * ncover + i] = node.min_soft;
-                cover.real[size_t(Cover::OldAcc) * ncover + i] = node.aold_min;
-                cover.integer[size_t(Cover::Left) * ncover + i] = node.c0;
-                cover.integer[size_t(Cover::Right) * ncover + i] = node.c1;
-                cover.integer[size_t(Cover::HasSink) * ncover + i] = node.has_sink;
-                /* Preorder visits parents before children. Left skips to
-                 * right, and right inherits the parent's continuation. */
-                if(node.c0 >= 0) {
-                    escape[peer.offset + node.c0] = node.c1;
-                    escape[peer.offset + node.c1] = escape[i];
-                }
+            try {
+                static thread_local LETNativeCoverBuilder::Scratch scratch;
+                LETNativeCoverBuilder builder{scratch, cover.real, cover.integer, cover_capacity, peer};
+                builder.build_peer(r);
             }
+            catch(const std::bad_alloc &) {cover_oom = 1;}
         }
         if(cover_oom) {return let_native_decline(GpuLetDeclineCoverOom);}
     }
@@ -3949,7 +4054,7 @@ static int let_try_pack_native(int n_workers, int n_cover_dest, bool split_all,
         g_let_native_stage_s += output->stage_s;
         if(rc == 1) {g_let_native_ok++;}
         if(rc == 0) {let_native_decline(output->decline);}
-        printf("..LET Wave61B-v3 rc=%d build_ms=%.3f h2d_ms=%.3f seed_ms=%.3f bfs_ms=%.3f cert_ms=%.3f order_ms=%.3f enc_ms=%.3f d2h_ms=%.3f "
+        printf("..LET Wave61B-v4 rc=%d build_ms=%.3f h2d_ms=%.3f seed_ms=%.3f bfs_ms=%.3f cert_ms=%.3f order_ms=%.3f enc_ms=%.3f d2h_ms=%.3f "
                "cover_bytes=%zu levels=%d tasks=%d tests=%llu cert_tests=%llu replay_peers=%d hint=%d lazy=%d depth=%d topology=%d\n",
                rc, 1e3 * build_s, 1e3 * output->h2d_s, 1e3 * output->seed_s, 1e3 * output->bfs_s,
                1e3 * output->cert_s, 1e3 * output->order_s, 1e3 * output->encode_s,

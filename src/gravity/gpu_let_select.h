@@ -165,8 +165,8 @@ KOKKOS_INLINE_FUNCTION uint32_t gpu_let_reserve(uint32_t *cursor, unsigned count
 #endif
 }
 
-/* Field-major device cover. The host retains the CPU builders' shared
- * layout and the two original BVH partitions. Child indices are peer-local. */
+/* Field-major device view of the native spatial cover.
+ * Child and escape indices are peer-local. */
 struct GpuLetCoverViews : GpuLetCoverLayout {
     const double *real;
     const int *integer;
@@ -239,17 +239,16 @@ struct GpuLetFrontierSelect {
     }
 
     KOKKOS_INLINE_FUNCTION bool range_closed(const GpuLetPeerCover &peer, const LETSourceBounds &b,
-                                             GpuLetQueryStats &stats, bool stub = false,
-                                             bool certify_leaves = false) const
+                                             GpuLetQueryStats &stats, bool stub = false) const
     {
         if(peer.spatial_count <= 0) {return true;}
         if(peer.max_depth >= 62 || !gpu_let_bounds_enabled(in, b.max_len)) {return false;}
-        const int root = stub || peer.median_offset < 0 ? 0 : peer.median_offset;
-        for(int ci = root, budget = 16; ci >= 0; ) {
+        for(int ci = 0, budget = 16; ci >= 0; ) {
             if(--budget < 0) {return false;}
             const auto &c = stub ? peer.root : cover.node(peer.offset + ci);
             GpuLetBoundDistances dist;
-            if(!gpu_let_bound_distances(in, b, c, dist, root > 0 || certify_leaves)) {return false;}
+            /* Check the single-wrap limit for descendants of a materialized node. */
+            if(!gpu_let_bound_distances(in, b, c, dist, /*bound_cover_descendants=*/!stub)) {return false;}
             if(!gpu_let_bound_opens(in, stats, c, dist.lower, b.max_len, b.max_mass, b.max_soft, b.has_sink)) {
                 if(stub) {return true;}
                 ci = cover.field(GpuLetCoverViews::Escape, peer.offset + ci);
@@ -367,7 +366,7 @@ struct GpuLetFrontierSelect {
                 const double offset = fabs(q.com[d] - q.cen[d]);
                 b.half = offset < 1e50 ? gpu_let_max(b.half, offset) : DBL_MAX;
             }
-            if(!range_closed(peer, b, stats, false, true)) {
+            if(!range_closed(peer, b, stats)) {
                 const int parent = parent_node(task.parent_task) - in.node_base;
                 constexpr int max_cert_visits = 256;
                 int visits = 0;

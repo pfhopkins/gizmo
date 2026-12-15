@@ -70,7 +70,7 @@ enum {GpuLetRunLazy = 1, GpuLetRunRange = 2, GpuLetRunRootClosed = 4};
 struct GpuLetRun {int peer, begin, end, flags;};
 struct GpuLetPeerCover {
     LETCoverNode root;
-    int offset, spatial_count, median_offset, max_depth;
+    int offset, spatial_count, max_depth;
 };
 struct GpuLetSelection {int source, aux, sibling, nextnode;};
 struct GpuLetBucketOpeningMember {

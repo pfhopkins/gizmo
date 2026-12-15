@@ -1101,7 +1101,7 @@ extern "C" int gpu_let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *
             return 1;
         }
 
-        const size_t ncover = input.ncover;
+        const size_t ncover = input.ncover;  /* packed spatial trees, one per materialized peer */
         const size_t real_count = GpuLetCoverLayout::RealFields * ncover;
         const size_t int_count = GpuLetCoverLayout::IntFields * ncover;
         auto *d_top = buffers.alloc<GpuLetTopLeaf>(input.ntop, "let_native_top");
