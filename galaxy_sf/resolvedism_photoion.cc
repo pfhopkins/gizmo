@@ -94,13 +94,15 @@
  * every still-unfinalized ionizing star is allgathered, and a star may
  * finalize only if NO unfinalized star with a smaller identity (ID, child
  * number, generation) has an overlapping search sphere. The smallest star of each overlap cluster
- * finalizes and marks its cells; gated stars re-sweep next iteration, see
+ * finalizes and marks its cells; gated stars are not swept meanwhile and see
  * the claimed cells at zero cost, and the EXISTING budget-aware expansion
  * (>1% unspent budget in any pixel grows the sphere toward the
  * MaxPISearchRadius cap) pushes their unspent budget beyond the
  * neighbor's far edge. Deterministic (ID order + MPI-summed histograms,
- * independent of rank layout). The smallest unfinished ID never waits and
- * stops after PI_MAX_SEARCHES searches, so the loop ends. Single-star
+ * independent of rank layout). The smallest unfinished star never waits, and
+ * its search ends at the latest when the sphere has grown to the cap, so the
+ * loop ends. Passes are not limited: N stars that all overlap take N times
+ * the searches of one, each pass with its collectives. Single-star
  * behavior is unchanged (the gate never triggers without an overlapping
  * unfinalized neighbor).
  *
@@ -114,7 +116,7 @@
  * Convergence tolerance (relative, 2026-07-06 semantics preserved): a pixel
  * whose total cost inside the search sphere leaves <1% of its budget
  * unspent counts as converged; only pixels with >1% unspent budget drive
- * search-radius expansion (bounded by MaxPISearchRadius and PI_MAX_SEARCHES).
+ * search-radius expansion (up to MaxPISearchRadius, or the size of the domain without it).
  *
  * Uses the code_block_xchange framework for MPI-parallel tree walks. */
 
@@ -127,7 +129,7 @@
  * search sphere onto the front, so the effective front resolution is
  * ~1% of the front radius (plus in-bin linear interpolation). */
 #define PI_NBIN 64
-#define PI_MAX_SEARCHES 21 /* searches of one star, passes spent waiting not counted */
+#define PI_MAX_SEARCHES 300 /* of one star, guard only: each growth is at least x1.25 and ends at the cap, 50 of them give x7e4; at most two refinements */
 
 /* case B recombination coefficient at T=10^4 K [cm^3/s] */
 #define PI_ALPHA_B 2.6e-13
@@ -577,6 +579,8 @@ void resolvedism_photoionize(void)
      lz = boxSize_Z;
 #endif
      double r_box = sqrt(lx * lx + ly * ly + lz * lz); if(!(max_r > 0) || max_r > r_box) {max_r = r_box;}}
+#else
+    if(!(max_r > 0)) {max_r = sqrt(3.0) * DomainLen;} /* no cap given: a sphere that holds all gas */
 #endif
 
     /* Identify ALL ionizing stars (BUGFIX 2026-07-31: was active-only — see the
@@ -617,12 +621,13 @@ void resolvedism_photoionize(void)
     }
 
     /* Iterative driver. Per iteration:
-     *   sweep A (PIWalkMode=0): accumulate each unfinished star's per-pixel radial
-     *     cost histogram over ALL candidate cells (all ranks, order-free sum);
+     *   waiting rule: which unfinished stars are swept in this pass;
+     *   sweep A (PIWalkMode=0): accumulate their per-pixel radial cost
+     *     histograms over ALL candidate cells (all ranks, order-free sum);
      *   analysis: per pixel, find the radius where the cumulative cost crosses the
      *     pixel budget Q/NPIX (linear interpolation inside the crossing bin).
      *     - any pixel with >1% budget unspent inside the sphere -> expand the
-     *       sphere (bounded by MaxPISearchRadius cap and PI_MAX_SEARCHES) and re-sweep;
+     *       sphere (up to the cap) and sweep again;
      *     - all pixels crossed but deep inside the sphere -> shrink-refine once or
      *       twice for finer bins (this also defuses the inflated mean-density
      *       initial guess over an evacuated cavity);
@@ -632,7 +637,7 @@ void resolvedism_photoionize(void)
      * stars' histograms (Ionized==2 skip, at zero cost — same multi-star
      * bookkeeping as v1). */
     PRINT_STATUS(" ..photo-ionizing gas around single stars");
-    int iter = 0, nstopped = 0, nstopped_tot = 0; std::vector<char> pi_searches(NumPart, 0); /* growth and refinement also take passes: the limit counts per star */
+    int iter = 0, nstopped = 0, nstopped_tot = 0; std::vector<short> pi_searches(NumPart, 0);
     int incomplete_total = 0;
     do {
         /* --- v4 serialization gather: (identity, pos, R) of every still-unfinalized
@@ -677,8 +682,8 @@ void resolvedism_photoionize(void)
             if(PISlot[i] < 0 || pi_final[i]) continue;
             /* v4 finalize-order gate: defer this star if any still-unfinalized
              * star with a SMALLER identity has an overlapping search sphere — that
-             * star finalizes and claims its cells first; we re-sweep next
-             * iteration with those cells at zero cost (line ~315 skip) and the
+             * star finalizes and claims its cells first; this one is swept once
+             * its turn comes, with those cells at zero cost (Ionized == 2), and the
              * budget-aware expansion below redeploys the freed budget outward. */
             if(npi_unfin_glob > 1) {
                 int m, gated = 0;
@@ -797,7 +802,11 @@ void resolvedism_photoionize(void)
         iter++;
     } while(incomplete_total > 0);
     MPI_Reduce(&nstopped, &nstopped_tot, 1, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
-    if(ThisTask == 0 && nstopped_tot > 0) {printf("WARNING: RESOLVEDISM PI: %d of %d stars stopped after %d searches with photons left\n", nstopped_tot, nslots_tot, PI_MAX_SEARCHES);}
+    static long long nstopped_sum = 0; nstopped_sum += nstopped_tot; /* since the last status step */
+    if(All.HighestActiveTimeBin == All.HighestOccupiedTimeBin) {
+        if(ThisTask == 0 && nstopped_sum > 0) {printf("WARNING: RESOLVEDISM PI: stars stopped after %d searches with photons left: %lld since the last status step\n", PI_MAX_SEARCHES, nstopped_sum);}
+        nstopped_sum = 0;
+    }
 
     ActiveParticleList.resize(pi_saved_n_active); /* unsplice */
 
