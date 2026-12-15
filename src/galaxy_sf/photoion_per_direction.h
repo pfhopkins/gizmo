@@ -70,6 +70,7 @@ struct PiHistSpec {
     static constexpr WritePattern  write_pattern   = WritePattern::ActiveReduceOnly;
     static constexpr SidxCacheKind sidx_cache_kind = SidxCacheKind::GasOnly;
     static constexpr bool needs_live_neighbours = true; /* only to be evaluated where the cell lives (its current density); the kernel changes no state */
+    static constexpr ModeAPairAssignment mode_a_pair_assignment = ModeAPairAssignment::RowSerial; /* live neighbours: never runs in Mode A; a compiled team reduction would hold 4 accumulators in CUDA's 48 kB of static shared memory */
     static constexpr bool uses_ghost_writeback = false, uses_ghost_write_detector = false;
     using CallScalars = PiCallScalars; using ActiveData = PiActiveState; using NeighborData = PiNeighborData; using DeviceContext = PiDeviceContext;
     using AccumData = PiHistOut; using ScatterData = NoScatter; using IdentityFields = NoIdentity; using IterControl = NotIterative;
@@ -109,6 +110,7 @@ struct PiHistSpec {
         out.cost[b] = pi_sat_add(out.cost[b], iu); if(r < out.rmin[b]) {out.rmin[b] = r;}
     }
 };
+static_assert(nlr_mode_a_pair_policy<PiHistSpec>() == ModeAPairAssignment::RowSerial || 4 * sizeof(PiHistOut) + 16 <= 49152, "CUDA team reduction: 4 accumulators and 16 bytes must fit into 48 kB");
 struct PiMarkSpec : PiHistSpec {
     static constexpr const char *loop_name = "photoion_per_direction_mark";
     static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::EpsilonAtomic; /* writes the mark by an integer maximum */
