@@ -66,7 +66,7 @@ static PiSourceIn pi_source_in(const pi_src& s)
     return x;
 }
 template <typename Spec>
-static void pi_run(const std::vector<int>& list, const std::vector<PiSourceIn>& in, PiHistOut *hist, PiLedgerOut *ledger)
+static void pi_run(std::vector<int>& list, const std::vector<PiSourceIn>& in, PiHistOut *hist, PiLedgerOut *ledger)
 {
     typename Spec::Aux aux = {in.empty() ? nullptr : in.data(), hist, ledger};
     neighbor_loop_args args = nlr_default_args();
