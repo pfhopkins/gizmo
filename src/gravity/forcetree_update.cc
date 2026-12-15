@@ -761,6 +761,15 @@ static inline void list_pending_topnode(int no)
     }
 }
 
+void gravity_publish_motion_leaves(const int *top, int count, bool changed)
+{
+    if(count) {
+        pending_topnodes_ensure();
+        for(int k = 0; k < count; ++k) {list_pending_topnode(top[k]);}
+    }
+    if(changed) {mode_b_tree_note_bound_change();}
+}
+
 static int raise_chain_motion_bound(int i, int stop_at_bounded)
 {
     const MyFloat vmax = (MyFloat) particle_motion_speed_bound(i, P, CellP);
@@ -1588,6 +1597,8 @@ static void force_update_hmax_local_host(const ModeBTopleafMap **topleaf_map_out
    * ADAPTIVE_GRAVSOFT_FORALL ones. Scalar Extnodes[no].hmax retains its legacy
    * semantics; it is only grown for the AGS-tracked path below. */
   const int n_act_hmax = (int) ActiveParticleList.size();
+  OTH_HOST_ACQ_IF(n_act_hmax > 0);
+  OTH_HOT_DEP_IF(n_act_hmax > 0);
   /* With a lazy host tree, keep the two ancestor walks on the host and fetch
    * the radii in one pass over the HBM particles. */
   std::unique_ptr<GpuHmaxParticle[]> staged_particles;
@@ -1780,41 +1791,15 @@ static void force_update_hmax_local_host(const ModeBTopleafMap **topleaf_map_out
   }
 }
 
-/* The local part of force_update_hmax on the device (gpu_force_update_hmax_local), with the source-reach-map test on
- * the host over the records the device wrote: the test reads only the map and the record (never P[] or a node), and it
- * runs for every member, since a member can outgrow the map's radius for it without raising any node's band (another
- * member already holds a larger one).  0 = done; 1 = not taken, nothing changed. */
+/* Native hmax returns changed node IDs, including leaves whose reach went stale. */
 static int force_update_hmax_local_device(const ModeBTopleafMap **topleaf_map_out)
 {
-  const ModeBTopleafMap &topleaf_map = mode_b_topleaf_map_current();   /* also brings the source-reach map to now */
-  *topleaf_map_out = &topleaf_map;
-  const int test_members = source_reach_map_tests_members();
-  std::vector<struct gpu_hmax_reach_record> records;
-  if(test_members)
-  {
-    try {records.resize(ActiveParticleList.size());}
-    catch(const std::bad_alloc &) {return 1;}
-  }
-  if(gpu_force_update_hmax_local(test_members ? records.data() : NULL) != 0) {return 1;}
-  const long long n_records = (long long) records.size();
-  const int record_chunk = gizmo_omp_particle_chunk(n_records);
-  if(n_records == 0) {return 0;}
-  #pragma omp parallel for schedule(dynamic, record_chunk) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_records))
-  for(long long idx = 0; idx < n_records; idx++)
-  {
-    const struct gpu_hmax_reach_record &r = records[idx];
-    if(!r.valid || source_reach_map_member_covered(ActiveParticleList[idx], r.reach, r.growth)) {continue;}
-    if(r.leaf_node >= 0 && source_reach_map_mark_stale(topleaf_map.topleaf_of(r.leaf_node, All.TreeNodeIndexBase)))
-    {
-      #pragma omp critical(DomainListAppendHmax)
-      {
-        if(Extnodes[r.leaf_node].Flag != GlobFlag && DomainNumChanged < NTopleaves)
-        {
-          Extnodes[r.leaf_node].Flag = GlobFlag;
-          DomainList[DomainNumChanged++] = r.leaf_node;
-        }
-      }
-    }
+  const ModeBTopleafMap &map = mode_b_topleaf_map_current();
+  *topleaf_map_out = &map;
+  if(gpu_force_update_hmax_local() != 0) {return 1;}
+  for(int k = 0; k < DomainNumChanged; ++k) {
+      const int no = DomainList[k];
+      if(gpu_force_hmax_reach_changed(no)) {source_reach_map_mark_stale(map.topleaf_of(no, All.TreeNodeIndexBase));}
   }
   return 0;
 }

@@ -1,3 +1,4 @@
+#include "../../system/gpu_particles_arena.h"
 #include <mpi.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -178,7 +179,9 @@ void subfind_process_group_collectively(int num)
     if(ThisTask == 0) {printf("domain_Decomposition() took %g sec  (presently allocated=%g MB)\n", timediff(t0, t1), AllocatedBytes / (1024.0 * 1024.0));}
     
     for(i = 0; i < NumPart; i++) {P[i].origindex = i;}
+    particle_arena::layout_drain("subfind_compare_P_GrNrGrNr");
     qsort(P, NumPart, sizeof(struct particle_data), subfind_compare_P_GrNrGrNr);
+    particle_arena::layout_changed("subfind_compare_P_GrNrGrNr");
     /* now we have the particles of the group at the beginning, but fluid cells are not aligned.  They can however be accessed via CellP[P[i].origindex] */
     for(i = 0, NumPartGroup = 0; i < NumPart; i++) {if(P[i].GrNr == GrNr) {NumPartGroup++;}}
     
@@ -404,7 +407,9 @@ void subfind_process_group_collectively(int num)
             printf("independent subhalos are assembled on individual CPUs for unbinding (%g sec, (presently allocated=%g MB)\n",timediff(t0, t1), AllocatedBytes / (1024.0 * 1024.0));
             fflush(stdout);
         }
+        particle_arena::layout_drain("subfind_compare_P_submark");
         qsort(P, NumPart, sizeof(struct particle_data), subfind_compare_P_submark);    /* groups particles of the same canidate together */
+        particle_arena::layout_changed("subfind_compare_P_submark");
         MPI_Barrier(MPI_COMM_WORLD);
         t0 = my_second();
         subfind_unbind_independent_ones(count_cand);
@@ -423,7 +428,9 @@ void subfind_process_group_collectively(int num)
         if(ThisTask == 0) {printf("particles have returned to their original processor (%g sec, presently allocated %g MB)\n", timediff(t0, t1), AllocatedBytes / (1024.0 * 1024.0));}
         
         /* reestablish the original order */
+        particle_arena::layout_drain("subfind_compare_P_GrNrGrNr");
         qsort(P, NumPart, sizeof(struct particle_data), subfind_compare_P_GrNrGrNr);
+        particle_arena::layout_changed("subfind_compare_P_GrNrGrNr");
         /* now mark the bound particles */
         for(i = 0; i < NumPartGroup; i++) {if(P[i].submark >= 0 && P[i].submark < nsubs) {Tail[i] = P[i].submark;}} /* we use this to flag bound parts of substructures */
         for(i = 0; i < count_cand; i++) {if(candidates[i].parent == 0) {candidates[i].parent = -1;}}
@@ -672,7 +679,9 @@ void subfind_process_group_collectively(int num)
     force_treefree();
     domain_free();
     domain_allocate_trick();
+    particle_arena::layout_drain("subfind_compare_P_origindex");
     qsort(P, NumPart, sizeof(struct particle_data), subfind_compare_P_origindex);    /* reorder them such that the gas particles match again */
+    particle_arena::layout_changed("subfind_compare_P_origindex");
     for(i = 0; i < NumPart; i++) {if(P[i].origindex != i) {endrun(7777);}}
     /* per-rank reorder-integrity check is now soft; the loop completes on every rank, so drain here
        (all-rank) before returning to the driver's next collective group iteration. */

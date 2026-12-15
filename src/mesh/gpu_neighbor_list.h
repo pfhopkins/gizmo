@@ -144,6 +144,7 @@ void gpu_step_sidx_invalidate(void);
 /* The kept gas index follows its members' velocities: particles idx[0..n) just
  * had their velocity changed (host indices; non-members are skipped).  Called
  * after the kick of the active set and from gizmo_motion_bound_raise. */
+void gpu_step_sidx_raise_motion_device(const int *ids, int n);
 void gpu_step_sidx_raise_motion(const int *idx, int n);
 
 /* Full invalidate: free SIDXes so the next gpu_ngb_list_build does a
@@ -195,6 +196,7 @@ extern "C" {
  * past a few million particles rebuilds the segment instead).  The device leaf mirror below
  * takes the position from the same mark.  The imported segment needs no marks: an imported
  * particle's radius does not change while it is imported. */
+void gizmo_note_device_geometry_write();
 void gizmo_mark_kernel_radius_dirty_indices(const int *indices, int n);
 void gizmo_mark_kernel_radius_dirty_range(int start, int end);
 /* Only the radius changed; the position did not (a converged density, a radius initialised). */

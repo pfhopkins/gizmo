@@ -43,6 +43,7 @@ struct dm_cooling_tables_t DMCoolTables = {-1.0, 9.0, 0, nullptr, nullptr, nullp
 #include "../declarations/gpu_error_check.h"
 #include "../declarations/gpu_dispatch_templates.h"
 #include "../system/gpu_particles_arena.h"
+#include "../mesh/source_reach_map.h"
 GIZMO_GPU_FUNCTION double sigmoid_sqrt(double x); /* forward decl; defined inline in proto.h */
 GIZMO_GPU_FUNCTION double ThermalProperties(double u, double rho, int target, double *mu_guess, double *ne_guess, double *nH0_guess, double *nHp_guess, struct particle_data *pp, struct gas_cell_data *cell);
 /* Forward decls for symbols called by eos_functions.h / rt_functions.h under
@@ -5156,9 +5157,15 @@ void gizmo_kokkos_finalize(void)
     gpu_leaf_mirror_release();
     gpu_morton_release();
     gpu_peano_walk_release();
+    particle_arena::layout_drain("gizmo_kokkos_finalize");
+    if(NextInTimeBin) {gizmo_gpu_free_shared(NextInTimeBin); NextInTimeBin = nullptr;}
+    if(PrevInTimeBin) {gizmo_gpu_free_shared(PrevInTimeBin); PrevInTimeBin = nullptr;}
     particle_staging_pool_release();
     gpu_drift_workspace_release();
     gpu_force_update_release();
+    gpu_timestep_release();
+    gpu_step_motion_bound_release();
+    source_reach_map_release();
     domain_sumcost_release();
 #ifdef TRANSPORT_SUBCYCLE
     extern void transport_substep_kick_hbm_release_all(void);

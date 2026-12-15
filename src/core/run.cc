@@ -10,6 +10,7 @@
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../system/gpu_particles_arena.h"
 #include "../system/mpi_allgatherv_chunked.h"
 #include "../core/transport_subcycle.h"   /* the sub-step count and the sub-step loop's stride */
 #include "../gravity/gpu_gravity_tree.h"   /* gpu_gravity_tree_mark_born_current */
@@ -219,6 +220,7 @@ void run(void)
 
         set_non_standard_physics_for_current_time();
 
+        step_materialize_active(); /* legacy gravity, density and source consumers share this mirror */
         compute_grav_accelerations();	/* compute gravitational accelerations for synchronous particles */
 
 #ifdef TRANSPORT_SUBCYCLE
@@ -381,15 +383,37 @@ void run(void)
         /* The kept neighbour index follows the kicked velocities before anything drifts on them. Every
            velocity change since the last kick -- the second half-kick and the end-of-step writers (winds,
            cooling back-reaction, sink drag) -- was to these same synchronous particles. */
-        gpu_step_sidx_raise_motion(ActiveParticleList.data(), (int)ActiveParticleList.size());
-        /* The steps just assigned froze new dilation factors, which set how fast these particles' kernel lengths
-           now grow; the tree's nodes take that before anything drifts on it. */
-        gravity_note_radius_growth_rates(ActiveParticleList.data(), (int)ActiveParticleList.size());
-        {   /* and the particles a wake-up set moving differently (the gravity tree's bounds as well) */
-            const int *woken = NULL;
-            const int n_woken = particles_woken_last(&woken);
-            gizmo_motion_bound_raise(woken, n_woken);
-            gravity_note_radius_growth_rates(woken, n_woken);
+        const int active_count = int(ActiveParticleList.size());
+        const int *active_dev = active_count ? step_active_device_ids() : nullptr;
+        if(active_dev) {gpu_step_sidx_raise_motion_device(active_dev, active_count);}
+        else {gpu_step_sidx_raise_motion(ActiveParticleList.data(), active_count);}
+        if(!gpu_step_raise_tree_bounds(active_dev, active_count, false)) {
+            gravity_note_radius_growth_rates(ActiveParticleList.data(), active_count);
+        }
+        {
+            int count = 0;
+            const int *device_woken = step_woken_device_ids(&count);
+            if(device_woken) {
+                gpu_step_sidx_raise_motion_device(device_woken, count);
+                if(!gpu_step_raise_tree_bounds(device_woken, count, true)) {
+                    try {
+                        std::vector<int> woken(count);
+                        if(gizmo_gpu_copy_from_device_staged(woken.data(), device_woken, size_t(count) * sizeof(int))) {
+                            OTH_HOST_ACQ_IF(true);
+                            OTH_HOT_DEP_IF(true);
+                            gravity_note_motion_bound(woken.data(), count);
+                            gravity_note_radius_growth_rates(woken.data(), count);
+                        }
+                    } catch(const std::bad_alloc &) {
+                        gizmo_request_controlled_stop(7726, "woken list needed by host tree could not be allocated", __FILE__, __LINE__, __FUNCTION__);
+                    }
+                }
+            } else {
+                const int *woken = nullptr;
+                count = particles_woken_last(&woken);
+                gizmo_motion_bound_raise(woken, count);
+                gravity_note_radius_growth_rates(woken, count);
+            }
         }
         /* Every bound raised this step reaches the other ranks' copies of the top-level tree here, before
            anything drifts on it: a copy drifted past this time under its old bound would stay too narrow for
@@ -555,6 +579,7 @@ void run(void)
            drain the request here instead of carrying a broken tree into the force computation. */
         gizmo_exit_bad_stop_if_requested("run:after_tree_update");
 
+        step_materialize_active(); /* legacy gravity, density and source consumers share this mirror */
         compute_grav_accelerations();	/* compute gravitational accelerations for synchronous particles */
 
 #ifdef DM_DISPERSION_LOOP_ACTIVE
@@ -1171,6 +1196,8 @@ void find_next_sync_point_and_drift(void)
   /* move the new set of active/synchronized particles. Note: We do not yet call make_list_of_active_particles(), since we
    * may still need to old list in the dynamic tree update */
   /* drift_particle modifies KernelRadius — batch-mark h-dirty for SIDX. */
+  if(step_drift_candidates(All.Ti_Current)) {return;}
+  step_sync_legacy_timebin_links();
   std::vector<int> _drift_marked;
   /* Collect the active particles first, then drift them.  drift_particle reads and
    * writes only its own particle's entries, so the two passes do exactly what the
@@ -1191,39 +1218,10 @@ void find_next_sync_point_and_drift(void)
 
 void make_list_of_active_particles(void)
 {
+    if(step_publish_active()) {return;}
+    step_sync_legacy_timebin_links();
+    step_invalidate_active();
     ActiveParticleList.clear();
-    long long n_cand_est = 0;
-    for(int n = 0; n < TIMEBINS; n++) {
-        if(TimeBinActive[n]) {n_cand_est += TimeBinCount[n];}
-    }
-    if(gpu_domain_takes(n_cand_est))
-    {
-        std::vector<int> cand;
-        std::vector<unsigned char> keep;
-        bool ok = true;
-        try {
-            cand.reserve((size_t) n_cand_est);
-            for(int n = 0; n < TIMEBINS; n++)
-            {
-                if(TimeBinActive[n])
-                {
-                    for(int i = FirstInTimeBin[n]; i >= 0; i = NextInTimeBin[i]) {cand.push_back(i);}
-                }
-            }
-            keep.resize(cand.size());
-        } catch(const std::bad_alloc &) {
-            ok = false;
-        }
-        if(ok && gpu_domain_filter_positive_mass(cand.data(), (int) cand.size(), keep.data()))
-        {
-            ActiveParticleList.reserve(cand.size());
-            for(size_t k = 0; k < cand.size(); k++)
-            {
-                if(keep[k]) {ActiveParticleList.push_back(cand[k]);}
-            }
-            return;
-        }
-    }
     for(int n = 0; n < TIMEBINS; n++)
     {
         if(TimeBinActive[n])
@@ -1564,28 +1562,53 @@ void write_cpu_log(void)
   previous_active = GlobNumForceUpdate;
   const bool report = ++intervals > 0 && intervals % 100 == 0;
   const bool report_split = report && oth_split_enabled;
-  double local[CPU_PARTS + 2 + OTH_SPLIT_FIELDS], maxima[CPU_PARTS + 2 + OTH_SPLIT_FIELDS],
-         sums[CPU_PARTS + 2 + OTH_SPLIT_FIELDS];
+  constexpr int hot = CPU_PARTS + 2, hot_dep = hot + 1, lease = hot_dep + 1;
+  constexpr int debt = lease + 9, publish = debt + 2, split = publish + 2;
+  constexpr int mem = split + OTH_SPLIT_FIELDS;
+  double local[mem + 2], maxima[mem + 2], sums[mem + 2];
   memcpy(local, CPU_Step, sizeof(CPU_Step));
   local[CPU_PARTS] = oth_dep_depth;
   local[CPU_PARTS + 1] = oth_host_acq;
-  oth_dep_depth = oth_host_acq = 0;
-  if(report_split) {memcpy(local + CPU_PARTS + 2, oth_split_totals, sizeof(oth_split_totals));}
-  const int count = CPU_PARTS + 2 + (report_split ? OTH_SPLIT_FIELDS : 0);
+  local[hot] = oth_host_acq_hot;
+  local[hot_dep] = oth_dep_depth_hot;
+  memcpy(local + publish, oth_host_publish, sizeof(oth_host_publish));
+  memcpy(local + lease, oth_host_lease, sizeof(oth_host_lease));
+  memcpy(local + debt, oth_active_list_debt, sizeof(oth_active_list_debt));
+  oth_dep_depth = oth_host_acq = oth_host_acq_hot = oth_dep_depth_hot = 0;
+  memset(oth_host_publish, 0, sizeof(oth_host_publish));
+  memset(oth_host_lease, 0, sizeof(oth_host_lease));
+  memset(oth_active_list_debt, 0, sizeof(oth_active_list_debt));
+  if(report_split) {memcpy(local + split, oth_split_totals, sizeof(oth_split_totals));}
+  const int count = split + (report_split ? OTH_SPLIT_FIELDS : 0);
   MPI_Reduce(local, sums, count, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
-  if(report) {oth_mem_peaks(&local[CPU_PARTS], &local[CPU_PARTS + 1]);}
-  MPI_Reduce(local, maxima, (report ? count : CPU_PARTS), MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+  MPI_Reduce(local, maxima, count, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+  if(report) {
+      oth_mem_peaks(&local[mem], &local[mem + 1]);
+      MPI_Reduce(local + mem, maxima + mem, 2, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+  }
   if(ThisTask == 0) {
       memcpy(max_CPU_Step, maxima, sizeof(max_CPU_Step));
       memcpy(avg_CPU_Step, sums, sizeof(avg_CPU_Step));
       static double dep_total, host_total;
-      static struct {long long steps; double dep, host;} bins[4];
+      static struct {
+          long long steps;
+          double dep, host, hot, hot_max, dep_hot, dep_hot_max, debt_calls, debt_rows, leases[9], published[2];
+      } bins[4];
       if(intervals > 0) {
           const double dep = sums[CPU_PARTS] / NTask, host = sums[CPU_PARTS + 1] / NTask;
           const int bin = step_active <= 256 ? 0 : step_active <= 4096 ? 1 : step_active <= 65536 ? 2 : 3;
           ++bins[bin].steps;
           bins[bin].dep += dep;
           bins[bin].host += host;
+          bins[bin].hot += sums[hot] / NTask;
+          bins[bin].dep_hot += sums[hot_dep] / NTask;
+          bins[bin].dep_hot_max = DMAX(bins[bin].dep_hot_max, maxima[hot_dep]);
+          bins[bin].published[0] += sums[publish];
+          bins[bin].published[1] += sums[publish + 1];
+          bins[bin].hot_max = DMAX(bins[bin].hot_max, maxima[hot]);
+          bins[bin].debt_calls += sums[debt];
+          bins[bin].debt_rows += sums[debt + 1];
+          for(int k = 0; k < 9; ++k) {bins[bin].leases[k] += sums[lease + k];}
           dep_total += dep;
           host_total += host;
           fprintf(FdCPU, "..oth_step step=%lld nactive=%lld dep_depth=%.2f host_acq=%.2f cum_dep_depth=%.2f cum_host_acq=%.2f\n",
@@ -1594,19 +1617,33 @@ void write_cpu_log(void)
       if(report) {
           static const char *bin_name[] = {"tiny", "small", "med", "large"};
           printf("..oth_burndown intervals=%lld kokkos_hbm_peak_MiB=%.3f kokkos_pinned_peak_MiB=%.3f [steps,dep_depth/step,host_acq/step]",
-                 intervals, maxima[CPU_PARTS] / 1048576., maxima[CPU_PARTS + 1] / 1048576.);
+                 intervals, maxima[mem] / 1048576., maxima[mem + 1] / 1048576.);
           for(int b = 0; b < 4; b++) {
               const auto &bin = bins[b];
               printf(" %s=%lld,%.2f,%.2f", bin_name[b], bin.steps,
                      bin.steps ? bin.dep / bin.steps : 0., bin.steps ? bin.host / bin.steps : 0.);
           }
           printf("\n");
+          const char *use[] = {"legacy", "module", "cold"};
+          for(int b = 0; b < 4; ++b) {
+              const auto &bin = bins[b];
+              if(!bin.steps) {continue;}
+              printf("..oth_authority bin=%s host_acq_hot_mean=%.3f host_acq_hot_max=%.0f dep_depth_hot_mean=%.3f dep_depth_hot_max=%.0f A3_gravity_active_list_calls=%.0f A3_gravity_active_list_rows=%.0f published_rows=%.0f published_bytes=%.0f",
+                     bin_name[b], bin.hot / bin.steps, bin.hot_max, bin.dep_hot / bin.steps, bin.dep_hot_max,
+                     bin.debt_calls, bin.debt_rows, bin.published[0], bin.published[1]);
+              for(int g = 0; g < 3; ++g) {
+                  printf(" %s_lease[calls,rows,bytes]=%.0f,%.0f,%.0f", use[g],
+                         bin.leases[3*g], bin.leases[3*g+1], bin.leases[3*g+2]);
+              }
+              printf("\n");
+          }
       }
+      if(report) {particle_arena::report_host_leases();}
       if(report_split) {
           static const char *boundary[] = {"tsub_ghost", "gi_corridor", "density", "treebuild", "domain", "cooling"};
           printf("..oth_barrier_split intervals=%lld [skew_s(max/mean),comm_s(max/mean)]", intervals);
           for(int b = 0; b < OTH_SPLIT_COUNT; b++) {
-              const int s = CPU_PARTS + 2 + 2 * b;
+              const int s = split + 2 * b;
               printf(" %s=%.6f/%.6f,%.6f/%.6f", boundary[b],
                      maxima[s], sums[s] / NTask, maxima[s+1], sums[s+1] / NTask);
           }

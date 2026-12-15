@@ -89,6 +89,22 @@ void drift_extra_physics_P(int i, integertime tstart, integertime tend, double d
 }
 
 
+// These call boundaries keep the active-step kernels' live ranges separate from
+// the EOS and transport solvers. Both routes invoke the same physics bodies.
+static GIZMO_GPU_FUNCTION __attribute__((noinline, unused)) void drift_active_extra_physics(
+    int i, integertime start, integertime end, double dt, particle_data *p, gas_cell_data *cell)
+{
+    drift_extra_physics_P(i, start, end, dt, p, cell);
+}
+
+static GIZMO_GPU_FUNCTION __attribute__((noinline, unused)) void drift_active_eos(
+    int i, particle_data *p, gas_cell_data *cell, const EosTableView *tables)
+{
+    set_eos_pressure_impl(i, p, cell, tables);
+}
+
+
+template<bool ActiveStep = false>
 KOKKOS_INLINE_FUNCTION
 void drift_particle_impl(int i, integertime time1, struct particle_data *pp,
                          struct gas_cell_data *cell, const struct DriftKickTableView *tables,
@@ -250,9 +266,13 @@ void drift_particle_impl(int i, integertime time1, struct particle_data *pp,
             if(1 & ADAPTIVE_GRAVSOFT_FORALL) {pp[i].AGS_KernelRadius = pp[i].KernelRadius;} /* gas is AGS-active, so needs to be set here to match updated KernelRadius */
 #endif
 #endif
-            drift_extra_physics_P(i, time0, time1, dt_entr, pp, cell);
-
-            set_eos_pressure_impl(i, pp, cell, eos_tables);
+            if constexpr (ActiveStep) {
+                drift_active_extra_physics(i, time0, time1, dt_entr, pp, cell);
+                drift_active_eos(i, pp, cell, eos_tables);
+            } else {
+                drift_extra_physics_P(i, time0, time1, dt_entr, pp, cell);
+                set_eos_pressure_impl(i, pp, cell, eos_tables);
+            }
 #ifdef ELASTIC_STATE_DEPENDENT_STRENGTH
             elastic_project_after_eos_P(i, cell, STATE_COPY_PREDICTED); /* the accepted predicted state: as refresh_eos_and_project on the host */
 #endif

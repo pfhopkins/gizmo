@@ -1,3 +1,4 @@
+#include "../system/gpu_particles_arena.h"
 #include <mpi.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -63,6 +64,7 @@ static int compare_Aux_OriginTask_OriginIndex(const void *a, const void *b)
 void parallel_sort_special_P_GrNr_ID(void)
 {
   if(ghost_require_no_live_pool_for_layout_change("parallel_sort_special_P_GrNr_ID")) {return;}
+  particle_arena::layout_drain("parallel_sort_special_P_GrNr_ID");
   int i, j, Nimport, ngrp, sendTask, recvTask;
 
   Aux = (struct aux_data *) mymalloc("Aux", NumPart * sizeof(struct aux_data));
@@ -145,6 +147,7 @@ void parallel_sort_special_P_GrNr_ID(void)
 
 
   qsort(P, NumPart, sizeof(struct particle_data), io_compare_P_GrNr_ID);
+  particle_arena::layout_changed("parallel_sort_special_P_GrNr_ID");
   wakeup_sidecar_invalidate();   /* P[] redistributed + reordered in place → rebuild WakeupDirty from P[] next scan */
 
 

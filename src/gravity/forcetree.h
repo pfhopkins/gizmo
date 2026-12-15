@@ -181,6 +181,9 @@ void gravity_note_inserted_motion_bound(int i);
 /* Raise the kernel-length growth rate (divVmax) of every node above each of idx[0..n) to the member's
  * particle_radius_growth_rate, for particles whose dilation factor was just frozen anew; the top-level
  * nodes reached ride the same flush.  Does nothing without USE_TIMESTEP_DILATION_FOR_ZOOMS. */
+void gravity_publish_motion_leaves(const int *top, int count, bool changed);
+bool gpu_step_raise_tree_bounds(const int *ids, int count, bool raise_velocity);
+void gpu_step_motion_bound_release();
 void gravity_note_radius_growth_rates(const int *idx, int n);
 /* Widen every node box above each of idx[0..n), relocated discontinuously in the standing tree (inserted, or a
  * sink re-centred on its accreted mass or moved toward its potential minimum), to hold it; the top-level boxes widened ride the same flush. */

@@ -736,7 +736,7 @@ let_build_attempt:
         gpu_fin_s += timediff(t_gpu_fin, my_second());
         const double t_aos_hmax = my_second();
         if(!gizmo_controlled_stop_local_reason()) {
-            OTH_HOST_ACQ_IF(Numnodestree > 0);
+            OTH_RAW_HOST_ACQ_IF(Numnodestree > 0);
             const int hpt_ok = (gpu_refresh_hmax_per_type_soa_device_only(Numnodestree, /*complete=*/0) == 0) ? 1 : 0;
             if(gpu_tree_writeback_all_to_aos_staged(Numnodestree, hpt_ok, /*complete=*/0) == 0) {
                 if(!hpt_ok) {force_refresh_hmax_per_type(Numnodestree, /*skip_internal_topnodes=*/1);}
@@ -767,7 +767,7 @@ let_build_attempt:
         if(!gizmo_controlled_stop_local_reason() && gpu_leaf_chain_materialize() != 0) {endrun(90000079);}
         gpu_fin_s += timediff(t_gpu_fin, my_second());
         const double t_aos_hmax = my_second();
-        OTH_HOST_ACQ_IF(Numnodestree > 0 && !gizmo_controlled_stop_local_reason());
+        OTH_RAW_HOST_ACQ_IF(Numnodestree > 0 && !gizmo_controlled_stop_local_reason());
         if(!gizmo_controlled_stop_local_reason() && gpu_topology_writeback_d_to_aos(Numnodestree) != 0) {endrun(90000070);}
         /* Mode B: GPU moment refresh writes scalar hmax but not per-type bands;
          * re-seed those host-side now. MUST run AFTER gpu_topology_writeback_d_to_aos

@@ -97,7 +97,8 @@ struct TopTreeWalkNode {
 std::vector<float> g_top_enclose;                        /* per top-level node: half side of a cube on its centre holding every leaf below at the build */
 std::vector<TopTreeWalkNode> g_top_walk;                 /* host-RAM snapshot of replicated top-level tree for build_own_lists() */
 std::vector<SourceReachEntry> g_recv;                   /* lists for this rank's leaves U, sorted by (U, T) */
-std::vector<float> g_covered;                            /* per particle slot: its radius at the build, rounded down; -1 = not a member then */
+float *g_covered = nullptr;  /* shared build radius by particle slot, -1 for slots absent at build */
+int g_covered_count = 0;
 std::vector<OwnLeaf> g_own;                              /* sorted by leaf */
 std::vector<int> g_leaf_to_own_slot;                     /* O(1) map leaf -> index in g_own (-1 if not owned) */
 const ModeBTopleafMap *g_map = nullptr;
@@ -850,7 +851,8 @@ void release_all(void)
     std::vector<SourceReachEntry>().swap(g_recv);
     std::vector<OwnLeaf>().swap(g_own);
     std::vector<int>().swap(g_leaf_to_own_slot);
-    std::vector<float>().swap(g_covered);
+    if(g_covered) {gizmo_gpu_free_shared(g_covered); g_covered = nullptr;}
+    g_covered_count = 0;
     std::vector<float>().swap(g_widen_allowed);
     std::vector<float>().swap(g_growth_allowed);
     std::vector<unsigned char>().swap(g_stale);
@@ -917,7 +919,12 @@ void build_now(int usable)
         g_stale.assign(NTopleaves, 0);
         __atomic_store_n(&g_stale_count, 0, __ATOMIC_RELAXED);
         const int n_cov = (All.TreeParticleSlots > 0) ? All.TreeParticleSlots : 0;
-        g_covered.resize((size_t) n_cov);
+        if(n_cov != g_covered_count) {
+            if(g_covered) {gizmo_gpu_free_shared(g_covered);}
+            g_covered = n_cov ? static_cast<float *>(gizmo_gpu_alloc_shared(size_t(n_cov) * sizeof(float), "source_reach_coverage")) : nullptr;
+            g_covered_count = g_covered ? n_cov : 0;
+            if(n_cov && !g_covered) {throw std::bad_alloc();}
+        }
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(n_cov >= 8192)
 #endif
@@ -1907,7 +1914,7 @@ int source_reach_map_tests_members(void)
 int source_reach_map_member_covered(int i, double reach, double growth_rate)
 {
     if(!source_reach_map_tests_members()) {return 1;}   /* nothing will rely on the map before it is rebuilt */
-    if(i < 0 || i >= (int) g_covered.size()) {return 0;}
+    if(i < 0 || i >= g_covered_count) {return 0;}
     const double covered = (double) g_covered[i];
     if(!(covered >= 0)) {return 0;}   /* not a member at the build */
     if(reach <= covered) {return 1;}
@@ -1919,11 +1926,20 @@ int source_reach_map_member_covered(int i, double reach, double growth_rate)
 
 void source_reach_map_swap_slots(int i, int j)
 {
-    if(i < 0 || j < 0 || i >= (int) g_covered.size() || j >= (int) g_covered.size()) {return;}
+    if(i < 0 || j < 0 || i >= g_covered_count || j >= g_covered_count) {return;}
     const float c = g_covered[i]; g_covered[i] = g_covered[j]; g_covered[j] = c;
 }
 
 void source_reach_map_clear_slot(int i)
 {
-    if(i >= 0 && i < (int) g_covered.size()) {g_covered[i] = -1.0f;}
+    if(i >= 0 && i < g_covered_count) {g_covered[i] = -1.0f;}
 }
+
+
+SourceReachCoverage source_reach_map_coverage()
+{
+    return source_reach_map_tests_members()
+        ? SourceReachCoverage{g_covered, g_covered_count, g_now_drift} : SourceReachCoverage{};
+}
+
+void source_reach_map_release() {release_all();}

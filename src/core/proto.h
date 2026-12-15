@@ -147,6 +147,23 @@ void calculate_non_standard_physics(void);
 void compute_statistics(void);
 void execute_resubmit_command(void);
 void make_list_of_active_particles(void);
+bool step_drift_candidates(integertime time);
+bool step_publish_active();
+void step_rebuild_timebin_membership();
+void step_timebin_layout_published();
+void step_sync_legacy_timebin_links();
+void step_timebins_host_edit();
+bool step_prepare_timestep_membership();
+void step_finish_timestep_membership(const int *counts);
+bool step_zoom_bounds(int count, integertime &lower, integertime &upper);
+void step_materialize_active();
+void step_invalidate_active();
+const int *step_active_device_ids();
+void step_reset_wakeups();
+const int *step_woken_device_ids(int *count);
+void step_release_wakeups();
+bool step_commit_wakeups(int max_next_bin, int floor_bin, int offset, int *moved_out);
+
 void domain_reset_work_history(void);
 void domain_clear_work_history(int i);
 void domain_record_step_work(int i);
@@ -1074,8 +1091,11 @@ int domain_topleaf_of_position(const double pos[3]);   /* top leaf whose key ran
 int domain_collect_owned_topleaves(int *out, int cap); /* sorted local owned top-leaf indices */
 peanokey domain_peano_key(int i);                     /* Peano key of particle i: the ONLY host route from a position to a key */
 struct TimestepBinEntry {integertime ti; int bin; int flags;};
-bool gpu_timestep_assignment_takes(long count);
-bool gpu_timestep_assign(TimestepBinEntry *steps, int count, double dt_displacement);
+struct TimestepCommitSummary;
+void gpu_timestep_release();
+bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_displacement,
+                         integertime min_step, integertime max_step);
+TimestepBinEntry host_timestep_proposal(int i, integertime min_step, integertime max_step);
 /* Compact inputs for host hmax updates on a lazily drifted tree. */
 struct GpuHmaxParticle {
     double radius, scalar_radius, growth;
@@ -1158,7 +1178,6 @@ int  gpu_domain_rearrange_scan_dead(int n, int ngas, int *first_bad_out,
 int  gpu_domain_rearrange_gather_dead(int first_bad, int n, struct GpuDeadMeta *meta_out,
                                       int max_meta, int *n_meta_out);
 int  gpu_domain_timebin_records(int n, struct GpuTimeBinRec *rec_out);
-int  gpu_domain_filter_positive_mass(const int *cand, int n_cand, unsigned char *keep_out);
 int  gpu_domain_filter_active_gas(const int *cand, int n_cand, int *gas_out, int *n_gas_out, bool *all_gas_eligible);
 int  gpu_domain_extract_ghost_wakeups(int num_local, int num_ghosts, int **out_g, int **out_w, int *out_count);
 int  gpu_domain_apply_home_wakeups(const int *home_idx, const int *val, int n);
@@ -1868,7 +1887,12 @@ enum OthSplitBoundary {OTH_TSUB, OTH_CORRIDOR, OTH_DENSITY, OTH_LET, OTH_DOMAIN,
 extern bool oth_split_enabled;
 enum {OTH_SPLIT_FIELDS = 2 * OTH_SPLIT_COUNT};  /* cumulative barrier residence and MPI time */
 extern double oth_split_totals[OTH_SPLIT_FIELDS];
-extern double oth_dep_depth, oth_host_acq;
+extern double oth_dep_depth, oth_host_acq, oth_host_acq_hot, oth_dep_depth_hot;
+extern double oth_host_lease[3][3]; // calls, unique rows, logical bytes by HostUse
+extern double oth_active_list_debt[2]; // calls and rows
+extern double oth_host_publish[2]; // edited rows and logical bytes
+#define OTH_RAW_HOST_ACQ_IF(condition) do {if(condition) {++oth_host_acq;}} while(0)
+#define OTH_HOT_DEP_IF(condition) do {if(condition) {++oth_dep_depth_hot;}} while(0)
 void oth_mem_peaks(double *hbm, double *pinned);
 
 class OthSplitScope {
@@ -1890,13 +1914,15 @@ void oth_split_start(void);
 #define OTH_SPLIT_REGION(boundary) OthSplitScope oth_split_scope(boundary, oth_split_enabled, false)
 #define OTH_SPLIT_FINISH() oth_split_scope.finish()
 #define OTH_SPLIT_START() do {if(oth_split_enabled) {oth_split_start();}} while(0)
-#define OTH_HOST_ACQ_IF(condition) do {if(condition) {++oth_host_acq;}} while(0)
+#define OTH_HOST_ACQ_IF(condition) do {if(condition) {++oth_host_acq; ++oth_host_acq_hot;}} while(0)
 #define OTH_GPU_DEP() (++oth_dep_depth)
 #else
 #define OTH_SPLIT_SCOPE(boundary) ((void)0)
 #define OTH_SPLIT_REGION(boundary) ((void)0)
 #define OTH_SPLIT_FINISH() ((void)0)
 #define OTH_SPLIT_START() ((void)0)
+#define OTH_RAW_HOST_ACQ_IF(condition) ((void)0)
+#define OTH_HOT_DEP_IF(condition) ((void)0)
 #define OTH_HOST_ACQ_IF(condition) ((void)0)
 #define OTH_GPU_DEP() ((void)0)
 #endif

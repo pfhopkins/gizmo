@@ -54,14 +54,13 @@ static void domain_exchange_with_prefetch(DomainExchangePrefetchInfo *prefetch_i
  *  bookkeeping: the initial decomposition, the restart path, FOF and SUBFIND
  *  all call it from outside the main loop, and a stale index there produced
  *  neighbour lists that silently omitted real neighbours.
- *
- *  Not needed for the GPU particle arena: it aliases P[] directly rather than
- *  holding a copy, so there is nothing in it to go stale. */
+ */
 static void domain_particle_layout_changed(const char *reason, int particles_ordered, int skip_full_prefetch = 0)
 {
     /* Epochs only: the neighbour indexes' memory was already returned at the entry
      * of the decomposition, so an index built before this point is never reused.
      * particles_ordered: this decomposition also left them in curve order. */
+    particle_arena::layout_changed(reason);
     ghost_exchange_supply_identity_changed(reason);
     if(particles_ordered) {gpu_sidx_notify_owned_reordered();} else {gpu_sidx_notify_owned_changed();}
     gpu_leaf_mirror_note_slots_moved();
@@ -865,6 +864,7 @@ int domain_segments_per_rank_for_particles(long long total_particles, int *lower
 void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_mergesplit_key, int allow_peano_order_cadence)
 {
     (void) ghost_require_no_live_pool_for_layout_change("domain_Decomposition");
+    particle_arena::layout_drain("domain_Decomposition");
     gizmo_exit_bad_stop_if_requested("domain:precondition");
     source_reach_map_invalidate();   /* the top-leaf layout is about to change */
     mode_b_host_tree_invalidate();
@@ -886,6 +886,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     double t_drift_start = my_second(), t_mergesplit=0, t_rearrange=0, t_drift_loop=0, t_treefree=0, t_boxwrap=0, t_barrier=0;
     if((All.Ti_Current > All.TimeBegin)&&(do_particle_mergesplit_key==1))
     {
+        step_sync_legacy_timebin_links();
         merge_and_split_particles();
     }
     t_mergesplit = timediff(t_drift_start, my_second());
@@ -1175,6 +1176,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
   gpu_particles_arena_invalidate(); /* P[] reordered across ranks; arena stale */
   wakeup_sidecar_invalidate();      /* P[] reindexed across ranks → rebuild WakeupDirty from P[] next scan */
   domain_particle_layout_changed("domain_Decomposition", particles_ordered);
+  step_timebin_layout_published();
   report_memory_ledger_on_growth("post-domain");  /* memory peak (persistent + tree); collective; prints only on growth */
   DomainExtentOutgrownLocal = 0;   /* the extent was just re-measured around every particle */
   if(UseAllTimeBins == 0) {domain_reset_work_history();}  /* group-finding decompositions do not consume it */
@@ -1197,6 +1199,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
        checked before the precondition poll so fallback does not run domain:precondition twice */
     if(!PersistentKey || !domain_allocated_flag || LightRepartitionCount >= MAX_LIGHT_REPARTITIONS) {domain_Decomposition(UseAllTimeBins, 0, do_particle_mergesplit_key, 1); return;}
     (void) ghost_require_no_live_pool_for_layout_change("domain_Decomposition_light");
+    particle_arena::layout_drain("domain_Decomposition_light");
     gizmo_exit_bad_stop_if_requested("domain:precondition");
     source_reach_map_invalidate();   /* the top-leaf layout is about to change */
     mode_b_host_tree_invalidate();
@@ -1214,6 +1217,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     double t_light_start = my_second(), t_light_mergesplit=0, t_light_rearrange=0, t_light_drift=0, t_light_boxwrap=0, t_light_barrier=0;
     if((All.Ti_Current > All.TimeBegin) && (do_particle_mergesplit_key == 1))
     {
+        step_sync_legacy_timebin_links();
         merge_and_split_particles();
     }
     t_light_mergesplit = timediff(t_light_start, my_second());
@@ -1637,6 +1641,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     wakeup_sidecar_invalidate();   /* light repartition rearranged + exchanged particles → rebuild WakeupDirty next scan */
     post_phase_t0 = my_second();
     domain_particle_layout_changed("domain_Decomposition_light", 0, (!light_host_touched_particles && exch_info.gpu_survived) ? 1 : 0);
+    step_timebin_layout_published();
     g_domain_phase_diag.post_lay += timediff(post_phase_t0, my_second());
     report_memory_ledger_on_growth("post-domain-light");  /* same memory boundary as full decomposition; collective; growth-gated */
     if(UseAllTimeBins == 0) {domain_reset_work_history();}

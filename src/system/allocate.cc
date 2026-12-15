@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <algorithm>
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
@@ -130,13 +131,21 @@ int allocate_memory(int do_collective_preflight)
 
   try {
     ActiveParticleList.reserve(All.MaxPart);
-    NextInTimeBin.resize(All.MaxPart);
-    PrevInTimeBin.resize(All.MaxPart);
-    /* Account reserved capacity (not size): these vectors hold up to MaxPart ints. */
-    gizmo_mem_account_set(GIZMO_MEM_STL_TIMEBIN,
-                          (long long)(ActiveParticleList.capacity() + NextInTimeBin.capacity()
-                                      + PrevInTimeBin.capacity()) * (long long) sizeof(int));
-  } catch(const std::bad_alloc&) { alloc_fail_local = 1; printf("allocate_memory: STL timebin vector alloc (MaxPart=%d) threw bad_alloc.\n", All.MaxPart); fflush(stdout); }
+  } catch(const std::bad_alloc&) {alloc_fail_local = 1;}
+  if(!alloc_fail_local && All.MaxPart > 0) {
+      const size_t link_bytes = size_t(All.MaxPart) * sizeof(int);
+      NextInTimeBin = static_cast<int *>(gizmo_gpu_alloc_shared(link_bytes, "next_timebin_link"));
+      PrevInTimeBin = static_cast<int *>(gizmo_gpu_alloc_shared(link_bytes, "previous_timebin_link"));
+      alloc_fail_local = !NextInTimeBin || !PrevInTimeBin;
+      if(!alloc_fail_local) {
+          memset(NextInTimeBin, 0, link_bytes);
+          memset(PrevInTimeBin, 0, link_bytes);
+      }
+  }
+  if(!alloc_fail_local) {
+      gizmo_mem_account_set(GIZMO_MEM_STL_TIMEBIN,
+                           (ActiveParticleList.capacity() + 2LL * All.MaxPart) * sizeof(int));
+  }
 
 
   if(All.MaxPart > 0 && !alloc_fail_local)
@@ -382,6 +391,9 @@ int resize_particle_storage(int new_maxpart)
   /* Drop the derived views of the storage BEFORE anything moves: the arena aliases P/CellP, and
    * the wakeup index is a position-dependent superset of P[]. The next arena acquire re-binds and
    * the next wakeup pass rebuilds from the authoritative P[].wakeup. */
+  particle_arena::layout_drain("resize_particle_storage");
+  step_sync_legacy_timebin_links();
+  step_materialize_active();
   gpu_particles_arena_release();
   WakeupDirtyValid = 0;
 
@@ -506,24 +518,36 @@ int resize_particle_storage(int new_maxpart)
              * a throw part way through leaves the live vectors untouched. The threading itself is
              * rebuilt by reconstruct_timebins() after the decomposition; carrying the live prefix
              * only keeps the contents from being garbage in between. */
-            std::vector<int> fresh_next, fresh_prev, fresh_active;
+            std::vector<int> fresh_active;
             try {
-              fresh_next.resize(new_maxpart);
-              fresh_prev.resize(new_maxpart);
-              fresh_active.reserve(new_maxpart);
-              fresh_active.assign(ActiveParticleList.begin(), ActiveParticleList.end());
-            } catch(const std::bad_alloc&) { bad = 1; }
+                fresh_active.reserve(new_maxpart);
+                fresh_active.assign(ActiveParticleList.begin(), ActiveParticleList.end());
+            } catch(const std::bad_alloc &) {bad = 1;}
             if(!bad)
               {
-                const size_t ncopy = (copy_particles < (size_t) new_maxpart) ? copy_particles : (size_t) new_maxpart;
-                if(ncopy > 0)
-                  {
-                    memcpy(fresh_next.data(), NextInTimeBin.data(), ncopy * sizeof(int));
-                    memcpy(fresh_prev.data(), PrevInTimeBin.data(), ncopy * sizeof(int));
-                  }
-                NextInTimeBin.swap(fresh_next);
-                PrevInTimeBin.swap(fresh_prev);
-                ActiveParticleList.swap(fresh_active);
+                const size_t bytes = size_t(new_maxpart) * sizeof(int);
+                auto *fresh_next = static_cast<int *>(gizmo_gpu_alloc_shared(bytes, "next_timebin_link"));
+                auto *fresh_prev = static_cast<int *>(gizmo_gpu_alloc_shared(bytes, "previous_timebin_link"));
+                if(bytes && (!fresh_next || !fresh_prev)) {
+                    if(fresh_next) {gizmo_gpu_free_shared(fresh_next);}
+                    if(fresh_prev) {gizmo_gpu_free_shared(fresh_prev);}
+                    bad = 1;
+                } else {
+                    const size_t copy = std::min(copy_particles, size_t(new_maxpart)) * sizeof(int);
+                    if(copy) {
+                        memcpy(fresh_next, NextInTimeBin, copy);
+                        memcpy(fresh_prev, PrevInTimeBin, copy);
+                    }
+                    if(bytes > copy) {
+                        memset(reinterpret_cast<char *>(fresh_next) + copy, 0, bytes - copy);
+                        memset(reinterpret_cast<char *>(fresh_prev) + copy, 0, bytes - copy);
+                    }
+                    if(NextInTimeBin) {gizmo_gpu_free_shared(NextInTimeBin);}
+                    if(PrevInTimeBin) {gizmo_gpu_free_shared(PrevInTimeBin);}
+                    NextInTimeBin = fresh_next;
+                    PrevInTimeBin = fresh_prev;
+                    ActiveParticleList.swap(fresh_active);
+                }
               }
             failed_what = "timebin lists";
           }
@@ -547,8 +571,7 @@ int resize_particle_storage(int new_maxpart)
       else if(s == SLOT_TIMEBIN)
         {
           gizmo_mem_account_set(GIZMO_MEM_STL_TIMEBIN,
-                                (long long)(ActiveParticleList.capacity() + NextInTimeBin.capacity()
-                                            + PrevInTimeBin.capacity()) * (long long) sizeof(int));
+                                (ActiveParticleList.capacity() + 2LL * new_maxpart) * sizeof(int));
         }
       else
         {
@@ -556,6 +579,8 @@ int resize_particle_storage(int new_maxpart)
         }
     }
 
+  particle_arena::layout_changed("resize_particle_storage");
+  step_timebin_layout_published();
   if(failed_slot >= 0)
     {
       /* Arrays that already moved keep the new capacity. Oversized is invisible; undersized

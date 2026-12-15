@@ -175,8 +175,8 @@ extern int TimeBinActive[TIMEBINS];
 extern int LowestOccupiedTimeBinGlobal; /*!< lowest timebin occupied on any task at the last sync point (set at start-up too): a brand-new sink starts there. Not kept in restart files */
 extern int FirstInTimeBin[TIMEBINS];
 extern int LastInTimeBin[TIMEBINS];
-extern std::vector<int> NextInTimeBin;
-extern std::vector<int> PrevInTimeBin;
+extern int *NextInTimeBin;
+extern int *PrevInTimeBin;
 #ifdef GALSF
 extern double TimeBinSfr[TIMEBINS];
 #endif

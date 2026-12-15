@@ -1,3 +1,4 @@
+#include "../../system/gpu_particles_arena.h"
 #include <mpi.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -366,7 +367,9 @@ void subfind(int num)
     }
 
   t0 = my_second();
+  particle_arena::layout_drain("subfind_compare_P_GrNr_DM_Density");
   qsort(P, NumPart, sizeof(struct particle_data), subfind_compare_P_GrNr_DM_Density);
+  particle_arena::layout_changed("subfind_compare_P_GrNr_DM_Density");
   wakeup_sidecar_invalidate();   /* P[] reordered in place → rebuild WakeupDirty from P[] next scan */
   t1 = my_second();
   if(ThisTask == 0)
@@ -414,7 +417,9 @@ void subfind(int num)
 
   /* bringing back particles in original positions, such that gas particles are aligned */
   t0 = my_second();
+  particle_arena::layout_drain("subfind_compare_P_origindex");
   qsort(P, NumPart, sizeof(struct particle_data), subfind_compare_P_origindex);
+  particle_arena::layout_changed("subfind_compare_P_origindex");
   wakeup_sidecar_invalidate();   /* P[] reordered in place → rebuild WakeupDirty from P[] next scan */
   t1 = my_second();
   if(ThisTask == 0)

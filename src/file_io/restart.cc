@@ -195,6 +195,7 @@ long long peek_total_particles_in_restart(void)
 
 void restart(int modus)
 {
+    if(modus == 0) {step_sync_legacy_timebin_links();}
     char buf[DEFAULT_PATH_BUFFERSIZE_TOUSE], buf_bak[DEFAULT_PATH_BUFFERSIZE_TOUSE], buf_mv[DEFAULT_PATH_BUFFERSIZE_TOUSE];
     double save_PartAllocFactor;
     int nprocgroup, primaryTask, groupTask;

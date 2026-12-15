@@ -1229,34 +1229,7 @@ inline bool predict_neighbor_position(int i, struct particle_data *particles, st
 
 /* Include at the assignment entry points only. The rest of the timestep
  * helpers above are used in many unrelated kernels. */
-#if defined(GIZMO_TIMESTEP_ASSIGN_HOST) || (defined(GIZMO_TIMESTEP_ASSIGN_DEVICE) && defined(GIZMO_TIMESTEP_DEVICE_SUPPORTED))
-#include "../mesh/kernel.h"
-#include "../gravity/ags_functions.h"
-#include "predict_functions.h"
-template<class ActiveBins>
-static KOKKOS_INLINE_FUNCTION TimestepBinEntry timestep_resolve_bin(integertime raw_step, int binold,
-                                                                    integertime ti_current,
-                                                                    const ActiveBins &active_bins)
-{
-    integertime ts = TIMEBASE;
-    while(ts > raw_step) {ts >>= 1;}
-    int flags = (ts == 1);
-    int bin = 0;
-    for(integertime step = ts; step > 1; step >>= 1) {++bin;}
-    if(bin > binold) {
-        while(active_bins[bin] == 0 && bin > binold) {--bin;}
-        ts = GET_INTEGERTIME_FROM_TIMEBIN(bin);
-    }
-    if(ti_current >= TIMEBASE) {ts = 0; bin = 0;}
-    if(TIMEBASE - ti_current < ts) {
-        flags |= 2;
-        const integertime remaining = TIMEBASE - ti_current;
-        ts = TIMEBASE;
-        while(ts > remaining) {ts >>= 1;}
-    }
-    return {ts, bin, flags};
-}
-
+#if defined(GIZMO_TIMESTEP_ASSIGN_HOST) || defined(GIZMO_TIMESTEP_WAKE_DEVICE) || (defined(GIZMO_TIMESTEP_ASSIGN_DEVICE) && defined(GIZMO_TIMESTEP_DEVICE_SUPPORTED))
 static KOKKOS_INLINE_FUNCTION double timestep_live_dilation(int i, struct particle_data *pp)
 {
 #if defined(__clang__)
@@ -1311,6 +1284,37 @@ static KOKKOS_INLINE_FUNCTION double timestep_live_dilation(int i, struct partic
     return 1. / a;
 #endif
 }
+
+#endif
+
+#if defined(GIZMO_TIMESTEP_ASSIGN_HOST) || (defined(GIZMO_TIMESTEP_ASSIGN_DEVICE) && defined(GIZMO_TIMESTEP_DEVICE_SUPPORTED))
+#include "../mesh/kernel.h"
+#include "../gravity/ags_functions.h"
+#include "predict_functions.h"
+template<class ActiveBins>
+static KOKKOS_INLINE_FUNCTION TimestepBinEntry timestep_resolve_bin(integertime raw_step, int binold,
+                                                                    integertime ti_current,
+                                                                    const ActiveBins &active_bins)
+{
+    integertime ts = TIMEBASE;
+    while(ts > raw_step) {ts >>= 1;}
+    int flags = (ts == 1);
+    int bin = 0;
+    for(integertime step = ts; step > 1; step >>= 1) {++bin;}
+    if(bin > binold) {
+        while(active_bins[bin] == 0 && bin > binold) {--bin;}
+        ts = GET_INTEGERTIME_FROM_TIMEBIN(bin);
+    }
+    if(ti_current >= TIMEBASE) {ts = 0; bin = 0;}
+    if(TIMEBASE - ti_current < ts) {
+        flags |= 2;
+        const integertime remaining = TIMEBASE - ti_current;
+        ts = TIMEBASE;
+        while(ts > remaining) {ts >>= 1;}
+    }
+    return {ts, bin, flags};
+}
+
 
 
 #ifdef RADTRANSFER

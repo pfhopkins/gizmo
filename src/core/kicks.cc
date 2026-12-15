@@ -283,7 +283,7 @@ void apply_long_range_kick(integertime tstart, integertime tend)
     int i;
     double dt_gravkick = get_gravkick_factor(tstart, tend, -1, 0);
     if(gpu_pm_kick_run(NumPart, dt_gravkick)) {return;}
-    OTH_HOST_ACQ_IF(NumPart > 0);
+    OTH_RAW_HOST_ACQ_IF(NumPart > 0);
 #ifdef STELLAR_DILATION_LOCAL_FRAME
     std::vector<int> pm_dilated_stars;
 #endif

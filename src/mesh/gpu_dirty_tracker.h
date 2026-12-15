@@ -92,4 +92,35 @@ int gpu_dirty_tracker_popcount(gpu_dirty_handle_t handle);
  * Useful for diagnostic prints. */
 int gpu_dirty_tracker_is_all_dirty(gpu_dirty_handle_t handle);
 
+// A device mark batch is ordered with host consumers by the caller.
+constexpr int GPU_DIRTY_MAX_CACHES = 8;
+struct GpuDirtyDeviceTarget {
+    uint64_t *bits;
+    int *popcount;
+    int *used, *touched_words;
+    int base, count;
+};
+struct GpuDirtyDeviceTargets {
+    GpuDirtyDeviceTarget targets[GPU_DIRTY_MAX_CACHES];
+    int size;
+};
+GpuDirtyDeviceTargets gpu_dirty_tracker_device_targets(unsigned fields);
+
+#ifdef KOKKOS_VERSION
+KOKKOS_INLINE_FUNCTION
+void gpu_dirty_mark_device(GpuDirtyDeviceTargets targets, int j)
+{
+    for(int h = 0; h < targets.size; ++h) {
+        const auto &target = targets.targets[h];
+        const int row = j - target.base;
+        if(row < 0 || row >= target.count) {continue;}
+        const uint64_t mask = uint64_t{1} << (row % 64);
+        const int word = row / 64;
+        const uint64_t before = Kokkos::atomic_fetch_or(target.bits + word, mask);
+        if(!before) {target.touched_words[Kokkos::atomic_fetch_add(target.used, 1)] = word;}
+        if(!(before & mask)) {Kokkos::atomic_inc(target.popcount);}
+    }
+}
+#endif
+
 #endif /* GPU_DIRTY_TRACKER_H */

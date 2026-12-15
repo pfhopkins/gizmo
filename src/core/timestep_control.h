@@ -1,0 +1,140 @@
+#ifndef GIZMO_TIMESTEP_CONTROL_H
+#define GIZMO_TIMESTEP_CONTROL_H
+
+// The device updates the MPI-facing counters independently of the legacy links.
+struct TimestepBinState {
+    int count[TIMEBINS], gas[TIMEBINS], first[TIMEBINS], last[TIMEBINS];
+#ifdef GALSF
+    double sfr[TIMEBINS];
+#endif
+#ifdef SINK_PARTICLES
+    double sink_mass[TIMEBINS], sink_dynamical_mass[TIMEBINS], sink_mdot[TIMEBINS], sink_medd[TIMEBINS];
+#endif
+
+    void load();
+    void store() const;
+    void load_totals();
+    void store_totals() const;
+
+    void relink(int i, int target, particle_data *p, gas_cell_data *cell,
+                                  int *previous, int *next, bool transfer_totals)
+    {
+        const int old = p[i].TimeBin;
+        if(old == target) {return;}
+        const int type = p[i].Type;
+        --count[old];
+        if(type == 0) {
+            --gas[old];
+#ifdef GALSF
+            if(transfer_totals) {
+                sfr[old] -= cell[i].Sfr;
+                sfr[target] += cell[i].Sfr;
+            }
+#endif
+        }
+#ifdef SINK_PARTICLES
+        if(type == 5 && transfer_totals) {
+            sink_mass[old] -= p[i].Sink_Mass;
+            sink_dynamical_mass[old] -= p[i].Mass;
+            sink_mdot[old] -= p[i].Sink_Mdot;
+            if(p[i].Sink_Mass > 0) {sink_medd[old] -= p[i].Sink_Mdot / p[i].Sink_Mass;}
+            sink_mass[target] += p[i].Sink_Mass;
+            sink_dynamical_mass[target] += p[i].Mass;
+            sink_mdot[target] += p[i].Sink_Mdot;
+            if(p[i].Sink_Mass > 0) {sink_medd[target] += p[i].Sink_Mdot / p[i].Sink_Mass;}
+        }
+#endif
+        (void)cell;
+        (void)transfer_totals;
+        const int prev = previous[i], following = next[i];
+        if(first[old] == i) {first[old] = following;}
+        if(last[old] == i) {last[old] = prev;}
+        if(prev >= 0) {next[prev] = following;}
+        if(following >= 0) {previous[following] = prev;}
+        if(count[target] > 0) {
+            previous[i] = last[target];
+            next[last[target]] = i;
+            next[i] = -1;
+            last[target] = i;
+        } else {
+            first[target] = last[target] = i;
+            previous[i] = next[i] = -1;
+        }
+        ++count[target];
+        if(type == 0) {++gas[target];}
+        p[i].TimeBin = target;
+    }
+};
+
+#ifdef GIZMO_TIMESTEP_CONTROL_DEVICE
+KOKKOS_INLINE_FUNCTION void step_move_timebin(TimestepBinState &bins, int i, int target,
+                                              particle_data *p, gas_cell_data *cell, bool transfer_totals)
+{
+    const int old = p[i].TimeBin;
+    if(old == target) {return;}
+    Kokkos::atomic_add(&bins.count[old], -1);
+    Kokkos::atomic_add(&bins.count[target], 1);
+    const int type = p[i].Type;
+    if(type == 0) {
+        Kokkos::atomic_add(&bins.gas[old], -1);
+        Kokkos::atomic_add(&bins.gas[target], 1);
+#ifdef GALSF
+        if(transfer_totals) {
+            Kokkos::atomic_add(&bins.sfr[old], -(double)cell[i].Sfr);
+            Kokkos::atomic_add(&bins.sfr[target], (double)cell[i].Sfr);
+        }
+#endif
+    }
+#ifdef SINK_PARTICLES
+    if(type == 5 && transfer_totals) {
+        const double mass = p[i].Sink_Mass, mdot = p[i].Sink_Mdot;
+        Kokkos::atomic_add(&bins.sink_mass[old], -mass);
+        Kokkos::atomic_add(&bins.sink_mass[target], mass);
+        Kokkos::atomic_add(&bins.sink_dynamical_mass[old], -(double)p[i].Mass);
+        Kokkos::atomic_add(&bins.sink_dynamical_mass[target], (double)p[i].Mass);
+        Kokkos::atomic_add(&bins.sink_mdot[old], -mdot);
+        Kokkos::atomic_add(&bins.sink_mdot[target], mdot);
+        if(mass > 0) {
+            Kokkos::atomic_add(&bins.sink_medd[old], -mdot / mass);
+            Kokkos::atomic_add(&bins.sink_medd[target], mdot / mass);
+        }
+    }
+#endif
+    (void)cell;
+    (void)transfer_totals;
+    p[i].TimeBin = target;
+}
+
+#endif
+
+struct TimestepCommitSummary {
+    TimestepBinState bins;
+    int flags, host_proposals;
+#ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
+    int zoom_count;
+    int zoom_ids[SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM];
+    double zoom_pos[SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM][3];
+    double zoom_mass[SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM];
+#endif
+};
+
+#ifdef SINK_INTERACT_ON_GAS_TIMESTEP
+GIZMO_GPU_FUNCTION inline void update_sink_gas_search_schedule(int idx, particle_data *p, integertime now)
+{
+    if(p[idx].Type != 5) {return;}
+    if(now == 0) {
+        p[idx].dt_since_last_gas_search = get_physical_timestep_from_timebin(p[idx].TimeBin, idx, p);
+        p[idx].do_gas_search_this_timestep = 1;
+    } else {
+        p[idx].dt_since_last_gas_search += get_physical_timestep_from_timebin(p[idx].TimeBin, idx, p);
+        if(p[idx].dt_since_last_gas_search > 0.49 * get_physical_timestep_from_timebin(p[idx].Sink_TimeBinGasNeighbor, idx, p)) {
+            p[idx].do_gas_search_this_timestep = 1;
+        } else {p[idx].do_gas_search_this_timestep = 0;}
+    }
+#if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
+    if(p[idx].ProtoStellarStage == 6) {p[idx].do_gas_search_this_timestep = 1;}
+#endif
+}
+#endif
+
+#endif

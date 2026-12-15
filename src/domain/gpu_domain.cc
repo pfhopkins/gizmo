@@ -1029,26 +1029,6 @@ int gpu_domain_timebin_records(int n, struct GpuTimeBinRec *rec_out)
 }
 
 
-int gpu_domain_filter_positive_mass(const int *cand, int n_cand, unsigned char *keep_out)
-{
-    if(n_cand <= 0) {return 1;}
-    if(!cand || !keep_out || !gpu_domain_takes(n_cand)) {return 0;}
-    const size_t idx_bytes  = (size_t) n_cand * sizeof(int);
-    const size_t keep_off   = (idx_bytes + 15ULL) & ~15ULL;
-    const size_t total_bytes = keep_off + (size_t) n_cand * sizeof(unsigned char);
-    char *d_buf = (char *) dd_buf_reserve(g_small, total_bytes, "gpu_domain_small");
-    if(!d_buf) {return 0;}
-    int *d_cand = (int *) d_buf;
-    unsigned char *d_keep = (unsigned char *) (d_buf + keep_off);
-    if(!gizmo_gpu_copy_to_device_staged(d_cand, cand, idx_bytes)) {return 0;}
-    const struct particle_data *pp = P;
-    if(!dd_for("gpu_domain_filter_positive_mass", Kokkos::RangePolicy<DdExec>(0, n_cand), KOKKOS_LAMBDA(const int k) {
-        d_keep[k] = (pp[d_cand[k]].Mass > 0) ? (unsigned char) 1 : (unsigned char) 0;
-    }, n_cand)) {return 0;}
-    return gizmo_gpu_copy_from_device_staged(keep_out, d_keep, (size_t) n_cand * sizeof(unsigned char)) ? 1 : 0;
-}
-
-
 int gpu_domain_filter_active_gas(const int *cand, int n_cand, int *gas_out, int *n_gas_out, bool *all_gas_eligible)
 {
     if(!n_gas_out) {return 0;}

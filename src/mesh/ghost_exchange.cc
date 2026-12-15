@@ -307,6 +307,7 @@ static long long g_supply_identity_epoch = 0;
 
 extern "C" void ghost_exchange_supply_identity_changed(const char *reason)
 {
+    if(reason && strcmp(reason, "rearrange_particle_sequence") == 0) {particle_arena::layout_changed(reason);}
     (void)reason;   /* named at the call site so the reason is greppable there */
     g_supply_identity_epoch++;
 }
@@ -2510,6 +2511,7 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
         }
         if(!gpu_q_ok) {
             OTH_HOST_ACQ_IF(search_mode == NGB_SEARCH_SYMMETRIC && request_mask == GHOST_TYPE_0 && !ActiveParticleList.empty());
+            OTH_HOT_DEP_IF(search_mode == NGB_SEARCH_SYMMETRIC && request_mask == GHOST_TYPE_0 && !ActiveParticleList.empty());
             auto requests = [&](long kk) {
                 const int i = ActiveParticleList[kk];
                 return i >= 0 && i < NumPart && P[i].Mass > 0 && ghost_type_passes((int)P[i].Type, request_mask);
@@ -4751,6 +4753,7 @@ static int gx_plan_run_impl(GhostStridePlan &plan, const struct ghost_compact_re
                 }
                 if(!local_aborted) {
                     OTH_HOST_ACQ_IF(&plan == &g_corridor_plan);
+                    OTH_HOT_DEP_IF(&plan == &g_corridor_plan);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, tot_send))
 #endif
@@ -5575,7 +5578,10 @@ int ghost_pool_is_live(void) { return (NumPart_before_ghost >= 0) ? 1 : 0; }
 
 int ghost_require_no_live_pool_for_layout_change(const char *who)
 {
-    if(NumPart_before_ghost < 0) {return 0;}
+    if(NumPart_before_ghost < 0) {
+        if(who && strcmp(who, "rearrange_particle_sequence") == 0) {particle_arena::layout_drain(who);}
+        return 0;
+    }
     char msg[256];
     snprintf(msg, sizeof(msg), "%s would add, remove or reorder local particles while a ghost pool is live "
              "(local %d, NumPart %d, ghosts %d): imported ghosts occupy the slots past the local particles",

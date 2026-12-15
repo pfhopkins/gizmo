@@ -538,6 +538,8 @@ void star_formation_parent_routine(void)
                         P[i_star] = P[i]; // copy the entire structure to the new particle, needed to initialize
                         wakeup_sidecar_mark(i_star);   /* whole-struct copy inherits P[i].wakeup into the new star slot */
                         ActiveParticleList.push_back(i_star);
+                        step_timebins_host_edit();
+                        step_invalidate_active();
                         NumForceUpdate++;
                         TimeBinCount[P[i_star].TimeBin]++;
                         PrevInTimeBin[i_star] = i;

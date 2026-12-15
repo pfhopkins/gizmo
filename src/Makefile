@@ -1611,10 +1611,12 @@ gravity/gpu_let_pack.o: gravity/gpu_let_pack.cc gravity/gpu_let_pack.h gravity/g
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) $(LET_GPU_FP_CFLAGS) -c $< -o $@
 gravity/gpu_force_drift.o: gravity/gpu_force_drift.cc gravity/gpu_gravity_tree.h declarations/gpu_dispatch_templates.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
-core/gpu_drift.o: core/gpu_drift.cc $(INCL) $(CONFIG) compile_time_info.cc
+core/gpu_drift.o: core/gpu_drift.cc core/drift_particle_functions.h core/timestep_control.h core/timestep_functions.h mesh/gpu_dirty_tracker.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
-gravity/gpu_force_update.o: gravity/gpu_force_update.cc gravity/gpu_force_update.h $(INCL) $(CONFIG) compile_time_info.cc
+gravity/gpu_force_update.o: gravity/gpu_force_update.cc gravity/gpu_force_update.h core/timestep_control.h core/timestep_functions.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) $(PM_ROCFFT_CFLAGS) -c $< -o $@
+core/timestep.o: core/timestep_control.h core/timestep_functions.h
+core/predict.o: core/drift_particle_functions.h
 ## gravity/let_pack.o is CPU-only (no Kokkos) and uses the host rule below.
 gravity/let_pack.o: private CFLAGS += $(LET_HOST_FP_CFLAGS)
 gravity/let_pack.o: gravity/gpu_let_pack.h gravity/let_wire_source.h gravity/let_wire_codec.h

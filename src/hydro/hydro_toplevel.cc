@@ -132,6 +132,7 @@ void hydro_final_operations_and_cleanup(void)
 {
     if(!hydro_force_final_gpu()) {
     OTH_HOST_ACQ_IF(!ActiveParticleList.empty());
+    OTH_HOT_DEP_IF(!ActiveParticleList.empty());
 #ifdef _OPENMP
     const int final_chunk = gizmo_omp_particle_chunk((long long) ActiveParticleList.size());
 #pragma omp parallel for schedule(dynamic, final_chunk)
@@ -495,6 +496,7 @@ void hydro_force_initial_operations_preloop(void)
 
     if(hydro_force_preloop_gpu()) {return;}
     OTH_HOST_ACQ_IF(!ActiveParticleList.empty());
+    OTH_HOT_DEP_IF(!ActiveParticleList.empty());
 
     /* need to zero out all numbers that can be set -EITHER- by an active particle in the domain, or by one of the neighbors we will get sent */
     int i;

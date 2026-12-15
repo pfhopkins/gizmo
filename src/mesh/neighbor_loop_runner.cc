@@ -543,6 +543,7 @@ static void nlr_apply_active_writebacks(const neighbor_loop_args& args, int firs
                                         const typename Spec::AccumData *accums)
 {
     OTH_HOST_ACQ_IF(n > 0 && (std::is_same_v<Spec, HydroForceSpec> || std::is_same_v<Spec, DensitySpec>));
+    OTH_HOT_DEP_IF(n > 0 && (std::is_same_v<Spec, HydroForceSpec> || std::is_same_v<Spec, DensitySpec>));
     if constexpr (nlr_spec_writeback_writes_only_own_particle_v<Spec>) {
         const bool threaded = gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, n);
         (void) threaded;
@@ -11729,6 +11730,7 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
         }
         if (host_wb_ok) {
         OTH_HOST_ACQ_IF((std::is_same_v<Spec, DensitySpec>));
+        OTH_HOT_DEP_IF((std::is_same_v<Spec, DensitySpec>));
         for (int sg = 0; sg < args.num_subgroups; sg++) {
             const NlrSubgroup& sgr = args.subgroups[sg];
             const int n_total = sgr.num_active_local;

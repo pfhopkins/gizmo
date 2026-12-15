@@ -16,6 +16,7 @@
 #include "../mesh/kernel.h"
 #include "../gravity/ags_functions.h"
 #include "predict_functions.h"
+#include "timestep_control.h"
 #if defined(DM_SIDM)
 #include "../sidm/sidm_helper_functions.h"
 #ifdef GRAIN_COLLISIONS
@@ -42,24 +43,81 @@ static inline void resolve_step_and_bin(int ii, integertime raw_step,
                                         integertime *ti_out, int *bin_out,
                                         int *hit_step_one, int *hit_timeline_end);
 
-#ifdef SINK_INTERACT_ON_GAS_TIMESTEP
-static inline void update_sink_gas_search_schedule(int idx)
+void TimestepBinState::load()
 {
-    if(P[idx].Type != 5) {return;}
-    if(All.Ti_Current == 0) {
-        P[idx].dt_since_last_gas_search = get_physical_timestep_from_timebin(P[idx].TimeBin, idx, P);
-        P[idx].do_gas_search_this_timestep = 1;
-    } else {
-        P[idx].dt_since_last_gas_search += get_physical_timestep_from_timebin(P[idx].TimeBin, idx, P);
-        if(P[idx].dt_since_last_gas_search > 0.49 * get_physical_timestep_from_timebin(P[idx].Sink_TimeBinGasNeighbor, idx, P)) {
-            P[idx].do_gas_search_this_timestep = 1;
-        } else {P[idx].do_gas_search_this_timestep = 0;}
-    }
-#if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
-    if(P[idx].ProtoStellarStage == 6) {P[idx].do_gas_search_this_timestep = 1;}
+    load_totals();
+    memcpy(first, FirstInTimeBin, sizeof(first));
+    memcpy(last, LastInTimeBin, sizeof(last));
+}
+
+void TimestepBinState::load_totals()
+{
+    memcpy(count, TimeBinCount, sizeof(count));
+    memcpy(gas, TimeBinCountGas, sizeof(gas));
+#ifdef GALSF
+    memcpy(sfr, TimeBinSfr, sizeof(sfr));
+#endif
+#ifdef SINK_PARTICLES
+    memcpy(sink_mass, TimeBin_Sink_mass, sizeof(sink_mass));
+    memcpy(sink_dynamical_mass, TimeBin_Sink_dynamicalmass, sizeof(sink_dynamical_mass));
+    memcpy(sink_mdot, TimeBin_Sink_Mdot, sizeof(sink_mdot));
+    memcpy(sink_medd, TimeBin_Sink_Medd, sizeof(sink_medd));
 #endif
 }
+
+void TimestepBinState::store() const
+{
+    store_totals();
+    memcpy(FirstInTimeBin, first, sizeof(first));
+    memcpy(LastInTimeBin, last, sizeof(last));
+}
+
+void TimestepBinState::store_totals() const
+{
+    memcpy(TimeBinCount, count, sizeof(count));
+    memcpy(TimeBinCountGas, gas, sizeof(gas));
+#ifdef GALSF
+    memcpy(TimeBinSfr, sfr, sizeof(sfr));
 #endif
+#ifdef SINK_PARTICLES
+    memcpy(TimeBin_Sink_mass, sink_mass, sizeof(sink_mass));
+    memcpy(TimeBin_Sink_dynamicalmass, sink_dynamical_mass, sizeof(sink_dynamical_mass));
+    memcpy(TimeBin_Sink_Mdot, sink_mdot, sizeof(sink_mdot));
+    memcpy(TimeBin_Sink_Medd, sink_medd, sizeof(sink_medd));
+#endif
+}
+
+static integertime compute_raw_step(int idx, integertime min_step, integertime max_step)
+{
+    (void)min_step;
+    (void)max_step;
+#ifdef FORCE_EQUAL_TIMESTEPS
+    (void)idx;
+    return min_step;  /* note that the dilation factor is already applied to min_step above - re-applying here would double-count it */
+#else
+    double aphys_loc;
+    integertime ts_loc = get_timestep(idx, &aphys_loc, 0);
+#if defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
+    if(ts_loc < 0) {ts_loc = min_step;}
+    if(is_particle_a_special_zoom_target(idx)) {
+        if(ts_loc > min_step) {ts_loc = min_step;}
+        if(ts_loc > max_step) {ts_loc = max_step;}
+    }
+#endif
+    return ts_loc;
+#endif
+}
+
+TimestepBinEntry host_timestep_proposal(int i, integertime min_step, integertime max_step)
+{
+    TimestepBinEntry step{};
+    int hit_one = 0, hit_end = 0;
+    resolve_step_and_bin(i, compute_raw_step(i, min_step, max_step), &step.ti, &step.bin, &hit_one, &hit_end);
+    step.flags = hit_one | (hit_end << 1);
+    return step;
+}
+
+
 
 
 /*! This function advances the system in momentum space, i.e. it does apply the 'kick' operation after the
@@ -71,8 +129,9 @@ void find_timesteps(void)
 {
     cpu_charge(CPU_MISC, measure_time());
 
-    int i, bin, binold, prev, next;
-    integertime ti_step, ti_step_old, ti_min, ti_stepmax, ti_max;
+    [[maybe_unused]] int i, bin, binold;
+    [[maybe_unused]] integertime ti_step, ti_min, ti_stepmax, ti_max;
+    integertime ti_min_glob = 0, ti_max_glob = 0;
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
     int special_particle_active_with_this_index[SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM], j_specialpartical_counter=0;
     double xyz_local[SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM][3], xyz_global[SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM][3], special_particle_mass_local[SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM]={0}, special_particle_mass_global[SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM]={0};
@@ -123,6 +182,7 @@ void find_timesteps(void)
     ti_max = 0;
     ti_min = TIMEBASE;
 #if !defined(FORCE_EQUAL_TIMESTEPS) && defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
+    if(!step_zoom_bounds(int(ActiveParticleList.size()), ti_min, ti_max))
     {
         const long n_zoom = (long) ActiveParticleList.size();
         const int *act_zoom = ActiveParticleList.data();
@@ -153,7 +213,6 @@ void find_timesteps(void)
     while(ti_step > ti_min) {ti_step >>= 1;}
     ti_stepmax = TIMEBASE;
     while(ti_stepmax > ti_max) {ti_stepmax >>= 1;}
-    integertime ti_min_glob, ti_max_glob;
     MPI_Allreduce(&ti_step, &ti_min_glob, 1, MPI_TYPE_TIME, MPI_MIN, MPI_COMM_WORLD);
     MPI_Allreduce(&ti_stepmax, &ti_max_glob, 1, MPI_TYPE_TIME, MPI_MAX, MPI_COMM_WORLD);
 #if !defined(FORCE_EQUAL_TIMESTEPS) && defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
@@ -171,165 +230,109 @@ void find_timesteps(void)
      * over ActiveParticleList, then apply the existing incremental timebin relinking so
      * within-bin encounter order stays identical across thread counts. */
     const long n_steps = (long) ActiveParticleList.size();
-    const int steps_threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_steps);
-    const int records_threaded = steps_threaded || gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) n_steps);
-    const bool try_device = gpu_timestep_assignment_takes(n_steps);
-    std::vector<TimestepBinEntry> step_bin_arr;
-    int any_past_timeline_end = 0;
-    int any_ti_step_one = 0;
-    bool use_fused_parallel = steps_threaded || try_device;
-    if(use_fused_parallel)
+    TimestepCommitSummary summary{};
+    if(gpu_timestep_commit(summary, int(n_steps), dt_displacement, ti_min_glob, ti_max_glob))
     {
-        try {
-            step_bin_arr.resize((size_t)n_steps);
-        } catch(const std::bad_alloc &) {
-            /* Fall back rank-locally to the zero-alloc serial assignment path so MPI peers are never stranded. */
-            std::vector<TimestepBinEntry>().swap(step_bin_arr);
-            use_fused_parallel = false;
-        }
-    }
-    auto compute_raw_step = [&](int idx) -> integertime {
-#ifdef FORCE_EQUAL_TIMESTEPS
-        (void)idx;
-        return ti_min_glob;  /* note that the dilation factor is already applied to ti_min_glob above - re-applying here would double-count it */
-#else
-        double aphys_loc;
-        integertime ts_loc = get_timestep(idx, &aphys_loc, 0);
-#if defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
-        if(ts_loc < 0) {ts_loc = ti_min_glob;}
-        if(is_particle_a_special_zoom_target(idx)) {
-            if(ts_loc > ti_min_glob) {ts_loc = ti_min_glob;}
-            if(ts_loc > ti_max_glob) {ts_loc = ti_max_glob;}
-        }
-#endif
-        return ts_loc;
-#endif
-    };
-    const bool assigned_on_device = use_fused_parallel && try_device &&
-        gpu_timestep_assign(step_bin_arr.data(), (int) n_steps, dt_displacement);
-    if(use_fused_parallel)
-    {
-        const int *act = ActiveParticleList.data();
-#ifdef _OPENMP
-        const int step_chunk = gizmo_omp_particle_chunk((long long) n_steps);
-#pragma omp parallel for schedule(dynamic, step_chunk) if(steps_threaded) reduction(|:any_past_timeline_end,any_ti_step_one)
-#endif
-        for(long k = 0; k < n_steps; k++)
-        {
-            const int ii = act[k];
-            domain_record_step_work(ii);
-            TimestepBinEntry &step = step_bin_arr[(size_t) k];
-            if(assigned_on_device && step.ti >= 0)
-              {
-                any_ti_step_one |= (step.flags & 1) != 0;
-                any_past_timeline_end |= (step.flags & 2) != 0;
-              }
-            else
-              {
-                const integertime ts_k = compute_raw_step(ii);
-                resolve_step_and_bin(ii, ts_k, &step.ti, &step.bin, &any_ti_step_one, &any_past_timeline_end);
-              }
-        }
-        if(any_ti_step_one) {
-            (void)get_timestep_bin(1);
-        }
-        if(any_past_timeline_end) {
-            printf("we are beyond the end of the timeline (task=%d) -- clamping ti_step and requesting controlled stop\n", ThisTask); fflush(stdout);
+        summary.bins.store_totals();
+        if(summary.flags & 1) {(void)get_timestep_bin(1);}
+        if(summary.flags & 2) {
+            printf("we are beyond the end of the timeline (task=%d) -- clamping ti_step and requesting controlled stop\n", ThisTask);
+            fflush(stdout);
             endrun(90001005);
         }
-    }
-    else if(records_threaded)
-    {
-        const int *act = ActiveParticleList.data();
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static)
+#ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
+        for(int k = 0; k < summary.zoom_count; ++k) {
+            special_particle_active_with_this_index[k] = summary.zoom_ids[k];
+            special_particle_mass_local[k] = summary.zoom_mass[k];
+            memcpy(xyz_local[k], summary.zoom_pos[k], sizeof(xyz_local[k]));
+        }
 #endif
-        for(long k = 0; k < n_steps; k++) {domain_record_step_work(act[k]);}
     }
-
-    /* Now assign new timesteps (preserving exact incremental timebin chain order). */
-    OTH_HOST_ACQ_IF(n_steps > 0);
-    for(long k_act = 0; k_act < n_steps; k_act++)
+    else
     {
-        i = ActiveParticleList[k_act];
-        if(use_fused_parallel) {
-            ti_step = step_bin_arr[(size_t)k_act].ti;
-            bin = step_bin_arr[(size_t)k_act].bin;
-            binold = P[i].TimeBin;
-        } else {
-            if(!records_threaded) {domain_record_step_work(i);}   /* this step's work, before the timebin below changes */
-            ti_step = compute_raw_step(i);
-            int hit_one = 0, hit_end = 0;
-            resolve_step_and_bin(i, ti_step, &ti_step, &bin, &hit_one, &hit_end);
-            binold = P[i].TimeBin;
-            if(hit_one) {(void)get_timestep_bin(1);}
-            if(hit_end) {
+        const int steps_threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_steps);
+        const int records_threaded = steps_threaded || gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) n_steps);
+        std::vector<TimestepBinEntry> step_bin_arr;
+        int any_past_timeline_end = 0;
+        int any_ti_step_one = 0;
+        bool use_fused_parallel = steps_threaded;
+        if(use_fused_parallel)
+        {
+            try {step_bin_arr.resize((size_t)n_steps);}
+            catch(const std::bad_alloc &) {use_fused_parallel = false;}
+        }
+        if(use_fused_parallel)
+        {
+            const int *act = ActiveParticleList.data();
+#ifdef _OPENMP
+            const int step_chunk = gizmo_omp_particle_chunk((long long) n_steps);
+#pragma omp parallel for schedule(dynamic, step_chunk) if(steps_threaded) reduction(|:any_past_timeline_end,any_ti_step_one)
+#endif
+            for(long k = 0; k < n_steps; k++)
+            {
+                const int ii = act[k];
+                domain_record_step_work(ii);
+                const auto step = host_timestep_proposal(ii, ti_min_glob, ti_max_glob);
+                step_bin_arr[(size_t)k] = step;
+                any_ti_step_one |= (step.flags & 1) != 0;
+                any_past_timeline_end |= (step.flags & 2) != 0;
+            }
+            if(any_ti_step_one) {
+                (void)get_timestep_bin(1);
+            }
+            if(any_past_timeline_end) {
                 printf("we are beyond the end of the timeline (task=%d) -- clamping ti_step and requesting controlled stop\n", ThisTask); fflush(stdout);
                 endrun(90001005);
             }
         }
-
-        if(bin != binold)
+        else if(records_threaded)
         {
-            TimeBinCount[binold]--;
-            if(P[i].Type == 0)
-            {
-                TimeBinCountGas[binold]--;
-#ifdef GALSF
-                TimeBinSfr[binold] -= CellP[i].Sfr;
-                TimeBinSfr[bin] += CellP[i].Sfr;
+            const int *act = ActiveParticleList.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
 #endif
-            }
-
-#ifdef SINK_PARTICLES
-            if(P[i].Type == 5)
-            {
-                TimeBin_Sink_mass[binold] -= P[i].Sink_Mass;
-                TimeBin_Sink_dynamicalmass[binold] -= P[i].Mass;
-                TimeBin_Sink_Mdot[binold] -= P[i].Sink_Mdot;
-                if(P[i].Sink_Mass > 0) {TimeBin_Sink_Medd[binold] -= P[i].Sink_Mdot / P[i].Sink_Mass;}
-                TimeBin_Sink_mass[bin] += P[i].Sink_Mass;
-                TimeBin_Sink_dynamicalmass[bin] += P[i].Mass;
-                TimeBin_Sink_Mdot[bin] += P[i].Sink_Mdot;
-                if(P[i].Sink_Mass > 0) {TimeBin_Sink_Medd[bin] += P[i].Sink_Mdot / P[i].Sink_Mass;}
-            }
-#endif
-            prev = PrevInTimeBin[i];
-            next = NextInTimeBin[i];
-
-            if(FirstInTimeBin[binold] == i) {FirstInTimeBin[binold] = next;}
-            if(LastInTimeBin[binold] == i) {LastInTimeBin[binold] = prev;}
-            if(prev >= 0) {NextInTimeBin[prev] = next;}
-            if(next >= 0) {PrevInTimeBin[next] = prev;}
-
-            if(TimeBinCount[bin] > 0)
-            {
-                PrevInTimeBin[i] = LastInTimeBin[bin];
-                NextInTimeBin[LastInTimeBin[bin]] = i;
-                NextInTimeBin[i] = -1;
-                LastInTimeBin[bin] = i;
-            }
-            else
-            {
-                FirstInTimeBin[bin] = LastInTimeBin[bin] = i;
-                PrevInTimeBin[i] = NextInTimeBin[i] = -1;
-            }
-            TimeBinCount[bin]++;
-            if(P[i].Type == 0) {TimeBinCountGas[bin]++;}
-            P[i].TimeBin = bin;
+            for(long k = 0; k < n_steps; k++) {domain_record_step_work(act[k]);}
         }
 
-        ti_step_old = P[i].dt_step;
-        P[i].Ti_begstep += ti_step_old;
-        P[i].dt_step = ti_step;
+        /* Keep incremental relinking in encounter order on the host fallback too. */
+        if(n_steps > 0) {step_timebins_host_edit();}
+        TimestepBinState bins;
+        if(n_steps > 0) {bins.load();}
+        OTH_HOST_ACQ_IF(n_steps > 0);
+        for(long k_act = 0; k_act < n_steps; k_act++)
+        {
+            i = ActiveParticleList[k_act];
+            TimestepBinEntry step;
+            if(use_fused_parallel) {
+                step = step_bin_arr[(size_t)k_act];
+            } else {
+                if(!records_threaded) {domain_record_step_work(i);}
+                step = host_timestep_proposal(i, ti_min_glob, ti_max_glob);
+                if(step.flags & 1) {(void)get_timestep_bin(1);}
+                if(step.flags & 2) {
+                    printf("we are beyond the end of the timeline (task=%d) -- clamping ti_step and requesting controlled stop\n", ThisTask);
+                    fflush(stdout);
+                    endrun(90001005);
+                }
+            }
+            bins.relink(i, step.bin, P, CellP, PrevInTimeBin, NextInTimeBin, true);
+            P[i].Ti_begstep += P[i].dt_step;
+            P[i].dt_step = step.ti;
 #ifdef SINK_INTERACT_ON_GAS_TIMESTEP
-        update_sink_gas_search_schedule(i);
+            update_sink_gas_search_schedule(i, P, All.Ti_Current);
 #endif
-        
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
-        if(is_particle_a_special_zoom_target(i) && P[i].Mass > 0) {xyz_local[j_specialpartical_counter][0]=P[i].Pos[0]; xyz_local[j_specialpartical_counter][1]=P[i].Pos[1]; xyz_local[j_specialpartical_counter][2]=P[i].Pos[2]; special_particle_active_with_this_index[j_specialpartical_counter]=i; special_particle_mass_local[j_specialpartical_counter]=P[i].Mass; j_specialpartical_counter++;} // active on this processor, set
+            if(is_particle_a_special_zoom_target(i) && P[i].Mass > 0) {
+                const int k = j_specialpartical_counter++;
+                xyz_local[k][0] = P[i].Pos[0];
+                xyz_local[k][1] = P[i].Pos[1];
+                xyz_local[k][2] = P[i].Pos[2];
+                special_particle_active_with_this_index[k] = i;
+                special_particle_mass_local[k] = P[i].Mass;
+            }
 #endif
-        
+        }
+        if(n_steps > 0) {bins.store();}
     }
 
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
@@ -592,6 +595,7 @@ static std::vector<int> WokenParticles;
 void process_wake_ups(void)
 {
     WokenParticles.clear();
+    step_reset_wakeups();
 #ifdef FORCE_EQUAL_TIMESTEPS
     return; /* no wakeups if all particles are on the same timestep */
 #endif
@@ -652,6 +656,10 @@ void process_wake_ups(void)
 	MPI_Allreduce(&local_lowest_occupied_active_bin, &lowest_occupied_active_bin,
 	              1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
 
+        if(step_commit_wakeups(max_time_bin_active, lowest_occupied_active_bin, wakeup_bin_offset, &n)) {
+            NumForceUpdate += n;
+        } else {
+        OTH_HOST_ACQ_IF(WakeupDirtyBlockQueue && (WakeupDirtyBlockQueue[0] > 0 || WakeupDirtyBlockQueue[1]));
 	/* Dirty-sidecar scan: 2-level coarse block bitmap (WakeupDirtyBlock, ~9 KB in L1)
 	 * + contiguous WakeupDirty byte array. Tiny-N steps with 0 or few dirty blocks
 	 * run in O(N_dirty_blocks) without touching clean particles; large-N steps with
@@ -683,7 +691,7 @@ void process_wake_ups(void)
 #ifndef HYDRO_MESHLESS_FINITE_VOLUME
 	    /* a hydro-woken cell that closes its old step and opens the new one now (new_step_starts_now below) needs only a bin
 	       that is active now, which its target is (at or below its waker's); a truncated step must still end at the next kick */
-	    const int hydro_wake_starts_now = (P[idx_p].wakeup > 0) && TimeBinActive[bin] && (P[idx_p].integertime_step() == GET_INTEGERTIME_FROM_TIMEBIN(binold));
+	    const int hydro_wake_starts_now = (P[idx_p].wakeup > 0) && bin < TIMEBINS && TimeBinActive[bin] && (P[idx_p].integertime_step() == GET_INTEGERTIME_FROM_TIMEBIN(binold));
 #else
 	    const int hydro_wake_starts_now = 0;
 #endif
@@ -732,6 +740,7 @@ void process_wake_ups(void)
 		TimeBinCount[binold]--;
 		if(P[idx_p].Type == 0) {TimeBinCountGas[binold]--;}
 
+                if(n == 0) {step_timebins_host_edit();}
 		prev = PrevInTimeBin[idx_p];
 		next = NextInTimeBin[idx_p];
 
@@ -1025,6 +1034,7 @@ void process_wake_ups(void)
 		process_one_wakeup_candidate(i);
 	    }
 	}
+        }
     }
 
     sumup_large_ints(1, &n, &ntot);

@@ -195,6 +195,8 @@ static void ngl_note_geometry_write()
 static inline void ngl_note_geometry_write() {}
 #endif
 
+void gizmo_note_device_geometry_write() {ngl_note_geometry_write();}
+
 void gizmo_mark_kernel_radius_dirty_indices(const int *indices, int n)
 {
     if(!indices || n <= 0) return;
@@ -2841,6 +2843,56 @@ static inline int sidx_prepare_motion_record(SidxRaiseRecord &r, int j,
  * of a particle's velocity through gizmo_motion_bound_raise.  Motion bounds are captured immediately on
  * the host (preserving peak velocities and non-finite checks) and uploaded in one batch only if the gas
  * index is later queried by a GPU neighbour-list build. */
+void gpu_step_sidx_raise_motion_device(const int *ids, int n)
+{
+    auto *idx = &g_step_sidx;
+    auto *seg = &idx->owned;
+    if(!ids || n <= 0 || !seg->valid || seg->rebuild_needed || seg->owned_epoch_when_built != g_sidx_owned_epoch) {return;}
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    const int base = seg->source_base, end = base + seg->source_count, type_mask = idx->cache_tbm;
+    const auto *slot_of = seg->d_slot_of;
+    const auto *folds = seg->d_shear_folds;
+    auto *tiles = seg->d_tiles;
+    auto *bvh = seg->d_bvh;
+    auto *looseness = seg->looseness;
+    auto *p = P;
+    auto *cell = CellP;
+    const double touched_tiles = double(IMIN(n, seg->ntiles));
+    const bool walk = touched_tiles * seg->nlevels <= SIDX_PATH_WALK_FACTOR * double(seg->ntiles + seg->bvh_nnodes);
+    const long long faults = [&] {
+        long long bad = 0;
+        Kokkos::parallel_reduce("sidx_raise_resident_motion", n, KOKKOS_LAMBDA(int k, long long &status) {
+            const int i = ids[k];
+            if(i < base || i >= end) {return;}
+            const int type = p[i].Type;
+            if(type < 0 || type >= TILE_NUM_PTYPES || !sfc_pool_member(p + i, type_mask)) {return;}
+            SidxRaise m{};
+            if(sfc_member_motion_range(i, p, cell, m.u_min, m.u_max, &m.rho)) {++status; return;}
+            const int slot = slot_of[i - base];
+            if(slot < 0) {return;}
+            if(folds && m.u_min[0] <= m.u_max[0]) {
+                sidx_image_velocity_union(m.u_min, m.u_max, folds[2 * size_t(slot)], folds[2 * size_t(slot) + 1]);
+            }
+            auto *tile = &tiles[slot / TILE_TARGET_SIZE];
+            if(!sidx_widen(tile, m)) {return;}
+            constexpr long long changed = 1LL << 32;
+            status += changed;
+            Kokkos::atomic_max(looseness, sidx_tile_looseness_atomic(tile));
+            if(walk) {
+                for(int node = tile->bvh_leaf; node >= 0 && sidx_widen(&bvh[node], m); node = bvh[node].parent) {}
+            }
+        }, bad);
+        return bad;
+    }();
+    if(gizmo_gpu_check_last_error("sidx_raise_resident_motion", n)) {seg->rebuild_needed = 1; return;}
+    if(faults & 0xffffffffLL) {
+        seg->rebuild_needed = 1;
+        gizmo_request_controlled_stop(7740, "non-finite particle motion in the kept neighbour index", __FILE__, __LINE__, __FUNCTION__);
+        return;
+    }
+    if(!walk && (faults >> 32)) {sidx_widen_all_levels(seg);}
+}
+
 void gpu_step_sidx_raise_motion(const int *idx_host, int n)
 {
     gpu_spatial_index_t *idx = &g_step_sidx;

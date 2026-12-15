@@ -1,3 +1,4 @@
+#include "../system/gpu_particles_arena.h"
 #include <mpi.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2425,7 +2426,9 @@ void read_fof(int num)
   for(i = 0; i < NumPart; i++)
     P[i].SubNr = i;
 
+  particle_arena::layout_drain("io_compare_P_ID");
   qsort(P, NumPart, sizeof(struct particle_data), io_compare_P_ID);
+  particle_arena::layout_changed("io_compare_P_ID");
   wakeup_sidecar_invalidate();   /* P[] reordered in place → rebuild WakeupDirty from P[] next scan */
   qsort(ID_list, Nids, sizeof(fof_id_list), fof_compare_ID_list_ID);
 
@@ -2507,7 +2510,9 @@ void read_fof(int num)
   myfree(list_of_ngroups);
 
   /* restore peano-hilbert order */
+  particle_arena::layout_drain("fof_compare_P_SubNr");
   qsort(P, NumPart, sizeof(struct particle_data), fof_compare_P_SubNr);
+  particle_arena::layout_changed("fof_compare_P_SubNr");
   wakeup_sidecar_invalidate();   /* P[] reordered in place → rebuild WakeupDirty from P[] next scan */
   subfind(num);
   endrun(0);

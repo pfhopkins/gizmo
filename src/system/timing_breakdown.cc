@@ -373,7 +373,8 @@ static thread_local int tb_mpi_depth;
 static thread_local int oth_boundary = -1;
 static thread_local bool oth_boundary_started;
 bool oth_split_enabled;
-double oth_split_totals[OTH_SPLIT_FIELDS], oth_dep_depth, oth_host_acq;
+double oth_split_totals[OTH_SPLIT_FIELDS], oth_dep_depth, oth_host_acq, oth_host_acq_hot, oth_dep_depth_hot;
+double oth_host_lease[3][3], oth_active_list_debt[2], oth_host_publish[2];
 
 void OthSplitScope::begin(OthSplitBoundary boundary, bool start)
 {

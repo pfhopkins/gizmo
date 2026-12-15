@@ -327,13 +327,8 @@ int  gpu_device_node_list_publish(const int *list, int n, int base, int cap);
  * 0 = taken (done, or stopped through endrun with nothing to send: the caller still joins the exchange); 1 = not taken
  * (no node has changed; the caller runs the host form).  The release, after the exchange, publishes the drifted nodes'
  * mirrors and frees the list. */
-struct gpu_hmax_reach_record {
-    double reach;      /* the element's per-type band radius (force_hmax_per_type_radius) */
-    double growth;     /* its radius growth rate if its radius drifts with the divergence, else 0 */
-    int    leaf_node;  /* the top-level node above it, -1 if none */
-    int    valid;      /* 1 for an element the update covers (Mass > 0); the others carry nothing */
-};
-int  gpu_force_update_hmax_local(struct gpu_hmax_reach_record *reach_records);
+int gpu_force_update_hmax_local(void);
+int gpu_force_hmax_reach_changed(int no);
 int  gpu_force_update_hmax_available(void);   /* 1 when the local part runs on the device (GPU_TREE_PASSES_ON_DEVICE, not a host backend) */
 /* The per-type bands of a fresh tree on the device (force_refresh_hmax_per_type_host's result): 0 = done, 1 = not taken. */
 int  gpu_refresh_hmax_per_type(int numnodestree);

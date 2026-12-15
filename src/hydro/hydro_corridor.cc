@@ -162,6 +162,7 @@ void gizmo_hydro_corridor_import_gas_ghosts(double safety, int allow_compact)
     (void)allow_compact;
     drift_local_gas_to_current_time();
     OTH_HOST_ACQ_IF(N_gas > 0);
+    OTH_HOT_DEP_IF(N_gas > 0);
     std::vector<double> query_pos, query_h;
     query_pos.reserve(3 * (size_t)N_gas); query_h.reserve((size_t)N_gas);
     for(int i = 0; i < N_gas; i++) {
@@ -311,6 +312,7 @@ void gizmo_sym_external_csr_view(nlr_external_csr *csr, std::vector<double> &que
         for(int aa = 0; aa < n_rows; aa++) {query_radii[aa] = gsl_safety * unscaled_ptr[aa];}
     } else {
         OTH_HOST_ACQ_IF(n_rows > 0);
+        OTH_HOT_DEP_IF(n_rows > 0);
         for(int aa = 0; aa < n_rows; aa++) {
             query_radii[aa] = gsl_safety * (double)P[gizmo_sym_active_indices[aa]].KernelRadius;
         }

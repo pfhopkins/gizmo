@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include <Kokkos_Core.hpp>
+#include <algorithm>
 #include <exception>
 #include <string>
 #include <mutex>
@@ -39,7 +40,535 @@
 #include "gpu_particles_arena.h"
 #include "../declarations/gpu_dispatch_templates.h"
 #include "../mesh/gpu_neighbor_list.h"
+#include "../mesh/ghost_writeback.h"
 
+
+#include <memory>
+#include <unordered_set>
+
+namespace particle_arena {
+namespace {
+
+struct Member {
+    FieldGroup group;
+    Record record;
+    size_t offset, bytes;
+};
+
+#define MEMBER(group, record, type, member) {group, Record::record, offsetof(type, member), sizeof(type::member)}
+#define PMEMBER(group, member) MEMBER(group, Particle, particle_data, member)
+#define CMEMBER(group, member) MEMBER(group, Cell, gas_cell_data, member)
+constexpr Member members[] = {
+    PMEMBER(FG_GEOM, Pos), PMEMBER(FG_GEOM, Vel), PMEMBER(FG_GEOM, Mass),
+    PMEMBER(FG_GEOM, ID), PMEMBER(FG_GEOM, Type), PMEMBER(FG_GEOM, KernelRadius),
+    PMEMBER(FG_GEOM, Particle_DivVel), PMEMBER(FG_GEOM, GravAccel), PMEMBER(FG_GEOM, dp),
+    CMEMBER(FG_GEOM, Mass), CMEMBER(FG_GEOM, VelPred),
+#ifdef PMGRID
+    PMEMBER(FG_GEOM, GravPM),
+#endif
+#ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
+    PMEMBER(FG_GEOM, AGS_KernelRadius),
+#endif
+    PMEMBER(FG_TIMEBIN, TimeBin), PMEMBER(FG_TIMEBIN, Ti_current),
+    PMEMBER(FG_TIMEBIN, Ti_begstep), PMEMBER(FG_TIMEBIN, dt_step), PMEMBER(FG_TIMEBIN, wakeup),
+    PMEMBER(FG_TIMEBIN, GravWork), PMEMBER(FG_TIMEBIN, MinGravWorkBin),
+    CMEMBER(FG_TIMEBIN, HydroWorkEstimate), CMEMBER(FG_TIMEBIN, MinHydroWorkBin),
+#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
+    PMEMBER(FG_TIMEBIN, TimestepDilationFactor),
+#endif
+#ifdef TRANSPORT_SUBCYCLE
+    CMEMBER(FG_TIMEBIN, Transport_Dt_Subcycle),
+#endif
+    CMEMBER(FG_HYDRO_PRIM, Density), CMEMBER(FG_HYDRO_PRIM, Pressure),
+    CMEMBER(FG_HYDRO_PRIM, ConditionNumber), CMEMBER(FG_HYDRO_PRIM, Gamma),
+    CMEMBER(FG_HYDRO_PRIM, MeanMolecularWeight),
+#ifdef EOS_GENERAL
+    CMEMBER(FG_HYDRO_PRIM, SoundSpeed),
+#if defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS)
+    CMEMBER(FG_HYDRO_PRIM, CompositionType),
+#endif
+#endif
+#ifdef HYDRO_VOLUME_CORRECTIONS
+    CMEMBER(FG_HYDRO_PRIM, Volume_0), CMEMBER(FG_HYDRO_PRIM, Volume_1),
+#endif
+    CMEMBER(FG_GRAD, Gradients),
+#ifdef TURB_DIFFUSION
+    CMEMBER(FG_GRAD, TD_DiffCoeff),
+#endif
+    CMEMBER(FG_HYDRO_ACCUM, HydroAccel), CMEMBER(FG_HYDRO_ACCUM, DtInternalEnergy),
+    CMEMBER(FG_HYDRO_ACCUM, MaxSignalVel),
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+    CMEMBER(FG_GEOM, MassTrue), CMEMBER(FG_HYDRO_ACCUM, dMass), CMEMBER(FG_HYDRO_ACCUM, DtMass),
+#endif
+#ifdef MAGNETIC
+    CMEMBER(FG_HYDRO_PRIM, B), CMEMBER(FG_HYDRO_PRIM, BPred), CMEMBER(FG_HYDRO_ACCUM, DtB),
+#endif
+    CMEMBER(FG_THERM_COOL, InternalEnergy), CMEMBER(FG_THERM_COOL, InternalEnergyPred),
+    CMEMBER(FG_THERM_COOL, Temperature),
+#if defined(COOLING) || defined(RT_CHEM_PHOTOION)
+    CMEMBER(FG_THERM_COOL, Ne), CMEMBER(FG_THERM_COOL, HI),
+#endif
+#ifdef GALSF
+    CMEMBER(FG_THERM_COOL, Sfr),
+#endif
+#ifdef METALS
+    PMEMBER(FG_THERM_COOL, Metallicity),
+#endif
+#ifdef GALSF_FB_TURNOFF_COOLING
+    CMEMBER(FG_THERM_COOL, DelayTimeCoolingSNe),
+#endif
+#ifdef SINK_PARTICLES
+    PMEMBER(FG_THERM_COOL, Sink_Mass), PMEMBER(FG_THERM_COOL, Sink_Mdot),
+#endif
+#if defined(RADTRANSFER) || defined(RT_USE_GRAVTREE_SAVE_RAD_ENERGY)
+    CMEMBER(FG_RT, Rad_E_gamma),
+#endif
+#ifdef RADTRANSFER
+    CMEMBER(FG_RT, Rad_Kappa), CMEMBER(FG_RT, Rad_Je), CMEMBER(FG_RT, ET),
+#ifdef RT_EVOLVE_ENERGY
+    CMEMBER(FG_RT, Rad_E_gamma_Pred), CMEMBER(FG_RT, Dt_Rad_E_gamma),
+#endif
+#endif
+#if defined(RT_EVOLVE_FLUX) || defined(RT_USE_GRAVTREE_SAVE_RAD_FLUX)
+    CMEMBER(FG_RT, Rad_Flux),
+#ifdef RT_EVOLVE_FLUX
+    CMEMBER(FG_RT, Rad_Flux_Pred),
+#endif
+#endif
+    {FG_COLD_ALL, Record::Particle, 0, sizeof(particle_data)},
+    {FG_COLD_ALL, Record::Cell, 0, sizeof(gas_cell_data)}
+};
+#undef CMEMBER
+#undef PMEMBER
+#undef MEMBER
+
+struct PackedMember {
+    Member member;
+    size_t offset;
+    bool edited;
+};
+
+using Exec = Kokkos::DefaultExecutionSpace;
+template<class T> using HostBuffer = Kokkos::View<T *, GIZMO_KOKKOS_PINNED_HOST_SPACE>;
+template<class T> using DeviceBuffer = Kokkos::View<T *, GIZMO_KOKKOS_DEVICE_SPACE>;
+
+struct Lease {
+    FieldGroup group;
+    Access access;
+    HostUse use;
+#ifdef OTH_P0_SCOREBOARD
+    int site_index = -1;
+#endif
+    int count, gas_prefix, unique_rows = 0, cell_rows = 0;
+    std::size_t stride = 1;
+    bool device;
+    HostBuffer<int> ids;
+    HostBuffer<unsigned char> values;
+    HostBuffer<PackedMember> columns;
+    DeviceBuffer<int> device_ids;
+    DeviceBuffer<unsigned char> device_values;
+    DeviceBuffer<PackedMember> device_columns;
+};
+
+struct GroupState {
+    int host_readers = 0, device_readers = 0;
+    bool host_writer = false, device_writer = false;
+    std::unique_ptr<Lease> pending;
+};
+
+#ifdef OTH_P0_SCOREBOARD
+struct LeaseSite {
+    std::string site;
+    FieldGroup group;
+    HostUse use;
+    double calls = 0., rows = 0., bytes = 0.;
+    double published_rows = 0., published_bytes = 0.;
+};
+std::vector<LeaseSite> rank_zero_lease_sites;
+
+void record_lease_site(Lease &lease, const char *site_name, double bytes)
+{
+    if(ThisTask != 0) {return;}
+    const char *site = site_name ? site_name : "(unspecified)";
+    try {
+        auto match = [&](const LeaseSite &entry) {
+            return entry.group == lease.group && entry.use == lease.use && entry.site == site;
+        };
+        auto entry = std::find_if(rank_zero_lease_sites.begin(), rank_zero_lease_sites.end(), match);
+        if(entry == rank_zero_lease_sites.end()) {
+            rank_zero_lease_sites.push_back({site, lease.group, lease.use});
+            entry = rank_zero_lease_sites.end() - 1;
+        }
+        lease.site_index = int(entry - rank_zero_lease_sites.begin());
+        ++entry->calls;
+        entry->rows += lease.unique_rows;
+        entry->bytes += bytes;
+    } catch(const std::bad_alloc &) {
+        // The MPI-reduced totals do not depend on the optional per-site breakdown.
+    }
+}
+#endif
+
+constexpr FieldMask all_groups = fields(FG_COLD_ALL) - 1;
+GroupState group_state[FG_COLD_ALL];
+LayoutStamp current_layout{1};
+
+FieldMask expand(FieldMask mask)
+{
+    return (mask & fields(FG_COLD_ALL)) ? all_groups : mask;
+}
+
+void require(bool condition, const char *message)
+{
+    if(!condition) {gizmo_fatal_fast_exit(7726, message);}
+}
+
+template<class F> void for_groups(FieldMask mask, F apply)
+{
+    for(unsigned g = 0; g < FG_COLD_ALL; ++g) {
+        if(mask & (FieldMask{1} << g)) {apply(group_state[g]);}
+    }
+}
+
+void release_lease(const Lease &lease)
+{
+    for_groups(expand(fields(lease.group)), [&](GroupState &state) {
+        if(lease.access == Access::Read) {--state.host_readers;}
+        else {state.host_writer = false;}
+    });
+}
+
+void wait_for_producers()
+{
+    Kokkos::fence("particle_arena_host");
+    for(auto &state : group_state) {state.pending.reset();}
+}
+
+KOKKOS_INLINE_FUNCTION
+void transfer_row(int row, const int *ids, int gas_prefix, particle_data *p, gas_cell_data *cell,
+                  unsigned char *values, size_t stride, const PackedMember *columns, int ncols, bool publish)
+{
+    const int i = ids[row];
+    unsigned char *packed = values + size_t(row) * stride;
+    if(!publish) {packed[0] = i < gas_prefix && p[i].Type == 0;}
+    for(int c = 0; c < ncols; ++c) {
+        const PackedMember &col = columns[c];
+        if(publish && !col.edited) {continue;}
+        if(col.member.record == Record::Cell && !packed[0]) {
+            if(!publish) {
+                for(size_t b = 0; b < col.member.bytes; ++b) {packed[col.offset + b] = 0;}
+            }
+            continue;
+        }
+        unsigned char *canonical = col.member.record == Record::Particle
+            ? reinterpret_cast<unsigned char *>(p + i) : reinterpret_cast<unsigned char *>(cell + i);
+        canonical += col.member.offset;
+        unsigned char *value = packed + col.offset;
+        if(publish) {
+            for(size_t b = 0; b < col.member.bytes; ++b) {
+                if(canonical[b] != value[b]) {canonical[b] = value[b];}
+            }
+        } else {
+            for(size_t b = 0; b < col.member.bytes; ++b) {value[b] = canonical[b];}
+        }
+    }
+}
+
+void transfer(Lease &lease, bool publish)
+{
+    auto *p = P;
+    auto *cell = CellP;
+    const int gas_prefix = lease.gas_prefix, ncols = lease.columns.extent_int(0);
+    const size_t stride = lease.stride;
+    if(!lease.device) {
+        for(int row = 0; row < lease.count; ++row) {
+            transfer_row(row, lease.ids.data(), gas_prefix, p, cell, lease.values.data(),
+                         stride, lease.columns.data(), ncols, publish);
+        }
+        return;
+    }
+    const Exec exec;
+    Kokkos::deep_copy(exec, lease.device_columns, lease.columns);
+    if(publish) {Kokkos::deep_copy(exec, lease.device_values, lease.values);}
+    else {Kokkos::deep_copy(exec, lease.device_ids, lease.ids);}
+    const auto *ids = lease.device_ids.data();
+    const auto *cols = lease.device_columns.data();
+    auto *values = lease.device_values.data();
+    Kokkos::parallel_for(publish ? "particle_fields_publish" : "particle_fields_gather",
+                         Kokkos::RangePolicy<Exec>(exec, 0, lease.count), KOKKOS_LAMBDA(int row) {
+        transfer_row(row, ids, gas_prefix, p, cell, values, stride, cols, ncols, publish);
+    });
+    if(!publish) {
+        Kokkos::deep_copy(exec, lease.values, lease.device_values);
+        exec.fence("particle_fields_gather");
+    }
+}
+
+PackedMember *find_member(Lease *lease, Record record, size_t offset)
+{
+    if(!lease) {return nullptr;}
+    for(unsigned c = 0; c < lease->columns.extent(0); ++c) {
+        auto &col = lease->columns(c);
+        if(col.member.record == record && col.member.offset == offset) {return &col;}
+    }
+    return nullptr;
+}
+
+} // namespace
+
+LayoutStamp layout_stamp() {return current_layout;}
+
+DevicePhase device_begin(FieldMask reads, FieldMask writes, const char *site)
+{
+    (void)site;
+    writes = expand(writes);
+    reads = expand(reads) & ~writes;
+    for_groups(writes, [](GroupState &state) {
+        require(!state.host_readers && !state.host_writer && !state.device_readers && !state.device_writer,
+                "conflicting particle arena writer");
+        state.device_writer = true;
+    });
+    for_groups(reads, [](GroupState &state) {
+        require(!state.host_writer && !state.device_writer, "conflicting particle arena reader");
+        ++state.device_readers;
+    });
+    return {P, CellP, current_layout, writes, reads};
+}
+
+void device_end(DevicePhase &phase)
+{
+    require(phase.layout.generation == current_layout.generation, "stale particle arena device phase");
+    for_groups(phase.writes, [](GroupState &state) {state.device_writer = false;});
+    for_groups(phase.reads, [](GroupState &state) {--state.device_readers;});
+    phase = {};
+}
+
+bool host_acquire(FieldGroup group, Slots slots, Side index_side,
+                  Access access, HostUse use, const char *site, HostFields &out)
+{
+    if(out.lease_ || group > FG_COLD_ALL || slots.count < 0 ||
+       slots.layout.generation != current_layout.generation) {return false;}
+    if(slots.count == 0) {return true;}
+    const int nlocal = ghost_get_num_local();
+    if(!slots.ids && (slots.first < 0 || slots.first > nlocal || slots.count > nlocal - slots.first)) {return false;}
+    bool conflict = false;
+    for_groups(expand(fields(group)), [&](GroupState &state) {
+        conflict |= state.host_writer || state.device_writer ||
+                    (access == Access::ReadWrite && (state.host_readers || state.device_readers));
+    });
+    if(conflict) {return false;}
+
+    wait_for_producers();
+    auto lease = std::unique_ptr<Lease>(new (std::nothrow) Lease{});
+    if(!lease) {return false;}
+    lease->group = group;
+    lease->access = access;
+    lease->use = use;
+    lease->count = slots.count;
+    lease->gas_prefix = N_gas;
+    lease->device = !gizmo_gpu_default_space_is_host() && !gizmo_gpu_memory_is_host_coherent();
+    try {
+        using Kokkos::view_alloc;
+        using Kokkos::WithoutInitializing;
+        lease->ids = HostBuffer<int>(view_alloc(WithoutInitializing, "particle_fields_ids"), slots.count);
+        if(!slots.ids) {
+            for(int row = 0; row < slots.count; ++row) {lease->ids(row) = slots.first + row;}
+        } else if(index_side == Side::Device) {
+            using DeviceIDs = Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+            Kokkos::deep_copy(lease->ids, DeviceIDs(slots.ids, slots.count));
+        } else {
+            memcpy(lease->ids.data(), slots.ids, size_t(slots.count) * sizeof(int));
+        }
+        std::unordered_set<int> unique;
+        for(int row = 0; row < slots.count; ++row) {
+            const int i = lease->ids(row);
+            if(i < 0 || i >= nlocal) {return false;}
+            if(slots.ids && !unique.insert(i).second && access == Access::ReadWrite) {return false;}
+        }
+        lease->unique_rows = slots.ids ? int(unique.size()) : slots.count;
+        int ncols = 0;
+        for(const auto &member : members) {ncols += member.group == group;}
+        lease->columns = HostBuffer<PackedMember>(view_alloc(WithoutInitializing, "particle_fields_columns"), ncols);
+        int c = 0;
+        constexpr size_t alignment = alignof(particle_data) > alignof(gas_cell_data)
+            ? alignof(particle_data) : alignof(gas_cell_data);
+        for(const auto &member : members) {
+            if(member.group != group) {continue;}
+            lease->stride = (lease->stride + alignment - 1) & ~(alignment - 1);
+            lease->columns(c++) = {member, lease->stride, false};
+            lease->stride += member.bytes;
+        }
+        lease->stride = (lease->stride + alignment - 1) & ~(alignment - 1);
+        const size_t bytes = size_t(slots.count) * lease->stride;
+        lease->values = HostBuffer<unsigned char>(view_alloc(WithoutInitializing, "particle_fields_values"), bytes);
+        if(lease->device) {
+            if(!gizmo_device_has_room(bytes + size_t(slots.count) * sizeof(int), 0.5)) {return false;}
+            lease->device_values = DeviceBuffer<unsigned char>(view_alloc(WithoutInitializing, "particle_fields_values_device"), bytes);
+            lease->device_ids = DeviceBuffer<int>(view_alloc(WithoutInitializing, "particle_fields_ids_device"), slots.count);
+            lease->device_columns = DeviceBuffer<PackedMember>(view_alloc(WithoutInitializing, "particle_fields_columns_device"), ncols);
+        }
+        transfer(*lease, false);
+        for(int row = 0; row < slots.count; ++row) {
+            if(lease->values(size_t(row) * lease->stride) &&
+               (!slots.ids || unique.erase(lease->ids(row)))) {++lease->cell_rows;}
+        }
+    } catch(const std::exception &) {
+        wait_for_producers();
+        return false;
+    }
+    for_groups(expand(fields(group)), [&](GroupState &state) {
+        if(access == Access::Read) {++state.host_readers;}
+        else {state.host_writer = true;}
+    });
+#ifdef OTH_P0_SCOREBOARD
+    OTH_HOST_ACQ_IF(true);
+    const int index = static_cast<int>(use);
+    if(use != HostUse::Legacy) {--oth_host_acq_hot;}
+    OTH_HOT_DEP_IF(use == HostUse::Legacy && lease->device);
+    ++oth_host_lease[index][0];
+    oth_host_lease[index][1] += lease->unique_rows;
+    double bytes = 0.;
+    for(unsigned c = 0; c < lease->columns.extent(0); ++c) {
+        const Member &member = lease->columns(c).member;
+        bytes += double(member.bytes) * (member.record == Record::Cell ? lease->cell_rows : lease->unique_rows);
+    }
+    oth_host_lease[index][2] += bytes;
+    record_lease_site(*lease, site, bytes);
+#else
+    (void)site;
+#endif
+    out.lease_ = lease.release();
+    return true;
+}
+
+HostFields::~HostFields()
+{
+#ifndef NDEBUG
+    if(auto *lease = static_cast<Lease *>(lease_)) {
+        for(unsigned c = 0; c < lease->columns.extent(0); ++c) {
+            require(!lease->columns(c).edited, "unpublished particle arena edit");
+        }
+    }
+#endif
+    discard();
+}
+
+const int *HostFields::slots() const
+{
+    const auto *lease = static_cast<Lease *>(lease_);
+    return lease ? lease->ids.data() : nullptr;
+}
+
+int HostFields::size() const
+{
+    const auto *lease = static_cast<Lease *>(lease_);
+    return lease ? lease->count : 0;
+}
+
+bool HostFields::has_cell(int row) const
+{
+    const auto *lease = static_cast<Lease *>(lease_);
+    return lease && row >= 0 && row < lease->count && lease->values(size_t(row) * lease->stride);
+}
+
+ConstColumn HostFields::read(Record record, size_t member_offset) const
+{
+    auto *lease = static_cast<Lease *>(lease_);
+    const auto *col = find_member(lease, record, member_offset);
+    return col ? ConstColumn{reinterpret_cast<const std::byte *>(lease->values.data() + col->offset), lease->stride}
+               : ConstColumn{};
+}
+
+Column HostFields::edit(Record record, size_t member_offset)
+{
+    auto *lease = static_cast<Lease *>(lease_);
+    auto *col = find_member(lease, record, member_offset);
+    if(!col || lease->access != Access::ReadWrite) {return {};}
+    col->edited = true;
+    return {reinterpret_cast<std::byte *>(lease->values.data() + col->offset), lease->stride};
+}
+
+void HostFields::discard()
+{
+    std::unique_ptr<Lease> lease(static_cast<Lease *>(lease_));
+    lease_ = nullptr;
+    if(lease) {release_lease(*lease);}
+}
+
+void HostFields::publish()
+{
+    std::unique_ptr<Lease> lease(static_cast<Lease *>(lease_));
+    lease_ = nullptr;
+    if(!lease) {return;}
+    release_lease(*lease);
+    bool edited = false;
+#ifdef OTH_P0_SCOREBOARD
+    int rows = 0;
+    double bytes = 0.;
+#endif
+    for(unsigned c = 0; c < lease->columns.extent(0); ++c) {
+        const auto &column = lease->columns(c);
+        if(!column.edited) {continue;}
+        edited = true;
+#ifdef OTH_P0_SCOREBOARD
+        const int n = column.member.record == Record::Cell ? lease->cell_rows : lease->unique_rows;
+        rows = std::max(rows, n);
+        bytes += double(n) * column.member.bytes;
+#endif
+    }
+#ifdef OTH_P0_SCOREBOARD
+    oth_host_publish[0] += rows;
+    oth_host_publish[1] += bytes;
+    if(edited && lease->site_index >= 0) {
+        auto &entry = rank_zero_lease_sites[lease->site_index];
+        entry.published_rows += rows;
+        entry.published_bytes += bytes;
+    }
+#endif
+    if(!edited) {return;}
+    try {
+        transfer(*lease, true);
+        if(lease->device) {
+            const FieldGroup owner = lease->group == FG_COLD_ALL ? FG_GEOM : lease->group;
+            group_state[owner].pending = std::move(lease);
+        }
+    } catch(const std::exception &) {
+        wait_for_producers();
+        gizmo_request_controlled_stop(7726, "particle arena scatter failed", __FILE__, __LINE__, __FUNCTION__);
+    }
+}
+
+#ifdef OTH_P0_SCOREBOARD
+void report_host_leases()
+{
+    if(ThisTask != 0) {return;}
+    const char *group_names[] = {"geom", "timebin", "hydro_prim", "grad", "hydro_accum", "therm_cool", "rt", "cold_all"};
+    const char *use_names[] = {"legacy", "module", "cold"};
+    for(const auto &entry : rank_zero_lease_sites) {
+        printf("..oth_lease_site rank=0 site=%s group=%s use=%s calls=%.0f rows=%.0f bytes=%.0f published_rows=%.0f published_bytes=%.0f\n",
+               entry.site.c_str(), group_names[entry.group], use_names[static_cast<int>(entry.use)],
+               entry.calls, entry.rows, entry.bytes, entry.published_rows, entry.published_bytes);
+    }
+}
+#endif
+
+void layout_drain(const char *site)
+{
+    (void)site;
+    for(const auto &state : group_state) {
+        require(!state.host_readers && !state.host_writer && !state.device_readers && !state.device_writer,
+                "particle layout change with a live authority lease");
+    }
+    if(Kokkos::is_initialized()) {wait_for_producers();}
+}
+
+void layout_changed(const char *site)
+{
+    (void)site;
+    ++current_layout.generation;
+}
+
+} // namespace particle_arena
 
 /* Under UVM-canonical particles, P[] and CellP[] live in
  * Kokkos::SharedSpace and the arena is a pure pointer alias. Acquire copies

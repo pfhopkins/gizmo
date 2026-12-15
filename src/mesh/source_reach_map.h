@@ -40,6 +40,14 @@
 void source_reach_map_build(int usable);
 /* At the start of a tree build: until rebuilt, symmetric exports use the node bound. */
 void source_reach_map_invalidate(void);
+void source_reach_map_release();
+
+struct SourceReachCoverage {
+    const float *radius;
+    int count;
+    double drift;
+};
+SourceReachCoverage source_reach_map_coverage();
 /* At a rank-uniform point after force_update_hmax() (or inside a symmetric discovery / end of hydro at the treebuild
  * timestamp): build the map now if the gate wants it, no time has passed since the last tree build, and either it is
  * not built yet or (defensive path when built pre-density) force_update_hmax() advanced the hmax generation with >= 5%

@@ -69,8 +69,8 @@ int LowestOccupiedTimeBinGlobal;
 
 int FirstInTimeBin[TIMEBINS];
 int LastInTimeBin[TIMEBINS];
-std::vector<int> NextInTimeBin;
-std::vector<int> PrevInTimeBin;
+int *NextInTimeBin;
+int *PrevInTimeBin;
 
 size_t HighMark_run, HighMark_domain, HighMark_gravtree,
   HighMark_pmperiodic, HighMark_pmnonperiodic, HighMark_gasdensity, HighMark_hydro, HighMark_GasGrad;

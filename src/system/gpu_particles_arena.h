@@ -1,21 +1,4 @@
-/* gpu_particles_arena.h
- *
- * Decomp-scoped persistent SharedSpace arrays for P[] and CellP[].
- * Replaces per-kernel transient kokkos_malloc/memcpy/free pairs in
- * full-neighbor GPU kernels (density, gradient, hydro, AGS, sinks, feedback,
- * turb, sidm, solids, RT-source, ngb-list).
- *
- * Lifetime: allocated on first acquire after domain decomp; reused across
- * all GPU kernels in the step; invalidated by domain decomp, merge/split,
- * and ghost-exchange writeback. Storage lives in GIZMO_KOKKOS_SHARED_SPACE
- * (= Kokkos::SharedSpace = CudaUVMSpace / HIPManagedSpace), so host writes
- * are visible to device kernels without explicit deep_copy.
- *
- * Batch-active kernels (cooling, nuclear, rt_chem) use compact 32 KB
- * allocators and intentionally bypass this arena.
- *
- * Written by Phil Hopkins (phopkins@caltech.edu) for GIZMO.
- */
+/* Access to the canonical particle and cell arrays and their staging helpers. */
 
 #ifndef GIZMO_GPU_PARTICLES_ARENA_H
 #define GIZMO_GPU_PARTICLES_ARENA_H
@@ -30,14 +13,7 @@ struct DriftKickTableView;
 extern "C" {
 #endif
 
-/* Acquire arena pointers, sized for at least min_capacity entries.
- * If a valid arena of sufficient capacity already exists, host data is
- * re-memcpy'd into it (cheap on UVM if pages are still device-resident).
- * Otherwise frees any existing arena, allocates fresh, and copies.
- *
- * min_capacity should be NumPart + N_ghosts (or a safe upper bound including
- * Step-8 adaptive ghost headroom). Caller passes the host P/CellP pointers
- * to seed the arena. */
+/* Bind aliases to the canonical arrays for legacy callers. */
 void gpu_particles_arena_acquire(int min_capacity,
                                  struct particle_data *P_host,
                                  struct gas_cell_data *CellP_host);
@@ -276,5 +252,81 @@ void gpu_particles_arena_prefetch_ranges_both(int p_start, int p_count, int gas_
                                             int other_start, int other_count);
 #endif
 
+
+#ifdef __cplusplus
+#include <cstddef>
+#include <cstdint>
+
+namespace particle_arena {
+
+enum FieldGroup : std::uint8_t {
+    FG_GEOM, FG_TIMEBIN, FG_HYDRO_PRIM, FG_GRAD, FG_HYDRO_ACCUM, FG_THERM_COOL, FG_RT, FG_COLD_ALL
+};
+using FieldMask = std::uint16_t;
+constexpr FieldMask fields(FieldGroup group)
+{
+    return FieldMask{1} << static_cast<unsigned>(group);
+}
+
+struct LayoutStamp { std::uint64_t generation; };
+
+struct Slots {
+    const int *ids;  // Null denotes [first, first + count).
+    int first;
+    int count;
+    LayoutStamp layout;
+};
+
+enum class Side : std::uint8_t { Host, Device };
+enum class Access : std::uint8_t { Read, ReadWrite };
+enum class Record : std::uint8_t { Particle, Cell };
+enum class HostUse : std::uint8_t { Legacy, Module, Cold };
+
+struct DevicePhase {
+    particle_data *p;
+    gas_cell_data *cell;
+    LayoutStamp layout;
+    FieldMask writes;
+    FieldMask reads;
+};
+
+struct ConstColumn { const std::byte *data; std::size_t stride; };
+struct Column { std::byte *data; std::size_t stride; };
+
+class HostFields {
+public:
+    HostFields() = default;
+    ~HostFields();
+    HostFields(const HostFields &) = delete;
+    HostFields &operator=(const HostFields &) = delete;
+
+    const int *slots() const;
+    int size() const;
+    bool has_cell(int row) const;
+    ConstColumn read(Record record, std::size_t member_offset) const;
+    Column edit(Record record, std::size_t member_offset);
+    void publish();
+    void discard();
+
+private:
+    friend bool host_acquire(FieldGroup, Slots, Side, Access, HostUse,
+                             const char *, HostFields &);
+    void *lease_ = nullptr;
+};
+
+LayoutStamp layout_stamp();
+#ifdef OTH_P0_SCOREBOARD
+void report_host_leases();
+#endif
+// Enqueue phases on the default execution instance, from the simulation control thread.
+DevicePhase device_begin(FieldMask reads, FieldMask writes, const char *site);
+void device_end(DevicePhase &phase);
+bool host_acquire(FieldGroup group, Slots slots, Side index_side,
+                  Access access, HostUse use, const char *site, HostFields &out);
+void layout_drain(const char *site);
+void layout_changed(const char *site);
+
+} // namespace particle_arena
+#endif
 
 #endif /* GIZMO_GPU_PARTICLES_ARENA_H */

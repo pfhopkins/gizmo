@@ -31,6 +31,7 @@
 
 void reconstruct_timebins(int prefer_host)
 {
+    step_invalidate_active();
     int bin;
     long long glob_sum;
 
@@ -231,6 +232,8 @@ void reconstruct_timebins(int prefer_host)
         }
     }
     
+    step_rebuild_timebin_membership();
+
     if(have_gpu_recs)
     {
         ActiveParticleList.clear();
@@ -250,6 +253,7 @@ void reconstruct_timebins(int prefer_host)
         make_list_of_active_particles();
     }
     
+    step_materialize_active();
     NumForceUpdate = 0;
     for (int i : ActiveParticleList)
     {
