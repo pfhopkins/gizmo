@@ -1,0 +1,47 @@
+InitCondFile                       ketju_regions_ics
+OutputDir                          output
+
+% kpc, 1e10 Msun, km/s; a step of 1e-6 takes a star at 2 km/s 0.4 region radii far
+TimeBegin                          0
+TimeMax                            8e-6
+TimeBetSnapshot                    8e-6
+TimeOfFirstSnapshot                0
+TimeBetStatistics                  8e-6
+MaxSizeTimestep                    1e-6
+MinSizeTimestep                    1e-14
+BoxSize                            1.3e-3
+
+UnitLength_in_cm                   3.085678e21
+UnitMass_in_g                      1.989e43
+UnitVelocity_in_cm_per_s           1e5
+HubbleParam                        1
+
+% four region radii, so that the stars around the heaviest one get shorter steps than the others
+Softening_Type0                    2e-5
+Softening_Type1                    2e-5
+Softening_Type2                    2e-5
+Softening_Type3                    2e-5
+Softening_Type4                    2e-5
+Softening_Type5                    2e-5
+Softening_Type0_MaxPhysLimit       2e-5
+Softening_Type1_MaxPhysLimit       2e-5
+Softening_Type2_MaxPhysLimit       2e-5
+Softening_Type3_MaxPhysLimit       2e-5
+Softening_Type4_MaxPhysLimit       2e-5
+Softening_Type5_MaxPhysLimit       2e-5
+
+KetjuRegionRadius                  5e-6
+KetjuMinStarMass                   8e-12
+
+ErrTolIntAccuracy                  0.002
+ErrTolTheta                        0.5
+ErrTolForceAcc                     0.0025
+CourantFac                         0.4
+MaxRMSDisplacementFac              0.125
+TreeDomainUpdateFrequency          0.1
+DesNumNgb                          32
+MaxNumNgbDeviation                 1
+PartAllocFactor                    5
+CpuTimeBetRestartFile              1800
+ResubmitOn                         0
+ResubmitCommand                    none
