@@ -229,6 +229,7 @@ void stellar_evolution_tables_load(void)
         err |= stbl_read(f, "lifetime_yr", H5T_NATIVE_DOUBLE, StellarTbl.lifetime_yr, STBL_NZ, STBL_NM);
         err |= stbl_read(f, "remnant_mass", H5T_NATIVE_DOUBLE, StellarTbl.remnant_mass, STBL_NZ, STBL_NM);
         err |= stbl_read(f, "remnant_type", H5T_NATIVE_INT, StellarTbl.remnant_type, STBL_NZ, STBL_NM);
+        for(int k = 0; !err && k < STBL_NZ * STBL_NM; k++) {if(StellarTbl.remnant_type[k] < REM_WD || StellarTbl.remnant_type[k] > REM_DBH) {printf("ERROR: stellar evolution table: remnant_type %d at grid star %d is none of 0 to 6\n", StellarTbl.remnant_type[k], k); err = 1;}}
         err |= stbl_read(f, "t_PMS", H5T_NATIVE_DOUBLE, StellarTbl.t_PMS, STBL_NZ, STBL_NM);
         for(int k = 0; k < N3; k++) {err |= stbl_read(f, n3[k], H5T_NATIVE_FLOAT, *f3[k], STBL_NZ, STBL_NM, STBL_NAGE);}
         err |= stbl_read(f, "surface_abundances", H5T_NATIVE_FLOAT, StellarTbl.surface_abundances, STBL_NZ, STBL_NM, STBL_NAGE, STBL_NELEM);

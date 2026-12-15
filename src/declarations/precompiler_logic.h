@@ -2320,6 +2320,9 @@
 #if defined(INPUT_READ_STELLA_STARS) && !defined(GALSF_RESOLVEDISM)
 #error "INPUT_READ_STELLA_STARS needs GALSF_RESOLVEDISM"
 #endif
+#if defined(GALSF_RESOLVEDISM_SN_ENERGY_FROM_TABLES) && !defined(GALSF_RESOLVEDISM)
+#error "GALSF_RESOLVEDISM_SN_ENERGY_FROM_TABLES needs GALSF_RESOLVEDISM (single stars)"
+#endif
 #if defined(GALSF_RESOLVEDISM) && !defined(GALSF)
 #error "GALSF_RESOLVEDISM needs GALSF (the stars' formation times)"
 #endif
@@ -2346,7 +2349,10 @@
 #if defined(GALSF_FB_THERMAL) || defined(GALSF_FB_FIRE_STELLAREVOLUTION)
 #error "GALSF_RESOLVEDISM: single stars are no source of GALSF_FB_THERMAL or GALSF_FB_FIRE_STELLAREVOLUTION (feedback of stellar populations)"
 #endif
-/* with GALSF_FB_MECHANICAL the deaths of single stars are timed by the stellar tables (galaxy_sf/single_star_feedback.cc); no ejecta yet */
+#if defined(COSMIC_RAY_SUBGRID_LEBRON) && defined(GALSF_FB_MECHANICAL)
+#error "GALSF_RESOLVEDISM: cosmic rays from single-star supernovae are not implemented yet (COSMIC_RAY_SUBGRID_LEBRON takes the supernova rate of a population for every Type-4 particle)"
+#endif
+/* with GALSF_FB_MECHANICAL the deaths of single stars are timed by the stellar tables (galaxy_sf/single_star_feedback.cc); AGB deaths have no ejecta yet */
 #if defined(GALSF_FB_MECHANICAL) && !defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
 #error "GALSF_RESOLVEDISM: GALSF_FB_MECHANICAL for single stars needs GALSF_RESOLVEDISM_STELLAR_TABLES"
 #endif

@@ -1405,6 +1405,7 @@ double mechanical_fb_calculate_eventrates(int i, double dt);
 #if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM) && defined(GALSF_FB_MECHANICAL)
 double single_star_eventrates(int i, double dt);
 void single_star_events_open(void);
+void single_star_feedback_start(void);
 void single_star_particle2in(struct addFB_evaluate_data_in_ *in, int i, int fb_loop_iteration);
 void single_star_feedback_prepare(const int *list, int n);
 void single_star_feedback_finish(void);
