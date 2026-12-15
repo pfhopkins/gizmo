@@ -10,7 +10,10 @@ the gas gains the ejecta mass and their metal mass (C to Zn), the star keeps the
 conserved, each cell gains the share m W(r/h) / sum of the ejecta mass (cubic spline, one kernel radius h fitted for all cells)
 and with it the momentum of that mass at the star's velocity and no other (the default supernova is thermal), the gas gains
 as heat 1e51 erg plus the kinetic energy lost in the mixing, 1/2 m dm/(m + dm) V^2 per cell, and
-single_star_events.txt has one supernova row with these numbers. The tables are installed with
+single_star_events.txt has one supernova row with these numbers.
+Two more runs, in which nothing but MaxStellarTimestep limits the step below the length of the run: a star that dies after 5.5
+steps of 15 yr must explode at the sixth, and a star past its death at the start must leave the run its two longest steps (a step is at most
+half the run). The tables are installed with
 scripts/get_stella_tables.sh; set STELLA_TABLES_PREFIX if they are not in its default place."""
 from os import chdir, environ, getcwd
 from pathlib import Path
@@ -90,12 +93,17 @@ def test_single_star_sn_ejecta():
     t_end = 16 * STEP
     make_single_star_sn_ejecta_ics(str(TEST_DIR / f"{TEST_NAME}_ics.hdf5"), m, z, t_end - 0.5 * STEP - age / YR_PER_CODE_TIME, V_STAR)
     make_single_star_sn_ejecta_ics(str(TEST_DIR / f"{TEST_NAME}_twin_ics.hdf5"), m, z, t_end + 3 * STEP - age / YR_PER_CODE_TIME, V_STAR)
+    for tag, t_death in (("_cap", 5.5 * STEP), ("_dead", -1.0e3 / YR_PER_CODE_TIME)):
+        make_single_star_sn_ejecta_ics(str(TEST_DIR / f"{TEST_NAME}{tag}_ics.hdf5"), m, z, t_death - age / YR_PER_CODE_TIME, V_STAR)
     over = {"StellarTablesFile": str(tab)}
     ranks, threads = default_mpi_ranks(), default_omp_threads()
     build_and_run_test(TEST_NAME, ranks, threads, params_name=f"{TEST_NAME}_twin", param_overrides=over)
     cwd = getcwd(); chdir(TEST_DIR)
     try:
         run_test(TEST_NAME, ranks, threads, param_overrides=over)   # the same build, the event run
+        for tag in ("_cap", "_dead"):
+            run_test(TEST_NAME, ranks, threads, param_overrides={**over, "InitCondFile": f"{TEST_NAME}{tag}_ics", "OutputDir": f"output_{TEST_NAME}{tag}", "MaxSizeTimestep": 1.1 * t_end,
+                                                                 "MaxStellarTimestep": 1.05 * STEP * YR_PER_CODE_TIME}, log_suffix=tag)
     finally:
         chdir(cwd)
     ev, sev = final_gas_and_star(problem_output_dir(TEST_NAME))
@@ -136,3 +144,10 @@ def test_single_star_sn_ejecta():
     assert abs(float(r[8]) - mej) <= 1e-10 * mej and abs(float(r[9]) - (m - mej)) <= 1e-10 * m and float(r[10]) == E_SN, f"row {r}"
     twin_rows = [ln for ln in (Path(problem_output_dir(TEST_NAME, f"{TEST_NAME}_twin")) / "single_star_events.txt").read_text().split("\n") if ln.strip() and not ln.startswith("#")]
     assert not twin_rows, f"the twin's star has rows: {twin_rows}"
+
+    # MaxStellarTimestep: caps the step of a living star and not that of a dead one
+    cap, dead = ([ln.split() for ln in (Path(problem_output_dir(TEST_NAME, f"{TEST_NAME}{tag}")) / "single_star_events.txt").read_text().split("\n") if ln.strip() and not ln.startswith("#")] for tag in ("_cap", "_dead"))
+    times = [float(t) for t in re.findall(r"^Sync-Point \d+, Time: ([^,\s]+),", (TEST_DIR / f"test_{TEST_NAME}_dead.out").read_text(), re.M)]
+    print(f"MaxStellarTimestep {1.05 * STEP * YR_PER_CODE_TIME:.4g} yr: death after 5.5 steps, supernova at step {float(cap[0][0]) / STEP if cap else None}; run with the dead star: sync points at steps {[t / STEP for t in times]}")
+    assert len(cap) == 1 and int(cap[0][4]) == 1 and abs(float(cap[0][0]) - 6 * STEP) <= 1e-12, f"a capped star that dies after 5.5 steps explodes at step 6, rows {cap}"
+    assert len(dead) == 1 and int(dead[0][4]) == 3 and len(times) == 3 and abs(times[1] - 0.5 * t_end) <= 1e-12 and abs(times[2] - t_end) <= 1e-12, f"a dead star must not limit the step: rows {dead}, sync points {times}"
