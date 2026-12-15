@@ -668,8 +668,8 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
             for(n = 0; n < pc; n++) {double v = *fp++; if(P[offset + n].StarIdx > 0) {SingleStars.rho_birth[single_star_slot(P[offset + n].StarIdx)] = (float) v;}}
             break;
 #ifdef GALSF_FB_MECHANICAL
-        case IO_SINGLE_STAR_EVENT_BITS: /* fills an existing record; absent = alive */
-            for(n = 0; n < pc; n++) {int v = *ip_int++; if(P[offset + n].StarIdx > 0) {SingleStars.event_bits[single_star_slot(P[offset + n].StarIdx)] = (v == 1 || v == 2) ? (uint8_t) v : 0;}}
+        case IO_SINGLE_STAR_EVENT_BITS: /* fills an existing record; absent = alive; 3 (past death at the start) holds for the run of a snapshot, a fresh start decides it again */
+            for(n = 0; n < pc; n++) {int v = *ip_int++; if(P[offset + n].StarIdx > 0) {SingleStars.event_bits[single_star_slot(P[offset + n].StarIdx)] = (v == 1 || v == 2 || (v == 3 && RestartFlag != 0)) ? (uint8_t) v : 0;}}
             break;
 #ifdef GALSF_RESOLVEDISM_WINDS
         case IO_SINGLE_STAR_LAST_WIND_LOG_AGE: /* both fill an existing record; absent = 0: single_star_wind_state_as_read */
