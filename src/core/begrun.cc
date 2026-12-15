@@ -561,6 +561,9 @@ void begrun(void)
 #if defined(GALSF) && (defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION))
         All.HIIRegion_fLum_Coupled = all.HIIRegion_fLum_Coupled;
 #endif
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+        All.PhotoionMaxSearchRadius = all.PhotoionMaxSearchRadius; All.PhotoionMaxTimestep = all.PhotoionMaxTimestep;
+#endif
 #ifdef RT_LEBRON
         All.PhotonMomentum_Coupled_Fraction = all.PhotonMomentum_Coupled_Fraction;
 #endif

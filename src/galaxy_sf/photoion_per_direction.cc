@@ -129,8 +129,8 @@ static int pi_gather_unfinished(const std::vector<pi_src>& S, std::vector<pi_sph
     MPI_Allgatherv(mine.data(), n, MPI_BYTE, all.data(), cnt.data(), off.data(), MPI_BYTE, MPI_COMM_WORLD);
     return (int)(off[ThisTask] / sizeof(pi_sphere));
 }
-/* every ionising star solves at every step, active or not: the marks hold until the next solve. Where search spheres overlap, the stars
-   finish in the order of their identity, and later ones spend their photons beyond the cells already marked. Collectives: the source
+/* every ionising star solves at every step, active or not: the marks hold until the next solve. While two unfinished stars have overlapping
+   search spheres, the later one in the order of their identity waits; cells already marked cost it nothing. Collectives: the source
    count; with sources, per pass the list of unfinished ones, two runner calls and one reduction; the log row; two for the report. */
 void photoionization_per_direction(void)
 {
