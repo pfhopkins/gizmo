@@ -13,7 +13,7 @@
 #include "stellar_evolution_tables.h"
 #include "photoion_per_direction.h"
 #ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
-#define PI_MAX_PASSES 20
+#define PI_MAX_PASSES 300 /* of one star, guard only: each growth is at least x1.25 and ends at the search limit, 50 of them give x7e4; at most two refinements */
 #define PI_ALPHA_B 2.6e-13   /* case B at 1e4 K [cm^3/s] */
 #define PI_TOLERANCE 0.01    /* a pixel with less than this fraction of its budget unspent counts as converged */
 /* ionising photon rate of single star i [1/s] from the tables: stars of at least 8 Msun, from the end of the pre-main sequence and of
@@ -171,7 +171,7 @@ void photoionization_per_direction(void)
         gizmo_mark_kernel_radius_dirty_indices(behind.data(), (int) behind.size());
     }
     int passes = 0;
-    for(int any_open = 1; any_open; passes++) { /* ends: the first unfinished star never waits and has at most PI_MAX_PASSES passes */
+    for(int any_open = 1; any_open; passes++) { /* ends: the first unfinished star never waits, and its sphere grows to the search limit at most */
         std::vector<pi_sphere> all; int me = pi_gather_unfinished(S, all);
         std::vector<int> list, which; std::vector<PiSourceIn> in;
         for(size_t a = 0; a < S.size(); a++) {

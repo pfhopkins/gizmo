@@ -6,8 +6,9 @@ import numpy as np
 BOX, NG = 0.1, 40
 
 
-def make_stella_ionized_cells_ics(path, stars, seed=7, clump=None):
-    """stars: list of dicts with id, M [Msun], Z, tform [code time], pos [kpc], vel [km/s]; clump: (centre, width) [kpc] of a dense cube of 20^3 more cells"""
+def make_stella_ionized_cells_ics(path, stars, seed=7, clump=None, ball=None):
+    """stars: list of dicts with id, M [Msun], Z, tform [code time], pos [kpc], vel [km/s]; clump: (centre, width) [kpc] of a dense cube of 20^3 more cells;
+    ball: (centre, radius, radius of the hole [kpc], mass [Msun]) of a cold ball of ~1200 cells in an empty hole"""
     rng = np.random.default_rng(seed)
     a = BOX / NG
     g1 = (np.arange(NG) + 0.5) * a
@@ -18,6 +19,14 @@ def make_stella_ionized_cells_ics(path, stars, seed=7, clump=None):
         g2 = (np.arange(20) - 9.5) * b
         cpos = np.stack(np.meshgrid(g2, g2, g2, indexing="ij"), -1).reshape(-1, 3) + rng.uniform(-0.2, 0.2, (8000, 3)) * b + clump[0]
         gpos = np.concatenate([gpos[np.abs(gpos - clump[0]).max(axis=1) > 0.5 * clump[1]], cpos])
+    ncold = 0
+    if ball:
+        c, r, hole, m_ball = ball
+        b = (4.0 / 3.0 * np.pi / 1200) ** (1.0 / 3.0) * r
+        g2 = (np.arange(16) - 7.5) * b
+        bpos = np.stack(np.meshgrid(g2, g2, g2, indexing="ij"), -1).reshape(-1, 3) + rng.uniform(-0.2, 0.2, (4096, 3)) * b
+        bpos = bpos[np.linalg.norm(bpos, axis=1) < r] + c
+        gpos, ncold = np.concatenate([gpos[np.linalg.norm(gpos - c, axis=1) > hole], bpos]), len(bpos)
     ngas, n = len(gpos), len(stars)
     with h5py.File(path, "w") as F:
         npart = np.array([ngas, 0, 0, 0, n, 0])
@@ -27,7 +36,10 @@ def make_stella_ionized_cells_ics(path, stars, seed=7, clump=None):
                        Flag_Sfr=1, Flag_Cooling=0, Flag_StellarAge=1, Flag_Metals=0, Flag_Feedback=0, Flag_DoublePrecision=1)
         p = F.create_group("PartType0")
         p["Coordinates"] = gpos; p["Velocities"] = np.zeros((ngas, 3)); p["ParticleIDs"] = np.arange(100001, 100001 + ngas, dtype=np.uint32)
-        p["Masses"] = np.full(ngas, 1.0e-10); p["InternalEnergy"] = np.full(ngas, 150.0)
+        mass, u = np.full(ngas, 1.0e-10), np.full(ngas, 150.0)
+        if ncold:
+            mass[-ncold:], u[-ncold:] = m_ball / ncold * 1.0e-10, 0.2
+        p["Masses"] = mass; p["InternalEnergy"] = u
         q = F.create_group("PartType4")
         q["Coordinates"] = np.array([s["pos"] for s in stars]); q["Velocities"] = np.array([s["vel"] for s in stars], dtype=float)
         q["ParticleIDs"] = np.array([s["id"] for s in stars], dtype=np.uint32)

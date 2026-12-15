@@ -13,6 +13,8 @@ DomainBuild_ActiveFraction 0.5 keeps the short steps (a fifth of the box active)
 Second run, same binary: a 20 Msun star at 2500 km/s enters a cube of 2 pc with n_H ~ 3e4 (20^3 more cells of 1 Msun) while inactive, so its search
 starts from the thin gas, about 20 pc wide. One cell there uses up a direction: the nearest cell of each of the 12 directions is marked, nothing
 else, in two search passes (one to find the cells, one in the sphere around them).
+Third run, same binary: a 20 Msun star in a ball of 0.2 pc that uses about three quarters of the photons of every direction, in an empty hole of 22 pc.
+The search starts at 0.2 pc and grows by 1.25 per pass: it has to go on, for more than 20 passes, until the gas outside the hole has taken the rest.
 Tables: STELLA_TABLES_FILE, or the install of scripts/get_stella_tables.sh, which the test runs when none is found."""
 import os
 import re
@@ -38,6 +40,7 @@ STARS = [dict(id=1001, M=25.0, pos=(0.025, 0.030, 0.030), vel=(400.0, 0, 0)), di
 CLUMP = ((0.05, 0.05, 0.05), 0.002)              # centre and width of the dense cube; the star is at its centre at 1.2e-5, the snapshot follows
 RUNAWAY = [dict(id=1001, M=20.0, pos=(0.020, 0.050, 0.050), vel=(2500.0, 0, 0))]
 CLUMP_RUN = dict(clump=CLUMP, TimeMax=1.6e-5, TimeBetSnapshot=1.25e-5)
+LEAK = ((0.05, 0.05, 0.05), 0.0002, 0.022, 2.2)  # centre, radius of the ball and of the hole, mass of the ball [Msun]
 
 
 class Table:
@@ -77,7 +80,7 @@ def tables_file():
     return prefix / "stellar_tables_unified.hdf5"
 
 
-def run_box(name, stars, clump=None, build=True, **params):
+def run_box(name, stars, clump=None, ball=None, build=True, **params):
     """builds (or not) and runs test/name with these stars (age at t = 0 in yr: a0, default 1 Myr); a stopped run is returned, not raised"""
     tab_file = tables_file().resolve()
     tab, d = Table(tab_file), TEST_DIR.parent / name
@@ -86,7 +89,7 @@ def run_box(name, stars, clump=None, build=True, **params):
         s["tform"] = -s["a0"] * YR / UT
     sys.path.insert(0, str(TEST_DIR))
     from make_stella_ionized_cells_ics import make_stella_ionized_cells_ics
-    make_stella_ionized_cells_ics(str(d / f"{name}_ics.hdf5"), stars, clump=clump)
+    make_stella_ionized_cells_ics(str(d / f"{name}_ics.hdf5"), stars, clump=clump, ball=ball)
     cwd, err = os.getcwd(), None
     try:
         params["StellarTablesFile"] = str(tab_file)
@@ -94,7 +97,7 @@ def run_box(name, stars, clump=None, build=True, **params):
             build_and_run_test(name, 4, default_omp_threads(), param_overrides=params)
         else:
             os.chdir(d)
-            run_test(name, 4, default_omp_threads(), param_overrides=params, log_suffix="_clump")
+            run_test(name, 4, default_omp_threads(), param_overrides=params, log_suffix="_" + params["OutputDir"])
     except Exception as e:
         err = f"{type(e).__name__}: {e}"
     finally:
@@ -193,6 +196,17 @@ def check_clump(r):
     assert row[9] == 2, f"CLUMP: {row[9]:.0f} search passes, expected 2"
 
 
+def check_leak(r):
+    assert r["err"] is None, f"RUN STOPPED: {r['err'][-3000:]}"
+    row, s = r["rows"][0], r["snaps"][0]
+    Q = r["tab"].q_ion(20.0, 1.0e6)
+    near = np.linalg.norm(s["Coordinates"] - LEAK[0], axis=1) < 2 * LEAK[1]
+    spent = (ALPHA_B * X_H**2 / M_P**2 * s["Density"] * s["Masses"])[near].sum() * UM**2 / UL**3 / Q
+    print(f"RESULT leak: the ball uses {spent:.2f} of the photons, recombinations / photon rate {row[7]:.4f}, {row[9]:.0f} passes")
+    assert 0.55 < spent < 0.9, f"SET-UP: the ball uses {spent:.2f} of the photons"
+    assert 0.97 < row[7] < 1.03 and row[9] > 20, f"LEAK: recombinations / photon rate {row[7]:.4f} after {row[9]:.0f} passes"
+
+
 @pytest.fixture(scope="module")
 def run():
     return run_box(TEST_NAME, STARS)
@@ -249,3 +263,9 @@ def test_log(run):
 def test_clump(run):
     finished(run)   # its binary is used again
     check_clump(run_box(TEST_NAME, RUNAWAY, build=False, OutputDir="output_clump", **CLUMP_RUN))
+
+
+def test_leak(run):
+    finished(run)   # its binary is used again
+    star = dict(id=1001, M=20.0, pos=LEAK[0], vel=(0, 0, 0))
+    check_leak(run_box(TEST_NAME, [star], ball=LEAK, build=False, OutputDir="output_leak", TimeMax=1.6e-5))
