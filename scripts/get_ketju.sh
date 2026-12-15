@@ -29,8 +29,12 @@ stamp() { sed -n "s/^$1: //p" "$KETJU_PATH/ketju.stamp" 2> /dev/null | head -1; 
 free() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
 empty() { [ -d "$1" ] && [ -z "$(ls -A "$1")" ]; }
 free "$KETJU_PATH" || empty "$KETJU_PATH" || ours "$KETJU_PATH" || die "$KETJU_PATH exists and was not installed by this script: not touched"
-# what the library depends on: the Kokkos library itself (it can be rebuilt in place), the compiler and the MPI behind it
-TOOLS="$(cat "$KETJU_KOKKOS"/lib*/libkokkoscore.* "$KETJU_KOKKOS/include/KokkosCore_config.h" 2> /dev/null | cksum | cut -d' ' -f1); $KETJU_CXX; $({ "$KETJU_CXX" --version || true; } 2>&1 | head -1); $({ "$KETJU_CXX" -show || true; } 2>&1 | head -1)"
+# what the library depends on: the Kokkos library itself (it can be rebuilt in place), the compiler (for nvcc_wrapper both nvcc and the
+# host compiler) and the MPI (its path, and the versions in mpi.h); the last number is the checksum of all they say about themselves
+said() { LC_ALL=C "$@" 2> /dev/null || true; }
+crc() { cksum | cut -d' ' -f1; }
+TOOLS="$(cat "$KETJU_KOKKOS"/lib*/libkokkoscore.* "$KETJU_KOKKOS/include/KokkosCore_config.h" 2> /dev/null | crc); $KETJU_CXX; $(said "$KETJU_CXX" --version | head -1); $(said mpicxx -show | head -1)"
+TOOLS="$TOOLS; $({ said "$KETJU_CXX" --version; said "$KETJU_CXX" --host-version; said "$KETJU_CXX" -show; said mpicxx -E -dM -include mpi.h -x c++ /dev/null; } | crc)"
 HAVE="$(stamp commit || true)"
 NEWEST="$(GIT_TERMINAL_PROMPT=0 git ls-remote "$KETJU_REPO" "refs/heads/$KETJU_BRANCH" 2> /dev/null | cut -f1 || true)"
 if [ "$KETJU_OK" = 1 ]; then
