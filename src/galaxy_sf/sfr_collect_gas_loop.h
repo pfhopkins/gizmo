@@ -1,7 +1,7 @@
 /* Copyright (c) 2026 Ulrich Steinwandel
    Author: Ulrich Steinwandel (uli@mpa-garching.mpg.de) */
-/* galaxy_sf/sfr_collect_gas_loop.h -- a new single star collects its drawn IMF mass from the gas around it (LYRA-style,
- * Gutcke et al. 2021), as three neighbour-loop Specs per pass. Donors shared by several new stars are split in
+/* galaxy_sf/sfr_collect_gas_loop.h -- a new single star collects its drawn IMF mass from the gas around it,
+ * as three neighbour-loop Specs per pass. Donors shared by several new stars are split in
  * proportion to the stars' requests; all transfers are whole multiples of one mass quantum mu, so every sum is an
  * integer sum (independent of order and thread count) and the donor update is exact.
  *   count   E_s = sum of the available quanta a_j of the donors within R_s; counts the pairs on the donors' rank
