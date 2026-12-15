@@ -1,7 +1,9 @@
 /* Copyright (c) 2026 Ulrich Steinwandel
    Author: Ulrich Steinwandel (uli@mpa-garching.mpg.de) */
 /* KETJU: the interface to the MSTAR library, the C++/Kokkos version of the regularised integrator of Rantala et al. 2020
-   (MNRAS 492, 4131) with the options of KETJU (Mannerkoski et al. 2023, MNRAS 524, 4062) */
+   (MNRAS 492, 4131) with the options of KETJU (Mannerkoski et al. 2023, MNRAS 524, 4062).
+   Calls the GPLv3 library ketju-integrator (Copyright (C) 2026 Ulrich Steinwandel), which derives from the KETJU integrator library
+   (Copyright (C) 2019-2022 Antti Rantala, Matias Mannerkoski, and contributors, GPLv3). */
 #include <mpi.h>
 #include <cstdio>
 #include "../../declarations/allvars.h"
