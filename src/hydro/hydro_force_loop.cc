@@ -1058,7 +1058,7 @@ int hydro_force_final_gpu(void)
         }
 #endif
 
-#if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))
+#if (defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))) && !defined(METALS_EXACT_PAIRWISE_EXCHANGE) /* exact exchange: applied once per touched cell after the loop, as on the host */
         for(int k = 0; k < NUM_METAL_SPECIES; k++) { kp[i].Metallicity[k] = DMAX(kp[i].Metallicity[k] + kc[i].Dyield[k] / kp[i].Mass, 0.01 * kp[i].Metallicity[k]); }
 #endif
 
