@@ -65,6 +65,7 @@ GIZMO_GPU_FUNCTION double evaluate_NH_from_GradRho(const Vec3<MyFloat>& gradrho,
 /* Outside the conditional above: the shutdown release is needed in every build,
    not only the ones that pull kernel.h. */
 #include "../mesh/gpu_neighbor_list.h"   /* gx_touched_set_release at shutdown */
+#include "../mesh/mode_b_local_walker.h"
 #include "../gravity/gpu_gravity_tree.h" /* gpu_node_dirty_release at shutdown */
 #include "../gravity/forcetree.h"        /* force_tree_release_retained at shutdown */
 #include "../gravity/gpu_topology_build.h" /* gpu_topology_build_release at shutdown */
@@ -1938,6 +1939,9 @@ void cooling_parent_routine(void)
     if(pipe_host) {particle_staging_release_host_partner(&batch[1]);}
     if(!in_place) {particle_staging_release(&batch[0]);}
     } /* end !ran_compact */
+#if (defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)) && defined(RADTRANSFER) && !defined(RT_COMOVING)
+    if(cool_map_on_device) {host_walk_shadow_update_device_indices(g_cool_map_buf, N_active);}
+#endif
     cooling_trim_oversized_idx_buffers();
   }
 #endif
@@ -1995,6 +1999,9 @@ void cooling_parent_routine(void)
 #endif
     }
   } /* end CPU/GPU path selection */
+#if (defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)) && defined(RADTRANSFER) && !defined(RT_COMOVING)
+    if(!cool_map_on_device) {host_walk_shadow_update_indices(cool_indices.data(), N_active);}
+#endif
 }
 
 
@@ -2187,11 +2194,6 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
         if(cell[i].Injected_Sink_Energy) {unew += cell[i].Injected_Sink_Energy / cell[i].Mass; cell[i].Injected_Sink_Energy = 0;}
 #endif
 
-#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_ALT_DISABLE_LOSSES) && defined(KOKKOS_ENABLE_HIP)
-        CR_cooling_and_losses(i, cell[i].Ne, cell[i].Density*All.cf_a3inv*UNIT_DENSITY_IN_NHCGS,
-                              dtime*UNIT_TIME_IN_CGS, pp, cell);
-#endif
-
 #if defined(RADTRANSFER) /* account for cooling radiation which should, according to our modules, come out in certain bands */
         double nHcgs = cell[i].nHcgs(); /* hydrogen number dens in cgs units */
         double ratefact = (C_LIGHT_CODE_REDUCED/C_LIGHT_CODE) * nHcgs * nHcgs / (cell[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_CGS) * (dtime*UNIT_TIME_IN_CGS) / (UNIT_SPECEGY_IN_CGS) * cell[i].Mass; /* need to account for RSOL factors in emission/absorption rates */
@@ -2356,6 +2358,13 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
 
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
         cell[i].CRShockCoolingPayment = shock_debit.energy;
+#endif
+
+#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_ALT_DISABLE_LOSSES) && defined(KOKKOS_ENABLE_HIP)
+        if(gizmo_gpu_device_has_error()) { return; }
+        /* Apply CR losses to the committed gas and radiation state. */
+        CR_cooling_and_losses(i, cell[i].Ne, cell[i].Density*All.cf_a3inv*UNIT_DENSITY_IN_NHCGS,
+                              dtime*UNIT_TIME_IN_CGS, pp, cell);
 #endif
     } // closes if((dt>0)&&(cell[i].Mass>0)&&(pp[i].Type==0)) check
 }
@@ -4970,6 +4979,7 @@ static const std::string g_gizmo_kokkos_finalize_lbl("gizmo_kokkos_finalize");
 static const std::string g_gizmo_kokkos_finalize_recover_lbl("gizmo_kokkos_finalize_recover");
 
 extern void density_hbm_gas_mirror_release(void);
+extern void gx_device_receiver_release(void);
 extern "C" void gpu_let_install_ring_release(void);
 void gizmo_kokkos_finalize(void)
 {
@@ -5013,13 +5023,19 @@ void gizmo_kokkos_finalize(void)
 #ifdef OUTPUT_TIMING_BREAKDOWN
     timing_breakdown_release();   /* its callbacks off and its timing events destroyed first */
 #endif
+#ifdef GALSF_FB_FIRE_RT_HIIHEATING
+    gpu_ngb_filter_hii_release();
+#endif
+    nlr_mode_b_neighbor_cache_release();
     gx_touched_set_release();
+    gx_device_receiver_release();
     gx_mode_d_staging_release();
     nlr_mode_d_packet_workspace_release();
     nlr_mode_a_staging_release();
     nlr_mode_a_hbm_mirror_release();
     extern void mode_b_host_tree_free(void);
     mode_b_host_tree_free();
+    host_walk_shadow_release();
     nlr_mode_b_sym_step_cache_release();
     gpu_kicks_release();
     density_hbm_gas_mirror_release();
@@ -5758,6 +5774,9 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
                 CellP_host[i].Dt_Rad_E_gamma_T_weighted_IR    = kd.Last_Dt_Rad_E_gamma_T_weighted_IR;
                 P_host[i].Vel = kd.Vel;
                 P_host[i].dp  = kd.dp;
+#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+                if(P_host == P) {host_walk_shadow_update_particle(i);}
+#endif
 #ifdef COOLING
                 CellP_host[i].InternalEnergy_FromIR_Pending   = kd.InternalEnergy_FromIR_Pending;
 #endif
@@ -5834,6 +5853,10 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
                     const struct transport_substep_kick_dyn *kdyn = g_kick_dev_dyn;
                     struct particle_data *P_d = P_host;
                     struct gas_cell_data *CellP_d = CellP_host;
+#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+                    int shadow_n = 0;
+                    HostWalkShadowParticle *shadow = host_walk_shadow_writable_ptr(&shadow_n);
+#endif
                     Kokkos::parallel_for(g_tsub_kick_flush_inplace_lbl,
                         Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, n_rows),
                         KOKKOS_LAMBDA(const int q) {
@@ -5860,6 +5883,11 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
                             CellP_d[i].Dust_Temperature                = kd.Dust_Temperature;
                             CellP_d[i].Dt_Rad_E_gamma_T_weighted_IR    = kd.Last_Dt_Rad_E_gamma_T_weighted_IR;
                             P_d[i].Vel = kd.Vel;
+#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+                            if(shadow && i < shadow_n) {
+                                for(int k = 0; k < 3; ++k) {shadow[i].Vel[k] = kd.Vel[k];}
+                            }
+#endif
                             P_d[i].dp  = kd.dp;
 #ifdef COOLING
                             CellP_d[i].InternalEnergy_FromIR_Pending   = kd.InternalEnergy_FromIR_Pending;

@@ -521,12 +521,9 @@ void HydroForceSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
  * GPU-resident active pipeline for HydroForceSpec (writeback, preloop, final)
  * plus corridor active-gas counting. Excludes host-only physics modules cleanly.
  * ========================================================================== */
-#if !defined(EOS_ELASTIC) \
-    && !defined(CHIMES_TURB_DIFF_IONS) \
+#if !defined(CHIMES_TURB_DIFF_IONS) \
     && !defined(GALSF_ISMDUSTCHEM_MODEL) \
-    && !defined(MHD_NON_IDEAL_EVOLVED_FLUX) \
-    && !defined(CBE_INTEGRATOR_ON_GAS_MESH) \
-    && !defined(GENERAL_RELATIVITY)
+    && !defined(CBE_INTEGRATOR_ON_GAS_MESH)
 #define HYDRO_FORCE_GPU_ACTIVE_SUPPORTED 1
 #else
 #define HYDRO_FORCE_GPU_ACTIVE_SUPPORTED 0
@@ -556,7 +553,13 @@ void HydroForceSpec::apply_active_writeback_device(const neighbor_loop_args& /*a
     GIZMO_GPU_ENSURE_ALL_FRESH();
     struct particle_data *kp = P_canon;
     struct gas_cell_data *kc = CellP_canon;
+#ifdef EOS_ELASTIC
+    const double cf_atime3 = All.cf_atime * All.cf_atime * All.cf_atime;
+    int invalid_face_sum_count = 0;
+    Kokkos::parallel_reduce("hf_dev_wb", Kokkos::RangePolicy<>(0, chunk_count), KOKKOS_LAMBDA(const int kk, int &l_invalid) {
+#else
     Kokkos::parallel_for("hf_dev_wb", chunk_count, KOKKOS_LAMBDA(const int kk) {
+#endif
         const int i = d_active_chunk[kk];
         const struct hydro_data_out &out = d_accums[kk];
 
@@ -621,6 +624,9 @@ void HydroForceSpec::apply_active_writeback_device(const neighbor_loop_args& /*a
 
         kc[i].HydroAccel       += out.Acc;
         kc[i].DtInternalEnergy += out.DtInternalEnergy;
+#ifdef GENERAL_RELATIVITY
+        kc[i].DtVolume         += out.DtVolume;
+#endif
 #if defined(TWO_TEMPERATURE_PLASMA) && (TWO_TEMPERATURE_PLASMA & 4) && defined(CONDUCTION)
         kc[i].DtInternalEnergy_FromConduction += out.DtInternalEnergy_FromConduction;
 #endif
@@ -638,6 +644,20 @@ void HydroForceSpec::apply_active_writeback_device(const neighbor_loop_args& /*a
 #endif
 #ifdef ENERGY_ENTROPY_SWITCH_IS_ACTIVE
         if(kc[i].MaxKineticEnergyNgb < out.MaxKineticEnergyNgb) { kc[i].MaxKineticEnergyNgb = out.MaxKineticEnergyNgb; }
+#endif
+#if defined(EOS_ELASTIC) && defined(EOS_TYPES_DEFAULTGAS_AND_SOLIDS)
+        if(out.ElasticImpedanceNeighbour) { kc[i].ElasticImpedanceNeighbour = 1; }
+#endif
+#ifdef EOS_ELASTIC
+        {
+            const double face_signal_sum = out.ElasticFaceSignalSum;
+            if(!(face_signal_sum >= 0) || !isfinite(face_signal_sum)) {
+                l_invalid = 1;
+                kc[i].ElasticFiniteVolumeTimestep = 0;
+            } else {
+                kc[i].ElasticFiniteVolumeTimestep = (face_signal_sum > 0) ? (kp[i].Mass / kc[i].Density * cf_atime3 / face_signal_sum) : 0;
+            }
+        }
 #endif
 #if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))
         for(int k = 0; k < NUM_METAL_SPECIES; k++) { kc[i].Dyield[k] += out.Dyield[k]; }
@@ -686,7 +706,15 @@ void HydroForceSpec::apply_active_writeback_device(const neighbor_loop_args& /*a
 #endif
         }
 #endif
+#ifdef EOS_ELASTIC
+    }, invalid_face_sum_count);
+    if(invalid_face_sum_count != 0) {
+        PRINT_WARNING("invalid face signal-speed sum in hf_dev_wb for the finite-volume step limit");
+        endrun(1158);
+    }
+#else
     });
+#endif
 #else
     (void)d_active_chunk; (void)chunk_count; (void)d_accums; (void)P_canon; (void)CellP_canon;
 #endif
@@ -734,6 +762,9 @@ int hydro_force_preloop_gpu(void)
     Kokkos::parallel_for("hf_preloop_gpu", Kokkos::RangePolicy<>(exec, 0, n_act), KOKKOS_LAMBDA(const int idx) {
         const int i = d_act[idx];
         if(kp[i].Type != 0) { return; }
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+        nonideal_mhd_predict_for_hydro_force(i, kp, kc);
+#endif
         kc[i].MaxSignalVel = MIN_REAL_NUMBER;
 #ifdef OUTPUT_SHOCK_MACH_NUMBER
         kc[i].ShockMachNumber = 0;
@@ -742,12 +773,20 @@ int hydro_force_preloop_gpu(void)
         kc[i].MaxKineticEnergyNgb = MIN_REAL_NUMBER;
 #endif
         kc[i].DtInternalEnergy = 0;
+#ifdef GENERAL_RELATIVITY
+        kc[i].DtMomentum = {};
+        kc[i].DtEnergy = 0;
+        kc[i].DtVolume = 0;
+#endif
 #if defined(TWO_TEMPERATURE_PLASMA) && (TWO_TEMPERATURE_PLASMA & 4) && defined(CONDUCTION)
         kc[i].DtInternalEnergy_FromConduction = 0;
 #endif
         kc[i].HydroAccel = {};
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
         kc[i].DtMass = 0; kc[i].dMass = 0; kc[i].GravWorkTerm = {};
+#endif
+#if defined(EOS_ELASTIC) && defined(EOS_TYPES_DEFAULTGAS_AND_SOLIDS)
+        kc[i].ElasticImpedanceNeighbour = 0;
 #endif
 #if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))
         for(int k = 0; k < NUM_METAL_SPECIES; k++) { kc[i].Dyield[k] = 0; }
@@ -844,8 +883,14 @@ int hydro_force_final_gpu(void)
 
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
         {
+#ifdef GENERAL_RELATIVITY
+            kc[i].MaxSignalVel *= kc[i].gr.alpha;
+#endif
             double v2_p = kc[i].MaxSignalVel * kc[i].MaxSignalVel + (kc[i].VelPred - kc[i].ParticleVel).norm_sq();
             kc[i].MaxSignalVel = sqrt(v2_p);
+#ifdef GENERAL_RELATIVITY
+            kc[i].MaxSignalVel /= kc[i].gr.alpha;
+#endif
         }
 #endif
 
@@ -894,6 +939,10 @@ int hydro_force_final_gpu(void)
 #endif
 #endif /* MAGNETIC */
 
+#ifdef GENERAL_RELATIVITY
+        kc[i].DtMomentum = kc[i].HydroAccel;
+        kc[i].DtEnergy = kc[i].DtInternalEnergy;
+#else
         {
             Vec3<double> vel_phys = kc[i].VelPred / All.cf_atime;
             kc[i].DtInternalEnergy -= dot(vel_phys, kc[i].HydroAccel);
@@ -915,6 +964,7 @@ int hydro_force_final_gpu(void)
         kc[i].DtInternalEnergy /= kp[i].Mass;
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && defined(TWO_TEMPERATURE_PLASMA) && (TWO_TEMPERATURE_PLASMA & 4) && defined(CONDUCTION)
         kc[i].DtInternalEnergy_FromConduction /= kp[i].Mass;
+#endif
 #endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
         kc[i].GravWorkTerm /= kp[i].Mass;
@@ -1058,33 +1108,7 @@ int hydro_force_final_gpu(void)
         }
 #endif
 #if defined(MAGNETIC)
-        {
-            double vA_eff = Get_Gas_ion_Alfven_speed_i(i, kp, kc), vol_i = kc[i].Density * All.cf_a3inv / kp[i].Mass;
-            Vec3<double> bhat = kc[i].BPred;
-            double Bmag = bhat.norm_sq();
-            if(Bmag > 0) { Bmag = sqrt(Bmag); bhat /= Bmag; }
-            if(Bmag > 0) {
-                for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {
-                    const int target_for_cr_betagamma = -1;
-                    double three_chi = return_cosmic_ray_anisotropic_closure_function_threechi(i, k, kc);
-                    double e0_cr = kc[i].CosmicRayEnergyPred[k] * vol_i, p0_cr = (GAMMA_COSMICRAY(k) - 1.) * e0_cr;
-                    double vA_k = DMIN(DMAX(vA_eff, 0.), CRFLUID_REDUCED_C_CODE(k)) * return_CRbin_nuplusminus_asymmetry(i, k, kc);
-                    double beta_fac = return_CRbin_beta_factor(target_for_cr_betagamma, k, kc);
-                    Vec3<double> gradpcr = kc[i].Gradients.CosmicRayPressure[k] * (All.cf_a3inv / All.cf_atime);
-                    double grad_P_dot_B = dot(bhat, gradpcr), F_dot_B = dot(bhat, kc[i].CosmicRayFluxPred[k]) * vol_i;
-                    if(F_dot_B < 0) { vA_k *= -1; }
-                    double gamma_0 = return_CRbin_gamma_factor(target_for_cr_betagamma, k, kc), gamma_fac = gamma_0 / (gamma_0 - 1.);
-                    if(beta_fac < 0.1) { gamma_fac = 2. / (beta_fac * beta_fac) - 0.5 - 0.125 * beta_fac * beta_fac; }
-                    double scattering_term = 0;
-                    if(kc[i].CosmicRayDiffusionCoeff[k] > 0) {
-                        scattering_term = (gamma_fac * (F_dot_B / cosmicrayfluid_rsol_corrfac(k)) - three_chi * vA_k * (gamma_fac * e0_cr + p0_cr)) * (beta_fac * beta_fac) / (3. * kc[i].CosmicRayDiffusionCoeff[k]);
-                    }
-                    Vec3<double> fcorr = bhat * (grad_P_dot_B + scattering_term) / (kc[i].Density * All.cf_a3inv);
-                    fcorr += (1. - three_chi) * (gradpcr - bhat * grad_P_dot_B) / (kc[i].Density * All.cf_a3inv);
-                    kc[i].HydroAccel += fcorr;
-                }
-            }
-        }
+        kc[i].HydroAccel += CR_gas_pressure_force_correction(i, kp, kc);
 #endif
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)
         if((kc[i].DtCREgyNewInjectionFromShocks <= 0) || (kc[i].DtInternalEnergy <= 0) || (kp[i].Mass <= 0)) { kc[i].DtCREgyNewInjectionFromShocks = 0; }
@@ -1112,6 +1136,11 @@ int hydro_force_final_gpu(void)
 
 #ifdef BOX_BND_PARTICLES
         if(kp[i].ID == 0) {
+#ifdef GENERAL_RELATIVITY
+            kc[i].DtMomentum = {};
+            kc[i].DtEnergy = 0;
+            kc[i].DtVolume = 0;
+#endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
             kc[i].DtMass = 0;
             kc[i].dMass = 0;
@@ -1231,7 +1260,8 @@ int hydro_corridor_gather_query_radii_gpu(const int *active_list, const int *dev
 #ifdef HYDRO_CORRIDOR_COMPACT_IMPORT
 int corridor_import_pack_device(const int *d_slots, char *d_buf, int n, size_t rb)
 {
-    if(rb != sizeof(struct corridor_import_payload)
+    const bool piggyback_home = (rb == sizeof(int) + sizeof(struct corridor_import_payload));
+    if((rb != sizeof(struct corridor_import_payload) && !piggyback_home)
        || !gizmo_particle_storage_is_device_resident()) {
         return 0;
     }
@@ -1241,15 +1271,22 @@ int corridor_import_pack_device(const int *d_slots, char *d_buf, int n, size_t r
     const struct gas_cell_data *C_d = CellP;
     const int ngas = N_gas;
     const int ntot = NumPart;
-    auto *dst_arr = reinterpret_cast<struct corridor_import_payload *>(d_buf);
     try {
         Kokkos::parallel_for("corridor_import_pack_dev", Kokkos::RangePolicy<>(0, n),
             KOKKOS_LAMBDA(const int k) {
                 const int s = d_slots[k];
-                if(s < 0 || s >= ntot) { memset(&dst_arr[k], 0, sizeof(dst_arr[k])); return; }
                 struct corridor_import_payload rec;
-                corridor_import_pack_one(P_d, C_d, ngas, s, rec);
-                memcpy(&dst_arr[k], &rec, sizeof(rec));
+                char *dst = d_buf + (size_t)k * rb;
+                if(piggyback_home) {
+                    memcpy(dst, &s, sizeof(int));
+                    if(s < 0 || s >= ntot) { memset(dst + sizeof(int), 0, sizeof(rec)); return; }
+                    corridor_import_pack_one(P_d, C_d, ngas, s, rec);
+                    memcpy(dst + sizeof(int), &rec, sizeof(rec));
+                } else {
+                    if(s < 0 || s >= ntot) { memset(dst, 0, sizeof(rec)); return; }
+                    corridor_import_pack_one(P_d, C_d, ngas, s, rec);
+                    memcpy(dst, &rec, sizeof(rec));
+                }
             });
         Kokkos::fence("corridor_import_pack_dev_fence");
         if(gizmo_gpu_check_last_error("corridor_import_pack_dev", n, 0)) { return -1; }
@@ -1270,7 +1307,8 @@ int corridor_import_pack_device(const int *d_slots, char *d_buf, int n, size_t r
 int corridor_import_unpack_device(const int *d_slots, const char *d_buf, int n, size_t rb,
                                   const int * /*h_slots*/, int /*class_id*/)
 {
-    if(rb != sizeof(struct corridor_import_payload)
+    const bool piggyback_home = (rb == sizeof(int) + sizeof(struct corridor_import_payload));
+    if((rb != sizeof(struct corridor_import_payload) && !piggyback_home)
        || !gizmo_particle_storage_is_device_resident()) {
         return 0;
     }
@@ -1283,13 +1321,15 @@ int corridor_import_unpack_device(const int *d_slots, const char *d_buf, int n, 
      * so destination slots live in [NumPart_before_ghost, All.MaxPart) (already capacity-checked). */
     const int max_p = All.MaxPart;
     const int max_c = All.MaxPartGas;
-    const auto *src_arr = reinterpret_cast<const struct corridor_import_payload *>(d_buf);
     try {
         Kokkos::parallel_for("corridor_import_unpack_dev", Kokkos::RangePolicy<>(0, n),
             KOKKOS_LAMBDA(const int k) {
                 const int s = d_slots[k];
                 if(s < 0 || s >= max_p) { return; }
-                corridor_import_unpack_one(P_d, C_d, max_c, s, src_arr[k]);
+                struct corridor_import_payload rec;
+                const char *src = d_buf + (size_t)k * rb;
+                memcpy(&rec, src + (piggyback_home ? sizeof(int) : 0), sizeof(rec));
+                corridor_import_unpack_one(P_d, C_d, max_c, s, rec);
             });
         Kokkos::fence("corridor_import_unpack_dev_fence");
         if(gizmo_gpu_check_last_error("corridor_import_unpack_dev", n, 0)) { return -1; }
@@ -1346,7 +1386,7 @@ int corridor_import_unpack_device(const int *d_slots, const char *d_buf, int n, 
  * particle+cell refresh. */
 #if !defined(MHD_MODIFIED_GRADIENT) && !defined(TURB_DIFF_DYNAMIC) \
     && !defined(HYDRO_SPH) && !defined(COSMIC_RAY_FLUID) \
-    && !defined(SOLID_OWN_VELOCITY_GRADIENT) && !defined(EOS_ELASTIC) \
+    && !defined(SOLID_OWN_VELOCITY_GRADIENT) \
     && !defined(KERNEL_CRK_FACES) \
     && !(defined(RADTRANSFER) && defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION)) \
     && !(defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION == 6)) \
@@ -1354,8 +1394,23 @@ int corridor_import_unpack_device(const int *d_slots, const char *d_buf, int n, 
 #define HYDRO_CORRIDOR_COMPACT_PRE_HYDRO_REFRESH
 struct pre_hydro_force_ghost_payload {
     decltype(CellP[0].Gradients) Gradients;
+#ifdef GENERAL_RELATIVITY
+    decltype(CellP[0].gr) gr;
+#endif
     MyFloat MaxSignalVel;
     int     wakeup;
+#ifdef EOS_ELASTIC
+    decltype(CellP[0].Elastic_Stress_Tensor_Pred) Elastic_Stress_Tensor_Pred;
+    decltype(CellP[0].RecentYieldMemory) RecentYieldMemory;
+#ifdef EOS_ELASTIC_MELT
+    decltype(CellP[0].StrengthFractionPred) StrengthFractionPred;
+#endif
+#ifdef EOS_DAMAGE_POROSITY
+    decltype(CellP[0].Damage) Damage;
+    decltype(CellP[0].Distention) Distention;
+    decltype(CellP[0].ActiveCracks) ActiveCracks;
+#endif
+#endif
 #ifdef CBE_INTEGRATOR_ON_GAS_MESH
     MyDouble CBE_MaxSignalVel;
 #ifdef CBE_INTEGRATOR_WITHGRADIENTS
@@ -1439,8 +1494,21 @@ static void pre_hydro_force_pack_one(const struct particle_data *P_d, const stru
         p = {};
     } else {
         p.Gradients    = C_d[index].Gradients;
+#ifdef GENERAL_RELATIVITY
+        p.gr           = C_d[index].gr;
+#endif
         p.MaxSignalVel = C_d[index].MaxSignalVel;
         p.wakeup       = P_d[index].wakeup;
+#ifdef EOS_ELASTIC
+        p.Elastic_Stress_Tensor_Pred = C_d[index].Elastic_Stress_Tensor_Pred;
+        p.RecentYieldMemory = C_d[index].RecentYieldMemory;
+#ifdef EOS_ELASTIC_MELT
+        p.StrengthFractionPred = C_d[index].StrengthFractionPred;
+#endif
+#ifdef EOS_DAMAGE_POROSITY
+        p.Damage = C_d[index].Damage; p.Distention = C_d[index].Distention; p.ActiveCracks = C_d[index].ActiveCracks;
+#endif
+#endif
 #ifdef CBE_INTEGRATOR_ON_GAS_MESH
         p.CBE_MaxSignalVel = C_d[index].CBE_MaxSignalVel;
 #ifdef CBE_INTEGRATOR_WITHGRADIENTS
@@ -1525,8 +1593,21 @@ static void pre_hydro_force_unpack_one(struct particle_data *P_d, struct gas_cel
 {
     if(index < 0 || index >= max_gas || P_d[index].Type != 0) { return; }
     C_d[index].Gradients    = p.Gradients;
+#ifdef GENERAL_RELATIVITY
+    C_d[index].gr           = p.gr;
+#endif
     C_d[index].MaxSignalVel = p.MaxSignalVel;
     P_d[index].wakeup       = p.wakeup;
+#ifdef EOS_ELASTIC
+    C_d[index].Elastic_Stress_Tensor_Pred = p.Elastic_Stress_Tensor_Pred;
+    C_d[index].RecentYieldMemory = p.RecentYieldMemory;
+#ifdef EOS_ELASTIC_MELT
+    C_d[index].StrengthFractionPred = p.StrengthFractionPred;
+#endif
+#ifdef EOS_DAMAGE_POROSITY
+    C_d[index].Damage = p.Damage; C_d[index].Distention = p.Distention; C_d[index].ActiveCracks = p.ActiveCracks;
+#endif
+#endif
 #ifdef CBE_INTEGRATOR_ON_GAS_MESH
     C_d[index].CBE_MaxSignalVel = p.CBE_MaxSignalVel;
 #ifdef CBE_INTEGRATOR_WITHGRADIENTS

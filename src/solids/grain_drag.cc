@@ -422,8 +422,13 @@ void grain_drag_evaluate(struct particle_data *P_host, struct gas_cell_data *Cel
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic)
 #endif
-        for(int a = 0; a < num_active; a++)
+        for(int a = 0; a < num_active; a++) {
             grain_drag_kernel(active_indices[a], P_host, CellP_host);
+#if defined(GRAIN_EVOLUTION) || (defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH) && \
+    (defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)))
+            if(P_host == P) {host_walk_shadow_update_particle(active_indices[a]);}
+#endif
+        }
         return;
     }
 
@@ -465,6 +470,10 @@ void grain_drag_evaluate(struct particle_data *P_host, struct gas_cell_data *Cel
         gizmo_gpu_kernel_launch("grain_drag", num_active, KOKKOS_LAMBDA(int jslot) {
             grain_drag_kernel(kmap[jslot], kp, nullptr);
         });
+#if defined(GRAIN_EVOLUTION) || (defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH) && \
+    (defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)))
+        host_walk_shadow_update_indices(active_indices, num_active);
+#endif
         gpu_particles_arena_invalidate();
         return;
     }
@@ -550,6 +559,10 @@ void grain_drag_evaluate(struct particle_data *P_host, struct gas_cell_data *Cel
             for(int kv = 0; kv < GRAIN_NUM_VOLATILE_SPECIES; kv++) { P_host[ii].Grain_DeltaVolatileMass[kv] = compact_P[j].Grain_DeltaVolatileMass[kv]; }
             P_host[ii].Grain_DeltaInternalEnergyHeating = compact_P[j].Grain_DeltaInternalEnergyHeating;
 #endif
+#endif
+#if defined(GRAIN_EVOLUTION) || (defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH) && \
+    (defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)))
+            if(P_host == P) {host_walk_shadow_update_particle(ii);}
 #endif
         }
     }
@@ -643,6 +656,7 @@ void cbe_dust_gas_drag(void)
                 double kinetic=0; for(int k=0;k<NUMDIMS;k++) kinetic+=0.5*gas_velocity[k]*gas_velocity[k]/(All.cf_atime*All.cf_atime);
                 P[i].Mass=CellP[i].Mass=gas_mass_new;
                 P[i].Vel={gas_velocity[0],gas_velocity[1],gas_velocity[2]};
+                host_walk_shadow_update_particle(i);
                 CellP[i].VelPred={gas_velocity[0],gas_velocity[1],gas_velocity[2]};
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
                 CellP[i].MassTrue-=dust_mass_delta;
@@ -679,6 +693,9 @@ void cbe_dust_gas_drag(void)
             CellP[i].VelPred[k]+=dv;
             P[i].dp[k]+=impulse[k];
         }
+#ifdef COMPUTE_JERK_IN_GRAVTREE
+        host_walk_shadow_update_particle(i);
+#endif
         if(heating!=0 && isfinite(heating)) {
             const double du=heating/P[i].Mass;
             CellP[i].InternalEnergy+=du;
