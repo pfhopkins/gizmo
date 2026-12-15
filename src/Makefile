@@ -1588,7 +1588,7 @@ gravity/gpu_gravity_tree.o: gravity/gpu_gravity_tree.cc $(INCL) $(CONFIG) compil
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 gravity/gpu_gravtree.o: gravity/gpu_gravtree.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
-gravity/gpu_moment_refresh.o: gravity/gpu_moment_refresh.cc $(INCL) $(CONFIG) compile_time_info.cc
+gravity/gpu_moment_refresh.o: gravity/gpu_moment_refresh.cc gravity/gpu_tree_soa_moments.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 gravity/gpu_nextnode_thread.o: gravity/gpu_nextnode_thread.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
@@ -1602,19 +1602,22 @@ gravity/gpu_topology_build.o: gravity/gpu_topology_build.cc $(INCL) $(CONFIG) co
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 gravity/gpu_topology_finalize.o: gravity/gpu_topology_finalize.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
-gravity/gpu_pseudo_update.o: gravity/gpu_pseudo_update.cc $(INCL) $(CONFIG) compile_time_info.cc
+gravity/gpu_pseudo_update.o: gravity/gpu_pseudo_update.cc gravity/gpu_let_pack.h gravity/let_wire_codec.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
-gravity/gpu_let_pack.o: gravity/gpu_let_pack.cc $(INCL) $(CONFIG) compile_time_info.cc
-	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+# Keep strict opening thresholds consistent across the host and native packers.
+LET_HOST_FP_CFLAGS = -ffp-contract=off
+LET_GPU_FP_CFLAGS = $(if $(filter nvcc_wrapper,$(notdir $(firstword $(GPU_CC)))),--fmad=false -Xcompiler=-ffp-contract=off,$(LET_HOST_FP_CFLAGS))
+gravity/gpu_let_pack.o: gravity/gpu_let_pack.cc gravity/gpu_let_pack.h gravity/gpu_let_select.h gravity/gpu_let_source.h gravity/gpu_tree_soa_moments.h gravity/let_wire_source.h gravity/let_wire_codec.h $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) $(LET_GPU_FP_CFLAGS) -c $< -o $@
 gravity/gpu_force_drift.o: gravity/gpu_force_drift.cc gravity/gpu_gravity_tree.h declarations/gpu_dispatch_templates.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 core/gpu_drift.o: core/gpu_drift.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 gravity/gpu_force_update.o: gravity/gpu_force_update.cc gravity/gpu_force_update.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) $(PM_ROCFFT_CFLAGS) -c $< -o $@
-## gravity/let_pack.o is CPU-only (no Kokkos): the $(OBJS) static-pattern rule
-## builds it with $(CXX). It must NOT have its own $(GPU_CC) rule (a duplicate
-## explicit recipe make would warn about and override anyway).
+## gravity/let_pack.o is CPU-only (no Kokkos) and uses the host rule below.
+gravity/let_pack.o: private CFLAGS += $(LET_HOST_FP_CFLAGS)
+gravity/let_pack.o: gravity/gpu_let_pack.h gravity/let_wire_source.h gravity/let_wire_codec.h
 declarations/allvars_gpu.o: declarations/allvars_gpu.cu declarations/global_data_all_struct.h $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 

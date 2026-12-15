@@ -42,6 +42,7 @@
 #include <float.h>
 #include <limits.h>
 #include <new>
+#include <memory>
 #include <atomic>
 #include <vector>
 #include "../system/mpi_allgatherv_chunked.h"
@@ -61,7 +62,7 @@
 
 #include "gravtree_opening.h"   /* shared opening predicate (cell/AABB variant) */
 #include "gravtree_moment_kernel.h"  /* shared node-moment CONSTRUCTION SSOT (add_particle/finalize) */
-#include "gravtree_moment_sources.h" /* shared per-particle RT/sink/CR source-input gates */
+#include "let_wire_source.h"    /* shared leaf moment and source helpers */
 
 #include "gpu_pseudo_update.h"  /* gpu_mirror_publish_imported_batch, gpu_set_soa_nextnode */
 #include "forcetree.h"          /* force_tree_grow_foreign_storage */
@@ -1220,7 +1221,7 @@ static int cover_build(struct LETPackContext *pk, int lo, int hi, int depth, boo
 /* Build receiver R's cover tree into the pack context's scratch (root = index 0).
  * Leaves cover_n = 0 if R owns no topleaves (caller's has_cover guard already
  * excludes that case). realloc failure -> loud controlled stop, never a segfault. */
-static void let_build_cover_tree(struct LETPackContext *pk, int R, bool build_balanced = false)
+static void let_build_cover_tree(struct LETPackContext *pk, int R, bool build_balanced = false, bool quiet_oom = false)
 {
     pk->cover_n = 0;
     pk->cover_max_depth = 0;
@@ -1237,8 +1238,10 @@ static void let_build_cover_tree(struct LETPackContext *pk, int R, bool build_ba
     if(pk->cover_leaf_cap < cap_need) {
         struct LETCoverLeaf *nl = (struct LETCoverLeaf *) realloc(pk->cover_leaves, (size_t) cap_need * sizeof(struct LETCoverLeaf));
         if(!nl) {
-            printf("let_build_cover_tree: cover-leaf realloc failed (cap_need=%d, rank=%d). Stopping.\n",
-                   cap_need, ThisTask); fflush(stdout);
+            if(!quiet_oom) {
+                printf("let_build_cover_tree: cover-leaf realloc failed (cap_need=%d, rank=%d). Stopping.\n",
+                       cap_need, ThisTask); fflush(stdout);
+            }
             pk->pack_oom = 1;
             return;
         }
@@ -1282,8 +1285,10 @@ static void let_build_cover_tree(struct LETPackContext *pk, int R, bool build_ba
     if(pk->cover_cap < need) {
         struct LETCoverNode *nc = (struct LETCoverNode *) realloc(pk->cover, (size_t) need * sizeof(struct LETCoverNode));
         if(!nc) {
-            printf("let_build_cover_tree: cover-node realloc failed (need=%d, rank=%d). Stopping.\n",
-                   need, ThisTask); fflush(stdout);
+            if(!quiet_oom) {
+                printf("let_build_cover_tree: cover-node realloc failed (need=%d, rank=%d). Stopping.\n",
+                       need, ThisTask); fflush(stdout);
+            }
             pk->pack_oom = 1;
             return;
         }
@@ -1410,12 +1415,6 @@ static LETSourceQuery let_source_node_query(int no)
 #endif
     return q;
 }
-
-struct LETSourceBounds {
-    double cen[3], half;
-    double min_len, max_len, max_mass, max_soft;
-    bool has_sink;
-};
 
 struct LETCoverFrontier {
     LETSourceBounds source;
@@ -1671,189 +1670,15 @@ static int let_node_essential_for_rank(struct LETPackContext *pk, double cx, dou
  * surrounding pack_recurse caller updates them based on the position of
  * this leaf in the iteration chain.
  * ---------------------------------------------------------------------- */
-/* Point a moment_node_ref at a wire's own payload storage.  Shared by the single-particle leaf
- * and by the multi-particle leaf's aggregate so both accumulate through the same field wiring;
- * the zeroed wire is the fresh accumulator in either case. */
-static void let_wire_moment_ref(struct LETNodeWire *w, moment_node_ref<MyFloat> *ref_out)
-{
-    moment_node_ref<MyFloat> &ref = *ref_out;
-    ref = moment_node_ref<MyFloat>();
-    ref.mass     = &w->node.u.d.mass;
-    ref.s        = &w->node.u.d.s;
-    ref.vs       = &w->extnode.vs;
-    ref.Npart    = &w->node.N_part;
-    ref.hmax     = &w->extnode.hmax;
-    ref.vmax     = &w->extnode.vmax;
-    ref.divVmax  = &w->extnode.divVmax;
-    ref.maxsoft  = &w->node.maxsoft;
-    ref.bitflags = NULL;   /* multiple-particles bit forced below, after finalize */
-#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
-    ref.gasmass  = &w->node.gasmass;
-#endif
-#ifdef RT_USE_GRAVTREE
-    ref.stellar_lum = &w->node.stellar_lum[0];
-#ifdef CHIMES_STELLAR_FLUXES
-    ref.chimes_G0  = &w->node.chimes_stellar_lum_G0[0];
-    ref.chimes_ion = &w->node.chimes_stellar_lum_ion[0];
-#endif
-#endif
-#ifdef RT_SEPARATELY_TRACK_LUMPOS
-    ref.rt_s  = &w->node.rt_source_lum_s;
-    ref.rt_vs = &w->extnode.rt_source_lum_vs;
-#endif
-#ifdef SINK_PHOTONMOMENTUM
-    ref.sink_lum      = &w->node.sink_lum;
-    ref.sink_lum_grad = &w->node.sink_lum_grad;
-#endif
-#ifdef COSMIC_RAY_SUBGRID_LEBRON
-    ref.cr_inject = &w->node.cr_injection;
-#endif
-#ifdef SINK_CALC_DISTANCES
-    ref.sink_mass = &w->node.sink_mass;
-    ref.sink_pos  = &w->node.sink_pos;
-#if defined(SINK_NODE_MOTION_TRACKED)
-    ref.N_SINK   = &w->node.N_SINK;
-    ref.sink_vel = &w->node.sink_vel;
-#endif
-#if defined(SPECIAL_POINT_MOTION)
-    ref.sink_acc = &w->node.sink_acc;
-#endif
-#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
-    ref.max_fbvel = &w->node.MaxFeedbackVel;
-#endif
-#endif
-#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
-    ref.tidal = &w->node.tidal_tensorps_prevstep.data[0];
-#endif
-#ifdef DM_SCALARFIELD_SCREENING
-    ref.mass_dm = &w->node.mass_dm;
-    ref.s_dm    = &w->node.s_dm;
-    ref.vs_dm   = &w->extnode.vs_dm;
-#endif
-
-}
-
-/* Gather ONE particle's source POD.  Split from the emit half below so a multi-particle leaf can
- * gather each member once and then either accumulate the leaf's aggregate or emit that member's
- * own wire from the same gathered copy.  What the two halves together produce for a single
- * particle is what the one function produced before. */
 static void let_fill_particle_src(int p_idx, moment_particle_src<MyFloat> *src_out)
 {
-    struct particle_data *pa = &P[p_idx];
-
-    /* Build the per-particle source POD for the moment kernel.  Geometry/bounds
-     * are venue-owned; RT/sink/CR source inputs come from the shared host gate
-     * helper (the same gates the GPU precompute venues apply). */
-    memset(src_out, 0, sizeof(*src_out));
-    moment_particle_src<MyFloat> &src = *src_out;
-    src.mass              = pa->GravitatingMass();
-    src.pos[0] = (double) pa->Pos[0]; src.pos[1] = (double) pa->Pos[1]; src.pos[2] = (double) pa->Pos[2];
-    src.vel[0] = (double) pa->Vel[0]; src.vel[1] = (double) pa->Vel[1]; src.vel[2] = (double) pa->Vel[2];
-    src.motion_bound      = particle_motion_speed_bound(p_idx, P, CellP);
-    src.type              = pa->Type;
-    /* hmax and divVmax are not sent on the LET wire (let_wire_codec.h), so only sink maxsoft
-     * under SINGLE_STAR_SINK_DYNAMICS reads kernel_radius; particle_divvel and radius_drifts stay 0. */
-#ifdef SINGLE_STAR_SINK_DYNAMICS
-    if(pa->Type == 5) {src.kernel_radius = (double) pa->KernelRadius;}
-#endif
-    src.force_softening   = ForceSoftening_KernelRadius(p_idx);
-#if defined(SINK_ALPHADISK_ACCRETION) && defined(RT_USE_TREECOL_FOR_NH)
-    src.sink_mass_reservoir = (double) pa->Sink_Mass_Reservoir;
-#endif
-#if defined(SPECIAL_POINT_MOTION)
-    src.acc_prevstep[0] = (double) pa->Acc_Total_PrevStep[0];
-    src.acc_prevstep[1] = (double) pa->Acc_Total_PrevStep[1];
-    src.acc_prevstep[2] = (double) pa->Acc_Total_PrevStep[2];
-#endif
-#if defined(SINK_CALC_DISTANCES) && defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
-    src.max_feedback_vel = (double) pa->MaxFeedbackVel;
-#endif
-#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
-    for(int k = 0; k < 6; k++) { src.tidal_prevstep[k] = (double) pa->tidal_tensorps_prevstep.data[k]; }
-#endif
-    {
-        struct gravtree_source_inputs_t in;
-        gravtree_fill_particle_source_inputs(p_idx, P, CellP, &in);
-#ifdef RT_USE_GRAVTREE
-        if(in.rt_active) {
-            for(int k = 0; k < N_RT_FREQ_BINS; k++) { src.src_lum[k] = (double) in.src_lum[k]; }
-#ifdef CHIMES_STELLAR_FLUXES
-            for(int k = 0; k < CHIMES_LOCAL_UV_NBINS; k++) {
-                src.src_lum_G0[k]  = in.src_lum_G0[k];
-                src.src_lum_ion[k] = in.src_lum_ion[k];
-            }
-#endif
-        }
-#endif
-#ifdef SINK_PHOTONMOMENTUM
-        if(in.bh_active) {
-            src.bh_lum      = (double) in.bh_lum;
-            src.bh_angle[0] = (double) in.bh_angle[0];
-            src.bh_angle[1] = (double) in.bh_angle[1];
-            src.bh_angle[2] = (double) in.bh_angle[2];
-        }
-#endif
-#ifdef COSMIC_RAY_SUBGRID_LEBRON
-        src.cr_inject = (double) in.cr_inject;
-#endif
-    }
-
+    let_fill_particle_src(p_idx, P, CellP, src_out);
 }
 
-
-/* Emit ONE particle's leaf wire from an already-gathered source POD. */
 static void let_emit_particle_leaf_from_src(int p_idx, const moment_particle_src<MyFloat> *src_in,
                                             int sib_terminator_sentinel, struct LETNodeWire *w)
 {
-    const moment_particle_src<MyFloat> &src = *src_in;
-    struct particle_data *pa = &P[p_idx];
-    Vec3<MyFloat> pos = {(MyFloat) src.pos[0], (MyFloat) src.pos[1], (MyFloat) src.pos[2]};
-
-    memset(w, 0, sizeof(struct LETNodeWire));
-
-    w->remote_id = -1 - p_idx;  /* Negative encoding: this wire stands for a PARTICLE, so RELABEL
-                                  * keys it by that particle's index (-1 - rid) and a sibling
-                                  * continuation naming the particle resolves to this wire.  Real
-                                  * internal nodes carry their own index instead.  What the wire IS
-                                  * -- leaf, aggregate, truncated -- is carried by leaf_tag alone;
-                                  * the receiver does not reconstruct sender indices and never
-                                  * branches on this sign. */
-
-    /* Point a moment_node_ref at the wire's payload storage and run the shared
-     * add_particle + finalize (zero == the memset above for a fresh leaf). */
-    moment_node_ref<MyFloat> ref;
-    let_wire_moment_ref(w, &ref);
-    moment_accum_add_particle<moment_plain_ops, MyFloat>(ref, src);
-    moment_finalize<MyFloat>(ref, pos);
-
-    /* wire topology + the forced multiple-particles bit (finalize left bitflags
-     * untouched since ref.bitflags was null). */
-    w->node.center       = pos;
-    w->node.u.d.sibling  = sib_terminator_sentinel;
-    w->node.u.d.nextnode = sib_terminator_sentinel;
-    w->node.u.d.father   = -1;  /* foreign nodes have no father in OUR tree */
-    let_leaf_assign set;
-    let_leaf_constant_fields(set, *w, (integertime) All.Ti_Current);   /* tag, size, flags, count, build time */
-    w->extnode.Ti_lastkicked = All.Ti_Current;
-    w->extnode.Flag = 0;
-
-    /* Foreign-leaf identity sidecar: this singleton ships as a synthesized terminal multipole,
-     * but the receiver must consume it with particle-leaf secondary-source semantics.  The node
-     * moment already carries every other source field (and for a singleton equals the particle
-     * value); the two it cannot carry are Type and AGS_zeta.  Mirror the local-leaf AGS guards
-     * EXACTLY: Type always, zeta only when the adaptive-softening field exists, else 0. */
-    w->leaf_type     = pa->Type;
-#ifdef HERMITE_FOREIGN_SOURCE_TABLE
-    w->leaf_id       = pa->ID;
-#endif
-    w->leaf_force_softening = (MyFloat) src.force_softening;  /* pure ForceSoftening, NOT the node's
-                                                              * conflated maxsoft=max(soft,kernel) */
-    w->leaf_ags_zeta = 0;
-#if defined(ADAPTIVE_GRAVSOFT_FORGAS)
-    if(pa->Type == 0) { w->leaf_ags_zeta = (MyFloat) pa->AGS_zeta; }
-#elif defined(ADAPTIVE_GRAVSOFT_FORALL)
-    w->leaf_ags_zeta = (MyFloat) pa->AGS_zeta;
-#endif
+    let_emit_particle_leaf_from_src(p_idx, P[p_idx], src_in, All.Ti_Current, sib_terminator_sentinel, w);
 }
 
 static inline int let_wire_classify_leaf(const struct LETNodeWire *w);
@@ -2579,19 +2404,8 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
         int p = Nodes[no].u.d.nextnode;
         if(p >= 0 && p < particle_slots)
         {
-            struct particle_data *pa = &P[p];
-            w->leaf_tag      = LET_LEAF_TAG_REAL_LEAF;
-            w->leaf_type     = pa->Type;
-#ifdef HERMITE_FOREIGN_SOURCE_TABLE
-            w->leaf_id       = pa->ID;
-#endif
-            w->leaf_force_softening = (MyFloat) ForceSoftening_KernelRadius(p);
-            w->leaf_ags_zeta = 0;
-#if defined(ADAPTIVE_GRAVSOFT_FORGAS)
-            if(pa->Type == 0) { w->leaf_ags_zeta = (MyFloat) pa->AGS_zeta; }
-#elif defined(ADAPTIVE_GRAVSOFT_FORALL)
-            w->leaf_ags_zeta = (MyFloat) pa->AGS_zeta;
-#endif
+            w->leaf_tag = LET_LEAF_TAG_REAL_LEAF;
+            let_fill_leaf_identity(P[p], (MyFloat) ForceSoftening_KernelRadius(p), w);
         }
         else
         {
@@ -3271,12 +3085,6 @@ static void let_pack_release_all()
     let_send_pool_bytes = 0;
 }
 
-struct LETSourceRange {
-    LETSourceBounds bounds;
-    int end;
-    bool can_prune;
-};
-
 #ifndef SUBFIND
 /* Preorder over the original index range: left child follows its parent and a
  * subtree with m leaves spans 2*m-1 entries. No sorting or reordering of wires. */
@@ -3576,6 +3384,33 @@ struct LETPackRun {
     struct LETSubtreeHeader *hdr;
 };
 
+/* The CPU and native packers share the weighted partition: changing a run
+ * boundary would reset the cover opener history at a different top leaf. */
+static std::vector<int> let_pack_run_bounds(int n_workers, int n_dests, const int *own_topleaves, int n_own)
+{
+    int per_dest = (4 * n_workers + n_dests - 1) / n_dests;
+    if(per_dest > n_own) {per_dest = n_own;}
+    if(per_dest < 1) {per_dest = 1;}
+    std::vector<long long> weight_prefix;
+    std::vector<int> bounds;
+    weight_prefix.assign((size_t) n_own + 1, 0);
+    for(int k = 0; k < n_own; k++)
+    {
+        const long np = Nodes[DomainNodeIndex[own_topleaves[k]]].N_part;
+        weight_prefix[(size_t) k + 1] = weight_prefix[(size_t) k] + ((np > 0) ? np : 1);
+    }
+    bounds.assign((size_t) per_dest + 1, 0);
+    bounds[(size_t) per_dest] = n_own;
+    for(int c = 1, k = 0; c < per_dest; c++)
+    {
+        const long long target = weight_prefix[(size_t) n_own] * c / per_dest;
+        while(k < n_own && weight_prefix[(size_t) k + 1] <= target) {k++;}
+        bounds[(size_t) c] = (k > bounds[(size_t) c - 1]) ? k : bounds[(size_t) c - 1] + 1;
+        if(bounds[(size_t) c] > n_own - (per_dest - c)) {bounds[(size_t) c] = n_own - (per_dest - c);}
+    }
+    return bounds;
+}
+
 /* Pack a chosen subset of destinations as runs of own top leaves across all workers (used both when fewer
  * destinations than workers exist and when one or more outlier destinations would otherwise dominate a single
  * worker thread in the per-destination loop). Covers are built per destination in parallel, runs are packed in
@@ -3588,7 +3423,8 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
                                    unsigned char **send_per_rank, int *send_count, int *send_units,
                                    struct LETSubtreeHeader **send_hdr_per_rank, int *send_hdr_count,
                                    int optional_split, unsigned char *done_flags, const LETSourceRange *source_ranges,
-                                   std::vector<long long> *open_tests_out = NULL)
+                                   std::vector<long long> *open_tests_out = NULL,
+                                   const GpuLetPeerStream *native = NULL)
 {
     if(n_dest_in <= 0 || n_own < 2) {return 1;}
     if(g_pack_dest_n < n_dest_in)
@@ -3604,36 +3440,18 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
         memset(nd + g_pack_dest_n, 0, (size_t)(n_dest_in - g_pack_dest_n) * sizeof(struct LETPackContext));
         g_pack_dest = nd; g_pack_dest_n = n_dest_in;
     }
-    /* runs per destination: about four per worker over the subset, never more than the top leaves; split by particle
-     * count so the runs carry similar work */
-    int per_dest = (4 * n_workers + n_dest_in - 1) / n_dest_in;
-    if(per_dest > n_own) {per_dest = n_own;}
-    if(per_dest < 1) {per_dest = 1;}
-    std::vector<long long> weight_prefix;
-    std::vector<int> bounds;
     std::vector<struct LETPackRun> runs;
     std::vector<int> dest_slot;
     try
     {
-        weight_prefix.assign((size_t) n_own + 1, 0);
-        for(int k = 0; k < n_own; k++)
-        {
-            const long np = Nodes[DomainNodeIndex[own_topleaves[k]]].N_part;
-            weight_prefix[(size_t) k + 1] = weight_prefix[(size_t) k] + ((np > 0) ? np : 1);
-        }
-        bounds.assign((size_t) per_dest + 1, 0);
-        bounds[(size_t) per_dest] = n_own;
-        for(int c = 1, k = 0; c < per_dest; c++)
-        {
-            const long long target = weight_prefix[(size_t) n_own] * c / per_dest;
-            while(k < n_own && weight_prefix[(size_t) k + 1] <= target) {k++;}
-            bounds[(size_t) c] = (k > bounds[(size_t) c - 1]) ? k : bounds[(size_t) c - 1] + 1;
-            if(bounds[(size_t) c] > n_own - (per_dest - c)) {bounds[(size_t) c] = n_own - (per_dest - c);}
-        }
+        const std::vector<int> bounds = let_pack_run_bounds(n_workers, n_dest_in, own_topleaves, n_own);
+        const int per_dest = (int) bounds.size() - 1;
         runs.reserve((size_t) n_dest_in * (size_t) per_dest);
-        for(int d = 0; d < n_dest_in; d++)
+        for(int d = 0; d < n_dest_in; d++) {
+            if(native && !native[dests_in[d]].replay) {continue;}
             for(int c = 0; c < per_dest; c++)
                 {if(bounds[(size_t) c + 1] > bounds[(size_t) c]) {struct LETPackRun x = {}; x.r = dests_in[d]; x.k0 = bounds[(size_t) c]; x.k1 = bounds[(size_t) c + 1]; runs.push_back(x);}}
+        }
         dest_slot.assign((size_t) NTask, -1);
         for(int d = 0; d < n_dest_in; d++) {dest_slot[(size_t) dests_in[d]] = d;}
     }
@@ -3649,6 +3467,7 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
 #pragma omp parallel for schedule(dynamic) num_threads(n_workers)
 #endif
     for(int d = 0; d < n_dest_in; d++) {
+        if(native && !native[dests_in[d]].replay) {g_pack_dest[d].pack_oom = 0; continue;}
         g_pack_dest[d].open = g_let_open;
         g_pack_dest[d].pack_oom = 0;
         let_build_cover_tree(&g_pack_dest[d], dests_in[d], source_ranges != NULL);
@@ -3713,6 +3532,7 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
         struct LETPackContext *pk = &g_pack_ctx[0];
 #endif
         const int r = dests_in[d];
+        if(native && !native[r].replay) {continue;}
         const int oom_before = pk->pack_oom;
         if(optional_split) {pk->pack_oom = 0;}
         int total = 0, htotal = 0, failed = g_pack_dest[d].pack_oom ? 1 : 0;
@@ -3796,7 +3616,7 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
 static void let_pack_destinations_in_runs(int n_workers, const struct LETPerRankPayload *all_payloads, const int *own_topleaves, int n_own,
                                           unsigned char **send_per_rank, int *send_count, int *send_units,
                                           struct LETSubtreeHeader **send_hdr_per_rank, int *send_hdr_count,
-                                          const LETSourceRange *source_ranges)
+                                          const LETSourceRange *source_ranges, const GpuLetPeerStream *native)
 {
     std::vector<int> dests;
     try
@@ -3811,7 +3631,316 @@ static void let_pack_destinations_in_runs(int n_workers, const struct LETPerRank
     }
     (void) let_pack_subset_in_runs(n_workers, dests.data(), (int) dests.size(), own_topleaves, n_own,
                                    send_per_rank, send_count, send_units, send_hdr_per_rank, send_hdr_count,
-                                   /*optional_split=*/0, /*done_flags=*/NULL, source_ranges);
+                                   /*optional_split=*/0, /*done_flags=*/NULL, source_ranges, NULL, native);
+}
+
+static long long g_let_open_evals = 0;
+static unsigned long long g_let_native_ok, g_let_native_declined, g_let_native_open_tests;
+static double g_let_native_select_s, g_let_native_encode_s, g_let_native_stage_s;
+
+#ifdef LET_GPU_VERIFY_BITWISE
+/* Replay each run from the same cover state, with peer-relative links and
+ * the production CPU codec. The diagnostic build verifies all padding too. */
+static bool let_verify_native_pack(const GpuLetPackInput &input, const GpuLetPackOutput &gpu,
+                                   const int *own_topleaves)
+{
+    LETPackContext pk = {};
+    pk.open = g_let_open;
+    LETSubtreeHeader *headers = NULL;
+    int header_cap = 0;
+    bool match = true;
+    for(int k = 0; k < input.nruns && match; )
+    {
+        const int r = input.runs[k].peer;
+        const auto &peer = gpu.peers[r];
+        if(peer.replay) {
+            while(k < input.nruns && input.runs[k].peer == r) {++k;}
+            continue;
+        }
+        const auto &cover = input.peers[r];
+        let_stream_encoder enc;
+        let_stream_encoder_init(&enc);
+        if(input.runs[k].flags & GpuLetRunLazy)
+        {
+            const int nleaf = (input.runs[k].flags & GpuLetRunRootClosed)
+                ? (cover.root.c0 == -1 ? 1 : 2) : (cover.spatial_count + 1) / 2;
+            let_init_cover_root_only(&pk, r, &cover.root, nleaf, input.ranges != NULL);
+        }
+        else {let_build_cover_tree(&pk, r, input.ranges != NULL);}
+
+        int headers_done = 0;
+        for(; k < input.nruns && input.runs[k].peer == r && match; k++)
+        {
+            const auto &run = input.runs[k];
+            int nh = 0;
+            pk.last_open_leaf = -1;
+            const long long tests_before = pk.open_evals;
+            if(!pk.pack_oom)
+                let_pack_topleaves(&pk, own_topleaves, run.begin, run.end, &pk.scratch, &pk.scratch_cap,
+                                   &headers, &header_cap, &nh, &enc, input.ranges);
+            const uint64_t tests = (uint64_t) (pk.open_evals - tests_before);
+            if(pk.pack_oom || nh > peer.headers - headers_done ||
+               (nh > 0 && memcmp(headers, gpu.headers + peer.header_offset + headers_done,
+                                 (size_t) nh * sizeof(LETSubtreeHeader)) != 0))
+            {
+                printf("LET_GPU_VERIFY_BITWISE MISMATCH [native run] rank=%d peer=%d leaves=[%d,%d) "
+                       "cpu_open=%llu gpu_open=%llu cpu_records=%d gpu_peer_records=%d oom=%d\n",
+                       ThisTask, r, run.begin, run.end, (unsigned long long) tests,
+                       (unsigned long long) gpu.open_tests[k], enc.total_records, peer.records, pk.pack_oom);
+                match = false;
+            }
+            headers_done += nh;
+        }
+        if(!match) {break;}
+        const size_t nr = (size_t) enc.total_records;
+        const size_t raw_bytes = nr + enc.payload_bytes;
+        const size_t padded = (size_t) peer.units * LET_WIRE_UNIT_BYTES;
+        const unsigned char *stream = padded > 0 ? gpu.stream + peer.stream_offset : NULL;
+        size_t bad_byte = padded;
+        if(padded == ((raw_bytes + LET_WIRE_UNIT_BYTES - 1) / LET_WIRE_UNIT_BYTES) * LET_WIRE_UNIT_BYTES)
+        {
+            for(size_t j = 0; j < padded; j++)
+            {
+                const unsigned char expected = j < nr ? pk.wire_kinds[j]
+                    : j < raw_bytes ? pk.wire_payload[j - nr] : 0;
+                if(stream[j] != expected) {bad_byte = j; break;}
+            }
+        }
+        else {match = false;}
+        if(!match || enc.total_records != peer.records || headers_done != peer.headers || bad_byte < padded)
+        {
+            printf("LET_GPU_VERIFY_BITWISE MISMATCH [native stream] rank=%d peer=%d "
+                   "cpu_records=%d gpu_records=%d cpu_headers=%d gpu_headers=%d "
+                   "cpu_raw_bytes=%zu gpu_padded_bytes=%zu first_bad_byte=%zu\n",
+                   ThisTask, r, enc.total_records, peer.records, headers_done, peer.headers,
+                   raw_bytes, padded, bad_byte);
+            match = false;
+        }
+    }
+    free(headers);
+    free(pk.cover);
+    free(pk.cover_leaves);
+    free(pk.scratch);
+    free(pk.scratch_cached_p);
+    free(pk.relabel_map);
+    free(pk.wire_kinds);
+    free(pk.wire_payload);
+#if TREE_LEAF_BUCKET_SIZE > 1
+    free(pk.member_src);
+    free(pk.member_idx);
+#endif
+    gpu_particles_arena_invalidate();
+    if(!match) {fflush(stdout);}
+    return match;
+}
+#endif
+
+static int let_try_pack_native(int n_workers, int n_cover_dest, bool split_all,
+                               const LETPerRankPayload *payloads, const std::vector<int> &own_topleaves,
+                               const std::vector<int> &heavy_dests, const LETSourceRange *source_root,
+                               GpuLetPackOutput *output, unsigned char **send, LETSubtreeHeader **headers,
+                               int *records, int *units, int *header_count, size_t *payload_bytes,
+                               std::vector<long long> *open_history, long long *wire_bytes)
+{
+    const double begin = my_second();
+    const int n_own = (int) own_topleaves.size();
+    std::vector<GpuLetTopLeaf> top;
+    std::vector<GpuLetRun> runs;
+    std::vector<GpuLetPeerCover> peers;
+    std::vector<int> peer_flags;
+    std::unique_ptr<LETCoverNode[]> cover;
+    int ncover = 0;
+    try
+    {
+        top.reserve(own_topleaves.size());
+        for(int i : own_topleaves) {top.push_back({i, DomainNodeIndex[i]});}
+        const int n_split = split_all ? n_cover_dest : (int) heavy_dests.size();
+        std::vector<int> bounds;
+        if(n_split > 0) {bounds = let_pack_run_bounds(n_workers, n_split, own_topleaves.data(), n_own);}
+        peers.resize((size_t) NTask);
+        peer_flags.resize((size_t) NTask);
+        const int range_flag = source_root ? GpuLetRunRange : 0;
+        const bool check_root = source_root && source_root->can_prune;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 4) num_threads(n_workers)
+#endif
+        for(int r = 0; r < NTask; r++)
+        {
+            if(r == ThisTask || !payloads[r].has_cover) {continue;}
+            const bool split = split_all || std::find(heavy_dests.begin(), heavy_dests.end(), r) != heavy_dests.end();
+            const bool lazy = !split && n_own > 1;
+            auto &peer = peers[(size_t) r];
+            peer.median_offset = -1;
+            int &flags = peer_flags[(size_t) r];
+            flags = range_flag | (lazy ? GpuLetRunLazy : 0);
+            if(!lazy && !check_root) {continue;}
+            const int nleaf = let_compute_rank_root_agg(r, &peer.root);
+            /* An eager run may bypass range pruning if its spatial tree reaches
+             * depth 62. With at most 62 leaves we can rule that out before building it. */
+            if(check_root && nleaf > 0 && (lazy || nleaf <= 62))
+            {
+                const auto &b = source_root->bounds;
+                double lower[3], upper[3];
+                if(let_source_cover_distances(g_let_open, b, peer.root, lower, upper, !lazy && nleaf > 1))
+                {
+                    LETPackContext probe = {};
+                    probe.open = g_let_open;
+                    if(!let_source_bound_opens(&probe, peer.root, lower, b.max_len, b.max_mass, b.max_soft, b.has_sink))
+                        {flags |= GpuLetRunRootClosed;}
+                }
+            }
+        }
+        const size_t max_cover_bytes = 128ULL * 1024 * 1024;
+        size_t cover_capacity = 0;
+        for(int r = 0; r < NTask; r++)
+        {
+            if(r == ThisTask || !payloads[r].has_cover) {continue;}
+            const size_t ncl = g_cluster_off ? (size_t) (g_cluster_off[r + 1] - g_cluster_off[r]) : 0;
+            const size_t norph = g_orphan_off ? (size_t) (g_orphan_off[r + 1] - g_orphan_off[r]) : 0;
+            const int flags = peer_flags[(size_t) r];
+            const size_t peer_capacity = (flags & GpuLetRunRootClosed) ? 0 : (source_root ? 4 : 2) * (ncl + norph);
+            if(peer_capacity > max_cover_bytes / sizeof(LETCoverNode) - cover_capacity)
+            {
+                if(ThisTask == 0) {g_let_native_declined++;}
+                return 0;
+            }
+            peers[(size_t) r].offset = (int) cover_capacity;
+            cover_capacity += peer_capacity;
+            if(split_all || std::find(heavy_dests.begin(), heavy_dests.end(), r) != heavy_dests.end())
+            {
+                for(size_t k = 1; k < bounds.size(); k++)
+                    {runs.push_back({r, bounds[k - 1], bounds[k], flags});}
+            }
+            else
+            {
+                runs.push_back({r, 0, n_own, flags});
+            }
+        }
+        cover.reset(new LETCoverNode[cover_capacity]);
+
+        /* Covers are the same CPU-built trees used by the reference packer. A
+         * logically lazy run also starts with its original aggregate stub. */
+        int cover_oom = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 4) num_threads(n_workers) reduction(|:cover_oom)
+#endif
+        for(int r = 0; r < NTask; r++)
+        {
+            if(r == ThisTask || !payloads[r].has_cover || (peer_flags[(size_t) r] & GpuLetRunRootClosed)) {continue;}
+#ifdef _OPENMP
+            LETPackContext *pk = &g_pack_ctx[omp_get_thread_num()];
+#else
+            LETPackContext *pk = &g_pack_ctx[0];
+#endif
+            auto &peer = peers[(size_t) r];
+            let_build_cover_tree(pk, r, source_root != NULL, /*quiet_oom=*/true);
+            peer.spatial_count = pk->cover_n;
+            const int nleaf = (peer.spatial_count + 1) / 2;
+            peer.max_depth = pk->cover_max_depth;
+            peer.median_offset = pk->cover_balanced_off > 0 ? pk->cover_balanced_off : -1;
+            /* The CPU uses a median tree whenever this optional allocation succeeds. */
+            cover_oom |= pk->pack_oom || (source_root && nleaf > 1 && nleaf <= (1 << 20)
+                                         && peer.max_depth < 62 && peer.median_offset < 0);
+            pk->pack_oom = 0;
+            const int nodes = peer.spatial_count * (peer.median_offset >= 0 ? 2 : 1);
+            if(nodes > 0) {memcpy(cover.get() + peer.offset, pk->cover, (size_t) nodes * sizeof(LETCoverNode));}
+        }
+        if(cover_oom || runs.empty() || runs.size() > INT_MAX)
+        {
+            if(ThisTask == 0) {g_let_native_declined++;}
+            return 0;
+        }
+        for(int r = 0; r < NTask; r++)
+        {
+            if(r == ThisTask || !payloads[r].has_cover) {continue;}
+            auto &peer = peers[(size_t) r];
+            const int nodes = peer.spatial_count * (peer.median_offset >= 0 ? 2 : 1);
+            if(nodes > 0 && ncover != peer.offset)
+                {memmove(cover.get() + ncover, cover.get() + peer.offset, (size_t) nodes * sizeof(LETCoverNode));}
+            peer.offset = ncover;
+            ncover += nodes;
+        }
+    }
+    catch(const std::bad_alloc &)
+    {
+        if(ThisTask == 0) {g_let_native_declined++;}
+        return 0;
+    }
+
+    GpuLetPackInput input = {};
+    input.top = top.data(); input.runs = runs.data(); input.peers = peers.data();
+    input.cover = cover.get(); input.ranges = source_root;
+    input.ntop = n_own; input.nruns = (int) runs.size(); input.nranks = NTask; input.ncover = ncover;
+    input.ti_build = All.Ti_Current; input.lifetime_dti = tree_lifetime_dti(); input.lifetime_drift = tree_lifetime_drift();
+    input.rcut = g_let_open.rcut; input.rcut2 = g_let_open.rcut2;
+    input.err_tol_force_acc = g_let_open.err_tol_force_acc; input.theta = All.ErrTolTheta;
+    std::copy_n(g_let_open.periodic_half, 3, input.periodic_half);
+    input.cover_half_limit = g_let_open.cover_half_limit;
+    input.first_step = g_let_open.is_first_step; input.bounds_enabled = g_let_open.cover_bounds_enabled;
+
+    force_exchange_pseudodata_progress();
+    const double metadata_s = timediff(begin, my_second());
+    const int rc = gpu_let_pack_native(&input, output);
+    force_exchange_pseudodata_progress();
+#ifdef LET_GPU_VERIFY_BITWISE
+    if(rc == 1)
+    {
+        if(!let_verify_native_pack(input, *output, own_topleaves.data()))
+        {
+            gpu_let_pack_native_release(output->lease);
+            output->lease = 0;
+            g_let_pack_oom = 1;   /* complete the common exchange before stopping */
+            return -1;
+        }
+    }
+#endif
+    if(ThisTask == 0)
+    {
+        g_let_native_select_s += metadata_s + output->select_s;
+        g_let_native_encode_s += output->encode_s;
+        g_let_native_stage_s += output->stage_s;
+        if(rc == 1) {g_let_native_ok++;}
+        if(rc == 0) {g_let_native_declined++;}
+        printf("..LET Wave61B rc=%d seed_ms=%.3f bfs_ms=%.3f order_ms=%.3f enc_ms=%.3f d2h_ms=%.3f "
+               "levels=%d tasks=%d tests=%llu replay_peers=%d hint=%d lazy=%d depth=%d topology=%d\n",
+               rc, 1e3 * output->seed_s, 1e3 * output->bfs_s, 1e3 * output->order_s, 1e3 * output->encode_s,
+               1e3 * output->stage_s, output->levels, output->tasks, (unsigned long long) output->tests, output->replayed,
+               output->replay_hint, output->replay_lazy, output->replay_depth, output->replay_topology);
+    }
+    if(rc != 1) {return rc;}
+
+    g_let_leaves_plain += output->leaves_plain;
+    g_let_leaves_rt += output->leaves_rt;
+    g_let_leaves_compact += output->leaves_compact;
+    g_let_leaves_full += output->leaves_full;
+    for(size_t k = 0; k < runs.size(); k++)
+    {
+        const long long tests = (long long) output->open_tests[k];
+        g_let_open_evals += tests;
+        if(!output->peers[runs[k].peer].replay && open_history->size() == (size_t) NTask)
+            {(*open_history)[(size_t) runs[k].peer] += tests;}
+    }
+    if(ThisTask == 0) {g_let_native_open_tests += (unsigned long long) g_let_open_evals;}
+    for(int r = 0; r < NTask; r++)
+    {
+        const auto &peer = output->peers[r];
+        records[r] = peer.records;
+        units[r] = peer.units;
+        header_count[r] = peer.headers;
+        if(peer.units > 0)
+        {
+            send[r] = const_cast<unsigned char *>(output->stream + peer.stream_offset);
+            const size_t stream_bytes = (size_t) peer.units * LET_WIRE_UNIT_BYTES;
+            payload_bytes[r] = stream_bytes - (size_t) peer.records;
+            *wire_bytes += stream_bytes;
+        }
+        if(peer.headers > 0)
+        {
+            headers[r] = const_cast<LETSubtreeHeader *>(output->headers + peer.header_offset);
+            *wire_bytes += (long long) peer.headers * sizeof(LETSubtreeHeader);
+        }
+    }
+    return 1;
 }
 
 extern "C" int let_pack_for_rank(struct LETPackContext *pk, int R,
@@ -3860,16 +3989,24 @@ static unsigned char *g_flat_recv_pinned = NULL;
 static size_t g_flat_recv_pinned_cap = 0;
 static long long g_flat_recv_pinned_allocs = 0;
 
-static size_t let_flat_recv_pinned_want(size_t need)
+extern "C" size_t gpu_let_install_pinned_bytes(void);
+extern "C" size_t let_mpi_recv_pinned_bytes(void) {return g_flat_recv_pinned_cap;}
+
+static unsigned char *let_flat_recv_get_pinned(size_t need)
 {
-    const size_t cap = 512ULL * 1024ULL * 1024ULL;
-    const size_t gran = 4ULL * 1024ULL * 1024ULL;
-    if(need > cap || g_flat_recv_pinned_cap == 0) {return need > cap ? need : ((need + gran - 1) / gran) * gran;}
-    size_t want = g_flat_recv_pinned_cap + g_flat_recv_pinned_cap / 4;
-    if(want < need) {want = need;}
-    if(want > cap) {want = cap;}
-    if(want < need) {return need;}
-    return ((want + gran - 1) / gran) * gran <= cap ? ((want + gran - 1) / gran) * gran : cap;
+    const size_t reserved = gpu_let_pack_pinned_bytes() + gpu_let_install_pinned_bytes();
+    const size_t cap = reserved < GIZMO_LET_TOTAL_PIN_CAP ? GIZMO_LET_TOTAL_PIN_CAP - reserved : 0;
+    if(need > cap) {return NULL;}
+    if(g_flat_recv_pinned_cap >= need) {return g_flat_recv_pinned;}
+    const size_t gran = 4ULL * 1024 * 1024;
+    const size_t grow = std::max(need, g_flat_recv_pinned_cap + g_flat_recv_pinned_cap / 4);
+    const size_t want = std::min(cap, ((grow + gran - 1) / gran) * gran);
+    /* The receive slab is idle between rounds. Replace it within the shared budget. */
+    gizmo_gpu_free_pinned_host(g_flat_recv_pinned);
+    g_flat_recv_pinned = (unsigned char *) gizmo_gpu_alloc_pinned_host(want, "LET_flat_recv_pinned");
+    g_flat_recv_pinned_cap = g_flat_recv_pinned ? want : 0;
+    if(g_flat_recv_pinned) {g_flat_recv_pinned_allocs++;}
+    return g_flat_recv_pinned;
 }
 static int g_foreign_aos_lazy = 0;
 static const void *g_foreign_aos_lazy_nodes = NULL;
@@ -3990,7 +4127,6 @@ static let_exchange_status_t let_unpack_and_install_peers(
 /* Per-build LET phase timings are reduced by force_treebuild on the existing status collective. */
 static double    g_let_grow_s = 0;
 static double    g_let_phase_t[6] = {0, 0, 0, 0, 0, 0};
-static long long g_let_open_evals = 0;
 static double    g_let_inst_split[5] = {0, 0, 0, 0, 0};
 static double    g_let_inst_build[5] = {0, 0, 0, 0, 0};
 static double    g_let_setup_split[3] = {0, 0, 0};
@@ -4554,13 +4690,9 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
             try
             {
                 const size_t need = (size_t) r_off * unit_sz + 1;
-                if(let_foreign_device_resident_runtime() && need <= 512ULL * 1024ULL * 1024ULL) {
-                    if(g_flat_recv_pinned_cap < need) {
-                        const size_t want = let_flat_recv_pinned_want(need);
-                        unsigned char *p = (unsigned char *) gizmo_gpu_alloc_pinned_host(want, "LET_flat_recv_pinned");
-                        if(p) {if(g_flat_recv_pinned) {gizmo_gpu_free_pinned_host(g_flat_recv_pinned);} g_flat_recv_pinned = p; g_flat_recv_pinned_cap = want; g_flat_recv_pinned_allocs++;}
-                    }
-                    if(g_flat_recv_pinned && g_flat_recv_pinned_cap >= need) {flat_recv = g_flat_recv_pinned; flat_recv_persistent = 2;}
+                if(let_foreign_device_resident_runtime()) {
+                    flat_recv = let_flat_recv_get_pinned(need);
+                    if(flat_recv) {flat_recv_persistent = 2;}
                 }
                 if(!flat_recv) {s_flat_recv.resize(need); flat_recv = s_flat_recv.data(); flat_recv_persistent = 1;}
             }
@@ -4746,13 +4878,9 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
             try
             {
                 const size_t need = (size_t) r_off * unit_sz + 1;
-                if(let_foreign_device_resident_runtime() && need <= 512ULL * 1024ULL * 1024ULL) {
-                    if(g_flat_recv_pinned_cap < need) {
-                        const size_t want = let_flat_recv_pinned_want(need);
-                        unsigned char *p = (unsigned char *) gizmo_gpu_alloc_pinned_host(want, "LET_flat_recv_pinned");
-                        if(p) {if(g_flat_recv_pinned) {gizmo_gpu_free_pinned_host(g_flat_recv_pinned);} g_flat_recv_pinned = p; g_flat_recv_pinned_cap = want; g_flat_recv_pinned_allocs++;}
-                    }
-                    if(g_flat_recv_pinned && g_flat_recv_pinned_cap >= need) {flat_recv = g_flat_recv_pinned; flat_recv_persistent = 2;}
+                if(let_foreign_device_resident_runtime()) {
+                    flat_recv = let_flat_recv_get_pinned(need);
+                    if(flat_recv) {flat_recv_persistent = 2;}
                 }
                 if(!flat_recv) {s_flat_recv.resize(need); flat_recv = s_flat_recv.data(); flat_recv_persistent = 1;}
             }
@@ -5627,11 +5755,14 @@ void let_phase_report_local(long long out[18])
                g_let_inst_split[3], g_let_inst_split[4], g_let_inst_gpu_ok, g_let_inst_host_fb);
         printf("..LET setup split (rank0, cum s): pay=%.2f meta=%.2f open=%.2f\n",
                g_let_setup_split[0], g_let_setup_split[1], g_let_setup_split[2]);
+        printf("..let_gpu_pack (rank0, cum): ok=%llu dec=%llu open_tests=%llu select_s=%.3f encode_s=%.3f stage_s=%.3f\n",
+               g_let_native_ok, g_let_native_declined, g_let_native_open_tests,
+               g_let_native_select_s, g_let_native_encode_s, g_let_native_stage_s);
         fflush(stdout);
     }
 }
 
-extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
+extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out, int native_eligible)
 {
     struct LetLeafChainReleaseGuard {
         ~LetLeafChainReleaseGuard() {
@@ -5916,6 +6047,124 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     int n_cover_dest = 0;
     for(int r = 0; r < NTask; r++) {if(r != ThisTask && all_payloads[r].has_cover) {n_cover_dest++;}}
 
+    const int n_dest = NTask - 1, n_own = (int) own_topleaves.size();
+    std::vector<LETSourceRange> source_ranges;
+#ifndef SUBFIND
+    if(n_workers > 0 && n_own > 1 && n_cover_dest > 0 && let_cover_bounds_enabled(0)) {
+        try {
+            source_ranges.resize(2 * (size_t) n_own - 1);
+            let_build_source_ranges(source_ranges.data(), own_topleaves.data(), 0, n_own);
+        } catch(const std::bad_alloc &) {source_ranges.clear();}
+    }
+#endif
+    const LETSourceRange *source_root = source_ranges.empty() ? NULL : source_ranges.data();
+    const bool split_all = n_workers > 1 && n_dest >= 1 && n_dest < n_workers && n_own >= 2;
+    std::vector<int> heavy_dests;
+    std::vector<long long> open_tests_this_build;
+    const int par_dest = (n_workers > 1 && NTask > 2) ? 1 : 0;
+#ifdef _OPENMP
+    static std::vector<int> g_last_send_count;
+    static std::vector<long long> g_last_open_tests;
+    static std::vector<size_t> g_last_send_payload_bytes;
+    std::vector<int> dest_order;
+    const int have_pay_hist = (par_dest && (int) g_last_send_count.size() == NTask && (int) g_last_send_payload_bytes.size() == NTask) ? 1 : 0;
+    const int have_open_hist = (par_dest && (int) g_last_open_tests.size() == NTask) ? 1 : 0;
+    if(par_dest && !split_all && !g_let_pack_oom)
+    {
+        const int have_hist = ((int) g_last_send_count.size() == NTask) ? 1 : 0;
+        try
+        {
+            dest_order.resize((size_t) NTask);
+            open_tests_this_build.assign((size_t) NTask, 0);
+            for(int idx = 0; idx < NTask; idx++) {dest_order[(size_t) idx] = idx;}
+            double my_c[3];
+            for(int d = 0; d < 3; d++) {my_c[d] = 0.5 * (all_payloads[ThisTask].bbox_min[d] + all_payloads[ThisTask].bbox_max[d]);}
+            auto dist2_to = [&](int r) -> double {
+                double s = 0.0;
+                for(int d = 0; d < 3; d++)
+                {
+                    const double c = 0.5 * (all_payloads[r].bbox_min[d] + all_payloads[r].bbox_max[d]) - my_c[d];
+                    s += c * c;
+                }
+                return s;
+            };
+            std::sort(dest_order.begin(), dest_order.end(), [&](int a, int b) {
+                const long long wa = (have_open_hist ? g_last_open_tests[(size_t) a] : 0);
+                const long long wb = (have_open_hist ? g_last_open_tests[(size_t) b] : 0);
+                const long long sa = have_hist ? (long long) g_last_send_count[(size_t) a] * 8 : 0;
+                const long long sb = have_hist ? (long long) g_last_send_count[(size_t) b] * 8 : 0;
+                const long long ca = (wa > sa) ? wa : sa;
+                const long long cb = (wb > sb) ? wb : sb;
+                if(ca != cb) {return ca > cb;}
+                const double da = dist2_to(a), db = dist2_to(b);
+                if(da != db) {return da < db;}
+                return a < b;
+            });
+            /* If any outlier destination exceeds a full worker's share of this rank's prior LET record
+             * volume (ordered by prior volume, with center distance breaking ties), split up to n_workers
+             * such destinations across all workers in top-leaf runs first so no single thread stalls the
+             * rank (and downstream Alltoallv) on a giant pack. */
+            if(have_hist && n_own >= 2)
+            {
+                long long total_prev = 0;
+                for(int r = 0; r < NTask; r++)
+                {
+                    if(r != ThisTask && all_payloads[r].has_cover)
+                    {
+                        const long long ot = have_open_hist ? g_last_open_tests[(size_t) r] : 0;
+                        const long long sc = have_hist ? (long long) g_last_send_count[(size_t) r] * 8 : 0;
+                        total_prev += (ot > sc) ? ot : sc;
+                    }
+                }
+                if(total_prev > 0)
+                {
+                    for(int ord = 0; ord < NTask && (int) heavy_dests.size() < n_workers; ord++)
+                    {
+                        const int r = dest_order[(size_t) ord];
+                        if(r == ThisTask || !all_payloads[r].has_cover) {continue;}
+                        const long long ot = have_open_hist ? g_last_open_tests[(size_t) r] : 0;
+                        const long long sc = have_hist ? (long long) g_last_send_count[(size_t) r] * 8 : 0;
+                        const long long cost = (ot > sc) ? ot : sc;
+                        if(cost >= 2048 && cost * (long long) n_workers > total_prev)
+                            {heavy_dests.push_back(r);}
+                    }
+                }
+            }
+        }
+        catch(const std::bad_alloc &)
+        {
+            dest_order.clear();
+            heavy_dests.clear();
+        }
+    }
+#endif
+    (void) par_dest;
+
+    uint64_t native_lease = 0;
+    GpuLetPackOutput native_output = {};
+    int native_rc = 0;
+    long long native_wire_bytes = 0;
+    if(native_eligible && !g_let_pack_oom && n_workers > 0 && n_own > 0 && n_cover_dest > 0
+       && gpu_let_pack_native_available())
+    {
+        native_rc = let_try_pack_native(n_workers, n_cover_dest, split_all, all_payloads, own_topleaves,
+                                        heavy_dests, source_root, &native_output, send_per_rank,
+                                        send_hdr_per_rank, send_count, send_units, send_hdr_count, send_payload_bytes,
+                                        &open_tests_this_build, &native_wire_bytes);
+        native_lease = native_output.lease;
+        if(native_rc < 0)
+        {
+            g_let_malformed_singleton = (long long) native_output.malformed_count;
+            g_let_malformed_singleton_first = native_output.malformed;
+            g_let_kicked_records = (long long) native_output.kicked_count;
+            g_let_kicked_records_first = native_output.kicked;
+        }
+    }
+
+    const auto *native_peers = native_rc == 1 ? native_output.peers : NULL;
+    const int n_cpu_dests = native_peers ? native_output.replayed : n_cover_dest;
+    if(native_rc == 0 || (native_peers && native_output.replayed))
+    {
     /* Host let_synthesize_particle_leaf may transitively invoke RT/sink/CR helpers that mutate
      * cached fields in CellP.  Invalidate the GPU particles arena only when host packing runs. */
     if(!own_topleaves.empty() && n_cover_dest > 0) {gpu_particles_arena_invalidate();}
@@ -5924,7 +6173,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     int bucket_cache_alloc = 0;
 #endif
     const int cache_npart = (NumPart < All.TreeParticleSlots) ? NumPart : All.TreeParticleSlots;
-    if(n_workers > 0 && n_cover_dest >= 2 && !own_topleaves.empty() && cache_npart > 0)
+    if(n_workers > 0 && n_cpu_dests >= 2 && !own_topleaves.empty() && cache_npart > 0)
     {
         size_t lc_kind_bytes[LET_WIRE_KIND_COUNT] = {0, 0, 0, 0, 0};
         size_t lc_sib_off[LET_WIRE_KIND_COUNT]    = {(size_t)-1, (size_t)-1, (size_t)-1, (size_t)-1, (size_t)-1};
@@ -6019,117 +6268,31 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
      * would leave most of them idle while the slowest destination is packed alone.  Each destination is then packed as runs of
      * own top leaves on all workers, against that destination's cover built once, and the runs are joined in top-leaf order --
      * the same records, links and headers as one pack of all the top leaves. */
-    const int n_dest = NTask - 1, n_own = (int) own_topleaves.size();
-    std::vector<LETSourceRange> source_ranges;
-#ifndef SUBFIND
-    if(n_own > 1 && n_cover_dest > 0 && let_cover_bounds_enabled(0)) {
-        try {
-            source_ranges.resize(2 * (size_t) n_own - 1);
-            let_build_source_ranges(source_ranges.data(), own_topleaves.data(), 0, n_own);
-        } catch(const std::bad_alloc &) {source_ranges.clear();}
-    }
-#endif
-    const LETSourceRange *source_root = source_ranges.empty() ? NULL : source_ranges.data();
-    if(n_workers > 1 && n_dest >= 1 && n_dest < n_workers && n_own >= 2)
+    if(split_all)
     {
         let_pack_destinations_in_runs(n_workers, all_payloads, own_topleaves.data(), n_own,
-                                      send_per_rank, send_count, send_units, send_hdr_per_rank, send_hdr_count, source_root);
+                                      send_per_rank, send_count, send_units, send_hdr_per_rank, send_hdr_count, source_root, native_peers);
     }
     else
     {
-    const int par_dest = (n_workers > 1 && NTask > 2) ? 1 : 0;
 #ifdef _OPENMP
-    static std::vector<int> g_last_send_count;
-    static std::vector<long long> g_last_open_tests;
-    static std::vector<size_t> g_last_send_payload_bytes;
-    std::vector<int> dest_order;
     std::vector<unsigned char> heavy_done;
-    std::vector<long long> open_tests_this_build;
-    const int have_pay_hist = (par_dest && (int) g_last_send_count.size() == NTask && (int) g_last_send_payload_bytes.size() == NTask) ? 1 : 0;
-    const int have_open_hist = (par_dest && (int) g_last_open_tests.size() == NTask) ? 1 : 0;
-    if(par_dest)
+    if(!heavy_dests.empty())
     {
-        const int have_hist = ((int) g_last_send_count.size() == NTask) ? 1 : 0;
         try
         {
-            dest_order.resize((size_t) NTask);
-            open_tests_this_build.assign((size_t) NTask, 0);
-            for(int idx = 0; idx < NTask; idx++) {dest_order[(size_t) idx] = idx;}
-            double my_c[3];
-            for(int d = 0; d < 3; d++) {my_c[d] = 0.5 * (all_payloads[ThisTask].bbox_min[d] + all_payloads[ThisTask].bbox_max[d]);}
-            auto dist2_to = [&](int r) -> double {
-                double s = 0.0;
-                for(int d = 0; d < 3; d++)
-                {
-                    const double c = 0.5 * (all_payloads[r].bbox_min[d] + all_payloads[r].bbox_max[d]) - my_c[d];
-                    s += c * c;
-                }
-                return s;
-            };
-            std::sort(dest_order.begin(), dest_order.end(), [&](int a, int b) {
-                const long long wa = (have_open_hist ? g_last_open_tests[(size_t) a] : 0);
-                const long long wb = (have_open_hist ? g_last_open_tests[(size_t) b] : 0);
-                const long long sa = have_hist ? (long long) g_last_send_count[(size_t) a] * 8 : 0;
-                const long long sb = have_hist ? (long long) g_last_send_count[(size_t) b] * 8 : 0;
-                const long long ca = (wa > sa) ? wa : sa;
-                const long long cb = (wb > sb) ? wb : sb;
-                if(ca != cb) {return ca > cb;}
-                const double da = dist2_to(a), db = dist2_to(b);
-                if(da != db) {return da < db;}
-                return a < b;
-            });
-            /* If any outlier destination exceeds a full worker's share of this rank's prior LET record
-             * volume (ordered by prior volume, with center distance breaking ties), split up to n_workers
-             * such destinations across all workers in top-leaf runs first so no single thread stalls the
-             * rank (and downstream Alltoallv) on a giant pack. */
-            if(have_hist && n_own >= 2)
+            heavy_done.assign((size_t) NTask, 0);
+            if(!let_pack_subset_in_runs(n_workers, heavy_dests.data(), (int) heavy_dests.size(),
+                                        own_topleaves.data(), n_own,
+                                        send_per_rank, send_count, send_units, send_hdr_per_rank, send_hdr_count,
+                                        /*optional_split=*/1, heavy_done.data(), source_root,
+                                        &open_tests_this_build, native_peers))
             {
-                long long total_prev = 0;
-                for(int r = 0; r < NTask; r++)
-                {
-                    if(r != ThisTask && all_payloads[r].has_cover)
-                    {
-                        const long long ot = have_open_hist ? g_last_open_tests[(size_t) r] : 0;
-                        const long long sc = have_hist ? (long long) g_last_send_count[(size_t) r] * 8 : 0;
-                        total_prev += (ot > sc) ? ot : sc;
-                    }
-                }
-                if(total_prev > 0)
-                {
-                    std::vector<int> heavy_dests;
-                    for(int ord = 0; ord < NTask && (int) heavy_dests.size() < n_workers; ord++)
-                    {
-                        const int r = dest_order[(size_t) ord];
-                        if(r == ThisTask || !all_payloads[r].has_cover) {continue;}
-                        const long long ot = have_open_hist ? g_last_open_tests[(size_t) r] : 0;
-                        const long long sc = have_hist ? (long long) g_last_send_count[(size_t) r] * 8 : 0;
-                        const long long cost = (ot > sc) ? ot : sc;
-                        if(cost >= 2048 && cost * (long long) n_workers > total_prev)
-                            {heavy_dests.push_back(r);}
-                    }
-                    if(!heavy_dests.empty())
-                    {
-                        heavy_done.assign((size_t) NTask, 0);
-                        if(!let_pack_subset_in_runs(n_workers, heavy_dests.data(), (int) heavy_dests.size(),
-                                                    own_topleaves.data(), n_own,
-                                                    send_per_rank, send_count, send_units, send_hdr_per_rank, send_hdr_count,
-                                                    /*optional_split=*/1, heavy_done.data(), source_root,
-                                                    &open_tests_this_build))
-                        {
-                            heavy_done.clear();
-                        }
-                    }
-                }
+                heavy_done.clear();
             }
         }
-        catch(const std::bad_alloc &)
-        {
-            dest_order.clear();
-            heavy_done.clear();
-        }
+        catch(const std::bad_alloc &) {heavy_done.clear();}
     }
-#else
-    (void) par_dest;
 #endif
     /* Precompute each rank's root cover aggregate once in parallel so remote ranks whose root box
      * never opens any of our topleaves skip let_build_cover_tree() completely (exact same wire output). */
@@ -6144,7 +6307,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
 #pragma omp parallel for schedule(dynamic, 4) num_threads(n_workers) if(par_dest)
 #endif
             for(int r = 0; r < NTask; r++) {
-                if(r == ThisTask || !all_payloads[r].has_cover) {continue;}
+                if(r == ThisTask || !all_payloads[r].has_cover || (native_peers && !native_peers[r].replay)) {continue;}
                 rank_root_nleaf[(size_t) r] = let_compute_rank_root_agg(r, &rank_root_agg[(size_t) r]);
             }
             have_rank_roots = 1;
@@ -6304,6 +6467,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
 #else
             const int r = ord;
 #endif
+            if(native_peers && !native_peers[r].replay) {continue;}
             const double dest_begin = my_second();
             pack_destination(r, pk);
             pk->pack_work_s += timediff(dest_begin, my_second());
@@ -6311,17 +6475,6 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     }
     force_exchange_pseudodata_progress();
 #ifdef _OPENMP
-    if(par_dest)
-    {
-        try
-        {
-            g_last_send_count.assign(send_count, send_count + NTask);
-            if(open_tests_this_build.size() == (size_t) NTask) {g_last_open_tests = open_tests_this_build;}
-            else {g_last_open_tests.clear();}
-            g_last_send_payload_bytes.assign(send_payload_bytes, send_payload_bytes + NTask);
-        }
-        catch(const std::bad_alloc &) {g_last_send_count.clear(); g_last_send_payload_bytes.clear();}
-    }
     if(ThisTask == 0)
     {
         static long long split_builds = 0;
@@ -6428,6 +6581,22 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     if(total_wire_peak > 0) {gizmo_let_wire_grow(total_wire_peak);}
     if(total_wire_live < total_wire_peak) {gizmo_let_wire_grow(total_wire_live - total_wire_peak);}
 
+    }
+    if(native_wire_bytes > 0) {gizmo_let_wire_grow(native_wire_bytes);}
+#ifdef _OPENMP
+    if(par_dest && !split_all && native_rc >= 0)
+    {
+        try
+        {
+            g_last_send_count.assign(send_count, send_count + NTask);
+            if(open_tests_this_build.size() == (size_t) NTask) {g_last_open_tests = open_tests_this_build;}
+            else {g_last_open_tests.clear();}
+            g_last_send_payload_bytes.assign(send_payload_bytes, send_payload_bytes + NTask);
+        }
+        catch(const std::bad_alloc &) {g_last_send_count.clear(); g_last_send_payload_bytes.clear();}
+    }
+#endif
+
     const double t_phase_xchg = my_second();
     g_let_phase_t[1] = timediff(t_phase_pack, t_phase_xchg);
 
@@ -6435,14 +6604,13 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
      * to keep mymalloc LIFO discipline correct). Runs on ALL ranks even after a
      * local pack OOM (failed ranks carry zero send counts) so the Alltoallv stays
      * matched; the nonzero status drains via the caller after this returns. */
-    /* Every rank has now packed, so the malformed-singleton counts are final.  Reduced here rather
-     * than earlier: the only writer is pack_recurse, which runs in the loop above, and a check that
-     * precedes its writer reads zero forever. */
+    /* Vote on source corruption before exchanging any streams. */
     {
-        long long local[2] = {g_let_malformed_singleton, g_let_kicked_records};
-        long long any[2]   = {0, 0};
-        MPI_Allreduce(local, any, 2, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
-        if(any[0] > 0 || any[1] > 0)
+        const long long invalid_count = native_rc < 0 ? (long long) native_output.invalid_count : 0;
+        long long local[3] = {g_let_malformed_singleton, g_let_kicked_records, invalid_count};
+        long long any[3]   = {0, 0, 0};
+        MPI_Allreduce(local, any, 3, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+        if(any[0] > 0 || any[1] > 0 || any[2] > 0)
         {
             if(g_let_malformed_singleton > 0)
                 printf("LET pack: rank=%d found %lld single-particle node(s) (lowest node index %d) whose "
@@ -6454,11 +6622,17 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
                 printf("LET pack: rank=%d was about to export %lld node(s) (lowest index %d) still marked as kicked "
                        "since the tree was built; the wire does not carry what such a node needs. Stopping.\n",
                        ThisTask, g_let_kicked_records, g_let_kicked_records_first);
+            if(invalid_count > 0)
+                printf("LET pack FATAL: rank=%d found %lld invalid child indices (lowest index %d; "
+                       "particle slots %d, node base %d, live nodes %d).\n", ThisTask,
+                       invalid_count, native_output.invalid,
+                       All.TreeParticleSlots, All.TreeNodeIndexBase, Numnodestree);
             fflush(stdout);
-            endrun(any[1] > 0 ? 90001028 : 90000093);
+            endrun(any[1] > 0 ? 90001028 : any[2] > 0 ? 90001024 : 90000093);
         }
     }
 
+    if(!native_lease) {gpu_let_pack_trim_if_idle();}
     int all_soa_gpu = 0;
     let_exchange_status_t exch_status = let_exchange_nodes_impl(send_per_rank, send_kinds_per_rank, send_payload_bytes,
                        send_count, send_units,
@@ -6466,12 +6640,18 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
 
 #ifdef LET_GPU_VERIFY_BITWISE
     {
-        int min_w1 = 0;
-        MPI_Reduce(&g_verify_w1_rc, &min_w1, 1, MPI_INT, MPI_MIN, 0, MPI_COMM_WORLD);
+        const int local_verify[2] = {g_verify_w1_rc, native_rc};
+        int min_verify[2] = {};
+        int replay_peers = 0;
+        MPI_Reduce(local_verify, min_verify, 2, MPI_INT, MPI_MIN, 0, MPI_COMM_WORLD);
+        MPI_Reduce(&native_output.replayed, &replay_peers, 1, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
         if(ThisTask == 0)
         {
             printf("LET_GPU_VERIFY_BITWISE: Wave1=%s(min_rc=%d)\n",
-                   (min_w1 == 1) ? "PASS" : "FALLBACK", min_w1);
+                   (min_verify[0] == 1) ? "PASS" : "FALLBACK", min_verify[0]);
+            printf("LET_GPU_VERIFY_BITWISE: Wave61B=%s (min_rc=%d replay_peers=%d)\n",
+                   min_verify[1] == 1 ? (replay_peers ? "PARTIAL" : "PASS") : min_verify[1] < 0 ? "FAIL" : "FALLBACK",
+                   min_verify[1], replay_peers);
             fflush(stdout);
         }
     }
@@ -6479,6 +6659,12 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
 
     /* Reclaim streaming buffers only after every MPI operation has completed.
      * Bound idle memory per rank and drop the cache on an allocation failure. */
+    if(native_lease != 0)
+    {
+        gpu_let_pack_native_release(native_lease);
+    }
+    if(!native_peers || native_output.replayed)
+    {
     const size_t send_pool_cap = 512ULL * 1024 * 1024;
     let_send_pool_bytes = 0;
     for(int r = 0; r < NTask; r++) {
@@ -6495,9 +6681,11 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
                bytes > send_pool_cap - let_send_pool_bytes) {slot.release();}
             else {let_send_pool_bytes += bytes;}
         }
+        if(native_peers && !native_peers[r].replay) {continue;}
         if(send_kinds_per_rank[r]) free(send_kinds_per_rank[r]);
         if(send_per_rank[r]) free(send_per_rank[r]);
         if(send_hdr_per_rank[r]) free(send_hdr_per_rank[r]);
+    }
     }
     gizmo_let_wire_reset();   /* end transient wire accounting (high-water kept) */
 
@@ -6514,6 +6702,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
      * fixable by a larger foreign arena, so it outranks a retryable overflow. */
     g_let_phase_t[2] = timediff(t_phase_xchg, my_second());
     if(g_let_pack_oom) return LET_PACK_OOM;
+    if(native_rc < 0) return LET_UNPACK_INTERNAL;
 #if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
     if(exch_status == LET_OK && Numforeignnodes > 0 && !all_soa_gpu) {
         gpu_gravity_tree_prefetch_foreign_soa(0, Numforeignnodes);

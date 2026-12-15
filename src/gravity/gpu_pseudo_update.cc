@@ -1723,8 +1723,6 @@ struct LetSoaAsyncSlot {
     int                       nblocks          = 0;
 };
 
-[[maybe_unused]] static constexpr size_t GIZMO_LET_SOA_ASYNC_TOTAL_PIN_CAP = 512ULL * 1024ULL * 1024ULL;
-[[maybe_unused]] static constexpr size_t GIZMO_LET_SOA_ASYNC_TOTAL_DEV_CAP = 2ULL * 1024ULL * 1024ULL * 1024ULL;
 static constexpr int GIZMO_LET_SOA_ASYNC_SLOTS = 8;
 static_assert(GIZMO_LET_SOA_ASYNC_SLOTS > 0
               && (GIZMO_LET_SOA_ASYNC_SLOTS & (GIZMO_LET_SOA_ASYNC_SLOTS - 1)) == 0,
@@ -1986,18 +1984,18 @@ static int let_ring_ensure_slot(int idx, size_t wire_bytes, size_t nblocks)
 
 extern "C" int gpu_let_install_ring_trim_if_idle(void)
 {
-    int trimmed = 0;
+    int trimmed = gpu_let_pack_trim_if_idle();
     const bool ring_can_trim = !(g_let_ring.acquiring || g_let_ring.slot[0].sync_borrowed)
         && (g_let_ring.slot[0].dev_wire || g_let_ring.slot[0].dev_blk || g_let_ring.slot[0].dev_bad
             || g_let_ring.slot[0].pin_blk || g_let_ring.slot[0].pin_bad);
     // exchange_active covers acquisition as well as the event-owned lifetime of each slot.
     const bool async_can_trim = !g_let_soa_async.exchange_active && let_soa_async_slots_idle()
         && (g_let_soa_async.arena_dev.base || g_let_soa_async.arena_pin.base);
-    if(!ring_can_trim && !async_can_trim) {return 0;}
+    if(!ring_can_trim && !async_can_trim) {return trimmed;}
     try {
         Kokkos::DefaultExecutionSpace().fence(g_let_ring_fence_lbl);
     } catch(...) {
-        return 0;
+        return trimmed;
     }
     if(ring_can_trim) {
         let_ring_free_slot_bufs_unfenced(g_let_ring.slot[0]);
@@ -2014,6 +2012,7 @@ extern "C" int gpu_let_install_ring_trim_if_idle(void)
 extern "C" void gpu_let_install_ring_release(void)
 {
     (void) gpu_let_install_soa_async_drain_all();
+    gpu_let_pack_release();
     topnode_resum_pool_release_();
     g_let_ring.closed = 1;
     let_ring_free_slot_bufs_unfenced(g_let_ring.slot[0]);
@@ -2028,6 +2027,19 @@ extern "C" void gpu_let_install_ring_release(void)
     gpu_let_install_soa_async_exchange_end();
     let_soa_async_free_arena(g_let_soa_async.arena_dev, false);
     let_soa_async_free_arena(g_let_soa_async.arena_pin, true);
+}
+
+extern "C" size_t gpu_let_install_pinned_bytes(void)
+{
+    const auto &arena = g_let_soa_async.arena_pin;
+    return arena.slot_stride * (size_t)arena.slot_count;
+}
+
+extern "C" size_t gpu_let_install_device_bytes(void)
+{
+    const auto &arena = g_let_soa_async.arena_dev;
+    return arena.slot_stride * (size_t)arena.slot_count
+        + (size_t)g_let_soa_async.foreign_remote_id_cap * sizeof(int);
 }
 
 #if LET_FOREIGN_NODES_DEVICE_RESIDENT && defined(KOKKOS_ENABLE_HIP)
@@ -2106,15 +2118,15 @@ static bool let_soa_ensure_remote_ids(int n, size_t arena_needed)
     if(n <= state.foreign_remote_id_cap) {return true;}
     const size_t old_bytes = (size_t) state.foreign_remote_id_cap * sizeof(int);
     const size_t bytes = (size_t) n * sizeof(int);
-    if(bytes > GIZMO_LET_SOA_ASYNC_TOTAL_DEV_CAP - old_bytes) {return false;}
+    if(bytes > GIZMO_LET_TOTAL_DEV_CAP - old_bytes) {return false;}
     const double t_alloc = my_second();
     const size_t cur_arena_bytes = state.arena_dev.slot_stride * (size_t) state.arena_dev.slot_count;
-    if(cur_arena_bytes > GIZMO_LET_SOA_ASYNC_TOTAL_DEV_CAP - old_bytes - bytes) {
+    if(cur_arena_bytes > GIZMO_LET_TOTAL_DEV_CAP - old_bytes - bytes) {
         let_soa_async_free_arena(state.arena_dev, false);
     }
     // Account for both ID buffers during replacement and leave room for the next arena.
     const size_t reserved = std::max(arena_needed, state.arena_dev.slot_stride * (size_t) state.arena_dev.slot_count);
-    const size_t remaining = GIZMO_LET_SOA_ASYNC_TOTAL_DEV_CAP - old_bytes;
+    const size_t remaining = GIZMO_LET_TOTAL_DEV_CAP - old_bytes;
     const size_t grow_limit = reserved < remaining ? (remaining - reserved) / sizeof(int) : 0;
     size_t want = std::max((size_t)n, std::min(grow_limit,
         let_soa_async_grow((size_t) state.foreign_remote_id_cap, (size_t)n, remaining / sizeof(int),
@@ -2170,14 +2182,18 @@ extern "C" void gpu_let_install_soa_async_prepare(size_t max_win_wire_bytes, siz
        || max_win_wire_bytes == 0 || max_win_blocks == 0 || foreign_slots_needed <= 0) {return;}
 
     const size_t pin_wire = recv_buf_is_pinned ? 0 : max_win_wire_bytes;
+    gpu_let_pack_trim_if_idle();
+    const size_t exchange_pin = gpu_let_pack_pinned_bytes() + let_mpi_recv_pinned_bytes();
+    if(exchange_pin > GIZMO_LET_TOTAL_PIN_CAP) {return;}
+    const size_t pin_cap = GIZMO_LET_TOTAL_PIN_CAP - exchange_pin;
     const size_t min_ids = (size_t) std::max(foreign_slots_needed, state.foreign_remote_id_cap) * sizeof(int);
-    if(min_ids > GIZMO_LET_SOA_ASYNC_TOTAL_DEV_CAP) {return;}
+    if(min_ids > GIZMO_LET_TOTAL_DEV_CAP) {return;}
     int slots = GIZMO_LET_SOA_ASYNC_SLOTS;
     while(slots > 0
           && (!let_soa_async_layout_fits(max_win_wire_bytes, max_win_blocks,
-                  let_soa_async_slice_payload(GIZMO_LET_SOA_ASYNC_TOTAL_DEV_CAP - min_ids, slots))
+                  let_soa_async_slice_payload(GIZMO_LET_TOTAL_DEV_CAP - min_ids, slots))
               || !let_soa_async_layout_fits(pin_wire, max_win_blocks,
-                  let_soa_async_slice_payload(GIZMO_LET_SOA_ASYNC_TOTAL_PIN_CAP, slots)))) {
+                  let_soa_async_slice_payload(pin_cap, slots)))) {
         slots--;
     }
     if(slots <= 0) {return;}
@@ -2185,10 +2201,10 @@ extern "C" void gpu_let_install_soa_async_prepare(size_t max_win_wire_bytes, siz
         LET_SOA_ASYNC_BLOCK_OFFSET + max_win_blocks * sizeof(let_install_block) + max_win_wire_bytes,
         LET_SOA_ASYNC_SLICE_ALIGN);
     if(!let_soa_ensure_remote_ids(foreign_slots_needed, exact_dev_bytes)) {return;}
-    const size_t dev_cap = GIZMO_LET_SOA_ASYNC_TOTAL_DEV_CAP - (size_t) state.foreign_remote_id_cap * sizeof(int);
+    const size_t dev_cap = GIZMO_LET_TOTAL_DEV_CAP - (size_t) state.foreign_remote_id_cap * sizeof(int);
     if(!let_soa_async_prepare_arena(state.arena_dev, max_win_wire_bytes, max_win_blocks, dev_cap, slots, false)
        || !let_soa_async_prepare_arena(state.arena_pin, pin_wire, max_win_blocks,
-                                     GIZMO_LET_SOA_ASYNC_TOTAL_PIN_CAP, slots, true)) {return;}
+                                     pin_cap, slots, true)) {return;}
     state.active_slots = slots;
     state.next_slot = 0;
     for(LetSoaAsyncSlot &s : state.slots) {

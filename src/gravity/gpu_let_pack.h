@@ -15,6 +15,10 @@
 #include <stdint.h>
 #include <string.h>
 
+#if defined(GIZMO_GPU_LET_PACK_VERIFY) && !defined(LET_GPU_VERIFY_BITWISE)
+#define LET_GPU_VERIFY_BITWISE
+#endif
+
 #ifndef KOKKOS_INLINE_FUNCTION
 #define KOKKOS_INLINE_FUNCTION inline
 #endif
@@ -23,6 +27,10 @@ struct LETPerRankPayload;
 struct LETClusterWire;
 struct LETOrphanRecord;
 struct LETSubtreeHeader;
+
+/* Shared by the pinned send slab, MPI receive slab and asynchronous install arenas. */
+inline constexpr size_t GIZMO_LET_TOTAL_PIN_CAP = 512ULL * 1024 * 1024;
+inline constexpr size_t GIZMO_LET_TOTAL_DEV_CAP = 2ULL * 1024 * 1024 * 1024;
 
 /* Cover-tree BVH node (shared SSOT layout between host let_pack.cc and device
  * gpu_let_pack.cc).  Carries both box geometry (center/half-widths) and conservative
@@ -35,6 +43,72 @@ struct LETCoverNode {
     double min_soft;                /* node-softening open: min over subtree */
     int    has_sink;                /* sink-direct: OR over subtree */
 };
+
+struct LETSourceBounds {
+    double cen[3], half;
+    double min_len, max_len, max_mass, max_soft;
+    bool has_sink;
+};
+
+struct LETSourceRange {
+    LETSourceBounds bounds;
+    int end;
+    bool can_prune;
+};
+
+struct GpuLetTopLeaf {int topleaf_idx, node;};
+enum {GpuLetRunLazy = 1, GpuLetRunRange = 2, GpuLetRunRootClosed = 4};
+struct GpuLetRun {int peer, begin, end, flags;};
+struct GpuLetPeerCover {
+    LETCoverNode root;
+    int offset, spatial_count, median_offset, max_depth;
+};
+struct GpuLetSelection {int source, aux, sibling, nextnode;};
+struct GpuLetBucketOpeningMember {
+    double weighted[3], mass, soft, vmax;
+    int nsink;
+    bool outside;
+};
+enum GpuLetReplay {GpuLetReplayTopology = 1, GpuLetReplayDepth = 2,
+                   GpuLetReplayHint = 4, GpuLetReplayLazy = 8};
+struct GpuLetPeerStream {
+    uint64_t stream_offset, header_offset;
+    int records, units, headers, replay;
+};
+
+/* The host supplies compact metadata in peer and source order. The dispatcher
+ * uploads these arrays and supplies the live source extents. */
+struct GpuLetPackInput {
+    const GpuLetTopLeaf *top;
+    const GpuLetRun *runs;
+    const GpuLetPeerCover *peers;
+    const LETCoverNode *cover;
+    const LETSourceRange *ranges;
+    int ntop, nruns, nranks, ncover;
+    int64_t ti_build, lifetime_dti;
+    double lifetime_drift, rcut, rcut2, err_tol_force_acc, theta;
+    double periodic_half[3], cover_half_limit;
+    int first_step, bounds_enabled;
+    int particle_slots, node_base, max_nodes, max_foreign, live_nodes, npart, ngas;
+};
+
+struct GpuLetPackOutput {
+    const unsigned char *stream;
+    const LETSubtreeHeader *headers;
+    const GpuLetPeerStream *peers;
+    const uint64_t *open_tests;
+    uint64_t lease;
+    int leaves_plain, leaves_rt, leaves_compact, leaves_full;
+    int malformed, invalid, kicked;
+    uint64_t malformed_count, invalid_count, kicked_count;
+    double select_s, encode_s, stage_s;
+    double seed_s, bfs_s, order_s;
+    int levels, tasks, replayed, replay_hint, replay_lazy, replay_depth, replay_topology;
+    uint64_t tests;
+};
+
+static_assert(sizeof(LETCoverNode) == 88 && sizeof(GpuLetTopLeaf) == 8 && sizeof(GpuLetRun) == 16 &&
+              sizeof(GpuLetSelection) == 16 && sizeof(GpuLetPeerStream) == 32, "LET producer layout");
 
 /* Bit-exact IEEE-754 binary64 octave extraction (zero transcendentals, zero libm log2
  * ULP drift across CPU/HIP/CUDA).
@@ -103,6 +177,15 @@ int gpu_let_compute_local_payload(struct LETPerRankPayload *out,
                                   int *orphans_n_out,
                                   long long *unbucketable_out,
                                   long long *unbucketable_first_id_out);
+
+int gpu_let_pack_native_available(void);
+/* 1 leases a complete stream, 0 declines to the CPU, -1 reports invalid source data. */
+int gpu_let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out);
+void gpu_let_pack_native_release(uint64_t lease);
+void gpu_let_pack_release(void);
+int gpu_let_pack_trim_if_idle(void);
+size_t let_mpi_recv_pinned_bytes(void);
+size_t gpu_let_pack_pinned_bytes(void);
 
 #ifdef __cplusplus
 }

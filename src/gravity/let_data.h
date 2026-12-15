@@ -481,7 +481,7 @@ let_exchange_status_t let_unpack_and_install(const unsigned char *recv_buf,
  *  steps above; resets Numforeignnodes to 0 first.  Returns a typed status and
  *  (on overflow) the total foreign-node capacity the receiver needed, so the
  *  force_treebuild retry loop can ratchet RuntimeMinLETForeignNodes. */
-let_exchange_status_t let_run_exchange(long long *foreign_needed_out);
+let_exchange_status_t let_run_exchange(long long *foreign_needed_out, int native_eligible);
 
 /*! Targeted on-demand LET patch for incomplete imports.  Fetches only the missing
  *  children of truncated foreign nodes recorded by the walk from their owning ranks

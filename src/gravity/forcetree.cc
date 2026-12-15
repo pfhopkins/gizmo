@@ -801,7 +801,7 @@ let_build_attempt:
      * completed regardless, so no early return here. */
     long long foreign_needed = 0;
 #ifdef TREE_IMPORTS_FOREIGN_SUBTREES
-    let_exchange_status_t let_status = let_run_exchange(&foreign_needed);
+    let_exchange_status_t let_status = let_run_exchange(&foreign_needed, mp == NULL && npart == NumPart);
 #else
     let_exchange_status_t let_status = LET_OK;   /* no consumer of imported subtrees in this build */
 #endif

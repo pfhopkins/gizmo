@@ -68,7 +68,7 @@
 #include "../declarations/gpu_error_check.h"
 #include "../declarations/gpu_dispatch_templates.h"
 #include "../system/gpu_particles_arena.h"
-#include "gpu_gravity_tree.h"
+#include "gpu_tree_soa_moments.h"
 #include "gpu_topology_finalize.h"
 #include "forcetree.h"
 #include "../core/timestep_functions.h"   /* dilation, for the motion bound */
@@ -76,6 +76,7 @@
 #include "gravtree_moment_sources.h" /* shared host-only per-particle source-input physics gates (SSOT) */
 
 #ifdef RT_USE_GRAVTREE
+#include "../mesh/kernel.h"
 #include "../radiation/rt_functions.h"
 #endif
 
@@ -1282,93 +1283,6 @@ extern "C" struct gpu_moment_refresh_precomputed_view_t gpu_moment_refresh_preco
 /* moments.  One kernel over the local nodes (threaded on the host in  */
 /* builds without a GPU).  Callers fence the SoA writes before this.   */
 /* =================================================================== */
-/* Single source of truth for copying moment fields from SoA[k] into AoS NODE/extNODE. */
-KOKKOS_INLINE_FUNCTION static void mr_copy_soa_moments_to_aos_(const struct gpu_gravity_tree_soa_t &soa,
-                                                               struct NODE &node,
-                                                               struct extNODE &ext, int k)
-{
-    node.u.d.mass     = (MyFloat) soa.mass[k];
-    node.u.d.s        = Vec3<MyFloat>{(MyFloat) soa.s[k][0],
-                                      (MyFloat) soa.s[k][1],
-                                      (MyFloat) soa.s[k][2]};
-    node.u.d.bitflags = soa.bitflags[k];
-    node.N_part       = soa.N_part[k];
-    node.maxsoft      = (MyFloat) soa.maxsoft[k];
-    ext.vs            = Vec3<MyFloat>{(MyFloat) soa.node_vs[k][0],
-                                      (MyFloat) soa.node_vs[k][1],
-                                      (MyFloat) soa.node_vs[k][2]};
-    ext.hmax          = (MyFloat) soa.hmax[k];
-    ext.vmax          = (MyFloat) soa.vmax[k];
-    ext.divVmax       = (MyFloat) soa.divVmax[k];
-#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
-    node.gasmass      = (MyFloat) soa.gasmass[k];
-#endif
-#ifdef RT_USE_GRAVTREE
-    for(int b = 0; b < N_RT_FREQ_BINS; b++) {
-        node.stellar_lum[b] = (MyFloat) soa.stellar_lum[(long)k * N_RT_FREQ_BINS + b];
-    }
-#ifdef CHIMES_STELLAR_FLUXES
-    for(int b = 0; b < CHIMES_LOCAL_UV_NBINS; b++) {
-        node.chimes_stellar_lum_G0 [b] = soa.chimes_stellar_lum_G0 [(long)k * CHIMES_LOCAL_UV_NBINS + b];
-        node.chimes_stellar_lum_ion[b] = soa.chimes_stellar_lum_ion[(long)k * CHIMES_LOCAL_UV_NBINS + b];
-    }
-#endif
-#endif
-#ifdef RT_SEPARATELY_TRACK_LUMPOS
-    node.rt_source_lum_s   = Vec3<MyFloat>{(MyFloat) soa.rt_source_lum_s [k][0],
-                                           (MyFloat) soa.rt_source_lum_s [k][1],
-                                           (MyFloat) soa.rt_source_lum_s [k][2]};
-    ext.rt_source_lum_vs   = Vec3<MyFloat>{(MyFloat) soa.rt_source_lum_vs[k][0],
-                                           (MyFloat) soa.rt_source_lum_vs[k][1],
-                                           (MyFloat) soa.rt_source_lum_vs[k][2]};
-#endif
-#ifdef SINK_PHOTONMOMENTUM
-    node.sink_lum      = (MyFloat) soa.sink_lum[k];
-    node.sink_lum_grad = Vec3<MyFloat>{(MyFloat) soa.sink_lum_grad[k][0],
-                                       (MyFloat) soa.sink_lum_grad[k][1],
-                                       (MyFloat) soa.sink_lum_grad[k][2]};
-#endif
-#ifdef COSMIC_RAY_SUBGRID_LEBRON
-    node.cr_injection  = (MyFloat) soa.cr_injection[k];
-#endif
-#ifdef SINK_CALC_DISTANCES
-    node.sink_mass = (MyFloat) soa.sink_mass[k];
-    node.sink_pos  = Vec3<MyFloat>{(MyFloat) soa.sink_pos[k][0],
-                                   (MyFloat) soa.sink_pos[k][1],
-                                   (MyFloat) soa.sink_pos[k][2]};
-#if defined(SINK_NODE_MOTION_TRACKED)
-    node.sink_vel  = Vec3<MyFloat>{(MyFloat) soa.sink_vel[k][0],
-                                   (MyFloat) soa.sink_vel[k][1],
-                                   (MyFloat) soa.sink_vel[k][2]};
-#endif
-#if defined(SPECIAL_POINT_MOTION)
-    node.sink_acc  = Vec3<MyFloat>{(MyFloat) soa.sink_acc[k][0],
-                                   (MyFloat) soa.sink_acc[k][1],
-                                   (MyFloat) soa.sink_acc[k][2]};
-#endif
-#if defined(SINK_NODE_MOTION_TRACKED)
-    node.N_SINK    = soa.N_SINK[k];
-#endif
-#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
-    node.MaxFeedbackVel = (MyFloat) soa.MaxFeedbackVel[k];
-#endif
-#endif
-#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
-    for(int kk = 0; kk < 6; kk++) {
-        node.tidal_tensorps_prevstep.data[kk] = (MyFloat) soa.tidal_tensorps[(long)k * 6 + kk];
-    }
-#endif
-#ifdef DM_SCALARFIELD_SCREENING
-    node.mass_dm = (MyFloat) soa.mass_dm[k];
-    node.s_dm    = Vec3<MyFloat>{(MyFloat) soa.s_dm[k][0],
-                                 (MyFloat) soa.s_dm[k][1],
-                                 (MyFloat) soa.s_dm[k][2]};
-    ext.vs_dm    = Vec3<MyFloat>{(MyFloat) soa.vs_dm[k][0],
-                                 (MyFloat) soa.vs_dm[k][1],
-                                 (MyFloat) soa.vs_dm[k][2]};
-#endif
-}
-
 /* One node of the SoA -> AoS write-back: copies and casts only.  nodes/extnodes are the unshifted arrays
  * (Nodes_base, Extnodes_base), so k is both the SoA and the array index. */
 KOKKOS_INLINE_FUNCTION static void mr_writeback_node_(const struct gpu_gravity_tree_soa_t &soa, struct NODE *nodes,
@@ -1382,7 +1296,7 @@ KOKKOS_INLINE_FUNCTION static void mr_writeback_node_(const struct gpu_gravity_t
      * length it last saw, and a walk on it can open too little. */
     soa.len[k] = nodes[k].len;
     if(soa.node_ti) {soa.node_ti[k] = nodes[k].Ti_current;}
-    mr_copy_soa_moments_to_aos_(soa, nodes[k], extnodes[k], k);
+    gpu_tree_soa_moments_to_aos(soa, nodes[k], extnodes[k], k);
 }
 
 extern "C" int gpu_tree_writeback_all_to_aos_staged(int n, int include_hmax_per_type, int complete)
@@ -1453,7 +1367,7 @@ extern "C" int gpu_tree_writeback_all_to_aos_staged(int n, int include_hmax_per_
 #endif
                         ex.Ti_lastkicked = ti_cur; ex.Flag = glob_flag;
                         for(int t = 0; t < 6; t++) {ex.hmax_per_type[t] = copy_hpt ? soa_v.hmax_per_type[(size_t)k * 6ULL + (size_t)t] : (MyFloat)0;}
-                        mr_copy_soa_moments_to_aos_(soa_v, nd, ex, k);
+                        gpu_tree_soa_moments_to_aos(soa_v, nd, ex, k);
                     });
                     Kokkos::fence(g_lbl_mr_fence);
                 } catch(...) {return 1;}
@@ -1512,7 +1426,7 @@ extern "C" int gpu_tree_writeback_all_to_aos_staged(int n, int include_hmax_per_
                 } else {
                     for(int t = 0; t < 6; t++) {ex.hmax_per_type[t] = (MyFloat)0;}
                 }
-                mr_copy_soa_moments_to_aos_(soa_v, nd, ex, k);
+                gpu_tree_soa_moments_to_aos(soa_v, nd, ex, k);
             });
         } catch(const std::exception &e) {
             (void) mr_handle_exception("mr_writeback_aos_staged", e.what());
