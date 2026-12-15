@@ -1,9 +1,11 @@
 Third-party code and data in cooling/sgchem
 
 SGChem networks (cooling/sgchem)
-  Ulrich Steinwandel (uli@mpa-garching.mpg.de), 2026. GPL. A rewrite in C++ of the SGChem Fortran networks by Simon Glover
-  (ITA Heidelberg) and the authors credited there (G. Suttner, M. D. Smith, G. Pavlovski). The Fortran is not part of this
-  repository.
+  Ulrich Steinwandel (uli@mpa-garching.mpg.de), 2026. GPL. A rewrite in C++ of the SGChem networks, which were written in
+  Fortran. The Fortran is not part of this repository.
+  Network 17: Simon Glover (ITA Heidelberg) and Ulrich Steinwandel.
+  Network 5 and the common rates, photochemistry and cooling: Simon Glover, with parts by G. Suttner, M. D. Smith and
+  G. Pavlovski.
 
 Network 18 (cooling/sgchem/cxx/chem_cool_net18.cc, chem_net18*.h)
   Built on RTZ, released under the MIT licence:
@@ -35,14 +37,7 @@ Network 20 (cooling/sgchem/cxx/chem_cool_net20.cc and related files)
   Coefficients the paper only cites were taken from the authors' public implementation (pyathena, microphysics/cool.py,
   commit f188a84; Athena++ shielding.cpp). Terms of that code: to be confirmed.
 
-dvode.F
-  DVODE by P. N. Brown, G. D. Byrne and A. C. Hindmarsh (LLNL). Terms: to be confirmed (netlib/LLNL release).
-
 f2c.h
   A name-mangling header of SGChem, not the AT&T/Bell Labs f2c.h.
 
-wss_z_collis_test.F
-  Ulrich Steinwandel; reads the tables of Wiersma, Schaye & Smith 2009.
-
 Used as installed libraries (not included): SUNDIALS/CVODE (BSD-3), Kokkos.
-Sutherland & Dopita 1993 cooling data (sd_metal.h): published data, cited in the header.
