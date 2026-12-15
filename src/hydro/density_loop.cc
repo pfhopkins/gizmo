@@ -173,7 +173,7 @@ std::vector<int> density_build_active_list(void)
     std::vector<int> active_list_concat;
     if (n_act <= 0) { return active_list_concat; }
 
-#if !(defined(GALSF) && (defined(RT_SOURCE_INJECTION) || defined(DO_DENSITY_AROUND_NONGAS_PARTICLES)) && !defined(GRAVTREE_SOURCE_LAZY_SUPPORTED))
+#if !(defined(GALSF) && (defined(RT_SOURCE_INJECTION) || defined(DO_DENSITY_AROUND_NONGAS_PARTICLES)) && !defined(GRAVTREE_SOURCE_LAZY_SUPPORTED)) && !defined(GALSF_RESOLVEDISM_RADPRESSURE) /* stella_radp_star_shines reads the stellar tables on the host */
     if (gizmo_particle_storage_is_device_resident()
         && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act))
     {
