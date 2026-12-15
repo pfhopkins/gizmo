@@ -2323,6 +2323,9 @@
 #if defined(GALSF_RESOLVEDISM_SN_ENERGY_FROM_TABLES) && !defined(GALSF_RESOLVEDISM)
 #error "GALSF_RESOLVEDISM_SN_ENERGY_FROM_TABLES needs GALSF_RESOLVEDISM (single stars)"
 #endif
+#if defined(GALSF_RESOLVEDISM_WINDS) && !defined(GALSF_RESOLVEDISM)
+#error "GALSF_RESOLVEDISM_WINDS needs GALSF_RESOLVEDISM (single stars)"
+#endif
 #if defined(GALSF_RESOLVEDISM) && !defined(GALSF)
 #error "GALSF_RESOLVEDISM needs GALSF (the stars' formation times)"
 #endif
@@ -2363,6 +2366,9 @@
 #endif
 #if defined(GALSF_RESOLVEDISM_WINDS) && !defined(GALSF_FB_MECHANICAL)
 #error "GALSF_RESOLVEDISM_WINDS: the winds of single stars need GALSF_FB_MECHANICAL and GALSF_RESOLVEDISM_STELLAR_TABLES"
+#endif
+#if defined(GALSF_RESOLVEDISM_WINDS) && !defined(GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP)
+#define GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP /* winds: each grid star is read at the star's fraction of its life, so that all its wind has left at its death */
 #endif
 #if defined(GALSF_RESOLVEDISM_SN_ENERGY_FROM_TABLES) && !defined(GALSF_FB_MECHANICAL)
 #error "GALSF_RESOLVEDISM_SN_ENERGY_FROM_TABLES is an option of the single-star supernovae (GALSF_FB_MECHANICAL)"

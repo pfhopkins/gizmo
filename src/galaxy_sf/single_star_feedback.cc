@@ -106,31 +106,18 @@ static int single_star_wind_of(int i, double dM, struct single_star_event *ev)
     return how;
 }
 
-/* wind state of star i as read from initial conditions or a snapshot: kept if it holds a birth mass (and, in initial conditions, a wind
-   age if the star has an age); else the star is put on its table track: it has returned the table's wind up to now and owes none */
-void single_star_wind_state_as_read(int i)
+/* start-up: wind state of star i as read from initial conditions or a snapshot: kept if it holds a birth mass (and, in initial conditions, a
+   wind age if the star has an age); else a star with winds is put on its table track: it has returned the table's wind up to now and
+   owes none. A star without winds (low mass or dead) has its mass as birth mass */
+static void single_star_wind_state_at_start(int i)
 {
-    const int s = single_star_slot(P[i].StarIdx); double la;
-    if(SingleStars.M_birth[s] > 0 && (SingleStars.last_wind_log_age[s] > 0 || RestartFlag == 2 || single_star_age_yr(i) <= 0)) {return;}
-    SingleStars.M_birth[s] = P[i].Mass * UNIT_MASS_IN_SOLAR;
+    const int s = single_star_slot(P[i].StarIdx), has_winds = (SingleStars.M_drawn[s] >= GALSF_RESOLVEDISM_WIND_MIN_MASS && !SingleStars.event_bits[s]);
+    const double M = P[i].Mass * UNIT_MASS_IN_SOLAR; double la;
+    if(SingleStars.M_birth[s] > 0 && (!has_winds || SingleStars.last_wind_log_age[s] > 0 || RestartFlag == 2 || single_star_age_yr(i) <= 0)) {SingleStars.M_birth[s] = DMAX(SingleStars.M_birth[s], M); return;} /* at least its mass: rounding in the file */
+    SingleStars.M_birth[s] = M;
+    if(!has_winds) {return;}
     const double cum = single_star_wind_owed(i, s, &la); /* nothing returned yet: all of it */
     SingleStars.M_birth[s] += cum; SingleStars.last_wind_log_age[s] = la;
-}
-
-/* end of the step: a wind that left moves the star's wind age to now; one that found no gas at the end of life is counted (after two the star dies) */
-static void single_star_winds_finish(void)
-{
-    static long long n_how[3] = {0, 0, 0};
-    for(int i : ActiveParticleList) {
-        if(P[i].Type != 4 || P[i].StarIdx <= 0 || P[i].MassReturn_ThisTimeStep <= 0) {continue;}
-        const int s = single_star_slot(P[i].StarIdx);
-        if(SingleStars.M_at_SN_trigger[s] > 0 || SingleStars.event_bits[s]) {continue;}
-        const double f = P[i].MassReturn_ThisTimeStep, M = P[i].Mass * UNIT_MASS_IN_SOLAR; double la;
-        if(single_star_wind_owed(i, s, &la) > 0.5 * f * M) {if(SingleStars.no_deposit_count[s] < UINT16_MAX) {SingleStars.no_deposit_count[s]++;} continue;} /* still owed */
-        struct single_star_event ev; const int how = single_star_wind_of(i, f * M, &ev); n_how[how]++;
-        if(how && (n_how[how] & (n_how[how] - 1)) == 0) {printf("single star winds: task %d: %lld deliveries so far (now ID=%llu, %g Msun) %s\n", ThisTask, n_how[how], (unsigned long long)P[i].ID, f * M, (how == 1) ? "with the surface composition (interval not resolved by the table)" : "with an element that decreases in the table set to 0");}
-        SingleStars.last_wind_log_age[s] = la; SingleStars.no_deposit_count[s] = 0;
-    }
 }
 #endif
 
@@ -244,14 +231,16 @@ static void single_star_events_flush(void)
    and no event (to keep such a star alive instead: no row, no state). Snapshots and restart files hold the mark */
 void single_star_feedback_start(void)
 {
-    if(RestartFlag != 0) {return;}
-    for(int i = 0; i < NumPart; i++) {
+    for(int i = 0; RestartFlag == 0 && i < NumPart; i++) {
         if(P[i].Type != 4 || P[i].StarIdx <= 0) {continue;}
         const int s = single_star_slot(P[i].StarIdx); double t_pms, t_life;
         if(SingleStars.event_bits[s] || !single_star_death_age(s, &t_pms, &t_life) || single_star_age_yr(i) <= t_pms + t_life) {continue;} /* a bad lifetime stops the run at the star's first step */
         const double M = P[i].Mass * UNIT_MASS_IN_SOLAR, x[6] = {0, M, 0, 0, 0, 0};
         if(single_star_row(i, s, SINGLE_STAR_EVENT_PAST_DEATH_AT_START, stellar_remnant_type(log10(SingleStars.M_drawn[s]), log10(DMAX(SingleStars.Z_birth[s], 1e-10))), M, x)) {SingleStars.event_bits[s] = SINGLE_STAR_EVENT_PAST_DEATH_AT_START;}
     }
+#ifdef GALSF_RESOLVEDISM_WINDS
+    for(int i = 0; RestartFlag != 1 && i < NumPart; i++) {if(P[i].Type == 4 && P[i].StarIdx > 0) {single_star_wind_state_at_start(i);}}
+#endif
     single_star_events_flush();
     if(ssfb_stop) {gizmo_request_controlled_stop(1, "single star: no memory for a row of single_star_events.txt", __FILE__, __LINE__, __func__);}
 }
@@ -283,12 +272,34 @@ void single_star_feedback_prepare(const int *list, int n)
     }
 }
 
+#ifdef GALSF_RESOLVEDISM_WINDS
+/* end of the step: a wind that left moves the star's wind age to now; past the end of life one that found no gas in a feedback loop is
+   counted (after two the star dies) */
+static void single_star_winds_finish(int loop_ran)
+{
+    static long long n_how[3] = {0, 0, 0};
+    for(int i : ActiveParticleList) {
+        if(P[i].Type != 4 || P[i].StarIdx <= 0 || P[i].MassReturn_ThisTimeStep <= 0) {continue;}
+        const int s = single_star_slot(P[i].StarIdx);
+        if(SingleStars.M_at_SN_trigger[s] > 0 || SingleStars.event_bits[s]) {continue;}
+        const double f = P[i].MassReturn_ThisTimeStep, M = P[i].Mass * UNIT_MASS_IN_SOLAR; double la, t_pms, t_life;
+        if(single_star_wind_owed(i, s, &la) > 0.5 * f * M) { /* still owed */
+            if(loop_ran && SingleStars.no_deposit_count[s] < UINT16_MAX && single_star_death_age(s, &t_pms, &t_life) && single_star_age_yr(i) > t_pms + t_life) {SingleStars.no_deposit_count[s]++;}
+            continue;
+        }
+        struct single_star_event ev; const int how = single_star_wind_of(i, f * M, &ev); n_how[how]++;
+        if(how && (n_how[how] & (n_how[how] - 1)) == 0) {printf("single star winds: task %d: %lld deliveries so far (now ID=%llu, %g Msun) %s\n", ThisTask, n_how[how], (unsigned long long)P[i].ID, f * M, (how == 1) ? "with the surface composition (interval not resolved by the table)" : "with an element that decreases in the table set to 0");}
+        SingleStars.last_wind_log_age[s] = la; SingleStars.no_deposit_count[s] = 0;
+    }
+}
+#endif
+
 /* end of the step (collective only on a step with events): a death whose ejecta left is done, what the loop left is the
-   remnant; one that deposited nothing stays pending; then the step's rows */
-void single_star_feedback_finish(void)
+   remnant; one that deposited nothing stays pending; then the step's rows. loop_ran: the feedback loop was due this step */
+void single_star_feedback_finish(int loop_ran)
 {
 #ifdef GALSF_RESOLVEDISM_WINDS
-    single_star_winds_finish();
+    single_star_winds_finish(loop_ran);
 #endif
     if(!ssfb_step_has_events) {return;}
     ssfb_step_has_events = 0;

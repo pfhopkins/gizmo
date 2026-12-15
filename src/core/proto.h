@@ -1408,11 +1408,8 @@ void single_star_events_open(void);
 void single_star_feedback_start(void);
 void single_star_particle2in(struct addFB_evaluate_data_in_ *in, int i, int fb_loop_iteration);
 void single_star_feedback_prepare(const int *list, int n);
-void single_star_feedback_finish(void);
+void single_star_feedback_finish(int loop_ran);
 void single_star_deaths_reduce(const double *loc_diag, double *glob_diag);
-#ifdef GALSF_RESOLVEDISM_WINDS
-void single_star_wind_state_as_read(int i);
-#endif
 #endif
 double Z_for_stellar_evol(int i);
 #ifdef METALS

@@ -168,7 +168,7 @@ KOKKOS_INLINE_FUNCTION double stbl_cum_wind_star(const float *cum, int stride, c
 }
 
 #ifdef GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP
-/* GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP (off by default): the age lookups of wind
+/* GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP (off by default, on with GALSF_RESOLVEDISM_WINDS): the age lookups of wind
    speed, surface abundances and cumulative wind read each grid star at the same fraction of its own lifetime as the star.
    Without it every grid star is read at the star's own age, per-corner clamped at the corner's lifetime (below the #else). */
 
