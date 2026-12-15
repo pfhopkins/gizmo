@@ -15,13 +15,16 @@ TEST_DIR = path.dirname(path.abspath(__file__))
 
 @pytest.fixture(scope="module")
 def mstar_commit():
-    """the commit of the MSTAR install the build uses, from its ketju.stamp"""
-    out = subprocess.run(["make", "-s", "--no-print-directory", "-C", "src", "CONFIGVARS=KETJU_REGULARIZATION", "ketju-path"], capture_output=True, text=True).stdout
-    ketju = dict(re.findall(r"^(KETJU_\w+)='(.*)'$", out, re.M))
-    assert "KETJU_OK" in ketju, out
+    """the commit of the MSTAR install the build uses, from its ketju.stamp ("unknown" for an install without one)"""
+    asked = subprocess.run(["make", "-s", "--no-print-directory", "-C", "src", "CONFIGVARS=KETJU_REGULARIZATION", "ketju-path"], capture_output=True, text=True)
+    ketju = dict(re.findall(r"^(KETJU_\w+)='(.*)'$", asked.stdout, re.M))
+    assert "KETJU_OK" in ketju, asked.stdout + asked.stderr
     if ketju["KETJU_OK"] != "1":
         pytest.skip(f"no MSTAR install at {ketju['KETJU_PATH']}: run scripts/get_ketju.sh")
-    with open(path.join(ketju["KETJU_PATH"], "ketju.stamp")) as f:
+    stamp = path.join(ketju["KETJU_PATH"], "ketju.stamp")
+    if not path.exists(stamp):
+        return "unknown"
+    with open(stamp) as f:
         return re.search(r"^commit: (\w+)$", f.read(), re.M)[1]
 
 
