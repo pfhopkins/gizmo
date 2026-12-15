@@ -35,4 +35,4 @@ def make_single_star_sf_cooldown_ics(fname, n_side, u, flow_rate=0.0, seed=7):
         g["Velocities"] = vel
         g["ParticleIDs"] = np.arange(1, n + 1, dtype=np.uint32)
         g["Masses"] = np.full(n, CELL_MASS)
-        g["InternalEnergy"] = np.full(n, float(u))
+        g["InternalEnergy"] = np.full(n, u, dtype=float)  # one value, or one per cell

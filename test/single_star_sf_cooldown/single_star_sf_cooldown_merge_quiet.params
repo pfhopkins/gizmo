@@ -12,7 +12,7 @@ UnitLength_in_cm                   3.085678e+18
 UnitMass_in_g                      1.989e+33
 UnitVelocity_in_cm_per_s           100000
 ComovingIntegrationOn              0
-BoxSize                            6.144
+BoxSize                            12.288
 DesNumNgb                          32
 MaxNumNgbDeviation                 0.1
 MinGasTemp                         1

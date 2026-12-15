@@ -6,7 +6,7 @@ SFCooldownFreeFallFraction x their free-fall time (at the density of the draw), 
 step; the step in which it runs out still forms none. A cell above nHcutoffSF forms its star in that step, cool-down or not.
 The cool-down is kept in restart files, not in snapshots: a start from a snapshot has none.
 
-A periodic lattice of 16^3 cold 20 Msun cells at n_H ~ 1.1e4 cm^-3 (no gravity) in the converging flow
+A periodic lattice of 16^3 (quiet cases 32^3) cold 20 Msun cells at n_H ~ 1.1e4 cm^-3 (no gravity) in the converging flow
 v_x = -A sin(2 pi x / L): every cell starts below the density threshold and the layers cross it one after another, so
 cells nearer x = 0 form stars that take gas from cells still below it. Snapshots half-way between the shortest steps give
 each cell's mass loss (a cool-down event), density and step; the births log gives the births. The cool-down is replayed per
@@ -21,6 +21,8 @@ cell on its own steps; a merged cell carries the longer of the two cool-downs.
   bins     cut, with Courant-limited steps (shortest in the compressing layers): donors on longer steps than their parents
            hold for their cool-down on their own steps.
   restart  flow stopped half-way and continued from its restart files (cool-downs kept) and from its last snapshot (reset).
+  jeans    one step of cells with Jeans masses on either side of FacSfThreshMJ x DesNumNgb x m: only those below it form stars, and
+           with GALSF_RESOLVEDISM_SF_CONVERGING_FLOW_ONLY only those in the converging half of the flow.
 """
 from os import environ
 from pathlib import Path
@@ -44,12 +46,29 @@ from gizmo.test import (
 
 TEST_NAME = "single_star_sf_cooldown"
 TEST_DIR = Path(__file__).parent
-N_SIDE, CELL_MASS, FLOW_RATE = 16, 20.0, 10.0  # flow: k A dt = 0.01
+SPACING, CELL_MASS, FLOW_RATE = 0.384, 20.0, 10.0  # flow: k A dt = 0.01
 G_CODE = 6.672e-8 * 1.989e33 / (3.085678e18 * 1e10)  # pc, Msun, km/s
 UNIT_DENSITY_CGS = 1.989e33 / 3.085678e18 ** 3
 PROTONMASS_CGS, HYDROGEN_MASSFRAC = 1.6726e-24, 0.76
 MERGE_FLAGS = ("MERGE_SPLIT_HARDCODE_MIN_MASS=19.995",)  # a cell merges after its first loss of 0.005 Msun: its partner is often untouched
 RESTART_STEP, RESTART_TIMEMAX = 32, 0.064  # the restart problem stops after step 32 and is continued to 0.064
+
+
+def n_side(params):
+    return int(round(float(params["BoxSize"]) / SPACING))
+
+
+def jeans_mass(rho, u):
+    """mass in a sphere with a diameter of one Jeans length, c_s^2 = gamma (gamma - 1) u, gamma = 5/3"""
+    length = np.sqrt(np.pi * 10 / 9 * u / (G_CODE * rho))
+    return 4 / 3 * np.pi * rho * (length / 2) ** 3
+
+
+def jeans_energies(params):
+    """internal energies that give Jeans masses between 1/4 and 4 times the limit at the mean density"""
+    limit = float(params["FacSfThreshMJ"]) * float(params["DesNumNgb"]) * CELL_MASS
+    ratio = 4 ** np.random.default_rng(3).uniform(-1, 1, n_side(params) ** 3)
+    return (ratio * limit / jeans_mass(CELL_MASS / SPACING ** 3, 1.0)) ** (2 / 3)
 
 
 def run(problem, flags=()):
@@ -59,7 +78,9 @@ def run(problem, flags=()):
         import sys
         sys.path.insert(0, str(TEST_DIR))
         from make_single_star_sf_cooldown_ics import make_single_star_sf_cooldown_ics
-        make_single_star_sf_cooldown_ics(str(ic_file), N_SIDE, 0.1, FLOW_RATE)  # u = 0.1 (km/s)^2: ~10 K
+        p = parse_params(str(TEST_DIR / f"{name}.params"))
+        u = jeans_energies(p) if problem == "jeans" else 0.1  # (km/s)^2: ~10 K
+        make_single_star_sf_cooldown_ics(str(ic_file), n_side(p), u, FLOW_RATE)
     build_and_run_test(TEST_NAME, default_mpi_ranks(), default_omp_threads(), extra_config_flags=flags, params_name=name)
     params = parse_params(str(TEST_DIR / f"{name}.params"))
     return params, Path(problem_output_dir(TEST_NAME, name, flags))
@@ -104,7 +125,7 @@ def replay(params, snaps, rows, time_max, reset_after=None, switch=None):
     formation of step n, into the cell that gained mass at the pair's centre of mass. reset_after: every cool-down is cleared after
     that step (a start from a snapshot). switch = (step, overrides): parameters changed after that step (a restart). Cells whose cool-down steps the outputs cannot fix are left out from then on."""
     tau = float(params["TimeBetSnapshot"])
-    n_cells, n_steps = N_SIDE ** 3 + 1, int(round(time_max / tau))
+    n_cells, n_steps = n_side(params) ** 3 + 1, int(round(time_max / tau))
     steps = rows[:, 0] / tau
     assert np.all(np.abs(steps - np.rint(steps)) < 1e-6), "births off the step grid"
     born = {}  # step -> {parent ID: density of the parent at the draw}
@@ -231,7 +252,7 @@ def test_single_star_sf_cooldown(problem):
     params, outdir = run(problem, MERGE_FLAGS if problem == "merge" else ())
     time_max = float(params["TimeMax"])
     snaps, rows = results(outdir, time_max)
-    dm = total_mass(snaps[-1]) / (CELL_MASS * N_SIDE ** 3) - 1
+    dm = total_mass(snaps[-1]) / (CELL_MASS * n_side(params) ** 3) - 1
     assert abs(dm) < 1e-10, f"gas + star mass changed by {dm:.3g}"
     c, _ = replay(params, snaps, rows, time_max)
     print(f"RESULT {problem}: births {len(rows)}, " + ", ".join(f"{k} {v}" for k, v in c.items()))
@@ -255,7 +276,7 @@ def test_single_star_sf_cooldown_restart():
     snaps, rows = results(outdir, float(params["TimeMax"]))
     for flag in (1, 2):
         snaps, rows = results(continue_run(f"{TEST_NAME}_restart", outdir, flag, {"TimeMax": RESTART_TIMEMAX}), RESTART_TIMEMAX)
-        dm = total_mass(snaps[-1]) / (CELL_MASS * N_SIDE ** 3) - 1
+        dm = total_mass(snaps[-1]) / (CELL_MASS * n_side(params) ** 3) - 1
         assert abs(dm) < 1e-10, f"RestartFlag {flag}: gas + star mass changed by {dm:.3g}"
         kept, held_kept = replay(params, snaps, rows, RESTART_TIMEMAX)
         reset, held_reset = replay(params, snaps, rows, RESTART_TIMEMAX, reset_after=RESTART_STEP)
@@ -271,6 +292,43 @@ def test_single_star_sf_cooldown_restart():
                                                   f"before the restart would hold: the cool-down must reset")
 
 
+@pytest.mark.parametrize("flags", [(), ("GALSF_RESOLVEDISM_SF_CONVERGING_FLOW_ONLY",)], ids=["all_flows", "converging_only"])
+def test_single_star_sf_jeans_mass(flags):
+    """Bars: the star-formation rate of every cell in the last snapshot is positive exactly where the Jeans mass is below the limit (and, with the
+    flag, the flow converges), every star forms in such a cell, and the limit is tested close by: 200 cells (100 with the flag) on each side
+    within 25% of it."""
+    params, outdir = run("jeans", flags)
+    snaps, rows = results(outdir, float(params["TimeMax"]))
+    dm = total_mass(snaps[-1]) / (CELL_MASS * n_side(params) ** 3) - 1
+    assert abs(dm) < 1e-10, f"gas + star mass changed by {dm:.3g}"
+
+    def state(snap):
+        """Jeans mass / limit, cos(k x) (> 0: converging), star-formation rate by ID"""
+        with h5py.File(snap, "r") as f:
+            g = f["PartType0"]
+            m, x = g["Masses"][()], g["Coordinates"][()][:, 0]
+            limit = float(params["FacSfThreshMJ"]) * float(params["DesNumNgb"]) * m
+            values = (jeans_mass(g["Density"][()], g["InternalEnergy"][()]) / limit, np.cos(2 * np.pi * x / float(params["BoxSize"])),
+                      g["StarFormationRate"][()])
+            order = np.argsort(g["ParticleIDs"][()])
+            return [v[order] for v in values]
+
+    ratio, converging, rate = state(snaps[-1])
+    below, flow = ratio < 1, (converging > 0) | (not flags)
+    clear = (np.abs(ratio - 1) > 0.01) & ((np.abs(converging) > 0.25) | (not flags))
+    wrong = clear & ((rate > 0) != (below & flow))
+    near = [int(np.sum(clear & flow & side & (np.abs(np.log(ratio)) < np.log(1.25)))) for side in (below, ~below)]
+    ratio, converging, _ = state(snaps[0])
+    i = rows[:, 1].astype(int) - 1  # the IDs are 1 .. N
+    stray = (ratio[i] > 1.02) | ((converging[i] < -0.25) & bool(flags))
+    print(f"RESULT jeans {'converging' if flags else 'all'}: forming {int(np.sum(rate > 0))} of {len(rate)}, wrong {int(wrong.sum())}, "
+          f"within 25% of the limit {near[0]} below {near[1]} above, births {len(rows)}, outside the criterion {int(stray.sum())}")
+    assert not wrong.any(), f"JEANS: {int(wrong.sum())} cells with the wrong star-formation decision"
+    assert not stray.any(), f"JEANS: {int(stray.sum())} stars formed in cells outside the criterion"
+    assert min(near) >= (100 if flags else 200), f"JEANS: only {near} cells within 25% of the limit"
+    assert len(rows) >= 50, f"JEANS: only {len(rows)} births"
+
+
 QUIET = {"nHcutoffSF": "1e9", "SfEffPerFreeFall": "0.2", "SFCooldownFreeFallFraction": "0.0015"}  # star formation sparse, no cut
 
 
@@ -283,7 +341,7 @@ def test_single_star_sf_cooldown_quiet(problem):
     stop = float(params["TimeMax"])
     results(outdir, stop)
     snaps, rows = results(continue_run(f"{TEST_NAME}_{problem}_quiet", outdir, 1, {**QUIET, "TimeMax": RESTART_TIMEMAX}), RESTART_TIMEMAX)
-    dm = total_mass(snaps[-1]) / (CELL_MASS * N_SIDE ** 3) - 1
+    dm = total_mass(snaps[-1]) / (CELL_MASS * n_side(params) ** 3) - 1
     assert abs(dm) < 1e-10, f"{problem} quiet: gas + star mass changed by {dm:.3g}"
     c, _ = replay(params, snaps, rows, RESTART_TIMEMAX, switch=(int(round(stop / float(params["TimeBetSnapshot"]))), QUIET))
     print(f"RESULT {problem} quiet: births {len(rows)}, " + ", ".join(f"{k} {v}" for k, v in c.items()))
