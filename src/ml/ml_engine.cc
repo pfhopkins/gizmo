@@ -4542,26 +4542,36 @@ bool ml_engine_eval_generic_holdout_device(int op_id, int slot_id,
     const int perm_base     = (gslot * 2 + 1) * ML_MAX_SAMPLES_PER_SLICE;
     const bool is_cons      = (arch.head_kind == ML_HEAD_CONSERVATIVE_POTENTIAL && arch.grad_target_dim == 3);
     const size_t lane_bytes = ml_engine_smem_bytes_for_arch(arch, false);
+    const size_t lane_dbls  = (lane_bytes + sizeof(double) - 1u) / sizeof(double);
 
     auto d_wp   = g_gen_d_work_params.d;
     auto d_samp = g_gen_d_samples.d;
     auto d_perm = g_gen_d_perm.d;
     auto d_errs = g_gen_d_win_prop.d;
 
-#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
-    const int tsize = (lane_bytes <= 1024u) ? 32 : 8;
+#if defined(KOKKOS_ENABLE_HIP)
+    constexpr int max_lanes = 64;
+    const int team_threads  = 64;
+#elif defined(KOKKOS_ENABLE_CUDA)
+    constexpr int max_lanes = 32;
+    const int team_threads  = 32;
 #else
-    const int tsize = 1;
+    constexpr int max_lanes = 1;
+    const int team_threads  = 1;
 #endif
-    const int n_teams = (n_hold + tsize - 1) / tsize;
-    TeamPolicy tp(exec, n_teams, tsize);
-    tp.set_scratch_size(0, Kokkos::PerThread(lane_bytes));
+    /* Cap PerTeam shared memory strictly <= 32 KiB so HIP 64-lane wavefronts and CUDA blocks never exceed LDS/SMEM */
+    const int active_lanes  = std::max(1, std::min(max_lanes, (int)(32768u / std::max<size_t>(lane_bytes, 64u))));
+    const size_t team_bytes = (size_t)active_lanes * lane_dbls * sizeof(double);
+    const int n_teams       = (n_hold + active_lanes - 1) / active_lanes;
+    TeamPolicy tp(exec, n_teams, team_threads);
+    tp.set_scratch_size(0, Kokkos::PerTeam(team_bytes));
     Kokkos::parallel_for("ml_s08_holdout_eval", tp, KOKKOS_LAMBDA(const TeamMember &tm) {
-        const int base = tm.league_rank() * tsize;
-        Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, tsize), [&](const int lt) {
+        const int base = tm.league_rank() * active_lanes;
+        double *team_smem = static_cast<double *>(tm.team_shmem().get_shmem(team_bytes));
+        Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, active_lanes), [&](const int lt) {
             const int h_i = base + lt;
             if(h_i >= n_hold) {return;}
-            double *smem = static_cast<double *>(tm.thread_scratch(0).get_shmem(lane_bytes));
+            double *smem = team_smem + (size_t)lt * lane_dbls;
             const int s_i = (int)d_perm(perm_base + n_train + h_i);
             const double *rec = d_samp.data() + sample_base + (size_t)s_i * (size_t)stride;
             const double *x_in = rec;
@@ -4616,21 +4626,30 @@ bool ml_engine_eval_batch_device_raw(const MlModelLease &lease, const double *d_
     const double *a_ptr     = (arch.n_aux > 0) ? lease.dev_aux : nullptr;
     const bool is_cons      = (arch.head_kind == ML_HEAD_CONSERVATIVE_POTENTIAL);
     const size_t lane_bytes = ml_engine_smem_bytes_for_arch(arch, false);
+    const size_t lane_dbls  = (lane_bytes + sizeof(double) - 1u) / sizeof(double);
 
-#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
-    const int tsize = (lane_bytes <= 1024u) ? 32 : 8;
+#if defined(KOKKOS_ENABLE_HIP)
+    constexpr int max_lanes = 64;
+    const int team_threads  = 64;
+#elif defined(KOKKOS_ENABLE_CUDA)
+    constexpr int max_lanes = 32;
+    const int team_threads  = 32;
 #else
-    const int tsize = 1;
+    constexpr int max_lanes = 1;
+    const int team_threads  = 1;
 #endif
-    const int n_teams = (n_queries + tsize - 1) / tsize;
-    TeamPolicy tp(exec, n_teams, tsize);
-    tp.set_scratch_size(0, Kokkos::PerThread(lane_bytes));
+    const int active_lanes  = std::max(1, std::min(max_lanes, (int)(32768u / std::max<size_t>(lane_bytes, 64u))));
+    const size_t team_bytes = (size_t)active_lanes * lane_dbls * sizeof(double);
+    const int n_teams       = (n_queries + active_lanes - 1) / active_lanes;
+    TeamPolicy tp(exec, n_teams, team_threads);
+    tp.set_scratch_size(0, Kokkos::PerTeam(team_bytes));
     Kokkos::parallel_for("ml_s08_batch_infer", tp, KOKKOS_LAMBDA(const TeamMember &tm) {
-        const int base = tm.league_rank() * tsize;
-        Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, tsize), [&](const int lt) {
+        const int base = tm.league_rank() * active_lanes;
+        double *team_smem = static_cast<double *>(tm.team_shmem().get_shmem(team_bytes));
+        Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, active_lanes), [&](const int lt) {
             const int q = base + lt;
             if(q >= n_queries) {return;}
-            double *smem = static_cast<double *>(tm.thread_scratch(0).get_shmem(lane_bytes));
+            double *smem = team_smem + (size_t)lt * lane_dbls;
             const double *x = d_inputs + (size_t)q * (size_t)arch.in_dim;
             const bool ood_ok = ml_eval_ood_check(meta, x, arch.in_dim, 0.0);
             if(d_ood_ok) {d_ood_ok[q] = ood_ok ? 1u : 0u;}
