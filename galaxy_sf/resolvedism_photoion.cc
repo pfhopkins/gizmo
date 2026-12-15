@@ -59,7 +59,7 @@
  * expands and frees budget (frac sweeps through 0.5), so the front is
  * unbiased on average instead of systematically pinned inward. The
  * fractional front is kept separately (PIFrontRadius) for diagnostics and
- * shrink-refinement; the quantized marking front lives in PIFrontMark.
+ * refinement; the quantized marking front lives in PIFrontMark.
  * NOTE on a residual credit: the per-step rounding residual ((1-frac) or
  * -frac of one bin bill) could in principle be banked per star+pixel and
  * credited to the next STEP's budget for strict time-averaged
@@ -93,15 +93,15 @@
  * deterministic global order: each iteration, the (ID,pos,SearchRadius) of
  * every still-unfinalized ionizing star is allgathered, and a star may
  * finalize only if NO unfinalized star with a smaller identity (ID, child
- * number, generation) has an overlapping search sphere. The smallest star of each overlap cluster
+ * number, generation) has an overlapping search sphere (or kept fronts beyond it). The smallest star of each overlap cluster
  * finalizes and marks its cells; gated stars are not swept meanwhile and see
  * the claimed cells at zero cost, and the EXISTING budget-aware expansion
  * (>1% unspent budget in any pixel grows the sphere toward the
  * MaxPISearchRadius cap) pushes their unspent budget beyond the
  * neighbor's far edge. Deterministic (ID order + MPI-summed histograms,
  * independent of rank layout). The smallest unfinished star never waits, and
- * its search ends at the latest when the sphere has grown to the cap, so the
- * loop ends. Passes are not limited: N stars that all overlap take N times
+ * its growth ends at the latest at the cap and its refinement at the cells
+ * nearest to it, so the loop ends. A star that waited finds its fronts again. Passes are not limited: N stars that all overlap take N times
  * the searches of one, each pass with its collectives. Single-star
  * behavior is unchanged (the gate never triggers without an overlapping
  * unfinalized neighbor).
@@ -125,11 +125,12 @@
 #define HEALPIX_NSIDE 1
 #define HEALPIX_NPIX  12
 /* radial bins of the per-pixel cumulative recombination-cost histogram;
- * bin width = SearchRadius/PI_NBIN, and the driver shrink-refines the
- * search sphere onto the front, so the effective front resolution is
- * ~1% of the front radius (plus in-bin linear interpolation). */
+ * bin width = SearchRadius/PI_NBIN. Each direction keeps the front of the
+ * smallest sphere that closed it, and spheres are refined until every closed
+ * front lies beyond half of its sphere: bins of at most 3% of the front
+ * radius (plus in-bin linear interpolation), in every direction. */
 #define PI_NBIN 64
-#define PI_MAX_SEARCHES 300 /* of one star, guard only: each growth is at least x1.25 and ends at the cap, 50 of them give x7e4; at most two refinements */
+#define PI_MAX_SEARCHES 300 /* of one star, guard only: each growth is at least x1.25 and ends at the cap, 50 of them give x7e4; each refinement takes the sphere of a direction to 0.65 or less */
 
 /* case B recombination coefficient at T=10^4 K [cm^3/s] */
 #define PI_ALPHA_B 2.6e-13
@@ -186,7 +187,7 @@ static double compute_stromgren_radius_cgs(double S_ly, double nH_cgs)
  *                  from the cumulative integral.)
  * PIFrontRadius  : finalized per-pixel ionization-front radius [code units],
  *                  FRACTIONAL (partial-charge interpolation inside the
- *                  crossing bin) — diagnostics + shrink-refinement.
+ *                  crossing bin) — diagnostics + refinement.
  * PIFrontMark    : finalized per-pixel MARKING radius [code units] — v6:
  *                  fractional front rounded UP through the crossing bin's
  *                  innermost cell (gizmo2017 straddling-cell convention);
@@ -557,14 +558,12 @@ void resolvedism_photoionize(void)
     PISlot = (int *) mymalloc("PISlot", NumPart * sizeof(int));
     PIDoWalk = (char *) mymalloc("PIDoWalk", NumPart * sizeof(char));
     char *pi_final = (char *) mymalloc("PIFinal", NumPart * sizeof(char));   /* 0=iterating, 1=finalized this iter (to mark), 2=marked */
-    char *pi_refine = (char *) mymalloc("PIRefine", NumPart * sizeof(char)); /* shrink-refinement counter */
     memset(PISearchRadius, 0, NumPart * sizeof(double));
     memset(PIFrontRadius, 0, (size_t)NumPart * HEALPIX_NPIX * sizeof(double));
     memset(PIFrontMark, 0, (size_t)NumPart * HEALPIX_NPIX * sizeof(double));
     memset(PISlot, 0xFF, NumPart * sizeof(int)); /* all -1 */
     memset(PIDoWalk, 0, NumPart * sizeof(char));
     memset(pi_final, 0, NumPart * sizeof(char));
-    memset(pi_refine, 0, NumPart * sizeof(char));
 
     double max_r = All.MaxPISearchRadius / (UNIT_LENGTH_IN_KPC * All.cf_atime); /* physical kpc -> comoving code (cap semantics unchanged) */
 #ifdef BOX_PERIODIC /* no cell is farther than this: half the box along a periodic axis (nearest image), the whole box along a reflecting or outflow axis; a larger sphere only widens the radial bins */
@@ -580,7 +579,7 @@ void resolvedism_photoionize(void)
 #endif
      double r_box = sqrt(lx * lx + ly * ly + lz * lz); if(!(max_r > 0) || max_r > r_box) {max_r = r_box;}}
 #else
-    if(!(max_r > 0)) {max_r = sqrt(3.0) * DomainLen;} /* no cap given: a sphere that holds all gas */
+    if(!(max_r > 0)) {max_r = sqrt(3.0) * DomainLen;} /* no cap given: a sphere that holds all gas, and all other particles too: with dark matter around the gas an open direction searches far too wide, so give a cap there */
 #endif
 
     /* Identify ALL ionizing stars (BUGFIX 2026-07-31: was active-only — see the
@@ -610,6 +609,11 @@ void resolvedism_photoionize(void)
     PIBinCost = (double *) mymalloc("PIBinCost", (size_t)(nslots > 0 ? nslots : 1) * HEALPIX_NPIX * PI_NBIN * sizeof(double));
     PIBinRmin = (double *) mymalloc("PIBinRmin", (size_t)(nslots > 0 ? nslots : 1) * HEALPIX_NPIX * PI_NBIN * sizeof(double));
 
+    /* per slot and direction: radius of the sphere the kept front was read from (0: none yet), and whether the budget was used up in it */
+    std::vector<double> pi_dsph((size_t)nslots * HEALPIX_NPIX, 0.0); std::vector<char> pi_closed((size_t)nslots * HEALPIX_NPIX, 0);
+    /* gas a star may claim: its search sphere or, while a smaller one is refined, its farthest kept front */
+    auto pi_reach = [](int i) {double r = PISearchRadius[i]; for(int k = 0; k < HEALPIX_NPIX; k++) {r = DMAX(r, PIFrontMark[i * HEALPIX_NPIX + k]);} return r;};
+
     /* the sweep template iterates the ACTIVE chain only: splice inactive
      * ionizing stars in for the driver (restored below), else their regions
      * are wiped by the global reset on every star-inactive fine step */
@@ -628,9 +632,10 @@ void resolvedism_photoionize(void)
      *     pixel budget Q/NPIX (linear interpolation inside the crossing bin).
      *     - any pixel with >1% budget unspent inside the sphere -> expand the
      *       sphere (up to the cap) and sweep again;
-     *     - all pixels crossed but deep inside the sphere -> shrink-refine once or
-     *       twice for finer bins (this also defuses the inflated mean-density
-     *       initial guess over an evacuated cavity);
+     *     - no pixel left to expand for, but a crossed one has its front deep inside
+     *       the sphere it was read from -> sweep a smaller sphere that holds the
+     *       farthest such front; pixels with fronts outside it keep theirs (dense and
+     *       open directions side by side, or an inflated mean-density initial guess);
      *     - otherwise finalize the star's per-pixel front radii;
      *   sweep B (PIWalkMode=1): mark cells inside newly-finalized fronts Ionized=2.
      * Stars finalized in earlier iterations shield their claimed cells from later
@@ -665,7 +670,7 @@ void resolvedism_photoionize(void)
                 if(!(PISlot[i] >= 0 && pi_final[i] == 0 && PISearchRadius[i] > 0)) continue;
                 sid[3*ns+0] = P[i].ID; sid[3*ns+1] = P[i].ID_child_number; sid[3*ns+2] = P[i].ID_generation; /* stars born from one cell share P.ID */
                 sdat[4*ns+0] = P[i].Pos[0]; sdat[4*ns+1] = P[i].Pos[1]; sdat[4*ns+2] = P[i].Pos[2];
-                sdat[4*ns+3] = PISearchRadius[i];
+                sdat[4*ns+3] = pi_reach(i);
                 ns++;
             }
             MPI_Datatype key_type; MPI_Type_contiguous(3, MPI_UNSIGNED_LONG_LONG, &key_type); MPI_Type_commit(&key_type);
@@ -686,7 +691,7 @@ void resolvedism_photoionize(void)
              * its turn comes, with those cells at zero cost (Ionized == 2), and the
              * budget-aware expansion below redeploys the freed budget outward. */
             if(npi_unfin_glob > 1) {
-                int m, gated = 0;
+                int m, gated = 0; const double reach_i = pi_reach(i);
                 for(m = 0; m < npi_unfin_glob; m++) {
                     const unsigned long long *g = &pi_gid[3*m], me[3] = {(unsigned long long)P[i].ID, (unsigned long long)P[i].ID_child_number, (unsigned long long)P[i].ID_generation};
                     if(!(g[0] != me[0] ? g[0] < me[0] : (g[1] != me[1] ? g[1] < me[1] : g[2] < me[2]))) continue;
@@ -694,10 +699,16 @@ void resolvedism_photoionize(void)
                     double gdy = pi_gdat[4*m+1] - P[i].Pos[1];
                     double gdz = pi_gdat[4*m+2] - P[i].Pos[2];
                     NEAREST_XYZ(gdx, gdy, gdz, 1);
-                    double rsum = PISearchRadius[i] + pi_gdat[4*m+3];
+                    double rsum = reach_i + pi_gdat[4*m+3];
                     if(gdx*gdx + gdy*gdy + gdz*gdz < rsum * rsum) {gated = 1; break;}
                 }
-                if(gated) {incomplete_local++; continue;} /* waits: no sweep */
+                if(gated) { /* waits: no sweep; the other star may claim cells inside the kept fronts, so they are found again */
+                    for(k = 0; k < HEALPIX_NPIX; k++) {
+                        PIFrontRadius[i * HEALPIX_NPIX + k] = PIFrontMark[i * HEALPIX_NPIX + k] = 0;
+                        pi_dsph[PISlot[i] * HEALPIX_NPIX + k] = 0; pi_closed[PISlot[i] * HEALPIX_NPIX + k] = 0;
+                    }
+                    pi_searches[i] = 0; incomplete_local++; continue;
+                }
             }
             PIDoWalk[i] = 1; nwalk_local++;
             memset(&PIBinCost[(size_t)PISlot[i] * HEALPIX_NPIX * PI_NBIN], 0, HEALPIX_NPIX * PI_NBIN * sizeof(double));
@@ -727,8 +738,10 @@ void resolvedism_photoionize(void)
             double *bins = &PIBinCost[(size_t)PISlot[i] * HEALPIX_NPIX * PI_NBIN];
             double *rmins = &PIBinRmin[(size_t)PISlot[i] * HEALPIX_NPIX * PI_NBIN];
             double R = PISearchRadius[i], dr = R / PI_NBIN;
-            double front[HEALPIX_NPIX], fmark[HEALPIX_NPIX], front_max = 0, cum_min = MAX_REAL_NUMBER;
-            int n_uncrossed = 0;
+            double *front = &PIFrontRadius[i * HEALPIX_NPIX], *fmark = &PIFrontMark[i * HEALPIX_NPIX], *dsph = &pi_dsph[PISlot[i] * HEALPIX_NPIX];
+            char *closed = &pi_closed[PISlot[i] * HEALPIX_NPIX];
+            double cum_min = MAX_REAL_NUMBER, R_refine = 0;
+            int n_open = 0; /* pixels with >1% of their budget unspent, sphere below the cap */
             for(k = 0; k < HEALPIX_NPIX; k++) {
                 double cum = 0, f = -1, fm = -1; int b;
                 for(b = 0; b < PI_NBIN; b++) {
@@ -745,15 +758,17 @@ void resolvedism_photoionize(void)
                     }
                     cum += c;
                 }
-                if(f < 0) { /* budget not exhausted within the search sphere */
-                    if(cum <= 0) {f = 0; n_uncrossed++; cum_min = 0;} /* empty pixel: nothing marked; still drives expansion toward the cap */
-                    else if(S_pix - cum <= 0.01 * S_pix) {f = R;}     /* <1% budget left: converged (relative tolerance) — everything in the pixel is ionized */
-                    else {f = R; n_uncrossed++; if(cum < cum_min) cum_min = cum;}
-                    fm = f; /* no crossing bin: marking front == fractional front */
+                if(f >= 0) { /* the smallest sphere has the finest bins: its front is kept */
+                    if(!closed[k] || R < dsph[k]) {front[k] = f; fmark[k] = fm; dsph[k] = R; closed[k] = 1;}
+                } else if(!closed[k] && R > dsph[k]) { /* budget not exhausted within the search sphere; marking front == fractional front */
+                    dsph[k] = R; front[k] = fmark[k] = (cum > 0) ? R : 0; /* empty pixel: nothing marked; still drives expansion toward the cap */
+                    closed[k] = (S_pix - cum <= 0.01 * S_pix); /* <1% budget left: converged (relative tolerance) — everything in the pixel is ionized */
+                    if(!closed[k] && cum < cum_min) {cum_min = cum;}
                 }
-                front[k] = f; fmark[k] = fm; if(fm > front_max) front_max = fm; /* the shrunk sphere must hold the marked cells */
+                if(!closed[k] && !(max_r > 0 && dsph[k] >= 0.999 * max_r)) {n_open++;}
+                if(closed[k] && fmark[k] < 0.5 * dsph[k]) {R_refine = DMAX(R_refine, DMAX(1.3 * fmark[k], front[k] + dsph[k] / PI_NBIN));} /* holds the marked cell and the whole crossing bin, so the pixel closes again */
             }
-            if(n_uncrossed > 0 && allow_iter && !(max_r > 0 && R >= 0.999 * max_r)) {
+            if(n_open > 0 && allow_iter) {
                 /* expand: volumetric extrapolation from the worst pixel, clipped [1.25, 2.5] */
                 double grow = 2.0;
                 if(cum_min > 0 && cum_min < MAX_REAL_NUMBER) {
@@ -764,21 +779,11 @@ void resolvedism_photoionize(void)
                 R *= grow; if(max_r > 0 && R > max_r) R = max_r;
                 PISearchRadius[i] = R; incomplete_local++; continue;
             }
-            if(n_uncrossed == 0 && allow_iter && pi_refine[i] < 2 && front_max > 0 && front_max < 0.5 * R) {
-                /* all fronts found but deep inside the sphere (e.g. inflated
-                 * mean-density guess over an evacuated cavity): shrink for
-                 * finer bins. Pixels converged by tolerance have front=R and
-                 * block this, so no marked gas can be lost to the shrink. */
-                PISearchRadius[i] = 1.3 * front_max; pi_refine[i]++; incomplete_local++; continue;
-            }
-            /* finalize this star's per-pixel fronts: fractional (diagnostics)
-             * + majority-quantized marking radii (consumed by sweep B) */
-            if(!allow_iter && n_uncrossed > 0 && !(max_r > 0 && R >= 0.999 * max_r)) {nstopped++;}
+            if(R_refine > 0 && allow_iter) {PISearchRadius[i] = R_refine; incomplete_local++; continue;} /* at most 0.65 of the sphere it replaces */
+            /* this star's per-pixel fronts are final: fractional (diagnostics) and marking radii (consumed by sweep B) */
+            if(n_open > 0) {nstopped++;}
+            PISearchRadius[i] = pi_reach(i); /* the marking sweep reaches every kept front */
             pi_final[i] = 1; newfinal_local++;
-            for(k = 0; k < HEALPIX_NPIX; k++) {
-                PIFrontRadius[i * HEALPIX_NPIX + k] = front[k];
-                PIFrontMark[i * HEALPIX_NPIX + k] = fmark[k];
-            }
         }
 
         /* --- sweep B: mark cells inside newly-finalized fronts --- */
@@ -896,7 +901,6 @@ void resolvedism_photoionize(void)
     /* Free in LIFO order */
     myfree(PIBinRmin); PIBinRmin = NULL;
     myfree(PIBinCost); PIBinCost = NULL;
-    myfree(pi_refine);
     myfree(pi_final);
     myfree(PIDoWalk); PIDoWalk = NULL;
     myfree(PISlot); PISlot = NULL;
