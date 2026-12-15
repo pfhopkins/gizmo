@@ -77,12 +77,13 @@ static void pi_run(std::vector<int>& list, const std::vector<PiSourceIn>& in, Pi
 }
 /* per pixel, where the summed bills cross the budget (interpolated inside the crossing bin), and the marking front: the same, or the
    innermost cell of that bin if it lies beyond. A pixel keeps the front of the smallest sphere that closed it. Returns 1 if the source searches
-   again: in a larger sphere while a pixel is open, then in smaller ones until every closed front lies beyond half of its sphere; 0 if its fronts are final. */
+   again: in a larger sphere while a pixel is open, then in smaller ones until the farthest front lies beyond half of its sphere and every other closed one beyond a quarter; 0 if its fronts are final. */
 static int pi_analyse(pi_src& s, const PiHistOut& h, int allow_iter, double max_r)
 {
     const long long S = (long long) PI_BIN_UNIT;
     double R = s.R, dr = R / PI_NBIN, refine = 0, cum_min = MAX_REAL_NUMBER;
-    int n_open = 0;
+    int n_open = 0, far = 0;
+    auto holds = [&s](int m) {return DMAX(1.3 * s.mark[m], s.front[m] + s.sphere[m] / PI_NBIN);}; /* sphere with the marked cell and the whole crossing bin of pixel m: it closes again */
     for(int k = 0; k < PI_NPIX; k++) {
         long long cum = 0; double f = -1, rm = 0; const int closed = (s.sphere[k] > 0 && s.st[k] == 0);
         for(int b = 0; b < PI_NBIN; b++) {
@@ -98,8 +99,10 @@ static int pi_analyse(pi_src& s, const PiHistOut& h, int allow_iter, double max_
             if(s.st[k] && (double)cum < cum_min) {cum_min = (double)cum;}
         }
         if(s.st[k] && !(max_r > 0 && s.sphere[k] >= 0.999 * max_r)) {n_open++;}
-        if(!s.st[k] && s.mark[k] < 0.5 * s.sphere[k]) {refine = DMAX(refine, DMAX(1.3 * s.mark[k], s.front[k] + s.sphere[k] / PI_NBIN));} /* holds the marked cell and the whole crossing bin: the pixel closes again */
+        if(!s.st[k] && s.mark[k] < 0.25 * s.sphere[k]) {refine = DMAX(refine, holds(k));}
+        if(s.mark[k] > s.mark[far]) {far = k;}
     }
+    if(!s.st[far] && s.mark[far] < 0.5 * s.sphere[far]) {refine = DMAX(refine, holds(far));}
     if(n_open > 0 && allow_iter) { /* grow from the worst pixel, [1.25, 2.5] */
         double grow = 2.0;
         if(cum_min > 0 && cum_min < MAX_REAL_NUMBER) {grow = DMIN(DMAX(pow((double)S / cum_min, 1.0/3.0), 1.25), 2.5);}
