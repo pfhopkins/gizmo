@@ -4,8 +4,8 @@ SGChem networks (cooling/sgchem)
   Ulrich Steinwandel (uli@mpa-garching.mpg.de), 2026. GPL. A rewrite in C++ of the SGChem networks, which were written in
   Fortran. The Fortran is not part of this repository.
   Network 17: Simon Glover (ITA Heidelberg) and Ulrich Steinwandel.
-  Network 5 and the common rates, photochemistry and cooling: Simon Glover, with parts by G. Suttner, M. D. Smith and
-  G. Pavlovski.
+  Network 5 and the common rates, photochemistry and cooling: Simon Glover and Paul Clark, with parts by G. Suttner,
+  M. D. Smith and G. Pavlovski.
 
 Network 18 (cooling/sgchem/cxx/chem_cool_net18.cc, chem_net18*.h)
   Built on RTZ, released under the MIT licence:
