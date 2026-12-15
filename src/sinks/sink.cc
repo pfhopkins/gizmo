@@ -11,6 +11,7 @@
 #include "../gravity/gravtree_force_kernel.h"   /* shared angleweight SSOT (grav_sink_fb_angleweight) */
 #include "../mesh/ghost_writeback.h"
 #include "../mesh/ghost_symlist_lifecycle.h"
+#include "../system/gpu_particles_arena.h"   /* note_module_scan */
 
 
 /*! \file sink.c
@@ -77,6 +78,7 @@ void sink_accretion(void)
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) n_part))
 #endif
         for(long i = 0; i < n_part; i++) {P[i].SwallowID = 0;} /* zero out accretion */ // This zero-out loop is effectively performed in density.c now, only on -gas- particles that are actually going to be looked at this timestep, to reduce overhead when only a few particles are active. But it still needs to be done for non-gas particles.
+        particle_arena::note_module_scan("sink_swallowid_clear", n_part); /* a rank-wide pass on a sink step: counted with the module leases */
     }
 #endif
 
@@ -117,6 +119,7 @@ void sink_accretion(void)
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) n_part))
 #endif
         for(long i = 0; i < n_part; i++) {P[i].SwallowID = 0;} /* re-zero accretion */
+        particle_arena::note_module_scan("sink_swallowid_reclear", n_part);
     }
 #endif
 }

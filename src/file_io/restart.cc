@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <math.h>
 
 #include <fcntl.h>
@@ -17,6 +18,7 @@
 #include "../gravity/let_data.h"
 #include "../gravity/gpu_peano_walk.h"
 #include "../mesh/mode_b_local_walker.h"
+#include "../system/gpu_particles_arena.h"
 
 static FILE *fd;
 
@@ -26,6 +28,7 @@ static ChimesFloat *gasAbundancesBuf;
 
 static void in(int *x, int modus);
 static void byten(void *x, size_t n, int modus);
+static bool restart_records(particle_arena::Record record, int count, int modus);
 #ifdef GALSF_RESOLVEDISM_RECORDS
 /* read past n bytes there is no memory for: a controlled stop is pending, the rest of the file is still read in step with the other ranks */
 static void restart_skip(size_t n)
@@ -488,6 +491,12 @@ void restart(int modus)
 	    }
 
 	  in(&NumPart, modus);
+	  if(NumPart < 0)
+	    {
+	      printf("Restart file '%s' holds an invalid particle count NumPart=%d on task %d.\n", buf, NumPart, ThisTask);
+	      fflush(stdout);
+	      endrun(7880); restart_status = 7880; goto finish_turn;   /* soft: no payload is moved against an invalid count */
+	    }
 	  if(NumPart > All.MaxPart)
 	    {
 	      printf("it seems you have reduced(!) 'PartAllocFactor' below the value of %g needed to load the restart file.\n", NumPart / (((double) All.TotNumPart) / NTask));
@@ -516,10 +525,17 @@ void restart(int modus)
 	    }
 
 
-	  /* Particle data  */
-	  byten(&P[0], NumPart * sizeof(struct particle_data), modus);
+	  /* Particle data. A record stream that fails leaves the file position inside the records, so
+	   * nothing after it may be parsed: the rest of this rank's payload is skipped. */
+	  if(!restart_records(particle_arena::Record::Particle, NumPart, modus)) {restart_status = 7881; goto finish_turn;}
 
 	  in(&N_gas, modus);
+	  if(N_gas < 0 || N_gas > NumPart)
+	    {
+	      printf("Restart file '%s' holds an invalid gas count N_gas=%d (NumPart=%d) on task %d.\n", buf, N_gas, NumPart, ThisTask);
+	      fflush(stdout);
+	      endrun(7880); restart_status = 7880; goto finish_turn;   /* soft: no payload is moved against an invalid count */
+	    }
 	  if(N_gas > 0)
 	    {
 	      if(N_gas > All.MaxPartGas)
@@ -531,7 +547,7 @@ void restart(int modus)
 		  endrun(222); restart_status = 222; goto finish_turn;
 		}
 	      /* fluid-cell data  */
-	      byten(&CellP[0], N_gas * sizeof(struct gas_cell_data), modus);
+	      if(!restart_records(particle_arena::Record::Cell, N_gas, modus)) {restart_status = 7881; goto finish_turn;}
 
 #ifdef CHIMES 
 	      gasAbundancesBuf = (ChimesFloat *) malloc(N_gas * ChimesGlobalVars.totalNumberOfSpecies * sizeof(ChimesFloat));
@@ -740,7 +756,15 @@ void restart(int modus)
 	    }
 
 	finish_turn:
-	  if(fd) {fclose(fd);}   /* fd is NULL on the 7870/7878 open-failure path */
+	  /* fd is NULL on the 7870/7878 open-failure path. A write error first reported when the
+	   * buffered tail is flushed at close counts like any other write error: it reaches the vote. */
+	  if(fd && fclose(fd) != 0 && !modus && !restart_status)
+	    {
+	      printf("I/O error (fclose) writing restart file '%s' on task=%d: %s\n", buf, ThisTask, strerror(errno));
+	      fflush(stdout);
+	      endrun(7882); restart_status = 7882;
+	    }
+	  fd = NULL;
 	}
       else			/* wait inside the group */
 	{
@@ -765,6 +789,8 @@ void restart(int modus)
    * this, because the top tree read above was sized by it.  The same swap remains at the domain
    * boundary, where it is now a no-op that costs one comparison and keeps that path correct on
    * its own terms. */
+  /* Every rank's payload passed the per-turn vote above: the restored records are published. */
+  if(modus != 0) {particle_arena::layout_changed("restart_read");}
   if(modus != 0 && rekeyed_MaxPartAssignable) {All.MaxPartAssignable = rekeyed_MaxPartAssignable;}
   if(modus != 0 && old_MaxPart) {All.MaxPart = new_MaxPart; old_MaxPart = 0;}
 
@@ -786,6 +812,64 @@ void restart(int modus)
   }
 }
 
+
+
+/* P and CellP move between the file and their canonical storage through the arena's bounded cold
+ * stream: whole records, byte for byte, in the file's existing layout. A read only writes bytes into
+ * the storage, so nothing is read from a record before it is restored. The caller has already
+ * validated the counts. A stream with no room for its staging (nothing moved) is written or read in
+ * place instead; a stream the arena rejects, or one that fails part-way, ends this rank's payload
+ * and stops the run at the per-turn vote. */
+struct RestartRecordStream
+{
+    size_t record_bytes;
+    bool io_failed;
+};
+
+static bool restart_write_rows(void *context, const std::byte *rows, int first_row, int nrows)
+{
+    (void)first_row;
+    auto *stream = static_cast<RestartRecordStream *>(context);
+    if(my_fwrite(const_cast<std::byte *>(rows), stream->record_bytes * (size_t) nrows, 1, fd) != 1) {stream->io_failed = true; return false;}
+    return true;
+}
+
+static bool restart_read_rows(void *context, std::byte *rows, int first_row, int nrows)
+{
+    (void)first_row;
+    auto *stream = static_cast<RestartRecordStream *>(context);
+    if(my_fread(rows, stream->record_bytes * (size_t) nrows, 1, fd) != 1) {stream->io_failed = true; return false;}
+    return true;
+}
+
+/* Returns false when this rank's payload has to stop here (a stop is then already requested). */
+static bool restart_records(particle_arena::Record record, int count, int modus)
+{
+    const bool particles = (record == particle_arena::Record::Particle);
+    RestartRecordStream stream = {particles ? sizeof(struct particle_data) : sizeof(struct gas_cell_data), false};
+    const char *site = modus ? (particles ? "restart_read_P" : "restart_read_CellP") : (particles ? "restart_write_P" : "restart_write_CellP");
+    const particle_arena::ColdResult result = modus ? particle_arena::cold_restore(record, 0, count, site, restart_read_rows, &stream)
+                                                    : particle_arena::cold_read(record, 0, count, site, restart_write_rows, &stream);
+    switch(result)
+      {
+      case particle_arena::ColdResult::Streamed:
+        return true;
+      case particle_arena::ColdResult::NoStaging:   /* nothing moved: the records go through in place */
+        {
+          void *base = particles ? (void *) P : (void *) CellP;
+          const size_t bytes = (size_t) count * stream.record_bytes;
+          if(bytes == 0) {return true;}
+          return modus ? my_fread(base, bytes, 1, fd) == 1 : my_fwrite(base, bytes, 1, fd) == 1;   /* a short transfer already requested the stop */
+        }
+      case particle_arena::ColdResult::Rejected:
+        gizmo_request_controlled_stop(7726, "restart: the particle arena refused the record stream (invalid range or a live lease)", __FILE__, __LINE__, __FUNCTION__);
+        return false;
+      case particle_arena::ColdResult::Failed:
+      default:
+        if(!stream.io_failed) {gizmo_request_controlled_stop(7726, "restart: the particle record stream failed part-way", __FILE__, __LINE__, __FUNCTION__);}
+        return false;   /* a failed fread/fwrite has already requested the stop */
+      }
+}
 
 
 /* reads/writes n bytes 

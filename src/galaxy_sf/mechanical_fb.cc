@@ -152,12 +152,20 @@ void verify_and_assign_local_mechfb_integrals(void)
 {
     int *touched_ptr = NULL;
     int n_touched = 0;
-    const int have_compact = mechfb_take_touched_local_gas(&touched_ptr, &n_touched);
-    if(have_compact && n_touched == 0) {return;}
+    /* The touched list holds each home cell once: a cell is entered on its first deposit of the
+     * call, in the pair kernel or in the reverse fold of ghost deposits, and the list was admitted
+     * with room for every local gas cell before any deposit. A list that is not usable here means
+     * that bound was broken after deposits were made; they cannot be found again without a scan of
+     * every cell, nor replayed, so the run stops. */
+    if(!mechfb_take_touched_local_gas(&touched_ptr, &n_touched))
+    {
+        gizmo_request_controlled_stop(7731, "mechanical feedback: the touched-cell list was lost after deposits were made",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return;
+    }
+    if(n_touched == 0) {return;}
 
-    /* Shared per-cell drain body (used by both the O(N_touched) compact path and the
-     * zero-allocation ascending fallback scan when the tracker overflows or could not
-     * allocate). Returns 1 if cell j was kicked and needs its motion bound raised. */
+    /* Per-cell drain body. Returns 1 if cell j was kicked and needs its motion bound raised. */
     auto drain_one_cell = [&](int j, int &local_wakeup) -> int {
         if(j < 0 || j >= N_gas) {return 0;}
         if(LocalGasMechFBInfoTemp[j].N_injected <= 0) {return 0;} /* all mechanisms deposit non-zero mass, so skip if this is not >0*/
@@ -290,10 +298,8 @@ void verify_and_assign_local_mechfb_integrals(void)
     };
 
     /* The cells this pass kicks: their motion bounds are raised so the neighbour
-     * indexes stay valid for the velocities they now have. Both paths avoid heap
-     * allocations so a memory-pressure fallback cannot throw std::bad_alloc. */
+     * indexes stay valid for the velocities they now have. */
     int any_wakeup = 0;
-    if(have_compact)
     {
         int n_kicked = 0;
 #if defined(_OPENMP) && !defined(GALSF_ISMDUSTCHEM_MODEL)
@@ -324,41 +330,6 @@ void verify_and_assign_local_mechfb_integrals(void)
         }
         if(any_wakeup) {NeedToWakeupParticles_local = 1;}
         if(n_kicked > 0) {gizmo_motion_bound_raise(touched_ptr, n_kicked);}
-    }
-    else
-    {
-        int kicked_buf[4096];
-        int n_kicked = 0;
-        int spilled_chunks = 0;
-        for(int j = 0; j < N_gas; j++)
-        {
-            if(LocalGasMechFBInfoTemp[j].N_injected <= 0) {continue;}
-            if(drain_one_cell(j, any_wakeup))
-            {
-                if(n_kicked == 4096)
-                {
-                    gravity_note_motion_bound(kicked_buf, n_kicked);
-                    gpu_step_sidx_raise_motion_chunk(kicked_buf, n_kicked);
-                    n_kicked = 0;
-                    spilled_chunks = 1;
-                }
-                kicked_buf[n_kicked++] = j;
-            }
-        }
-        if(any_wakeup) {NeedToWakeupParticles_local = 1;}
-        if(!spilled_chunks)
-        {
-            if(n_kicked > 0) {gizmo_motion_bound_raise(kicked_buf, n_kicked);}
-        }
-        else
-        {
-            if(n_kicked > 0)
-            {
-                gravity_note_motion_bound(kicked_buf, n_kicked);
-                gpu_step_sidx_raise_motion_chunk(kicked_buf, n_kicked);
-            }
-            gpu_step_sidx_finish_motion_raise();
-        }
     }
     return;
 }
@@ -441,8 +412,19 @@ void mechanical_fb_calc_toplevel(void)
             if(mode_glob[m]) {active_modes[num_active_modes++] = modes_canonical[m];}
         }
 
+        /* Admission before any deposit: the per-cell buffer and a touched list with room for every
+         * local gas cell, so each deposited cell is listed once and the drain never scans N_gas.
+         * Taking the list here (empty) also confirms it is usable. A rank that cannot have either
+         * stops the run, and every rank skips the deposit together. */
         LocalGasMechFBInfoTemp = mechfb_get_persistent_gas_delta(N_gas);
+        int *admitted_list = NULL, admitted_count = 0;
         int deposit_buffer_missing = (LocalGasMechFBInfoTemp == NULL) ? 1 : 0, any_missing = 0;
+        if(!deposit_buffer_missing && (!mechfb_take_touched_local_gas(&admitted_list, &admitted_count) || admitted_count != 0))
+        {
+            deposit_buffer_missing = 1;
+            gizmo_request_controlled_stop(7731, "mechanical feedback: could not admit a touched-cell list for every local gas cell; "
+                                          "no feedback is deposited", __FILE__, __LINE__, __FUNCTION__);
+        }
         MPI_Allreduce(&deposit_buffer_missing, &any_missing, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
         if(any_missing) { return; }
         int dummy_active = 0;

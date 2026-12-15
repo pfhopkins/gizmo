@@ -260,7 +260,8 @@ void gpu_particles_arena_prefetch_ranges_both(int p_start, int p_count, int gas_
 namespace particle_arena {
 
 enum FieldGroup : std::uint8_t {
-    FG_GEOM, FG_TIMEBIN, FG_HYDRO_PRIM, FG_GRAD, FG_HYDRO_ACCUM, FG_THERM_COOL, FG_RT, FG_COLD_ALL
+    FG_GEOM, FG_TIMEBIN, FG_HYDRO_PRIM, FG_GRAD, FG_HYDRO_ACCUM, FG_THERM_COOL, FG_RT, FG_SINK, FG_STELLAR,
+    FG_COLD_ALL
 };
 using FieldMask = std::uint16_t;
 constexpr FieldMask fields(FieldGroup group)
@@ -304,7 +305,11 @@ public:
     int size() const;
     bool has_cell(int row) const;
     ConstColumn read(Record record, std::size_t member_offset) const;
+    // Every leased row of the member is published.
     Column edit(Record record, std::size_t member_offset);
+    // Only the rows edited through here are published (with every member edited on them), so the
+    // publication costs the changed rows rather than the lease.
+    std::byte *edit_row(Record record, std::size_t member_offset, int row);
     void publish();
     void discard();
 
@@ -325,6 +330,35 @@ bool host_acquire(FieldGroup group, Slots slots, Side index_side,
                   Access access, HostUse use, const char *site, HostFields &out);
 void layout_drain(const char *site);
 void layout_changed(const char *site);
+
+// A module that had to visit rows outside its scheduled sources (a rank-wide scan) reports it here,
+// so the scan is counted and printed with the module leases rather than hidden.
+void note_module_scan(const char *site, long long rows);
+#ifdef OTH_P0_SCOREBOARD
+// Collective: every rank's module and cold lease sites, reduced to rank 0 and printed with the
+// whole-owned, whole-gas, beyond-active-bound and scan counts summed over all ranks.
+void reduce_host_lease_sites();
+#endif
+
+// Bounded whole-record streaming for cold I/O. Rows [first, first + count) of one record array
+// pass through host memory in chunks of at most cold_chunk_bytes, with at most two chunks in
+// flight. Rows are moved as raw bytes: nothing is read from them, so a restore may target storage
+// that holds no valid particles yet. cold_read hands each chunk to `consume`; cold_restore asks
+// `produce` to fill each chunk and writes it to the canonical array. A callback returning false
+// ends the stream. A restore that does not return Streamed may have written chunks before the
+// failure: the caller publishes the rows (layout_changed) only after its own validation.
+enum class ColdResult : std::uint8_t {
+    Streamed,   // every row moved
+    NoStaging,  // no room for the staging buffers; nothing moved and no callback ran: the caller may move the rows itself
+    Rejected,   // invalid range or callback, or a live lease on the records; nothing moved
+    Failed      // a callback or a transfer failed part-way
+};
+constexpr std::size_t cold_chunk_bytes = std::size_t(16) << 20;
+constexpr int cold_chunks_in_flight = 2;
+using ColdConsume = bool (*)(void *context, const std::byte *rows, int first_row, int nrows);
+using ColdProduce = bool (*)(void *context, std::byte *rows, int first_row, int nrows);
+ColdResult cold_read(Record record, int first, int count, const char *site, ColdConsume consume, void *context);
+ColdResult cold_restore(Record record, int first, int count, const char *site, ColdProduce produce, void *context);
 
 } // namespace particle_arena
 #endif
