@@ -1555,6 +1555,16 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 #endif
             break;
 
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+        case IO_PHOTOIONIZED:
+            for(n = 0; n < pc; pindex++)
+                if(P[pindex].Type == type)
+                {
+                    *fp++ = (MyOutputFloat) ((CellP[pindex].PhotoionizedUntil > All.Ti_Photoion) ? 1 : 0);
+                    n++;
+                }
+            break;
+#endif
 #ifdef GALSF_RESOLVEDISM
         case IO_SINGLE_STAR_DRAWN_MASS:
         case IO_SINGLE_STAR_BIRTH_Z:
@@ -2407,6 +2417,9 @@ int get_bytes_per_blockelement(enum iofields blocknr, int mode)
         case IO_R_PROTOSTAR:
         case IO_MASS_D_PROTOSTAR:
         case IO_ZAMS_MASS:
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+        case IO_PHOTOIONIZED:
+#endif
 #ifdef GALSF_RESOLVEDISM
         case IO_SINGLE_STAR_DRAWN_MASS:
         case IO_SINGLE_STAR_BIRTH_Z:
@@ -2840,6 +2853,9 @@ int get_values_per_blockelement(enum iofields blocknr)
         case IO_R_PROTOSTAR:
         case IO_MASS_D_PROTOSTAR:
         case IO_ZAMS_MASS:
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+        case IO_PHOTOIONIZED:
+#endif
 #ifdef GALSF_RESOLVEDISM
         case IO_SINGLE_STAR_DRAWN_MASS:
         case IO_SINGLE_STAR_BIRTH_Z:
@@ -3339,6 +3355,11 @@ long long get_particles_in_block(enum iofields blocknr, int *typelist, const lon
             for(i = 0; i < 6; i++) {if(i != 5) {typelist[i] = 0;}}
             return npart_in_file[5];
             break;
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+        case IO_PHOTOIONIZED:
+            for(i = 1; i < 6; i++) {typelist[i] = 0;}
+            return ngas;
+#endif
 #ifdef GALSF_RESOLVEDISM
         case IO_SINGLE_STAR_DRAWN_MASS:
         case IO_SINGLE_STAR_BIRTH_Z:
@@ -3919,6 +3940,10 @@ int blockpresent(enum iofields blocknr)
 #endif
             break;
 
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+        case IO_PHOTOIONIZED:
+            return 1;
+#endif
 #ifdef GALSF_RESOLVEDISM
         case IO_SINGLE_STAR_DRAWN_MASS:
         case IO_SINGLE_STAR_BIRTH_Z:
@@ -4447,6 +4472,11 @@ void get_Tab_IO_Label(enum iofields blocknr, char *label)
         case IO_ZAMS_MASS:
             strncpy(label, "PSMS", 4);
             break;
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+        case IO_PHOTOIONIZED:
+            strncpy(label, "PION", 4);
+            break;
+#endif
 #ifdef GALSF_RESOLVEDISM
         case IO_SINGLE_STAR_DRAWN_MASS:
             strncpy(label, "SSMD", 4);
@@ -4959,6 +4989,11 @@ void get_dataset_name(enum iofields blocknr, char *buf)
         case IO_AGE_PROTOSTAR:
             strcpy(buf, "ProtoStellarAge");
             break;
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+        case IO_PHOTOIONIZED:
+            strcpy(buf, "Photoionized");
+            break;
+#endif
 #ifdef GALSF_RESOLVEDISM
         case IO_SINGLE_STAR_DRAWN_MASS:
             strcpy(buf, "SingleStarDrawnMass");
@@ -5941,7 +5976,7 @@ void write_header_attributes_in_hdf5(hid_t handle, const long long *npart_this_f
     H5Awrite(hdf5_attribute, H5T_NATIVE_DOUBLE, &All.CosmicRay_SNeFraction); H5Aclose(hdf5_attribute); H5Sclose(hdf5_dataspace);
 #endif
 
-#ifdef GALSF_FB_FIRE_RT_HIIHEATING
+#if defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION)
     hdf5_dataspace = H5Screate(H5S_SCALAR); hdf5_attribute = H5Acreate(handle, "HIIRegion_fLum_Coupled", H5T_NATIVE_DOUBLE, hdf5_dataspace, H5P_DEFAULT);
     H5Awrite(hdf5_attribute, H5T_NATIVE_DOUBLE, &All.HIIRegion_fLum_Coupled); H5Aclose(hdf5_attribute); H5Sclose(hdf5_dataspace);
 #endif
