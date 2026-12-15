@@ -1985,6 +1985,7 @@ static int let_ring_ensure_slot(int idx, size_t wire_bytes, size_t nblocks)
 extern "C" int gpu_let_install_ring_trim_if_idle(void)
 {
     int trimmed = gpu_let_pack_trim_if_idle();
+    trimmed |= gpu_let_pack_native_trim_if_idle();
     const bool ring_can_trim = !(g_let_ring.acquiring || g_let_ring.slot[0].sync_borrowed)
         && (g_let_ring.slot[0].dev_wire || g_let_ring.slot[0].dev_blk || g_let_ring.slot[0].dev_bad
             || g_let_ring.slot[0].pin_blk || g_let_ring.slot[0].pin_bad);
@@ -2013,6 +2014,7 @@ extern "C" void gpu_let_install_ring_release(void)
 {
     (void) gpu_let_install_soa_async_drain_all();
     gpu_let_pack_release();
+    gpu_let_pack_native_shutdown();
     topnode_resum_pool_release_();
     g_let_ring.closed = 1;
     let_ring_free_slot_bufs_unfenced(g_let_ring.slot[0]);
@@ -2098,8 +2100,11 @@ static bool let_soa_async_prepare_arena(LetSoaAsyncArena &arena, size_t wire, si
             if(!speculative || gizmo_tree_speculative_grow_fits(bytes, 0)) {
                 p = gizmo_gpu_alloc_pinned_host(bytes, "let_soa_arena_pin");
             }
-        } else if(speculative ? gizmo_tree_speculative_grow_fits(0, bytes) : gizmo_device_has_room(bytes, 0.5)) {
-            p = let_soa_async_alloc_device(bytes, "let_soa_arena_dev", !speculative);
+        } else {
+            if(gpu_let_pack_native_device_bytes() > cap - bytes) {gpu_let_pack_native_trim_if_idle();}
+            if(speculative ? gizmo_tree_speculative_grow_fits(0, bytes) : gizmo_device_has_room(bytes, 0.5)) {
+                p = let_soa_async_alloc_device(bytes, "let_soa_arena_dev", !speculative);
+            }
         }
         if(p) {
             arena = {static_cast<unsigned char *>(p), wire_cap, block_cap, stride, slots};
@@ -2125,13 +2130,17 @@ static bool let_soa_ensure_remote_ids(int n, size_t arena_needed)
         let_soa_async_free_arena(state.arena_dev, false);
     }
     // Account for both ID buffers during replacement and leave room for the next arena.
-    const size_t reserved = std::max(arena_needed, state.arena_dev.slot_stride * (size_t) state.arena_dev.slot_count);
+    const size_t arena_bytes = state.arena_dev.slot_stride * (size_t) state.arena_dev.slot_count;
+    const size_t reserved = std::max(arena_needed, arena_bytes);
     const size_t remaining = GIZMO_LET_TOTAL_DEV_CAP - old_bytes;
     const size_t grow_limit = reserved < remaining ? (remaining - reserved) / sizeof(int) : 0;
     size_t want = std::max((size_t)n, std::min(grow_limit,
         let_soa_async_grow((size_t) state.foreign_remote_id_cap, (size_t)n, remaining / sizeof(int),
                            LET_SOA_ASYNC_BLOCK_GRANULARITY)));
     int *ids = nullptr;
+    if(gpu_let_pack_native_device_bytes() > remaining - arena_bytes - want * sizeof(int)) {
+        gpu_let_pack_native_trim_if_idle();
+    }
     if(want > (size_t)n && gizmo_tree_speculative_grow_fits(0, want * sizeof(int))) {
         ids = static_cast<int *>(let_soa_async_alloc_device(want * sizeof(int), "let_soa_foreign_remote_id", false));
     }
@@ -2264,7 +2273,14 @@ static long long let_soa_async_drain_slot(LetSoaAsyncSlot &s)
 {
     if(!s.active) {return -1;}
     if(s.done_event.synchronize() != 0) {
-        try {Kokkos::DefaultExecutionSpace().fence("let_soa_async_err_drain");} catch(...) {}
+        try {
+            Kokkos::DefaultExecutionSpace().fence("let_soa_async_err_drain");
+        } catch(...) {
+            fprintf(stderr, "FATAL [task %d]: let_soa_async_drain_slot recovery fence failed after event sync error\n",
+                    ThisTask);
+            fflush(stderr);
+            endrun(9245);
+        }
         s.active = 0;
         g_let_soa_async.prepared = false;
         return -3;

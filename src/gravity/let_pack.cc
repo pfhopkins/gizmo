@@ -43,6 +43,7 @@
 #include <limits.h>
 #include <new>
 #include <memory>
+#include <numeric>
 #include <atomic>
 #include <vector>
 #include "../system/mpi_allgatherv_chunked.h"
@@ -1153,11 +1154,20 @@ static void cover_union_box(struct LETPackContext *pk, int lo, int hi, double bm
 {
     bmin[0]=bmin[1]=bmin[2]= DBL_MAX;
     bmax[0]=bmax[1]=bmax[2]=-DBL_MAX;
+    bool bad[3] = {false, false, false};
     for(int k = lo; k < hi; k++) {
         const struct LETCoverLeaf *L = &pk->cover_leaves[k];
         for(int d = 0; d < 3; d++) {
+            if(hi - lo > 1 && !(std::isfinite(L->bmin[d]) && std::isfinite(L->bmax[d]) && L->bmin[d] <= L->bmax[d])) {
+                bad[d] = true;
+            }
             if(L->bmin[d] < bmin[d]) bmin[d] = L->bmin[d];
             if(L->bmax[d] > bmax[d]) bmax[d] = L->bmax[d];
+        }
+    }
+    if(hi - lo > 1) {
+        for(int d = 0; d < 3; d++) {
+            if(bad[d]) { bmin[d] = -DBL_MAX; bmax[d] = DBL_MAX; }
         }
     }
 }
@@ -1218,6 +1228,12 @@ static int cover_build(struct LETPackContext *pk, int lo, int hi, int depth, boo
     return idx;
 }
 
+static int let_cover_orphan_node(int t)
+{
+    const int no = (t >= 0 && t < NTopleaves) ? DomainNodeIndex[t] : -1;
+    return no >= All.TreeNodeIndexBase && no < All.TreeNodeIndexBase + MaxNodes ? no : -1;
+}
+
 /* Build receiver R's cover tree into the pack context's scratch (root = index 0).
  * Leaves cover_n = 0 if R owns no topleaves (caller's has_cover guard already
  * excludes that case). realloc failure -> loud controlled stop, never a segfault. */
@@ -1267,9 +1283,8 @@ static void let_build_cover_tree(struct LETPackContext *pk, int R, bool build_ba
     /* R's drift-orphans: geometry = the reached foreign topleaf's box (replicated top-tree geometry, valid on
      * every rank), scalars = the merged orphan record. Conservative completeness extension -- never drops coverage. */
     for(int k = (g_orphan_off ? g_orphan_off[R] : 0); k < (g_orphan_off ? g_orphan_off[R + 1] : 0); k++) {
-        int t  = g_orphan_all[k].topleaf;
-        int no = (t >= 0 && t < NTopleaves) ? DomainNodeIndex[t] : -1;
-        if(no < All.TreeNodeIndexBase || no >= All.TreeNodeIndexBase + MaxNodes) continue;
+        const int no = let_cover_orphan_node(g_orphan_all[k].topleaf);
+        if(no < 0) continue;
         double h = 0.5 * (double) Nodes[no].len;
         struct LETCoverLeaf *L = &pk->cover_leaves[nleaf++];
         for(int d = 0; d < 3; d++) { L->bmin[d] = (double) Nodes[no].center[d] - h; L->bmax[d] = (double) Nodes[no].center[d] + h; }
@@ -1363,9 +1378,8 @@ static int let_compute_rank_root_agg(int R, struct LETCoverNode *out)
     const int o0 = g_orphan_off ? g_orphan_off[R] : 0;
     const int o1 = g_orphan_off ? g_orphan_off[R + 1] : 0;
     for(int k = o0; k < o1; k++) {
-        const int t = g_orphan_all[k].topleaf;
-        const int no = (t >= 0 && t < NTopleaves) ? DomainNodeIndex[t] : -1;
-        if(no < All.TreeNodeIndexBase || no >= All.TreeNodeIndexBase + MaxNodes) {continue;}
+        const int no = let_cover_orphan_node(g_orphan_all[k].topleaf);
+        if(no < 0) {continue;}
         const double h = 0.5 * (double) Nodes[no].len;
         const double bmin[3] = {(double) Nodes[no].center[0] - h, (double) Nodes[no].center[1] - h, (double) Nodes[no].center[2] - h};
         const double bmax[3] = {(double) Nodes[no].center[0] + h, (double) Nodes[no].center[1] + h, (double) Nodes[no].center[2] + h};
@@ -3635,8 +3649,14 @@ static void let_pack_destinations_in_runs(int n_workers, const struct LETPerRank
 }
 
 static long long g_let_open_evals = 0;
-static unsigned long long g_let_native_ok, g_let_native_declined, g_let_native_open_tests;
+static unsigned long long g_let_native_ok, g_let_native_declined[GpuLetDeclineCount], g_let_native_open_tests;
 static double g_let_native_select_s, g_let_native_encode_s, g_let_native_stage_s;
+
+static int let_native_decline(GpuLetDecline reason)
+{
+    if(ThisTask == 0) {++g_let_native_declined[reason];}
+    return 0;
+}
 
 #ifdef LET_GPU_VERIFY_BITWISE
 /* Replay each run from the same cover state, with peer-relative links and
@@ -3790,19 +3810,28 @@ static int let_try_pack_native(int n_workers, int n_cover_dest, bool split_all,
                 }
             }
         }
-        const size_t max_cover_bytes = 128ULL * 1024 * 1024;
+        const size_t max_cover_bytes = 512ULL * 1024 * 1024;
         size_t cover_capacity = 0;
         for(int r = 0; r < NTask; r++)
         {
             if(r == ThisTask || !payloads[r].has_cover) {continue;}
             const size_t ncl = g_cluster_off ? (size_t) (g_cluster_off[r + 1] - g_cluster_off[r]) : 0;
-            const size_t norph = g_orphan_off ? (size_t) (g_orphan_off[r + 1] - g_orphan_off[r]) : 0;
             const int flags = peer_flags[(size_t) r];
-            const size_t peer_capacity = (flags & GpuLetRunRootClosed) ? 0 : (source_root ? 4 : 2) * (ncl + norph);
+            size_t nleaf = 0;
+            if(!(flags & GpuLetRunRootClosed)) {
+                nleaf = ncl;
+                if(g_orphan_off) {
+                    for(int k = g_orphan_off[r]; k < g_orphan_off[r + 1]; ++k) {
+                        nleaf += let_cover_orphan_node(g_orphan_all[k].topleaf) >= 0;
+                    }
+                }
+            }
+            const size_t spatial_nodes = nleaf ? 2 * nleaf - 1 : 0;
+            const bool median = source_root && nleaf > 1 && nleaf <= (1 << 20);
+            const size_t peer_capacity = spatial_nodes * (median ? 2 : 1);
             if(peer_capacity > max_cover_bytes / sizeof(LETCoverNode) - cover_capacity)
             {
-                if(ThisTask == 0) {g_let_native_declined++;}
-                return 0;
+                return let_native_decline(GpuLetDeclineCoverCap);
             }
             peers[(size_t) r].offset = (int) cover_capacity;
             cover_capacity += peer_capacity;
@@ -3816,7 +3845,11 @@ static int let_try_pack_native(int n_workers, int n_cover_dest, bool split_all,
                 runs.push_back({r, 0, n_own, flags});
             }
         }
-        cover.reset(new LETCoverNode[cover_capacity]);
+        if(runs.empty() || runs.size() > INT_MAX) {return let_native_decline(GpuLetDeclineFrontier);}
+        if(cover_capacity) {
+            cover.reset(new (std::nothrow) LETCoverNode[cover_capacity]);
+            if(!cover) {return let_native_decline(GpuLetDeclineCoverOom);}
+        }
 
         /* Covers are the same CPU-built trees used by the reference packer. A
          * logically lazy run also starts with its original aggregate stub. */
@@ -3845,11 +3878,7 @@ static int let_try_pack_native(int n_workers, int n_cover_dest, bool split_all,
             const int nodes = peer.spatial_count * (peer.median_offset >= 0 ? 2 : 1);
             if(nodes > 0) {memcpy(cover.get() + peer.offset, pk->cover, (size_t) nodes * sizeof(LETCoverNode));}
         }
-        if(cover_oom || runs.empty() || runs.size() > INT_MAX)
-        {
-            if(ThisTask == 0) {g_let_native_declined++;}
-            return 0;
-        }
+        if(cover_oom) {return let_native_decline(GpuLetDeclineCoverOom);}
         for(int r = 0; r < NTask; r++)
         {
             if(r == ThisTask || !payloads[r].has_cover) {continue;}
@@ -3863,8 +3892,7 @@ static int let_try_pack_native(int n_workers, int n_cover_dest, bool split_all,
     }
     catch(const std::bad_alloc &)
     {
-        if(ThisTask == 0) {g_let_native_declined++;}
-        return 0;
+        return let_native_decline(GpuLetDeclineAlloc);
     }
 
     GpuLetPackInput input = {};
@@ -3877,6 +3905,7 @@ static int let_try_pack_native(int n_workers, int n_cover_dest, bool split_all,
     std::copy_n(g_let_open.periodic_half, 3, input.periodic_half);
     input.cover_half_limit = g_let_open.cover_half_limit;
     input.first_step = g_let_open.is_first_step; input.bounds_enabled = g_let_open.cover_bounds_enabled;
+    input.cover_workers = n_workers;
 
     force_exchange_pseudodata_progress();
     const double metadata_s = timediff(begin, my_second());
@@ -3900,11 +3929,13 @@ static int let_try_pack_native(int n_workers, int n_cover_dest, bool split_all,
         g_let_native_encode_s += output->encode_s;
         g_let_native_stage_s += output->stage_s;
         if(rc == 1) {g_let_native_ok++;}
-        if(rc == 0) {g_let_native_declined++;}
-        printf("..LET Wave61B rc=%d seed_ms=%.3f bfs_ms=%.3f order_ms=%.3f enc_ms=%.3f d2h_ms=%.3f "
-               "levels=%d tasks=%d tests=%llu replay_peers=%d hint=%d lazy=%d depth=%d topology=%d\n",
-               rc, 1e3 * output->seed_s, 1e3 * output->bfs_s, 1e3 * output->order_s, 1e3 * output->encode_s,
-               1e3 * output->stage_s, output->levels, output->tasks, (unsigned long long) output->tests, output->replayed,
+        if(rc == 0) {let_native_decline(output->decline);}
+        printf("..LET Wave61B-v2 rc=%d prep_ms=%.3f seed_ms=%.3f bfs_ms=%.3f cert_ms=%.3f order_ms=%.3f enc_ms=%.3f d2h_ms=%.3f "
+               "cover_bytes=%zu levels=%d tasks=%d tests=%llu cert_tests=%llu replay_peers=%d hint=%d lazy=%d depth=%d topology=%d\n",
+               rc, 1e3 * (metadata_s + output->prep_s), 1e3 * output->seed_s, 1e3 * output->bfs_s,
+               1e3 * output->cert_s, 1e3 * output->order_s, 1e3 * output->encode_s,
+               1e3 * output->stage_s, (size_t)ncover * sizeof(LETCoverNode), output->levels, output->tasks,
+               (unsigned long long) output->tests, (unsigned long long) output->cert_tests, output->replayed,
                output->replay_hint, output->replay_lazy, output->replay_depth, output->replay_topology);
     }
     if(rc != 1) {return rc;}
@@ -5755,8 +5786,12 @@ void let_phase_report_local(long long out[18])
                g_let_inst_split[3], g_let_inst_split[4], g_let_inst_gpu_ok, g_let_inst_host_fb);
         printf("..LET setup split (rank0, cum s): pay=%.2f meta=%.2f open=%.2f\n",
                g_let_setup_split[0], g_let_setup_split[1], g_let_setup_split[2]);
-        printf("..let_gpu_pack (rank0, cum): ok=%llu dec=%llu open_tests=%llu select_s=%.3f encode_s=%.3f stage_s=%.3f\n",
-               g_let_native_ok, g_let_native_declined, g_let_native_open_tests,
+        const auto *dec = g_let_native_declined;
+        const auto total = std::accumulate(dec + 1, dec + GpuLetDeclineCount, 0ULL);
+        printf("..let_gpu_pack (rank0, cum): ok=%llu dec=%llu dec_avail=%llu dec_cover_cap=%llu dec_cover_oom=%llu "
+               "dec_hbm_cap=%llu dec_alloc=%llu dec_frontier=%llu open_tests=%llu select_s=%.3f encode_s=%.3f stage_s=%.3f\n",
+               g_let_native_ok, total, dec[GpuLetDeclineAvail], dec[GpuLetDeclineCoverCap], dec[GpuLetDeclineCoverOom],
+               dec[GpuLetDeclineHbmCap], dec[GpuLetDeclineAlloc], dec[GpuLetDeclineFrontier], g_let_native_open_tests,
                g_let_native_select_s, g_let_native_encode_s, g_let_native_stage_s);
         fflush(stdout);
     }
@@ -6144,20 +6179,23 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out,
     GpuLetPackOutput native_output = {};
     int native_rc = 0;
     long long native_wire_bytes = 0;
-    if(native_eligible && !g_let_pack_oom && n_workers > 0 && n_own > 0 && n_cover_dest > 0
-       && gpu_let_pack_native_available())
+    if(native_eligible && !g_let_pack_oom && n_workers > 0 && n_own > 0 && n_cover_dest > 0)
     {
-        native_rc = let_try_pack_native(n_workers, n_cover_dest, split_all, all_payloads, own_topleaves,
-                                        heavy_dests, source_root, &native_output, send_per_rank,
-                                        send_hdr_per_rank, send_count, send_units, send_hdr_count, send_payload_bytes,
-                                        &open_tests_this_build, &native_wire_bytes);
-        native_lease = native_output.lease;
-        if(native_rc < 0)
+        if(!gpu_let_pack_native_available()) {let_native_decline(GpuLetDeclineAvail);}
+        else
         {
-            g_let_malformed_singleton = (long long) native_output.malformed_count;
-            g_let_malformed_singleton_first = native_output.malformed;
-            g_let_kicked_records = (long long) native_output.kicked_count;
-            g_let_kicked_records_first = native_output.kicked;
+            native_rc = let_try_pack_native(n_workers, n_cover_dest, split_all, all_payloads, own_topleaves,
+                                            heavy_dests, source_root, &native_output, send_per_rank,
+                                            send_hdr_per_rank, send_count, send_units, send_hdr_count, send_payload_bytes,
+                                            &open_tests_this_build, &native_wire_bytes);
+            native_lease = native_output.lease;
+            if(native_rc < 0)
+            {
+                g_let_malformed_singleton = (long long) native_output.malformed_count;
+                g_let_malformed_singleton_first = native_output.malformed;
+                g_let_kicked_records = (long long) native_output.kicked_count;
+                g_let_kicked_records_first = native_output.kicked;
+            }
         }
     }
 

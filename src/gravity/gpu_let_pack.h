@@ -90,6 +90,12 @@ struct GpuLetPackInput {
     double periodic_half[3], cover_half_limit;
     int first_step, bounds_enabled;
     int particle_slots, node_base, max_nodes, max_foreign, live_nodes, npart, ngas;
+    int cover_workers;
+};
+
+enum GpuLetDecline {
+    GpuLetDeclineNone, GpuLetDeclineAvail, GpuLetDeclineCoverCap, GpuLetDeclineCoverOom,
+    GpuLetDeclineHbmCap, GpuLetDeclineAlloc, GpuLetDeclineFrontier, GpuLetDeclineCount
 };
 
 struct GpuLetPackOutput {
@@ -102,9 +108,10 @@ struct GpuLetPackOutput {
     int malformed, invalid, kicked;
     uint64_t malformed_count, invalid_count, kicked_count;
     double select_s, encode_s, stage_s;
-    double seed_s, bfs_s, order_s;
+    double prep_s, seed_s, bfs_s, cert_s, order_s;
+    GpuLetDecline decline;
     int levels, tasks, replayed, replay_hint, replay_lazy, replay_depth, replay_topology;
-    uint64_t tests;
+    uint64_t tests, cert_tests;
 };
 
 static_assert(sizeof(LETCoverNode) == 88 && sizeof(GpuLetTopLeaf) == 8 && sizeof(GpuLetRun) == 16 &&
@@ -179,6 +186,9 @@ int gpu_let_compute_local_payload(struct LETPerRankPayload *out,
                                   long long *unbucketable_first_id_out);
 
 int gpu_let_pack_native_available(void);
+size_t gpu_let_pack_native_device_bytes(void);
+int gpu_let_pack_native_trim_if_idle(void);
+void gpu_let_pack_native_shutdown(void);
 /* 1 leases a complete stream, 0 declines to the CPU, -1 reports invalid source data. */
 int gpu_let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out);
 void gpu_let_pack_native_release(uint64_t lease);

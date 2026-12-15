@@ -98,6 +98,29 @@ KOKKOS_INLINE_FUNCTION bool gpu_let_exact_opens(const GpuLetPackInput &in, Write
         in.rcut, in.rcut2, in.first_step) == GRAV_OPEN_NODE;
 }
 
+/* A closed envelope proves every descendant leaf is closed. The opening
+ * scalars are exact subtree extrema. Pad the box for both the parent and
+ * leaf midpoint/half-width rounding and for the distance arithmetic. */
+KOKKOS_INLINE_FUNCTION bool gpu_let_cover_may_open(const GpuLetPackInput &in, GpuLetQueryStats &stats,
+                                                  LETCoverNode c, const GpuLetSourceQuery &q)
+{
+    if(!in.bounds_enabled || !(c.aold_min >= 0 && c.aold_min < 1e50 &&
+       c.min_soft >= 0 && c.max_soft >= c.min_soft && c.max_soft < 1e50)) {return true;}
+    for(int d = 0; d < 3; ++d) {
+        const double half_period = in.periodic_half[d];
+        const double center_dist = fabs(q.cen[d] - c.cen[d]);
+        const double com_dist = fabs(q.com[d] - c.cen[d]);
+        const double scale = fabs(c.cen[d]) + c.half[d] + fabs(q.cen[d]) + fabs(q.com[d])
+            + (half_period == DBL_MAX ? 0.0 : half_period);
+        if(!(scale < 1e50 && c.half[d] >= 0)) {return true;}
+        c.half[d] += 16.0 * DBL_EPSILON * scale + 1e-30;
+        /* The exact predicate uses one wrap. Inside this interval it
+         * agrees with the nearest-image metric for all descendants. */
+        if(!(gpu_let_max(center_dist, com_dist) + c.half[d] <= 3.0 * half_period)) {return true;}
+    }
+    return gpu_let_exact_opens(in, stats, c, q);
+}
+
 /* Each lane contributes a variable-length child group. Weighted ballots give
  * a prefix even for a partial wave, and the first active lane reserves its span. */
 KOKKOS_INLINE_FUNCTION uint32_t gpu_let_reserve(uint32_t *cursor, unsigned count)
@@ -348,13 +371,23 @@ struct GpuLetFrontierSelect {
             }
             if(!range_closed(peer, b, stats, false, true)) {
                 const int parent = parent_node(task.parent_task) - in.node_base;
-                for(int ci = 0; ci < peer.spatial_count; ++ci) {
-                    if(ci == task.hint_leaf || cover.field(GpuLetCoverViews::Left, peer.offset + ci) >= 0) {continue;}
-                    const auto c = cover.node(peer.offset + ci);
-                    if(gpu_let_exact_opens(in, stats, c, q) && gpu_let_exact_opens(in, stats, c, node_query(parent))) {
+                constexpr int max_cert_visits = 256;
+                int visits = 0;
+                for(int ci = 0; ci >= 0; ) {
+                    if(++visits > max_cert_visits) {
                         fail(run.peer, GpuLetReplayHint);
                         break;
                     }
+                    const int i = peer.offset + ci;
+                    const auto c = cover.node(i);
+                    if(c.c0 >= 0) {
+                        if(gpu_let_cover_may_open(in, stats, c, q)) {ci = c.c0; continue;}
+                    } else if(ci != task.hint_leaf && gpu_let_exact_opens(in, stats, c, q) &&
+                              gpu_let_exact_opens(in, stats, c, node_query(parent))) {
+                        fail(run.peer, GpuLetReplayHint);
+                        break;
+                    }
+                    ci = cover.field(GpuLetCoverViews::Escape, i);
                 }
             }
         }
