@@ -17,9 +17,6 @@
 #ifdef CBE_INTEGRATOR_RADIATION
 #include "../radiation/rt_functions.h"
 #endif
-#ifdef KETJU_REGULARIZATION
-#include "../gravity/ketju/ketju_mstar_kokkos.h"
-#endif
 
 
 /*! \file begrun.c

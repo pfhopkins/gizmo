@@ -69,8 +69,8 @@ void kj_mstar_release_device_state(void)
     for(ketju_mstar_side *side : ketju_live_systems) {delete side->sys; side->sys = nullptr;}
 }
 
-/* integrates the state of R with MSTAR on this task; the state is unchanged if that fails, and the run stops */
-static void ketju_integrate_here(struct ketju_system *R, mstar::System &S, double time_interval)
+/* integrates the state of R with MSTAR on this task; returns 0, or the code of the stop it requested, with the state unchanged */
+static int ketju_integrate_here(struct ketju_system *R, mstar::System &S, double time_interval)
 {
     const int n = R->num_particles, npn = R->num_pn_particles;
     struct ketju_system_physical_state *ps = R->physical_state;
@@ -107,10 +107,10 @@ static void ketju_integrate_here(struct ketju_system *R, mstar::System &S, doubl
         for(int k = 0; k < 3; k++) {S.pos[3*i+k] = ps->pos[i][k]; S.vel[3*i+k] = ps->vel[i][k]; if(i < npn) {S.spin[3*i+k] = ps->spin[i][k];}}
     }
     const char *why = NULL;
-    try {if(!S.run(time_interval)) {why = "more steps than KetjuMaxStepCount";}}
+    try {if(R->collision_radius) {why = "collisions are not supported";} else if(!S.run(time_interval)) {why = "more steps than KetjuMaxStepCount";}}
     catch(const std::exception &e) {fprintf(stderr, "KETJU: MSTAR: %s\n", e.what()); why = "MSTAR reported an error";}
     if(!why && S.num_particles != n) {why = "black holes merged, which is not handled";}
-    if(why) {fprintf(stderr, "KETJU: integration of %d bodies failed on task %d: %s\n", n, ThisTask, why); fflush(stderr); endrun(7812); return;}
+    if(why) {fprintf(stderr, "KETJU: integration of %d bodies failed on task %d: %s\n", n, ThisTask, why); fflush(stderr); endrun(7812); return 7812;}
 
     ps->time = S.time;
     for(int i = 0; i < n; i++)
@@ -123,18 +123,20 @@ static void ketju_integrate_here(struct ketju_system *R, mstar::System &S, doubl
     R->perf->total_work += S.perf.total_work;
     R->perf->time_total += S.perf.t_total;
     R->perf->relative_energy_error = S.perf.relative_energy_error;
+    return 0;
 }
 
-void kj_mstar_run_integrator(struct ketju_system *R, double time_interval)
+int kj_mstar_run_integrator(struct ketju_system *R, double time_interval)
 {
     ketju_mstar_side *side = ketju_side(R);
     const int n = R->num_particles, npn = R->num_pn_particles;
-    int rank; MPI_Comm_rank(side->comm, &rank);
+    int rank, failed = 0; MPI_Comm_rank(side->comm, &rank);
     if(rank == 0)
     {
         if(!side->sys) {side->sys = new mstar::System(npn, n - npn);} else {side->sys->reset(npn, n - npn);}
-        ketju_integrate_here(R, *side->sys, time_interval);
+        failed = ketju_integrate_here(R, *side->sys, time_interval);
     }
+    MPI_Bcast(&failed, 1, MPI_INT, 0, side->comm);
     struct ketju_system_physical_state *ps = R->physical_state;
     MPI_Bcast(&ps->time, 1, MPI_DOUBLE, 0, side->comm);
     MPI_Bcast(ps->mass, n, MPI_DOUBLE, 0, side->comm);
@@ -142,6 +144,7 @@ void kj_mstar_run_integrator(struct ketju_system *R, double time_interval)
     MPI_Bcast(ps->vel, 3 * n, MPI_DOUBLE, 0, side->comm);
     MPI_Bcast(ps->spin, 3 * npn, MPI_DOUBLE, 0, side->comm);
     MPI_Bcast(R->perf, sizeof(*R->perf), MPI_BYTE, 0, side->comm);
+    return failed;
 }
 
 #endif

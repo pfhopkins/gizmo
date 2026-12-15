@@ -7,12 +7,17 @@
 #include <mpi.h>
 #include <ketju_integrator/ketju_integrator.h> /* struct ketju_system: the data of one group of bodies (installed with MSTAR) */
 
-void kj_mstar_startup(void); /* at start-up on every task: the MSTAR commit in the run log; stops for an install without MPI */
 /* One group of bodies. All tasks of comm create it with the same numbers of bodies and call the others together; task 0 of comm
-   holds the input state and integrates, and the final state is then the same on all of them. The state, G and c are in one
-   consistent unit system (ketju_coupling.cc). */
+   holds the input state and integrates, and the final state is then the same on all of them. Everything is in the units of MSTAR
+   when it runs: the state (ketju_state_change_units), G and c (ketju_set_constants), and the options with a dimension, which the
+   caller sets: star_star_softening (length) and external_tidal_tensor (1 / time^2). Positions and velocities are best given
+   relative to the centre of mass: the caller knows it, in comoving and periodic coordinates too, and moves it.
+   collision_radius and mergers are not supported: such a group is not integrated. */
 void kj_mstar_create_system(struct ketju_system *R, int num_pn_particles, int num_other_particles, MPI_Comm comm);
-void kj_mstar_run_integrator(struct ketju_system *R, double time_interval); /* MSTAR ends within options->output_time_relative_tolerance x time_interval: physical_state->time is the time reached */
+/* advances the state by time_interval; MSTAR ends within options->output_time_relative_tolerance x time_interval of it, and
+   physical_state->time is the time reached. Returns 0, or on all tasks of comm a code > 0 if the integration failed: the state is then
+   the input state, a stop of the run has been requested, and the caller must not use the state before the next gizmo_poll_controlled_stop(). */
+int kj_mstar_run_integrator(struct ketju_system *R, double time_interval);
 void kj_mstar_free_system(struct ketju_system *R);
 /* ketju_coupling.cc */
 void ketju_state_change_units(struct ketju_system *R, int to_mstar);
